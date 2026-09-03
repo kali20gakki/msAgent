@@ -1,4 +1,4 @@
-﻿---
+---
 name: ascend-profiler-collect-adaption
 description: >
   Adapt torch_npu.profiler interface for AI frameworks and training/inference code on Ascend NPU.
