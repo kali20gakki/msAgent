@@ -118,7 +118,8 @@ class SkillFactory:
     @staticmethod
     def parse_frontmatter(content: str) -> dict[str, object]:
         frontmatter: dict[str, object] = {}
-        body = content.lstrip()
+        # 剥离 UTF-8 BOM（\ufeff），否则 frontmatter 会被静默判定为缺失。
+        body = content.lstrip("\ufeff").lstrip()
         if not body.startswith("---"):
             return frontmatter
 

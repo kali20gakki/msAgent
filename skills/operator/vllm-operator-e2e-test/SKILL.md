@@ -1,0 +1,158 @@
+---
+name: vllm-operator-e2e-test
+description: Integrate an optimized operator (primarily Triton-Ascend) back into vLLM-Ascend and run end-to-end accuracy + performance validation. Use when an operator has been tuned (e.g. by ops-performance-tuning) and the user asks to validate it inside a real vLLM serving workload — "集成到 vLLM 测试", "回灌 vLLM 验证", "端到端精度性能测试", "算子改完怎么验证". Covers redeploy, unit-level accuracy, E2E golden/loss check, serving throughput, and an operator-speedup→serving-gain projection report. Do not use for pure single-operator benchmarking (use ops-performance-tuning) or for vLLM deployment planning (use msmodeling skills).
+keywords: [vllm, vllm-ascend, e2e, end-to-end, redeploy, accuracy, throughput, projection, triton]
+---
+
+# vLLM-Ascend 算子端到端验证
+
+把优化后的算子**回灌进 vLLM-Ascend 服务**，在真实推理负载下验证「精度不回归 + 性能有收益」，并产出「算子级 speedup × 服务级吞吐/MFU」投射报告。
+
+所有端到端结论必须来自真实 vLLM 服务实测；本 skill 不替代 ops-performance-tuning 的单算子调优，只承接其产物（`comparison.md` + 优化后源码/diff）并完成服务级验证。
+
+## 任务边界
+
+- 算子已通过 ops-performance-tuning 的三道精度门禁、单算子级 `precision=pass`：执行本流程。
+- 单算子级精度未通过：停止，回到 ops-performance-tuning，不进入 E2E。
+- 纯部署规划（吞吐预估、PD 配比、设备选型）：转 msmodeling skills，不在此跑端到端。
+- 非 Triton DSL（Ascend C `.run` / CATLASS / SHMEM）：本 skill 给出回灌指引但默认人工执行，自动化范围以 Triton 为主。
+
+## 必须解析的输入
+
+| 字段 | 获取位置 | 缺失时处理 |
+|---|---|---|
+| DSL（triton / ascendc / ...） | operator-tuner 回传或用户声明 | Triton 为唯一全自动路径，其余降级为指引模式 |
+| 优化后 kernel 源码路径 / diff | operator-tuner 的 `comparison.md`、git diff | 必须有，否则无法回灌 |
+| vLLM-Ascend 工程根目录 | e2e_config.yaml 或用户输入 | 必须有；用于定位 kernel 在源码树中的位置 |
+| 模型路径、tokenizer | e2e_config.yaml 或用户输入 | 启动 vLLM 服务必需 |
+| 服务端口、设备卡号 | e2e_config.yaml（支持 auto 自动选卡）或用户输入，默认 8000 / auto | 多卡时需明确 |
+| golden prompts（可选） | 用户提供或自动构造 | 无 golden 时退回"温度 0 重复生成稳定性 + loss 级对比" |
+| 算子级 baseline/optimized 结果 | operator-tuner 的 result_saver JSON | 用于投射报告的算子级 speedup |
+
+## E2E 配置文件（可选，免重复输入）
+
+闭环多轮迭代时，把环境信息写进工作目录的 `e2e_config.yaml`（模板见
+[assets/e2e_config.example.yaml](assets/e2e_config.example.yaml)，只有 model_path
+必填），用确定性脚本解析（校验 + 默认值 + 按 HBM 占用自动选卡）：
+
+```bash
+python3 <skill_dir>/scripts/resolve_e2e_config.py --config e2e_config.yaml
+# stdout 输出 resolved JSON：serve_command（可直接 setsid nohup 执行）、
+# bench_args（喂给 gen_vllm_bench_cmd.py）、env.ASCEND_RT_VISIBLE_DEVICES
+```
+
+字段：`model_path`（必填）、`tokenizer`、`served_model_name`、`vllm_ascend_root`、
+`npu_devices`（`auto` = 按 npu-smi HBM 占用自动挑空闲卡，也可显式 `2,3`）、`port`（默认
+8000）、`tensor_parallel_size`（默认 2，决定选卡张数）、`serve_args`（gpu_memory_utilization
+等覆写）、`with_profiler_config`（默认 false；profiling 采集轮建议 true）。
+
+优先级：**对话中用户明确给出的值 > e2e_config.yaml > 脚本默认值**。model_path 不存在、
+空闲卡不足时脚本直接报错退出，须按报错修正后再继续。共享集群上卡可能被抢占：serve 启动
+失败且日志含 `Free memory ... less than desired GPU memory utilization` 时，重新解析
+（auto 会换卡）或换一组空闲卡重试。
+
+## 执行流程
+
+### Step 0：建立隔离产物目录
+
+```text
+e2e_artifacts/<operator>/
+├── redeploy.log          # 回灌操作记录（diff 校验、cache 清理、重启）
+├── unit_accuracy/        # 单算子级精度验证产物
+├── e2e_accuracy/         # E2E 精度验证产物（golden 对比 / loss 日志）
+├── e2e_perf/             # E2E 性能采集产物（bench 结果 + ascend_pt）
+└── projection_report.md  # 最终投射报告
+```
+
+### Step 1：回灌（Redeploy）
+
+按 DSL 分支处理，详见 [triton-redeploy-vllm.md](references/triton-redeploy-vllm.md)。
+
+**Triton-Ascend（主路径，全自动）**：
+1. 在 vLLM-Ascend 工程中定位目标 kernel 源码（`grep` 算子名 / kernel 函数名）。
+2. 校验优化后源码已落到工程内（`git diff` 与 operator-tuner 产物对齐）；未落则由用户确认后协助 cp。
+3. **清理 Triton JIT cache**（`check_triton_cache.py --clean`），避免旧 CCE 二进制污染重编译。
+4. 重启 vLLM 服务（`vllm.entrypoints.openai.api_server`），首轮请求触发新 kernel JIT 编译，确认无 `207000` / `Custom hand fail` 启动失败。
+
+**其他 DSL（指引模式，人工执行）**：
+- Ascend C：`bash build.sh --pkg` → `./cann-ops-*-custom_*.run` 安装到 `$ASCEND_HOME_PATH/opp/vendors/<vendor>/` → 重启 vLLM。
+- CATLASS / SHMEM：无现成框架加载路径，给出桥接建议，人工完成后回到本 skill 继续 E2E。
+
+### Step 2：单算子级精度对齐（E2E 前置门禁）
+
+复用 `ascend-fusion-op-replace` 的两段式第一段，详见 [e2e-accuracy-verify.md](references/e2e-accuracy-verify.md)。
+
+构造一组与 vLLM 实际 input shape/dtype **完全一致**的随机 tensor，分别送入：
+- **参考实现**：CPU 侧等价算子（或 `torch` / `torch_npu` 原生 API）
+- **优化算子**：回灌后的 NPU kernel
+
+判定：`Cosine Similarity > 0.999` 或 `MAE < 1e-4`（dtype 自适应容差见 `compare-result-analyzer` 的 `_DTYPE_TOLERANCE`）。
+
+**未通过即停止**，不进入 E2E。语义变更类算子须额外跑边界值 / 异常位型（NaN/Inf）用例。
+
+### Step 3：E2E 精度验证
+
+详见 [e2e-accuracy-verify.md](references/e2e-accuracy-verify.md)。
+
+**有 golden prompts**：用 `vllm bench serve --temperature 0`（确定性生成）跑固定 prompt 集合，对修改前后两次输出做字面/语义对比，要求完全一致或差异在可接受范围（如仅标点差异）。
+
+**无 golden prompts（loss 级范式）**：在 vLLM 启动时打开 loss 日志，跑 ≥50 次推理迭代，对比修改前后 loss 序列，要求：
+- `loss diff ≤ 1%`（参考 `ascend-fusion-op-replace/verification_workflow.md`）。
+- 早期迭代明显发散则提前结束并判定回归。
+
+**校验链审计**（强制，参考 ops-performance-tuning SKILL.md）：跑通 ≠ 校验有效。须确认 golden 生成链真实可用、比对方式是位级还是数值转换、掩码/跳过分支是否真执行。FA 类算子尤其要检查 NaN/Inf 位型是否被"全一致即 pass"掩盖。
+
+### Step 4：E2E 性能验证
+
+详见 [e2e-perf-benchmark.md](references/e2e-perf-benchmark.md)。
+
+1. **启动压测**：`vllm bench serve`（`gen_vllm_bench_cmd.py` 生成命令，参数参考 `msmodeling-optix-param-recommend` 的命令模板），固定 `--temperature 0`、`--num-prompts`、`--max-concurrency`，warmup 至稳态（`--num-warmups 3` 或先跑一轮小 bench）。
+2. **采集 profiling**：服务持续对外提供流量，稳态后 `curl POST /start_profile` → 稳态压测 30–120 s（**窗口时长与请求数预算的定量规则见 [e2e-perf-benchmark.md §3.1](references/e2e-perf-benchmark.md)，bench 总时长必须覆盖采集窗口，> 300 s 禁止）→ `curl POST /stop_profile` 落盘 `ascend_pt/`（HTTP API 范式来自 `ascend-profiler-collect-adaption/inference_best_practices.md`）。
+3. **解析算子级 MFU**：从 `ascend_pt/ASCEND_PROFILER_OUTPUT/` 解析目标算子前后 MFU（复用 `op-mfu-profiler` 的解析逻辑）。
+4. **记录服务级吞吐/延迟**：从 `vllm bench serve` 的 `--save-result` JSON 提取 throughput / mean_ttft / mean_itl / mean_tps。
+
+### Step 5：投射报告
+
+`e2e_projection_report.py` 汇总四级证据，产出 `projection_report.md`：
+
+```text
+## 端到端调优收益报告 — 算子 <name> vLLM 集成验证
+
+### 算子级收益（来自 ops-performance-tuning）
+- kernel_avg_us: 24.0 → 15.0, speedup 1.60x, precision pass
+
+### 单算子级精度对齐
+- Cosine Similarity: 0.9998, MAE: 3e-5 [pass]
+
+### E2E 精度
+- golden prompt 输出一致率: 100% (50/50) [pass]
+- / loss diff: 0.3% (≤1% 阈值) [pass]
+
+### E2E 性能
+- serving throughput: 1200 tok/s → 1380 tok/s (+15.0%)
+- mean TTFT: 85ms → 78ms (-8.2%)
+- 算子 MFU: 0.42 → 0.55 (+31.0%)
+
+### 投射结论
+- 算子 1.60x → 服务吞吐 +15.0%（非完全线性：算子占总耗时 28%，收益被通信/调度稀释）
+- 精度未回归
+- 下一轮建议：<建议>
+```
+
+## 失败分流与禁止事项
+
+| 失败 | 处理 |
+|---|---|
+| Triton JIT 207000 / `Custom hand fail` | 停止；读 `compile-triton.md §2.7` 排障，多为版本配套问题，不在此调优 |
+| 单算子级精度未对齐 | 停止；回 ops-performance-tuning 修 kernel |
+| E2E 精度回归 | 回滚 kernel 源码，复跑确认回到基线，记录回归现象 |
+| E2E 性能无收益或劣化 | 不宣称收益；检查是否被噪声淹没（±5% 噪声带，参考 ops-performance-tuning）；仍无收益则标注"算子收益未投射到服务级" |
+
+禁止：单算子级未对齐就进 E2E；跳过校验链审计；跨 vLLM 版本 / 模型 / 设备 / 并行策略比较；照搬单算子加速比当服务级收益；只展示最快样本。
+
+## 红线
+
+- **改源码必须经用户确认**：回灌涉及改 vLLM-Ascend 工程源码，改动前向用户回显 diff 并获确认。
+- **原 vLLM 业务逻辑不变**：只替换目标 kernel，不改调度/采样/批处理逻辑。
+- **成本控制**：E2E 压测耗时高，每轮需用户确认；用有限 prompt 数 + 短采集窗口控成本。
+- **精度优先于性能**：精度未通过时禁止继续性能验证。

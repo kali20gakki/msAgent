@@ -31,6 +31,7 @@ metadata:
     - EP_ACT_GATE
     - 多卡并行
     - 激活值余弦相似度门禁
+---
 
 # EP 并行适配 Skill（适配层）
 

@@ -1,0 +1,39 @@
+# e2e_config.yaml 示例 — vllm-operator-e2e-test 闭环环境配置（可选）
+#
+# 放在工作目录（msagent 启动处）即可；agent 会用 scripts/resolve_e2e_config.py
+# 解析（校验 + 默认值 + 自动选卡）。对话中用户明确给出的值优先于本文件。
+# 只有 model_path 必填，其余全部可省略。
+
+# 【必填】模型路径（HF snapshot 目录）
+model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
+
+# 【可选】tokenizer 路径，默认 = model_path
+# tokenizer: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
+
+# 【可选】对外服务名，默认 = model_path 的 basename
+# served_model_name: Qwen3.5-35B-A3B
+
+# 【可选】vLLM-Ascend 工程根目录（回灌改 kernel 时定位源码树用）
+# vllm_ascend_root: /vllm-workspace/vllm-ascend
+
+# 【可选】NPU 卡号："auto"（按 HBM 占用自动挑空闲卡）或显式 "2,3"；默认 auto
+# npu_devices: auto
+
+# 【可选】服务端口，默认 8000
+# port: 8000
+
+# 【可选】TP 并行度（同时决定自动选卡张数），默认 2
+# tensor_parallel_size: 2
+
+# 【可选】vllm serve 参数覆写（以下为脚本默认值）
+# serve_args:
+#   dtype: auto
+#   gpu_memory_utilization: 0.85
+#   max_model_len: 5120
+#   max_num_batched_tokens: 8192
+#   max_num_seqs: 8
+#   block_size: 16
+
+# 【可选】是否在 serve 命令里附带 --profiler-config（采集轮建议 true），默认 false
+# with_profiler_config: true
+# profiler_output_dir: ./model_profiler/e2e_pf

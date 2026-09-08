@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""生成端到端调优投射报告：算子级 speedup × 服务级吞吐/MFU 变化。
+
+读 baseline 和 optimized 两份结果 JSON，汇总四级证据（算子级 / 单算子精度 / E2E 精度 / E2E 性能），
+产出 markdown 投射报告。不夸大收益，明确标注"非完全线性投射"的原因。
+
+用法:
+  python3 scripts/e2e_projection_report.py \\
+      --op matmul \\
+      --operator-baseline operator_tuning/baseline/baseline_board_*.json \\
+      --operator-optimized operator_tuning/round-01/optimized_board_*.json \\
+      --unit-accuracy unit_accuracy/verify.json \\
+      --e2e-accuracy e2e_accuracy/golden_compare.json \\
+      --e2e-perf-baseline e2e_perf/baseline/bench_results.json \\
+      --e2e-perf-optimized e2e_perf/optimized/bench_results.json \\
+      --output e2e_artifacts/matmul/projection_report.md
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def load_json(path: str) -> dict:
+    p = Path(path)
+    if not p.exists():
+        print(f"[WARN] 未找到 {path}，该级证据标记为缺失", file=sys.stderr)
+        return {}
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def safe_get(d: dict, *keys, default=None):
+    """按顺序取第一个非 None 的键（fallback 语义，非嵌套查找）。"""
+    for k in keys:
+        if isinstance(d, dict):
+            v = d.get(k)
+            if v is not None:
+                return v
+    return default
+
+
+def pct_change(before, after):
+    if before is None or after is None or before == 0:
+        return None
+    return (after - before) / before * 100.0
+
+
+def speedup(before, after):
+    if before is None or after is None or after == 0:
+        return None
+    return before / after
+
+
+def fmt_pct(v, unit="%", higher_better=True):
+    if v is None:
+        return "N/A"
+    sign = "+" if v >= 0 else ""
+    tag = "" if higher_better else ""
+    return f"{sign}{v:.1f}{unit}{tag}"
+
+
+def fmt_x(v, higher_better=True):
+    if v is None:
+        return "N/A"
+    return f"{v:.2f}x"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Generate E2E projection report")
+    parser.add_argument("--op", required=True, help="算子名")
+    parser.add_argument("--operator-baseline", required=True, help="算子级 baseline result JSON")
+    parser.add_argument("--operator-optimized", required=True, help="算子级 optimized result JSON")
+    parser.add_argument("--unit-accuracy", default=None, help="单算子级精度验证 JSON")
+    parser.add_argument("--e2e-accuracy", default=None, help="E2E 精度验证 JSON")
+    parser.add_argument("--e2e-perf-baseline", required=True, help="E2E 性能 baseline JSON (vllm bench)")
+    parser.add_argument("--e2e-perf-optimized", required=True, help="E2E 性能 optimized JSON (vllm bench)")
+    parser.add_argument("--op-mfu-baseline", default=None, help="算子 MFU baseline (可选)")
+    parser.add_argument("--op-mfu-optimized", default=None, help="算子 MFU optimized (可选)")
+    parser.add_argument("--output", required=True, help="报告输出路径 (markdown)")
+    args = parser.parse_args()
+
+    op_b = load_json(args.operator_baseline)
+    op_o = load_json(args.operator_optimized)
+    unit = load_json(args.unit_accuracy) if args.unit_accuracy else {}
+    e2e_acc = load_json(args.e2e_accuracy) if args.e2e_accuracy else {}
+    perf_b = load_json(args.e2e_perf_baseline)
+    perf_o = load_json(args.e2e_perf_optimized)
+    mfu_b = load_json(args.op_mfu_baseline) if args.op_mfu_baseline else {}
+    mfu_o = load_json(args.op_mfu_optimized) if args.op_mfu_optimized else {}
+
+    op_time_b = safe_get(op_b, "kernel_avg_us")
+    op_time_o = safe_get(op_o, "kernel_avg_us")
+    op_prec_b = safe_get(op_b, "precision", default="?")
+    op_prec_o = safe_get(op_o, "precision", default="?")
+    op_speedup = speedup(op_time_b, op_time_o)
+
+    unit_cosine = safe_get(unit, "cosine_similarity")
+    unit_mae = safe_get(unit, "max_diff", "max_abs_err")
+    unit_pass = safe_get(unit, "passed", default="?")
+
+    e2e_acc_match = safe_get(e2e_acc, "match_rate")
+    e2e_acc_loss_diff = safe_get(e2e_acc, "loss_diff_pct")
+    e2e_acc_pass = safe_get(e2e_acc, "passed", default="?")
+
+    # vllm bench serve 结果 JSON 的真实字段：request_throughput / output_throughput /
+    # total_token_throughput / mean_ttft_ms / mean_itl_ms（旧字段名作兜底）。
+    thr_b = safe_get(perf_b, "output_throughput", "total_token_throughput", "request_throughput", "throughput")
+    thr_o = safe_get(perf_o, "output_throughput", "total_token_throughput", "request_throughput", "throughput")
+    ttft_b = safe_get(perf_b, "mean_ttft_ms", "mean_ttft")
+    ttft_o = safe_get(perf_o, "mean_ttft_ms", "mean_ttft")
+    itl_b = safe_get(perf_b, "mean_itl_ms", "mean_itl")
+    itl_o = safe_get(perf_o, "mean_itl_ms", "mean_itl")
+    thr_pct = pct_change(thr_b, thr_o)
+    ttft_pct = pct_change(ttft_b, ttft_o)
+    itl_pct = pct_change(itl_b, itl_o)
+
+    mfu_b_v = safe_get(mfu_b, "mfu")
+    mfu_o_v = safe_get(mfu_o, "mfu")
+    mfu_pct = pct_change(mfu_b_v, mfu_o_v)
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+    lines = [
+        f"# 端到端调优收益报告 — 算子 {args.op} vLLM 集成验证",
+        f"",
+        f"> 生成时间 {ts}。所有结论来自真实 vLLM 服务实测。",
+        f"",
+        f"## 算子级收益（来自 ops-performance-tuning）",
+        f"- kernel_avg_us: {op_time_b} → {op_time_o}",
+        f"- speedup: {fmt_x(op_speedup)}",
+        f"- precision: baseline={op_prec_b}, optimized={op_prec_o}",
+        f"",
+        f"## 单算子级精度对齐（E2E 前置门禁）",
+    ]
+    if unit:
+        lines += [
+            f"- Cosine Similarity: {unit_cosine}",
+            f"- MAE: {unit_mae}",
+            f"- 判定: {unit_pass}",
+        ]
+    else:
+        lines.append("- [缺失] 未提供单算子级精度验证 JSON")
+    lines.append("")
+
+    lines += [f"## E2E 精度（服务级）"]
+    if e2e_acc:
+        if e2e_acc_match is not None:
+            lines.append(f"- golden prompt 输出一致率: {e2e_acc_match}%")
+        if e2e_acc_loss_diff is not None:
+            lines.append(f"- loss diff: {e2e_acc_loss_diff}%（≤1% 阈值）")
+        lines.append(f"- 判定: {e2e_acc_pass}")
+    else:
+        lines.append("- [缺失] 未提供 E2E 精度验证 JSON")
+    lines.append("")
+
+    lines += [f"## E2E 性能（vLLM bench serve + HTTP API profiler）"]
+    lines += [
+        f"- serving throughput: {thr_b} → {thr_o} tok/s ({fmt_pct(thr_pct)})",
+        f"- mean TTFT: {ttft_b} → {ttft_o} ms ({fmt_pct(ttft_pct, higher_better=False)})",
+        f"- mean ITL: {itl_b} → {itl_o} ms ({fmt_pct(itl_pct, higher_better=False)})",
+    ]
+    if mfu_b or mfu_o:
+        lines.append(f"- 算子 MFU: {mfu_b_v} → {mfu_o_v} ({fmt_pct(mfu_pct)})")
+    lines.append("")
+
+    lines += [f"## 投射结论"]
+    parts = []
+    if op_speedup is not None and thr_pct is not None:
+        parts.append(f"算子 {fmt_x(op_speedup)} → 服务吞吐 {fmt_pct(thr_pct)}")
+        if op_speedup > 1 and thr_pct < (op_speedup - 1) * 100 * 0.5:
+            parts.append("非完全线性投射：算子收益被通信/调度/其他算子稀释（算子占总耗时占比不足）")
+    else:
+        parts.append("算子级或服务级数据缺失，无法计算投射")
+    lines.append("- " + "；".join(parts))
+
+    if e2e_acc_pass is not None and e2e_acc_pass != "pass" and e2e_acc_pass is not True:
+        lines.append("- ⚠ 精度回归，性能收益不成立，须回滚")
+    else:
+        lines.append("- 精度未回归")
+    lines.append("")
+
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"Projection report saved: {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
