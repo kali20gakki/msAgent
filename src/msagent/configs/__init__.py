@@ -35,6 +35,7 @@ from msagent.configs.agent import (
 )
 from msagent.configs.approval import (
     ApprovalMode,
+    NonInteractiveApproval,
     InterruptOnRule,
     ToolDecision,
     ToolDecisionRule,
@@ -99,6 +100,7 @@ __all__ = [
     "NetworkConfig",
     # Approval
     "ApprovalMode",
+    "NonInteractiveApproval",
     "InterruptOnRule",
     "ToolDecision",
     "ToolDecisionRule",

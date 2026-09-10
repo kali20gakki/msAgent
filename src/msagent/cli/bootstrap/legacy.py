@@ -13,7 +13,7 @@ from rich.table import Table
 from msagent.cli.bootstrap.chat import handle_chat_command
 from msagent.cli.bootstrap.initializer import initializer
 from msagent.cli.theme import console
-from msagent.configs import ApprovalMode
+from msagent.configs import ApprovalMode, NonInteractiveApproval
 from msagent.configs.llm import LLMProvider
 from msagent.core.constants import APP_NAME
 
@@ -67,6 +67,9 @@ Optional arguments:
       --timer                              Enable startup timing.
   -am, --approval-mode {semi-active,active,aggressive}
                                            Tool approval mode [default: active]
+      --noninteractive-approval {approve,reject,error}
+                                           Behavior for unanswerable approval interrupts in
+                                           non-interactive (one-shot) sessions [default: approve]
       --trace-jsonl <FILE>                 Write JSONL trace events to this file.
 
 Examples:
@@ -307,6 +310,16 @@ def _add_runtime_options(parser: argparse.ArgumentParser, *, include_timer: bool
         help="Tool approval mode (default: active)",
     )
     parser.add_argument(
+        "--noninteractive-approval",
+        choices=[mode.value for mode in NonInteractiveApproval],
+        default=NonInteractiveApproval.APPROVE.value,
+        help=(
+            "Behavior for unanswerable approval interrupts in non-interactive "
+            "(one-shot/nohup) sessions (default: approve). Explicit "
+            "always_reject/always_approve decision rules always take precedence."
+        ),
+    )
+    parser.add_argument(
         "--trace-jsonl",
         default=None,
         help="Write JSONL trace events to this file",
@@ -339,6 +352,7 @@ async def _handle_chat(args: argparse.Namespace) -> int:
         timer=args.timer,
         server=False,
         approval_mode=args.approval_mode,
+        noninteractive_approval=args.noninteractive_approval,
         verbose=args.verbose,
         stream=args.stream,
         trace_jsonl=args.trace_jsonl,

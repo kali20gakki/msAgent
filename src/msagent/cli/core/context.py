@@ -7,7 +7,7 @@ from pydantic import BaseModel
 
 from msagent.cli.bootstrap.initializer import initializer
 from msagent.cli.bootstrap.timer import timer
-from msagent.configs import ApprovalMode, LLMProvider
+from msagent.configs import ApprovalMode, LLMProvider, NonInteractiveApproval
 from msagent.audit import resolve_audit_log_enabled
 from msagent.core.logging import get_logger
 
@@ -25,6 +25,7 @@ class Context(BaseModel):
     working_dir: Path
     state_dir: Path | None = None
     approval_mode: ApprovalMode = ApprovalMode.ACTIVE
+    noninteractive_approval: NonInteractiveApproval = NonInteractiveApproval.APPROVE
     bash_mode: bool = False
     current_input_tokens: int | None = None
     current_output_tokens: int | None = None
@@ -67,6 +68,7 @@ class Context(BaseModel):
         working_dir: Path,
         stream_output: bool = True,
         trace_jsonl: Path | None = None,
+        noninteractive_approval: NonInteractiveApproval | None = None,
     ) -> "Context":
         """Create context and populate from agent config."""
         with timer("Load agent config"):
@@ -107,6 +109,7 @@ class Context(BaseModel):
             working_dir=working_dir,
             state_dir=initializer.get_project_paths(working_dir).root,
             approval_mode=approval_mode or ApprovalMode.ACTIVE,
+            noninteractive_approval=noninteractive_approval or NonInteractiveApproval.APPROVE,
             context_window=llm_config.context_window,
             recursion_limit=agent_config.recursion_limit,
             tool_output_max_tokens=tool_output_max_tokens,
