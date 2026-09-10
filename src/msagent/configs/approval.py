@@ -40,6 +40,19 @@ class ApprovalMode(str, Enum):
     AGGRESSIVE = "aggressive"  # Most permissive interactive mode
 
 
+class NonInteractiveApproval(str, Enum):
+    """Behavior when a HITL approval interrupt cannot be answered (non-interactive/one-shot sessions).
+
+    Only applies to unresolved "ask" decisions after session rules and
+    decision_rules have been consulted; explicit always_reject/always_approve
+    rules always take precedence over this fallback.
+    """
+
+    APPROVE = "approve"  # auto-approve with a warning (automation-friendly)
+    REJECT = "reject"  # auto-reject (strict mode)
+    ERROR = "error"  # fail the session loudly
+
+
 class ToolApprovalRule(BaseModel):
     """Legacy rule for approving/denying specific tool calls."""
 

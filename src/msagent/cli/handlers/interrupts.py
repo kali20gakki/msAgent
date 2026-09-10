@@ -22,7 +22,7 @@ from msagent.cli.ui.shared import (
     create_prompt_style,
 )
 from msagent.audit.user_interaction import build_user_response_fields
-from msagent.configs import ToolApprovalConfig, ToolDecisionRule
+from msagent.configs import NonInteractiveApproval, ToolApprovalConfig, ToolDecisionRule
 from msagent.core.logging import get_logger
 from msagent.middlewares.approval import InterruptPayload
 
@@ -30,6 +30,11 @@ if TYPE_CHECKING:
     from langgraph.types import Interrupt
 
 logger = get_logger(__name__)
+
+
+class NonInteractiveApprovalError(RuntimeError):
+    """Raised when a non-interactive session refuses to auto-resolve an approval
+    interrupt under the ``--noninteractive-approval=error`` policy."""
 
 
 class HITLActionRequest(TypedDict):
@@ -82,6 +87,7 @@ class InterruptHandler:
             if len(interrupt_data) == 1:
                 interrupt = interrupt_data[0]
                 choice, user_interacted = await self._get_choice(interrupt)
+                choice = self._noninteractive_fallback(interrupt, choice)
                 if choice is not None and user_interacted:
                     self._record_user_response(interrupt, choice)
                 return choice
@@ -90,6 +96,7 @@ class InterruptHandler:
             resume_dict = {}
             for interrupt in interrupt_data:
                 choice, user_interacted = await self._get_choice(interrupt)
+                choice = self._noninteractive_fallback(interrupt, choice)
                 if choice is not None:
                     resume_dict[interrupt.id] = choice
                     if user_interacted:
@@ -97,10 +104,79 @@ class InterruptHandler:
 
             return resume_dict if resume_dict else None
 
+        except NonInteractiveApprovalError:
+            # error 策略要求显式失败：向上传播终止会话，不得降级为 None。
+            raise
         except Exception as e:
             console.print_error(f"Error handling interrupt: {e}")
             console.print("")
             return None
+
+    def _noninteractive_fallback(self, interrupt: Interrupt, choice: Any) -> Any:
+        """非交互会话（one-shot / nohup，stdin 非 tty）无法应答审批。
+
+        此时 _prompt_from_options 因 EOF 返回 None，若把 None 回灌给 HITL
+        中间件会触发 'NoneType' object is not subscriptable 使整个会话崩溃。
+        按 session 的 noninteractive_approval 策略处置未应答的 ask 审批
+        （默认 approve；reject 为严格模式；error 显式失败）。
+        显式的 always_reject / always_approve 决策规则优先生效，不会进入本分支。
+        """
+        if choice is not None or sys.stdin.isatty():
+            return choice
+        value = getattr(interrupt, "value", None)
+
+        policy = self._resolve_noninteractive_policy()
+        if policy == NonInteractiveApproval.ERROR:
+            raise NonInteractiveApprovalError(
+                "Non-interactive session hit an unanswerable approval interrupt "
+                "(--noninteractive-approval=error); failing by policy."
+            )
+
+        if isinstance(value, dict) and "action_requests" in value:
+            actions = value.get("action_requests") or []
+            if not actions:
+                return None
+            if policy == NonInteractiveApproval.REJECT:
+                logger.warning(
+                    "Non-interactive session: auto-REJECTING %d pending tool call(s).",
+                    len(actions),
+                )
+                return {
+                    "decisions": [
+                        {
+                            "type": "reject",
+                            "message": "Rejected by non-interactive approval policy.",
+                        }
+                        for _ in actions
+                    ]
+                }
+            logger.warning(
+                "Non-interactive session: auto-approving %d pending tool call(s).",
+                len(actions),
+            )
+            return {"decisions": [{"type": "approve"} for _ in actions]}
+        if isinstance(value, dict) and "question" in value:
+            options = list(value.get("options") or [])
+            if not options:
+                return None
+            if policy == NonInteractiveApproval.REJECT:
+                logger.warning("Non-interactive session: auto-rejecting question-style interrupt.")
+                return None
+            logger.warning("Non-interactive session: auto-choosing first option %r.", options[0])
+            return options[0]
+        return None
+
+    def _resolve_noninteractive_policy(self) -> NonInteractiveApproval:
+        """Resolve the non-interactive approval policy from the session context."""
+        raw = getattr(self.session.context, "noninteractive_approval", None)
+        if isinstance(raw, NonInteractiveApproval):
+            return raw
+        if isinstance(raw, str):
+            try:
+                return NonInteractiveApproval(raw)
+            except ValueError:
+                pass
+        return NonInteractiveApproval.APPROVE
 
     def _record_user_response(self, interrupt: Interrupt, resume_value: Any) -> None:
         """Append a ``user.response`` audit event for one interrupt answer."""

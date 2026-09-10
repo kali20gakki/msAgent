@@ -69,6 +69,34 @@ def fmt_x(v, higher_better=True):
     return f"{v:.2f}x"
 
 
+def interpret_pass(passed, total=None, failed=None):
+    """把 passed 字段的多种真实形态归一为 pass/fail/未知。
+
+    接受：bool、"pass"/"fail"、数字（计数，需配 total 或 failed 才可判定）。
+    返回 (判定字符串, 展示文本)。
+    """
+    if passed is None:
+        return None, "未知"
+    if isinstance(passed, bool):
+        return ("pass" if passed else "fail"), ("pass" if passed else "fail")
+    if isinstance(passed, str):
+        low = passed.strip().lower()
+        if low in ("pass", "passed", "true", "ok"):
+            return "pass", passed
+        if low in ("fail", "failed", "false"):
+            return "fail", passed
+        return None, passed
+    if isinstance(passed, (int, float)):
+        if total is not None and total:
+            verdict = "pass" if passed >= total else "fail"
+            return verdict, f"{passed}/{total} [{verdict}]"
+        if failed is not None:
+            verdict = "pass" if failed == 0 else "fail"
+            return verdict, f"{passed} passed, {failed} failed [{verdict}]"
+        return None, str(passed)
+    return None, str(passed)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Generate E2E projection report")
     parser.add_argument("--op", required=True, help="算子名")
@@ -98,13 +126,28 @@ def main() -> int:
     op_prec_o = safe_get(op_o, "precision", default="?")
     op_speedup = speedup(op_time_b, op_time_o)
 
-    unit_cosine = safe_get(unit, "cosine_similarity")
-    unit_mae = safe_get(unit, "max_diff", "max_abs_err")
-    unit_pass = safe_get(unit, "passed", default="?")
+    unit_cosine = safe_get(unit, "cosine_similarity", "cosine")
+    unit_mae = safe_get(unit, "max_diff", "max_abs_err", "mae")
+    unit_verdict, unit_pass_disp = interpret_pass(
+        safe_get(unit, "passed", "pass"),
+        total=safe_get(unit, "total"),
+        failed=safe_get(unit, "failed"))
 
     e2e_acc_match = safe_get(e2e_acc, "match_rate")
     e2e_acc_loss_diff = safe_get(e2e_acc, "loss_diff_pct")
-    e2e_acc_pass = safe_get(e2e_acc, "passed", default="?")
+    e2e_acc_verdict, e2e_acc_pass_disp = interpret_pass(
+        safe_get(e2e_acc, "passed", "pass"),
+        total=safe_get(e2e_acc, "total"),
+        failed=safe_get(e2e_acc, "failed"))
+    # match_rate / loss_diff 也能判定：一致率 100% 或 loss diff ≤1% 视为 pass（无显式 passed 时）
+    if e2e_acc_verdict is None and e2e_acc:
+        if e2e_acc_match is not None:
+            e2e_acc_verdict = "pass" if e2e_acc_match >= 100.0 else (
+                "fail" if e2e_acc_match < 99.0 else None)
+        elif e2e_acc_loss_diff is not None:
+            e2e_acc_verdict = "pass" if e2e_acc_loss_diff <= 1.0 else "fail"
+        if e2e_acc_verdict is not None:
+            e2e_acc_pass_disp = e2e_acc_verdict
 
     # vllm bench serve 结果 JSON 的真实字段：request_throughput / output_throughput /
     # total_token_throughput / mean_ttft_ms / mean_itl_ms（旧字段名作兜底）。
@@ -140,7 +183,7 @@ def main() -> int:
         lines += [
             f"- Cosine Similarity: {unit_cosine}",
             f"- MAE: {unit_mae}",
-            f"- 判定: {unit_pass}",
+            f"- 判定: {unit_pass_disp}",
         ]
     else:
         lines.append("- [缺失] 未提供单算子级精度验证 JSON")
@@ -152,7 +195,7 @@ def main() -> int:
             lines.append(f"- golden prompt 输出一致率: {e2e_acc_match}%")
         if e2e_acc_loss_diff is not None:
             lines.append(f"- loss diff: {e2e_acc_loss_diff}%（≤1% 阈值）")
-        lines.append(f"- 判定: {e2e_acc_pass}")
+        lines.append(f"- 判定: {e2e_acc_pass_disp}")
     else:
         lines.append("- [缺失] 未提供 E2E 精度验证 JSON")
     lines.append("")
@@ -177,10 +220,12 @@ def main() -> int:
         parts.append("算子级或服务级数据缺失，无法计算投射")
     lines.append("- " + "；".join(parts))
 
-    if e2e_acc_pass is not None and e2e_acc_pass != "pass" and e2e_acc_pass is not True:
+    if e2e_acc_verdict == "fail":
         lines.append("- ⚠ 精度回归，性能收益不成立，须回滚")
-    else:
+    elif e2e_acc_verdict == "pass":
         lines.append("- 精度未回归")
+    else:
+        lines.append("- 精度判定：未知（缺少可判定的精度字段）")
     lines.append("")
 
     out = Path(args.output)

@@ -38,9 +38,20 @@ def is_windows_absolute_path(path: str) -> bool:
     return bool(_WINDOWS_DRIVE_ABSOLUTE_RE.match(path) or _WINDOWS_UNC_ABSOLUTE_RE.match(path))
 
 
+def _safe_expanduser(path: str) -> Path:
+    """expanduser 的防御封装："~xxx" 且 xxx 不是真实用户/家目录时，
+    pathlib 会抛 RuntimeError("Could not determine home directory.")；
+    消息文本里的 "~4-5%" 这类 token 不应让调用方崩溃，按未展开原值处理。
+    """
+    try:
+        return Path(path).expanduser()
+    except (OSError, RuntimeError):
+        return Path(path)
+
+
 def is_absolute_path_like(path: str) -> bool:
-    """Check whether a path should be treated as absolute across platforms."""
-    expanded = Path(path).expanduser()
+    """Check whether a path string should be treated as absolute across platforms."""
+    expanded = _safe_expanduser(path)
     return expanded.is_absolute() or path.startswith("/") or is_windows_absolute_path(path)
 
 
@@ -56,7 +67,7 @@ def resolve_path(working_dir: str, path: str) -> Path:
     if path == "/":
         return working_path
 
-    expanded_path = Path(path).expanduser()
+    expanded_path = _safe_expanduser(path)
     is_absolute = is_absolute_path_like(path)
 
     if is_absolute:

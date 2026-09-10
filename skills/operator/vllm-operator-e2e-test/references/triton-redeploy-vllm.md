@@ -76,13 +76,18 @@ python3 -m vllm.entrypoints.openai.api_server \
 | `207000 This feature is not supported` + plog `Custom hand fail! name=<kernel>` | 后端不支持该 SoC，或开发中 fork 的 codegen 不完整 | 换配套组合或换正式 release 后端；**不要在此状态调性能** |
 | 新 API 缺失（如 `tl.insert_slice`） | 工具链版本不足 | 升级/源码构建；属开发工作非调优，标记 BLOCKED |
 
-## 4. 其他 DSL 回灌指引（人工执行）
+## 4. 按来源仓/DSL 回灌指引
 
-| DSL | 回灌步骤 |
+除 Triton 外的回灌路径（多数需人工执行，完成后回到本 skill 继续 Step 2–5）：
+
+| 算子来源 / DSL | 回灌步骤 |
 |---|---|
-| Ascend C | `bash build.sh --pkg` → `cd build_out && ./cann-ops-*-custom_*.run`（安装到 `$ASCEND_HOME_PATH/opp/vendors/<vendor>/`）→ 确认 `CUST_OPS_PATHS` → 重启 vLLM |
+| vllm / vllm-ascend **Python 层**（torch 调用编排，如缓存化、消除冗余转置/切片） | 改工程源码 → 重启服务。editable 安装（`pip install -e`）改完即生效；正式安装需 `pip install --force-reinstall` 或重装该包。无编译产物、无 JIT cache 问题 |
+| **CANN 内置算子**（kernel 在 CANN/opp 内） | 须用户提供 CANN 或 cann-ops 源码仓 → 在源码副本上按其构建流程编译（版本须与本机 CANN 配套）→ 安装到本机 CANN 环境 → 重启 vLLM。最重路径：无源码时不满足调优准入，只输出定位建议 |
+| **vllm-ascend AscendC 算子**（源在仓内 `csrc/<域>/<op>/`，如 attention、moe、gmm） | 改 op_kernel/op_host 源码 → `bash csrc/build_aclnn.sh <root> <soc>`（支持 `CUSTOM_OPS` 环境变量单算子增量构建）或 `csrc/build.sh --pkg` → 构建产物同步到 `vllm_ascend/_cann_ops_custom/vendors/custom_transformer/`（运行时由 `bootstrap_custom_op_env` 经 `ASCEND_CUSTOM_OPP_PATH` 加载）→ 重启 vLLM。torch adapter `_C_ascend.so` 仅在 aclnn 接口签名变化时才需重编。**回退**：`_cann_ops_custom/` 在 vllm-ascend 仓内受 git 版本管理，`git -C <vllm-ascend-root> checkout -- vllm_ascend/_cann_ops_custom/ csrc/` 即恢复；或从干净 HEAD 重新构建安装后复测确认回到基线水平（回退后必须复跑，验证回滚干净） |
+| **独立 Ascend C 工程**（仓外） | `bash build.sh --pkg` → `cd build_out && ./cann-ops-*-custom_*.run`（安装到 `$ASCEND_HOME_PATH/opp/vendors/<vendor>/`）→ 确认 `CUST_OPS_PATHS` → 重启 vLLM |
 | TileLang | 改源码即生效（同 Triton）；或 `generate_source()` 导出 Ascend C 源码后走 Ascend C 流程 |
 | PyPTO | 删旧图缓存 → 重建图 → 重启 |
 | CATLASS / SHMEM | 无现成框架加载路径，需写 PyBind 桥接或替换 HCCL 调用点，人工完成后回本 skill |
 
-这些 DSL 回灌后，后续 Step 2-5 的 E2E 验证流程相同。
+这些来源回灌后，后续 Step 2-5 的 E2E 验证流程相同。改源码前一律向用户回显 diff 并确认；回灌操作（diff 校验、编译/安装命令、重启记录）写入 `e2e_artifacts/<operator>/redeploy.log`。

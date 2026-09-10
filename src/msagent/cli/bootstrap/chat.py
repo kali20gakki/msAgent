@@ -19,6 +19,7 @@ async def handle_chat_command(args) -> int:
             approval_mode=args.approval_mode,
             stream_output=getattr(args, "stream", True),
             trace_jsonl=Path(args.trace_jsonl) if getattr(args, "trace_jsonl", None) else None,
+            noninteractive_approval=getattr(args, "noninteractive_approval", None),
         )
 
         session = Session(context)

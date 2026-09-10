@@ -44,6 +44,9 @@ def build_command(args: argparse.Namespace) -> list[str]:
         cmd += ["--seed", str(args.seed)]
     if args.result_filename:
         cmd += ["--result-filename", args.result_filename]
+    if args.num_warmups is not None:
+        # warmup 请求不计入结果；排除 JIT/KV 预热后再进采集窗口（e2e-perf-benchmark.md §3.1）
+        cmd += ["--num-warmups", str(args.num_warmups)]
     if args.mode == "golden":
         # golden 对比需要逐请求输出（generated_texts），不带 --save-detailed 时
         # vllm bench 会从结果 JSON 中删除 generated_texts 字段，导致前后无法比对。
@@ -87,6 +90,8 @@ def main() -> int:
     parser.add_argument("--presence-penalty", type=float, default=None, help="采样存在惩罚（触发 Triton penalties kernel）")
     parser.add_argument("--repetition-penalty", type=float, default=None, help="采样重复惩罚（触发 Triton penalties kernel）")
     parser.add_argument("--seed", type=int, default=0, help="随机种子，固定后前后两轮 prompt 完全一致（默认 0）")
+    parser.add_argument("--num-warmups", type=int, default=None,
+                        help="warmup 请求数（不采集、不计结果；profiling 采集轮建议 3，e2e-perf-benchmark.md §3.1）")
     parser.add_argument("--result-filename", default=None,
                         help="结果文件名（默认 golden_bench.json / perf_bench.json，便于前后两轮定位）")
     parser.add_argument("--result-dir", required=True, help="结果输出目录")
