@@ -74,9 +74,13 @@ e2e_artifacts/<operator>/
 3. **清理 Triton JIT cache**（`check_triton_cache.py --clean`），避免旧 CCE 二进制污染重编译。
 4. 重启 vLLM 服务（`vllm.entrypoints.openai.api_server`），首轮请求触发新 kernel JIT 编译，确认无 `207000` / `Custom hand fail` 启动失败。
 
-**其他 DSL（指引模式，人工执行）**：
-- Ascend C：`bash build.sh --pkg` → `./cann-ops-*-custom_*.run` 安装到 `$ASCEND_HOME_PATH/opp/vendors/<vendor>/` → 重启 vLLM。
-- CATLASS / SHMEM：无现成框架加载路径，给出桥接建议，人工完成后回到本 skill 继续 E2E。
+**其他来源/DSL（指引模式，人工执行）**——完整矩阵见 [triton-redeploy-vllm.md §4](references/triton-redeploy-vllm.md)：
+
+- vllm / vllm-ascend **Python 层**：改工程源码 → 重启服务（editable 安装即时生效，无需编译）。
+- vllm-ascend **AscendC 算子**（`csrc/` 下）：改源码 → `build_aclnn.sh`（支持单算子增量构建）或 `build.sh --pkg` → 产物同步 `vllm_ascend/_cann_ops_custom/vendors/` → 重启（torch adapter 仅在 aclnn 接口变化时重编）。
+- **CANN 内置算子**：须用户提供 CANN/cann-ops 源码仓，按其构建流程编译安装后重启；无源码不满足调优准入。
+- 独立 Ascend C 工程：`bash build.sh --pkg` → `./cann-ops-*-custom_*.run` 安装到 `$ASCEND_HOME_PATH/opp/vendors/<vendor>/` → 重启 vLLM。
+- TileLang / PyPTO / CATLASS / SHMEM：见 §4 指引。
 
 ### Step 2：单算子级精度对齐（E2E 前置门禁）
 

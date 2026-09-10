@@ -62,6 +62,18 @@ curl -X POST http://localhost:<port>/stop_profile
 
 落盘位置：`ASCEND_PROFILER_OUTPUT/`（见 `ascend-profiler-collect-adaption/SKILL.md` 交付件校验）。
 
+**离线解析（必做）**：stop_profile 落盘的 ascend_pt 是 CANN 原始数据（`PROF_*` 目录），
+服务进程内不能解析（torch_npu 提示 "cannot be parsed during the daemon process"），
+必须另起进程离线解析后才生成 `ASCEND_PROFILER_OUTPUT/`（op_statistic.csv、
+kernel_details.csv、trace_view.json、analysis.db 等交付件）：
+
+```bash
+# <ascend_pt 目录> = {torch_profiler_dir}/..._rank{N}_..._ascend_pt；每个 rank 各自解析
+python3 -c "from torch_npu.profiler.profiler import analyse; analyse('<ascend_pt 目录>')"
+# 注意：需用带 torch_npu 的 python 环境；数据量大时解析耗时 15–40 分钟（1–3 GB/卡），
+# 超过单次工具调用时限时应 nohup 后台执行 + 轮询 analyse.done / ASCEND_PROFILER_OUTPUT 出现
+```
+
 ## 3. 采集窗口对齐要点
 
 - **warmup 后再 start**：首请求触发 JIT 编译、KV cache 预热，耗时异常，必须 warmup 排除。

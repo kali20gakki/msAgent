@@ -20,6 +20,7 @@ zh/agent_guide/Quantizer
 zh/agent_guide/Modeling
 zh/agent_guide/Minos
 zh/agent_guide/Operator
+zh/agent_guide/Tuner
 ```
 
 ```{toctree}

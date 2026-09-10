@@ -86,7 +86,10 @@ class FileResolver(Resolver):
 
         try:
             return Path(candidate).expanduser().exists()
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
+            # RuntimeError：candidate 形如 "~xxx" 但 xxx 不是真实用户/家目录时，
+            # expanduser 会抛 "Could not determine home directory."——消息里出现
+            # "~4-5%" 这类文本 token 时不能让整个会话崩溃。
             return False
 
     async def complete(self, fragment: str, ctx: dict, limit: int) -> list[Completion]:

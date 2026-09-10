@@ -22,6 +22,7 @@ skills:
   patterns:
     - profiler:*
     - operator:*
+    - accuracy:compare-result-analyzer
     - basic:*
     - default:*
   use_catalog: false

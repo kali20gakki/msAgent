@@ -41,6 +41,7 @@ AGENT_HELP = (
     "Quantizer Model quantization and adaptation.\n"
     "Modeling  LLM/VLM simulation modeling.\n"
     "Operator  Ascend operator performance tuning.\n"
+    "Tuner     End-to-end orchestration: model profiling, operator tuning, and model-level verification.\n"
     "Minos     Documentation UX and code review."
 )
 
@@ -61,7 +62,7 @@ Optional arguments:
       --no-stream                          Render the final reply without token streaming.
   -v, --verbose                            Enable verbose logging to console and ~/.msagent/logs.
   -w, --working-dir <DIR>                  Working directory for the session [default: current directory]
-  -a, --agent <NAME>                       Agent name. Available: Profiler, Accuracy, Quantizer, Modeling, Operator, Minos.
+  -a, --agent <NAME>                       Agent name. Available: Profiler, Accuracy, Quantizer, Modeling, Operator, Tuner, Minos.
   -m, --model <NAME>                       LLM model alias.
       --timer                              Enable startup timing.
   -am, --approval-mode {semi-active,active,aggressive}

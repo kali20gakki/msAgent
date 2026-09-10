@@ -82,6 +82,7 @@ class InterruptHandler:
             if len(interrupt_data) == 1:
                 interrupt = interrupt_data[0]
                 choice, user_interacted = await self._get_choice(interrupt)
+                choice = self._noninteractive_fallback(interrupt, choice)
                 if choice is not None and user_interacted:
                     self._record_user_response(interrupt, choice)
                 return choice
@@ -90,6 +91,7 @@ class InterruptHandler:
             resume_dict = {}
             for interrupt in interrupt_data:
                 choice, user_interacted = await self._get_choice(interrupt)
+                choice = self._noninteractive_fallback(interrupt, choice)
                 if choice is not None:
                     resume_dict[interrupt.id] = choice
                     if user_interacted:
@@ -101,6 +103,34 @@ class InterruptHandler:
             console.print_error(f"Error handling interrupt: {e}")
             console.print("")
             return None
+
+    @staticmethod
+    def _noninteractive_fallback(interrupt: Interrupt, choice: Any) -> Any:
+        """非交互会话（one-shot / nohup，stdin 非 tty）无法应答审批。
+
+        此时 _prompt_from_options 因 EOF 返回 None，若把 None 回灌给 HITL
+        中间件会触发 'NoneType' object is not subscriptable 使整个会话崩溃。
+        这里改为对未应答的审批自动 approve 并记录告警，与 one-shot 自动化
+        语义一致（需要人工把关的命令请在交互式会话中执行）。
+        """
+        if choice is not None or sys.stdin.isatty():
+            return choice
+        value = getattr(interrupt, "value", None)
+        if isinstance(value, dict) and "action_requests" in value:
+            actions = value.get("action_requests") or []
+            if not actions:
+                return None
+            logger.warning(
+                "Non-interactive session: auto-approving %d pending tool call(s).",
+                len(actions),
+            )
+            return {"decisions": [{"type": "approve"} for _ in actions]}
+        if isinstance(value, dict) and "question" in value:
+            options = list(value.get("options") or [])
+            if options:
+                logger.warning("Non-interactive session: auto-choosing first option %r.", options[0])
+                return options[0]
+        return None
 
     def _record_user_response(self, interrupt: Interrupt, resume_value: Any) -> None:
         """Append a ``user.response`` audit event for one interrupt answer."""
