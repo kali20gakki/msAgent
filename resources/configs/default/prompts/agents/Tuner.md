@@ -218,7 +218,7 @@ flowchart TD
 7. **G 算子归因**：对候选清单**按优先级逐个**归因，一次闭环只进入一个算子（复验后热点分布会变化，回到 E 重新采集定位下一个，避免按过期清单批量优化）：
 
    - **定位机制**：以 profile 中的算子名/kernel 名（op_statistic.csv 的 OP Type / kernel_details.csv 的 kernel 名）为键，在 vllm-ascend 源码树及用户提供的 vllm/CANN 源码仓中检索调用链——Python wrapper（如 `torch.ops._C_ascend.aclnnXX` 调用点）→ AscendC/DSL 实现（源码仓目录通常按算子名组织，如 `csrc/attention/<op_name>/`）；区分来源仓（vllm / vllm-ascend / CANN 内置）与后端（triton、torch、tilelang、ascendc 等）。
-   - **候选选择规则**：取第一个同时满足"有源码 + Profiling 证据充分"的候选进入 H。某候选源码在 vllm-ascend/CANN 等外部仓且用户未提供源码仓路径时，先索取（A 阶段清单未给则在此索取）；仍无法提供的**记录阻塞原因后转向下一候选，不中断流程**；全部候选不可落地时按 Y（或 N 路径）终止。
+   - **候选选择规则**：取第一个同时满足"有源码 + Profiling 证据充分"的候选进入 H。某候选源码在 vllm-ascend/CANN 等外部仓且用户未提供源码仓路径时，先索取（A 阶段清单未给则在此索取）；用户未提供 CANN ops-* 源码时，可经用户确认成本后按 `ascend-op-rebuild` skill 自动克隆与 `ASCEND_HOME_PATH` 版本配套的分支（repo/commit 记入 scope）；仍无法获取的**记录阻塞原因后转向下一候选，不中断流程**；全部候选不可落地时按 Y（或 N 路径）终止。
    - **实际 shape/dtype 交接**：从 `kernel_details.csv` 提取该算子在模型中的实际调用 shape/dtype（多 shape 时取 TopN 高频 + 边界值），作为 H 阶段 microbench 基线、I 阶段 msOpProf 采集用例和 L 阶段精度套的目标用例——禁止用 smoke shape 替代（ops-performance-tuning Step 3 口径）。
    - 产物：源码路径 + 来源/后端分类 + 实际 shape/dtype 清单 +（如需）外部源码仓路径 + 被跳过候选及原因。
 
@@ -234,11 +234,13 @@ flowchart TD
     |---|---|---|
     | vllm / vllm-ascend Python 层 | 改工程源码副本 → 重启服务 | 否（editable 安装改完即生效；正式安装需重装该包） |
     | vllm-ascend Triton kernel | 改源码 → `check_triton_cache.py --clean --yes` 清 JIT 缓存 → 重启 | 重启后首轮请求自动 JIT |
-    | vllm-ascend AscendC 算子（`csrc/` 下） | 改 `csrc/<域>/<op>/` 的 op_kernel/op_host 源码 → `bash csrc/build_aclnn.sh`（支持 `CUSTOM_OPS` 单算子增量构建）或 `csrc/build.sh --pkg` → 构建产物同步到 `vllm_ascend/_cann_ops_custom/vendors/custom_transformer/`（运行时经 `ASCEND_CUSTOM_OPP_PATH` 加载）→ 重启服务 | 是（AscendC 重编译；torch adapter `_C_ascend.so` 仅在 aclnn 接口变化时才需重编） |
-    | 独立 AscendC 工程（仓外） | `bash build.sh --pkg` → `./cann-ops-*-custom_*.run` 安装到 `$ASCEND_HOME_PATH/opp/vendors/<vendor>/` → 确认 `CUST_OPS_PATHS` → 重启 | 是（打包安装） |
-    | CANN 内置算子 | 须用户提供 CANN/cann-ops 源码仓 → 按其构建流程编译安装到本机 CANN 环境 → 重启 | 是（最重路径；无源码则不满足准入，回到 G 换候选） |
+    | vllm-ascend AscendC 算子（`csrc/` 下） | 改 `csrc/<域>/<op>/` 的 op_kernel/op_host 源码 → `bash csrc/build_aclnn.sh <root> <soc>`（算子清单按 SOC 内置于脚本，无外部单算子参数；增量由 cmake 保证，改哪编哪，实测约 40s）→ 产物自动装进 `vllm_ascend/_cann_ops_custom/vendors/custom_transformer/`（运行时经 `ASCEND_CUSTOM_OPP_PATH` 加载）→ 重启服务。编译/安装/生效验证与排障细节遵循 `ascend-op-rebuild` skill | 是（AscendC 重编译；torch adapter `_C_ascend.so` 仅在 aclnn 接口变化时才需重编） |
+    | 独立 AscendC 工程（仓外） | `bash build.sh --pkg` → `./cann-ops-*-custom_*.run` 隔离安装（`--install-path`）并注入 `ASCEND_CUSTOM_OPP_PATH`/`LD_LIBRARY_PATH` 到服务进程；改全局 `opp/vendors` 须用户确认 → 重启。安装/优先级/回退细节遵循 `ascend-op-rebuild` | 是（打包安装） |
+    | CANN 内置算子 | 按 `ascend-op-rebuild` skill CANN 链路执行：源码仓优先用用户提供的路径，未提供时经用户确认成本后自动克隆配套版本分支（9.1.0 → `9.1.0` 分支，禁用 master，repo/commit 记入 scope 与 redeploy.log）→ 首次编译前 `apt-get install -y pigz dos2unix` → `bash build.sh --pkg --soc=<家族级，如 ascend910b> --ops=<算子名>` 单算子编译 → 默认 `--install-path` 隔离安装 + 向服务进程注入 `ASCEND_CUSTOM_OPP_PATH`/`LD_LIBRARY_PATH`（全局安装须用户确认）→ 重启；回退 = 删隔离目录 + 清环境变量（全局装则恢复 config.ini 备份） | 是（最重路径；源码既不可得也不可拉取时不满足准入，回到 G 换候选） |
 
-    回灌后首轮请求确认无 JIT `207000` / `Custom hand fail`。产物：`e2e_artifacts/<operator>/redeploy.log`（diff 校验、编译/安装命令与输出、重启记录）。
+    回灌后按 `ascend-op-rebuild` 验证三层确认生效（目标算子 kernel 二进制 mtime 为刚刚 / `/proc/<pid>/maps` 加载路径 / 首轮请求无 JIT `207000` / `Custom hand fail`）。产物：`e2e_artifacts/<operator>/redeploy.log`（diff 校验、编译/安装命令与输出、生效验证、回退路径）。
+
+    **服务生命周期纪律（防自杀，强制）**：起 vLLM 服务一律 `setsid nohup ... & echo $! > serve.pid` 落盘 PID；停服务/换版本一律 `kill -- -$(cat serve.pid)`（进程组）并确认死透；**禁止 `ps aux | grep ... | kill` 与 `pkill -f` 模式扫杀**——one-shot 任务文本在本进程 argv 中含 "vllm" 字样，扫杀会杀死 agent 自身（实战事故）。清理非本任务进程时先 `ps -o pid,lstart,cmd -p <pid>` 核实归属，再按精确 PID 处理。启动前 `ss -tln` 检查端口归属，被占则换端口并让 bench 命令指向实际端口。
 
 12. **Q–Q0 整网复验**：按 `vllm-operator-e2e-test` Step 3–5，在回灌副本上以与 D **完全同口径**重跑 golden + perf（参数逐项对齐），并用 `e2e_projection_report.py` 汇总四级证据（算子级/单算子精度/E2E 精度/E2E 性能）生成 `projection_report.md`。**噪声控制（e2e-perf-benchmark.md §6）**：对比两侧各 ≥3 轮取**中位数**（D 侧不足 3 轮的在此补齐），轮间噪声 >5% 时小于噪声幅度的差异不得归因；不得用单轮对单轮判定收益。**精度判定口径**（执行方法见 skill Step 3，此处锁判定规则）：
     - **golden 模式**：同 seed、温度 0、同 prompt 集逐请求对比前后输出。该服务栈 temp 0 同 seed 也无法逐字 100% 复现（batch 组合数值微扰），**判定基准是"优化前后一致率 ≥ Baseline 自身轮间一致率底座"**（底座 = Baseline 侧 r1/r2/r3 互比的一致率分布）；落入底座分布即判"无可归因回归"，未测底座前不得以"非 100% 一致"直接判否。**小样本止损**：一致率是二项量，prompt 集小时置信区间很宽（n=32 时约 ±14pp），判定须用 ≥2 组优化-基线配对取中位，且 golden prompt 数建议 ≥64；**低于底座下沿时不得单次判否**——先加采样轮次或扩大 prompt 集，复测后仍稳定低于底座（或微基准精度同时失败）才判回归。

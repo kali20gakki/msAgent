@@ -83,9 +83,9 @@ python3 -m vllm.entrypoints.openai.api_server \
 | 算子来源 / DSL | 回灌步骤 |
 |---|---|
 | vllm / vllm-ascend **Python 层**（torch 调用编排，如缓存化、消除冗余转置/切片） | 改工程源码 → 重启服务。editable 安装（`pip install -e`）改完即生效；正式安装需 `pip install --force-reinstall` 或重装该包。无编译产物、无 JIT cache 问题 |
-| **CANN 内置算子**（kernel 在 CANN/opp 内） | 须用户提供 CANN 或 cann-ops 源码仓 → 在源码副本上按其构建流程编译（版本须与本机 CANN 配套）→ 安装到本机 CANN 环境 → 重启 vLLM。最重路径：无源码时不满足调优准入，只输出定位建议 |
-| **vllm-ascend AscendC 算子**（源在仓内 `csrc/<域>/<op>/`，如 attention、moe、gmm） | 改 op_kernel/op_host 源码 → `bash csrc/build_aclnn.sh <root> <soc>`（支持 `CUSTOM_OPS` 环境变量单算子增量构建）或 `csrc/build.sh --pkg` → 构建产物同步到 `vllm_ascend/_cann_ops_custom/vendors/custom_transformer/`（运行时由 `bootstrap_custom_op_env` 经 `ASCEND_CUSTOM_OPP_PATH` 加载）→ 重启 vLLM。torch adapter `_C_ascend.so` 仅在 aclnn 接口签名变化时才需重编。**回退**：`_cann_ops_custom/` 在 vllm-ascend 仓内受 git 版本管理，`git -C <vllm-ascend-root> checkout -- vllm_ascend/_cann_ops_custom/ csrc/` 即恢复；或从干净 HEAD 重新构建安装后复测确认回到基线水平（回退后必须复跑，验证回滚干净） |
-| **独立 Ascend C 工程**（仓外） | `bash build.sh --pkg` → `cd build_out && ./cann-ops-*-custom_*.run`（安装到 `$ASCEND_HOME_PATH/opp/vendors/<vendor>/`）→ 确认 `CUST_OPS_PATHS` → 重启 vLLM |
+| **CANN 内置算子**（kernel 在 CANN/opp 内） | 按 `ascend-op-rebuild` skill CANN 链路执行：源码仓优先用户提供，未提供时经确认自动克隆配套版本分支（repo/commit 记录）→ `build.sh --pkg --ops=<算子名>` 单算子编译 → 默认 `--install-path` 隔离安装 + 注入 `ASCEND_CUSTOM_OPP_PATH`/`LD_LIBRARY_PATH` 到服务进程 → 重启。全局安装（改 `opp/vendors/config.ini` 优先级）须用户确认。无源码且不可拉取时不满足调优准入，只输出定位建议 |
+| **vllm-ascend AscendC 算子**（源在仓内 `csrc/<域>/<op>/`，如 attention、moe、gmm） | 改 op_kernel/op_host 源码 → `bash csrc/build_aclnn.sh <root> <soc>`（算子清单按 SOC 内置，增量由 cmake 保证，实测约 40s；细节遵循 `ascend-op-rebuild`）→ 产物自动装到 `vllm_ascend/_cann_ops_custom/vendors/custom_transformer/`（运行时由 `bootstrap_custom_op_env` 经 `ASCEND_CUSTOM_OPP_PATH` 加载）→ 重启 vLLM。torch adapter `_C_ascend.so` 仅在 aclnn 接口签名变化时才需重编。**回退**：`_cann_ops_custom/` 在 vllm-ascend 仓内受 git 版本管理，`git -C <vllm-ascend-root> checkout -- vllm_ascend/_cann_ops_custom/ csrc/` 即恢复；或从干净 HEAD 重新构建安装后复测确认回到基线水平（回退后必须复跑，验证回滚干净） |
+| **独立 Ascend C 工程**（仓外） | `bash build.sh --pkg` → `cd build_out && ./cann-ops-*-custom_*.run --install-path=<隔离目录>` → 向服务进程注入 `ASCEND_CUSTOM_OPP_PATH`/`LD_LIBRARY_PATH` → 重启（细节遵循 `ascend-op-rebuild`；改全局须用户确认） |
 | TileLang | 改源码即生效（同 Triton）；或 `generate_source()` 导出 Ascend C 源码后走 Ascend C 流程 |
 | PyPTO | 删旧图缓存 → 重建图 → 重启 |
 | CATLASS / SHMEM | 无现成框架加载路径，需写 PyBind 桥接或替换 HCCL 调用点，人工完成后回本 skill |

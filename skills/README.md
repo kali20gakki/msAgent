@@ -94,11 +94,17 @@ description: 技能的详细描述，说明它做什么，以及什么时候使�
 | `mssanitizer-basic-usage` | Ascend 算子内存、竞争、初始化、同步异常检测、分析和修复，支持各种昇腾官方算子库和自定义算子 | `检测这个算子是否存在异常` |
 | `msdebug-basic-usage` | Ascend 算子调试和 coredump 解析 | `调试这个算子，分析 coredump` |
 | `mstx-report-soft-sync` | 分析算子中自实现的软同步语义（核间 barrier/set-wait、卡间 barrier/signal），接入 mssanitizer Sanitizer 接口上报，避免 racecheck 对软同步误报 | `识别这个算子的软同步并接入 mstx 上报` |
-| `vllm-operator-e2e-test` | 算子集成 vLLM 后端到 E2E 端到端验证（精度 + 性能），含重部署 + bench serve + 投影报告 | `算子精度验证通过了，帮我做 vLLM E2E 端到端测试` |
 | `operator-accuracy-suite-generator` | 为大算子生成多 shape/dtype 组合的精度测试套，落盘粒度拉齐 compare-result-analyzer | `给这个大算子生成多 shape/dtype 的组合精度测试` |
 | `operator-performance-suite-generator` | 为大算子生成覆盖 compute/memory/latency 三区域的性能测试套，含 Roofline bound 分类 | `给这个大算子生成覆盖三区域的性能测试网格` |
 
-### 2.5 文档审查 Skills
+### 2.5 Tuner Skills
+
+| Skill | 作用 | 示例 prompt |
+| --- | --- | --- |
+| `vllm-operator-e2e-test` | 算子集成 vLLM 后端到 E2E 端到端验证（精度 + 性能），含重部署 + bench serve + 投影报告 | `算子精度验证通过了，帮我做 vLLM E2E 端到端测试` |
+| `ascend-op-rebuild` | 改动后的 AscendC 算子重编译、安装与生效验证（vllm-ascend csrc / CANN ops-* 双链路），含源码获取、单算子增量编译、隔离安装、三层验证与回退 | `算子改完了，怎么重编译让它在 vLLM 里生效` |
+
+### 2.6 文档审查 Skills
 
 | Skill | 作用 | 示例 prompt |
 | --- | --- | --- |

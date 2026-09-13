@@ -77,9 +77,9 @@ e2e_artifacts/<operator>/
 **其他来源/DSL（指引模式，人工执行）**——完整矩阵见 [triton-redeploy-vllm.md §4](references/triton-redeploy-vllm.md)：
 
 - vllm / vllm-ascend **Python 层**：改工程源码 → 重启服务（editable 安装即时生效，无需编译）。
-- vllm-ascend **AscendC 算子**（`csrc/` 下）：改源码 → `build_aclnn.sh`（支持单算子增量构建）或 `build.sh --pkg` → 产物同步 `vllm_ascend/_cann_ops_custom/vendors/` → 重启（torch adapter 仅在 aclnn 接口变化时重编）。
-- **CANN 内置算子**：须用户提供 CANN/cann-ops 源码仓，按其构建流程编译安装后重启；无源码不满足调优准入。
-- 独立 Ascend C 工程：`bash build.sh --pkg` → `./cann-ops-*-custom_*.run` 安装到 `$ASCEND_HOME_PATH/opp/vendors/<vendor>/` → 重启 vLLM。
+- vllm-ascend **AscendC 算子**（`csrc/` 下）：改源码 → `build_aclnn.sh`（单算子增量，细节遵循 `ascend-op-rebuild` skill）或 `build.sh --pkg` → 产物同步 `vllm_ascend/_cann_ops_custom/vendors/custom_transformer/` → 重启（torch adapter 仅在 aclnn 接口变化时重编）。
+- **CANN 内置算子**：源码仓优先用用户提供的路径，未提供时可经用户确认后按 `ascend-op-rebuild` skill 自动克隆配套版本分支并单算子编译、隔离安装；无源码且不可拉取则不满足调优准入。
+- 独立 Ascend C 工程：`bash build.sh --pkg` → 隔离安装并注入环境变量（细节遵循 `ascend-op-rebuild`，改全局 `opp/vendors` 须用户确认）→ 重启 vLLM。
 - TileLang / PyPTO / CATLASS / SHMEM：见 §4 指引。
 
 ### Step 2：单算子级精度对齐（E2E 前置门禁）
@@ -157,6 +157,7 @@ e2e_artifacts/<operator>/
 ## 红线
 
 - **改源码必须经用户确认**：回灌涉及改 vLLM-Ascend 工程源码，改动前向用户回显 diff 并获确认。
+- **serve 生命周期一律用 PID 文件管理**：起服务 `echo $! > serve.pid`，停服务 `kill -- -$(cat serve.pid)`，绝不用 `ps aux | grep | kill` / `pkill -f` 模式扫杀（one-shot 任务文本在 agent 进程 argv 里，扫杀会自杀，实战已发生）；清理疑似残留进程时先 `ps -o pid,lstart,cmd -p <pid>` 核实归属再按精确 PID 处理。
 - **原 vLLM 业务逻辑不变**：只替换目标 kernel，不改调度/采样/批处理逻辑。
 - **成本控制**：E2E 压测耗时高，每轮需用户确认；用有限 prompt 数 + 短采集窗口控成本。
-- **精度优先于性能**：精度未通过时禁止继续性能验证。
+- **精度优先于性能**：精度未通过时禁止继续性能验证；生效验证（kernel 真实加载）未通过时禁止开始测量——跑通 ≠ 生效。
