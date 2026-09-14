@@ -22,6 +22,7 @@ skills:
   patterns:
     - profiler:*
     - operator:*
+    - tuner:*
     - accuracy:compare-result-analyzer
     - basic:*
     - default:*

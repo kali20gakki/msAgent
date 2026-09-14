@@ -20,6 +20,7 @@ tools:
 skills:
   patterns:
     - operator:*
+    - tuner:ascend-op-rebuild
     - basic:*
     - default:*
   use_catalog: false

@@ -81,6 +81,6 @@ setsid nohup msagent -a Tuner -am aggressive --trace-jsonl trace.jsonl \
 ## 注意事项
 
 - 瓶颈为通信/调度/Host 类（非算子）时 Tuner 不强行优化，转出方向建议——这类问题请结合 Profiler 的 `ascend-schedule-analysis` / `ascend-communication-analysis` 专项处理
-- CANN 内置算子（如 GroupedMatmul）无源码不可调；提供配套 CANN/cann-ops 源码仓后方可准入（最重回灌路径，含编译安装）
+- CANN 内置算子（如 GroupedMatmul）需配套 CANN/cann-ops 源码仓方可准入（最重回灌路径，含编译安装）：用户未提供时可经确认自动克隆与 CANN 版本配套的 ops-* 分支（见 `ascend-op-rebuild` skill），仍不可得则跳过该候选
 - 对 vllm-ascend 工程的源码修改均先回显 diff 并经用户确认（one-shot 预授权场景落盘 `redeploy.log`），可随时 `git checkout` 回滚基线
 - 建议在 tmux/screen 中运行长任务；全程 2–4 小时（profiling 离线解析与权重加载为物理耗时大头）
