@@ -46,6 +46,11 @@ except ModuleNotFoundError:  # pragma: no cover - build dependency is not instal
 
 DEFAULT_SKILLS_SOURCE_DIR_NAME = "skills"
 DEFAULT_SKILLS_TARGET_DIR = "resources/configs/default/skills"
+CANNBOT_SOURCE_DIR = "/workspace/code/cannbot-skills"
+CANNBOT_SKILLS_DIR_ENV = "CANNBOT_SKILLS_DIR"
+CANNBOT_TARGET_DIR = "resources/configs/default/cannbot-skills"
+CANNBOT_EXCLUDE_DIRS = {".git", "__pycache__", "evals", "docs", ".github"}
+CANNBOT_EXCLUDE_SUFFIXES = (".jsonl",)
 ENV_GIT_COMMIT = "MSAGENT_GIT_COMMIT"
 ENV_BUILD_DATE = "MSAGENT_BUILD_DATE"
 ENV_REPO_URL = "MSAGENT_REPO_URL"
@@ -69,6 +74,10 @@ class CustomBuildHook(BuildHookInterface):
         bundled_skills_dir = self._ensure_bundled_skills_dir()
         if bundled_skills_dir is not None:
             force_include[str(bundled_skills_dir)] = DEFAULT_SKILLS_TARGET_DIR
+
+        cannbot_dir = self._ensure_bundled_cannbot_dir()
+        if cannbot_dir is not None:
+            force_include[str(cannbot_dir)] = CANNBOT_TARGET_DIR
 
     def _ensure_version_info_file(self) -> Path:
         generated_dir = Path(self.directory) / "msagent-build" / "metadata"
@@ -114,4 +123,36 @@ class CustomBuildHook(BuildHookInterface):
             return ignored
 
         shutil.copytree(source_dir, generated_dir, ignore=_ignore)
+        return generated_dir
+
+    def _ensure_bundled_cannbot_dir(self) -> Path | None:
+        """把 cannbot-skills 仓库（知识 md/代码模板）打进 wheel 的 resources 下，
+        供 cannbot-skills MCP server 在无 CANNBOT_SKILLS_DIR 环境变量时按需读取。
+        排除 .git/evals 大文件等与知识无关内容；源不存在时告警跳过，不阻塞构建。"""
+        if self.target_name != "wheel":
+            return None
+
+        source = Path(os.environ.get(CANNBOT_SKILLS_DIR_ENV, CANNBOT_SOURCE_DIR))
+        if not source.is_dir():
+            print(f"[hatch] WARN: cannbot-skills 未找到（{source}），跳过 cannbot 知识打包", flush=True)
+            return None
+
+        generated_dir = Path(self.directory) / "msagent-build" / "cannbot-skills"
+        shutil.rmtree(generated_dir, ignore_errors=True)
+
+        total = 0
+        for src in source.rglob("*"):
+            rel = src.relative_to(source)
+            if any(part in CANNBOT_EXCLUDE_DIRS for part in rel.parts):
+                continue
+            if src.is_dir():
+                continue
+            if src.suffix in CANNBOT_EXCLUDE_SUFFIXES:
+                continue
+            dst = generated_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            total += 1
+
+        print(f"[hatch] cannbot-skills bundled: {total} files -> {generated_dir}", flush=True)
         return generated_dir

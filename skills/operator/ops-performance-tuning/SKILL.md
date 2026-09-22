@@ -180,6 +180,20 @@ python3 <skill_dir>/scripts/bound_analyzer.py \
 
 每轮只实施一个可归因机制或一组不可拆分的原子修改：保存 diff，执行最小改动，以同一命令重编译，先跑完整精度再跑同口径 benchmark，最后补采受影响指标。精度失败、稳定劣化或收益落在噪声内时回滚并记录原因。
 
+**终止判定接口（每轮迭代结束后强制调用，散文条件已程序化）**：
+
+```bash
+python3 <skill_dir>/scripts/stop_condition_eval.py --state round_state.json
+```
+
+- `--state`：轮次状态 JSON（schema 见脚本 docstring：rounds[]/goal/candidates/hardware_limit_evidence/budget），由当前轮的 result JSON + 机制归因组装
+- 默认 `--evaluator rules`：确定性实现 Step 7 四条停止条件（goal_reached / candidates_exhausted / consecutive_no_gain / hardware_limit_evidence）+ 精度硬门禁（precision_gate 优先级最高）
+- `--evaluator cmd --evaluator-cmd <命令>`：**外部评估器接入点（模型接口）**——外部进程收 state JSON（stdin）、回 verdict JSON（stdout，action ∈ continue/rollback_and_next/rollback_and_stop/stop/recollect），契约与内置 rules 完全一致，未来接入评估模型无需改本 skill
+- 退出码：0=continue，1=停止/回滚类（供编排脚本判定）
+- verdict JSON 落 `tuning_artifacts/<op>/verdict_round_N.json`，判定理由写进 comparison.md
+
+四条停止条件与回滚纪律（描述默认 rules 后端的判定逻辑）：
+
 **负优化是正常且可处置的**（21 案例实测中出现率约 1/3）：机制与瓶颈不匹配、容量/深度联动假设被破坏（tiling 改动后 fault）、同步协议改动死锁、或收益被噪声淹没，都会导致某轮变慢或不可用。本流程用四道机制兜住：
 
 1. **可预防**：候选机制必须有当前算子的 profiling 证据（不是案例数字外推）；单变量保证可归因；原子修改对先二分验证单路径可用性。
@@ -187,7 +201,7 @@ python3 <skill_dir>/scripts/bound_analyzer.py \
 3. **可回滚**：每轮有 diff、基线源码有备份，回滚后必须复跑确认回到基线水平（验证回滚干净），再进入下一轮。
 4. **可交代**：回滚的轮次与原因写进最终报告的"保留和回滚的修改"——负优化记录本身是瓶颈证据的组成部分，不是失败。
 
-不硬编码固定轮数。达到目标、候选耗尽、连续两轮无稳定收益或证据显示接近硬件上限时停止。
+不硬编码固定轮数。判定一律通过上述 `stop_condition_eval.py` 接口完成：默认 rules 后端实现四条件（达到目标 / 候选耗尽 / 连续 N 轮无稳定收益默认 2 / 接近硬件上限证据），`--evaluator cmd` 可替换为外部评估器（含未来评估模型），输入输出契约见脚本 docstring。
 
 ### Step 8：前后对比
 

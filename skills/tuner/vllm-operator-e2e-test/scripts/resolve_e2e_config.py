@@ -14,6 +14,8 @@ e2e_config.yaml，agent 用本脚本解析，免去每轮对话重复输入。
   python3 scripts/resolve_e2e_config.py --config e2e_config.yaml --npu-devices 2,3
 
 字段见 assets/e2e_config.example.yaml。model_path 必填且必须存在。
+extra_serve_args：任意 vllm serve 附加参数透传（如 ["--enable-expert-parallel"] 或
+["--compilation-config", '{"cudagraph_mode":"FULL"}']）。
 """
 
 from __future__ import annotations
@@ -31,11 +33,12 @@ DEFAULTS = {
     "port": 8000,
     "tensor_parallel_size": 2,
     "npu_devices": "auto",
-    "served_model_name": None,  # 默认取 model_path 的 basename
+    "served_model_name": None,  # 默认从 model_path 派生
     "tokenizer": None,          # 默认 = model_path
     "vllm_ascend_root": None,
     "with_profiler_config": False,
     "profiler_output_dir": "./model_profiler/e2e_pf",
+    "extra_serve_args": None,   # 任意 vllm serve 附加参数（社区优化项透传）
 }
 
 DEFAULT_SERVE_ARGS = {
@@ -107,6 +110,10 @@ def build_serve_command(cfg: dict) -> list[str]:
             "torch_profiler_with_memory": False,
         }
         cmd += ["--profiler-config", json.dumps(profiler_cfg, ensure_ascii=False)]
+    # 社区优化项透传：extra_serve_args 列表原样追加（如 ["--enable-expert-parallel"]
+    # 或 ["--compilation-config", '{"cudagraph_mode":"FULL"}']）
+    for arg in cfg.get("extra_serve_args") or []:
+        cmd.append(str(arg))
     return cmd
 
 
