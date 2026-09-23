@@ -37,3 +37,10 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 # 【可选】是否在 serve 命令里附带 --profiler-config（采集轮建议 true），默认 false
 # with_profiler_config: true
 # profiler_output_dir: ./model_profiler/e2e_pf
+
+# 【可选】vllm serve 任意附加参数透传（如社区优化项），默认无。
+# 值为参数列表，原样追加到 serve 命令尾部。
+# extra_serve_args:
+#   - "--enable-expert-parallel"
+#   - "--compilation-config"
+#   - '{"cudagraph_mode":"FULL"}'

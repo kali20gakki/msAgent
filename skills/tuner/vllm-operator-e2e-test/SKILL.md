@@ -44,7 +44,9 @@ python3 <skill_dir>/scripts/resolve_e2e_config.py --config e2e_config.yaml
 字段：`model_path`（必填）、`tokenizer`、`served_model_name`、`vllm_ascend_root`、
 `npu_devices`（`auto` = 按 npu-smi HBM 占用自动挑空闲卡，也可显式 `2,3`）、`port`（默认
 8000）、`tensor_parallel_size`（默认 2，决定选卡张数）、`serve_args`（gpu_memory_utilization
-等覆写）、`with_profiler_config`（默认 false；profiling 采集轮建议 true）。
+等覆写）、`extra_serve_args`（**任意 vllm serve 附加参数透传**，参数列表原样追加到 serve
+命令尾部；适用于社区优化项等 serve 配置级调优——收益须在目标负载上同日配对实测后才能
+启用）、`with_profiler_config`（默认 false；profiling 采集轮建议 true）。
 
 优先级：**对话中用户明确给出的值 > e2e_config.yaml > 脚本默认值**。model_path 不存在、
 空闲卡不足时脚本直接报错退出，须按报错修正后再继续。共享集群上卡可能被抢占：serve 启动

@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""算子调优停止条件评估接口（Step 7 单变量迭代的终止判定）。
+
+把 SKILL.md Step 7 的停止条件从"散文约定"变成**程序化接口**：每轮迭代结束后，
+agent 用本脚本评估是否继续，输入是结构化的轮次状态 JSON，输出是结构化判定 JSON。
+
+## 评估器（可插拔）
+
+  --evaluator rules   默认。确定性规则后端，实现 SKILL.md Step 7 四条停止条件：
+                      ① goal_reached   达到目标（收益超噪声带达标）
+                      ② candidates_exhausted  候选耗尽（无剩余已验证候选机制）
+                      ③ consecutive_no_gain   连续 N 轮（默认 2）无稳定收益
+                      ④ hardware_limit_evidence     证据显示接近硬件上限
+                      另有硬门禁：任意轮 precision != pass → 强制 rollback_and_stop
+  --evaluator cmd --evaluator-cmd <shell 模板>   外部评估器（**模型接入点**）：
+                      shell 命令收到的 stdin 是与本文件相同的 state JSON，
+                      stdout 必须输出与 rules 相同结构的 verdict JSON。
+                      未来接入评估模型时实现该契约即可，无需改本脚本与 SKILL.md。
+
+## state JSON（输入，agent 每轮迭代后组装）
+
+{
+  "operator": "RGDR",
+  "goal": {"metric": "task_duration_us", "direction": "lower", "goal_pct": null,
+            "noise_band_pct": 5},
+  "rounds": [
+    {"round": 1, "mechanism": "v-split 扩核", "precision": "pass",
+     "delta_pct": 32.6, "in_noise": false, "note": "..."}
+  ],
+  "candidates": {"remaining": ["prelude 裁剪", "barrier 链缩短"], "exhausted": ["扩核"]},
+  "hardware_limit_evidence": null,
+  "budget": {"max_rounds": 3, "deadline": null}
+}
+
+## verdict JSON（输出）
+
+{
+  "evaluator": "rules-v1",
+  "action": "continue|rollback_and_next|rollback_and_stop|stop|recollect",
+  "reason": "人类可读判定理由",
+  "rule_hits": [{"rule": "consecutive_no_gain", "hit": true, "detail": "..."}],
+  "gate_violations": [...]
+}
+
+## 用法
+
+  python3 scripts/stop_condition_eval.py --state round_state.json
+  python3 scripts/stop_condition_eval.py --state round_state.json \
+      --evaluator cmd --evaluator-cmd "python3 my_model_evaluator.py"
+  python3 scripts/stop_condition_eval.py --state round_state.json --output verdict.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+EVALUATOR_ID = "rules-v1"
+NOISE_BAND_PCT = 5.0
+DEFAULT_MAX_CONSEC_NO_GAIN = 2
+
+# 默认配置（--config 未提供或字段缺失时的兜底值，可全部被配置文件覆盖）
+DEFAULT_TUNING_CONFIG = {
+    "stop_conditions": {
+        "max_consecutive_no_gain": 2,       # 连续 N 轮无稳定收益 → 终止（SKILL 条件③）
+        "noise_band_pct": 5.0,              # 噪声带（±% 内不算收益/劣化）
+        "hardware_limit_evidence": False,   # 是否采信硬件上限证据触发终止
+        "max_rounds": None,                 # 硬轮次上限（null=不限制，仅靠条件③等判定）
+    },
+    "precision_repair": {                    # Step 2 精度自动修复（不达标→修复→重测）
+        "max_attempts": 2,                   # 修复尝试上限（超出则停止并转精度调试）
+        "budget_pct": 0.2,                   # 修复可消耗的算子调优预算占比
+    },
+    "time_budget_minutes": None,             # 算子调优独立时间预算（分钟）——与端到端预算分离
+}
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    out = dict(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load_tuning_config(path: str | None) -> tuple[dict, str]:
+    """读调优配置（停止条件参数/修复策略/独立预算）。未提供或文件缺字段时用默认值。"""
+    if not path:
+        return DEFAULT_TUNING_CONFIG, "defaults"
+    p = Path(path)
+    if not p.is_file():
+        print(f"[ERROR] 配置文件不存在: {path}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        print(f"[ERROR] 配置 JSON 解析失败: {e}", file=sys.stderr)
+        sys.exit(1)
+    merged = _deep_merge(DEFAULT_TUNING_CONFIG, cfg)
+    return merged, "file"
+
+
+def _load(path: Path) -> dict:
+    if not path.is_file():
+        print(f"[ERROR] state 文件不存在: {path}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        print(f"[ERROR] state JSON 解析失败: {e}", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(state, dict) or "rounds" not in state:
+        print("[ERROR] state 必须为包含 rounds 数组的 JSON 对象", file=sys.stderr)
+        sys.exit(1)
+    return state
+
+
+def _rule_hits(state: dict, cfg: dict) -> tuple[list[dict], str | None]:
+    """rules 后端：逐条评估四条件 + 硬门禁。返回 (rule_hits, action_override)。"""
+    rounds = state.get("rounds", [])
+    stop_cfg = cfg.get("stop_conditions", {})
+    noise = float(state.get("goal", {}).get("noise_band_pct",
+                            stop_cfg.get("noise_band_pct", NOISE_BAND_PCT)))
+    budget = state.get("budget", {}) or {}
+    cand = state.get("candidates", {}) or {}
+    hits: list[dict] = []
+    override: str | None = None
+
+    # 硬门禁：精度失败 → 强制回滚并停止（Step 7 三道精度门禁的程序化表达）
+    bad = [r.get("round") for r in rounds if r.get("precision") not in ("pass", None)]
+    if bad:
+        hits.append({"rule": "precision_gate", "hit": True,
+                     "detail": f"轮次 {bad} 精度未通过——强制回滚并停止（Step 7 精度门禁）"})
+        override = "rollback_and_stop"
+
+    if not rounds:
+        hits.append({"rule": "no_rounds", "hit": True, "detail": "尚无迭代轮次"})
+        return hits, override
+
+    # ① goal_reached：最近一轮收益达到目标阈值
+    # 阈值来源：goal.goal_pct（显式目标，如 50 表示收益须 ≥50%）> 噪声带（默认）
+    last = rounds[-1]
+    d = last.get("delta_pct")
+    direction = state.get("goal", {}).get("direction", "lower")
+    goal_pct = state.get("goal", {}).get("goal_pct")
+    if goal_pct is not None:
+        threshold = abs(float(goal_pct))          # 显式目标阈值（正数语义：改善幅度）
+        threshold_src = f"显式目标 {threshold}%"
+    else:
+        threshold = noise                          # 默认：噪声带即达标线
+        threshold_src = f"噪声带 ±{noise}%"
+    reached = d is not None and (
+        (direction == "lower" and d <= -threshold) or
+        (direction == "higher" and d >= threshold))
+    hits.append({"rule": "goal_reached",
+                 "hit": bool(reached and last.get("precision") == "pass"),
+                 "detail": f"最近一轮 delta {d}%（达标线 {threshold:.1f}%，来源: {threshold_src}）"})
+
+    # ② candidates_exhausted：无剩余候选机制
+    remaining = cand.get("remaining", [])
+    exhausted = cand.get("exhausted", [])
+    no_remaining = isinstance(remaining, list) and len(remaining) == 0
+    hits.append({"rule": "candidates_exhausted", "hit": bool(no_remaining and exhausted),
+                 "detail": f"剩余候选 {len(remaining) if isinstance(remaining, list) else '?'} 个，已证伪 {len(exhausted) if isinstance(exhausted, list) else '?'} 个"})
+
+    # ③ consecutive_no_gain：连续 N 轮无稳定收益（劣化或噪声带内）
+    # N 来自配置文件 stop_conditions.max_consecutive_no_gain（默认 2）
+    n = int(stop_cfg.get("max_consecutive_no_gain", DEFAULT_MAX_CONSEC_NO_GAIN))
+    tail = rounds[-n:]
+    no_gain = [
+        r for r in tail
+        if r.get("delta_pct") is not None and (
+            r.get("in_noise") is True or
+            (direction == "lower" and r["delta_pct"] >= -noise) or
+            (direction == "higher" and r["delta_pct"] <= noise))
+        and r.get("precision") == "pass"  # 精度失败走硬门禁，不重复计
+    ]
+    hit3 = len(rounds) >= n and len(no_gain) == n and all(
+        r.get("round") == (tail[0].get("round", 0) + i) for i, r in enumerate(tail))
+    hits.append({"rule": "consecutive_no_gain", "hit": hit3,
+                 "detail": f"最近 {len(tail)} 轮中 {len(no_gain)} 轮无稳定收益（阈值连续 {n} 轮，来源: 配置）"})
+
+    # ④ hardware_limit_evidence：用户提供/agent 采证的硬件上限证据
+    # 是否采信该证据触发终止由配置 stop_conditions.hardware_limit_evidence 控制（默认不采信）
+    hl = state.get("hardware_limit_evidence")
+    hl_enabled = bool(stop_cfg.get("hardware_limit_evidence", False))
+    hits.append({"rule": "hardware_limit_evidence",
+                 "hit": bool(hl and hl_enabled),
+                 "detail": (str(hl)[:120] if hl else "无硬件上限证据")
+                           + ("" if hl_enabled else "（配置未启用该条件，仅记录）")})
+
+    # 预算上限（可选，非 SKILL 四条件，属资源约束）
+    # 来源优先级：state.budget.max_rounds（agent 按配置换算）> 配置文件 stop_conditions.max_rounds
+    max_r = budget.get("max_rounds")
+    if max_r is None:
+        max_r = stop_cfg.get("max_rounds")
+    if isinstance(max_r, int) and len(rounds) >= max_r and override is None:
+        hits.append({"rule": "budget_max_rounds", "hit": True,
+                     "detail": f"已达轮数上限 {max_r}"})
+        override = "rollback_and_stop"
+
+    # 独立时间预算（算子调优专属，与端到端预算分离）：state 可带 elapsed_minutes，
+    # 超时触发回滚终止（配置 time_budget_minutes 为准；null=不启用）
+    tb = cfg.get("time_budget_minutes")
+    elapsed = state.get("elapsed_minutes")
+    if isinstance(tb, (int, float)) and isinstance(elapsed, (int, float)) and elapsed >= tb:
+        hits.append({"rule": "time_budget_exhausted", "hit": True,
+                     "detail": f"算子调优独立时间预算耗尽：{elapsed}min / {tb}min"})
+        override = "rollback_and_stop"
+
+    return hits, override
+
+
+def _rules_decide(state: dict, hits: list[dict], override: str | None) -> tuple[str, str]:
+    by = {h["rule"]: h for h in hits}
+    if override == "rollback_and_stop" or by.get("precision_gate", {}).get("hit"):
+        return "rollback_and_stop", "精度门禁失败——按 Step 7 强制回滚并停止本轮机制"
+    if by.get("goal_reached", {}).get("hit"):
+        return "stop", "达到目标收益（超出噪声带）——按 Step 7 停止并进入 Step 8 前后对比"
+    if by.get("hardware_limit_evidence", {}).get("hit"):
+        return "stop", "存在接近硬件上限的证据——继续迭代无空间"
+    if by.get("consecutive_no_gain", {}).get("hit"):
+        return "rollback_and_stop", "连续多轮无稳定收益——按 Step 7 停止准则终止（负结果完整交付）"
+    if by.get("candidates_exhausted", {}).get("hit"):
+        return "rollback_and_stop", "候选机制耗尽——按 Step 7 终止（Y 路径）"
+    if by.get("budget_max_rounds", {}).get("hit"):
+        return "rollback_and_stop", "达到轮数预算上限"
+    return "continue", "未命中停止条件——继续单变量迭代"
+
+
+def _decide_via_cmd(state: dict, cmd: str) -> tuple[str, dict]:
+    """外部评估器（模型接入点）：state JSON 走 stdin，verdict JSON 走 stdout。"""
+    proc = subprocess.run([cmd], input=json.dumps(state, ensure_ascii=False),
+                          capture_output=True, text=True, shell=True)
+    if proc.returncode != 0:
+        print(f"[ERROR] 外部评估器退出码 {proc.returncode}: {proc.stderr[-300:]}",
+              file=sys.stderr)
+        sys.exit(1)
+    try:
+        verdict = json.loads(proc.stdout)
+    except json.JSONDecodeError as e:
+        print(f"[ERROR] 外部评估器输出不是合法 JSON: {e}\nstdout: {proc.stdout[:300]}",
+              file=sys.stderr)
+        sys.exit(1)
+    action = verdict.get("action")
+    if action not in ("continue", "rollback_and_next", "rollback_and_stop", "stop", "recollect"):
+        print(f"[ERROR] 外部评估器返回非法 action: {action}", file=sys.stderr)
+        sys.exit(1)
+    return action, verdict
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="算子调优停止条件评估（Step 7 可插拔接口）")
+    parser.add_argument("--state", required=True, help="轮次状态 JSON（schema 见本文件 docstring）")
+    parser.add_argument("--config", default=None,
+                        help="调优配置 JSON（停止条件参数/精度修复策略/独立时间预算；"
+                             "缺省时用内置默认值。工作目录无配置则用默认）")
+    parser.add_argument("--evaluator", default="rules", choices=("rules", "cmd"),
+                        help="rules=内置确定性规则（默认）；cmd=外部评估器（模型接入点）")
+    parser.add_argument("--evaluator-cmd", default=None,
+                        help='外部评估器 shell 命令（stdin=state JSON，stdout=verdict JSON），'
+                             '仅 --evaluator cmd 时有效，如 "python3 my_model_judge.py"')
+    parser.add_argument("--output", default=None, help="verdict JSON 落盘路径（默认 stdout）")
+    args = parser.parse_args()
+
+    state = _load(Path(args.state))
+    cfg, cfg_source = load_tuning_config(args.config)
+
+    if args.evaluator == "cmd":
+        if not args.evaluator_cmd:
+            print("[ERROR] --evaluator cmd 需要 --evaluator-cmd", file=sys.stderr)
+            return 1
+        action, verdict = _decide_via_cmd(state, args.evaluator_cmd)
+        verdict.setdefault("evaluator", f"cmd:{args.evaluator_cmd}")
+        verdict["action"] = action
+    else:
+        hits, override = _rule_hits(state, cfg)
+        action, reason = _rules_decide(state, hits, override)
+        verdict = {"evaluator": EVALUATOR_ID, "action": action, "reason": reason,
+                   "rule_hits": hits, "gate_violations": [h for h in hits if "precision" in h.get("rule", "")]}
+    verdict["config_source"] = cfg_source
+    verdict["tuning_time_budget_minutes"] = cfg.get("time_budget_minutes")
+
+    text = json.dumps(verdict, indent=2, ensure_ascii=False)
+    if args.output:
+        out = Path(args.output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text + "\n", encoding="utf-8")
+        print(f"verdict saved: {out}")
+    print(text)
+    # 退出码约定：0=continue，1=停止/回滚类（供 shell 编排用）
+    return 0 if verdict["action"] == "continue" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

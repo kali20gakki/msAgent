@@ -33,3 +33,15 @@
 ## 4.4 constexpr 特化粒度控制
 
 去除不必要的 `tl.constexpr` 修饰，避免运行时参数变化触发 Triton 重复 JIT 编译（vllm-ascend PR #7483：<https://github.com/vllm-project/vllm-ascend/pull/7483>；未附量化数字；案例全文见 [cases/triton/pr_triton_constexpr_recompile.md](cases/triton/pr_triton_constexpr_recompile.md)）。
+
+## 4.5 Pattern 卡片库（症状 → 模式的细化路由）
+
+§4.2 的 30 个优化点是方向清单；本目录 [triton-patterns/](triton-patterns/) 提供每类技术的**可执行卡片**（Summary / Use When / Avoid When / Signals / What To Verify After Applying / Before-After 代码），共 41 张 pattern 卡 + 4 张症状卡。
+
+使用顺序（在 §4.2 命中方向后下钻，不替代 Bound 判定）：
+
+1. 已有 profiling/IR/代码证据时，先读 [triton-patterns/symptom_index.md](triton-patterns/symptom_index.md) 按症状（high-scalar-overhead / high-transfer-pressure / poor-locality / weak-pipeline-overlap）选症状卡，卡内有 Evidence To Confirm、候选 pattern 方向与 Common Non-Matches（防误判）。
+2. 再读 [triton-patterns/pattern_index.md](triton-patterns/pattern_index.md) 定位 1-2 张最相关的 pattern 卡（含 High Priority 优先节）。
+3. 按 pattern 卡的 Use When / Avoid When 核对当前算子证据后实施；Verify 清单逐项确认。
+
+与 §4.2 的映射示例：优化点 2 Tiling ↔ `tiling`/`effective-extent-tiling`/`flat-index-decode-tiling`；优化点 4 离散访存 ↔ `discrete_memory_access`/`gather-load`；优化点 7 Pass 消除合并 ↔ `merge-adjacent-stores`/`grid-flatten-and-ub-buffering`；优化点 11 Load 重排序 ↔ `reorder-load`；流水类 ↔ `software-pipeline`/`software-pipeline-dependency-profiling`。卡片库中 v1/v3 两个知识库版本已按并集合并（v3 内容优先）。
