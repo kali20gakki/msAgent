@@ -34,10 +34,12 @@ def main() -> int:
     parser.add_argument("--max-rel-err", type=float, default=0.0, help="最大相对误差")
     parser.add_argument("--kernel-avg-us", type=float, required=True, help="kernel 平均耗时 (µs)")
     parser.add_argument("--timing-method", default="event",
-                        choices=("event", "sim", "msprof", "msprof_task_duration", "profiler_summary"),
+                        choices=("event", "sim", "msprof", "msprof_task_duration", "profiler_summary",
+                                 "atk_performance_device", "atk_performance_e2e"),
                         help="计时方法：event=设备 event 计时（首选）；msprof_task_duration=工程无 event 设施且 "
                              "kernel 为长耗时（ms 级）时用 OpBasicInfo Task Duration 作基线；"
-                             "profiler_summary=工程自带 profiler 对比框架（如 torch_npu op_summary）")
+                             "profiler_summary=工程自带 profiler 对比框架（如 torch_npu op_summary）；"
+                             "atk_*=ATK 引擎口径（atk_runner.py parse 产出，禁止与 event 口径混比）")
     parser.add_argument("--status", default="ok", choices=("ok", "partial", "dry_run"),
                         help="结果状态：partial=采集/验证不完整，dry_run=未上板仅离线结论")
     parser.add_argument("--baseline-kind", default="self_before_after",

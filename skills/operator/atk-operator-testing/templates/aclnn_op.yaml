@@ -1,0 +1,39 @@
+# 模板③a：AscendC / CANN 内置算子用例设计（pyaclnn 路径，含 -cp 签名校验）
+# 生成: atk_runner.py gen --yaml <本文件> --plugin . --dtype-numbers 1
+# 执行: atk_runner.py run ... --node node.yaml（backend: pyaclnn + cpu 标杆）
+api: pytorch
+api_type: aclnn_golden         # TODO: CPU golden 执行器注册名（aclnn_executor.py）
+aclnn_api_type: aclnn_npu      # TODO: NPU/pyaclnn 执行器注册名
+version: v2.1
+name: torch.max                # TODO: torch 侧 API 名（可为占位）
+aclnn_name: MaxDim             # TODO: aclnn 算子名（op_host/*_def.cpp / docs）
+generate: default              # 跨参依赖时换 generate_plugin.py 注册名
+dtype_numbers: 1
+extra_numbers: 0
+standard:
+  acc: single_bm               # 或 cv_fused_double_benchmark（双标杆，含阈值字典）
+  perf: not_key
+inputs:
+  # TODO: inputs 顺序严格对齐 op_host/*_def.cpp 的接口签名
+  - name: self
+    type: tensor
+    required: true
+    dtypes:
+      values: [ fp16, fp32 ]   # TODO: 实际 dtype
+    ranges:
+      valid:
+        values: [ [-5, 5] ]
+    shapes:
+      dim_numbers:
+        values: [ 2, 3 ]
+      dim_values:
+        values: [ [1, 4096] ]
+  - name: dim
+    type: attr
+    dtypes:
+      values: [ int ]
+    ranges:
+      valid:
+        values: [ [0, 2] ]
+  # tiling/workspace 类需 nullptr 的入参：不写在 inputs，由 executor 的
+  # _ACLNN_NULLPTR_INPUT_IDX 按位下标处理（对照 test_aclnn_*.cpp）

@@ -52,7 +52,48 @@ tuning_artifacts/<operator>/
 └── comparison.md
 ```
 
-`scope.json` 至少记录：`operator`、`dsl`、`repo_commit`、`cann_version`、`soc`、`device_id`、`shapes`、`dtypes`、`formats`、`kernel_names`、三类执行命令、`warmup`、`repeat` 和 `baseline_kind`。
+`scope.json` 至少记录：`operator`、`dsl`、`repo_commit`、`cann_version`、`soc`、`device_id`、`shapes`、`dtypes`、`formats`、`kernel_names`、三类执行命令、`warmup`、`repeat` 和 `baseline_kind`。走 ATK 引擎时追加口径指纹：`test_engine: "atk"`、`atk_version`、`atk_yaml`、`atk_backend`、`atk_performance_data`（口径变更即基线重建）。
+
+### 测试引擎选择（ATK / legacy）
+
+Step 2/3/7 的测试执行有两条引擎路径，默认 `atk`，降级条件见下方"降级矩阵"：
+
+- **atk**：经 `scripts/atk_runner.py`（probe/install/gen/run/parse）调用 ATK 完成用例生成、精度/性能执行与结果解析；用例与执行器编写规范见 `get_skill(name="atk-operator-testing")`。
+- **legacy**：本 skill 原有路径（工程自带测试 + event harness + `operator-accuracy-suite-generator`）。
+
+**前置口径选择（真机实测规则，跑之前判定，不要等采到 0 才降级）**：
+
+| 算子形态 | 精度 | 性能 |
+|---|---|---|
+| torch 层 / aclnn 单 kernel（max、add、matmul 类） | ATK accuracy | **ATK performance_device** |
+| **Triton kernel**（JIT kernel 名不在 aclnn 命名体系） | ATK accuracy（自定义执行方式 wrapper） | **legacy event**（op_summary 匹配不到，实测 0） |
+| **复合/动态调度算子**（unique、动态路由类，多 kernel） | ATK accuracy | **legacy event**（op_summary null，实测 0） |
+| AscendC 直调（pyaclnn backend） | **暂不可用**（ATK run_modes 缺陷，v26.7.8/v26.9.7 复现）→ custom opp + torch API 路径走 ATK accuracy | 同左或 legacy |
+| ATB（`-ap`） | ATK accuracy | ATK performance_device |
+
+组合口径（如 ATK 精度 + legacy event 性能）合法且经实测验证：`timing_method` 分别为 `atk_performance_device`/`event` 的结果各自记录，性能结论只消费 event 侧数字。
+
+**ATK 环境硬规则（进入 H 阶段前执行；适用上表任一"ATK"口径的候选形态）**：
+
+凡候选属上表精度或性能可走 ATK 的形态，**必须先 probe，禁止未经探测直接走 legacy**：
+
+1. `python3 <skill_dir>/scripts/atk_runner.py probe`——探测当前运行环境（PATH 中的 `atk` / `ATK_VENV_DIR` 环境变量）；
+2. probe 失败 → **自动安装（无需询问用户）**：`python3 <skill_dir>/scripts/atk_runner.py install --yes`——从 ATK Releases 取 latest 正式版，**隔离 venv 落在当前工作目录**（`<工作目录>/.atk-venv-<版本>`，`--system-site-packages` 复用调优环境的 torch/CANN，绝不写用户主环境）；公网受限时加 `--pip-index <内网源>` 重试；
+3. 安装成功 → 从 `atk_env.log` 读取 venv 路径，**后续所有 gen/run/parse 调用统一带前缀 `ATK_VENV_DIR=<工作目录>/.atk-venv-<版本>`**；`atk_version` 记入 scope.json 口径指纹（口径变更即基线重建）；
+4. 安装失败（网络不可达 / 版本矩阵无匹配）→ 落 `atk_env_todo.md` 待办（含手工安装指引），按降级矩阵走 legacy，**不阻塞调优**；
+5. ATK 不可用不构成跳过算子的理由——测试引擎降级，候选照常进入调优。
+
+**降级矩阵**（两级，详见 atk_operator 方案 §5.8；"降级重测直到通过"为禁止行为）：
+
+| 失败场景 | 动作 |
+|---|---|
+| probe/install 失败（exit 2/5） | 待办落盘 `atk_env_todo.md` → 自动降级 legacy，不阻塞 |
+| `atk case` 引擎侧报错 | 1 次修复重试 → 再失败降级 legacy 生成用例 |
+| `atk task` 崩溃/超时/产物缺失（exit 3） | 该轮降级 legacy 重跑；性能数字不进结论（comparison.md 标注 `engine: legacy`） |
+| 同算子引擎故障累计 ≥2（exit 4） | `test_engine` 固定 legacy + 重建基线 |
+| **ATK 精度 fail** | **禁止直接降级**：先 baseline 交叉验证（同用例跑 baseline 源码）——baseline 也 fail → 用例/引擎问题（修用例或降级）；baseline pass → 算子真实回归，走 Step 7 回滚纪律 |
+
+**口径纪律**：ATK 基线（`timing_method=atk_performance_device/atk_performance_e2e`）与 event 基线禁止同表比较（`delta_report.py` HARD_KEYS 拦截）；切换引擎 = 重建该算子基线。
 
 ### Step 1：环境与版本对齐
 
@@ -84,6 +125,19 @@ bash <skill_dir>/scripts/env_check.sh --mode <board|sim> --cann-path <cann-path>
 | SHMEM / MC2 | [compile/compile-shmem.md](references/compile/compile-shmem.md) |
 
 保存完整构建命令、退出码和产物位置。profiling 构建保持 Release 优化；需要源码映射时只增加目标编译器支持的调试信息。运行工程原有正确性全集并记录容差、最大绝对/相对误差和失败用例。任一目标用例失败即停止性能调优。
+
+**ATK 引擎分支（test_engine=atk）**：工程正确性全集仍为必过项；另加 ATK 精度任务作为标准口径——用例资产（yaml/executor/node.yaml）放 `tuning_artifacts/<op>/atk/`，编写规范见 `atk-operator-testing` skill：
+
+```bash
+python3 <skill_dir>/scripts/atk_runner.py probe                 # 环境（失败→降级矩阵）
+python3 <skill_dir>/scripts/atk_runner.py gen --yaml .../atk/aclnn_<op>.yaml \
+  --plugin .../atk --dtype-numbers 1 --out-dir .../atk
+python3 <skill_dir>/scripts/atk_runner.py run --case .../atk/json/all_<op>.json \
+  --node .../atk/node.yaml --plugin .../atk --task accuracy \
+  --out-dir .../atk --artifacts-dir tuning_artifacts/<op>
+```
+
+用例 shape/dtype 一律用 G 阶段（Tuner）或用户交接的实际调用值（TopN 高频 + 边界），禁止 smoke shape；语义变更类改动必须生成含异常位型（`boundary.has_infnan` 等）的用例。
 
 ### 精度保障机制（全流程三道门禁 + 校验链审计）
 
@@ -127,6 +181,8 @@ python3 <skill_dir>/scripts/result_saver.py \
 ```
 
 没有等价系统算子时使用 `baseline_kind=self_before_after`，不得构造 builtin 对比。
+
+**ATK 引擎分支（test_engine=atk）**：性能基线用 `atk_runner.py run --task performance_device --performance-data <warmup>,<per_times>,<perf_ntimes>`（语义对齐 warmup/repeat）采集，`parse` 落盘 result_saver 兼容 JSON（`timing_method=atk_performance_device` + atk 口径指纹）；短 kernel（µs 级）须验证 profiler 插桩开销，必要时 `performance_e2e` + `performance_device` 双口径互证并在报告注明。atk 基线与 event 基线禁止混比。
 
 ### Step 4：采集 msOpProf
 
@@ -180,6 +236,19 @@ python3 <skill_dir>/scripts/bound_analyzer.py \
 
 每轮只实施一个可归因机制或一组不可拆分的原子修改：保存 diff，执行最小改动，以同一命令重编译，先跑完整精度再跑同口径 benchmark，最后补采受影响指标。精度失败、稳定劣化或收益落在噪声内时回滚并记录原因。
 
+**ATK 引擎分支（test_engine=atk）**：一条命令双任务（先精度后性能的语义由 ATK 任务顺序保证）：
+
+```bash
+python3 <skill_dir>/scripts/atk_runner.py run --case ... --node ... --plugin ... \
+  --task accuracy,performance_device --performance-data <W,P,N> \
+  --out-dir .../atk --artifacts-dir tuning_artifacts/<op>
+# exit 3 → 该轮降级 legacy 重跑（性能不进结论）；exit 4 → 固定 legacy + 重建基线
+# ATK 精度 fail → 先 baseline 交叉验证（降级矩阵），禁止"降级重测直到通过"
+python3 <skill_dir>/scripts/atk_runner.py parse --atk-output .../atk/atk_output \
+  --op <op> --variant round-N --soc <soc> --task performance_device \
+  --atk-version <probe 检出> --performance-data <W,P,N> --output tuning_artifacts/<op>/round-N/
+```
+
 **终止判定接口（每轮迭代结束后强制调用，散文条件已程序化）**：
 
 ```bash
@@ -205,7 +274,7 @@ python3 <skill_dir>/scripts/stop_condition_eval.py --state round_state.json
 
 ### Step 8：前后对比
 
-按 Step 3 的完整参数保存优化后结果；`repo_commit` 使用优化后的提交，其余比较口径必须一致。然后执行：
+按 Step 3 的完整参数保存优化后结果；`repo_commit` 使用优化后的提交，其余比较口径必须一致（atk 引擎的 baseline/after JSON 由 `atk_runner.py parse` 产出，字段契约与 result_saver 一致，`delta_report.py` 对 atk/event 跨引擎混比直接拒绝）。然后执行：
 
 ```bash
 python3 <skill_dir>/scripts/delta_report.py \

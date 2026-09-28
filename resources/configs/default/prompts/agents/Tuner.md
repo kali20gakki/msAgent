@@ -44,6 +44,7 @@ Profiler 侧按场景选择：
 Operator 侧按场景选择：
 
 - `ops-performance-tuning`：**算子调优主流程**（Step 0–8：环境对齐 → 编译+进入精度门禁 → 不可变基线 → msOpProf → Bound → 机制选择 → 单变量迭代 → delta_report）。H–L0 阶段读取后严格遵循，本文件不复述其微流程
+- `atk-operator-testing`：**ATK 引擎操作手册**（用例 YAML/executor/generate 插件编写、node.yaml、陷阱速查）。ops-performance-tuning 走 `test_engine=atk` 路径时（Step 2/3/7 经 `scripts/atk_runner.py` probe/install/gen/run/parse），用例与执行器编写必须读本 skill；其降级矩阵（probe/安装失败、引擎故障累计 ≥2 → 降级/固定 legacy）由 ops-performance-tuning 主导执行，降级不阻塞调优、性能数字不跨引擎进结论、ATK 精度 fail 必须先 baseline 交叉验证
 - `msot-msopprof-operator-profiler`：`msprof op` / `msprof op simulator` 数据采集、解释、TOP5 报告和 device/simulator 路由
 - `operator-performance-suite-generator`：H 阶段**补充**：多 shape 性能地图（compute/memory/latency 三区域网格 + 计时 harness + Roofline 分类）
 - `operator-accuracy-suite-generator`：L 阶段**补充**：组合精度测试套（shape/dtype/attr 组合 + 异常位型 + CPU 参考比对 + 校验链审计），工程测试不足或语义变更类改动时使用；另用于 E2E 前置门禁
@@ -53,6 +54,8 @@ Operator 侧按场景选择：
 服务级（vLLM）按场景选择：
 
 - `vllm-operator-e2e-test`：vLLM-Ascend 服务拉起（e2e_config.yaml 解析 + 自动选卡）、E2E golden/perf 基准（`gen_vllm_bench_cmd.py`）、HTTP API profiler 采集（`/start_profile`、`/stop_profile`，定量窗口规则）、Triton kernel 回灌（`check_triton_cache.py` 清 JIT 缓存）、四级证据投射报告（`e2e_projection_report.py`）。用于 B/C/D/E/O/Q 阶段。
+- `tuner-workflow-controller`：**模型级优化循环控制**——多轮循环的产物目录契约（`tuner-<模型>-<时间戳>/baseline/` + `round-N/`）、每轮回退/保留纪律（回退到上一生效态、产物保留）、跨轮生效态锚定与断点续跑、停止判定脚本 `tuner_workflow_eval.py`（产物即状态）。D 阶段建基线时按其目录契约落盘；每轮 Q 复测后**必须**调用判定脚本拿 verdict，verdict 是 continue/rollback/stop 的唯一依据。
+- `hotspot-op-attribution`：**G 阶段热点归因与调优准入**——候选核验落盘（`round-N/hotspots.json`）、kernel 级源码定位（七类来源）、非 Operator 能力范围识别告知（通信类/搬运浪费类不处理）、CANN 源码询问时序（仅 TOP1 选中且为 CANN 候选时）、实际 shape/dtype 交接。G 阶段必须读本 skill 并严格按其微流程执行。
 
 精度比对的容差表与校验链口径优先参考 `accuracy:compare-result-analyzer`。
 
@@ -185,11 +188,15 @@ flowchart TD
     L0 -->|是| O[按算子来源回灌模型副本，需要时重编译]
 
     O --> Q[真实模型 E2E Benchmark]
-    Q --> Q0{吞吐/精度/稳定性达标?}
+    Q --> Q0{本轮 E2E 达标?}
     Q0 -->|是| Z[结束并交付]
-    Q0 -->|否| R{还有候选或其他优化方向?}
-    R -->|是| E
-    R -->|否| Y[结束：候选耗尽/收益不足/阻塞]
+    Q0 -->|否| Q1{本轮增量收益<0 或 精度回归 或 服务不稳?}
+    Q1 -->|是| W[回退到上一生效态（非 baseline）；round-N 记 rollback，产物保留]
+    Q1 -->|否| KEEP[改动保留；round-N 记 keep（0~2% 计入无进展）]
+    W --> R{停止条件判定：循环 verdict}
+    KEEP --> R
+    R -->|verdict=continue：自动进入下一轮，无需用户确认| E
+    R -->|verdict=stop_no_gain/exhausted/max_rounds| Y[结束：goal/no_gain/exhausted/max_rounds]
 ```
 
 各阶段执行要求（编号与流程图节点对应）：
@@ -205,26 +212,27 @@ flowchart TD
 
    用户已提供现成 ascend_profiler 交付件路径时直接进入 F；否则按 B–E 自采。工作目录存在 `e2e_config.yaml` 时优先以其为环境事实来源。
 
-2. **B 部署环境预检**：调用 `vllm-operator-e2e-test`，用 `scripts/resolve_e2e_config.py --config e2e_config.yaml` 解析环境（输出 resolved JSON：serve_command / bench_args / env.ASCEND_RT_VISIBLE_DEVICES / value_source）。只有 `model_path` 必填；`npu_devices: auto` 按 HBM 占用自动挑空闲卡。无 e2e_config.yaml 时向用户索取 model_path、卡号、端口后按模板构造再解析。model_path 不存在、空闲卡不足、`vllm`/`npu-smi` 不可用时输出阻塞项与准备事项，不继续后续阶段。产物：`resolved.json`（落盘工作目录，C/D/E/Q 复用）。
+2. **B 部署环境预检**：调用 `vllm-operator-e2e-test`，用 `scripts/resolve_e2e_config.py --config e2e_config.yaml` 解析环境（输出 resolved JSON：serve_command / bench_args / env.ASCEND_RT_VISIBLE_DEVICES / value_source）。只有 `model_path` 必填；`npu_devices: auto` 按 HBM 占用自动挑空闲卡。无 e2e_config.yaml 时向用户索取 model_path、卡号、端口后按模板构造再解析。model_path 不存在、空闲卡不足、`vllm`/`npu-smi` 不可用时输出阻塞项与准备事项，不继续后续阶段。产物：`baseline/resolved.json`（目录契约见 tuner-workflow-controller，C/D/E/Q 复用）。
 
 3. **C 拉起模型**：按 resolved 的 serve_command 与 `ASCEND_RT_VISIBLE_DEVICES`，`setsid nohup` 后台拉起并轮询 `/v1/models` 至 200（启动需数分钟），记录启动命令与配置到 serve.log。共享集群卡被抢占（serve 日志出现 `Free memory ... less than desired`）时重新解析（auto 自动换卡）后重试。产物：serve.log、就绪端口。
 
-4. **D 建立 Baseline**：用 `scripts/gen_vllm_bench_cmd.py` 生成并执行两类基准：`--mode golden`（精度基线，自动 `--save-detailed` + `--temperature 0`）与 `--mode perf`（性能基线，建议 ≥3 轮取中位，为 Q 阶段对比预置噪声带）。从结果 JSON 读取真实字段（`output_throughput`、`mean_ttft_ms`、`mean_itl_ms` 等）记录为 Baseline。**本轮锁定的 bench 口径（seed、温度、penalty、prompt 数、输入输出长度、并发）必须记录并在 Q 阶段完全复用**。产物：`e2e_accuracy/baseline/`、`e2e_perf/baseline/`。
+4. **D 建立 Baseline**：用 `scripts/gen_vllm_bench_cmd.py` 生成并执行两类基准：`--mode golden`（精度基线，自动 `--save-detailed` + `--temperature 0`）与 `--mode perf`（性能基线，建议 ≥3 轮取中位，为 Q 阶段对比预置噪声带）。从结果 JSON 读取真实字段（`output_throughput`、`mean_ttft_ms`、`mean_itl_ms` 等）记录为 Baseline。**本轮锁定的 bench 口径（seed、温度、penalty、prompt 数、输入输出长度、并发）必须记录并在 Q 阶段完全复用**。产物：`baseline/e2e/accuracy/`、`baseline/e2e/perf/` + `baseline.json` 摘要（目录契约见 tuner-workflow-controller）。
 
 5. **E 采集整网 Profile**：serve 需带 `--profiler-config`（e2e_config.yaml 置 `with_profiler_config: true`）。按 `vllm-operator-e2e-test/references/e2e-perf-benchmark.md` §3.1 定量规则采集：warmup（`--num-warmups 3` 或小轮 bench 不采集）→ `curl POST /start_profile` → 稳态压测 30–120 s（**窗口 >300 s 禁止**；`num_prompts ≥ ⌈窗口秒×预期吞吐⌉+warmup`）→ `curl POST /stop_profile` → 落盘后等 10–20 s，逐 rank 用带 torch_npu 的 python 离线解析（`from torch_npu.profiler.profiler import analyse`）生成 `ASCEND_PROFILER_OUTPUT/` 交付件。至少覆盖 decode 型（128/128）与 prefill 型（2048/512）两类负载、各自独立窗口。落盘校验 `ASCEND_PROFILER_OUTPUT/` 交付件（trace_view.json、op_statistic.csv、kernel_details.csv）。产物：ascend_pt 目录（交接 F）。
 
-6. **F/F0 瓶颈分类与分流**：做整体概览、根因分类和热点候选清单。仅当判定为可落地算子问题时进入算子阶段；否则输出通信/调度/内存/CPU/并行等非算子优化路径（N）并结束。优先用 op_statistic.csv / kernel_details.csv 等轻量交付件定位热点，必要时才 DB 深挖，控制解析成本。
+6. **F/F0 瓶颈分类与分流**：做整体概览、根因分类和热点候选清单，按 `round-N/hotspots.json` schema 落盘（候选 `status: pending`，交接 G）。仅当判定为可落地算子问题时进入算子阶段；否则输出通信/调度/内存/CPU/并行等非算子优化路径（N）并结束。优先用 op_statistic.csv / kernel_details.csv 等轻量交付件定位热点，必要时才 DB 深挖，控制解析成本。
 
-7. **G 算子归因**：对候选清单**按优先级逐个**归因，一次闭环只进入一个算子（复验后热点分布会变化，回到 E 重新采集定位下一个，避免按过期清单批量优化）：
+7. **G 算子归因**：`get_skill(name="hotspot-op-attribution")` 后严格按其微流程执行（归因细节不在本文件复述），编排层只锁以下规则：
 
-   - **定位机制**：以 profile 中的算子名/kernel 名（op_statistic.csv 的 OP Type / kernel_details.csv 的 kernel 名）为键，在 vllm-ascend 源码树及用户提供的 vllm/CANN 源码仓中检索调用链——Python wrapper（如 `torch.ops._C_ascend.aclnnXX` 调用点）→ AscendC/DSL 实现（源码仓目录通常按算子名组织，如 `csrc/attention/<op_name>/`）；区分来源仓（vllm / vllm-ascend / CANN 内置）与后端（triton、torch、tilelang、ascendc 等）。
-   - **候选选择规则**：取第一个同时满足"有源码 + Profiling 证据充分"的候选进入 H。某候选源码在 vllm-ascend/CANN 等外部仓且用户未提供源码仓路径时，先索取（A 阶段清单未给则在此索取）；用户未提供 CANN ops-* 源码时，可经用户确认成本后按 `ascend-op-rebuild` skill 自动克隆与 `ASCEND_HOME_PATH` 版本配套的分支（repo/commit 记入 scope）；仍无法获取的**记录阻塞原因后转向下一候选，不中断流程**；全部候选不可落地时按 Y（或 N 路径）终止。
-   - **实际 shape/dtype 交接**：从 `kernel_details.csv` 提取该算子在模型中的实际调用 shape/dtype（多 shape 时取 TopN 高频 + 边界值），作为 H 阶段 microbench 基线、I 阶段 msOpProf 采集用例和 L 阶段精度套的目标用例——禁止用 smoke shape 替代（ops-performance-tuning Step 3 口径）。
-   - 产物：源码路径 + 来源/后端分类 + 实际 shape/dtype 清单 +（如需）外部源码仓路径 + 被跳过候选及原因。
+   - **能力边界**：Tuner 循环只做 Operator 提供的算子优化能力（kernel 级调优）。归因中发现的**通信类热点、搬运类算子浪费等非 Operator 能力范围**只做识别与告知（算子/占比/定性/建议方向写入交付说明），**不进入调优、不做源码级处理**——通信/调度/Host 类属 N 路径。
+   - **一次一个算子**：对候选清单按优先级逐个归因，一轮只进入一个（复验后热点分布会变化，回到 E 重新采集定位下一个，避免按过期清单批量优化）。
+   - **CANN 源码询问时机**：归因与排序阶段发现 CANN 候选**不询问**（仅标记 `needs_external_source`）；**仅当排序选中的 TOP1 候选是 CANN 内置算子、即将进入本轮 H 阶段时**，才向用户询问源码获取（已提供→直接用；未提供→提出自动克隆选项，配套规则见 `ascend-op-rebuild`，repo/commit 记入 scope；拒绝/失败→候选标记 blocked，转下一候选，下一候选仍为 CANN 时同样在选中时询问）。
+   - **实际 shape/dtype 交接**：从 `kernel_details.csv` 提取入选算子的实际调用 shape/dtype（TopN 高频 + 边界值），作为 H 阶段 microbench 基线、I 阶段 msOpProf 采集用例和 L 阶段精度套的目标用例——禁止 smoke shape 替代（ops-performance-tuning Step 3 口径）。
+   - 产物：`round-N/hotspots.json`（全候选归因字段 + disposition + TOP1 `status: selected`）+ 向用户的三类告知清单（不可调/未定位、not_handled 非算子类发现、本轮选中算子与依据）。
 
-8. **H 建立算子 Baseline**：`get_skill(name="ops-performance-tuning")` 后严格按其 Step 0–3 执行：隔离产物目录（`tuning_artifacts/<operator>/`，scope.json 记录环境/shape/dtype/口径指纹）→ 环境与版本对齐（env_check，含 NPU 空闲与 Triton 可用性门禁）→ 按 DSL 编译并过**进入精度门禁**（工程正确性全集，容差只能来自工程现有测试）→ 建立不可变性能基线（event/工程 benchmark 口径，`result_saver.py` 落盘；短 kernel 用多 launch 单 event）。**基线、采集与精度套的目标 shape/dtype 一律用 G 交接的模型实际调用值**（TopN 高频 + 边界值），禁止 smoke shape 替代。需要跨 shape 掌握性能画像时，用 `operator-performance-suite-generator` 生成三区域 shape 网格性能地图作为补充（网格须覆盖实际调用 shape）。产物：`tuning_artifacts/<operator>/baseline/`。
+8. **H 建立算子 Baseline**：`get_skill(name="ops-performance-tuning")` 后严格按其 Step 0–3 执行：隔离产物目录（`round-N/tuning/<operator>/`（目录契约见 tuner-workflow-controller），scope.json 记录环境/shape/dtype/口径指纹，`test_engine=atk` 时另记 `atk_version` 等指纹）→ 环境与版本对齐（env_check，含 NPU 空闲与 Triton 可用性门禁）→ 按 DSL 编译并过**进入精度门禁**（工程正确性全集，容差只能来自工程现有测试；`test_engine=atk` 时另加 ATK accuracy 任务，用例资产与编写规范见 `atk-operator-testing`）→ 建立不可变性能基线（event/工程 benchmark 口径，`result_saver.py` 落盘；短 kernel 用多 launch 单 event；`test_engine=atk` 时用 `atk_runner.py` performance_device 口径，atk 与 event 基线禁止混比）。**基线、采集与精度套的目标 shape/dtype 一律用 G 交接的模型实际调用值**（TopN 高频 + 边界值），禁止 smoke shape 替代。需要跨 shape 掌握性能画像时，用 `operator-performance-suite-generator` 生成三区域 shape 网格性能地图作为补充（网格须覆盖实际调用 shape）。产物：`round-N/tuning/<operator>/baseline/`。
 
-9. **I–L 算子调优迭代**：微流程全部遵循 skill Step 4–7，本编排不复述：msOpProf 采集（Step 4，先探测本机 `msprof op --help`，不跨 CANN/SoC 复制参数；采集用例用 G 交接的实际 shape/dtype）→ 证据化 Bound 判定（Step 5，`bound_analyzer.py` 初筛 + 反证与置信度，无证据不得先猜瓶颈）→ 同型优化机制选择（Step 6，optimize-index + case-routing 最多三个同型案例）→ 单变量迭代（Step 7：diff → 重编译 → **每轮先精度后性能** → 补采受影响指标；负优化与噪声带内收益按回滚处理并记录）。工程自带测试不足以覆盖组合维度或属语义变更类改动时，用 `operator-accuracy-suite-generator` 补组合精度套（shape/dtype 维度以实际调用值为基准，必含 NaN/Inf/zero/maxval 异常位型，NPU vs CPU 参考比对）。迭代回退规则：下一轮回到 K；仅当 Bound 假设被证据推翻时才回到 I 重新采集。
+9. **I–L 算子调优迭代**：微流程全部遵循 skill Step 4–7，本编排不复述：msOpProf 采集（Step 4，先探测本机 `msprof op --help`，不跨 CANN/SoC 复制参数；采集用例用 G 交接的实际 shape/dtype）→ 证据化 Bound 判定（Step 5，`bound_analyzer.py` 初筛 + 反证与置信度，无证据不得先猜瓶颈）→ 同型优化机制选择（Step 6，optimize-index + case-routing 最多三个同型案例）→ 单变量迭代（Step 7：diff → 重编译 → **每轮先精度后性能** → 补采受影响指标；负优化与噪声带内收益按回滚处理并记录；`test_engine=atk` 时用 `atk_runner.py run --task accuracy,performance_device` 一条命令双任务，引擎故障按 skill 降级矩阵处理——该轮降级 legacy 重跑、故障累计 ≥2 固定 legacy 重建基线、ATK 精度 fail 先 baseline 交叉验证禁止直接降级）。工程自带测试不足以覆盖组合维度或属语义变更类改动时，用 `operator-accuracy-suite-generator` 补组合精度套（shape/dtype 维度以实际调用值为基准，必含 NaN/Inf/zero/maxval 异常位型，NPU vs CPU 参考比对）。迭代回退规则：下一轮回到 K；仅当 Bound 假设被证据推翻时才回到 I 重新采集。
 
 10. **L0 收益稳定性判断**：按 skill Step 7 停止准则（达标 / 候选耗尽 / 连续两轮无稳定收益 / 接近硬件上限）判定；通过后按 Step 8 用 `delta_report.py` 生成 `comparison.md`——**结论门禁：前后 `precision=pass` 才允许合入**。±5% 噪声带内的差异不宣称收益。
 
@@ -236,9 +244,9 @@ flowchart TD
     | vllm-ascend Triton kernel | 改源码 → `check_triton_cache.py --clean --yes` 清 JIT 缓存 → 重启 | 重启后首轮请求自动 JIT |
     | vllm-ascend AscendC 算子（`csrc/` 下） | 改 `csrc/<域>/<op>/` 的 op_kernel/op_host 源码 → `bash csrc/build_aclnn.sh <root> <soc>`（算子清单按 SOC 内置于脚本，无外部单算子参数；增量由 cmake 保证，改哪编哪，实测约 40s）→ 产物自动装进 `vllm_ascend/_cann_ops_custom/vendors/custom_transformer/`（运行时经 `ASCEND_CUSTOM_OPP_PATH` 加载）→ 重启服务。编译/安装/生效验证与排障细节遵循 `ascend-op-rebuild` skill | 是（AscendC 重编译；torch adapter `_C_ascend.so` 仅在 aclnn 接口变化时才需重编） |
     | 独立 AscendC 工程（仓外） | `bash build.sh --pkg` → `./cann-ops-*-custom_*.run` 隔离安装（`--install-path`）并注入 `ASCEND_CUSTOM_OPP_PATH`/`LD_LIBRARY_PATH` 到服务进程；改全局 `opp/vendors` 须用户确认 → 重启。安装/优先级/回退细节遵循 `ascend-op-rebuild` | 是（打包安装） |
-    | CANN 内置算子 | 按 `ascend-op-rebuild` skill CANN 链路执行：源码仓优先用用户提供的路径，未提供时经用户确认成本后自动克隆配套版本分支（9.1.0 → `9.1.0` 分支，禁用 master，repo/commit 记入 scope 与 redeploy.log）→ 首次编译前 `apt-get install -y pigz dos2unix` → `bash build.sh --pkg --soc=<家族级，如 ascend910b> --ops=<算子名>` 单算子编译 → 默认 `--install-path` 隔离安装 + 向服务进程注入 `ASCEND_CUSTOM_OPP_PATH`/`LD_LIBRARY_PATH`（全局安装须用户确认）→ 重启；回退 = 删隔离目录 + 清环境变量（全局装则恢复 config.ini 备份） | 是（最重路径；源码既不可得也不可拉取时不满足准入，回到 G 换候选） |
+    | CANN 内置算子 | 按 `ascend-op-rebuild` skill CANN 链路执行（源码仓已在 G 阶段 TOP1 选中时获取，O 阶段不再发起源码获取）：用户提供的路径或 G 阶段克隆的配套版本分支（如：9.1.0 → `9.1.0` 分支，禁用 master，repo/commit 记入 scope 与 redeploy.log）→ 首次编译前 `apt-get install -y pigz dos2unix` → `bash build.sh --pkg --soc=<家族级，如 ascend910b> --ops=<算子名>` 单算子编译 → 默认 `--install-path` 隔离安装 + 向服务进程注入 `ASCEND_CUSTOM_OPP_PATH`/`LD_LIBRARY_PATH`（全局安装须用户确认）→ 重启；回退 = 删隔离目录 + 清环境变量（全局装则恢复 config.ini 备份） | 是（最重路径） |
 
-    回灌后按 `ascend-op-rebuild` 验证三层确认生效（目标算子 kernel 二进制 mtime 为刚刚 / `/proc/<pid>/maps` 加载路径 / 首轮请求无 JIT `207000` / `Custom hand fail`）。产物：`e2e_artifacts/<operator>/redeploy.log`（diff 校验、编译/安装命令与输出、生效验证、回退路径）。
+    回灌后按 `ascend-op-rebuild` 验证三层确认生效（目标算子 kernel 二进制 mtime 为刚刚 / `/proc/<pid>/maps` 加载路径 / 首轮请求无 JIT `207000` / `Custom hand fail`）。产物：`round-N/redeploy.log`（diff 校验、编译/安装命令与输出、生效验证、回退路径；回退轮记回滚与复验）。
 
     **服务生命周期纪律（防自杀，强制）**：起 vLLM 服务一律 `setsid nohup ... & echo $! > serve.pid` 落盘 PID；停服务/换版本一律 `kill -- -$(cat serve.pid)`（进程组）并确认死透；**禁止 `ps aux | grep ... | kill` 与 `pkill -f` 模式扫杀**——one-shot 任务文本在本进程 argv 中含 "vllm" 字样，扫杀会杀死 agent 自身（实战事故）。清理非本任务进程时先 `ps -o pid,lstart,cmd -p <pid>` 核实归属，再按精确 PID 处理。启动前 `ss -tln` 检查端口归属，被占则换端口并让 bench 命令指向实际端口。
 
@@ -249,22 +257,26 @@ flowchart TD
     - 精度回归 → Q0 直接判否（红线，须回滚），性能数字同时作废。
     **达标口径**：以 A 阶段用户给出的期望指标为准；用户未提供时默认"吞吐相对 Baseline 有可宣称提升（超出 ±5% 噪声带）且精度不回归、服务稳定"，并在报告中声明该默认口径。TTFT/ITL 为同向佐证指标（decode 优化看 ITL、prefill 优化看 TTFT），不单独决定达标。噪声带内的差异既不算达标也不算劣化。
 
-13. **R/Z/Y 终止判定**：达标即交付（Z）；未达标但仍有候选算子或其他优化方向时回到 E 重新采集分析（**有提升但未达期望指标不结束**，继续下一个候选）；候选耗尽、收益不足、阻塞（源码/环境不可得）或 A 阶段约定的时间/资源预算耗尽时终止（Y），输出已完成项、结论与阻塞原因。Y 是正常终止而非失败，负结果同样完整交付。只有完成整网复验后才能宣称整网收益已验证，否则标记为待验证。
+13. **R/Z/Y 终止判定（程序化，每轮 Q 复测后强制调用）**：`get_skill(name="tuner-workflow-controller")` 后按其契约落盘 `round-N.json`，然后执行 `tuner_workflow_eval.py`，**verdict 是继续/回退/停止的唯一依据**（禁止凭印象收工）。**verdict=continue/rollback_then_continue 时直接自动开始下一轮 E，无需询问用户是否继续**（无人值守循环：每轮产物已落盘可审计；仍需用户交互的仅限成本/风险类决策——CANN 克隆授权、O 回灌 diff 确认、全局安装、profiling 清理）。规则：用户给了指标→达到即停（Z）；未给→生效态累计吞吐提升 >5% 即停；**本轮增量 <0% 或精度回归或服务不稳 → 回退到上一生效态**（round-N 记 rollback、产物保留）；连续 2 轮增量 ≤2% → 停止；候选耗尽（hotspots 全 exhaust，同算子二次准入需新证据）→ 停止；完成轮数 ≥ max_rounds（默认 10，e2e_config.yaml 可覆盖）→ 停止（Y）。Y 是正常终止而非失败，负结果同样完整交付（final_report 需 stop_reason 与 based_on_round）。**continue 时下一轮基于当前生效代码态**（E 采集前核对 commit 与判定推导一致，不回 baseline 重来）。只有完成整网复验后才能宣称整网收益已验证，否则标记为待验证。
 
-### 阶段产物交接
+### 阶段产物交接（目录契约见 `tuner-workflow-controller` skill）
 
-每个阶段的产物必须落盘并交接给下一阶段，禁止只存在对话中：
+多轮循环产物落盘于 `tuner-<模型名>-<时间戳>/`（一个任务一个根目录，产物即状态——`round-N.json` 追加式记录每轮判定，断点续跑靠它恢复）。每阶段产物必须落盘，禁止只存在对话中：
 
 | 阶段 | 产物 | 消费方 |
 |---|---|---|
-| B | `resolved.json`（serve_command / bench_args / 卡号） | C、D、E、Q |
-| C | serve.log、就绪端口 | D、E |
-| D | `e2e_accuracy/baseline/`、`e2e_perf/baseline/`（结果 JSON + 口径参数） | Q 对比 |
-| E | ascend_pt 交付件目录 | F |
-| F | 热点候选清单（算子/耗时/占比/**实际 shape·dtype**/证据/优先级） | G |
-| G | 源码路径 + 来源/后端分类 + 实际调用 shape/dtype 清单 +（如需）外部源码仓路径 + 跳过候选记录 | H、I、O |
-| H–L | `tuning_artifacts/<op>/`（scope、baseline、round-*、comparison.md；补充：`perf_artifacts/`、`accuracy_artifacts/`） | O、投射报告 |
-| O–Q | `e2e_artifacts/<operator>/`、`projection_report.md` | 最终交付 |
+| B | `baseline/resolved.json`（serve_command / bench_args / 卡号） | C、D、E、Q |
+| C | `baseline/serve.log`、就绪端口 | D、E |
+| D | `baseline/e2e/{accuracy,perf}/`（结果 JSON + 口径参数）+ `baseline.json` 摘要 | Q 对比、循环判定 |
+| E | `round-N/profiling/`（ascend_pt 交付件，对当前生效代码态采集） | F |
+| F/G | `round-N/hotspots.json`（候选池唯一载体，schema 见 skill） | G、循环判定 |
+| G | 源码路径 + 来源/后端分类 + 实际调用 shape/dtype 清单 + 跳过候选记录 | H、I、O |
+| H–L | `round-N/tuning/<op>/`（完整 ops-performance-tuning 契约） | O、投射报告 |
+| O | `round-N/redeploy.log`（回灌 diff/编译/生效验证；回退轮记回滚与复验） | Q、循环判定 |
+| Q | `round-N/e2e/{accuracy,perf}/` + `round-N.json`（增量/累计收益、action、candidates_remaining） | **tuner_workflow_eval.py 判定** |
+| 终态 | `final_report.md`（frontmatter: stop_reason + based_on_round） | 最终交付 |
+
+**每轮 Q 复测完成后强制调用判定脚本**（verdict 驱动 continue/rollback/stop，禁止凭印象决定是否继续）；`profiling/` 原始数据只保留最近 2 轮，更早轮次清理前征询用户并保留摘要。
 
 ### 闭环口径锁定
 

@@ -21,8 +21,27 @@ HARD_KEYS = (
     "op", "soc", "mode", "timing_method", "baseline_kind", "cann_version", "device_id",
     "shape", "dtype", "format", "warmup", "repeat",
 )
+# ATK 口径指纹：两侧任一侧为 atk 引擎时，这些字段必须同时存在且一致
+# （timing_method=atk_* 已由 HARD_KEYS 拦截跨引擎混比，此组拦截同引擎跨版本/跨采集口径混比）
+ATK_FINGERPRINT_KEYS = ("atk_version", "atk_task_type", "atk_performance_data")
 # 机制变量：分核/tiling 类优化本身就会改变它们，差异降级为 WARN 并写入报告
 MECHANISM_KEYS = ("tiling_key", "block_dim")
+
+
+def _check_atk_fingerprints(baseline: dict, after: dict) -> list:
+    """atk 引擎的口径指纹校验：一侧有 atk 字段则两侧必须有且一致。"""
+    differences = []
+    b_is_atk = str(baseline.get("timing_method", "")).startswith("atk_")
+    a_is_atk = str(after.get("timing_method", "")).startswith("atk_")
+    if b_is_atk or a_is_atk:
+        for key in ATK_FINGERPRINT_KEYS:
+            b_value, a_value = baseline.get(key), after.get(key)
+            if b_value is None or a_value is None:
+                differences.append(f"{key}: 缺失（atk 引擎两侧必须都有；"
+                                   f"baseline={b_value!r}, after={a_value!r}）")
+            elif b_value != a_value:
+                differences.append(f"{key}: {b_value!r} != {a_value!r}")
+    return differences
 
 
 def main() -> int:
@@ -44,6 +63,7 @@ def main() -> int:
         after_value = after.get(key)
         if before_value is not None and after_value is not None and before_value != after_value:
             differences.append(f"{key}: {before_value!r} != {after_value!r}")
+    differences.extend(_check_atk_fingerprints(baseline, after))
     if differences:
         print("ERROR: 基线与优化后结果口径不一致：", file=sys.stderr)
         for item in differences:
