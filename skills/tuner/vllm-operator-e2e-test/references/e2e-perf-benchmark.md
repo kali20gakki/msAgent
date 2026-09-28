@@ -258,3 +258,23 @@ AISBench 字段 → 规范字段映射（规范 schema 沿用旧 vllm bench 字�
 - ±5% 内不算收益也不算劣化，需加采样轮次。
 - stable_stage 置信度：最大单请求 E2EL < Benchmark Duration 的 1/3；不满足
   或 stable 段为空（未达峰）时该轮数字弃用，加大压力复跑。
+
+### 6.1 性能达标判定（默认口径）
+
+以 A 阶段用户给出的期望指标为准；未给出时按本节默认口径判定
+（`e2e_projection_report.py --ttft-limit-ms 20 --noise-band-pct 5` 自动输出判定）：
+
+1. **TTFT 有效性硬门**：baseline 与 optimized 两轮 **mean TTFT 均须 ≤ 20 ms**
+   （平均值口径，统一值，不分模型大小）。
+   - baseline 超限 → 该轮基准无效：先排查环境/口径（服务过载、输入长度、
+     batch_size、stable_stage 置信度）再重跑，**禁止带病基线做前后对比**；
+   - optimized 超限 → 直接判不达标（红线），其余性能指标不作数。
+2. **性能达标（满足其一即可）**：`output_throughput` ↑ 或 mean TPOT ↓，
+   任一改善超出 ±5% 噪声带（≥3 轮取中位）。
+   - 锁定口径下吞吐 ≈ batch_size ÷ TPOT（定长输出 + ignore_eos + 稳态统计，
+     两者近似互为倒数），不会一升一明显降；若出现必在噪声带内，按噪声处理
+     （既不算达标也不算劣化）。
+3. **不参与判定的指标**：TTFT 改善本身不是提升项——纯 prefill 优化
+   （吞吐/TPOT 不动、仅 TTFT 改善）不判达标，TTFT 改善仅在报告中如实记录；
+   ITL / E2EL / p90 / p99 只进报告展示。
+4. 精度回归时性能数字同时作废（SKILL.md 失败分流与红线）。

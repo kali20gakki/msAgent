@@ -140,7 +140,10 @@ loss 序列，要求：
 
 `e2e_projection_report.py` 汇总四级证据，产出 `projection_report.md`
 （perf 输入为 `parse_aisbench_result.py` 的归一化 JSON，accuracy 输入为
-`compare_aisbench_predictions.py` 的 golden_compare.json）：
+`compare_aisbench_predictions.py` 的 golden_compare.json）。**性能达标判定**
+（默认口径）：TTFT 有效性硬门（两侧 mean TTFT ≤ 20 ms，`--ttft-limit-ms`）
++ 吞吐/TPOT 任一改善超出 ±5% 噪声带（`--noise-band-pct`），完整规则见
+[e2e-perf-benchmark.md §6.1](references/e2e-perf-benchmark.md)：
 
 ```text
 ## 端到端调优收益报告 — 算子 <name> vLLM 集成验证
@@ -157,9 +160,13 @@ loss 序列，要求：
 
 ### E2E 性能
 - serving throughput: 1200 tok/s → 1380 tok/s (+15.0%)
-- mean TTFT: 85ms → 78ms (-8.2%)
+- mean TTFT: 15.0ms → 13.2ms (-12.0%)
 - mean TPOT: 20.1ms → 17.5ms (-12.9%)
 - 算子 MFU: 0.42 → 0.55 (+31.0%)
+
+### 性能达标判定
+- 判定: pass（吞吐 +15.0% > +5% 噪声带；TPOT -12.9% 亦超出噪声带）
+- TTFT 硬门: baseline 15.0ms / optimized 13.2ms 均 ≤ 20ms
 
 ### 投射结论
 - 算子 1.60x → 服务吞吐 +15.0%（非完全线性：算子占总耗时 28%，收益被通信/调度稀释）
@@ -177,7 +184,8 @@ loss 序列，要求：
 | AISBench 运行失败（任务名/参数/服务不通） | 读 `<时间戳目录>/logs/` 定位；仅命令语法或任务名错误允许一次纠正性重试（参考 run-aisbench-evaluation 的重试纪律），服务不通/数据缺失不得自动重试 |
 | stable_stage 未达稳态（stable 段为空或 E2EL > Benchmark Duration/3） | 该轮数字弃用；加大 num_prompts/batch_size 或改用 pressure 模式复跑 |
 | E2E 精度回归 | 回滚 kernel 源码，复跑确认回到基线，记录回归现象 |
-| E2E 性能无收益或劣化 | 不宣称收益；检查是否被噪声淹没（±5% 噪声带，参考 ops-performance-tuning）；仍无收益则标注"算子收益未投射到服务级" |
+| E2E 性能无收益或劣化 | 按 e2e-perf-benchmark.md §6.1 判定：吞吐/TPOT 任一超 ±5% 噪声带才达标；均不超则不宣称收益，标注"算子收益未投射到服务级"（prefill-only 的 TTFT 改善不判达标，仅如实记录） |
+| baseline mean TTFT > 20 ms（硬门） | 该轮基准无效：先排查环境/口径（服务过载、输入长度、batch_size、stable_stage 置信度）再重跑；禁止带病基线做前后对比 |
 
 禁止：单算子级未对齐就进 E2E；跳过校验链审计；跨 vLLM 版本 / 模型 / 设备 / 并行策略比较；照搬单算子加速比当服务级收益；只展示最快样本；D 与 Q 两轮基准口径不一致（任一项变更须双侧重跑）。
 
