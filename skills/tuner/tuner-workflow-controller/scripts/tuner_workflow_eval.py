@@ -3,7 +3,14 @@
 
 用法：
   python3 tuner_workflow_eval.py --root tuner-<模型名>-<时间戳>/ \
-      [--max-rounds 10] [--goal-throughput-pct 5] [--no-gain-pct 2] [--no-gain-rounds 2]
+      [--max-rounds N] [--goal-throughput-pct P] [--no-gain-pct P] [--no-gain-rounds N]
+
+循环参数三层解析（优先级从高到低）：
+  1. CLI 显式参数（人工补跑判定时覆盖用）
+  2. baseline.json 的 user_goal（agent 在 D 阶段按「对话显式输入 > e2e_config.yaml
+     tuning 段 > 默认值」落盘，字段：throughput_pct / max_rounds / no_gain_pct /
+     no_gain_rounds）
+  3. 内置默认：goal 5%、max_rounds 10、no_gain_pct 2%、no_gain_rounds 3
 
 输入（产物根目录，由 agent 按 SKILL.md 契约落盘）：
   baseline/baseline.json          基线摘要（含口径锁定与用户指标）
@@ -15,9 +22,9 @@
     rollback_then_continue   最新轮收益<0 / 精度回归 / 服务不稳 → 回退到上一生效态，继续下一轮
     rollback_then_stop       同上，但停止条件同时触发
     continue                 改动保留（keep），继续下一轮
-    stop_no_gain             连续 --no-gain-rounds 轮增量收益 ≤ --no-gain-pct%
+    stop_no_gain             连续 no-gain-rounds 轮增量收益 ≤ no-gain-pct%
     stop_exhausted           最新轮候选耗尽（candidates_remaining == 0）
-    stop_max_rounds          完成轮数 ≥ --max-rounds
+    stop_max_rounds          完成轮数 ≥ max-rounds
     blocked                  产物缺失/schema 不合法（先补产物再判定）
   reason                     人类可读判定理由
   derived_state              推导出的状态（当前生效轮/commit、累计收益、无进展计数等）
@@ -38,6 +45,11 @@ ROUND_RE = re.compile(r"^round-(\d+)$")
 REQUIRED_ROUND_KEYS = ("round", "e2e", "status")
 REQUIRED_E2E_KEYS = ("throughput_median", "gain_vs_baseline_pct",
                      "gain_vs_last_effective_pct", "precision_pass")
+
+DEFAULT_MAX_ROUNDS = 10
+DEFAULT_GOAL_PCT = 5.0
+DEFAULT_NO_GAIN_PCT = 2.0
+DEFAULT_NO_GAIN_ROUNDS = 3  # 连续 3 轮无正收益即停止（原 2，按调优纪律收紧为 3）
 
 
 def _load(path: Path) -> dict | None:
@@ -81,8 +93,30 @@ def _completed(rounds: list[dict]) -> list[dict]:
             and all(k in r.get("e2e", {}) for k in REQUIRED_E2E_KEYS)]
 
 
-def evaluate(root: Path, max_rounds: int, goal_pct: float,
-             no_gain_pct: float, no_gain_rounds: int) -> dict:
+def _resolve_loop_params(baseline: dict | None, cli_max_rounds: int | None,
+                         cli_goal_pct: float | None, cli_no_gain_pct: float | None,
+                         cli_no_gain_rounds: int | None) -> tuple[int, float, float, int]:
+    """三层参数解析：CLI 显式 > baseline.json user_goal > 内置默认。
+
+    user_goal 由 agent 在 D 阶段按「对话显式输入 > e2e_config.yaml tuning 段 > 默认值」
+    落盘，因此本函数的 baseline 层即承载了 yaml 配置。
+    """
+    ug = (baseline or {}).get("user_goal") or {}
+
+    def pick(cli_v, key, default):
+        if cli_v is not None:
+            return cli_v
+        v = ug.get(key)
+        return v if v is not None else default
+
+    return (int(pick(cli_max_rounds, "max_rounds", DEFAULT_MAX_ROUNDS)),
+            float(pick(cli_goal_pct, "throughput_pct", DEFAULT_GOAL_PCT)),
+            float(pick(cli_no_gain_pct, "no_gain_pct", DEFAULT_NO_GAIN_PCT)),
+            int(pick(cli_no_gain_rounds, "no_gain_rounds", DEFAULT_NO_GAIN_ROUNDS)))
+
+
+def evaluate(root: Path, max_rounds: int | None, goal_pct: float | None,
+             no_gain_pct: float | None, no_gain_rounds: int | None) -> dict:
     baseline, rounds = _collect(root)
     if baseline is None:
         return {"action": "blocked",
@@ -94,9 +128,11 @@ def evaluate(root: Path, max_rounds: int, goal_pct: float,
                 "reason": "无任何已完成复测的轮（round-N.json 缺失或 schema 不合法）",
                 "derived_state": {"rounds_found": len(rounds)}}
 
+    # 三层解析：CLI 显式 > baseline.json user_goal（含 e2e_config.yaml tuning 段）> 默认
+    max_rounds, goal, no_gain_pct, no_gain_rounds = _resolve_loop_params(
+        baseline, max_rounds, goal_pct, no_gain_pct, no_gain_rounds)
+
     latest = done[-1]
-    user_goal = (baseline.get("user_goal") or {}).get("throughput_pct")
-    goal = float(user_goal) if user_goal is not None else goal_pct
     eff = _last_effective(rounds)
     effective_round = eff["_round_no"] if eff else 0
     effective_commit = (eff or {}).get("effective_commit") or baseline.get("base_commit")
@@ -184,14 +220,22 @@ def evaluate(root: Path, max_rounds: int, goal_pct: float,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="模型级优化循环判定（产物即状态）")
-    parser.add_argument("--root", required=True, help="产物根目录 tuner-<模型>-<时间戳>/")
-    parser.add_argument("--max-rounds", type=int, default=10, help="轮数上限（默认 10）")
-    parser.add_argument("--goal-throughput-pct", type=float, default=5.0,
-                        help="无用户指标时的默认吞吐目标%%（默认 5）")
-    parser.add_argument("--no-gain-pct", type=float, default=2.0,
-                        help="增量收益低于该%%视为无进展（默认 2）")
-    parser.add_argument("--no-gain-rounds", type=int, default=2,
-                        help="连续无进展轮数阈值（默认 2）")
+    parser.add_argument("--root", required=True, help="产物根目录 tuner-<模型名>-<时间戳>/")
+    parser.add_argument("--max-rounds", type=int, default=None,
+                        help="轮数上限（默认读 baseline.json user_goal.max_rounds，"
+                             "再默认 10；e2e_config.yaml tuning.max_rounds 可配置）")
+    parser.add_argument("--goal-throughput-pct", type=float, default=None,
+                        help="无用户指标时的默认吞吐目标%%（默认读 baseline.json "
+                             "user_goal.throughput_pct，再默认 5；e2e_config.yaml "
+                             "tuning.goal_throughput_pct 可配置）")
+    parser.add_argument("--no-gain-pct", type=float, default=None,
+                        help="增量收益低于该%%视为无进展（默认读 baseline.json "
+                             "user_goal.no_gain_pct，再默认 2；e2e_config.yaml "
+                             "tuning.no_gain_pct 可配置）")
+    parser.add_argument("--no-gain-rounds", type=int, default=None,
+                        help="连续无进展轮数阈值（默认读 baseline.json "
+                             "user_goal.no_gain_rounds，再默认 3；e2e_config.yaml "
+                             "tuning.no_gain_rounds 可配置）")
     parser.add_argument("--output", help="verdict JSON 落盘路径（可选，默认仅 stdout）")
     args = parser.parse_args()
 

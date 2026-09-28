@@ -12,19 +12,30 @@ keywords: [tuner, workflow, round, rollback, verdict, 产物, 循环, 多轮优�
 
 # Tuner 模型优化循环控制
 
+## 目标语义（先读）
+
+Tuner 是长程多轮迭代优化系统：`采集 profiling → 归因热点 → 算子优化 → 回灌复测` 循环推进，
+**用户预期吞吐指标（或默认 5%）衡量的是生效态累计收益 vs Baseline**（多轮 kept 轮收益累积），
+不要求单轮达标——单轮即达标则提前交付（stop_goal_reached）。禁止把"单轮增量未达目标"误读为
+失败而终止循环。
+
 ## 循环骨架（对应 Tuner.md 现有阶段名）
 
 ```
-D 基线 → [ 每轮 N：E 采集（对当前生效代码态）→ F/G 归因（hotspots.json，选 TOP1）
-          → H–L 算子调优（委托 ops-performance-tuning）→ O 回灌（redeploy.log）
-          → Q 同口径 E2E 复测 → 填 round-N.json → 跑判定脚本 → verdict ]
+D 基线 → [ 每轮 N：E 采集（对当前生效代码态）→ F/G 归因（优化能力映射：Operator skills +
+           cannbot MCP 双来源，任一覆盖即准入；hotspots.json 选 TOP1）
+           → H–L 算子调优（委托 ops-performance-tuning；机制/策略可结合能力映射命中的
+           cannbot 优化 skill）
+           → O 回灌（redeploy.log）
+           → Q 同口径 E2E 复测 → 填 round-N.json → 跑判定脚本 → verdict ]
 ```
 
-**无人值守循环（强制）**：verdict = `continue` / `rollback_then_continue` 时**直接开始下一轮 E，无需询问用户是否继续**——每轮产物（round-N.json / report.md / hotspots.json）已落盘可随时审计，循环推进由 verdict 驱动而非用户驱动。仍需用户交互的仅限**成本/风险类决策白名单**：
+**无人值守循环（强制）**：verdict = `continue` / `rollback_then_continue` 时**直接开始下一轮 E，无需询问用户是否继续**——每轮产物（round-N.json / report.md / hotspots.json）已落盘可随时审计，循环推进由 verdict 驱动而非用户驱动。**全流程仅两处用户交互**：
 
-- G 阶段 TOP1 为 CANN 候选时的源码克隆授权；
-- O 阶段回灌前 diff 确认；全局安装（改 `opp/vendors`）确认；
-- profiling 原始数据清理确认；用户显式中断。
+- **G 阶段 TOP1 为 CANN 候选时的源码克隆授权**（唯一保留的确认点）；
+- 用户显式中断。
+
+其余一律自动执行、产物落盘供事后审计：**回灌（O 阶段 diff 落盘 redeploy.log 后直接合入）**、全局安装（config.ini 备份与回退路径记录进 redeploy.log）、profiling 原始数据清理（保留摘要指针，清理记录入 round-N 产物）、进入下一轮、停止与 final_report 生成。
 
 verdict = `stop_*` → 生成 final_report.md（frontmatter 引用通过判定的轮次）后结束；`blocked` → 先补产物再判定，不问用户。
 
@@ -53,8 +64,9 @@ verdict = `stop_*` → 生成 final_report.md（frontmatter 引用通过判定�
     `-- final_report.md                      # frontmatter: stop_reason + based_on_round
 ```
 
-**磁盘策略**：`round-N/profiling/` 原始数据只保留最近 2 轮；更早轮次删除前先征询用户，
-保留 `hotspots.json` 与 profiling 摘要（TOP 算子表）作为指针。
+**磁盘策略（自动执行）**：`round-N/profiling/` 原始数据只保留最近 2 轮；更早轮次自动删除并
+保留 `hotspots.json` 与 profiling 摘要（TOP 算子表）作为指针，清理动作记录入该轮 report.md
+（事后审计，不中断循环）。
 
 ## 关键 schema（宽松校验：字段齐全即合法）
 
@@ -74,11 +86,19 @@ verdict = `stop_*` → 生成 final_report.md（frontmatter 引用通过判定�
   },
   "golden_baseline_consistency": 0.97,
   "user_goal": {
-    "throughput_pct": null
+    "throughput_pct": null,
+    "max_rounds": null,
+    "no_gain_rounds": null,
+    "no_gain_pct": null,
+    "op_gain_threshold_pct": 0
   }
 }
 ```
-`user_goal.throughput_pct` = A 阶段用户指标；null 时判定脚本用默认 5%。
+`user_goal` 各字段 = A 阶段用户指标 / e2e_config.yaml `tuning` 段（优先级：对话显式 > yaml > 默认），
+由 agent 在 D 阶段落盘，R 阶段判定脚本读取：`throughput_pct`（null → 默认 5%）、`max_rounds`
+（null → 默认 10）、`no_gain_rounds`（null → 默认 3）、`no_gain_pct`（null → 默认 2%）。
+`op_gain_threshold_pct` 为 L0→O 回灌门槛（默认 0：算子净收益 >0% 即回灌，正向收益不设
+噪声带下限），判定脚本不消费，agent 在 L0 执行。
 
 **round-N.json**（追加式，不可变历史；最新轮 `action` 允许 null = 待判定）：
 ```json
@@ -118,6 +138,7 @@ verdict = `stop_*` → 生成 final_report.md（frontmatter 引用通过判定�
       "op": "aclnnXxx",
       "source": "vllm-ascend|vllm|cann",
       "dsl": "ascendc|triton|torch",
+      "capability": "operator:ops-performance-tuning|cannbot:ops/<skill>|both|none",
       "score_pct": 6.2,
       "shapes_topn": [
         [
@@ -139,12 +160,17 @@ verdict = `stop_*` → 生成 final_report.md（frontmatter 引用通过判定�
 
 ```bash
 python3 <skill_dir>/scripts/tuner_workflow_eval.py --root <产物根目录> \
-    [--max-rounds 10] [--goal-throughput-pct 5]   # 用户指标从 baseline.json 读取，优先于默认
+    [--max-rounds N] [--goal-throughput-pct P] [--no-gain-pct P] [--no-gain-rounds N]
 ```
 
+- **循环参数三层来源（优先级从高到低）**：CLI 显式参数 > `baseline.json` 的 `user_goal`
+  （agent 在 D 阶段按「对话显式 > e2e_config.yaml `tuning` 段 > 默认值」落盘）> 内置默认
+  （goal 5% / max_rounds 10 / no_gain_pct 2% / no_gain_rounds 3）。**agent 常规调用时不传
+  循环参数**，让脚本从 baseline.json 读取；CLI 参数仅供人工补跑时覆盖。
 - **verdict 语义**：`stop_goal_reached`（生效态累计 > 目标，默认 5%）/ `stop_no_gain`（连续
-  2 轮增量 ≤2%，回退轮也计入）/ `stop_exhausted`（最新轮 candidates_remaining=0）/
-  `stop_max_rounds`（完成轮数 ≥ 上限，默认 10，e2e_config.yaml 可覆盖）/ `continue` /
+  `no_gain_rounds` 轮增量 ≤ `no_gain_pct`%，默认 3 轮 ≤2%，回退轮也计入）/
+  `stop_exhausted`（最新轮 candidates_remaining=0）/
+  `stop_max_rounds`（完成轮数 ≥ 上限，默认 10）/ `continue` /
   `rollback_then_continue` / `rollback_then_stop` / `blocked`（产物缺失，先补再判）
 - **回退触发**（round_directive=rollback）：增量收益 <0% **或** 精度回归 **或** 服务不稳
   ——三条任一，不只看吞吐
