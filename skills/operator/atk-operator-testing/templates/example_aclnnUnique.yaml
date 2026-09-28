@@ -1,9 +1,0 @@
-aclnn_name: aclnnUnique
-inputs:
-  - type: tensor
-  - type: attr
-    dtypes:
-      values: [ bool ]
-  - type: attr
-    dtypes:
-      values: [ bool ]

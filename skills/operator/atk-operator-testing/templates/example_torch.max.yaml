@@ -1,9 +1,0 @@
-name: torch.max
-inputs:
-  - type: tensor
-  - type: attr
-    dtypes:
-      values: [ int ]
-  - type: attr
-    dtypes:
-      values: [ bool ]
