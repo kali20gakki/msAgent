@@ -18,14 +18,15 @@
 
 ## 已接入能力
 
-- `vllm-operator-e2e-test`：vLLM-Ascend 服务拉起（e2e_config.yaml 解析 + 自动选卡）、E2E golden/perf 基准、HTTP API profiler 定量窗口采集与离线解析、按算子来源回灌（Python 层 / Triton / AscendC / CANN 源码）、四级证据投射报告
+- `vllm-operator-e2e-test`：vLLM-Ascend 服务拉起（e2e_config.yaml 解析 + 自动选卡）、AISBench E2E 基准（golden 精度底座法 / perf 稳态口径含 TTFT/TPOT/ITL / pressure 压力负载）、HTTP API profiler 定量窗口采集与离线解析、按算子来源回灌（Python 层 / Triton / AscendC / CANN 源码）、四级证据投射报告
+- `run-aisbench-evaluation`（benchmark 类）：AISBench 环境/CLI 疑难排障参考（不承载验收基准执行）
 - `ops-performance-tuning`：算子调优主流程（环境对齐 → 编译+进入精度门禁 → 不可变基线 → msOpProf → Bound → 机制选择 → 单变量迭代 → delta_report），H–L0 阶段严格遵循
 - `operator-performance-suite-generator` / `operator-accuracy-suite-generator`：补充工具（多 shape 性能地图 / 组合精度套含异常位型）
 - Profiler 侧全部 skills：瓶颈分类、通信/调度/计算分析、集群快慢卡等
 
 ## 核心能力
 
-- 无现成 profiling 数据且环境具备时，自主完成：解析环境自动选卡 → 拉起 vLLM 服务 → golden/perf 双基线 → 定量窗口采集与逐 rank 离线解析
+- 无现成 profiling 数据且环境具备时，自主完成：解析环境自动选卡 → 拉起 vLLM 服务 → AISBench golden/perf 双基线 → 定量窗口采集与逐 rank 离线解析
 - 热点算子归因与准入：按优先级逐个定位源码（区分来源仓 vllm/vllm-ascend/CANN 与后端 DSL）、提取实际调用 shape/dtype 交接、无源码候选自动跳过不阻塞
 - 算子端到端调优编排：三道精度门禁（进入/每轮/结论）、单变量迭代、噪声带回滚
 - 回灌与整网复验：按来源选择回灌路径（含重编译）、同口径 ≥3 轮中位对比、golden 底座法精度判定
@@ -50,9 +51,10 @@ setsid nohup msagent -a Tuner -am aggressive --trace-jsonl trace.jsonl \
   --working-dir /data1/workdir "任务描述..." > run.log 2>&1 < /dev/null &
 ```
 
-- 可选在**工作目录**放置 `e2e_config.yaml`（模板见 `skills/operator/vllm-operator-e2e-test/assets/`，仅 `model_path` 必填，`npu_devices: auto` 自动选空闲卡），省去多轮问答并支撑断点续跑；不放置则纯对话补全
+- 可选在**工作目录**放置 `e2e_config.yaml`（模板见 `skills/tuner/vllm-operator-e2e-test/assets/`，仅 `model_path` 必填，`npu_devices: auto` 自动选空闲卡，`aisbench` 段配置 AISBench 环境与基准口径），省去多轮问答并支撑断点续跑；不放置则纯对话补全
+- 服务级基准使用 AISBench（需 Python 3.10–3.12 独立环境，`aisbench.env_cmd` 提供激活命令；未安装时 agent 出示指引、经授权后安装）
 - 会话中断（如 LLM 网关故障）后：新会话告知工作目录现状即可凭磁盘产物续跑，无需重来
-- 产物目录（自动创建于工作目录）：`e2e_perf/`、`e2e_accuracy/`、`model_profiler/`、`tuning_artifacts/`、`e2e_artifacts/`（完整闭环含 profiling 数据约 30–50 GB，工作目录请放大盘）
+- 产物目录（自动创建于工作目录）：`e2e_perf/`、`e2e_accuracy/`、`aisbench_out/`、`model_profiler/`、`tuning_artifacts/`、`e2e_artifacts/`（完整闭环含 profiling 数据约 30–50 GB，工作目录请放大盘）
 
 ## 需要准备的信息
 

@@ -11,9 +11,12 @@
       --operator-optimized operator_tuning/round-01/optimized_board_*.json \\
       --unit-accuracy unit_accuracy/verify.json \\
       --e2e-accuracy e2e_accuracy/golden_compare.json \\
-      --e2e-perf-baseline e2e_perf/baseline/bench_results.json \\
-      --e2e-perf-optimized e2e_perf/optimized/bench_results.json \\
+      --e2e-perf-baseline e2e_perf/baseline/perf_normalized.json \\
+      --e2e-perf-optimized e2e_perf/optimized/perf_normalized.json \\
       --output e2e_artifacts/matmul/projection_report.md
+
+perf JSON 来自 parse_aisbench_result.py（AISBench 结果归一化）；
+e2e accuracy JSON 来自 compare_aisbench_predictions.py（golden 底座法对比）。
 """
 
 from __future__ import annotations
@@ -104,8 +107,10 @@ def main() -> int:
     parser.add_argument("--operator-optimized", required=True, help="算子级 optimized result JSON")
     parser.add_argument("--unit-accuracy", default=None, help="单算子级精度验证 JSON")
     parser.add_argument("--e2e-accuracy", default=None, help="E2E 精度验证 JSON")
-    parser.add_argument("--e2e-perf-baseline", required=True, help="E2E 性能 baseline JSON (vllm bench)")
-    parser.add_argument("--e2e-perf-optimized", required=True, help="E2E 性能 optimized JSON (vllm bench)")
+    parser.add_argument("--e2e-perf-baseline", required=True,
+                        help="E2E 性能 baseline JSON (parse_aisbench_result.py 归一化)")
+    parser.add_argument("--e2e-perf-optimized", required=True,
+                        help="E2E 性能 optimized JSON (parse_aisbench_result.py 归一化)")
     parser.add_argument("--op-mfu-baseline", default=None, help="算子 MFU baseline (可选)")
     parser.add_argument("--op-mfu-optimized", default=None, help="算子 MFU optimized (可选)")
     parser.add_argument("--output", required=True, help="报告输出路径 (markdown)")
@@ -149,16 +154,20 @@ def main() -> int:
         if e2e_acc_verdict is not None:
             e2e_acc_pass_disp = e2e_acc_verdict
 
-    # vllm bench serve 结果 JSON 的真实字段：request_throughput / output_throughput /
-    # total_token_throughput / mean_ttft_ms / mean_itl_ms（旧字段名作兜底）。
+    # AISBench perf 结果经 parse_aisbench_result.py 归一化后的规范字段（兼容旧
+    # vllm bench 字段名）：output_throughput / total_token_throughput /
+    # request_throughput / mean_ttft_ms / mean_tpot_ms / mean_itl_ms。
     thr_b = safe_get(perf_b, "output_throughput", "total_token_throughput", "request_throughput", "throughput")
     thr_o = safe_get(perf_o, "output_throughput", "total_token_throughput", "request_throughput", "throughput")
     ttft_b = safe_get(perf_b, "mean_ttft_ms", "mean_ttft")
     ttft_o = safe_get(perf_o, "mean_ttft_ms", "mean_ttft")
+    tpot_b = safe_get(perf_b, "mean_tpot_ms", "mean_tpot")
+    tpot_o = safe_get(perf_o, "mean_tpot_ms", "mean_tpot")
     itl_b = safe_get(perf_b, "mean_itl_ms", "mean_itl")
     itl_o = safe_get(perf_o, "mean_itl_ms", "mean_itl")
     thr_pct = pct_change(thr_b, thr_o)
     ttft_pct = pct_change(ttft_b, ttft_o)
+    tpot_pct = pct_change(tpot_b, tpot_o)
     itl_pct = pct_change(itl_b, itl_o)
 
     mfu_b_v = safe_get(mfu_b, "mfu")
@@ -200,10 +209,11 @@ def main() -> int:
         lines.append("- [缺失] 未提供 E2E 精度验证 JSON")
     lines.append("")
 
-    lines += [f"## E2E 性能（vLLM bench serve + HTTP API profiler）"]
+    lines += [f"## E2E 性能（AISBench 压测 + HTTP API profiler）"]
     lines += [
         f"- serving throughput: {thr_b} → {thr_o} tok/s ({fmt_pct(thr_pct)})",
         f"- mean TTFT: {ttft_b} → {ttft_o} ms ({fmt_pct(ttft_pct, higher_better=False)})",
+        f"- mean TPOT: {tpot_b} → {tpot_o} ms ({fmt_pct(tpot_pct, higher_better=False)})",
         f"- mean ITL: {itl_b} → {itl_o} ms ({fmt_pct(itl_pct, higher_better=False)})",
     ]
     if mfu_b or mfu_o:

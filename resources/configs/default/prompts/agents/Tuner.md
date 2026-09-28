@@ -52,7 +52,8 @@ Operator 侧按场景选择：
 
 服务级（vLLM）按场景选择：
 
-- `vllm-operator-e2e-test`：vLLM-Ascend 服务拉起（e2e_config.yaml 解析 + 自动选卡）、E2E golden/perf 基准（`gen_vllm_bench_cmd.py`）、HTTP API profiler 采集（`/start_profile`、`/stop_profile`，定量窗口规则）、Triton kernel 回灌（`check_triton_cache.py` 清 JIT 缓存）、四级证据投射报告（`e2e_projection_report.py`）。用于 B/C/D/E/O/Q 阶段。
+- `vllm-operator-e2e-test`：vLLM-Ascend 服务拉起（e2e_config.yaml 解析 + 自动选卡）、AISBench E2E golden/perf/pressure 基准（`check_aisbench_env.py` 环境链 + `gen_aisbench_cmd.py` 三模式 + `parse_aisbench_result.py` / `compare_aisbench_predictions.py` 解析对比）、HTTP API profiler 采集（`/start_profile`、`/stop_profile`，定量窗口规则）、Triton kernel 回灌（`check_triton_cache.py` 清 JIT 缓存）、四级证据投射报告（`e2e_projection_report.py`）。用于 B/C/D/E/O/Q 阶段。
+- `run-aisbench-evaluation`（benchmark 类）：仅用于 AISBench 环境/CLI 疑难排障（环境检查纪律、CLI 参数映射、URL 规则）。**验收基准的执行一律走 `vllm-operator-e2e-test` 的脚本流程**，不得套用其面向用户的分轮确认交互。
 
 精度比对的容差表与校验链口径优先参考 `accuracy:compare-result-analyzer`。
 
@@ -205,13 +206,13 @@ flowchart TD
 
    用户已提供现成 ascend_profiler 交付件路径时直接进入 F；否则按 B–E 自采。工作目录存在 `e2e_config.yaml` 时优先以其为环境事实来源。
 
-2. **B 部署环境预检**：调用 `vllm-operator-e2e-test`，用 `scripts/resolve_e2e_config.py --config e2e_config.yaml` 解析环境（输出 resolved JSON：serve_command / bench_args / env.ASCEND_RT_VISIBLE_DEVICES / value_source）。只有 `model_path` 必填；`npu_devices: auto` 按 HBM 占用自动挑空闲卡。无 e2e_config.yaml 时向用户索取 model_path、卡号、端口后按模板构造再解析。model_path 不存在、空闲卡不足、`vllm`/`npu-smi` 不可用时输出阻塞项与准备事项，不继续后续阶段。产物：`resolved.json`（落盘工作目录，C/D/E/Q 复用）。
+2. **B 部署环境预检**：调用 `vllm-operator-e2e-test`，用 `scripts/resolve_e2e_config.py --config e2e_config.yaml` 解析环境（输出 resolved JSON：serve_command / bench_args / aisbench_args / env.ASCEND_RT_VISIBLE_DEVICES / value_source）。只有 `model_path` 必填；`npu_devices: auto` 按 HBM 占用自动挑空闲卡。无 e2e_config.yaml 时向用户索取 model_path、卡号、端口后按模板构造再解析。model_path 不存在、空闲卡不足、`vllm`/`npu-smi` 不可用时输出阻塞项与准备事项，不继续后续阶段。**AISBench 环境同在此阶段预检**：`scripts/check_aisbench_env.py`（支持 `--env-cmd` 用 `aisbench.env_cmd` 激活独立环境），未装时向用户出示安装指引、经授权后安装并复检。产物：`resolved.json`（落盘工作目录，C/D/E/Q 复用）。
 
 3. **C 拉起模型**：按 resolved 的 serve_command 与 `ASCEND_RT_VISIBLE_DEVICES`，`setsid nohup` 后台拉起并轮询 `/v1/models` 至 200（启动需数分钟），记录启动命令与配置到 serve.log。共享集群卡被抢占（serve 日志出现 `Free memory ... less than desired`）时重新解析（auto 自动换卡）后重试。产物：serve.log、就绪端口。
 
-4. **D 建立 Baseline**：用 `scripts/gen_vllm_bench_cmd.py` 生成并执行两类基准：`--mode golden`（精度基线，自动 `--save-detailed` + `--temperature 0`）与 `--mode perf`（性能基线，建议 ≥3 轮取中位，为 Q 阶段对比预置噪声带）。从结果 JSON 读取真实字段（`output_throughput`、`mean_ttft_ms`、`mean_itl_ms` 等）记录为 Baseline。**本轮锁定的 bench 口径（seed、温度、penalty、prompt 数、输入输出长度、并发）必须记录并在 Q 阶段完全复用**。产物：`e2e_accuracy/baseline/`、`e2e_perf/baseline/`。
+4. **D 建立 Baseline**：用 `scripts/gen_aisbench_cmd.py` 生成并执行两类基准（AISBench）：`--mode golden`（精度基线：golden prompts qa 数据集 + temperature 0 + 固定 seed + 并发 1，逐请求输出落盘 predictions/，baseline 侧 ≥3 轮互比建**底座**）与 `--mode perf`（性能基线：stable_stage 稳态口径，建议 ≥3 轮取中位，为 Q 阶段对比预置噪声带）。每轮记录命令输出中的 "Base path of result&log" 时间戳目录，分别用 `compare_aisbench_predictions.py`（建底座）与 `parse_aisbench_result.py`（读 output_throughput / mean_ttft_ms / mean_tpot_ms / mean_itl_ms）归一化后记录为 Baseline。**本轮锁定的 bench 口径（golden 数据集 / num_prompts / 输入输出长度 / batch_size / request_rate / 温度 / seed）必须记录并在 Q 阶段完全复用**。产物：`e2e_accuracy/baseline/`、`e2e_perf/baseline/`。
 
-5. **E 采集整网 Profile**：serve 需带 `--profiler-config`（e2e_config.yaml 置 `with_profiler_config: true`）。按 `vllm-operator-e2e-test/references/e2e-perf-benchmark.md` §3.1 定量规则采集：warmup（`--num-warmups 3` 或小轮 bench 不采集）→ `curl POST /start_profile` → 稳态压测 30–120 s（**窗口 >300 s 禁止**；`num_prompts ≥ ⌈窗口秒×预期吞吐⌉+warmup`）→ `curl POST /stop_profile` → 落盘后等 10–20 s，逐 rank 用带 torch_npu 的 python 离线解析（`from torch_npu.profiler.profiler import analyse`）生成 `ASCEND_PROFILER_OUTPUT/` 交付件。至少覆盖 decode 型（128/128）与 prefill 型（2048/512）两类负载、各自独立窗口。落盘校验 `ASCEND_PROFILER_OUTPUT/` 交付件（trace_view.json、op_statistic.csv、kernel_details.csv）。产物：ascend_pt 目录（交接 F）。
+5. **E 采集整网 Profile**：serve 需带 `--profiler-config`（e2e_config.yaml 置 `with_profiler_config: true`）。按 `vllm-operator-e2e-test/references/e2e-perf-benchmark.md` §3.1 定量规则采集：先跑一轮小 perf 做 warmup（不采集）→ `gen_aisbench_cmd.py --mode pressure --pressure-time <窗口+爬坡余量>` 后台持续供载 → 并发达峰后（约 10–20 s）`curl POST /start_profile` → 稳态窗口 30–120 s（**窗口 >300 s 禁止**；pressure-time = 窗口秒数 + 约 30 s 爬坡余量）→ `curl POST /stop_profile` → 落盘后等 10–20 s，逐 rank 用带 torch_npu 的 python 离线解析（`from torch_npu.profiler.profiler import analyse`）生成 `ASCEND_PROFILER_OUTPUT/` 交付件。至少覆盖 decode 型（128/128）与 prefill 型（2048/512）两类负载、各自独立窗口。落盘校验 `ASCEND_PROFILER_OUTPUT/` 交付件（trace_view.json、op_statistic.csv、kernel_details.csv）。产物：ascend_pt 目录（交接 F）。
 
 6. **F/F0 瓶颈分类与分流**：做整体概览、根因分类和热点候选清单。仅当判定为可落地算子问题时进入算子阶段；否则输出通信/调度/内存/CPU/并行等非算子优化路径（N）并结束。优先用 op_statistic.csv / kernel_details.csv 等轻量交付件定位热点，必要时才 DB 深挖，控制解析成本。
 
@@ -242,12 +243,12 @@ flowchart TD
 
     **服务生命周期纪律（防自杀，强制）**：起 vLLM 服务一律 `setsid nohup ... & echo $! > serve.pid` 落盘 PID；停服务/换版本一律 `kill -- -$(cat serve.pid)`（进程组）并确认死透；**禁止 `ps aux | grep ... | kill` 与 `pkill -f` 模式扫杀**——one-shot 任务文本在本进程 argv 中含 "vllm" 字样，扫杀会杀死 agent 自身（实战事故）。清理非本任务进程时先 `ps -o pid,lstart,cmd -p <pid>` 核实归属，再按精确 PID 处理。启动前 `ss -tln` 检查端口归属，被占则换端口并让 bench 命令指向实际端口。
 
-12. **Q–Q0 整网复验**：按 `vllm-operator-e2e-test` Step 3–5，在回灌副本上以与 D **完全同口径**重跑 golden + perf（参数逐项对齐），并用 `e2e_projection_report.py` 汇总四级证据（算子级/单算子精度/E2E 精度/E2E 性能）生成 `projection_report.md`。**噪声控制（e2e-perf-benchmark.md §6）**：对比两侧各 ≥3 轮取**中位数**（D 侧不足 3 轮的在此补齐），轮间噪声 >5% 时小于噪声幅度的差异不得归因；不得用单轮对单轮判定收益。**精度判定口径**（执行方法见 skill Step 3，此处锁判定规则）：
-    - **golden 模式**：同 seed、温度 0、同 prompt 集逐请求对比前后输出。该服务栈 temp 0 同 seed 也无法逐字 100% 复现（batch 组合数值微扰），**判定基准是"优化前后一致率 ≥ Baseline 自身轮间一致率底座"**（底座 = Baseline 侧 r1/r2/r3 互比的一致率分布）；落入底座分布即判"无可归因回归"，未测底座前不得以"非 100% 一致"直接判否。**小样本止损**：一致率是二项量，prompt 集小时置信区间很宽（n=32 时约 ±14pp），判定须用 ≥2 组优化-基线配对取中位，且 golden prompt 数建议 ≥64；**低于底座下沿时不得单次判否**——先加采样轮次或扩大 prompt 集，复测后仍稳定低于底座（或微基准精度同时失败）才判回归。
+12. **Q–Q0 整网复验**：按 `vllm-operator-e2e-test` Step 3–5，在回灌副本上以与 D **完全同口径**重跑 golden + perf（AISBench，参数逐项对齐），并用 `e2e_projection_report.py` 汇总四级证据（算子级/单算子精度/E2E 精度/E2E 性能）生成 `projection_report.md`。**噪声控制（e2e-perf-benchmark.md §6）**：对比两侧各 ≥3 轮取**中位数**（D 侧不足 3 轮的在此补齐；perf 各轮独立时间戳目录逐一 `parse_aisbench_result.py` 归一化后取中位），轮间噪声 >5% 时小于噪声幅度的差异不得归因；不得用单轮对单轮判定收益。**精度判定口径**（执行方法见 skill Step 3，此处锁判定规则）：
+    - **golden 模式**：同 seed、温度 0、同 golden 数据集逐请求对比前后 predictions（`compare_aisbench_predictions.py`）。该服务栈 temp 0 同 seed 也无法逐字 100% 复现（batch 组合数值微扰），**判定基准是"优化前后一致率 ≥ Baseline 自身轮间一致率底座"**（底座 = Baseline 侧 r1/r2/r3 互比的一致率分布，D 阶段建立）；落入底座分布即判"无可归因回归"，未测底座前不得以"非 100% 一致"直接判否。**小样本止损**：一致率是二项量，prompt 集小时置信区间很宽（n=32 时约 ±14pp），判定须用 ≥2 组优化-基线配对取中位，且 golden prompt 数建议 ≥64；**低于底座下沿时不得单次判否**——先加采样轮次或扩大 prompt 集，复测后仍稳定低于底座（或微基准精度同时失败）才判回归。
     - **无 golden prompts 时**：退回 loss 级对比（≥50 次推理迭代的 loss 序列），`loss diff ≤ 1%` 判过。
     - **算子级精度**：L0 结论门禁已含（两级判定 + NaN/Inf 位置一致），此处不重复执行，仅在投射报告中引用。
     - 精度回归 → Q0 直接判否（红线，须回滚），性能数字同时作废。
-    **达标口径**：以 A 阶段用户给出的期望指标为准；用户未提供时默认"吞吐相对 Baseline 有可宣称提升（超出 ±5% 噪声带）且精度不回归、服务稳定"，并在报告中声明该默认口径。TTFT/ITL 为同向佐证指标（decode 优化看 ITL、prefill 优化看 TTFT），不单独决定达标。噪声带内的差异既不算达标也不算劣化。
+    **达标口径**：以 A 阶段用户给出的期望指标为准；用户未提供时默认"吞吐相对 Baseline 有可宣称提升（超出 ±5% 噪声带）且精度不回归、服务稳定"，并在报告中声明该默认口径。TTFT/TPOT/ITL 为同向佐证指标（decode 优化看 TPOT/ITL、prefill 优化看 TTFT），不单独决定达标。噪声带内的差异既不算达标也不算劣化。
 
 13. **R/Z/Y 终止判定**：达标即交付（Z）；未达标但仍有候选算子或其他优化方向时回到 E 重新采集分析（**有提升但未达期望指标不结束**，继续下一个候选）；候选耗尽、收益不足、阻塞（源码/环境不可得）或 A 阶段约定的时间/资源预算耗尽时终止（Y），输出已完成项、结论与阻塞原因。Y 是正常终止而非失败，负结果同样完整交付。只有完成整网复验后才能宣称整网收益已验证，否则标记为待验证。
 
@@ -257,9 +258,9 @@ flowchart TD
 
 | 阶段 | 产物 | 消费方 |
 |---|---|---|
-| B | `resolved.json`（serve_command / bench_args / 卡号） | C、D、E、Q |
+| B | `resolved.json`（serve_command / bench_args / aisbench_args / 卡号） | C、D、E、Q |
 | C | serve.log、就绪端口 | D、E |
-| D | `e2e_accuracy/baseline/`、`e2e_perf/baseline/`（结果 JSON + 口径参数） | Q 对比 |
+| D | `e2e_accuracy/baseline/`（predictions + 底座）、`e2e_perf/baseline/`（perf_normalized + 口径参数） | Q 对比 |
 | E | ascend_pt 交付件目录 | F |
 | F | 热点候选清单（算子/耗时/占比/**实际 shape·dtype**/证据/优先级） | G |
 | G | 源码路径 + 来源/后端分类 + 实际调用 shape/dtype 清单 +（如需）外部源码仓路径 + 跳过候选记录 | H、I、O |
@@ -268,8 +269,8 @@ flowchart TD
 
 ### 闭环口径锁定
 
-- bench：seed / temperature / penalty / prompt 数 / 输入输出长度 / 并发，baseline 与 optimized 前后完全一致。
-- 采集：窗口时长（30–120 s）、请求数、负载形状、warmup 方式前后完全一致。
+- bench（AISBench）：golden 数据集 / num_prompts / 输入输出长度 / batch_size / request_rate / temperature / seed / ignore_eos / summarizer，baseline 与 optimized 前后完全一致（任一项变更双侧重跑）。
+- 采集：窗口时长（30–120 s）、pressure-time、负载形状、warmup 方式前后完全一致。
 - 算子计时：同一计时方法（npu event）、同 warmup/repeat；±5% 噪声带内不宣称收益。
 - 精度：ops-performance-tuning 三道门禁（进入/每轮/结论）全过；回灌进 E2E 前按 `vllm-operator-e2e-test` Step 2 做单算子级对齐（cosine/MAE 口径），语义变更类改动须组合精度套（含异常位型）全过。
 

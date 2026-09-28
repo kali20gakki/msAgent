@@ -38,6 +38,23 @@ DEFAULTS = {
     "profiler_output_dir": "./model_profiler/e2e_pf",
 }
 
+# AISBench 基准（golden 精度 / perf 性能 / pressure 负载）的默认口径。
+# D 与 Q 阶段前后两轮必须逐项一致（闭环口径锁定），改任何一项都要两侧重跑。
+DEFAULT_AISBENCH = {
+    "env_cmd": "",              # AISBench 环境激活命令（如 "conda activate ais_bench"）；空 = 当前环境
+    "work_dir": "./aisbench_out",
+    "golden_dataset": "",       # golden prompts 数据集（qa 类型 jsonl）；空 = 无 golden，退回 loss 级对比
+    "perf": {
+        "num_prompts": 200,     # 每轮请求总数（>= 3-5 x batch_size 才能达到稳态）
+        "input_len": 128,       # 合成数据集输入长度（uniform Min=Max 定长）
+        "output_len": 32,       # 合成数据集输出长度（定长 + ignore_eos）
+        "batch_size": 16,       # 请求并发数
+        "request_rate": 0,      # 0 = 一次性全发（满并发压测）
+        "seed": 0,              # 采样种子，前后两轮锁定
+        "temperature": 0,       # 采样温度，固定 0
+    },
+}
+
 DEFAULT_SERVE_ARGS = {
     "gpu_memory_utilization": 0.85,
     "max_model_len": 5120,
@@ -132,6 +149,18 @@ def main() -> int:
     serve_args.update(raw.get("serve_args") or {})
     cfg["serve_args"] = serve_args
 
+    # AISBench 段：顶层字段与 perf 口径分别合并（嵌套 dict 不能整体覆盖默认值）
+    raw_aisbench = raw.get("aisbench") or {}
+    aisbench = dict(DEFAULT_AISBENCH)
+    aisbench.update({k: v for k, v in raw_aisbench.items() if k != "perf"})
+    aisbench["perf"] = {**DEFAULT_AISBENCH["perf"], **(raw_aisbench.get("perf") or {})}
+    if aisbench["golden_dataset"]:
+        gd = Path(aisbench["golden_dataset"]).expanduser()
+        if not gd.exists():
+            print(f"[ERROR] aisbench.golden_dataset 不存在: {gd}", file=sys.stderr)
+            return 1
+        aisbench["golden_dataset"] = str(gd)
+
     # 必填校验
     if not cfg.get("model_path"):
         print("[ERROR] model_path 必填（e2e_config.yaml 或对话中提供）", file=sys.stderr)
@@ -177,12 +206,20 @@ def main() -> int:
         **cfg,
         "env": {"ASCEND_RT_VISIBLE_DEVICES": cfg["npu_devices"]},
         "serve_command": build_serve_command(cfg),
+        # 服务连接信息（通用）
         "bench_args": {
             "host": "127.0.0.1",
             "port": cfg["port"],
             "model": cfg["model_path"],
             "served_model_name": cfg["served_model_name"],
             "tokenizer": cfg["tokenizer"],
+        },
+        # AISBench 基准参数（喂给 gen_aisbench_cmd.py：golden/perf/pressure 三模式）
+        "aisbench_args": {
+            "host": "127.0.0.1",
+            "port": cfg["port"],
+            "model_name": cfg["served_model_name"],
+            **aisbench,
         },
         "value_source": source,
     }

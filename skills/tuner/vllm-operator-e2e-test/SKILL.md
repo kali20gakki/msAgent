@@ -1,7 +1,7 @@
 ---
 name: vllm-operator-e2e-test
-description: Integrate an optimized operator (primarily Triton-Ascend) back into vLLM-Ascend and run end-to-end accuracy + performance validation. Use when an operator has been tuned (e.g. by ops-performance-tuning) and the user asks to validate it inside a real vLLM serving workload — "集成到 vLLM 测试", "回灌 vLLM 验证", "端到端精度性能测试", "算子改完怎么验证". Covers redeploy, unit-level accuracy, E2E golden/loss check, serving throughput, and an operator-speedup→serving-gain projection report. Do not use for pure single-operator benchmarking (use ops-performance-tuning) or for vLLM deployment planning (use msmodeling skills).
-keywords: [vllm, vllm-ascend, e2e, end-to-end, redeploy, accuracy, throughput, projection, triton]
+description: Integrate an optimized operator (primarily Triton-Ascend) back into vLLM-Ascend and run end-to-end accuracy + performance validation with AISBench. Use when an operator has been tuned (e.g. by ops-performance-tuning) and the user asks to validate it inside a real vLLM serving workload — "集成到 vLLM 测试", "回灌 vLLM 验证", "端到端精度性能测试", "算子改完怎么验证". Covers redeploy, unit-level accuracy, E2E golden/loss check, serving throughput (AISBench perf with stable-stage metrics incl. TTFT/TPOT/ITL), profiling load (AISBench pressure), and an operator-speedup→serving-gain projection report. Do not use for pure single-operator benchmarking (use ops-performance-tuning) or for vLLM deployment planning (use msmodeling skills).
+keywords: [vllm, vllm-ascend, e2e, end-to-end, redeploy, accuracy, throughput, projection, triton, aisbench]
 ---
 
 # vLLM-Ascend 算子端到端验证
@@ -26,7 +26,8 @@ keywords: [vllm, vllm-ascend, e2e, end-to-end, redeploy, accuracy, throughput, p
 | vLLM-Ascend 工程根目录 | e2e_config.yaml 或用户输入 | 必须有；用于定位 kernel 在源码树中的位置 |
 | 模型路径、tokenizer | e2e_config.yaml 或用户输入 | 启动 vLLM 服务必需 |
 | 服务端口、设备卡号 | e2e_config.yaml（支持 auto 自动选卡）或用户输入，默认 8000 / auto | 多卡时需明确 |
-| golden prompts（可选） | 用户提供或自动构造 | 无 golden 时退回"温度 0 重复生成稳定性 + loss 级对比" |
+| AISBench 运行环境 | e2e_config.yaml `aisbench.env_cmd` 或用户输入 | 先过 `check_aisbench_env.py`；未装经用户授权后安装再复检 |
+| golden prompts（可选） | 用户提供或自动构造（qa jsonl，见 `assets/golden_prompts.example.jsonl`） | 无 golden 时退回"温度 0 重复生成稳定性 + loss 级对比" |
 | 算子级 baseline/optimized 结果 | operator-tuner 的 result_saver JSON | 用于投射报告的算子级 speedup |
 
 ## E2E 配置文件（可选，免重复输入）
@@ -38,13 +39,16 @@ keywords: [vllm, vllm-ascend, e2e, end-to-end, redeploy, accuracy, throughput, p
 ```bash
 python3 <skill_dir>/scripts/resolve_e2e_config.py --config e2e_config.yaml
 # stdout 输出 resolved JSON：serve_command（可直接 setsid nohup 执行）、
-# bench_args（喂给 gen_vllm_bench_cmd.py）、env.ASCEND_RT_VISIBLE_DEVICES
+# bench_args（服务连接信息）、aisbench_args（喂给 gen_aisbench_cmd.py 的
+# AISBench 环境与口径默认值）、env.ASCEND_RT_VISIBLE_DEVICES
 ```
 
 字段：`model_path`（必填）、`tokenizer`、`served_model_name`、`vllm_ascend_root`、
 `npu_devices`（`auto` = 按 npu-smi HBM 占用自动挑空闲卡，也可显式 `2,3`）、`port`（默认
 8000）、`tensor_parallel_size`（默认 2，决定选卡张数）、`serve_args`（gpu_memory_utilization
-等覆写）、`with_profiler_config`（默认 false；profiling 采集轮建议 true）。
+等覆写）、`with_profiler_config`（默认 false；profiling 采集轮建议 true）、`aisbench`
+（`env_cmd` 环境激活命令 / `work_dir` 输出根目录 / `golden_dataset` golden prompts
+jsonl / `perf` 口径默认值——即闭环口径锁定字段）。
 
 优先级：**对话中用户明确给出的值 > e2e_config.yaml > 脚本默认值**。model_path 不存在、
 空闲卡不足时脚本直接报错退出，须按报错修正后再继续。共享集群上卡可能被抢占：serve 启动
@@ -98,9 +102,16 @@ e2e_artifacts/<operator>/
 
 详见 [e2e-accuracy-verify.md](references/e2e-accuracy-verify.md)。
 
-**有 golden prompts**：用 `vllm bench serve --temperature 0`（确定性生成）跑固定 prompt 集合，对修改前后两次输出做字面/语义对比，要求完全一致或差异在可接受范围（如仅标点差异）。
+**有 golden prompts**：组织为自定义 qa 数据集 jsonl，用
+`gen_aisbench_cmd.py --mode golden`（temperature 0 + 固定 seed + 默认并发 1
+确定性生成）跑固定 prompt 集合，逐请求输出落盘 predictions/；用
+`compare_aisbench_predictions.py` 按**底座法**对比——先建 baseline 自身轮间
+一致率底座（≥3 轮互比），optimized 对各轮一致率中位数 ≥ 底座下沿判"无可
+归因回归"；低于下沿不得单次判否，加采样复测后再定论。
 
-**无 golden prompts（loss 级范式）**：在 vLLM 启动时打开 loss 日志，跑 ≥50 次推理迭代，对比修改前后 loss 序列，要求：
+**无 golden prompts（loss 级范式）**：在 vLLM 启动时打开 loss 日志，用
+`gen_aisbench_cmd.py --mode perf/pressure` 跑 ≥50 次推理迭代，对比修改前后
+loss 序列，要求：
 - `loss diff ≤ 1%`（参考 `ascend-fusion-op-replace/verification_workflow.md`）。
 - 早期迭代明显发散则提前结束并判定回归。
 
@@ -108,16 +119,28 @@ e2e_artifacts/<operator>/
 
 ### Step 4：E2E 性能验证
 
-详见 [e2e-perf-benchmark.md](references/e2e-perf-benchmark.md)。
+详见 [e2e-perf-benchmark.md](references/e2e-perf-benchmark.md)。服务级基准
+统一使用 **AISBench**（环境前置：先过 `check_aisbench_env.py` 检查链）。
 
-1. **启动压测**：`vllm bench serve`（`gen_vllm_bench_cmd.py` 生成命令，参数参考 `msmodeling-optix-param-recommend` 的命令模板），固定 `--temperature 0`、`--num-prompts`、`--max-concurrency`，warmup 至稳态（`--num-warmups 3` 或先跑一轮小 bench）。
-2. **采集 profiling**：服务持续对外提供流量，稳态后 `curl POST /start_profile` → 稳态压测 30–120 s（**窗口时长与请求数预算的定量规则见 [e2e-perf-benchmark.md §3.1](references/e2e-perf-benchmark.md)，bench 总时长必须覆盖采集窗口，> 300 s 禁止）→ `curl POST /stop_profile` 落盘 `ascend_pt/`（HTTP API 范式来自 `ascend-profiler-collect-adaption/inference_best_practices.md`）。
+1. **启动压测**：`gen_aisbench_cmd.py --mode perf`（渲染配置 + stable_stage
+   稳态口径；固定 temperature 0/seed/定长 IO/batch_size/request_rate，
+   `num_prompts >= 3-5 x batch_size` 保证达峰）。
+2. **采集 profiling**：服务持续对外提供流量，`gen_aisbench_cmd.py --mode
+   pressure --pressure-time <窗口+爬坡余量>` 持续供载；并发达峰后
+   `curl POST /start_profile` → 稳态 30–120 s（**时长与 pressure-time 预算
+   的定量规则见 [e2e-perf-benchmark.md §3.1](references/e2e-perf-benchmark.md)，
+   > 300 s 禁止）→ `curl POST /stop_profile` 落盘 `ascend_pt/`（HTTP API
+   范式来自 `ascend-profiler-collect-adaption/inference_best_practices.md`）。
 3. **解析算子级 MFU**：从 `ascend_pt/ASCEND_PROFILER_OUTPUT/` 解析目标算子前后 MFU（复用 `op-mfu-profiler` 的解析逻辑）。
-4. **记录服务级吞吐/延迟**：从 `vllm bench serve` 的 `--save-result` JSON 提取 throughput / mean_ttft / mean_itl / mean_tps。
+4. **记录服务级吞吐/延迟**：`parse_aisbench_result.py --run-dir <时间戳目录>`
+   归一化 performances/ 结果（throughput / mean_ttft / mean_tpot / mean_itl
+   及 p90/p99），多轮取中位。
 
 ### Step 5：投射报告
 
-`e2e_projection_report.py` 汇总四级证据，产出 `projection_report.md`：
+`e2e_projection_report.py` 汇总四级证据，产出 `projection_report.md`
+（perf 输入为 `parse_aisbench_result.py` 的归一化 JSON，accuracy 输入为
+`compare_aisbench_predictions.py` 的 golden_compare.json）：
 
 ```text
 ## 端到端调优收益报告 — 算子 <name> vLLM 集成验证
@@ -135,6 +158,7 @@ e2e_artifacts/<operator>/
 ### E2E 性能
 - serving throughput: 1200 tok/s → 1380 tok/s (+15.0%)
 - mean TTFT: 85ms → 78ms (-8.2%)
+- mean TPOT: 20.1ms → 17.5ms (-12.9%)
 - 算子 MFU: 0.42 → 0.55 (+31.0%)
 
 ### 投射结论
@@ -149,10 +173,13 @@ e2e_artifacts/<operator>/
 |---|---|
 | Triton JIT 207000 / `Custom hand fail` | 停止；读 `compile-triton.md §2.7` 排障，多为版本配套问题，不在此调优 |
 | 单算子级精度未对齐 | 停止；回 ops-performance-tuning 修 kernel |
+| AISBench 环境检查不过（python 版本/包/CLI） | 按 `check_aisbench_env.py` 的 problems 与 install_hint 处理：向用户索要环境激活命令，或经授权后安装再复检；不得自动激活他人环境 |
+| AISBench 运行失败（任务名/参数/服务不通） | 读 `<时间戳目录>/logs/` 定位；仅命令语法或任务名错误允许一次纠正性重试（参考 run-aisbench-evaluation 的重试纪律），服务不通/数据缺失不得自动重试 |
+| stable_stage 未达稳态（stable 段为空或 E2EL > Benchmark Duration/3） | 该轮数字弃用；加大 num_prompts/batch_size 或改用 pressure 模式复跑 |
 | E2E 精度回归 | 回滚 kernel 源码，复跑确认回到基线，记录回归现象 |
 | E2E 性能无收益或劣化 | 不宣称收益；检查是否被噪声淹没（±5% 噪声带，参考 ops-performance-tuning）；仍无收益则标注"算子收益未投射到服务级" |
 
-禁止：单算子级未对齐就进 E2E；跳过校验链审计；跨 vLLM 版本 / 模型 / 设备 / 并行策略比较；照搬单算子加速比当服务级收益；只展示最快样本。
+禁止：单算子级未对齐就进 E2E；跳过校验链审计；跨 vLLM 版本 / 模型 / 设备 / 并行策略比较；照搬单算子加速比当服务级收益；只展示最快样本；D 与 Q 两轮基准口径不一致（任一项变更须双侧重跑）。
 
 ## 红线
 

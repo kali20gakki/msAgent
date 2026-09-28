@@ -46,34 +46,55 @@ python3 <compare-result-analyzer>/scripts/verify_op.py <compare.csv> \
 
 ### 2a. 有 golden prompts（推荐）
 
-构造一批固定 prompt + 期望输出，用 `vllm bench serve --temperature 0` 确定性生成：
+golden prompts 组织为 AISBench 自定义 qa 数据集（jsonl，每行
+`{"question": "<prompt>", "answer": "<可选参考答案>"}`，格式见
+`assets/golden_prompts.example.jsonl`；**优先真实语义 prompt，数量建议 ≥64**）。
+用 `gen_aisbench_cmd.py --mode golden` 确定性生成（temperature 0 + 固定 seed +
+默认 batch_size 1——batch 组合数值微扰会破坏逐字复现）：
 
 ```bash
-# 用 gen_vllm_bench_cmd.py 生成
-python3 <skill_dir>/scripts/gen_vllm_bench_cmd.py \
-    --mode golden --model <model> --port <port> \
-    --dataset-name random --num-prompts 50 \
-    --random-input-len 128 --random-output-len 32 \
-    --temperature 0 --result-dir e2e_accuracy/baseline --save-result
+python3 <skill_dir>/scripts/gen_aisbench_cmd.py \
+    --mode golden --model-name "<served_model_name>" --port <port> \
+    --custom-dataset-path golden_prompts.jsonl \
+    --work-dir e2e_accuracy/baseline
+# dry-run 打印命令；确认后追加 --exec 执行
 ```
+
+逐请求输出落盘在 `<work_dir>/<时间戳>/predictions/<abbr>/*.json`（记录命令
+输出中的 "Base path of result&log" 时间戳目录）。
 
 **对比口径**（参考 `ascend-fusion-op-replace/verification_workflow.md §对比口径锁定`）：
 - baseline = 未做任何算子修改的原始 vLLM 版本，不是"上一次替换后的版本"。
 - 每次算子修改独立对比 baseline，不累积。
 
-判定：
-- 确定性生成（temperature=0）下，修改前后输出**完全一致**或差异在可接受范围（仅标点 / 空白 / 长度差 1-2 token）。
-- 不一致比例 > 2% 判定回归，须调查。
+**判定（底座法，与 Tuner.md Q 阶段锁定口径一致）**：该服务栈 temp 0 同 seed
+也无法逐字 100% 复现（batch 组合数值微扰），判定基准是 **Baseline 自身轮间
+一致率底座**，用 `compare_aisbench_predictions.py`：
 
-注意（随机数据集的已知噪声）：`--dataset-name random` 的 prompt 是无语义的随机 token id，
-模型输出多为退化重复，top-1 logits 高度接近，贪心解码的并列打破受 batch 形状影响——
-同一未修改服务两轮跑也可能有 ~10-30% 请求输出不同（实测）。因此 golden 对比**优先用真实
-语义 prompt 集合**；用 random 数据集时须固定 `--max-concurrency 1` 并对差异做语义级复核，
-不能直接按字面一致率判回归。
+```bash
+# baseline 侧 >=3 轮互比建底座（D 阶段跑；也可 2 轮起步）
+python3 <skill_dir>/scripts/compare_aisbench_predictions.py \
+    --baseline r1.json --baseline r2.json --baseline r3.json \
+    --output e2e_accuracy/baseline_floor.json
+
+# Q 阶段：optimized 对各 baseline 轮比，中位数 >= 底座下沿（min）判 pass
+python3 <skill_dir>/scripts/compare_aisbench_predictions.py \
+    --baseline r1.json --baseline r2.json --baseline r3.json \
+    --optimized opt_r1.json \
+    --output e2e_accuracy/golden_compare.json
+```
+
+- 优化后一致率中位数 ≥ 底座下沿 → 判"无可归因回归"。
+- 低于底座下沿**不得单次判否**——先加采样轮次或扩大 prompt 集（一致率是
+  二项量，n=32 时置信区间约 ±14pp，判定须用 ≥2 组优化-基线配对取中位），
+  复测仍稳定低于（或微基准精度同时失败）才判回归。
+- mismatch 明细落盘在 golden_compare.json，须抽样做**语义级复核**（仅标点/
+  空白/长度差 1-2 token 的差异可接受），不能只看字面一致率。
 
 ### 2b. 无 golden prompts（loss 级范式）
 
-vLLM 启动时打开 loss 日志，跑 ≥50 次推理迭代：
+vLLM 启动时打开 loss 日志，跑 ≥50 次推理迭代（负载用
+`gen_aisbench_cmd.py --mode perf` 或 `--mode pressure` 提供）：
 
 判定（参考 `ascend-fusion-op-replace/verification_workflow.md`）：
 - 修改前后 loss 序列 `diff ≤ 1%` 算通过。

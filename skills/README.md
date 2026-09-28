@@ -101,7 +101,7 @@ description: 技能的详细描述，说明它做什么，以及什么时候使�
 
 | Skill | 作用 | 示例 prompt |
 | --- | --- | --- |
-| `vllm-operator-e2e-test` | 算子集成 vLLM 后端到 E2E 端到端验证（精度 + 性能），含重部署 + bench serve + 投影报告 | `算子精度验证通过了，帮我做 vLLM E2E 端到端测试` |
+| `vllm-operator-e2e-test` | 算子集成 vLLM 后端到 E2E 端到端验证（AISBench 精度底座法 + perf 稳态口径 + pressure 压力负载），含重部署 + 投影报告 | `算子精度验证通过了，帮我做 vLLM E2E 端到端测试` |
 | `ascend-op-rebuild` | 改动后的 AscendC 算子重编译、安装与生效验证（vllm-ascend csrc / CANN ops-* 双链路），含源码获取、单算子增量编译、隔离安装、三层验证与回退 | `算子改完了，怎么重编译让它在 vLLM 里生效` |
 
 ### 2.6 文档审查 Skills

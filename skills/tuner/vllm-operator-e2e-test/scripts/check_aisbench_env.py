@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""检查 AISBench 运行环境（python 版本 / 包 / CLI / 探活）。
+
+D/E/Q 阶段任何 AISBench 调用前必须先过本检查。检查链与环境纪律和
+skills/benchmark/run-aisbench-evaluation/SKILL.md 保持一致：
+
+- 只检查，不自动激活、切换或修改任何 Python 环境；
+- 未安装时输出安装指引，经用户明确授权后才允许执行安装；
+- ais_bench 命令必须与被检查的 python 属于同一环境，否则视为不可用。
+
+用法:
+  # 检查当前环境
+  python3 scripts/check_aisbench_env.py
+
+  # 检查独立环境（激活命令来自 e2e_config.yaml 的 aisbench.env_cmd）
+  python3 scripts/check_aisbench_env.py --env-cmd "conda activate ais_bench"
+
+  # 指定解释器
+  python3 scripts/check_aisbench_env.py --python /opt/conda/envs/ais_bench/bin/python
+
+输出: stdout 一份 JSON（ok / 各检查项 / problems / install_hint）。
+全部通过退出码 0，否则 1。agent 按退出码与 problems 决定：向用户索要
+环境激活命令，或请求授权后按 install_hint 安装，再复检。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shlex
+import subprocess
+import sys
+
+SUPPORTED_PYTHON = ("3.10", "3.11", "3.12")
+PACKAGE_NAME = "ais-bench-benchmark"
+
+INSTALL_HINT = [
+    "# 方式一：PyPI 安装（基本功能）",
+    "pip3 install ais_bench_benchmark",
+    "# 服务化模型（vLLM 等）压测还需：",
+    "pip3 install -r requirements/api.txt -r requirements/extra.txt",
+    "",
+    "# 方式二：源码安装（首选，可自定义配置）",
+    "git clone https://github.com/AISBench/benchmark.git && cd benchmark",
+    "pip3 install -e . --use-pep517",
+    "pip3 install -r requirements/api.txt -r requirements/extra.txt",
+    "",
+    "# 纪律：未经用户明确授权不得执行安装；不自动激活/切换他人的 Python 环境。",
+]
+
+
+def run(cmd: list[str], env_cmd: str | None = None) -> tuple[int, str]:
+    """执行命令；有 env_cmd 时在 login shell 中先激活再执行（conda 需要 profile）。"""
+    if env_cmd:
+        shell_line = f"{env_cmd} && " + " ".join(shlex.quote(c) for c in cmd)
+        proc = subprocess.run(["bash", "-lc", shell_line], capture_output=True,
+                              text=True, timeout=180)
+    else:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+
+def normalize_dist_name(name: str) -> str:
+    return name.strip().lower().replace("_", "-")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Check AISBench runtime environment")
+    parser.add_argument("--env-cmd", default=None,
+                        help="AISBench 环境激活命令（如 'conda activate ais_bench'）；缺省检查当前环境")
+    parser.add_argument("--python", default="python",
+                        help="用于检查的 python 解释器（默认 python）")
+    args = parser.parse_args()
+
+    result = {
+        "ok": False,
+        "env_cmd": args.env_cmd,
+        "python": args.python,
+        "python_version": None,
+        "version_supported": False,
+        "package_installed": False,
+        "ais_bench_path": None,
+        "same_env": False,
+        "cli_ok": False,
+        "problems": [],
+        "install_hint": INSTALL_HINT,
+    }
+    problems = result["problems"]
+
+    # 1) python 版本：AISBench 仅支持 3.10 / 3.11 / 3.12
+    code, out = run([args.python, "--version"], args.env_cmd)
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+    if code != 0 or not m:
+        problems.append(f"无法获取 python 版本: {out or 'exit ' + str(code)}")
+    else:
+        version = f"{m.group(1)}.{m.group(2)}"
+        result["python_version"] = f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
+        if version in SUPPORTED_PYTHON:
+            result["version_supported"] = True
+        else:
+            problems.append(
+                f"python {result['python_version']} 不在支持范围 {SUPPORTED_PYTHON}（AISBench 不支持 3.9- 及 3.13+）")
+
+    # 2) 包安装：pip list 中须有 ais-bench-benchmark（pip 显示名会规范化）
+    code, out = run([args.python, "-m", "pip", "list"], args.env_cmd)
+    installed = code == 0 and any(
+        normalize_dist_name(line.split()[0]) == PACKAGE_NAME
+        for line in out.splitlines() if line.strip())
+    result["package_installed"] = installed
+    if not installed:
+        problems.append(f"当前环境未安装 {PACKAGE_NAME}（用 python -m pip 检查的是解释器对应环境）")
+
+    # 3) ais_bench 命令存在，且与被检查 python 同环境
+    code, out = run(["bash", "-c", "command -v ais_bench"], args.env_cmd)
+    ais_bench_path = out.strip().splitlines()[-1] if code == 0 and out.strip() else None
+    result["ais_bench_path"] = ais_bench_path
+    if not ais_bench_path:
+        problems.append("找不到 ais_bench 可执行命令（PATH 中不存在）")
+    else:
+        code, out = run([args.python, "-c", "import sys; print(sys.prefix)"], args.env_cmd)
+        prefix = out.strip().splitlines()[-1] if code == 0 and out.strip() else ""
+        if prefix and ais_bench_path.startswith(prefix):
+            result["same_env"] = True
+        else:
+            problems.append(
+                f"ais_bench ({ais_bench_path}) 与 python ({prefix or '未知'}) 不在同一环境；"
+                "请提供该 AISBench 安装环境的激活命令（--env-cmd）")
+
+    # 4) CLI 探活：ais_bench -h 能正常加载
+    if ais_bench_path and result["same_env"]:
+        code, out = run(["ais_bench", "-h"], args.env_cmd)
+        result["cli_ok"] = code == 0
+        if code != 0:
+            problems.append(f"ais_bench -h 加载失败（exit {code}）：{out[:300]}")
+
+    result["ok"] = not problems
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    if not result["ok"]:
+        print("[HINT] 修复方式（按 problems 逐项处理）：", file=sys.stderr)
+        for line in INSTALL_HINT:
+            print(f"  {line}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
