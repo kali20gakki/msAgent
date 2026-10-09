@@ -236,11 +236,16 @@ AISBench 字段 → 规范字段映射（规范 schema 沿用旧 vllm bench 字�
 | `mean_ttft_ms` | CSV TTFT Average | ms |
 | `mean_tpot_ms` | CSV TPOT Average | ms（逐 token 生成延迟，decode 主佐证） |
 | `mean_itl_ms` | CSV ITL Average | ms |
+| `max_e2el_ms` | CSV E2EL Max | ms，stable_stage 置信度核算用 |
 | `p90/p99_ttft_ms` 等 | CSV 对应分位列 | ms |
 | `failed_requests` / `total_requests` | JSON | 有失败请求须先排查再采信 |
+| `benchmark_duration_ms` | JSON "Benchmark Duration" | 统一归一到 ms（落盘给秒会自动换算） |
+| `metric_stage` | JSON/行 Stage | 实际采用的统计段（口径是 stable，优先取 stable 段） |
+| `stable_confidence_ok` | max E2EL < Duration/3 | false 时吞吐数据置信度不足，加大压力复跑 |
 
-解析器对值带单位（"41.62 token/s"）、JSON 行列表/按 stage 分组两种落盘形态
-均做了兼容；若字段对不上，先核对一次真实结果文件再改解析逻辑。
+解析器对值带单位（"41.62 token/s"、"41.62 s"）、JSON 行列表/按 stage 分组两种
+落盘形态均做了兼容（stage 分组优先取 stable；CSV 指标名容忍 "(ms)" 等单位
+后缀）；若字段对不上，先核对一次真实结果文件再改解析逻辑。
 
 ### 算子级（从 ascend_pt）
 
@@ -274,7 +279,11 @@ AISBench 字段 → 规范字段映射（规范 schema 沿用旧 vllm bench 字�
    - 锁定口径下吞吐 ≈ batch_size ÷ TPOT（定长输出 + ignore_eos + 稳态统计，
      两者近似互为倒数），不会一升一明显降；若出现必在噪声带内，按噪声处理
      （既不算达标也不算劣化）。
+   - **反向越带即性能回归（regress）**：吞吐 ↓ 或 TPOT ↑ 超出噪声带 => 判
+     regress，不宣称收益，按回滚处理并记录——不得把劣化误述为"噪声带内"。
 3. **不参与判定的指标**：TTFT 改善本身不是提升项——纯 prefill 优化
    （吞吐/TPOT 不动、仅 TTFT 改善）不判达标，TTFT 改善仅在报告中如实记录；
    ITL / E2EL / p90 / p99 只进报告展示。
-4. 精度回归时性能数字同时作废（SKILL.md 失败分流与红线）。
+4. 精度回归时性能数字同时作废（SKILL.md 失败分流与红线）；golden 底座法
+   **疑似**回归（低于底座下沿）须先加采样复测再定论，不得据此单次回滚
+   （判定规则见 e2e-accuracy-verify.md §2a 与 Tuner.md Q 阶段口径）。

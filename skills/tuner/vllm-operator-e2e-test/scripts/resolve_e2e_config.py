@@ -134,6 +134,12 @@ def build_serve_command(cfg: dict) -> list[str]:
     return cmd
 
 
+def _as_model_dir(path_str: str) -> str:
+    """tokenizer 若被配成文件路径，返回其所在目录；目录则原样返回。"""
+    p = Path(path_str).expanduser()
+    return str(p if p.is_dir() else p.parent)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Resolve e2e_config.yaml into serve/bench parameters")
     parser.add_argument("--config", default="e2e_config.yaml", help="配置文件路径（默认 ./e2e_config.yaml）")
@@ -226,8 +232,9 @@ def main() -> int:
             "host": "127.0.0.1",
             "port": cfg["port"],
             "model_name": cfg["served_model_name"],
-            # synthetic 数据集需 tokenizer 编码（SyntheticDataset 按 tokenizer_config.json 定位）
-            "model_path": cfg["tokenizer"],
+            # synthetic 数据集需 tokenizer 编码（SyntheticDataset 按 tokenizer_config.json 定位）；
+            # tokenizer 可能被配成单个文件（如 tokenizer.json），归一到其所在目录
+            "model_path": _as_model_dir(cfg["tokenizer"]),
             **aisbench,
         },
         "value_source": source,

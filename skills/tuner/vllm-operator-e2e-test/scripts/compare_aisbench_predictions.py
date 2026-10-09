@@ -144,6 +144,8 @@ def main() -> int:
 
     if optimized is None:
         report["note"] = "仅建底座（无 optimized）；Q 阶段复验时再带 --optimized 对比"
+        # 多轮长度可能不一致，取最大值保证 total 不低估
+        report["total"] = max(len(b) for b in baselines)
     else:
         opt_vs_base = []
         mismatch_examples = []

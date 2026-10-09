@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -51,18 +52,36 @@ INSTALL_HINT = [
 
 
 def run(cmd: list[str], env_cmd: str | None = None) -> tuple[int, str]:
-    """执行命令；有 env_cmd 时在 login shell 中先激活再执行（conda 需要 profile）。"""
+    """执行命令；有 env_cmd 时在 login shell 中先激活再执行（conda 需要 profile）。
+
+    解释器/命令不存在等 OSError 统一转为 (127, '[exec-error] ...')，
+    保持 stdout 恒为可解析 JSON 的契约。"""
     if env_cmd:
         shell_line = f"{env_cmd} && " + " ".join(shlex.quote(c) for c in cmd)
-        proc = subprocess.run(["bash", "-lc", shell_line], capture_output=True,
-                              text=True, timeout=180)
+        argv = ["bash", "-lc", shell_line]
     else:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        argv = cmd
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, f"[exec-error] {type(e).__name__}: {e}"
     return proc.returncode, (proc.stdout + proc.stderr).strip()
 
 
 def normalize_dist_name(name: str) -> str:
     return name.strip().lower().replace("_", "-")
+
+
+def under_prefix(path: str, prefix: str) -> bool:
+    """判断 path 是否位于 prefix 目录之下（commonpath 语义）。
+
+    不用 startswith：'/usr' 会误匹配 '/usr/local/bin'，'/opt/conda' 会误匹配
+    '/opt/conda2'。跨根路径等 commonpath 失效场景一律视为不在同一环境。"""
+    try:
+        abs_prefix = os.path.abspath(prefix)
+        return os.path.commonpath([abs_prefix, os.path.abspath(path)]) == abs_prefix
+    except ValueError:
+        return False
 
 
 def main() -> int:
@@ -120,16 +139,16 @@ def main() -> int:
     else:
         code, out = run([args.python, "-c", "import sys; print(sys.prefix)"], args.env_cmd)
         prefix = out.strip().splitlines()[-1] if code == 0 and out.strip() else ""
-        if prefix and ais_bench_path.startswith(prefix):
+        if prefix and under_prefix(ais_bench_path, prefix):
             result["same_env"] = True
         else:
             problems.append(
                 f"ais_bench ({ais_bench_path}) 与 python ({prefix or '未知'}) 不在同一环境；"
                 "请提供该 AISBench 安装环境的激活命令（--env-cmd）")
 
-    # 4) CLI 探活：ais_bench -h 能正常加载
+    # 4) CLI 探活：ais_bench -h 能正常加载（用已定位的绝对路径，避免 PATH 再漂移）
     if ais_bench_path and result["same_env"]:
-        code, out = run(["ais_bench", "-h"], args.env_cmd)
+        code, out = run([ais_bench_path, "-h"], args.env_cmd)
         result["cli_ok"] = code == 0
         if code != 0:
             problems.append(f"ais_bench -h 加载失败（exit {code}）：{out[:300]}")

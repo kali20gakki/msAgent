@@ -226,6 +226,12 @@ def main() -> int:
               "如窗口 60s 传 90）", file=sys.stderr)
         return 1
 
+    # pressure 持续时长上限 86400 s（AISBench 约束），且须为正
+    if args.mode == "pressure" and not (0 < args.pressure_time <= 86400):
+        print(f"[ERROR] --pressure-time 须在 (0, 86400] 秒内，当前: {args.pressure_time}",
+              file=sys.stderr)
+        return 1
+
     work_dir = Path(args.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -272,7 +278,13 @@ def main() -> int:
               f"check_aisbench_env.py 排查）：\n{cmd_str}")
         return 0
 
-    proc = subprocess.run(exec_cmd)
+    try:
+        proc = subprocess.run(exec_cmd)
+    except FileNotFoundError as e:
+        print(f"[ERROR] 执行失败，命令不存在: {e.filename}；"
+              "AISBench 未安装或不在 PATH 时先跑 check_aisbench_env.py 排查"
+              "（必要时配 --env-cmd）", file=sys.stderr)
+        return 1
     return proc.returncode
 
 

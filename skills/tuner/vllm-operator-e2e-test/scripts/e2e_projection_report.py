@@ -20,7 +20,8 @@ e2e accuracy JSON 来自 compare_aisbench_predictions.py（golden 底座法对�
 
 性能达标判定（默认口径，见 e2e-perf-benchmark.md §6.1）：TTFT 有效性硬门
 （两侧 mean TTFT <= --ttft-limit-ms，默认 20）+ 吞吐或 TPOT 任一改善超出
---noise-band-pct（默认 5%）。
+--noise-band-pct（默认 5%）；劣化超出噪声带判 regress（性能回归，按回滚处理），
+golden 底座法疑似回归（低于下沿）须加采样复测，不得据此单次回滚。
 """
 
 from __future__ import annotations
@@ -80,11 +81,13 @@ def judge_perf(thr_pct, tpot_pct, ttft_b, ttft_o, ttft_limit, band):
     """按默认口径判定 E2E 性能达标（e2e-perf-benchmark.md §6.1）。
 
     返回 (verdict, reasons)，verdict ∈ pass / fail / invalid_baseline /
-    noise / unknown：
+    regress / noise / unknown：
     - TTFT 有效性硬门：两侧 mean TTFT 均须 <= ttft_limit；baseline 超限 =>
       该轮基准无效；optimized 超限 => 判否（红线）。
     - 达标（满足其一）：吞吐 +>band% 或 TPOT ->band%。
-    - 均不超带 => noise（不宣称收益也不判劣化）。
+    - 劣化（任一超出带宽的反向变化）：吞吐 <-band% 或 TPOT +>band% => regress
+      （性能回归，不宣称收益，按回滚处理）。
+    - 其余（均在带内或数据缺失）=> noise / unknown。
     """
     if ttft_b is None or ttft_o is None:
         return "unknown", ["缺少 mean TTFT，TTFT 有效性硬门无法判定"]
@@ -102,10 +105,17 @@ def judge_perf(thr_pct, tpot_pct, ttft_b, ttft_o, ttft_limit, band):
         reasons.append(f"TPOT {fmt_pct(tpot_pct)} < -{band:g}% 噪声带")
     if reasons:
         return "pass", reasons
+    regress = []
+    if thr_pct is not None and thr_pct < -band:
+        regress.append(f"吞吐 {fmt_pct(thr_pct)} < -{band:g}%（劣化超出噪声带）")
+    if tpot_pct is not None and tpot_pct > band:
+        regress.append(f"TPOT {fmt_pct(tpot_pct)} > +{band:g}%（劣化超出噪声带）")
+    if regress:
+        return "regress", regress
     if thr_pct is None and tpot_pct is None:
         return "unknown", ["缺少 throughput/TPOT 数据，无法判定"]
     return "noise", [
-        f"吞吐/TPOT 变化均在 ±{band:g}% 噪声带内，不宣称收益也不判劣化"
+        f"吞吐/TPOT 变化均未超出 ±{band:g}% 噪声带，不宣称收益也不判劣化"
         "（prefill-only 的 TTFT 改善不判达标，仅如实记录）"]
 
 
@@ -181,6 +191,7 @@ def main() -> int:
 
     e2e_acc_match = safe_get(e2e_acc, "match_rate")
     e2e_acc_loss_diff = safe_get(e2e_acc, "loss_diff_pct")
+    e2e_acc_note = safe_get(e2e_acc, "note")
     e2e_acc_verdict, e2e_acc_pass_disp = interpret_pass(
         safe_get(e2e_acc, "passed", "pass"),
         total=safe_get(e2e_acc, "total"),
@@ -254,6 +265,8 @@ def main() -> int:
         if e2e_acc_loss_diff is not None:
             lines.append(f"- loss diff: {e2e_acc_loss_diff}%（≤1% 阈值）")
         lines.append(f"- 判定: {e2e_acc_pass_disp}")
+        if e2e_acc_note:
+            lines.append(f"- note: {e2e_acc_note}")
     else:
         lines.append("- [缺失] 未提供 E2E 精度验证 JSON")
     lines.append("")
@@ -273,6 +286,7 @@ def main() -> int:
         "pass": "pass",
         "fail": "fail（optimized mean TTFT 超硬门，红线）",
         "invalid_baseline": "基准无效（baseline mean TTFT 超硬门，须排查环境/口径后重跑）",
+        "regress": "regress（吞吐/TPOT 劣化超出噪声带，性能回归）",
         "noise": "噪声带内（不宣称收益也不判劣化）",
         "unknown": "未知（数据缺失）",
     }
@@ -292,15 +306,23 @@ def main() -> int:
     lines.append("- " + "；".join(parts))
 
     if e2e_acc_verdict == "fail":
-        lines.append("- ⚠ 精度回归，性能收益不成立，须回滚")
+        if e2e_acc_note and "低于底座下沿" in str(e2e_acc_note):
+            # 底座法纪律：低于下沿不得单次判否，先加采样复测（Tuner.md Q 阶段口径）
+            lines.append(f"- ⚠ 疑似精度回归（低于底座下沿）：先加采样轮次或扩大 prompt 集"
+                         f"复测，仍稳定低于才判回归；复测定论前不得回滚也不得宣称收益")
+        else:
+            lines.append("- ⚠ 精度回归，性能收益不成立，须回滚")
     elif e2e_acc_verdict == "pass":
         lines.append("- 精度未回归")
     else:
         lines.append("- 精度判定：未知（缺少可判定的精度字段）")
     if perf_verdict == "pass":
         lines.append("- 性能达标（" + "；".join(perf_reasons) + "）")
+    elif perf_verdict == "regress":
+        lines.append("- 性能回归：" + "；".join(perf_reasons)
+                     + "；不宣称收益（按回滚处理并记录）")
     elif perf_verdict == "noise":
-        lines.append('- 性能收益未达判定线：吞吐/TPOT 均在噪声带内，标注"算子收益未投射到服务级"')
+        lines.append('- 性能收益未达判定线：吞吐/TPOT 均未超出噪声带，标注"算子收益未投射到服务级"')
     elif perf_verdict == "fail":
         lines.append("- 性能不达标：optimized mean TTFT 超硬门（红线）")
     elif perf_verdict == "invalid_baseline":
