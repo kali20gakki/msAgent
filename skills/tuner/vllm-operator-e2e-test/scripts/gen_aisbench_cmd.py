@@ -87,6 +87,7 @@ for _ds in synthetic_datasets:
 
 models = vllm_api_stream_chat
 models[0]["model"] = {model_name!r}
+models[0]["path"] = {model_path!r}
 models[0]["host_ip"] = {host!r}
 models[0]["host_port"] = {port}
 models[0]["max_out_len"] = {output_len}
@@ -146,6 +147,9 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8000, help="推理服务端口")
     parser.add_argument("--model-name", required=True,
                         help="服务端已加载模型名（resolved.json 的 served_model_name）")
+    parser.add_argument("--model-path", default=None,
+                        help="模型权重目录（须含 tokenizer_config.json）；perf/pressure 模式必填——"
+                             "synthetic 数据集需经 tokenizer 编码（AISBench SyntheticDataset 约束）")
 
     # golden 模式参数
     parser.add_argument("--custom-dataset-path", default=None,
@@ -206,6 +210,13 @@ def main() -> int:
             args.num_prompts = 200
         if args.batch_size is None:
             args.batch_size = 16
+        if not args.model_path:
+            print("[ERROR] perf/pressure 模式必须提供 --model-path（synthetic 数据集需 tokenizer 编码，"
+                  "取 resolved.json 的 aisbench_args.model_path）", file=sys.stderr)
+            return 1
+        if not Path(args.model_path, "tokenizer_config.json").exists():
+            print(f"[ERROR] --model-path 下找不到 tokenizer_config.json: {args.model_path}", file=sys.stderr)
+            return 1
         if args.num_prompts < args.batch_size * 3:
             print(f"[WARN] num_prompts={args.num_prompts} 相对 batch_size={args.batch_size} 偏少，"
                   "可能达不到稳态（stable_stage 只统计并发达峰后的请求，建议 "
@@ -230,7 +241,8 @@ def main() -> int:
             input_len=args.input_len, output_len=args.output_len,
             batch_size=args.batch_size, request_rate=args.request_rate,
             temperature=args.temperature, seed=args.seed,
-            model_name=args.model_name, host=args.host, port=args.port,
+            model_name=args.model_name, model_path=args.model_path,
+            host=args.host, port=args.port,
             work_dir=str(work_dir)), encoding="utf-8")
         cmd = build_perf_command(args, config_path)
 

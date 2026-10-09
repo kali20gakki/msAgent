@@ -219,6 +219,8 @@ def main() -> int:
             "host": "127.0.0.1",
             "port": cfg["port"],
             "model_name": cfg["served_model_name"],
+            # synthetic 数据集需 tokenizer 编码（SyntheticDataset 按 tokenizer_config.json 定位）
+            "model_path": cfg["tokenizer"],
             **aisbench,
         },
         "value_source": source,
