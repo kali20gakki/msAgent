@@ -178,7 +178,10 @@ class _SystemMessageMiddleware(AgentMiddleware[Any, Any, Any]):
     def _safe_render_text(text: str, formatter: string.Formatter) -> str:
         try:
             return formatter.vformat(text, (), {})
-        except ValueError:
+        except (ValueError, AttributeError, KeyError, IndexError, TypeError):
+            # ValueError: 非法格式串；AttributeError/KeyError/IndexError: 占位符形如
+            # "{a.b}" 被解析为属性/下标访问链（prompt 文档中的示例文本常见）；
+            # TypeError: 复杂嵌套。一律原样返回，禁止让 prompt 文本炸掉模型调用。
             return text
 
     @classmethod

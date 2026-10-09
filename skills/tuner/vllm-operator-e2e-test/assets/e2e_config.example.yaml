@@ -1,8 +1,11 @@
-# e2e_config.yaml 示例 — vllm-operator-e2e-test 闭环环境配置（可选）
+# e2e_config.yaml 示例 — vllm-operator-e2e-test 闭环环境与调优口径配置（可选）
 #
 # 放在工作目录（msagent 启动处）即可；agent 会用 scripts/resolve_e2e_config.py
-# 解析（校验 + 默认值 + 自动选卡）。对话中用户明确给出的值优先于本文件。
+# 解析（校验 + 默认值 + 自动选卡）。
+# 【优先级（全部字段一致）】对话中用户明确给出的值 > e2e_config.yaml > 脚本默认值。
 # 只有 model_path 必填，其余全部可省略。
+
+# ==================== 服务环境（B–C 阶段消费） ====================
 
 # 【必填】模型路径（HF snapshot 目录）
 model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
@@ -44,3 +47,61 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 #   - "--enable-expert-parallel"
 #   - "--compilation-config"
 #   - '{"cudagraph_mode":"FULL"}'
+
+# ==================== 调优循环控制（D/R/L0/O 阶段消费） ====================
+# D 阶段落盘进 baseline.json 的 user_goal；R 阶段 tuner_workflow_eval.py 读取判定；
+# op_gain_threshold_pct 为 L0→O 回灌门槛。对话中显式给出的指标优先于本段。
+
+# tuning:
+#   用户预期吞吐提升%；null=默认 5%（R 阶段 stop_goal_reached 判定线）
+#   goal_throughput_pct: 35
+#   E2E 循环轮数上限（R 阶段 stop_max_rounds 判定线），默认 10
+#   max_rounds: 5
+#   连续 N 轮增量收益 ≤ no_gain_pct% → 停止（stop_no_gain），默认 3
+#   no_gain_rounds: 3
+#   增量收益低于该 % 视为无进展，默认 2
+#   no_gain_pct: 2
+#   算子级收益回灌门槛（%）：单算子净收益（speedup%）> 该值才回灌模型复测（L0→O 门槛）。
+#   默认 0 = 只要优化后有正向收益（>0%）即回灌，负/零收益不回灌；
+#   设为更大值（如 50）可要求算子收益达门槛才回灌。
+#   op_gain_threshold_pct: 50
+#   G 阶段 TOP1 为 CANN 内置候选时的源码自动克隆预授权（免询问，默认 false）；
+#   true 时成本说明落盘后直接克隆配套版本分支，repo/commit 记入 scope
+#   cann_auto_clone: true
+
+# ==================== E2E bench 口径（D/E/Q 阶段消费） ====================
+# golden/perf 基准与复测的请求参数。前后两轮必须完全同口径（D 锁定后 Q 复用）。
+# temperature 固定 0（确定性生成），不开放配置。
+#
+# bench:
+#   golden/perf 的 prompt 数，默认 64（<64 会告警：golden 一致率置信区间过宽）
+#   num_prompts: 64
+#   基准负载输入长度，默认 128
+#   input_len: 128
+#   基准负载输出长度，默认 128
+#   output_len: 128
+#   随机种子（前后两轮必须一致），默认 0
+#   seed: 0
+#   perf 并发，默认 8
+#   max_concurrency: 8
+#   perf 重复轮数（取中位；判定口径要求 ≥3），默认 3
+#   perf_rounds: 3
+#   warmup 请求数（不计结果），默认 3
+#   num_warmups: 3
+
+# ==================== 整网 profiling 采集口径（E 阶段消费） ====================
+# 定量规则见 references/e2e-perf-benchmark.md §3.1。
+#
+# profiling:
+#   采集窗口时长秒；推荐 30–120，>300 报错禁止，默认 60
+#   window_seconds: 60
+#   采集前 warmup 轮次，默认 3
+#   warmup_rounds: 3
+#   负载形状列表（至少覆盖 decode 型与 prefill 型，各自独立采集窗口）：
+#   loads:
+#     - name: decode_128
+#       input_len: 128
+#       output_len: 128
+#     - name: prefill_2048
+#       input_len: 2048
+#       output_len: 512

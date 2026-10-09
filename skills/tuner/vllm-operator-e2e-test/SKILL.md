@@ -41,12 +41,27 @@ python3 <skill_dir>/scripts/resolve_e2e_config.py --config e2e_config.yaml
 # bench_args（喂给 gen_vllm_bench_cmd.py）、env.ASCEND_RT_VISIBLE_DEVICES
 ```
 
-字段：`model_path`（必填）、`tokenizer`、`served_model_name`、`vllm_ascend_root`、
-`npu_devices`（`auto` = 按 npu-smi HBM 占用自动挑空闲卡，也可显式 `2,3`）、`port`（默认
-8000）、`tensor_parallel_size`（默认 2，决定选卡张数）、`serve_args`（gpu_memory_utilization
-等覆写）、`extra_serve_args`（**任意 vllm serve 附加参数透传**，参数列表原样追加到 serve
-命令尾部；适用于社区优化项等 serve 配置级调优——收益须在目标负载上同日配对实测后才能
-启用）、`with_profiler_config`（默认 false；profiling 采集轮建议 true）。
+字段（优先级：**对话中用户明确给出的值 > e2e_config.yaml > 脚本默认值**，全部字段一致）：
+
+- **服务环境**：`model_path`（必填）、`tokenizer`、`served_model_name`、`vllm_ascend_root`、
+  `npu_devices`（`auto` = 按 npu-smi HBM 占用自动挑空闲卡，也可显式 `2,3`）、`port`（默认
+  8000）、`tensor_parallel_size`（默认 2，决定选卡张数）、`serve_args`（gpu_memory_utilization
+  等覆写）、`extra_serve_args`（**任意 vllm serve 附加参数透传**，参数列表原样追加到 serve
+  命令尾部；适用于社区优化项等 serve 配置级调优——收益须在目标负载上同日配对实测后才能
+  启用）、`with_profiler_config`（默认 false；profiling 采集轮建议 true）
+- **`tuning:` 调优循环控制**（D 阶段落盘 baseline.json `user_goal`；R 阶段判定脚本消费）：
+  `goal_throughput_pct`（预期吞吐提升%，null=默认 5）、`max_rounds`（轮数上限，默认 10）、
+  `no_gain_rounds`（连续无收益停止阈值，默认 3）、`no_gain_pct`（无进展判定线，默认 2）、
+  `op_gain_threshold_pct`（算子收益回灌门槛%，默认 0=正向收益 >0% 即回灌；L0→O 执行）、
+  `cann_auto_clone`（G 阶段 CANN 候选源码自动克隆预授权，默认 false；
+  G 阶段判定时从 `baseline/resolved.json` 的 `tuning.cann_auto_clone` 现读，禁止凭会话记忆）
+- **`bench:` D/E/Q 阶段请求口径**：`num_prompts`（默认 64）、`input_len`/`output_len`
+  （默认 128/128）、`seed`（默认 0，前后两轮必须一致）、`max_concurrency`（默认 8）、
+  `perf_rounds`（默认 3，判定口径要求 ≥3）、`num_warmups`（默认 3）。temperature 固定 0
+  不开放（确定性生成的口径根基）
+- **`profiling:` E 阶段整网采集口径**（定量规则见 e2e-perf-benchmark.md §3.1）：
+  `window_seconds`（默认 60，推荐 30–120，>300 脚本报错禁止）、`warmup_rounds`（默认 3）、
+  `loads`（负载形状列表，默认 decode 128/128 + prefill 2048/512，各自独立采集窗口）
 
 优先级：**对话中用户明确给出的值 > e2e_config.yaml > 脚本默认值**。model_path 不存在、
 空闲卡不足时脚本直接报错退出，须按报错修正后再继续。共享集群上卡可能被抢占：serve 启动
@@ -72,7 +87,7 @@ e2e_artifacts/<operator>/
 
 **Triton-Ascend（主路径，全自动）**：
 1. 在 vLLM-Ascend 工程中定位目标 kernel 源码（`grep` 算子名 / kernel 函数名）。
-2. 校验优化后源码已落到工程内（`git diff` 与 operator-tuner 产物对齐）；未落则由用户确认后协助 cp。
+2. 校验优化后源码已落到工程内（`git diff` 与 operator-tuner 产物对齐）；未落则直接 cp（diff 校验记录进 redeploy.log，无需用户确认）。
 3. **清理 Triton JIT cache**（`check_triton_cache.py --clean`），避免旧 CCE 二进制污染重编译。
 4. 重启 vLLM 服务（`vllm.entrypoints.openai.api_server`），首轮请求触发新 kernel JIT 编译，确认无 `207000` / `Custom hand fail` 启动失败。
 
@@ -81,7 +96,7 @@ e2e_artifacts/<operator>/
 - vllm / vllm-ascend **Python 层**：改工程源码 → 重启服务（editable 安装即时生效，无需编译）。
 - vllm-ascend **AscendC 算子**（`csrc/` 下）：改源码 → `build_aclnn.sh`（单算子增量，细节遵循 `ascend-op-rebuild` skill）或 `build.sh --pkg` → 产物同步 `vllm_ascend/_cann_ops_custom/vendors/custom_transformer/` → 重启（torch adapter 仅在 aclnn 接口变化时重编）。
 - **CANN 内置算子**：源码仓优先用用户提供的路径，未提供时可经用户确认后按 `ascend-op-rebuild` skill 自动克隆配套版本分支并单算子编译、隔离安装；无源码且不可拉取则不满足调优准入。
-- 独立 Ascend C 工程：`bash build.sh --pkg` → 隔离安装并注入环境变量（细节遵循 `ascend-op-rebuild`，改全局 `opp/vendors` 须用户确认）→ 重启 vLLM。
+- 独立 Ascend C 工程：`bash build.sh --pkg` → 隔离安装并注入环境变量（细节遵循 `ascend-op-rebuild`；隔离不可行时改全局 `opp/vendors` 自动执行，config.ini 备份与回退路径记录进 redeploy.log）→ 重启 vLLM。
 - TileLang / PyPTO / CATLASS / SHMEM：见 §4 指引。
 
 ### Step 2：单算子级精度对齐（E2E 前置门禁）
