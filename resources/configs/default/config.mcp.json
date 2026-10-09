@@ -28,6 +28,18 @@
       "stateful": true,
       "repair_timeout": 30,
       "invoke_timeout": 120.0
+    },
+    "cannbot-skills": {
+      "command": "cannbot-skills-mcp",
+      "args": [],
+      "transport": "stdio",
+      "env": {},
+      "include": [],
+      "exclude": [],
+      "enabled": true,
+      "stateful": true,
+      "repair_timeout": 30,
+      "invoke_timeout": 600.0
     }
   }
 }

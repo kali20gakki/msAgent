@@ -15,6 +15,7 @@ tools:
   patterns:
     - impl:deepagents:*
     - mcp:msprof-mcp:*
+    - mcp:cannbot-skills:*
     - mcp:tavily-mcp:*
   use_catalog: false
   output_max_tokens: 10000

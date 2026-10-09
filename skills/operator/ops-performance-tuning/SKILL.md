@@ -171,12 +171,28 @@ python3 <skill_dir>/scripts/bound_analyzer.py \
 | 多步融合 Vector、MemBase 已尽、VF 样例 | [RegBase / SIMD VF](references/optimize/optimize-ascendc-regbase-vf.md) |
 | CATLASS / Triton / TileLang | [CATLASS](references/optimize/optimize-catlass.md) / [Triton](references/optimize/optimize-triton.md) / [TileLang](references/optimize/optimize-tilelang.md) |
 | PyPTO / SHMEM | [PyPTO](references/optimize/optimize-pypto.md) / [SHMEM](references/optimize/optimize-shmem.md) |
+| **Triton 算子（细化路由）** | 先按症状证据读 [症状索引](references/optimize/triton-patterns/symptom_index.md)（high-scalar-overhead / high-transfer-pressure / poor-locality / weak-pipeline-overlap 四卡，含反例），再按卡内候选方向读 [pattern 索引](references/optimize/triton-patterns/pattern_index.md) 与 41 张 pattern 卡 + [patterns-extended 增量卡](references/optimize/triton-patterns/patterns-extended/)（FA/MLA/CV 融合、Cube/MTE3 解耦等）——详见 optimize-triton.md §4.5/§4.5.1 |
+| **Ascend C 算子（深化路由）** | ① 确定算子族后加载 [ascendc-best-practices](references/optimize/ascendc-best-practices/SKILL.md) 对应族的 guide.md（matmul/mc2/sort/reduce/elementwise/broadcast/conversion/simt + 尾块/DataCopy/UB 常驻/核数裁剪）；② 流水分析/Bound 深挖时读 [ascendc-perf-flow 4 步框架](references/optimize/ascendc-perf-flow/PERF-FLOW.md)（Tiling 建模→卡间→核间→单核流水）。索引见 [optimize-index.md 深化知识库节](references/optimize/optimize-index.md) |
 
 再从 [案例路由](references/case-routing.md) 选择最多三个同 DSL、同数据流、同 SoC 能力且同 Bound 的案例。公开数字只作为来源事实。候选项必须写明对应证据、修改位置、预期指标、架构限制、精度风险、验证命令和回滚条件。
 
 ### Step 7：单变量迭代
 
 每轮只实施一个可归因机制或一组不可拆分的原子修改：保存 diff，执行最小改动，以同一命令重编译，先跑完整精度再跑同口径 benchmark，最后补采受影响指标。精度失败、稳定劣化或收益落在噪声内时回滚并记录原因。
+
+**终止判定接口（每轮迭代结束后强制调用，散文条件已程序化）**：
+
+```bash
+python3 <skill_dir>/scripts/stop_condition_eval.py --state round_state.json
+```
+
+- `--state`：轮次状态 JSON（schema 见脚本 docstring：rounds[]/goal/candidates/hardware_limit_evidence/budget），由当前轮的 result JSON + 机制归因组装
+- 默认 `--evaluator rules`：确定性实现 Step 7 四条停止条件（goal_reached / candidates_exhausted / consecutive_no_gain / hardware_limit_evidence）+ 精度硬门禁（precision_gate 优先级最高）
+- `--evaluator cmd --evaluator-cmd <命令>`：**外部评估器接入点（模型接口）**——外部进程收 state JSON（stdin）、回 verdict JSON（stdout，action ∈ continue/rollback_and_next/rollback_and_stop/stop/recollect），契约与内置 rules 完全一致，未来接入评估模型无需改本 skill
+- 退出码：0=continue，1=停止/回滚类（供编排脚本判定）
+- verdict JSON 落 `tuning_artifacts/<op>/verdict_round_N.json`，判定理由写进 comparison.md
+
+四条停止条件与回滚纪律（描述默认 rules 后端的判定逻辑）：
 
 **负优化是正常且可处置的**（21 案例实测中出现率约 1/3）：机制与瓶颈不匹配、容量/深度联动假设被破坏（tiling 改动后 fault）、同步协议改动死锁、或收益被噪声淹没，都会导致某轮变慢或不可用。本流程用四道机制兜住：
 
@@ -185,7 +201,7 @@ python3 <skill_dir>/scripts/bound_analyzer.py \
 3. **可回滚**：每轮有 diff、基线源码有备份，回滚后必须复跑确认回到基线水平（验证回滚干净），再进入下一轮。
 4. **可交代**：回滚的轮次与原因写进最终报告的"保留和回滚的修改"——负优化记录本身是瓶颈证据的组成部分，不是失败。
 
-不硬编码固定轮数。达到目标、候选耗尽、连续两轮无稳定收益或证据显示接近硬件上限时停止。
+不硬编码固定轮数。判定一律通过上述 `stop_condition_eval.py` 接口完成：默认 rules 后端实现四条件（达到目标 / 候选耗尽 / 连续 N 轮无稳定收益默认 2 / 接近硬件上限证据），`--evaluator cmd` 可替换为外部评估器（含未来评估模型），输入输出契约见脚本 docstring。
 
 ### Step 8：前后对比
 

@@ -43,6 +43,7 @@ dependencies = [
 
 [project.scripts]
 msagent = "msagent.cli.bootstrap.app:cli"
+cannbot-skills-mcp = "msagent.cannbot_mcp:main"
 
 [tool.mypy]
 python_version = "3.11"

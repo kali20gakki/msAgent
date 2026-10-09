@@ -38,6 +38,13 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 # with_profiler_config: true
 # profiler_output_dir: ./model_profiler/e2e_pf
 
+# 【可选】vllm serve 任意附加参数透传（如社区优化项），默认无。
+# 值为参数列表，原样追加到 serve 命令尾部。
+# extra_serve_args:
+#   - "--enable-expert-parallel"
+#   - "--compilation-config"
+#   - '{"cudagraph_mode":"FULL"}'
+
 # 【可选】AISBench 基准配置（golden 精度 / perf 性能 / pressure 负载）。
 # perf 口径即"闭环口径锁定"字段：D 基线与 Q 复验前后两轮必须逐项一致，改任何一项都要两侧重跑。
 # aisbench:

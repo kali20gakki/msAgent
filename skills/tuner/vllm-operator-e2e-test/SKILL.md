@@ -46,7 +46,9 @@ python3 <skill_dir>/scripts/resolve_e2e_config.py --config e2e_config.yaml
 字段：`model_path`（必填）、`tokenizer`、`served_model_name`、`vllm_ascend_root`、
 `npu_devices`（`auto` = 按 npu-smi HBM 占用自动挑空闲卡，也可显式 `2,3`）、`port`（默认
 8000）、`tensor_parallel_size`（默认 2，决定选卡张数）、`serve_args`（gpu_memory_utilization
-等覆写）、`with_profiler_config`（默认 false；profiling 采集轮建议 true）、`aisbench`
+等覆写）、`extra_serve_args`（**任意 vllm serve 附加参数透传**，参数列表原样追加到 serve
+命令尾部；适用于社区优化项等 serve 配置级调优——收益须在目标负载上同日配对实测后才能
+启用）、`with_profiler_config`（默认 false；profiling 采集轮建议 true）、`aisbench`
 （`env_cmd` 环境激活命令 / `work_dir` 输出根目录 / `golden_dataset` golden prompts
 jsonl / `perf` 口径默认值——即闭环口径锁定字段）。
 
