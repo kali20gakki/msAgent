@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""对比两轮（或多轮）AISBench predictions，产出 golden_compare.json。
+
+供 D（精度基线）与 Q（复验）阶段使用，判定口径与 Tuner.md Q 阶段锁定的
+golden 底座法一致：
+
+- 单配对模式（--baseline 1 份 + --optimized 1 份）：逐请求字面一致率，
+  不给最终 passed（交由 e2e_projection_report.py 按 match_rate 阈值判定）。
+- 底座法模式（--baseline >= 2 份 + --optimized）：该服务栈 temp 0 同 seed 也
+  无法逐字 100% 复现（batch 组合数值微扰），判定基准是 **Baseline 自身轮间
+  一致率底座**：先算 baseline 轮两两互比的一致率分布（底座），再算 optimized
+  对各 baseline 轮的一致率，**中位数 >= 底座下沿（min）判 pass**；低于底座
+  下沿不得单次判否——先加采样轮次或扩大 prompt 集，复测仍稳定低于才判回归。
+
+predictions 文件来自 gen_aisbench_cmd.py --mode golden 的
+<work_dir>/<时间戳>/predictions/<abbr>/*.json。字段名以 AISBench 实际落盘
+为准做过兼容（列表/字典、prediction/pred/output 等键名），对不上时先核对
+一次真实 predictions 文件再改提取逻辑。
+
+用法:
+  # 底座法（推荐）：baseline 跑 3 轮互比建底座，optimized 对各轮比
+  python3 scripts/compare_aisbench_predictions.py \\
+      --baseline r1.json --baseline r2.json --baseline r3.json \\
+      --optimized opt.json --output e2e_accuracy/golden_compare.json
+
+  # 单配对：快速核对两轮输出
+  python3 scripts/compare_aisbench_predictions.py \\
+      --baseline base.json --optimized opt.json --output golden_compare.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import sys
+from pathlib import Path
+
+# 单条 prediction 的候选键（按优先级）
+PREDICTION_KEYS = ("prediction", "pred", "output", "response", "generated_text", "text")
+
+
+def load_predictions(path: Path) -> list[str]:
+    """加载一份 predictions JSON，鲁棒提取逐请求输出文本列表。"""
+    obj = json.loads(path.read_text(encoding="utf-8"))
+
+    def from_record(rec) -> str | None:
+        if isinstance(rec, str):
+            return rec
+        if isinstance(rec, dict):
+            for key in PREDICTION_KEYS:
+                v = rec.get(key)
+                if isinstance(v, str) and v:
+                    return v
+        return None
+
+    preds: list[str] = []
+    if isinstance(obj, list):
+        for rec in obj:
+            v = from_record(rec)
+            if v is not None:
+                preds.append(v)
+    elif isinstance(obj, dict):
+        if obj and all(isinstance(v, str) for v in obj.values()):
+            # dict[str, str]：按 key 排序保证确定性
+            preds = [obj[k] for k in sorted(obj)]
+        else:
+            for rec in obj.values():
+                if isinstance(rec, list):
+                    for item in rec:
+                        v = from_record(item)
+                        if v is not None:
+                            preds.append(v)
+    if not preds:
+        raise ValueError(
+            f"无法从 {path} 提取 prediction（既非记录列表也非字符串字典）；"
+            f"请先核对一次真实 predictions 落盘格式")
+    return preds
+
+
+def pair_match(a: list[str], b: list[str]) -> dict:
+    """逐请求字面一致率（strip 后全等）；长度不等按长侧计、缺额计不一致。"""
+    total = max(len(a), len(b))
+    matched = 0
+    mismatches: list[dict] = []
+    for i in range(total):
+        va = a[i].strip() if i < len(a) else None
+        vb = b[i].strip() if i < len(b) else None
+        if va is not None and vb is not None and va == vb:
+            matched += 1
+        else:
+            mismatches.append({
+                "index": i,
+                "baseline": (va or "<missing>")[:160],
+                "other": (vb or "<missing>")[:160],
+            })
+    return {
+        "total": total,
+        "matched": matched,
+        "match_rate": round(matched / total * 100.0, 2) if total else None,
+        "mismatches": mismatches,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Compare AISBench predictions (golden)")
+    parser.add_argument("--baseline", required=True, action="append",
+                        help="baseline predictions JSON（底座法需 >=2 份，可重复传入）")
+    parser.add_argument("--optimized", default=None,
+                        help="optimized predictions JSON（复验侧）")
+    parser.add_argument("--output", required=True, help="golden_compare.json 落盘路径")
+    parser.add_argument("--max-mismatch-show", type=int, default=10,
+                        help="输出中保留的 mismatch 明细条数（默认 10）")
+    args = parser.parse_args()
+
+    try:
+        baselines = [load_predictions(Path(p)) for p in args.baseline]
+    except (ValueError, json.JSONDecodeError) as e:
+        print(f"[ERROR] {e}", file=sys.stderr)
+        return 1
+    optimized = None
+    if args.optimized:
+        try:
+            optimized = load_predictions(Path(args.optimized))
+        except (ValueError, json.JSONDecodeError) as e:
+            print(f"[ERROR] {e}", file=sys.stderr)
+            return 1
+
+    report: dict = {
+        "source": "ais_bench_predictions",
+        "baseline_files": args.baseline,
+        "optimized_file": args.optimized,
+        "total": len(baselines[0]),
+    }
+
+    # baseline 轮间互比 = 底座分布
+    pairwise_baseline = []
+    for i in range(len(baselines)):
+        for j in range(i + 1, len(baselines)):
+            r = pair_match(baselines[i], baselines[j])
+            pairwise_baseline.append({
+                "pair": f"baseline_r{i + 1}_vs_r{j + 1}", "match_rate": r["match_rate"]})
+    report["baseline_pairwise"] = pairwise_baseline
+
+    if optimized is None:
+        report["note"] = "仅建底座（无 optimized）；Q 阶段复验时再带 --optimized 对比"
+        # 多轮长度可能不一致，取最大值保证 total 不低估
+        report["total"] = max(len(b) for b in baselines)
+    else:
+        opt_vs_base = []
+        mismatch_examples = []
+        for i, base in enumerate(baselines):
+            r = pair_match(base, optimized)
+            opt_vs_base.append({"pair": f"optimized_vs_baseline_r{i + 1}",
+                                "match_rate": r["match_rate"]})
+            if not mismatch_examples and r["mismatches"]:
+                mismatch_examples = r["mismatches"][:args.max_mismatch_show]
+        report["optimized_vs_baseline"] = opt_vs_base
+        report["mismatch_examples"] = mismatch_examples
+        rates = [x["match_rate"] for x in opt_vs_base if x["match_rate"] is not None]
+        report["match_rate"] = round(statistics.median(rates), 2) if rates else None
+        report["total"] = max(len(b) for b in baselines + [optimized])
+
+        if pairwise_baseline and rates:
+            floor = min(x["match_rate"] for x in pairwise_baseline
+                        if x["match_rate"] is not None)
+            report["baseline_floor"] = floor
+            # 底座法判定：优化后对基线的一致率中位数 >= 底座下沿（min）即无可归因回归；
+            # 低于下沿不据此单次判否（passed=false 仅作提示，加采样复测后再定论）
+            report["passed"] = report["match_rate"] >= floor
+            if not report["passed"]:
+                report["note"] = ("低于底座下沿：不得据此单次判否——先加采样轮次或扩大 "
+                                  "prompt 集复测，仍稳定低于（或微基准精度同时失败）才判回归")
+        else:
+            # 单配对模式：不给 passed，交由 e2e_projection_report.py 阈值判定
+            report["note"] = "单配对模式（baseline 仅 1 份，无底座）；match_rate 阈值判定见报告脚本"
+
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+                   encoding="utf-8")
+    print(f"Golden compare result saved: {out}")
+    print(json.dumps({k: v for k, v in report.items()
+                      if k in ("match_rate", "passed", "baseline_floor", "total",
+                               "baseline_pairwise", "optimized_vs_baseline")},
+                     indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

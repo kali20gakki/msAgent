@@ -48,6 +48,26 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 #   - "--compilation-config"
 #   - '{"cudagraph_mode":"FULL"}'
 
+# 【可选】AISBench 基准配置（golden 精度 / perf 性能 / pressure 负载）。
+# perf 口径即"闭环口径锁定"字段：D 基线与 Q 复验前后两轮必须逐项一致，改任何一项都要两侧重跑。
+# aisbench:
+#   # AISBench 环境激活命令（AISBench 要求 Python 3.10-3.12，通常独立 conda 环境）；
+#   # 空 = 当前环境。先用 scripts/check_aisbench_env.py --env-cmd "<命令>" 复核通过
+#   env_cmd: "conda activate ais_bench"
+#   # AISBench 输出根目录（每轮运行在其下建时间戳子目录）
+#   work_dir: "./aisbench_out"
+#   # golden prompts 数据集（qa 类型 jsonl，格式见 assets/golden_prompts.example.jsonl）；
+#   # 不配置则无 golden，精度验证退回 loss 级对比（见 references/e2e-accuracy-verify.md）
+#   golden_dataset: "./golden_prompts.jsonl"
+#   perf:
+#     num_prompts: 200      # 每轮请求总数（>= 3-5 x batch_size 才能达到稳态）
+#     input_len: 128        # 合成数据集输入长度（定长）
+#     output_len: 32        # 合成数据集输出长度（定长，ignore_eos=True）
+#     batch_size: 16        # 请求并发数
+#     request_rate: 0       # 0 = 一次性全发（满并发压测）
+#     seed: 0               # 采样种子，前后两轮锁定
+#     temperature: 0        # 采样温度，固定 0
+
 # ==================== 调优循环控制（D/R/L0/O 阶段消费） ====================
 # D 阶段落盘进 baseline.json 的 user_goal；R 阶段 tuner_workflow_eval.py 读取判定；
 # op_gain_threshold_pct 为 L0→O 回灌门槛。对话中显式给出的指标优先于本段。

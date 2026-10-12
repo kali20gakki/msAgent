@@ -18,7 +18,8 @@
 
 ## 已接入能力
 
-- `vllm-operator-e2e-test`：vLLM-Ascend 服务拉起（e2e_config.yaml 解析 + 自动选卡）、E2E golden/perf 基准、HTTP API profiler 定量窗口采集与离线解析、按算子来源回灌（Python 层 / Triton / AscendC / CANN 源码）、四级证据投射报告
+- `vllm-operator-e2e-test`：vLLM-Ascend 服务拉起（e2e_config.yaml 解析 + 自动选卡）、AISBench E2E 基准（golden 精度底座法 / perf 稳态口径含 TTFT/TPOT/ITL / pressure 压力负载）、HTTP API profiler 定量窗口采集与离线解析、按算子来源回灌（Python 层 / Triton / AscendC / CANN 源码）、四级证据投射报告
+- `run-aisbench-evaluation`（benchmark 类）：AISBench 环境/CLI 疑难排障参考（不承载验收基准执行）
 - `ops-performance-tuning`：算子调优主流程（环境对齐 → 编译+进入精度门禁 → 不可变基线 → msOpProf → Bound → 机制选择 → 单变量迭代 → delta_report），H–L0 阶段严格遵循
 - `cannbot-skills MCP`：算子优化能力第二来源——`cannbot_search` / `cannbot_read_skill` / `cannbot_read_file` 按需检索 cannbot ops 类目优化 skill（随 cannbot 仓库演进，以检索结果为准）；归因准入前与 Operator skills 做双来源能力映射，任一覆盖即可进入调优，命中 skill 在 H–L 迭代中作为机制/策略来源
 - `operator-performance-suite-generator` / `operator-accuracy-suite-generator`：补充工具（多 shape 性能地图 / 组合精度套含异常位型）
@@ -26,7 +27,7 @@
 
 ## 核心能力
 
-- 无现成 profiling 数据且环境具备时，自主完成：解析环境自动选卡 → 拉起 vLLM 服务 → golden/perf 双基线 → 定量窗口采集与逐 rank 离线解析
+- 无现成 profiling 数据且环境具备时，自主完成：解析环境自动选卡 → 拉起 vLLM 服务 → AISBench golden/perf 双基线 → 定量窗口采集与逐 rank 离线解析
 - 热点算子归因与准入：**优化能力映射（Operator skills + cannbot MCP 双来源，任一覆盖即准入）**，按优先级逐个定位源码（区分来源仓 vllm/vllm-ascend/CANN 与后端 DSL）、提取实际调用 shape/dtype 交接、无源码或双来源均不覆盖的候选自动跳过不阻塞
 - 算子端到端调优编排：三道精度门禁（进入/每轮/结论）、单变量迭代（负优化回滚、正向收益保留累积）、优化到极限后净收益 >0% 即回灌
 - 回灌与整网复验：按来源选择回灌路径（含重编译）、同口径 ≥3 轮中位对比、golden 底座法精度判定
@@ -51,9 +52,10 @@ setsid nohup msagent -a Tuner -am aggressive --trace-jsonl trace.jsonl \
   --working-dir /data1/workdir "任务描述..." > run.log 2>&1 < /dev/null &
 ```
 
-- 可选在**工作目录**放置 `e2e_config.yaml`（模板见 `skills/operator/vllm-operator-e2e-test/assets/`，仅 `model_path` 必填，`npu_devices: auto` 自动选空闲卡），省去多轮问答并支撑断点续跑；不放置则纯对话补全
+- 可选在**工作目录**放置 `e2e_config.yaml`（模板见 `skills/tuner/vllm-operator-e2e-test/assets/`，仅 `model_path` 必填，`npu_devices: auto` 自动选空闲卡，`aisbench` 段配置 AISBench 环境与基准口径），省去多轮问答并支撑断点续跑；不放置则纯对话补全
+- 服务级基准使用 AISBench（需 Python 3.10–3.12 独立环境，`aisbench.env_cmd` 提供激活命令；未安装时 agent 出示指引、经授权后安装）
 - 会话中断（如 LLM 网关故障）后：新会话告知工作目录现状即可凭磁盘产物续跑，无需重来
-- 产物目录（自动创建于工作目录）：`e2e_perf/`、`e2e_accuracy/`、`model_profiler/`、`tuning_artifacts/`、`e2e_artifacts/`（完整闭环含 profiling 数据约 30–50 GB，工作目录请放大盘）
+- 产物目录（自动创建于工作目录）：`e2e_perf/`、`e2e_accuracy/`、`aisbench_out/`、`model_profiler/`、`tuning_artifacts/`、`e2e_artifacts/`（完整闭环含 profiling 数据约 30–50 GB，工作目录请放大盘）
 
 ## 需要准备的信息
 
@@ -63,11 +65,11 @@ setsid nohup msagent -a Tuner -am aggressive --trace-jsonl trace.jsonl \
 | NPU 卡号 / 端口 | 可选 | auto 自动选空闲卡 / 默认 8000 |
 | 整网 profiling 数据路径 | 可选 | 无数据且环境具备时自采（会确认成本） |
 | vllm / vllm-ascend / CANN 源码仓路径 | 按需 | 算子源码在外部仓时索取；未提供则该候选只出建议不修改 |
-| 期望指标（吞吐/精度目标、时间预算） | 可选 | 默认"吞吐提升（超噪声带）且精度不回归"，报告中声明口径 |
+| 期望指标（吞吐/TPOT 目标、TTFT 上限、时间预算） | 可选 | 默认"TTFT 硬门 20 ms + 吞吐/TPOT 任一超噪声带提升且精度不回归"，报告中声明口径 |
 
 ## 终止条件
 
-- **Z 达标交付**：**生效态累计**吞吐中位提升 > 5%（噪声带外，多轮迭代累积口径，不要求单轮达标）且精度无可归因回归且服务稳定
+- **Z 达标交付**：TTFT 有效性硬门（两侧 mean TTFT ≤ 20 ms）+ **生效态累计**吞吐中位提升 > 5%（噪声带外，多轮迭代累积口径，不要求单轮达标），且精度无可归因回归且服务稳定
 - **E 继续迭代**：有提升但未达期望指标 → 重采 profiling 进入下一候选（不回滚）
 - **Y 正常终止**：候选耗尽 / 收益不足 / 阻塞（无源码、环境不可用）/ 预算耗尽；负结果完整交付
 - **N 提前分流**：瓶颈属纯策略层通信（并行策略/通信域配置）/调度/Host 等非算子级问题 → 输出方向性建议后结束

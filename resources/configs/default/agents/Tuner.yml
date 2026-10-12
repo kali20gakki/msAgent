@@ -25,6 +25,7 @@ skills:
     - operator:*
     - tuner:*
     - accuracy:compare-result-analyzer
+    - benchmark:run-aisbench-evaluation
     - basic:*
     - default:*
   use_catalog: false
