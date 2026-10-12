@@ -54,8 +54,23 @@ def _safe_path(rel: str) -> Path:
 
 
 def _frontmatter_desc(text: str) -> str:
-    m = re.search(r"^description:\s*>?-?\s*\n?((?:\s+.+\n?)*)", text, re.M)
-    return " ".join(m.group(1).split())[:180] if m else ""
+    """提取 frontmatter description，兼容单行（含引号）/多行（> / >- 折叠）三种格式。"""
+    m = re.search(r"^description:\s*(>?-?)\s*(.*)$", text, re.M)
+    if not m:
+        return ""
+    parts = []
+    same_line = m.group(2).strip()
+    for q in ('"', "'"):
+        if same_line.startswith(q) and same_line.endswith(q) and len(same_line) >= 2:
+            same_line = same_line[1:-1]
+            break
+    if same_line:
+        parts.append(same_line)
+    else:
+        block = re.match(r"(?:[ \t]+[^\n]+\n?)+", text[m.end():])
+        if block:
+            parts.append(" ".join(block.group(0).split()))
+    return " ".join(parts)[:180]
 
 
 def list_skills(category: str = "") -> str:

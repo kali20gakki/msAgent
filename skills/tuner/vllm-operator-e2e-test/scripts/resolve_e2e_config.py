@@ -1,10 +1,22 @@
 #!/usr/bin/env python3
-"""解析可选的 e2e_config.yaml，产出确定性的服务拉起与 bench 参数。
+"""解析可选的 e2e_config.yaml，产出确定性的服务拉起与调优参数。
 
-闭环多轮迭代时，用户把环境信息（模型路径/卡号/端口/工程根目录）写进工作目录的
-e2e_config.yaml，agent 用本脚本解析，免去每轮对话重复输入。
+闭环多轮迭代时，用户把环境信息（模型路径/卡号/端口/工程根目录）与调优口径
+（循环控制 / bench 参数 / profiling 采集）写进工作目录的 e2e_config.yaml，
+agent 用本脚本解析，免去每轮对话重复输入。
 
 优先级：对话中用户明确给出的值 > e2e_config.yaml > 本脚本默认值。
+
+配置段：
+  顶层字段     模型路径/卡号/端口/serve 参数（B–C 阶段消费）
+  tuning:      调优循环控制——goal_throughput_pct / max_rounds / no_gain_rounds /
+               no_gain_pct / op_gain_threshold_pct（D 阶段落盘 baseline.json 的
+               user_goal；R 阶段 tuner_workflow_eval.py 消费；L0/O 阶段消费
+               op_gain_threshold_pct 作为回灌门槛）
+  bench:       D/E/Q 阶段 bench 口径——num_prompts / input_len / output_len / seed /
+               max_concurrency / perf_rounds / num_warmups（temperature 固定 0 不开放）
+  profiling:   E 阶段整网采集口径——window_seconds / warmup_rounds / loads
+               （负载形状列表，至少覆盖 decode 型与 prefill 型）
 
 用法:
   # 解析（自动选卡 + 默认值 + 校验），stdout 输出 resolved JSON
@@ -67,7 +79,102 @@ DEFAULT_SERVE_ARGS = {
     "dtype": "auto",
 }
 
+# 调优循环控制（tuner-workflow-controller / tuner_workflow_eval.py 消费；
+# agent 在 D 阶段把本段值写入 baseline.json 的 user_goal，对话显式输入优先）
+DEFAULT_TUNING_ARGS = {
+    "goal_throughput_pct": None,    # 用户预期吞吐提升%；None=默认 5%
+    "max_rounds": 10,               # E2E 循环轮数上限
+    "no_gain_rounds": 3,            # 连续 N 轮增量收益 ≤ no_gain_pct% → 停止
+    "no_gain_pct": 2.0,             # 增量收益低于该 % 视为无进展
+    "op_gain_threshold_pct": 0.0,   # 算子级收益回灌门槛（%）：净收益 > 该值才回灌模型复测；
+                                     # 默认 0 = 只要有正向收益（>0%）即回灌，负/零收益不回灌
+    "cann_auto_clone": False,       # G 阶段 TOP1 为 CANN 候选时自动克隆配套源码（预授权，免询问）
+}
+
+# D/E/Q 阶段 bench 口径（调优循环与判定脚本消费；temperature 固定 0 不开放）
+DEFAULT_BENCH_ARGS = {
+    "num_prompts": 64,       # golden/perf 的 prompt 数
+    "input_len": 128,        # 基准负载输入长度
+    "output_len": 128,       # 基准负载输出长度
+    "seed": 0,               # 前后两轮必须一致
+    "max_concurrency": 8,    # perf 并发
+    "perf_rounds": 3,        # perf 重复轮数（取中位；判定口径要求 ≥3）
+    "num_warmups": 3,        # warmup 请求数（不计结果）
+}
+
+# E 阶段整网 profiling 采集口径（e2e-perf-benchmark.md §3.1）
+DEFAULT_PROFILING_ARGS = {
+    "window_seconds": 60,    # 采集窗口时长；推荐 30–120，>300 禁止
+    "warmup_rounds": 3,      # 采集前 warmup 轮次
+    "loads": [               # 负载形状（至少覆盖 decode 型与 prefill 型）
+        {"name": "decode_128", "input_len": 128, "output_len": 128},
+        {"name": "prefill_2048", "input_len": 2048, "output_len": 512},
+    ],
+}
+
 FREE_CARD_THRESHOLD_MB = 8192  # HBM 占用低于此值视为空闲卡
+
+
+def _merge_section(raw: dict, key: str, defaults: dict) -> tuple[dict, str]:
+    """合并嵌套配置段：yaml 覆盖默认值，返回 (merged, source)。"""
+    user = raw.get(key) or {}
+    if not isinstance(user, dict):
+        print(f"[ERROR] {key} 必须是 mapping", file=sys.stderr)
+        sys.exit(1)
+    merged = dict(defaults)
+    merged.update(user)
+    return merged, ("file" if user else "default")
+
+
+def _validate_tuning(tuning: dict) -> None:
+    if tuning["no_gain_rounds"] < 1:
+        print("[ERROR] tuning.no_gain_rounds 必须 ≥ 1", file=sys.stderr)
+        sys.exit(1)
+    if tuning["max_rounds"] < 1:
+        print("[ERROR] tuning.max_rounds 必须 ≥ 1", file=sys.stderr)
+        sys.exit(1)
+    if tuning["no_gain_pct"] <= 0:
+        print("[ERROR] tuning.no_gain_pct 必须 > 0", file=sys.stderr)
+        sys.exit(1)
+    if tuning["op_gain_threshold_pct"] is not None and tuning["op_gain_threshold_pct"] < 0:
+        print("[ERROR] tuning.op_gain_threshold_pct 必须 ≥ 0（默认 0=正向收益即回灌）", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(tuning["cann_auto_clone"], bool):
+        print("[ERROR] tuning.cann_auto_clone 必须是 true/false", file=sys.stderr)
+        sys.exit(1)
+
+
+def _validate_bench(bench: dict) -> None:
+    if bench["num_prompts"] < 1 or bench["perf_rounds"] < 1:
+        print("[ERROR] bench.num_prompts / bench.perf_rounds 必须 ≥ 1", file=sys.stderr)
+        sys.exit(1)
+    if bench["perf_rounds"] < 3:
+        print(f"[WARN] bench.perf_rounds={bench['perf_rounds']} < 3："
+              f"中位数口径要求 ≥3 轮，Q 阶段对比噪声控制会变弱", file=sys.stderr)
+    if bench["num_prompts"] < 64:
+        print(f"[WARN] bench.num_prompts={bench['num_prompts']} < 64："
+              f"golden 一致率置信区间过宽（n=32 时约 ±14pp），精度判定可靠性下降",
+              file=sys.stderr)
+
+
+def _validate_profiling(profiling: dict) -> None:
+    w = profiling["window_seconds"]
+    if w > 300:
+        print(f"[ERROR] profiling.window_seconds={w} > 300：禁止（数据量与解析时间线性膨胀，"
+              f"e2e-perf-benchmark.md §3.1）", file=sys.stderr)
+        sys.exit(1)
+    if w < 30:
+        print(f"[WARN] profiling.window_seconds={w} < 30：样本可能不足，推荐 30–120", file=sys.stderr)
+    loads = profiling.get("loads") or []
+    if not loads or not isinstance(loads, list):
+        print("[ERROR] profiling.loads 必须是非空列表（至少覆盖 decode 型与 prefill 型）",
+              file=sys.stderr)
+        sys.exit(1)
+    for load in loads:
+        if not isinstance(load, dict) or not load.get("name"):
+            print(f"[ERROR] profiling.loads 条目必须是含 name/input_len/output_len 的 mapping: {load}",
+                  file=sys.stderr)
+            sys.exit(1)
 
 
 def load_yaml(path: Path) -> dict:
@@ -161,6 +268,12 @@ def main() -> int:
     serve_args = dict(DEFAULT_SERVE_ARGS)
     serve_args.update(raw.get("serve_args") or {})
     cfg["serve_args"] = serve_args
+    tuning_args, tuning_src = _merge_section(raw, "tuning", DEFAULT_TUNING_ARGS)
+    _validate_tuning(tuning_args)
+    bench_args, bench_src = _merge_section(raw, "bench", DEFAULT_BENCH_ARGS)
+    _validate_bench(bench_args)
+    profiling_args, profiling_src = _merge_section(raw, "profiling", DEFAULT_PROFILING_ARGS)
+    _validate_profiling(profiling_args)
 
     # AISBench 段：顶层字段与 perf 口径分别合并（嵌套 dict 不能整体覆盖默认值）
     raw_aisbench = raw.get("aisbench") or {}
@@ -217,6 +330,10 @@ def main() -> int:
     resolved = {
         "config_path": str(Path(args.config).resolve()),
         **cfg,
+        "serve_args": serve_args,
+        "tuning": tuning_args,
+        "bench": bench_args,
+        "profiling": profiling_args,
         "env": {"ASCEND_RT_VISIBLE_DEVICES": cfg["npu_devices"]},
         "serve_command": build_serve_command(cfg),
         # 服务连接信息（通用）
@@ -237,7 +354,11 @@ def main() -> int:
             "model_path": _as_model_dir(cfg["tokenizer"]),
             **aisbench,
         },
-        "value_source": source,
+        "value_source": {**source,
+                         "serve_args": "file" if raw.get("serve_args") else "default",
+                         "tuning": tuning_src,
+                         "bench": bench_src,
+                         "profiling": profiling_src},
     }
 
     text = json.dumps(resolved, indent=2, ensure_ascii=False)

@@ -43,14 +43,16 @@ python3 <skill_dir>/scripts/resolve_e2e_config.py --config e2e_config.yaml
 # AISBench 环境与口径默认值）、env.ASCEND_RT_VISIBLE_DEVICES
 ```
 
-字段：`model_path`（必填）、`tokenizer`、`served_model_name`、`vllm_ascend_root`、
-`npu_devices`（`auto` = 按 npu-smi HBM 占用自动挑空闲卡，也可显式 `2,3`）、`port`（默认
-8000）、`tensor_parallel_size`（默认 2，决定选卡张数）、`serve_args`（gpu_memory_utilization
-等覆写）、`extra_serve_args`（**任意 vllm serve 附加参数透传**，参数列表原样追加到 serve
-命令尾部；适用于社区优化项等 serve 配置级调优——收益须在目标负载上同日配对实测后才能
-启用）、`with_profiler_config`（默认 false；profiling 采集轮建议 true）、`aisbench`
-（`env_cmd` 环境激活命令 / `work_dir` 输出根目录 / `golden_dataset` golden prompts
-jsonl / `perf` 口径默认值——即闭环口径锁定字段）。
+- **`profiling:` E 阶段整网采集口径**（定量规则见 e2e-perf-benchmark.md §3.1）：
+  `window_seconds`（默认 60，推荐 30–120，>300 脚本报错禁止）、`warmup_rounds`（默认 3）、
+  `loads`（负载形状列表，默认 decode 128/128 + prefill 2048/512，各自独立采集窗口）
+- **`aisbench:` AISBench 基准配置（golden 精度 / perf 性能 / pressure 负载，喂给
+  gen_aisbench_cmd.py）**：`env_cmd`（AISBench 环境激活命令，AISBench 要求 Python 3.10–3.12
+  独立 conda 环境；先用 scripts/check_aisbench_env.py 复核）、`work_dir`（输出根目录，每轮
+  运行建时间戳子目录）、`golden_dataset`（golden prompts qa jsonl，不配置则精度验证退回
+  loss 级对比）、`perf` 口径默认值（num_prompts / input_len / output_len / batch_size /
+  request_rate / seed / temperature——即闭环口径锁定字段：D 基线与 Q 复验前后两轮必须
+  逐项一致，改任何一项都要两侧重跑）
 
 优先级：**对话中用户明确给出的值 > e2e_config.yaml > 脚本默认值**。model_path 不存在、
 空闲卡不足时脚本直接报错退出，须按报错修正后再继续。共享集群上卡可能被抢占：serve 启动
@@ -76,7 +78,7 @@ e2e_artifacts/<operator>/
 
 **Triton-Ascend（主路径，全自动）**：
 1. 在 vLLM-Ascend 工程中定位目标 kernel 源码（`grep` 算子名 / kernel 函数名）。
-2. 校验优化后源码已落到工程内（`git diff` 与 operator-tuner 产物对齐）；未落则由用户确认后协助 cp。
+2. 校验优化后源码已落到工程内（`git diff` 与 operator-tuner 产物对齐）；未落则直接 cp（diff 校验记录进 redeploy.log，无需用户确认）。
 3. **清理 Triton JIT cache**（`check_triton_cache.py --clean`），避免旧 CCE 二进制污染重编译。
 4. 重启 vLLM 服务（`vllm.entrypoints.openai.api_server`），首轮请求触发新 kernel JIT 编译，确认无 `207000` / `Custom hand fail` 启动失败。
 
@@ -85,7 +87,7 @@ e2e_artifacts/<operator>/
 - vllm / vllm-ascend **Python 层**：改工程源码 → 重启服务（editable 安装即时生效，无需编译）。
 - vllm-ascend **AscendC 算子**（`csrc/` 下）：改源码 → `build_aclnn.sh`（单算子增量，细节遵循 `ascend-op-rebuild` skill）或 `build.sh --pkg` → 产物同步 `vllm_ascend/_cann_ops_custom/vendors/custom_transformer/` → 重启（torch adapter 仅在 aclnn 接口变化时重编）。
 - **CANN 内置算子**：源码仓优先用用户提供的路径，未提供时可经用户确认后按 `ascend-op-rebuild` skill 自动克隆配套版本分支并单算子编译、隔离安装；无源码且不可拉取则不满足调优准入。
-- 独立 Ascend C 工程：`bash build.sh --pkg` → 隔离安装并注入环境变量（细节遵循 `ascend-op-rebuild`，改全局 `opp/vendors` 须用户确认）→ 重启 vLLM。
+- 独立 Ascend C 工程：`bash build.sh --pkg` → 隔离安装并注入环境变量（细节遵循 `ascend-op-rebuild`；隔离不可行时改全局 `opp/vendors` 自动执行，config.ini 备份与回退路径记录进 redeploy.log）→ 重启 vLLM。
 - TileLang / PyPTO / CATLASS / SHMEM：见 §4 指引。
 
 ### Step 2：单算子级精度对齐（E2E 前置门禁）

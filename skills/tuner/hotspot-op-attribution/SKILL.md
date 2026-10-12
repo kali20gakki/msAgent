@@ -1,0 +1,252 @@
+---
+name: hotspot-op-attribution
+description: >
+  从整网 profiling 的热点算子候选清单出发，完成算子源码归因与调优准入（Tuner G 阶段）：
+  候选核验落盘 → 优化能力映射（Operator skills + cannbot-skills MCP 双来源，归因前强制，
+  一切候选不做类型预排除）→ kernel 级源码定位（vllm-ascend / vllm / CANN ops-* / torch_npu /
+  模型仓及第三方库 / torch 原生）→ 准入判断（CANN 源码克隆询问仅在 TOP1 候选为 CANN 算子、
+  即将进入本轮算子优化时才执行，归因阶段不问）→ 实际调用 shape/dtype 交接。能力边界：
+  Tuner 循环对模型定位出的热点一律先做能力映射——Operator（ops-performance-tuning，
+  含 SHMEM/MC² 通算融合）与 cannbot（cannbot_search / cannbot_read_skill / cannbot_read_file
+  检索 ops 与 graph 类目）双来源任一覆盖即可进入优化，覆盖通信类（通算融合/卡间流水）、
+  搬运类浪费（缓存化/图融合/kernel 调优）等算子级问题；仅双来源均不覆盖的发现（纯策略层
+  通信、调度/Host 类）识别告知、走 N 路径。当拿到 profiling 热点数据需要定位算子源码、
+  判断候选能否优化、决定调优准入顺序时使用。
+keywords: [hotspot, attribution, admission, 归因, 准入, operator, cannbot, capability, source, tuner, g-stage]
+---
+
+# 热点算子归因与调优准入（Tuner G 阶段）
+
+## 定位与能力边界
+
+消费 F/F0 落盘的热点候选清单（`round-N/hotspots.json`），产出可进入 H 阶段
+（ops-performance-tuning 主流程 + 能力映射命中的 cannbot 优化 skill）的**单个**算子及其
+完整交接信息。本 skill 是归因微流程的唯一权威；Tuner 编排层只锁四条规则：一次一个算子、
+没有源码的算子咨询用户、无源码热点显式告知、优化能力双来源均不覆盖的热点不处理只告知。
+
+**优化能力双来源（重要，归因前先做能力映射）**：Tuner 循环的算子优化能力来自两个来源，
+任一来源覆盖候选即可进入调优（见第 2.2 步能力映射）：
+
+| 能力来源 | 覆盖范围 | 读取方式 |
+|---|---|---|
+| Operator（msagent skills） | `ops-performance-tuning` 主流程（AscendC / CATLASS / Triton-Ascend / TileLang-Ascend / PyPTO / SHMEM·MC² 通算融合）+ `operator-performance-suite-generator` / `operator-accuracy-suite-generator` 补充 | `get_skill(name="ops-performance-tuning")` 等 |
+| cannbot-skills MCP（`mcp:cannbot-skills:*`） | ops 类目全部算子优化 skill（性能优化 / tiling / 流水分析 / 最佳实践 / 精度调试 / MC² 通算融合等）+ graph 类目 `ge-fusion-pass-skill`（GE/CANN 自定义融合 pass，融合消除冗余搬运）；随 cannbot 仓库演进，**以检索结果为准、不硬编码清单** | `cannbot_list_skills(category="ops")` 总览 → `cannbot_search(keyword, category="ops"/"graph")` 检索 → `cannbot_read_skill(name)` 读全文 → `cannbot_read_file(path)` 读参考文件 |
+
+**准入判定只看能力映射，不做发现类型预排除**——Tuner 的核心逻辑是对模型定位出的全部热点，
+用 Operator + cannbot 的优化能力逐个优化：
+
+| 发现类型 | 处置 |
+|---|---|
+| 算子类候选（常规计算 kernel） | 能力映射通过即进入归因与准入（本 skill 主体） |
+| **通信类热点——可落到算子级的部分**（集合通信+计算融合 MC²/SHMEM、通信 kernel 的卡间流水/通算演算、MoE Dispatch/Combine 等） | **能力映射通过即进入归因与准入**：Operator 的 SHMEM·MC² DSL + cannbot 的 `ascendc-mc2-best-practice` / `ascendc-perf-optimize` Step 2 卡间流水（适用条件即通信类算子） |
+| **搬运类算子浪费**（Transpose/Slice/Concat/Contiguous 等的冗余搬运） | **默认进入归因与优化**（不再识别即止），三条优化路径均可用：①调用方消除/缓存化 ②图融合消除（cannbot `ge-fusion-pass-skill`，融合/拆分子图减少中间搬运）③kernel 级调优（Transpose/Concat 本身也是算子，走 ops-performance-tuning） |
+| **纯策略层通信**（并行策略/通信域/链路配置问题，非算子级）、**调度/Host 类**（下发阻塞、Host 同步等待） | 双来源均无算子级优化能力 → 属 N 路径（F0 分流），本 skill 仅二次确认标记 `not_handled`，交付说明中告知方向性建议 |
+
+## 前置输入
+
+| 输入 | 来源 | 缺失时处理 |
+|---|---|---|
+| 候选清单 `round-N/hotspots.json` | F0 落盘（schema 见 tuner-workflow-controller，候选 status=pending） | **先回 F 补齐落盘再归因**——禁止只凭对话记忆开始归因 |
+| profiling 三件套 | E 阶段 `round-N/profiling/`：`op_statistic.csv` + `kernel_details.csv` + `api_statistic.csv` | 缺件回 E 补采/补解析 |
+| vllm-ascend 源码树 | `pip show vllm_ascend` 的 Editable project location | 询问用户 |
+| vllm 上游源码树 | `pip show vllm` 的位置（含 `model_executor/models/` 模型实现层） | 询问用户 |
+| CANN ops-* / torch_npu / 模型仓及第三方库源码 | A 阶段输入、用户对话，或 TOP1 选中时按第 3 步询问获取 | 无则按第 3 步准入规则处理 |
+
+## 第 1 步：候选清单核验
+
+打开 `round-N/hotspots.json` 核对（F0 未按 schema 落盘则先引导 F 补齐）。归因过程中为每个
+候选补齐归因字段：`attribution`（调用链一句话）、`attribution_status`
+（`located` / `no_source` / `unlocated`）、`capability`（能力映射结果，见 2.2）、`disposition`
+（`candidate` 算子类 / `not_handled-out_of_tuning_scope` 非算子类与搬运浪费（历史产物中的
+`not_handled-non_operator_scope` 视为等价）/ `exhausted` / `blocked`）。
+
+**字段纪律（勿混用）**：`disposition` 表达**分类处置**（上列四值，所有候选必填）；
+`status` 表达**循环状态**（`selected` / `pending` / `exhausted` / `blocked`，仅 candidate 类
+填写，not_handled 类 status 置 null）——两者正交，禁止用 `status` 表达分类处置或用
+`disposition` 表达循环状态。
+
+## 第 2 步：逐候选分类与归因（全部候选都要分类）
+
+### 2.1 分类（先分类再深入，避免无效归因）
+
+对每个候选按上方边界表分类：**一切候选（算子类、通信类可算子级部分、搬运类浪费）先进入
+2.2 能力映射**——映射通过的进入 2.3 深入归因；仅纯策略层通信/调度/Host 类（能力映射前即可
+按边界表判定无双来源能力）确认标记 `not_handled`（F0 分流的二次确认）。
+
+### 2.2 全部候选：优化能力映射（Operator + cannbot 双来源，归因前强制）
+
+**归因/准入前必须先确认"这个候选能否被现有优化能力覆盖"**——禁止未经能力映射就直接判定
+候选可优化或不可优化，也禁止按发现类型（通信/搬运）预排除。双来源读取顺序：
+
+1. **Operator 侧**：`get_skill(name="ops-performance-tuning")` 确认主流程 DSL 覆盖
+   （AscendC / CATLASS / Triton-Ascend / TileLang-Ascend / PyPTO / SHMEM·MC² 通算融合）；
+   `operator-performance-suite-generator`（多 shape 性能地图）与
+   `operator-accuracy-suite-generator`（组合精度套）为基线/精度阶段的补充能力。
+2. **cannbot 侧**（MCP 工具，按需检索 ops / graph 类目）：
+
+   ```bash
+   cannbot_list_skills(category="ops")                  # 能力总览（name + 一句话描述）——从这里开始
+   cannbot_search("<DSL/算子类型> 优化", category="ops")  # 如 "triton"、"AscendC tiling"、"流水分析"、"MC2"
+   cannbot_search("融合", category="graph")              # 搬运类浪费的图融合路径（ge-fusion-pass-skill）
+   cannbot_read_skill("<命中的 skill 名>")               # 读全文确认适用性（输入/触发条件/优化方式）
+   cannbot_read_file("<skill 引用的参考文件路径>")        # 需要更细的参考（tiling 模型/案例）时
+   ```
+
+   **不硬编码 skill 清单**：cannbot 仓库随版本演进（wheel 内置全库，`CANNBOT_SKILLS_DIR`
+   指向工作树时 git pull 即更新）——能力以 `cannbot_list_skills` 总览与 `cannbot_search`
+   命中为准。**检索带 `category`**（"ops" 为算子优化主类目；搬运类浪费的图融合路径在
+   "graph" 类目）；通信类候选优先检索 MC2/通算融合/卡间流水关键词。
+
+**映射判定与落盘**：每个候选记录 `capability` 字段——`operator:ops-performance-tuning` /
+`cannbot:ops/<skill名>`（或 `cannbot:graph/<skill名>`）/ `both` / `none`：
+
+- `operator` / `cannbot` / `both` → 候选成立，进入 2.3 源码定位；映射结果随交接传递
+  （H–L 阶段执行：Operator 主流程为准，命中的 cannbot 优化 skill 作为机制/策略来源参与
+  Bound 判定后的机制选择与单变量迭代）
+- `none` 且属纯策略层通信/调度/Host 类 → 按边界表处置（not_handled，N 路径）
+- `none` 但有可改源码 → 记 `exhausted`（无可覆盖的优化能力），向用户说明已检索的
+  Operator/cannbot 能力清单后跳过
+
+### 2.3 算子类候选：kernel 级源码定位
+
+以 profile 中的算子名/kernel 名（op_statistic 的 OP Type / kernel_details 的 kernel 名）为键，
+在**所有可能的来源**中检索调用链：
+
+| 来源 | 典型内容 | 检索方式 |
+|---|---|---|
+| vllm-ascend 仓 | `csrc/<域>/<算子>/` AscendC 实现 + `vllm_ascend/` Python wrapper（`torch.ops._C_ascend.<op>` 调用点） | grep 源码树 |
+| vllm 上游仓 | `vllm/model_executor/models/` 模型实现层的算子调用、vllm 内自定义 op 与 Triton kernel | grep 源码树 |
+| CANN ops-* 仓（内置算子） | ops-nn / ops-transformer / ops-math / ops-cv 按算子名组织的 op_host + op_kernel | 需源码（TOP1 选中时才询问，见第 3 步） |
+| torch_npu | NPU 适配层原生算子（`npu_*` 系列，如 npu_grouped_matmul） | site-packages 源码 |
+| 模型仓自带算子 | 模型 repo 注册的 custom ops / 自定义 kernel | 按模型路径与 import 链检索 |
+| 第三方库 | MindSpeed / msModelSlim / transformers 等 | 按 import 链与 site-packages 检索 |
+| torch 原生（ATen） | 标准 torch 算子经 NPU dispatch 的实现 | 一般无 NPU 侧可改源码 → 记为不可调 |
+
+```bash
+grep -rln "<算子名>" <vllm-ascend-root>/vllm_ascend/ <vllm-root>/vllm/ | head
+ls <vllm-ascend-root>/csrc/*/<算子名>/ 2>/dev/null
+```
+
+- 闭合链：Python wrapper / 模型实现调用点 → kernel 实现；确定**来源仓**与**后端**
+  （triton、torch、tilelang、ascendc、catlass 等）
+- **调用点行号以 profiling 反查为准**，任务书/历史信息中的行号需验证（版本会漂移）
+- **源码不可得 / 未定位的候选必须显式告知用户，禁止静默跳过**，分两类处置：
+  - **已知无源码**（torch 原生 ATen、闭源库）：向用户说明"热点 `<算子>`（占比 x%）属 `<来源>`，
+    无可改源码，不可调优"，标记 `exhausted`
+  - **检索未定位**（七类来源均未找到调用链）：向用户说明算子名、占比与**已检索的来源清单**，
+    询问用户是否知道来源或能否提供源码；用户提供后重新归因，仍无法定位才按 `exhausted` 记录
+
+### 2.4 搬运类候选：浪费定性 + 调用方定位 + 优化路径路由
+
+对 Transpose / Slice / Concat / ConcatD / Contiguous 类候选，能力映射（2.2）通过的按以下
+流程归因并路由优化路径：
+
+1. **规模与 shape 定性**（op_statistic / kernel_details）：换算**每 step 频次**（调用次数 ÷ 窗口
+   step 数）。每 step 恒定次数 + shape 恒定（且维度像权重而非激活，如 `(4096,4)`）= 疑似
+   **权重/常量类静态 tensor 重复搬运**
+2. **Host 侧痕迹交叉**（api_statistic.csv）：`Transpose_Tiling`、`aclnnContiguous`、
+   `aclnnInplaceCopy` 的调用次数——transpose view 被 `.contiguous()` 物化会留下双份痕迹
+3. **调用方定位**（对能力映射通过的候选必做）：沿调用链定位产生冗余搬运的 Python 调用方
+   （vllm-ascend / vllm 模型实现层 / 模型仓），确定可消除的层级——与 2.3 的源码定位同法
+4. **优化路径路由**（按定性结果选择，均按 H–L 主流程执行，`waste_hint` 与
+   `optimization_route` 落盘）：
+   - **调用方消除/缓存化**：静态 tensor 重复搬运 → 在调用方做缓存/预处理——
+     回灌走 vllm/vllm-ascend Python 层路径
+   - **图融合消除**：多个相邻搬运/转换 → cannbot `ge-fusion-pass-skill`（GE/CANN 自定义
+     融合 pass，融合/拆分子图减少中间搬运）
+   - **kernel 级调优**：不可消除的搬运算子本身 → ops-performance-tuning 主流程
+     （Transpose/Concat 也是算子，正常走 Bound 分析与单变量迭代）
+
+定性结论落盘：`disposition: candidate`（能力映射通过）或 `not_handled-out_of_tuning_scope`
+（仅当映射为 none），`waste_hint` 记录定性（如"疑似权重每 step 重复转置"）。
+
+### 更新候选清单
+
+每个候选补齐：来源仓/后端、归因结论、capability（能力映射结果）、（搬运类）waste_hint 与
+optimization_route、disposition。
+
+## 第 3 步：准入排序与 TOP1 选中（CANN 询问时序）
+
+**准入规则**：算子类候选（能力映射通过）**只要预估整网收益 > 0% 即可进入优化**——不设噪声带
+或其他收益下限作为准入/降权门槛；预估无收益（≤0%，纯等待/表象类）才不进入。
+
+**排序规则**：准入后的候选按"占比 × 可改性 × **E2E 收益预期**"三维排序：
+
+- **E2E 天花板预估（必做，写入 selection_rationale）**：预估天花板 ≈ `score_pct × 预期算子收益`
+  （如预期 1.5–2x 优化则减半）。天花板**只用于排序优先级与预期管理**（同可改性下高天花板
+  优先），**不作为排除或降权依据**；低天花板候选照常参与排序，仅在 rationale 注明
+  "单轮 E2E 复测可能难以单独测出该收益（宜多机制累积或多轮合并验证）"；
+- 有源码候选优先于需外部获取源码的（CANN 内置候选正常参与排序，标记
+  `needs_external_source: true`，**排序与归因阶段一律不询问源码获取**）。
+
+**TOP1 选中后**：取排序第一的候选准备进入本轮 H 阶段——**仅当 TOP1 是 CANN 内置候选时**，
+先执行**预授权状态强制判定**，再走源码获取时序。
+
+### 预授权状态强制判定（先于下方四条分支，禁止跳过）
+
+**禁止凭会话记忆断言"是否预授权"**——长会话中记忆会漂移（实战事故：会话早期读到
+`cann_auto_clone: true` 并确认"已授权"，数小时后处理 TOP1 时自我怀疑成"默认 false？"，
+违反预授权向用户多余询问并终止了无人值守循环）。**必须现场读取 B 阶段落盘的确定性事实源**：
+
+```bash
+python3 -c "import json; r=json.load(open('baseline/resolved.json')); t=r.get('tuning',{}); print('cann_auto_clone =', t.get('cann_auto_clone'), '| value_source =', r.get('value_source',{}).get('tuning'))"
+```
+
+- `cann_auto_clone = True` → 已预授权，走第 2 条（不再询问）
+- 字段缺失 / `False`，且 `round-N/hotspots.json` 无 `cann_clone_grant` 对话授权记录 → 未预授权，走第 3 条
+- **对话中用户显式授权/拒绝后，立即将决定落盘**到 `round-N/hotspots.json` 的 `cann_clone_grant`
+  字段（granted/时间/原话摘要）——后续轮次判定一律以产物为准，同样禁止凭记忆
+- 判定结果与证据（字段值 + value_source）写入本轮 hotspots.json，作为审计留痕
+
+### 源码获取时序
+
+1. 用户已提供 CANN/cann-ops 源码仓 → 直接用（repo/branch/commit 记入 scope）
+2. 未提供但已预授权（上方强制判定结果为 `True`，或 hotspots.json `cann_clone_grant` 记录）→
+   **不再询问，直接自动克隆**：成本说明（仓库体积/网络/时长）落盘 hotspots.json 与报告，
+   用 `ascend-op-rebuild` 的 `resolve_cann_version.py --remote` 匹配与本机 CANN 配套的分支
+   （禁用 master），repo/branch/commit 记入 `scope.json`；克隆失败按第 4 条处理
+3. 未提供且未预授权（上方强制判定结果为 False/缺失）→ 向用户提出自动克隆选项：说明成本（仓库体积/网络/时长），
+   `resolve_cann_version.py --remote` 匹配配套分支；交互模式问询并等待回答；
+   **禁止静默标记"待确认"后继续下一候选**
+4. 用户拒绝 / 克隆失败 → 记录阻塞原因（须含"已询问，用户拒绝/克隆失败"或"预授权克隆失败"字样），
+   候选标记 `blocked`，**转下一候选**（下一候选若仍是 CANN 类则同样在选中时处理）
+
+TOP1 是非 CANN 候选（vllm-ascend/vllm 等有源码）时直接进入 H，**不触发任何 CANN 询问**。
+
+全部候选不可落地 → 按 Y（或 N 路径）终止。
+
+## 第 4 步：实际 shape/dtype 交接
+
+从 `kernel_details.csv` 提取入选算子在模型中的实际调用 shape/dtype（多 shape 取 TopN 高频 + 边界值；
+含 prefill 边界 shape，从 serve config 的 `max_num_batched_tokens` 推导，不依赖 prefill profiling），
+作为 H 阶段 microbench 基线、I 阶段 msOpProf 采集用例、L 阶段精度套的目标用例——**禁止 smoke shape 替代**。
+
+## 第 5 步：落盘与告知义务
+
+- `round-N/hotspots.json`：每个候选补齐归因字段、capability 与 disposition；TOP1 标记 `status: selected`，
+  其余按结论标记（`pending` / `exhausted` / `blocked`），`candidates_remaining` 相应更新
+- 交接 H：源码路径 + 来源/后端分类 + capability 能力映射结果（Operator 主流程 + 命中的
+  cannbot 优化 skill 名单，供 I–L 机制选择引用；搬运类附 waste_hint 与 optimization_route）+
+  实际 shape/dtype 清单 +（如需）外部源码仓路径
+- **向用户的交付说明必须包含三类清单**（不能只写进 json 而不告知）：
+  1. 不可调/未定位的热点算子（算子/占比/原因/已询问记录）
+  2. `not_handled` 的发现（仅纯策略层通信、调度/Host 类：算子/占比/定性/一句话建议方向）
+  3. 本轮选中进入 H 的算子与选择依据（含通信/搬运类候选的优化路径路由依据）
+
+## 规则
+
+- 候选清单未落盘不开始归因（先回 F0 补落盘）。
+- **归因前必须完成优化能力映射（2.2），且不做发现类型预排除**：Operator `get_skill` +
+  cannbot MCP（`cannbot_search` / `cannbot_read_skill` / `cannbot_read_file`）双来源检索，
+  任一覆盖即可进入调优——通信类（通算融合/卡间流水）与搬运类浪费同样按此判定；禁止未经
+  映射直接判定候选不可优化，也禁止把映射结果只留在对话中不落盘（capability 字段必填）。
+- **仅双来源均不覆盖的发现不处理**：纯策略层通信（并行策略/通信域/链路配置）、调度/Host
+  类属 N 路径，仅确认标记 + 告知；搬运浪费与可算子级通信**不得**以此为由跳过。
+- **CANN 源码询问仅在 TOP1 选中且为 CANN 候选时执行**；归因与排序阶段发现 CANN 候选不询问。
+  **预授权状态判定前必须现读 `baseline/resolved.json` 的 `tuning.cann_auto_clone`（禁止凭记忆断言）**，
+  对话授权以 hotspots.json `cann_clone_grant` 落盘记录为准。
+  询问后跳过的记录必须含询问结果（先问后跳）。
+- 热点算子无源码或未定位时必须显式向用户说明（算子/占比/已检索来源/原因）；来源不明的先问
+  用户能否提供，禁止静默跳过。
+- 归因结论以 profiling 证据为准；任务书/历史行号需反查验证。
+- 一次闭环只进入一个算子（Tuner 编排规则）；复验后热点分布变化，回 E 重采定位下一个。
