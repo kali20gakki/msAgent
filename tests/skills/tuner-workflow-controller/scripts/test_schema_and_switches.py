@@ -1,25 +1,17 @@
 """判定库的 schema 校验、两个开关、纯函数性与 CLI 兼容。
 
-与同目录另两个测试文件的分工：
-
-* ``test_bugfixes.py`` —— 三缺陷对照（旧实现失败、新实现通过），证明缺陷确实被修复。
-* ``test_differential.py`` —— 与冻结旧实现的差分回归，证明库化没有改变既有行为。
-* **本文件** —— 覆盖前两者管不到的部分：schema 的字段级规则、P0 新引入的两个
-  开关、以及实现层的两条硬约束（纯函数性、CLI 契约）。
-
 四组用例及其意图：
 
-1. **schema**（``validate_round`` / ``validate_baseline``）——缺陷③的细粒度验证。
-   差分测试只能看到"blocked 与否"，这里直接断言是**哪个字段**报错、报的是
-   类型错还是词表外。重点：bool 不得当成数值（``bool`` 是 ``int`` 子类，
-   不显式排除会让 ``True`` 混过校验）、``round`` 须与目录名一致、
-   ``candidates_remaining`` 的数组容差。
+1. **schema**（``validate_round`` / ``validate_baseline``）——字段级规则的细粒度
+   验证：断言是**哪个字段**报错、报的是类型错还是词表外。重点：bool 不得当成
+   数值（``bool`` 是 ``int`` 子类，不显式排除会让 ``True`` 混过校验）、``round``
+   须与目录名一致、``candidates_remaining`` 的数组容差。
 
-2. **开关**（``keep_threshold_mode`` / ``needs_review_policy``）——P0 新增能力，
-   旧实现没有对应物，差分无从覆盖。核心断言是**默认行为不变**：默认 ``fixed``
-   时 1.5% 连续三轮判 ``stop_no_gain``（与现网一致），切 ``decaying`` 后同一
-   输入判 ``continue``（第 3 轮阈值降到 0.4%）。另验三层解析（CLI > user_goal >
-   默认）与非法取值静默回落。``comparable=false`` 的 fail-closed 不受开关影响。
+2. **开关**（``keep_threshold_mode`` / ``needs_review_policy``）——P0 新引入的能力。
+   核心断言是**默认行为不变**：默认 ``fixed`` 时 1.5% 连续三轮判 ``stop_no_gain``
+   （与现网一致），切 ``decaying`` 后同一输入判 ``continue``（第 3 轮阈值降到
+   0.4%）。另验三层解析（CLI > user_goal > 默认）与非法取值静默回落。
+   ``comparable=false`` 的 fail-closed 不受开关影响。
 
 3. **纯函数性与幂等**——``evaluate()`` 是 P1"迁移可重放"契约的地基，必须无 IO。
    用 monkeypatch 把 ``open`` 与 ``Path.read_text`` 换成"一调用就报错"来强制验证；
