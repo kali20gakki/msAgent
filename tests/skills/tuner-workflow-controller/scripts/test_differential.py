@@ -123,6 +123,20 @@ def _normalize(payload: dict) -> dict:
     return cleaned
 
 
+def _require_verdict(payload: dict, who: str, case_name: str) -> dict:
+    """守卫"空对空"假通过：拿不到 verdict 时立刻失败并暴露 stderr。
+
+    没有这道守卫，环境问题（子进程输出被 IDE 钩子接管）会让两侧都是空 dict，
+    差分断言 ``{} == {}`` 照常通过——测试全绿但什么都没比较。
+    """
+    if "action" not in payload:
+        pytest.fail(
+            f"{case_name}: {who} 未产出 verdict（payload={payload!r}）——"
+            "通常是子进程输出未被取到，先看其中的 _stderr"
+        )
+    return payload
+
+
 # ----------------------------------------------------------------- 差分测试
 
 
@@ -136,6 +150,8 @@ def test_new_matches_legacy(case_name, make_run):
     rc_old, out_old = run_legacy(root)
     rc_new, out_new = run_shell(root)
 
+    _require_verdict(out_old, "旧实现", case_name)
+    _require_verdict(out_new, "新实现", case_name)
     assert rc_old == rc_new, f"{case_name}: 退出码不一致"
     assert _normalize(out_old) == _normalize(out_new), (
         f"{case_name}: verdict 字段不一致"
@@ -212,6 +228,13 @@ def test_whitelisted_cases_do_diverge(case_name, make_run):
     root = make_run(builders[case_name]())
     rc_old, out_old = run_legacy(root)
     rc_new, out_new = run_shell(root)
+    # 守卫"空对空"：两侧都拿不到 verdict 时，"分歧"断言会因环境问题而误判。
+    # `blocked_detail`（空产物）两侧均为 blocked，新实现才带 schema_errors，故只要求
+    # 至少一侧产出了 verdict。
+    assert "action" in out_old or "action" in out_new, (
+        f"{case_name}: 两侧均未产出 verdict（old={out_old!r} new={out_new!r}）——"
+        "环境问题而非缺陷证据"
+    )
     assert (rc_old, _normalize(out_old)) != (rc_new, _normalize(out_new)), (
         f"{case_name} 未产生分歧，缺陷可能未修复"
     )

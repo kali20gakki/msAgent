@@ -1,10 +1,42 @@
-"""schema 校验、开关、纯函数性与 CLI 兼容。"""
+"""判定库的 schema 校验、两个开关、纯函数性与 CLI 兼容。
+
+与同目录另两个测试文件的分工：
+
+* ``test_bugfixes.py`` —— 三缺陷对照（旧实现失败、新实现通过），证明缺陷确实被修复。
+* ``test_differential.py`` —— 与冻结旧实现的差分回归，证明库化没有改变既有行为。
+* **本文件** —— 覆盖前两者管不到的部分：schema 的字段级规则、P0 新引入的两个
+  开关、以及实现层的两条硬约束（纯函数性、CLI 契约）。
+
+四组用例及其意图：
+
+1. **schema**（``validate_round`` / ``validate_baseline``）——缺陷③的细粒度验证。
+   差分测试只能看到"blocked 与否"，这里直接断言是**哪个字段**报错、报的是
+   类型错还是词表外。重点：bool 不得当成数值（``bool`` 是 ``int`` 子类，
+   不显式排除会让 ``True`` 混过校验）、``round`` 须与目录名一致、
+   ``candidates_remaining`` 的数组容差。
+
+2. **开关**（``keep_threshold_mode`` / ``needs_review_policy``）——P0 新增能力，
+   旧实现没有对应物，差分无从覆盖。核心断言是**默认行为不变**：默认 ``fixed``
+   时 1.5% 连续三轮判 ``stop_no_gain``（与现网一致），切 ``decaying`` 后同一
+   输入判 ``continue``（第 3 轮阈值降到 0.4%）。另验三层解析（CLI > user_goal >
+   默认）与非法取值静默回落。``comparable=false`` 的 fail-closed 不受开关影响。
+
+3. **纯函数性与幂等**——``evaluate()`` 是 P1"迁移可重放"契约的地基，必须无 IO。
+   用 monkeypatch 把 ``open`` 与 ``Path.read_text`` 换成"一调用就报错"来强制验证；
+   另验同输入两次输出相等、``EvalInputs`` 冻结不可改。
+
+4. **CLI 兼容**——壳子对外契约不得变：五个旧 flag 全部可用、``--output`` 内容与
+   stdout 一致、退出码约定（blocked→2 / 其余→0）、任意 cwd 下可执行、
+   msagent 不可导入时（``-S -E`` 隔离 site 与环境变量）给出 ``pip install -e .``
+   指引而非 ModuleNotFoundError 堆栈。
+
+所有用例均为文件级操作（产物目录由 ``conftest.make_run`` 代码生成），不依赖 NPU。
+"""
 
 from __future__ import annotations
 
 import builtins
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -205,12 +237,49 @@ def test_cli_accepts_all_legacy_flags(make_run):
     assert payload["derived_state"]["user_goal_pct"] == 8
 
 
-def test_cli_output_file_matches_stdout(make_run, tmp_path):
+def test_cli_output_file_matches_library_verdict(make_run, tmp_path):
+    """``--output`` 落盘的内容 == 判定库直接算出的 verdict。
+
+    不与 ``run_shell`` 的返回值比对——后者已优先从同一个文件读取，比了恒真。
+    与库结果比才真正覆盖"壳子不改写判定结论"这条契约。
+    """
     root = make_run({1: make_round(1, gain_last=3.0, action=None)})
     out = tmp_path / "verdict.json"
-    rc, payload = run_shell(root, "--output", str(out))
+    rc, _ = run_shell(root, "--output", str(out))
     assert rc == 0
-    assert json.loads(out.read_text(encoding="utf-8")) == payload
+
+    on_disk = json.loads(out.read_text(encoding="utf-8"))
+    expected = decision.evaluate_from_root(root, {}).as_dict()
+    assert on_disk == expected
+
+
+def test_cli_stdout_matches_output_file(make_run, tmp_path):
+    """stdout 与 ``--output`` 落盘内容一致（CLI 契约：两路输出同源）。
+
+    直接起子进程取 stdout——某些环境（IDE 注入接管 stdout 的钩子）下管道拿不到
+    输出，此时跳过而非失败：该场景由上一个用例从落盘侧覆盖。
+    """
+    root = make_run({1: make_round(1, gain_last=3.0, action=None)})
+    out = tmp_path / "verdict.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SHELL_SCRIPT),
+            "--root",
+            str(root),
+            "--output",
+            str(out),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0
+    stdout = (proc.stdout or "").strip()
+    if not stdout:
+        pytest.skip("本环境下子进程 stdout 不可捕获（已由落盘侧用例覆盖）")
+    assert json.loads(stdout) == json.loads(out.read_text(encoding="utf-8"))
 
 
 def test_cli_exit_code_zero_for_non_blocked(make_run):
@@ -233,17 +302,19 @@ def test_cli_runs_from_arbitrary_cwd(make_run, tmp_path):
     assert payload["action"] == "continue"
 
 
-def test_cli_reports_clear_error_when_package_missing(make_run, tmp_path):
-    """msagent 不可导入时给出明确的安装指引，而非 ModuleNotFoundError 堆栈。"""
+def test_cli_reports_clear_error_when_package_missing(make_run):
+    """msagent 不可导入时给出明确的安装指引，而非 ModuleNotFoundError 堆栈。
+
+    用 ``-S -E`` 隔离：``-S`` 跳过 site 模块（屏蔽已安装的 msagent，覆盖
+    ``PYTHONPATH`` 做不到这点——site-packages 不受其影响），``-E`` 忽略环境变量
+    （屏蔽源码树注入）。两者合起来才真的让 msagent 不可导入。
+    """
     root = make_run({1: make_round(1, gain_last=3.0, action=None)})
-    env = os.environ.copy()
-    env["PYTHONPATH"] = str(tmp_path)  # 覆盖掉 src，使 msagent 不可导入
     proc = subprocess.run(
-        [sys.executable, str(SHELL_SCRIPT), "--root", str(root)],
+        [sys.executable, "-S", "-E", str(SHELL_SCRIPT), "--root", str(root)],
         check=False,
         capture_output=True,
         text=True,
-        env=env,
         timeout=120,
     )
     assert proc.returncode != 0

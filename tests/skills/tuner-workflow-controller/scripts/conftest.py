@@ -9,16 +9,20 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import pytest
+import msagent
+from msagent.skills.factory import SkillFactory
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
+# 冻结的旧实现与本测试同目录（差分基准，永不修改）。
 LEGACY_SCRIPT = Path(__file__).parent / "legacy_eval.py"
+# CLI 壳子的位置由生产代码的 skill 解析器给出（源码树优先，装包后回退到打包副本）——
+# 测试不自己拼仓库路径，目录层级调整时跟着生产代码走。
 SHELL_SCRIPT = (
-    REPO_ROOT
-    / "skills"
+    SkillFactory.get_default_skills_dir()
     / "tuner"
     / "tuner-workflow-controller"
     / "scripts"
@@ -135,41 +139,82 @@ def make_run(tmp_path: Path):
 
 
 def _subprocess_env() -> dict[str, str]:
-    """子进程执行壳子时注入 ``src``——与 pyproject 的 ``pythonpath = [".", "src"]`` 等效。
+    """子进程环境：``PYTHONPATH`` 只含 ``msagent`` 所在目录，**不继承父进程的值**。
 
-    壳子以标准方式 ``from msagent.tuner_orchestrator... import``（与 ``tests/ut``
-    下各测试一致）；未安装 msagent 的开发环境需要此注入，已安装时该路径无害。
+    需要补一条：pytest 经 ``pythonpath = [".", "src"]`` 把 ``src`` 放进本进程的
+    ``sys.path``，但该设置不传播到子进程。路径从**已导入的 msagent 模块**反推
+    （源码树下是 ``src``，装包后是 ``site-packages``），不假设仓库布局。
+
+    为何不继承（也不透传 ``sys.path``）：IDE（PyCharm 等）经 ``PYTHONPATH`` 注入
+    pydev/helpers，其中的 ``sitecustomize`` 会在子进程里接管 stdout，使
+    ``capture_output`` 拿不到壳子的 JSON（表现为 ``proc.stdout`` 为空/None）。
+    壳子只需要 msagent 可导入，别无依赖，故这里给一条干净的最小值。
     """
     env = os.environ.copy()
-    existing = env.get("PYTHONPATH", "")
-    src = str(REPO_ROOT / "src")
-    env["PYTHONPATH"] = f"{src}{os.pathsep}{existing}" if existing else src
+    env["PYTHONPATH"] = str(Path(msagent.__file__).resolve().parent.parent)
+    # 同理屏蔽 IDE 的其余注入点：这些都会让子进程加载 IDE 的 stdout 包装。
+    for noisy in ("PYCHARM_HOSTED", "PYDEVD_LOAD_VALUES_ASYNC", "PYTEST_CURRENT_TEST"):
+        env.pop(noisy, None)
     return env
 
 
 def run_script(
     script: Path, root: Path, *args: str, cwd: Path | None = None
 ) -> tuple[int, dict]:
-    """以子进程执行脚本，返回 ``(退出码, stdout 解析出的 JSON)``。"""
-    proc = subprocess.run(
-        [sys.executable, str(script), "--root", str(root), *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        cwd=str(cwd) if cwd else None,
-        env=_subprocess_env(),
-        timeout=120,
-    )
-    payload: dict = {}
-    stdout = proc.stdout.strip()
+    """以子进程执行脚本，返回 ``(退出码, verdict JSON)``。
+
+    **结果经 ``--output`` 落盘读取，不走 stdout 管道**：IDE（PyCharm 等）会给子进程
+    注入接管 stdout 的钩子，使 ``capture_output`` 拿到空字符串——此时若依赖管道，
+    差分测试会退化成"空对空"比较而假通过。落盘路径不受这类包装影响。
+
+    调用方自己传了 ``--output`` 时沿用其路径读取（不再额外注入一个），
+    这样无论谁指定落盘位置，返回的都是真正的 verdict。
+    """
+    explicit = _explicit_output_path(args)
+    with tempfile.TemporaryDirectory() as tmp:
+        argv = [sys.executable, str(script), "--root", str(root), *args]
+        verdict_path = explicit
+        if verdict_path is None:
+            verdict_path = Path(tmp) / "verdict.json"
+            argv += ["--output", str(verdict_path)]
+        proc = subprocess.run(
+            argv,
+            check=False,
+            capture_output=True,
+            text=True,
+            cwd=str(cwd) if cwd else None,
+            env=_subprocess_env(),
+            timeout=120,
+        )
+        payload = _read_verdict(proc, verdict_path)
+    return proc.returncode, payload
+
+
+def _explicit_output_path(args: tuple[str, ...]) -> Path | None:
+    """取调用方自己传入的 ``--output`` 路径（没传则 ``None``）。"""
+    for flag, value in zip(args, args[1:]):
+        if flag == "--output":
+            return Path(value)
+    return None
+
+
+def _read_verdict(
+    proc: subprocess.CompletedProcess[str], verdict_path: Path | None
+) -> dict:
+    """优先读落盘的 verdict，回退到 stdout；两者皆空则给出诊断 payload。"""
+    if verdict_path is not None and verdict_path.is_file():
+        text = verdict_path.read_text(encoding="utf-8").strip()
+        if text:
+            return dict(json.loads(text))
+
+    stdout = (proc.stdout or "").strip()
     if stdout:
         try:
-            payload = json.loads(stdout)
+            return dict(json.loads(stdout))
         except json.JSONDecodeError:
-            payload = {"_unparsed_stdout": stdout, "_stderr": proc.stderr}
-    else:
-        payload = {"_stderr": proc.stderr}
-    return proc.returncode, payload
+            return {"_unparsed_stdout": stdout, "_stderr": proc.stderr}
+    # 壳子在 import 失败等场景下不产出 verdict（由 CLI 契约测试断言 stderr）。
+    return {"_stderr": proc.stderr or ""}
 
 
 def run_legacy(root: Path, *args: str) -> tuple[int, dict]:
