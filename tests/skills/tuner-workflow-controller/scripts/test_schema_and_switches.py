@@ -1,28 +1,18 @@
-"""判定库的 schema 校验、两个开关、纯函数性与 CLI 兼容。
+"""测四件事：字段校验、新开关、纯函数性、CLI 契约。
 
-四组用例及其意图：
+1. **字段校验对不对** —— round-N.json 字段写错时（类型不对 / 值不在词表 /
+   该填没填），能否准确指出是哪个字段错。
 
-1. **schema**（``validate_round`` / ``validate_baseline``）——字段级规则的细粒度
-   验证：断言是**哪个字段**报错、报的是类型错还是词表外。重点：bool 不得当成
-   数值（``bool`` 是 ``int`` 子类，不显式排除会让 ``True`` 混过校验）、``round``
-   须与目录名一致、``candidates_remaining`` 的数组容差。
+2. **两个新开关有无副作用** —— P0 新增 ``keep_threshold_mode`` 与
+   ``needs_review_policy``，**默认关闭时行为必须与改造前一致**。
 
-2. **开关**（``keep_threshold_mode`` / ``needs_review_policy``）——P0 新引入的能力。
-   核心断言是**默认行为不变**：默认 ``fixed`` 时 1.5% 连续三轮判 ``stop_no_gain``
-   （与现网一致），切 ``decaying`` 后同一输入判 ``continue``（第 3 轮阈值降到
-   0.4%）。另验三层解析（CLI > user_goal > 默认）与非法取值静默回落。
-   ``comparable=false`` 的 fail-closed 不受开关影响。
+3. **``evaluate()`` 真的没读文件** —— 它必须是纯计算函数（P1 的"判定可重放"
+   依赖这一点）。验证手段：把 ``open`` 换成"一调用就报错"再跑一遍。
 
-3. **纯函数性与幂等**——``evaluate()`` 是 P1"迁移可重放"契约的地基，必须无 IO。
-   用 monkeypatch 把 ``open`` 与 ``Path.read_text`` 换成"一调用就报错"来强制验证；
-   另验同输入两次输出相等、``EvalInputs`` 冻结不可改。
+4. **命令行还能照老样子用** —— 参数、``--output``、退出码未变，换目录也能跑。
 
-4. **CLI 兼容**——壳子对外契约不得变：五个旧 flag 全部可用、``--output`` 内容与
-   stdout 一致、退出码约定（blocked→2 / 其余→0）、任意 cwd 下可执行、
-   msagent 不可导入时（``-S -E`` 隔离 site 与环境变量）给出 ``pip install -e .``
-   指引而非 ModuleNotFoundError 堆栈。
-
-所有用例均为文件级操作（产物目录由 ``conftest.make_run`` 代码生成），不依赖 NPU。
+前两组测"判得对不对"，后两组测"能不能被信任和复用"。
+全部为文件级操作（产物目录由 ``conftest.make_run`` 生成），不依赖 NPU。
 """
 
 from __future__ import annotations
@@ -50,18 +40,21 @@ def test_bool_is_not_accepted_as_number():
 
 
 def test_round_number_must_match_directory():
+    """round 字段与目录名须一致——防止产物被错位复制到别的轮目录。"""
     payload = make_round(2)
     errors, _ = schema.validate_round(payload, path="round-1/round-1.json", round_no=1)
     assert any("不一致" in err.message for err in errors)
 
 
 def test_status_vocabulary_enforced():
+    """status 只能是 active / aborted。"""
     payload = make_round(1, status="done")
     errors, _ = schema.validate_round(payload, path="round-1/round-1.json", round_no=1)
     assert any(err.field == "status" for err in errors)
 
 
 def test_action_vocabulary_allows_null_and_three_values():
+    """action 合法取值：null（待判定）+ keep / rollback / needs_review 三值。"""
     for action in (None, "keep", "rollback", "needs_review"):
         payload = make_round(1, action=action)
         errors, _ = schema.validate_round(
@@ -74,6 +67,7 @@ def test_action_vocabulary_allows_null_and_three_values():
 
 
 def test_comparable_must_be_bool_when_present():
+    """comparable 可选，但给出时必须是布尔——它是"不计收益"的判据。"""
     payload = make_round(1)
     payload["e2e"]["comparable"] = "yes"
     errors, _ = schema.validate_round(payload, path="round-1/round-1.json", round_no=1)
@@ -81,6 +75,7 @@ def test_comparable_must_be_bool_when_present():
 
 
 def test_normalize_candidates_remaining():
+    """候选数归一化：整数直接用；数组折算长度（兼容现网写法）；字符串与 bool 拒收。"""
     assert schema.normalize_candidates_remaining(3) == (3, None)
     value, warning = schema.normalize_candidates_remaining(["a", "b"])
     assert value == 2 and warning is not None
@@ -89,6 +84,7 @@ def test_normalize_candidates_remaining():
 
 
 def test_baseline_requires_throughput_and_bench_lock():
+    """baseline 必须有吞吐基准与口径锁定，否则无从比较。"""
     errors = schema.validate_baseline({}, path="baseline/baseline.json")
     fields = {err.field for err in errors}
     assert {"throughput_median", "bench_lock"} <= fields
@@ -127,6 +123,7 @@ def test_decaying_mode_lowers_threshold_in_late_rounds(make_run):
 
 
 def test_decaying_threshold_values():
+    """衰减阈值数值：0.1 + 0.9/N。"""
     assert decision.decaying_keep_threshold_pct(1) == pytest.approx(1.0)
     assert decision.decaying_keep_threshold_pct(2) == pytest.approx(0.55)
     assert decision.decaying_keep_threshold_pct(3) == pytest.approx(0.4)
@@ -173,6 +170,7 @@ def test_cli_overrides_user_goal(make_run):
 
 
 def test_invalid_switch_value_falls_back_to_default(make_run):
+    """开关填了非法值时回落默认，不因配置笔误使判定崩溃。"""
     root = make_run({1: make_round(1, gain_last=3.0, action=None)})
     verdict = decision.evaluate_from_root(root, {"keep_threshold_mode": "bogus"})
     assert verdict.action == "continue"  # 回落 fixed，不崩溃
@@ -196,12 +194,14 @@ def test_evaluate_performs_no_io(make_run, monkeypatch):
 
 
 def test_evaluate_is_idempotent(make_run):
+    """同一输入两次判定结果完全相同。"""
     root = make_run({1: make_round(1, gain_last=3.0, action=None)})
     inputs = decision.collect(root, {})
     assert decision.evaluate(inputs).as_dict() == decision.evaluate(inputs).as_dict()
 
 
 def test_eval_inputs_are_frozen(make_run):
+    """判定输入不可改——冻结后才能作为"可重放"的证据。"""
     root = make_run({1: make_round(1, gain_last=3.0, action=None)})
     inputs = decision.collect(root, {})
     with pytest.raises(AttributeError):
@@ -212,6 +212,7 @@ def test_eval_inputs_are_frozen(make_run):
 
 
 def test_cli_accepts_all_legacy_flags(make_run):
+    """五个历史参数全部可用，且确实生效（断言落到 derived_state）。"""
     root = make_run({1: make_round(1, gain_last=3.0, action=None)})
     rc, payload = run_shell(
         root,
@@ -275,6 +276,7 @@ def test_cli_stdout_matches_output_file(make_run, tmp_path):
 
 
 def test_cli_exit_code_zero_for_non_blocked(make_run):
+    """非 blocked 返回 0（blocked 返回 2 的用例在 test_bugfixes.py）。"""
     root = make_run({1: make_round(1, gain_last=3.0, action=None)})
     rc, _ = run_shell(root)
     assert rc == 0
