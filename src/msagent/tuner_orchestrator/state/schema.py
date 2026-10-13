@@ -18,11 +18,15 @@ from __future__ import annotations
 from typing import Any
 
 __all__ = [
+    "CANDIDATE_DSL_VALUES",
+    "CANDIDATE_SOURCE_VALUES",
+    "CANDIDATE_STATUS_VALUES",
     "ROUND_ACTION_VALUES",
     "ROUND_STATUS_VALUES",
     "FieldError",
     "normalize_candidates_remaining",
     "validate_baseline",
+    "validate_hotspots",
     "validate_round",
 ]
 
@@ -31,6 +35,11 @@ _NUMBER = (int, float)
 
 ROUND_STATUS_VALUES = ("active", "aborted")
 ROUND_ACTION_VALUES = ("keep", "rollback", "needs_review")
+
+# hotspots.json 的候选词表（与 tuner-workflow-controller/SKILL.md 同步）
+CANDIDATE_SOURCE_VALUES = ("vllm-ascend", "vllm", "cann")
+CANDIDATE_DSL_VALUES = ("ascendc", "triton", "torch")
+CANDIDATE_STATUS_VALUES = ("selected", "pending", "exhausted", "blocked")
 
 
 class FieldError:
@@ -264,5 +273,128 @@ def validate_round(
                     f"类型应为布尔，实际为 {type(e2e['comparable']).__name__}",
                 )
             )
+
+    return errors, warnings
+
+
+def validate_hotspots(data: Any, *, path: str) -> tuple[list[FieldError], list[str]]:
+    """校验 ``round-N/hotspots.json``（归因阶段的候选池载体）。
+
+    返回 ``(错误列表, 告警列表)``。校验重点与 round-N.json 一致——**形式完好、
+    来源可溯**：字段齐备、词表合法、shape 清单非空；"选得对不对"不在校验范围
+    （由流程闭环纠正：下一轮重新归因时热点分布会暴露误选）。
+    """
+    errors: list[FieldError] = []
+    warnings: list[str] = []
+
+    if not isinstance(data, dict):
+        return (
+            [
+                FieldError(
+                    path, "<root>", f"应为 JSON 对象，实际为 {type(data).__name__}"
+                )
+            ],
+            warnings,
+        )
+
+    if "round" not in data:
+        errors.append(FieldError(path, "round", "缺失（必填）"))
+    elif not isinstance(data["round"], int) or isinstance(data["round"], bool):
+        errors.append(
+            FieldError(
+                path, "round", f"类型应为整数，实际为 {type(data['round']).__name__}"
+            )
+        )
+
+    candidates = data.get("candidates")
+    if "candidates" not in data:
+        errors.append(FieldError(path, "candidates", "缺失（必填，候选池唯一载体）"))
+        return errors, warnings
+    if not isinstance(candidates, list):
+        errors.append(
+            FieldError(
+                path, "candidates", f"类型应为数组，实际为 {type(candidates).__name__}"
+            )
+        )
+        return errors, warnings
+
+    selected_count = 0
+    for index, candidate in enumerate(candidates):
+        prefix = f"candidates[{index}]."
+        if not isinstance(candidate, dict):
+            errors.append(FieldError(path, f"candidates[{index}]", "应为 JSON 对象"))
+            continue
+
+        if not candidate.get("op"):
+            errors.append(FieldError(path, f"{prefix}op", "缺失（必填，算子名）"))
+
+        source = candidate.get("source")
+        if source is None:
+            errors.append(FieldError(path, f"{prefix}source", "缺失（必填）"))
+        elif source not in CANDIDATE_SOURCE_VALUES:
+            errors.append(
+                FieldError(
+                    path,
+                    f"{prefix}source",
+                    f"值 {source!r} 不在词表 {list(CANDIDATE_SOURCE_VALUES)} 内",
+                )
+            )
+
+        dsl = candidate.get("dsl")
+        if dsl is not None and dsl not in CANDIDATE_DSL_VALUES:
+            errors.append(
+                FieldError(
+                    path,
+                    f"{prefix}dsl",
+                    f"值 {dsl!r} 不在词表 {list(CANDIDATE_DSL_VALUES)} 内",
+                )
+            )
+
+        status = candidate.get("status")
+        if status is None:
+            errors.append(FieldError(path, f"{prefix}status", "缺失（必填）"))
+        elif status not in CANDIDATE_STATUS_VALUES:
+            errors.append(
+                FieldError(
+                    path,
+                    f"{prefix}status",
+                    f"值 {status!r} 不在词表 {list(CANDIDATE_STATUS_VALUES)} 内",
+                )
+            )
+        elif status == "selected":
+            selected_count += 1
+
+        _check_number(candidate, "score_pct", path=path, prefix=prefix, errors=errors)
+
+        # shape 清单：selected 候选必须非空——它是算子调优全链路的目标用例，
+        # 禁止 smoke shape 替代（AT-6）
+        shapes = candidate.get("shapes_topn")
+        if status == "selected":
+            if not shapes:
+                errors.append(
+                    FieldError(
+                        path,
+                        f"{prefix}shapes_topn",
+                        "selected 候选的 shape 清单不得为空（算子调优的目标用例）",
+                    )
+                )
+            elif not isinstance(shapes, list):
+                errors.append(
+                    FieldError(
+                        path,
+                        f"{prefix}shapes_topn",
+                        f"类型应为数组，实际为 {type(shapes).__name__}",
+                    )
+                )
+
+    # 一轮只做一个算子：selected 多于一个说明归因违反了"一次一个"纪律
+    if selected_count > 1:
+        errors.append(
+            FieldError(
+                path,
+                "candidates[].status",
+                f"有 {selected_count} 个候选为 selected，一轮只允许一个",
+            )
+        )
 
     return errors, warnings

@@ -1,0 +1,269 @@
+"""阶段机的数据结构与迁移表。
+
+设计要点：
+
+* **阶段是字符串常量**，不用 Enum——阶段名要进事件流与 JSON 落盘，字符串更直接。
+* **迁移表是唯一权威**：``advance()`` 只接受表内的目标，表外一律拒绝。非法迁移
+  因此在结构上不可能发生（防的是代码 bug，不是防 agent——agent 没有调用
+  ``advance`` 的通道）。
+* ``BLOCKED`` 是**停车态**而非流程态：进入时记录来源阶段与缺失项，解除后回到
+  被阻塞阶段的待决任务，不从头开始。
+* 阶段 exit reason 与 run 级 stop reason 是**两套词汇**：前者只进 phase_history，
+  只有 DECIDE / ATTRIBUTION 的停止类 exit reason 才镜像为 stop_reason——防止
+  "算子阶段提前退出"被误写成"整个任务失败"。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+__all__ = [
+    "BLOCKED_REASONS",
+    "PHASES",
+    "PHASE_LETTERS",
+    "STOP_REASONS",
+    "TRANSITIONS",
+    "Decision",
+    "ExitReason",
+    "PhaseState",
+    "is_legal_transition",
+    "is_stop_reason",
+]
+
+# ---------------------------------------------------------------- 阶段常量
+
+INIT = "INIT"
+PREFLIGHT = "PREFLIGHT"
+BASELINE = "BASELINE"
+PROFILE = "PROFILE"
+ATTRIBUTION = "ATTRIBUTION"
+OPERATOR_TUNING = "OPERATOR_TUNING"
+REDEPLOY = "REDEPLOY"
+E2E_VALIDATE = "E2E_VALIDATE"
+DECIDE = "DECIDE"
+ROLLBACK = "ROLLBACK"
+CLOSE = "CLOSE"
+BLOCKED = "BLOCKED"
+
+PHASES: tuple[str, ...] = (
+    INIT,
+    PREFLIGHT,
+    BASELINE,
+    PROFILE,
+    ATTRIBUTION,
+    OPERATOR_TUNING,
+    REDEPLOY,
+    E2E_VALIDATE,
+    DECIDE,
+    ROLLBACK,
+    CLOSE,
+    BLOCKED,
+)
+
+# 与现网 Tuner.md 字母阶段的对应（事件与报告中并列展示，便于对照旧流程）
+PHASE_LETTERS: dict[str, str] = {
+    INIT: "A",
+    PREFLIGHT: "B",
+    BASELINE: "C+D",
+    PROFILE: "E",
+    ATTRIBUTION: "F/F0+G",
+    OPERATOR_TUNING: "H/I-L/L0",
+    REDEPLOY: "O",
+    E2E_VALIDATE: "Q/Q0",
+    DECIDE: "R",
+    ROLLBACK: "O 回滚",
+    CLOSE: "Z/Y",
+    BLOCKED: "-",
+}
+
+# ---------------------------------------------------------------- 迁移表
+
+TRANSITIONS: dict[str, frozenset[str]] = {
+    INIT: frozenset({PREFLIGHT, BLOCKED}),
+    # 旁路：用户已有 ascend_pt 交付件时直接进归因（无基线与同口径复验能力）
+    PREFLIGHT: frozenset({BASELINE, ATTRIBUTION, BLOCKED}),
+    # 自环：卡被抢占时换卡重拉
+    BASELINE: frozenset({PROFILE, BASELINE, BLOCKED}),
+    # 自环：交付件缺失时同口径重采
+    PROFILE: frozenset({ATTRIBUTION, PROFILE, BLOCKED}),
+    # 自环：候选 blocked 转次候选；CLOSE：非算子瓶颈；DECIDE：候选池耗尽
+    ATTRIBUTION: frozenset({OPERATOR_TUNING, ATTRIBUTION, DECIDE, CLOSE, BLOCKED}),
+    # 回 ATTRIBUTION：未达回灌门槛换候选（不经 E2E）
+    OPERATOR_TUNING: frozenset({REDEPLOY, ATTRIBUTION, BLOCKED}),
+    REDEPLOY: frozenset({E2E_VALIDATE, ROLLBACK, BLOCKED}),
+    E2E_VALIDATE: frozenset({DECIDE, BLOCKED}),
+    # 回 PROFILE：verdict=continue 开下一轮（热点分布已变，重新采集）
+    DECIDE: frozenset({PROFILE, ROLLBACK, CLOSE, BLOCKED}),
+    ROLLBACK: frozenset({DECIDE, BLOCKED}),
+    CLOSE: frozenset(),  # 终态
+    # 解除后回到被阻塞阶段——目标由 blocked_from 决定，故允许回到任意流程阶段
+    BLOCKED: frozenset(set(PHASES) - {BLOCKED}),
+}
+
+
+def is_legal_transition(source: str, target: str) -> bool:
+    return target in TRANSITIONS.get(source, frozenset())
+
+
+# ---------------------------------------------------------------- reason 词汇
+
+
+class ExitReason:
+    """阶段 exit reason（只进 phase_history；停止类才镜像为 stop_reason）。"""
+
+    # INIT / PREFLIGHT
+    INTENT_READY = "intent_ready"
+    ENV_READY = "env_ready"
+    EXTERNAL_DELIVERABLE_OK = "external_deliverable_ok"
+    # BASELINE / PROFILE
+    BASELINE_READY = "baseline_ready"
+    PREEMPTED_RETRY = "preempted_retry"
+    PROFILE_READY = "profile_ready"
+    RECOLLECT = "recollect"
+    # ATTRIBUTION
+    CANDIDATE_SELECTED = "candidate_selected"
+    NEXT_CANDIDATE = "next_candidate"
+    NON_OPERATOR = "non_operator"
+    CANDIDATES_EXHAUSTED = "candidates_exhausted"
+    # OPERATOR_TUNING
+    ACCEPT = "accept"
+    REJECT_BELOW_THRESHOLD = "reject_below_threshold"
+    REJECT_ENV_OR_BUILD = "reject_env_or_build"
+    # REDEPLOY / E2E / DECIDE / ROLLBACK
+    EFFECTIVE_VERIFIED = "effective_verified"
+    VERIFY_FAILED = "verify_failed"
+    MEASURED = "measured"
+    KEEP_CONTINUE = "keep_continue"
+    ROLLBACK_CONTINUE = "rollback_continue"
+    ROLLED_BACK = "rolled_back"
+    ROLLBACK_FAILED = "rollback_failed"
+    # 终止类（镜像为 stop_reason）
+    STOP_GOAL_REACHED = "stop_goal_reached"
+    STOP_NO_GAIN = "stop_no_gain"
+    STOP_EXHAUSTED = "stop_exhausted"
+    STOP_MAX_ROUNDS = "stop_max_rounds"
+    STOP_BUDGET = "stop_budget"
+    CLOSE_NON_OPERATOR = "close_non_operator"
+    STOP_OPERATOR_ABORT = "stop_operator_abort"
+    CLOSE_WITH_ERROR = "close_with_error"
+
+
+STOP_REASONS: frozenset[str] = frozenset(
+    {
+        ExitReason.STOP_GOAL_REACHED,
+        ExitReason.STOP_NO_GAIN,
+        ExitReason.STOP_EXHAUSTED,
+        ExitReason.STOP_MAX_ROUNDS,
+        ExitReason.STOP_BUDGET,
+        ExitReason.CLOSE_NON_OPERATOR,
+        ExitReason.STOP_OPERATOR_ABORT,
+        ExitReason.CLOSE_WITH_ERROR,
+    }
+)
+
+# 成功 / 正常终止 / 中止 / 失败——供报表与 outcome 判定
+SUCCESS_STOP_REASONS: frozenset[str] = frozenset({ExitReason.STOP_GOAL_REACHED})
+NORMAL_STOP_REASONS: frozenset[str] = frozenset(
+    {
+        ExitReason.STOP_NO_GAIN,
+        ExitReason.STOP_EXHAUSTED,
+        ExitReason.STOP_MAX_ROUNDS,
+        ExitReason.STOP_BUDGET,
+        ExitReason.CLOSE_NON_OPERATOR,
+    }
+)
+
+
+def is_stop_reason(reason: str) -> bool:
+    """该 exit reason 是否应镜像为 run 级 stop_reason。"""
+    return reason in STOP_REASONS
+
+
+BLOCKED_REASONS: frozenset[str] = frozenset(
+    {
+        "BLOCKED_MISSING_INPUT",
+        "BLOCKED_ENV",
+        "BLOCKED_SERVICE_PREEMPTED",
+        "BLOCKED_PROFILE",
+        "BLOCKED_PROFILE_PLAN",
+        "BLOCKED_CANDIDATE_SOURCE",
+        "BLOCKED_APPROVAL",
+        "BLOCKED_MEASUREMENT_MISMATCH",
+        "BLOCKED_ROUND_ARTIFACT",
+        "BLOCKED_ROLLBACK_FAILED",
+        "BLOCKED_RECONCILE",
+    }
+)
+
+# ---------------------------------------------------------------- 判定结果
+
+
+@dataclass(frozen=True)
+class Decision:
+    """阶段出口判定结果。
+
+    ``predicate_inputs`` 是冻结的判定输入，随 evidence 一并落盘——任何一次迁移
+    都能脱离运行时离线复算（``tuner replay``）。
+    """
+
+    target: str
+    reason: str
+    gate_results: dict[str, bool] = field(default_factory=dict)
+    predicate_inputs: dict[str, Any] = field(default_factory=dict)
+    blocked_reason: str | None = None
+    detail: str = ""
+
+    def as_event_payload(self, source: str) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "from": source,
+            "to": self.target,
+            "reason": self.reason,
+            "gate_results": self.gate_results,
+            "predicate_inputs": self.predicate_inputs,
+        }
+        if self.blocked_reason:
+            payload["blocked_reason"] = self.blocked_reason
+        if self.detail:
+            payload["detail"] = self.detail
+        return payload
+
+
+@dataclass
+class PhaseState:
+    """run 的阶段游标与历史（持久化在 state/phase.json 与 SQLite）。"""
+
+    phase: str = INIT
+    round_no: int = 1
+    entered_at: str = ""
+    history: list[dict[str, Any]] = field(default_factory=list)
+    # BLOCKED 时记录来源阶段与缺失项，解除后据此回到待决任务
+    blocked_from: str | None = None
+    blocked_reason: str | None = None
+    blocked_detail: dict[str, Any] = field(default_factory=dict)
+    stop_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "phase": self.phase,
+            "round_no": self.round_no,
+            "entered_at": self.entered_at,
+            "history": self.history,
+            "blocked_from": self.blocked_from,
+            "blocked_reason": self.blocked_reason,
+            "blocked_detail": self.blocked_detail,
+            "stop_reason": self.stop_reason,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PhaseState:
+        return cls(
+            phase=data.get("phase", INIT),
+            round_no=int(data.get("round_no", 1)),
+            entered_at=data.get("entered_at", ""),
+            history=list(data.get("history", [])),
+            blocked_from=data.get("blocked_from"),
+            blocked_reason=data.get("blocked_reason"),
+            blocked_detail=dict(data.get("blocked_detail", {})),
+            stop_reason=data.get("stop_reason"),
+        )

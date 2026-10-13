@@ -1,0 +1,554 @@
+"""阶段出口谓词：冻结输入 + 纯函数判定（可重放契约的实现）。
+
+三条约束：
+
+1. :func:`freeze_predicate_inputs` 是**唯一的 IO 点**——把状态收集成纯数据
+   （产物存在性、schema 校验结果、数字指标、口径指纹、候选计数、预算余量）。
+2. :func:`decide_next_phase` 是**纯函数**——无 IO、不读 state、同输入必同输出。
+3. 判定输入随 evidence 落盘，故任何一次迁移都能离线复算（``tuner replay``）：
+   拿历史事件里的 ``predicate_inputs`` 重跑本函数，比对 ``target`` 与 ``reason``。
+
+门禁编号（IN/PF/BL/PR/AT/OT/RD/EV/DE/CL）与设计文档一致，并随 ``gate_results``
+落盘——事后能看出是哪一条没过。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from msagent.tuner_orchestrator.phases.model import (
+    ATTRIBUTION,
+    BASELINE,
+    BLOCKED,
+    CLOSE,
+    DECIDE,
+    E2E_VALIDATE,
+    INIT,
+    OPERATOR_TUNING,
+    PREFLIGHT,
+    PROFILE,
+    REDEPLOY,
+    ROLLBACK,
+    Decision,
+    ExitReason,
+)
+from msagent.tuner_orchestrator.state import schema
+
+__all__ = ["decide_next_phase", "freeze_predicate_inputs"]
+
+# 采集窗口硬校验（现网口径）
+PROFILE_WINDOW_MIN_S = 30
+PROFILE_WINDOW_MAX_S = 120
+PROFILE_WINDOW_HARD_CAP_S = 300
+MIN_PERF_ROUNDS = 3
+MIN_PROFILE_LOADS = 2
+MAX_RETRY = 2
+
+# profiling 的三个关键交付件
+PROFILE_DELIVERABLES = ("trace_view.json", "op_statistic.csv", "kernel_details.csv")
+
+
+# ---------------------------------------------------------------- 冻结输入（IO）
+
+
+def _json_or_none(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _nonempty(path: Path) -> bool:
+    return path.is_file() and path.stat().st_size > 0
+
+
+def freeze_predicate_inputs(
+    run_dir: Path,
+    phase: str,
+    round_no: int,
+    *,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """把当前状态冻结成纯数据——判定的唯一入参。
+
+    ``extra`` 供 handler 注入运行期事实（重试次数、审批状态、预算余量等），
+    这些无法从产物推导。
+    """
+    baseline_dir = run_dir / "baseline"
+    round_dir = run_dir / f"round-{round_no}"
+
+    inputs: dict[str, Any] = {
+        "phase": phase,
+        "round_no": round_no,
+        "run_dir_exists": run_dir.is_dir(),
+    }
+
+    # --- INIT / PREFLIGHT ---
+    intent = _json_or_none(run_dir / "state" / "intent.json")
+    inputs["intent_present"] = intent is not None
+    if intent:
+        inputs["intent_mode"] = intent.get("mode")
+        inputs["intent_has_goal"] = bool(intent.get("goal"))
+        inputs["intent_has_budget"] = intent.get("budget_minutes") is not None
+        inputs["user_goal_resolved"] = bool(intent.get("user_goal"))
+
+    resolved = _json_or_none(baseline_dir / "resolved.json")
+    inputs["resolved_present"] = resolved is not None
+    if resolved:
+        inputs["resolved_has_serve_command"] = bool(resolved.get("serve_command"))
+        inputs["resolved_npu_devices"] = resolved.get("env", {}).get(
+            "ASCEND_RT_VISIBLE_DEVICES"
+        ) or resolved.get("npu_devices")
+        inputs["resolved_port"] = resolved.get("port")
+
+    # --- BASELINE ---
+    baseline = _json_or_none(baseline_dir / "baseline.json")
+    inputs["baseline_present"] = baseline is not None
+    if baseline is not None:
+        errors = schema.validate_baseline(baseline, path="baseline/baseline.json")
+        inputs["baseline_schema_ok"] = not errors
+        inputs["baseline_schema_errors"] = [str(e) for e in errors]
+        inputs["baseline_has_bench_lock"] = isinstance(baseline.get("bench_lock"), dict)
+        inputs["baseline_golden_consistency"] = baseline.get(
+            "golden_baseline_consistency"
+        )
+    inputs["serve_pid_present"] = _nonempty(baseline_dir / "serve.pid")
+    perf_dir = baseline_dir / "e2e" / "perf"
+    inputs["baseline_perf_rounds"] = (
+        len(list(perf_dir.glob("*.json"))) if perf_dir.is_dir() else 0
+    )
+    acc_dir = baseline_dir / "e2e" / "accuracy"
+    inputs["baseline_golden_present"] = acc_dir.is_dir() and any(acc_dir.glob("*.json"))
+
+    # --- PROFILE ---
+    profiling_dir = round_dir / "profiling"
+    loads: dict[str, bool] = {}
+    if profiling_dir.is_dir():
+        for load_dir in sorted(p for p in profiling_dir.iterdir() if p.is_dir()):
+            # 交付件可能位于 <load>/<ascend_pt>/ASCEND_PROFILER_OUTPUT/
+            outputs = list(load_dir.rglob("ASCEND_PROFILER_OUTPUT"))
+            ok = bool(outputs) and all(
+                _nonempty(outputs[0] / name) for name in PROFILE_DELIVERABLES
+            )
+            loads[load_dir.name] = ok
+    inputs["profile_loads"] = loads
+    inputs["profile_loads_ok"] = sum(1 for ok in loads.values() if ok)
+    manifest = _json_or_none(round_dir / "profile_manifest.json")
+    inputs["profile_manifest_present"] = manifest is not None
+    if manifest:
+        inputs["profile_window_seconds"] = manifest.get("window_seconds")
+        inputs["profile_code_state_matches"] = manifest.get("code_state_matches")
+
+    # --- ATTRIBUTION ---
+    hotspots = _json_or_none(round_dir / "hotspots.json")
+    inputs["hotspots_present"] = hotspots is not None
+    if hotspots is not None:
+        errors, _ = schema.validate_hotspots(
+            hotspots, path=f"round-{round_no}/hotspots.json"
+        )
+        inputs["hotspots_schema_ok"] = not errors
+        inputs["hotspots_schema_errors"] = [str(e) for e in errors]
+        candidates = hotspots.get("candidates") or []
+        inputs["candidates_total"] = len(candidates)
+        inputs["candidates_selected"] = [
+            c.get("op") for c in candidates if c.get("status") == "selected"
+        ]
+        inputs["candidates_pending"] = sum(
+            1 for c in candidates if c.get("status") == "pending"
+        )
+        inputs["candidates_blocked_or_exhausted"] = sum(
+            1 for c in candidates if c.get("status") in ("blocked", "exhausted")
+        )
+        selected = next((c for c in candidates if c.get("status") == "selected"), None)
+        if selected:
+            inputs["selected_has_source_path"] = bool(selected.get("source_path"))
+            inputs["selected_shapes_count"] = len(selected.get("shapes_topn") or [])
+            inputs["selected_source"] = selected.get("source")
+        inputs["non_operator_bottleneck"] = bool(hotspots.get("non_operator"))
+
+    # --- OPERATOR_TUNING / REDEPLOY ---
+    comparison = round_dir / "tuning"
+    inputs["tuning_dir_present"] = comparison.is_dir()
+    inputs["redeploy_log_present"] = _nonempty(round_dir / "redeploy.log")
+    effective = _json_or_none(run_dir / "state" / "effective_state.json")
+    inputs["effective_state_present"] = effective is not None
+    if effective:
+        inputs["effective_round"] = effective.get("round_no")
+
+    # --- E2E_VALIDATE / DECIDE ---
+    round_json = _json_or_none(round_dir / f"round-{round_no}.json")
+    inputs["round_json_present"] = round_json is not None
+    if round_json is not None:
+        errors, _ = schema.validate_round(
+            round_json,
+            path=f"round-{round_no}/round-{round_no}.json",
+            round_no=round_no,
+        )
+        inputs["round_schema_ok"] = not errors
+        inputs["round_schema_errors"] = [str(e) for e in errors]
+        e2e = round_json.get("e2e") or {}
+        inputs["round_comparable"] = e2e.get("comparable", True)
+        inputs["round_action"] = round_json.get("action")
+    round_perf = round_dir / "e2e" / "perf"
+    inputs["round_perf_rounds"] = (
+        len(list(round_perf.glob("*.json"))) if round_perf.is_dir() else 0
+    )
+    inputs["projection_report_present"] = _nonempty(round_dir / "projection_report.md")
+
+    if extra:
+        inputs.update(extra)
+    return inputs
+
+
+# ---------------------------------------------------------------- 判定（纯函数）
+
+
+def _decision(
+    target: str,
+    reason: str,
+    gates: dict[str, bool],
+    inputs: dict[str, Any],
+    *,
+    blocked_reason: str | None = None,
+    detail: str = "",
+) -> Decision:
+    return Decision(
+        target=target,
+        reason=reason,
+        gate_results=gates,
+        predicate_inputs=inputs,
+        blocked_reason=blocked_reason,
+        detail=detail,
+    )
+
+
+def _blocked(
+    reason_code: str, inputs: dict[str, Any], gates: dict[str, bool], detail: str
+) -> Decision:
+    return _decision(
+        BLOCKED,
+        reason_code.lower(),
+        gates,
+        inputs,
+        blocked_reason=reason_code,
+        detail=detail,
+    )
+
+
+def _init(inputs: dict[str, Any]) -> Decision | None:
+    """INIT → PREFLIGHT：IN-1~IN-4。"""
+    gates = {
+        "IN-1": bool(inputs.get("intent_present"))
+        and inputs.get("intent_mode") is not None,
+        "IN-2": bool(inputs.get("resolved_present") or inputs.get("intent_has_goal")),
+        "IN-3": bool(inputs.get("user_goal_resolved")),
+        "IN-4": bool(inputs.get("run_dir_exists")),
+    }
+    if all(gates.values()):
+        return _decision(PREFLIGHT, ExitReason.INTENT_READY, gates, inputs)
+    if inputs.get("input_request_exhausted"):
+        return _blocked(
+            "BLOCKED_MISSING_INPUT", inputs, gates, "必填输入缺失且无法从用户获取"
+        )
+    return None  # 继续在本阶段补输入
+
+
+def _preflight(inputs: dict[str, Any]) -> Decision | None:
+    """PREFLIGHT → BASELINE / ATTRIBUTION（旁路）：PF-1~PF-5 或 PF-V1。"""
+    # 旁路：用户提供现成 ascend_pt 交付件
+    if inputs.get("external_deliverable_validated"):
+        return _decision(
+            ATTRIBUTION,
+            ExitReason.EXTERNAL_DELIVERABLE_OK,
+            {"PF-V1": True},
+            inputs,
+            detail="外部 profiling 交付件校验通过；本 run 无基线与同口径复验能力",
+        )
+    gates = {
+        "PF-1": bool(inputs.get("resolved_present"))
+        and bool(inputs.get("resolved_has_serve_command")),
+        "PF-2": bool(inputs.get("model_path_exists")),
+        "PF-3": bool(inputs.get("tools_available")),
+        "PF-4": bool(inputs.get("resolved_npu_devices")),
+        "PF-5": bool(inputs.get("port_available")),
+    }
+    if all(gates.values()):
+        return _decision(BASELINE, ExitReason.ENV_READY, gates, inputs)
+    failed = [k for k, v in gates.items() if not v]
+    return _blocked(
+        "BLOCKED_ENV", inputs, gates, f"环境预检未通过：{', '.join(failed)}"
+    )
+
+
+def _baseline(inputs: dict[str, Any]) -> Decision | None:
+    """BASELINE → PROFILE：BL-1~BL-5；卡被抢占时自环重试。"""
+    gates = {
+        "BL-1": bool(inputs.get("service_healthy"))
+        and bool(inputs.get("serve_pid_present")),
+        "BL-2": bool(inputs.get("baseline_golden_present")),
+        "BL-3": int(inputs.get("baseline_perf_rounds") or 0) >= MIN_PERF_ROUNDS,
+        "BL-4": bool(inputs.get("baseline_schema_ok"))
+        and bool(inputs.get("baseline_has_bench_lock"))
+        and inputs.get("baseline_golden_consistency") is not None,
+        "BL-5": bool(inputs.get("service_lease_registered")),
+    }
+    if all(gates.values()):
+        return _decision(PROFILE, ExitReason.BASELINE_READY, gates, inputs)
+
+    # 卡被抢占：本阶段内换卡重试（≤2 次）
+    if inputs.get("service_preempted"):
+        if int(inputs.get("baseline_retry_count") or 0) < MAX_RETRY:
+            return _decision(BASELINE, ExitReason.PREEMPTED_RETRY, gates, inputs)
+        return _blocked(
+            "BLOCKED_SERVICE_PREEMPTED", inputs, gates, "换卡重试次数已达上限"
+        )
+    if not gates["BL-1"]:
+        return None  # 服务仍在启动中（轮询 /v1/models）
+    failed = [k for k, v in gates.items() if not v]
+    return _blocked(
+        "BLOCKED_BASELINE_ARTIFACT" if "BL-4" in failed else "BLOCKED_SERVICE",
+        inputs,
+        gates,
+        f"基线未就绪：{', '.join(failed)}",
+    )
+
+
+def _profile(inputs: dict[str, Any]) -> Decision | None:
+    """PROFILE → ATTRIBUTION：PR-1~PR-5；交付件缺失时自环重采。"""
+    window = inputs.get("profile_window_seconds")
+    window_ok = (
+        window is not None
+        and PROFILE_WINDOW_MIN_S <= float(window) <= PROFILE_WINDOW_MAX_S
+    )
+    gates = {
+        # PR-1 窗口与请求数硬校验（>300s 一律拒绝）
+        "PR-1": window_ok and bool(inputs.get("profile_num_prompts_ok", True)),
+        "PR-2": int(inputs.get("profile_loads_ok") or 0) >= MIN_PROFILE_LOADS,
+        "PR-3": bool(inputs.get("profile_loads"))
+        and all(inputs["profile_loads"].values()),
+        "PR-4": bool(inputs.get("profile_manifest_present")),
+        "PR-5": bool(inputs.get("profile_code_state_matches")),
+    }
+    if window is not None and float(window) > PROFILE_WINDOW_HARD_CAP_S:
+        return _blocked(
+            "BLOCKED_PROFILE_PLAN",
+            inputs,
+            gates,
+            f"采集窗口 {window}s 超过硬上限 {PROFILE_WINDOW_HARD_CAP_S}s",
+        )
+    if all(gates.values()):
+        return _decision(ATTRIBUTION, ExitReason.PROFILE_READY, gates, inputs)
+    if not gates["PR-2"] or not gates["PR-3"]:
+        if int(inputs.get("profile_retry_count") or 0) < MAX_RETRY:
+            return _decision(PROFILE, ExitReason.RECOLLECT, gates, inputs)
+        return _blocked("BLOCKED_PROFILE", inputs, gates, "同口径重采次数已达上限")
+    failed = [k for k, v in gates.items() if not v]
+    return _blocked(
+        "BLOCKED_PROFILE", inputs, gates, f"采集未就绪：{', '.join(failed)}"
+    )
+
+
+def _attribution(inputs: dict[str, Any]) -> Decision | None:
+    """ATTRIBUTION → OPERATOR_TUNING / CLOSE / DECIDE：AT-1~AT-6。"""
+    gates = {
+        "AT-1": bool(inputs.get("hotspots_present"))
+        and bool(inputs.get("hotspots_schema_ok")),
+        "AT-2": inputs.get("non_operator_bottleneck") is not None,
+        "AT-3": bool(inputs.get("candidates_selected")),
+        "AT-4": bool(inputs.get("readmission_ok", True)),
+        "AT-5": bool(inputs.get("selected_has_source_path")),
+        "AT-6": int(inputs.get("selected_shapes_count") or 0) > 0,
+    }
+    if not gates["AT-1"]:
+        return None  # 归因仍在进行
+
+    # 非算子瓶颈 → 输出优化路径建议后结束（原 N 路径）
+    if inputs.get("non_operator_bottleneck"):
+        return _decision(
+            CLOSE,
+            ExitReason.CLOSE_NON_OPERATOR,
+            gates,
+            inputs,
+            detail="瓶颈非算子类：输出通信/调度/Host/内存优化路径建议，不做源码修改",
+        )
+    # 候选池耗尽 → 交 DECIDE 走 stop_exhausted
+    if int(inputs.get("candidates_pending") or 0) == 0 and not inputs.get(
+        "candidates_selected"
+    ):
+        return _decision(DECIDE, ExitReason.CANDIDATES_EXHAUSTED, gates, inputs)
+    if all(gates.values()):
+        return _decision(OPERATOR_TUNING, ExitReason.CANDIDATE_SELECTED, gates, inputs)
+    # 候选不可用 → 转次候选（本阶段自环）
+    if gates["AT-3"] and not (gates["AT-5"] and gates["AT-6"]):
+        return _decision(ATTRIBUTION, ExitReason.NEXT_CANDIDATE, gates, inputs)
+    return None
+
+
+def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
+    """OPERATOR_TUNING → REDEPLOY / ATTRIBUTION：OT-6~OT-8。"""
+    gates = {
+        "OT-6": bool(inputs.get("comparison_present"))
+        and bool(inputs.get("op_precision_pass")),
+        "OT-7": bool(inputs.get("op_gain_above_threshold")),
+        "OT-8": inputs.get("critic_verdict") in ("approve", "advise"),
+    }
+    if inputs.get("op_build_failed"):
+        return _decision(
+            ATTRIBUTION,
+            ExitReason.REJECT_ENV_OR_BUILD,
+            gates,
+            inputs,
+            detail="编译或工程正确性全集失败，转次候选",
+        )
+    if not inputs.get("op_converged"):
+        return None  # 子状态机仍在迭代
+    if all(gates.values()):
+        return _decision(REDEPLOY, ExitReason.ACCEPT, gates, inputs)
+    if not gates["OT-7"]:
+        return _decision(
+            ATTRIBUTION,
+            ExitReason.REJECT_BELOW_THRESHOLD,
+            gates,
+            inputs,
+            detail="算子净收益未超回灌门槛，记 aborted(candidate) 转次候选",
+        )
+    if not gates["OT-8"]:
+        return _decision(
+            ATTRIBUTION,
+            ExitReason.REJECT_BELOW_THRESHOLD,
+            gates,
+            inputs,
+            detail=f"critic verdict={inputs.get('critic_verdict')}，不予合入",
+        )
+    return None
+
+
+def _redeploy(inputs: dict[str, Any]) -> Decision | None:
+    """REDEPLOY → E2E_VALIDATE / ROLLBACK：RD-1~RD-6。"""
+    gates = {
+        "RD-1": bool(inputs.get("approval_satisfied", True)),
+        "RD-2": bool(inputs.get("redeploy_log_present")),
+        "RD-3": bool(inputs.get("redeploy_applied")),
+        "RD-4": bool(inputs.get("service_healthy")),
+        "RD-5": bool(inputs.get("effective_verified")),
+        "RD-6": bool(inputs.get("effective_state_present")),
+    }
+    if not gates["RD-1"]:
+        return _blocked("BLOCKED_APPROVAL", inputs, gates, "高风险动作审批未通过")
+    if all(gates.values()):
+        return _decision(E2E_VALIDATE, ExitReason.EFFECTIVE_VERIFIED, gates, inputs)
+    if gates["RD-3"] and not gates["RD-5"]:
+        return _decision(
+            ROLLBACK,
+            ExitReason.VERIFY_FAILED,
+            gates,
+            inputs,
+            detail="三层生效验证未通过，回退到上一生效态",
+        )
+    return None
+
+
+def _e2e_validate(inputs: dict[str, Any]) -> Decision | None:
+    """E2E_VALIDATE → DECIDE：EV-1~EV-5。本阶段只采集落盘，不做裁决。"""
+    gates = {
+        "EV-1": bool(inputs.get("bench_lock_match")),
+        "EV-2": bool(inputs.get("round_golden_present")),
+        "EV-3": int(inputs.get("round_perf_rounds") or 0) >= MIN_PERF_ROUNDS,
+        "EV-4": bool(inputs.get("projection_report_present")),
+        "EV-5": bool(inputs.get("round_json_present"))
+        and bool(inputs.get("round_schema_ok")),
+    }
+    if not gates["EV-1"] and inputs.get("bench_lock_match") is not None:
+        return _blocked(
+            "BLOCKED_MEASUREMENT_MISMATCH",
+            inputs,
+            gates,
+            "复测口径与 baseline 不一致，禁止带偏差口径出数",
+        )
+    if all(gates.values()):
+        return _decision(DECIDE, ExitReason.MEASURED, gates, inputs)
+    if gates["EV-5"] is False and inputs.get("round_json_present"):
+        return _blocked(
+            "BLOCKED_ROUND_ARTIFACT", inputs, gates, "round-N.json schema 不合法"
+        )
+    return None
+
+
+def _decide(inputs: dict[str, Any]) -> Decision | None:
+    """DECIDE → PROFILE / ROLLBACK / CLOSE：DE-1~DE-4。
+
+    verdict 由 ``decision.evaluate`` 计算（judge executor 注入），本谓词只做路由。
+    """
+    verdict = inputs.get("verdict_action")
+    directive = inputs.get("verdict_directive")
+    gates = {
+        "DE-1": verdict is not None,
+        "DE-2": bool(inputs.get("directive_executed", True)),
+        "DE-3": verdict is not None and verdict != "blocked",
+    }
+    if verdict is None:
+        return None  # 判定尚未执行
+    if verdict == "blocked":
+        return _blocked(
+            "BLOCKED_ROUND_ARTIFACT",
+            inputs,
+            gates,
+            "判定返回 blocked，需补齐产物后重判",
+        )
+    # 待回退：先走 ROLLBACK，回来后再按 verdict 路由
+    if directive == "rollback" and not inputs.get("rollback_done"):
+        return _decision(ROLLBACK, ExitReason.ROLLBACK_CONTINUE, gates, inputs)
+    if verdict.startswith("stop_") or verdict.startswith("rollback_then_stop"):
+        reason = verdict.replace("rollback_then_", "")
+        return _decision(CLOSE, reason, gates, inputs)
+    # continue / rollback_then_continue → 下一轮重新采集
+    return _decision(
+        PROFILE,
+        ExitReason.KEEP_CONTINUE,
+        gates,
+        inputs,
+        detail="verdict=continue：下一轮基于当前生效态重新采集（热点分布已变）",
+    )
+
+
+def _rollback(inputs: dict[str, Any]) -> Decision | None:
+    """ROLLBACK → DECIDE：回退完成且复验通过；失败则 BLOCKED（不得进下一轮）。"""
+    gates = {
+        "RB-1": bool(inputs.get("rollback_executed")),
+        "RB-2": bool(inputs.get("rollback_verified")),
+    }
+    if all(gates.values()):
+        return _decision(DECIDE, ExitReason.ROLLED_BACK, gates, inputs)
+    if inputs.get("rollback_executed") and not inputs.get("rollback_verified"):
+        return _blocked(
+            "BLOCKED_ROLLBACK_FAILED", inputs, gates, "回退后复验未通过，不得进入下一轮"
+        )
+    return None
+
+
+_HANDLERS = {
+    INIT: _init,
+    PREFLIGHT: _preflight,
+    BASELINE: _baseline,
+    PROFILE: _profile,
+    ATTRIBUTION: _attribution,
+    OPERATOR_TUNING: _operator_tuning,
+    REDEPLOY: _redeploy,
+    E2E_VALIDATE: _e2e_validate,
+    DECIDE: _decide,
+    ROLLBACK: _rollback,
+}
+
+
+def decide_next_phase(inputs: dict[str, Any]) -> Decision | None:
+    """纯函数：根据冻结输入判定下一阶段。
+
+    返回 ``None`` 表示本阶段尚未完成（继续当前阶段的任务）。
+    """
+    phase = inputs.get("phase")
+    handler = _HANDLERS.get(str(phase))
+    if handler is None:
+        return None  # CLOSE（终态）与 BLOCKED（等外部解除）无出口谓词
+    return handler(inputs)

@@ -1,0 +1,511 @@
+"""出口谓词测试：纯函数性、门禁编号、可重放。
+
+谓词是纯函数（只吃冻结的 dict），所以测试不需要产物目录——直接构造输入断言
+Decision。这也是"可重放"的直接体现：历史事件里的 predicate_inputs 重新喂进来
+就能复算结论。
+"""
+
+from __future__ import annotations
+
+import builtins
+from pathlib import Path
+
+import pytest
+
+from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.phases.predicates import (
+    decide_next_phase,
+    freeze_predicate_inputs,
+)
+
+
+def _inputs(phase: str, **kw) -> dict:
+    base = {"phase": phase, "round_no": 1, "run_dir_exists": True}
+    base.update(kw)
+    return base
+
+
+# ---------------------------------------------------------------- 纯函数性
+
+
+def test_decide_performs_no_io(monkeypatch):
+    """decide_next_phase 必须无 IO——可重放契约的地基。"""
+
+    def _boom(*args, **kwargs):  # pragma: no cover
+        raise AssertionError("decide_next_phase 不得执行任何 IO")
+
+    monkeypatch.setattr(builtins, "open", _boom)
+    monkeypatch.setattr(Path, "read_text", _boom)
+    monkeypatch.setattr(Path, "is_dir", _boom)
+    decision = decide_next_phase(
+        _inputs(
+            pm.E2E_VALIDATE,
+            bench_lock_match=True,
+            round_golden_present=True,
+            round_perf_rounds=3,
+            projection_report_present=True,
+            round_json_present=True,
+            round_schema_ok=True,
+        )
+    )
+    assert decision is not None and decision.target == pm.DECIDE
+
+
+def test_decide_is_deterministic():
+    """同输入必同输出（含 gate_results 与 predicate_inputs）。"""
+    inputs = _inputs(
+        pm.PROFILE,
+        profile_window_seconds=60,
+        profile_loads={"d": True, "p": True},
+        profile_loads_ok=2,
+        profile_manifest_present=True,
+        profile_code_state_matches=True,
+    )
+    first, second = decide_next_phase(inputs), decide_next_phase(inputs)
+    assert first == second
+
+
+def test_replay_from_event_payload_reproduces_decision():
+    """用事件里的 predicate_inputs 重算，结论一致——tuner replay 的核心。"""
+    inputs = _inputs(
+        pm.BASELINE,
+        service_healthy=True,
+        serve_pid_present=True,
+        baseline_golden_present=True,
+        baseline_perf_rounds=3,
+        baseline_schema_ok=True,
+        baseline_has_bench_lock=True,
+        baseline_golden_consistency=0.97,
+        service_lease_registered=True,
+    )
+    original = decide_next_phase(inputs)
+    assert original is not None
+    payload = original.as_event_payload(pm.BASELINE)
+    replayed = decide_next_phase(payload["predicate_inputs"])
+    assert replayed is not None
+    assert (replayed.target, replayed.reason) == (original.target, original.reason)
+
+
+def test_unknown_phase_returns_none():
+    """CLOSE（终态）与 BLOCKED（等外部解除）无出口谓词。"""
+    assert decide_next_phase(_inputs(pm.CLOSE)) is None
+    assert decide_next_phase(_inputs(pm.BLOCKED)) is None
+
+
+# ---------------------------------------------------------------- 各阶段出口
+
+
+def test_init_requires_all_gates():
+    assert decide_next_phase(_inputs(pm.INIT, intent_present=True)) is None
+    decision = decide_next_phase(
+        _inputs(
+            pm.INIT,
+            intent_present=True,
+            intent_mode="full_loop",
+            intent_has_goal=True,
+            user_goal_resolved=True,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.PREFLIGHT
+    assert decision.gate_results == {
+        "IN-1": True,
+        "IN-2": True,
+        "IN-3": True,
+        "IN-4": True,
+    }
+
+
+def test_init_blocks_when_input_unavailable():
+    decision = decide_next_phase(_inputs(pm.INIT, input_request_exhausted=True))
+    assert decision is not None
+    assert decision.target == pm.BLOCKED
+    assert decision.blocked_reason == "BLOCKED_MISSING_INPUT"
+
+
+def test_preflight_bypass_with_external_deliverable():
+    """已有 ascend_pt 交付件：跳过基线与采集直达归因。"""
+    decision = decide_next_phase(
+        _inputs(pm.PREFLIGHT, external_deliverable_validated=True)
+    )
+    assert decision is not None
+    assert decision.target == pm.ATTRIBUTION
+    assert decision.gate_results == {"PF-V1": True}
+    assert "无基线与同口径复验" in decision.detail
+
+
+def test_preflight_blocks_on_env_failure():
+    decision = decide_next_phase(
+        _inputs(
+            pm.PREFLIGHT,
+            resolved_present=True,
+            resolved_has_serve_command=True,
+            model_path_exists=False,
+            tools_available=True,
+            resolved_npu_devices="0,1",
+            port_available=True,
+        )
+    )
+    assert decision is not None
+    assert decision.blocked_reason == "BLOCKED_ENV"
+    assert "PF-2" in decision.detail
+
+
+def test_baseline_requires_three_perf_rounds():
+    """BL-3：perf 必须 ≥3 轮（判定口径硬要求，中位数才有意义）。"""
+    common = dict(
+        service_healthy=True,
+        serve_pid_present=True,
+        baseline_golden_present=True,
+        baseline_schema_ok=True,
+        baseline_has_bench_lock=True,
+        baseline_golden_consistency=0.97,
+        service_lease_registered=True,
+    )
+    two = decide_next_phase(_inputs(pm.BASELINE, baseline_perf_rounds=2, **common))
+    assert two is not None and two.target == pm.BLOCKED
+    three = decide_next_phase(_inputs(pm.BASELINE, baseline_perf_rounds=3, **common))
+    assert three is not None and three.target == pm.PROFILE
+
+
+def test_baseline_retries_on_preemption_then_blocks():
+    """卡被抢占：换卡重试 ≤2 次，超限 BLOCKED。"""
+    args = dict(service_preempted=True, service_healthy=False)
+    retry = decide_next_phase(_inputs(pm.BASELINE, baseline_retry_count=1, **args))
+    assert retry is not None and retry.target == pm.BASELINE
+    assert retry.reason == pm.ExitReason.PREEMPTED_RETRY
+    exhausted = decide_next_phase(_inputs(pm.BASELINE, baseline_retry_count=2, **args))
+    assert exhausted is not None
+    assert exhausted.blocked_reason == "BLOCKED_SERVICE_PREEMPTED"
+
+
+@pytest.mark.parametrize(
+    "window,expect_block",
+    [(20, False), (30, False), (120, False), (200, False), (301, True)],
+)
+def test_profile_window_hard_cap(window, expect_block):
+    """PR-1：窗口 30–120s 合法；>300s 一律拒绝（硬上限）。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.PROFILE,
+            profile_window_seconds=window,
+            profile_loads={"d": True, "p": True},
+            profile_loads_ok=2,
+            profile_manifest_present=True,
+            profile_code_state_matches=True,
+        )
+    )
+    assert decision is not None
+    if expect_block:
+        assert decision.blocked_reason == "BLOCKED_PROFILE_PLAN"
+        assert "硬上限" in decision.detail
+    else:
+        # 窗口不在 30–120 内时 PR-1 不过，但不是硬上限拒绝
+        assert decision.blocked_reason != "BLOCKED_PROFILE_PLAN"
+
+
+def test_profile_requires_two_loads():
+    """PR-2：≥2 类负载（decode 型 / prefill 型）。"""
+    one = decide_next_phase(
+        _inputs(
+            pm.PROFILE,
+            profile_window_seconds=60,
+            profile_loads={"decode": True},
+            profile_loads_ok=1,
+            profile_manifest_present=True,
+            profile_code_state_matches=True,
+            profile_retry_count=0,
+        )
+    )
+    assert one is not None and one.target == pm.PROFILE  # 自环重采
+    assert one.reason == pm.ExitReason.RECOLLECT
+
+
+def test_profile_code_state_must_match():
+    """PR-5：采集前代码态须与生效态一致——防对错误代码态采集。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.PROFILE,
+            profile_window_seconds=60,
+            profile_loads={"d": True, "p": True},
+            profile_loads_ok=2,
+            profile_manifest_present=True,
+            profile_code_state_matches=False,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.BLOCKED
+    assert "PR-5" in decision.detail
+
+
+def test_attribution_non_operator_goes_to_close():
+    """F0 分流：非算子瓶颈输出建议后结束（原 N 路径）。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.ATTRIBUTION,
+            hotspots_present=True,
+            hotspots_schema_ok=True,
+            non_operator_bottleneck=True,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.CLOSE
+    assert decision.reason == pm.ExitReason.CLOSE_NON_OPERATOR
+
+
+def test_attribution_exhausted_goes_to_decide():
+    """候选池耗尽 → DECIDE 走 stop_exhausted。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.ATTRIBUTION,
+            hotspots_present=True,
+            hotspots_schema_ok=True,
+            non_operator_bottleneck=False,
+            candidates_selected=[],
+            candidates_pending=0,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.DECIDE
+    assert decision.reason == pm.ExitReason.CANDIDATES_EXHAUSTED
+
+
+def test_attribution_full_pass_enters_operator_tuning():
+    decision = decide_next_phase(
+        _inputs(
+            pm.ATTRIBUTION,
+            hotspots_present=True,
+            hotspots_schema_ok=True,
+            non_operator_bottleneck=False,
+            candidates_selected=["matmul"],
+            candidates_pending=2,
+            readmission_ok=True,
+            selected_has_source_path=True,
+            selected_shapes_count=2,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.OPERATOR_TUNING
+    assert all(decision.gate_results.values())
+
+
+def test_attribution_next_candidate_when_source_unavailable():
+    """源码不可得 → 转次候选（本阶段自环）。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.ATTRIBUTION,
+            hotspots_present=True,
+            hotspots_schema_ok=True,
+            non_operator_bottleneck=False,
+            candidates_selected=["x"],
+            candidates_pending=1,
+            selected_has_source_path=False,
+            selected_shapes_count=0,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.ATTRIBUTION
+    assert decision.reason == pm.ExitReason.NEXT_CANDIDATE
+
+
+def test_operator_tuning_requires_critic_verdict():
+    """OT-8：无 critic 同意不得进 REDEPLOY。"""
+    common = dict(
+        op_converged=True,
+        comparison_present=True,
+        op_precision_pass=True,
+        op_gain_above_threshold=True,
+    )
+    for verdict, expect in [
+        ("approve", pm.REDEPLOY),
+        ("advise", pm.REDEPLOY),
+        ("reject", pm.ATTRIBUTION),
+        (None, pm.ATTRIBUTION),
+    ]:
+        decision = decide_next_phase(
+            _inputs(pm.OPERATOR_TUNING, critic_verdict=verdict, **common)
+        )
+        assert decision is not None, f"verdict={verdict}"
+        assert decision.target == expect, f"verdict={verdict}"
+
+
+def test_operator_tuning_below_threshold_changes_candidate():
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_converged=True,
+            comparison_present=True,
+            op_precision_pass=True,
+            op_gain_above_threshold=False,
+            critic_verdict="approve",
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.ATTRIBUTION
+    assert decision.reason == pm.ExitReason.REJECT_BELOW_THRESHOLD
+
+
+def test_operator_tuning_not_converged_stays():
+    assert decide_next_phase(_inputs(pm.OPERATOR_TUNING, op_converged=False)) is None
+
+
+def test_redeploy_verify_failure_goes_to_rollback():
+    """三层生效验证失败 → ROLLBACK。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.REDEPLOY,
+            approval_satisfied=True,
+            redeploy_log_present=True,
+            redeploy_applied=True,
+            service_healthy=True,
+            effective_verified=False,
+            effective_state_present=False,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.ROLLBACK
+    assert decision.reason == pm.ExitReason.VERIFY_FAILED
+
+
+def test_redeploy_blocks_on_approval_denied():
+    decision = decide_next_phase(_inputs(pm.REDEPLOY, approval_satisfied=False))
+    assert decision is not None
+    assert decision.blocked_reason == "BLOCKED_APPROVAL"
+
+
+def test_e2e_blocks_on_bench_lock_mismatch():
+    """EV-1：口径不一致直接 BLOCKED——数字作废优于结论含糊。"""
+    decision = decide_next_phase(_inputs(pm.E2E_VALIDATE, bench_lock_match=False))
+    assert decision is not None
+    assert decision.blocked_reason == "BLOCKED_MEASUREMENT_MISMATCH"
+
+
+def test_decide_routes_by_verdict():
+    """DECIDE 只做路由，verdict 由 decision.evaluate 计算。"""
+    cont = decide_next_phase(
+        _inputs(pm.DECIDE, verdict_action="continue", verdict_directive="keep")
+    )
+    assert cont is not None and cont.target == pm.PROFILE
+
+    stop = decide_next_phase(
+        _inputs(pm.DECIDE, verdict_action="stop_goal_reached", verdict_directive="keep")
+    )
+    assert stop is not None and stop.target == pm.CLOSE
+    assert stop.reason == "stop_goal_reached"
+
+    rb = decide_next_phase(
+        _inputs(
+            pm.DECIDE,
+            verdict_action="rollback_then_continue",
+            verdict_directive="rollback",
+            rollback_done=False,
+        )
+    )
+    assert rb is not None and rb.target == pm.ROLLBACK
+
+    rb_done = decide_next_phase(
+        _inputs(
+            pm.DECIDE,
+            verdict_action="rollback_then_continue",
+            verdict_directive="rollback",
+            rollback_done=True,
+        )
+    )
+    assert rb_done is not None and rb_done.target == pm.PROFILE
+
+
+def test_decide_strips_rollback_prefix_for_stop_reason():
+    """rollback_then_stop_* 进 CLOSE 时 reason 去掉前缀，才能镜像为 stop_reason。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.DECIDE,
+            verdict_action="rollback_then_stop_no_gain",
+            verdict_directive="rollback",
+            rollback_done=True,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.CLOSE
+    assert decision.reason == "stop_no_gain"
+    assert pm.is_stop_reason(decision.reason)
+
+
+def test_decide_blocks_on_verdict_blocked():
+    decision = decide_next_phase(_inputs(pm.DECIDE, verdict_action="blocked"))
+    assert decision is not None
+    assert decision.blocked_reason == "BLOCKED_ROUND_ARTIFACT"
+
+
+def test_rollback_failure_blocks_not_continues():
+    """回退失败必须 BLOCKED——不得带病进入下一轮。"""
+    decision = decide_next_phase(
+        _inputs(pm.ROLLBACK, rollback_executed=True, rollback_verified=False)
+    )
+    assert decision is not None
+    assert decision.blocked_reason == "BLOCKED_ROLLBACK_FAILED"
+
+
+def test_rollback_success_returns_to_decide():
+    decision = decide_next_phase(
+        _inputs(pm.ROLLBACK, rollback_executed=True, rollback_verified=True)
+    )
+    assert decision is not None
+    assert decision.target == pm.DECIDE
+
+
+# ---------------------------------------------------------------- 冻结输入
+
+
+def test_freeze_reads_products(tmp_path):
+    """freeze 是唯一 IO 点：把产物状态收集成纯数据。"""
+    import json
+
+    run = tmp_path / "tuner-demo"
+    (run / "baseline" / "e2e" / "perf").mkdir(parents=True)
+    (run / "baseline" / "e2e" / "accuracy").mkdir(parents=True)
+    (run / "state").mkdir()
+    (run / "baseline" / "baseline.json").write_text(
+        json.dumps(
+            {
+                "throughput_median": 100.0,
+                "bench_lock": {"seed": 0},
+                "golden_baseline_consistency": 0.97,
+            }
+        ),
+        encoding="utf-8",
+    )
+    for i in range(3):
+        (run / "baseline" / "e2e" / "perf" / f"r{i}.json").write_text(
+            "{}", encoding="utf-8"
+        )
+    (run / "baseline" / "e2e" / "accuracy" / "golden.json").write_text(
+        "{}", encoding="utf-8"
+    )
+    (run / "baseline" / "serve.pid").write_text("1234", encoding="utf-8")
+
+    inputs = freeze_predicate_inputs(run, pm.BASELINE, 1)
+    assert inputs["baseline_present"] is True
+    assert inputs["baseline_schema_ok"] is True
+    assert inputs["baseline_perf_rounds"] == 3
+    assert inputs["baseline_golden_present"] is True
+    assert inputs["serve_pid_present"] is True
+
+
+def test_freeze_accepts_extra_runtime_facts(tmp_path):
+    """运行期事实（重试次数、审批状态等）无法从产物推导，由 handler 注入。"""
+    run = tmp_path / "tuner-demo"
+    run.mkdir()
+    inputs = freeze_predicate_inputs(
+        run, pm.BASELINE, 1, extra={"service_healthy": True, "baseline_retry_count": 1}
+    )
+    assert inputs["service_healthy"] is True
+    assert inputs["baseline_retry_count"] == 1
+
+
+def test_freeze_marks_missing_products(tmp_path):
+    run = tmp_path / "empty"
+    run.mkdir()
+    inputs = freeze_predicate_inputs(run, pm.INIT, 1)
+    assert inputs["intent_present"] is False
+    assert inputs["baseline_present"] is False
+    assert inputs["baseline_perf_rounds"] == 0
