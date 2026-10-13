@@ -33,34 +33,13 @@ import json
 import sys
 from pathlib import Path
 
-
-def _load_decision():
-    """三级导入：已安装 → 仓库相对路径自举 → 明确报错。
-
-    ``msagent`` 未必以包形式安装（agent 可能以任意 cwd 执行本脚本），因此需要
-    从脚本位置回溯仓库根并注入 ``src/``。两条路都不通时明确失败——**不内联
-    复制一份判定逻辑作降级**，否则产生第二份真相，而判定结果驱动自动化流程，
-    漂移的代价是"同一批产物两种结论"。
-    """
-    try:
-        from msagent.tuner_orchestrator.state import decision
-
-        return decision
-    except ImportError:
-        pass
-
-    # skills/tuner/<skill>/scripts/<this file> → 上四级为仓库根
-    repo_src = Path(__file__).resolve().parents[4] / "src"
-    if (repo_src / "msagent" / "tuner_orchestrator").is_dir():
-        sys.path.insert(0, str(repo_src))
-        from msagent.tuner_orchestrator.state import decision
-
-        return decision
-
+try:
+    from msagent.tuner_orchestrator.state import decision
+except ImportError as exc:  # pragma: no cover - 环境问题，非逻辑分支
     raise SystemExit(
-        "[tuner_workflow_eval] 无法导入 msagent.tuner_orchestrator.state.decision；"
-        "请在 msagent 仓库内运行本脚本，或先执行 pip install -e ."
-    )
+        "[tuner_workflow_eval] 无法导入 msagent.tuner_orchestrator.state.decision："
+        f"{exc}\n判定逻辑已库化至 msagent 包，请先安装：pip install -e .（仓库根目录）"
+    ) from exc
 
 
 def main() -> int:
@@ -110,7 +89,6 @@ def main() -> int:
     parser.add_argument("--output", help="verdict JSON 落盘路径（可选，默认仅 stdout）")
     args = parser.parse_args()
 
-    decision = _load_decision()
     verdict = decision.evaluate_from_root(
         Path(args.root),
         {

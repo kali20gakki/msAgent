@@ -9,13 +9,7 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 import pytest
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "src"))
-
 from conftest import make_baseline, make_round, run_legacy, run_shell
 
 # ----------------------------------------------------------------- 样本定义

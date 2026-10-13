@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import builtins
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "src"))
-
-from conftest import make_baseline, make_round, run_shell
+from conftest import SHELL_SCRIPT, make_baseline, make_round, run_shell
 
 from msagent.tuner_orchestrator.state import decision, schema
 
@@ -221,26 +219,32 @@ def test_cli_exit_code_zero_for_non_blocked(make_run):
     assert rc == 0
 
 
-def test_cli_bootstraps_from_arbitrary_cwd(make_run, tmp_path):
-    """msagent 未安装时，壳子需从脚本位置回溯仓库根注入 src/——锁住路径层级。"""
+def test_cli_runs_from_arbitrary_cwd(make_run, tmp_path):
+    """壳子不依赖 cwd：以绝对路径在任意目录执行均可正常判定。
+
+    壳子以标准方式 ``from msagent.tuner_orchestrator... import``（与 ``tests/ut``
+    下各测试一致），msagent 可导入即可运行——无 ``sys.path`` 自举逻辑。
+    """
     root = make_run({1: make_round(1, gain_last=3.0, action=None)})
-    shell = (
-        Path(__file__).resolve().parents[4]
-        / "skills"
-        / "tuner"
-        / "tuner-workflow-controller"
-        / "scripts"
-        / "tuner_workflow_eval.py"
-    )
     env_cwd = tmp_path / "elsewhere"
     env_cwd.mkdir()
+    rc, payload = run_shell(root, cwd=env_cwd)
+    assert rc == 0
+    assert payload["action"] == "continue"
+
+
+def test_cli_reports_clear_error_when_package_missing(make_run, tmp_path):
+    """msagent 不可导入时给出明确的安装指引，而非 ModuleNotFoundError 堆栈。"""
+    root = make_run({1: make_round(1, gain_last=3.0, action=None)})
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(tmp_path)  # 覆盖掉 src，使 msagent 不可导入
     proc = subprocess.run(
-        [sys.executable, str(shell), "--root", str(root)],
+        [sys.executable, str(SHELL_SCRIPT), "--root", str(root)],
         check=False,
         capture_output=True,
         text=True,
-        cwd=str(env_cwd),
+        env=env,
         timeout=120,
     )
-    assert proc.returncode == 0, proc.stderr
-    assert json.loads(proc.stdout)["action"] == "continue"
+    assert proc.returncode != 0
+    assert "pip install -e ." in proc.stderr

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,9 +14,10 @@ from typing import Any
 
 import pytest
 
+REPO_ROOT = Path(__file__).resolve().parents[4]
 LEGACY_SCRIPT = Path(__file__).parent / "legacy_eval.py"
 SHELL_SCRIPT = (
-    Path(__file__).resolve().parents[4]
+    REPO_ROOT
     / "skills"
     / "tuner"
     / "tuner-workflow-controller"
@@ -132,6 +134,19 @@ def make_run(tmp_path: Path):
     return _make
 
 
+def _subprocess_env() -> dict[str, str]:
+    """子进程执行壳子时注入 ``src``——与 pyproject 的 ``pythonpath = [".", "src"]`` 等效。
+
+    壳子以标准方式 ``from msagent.tuner_orchestrator... import``（与 ``tests/ut``
+    下各测试一致）；未安装 msagent 的开发环境需要此注入，已安装时该路径无害。
+    """
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH", "")
+    src = str(REPO_ROOT / "src")
+    env["PYTHONPATH"] = f"{src}{os.pathsep}{existing}" if existing else src
+    return env
+
+
 def run_script(
     script: Path, root: Path, *args: str, cwd: Path | None = None
 ) -> tuple[int, dict]:
@@ -142,6 +157,7 @@ def run_script(
         capture_output=True,
         text=True,
         cwd=str(cwd) if cwd else None,
+        env=_subprocess_env(),
         timeout=120,
     )
     payload: dict = {}

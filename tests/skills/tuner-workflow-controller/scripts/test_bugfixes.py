@@ -6,11 +6,6 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "src"))
-
 from conftest import make_baseline, make_round, run_legacy, run_shell
 
 from msagent.tuner_orchestrator.state import decision
