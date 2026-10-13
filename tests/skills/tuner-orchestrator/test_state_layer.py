@@ -1,0 +1,359 @@
+"""状态层测试：SQLite 控制态、产物索引、生效态对账、Reconciler。"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from msagent.tuner_orchestrator.state.artifacts import (
+    ArtifactStore,
+    atomic_write_json,
+    sha256_of,
+)
+from msagent.tuner_orchestrator.state.effective import (
+    EffectiveState,
+    compare,
+    fingerprint_dict,
+)
+from msagent.tuner_orchestrator.state.reconcile import Reconciler
+from msagent.tuner_orchestrator.state.store import SCHEMA_VERSION, StateStore
+
+
+@pytest.fixture
+def store(tmp_path: Path):
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    instance = StateStore(run_dir, "tuner-demo")
+    instance.create_run(model="demo", intent={"mode": "full_loop"}, budget_minutes=480)
+    yield instance
+    instance.close()
+
+
+# ---------------------------------------------------------------- StateStore
+
+
+def test_create_and_read_run(store):
+    run = store.get_run()
+    assert run is not None
+    assert run["model"] == "demo"
+    assert run["current_phase"] == "INIT"
+    assert json.loads(run["intent_json"])["mode"] == "full_loop"
+
+
+def test_phase_lifecycle(store):
+    store.enter_phase("PREFLIGHT", 1)
+    store.exit_phase("PREFLIGHT", "env_ready")
+    history = store.phase_history()
+    assert len(history) == 1
+    assert history[0]["exit_reason"] == "env_ready"
+    assert store.get_run()["current_phase"] == "PREFLIGHT"
+
+
+def test_task_lifecycle_and_idempotency(store):
+    store.insert_task(
+        {
+            "task_id": "t1",
+            "kind": "env.resolve",
+            "phase": "PREFLIGHT",
+            "idempotency_key": "k1",
+            "params": {"config": "e2e.yaml"},
+        }
+    )
+    assert store.get_task("t1")["state"] == "queued"
+    store.update_task("t1", state="succeeded", exit_code=0, finished_at="now")
+    # 幂等：同 key 的已成功任务可复用，不重复执行
+    assert store.find_task_by_idempotency("k1")["task_id"] == "t1"
+    assert store.find_task_by_idempotency("other") is None
+
+
+def test_idempotency_only_matches_succeeded(store):
+    """失败的任务不算可复用结果——否则故障会被永久缓存。"""
+    store.insert_task({"task_id": "t2", "kind": "x", "idempotency_key": "k2"})
+    store.update_task("t2", state="failed")
+    assert store.find_task_by_idempotency("k2") is None
+
+
+def test_events_are_appended_to_both_sqlite_and_jsonl(store):
+    """事件双写：SQLite 可索引，jsonl 可移交与 follow。"""
+    seq = store.append_event(
+        "phase_decision", {"from": "INIT", "to": "PREFLIGHT"}, phase="INIT", round_no=1
+    )
+    assert seq > 0
+    rows = store.events()
+    assert len(rows) == 1
+    assert rows[0]["payload"]["to"] == "PREFLIGHT"
+
+    lines = store.events_path.read_text(encoding="utf-8").strip().split("\n")
+    assert len(lines) == 1
+    assert json.loads(lines[0])["type"] == "phase_decision"
+
+
+def test_events_filter_and_cursor(store):
+    for i in range(5):
+        store.append_event("task_done" if i % 2 else "phase_decision", {"i": i})
+    assert len(store.events(event_type="task_done")) == 2
+    first = store.events(limit=1)[0]
+    assert len(store.events(since_seq=first["seq"])) == 4
+
+
+def test_approval_flow(store):
+    store.request_approval("a1", "CANN_CLONE", {"repo_size_gb": 12})
+    assert len(store.pending_approvals()) == 1
+    store.decide_approval("a1", "approved")
+    assert store.pending_approvals() == []
+
+
+def test_effective_state_roundtrip_via_store(store):
+    state = EffectiveState.build(1, commit="abc", bench_lock={"seed": 0})
+    store.record_effective_state(state.to_dict())
+    latest = store.latest_effective_state()
+    assert latest["source"]["commit"] == "abc"
+    assert latest["round_no"] == 1
+
+
+def test_schema_version_mismatch_refuses_resume(tmp_path):
+    """跨版本恢复直接拒绝——语义可能已变，静默继续比报错危险。"""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    store = StateStore(run_dir, "r1")
+    store._conn.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION + 99,))
+    store.close()
+    with pytest.raises(RuntimeError, match="schema 版本不匹配"):
+        StateStore(run_dir, "r1")
+
+
+# ---------------------------------------------------------------- ArtifactStore
+
+
+def test_atomic_write_leaves_no_temp_file(tmp_path):
+    target = tmp_path / "sub" / "a.json"
+    atomic_write_json(target, {"x": 1})
+    assert json.loads(target.read_text(encoding="utf-8")) == {"x": 1}
+    assert list(tmp_path.glob("**/*.tmp")) == []
+
+
+def test_artifact_register_and_verify(store):
+    artifacts = ArtifactStore(store.run_dir, store)
+    info = artifacts.write_json("round-1/round-1.json", {"round": 1})
+    assert info["sha256"] and info["size_bytes"] > 0
+
+    ok, note = artifacts.verify("round-1/round-1.json")
+    assert ok is True and note == "一致"
+
+    # 外部篡改 → 校验失败（恢复时据此拦住）
+    (store.run_dir / "round-1" / "round-1.json").write_text(
+        '{"round": 2}', encoding="utf-8"
+    )
+    ok, note = artifacts.verify("round-1/round-1.json")
+    assert ok is False and "已被改动" in note
+
+
+def test_artifact_verify_missing_file(store):
+    artifacts = ArtifactStore(store.run_dir, store)
+    ok, note = artifacts.verify("nope.json")
+    assert ok is False and "缺失" in note
+
+
+def test_artifact_verify_unregistered_is_tolerated(tmp_path):
+    """未登记的产物视为一致——无基准可比，不能因此拦住流程。"""
+    artifacts = ArtifactStore(tmp_path)
+    (tmp_path / "x.json").write_text("{}", encoding="utf-8")
+    ok, _ = artifacts.verify("x.json")
+    assert ok is True
+
+
+def test_append_text_reregisters_hash(store):
+    artifacts = ArtifactStore(store.run_dir, store)
+    artifacts.append_text("round-1/redeploy.log", "line1\n")
+    first = store.get_artifact("round-1/redeploy.log")["sha256"]
+    artifacts.append_text("round-1/redeploy.log", "line2\n")
+    second = store.get_artifact("round-1/redeploy.log")["sha256"]
+    assert first != second, "追加写后须重新登记 hash"
+
+
+def test_sha256_of_matches_hashlib(tmp_path):
+    import hashlib
+
+    path = tmp_path / "f.bin"
+    path.write_bytes(b"hello")
+    assert sha256_of(path) == hashlib.sha256(b"hello").hexdigest()
+
+
+# ---------------------------------------------------------------- EffectiveState
+
+
+def test_fingerprint_is_key_order_independent():
+    """口径指纹对键顺序不敏感——否则同一口径会算出不同指纹。"""
+    assert fingerprint_dict({"a": 1, "b": 2}) == fingerprint_dict({"b": 2, "a": 1})
+
+
+def test_effective_state_write_and_read(tmp_path):
+    state = EffectiveState.build(2, commit="c2", port=8000, bench_lock={"seed": 0})
+    state.write(tmp_path)
+    restored = EffectiveState.read(tmp_path)
+    assert restored is not None
+    assert restored.round_no == 2
+    assert restored.source["commit"] == "c2"
+
+
+def test_compare_no_record_is_consistent():
+    """首轮尚无 keep：基线态本身就是起点。"""
+    verdict = compare(None, {"commit": "anything"})
+    assert verdict.is_consistent
+
+
+def test_compare_all_match():
+    state = EffectiveState.build(
+        1,
+        commit="c1",
+        diff_sha256="d1",
+        service_pid=100,
+        port=8000,
+        bench_lock={"seed": 0},
+    )
+    actual = {
+        "commit": "c1",
+        "diff_sha256": "d1",
+        "service_pid": 100,
+        "port": 8000,
+        "bench_lock_sha256": state.measurement["bench_lock_sha256"],
+        "binary": [],
+    }
+    assert compare(state, actual).is_consistent
+
+
+def test_compare_half_applied_patch_is_undecidable():
+    """最危险的情形：patch 装了一半 → 必须停，不得在度量前继续。"""
+    state = EffectiveState.build(1, commit="c1")
+    verdict = compare(state, {"commit": "c1", "patch_half_applied": True})
+    assert verdict.needs_block
+    assert verdict.status == "undecidable"
+
+
+def test_compare_service_only_mismatch_is_rebuildable():
+    state = EffectiveState.build(
+        1, commit="c1", service_pid=100, port=8000, bench_lock={"seed": 0}
+    )
+    actual = {
+        "commit": "c1",
+        "service_pid": 999,
+        "port": 8000,
+        "bench_lock_sha256": state.measurement["bench_lock_sha256"],
+        "binary": [],
+    }
+    verdict = compare(state, actual)
+    assert verdict.status == "rebuildable"
+    assert "重启服务" in verdict.detail
+
+
+def test_compare_code_mismatch_needs_redeploy():
+    state = EffectiveState.build(1, commit="c1", bench_lock={"seed": 0})
+    actual = {
+        "commit": "OTHER",
+        "bench_lock_sha256": state.measurement["bench_lock_sha256"],
+        "binary": [],
+    }
+    verdict = compare(state, actual)
+    assert verdict.status == "rebuildable"
+    assert "恢复代码" in verdict.detail
+
+
+def test_compare_binary_mismatch_detected():
+    state = EffectiveState.build(
+        1, commit="c1", binaries=[{"path": "a.so", "sha256": "x"}], bench_lock={}
+    )
+    actual = {
+        "commit": "c1",
+        "binary": [{"path": "a.so", "sha256": "y"}],
+        "bench_lock_sha256": state.measurement["bench_lock_sha256"],
+    }
+    verdict = compare(state, actual)
+    assert any("a.so" in m for m in verdict.mismatches)
+
+
+def test_compare_bench_lock_mismatch_detected():
+    state = EffectiveState.build(1, commit="c1", bench_lock={"seed": 0})
+    actual = {"commit": "c1", "bench_lock_sha256": "different", "binary": []}
+    verdict = compare(state, actual)
+    assert any("bench_lock" in m for m in verdict.mismatches)
+
+
+# ---------------------------------------------------------------- Reconciler
+
+
+def test_reconciler_fails_dead_tasks(store):
+    """进程已死但 state=running 的任务 → 判失败并记录。"""
+    store.insert_task({"task_id": "t1", "kind": "x"})
+    store.update_task("t1", state="running", lease_id="pid:999999")
+    report = Reconciler(store.run_dir, store).run()
+    assert "t1" in report.failed_tasks
+    assert store.get_task("t1")["state"] == "failed"
+    assert store.get_task("t1")["error_class"] == "dead_holder"
+
+
+def test_reconciler_keeps_task_without_pid_lease(store):
+    """无 PID 信息的任务不判死——宁可留着，不误杀。"""
+    store.insert_task({"task_id": "t2", "kind": "x"})
+    store.update_task("t2", state="running", lease_id="lease-abc")
+    Reconciler(store.run_dir, store).run()
+    assert store.get_task("t2")["state"] == "running"
+
+
+def test_reconciler_expires_stale_approvals(store):
+    old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    store.request_approval("a1", "CANN_CLONE", {})
+    store._conn.execute(
+        "UPDATE approvals SET requested_at = ? WHERE approval_id = 'a1'", (old,)
+    )
+    report = Reconciler(store.run_dir, store).run()
+    assert "a1" in report.expired_approvals
+    assert store.pending_approvals() == []
+
+
+def test_reconciler_keeps_fresh_approvals(store):
+    store.request_approval("a2", "GLOBAL_INSTALL", {})
+    report = Reconciler(store.run_dir, store).run()
+    assert report.expired_approvals == []
+    assert len(store.pending_approvals()) == 1
+
+
+def test_reconciler_reaps_only_own_pid_file(store):
+    """只扫本 run 的 serve.pid——禁止按 argv 扫杀（会杀死 agent 自身）。"""
+    pid_file = store.run_dir / "baseline" / "serve.pid"
+    pid_file.parent.mkdir(parents=True, exist_ok=True)
+    pid_file.write_text("999999", encoding="utf-8")
+    report = Reconciler(store.run_dir, store).run()
+    assert 999999 in report.reaped_servers
+    assert not pid_file.exists(), "死进程的 PID 文件应清理，避免误判服务仍在"
+
+
+def test_reconciler_rule_failure_does_not_stop_others(store, monkeypatch):
+    """单条规则抛异常只记入 failures，其余规则照常执行。"""
+    reconciler = Reconciler(store.run_dir, store)
+
+    def _boom(report):
+        raise RuntimeError("人为故障")
+
+    monkeypatch.setattr(reconciler, "_fail_dead_tasks", _boom)
+    store.request_approval("a3", "X", {})
+    store._conn.execute(
+        "UPDATE approvals SET requested_at = ? WHERE approval_id = 'a3'",
+        ((datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),),
+    )
+    report = reconciler.run()
+    assert any("人为故障" in f for f in report.failures)
+    assert "a3" in report.expired_approvals, "其余规则应照常执行"
+
+
+def test_reconciler_emits_event_only_when_acted(store):
+    before = len(store.events())
+    Reconciler(store.run_dir, store).run()  # 无事可做
+    assert len(store.events()) == before
+
+    store.insert_task({"task_id": "t9", "kind": "x"})
+    store.update_task("t9", state="running", lease_id="pid:999999")
+    Reconciler(store.run_dir, store).run()
+    assert len(store.events()) == before + 1
