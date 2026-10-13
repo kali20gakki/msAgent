@@ -178,19 +178,27 @@ def collect(root: Path, cli_params: dict | None = None) -> EvalInputs:
 
     entries = sorted(root.iterdir(), key=lambda p: p.name) if root.is_dir() else []
     for entry in entries:
+        # 只认 round-<数字> 形态的目录；其余（baseline/、state/、临时文件等）跳过
         match = ROUND_RE.match(entry.name)
         if not match or not entry.is_dir():
             continue
         round_no = int(match.group(1))
+        # all_round_nos 收录**全部**轮号（含随后判为损坏的），latest_round_no 由它取 max
+        # ——这样"最新轮损坏"才能被 evaluate 识别；若只记成功解析的轮，
+        # 损坏的最新轮会再次被忽略（正是缺陷②的成因）
         all_round_nos.append(round_no)
         rel = f"{entry.name}/{entry.name}.json"
 
         data, load_error = _load_json(entry / f"{entry.name}.json")
         if data is None:
+            # 文件不可读（JSON 语法错误 / 权限 / 写盘中断）→ 记为损坏轮
             corrupt.append(round_no)
             schema_errors.append(f"{rel} 不可读：{load_error}")
             continue
 
+        # 【缺陷③修复】schema 校验：必填字段 + 类型 + 词表。
+        # 校验不过与"不可读"同等对待（都记入 corrupt_rounds）——数据不合法时
+        # 继续判定等于猜，字段级错误随 schema_errors 一并上报供定位。
         errors, round_warnings = schema.validate_round(
             data, path=rel, round_no=round_no
         )
@@ -202,7 +210,10 @@ def collect(root: Path, cli_params: dict | None = None) -> EvalInputs:
 
         rounds.append(RoundData(round_no=round_no, raw=data, path=rel))
 
-    # 缺陷①修复：按轮号数字排序，而非目录名字符串
+    # 【缺陷①修复】按轮号数字排序，而非目录名字符串。
+    # 字符串序下 round-10/11/12 会排在 round-2 之前，而下游的 done[-1]（最新轮）、
+    # reversed(done)（无进展计数）、_last_effective（生效态推导）全部依赖顺序，
+    # 默认 max_rounds=10 跑满即触发误判。
     rounds.sort(key=lambda item: item.round_no)
 
     return EvalInputs(
@@ -222,7 +233,15 @@ def collect(root: Path, cli_params: dict | None = None) -> EvalInputs:
 
 
 def _resolve_loop_params(inputs: EvalInputs) -> LoopParams:
-    """三层解析：CLI 显式 > baseline.json user_goal > 内置默认。"""
+    """三层解析：CLI 显式 > baseline.json user_goal > 内置默认。
+
+    * 第一层 CLI：仅人工补跑判定时使用（agent 常规调用不传循环参数）。
+    * 第二层 user_goal：agent 在 D 阶段按「对话显式 > e2e_config.yaml tuning 段 >
+      默认值」落盘，因此本层已承载 yaml 配置。
+    * 第三层内置默认：goal 5% / max_rounds 10 / no_gain_pct 2% / no_gain_rounds 3。
+
+    ``None`` 视为"未提供"而继续下探——不能用 falsy 判断，否则 0 值配置会被跳过。
+    """
     user_goal = (inputs.baseline or {}).get("user_goal") or {}
     if not isinstance(user_goal, dict):
         user_goal = {}
@@ -234,6 +253,7 @@ def _resolve_loop_params(inputs: EvalInputs) -> LoopParams:
         value = user_goal.get(goal_key)
         return value if value is not None else default
 
+    # 两个开关：非法取值静默回落默认，不因配置笔误使判定崩溃
     mode = str(pick("keep_threshold_mode", "keep_threshold_mode", "fixed"))
     if mode not in KEEP_THRESHOLD_MODES:
         mode = "fixed"
@@ -254,12 +274,24 @@ def _resolve_loop_params(inputs: EvalInputs) -> LoopParams:
 
 
 def _completed(rounds: tuple[RoundData, ...]) -> list[RoundData]:
-    """已完成复测的轮（active；aborted 轮不参与收益判定）。"""
+    """已完成复测的轮。
+
+    判据：``status == "active"``。``aborted`` 轮（``abort_reason`` 为 infra 环境故障
+    或 candidate 未达回灌门槛）**不参与收益判定**——它们没有经过 E2E 复测，
+    e2e 字段无意义；但产物保留，是下一轮归因的证据输入。
+    """
     return [item for item in rounds if item.status == "active"]
 
 
 def _last_effective(rounds: tuple[RoundData, ...]) -> RoundData | None:
-    """当前生效态 = 从最新往前第一个 action=keep 且 status=active 的轮。"""
+    """推导当前生效态。
+
+    判据：从最新往前第一个 ``status=active`` 且 ``action=keep`` 的轮。
+    返回 ``None`` 表示尚无 keep 轮——生效态即 baseline。
+
+    这是"产物即状态"的核心：生效态不单独落盘，由 round 序列推导，
+    因此**依赖正确的轮次顺序**（见 :func:`collect` 的数字排序，缺陷①修复点）。
+    """
     for item in reversed(rounds):
         if item.status == "active" and item.action == "keep":
             return item
@@ -267,12 +299,23 @@ def _last_effective(rounds: tuple[RoundData, ...]) -> RoundData | None:
 
 
 def _threshold_for(params: LoopParams, round_no: int) -> float:
+    """取该轮的 keep 阈值。
+
+    * ``fixed``（默认，与现网一致）：恒为 ``no_gain_pct``（默认 2%）。
+    * ``decaying``：``0.1 + 0.9/N``——优化后期剩下的都是小收益，固定阈值会把
+      它们全判成"无进展"而过早停止循环。
+    """
     if params.keep_threshold_mode == "decaying":
         return decaying_keep_threshold_pct(round_no)
     return params.no_gain_pct
 
 
 def _blocked(reason: str, inputs: EvalInputs, **state: Any) -> Verdict:
+    """构造 blocked verdict（退出码 2，供自动化流程停下）。
+
+    附带 ``corrupt_rounds`` 与 ``schema_errors`` 做字段级定位——"宁可停下来说
+    数据有问题，不要猜一个结论继续跑"。
+    """
     derived: dict[str, Any] = {"rounds_found": len(inputs.rounds)}
     if inputs.corrupt_rounds:
         derived["corrupt_rounds"] = list(inputs.corrupt_rounds)
@@ -286,7 +329,13 @@ def _blocked(reason: str, inputs: EvalInputs, **state: Any) -> Verdict:
 
 def evaluate(inputs: EvalInputs) -> Verdict:
     """纯函数判定：无 IO、同输入必同输出。"""
-    # --- 缺陷②修复：最新轮损坏 → blocked（不得拿旧轮数据充当最新结论） ---
+    # ======================== 阻塞前置检查（三道） ========================
+
+    # 【缺陷②修复】最新轮损坏 → blocked。
+    # 判据：目录中最大轮号（含损坏轮）落在 corrupt_rounds 内。
+    # 为何必须 blocked：旧实现在此静默跳过，拿上一轮数据充当最新结论且退出码 0，
+    # 自动化不会停——例如第 5 轮复测结果写盘时进程被杀，会基于第 4 轮输出
+    # continue，第 5 轮工作全部丢失且无人知晓。中间轮损坏仍容忍（跳过 + 记录）。
     if (
         inputs.latest_round_no is not None
         and inputs.latest_round_no in inputs.corrupt_rounds
@@ -298,25 +347,35 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             latest_round_no=n,
         )
 
+    # baseline 不可用 → blocked。它提供对比锚点（throughput_median）与循环参数
+    # （user_goal），缺失时所有收益计算都无从比较。
     if inputs.baseline is None or inputs.baseline_missing:
         return _blocked("baseline/baseline.json 缺失、不可读或 schema 不合法", inputs)
 
+    # 无任何可判定的轮 → blocked。注意"轮目录存在"不等于"轮可判定"：
+    # aborted 轮与 schema 不合法轮都不计入 done。
     done = _completed(inputs.rounds)
     if not done:
         return _blocked(
             "无任何已完成复测的轮（round-N.json 缺失或 schema 不合法）", inputs
         )
 
+    # ======================== 状态推导 ========================
+
     params = _resolve_loop_params(inputs)
-    latest = done[-1]
+    latest = done[-1]  # 依赖 collect() 的数字排序；缺陷①修复前这里会取错轮
     eff = _last_effective(inputs.rounds)
     effective_round = eff.round_no if eff else 0
+    # 回退目标 = 上一生效态的 commit；无 keep 轮时回落 baseline 的 base_commit
     effective_commit = (eff.raw if eff else {}).get(
         "effective_commit"
     ) or inputs.baseline.get("base_commit")
+    # 累计收益按**生效态**计（多轮 keep 的收益累积 vs baseline），不是最新轮——
+    # 最新轮可能待回退。无 keep 轮时退化为最新轮（首轮场景）。
     cumulative_gain = (eff or latest).e2e.get("gain_vs_baseline_pct")
 
-    # 无进展计数：从最新往前数连续增量 ≤ 阈值的已完成轮（回退轮也计入）
+    # 无进展计数：从最新往前数**连续**增量 ≤ 阈值的已完成轮，遇到一个超阈值即中断。
+    # 回退轮也计入——回退本身就是"这一轮没带来进展"的证据（现网语义）。
     no_gain_count = 0
     for item in reversed(done):
         if item.e2e.get("gain_vs_last_effective_pct", 0) <= _threshold_for(
@@ -328,25 +387,36 @@ def evaluate(inputs: EvalInputs) -> Verdict:
 
     latest_e2e = latest.e2e
     latest_threshold = _threshold_for(params, latest.round_no)
+    # 增量口径：vs 上一生效态（回退与无进展判定用）；累计口径：vs baseline（达标判定用）
     latest_gain = latest_e2e.get("gain_vs_last_effective_pct", 0)
+    # comparable 缺省为 True：现网产物无此字段，不能因缺省而全判不可比
     comparable = latest_e2e.get("comparable", True)
 
-    # --- 三值判定：rollback / needs_review / keep ---
-    # 回退条件沿用现网口径：**增量 < 0 即回退**（不引入噪声带，口径变更需另行评审）
+    # ======================== 本轮处置：三值判定 ========================
+
+    # 回退条件（三者任一）。沿用现网口径：**增量 < 0 即回退**，不引入噪声带——
+    # 噪声裁决在 comparable 一侧（口径不符/噪声过大时上游置 comparable=false）。
+    # precision_pass 与 service_stable 的缺省值为 False：schema 已强制必填，
+    # 此处取 False 是防御性兜底（宁可回退，不替数据做乐观假设）。
     need_rollback = (
         latest_gain < 0
         or not latest_e2e.get("precision_pass", False)
         or not latest_e2e.get("service_stable", False)
     )
-    # fail-closed：不可比一律不计入收益（不受 needs_review_policy 影响）
+    # fail-closed：口径不可比（bench_lock 不符 / 轮间噪声过大 / 数据缺失）时
+    # 一律不计入收益，**不受 needs_review_policy 影响**——该开关只决定处置方式
+    # （回退还是保留），不决定"算不算收益"。
     needs_review = not comparable
 
     round_directive: dict | None = None
+    # 仅对**待决轮**（action=null）给出处置指令；已回填 action 的轮是历史，不再改判
     if latest.action is None:
         if need_rollback:
+            # 回退目标是上一生效态而非 baseline——多轮累积的收益不能因一轮失败清零
             directive = "rollback"
             note = "回退到上一生效态（非 baseline）；round-N 产物保留，action 字段回填后重跑判定"
         elif needs_review:
+            # 第三态：数据说不清。默认按 rollback 处置（保守），可配 keep
             directive = (
                 "rollback" if params.needs_review_policy == "rollback" else "keep"
             )
@@ -363,6 +433,8 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             "note": note,
         }
 
+    # 待回退时，停止类 verdict 一律加 rollback_then_ 前缀——语义是"先回退再停"，
+    # 避免坏改动留在生效态上收工
     rollback_pending = (
         round_directive is not None and round_directive["directive"] == "rollback"
     )
@@ -378,6 +450,7 @@ def evaluate(inputs: EvalInputs) -> Verdict:
         "user_goal_pct": params.goal_pct,
         "max_rounds": params.max_rounds,
     }
+    # 以下字段仅在非默认/异常情形出现，保证默认模式下输出与现网逐字段一致
     if params.keep_threshold_mode != "fixed":
         state["keep_threshold_mode"] = params.keep_threshold_mode
         state["keep_threshold_pct"] = latest_threshold
@@ -395,7 +468,12 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             warnings=inputs.warnings,
         )
 
-    # --- 停止条件（优先级从高到低） ---
+    # ======================== 停止条件（优先级从高到低） ========================
+    # 顺序即优先级，先命中者返回。优先级设计：目标达成 > 收益枯竭 > 候选枯竭 >
+    # 轮数兜底——先看"是否已经成功"，再看"是否还值得继续"，最后才是硬上限。
+
+    # ① 目标达成：按**生效态累计**收益判（多轮 keep 累积 vs baseline），
+    # 不要求单轮达标——单轮通常只贡献部分收益。严格大于，等于不算达成。
     if cumulative_gain is not None and cumulative_gain > params.goal_pct:
         return finish(
             prefix + "stop_goal_reached",
@@ -403,6 +481,8 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             f"{cumulative_gain:+.1f}% > 目标 {params.goal_pct}%",
         )
 
+    # ② 收益枯竭：连续 no_gain_rounds 轮（默认 3）增量 ≤ 阈值。
+    # 防的是"还能跑但不值得跑"——继续投入产出比过低。
     if no_gain_count >= params.no_gain_rounds:
         return finish(
             prefix + "stop_no_gain",
@@ -410,6 +490,9 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             f"（阈值 {params.no_gain_rounds} 轮）",
         )
 
+    # ③ 候选枯竭：最新轮归因后无可落地候选。
+    # 判据严格等于 0（数组写法已在 schema 层折算为长度）；字段缺失时 schema
+    # 已拦为 blocked——旧实现因该字段非必填而使本条**永不触发**，循环空转到轮数上限。
     remaining, _ = schema.normalize_candidates_remaining(
         latest.raw.get("candidates_remaining")
     )
@@ -418,6 +501,7 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             prefix + "stop_exhausted", "最新轮归因后无可落地候选（候选池耗尽）"
         )
 
+    # ④ 轮数上限：兜底防预算失控。按**已完成轮数**（done）计，不含 aborted 轮。
     if len(done) >= params.max_rounds:
         return finish(
             prefix + "stop_max_rounds",
@@ -425,13 +509,16 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             "（可经 e2e_config.yaml 覆盖）",
         )
 
-    # --- 继续 ---
+    # ======================== 继续：下一轮 ========================
+
+    # 待回退但未触发任何停止条件 → 先回退，再继续下一轮
     if rollback_pending:
         return finish(
             "rollback_then_continue",
             f"round-{latest.round_no} 增量 {latest_gain:+.1f}% / 精度 "
             f"{'pass' if latest_e2e.get('precision_pass') else 'FAIL'} → 回退后继续",
         )
+    # needs_review 且策略为 keep：保留改动但明示收益不可信
     if (
         round_directive is not None
         and round_directive["directive"] == "keep"
