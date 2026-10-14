@@ -399,15 +399,15 @@ def test_procfs_treats_zombie_as_dead():
     try:
         time.sleep(0.3)
         assert _pid_alive(pid) is False, "/proc 路径应把僵尸判为已死"
-        assert _pid_alive_posix(pid) is True, "信号探测会误判存活——这正是走 /proc 的理由"
+        assert _pid_alive_posix(pid) is True, (
+            "信号探测会误判存活——这正是走 /proc 的理由"
+        )
     finally:
         os.waitpid(pid, 0)
     assert _pid_alive(pid) is False
 
 
-@pytest.mark.skipif(
-    not Path("/proc").is_dir(), reason="需要 Linux 的 /proc"
-)
+@pytest.mark.skipif(not Path("/proc").is_dir(), reason="需要 Linux 的 /proc")
 def test_procfs_parses_comm_with_spaces_and_parens():
     """/proc/<pid>/stat 的 comm 字段可能含空格与括号，须从末个 ')' 右侧切分。"""
     from msagent.tuner_orchestrator.state.reconcile import _pid_alive_procfs

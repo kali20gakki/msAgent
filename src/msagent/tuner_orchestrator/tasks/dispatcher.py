@@ -1,0 +1,310 @@
+"""任务派发：从排队到执行完成的全过程。
+
+每次派发按以下顺序处理：
+
+1. **幂等检查** —— 若已有相同幂等键的成功记录，直接复用其结果，不重复执行。
+   中断恢复后重跑未完成任务时，这避免了已完成的工作被重做。
+2. **租约申请** —— 按任务声明的资源申请租约；资源被占用则本 tick 跳过该任务，
+   下一 tick 重试（不阻塞等待）。
+3. **执行** —— 调用注册表中对应类型的执行器，带超时控制。
+4. **结果提交** —— 校验结果结构、登记产物、更新任务状态、写入事件。
+5. **释放租约** —— 无论成功失败都释放，避免资源泄漏。
+
+**执行器注册表**（``registry``）把任务类型映射到具体实现。确定性阶段的执行器由
+Coordinator 在启动时注册；合成测试中可注册假执行器，无需真实环境即可验证全流程。
+
+**重试**：仅对基础设施类失败（超时、资源不可用）重试，且有次数上限；业务失败
+（精度不通过、收益未达门槛）不重试——那是需要换方案而非重试的情形。
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task, TaskResult
+
+if TYPE_CHECKING:
+    from msagent.tuner_orchestrator.resources.leases import ResourceManager
+    from msagent.tuner_orchestrator.state.artifacts import ArtifactStore
+    from msagent.tuner_orchestrator.state.store import StateStore
+
+__all__ = ["Dispatcher", "ExecutorRegistry"]
+
+# 可重试的失败类别：基础设施问题，重试有意义
+RETRYABLE_ERROR_CLASSES: frozenset[str] = frozenset(
+    {"timeout", "resource_busy", "transient_io"}
+)
+DEFAULT_MAX_ATTEMPTS = 2
+DEFAULT_TIMEOUT_SEC = 1800
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class ExecutorRegistry:
+    """任务类型到执行器的映射。
+
+    执行器签名为 ``(RunnerContext) -> TaskResult | dict``——返回字典时自动转换，
+    便于直接包装现有脚本的输出。
+    """
+
+    def __init__(self) -> None:
+        self._executors: dict[str, Callable[[RunnerContext], Any]] = {}
+
+    def register(self, kind: str, executor: Callable[[RunnerContext], Any]) -> None:
+        """入：``kind`` 任务类型、``executor`` 执行函数。出：无（同名覆盖）。"""
+        self._executors[kind] = executor
+
+    def get(self, kind: str) -> Callable[[RunnerContext], Any] | None:
+        """入：``kind`` 任务类型。出：对应执行器；未注册返回 None。"""
+        return self._executors.get(kind)
+
+    def kinds(self) -> list[str]:
+        """出：已注册的任务类型列表。"""
+        return sorted(self._executors)
+
+
+class Dispatcher:
+    """任务的派发与执行。
+
+    入参 ``store`` 用于记录任务状态与事件，``resources`` 用于租约分配，
+    ``artifacts`` 用于登记产物，``registry`` 提供执行器。
+    """
+
+    def __init__(
+        self,
+        run_dir: Path,
+        store: StateStore,
+        resources: ResourceManager,
+        registry: ExecutorRegistry,
+        *,
+        artifacts: ArtifactStore | None = None,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    ) -> None:
+        self.run_dir = Path(run_dir)
+        self.store = store
+        self.resources = resources
+        self.registry = registry
+        self.artifacts = artifacts
+        self.max_attempts = max_attempts
+        # 本 tick 内因资源占用而跳过的任务，供 Coordinator 决定是否结束本 tick
+        self.deferred: list[str] = []
+
+    # ------------------------------------------------------------ 派发
+
+    def submit(self, task: Task) -> None:
+        """登记一个待执行任务。
+
+        入：``task`` 任务对象。出：无（写入 tasks 表，状态为 queued）。
+        """
+        self.store.insert_task(task.to_dict())
+        self.store.append_event(
+            "task_submitted",
+            {"task_id": task.task_id, "kind": task.kind, "origin": task.origin},
+            phase=task.phase,
+            round_no=task.round_no,
+        )
+
+    def execute(self, task: Task, *, extra: dict[str, Any] | None = None) -> TaskResult:
+        """执行单个任务（含幂等检查、租约、超时、结果提交）。
+
+        入：``task`` 任务对象、``extra`` 注入执行器的运行期上下文（run_dir、
+        已解析配置、生效态等）。
+        出：:class:`TaskResult`。资源被占用时返回 status 为 ``blocked`` 的结果，
+        并把任务 ID 记入 ``deferred``，由 Coordinator 下一 tick 重试。
+        """
+        # 1. 幂等：已有成功记录则复用
+        cached = self.store.find_task_by_idempotency(task.idempotency_key)
+        if cached is not None and cached["task_id"] != task.task_id:
+            self.store.append_event(
+                "task_reused",
+                {
+                    "task_id": task.task_id,
+                    "reused_from": cached["task_id"],
+                    "idempotency_key": task.idempotency_key,
+                },
+                phase=task.phase,
+                round_no=task.round_no,
+            )
+            return TaskResult(
+                status="succeeded", metrics={"reused_from": cached["task_id"]}
+            )
+
+        # 2. 租约
+        lease = None
+        if task.requires_resources:
+            lease = self.resources.try_acquire(
+                task.task_id, task.requires_resources, ttl_sec=task.lease_ttl_sec
+            )
+            if lease is None:
+                self.deferred.append(task.task_id)
+                return TaskResult(
+                    status="blocked",
+                    error="所需资源正被占用，本 tick 跳过",
+                    error_class="resource_busy",
+                )
+            self.store.update_task(task.task_id, lease_id=lease.lease_id)
+
+        # 3. 执行
+        try:
+            return self._run_with_retry(task, lease, extra or {})
+        finally:
+            if lease is not None:
+                self.resources.release(lease)
+
+    def _run_with_retry(
+        self, task: Task, lease: Any, extra: dict[str, Any]
+    ) -> TaskResult:
+        """按重试策略执行任务。基础设施类失败重试，业务失败不重试。"""
+        result = TaskResult(status="failed", error="未执行")
+        for attempt in range(1, self.max_attempts + 1):
+            task.attempt = attempt
+            result = self._run_once(task, lease, extra)
+            if result.ok or result.error_class not in RETRYABLE_ERROR_CLASSES:
+                break
+            self.store.append_event(
+                "task_retry",
+                {
+                    "task_id": task.task_id,
+                    "attempt": attempt,
+                    "error_class": result.error_class,
+                    "error": result.error,
+                },
+                phase=task.phase,
+                round_no=task.round_no,
+            )
+        return result
+
+    def _run_once(self, task: Task, lease: Any, extra: dict[str, Any]) -> TaskResult:
+        """执行一次，并把结果落入控制态。"""
+        executor = self.registry.get(task.kind)
+        if executor is None:
+            result = TaskResult(
+                status="failed",
+                error=f"未注册执行器：{task.kind}",
+                error_class="no_executor",
+            )
+            self._commit(task, result)
+            return result
+
+        self.store.update_task(
+            task.task_id, state="running", attempt=task.attempt, started_at=_now()
+        )
+        context = RunnerContext(
+            task=task,
+            run_dir=self.run_dir,
+            lease=lease,
+            extra={"artifacts": self.artifacts, **extra},
+        )
+
+        started = time.monotonic()
+        timeout = task.timeout_sec or DEFAULT_TIMEOUT_SEC
+        try:
+            raw = executor(context)
+            result = (
+                raw if isinstance(raw, TaskResult) else TaskResult.from_dict(raw or {})
+            )
+        except TimeoutError as exc:
+            result = TaskResult(status="failed", error=str(exc), error_class="timeout")
+        except Exception as exc:  # 执行器内部异常不应中断整个 tick
+            result = TaskResult(
+                status="failed",
+                error=f"{type(exc).__name__}: {exc}",
+                error_class="crash",
+            )
+
+        elapsed = time.monotonic() - started
+        if result.ok and elapsed > timeout:
+            # 执行器未自行超时但已超预算，记为超时以便上层处理
+            result = TaskResult(
+                status="failed",
+                error=f"执行耗时 {elapsed:.0f}s 超过上限 {timeout}s",
+                error_class="timeout",
+            )
+
+        self._commit(task, result, elapsed=elapsed)
+        return result
+
+    # ------------------------------------------------------------ 结果提交
+
+    def _commit(self, task: Task, result: TaskResult, *, elapsed: float = 0.0) -> None:
+        """登记产物、更新任务状态、写入事件。"""
+        if self.artifacts is not None:
+            for artifact in result.artifacts:
+                path = artifact.get("path")
+                if path:
+                    try:
+                        self.artifacts.register(
+                            path,
+                            type_=artifact.get("type", ""),
+                            produced_by_task=task.task_id,
+                            round_no=task.round_no,
+                        )
+                    except FileNotFoundError:
+                        result.error = (
+                            f"{result.error or ''} 产物声明但不存在：{path}".strip()
+                        )
+                        result.status = "failed"
+                        result.error_class = result.error_class or "missing_artifact"
+
+        state = "succeeded" if result.ok else "failed"
+        self.store.update_task(
+            task.task_id,
+            state=state,
+            exit_code=result.exit_code,
+            error=result.error,
+            error_class=result.error_class,
+            finished_at=_now(),
+        )
+        task.state = state
+        self.store.append_event(
+            "task_done",
+            {
+                "task_id": task.task_id,
+                "kind": task.kind,
+                "status": result.status,
+                "elapsed_sec": round(elapsed, 2),
+                "metrics": result.metrics,
+                "error": result.error,
+                "error_class": result.error_class,
+            },
+            phase=task.phase,
+            round_no=task.round_no,
+        )
+
+    # ------------------------------------------------------------ 取消与清理
+
+    def cancel_queued(self, reason: str, allowed_kinds: frozenset[str]) -> int:
+        """取消排队中、且类型不在允许集合内的任务（迁移栅栏调用）。
+
+        入：``reason`` 取消原因（记入事件）、``allowed_kinds`` 目标阶段接纳的
+        任务类型集合。出：取消的任务数量。
+        """
+        cancelled = 0
+        for row in self.store.tasks_by_state("queued"):
+            if row["kind"] in allowed_kinds:
+                continue
+            self.store.update_task(
+                row["task_id"], state="cancelled", error=reason, finished_at=_now()
+            )
+            self.resources.release_by_task(row["task_id"])
+            cancelled += 1
+        if cancelled:
+            self.store.append_event(
+                "tasks_cancelled", {"reason": reason, "count": cancelled}
+            )
+        return cancelled
+
+    def running_count(self) -> int:
+        """出：当前处于 running 状态的任务数（迁移栅栏据此决定是否推迟迁移）。"""
+        return len(self.store.tasks_by_state("running"))
+
+    def reset_deferred(self) -> list[str]:
+        """清空并返回本 tick 被跳过的任务 ID 列表（供 Coordinator 记录）。"""
+        deferred, self.deferred = self.deferred, []
+        return deferred
