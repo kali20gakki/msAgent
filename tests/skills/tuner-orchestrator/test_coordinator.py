@@ -271,20 +271,29 @@ def test_init_plans_nothing():
 
 
 def test_preflight_resolves_before_checking_env(tmp_path):
-    """先解析配置再检查环境：后续阶段的全部参数都来自解析结果。"""
-    context = make_plan_context(tmp_path, pm.PREFLIGHT)
-    assert kinds_of(handlers.plan_tasks(context)) == ["env.resolve"]
-    context.store.close()
+    """按"解析配置 → 核对环境事实 → 检查 AISBench"推进。
 
-    context = make_plan_context(tmp_path, pm.PREFLIGHT, done=[("env.resolve", 1)])
-    assert kinds_of(handlers.plan_tasks(context)) == ["env.check_aisbench"]
-    context.store.close()
+    解析须最先完成：后续阶段的全部参数都来自它，环境核对也要用其中的模型路径与端口。
+    """
+    progress: list[tuple[str, int]] = []
+    for step in ("env.resolve", "env.preflight_check", "env.check_aisbench"):
+        context = make_plan_context(tmp_path, pm.PREFLIGHT, done=list(progress))
+        planned = kinds_of(handlers.plan_tasks(context))
+        context.store.close()
+        assert planned == [step], f"进度 {progress} 下应派 {step}，实际 {planned}"
+        _bump(progress, step)
 
 
 def test_preflight_plans_nothing_when_complete(tmp_path):
-    """两步都完成后不再派任务，交由出口谓词判断能否迁移。"""
+    """三步都完成后不再派任务，交由出口谓词判断能否迁移。"""
     context = make_plan_context(
-        tmp_path, pm.PREFLIGHT, done=[("env.resolve", 1), ("env.check_aisbench", 1)]
+        tmp_path,
+        pm.PREFLIGHT,
+        done=[
+            ("env.resolve", 1),
+            ("env.preflight_check", 1),
+            ("env.check_aisbench", 1),
+        ],
     )
     assert handlers.plan_tasks(context) == []
     context.store.close()
@@ -838,3 +847,202 @@ def test_every_phase_has_a_plan_decision(tmp_path, phase):
     planned = handlers.plan_tasks(context)
     context.store.close()
     assert isinstance(planned, list)
+
+
+# ---------------------------------------------------------------- 环境事实预检
+
+
+def test_preflight_check_writes_report_with_real_facts(tmp_path):
+    """环境事实由 env.preflight_check 实际查明后落盘。
+
+    模型路径是否存在、工具是否齐备、端口是否可用这三项无法从其他产物推导，而
+    PF-2/PF-3/PF-5 门禁依赖它们；没有这一步，真机上预检必然阻塞。
+    """
+    from msagent.tuner_orchestrator.executors import env
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    resolved = {**RESOLVED, "model_path": str(model_dir), "port": 18991}
+    deps = ExecutorDeps(run_dir=run_dir, scripts=FakeScripts())
+    task = Task(
+        task_id="t1",
+        kind="env.preflight_check",
+        params={"resolved": resolved, "tools": ["python"]},
+    )
+    result = env.preflight_check(
+        RunnerContext(task=task, run_dir=run_dir, extra={}), deps
+    )
+
+    assert result.ok
+    assert result.artifacts[0]["path"] == "baseline/preflight_report.json"
+    report = json.loads(
+        (run_dir / "baseline" / "preflight_report.json").read_text(encoding="utf-8")
+    )
+    assert report["model_path_exists"] is True
+    assert report["port_available"] is True
+    assert report["profiler_enabled"] is True
+
+
+def test_preflight_check_reports_failures_as_success(tmp_path):
+    """事实不成立仍按任务成功落盘：该报告是门禁的输入，判断归谓词。"""
+    from msagent.tuner_orchestrator.executors import env
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    resolved = {**RESOLVED, "model_path": str(tmp_path / "缺失"), "port": 18992}
+    deps = ExecutorDeps(run_dir=run_dir, scripts=FakeScripts())
+    task = Task(
+        task_id="t1",
+        kind="env.preflight_check",
+        params={"resolved": resolved, "tools": ["绝对不存在的工具"]},
+    )
+    result = env.preflight_check(
+        RunnerContext(task=task, run_dir=run_dir, extra={}), deps
+    )
+    assert result.ok, "检查本身做成了，故任务成功"
+    assert result.metrics["model_path_exists"] is False
+    assert result.metrics["tools_available"] is False
+    assert result.metrics["tools_missing"] == ["绝对不存在的工具"]
+
+
+def test_preflight_check_detects_occupied_port(tmp_path):
+    """端口占用以实际绑定判断：端口可能被其他用户的进程占用，进程表不一定可见。"""
+    import socket
+
+    from msagent.tuner_orchestrator.executors import env
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held:
+        held.bind(("127.0.0.1", 0))
+        held.listen(1)
+        port = held.getsockname()[1]
+        task = Task(
+            task_id="t1",
+            kind="env.preflight_check",
+            params={"resolved": {**RESOLVED, "port": port}, "tools": []},
+        )
+        result = env.preflight_check(
+            RunnerContext(task=task, run_dir=run_dir, extra={}),
+            ExecutorDeps(run_dir=run_dir, scripts=FakeScripts()),
+        )
+    assert result.metrics["port_available"] is False
+
+
+def test_preflight_stays_before_checks_are_done(tmp_path):
+    """环境事实尚未查明时停留本阶段，不判阻塞。
+
+    BLOCKED 的含义是"需人工介入"，不是"还没做完"；混淆会使刚进入阶段、任务
+    尚未派出就被判阻塞。
+    """
+    from msagent.tuner_orchestrator.phases.predicates import decide_next_phase
+
+    assert decide_next_phase({"phase": pm.PREFLIGHT, "round_no": 1}) is None
+    assert (
+        decide_next_phase(
+            {"phase": pm.PREFLIGHT, "round_no": 1, "resolved_present": True}
+        )
+        is None
+    ), "已解析但尚未核对环境时同样停留"
+
+
+def test_preflight_blocks_after_checks_fail(tmp_path):
+    """环境事实已查明且不通过时才判阻塞，并列出未过的门禁编号。"""
+    from msagent.tuner_orchestrator.phases.predicates import decide_next_phase
+
+    decision = decide_next_phase(
+        {
+            "phase": pm.PREFLIGHT,
+            "round_no": 1,
+            "resolved_present": True,
+            "resolved_has_serve_command": True,
+            "preflight_checked": True,
+            "model_path_exists": False,
+            "tools_available": True,
+            "port_available": True,
+            "resolved_npu_devices": "0,1",
+            "profiler_enabled": True,
+        }
+    )
+    assert decision is not None
+    assert decision.blocked_reason == "BLOCKED_ENV"
+    assert "PF-2" in decision.detail
+
+
+def test_loop_reaches_baseline_without_injected_facts(tmp_path):
+    """不注入任何谓词覆盖项，循环也能靠实际查到的环境事实走到基线阶段。
+
+    这是真机可跑通的最小证明：三项环境事实全部由 env.preflight_check 查明。
+    """
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    resolved = {
+        **RESOLVED,
+        "model_path": str(model_dir),
+        "port": 18993,
+        "aisbench_args": {**RESOLVED["aisbench_args"], "port": 18993},
+    }
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=FakeScripts({"resolve_e2e_config.py": resolve_behavior(resolved)}),
+        services=FakeService(),
+        http_post=lambda url, timeout: 200,
+    )
+    coordinator = Coordinator(
+        run_dir,
+        "tuner-demo",
+        params={
+            "intent": INTENT,
+            "intent_mode": "full_loop",
+            "tools": ["python"],
+            "health_timeout_sec": 0.01,
+        },
+        deps=deps,
+    )
+    try:
+        coordinator.run(max_ticks=6)
+        transitions = [(h["from"], h["to"]) for h in coordinator.machine.state.history]
+        assert (pm.PREFLIGHT, pm.BASELINE) in transitions
+        assert (run_dir / "baseline" / "preflight_report.json").is_file()
+    finally:
+        coordinator.close()
+
+
+def test_preflight_check_reads_resolved_from_disk(tmp_path):
+    """未传入已解析配置时从 baseline/resolved.json 读取，不要求调用方重复携带。"""
+    from msagent.tuner_orchestrator.executors import env
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "baseline").mkdir(parents=True)
+    (run_dir / "baseline" / "resolved.json").write_text(
+        json.dumps({**RESOLVED, "port": 18994}, ensure_ascii=False), encoding="utf-8"
+    )
+    task = Task(task_id="t1", kind="env.preflight_check", params={"tools": []})
+    result = env.preflight_check(
+        RunnerContext(task=task, run_dir=run_dir, extra={}),
+        ExecutorDeps(run_dir=run_dir, scripts=FakeScripts()),
+    )
+    assert result.ok and result.metrics["port"] == 18994
+
+
+def test_preflight_check_fails_without_resolved(tmp_path):
+    """配置既未传入也读不到时判契约失败，不以空配置继续核对。"""
+    from msagent.tuner_orchestrator.executors import env
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    task = Task(task_id="t1", kind="env.preflight_check", params={})
+    result = env.preflight_check(
+        RunnerContext(task=task, run_dir=run_dir, extra={}),
+        ExecutorDeps(run_dir=run_dir, scripts=FakeScripts()),
+    )
+    assert result.status == "failed" and result.error_class == "contract_violation"

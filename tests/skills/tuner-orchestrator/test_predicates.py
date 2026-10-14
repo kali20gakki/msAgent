@@ -155,6 +155,7 @@ def test_preflight_blocks_on_env_failure():
             pm.PREFLIGHT,
             resolved_present=True,
             resolved_has_serve_command=True,
+            preflight_checked=True,
             model_path_exists=False,
             tools_available=True,
             resolved_npu_devices="0,1",

@@ -13,6 +13,9 @@
 
 from __future__ import annotations
 
+import json
+import shutil
+from pathlib import Path
 from typing import Any
 
 from msagent.tuner_orchestrator.executors.base import (
@@ -25,14 +28,23 @@ from msagent.tuner_orchestrator.executors.base import (
 )
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
-__all__ = ["check_aisbench", "profiler_enabled", "register", "resolve"]
+__all__ = [
+    "check_aisbench",
+    "preflight_check",
+    "profiler_enabled",
+    "register",
+    "resolve",
+]
 
 E2E_SKILL = "vllm-operator-e2e-test"
 RESOLVED_REL_PATH = "baseline/resolved.json"
+PREFLIGHT_REPORT_REL_PATH = "baseline/preflight_report.json"
 PREFLIGHT_LOG_REL_PATH = "state/preflight.log"
 # 服务启动参数中启用采集能力的开关。采集窗口的起止请求依赖它，而它只能在启动时
 # 指定——基线与采集复用同一服务实例，启动后无法补加。
 PROFILER_FLAG = "--profiler-config"
+# 预检必须可用的命令行工具
+REQUIRED_TOOLS = ("vllm", "npu-smi")
 
 
 def profiler_enabled(resolved: dict[str, Any]) -> bool:
@@ -109,6 +121,86 @@ def resolve(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     )
 
 
+def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """核对环境事实并落盘预检报告。
+
+    入：``context.task.params`` 支持 ``resolved``（已解析配置，缺省时从
+    ``baseline/resolved.json`` 读取）、``tools``（需核对的命令行工具，默认 vllm 与
+    npu-smi）。
+    出：产物为 ``baseline/preflight_report.json``，含模型路径是否存在、工具是否齐备、
+    端口是否可用三项事实；任一项不成立**仍按成功落盘**——该报告是 PF-2/PF-3/PF-5
+    门禁的输入，判断归谓词，此处只负责把事实查清。
+
+    任务失败仅指检查本身没做成（如配置不可读）。
+    """
+    params: dict[str, Any] = context.task.params
+    resolved = params.get("resolved") or _load_resolved(deps)
+    if not isinstance(resolved, dict):
+        return failed("缺少已解析配置，无法核对环境", ERROR_CONTRACT)
+
+    model_path = str(resolved.get("model_path") or "")
+    tools = tuple(params.get("tools") or REQUIRED_TOOLS)
+    port = int(resolved.get("port") or 0)
+
+    missing_tools = [name for name in tools if shutil.which(name) is None]
+    report = {
+        "model_path": model_path,
+        "model_path_exists": bool(model_path) and Path(model_path).exists(),
+        "tools_checked": list(tools),
+        "tools_missing": missing_tools,
+        "tools_available": not missing_tools,
+        "port": port,
+        "port_available": _port_available(port),
+        "npu_devices": resolved.get("npu_devices"),
+        "profiler_enabled": profiler_enabled(resolved),
+    }
+
+    output_path = deps.run_dir / PREFLIGHT_REPORT_REL_PATH
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return succeeded(
+        artifacts=[artifact(PREFLIGHT_REPORT_REL_PATH, "preflight_report")],
+        metrics=report,
+        evidence=[
+            {
+                "path": PREFLIGHT_REPORT_REL_PATH,
+                "fields": ["model_path_exists", "tools_available", "port_available"],
+            }
+        ],
+    )
+
+
+def _load_resolved(deps: ExecutorDeps) -> dict[str, Any] | None:
+    """入：``deps`` 共用依赖。出：``baseline/resolved.json`` 的内容；不可读时为 None。"""
+    path = deps.run_dir / RESOLVED_REL_PATH
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _port_available(port: int) -> bool:
+    """入：``port`` 端口号。出：该端口当前是否可绑定。
+
+    以实际绑定判断而非查进程表：端口可能被本机其他用户的进程占用，进程表不一定
+    可见，而绑定失败是确定的。
+    """
+    if port <= 0:
+        return False
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
 def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """核对 AISBench 运行环境。
 
@@ -140,4 +232,5 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 def register(registry: Any, deps: ExecutorDeps) -> None:
     """入：``registry`` 执行器注册表、``deps`` 共用依赖。出：无（登记本模块的动作）。"""
     registry.register("env.resolve", lambda ctx: resolve(ctx, deps))
+    registry.register("env.preflight_check", lambda ctx: preflight_check(ctx, deps))
     registry.register("env.check_aisbench", lambda ctx: check_aisbench(ctx, deps))

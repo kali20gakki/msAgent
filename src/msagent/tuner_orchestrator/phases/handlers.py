@@ -145,9 +145,10 @@ def _init(context: PlanContext) -> list[Task]:
 
 
 def _preflight(context: PlanContext) -> list[Task]:
-    """PREFLIGHT：解析配置 → 检查 AISBench 环境。
+    """PREFLIGHT：解析配置 → 核对环境事实 → 检查 AISBench 环境。
 
-    解析须先完成——后续两个阶段的全部参数都来自它。
+    解析须先完成——后续两个阶段的全部参数都来自它，环境核对也要用其中的模型路径
+    与端口。
     """
     if not context.done("env.resolve"):
         return [
@@ -158,6 +159,16 @@ def _preflight(context: PlanContext) -> list[Task]:
                     "npu_devices": context.params.get("npu_devices"),
                     "port": context.params.get("port"),
                     "cwd": context.params.get("cwd"),
+                },
+            )
+        ]
+    if not context.done("env.preflight_check"):
+        return [
+            context.task(
+                "env.preflight_check",
+                {
+                    "resolved": context.resolved,
+                    "tools": context.params.get("tools"),
                 },
             )
         ]

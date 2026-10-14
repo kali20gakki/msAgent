@@ -118,6 +118,16 @@ def freeze_predicate_inputs(
             str(item) == "--profiler-config" for item in command
         )
 
+    # 环境事实（模型路径、工具、端口）由 env.preflight_check 查明后落盘，
+    # 此处只读取——冻结输入一律来自产物，判定才可离线重放
+    preflight = _json_or_none(baseline_dir / "preflight_report.json")
+    inputs["preflight_checked"] = preflight is not None
+    if preflight:
+        inputs["model_path_exists"] = bool(preflight.get("model_path_exists"))
+        inputs["tools_available"] = bool(preflight.get("tools_available"))
+        inputs["port_available"] = bool(preflight.get("port_available"))
+        inputs["tools_missing"] = preflight.get("tools_missing") or []
+
     # --- BASELINE ---
     baseline = _json_or_none(baseline_dir / "baseline.json")
     inputs["baseline_present"] = baseline is not None
@@ -281,6 +291,11 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
             inputs,
             detail="外部 profiling 交付件校验通过；本 run 无基线与同口径复验能力",
         )
+    # 配置尚未解析、或环境事实尚未查明时停留本阶段：BLOCKED 的含义是"需人工介入"，
+    # 不是"还没做完"。两者混淆会让刚进入阶段、任务尚未派出就被判阻塞。
+    if not inputs.get("resolved_present") or not inputs.get("preflight_checked"):
+        return None
+
     gates = {
         "PF-1": bool(inputs.get("resolved_present"))
         and bool(inputs.get("resolved_has_serve_command")),
