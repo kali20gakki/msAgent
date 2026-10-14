@@ -169,6 +169,7 @@ def _preflight(context: PlanContext) -> list[Task]:
                 {
                     "resolved": context.resolved,
                     "tools": context.params.get("tools"),
+                    "dataset": context.params.get("custom_dataset_path"),
                 },
             )
         ]
@@ -216,7 +217,9 @@ def _baseline(context: PlanContext) -> list[Task]:
                     resources=["service"],
                 )
             ]
-        # 未提供问答数据集时跳过精度底座，由 BL-2 门禁拦住并说明原因
+        # 走到此处说明未提供问答数据集。正常流程不会出现——PF-8 在预检阶段即已
+        # 拦住，故此处不再派 golden 而继续推进 perf；若最终仍缺精度底座，BL-2 会在
+        # 基线摘要组装完成后指出。
 
     perf_done = context.count("bench.perf")
     if perf_done < PERF_ROUNDS:

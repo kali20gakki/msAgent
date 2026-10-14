@@ -156,6 +156,8 @@ def test_preflight_blocks_on_env_failure():
             resolved_present=True,
             resolved_has_serve_command=True,
             preflight_checked=True,
+            aisbench_env_ok=True,
+            dataset_present=True,
             model_path_exists=False,
             tools_available=True,
             resolved_npu_devices="0,1",
@@ -172,6 +174,8 @@ def test_baseline_requires_three_perf_rounds():
     common = dict(
         service_healthy=True,
         serve_pid_present=True,
+        # baseline.json 已组装，表示本阶段工作已结束；缺它则按"度量尚未跑完"停留
+        baseline_present=True,
         baseline_golden_present=True,
         baseline_schema_ok=True,
         baseline_has_bench_lock=True,

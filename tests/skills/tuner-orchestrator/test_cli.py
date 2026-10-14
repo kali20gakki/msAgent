@@ -453,3 +453,96 @@ def test_handoff_phase_advances_once_artifacts_appear(tmp_path):
         assert outcome.transition is not None
     finally:
         coordinator.close()
+
+
+def test_run_inputs_are_persisted_inside_intent():
+    """run 级输入须写进 intent 内层，否则不会随控制态持久化。
+
+    此前 ``custom_dataset_path`` 与 ``config`` 写在 intent 的兄弟层：首次运行可用，
+    但 ``state/intent.json`` 不含它们，resume 读回后静默丢失，基线阶段会因缺精度
+    底座而阻塞。
+    """
+    import argparse
+
+    args = argparse.Namespace(
+        model="Qwen3-8B",
+        mode="full_loop",
+        goal=5.0,
+        budget_minutes=480.0,
+        config="/path/e2e.yaml",
+        dataset="/path/qa.jsonl",
+        npu_devices="0,1",
+        port=8000,
+        max_rounds=20,
+    )
+    params = tuner_cli._build_params(args)
+    intent = params["intent"]
+    assert intent["custom_dataset_path"] == "/path/qa.jsonl"
+    assert intent["config"] == "/path/e2e.yaml"
+    assert intent["npu_devices"] == "0,1"
+    assert intent["max_rounds"] == 20
+    # 顶层同源展开，供阶段处理器直接读取
+    assert params["custom_dataset_path"] == "/path/qa.jsonl"
+
+
+def test_resume_recovers_dataset_and_config(tmp_path):
+    """resume 从控制态读回的参数须与首次运行一致，含数据集与配置路径。"""
+    import argparse
+
+    args = argparse.Namespace(
+        model="Qwen3-8B",
+        mode="full_loop",
+        goal=5.0,
+        budget_minutes=480.0,
+        config="/path/e2e.yaml",
+        dataset="/path/qa.jsonl",
+        npu_devices="0,1",
+        port=8000,
+        max_rounds=20,
+    )
+    original = tuner_cli._build_params(args)
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="Qwen3-8B", intent=original["intent"], budget_minutes=480.0)
+    run = store.get_run()
+    store.close()
+
+    recovered = tuner_cli._params_from_run(run)
+    for key in ("custom_dataset_path", "config", "intent_mode", "max_rounds", "port"):
+        assert recovered[key] == original[key], f"{key} 恢复后应与首次运行一致"
+
+
+def test_intent_artifact_contains_dataset(tmp_path):
+    """落盘的 state/intent.json 须含数据集路径——它是 resume 的唯一来源。"""
+    import argparse
+
+    args = argparse.Namespace(
+        model="m",
+        mode="full_loop",
+        goal=5.0,
+        budget_minutes=1.0,
+        config="e2e.yaml",
+        dataset="/path/qa.jsonl",
+        npu_devices=None,
+        port=None,
+        max_rounds=20,
+    )
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    coordinator = Coordinator(
+        run_dir,
+        run_dir.name,
+        params=tuner_cli._build_params(args),
+        deps=ExecutorDeps(
+            run_dir=run_dir, scripts=FakeScripts(), services=FakeService()
+        ),
+    )
+    try:
+        intent = json.loads(
+            (run_dir / "state" / "intent.json").read_text(encoding="utf-8")
+        )
+        assert intent["custom_dataset_path"] == "/path/qa.jsonl"
+    finally:
+        coordinator.close()

@@ -330,8 +330,11 @@ def test_env_resolve_reports_script_failure(tmp_path):
     assert result.status == "failed" and result.error_class == "environment"
 
 
-def test_env_check_aisbench_failure_is_not_retried(tmp_path):
-    """AISBench 环境不可用归入环境类别：重试无意义，须先修环境。"""
+def test_env_check_aisbench_records_failure_as_fact(tmp_path):
+    """AISBench 不可用时按成功落盘并把事实并入预检报告，判断归 PF-7 门禁。
+
+    与本模块其余检查一致：执行器只查清事实，任务失败仅指检查本身没做成。
+    """
     from msagent.tuner_orchestrator.executors import env
 
     deps = make_deps(
@@ -339,7 +342,27 @@ def test_env_check_aisbench_failure_is_not_retried(tmp_path):
         FakeScripts({"check_aisbench_env.py": lambda a, o: (1, "", "缺少依赖")}),
     )
     result = env.check_aisbench(make_context("env.check_aisbench"), deps)
-    assert result.error_class == "environment"
+    assert result.ok, "检查执行成功，结论为不可用"
+    assert result.metrics["aisbench_env_ok"] is False
+    report = json.loads(
+        (deps.run_dir / "baseline" / "preflight_report.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert report["aisbench_env_ok"] is False
+
+
+def test_env_check_aisbench_merges_into_shared_report(tmp_path):
+    """检查结果并入已有报告而非覆盖：多个检查动作共享同一份产物。"""
+    from msagent.tuner_orchestrator.executors import env
+
+    deps = make_deps(tmp_path, FakeScripts())
+    report_path = deps.run_dir / "baseline" / "preflight_report.json"
+    write_json(report_path, {"model_path_exists": True, "port_available": True})
+    env.check_aisbench(make_context("env.check_aisbench"), deps)
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["model_path_exists"] is True, "既有字段不得被覆盖"
+    assert report["aisbench_env_ok"] is True
 
 
 # ---------------------------------------------------------------- service

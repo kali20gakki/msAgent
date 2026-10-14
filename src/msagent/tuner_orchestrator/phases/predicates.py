@@ -127,6 +127,15 @@ def freeze_predicate_inputs(
         inputs["tools_available"] = bool(preflight.get("tools_available"))
         inputs["port_available"] = bool(preflight.get("port_available"))
         inputs["tools_missing"] = preflight.get("tools_missing") or []
+        inputs["aisbench_env_ok"] = preflight.get("aisbench_env_ok")
+        inputs["dataset_present"] = bool(preflight.get("dataset_present"))
+
+    # 服务登记（BL-5）：进程、端口与卡的占用记录，由 service.start 落盘
+    lease = _json_or_none(baseline_dir / "service_lease.json")
+    inputs["service_lease_registered"] = bool(lease and lease.get("pid"))
+    if lease:
+        inputs["service_lease_port"] = lease.get("port")
+        inputs["service_pid_namespace"] = lease.get("pid_namespace")
 
     # --- BASELINE ---
     baseline = _json_or_none(baseline_dir / "baseline.json")
@@ -295,6 +304,9 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
     # 不是"还没做完"。两者混淆会让刚进入阶段、任务尚未派出就被判阻塞。
     if not inputs.get("resolved_present") or not inputs.get("preflight_checked"):
         return None
+    # AISBench 检查是独立一步，其结果并入同一份报告；尚未写入时继续停留
+    if inputs.get("aisbench_env_ok") is None:
+        return None
 
     gates = {
         "PF-1": bool(inputs.get("resolved_present"))
@@ -307,10 +319,33 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         # 采集复用同一实例；若此刻放行，流程会在基线测完、服务已运行数分钟后才在
         # 起采那一刻失败。不采集的 run（operator_only 或走旁路）不受此约束。
         "PF-6": bool(inputs.get("profiler_enabled")) or not _profiling_required(inputs),
+        # PF-7 AISBench 环境可用。基准测试贯穿基线与各轮复测，环境不可用则整个
+        # 度量无从进行，故在预检拦住而非等到跑基准时才发现。
+        "PF-7": bool(inputs.get("aisbench_env_ok")),
+        # PF-8 golden 数据集就绪。精度底座是 BL-2 的硬要求，缺它基线阶段必然不过；
+        # 在此拦住可省去一次数分钟的服务启动。不做精度判定的模式不受此约束。
+        "PF-8": bool(inputs.get("dataset_present")) or not _golden_required(inputs),
     }
     if all(gates.values()):
         return _decision(BASELINE, ExitReason.ENV_READY, gates, inputs)
     failed = [k for k, v in gates.items() if not v]
+    if failed == ["PF-8"]:
+        return _blocked(
+            "BLOCKED_MISSING_INPUT",
+            inputs,
+            gates,
+            "PF-8：本 run 需做精度判定，但未提供 golden 问答数据集。缺精度底座时"
+            "基线阶段的 BL-2 必然不过，故在此拦住；请以 --dataset 指定问答 jsonl "
+            "后重新开始",
+        )
+    if failed == ["PF-7"]:
+        return _blocked(
+            "BLOCKED_ENV",
+            inputs,
+            gates,
+            "PF-7：AISBench 环境不可用，基线与各轮复测都无从进行；"
+            "详见 state/preflight.log",
+        )
     if failed == ["PF-6"]:
         return _blocked(
             "BLOCKED_ENV",
@@ -323,6 +358,15 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
     return _blocked(
         "BLOCKED_ENV", inputs, gates, f"环境预检未通过：{', '.join(failed)}"
     )
+
+
+def _golden_required(inputs: dict[str, Any]) -> bool:
+    """入：``inputs`` 冻结输入。出：本 run 是否需要精度底座。
+
+    ``analysis_only`` 只输出分析报告、不改代码，故无需精度比对；其余模式都要以
+    golden 底座判定优化前后精度是否保持。
+    """
+    return inputs.get("intent_mode") != "analysis_only"
 
 
 def _profiling_required(inputs: dict[str, Any]) -> bool:
@@ -360,6 +404,13 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
         )
     if not gates["BL-1"]:
         return None  # 服务仍在启动中（轮询 /v1/models）
+
+    # 度量尚未跑完：golden 与三轮 perf 需多个 tick 逐步完成，缺产物不等于不合格。
+    # 以 baseline.json 是否已组装为"本阶段工作已结束"的标志——它是最后一步。
+    # 确定性失败由协调器的失败计数与空转计数兜住，不会无声空转。
+    if not inputs.get("baseline_present"):
+        return None
+
     failed = [k for k, v in gates.items() if not v]
     return _blocked(
         "BLOCKED_BASELINE_ARTIFACT" if "BL-4" in failed else "BLOCKED_SERVICE",

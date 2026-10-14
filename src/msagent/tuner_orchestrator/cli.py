@@ -172,23 +172,42 @@ def _run(args: argparse.Namespace) -> int:
 
 
 def _build_params(args: argparse.Namespace) -> dict[str, Any]:
-    """入：``args`` run 子命令参数。出：协调器的 run 级参数字典。"""
-    return {
-        "model": args.model,
-        "intent": {
-            "mode": args.mode,
-            "goal": {"target_gain_pct": args.goal},
-            "budget_minutes": args.budget_minutes,
-            "user_goal": f"吞吐提升 {args.goal}%",
-        },
-        "intent_mode": args.mode,
+    """入：``args`` run 子命令参数。出：协调器的 run 级参数字典。
+
+    run 级输入（配置路径、数据集、卡号、端口、轮次上限）一律写进 ``intent`` 内层，
+    再从中展开到顶层供本次进程使用。两者同源，故 ``resume`` 从控制态读回 intent 后
+    能得到与首次运行完全一致的参数——若只写在顶层，这些值不会随 intent 持久化，
+    恢复后会静默丢失。
+    """
+    intent = {
+        "mode": args.mode,
+        "goal": {"target_gain_pct": args.goal},
         "budget_minutes": args.budget_minutes,
+        "user_goal": f"吞吐提升 {args.goal}%",
         "config": args.config,
         "custom_dataset_path": args.dataset,
         "npu_devices": args.npu_devices,
         "port": args.port,
         "max_rounds": args.max_rounds,
-        "target_gain_pct": args.goal,
+    }
+    return {"model": args.model, "intent": intent, **_expand_intent(intent)}
+
+
+def _expand_intent(intent: dict[str, Any]) -> dict[str, Any]:
+    """入：``intent`` 意图字典。出：阶段处理器直接读取的顶层参数。
+
+    展开而非让处理器逐层取值：处理器只认顶层键，意图的内部结构不应渗透到各阶段。
+    """
+    goal = intent.get("goal") or {}
+    return {
+        "intent_mode": intent.get("mode", "full_loop"),
+        "budget_minutes": intent.get("budget_minutes"),
+        "target_gain_pct": goal.get("target_gain_pct"),
+        "config": intent.get("config", "e2e_config.yaml"),
+        "custom_dataset_path": intent.get("custom_dataset_path"),
+        "npu_devices": intent.get("npu_devices"),
+        "port": intent.get("port"),
+        "max_rounds": intent.get("max_rounds"),
     }
 
 
@@ -391,15 +410,13 @@ def _params_from_run(run: dict[str, Any]) -> dict[str, Any]:
         except json.JSONDecodeError:
             intent = {}
     goal = intent.get("goal") or {}
-    return {
-        "model": run.get("model"),
-        "intent": intent,
-        "intent_mode": intent.get("mode", "full_loop"),
-        "budget_minutes": run.get("budget_minutes"),
-        "target_gain_pct": goal.get("target_gain_pct"),
-        "config": intent.get("config", "e2e_config.yaml"),
-        "custom_dataset_path": intent.get("custom_dataset_path"),
-    }
+    params = {"model": run.get("model"), "intent": intent, **_expand_intent(intent)}
+    # 预算以 runs 表为准：它是 run 创建时登记的权威值
+    if run.get("budget_minutes") is not None:
+        params["budget_minutes"] = run["budget_minutes"]
+    if not params.get("target_gain_pct"):
+        params["target_gain_pct"] = goal.get("target_gain_pct")
+    return params
 
 
 # ---------------------------------------------------------------- replay

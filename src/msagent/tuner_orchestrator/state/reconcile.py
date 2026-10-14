@@ -291,11 +291,13 @@ class Reconciler:
         except (OSError, ValueError):
             return
         if pid > 0 and not _pid_alive(pid):
-            # 进程已不在：清理 PID 文件，避免后续误判服务仍在
-            try:
-                pid_file.unlink()
-            except OSError:
-                pass
+            # 进程已不在：清理 PID 文件与服务登记，避免后续误判服务仍在运行。
+            # 两者须一并清理——留下登记会使 BL-5 门禁据陈旧记录放行。
+            for stale in (pid_file, self.run_dir / "baseline" / "service_lease.json"):
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
             report.reaped_servers.append(pid)
 
     def _sample_health(self, report: ReconcileReport) -> None:

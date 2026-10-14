@@ -9,7 +9,9 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -122,23 +124,66 @@ class _FakeProcess:
 
 
 class FakeService:
-    """假服务管理器：记录启停并按预设决定健康检查结果。"""
+    """假服务管理器：记录启停并按预设决定健康检查结果。
 
-    def __init__(self, *, healthy: bool = True) -> None:
+    入参 ``run_dir`` 给定时，启动与停止会像真实实现一样写入与清理
+    ``baseline/serve.pid`` 和 ``baseline/service_lease.json``。这两个文件是
+    BL-1 与 BL-5 门禁的输入，假件不写会使门禁恒为假，从而掩盖阶段判定缺陷
+    （真机冒烟即因此暴露出 BASELINE 被提前判死）。
+    """
+
+    def __init__(self, *, healthy: bool = True, run_dir: Path | None = None) -> None:
         self.healthy = healthy
         self.running = False
         self.start_count = 0
         self.stop_count = 0
+        self.run_dir = run_dir
 
     def is_running(self) -> bool:
         return self.running
 
     def read_pid(self) -> int | None:
-        return 1234 if self.running else None
+        return os.getpid() if self.running else None
+
+    def _write_artifacts(self, port: int) -> None:
+        """出：无（写 PID 文件与服务登记，与真实实现一致）。
+
+        写入**当前进程号**而非虚构号码：Reconciler 每 tick 会把 PID 文件所指的
+        已死进程当孤儿清理，虚构号码会让服务登记在第一个 tick 就被回收，从而
+        掩盖后续门禁的真实行为。
+        """
+        if self.run_dir is None:
+            return
+        baseline = self.run_dir / "baseline"
+        baseline.mkdir(parents=True, exist_ok=True)
+        (baseline / "serve.pid").write_text(str(os.getpid()), encoding="utf-8")
+        (baseline / "service_lease.json").write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "pgid": os.getpid(),
+                    "port": port,
+                    "pid_namespace": {"hostname": "test", "in_container": False},
+                    "stop_command": "kill -- -1234",
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+    def _clear_artifacts(self) -> None:
+        """出：无（清理 PID 文件与服务登记）。"""
+        if self.run_dir is None:
+            return
+        for name in ("serve.pid", "service_lease.json"):
+            path = self.run_dir / "baseline" / name
+            if path.exists():
+                path.unlink()
 
     def start(self, command, *, port, env=None, cwd=None) -> ServiceHandle:
         self.start_count += 1
         self.running = True
+        self._write_artifacts(port)
         return ServiceHandle(
             pid=1234,
             pgid=1234,
@@ -151,11 +196,13 @@ class FakeService:
     def wait_healthy(self, port, *, timeout_sec=0.0) -> bool:
         if not self.healthy:
             self.running = False
+            self._clear_artifacts()
         return self.healthy
 
     def stop(self, *, timeout_sec=0.0) -> bool:
         self.stop_count += 1
         self.running = False
+        self._clear_artifacts()
         return True
 
 
@@ -175,6 +222,41 @@ def resolve_behavior(resolved: dict[str, Any] | None = None):
     return _resolve
 
 
+def aisbench_behaviors(throughput: float = 180.0) -> dict[str, Any]:
+    """入：``throughput`` 归一化结果中写出的吞吐。
+    出：模拟 AISBench 执行与结果解析的行为映射。
+
+    AISBench 把结果写入工作目录下以时间戳命名的子目录，目录名无法预先推算，
+    执行器据"执行前后新增了哪个子目录"定位本次产物。故假件须每次产出**不同名**
+    的目录，否则第二轮起会被判为"未出现新的结果目录"。
+    """
+    counter = itertools.count(1)
+
+    def _gen(args, output_path):
+        work_dir = Path(args[args.index("--work-dir") + 1])
+        mode = args[args.index("--mode") + 1]
+        stamp = work_dir / f"20261014-{next(counter):04d}"
+        (stamp / "performances").mkdir(parents=True, exist_ok=True)
+        if mode == "golden":
+            predictions = stamp / "predictions" / "demo"
+            predictions.mkdir(parents=True, exist_ok=True)
+            (predictions / "0.json").write_text("{}", encoding="utf-8")
+        return 0, "", ""
+
+    def _parse(args, output_path):
+        payload = {"output_throughput": throughput, "stable_confidence_ok": True}
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(payload), encoding="utf-8")
+        return 0, "Normalized perf result saved", ""
+
+    return {
+        "resolve_e2e_config.py": resolve_behavior(),
+        "gen_aisbench_cmd.py": _gen,
+        "parse_aisbench_result.py": _parse,
+    }
+
+
 def make_coordinator(
     tmp_path: Path,
     *,
@@ -188,10 +270,15 @@ def make_coordinator(
     """
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir(exist_ok=True)
+    # golden 数据集须真实存在：PF-8 校验的是文件存在性，不是参数非空
+    dataset = tmp_path / "golden.jsonl"
+    if not dataset.exists():
+        dataset.write_text('{"prompt": "hi"}\n', encoding="utf-8")
     merged: dict[str, Any] = {
         "intent": INTENT,
         "intent_mode": "full_loop",
         "predicate_overrides": dict(PREFLIGHT_OK),
+        "custom_dataset_path": str(dataset),
         "health_timeout_sec": 0.01,
     }
     if params:
@@ -202,7 +289,7 @@ def make_coordinator(
     deps = ExecutorDeps(
         run_dir=run_dir,
         scripts=scripts or FakeScripts({"resolve_e2e_config.py": resolve_behavior()}),
-        services=service or FakeService(),
+        services=service or FakeService(run_dir=run_dir),
         http_post=lambda url, timeout: 200,
     )
     return Coordinator(run_dir, "tuner-demo", params=merged, deps=deps)
@@ -962,6 +1049,8 @@ def test_preflight_blocks_after_checks_fail(tmp_path):
             "resolved_present": True,
             "resolved_has_serve_command": True,
             "preflight_checked": True,
+            "aisbench_env_ok": True,
+            "dataset_present": True,
             "model_path_exists": False,
             "tools_available": True,
             "port_available": True,
@@ -992,9 +1081,11 @@ def test_loop_reaches_baseline_without_injected_facts(tmp_path):
     deps = ExecutorDeps(
         run_dir=run_dir,
         scripts=FakeScripts({"resolve_e2e_config.py": resolve_behavior(resolved)}),
-        services=FakeService(),
+        services=FakeService(run_dir=run_dir),
         http_post=lambda url, timeout: 200,
     )
+    dataset = tmp_path / "golden.jsonl"
+    dataset.write_text('{"prompt": "hi"}\n', encoding="utf-8")
     coordinator = Coordinator(
         run_dir,
         "tuner-demo",
@@ -1002,6 +1093,7 @@ def test_loop_reaches_baseline_without_injected_facts(tmp_path):
             "intent": INTENT,
             "intent_mode": "full_loop",
             "tools": ["python"],
+            "custom_dataset_path": str(dataset),
             "health_timeout_sec": 0.01,
         },
         deps=deps,

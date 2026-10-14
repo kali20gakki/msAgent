@@ -139,11 +139,16 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed("缺少已解析配置，无法核对环境", ERROR_CONTRACT)
 
     model_path = str(resolved.get("model_path") or "")
-    tools = tuple(params.get("tools") or REQUIRED_TOOLS)
+    # 显式传入的空列表表示"不核对工具"，不得被默认值取代，故按"是否为 None"判断缺省
+    raw_tools = params.get("tools")
+    tools = tuple(REQUIRED_TOOLS if raw_tools is None else raw_tools)
     port = int(resolved.get("port") or 0)
 
     missing_tools = [name for name in tools if shutil.which(name) is None]
+    dataset = params.get("dataset")
     report = {
+        "dataset": dataset,
+        "dataset_present": bool(dataset) and Path(str(dataset)).is_file(),
         "model_path": model_path,
         "model_path_exists": bool(model_path) and Path(model_path).exists(),
         "tools_checked": list(tools),
@@ -222,11 +227,43 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         timeout_sec=params.get("timeout_sec", 300),
         log_path=deps.run_dir / PREFLIGHT_LOG_REL_PATH,
     )
-    if not result.ok:
-        return failed(
-            f"AISBench 环境检查未通过：{result.error_summary()}", ERROR_ENVIRONMENT
+    ok = result.ok
+    # 结果并入预检报告，使 PF-7 门禁可以消费它——只记事实不作判断，与本模块其余
+    # 检查一致。不通过时仍按任务成功落盘，由谓词决定是否放行。
+    _merge_preflight_report(deps, {"aisbench_env_ok": ok})
+    if not ok:
+        return succeeded(
+            metrics={
+                "aisbench_env_ok": False,
+                "detail": result.error_summary(),
+            }
         )
     return succeeded(metrics={"aisbench_env_ok": True})
+
+
+def _merge_preflight_report(deps: ExecutorDeps, updates: dict[str, Any]) -> None:
+    """入：``deps`` 共用依赖、``updates`` 要并入的字段。
+    出：无（就地更新 ``baseline/preflight_report.json``）。
+
+    多个检查动作共享同一份报告，因为门禁从产物读取事实，而一个阶段一份报告比
+    每个检查各写一个文件更便于排查。
+    """
+    path = deps.run_dir / PREFLIGHT_REPORT_REL_PATH
+    report: dict[str, Any] = {}
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(existing, dict):
+            report = existing
+    except (OSError, json.JSONDecodeError):
+        report = {}
+    report.update(updates)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+    except OSError:
+        pass
 
 
 def register(registry: Any, deps: ExecutorDeps) -> None:

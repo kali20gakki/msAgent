@@ -15,6 +15,7 @@ Linux 为目标平台，使用进程组信号；Windows 下退化为终止进程
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -79,6 +80,7 @@ class ServiceManager:
         self.run_dir = Path(run_dir)
         self.pid_path = self.run_dir / "baseline" / "serve.pid"
         self.log_path = self.run_dir / "baseline" / "serve.log"
+        self.lease_path = self.run_dir / "baseline" / "service_lease.json"
         self._health_check = health_check
 
     # ------------------------------------------------------------ 启动
@@ -131,6 +133,7 @@ class ServiceManager:
         else:
             pgid = os.getpgid(process.pid)
         self.pid_path.write_text(str(process.pid), encoding="utf-8")
+        self._write_lease(process.pid, pgid, port, env)
 
         return ServiceHandle(
             pid=process.pid,
@@ -140,6 +143,42 @@ class ServiceManager:
             log_path=self.log_path,
             pid_path=self.pid_path,
         )
+
+    def _write_lease(
+        self, pid: int, pgid: int, port: int, env: dict[str, str] | None
+    ) -> None:
+        """登记服务占用的进程、端口与计算卡。
+
+        入：``pid`` 进程号、``pgid`` 进程组号、``port`` 端口、``env`` 启动时追加的
+        环境变量（卡号从中取）。出：无（写 ``baseline/service_lease.json``）。
+
+        同时记录该进程号所属的 PID 命名空间身份。控制面在容器内运行时，PID 文件里
+        的进程号在宿主机上指向另一个进程甚至不存在——按它在宿主机执行终止会打错
+        目标，而显存与端口不会释放。故一并给出在当前部署下可直接使用的终止命令。
+        """
+        namespace = _pid_namespace()
+        stop_command = f"kill -- -{pgid}"
+        if namespace.get("in_container"):
+            stop_command = (
+                f"docker exec <容器名> kill -- -{pgid}"
+                "  # 进程号属容器命名空间，须在容器内终止"
+            )
+        payload = {
+            "pid": pid,
+            "pgid": pgid,
+            "port": port,
+            "npu_devices": (env or {}).get("ASCEND_RT_VISIBLE_DEVICES"),
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "pid_namespace": namespace,
+            "stop_command": stop_command,
+        }
+        try:
+            self.lease_path.write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass  # 登记失败不应阻止服务启动，缺登记由 BL-5 门禁反映
 
     def wait_healthy(self, port: int, *, timeout_sec: float = 600.0) -> bool:
         """轮询服务健康端点直到就绪。
@@ -205,10 +244,41 @@ class ServiceManager:
         return pid is not None and _pid_alive(pid)
 
     def _clear_pid_file(self) -> None:
-        try:
-            self.pid_path.unlink()
-        except OSError:
-            pass
+        """出：无（删除 PID 文件与服务登记，避免后续误判服务仍在运行）。"""
+        for path in (self.pid_path, self.lease_path):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def _pid_namespace() -> dict[str, Any]:
+    """出：当前进程所属 PID 命名空间的身份信息。
+
+    含主机名、命名空间 inode 以及是否处于容器内。容器内外的进程号互不通用，记录
+    这些信息才能判断 PID 文件里的号码在哪个视角下有效。
+    """
+    import socket
+
+    info: dict[str, Any] = {"hostname": socket.gethostname(), "in_container": False}
+    if sys.platform == "win32":
+        return info
+    try:
+        info["ns_inode"] = os.readlink("/proc/self/ns/pid")
+    except OSError:
+        pass
+    # 容器判别：cgroup 路径含 docker/containerd，或存在 /.dockerenv
+    try:
+        if Path("/.dockerenv").exists():
+            info["in_container"] = True
+        else:
+            cgroup = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+            info["in_container"] = any(
+                marker in cgroup for marker in ("docker", "containerd", "kubepods")
+            )
+    except OSError:
+        pass
+    return info
 
 
 def _signal_group(pid: int, sig: int) -> None:
