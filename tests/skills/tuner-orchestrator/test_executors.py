@@ -1,0 +1,1336 @@
+"""执行器测试：脚本调用层、七类动作的成功与失败路径。
+
+覆盖 `executors/` 下的 `script.py`（脚本定位与执行）、`base.py`（结果构造）以及
+env / service / benchmark / profiling / decide / rollback / report 七个动作模块。
+
+脚本执行入口与 HTTP 请求均以假实现注入，故无需真实的昇腾环境与 AISBench 即可
+验证完整链路：命令行构造是否正确、产物是否按约定落盘、失败是否归入正确类别。
+另有少量用例走真实子进程，确认默认执行入口本身可用。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from msagent.tuner_orchestrator.executors import register_all
+from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+from msagent.tuner_orchestrator.executors.script import (
+    ScriptNotFound,
+    ScriptResult,
+    ScriptRunner,
+)
+from msagent.tuner_orchestrator.tasks.dispatcher import ExecutorRegistry
+from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+
+# ---------------------------------------------------------------- 测试脚手架
+
+
+class FakeScripts:
+    """记录调用并按预设行为响应的假脚本执行器。
+
+    入参 ``behaviors`` 为 ``脚本名 -> 处理函数`` 的映射，处理函数接受
+    ``(参数列表, 产物路径)``，返回 ``(退出码, 标准输出, 标准错误)``，可在其中
+    写出产物文件以模拟脚本落盘。
+    """
+
+    def __init__(self, behaviors: dict[str, Any] | None = None) -> None:
+        self.behaviors = behaviors or {}
+        self.calls: list[tuple[str, list[str]]] = []
+        self.spawned: list[tuple[str, list[str]]] = []
+        self.python = sys.executable
+
+    def run(
+        self,
+        skill: str,
+        script: str,
+        args: Any,
+        *,
+        output_path: Path | None = None,
+        **kwargs: Any,
+    ) -> ScriptResult:
+        """出：:class:`ScriptResult`。未预设行为的脚本按成功且无产物处理。"""
+        args = list(args)
+        self.calls.append((script, args))
+        handler = self.behaviors.get(script)
+        if handler is None:
+            return ScriptResult(0, "", "", 0.0, output=None)
+        returncode, stdout, stderr = handler(args, output_path)
+        output = None
+        if output_path is not None and Path(output_path).is_file():
+            output = json.loads(Path(output_path).read_text(encoding="utf-8"))
+        return ScriptResult(returncode, stdout, stderr, 0.0, output=output)
+
+    def spawn(self, skill: str, script: str, args: Any, **kwargs: Any) -> Any:
+        """出：立即结束的假进程句柄，用于采集时序测试。"""
+        args = list(args)
+        self.spawned.append((script, args))
+        handler = self.behaviors.get(f"spawn:{script}")
+        if handler is not None:
+            return handler(args)
+        return FakeProcess()
+
+    def _executor(
+        self, command: list[str], *, cwd: Any, env: Any, timeout: Any
+    ) -> tuple[int, str, str]:
+        """出：非 skill 脚本（git、离线解析）的执行结果。"""
+        self.calls.append(("<direct>", list(command)))
+        handler = self.behaviors.get("<direct>")
+        if handler is None:
+            return 0, "", ""
+        return handler(command, None)
+
+
+class FakeProcess:
+    """假进程句柄：默认表现为仍在运行，等待时立即返回。"""
+
+    def __init__(self, *, alive: bool = True) -> None:
+        self._alive = alive
+        self.killed = False
+        self.waited = False
+
+    def poll(self) -> int | None:
+        return None if self._alive else 0
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.waited = True
+        return 0
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def make_deps(tmp_path: Path, scripts: Any = None, **kwargs: Any) -> ExecutorDeps:
+    """入：``tmp_path`` 临时目录、``scripts`` 假脚本执行器、``kwargs`` 其余依赖覆盖。
+    出：指向临时 run 目录的 :class:`ExecutorDeps`。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir(exist_ok=True)
+    return ExecutorDeps(run_dir=run_dir, scripts=scripts or FakeScripts(), **kwargs)
+
+
+def make_context(kind: str, params: dict[str, Any] | None = None, round_no: int = 1):
+    """入：``kind`` 动作类型、``params`` 任务参数、``round_no`` 轮号。
+    出：:class:`RunnerContext`。
+    """
+    task = Task(task_id="t1", kind=kind, params=params or {}, round_no=round_no)
+    return RunnerContext(task=task, run_dir=Path("."), extra={})
+
+
+def write_json(path: Path, payload: Any) -> None:
+    """入：``path`` 目标路径、``payload`` 内容。出：无（建目录并写出 JSON）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+RESOLVED = {
+    "serve_command": ["vllm", "serve", "/models/demo"],
+    "port": 8000,
+    "npu_devices": "0,1",
+    "model_path": "/models/demo",
+    "served_model_name": "demo",
+    "env": {"ASCEND_RT_VISIBLE_DEVICES": "0,1"},
+    "aisbench_args": {
+        "host": "127.0.0.1",
+        "port": 8000,
+        "model_name": "demo",
+        "model_path": "/models/demo",
+    },
+    "profiling": {
+        "window_seconds": 60,
+        "warmup_rounds": 3,
+        "loads": [
+            {"name": "decode_128", "input_len": 128, "output_len": 128},
+            {"name": "prefill_2048", "input_len": 2048, "output_len": 512},
+        ],
+    },
+}
+
+
+# ---------------------------------------------------------------- 脚本调用层
+
+
+def test_locate_finds_script_in_category_subdir(tmp_path):
+    """技能按类别分目录存放，故定位须在类别层下继续查找，而非只看根目录直接子项。"""
+    target = tmp_path / "tuner" / "demo-skill" / "scripts" / "x.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("", encoding="utf-8")
+    runner = ScriptRunner(scripts_root=tmp_path)
+    assert runner.locate("demo-skill", "x.py") == target
+
+
+def test_locate_raises_with_searched_paths(tmp_path):
+    """未找到脚本时报出已查找的路径，便于判断是部署位置问题还是脚本名写错。"""
+    runner = ScriptRunner(scripts_root=tmp_path)
+    with pytest.raises(ScriptNotFound) as excinfo:
+        runner.locate("nope", "x.py")
+    assert excinfo.value.searched
+    assert "nope" in str(excinfo.value)
+
+
+def test_run_returns_result_instead_of_raising_when_script_missing(tmp_path):
+    """脚本缺失按退出码 127 的结果返回，不抛异常——缺脚本属任务失败，不应中断 tick。"""
+    runner = ScriptRunner(scripts_root=tmp_path)
+    result = runner.run("nope", "x.py", [])
+    assert result.returncode == 127 and not result.ok
+    assert "未找到脚本" in result.stderr
+
+
+def test_run_reads_output_file_not_stdout(tmp_path):
+    """结果从产物文件读取。
+
+    多个脚本带 --output 时会先在标准输出打一行提示再打 JSON，直接解析标准输出
+    会失败。
+    """
+    script = tmp_path / "tuner" / "s" / "scripts" / "w.py"
+    script.parent.mkdir(parents=True)
+    script.write_text(
+        "import json,sys,pathlib\n"
+        "p=pathlib.Path(sys.argv[sys.argv.index('--output')+1])\n"
+        "p.write_text(json.dumps({'ok': True}))\n"
+        "print('Resolved config saved: ' + str(p))\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out.json"
+    runner = ScriptRunner(scripts_root=tmp_path)
+    result = runner.run("s", "w.py", ["--output", str(out)], output_path=out)
+    assert result.ok
+    assert result.output == {"ok": True}
+    assert result.stdout.startswith("Resolved config saved")
+
+
+def test_run_appends_command_and_output_to_log(tmp_path):
+    """命令行与输出追加写入日志，供失败后排查实际执行了什么。"""
+    script = tmp_path / "tuner" / "s" / "scripts" / "e.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("print('hello')\n", encoding="utf-8")
+    log = tmp_path / "logs" / "run.log"
+    runner = ScriptRunner(scripts_root=tmp_path)
+    runner.run("s", "e.py", [], log_path=log)
+    text = log.read_text(encoding="utf-8")
+    assert "e.py" in text and "hello" in text and "[exit 0]" in text
+
+
+def test_run_reports_nonzero_exit(tmp_path):
+    """脚本非零退出时结果判失败，摘要优先取标准错误。"""
+    script = tmp_path / "tuner" / "s" / "scripts" / "bad.py"
+    script.parent.mkdir(parents=True)
+    script.write_text(
+        "import sys; print('boom', file=sys.stderr); sys.exit(3)\n", encoding="utf-8"
+    )
+    result = ScriptRunner(scripts_root=tmp_path).run("s", "bad.py", [])
+    assert result.returncode == 3 and not result.ok
+    assert "boom" in result.error_summary()
+
+
+def test_error_summary_falls_back_to_stdout():
+    """标准错误为空时摘要退回标准输出；两者皆空时给出退出码说明。"""
+    assert "out" in ScriptResult(1, "out", "", 0.0).error_summary()
+    assert "退出码 1" in ScriptResult(1, "", "", 0.0).error_summary()
+
+
+def test_explicit_root_takes_precedence(tmp_path, monkeypatch):
+    """显式指定根目录时不再搜索其余候选，使测试与非标准部署都可定向。"""
+    monkeypatch.setenv("MSAGENT_TUNER_SCRIPTS_ROOT", str(tmp_path / "ignored"))
+    runner = ScriptRunner(scripts_root=tmp_path / "chosen")
+    assert runner.candidate_roots() == [tmp_path / "chosen"]
+
+
+def test_env_override_is_used_when_no_explicit_root(tmp_path, monkeypatch):
+    """未显式指定时环境变量可覆盖 skill 根目录。"""
+    monkeypatch.setenv("MSAGENT_TUNER_SCRIPTS_ROOT", str(tmp_path))
+    assert ScriptRunner().candidate_roots() == [tmp_path]
+
+
+def test_default_roots_follow_msagent_order(tmp_path, monkeypatch):
+    """默认候选顺序与 msagent 加载 skill 的顺序一致：工作目录优先且不重复。
+
+    其余候选依赖 msagent 的配置与内置目录，在精简环境下可能取不到，故只断言
+    首位与去重，不断言候选个数。
+    """
+    monkeypatch.delenv("MSAGENT_TUNER_SCRIPTS_ROOT", raising=False)
+    roots = ScriptRunner(working_dir=tmp_path).candidate_roots()
+    assert roots[0] == tmp_path / "skills"
+    assert len(roots) == len({str(r) for r in roots}), "候选目录不应重复"
+
+
+def test_real_tuner_scripts_are_locatable():
+    """仓库内的 e2e 脚本可被定位——这是执行器在开发环境可直接跑通的前提。"""
+    runner = ScriptRunner()
+    path = runner.locate("vllm-operator-e2e-test", "resolve_e2e_config.py")
+    assert path.is_file()
+
+
+# ---------------------------------------------------------------- env
+
+
+def test_env_resolve_writes_resolved_config(tmp_path):
+    """解析成功后产物落至 state/resolved.json，指标带出端口与卡号。"""
+    from msagent.tuner_orchestrator.executors import env
+
+    def _resolve(args, output_path):
+        write_json(Path(output_path), RESOLVED)
+        return 0, "Resolved config saved", ""
+
+    deps = make_deps(tmp_path, FakeScripts({"resolve_e2e_config.py": _resolve}))
+    result = env.resolve(make_context("env.resolve", {"config": "e2e.yaml"}), deps)
+
+    assert result.ok
+    assert result.artifacts[0]["path"] == "state/resolved.json"
+    assert result.metrics["port"] == 8000
+    assert (deps.run_dir / "state" / "resolved.json").is_file()
+
+
+def test_env_resolve_passes_overrides(tmp_path):
+    """卡号与端口覆盖参数须透传给脚本，否则换卡重试无从生效。"""
+    from msagent.tuner_orchestrator.executors import env
+
+    def _resolve(args, output_path):
+        write_json(Path(output_path), RESOLVED)
+        return 0, "", ""
+
+    scripts = FakeScripts({"resolve_e2e_config.py": _resolve})
+    env.resolve(
+        make_context("env.resolve", {"npu_devices": "2,3", "port": 9000}),
+        make_deps(tmp_path, scripts),
+    )
+    args = scripts.calls[0][1]
+    assert "--npu-devices" in args and "2,3" in args
+    assert "--port" in args and "9000" in args
+
+
+def test_env_resolve_rejects_incomplete_output(tmp_path):
+    """产物缺少启动命令等关键字段时判失败，不把残缺配置交给后续阶段。"""
+    from msagent.tuner_orchestrator.executors import env
+
+    def _resolve(args, output_path):
+        write_json(Path(output_path), {"port": 8000})
+        return 0, "", ""
+
+    deps = make_deps(tmp_path, FakeScripts({"resolve_e2e_config.py": _resolve}))
+    result = env.resolve(make_context("env.resolve"), deps)
+    assert result.status == "failed"
+    assert "serve_command" in (result.error or "")
+
+
+def test_env_resolve_reports_script_failure(tmp_path):
+    """脚本失败归入环境类别——该类不重试，需人工修配置或环境。"""
+    from msagent.tuner_orchestrator.executors import env
+
+    deps = make_deps(
+        tmp_path,
+        FakeScripts({"resolve_e2e_config.py": lambda a, o: (1, "", "配置文件不存在")}),
+    )
+    result = env.resolve(make_context("env.resolve"), deps)
+    assert result.status == "failed" and result.error_class == "environment"
+
+
+def test_env_check_aisbench_failure_is_not_retried(tmp_path):
+    """AISBench 环境不可用归入环境类别：重试无意义，须先修环境。"""
+    from msagent.tuner_orchestrator.executors import env
+
+    deps = make_deps(
+        tmp_path,
+        FakeScripts({"check_aisbench_env.py": lambda a, o: (1, "", "缺少依赖")}),
+    )
+    result = env.check_aisbench(make_context("env.check_aisbench"), deps)
+    assert result.error_class == "environment"
+
+
+# ---------------------------------------------------------------- service
+
+
+class FakeServiceManager:
+    """假服务管理器：记录调用并按预设决定健康检查结果。"""
+
+    def __init__(self, *, healthy: bool = True, running: bool = False) -> None:
+        self.healthy = healthy
+        self.running = running
+        self.started: list[list[str]] = []
+        self.stop_calls = 0
+
+    def is_running(self) -> bool:
+        return self.running
+
+    def read_pid(self) -> int:
+        return 4321
+
+    def start(self, command, *, port, env=None, cwd=None):
+        from msagent.tuner_orchestrator.resources.service import ServiceHandle
+
+        self.started.append(list(command))
+        self.running = True
+        return ServiceHandle(
+            pid=1234,
+            pgid=1234,
+            port=port,
+            command=list(command),
+            log_path=Path("serve.log"),
+            pid_path=Path("serve.pid"),
+        )
+
+    def wait_healthy(self, port, *, timeout_sec=0.0) -> bool:
+        return self.healthy
+
+    def stop(self, *, timeout_sec=0.0) -> bool:
+        self.stop_calls += 1
+        self.running = False
+        return True
+
+
+def test_service_start_uses_resolved_command(tmp_path):
+    """启动命令取自已解析配置，成功后指标带出进程号与端口供生效态登记。"""
+    from msagent.tuner_orchestrator.executors import service
+
+    manager = FakeServiceManager()
+    deps = make_deps(tmp_path, services=manager)
+    result = service.start(
+        make_context("service.start", {"resolved": RESOLVED, "health_timeout_sec": 1}),
+        deps,
+    )
+    assert result.ok
+    assert manager.started == [RESOLVED["serve_command"]]
+    assert result.metrics["port"] == 8000 and result.metrics["reused"] is False
+
+
+def test_service_start_reads_resolved_from_disk(tmp_path):
+    """未传入已解析配置时从 state/resolved.json 读取，避免每个任务重复携带大对象。"""
+    from msagent.tuner_orchestrator.executors import service
+
+    deps = make_deps(tmp_path, services=FakeServiceManager())
+    write_json(deps.run_dir / "state" / "resolved.json", RESOLVED)
+    result = service.start(
+        make_context("service.start", {"health_timeout_sec": 1}), deps
+    )
+    assert result.ok
+
+
+def test_service_start_stops_service_that_never_became_healthy(tmp_path):
+    """未就绪的服务必须停掉：否则它继续占着卡与端口，下次启动必然失败。"""
+    from msagent.tuner_orchestrator.executors import service
+
+    manager = FakeServiceManager(healthy=False)
+    deps = make_deps(tmp_path, services=manager)
+    result = service.start(
+        make_context(
+            "service.start", {"resolved": RESOLVED, "health_timeout_sec": 0.01}
+        ),
+        deps,
+    )
+    assert result.status == "failed"
+    assert result.error_class == "timeout", "超时属基础设施类失败，允许重试"
+    assert manager.stop_calls == 1
+
+
+def test_service_start_reuses_running_service(tmp_path):
+    """已有服务存活时默认复用，不重复拉起——重复启动会端口冲突且显存不足。"""
+    from msagent.tuner_orchestrator.executors import service
+
+    manager = FakeServiceManager(running=True)
+    deps = make_deps(tmp_path, services=manager)
+    result = service.start(make_context("service.start", {"resolved": RESOLVED}), deps)
+    assert result.ok and result.metrics["reused"] is True
+    assert manager.started == []
+
+
+def test_service_start_restarts_when_reuse_disabled(tmp_path):
+    """显式要求不复用时先停后起，用于回灌后必须加载新代码的场景。"""
+    from msagent.tuner_orchestrator.executors import service
+
+    manager = FakeServiceManager(running=True)
+    deps = make_deps(tmp_path, services=manager)
+    service.start(
+        make_context(
+            "service.start",
+            {"resolved": RESOLVED, "reuse_running": False, "health_timeout_sec": 1},
+        ),
+        deps,
+    )
+    assert manager.stop_calls == 1 and len(manager.started) == 1
+
+
+def test_service_start_rejects_missing_command(tmp_path):
+    """已解析配置缺启动命令时判契约失败，不猜测命令行。"""
+    from msagent.tuner_orchestrator.executors import service
+
+    deps = make_deps(tmp_path, services=FakeServiceManager())
+    result = service.start(
+        make_context("service.start", {"resolved": {"port": 8000}}), deps
+    )
+    assert result.status == "failed" and result.error_class == "contract_violation"
+
+
+def test_service_stop_reports_when_process_survives(tmp_path):
+    """强制终止后仍存活属环境异常，须判失败而非按成功继续。"""
+    from msagent.tuner_orchestrator.executors import service
+
+    class Stubborn(FakeServiceManager):
+        def stop(self, *, timeout_sec=0.0) -> bool:
+            self.stop_calls += 1
+            return True  # 声称已终止但进程仍在
+
+    manager = Stubborn(running=True)
+    manager.running = True
+    deps = make_deps(tmp_path, services=manager)
+    result = service.stop(make_context("service.stop"), deps)
+    assert result.status == "failed"
+
+
+# ---------------------------------------------------------------- benchmark
+
+
+def _perf_behavior(throughput: float):
+    """入：``throughput`` 期望写出的吞吐。
+    出：模拟 AISBench 执行与归一化的行为映射，供 FakeScripts 使用。
+    """
+
+    def _gen(args, output_path):
+        work_dir = Path(args[args.index("--work-dir") + 1])
+        (work_dir / "20261014_120000" / "performances").mkdir(
+            parents=True, exist_ok=True
+        )
+        return 0, "", ""
+
+    def _parse(args, output_path):
+        write_json(
+            Path(output_path),
+            {"output_throughput": throughput, "stable_confidence_ok": True},
+        )
+        return 0, "Normalized perf result saved", ""
+
+    return {"gen_aisbench_cmd.py": _gen, "parse_aisbench_result.py": _parse}
+
+
+def test_bench_perf_writes_round_file(tmp_path):
+    """单轮 perf 产出 <范围>/e2e/perf/r{序号}.json，指标带出该轮吞吐。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    deps = make_deps(tmp_path, FakeScripts(_perf_behavior(180.5)))
+    result = benchmark.perf(
+        make_context(
+            "bench.perf", {"resolved": RESOLVED, "scope": "baseline", "repeat": 2}
+        ),
+        deps,
+    )
+    assert result.ok
+    assert result.artifacts[0]["path"] == "baseline/e2e/perf/r2.json"
+    assert result.metrics["throughput"] == 180.5
+
+
+def test_bench_perf_rejects_result_without_throughput(tmp_path):
+    """归一化结果缺吞吐时判失败——没有吞吐的产物无法参与中位数计算。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    behaviors = _perf_behavior(1.0)
+
+    def _parse(args, output_path):
+        write_json(Path(output_path), {"stable_confidence_ok": True})
+        return 0, "", ""
+
+    behaviors["parse_aisbench_result.py"] = _parse
+    deps = make_deps(tmp_path, FakeScripts(behaviors))
+    result = benchmark.perf(make_context("bench.perf", {"resolved": RESOLVED}), deps)
+    assert result.status == "failed" and "output_throughput" in (result.error or "")
+
+
+def test_bench_perf_detects_missing_output_dir(tmp_path):
+    """脚本声称成功但工作目录下未出现结果目录时判失败，不静默产出空轮次。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    deps = make_deps(
+        tmp_path, FakeScripts({"gen_aisbench_cmd.py": lambda a, o: (0, "", "")})
+    )
+    result = benchmark.perf(make_context("bench.perf", {"resolved": RESOLVED}), deps)
+    assert result.status == "failed" and "未出现新的结果目录" in (result.error or "")
+
+
+def test_bench_perf_uses_round_scope(tmp_path):
+    """范围为轮号时产物落入 round-N 目录，与基线分开存放。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    deps = make_deps(tmp_path, FakeScripts(_perf_behavior(100.0)))
+    result = benchmark.perf(
+        make_context("bench.perf", {"resolved": RESOLVED, "scope": 3, "repeat": 1}),
+        deps,
+    )
+    assert result.artifacts[0]["path"] == "round-3/e2e/perf/r1.json"
+
+
+def test_bench_golden_writes_prediction_index(tmp_path):
+    """预测结果是多个文件，无法整体登记哈希，故写出清单文件作为产物。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    def _gen(args, output_path):
+        work_dir = Path(args[args.index("--work-dir") + 1])
+        pred = work_dir / "20261014_120000" / "predictions" / "demo"
+        pred.mkdir(parents=True, exist_ok=True)
+        (pred / "0.json").write_text("{}", encoding="utf-8")
+        (pred / "1.json").write_text("{}", encoding="utf-8")
+        return 0, "", ""
+
+    deps = make_deps(tmp_path, FakeScripts({"gen_aisbench_cmd.py": _gen}))
+    result = benchmark.golden(
+        make_context(
+            "bench.golden", {"resolved": RESOLVED, "custom_dataset_path": "qa.jsonl"}
+        ),
+        deps,
+    )
+    assert result.ok
+    assert result.artifacts[0]["path"] == "baseline/e2e/accuracy/golden.json"
+    assert result.metrics["prediction_files"] == 2
+    index = json.loads(
+        (deps.run_dir / "baseline" / "e2e" / "accuracy" / "golden.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert len(index["predictions"]) == 2
+
+
+def test_bench_golden_requires_dataset(tmp_path):
+    """golden 模式缺问答数据集时直接判失败，不退化为性能测试。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    result = benchmark.golden(
+        make_context("bench.golden", {"resolved": RESOLVED}), make_deps(tmp_path)
+    )
+    assert result.status == "failed" and "custom_dataset_path" in (result.error or "")
+
+
+def test_bench_aggregate_computes_median_and_spread(tmp_path):
+    """汇总取吞吐中位数，并记录离散度——判定阈值的可信度取决于跨轮噪声。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    deps = make_deps(tmp_path)
+    for index, value in enumerate([170.0, 180.0, 175.0], start=1):
+        write_json(
+            deps.run_dir / "baseline" / "e2e" / "perf" / f"r{index}.json",
+            {"output_throughput": value},
+        )
+    result = benchmark.aggregate(
+        make_context("bench.aggregate", {"scope": "baseline"}), deps
+    )
+    assert result.ok
+    assert result.metrics["throughput_median"] == 175.0
+    assert result.metrics["spread_pct"] == pytest.approx(5.71, abs=0.01)
+
+
+def test_bench_aggregate_requires_three_rounds(tmp_path):
+    """轮次不足三轮时判失败：中位数需要至少三个样本才有意义。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    deps = make_deps(tmp_path)
+    for index in (1, 2):
+        write_json(
+            deps.run_dir / "baseline" / "e2e" / "perf" / f"r{index}.json",
+            {"output_throughput": 100.0},
+        )
+    result = benchmark.aggregate(
+        make_context("bench.aggregate", {"scope": "baseline"}), deps
+    )
+    assert result.status == "failed" and "少于要求的 3 轮" in (result.error or "")
+
+
+def test_bench_aggregate_rejects_corrupt_round(tmp_path):
+    """任一轮产物损坏即判失败，不跳过——跳过会让中位数建立在更少的样本上。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    deps = make_deps(tmp_path)
+    perf_dir = deps.run_dir / "baseline" / "e2e" / "perf"
+    for index in (1, 2):
+        write_json(perf_dir / f"r{index}.json", {"output_throughput": 100.0})
+    perf_dir.mkdir(parents=True, exist_ok=True)
+    (perf_dir / "r3.json").write_text("{损坏", encoding="utf-8")
+    result = benchmark.aggregate(
+        make_context("bench.aggregate", {"scope": "baseline"}), deps
+    )
+    assert result.status == "failed" and "不可读" in (result.error or "")
+
+
+# ---------------------------------------------------------------- profiling
+
+
+def test_profile_plan_rejects_window_over_hard_cap(tmp_path):
+    """采集窗口有硬上限，超限的计划直接拒绝。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    result = profiling.plan(
+        make_context("profile.plan", {"resolved": RESOLVED, "window_seconds": 400}),
+        make_deps(tmp_path),
+    )
+    assert result.status == "failed" and "硬上限" in (result.error or "")
+
+
+def test_profile_plan_requires_two_load_types(tmp_path):
+    """负载须覆盖 decode 型与 prefill 型两类，单一负载的归因结论不可靠。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    resolved = {**RESOLVED, "profiling": {"loads": [{"name": "only", "output_len": 1}]}}
+    result = profiling.plan(
+        make_context("profile.plan", {"resolved": resolved}), make_deps(tmp_path)
+    )
+    assert result.status == "failed" and "至少需覆盖" in (result.error or "")
+
+
+def test_profile_plan_derives_num_prompts_from_throughput(tmp_path):
+    """请求数按窗口与基线吞吐推算：请求发完而窗口未满，采集到的是空转段。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path)
+    result = profiling.plan(
+        make_context(
+            "profile.plan",
+            {"resolved": RESOLVED, "baseline_throughput": 200.0, "round_no": 2},
+        ),
+        deps,
+    )
+    assert result.ok
+    plan = json.loads(
+        (deps.run_dir / "round-2" / "profiling" / "plan.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    decode = plan["loads"][0]
+    # 窗口 60s × 吞吐 200 token/s ÷ 输出长度 128 + warmup 3
+    assert decode["num_prompts"] == int(60 * 200 / 128) + 3
+    assert decode["pressure_time"] > decode["window_seconds"]
+
+
+def test_profile_collect_follows_start_stop_sequence(tmp_path):
+    """采集按"启动负载 → 等达峰 → 起采 → 窗口 → 停采"的时序执行。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    posted: list[str] = []
+    profiler_dir = tmp_path / "prof"
+    profiler_dir.mkdir()
+
+    def _post(url: str, timeout: float) -> int:
+        posted.append(url)
+        if url.endswith("/stop_profile"):
+            (profiler_dir / "run_rank0_ascend_pt").mkdir(exist_ok=True)
+        return 200
+
+    deps = make_deps(tmp_path, FakeScripts(), http_post=_post)
+    result = profiling.collect(
+        make_context(
+            "profile.collect",
+            {
+                "resolved": RESOLVED,
+                "port": 8000,
+                "profiler_dir": str(profiler_dir),
+                "ramp_up_sec": 0,
+                "load": {
+                    "name": "decode_128",
+                    "input_len": 128,
+                    "output_len": 128,
+                    "window_seconds": 0,
+                    "pressure_time": 1,
+                },
+            },
+        ),
+        deps,
+    )
+    assert result.ok, result.error
+    assert [u.rsplit("/", 1)[-1] for u in posted] == ["start_profile", "stop_profile"]
+    assert "ascend_pt" in result.metrics["raw_dir"]
+
+
+def test_profile_collect_fails_when_start_rejected(tmp_path):
+    """采集起始端点返回非 2xx 时判失败，不进入无采集的空窗口。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path, FakeScripts(), http_post=lambda url, t: 500)
+    result = profiling.collect(
+        make_context(
+            "profile.collect",
+            {
+                "resolved": RESOLVED,
+                "port": 8000,
+                "profiler_dir": str(tmp_path / "prof"),
+                "ramp_up_sec": 0,
+                "load": {"name": "d", "window_seconds": 0},
+            },
+        ),
+        deps,
+    )
+    assert result.status == "failed" and "启动采集失败" in (result.error or "")
+
+
+def test_profile_collect_detects_load_exited_early(tmp_path):
+    """压测负载在采集开始前已退出时判失败——窗口无法与稳态对齐。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    scripts = FakeScripts(
+        {"spawn:gen_aisbench_cmd.py": lambda a: FakeProcess(alive=False)}
+    )
+    deps = make_deps(tmp_path, scripts, http_post=lambda url, t: 200)
+    result = profiling.collect(
+        make_context(
+            "profile.collect",
+            {
+                "resolved": RESOLVED,
+                "port": 8000,
+                "profiler_dir": str(tmp_path / "prof"),
+                "ramp_up_sec": 0,
+                "load": {"name": "d", "window_seconds": 0},
+            },
+        ),
+        deps,
+    )
+    assert result.status == "failed" and "已退出" in (result.error or "")
+
+
+def test_profile_collect_times_out_without_raw_data(tmp_path):
+    """停采后原始数据未落盘时按超时判失败，供上层重试或转阻塞。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path, FakeScripts(), http_post=lambda url, t: 200)
+    result = profiling.collect(
+        make_context(
+            "profile.collect",
+            {
+                "resolved": RESOLVED,
+                "port": 8000,
+                "profiler_dir": str(tmp_path / "prof"),
+                "ramp_up_sec": 0,
+                "flush_timeout_sec": 0.1,
+                "load": {"name": "d", "window_seconds": 0},
+            },
+        ),
+        deps,
+    )
+    assert result.status == "failed" and result.error_class == "timeout"
+
+
+def test_profile_validate_passes_with_all_deliverables(tmp_path):
+    """三个交付件齐备且非空时校验通过。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path)
+    output = (
+        deps.run_dir
+        / "round-1"
+        / "profiling"
+        / "decode"
+        / "raw"
+        / "ASCEND_PROFILER_OUTPUT"
+    )
+    output.mkdir(parents=True)
+    for name in profiling.DELIVERABLES:
+        (output / name).write_text("data", encoding="utf-8")
+    result = profiling.validate(make_context("profile.validate", {"round_no": 1}), deps)
+    assert result.ok
+
+
+def test_profile_validate_reports_missing_deliverable(tmp_path):
+    """缺件时判失败并指明缺哪个文件，便于决定补采还是补解析。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path)
+    output = (
+        deps.run_dir
+        / "round-1"
+        / "profiling"
+        / "decode"
+        / "raw"
+        / "ASCEND_PROFILER_OUTPUT"
+    )
+    output.mkdir(parents=True)
+    (output / "trace_view.json").write_text("data", encoding="utf-8")
+    result = profiling.validate(make_context("profile.validate", {"round_no": 1}), deps)
+    assert result.status == "failed"
+    assert "op_statistic.csv" in (result.error or "")
+
+
+def test_profile_validate_treats_empty_file_as_missing(tmp_path):
+    """空文件视为缺件：采集中断常留下零字节占位，按存在处理会让归因读到空数据。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path)
+    output = (
+        deps.run_dir
+        / "round-1"
+        / "profiling"
+        / "decode"
+        / "raw"
+        / "ASCEND_PROFILER_OUTPUT"
+    )
+    output.mkdir(parents=True)
+    for name in profiling.DELIVERABLES:
+        (output / name).write_text("", encoding="utf-8")
+    result = profiling.validate(make_context("profile.validate", {"round_no": 1}), deps)
+    assert result.status == "failed"
+
+
+def test_profile_cleanup_keeps_recent_rounds_and_deliverables(tmp_path):
+    """清理只删较早轮次的原始数据目录，保留近期轮次与全部交付件。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path)
+    for index in (1, 2, 3, 4):
+        raw = deps.run_dir / f"round-{index}" / "profiling" / "decode" / "raw"
+        raw.mkdir(parents=True)
+        (raw / "big.bin").write_bytes(b"x" * 1024)
+        output = raw.parent / "ASCEND_PROFILER_OUTPUT"
+        output.mkdir()
+        (output / "trace_view.json").write_text("data", encoding="utf-8")
+
+    result = profiling.cleanup(
+        make_context("profile.cleanup", {"round_no": 4, "keep_rounds": 2}), deps
+    )
+    assert result.ok
+    assert len(result.metrics["removed"]) == 2, "应删 round-1 与 round-2"
+    assert not (deps.run_dir / "round-1" / "profiling" / "decode" / "raw").exists()
+    assert (deps.run_dir / "round-3" / "profiling" / "decode" / "raw").exists()
+    assert (
+        deps.run_dir
+        / "round-1"
+        / "profiling"
+        / "decode"
+        / "ASCEND_PROFILER_OUTPUT"
+        / "trace_view.json"
+    ).is_file(), "交付件是归因结论的证据，不得随原始数据一并删除"
+
+
+# ---------------------------------------------------------------- decide
+
+
+def _seed_decidable_run(run_dir: Path, *, gain: float) -> None:
+    """入：``run_dir`` run 目录、``gain`` 本轮相对上次保留态的收益百分比。
+    出：无（写出可供判定的基线与单轮产物）。
+    """
+    write_json(
+        run_dir / "baseline" / "baseline.json",
+        {"throughput_median": 100.0, "bench_lock": {"seed": 0}},
+    )
+    write_json(
+        run_dir / "round-1" / "round-1.json",
+        {
+            "round": 1,
+            "status": "active",
+            "action": None,
+            "candidates_remaining": 2,
+            "e2e": {
+                "throughput_median": 100.0 * (1 + gain / 100),
+                "gain_vs_baseline_pct": gain,
+                "gain_vs_last_effective_pct": gain,
+                "precision_pass": True,
+                "service_stable": True,
+            },
+        },
+    )
+
+
+def test_decide_writes_verdict_file(tmp_path):
+    """判定结果落至 state/verdict-N.json，指标带出动作与指令供阶段谓词路由。"""
+    from msagent.tuner_orchestrator.executors import decide
+
+    deps = make_deps(tmp_path)
+    _seed_decidable_run(deps.run_dir, gain=3.0)
+    result = decide.evaluate(
+        make_context("decide.evaluate", {"round_no": 1, "max_rounds": 20}), deps
+    )
+    assert result.ok
+    assert result.artifacts[0]["path"] == "state/verdict-1.json"
+    assert result.metrics["action"] == "continue"
+    assert result.metrics["directive"] == "keep"
+
+
+def test_decide_records_rollback_directive(tmp_path):
+    """负收益判回退，指令随之落盘——回退执行以该指令为依据。"""
+    from msagent.tuner_orchestrator.executors import decide
+
+    deps = make_deps(tmp_path)
+    _seed_decidable_run(deps.run_dir, gain=-4.0)
+    result = decide.evaluate(make_context("decide.evaluate", {"round_no": 1}), deps)
+    assert result.metrics["directive"] == "rollback"
+
+
+def test_decide_persists_blocked_verdict_as_success(tmp_path):
+    """产物损坏导致无法判定时，阻塞结论仍按成功落盘——阻塞是有效结论，须留痕。"""
+    from msagent.tuner_orchestrator.executors import decide
+
+    deps = make_deps(tmp_path)
+    _seed_decidable_run(deps.run_dir, gain=1.0)
+    (deps.run_dir / "round-1" / "round-1.json").write_text("{坏", encoding="utf-8")
+    result = decide.evaluate(make_context("decide.evaluate", {"round_no": 1}), deps)
+    assert result.ok, "任务本身执行成功"
+    assert result.metrics["action"] == "blocked"
+    assert (deps.run_dir / "state" / "verdict-1.json").is_file()
+
+
+# ---------------------------------------------------------------- rollback
+
+
+def test_rollback_requires_a_target(tmp_path):
+    """既无显式目标提交、生效态也无记录时判失败，不猜测回退到哪个版本。"""
+    from msagent.tuner_orchestrator.executors import rollback
+
+    result = rollback.execute(
+        make_context("rollback.execute", {"restart_service": False}),
+        make_deps(tmp_path),
+    )
+    assert result.status == "failed" and "无法确定回退到哪个版本" in (
+        result.error or ""
+    )
+
+
+def test_rollback_discards_workspace_before_checkout(tmp_path):
+    """先丢弃工作区改动再切回目标提交：补丁可能只应用了一半，残留改动会使
+    构建出的实现既非新版也非旧版。"""
+    from msagent.tuner_orchestrator.executors import rollback
+
+    scripts = FakeScripts()
+    deps = make_deps(tmp_path, scripts)
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {"repo_dir": "/repo", "target_commit": "abc123", "restart_service": False},
+        ),
+        deps,
+    )
+    assert result.ok
+    git_calls = [c[1] for c in scripts.calls if c[0] == "<direct>"]
+    assert git_calls[0][-2:] == ["--", "."], "第一条应为丢弃工作区改动"
+    assert git_calls[1][-1] == "abc123", "第二条应为切到目标提交"
+
+
+def test_rollback_fails_when_checkout_fails(tmp_path):
+    """恢复代码失败即终止，不继续重启服务——此时代码态不明。"""
+    from msagent.tuner_orchestrator.executors import rollback
+
+    scripts = FakeScripts({"<direct>": lambda cmd, o: (1, "", "冲突未解决")})
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {"repo_dir": "/repo", "target_commit": "abc", "restart_service": False},
+        ),
+        make_deps(tmp_path, scripts),
+    )
+    assert result.status == "failed" and "恢复代码失败" in (result.error or "")
+
+
+def test_rollback_restarts_service(tmp_path):
+    """回退后须重启服务：旧进程仍加载着被回退的实现。"""
+    from msagent.tuner_orchestrator.executors import rollback
+
+    manager = FakeServiceManager(running=True)
+    deps = make_deps(tmp_path, services=manager)
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {
+                "target_commit": "abc",
+                "serve_command": ["vllm", "serve", "x"],
+                "port": 8000,
+                "health_timeout_sec": 1,
+            },
+        ),
+        deps,
+    )
+    assert result.ok
+    assert manager.stop_calls >= 1 and len(manager.started) == 1
+
+
+def test_rollback_blocks_when_verification_fails(tmp_path):
+    """回退后生效态仍与记录不一致时判失败：此时实际运行的代码已无法确定，
+    再往下的任何度量都不可采信。"""
+    from msagent.tuner_orchestrator.executors import rollback
+    from msagent.tuner_orchestrator.state.effective import EffectiveState
+
+    deps = make_deps(tmp_path)
+    state = EffectiveState.build(1, commit="good", bench_lock={"seed": 0})
+    state.write(deps.run_dir)
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {
+                "restart_service": False,
+                "probe": lambda: {
+                    "commit": "still-bad",
+                    "bench_lock_sha256": state.measurement["bench_lock_sha256"],
+                    "binary": [],
+                },
+            },
+        ),
+        deps,
+    )
+    assert result.status == "failed" and "仍与记录不一致" in (result.error or "")
+
+
+def test_rollback_passes_when_verification_matches(tmp_path):
+    """校验一致时回退成功，各步骤结果记入指标供审计。"""
+    from msagent.tuner_orchestrator.executors import rollback
+    from msagent.tuner_orchestrator.state.effective import EffectiveState
+
+    deps = make_deps(tmp_path)
+    state = EffectiveState.build(1, commit="good", bench_lock={"seed": 0})
+    state.write(deps.run_dir)
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {
+                "restart_service": False,
+                "probe": lambda: {
+                    "commit": "good",
+                    "bench_lock_sha256": state.measurement["bench_lock_sha256"],
+                    "binary": [],
+                },
+            },
+        ),
+        deps,
+    )
+    assert result.ok and result.metrics["steps"]["verify"] == "consistent"
+
+
+# ---------------------------------------------------------------- report
+
+
+def test_round_summary_computes_both_gain_measures(tmp_path):
+    """两个收益口径都须给出：相对基线反映累计效果，相对上次保留态反映本轮增量。"""
+    from msagent.tuner_orchestrator.executors import report
+
+    deps = make_deps(tmp_path)
+    write_json(
+        deps.run_dir / "baseline" / "e2e" / "perf_summary.json",
+        {"throughput_median": 100.0},
+    )
+    write_json(
+        deps.run_dir / "round-2" / "e2e" / "perf_summary.json",
+        {"throughput_median": 110.0},
+    )
+    write_json(
+        deps.run_dir / "round-1" / "round-1.json",
+        {"round": 1, "action": "keep", "e2e": {"throughput_median": 105.0}},
+    )
+    result = report.round_summary(
+        make_context(
+            "report.round_summary",
+            {
+                "round_no": 2,
+                "candidates_remaining": 3,
+                "precision_pass": True,
+                "service_stable": True,
+            },
+        ),
+        deps,
+    )
+    assert result.ok
+    assert result.metrics["gain_vs_baseline_pct"] == 10.0
+    assert result.metrics["gain_vs_last_effective_pct"] == pytest.approx(4.76, abs=0.01)
+
+
+def test_round_summary_falls_back_to_baseline_without_keep(tmp_path):
+    """尚无保留轮次时以基线为参照——首轮两个口径相同。"""
+    from msagent.tuner_orchestrator.executors import report
+
+    deps = make_deps(tmp_path)
+    write_json(
+        deps.run_dir / "baseline" / "e2e" / "perf_summary.json",
+        {"throughput_median": 100.0},
+    )
+    write_json(
+        deps.run_dir / "round-1" / "e2e" / "perf_summary.json",
+        {"throughput_median": 103.0},
+    )
+    result = report.round_summary(
+        make_context(
+            "report.round_summary", {"round_no": 1, "candidates_remaining": 1}
+        ),
+        deps,
+    )
+    assert result.metrics["gain_vs_baseline_pct"] == 3.0
+    assert result.metrics["gain_vs_last_effective_pct"] == 3.0
+
+
+def test_round_summary_requires_candidates_remaining(tmp_path):
+    """剩余候选数必填：漏填会使候选耗尽的停止条件永不触发，循环空转至轮数上限。"""
+    from msagent.tuner_orchestrator.executors import report
+
+    deps = make_deps(tmp_path)
+    write_json(
+        deps.run_dir / "baseline" / "e2e" / "perf_summary.json",
+        {"throughput_median": 100.0},
+    )
+    write_json(
+        deps.run_dir / "round-1" / "e2e" / "perf_summary.json",
+        {"throughput_median": 100.0},
+    )
+    result = report.round_summary(
+        make_context("report.round_summary", {"round_no": 1}), deps
+    )
+    assert result.status == "failed" and "candidates_remaining" in (result.error or "")
+
+
+def test_round_summary_output_passes_schema(tmp_path):
+    """组装后即按同一套规则自检，不合格不落盘——避免等到判定阶段才暴露。"""
+    from msagent.tuner_orchestrator.executors import report
+    from msagent.tuner_orchestrator.state import schema
+
+    deps = make_deps(tmp_path)
+    write_json(
+        deps.run_dir / "baseline" / "e2e" / "perf_summary.json",
+        {"throughput_median": 100.0},
+    )
+    write_json(
+        deps.run_dir / "round-1" / "e2e" / "perf_summary.json",
+        {"throughput_median": 100.0},
+    )
+    report.round_summary(
+        make_context(
+            "report.round_summary", {"round_no": 1, "candidates_remaining": 0}
+        ),
+        deps,
+    )
+    payload = json.loads(
+        (deps.run_dir / "round-1" / "round-1.json").read_text(encoding="utf-8")
+    )
+    errors, _ = schema.validate_round(payload, path="round-1/round-1.json", round_no=1)
+    assert errors == []
+    assert payload["action"] is None, "本轮尚未裁决，裁决由判定阶段写回"
+
+
+def test_round_summary_requires_perf_summary(tmp_path):
+    """缺本轮性能汇总时判失败，不以单轮数据充当中位数。"""
+    from msagent.tuner_orchestrator.executors import report
+
+    result = report.round_summary(
+        make_context(
+            "report.round_summary", {"round_no": 1, "candidates_remaining": 0}
+        ),
+        make_deps(tmp_path),
+    )
+    assert result.status == "failed" and "perf_summary.json" in (result.error or "")
+
+
+def test_golden_compare_keeps_failing_precision_as_success(tmp_path):
+    """精度不通过是有效业务结论，须落盘供判定读取，不按任务失败处理。"""
+    from msagent.tuner_orchestrator.executors import report
+
+    def _compare(args, output_path):
+        write_json(Path(output_path), {"pass": False, "mismatch_count": 7})
+        return 0, "", ""
+
+    deps = make_deps(
+        tmp_path, FakeScripts({"compare_aisbench_predictions.py": _compare})
+    )
+    result = report.golden_compare(
+        make_context(
+            "report.golden_compare", {"round_no": 1, "baseline": ["/p/0.json"]}
+        ),
+        deps,
+    )
+    assert result.ok
+    assert result.metrics["precision_pass"] is False
+    assert result.metrics["mismatch_count"] == 7
+
+
+def test_golden_compare_expands_prediction_index(tmp_path):
+    """基线可传 golden 清单文件，比对时自动展开为逐个预测文件。"""
+    from msagent.tuner_orchestrator.executors import report
+
+    deps = make_deps(tmp_path)
+    index = deps.run_dir / "baseline" / "e2e" / "accuracy" / "golden.json"
+    write_json(index, {"predictions": ["/p/0.json", "/p/1.json"]})
+
+    def _compare(args, output_path):
+        write_json(Path(output_path), {"pass": True, "mismatch_count": 0})
+        return 0, "", ""
+
+    scripts = FakeScripts({"compare_aisbench_predictions.py": _compare})
+    deps = ExecutorDeps(run_dir=deps.run_dir, scripts=scripts)
+    report.golden_compare(
+        make_context("report.golden_compare", {"round_no": 1, "baseline": str(index)}),
+        deps,
+    )
+    args = scripts.calls[0][1]
+    assert args.count("--baseline") == 2
+
+
+def test_projection_requires_all_inputs(tmp_path):
+    """折算报告缺任一必需输入时判失败，不生成只有部分口径的报告。"""
+    from msagent.tuner_orchestrator.executors import report
+
+    result = report.projection(
+        make_context("report.projection", {"op": "matmul"}), make_deps(tmp_path)
+    )
+    assert result.status == "failed" and "缺少必需参数" in (result.error or "")
+
+
+def test_projection_detects_empty_report(tmp_path):
+    """脚本声称成功但报告为空时判失败——该文件存在是进入判定阶段的门禁条件。"""
+    from msagent.tuner_orchestrator.executors import report
+
+    deps = make_deps(
+        tmp_path, FakeScripts({"e2e_projection_report.py": lambda a, o: (0, "", "")})
+    )
+    params = {
+        "round_no": 1,
+        "op": "matmul",
+        "operator_baseline": "a.json",
+        "operator_optimized": "b.json",
+        "e2e_perf_baseline": "c.json",
+        "e2e_perf_optimized": "d.json",
+    }
+    result = report.projection(make_context("report.projection", params), deps)
+    assert result.status == "failed" and "产物为空" in (result.error or "")
+
+
+# ---------------------------------------------------------------- 注册
+
+
+def test_register_all_covers_every_deterministic_action(tmp_path):
+    """一次登记全部确定性动作，供协调器启动时调用并自检覆盖范围。"""
+    registry = ExecutorRegistry()
+    kinds = register_all(registry, make_deps(tmp_path))
+    expected = {
+        "env.resolve",
+        "env.check_aisbench",
+        "service.start",
+        "service.stop",
+        "bench.golden",
+        "bench.perf",
+        "bench.aggregate",
+        "profile.plan",
+        "profile.collect",
+        "profile.parse",
+        "profile.validate",
+        "profile.cleanup",
+        "decide.evaluate",
+        "rollback.execute",
+        "report.golden_compare",
+        "report.round_summary",
+        "report.projection",
+    }
+    assert expected <= set(kinds)
+
+
+def test_registered_executors_are_callable_through_dispatcher(tmp_path):
+    """经派发层调用登记后的执行器，确认签名与派发层约定一致。"""
+    from msagent.tuner_orchestrator.state.artifacts import ArtifactStore
+    from msagent.tuner_orchestrator.state.store import StateStore
+    from msagent.tuner_orchestrator.resources.leases import ResourceManager
+    from msagent.tuner_orchestrator.tasks.dispatcher import Dispatcher
+
+    deps = make_deps(tmp_path)
+    store = StateStore(deps.run_dir, "demo")
+    store.create_run(model="demo")
+    registry = ExecutorRegistry()
+    register_all(registry, deps)
+    dispatcher = Dispatcher(
+        deps.run_dir,
+        store,
+        ResourceManager(),
+        registry,
+        artifacts=ArtifactStore(deps.run_dir, store),
+    )
+    task = Task(task_id="t1", kind="profile.plan", params={"resolved": RESOLVED})
+    dispatcher.submit(task)
+    result = dispatcher.execute(task)
+    assert result.ok
+    assert store.get_artifact("round-1/profiling/plan.json") is not None
+    store.close()

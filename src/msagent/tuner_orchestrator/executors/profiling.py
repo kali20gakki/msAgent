@@ -1,0 +1,455 @@
+"""性能数据采集的执行器（PROFILE 阶段）。
+
+五个动作：
+
+- ``profile.plan`` 按已解析配置与基线吞吐计算采集计划：负载形状、采集窗口与请求数。
+- ``profile.collect`` 执行一次采集。压测负载持续运行期间，经服务的采集起止端点
+  划定窗口，落盘 CANN 原始数据。
+- ``profile.parse`` 离线解析原始数据，生成交付件。服务进程内无法解析，必须另起
+  进程；数据量大时耗时可达数十分钟。
+- ``profile.validate`` 校验三个交付件存在且非空。
+- ``profile.cleanup`` 清理若干轮之前的原始数据，仅删原始数据目录，不动归一化产物。
+
+采集窗口必须落在稳态负载段内：首批请求触发即时编译与缓存预热，耗时异常，故起始
+前需等待并发达峰。窗口时长有硬上限，超限的采集计划由阶段谓词直接拒绝。
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import time
+from pathlib import Path
+from typing import Any
+
+from msagent.tuner_orchestrator.executors.base import (
+    ERROR_CONTRACT,
+    ERROR_ENVIRONMENT,
+    ERROR_SCRIPT,
+    ERROR_TIMEOUT,
+    ExecutorDeps,
+    artifact,
+    failed,
+    succeeded,
+)
+from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
+
+__all__ = ["cleanup", "collect", "parse", "plan", "register", "validate"]
+
+E2E_SKILL = "vllm-operator-e2e-test"
+# 三个交付件，缺一不可：缺了归因阶段无从读取热点
+DELIVERABLES = ("trace_view.json", "op_statistic.csv", "kernel_details.csv")
+# 并发达峰所需时间，采集窗口须在此之后开始
+DEFAULT_RAMP_UP_SEC = 20
+# 压测时长相对采集窗口的余量，用于爬坡与收尾
+PRESSURE_MARGIN_SEC = 40
+WINDOW_HARD_CAP_SEC = 300
+DEFAULT_WINDOW_SEC = 60
+
+
+def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """计算采集计划。
+
+    入：``context.task.params`` 支持 ``resolved``（已解析配置，其 ``profiling``
+    段给出窗口与负载形状）、``baseline_throughput``（基线吞吐，用于推算请求数）、
+    ``round_no``。
+    出：成功时产物为 ``round-N/profiling/plan.json``，指标含负载数与窗口时长；
+    窗口超过硬上限或负载不足两类时判失败。
+
+    请求数按"窗口时长 × 预期吞吐 + 预热量"推算：请求发完而窗口未满，采集到的
+    就是空转段。
+    """
+    params: dict[str, Any] = context.task.params
+    resolved = params.get("resolved") or _load_resolved(deps)
+    profiling = (resolved or {}).get("profiling") or {}
+
+    # 窗口取值：显式给定的 0 不得被静默改写为默认值，故按"是否为 None"判断缺省
+    window = params.get("window_seconds")
+    if window is None:
+        window = profiling.get("window_seconds")
+    if window is None:
+        window = DEFAULT_WINDOW_SEC
+    window = int(window)
+    if window > WINDOW_HARD_CAP_SEC:
+        return failed(
+            f"采集窗口 {window}s 超过硬上限 {WINDOW_HARD_CAP_SEC}s", ERROR_CONTRACT
+        )
+    loads = params.get("loads") or profiling.get("loads") or []
+    if len(loads) < 2:
+        return failed(
+            f"采集负载仅 {len(loads)} 类，至少需覆盖 decode 型与 prefill 型两类",
+            ERROR_CONTRACT,
+        )
+
+    warmup = int(profiling.get("warmup_rounds", 3))
+    throughput = float(params.get("baseline_throughput") or 0.0)
+    round_no = int(params.get("round_no", context.task.round_no))
+
+    entries = []
+    for load in loads:
+        # 输出长度决定单请求产出的 token 数，据此把吞吐换算为请求数
+        output_len = int(load.get("output_len") or 1)
+        expected = int(window * throughput / output_len) + warmup if throughput else 0
+        entries.append(
+            {
+                "name": load.get("name"),
+                "input_len": load.get("input_len"),
+                "output_len": load.get("output_len"),
+                "window_seconds": window,
+                "num_prompts": max(expected, int(load.get("num_prompts") or 0)),
+                "pressure_time": window + PRESSURE_MARGIN_SEC,
+            }
+        )
+
+    plan_path = deps.run_dir / f"round-{round_no}" / "profiling" / "plan.json"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_text(
+        json.dumps(
+            {"round_no": round_no, "window_seconds": window, "loads": entries},
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rel = plan_path.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "profile_plan")],
+        metrics={"loads": len(entries), "window_seconds": window},
+    )
+
+
+def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """执行一次采集。
+
+    入：``context.task.params`` 需含 ``load``（计划中的一项负载）与 ``port``；
+    支持 ``ramp_up_sec``（等待并发达峰的时长）、``profiler_dir``（服务侧原始数据
+    落盘目录，缺省时从已解析配置取）、``round_no``。
+    出：成功时指标含原始数据目录与实际窗口时长；采集端点返回非 2xx、或窗口结束后
+    未出现原始数据目录时判失败。
+
+    本动作不产生交付件——原始数据须由 ``profile.parse`` 离线解析后才可用，故此处
+    不声明产物。
+    """
+    params: dict[str, Any] = context.task.params
+    load = params.get("load")
+    if not isinstance(load, dict):
+        return failed("缺少负载描述（load），无法执行采集", ERROR_CONTRACT)
+    port = int(params.get("port") or 0)
+    if port <= 0:
+        return failed("缺少服务端口，无法发出采集请求", ERROR_CONTRACT)
+
+    resolved = params.get("resolved") or _load_resolved(deps) or {}
+    profiler_dir = Path(
+        params.get("profiler_dir")
+        or (resolved.get("profiling") or {}).get("torch_profiler_dir")
+        or deps.run_dir
+        / f"round-{params.get('round_no', context.task.round_no)}"
+        / "profiling"
+        / load.get("name", "load")
+        / "raw"
+    )
+    profiler_dir.mkdir(parents=True, exist_ok=True)
+    before = {p.name for p in profiler_dir.iterdir() if p.is_dir()}
+
+    # 窗口与压测时长：显式给定的 0 不得被改写为默认值，故按"是否为 None"判断缺省
+    raw_window = load.get("window_seconds")
+    window = DEFAULT_WINDOW_SEC if raw_window is None else int(raw_window)
+    raw_pressure = load.get("pressure_time")
+    pressure_time = (
+        window + PRESSURE_MARGIN_SEC if raw_pressure is None else int(raw_pressure)
+    )
+    log_path = profiler_dir.parent / "collect.log"
+
+    args = [
+        "--mode",
+        "pressure",
+        "--work-dir",
+        str(profiler_dir.parent / "pressure"),
+        "--exec",
+        "--pressure-time",
+        str(pressure_time),
+        "--host",
+        str(params.get("host", "127.0.0.1")),
+        "--port",
+        str(port),
+        "--model-name",
+        str(
+            params.get("model_name")
+            or (resolved.get("aisbench_args") or {}).get("model_name", "")
+        ),
+        "--model-path",
+        str(
+            params.get("model_path")
+            or (resolved.get("aisbench_args") or {}).get("model_path", "")
+        ),
+        "--input-len",
+        str(load.get("input_len", 128)),
+        "--output-len",
+        str(load.get("output_len", 128)),
+    ]
+    if load.get("num_prompts"):
+        args += ["--num-prompts", str(load["num_prompts"])]
+
+    try:
+        process = deps.scripts.spawn(
+            E2E_SKILL, "gen_aisbench_cmd.py", args, log_path=log_path
+        )
+    except FileNotFoundError as exc:
+        return failed(f"压测脚本不可用：{exc}", ERROR_ENVIRONMENT)
+
+    base_url = f"http://{params.get('host', '127.0.0.1')}:{port}"
+    try:
+        # 等待并发达峰：首批请求触发即时编译与缓存预热，此段数据不具代表性
+        time.sleep(float(params.get("ramp_up_sec", DEFAULT_RAMP_UP_SEC)))
+        if process.poll() is not None:
+            return failed("压测负载在采集开始前已退出，窗口无法对齐", ERROR_SCRIPT)
+
+        started = deps.post(f"{base_url}/start_profile")
+        if not 200 <= started < 300:
+            return failed(f"启动采集失败，服务返回 {started}", ERROR_SCRIPT)
+
+        window_started = time.monotonic()
+        time.sleep(window)
+        stopped = deps.post(f"{base_url}/stop_profile")
+        actual_window = time.monotonic() - window_started
+        if not 200 <= stopped < 300:
+            return failed(f"停止采集失败，服务返回 {stopped}", ERROR_SCRIPT)
+    finally:
+        _terminate(process, timeout_sec=float(params.get("drain_timeout_sec", 120)))
+
+    raw_dir = _wait_for_new_dir(
+        profiler_dir, before, timeout_sec=float(params.get("flush_timeout_sec", 300))
+    )
+    if raw_dir is None:
+        return failed(f"采集结束后 {profiler_dir} 下未出现原始数据目录", ERROR_TIMEOUT)
+
+    return succeeded(
+        metrics={
+            "load": load.get("name"),
+            "raw_dir": str(raw_dir),
+            "window_seconds": round(actual_window, 1),
+        }
+    )
+
+
+def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """离线解析采集的原始数据。
+
+    入：``context.task.params`` 需含 ``raw_dir``（采集产出的原始数据目录）；
+    支持 ``python``（带 torch_npu 的解释器）与 ``timeout_sec``。
+    出：成功时产物为三个交付件；解析失败或交付件未生成时判失败。
+
+    解析须在服务进程之外进行，且耗时随数据量显著增长，故超时默认放宽至 1 小时。
+    """
+    params: dict[str, Any] = context.task.params
+    raw_dir = params.get("raw_dir")
+    if not raw_dir:
+        return failed("缺少原始数据目录（raw_dir）", ERROR_CONTRACT)
+    raw_path = Path(raw_dir)
+    if not raw_path.is_dir():
+        return failed(f"原始数据目录不存在：{raw_path}", ERROR_CONTRACT)
+
+    runner = deps.scripts
+    command = [
+        params.get("python") or runner.python,
+        "-c",
+        f"from torch_npu.profiler.profiler import analyse; analyse({str(raw_path)!r})",
+    ]
+    returncode, stdout, stderr = runner._executor(  # noqa: SLF001 - 解析非 skill 脚本
+        command,
+        cwd=None,
+        env=None,
+        timeout=float(params.get("timeout_sec", 3600)),
+    )
+    if returncode != 0:
+        tail = (stderr or stdout or "").strip()[-400:]
+        return failed(f"离线解析失败：{tail}", ERROR_SCRIPT)
+
+    output_dir = _find_profiler_output(raw_path)
+    if output_dir is None:
+        return failed(
+            f"解析返回成功，但 {raw_path} 下未生成 ASCEND_PROFILER_OUTPUT",
+            ERROR_CONTRACT,
+        )
+
+    artifacts = []
+    for name in DELIVERABLES:
+        target = output_dir / name
+        if _nonempty(target):
+            artifacts.append(
+                artifact(_relative(target, deps.run_dir), "profile_deliverable")
+            )
+    return succeeded(
+        artifacts=artifacts,
+        metrics={"output_dir": str(output_dir), "deliverables": len(artifacts)},
+    )
+
+
+def validate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """校验采集交付件。
+
+    入：``context.task.params`` 需含 ``round_no``；支持 ``load``（只校验指定负载）。
+    出：成功时指标列出各负载的交付件完整情况；任一负载缺件时判失败并指明缺失项。
+
+    本动作同样用于校验外部提供的现成采集结果——此时跳过基线与采集，直接进入归因。
+    """
+    params: dict[str, Any] = context.task.params
+    round_no = int(params.get("round_no", context.task.round_no))
+    profiling_dir = deps.run_dir / f"round-{round_no}" / "profiling"
+    if params.get("deliverable_dir"):
+        targets = [Path(params["deliverable_dir"])]
+    elif not profiling_dir.is_dir():
+        return failed(f"采集目录不存在：{profiling_dir}", ERROR_CONTRACT)
+    else:
+        targets = [p for p in sorted(profiling_dir.iterdir()) if p.is_dir()]
+
+    report: dict[str, Any] = {}
+    missing: list[str] = []
+    for target in targets:
+        output_dir = _find_profiler_output(target)
+        if output_dir is None:
+            report[target.name] = {"ok": False, "missing": list(DELIVERABLES)}
+            missing.append(f"{target.name}: 无 ASCEND_PROFILER_OUTPUT")
+            continue
+        absent = [name for name in DELIVERABLES if not _nonempty(output_dir / name)]
+        report[target.name] = {"ok": not absent, "missing": absent}
+        if absent:
+            missing.append(f"{target.name}: 缺 {'、'.join(absent)}")
+
+    if not report:
+        return failed("未找到任何采集负载目录", ERROR_CONTRACT)
+    if missing:
+        return failed("采集交付件不完整——" + "；".join(missing), ERROR_CONTRACT)
+    return succeeded(metrics={"loads": report})
+
+
+def cleanup(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """清理较早轮次的采集原始数据。
+
+    入：``context.task.params`` 需含 ``round_no``（当前轮号）；支持 ``keep_rounds``
+    （保留最近几轮的原始数据，默认 2）。
+    出：成功结果，指标列出已删除的目录与释放的空间。
+
+    只删除原始数据目录，不触碰解析后的交付件与归一化产物——原始数据可由交付件
+    替代用于复查，而交付件是归因结论的证据，须随 run 长期保留。
+    """
+    params: dict[str, Any] = context.task.params
+    round_no = int(params.get("round_no", context.task.round_no))
+    keep = int(params.get("keep_rounds", 2))
+    cutoff = round_no - keep
+
+    removed: list[str] = []
+    freed = 0
+    for round_dir in sorted(deps.run_dir.glob("round-*")):
+        try:
+            index = int(round_dir.name.split("-", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        if index > cutoff:
+            continue
+        for raw_dir in sorted(round_dir.glob("profiling/*/raw")):
+            freed += _dir_size(raw_dir)
+            shutil.rmtree(raw_dir, ignore_errors=True)
+            removed.append(_relative(raw_dir, deps.run_dir))
+
+    return succeeded(
+        metrics={"removed": removed, "freed_mb": round(freed / 1024 / 1024, 1)}
+    )
+
+
+# ---------------------------------------------------------------- 内部
+
+
+def _load_resolved(deps: ExecutorDeps) -> dict[str, Any] | None:
+    """入：``deps`` 共用依赖。出：``state/resolved.json`` 的内容；不可读时为 None。"""
+    path = deps.run_dir / "state" / "resolved.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _terminate(process: Any, *, timeout_sec: float) -> None:
+    """入：``process`` 进程句柄、``timeout_sec`` 等待自然退出的时长。
+    出：无。压测负载到点后会自行结束，超时未退出才强制终止。
+    """
+    try:
+        process.wait(timeout=timeout_sec)
+    except Exception:
+        try:
+            process.kill()
+        except Exception:
+            pass
+
+
+def _wait_for_new_dir(
+    parent: Path, before: set[str], *, timeout_sec: float
+) -> Path | None:
+    """入：``parent`` 监视目录、``before`` 原有子目录名、``timeout_sec`` 等待上限。
+    出：新出现的子目录；超时未出现时为 None。采集数据落盘滞后于停止请求，故需轮询。
+    """
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if parent.is_dir():
+            created = sorted(
+                p for p in parent.iterdir() if p.is_dir() and p.name not in before
+            )
+            if created:
+                return created[-1]
+        time.sleep(1.0)
+    return None
+
+
+def _find_profiler_output(root: Path) -> Path | None:
+    """入：``root`` 采集目录。出：其下的 ``ASCEND_PROFILER_OUTPUT`` 目录；没有则为 None。
+
+    解析产物的层级随 rank 数与采集方式变化，故递归查找而非假定固定深度。
+    """
+    if root.name == "ASCEND_PROFILER_OUTPUT" and root.is_dir():
+        return root
+    if not root.is_dir():
+        return None
+    found = sorted(root.rglob("ASCEND_PROFILER_OUTPUT"))
+    return found[0] if found else None
+
+
+def _nonempty(path: Path) -> bool:
+    """入：``path`` 文件路径。出：文件是否存在且非空。"""
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _dir_size(path: Path) -> int:
+    """入：``path`` 目录。出：其下所有文件的字节数之和。"""
+    total = 0
+    for item in path.rglob("*"):
+        try:
+            if item.is_file():
+                total += item.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def _relative(path: Path, root: Path) -> str:
+    """入：``path`` 目标路径、``root`` run 根目录。
+    出：相对 run 目录的 POSIX 风格路径；不在其下时返回绝对路径。
+    """
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def register(registry: Any, deps: ExecutorDeps) -> None:
+    """入：``registry`` 执行器注册表、``deps`` 共用依赖。出：无（登记本模块的动作）。"""
+    registry.register("profile.plan", lambda ctx: plan(ctx, deps))
+    registry.register("profile.collect", lambda ctx: collect(ctx, deps))
+    registry.register("profile.parse", lambda ctx: parse(ctx, deps))
+    registry.register("profile.validate", lambda ctx: validate(ctx, deps))
+    registry.register("profile.cleanup", lambda ctx: cleanup(ctx, deps))

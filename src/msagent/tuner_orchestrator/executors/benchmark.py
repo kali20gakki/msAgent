@@ -1,0 +1,338 @@
+"""整网基准测试的执行器（BASELINE 与 E2E_VALIDATE 阶段）。
+
+三个动作：
+
+- ``bench.golden`` 以 golden 模式跑一次问答数据集，产出逐请求预测结果，供精度比对。
+- ``bench.perf`` 以 perf 模式跑一次性能测试，并调用 ``parse_aisbench_result.py``
+  把 AISBench 原始产物归一化为单轮结果 JSON。
+- ``bench.aggregate`` 读取同一范围下的多轮单轮结果，取吞吐中位数，写出该范围的
+  度量汇总。
+
+单轮 perf 结果落在 ``<范围>/e2e/perf/`` 下，阶段门禁据该目录的文件数判断轮次是否
+足够（硬要求 3 轮，中位数方有意义），故每次 ``bench.perf`` 只跑一轮，由协调器重复
+派发，而非在执行器内循环。
+
+AISBench 把结果写入工作目录下以时间戳命名的子目录，目录名无法预先推算。故执行前
+记录已有子目录，执行后取新增者作为本次产物位置。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from statistics import median
+from typing import Any
+
+from msagent.tuner_orchestrator.executors.base import (
+    ERROR_CONTRACT,
+    ERROR_SCRIPT,
+    ExecutorDeps,
+    artifact,
+    failed,
+    succeeded,
+)
+from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
+
+__all__ = ["aggregate", "golden", "perf", "register", "scope_dir"]
+
+E2E_SKILL = "vllm-operator-e2e-test"
+# 吞吐指标名：AISBench 归一化结果中的输出 token 吞吐
+THROUGHPUT_KEY = "output_throughput"
+
+
+def scope_dir(run_dir: Path, params: dict[str, Any]) -> Path:
+    """入：``run_dir`` run 根目录、``params`` 任务参数（``scope`` 为 ``baseline``
+    或轮号）。
+    出：该范围的产物目录。基线存于 ``baseline/``，各轮存于 ``round-N/``。
+    """
+    scope = params.get("scope", "baseline")
+    if scope == "baseline":
+        return run_dir / "baseline"
+    return run_dir / f"round-{int(scope)}"
+
+
+def _aisbench_args(resolved: dict[str, Any], params: dict[str, Any]) -> list[str]:
+    """入：``resolved`` 已解析配置、``params`` 任务参数（可覆盖同名项）。
+    出：传给 ``gen_aisbench_cmd.py`` 的公共参数列表（服务地址、模型名与路径）。
+    """
+    args_source = resolved.get("aisbench_args")
+    base: dict[str, Any] = dict(args_source) if isinstance(args_source, dict) else {}
+    base.update({k: v for k, v in params.items() if k in base or k in _PASSTHROUGH})
+
+    args: list[str] = []
+    for key in ("host", "port", "model_name", "model_path", "model_task"):
+        value = base.get(key)
+        if value is not None:
+            args += [f"--{key.replace('_', '-')}", str(value)]
+    for key in _PASSTHROUGH:
+        value = base.get(key)
+        if value is not None:
+            args += [f"--{key.replace('_', '-')}", str(value)]
+    return args
+
+
+# 可由任务参数透传给 gen_aisbench_cmd.py 的基准参数
+_PASSTHROUGH = (
+    "max_out_len",
+    "num_prompts",
+    "input_len",
+    "output_len",
+    "batch_size",
+    "request_rate",
+    "temperature",
+    "seed",
+)
+
+
+def _new_run_dir(work_dir: Path, before: set[str]) -> Path | None:
+    """入：``work_dir`` AISBench 工作目录、``before`` 执行前已存在的子目录名集合。
+    出：本次新增的时间戳目录（多个时取名称最大者，即最新一次）；无新增时为 None。
+    """
+    if not work_dir.is_dir():
+        return None
+    created = sorted(
+        p for p in work_dir.iterdir() if p.is_dir() and p.name not in before
+    )
+    return created[-1] if created else None
+
+
+def _run_aisbench(
+    mode: str,
+    context: RunnerContext,
+    deps: ExecutorDeps,
+    work_dir: Path,
+    extra_args: list[str],
+) -> tuple[Path | None, TaskResult | None]:
+    """以指定模式执行一次 AISBench。
+
+    入：``mode`` 运行模式（``golden`` / ``perf`` / ``pressure``）、``work_dir``
+    AISBench 输出根目录、``extra_args`` 模式特有参数。
+    出：``(本次输出的时间戳目录, 失败结果)``；成功时后者为 None，失败时前者为 None。
+    """
+    params: dict[str, Any] = context.task.params
+    resolved = params.get("resolved") or _load_resolved(deps)
+    if not isinstance(resolved, dict):
+        return None, failed("缺少已解析配置，无法构造基准命令", ERROR_CONTRACT)
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    before = {p.name for p in work_dir.iterdir() if p.is_dir()}
+
+    args = [
+        "--mode",
+        mode,
+        "--work-dir",
+        str(work_dir),
+        "--exec",
+        *_aisbench_args(resolved, params),
+        *extra_args,
+    ]
+    if params.get("env_cmd"):
+        args += ["--env-cmd", str(params["env_cmd"])]
+
+    result = deps.scripts.run(
+        E2E_SKILL,
+        "gen_aisbench_cmd.py",
+        args,
+        timeout_sec=params.get("timeout_sec"),
+        log_path=work_dir / "aisbench.log",
+    )
+    if not result.ok:
+        return None, failed(
+            f"{mode} 模式基准执行失败：{result.error_summary()}", ERROR_SCRIPT
+        )
+
+    produced = _new_run_dir(work_dir, before)
+    if produced is None:
+        return None, failed(
+            f"{mode} 模式执行返回成功，但 {work_dir} 下未出现新的结果目录",
+            ERROR_CONTRACT,
+        )
+    return produced, None
+
+
+def golden(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """以 golden 模式跑一次问答数据集。
+
+    入：``context.task.params`` 需含 ``custom_dataset_path``（问答 jsonl），
+    支持 ``scope``（``baseline`` 或轮号）与 ``resolved``。
+    出：成功时产物为 ``<范围>/e2e/accuracy/golden.json``，内容为本次预测文件清单；
+    指标含预测文件数。
+
+    预测结果是多个文件构成的目录，无法整体登记哈希，故写出清单文件作为该动作的
+    产物，精度比对再按清单读取明细。
+    """
+    params: dict[str, Any] = context.task.params
+    dataset = params.get("custom_dataset_path")
+    if not dataset:
+        return failed("golden 模式缺少 custom_dataset_path", ERROR_CONTRACT)
+
+    base = scope_dir(deps.run_dir, params)
+    work_dir = base / "e2e" / "accuracy" / "raw"
+    produced, error = _run_aisbench(
+        "golden", context, deps, work_dir, ["--custom-dataset-path", str(dataset)]
+    )
+    if error is not None:
+        return error
+    assert produced is not None
+
+    predictions = sorted(produced.rglob("predictions/*/*.json"))
+    if not predictions:
+        return failed(f"{produced} 下未找到预测结果文件", ERROR_CONTRACT)
+
+    index_path = base / "e2e" / "accuracy" / "golden.json"
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    index_path.write_text(
+        json.dumps(
+            {
+                "mode": "golden",
+                "run_dir": str(produced),
+                "dataset": str(dataset),
+                "predictions": [str(p) for p in predictions],
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rel = index_path.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "golden_index")],
+        metrics={"prediction_files": len(predictions)},
+    )
+
+
+def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """以 perf 模式跑一轮性能测试并归一化结果。
+
+    入：``context.task.params`` 支持 ``scope``、``repeat``（本轮序号，决定产物文件
+    名）与各项基准参数。
+    出：成功时产物为 ``<范围>/e2e/perf/r{序号}.json``，指标含该轮吞吐；
+    归一化结果缺少吞吐字段时判失败——没有吞吐的性能产物无法参与中位数计算。
+    """
+    params: dict[str, Any] = context.task.params
+    base = scope_dir(deps.run_dir, params)
+    work_dir = base / "e2e" / "perf" / "raw"
+
+    produced, error = _run_aisbench("perf", context, deps, work_dir, [])
+    if error is not None:
+        return error
+    assert produced is not None
+
+    repeat = int(params.get("repeat", 1))
+    output_path = base / "e2e" / "perf" / f"r{repeat}.json"
+    parsed = deps.scripts.run(
+        E2E_SKILL,
+        "parse_aisbench_result.py",
+        ["--run-dir", str(produced), "--output", str(output_path)],
+        output_path=output_path,
+        timeout_sec=params.get("parse_timeout_sec", 300),
+        log_path=work_dir / "aisbench.log",
+    )
+    if not parsed.ok:
+        return failed(f"性能结果归一化失败：{parsed.error_summary()}", ERROR_SCRIPT)
+
+    normalized = parsed.output
+    if not isinstance(normalized, dict) or normalized.get(THROUGHPUT_KEY) is None:
+        return failed(
+            f"归一化结果缺少 {THROUGHPUT_KEY} 字段，无法参与中位数计算", ERROR_CONTRACT
+        )
+
+    rel = output_path.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "perf_round")],
+        metrics={
+            "repeat": repeat,
+            "throughput": normalized[THROUGHPUT_KEY],
+            "stable_confidence_ok": normalized.get("stable_confidence_ok"),
+            "failed_requests": normalized.get("failed_requests"),
+        },
+        evidence=[{"path": rel, "fields": [THROUGHPUT_KEY]}],
+    )
+
+
+def aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """汇总同一范围的多轮性能结果。
+
+    入：``context.task.params`` 支持 ``scope`` 与 ``min_rounds``（最少轮次，默认 3）。
+    出：成功时产物为 ``<范围>/e2e/perf_summary.json``，含吞吐中位数、各轮吞吐与
+    离散度；轮次不足或存在缺吞吐的轮次时判失败。
+
+    离散度（极差相对中位数的百分比）一并记录：实测跨轮噪声可达 7% 以上，判定阈值
+    的可信度取决于它。
+    """
+    params: dict[str, Any] = context.task.params
+    base = scope_dir(deps.run_dir, params)
+    perf_dir = base / "e2e" / "perf"
+    min_rounds = int(params.get("min_rounds", 3))
+
+    files = sorted(perf_dir.glob("*.json")) if perf_dir.is_dir() else []
+    if len(files) < min_rounds:
+        return failed(
+            f"{perf_dir} 下仅 {len(files)} 轮结果，少于要求的 {min_rounds} 轮",
+            ERROR_CONTRACT,
+        )
+
+    throughputs: list[float] = []
+    for path in files:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return failed(f"{path.name} 不可读：{exc}", ERROR_CONTRACT)
+        value = data.get(THROUGHPUT_KEY) if isinstance(data, dict) else None
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return failed(f"{path.name} 缺少数值型 {THROUGHPUT_KEY}", ERROR_CONTRACT)
+        throughputs.append(float(value))
+
+    center = median(throughputs)
+    spread_pct = (
+        (max(throughputs) - min(throughputs)) / center * 100.0 if center else 0.0
+    )
+
+    summary_path = base / "e2e" / "perf_summary.json"
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.write_text(
+        json.dumps(
+            {
+                "throughput_median": center,
+                "throughput_rounds": throughputs,
+                "rounds": len(throughputs),
+                "spread_pct": round(spread_pct, 2),
+                "metric": THROUGHPUT_KEY,
+                "sources": [p.relative_to(deps.run_dir).as_posix() for p in files],
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rel = summary_path.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "perf_summary")],
+        metrics={
+            "throughput_median": center,
+            "rounds": len(throughputs),
+            "spread_pct": round(spread_pct, 2),
+        },
+        evidence=[{"path": rel, "fields": ["throughput_median", "throughput_rounds"]}],
+    )
+
+
+def _load_resolved(deps: ExecutorDeps) -> dict[str, Any] | None:
+    """入：``deps`` 共用依赖。出：``state/resolved.json`` 的内容；不可读时为 None。"""
+    path = deps.run_dir / "state" / "resolved.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def register(registry: Any, deps: ExecutorDeps) -> None:
+    """入：``registry`` 执行器注册表、``deps`` 共用依赖。出：无（登记本模块的动作）。"""
+    registry.register("bench.golden", lambda ctx: golden(ctx, deps))
+    registry.register("bench.perf", lambda ctx: perf(ctx, deps))
+    registry.register("bench.aggregate", lambda ctx: aggregate(ctx, deps))
