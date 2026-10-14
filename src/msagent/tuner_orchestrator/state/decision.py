@@ -1,23 +1,22 @@
-"""模型级优化循环判定（P0：硬化 + 库化）。
+"""模型级优化循环的判定：每轮复测后决定保留、回退还是停止。
 
-从产物目录推导状态、输出 verdict，收编自
-``skills/tuner/tuner-workflow-controller/scripts/tuner_workflow_eval.py``。
+收编自 ``skills/tuner/tuner-workflow-controller/scripts/tuner_workflow_eval.py``，
+原脚本改为调用本模块的壳子，命令行契约保持不变。
 
-**两段式切分**（P1 "迁移可重放"契约的地基）：
+分为两步执行：:func:`collect` 读取产物目录并按轮号排序，:func:`evaluate` 只接受
+前者的结果做纯计算。后者不做 IO，同样的输入必然得出同样的结论，因此可被阶段机
+复用，也可离线复算历史判定。
 
-* :func:`collect` —— 唯一 IO 入口：扫目录、读 JSON、**按轮号数字排序**、标记损坏轮。
-* :func:`evaluate` —— 纯函数：无 IO、同输入必同输出，可离线重算历史判定。
+相对原实现修复三个缺陷：
 
-相对旧实现修复三个缺陷：
+1. **轮次按数字排序**。原实现按目录名字符串排序，``round-10`` 会排在 ``round-2``
+   之前；而"最新轮"识别与无进展计数都依赖顺序，默认轮数上限为 10，跑满即出错。
+2. **最新轮产物损坏时返回 blocked**。原实现静默跳过该轮并拿上一轮数据当作最新
+   结论，退出码仍为 0，自动化流程不会停下。
+3. **字段与类型校验**，详见 :mod:`msagent.tuner_orchestrator.state.schema`。
 
-1. **轮次按数字排序**（旧实现按目录名字符串排序，``round-10`` 排在 ``round-2``
-   之前，而默认 ``max_rounds=10``——跑满就会使"最新轮"识别与无进展计数出错）。
-2. **最新轮损坏 → blocked**（旧实现静默跳过并拿上一轮数据充当最新结论，
-   退出码仍为 0，自动化不会停）。
-3. **字段与类型校验**（见 :mod:`msagent.tuner_orchestrator.state.schema`）。
-
-另引入两个开关，**默认关闭，行为与现网逐字段一致**：
-``keep_threshold_mode``（fixed | decaying）、``needs_review_policy``（rollback | keep）。
+另提供两个开关，默认关闭以保持与原实现逐字段一致：``keep_threshold_mode``
+（固定阈值 / 随轮次衰减）、``needs_review_policy``（口径不可比时回退还是保留）。
 """
 
 from __future__ import annotations

@@ -1,16 +1,16 @@
-"""Tuner 编排控制面状态 schema 与校验。
+"""产物文件的字段与类型校验。
 
-判定逻辑所消费的产物（``baseline.json`` / ``round-N.json``）的字段与类型契约，
-与 ``skills/tuner/tuner-workflow-controller/SKILL.md`` 的 schema 定义同步维护。
+覆盖判定逻辑消费的三类产物：``baseline.json``（基线摘要）、``round-N.json``
+（轮次摘要）、``hotspots.json``（候选池）。字段定义与
+``skills/tuner/tuner-workflow-controller/SKILL.md`` 的契约同步维护。
 
-设计要点——**宁可停下来说"数据有问题"，不要猜一个结论继续跑**：
+**校验原则**：数据不合法时返回字段级错误（哪个文件、哪个字段、期望什么），由调用方
+转为 blocked 结论；不替缺失的字段推测默认值。P0 阶段的三个缺陷均源于此——
+``candidates_remaining`` 未列入必填导致"候选耗尽"判定永不触发、``service_stable``
+缺失时被默认为"服务正常"、数值字段写成字符串时比较操作抛异常使脚本崩溃。
 
-* 旧实现只检查 key 是否存在，不检查值的类型，由此漏出三个洞：
-  ``candidates_remaining`` 漏填导致"候选耗尽"永不触发、``service_stable``
-  缺失被默认成"服务正常"（乐观方向危险）、数值字段写成字符串导致比较操作
-  抛 ``TypeError`` 使脚本崩溃而非返回 blocked。
-* 本模块把这三类问题统一收敛为**字段级错误**：返回"哪个文件、哪个字段、
-  期望什么"，由调用方转成 blocked verdict。
+**容差**：``candidates_remaining`` 写成数组是现网已有的写法，按长度折算并给出告警，
+不直接判为非法——避免校验收紧后拦住既有可用产物。
 """
 
 from __future__ import annotations
