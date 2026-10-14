@@ -322,8 +322,8 @@ def aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
 
 def _load_resolved(deps: ExecutorDeps) -> dict[str, Any] | None:
-    """入：``deps`` 共用依赖。出：``state/resolved.json`` 的内容；不可读时为 None。"""
-    path = deps.run_dir / "state" / "resolved.json"
+    """入：``deps`` 共用依赖。出：``baseline/resolved.json`` 的内容；不可读时为 None。"""
+    path = deps.run_dir / "baseline" / "resolved.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):

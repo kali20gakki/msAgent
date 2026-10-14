@@ -245,13 +245,6 @@ def _default_health_check(port: int) -> bool:
 
     入：``port`` 服务端口。出：服务是否就绪。
     """
-    import urllib.error
-    import urllib.request
+    from msagent.tuner_orchestrator.resources.http import get_ok
 
-    try:
-        with urllib.request.urlopen(  # noqa: S310 - 固定本地地址
-            f"http://127.0.0.1:{port}/v1/models", timeout=5
-        ) as response:
-            return bool(response.status == 200)
-    except (urllib.error.URLError, OSError, TimeoutError):
-        return False
+    return get_ok(f"http://127.0.0.1:{port}/v1/models", timeout_sec=5.0)

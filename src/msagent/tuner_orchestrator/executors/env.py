@@ -3,7 +3,7 @@
 两个动作：
 
 - ``env.resolve`` 调用 ``resolve_e2e_config.py``，把 ``e2e_config.yaml`` 解析为
-  启动命令、基准参数与采集参数，结果落至 ``state/resolved.json``。后续所有阶段
+  启动命令、基准参数与采集参数，结果落至 ``baseline/resolved.json``。后续所有阶段
   以该文件为唯一配置来源，不再各自读取原始 YAML。
 - ``env.check_aisbench`` 调用 ``check_aisbench_env.py`` 核对 AISBench 运行环境。
   该检查不通过时整轮度量无从谈起，故归入预检而非留到执行基准时才发现。
@@ -25,11 +25,26 @@ from msagent.tuner_orchestrator.executors.base import (
 )
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
-__all__ = ["check_aisbench", "resolve", "register"]
+__all__ = ["check_aisbench", "profiler_enabled", "register", "resolve"]
 
 E2E_SKILL = "vllm-operator-e2e-test"
-RESOLVED_REL_PATH = "state/resolved.json"
+RESOLVED_REL_PATH = "baseline/resolved.json"
 PREFLIGHT_LOG_REL_PATH = "state/preflight.log"
+# 服务启动参数中启用采集能力的开关。采集窗口的起止请求依赖它，而它只能在启动时
+# 指定——基线与采集复用同一服务实例，启动后无法补加。
+PROFILER_FLAG = "--profiler-config"
+
+
+def profiler_enabled(resolved: dict[str, Any]) -> bool:
+    """入：``resolved`` 已解析配置。出：服务启动命令是否带采集配置。
+
+    该开关在配置中默认关闭，因此并非所有 run 都会启用；是否构成问题取决于本次
+    run 会不会执行采集阶段，由 PREFLIGHT 门禁判断。
+    """
+    command = resolved.get("serve_command")
+    if not isinstance(command, list):
+        return False
+    return any(str(item) == PROFILER_FLAG for item in command)
 
 
 def resolve(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
@@ -37,7 +52,7 @@ def resolve(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     入：``context.task.params`` 支持 ``config``（配置文件路径）、``npu_devices``
     （覆盖可见卡号）、``port``（覆盖端口）。
-    出：成功时产物为 ``state/resolved.json``，指标含端口、卡号与服务启动命令长度；
+    出：成功时产物为 ``baseline/resolved.json``，指标含端口、卡号与服务启动命令长度；
     解析失败或产物缺少关键字段时判失败。
     """
     params: dict[str, Any] = context.task.params
@@ -84,6 +99,9 @@ def resolve(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "npu_devices": resolved.get("npu_devices"),
             "model_path": resolved.get("model_path"),
             "served_model_name": resolved.get("served_model_name"),
+            # 服务是否带采集配置。不在此判断缺失与否——该配置只有将执行采集的 run
+            # 才需要（PF-6 门禁按意图模式与旁路情况判断），执行器只记事实。
+            "profiler_enabled": profiler_enabled(resolved),
         },
         evidence=[
             {"path": RESOLVED_REL_PATH, "fields": ["serve_command", "aisbench_args"]}

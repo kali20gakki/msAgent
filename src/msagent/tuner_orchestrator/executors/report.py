@@ -31,9 +31,92 @@ from msagent.tuner_orchestrator.executors.base import (
 from msagent.tuner_orchestrator.state import schema
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
-__all__ = ["golden_compare", "projection", "register", "round_summary"]
+__all__ = [
+    "baseline_summary",
+    "golden_compare",
+    "projection",
+    "register",
+    "round_summary",
+]
 
 E2E_SKILL = "vllm-operator-e2e-test"
+
+# 构成度量口径的基准参数。这些值一旦变化，各轮数字即不再可比，故锁定后随基线存档，
+# 每轮复测前与之比对。
+BENCH_LOCK_KEYS = (
+    "model_name",
+    "model_path",
+    "input_len",
+    "output_len",
+    "num_prompts",
+    "batch_size",
+    "request_rate",
+    "temperature",
+    "seed",
+    "max_out_len",
+    "model_task",
+)
+
+
+def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """组装基线摘要。
+
+    入：``context.task.params`` 支持 ``resolved``（已解析配置，缺省时从
+    ``baseline/resolved.json`` 读取）与 ``golden_consistency``（底座一致率）。
+    出：成功时产物为 ``baseline/baseline.json``，含吞吐中位数、度量口径锁定与底座
+    一致率；缺性能汇总或口径参数不全时判失败。
+
+    该文件是后续所有轮次的参照：收益相对它计算，口径与它比对。故口径锁定必须在
+    此刻完整落盘——事后无法复原当时用的是哪组基准参数。
+    """
+    params: dict[str, Any] = context.task.params
+    baseline_dir = deps.run_dir / "baseline"
+
+    throughput = _throughput_median(baseline_dir / "e2e" / "perf_summary.json")
+    if throughput is None:
+        return failed(
+            "缺少基线性能汇总：baseline/e2e/perf_summary.json", ERROR_CONTRACT
+        )
+
+    resolved = params.get("resolved") or _load_resolved(deps)
+    if not isinstance(resolved, dict):
+        return failed("缺少已解析配置，无法锁定度量口径", ERROR_CONTRACT)
+    args = resolved.get("aisbench_args")
+    if not isinstance(args, dict):
+        return failed("已解析配置缺少基准参数段，无法锁定度量口径", ERROR_CONTRACT)
+
+    bench_lock = {key: args[key] for key in BENCH_LOCK_KEYS if key in args}
+    if not bench_lock:
+        return failed("基准参数为空，度量口径无从锁定", ERROR_CONTRACT)
+
+    payload = {
+        "throughput_median": throughput,
+        "bench_lock": bench_lock,
+        "golden_baseline_consistency": params.get("golden_consistency"),
+        "metric": "output_throughput",
+    }
+
+    rel = "baseline/baseline.json"
+    errors = schema.validate_baseline(payload, path=rel)
+    if errors:
+        return failed(
+            "组装的基线摘要不符合约定：" + "；".join(str(e) for e in errors),
+            ERROR_CONTRACT,
+        )
+
+    output_path = baseline_dir / "baseline.json"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return succeeded(
+        artifacts=[artifact(rel, "baseline_summary")],
+        metrics={
+            "throughput_median": throughput,
+            "bench_lock_keys": sorted(bench_lock),
+        },
+        evidence=[{"path": rel, "fields": ["throughput_median", "bench_lock"]}],
+    )
 
 
 def golden_compare(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
@@ -309,8 +392,21 @@ def _nonempty(path: Path) -> bool:
         return False
 
 
+def _load_resolved(deps: ExecutorDeps) -> dict[str, Any] | None:
+    """入：``deps`` 共用依赖。出：``baseline/resolved.json`` 的内容；不可读时为 None。"""
+    path = deps.run_dir / "baseline" / "resolved.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def register(registry: Any, deps: ExecutorDeps) -> None:
     """入：``registry`` 执行器注册表、``deps`` 共用依赖。出：无（登记本模块的动作）。"""
+    registry.register(
+        "report.baseline_summary", lambda ctx: baseline_summary(ctx, deps)
+    )
     registry.register("report.golden_compare", lambda ctx: golden_compare(ctx, deps))
     registry.register("report.round_summary", lambda ctx: round_summary(ctx, deps))
     registry.register("report.projection", lambda ctx: projection(ctx, deps))

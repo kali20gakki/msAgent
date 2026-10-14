@@ -1,0 +1,390 @@
+"""协调器：驱动整个优化循环的 tick 循环。
+
+每个 tick 依次做五件事：
+
+1. **校准**——清理上次异常退出留下的残留（死任务、过期租约、孤儿服务）。
+2. **规划**——问阶段处理器当前该派什么任务。
+3. **执行**——派发并执行本 tick 的任务。
+4. **冻结判定输入**——这是整个循环唯一的产物读取点。
+5. **判定与迁移**——纯函数算出下一阶段，经迁移栅栏写入。
+
+循环在三种情况下结束：进入终态、进入阻塞态等待人工处置、或到达交接点。
+
+**交接点**是 P1 的分期接入方式：归因、算子调优与回灌仍由原 AI 会话承担，协调器
+推进到这些阶段的入口即暂停并返回，由调用方转交 AI 会话；AI 完成后把产物落在同一
+目录，再以 ``resume`` 续跑。这样确定性阶段先行接管，不必等全部阶段改造完成。
+
+**一个 tick 只推进一步**。任务规划每次只返回一步，判定在任务执行后立即进行。如此
+任一步失败都能被独立观察，中断后也只会重做最后一步。
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from msagent.tuner_orchestrator.executors import register_all
+from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+from msagent.tuner_orchestrator.phases import handlers
+from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.phases.machine import IllegalTransition, PhaseMachine
+from msagent.tuner_orchestrator.phases.predicates import (
+    decide_next_phase,
+    freeze_predicate_inputs,
+)
+from msagent.tuner_orchestrator.resources.leases import ResourceManager
+from msagent.tuner_orchestrator.state.artifacts import ArtifactStore
+from msagent.tuner_orchestrator.state.reconcile import Reconciler
+from msagent.tuner_orchestrator.state.store import StateStore
+from msagent.tuner_orchestrator.tasks.dispatcher import Dispatcher, ExecutorRegistry
+
+__all__ = ["Coordinator", "TickOutcome", "RunOutcome"]
+
+# 单个阶段内允许的连续空转 tick 数。既无任务可派、出口谓词也不放行时，继续转下去
+# 不会有任何进展，到达上限即判阻塞，避免无声空转耗尽预算。
+MAX_IDLE_TICKS = 3
+
+# 同一动作在同一阶段同一轮内允许的失败次数。派发层已对基础设施类失败重试过，仍
+# 反复失败说明问题不在偶发因素；规划器每 tick 会重派同一步，若不设限会一直空转。
+MAX_KIND_FAILURES = 3
+
+
+@dataclass
+class TickOutcome:
+    """一个 tick 的结果。
+
+    ``progressed`` 表示本 tick 是否有实际进展（派了任务或发生了迁移）；
+    ``stop_reason`` 非空表示循环应结束，取值为 ``closed`` / ``blocked`` /
+    ``handoff`` / ``stalled`` / ``budget_exhausted``。
+    """
+
+    phase: str
+    round_no: int
+    tasks: list[str] = field(default_factory=list)
+    transition: str | None = None
+    progressed: bool = False
+    stop_reason: str | None = None
+    detail: str = ""
+
+
+@dataclass
+class RunOutcome:
+    """一次 ``run`` 调用的结果。
+
+    ``stop_reason`` 说明循环为何结束；``handoff_phase`` 在交接点停止时给出待接管的
+    阶段，调用方据此转交 AI 会话。
+    """
+
+    phase: str
+    round_no: int
+    ticks: int
+    stop_reason: str
+    detail: str = ""
+    handoff_phase: str | None = None
+
+
+class Coordinator:
+    """优化循环的驱动者。
+
+    入参 ``run_dir`` 为产物根目录，``run_id`` 为 run 标识；``params`` 为 run 级参数
+    （轮次上限、目标收益、数据集路径等），由阶段处理器按需取用；``deps`` 为执行器
+    依赖，测试可注入假脚本与假服务。
+    """
+
+    def __init__(
+        self,
+        run_dir: Path,
+        run_id: str,
+        *,
+        params: dict[str, Any] | None = None,
+        deps: ExecutorDeps | None = None,
+        store: StateStore | None = None,
+    ) -> None:
+        self.run_dir = Path(run_dir)
+        self.run_id = run_id
+        self.params = params or {}
+        self.store = store or StateStore(self.run_dir, run_id)
+        self.deps = deps or ExecutorDeps(run_dir=self.run_dir)
+        self.resources = ResourceManager()
+        self.artifacts = ArtifactStore(self.run_dir, self.store)
+        self.registry = ExecutorRegistry()
+        register_all(self.registry, self.deps)
+        self.dispatcher = Dispatcher(
+            self.run_dir,
+            self.store,
+            self.resources,
+            self.registry,
+            artifacts=self.artifacts,
+        )
+        self.reconciler = Reconciler(self.run_dir, self.store, resources=self.resources)
+        self.machine = PhaseMachine(
+            self._load_phase_state(),
+            on_event=self._emit_phase_event,
+            cancel_queued=self.dispatcher.cancel_queued,
+            running_count=self.dispatcher.running_count,
+        )
+        self._idle_ticks = 0
+
+    # ------------------------------------------------------------ 循环
+
+    def run(
+        self, *, max_ticks: int = 1000, deadline: float | None = None
+    ) -> RunOutcome:
+        """驱动循环直至结束。
+
+        入：``max_ticks`` tick 数上限（防御性上限，正常结束由阶段决定）、
+        ``deadline`` 截止时刻（``time.monotonic`` 基准），超过即按预算耗尽结束。
+        出：:class:`RunOutcome`。
+        """
+        ticks = 0
+        while ticks < max_ticks:
+            if deadline is not None and time.monotonic() > deadline:
+                self._record_stop("budget_exhausted")
+                return RunOutcome(
+                    self.machine.phase,
+                    self.machine.round_no,
+                    ticks,
+                    "budget_exhausted",
+                    "已达时间预算",
+                )
+            ticks += 1
+            outcome = self.tick()
+            if outcome.stop_reason:
+                return RunOutcome(
+                    outcome.phase,
+                    outcome.round_no,
+                    ticks,
+                    outcome.stop_reason,
+                    outcome.detail,
+                    handoff_phase=(
+                        outcome.phase if outcome.stop_reason == "handoff" else None
+                    ),
+                )
+        return RunOutcome(
+            self.machine.phase,
+            self.machine.round_no,
+            ticks,
+            "tick_limit",
+            f"已达 tick 上限 {max_ticks}",
+        )
+
+    def tick(self) -> TickOutcome:
+        """执行一个 tick。
+
+        入：无。出：:class:`TickOutcome`。
+        本方法不抛异常——任务失败、判定阻塞都表现为结果中的状态，使循环本身不会
+        因单步失败而中断。
+        """
+        phase = self.machine.phase
+        round_no = self.machine.round_no
+        outcome = TickOutcome(phase=phase, round_no=round_no)
+
+        # 1. 校准：清理上次异常退出的残留
+        report = self.reconciler.run()
+        if report.acted:
+            outcome.detail = f"校准处置 {report.summary()}"
+
+        # 2. 交接点：这些阶段由原 AI 会话承担，推进到入口即暂停
+        if phase in handlers.HANDOFF_PHASES:
+            outcome.stop_reason = "handoff"
+            outcome.detail = f"{phase} 阶段由 AI 会话接管，产物落回同一目录后 resume"
+            return outcome
+
+        # 3. 规划并执行
+        inputs = self._freeze(phase, round_no)
+        context = handlers.PlanContext(
+            self.store,
+            phase=phase,
+            round_no=round_no,
+            inputs=inputs,
+            resolved=self._load_resolved(),
+            params=self.params,
+        )
+        for task in handlers.plan_tasks(context):
+            self.dispatcher.submit(task)
+            result = self.dispatcher.execute(task, extra={"inputs": inputs})
+            outcome.tasks.append(task.task_id)
+            outcome.progressed = True
+            if result.status == "blocked":
+                # 资源被占用：本 tick 跳过，下一 tick 重试
+                outcome.detail = result.error or "资源占用，推迟执行"
+                return outcome
+            if not result.ok:
+                repeated = self._repeated_failures(phase, round_no, task.kind)
+                if repeated >= MAX_KIND_FAILURES:
+                    outcome.stop_reason = "blocked"
+                    outcome.detail = (
+                        f"{task.kind} 在 {phase} 第 {round_no} 轮已失败 {repeated} 次："
+                        f"{result.error}"
+                    )
+                    self._record_stop("blocked", outcome.detail)
+                    return outcome
+
+        # 4. 任务执行后重新冻结：产物已变，判定须基于最新事实
+        if outcome.tasks:
+            inputs = self._freeze(phase, round_no)
+
+        # 5. 判定与迁移
+        decision = decide_next_phase(inputs)
+        if decision is None:
+            return self._handle_idle(outcome)
+
+        self._idle_ticks = 0
+        if not self.machine.barrier(decision.target):
+            outcome.detail = "迁移栅栏推迟：仍有任务在执行"
+            return outcome
+        try:
+            self.machine.advance(decision)
+        except IllegalTransition as exc:
+            outcome.stop_reason = "blocked"
+            outcome.detail = f"非法迁移：{exc}"
+            self._record_stop("blocked", outcome.detail)
+            return outcome
+
+        self._persist_phase_state()
+        outcome.transition = f"{phase} → {decision.target}"
+        outcome.progressed = True
+
+        if decision.target == pm.CLOSE:
+            outcome.stop_reason = "closed"
+            outcome.detail = decision.reason
+        elif decision.target == pm.BLOCKED:
+            outcome.stop_reason = "blocked"
+            outcome.detail = decision.detail or decision.reason
+        return outcome
+
+    # ------------------------------------------------------------ 内部
+
+    def _repeated_failures(self, phase: str, round_no: int, kind: str) -> int:
+        """入：``phase`` 阶段、``round_no`` 轮号、``kind`` 动作类型。
+        出：该动作在此阶段此轮内的失败次数。
+
+        用于区分偶发失败与确定性失败：前者下个 tick 重试即可，后者再试多少次结果
+        都一样，应转阻塞交人工处置。
+        """
+        return sum(
+            1
+            for row in self.store.tasks_by_state("failed")
+            if row.get("phase") == phase
+            and int(row.get("round_no") or 0) == round_no
+            and row.get("kind") == kind
+        )
+
+    def _handle_idle(self, outcome: TickOutcome) -> TickOutcome:
+        """处理空转 tick。
+
+        入：``outcome`` 本 tick 结果。出：补充了停止原因的同一对象。
+        既无任务可派、出口谓词也不放行时继续转下去不会有进展，连续若干次后判阻塞。
+        """
+        if outcome.progressed:
+            self._idle_ticks = 0
+            return outcome
+        self._idle_ticks += 1
+        if self._idle_ticks >= MAX_IDLE_TICKS:
+            outcome.stop_reason = "stalled"
+            outcome.detail = (
+                f"{outcome.phase} 阶段连续 {self._idle_ticks} 个 tick 无任务可派且"
+                "出口条件未满足，疑有门禁输入缺失"
+            )
+            self._record_stop("stalled", outcome.detail)
+        return outcome
+
+    def _freeze(self, phase: str, round_no: int) -> dict[str, Any]:
+        """入：``phase`` 当前阶段、``round_no`` 轮号。
+        出：冻结后的判定输入。运行期事实（服务健康、重试次数、审批状态）无法从产物
+        推导，在此一并注入。
+        """
+        manager = self.deps.service_manager()
+        extra: dict[str, Any] = {
+            "service_healthy": manager.is_running(),
+            "intent_mode": self.params.get("intent_mode", "full_loop"),
+            "approval_satisfied": not self.store.pending_approvals(),
+            "candidates_remaining": self.params.get("candidates_remaining"),
+        }
+        extra.update(self.params.get("predicate_overrides") or {})
+        return freeze_predicate_inputs(self.run_dir, phase, round_no, extra=extra)
+
+    def _load_resolved(self) -> dict[str, Any]:
+        """出：``baseline/resolved.json`` 的内容；尚未解析时为空字典。"""
+        import json
+
+        path = self.run_dir / "baseline" / "resolved.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _load_phase_state(self) -> pm.PhaseState:
+        """出：从控制态恢复的阶段状态；新 run 则为初始状态。
+
+        恢复而非重置，是断点续跑的基础：阶段游标与轮号须接着上次继续。
+        """
+        run = self.store.get_run()
+        if not run:
+            self.store.create_run(
+                model=str(self.params.get("model", "")),
+                intent=self.params.get("intent"),
+                budget_minutes=self.params.get("budget_minutes"),
+            )
+            self._write_intent()
+            return pm.PhaseState(phase=pm.INIT, round_no=1)
+        return pm.PhaseState(
+            phase=run.get("current_phase") or pm.INIT,
+            round_no=int(run.get("round_no") or 1),
+            stop_reason=run.get("stop_reason"),
+        )
+
+    def _write_intent(self) -> None:
+        """出：无（把意图写入 ``state/intent.json``）。
+
+        意图是 INIT 门禁的输入，须以磁盘产物形式存在：控制态记录只在库内，而判定
+        输入的冻结一律从产物读取，这样离线重放不依赖数据库。
+        """
+        intent = self.params.get("intent")
+        if not isinstance(intent, dict):
+            return
+        from msagent.tuner_orchestrator.state.artifacts import atomic_write_json
+
+        atomic_write_json(self.run_dir / "state" / "intent.json", intent)
+
+    def _persist_phase_state(self) -> None:
+        """出：无（把阶段游标与轮号写回控制态，供恢复时读取）。"""
+        self.store.enter_phase(self.machine.phase, self.machine.round_no)
+        fields: dict[str, Any] = {
+            "current_phase": self.machine.phase,
+            "round_no": self.machine.round_no,
+        }
+        if self.machine.state.stop_reason:
+            fields["stop_reason"] = self.machine.state.stop_reason
+        self.store.update_run(**fields)
+
+    def _record_stop(self, reason: str, detail: str = "") -> None:
+        """入：``reason`` 停止原因、``detail`` 说明。出：无（写入事件与 run 状态）。"""
+        self.store.append_event(
+            "run_stopped",
+            {"reason": reason, "detail": detail},
+            phase=self.machine.phase,
+            round_no=self.machine.round_no,
+        )
+        self.store.update_run(stop_reason=reason)
+
+    def _emit_phase_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        """入：``event_type`` 事件类型、``payload`` 事件内容。出：无（写入事件流）。
+
+        阶段机经本回调发事件，故判定输入随事件落盘，离线重放据此重算迁移。
+        """
+        self.store.append_event(
+            event_type,
+            payload,
+            phase=self.machine.phase,
+            round_no=self.machine.round_no,
+        )
+
+    def close(self) -> None:
+        """出：无（释放租约与数据库连接）。"""
+        for lease in self.resources.active_leases():
+            self.resources.release(lease)
+        self.store.close()

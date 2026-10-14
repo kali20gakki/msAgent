@@ -270,7 +270,7 @@ def test_real_tuner_scripts_are_locatable():
 
 
 def test_env_resolve_writes_resolved_config(tmp_path):
-    """解析成功后产物落至 state/resolved.json，指标带出端口与卡号。"""
+    """解析成功后产物落至 baseline/resolved.json，指标带出端口、卡号与采集开关。"""
     from msagent.tuner_orchestrator.executors import env
 
     def _resolve(args, output_path):
@@ -281,9 +281,9 @@ def test_env_resolve_writes_resolved_config(tmp_path):
     result = env.resolve(make_context("env.resolve", {"config": "e2e.yaml"}), deps)
 
     assert result.ok
-    assert result.artifacts[0]["path"] == "state/resolved.json"
+    assert result.artifacts[0]["path"] == "baseline/resolved.json"
     assert result.metrics["port"] == 8000
-    assert (deps.run_dir / "state" / "resolved.json").is_file()
+    assert (deps.run_dir / "baseline" / "resolved.json").is_file()
 
 
 def test_env_resolve_passes_overrides(tmp_path):
@@ -399,11 +399,11 @@ def test_service_start_uses_resolved_command(tmp_path):
 
 
 def test_service_start_reads_resolved_from_disk(tmp_path):
-    """未传入已解析配置时从 state/resolved.json 读取，避免每个任务重复携带大对象。"""
+    """未传入已解析配置时从 baseline/resolved.json 读取，避免每个任务重复携带大对象。"""
     from msagent.tuner_orchestrator.executors import service
 
     deps = make_deps(tmp_path, services=FakeServiceManager())
-    write_json(deps.run_dir / "state" / "resolved.json", RESOLVED)
+    write_json(deps.run_dir / "baseline" / "resolved.json", RESOLVED)
     result = service.start(
         make_context("service.start", {"health_timeout_sec": 1}), deps
     )

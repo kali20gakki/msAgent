@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from msagent.tuner_orchestrator.executors.script import ScriptRunner
+from msagent.tuner_orchestrator.resources.http import post_status
 from msagent.tuner_orchestrator.resources.service import ServiceManager
 from msagent.tuner_orchestrator.tasks.model import TaskResult
 
@@ -56,7 +57,7 @@ class ExecutorDeps:
         if self.services is None:
             self.services = ServiceManager(self.run_dir)
         if self.http_post is None:
-            self.http_post = _default_http_post
+            self.http_post = post_status
 
     def service_manager(self) -> ServiceManager:
         """出：服务进程管理器（构造时已确保非空，此处仅收敛类型）。"""
@@ -67,23 +68,6 @@ class ExecutorDeps:
         """入：``url`` 目标地址、``timeout_sec`` 超时秒数。出：HTTP 状态码（失败为 0）。"""
         assert self.http_post is not None
         return self.http_post(url, timeout_sec)
-
-
-def _default_http_post(url: str, timeout_sec: float) -> int:
-    """入：``url`` 目标地址、``timeout_sec`` 超时秒数。
-    出：HTTP 状态码；连接失败或超时返回 0。
-    """
-    import urllib.error
-    import urllib.request
-
-    request = urllib.request.Request(url, data=b"", method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout_sec) as response:  # noqa: S310
-            return int(response.status)
-    except urllib.error.HTTPError as exc:
-        return int(exc.code)
-    except (urllib.error.URLError, OSError, TimeoutError):
-        return 0
 
 
 def artifact(path: str, type_: str = "") -> dict[str, str]:

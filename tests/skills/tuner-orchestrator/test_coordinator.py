@@ -1,0 +1,840 @@
+"""阶段任务规划与协调器 tick 循环测试。
+
+覆盖 `phases/handlers.py`（八个确定性阶段的任务规划）与 `coordinator.py`
+（tick 循环、交接点、阻塞判定、断点恢复）。
+
+脚本执行、服务进程与 HTTP 请求均以假实现注入，故整条循环可在无昇腾环境下驱动。
+规划用例直接断言"给定进度下该派哪一步"，循环用例断言阶段迁移序列与停止原因。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from msagent.tuner_orchestrator.coordinator import (
+    MAX_IDLE_TICKS,
+    MAX_KIND_FAILURES,
+    Coordinator,
+)
+from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+from msagent.tuner_orchestrator.executors.script import ScriptResult
+from msagent.tuner_orchestrator.phases import handlers
+from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.resources.service import ServiceHandle
+from msagent.tuner_orchestrator.state.store import StateStore
+
+RESOLVED: dict[str, Any] = {
+    "serve_command": ["vllm", "serve", "/models/demo", "--profiler-config", "{}"],
+    "port": 8000,
+    "npu_devices": "0,1",
+    "model_path": "/models/demo",
+    "served_model_name": "demo",
+    "env": {"ASCEND_RT_VISIBLE_DEVICES": "0,1"},
+    "aisbench_args": {
+        "host": "127.0.0.1",
+        "port": 8000,
+        "model_name": "demo",
+        "model_path": "/models/demo",
+        "input_len": 128,
+        "output_len": 128,
+        "seed": 0,
+    },
+    "profiling": {
+        "window_seconds": 60,
+        "warmup_rounds": 3,
+        "loads": [
+            {"name": "decode_128", "input_len": 128, "output_len": 128},
+            {"name": "prefill_2048", "input_len": 2048, "output_len": 512},
+        ],
+    },
+}
+
+INTENT = {
+    "mode": "full_loop",
+    "goal": {"target_gain_pct": 5},
+    "budget_minutes": 480,
+    "user_goal": "吞吐提升 5%",
+}
+
+# 预检的运行期事实，无法从产物推导，正常流程由协调器注入
+PREFLIGHT_OK = {
+    "model_path_exists": True,
+    "tools_available": True,
+    "port_available": True,
+}
+
+
+# ---------------------------------------------------------------- 脚手架
+
+
+class FakeScripts:
+    """按脚本名预设行为的假脚本执行器，并记录调用顺序。"""
+
+    def __init__(self, behaviors: dict[str, Any] | None = None) -> None:
+        self.behaviors = behaviors or {}
+        self.calls: list[str] = []
+        self.python = "python3"
+
+    def run(
+        self,
+        skill: str,
+        script: str,
+        args: Any,
+        *,
+        output_path: Path | None = None,
+        **kw: Any,
+    ) -> ScriptResult:
+        """出：:class:`ScriptResult`；未预设行为的脚本按成功且无产物处理。"""
+        self.calls.append(script)
+        handler = self.behaviors.get(script)
+        if handler is None:
+            return ScriptResult(0, "", "", 0.0)
+        code, out, err = handler(list(args), output_path)
+        output = None
+        if output_path is not None and Path(output_path).is_file():
+            output = json.loads(Path(output_path).read_text(encoding="utf-8"))
+        return ScriptResult(code, out, err, 0.0, output=output)
+
+    def spawn(self, skill: str, script: str, args: Any, **kw: Any) -> Any:
+        """出：立即结束的假进程句柄。"""
+        self.calls.append(f"spawn:{script}")
+        return _FakeProcess()
+
+    def _executor(self, command: list[str], *, cwd: Any, env: Any, timeout: Any):
+        """出：非 skill 脚本（git、离线解析）的执行结果，默认成功。"""
+        self.calls.append("<direct>")
+        return 0, "", ""
+
+
+class _FakeProcess:
+    def poll(self) -> int | None:
+        return None
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
+
+    def kill(self) -> None:
+        pass
+
+
+class FakeService:
+    """假服务管理器：记录启停并按预设决定健康检查结果。"""
+
+    def __init__(self, *, healthy: bool = True) -> None:
+        self.healthy = healthy
+        self.running = False
+        self.start_count = 0
+        self.stop_count = 0
+
+    def is_running(self) -> bool:
+        return self.running
+
+    def read_pid(self) -> int | None:
+        return 1234 if self.running else None
+
+    def start(self, command, *, port, env=None, cwd=None) -> ServiceHandle:
+        self.start_count += 1
+        self.running = True
+        return ServiceHandle(
+            pid=1234,
+            pgid=1234,
+            port=port,
+            command=list(command),
+            log_path=Path("serve.log"),
+            pid_path=Path("serve.pid"),
+        )
+
+    def wait_healthy(self, port, *, timeout_sec=0.0) -> bool:
+        if not self.healthy:
+            self.running = False
+        return self.healthy
+
+    def stop(self, *, timeout_sec=0.0) -> bool:
+        self.stop_count += 1
+        self.running = False
+        return True
+
+
+def resolve_behavior(resolved: dict[str, Any] | None = None):
+    """入：``resolved`` 要写出的已解析配置。
+    出：模拟 ``resolve_e2e_config.py`` 的行为函数。
+    """
+
+    def _resolve(args, output_path):
+        payload = resolved if resolved is not None else RESOLVED
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(output_path).write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+        return 0, "Resolved config saved", ""
+
+    return _resolve
+
+
+def make_coordinator(
+    tmp_path: Path,
+    *,
+    scripts: Any = None,
+    service: Any = None,
+    params: dict[str, Any] | None = None,
+) -> Coordinator:
+    """入：``tmp_path`` 临时目录、``scripts`` 假脚本执行器、``service`` 假服务管理器、
+    ``params`` 覆盖的 run 级参数。
+    出：已接好假依赖的 :class:`Coordinator`。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir(exist_ok=True)
+    merged: dict[str, Any] = {
+        "intent": INTENT,
+        "intent_mode": "full_loop",
+        "predicate_overrides": dict(PREFLIGHT_OK),
+        "health_timeout_sec": 0.01,
+    }
+    if params:
+        overrides = params.pop("predicate_overrides", None)
+        merged.update(params)
+        if overrides:
+            merged["predicate_overrides"] = {**PREFLIGHT_OK, **overrides}
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=scripts or FakeScripts({"resolve_e2e_config.py": resolve_behavior()}),
+        services=service or FakeService(),
+        http_post=lambda url, timeout: 200,
+    )
+    return Coordinator(run_dir, "tuner-demo", params=merged, deps=deps)
+
+
+def make_plan_context(
+    tmp_path: Path,
+    phase: str,
+    *,
+    round_no: int = 1,
+    done: list[tuple[str, int]] | None = None,
+    params: dict[str, Any] | None = None,
+    inputs: dict[str, Any] | None = None,
+) -> handlers.PlanContext:
+    """入：``phase`` 阶段、``round_no`` 轮号、``done`` 已成功任务（类型与次数）、
+    ``params`` run 级参数、``inputs`` 冻结输入。
+    出：:class:`handlers.PlanContext`，其进度由 ``done`` 预置。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir(exist_ok=True)
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+    seq = 0
+    for kind, count in done or []:
+        for _ in range(count):
+            seq += 1
+            task_id = f"r{round_no:03d}-{kind}-{seq:04d}"
+            store.insert_task(
+                {
+                    "task_id": task_id,
+                    "kind": kind,
+                    "phase": phase,
+                    "round_no": round_no,
+                    "state": "queued",
+                    "idempotency_key": task_id,
+                }
+            )
+            store.update_task(task_id, state="succeeded")
+    return handlers.PlanContext(
+        store,
+        phase=phase,
+        round_no=round_no,
+        inputs=inputs or {},
+        resolved=RESOLVED,
+        params=params or {},
+    )
+
+
+def kinds_of(tasks) -> list[str]:
+    """入：``tasks`` 任务列表。出：其类型列表。"""
+    return [t.kind for t in tasks]
+
+
+# ---------------------------------------------------------------- 规划：顺序
+
+
+def test_init_plans_nothing():
+    """INIT 无可派任务：意图来自用户输入，不是可执行动作。"""
+    context = handlers.PlanContext(
+        None,
+        phase=pm.INIT,
+        round_no=1,
+        inputs={},  # type: ignore[arg-type]
+    )
+    assert handlers.plan_tasks(context) == []
+
+
+def test_preflight_resolves_before_checking_env(tmp_path):
+    """先解析配置再检查环境：后续阶段的全部参数都来自解析结果。"""
+    context = make_plan_context(tmp_path, pm.PREFLIGHT)
+    assert kinds_of(handlers.plan_tasks(context)) == ["env.resolve"]
+    context.store.close()
+
+    context = make_plan_context(tmp_path, pm.PREFLIGHT, done=[("env.resolve", 1)])
+    assert kinds_of(handlers.plan_tasks(context)) == ["env.check_aisbench"]
+    context.store.close()
+
+
+def test_preflight_plans_nothing_when_complete(tmp_path):
+    """两步都完成后不再派任务，交由出口谓词判断能否迁移。"""
+    context = make_plan_context(
+        tmp_path, pm.PREFLIGHT, done=[("env.resolve", 1), ("env.check_aisbench", 1)]
+    )
+    assert handlers.plan_tasks(context) == []
+    context.store.close()
+
+
+def test_baseline_follows_fixed_order(tmp_path):
+    """基线阶段按"起服务 → golden → 三轮 perf → 汇总 → 摘要"推进，每 tick 一步。"""
+    progress: list[tuple[str, int]] = []
+    expected = [
+        "service.start",
+        "bench.golden",
+        "bench.perf",
+        "bench.perf",
+        "bench.perf",
+        "bench.aggregate",
+        "report.baseline_summary",
+    ]
+    for step in expected:
+        context = make_plan_context(
+            tmp_path,
+            pm.BASELINE,
+            done=list(progress),
+            params={"custom_dataset_path": "qa.jsonl"},
+        )
+        planned = kinds_of(handlers.plan_tasks(context))
+        context.store.close()
+        assert planned == [step], f"进度 {progress} 下应派 {step}，实际 {planned}"
+        _bump(progress, step)
+
+    context = make_plan_context(
+        tmp_path, pm.BASELINE, done=list(progress), params={"custom_dataset_path": "q"}
+    )
+    assert handlers.plan_tasks(context) == []
+    context.store.close()
+
+
+def _bump(progress: list[tuple[str, int]], kind: str) -> None:
+    """入：``progress`` 进度列表、``kind`` 刚完成的类型。出：无（就地累加计数）。"""
+    for index, (name, count) in enumerate(progress):
+        if name == kind:
+            progress[index] = (name, count + 1)
+            return
+    progress.append((kind, 1))
+
+
+def test_baseline_runs_exactly_three_perf_rounds(tmp_path):
+    """性能测试跑满三轮即停：中位数需要至少三个样本，多跑则浪费机时。"""
+    context = make_plan_context(
+        tmp_path,
+        pm.BASELINE,
+        done=[("service.start", 1), ("bench.perf", handlers.PERF_ROUNDS)],
+    )
+    assert "bench.perf" not in kinds_of(handlers.plan_tasks(context))
+    context.store.close()
+
+
+def test_baseline_perf_repeat_index_follows_progress(tmp_path):
+    """每轮 perf 的序号接着已完成的轮次，产物不会相互覆盖。"""
+    context = make_plan_context(
+        tmp_path, pm.BASELINE, done=[("service.start", 1), ("bench.perf", 2)]
+    )
+    task = handlers.plan_tasks(context)[0]
+    assert task.kind == "bench.perf" and task.params["repeat"] == 3
+    context.store.close()
+
+
+def test_baseline_skips_golden_without_dataset(tmp_path):
+    """未提供问答数据集时跳过精度底座，由门禁拦住并说明原因，而非在此报错。"""
+    context = make_plan_context(tmp_path, pm.BASELINE, done=[("service.start", 1)])
+    assert kinds_of(handlers.plan_tasks(context)) == ["bench.perf"]
+    context.store.close()
+
+
+def test_baseline_service_task_declares_resources(tmp_path):
+    """起服务须声明资源与副作用：据此与度量互斥，并在迁移栅栏处被识别。"""
+    context = make_plan_context(tmp_path, pm.BASELINE)
+    task = handlers.plan_tasks(context)[0]
+    assert set(task.requires_resources) == {"service", "port"}
+    assert "service_lifecycle" in task.side_effects
+    context.store.close()
+
+
+def test_profile_plans_then_collects_each_load(tmp_path):
+    """先出计划，再按计划逐个负载采集——计划一旦落盘即为本轮采集的依据。"""
+    run_dir = tmp_path / "tuner-demo"
+    context = make_plan_context(tmp_path, pm.PROFILE)
+    assert kinds_of(handlers.plan_tasks(context)) == ["profile.plan"]
+    context.store.close()
+
+    plan_path = run_dir / "round-1" / "profiling" / "plan.json"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_text(
+        json.dumps(
+            {
+                "round_no": 1,
+                "loads": [
+                    {"name": "decode_128", "window_seconds": 60},
+                    {"name": "prefill_2048", "window_seconds": 60},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    context = make_plan_context(tmp_path, pm.PROFILE, done=[("profile.plan", 1)])
+    first = handlers.plan_tasks(context)[0]
+    assert first.kind == "profile.collect"
+    assert first.params["load"]["name"] == "decode_128"
+    assert set(first.requires_resources) == {"service", "npu"}
+    context.store.close()
+
+    context = make_plan_context(
+        tmp_path, pm.PROFILE, done=[("profile.plan", 1), ("profile.collect", 1)]
+    )
+    planned = handlers.plan_tasks(context)
+    context.store.close()
+    # 第一次采集已完成但尚无原始数据目录记录，故先推进第二个负载的采集
+    assert planned[0].params["load"]["name"] == "prefill_2048"
+
+
+def test_profile_validates_then_cleans_up(tmp_path):
+    """两个负载都采集并解析后，先校验交付件再清理原始数据。"""
+    run_dir = tmp_path / "tuner-demo"
+    plan_path = run_dir / "round-1" / "profiling" / "plan.json"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_text(
+        json.dumps({"loads": [{"name": "a"}, {"name": "b"}]}), encoding="utf-8"
+    )
+    done = [("profile.plan", 1), ("profile.collect", 2), ("profile.parse", 2)]
+    context = make_plan_context(tmp_path, pm.PROFILE, done=done)
+    assert kinds_of(handlers.plan_tasks(context)) == ["profile.validate"]
+    context.store.close()
+
+    context = make_plan_context(
+        tmp_path, pm.PROFILE, done=[*done, ("profile.validate", 1)]
+    )
+    task = handlers.plan_tasks(context)[0]
+    assert task.kind == "profile.cleanup" and task.params["keep_rounds"] == 2
+    context.store.close()
+
+
+def test_profile_parse_reads_raw_dir_from_collect_metrics(tmp_path):
+    """解析的输入目录取自采集任务的指标：目录名由服务侧落盘时生成，无法预先推算。"""
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir(exist_ok=True)
+    plan_path = run_dir / "round-1" / "profiling" / "plan.json"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_text(json.dumps({"loads": [{"name": "a"}]}), encoding="utf-8")
+
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+    for task_id, kind in (("t1", "profile.plan"), ("t2", "profile.collect")):
+        store.insert_task(
+            {
+                "task_id": task_id,
+                "kind": kind,
+                "phase": pm.PROFILE,
+                "round_no": 1,
+                "state": "queued",
+                "idempotency_key": task_id,
+            }
+        )
+        store.update_task(task_id, state="succeeded")
+    store.record_task_metrics("t2", {"raw_dir": "/prof/run_rank0_ascend_pt"})
+
+    context = handlers.PlanContext(
+        store, phase=pm.PROFILE, round_no=1, inputs={}, resolved=RESOLVED
+    )
+    task = handlers.plan_tasks(context)[0]
+    store.close()
+    assert task.kind == "profile.parse"
+    assert task.params["raw_dir"] == "/prof/run_rank0_ascend_pt"
+
+
+def test_e2e_validate_assembles_summary_last(tmp_path):
+    """轮次摘要最后组装：它要汇总前面全部结果，且是判定阶段的唯一输入。"""
+    done = [("bench.perf", handlers.PERF_ROUNDS), ("bench.aggregate", 1)]
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        round_no=2,
+        done=done,
+        params={"candidates_remaining": 3},
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "report.round_summary"
+    assert task.params["round_no"] == 2
+    assert task.params["candidates_remaining"] == 3
+
+
+def test_e2e_validate_perf_uses_round_scope(tmp_path):
+    """复测的产物范围是轮号，与基线分开存放，否则轮次计数会把基线算进去。"""
+    context = make_plan_context(tmp_path, pm.E2E_VALIDATE, round_no=3)
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "bench.perf" and task.params["scope"] == 3
+
+
+def test_e2e_validate_skips_projection_without_operator_inputs(tmp_path):
+    """折算报告需算子级结果（来自调优阶段的交接产物），缺失时跳过交门禁拦。"""
+    done = [("bench.perf", handlers.PERF_ROUNDS), ("bench.aggregate", 1)]
+    context = make_plan_context(
+        tmp_path, pm.E2E_VALIDATE, done=done, params={"candidates_remaining": 1}
+    )
+    planned = kinds_of(handlers.plan_tasks(context))
+    context.store.close()
+    assert "report.projection" not in planned
+
+
+def test_e2e_validate_plans_projection_with_operator_inputs(tmp_path):
+    """算子级结果齐备时生成折算报告——该文件存在是进入判定阶段的门禁条件。"""
+    done = [("bench.perf", handlers.PERF_ROUNDS), ("bench.aggregate", 1)]
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        done=done,
+        params={
+            "candidates_remaining": 1,
+            "projection": {
+                "op": "matmul",
+                "operator_baseline": "a.json",
+                "operator_optimized": "b.json",
+                "e2e_perf_baseline": "c.json",
+                "e2e_perf_optimized": "d.json",
+            },
+        },
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "report.projection" and task.params["op"] == "matmul"
+
+
+def test_decide_plans_once(tmp_path):
+    """判定一轮只需一次：它只读产物不改状态，重复执行无意义。"""
+    context = make_plan_context(tmp_path, pm.DECIDE, params={"max_rounds": 20})
+    assert kinds_of(handlers.plan_tasks(context)) == ["decide.evaluate"]
+    context.store.close()
+
+    context = make_plan_context(tmp_path, pm.DECIDE, done=[("decide.evaluate", 1)])
+    assert handlers.plan_tasks(context) == []
+    context.store.close()
+
+
+def test_rollback_declares_code_and_service_effects(tmp_path):
+    """回退会改动代码与服务，故声明相应资源与副作用，确保不与度量并发。"""
+    context = make_plan_context(tmp_path, pm.ROLLBACK, params={"repo_dir": "/repo"})
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "rollback.execute"
+    assert set(task.requires_resources) == {"service", "worktree"}
+    assert "workspace_write" in task.side_effects
+    assert task.params["serve_command"] == RESOLVED["serve_command"]
+
+
+def test_close_stops_service(tmp_path):
+    """终态停服，释放共享集群的卡与端口。"""
+    context = make_plan_context(tmp_path, pm.CLOSE)
+    assert kinds_of(handlers.plan_tasks(context)) == ["service.stop"]
+    context.store.close()
+
+
+def test_handoff_phases_have_no_handler(tmp_path):
+    """归因、调优、回灌由 AI 会话承担，本模块不为其规划任务。"""
+    for phase in handlers.HANDOFF_PHASES:
+        context = make_plan_context(tmp_path, phase)
+        assert handlers.plan_tasks(context) == []
+        context.store.close()
+
+
+def test_failed_tasks_do_not_count_as_progress(tmp_path):
+    """失败的任务不算进度，会被重新规划——否则一次失败就会让该步被跳过。"""
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir(exist_ok=True)
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+    store.insert_task(
+        {
+            "task_id": "t1",
+            "kind": "env.resolve",
+            "phase": pm.PREFLIGHT,
+            "round_no": 1,
+            "state": "queued",
+            "idempotency_key": "t1",
+        }
+    )
+    store.update_task("t1", state="failed")
+    context = handlers.PlanContext(store, phase=pm.PREFLIGHT, round_no=1, inputs={})
+    planned = kinds_of(handlers.plan_tasks(context))
+    store.close()
+    assert planned == ["env.resolve"]
+
+
+def test_progress_is_scoped_to_round(tmp_path):
+    """进度按轮隔离：上一轮完成的复测不能让本轮跳过复测。"""
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        round_no=2,
+        done=[("bench.perf", handlers.PERF_ROUNDS)],
+    )
+    # done 写在 round_no=2 上，故本轮视为已完成
+    assert "bench.perf" not in kinds_of(handlers.plan_tasks(context))
+    context.store.close()
+
+    run_dir = tmp_path / "tuner-demo"
+    store = StateStore(run_dir, "tuner-demo")
+    context = handlers.PlanContext(
+        store, phase=pm.E2E_VALIDATE, round_no=3, inputs={}, resolved=RESOLVED
+    )
+    planned = handlers.plan_tasks(context)
+    store.close()
+    assert planned[0].kind == "bench.perf", "第 3 轮应重新复测"
+
+
+# ---------------------------------------------------------------- tick 循环
+
+
+def test_loop_advances_init_to_baseline(tmp_path):
+    """循环驱动前两次迁移：意图齐备进预检，环境就绪进基线。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.tick()  # INIT → PREFLIGHT
+        coordinator.tick()  # env.resolve
+        coordinator.tick()  # env.check_aisbench → PREFLIGHT → BASELINE
+        for _ in range(3):
+            if coordinator.machine.phase == pm.BASELINE:
+                break
+            coordinator.tick()
+        assert coordinator.machine.phase == pm.BASELINE
+        transitions = [(h["from"], h["to"]) for h in coordinator.machine.state.history]
+        assert (pm.INIT, pm.PREFLIGHT) in transitions
+        assert (pm.PREFLIGHT, pm.BASELINE) in transitions
+    finally:
+        coordinator.close()
+
+
+def test_loop_writes_intent_artifact(tmp_path):
+    """意图须以磁盘产物存在：判定输入一律从产物冻结，离线重放不依赖数据库。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        path = coordinator.run_dir / "state" / "intent.json"
+        assert path.is_file()
+        assert json.loads(path.read_text(encoding="utf-8"))["mode"] == "full_loop"
+    finally:
+        coordinator.close()
+
+
+def test_preflight_blocks_when_profiler_disabled(tmp_path):
+    """PF-6：需采集的 run 若服务未带采集配置，在预检即阻塞。
+
+    采集能力只能在服务启动时指定，放行会导致基线测完、服务已运行数分钟后才在
+    起采那一刻失败。
+    """
+    without_profiler = {
+        **RESOLVED,
+        "serve_command": ["vllm", "serve", "/models/demo"],
+    }
+    coordinator = make_coordinator(
+        tmp_path,
+        scripts=FakeScripts(
+            {"resolve_e2e_config.py": resolve_behavior(without_profiler)}
+        ),
+    )
+    try:
+        outcome = coordinator.run(max_ticks=8)
+        assert outcome.stop_reason == "blocked"
+        assert "PF-6" in outcome.detail
+        assert "with_profiler_config" in outcome.detail
+    finally:
+        coordinator.close()
+
+
+def test_operator_only_mode_does_not_require_profiler(tmp_path):
+    """``operator_only`` 跳过基线与采集，故不受 PF-6 约束。"""
+    without_profiler = {
+        **RESOLVED,
+        "serve_command": ["vllm", "serve", "/models/demo"],
+    }
+    coordinator = make_coordinator(
+        tmp_path,
+        scripts=FakeScripts(
+            {"resolve_e2e_config.py": resolve_behavior(without_profiler)}
+        ),
+        params={
+            "intent": {**INTENT, "mode": "operator_only"},
+            "intent_mode": "operator_only",
+        },
+    )
+    try:
+        outcome = coordinator.run(max_ticks=8)
+        assert outcome.stop_reason != "blocked" or "PF-6" not in outcome.detail
+    finally:
+        coordinator.close()
+
+
+def test_loop_stops_at_handoff_phase(tmp_path):
+    """推进到归因阶段入口即暂停：该阶段由 AI 会话承担，产物落回后再续跑。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.ATTRIBUTION
+        outcome = coordinator.run(max_ticks=2)
+        assert outcome.stop_reason == "handoff"
+        assert outcome.handoff_phase == pm.ATTRIBUTION
+        assert "resume" in outcome.detail
+    finally:
+        coordinator.close()
+
+
+def test_loop_blocks_after_repeated_failures(tmp_path):
+    """同一动作反复失败即判阻塞：规划器每 tick 会重派同一步，不设限会一直空转。"""
+    coordinator = make_coordinator(tmp_path, service=FakeService(healthy=False))
+    try:
+        outcome = coordinator.run(max_ticks=20)
+        assert outcome.stop_reason == "blocked"
+        assert "service.start" in outcome.detail
+        failures = [
+            row
+            for row in coordinator.store.tasks_by_state("failed")
+            if row["kind"] == "service.start"
+        ]
+        assert len(failures) == MAX_KIND_FAILURES
+    finally:
+        coordinator.close()
+
+
+def test_loop_stalls_when_no_task_and_no_exit(tmp_path):
+    """既无任务可派、出口条件也不满足时判停滞，而非无声空转耗尽预算。"""
+    coordinator = make_coordinator(tmp_path, params={"intent": {"mode": "full_loop"}})
+    try:
+        outcome = coordinator.run(max_ticks=10)
+        assert outcome.stop_reason == "stalled"
+        assert outcome.phase == pm.INIT
+        assert f"{MAX_IDLE_TICKS} 个 tick" in outcome.detail
+    finally:
+        coordinator.close()
+
+
+def test_loop_respects_deadline(tmp_path):
+    """超过时间预算即结束，并记入 run 的停止原因。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        outcome = coordinator.run(max_ticks=100, deadline=-1.0)
+        assert outcome.stop_reason == "budget_exhausted"
+        assert coordinator.store.get_run()["stop_reason"] == "budget_exhausted"
+    finally:
+        coordinator.close()
+
+
+def test_phase_cursor_persists_for_resume(tmp_path):
+    """阶段游标与轮号写回控制态：断点续跑据此接着上次继续，而非从头开始。"""
+    coordinator = make_coordinator(tmp_path)
+    run_dir = coordinator.run_dir
+    try:
+        coordinator.run(max_ticks=4)
+        phase = coordinator.machine.phase
+        assert coordinator.store.get_run()["current_phase"] == phase
+    finally:
+        coordinator.close()
+
+    resumed = make_coordinator(tmp_path)
+    try:
+        assert resumed.machine.phase == phase
+        assert resumed.run_dir == run_dir
+    finally:
+        resumed.close()
+
+
+def test_tick_emits_phase_decision_events(tmp_path):
+    """每次迁移写一条判定事件，且携带判定输入——离线重放据此重算。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.tick()
+        events = [
+            e for e in coordinator.store.events() if e["type"] == "phase_decision"
+        ]
+        assert events
+        assert "predicate_inputs" in events[0]["payload"]
+    finally:
+        coordinator.close()
+
+
+def test_reconciler_runs_every_tick(tmp_path):
+    """每 tick 先校准：上次异常退出的残留须在新任务派发前清理。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        calls: list[int] = []
+        original = coordinator.reconciler.run
+
+        def _counted():
+            calls.append(1)
+            return original()
+
+        coordinator.reconciler.run = _counted  # type: ignore[method-assign]
+        coordinator.tick()
+        coordinator.tick()
+        assert len(calls) == 2
+    finally:
+        coordinator.close()
+
+
+def test_tick_does_not_raise_on_illegal_transition(tmp_path):
+    """非法迁移表现为阻塞结果而非异常，使循环不因单步错误而中断。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.CLOSE
+        outcome = coordinator.tick()
+        assert outcome.stop_reason in (None, "blocked", "stalled")
+    finally:
+        coordinator.close()
+
+
+def test_task_metrics_are_queryable_after_execution(tmp_path):
+    """任务指标随任务行存放：后续步骤需按任务读取前序结果。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.tick()
+        coordinator.tick()  # env.resolve
+        resolve_tasks = [
+            row
+            for row in coordinator.store.tasks_by_state("succeeded")
+            if row["kind"] == "env.resolve"
+        ]
+        assert resolve_tasks
+        metrics = coordinator.store.task_metrics(resolve_tasks[0]["task_id"])
+        assert metrics["port"] == 8000
+        assert metrics["profiler_enabled"] is True
+    finally:
+        coordinator.close()
+
+
+def test_lease_reaping_is_wired_into_reconciler(tmp_path):
+    """超时租约由校准环节回收：持有者异常退出后租约不会自行释放。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        import datetime as dt
+
+        lease = coordinator.resources.acquire("ghost", ["service"], ttl_sec=60)
+        lease.expires_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=1)
+        report = coordinator.reconciler.run()
+        assert lease.lease_id in report.reaped_leases
+        assert coordinator.resources.is_available(["service"]) is True
+    finally:
+        coordinator.close()
+
+
+@pytest.mark.parametrize("phase", sorted(pm.PHASES))
+def test_every_phase_has_a_plan_decision(tmp_path, phase):
+    """每个阶段都能被规划（有处理器或明确返回空），新增阶段不会静默无人管。"""
+    context = make_plan_context(tmp_path, phase)
+    planned = handlers.plan_tasks(context)
+    context.store.close()
+    assert isinstance(planned, list)

@@ -261,6 +261,9 @@ class Dispatcher:
             error_class=result.error_class,
             finished_at=_now(),
         )
+        # 指标随任务行存放：后续步骤需按任务读取前序结果
+        if result.metrics:
+            self.store.record_task_metrics(task.task_id, result.metrics)
         task.state = state
         self.store.append_event(
             "task_done",

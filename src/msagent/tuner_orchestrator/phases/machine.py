@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -51,9 +51,9 @@ class PhaseMachine:
         state: PhaseState,
         *,
         on_event: Callable[[str, dict[str, Any]], Any] | None = None,
-        cancel_queued: Callable[[str, frozenset[str]], Awaitable[int]] | None = None,
-        cancel_inflight: Callable[[str], Awaitable[int]] | None = None,
-        running_count: Callable[[], Awaitable[int]] | None = None,
+        cancel_queued: Callable[[str, frozenset[str]], int] | None = None,
+        cancel_inflight: Callable[[str], int] | None = None,
+        running_count: Callable[[], int] | None = None,
     ) -> None:
         """入：``state`` 阶段游标（持有者）；以下回调均可为 None（测试与早期阶段
         不需要全部接入）——``on_event(type, payload)`` 写事件、
@@ -95,7 +95,7 @@ class PhaseMachine:
 
     # ------------------------------------------------------------ 迁移
 
-    async def barrier(self, target: str, *, reason: str = "") -> bool:
+    def barrier(self, target: str, *, reason: str = "") -> bool:
         """迁移栅栏：清场并确认资源静默。
 
         入：``target`` 目标阶段（据它决定哪些排队任务可保留）、``reason`` 栅栏标签
@@ -106,11 +106,11 @@ class PhaseMachine:
         label = reason or f"phase_transition:{self.state.phase}->{target}"
         allowed = pm.TRANSITIONS.get(target, frozenset())
         if self._cancel_queued is not None:
-            await self._cancel_queued(label, allowed)
+            self._cancel_queued(label, allowed)
         if self._cancel_inflight is not None:
-            await self._cancel_inflight(label)
+            self._cancel_inflight(label)
         if self._running_count is not None:
-            running = await self._running_count()
+            running = self._running_count()
             if running > 0:
                 self._emit(
                     "phase_barrier_hold",

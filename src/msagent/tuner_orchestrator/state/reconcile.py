@@ -138,6 +138,7 @@ class ReconcileReport:
     failed_tasks: list[str] = field(default_factory=list)
     expired_approvals: list[str] = field(default_factory=list)
     reaped_servers: list[int] = field(default_factory=list)
+    reaped_leases: list[str] = field(default_factory=list)
     health_warnings: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
 
@@ -148,6 +149,7 @@ class ReconcileReport:
             self.failed_tasks
             or self.expired_approvals
             or self.reaped_servers
+            or self.reaped_leases
             or self.health_warnings
         )
 
@@ -157,9 +159,27 @@ class ReconcileReport:
             "failed_tasks": self.failed_tasks,
             "expired_approvals": self.expired_approvals,
             "reaped_servers": self.reaped_servers,
+            "reaped_leases": self.reaped_leases,
             "health_warnings": self.health_warnings,
             "failures": self.failures,
         }
+
+    def summary(self) -> str:
+        """出：一行中文摘要，供 tick 日志与命令行输出；无动作时为空串。"""
+        parts = []
+        if self.failed_tasks:
+            parts.append(f"{len(self.failed_tasks)} 个死任务判失败")
+        if self.expired_approvals:
+            parts.append(f"{len(self.expired_approvals)} 项审批过期")
+        if self.reaped_servers:
+            parts.append(f"{len(self.reaped_servers)} 个孤儿服务回收")
+        if self.reaped_leases:
+            parts.append(f"{len(self.reaped_leases)} 份超时租约回收")
+        if self.health_warnings:
+            parts.append(f"{len(self.health_warnings)} 条环境告警")
+        if self.failures:
+            parts.append(f"{len(self.failures)} 条规则自身失败")
+        return "、".join(parts)
 
 
 class Reconciler:
@@ -170,13 +190,17 @@ class Reconciler:
         run_dir: Path,
         store: StateStore,
         *,
+        resources: Any | None = None,
         enable_health_sampling: bool = False,
     ) -> None:
         """入：``run_dir`` run 目录（孤儿服务与健康采样基于它）、``store`` 控制态、
-        ``enable_health_sampling`` 是否启用环境采样（P3 内容，默认关）。出：无。
+        ``resources`` 资源管理器（给定时回收超时租约；持有者进程异常退出后租约不会
+        自行释放，需在此回收）、``enable_health_sampling`` 是否启用环境采样
+        （P3 内容，默认关）。出：无。
         """
         self.run_dir = Path(run_dir)
         self.store = store
+        self.resources = resources
         # 健康采样属 P3 内容，P1 先留开关（默认关闭）
         self.enable_health_sampling = enable_health_sampling
 
@@ -191,6 +215,7 @@ class Reconciler:
             self._fail_dead_tasks,
             self._expire_approvals,
             self._reap_orphan_servers,
+            self._reap_expired_leases,
             self._sample_health,
         ):
             try:
@@ -202,6 +227,17 @@ class Reconciler:
         return report
 
     # ------------------------------------------------------------ 规则
+
+    def _reap_expired_leases(self, report: ReconcileReport) -> None:
+        """回收已超时的资源租约。
+
+        持有者进程异常退出时租约不会自行释放，若不回收，该资源在本 run 内将永久
+        不可用——后续任务会一直因资源占用而被推迟。
+        """
+        if self.resources is None:
+            return
+        for lease in self.resources.reap_expired():
+            report.reaped_leases.append(lease.lease_id)
 
     def _fail_dead_tasks(self, report: ReconcileReport) -> None:
         """有 DB 行但进程已死的 running 任务 → 标记失败，释放其租约。"""

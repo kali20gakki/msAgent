@@ -112,6 +112,11 @@ def freeze_predicate_inputs(
             "ASCEND_RT_VISIBLE_DEVICES"
         ) or resolved.get("npu_devices")
         inputs["resolved_port"] = resolved.get("port")
+        # 采集能力只能在服务启动时指定，故在预检阶段就要知道它开没开（PF-6）
+        command = resolved.get("serve_command")
+        inputs["profiler_enabled"] = isinstance(command, list) and any(
+            str(item) == "--profiler-config" for item in command
+        )
 
     # --- BASELINE ---
     baseline = _json_or_none(baseline_dir / "baseline.json")
@@ -283,13 +288,37 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         "PF-3": bool(inputs.get("tools_available")),
         "PF-4": bool(inputs.get("resolved_npu_devices")),
         "PF-5": bool(inputs.get("port_available")),
+        # PF-6 仅对将执行采集的 run 生效。采集能力只能在服务启动时指定，而基线与
+        # 采集复用同一实例；若此刻放行，流程会在基线测完、服务已运行数分钟后才在
+        # 起采那一刻失败。不采集的 run（operator_only 或走旁路）不受此约束。
+        "PF-6": bool(inputs.get("profiler_enabled")) or not _profiling_required(inputs),
     }
     if all(gates.values()):
         return _decision(BASELINE, ExitReason.ENV_READY, gates, inputs)
     failed = [k for k, v in gates.items() if not v]
+    if failed == ["PF-6"]:
+        return _blocked(
+            "BLOCKED_ENV",
+            inputs,
+            gates,
+            "PF-6：本 run 需执行采集，但服务启动命令未带 --profiler-config。"
+            "采集能力只能在启动时指定，请在 e2e_config.yaml 置 "
+            "with_profiler_config: true 后重新开始",
+        )
     return _blocked(
         "BLOCKED_ENV", inputs, gates, f"环境预检未通过：{', '.join(failed)}"
     )
+
+
+def _profiling_required(inputs: dict[str, Any]) -> bool:
+    """入：``inputs`` 冻结输入。出：本 run 是否会执行采集阶段。
+
+    ``operator_only`` 模式从算子调优入，跳过基线与采集；走外部交付件旁路时同样
+    不采集。其余情形（``full_loop`` 与 ``analysis_only``）都需要采集。
+    """
+    if inputs.get("intent_mode") == "operator_only":
+        return False
+    return not inputs.get("external_deliverable_validated")
 
 
 def _baseline(inputs: dict[str, Any]) -> Decision | None:

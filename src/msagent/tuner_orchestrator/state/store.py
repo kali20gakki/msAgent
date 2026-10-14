@@ -21,7 +21,7 @@ from typing import Any
 
 __all__ = ["SCHEMA_VERSION", "StateStore"]
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     error_class       TEXT,
     lease_id          TEXT,
     idempotency_key   TEXT,
+    metrics_json      TEXT,
     origin            TEXT,
     origin_intent_id  TEXT,
     created_at        TEXT NOT NULL,
@@ -341,6 +342,50 @@ class StateStore:
             (self.run_id, state),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def tasks_by_round(self, round_no: int) -> list[dict]:
+        """入：``round_no`` 轮号。出：该轮的全部任务（含各状态），按创建时间排列。
+
+        任务规划据此生成本轮内的序号，使任务标识按字典序即为派发顺序。
+        """
+        rows = self._conn.execute(
+            "SELECT * FROM tasks WHERE run_id = ? AND round_no = ? ORDER BY created_at",
+            (self.run_id, round_no),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_task_metrics(self, task_id: str, metrics: dict) -> None:
+        """入：``task_id``、``metrics`` 执行器返回的结构化指标。出：无。
+
+        指标随任务行存放而非只进事件流：后续步骤需要读取前序结果（如采集落盘的
+        原始数据目录名由服务侧生成，无法预先推算），按任务查询比翻事件流直接。
+        """
+        self._conn.execute(
+            "UPDATE tasks SET metrics_json = ? WHERE task_id = ? AND run_id = ?",
+            (
+                json.dumps(metrics, ensure_ascii=False, default=str),
+                task_id,
+                self.run_id,
+            ),
+        )
+
+    def task_metrics(self, task_id: str) -> dict:
+        """入：``task_id``。出：该任务的指标字典；未记录或内容非法时为空字典。"""
+        row = self._conn.execute(
+            "SELECT metrics_json FROM tasks WHERE task_id = ? AND run_id = ?",
+            (task_id, self.run_id),
+        ).fetchone()
+        if not row or not row["metrics_json"]:
+            return {}
+        try:
+            data = json.loads(row["metrics_json"])
+        except json.JSONDecodeError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def task_metric(self, task_id: str, key: str) -> Any:
+        """入：``task_id``、``key`` 指标名。出：该指标值；不存在时为 None。"""
+        return self.task_metrics(task_id).get(key)
 
     # ------------------------------------------------------------ artifacts
 
