@@ -1,4 +1,12 @@
-"""状态层测试：SQLite 控制态、产物索引、生效态对账、Reconciler。"""
+"""状态层测试：SQLite 控制态、产物索引、生效态对账、Reconciler。
+
+覆盖 `state/store.py`（控制态与事件）、`state/artifacts.py`（原子写与哈希登记）、
+`state/effective.py`（生效态指纹与三值对账）、`state/reconcile.py`（每 tick 的
+残留清理）。
+
+关注点集中在中断恢复的正确性：恢复时读回的控制态是否完整、磁盘产物是否未被外部
+改动、实际环境与记录的生效态是否一致、上次异常退出留下的残留能否被清理。
+"""
 
 from __future__ import annotations
 
@@ -24,6 +32,11 @@ from msagent.tuner_orchestrator.state.store import SCHEMA_VERSION, StateStore
 
 @pytest.fixture
 def store(tmp_path: Path):
+    """提供一个已建 run 记录的临时 StateStore。
+
+    出：绑定到临时 run 目录的 :class:`StateStore`，已写入 model、intent 与预算，
+    用例可直接操作阶段、任务与事件。用例结束后关闭连接。
+    """
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir()
     instance = StateStore(run_dir, "tuner-demo")
@@ -36,6 +49,7 @@ def store(tmp_path: Path):
 
 
 def test_create_and_read_run(store):
+    """建 run 后可读回全部登记信息，初始阶段为 INIT，意图以 JSON 原样保存。"""
     run = store.get_run()
     assert run is not None
     assert run["model"] == "demo"
@@ -44,6 +58,7 @@ def test_create_and_read_run(store):
 
 
 def test_phase_lifecycle(store):
+    """进入与退出阶段各留一条历史记录，退出原因随之落库，run 的当前阶段同步更新。"""
     store.enter_phase("PREFLIGHT", 1)
     store.exit_phase("PREFLIGHT", "env_ready")
     history = store.phase_history()
@@ -53,6 +68,8 @@ def test_phase_lifecycle(store):
 
 
 def test_task_lifecycle_and_idempotency(store):
+    """任务入库后默认排队，状态可更新；按幂等键可检索到已成功的任务，
+    未登记的键返回 None。"""
     store.insert_task(
         {
             "task_id": "t1",
@@ -92,6 +109,7 @@ def test_events_are_appended_to_both_sqlite_and_jsonl(store):
 
 
 def test_events_filter_and_cursor(store):
+    """事件支持按类型过滤与按序号游标增量读取，后者是 `tuner watch` 续读的基础。"""
     for i in range(5):
         store.append_event("task_done" if i % 2 else "phase_decision", {"i": i})
     assert len(store.events(event_type="task_done")) == 2
@@ -100,6 +118,7 @@ def test_events_filter_and_cursor(store):
 
 
 def test_approval_flow(store):
+    """审批请求登记后进入待决列表，裁决后移出——待决列表为空是副作用放行的前提。"""
     store.request_approval("a1", "CANN_CLONE", {"repo_size_gb": 12})
     assert len(store.pending_approvals()) == 1
     store.decide_approval("a1", "approved")
@@ -107,6 +126,8 @@ def test_approval_flow(store):
 
 
 def test_effective_state_roundtrip_via_store(store):
+    """生效态经库存取后内容不变，且 `latest_effective_state` 返回最近一条——
+    对账以它为基准。"""
     state = EffectiveState.build(1, commit="abc", bench_lock={"seed": 0})
     store.record_effective_state(state.to_dict())
     latest = store.latest_effective_state()
@@ -129,6 +150,10 @@ def test_schema_version_mismatch_refuses_resume(tmp_path):
 
 
 def test_atomic_write_leaves_no_temp_file(tmp_path):
+    """原子写须自动建父目录、写出完整内容且不残留临时文件。
+
+    这是 P0 缺陷②（进程被中断留下半截 JSON，后续判定读到残缺数据）的源头治理。
+    """
     target = tmp_path / "sub" / "a.json"
     atomic_write_json(target, {"x": 1})
     assert json.loads(target.read_text(encoding="utf-8")) == {"x": 1}
@@ -136,6 +161,10 @@ def test_atomic_write_leaves_no_temp_file(tmp_path):
 
 
 def test_artifact_register_and_verify(store):
+    """写入产物时登记哈希与大小；内容未变则校验一致，被外部改动后校验失败。
+
+    恢复时据此拦住"产物已变但控制态仍按原值判定"的情形。
+    """
     artifacts = ArtifactStore(store.run_dir, store)
     info = artifacts.write_json("round-1/round-1.json", {"round": 1})
     assert info["sha256"] and info["size_bytes"] > 0
@@ -152,6 +181,7 @@ def test_artifact_register_and_verify(store):
 
 
 def test_artifact_verify_missing_file(store):
+    """已登记但文件不存在时校验失败并说明缺失，不得当作一致放过。"""
     artifacts = ArtifactStore(store.run_dir, store)
     ok, note = artifacts.verify("nope.json")
     assert ok is False and "缺失" in note
@@ -166,6 +196,7 @@ def test_artifact_verify_unregistered_is_tolerated(tmp_path):
 
 
 def test_append_text_reregisters_hash(store):
+    """追加写（如重部署日志）后须重新登记哈希，否则下次校验会把正常追加判为被篡改。"""
     artifacts = ArtifactStore(store.run_dir, store)
     artifacts.append_text("round-1/redeploy.log", "line1\n")
     first = store.get_artifact("round-1/redeploy.log")["sha256"]
@@ -175,6 +206,7 @@ def test_append_text_reregisters_hash(store):
 
 
 def test_sha256_of_matches_hashlib(tmp_path):
+    """分块读取的哈希实现须与 hashlib 直接计算结果一致（产物可能达 GB 级，不能整体读入）。"""
     import hashlib
 
     path = tmp_path / "f.bin"
@@ -191,6 +223,8 @@ def test_fingerprint_is_key_order_independent():
 
 
 def test_effective_state_write_and_read(tmp_path):
+    """生效态落盘后可完整读回。该文件是跨进程的事实来源：恢复时的新进程据此
+    判断实际环境是否仍与上次保留的状态相符。"""
     state = EffectiveState.build(2, commit="c2", port=8000, bench_lock={"seed": 0})
     state.write(tmp_path)
     restored = EffectiveState.read(tmp_path)
@@ -206,6 +240,7 @@ def test_compare_no_record_is_consistent():
 
 
 def test_compare_all_match():
+    """四组指纹（代码、二进制、服务、度量口径）全部相符时判为一致，可直接继续。"""
     state = EffectiveState.build(
         1,
         commit="c1",
@@ -234,6 +269,8 @@ def test_compare_half_applied_patch_is_undecidable():
 
 
 def test_compare_service_only_mismatch_is_rebuildable():
+    """仅服务进程号不符（服务被重启或抢占）判为可重建，处置方式是重启服务，
+    不必推翻已有结论。"""
     state = EffectiveState.build(
         1, commit="c1", service_pid=100, port=8000, bench_lock={"seed": 0}
     )
@@ -250,6 +287,7 @@ def test_compare_service_only_mismatch_is_rebuildable():
 
 
 def test_compare_code_mismatch_needs_redeploy():
+    """代码提交不符判为可重建，处置方式是恢复到记录的代码态后重新部署。"""
     state = EffectiveState.build(1, commit="c1", bench_lock={"seed": 0})
     actual = {
         "commit": "OTHER",
@@ -262,6 +300,11 @@ def test_compare_code_mismatch_needs_redeploy():
 
 
 def test_compare_binary_mismatch_detected():
+    """二进制产物哈希变化须被识别并在不符项中指明具体文件。
+
+    源码一致而编译产物不同（如残留旧 .so 未被替换）时，度量结果对应的其实是
+    另一份实现。
+    """
     state = EffectiveState.build(
         1, commit="c1", binaries=[{"path": "a.so", "sha256": "x"}], bench_lock={}
     )
@@ -275,6 +318,7 @@ def test_compare_binary_mismatch_detected():
 
 
 def test_compare_bench_lock_mismatch_detected():
+    """度量口径指纹变化须被识别：口径一旦改变，新旧轮次的数字不再可比。"""
     state = EffectiveState.build(1, commit="c1", bench_lock={"seed": 0})
     actual = {"commit": "c1", "bench_lock_sha256": "different", "binary": []}
     verdict = compare(state, actual)
@@ -303,6 +347,7 @@ def test_reconciler_keeps_task_without_pid_lease(store):
 
 
 def test_reconciler_expires_stale_approvals(store):
+    """超期未裁决的审批请求自动过期并移出待决列表，避免 run 无限期停等人工响应。"""
     old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
     store.request_approval("a1", "CANN_CLONE", {})
     store._conn.execute(
@@ -314,6 +359,7 @@ def test_reconciler_expires_stale_approvals(store):
 
 
 def test_reconciler_keeps_fresh_approvals(store):
+    """未超期的审批请求保持待决，不得被清理——否则人工尚未裁决即被当作超时处理。"""
     store.request_approval("a2", "GLOBAL_INSTALL", {})
     report = Reconciler(store.run_dir, store).run()
     assert report.expired_approvals == []
@@ -349,6 +395,10 @@ def test_reconciler_rule_failure_does_not_stop_others(store, monkeypatch):
 
 
 def test_reconciler_emits_event_only_when_acted(store):
+    """无残留可清理时不写事件；确有处置时才写一条。
+
+    Reconciler 每 tick 都会运行，若无条件记事件，事件流会被空转记录淹没。
+    """
     before = len(store.events())
     Reconciler(store.run_dir, store).run()  # 无事可做
     assert len(store.events()) == before
@@ -363,6 +413,8 @@ def test_reconciler_emits_event_only_when_acted(store):
 
 
 def test_pid_alive_rejects_nonpositive():
+    """非正数进程号一律判为不存在：0 与负数在 POSIX 下对 kill 有特殊含义
+    （0 表示本进程组、负数表示指定进程组），不能透传给系统调用。"""
     from msagent.tuner_orchestrator.state.reconcile import _pid_alive
 
     assert _pid_alive(0) is False

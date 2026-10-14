@@ -241,12 +241,20 @@ def test_whitelisted_cases_do_diverge(case_name, make_run):
 
 
 def _round_with_string_gain() -> dict:
+    """出：收益字段被写成字符串 "3.5" 的轮次产物。
+
+    上游脚本以字符串写出数值字段的情形确有发生，用于验证两版实现对此的处置一致。
+    """
     payload = make_round(1, action=None)
     payload["e2e"]["gain_vs_last_effective_pct"] = "3.5"
     return payload
 
 
 def _round_without_candidates() -> dict:
+    """出：缺少候选池剩余量字段的轮次产物。
+
+    该字段缺失时无法判断候选是否耗尽，用于验证两版实现对缺字段的处置一致。
+    """
     payload = make_round(1, action=None)
     del payload["candidates_remaining"]
     return payload

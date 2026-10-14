@@ -78,11 +78,26 @@ def _round(round_no: int, throughput: float, **override: Any) -> dict:
     "case,throughput,expect_action,expect_directive",
     [
         # profile 侧实测 162.21：相对中位数 -8.03%，噪声带外的真实负收益
-        ("negative_gain", REAL_DATA["profile_side_throughput"], "rollback_then_continue", "rollback"),
+        (
+            "negative_gain",
+            REAL_DATA["profile_side_throughput"],
+            "rollback_then_continue",
+            "rollback",
+        ),
         # r2 实测 181.87：+3.11%，未达 5% 目标故继续
-        ("positive_gain", REAL_DATA["baseline_rounds_throughput"][1], "continue", "keep"),
+        (
+            "positive_gain",
+            REAL_DATA["baseline_rounds_throughput"][1],
+            "continue",
+            "keep",
+        ),
         # r1 实测 168.82：-4.29%，落在真实噪声带内但现网口径仍判回退
-        ("within_noise_band", REAL_DATA["baseline_rounds_throughput"][0], "rollback_then_continue", "rollback"),
+        (
+            "within_noise_band",
+            REAL_DATA["baseline_rounds_throughput"][0],
+            "rollback_then_continue",
+            "rollback",
+        ),
     ],
 )
 def test_real_data_matches_legacy(
@@ -124,7 +139,9 @@ def test_real_data_missing_service_stable_now_blocks(make_run):
     assert out_old["round_directive"]["directive"] == "keep"
     assert rc_new == 2
     assert out_new["action"] == "blocked"
-    assert any("service_stable" in err for err in out_new["derived_state"]["schema_errors"])
+    assert any(
+        "service_stable" in err for err in out_new["derived_state"]["schema_errors"]
+    )
 
 
 def test_real_data_missing_candidates_remaining_now_blocks(make_run):
@@ -140,5 +157,6 @@ def test_real_data_missing_candidates_remaining_now_blocks(make_run):
     assert rc_new == 2
     assert out_new["action"] == "blocked"
     assert any(
-        "candidates_remaining" in err for err in out_new["derived_state"]["schema_errors"]
+        "candidates_remaining" in err
+        for err in out_new["derived_state"]["schema_errors"]
     )

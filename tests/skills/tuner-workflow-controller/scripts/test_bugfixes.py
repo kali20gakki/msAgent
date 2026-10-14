@@ -73,6 +73,10 @@ def test_bug1_fixed_continues_within_round_limit(make_run):
 
 
 def test_bug1_collect_orders_rounds_numerically(make_run):
+    """修复后：轮次按数值大小排序，round-12 被正确识别为最新轮。
+
+    与 `test_bug1_legacy_misjudges_after_round_10` 构成对照，两者使用同一批语料。
+    """
     root = make_run(_twelve_rounds_last_negative())
     inputs = decision.collect(root, {})
     assert [item.round_no for item in inputs.rounds] == list(range(1, 13))
@@ -83,6 +87,10 @@ def test_bug1_collect_orders_rounds_numerically(make_run):
 
 
 def _rounds_with_corrupt_latest() -> dict[int, dict | None]:
+    """出：前两轮正常、最新轮 JSON 损坏（值为 None）的轮次语料。
+
+    用于验证最新轮不可读时的处置：旧实现退回上一轮继续，新实现判定为阻塞。
+    """
     return {
         1: make_round(1, gain_last=3.0, action="keep", effective_commit="c1"),
         2: make_round(2, gain_last=2.5, action="keep", effective_commit="c2"),

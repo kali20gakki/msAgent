@@ -1,8 +1,11 @@
 """出口谓词测试：纯函数性、门禁编号、可重放。
 
-谓词是纯函数（只吃冻结的 dict），所以测试不需要产物目录——直接构造输入断言
-Decision。这也是"可重放"的直接体现：历史事件里的 predicate_inputs 重新喂进来
-就能复算结论。
+覆盖 `phases/predicates.py` 的 `freeze_predicate_inputs`（唯一 IO 点）与
+`decide_next_phase`（纯函数判定）。
+
+谓词为纯函数，只接受冻结后的 dict，故用例无需准备产物目录——直接构造输入断言
+Decision。这同时验证了可重放契约：把历史事件中的 `predicate_inputs` 重新喂入，
+即可复算出当时的结论。
 """
 
 from __future__ import annotations
@@ -20,6 +23,12 @@ from msagent.tuner_orchestrator.phases.predicates import (
 
 
 def _inputs(phase: str, **kw) -> dict:
+    """构造谓词输入。
+
+    入：``phase`` 当前阶段、``kw`` 覆盖或追加的输入项。
+    出：含必备公共字段（阶段、轮号、run 目录存在）的输入字典。各用例只需写出
+    与本次断言相关的字段，其余由本函数补齐。
+    """
     base = {"phase": phase, "round_no": 1, "run_dir_exists": True}
     base.update(kw)
     return base
@@ -96,6 +105,8 @@ def test_unknown_phase_returns_none():
 
 
 def test_init_requires_all_gates():
+    """INIT 出口须 IN-1 至 IN-4 全部通过：缺任一项则停留原阶段（返回 None），
+    四项齐备后才迁往 PREFLIGHT，且 gate_results 须逐项记录通过情况。"""
     assert decide_next_phase(_inputs(pm.INIT, intent_present=True)) is None
     decision = decide_next_phase(
         _inputs(
@@ -117,6 +128,8 @@ def test_init_requires_all_gates():
 
 
 def test_init_blocks_when_input_unavailable():
+    """向用户索取必要输入的次数用尽后进入 BLOCKED，而非以默认值继续——
+    目标与口径不明确时产出的结论无法采信。"""
     decision = decide_next_phase(_inputs(pm.INIT, input_request_exhausted=True))
     assert decision is not None
     assert decision.target == pm.BLOCKED
@@ -135,6 +148,8 @@ def test_preflight_bypass_with_external_deliverable():
 
 
 def test_preflight_blocks_on_env_failure():
+    """环境校验任一项不通过即进入 BLOCKED，且 detail 须指明未通过的门禁编号
+    （本例为模型路径不存在，对应 PF-2），便于直接定位待修项。"""
     decision = decide_next_phase(
         _inputs(
             pm.PREFLIGHT,
@@ -271,6 +286,8 @@ def test_attribution_exhausted_goes_to_decide():
 
 
 def test_attribution_full_pass_enters_operator_tuning():
+    """归因门禁全部通过（热点产物合规、瓶颈在算子、候选已选出、二次入选校验通过、
+    源码可得、形状齐备）时迁往算子调优阶段。"""
     decision = decide_next_phase(
         _inputs(
             pm.ATTRIBUTION,
@@ -330,6 +347,8 @@ def test_operator_tuning_requires_critic_verdict():
 
 
 def test_operator_tuning_below_threshold_changes_candidate():
+    """收益未达门槛时退回归因阶段改换候选算子，即使 critic 已同意——
+    算子级收益不足者不值得付出重部署与整网复验的代价。"""
     decision = decide_next_phase(
         _inputs(
             pm.OPERATOR_TUNING,
@@ -346,6 +365,7 @@ def test_operator_tuning_below_threshold_changes_candidate():
 
 
 def test_operator_tuning_not_converged_stays():
+    """算子优化尚未收敛时返回 None，即停留本阶段继续迭代，不触发迁移。"""
     assert decide_next_phase(_inputs(pm.OPERATOR_TUNING, op_converged=False)) is None
 
 
@@ -368,6 +388,8 @@ def test_redeploy_verify_failure_goes_to_rollback():
 
 
 def test_redeploy_blocks_on_approval_denied():
+    """审批未满足时进入 BLOCKED 等待人工处置，不得先行部署——重部署会改变
+    线上服务状态，属不可自动回收的副作用。"""
     decision = decide_next_phase(_inputs(pm.REDEPLOY, approval_satisfied=False))
     assert decision is not None
     assert decision.blocked_reason == "BLOCKED_APPROVAL"
@@ -431,6 +453,8 @@ def test_decide_strips_rollback_prefix_for_stop_reason():
 
 
 def test_decide_blocks_on_verdict_blocked():
+    """判定脚本因轮次产物缺失或损坏而无法得出结论时进入 BLOCKED，
+    不按"无收益"处理——两者应对措施完全不同。"""
     decision = decide_next_phase(_inputs(pm.DECIDE, verdict_action="blocked"))
     assert decision is not None
     assert decision.blocked_reason == "BLOCKED_ROUND_ARTIFACT"
@@ -446,6 +470,7 @@ def test_rollback_failure_blocks_not_continues():
 
 
 def test_rollback_success_returns_to_decide():
+    """回退执行且验证通过后回到 DECIDE 重新路由，由其决定继续下一轮还是结束。"""
     decision = decide_next_phase(
         _inputs(pm.ROLLBACK, rollback_executed=True, rollback_verified=True)
     )
@@ -503,6 +528,8 @@ def test_freeze_accepts_extra_runtime_facts(tmp_path):
 
 
 def test_freeze_marks_missing_products(tmp_path):
+    """空 run 目录下 freeze 须给出"产物不存在"的确定结论（布尔 False、计数 0），
+    而非抛错或留空——谓词据此判定门禁不通过，无需再做存在性判断。"""
     run = tmp_path / "empty"
     run.mkdir()
     inputs = freeze_predicate_inputs(run, pm.INIT, 1)

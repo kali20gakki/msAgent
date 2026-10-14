@@ -1,4 +1,12 @@
-"""任务层与资源层测试：状态机、租约互斥、派发全流程、服务生命周期。"""
+"""任务层与资源层测试：状态机、租约互斥、派发全流程、服务生命周期。
+
+覆盖 `tasks/model.py`（任务状态机与幂等键）、`tasks/dispatcher.py`（派发流程）、
+`resources/leases.py`（资源租约）、`resources/service.py`（服务进程启停）。
+
+派发流程以假执行器驱动，故无需真实的昇腾环境即可验证全链路：幂等复用、租约
+分配、选择性重试、产物校验与结果落库。涉及进程组语义的用例在 Windows 跳过，
+由 Linux 真机执行。
+"""
 
 from __future__ import annotations
 
@@ -32,6 +40,7 @@ from msagent.tuner_orchestrator.tasks.model import (
 
 @pytest.fixture
 def store(tmp_path: Path):
+    """出：绑定临时 run 目录、已建 run 记录的 :class:`StateStore`。"""
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir()
     instance = StateStore(run_dir, "tuner-demo")
@@ -42,6 +51,10 @@ def store(tmp_path: Path):
 
 @pytest.fixture
 def dispatcher(store):
+    """出：接好空执行器注册表、独立资源管理器与产物写入器的 :class:`Dispatcher`。
+
+    各用例按需向 ``dispatcher.registry`` 注册假执行器，以此驱动派发流程。
+    """
     registry = ExecutorRegistry()
     resources = ResourceManager()
     artifacts = ArtifactStore(store.run_dir, store)
@@ -62,6 +75,7 @@ def test_task_transition_table(source, target):
 
 
 def test_terminal_states_have_no_successor():
+    """三个终态均无后继：任务一经定论即不可再变更，已验收的结果不会被后续重试覆盖。"""
     from msagent.tuner_orchestrator.tasks.model import TRANSITIONS
 
     for state in TERMINAL_STATES:
@@ -69,6 +83,7 @@ def test_terminal_states_have_no_successor():
 
 
 def test_task_id_includes_round_for_locating():
+    """任务标识含补零的轮号与序号，使其按字典序排列即为执行顺序，便于定位归档产物。"""
     assert make_task_id(1, "env.resolve", 1) == "r001-env.resolve-0001"
     assert make_task_id(12, "op.edit", 42) == "r012-op.edit-0042"
 
@@ -81,17 +96,22 @@ def test_idempotency_key_ignores_param_order():
 
 
 def test_idempotency_key_differs_by_params():
+    """参数不同即为不同的执行，幂等键须随之不同，否则跑 golden 的结果会被当作
+    perf 的结果复用。"""
     a = make_idempotency_key("bench", {"mode": "perf"})
     b = make_idempotency_key("bench", {"mode": "golden"})
     assert a != b
 
 
 def test_task_auto_generates_idempotency_key():
+    """未显式给定时自动按类型与参数生成幂等键，使所有任务默认具备可复用标识。"""
     task = Task(task_id="t1", kind="bench.perf", params={"rounds": 3})
     assert task.idempotency_key.startswith("bench.perf:")
 
 
 def test_task_roundtrip_through_row(store):
+    """任务入库后可完整还原，其中参数字典与来源信息（提议方及其提案号）不得丢失——
+    恢复后的审计追溯依赖这两项。"""
     task = Task(
         task_id="t1",
         kind="env.resolve",
@@ -119,11 +139,14 @@ def test_task_result_from_dict_tolerates_missing_fields():
 
 
 def test_known_resources_all_have_conflict_entry():
+    """每类资源都须在互斥表中有条目，漏写会使该资源的冲突检查被静默跳过。"""
     for resource in KNOWN_RESOURCES:
         assert resource in CONFLICTS, f"{resource} 缺互斥关系声明"
 
 
 def test_acquire_and_release():
+    """租约申请后可查到持有者，释放后资源回到空闲；重复释放返回 False 而不报错
+    （失败路径与正常路径都会调用释放，须幂等）。"""
     manager = ResourceManager()
     lease = manager.acquire("t1", ["port"])
     assert manager.holder_of("port") == "t1"
@@ -151,6 +174,8 @@ def test_worktree_allows_concurrent_holders():
 
 
 def test_release_by_task_frees_all_its_leases():
+    """按任务释放须清空其全部租约。任务异常终止时逐一释放并不可靠，
+    故提供按持有者整体回收的入口。"""
     manager = ResourceManager()
     manager.acquire("t1", ["service"])
     manager.acquire("t1", ["port"])
@@ -159,6 +184,8 @@ def test_release_by_task_frees_all_its_leases():
 
 
 def test_unknown_resource_names_are_ignored():
+    """未知资源名被忽略而非报错，但已知资源照常分配——避免因拼写错误导致
+    整个任务无法派发，同时保证有效声明仍然生效。"""
     manager = ResourceManager()
     lease = manager.acquire("t1", ["port", "unknown_thing"])
     assert lease.resources == ["port"]
@@ -187,6 +214,7 @@ def test_unlimited_lease_never_expires():
 
 
 def test_execute_runs_registered_executor(dispatcher, store):
+    """派发成功路径：调用对应执行器、任务状态转为成功、并落下一条完成事件。"""
     calls: list[str] = []
 
     def _executor(context):
@@ -280,6 +308,7 @@ def test_busy_resource_defers_task(dispatcher):
 
 
 def test_lease_is_released_after_execution(dispatcher):
+    """执行完成后释放租约，后续任务方可取得同一资源。"""
     dispatcher.registry.register("demo", lambda ctx: {"status": "succeeded"})
     task = Task(task_id="t1", kind="demo", requires_resources=["service"])
     dispatcher.submit(task)
@@ -288,6 +317,8 @@ def test_lease_is_released_after_execution(dispatcher):
 
 
 def test_lease_released_even_on_failure(dispatcher):
+    """执行器抛异常时租约同样须释放，否则一次崩溃会使该资源永久不可用。"""
+
     def _boom(context):
         raise RuntimeError("x")
 
@@ -340,6 +371,8 @@ def test_declared_but_missing_artifact_fails_task(dispatcher, store):
 
 
 def test_artifact_is_registered_on_success(dispatcher, store):
+    """执行器声明的产物须登记入产物索引，并记录其产出任务，以建立结论到证据的追溯链。"""
+
     def _executor(context):
         target = context.run_dir / "round-1" / "out.json"
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -367,6 +400,7 @@ def test_cancel_queued_respects_allowed_kinds(dispatcher, store):
 
 
 def test_running_count_reflects_inflight(dispatcher, store):
+    """在执行任务数须如实反映，迁移栅栏据此决定是否推迟阶段迁移。"""
     dispatcher.submit(Task(task_id="t1", kind="demo"))
     assert dispatcher.running_count() == 0
     store.update_task("t1", state="running")
@@ -374,6 +408,8 @@ def test_running_count_reflects_inflight(dispatcher, store):
 
 
 def test_executor_receives_context_with_run_dir(dispatcher):
+    """执行器只经上下文对象取得 run 目录、产物写入器与调用方注入的运行期信息，
+    不直接访问控制态——故可单独测试，也便于以假执行器替换。"""
     seen: dict = {}
 
     def _executor(context):
@@ -390,6 +426,7 @@ def test_executor_receives_context_with_run_dir(dispatcher):
 
 
 def test_registry_lists_registered_kinds(dispatcher):
+    """注册表按名称有序列出已注册类型，供启动自检核对执行器是否齐备。"""
     dispatcher.registry.register("b", lambda ctx: {})
     dispatcher.registry.register("a", lambda ctx: {})
     assert dispatcher.registry.kinds() == ["a", "b"]
@@ -399,6 +436,11 @@ def test_registry_lists_registered_kinds(dispatcher):
 
 
 def test_service_manager_paths(tmp_path):
+    """PID 文件与日志固定位于 run 目录的 baseline 子目录下。
+
+    位置固定是孤儿回收的前提：Reconciler 只据此路径定位本 run 的服务进程，
+    不扫描进程表。
+    """
     manager = ServiceManager(tmp_path / "run")
     assert manager.pid_path.name == "serve.pid"
     assert manager.log_path.name == "serve.log"
@@ -406,6 +448,8 @@ def test_service_manager_paths(tmp_path):
 
 
 def test_read_pid_handles_missing_and_malformed(tmp_path):
+    """PID 文件缺失或内容非法时返回 None 而非抛错：上次异常退出可能留下空文件
+    或半截内容，读取环节不应因此中断。"""
     manager = ServiceManager(tmp_path / "run")
     assert manager.read_pid() is None
     manager.pid_path.parent.mkdir(parents=True)
@@ -414,6 +458,8 @@ def test_read_pid_handles_missing_and_malformed(tmp_path):
 
 
 def test_is_running_reflects_pid_state(tmp_path):
+    """服务存活判断以 PID 文件记录的进程是否存在为准：记录本进程号时判为运行中，
+    记录不存在的进程号时判为已停止。"""
     manager = ServiceManager(tmp_path / "run")
     manager.pid_path.parent.mkdir(parents=True)
     manager.pid_path.write_text(str(os.getpid()), encoding="utf-8")
@@ -432,6 +478,8 @@ def test_stop_clears_pid_file_for_dead_process(tmp_path):
 
 
 def test_stop_without_pid_file_is_noop(tmp_path):
+    """无 PID 文件时停止操作直接返回，不报错——服务尚未启动即触发清理
+    （如预检阶段失败）属正常情形。"""
     assert ServiceManager(tmp_path / "run").stop() is False
 
 
@@ -518,6 +566,10 @@ def test_wait_healthy_uses_injected_check(tmp_path):
 
 
 def test_wait_healthy_times_out(tmp_path):
+    """健康检查始终不通过时在超时后返回 False，而非无限等待。
+
+    模型加载失败或端口被占用时，服务永远不会就绪，须让上层得以进入阻塞处置。
+    """
     manager = ServiceManager(tmp_path / "run", health_check=lambda port: False)
     import msagent.tuner_orchestrator.resources.service as service_module
 

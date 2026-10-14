@@ -1,7 +1,10 @@
 """阶段机测试：迁移表穷举、单写者约束、BLOCKED 语义。
 
-迁移表是迁移的唯一权威，所以**用例源就是表本身**——穷举全部 (from, to) 组合，
-表内必通、表外必拒。这样新增阶段或改动迁移关系时，测试自动覆盖。
+覆盖 `phases/model.py` 的迁移表与两套 reason 词汇，以及 `phases/machine.py` 的
+`advance` 与 `unblock`。
+
+迁移表是迁移的唯一权威，故**用例源即表本身**——穷举全部 (from, to) 组合，表内
+必通、表外必拒。新增阶段或改动迁移关系时，用例随之自动覆盖，无需手工补充。
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ def test_every_phase_has_transition_entry():
 
 
 def test_close_is_terminal():
+    """CLOSE 为终态，迁移表中不得存在任何后继目标。"""
     assert pm.TRANSITIONS[pm.CLOSE] == frozenset()
 
 
@@ -72,6 +76,7 @@ def test_decide_to_profile_opens_new_round():
 
 
 def test_other_transitions_keep_round_no():
+    """非宏循环边界的迁移不得改变轮号，否则本轮产物会被归档至错误的轮次目录。"""
     machine = PhaseMachine(PhaseState(phase=pm.E2E_VALIDATE, round_no=2))
     machine.advance(Decision(target=pm.DECIDE, reason=pm.ExitReason.MEASURED))
     assert machine.round_no == 2
@@ -104,6 +109,8 @@ def test_history_records_letter_mapping():
 
 
 def test_blocked_records_source_and_reason():
+    """进入 BLOCKED 时须记录来源阶段、原因码与明细：前者决定解除后的回归目标，
+    后两者供恢复逻辑匹配与人工排查。"""
     machine = PhaseMachine(PhaseState(phase=pm.BASELINE))
     machine.advance(
         Decision(
@@ -131,6 +138,7 @@ def test_unblock_returns_to_blocked_phase():
 
 
 def test_advance_clears_blocked_fields_on_normal_transition():
+    """正常迁移须清空阻塞字段，避免历史阻塞记录残留并干扰后续的恢复判断。"""
     machine = PhaseMachine(PhaseState(phase=pm.INIT))
     machine.state.blocked_from = pm.BASELINE
     machine.state.blocked_reason = "BLOCKED_ENV"
@@ -149,6 +157,8 @@ def test_blocked_reason_codes_are_known():
 
 
 def test_advance_emits_phase_decision_event():
+    """每次迁移发出一条 phase_decision 事件，且须携带判定输入与门禁结果——
+    离线重放依据这两项重算迁移，缺任一项该次迁移即不可复现。"""
     events: list[tuple[str, dict]] = []
     machine = PhaseMachine(
         PhaseState(phase=pm.E2E_VALIDATE),
@@ -171,6 +181,7 @@ def test_advance_emits_phase_decision_event():
 
 
 def test_phase_state_roundtrip():
+    """阶段状态序列化后再反序列化须完整还原，这是中断恢复时读回控制态的前提。"""
     state = PhaseState(phase=pm.DECIDE, round_no=3, stop_reason=None)
     state.history.append({"from": "X", "to": "Y"})
     restored = PhaseState.from_dict(state.to_dict())
