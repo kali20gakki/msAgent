@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -26,36 +27,82 @@ APPROVAL_TTL_SEC = 1800.0
 # 健康采样阈值〔设，P3 调优〕
 DISK_FREE_MIN_GB = 5.0
 
+# Linux 的 /proc 可用性（主路径判据）——容器与常规发行版均有，
+# Windows / macOS 则没有，退回各自的探测方式
+_PROC_FS_AVAILABLE = Path("/proc").is_dir()
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
 def _pid_alive(pid: int) -> bool:
-    """进程是否存活（跨平台）。
+    """进程是否存活。
 
-    POSIX：``os.kill(pid, 0)`` 对不存在的进程抛 ``ProcessLookupError``。
-    Windows：抛 ``OSError(errno=EINVAL, winerror=87)``——不是 ``ProcessLookupError``，
-    故需额外识别，否则死进程会被当成存活（孤儿服务与死任务都清不掉）。
-    权限不足（``PermissionError`` / ``EPERM``）说明进程确实存在，按存活处理。
+    **目标环境以 Linux 为主**（昇腾 NPU 服务端），Windows 仅作开发期兼容。
+
+    入：``pid`` 进程号（``<= 0`` 视为不存在）。出：是否存活。
+
+    判定路径：
+
+    1. **Linux**（主路径）：优先查 ``/proc/<pid>``——直接反映内核进程表，且能识别
+       僵尸进程（``Z`` 状态视为已死：父进程未 wait 的残留，不该再当成活服务）。
+    2. **其他 POSIX**（macOS 等）：``os.kill(pid, 0)``，``ProcessLookupError``
+       表示不存在，``PermissionError`` 表示存在但无权限。
+    3. **Windows**（兼容路径）：``os.kill(pid, 0)`` 对不存在的进程抛的是
+       ``OSError(errno=EINVAL, winerror=87)`` 而非 ``ProcessLookupError``，
+       据此判断会把死进程当成存活（孤儿服务与死任务都清不掉），故改用
+       ``OpenProcess`` + ``GetExitCodeProcess``。
+
+    不确定时一律按**存活**处理——误判存活只是少清理一次，误判死亡会导致清理掉
+    真实服务。
     """
     if pid <= 0:
         return False
+    if _PROC_FS_AVAILABLE:
+        return _pid_alive_procfs(pid)
     if os.name == "nt":
         return _pid_alive_windows(pid)
+    return _pid_alive_posix(pid)
+
+
+def _pid_alive_procfs(pid: int) -> bool:
+    """Linux 主路径：查 ``/proc/<pid>/stat``，并把僵尸进程视为已死。"""
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        content = stat_path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # /proc 存在但读不了（权限/命名空间）——退回信号探测，而非贸然判死
+        return _pid_alive_posix(pid)
+    # stat 格式：pid (comm) state ...；comm 可能含空格与括号，故从右侧末个 ')' 切分
+    try:
+        state = content[content.rindex(")") + 1 :].split()[0]
+    except (ValueError, IndexError):
+        return True  # 解析失败按存活处理
+    return state != "Z"  # 僵尸进程：残留表项，不该当成活服务
+
+
+def _pid_alive_posix(pid: int) -> bool:
+    """POSIX 通用路径：0 号信号探测。"""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True  # 存在但无权限
+        return True  # 存在但无权限（如跨用户的服务进程）
     except OSError:
-        return True  # 不确定时按存活处理，不误杀
+        return True  # 不确定时按存活处理，避免误清真实服务
     return True
 
 
 def _pid_alive_windows(pid: int) -> bool:
-    """Windows 下用 OpenProcess 查询——比 os.kill 的错误码更明确。"""
+    """Windows 兼容路径：``OpenProcess`` + ``GetExitCodeProcess``。
+
+    不用 ``os.kill(pid, 0)``——它对不存在的进程抛 ``OSError(winerror=87)``，
+    与"存在但无权限"无法区分。
+    """
     try:
         import ctypes
 
@@ -71,7 +118,7 @@ def _pid_alive_windows(pid: int) -> bool:
         finally:
             kernel32.CloseHandle(handle)
     except Exception:
-        return True  # 查询失败时保守处理
+        return True  # 查询失败时按存活处理
 
 
 @dataclass
@@ -214,10 +261,11 @@ class Reconciler:
         if not self.enable_health_sampling:
             return
         try:
-            usage = os.statvfs(self.run_dir)  # type: ignore[attr-defined]
-            free_gb = usage.f_bavail * usage.f_frsize / (1024**3)
-        except (AttributeError, OSError):
-            return  # Windows 无 statvfs；P3 再补平台适配
+            # shutil.disk_usage 在 Linux 与 Windows 上均可用，优于 os.statvfs
+            usage = shutil.disk_usage(self.run_dir)
+            free_gb = usage.free / (1024**3)
+        except OSError:
+            return  # 路径不可达时跳过采样，不作为故障
         if free_gb < DISK_FREE_MIN_GB:
             report.health_warnings.append(
                 f"磁盘可用空间 {free_gb:.1f}GB < {DISK_FREE_MIN_GB}GB"

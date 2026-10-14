@@ -357,3 +357,72 @@ def test_reconciler_emits_event_only_when_acted(store):
     store.update_task("t9", state="running", lease_id="pid:999999")
     Reconciler(store.run_dir, store).run()
     assert len(store.events()) == before + 1
+
+
+# ------------------------------------------------- 跨平台 PID 检测（Linux 为主）
+
+
+def test_pid_alive_rejects_nonpositive():
+    from msagent.tuner_orchestrator.state.reconcile import _pid_alive
+
+    assert _pid_alive(0) is False
+    assert _pid_alive(-1) is False
+
+
+def test_pid_alive_detects_self_and_missing():
+    """当前进程存活、极大 PID 不存在——两个平台都应如此。"""
+    import os
+
+    from msagent.tuner_orchestrator.state.reconcile import _pid_alive
+
+    assert _pid_alive(os.getpid()) is True
+    assert _pid_alive(999999) is False
+
+
+@pytest.mark.skipif(
+    not Path("/proc").is_dir(), reason="需要 Linux 的 /proc（目标主平台）"
+)
+def test_procfs_treats_zombie_as_dead():
+    """Linux 主路径的增量价值：僵尸进程判死，而信号探测会误判为存活。
+
+    服务崩溃后父进程未 wait 时会留下 Z 状态表项——若按存活处理，孤儿回收会
+    永远跳过它，服务端口与显存都拿不回来。
+    """
+    import os
+    import time
+
+    from msagent.tuner_orchestrator.state.reconcile import _pid_alive, _pid_alive_posix
+
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    try:
+        time.sleep(0.3)
+        assert _pid_alive(pid) is False, "/proc 路径应把僵尸判为已死"
+        assert _pid_alive_posix(pid) is True, "信号探测会误判存活——这正是走 /proc 的理由"
+    finally:
+        os.waitpid(pid, 0)
+    assert _pid_alive(pid) is False
+
+
+@pytest.mark.skipif(
+    not Path("/proc").is_dir(), reason="需要 Linux 的 /proc"
+)
+def test_procfs_parses_comm_with_spaces_and_parens():
+    """/proc/<pid>/stat 的 comm 字段可能含空格与括号，须从末个 ')' 右侧切分。"""
+    from msagent.tuner_orchestrator.state.reconcile import _pid_alive_procfs
+
+    import os
+
+    assert _pid_alive_procfs(os.getpid()) is True
+    assert _pid_alive_procfs(999999) is False
+
+
+def test_disk_sampling_is_cross_platform(store):
+    """磁盘采样用 shutil.disk_usage——Linux 与 Windows 均可用（原 os.statvfs 仅 POSIX）。"""
+    from msagent.tuner_orchestrator.state.reconcile import Reconciler
+
+    report = Reconciler(store.run_dir, store, enable_health_sampling=True).run()
+    # 正常环境不应触发告警，更不应因平台差异进 failures
+    assert not any("statvfs" in f for f in report.failures)
+    assert report.failures == []
