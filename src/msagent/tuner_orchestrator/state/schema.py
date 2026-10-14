@@ -68,6 +68,7 @@ class FieldError:
         )
 
     def as_dict(self) -> dict[str, str]:
+        """出：``{path, field, message}``——供 verdict 的 schema_errors 落盘。"""
         return {"path": self.path, "field": self.field, "message": self.message}
 
 
@@ -115,8 +116,10 @@ def _check_bool(
 def normalize_candidates_remaining(value: Any) -> tuple[int | None, str | None]:
     """归一化 ``candidates_remaining``。
 
-    返回 ``(整数值, 告警消息)``。SKILL.md 要求写整数，但现网存在写成数组的产物；
-    为兼容既有数据保留容差：数组按长度折算并返回告警，不直接判为非法。
+    入：``value`` 原始字段值（期望整数，容忍数组）。
+    出：``(整数值, 告警消息)``——整数直接用；数组按长度折算并给告警；
+    字符串与 bool 返回 ``(None, None)`` 交由调用方判为类型错。
+    SKILL.md 要求写整数，容差是为兼容现网已有产物。
     """
     if isinstance(value, bool):
         return None, None
@@ -131,7 +134,11 @@ def normalize_candidates_remaining(value: Any) -> tuple[int | None, str | None]:
 
 
 def validate_baseline(data: Any, *, path: str) -> list[FieldError]:
-    """校验 ``baseline/baseline.json``。"""
+    """校验 ``baseline/baseline.json``。
+
+    入：``data`` 解析后的 JSON 对象、``path`` 相对路径（仅用于错误消息定位）。
+    出：字段错误列表（空列表表示合法）。
+    """
     errors: list[FieldError] = []
     if not isinstance(data, dict):
         return [
@@ -167,7 +174,10 @@ def validate_round(
 ) -> tuple[list[FieldError], list[str]]:
     """校验 ``round-N/round-N.json``。
 
-    返回 ``(错误列表, 告警列表)``。错误非空即视为该轮 schema 不合法。
+    入：``data`` 解析后的 JSON 对象、``path`` 相对路径（错误定位用）、
+    ``round_no`` 目录名解析出的轮号（与 data 内的 ``round`` 字段比对，
+    防产物被错位复制）。
+    出：``(错误列表, 告警列表)``——错误非空即视为该轮 schema 不合法。
     """
     errors: list[FieldError] = []
     warnings: list[str] = []
@@ -280,9 +290,11 @@ def validate_round(
 def validate_hotspots(data: Any, *, path: str) -> tuple[list[FieldError], list[str]]:
     """校验 ``round-N/hotspots.json``（归因阶段的候选池载体）。
 
-    返回 ``(错误列表, 告警列表)``。校验重点与 round-N.json 一致——**形式完好、
-    来源可溯**：字段齐备、词表合法、shape 清单非空；"选得对不对"不在校验范围
-    （由流程闭环纠正：下一轮重新归因时热点分布会暴露误选）。
+    入：``data`` 解析后的 JSON 对象、``path`` 相对路径（错误定位用）。
+    出：``(错误列表, 告警列表)``。
+    校验重点与 round-N.json 一致——**形式完好、来源可溯**：字段齐备、词表合法、
+    selected 候选的 shape 清单非空、一轮只允许一个 selected；"选得对不对"不在
+    校验范围（由流程闭环纠正：下一轮重新归因时热点分布会暴露误选）。
     """
     errors: list[FieldError] = []
     warnings: list[str] = []

@@ -51,6 +51,12 @@ class PhaseMachine:
         cancel_inflight: Callable[[str], Awaitable[int]] | None = None,
         running_count: Callable[[], Awaitable[int]] | None = None,
     ) -> None:
+        """入：``state`` 阶段游标（持有者）；以下回调均可为 None（测试与早期阶段
+        不需要全部接入）——``on_event(type, payload)`` 写事件、
+        ``cancel_queued(reason, allowed_kinds)`` 取消目标阶段不接纳的排队任务、
+        ``cancel_inflight(reason)`` 停在飞动作、``running_count()`` 查在飞任务数。
+        出：无。
+        """
         self.state = state
         self._on_event = on_event
         self._cancel_queued = cancel_queued
@@ -61,21 +67,26 @@ class PhaseMachine:
 
     @property
     def phase(self) -> str:
+        """出：当前阶段名。"""
         return self.state.phase
 
     @property
     def round_no(self) -> int:
+        """出：当前轮号（DECIDE → PROFILE 时递增）。"""
         return self.state.round_no
 
     @property
     def is_terminal(self) -> bool:
+        """出：是否已到终态 CLOSE。"""
         return self.state.phase == pm.CLOSE
 
     @property
     def is_blocked(self) -> bool:
+        """出：是否处于 BLOCKED 停车态（等外部解除）。"""
         return self.state.phase == pm.BLOCKED
 
     def legal_targets(self) -> frozenset[str]:
+        """出：当前阶段的合法迁移目标集合。"""
         return pm.TRANSITIONS.get(self.state.phase, frozenset())
 
     # ------------------------------------------------------------ 迁移
@@ -83,7 +94,10 @@ class PhaseMachine:
     async def barrier(self, target: str, *, reason: str = "") -> bool:
         """迁移栅栏：清场并确认资源静默。
 
-        返回 ``False`` 表示仍有在飞任务——迁移推迟到下个 tick（不是阻塞等待）。
+        入：``target`` 目标阶段（据它决定哪些排队任务可保留）、``reason`` 栅栏标签
+        （默认按 ``phase_transition:A->B`` 生成，用于事件与日志）。
+        出：``True`` 可以迁移；``False`` 表示仍有在飞任务——迁移推迟到下个 tick
+        （不是阻塞等待）。
         """
         label = reason or f"phase_transition:{self.state.phase}->{target}"
         allowed = pm.TRANSITIONS.get(target, frozenset())
@@ -102,7 +116,14 @@ class PhaseMachine:
         return True
 
     def advance(self, decision: Decision) -> None:
-        """执行迁移——**唯一写者**。目标不在迁移表内直接拒绝。"""
+        """执行迁移——**唯一写者**。目标不在迁移表内直接拒绝。
+
+        入：``decision`` 出口判定结果（target / reason / gate_results /
+        predicate_inputs / blocked_reason）。出：无——就地更新阶段游标与历史，
+        写 ``phase_decision`` 事件；目标非法抛 :class:`IllegalTransition`。
+        副作用：DECIDE → PROFILE 递增轮号；进 BLOCKED 记来源阶段；
+        停止类 reason 进 CLOSE 时镜像为 ``stop_reason``。
+        """
         source = self.state.phase
         target = decision.target
         if not pm.is_legal_transition(source, target):
@@ -148,7 +169,10 @@ class PhaseMachine:
         self._emit("phase_decision", decision.as_event_payload(source))
 
     def unblock(self, *, detail: str = "") -> None:
-        """解除 BLOCKED，回到被阻塞的阶段（不从头开始）。"""
+        """解除 BLOCKED，回到被阻塞的阶段（不从头开始）。
+
+        入：``detail`` 解除说明（记入迁移历史）。出：无；当前非 BLOCKED 时空操作。
+        """
         if self.state.phase != pm.BLOCKED:
             return
         target = self.state.blocked_from or pm.INIT

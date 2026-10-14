@@ -140,6 +140,9 @@ class StateStore:
     """
 
     def __init__(self, run_dir: Path, run_id: str) -> None:
+        """入：``run_dir`` run 目录（库与事件落在其 ``state/`` 与 ``events/`` 下）、
+        ``run_id`` run 标识。出：无（建库建表；schema 版本不符时抛 RuntimeError）。
+        """
         self.run_dir = Path(run_dir)
         self.run_id = run_id
         self.db_path = self.run_dir / "state" / "coordinator.db"
@@ -166,6 +169,7 @@ class StateStore:
             )
 
     def close(self) -> None:
+        """入：无。出：无（关闭数据库连接）。"""
         self._conn.close()
 
     # ------------------------------------------------------------ run
@@ -179,6 +183,10 @@ class StateStore:
         budget_minutes: float | None = None,
         phase: str = "INIT",
     ) -> None:
+        """入：``model`` 模型标识、``intent`` 意图字典（mode/goal/constraints 等，
+        整体序列化入库）、``goal`` 目标字典、``budget_minutes`` 总预算分钟数、
+        ``phase`` 初始阶段。出：无（写入 runs 表，同 run_id 重复调用会覆盖）。
+        """
         now = _now()
         self._conn.execute(
             "INSERT OR REPLACE INTO runs(run_id, model, intent_json, goal_json,"
@@ -197,12 +205,18 @@ class StateStore:
         )
 
     def get_run(self) -> dict | None:
+        """入：无。出：runs 表该 run 的整行（含 intent_json 等原始字符串），
+        不存在返回 None。
+        """
         row = self._conn.execute(
             "SELECT * FROM runs WHERE run_id = ?", (self.run_id,)
         ).fetchone()
         return dict(row) if row else None
 
     def update_run(self, **fields: Any) -> None:
+        """入：``**fields`` 要更新的 runs 表列（如 ``current_phase="PROFILE"``、
+        ``stop_reason="stop_goal_reached"``）。出：无（自动刷新 updated_at）。
+        """
         if not fields:
             return
         fields["updated_at"] = _now()
@@ -215,6 +229,9 @@ class StateStore:
     # ------------------------------------------------------------ phases
 
     def enter_phase(self, phase: str, round_no: int, *, attempt: int = 1) -> None:
+        """入：``phase`` 阶段名、``round_no`` 轮号、``attempt`` 第几次进入
+        （自环重试时递增）。出：无（追加 phases 行并同步 runs 的当前阶段）。
+        """
         self._conn.execute(
             "INSERT INTO phases(run_id, phase, round_no, entered_at, attempt)"
             " VALUES (?,?,?,?,?)",
@@ -223,6 +240,9 @@ class StateStore:
         self.update_run(current_phase=phase, round_no=round_no)
 
     def exit_phase(self, phase: str, exit_reason: str) -> None:
+        """入：``phase`` 阶段名、``exit_reason`` 退出原因（``ExitReason`` 常量）。
+        出：无（给该阶段最近一条未退出的记录补 exited_at 与原因）。
+        """
         self._conn.execute(
             "UPDATE phases SET exited_at = ?, exit_reason = ?, status = 'done'"
             " WHERE id = (SELECT MAX(id) FROM phases WHERE run_id = ? AND phase = ?"
@@ -231,6 +251,7 @@ class StateStore:
         )
 
     def phase_history(self) -> list[dict]:
+        """入：无。出：该 run 的全部阶段记录，按进入顺序排列（供报告与复盘）。"""
         rows = self._conn.execute(
             "SELECT * FROM phases WHERE run_id = ? ORDER BY id", (self.run_id,)
         ).fetchall()
@@ -239,6 +260,12 @@ class StateStore:
     # ------------------------------------------------------------ tasks
 
     def insert_task(self, task: dict) -> None:
+        """入：``task`` 任务字典，必填 ``task_id`` / ``kind``；可选 ``phase``、
+        ``round_no``、``params``（执行参数，序列化入库）、``state``（默认 queued）、
+        ``idempotency_key``（幂等键，复用已成功结果用）、``origin``
+        （coordinator=直派 / llm=AI 提案）、``origin_intent_id``（提案溯源）。
+        出：无（同 task_id 重复调用会覆盖）。
+        """
         columns = (
             "task_id",
             "run_id",
@@ -274,6 +301,10 @@ class StateStore:
         )
 
     def update_task(self, task_id: str, **fields: Any) -> None:
+        """入：``task_id``、``**fields`` 要更新的 tasks 表列（如
+        ``state="succeeded"``、``exit_code=0``、``error_class="crash"``）。
+        出：无。
+        """
         if not fields:
             return
         assignments = ", ".join(f"{k} = ?" for k in fields)
@@ -283,6 +314,7 @@ class StateStore:
         )
 
     def get_task(self, task_id: str) -> dict | None:
+        """入：``task_id``。出：该任务整行，不存在返回 None。"""
         row = self._conn.execute(
             "SELECT * FROM tasks WHERE task_id = ? AND run_id = ?",
             (task_id, self.run_id),
@@ -299,6 +331,9 @@ class StateStore:
         return dict(row) if row else None
 
     def tasks_by_state(self, state: str) -> list[dict]:
+        """入：``state`` 任务状态（queued / running / succeeded / failed / cancelled）。
+        出：该状态的全部任务，按创建时间排列。
+        """
         rows = self._conn.execute(
             "SELECT * FROM tasks WHERE run_id = ? AND state = ? ORDER BY created_at",
             (self.run_id, state),
@@ -318,6 +353,11 @@ class StateStore:
         produced_by_task: str = "",
         round_no: int | None = None,
     ) -> None:
+        """入：``path`` run 目录内的相对路径、``sha256`` 内容摘要、``size_bytes``
+        字节数、``type_`` 产物类型（json/log/csv…）、``schema_id`` 契约标识、
+        ``produced_by_task`` 产出任务、``round_no`` 所属轮。
+        出：无（追加登记，同路径多次登记保留历史，查询取最新）。
+        """
         self._conn.execute(
             "INSERT INTO artifacts(run_id, path, type, sha256, size_bytes, schema_id,"
             " produced_by_task, round_no, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -335,6 +375,9 @@ class StateStore:
         )
 
     def get_artifact(self, path: str) -> dict | None:
+        """入：``path`` 相对路径。出：该产物**最近一次**登记记录（含 sha256），
+        未登记过返回 None。
+        """
         row = self._conn.execute(
             "SELECT * FROM artifacts WHERE run_id = ? AND path = ?"
             " ORDER BY artifact_id DESC LIMIT 1",
@@ -345,6 +388,10 @@ class StateStore:
     # ------------------------------------------------------------ effective state
 
     def record_effective_state(self, state: dict) -> None:
+        """入：``state`` 生效态字典（``EffectiveState.to_dict()`` 的产物，含
+        state_id / round_no / action / source / service / binary / measurement /
+        evidence 四组指纹）。出：无（同 state_id 覆盖）。
+        """
         self._conn.execute(
             "INSERT OR REPLACE INTO effective_states(state_id, run_id, round_no, action,"
             " source_json, service_json, binary_json, measurement_json, evidence_json,"
@@ -364,6 +411,9 @@ class StateStore:
         )
 
     def latest_effective_state(self) -> dict | None:
+        """入：无。出：最近一条生效态记录（四组指纹已从 JSON 反序列化为字典/列表），
+        无记录返回 None（表示尚未 keep 过，生效态即基线）。
+        """
         row = self._conn.execute(
             "SELECT * FROM effective_states WHERE run_id = ?"
             " ORDER BY round_no DESC, created_at DESC LIMIT 1",
@@ -380,6 +430,10 @@ class StateStore:
     # ------------------------------------------------------------ approvals
 
     def request_approval(self, approval_id: str, kind: str, payload: dict) -> None:
+        """入：``approval_id`` 审批标识、``kind`` 审批类型（CANN_CLONE /
+        GLOBAL_INSTALL）、``payload`` 决策所需信息（如仓库体积、影响范围）。
+        出：无（写入待决审批）。
+        """
         self._conn.execute(
             "INSERT OR REPLACE INTO approvals(approval_id, run_id, kind, payload_json,"
             " requested_at) VALUES (?,?,?,?,?)",
@@ -395,6 +449,9 @@ class StateStore:
     def decide_approval(
         self, approval_id: str, decision: str, by: str = "user"
     ) -> None:
+        """入：``approval_id``、``decision`` 决定（approved / denied / timeout）、
+        ``by`` 决定者（user / reconciler）。出：无。
+        """
         self._conn.execute(
             "UPDATE approvals SET decided_at = ?, decision = ?, decided_by = ?"
             " WHERE approval_id = ? AND run_id = ?",
@@ -402,6 +459,7 @@ class StateStore:
         )
 
     def pending_approvals(self) -> list[dict]:
+        """入：无。出：尚未决定的审批列表，按请求时间排列。"""
         rows = self._conn.execute(
             "SELECT * FROM approvals WHERE run_id = ? AND decided_at IS NULL"
             " ORDER BY requested_at",
@@ -419,7 +477,13 @@ class StateStore:
         phase: str = "",
         round_no: int | None = None,
     ) -> int:
-        """追加事件——同时写 SQLite（可索引）与 jsonl（可移交/可 follow）。"""
+        """追加事件——同时写 SQLite（可索引）与 jsonl（可移交/可 follow）。
+
+        入：``event_type`` 事件类型（phase_decision / task_done / reconcile /
+        policy_denied…）、``payload`` 事件内容（阶段迁移事件须含
+        ``predicate_inputs``，这是可重放的来源）、``phase`` 与 ``round_no``
+        发生位置。出：该事件的自增序号（供 ``--follow`` 做游标）。
+        """
         ts = _now()
         cursor = self._conn.execute(
             "INSERT INTO events(run_id, ts, type, phase, round_no, payload_json)"
@@ -451,6 +515,9 @@ class StateStore:
     def events(
         self, *, since_seq: int = 0, event_type: str | None = None, limit: int = 1000
     ) -> list[dict]:
+        """入：``since_seq`` 只取序号大于它的事件（follow 游标）、``event_type``
+        按类型过滤、``limit`` 条数上限。出：事件列表，``payload`` 已反序列化为字典。
+        """
         sql = "SELECT * FROM events WHERE run_id = ? AND seq > ?"
         args: list[Any] = [self.run_id, since_seq]
         if event_type:

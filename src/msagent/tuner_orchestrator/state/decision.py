@@ -61,7 +61,10 @@ NEEDS_REVIEW_POLICIES = ("rollback", "keep")
 
 
 def decaying_keep_threshold_pct(round_no: int) -> float:
-    """随轮次衰减的 keep 阈值：优化后期剩下的都是小收益，固定阈值会过早判"无进展"。"""
+    """随轮次衰减的 keep 阈值：优化后期剩下的都是小收益，固定阈值会过早判"无进展"。
+
+    入：``round_no`` 轮号（1-based）。出：阈值百分比——1→1.0%、2→0.55%、10→0.19%。
+    """
     n = max(1, int(round_no))
     return KEEP_THRESHOLD_FLOOR_PCT + KEEP_THRESHOLD_SPAN_PCT / n
 
@@ -76,14 +79,19 @@ class RoundData:
 
     @property
     def status(self) -> str:
+        """出：轮状态 ``active`` / ``aborted``（aborted 不参与收益判定）。"""
         return str(self.raw.get("status", ""))
 
     @property
     def action(self) -> Any:
+        """出：裁决回填值 keep / rollback / needs_review；``None`` 表示待判定。"""
         return self.raw.get("action")
 
     @property
     def e2e(self) -> dict:
+        """出：该轮的 E2E 复测结果字典（吞吐、增量/累计收益、精度、服务稳定性）；
+        字段缺失或类型错时返回空字典（schema 校验已在 collect 阶段拦截）。
+        """
         value = self.raw.get("e2e")
         return value if isinstance(value, dict) else {}
 
@@ -126,7 +134,11 @@ class Verdict:
     warnings: tuple[str, ...] = ()
 
     def as_dict(self) -> dict:
-        """与旧实现 stdout 完全一致的 JSON 结构（键顺序亦保持）。"""
+        """与旧实现 stdout 完全一致的 JSON 结构（键顺序亦保持）。
+
+        入：无。出：verdict 字典（derived_state / round_directive / action /
+        reason，有告警时附 warnings）——差分回归据此逐字段比对。
+        """
         payload: dict[str, Any] = {}
         if self.round_directive is not None or self.derived_state:
             payload["derived_state"] = self.derived_state
@@ -139,6 +151,7 @@ class Verdict:
 
     @property
     def is_blocked(self) -> bool:
+        """出：是否为 blocked（CLI 据此返回退出码 2，使自动化流程停下）。"""
         return self.action == "blocked"
 
 
@@ -157,6 +170,13 @@ def collect(root: Path, cli_params: dict | None = None) -> EvalInputs:
 
     这是**唯一的 IO 入口**：按轮号数字排序（修复缺陷①）、记录损坏轮与最大轮号
     （供 :func:`evaluate` 判定缺陷②），并对每轮做 schema 校验（缺陷③）。
+
+    入：``root`` 产物根目录 ``tuner-<模型>-<时间戳>/``；``cli_params`` CLI 显式
+    参数（``max_rounds`` / ``goal_throughput_pct`` / ``no_gain_pct`` /
+    ``no_gain_rounds`` / ``keep_threshold_mode`` / ``needs_review_policy``，
+    ``None`` 表示未提供，继续向下层解析）。
+    出：:class:`EvalInputs`——含 baseline、已排序的轮列表、损坏轮号、最大轮号、
+    schema 错误与告警。
     """
     cli_params = dict(cli_params or {})
     schema_errors: list[str] = []
@@ -328,7 +348,12 @@ def _blocked(reason: str, inputs: EvalInputs, **state: Any) -> Verdict:
 
 
 def evaluate(inputs: EvalInputs) -> Verdict:
-    """纯函数判定：无 IO、同输入必同输出。"""
+    """纯函数判定：无 IO、同输入必同输出。
+
+    入：``inputs`` :func:`collect` 的产物。出：:class:`Verdict`——action
+    （continue / rollback_then_* / stop_* / blocked）、reason、derived_state
+    （推导状态供审计）、round_directive（keep / rollback / needs_review）。
+    """
     # ======================== 阻塞前置检查（三道） ========================
 
     # 【缺陷②修复】最新轮损坏 → blocked。
@@ -540,5 +565,8 @@ def evaluate(inputs: EvalInputs) -> Verdict:
 
 
 def evaluate_from_root(root: Path, cli_params: dict | None = None) -> Verdict:
-    """便利函数 = :func:`collect` + :func:`evaluate`，供 CLI 壳子调用。"""
+    """便利函数 = :func:`collect` + :func:`evaluate`，供 CLI 壳子调用。
+
+    入：``root`` 产物根目录、``cli_params`` 同 :func:`collect`。出：:class:`Verdict`。
+    """
     return evaluate(collect(root, cli_params))

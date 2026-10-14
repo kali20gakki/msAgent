@@ -28,7 +28,11 @@ def _now() -> str:
 
 
 def fingerprint_dict(data: dict[str, Any]) -> str:
-    """对字典做稳定指纹（键排序后 sha256）——用于 bench_lock 等口径比对。"""
+    """对字典做稳定指纹（键排序后 sha256）——用于 bench_lock 等口径比对。
+
+    入：``data`` 任意可序列化字典。出：sha256 十六进制串；**键顺序不影响结果**
+    （否则同一口径会算出不同指纹）。
+    """
     canonical = json.dumps(data, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -63,6 +67,14 @@ class EffectiveState:
         bench_lock: dict[str, Any] | None = None,
         evidence: list[str] | None = None,
     ) -> EffectiveState:
+        """构造一条生效态记录（四组指纹的组装入口）。
+
+        入：``round_no`` 轮号、``action`` keep/rollback、``commit``/``diff_sha256``
+        /``repo`` 代码态、``service_pid``/``port``/``launch_sha256`` 服务态、
+        ``binaries`` 二进制列表（每项 ``{path, sha256, mtime_ns}``）、
+        ``bench_lock`` 测量口径字典（自动算指纹）、``evidence`` 证据路径列表。
+        出：:class:`EffectiveState` 实例（state_id 由轮号与 action 生成）。
+        """
         return cls(
             state_id=f"effective-r{round_no:03d}-{action}",
             round_no=round_no,
@@ -78,6 +90,7 @@ class EffectiveState:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        """入：无。出：可序列化字典（供 ``record_effective_state`` 与落盘）。"""
         return {
             "state_id": self.state_id,
             "round_no": self.round_no,
@@ -92,6 +105,9 @@ class EffectiveState:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EffectiveState:
+        """入：``data`` :meth:`to_dict` 的产物（``state_id`` 必填）。
+        出：:class:`EffectiveState` 实例。
+        """
         return cls(
             state_id=data["state_id"],
             round_no=int(data.get("round_no", 0)),
@@ -105,7 +121,10 @@ class EffectiveState:
         )
 
     def write(self, run_dir: Path) -> None:
-        """落盘为 ``state/effective_state.json``（当前生效态指针）。"""
+        """落盘为 ``state/effective_state.json``（当前生效态指针）。
+
+        入：``run_dir`` run 目录。出：无（原子写）。
+        """
         from msagent.tuner_orchestrator.state.artifacts import atomic_write_json
 
         atomic_write_json(
@@ -114,6 +133,9 @@ class EffectiveState:
 
     @staticmethod
     def read(run_dir: Path) -> EffectiveState | None:
+        """入：``run_dir`` run 目录。出：当前生效态；文件缺失或损坏返回 None
+        （视为尚未 keep 过，生效态即基线）。
+        """
         path = Path(run_dir) / "state" / "effective_state.json"
         try:
             return EffectiveState.from_dict(
@@ -139,10 +161,12 @@ class ReconcileVerdict:
 
     @property
     def is_consistent(self) -> bool:
+        """出：是否一致（可直接继续，无需校准）。"""
         return self.status == "consistent"
 
     @property
     def needs_block(self) -> bool:
+        """出：是否必须 BLOCKED（无法判定代码态，拒绝在度量前继续）。"""
         return self.status == "undecidable"
 
 
@@ -151,8 +175,12 @@ def compare(
 ) -> ReconcileVerdict:
     """把现实世界的观测值与生效态记录对账。
 
-    ``actual`` 由 Reconciler 采集：``{commit, diff_sha256, service_pid, port,
-    binary: [{path, sha256}], bench_lock_sha256, patch_half_applied}``。
+    入：``expected`` 最近一条生效态记录（None 表示尚未 keep 过）；``actual``
+    现实世界的观测值，由 Reconciler 采集，字段为
+    ``{commit, diff_sha256, service_pid, port, binary: [{path, sha256}],
+    bench_lock_sha256, patch_half_applied}``——其中 ``patch_half_applied``
+    为真表示 patch 处于半应用状态（最危险的情形）。
+    出：:class:`ReconcileVerdict`（status + 不符项列表 + 说明）。
 
     判定逻辑：
     * 无记录（首轮尚未 keep）→ 一致（基线态本身就是起点）

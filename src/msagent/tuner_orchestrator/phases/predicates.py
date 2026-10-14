@@ -73,8 +73,12 @@ def freeze_predicate_inputs(
 ) -> dict[str, Any]:
     """把当前状态冻结成纯数据——判定的唯一入参。
 
-    ``extra`` 供 handler 注入运行期事实（重试次数、审批状态、预算余量等），
-    这些无法从产物推导。
+    入：``run_dir`` run 目录、``phase`` 当前阶段、``round_no`` 当前轮号；
+    ``extra`` 供 handler 注入**无法从产物推导的运行期事实**，例如
+    ``service_healthy``（服务是否就绪）、``baseline_retry_count``（换卡重试次数）、
+    ``approval_satisfied``（审批状态）、``bench_lock_match``（口径比对结果）、
+    ``verdict_action``（判定脚本输出）、``critic_verdict``（审查结论）。
+    出：扁平的事实字典——**无文件句柄、可 JSON 序列化**，故能随事件落盘并离线复算。
     """
     baseline_dir = run_dir / "baseline"
     round_dir = run_dir / f"round-{round_no}"
@@ -545,7 +549,10 @@ _HANDLERS = {
 def decide_next_phase(inputs: dict[str, Any]) -> Decision | None:
     """纯函数：根据冻结输入判定下一阶段。
 
-    返回 ``None`` 表示本阶段尚未完成（继续当前阶段的任务）。
+    入：``inputs`` :func:`freeze_predicate_inputs` 的产物（须含 ``phase``）。
+    出：:class:`Decision`（目标阶段 + 退出原因 + 门禁结果 + 判定输入）；
+    ``None`` 表示本阶段尚未完成，继续当前阶段的任务。
+    无 IO、同输入必同输出——这是 ``tuner replay`` 能复算历史判定的前提。
     """
     phase = inputs.get("phase")
     handler = _HANDLERS.get(str(phase))

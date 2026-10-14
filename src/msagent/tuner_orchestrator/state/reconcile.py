@@ -86,6 +86,7 @@ class ReconcileReport:
 
     @property
     def acted(self) -> bool:
+        """出：本次校准是否有实际修复动作（无动作则不写事件，避免噪声）。"""
         return bool(
             self.failed_tasks
             or self.expired_approvals
@@ -94,6 +95,7 @@ class ReconcileReport:
         )
 
     def as_payload(self) -> dict[str, Any]:
+        """出：事件 payload 字典（供 ``append_event("reconcile", ...)``）。"""
         return {
             "failed_tasks": self.failed_tasks,
             "expired_approvals": self.expired_approvals,
@@ -113,12 +115,20 @@ class Reconciler:
         *,
         enable_health_sampling: bool = False,
     ) -> None:
+        """入：``run_dir`` run 目录（孤儿服务与健康采样基于它）、``store`` 控制态、
+        ``enable_health_sampling`` 是否启用环境采样（P3 内容，默认关）。出：无。
+        """
         self.run_dir = Path(run_dir)
         self.store = store
         # 健康采样属 P3 内容，P1 先留开关（默认关闭）
         self.enable_health_sampling = enable_health_sampling
 
     def run(self) -> ReconcileReport:
+        """执行全部校准规则。
+
+        入：无（状态从 store 与 run 目录读取）。出：:class:`ReconcileReport`
+        （修复了什么 + 规则自身的失败）；有动作时同时写一条 reconcile 事件。
+        """
         report = ReconcileReport()
         for rule in (
             self._fail_dead_tasks,

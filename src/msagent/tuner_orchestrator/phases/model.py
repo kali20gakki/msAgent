@@ -103,6 +103,9 @@ TRANSITIONS: dict[str, frozenset[str]] = {
 
 
 def is_legal_transition(source: str, target: str) -> bool:
+    """入：``source`` 当前阶段、``target`` 目标阶段。出：该迁移是否在 ``TRANSITIONS``
+    表内（表是唯一权威，表外一律非法）。
+    """
     return target in TRANSITIONS.get(source, frozenset())
 
 
@@ -176,7 +179,11 @@ NORMAL_STOP_REASONS: frozenset[str] = frozenset(
 
 
 def is_stop_reason(reason: str) -> bool:
-    """该 exit reason 是否应镜像为 run 级 stop_reason。"""
+    """该 exit reason 是否应镜像为 run 级 stop_reason。
+
+    入：``reason`` 阶段退出原因。出：是否属停止类——只有停止类才写入
+    ``run.stop_reason``，避免"算子阶段提前退出"被误读为"整个任务失败"。
+    """
     return reason in STOP_REASONS
 
 
@@ -215,6 +222,9 @@ class Decision:
     detail: str = ""
 
     def as_event_payload(self, source: str) -> dict[str, Any]:
+        """入：``source`` 迁移前的阶段。出：``phase_decision`` 事件的 payload
+        （含 ``predicate_inputs``——这是 ``tuner replay`` 离线复算的来源）。
+        """
         payload: dict[str, Any] = {
             "from": source,
             "to": self.target,
@@ -244,6 +254,7 @@ class PhaseState:
     stop_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        """入：无。出：可序列化字典（落盘为 ``state/phase.json``）。"""
         return {
             "phase": self.phase,
             "round_no": self.round_no,
@@ -257,6 +268,9 @@ class PhaseState:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PhaseState:
+        """入：``data`` :meth:`to_dict` 的产物（字段缺失时取默认）。
+        出：:class:`PhaseState` 实例——恢复时据此重建阶段游标。
+        """
         return cls(
             phase=data.get("phase", INIT),
             round_no=int(data.get("round_no", 1)),
