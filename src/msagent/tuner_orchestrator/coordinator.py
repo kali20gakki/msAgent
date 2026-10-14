@@ -186,11 +186,18 @@ class Coordinator:
         if report.acted:
             outcome.detail = f"校准处置 {report.summary()}"
 
-        # 2. 交接点：这些阶段由原 AI 会话承担，推进到入口即暂停
+        # 2. 交接阶段：协调器不为其规划任务，但照常判定出口。
+        # AI 会话把产物落回同一目录后，出口谓词即可放行——无需额外的"我做完了"信号。
         if phase in handlers.HANDOFF_PHASES:
-            outcome.stop_reason = "handoff"
-            outcome.detail = f"{phase} 阶段由 AI 会话接管，产物落回同一目录后 resume"
-            return outcome
+            inputs = self._freeze(phase, round_no)
+            decision = decide_next_phase(inputs)
+            if decision is None:
+                outcome.stop_reason = "handoff"
+                outcome.detail = (
+                    f"{phase} 阶段由 AI 会话接管；产物落回 {self.run_dir} 后执行 resume"
+                )
+                return outcome
+            return self._apply_decision(outcome, decision, phase)
 
         # 3. 规划并执行
         inputs = self._freeze(phase, round_no)
@@ -230,7 +237,19 @@ class Coordinator:
         decision = decide_next_phase(inputs)
         if decision is None:
             return self._handle_idle(outcome)
+        return self._apply_decision(outcome, decision, phase)
 
+    # ------------------------------------------------------------ 内部
+
+    def _apply_decision(
+        self, outcome: TickOutcome, decision: Any, phase: str
+    ) -> TickOutcome:
+        """执行一次迁移并把结果写入 tick 结果。
+
+        入：``outcome`` 本 tick 结果、``decision`` 出口判定、``phase`` 迁移前的阶段。
+        出：补充了迁移与停止原因的同一对象。迁移前先过栅栏；非法迁移按阻塞处理而非
+        抛出，使循环不因单步错误中断。
+        """
         self._idle_ticks = 0
         if not self.machine.barrier(decision.target):
             outcome.detail = "迁移栅栏推迟：仍有任务在执行"
@@ -253,9 +272,8 @@ class Coordinator:
         elif decision.target == pm.BLOCKED:
             outcome.stop_reason = "blocked"
             outcome.detail = decision.detail or decision.reason
+            self._record_stop("blocked", outcome.detail)
         return outcome
-
-    # ------------------------------------------------------------ 内部
 
     def _repeated_failures(self, phase: str, round_no: int, kind: str) -> int:
         """入：``phase`` 阶段、``round_no`` 轮号、``kind`` 动作类型。

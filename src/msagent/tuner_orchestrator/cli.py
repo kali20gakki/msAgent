@@ -1,0 +1,512 @@
+"""``tuner`` 命令的实现：run / status / resume / replay。
+
+四个命令对应优化循环的四种操作：
+
+- ``run`` 新建一次 run 并驱动循环，直至结束、阻塞或到达交接点。
+- ``status`` 读取控制态，显示当前阶段、各阶段历史、任务统计与待决审批。
+- ``resume`` 从控制态恢复后继续驱动。中断恢复、以及 AI 会话完成交接阶段后的续跑
+  都用它——恢复前先经校准清理残留。
+- ``replay`` 用事件流中记录的判定输入重算每次迁移，与当时的结论比对。结论不一致
+  说明判定逻辑已变更，据此可定位哪一次迁移受影响。
+
+命令本身不含判定或编排逻辑，只负责参数解析、构造协调器与结果呈现。循环为同步
+实现（sqlite、子进程、HTTP 调用皆同步），在异步的命令行入口中经线程执行，避免
+长时间占住事件循环。
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+from msagent.cli.theme import console
+from msagent.tuner_orchestrator.coordinator import Coordinator, RunOutcome
+from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.phases.predicates import decide_next_phase
+from msagent.tuner_orchestrator.state.store import StateStore
+
+__all__ = ["add_tuner_parser", "handle_tuner_command"]
+
+# run 目录的默认命名：tuner-<模型名>-<时间戳>
+RUN_DIR_PREFIX = "tuner"
+
+# 停止原因的中文说明，供命令行输出
+STOP_REASON_TEXT = {
+    "closed": "已结束",
+    "blocked": "已阻塞，需人工处置",
+    "handoff": "到达交接点，待 AI 会话接管",
+    "stalled": "停滞：无任务可派且出口条件未满足",
+    "budget_exhausted": "已达时间预算",
+    "tick_limit": "已达 tick 上限",
+}
+
+
+def add_tuner_parser(subparsers: Any) -> None:
+    """注册 ``tuner`` 子命令。
+
+    入：``subparsers`` 顶层解析器的子命令集合。出：无。
+    """
+    parser = subparsers.add_parser(
+        "tuner", help="Model-level tuning orchestration (run/status/resume/replay)"
+    )
+    actions = parser.add_subparsers(
+        dest="tuner_action", metavar="{run,status,resume,replay}"
+    )
+
+    run_parser = actions.add_parser("run", help="Start a new tuning run")
+    run_parser.add_argument(
+        "--model", required=True, help="模型名（用于 run 目录命名与记录）"
+    )
+    run_parser.add_argument(
+        "--config", default="e2e_config.yaml", help="e2e 配置文件路径"
+    )
+    run_parser.add_argument(
+        "--run-dir", default=None, help="run 目录（默认按模型名与时间戳生成）"
+    )
+    run_parser.add_argument(
+        "--mode",
+        default="full_loop",
+        choices=("full_loop", "analysis_only", "operator_only"),
+        help="意图模式：完整循环 / 仅分析 / 仅算子优化",
+    )
+    run_parser.add_argument("--goal", type=float, default=5.0, help="目标收益百分比")
+    run_parser.add_argument(
+        "--budget-minutes", type=float, default=480.0, help="时间预算（分钟）"
+    )
+    run_parser.add_argument("--max-rounds", type=int, default=20, help="轮次上限")
+    run_parser.add_argument(
+        "--dataset", default=None, help="golden 问答数据集路径（精度底座）"
+    )
+    run_parser.add_argument("--npu-devices", default=None, help="覆盖可见卡号")
+    run_parser.add_argument("--port", type=int, default=None, help="覆盖服务端口")
+    run_parser.add_argument(
+        "--max-ticks", type=int, default=1000, help="tick 数上限（防御性）"
+    )
+    run_parser.add_argument(
+        "--dry-run", action="store_true", help="只规划不执行，打印将派发的首步"
+    )
+
+    status_parser = actions.add_parser("status", help="Show run status")
+    status_parser.add_argument("run_dir", help="run 目录")
+    status_parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="以 JSON 输出"
+    )
+
+    resume_parser = actions.add_parser(
+        "resume", help="Resume an interrupted or handed-off run"
+    )
+    resume_parser.add_argument("run_dir", help="run 目录")
+    resume_parser.add_argument(
+        "--max-ticks", type=int, default=1000, help="tick 数上限"
+    )
+    resume_parser.add_argument(
+        "--unblock",
+        action="store_true",
+        help="解除阻塞态后继续（仅在已排除阻塞原因后使用）",
+    )
+
+    replay_parser = actions.add_parser(
+        "replay", help="Recompute past transitions from events"
+    )
+    replay_parser.add_argument("run_dir", help="run 目录")
+    replay_parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="以 JSON 输出"
+    )
+
+
+async def handle_tuner_command(args: argparse.Namespace) -> int:
+    """分派 ``tuner`` 的子动作。
+
+    入：``args`` 已解析参数。出：进程退出码（0 成功，1 失败或阻塞，2 用法错误）。
+    """
+    action = getattr(args, "tuner_action", None)
+    if action == "run":
+        return await asyncio.to_thread(_run, args)
+    if action == "status":
+        return _status(args)
+    if action == "resume":
+        return await asyncio.to_thread(_resume, args)
+    if action == "replay":
+        return _replay(args)
+    console.print_error("请指定子命令：run / status / resume / replay")
+    return 2
+
+
+# ---------------------------------------------------------------- run
+
+
+def _run(args: argparse.Namespace) -> int:
+    """新建一次 run 并驱动循环。
+
+    入：``args`` run 子命令参数。出：退出码。
+    循环为同步实现，本函数在线程中执行，故可直接阻塞。
+    """
+    run_dir = Path(args.run_dir) if args.run_dir else _default_run_dir(args.model)
+    if run_dir.exists() and any(run_dir.iterdir()):
+        console.print_error(
+            f"run 目录已非空：{run_dir}\n"
+            "若要继续此前的 run 请用 `msagent tuner resume`，新建请换目录"
+        )
+        return 1
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    params = _build_params(args)
+    coordinator = Coordinator(run_dir, run_dir.name, params=params)
+    try:
+        if args.dry_run:
+            return _dry_run(coordinator)
+        console.print(f"run 目录：{run_dir}")
+        console.print(
+            f"意图：{args.mode}，目标 +{args.goal}%，预算 {args.budget_minutes} 分钟"
+        )
+        deadline = time.monotonic() + args.budget_minutes * 60
+        outcome = coordinator.run(max_ticks=args.max_ticks, deadline=deadline)
+        _report_outcome(outcome, run_dir)
+        return 0 if outcome.stop_reason in ("closed", "handoff") else 1
+    finally:
+        coordinator.close()
+
+
+def _build_params(args: argparse.Namespace) -> dict[str, Any]:
+    """入：``args`` run 子命令参数。出：协调器的 run 级参数字典。"""
+    return {
+        "model": args.model,
+        "intent": {
+            "mode": args.mode,
+            "goal": {"target_gain_pct": args.goal},
+            "budget_minutes": args.budget_minutes,
+            "user_goal": f"吞吐提升 {args.goal}%",
+        },
+        "intent_mode": args.mode,
+        "budget_minutes": args.budget_minutes,
+        "config": args.config,
+        "custom_dataset_path": args.dataset,
+        "npu_devices": args.npu_devices,
+        "port": args.port,
+        "max_rounds": args.max_rounds,
+        "target_gain_pct": args.goal,
+    }
+
+
+def _default_run_dir(model: str) -> Path:
+    """入：``model`` 模型名。出：``tuner-<模型>-<时间戳>`` 形式的 run 目录路径。"""
+    safe = "".join(c if c.isalnum() or c in "-_." else "-" for c in model)
+    return Path.cwd() / f"{RUN_DIR_PREFIX}-{safe}-{time.strftime('%Y%m%d%H%M%S')}"
+
+
+def _dry_run(coordinator: Coordinator) -> int:
+    """入：``coordinator`` 协调器。出：退出码。
+
+    只规划不执行：打印当前阶段将派发的首步任务及其参数，用于确认编排顺序与参数
+    是否符合预期，不触碰服务与卡。
+    """
+    from msagent.tuner_orchestrator.phases import handlers
+
+    phase = coordinator.machine.phase
+    inputs = coordinator._freeze(phase, coordinator.machine.round_no)  # noqa: SLF001
+    context = handlers.PlanContext(
+        coordinator.store,
+        phase=phase,
+        round_no=coordinator.machine.round_no,
+        inputs=inputs,
+        resolved=coordinator._load_resolved(),  # noqa: SLF001
+        params=coordinator.params,
+    )
+    tasks = handlers.plan_tasks(context)
+    console.print(f"当前阶段：{phase}（第 {coordinator.machine.round_no} 轮）")
+    if not tasks:
+        decision = decide_next_phase(inputs)
+        if decision is None:
+            console.print_warning("无任务可派，且出口条件未满足——门禁输入可能缺失")
+        else:
+            console.print(
+                f"无任务可派，出口判定：→ {decision.target}（{decision.reason}）"
+            )
+        return 0
+    for task in tasks:
+        console.print(f"将派发：{task.kind}  资源={task.requires_resources or '无'}")
+        console.print(
+            f"  参数：{json.dumps(task.params, ensure_ascii=False, default=str)}"
+        )
+    return 0
+
+
+def _report_outcome(outcome: RunOutcome, run_dir: Path) -> None:
+    """入：``outcome`` 循环结果、``run_dir`` run 目录。出：无（打印结论与后续动作）。"""
+    text = STOP_REASON_TEXT.get(outcome.stop_reason, outcome.stop_reason)
+    line = (
+        f"{outcome.phase}（第 {outcome.round_no} 轮，{outcome.ticks} 个 tick）：{text}"
+    )
+    if outcome.stop_reason == "closed":
+        console.print_success(line)
+    elif outcome.stop_reason == "handoff":
+        console.print_warning(line)
+    else:
+        console.print_error(line)
+    if outcome.detail:
+        console.print(f"  {outcome.detail}")
+
+    if outcome.stop_reason == "handoff":
+        console.print(
+            f"\n交接 {outcome.handoff_phase} 给 AI 会话；产物落回 {run_dir} 后执行：\n"
+            f"  msagent tuner resume {run_dir}"
+        )
+    elif outcome.stop_reason == "blocked":
+        console.print(
+            f"\n排除阻塞原因后可继续：\n  msagent tuner resume {run_dir} --unblock"
+        )
+
+
+# ---------------------------------------------------------------- status
+
+
+def _status(args: argparse.Namespace) -> int:
+    """显示 run 当前状态。
+
+    入：``args`` status 子命令参数。出：退出码（run 不存在返回 1）。
+    """
+    run_dir = Path(args.run_dir)
+    store = _open_store(run_dir)
+    if store is None:
+        return 1
+    try:
+        run = store.get_run()
+        if run is None:
+            console.print_error(f"{run_dir} 下没有 run 记录")
+            return 1
+        payload = {
+            "run_id": run["run_id"],
+            "model": run.get("model"),
+            "phase": run.get("current_phase"),
+            "round_no": run.get("round_no"),
+            "stop_reason": run.get("stop_reason"),
+            "tasks": {
+                state: len(store.tasks_by_state(state))
+                for state in ("queued", "running", "succeeded", "failed", "cancelled")
+            },
+            "pending_approvals": [a["approval_id"] for a in store.pending_approvals()],
+            "phase_history": [
+                {"phase": h["phase"], "exit_reason": h.get("exit_reason")}
+                for h in store.phase_history()
+            ],
+        }
+        if args.as_json:
+            console.print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        _print_status(payload, store)
+        return 0
+    finally:
+        store.close()
+
+
+def _print_status(payload: dict[str, Any], store: StateStore) -> None:
+    """入：``payload`` 状态摘要、``store`` 控制态。出：无（按人读格式打印）。"""
+    console.print(f"run：{payload['run_id']}（模型 {payload['model'] or '未记录'}）")
+    console.print(f"阶段：{payload['phase']}  第 {payload['round_no']} 轮")
+    if payload["stop_reason"]:
+        console.print(
+            f"停止原因：{payload['stop_reason']}"
+            f"（{STOP_REASON_TEXT.get(payload['stop_reason'], '')}）"
+        )
+    tasks = payload["tasks"]
+    console.print(
+        "任务："
+        + "、".join(f"{state} {count}" for state, count in tasks.items() if count)
+        or "任务：无"
+    )
+    if payload["pending_approvals"]:
+        console.print_warning(f"待决审批：{'、'.join(payload['pending_approvals'])}")
+
+    failed = store.tasks_by_state("failed")
+    if failed:
+        console.print("\n最近失败：")
+        for row in failed[-5:]:
+            console.print(
+                f"  {row['task_id']}  {row['kind']}  {row.get('error') or ''}"
+            )
+
+
+# ---------------------------------------------------------------- resume
+
+
+def _resume(args: argparse.Namespace) -> int:
+    """从控制态恢复后继续驱动循环。
+
+    入：``args`` resume 子命令参数。出：退出码。
+
+    恢复前由协调器的校准环节清理残留（死任务、过期租约、孤儿服务）。``--unblock``
+    用于已排除阻塞原因后解除阻塞态，回到被阻塞的阶段继续，而非从头开始。
+    """
+    run_dir = Path(args.run_dir)
+    store = _open_store(run_dir)
+    if store is None:
+        return 1
+    run = store.get_run()
+    if run is None:
+        console.print_error(f"{run_dir} 下没有 run 记录，无法恢复")
+        store.close()
+        return 1
+    params = _params_from_run(run)
+    store.close()
+
+    coordinator = Coordinator(run_dir, run["run_id"], params=params)
+    try:
+        if coordinator.machine.is_blocked:
+            if not args.unblock:
+                console.print_error(
+                    f"run 处于阻塞态（{coordinator.machine.state.blocked_reason}）。"
+                    "排除原因后加 --unblock 继续"
+                )
+                return 1
+            coordinator.machine.unblock(detail="命令行解除")
+            coordinator.store.update_run(stop_reason=None)
+            console.print_warning(f"已解除阻塞，回到 {coordinator.machine.phase}")
+        console.print(
+            f"从 {coordinator.machine.phase}（第 {coordinator.machine.round_no} 轮）继续"
+        )
+        outcome = coordinator.run(max_ticks=args.max_ticks)
+        _report_outcome(outcome, run_dir)
+        return 0 if outcome.stop_reason in ("closed", "handoff") else 1
+    finally:
+        coordinator.close()
+
+
+def _params_from_run(run: dict[str, Any]) -> dict[str, Any]:
+    """入：``run`` runs 表记录。出：恢复用的 run 级参数。
+
+    意图从库中取回，使恢复后的判定与首次运行用同一组口径；未记录的项留空，由
+    阶段处理器按默认值处理。
+    """
+    intent: dict[str, Any] = {}
+    raw = run.get("intent_json")
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                intent = parsed
+        except json.JSONDecodeError:
+            intent = {}
+    goal = intent.get("goal") or {}
+    return {
+        "model": run.get("model"),
+        "intent": intent,
+        "intent_mode": intent.get("mode", "full_loop"),
+        "budget_minutes": run.get("budget_minutes"),
+        "target_gain_pct": goal.get("target_gain_pct"),
+        "config": intent.get("config", "e2e_config.yaml"),
+        "custom_dataset_path": intent.get("custom_dataset_path"),
+    }
+
+
+# ---------------------------------------------------------------- replay
+
+
+def _replay(args: argparse.Namespace) -> int:
+    """用历史判定输入重算每次迁移并比对结论。
+
+    入：``args`` replay 子命令参数。出：退出码（存在不一致返回 1）。
+
+    事件中记录了每次迁移当时的判定输入，重新喂给纯函数即可复算。结论不一致说明
+    判定逻辑在此期间已变更——这是判定可重放的用途：定位变更影响了哪些历史决策，
+    而非验证当时的执行。
+    """
+    run_dir = Path(args.run_dir)
+    store = _open_store(run_dir)
+    if store is None:
+        return 1
+    try:
+        rows = store.events(event_type="phase_decision")
+        if not rows:
+            console.print_warning("事件流中没有迁移记录")
+            return 0
+
+        results = []
+        mismatches = 0
+        for row in rows:
+            payload = row["payload"]
+            inputs = payload.get("predicate_inputs") or {}
+            recorded_target = payload.get("to")
+            recorded_reason = payload.get("reason")
+            if not inputs:
+                results.append(
+                    {
+                        "seq": row["seq"],
+                        "from": payload.get("from"),
+                        "to": recorded_target,
+                        "status": "无判定输入，无法重算",
+                    }
+                )
+                continue
+            replayed = decide_next_phase(inputs)
+            same = replayed is not None and (
+                replayed.target == recorded_target
+                and replayed.reason == recorded_reason
+            )
+            if not same:
+                mismatches += 1
+            results.append(
+                {
+                    "seq": row["seq"],
+                    "from": payload.get("from"),
+                    "to": recorded_target,
+                    "reason": recorded_reason,
+                    "replayed_to": replayed.target if replayed else None,
+                    "replayed_reason": replayed.reason if replayed else None,
+                    "status": "一致" if same else "不一致",
+                }
+            )
+
+        if args.as_json:
+            console.print(json.dumps(results, ensure_ascii=False, indent=2))
+        else:
+            for item in results:
+                line = (
+                    f"#{item['seq']}  {item.get('from')} → {item.get('to')}"
+                    f"  {item['status']}"
+                )
+                if item["status"] == "不一致":
+                    console.print_error(
+                        line + f"（重算得 {item.get('replayed_to')}"
+                        f" / {item.get('replayed_reason')}）"
+                    )
+                else:
+                    console.print(line)
+            total = len(results)
+            if mismatches:
+                console.print_error(f"\n{total} 次迁移中 {mismatches} 次重算不一致")
+            else:
+                console.print_success(f"\n{total} 次迁移重算全部一致")
+        return 1 if mismatches else 0
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------- 内部
+
+
+def _open_store(run_dir: Path) -> StateStore | None:
+    """入：``run_dir`` run 目录。出：:class:`StateStore`；目录或控制态缺失时为 None。
+
+    不创建新库：三个只读命令都要求 run 已存在，静默新建会掩盖路径写错的情形。
+    """
+    if not run_dir.is_dir():
+        console.print_error(f"run 目录不存在：{run_dir}")
+        return None
+    db_path = run_dir / "state" / "coordinator.db"
+    if not db_path.is_file():
+        console.print_error(f"{run_dir} 下没有控制态数据库，可能不是 run 目录")
+        return None
+    try:
+        return StateStore(run_dir, run_dir.name)
+    except RuntimeError as exc:
+        console.print_error(str(exc))
+        return None
+
+
+def phase_letters() -> dict[str, str]:
+    """出：阶段到旧流程字母的对应表，供输出时与现网阶段编号对照。"""
+    return dict(pm.PHASE_LETTERS)

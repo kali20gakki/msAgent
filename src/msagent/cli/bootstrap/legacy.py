@@ -16,6 +16,7 @@ from msagent.cli.theme import console
 from msagent.configs import ApprovalMode, NonInteractiveApproval
 from msagent.configs.llm import LLMProvider
 from msagent.core.constants import APP_NAME
+from msagent.tuner_orchestrator.cli import add_tuner_parser, handle_tuner_command
 
 LEGACY_PROVIDER_MAP = {
     "openai": LLMProvider.OPENAI,
@@ -31,7 +32,7 @@ DEFAULT_API_ENV_MAP = {
 }
 
 DEFAULT_SESSION_COMMAND = "__session__"
-PUBLIC_COMMANDS = {"config"}
+PUBLIC_COMMANDS = {"config", "tuner"}
 ROOT_ONLY_FLAGS = {"--help", "-h", "--version", "-V"}
 
 AGENT_HELP = (
@@ -208,7 +209,7 @@ def create_legacy_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show version information and exit",
     )
-    subparsers = parser.add_subparsers(dest="cli_command", metavar="{config}")
+    subparsers = parser.add_subparsers(dest="cli_command", metavar="{config,tuner}")
 
     config_parser = subparsers.add_parser("config", help="Configure msAgent")
     config_parser.add_argument(
@@ -244,6 +245,8 @@ def create_legacy_parser() -> argparse.ArgumentParser:
         default=os.getcwd(),
         help="Project working directory",
     )
+
+    add_tuner_parser(subparsers)
 
     return parser
 
@@ -337,6 +340,8 @@ async def dispatch_legacy_command(args: argparse.Namespace) -> int:
         return await _handle_chat(args)
     if command == "config":
         return await _handle_config(args)
+    if command == "tuner":
+        return await handle_tuner_command(args)
 
     console.print_error(f"Unknown command: {command}")
     console.print("")
