@@ -44,7 +44,6 @@ temperature / seed / ignore_eos=True / summarizer=stable_stage。
 from __future__ import annotations
 
 import argparse
-import json
 import shlex
 import subprocess
 import sys
@@ -61,7 +60,7 @@ from mmengine.config import read_base
 
 from ais_bench.benchmark.partitioners import NaivePartitioner
 from ais_bench.benchmark.runners.local import LocalRunner
-from ais_bench.benchmark.tasks import OpenICLApiInferTask
+from ais_bench.benchmark.tasks import OpenICLInferTask
 
 with read_base():
     from ais_bench.benchmark.configs.summarizers.perf.stable_stage import summarizer
@@ -100,32 +99,105 @@ work_dir = {work_dir!r}
 
 infer = dict(
     partitioner=dict(type=NaivePartitioner),
-    runner=dict(type=LocalRunner, task=dict(type=OpenICLApiInferTask)),
+    runner=dict(type=LocalRunner, task=dict(type=OpenICLInferTask)),
+)
+'''
+
+# golden 模式渲染的配置文件模板（自定义 qa 数据集 + temperature 0 / 固定 seed 确定性生成）。
+# models 与 datasets 都在配置里：这版 AISBench 的位置参数 config 分支要求配置自带
+# datasets，而 --custom-dataset-path 仅在未给 config 时生效，两者不能组合；--models
+# 又只按配置名在其内置目录内匹配、不接受绝对路径文件。故与 perf 模式一致走位置参数。
+# 连接参数（host_ip/host_port/model/max_out_len/generation_kwargs）是任务配置字段，
+# 不是 ais_bench 的 CLI 参数。
+GOLDEN_CONFIG_TEMPLATE = '''# 由 gen_aisbench_cmd.py 自动渲染 — 勿手改；口径变更请改生成参数后重新渲染。
+# 锁定口径: golden temperature={temperature} seed={seed} max_out_len={max_out_len}
+#           batch_size=1（golden 并发固定 1：batch 组合数值微扰会破坏逐字复现）
+from ais_bench.benchmark.models.vllm_custom_api import VLLMCustomAPI
+from ais_bench.benchmark.partitioners import NaivePartitioner
+from ais_bench.benchmark.runners.local import LocalRunner
+from ais_bench.benchmark.tasks import OpenICLInferTask
+
+models = [
+    dict(
+        type=VLLMCustomAPI,
+        abbr="vllm-api-general",
+        attr="service",
+        path="",
+        model={model_name!r},
+        host_ip={host!r},
+        host_port={port},
+        max_out_len={max_out_len},
+        batch_size=1,
+        request_rate={request_rate},
+        retry=2,
+        # temperature 0 + 固定 seed：确定性采样，前后两轮逐请求可比
+        generation_kwargs=dict(temperature={temperature}, seed={seed}),
+    ),
+]
+
+# 结构即 make_custom_dataset_config 对 question/answer 型 jsonl 的产物（CustomDataset）。
+# 数据集字段名必须是 question/answer（见 assets/golden_prompts.example.jsonl）。
+datasets = [
+    dict(
+        abbr="golden",
+        type="ais_bench.benchmark.datasets.custom.CustomDataset",
+        path={custom_dataset_path!r},
+        reader_cfg=dict(input_columns=["question"], output_column="answer"),
+        infer_cfg=dict(
+            prompt_template=dict(
+                type="ais_bench.benchmark.openicl.icl_prompt_template.PromptTemplate",
+                template="Question: {{question}}\\nAnswer:",
+            ),
+            retriever=dict(
+                type="ais_bench.benchmark.openicl.icl_retriever.icl_zero_retriever.ZeroRetriever",
+            ),
+            inferencer=dict(
+                type="ais_bench.benchmark.openicl.icl_inferencer.icl_gen_inferencer.GenInferencer",
+            ),
+        ),
+        eval_cfg=dict(pred_role="BOT"),
+    ),
+]
+
+infer = dict(
+    partitioner=dict(type=NaivePartitioner),
+    runner=dict(type=LocalRunner, task=dict(type=OpenICLInferTask)),
 )
 '''
 
 
-def build_golden_command(args: argparse.Namespace) -> list[str]:
+def build_golden_command(args: argparse.Namespace, config_path: Path) -> list[str]:
     """golden 模式：自定义 qa 数据集 + temperature 0/固定 seed 确定性生成，
-    只做推理（--mode infer），逐请求输出落盘 predictions/。"""
-    cmd = [
-        "ais_bench",
-        "--models", args.model_task,
-        "--custom-dataset-path", args.custom_dataset_path,
-        "--mode", "infer",
-        "--host-ip", args.host,
-        "--host-port", str(args.port),
-        "--model-name", args.model_name,
-        "--max-out-len", str(args.max_out_len),
-        "--batch-size", str(args.batch_size),
-        "--request-rate", str(args.request_rate),
-        "--generation-kwargs", json.dumps(
-            {"temperature": args.temperature, "seed": args.seed}),
-        "--work-dir", args.work_dir,
-    ]
+    只做推理（-m infer），逐请求输出落盘 predictions/。
+
+    与 perf 模式一致走位置参数 config：models 与 datasets 都在渲染的配置文件里。
+    连接与采样口径是任务配置字段，不是 ais_bench 的 CLI 参数。
+    """
+    cmd = ["ais_bench", str(config_path), "-m", "infer", "--work-dir", args.work_dir]
     if args.num_prompts is not None:
         cmd += ["--num-prompts", str(args.num_prompts)]
     return cmd
+
+
+def render_golden_config(args: argparse.Namespace, config_path: Path) -> None:
+    """渲染 golden 配置文件（models + datasets）。
+
+    入：``args`` 命令行参数、``config_path`` 落盘路径。出：无。
+    数据集须为 question/answer 型 jsonl（格式见 assets/golden_prompts.example.jsonl）。
+    """
+    config_path.write_text(
+        GOLDEN_CONFIG_TEMPLATE.format(
+            model_name=args.model_name,
+            host=args.host,
+            port=args.port,
+            max_out_len=args.max_out_len,
+            request_rate=args.request_rate,
+            temperature=args.temperature,
+            seed=args.seed,
+            custom_dataset_path=str(Path(args.custom_dataset_path).resolve()),
+        ),
+        encoding="utf-8",
+    )
 
 
 def build_perf_command(args: argparse.Namespace, config_path: Path) -> list[str]:
@@ -236,8 +308,10 @@ def main() -> int:
     work_dir.mkdir(parents=True, exist_ok=True)
 
     if args.mode == "golden":
-        cmd = build_golden_command(args)
-        config_path = None
+        config_path = Path(args.config_out) if args.config_out else             work_dir / f"aisbench_{args.mode}_config.py"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        render_golden_config(args, config_path)
+        cmd = build_golden_command(args, config_path)
     else:
         config_path = Path(args.config_out) if args.config_out else \
             work_dir / f"aisbench_{args.mode}_config.py"
