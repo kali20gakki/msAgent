@@ -54,9 +54,17 @@ def scope_dir(run_dir: Path, params: dict[str, Any]) -> Path:
 def _aisbench_args(resolved: dict[str, Any], params: dict[str, Any]) -> list[str]:
     """入：``resolved`` 已解析配置、``params`` 任务参数（可覆盖同名项）。
     出：传给 ``gen_aisbench_cmd.py`` 的公共参数列表（服务地址、模型名与路径）。
+
+    已解析配置把基准口径放在 ``aisbench_args["perf"]`` 嵌套段内（请求数、并发、
+    输入输出长度、种子等），故须展开后再取——只看顶层会一项都拿不到，使脚本全部
+    落到自身默认值，跑出与配置不符的请求数与并发。
     """
     args_source = resolved.get("aisbench_args")
     base: dict[str, Any] = dict(args_source) if isinstance(args_source, dict) else {}
+    nested = base.pop("perf", None)
+    if isinstance(nested, dict):
+        # 嵌套段优先级低于顶层显式值，高于脚本默认值
+        base = {**nested, **base}
     base.update({k: v for k, v in params.items() if k in base or k in _PASSTHROUGH})
 
     args: list[str] = []

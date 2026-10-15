@@ -458,3 +458,117 @@ def test_golden_collects_both_extensions(tmp_path):
     result = benchmark.golden(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
     assert result.ok
     assert result.metrics["prediction_files"] == 2
+
+
+# --------------------------------------- 第 10 轮：perf 口径参数与结果解析
+
+
+def test_perf_args_come_from_nested_perf_section(tmp_path):
+    """基准口径在 aisbench_args["perf"] 嵌套段内，须展开后传给脚本。
+
+    真机实测：只看顶层时一项都取不到，脚本全部落到自身默认值，跑出的请求数与
+    并发都与配置不符（配 16 并发 4，实跑并发 16）。而这不报错——一个只跑 2 个
+    请求、75ms 的"性能基线"会被当真。
+    """
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    resolved = {
+        **RESOLVED,
+        "aisbench_args": {
+            "host": "127.0.0.1",
+            "port": 8004,
+            "model_name": "demo",
+            "model_path": "/models/demo",
+            "perf": {
+                "num_prompts": 48,
+                "batch_size": 4,
+                "input_len": 128,
+                "output_len": 32,
+                "seed": 0,
+                "temperature": 0,
+            },
+        },
+    }
+    args = benchmark._aisbench_args(resolved, {})
+    assert "--num-prompts" in args and args[args.index("--num-prompts") + 1] == "48"
+    assert "--batch-size" in args and args[args.index("--batch-size") + 1] == "4"
+    assert "--input-len" in args and args[args.index("--input-len") + 1] == "128"
+
+
+def test_task_params_override_nested_perf_section(tmp_path):
+    """任务参数优先于已解析配置的嵌套段——换卡重试等场景需临时覆盖口径。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    resolved = {
+        **RESOLVED,
+        "aisbench_args": {"port": 8004, "perf": {"num_prompts": 48, "batch_size": 4}},
+    }
+    args = benchmark._aisbench_args(resolved, {"num_prompts": 96})
+    assert args[args.index("--num-prompts") + 1] == "96"
+    assert args[args.index("--batch-size") + 1] == "4", "未覆盖的项仍取嵌套段值"
+
+
+def test_perf_json_parses_metric_to_stage_layout():
+    """perf 汇总的实测形态是"指标 -> {阶段: 值}"，与"阶段 -> {指标}"恰好转置。
+
+    按后者解析会把阶段名当指标名，得到只含一个 "stable" 键的空结果，于是报
+    "归一化结果缺少 output_throughput 字段"。键名归一与单位剥离本就支持，
+    错的只是结构假设。
+    """
+    import sys as _sys
+
+    _sys.path.insert(0, "skills/tuner/vllm-operator-e2e-test/scripts")
+    from parse_aisbench_result import extract_common_metric
+
+    real = {
+        "Benchmark Duration": {"stable": "75.2956 ms"},
+        "Total Requests": {"stable": 2},
+        "Output Token Throughput": {"stable": "849.9827 token/s"},
+        "Request Throughput": {"stable": "26.562 req/s"},
+    }
+    flat, stage = extract_common_metric(real)
+    assert stage == "stable"
+    assert flat["outputtokenthroughput"] == "849.9827 token/s"
+    assert flat["totalrequests"] == 2
+
+
+def test_perf_json_still_parses_stage_to_metric_layout():
+    """阶段 -> {指标} 形态仍支持，且优先取 stable 段。"""
+    import sys as _sys
+
+    _sys.path.insert(0, "skills/tuner/vllm-operator-e2e-test/scripts")
+    from parse_aisbench_result import extract_common_metric
+
+    legacy = {
+        "total": {"Output Token Throughput": "100 token/s"},
+        "stable": {"Output Token Throughput": "200 token/s"},
+    }
+    flat, stage = extract_common_metric(legacy)
+    assert stage == "stable"
+    assert flat["outputtokenthroughput"] == "200 token/s"
+
+
+def test_perf_json_normalizes_units_to_float():
+    """归一化输出为纯浮点，单位被剥离——中位数计算不能带单位字符串。"""
+    import json as _json
+    import sys as _sys
+    import tempfile
+
+    _sys.path.insert(0, "skills/tuner/vllm-operator-e2e-test/scripts")
+    from parse_aisbench_result import parse_perf_json
+
+    path = Path(tempfile.mkdtemp()) / "synthetic.json"
+    path.write_text(
+        _json.dumps(
+            {
+                "Output Token Throughput": {"stable": "849.9827 token/s"},
+                "Benchmark Duration": {"stable": "75.2956 ms"},
+                "Total Requests": {"stable": 2},
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = parse_perf_json(path)
+    assert out["output_throughput"] == 849.9827
+    assert out["benchmark_duration_ms"] == 75.2956
+    assert out["metric_stage"] == "stable"

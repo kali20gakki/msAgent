@@ -50,6 +50,10 @@ COMMON_METRIC_KEYS = {
     "benchmark_duration_ms": ("benchmarkduration",),
 }
 
+# 阶段名词表：用于区分"指标 -> {阶段: 值}"与"阶段 -> {指标...}"两种转置形态。
+# perf 口径取 stable 段（stable_stage 汇总器只统计并发达峰后的请求）。
+STAGE_KEYS = ("stable", "total", "warmup", "all", "ramp", "rampup")
+
 # CSV 首列指标名 -> 输出前缀（数值统一按 ms/token/s 原样保留单位换算前的数值）
 CSV_METRICS = {
     "ttft": "ttft",
@@ -99,10 +103,17 @@ def parse_duration_ms(value) -> float | None:
 
 
 def extract_common_metric(obj) -> tuple[dict, str | None]:
-    """兼容三种落盘形态：行列表 / 按 stage 分组 dict / 扁平 dict。
+    """兼容四种落盘形态：行列表 / 指标→阶段 dict / 阶段→指标 dict / 扁平 dict。
 
-    perf 口径是 stable_stage：按 stage 分组或行带 Stage 列时，优先取 stable 段；
-    无 stable 时才退化为"先到先得"。返回 (归一化键 -> 原始值, 实际采用的 stage)。"""
+    perf 口径是 stable_stage，故一律优先取 stable 段，无 stable 时才退化为
+    "先到先得"。返回 (归一化键 -> 原始值, 实际采用的 stage)。
+
+    **指标→阶段**是实测形态（stable_stage 汇总器）：
+    ``{"Output Token Throughput": {"stable": "849.9827 token/s"}, ...}``——外层是
+    指标名、内层是阶段。它与**阶段→指标**（``{"stable": {指标...}}``）恰好转置，
+    若按后者解析会把阶段名当指标名，得到一份只含 "stable" 一个键的空结果。
+    两者靠内层键是否全为阶段名区分。
+    """
     flat: dict[str, str] = {}
     stage_used: str | None = None
 
@@ -126,15 +137,32 @@ def extract_common_metric(obj) -> tuple[dict, str | None]:
         if stable_rows:
             stage_used = "stable"
     elif isinstance(obj, dict):
-        stage_dicts = {k: v for k, v in obj.items() if isinstance(v, dict)}
-        if stage_dicts:  # 按 stage 分组: {"total": {...}, "stable": {...}}
-            chosen_key = next((k for k in stage_dicts if norm_key(str(k)) == "stable"),
-                              None)
-            for k, v in ([(chosen_key, stage_dicts[chosen_key])] if chosen_key
-                         else list(stage_dicts.items())):
-                absorb(v, stage=str(k))
+        per_metric = {k: v for k, v in obj.items()
+                      if isinstance(v, dict) and v
+                      and all(norm_key(str(ik)) in STAGE_KEYS for ik in v)}
+        if per_metric:  # 指标 -> {阶段: 值}
+            for metric, by_stage in per_metric.items():
+                stage = next((s for s in by_stage if norm_key(str(s)) == "stable"), None)
+                if stage is None:
+                    stage = next(iter(by_stage))
+                value = by_stage[stage]
+                if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+                    flat.setdefault(clean_metric_name(metric), value)
+                if stage_used is None:
+                    stage_used = norm_key(str(stage))
+            # 同层的非嵌套标量一并收入
+            absorb({k: v for k, v in obj.items() if not isinstance(v, dict)})
         else:
-            absorb(obj)  # 扁平 dict
+            stage_dicts = {k: v for k, v in obj.items() if isinstance(v, dict)}
+            if stage_dicts:  # 阶段 -> {指标...}
+                chosen_key = next(
+                    (k for k in stage_dicts if norm_key(str(k)) == "stable"), None
+                )
+                for k, v in ([(chosen_key, stage_dicts[chosen_key])] if chosen_key
+                             else list(stage_dicts.items())):
+                    absorb(v, stage=str(k))
+            else:
+                absorb(obj)  # 扁平 dict
     return flat, stage_used
 
 
