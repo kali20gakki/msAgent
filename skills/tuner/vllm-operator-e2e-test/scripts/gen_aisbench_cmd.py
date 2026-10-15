@@ -109,31 +109,34 @@ infer = dict(
 # 又只按配置名在其内置目录内匹配、不接受绝对路径文件。故与 perf 模式一致走位置参数。
 # 连接参数（host_ip/host_port/model/max_out_len/generation_kwargs）是任务配置字段，
 # 不是 ais_bench 的 CLI 参数。
+#
+# **模型配置经 read_base 引内置配置再覆盖字段，不直连实现模块**：实现模块的路径随
+# 版本变动（有的版本在 models/vllm_custom_api.py，有的在 models/api_models/ 下），
+# 而内置配置自带正确的 type 引用与 abbr/attr，故引它才与各版本解耦。perf 模式一直
+# 这么做，从未因版本差异失败；golden 此前直连实现模块，为此连撞四道版本差异。
 GOLDEN_CONFIG_TEMPLATE = '''# 由 gen_aisbench_cmd.py 自动渲染 — 勿手改；口径变更请改生成参数后重新渲染。
 # 锁定口径: golden temperature={temperature} seed={seed} max_out_len={max_out_len}
 #           batch_size=1（golden 并发固定 1：batch 组合数值微扰会破坏逐字复现）
-from ais_bench.benchmark.models.vllm_custom_api import VLLMCustomAPI
+from mmengine.config import read_base
+
 from ais_bench.benchmark.partitioners import NaivePartitioner
 from ais_bench.benchmark.runners.local import LocalRunner
 from ais_bench.benchmark.tasks import OpenICLInferTask
 
-models = [
-    dict(
-        type=VLLMCustomAPI,
-        abbr="vllm-api-general",
-        attr="service",
-        path="",
-        model={model_name!r},
-        host_ip={host!r},
-        host_port={port},
-        max_out_len={max_out_len},
-        batch_size=1,
-        request_rate={request_rate},
-        retry=2,
-        # temperature 0 + 固定 seed：确定性采样，前后两轮逐请求可比
-        generation_kwargs=dict(temperature={temperature}, seed={seed}),
-    ),
-]
+with read_base():
+    from ais_bench.benchmark.configs.models.vllm_api.{model_task} import models as golden_models
+
+# 覆盖连接参数与采样口径；abbr / attr / type 沿用内置配置（校验器的必填项由它提供）
+models = golden_models
+models[0]["model"] = {model_name!r}
+models[0]["host_ip"] = {host!r}
+models[0]["host_port"] = {port}
+models[0]["max_out_len"] = {max_out_len}
+models[0]["batch_size"] = 1
+models[0]["request_rate"] = {request_rate}
+# temperature 0 + 固定 seed：确定性采样，前后两轮逐请求可比。整体替换而非逐键更新，
+# 以清掉内置默认里的 top_k / top_p / repetition_penalty——它们会引入非确定性。
+models[0]["generation_kwargs"] = dict(temperature={temperature}, seed={seed})
 
 # 结构即 make_custom_dataset_config 对 question/answer 型 jsonl 的产物（CustomDataset）。
 # 数据集字段名必须是 question/answer（见 assets/golden_prompts.example.jsonl）。
@@ -193,9 +196,12 @@ def render_golden_config(args: argparse.Namespace, config_path: Path) -> None:
 
     入：``args`` 命令行参数、``config_path`` 落盘路径。出：无。
     数据集须为 question/answer 型 jsonl（格式见 assets/golden_prompts.example.jsonl）。
+    ``model_task`` 为 AISBench 内置模型配置名（默认 vllm_api_general，非流式文本生成；
+    对话式 golden prompt 可换 vllm_api_general_chat）。
     """
     config_path.write_text(
         GOLDEN_CONFIG_TEMPLATE.format(
+            model_task=args.model_task,
             model_name=args.model_name,
             host=args.host,
             port=args.port,
