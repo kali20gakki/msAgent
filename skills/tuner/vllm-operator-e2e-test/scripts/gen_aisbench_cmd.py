@@ -164,11 +164,14 @@ infer = dict(
     runner=dict(type=LocalRunner, task=dict(type=OpenICLInferTask)),
 )
 
-# AISBench 的配置完整性校验（TMAN-CFG-002）要求配置含 summarizer 段，缺失即拒绝加载。
-# perf 模板经 read_base 引入 stable_stage 汇总器，故从未撞上；golden 此前漏了这一段。
-# golden 只做推理（-m infer），不做评测汇总，该段不参与计算，给空汇总组即可——
+# AISBench 的配置完整性校验（TMAN-CFG-002）要求配置含 summarizer 段，且该段须含
+# attr 字段（该版校验器的三条硬性要求：models[*].abbr、datasets[*].abbr、summarizer.attr）。
+# perf 模板经 read_base 引入 stable_stage 汇总器（attr="performance"），故从未撞上；
+# golden 此前漏了这一段。
+# golden 走精度路径故 attr="accuracy"；只做推理（-m infer）时汇总器不被实例化
+# （仅 all/eval/viz/perf/perf_viz 模式构建它），故无需 type 与 calculator。
 # 内联而非 read_base 引入，是为了不依赖各版本内置汇总器配置的路径是否一致。
-summarizer = dict(summary_groups=[])
+summarizer = dict(attr="accuracy", summary_groups=[])
 '''
 
 
