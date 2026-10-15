@@ -40,9 +40,46 @@ from pathlib import Path
 PREDICTION_KEYS = ("prediction", "pred", "output", "response", "generated_text", "text")
 
 
+def _parse_records(path: Path) -> object:
+    """解析 predictions 文件，兼容整体 JSON 与逐行 JSON（jsonl）两种落盘形态。
+
+    入：``path`` predictions 文件路径。出：解析结果——jsonl 返回记录列表，
+    整体 JSON 返回其原结构。
+
+    AISBench 的两条推理轨落盘格式不同：本地轨（OpenICLInferTask）写单个 JSON
+    对象/列表，API 轨（OpenICLApiInferTask）逐行写 jsonl。扩展名也随之不同
+    （.json / .jsonl），故此处按内容判定而非按扩展名。
+    """
+    text = path.read_text(encoding="utf-8")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    records = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            records.append(json.loads(line))
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"{path} 第 {lineno} 行既非合法 JSON 行、整体也非合法 JSON：{exc}"
+            ) from exc
+    if not records:
+        raise ValueError(f"{path} 为空或不含任何 JSON 记录")
+    # 按 id 排序：逐请求配对依赖顺序稳定，而并发写入的 jsonl 行序不保证与请求序一致
+    if all(isinstance(r, dict) and isinstance(r.get("id"), int) for r in records):
+        records.sort(key=lambda r: r["id"])
+    return records
+
+
 def load_predictions(path: Path) -> list[str]:
-    """加载一份 predictions JSON，鲁棒提取逐请求输出文本列表。"""
-    obj = json.loads(path.read_text(encoding="utf-8"))
+    """加载一份 predictions，鲁棒提取逐请求输出文本列表。
+
+    入：``path`` predictions 文件（.json 或 .jsonl）。出：按请求顺序排列的输出文本。
+    """
+    obj = _parse_records(path)
 
     def from_record(rec) -> str | None:
         if isinstance(rec, str):

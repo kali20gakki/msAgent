@@ -175,7 +175,13 @@ def golden(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return error
     assert produced is not None
 
-    predictions = sorted(produced.rglob("predictions/*/*.json"))
+    # 两条推理轨的落盘扩展名不同：本地轨写 .json，API 轨（服务型模型走的那条）
+    # 写 .jsonl。glob 的后缀匹配不含前缀语义，``*.json`` 命中不了 ``.jsonl``，
+    # 故两者都要找。去重后排序，保证清单顺序稳定。
+    predictions = sorted(
+        set(produced.rglob("predictions/*/*.json"))
+        | set(produced.rglob("predictions/*/*.jsonl"))
+    )
     if not predictions:
         return failed(f"{produced} 下未找到预测结果文件", ERROR_CONTRACT)
 

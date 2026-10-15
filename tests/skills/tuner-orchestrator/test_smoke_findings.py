@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -371,3 +372,89 @@ def test_orphan_reaping_clears_service_lease(tmp_path):
     assert 999999 in report.reaped_servers
     assert not (baseline / "serve.pid").exists()
     assert not (baseline / "service_lease.json").exists()
+
+
+# ------------------------------------------- 第 9 轮：两条推理轨的产物格式差异
+
+
+def test_golden_collects_jsonl_predictions(tmp_path):
+    """API 轨的预测结果落盘为 .jsonl，须与本地轨的 .json 一并收集。
+
+    glob 的后缀匹配不含前缀语义：``*.json`` 命中不了 ``.jsonl``。真机上 API 轨
+    （服务型模型唯一可走的轨）产出 jsonl，只找 .json 会判"未找到预测结果文件"。
+    """
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+
+    def _gen(args, output_path):
+        work_dir = Path(args[args.index("--work-dir") + 1])
+        pred = work_dir / "20261015_093828" / "predictions" / "vllm-api-general"
+        pred.mkdir(parents=True, exist_ok=True)
+        # 真机实测格式：逐行 JSON，含 id / prediction / gold
+        pred.joinpath("golden.jsonl").write_text(
+            "\n".join(
+                json.dumps(
+                    {
+                        "data_abbr": "golden",
+                        "id": i,
+                        "success": True,
+                        "origin_prompt": f"Question: q{i}\nAnswer:",
+                        "prediction": f" a{i}",
+                        "gold": f"g{i}",
+                    },
+                    ensure_ascii=False,
+                )
+                for i in range(3)
+            ),
+            encoding="utf-8",
+        )
+        return 0, "", ""
+
+    deps = ExecutorDeps(
+        run_dir=run_dir, scripts=FakeScripts({"gen_aisbench_cmd.py": _gen})
+    )
+    task = Task(
+        task_id="t1",
+        kind="bench.golden",
+        params={"resolved": RESOLVED, "custom_dataset_path": "qa.jsonl"},
+    )
+    result = benchmark.golden(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+
+    assert result.ok, result.error
+    assert result.metrics["prediction_files"] == 1
+    index = json.loads(
+        (run_dir / "baseline" / "e2e" / "accuracy" / "golden.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert index["predictions"][0].endswith("golden.jsonl")
+
+
+def test_golden_collects_both_extensions(tmp_path):
+    """两种扩展名同时存在时都收集，且不重复计数。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+
+    def _gen(args, output_path):
+        work_dir = Path(args[args.index("--work-dir") + 1])
+        pred = work_dir / "20261015_100000" / "predictions" / "abbr"
+        pred.mkdir(parents=True, exist_ok=True)
+        pred.joinpath("a.json").write_text("[]", encoding="utf-8")
+        pred.joinpath("b.jsonl").write_text('{"id": 0}', encoding="utf-8")
+        return 0, "", ""
+
+    deps = ExecutorDeps(
+        run_dir=run_dir, scripts=FakeScripts({"gen_aisbench_cmd.py": _gen})
+    )
+    task = Task(
+        task_id="t1",
+        kind="bench.golden",
+        params={"resolved": RESOLVED, "custom_dataset_path": "qa.jsonl"},
+    )
+    result = benchmark.golden(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+    assert result.ok
+    assert result.metrics["prediction_files"] == 2
