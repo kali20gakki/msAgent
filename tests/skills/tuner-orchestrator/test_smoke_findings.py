@@ -572,3 +572,96 @@ def test_perf_json_normalizes_units_to_float():
     assert out["output_throughput"] == 849.9827
     assert out["benchmark_duration_ms"] == 75.2956
     assert out["metric_stage"] == "stable"
+
+
+def test_perf_rejects_too_few_stable_samples(tmp_path):
+    """稳态样本过少时判失败：N=2 的中位数由个别请求主导，无统计意义。
+
+    真机实测 200 个请求只有 2 个进入稳态窗口（stable_stage 按在飞并发是否维持在
+    上限附近划窗），而这**不报错**——基于 2 个请求的"吞吐基线"看起来完全正常，
+    后续所有收益判定都会建立在它之上。
+    """
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+
+    def _gen(args, output_path):
+        work_dir = Path(args[args.index("--work-dir") + 1])
+        (work_dir / "20261015_1" / "performances").mkdir(parents=True, exist_ok=True)
+        return 0, "", ""
+
+    def _parse(args, output_path):
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps({"output_throughput": 849.98, "stable_sample_count": 2}),
+            encoding="utf-8",
+        )
+        return 0, "", ""
+
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=FakeScripts(
+            {"gen_aisbench_cmd.py": _gen, "parse_aisbench_result.py": _parse}
+        ),
+    )
+    task = Task(task_id="t1", kind="bench.perf", params={"resolved": RESOLVED})
+    result = benchmark.perf(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+
+    assert result.status == "failed"
+    assert "稳态样本仅 2 个" in (result.error or "")
+    assert "batch_size" in (result.error or ""), "须指出该查哪项配置"
+
+
+def test_perf_accepts_sufficient_stable_samples(tmp_path):
+    """稳态样本充足时正常通过，并把样本数记入指标供审计。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+
+    def _gen(args, output_path):
+        work_dir = Path(args[args.index("--work-dir") + 1])
+        (work_dir / "20261015_2" / "performances").mkdir(parents=True, exist_ok=True)
+        return 0, "", ""
+
+    def _parse(args, output_path):
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps({"output_throughput": 849.98, "stable_sample_count": 64}),
+            encoding="utf-8",
+        )
+        return 0, "", ""
+
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=FakeScripts(
+            {"gen_aisbench_cmd.py": _gen, "parse_aisbench_result.py": _parse}
+        ),
+    )
+    task = Task(task_id="t1", kind="bench.perf", params={"resolved": RESOLVED})
+    result = benchmark.perf(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+    assert result.ok
+    assert result.metrics["stable_sample_count"] == 64
+
+
+def test_golden_does_not_inherit_perf_concurrency(tmp_path):
+    """golden 不得继承性能口径的并发：批内组合的数值微扰会破坏逐字复现。
+
+    性能段的 batch_size 若传给 golden，脚本的"并发缺省为 1"就不生效，精度底座
+    的可比性被静默削弱。
+    """
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    resolved = {
+        **RESOLVED,
+        "aisbench_args": {"port": 8004, "perf": {"num_prompts": 48, "batch_size": 4}},
+    }
+    golden_args = benchmark._aisbench_args(resolved, {}, mode="golden")
+    assert "--batch-size" not in golden_args
+    assert "--num-prompts" not in golden_args, "golden 请求数应取数据集全量"
+
+    perf_args = benchmark._aisbench_args(resolved, {}, mode="perf")
+    assert perf_args[perf_args.index("--batch-size") + 1] == "4"

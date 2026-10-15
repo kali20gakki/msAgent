@@ -207,6 +207,10 @@ def parse_perf_csv(path: Path) -> tuple[dict, list[str]]:
         return header.index(name) if name in header else None
 
     stat_cols = {stat: col(stat) for stat in ("average", "median", "p90", "p99", "max")}
+    # N = 该指标在稳态窗口内的样本数。stable_stage 只统计在飞并发维持在
+    # max_concurrency 附近的那段请求，故 N 远小于总请求数是正常的；但 N 过小时
+    # 中位数由个别请求主导，失去统计意义，故一并提取供上层判定可信度。
+    n_col = col("n")
     data_rows = 0
     for row in rows[header_idx + 1:]:
         if not row:
@@ -215,6 +219,11 @@ def parse_perf_csv(path: Path) -> tuple[dict, list[str]]:
         metric = clean_metric_name(row[0])
         if metric not in CSV_METRICS:
             continue
+        if n_col is not None and n_col < len(row):
+            sample_n = parse_number(row[n_col])
+            if sample_n is not None:
+                # 各指标的 N 同源（同一稳态窗口），取其一即可
+                out.setdefault("stable_sample_count", int(sample_n))
         is_per_req_thr = metric == "outputtokenthroughput"
         suffix = "" if is_per_req_thr else "_ms"
         key = f"{{stat}}_{CSV_METRICS[metric]}{suffix}"

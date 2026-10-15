@@ -39,6 +39,10 @@ E2E_SKILL = "vllm-operator-e2e-test"
 # 吞吐指标名：AISBench 归一化结果中的输出 token 吞吐
 THROUGHPUT_KEY = "output_throughput"
 
+# 稳态样本数下限。低于此值时中位数由个别请求主导（N=2 时任一异常请求即偏移 50%），
+# 不足以作为收益判定的基准。此为保守下限而非统计推导值，可按负载特征调整。
+MIN_STABLE_SAMPLES = 10
+
 
 def scope_dir(run_dir: Path, params: dict[str, Any]) -> Path:
     """入：``run_dir`` run 根目录、``params`` 任务参数（``scope`` 为 ``baseline``
@@ -51,18 +55,25 @@ def scope_dir(run_dir: Path, params: dict[str, Any]) -> Path:
     return run_dir / f"round-{int(scope)}"
 
 
-def _aisbench_args(resolved: dict[str, Any], params: dict[str, Any]) -> list[str]:
-    """入：``resolved`` 已解析配置、``params`` 任务参数（可覆盖同名项）。
+def _aisbench_args(
+    resolved: dict[str, Any], params: dict[str, Any], *, mode: str = "perf"
+) -> list[str]:
+    """入：``resolved`` 已解析配置、``params`` 任务参数（可覆盖同名项）、``mode``
+    运行模式（``golden`` / ``perf`` / ``pressure``）。
     出：传给 ``gen_aisbench_cmd.py`` 的公共参数列表（服务地址、模型名与路径）。
 
-    已解析配置把基准口径放在 ``aisbench_args["perf"]`` 嵌套段内（请求数、并发、
+    已解析配置把性能口径放在 ``aisbench_args["perf"]`` 嵌套段内（请求数、并发、
     输入输出长度、种子等），故须展开后再取——只看顶层会一项都拿不到，使脚本全部
     落到自身默认值，跑出与配置不符的请求数与并发。
+
+    **该嵌套段只用于 perf 与 pressure**：golden 要求并发固定 1（批内组合的数值
+    微扰会破坏逐字复现），把性能口径的并发传给它会静默削弱精度底座的可比性；
+    其请求数也应取数据集全量而非性能口径的请求数。
     """
     args_source = resolved.get("aisbench_args")
     base: dict[str, Any] = dict(args_source) if isinstance(args_source, dict) else {}
     nested = base.pop("perf", None)
-    if isinstance(nested, dict):
+    if mode != "golden" and isinstance(nested, dict):
         # 嵌套段优先级低于顶层显式值，高于脚本默认值
         base = {**nested, **base}
     base.update({k: v for k, v in params.items() if k in base or k in _PASSTHROUGH})
@@ -131,7 +142,7 @@ def _run_aisbench(
         "--work-dir",
         str(work_dir),
         "--exec",
-        *_aisbench_args(resolved, params),
+        *_aisbench_args(resolved, params, mode=mode),
         *extra_args,
     ]
     if params.get("env_cmd"):
@@ -253,16 +264,31 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             f"归一化结果缺少 {THROUGHPUT_KEY} 字段，无法参与中位数计算", ERROR_CONTRACT
         )
 
+    # 稳态样本数门禁：stable_stage 只统计在飞并发维持在上限附近的那段请求，样本
+    # 过少时中位数由个别请求主导，失去统计意义。这类失效**不报错**——一个基于两个
+    # 请求算出的"吞吐基线"看起来完全正常，而后续所有收益判定都建立在它之上，故在
+    # 此拦住。门槛可由 min_stable_samples 调整，0 表示不检查。
+    floor = int(params.get("min_stable_samples", MIN_STABLE_SAMPLES))
+    sample_count = normalized.get("stable_sample_count")
+    if floor > 0 and sample_count is not None and int(sample_count) < floor:
+        return failed(
+            f"稳态样本仅 {sample_count} 个（低于 {floor}），中位数无统计意义。"
+            "通常因并发上限配置与实际负载不匹配，使稳态窗口过窄；"
+            "请核对 aisbench.perf 的 batch_size 与 num_prompts",
+            ERROR_CONTRACT,
+        )
+
     rel = output_path.relative_to(deps.run_dir).as_posix()
     return succeeded(
         artifacts=[artifact(rel, "perf_round")],
         metrics={
             "repeat": repeat,
             "throughput": normalized[THROUGHPUT_KEY],
+            "stable_sample_count": sample_count,
             "stable_confidence_ok": normalized.get("stable_confidence_ok"),
             "failed_requests": normalized.get("failed_requests"),
         },
-        evidence=[{"path": rel, "fields": [THROUGHPUT_KEY]}],
+        evidence=[{"path": rel, "fields": [THROUGHPUT_KEY, "stable_sample_count"]}],
     )
 
 
