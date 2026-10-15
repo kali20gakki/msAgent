@@ -141,15 +141,23 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed("缺少服务端口，无法发出采集请求", ERROR_CONTRACT)
 
     resolved = params.get("resolved") or _load_resolved(deps) or {}
-    profiler_dir = Path(
-        params.get("profiler_dir")
-        or (resolved.get("profiling") or {}).get("torch_profiler_dir")
-        or deps.run_dir
-        / f"round-{params.get('round_no', context.task.round_no)}"
-        / "profiling"
-        / load.get("name", "load")
-        / "raw"
-    )
+    round_no = int(params.get("round_no", context.task.round_no))
+    load_name = str(load.get("name") or "load")
+    # 归档目录：阶段门禁扫 round-N/profiling/<负载>/ 下的交付件，故原始数据最终须
+    # 落在此处
+    archive_dir = deps.run_dir / f"round-{round_no}" / "profiling" / load_name / "raw"
+
+    # 服务侧的实际落盘目录。该路径在服务启动时随 --profiler-config 固定，且对整个
+    # run 只有一处——轮号与负载名在启动时都还未知，故不可能是 per-load 路径。采集
+    # 结束后须从这里取出本次新增的数据再归档。
+    profiler_dir = params.get("profiler_dir") or _profiler_output_dir(resolved)
+    if not profiler_dir:
+        return failed(
+            "无法确定服务侧 profiler 落盘目录：已解析配置的 serve_command 中缺"
+            " --profiler-config，且无 profiler_output_dir",
+            ERROR_CONTRACT,
+        )
+    profiler_dir = Path(profiler_dir)
     profiler_dir.mkdir(parents=True, exist_ok=True)
     before = {p.name for p in profiler_dir.iterdir() if p.is_dir()}
 
@@ -160,13 +168,13 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     pressure_time = (
         window + PRESSURE_MARGIN_SEC if raw_pressure is None else int(raw_pressure)
     )
-    log_path = profiler_dir.parent / "collect.log"
+    log_path = archive_dir.parent / "collect.log"
 
     args = [
         "--mode",
         "pressure",
         "--work-dir",
-        str(profiler_dir.parent / "pressure"),
+        str(archive_dir.parent / "pressure"),
         "--exec",
         "--pressure-time",
         str(pressure_time),
@@ -219,16 +227,35 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     finally:
         _terminate(process, timeout_sec=float(params.get("drain_timeout_sec", 120)))
 
-    raw_dir = _wait_for_new_dir(
+    produced = _wait_for_new_dirs(
         profiler_dir, before, timeout_sec=float(params.get("flush_timeout_sec", 300))
     )
-    if raw_dir is None:
+    if not produced:
         return failed(f"采集结束后 {profiler_dir} 下未出现原始数据目录", ERROR_TIMEOUT)
+
+    # 归档：把本次新增的 ascend_pt 目录移入 round-N/profiling/<负载>/raw/。
+    # 用移动而非复制——单卡原始数据可达数 GB，复制既慢又使同一份数据在磁盘上
+    # 占两份；服务侧落盘目录本就是中转位置，run 目录才是归档位置。
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    archived: list[str] = []
+    for source in produced:
+        target = archive_dir / source.name
+        try:
+            if target.exists():
+                shutil.rmtree(target, ignore_errors=True)
+            shutil.move(str(source), str(target))
+        except OSError as exc:
+            return failed(
+                f"归档原始数据失败（{source} → {target}）：{exc}", ERROR_ENVIRONMENT
+            )
+        archived.append(target.name)
 
     return succeeded(
         metrics={
             "load": load.get("name"),
-            "raw_dir": str(raw_dir),
+            "raw_dir": str(archive_dir),
+            "archived": archived,
+            "profiler_output_dir": str(profiler_dir),
             "window_seconds": round(actual_window, 1),
         }
     )
@@ -237,11 +264,15 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """离线解析采集的原始数据。
 
-    入：``context.task.params`` 需含 ``raw_dir``（采集产出的原始数据目录）；
+    入：``context.task.params`` 需含 ``raw_dir``（归档后的原始数据目录）；
     支持 ``python``（带 torch_npu 的解释器）与 ``timeout_sec``。
     出：成功时产物为三个交付件；解析失败或交付件未生成时判失败。
 
-    解析须在服务进程之外进行，且耗时随数据量显著增长，故超时默认放宽至 1 小时。
+    **逐 rank 解析**：张量并行下每张卡各落一份 ``rank{N}_..._ascend_pt``，解析函数
+    只接受单个 ascend_pt 目录，故对归档目录下的每一份分别解析。
+
+    解析须在服务进程之外进行（服务进程内解析会被 torch_npu 拒绝），且耗时随数据量
+    显著增长，故超时默认放宽至 1 小时——该超时针对单个 rank。
     """
     params: dict[str, Any] = context.task.params
     raw_dir = params.get("raw_dir")
@@ -251,21 +282,28 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not raw_path.is_dir():
         return failed(f"原始数据目录不存在：{raw_path}", ERROR_CONTRACT)
 
+    targets = _ascend_pt_dirs(raw_path)
+    if not targets:
+        return failed(
+            f"{raw_path} 下未找到 ascend_pt 目录，无可解析的原始数据", ERROR_CONTRACT
+        )
+
     runner = deps.scripts
-    command = [
-        params.get("python") or runner.python,
-        "-c",
-        f"from torch_npu.profiler.profiler import analyse; analyse({str(raw_path)!r})",
-    ]
-    returncode, stdout, stderr = runner._executor(  # noqa: SLF001 - 解析非 skill 脚本
-        command,
-        cwd=None,
-        env=None,
-        timeout=float(params.get("timeout_sec", 3600)),
-    )
-    if returncode != 0:
-        tail = (stderr or stdout or "").strip()[-400:]
-        return failed(f"离线解析失败：{tail}", ERROR_SCRIPT)
+    for target in targets:
+        command = [
+            params.get("python") or runner.python,
+            "-c",
+            f"from torch_npu.profiler.profiler import analyse; analyse({str(target)!r})",
+        ]
+        returncode, stdout, stderr = runner._executor(  # noqa: SLF001 - 解析非 skill 脚本
+            command,
+            cwd=None,
+            env=None,
+            timeout=float(params.get("timeout_sec", 3600)),
+        )
+        if returncode != 0:
+            tail = (stderr or stdout or "").strip()[-400:]
+            return failed(f"离线解析失败（{target.name}）：{tail}", ERROR_SCRIPT)
 
     output_dir = _find_profiler_output(raw_path)
     if output_dir is None:
@@ -385,6 +423,57 @@ def _terminate(process: Any, *, timeout_sec: float) -> None:
             pass
 
 
+def _profiler_output_dir(resolved: dict[str, Any]) -> str | None:
+    """入：``resolved`` 已解析配置。出：服务侧 profiler 的落盘目录；无法确定时为 None。
+
+    优先从 ``serve_command`` 的 ``--profiler-config`` JSON 中取 ``torch_profiler_dir``
+    ——那是服务启动时实际生效的绝对路径。退而取顶层 ``profiler_output_dir``（可能
+    是相对路径，按当前工作目录解析，与服务启动时的工作目录一致）。
+    """
+    command = resolved.get("serve_command")
+    if isinstance(command, list):
+        for index, item in enumerate(command):
+            if str(item) != "--profiler-config" or index + 1 >= len(command):
+                continue
+            try:
+                config = json.loads(str(command[index + 1]))
+            except json.JSONDecodeError:
+                break
+            target = (
+                config.get("torch_profiler_dir") if isinstance(config, dict) else None
+            )
+            if target:
+                return str(target)
+            break
+    fallback = resolved.get("profiler_output_dir")
+    return str(Path(str(fallback)).resolve()) if fallback else None
+
+
+def _wait_for_new_dirs(
+    parent: Path, before: set[str], *, timeout_sec: float
+) -> list[Path]:
+    """入：``parent`` 监视目录、``before`` 原有子目录名、``timeout_sec`` 等待上限。
+    出：本次新出现的子目录列表；超时未出现时为空列表。
+
+    返回全部而非其一：张量并行下每张卡各落一份 ``rank{N}_..._ascend_pt``，逐 rank
+    都要解析。采集数据落盘滞后于停止请求，故需轮询；首次发现后再等一个间隔，让
+    同批其余 rank 也落全。
+    """
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if parent.is_dir():
+            created = sorted(
+                p for p in parent.iterdir() if p.is_dir() and p.name not in before
+            )
+            if created:
+                time.sleep(2.0)
+                return sorted(
+                    p for p in parent.iterdir() if p.is_dir() and p.name not in before
+                )
+        time.sleep(1.0)
+    return []
+
+
 def _wait_for_new_dir(
     parent: Path, before: set[str], *, timeout_sec: float
 ) -> Path | None:
@@ -401,6 +490,19 @@ def _wait_for_new_dir(
                 return created[-1]
         time.sleep(1.0)
     return None
+
+
+def _ascend_pt_dirs(root: Path) -> list[Path]:
+    """入：``root`` 归档后的原始数据目录。出：其下的 ascend_pt 目录列表（按名排序）。
+
+    目录名形如 ``rank{N}_{pid}_{时间戳}_ascend_pt``。若 ``root`` 自身即为一份
+    ascend_pt（直接传入单份数据的情形），则返回它自己。
+    """
+    if root.name.endswith("_ascend_pt"):
+        return [root]
+    return sorted(
+        p for p in root.iterdir() if p.is_dir() and p.name.endswith("_ascend_pt")
+    )
 
 
 def _find_profiler_output(root: Path) -> Path | None:

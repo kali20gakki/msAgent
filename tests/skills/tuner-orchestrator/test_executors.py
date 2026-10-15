@@ -759,7 +759,10 @@ def test_profile_collect_follows_start_stop_sequence(tmp_path):
     )
     assert result.ok, result.error
     assert [u.rsplit("/", 1)[-1] for u in posted] == ["start_profile", "stop_profile"]
-    assert "ascend_pt" in result.metrics["raw_dir"]
+    # 原始数据归档到 round-N/profiling/<负载>/raw/，而非留在服务侧落盘目录
+    assert result.metrics["raw_dir"].endswith("raw")
+    assert "decode_128" in result.metrics["raw_dir"]
+    assert result.metrics["archived"] == ["run_rank0_ascend_pt"]
 
 
 def test_profile_collect_fails_when_start_rejected(tmp_path):

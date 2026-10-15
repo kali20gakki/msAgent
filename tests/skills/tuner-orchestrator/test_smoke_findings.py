@@ -665,3 +665,158 @@ def test_golden_does_not_inherit_perf_concurrency(tmp_path):
 
     perf_args = benchmark._aisbench_args(resolved, {}, mode="perf")
     assert perf_args[perf_args.index("--batch-size") + 1] == "4"
+
+
+# --------------------------- 第 11 轮：profiler 落盘路径与归档
+
+
+def test_profiler_output_dir_read_from_serve_command():
+    """profiler 落盘目录取自 serve_command 的 --profiler-config——那是启动时实际生效的值。"""
+    from msagent.tuner_orchestrator.executors.profiling import _profiler_output_dir
+
+    resolved = {
+        "serve_command": [
+            "vllm",
+            "serve",
+            "/m",
+            "--profiler-config",
+            json.dumps({"profiler": "torch", "torch_profiler_dir": "/data/pf/e2e"}),
+        ],
+        "profiler_output_dir": "./should_not_be_used",
+    }
+    assert _profiler_output_dir(resolved) == "/data/pf/e2e"
+
+
+def test_profiler_output_dir_falls_back_to_top_level():
+    """serve_command 无 --profiler-config 时退回顶层 profiler_output_dir。"""
+    from msagent.tuner_orchestrator.executors.profiling import _profiler_output_dir
+
+    got = _profiler_output_dir({"serve_command": ["vllm"], "profiler_output_dir": "pf"})
+    assert got is not None and got.endswith("pf")
+    assert _profiler_output_dir({"serve_command": ["vllm"]}) is None
+
+
+def test_collect_archives_all_ranks_into_per_load_dir(tmp_path):
+    """采集后把服务侧落盘的全部 rank 数据归档到 round-N/profiling/<负载>/raw/。
+
+    profiler 输出目录在服务启动时随 --profiler-config 固定，对整个 run 只有一处
+    （轮号与负载名在启动时均未知），而阶段门禁扫 round-N/profiling/<负载>/。真机
+    上数据采到了却被判"未出现原始数据目录"，正是两处路径不一致。
+    """
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    profiler_dir = tmp_path / "model_profiler" / "e2e_pf"
+    profiler_dir.mkdir(parents=True)
+
+    def _post(url: str, timeout: float) -> int:
+        if url.endswith("/stop_profile"):
+            # 张量并行：每张卡各落一份
+            for rank in (0, 1):
+                target = profiler_dir / f"rank{rank}_34576_20261015112108_ascend_pt"
+                target.mkdir(exist_ok=True)
+                (target / "PROF_data").write_text("x", encoding="utf-8")
+        return 200
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=FakeScripts(), http_post=_post)
+    task = Task(
+        task_id="t1",
+        kind="profile.collect",
+        params={
+            "resolved": {
+                "serve_command": ["vllm"],
+                "profiler_output_dir": str(profiler_dir),
+            },
+            "port": 8004,
+            "round_no": 1,
+            "ramp_up_sec": 0,
+            "flush_timeout_sec": 5,
+            "load": {"name": "decode_128", "window_seconds": 0, "pressure_time": 1},
+        },
+    )
+    result = profiling.collect(
+        RunnerContext(task=task, run_dir=run_dir, extra={}), deps
+    )
+
+    assert result.ok, result.error
+    archive = run_dir / "round-1" / "profiling" / "decode_128" / "raw"
+    assert result.metrics["raw_dir"] == str(archive)
+    assert sorted(result.metrics["archived"]) == [
+        "rank0_34576_20261015112108_ascend_pt",
+        "rank1_34576_20261015112108_ascend_pt",
+    ], "两张卡的数据都要归档，逐 rank 都需解析"
+    assert (archive / "rank0_34576_20261015112108_ascend_pt" / "PROF_data").is_file()
+    # 移动而非复制：原始数据可达数 GB，不应在磁盘上留两份
+    assert not (profiler_dir / "rank0_34576_20261015112108_ascend_pt").exists()
+
+
+def test_collect_fails_without_profiler_dir(tmp_path):
+    """无法确定服务侧落盘目录时判契约失败，不猜路径。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    task = Task(
+        task_id="t1",
+        kind="profile.collect",
+        params={
+            "resolved": {"serve_command": ["vllm"]},
+            "port": 8004,
+            "load": {"name": "d", "window_seconds": 0},
+        },
+    )
+    result = profiling.collect(
+        RunnerContext(task=task, run_dir=run_dir, extra={}),
+        ExecutorDeps(
+            run_dir=run_dir, scripts=FakeScripts(), http_post=lambda u, t: 200
+        ),
+    )
+    assert result.status == "failed"
+    assert "profiler 落盘目录" in (result.error or "")
+
+
+def test_parse_handles_each_rank_separately(tmp_path):
+    """逐 rank 解析：解析函数只接受单个 ascend_pt 目录。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    raw = run_dir / "round-1" / "profiling" / "decode" / "raw"
+    raw.mkdir(parents=True)
+    for rank in (0, 1):
+        pt = raw / f"rank{rank}_1_2_ascend_pt"
+        out = pt / "ASCEND_PROFILER_OUTPUT"
+        out.mkdir(parents=True)
+        for name in profiling.DELIVERABLES:
+            (out / name).write_text("data", encoding="utf-8")
+
+    analysed: list[str] = []
+
+    class Scripts(FakeScripts):
+        def _executor(self, command, *, cwd, env, timeout):
+            analysed.append(command[-1])
+            return 0, "", ""
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=Scripts())
+    task = Task(task_id="t1", kind="profile.parse", params={"raw_dir": str(raw)})
+    result = profiling.parse(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+
+    assert result.ok, result.error
+    assert len(analysed) == 2, f"两个 rank 应各解析一次，实际 {len(analysed)}"
+    assert all("ascend_pt" in c for c in analysed)
+
+
+def test_parse_fails_when_no_ascend_pt(tmp_path):
+    """归档目录下没有 ascend_pt 时判失败，而非对空目录调用解析。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    raw = run_dir / "round-1" / "profiling" / "decode" / "raw"
+    raw.mkdir(parents=True)
+    task = Task(task_id="t1", kind="profile.parse", params={"raw_dir": str(raw)})
+    result = profiling.parse(
+        RunnerContext(task=task, run_dir=run_dir, extra={}),
+        ExecutorDeps(run_dir=run_dir, scripts=FakeScripts()),
+    )
+    assert result.status == "failed"
+    assert "未找到 ascend_pt 目录" in (result.error or "")
