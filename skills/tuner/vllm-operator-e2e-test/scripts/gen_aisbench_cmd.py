@@ -60,7 +60,7 @@ from mmengine.config import read_base
 
 from ais_bench.benchmark.partitioners import NaivePartitioner
 from ais_bench.benchmark.runners.local import LocalRunner
-from ais_bench.benchmark.tasks import OpenICLInferTask
+from ais_bench.benchmark.tasks import OpenICLApiInferTask
 
 with read_base():
     from ais_bench.benchmark.configs.summarizers.perf.stable_stage import summarizer
@@ -99,7 +99,7 @@ work_dir = {work_dir!r}
 
 infer = dict(
     partitioner=dict(type=NaivePartitioner),
-    runner=dict(type=LocalRunner, task=dict(type=OpenICLInferTask)),
+    runner=dict(type=LocalRunner, task=dict(type=OpenICLApiInferTask)),
 )
 '''
 
@@ -114,6 +114,14 @@ infer = dict(
 # 版本变动（有的版本在 models/vllm_custom_api.py，有的在 models/api_models/ 下），
 # 而内置配置自带正确的 type 引用与 abbr/attr，故引它才与各版本解耦。perf 模式一直
 # 这么做，从未因版本差异失败；golden 此前直连实现模块，为此连撞四道版本差异。
+#
+# **任务类必须用 OpenICLApiInferTask，不可换成 OpenICLInferTask**：AISBench 的推理
+# 任务是双轨的——`OpenICLApiInferTask` 的 inferencer 按 `BaseApiInferencer` 构建并走
+# async 路径，`OpenICLInferTask` 按 `BaseLocalInferencer` 构建且同步调用 generate。
+# 服务型（API）模型的 generate 是 async 且多一个 output 参数，走本地轨必然抛
+# TypeError，且该硬编码在任务实现内，配置层无法绕过。此处依赖该符号存在，故本模板
+# 要求 AISBench 版本提供 `tasks/openicl_api_infer.py`；mmengine 的惰性导入在 build
+# 阶段抛错，try/except 兜不住，无法做跨版本回退。
 GOLDEN_CONFIG_TEMPLATE = '''# 由 gen_aisbench_cmd.py 自动渲染 — 勿手改；口径变更请改生成参数后重新渲染。
 # 锁定口径: golden temperature={temperature} seed={seed} max_out_len={max_out_len}
 #           batch_size=1（golden 并发固定 1：batch 组合数值微扰会破坏逐字复现）
@@ -121,7 +129,7 @@ from mmengine.config import read_base
 
 from ais_bench.benchmark.partitioners import NaivePartitioner
 from ais_bench.benchmark.runners.local import LocalRunner
-from ais_bench.benchmark.tasks import OpenICLInferTask
+from ais_bench.benchmark.tasks import OpenICLApiInferTask
 
 with read_base():
     from ais_bench.benchmark.configs.models.vllm_api.{model_task} import models as golden_models
@@ -164,7 +172,7 @@ datasets = [
 
 infer = dict(
     partitioner=dict(type=NaivePartitioner),
-    runner=dict(type=LocalRunner, task=dict(type=OpenICLInferTask)),
+    runner=dict(type=LocalRunner, task=dict(type=OpenICLApiInferTask)),
 )
 
 # AISBench 的配置完整性校验（TMAN-CFG-002）要求配置含 summarizer 段，且该段须含
