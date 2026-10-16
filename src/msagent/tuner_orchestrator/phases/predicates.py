@@ -129,6 +129,9 @@ def freeze_predicate_inputs(
         inputs["tools_missing"] = preflight.get("tools_missing") or []
         inputs["aisbench_env_ok"] = preflight.get("aisbench_env_ok")
         inputs["dataset_present"] = bool(preflight.get("dataset_present"))
+        inputs["torch_npu_available"] = preflight.get("torch_npu_available")
+        inputs["torch_npu_python"] = preflight.get("torch_npu_python")
+        inputs["torch_npu_probed"] = preflight.get("torch_npu_probed") or []
 
     # 服务登记（BL-5）：进程、端口与卡的占用记录，由 service.start 落盘
     lease = _json_or_none(baseline_dir / "service_lease.json")
@@ -325,10 +328,25 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         # PF-8 golden 数据集就绪。精度底座是 BL-2 的硬要求，缺它基线阶段必然不过；
         # 在此拦住可省去一次数分钟的服务启动。不做精度判定的模式不受此约束。
         "PF-8": bool(inputs.get("dataset_present")) or not _golden_required(inputs),
+        # PF-9 存在带 torch_npu 的解释器。采集数据须离线解析，而控制面自身的解释器
+        # 在隔离环境里通常不带 torch_npu；不预先探明就要等采集跑完数分钟才在解析
+        # 那一步失败。不采集的 run 不受此约束。
+        "PF-9": bool(inputs.get("torch_npu_available"))
+        or not _profiling_required(inputs),
     }
     if all(gates.values()):
         return _decision(BASELINE, ExitReason.ENV_READY, gates, inputs)
     failed = [k for k, v in gates.items() if not v]
+    if failed == ["PF-9"]:
+        probed = inputs.get("torch_npu_probed") or []
+        return _blocked(
+            "BLOCKED_ENV",
+            inputs,
+            gates,
+            "PF-9：未找到带 torch_npu 的解释器，采集数据将无法离线解析。"
+            f"已探测：{'、'.join(str(p) for p in probed) or '无候选'}。"
+            "请在 e2e_config 以 torch_npu_python 指定（通常即运行 vllm 的那个解释器）",
+        )
     if failed == ["PF-8"]:
         return _blocked(
             "BLOCKED_MISSING_INPUT",

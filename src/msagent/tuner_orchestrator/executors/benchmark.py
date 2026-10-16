@@ -94,6 +94,7 @@ def _aisbench_args(
 _PASSTHROUGH = (
     "max_out_len",
     "num_prompts",
+    "num_warmups",
     "input_len",
     "output_len",
     "batch_size",

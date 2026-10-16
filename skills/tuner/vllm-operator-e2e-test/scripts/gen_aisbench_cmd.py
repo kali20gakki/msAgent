@@ -227,6 +227,9 @@ def build_perf_command(args: argparse.Namespace, config_path: Path) -> list[str]
     """perf/pressure 模式：渲染配置文件 + ais_bench <config> --mode perf。
     pressure 追加 --pressure --pressure-time（按固定时长持续供载）。"""
     cmd = ["ais_bench", str(config_path), "--mode", "perf"]
+    # 仅在显式给定时传：该选项仅较新版 AISBench 支持，旧版会报 unrecognized arguments
+    if args.num_warmups is not None:
+        cmd += ["--num-warmups", str(args.num_warmups)]
     if args.mode == "pressure":
         cmd += ["--pressure", "--pressure-time", str(args.pressure_time)]
     return cmd
@@ -271,6 +274,11 @@ def main() -> int:
                         help="采样温度（固定 0，默认 0；前后两轮不得更改）")
     parser.add_argument("--seed", type=int, default=0,
                         help="采样种子（固定 0，默认 0；前后两轮不得更改）")
+    parser.add_argument("--num-warmups", type=int, default=None,
+                        help="预热请求数（不计入结果）。缺省则不传该参数——该选项"
+                             "仅较新版 AISBench 支持，旧版传入会报 unrecognized "
+                             "arguments。预热不足会使首轮未进稳定平台期，稳态窗口"
+                             "偏窄且吞吐被拉低")
     parser.add_argument("--pressure-time", type=int, default=None,
                         help="pressure 模式持续时长秒数（= 采集窗口 + 爬坡余量；"
                              "pressure 模式必填，<=86400）")

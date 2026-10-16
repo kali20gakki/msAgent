@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,8 @@ from msagent.tuner_orchestrator.tasks.model import TaskResult
 
 __all__ = [
     "ExecutorDeps",
+    "probe_torch_npu",
+    "torch_npu_candidates",
     "artifact",
     "blocked",
     "failed",
@@ -68,6 +71,54 @@ class ExecutorDeps:
         """入：``url`` 目标地址、``timeout_sec`` 超时秒数。出：HTTP 状态码（失败为 0）。"""
         assert self.http_post is not None
         return self.http_post(url, timeout_sec)
+
+
+def torch_npu_candidates(
+    resolved: dict[str, Any], explicit: str | None = None
+) -> list[str]:
+    """列出可能带 torch_npu 的解释器，按可信度排序。
+
+    入：``resolved`` 已解析配置、``explicit`` 显式指定的解释器（优先级最高）。
+    出：候选解释器路径列表（已去重）。
+
+    **不能用当前进程的解释器**：控制面装在隔离的工具环境里，而 torch_npu 装在
+    系统 Python，解析 profiler 数据必须用后者。候选顺序的依据是"能跑 vllm 的
+    解释器一定能解析 profiler 数据"——vllm 本身依赖 torch_npu，故其可执行文件
+    同目录下的 python 必然可用，这比依赖 PATH 顺序可靠。
+    """
+    candidates: list[str] = []
+    if explicit:
+        candidates.append(str(explicit))
+    configured = resolved.get("torch_npu_python")
+    if configured:
+        candidates.append(str(configured))
+
+    vllm_path = shutil.which("vllm")
+    if vllm_path:
+        bin_dir = Path(vllm_path).parent
+        for name in ("python3", "python"):
+            sibling = bin_dir / name
+            if sibling.exists():
+                candidates.append(str(sibling))
+
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+
+    unique: list[str] = []
+    for item in candidates:
+        if item not in unique:
+            unique.append(item)
+    return unique
+
+
+def probe_torch_npu(deps: ExecutorDeps, interpreter: str) -> bool:
+    """入：``deps`` 共用依赖、``interpreter`` 解释器路径。出：该解释器能否导入 torch_npu。"""
+    returncode, _, _ = deps.scripts._executor(  # noqa: SLF001 - 探测非 skill 脚本
+        [interpreter, "-c", "import torch_npu"], cwd=None, env=None, timeout=120
+    )
+    return returncode == 0
 
 
 def artifact(path: str, type_: str = "") -> dict[str, str]:

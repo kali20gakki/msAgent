@@ -289,9 +289,12 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
 
     runner = deps.scripts
+    # 解析须用带 torch_npu 的解释器，不能用控制面自身的——后者在隔离工具环境里。
+    # 预检阶段已探明并落盘，此处取用；两处不一致会使预检通过而解析失败。
+    interpreter = params.get("python") or _preflight_torch_npu_python(deps)
     for target in targets:
         command = [
-            params.get("python") or runner.python,
+            interpreter or runner.python,
             "-c",
             f"from torch_npu.profiler.profiler import analyse; analyse({str(target)!r})",
         ]
@@ -421,6 +424,17 @@ def _terminate(process: Any, *, timeout_sec: float) -> None:
             process.kill()
         except Exception:
             pass
+
+
+def _preflight_torch_npu_python(deps: ExecutorDeps) -> str | None:
+    """入：``deps`` 共用依赖。出：预检探明的 torch_npu 解释器；未探明时为 None。"""
+    path = deps.run_dir / "baseline" / "preflight_report.json"
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    value = report.get("torch_npu_python") if isinstance(report, dict) else None
+    return str(value) if value else None
 
 
 def _profiler_output_dir(resolved: dict[str, Any]) -> str | None:

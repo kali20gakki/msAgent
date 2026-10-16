@@ -24,7 +24,9 @@ from msagent.tuner_orchestrator.executors.base import (
     ExecutorDeps,
     artifact,
     failed,
+    probe_torch_npu,
     succeeded,
+    torch_npu_candidates,
 )
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
@@ -146,6 +148,18 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     missing_tools = [name for name in tools if shutil.which(name) is None]
     dataset = params.get("dataset")
+
+    # 探测带 torch_npu 的解释器：控制面装在隔离工具环境里，而 torch_npu 装在系统
+    # Python，离线解析 profiler 数据必须用后者。在此探明并落盘，PROFILE 阶段直接
+    # 取用——否则要等采集跑完数分钟才在解析那一步失败（PF-9 门禁据此放行）。
+    npu_python: str | None = None
+    npu_probed: list[str] = []
+    if params.get("probe_torch_npu", True):
+        for candidate in torch_npu_candidates(resolved, params.get("torch_npu_python")):
+            npu_probed.append(candidate)
+            if probe_torch_npu(deps, candidate):
+                npu_python = candidate
+                break
     report = {
         "dataset": dataset,
         "dataset_present": bool(dataset) and Path(str(dataset)).is_file(),
@@ -158,6 +172,9 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "port_available": _port_available(port),
         "npu_devices": resolved.get("npu_devices"),
         "profiler_enabled": profiler_enabled(resolved),
+        "torch_npu_python": npu_python,
+        "torch_npu_available": npu_python is not None,
+        "torch_npu_probed": npu_probed,
     }
 
     output_path = deps.run_dir / PREFLIGHT_REPORT_REL_PATH

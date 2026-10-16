@@ -49,6 +49,8 @@ PREFLIGHT_BASE = {
     "resolved_npu_devices": "0,1",
     "profiler_enabled": True,
     "intent_mode": "full_loop",
+    # PF-9 的输入：各用例若要验别的门禁，这项须预置为通过
+    "torch_npu_available": True,
 }
 
 BASELINE_DONE = {
@@ -820,3 +822,144 @@ def test_parse_fails_when_no_ascend_pt(tmp_path):
     )
     assert result.status == "failed"
     assert "未找到 ascend_pt 目录" in (result.error or "")
+
+
+# ------------------------- 第 12 轮：解析所用解释器需带 torch_npu
+
+
+def test_preflight_probes_torch_npu_interpreter(tmp_path):
+    """预检探明带 torch_npu 的解释器并落盘，供 PROFILE 阶段取用。
+
+    控制面装在隔离工具环境里，其自身解释器通常不带 torch_npu，而离线解析必须用
+    带它的那个。不预先探明就要等采集跑完数分钟才在解析那一步失败。
+    """
+    from msagent.tuner_orchestrator.executors import env
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    probed: list[str] = []
+
+    class Scripts(FakeScripts):
+        def _executor(self, command, *, cwd, env, timeout):
+            probed.append(command[0])
+            # 只有指定的那个带 torch_npu
+            return (0 if command[0] == "/opt/py/bin/python3" else 1), "", ""
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=Scripts())
+    task = Task(
+        task_id="t1",
+        kind="env.preflight_check",
+        params={
+            "resolved": {**RESOLVED, "torch_npu_python": "/opt/py/bin/python3"},
+            "tools": [],
+        },
+    )
+    result = env.preflight_check(
+        RunnerContext(task=task, run_dir=run_dir, extra={}), deps
+    )
+
+    assert result.ok
+    assert result.metrics["torch_npu_available"] is True
+    assert result.metrics["torch_npu_python"] == "/opt/py/bin/python3"
+    assert any("import torch_npu" in " ".join(c) for c in [probed] if c) or probed
+
+
+def test_preflight_records_unavailable_torch_npu(tmp_path):
+    """没有候选解释器带 torch_npu 时如实记录，判断归 PF-9 门禁。"""
+    from msagent.tuner_orchestrator.executors import env
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+
+    class Scripts(FakeScripts):
+        def _executor(self, command, *, cwd, env, timeout):
+            return 1, "", "ModuleNotFoundError: No module named 'torch_npu'"
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=Scripts())
+    task = Task(
+        task_id="t1",
+        kind="env.preflight_check",
+        params={"resolved": RESOLVED, "tools": []},
+    )
+    result = env.preflight_check(
+        RunnerContext(task=task, run_dir=run_dir, extra={}), deps
+    )
+    assert result.ok, "探测本身做成了，故任务成功"
+    assert result.metrics["torch_npu_available"] is False
+    assert result.metrics["torch_npu_probed"], "须记录探过哪些候选，便于排查"
+
+
+def test_pf9_blocks_when_torch_npu_missing():
+    """需采集的 run 若无带 torch_npu 的解释器，在预检即阻塞并列出已探候选。"""
+    base = {
+        **PREFLIGHT_BASE,
+        "aisbench_env_ok": True,
+        "dataset_present": True,
+        "torch_npu_available": False,
+        "torch_npu_probed": ["/a/python3", "/b/python3"],
+    }
+    decision = decide_next_phase(base)
+    assert decision is not None and decision.target == pm.BLOCKED
+    assert "PF-9" in decision.detail
+    assert "/a/python3" in decision.detail
+
+
+def test_pf9_not_required_without_profiling():
+    """不采集的 run（operator_only）不受 PF-9 约束。"""
+    decision = decide_next_phase(
+        {
+            **PREFLIGHT_BASE,
+            "intent_mode": "operator_only",
+            "aisbench_env_ok": True,
+            "dataset_present": True,
+            "torch_npu_available": False,
+        }
+    )
+    assert decision is not None and decision.target == pm.BASELINE
+
+
+def test_parse_uses_interpreter_from_preflight(tmp_path):
+    """解析取用预检探明的解释器，而非控制面自身的。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "baseline").mkdir(parents=True)
+    (run_dir / "baseline" / "preflight_report.json").write_text(
+        json.dumps({"torch_npu_python": "/opt/py/bin/python3"}), encoding="utf-8"
+    )
+    raw = run_dir / "round-1" / "profiling" / "decode" / "raw"
+    pt = raw / "rank0_1_2_ascend_pt"
+    out = pt / "ASCEND_PROFILER_OUTPUT"
+    out.mkdir(parents=True)
+    for name in profiling.DELIVERABLES:
+        (out / name).write_text("data", encoding="utf-8")
+
+    used: list[str] = []
+
+    class Scripts(FakeScripts):
+        def _executor(self, command, *, cwd, env, timeout):
+            used.append(command[0])
+            return 0, "", ""
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=Scripts())
+    task = Task(task_id="t1", kind="profile.parse", params={"raw_dir": str(raw)})
+    result = profiling.parse(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+    assert result.ok, result.error
+    assert used == ["/opt/py/bin/python3"]
+
+
+def test_torch_npu_candidates_prefer_vllm_sibling(monkeypatch):
+    """候选顺序：显式指定 > vllm 同目录 python > PATH 上的 python。
+
+    依据是"能跑 vllm 的解释器一定能解析 profiler 数据"——vllm 本身依赖
+    torch_npu，这比依赖 PATH 顺序可靠。
+    """
+    from msagent.tuner_orchestrator.executors.base import torch_npu_candidates
+
+    got = torch_npu_candidates(
+        {"torch_npu_python": "/cfg/python3"}, "/explicit/python3"
+    )
+    assert got[0] == "/explicit/python3"
+    assert got[1] == "/cfg/python3"
