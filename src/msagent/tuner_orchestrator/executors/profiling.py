@@ -37,8 +37,40 @@ from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 __all__ = ["cleanup", "collect", "parse", "plan", "register", "validate"]
 
 E2E_SKILL = "vllm-operator-e2e-test"
-# 三个交付件，缺一不可：缺了归因阶段无从读取热点
+# 交付件，缺一不可：缺了归因阶段无从读取热点。
+# **按负载类型区分**：真机实测（窗口 70s 与 200s 各验证一次）prefill 类负载
+# 只产时间线级产物（trace_view / api_statistic / task_time），不产算子级统计
+# （op_statistic / kernel_details / operator_details / step_trace_time）——加大
+# 采集窗口数据量不变，故非数据量不足而是该负载类型天然如此。归因仍可从
+# decode 侧取得算子级热点；两类负载的设计目的之一本就是覆盖不同形状。
 DELIVERABLES = ("trace_view.json", "op_statistic.csv", "kernel_details.csv")
+# 仅要求时间线级产物的负载（prefill 型）：input 远大于 output，单个请求的计算
+# 集中在预填充，decode 循环中的算子执行记录极少
+TIMELINE_ONLY_DELIVERABLES = ("trace_view.json", "api_statistic.csv", "task_time.csv")
+# 判定 prefill 型的输入输出长度比阈值（经验值）
+PREFILL_RATIO = 4.0
+
+
+def required_deliverables(load_name: str | None) -> tuple[str, ...]:
+    """入：``load_name`` 负载目录名。出：该负载应校验的交付件元组。
+
+    以目录名中的 input/output 长度比判定负载类型（如 ``prefill_2048_512`` 为
+    2048/512=4 ≥ 4）；无法解析出长度时按 decode 型从严要求——归因依赖算子级
+    统计，宁误拦不误放。
+    """
+    import re
+
+    numbers = re.findall(r"\d+", str(load_name or ""))
+    if len(numbers) >= 2:
+        try:
+            ratio = int(numbers[0]) / int(numbers[1])
+        except (ValueError, ZeroDivisionError):
+            ratio = 0
+        if ratio >= PREFILL_RATIO:
+            return TIMELINE_ONLY_DELIVERABLES
+    return DELIVERABLES
+
+
 # 并发达峰所需时间，采集窗口须在此之后开始
 DEFAULT_RAMP_UP_SEC = 20
 # 压测时长相对采集窗口的余量，用于爬坡与收尾
@@ -95,17 +127,36 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     entries = []
     for load in loads:
+        # 窗口可按负载单独配置：prefill 类单请求耗时长，同样窗口内完成的请求数
+        # 少得多，可能需要比 decode 类更长的窗口才能采到足够数据。缺省回落到
+        # 全局窗口。显式给定的 0 不得被改写，故按"是否为 None"判断。
+        raw_load_window = load.get("window_seconds")
+        load_window = window if raw_load_window is None else int(raw_load_window)
+        if load_window > WINDOW_HARD_CAP_SEC:
+            return failed(
+                f"负载 {load.get('name')} 的采集窗口 {load_window}s 超过硬上限"
+                f" {WINDOW_HARD_CAP_SEC}s",
+                ERROR_CONTRACT,
+            )
         # 输出长度决定单请求产出的 token 数，据此把吞吐换算为请求数
         output_len = int(load.get("output_len") or 1)
-        expected = int(window * throughput / output_len) + warmup if throughput else 0
+        expected = (
+            int(load_window * throughput / output_len) + warmup if throughput else 0
+        )
+        raw_load_pressure = load.get("pressure_time")
+        load_pressure = (
+            load_window + PRESSURE_MARGIN_SEC
+            if raw_load_pressure is None
+            else int(raw_load_pressure)
+        )
         entries.append(
             {
                 "name": load.get("name"),
                 "input_len": load.get("input_len"),
                 "output_len": load.get("output_len"),
-                "window_seconds": window,
+                "window_seconds": load_window,
                 "num_prompts": max(expected, int(load.get("num_prompts") or 0)),
-                "pressure_time": window + PRESSURE_MARGIN_SEC,
+                "pressure_time": load_pressure,
             }
         )
 
@@ -274,13 +325,15 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     入：``context.task.params`` 需含 ``raw_dir``（归档后的原始数据目录）；
     支持 ``python``（带 torch_npu 的解释器）与 ``timeout_sec``。
-    出：成功时产物为三个交付件；解析失败或交付件未生成时判失败。
+    出：成功时产物为该负载要求的交付件；解析失败或交付件未生成时判失败。
 
     **逐 rank 解析**：张量并行下每张卡各落一份 ``rank{N}_..._ascend_pt``，解析函数
-    只接受单个 ascend_pt 目录，故对归档目录下的每一份分别解析。
+    只接受单个 ascend_pt 目录，故对归档目录下的每一份分别解析。**已完成（有
+    analyse.done）的 rank 跳过**——解析耗时随数据量增长，任务级重试从头再来会使
+    已完成的 rank 白跑（真机实测单 rank 可达 100 分钟）。
 
-    解析须在服务进程之外进行（服务进程内解析会被 torch_npu 拒绝），且耗时随数据量
-    显著增长，故超时默认放宽至 1 小时——该超时针对单个 rank。
+    解析须在服务进程之外进行（服务进程内解析会被 torch_npu 拒绝）。超时按数据量
+    计算（固定开销 + 边际速率 × MB），针对单个 rank。
     """
     params: dict[str, Any] = context.task.params
     raw_dir = params.get("raw_dir")
@@ -295,6 +348,27 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not targets:
         return failed(
             f"{raw_path} 下未找到 ascend_pt 目录，无可解析的原始数据", ERROR_CONTRACT
+        )
+
+    # 跳过已解析完成的 rank：解析耗时随数据量增长（真机实测 5.2GB 原始约 100 分钟），
+    # 且解析器有完成标记（analyse.done）。任务级重试若从头再来，之前已完成的 rank
+    # 白跑一遍——真机上一次重试即多耗数小时。以完成标记而非产物存在性判断：
+    # 产物可能在解析中途生成而不完整。
+    pending = [
+        t
+        for t in targets
+        if not _nonempty(t / "ASCEND_PROFILER_OUTPUT" / "analyse.done")
+    ]
+    skipped = [t.name for t in targets if t.name not in {p.name for p in pending}]
+    if not pending:
+        return succeeded(
+            metrics={
+                "output_dir": str(_find_profiler_output(raw_path) or raw_path),
+                "deliverables": 0,
+                "ranks": len(targets),
+                "skipped_completed": skipped,
+                "elapsed_sec": round(time.monotonic() - started_at, 1),
+            },
         )
 
     runner = deps.scripts
@@ -312,7 +386,7 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 解析须用带 torch_npu 的解释器，不能用控制面自身的——后者在隔离工具环境里。
     # 预检阶段已探明并落盘，此处取用；两处不一致会使预检通过而解析失败。
     interpreter = params.get("python") or _preflight_torch_npu_python(deps)
-    for target in targets:
+    for target in pending:
         command = [
             interpreter or runner.python,
             "-c",
@@ -335,8 +409,14 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
+    # raw_path 形如 <load>/raw；外部传入单份 ascend_pt 时取其祖先链上的负载名，
+    # 凑不出长度比时 required_deliverables 会从严处理
+    load_name = (
+        raw_path.parent.parent.name if raw_path.name == "raw" else raw_path.parent.name
+    )
+    required = required_deliverables(load_name)
     artifacts = []
-    for name in DELIVERABLES:
+    for name in required:
         target = output_dir / name
         if _nonempty(target):
             artifacts.append(
@@ -350,6 +430,7 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "ranks": len(targets),
             # 耗时与数据量一并记录：超时策略的参数据此校准，真模型的量级与小模型
             # 相差两个数量级，只有积累实测值才能验证线性外推是否成立
+            "skipped_completed": skipped,
             "elapsed_sec": round(time.monotonic() - started_at, 1),
             "raw_size_mb": {name: round(mb, 1) for name, mb in sizes_mb.items()},
             "timeout_sec": round(timeout_sec, 1),
@@ -378,12 +459,16 @@ def validate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     report: dict[str, Any] = {}
     missing: list[str] = []
     for target in targets:
+        # 交付件要求按负载类型区分。target 即负载目录（round-N/profiling/<load>），
+        # 名字直接可用；外部交付件路径则取其自身或父名，凑不出长度比时从严
+        load_name = target.name
+        required = required_deliverables(load_name)
         output_dir = _find_profiler_output(target)
         if output_dir is None:
-            report[target.name] = {"ok": False, "missing": list(DELIVERABLES)}
+            report[target.name] = {"ok": False, "missing": list(required)}
             missing.append(f"{target.name}: 无 ASCEND_PROFILER_OUTPUT")
             continue
-        absent = [name for name in DELIVERABLES if not _nonempty(output_dir / name)]
+        absent = [name for name in required if not _nonempty(output_dir / name)]
         # 区分"解析未完成"与"解析完成但无算子级统计"：两者缺件表现相同，但处置
         # 完全不同——前者要重采或重解析，后者要加大采集窗口使窗口内有足够的算子
         # 执行记录。判据是解析完成标记与时间线产物是否齐备。

@@ -164,10 +164,17 @@ def freeze_predicate_inputs(
     loads: dict[str, bool] = {}
     if profiling_dir.is_dir():
         for load_dir in sorted(p for p in profiling_dir.iterdir() if p.is_dir()):
+            # 交付件要求按负载类型区分：prefill 型不产算子级统计（真机实测窗口
+            # 70s 与 200s 均如此，非数据量不足），只要求时间线级产物
+            from msagent.tuner_orchestrator.executors.profiling import (
+                required_deliverables,
+            )
+
+            required = required_deliverables(load_dir.name)
             # 交付件可能位于 <load>/<ascend_pt>/ASCEND_PROFILER_OUTPUT/
             outputs = list(load_dir.rglob("ASCEND_PROFILER_OUTPUT"))
             ok = bool(outputs) and all(
-                _nonempty(outputs[0] / name) for name in PROFILE_DELIVERABLES
+                _nonempty(outputs[0] / name) for name in required
             )
             loads[load_dir.name] = ok
     inputs["profile_loads"] = loads

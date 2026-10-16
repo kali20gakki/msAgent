@@ -1184,3 +1184,184 @@ def test_validate_reports_unparsed_differently(tmp_path):
 
     assert result.status == "failed"
     assert "解析未完成" in (result.error or "")
+
+
+# --------------------------- 第 14 轮：按负载区分交付件、窗口与解析续跑
+
+
+def test_prefill_load_requires_timeline_deliverables_only(tmp_path):
+    """prefill 型负载只要求时间线级产物。
+
+    真机实测（窗口 70s 与 200s 各验证一次）：prefill_2048 数据量 2.8MB → 2.5MB
+    纹丝不动，各 rank 始终 6 个文件、无算子级统计——该负载类型天然如此，加大
+    采集窗口无意义。归因的算子级热点从 decode 侧取得。
+    """
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    out = (
+        run_dir
+        / "round-1"
+        / "profiling"
+        / "prefill_2048_512"
+        / "raw"
+        / "r0_ascend_pt"
+        / "ASCEND_PROFILER_OUTPUT"
+    )
+    out.mkdir(parents=True)
+    for name in profiling.TIMELINE_ONLY_DELIVERABLES:
+        (out / name).write_text("data", encoding="utf-8")
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=FakeScripts())
+    task = Task(task_id="t1", kind="profile.validate", params={"round_no": 1})
+    result = profiling.validate(
+        RunnerContext(task=task, run_dir=run_dir, extra={}), deps
+    )
+    assert result.ok, result.error
+
+
+def test_decode_load_still_requires_operator_statistics(tmp_path):
+    """decode 型负载仍要求算子级统计——归因读的正是这两个文件，缺则误拦。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    out = (
+        run_dir
+        / "round-1"
+        / "profiling"
+        / "decode_128_128"
+        / "raw"
+        / "r0_ascend_pt"
+        / "ASCEND_PROFILER_OUTPUT"
+    )
+    out.mkdir(parents=True)
+    (out / "trace_view.json").write_text("{}", encoding="utf-8")
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=FakeScripts())
+    task = Task(task_id="t1", kind="profile.validate", params={"round_no": 1})
+    result = profiling.validate(
+        RunnerContext(task=task, run_dir=run_dir, extra={}), deps
+    )
+    assert result.status == "failed"
+    assert "op_statistic.csv" in (result.error or "")
+
+
+def test_unparseable_load_name_defaults_to_strict():
+    """目录名解析不出长度比时从严要求 decode 型——宁误拦不误放。"""
+    from msagent.tuner_orchestrator.executors.profiling import required_deliverables
+
+    assert required_deliverables("自定义负载") == required_deliverables(
+        "decode_128_128"
+    )
+
+
+def test_plan_honors_per_load_window(tmp_path):
+    """窗口可按负载单独配置：prefill 单请求耗时长，常需更长窗口。
+
+    此前 plan 用全局 window_seconds 统一套用，per-load 配置不被采用——真机
+    为此把全局窗口 30→170，decode 被连带放大到 15GB 数据。
+    """
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    resolved = {
+        **RESOLVED,
+        "profiling": {
+            "window_seconds": 30,
+            "loads": [
+                {"name": "decode_128_128", "input_len": 128, "output_len": 128},
+                {
+                    "name": "prefill_2048_512",
+                    "input_len": 2048,
+                    "output_len": 512,
+                    "window_seconds": 100,
+                },
+            ],
+        },
+    }
+    deps = ExecutorDeps(run_dir=run_dir, scripts=FakeScripts())
+    task = Task(
+        task_id="t1",
+        kind="profile.plan",
+        params={"resolved": resolved, "round_no": 1},
+    )
+    result = profiling.plan(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+
+    assert result.ok, result.error
+    plan = json.loads(
+        (run_dir / "round-1" / "profiling" / "plan.json").read_text(encoding="utf-8")
+    )
+    by_name = {load["name"]: load for load in plan["loads"]}
+    assert by_name["decode_128_128"]["window_seconds"] == 30
+    assert by_name["prefill_2048_512"]["window_seconds"] == 100
+    assert by_name["prefill_2048_512"]["pressure_time"] > 100
+
+
+def test_parse_skips_completed_ranks(tmp_path):
+    """重试跳过已有 analyse.done 的 rank：单 rank 解析可达 100 分钟，从头再来致命。
+
+    真机实测：rank1 解析约 1.5 小时后进程消失，重试把已完成的 rank0 又解析了
+    一遍——15GB 级数据上每次重试多耗数小时。
+    """
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    raw = run_dir / "round-1" / "profiling" / "decode" / "raw"
+    raw.mkdir(parents=True)
+
+    # rank0 已完成（有完成标记与产物）
+    done_out = raw / "rank0_1_1_ascend_pt" / "ASCEND_PROFILER_OUTPUT"
+    done_out.mkdir(parents=True)
+    (done_out / "analyse.done").write_text("ok", encoding="utf-8")
+    for name in profiling.DELIVERABLES:
+        (done_out / name).write_text("data", encoding="utf-8")
+
+    # rank1 未完成（无标记）
+    pending = raw / "rank1_2_2_ascend_pt"
+    pending.mkdir()
+
+    analysed: list[str] = []
+
+    class Scripts(FakeScripts):
+        def _executor(self, command, *, cwd, env, timeout):
+            analysed.append(command[-1])
+            out = pending / "ASCEND_PROFILER_OUTPUT"
+            out.mkdir(exist_ok=True)
+            (out / "analyse.done").write_text("ok", encoding="utf-8")
+            for name in profiling.DELIVERABLES:
+                (out / name).write_text("data", encoding="utf-8")
+            return 0, "", ""
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=Scripts())
+    task = Task(task_id="t1", kind="profile.parse", params={"raw_dir": str(raw)})
+    result = profiling.parse(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+
+    assert result.ok, result.error
+    assert len(analysed) == 1, "只应解析未完成的 rank1"
+    assert "rank1_2_2_ascend_pt" in analysed[0]
+    assert result.metrics["skipped_completed"] == ["rank0_1_1_ascend_pt"]
+
+
+def test_parse_all_completed_short_circuits(tmp_path):
+    """全部 rank 已完成时直接成功，不重复解析任何一个。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    raw = run_dir / "round-1" / "profiling" / "d" / "raw"
+    raw.mkdir(parents=True)
+    out = raw / "rank0_1_1_ascend_pt" / "ASCEND_PROFILER_OUTPUT"
+    out.mkdir(parents=True)
+    (out / "analyse.done").write_text("ok", encoding="utf-8")
+    for name in profiling.DELIVERABLES:
+        (out / name).write_text("data", encoding="utf-8")
+
+    class Scripts(FakeScripts):
+        def _executor(self, command, *, cwd, env, timeout):
+            raise AssertionError("全部已完成时不应再调解析")
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=Scripts())
+    task = Task(task_id="t1", kind="profile.parse", params={"raw_dir": str(raw)})
+    result = profiling.parse(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+    assert result.ok
+    assert result.metrics["skipped_completed"] == ["rank0_1_1_ascend_pt"]
