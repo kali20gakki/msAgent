@@ -963,3 +963,84 @@ def test_torch_npu_candidates_prefer_vllm_sibling(monkeypatch):
     )
     assert got[0] == "/explicit/python3"
     assert got[1] == "/cfg/python3"
+
+
+def test_perf_records_host_load_for_comparability(tmp_path):
+    """度量时记录整机负载：共享机器上环境负载会影响在飞并发的稳定性。
+
+    真机两轮间隔 14 小时（白天 vs 凌晨），离散度 14.23% → 5.30%，而配置逐字相同、
+    服务均为全新启动——环境负载是最大嫌疑。不记录它，白天测的基线与凌晨测的
+    复验轮比对时，环境差异会被当成优化收益。此处只记录不判断。
+    """
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+
+    def _gen(args, output_path):
+        work_dir = Path(args[args.index("--work-dir") + 1])
+        (work_dir / "20261016_1" / "performances").mkdir(parents=True, exist_ok=True)
+        return 0, "", ""
+
+    def _parse(args, output_path):
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps({"output_throughput": 275.7, "stable_sample_count": 44}),
+            encoding="utf-8",
+        )
+        return 0, "", ""
+
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=FakeScripts(
+            {"gen_aisbench_cmd.py": _gen, "parse_aisbench_result.py": _parse}
+        ),
+    )
+    task = Task(
+        task_id="t1", kind="bench.perf", params={"resolved": RESOLVED, "repeat": 1}
+    )
+    result = benchmark.perf(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+
+    assert result.ok
+    # Windows 无 getloadavg，该平台下记为 None 属预期
+    if result.metrics["host_load"] is not None:
+        snapshot = result.metrics["host_load"]
+        assert "loadavg_1m" in snapshot and "cpu_count" in snapshot
+        saved = json.loads(
+            (run_dir / "baseline" / "e2e" / "perf" / "r1.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert saved["host_load"]["loadavg_1m"] == snapshot["loadavg_1m"]
+
+
+def test_aggregate_carries_load_of_each_round(tmp_path):
+    """汇总带出各轮负载：离散度偏大时据此判断是否环境所致。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    run_dir = tmp_path / "tuner-demo"
+    perf_dir = run_dir / "baseline" / "e2e" / "perf"
+    perf_dir.mkdir(parents=True)
+    for index, (throughput, load) in enumerate(
+        [(270.4, 20.1), (236.2, 18.7), (240.1, 3.2)], start=1
+    ):
+        (perf_dir / f"r{index}.json").write_text(
+            json.dumps(
+                {"output_throughput": throughput, "host_load": {"loadavg_1m": load}}
+            ),
+            encoding="utf-8",
+        )
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=FakeScripts())
+    task = Task(task_id="t1", kind="bench.aggregate", params={"scope": "baseline"})
+    result = benchmark.aggregate(
+        RunnerContext(task=task, run_dir=run_dir, extra={}), deps
+    )
+
+    assert result.ok
+    assert result.metrics["host_loadavg_rounds"] == [20.1, 18.7, 3.2]
+    summary = json.loads(
+        (run_dir / "baseline" / "e2e" / "perf_summary.json").read_text(encoding="utf-8")
+    )
+    assert summary["host_loadavg_rounds"] == [20.1, 18.7, 3.2]

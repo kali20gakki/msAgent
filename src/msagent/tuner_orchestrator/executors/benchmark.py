@@ -19,6 +19,8 @@ AISBench 把结果写入工作目录下以时间戳命名的子目录，目录�
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 from statistics import median
 from typing import Any
@@ -241,6 +243,8 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     base = scope_dir(deps.run_dir, params)
     work_dir = base / "e2e" / "perf" / "raw"
 
+    # 在压测前取负载快照：压测自身会抬高负载，事后取到的是被自己影响后的值
+    load_snapshot = host_load()
     produced, error = _run_aisbench("perf", context, deps, work_dir, [])
     if error is not None:
         return error
@@ -260,6 +264,12 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(f"性能结果归一化失败：{parsed.error_summary()}", ERROR_SCRIPT)
 
     normalized = parsed.output
+    if isinstance(normalized, dict) and load_snapshot is not None:
+        normalized["host_load"] = load_snapshot
+        output_path.write_text(
+            json.dumps(normalized, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
     if not isinstance(normalized, dict) or normalized.get(THROUGHPUT_KEY) is None:
         return failed(
             f"归一化结果缺少 {THROUGHPUT_KEY} 字段，无法参与中位数计算", ERROR_CONTRACT
@@ -288,6 +298,7 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "stable_sample_count": sample_count,
             "stable_confidence_ok": normalized.get("stable_confidence_ok"),
             "failed_requests": normalized.get("failed_requests"),
+            "host_load": load_snapshot,
         },
         evidence=[{"path": rel, "fields": [THROUGHPUT_KEY, "stable_sample_count"]}],
     )
@@ -316,6 +327,7 @@ def aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
 
     throughputs: list[float] = []
+    round_loads: list[float] = []
     for path in files:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -325,6 +337,9 @@ def aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             return failed(f"{path.name} 缺少数值型 {THROUGHPUT_KEY}", ERROR_CONTRACT)
         throughputs.append(float(value))
+        load = data.get("host_load") if isinstance(data, dict) else None
+        if isinstance(load, dict) and load.get("loadavg_1m") is not None:
+            round_loads.append(float(load["loadavg_1m"]))
 
     center = median(throughputs)
     spread_pct = (
@@ -341,6 +356,9 @@ def aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 "rounds": len(throughputs),
                 "spread_pct": round(spread_pct, 2),
                 "metric": THROUGHPUT_KEY,
+                # 各轮的整机负载。离散度偏大时，它是判断"是否环境所致"的第一手
+                # 依据——同一口径在负载悬殊的时段测出的吞吐本不可直接相比。
+                "host_loadavg_rounds": round_loads or None,
                 "sources": [p.relative_to(deps.run_dir).as_posix() for p in files],
             },
             indent=2,
@@ -357,9 +375,32 @@ def aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "throughput_median": center,
             "rounds": len(throughputs),
             "spread_pct": round(spread_pct, 2),
+            "host_loadavg_rounds": round_loads or None,
         },
         evidence=[{"path": rel, "fields": ["throughput_median", "throughput_rounds"]}],
     )
+
+
+def host_load() -> dict[str, Any] | None:
+    """出：度量时刻的整机负载快照；取不到时为 None。
+
+    共享机器上的环境负载会直接影响在飞并发的稳定性，而稳态窗口正是按在飞并发
+    划定的——同一口径在负载 20 与负载 2 下测出的吞吐不可直接相比。记录它使这类
+    差异事后可辨：否则白天测的基线与凌晨测的复验轮比对时，环境差异会被当成优化
+    收益。此处只记录不判断，门槛需要积累数据后才有依据。
+    """
+    if sys.platform == "win32":
+        return None  # Windows 无该接口（开发期兼容，Linux 为目标平台）
+    try:
+        one, five, fifteen = os.getloadavg()
+    except OSError:
+        return None
+    return {
+        "loadavg_1m": round(one, 2),
+        "loadavg_5m": round(five, 2),
+        "loadavg_15m": round(fifteen, 2),
+        "cpu_count": os.cpu_count(),
+    }
 
 
 def _load_resolved(deps: ExecutorDeps) -> dict[str, Any] | None:
