@@ -46,6 +46,14 @@ PRESSURE_MARGIN_SEC = 40
 WINDOW_HARD_CAP_SEC = 300
 DEFAULT_WINDOW_SEC = 60
 
+# 离线解析的超时按数据量伸缩。真机实测（昇腾 910B3，Qwen2.5-Coder-0.5B）：
+# prefill 1.4 MB/卡 用 30.9 s，decode 476 MB/卡 用 503.0 s——即固定开销约 30 s、
+# 边际速率约 1 s/MB，以线性为主。取 2 倍安全系数：3 GB/卡约需 51 分钟，固定
+# 1 小时的余量过薄，故改为按量计算而非固定值。
+PARSE_OVERHEAD_SEC = 120.0
+PARSE_SEC_PER_MB = 2.0
+PARSE_MIN_TIMEOUT_SEC = 600.0
+
 
 def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """计算采集计划。
@@ -282,6 +290,7 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not raw_path.is_dir():
         return failed(f"原始数据目录不存在：{raw_path}", ERROR_CONTRACT)
 
+    started_at = time.monotonic()
     targets = _ascend_pt_dirs(raw_path)
     if not targets:
         return failed(
@@ -289,6 +298,17 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
 
     runner = deps.scripts
+    # 超时按单个 rank 的数据量计算：各 rank 分别解析，故以其中最大者为准
+    sizes_mb = {t.name: _dir_size(t) / 1024 / 1024 for t in targets}
+    explicit = params.get("timeout_sec")
+    timeout_sec = (
+        float(explicit)
+        if explicit is not None
+        else max(
+            PARSE_MIN_TIMEOUT_SEC,
+            PARSE_OVERHEAD_SEC + max(sizes_mb.values(), default=0.0) * PARSE_SEC_PER_MB,
+        )
+    )
     # 解析须用带 torch_npu 的解释器，不能用控制面自身的——后者在隔离工具环境里。
     # 预检阶段已探明并落盘，此处取用；两处不一致会使预检通过而解析失败。
     interpreter = params.get("python") or _preflight_torch_npu_python(deps)
@@ -302,7 +322,7 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             command,
             cwd=None,
             env=None,
-            timeout=float(params.get("timeout_sec", 3600)),
+            timeout=timeout_sec,
         )
         if returncode != 0:
             tail = (stderr or stdout or "").strip()[-400:]
@@ -324,7 +344,16 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             )
     return succeeded(
         artifacts=artifacts,
-        metrics={"output_dir": str(output_dir), "deliverables": len(artifacts)},
+        metrics={
+            "output_dir": str(output_dir),
+            "deliverables": len(artifacts),
+            "ranks": len(targets),
+            # 耗时与数据量一并记录：超时策略的参数据此校准，真模型的量级与小模型
+            # 相差两个数量级，只有积累实测值才能验证线性外推是否成立
+            "elapsed_sec": round(time.monotonic() - started_at, 1),
+            "raw_size_mb": {name: round(mb, 1) for name, mb in sizes_mb.items()},
+            "timeout_sec": round(timeout_sec, 1),
+        },
     )
 
 
@@ -355,9 +384,27 @@ def validate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             missing.append(f"{target.name}: 无 ASCEND_PROFILER_OUTPUT")
             continue
         absent = [name for name in DELIVERABLES if not _nonempty(output_dir / name)]
-        report[target.name] = {"ok": not absent, "missing": absent}
+        # 区分"解析未完成"与"解析完成但无算子级统计"：两者缺件表现相同，但处置
+        # 完全不同——前者要重采或重解析，后者要加大采集窗口使窗口内有足够的算子
+        # 执行记录。判据是解析完成标记与时间线产物是否齐备。
+        parsed_ok = _nonempty(output_dir / "analyse.done") or _nonempty(
+            output_dir / "trace_view.json"
+        )
+        report[target.name] = {
+            "ok": not absent,
+            "missing": absent,
+            "parsed": parsed_ok,
+            "present": sorted(p.name for p in output_dir.iterdir() if p.is_file()),
+        }
         if absent:
-            missing.append(f"{target.name}: 缺 {'、'.join(absent)}")
+            if parsed_ok:
+                missing.append(
+                    f"{target.name}: 解析已完成但缺 {'、'.join(absent)}"
+                    "（窗口内算子执行记录不足所致，须加大该负载的 pressure_time"
+                    " 或 num_prompts）"
+                )
+            else:
+                missing.append(f"{target.name}: 缺 {'、'.join(absent)}（解析未完成）")
 
     if not report:
         return failed("未找到任何采集负载目录", ERROR_CONTRACT)

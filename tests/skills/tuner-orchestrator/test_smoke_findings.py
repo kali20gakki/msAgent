@@ -1044,3 +1044,143 @@ def test_aggregate_carries_load_of_each_round(tmp_path):
         (run_dir / "baseline" / "e2e" / "perf_summary.json").read_text(encoding="utf-8")
     )
     assert summary["host_loadavg_rounds"] == [20.1, 18.7, 3.2]
+
+
+# ------------------- 第 13 轮：解析耗时校准与缺件诊断
+
+
+def test_parse_timeout_scales_with_data_size(tmp_path):
+    """解析超时按数据量计算，不用固定值。
+
+    真机实测：prefill 1.4 MB/卡 用 30.9 s，decode 476 MB/卡 用 503.0 s——固定开销
+    约 30 s、边际约 1 s/MB，以线性为主。固定 1 小时对 3 GB/卡（约 51 分钟）余量
+    过薄，而真模型的量级比小模型高两个数量级。
+    """
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    raw = run_dir / "round-1" / "profiling" / "decode" / "raw"
+    pt = raw / "rank0_1_2_ascend_pt"
+    out = pt / "ASCEND_PROFILER_OUTPUT"
+    out.mkdir(parents=True)
+    for name in profiling.DELIVERABLES:
+        (out / name).write_text("data", encoding="utf-8")
+    # 约 3 MB 的原始数据
+    (pt / "big.bin").write_bytes(b"x" * (3 * 1024 * 1024))
+
+    timeouts: list[float] = []
+
+    class Scripts(FakeScripts):
+        def _executor(self, command, *, cwd, env, timeout):
+            timeouts.append(timeout)
+            return 0, "", ""
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=Scripts())
+    task = Task(task_id="t1", kind="profile.parse", params={"raw_dir": str(raw)})
+    result = profiling.parse(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+
+    assert result.ok, result.error
+    # 小数据量时取下限，不会低到不够固定开销
+    assert timeouts[0] >= profiling.PARSE_MIN_TIMEOUT_SEC
+    assert result.metrics["raw_size_mb"], "数据量须记录，供校准超时参数"
+    assert "elapsed_sec" in result.metrics
+
+
+def test_parse_timeout_can_be_overridden(tmp_path):
+    """显式给定超时时以其为准——真模型的量级可能超出线性外推的适用范围。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    raw = run_dir / "round-1" / "profiling" / "d" / "raw"
+    out = raw / "rank0_1_2_ascend_pt" / "ASCEND_PROFILER_OUTPUT"
+    out.mkdir(parents=True)
+    for name in profiling.DELIVERABLES:
+        (out / name).write_text("data", encoding="utf-8")
+
+    seen: list[float] = []
+
+    class Scripts(FakeScripts):
+        def _executor(self, command, *, cwd, env, timeout):
+            seen.append(timeout)
+            return 0, "", ""
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=Scripts())
+    task = Task(
+        task_id="t1",
+        kind="profile.parse",
+        params={"raw_dir": str(raw), "timeout_sec": 99},
+    )
+    profiling.parse(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+    assert seen == [99.0]
+
+
+def test_validate_distinguishes_parsed_but_empty_from_unparsed(tmp_path):
+    """区分"解析未完成"与"解析完成但无算子级统计"——两者缺件表现相同，处置不同。
+
+    真机实测：prefill_2048 两 rank 各 6 个文件（analyse.done / analysis.db /
+    api_statistic.csv / trace_view.json 等），而 decode_128 各 12 个（多出
+    op_statistic / kernel_details / operator_details / step_trace_time 等算子级
+    统计）。解析退出码正常、analyse.done 存在，故不是解析失败。
+    """
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    profiling_dir = run_dir / "round-1" / "profiling"
+
+    # decode：交付件齐备
+    decode_out = (
+        profiling_dir / "decode_128" / "raw" / "r0_ascend_pt" / "ASCEND_PROFILER_OUTPUT"
+    )
+    decode_out.mkdir(parents=True)
+    for name in profiling.DELIVERABLES:
+        (decode_out / name).write_text("data", encoding="utf-8")
+
+    # prefill：解析完成（analyse.done + trace_view）但无算子级统计
+    prefill_out = (
+        profiling_dir
+        / "prefill_2048"
+        / "raw"
+        / "r0_ascend_pt"
+        / "ASCEND_PROFILER_OUTPUT"
+    )
+    prefill_out.mkdir(parents=True)
+    (prefill_out / "analyse.done").write_text("ok", encoding="utf-8")
+    (prefill_out / "trace_view.json").write_text("{}", encoding="utf-8")
+    (prefill_out / "api_statistic.csv").write_text("a", encoding="utf-8")
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=FakeScripts())
+    task = Task(task_id="t1", kind="profile.validate", params={"round_no": 1})
+    result = profiling.validate(
+        RunnerContext(task=task, run_dir=run_dir, extra={}), deps
+    )
+
+    assert result.status == "failed", "缺算子级统计仍须拦住——归因读的正是这些文件"
+    assert "解析已完成但缺" in (result.error or "")
+    assert "pressure_time" in (result.error or ""), "须给出可执行的处置方向"
+
+
+def test_validate_reports_unparsed_differently(tmp_path):
+    """解析未完成时给出不同诊断：该重采或重解析，而非加大窗口。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    out = (
+        run_dir
+        / "round-1"
+        / "profiling"
+        / "decode"
+        / "raw"
+        / "r0_ascend_pt"
+        / "ASCEND_PROFILER_OUTPUT"
+    )
+    out.mkdir(parents=True)
+    (out / "api_statistic.csv").write_text("a", encoding="utf-8")
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=FakeScripts())
+    task = Task(task_id="t1", kind="profile.validate", params={"round_no": 1})
+    result = profiling.validate(
+        RunnerContext(task=task, run_dir=run_dir, extra={}), deps
+    )
+
+    assert result.status == "failed"
+    assert "解析未完成" in (result.error or "")
