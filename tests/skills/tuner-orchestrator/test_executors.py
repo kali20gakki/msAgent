@@ -111,6 +111,7 @@ def make_deps(tmp_path: Path, scripts: Any = None, **kwargs: Any) -> ExecutorDep
     """
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir(exist_ok=True)
+    kwargs.setdefault("service_probe", lambda port: True)
     return ExecutorDeps(run_dir=run_dir, scripts=scripts or FakeScripts(), **kwargs)
 
 

@@ -1,0 +1,172 @@
+"""产物契约测试：每个被门禁读取的产物都必须有产出方。
+
+这类缺陷在真机联调里反复出现，且单元测试全绿而实机必阻塞：
+
+| 产物 / 输入 | 读取方 | 曾缺的产出方 | 真机后果 |
+|---|---|---|---|
+| `model_path_exists` 等 | PF-2/3/5 | 无（仅测试注入） | 预检必阻塞 |
+| `service_lease.json` | BL-5 | 无 | 基线永不通过 |
+| `profile_manifest.json` | PR-1/4/5 | 无 | 采集→归因不可达 |
+
+共同病根是**测试直接注入门禁输入，绕过了产出环节**。本文件从另一侧检查：枚举
+门禁实际读取的键，断言它们在非注入路径下确有来源——要么由某个执行器写入产物，
+要么由协调器在冻结判定输入时注入运行期事实。
+
+新增门禁时若忘了实现产出方，这里会失败；而逐个阶段的用例不会。
+"""
+
+from __future__ import annotations
+
+import inspect
+import re
+from pathlib import Path
+
+import pytest
+
+from msagent.tuner_orchestrator.executors import benchmark, env, profiling, report
+from msagent.tuner_orchestrator.phases import predicates
+
+SRC = Path(__file__).resolve().parents[3] / "src" / "msagent" / "tuner_orchestrator"
+
+# 协调器在每 tick 冻结判定输入时注入的运行期事实——它们不来自磁盘产物，故不要求
+# 有执行器产出方。来源见 coordinator._freeze。
+COORDINATOR_INJECTED = {
+    "service_healthy",
+    "intent_mode",
+    "approval_satisfied",
+    "candidates_remaining",
+    # 由 AI 会话在交接阶段产出，或由协调器按运行期状态注入
+    "critic_verdict",
+    "op_converged",
+    "op_precision_pass",
+    "op_gain_above_threshold",
+    "comparison_present",
+    "readmission_ok",
+    "non_operator_bottleneck",
+    "candidates_selected",
+    "candidates_pending",
+    "selected_has_source_path",
+    "selected_shapes_count",
+    "external_deliverable_validated",
+    "input_request_exhausted",
+    "service_preempted",
+    "baseline_retry_count",
+    "profile_retry_count",
+    "profile_num_prompts_ok",
+    "rollback_done",
+    "rollback_executed",
+    "rollback_verified",
+    "effective_verified",
+    "redeploy_applied",
+    "verdict_action",
+    "verdict_directive",
+    "run_dir_exists",
+    "phase",
+    "round_no",
+    # 调优阶段（OPERATOR_TUNING）由 AI 会话承担，其事实经交接产物或协调器注入
+    "op_build_failed",
+    # DE-2：回退/保留指令是否已执行，由协调器在派发回退任务后注入。默认为真，
+    # 故缺注入不会误拦——但仍列出以表明来源明确。
+    "directive_executed",
+}
+
+
+def gate_inputs() -> set[str]:
+    """出：各阶段出口谓词实际读取的输入键集合。
+
+    以源码文本提取 ``inputs.get("x")`` 与 ``inputs["x"]``——比维护一份手写清单
+    可靠，新增门禁时自动纳入。
+    """
+    source = (SRC / "phases" / "predicates.py").read_text(encoding="utf-8")
+    keys = set(re.findall(r'inputs\.get\(\s*"([a-z0-9_]+)"', source))
+    keys |= set(re.findall(r'inputs\[\s*"([a-z0-9_]+)"\s*\]', source))
+    return keys
+
+
+def frozen_inputs() -> set[str]:
+    """出：``freeze_predicate_inputs`` 从磁盘产物算出的输入键集合。"""
+    source = inspect.getsource(predicates.freeze_predicate_inputs)
+    return set(re.findall(r'inputs\[\s*"([a-z0-9_]+)"\s*\]\s*=', source))
+
+
+def test_every_gate_input_has_a_source():
+    """每个门禁读取的输入，都应有来源：冻结产物、或协调器注入。
+
+    漏掉产出方时该输入恒为假，对应门禁永不通过，而单元测试因直接注入而看不出。
+    """
+    unsourced = gate_inputs() - frozen_inputs() - COORDINATOR_INJECTED
+    assert not unsourced, (
+        f"以下门禁输入无来源（既不由 freeze 从产物算出，也不在协调器注入清单内）："
+        f"{sorted(unsourced)}。新增门禁时须同时实现产出方，否则该门禁永不通过"
+    )
+
+
+def executor_written_paths() -> set[str]:
+    """出：各执行器声明会写出的 run 内相对产物路径（含形如 ``round-N`` 的模式）。"""
+    written: set[str] = set()
+    for module in (env, benchmark, profiling, report):
+        source = inspect.getsource(module)
+        # artifact("x/y.json", ...) 与 f-string 形式的相对路径
+        written |= set(re.findall(r'artifact\(\s*"([^"]+)"', source))
+        written |= set(re.findall(r'artifact\(\s*f"([^"]+)"', source))
+        # 直接写盘的路径常量
+        written |= set(
+            re.findall(r'"((?:baseline|state|round-[^"/]*)/[^"]+\.json)"', source)
+        )
+    return written
+
+
+@pytest.mark.parametrize(
+    "artifact_path",
+    [
+        "baseline/resolved.json",
+        "baseline/preflight_report.json",
+        "baseline/baseline.json",
+        "baseline/service_lease.json",
+        "baseline/e2e/perf_summary.json",
+    ],
+)
+def test_gate_read_artifacts_have_writers(artifact_path):
+    """门禁读取的关键产物都有执行器写出。
+
+    逐项列出而非自动推导：这些路径是阶段门禁的硬依赖，值得显式钉住——其中
+    service_lease.json 与 preflight_report.json 都曾因无产出方而使对应门禁恒假。
+    """
+    sources = "\n".join(
+        (SRC / name).read_text(encoding="utf-8")
+        for name in (
+            "executors/env.py",
+            "executors/benchmark.py",
+            "executors/report.py",
+            "executors/profiling.py",
+        )
+    )
+    sources += (SRC / "resources" / "service.py").read_text(encoding="utf-8")
+    tail = artifact_path.rsplit("/", 1)[-1]
+    assert tail in sources, f"{artifact_path} 被门禁读取，但没有任何执行器写出它"
+
+
+def test_profile_manifest_is_written_by_validate():
+    """采集口径清单由 profile.validate 写出。
+
+    PR-1/PR-4/PR-5 全部取自该文件，缺产出方会使 PROFILE → ATTRIBUTION 不可达
+    （真机第 15 轮即如此：15 个任务全成功而阶段判阻塞）。
+    """
+    source = inspect.getsource(profiling.validate)
+    assert "profile_manifest.json" in source
+    assert "window_seconds" in source
+    assert "code_state_matches" in source
+
+
+def test_frozen_inputs_cover_all_gate_prefixes():
+    """各阶段门禁的输入前缀都有对应的冻结逻辑。
+
+    按前缀粗粒度检查，用于发现"整组输入都没实现"的情形——逐键检查由
+    test_every_gate_input_has_a_source 负责。
+    """
+    produced = frozen_inputs() | COORDINATOR_INJECTED
+    for prefix in ("intent_", "resolved_", "baseline_", "profile_", "round_"):
+        matching = {key for key in gate_inputs() if key.startswith(prefix)}
+        if not matching:
+            continue
+        assert matching & produced, f"前缀 {prefix} 的门禁输入无任何来源"

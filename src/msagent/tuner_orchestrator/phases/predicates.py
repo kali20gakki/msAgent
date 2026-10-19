@@ -163,14 +163,20 @@ def freeze_predicate_inputs(
     profiling_dir = round_dir / "profiling"
     loads: dict[str, bool] = {}
     if profiling_dir.is_dir():
-        for load_dir in sorted(p for p in profiling_dir.iterdir() if p.is_dir()):
-            # 交付件要求按负载类型区分：prefill 型不产算子级统计（真机实测窗口
-            # 70s 与 200s 均如此，非数据量不足），只要求时间线级产物
-            from msagent.tuner_orchestrator.executors.profiling import (
-                required_deliverables,
-            )
+        # 交付件要求按负载类型区分：prefill 型不产算子级统计（真机实测窗口
+        # 70s 与 200s 均如此，非数据量不足），只要求时间线级产物。类型依据取自
+        # 采集计划里的输入输出长度，而非目录名——后者由用户自由命名。
+        from msagent.tuner_orchestrator.executors.profiling import (
+            plan_load_lengths,
+            required_deliverables,
+        )
 
-            required = required_deliverables(load_dir.name)
+        load_lengths = plan_load_lengths(run_dir, round_no)
+        for load_dir in sorted(p for p in profiling_dir.iterdir() if p.is_dir()):
+            in_len, out_len = load_lengths.get(load_dir.name, (None, None))
+            required = required_deliverables(
+                load_dir.name, input_len=in_len, output_len=out_len
+            )
             # 交付件可能位于 <load>/<ascend_pt>/ASCEND_PROFILER_OUTPUT/
             outputs = list(load_dir.rglob("ASCEND_PROFILER_OUTPUT"))
             ok = bool(outputs) and all(
@@ -241,6 +247,49 @@ def freeze_predicate_inputs(
     )
     inputs["projection_report_present"] = _nonempty(round_dir / "projection_report.md")
 
+    # EV-2 本轮 golden 复测产物。与基线侧同构：精度底座要前后两轮对比才有意义，
+    # 只有基线一侧无法判定精度是否保持。
+    round_acc = round_dir / "e2e" / "accuracy"
+    inputs["round_golden_present"] = round_acc.is_dir() and any(
+        round_acc.glob("*.json")
+    )
+
+    # EV-1 度量口径一致性：本轮复测的 bench_lock 须与基线锁定的一致，否则两轮
+    # 数字不可比，收益无从计算。这是整个判定可比性的根基，故在此逐字段比对而非
+    # 依赖外部注入——此前该输入无产出方，EV-1 恒假。
+    inputs["bench_lock_match"] = _bench_lock_match(baseline, round_json)
+    return _finish_freeze(inputs, extra)
+
+
+def _bench_lock_match(baseline: dict | None, round_json: dict | None) -> bool | None:
+    """入：``baseline`` 基线摘要、``round_json`` 本轮摘要。
+    出：两轮度量口径是否一致；任一方缺失时为 None（尚不可判，不等于不一致）。
+
+    逐字段比对而非比对整体哈希：字段集可能随版本增减，而判定关心的是**共有字段
+    是否取值相同**。基线有而本轮没有的字段视为不一致——复测漏锁了口径同样使
+    数字不可比。
+    """
+    if not isinstance(baseline, dict) or not isinstance(round_json, dict):
+        return None
+    base_lock = baseline.get("bench_lock")
+    round_lock = round_json.get("bench_lock") or (round_json.get("e2e") or {}).get(
+        "bench_lock"
+    )
+    if not isinstance(base_lock, dict):
+        return None
+    if not isinstance(round_lock, dict):
+        return False
+    return all(round_lock.get(key) == value for key, value in base_lock.items())
+
+
+def _finish_freeze(
+    inputs: dict[str, Any], extra: dict[str, Any] | None
+) -> dict[str, Any]:
+    """入：``inputs`` 已算出的输入、``extra`` 运行期注入项。出：合并后的输入字典。
+
+    运行期事实后合并：它们覆盖产物推导值（如服务健康以实时探测为准，而非 PID
+    文件是否存在）。
+    """
     if extra:
         inputs.update(extra)
     return inputs
@@ -475,6 +524,26 @@ def _profile(inputs: dict[str, Any]) -> Decision | None:
             return _decision(PROFILE, ExitReason.RECOLLECT, gates, inputs)
         return _blocked("BLOCKED_PROFILE", inputs, gates, "同口径重采次数已达上限")
     failed = [k for k, v in gates.items() if not v]
+    # 清单缺失与代码态不匹配要分开说：前者是采集收口未完成（validate 尚未写出
+    # 清单，或写入失败），后者是采集期间代码变了、数据对应哪份实现已无法确定。
+    # 两者处置完全不同，混在"采集未就绪"里看不出该查什么。
+    if not inputs.get("profile_manifest_present"):
+        return _blocked(
+            "BLOCKED_PROFILE",
+            inputs,
+            gates,
+            "PR-4：采集口径清单 profile_manifest.json 缺失——该文件由采集校验通过后"
+            "写出，缺它说明 profile.validate 未完成或写入失败。窗口与代码态校验"
+            "（PR-1/PR-5）也取自它，故一并不过",
+        )
+    if not gates["PR-5"]:
+        return _blocked(
+            "BLOCKED_PROFILE",
+            inputs,
+            gates,
+            "PR-5：采集所对应的代码态与生效态记录不一致——采集期间代码发生变更，"
+            "采到的数据对应哪一份实现已无法确定，须重新采集",
+        )
     return _blocked(
         "BLOCKED_PROFILE", inputs, gates, f"采集未就绪：{', '.join(failed)}"
     )

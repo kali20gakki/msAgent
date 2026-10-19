@@ -51,13 +51,29 @@ TIMELINE_ONLY_DELIVERABLES = ("trace_view.json", "api_statistic.csv", "task_time
 PREFILL_RATIO = 4.0
 
 
-def required_deliverables(load_name: str | None) -> tuple[str, ...]:
-    """入：``load_name`` 负载目录名。出：该负载应校验的交付件元组。
+def required_deliverables(
+    load_name: str | None,
+    *,
+    input_len: int | None = None,
+    output_len: int | None = None,
+) -> tuple[str, ...]:
+    """入：``load_name`` 负载名、``input_len`` 与 ``output_len`` 该负载的输入输出长度。
+    出：该负载应校验的交付件元组。
 
-    以目录名中的 input/output 长度比判定负载类型（如 ``prefill_2048_512`` 为
-    2048/512=4 ≥ 4）；无法解析出长度时按 decode 型从严要求——归因依赖算子级
-    统计，宁误拦不误放。
+    按 input/output 长度比判定负载类型（比值 ≥ ``PREFILL_RATIO`` 为 prefill 型，
+    只产时间线级产物）。**长度以显式参数为准**——它来自 ``plan.json``，是规划阶段
+    落盘的权威值；负载名是人写的自由文本，不该承载语义。仅在取不到长度时才退回
+    解析名字中的数字（形如 ``prefill_2048_512``），这只是兜底。
+
+    两者都取不到时按 decode 型从严要求——归因依赖算子级统计，宁误拦不误放。
     """
+    if input_len is not None and output_len is not None:
+        try:
+            ratio = int(input_len) / int(output_len)
+        except (ValueError, ZeroDivisionError):
+            ratio = 0.0
+        return TIMELINE_ONLY_DELIVERABLES if ratio >= PREFILL_RATIO else DELIVERABLES
+
     import re
 
     numbers = re.findall(r"\d+", str(load_name or ""))
@@ -65,10 +81,40 @@ def required_deliverables(load_name: str | None) -> tuple[str, ...]:
         try:
             ratio = int(numbers[0]) / int(numbers[1])
         except (ValueError, ZeroDivisionError):
-            ratio = 0
+            ratio = 0.0
         if ratio >= PREFILL_RATIO:
             return TIMELINE_ONLY_DELIVERABLES
     return DELIVERABLES
+
+
+def plan_load_lengths(run_dir: Path, round_no: int) -> dict[str, tuple[int, int]]:
+    """入：``run_dir`` run 目录、``round_no`` 轮号。
+    出：``负载名 -> (input_len, output_len)``；计划不可读或字段缺失时为空字典。
+
+    负载类型的权威依据来自采集计划而非目录名——计划是规划阶段落盘的，而目录名
+    由用户在配置里自由命名。
+    """
+    path = run_dir / f"round-{round_no}" / "profiling" / "plan.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    loads = data.get("loads") if isinstance(data, dict) else None
+    if not isinstance(loads, list):
+        return {}
+    lengths: dict[str, tuple[int, int]] = {}
+    for item in loads:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        in_len = item.get("input_len")
+        out_len = item.get("output_len")
+        if name and in_len is not None and out_len is not None:
+            try:
+                lengths[str(name)] = (int(in_len), int(out_len))
+            except (TypeError, ValueError):
+                continue
+    return lengths
 
 
 # 并发达峰所需时间，采集窗口须在此之后开始
@@ -409,12 +455,14 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
-    # raw_path 形如 <load>/raw；外部传入单份 ascend_pt 时取其祖先链上的负载名，
-    # 凑不出长度比时 required_deliverables 会从严处理
+    # raw_path 形如 <load>/raw；外部传入单份 ascend_pt 时取其祖先链上的负载名
     load_name = (
         raw_path.parent.parent.name if raw_path.name == "raw" else raw_path.parent.name
     )
-    required = required_deliverables(load_name)
+    in_len, out_len = plan_load_lengths(
+        deps.run_dir, int(params.get("round_no", context.task.round_no))
+    ).get(load_name, (None, None))
+    required = required_deliverables(load_name, input_len=in_len, output_len=out_len)
     artifacts = []
     for name in required:
         target = output_dir / name
@@ -458,11 +506,15 @@ def validate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     report: dict[str, Any] = {}
     missing: list[str] = []
+    # 负载类型的权威依据是采集计划里的输入输出长度，不是目录名——目录名由用户
+    # 在配置里自由命名，可能不含长度（如 prefill_2048 只有一个数字）
+    lengths = plan_load_lengths(deps.run_dir, round_no)
     for target in targets:
-        # 交付件要求按负载类型区分。target 即负载目录（round-N/profiling/<load>），
-        # 名字直接可用；外部交付件路径则取其自身或父名，凑不出长度比时从严
         load_name = target.name
-        required = required_deliverables(load_name)
+        in_len, out_len = lengths.get(load_name, (None, None))
+        required = required_deliverables(
+            load_name, input_len=in_len, output_len=out_len
+        )
         output_dir = _find_profiler_output(target)
         if output_dir is None:
             report[target.name] = {"ok": False, "missing": list(required)}
@@ -483,10 +535,17 @@ def validate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         }
         if absent:
             if parsed_ok:
+                # 提示要分型：decode 型缺算子级统计可能是执行记录不足；而被判为
+                # prefill 型的负载缺的是时间线级产物，加大窗口无用（真机验证：
+                # 窗口 30s→170s 数据量不变），那是该重采
+                hint = (
+                    "（该负载按输入输出长度判为 decode 型，缺算子级统计通常是窗口内"
+                    "执行记录不足，须加大 pressure_time 或 num_prompts）"
+                    if required is DELIVERABLES
+                    else "（解析已完成而时间线级产物仍缺失，须重采该负载）"
+                )
                 missing.append(
-                    f"{target.name}: 解析已完成但缺 {'、'.join(absent)}"
-                    "（窗口内算子执行记录不足所致，须加大该负载的 pressure_time"
-                    " 或 num_prompts）"
+                    f"{target.name}: 解析已完成但缺 {'、'.join(absent)}{hint}"
                 )
             else:
                 missing.append(f"{target.name}: 缺 {'、'.join(absent)}（解析未完成）")
@@ -495,7 +554,80 @@ def validate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed("未找到任何采集负载目录", ERROR_CONTRACT)
     if missing:
         return failed("采集交付件不完整——" + "；".join(missing), ERROR_CONTRACT)
-    return succeeded(metrics={"loads": report})
+
+    # 校验通过即写采集口径清单。它是 PR-1/PR-4/PR-5 的唯一输入，而此刻才是所有
+    # 事实齐备的时点：窗口来自计划、交付件情况刚校验完、代码态在采集期间未变更
+    # 已可确认。不在此写则该阶段的出口谓词永远无法满足。
+    manifest_path = deps.run_dir / f"round-{round_no}" / "profile_manifest.json"
+    manifest = {
+        "round_no": round_no,
+        "window_seconds": _manifest_window(deps, round_no),
+        # 采集前后的代码态指纹一致则为真。采集期间不应发生代码变更——若变了，
+        # 采到的数据对应的是哪一份实现就无法确定，归因结论也就失去依据。
+        "code_state_matches": _code_state_matches(deps, params),
+        "loads": report,
+        "deliverables_by_load": {
+            name: info.get("present", []) for name, info in report.items()
+        },
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    rel = manifest_path.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "profile_manifest")],
+        metrics={
+            "loads": report,
+            "window_seconds": manifest["window_seconds"],
+            "code_state_matches": manifest["code_state_matches"],
+        },
+        evidence=[{"path": rel, "fields": ["window_seconds", "code_state_matches"]}],
+    )
+
+
+def _manifest_window(deps: ExecutorDeps, round_no: int) -> int | None:
+    """入：``deps`` 共用依赖、``round_no`` 轮号。出：本轮采集的窗口时长。
+
+    取自采集计划。各负载窗口可不同（per-load 配置），此处取其中最大者——门禁校验
+    的是"是否落在合法区间"，而最大者越界即应拒绝。
+    """
+    path = deps.run_dir / f"round-{round_no}" / "profiling" / "plan.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    windows = [
+        int(item["window_seconds"])
+        for item in (data.get("loads") or [])
+        if isinstance(item, dict) and item.get("window_seconds") is not None
+    ]
+    if windows:
+        return max(windows)
+    value = data.get("window_seconds")
+    return int(value) if value is not None else None
+
+
+def _code_state_matches(deps: ExecutorDeps, params: dict[str, Any]) -> bool:
+    """入：``deps`` 共用依赖、``params`` 任务参数。出：采集所对应的代码态是否可信。
+
+    与生效态记录比对：采集期间代码不应变更，否则采到的数据对应哪一份实现无法
+    确定。``code_state`` 参数可显式给出当前指纹；缺省时取生效态记录，无记录则视为
+    一致——首轮基线尚无生效态，此时代码态即当前工作区状态。
+    """
+    from msagent.tuner_orchestrator.state.effective import EffectiveState
+
+    recorded = EffectiveState.read(deps.run_dir)
+    if recorded is None:
+        return True
+    actual = params.get("code_state")
+    if actual is None:
+        return True
+    expected = (recorded.source or {}).get("commit")
+    return expected is None or str(actual) == str(expected)
 
 
 def cleanup(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:

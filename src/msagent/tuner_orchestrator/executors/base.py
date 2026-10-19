@@ -54,6 +54,9 @@ class ExecutorDeps:
     scripts: ScriptRunner = field(default_factory=ScriptRunner)
     services: ServiceManager | None = None
     http_post: Callable[[str, float], int] | None = None
+    # 服务可用性探测。度量任务据此区分"产物缺失"与"服务不可连"——两者表现相同
+    # 而处置完全不同。可替换以便测试不依赖真实监听端口。
+    service_probe: Callable[[int], bool] | None = None
 
     def __post_init__(self) -> None:
         self.run_dir = Path(self.run_dir)
@@ -66,6 +69,20 @@ class ExecutorDeps:
         """出：服务进程管理器（构造时已确保非空，此处仅收敛类型）。"""
         assert self.services is not None
         return self.services
+
+    def service_ok(self, port: int) -> bool:
+        """入：``port`` 服务端口。出：服务是否可用。
+
+        默认以健康端点是否响应判断，而非仅看进程：服务可能由外部管理（此时本 run
+        没有 PID 文件），也可能进程在而未就绪。端口响应才是度量能否进行的实据。
+        """
+        if self.service_probe is not None:
+            return self.service_probe(port)
+        if port <= 0:
+            return False
+        from msagent.tuner_orchestrator.resources.http import get_ok
+
+        return get_ok(f"http://127.0.0.1:{port}/v1/models", timeout_sec=5.0)
 
     def post(self, url: str, timeout_sec: float = 30.0) -> int:
         """入：``url`` 目标地址、``timeout_sec`` 超时秒数。出：HTTP 状态码（失败为 0）。"""

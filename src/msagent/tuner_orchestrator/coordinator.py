@@ -380,7 +380,8 @@ class Coordinator:
         self.store.update_run(**fields)
 
     def _record_stop(self, reason: str, detail: str = "") -> None:
-        """入：``reason`` 停止原因、``detail`` 说明。出：无（写入事件与 run 状态）。"""
+        """入：``reason`` 停止原因、``detail`` 说明。出：无（写入事件与 run 状态，
+        并按需回收服务）。"""
         self.store.append_event(
             "run_stopped",
             {"reason": reason, "detail": detail},
@@ -388,6 +389,34 @@ class Coordinator:
             round_no=self.machine.round_no,
         )
         self.store.update_run(stop_reason=reason)
+        self._release_service(reason)
+
+    def _release_service(self, reason: str) -> None:
+        """入：``reason`` 停止原因。出：无（停止服务并释放租约）。
+
+        非正常结束时（阻塞、停滞、预算耗尽）同样要回收服务——它占着共享集群的
+        计算卡与端口，不释放会使下一个 run 在预检阶段被端口占用拦住，而排查方向
+        完全指向别处。``CLOSE`` 阶段本就会派停服任务，故此处只处理未走到终态的
+        路径。
+
+        以 ``keep_service_on_stop`` 关闭该行为：阻塞后若要连上服务排查现场，
+        保留它比产物更直接。默认回收，因为"下一个 run 被莫名拦住"的代价高于
+        "少一次现场排查"，且日志与产物都已落盘。
+        """
+        if self.params.get("keep_service_on_stop"):
+            return
+        manager = self.deps.services
+        if manager is None or not manager.is_running():
+            return
+        stopped = manager.stop()
+        for lease in self.resources.active_leases():
+            self.resources.release(lease)
+        self.store.append_event(
+            "service_released",
+            {"reason": reason, "stopped": stopped},
+            phase=self.machine.phase,
+            round_no=self.machine.round_no,
+        )
 
     def _emit_phase_event(self, event_type: str, payload: dict[str, Any]) -> None:
         """入：``event_type`` 事件类型、``payload`` 事件内容。出：无（写入事件流）。

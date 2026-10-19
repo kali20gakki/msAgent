@@ -33,8 +33,10 @@ from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
 from test_coordinator import (
     RESOLVED,
     FakeScripts,
+    FakeService,
     aisbench_behaviors,
     make_coordinator,
+    make_plan_context,
 )
 
 PREFLIGHT_BASE = {
@@ -1365,3 +1367,227 @@ def test_parse_all_completed_short_circuits(tmp_path):
     result = profiling.parse(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
     assert result.ok
     assert result.metrics["skipped_completed"] == ["rank0_1_1_ascend_pt"]
+
+
+# ============ 第 15 轮（新机 1.95.122.2，8×910B4）：三个真机缺陷 ============
+
+
+def test_load_type_uses_plan_lengths_not_name():
+    """负载分型以 plan.json 的输入输出长度为准，不靠目录名编码。
+
+    真机缺陷：负载名 prefill_2048 只含一个数字，名字解析不出长度比，落到严格
+    分支，于是要求 prefill 产出它天然不产的算子级统计。而 plan.json 里
+    input_len=2048 / output_len=512 记得很清楚——负载名是用户自由命名的文本，
+    不该承载语义。
+    """
+    from msagent.tuner_orchestrator.executors.profiling import (
+        DELIVERABLES,
+        TIMELINE_ONLY_DELIVERABLES,
+        required_deliverables,
+    )
+
+    # 同一负载，仅名字编码不同：长度给定时结论一致
+    assert (
+        required_deliverables("prefill_2048", input_len=2048, output_len=512)
+        == TIMELINE_ONLY_DELIVERABLES
+    )
+    assert (
+        required_deliverables("随便起的名字", input_len=2048, output_len=512)
+        == TIMELINE_ONLY_DELIVERABLES
+    )
+    assert (
+        required_deliverables("decode_128", input_len=128, output_len=128)
+        == DELIVERABLES
+    )
+    # 长度取不到时才退回名字解析，仍解析不出则从严
+    assert required_deliverables("prefill_2048") == DELIVERABLES
+    assert required_deliverables("prefill_2048_512") == TIMELINE_ONLY_DELIVERABLES
+
+
+def test_plan_load_lengths_reads_round_plan(tmp_path):
+    """从 plan.json 读取各负载的输入输出长度；计划不可读时返回空而不抛错。"""
+    from msagent.tuner_orchestrator.executors.profiling import plan_load_lengths
+
+    run_dir = tmp_path / "tuner-demo"
+    plan_path = run_dir / "round-1" / "profiling" / "plan.json"
+    plan_path.parent.mkdir(parents=True)
+    plan_path.write_text(
+        json.dumps(
+            {
+                "round_no": 1,
+                "loads": [
+                    {"name": "prefill_2048", "input_len": 2048, "output_len": 512},
+                    {"name": "decode_128", "input_len": 128, "output_len": 128},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    lengths = plan_load_lengths(run_dir, 1)
+    assert lengths["prefill_2048"] == (2048, 512)
+    assert lengths["decode_128"] == (128, 128)
+    assert plan_load_lengths(run_dir, 9) == {}, "无该轮计划时返回空"
+
+
+def test_validate_passes_prefill_named_without_lengths(tmp_path):
+    """真机场景直接回归：负载名 prefill_2048 + plan.json 有长度 → validate 通过。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    profiling_dir = run_dir / "round-1" / "profiling"
+    profiling_dir.mkdir(parents=True)
+    (profiling_dir / "plan.json").write_text(
+        json.dumps(
+            {
+                "loads": [
+                    {"name": "prefill_2048", "input_len": 2048, "output_len": 512},
+                    {"name": "decode_128", "input_len": 128, "output_len": 128},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    # prefill 只有时间线级产物（真机实测形态）
+    prefill_out = (
+        profiling_dir
+        / "prefill_2048"
+        / "raw"
+        / "r0_ascend_pt"
+        / "ASCEND_PROFILER_OUTPUT"
+    )
+    prefill_out.mkdir(parents=True)
+    for name in profiling.TIMELINE_ONLY_DELIVERABLES:
+        (prefill_out / name).write_text("data", encoding="utf-8")
+    (prefill_out / "analyse.done").write_text("ok", encoding="utf-8")
+    # decode 有算子级统计
+    decode_out = (
+        profiling_dir / "decode_128" / "raw" / "r0_ascend_pt" / "ASCEND_PROFILER_OUTPUT"
+    )
+    decode_out.mkdir(parents=True)
+    for name in profiling.DELIVERABLES:
+        (decode_out / name).write_text("data", encoding="utf-8")
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=FakeScripts())
+    task = Task(task_id="t1", kind="profile.validate", params={"round_no": 1})
+    result = profiling.validate(
+        RunnerContext(task=task, run_dir=run_dir, extra={}), deps
+    )
+    assert result.ok, result.error
+
+
+def test_baseline_replans_service_when_not_alive(tmp_path):
+    """服务不存活时重新规划启动，即使任务史中已成功过。
+
+    真机缺陷：resume --unblock 后服务已被外部停掉（租约与 PID 文件被 Reconciler
+    清理），但 service.start 在史中为成功，于是不重启，golden 直接打到没在监听
+    的端口。
+    """
+    from msagent.tuner_orchestrator.phases import handlers
+
+    context = make_plan_context(
+        tmp_path,
+        pm.BASELINE,
+        done=[("service.start", 1)],
+        inputs={"service_healthy": False, "serve_pid_present": False},
+    )
+    planned = [t.kind for t in handlers.plan_tasks(context)]
+    context.store.close()
+    assert planned == ["service.start"], f"服务已死应重启，实际规划：{planned}"
+
+
+def test_baseline_does_not_replan_when_service_alive(tmp_path):
+    """服务存活时不重复启动，继续推进度量。"""
+    from msagent.tuner_orchestrator.phases import handlers
+
+    context = make_plan_context(
+        tmp_path,
+        pm.BASELINE,
+        done=[("service.start", 1)],
+        inputs={"service_healthy": True, "serve_pid_present": True},
+        params={"custom_dataset_path": "qa.jsonl"},
+    )
+    planned = [t.kind for t in handlers.plan_tasks(context)]
+    context.store.close()
+    assert planned == ["bench.golden"]
+
+
+def test_baseline_stops_replanning_after_repeated_starts(tmp_path):
+    """反复重启仍不存活时停止规划，交由 BL-1 门禁判阻塞而非无限重启。"""
+    from msagent.tuner_orchestrator.phases import handlers
+
+    context = make_plan_context(
+        tmp_path,
+        pm.BASELINE,
+        done=[("service.start", handlers.MAX_SERVICE_STARTS)],
+        inputs={"service_healthy": False, "serve_pid_present": False},
+    )
+    planned = handlers.plan_tasks(context)
+    context.store.close()
+    assert planned == []
+
+
+def test_golden_reports_service_unreachable_not_missing_artifacts(tmp_path):
+    """服务不可连时报真因，而非"未找到预测结果文件"。
+
+    真机缺陷：服务被停后 golden 连败四次，控制面只报产物缺失，而日志里的真因是
+    ClientConnectorError（端口拒连）。两者处置完全不同。
+    """
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+
+    def _gen(args, output_path):
+        work_dir = Path(args[args.index("--work-dir") + 1])
+        (work_dir / "20261019_1" / "predictions").mkdir(parents=True, exist_ok=True)
+        return 0, "", ""
+
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=FakeScripts({"gen_aisbench_cmd.py": _gen}),
+        services=FakeService(),
+        service_probe=lambda port: False,  # 端口不可连
+    )
+    task = Task(
+        task_id="t1",
+        kind="bench.golden",
+        params={"resolved": RESOLVED, "custom_dataset_path": "qa.jsonl"},
+    )
+    result = benchmark.golden(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+
+    assert result.status == "failed"
+    assert "不可连或未就绪" in (result.error or "")
+    assert "8000" in (result.error or ""), "须指出是哪个端口"
+    assert result.error_class == "environment", "环境类失败，与产物缺失的契约失败不同"
+
+
+def test_blocked_run_releases_service(tmp_path):
+    """阻塞结束时回收服务：它占着共享集群的卡与端口，不释放会拦住下一个 run。
+
+    真机缺陷：PROFILE 阻塞后 cleanup 未执行，vLLM 一直占着 8004 与 0/1 卡，
+    下一个 run 在 PF-5 被拦（端口检查本身是对的，但排查方向完全指向别处）。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        manager = coordinator.deps.services
+        manager.start(["vllm", "serve"], port=8004)
+        assert manager.is_running()
+
+        coordinator._record_stop("blocked", "模拟阻塞")  # noqa: SLF001
+        assert not manager.is_running(), "阻塞结束须停服"
+        assert coordinator.resources.active_leases() == []
+        assert any(e["type"] == "service_released" for e in coordinator.store.events())
+    finally:
+        coordinator.close()
+
+
+def test_keep_service_on_stop_preserves_it_for_inspection(tmp_path):
+    """显式要求保留时不回收——阻塞后连上服务排查现场比看产物更直接。"""
+    coordinator = make_coordinator(tmp_path, params={"keep_service_on_stop": True})
+    try:
+        manager = coordinator.deps.services
+        manager.start(["vllm", "serve"], port=8004)
+        coordinator._record_stop("blocked", "模拟阻塞")  # noqa: SLF001
+        assert manager.is_running(), "显式保留时不应停服"
+    finally:
+        coordinator.close()

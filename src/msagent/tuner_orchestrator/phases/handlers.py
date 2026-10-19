@@ -37,6 +37,10 @@ HANDOFF_PHASES: frozenset[str] = frozenset(
 # 性能测试的轮数。中位数需要至少三个样本，少于此判定不可信
 PERF_ROUNDS = 3
 
+# 单阶段单轮内允许的服务启动次数。服务被外部停掉或异常退出时需重启，但反复
+# 重启仍不存活说明环境有问题，应交由 BL-1 门禁判阻塞而非无限重启。
+MAX_SERVICE_STARTS = 3
+
 
 class PlanContext:
     """规划所需的上下文。
@@ -193,18 +197,32 @@ def _baseline(context: PlanContext) -> list[Task]:
     三轮 perf 逐 tick 各派一轮，任一轮失败可独立重试。
     """
     resolved = context.resolved
-    if not context.done("service.start"):
-        return [
-            context.task(
-                "service.start",
-                {
-                    "resolved": resolved,
-                    "health_timeout_sec": context.params.get("health_timeout_sec", 900),
-                },
-                resources=["service", "port"],
-                side_effects=["service_lifecycle"],
-            )
-        ]
+    # 服务须按**当前是否存活**规划，不能只看任务史：恢复时服务可能已被外部停掉
+    # （或被 Reconciler 当孤儿清理），此时 service.start 虽在史中为成功，服务却
+    # 不在——若不重启，后续度量会打到一个没在监听的端口，表现为"产物缺失"而非
+    # "服务未运行"，真因被掩盖。
+    service_alive = bool(context.inputs.get("service_healthy")) and bool(
+        context.inputs.get("serve_pid_present")
+    )
+    if not context.done("service.start") or not service_alive:
+        # 反复重启仍不存活时不再规划，交由 BL-1 门禁判阻塞——那才是正确结局
+        if context.count("service.start") < MAX_SERVICE_STARTS:
+            return [
+                context.task(
+                    "service.start",
+                    {
+                        "resolved": resolved,
+                        "health_timeout_sec": context.params.get(
+                            "health_timeout_sec", 900
+                        ),
+                        # 已有存活实例时复用；此处是"不存活"路径，故需真正启动
+                        "reuse_running": True,
+                    },
+                    resources=["service", "port"],
+                    side_effects=["service_lifecycle"],
+                )
+            ]
+        return []
 
     bench_params = {"resolved": resolved, "scope": "baseline"}
     if not context.done("bench.golden"):

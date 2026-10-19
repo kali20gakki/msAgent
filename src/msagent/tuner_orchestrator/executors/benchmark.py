@@ -27,6 +27,7 @@ from typing import Any
 
 from msagent.tuner_orchestrator.executors.base import (
     ERROR_CONTRACT,
+    ERROR_ENVIRONMENT,
     ERROR_SCRIPT,
     ExecutorDeps,
     artifact,
@@ -205,6 +206,14 @@ def golden(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         | set(produced.rglob("predictions/*/*.jsonl"))
     )
     if not predictions:
+        # 先判服务是否可连：度量打到一个没在监听的端口时，表现与"产物缺失"相同，
+        # 但真因完全不同（真机实测：服务被外部停掉后 resume，golden 连败四次却
+        # 只报产物缺失）。故在报缺件前先核服务存活。
+        unreachable = _service_unreachable(
+            deps, params.get("resolved") or _load_resolved(deps)
+        )
+        if unreachable:
+            return failed(unreachable, ERROR_ENVIRONMENT)
         return failed(f"{produced} 下未找到预测结果文件", ERROR_CONTRACT)
 
     index_path = base / "e2e" / "accuracy" / "golden.json"
@@ -271,6 +280,11 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             encoding="utf-8",
         )
     if not isinstance(normalized, dict) or normalized.get(THROUGHPUT_KEY) is None:
+        unreachable = _service_unreachable(
+            deps, params.get("resolved") or _load_resolved(deps)
+        )
+        if unreachable:
+            return failed(unreachable, ERROR_ENVIRONMENT)
         return failed(
             f"归一化结果缺少 {THROUGHPUT_KEY} 字段，无法参与中位数计算", ERROR_CONTRACT
         )
@@ -401,6 +415,31 @@ def host_load() -> dict[str, Any] | None:
         "loadavg_15m": round(fifteen, 2),
         "cpu_count": os.cpu_count(),
     }
+
+
+def _service_unreachable(
+    deps: ExecutorDeps, resolved: dict[str, Any] | None
+) -> str | None:
+    """入：``deps`` 共用依赖、``resolved`` 已解析配置。
+    出：服务不可用的原因描述；服务正常时为 None。
+
+    依次核对进程存活与健康端点——两者都可能单独失效：PID 文件在而进程已死，
+    或进程在而服务未就绪。
+    """
+    port = int((resolved or {}).get("port") or 0)
+    if port > 0 and not deps.service_ok(port):
+        manager = deps.services
+        own_service = manager is not None and manager.read_pid() is not None
+        extra = (
+            "本 run 的 serve.pid 仍在但服务无响应，见 serve.log"
+            if own_service
+            else "本 run 未持有服务（可能已被外部停止），resume 会重新启动它"
+        )
+        return (
+            f"推理服务端口 {port} 不可连或未就绪（/v1/models 无响应），"
+            f"度量结果不可信。{extra}"
+        )
+    return None
 
 
 def _load_resolved(deps: ExecutorDeps) -> dict[str, Any] | None:

@@ -291,6 +291,7 @@ def make_coordinator(
         scripts=scripts or FakeScripts({"resolve_e2e_config.py": resolve_behavior()}),
         services=service or FakeService(run_dir=run_dir),
         http_post=lambda url, timeout: 200,
+        service_probe=lambda port: True,
     )
     return Coordinator(run_dir, "tuner-demo", params=merged, deps=deps)
 
@@ -328,11 +329,14 @@ def make_plan_context(
                 }
             )
             store.update_task(task_id, state="succeeded")
+    # 默认视服务存活：BASELINE 规划现在依赖它，而多数用例不关心该维度
+    merged_inputs = {"service_healthy": True, "serve_pid_present": True}
+    merged_inputs.update(inputs or {})
     return handlers.PlanContext(
         store,
         phase=phase,
         round_no=round_no,
-        inputs=inputs or {},
+        inputs=merged_inputs,
         resolved=RESOLVED,
         params=params or {},
     )
