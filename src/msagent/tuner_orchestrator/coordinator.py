@@ -50,6 +50,10 @@ MAX_IDLE_TICKS = 3
 # 反复失败说明问题不在偶发因素；规划器每 tick 会重派同一步，若不设限会一直空转。
 MAX_KIND_FAILURES = 3
 
+# 同一动作允许的排队任务数。正常情况下规划器每次只排一条、当 tick 即执行，故排队
+# 数应为 0；出现积压说明执行被反复挡回（资源长期不可得等），继续排只会无界增长。
+MAX_QUEUED_PER_KIND = 2
+
 
 @dataclass
 class TickOutcome:
@@ -210,6 +214,24 @@ class Coordinator:
             params=self.params,
         )
         for task in handlers.plan_tasks(context):
+            # 在途去重：同类任务已有排队中的实例时不再新排。规划器只回答"下一步
+            # 该做什么"，不知道上一个 tick 排的那个还没执行——若不去重，执行被挡回
+            # 的每个 tick 都会新排一条，排队行无界增长，迁移栅栏也因"仍有在途任务"
+            # 而永远过不去（真机实测累计 998 条排队的 service.start）。
+            pending = self._queued_count(task.kind)
+            if pending >= MAX_QUEUED_PER_KIND:
+                outcome.stop_reason = "blocked"
+                outcome.detail = (
+                    f"{task.kind} 已有 {pending} 条排队任务未执行，规划停止——"
+                    "通常因所需资源长期不可得或执行被反复挡回，须查该动作的资源声明"
+                    "与租约持有情况"
+                )
+                self._record_stop("blocked", outcome.detail)
+                return outcome
+            if pending > 0:
+                outcome.detail = f"{task.kind} 已在排队中，本 tick 不重复规划"
+                return outcome
+
             self.dispatcher.submit(task)
             result = self.dispatcher.execute(task, extra={"inputs": inputs})
             outcome.tasks.append(task.task_id)
@@ -330,6 +352,16 @@ class Coordinator:
         extra.update(self.params.get("predicate_overrides") or {})
         return freeze_predicate_inputs(self.run_dir, phase, round_no, extra=extra)
 
+    def _queued_count(self, kind: str) -> int:
+        """入：``kind`` 动作类型。出：该类型处于排队状态的任务数。
+
+        用于在途去重：规划器不知道上一个 tick 排的任务是否已执行，由调用方据此
+        避免重复入队。
+        """
+        return sum(
+            1 for row in self.store.tasks_by_state("queued") if row.get("kind") == kind
+        )
+
     def _completed_kinds(self, phase: str, round_no: int) -> list[str]:
         """入：``phase`` 阶段、``round_no`` 轮号。
         出：该阶段该轮内已成功的任务类型列表（去重排序）。
@@ -355,7 +387,9 @@ class Coordinator:
     def _load_phase_state(self) -> pm.PhaseState:
         """出：从控制态恢复的阶段状态；新 run 则为初始状态。
 
-        恢复而非重置，是断点续跑的基础：阶段游标与轮号须接着上次继续。
+        恢复而非重置，是断点续跑的基础。优先读 ``state/phase.json``——它含阻塞来源
+        与迁移历史，而控制态只有阶段与轮号。缺了阻塞来源，``--unblock`` 会回落到
+        INIT 而非被阻塞的那个阶段，已完成的工作全部重来。
         """
         run = self.store.get_run()
         if not run:
@@ -366,11 +400,34 @@ class Coordinator:
             )
             self._write_intent()
             return pm.PhaseState(phase=pm.INIT, round_no=1)
+
+        snapshot = self._read_phase_snapshot()
+        if snapshot is not None:
+            # 以控制态的阶段与轮号为准（它是单写者 advance 的落点），其余字段取快照
+            snapshot.phase = run.get("current_phase") or snapshot.phase
+            snapshot.round_no = int(run.get("round_no") or snapshot.round_no)
+            return snapshot
         return pm.PhaseState(
             phase=run.get("current_phase") or pm.INIT,
             round_no=int(run.get("round_no") or 1),
             stop_reason=run.get("stop_reason"),
         )
+
+    def _read_phase_snapshot(self) -> pm.PhaseState | None:
+        """出：``state/phase.json`` 还原的阶段状态；不可读时为 None。"""
+        import json
+
+        path = self.run_dir / "state" / "phase.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        try:
+            return pm.PhaseState.from_dict(data)
+        except (TypeError, KeyError):
+            return None
 
     def _write_intent(self) -> None:
         """出：无（把意图写入 ``state/intent.json``）。
@@ -386,7 +443,12 @@ class Coordinator:
         atomic_write_json(self.run_dir / "state" / "intent.json", intent)
 
     def _persist_phase_state(self) -> None:
-        """出：无（把阶段游标与轮号写回控制态，供恢复时读取）。"""
+        """出：无（把阶段游标与轮号写回控制态，并把完整阶段状态落盘）。
+
+        控制态只存当前阶段与轮号；而阻塞来源、阻塞原因与迁移历史同样要跨进程保留
+        ——``--unblock`` 要回到被阻塞的那个阶段，缺了来源就只能回落到 INIT，已完成
+        的工作全部重来（真机实测即如此）。
+        """
         self.store.enter_phase(self.machine.phase, self.machine.round_no)
         fields: dict[str, Any] = {
             "current_phase": self.machine.phase,
@@ -395,6 +457,18 @@ class Coordinator:
         if self.machine.state.stop_reason:
             fields["stop_reason"] = self.machine.state.stop_reason
         self.store.update_run(**fields)
+        self._write_phase_snapshot()
+
+    def _write_phase_snapshot(self) -> None:
+        """出：无（把阶段状态写入 ``state/phase.json``）。"""
+        from msagent.tuner_orchestrator.state.artifacts import atomic_write_json
+
+        try:
+            atomic_write_json(
+                self.run_dir / "state" / "phase.json", self.machine.state.to_dict()
+            )
+        except OSError:
+            pass  # 落盘失败不应中断循环；恢复时会回落到控制态里的阶段与轮号
 
     def _record_stop(self, reason: str, detail: str = "") -> None:
         """入：``reason`` 停止原因、``detail`` 说明。出：无（写入事件与 run 状态，

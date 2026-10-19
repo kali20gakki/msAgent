@@ -1591,3 +1591,190 @@ def test_keep_service_on_stop_preserves_it_for_inspection(tmp_path):
         assert manager.is_running(), "显式保留时不应停服"
     finally:
         coordinator.close()
+
+
+# ============ 第 17 轮：resume 失控入队与阻塞来源丢失 ============
+
+
+def test_side_effect_tasks_are_not_idempotency_reused(tmp_path):
+    """声明副作用的任务不参与幂等复用。
+
+    真机死因：resume 后 service.start 的参数不变，幂等键命中上一个 run 的成功
+    记录，于是"复用"了一个并不存在的运行中服务——而服务始终未起，规划器每 tick
+    重排一次，累计 998 条排队任务。
+
+    幂等的前提是"同样输入必得同样结果"，这对可重算的纯工作成立，对改变外部状态
+    的动作不成立：服务可能已被停掉、代码可能已被回退。
+    """
+    from msagent.tuner_orchestrator.resources.leases import ResourceManager
+    from msagent.tuner_orchestrator.state.artifacts import ArtifactStore
+    from msagent.tuner_orchestrator.state.store import StateStore
+    from msagent.tuner_orchestrator.tasks.dispatcher import Dispatcher, ExecutorRegistry
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    store = StateStore(run_dir, "demo")
+    store.create_run(model="demo")
+    registry = ExecutorRegistry()
+    runs: list[str] = []
+    registry.register("service.start", lambda ctx: runs.append(ctx.task.task_id) or {})
+    dispatcher = Dispatcher(
+        run_dir,
+        store,
+        ResourceManager(),
+        registry,
+        artifacts=ArtifactStore(run_dir, store),
+    )
+
+    params = {"resolved": {"serve_command": ["vllm"]}}
+    first = Task(
+        task_id="t1",
+        kind="service.start",
+        params=params,
+        side_effects=["service_lifecycle"],
+    )
+    dispatcher.submit(first)
+    dispatcher.execute(first)
+
+    second = Task(
+        task_id="t2",
+        kind="service.start",
+        params=params,
+        side_effects=["service_lifecycle"],
+    )
+    dispatcher.submit(second)
+    result = dispatcher.execute(second)
+    store.close()
+
+    assert runs == ["t1", "t2"], "有副作用的任务须真正重新执行，不得复用"
+    assert "reused_from" not in result.metrics
+
+
+def test_reused_task_row_is_marked_succeeded(tmp_path):
+    """复用时本任务的行也要落定为成功。
+
+    留在 queued 会使迁移栅栏认为仍有在途任务，迁移永远推迟——真机那 998 条正是
+    全部停在 queued。
+    """
+    from msagent.tuner_orchestrator.resources.leases import ResourceManager
+    from msagent.tuner_orchestrator.state.artifacts import ArtifactStore
+    from msagent.tuner_orchestrator.state.store import StateStore
+    from msagent.tuner_orchestrator.tasks.dispatcher import Dispatcher, ExecutorRegistry
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    store = StateStore(run_dir, "demo")
+    store.create_run(model="demo")
+    registry = ExecutorRegistry()
+    registry.register("env.resolve", lambda ctx: {"status": "succeeded"})
+    dispatcher = Dispatcher(
+        run_dir,
+        store,
+        ResourceManager(),
+        registry,
+        artifacts=ArtifactStore(run_dir, store),
+    )
+
+    # 无副作用的纯工作：允许复用
+    for task_id in ("t1", "t2"):
+        task = Task(task_id=task_id, kind="env.resolve", params={"config": "a.yaml"})
+        dispatcher.submit(task)
+        dispatcher.execute(task)
+
+    second_row = store.get_task("t2")
+    store.close()
+    assert second_row["state"] == "succeeded", "复用后本行不得停留在 queued"
+
+
+def test_coordinator_dedupes_queued_tasks(tmp_path):
+    """同类任务已在排队时不重复规划——否则排队行无界增长。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        # 预置一条排队中的同类任务
+        coordinator.store.insert_task(
+            {
+                "task_id": "pre-1",
+                "kind": "env.resolve",
+                "phase": pm.PREFLIGHT,
+                "round_no": 1,
+                "state": "queued",
+                "idempotency_key": "pre-1",
+            }
+        )
+        coordinator.machine.state.phase = pm.PREFLIGHT
+        outcome = coordinator.tick()
+        queued = [
+            row
+            for row in coordinator.store.tasks_by_state("queued")
+            if row["kind"] == "env.resolve"
+        ]
+        assert len(queued) == 1, f"不应重复入队，实际 {len(queued)} 条"
+        assert "已在排队中" in (outcome.detail or "")
+    finally:
+        coordinator.close()
+
+
+def test_coordinator_blocks_on_queue_backlog(tmp_path):
+    """排队积压超上限时判阻塞并指出该查什么，不无限排下去。"""
+    from msagent.tuner_orchestrator.coordinator import MAX_QUEUED_PER_KIND
+
+    coordinator = make_coordinator(tmp_path)
+    try:
+        for index in range(MAX_QUEUED_PER_KIND):
+            coordinator.store.insert_task(
+                {
+                    "task_id": f"pre-{index}",
+                    "kind": "env.resolve",
+                    "phase": pm.PREFLIGHT,
+                    "round_no": 1,
+                    "state": "queued",
+                    "idempotency_key": f"pre-{index}",
+                }
+            )
+        coordinator.machine.state.phase = pm.PREFLIGHT
+        outcome = coordinator.tick()
+        assert outcome.stop_reason == "blocked"
+        assert "条排队任务未执行" in (outcome.detail or "")
+        assert "资源声明" in (outcome.detail or ""), "须指出该查什么"
+    finally:
+        coordinator.close()
+
+
+def test_blocked_phase_survives_restart(tmp_path):
+    """阻塞来源跨进程保留，使 --unblock 回到被阻塞的阶段而非 INIT。
+
+    真机实测：resume --unblock 把阶段退回 INIT，已完成的产物全部弃用重来。根因是
+    blocked_from 只在内存里，控制态只存阶段与轮号。
+    """
+    coordinator = make_coordinator(tmp_path)
+    run_dir = coordinator.run_dir
+    try:
+        coordinator.machine.state.phase = pm.BLOCKED
+        coordinator.machine.state.blocked_from = pm.PROFILE
+        coordinator.machine.state.blocked_reason = "BLOCKED_PROFILE"
+        coordinator._persist_phase_state()  # noqa: SLF001
+    finally:
+        coordinator.close()
+
+    resumed = make_coordinator(tmp_path)
+    try:
+        assert resumed.machine.state.blocked_from == pm.PROFILE
+        resumed.machine.unblock(detail="测试解除")
+        assert resumed.machine.phase == pm.PROFILE, "应回到被阻塞的阶段"
+        assert (run_dir / "state" / "phase.json").is_file()
+    finally:
+        resumed.close()
+
+
+def test_phase_snapshot_records_history(tmp_path):
+    """阶段快照含迁移历史，便于恢复后仍可审计此前的迁移。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.tick()  # INIT → PREFLIGHT
+        snapshot = json.loads(
+            (coordinator.run_dir / "state" / "phase.json").read_text(encoding="utf-8")
+        )
+        assert snapshot["phase"] == pm.PREFLIGHT
+        assert snapshot["history"], "迁移历史须一并落盘"
+    finally:
+        coordinator.close()

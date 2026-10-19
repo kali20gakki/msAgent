@@ -118,9 +118,28 @@ class Dispatcher:
         出：:class:`TaskResult`。资源被占用时返回 status 为 ``blocked`` 的结果，
         并把任务 ID 记入 ``deferred``，由 Coordinator 下一 tick 重试。
         """
-        # 1. 幂等：已有成功记录则复用
-        cached = self.store.find_task_by_idempotency(task.idempotency_key)
+        # 1. 幂等：已有成功记录则复用。
+        # **声明了副作用的任务不参与复用**——幂等的前提是"同样的输入必然得到同样的
+        # 结果"，这对可重算的纯工作成立（解析配置、归一化结果、聚合），对改变外部
+        # 状态的动作不成立：服务可能已被停掉、代码可能已被回退，而复用会断言那个
+        # 副作用仍然存在。真机实测：resume 后 service.start 的参数不变，幂等键命中
+        # 上一个 run 的成功记录，于是"复用"了一个并不存在的运行中服务，而服务始终
+        # 未起，规划器每 tick 重排一次，累计近千条排队任务。
+        cached = (
+            None
+            if task.side_effects
+            else self.store.find_task_by_idempotency(task.idempotency_key)
+        )
         if cached is not None and cached["task_id"] != task.task_id:
+            # 复用时须一并落定本任务的状态：留在 queued 会使迁移栅栏认为仍有在途
+            # 任务，迁移永远推迟
+            self.store.update_task(
+                task.task_id,
+                state="succeeded",
+                exit_code=0,
+                finished_at=_now(),
+            )
+            task.state = "succeeded"
             self.store.append_event(
                 "task_reused",
                 {
