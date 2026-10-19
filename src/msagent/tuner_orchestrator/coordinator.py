@@ -313,6 +313,11 @@ class Coordinator:
         """入：``phase`` 当前阶段、``round_no`` 轮号。
         出：冻结后的判定输入。运行期事实（服务健康、重试次数、审批状态）无法从产物
         推导，在此一并注入。
+
+        其中 ``completed_kinds`` 是本阶段本轮已成功的任务类型集合。谓词据它区分
+        "该步尚未执行"与"执行过但产物缺失"——前者应停留等下一 tick，后者才是故障。
+        缺这项区分会造成死锁：产物由某任务写出，而缺该产物的门禁在该任务被调度前
+        就判了终态阻塞。
         """
         manager = self.deps.service_manager()
         extra: dict[str, Any] = {
@@ -320,9 +325,21 @@ class Coordinator:
             "intent_mode": self.params.get("intent_mode", "full_loop"),
             "approval_satisfied": not self.store.pending_approvals(),
             "candidates_remaining": self.params.get("candidates_remaining"),
+            "completed_kinds": self._completed_kinds(phase, round_no),
         }
         extra.update(self.params.get("predicate_overrides") or {})
         return freeze_predicate_inputs(self.run_dir, phase, round_no, extra=extra)
+
+    def _completed_kinds(self, phase: str, round_no: int) -> list[str]:
+        """入：``phase`` 阶段、``round_no`` 轮号。
+        出：该阶段该轮内已成功的任务类型列表（去重排序）。
+        """
+        kinds = {
+            row["kind"]
+            for row in self.store.tasks_by_state("succeeded")
+            if row.get("phase") == phase and int(row.get("round_no") or 0) == round_no
+        }
+        return sorted(kinds)
 
     def _load_resolved(self) -> dict[str, Any]:
         """出：``baseline/resolved.json`` 的内容；尚未解析时为空字典。"""

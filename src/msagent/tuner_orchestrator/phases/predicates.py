@@ -528,13 +528,17 @@ def _profile(inputs: dict[str, Any]) -> Decision | None:
     # 清单，或写入失败），后者是采集期间代码变了、数据对应哪份实现已无法确定。
     # 两者处置完全不同，混在"采集未就绪"里看不出该查什么。
     if not inputs.get("profile_manifest_present"):
+        # 校验任务尚未执行 → 本阶段工作未完成，停留等下一 tick 把它排上。
+        # 清单由 profile.validate 写出，若在它被调度前就判终态阻塞，便成死锁：
+        # 清单缺失 → 阻塞 → validate 永不执行 → 清单永不出现。
+        if "profile.validate" not in (inputs.get("completed_kinds") or []):
+            return None
         return _blocked(
             "BLOCKED_PROFILE",
             inputs,
             gates,
-            "PR-4：采集口径清单 profile_manifest.json 缺失——该文件由采集校验通过后"
-            "写出，缺它说明 profile.validate 未完成或写入失败。窗口与代码态校验"
-            "（PR-1/PR-5）也取自它，故一并不过",
+            "PR-4：采集校验已执行，但采集口径清单 profile_manifest.json 仍缺失——"
+            "写入失败（磁盘或权限问题），见该轮 profiling 目录与任务错误",
         )
     if not gates["PR-5"]:
         return _blocked(
@@ -547,6 +551,18 @@ def _profile(inputs: dict[str, Any]) -> Decision | None:
     return _blocked(
         "BLOCKED_PROFILE", inputs, gates, f"采集未就绪：{', '.join(failed)}"
     )
+
+
+def phase_work_pending(inputs: dict[str, Any], required_kinds: tuple[str, ...]) -> bool:
+    """入：``inputs`` 冻结输入、``required_kinds`` 本阶段必经的任务类型。
+    出：是否仍有必经任务未执行。
+
+    供各阶段区分"该步尚未执行"与"执行过但产物缺失"。前者应停留等下一 tick，
+    后者才是故障——缺这个区分会造成死锁：产物由某任务写出，而缺该产物的门禁在
+    该任务被调度前就判了终态阻塞（真机实测 PROFILE 即如此）。
+    """
+    done = set(inputs.get("completed_kinds") or [])
+    return any(kind not in done for kind in required_kinds)
 
 
 def _attribution(inputs: dict[str, Any]) -> Decision | None:

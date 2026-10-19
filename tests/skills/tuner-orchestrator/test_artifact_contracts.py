@@ -35,6 +35,8 @@ COORDINATOR_INJECTED = {
     "intent_mode",
     "approval_satisfied",
     "candidates_remaining",
+    # 本阶段本轮已成功的任务类型，用于区分"该步未执行"与"执行过但产物缺失"
+    "completed_kinds",
     # 由 AI 会话在交接阶段产出，或由协调器按运行期状态注入
     "critic_verdict",
     "op_converged",
@@ -170,3 +172,94 @@ def test_frozen_inputs_cover_all_gate_prefixes():
         if not matching:
             continue
         assert matching & produced, f"前缀 {prefix} 的门禁输入无任何来源"
+
+
+# ---------------- 第二维：产出任务须在门禁判终态前有机会被调度 ----------------
+#
+# 第一维查"产物有没有产出方"，但产出方存在却永远不被调度时同样死锁：产物由某
+# 任务写出，而缺该产物的门禁在该任务被调度前就判了终态阻塞 → 任务永不执行 →
+# 产物永不出现。真机实测 PROFILE 即如此（15 个任务全成功，阶段判阻塞）。
+#
+# 本维对每个阶段断言：当该阶段的必经任务尚未全部执行时，出口谓词不得返回终态
+# 阻塞——应返回 None（停留）或正常迁移。
+
+PHASE_REQUIRED_KINDS = {
+    "PREFLIGHT": ("env.resolve", "env.preflight_check", "env.check_aisbench"),
+    "BASELINE": (
+        "service.start",
+        "bench.perf",
+        "bench.aggregate",
+        "report.baseline_summary",
+    ),
+    "PROFILE": ("profile.plan", "profile.collect", "profile.parse", "profile.validate"),
+    "E2E_VALIDATE": ("bench.perf", "bench.aggregate", "report.round_summary"),
+    "DECIDE": ("decide.evaluate",),
+}
+
+
+@pytest.mark.parametrize("phase", sorted(PHASE_REQUIRED_KINDS))
+def test_phase_does_not_block_before_its_tasks_run(phase):
+    """必经任务尚未执行时，出口谓词不得判终态阻塞。
+
+    以"该阶段一个任务都没跑过、产物全缺"为输入——这正是刚进入该阶段的状态。
+    此时判阻塞即死锁：产物要靠任务写，任务要靠下一 tick 排，而阻塞使没有下一 tick。
+    """
+    from msagent.tuner_orchestrator.phases import model as pm
+
+    decision = predicates.decide_next_phase(
+        {
+            "phase": phase,
+            "round_no": 1,
+            "run_dir_exists": True,
+            "completed_kinds": [],  # 本阶段尚未执行任何任务
+        }
+    )
+    if decision is None:
+        return  # 停留，正确
+    assert decision.target != pm.BLOCKED, (
+        f"{phase} 在自身任务尚未执行时就判了阻塞：{decision.detail}。"
+        f"产物由本阶段任务写出，此时阻塞会使这些任务永不被调度（死锁）"
+    )
+
+
+@pytest.mark.parametrize("phase,kinds", sorted(PHASE_REQUIRED_KINDS.items()))
+def test_phase_may_block_after_tasks_ran(phase, kinds):
+    """必经任务都执行过而产物仍缺时，允许判阻塞——那才是真故障。
+
+    与上一条成对：区分"没做"与"做了但失败"，两者的正确反应相反。
+    """
+    decision = predicates.decide_next_phase(
+        {
+            "phase": phase,
+            "round_no": 1,
+            "run_dir_exists": True,
+            "completed_kinds": list(kinds),
+        }
+    )
+    # 不强求一定阻塞（有的阶段靠别的输入判定），只要求不会因此崩溃
+    assert decision is None or decision.target is not None
+
+
+def test_profile_waits_for_validate_then_blocks():
+    """PROFILE 的死锁回归：清单缺失时先停留，validate 跑过仍缺才阻塞。"""
+    from msagent.tuner_orchestrator.phases import model as pm
+
+    base = {
+        "phase": "PROFILE",
+        "round_no": 1,
+        "run_dir_exists": True,
+        "profile_window_seconds": 30,
+        "profile_loads": {"decode_128": True, "prefill_2048": True},
+        "profile_loads_ok": 2,
+        "profile_code_state_matches": True,
+        "profile_manifest_present": False,
+    }
+    # validate 未执行 → 停留，等下一 tick 把它排上
+    assert predicates.decide_next_phase({**base, "completed_kinds": []}) is None
+
+    # validate 执行过而清单仍缺 → 真的写入失败，判阻塞
+    decision = predicates.decide_next_phase(
+        {**base, "completed_kinds": ["profile.validate"]}
+    )
+    assert decision is not None and decision.target == pm.BLOCKED
+    assert "写入失败" in decision.detail
