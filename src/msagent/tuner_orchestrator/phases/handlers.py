@@ -264,11 +264,26 @@ def _baseline(context: PlanContext) -> list[Task]:
 
 
 def _profile(context: PlanContext) -> list[Task]:
-    """PROFILE：计划 → 逐负载采集与解析 → 校验 → 清理。
+    """PROFILE：清理旧数据 → 计划 → 逐负载采集与解析 → 校验。
 
     采集与解析按负载逐个推进：两者都是长耗时动作，且解析须在采集之后，合在一个
     tick 内会使失败难以定位。
+
+    **清理排在最前而非最后**：它删的是若干轮之前的原始数据，放在队首或队尾语义
+    相同；但放队尾永远等不到自己的 tick——校验执行完的那个 tick 门禁即全通、阶段
+    当即迁走。真机实测清理从未执行过，而单卡原始数据可达数 GB，十轮就会占满磁盘。
+    放在采集前还有个附带好处：腾出空间再采，而不是采完才发现没地方放。
     """
+    if not context.done("profile.cleanup"):
+        return [
+            context.task(
+                "profile.cleanup",
+                {
+                    "round_no": context.round_no,
+                    "keep_rounds": context.params.get("keep_raw_rounds", 2),
+                },
+            )
+        ]
     if not context.done("profile.plan"):
         return [
             context.task(
@@ -317,16 +332,6 @@ def _profile(context: PlanContext) -> list[Task]:
 
     if not context.done("profile.validate"):
         return [context.task("profile.validate", {"round_no": context.round_no})]
-    if not context.done("profile.cleanup"):
-        return [
-            context.task(
-                "profile.cleanup",
-                {
-                    "round_no": context.round_no,
-                    "keep_rounds": context.params.get("keep_raw_rounds", 2),
-                },
-            )
-        ]
     return []
 
 

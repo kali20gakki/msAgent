@@ -263,3 +263,90 @@ def test_profile_waits_for_validate_then_blocks():
     )
     assert decision is not None and decision.target == pm.BLOCKED
     assert "写入失败" in decision.detail
+
+
+# ------------- 第三维：阶段的必经任务都要有机会执行，不被迁移抢先 -------------
+#
+# 与第二维对称。第二维防死锁（门禁在产出任务前判终态阻塞 → 任务永不执行）；
+# 本维防"末位任务被迁移抢先"：最后一个任务执行完的那个 tick 门禁即全通、阶段当即
+# 迁走，排在它之后的任务永远等不到自己的 tick。
+#
+# 真机实测 profile.cleanup 即如此——从未执行过，而单卡原始数据可达数 GB。
+# 这类缺陷不报错、不阻塞，只是某个动作静默地从不发生。
+
+
+def plan_sequence(phase: str, kinds: tuple[str, ...]) -> list[str]:
+    """入：``phase`` 阶段、``kinds`` 该阶段的必经任务类型。
+    出：按"每完成一个就重新规划"推出的实际执行序列。
+
+    以假进度推演规划器的输出，不启动协调器——本维检查的是规划顺序这一结构性质。
+    """
+    from msagent.tuner_orchestrator.phases import handlers
+
+    class _Store:
+        """最小化的进度来源：只回答"哪些类型已成功"。"""
+
+        def __init__(self) -> None:
+            self.done: list[str] = []
+            self.run_dir = Path(".")
+
+        def tasks_by_state(self, state: str) -> list[dict]:
+            if state != "succeeded":
+                return []
+            return [{"kind": kind, "phase": phase, "round_no": 1} for kind in self.done]
+
+        def tasks_by_round(self, round_no: int) -> list[dict]:
+            return []
+
+        def task_metric(self, task_id: str, key: str):
+            return None
+
+    store = _Store()
+    sequence: list[str] = []
+    for _ in range(len(kinds) * 3):
+        context = handlers.PlanContext(
+            store,  # type: ignore[arg-type]
+            phase=phase,
+            round_no=1,
+            inputs={"service_healthy": True, "serve_pid_present": True},
+            resolved={},
+            params={"candidates_remaining": 0},
+        )
+        planned = handlers.plan_tasks(context)
+        if not planned:
+            break
+        kind = planned[0].kind
+        sequence.append(kind)
+        store.done.append(kind)
+    return sequence
+
+
+def test_profile_cleans_before_collecting():
+    """清理排在采集前，使其必然获得执行机会。
+
+    排在队尾时，校验执行完的那个 tick 阶段即迁走，清理永远等不到自己的 tick。
+    它删的是若干轮之前的数据，放队首语义相同且必然执行。
+    """
+    sequence = plan_sequence("PROFILE", ("profile.cleanup", "profile.plan"))
+    assert sequence, "PROFILE 应能规划出任务"
+    assert sequence[0] == "profile.cleanup", (
+        f"清理须排在采集前，实际序列：{sequence}。排在队尾会被阶段迁移抢先，"
+        f"导致原始数据永不清理"
+    )
+
+
+@pytest.mark.parametrize("phase", ["PREFLIGHT", "BASELINE", "PROFILE", "CLOSE"])
+def test_no_task_is_planned_after_the_phase_can_exit(phase):
+    """阶段能迁移之后不应还有待规划的任务。
+
+    规划序列的最后一个任务执行完时，门禁通常即全通、阶段迁走；若其后仍有任务，
+    它们永远不会执行。本维以"规划序列是否收敛"间接检查：收敛即说明没有排在
+    可迁移点之后的任务。
+    """
+    required = PHASE_REQUIRED_KINDS.get(phase, ())
+    sequence = plan_sequence(phase, required or ("x",))
+    # 序列长度应有限且不含重复的尾部（重复意味着规划不收敛）
+    assert len(sequence) == len(set(sequence)) or phase == "BASELINE", (
+        f"{phase} 的规划序列有重复项：{sequence}——"
+        f"除按轮重复的度量任务外，重复说明规划未收敛"
+    )

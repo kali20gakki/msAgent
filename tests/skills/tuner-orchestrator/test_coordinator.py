@@ -470,7 +470,12 @@ def test_baseline_service_task_declares_resources(tmp_path):
 def test_profile_plans_then_collects_each_load(tmp_path):
     """先出计划，再按计划逐个负载采集——计划一旦落盘即为本轮采集的依据。"""
     run_dir = tmp_path / "tuner-demo"
+    # 清理排在最前（见 _profile 说明：排队尾会被阶段迁移抢先）
     context = make_plan_context(tmp_path, pm.PROFILE)
+    assert kinds_of(handlers.plan_tasks(context)) == ["profile.cleanup"]
+    context.store.close()
+
+    context = make_plan_context(tmp_path, pm.PROFILE, done=[("profile.cleanup", 1)])
     assert kinds_of(handlers.plan_tasks(context)) == ["profile.plan"]
     context.store.close()
 
@@ -489,7 +494,9 @@ def test_profile_plans_then_collects_each_load(tmp_path):
         encoding="utf-8",
     )
 
-    context = make_plan_context(tmp_path, pm.PROFILE, done=[("profile.plan", 1)])
+    context = make_plan_context(
+        tmp_path, pm.PROFILE, done=[("profile.cleanup", 1), ("profile.plan", 1)]
+    )
     first = handlers.plan_tasks(context)[0]
     assert first.kind == "profile.collect"
     assert first.params["load"]["name"] == "decode_128"
@@ -497,7 +504,9 @@ def test_profile_plans_then_collects_each_load(tmp_path):
     context.store.close()
 
     context = make_plan_context(
-        tmp_path, pm.PROFILE, done=[("profile.plan", 1), ("profile.collect", 1)]
+        tmp_path,
+        pm.PROFILE,
+        done=[("profile.cleanup", 1), ("profile.plan", 1), ("profile.collect", 1)],
     )
     planned = handlers.plan_tasks(context)
     context.store.close()
@@ -505,24 +514,29 @@ def test_profile_plans_then_collects_each_load(tmp_path):
     assert planned[0].params["load"]["name"] == "prefill_2048"
 
 
-def test_profile_validates_then_cleans_up(tmp_path):
-    """两个负载都采集并解析后，先校验交付件再清理原始数据。"""
+def test_profile_validates_as_last_step(tmp_path):
+    """两个负载都采集并解析后校验交付件——校验是本阶段末位，清理已前移到队首。"""
     run_dir = tmp_path / "tuner-demo"
     plan_path = run_dir / "round-1" / "profiling" / "plan.json"
     plan_path.parent.mkdir(parents=True, exist_ok=True)
     plan_path.write_text(
         json.dumps({"loads": [{"name": "a"}, {"name": "b"}]}), encoding="utf-8"
     )
-    done = [("profile.plan", 1), ("profile.collect", 2), ("profile.parse", 2)]
+    done = [
+        ("profile.cleanup", 1),
+        ("profile.plan", 1),
+        ("profile.collect", 2),
+        ("profile.parse", 2),
+    ]
     context = make_plan_context(tmp_path, pm.PROFILE, done=done)
     assert kinds_of(handlers.plan_tasks(context)) == ["profile.validate"]
     context.store.close()
 
+    # 校验完成后本阶段无可派之事，交由出口谓词迁移
     context = make_plan_context(
         tmp_path, pm.PROFILE, done=[*done, ("profile.validate", 1)]
     )
-    task = handlers.plan_tasks(context)[0]
-    assert task.kind == "profile.cleanup" and task.params["keep_rounds"] == 2
+    assert handlers.plan_tasks(context) == []
     context.store.close()
 
 
@@ -536,7 +550,11 @@ def test_profile_parse_reads_raw_dir_from_collect_metrics(tmp_path):
 
     store = StateStore(run_dir, "tuner-demo")
     store.create_run(model="demo")
-    for task_id, kind in (("t1", "profile.plan"), ("t2", "profile.collect")):
+    for task_id, kind in (
+        ("t0", "profile.cleanup"),
+        ("t1", "profile.plan"),
+        ("t2", "profile.collect"),
+    ):
         store.insert_task(
             {
                 "task_id": task_id,
