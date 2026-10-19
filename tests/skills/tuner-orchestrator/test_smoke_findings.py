@@ -1778,3 +1778,125 @@ def test_phase_snapshot_records_history(tmp_path):
         assert snapshot["history"], "迁移历史须一并落盘"
     finally:
         coordinator.close()
+
+
+# ============ 第 18 轮：交接边界的错误反馈与词表复合值 ============
+
+
+def _candidate(**kw):
+    """出：一条合规的候选记录，按需覆盖字段。"""
+    base = {
+        "op": "token_bin_counts_kernel",
+        "source": "vllm-ascend",
+        "dsl": "triton",
+        "status": "pending",
+        "score_pct": 13.3,
+    }
+    base.update(kw)
+    return base
+
+
+def test_pending_candidate_may_span_sources():
+    """未选中候选可跨来源或跨 DSL：真实热点确实可能在两侧都有可改处。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_hotspots(
+        {"round": 1, "candidates": [_candidate(source=["cann", "vllm-ascend"])]},
+        path="round-1/hotspots.json",
+    )
+    assert errors == [], [str(e) for e in errors]
+
+
+def test_selected_candidate_must_have_single_source():
+    """选中候选的来源与 DSL 须单一：回灌要确定改哪个仓、编译要确定用哪条工具链。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_hotspots(
+        {
+            "round": 1,
+            "candidates": [
+                _candidate(
+                    status="selected",
+                    source=["cann", "vllm-ascend"],
+                    source_path="/repo/a.py",
+                    shapes_topn=[{"m": 1}],
+                )
+            ],
+        },
+        path="round-1/hotspots.json",
+    )
+    messages = [str(e) for e in errors]
+    assert any("来源须单一" in m for m in messages), messages
+
+
+def test_concatenated_string_is_still_rejected():
+    """``'cann+vllm-ascend'`` 这类字符串拼接仍被拒——跨来源应写成列表。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_hotspots(
+        {"round": 1, "candidates": [_candidate(source="cann+vllm-ascend")]},
+        path="round-1/hotspots.json",
+    )
+    assert any("不在词表" in str(e) for e in errors)
+
+
+def test_handoff_surfaces_schema_errors(tmp_path):
+    """交接点的产物不合规时，校验错误须出现在提示文案与事件流里。
+
+    真机实测：27 条校验错误算出后被丢弃——命令行只说"仍在等你"，事件流
+    grep 不到任何记录。AI 会话写了一份差几个字段的产物，无从知道差在哪。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.ATTRIBUTION
+        # 落回一份字段名写错的热点产物（真机形态：用 name/round_no 而非 op/round）
+        round_dir = coordinator.run_dir / "round-1"
+        round_dir.mkdir(parents=True, exist_ok=True)
+        (round_dir / "hotspots.json").write_text(
+            json.dumps(
+                {
+                    "round_no": 1,
+                    "candidates": [
+                        {"name": "k1", "status": "selected", "source": "vllm-ascend"}
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        outcome = coordinator.tick()
+        assert outcome.stop_reason == "handoff"
+        assert "校验未通过" in outcome.detail, outcome.detail
+        assert "round" in outcome.detail, "须列出具体缺失字段"
+        assert "resume" in outcome.detail, "须给出修正后的下一步命令"
+
+        events = [
+            e
+            for e in coordinator.store.events()
+            if e["type"] == "handoff_product_rejected"
+        ]
+        assert events, "错误清单须写入事件流，使其可被外部观测"
+        assert events[0]["payload"]["errors"], "事件须携带具体错误"
+        assert "hotspots.json" in events[0]["payload"]["product"]
+    finally:
+        coordinator.close()
+
+
+def test_handoff_without_product_says_what_is_expected(tmp_path):
+    """产物尚未落回时给出期望路径，而非只说"由 AI 会话接管"。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.ATTRIBUTION
+        outcome = coordinator.tick()
+        assert outcome.stop_reason == "handoff"
+        assert "hotspots.json" in outcome.detail, "须指明期望产物"
+        assert "校验未通过" not in outcome.detail, "产物未落回不等于不合规"
+        rejected = [
+            e
+            for e in coordinator.store.events()
+            if e["type"] == "handoff_product_rejected"
+        ]
+        assert not rejected, "尚未落回时不应记为被拒"
+    finally:
+        coordinator.close()

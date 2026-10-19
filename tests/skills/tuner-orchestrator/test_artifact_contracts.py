@@ -421,3 +421,54 @@ def test_bench_lock_comparison_reports_differing_fields():
     assert match is False
     assert any("batch_size" in item for item in mismatches)
     assert any("4" in item and "16" in item for item in mismatches), "须给出前后取值"
+
+
+# -------------- 第五维：交接阶段的校验失败须可被外部观测 --------------
+#
+# 前四维都在机器与机器之间；本维在人机边界上。交接以"产物即信号"驱动，而信号只
+# 有通过与不通过两态时，AI 会话写了一份差几个字段的产物只会反复看到"仍在等你"。
+# 真机实测：27 条校验错误算出后被丢弃，命令行与事件流里一个字都没有。
+#
+# 机器之间断掉的反馈可以靠日志追；这里断掉的是给 AI 会话的反馈，它没有日志可查。
+
+
+def test_every_handoff_phase_declares_its_product():
+    """每个交接阶段都要声明期望产物，否则无从告知对方该交什么。"""
+    from msagent.tuner_orchestrator.coordinator import Coordinator
+    from msagent.tuner_orchestrator.phases import handlers
+
+    declared = set(Coordinator.HANDOFF_PRODUCTS)
+    assert handlers.HANDOFF_PHASES <= declared, (
+        f"交接阶段 {sorted(handlers.HANDOFF_PHASES - declared)} 未声明期望产物——"
+        "交接提示将只说由 AI 会话接管，不告知该交什么"
+    )
+
+
+def test_handoff_products_with_schema_have_error_channel():
+    """有 schema 校验的交接产物，其错误键须真实存在于冻结输入中。
+
+    错误清单算出来却没有键可取，等于没有反馈通道。
+    """
+    from msagent.tuner_orchestrator.coordinator import Coordinator
+
+    available = frozen_inputs()
+    for phase, (_, error_key) in Coordinator.HANDOFF_PRODUCTS.items():
+        if error_key is None:
+            continue
+        assert error_key in available, (
+            f"{phase} 声明的错误键 {error_key} 不由 freeze 产出——校验失败时无错误可报"
+        )
+
+
+def test_handoff_detail_includes_product_and_next_step():
+    """交接文案须同时给出期望产物与下一步命令。
+
+    只说"接管"而不说交什么、交完做什么，使用者无从下手。
+    """
+    source = (SRC / "coordinator.py").read_text(encoding="utf-8")
+    handoff = source[
+        source.index("def _handoff_detail") : source.index("def _handle_idle")
+    ]
+    assert "期望产物" in handoff
+    assert "resume" in handoff
+    assert "handoff_product_rejected" in handoff, "被拒须留事件，便于事后追溯"

@@ -42,6 +42,47 @@ CANDIDATE_DSL_VALUES = ("ascendc", "triton", "torch")
 CANDIDATE_STATUS_VALUES = ("selected", "pending", "exhausted", "blocked")
 
 
+def _check_vocab_field(
+    value: Any,
+    vocab: tuple[str, ...],
+    *,
+    path: str,
+    field: str,
+    single_only: bool = False,
+    single_reason: str = "",
+) -> list[FieldError]:
+    """校验词表字段，允许单值或取自词表的列表。
+
+    入：``value`` 字段值、``vocab`` 封闭词表、``path`` 与 ``field`` 错误定位、
+    ``single_only`` 是否只允许单值、``single_reason`` 要求单值的理由。
+    出：错误列表（空列表表示合法）。
+
+    **允许列表**：真实候选确实可能跨来源或跨 DSL（如同一热点在 CANN 与
+    vllm-ascend 两侧都有可改处），描述阶段不该强迫二选一。
+    **选中者必须单值**：回灌要确定改哪个代码仓、编译要确定用哪条工具链，"两个都
+    是"无法执行。故列表只用于未选中候选的描述。
+    """
+    errors: list[FieldError] = []
+    values = value if isinstance(value, list) else [value]
+    if not values:
+        errors.append(FieldError(path, field, "为空列表（至少需一个取自词表的值）"))
+        return errors
+    for item in values:
+        if item not in vocab:
+            errors.append(
+                FieldError(path, field, f"值 {item!r} 不在词表 {list(vocab)} 内")
+            )
+    if single_only and len(values) > 1:
+        errors.append(
+            FieldError(
+                path,
+                field,
+                f"取值为 {values!r}，但{single_reason}",
+            )
+        )
+    return errors
+
+
 class FieldError:
     """单个字段的校验错误（可读消息 + 结构化定位）。"""
 
@@ -343,22 +384,28 @@ def validate_hotspots(data: Any, *, path: str) -> tuple[list[FieldError], list[s
         source = candidate.get("source")
         if source is None:
             errors.append(FieldError(path, f"{prefix}source", "缺失（必填）"))
-        elif source not in CANDIDATE_SOURCE_VALUES:
-            errors.append(
-                FieldError(
-                    path,
-                    f"{prefix}source",
-                    f"值 {source!r} 不在词表 {list(CANDIDATE_SOURCE_VALUES)} 内",
+        else:
+            errors.extend(
+                _check_vocab_field(
+                    source,
+                    CANDIDATE_SOURCE_VALUES,
+                    path=path,
+                    field=f"{prefix}source",
+                    single_only=candidate.get("status") == "selected",
+                    single_reason="选中候选的来源须单一：回灌要确定改哪个代码仓",
                 )
             )
 
         dsl = candidate.get("dsl")
-        if dsl is not None and dsl not in CANDIDATE_DSL_VALUES:
-            errors.append(
-                FieldError(
-                    path,
-                    f"{prefix}dsl",
-                    f"值 {dsl!r} 不在词表 {list(CANDIDATE_DSL_VALUES)} 内",
+        if dsl is not None:
+            errors.extend(
+                _check_vocab_field(
+                    dsl,
+                    CANDIDATE_DSL_VALUES,
+                    path=path,
+                    field=f"{prefix}dsl",
+                    single_only=candidate.get("status") == "selected",
+                    single_reason="选中候选的 DSL 须单一：编译要确定用哪条工具链",
                 )
             )
 

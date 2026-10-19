@@ -197,9 +197,7 @@ class Coordinator:
             decision = decide_next_phase(inputs)
             if decision is None:
                 outcome.stop_reason = "handoff"
-                outcome.detail = (
-                    f"{phase} 阶段由 AI 会话接管；产物落回 {self.run_dir} 后执行 resume"
-                )
+                outcome.detail = self._handoff_detail(phase, inputs)
                 return outcome
             return self._apply_decision(outcome, decision, phase)
 
@@ -311,6 +309,52 @@ class Coordinator:
             and int(row.get("round_no") or 0) == round_no
             and row.get("kind") == kind
         )
+
+    # 交接阶段 → (产物相对路径, 该产物的校验错误键)
+    HANDOFF_PRODUCTS = {
+        pm.ATTRIBUTION: ("round-{round}/hotspots.json", "hotspots_schema_errors"),
+        pm.OPERATOR_TUNING: ("round-{round}/tuning/", None),
+        pm.REDEPLOY: ("round-{round}/redeploy.log", None),
+    }
+
+    def _handoff_detail(self, phase: str, inputs: dict[str, Any]) -> str:
+        """入：``phase`` 交接阶段、``inputs`` 冻结输入。出：交接提示文案。
+
+        区分两种情形：产物尚未落回（照常等待），与**产物已落回但不合规**。后者
+        必须把校验错误吐出去——交接以"产物即信号"驱动，而信号只有通过与不通过
+        两态时，AI 会话写了一份差几个字段的产物只会看到"仍在等你"，无从知道差在
+        哪。真机实测即如此：27 条校验错误算出来后被丢弃，事件流与命令行输出里一
+        个字都没有。
+        """
+        template, error_key = self.HANDOFF_PRODUCTS.get(phase, ("", None))
+        product = template.format(round=self.machine.round_no) if template else ""
+        base = f"{phase} 阶段由 AI 会话接管；产物落回 {self.run_dir} 后执行 resume"
+
+        errors = list(inputs.get(error_key) or []) if error_key else []
+        if not errors:
+            if product:
+                return f"{base}\n  期望产物：{product}"
+            return base
+
+        # 产物在但不合规：把错误清单一并写入事件流，使它可被外部观测而非只在
+        # 本次命令行输出里一闪而过
+        self.store.append_event(
+            "handoff_product_rejected",
+            {"phase": phase, "product": product, "errors": errors},
+            phase=phase,
+            round_no=self.machine.round_no,
+        )
+        shown = errors[:12]
+        omitted = len(errors) - len(shown)
+        lines = [
+            f"{phase} 的产物 {product} 已落回，但校验未通过（{len(errors)} 项），"
+            "故未放行：",
+            *(f"  - {item}" for item in shown),
+        ]
+        if omitted > 0:
+            lines.append(f"  …另有 {omitted} 项同类错误，详见 events.jsonl")
+        lines.append(f"  修正后重新执行：msagent tuner resume {self.run_dir}")
+        return "\n".join(lines)
 
     def _handle_idle(self, outcome: TickOutcome) -> TickOutcome:
         """处理空转 tick。
