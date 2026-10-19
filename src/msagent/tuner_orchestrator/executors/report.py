@@ -58,6 +58,33 @@ BENCH_LOCK_KEYS = (
 )
 
 
+# 决定吞吐可比性的字段：缺任一项，改了它都会使两轮数字不可比而门禁看不出来。
+# 真机实测暴露：此前 bench_lock 只含模型标识，batch_size 由 4 改 16 吞吐天差地别
+# 而 EV-1 照样放行——门禁守不住它要守的东西。
+CALIBER_KEYS = ("num_prompts", "batch_size", "input_len", "output_len")
+
+
+def build_bench_lock(resolved: dict[str, Any]) -> dict[str, Any]:
+    """入：``resolved`` 已解析配置。出：度量口径锁定字典。
+
+    压测口径在 ``aisbench_args["perf"]`` 嵌套段内，模型标识在其顶层，故两处都要
+    取——只看顶层会只锁到模型名与路径，压测参数一个都进不来。这与
+    ``benchmark._aisbench_args`` 是同一处结构，此前只修了那一处。
+    """
+    args = resolved.get("aisbench_args")
+    if not isinstance(args, dict):
+        return {}
+    merged: dict[str, Any] = {}
+    nested = args.get("perf")
+    if isinstance(nested, dict):
+        merged.update(nested)
+    merged.update({k: v for k, v in args.items() if k != "perf"})
+    lock = {key: merged[key] for key in BENCH_LOCK_KEYS if key in merged}
+    # 指标名一并锁定：换了统计指标，数值本身就不是同一个量
+    lock["metric"] = "output_throughput"
+    return lock
+
+
 def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """组装基线摘要。
 
@@ -81,13 +108,16 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     resolved = params.get("resolved") or _load_resolved(deps)
     if not isinstance(resolved, dict):
         return failed("缺少已解析配置，无法锁定度量口径", ERROR_CONTRACT)
-    args = resolved.get("aisbench_args")
-    if not isinstance(args, dict):
-        return failed("已解析配置缺少基准参数段，无法锁定度量口径", ERROR_CONTRACT)
-
-    bench_lock = {key: args[key] for key in BENCH_LOCK_KEYS if key in args}
+    bench_lock = build_bench_lock(resolved)
     if not bench_lock:
-        return failed("基准参数为空，度量口径无从锁定", ERROR_CONTRACT)
+        return failed("已解析配置缺少基准参数，度量口径无从锁定", ERROR_CONTRACT)
+    absent = [key for key in CALIBER_KEYS if key not in bench_lock]
+    if absent:
+        return failed(
+            f"度量口径缺少决定吞吐可比性的字段：{'、'.join(absent)}——"
+            "锁不住这些参数，后续轮次改了压测口径也无从发现",
+            ERROR_CONTRACT,
+        )
 
     payload = {
         "throughput_median": throughput,
@@ -222,6 +252,12 @@ def round_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "status": params.get("status", "active"),
         "action": None,
         "candidates_remaining": params["candidates_remaining"],
+        # 本轮实际使用的度量口径。EV-1 拿它与基线的锁定值逐字段比对——不写则
+        # 比对方取不到值，口径一致性判定必然失败。此前 round-N.json 没有这一段，
+        # 意味着 E2E_VALIDATE 一旦走到就会判不可比（真机尚未走到该阶段故未暴露）。
+        "bench_lock": build_bench_lock(
+            params.get("resolved") or _load_resolved(deps) or {}
+        ),
         "e2e": {
             "throughput_median": current,
             "gain_vs_baseline_pct": _gain_pct(current, float(baseline)),

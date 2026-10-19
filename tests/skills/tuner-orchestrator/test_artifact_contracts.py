@@ -350,3 +350,74 @@ def test_no_task_is_planned_after_the_phase_can_exit(phase):
         f"{phase} 的规划序列有重复项：{sequence}——"
         f"除按轮重复的度量任务外，重复说明规划未收敛"
     )
+
+
+# ------------- 第四维：产出的内容是否足以支撑门禁声称要守的语义 -------------
+#
+# 前三维查的是"有没有"与"何时有"，本维查"够不够"。真机实测：EV-1 的逐字段比对
+# 逻辑正确、产出方也存在，但 bench_lock 只写了模型标识，压测参数一个都没进锁
+# ——batch_size 由 4 改 16 吞吐天差地别而门禁照样放行。门禁结构完好却守不住它
+# 要守的东西。
+#
+# 这一维难以普遍自动化（要为每个门禁声明其语义），但对"口径锁定"这类有明确语义
+# 的产物可以直接钉住字段集。
+
+
+def test_bench_lock_covers_throughput_caliber():
+    """口径锁定须覆盖决定吞吐可比性的参数。
+
+    缺任一项，改了它都会使两轮数字不可比而 EV-1 看不出来。
+    """
+    resolved = {
+        "aisbench_args": {
+            "host": "127.0.0.1",
+            "port": 8000,
+            "model_name": "demo",
+            "model_path": "/models/demo",
+            "perf": {
+                "num_prompts": 48,
+                "batch_size": 4,
+                "input_len": 128,
+                "output_len": 32,
+                "seed": 0,
+                "temperature": 0,
+            },
+        }
+    }
+    lock = report.build_bench_lock(resolved)
+    for key in report.CALIBER_KEYS:
+        assert key in lock, f"bench_lock 缺 {key}——改了它吞吐即不可比，而门禁看不出"
+    assert lock["batch_size"] == 4, "压测参数在嵌套 perf 段内，须展开后取"
+    assert lock["metric"] == "output_throughput", "指标名须锁定：换指标即换了量"
+
+
+def test_bench_lock_rejects_configs_without_caliber():
+    """口径参数缺失时基线摘要判失败，不允许锁出一个守不住东西的 bench_lock。"""
+    lock = report.build_bench_lock({"aisbench_args": {"model_name": "demo"}})
+    missing = [key for key in report.CALIBER_KEYS if key not in lock]
+    assert missing, "该配置本就缺口径参数"
+    # baseline_summary 应据此判失败而非写出一份空锁
+    source = inspect.getsource(report.baseline_summary)
+    assert "CALIBER_KEYS" in source, "基线摘要须校验口径字段齐备"
+
+
+def test_round_summary_records_bench_lock():
+    """轮次摘要须记录本轮口径，否则 EV-1 取不到比对对象。
+
+    此前 round-N.json 没有这一段，意味着 E2E_VALIDATE 一旦走到就判不可比——
+    真机尚未走到该阶段，故第一维的"有产出方"检查也没能发现。
+    """
+    source = inspect.getsource(report.round_summary)
+    assert "bench_lock" in source
+    assert "build_bench_lock" in source, "须与基线侧用同一套构造，避免两处漂移"
+
+
+def test_bench_lock_comparison_reports_differing_fields():
+    """口径不一致时须指出是哪个参数变了，而非只给布尔。"""
+    match, mismatches = predicates._bench_lock_diff(
+        {"bench_lock": {"batch_size": 4, "num_prompts": 48}},
+        {"bench_lock": {"batch_size": 16, "num_prompts": 48}},
+    )
+    assert match is False
+    assert any("batch_size" in item for item in mismatches)
+    assert any("4" in item and "16" in item for item in mismatches), "须给出前后取值"

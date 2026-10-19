@@ -257,29 +257,39 @@ def freeze_predicate_inputs(
     # EV-1 度量口径一致性：本轮复测的 bench_lock 须与基线锁定的一致，否则两轮
     # 数字不可比，收益无从计算。这是整个判定可比性的根基，故在此逐字段比对而非
     # 依赖外部注入——此前该输入无产出方，EV-1 恒假。
-    inputs["bench_lock_match"] = _bench_lock_match(baseline, round_json)
+    match, mismatched = _bench_lock_diff(baseline, round_json)
+    inputs["bench_lock_match"] = match
+    inputs["bench_lock_mismatches"] = mismatched
     return _finish_freeze(inputs, extra)
 
 
-def _bench_lock_match(baseline: dict | None, round_json: dict | None) -> bool | None:
+def _bench_lock_diff(
+    baseline: dict | None, round_json: dict | None
+) -> tuple[bool | None, list[str]]:
     """入：``baseline`` 基线摘要、``round_json`` 本轮摘要。
-    出：两轮度量口径是否一致；任一方缺失时为 None（尚不可判，不等于不一致）。
+    出：``(是否一致, 不一致的字段说明列表)``；任一方缺失时一致性为 None（尚不可判，
+    不等于不一致）。
 
     逐字段比对而非比对整体哈希：字段集可能随版本增减，而判定关心的是**共有字段
     是否取值相同**。基线有而本轮没有的字段视为不一致——复测漏锁了口径同样使
-    数字不可比。
+    数字不可比。返回具体差异而非仅布尔：排查时需要知道是哪个参数变了。
     """
     if not isinstance(baseline, dict) or not isinstance(round_json, dict):
-        return None
+        return None, []
     base_lock = baseline.get("bench_lock")
     round_lock = round_json.get("bench_lock") or (round_json.get("e2e") or {}).get(
         "bench_lock"
     )
     if not isinstance(base_lock, dict):
-        return None
+        return None, []
     if not isinstance(round_lock, dict):
-        return False
-    return all(round_lock.get(key) == value for key, value in base_lock.items())
+        return False, ["本轮摘要未记录 bench_lock，无法比对口径"]
+    mismatched = [
+        f"{key}: 基线 {value!r} → 本轮 {round_lock.get(key)!r}"
+        for key, value in base_lock.items()
+        if round_lock.get(key) != value
+    ]
+    return not mismatched, mismatched
 
 
 def _finish_freeze(
@@ -676,11 +686,16 @@ def _e2e_validate(inputs: dict[str, Any]) -> Decision | None:
         and bool(inputs.get("round_schema_ok")),
     }
     if not gates["EV-1"] and inputs.get("bench_lock_match") is not None:
+        detail_suffix = (
+            "；差异：" + "，".join(inputs.get("bench_lock_mismatches") or [])
+            if inputs.get("bench_lock_mismatches")
+            else ""
+        )
         return _blocked(
             "BLOCKED_MEASUREMENT_MISMATCH",
             inputs,
             gates,
-            "复测口径与 baseline 不一致，禁止带偏差口径出数",
+            "复测口径与 baseline 不一致，禁止带偏差口径出数" + detail_suffix,
         )
     if all(gates.values()):
         return _decision(DECIDE, ExitReason.MEASURED, gates, inputs)

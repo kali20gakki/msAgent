@@ -41,9 +41,16 @@ RESOLVED: dict[str, Any] = {
         "port": 8000,
         "model_name": "demo",
         "model_path": "/models/demo",
-        "input_len": 128,
-        "output_len": 128,
-        "seed": 0,
+        # 压测口径在嵌套 perf 段内（与 resolve_e2e_config 的实际输出一致）；
+        # 决定吞吐可比性的四项须齐备，否则 bench_lock 锁不住东西
+        "perf": {
+            "num_prompts": 48,
+            "batch_size": 4,
+            "input_len": 128,
+            "output_len": 32,
+            "seed": 0,
+            "temperature": 0,
+        },
     },
     "profiling": {
         "window_seconds": 60,
