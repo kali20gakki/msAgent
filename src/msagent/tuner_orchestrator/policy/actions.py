@@ -267,6 +267,61 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         side_effects=("service_lifecycle", "workspace_write"),
         resources=("service", "worktree"),
     ),
+    # ---- OPERATOR_TUNING 的确定性动作：度量主权 ----
+    # 精度与性能一律 internal-only。提案能决定改什么、怎么改，决定不了自己跑一遍
+    # 精度或性能——那两个数字一旦可由提议方产出，三道门禁就全是自证。
+    _m(
+        "op.baseline",
+        proposable=False,
+        phases=(pm.OPERATOR_TUNING,),
+        runtime_min=20.0,
+        description="落 scope 与不可变基线（计时口径就此锁定，后续各轮沿用）",
+        resources=("npu", "worktree"),
+    ),
+    _m(
+        "op.bound_analyze",
+        proposable=False,
+        phases=(pm.OPERATOR_TUNING,),
+        runtime_min=2.0,
+        description="对 msOpProf 交付件做 Bound 初筛（给候选方向，证据由提案补）",
+    ),
+    _m(
+        "op.accuracy",
+        proposable=False,
+        phases=(pm.OPERATOR_TUNING,),
+        runtime_min=10.0,
+        description="跑本轮 patch 的工程精度全集（每轮先精度，失败则本轮回滚）",
+        resources=("npu",),
+    ),
+    _m(
+        "op.perf",
+        proposable=False,
+        phases=(pm.OPERATOR_TUNING,),
+        runtime_min=10.0,
+        description="同口径 microbench（口径从 scope.json 读回，与基线一致）",
+        resources=("npu",),
+    ),
+    _m(
+        "op.delta_report",
+        proposable=False,
+        phases=(pm.OPERATOR_TUNING,),
+        runtime_min=2.0,
+        description="生成 comparison.md（结论门禁 OT-6 的输入）",
+    ),
+    _m(
+        "op.stop_eval",
+        proposable=False,
+        phases=(pm.OPERATOR_TUNING,),
+        runtime_min=1.0,
+        description="判定是否已达停止准则——由脚本判，不由提议方自己决定何时收手",
+    ),
+    _m(
+        "op.critic",
+        proposable=False,
+        phases=(pm.OPERATOR_TUNING,),
+        runtime_min=5.0,
+        description="同步调用独立审查，落 verdict（无结论按 reject，默认不合入）",
+    ),
     # ---- 可提案动作：集中在真有多个合法下一步的两个阶段 ----
     _m(
         "attribution.analyze",

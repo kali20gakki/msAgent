@@ -1,0 +1,568 @@
+"""算子调优子状态机与执行器测试。
+
+覆盖 `phases/op_machine.py`（九个子状态、OT-1~OT-8、迁移表）与
+`executors/operator.py`（包住 ops-performance-tuning 四个脚本的确定性动作）。
+
+三类用例：
+
+* **迁移合法性**——以迁移表为用例源穷举，表外一律非法。
+* **"尚未完成"与"完成后不合格"可区分**——这条在顶层踩过三次（PREFLIGHT /
+  BASELINE / PROFILE），子状态机里同样成立：本步没执行返回 None 停留，执行过而
+  产物仍缺才判失败。
+* **度量主权与审查独立性**——精度性能不可由提案方跑；拿不到审查结论按 reject。
+
+判定为纯函数，故多数用例直接构造输入断言结论，不需要产物目录。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from msagent.tuner_orchestrator.executors import operator as op_exec
+from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+from msagent.tuner_orchestrator.phases import op_machine as om
+from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+
+def decide(state: str, **inputs: Any):
+    """入：``state`` 子状态、``inputs`` 其余判定输入。出：:class:`OpDecision` 或 None。"""
+    return om.decide_next_op_state({"op_state": state, **inputs})
+
+
+# ------------------------------------------------------------- 迁移表
+
+
+def test_transition_table_covers_every_state():
+    """每个子状态都要在迁移表里有条目，终态为空集。"""
+    assert set(om.OP_TRANSITIONS) == set(om.OP_STATES)
+    assert om.OP_TRANSITIONS[om.ACCEPT] == frozenset()
+    assert om.OP_TRANSITIONS[om.REJECT] == frozenset()
+
+
+def test_every_decision_target_is_a_legal_transition():
+    """判定给出的每个目标都必须在迁移表内——表是唯一权威。"""
+    samples = [
+        (om.OP_BASELINE, {"build_failed": True}),
+        (om.OP_BASELINE, {"scope_present": True, "baseline_present": True}),
+        (om.OP_PROFILE, {"msopprof_present": True}),
+        (om.OP_PROFILE, {"completed_kinds": ["op.msopprof"], "profile_retries": 0}),
+        (om.OP_PROFILE, {"completed_kinds": ["op.msopprof"], "profile_retries": 9}),
+        (
+            om.BOUND_ANALYSIS,
+            {
+                "bound_present": True,
+                "bound_kind": "memory",
+                "bound_has_evidence": True,
+                "bound_confidence": 0.8,
+            },
+        ),
+        (om.CANDIDATE_EDIT, {"patch_present": True}),
+        (om.CANDIDATE_EDIT, {"edit_round": om.MAX_EDIT_ROUNDS + 1}),
+        (om.OP_ACCURACY, {"accuracy_pass": True}),
+        (om.OP_ACCURACY, {"accuracy_pass": False, "edit_round": 1}),
+        (om.OP_ACCURACY, {"accuracy_pass": False, "edit_round": om.MAX_EDIT_ROUNDS}),
+        (om.OP_PERF, {"perf_measured": True}),
+        (om.OP_REVIEW, {"stop_verdict_present": True, "stop_action": "refuted"}),
+        (om.OP_REVIEW, {"stop_verdict_present": True, "stop_action": "continue"}),
+        (om.OP_REVIEW, {"stop_verdict_present": True, "stop_action": "stop"}),
+        (om.CRITIC_GATE, {"critic_verdict": "approve"}),
+        (om.CRITIC_GATE, {"critic_verdict": "redirect"}),
+        (om.CRITIC_GATE, {"critic_verdict": "reject"}),
+        (om.CRITIC_GATE, {"critic_timed_out": True}),
+    ]
+    for state, inputs in samples:
+        decision = decide(state, **inputs)
+        if decision is None:
+            continue
+        assert om.is_legal_op_transition(state, decision.target), (
+            f"{state} → {decision.target} 不在迁移表内"
+        )
+
+
+def test_decision_carries_inputs_for_replay():
+    """判定带上冻结输入——没有它就无法离线复算"当时为什么走这条边"。"""
+    decision = decide(om.OP_PERF, perf_measured=True)
+    assert decision is not None
+    assert decision.inputs["perf_measured"] is True
+    payload = decision.as_event_payload(om.OP_PERF)
+    assert payload["from"] == om.OP_PERF and "op_inputs" in payload
+
+
+# ------------------------------------- "尚未完成"与"完成后不合格"可区分
+
+
+def test_baseline_stays_while_not_built_yet():
+    """基线还没建好时停留，不判失败。"""
+    assert decide(om.OP_BASELINE, scope_present=True) is None
+
+
+def test_baseline_rejects_on_build_failure():
+    """编译或工程正确性失败才判 REJECT——算子本身跑不起来，换次候选。"""
+    decision = decide(om.OP_BASELINE, build_failed=True)
+    assert decision is not None and decision.target == om.REJECT
+    assert decision.reason == om.OpReason.REJECT_ENV_OR_BUILD
+
+
+def test_profile_stays_before_collection_runs():
+    """采集还没执行时停留——"尚未采集"不是"采集失败"。
+
+    顶层 PROFILE 的死锁就是这个区分缺失造成的：产物由某任务写出，而缺产物的门禁
+    在该任务被规划前就判了终态。
+    """
+    assert decide(om.OP_PROFILE, msopprof_present=False) is None
+
+
+def test_profile_recollects_after_a_failed_run():
+    """采集执行过而交付件为空时重采，次数受限。"""
+    decision = decide(om.OP_PROFILE, completed_kinds=["op.msopprof"], profile_retries=0)
+    assert decision is not None and decision.target == om.OP_PROFILE
+    assert decision.reason == om.OpReason.RECOLLECT
+
+
+def test_profile_rejects_after_retries_exhausted():
+    """重采耗尽判 REJECT：问题不在偶发因素。"""
+    decision = decide(
+        om.OP_PROFILE,
+        completed_kinds=["op.msopprof"],
+        profile_retries=om.MAX_PROFILE_RETRIES,
+    )
+    assert decision is not None and decision.target == om.REJECT
+
+
+def test_accuracy_stays_before_it_runs():
+    """精度还没跑时停留，不按"未通过"处理。"""
+    assert decide(om.OP_ACCURACY) is None
+
+
+# ------------------------------------------------------------- 证据化
+
+
+def test_bound_without_evidence_does_not_pass():
+    """有结论而无证据链时停留——**无证据不得先猜瓶颈**。
+
+    这不是"判定失败"而是"判定还没做完"：初筛给的是候选方向，证据与反证由提案补。
+    """
+    assert decide(om.BOUND_ANALYSIS, bound_present=True, bound_kind="memory") is None
+
+
+def test_bound_without_confidence_does_not_pass():
+    """缺置信度同样不放行——没有置信度的判定无法被反驳。"""
+    assert (
+        decide(
+            om.BOUND_ANALYSIS,
+            bound_present=True,
+            bound_kind="memory",
+            bound_has_evidence=True,
+        )
+        is None
+    )
+
+
+def test_bound_with_full_evidence_advances():
+    """证据与置信度齐备才进入改码。"""
+    decision = decide(
+        om.BOUND_ANALYSIS,
+        bound_present=True,
+        bound_kind="memory",
+        bound_has_evidence=True,
+        bound_confidence=0.75,
+    )
+    assert decision is not None and decision.target == om.CANDIDATE_EDIT
+
+
+# ------------------------------------------------- 先精度后性能、门槛、审查
+
+
+def test_accuracy_failure_rolls_back_and_voids_perf():
+    """精度未过时回退改码，并明说本轮性能数字作废。
+
+    "每轮先精度后性能"这条闸就在这里——放行到 OP_PERF 的前提是精度已过。
+    """
+    decision = decide(om.OP_ACCURACY, accuracy_pass=False, edit_round=2)
+    assert decision is not None and decision.target == om.CANDIDATE_EDIT
+    assert "性能数字作废" in decision.detail
+
+
+def test_review_returns_to_profile_when_bound_is_refuted():
+    """Bound 假设被推翻时回到采集——不在错的假设上继续试。"""
+    decision = decide(om.OP_REVIEW, stop_verdict_present=True, stop_action="refuted")
+    assert decision is not None and decision.target == om.OP_PROFILE
+    assert decision.reason == om.OpReason.BOUND_REFUTED
+
+
+def test_review_rejects_below_gain_threshold():
+    """达停止准则但净收益未超门槛：不合入、不进 E2E、转次候选。"""
+    decision = decide(
+        om.OP_REVIEW,
+        stop_verdict_present=True,
+        stop_action="stop",
+        comparison_present=True,
+        precision_pass=True,
+        gain_above_threshold=False,
+    )
+    assert decision is not None and decision.target == om.REJECT
+    assert "不进 E2E" in decision.detail
+
+
+def test_review_requires_comparison_and_precision():
+    """结论门禁：缺 comparison.md 或前后精度未全 pass 即不合入。"""
+    decision = decide(
+        om.OP_REVIEW,
+        stop_verdict_present=True,
+        stop_action="stop",
+        comparison_present=False,
+        precision_pass=True,
+        gain_above_threshold=True,
+    )
+    assert decision is not None and decision.target == om.REJECT
+    assert "结论门禁" in decision.detail
+
+
+def test_review_advances_to_critic_when_both_gates_pass():
+    """OT-6 与 OT-7 都过才进审查——确定性规则优先于审查判断。"""
+    decision = decide(
+        om.OP_REVIEW,
+        stop_verdict_present=True,
+        stop_action="stop",
+        comparison_present=True,
+        precision_pass=True,
+        gain_above_threshold=True,
+    )
+    assert decision is not None and decision.target == om.CRITIC_GATE
+
+
+def test_critic_absent_verdict_blocks_rather_than_passes():
+    """没有 verdict 时停留，不放行——**无 verdict 不可进 REDEPLOY**。"""
+    assert decide(om.CRITIC_GATE) is None
+
+
+def test_critic_timeout_is_treated_as_reject():
+    """审查超时按 reject：拿不到结论时默认不合入，而不是默认合入。
+
+    与"缺稳定性指标判不稳"同一取向——没测到不等于测到没有。
+    """
+    decision = decide(om.CRITIC_GATE, critic_timed_out=True)
+    assert decision is not None and decision.target == om.REJECT
+
+
+@pytest.mark.parametrize("verdict", ["approve", "advise"])
+def test_critic_approve_or_advise_accepts(verdict):
+    """approve 与 advise 都放行；advise 的保留意见进理由，不阻止合入。"""
+    decision = decide(om.CRITIC_GATE, critic_verdict=verdict)
+    assert decision is not None and decision.target == om.ACCEPT
+
+
+def test_critic_redirect_returns_to_edit_with_the_direction():
+    """redirect 带改进方向回改码，并计入迭代轮次预算。"""
+    decision = decide(
+        om.CRITIC_GATE, critic_verdict="redirect", critic_rationale="换成双缓冲"
+    )
+    assert decision is not None and decision.target == om.CANDIDATE_EDIT
+    assert "双缓冲" in decision.detail
+
+
+def test_edit_rounds_are_capped():
+    """迭代轮数有上限：继续试下去边际收益递减，而每轮都占着卡。"""
+    decision = decide(om.CANDIDATE_EDIT, edit_round=om.MAX_EDIT_ROUNDS + 1)
+    assert decision is not None and decision.target == om.REJECT
+    assert decision.reason == om.OpReason.REJECT_EXHAUSTED
+
+
+# ------------------------------------------------------------- 冻结输入
+
+
+def test_freeze_reads_products_into_flat_facts(tmp_path):
+    """冻结把产物读成扁平事实，可 JSON 序列化故能随事件落盘。"""
+    base = tmp_path / "tuning" / "demo_op"
+    (base / "rounds" / "1").mkdir(parents=True)
+    (base / "scope.json").write_text("{}", encoding="utf-8")
+    (base / "bound.json").write_text(
+        json.dumps(
+            {"bound": "memory", "evidence": ["PipeUtilization.csv"], "confidence": 0.8}
+        ),
+        encoding="utf-8",
+    )
+    (base / "rounds" / "1" / "accuracy.json").write_text(
+        json.dumps({"pass": True}), encoding="utf-8"
+    )
+    inputs = om.freeze_op_inputs(base, op_state=om.BOUND_ANALYSIS, edit_round=1)
+    assert inputs["scope_present"] is True
+    assert inputs["bound_kind"] == "memory"
+    assert inputs["bound_has_evidence"] is True
+    assert inputs["accuracy_pass"] is True
+    json.dumps(inputs)  # 可序列化即通过
+
+
+def test_freeze_tolerates_missing_products(tmp_path):
+    """产物缺失时各项为假而不抛——冻结失败会让整个子状态机停摆。"""
+    inputs = om.freeze_op_inputs(
+        tmp_path / "nope", op_state=om.OP_BASELINE, edit_round=1
+    )
+    assert inputs["scope_present"] is False and inputs["baseline_present"] is False
+
+
+# ------------------------------------------------------------- 执行器
+
+
+class FakeScripts:
+    """假脚本执行器：记录调用并按预设返回。"""
+
+    def __init__(self, output: Any = None, ok: bool = True) -> None:
+        self.calls: list[tuple[str, str, list[str]]] = []
+        self.output = output
+        self.ok = ok
+
+    def run(self, skill, script, args, **kwargs):
+        self.calls.append((skill, script, list(args)))
+        result = type(
+            "R",
+            (),
+            {
+                "ok": self.ok,
+                "output": self.output,
+                "error_summary": lambda self: "假失败",
+            },
+        )()
+        output_path = kwargs.get("output_path")
+        if output_path is not None and self.output is not None:
+            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(output_path).write_text(
+                json.dumps(self.output, ensure_ascii=False), encoding="utf-8"
+            )
+        return result
+
+    def _executor(self, argv, cwd=None, env=None, timeout=0):
+        self.calls.append(("<direct>", argv[0] if argv else "", list(argv)))
+        return (0 if self.ok else 1), "stdout", "stderr"
+
+
+def run_action(func, tmp_path, params, **deps_kwargs):
+    """入：``func`` 执行器、``params`` 动作参数。出：``(结果, deps)``。"""
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir(exist_ok=True)
+    deps = ExecutorDeps(run_dir=run_dir, **deps_kwargs)
+    task = Task(task_id="t1", kind="op.x", params=params)
+    return func(RunnerContext(task=task, run_dir=run_dir, extra={}), deps), deps
+
+
+def test_baseline_refuses_without_real_shapes(tmp_path):
+    """缺实际调用 shape 清单即判失败。
+
+    基线、采集与精度套三处同用这组目标用例；用 smoke shape 建的基线会让三处**错得
+    一致**，而错得一致不会有任何一步报错。
+    """
+    result, _ = run_action(
+        op_exec.baseline,
+        tmp_path,
+        {"op": "demo", "round_no": 1},
+        scripts=FakeScripts(),
+    )
+    assert result.status == "failed" and "smoke shape" in result.error
+
+
+def test_baseline_writes_scope_with_timing(tmp_path):
+    """scope 落盘且含计时口径——后续各轮从它读回，保证口径一致。"""
+    result, deps = run_action(
+        op_exec.baseline,
+        tmp_path,
+        {
+            "op": "demo",
+            "round_no": 1,
+            "shapes_topn": [["8,157", "int64"]],
+            "warmup": 10,
+            "repeat": 100,
+        },
+        scripts=FakeScripts(),
+    )
+    assert result.ok
+    scope = json.loads(
+        (deps.run_dir / "round-1" / "tuning" / "demo" / "scope.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert scope["timing"] == {"method": "npu_event", "warmup": 10, "repeat": 100}
+
+
+def test_perf_reads_timing_back_from_scope(tmp_path):
+    """microbench 的口径从 scope.json 读回，不由调用方另给。
+
+    口径不同的两个数相减得到的不是收益。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    base = run_dir / "round-1" / "tuning" / "demo"
+    base.mkdir(parents=True)
+    (base / "scope.json").write_text(
+        json.dumps({"timing": {"method": "npu_event", "warmup": 7, "repeat": 70}}),
+        encoding="utf-8",
+    )
+    scripts = FakeScripts()
+    deps = ExecutorDeps(run_dir=run_dir, scripts=scripts)
+    task = Task(
+        task_id="t1",
+        kind="op.perf",
+        params={"op": "demo", "round_no": 1, "edit_round": 2},
+    )
+    result = op_exec.perf(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+    assert result.ok
+    args = scripts.calls[-1][2]
+    assert "--warmup" in args and "7" in args
+    assert "--repeat" in args and "70" in args
+
+
+def test_perf_refuses_without_scope(tmp_path):
+    """没有 scope.json 就不跑——口径无从对齐。"""
+    result, _ = run_action(
+        op_exec.perf,
+        tmp_path,
+        {"op": "demo", "round_no": 1, "edit_round": 1},
+        scripts=FakeScripts(),
+    )
+    assert result.status == "failed" and "口径" in result.error
+
+
+def test_accuracy_failure_is_a_business_result_not_a_task_failure(tmp_path):
+    """精度不通过落盘为业务结论，任务本身算成功。
+
+    任务失败只指"测试没跑成"；把业务结论报成任务失败，子状态机就无从路由。
+    """
+    result, deps = run_action(
+        op_exec.accuracy,
+        tmp_path,
+        {"op": "demo", "round_no": 1, "edit_round": 1, "command": ["pytest"]},
+        scripts=FakeScripts(ok=False),
+    )
+    assert result.ok  # 任务成功
+    payload = json.loads(
+        (
+            deps.run_dir
+            / "round-1"
+            / "tuning"
+            / "demo"
+            / "rounds"
+            / "1"
+            / "accuracy.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert payload["pass"] is False  # 业务结论为未通过
+
+
+def test_accuracy_refuses_to_invent_a_command(tmp_path):
+    """没给精度命令就不跑——容差只能来自工程现有测试，不得由控制面臆造。"""
+    result, _ = run_action(
+        op_exec.accuracy,
+        tmp_path,
+        {"op": "demo", "round_no": 1, "edit_round": 1},
+        scripts=FakeScripts(),
+    )
+    assert result.status == "failed" and "臆造" in result.error
+
+
+def test_critic_without_reviewer_rejects(tmp_path):
+    """未接入审查者时落 reject——**降级拦截，不是降级放行**。"""
+    result, deps = run_action(
+        op_exec.critic,
+        tmp_path,
+        {"op": "demo", "round_no": 1},
+        scripts=FakeScripts(),
+    )
+    assert result.ok and result.metrics["critic_verdict"] == "reject"
+    payload = json.loads(
+        (deps.run_dir / "round-1" / "tuning" / "demo" / "critic.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert "默认不合入" in payload["rationale"]
+
+
+def test_critic_timeout_is_recorded_as_reject(tmp_path):
+    """审查超时落 reject 并标记 timed_out，供子状态机区分来源。"""
+
+    def slow(evidence, timeout):
+        raise TimeoutError("审查超时")
+
+    result, deps = run_action(
+        op_exec.critic,
+        tmp_path,
+        {"op": "demo", "round_no": 1},
+        scripts=FakeScripts(),
+        critic=slow,
+    )
+    payload = json.loads(
+        (deps.run_dir / "round-1" / "tuning" / "demo" / "critic.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert payload["verdict"] == "reject" and payload["timed_out"] is True
+
+
+def test_critic_out_of_vocabulary_verdict_becomes_reject(tmp_path):
+    """审查返回词表外的结论时按 reject，并把原文留在理由里。
+
+    词表外的取值无法被门禁解读；当成通过是最危险的默认。
+    """
+    result, deps = run_action(
+        op_exec.critic,
+        tmp_path,
+        {"op": "demo", "round_no": 1},
+        scripts=FakeScripts(),
+        critic=lambda evidence, timeout: {"verdict": "looks_fine", "rationale": "挺好"},
+    )
+    payload = json.loads(
+        (deps.run_dir / "round-1" / "tuning" / "demo" / "critic.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert payload["verdict"] == "reject" and "looks_fine" in payload["rationale"]
+
+
+def test_critic_approve_is_recorded(tmp_path):
+    """正常 approve 原样落盘，供 OT-8 消费。"""
+    result, deps = run_action(
+        op_exec.critic,
+        tmp_path,
+        {"op": "demo", "round_no": 1},
+        scripts=FakeScripts(),
+        critic=lambda evidence, timeout: {
+            "verdict": "approve",
+            "rationale": "证据完整",
+        },
+    )
+    assert result.metrics["critic_verdict"] == "approve"
+
+
+def test_stop_eval_requires_iteration_state(tmp_path):
+    """没有迭代状态就判不了停止准则。"""
+    result, _ = run_action(
+        op_exec.stop_eval,
+        tmp_path,
+        {"op": "demo", "round_no": 1},
+        scripts=FakeScripts(),
+    )
+    assert result.status == "failed"
+
+
+def test_stop_eval_records_the_action(tmp_path):
+    """停止准则的结论进指标，供子状态机路由。"""
+    result, _ = run_action(
+        op_exec.stop_eval,
+        tmp_path,
+        {"op": "demo", "round_no": 1, "state": {"rounds": []}},
+        scripts=FakeScripts(output={"action": "stop", "reason": "converged"}),
+    )
+    assert result.ok and result.metrics["action"] == "stop"
+
+
+def test_measurement_actions_are_internal_only():
+    """精度与性能不可提案——度量主权。
+
+    那两个数字一旦可由提议方产出，三道门禁就全是自证。
+    """
+    from msagent.tuner_orchestrator.policy import actions as ac
+
+    for name in ("op.accuracy", "op.perf", "op.baseline", "op.critic", "op.stop_eval"):
+        meta = ac.action(name)
+        assert meta is not None and not meta.proposable, name

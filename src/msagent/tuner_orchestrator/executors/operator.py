@@ -1,0 +1,499 @@
+"""算子调优的执行器（OPERATOR_TUNING 阶段的确定性动作）。
+
+包住 ``ops-performance-tuning`` 的四个脚本，一行不改地复用：
+
+===================  ==========================================================
+``op.baseline``      ``result_saver.py`` —— 落 scope 与不可变基线
+``op.bound_analyze`` ``bound_analyzer.py`` —— Bound 初筛（结论由提案补证据）
+``op.perf``          ``result_saver.py`` + ``delta_report.py`` —— 同口径 microbench
+``op.delta_report``  ``delta_report.py`` —— 生成 ``comparison.md``
+``op.stop_eval``     ``stop_condition_eval.py`` —— 停止准则判定
+===================  ==========================================================
+
+另有两个不包脚本的：``op.accuracy``（跑工程精度全集）与 ``op.critic``（同步调用
+独立审查）。
+
+**度量主权：精度与性能一律 internal-only。** 提案能决定改什么、怎么改，决定不了
+自己跑一遍精度或性能——那两个数字一旦可由提议方产出，三道门禁就全是自证。这也是
+``op.accuracy`` / ``op.perf`` 不在可提案清单里的原因。
+
+**critic 是同步调用，不走 intent 通道。** 走通道意味着 operator 可能伪造提交来自我
+批准，而同步调用的排他性由构造保证：只有协调器能打开那条调用通道。拿不到结论时
+按 ``reject`` 处理——默认不合入，而不是默认合入。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from msagent.tuner_orchestrator.executors.base import (
+    ERROR_CONTRACT,
+    ERROR_SCRIPT,
+    ExecutorDeps,
+    artifact,
+    failed,
+    succeeded,
+)
+from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
+
+__all__ = [
+    "CRITIC_VERDICTS",
+    "accuracy",
+    "baseline",
+    "bound_analyze",
+    "critic",
+    "delta_report",
+    "perf",
+    "register",
+    "stop_eval",
+]
+
+OPS_SKILL = "ops-performance-tuning"
+
+# 审查结论词表。``redirect`` 带改进方向回迭代，其余三个与 schema 同源。
+CRITIC_VERDICTS = ("approve", "advise", "redirect", "reject")
+
+# 审查调用的默认超时。超时按 reject——拿不到审查结论时默认不合入。
+CRITIC_TIMEOUT_SEC = 300.0
+
+
+def _tuning_dir(deps: ExecutorDeps, params: dict[str, Any]) -> Path | None:
+    """入：``deps`` 共用依赖、``params`` 动作参数（需含 ``round_no`` 与 ``op``）。
+    出：该算子的产物目录；缺算子名时为 None。
+    """
+    op = str(params.get("op") or "")
+    if not op:
+        return None
+    round_no = int(params.get("round_no", 1))
+    return deps.run_dir / f"round-{round_no}" / "tuning" / op
+
+
+def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """建立算子的不可变基线并落 scope。
+
+    入：``context.task.params`` 需含 ``op``、``shapes_topn``（**来自归因交接的实际
+    调用值**）；支持 ``soc``、``dsl``、``warmup``、``repeat``、``round_no``。
+    出：成功时产物为 ``tuning/<op>/scope.json`` 与 ``tuning/<op>/baseline/``。
+
+    **shape 清单必填且必须非空。** 基线、采集与精度套三处同用这一组目标用例，
+    用 smoke shape 建的基线会让后面三处全错——而错得一致，不会有任何一步报错。
+    """
+    params: dict[str, Any] = context.task.params
+    base = _tuning_dir(deps, params)
+    if base is None:
+        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+
+    shapes = params.get("shapes_topn")
+    if not shapes:
+        return failed(
+            "缺少实际调用 shape/dtype 清单——基线、采集与精度套三处同用它，"
+            "禁止 smoke shape 替代",
+            ERROR_CONTRACT,
+        )
+
+    scope = {
+        "op": params["op"],
+        "dsl": params.get("dsl"),
+        "soc": params.get("soc"),
+        "shapes_topn": shapes,
+        "timing": {
+            "method": "npu_event",
+            "warmup": params.get("warmup"),
+            "repeat": params.get("repeat"),
+        },
+        "source_path": params.get("source_path"),
+        "round_no": int(params.get("round_no", 1)),
+    }
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "scope.json").write_text(
+        json.dumps(scope, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    args = [
+        "--op",
+        str(params["op"]),
+        "--variant",
+        "baseline",
+        "--mode",
+        str(params.get("mode", "event")),
+        "--output",
+        str(base / "baseline"),
+    ]
+    for key, flag in (
+        ("soc", "--soc"),
+        ("shape", "--shape"),
+        ("dtype", "--dtype"),
+        ("warmup", "--warmup"),
+        ("repeat", "--repeat"),
+        ("repo_commit", "--repo-commit"),
+        ("cann_version", "--cann-version"),
+    ):
+        if params.get(key) is not None:
+            args += [flag, str(params[key])]
+
+    result = deps.scripts.run(
+        OPS_SKILL,
+        "result_saver.py",
+        args,
+        timeout_sec=params.get("timeout_sec", 1800),
+        log_path=base / "baseline.log",
+    )
+    if not result.ok:
+        return failed(f"基线落盘失败：{result.error_summary()}", ERROR_SCRIPT)
+
+    rel = (base / "scope.json").relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "op_scope")],
+        metrics={"op": params["op"], "shapes": len(shapes)},
+        evidence=[{"path": rel, "fields": ["shapes_topn", "timing"]}],
+    )
+
+
+def bound_analyze(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """对 msOpProf 交付件做 Bound 初筛。
+
+    入：``context.task.params`` 需含 ``op``；支持 ``msprof_dir``（缺省取
+    ``tuning/<op>/msopprof``）、``round_no``。
+    出：成功时产物为 ``tuning/<op>/bound_report.json``。
+
+    **初筛给的是候选方向，不是结论。** 证据链与置信度由提案（``op.bound_verdict``）
+    补齐后写入 ``bound.json``，OT-4 判的是后者——无证据不得先猜瓶颈。
+    """
+    params: dict[str, Any] = context.task.params
+    base = _tuning_dir(deps, params)
+    if base is None:
+        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+
+    msprof_dir = Path(str(params.get("msprof_dir") or base / "msopprof"))
+    if not msprof_dir.is_dir():
+        return failed(
+            f"msOpProf 采集目录不存在：{msprof_dir}——Bound 初筛需要指标 CSV",
+            ERROR_CONTRACT,
+        )
+
+    output = base / "bound_report.json"
+    result = deps.scripts.run(
+        OPS_SKILL,
+        "bound_analyzer.py",
+        ["--msprof-dir", str(msprof_dir), "--output", str(output)],
+        output_path=output,
+        timeout_sec=params.get("timeout_sec", 600),
+        log_path=base / "bound.log",
+    )
+    report = result.output
+    if not isinstance(report, dict):
+        return failed(f"Bound 初筛未产出结果：{result.error_summary()}", ERROR_SCRIPT)
+
+    rel = output.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "bound_report")],
+        metrics={"bound": report.get("bound"), "occupancy": report.get("occupancy")},
+        evidence=[{"path": rel, "fields": ["bound"]}],
+    )
+
+
+def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """跑本轮 patch 的精度全集。
+
+    入：``context.task.params`` 需含 ``op``、``edit_round``、``command``（工程自带
+    的精度测试命令）；支持 ``cwd``、``round_no``。
+    出：成功时产物为 ``tuning/<op>/rounds/<i>/accuracy.json``。
+
+    **精度不通过不判任务失败**——那是有效的业务结论，须落盘供子状态机路由（回滚本轮
+    diff 换机制）。任务失败只指"测试没跑成"。
+    """
+    params: dict[str, Any] = context.task.params
+    base = _tuning_dir(deps, params)
+    if base is None:
+        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+    command = params.get("command")
+    if not command:
+        return failed(
+            "缺少精度测试命令——容差只能来自工程现有测试，不得由控制面臆造",
+            ERROR_CONTRACT,
+        )
+
+    round_dir = base / "rounds" / str(params.get("edit_round", 1))
+    round_dir.mkdir(parents=True, exist_ok=True)
+    argv = command if isinstance(command, list) else [str(command)]
+    returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 工程自带命令
+        [str(item) for item in argv],
+        cwd=params.get("cwd"),
+        env=None,
+        timeout=int(params.get("timeout_sec", 3600)),
+    )
+
+    payload = {
+        "pass": returncode == 0,
+        "exit_code": returncode,
+        "command": [str(item) for item in argv],
+        "stdout_tail": (out or "")[-4000:],
+        "stderr_tail": (err or "")[-4000:],
+    }
+    (round_dir / "accuracy.json").write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    rel = (round_dir / "accuracy.json").relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "op_accuracy")],
+        metrics={"accuracy_pass": payload["pass"], "exit_code": returncode},
+        evidence=[{"path": rel, "fields": ["pass", "exit_code"]}],
+    )
+
+
+def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """跑本轮 patch 的同口径 microbench 并落结果。
+
+    入：``context.task.params`` 需含 ``op``、``edit_round``；支持与 ``op.baseline``
+    同名的计时口径参数。
+    出：成功时产物为 ``tuning/<op>/rounds/<i>/`` 下的 result JSON。
+
+    **口径必须与基线一致**（同计时方法、同 warmup/repeat）：口径不同的两个数相减
+    得到的不是收益。故参数从 ``scope.json`` 读回而非由调用方另给。
+    """
+    params: dict[str, Any] = context.task.params
+    base = _tuning_dir(deps, params)
+    if base is None:
+        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+
+    scope = _read_json(base / "scope.json")
+    if scope is None:
+        return failed(
+            "缺少 scope.json——计时口径须与基线一致，而口径记在那里",
+            ERROR_CONTRACT,
+        )
+    timing = scope.get("timing") or {}
+    edit_round = str(params.get("edit_round", 1))
+    output_dir = base / "rounds" / edit_round
+
+    args = [
+        "--op",
+        str(params["op"]),
+        "--variant",
+        f"round{edit_round}",
+        "--mode",
+        str(scope.get("mode") or params.get("mode", "event")),
+        "--output",
+        str(output_dir),
+    ]
+    for key, flag in (("warmup", "--warmup"), ("repeat", "--repeat")):
+        if timing.get(key) is not None:
+            args += [flag, str(timing[key])]
+    if scope.get("soc"):
+        args += ["--soc", str(scope["soc"])]
+
+    result = deps.scripts.run(
+        OPS_SKILL,
+        "result_saver.py",
+        args,
+        timeout_sec=params.get("timeout_sec", 1800),
+        log_path=output_dir / "perf.log",
+    )
+    if not result.ok:
+        return failed(
+            f"microbench 结果落盘失败：{result.error_summary()}", ERROR_SCRIPT
+        )
+
+    # 子状态机以 perf.json 存在为"已测量"的判据，故另落一份轻量标记：
+    # result_saver 的文件名带时间戳，拿它做判据要靠 glob，而判据越直接越好
+    marker = {"measured": True, "variant": f"round{edit_round}", "timing": timing}
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "perf.json").write_text(
+        json.dumps(marker, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    rel = (output_dir / "perf.json").relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "op_perf")], metrics={"edit_round": edit_round}
+    )
+
+
+def delta_report(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """生成前后对比报告 ``comparison.md``。
+
+    入：``context.task.params`` 需含 ``op``、``baseline_result``、``after_result``
+    （两份 result JSON 的路径）；支持 ``strict``、``round_no``。
+    出：成功时产物为 ``tuning/<op>/comparison.md``——它是结论门禁（OT-6）的输入。
+    """
+    params: dict[str, Any] = context.task.params
+    base = _tuning_dir(deps, params)
+    if base is None:
+        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+    missing = [k for k in ("baseline_result", "after_result") if not params.get(k)]
+    if missing:
+        return failed(f"缺少必需参数：{'、'.join(missing)}", ERROR_CONTRACT)
+
+    output = base / "comparison.md"
+    args = [
+        "--baseline",
+        str(params["baseline_result"]),
+        "--after",
+        str(params["after_result"]),
+        "--output",
+        str(output),
+    ]
+    if params.get("strict"):
+        args.append("--strict")
+
+    result = deps.scripts.run(
+        OPS_SKILL,
+        "delta_report.py",
+        args,
+        timeout_sec=params.get("timeout_sec", 600),
+        log_path=base / "delta.log",
+    )
+    if not result.ok:
+        return failed(f"对比报告生成失败：{result.error_summary()}", ERROR_SCRIPT)
+    if not (output.is_file() and output.stat().st_size > 0):
+        return failed("对比报告生成返回成功，但产物为空", ERROR_CONTRACT)
+
+    rel = output.relative_to(deps.run_dir).as_posix()
+    return succeeded(artifacts=[artifact(rel, "op_comparison")])
+
+
+def stop_eval(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """判定是否已达停止准则。
+
+    入：``context.task.params`` 需含 ``op`` 与 ``state``（各轮迭代状态，schema 见
+    ``stop_condition_eval.py``）；支持 ``config``、``round_no``。
+    出：成功时产物为 ``tuning/<op>/stop_verdict.json``。
+
+    **停止准则由脚本判，不由提案判。** 它决定"还要不要再试一轮"，而这件事由提议方
+    判定等于让它自己决定何时收手。
+    """
+    params: dict[str, Any] = context.task.params
+    base = _tuning_dir(deps, params)
+    if base is None:
+        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+    state = params.get("state")
+    if not isinstance(state, dict):
+        return failed("缺少迭代状态，无法判定停止准则", ERROR_CONTRACT)
+
+    base.mkdir(parents=True, exist_ok=True)
+    state_path = base / "stop_state.json"
+    state_path.write_text(
+        json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    output = base / "stop_verdict.json"
+    args = ["--state", str(state_path), "--output", str(output)]
+    if params.get("config"):
+        args += ["--config", str(params["config"])]
+
+    result = deps.scripts.run(
+        OPS_SKILL,
+        "stop_condition_eval.py",
+        args,
+        output_path=output,
+        timeout_sec=params.get("timeout_sec", 300),
+        log_path=base / "stop.log",
+    )
+    verdict = result.output
+    if not isinstance(verdict, dict):
+        return failed(f"停止准则未产出结论：{result.error_summary()}", ERROR_SCRIPT)
+
+    rel = output.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "op_stop_verdict")],
+        metrics={"action": verdict.get("action"), "reason": verdict.get("reason")},
+        evidence=[{"path": rel, "fields": ["action", "reason"]}],
+    )
+
+
+def critic(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """同步调用独立审查，落 verdict。
+
+    入：``context.task.params`` 需含 ``op``；支持 ``evidence``（传给审查者的证据
+    路径列表，缺省按约定位置组装）、``timeout_sec``、``round_no``。
+    出：成功时产物为 ``tuning/<op>/critic.json``，含 ``verdict`` 与 ``rationale``。
+
+    **拿不到结论按 reject 落盘，而不是判任务失败。** 没有 verdict 时 OT-8 不放行，
+    若此处判失败，表现会变成"任务失败"而非"审查未通过"——两者的处置完全不同。
+
+    审查者经 ``deps.critic`` 注入；未注入时如实落 ``reject`` 并说明原因——**这不是
+    降级放行，而是降级拦截**：无人审查时默认不合入。
+    """
+    params: dict[str, Any] = context.task.params
+    base = _tuning_dir(deps, params)
+    if base is None:
+        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+
+    evidence = params.get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        evidence = [
+            str(base / name)
+            for name in ("comparison.md", "bound.json")
+            if (base / name).is_file()
+        ]
+
+    reviewer = getattr(deps, "critic", None)
+    if reviewer is None:
+        payload = {
+            "verdict": "reject",
+            "rationale": "未接入独立审查者——无人审查时默认不合入，不是降级放行",
+            "evidence": evidence,
+            "timed_out": False,
+        }
+    else:
+        try:
+            answer = reviewer(
+                evidence, float(params.get("timeout_sec", CRITIC_TIMEOUT_SEC))
+            )
+        except TimeoutError:
+            answer = {
+                "verdict": "reject",
+                "rationale": "审查调用超时，按 reject 处理",
+                "timed_out": True,
+            }
+        except Exception as exc:
+            answer = {
+                "verdict": "reject",
+                "rationale": f"审查调用失败（{type(exc).__name__}: {exc}），按 reject 处理",
+                "timed_out": False,
+            }
+        payload = {
+            "verdict": str((answer or {}).get("verdict") or "reject"),
+            "rationale": (answer or {}).get("rationale") or "",
+            "evidence": evidence,
+            "timed_out": bool((answer or {}).get("timed_out")),
+        }
+    if payload["verdict"] not in CRITIC_VERDICTS:
+        payload["rationale"] = (
+            f"审查返回了词表外的结论 {payload['verdict']!r}，按 reject 处理；"
+            f"原说明：{payload['rationale']}"
+        )
+        payload["verdict"] = "reject"
+
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "critic.json").write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    rel = (base / "critic.json").relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "op_critic")],
+        metrics={"critic_verdict": payload["verdict"]},
+        evidence=[{"path": rel, "fields": ["verdict", "rationale"]}],
+    )
+
+
+# ---------------------------------------------------------------- 内部
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    """入：``path`` 文件路径。出：解析后的对象；不可读时为 None。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def register(registry: Any, deps: ExecutorDeps) -> None:
+    """入：``registry`` 执行器注册表、``deps`` 共用依赖。出：无（登记本模块的动作）。"""
+    registry.register("op.baseline", lambda ctx: baseline(ctx, deps))
+    registry.register("op.bound_analyze", lambda ctx: bound_analyze(ctx, deps))
+    registry.register("op.accuracy", lambda ctx: accuracy(ctx, deps))
+    registry.register("op.perf", lambda ctx: perf(ctx, deps))
+    registry.register("op.delta_report", lambda ctx: delta_report(ctx, deps))
+    registry.register("op.stop_eval", lambda ctx: stop_eval(ctx, deps))
+    registry.register("op.critic", lambda ctx: critic(ctx, deps))

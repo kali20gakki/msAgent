@@ -60,6 +60,11 @@ class ExecutorDeps:
     # 服务可用性探测。度量任务据此区分"产物缺失"与"服务不可连"——两者表现相同
     # 而处置完全不同。可替换以便测试不依赖真实监听端口。
     service_probe: Callable[[int], bool] | None = None
+    # 独立审查者（CRITIC_GATE）。签名为 ``(证据路径列表, 超时秒) -> {verdict,
+    # rationale, timed_out}``。**同步调用而非 intent 通道**：走通道意味着被审查方
+    # 可能伪造提交来自我批准，而同步调用的排他性由构造保证——只有协调器持有它。
+    # 未注入时审查执行器落 reject：无人审查时默认不合入，这是降级拦截而非降级放行。
+    critic: Callable[[list[str], float], dict[str, Any]] | None = None
 
     def __post_init__(self) -> None:
         self.run_dir = Path(self.run_dir)

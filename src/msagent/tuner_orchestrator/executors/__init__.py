@@ -18,6 +18,7 @@ from msagent.tuner_orchestrator.executors import (
     benchmark,
     decide,
     env,
+    operator,
     profiling,
     report,
     rollback,
@@ -29,7 +30,7 @@ from msagent.tuner_orchestrator.executors.script import ScriptRunner
 __all__ = ["ExecutorDeps", "ScriptRunner", "register_all"]
 
 # 登记顺序不影响行为，仅便于核对覆盖范围
-_MODULES = (env, service, benchmark, profiling, decide, rollback, report)
+_MODULES = (env, service, benchmark, profiling, operator, decide, rollback, report)
 
 
 def register_all(registry: Any, deps: ExecutorDeps) -> list[str]:
