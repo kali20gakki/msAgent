@@ -463,8 +463,24 @@ class StateStore:
         ).fetchone()
         return dict(row) if row else None
 
-    # ------------------------------------------------------------ effective state
+    def artifacts_by_round(self, round_no: int) -> list[dict]:
+        """入：``round_no`` 轮号。出：该轮登记的产物，每个路径只取**最近一次**登记。
 
+        只取最近一次：同路径多次登记保留历史（产物被重写是正常的），而校验要比的
+        是当前内容与**最后一次登记**是否一致——拿历史记录比会把正常的重写判成篡改。
+        """
+        rows = self._conn.execute(
+            "SELECT * FROM artifacts WHERE run_id = ? AND round_no = ?"
+            " ORDER BY artifact_id DESC",
+            (self.run_id, round_no),
+        ).fetchall()
+        latest: dict[str, dict] = {}
+        for row in rows:
+            record = dict(row)
+            latest.setdefault(record["path"], record)
+        return list(latest.values())
+
+    # ------------------------------------------------------------ effective state
     def record_effective_state(self, state: dict) -> None:
         """入：``state`` 生效态字典（``EffectiveState.to_dict()`` 的产物，含
         state_id / round_no / action / source / service / binary / measurement /

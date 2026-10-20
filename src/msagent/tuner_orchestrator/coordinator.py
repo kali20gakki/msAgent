@@ -75,6 +75,10 @@ _OP_PLANNER_KEYS: frozenset[str] = frozenset(
 # 故失败计数那条护栏管不住它）。到达上限即退回人工接管。
 MAX_AGENT_INVOCATIONS = 3
 
+# 阶段出口判定时逐个校验产物 hash 的体量上限。决策依据都是 JSON（很小），超限的是
+# 采集件与日志；阶段判定每 tick 跑若干次，重算 GB 级文件的摘要代价不可接受。
+MAX_VERIFY_BYTES = 8 * 1024 * 1024
+
 
 @dataclass
 class TickOutcome:
@@ -493,6 +497,8 @@ class Coordinator:
             channel=channel,
             reader=channel.reader,
             deadline=self.params.get("deadline"),
+            # 调起序号进会话标识：同一位置的第二次调起不恢复第一次的历史
+            attempt=used + 1,
         )
         self.store.append_event(
             "agent_invoked",
@@ -722,12 +728,15 @@ class Coordinator:
         就判了终态阻塞。
         """
         manager = self.deps.service_manager()
+        tampered, unverified = self._verify_round_artifacts(round_no)
         extra: dict[str, Any] = {
             "service_healthy": manager.is_running(),
             "intent_mode": self.params.get("intent_mode", "full_loop"),
             "approval_satisfied": not self.store.pending_approvals(),
             "candidates_remaining": self.params.get("candidates_remaining"),
             "completed_kinds": self._completed_kinds(phase, round_no),
+            "artifact_tamper": tampered,
+            "artifacts_unverified": unverified,
         }
         if phase in handlers.MIXED_PHASES:
             # **只并入规划器要用的那几项，不并子状态机的门禁字段。**
@@ -738,6 +747,39 @@ class Coordinator:
             extra.update({k: facts[k] for k in _OP_PLANNER_KEYS if k in facts})
         extra.update(self.params.get("predicate_overrides") or {})
         return freeze_predicate_inputs(self.run_dir, phase, round_no, extra=extra)
+
+    def _verify_round_artifacts(self, round_no: int) -> tuple[tuple[str, ...], int]:
+        """校验本轮登记产物与登记的 sha256 是否一致（PolicyGate 第三层）。
+
+        入：``round_no`` 轮号。出：``(被改动的路径, 未校验的份数)``。
+
+        **补的是"算了存了但从不比对"**：登记时就算了 sha256，而此前没有任何地方比对
+        它——于是产物的"存在性"受保护、"同一性"不受保护。被改过的基线不会报错，它只会
+        让后面每一轮的收益都算在一个错的基准上。
+
+        **超过 ``MAX_VERIFY_BYTES`` 的产物不校验，但计数并上报。** 阶段出口判定每 tick
+        要跑若干次，重算 GB 级采集件的 sha256 代价不可接受。这个阈值天然把决策依据
+        （JSON 产物，都很小）全覆盖，跳过的是体量大而不被直接读数的采集件。
+        **"没校验"与"校验通过"不是一回事**，故如实计数——否则"查过了"这句话会在
+        最需要它可靠的地方失效。
+        """
+        if self.artifacts is None:
+            return (), 0
+        tampered: list[str] = []
+        unverified = 0
+        for record in self.store.artifacts_by_round(round_no):
+            path = str(record.get("path") or "")
+            if not path or not record.get("sha256"):
+                continue
+            if int(record.get("size_bytes") or 0) > MAX_VERIFY_BYTES:
+                unverified += 1
+                continue
+            ok, note = self.artifacts.verify(path)
+            if not ok and "缺失" not in note:
+                # 缺失由各阶段门禁按自己的语义处置（"尚未产出"与"产出后被删"在不同
+                # 阶段含义不同）；此处只管"在、但不是原来那份"
+                tampered.append(note)
+        return tuple(tampered), unverified
 
     def _op_facts(self, round_no: int) -> dict[str, Any]:
         """入：``round_no`` 轮号。出：算子调优子状态机所需的事实。

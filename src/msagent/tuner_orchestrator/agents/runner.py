@@ -88,7 +88,13 @@ async def run_agent(
         context = _build_context(request, working_dir, catalog)
         payload = {"messages": [{"role": "user", "content": request.prompt}]}
         config = {
-            "configurable": {"thread_id": f"{request.phase}-r{request.round_no}"},
+            # **每次调起一个新会话**：标识带上调起序号。只按 phase/round 取时，同一
+            # 阶段同一轮的三次调起会共用一个 checkpoint 线程，后一次恢复前一次的历史——
+            # 一次失败就永久污染了这个位置，而修好之后在原地复验仍会拿到失败的表象。
+            # 真机就是这么撞上的：第三次读到的是第二次留下的几十条"工具不存在"。
+            "configurable": {
+                "thread_id": f"{request.phase}-r{request.round_no}-a{request.attempt}"
+            },
             # 轮次上限：agent 自己停不下来时由框架截断。它与阶段预算是两层护栏——
             # 这层防单次调起失控，预算那层防整体超支
             "recursion_limit": request.max_turns,

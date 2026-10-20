@@ -2,19 +2,25 @@
 
 每次派发按以下顺序处理：
 
-1. **幂等检查** —— 若已有相同幂等键的成功记录，直接复用其结果，不重复执行。
+1. **任务门禁** —— 派发时重放校验（手里的任务与控制态登记行一致）、声明的输入
+   存在、**参数里出现的已登记产物与登记的 sha256 一致**。不通过即判失败，不执行。
+2. **幂等检查** —— 若已有相同幂等键的成功记录，直接复用其结果，不重复执行。
    中断恢复后重跑未完成任务时，这避免了已完成的工作被重做。
-2. **租约申请** —— 按任务声明的资源申请租约；资源被占用则本 tick 跳过该任务，
+3. **租约申请** —— 按任务声明的资源申请租约；资源被占用则本 tick 跳过该任务，
    下一 tick 重试（不阻塞等待）。
-3. **执行** —— 调用注册表中对应类型的执行器，带超时控制。
-4. **结果提交** —— 校验结果结构、登记产物、更新任务状态、写入事件。
-5. **释放租约** —— 无论成功失败都释放，避免资源泄漏。
+4. **执行** —— 调用注册表中对应类型的执行器，带超时控制。
+5. **结果提交** —— 校验结果结构、登记产物、更新任务状态、写入事件。
+6. **释放租约** —— 无论成功失败都释放，避免资源泄漏。
+
+**门禁在幂等之前**：顺序反了会先复用一个成功记录再去校验输入，而复用路径根本不读
+输入——于是被改过的产物在复用时永远查不出来。
 
 **执行器注册表**（``registry``）把任务类型映射到具体实现。确定性阶段的执行器由
 Coordinator 在启动时注册；合成测试中可注册假执行器，无需真实环境即可验证全流程。
 
 **重试**：仅对基础设施类失败（超时、资源不可用）重试，且有次数上限；业务失败
-（精度不通过、收益未达门槛）不重试——那是需要换方案而非重试的情形。
+（精度不通过、收益未达门槛）不重试——那是需要换方案而非重试的情形。门禁拒绝同样
+不重试：输入被改过，重试一次还是被改过的。
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from msagent.tuner_orchestrator.policy import taskgate
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task, TaskResult
 
 if TYPE_CHECKING:
@@ -118,6 +125,29 @@ class Dispatcher:
         出：:class:`TaskResult`。资源被占用时返回 status 为 ``blocked`` 的结果，
         并把任务 ID 记入 ``deferred``，由 Coordinator 下一 tick 重试。
         """
+        # 0. 任务门禁（PolicyGate 第二层）。在幂等之前：顺序反了会先复用一个成功
+        # 记录再校验输入，而复用路径根本不读输入——被改过的产物就永远查不出来。
+        gate = taskgate.validate_dispatch(
+            task, store=self.store, artifacts=self.artifacts, run_dir=self.run_dir
+        )
+        if not gate.ok:
+            result = TaskResult(
+                status="failed", error=gate.summary(), error_class="gate_denied"
+            )
+            self.store.append_event(
+                "task_gate_denied",
+                {
+                    "task_id": task.task_id,
+                    "kind": task.kind,
+                    "rules": gate.rules,
+                    "violations": gate.violations,
+                },
+                phase=task.phase,
+                round_no=task.round_no,
+            )
+            self._commit(task, result)
+            return result
+
         # 1. 幂等：已有成功记录则复用。
         # **声明了副作用的任务不参与复用**——幂等的前提是"同样的输入必然得到同样的
         # 结果"，这对可重算的纯工作成立（解析配置、归一化结果、聚合），对改变外部

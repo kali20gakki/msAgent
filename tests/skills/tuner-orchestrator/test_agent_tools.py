@@ -582,3 +582,65 @@ async def test_failed_invocation_reports_unknown_turns(run, monkeypatch):
     assert outcome.ok is False
     assert outcome.turns is None, "异常路径上不该报一个测不到的步数"
     assert "Recursion limit" in outcome.error
+
+
+# ------------------------- 会话标识：每次调起都是新会话
+
+
+@pytest.mark.asyncio
+async def test_each_invocation_gets_a_fresh_thread(run, monkeypatch):
+    """同一阶段同一轮的两次调起必须用不同的会话标识。
+
+    真机验出的后果：标识只按 phase/round 取时，三次调起共用一个 checkpoint 线程，
+    第三次恢复的是第二次的历史——而那段历史里全是"工具不存在"的既有事实。于是修好
+    之后在原地复验，拿到的仍是失败的表象，**且看起来像"修了还是不行"**。
+
+    不复用会话也与本设计一致：事实一律从状态投影拉取、被拒原因从事件流拉取，两者都
+    不依赖对话记忆，故跨调起的历史只带来污染与 token 开销。
+    """
+    from msagent.tuner_orchestrator.agents import runner as rn
+
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    seen: list[str] = []
+
+    class _Graph:
+        async def ainvoke(self, payload, config, context=None):
+            seen.append(config["configurable"]["thread_id"])
+            return {"messages": []}
+
+    async def _fake_graph(agent_name, working_dir):
+        async def _cleanup() -> None:
+            return None
+
+        return _Graph(), _cleanup
+
+    monkeypatch.setattr(rn, "_create_graph", _fake_graph)
+    for attempt in (1, 2, 3):
+        await rn.run_agent(
+            reg.AgentRequest(
+                role="analyst",
+                phase=pm.ATTRIBUTION,
+                round_no=1,
+                prompt="x",
+                run_dir=run_dir,
+                channel=channel,
+                reader=channel.reader,
+                attempt=attempt,
+            ),
+            working_dir=run_dir.parent,
+        )
+    assert len(set(seen)) == 3, f"同一位置的三次调起共用了会话：{seen}"
+
+
+def test_coordinator_passes_the_invocation_ordinal():
+    """协调器必须把调起序号传下去——否则上面那条在真实链路上不成立。
+
+    这是"可达性"那类检查：构造正确不等于被正确调用，而两者都错时表现一样。
+    """
+    import inspect
+
+    from msagent.tuner_orchestrator import coordinator as co
+
+    source = inspect.getsource(co.Coordinator._invoke_agent)  # noqa: SLF001
+    assert "attempt=" in source, "协调器没有把调起序号传给 AgentRequest"

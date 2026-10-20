@@ -286,13 +286,20 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     )
     if not ok:
         return succeeded(
+            # 报告被就地更新了，故必须重新声明——产物声明同时也是"当前内容"的登记，
+            # 改了不声明会让登记的摘要停留在上一次，而派发前与阶段出口的 hash 校验
+            # 会把这种陈旧登记报成"产物被改动"（真机之前没有校验，故一直无人察觉）
+            artifacts=[artifact(PREFLIGHT_REPORT_REL_PATH, "preflight_report")],
             metrics={
                 "aisbench_env_ok": False,
                 "aisbench_python": chosen,
                 "detail": result.error_summary(),
-            }
+            },
         )
-    return succeeded(metrics={"aisbench_env_ok": True, "aisbench_python": chosen})
+    return succeeded(
+        artifacts=[artifact(PREFLIGHT_REPORT_REL_PATH, "preflight_report")],
+        metrics={"aisbench_env_ok": True, "aisbench_python": chosen},
+    )
 
 
 def _merge_preflight_report(deps: ExecutorDeps, updates: dict[str, Any]) -> None:

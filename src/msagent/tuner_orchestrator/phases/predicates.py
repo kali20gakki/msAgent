@@ -866,7 +866,21 @@ def decide_next_phase(inputs: dict[str, Any]) -> Decision | None:
     出：:class:`Decision`（目标阶段 + 退出原因 + 门禁结果 + 判定输入）；
     ``None`` 表示本阶段尚未完成，继续当前阶段的任务。
     无 IO、同输入必同输出——这是 ``tuner replay`` 能复算历史判定的前提。
+
+    **产物被改动时一律阻塞，先于任何阶段谓词。** 它与"尚未完成"是两回事：尚未完成
+    要停留等下一 tick，被改动则是**已有的判定依据不可信**，继续往下算只会把错误沉淀
+    成结论。放在各阶段谓词之前，是因为每个阶段都适用，逐个加会漏掉某一个——而漏掉的
+    那个不会报错。
     """
+    tampered = inputs.get("artifact_tamper")
+    if tampered:
+        shown = list(tampered)[:MAX_SHOWN_FIELD_ERRORS]
+        detail = "产物与登记的摘要不符，判定依据不可信：" + "；".join(
+            str(x) for x in shown
+        )
+        if len(tampered) > len(shown):
+            detail += f"（另有 {len(tampered) - len(shown)} 条）"
+        return _blocked("BLOCKED_ROUND_ARTIFACT", inputs, {}, detail)
     phase = inputs.get("phase")
     handler = _HANDLERS.get(str(phase))
     if handler is None:
