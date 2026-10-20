@@ -20,12 +20,15 @@
 
 from __future__ import annotations
 
+import json
 import os
-import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from msagent.tuner_orchestrator.state import health
+from msagent.tuner_orchestrator.state.artifacts import atomic_write_json
 
 if TYPE_CHECKING:
     from msagent.tuner_orchestrator.state.store import StateStore
@@ -34,8 +37,6 @@ __all__ = ["ReconcileReport", "Reconciler"]
 
 # 审批与 review 的超时（秒）——超时按否决处理，避免无限等待
 APPROVAL_TTL_SEC = 1800.0
-# 健康采样阈值〔设，P3 调优〕
-DISK_FREE_MIN_GB = 5.0
 
 # Linux 的 /proc 可用性（主路径判据）——容器与常规发行版均有，
 # Windows / macOS 则没有，退回各自的探测方式
@@ -140,6 +141,10 @@ class ReconcileReport:
     reaped_servers: list[int] = field(default_factory=list)
     reaped_leases: list[str] = field(default_factory=list)
     health_warnings: list[str] = field(default_factory=list)
+    # **没采到的项，与告警分开。** 采样失败静默算作健康，会让它在最该提醒的时候
+    # （环境异常常伴随工具异常）恰好什么都不说。它不是告警，故不计入 ``acted``——
+    # 只要环境没变，每个 tick 都会有同样的"未采到"，计入会让事件流全是噪声。
+    health_unknown: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
 
     @property
@@ -161,6 +166,7 @@ class ReconcileReport:
             "reaped_servers": self.reaped_servers,
             "reaped_leases": self.reaped_leases,
             "health_warnings": self.health_warnings,
+            "health_unknown": self.health_unknown,
             "failures": self.failures,
         }
 
@@ -177,6 +183,10 @@ class ReconcileReport:
             parts.append(f"{len(self.reaped_leases)} 份超时租约回收")
         if self.health_warnings:
             parts.append(f"{len(self.health_warnings)} 条环境告警")
+        if self.health_unknown:
+            # 如实报"没采到"：它不是告警，但读的人需要知道这次的结论建立在多少项
+            # 实际读数之上
+            parts.append(f"{len(self.health_unknown)} 项环境读数未采到")
         if self.failures:
             parts.append(f"{len(self.failures)} 条规则自身失败")
         return "、".join(parts)
@@ -191,18 +201,25 @@ class Reconciler:
         store: StateStore,
         *,
         resources: Any | None = None,
-        enable_health_sampling: bool = False,
+        enable_health_sampling: bool = True,
+        command_runner: Any | None = None,
     ) -> None:
         """入：``run_dir`` run 目录（孤儿服务与健康采样基于它）、``store`` 控制态、
         ``resources`` 资源管理器（给定时回收超时租约；持有者进程异常退出后租约不会
-        自行释放，需在此回收）、``enable_health_sampling`` 是否启用环境采样
-        （P3 内容，默认关）。出：无。
+        自行释放，需在此回收）、``enable_health_sampling`` 是否启用环境采样、
+        ``command_runner`` 只读查询命令的执行回调（单测注入假 ``npu-smi`` 输出）。
+        出：无。
+
+        **采样默认开启。** 它此前默认关闭且协调器从未传过这个开关，故
+        ``_sample_health`` 在生产路径上一次都没跑过——而它要防的"环境变慢被误判为
+        优化无效"恰恰只在生产路径上才会发生。采样全只读、每 tick 一次，代价是一次
+        ``npu-smi info``。
         """
         self.run_dir = Path(run_dir)
         self.store = store
         self.resources = resources
-        # 健康采样属 P3 内容，P1 先留开关（默认关闭）
         self.enable_health_sampling = enable_health_sampling
+        self.command_runner = command_runner
 
     def run(self) -> ReconcileReport:
         """执行全部校准规则。
@@ -301,20 +318,91 @@ class Reconciler:
             report.reaped_servers.append(pid)
 
     def _sample_health(self, report: ReconcileReport) -> None:
-        """环境健康采样（P3 启用）：磁盘水位等。
+        """环境健康采样（只读）：磁盘水位、NPU 温度功率、服务常驻内存。
 
-        目的不是"环境坏了没人管"，而是防**环境变慢被误判为优化无效**——
-        温度降频、磁盘将满都会让复测偏低，若不识别就会判成 stop_no_gain。
+        入：``report`` 本次校准报告。出：无（就地累积告警，并落
+        ``state/health.json``）。
+
+        目的不是"环境坏了没人管"，而是防**环境变慢被误判为优化无效**——温度降频、
+        磁盘将满都会让复测偏低，若不识别就会判成 stop_no_gain，而那与真相正好相反。
+
+        **快照必须落盘，不能只进事件。** 阶段出口判定要读"现在环境能不能出可比的
+        数字"，而判定是纯函数、不做 IO；采样一个 tick 一次、判定一个 tick 若干次，
+        两者只能经产物相接。落盘也让"相对首次的增长"可算——单点读数区分不出
+        "一直这么大"与"涨上来的"。
         """
         if not self.enable_health_sampling:
             return
+        history = self._read_health_history()
+        result = health.sample(
+            self.run_dir,
+            service_pid=self._service_pid(),
+            baseline_rss_mb=self._baseline_rss(history),
+            runner=self.command_runner,
+        )
+        report.health_warnings.extend(result.warnings)
+        report.health_unknown.extend(result.unknown)
+        self._write_health(result, history, report)
+
+    def _service_pid(self) -> int | None:
+        """出：本 run 服务的进程号；无 PID 文件或进程已退出时为 None。
+
+        只读本 run 自己的 PID 文件——禁止按 argv 模式匹配（控制面自身的命令行里就带
+        vllm 字样）。进程已退出时返回 None，由采样侧记成"未采到"而非 0。
+        """
+        pid_file = self.run_dir / "baseline" / "serve.pid"
         try:
-            # shutil.disk_usage 在 Linux 与 Windows 上均可用，优于 os.statvfs
-            usage = shutil.disk_usage(self.run_dir)
-            free_gb = usage.free / (1024**3)
-        except OSError:
-            return  # 路径不可达时跳过采样，不作为故障
-        if free_gb < DISK_FREE_MIN_GB:
-            report.health_warnings.append(
-                f"磁盘可用空间 {free_gb:.1f}GB < {DISK_FREE_MIN_GB}GB"
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return None
+        return pid if pid > 0 and _pid_alive(pid) else None
+
+    def _read_health_history(self) -> list[dict[str, Any]]:
+        """出：已落盘的采样历史（最早在前）；无文件或不可解析时为空列表。"""
+        path = self.run_dir / health.HEALTH_REL_PATH
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        samples = data.get("samples") if isinstance(data, dict) else None
+        return [s for s in samples or [] if isinstance(s, dict)]
+
+    @staticmethod
+    def _baseline_rss(history: list[dict[str, Any]]) -> float | None:
+        """入：``history`` 采样历史。出：最早一次采到的服务 RSS；没有则 None。
+
+        取**最早**一次而非上一次：相邻两次的差被噪声淹没，而"相对起点涨了多少"才是
+        内存膨胀的信号。
+        """
+        for item in history:
+            value = (item.get("values") or {}).get("service_rss_mb")
+            if isinstance(value, (int, float)) and value > 0:
+                return float(value)
+        return None
+
+    def _write_health(
+        self,
+        result: health.HealthSample,
+        history: list[dict[str, Any]],
+        report: ReconcileReport,
+    ) -> None:
+        """落盘最新采样与历史。
+
+        入：``result`` 本次采样、``history`` 已有历史、``report`` 本次校准报告。出：无。
+
+        落盘失败只记进 ``failures``：采样是诊断，它写不下去不该中断 tick——而且写不
+        下去本身往往正是磁盘告警要说的那件事。
+        """
+        payload = {
+            "latest": result.to_dict(),
+            "samples": [*history, result.to_dict()][-health.HEALTH_HISTORY_MAX :],
+        }
+        path = self.run_dir / health.HEALTH_REL_PATH
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(path, payload)
+        except OSError as exc:
+            report.failures.append(
+                f"健康快照落盘失败（{type(exc).__name__}: {exc}）——"
+                "阶段判定将读不到本次采样"
             )

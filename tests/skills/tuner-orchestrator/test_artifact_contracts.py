@@ -68,6 +68,9 @@ COORDINATOR_INJECTED = {
     # 本轮登记产物里内容与登记摘要不符的那些，由 Coordinator._verify_round_artifacts
     # 注入（PolicyGate 第三层）。它只能在协调器算：谓词是纯函数，而比对要读磁盘。
     "artifact_tamper",
+    # 环境硬阻塞条件，由 Coordinator._env_blocking 从 state/health.json 读出注入。
+    # 采样本身在 Reconciler 里一个 tick 一次（要起 npu-smi 子进程），冻结只读快照。
+    "env_blocking",
 }
 
 

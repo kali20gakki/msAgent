@@ -35,6 +35,7 @@ from msagent.tuner_orchestrator.phases.predicates import (
     freeze_predicate_inputs,
 )
 from msagent.tuner_orchestrator.resources.leases import ResourceManager
+from msagent.tuner_orchestrator.state import health
 from msagent.tuner_orchestrator.state.artifacts import ArtifactStore
 from msagent.tuner_orchestrator.state.reconcile import Reconciler
 from msagent.tuner_orchestrator.state.store import StateStore
@@ -737,6 +738,7 @@ class Coordinator:
             "completed_kinds": self._completed_kinds(phase, round_no),
             "artifact_tamper": tampered,
             "artifacts_unverified": unverified,
+            "env_blocking": self._env_blocking(),
         }
         if phase in handlers.MIXED_PHASES:
             # **只并入规划器要用的那几项，不并子状态机的门禁字段。**
@@ -747,6 +749,24 @@ class Coordinator:
             extra.update({k: facts[k] for k in _OP_PLANNER_KEYS if k in facts})
         extra.update(self.params.get("predicate_overrides") or {})
         return freeze_predicate_inputs(self.run_dir, phase, round_no, extra=extra)
+
+    def _env_blocking(self) -> tuple[str, ...]:
+        """出：本次采样判定为硬阻塞的环境条件（无则空元组）。
+
+        **读 Reconciler 落下的快照，不在此处采样。** 采样要起子进程（``npu-smi``），
+        而冻结在一个 tick 里会被调用若干次；采样一个 tick 一次、判定按需读快照，两者
+        经 ``state/health.json`` 相接。落盘也让这条判定可离线复算——冻结输入里的值
+        随判定一起存档，而它的来源是一份同样留在 run 目录里的产物。
+
+        只取硬档。软档（温度进降频区、服务内存增长）是批次 2 的输入，**此处不消费
+        是声明过的**：那条路要先有环境快照可比，才能说"这次不可比"。
+        """
+        data = self._json_or_none(self.run_dir / health.HEALTH_REL_PATH)
+        latest = (data or {}).get("latest") if isinstance(data, dict) else None
+        if not isinstance(latest, dict):
+            return ()
+        hard = latest.get("hard")
+        return tuple(str(item) for item in hard or [])
 
     def _verify_round_artifacts(self, round_no: int) -> tuple[tuple[str, ...], int]:
         """校验本轮登记产物与登记的 sha256 是否一致（PolicyGate 第三层）。

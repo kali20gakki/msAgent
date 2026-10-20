@@ -871,6 +871,10 @@ def decide_next_phase(inputs: dict[str, Any]) -> Decision | None:
     要停留等下一 tick，被改动则是**已有的判定依据不可信**，继续往下算只会把错误沉淀
     成结论。放在各阶段谓词之前，是因为每个阶段都适用，逐个加会漏掉某一个——而漏掉的
     那个不会报错。
+
+    **环境硬阻塞同理，紧随其后。** 磁盘写不下去、器件自报不健康、温度超硬上限这三类
+    之下，再测也测不出可用的数字。它与软档（温度进降频区等）分开：软档说的是"这次
+    数字不该用来下结论"，归批次 2 的可比性判定，不在此处拦。
     """
     tampered = inputs.get("artifact_tamper")
     if tampered:
@@ -881,6 +885,13 @@ def decide_next_phase(inputs: dict[str, Any]) -> Decision | None:
         if len(tampered) > len(shown):
             detail += f"（另有 {len(tampered) - len(shown)} 条）"
         return _blocked("BLOCKED_ROUND_ARTIFACT", inputs, {}, detail)
+    blocking = inputs.get("env_blocking")
+    if blocking:
+        shown = list(blocking)[:MAX_SHOWN_FIELD_ERRORS]
+        detail = "环境已不足以继续：" + "；".join(str(x) for x in shown)
+        if len(blocking) > len(shown):
+            detail += f"（另有 {len(blocking) - len(shown)} 条）"
+        return _blocked("BLOCKED_ENV", inputs, {}, detail)
     phase = inputs.get("phase")
     handler = _HANDLERS.get(str(phase))
     if handler is None:
