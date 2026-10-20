@@ -1,0 +1,276 @@
+"""Intent 路由：把校验通过的提交转成任务，或答复只读请求。
+
+**路由不执行。** 它只产出"该派什么任务"或"要读的那份数据"，派发仍由派发层做——
+这样"AI 想做什么"与"系统实际做了什么"始终是两条可分别审计的记录，而不是一条。
+
+四种去向：
+
+===================  ==========================================================
+``PROPOSE_ACTION``   转成一个 ``Task``，资源与副作用**取自动作目录**而非提案内容
+``SUBMIT_RESULT``    登记产物（校验由阶段谓词做，此处只登记"它声称交了什么"）
+``REQUEST``          就地答复只读数据，**不产生任务**
+其余                 只记事件（ESCALATE / UPDATE_NOTE / ABORT）
+===================  ==========================================================
+
+**资源与副作用一律查目录，不信提案。** 提案里若能自带 ``requires_resources``，
+AI 就能声明"我不需要卡"从而绕开租约互斥——那会让两个占卡任务同时跑。目录是单一
+事实源，这是它存在的理由之一。
+
+**被拒不是异常。** 软拒绝写 ``policy_denial`` 事件并返回理由，不抛、不进 BLOCKED、
+不计入失败。事件被状态投影读走，下一轮装配进提示词——这条回路闭合了，AI 才能自纠。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from msagent.tuner_orchestrator.intents import model as im
+from msagent.tuner_orchestrator.policy import actions as ac
+from msagent.tuner_orchestrator.policy import gate as pg
+from msagent.tuner_orchestrator.tasks.model import Task, make_task_id
+
+if TYPE_CHECKING:
+    from msagent.tuner_orchestrator.state.store import StateStore
+
+__all__ = ["RouteResult", "route"]
+
+# 由 intent 产出的任务的来源标记。派发层与审计据它区分"协调器直派"与"AI 提案"，
+# 而契约测试据它核对"intent 是 AI 唯一的写路径"。
+AGENT_ORIGIN = "agent"
+
+
+@dataclass
+class RouteResult:
+    """一次路由的结果。
+
+    四者互斥：``denial`` 非空表示被软拒绝；否则 ``task`` / ``payload`` /
+    ``recorded`` 三者之一有值。
+    """
+
+    intent_id: str
+    accepted: bool
+    task: Task | None = None
+    payload: dict[str, Any] | None = None
+    recorded: bool = False
+    denial: pg.PolicyDecision | None = None
+    detail: str = ""
+
+    @property
+    def observation(self) -> str:
+        """出：回灌给 AI 的文本；通过时为空串。"""
+        return self.denial.observation() if self.denial is not None else ""
+
+
+def route(
+    intent: im.Intent,
+    *,
+    store: StateStore,
+    round_no: int | None = None,
+    available_evidence: set[str] | None = None,
+    reader: Any = None,
+) -> RouteResult:
+    """校验并路由一条 intent。
+
+    入：``intent`` 提交内容、``store`` 控制态（记事件与登记产物）、``round_no``
+    当前轮号（缺省取 intent 自带）、``available_evidence`` 当前可引用的证据字段集合、
+    ``reader`` 只读数据提供者（答复 ``REQUEST``，见
+    :mod:`~msagent.tuner_orchestrator.agents.context_tools`）。
+    出：:class:`RouteResult`。
+
+    **不抛异常。** 非法提交是常态输入，必须能被记录——"提了什么、为什么被拒"正是
+    要留痕的东西。
+    """
+    decision = pg.validate_intent(intent, available_evidence=available_evidence)
+    round_no = round_no if round_no is not None else intent.round_no
+
+    store.append_event(
+        "intent_submitted",
+        {
+            "intent_id": intent.intent_id,
+            "intent_type": intent.intent_type,
+            "action_name": intent.action_name or None,
+            "fingerprint": intent.fingerprint(),
+        },
+        phase=intent.phase,
+        round_no=round_no,
+    )
+
+    if not decision.allowed:
+        _record_denials(intent, decision, store, round_no)
+        return RouteResult(
+            intent.intent_id,
+            accepted=False,
+            denial=decision,
+            detail=decision.observation(),
+        )
+
+    if intent.intent_type == im.PROPOSE_ACTION:
+        return _to_task(intent, store, round_no)
+    if intent.intent_type == im.SUBMIT_RESULT:
+        return _register_product(intent, store, round_no)
+    if intent.intent_type == im.REQUEST:
+        return _answer_request(intent, store, round_no, reader)
+    return _record_only(intent, store, round_no)
+
+
+# ---------------------------------------------------------------- 分支
+
+
+def _to_task(intent: im.Intent, store: StateStore, round_no: int) -> RouteResult:
+    """入：``intent`` 已通过校验的提案。出：带任务的路由结果。
+
+    资源、副作用与超时**全部取自动作目录**：提案只能决定"做什么"与"用什么参数"，
+    不能决定"占什么资源"。否则 AI 声明一句"我不需要卡"就绕开了租约互斥。
+    """
+    meta = ac.action(intent.action_name)
+    assert meta is not None  # 准入层已验过存在性
+    args = intent.payload.get("args")
+    params = dict(args) if isinstance(args, dict) else {}
+
+    task = Task(
+        task_id=make_task_id(round_no, meta.name, _next_seq(store, round_no)),
+        kind=meta.name,
+        phase=intent.phase,
+        round_no=round_no,
+        params=params,
+        requires_resources=list(meta.requires_resources),
+        side_effects=list(meta.side_effects),
+        # 时间定价来自目录，用于阶段预算核算；0 表示不另设超时，由派发层默认值兜
+        timeout_sec=int(meta.typical_runtime_min * 60)
+        if meta.typical_runtime_min
+        else 0,
+        origin=AGENT_ORIGIN,
+        origin_intent_id=intent.intent_id,
+    )
+    store.append_event(
+        "intent_accepted",
+        {
+            "intent_id": intent.intent_id,
+            "task_id": task.task_id,
+            "kind": meta.name,
+            "evidence": list(intent.evidence),
+        },
+        phase=intent.phase,
+        round_no=round_no,
+    )
+    return RouteResult(intent.intent_id, accepted=True, task=task)
+
+
+def _register_product(
+    intent: im.Intent, store: StateStore, round_no: int
+) -> RouteResult:
+    """入：``intent`` 产物提交。出：路由结果。
+
+    **只登记"它声称交了什么"，不在此判合规。** 产物是否合格由阶段谓词在冻结输入时
+    校验——两处都判会让"谁说了算"变得不明确，而阶段谓词才是放行方。
+    """
+    payload = {
+        "intent_id": intent.intent_id,
+        "artifact_type": intent.payload.get("artifact_type"),
+        "path": intent.payload.get("path"),
+        "summary": intent.payload.get("summary"),
+    }
+    store.append_event(
+        "intent_product_submitted", payload, phase=intent.phase, round_no=round_no
+    )
+    return RouteResult(
+        intent.intent_id,
+        accepted=True,
+        recorded=True,
+        payload=payload,
+        detail=(
+            f"已登记 {payload['artifact_type']} → {payload['path']}；"
+            "合规性由阶段门禁在下一次判定时校验"
+        ),
+    )
+
+
+def _answer_request(
+    intent: im.Intent, store: StateStore, round_no: int, reader: Any
+) -> RouteResult:
+    """入：``intent`` 只读请求、``reader`` 数据提供者。出：带数据的路由结果。
+
+    **只读通道不产生任务。** 它存在的理由是：度量类动作不可提案，但 AI 需要它们的
+    结果；没有这条通道，AI 要么反复提案被拒，要么自己跑一遍度量——后者直接破坏
+    度量主权。
+    """
+    kind = str(intent.payload.get("kind") or "")
+    if reader is None:
+        return RouteResult(
+            intent.intent_id,
+            accepted=True,
+            recorded=True,
+            detail=f"本次调用未接入只读数据源，无法答复 {kind}",
+        )
+    try:
+        data = reader(kind, intent.payload)
+    except Exception as exc:  # 读失败不该让提案通道崩掉
+        return RouteResult(
+            intent.intent_id,
+            accepted=True,
+            recorded=True,
+            detail=f"读取 {kind} 失败：{type(exc).__name__}: {exc}",
+        )
+    store.append_event(
+        "intent_request_served",
+        {"intent_id": intent.intent_id, "kind": kind},
+        phase=intent.phase,
+        round_no=round_no,
+    )
+    return RouteResult(intent.intent_id, accepted=True, payload=data)
+
+
+def _record_only(intent: im.Intent, store: StateStore, round_no: int) -> RouteResult:
+    """入：``intent`` ESCALATE / UPDATE_NOTE / ABORT。出：路由结果。
+
+    这三种只影响后续判断，不直接驱动动作：升级建议进事件流供阶段预算与人工复盘，
+    交接摘要供下一轮装配，放弃声明供阶段谓词参考。**它们不改变阶段**——改阶段是
+    迁移的事，而迁移只有 ``advance`` 一个写者。
+    """
+    store.append_event(
+        f"intent_{intent.intent_type.lower()}",
+        {"intent_id": intent.intent_id, **intent.payload},
+        phase=intent.phase,
+        round_no=round_no,
+    )
+    detail = {
+        im.ESCALATE: "升级建议已记录；是否调整由阶段预算与人工复盘决定，不自动改阶段",
+        im.UPDATE_NOTE: "交接摘要已记录，下一轮装配时带上",
+        im.ABORT: "放弃声明已记录；阶段去留由出口谓词判定",
+    }.get(intent.intent_type, "已记录")
+    return RouteResult(intent.intent_id, accepted=True, recorded=True, detail=detail)
+
+
+# ---------------------------------------------------------------- 内部
+
+
+def _record_denials(
+    intent: im.Intent,
+    decision: pg.PolicyDecision,
+    store: StateStore,
+    round_no: int,
+) -> None:
+    """入：``intent``、``decision`` 校验结论、``store``、``round_no``。出：无。
+
+    **逐条写事件而非合并成一条**：规则名是事后审计"AI 常撞哪道门"的分组键，合并
+    会使分组失真。事件同时被状态投影读走装进下一轮提示词——这条回路闭合了，AI 才
+    能自纠；此前交接边界丢弃 27 条校验错误，正是回路断在这里。
+    """
+    for item in decision.denials:
+        store.append_event(
+            "policy_denial",
+            {
+                "intent_id": intent.intent_id,
+                "intent_type": intent.intent_type,
+                "action_name": intent.action_name or None,
+                **item.to_dict(),
+            },
+            phase=intent.phase,
+            round_no=round_no,
+        )
+
+
+def _next_seq(store: StateStore, round_no: int) -> int:
+    """入：``store`` 控制态、``round_no`` 轮号。出：本轮内下一个任务序号。"""
+    return len(store.tasks_by_round(round_no)) + 1

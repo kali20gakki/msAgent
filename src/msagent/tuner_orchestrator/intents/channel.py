@@ -1,0 +1,191 @@
+"""``emit_intent``：AI 会话向控制面写入的唯一入口。
+
+把门禁、路由、事件记录串成一个调用。**唯一性是这个模块存在的理由**：若 AI 还能从
+别处创建任务或登记产物，那么"每一次写入都经过校验且留痕"这个性质就不成立，而它
+正是分层控制的根基。
+
+本模块是框架无关的：它接受一个 ``dict``（提交内容）、返回一个 ``dict``（结果），
+不依赖任何 agent 框架。把它包成 MCP 工具暴露给会话是后续批次的事——那层只负责
+参数转换与错误呈现，不该含任何判断。
+
+**失败也返回结果，不抛异常。** AI 收到的永远是一个可读的答复：通过则告诉它派了
+什么任务，被拒则给出 ``rule`` 与可操作的 ``hint``。抛异常会让它只看到一个栈，而
+栈里没有"下一步该怎么做"。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from msagent.tuner_orchestrator.agents.context_tools import ContextReader
+from msagent.tuner_orchestrator.intents import model as im
+from msagent.tuner_orchestrator.intents import router as ir
+
+if TYPE_CHECKING:
+    from msagent.tuner_orchestrator.state.store import StateStore
+    from msagent.tuner_orchestrator.tasks.model import Task
+
+__all__ = ["EMIT_INTENT_SCHEMA", "IntentChannel", "emit_intent"]
+
+# 暴露给 AI 会话的工具参数说明。词表就地展开，使 AI 不必去别处查——契约放在真正
+# 需要它的位置，这是真机 27 条字段名错误换来的教训。
+EMIT_INTENT_SCHEMA: dict[str, Any] = {
+    "name": "emit_intent",
+    "description": (
+        "向控制面提交一条 intent。这是你唯一的写入路径：任何动作提案、产物提交、"
+        "数据索取都经它。提交会先过门禁，不合规时返回 rule 与 hint，不会执行。"
+    ),
+    "parameters": {
+        "intent_type": {
+            "type": "string",
+            "enum": list(im.INTENT_TYPES),
+            "description": (
+                "PROPOSE_ACTION 提案执行本阶段可提案动作；"
+                "SUBMIT_RESULT 提交阶段产物；"
+                "REQUEST 索取只读数据（度量类动作不可提案，但可用它取结果）；"
+                "ESCALATE 建议跳阶段或加预算；"
+                "UPDATE_NOTE 交接摘要；ABORT 放弃本阶段"
+            ),
+        },
+        "payload": {
+            "type": "object",
+            "description": "按 intent_type 填必填字段："
+            + "；".join(
+                f"{name} 需 {'、'.join(fields)}"
+                for name, fields in im.PAYLOAD_REQUIRED.items()
+            ),
+        },
+        "evidence": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "引用的产物字段名。提案动作声明了 evidence_required 时必须齐备，"
+                "否则判证据不齐（形式校验：查引没引，不查引得对不对）"
+            ),
+        },
+    },
+}
+
+
+class IntentChannel:
+    """一条绑定到某个 run 与某个流程位置的写入通道。
+
+    入参 ``run_dir`` run 目录、``store`` 控制态、``phase`` / ``round_no`` 当前位置。
+
+    **位置由控制面给定，不由提交内容给定。** 若 AI 能在 payload 里自报阶段，它就能
+    声明"我在 OPERATOR_TUNING"从而绕过阶段 scope 检查——那道检查也就形同虚设。
+    """
+
+    def __init__(
+        self,
+        run_dir: Path,
+        store: StateStore,
+        *,
+        phase: str,
+        round_no: int,
+        available_evidence: set[str] | None = None,
+    ) -> None:
+        self.run_dir = Path(run_dir)
+        self.store = store
+        self.phase = phase
+        self.round_no = round_no
+        self.available_evidence = available_evidence
+        self.reader = ContextReader(self.run_dir, store, phase=phase, round_no=round_no)
+        # 本通道已接纳、尚未派发的任务。协调器取走它们交派发层——**通道自己不派发**，
+        # 否则"AI 想做什么"与"系统实际做了什么"会糊成一条记录
+        self.pending: list[Task] = []
+        self._seq = 0
+
+    def emit(
+        self,
+        intent_type: str,
+        payload: dict[str, Any] | None = None,
+        evidence: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """提交一条 intent。
+
+        入：``intent_type`` 类型、``payload`` 内容、``evidence`` 引用的产物字段。
+        出：结果字典，含 ``accepted``；被拒时含 ``rule`` 列表与 ``observation``，
+        通过时按去向含 ``task_id`` / ``data`` / ``detail``。
+        """
+        self._seq += 1
+        intent = im.Intent(
+            intent_id=f"i-r{self.round_no:03d}-{self._seq:04d}",
+            intent_type=str(intent_type),
+            phase=self.phase,
+            round_no=self.round_no,
+            payload=dict(payload or {}),
+            evidence=[str(item) for item in (evidence or [])],
+        )
+        result = ir.route(
+            intent,
+            store=self.store,
+            round_no=self.round_no,
+            available_evidence=self.available_evidence,
+            reader=self.reader,
+        )
+        if result.task is not None:
+            self.pending.append(result.task)
+        return _as_dict(result)
+
+    def take_pending(self) -> list[Task]:
+        """出：取走并清空待派发任务列表（协调器调用）。"""
+        tasks, self.pending = self.pending, []
+        return tasks
+
+
+def emit_intent(
+    run_dir: Path,
+    store: StateStore,
+    *,
+    phase: str,
+    round_no: int,
+    intent_type: str,
+    payload: dict[str, Any] | None = None,
+    evidence: list[str] | None = None,
+) -> dict[str, Any]:
+    """一次性提交（不复用通道时的便捷入口）。
+
+    入：见 :class:`IntentChannel`。出：同 :meth:`IntentChannel.emit`。
+
+    注意它每次新建通道，故 ``intent_id`` 的序号不跨调用递增、待派发任务也不会被
+    累积——需要累积的调用方应直接持有 :class:`IntentChannel`。
+    """
+    channel = IntentChannel(run_dir, store, phase=phase, round_no=round_no)
+    result = channel.emit(intent_type, payload, evidence)
+    if channel.pending:
+        result["task"] = channel.pending[0]
+    return result
+
+
+# ---------------------------------------------------------------- 内部
+
+
+def _as_dict(result: ir.RouteResult) -> dict[str, Any]:
+    """入：``result`` 路由结果。出：给 AI 的答复字典。
+
+    被拒时把 ``rule`` 单列一份：AI 按 ``hint`` 自纠，而 ``rule`` 让它能识别"又撞了
+    同一条"——连续撞同一条说明它没在读 hint，那是提示词的问题而非它的。
+    """
+    answer: dict[str, Any] = {
+        "intent_id": result.intent_id,
+        "accepted": result.accepted,
+    }
+    if result.denial is not None:
+        answer["rules"] = list(result.denial.rules)
+        answer["denials"] = [item.to_dict() for item in result.denial.denials]
+        answer["observation"] = result.observation
+        return answer
+    if result.task is not None:
+        answer["task_id"] = result.task.task_id
+        answer["kind"] = result.task.kind
+        answer["detail"] = (
+            f"已接纳，排入 {result.task.kind}；执行与结果由控制面负责，不要自己跑一遍"
+        )
+        return answer
+    if result.payload is not None:
+        answer["data"] = result.payload
+    if result.detail:
+        answer["detail"] = result.detail
+    return answer

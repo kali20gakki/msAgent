@@ -1,0 +1,403 @@
+"""Intent 路由、写入通道与只读上下文工具测试。
+
+覆盖 `intents/router.py`（提交 → 任务 / 只读答复 / 记录）、`intents/channel.py`
+（``emit_intent``，AI 的唯一写路径）与 `agents/context_tools.py`（三条只读路径）。
+
+三类用例：
+
+* **去向正确**——提案转任务、产物只登记、只读请求不产生任务、其余只记事件。
+* **提案不能自定资源**——资源与副作用一律取自动作目录，否则 AI 声明"我不需要卡"
+  就绕开了租约互斥。
+* **回路闭合**——被拒 → 写 `policy_denial` 事件 → 状态投影读走 → 装进下一轮提示词。
+  这条回路断在任何一环，AI 都无从自纠；真机丢弃 27 条校验错误就是断在第一环。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from msagent.tuner_orchestrator.agents import context_tools as ct
+from msagent.tuner_orchestrator.agents.projection import project
+from msagent.tuner_orchestrator.agents.prompts import render_role
+from msagent.tuner_orchestrator.intents import channel as ich
+from msagent.tuner_orchestrator.intents import model as im
+from msagent.tuner_orchestrator.intents import router as ir
+from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.policy import actions as ac
+from msagent.tuner_orchestrator.state.store import StateStore
+
+
+@pytest.fixture
+def run(tmp_path: Path):
+    """出：``(run_dir, store)``，store 在用例结束时关闭。"""
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "round-1").mkdir(parents=True)
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+    try:
+        yield run_dir, store
+    finally:
+        store.close()
+
+
+def make_intent(intent_type: str, phase: str = pm.ATTRIBUTION, **payload):
+    """出：一条 intent；提案类自动按动作声明补齐 evidence。"""
+    evidence: list[str] = []
+    if intent_type == im.PROPOSE_ACTION:
+        meta = ac.action(str(payload.get("action_name") or ""))
+        if meta:
+            evidence = list(meta.evidence_required)
+    return im.Intent(
+        intent_id="i-1",
+        intent_type=intent_type,
+        phase=phase,
+        round_no=1,
+        payload=dict(payload),
+        evidence=evidence,
+    )
+
+
+# ------------------------------------------------------------- 去向正确
+
+
+def test_proposal_becomes_a_task_with_agent_origin(run):
+    """提案转成任务，来源标记为 agent——审计据它区分协调器直派与 AI 提案。"""
+    run_dir, store = run
+    result = ir.route(
+        make_intent(im.PROPOSE_ACTION, action_name="attribution.select"), store=store
+    )
+    assert result.accepted and result.task is not None
+    assert result.task.kind == "attribution.select"
+    assert result.task.origin == ir.AGENT_ORIGIN
+    assert result.task.origin_intent_id == "i-1"
+
+
+def test_task_resources_come_from_the_catalogue_not_the_proposal(run):
+    """资源与副作用取自动作目录，提案里写什么都不作数。
+
+    否则 AI 声明一句"我不需要卡"就绕开了租约互斥，两个占卡任务会同时跑。
+    """
+    run_dir, store = run
+    result = ir.route(
+        make_intent(
+            im.PROPOSE_ACTION,
+            phase=pm.OPERATOR_TUNING,
+            action_name="op.edit",
+            args={"requires_resources": [], "side_effects": []},
+        ),
+        store=store,
+    )
+    meta = ac.action("op.edit")
+    assert result.task is not None and meta is not None
+    assert result.task.requires_resources == list(meta.requires_resources)
+    assert result.task.side_effects == list(meta.side_effects)
+    assert "worktree" in result.task.requires_resources
+
+
+def test_proposal_args_become_task_params(run):
+    """提案能决定参数——它决定不了的只是资源与副作用。"""
+    run_dir, store = run
+    result = ir.route(
+        make_intent(
+            im.PROPOSE_ACTION,
+            phase=pm.OPERATOR_TUNING,
+            action_name="op.plan",
+            args={"shape": "8,157"},
+        ),
+        store=store,
+    )
+    assert result.task is not None and result.task.params == {"shape": "8,157"}
+
+
+def test_submit_result_is_recorded_not_validated(run):
+    """产物提交只登记"声称交了什么"，合规由阶段门禁判。
+
+    两处都判会让"谁说了算"不明确，而阶段谓词才是放行方。
+    """
+    run_dir, store = run
+    result = ir.route(
+        make_intent(
+            im.SUBMIT_RESULT,
+            artifact_type="hotspots",
+            path="round-1/hotspots.json",
+        ),
+        store=store,
+    )
+    assert result.accepted and result.task is None and result.recorded
+    assert "门禁" in result.detail
+
+
+def test_request_never_creates_a_task(run):
+    """只读请求不产生任务——它是读通道，不该成为换名发起执行的旁路。"""
+    run_dir, store = run
+    reader = ct.ContextReader(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    result = ir.route(make_intent(im.REQUEST, kind="state"), store=store, reader=reader)
+    assert result.accepted and result.task is None
+    assert result.payload is not None and result.payload["phase"] == pm.ATTRIBUTION
+
+
+def test_escalate_does_not_change_phase(run):
+    """升级建议只记事件，不改阶段——改阶段只有 advance 一个写者。"""
+    run_dir, store = run
+    result = ir.route(
+        make_intent(im.ESCALATE, hint="skip_to_close", reason="瓶颈非算子类"),
+        store=store,
+    )
+    assert result.accepted and result.task is None
+    assert "不自动改阶段" in result.detail
+    assert store.get_run()["current_phase"] in (None, "", pm.INIT)
+
+
+def test_request_without_reader_says_so(run):
+    """没接入只读数据源时如实说明，不静默返回空。
+
+    静默给空会让 AI 以为那份数据真的是空的。
+    """
+    run_dir, store = run
+    result = ir.route(make_intent(im.REQUEST, kind="state"), store=store)
+    assert result.accepted and "未接入" in result.detail
+
+
+def test_reader_failure_does_not_break_the_channel(run):
+    """只读数据源抛异常时通道不崩，返回可读的失败说明。"""
+    run_dir, store = run
+
+    def boom(kind, payload):
+        raise RuntimeError("读炸了")
+
+    result = ir.route(make_intent(im.REQUEST, kind="state"), store=store, reader=boom)
+    assert result.accepted and "读取 state 失败" in result.detail
+
+
+# ------------------------------------------------------------- 回路闭合
+
+
+def test_denial_writes_one_event_per_rule(run):
+    """每条规则各写一个事件，不合并——规则名是审计分组键，合并会使分组失真。"""
+    run_dir, store = run
+    result = ir.route(
+        make_intent(im.SUBMIT_RESULT, artifact_type="hotspots", path="/abs/../x.json"),
+        store=store,
+    )
+    assert not result.accepted
+    events = store.events(event_type="policy_denial")
+    assert len(events) == len(result.denial.denials)
+    assert all(e["payload"].get("rule") for e in events)
+
+
+def test_denial_feeds_back_into_the_next_prompt(run):
+    """被拒 → 事件 → 投影 → 下一轮提示词，这条回路要闭合。
+
+    断在任何一环 AI 都无从自纠；真机丢弃 27 条校验错误就是断在第一环。
+    """
+    run_dir, store = run
+    ir.route(make_intent(im.PROPOSE_ACTION, action_name="bench.perf"), store=store)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1, store=store)
+    assert proj.denials
+    text = render_role(proj, "analyst")
+    assert "coordinator_managed_action" in text
+    assert "REQUEST" in text  # hint 指路，而非只说此路不通
+
+
+def test_every_submission_is_recorded_even_when_denied(run):
+    """提交一律留痕，包括被拒的——"提了什么"本身是要审计的事实。"""
+    run_dir, store = run
+    ir.route(make_intent(im.PROPOSE_ACTION, action_name="bench.perf"), store=store)
+    submitted = store.events(event_type="intent_submitted")
+    assert len(submitted) == 1
+    assert submitted[0]["payload"]["action_name"] == "bench.perf"
+
+
+def test_accepted_proposal_records_evidence(run):
+    """接纳的提案把引用的证据记进事件，供事后核对结论是否基于它们。"""
+    run_dir, store = run
+    ir.route(
+        make_intent(im.PROPOSE_ACTION, action_name="attribution.select"), store=store
+    )
+    accepted = store.events(event_type="intent_accepted")
+    assert accepted and accepted[0]["payload"]["evidence"]
+
+
+# ------------------------------------------------------------- 写入通道
+
+
+def test_channel_binds_phase_from_control_plane_not_payload(run):
+    """阶段由控制面给定，不由提交内容给定。
+
+    若 AI 能在 payload 里自报阶段，它就能声明"我在 OPERATOR_TUNING"从而绕过阶段
+    scope 检查——那道检查也就形同虚设。
+    """
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    answer = channel.emit(
+        im.PROPOSE_ACTION,
+        {"action_name": "op.edit", "phase": pm.OPERATOR_TUNING},
+        ["bound_verdict"],
+    )
+    assert answer["accepted"] is False
+    assert "action_not_in_phase" in answer["rules"]
+
+
+def test_channel_holds_tasks_until_taken(run):
+    """通道接纳任务但不派发——派发是派发层的事。
+
+    通道自己派发会把"AI 想做什么"与"系统实际做了什么"糊成一条记录。
+    """
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    channel.emit(
+        im.PROPOSE_ACTION,
+        {"action_name": "attribution.analyze"},
+        ["profile_manifest"],
+    )
+    assert len(channel.pending) == 1
+    assert store.tasks_by_round(1) == []  # 尚未入库
+    taken = channel.take_pending()
+    assert len(taken) == 1 and channel.pending == []
+
+
+def test_channel_answer_carries_rule_and_observation_when_denied(run):
+    """被拒答复同时给 rules 与 observation——前者供识别重复撞门，后者供自纠。"""
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    answer = channel.emit(im.PROPOSE_ACTION, {"action_name": "decide.evaluate"})
+    assert answer["accepted"] is False
+    assert answer["rules"] and "hint" in answer["observation"]
+
+
+def test_channel_tells_the_agent_not_to_run_it_itself(run):
+    """接纳后的答复要说明"执行归控制面"——否则 AI 可能自己再跑一遍。"""
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    answer = channel.emit(
+        im.PROPOSE_ACTION, {"action_name": "attribution.analyze"}, ["profile_manifest"]
+    )
+    assert answer["accepted"] and "不要自己跑" in answer["detail"]
+
+
+def test_channel_intent_ids_are_unique_within_a_round(run):
+    """同一通道内 intent 标识递增，便于把被拒与后续自纠对应起来。"""
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    ids = {channel.emit(im.ABORT, {"reason": f"r{i}"})["intent_id"] for i in range(3)}
+    assert len(ids) == 3
+
+
+def test_emit_intent_schema_spells_out_the_vocabularies(run):
+    """工具说明就地展开词表，使 AI 不必去别处查契约。"""
+    schema = ich.EMIT_INTENT_SCHEMA
+    assert set(schema["parameters"]["intent_type"]["enum"]) == set(im.INTENT_TYPES)
+    assert "action_name" in schema["parameters"]["payload"]["description"]
+
+
+# ------------------------------------------------------------- 只读工具
+
+
+def test_get_state_shares_the_projection_with_the_prompt(run):
+    """拉取到的状态与收到的提示词同源，否则两者给出不一致的事实。"""
+    run_dir, store = run
+    (run_dir / "baseline").mkdir(parents=True, exist_ok=True)
+    (run_dir / "baseline" / "baseline.json").write_text(
+        json.dumps({"throughput_median": 180.0, "bench_lock": {"batch_size": 16}}),
+        encoding="utf-8",
+    )
+    state = ct.get_state(run_dir, phase=pm.ATTRIBUTION, round_no=1, store=store)
+    assert state["baseline_throughput"] == 180.0
+    assert state["bench_lock"]["batch_size"] == 16
+    assert "missing_facts" in state
+
+
+def test_get_artifact_parses_json(run):
+    """JSON 产物解析后返回，省得 AI 自己解析一遍再解析错。"""
+    run_dir, store = run
+    (run_dir / "round-1" / "hotspots.json").write_text(
+        json.dumps({"round": 1, "candidates": []}), encoding="utf-8"
+    )
+    answer = ct.get_artifact(run_dir, "round-1/hotspots.json")
+    assert answer["ok"] and answer["json"]["round"] == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "/etc/passwd",
+        "D:/secrets.txt",
+        "../../etc/passwd",
+        "round-1\\..\\..\\x",
+        "~/.ssh/id_rsa",
+    ],
+)
+def test_get_artifact_rejects_paths_outside_run_dir(run, bad):
+    """读取通道的路径沙箱与门禁同源。
+
+    读取若能逃出 run 目录，"AI 无副作用"就只剩写入一侧成立了。
+    """
+    run_dir, store = run
+    answer = ct.get_artifact(run_dir, bad)
+    assert answer["ok"] is False and answer["error"]
+
+
+def test_get_artifact_reports_missing_instead_of_raising(run):
+    """读不到某份产物是常态（它可能还没产出），不该抛。"""
+    run_dir, store = run
+    answer = ct.get_artifact(run_dir, "round-1/nope.json")
+    assert answer["ok"] is False and "不存在" in answer["error"]
+
+
+def test_get_artifact_refuses_oversized_files(run):
+    """超限产物给出大小与建议，不往上下文里灌。"""
+    run_dir, store = run
+    big = run_dir / "round-1" / "big.csv"
+    big.write_text("x" * (ct.MAX_ARTIFACT_BYTES + 1), encoding="utf-8")
+    answer = ct.get_artifact(run_dir, "round-1/big.csv")
+    assert answer["ok"] is False and "超过单次读取上限" in answer["error"]
+
+
+def test_get_artifact_reports_broken_json_with_a_preview(run):
+    """JSON 坏了要说清是解析失败，并给一段原文——否则无从判断坏在哪。"""
+    run_dir, store = run
+    (run_dir / "round-1" / "x.json").write_text("{ 坏的", encoding="utf-8")
+    answer = ct.get_artifact(run_dir, "round-1/x.json")
+    assert answer["ok"] is False and "解析失败" in answer["error"]
+    assert "text" in answer
+
+
+def test_why_denied_can_filter_by_action(run):
+    """被拒历史可按动作过滤：区分"改了还撞"与"换个动作又撞同一条"。"""
+    run_dir, store = run
+    ir.route(make_intent(im.PROPOSE_ACTION, action_name="bench.perf"), store=store)
+    ir.route(make_intent(im.PROPOSE_ACTION, action_name="decide.evaluate"), store=store)
+    assert len(ct.why_denied(store)) == 2
+    only = ct.why_denied(store, action_name="bench.perf")
+    assert len(only) == 1 and only[0]["action_name"] == "bench.perf"
+
+
+def test_op_metrics_distinguishes_not_run_from_empty(run):
+    """算子级度量尚未执行与结果为空要能区分——两者的下一步完全不同。"""
+    run_dir, store = run
+    reader = ct.ContextReader(run_dir, store, phase=pm.OPERATOR_TUNING, round_no=1)
+    answer = reader("op_metrics", {})
+    assert answer["ok"] is False and "还没被派发执行" in answer["error"]
+
+
+def test_reader_reports_unimplemented_kinds_honestly(run):
+    """词表内但尚未接入的类别如实说明，不静默返回空。"""
+    run_dir, store = run
+    reader = ct.ContextReader(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    answer = reader("totally_new", {})
+    assert answer["ok"] is False and "尚未接入" in answer["error"]
+
+
+def test_reader_routes_named_kinds_to_their_artifacts(run):
+    """具名类别直接指向约定产物，AI 不必知道路径。"""
+    run_dir, store = run
+    (run_dir / "baseline").mkdir(parents=True, exist_ok=True)
+    (run_dir / "baseline" / "baseline.json").write_text(
+        json.dumps({"throughput_median": 1.0}), encoding="utf-8"
+    )
+    reader = ct.ContextReader(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    assert reader("baseline", {})["ok"] is True
