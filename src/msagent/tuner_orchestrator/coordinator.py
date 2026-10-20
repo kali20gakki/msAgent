@@ -357,7 +357,9 @@ class Coordinator:
 
         used = self._agent_invocations(phase, round_no)
         if used >= MAX_AGENT_INVOCATIONS:
-            outcome.detail = (
+            # 追加而非赋值：本 tick 开头的校准处置也写在 detail 里，赋值会把它静默
+            # 丢掉——"算出了诊断又扔掉"正是交接边界丢弃 27 条校验错误的同一类错误
+            outcome.detail = (outcome.detail or "") + (
                 f"{phase} 第 {round_no} 轮已调起 agent {used} 次仍未产出合规产物，"
                 "不再自动调起——退回人工接管。\n"
             )
@@ -420,7 +422,7 @@ class Coordinator:
             round_no=round_no,
         )
         if not result.ok:
-            outcome.detail = (
+            outcome.detail = (outcome.detail or "") + (
                 f"{role} 调起失败（{result.error or '未说明'}）——"
                 "本次退回人工接管，不判阻塞。\n"
             )

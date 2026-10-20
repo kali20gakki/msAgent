@@ -22,6 +22,7 @@ from msagent.tuner_orchestrator.coordinator import (
     MAX_IDLE_TICKS,
     MAX_KIND_FAILURES,
     Coordinator,
+    TickOutcome,
 )
 from msagent.tuner_orchestrator.executors.base import ExecutorDeps
 from msagent.tuner_orchestrator.executors.script import ScriptResult
@@ -1809,5 +1810,57 @@ def test_agent_cannot_self_report_its_phase(tmp_path):
             for e in coordinator.store.events(event_type="policy_denial")
         ]
         assert "action_not_in_phase" in rules
+    finally:
+        coordinator.close()
+
+
+def test_agent_detail_does_not_clobber_the_reconcile_message(tmp_path):
+    """调起相关的说明追加而非覆盖——校准处置那条不能被静默丢掉。
+
+    本 tick 开头 reconcile 若处置过残留，说明写在同一个 detail 里；用赋值会把它冲掉，
+    而"算出了诊断又扔掉"正是交接边界丢弃 27 条校验错误的同一类错误。
+    """
+    runner = FakeRunner(ok=False)
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        outcome = TickOutcome(phase=pm.ATTRIBUTION, round_no=1)
+        outcome.detail = "校准处置 1 个孤儿服务回收"
+        coordinator._invoke_agent(outcome, pm.ATTRIBUTION, 1)  # noqa: SLF001
+        assert "校准处置" in outcome.detail
+        assert "调起失败" in outcome.detail
+    finally:
+        coordinator.close()
+
+
+def test_cap_message_keeps_the_reconcile_message(tmp_path):
+    """到达调起上限时同样追加，不冲掉前面的说明。"""
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        for _ in range(MAX_AGENT_INVOCATIONS):
+            coordinator.tick()
+        outcome = TickOutcome(phase=pm.ATTRIBUTION, round_no=1)
+        outcome.detail = "校准处置 1 个过期租约释放"
+        coordinator._invoke_agent(outcome, pm.ATTRIBUTION, 1)  # noqa: SLF001
+        assert "校准处置" in outcome.detail
+        assert "不再自动调起" in outcome.detail
+    finally:
+        coordinator.close()
+
+
+def test_cap_message_names_the_count(tmp_path):
+    """上限文案要说清"已调起几次"，不能只剩"次仍未产出"。
+
+    部署侧 grep 时看到的行首像被截掉一截，实测是 grep 的问题而非文案缺字；此用例把
+    完整形态钉住，以后真缺字会变红。
+    """
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        for _ in range(MAX_AGENT_INVOCATIONS):
+            coordinator.tick()
+        detail = coordinator.tick().detail
+        assert f"已调起 agent {MAX_AGENT_INVOCATIONS} 次仍未产出合规产物" in detail
+        assert detail.lstrip().startswith(pm.ATTRIBUTION)
     finally:
         coordinator.close()
