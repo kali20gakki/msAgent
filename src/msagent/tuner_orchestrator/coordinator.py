@@ -54,6 +54,11 @@ MAX_KIND_FAILURES = 3
 # 数应为 0；出现积压说明执行被反复挡回（资源长期不可得等），继续排只会无界增长。
 MAX_QUEUED_PER_KIND = 2
 
+# 同一阶段同一轮内允许调起 agent 的次数。**这是本控制面唯一会烧 token 的动作**，
+# 没有上限时一个反复提案被拒的 agent 能把预算耗光而毫无进展（软拒绝不计入失败，
+# 故失败计数那条护栏管不住它）。到达上限即退回人工接管。
+MAX_AGENT_INVOCATIONS = 3
+
 
 @dataclass
 class TickOutcome:
@@ -190,16 +195,27 @@ class Coordinator:
         if report.acted:
             outcome.detail = f"校准处置 {report.summary()}"
 
-        # 2. 交接阶段：协调器不为其规划任务，但照常判定出口。
+        # 2. 交接阶段：先吸收回传产物，再按出口谓词判定。
         # AI 会话把产物落回同一目录后，出口谓词即可放行——无需额外的"我做完了"信号。
+        # 开了自动调起时，这里会先起一次 agent；它仍经同一条 intent 通道写入，
+        # 产物与判定路径与人工接管完全一致。
         if phase in handlers.HANDOFF_PHASES:
             self._absorb_handoff(phase, round_no)
             inputs = self._freeze(phase, round_no)
             decision = decide_next_phase(inputs)
             if decision is None:
-                outcome.stop_reason = "handoff"
-                outcome.detail = self._handoff_detail(phase, inputs)
-                return outcome
+                invoked = self._invoke_agent(outcome, phase, round_no)
+                if invoked:
+                    # agent 跑过一轮，产物可能已变——重新冻结后再判
+                    self._absorb_handoff(phase, round_no)
+                    inputs = self._freeze(phase, round_no)
+                    decision = decide_next_phase(inputs)
+                if decision is None:
+                    outcome.stop_reason = "handoff"
+                    outcome.detail = (outcome.detail or "") + self._handoff_detail(
+                        phase, inputs
+                    )
+                    return outcome
             return self._apply_decision(outcome, decision, phase)
 
         # 3. 规划并执行
@@ -309,6 +325,136 @@ class Coordinator:
             if row.get("phase") == phase
             and int(row.get("round_no") or 0) == round_no
             and row.get("kind") == kind
+        )
+
+    def _invoke_agent(self, outcome: TickOutcome, phase: str, round_no: int) -> bool:
+        """在交接阶段起一次 agent。
+
+        入：``outcome`` 本 tick 结果、``phase`` 交接阶段、``round_no`` 轮号。
+        出：是否真的调起过（False 表示未开启、无 runner、已达上限或起不来）。
+
+        **默认不开。** 需同时给出 ``auto_agent=True`` 与 ``agent_runner``——两个条件
+        而非一个，是为了让"忘了关开关"和"忘了注入 runner"都不会意外起会话。
+
+        agent 的全部写入仍经同一条 intent 通道：门禁校验、路由成任务、派发层执行。
+        也就是说**自动调起只替代了"人去起会话"这一步**，产物与判定路径与人工接管
+        完全一致——这样两种模式的行为差异不会藏在判定里。
+
+        调起失败不抛、不重试、不判阻塞：退回交接提示，由人接管。网关抖动与预算耗尽
+        都属常态，而把它判成阻塞会让一次抖动需要人工解除。
+
+        **一次 run 最多调起一次。** agent 跑完若仍不放行，本 tick 即停在交接点，下次
+        ``resume`` 才会再起——而不是在一次 run 里连起到上限。理由是这是唯一会烧 token
+        的动作：连起三次最坏情况是无人看着烧掉三轮，而每次 resume 之间有人看一眼交接
+        提示（里面带着上一轮的被拒理由）。:data:`MAX_AGENT_INVOCATIONS` 因此是**跨
+        resume 的累计上限**，防的是反复 resume 而每次都产不出合规产物。
+        """
+        if not self.params.get("auto_agent"):
+            return False
+        runner = self.params.get("agent_runner")
+        if runner is None:
+            return False
+
+        used = self._agent_invocations(phase, round_no)
+        if used >= MAX_AGENT_INVOCATIONS:
+            outcome.detail = (
+                f"{phase} 第 {round_no} 轮已调起 agent {used} 次仍未产出合规产物，"
+                "不再自动调起——退回人工接管。\n"
+            )
+            return False
+
+        from msagent.tuner_orchestrator.agents import registry as reg
+        from msagent.tuner_orchestrator.agents.projection import project
+        from msagent.tuner_orchestrator.agents.prompts import render_role
+        from msagent.tuner_orchestrator.intents.channel import IntentChannel
+
+        role = reg.role_for_phase(phase)
+        if role is None:
+            return False
+
+        projection = project(
+            self.run_dir, phase=phase, round_no=round_no, store=self.store
+        )
+        channel = IntentChannel(
+            self.run_dir, self.store, phase=phase, round_no=round_no
+        )
+        request = reg.AgentRequest(
+            role=role,
+            phase=phase,
+            round_no=round_no,
+            prompt=render_role(projection, role),
+            run_dir=self.run_dir,
+            channel=channel,
+            reader=channel.reader,
+            deadline=self.params.get("deadline"),
+        )
+        self.store.append_event(
+            "agent_invoked",
+            {"role": role, "attempt": used + 1},
+            phase=phase,
+            round_no=round_no,
+        )
+
+        try:
+            result = runner(request)
+        except Exception as exc:  # runner 契约要求不抛，但不能指望它守约
+            result = reg.AgentOutcome(ok=False, error=f"{type(exc).__name__}: {exc}")
+
+        # 通道接纳的任务由派发层执行——通道自己不派发，否则"AI 想做什么"与"系统
+        # 实际做了什么"会糊成一条记录
+        dispatched = self._dispatch_agent_tasks(channel, outcome)
+
+        self.store.append_event(
+            "agent_finished",
+            {
+                "role": role,
+                "ok": result.ok,
+                "turns": result.turns,
+                "intents": result.intents,
+                "accepted": result.accepted,
+                "denied": result.denied,
+                "dispatched": dispatched,
+                "error": result.error,
+            },
+            phase=phase,
+            round_no=round_no,
+        )
+        if not result.ok:
+            outcome.detail = (
+                f"{role} 调起失败（{result.error or '未说明'}）——"
+                "本次退回人工接管，不判阻塞。\n"
+            )
+        if dispatched:
+            outcome.progressed = True
+        return True
+
+    def _dispatch_agent_tasks(self, channel: Any, outcome: TickOutcome) -> int:
+        """入：``channel`` 写入通道、``outcome`` 本 tick 结果。出：实际派发的任务数。
+
+        提案转成的任务与协调器直派的任务走**同一条派发路径**：同样申请租约、同样受
+        幂等与超时约束、同样记事件。提案方唯一的特权是"能决定做什么"，而不是"能绕过
+        派发层"。
+        """
+        count = 0
+        for task in channel.take_pending():
+            self.dispatcher.submit(task)
+            result = self.dispatcher.execute(task)
+            outcome.tasks.append(task.task_id)
+            count += 1
+            if result.status == "blocked":
+                # 资源被占用：留到下一 tick 重试，不在此处等
+                outcome.detail = (outcome.detail or "") + (
+                    f"{task.kind} 所需资源被占用，下一 tick 重试。\n"
+                )
+                break
+        return count
+
+    def _agent_invocations(self, phase: str, round_no: int) -> int:
+        """入：``phase`` 阶段、``round_no`` 轮号。出：本阶段本轮已调起 agent 的次数。"""
+        return sum(
+            1
+            for row in self.store.events(event_type="agent_invoked")
+            if row.get("phase") == phase and int(row.get("round_no") or 0) == round_no
         )
 
     def _absorb_handoff(self, phase: str, round_no: int) -> None:

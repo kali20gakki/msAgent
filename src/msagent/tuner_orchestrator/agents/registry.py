@@ -1,0 +1,200 @@
+"""三角色的注册与装配描述。
+
+**本模块只描述"该装什么"，不做框架绑定。** 角色定义（承接哪个阶段、挂哪些工具、读
+哪几份 prompt、能用哪些 skill）是纯数据；把它变成一个真能跑的 agent 需要 LLM 网关与
+bootstrap 栈，那层经 :class:`AgentRunner` 注入。
+
+分开的理由与写入通道一样：装配描述的全部判断都能单测（谁能用什么工具、越界会不会被
+拦），而框架绑定只能在真环境里验——混在一个模块里，前者的可测性会被后者拖累。
+
+**四个角色，三条纪律**（设计 §6）：
+
+* **工具面不同就拆角色**。analyst 要 profiler 工具链，operator 要编译与 worktree 写
+  权限，越权面完全不同。
+* **独立性是机制要求就拆**。critic 必须在不知道 operator 推理过程的独立上下文里只看
+  证据，故它**不挂任何工具**、也不走 intent 通道。
+* **不按阶段拆角色**。窄上下文来自每轮按阶段装配的 prompt，不来自角色数量；按阶段拆
+  会造出一批只差 prompt 的空壳。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from msagent.tuner_orchestrator.agents.prompts import ROLE_BY_PHASE
+from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.policy import actions as ac
+
+__all__ = [
+    "AGENT_ROLES",
+    "AgentOutcome",
+    "AgentRequest",
+    "AgentRunner",
+    "RoleSpec",
+    "role_for_phase",
+    "role_spec",
+]
+
+# 所有角色共用的只读上下文工具。它们是"拉取式上下文"的载体——长参考不进 prompt
+# 常驻，由 agent 按需取。
+CONTEXT_TOOLS: tuple[str, ...] = ("get_state", "get_artifact", "why_denied")
+
+# 写入工具。**只有一个**：唯一性是分层控制的根基，若 agent 还能从别处创建任务或
+# 登记产物，"每次写入都经校验且留痕"这个性质就不成立。
+WRITE_TOOLS: tuple[str, ...] = ("emit_intent",)
+
+
+@dataclass(frozen=True)
+class RoleSpec:
+    """一个角色的装配描述。
+
+    ``tools`` 是**工具名**而非工具对象：本模块不构造工具，只声明该角色够得着哪些。
+    ``skills`` 为允许读取的 skill 模式，与 agent 配置里的 skills patterns 同义。
+    ``prompt_sources`` 为角色说明的相对路径，装配时与按阶段渲染的提示词拼接。
+    """
+
+    name: str
+    phases: tuple[str, ...]
+    description: str
+    tools: tuple[str, ...]
+    skills: tuple[str, ...] = ()
+    prompt_sources: tuple[str, ...] = ()
+    # 经 intent 通道提交；critic 为假——它的 verdict 是同步调用的返回值
+    uses_intent_channel: bool = True
+    forbidden: tuple[str, ...] = field(default_factory=tuple)
+
+    def proposable_actions(self) -> tuple[str, ...]:
+        """出：该角色在其承接阶段内可提案的动作名（取自动作目录）。
+
+        不另维护一份清单：角色能提什么由"动作目录 × 阶段 scope"决定，再写一份就会
+        与目录漂移，而漂移的那份会被当成权威渲染进 prompt。
+        """
+        names: list[str] = []
+        for phase in self.phases:
+            for meta in ac.proposable_in_phase(phase):
+                if meta.name not in names:
+                    names.append(meta.name)
+        return tuple(names)
+
+
+_ROLES: tuple[RoleSpec, ...] = (
+    RoleSpec(
+        name="analyst",
+        phases=(pm.ATTRIBUTION,),
+        description="归因域：瓶颈在哪、是否可落地为算子问题、本轮选哪个候选",
+        tools=CONTEXT_TOOLS + WRITE_TOOLS,
+        skills=("profiler:*", "tuner:hotspot-op-attribution"),
+        prompt_sources=("prompts/roles/analyst.md",),
+        forbidden=("写文件", "发起采集", "跑 benchmark"),
+    ),
+    RoleSpec(
+        name="operator",
+        phases=(pm.OPERATOR_TUNING, pm.REDEPLOY),
+        description="算子域：瓶颈机制是什么、怎么改、改到什么程度收手、走哪条回灌路径",
+        tools=CONTEXT_TOOLS + WRITE_TOOLS,
+        skills=(
+            "operator:*",
+            "tuner:ascend-op-rebuild",
+            "tuner:vllm-operator-e2e-test",
+        ),
+        prompt_sources=("prompts/roles/operator.md",),
+        forbidden=("跑精度/性能测试", "宣称整网收益", "worktree 租约外写文件"),
+    ),
+    RoleSpec(
+        name="critic",
+        phases=(),  # 不承接阶段：它是 OPERATOR_TUNING 内的一道门禁，不是一段流程
+        description="合入门禁：这份证据是否支撑它声称的结论",
+        # **无工具**。独立性是门禁前提：它只看传入的证据，不检索、不读文件、不跑命令
+        tools=(),
+        prompt_sources=("prompts/roles/critic.md",),
+        uses_intent_channel=False,
+        forbidden=("任何副作用", "读取证据以外的东西"),
+    ),
+    RoleSpec(
+        name="facade",
+        phases=(),  # 不在循环内
+        description="前台入口：收意图、报状态、转审批",
+        # 三个受限工具属 P4，此处先声明名字；收窄 Tuner.yml 要等它们存在
+        tools=("tuner_run", "tuner_status", "tuner_approve"),
+        prompt_sources=("prompts/agents/TunerController.md",),
+        uses_intent_channel=False,
+        forbidden=("推进流程", "碰领域工具", "起服务", "改代码"),
+    ),
+)
+
+AGENT_ROLES: dict[str, RoleSpec] = {spec.name: spec for spec in _ROLES}
+
+
+def role_for_phase(phase: str) -> str | None:
+    """入：``phase`` 阶段名。出：承接它的角色名；无则为 None。
+
+    与提示词装配共用 :data:`ROLE_BY_PHASE`——两处各写一份必然漂移，而漂移后
+    "装配给谁的提示词"与"实际起哪个角色"会对不上。
+    """
+    return ROLE_BY_PHASE.get(phase)
+
+
+def role_spec(name: str) -> RoleSpec | None:
+    """入：``name`` 角色名。出：其装配描述；无则为 None。"""
+    return AGENT_ROLES.get(name)
+
+
+# ---------------------------------------------------------------- 调起协议
+
+
+@dataclass
+class AgentRequest:
+    """一次 agent 调起的全部输入。
+
+    ``prompt`` 是按阶段渲染好的提示词；``role`` 决定工具面与可读 skill；
+    ``channel`` 是它唯一的写入路径；``reader`` 是三条只读路径的入口。
+
+    **位置（phase / round_no）由控制面给定并已烘进 prompt**，不交给 agent 自报——
+    否则它能声明自己在别的阶段从而绕过阶段 scope 检查。
+    """
+
+    role: str
+    phase: str
+    round_no: int
+    prompt: str
+    run_dir: Any
+    channel: Any
+    reader: Any
+    deadline: float | None = None
+    max_turns: int = 40
+
+
+@dataclass
+class AgentOutcome:
+    """一次 agent 调起的结果。
+
+    ``ok`` 为假表示调起本身失败（网关不可用、超时、崩溃）——**不是"提案被拒"**：
+    被拒是正常结局，由通道答复里的 rule/hint 承载。两者混为一谈会让"模型提了个
+    不该提的动作"被当成故障处置。
+    """
+
+    ok: bool
+    turns: int = 0
+    intents: int = 0
+    accepted: int = 0
+    denied: int = 0
+    error: str = ""
+    detail: str = ""
+
+
+class AgentRunner(Protocol):
+    """调起一个 agent 并等它结束。
+
+    实现方负责把 :class:`AgentRequest` 变成一次真实的 agent 运行（装配工具、起
+    会话、喂提示词、循环到它停下），并返回 :class:`AgentOutcome`。
+
+    **同步签名**：控制面的 tick 循环全程同步（sqlite、子进程、HTTP 皆同步），已在
+    命令行入口经线程执行。实现方内部若是异步，自行在该线程内收口，不要让异步性
+    渗透进控制面。
+
+    **不得抛异常**：调起失败是常态输入（网关抖动、预算耗尽），返回 ``ok=False`` 即可。
+    抛异常会让整个 tick 崩掉，而那一步本该可以退回人工接管。
+    """
+
+    def __call__(self, request: AgentRequest) -> AgentOutcome: ...

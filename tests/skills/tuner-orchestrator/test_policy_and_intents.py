@@ -652,3 +652,101 @@ def test_proposable_actions_declare_evidence_requirements():
         if not ac.ACTION_CATALOGUE[name].evidence_required
     ]
     assert not bare, f"可提案动作 {bare} 未声明 evidence_required"
+
+
+# ---------------------------------------- 角色装配（P2 批次 4a）
+
+
+def test_critic_has_no_tools():
+    """critic 不挂任何工具——独立性是门禁前提。
+
+    它只看传入的证据：若它能检索、能读文件，判断就会被 operator 的推理带走，而那
+    正是要避免的。
+    """
+    from msagent.tuner_orchestrator.agents import registry as reg
+
+    spec = reg.role_spec("critic")
+    assert spec is not None and spec.tools == ()
+    assert spec.uses_intent_channel is False
+
+
+def test_critic_does_not_use_the_intent_channel():
+    """critic 不走 intent 通道：走通道意味着被审查方可能伪造提交来自我批准。"""
+    from msagent.tuner_orchestrator.agents import registry as reg
+
+    assert reg.role_spec("critic").uses_intent_channel is False
+
+
+def test_loop_roles_have_exactly_one_write_tool():
+    """循环内角色只有一条写路径。
+
+    唯一性是分层控制的根基：若还能从别处创建任务或登记产物，"每次写入都经校验且
+    留痕"这个性质就不成立。
+    """
+    from msagent.tuner_orchestrator.agents import registry as reg
+
+    for name in ("analyst", "operator"):
+        spec = reg.role_spec(name)
+        assert spec is not None
+        writes = [t for t in spec.tools if t in reg.WRITE_TOOLS]
+        assert writes == ["emit_intent"], f"{name} 的写路径不止一条：{spec.tools}"
+
+
+def test_role_proposable_actions_come_from_the_catalogue():
+    """角色能提什么由"动作目录 × 阶段 scope"算出，不另维护清单。
+
+    再写一份就会与目录漂移，而漂移的那份会被当成权威渲染进 prompt。
+    """
+    from msagent.tuner_orchestrator.agents import registry as reg
+
+    analyst = reg.role_spec("analyst")
+    assert analyst is not None
+    expected = {m.name for m in ac.proposable_in_phase(pm.ATTRIBUTION)}
+    assert set(analyst.proposable_actions()) == expected
+    # 度量类不在其中
+    assert "bench.perf" not in analyst.proposable_actions()
+
+
+def test_every_handoff_phase_has_a_role_spec():
+    """每个交接阶段都要有角色承接，否则自动调起时取不到角色。"""
+    from msagent.tuner_orchestrator.agents import registry as reg
+    from msagent.tuner_orchestrator.phases import handlers
+
+    for phase in handlers.HANDOFF_PHASES:
+        role = reg.role_for_phase(phase)
+        assert role is not None, f"{phase} 没有承接角色"
+        assert reg.role_spec(role) is not None, f"{role} 没有装配描述"
+
+
+def test_role_phase_mapping_is_single_sourced():
+    """角色与阶段的对应只有一处定义，装配与提示词渲染共用。
+
+    两处各写一份必然漂移，而漂移后"装配给谁的提示词"与"实际起哪个角色"会对不上。
+    """
+    from msagent.tuner_orchestrator.agents import prompts, registry as reg
+
+    for phase, role in prompts.ROLE_BY_PHASE.items():
+        assert reg.role_for_phase(phase) == role
+
+
+def test_every_role_points_at_its_prompt():
+    """每个角色都要指向自己的角色说明文件，且该文件真实存在。"""
+    from pathlib import Path
+
+    from msagent.tuner_orchestrator.agents import registry as reg
+
+    base = Path(__file__).resolve().parents[3] / "resources" / "configs" / "default"
+    for name, spec in reg.AGENT_ROLES.items():
+        assert spec.prompt_sources, f"{name} 未指向角色说明"
+        for rel in spec.prompt_sources:
+            assert (base / rel).is_file(), f"{name} 指向的 {rel} 不存在"
+
+
+def test_facade_has_no_domain_tools():
+    """前台只有三个受限工具，不碰领域工具——它不在循环内。"""
+    from msagent.tuner_orchestrator.agents import registry as reg
+
+    spec = reg.role_spec("facade")
+    assert spec is not None
+    assert set(spec.tools) == {"tuner_run", "tuner_status", "tuner_approve"}
+    assert spec.phases == ()

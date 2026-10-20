@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from msagent.tuner_orchestrator.coordinator import (
+    MAX_AGENT_INVOCATIONS,
     MAX_IDLE_TICKS,
     MAX_KIND_FAILURES,
     Coordinator,
@@ -1566,3 +1567,247 @@ def test_plan_context_metric_reads_latest_succeeded_task(tmp_path):
     assert len(context.metrics_all("bench.perf")) == 2
     assert context.metric("bench.perf", "nope", "fallback") == "fallback"
     context.store.close()
+
+
+# --------------------------------------------- 交接阶段的自动调起（P2 批次 4a）
+
+
+class FakeRunner:
+    """假 agent runner：记录调起、按预设经通道提交 intent。
+
+    **按真实形态构造**：它经 ``request.channel`` 提交，与真实 agent 走同一条写入
+    路径——若让它直接造 Task，就会掩盖"提案须过门禁"这件事（夹具不保真那一类）。
+    """
+
+    def __init__(self, submissions=None, ok: bool = True, raises: bool = False) -> None:
+        self.submissions = submissions or []
+        self.ok = ok
+        self.raises = raises
+        self.requests: list[Any] = []
+
+    def __call__(self, request):
+        from msagent.tuner_orchestrator.agents import registry as reg
+
+        self.requests.append(request)
+        if self.raises:
+            raise RuntimeError("网关炸了")
+        accepted = denied = 0
+        for intent_type, payload, evidence in self.submissions:
+            answer = request.channel.emit(intent_type, payload, evidence)
+            if answer["accepted"]:
+                accepted += 1
+            else:
+                denied += 1
+        return reg.AgentOutcome(
+            ok=self.ok,
+            turns=1,
+            intents=len(self.submissions),
+            accepted=accepted,
+            denied=denied,
+            error="" if self.ok else "假失败",
+        )
+
+
+def agent_coordinator(tmp_path, runner, *, auto: bool = True, **extra):
+    """出：开了（或没开）自动调起的协调器，停在 ATTRIBUTION。"""
+    params = {"auto_agent": auto, "agent_runner": runner, **extra}
+    coordinator = make_coordinator(tmp_path, params=params)
+    coordinator.machine.state.phase = pm.ATTRIBUTION
+    return coordinator
+
+
+def test_auto_agent_is_off_by_default(tmp_path):
+    """不给开关就不起 agent——默认行为与此前的人工交接完全一致。"""
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner, auto=False)
+    try:
+        outcome = coordinator.run(max_ticks=2)
+        assert outcome.stop_reason == "handoff"
+        assert runner.requests == []
+    finally:
+        coordinator.close()
+
+
+def test_auto_agent_needs_both_switch_and_runner(tmp_path):
+    """开了开关但没注入 runner 同样不起——两个条件而非一个。
+
+    这样"忘了关开关"和"忘了注入 runner"都不会意外起会话。
+    """
+    coordinator = make_coordinator(tmp_path, params={"auto_agent": True})
+    coordinator.machine.state.phase = pm.ATTRIBUTION
+    try:
+        assert coordinator.run(max_ticks=2).stop_reason == "handoff"
+    finally:
+        coordinator.close()
+
+
+def test_agent_gets_the_role_prompt_for_the_phase(tmp_path):
+    """调起时喂的是按阶段渲染的角色提示词，位置由控制面给定。"""
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        coordinator.tick()
+        assert runner.requests
+        request = runner.requests[0]
+        assert request.role == "analyst" and request.phase == pm.ATTRIBUTION
+        assert "ATTRIBUTION" in request.prompt
+    finally:
+        coordinator.close()
+
+
+def test_agent_proposals_go_through_the_gate(tmp_path):
+    """提案经门禁：不可提案的动作被软拒绝，不会变成任务。
+
+    提案方唯一的特权是"能决定做什么"，不是"能绕过派发层"。
+    """
+    runner = FakeRunner(
+        submissions=[("PROPOSE_ACTION", {"action_name": "bench.perf"}, [])]
+    )
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        coordinator.tick()
+        assert coordinator.store.tasks_by_round(1) == []
+        denials = coordinator.store.events(event_type="policy_denial")
+        assert denials and denials[0]["payload"]["rule"] == "coordinator_managed_action"
+    finally:
+        coordinator.close()
+
+
+def test_accepted_proposal_is_dispatched_like_any_other_task(tmp_path):
+    """接纳的提案走同一条派发路径——同样记事件、同样受约束。"""
+    runner = FakeRunner(
+        submissions=[
+            (
+                "PROPOSE_ACTION",
+                {"action_name": "attribution.analyze"},
+                ["profile_manifest"],
+            ),
+        ]
+    )
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        outcome = coordinator.tick()
+        assert outcome.tasks  # 已派发
+        rows = coordinator.store.tasks_by_round(1)
+        assert rows and rows[0]["kind"] == "attribution.analyze"
+    finally:
+        coordinator.close()
+
+
+def test_one_invocation_per_run(tmp_path):
+    """一次 run 最多调起一次：agent 跑完仍不放行就停在交接点，下次 resume 才再起。
+
+    这是唯一会烧 token 的动作——在一次 run 里连起到上限，最坏情况是无人看着烧掉三轮；
+    而每次 resume 之间有人看一眼交接提示（里面带着上一轮的被拒理由）。
+    """
+    runner = FakeRunner(
+        submissions=[("PROPOSE_ACTION", {"action_name": "bench.perf"}, [])]
+    )
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        outcome = coordinator.run(max_ticks=10)
+        assert outcome.stop_reason == "handoff"
+        assert len(coordinator.store.events(event_type="agent_invoked")) == 1
+    finally:
+        coordinator.close()
+
+
+def test_agent_invocations_are_capped_across_resumes(tmp_path):
+    """跨 resume 的累计调起次数有上限，到顶不再自动调起。
+
+    **软拒绝不计入失败**，故失败计数那条护栏管不住一个反复提案被拒的 agent——
+    反复 resume 而每次都产不出合规产物时，就靠这条上限止损。
+    """
+    runner = FakeRunner(
+        submissions=[("PROPOSE_ACTION", {"action_name": "bench.perf"}, [])]
+    )
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        for _ in range(MAX_AGENT_INVOCATIONS + 2):  # 模拟多次 resume
+            coordinator.tick()
+        invoked = coordinator.store.events(event_type="agent_invoked")
+        assert len(invoked) == MAX_AGENT_INVOCATIONS
+        assert "不再自动调起" in coordinator.tick().detail
+    finally:
+        coordinator.close()
+
+
+def test_runner_failure_falls_back_to_handoff(tmp_path):
+    """调起失败退回交接提示，不判阻塞、不重试。
+
+    网关抖动与预算耗尽都属常态；判成阻塞会让一次抖动需要人工解除。
+    """
+    runner = FakeRunner(ok=False)
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        outcome = coordinator.tick()
+        assert outcome.stop_reason == "handoff"
+        assert "调起失败" in outcome.detail
+    finally:
+        coordinator.close()
+
+
+def test_runner_exception_is_contained(tmp_path):
+    """runner 违约抛异常时 tick 不崩——契约要求不抛，但不能指望它守约。"""
+    runner = FakeRunner(raises=True)
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        outcome = coordinator.tick()
+        assert outcome.stop_reason == "handoff"
+        finished = coordinator.store.events(event_type="agent_finished")
+        assert finished and finished[-1]["payload"]["ok"] is False
+    finally:
+        coordinator.close()
+
+
+def test_agent_run_is_recorded_for_audit(tmp_path):
+    """调起与结束各记一条事件，含提交/接纳/被拒计数。
+
+    没有这两条，事后无从知道"这一轮 agent 做了什么、花了多少"。
+    """
+    runner = FakeRunner(
+        submissions=[
+            (
+                "PROPOSE_ACTION",
+                {"action_name": "attribution.analyze"},
+                ["profile_manifest"],
+            ),
+            ("PROPOSE_ACTION", {"action_name": "bench.perf"}, []),
+        ]
+    )
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        coordinator.tick()
+        payload = coordinator.store.events(event_type="agent_finished")[-1]["payload"]
+        assert payload["intents"] == 2
+        assert payload["accepted"] == 1 and payload["denied"] == 1
+        assert payload["dispatched"] == 1
+    finally:
+        coordinator.close()
+
+
+def test_agent_cannot_self_report_its_phase(tmp_path):
+    """agent 在 payload 里自报阶段无效——阶段由控制面绑定。
+
+    否则它声明"我在 OPERATOR_TUNING"就绕过了阶段 scope 检查。
+    """
+    runner = FakeRunner(
+        submissions=[
+            (
+                "PROPOSE_ACTION",
+                {"action_name": "op.edit", "phase": pm.OPERATOR_TUNING},
+                ["bound_verdict"],
+            ),
+        ]
+    )
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        coordinator.tick()
+        assert coordinator.store.tasks_by_round(1) == []
+        rules = [
+            e["payload"]["rule"]
+            for e in coordinator.store.events(event_type="policy_denial")
+        ]
+        assert "action_not_in_phase" in rules
+    finally:
+        coordinator.close()
