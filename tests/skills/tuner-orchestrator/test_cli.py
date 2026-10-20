@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 from pathlib import Path
@@ -655,3 +656,79 @@ def test_handoff_prompt_does_not_mutate_state(tmp_path):
     )
     store.close()
     assert before == after
+
+
+# ------------------------------------------------- --auto-agent 开关
+
+
+def test_auto_agent_flag_is_accepted_by_run_and_resume():
+    """两个子命令都接受 --auto-agent，参数名与实现读取的一致。"""
+    parser = create_legacy_parser()
+    run_args = parser.parse_args(
+        ["tuner", "run", "--model", "Qwen3-8B", "--auto-agent"]
+    )
+    assert run_args.auto_agent is True
+    resume_args = parser.parse_args(["tuner", "resume", "/tmp/r", "--auto-agent"])
+    assert resume_args.auto_agent is True
+
+
+def test_auto_agent_defaults_to_off():
+    """不给开关就是关闭——默认行为与人工交接完全一致。"""
+    parser = create_legacy_parser()
+    assert parser.parse_args(["tuner", "run", "--model", "m"]).auto_agent is False
+    assert parser.parse_args(["tuner", "resume", "/tmp/r"]).auto_agent is False
+
+
+def test_auto_agent_params_are_built_only_when_asked(tmp_path):
+    """没开开关时不构造 runner——构造它会 import agent 框架，没必要。"""
+    from msagent.tuner_orchestrator.cli import _agent_params
+
+    args = argparse.Namespace(auto_agent=False)
+    assert _agent_params(args, tmp_path) == {}
+
+
+def test_auto_agent_params_carry_switch_and_runner(tmp_path):
+    """开了开关时同时给出 auto_agent 与 agent_runner——协调器要两者齐备才起。"""
+    from msagent.tuner_orchestrator.cli import _agent_params
+
+    params = _agent_params(argparse.Namespace(auto_agent=True), tmp_path)
+    assert params["auto_agent"] is True
+    assert callable(params["agent_runner"])
+
+
+def test_auto_agent_is_not_persisted_into_the_intent(tmp_path):
+    """开关不进 intent，故不会粘在 run 上。
+
+    若它随 intent 持久化，某次加了开关之后的每一次 resume 都会悄悄起会话，而敲
+    resume 的人未必知道。自动调起应当是每次调用的显式选择。
+    """
+    args = argparse.Namespace(
+        model="m",
+        mode="full_loop",
+        goal=5.0,
+        budget_minutes=1.0,
+        max_rounds=3,
+        config="e2e_config.yaml",
+        dataset=None,
+        npu_devices=None,
+        port=None,
+        auto_agent=True,
+    )
+    from msagent.tuner_orchestrator.cli import _agent_params, _build_params
+
+    params = {**_build_params(args), **_agent_params(args, tmp_path)}
+    assert params["auto_agent"] is True
+    assert "auto_agent" not in params["intent"]
+    assert "agent_runner" not in params["intent"]
+
+
+def test_resume_without_the_flag_does_not_inherit_auto_agent(tmp_path, capsys):
+    """上次用 --auto-agent 跑过，这次不给就不再自动调起。
+
+    刻意如此：开关是每次调用的选择，不是 run 的属性。
+    """
+    run_dir = seed_run(tmp_path, phase=pm.ATTRIBUTION)
+    store = StateStore(run_dir, run_dir.name)
+    intent_json = store.get_run().get("intent_json") or ""
+    store.close()
+    assert "auto_agent" not in intent_json

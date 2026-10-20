@@ -91,6 +91,11 @@ def add_tuner_parser(subparsers: Any) -> None:
     run_parser.add_argument(
         "--dry-run", action="store_true", help="只规划不执行，打印将派发的首步"
     )
+    run_parser.add_argument(
+        "--auto-agent",
+        action="store_true",
+        help="交接阶段自动调起对应角色的 AI 会话（默认关闭，由人接管）",
+    )
 
     status_parser = actions.add_parser("status", help="Show run status")
     status_parser.add_argument("run_dir", help="run 目录")
@@ -109,6 +114,11 @@ def add_tuner_parser(subparsers: Any) -> None:
         "--unblock",
         action="store_true",
         help="解除阻塞态后继续（仅在已排除阻塞原因后使用）",
+    )
+    resume_parser.add_argument(
+        "--auto-agent",
+        action="store_true",
+        help="交接阶段自动调起对应角色的 AI 会话（默认关闭，由人接管）",
     )
 
     replay_parser = actions.add_parser(
@@ -178,7 +188,7 @@ def _run(args: argparse.Namespace) -> int:
         return 1
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    params = _build_params(args)
+    params = {**_build_params(args), **_agent_params(args, run_dir)}
     coordinator = Coordinator(run_dir, run_dir.name, params=params)
     try:
         if args.dry_run:
@@ -232,6 +242,26 @@ def _expand_intent(intent: dict[str, Any]) -> dict[str, Any]:
         "npu_devices": intent.get("npu_devices"),
         "port": intent.get("port"),
         "max_rounds": intent.get("max_rounds"),
+    }
+
+
+def _agent_params(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
+    """入：``args`` 子命令参数、``run_dir`` run 目录。出：自动调起相关的 run 级参数。
+
+    **这两项刻意不进 ``intent``。** intent 会被持久化进控制态，而 ``agent_runner``
+    是可调用对象、本就不可序列化；更要紧的是：**自动调起应当是每次调用的显式选择，
+    而不是粘在 run 上的属性**——若它随 intent 持久化，某次加了开关之后的每一次
+    ``resume`` 都会悄悄起会话，而敲 resume 的人未必知道。
+
+    故 ``resume`` 要再开一次自动调起，必须再给一次 ``--auto-agent``。
+    """
+    if not getattr(args, "auto_agent", False):
+        return {}
+    from msagent.tuner_orchestrator.agents.runner import build_runner
+
+    return {
+        "auto_agent": True,
+        "agent_runner": build_runner(working_dir=run_dir.parent),
     }
 
 
@@ -393,7 +423,7 @@ def _resume(args: argparse.Namespace) -> int:
         console.print_error(f"{run_dir} 下没有 run 记录，无法恢复")
         store.close()
         return 1
-    params = _params_from_run(run)
+    params = {**_params_from_run(run), **_agent_params(args, run_dir)}
     store.close()
 
     coordinator = Coordinator(run_dir, run["run_id"], params=params)

@@ -78,6 +78,7 @@ setsid nohup msagent -a Tuner -am aggressive --trace-jsonl trace.jsonl \
 - AISBench 所在解释器**由控制面自动探测**（优先 `ais_bench` 可执行文件的同目录解释器），探测过程记在 `baseline/preflight_report.json` 的 `aisbench_probed`。自动探测选错时在 `e2e_config.yaml` 的 `aisbench.python` 里显式指定，**不要靠调整 PATH 来影响它**
 - 会话中断（如 LLM 网关故障）后：`msagent tuner status <run 目录>` 即恢复上下文，`resume` 从中断处继续，无需重做基线
 - 产物目录（自动创建于工作目录）：`tuner-<模型名>-<时间戳>/`，内含 `state/`、`events/`、`baseline/`、`round-N/`（完整闭环含 profiling 数据约 30–50 GB，工作目录请放大盘）
+- `state/coordinator.db` 以 WAL 模式打开，故 `status` / `handoff-prompt` 等只读命令**可以在 run 执行期间敲**，不会被挡住。run 执行期间 `state/` 下会多出 `coordinator.db-wal` 与 `-shm`，进程正常退出时 sqlite 会 checkpoint 并删除它们；**若在没有 run 在跑时仍看到这两个文件，说明上一次是异常退出**（被 kill 或崩溃），那本身是个有用的信号
 
 ## 需要准备的信息
 

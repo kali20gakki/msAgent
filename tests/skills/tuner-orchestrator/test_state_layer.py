@@ -729,3 +729,38 @@ def test_writes_from_a_second_opener_are_visible_to_the_first(tmp_path):
         assert first.events(event_type="intent_submitted")
     finally:
         first.close()
+
+
+def test_store_lowers_synchronous_in_wal_mode(tmp_path):
+    """WAL 下把 synchronous 降到 NORMAL：崩溃后仍不损坏，而每次提交都 fsync
+    会让逐条写事件很慢（本控制面每 tick 写多条）。
+
+    **必须在 store 自己的连接上读。** ``synchronous`` 是 per-connection 的——另开一个
+    连接去读会拿到那条连接的默认值（通常是 FULL=2），看不到这里设的值。
+    ``journal_mode`` 不同，它持久在 db 头里，所以任何连接都读得到。这个区分值得钉住：
+    用新连接去"验证" synchronous 是个无效测法，而它看起来很像有效的。
+    """
+    store = StateStore(tmp_path / "run", "r1")
+    try:
+        value = store._conn.execute("PRAGMA synchronous").fetchone()[0]  # noqa: SLF001
+    finally:
+        store.close()
+    assert int(value) == 1  # 1 = NORMAL
+
+
+def test_journal_mode_persists_across_connections(tmp_path):
+    """journal_mode 持久在 db 头里，故换连接也读得到 WAL。
+
+    与上一条成对：说明哪个 pragma 可以用新连接验、哪个不行。
+    """
+    import sqlite3
+
+    run_dir = tmp_path / "run"
+    store = StateStore(run_dir, "r1")
+    store.close()
+    conn = sqlite3.connect(run_dir / "state" / "coordinator.db")
+    try:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    finally:
+        conn.close()
+    assert str(mode).lower() == "wal"
