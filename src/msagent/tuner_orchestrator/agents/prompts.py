@@ -36,6 +36,15 @@ ROLE_BY_PHASE: dict[str, str] = {
     pm.REDEPLOY: "operator",
 }
 
+# 阶段 → 必读的 skill。**微流程在 skill 里，不在提示词里**——两份流程必然漂移，
+# 而漂移的那份一定是没人维护的那份。漏掉 skill 入口是实质缺口：G 阶段的双来源能力
+# 映射是硬要求，漏了会把只有 cannbot 覆盖的候选误判成"不可优化"。
+SKILL_BY_PHASE: dict[str, tuple[str, ...]] = {
+    pm.ATTRIBUTION: ("hotspot-op-attribution",),
+    pm.OPERATOR_TUNING: ("ops-performance-tuning",),
+    pm.REDEPLOY: ("ascend-op-rebuild", "vllm-operator-e2e-test"),
+}
+
 # 各交接阶段的一句话任务描述。放在提示词开头——AI 先要知道"要我干什么"，
 # 再看"有哪些事实"。
 TASK_BY_PHASE: dict[str, str] = {
@@ -86,6 +95,7 @@ def render_handoff(proj: StateProjection) -> str:
         "这里是本轮的事实。",
         "",
     ]
+    lines += _section_skills(proj)
 
     lines += _section_deliverable(proj)
     lines += _section_facts(proj)
@@ -109,6 +119,7 @@ def render_role(proj: StateProjection, role: str) -> str:
         f"你是 **{role}**。{TASK_BY_PHASE.get(proj.phase, '按本阶段职责推进')}。",
         "",
     ]
+    lines += _section_skills(proj)
     lines += _section_proposable(proj)
     lines += _section_facts(proj)
     lines += _section_history(proj)
@@ -137,10 +148,61 @@ def _render_not_a_handoff(proj: StateProjection) -> str:
         f"msagent tuner resume {proj.run_dir}",
         "```",
         "",
-        "下一个需要 AI 接管的阶段是 ATTRIBUTION（归因）、OPERATOR_TUNING（算子调优）"
-        "或 REDEPLOY（回灌）；到达时再执行本命令取当轮提示词。",
     ]
+    nxt = _next_handoff(proj.phase)
+    if nxt:
+        lines.append(
+            f"按迁移表，接下来第一个需要 AI 接管的阶段是 **{nxt}**"
+            f"（{TASK_BY_PHASE.get(nxt, '')}）；到达时再执行本命令取当轮提示词。"
+        )
+    else:
+        lines.append("按迁移表，从本阶段出发已到不了任何交接阶段——该 run 正在收尾。")
     return "\n".join(lines) + "\n"
+
+
+def _next_handoff(phase: str) -> str | None:
+    """入：``phase`` 当前阶段。出：沿迁移表最先到达的交接阶段；到不了则为 None。
+
+    按迁移表做宽度优先，而不是静态列举那三个交接阶段——使用者问的是"下一个是哪个"，
+    而答案取决于当前位置：PROFILE 之后直接是 ATTRIBUTION，E2E_VALIDATE 之后要先过
+    DECIDE 才回到 ATTRIBUTION，CLOSE 之后哪儿也到不了。
+    """
+    from collections import deque
+
+    from msagent.tuner_orchestrator.phases import handlers
+
+    seen = {phase, pm.BLOCKED}
+    queue = deque(sorted(pm.TRANSITIONS.get(phase, frozenset())))
+    while queue:
+        current = queue.popleft()
+        if current in seen:
+            continue
+        seen.add(current)
+        if current in handlers.HANDOFF_PHASES:
+            return current
+        queue.extend(sorted(pm.TRANSITIONS.get(current, frozenset())))
+    return None
+
+
+def _section_skills(proj: StateProjection) -> list[str]:
+    """入：``proj`` 投影。出：必读 skill 一节。
+
+    微流程不在提示词里复述——两份流程必然漂移。但入口必须给出，否则 AI 不知道有
+    这份流程存在。
+    """
+    names = SKILL_BY_PHASE.get(proj.phase)
+    if not names:
+        return []
+    lines = ["## 先读这些 skill（微流程在那里，本文件不复述）", ""]
+    for name in names:
+        lines.append(f'- `get_skill(name="{name}")`，按其微流程严格执行')
+    if proj.phase == pm.ATTRIBUTION:
+        lines.append(
+            "  其中**归因前的双来源能力映射是硬要求**（Operator skills + cannbot MCP，"
+            "任一覆盖即准入）——漏了会把只有 cannbot 覆盖的候选误判成不可优化。"
+        )
+    lines.append("")
+    return lines
 
 
 def _section_deliverable(proj: StateProjection) -> list[str]:
@@ -231,7 +293,22 @@ def _section_facts(proj: StateProjection) -> list[str]:
             "（判定基准是优化前后一致率不低于它，不是 100% 逐字一致）"
         )
     if proj.bench_lock:
-        lines.append(f"- 度量口径（已锁定，不得改动）：`{_compact(proj.bench_lock)}`")
+        # 口径字段不全时必须说明。老 run 的 baseline.json 可能只锁了模型标识，而
+        # 提示词若照写"已锁定"，AI 会以为压测参数也锁住了——那正是 bench_lock 当初
+        # 守不住口径的那个缺陷在人机边界上的翻版
+        from msagent.tuner_orchestrator.executors.report import CALIBER_KEYS
+
+        absent = [key for key in CALIBER_KEYS if key not in proj.bench_lock]
+        if absent:
+            lines.append(
+                f"- 度量口径：`{_compact(proj.bench_lock)}`"
+                f"  ⚠ **只锁了这些，缺 {'、'.join(absent)}**"
+                "——该基线建于口径锁定补全之前，跨轮数字的可比性无法完全保证"
+            )
+        else:
+            lines.append(
+                f"- 度量口径（已锁定，不得改动）：`{_compact(proj.bench_lock)}`"
+            )
 
     if proj.loads:
         lines.append("- 本轮采集负载：")
@@ -248,6 +325,8 @@ def _section_facts(proj: StateProjection) -> list[str]:
             else:
                 note = f"交付件不全，缺 {'、'.join(load.missing) or '未记录'}"
             lines.append(f"  - `{load.name}`：{note}")
+            for output in load.output_dirs:
+                lines.append(f"      交付件：`{output}/`")
         if proj.profile_window_seconds is not None:
             lines.append(f"  - 采集窗口：{proj.profile_window_seconds} 秒")
 
@@ -291,6 +370,49 @@ def _section_facts(proj: StateProjection) -> list[str]:
         lines.append(
             f"- 当前生效态：第 {proj.effective.get('round_no')} 轮"
             f"（commit {source.get('commit') or '未记录'}）"
+        )
+
+    if proj.service:
+        lines.append(
+            f"- 服务：端口 {proj.service.get('port')}、PID {proj.service.get('pid')}"
+            f"、卡 {proj.service.get('npu_devices') or '未记录'}"
+        )
+        lines.append(
+            "  - **可以向它发请求做验证，但不要重启或停止它**——租约由控制面持有；"
+            "确需重启时经本阶段的回灌流程做，并按三层确认验证生效。"
+        )
+        if proj.service.get("stop_command"):
+            lines.append(
+                f"  - 当前部署下的正确停服命令：`{proj.service['stop_command']}`"
+                "（容器内运行时宿主机 PID 不可直接用）"
+            )
+
+    if proj.noise.get("spread_pct") is not None:
+        spread = proj.noise["spread_pct"]
+        lines.append(
+            f"- 基线轮间离散度：{spread}%（{proj.noise.get('rounds')} 轮）"
+            f"——**小于约 {spread:.0f}% 的 E2E 差异无法与噪声区分，不得归因**"
+        )
+        if proj.noise.get("host_loadavg_rounds"):
+            lines.append(
+                f"  - 各轮整机负载：{_compact(proj.noise['host_loadavg_rounds'])}"
+                "（离散度偏大时先看它是不是环境所致）"
+            )
+
+    if proj.cann_auto_clone is not None:
+        state = "已预授权" if proj.cann_auto_clone else "**未预授权**"
+        lines.append(
+            f"- CANN 源码自动克隆：{state}"
+            f"（`baseline/resolved.json` 的 `tuning.cann_auto_clone`，此值为现读）"
+        )
+        if not proj.cann_auto_clone:
+            lines.append(
+                "  - 选中的 TOP1 若是 CANN 内置算子，须先征得授权再克隆；"
+                "对话中获得的授权要落盘进 `hotspots.json` 的 `cann_clone_grant`"
+            )
+    if proj.cann_clone_grant is not None:
+        lines.append(
+            f"  - 本轮已落盘的克隆授权记录：`{_compact(proj.cann_clone_grant)}`"
         )
 
     missing = proj.missing_facts

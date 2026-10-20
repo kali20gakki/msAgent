@@ -490,3 +490,159 @@ def test_load_fact_has_operator_stats_is_pure():
         name="decode", ok=False, parsed=False, present=("kernel_details.csv",)
     )
     assert with_stats.has_operator_stats is True
+
+
+# ------------------------------------------- 真机反馈补齐的五类事实
+
+
+def test_projection_gives_physical_paths_of_deliverables(tmp_path):
+    """交付件的物理路径要给出——rank 目录名带 PID 与时间戳，不给路径 AI 得自己 find。"""
+    run_dir = tmp_path / "tuner-demo"
+    rank = (
+        run_dir
+        / "round-1"
+        / "profiling"
+        / "decode_128"
+        / "raw"
+        / "rank0_16047_20261019082550393_ascend_pt"
+        / "ASCEND_PROFILER_OUTPUT"
+    )
+    rank.mkdir(parents=True)
+    make_run(
+        tmp_path,
+        baseline=BASELINE,
+        manifest=manifest_with(
+            {
+                "decode_128": {
+                    "ok": True,
+                    "parsed": True,
+                    "missing": [],
+                    "present": ["op_statistic.csv"],
+                }
+            }
+        ),
+    )
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.loads[0].output_dirs
+    assert "rank0_16047" in proj.loads[0].output_dirs[0]
+    assert "ASCEND_PROFILER_OUTPUT" in render_handoff(proj)
+
+
+def test_projection_reads_service_lease(tmp_path):
+    """服务现场进投影——调优与回灌会真的碰服务。"""
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    _write(
+        run_dir / "baseline" / "service_lease.json",
+        {
+            "pid": 15987,
+            "pgid": 15987,
+            "port": 8004,
+            "npu_devices": "0,1",
+            "stop_command": "docker exec c1 kill -- -15987",
+        },
+    )
+    proj = project(run_dir, phase=pm.REDEPLOY, round_no=1)
+    assert proj.service["port"] == 8004
+    text = render_handoff(proj)
+    assert "8004" in text
+    assert "不要重启或停止它" in text
+    assert "docker exec" in text
+
+
+def test_projection_renders_noise_floor(tmp_path):
+    """离散度要投给 AI——不给这个数，它会拿 5% 的提升当收益报。"""
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    (run_dir / "baseline" / "e2e").mkdir(parents=True, exist_ok=True)
+    _write(
+        run_dir / "baseline" / "e2e" / "perf_summary.json",
+        {
+            "throughput_median": 182.4,
+            "rounds": 3,
+            "spread_pct": 8.61,
+            "host_loadavg_rounds": [11.35, 9.2, 10.1],
+        },
+    )
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1)
+    assert proj.noise["spread_pct"] == 8.61
+    text = render_handoff(proj)
+    assert "8.61%" in text and "不得归因" in text
+
+
+def test_projection_reads_cann_preauthorization(tmp_path):
+    """预授权状态由投影现读并渲染，而不是叮嘱 AI 自己去现读。
+
+    投影本身就是现读；给出值比给出"请你去查"更稳。
+    """
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    _write(
+        run_dir / "baseline" / "resolved.json",
+        {"tuning": {"cann_auto_clone": False}},
+    )
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.cann_auto_clone is False
+    text = render_handoff(proj)
+    assert "未预授权" in text and "cann_auto_clone" in text
+
+
+def test_preauthorization_absent_is_not_rendered_as_false(tmp_path):
+    """配置里没有该字段时不渲染——"没配"与"配成 false"是两件事。"""
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    _write(run_dir / "baseline" / "resolved.json", {"tuning": {}})
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.cann_auto_clone is None
+    assert "cann_auto_clone" not in render_handoff(proj)
+
+
+def test_incomplete_bench_lock_is_flagged(tmp_path):
+    """口径字段不全时要说清，别让 AI 以为锁全了。
+
+    老 run 的 baseline.json 可能只锁了模型标识；照写"已锁定"是 bench_lock 当初守不住
+    口径那个缺陷在人机边界上的翻版。
+    """
+    partial = {**BASELINE, "bench_lock": {"model_name": "demo", "model_path": "/m"}}
+    run_dir = make_run(tmp_path, baseline=partial)
+    text = render_handoff(project(run_dir, phase=pm.ATTRIBUTION, round_no=1))
+    assert "只锁了这些" in text and "batch_size" in text
+    assert "已锁定，不得改动" not in text
+
+
+def test_complete_bench_lock_is_not_flagged(tmp_path):
+    """口径齐备时照常写"已锁定"，不加无谓的警告。"""
+    text = _handoff(tmp_path, pm.ATTRIBUTION)
+    assert "已锁定，不得改动" in text and "只锁了这些" not in text
+
+
+def test_prompt_names_the_required_skill(tmp_path):
+    """必读 skill 的入口要给出——微流程在 skill 里，漏了入口等于没有流程。"""
+    attribution = _handoff(tmp_path / "a", pm.ATTRIBUTION)
+    assert 'get_skill(name="hotspot-op-attribution")' in attribution
+    assert "双来源能力映射是硬要求" in attribution
+    tuning = _handoff(tmp_path / "b", pm.OPERATOR_TUNING)
+    assert 'get_skill(name="ops-performance-tuning")' in tuning
+    redeploy = _handoff(tmp_path / "c", pm.REDEPLOY)
+    assert 'get_skill(name="ascend-op-rebuild")' in redeploy
+
+
+def test_role_prompt_files_name_their_skill():
+    """角色说明里也要有 skill 入口——两处都给，AI 从哪条路进来都能看到。"""
+    base = Path(__file__).resolve().parents[3] / "resources" / "configs" / "default"
+    analyst = (base / "prompts" / "roles" / "analyst.md").read_text(encoding="utf-8")
+    operator = (base / "prompts" / "roles" / "operator.md").read_text(encoding="utf-8")
+    assert "hotspot-op-attribution" in analyst
+    assert "ops-performance-tuning" in operator and "ascend-op-rebuild" in operator
+
+
+def test_next_handoff_phase_is_computed_from_the_transition_table(tmp_path):
+    """ "下一个要接管的阶段"按迁移表算，不是静态列举三个。
+
+    答案取决于当前位置：PROFILE 之后直接是 ATTRIBUTION，E2E_VALIDATE 之后要先过
+    DECIDE 才回到 ATTRIBUTION。
+    """
+    assert "ATTRIBUTION" in _handoff(tmp_path / "a", pm.PROFILE)
+    assert "ATTRIBUTION" in _handoff(tmp_path / "b", pm.E2E_VALIDATE)
+
+
+def test_close_phase_says_no_handoff_ahead(tmp_path):
+    """终态之后到不了任何交接阶段，就该这么说。"""
+    text = _handoff(tmp_path, pm.CLOSE)
+    assert "到不了任何交接阶段" in text

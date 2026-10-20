@@ -45,6 +45,7 @@ class LoadFact:
     parsed: bool
     missing: tuple[str, ...] = ()
     present: tuple[str, ...] = ()
+    output_dirs: tuple[str, ...] = ()
 
     @property
     def has_operator_stats(self) -> bool:
@@ -102,6 +103,11 @@ class StateProjection:
     # 可用事实
     profile_window_seconds: Any = None
     loads: tuple[LoadFact, ...] = ()
+    # 环境与资源的现场事实
+    service: dict[str, Any] = field(default_factory=dict)
+    noise: dict[str, Any] = field(default_factory=dict)
+    cann_auto_clone: bool | None = None
+    cann_clone_grant: Any = None
     candidates: tuple[dict[str, Any], ...] = ()
     candidates_total: int = 0
     selected: dict[str, Any] | None = None
@@ -176,7 +182,7 @@ def project(
     manifest = _json(round_dir / "profile_manifest.json")
     if manifest:
         proj.profile_window_seconds = manifest.get("window_seconds")
-        proj.loads = _loads(manifest)
+        proj.loads = _loads(manifest, round_dir)
 
     hotspots = _json(round_dir / "hotspots.json")
     if hotspots:
@@ -198,6 +204,17 @@ def project(
 
     proj.rounds = _rounds(run_dir, round_no)
     proj.effective = _json(run_dir / "state" / "effective_state.json")
+    proj.service = _service(run_dir)
+    proj.noise = _noise(run_dir)
+
+    # CANN 源码自动克隆的预授权状态。**现读而非让 AI 去现读**——投影本身就是现读，
+    # 而"禁止凭会话记忆断言授权状态"这条规则，由控制面直接给出值比叮嘱它去查更稳。
+    resolved = _json(run_dir / "baseline" / "resolved.json") or {}
+    tuning = resolved.get("tuning")
+    if isinstance(tuning, dict) and "cann_auto_clone" in tuning:
+        proj.cann_auto_clone = bool(tuning.get("cann_auto_clone"))
+    if hotspots:
+        proj.cann_clone_grant = hotspots.get("cann_clone_grant")
 
     if store is not None:
         _from_store(proj, store)
@@ -237,8 +254,13 @@ def _goal(intent: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _loads(manifest: dict[str, Any]) -> tuple[LoadFact, ...]:
-    """入：``manifest`` 采集清单。出：各负载的交付件事实。"""
+def _loads(manifest: dict[str, Any], round_dir: Path) -> tuple[LoadFact, ...]:
+    """入：``manifest`` 采集清单、``round_dir`` 本轮目录。出：各负载的交付件事实。
+
+    连 ``ASCEND_PROFILER_OUTPUT`` 的**物理路径**一并取出：rank 目录名带 PID 与
+    时间戳（如 ``rank0_16047_20261019082550393_ascend_pt``），不给路径的话 AI 要
+    自己 find 一阵——而这个事实投影手里本来就有。
+    """
     raw = manifest.get("loads")
     if not isinstance(raw, dict):
         return ()
@@ -262,9 +284,28 @@ def _loads(manifest: dict[str, Any]) -> tuple[LoadFact, ...]:
                         or []
                     )
                 ),
+                output_dirs=_output_dirs(round_dir, str(name)),
             )
         )
     return tuple(facts)
+
+
+def _output_dirs(round_dir: Path, load_name: str) -> tuple[str, ...]:
+    """入：``round_dir`` 本轮目录、``load_name`` 负载名。
+    出：该负载各 rank 的 ``ASCEND_PROFILER_OUTPUT`` 相对路径（相对 run 目录）。
+    """
+    raw = round_dir / "profiling" / load_name / "raw"
+    if not raw.is_dir():
+        return ()
+    found: list[str] = []
+    try:
+        for rank_dir in sorted(raw.iterdir()):
+            output = rank_dir / "ASCEND_PROFILER_OUTPUT"
+            if output.is_dir():
+                found.append(output.relative_to(round_dir.parent).as_posix())
+    except OSError:
+        return ()
+    return tuple(found)
 
 
 def _candidate(raw: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
@@ -332,6 +373,45 @@ def _rounds(run_dir: Path, round_no: int) -> tuple[RoundFact, ...]:
         if len(facts) >= MAX_ROUNDS:
             break
     return tuple(reversed(facts))
+
+
+def _service(run_dir: Path) -> dict[str, Any]:
+    """入：``run_dir`` run 目录。出：服务现场事实；未登记时为空字典。
+
+    归因基本只读文件，但**调优与回灌会真的碰服务**——那两个阶段的提示词里没有服务
+    事实是个缺口：AI 不知道服务在哪个端口、能不能发请求、能不能重启。租约由控制面
+    持有，故"可以用、不要停"这件事必须说清。
+    """
+    lease = _json(run_dir / "baseline" / "service_lease.json")
+    if not lease or not lease.get("pid"):
+        return {}
+    return {
+        "pid": lease.get("pid"),
+        "pgid": lease.get("pgid"),
+        "port": lease.get("port"),
+        "npu_devices": lease.get("npu_devices"),
+        "stop_command": lease.get("stop_command"),
+        "pid_namespace": lease.get("pid_namespace"),
+    }
+
+
+def _noise(run_dir: Path) -> dict[str, Any]:
+    """入：``run_dir`` run 目录。出：基线侧的噪声水平；无汇总时为空字典。
+
+    离散度决定了多大的差异才可归因。真机实测跨轮离散度可达 8.61%，意味着小于约 9%
+    的 E2E 差异无法与噪声区分——**这个数不投给 AI，它就会拿 5% 的提升当收益报**。
+    """
+    summary = _json(run_dir / "baseline" / "e2e" / "perf_summary.json")
+    if not summary:
+        return {}
+    spread = _number(summary.get("spread_pct"))
+    data: dict[str, Any] = {"rounds": summary.get("rounds")}
+    if spread is not None:
+        data["spread_pct"] = spread
+    loads = summary.get("host_loadavg_rounds")
+    if loads:
+        data["host_loadavg_rounds"] = loads
+    return data
 
 
 def _from_store(proj: StateProjection, store: StateStore) -> None:

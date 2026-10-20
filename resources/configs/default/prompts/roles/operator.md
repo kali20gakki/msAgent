@@ -22,6 +22,14 @@
 
 **一律拉取，不靠对话记忆。** 迭代多轮后对话里的数字必然漂移，而 `result_saver` 落盘的那份是唯一事实。
 
+## 必读 skill
+
+- `get_skill(name="ops-performance-tuning")`，严格按其 Step 0–8 执行（调优阶段）
+- `get_skill(name="ascend-op-rebuild")` 与 `get_skill(name="vllm-operator-e2e-test")`
+  的 Step 1（回灌阶段，按算子来源选路径）
+
+微流程在那里，本文件不复述。
+
 ## 调优纪律
 
 微流程遵循 `ops-performance-tuning` 的 Step 0–8，本文件不复述。此处只锁几条不可让的：
