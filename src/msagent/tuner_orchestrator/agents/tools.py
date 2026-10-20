@@ -1,18 +1,29 @@
 """把写入通道与只读通道包成按次绑定的工具目录。
 
 agent 经 ``run_tool(tool_name=..., tool_args=...)`` 调用这些工具，而 ``run_tool``
-从 ``runtime.context.tool_catalog`` 取目录——那是 ``ainvoke`` 的入参，故**目录是按次
-绑定的**，正好匹配"写入通道必须绑定到某个 run 与某个流程位置"这个要求。
+按名字在**运行时目录**里找——目录由 :mod:`..agents.runner` 在每次调起前后绑定与还原，
+故"写入通道必须绑定到某个 run 与某个流程位置"由构造保证，不靠提示词请它自觉。
+
+**目录从哪里取，是真机验出来的，不是推出来的。** 原本这里写的是"``run_tool`` 从
+``runtime.context.tool_catalog`` 取，而 context 是 ``ainvoke`` 的入参"。那句话错了：
+``runtime`` 要被注入，形参必须标注成 ``ToolRuntime``；而 ``tools/catalog/tools.py``
+里三个入口的形参是 ``runtime: Any = None``，**永远拿不到注入**，于是一律回落到
+``initializer.cached_tools_in_catalog``。命令行侧察觉不到，因为它往 context 里塞的
+正是那个回落值——两条路恰好同值，于是没人发现 context 这条从来没生效。真机第一次
+调起的表现是 ``get_tool('emit_intent')`` 返回 ``not found`` 外加一份 24 个工具的清单，
+里面 MCP 工具全在、控制面注入的四个全不在。接入点因此改成那个真正被读的目录。
 
 **不改 AgentFactory，也不起独立 MCP 进程。** Hyperloom 把 ``emit_intent`` 做成进程内
-MCP server，是因为 Claude Agent SDK 只接受经 MCP 注册的工具；msagent 的栈接受
-``BaseTool`` 列表，而 ``AgentContext.tool_catalog`` 就是那个入口。照搬 MCP 会引入一层
-专为绕开另一个 SDK 才需要的间接。
+MCP server，是因为 Claude Agent SDK 只接受经 MCP 注册的工具；msagent 的 ``run_tool``
+本身就是按名字取用的通用入口，只要名字在它读的那份目录里即可。
 
-**权限面由目录内容决定，不靠纪律。** ``run_tool`` 是通用执行入口，但它只能执行目录里
-有的东西——给 analyst 的目录里只放写入通道与三个只读工具，它就只能调这四个。
-critic 的目录为空（它只看传入的证据，不检索、不读文件），这一点由
-:func:`build_tool_catalog` 按角色描述构造时保证，而非写在提示词里请它自觉。
+**权限面不由这份目录决定。** 目录是 ``run_tool`` 的查找表，而绑定时是**并入**既有目录
+（MCP 与内置工具仍在）——analyst 做归因要用 msprof 那组 MCP 工具，抹掉它们会让它干不了
+活。角色真正的权限面在 agent 配置（``TunerAnalyst.yml`` 等）里，不在这里；此处只保证
+**写入路径只有一条**：``emit_intent`` 是目录里唯一能改状态的东西。
+
+每个工具都给显式 ``args_schema``：模型看到的参数表因此不含 ``runtime`` 这种内部形参，
+而 ``run_tool`` 多传的 ``runtime`` 会被 schema 校验滤掉（已验证），两边都不别扭。
 
 工具说明里就地展开契约（必填字段、封闭词表、约定落点），与交接提示词里的那份同源。
 这样 agent 读 ``get_tool`` 拿到的说明与它收到的提示词不会分叉。
@@ -21,6 +32,8 @@ critic 的目录为空（它只看传入的证据，不检索、不读文件）�
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+
+from pydantic import BaseModel, Field
 
 from msagent.tuner_orchestrator.agents import registry as reg
 from msagent.tuner_orchestrator.intents import channel as ich
@@ -62,17 +75,49 @@ def _emit_intent_description() -> str:
     )
 
 
+class _EmitIntentArgs(BaseModel):
+    """``emit_intent`` 的参数表。
+
+    显式给 schema（而非由签名推断）有两层作用：模型看到的参数表不含内部形参，
+    且 ``run_tool`` 多传的 ``runtime`` 会在校验时被滤掉。
+    """
+
+    intent_type: str = Field(description="intent 类型，取封闭词表中的一个")
+    payload: dict[str, Any] | None = Field(
+        default=None, description="该类型要求的字段；缺字段会被门禁拒并给出 hint"
+    )
+    evidence: list[str] | None = Field(default=None, description="引用的产物字段名列表")
+
+
+class _GetStateArgs(BaseModel):
+    """``get_state`` 的参数表（无参数）。"""
+
+
+class _GetArtifactArgs(BaseModel):
+    """``get_artifact`` 的参数表。"""
+
+    path: str = Field(description="相对 run 目录的产物路径；不接受绝对路径或 ..")
+
+
+class _WhyDeniedArgs(BaseModel):
+    """``why_denied`` 的参数表。"""
+
+    action_name: str | None = Field(
+        default=None, description="只看某个动作的拒绝记录；不给则看全部"
+    )
+
+
 def build_tool_catalog(
     role: str,
     *,
     channel: ich.IntentChannel,
 ) -> list[BaseTool]:
-    """按角色构造本次调起可用的工具目录。
+    """按角色构造本次调起可用的控制面工具。
 
     入：``role`` 角色名、``channel`` 已绑定到当前 run 与流程位置的写入通道。
-    出：``list[BaseTool]``；角色描述里没声明的工具不会出现在目录里。
+    出：``list[BaseTool]``；角色描述里没声明的工具不会出现在其中。
 
-    **目录为空是合法结果**（critic 即如此），不是构造失败——独立性要求它无工具。
+    **返回空列表是合法结果**（critic 即如此），不是构造失败——独立性要求它无工具。
     """
     from langchain_core.tools import StructuredTool
 
@@ -89,9 +134,7 @@ def build_tool_catalog(
             intent_type: str,
             payload: dict[str, Any] | None = None,
             evidence: list[str] | None = None,
-            runtime: Any = None,
         ) -> dict[str, Any]:
-            del runtime  # 位置由通道绑定，不从 runtime 取
             return channel.emit(intent_type, payload, evidence)
 
         tools.append(
@@ -99,13 +142,13 @@ def build_tool_catalog(
                 coroutine=_emit,
                 name="emit_intent",
                 description=_emit_intent_description(),
+                args_schema=_EmitIntentArgs,
             )
         )
 
     if "get_state" in allowed:
 
-        async def _get_state(runtime: Any = None) -> dict[str, Any]:
-            del runtime
+        async def _get_state() -> dict[str, Any]:
             return reader("state", {})
 
         tools.append(
@@ -117,13 +160,13 @@ def build_tool_catalog(
                     "有无算子级统计、选中候选、历史各轮裁决、缺失的事实清单。"
                     "**一律拉取，不靠对话记忆**——长上下文里数字必然漂移，而产物是唯一事实。"
                 ),
+                args_schema=_GetStateArgs,
             )
         )
 
     if "get_artifact" in allowed:
 
-        async def _get_artifact(path: str, runtime: Any = None) -> dict[str, Any]:
-            del runtime
+        async def _get_artifact(path: str) -> dict[str, Any]:
             return reader("artifact", {"path": path})
 
         tools.append(
@@ -135,15 +178,13 @@ def build_tool_catalog(
                     "不接受绝对路径、不含 `..`。JSON 会被解析后返回；过大的交付件会"
                     "返回大小与建议而不是内容。"
                 ),
+                args_schema=_GetArtifactArgs,
             )
         )
 
     if "why_denied" in allowed:
 
-        async def _why_denied(
-            action_name: str | None = None, runtime: Any = None
-        ) -> dict[str, Any]:
-            del runtime
+        async def _why_denied(action_name: str | None = None) -> dict[str, Any]:
             return reader("why_denied", {"action_name": action_name})
 
         tools.append(
@@ -154,6 +195,7 @@ def build_tool_catalog(
                     "读自己此前被拒的提案（rule + hint）。给 action_name 可只看某个"
                     "动作的。**连续撞同一条 rule 说明没在读 hint**。"
                 ),
+                args_schema=_WhyDeniedArgs,
             )
         )
 

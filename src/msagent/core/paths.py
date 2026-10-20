@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -220,7 +221,15 @@ class ProjectPaths:
         return payload if isinstance(payload, dict) else {}
 
     def _write_metadata(self, payload: Mapping[str, object]) -> None:
-        temp_file = self.metadata_file.with_name(f".{self.metadata_file.name}.{os.getpid()}.{id(self)}.tmp")
+        # Unique per call, not per instance: ``id(self)`` collides whenever the same
+        # ProjectPaths object writes twice concurrently, and CPython also reuses the
+        # address of a collected instance. Two writers sharing a temp name make one
+        # of them fail with ENOENT at rename time -- the other already renamed it
+        # away. Observed on a device as a first-run failure that never reproduced
+        # once the project directory existed.
+        temp_file = self.metadata_file.with_name(
+            f".{self.metadata_file.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        )
         try:
             temp_file.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2) + "\n",

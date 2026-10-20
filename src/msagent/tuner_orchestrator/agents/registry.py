@@ -175,7 +175,9 @@ class AgentOutcome:
     """
 
     ok: bool
-    turns: int = 0
+    # None 表示"没测到"而非 0 次：异常退出时拿不到消息列表，而"一步没跑"与"跑满
+    # 上限后被截断"的处置完全不同。记 0 会把后者伪装成前者
+    turns: int | None = None
     intents: int = 0
     accepted: int = 0
     denied: int = 0

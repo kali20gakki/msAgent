@@ -2,13 +2,16 @@
 
 **本模块是 ``tuner_orchestrator`` 里唯一依赖 agent 框架的地方。** 它把
 :class:`~msagent.tuner_orchestrator.agents.registry.AgentRequest` 交给 msagent 的
-bootstrap 栈：按角色取配置、建图、把按次绑定的工具目录塞进 ``AgentContext``、
-``ainvoke``、把结果归一成 :class:`AgentOutcome`。
+bootstrap 栈：按角色取配置、建图、把本次调起的控制面工具绑进 ``run_tool`` 读的那份
+目录、``ainvoke``、把结果归一成 :class:`AgentOutcome`。
 
-**未经真机验证。** 写它时本机没有 LLM 网关，故只能保证类型与假件单测通过；
-``create_graph`` 的实际行为、``AgentContext`` 的字段齐备性、``ainvoke`` 的返回结构
-都要在能跑的环境里冒烟一次才算数。所有不确定之处就地标了"未验证"，便于第一次真跑时
-照着核。
+**工具绑定的接入点是真机验出来的。** 第一版按 ``AgentContext.tool_catalog`` 注入，
+那条路不通：``tools/catalog/tools.py`` 里三个入口的形参写作 ``runtime: Any = None``，
+而 langchain 只给标注成 ``ToolRuntime`` 的形参做注入，故 ``runtime`` 恒为 None、
+目录恒回落到 ``initializer.cached_tools_in_catalog``。真机表现是 agent 反复
+``get_tool('emit_intent')`` 拿到 ``not found``，40 步耗尽后撞递归上限，一条 intent
+都没提。现在改为绑定那份**真正被读**的目录（见 :func:`_catalog_binding`），同时仍往
+context 里放一份——若将来核心把注入修好，两条路同值，不会分叉。
 
 **失败一律转成 ``ok=False``，不抛。** 协调器在交接阶段调它，抛异常会让整个 tick 崩掉，
 而那一步本该能退回人工接管。网关抖动、配置缺失、预算耗尽都属常态输入。
@@ -17,6 +20,8 @@ bootstrap 栈：按角色取配置、建图、把按次绑定的工具目录塞�
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -79,7 +84,8 @@ async def run_agent(
         )
 
     try:
-        context = _build_context(request, working_dir)
+        catalog = build_tool_catalog(request.role, channel=request.channel)
+        context = _build_context(request, working_dir, catalog)
         payload = {"messages": [{"role": "user", "content": request.prompt}]}
         config = {
             "configurable": {"thread_id": f"{request.phase}-r{request.round_no}"},
@@ -87,14 +93,19 @@ async def run_agent(
             # 这层防单次调起失控，预算那层防整体超支
             "recursion_limit": request.max_turns,
         }
-        # 未验证：ainvoke 的返回结构（取 messages 数作 turns 是按 CLI 侧的用法推的）
-        result = await graph.ainvoke(payload, config, context=context)
+        # 绑定必须在建图之后：``create_graph`` 结束时会重写那份目录，先绑会被覆盖
+        with _catalog_binding(catalog):
+            result = await graph.ainvoke(payload, config, context=context)
         turns = len(result.get("messages", []) or []) if isinstance(result, dict) else 0
     except Exception as exc:
         counts = _delta(before, _channel_counts(request.channel))
         return reg.AgentOutcome(
             ok=False,
             error=f"运行失败（{type(exc).__name__}: {exc}）",
+            # turns 留空而非记 0：异常路径上拿不到 messages，而"没跑"与"跑了很多步
+            # 之后撞上限"的处置完全不同。真机第一次就撞上了这个歧义——40 步图执行
+            # 报成了 turns: 0
+            turns=None,
             intents=counts["intents"],
             accepted=counts["accepted"],
             denied=counts["denied"],
@@ -115,6 +126,31 @@ async def run_agent(
     )
 
 
+@contextmanager
+def _catalog_binding(tools: list[Any]) -> Iterator[None]:
+    """把控制面工具并入 ``run_tool`` 读的那份目录，退出时还原。
+
+    入：``tools`` 本次调起的控制面工具。出：无（上下文管理器）。
+
+    **并入而非替换**：MCP 与内置工具仍须可达——analyst 做归因要用 msprof 那组 MCP
+    工具。同名者以本次绑定为准（控制面的 ``emit_intent`` 不该被同名工具遮蔽）。
+
+    **退出时还原**，因为 ``initializer`` 是进程级单例：不还原会让下一次调起继续看到
+    上一次的通道，而那条通道绑的是上一个阶段与轮号。还原到"绑定前的那份"而不是清空，
+    否则命令行侧在同进程里会丢掉自己的目录。
+    """
+    from msagent.cli.bootstrap.initializer import initializer
+
+    before = list(getattr(initializer, "cached_tools_in_catalog", []) or [])
+    names = {getattr(item, "name", "") for item in tools}
+    merged = [item for item in before if getattr(item, "name", "") not in names]
+    initializer.cached_tools_in_catalog = merged + list(tools)
+    try:
+        yield
+    finally:
+        initializer.cached_tools_in_catalog = before
+
+
 async def _create_graph(agent_name: str, working_dir: Path) -> tuple[Any, Any]:
     """入：``agent_name`` 配置名、``working_dir`` 解析根。出：``(图, 清理回调)``。
 
@@ -128,18 +164,22 @@ async def _create_graph(agent_name: str, working_dir: Path) -> tuple[Any, Any]:
     )
 
 
-def _build_context(request: reg.AgentRequest, working_dir: Path) -> Any:
-    """入：``request`` 调起输入、``working_dir`` 解析根。出：``AgentContext``。
+def _build_context(
+    request: reg.AgentRequest, working_dir: Path, catalog: list[Any]
+) -> Any:
+    """入：``request`` 调起输入、``working_dir`` 解析根、``catalog`` 本次的控制面工具。
+    出：``AgentContext``。
 
-    **工具目录在这里按次绑定**：``run_tool`` 从 ``runtime.context.tool_catalog`` 取，
-    而 context 是 ``ainvoke`` 的入参，故同一个 agent 配置在不同 run、不同阶段拿到的
-    是不同的通道——"阶段由控制面给定"由构造保证，不靠提示词请它自觉。
+    这里放的 ``tool_catalog`` **当前不被工具侧读到**（见模块说明：注入要求形参标注
+    ``ToolRuntime``）。仍然放，是为了两条路同值：核心若把注入修好，``run_tool`` 从
+    context 取到的与 :func:`_catalog_binding` 绑的是同一份，不会出现"看哪条路取决于
+    版本"。工具真正的可达性由那个绑定保证。
     """
     from msagent.agents.context import AgentContext
 
     return AgentContext(
         working_dir=Path(working_dir).resolve(),
-        tool_catalog=build_tool_catalog(request.role, channel=request.channel),
+        tool_catalog=catalog,
     )
 
 

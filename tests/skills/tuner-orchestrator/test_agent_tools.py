@@ -363,3 +363,222 @@ def test_intent_counts_come_from_the_event_stream(run):
     )
     delta = rn._delta(before, rn._channel_counts(channel))  # noqa: SLF001
     assert delta == {"intents": 2, "accepted": 1, "denied": 1}
+
+
+# ------------------------- 工具可达性：经 msagent 真实的 run_tool 这条路
+#
+# 这一组是真机那次空转换来的。原本这里只验了"目录按角色构造对不对"，而 agent 实际
+# 拿到工具走的是另一条路：它调 `get_tool`/`run_tool`，那两个入口按名字在自己读的那份
+# 目录里找。目录构造得再对，只要没进那份目录，agent 就一个都调不到——真机表现是
+# `get_tool('emit_intent')` 返回 not found 外加一份 24 个工具的清单（MCP 全在、控制面
+# 四个全不在），40 步全耗在反复重试上，一条 intent 都没提。
+#
+# 故这几条用例一律经 `msagent.tools.catalog.tools` 的真实入口断言，不手搭查找逻辑：
+# 手搭等于再造一个不保真的夹具，而那正是上次漏掉的东西。
+
+
+@pytest.mark.asyncio
+async def test_control_plane_tools_are_reachable_through_the_real_run_tool(run):
+    """绑定后，``get_tool`` 找得到 ``emit_intent``，``run_tool`` 调得通。
+
+    **这是真机断掉的那一跳。** 断言经真实入口，且 ``runtime`` 传 None——真机就是
+    None（注入要求形参标注 ``ToolRuntime``，而那三个入口写的是 ``Any = None``）。
+    """
+    import json as _json
+
+    from msagent.tools.catalog.tools import get_tool, run_tool
+    from msagent.tuner_orchestrator.agents import runner as rn
+
+    run_dir, store = run
+    catalog, channel = build_catalog(run_dir, store, "analyst")
+
+    with rn._catalog_binding(catalog):  # noqa: SLF001
+        schema = _json.loads(
+            await get_tool.ainvoke({"tool_name": "emit_intent", "runtime": None})
+        )
+        assert schema.get("name") == "emit_intent", schema
+        answer = await run_tool.ainvoke(
+            {
+                "tool_name": "emit_intent",
+                "tool_args": {
+                    "intent_type": im.PROPOSE_ACTION,
+                    "payload": {"action_name": "attribution.analyze"},
+                    "evidence": ["profile_manifest"],
+                },
+                "runtime": None,
+            }
+        )
+    assert answer["accepted"] and answer["kind"] == "attribution.analyze"
+    assert len(channel.pending) == 1
+
+
+@pytest.mark.asyncio
+async def test_unbound_control_plane_tools_are_not_reachable(run):
+    """不绑定时 ``get_tool`` 找不到——这条钉住上面那条不是恒真。
+
+    没有它，第一条用例在"绑定其实没生效"时也会通过（若目录恰好从别处可达）。
+    """
+    import json as _json
+
+    from msagent.tools.catalog.tools import get_tool
+
+    answer = _json.loads(
+        await get_tool.ainvoke({"tool_name": "emit_intent", "runtime": None})
+    )
+    assert "not found" in answer.get("error", ""), answer
+
+
+@pytest.mark.asyncio
+async def test_binding_keeps_the_existing_catalog_reachable(run):
+    """绑定是并入而非替换：MCP 与内置工具仍须可达。
+
+    analyst 做归因要用 msprof 那组 MCP 工具，抹掉它们会让它干不了活——而表现不是
+    报错，是它绕路去猜。
+    """
+    from msagent.cli.bootstrap.initializer import initializer
+    from msagent.tools.catalog.tools import fetch_tools
+    from msagent.tuner_orchestrator.agents import runner as rn
+
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "analyst")
+    sentinel = tool_named(catalog, "get_state")  # 借个真工具冒充既有目录项
+    sentinel.name = "msprof-mcp_pretend"
+
+    before = list(initializer.cached_tools_in_catalog)
+    initializer.cached_tools_in_catalog = [sentinel]
+    try:
+        with rn._catalog_binding(catalog):  # noqa: SLF001
+            names = (
+                await fetch_tools.ainvoke({"pattern": ".*", "runtime": None})
+            ).splitlines()
+        assert "msprof-mcp_pretend" in names
+        assert "emit_intent" in names
+    finally:
+        initializer.cached_tools_in_catalog = before
+
+
+def test_binding_is_restored_even_when_the_invocation_raises(run):
+    """绑定在异常路径上也要还原。
+
+    ``initializer`` 是进程级单例：不还原会让下一次调起继续看到上一次的通道，而那条
+    通道绑的是上一个阶段与轮号——提交会落到错误的位置上，且不会报错。
+    """
+    from msagent.cli.bootstrap.initializer import initializer
+    from msagent.tuner_orchestrator.agents import runner as rn
+
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "analyst")
+    before = list(initializer.cached_tools_in_catalog)
+    with pytest.raises(RuntimeError):
+        with rn._catalog_binding(catalog):  # noqa: SLF001
+            assert len(initializer.cached_tools_in_catalog) == len(before) + len(
+                catalog
+            )
+            raise RuntimeError("boom")
+    assert initializer.cached_tools_in_catalog == before
+
+
+def test_control_plane_tool_shadows_a_same_named_one(run):
+    """同名时以控制面的为准——写入路径不该被同名工具遮蔽。"""
+    from msagent.cli.bootstrap.initializer import initializer
+    from msagent.tuner_orchestrator.agents import runner as rn
+
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "analyst")
+    impostor = tool_named(build_catalog(run_dir, store, "operator")[0], "get_state")
+    impostor.name = "emit_intent"
+
+    before = list(initializer.cached_tools_in_catalog)
+    initializer.cached_tools_in_catalog = [impostor]
+    try:
+        with rn._catalog_binding(catalog):  # noqa: SLF001
+            bound = [
+                t
+                for t in initializer.cached_tools_in_catalog
+                if getattr(t, "name", "") == "emit_intent"
+            ]
+            assert len(bound) == 1
+            assert bound[0] is tool_named(catalog, "emit_intent")
+    finally:
+        initializer.cached_tools_in_catalog = before
+
+
+def test_emit_intent_schema_hides_internal_params(run):
+    """模型看到的参数表只有契约字段，没有内部形参。
+
+    ``run_tool`` 会多传一个 ``runtime``；显式 schema 让它在校验时被滤掉，同时模型
+    读 ``get_tool`` 不会看到一个它填不出来的参数（它会尝试填，然后失败）。
+    """
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "analyst")
+    props = tool_named(catalog, "emit_intent").tool_call_schema.model_json_schema()[
+        "properties"
+    ]
+    assert sorted(props) == ["evidence", "intent_type", "payload"]
+
+
+@pytest.mark.asyncio
+async def test_run_tool_passing_runtime_does_not_break_the_tools(run):
+    """``run_tool`` 多传 ``runtime`` 时每个控制面工具都照常工作。
+
+    逐个过一遍而不是只过 ``emit_intent``：schema 写错的是哪个工具，表现都一样
+    （agent 调一次失败一次），而只验一个查不出另外三个。
+    """
+    from msagent.tools.catalog.tools import run_tool
+    from msagent.tuner_orchestrator.agents import runner as rn
+
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "analyst")
+    args = {
+        "get_state": {},
+        "get_artifact": {"path": "round-1/nope.json"},
+        "why_denied": {},
+    }
+    with rn._catalog_binding(catalog):  # noqa: SLF001
+        for name, tool_args in args.items():
+            answer = await run_tool.ainvoke(
+                {"tool_name": name, "tool_args": tool_args, "runtime": None}
+            )
+            assert isinstance(answer, dict), f"{name} 返回了 {answer!r}"
+            assert "error" not in answer or "not found" not in str(answer["error"]), (
+                f"{name} 没进目录"
+            )
+
+
+@pytest.mark.asyncio
+async def test_failed_invocation_reports_unknown_turns(run, monkeypatch):
+    """异常退出时 ``turns`` 留空而非记 0。
+
+    真机第一次就撞上了这个歧义：40 步图执行后撞递归上限，报成 ``turns: 0``，读的人
+    无法区分"一步没跑"与"跑满上限被截断"。两者的处置完全不同——前者查装配，后者查
+    提示词与工具可达性。
+    """
+    from msagent.tuner_orchestrator.agents import runner as rn
+
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+
+    class _Boom:
+        async def ainvoke(self, *args, **kwargs):
+            raise RuntimeError("Recursion limit of 40 reached")
+
+    async def _fake_graph(agent_name, working_dir):
+        async def _cleanup() -> None:
+            return None
+
+        return _Boom(), _cleanup
+
+    monkeypatch.setattr(rn, "_create_graph", _fake_graph)
+    request = reg.AgentRequest(
+        role="analyst",
+        phase=pm.ATTRIBUTION,
+        round_no=1,
+        prompt="x",
+        run_dir=run_dir,
+        channel=channel,
+        reader=channel.reader,
+    )
+    outcome = await rn.run_agent(request, working_dir=run_dir.parent)
+    assert outcome.ok is False
+    assert outcome.turns is None, "异常路径上不该报一个测不到的步数"
+    assert "Recursion limit" in outcome.error
