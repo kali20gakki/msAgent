@@ -84,18 +84,57 @@ def under_prefix(path: str, prefix: str) -> bool:
         return False
 
 
+def resolve_python(env_cmd: str | None) -> tuple[str, list[str]]:
+    """挑一个装着 AISBench 的解释器。
+
+    入：``env_cmd`` 环境激活命令（给定时在其中查找）。
+    出：``(选定的解释器, 探测过的候选列表)``。
+
+    **不要默认成裸 "python"。** 裸名靠 PATH 解析，于是"AISBench 装没装"这个事实
+    取决于调用方的 PATH 顺序：真机上曾因给 PATH 前置了另一个虚拟环境的 bin 目录，
+    同一份环境、同一份代码，检查结论从通过翻成不通过，而排查方向完全指向别处。
+
+    候选顺序的依据是 **ais_bench 可执行文件的同目录解释器一定装着它**——这比依赖
+    PATH 顺序可靠。一个都探不到时退回 ``python3``，由后续检查项如实报告问题。
+    """
+    candidates: list[str] = []
+    code, out = run(["bash", "-lc", "command -v ais_bench"], env_cmd)
+    if code == 0 and out.strip():
+        bin_dir = os.path.dirname(out.strip().splitlines()[-1])
+        candidates += [os.path.join(bin_dir, name) for name in ("python3", "python")]
+    candidates += ["python3", "python"]
+
+    probed: list[str] = []
+    for candidate in candidates:
+        if candidate in probed:
+            continue
+        probed.append(candidate)
+        code, _ = run([candidate, "-c", "import ais_bench"], env_cmd)
+        if code == 0:
+            return candidate, probed
+    return "python3", probed
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check AISBench runtime environment")
     parser.add_argument("--env-cmd", default=None,
                         help="AISBench 环境激活命令（如 'conda activate ais_bench'）；缺省检查当前环境")
-    parser.add_argument("--python", default="python",
-                        help="用于检查的 python 解释器（默认 python）")
+    parser.add_argument("--python", default=None,
+                        help="用于检查的 python 解释器；缺省时自动探测（优先 ais_bench 同目录的解释器，"
+                             "再退回 PATH 里的 python3/python）。不要依赖 PATH 顺序")
     args = parser.parse_args()
+
+    probed: list[str] = []
+    if not args.python:
+        args.python, probed = resolve_python(args.env_cmd)
 
     result = {
         "ok": False,
         "env_cmd": args.env_cmd,
         "python": args.python,
+        # 探测过哪些候选：结论不通过时第一个要问的就是"查的是哪个 python"，
+        # 而这个事实事后无法复原
+        "python_probed": probed,
         "python_version": None,
         "version_supported": False,
         "package_installed": False,

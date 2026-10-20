@@ -97,6 +97,37 @@ class PlanContext:
         """出：本轮内下一个任务的序号（用于生成任务标识）。"""
         return len(self.store.tasks_by_round(self.round_no)) + 1
 
+    def metrics_all(self, kind: str) -> list[dict[str, Any]]:
+        """入：``kind`` 任务类型。出：本阶段本轮内该类型各次成功执行的指标列表。
+
+        **前序任务的结论要从这里取，不要从 run 级参数取。** run 级参数由命令行给出，
+        没有哪一步会往里回写；而执行器的结论（精度是否通过、哪轮有失败请求）记在
+        任务行的指标里。曾因混淆这两者使 ``precision_pass`` 恒为假——它由
+        ``report.golden_compare`` 算出，却从 run 级参数读，于是每轮都被记成精度回归。
+        """
+        result: list[dict[str, Any]] = []
+        for row in self.store.tasks_by_state("succeeded"):
+            if row.get("phase") != self.phase:
+                continue
+            if int(row.get("round_no") or 0) != self.round_no:
+                continue
+            if row.get("kind") != kind:
+                continue
+            metrics = self.store.task_metrics(row["task_id"])
+            if metrics:
+                result.append(metrics)
+        return result
+
+    def metric(self, kind: str, key: str, default: Any = None) -> Any:
+        """入：``kind`` 任务类型、``key`` 指标名、``default`` 缺省值。
+        出：该类型最后一次成功执行的该项指标。
+        """
+        records = self.metrics_all(kind)
+        for metrics in reversed(records):
+            if key in metrics:
+                return metrics[key]
+        return default
+
     def task(
         self,
         kind: str,
@@ -181,10 +212,10 @@ def _preflight(context: PlanContext) -> list[Task]:
         return [
             context.task(
                 "env.check_aisbench",
-                {
-                    "env_cmd": context.params.get("env_cmd"),
-                    "python": context.params.get("aisbench_python"),
-                },
+                # 环境激活命令与解释器取自已解析配置的 aisbench 段，由执行器就地
+                # 探测与取用。此前这两项只从 run 级参数读，而参数没有产出方——
+                # 用户在 e2e_config.yaml 里配的 env_cmd 从未生效过。
+                {"resolved": context.resolved},
             )
         ]
     return []
@@ -335,13 +366,31 @@ def _profile(context: PlanContext) -> list[Task]:
     return []
 
 
+def _golden_index(scope: str) -> str:
+    """入：``scope`` 范围目录名（``baseline`` 或 ``round-N``）。
+    出：该范围下 golden 清单的相对路径。
+
+    路径由 ``bench.golden`` 固定落在 ``<范围>/e2e/accuracy/golden.json``，故可直接
+    推算——此前它从 run 级参数读（``golden_baseline_index``），而那个参数没有产出方，
+    于是整个精度比对分支**永远不会被规划**，连带使 EV-2 恒假、E2E_VALIDATE 过不去。
+    """
+    return f"{scope}/e2e/accuracy/golden.json"
+
+
 def _e2e_validate(context: PlanContext) -> list[Task]:
     """E2E_VALIDATE：同口径复测 → 汇总 → 精度比对 → 折算报告 → 轮次摘要。
 
     轮次摘要必须最后组装：它要汇总前面全部结果，且它就是判定阶段的唯一输入。
+
+    **各项结论一律取自前序任务的指标或冻结输入，不从 run 级参数取。** 判定字段
+    （精度是否通过、服务是否稳定、口径是否可比）都有确定的产出方：精度来自
+    ``report.golden_compare``、服务稳定性来自各轮 ``bench.perf``、口径一致性来自
+    冻结输入的逐字段比对。从 run 级参数读等于让它们恒为缺省值，而缺省值会静默
+    决定裁决。
     """
     resolved = context.resolved
     bench_params = {"resolved": resolved, "scope": context.round_no}
+    run_dir = context.store.run_dir
 
     perf_done = context.count("bench.perf")
     if perf_done < PERF_ROUNDS:
@@ -355,28 +404,36 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
     if not context.done("bench.aggregate"):
         return [context.task("bench.aggregate", {"scope": context.round_no})]
 
-    if not context.done("report.golden_compare"):
-        baseline_index = context.params.get("golden_baseline_index")
-        if baseline_index:
-            dataset = context.params.get("custom_dataset_path")
-            if dataset and not context.done("bench.golden"):
-                return [
-                    context.task(
-                        "bench.golden",
-                        {**bench_params, "custom_dataset_path": dataset},
-                        resources=["service"],
-                    )
-                ]
+    # 精度比对：基线侧有 golden 清单才做（无 golden 数据集时基线侧也没跑，
+    # 两侧对称）。本轮侧的清单由 bench.golden 落在同构位置。
+    baseline_index = _golden_index("baseline")
+    if (run_dir / baseline_index).is_file() and not context.done(
+        "report.golden_compare"
+    ):
+        dataset = context.params.get("custom_dataset_path")
+        if dataset and not context.done("bench.golden"):
             return [
                 context.task(
-                    "report.golden_compare",
-                    {
-                        "round_no": context.round_no,
-                        "baseline": baseline_index,
-                        "optimized": context.params.get("golden_round_index"),
-                    },
+                    "bench.golden",
+                    {**bench_params, "custom_dataset_path": dataset},
+                    resources=["service"],
                 )
             ]
+        round_index = _golden_index(f"round-{context.round_no}")
+        return [
+            context.task(
+                "report.golden_compare",
+                {
+                    "round_no": context.round_no,
+                    "baseline": str(run_dir / baseline_index),
+                    "optimized": (
+                        str(run_dir / round_index)
+                        if (run_dir / round_index).is_file()
+                        else None
+                    ),
+                },
+            )
+        ]
 
     if not context.done("report.projection"):
         projection_params = context.params.get("projection")
@@ -395,22 +452,63 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
                 "report.round_summary",
                 {
                     "round_no": context.round_no,
-                    "candidates_remaining": context.params.get(
-                        "candidates_remaining", 0
+                    "resolved": resolved,
+                    # 剩余候选数来自本轮候选池（冻结输入按 hotspots.json 算出），
+                    # 不从 run 级参数取——取不到时写 0 会立刻触发"候选耗尽"停止
+                    "candidates_remaining": _candidates_remaining(context),
+                    # 精度结论由精度比对任务算出
+                    "precision_pass": context.metric(
+                        "report.golden_compare", "precision_pass"
                     ),
-                    "precision_pass": context.params.get("precision_pass"),
-                    "service_stable": context.params.get("service_stable", True),
-                    "comparable": context.params.get("comparable", True),
+                    "service_stable": _service_stable(context),
+                    # 口径一致性由冻结输入逐字段比对得出（EV-1 同源）
+                    "comparable": bool(context.inputs.get("bench_lock_match", True)),
                 },
             )
         ]
     return []
 
 
+def _candidates_remaining(context: PlanContext) -> int:
+    """入：``context`` 规划上下文。出：本轮剩余可落地候选数。
+
+    取自冻结输入里按 ``hotspots.json`` 算出的待处理候选数。漏填会使"候选耗尽"的
+    停止条件在第一轮就触发，整个 run 当即收尾。
+    """
+    value = context.inputs.get("candidates_pending")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    override = context.params.get("candidates_remaining")
+    return override if isinstance(override, int) else 0
+
+
+def _service_stable(context: PlanContext) -> bool:
+    """入：``context`` 规划上下文。出：本轮复测期间服务是否稳定。
+
+    判据是各轮 perf 都没有失败请求。**缺指标时判不稳定而非稳定**——"没测到失败"
+    与"测到没有失败"是两件事，而把前者当后者会让服务抖动的那轮照样进入判定。
+    """
+    records = context.metrics_all("bench.perf")
+    if not records:
+        return False
+    for metrics in records:
+        failed = metrics.get("failed_requests")
+        if failed is None or (isinstance(failed, (int, float)) and failed > 0):
+            return False
+    return True
+
+
 def _decide(context: PlanContext) -> list[Task]:
     """DECIDE：执行判定。
 
-    判定只读产物、不改状态，故可安全重算；但一轮只需一次，重复执行无意义。
+    判定一轮只需一次，重复执行无意义。
+
+    **声明 ``state_write`` 副作用，使其不参与幂等复用。** 判定虽是对产物的纯计算，
+    但幂等键只覆盖动作参数，不覆盖它读的那些磁盘产物——而 ``ROLLBACK → DECIDE``
+    是合法迁移，同一轮里第二次判定的参数与第一次完全相同。若允许复用，第二次会
+    拿回上一次那条"回退"结论，再次路由到 ROLLBACK，在两阶段间来回弹。这与真机
+    第 17 轮"复用了一个并不存在的运行中服务"是同一类：**幂等的前提是输入全在键
+    里，读磁盘的动作不满足这个前提**。
     """
     if not context.done("decide.evaluate"):
         return [
@@ -421,6 +519,7 @@ def _decide(context: PlanContext) -> list[Task]:
                     "max_rounds": context.params.get("max_rounds"),
                     "target_gain_pct": context.params.get("target_gain_pct"),
                 },
+                side_effects=["state_write"],
             )
         ]
     return []

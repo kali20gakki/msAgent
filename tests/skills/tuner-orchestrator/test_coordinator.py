@@ -311,10 +311,14 @@ def make_plan_context(
     done: list[tuple[str, int]] | None = None,
     params: dict[str, Any] | None = None,
     inputs: dict[str, Any] | None = None,
+    metrics: dict[str, dict[str, Any]] | None = None,
 ) -> handlers.PlanContext:
     """入：``phase`` 阶段、``round_no`` 轮号、``done`` 已成功任务（类型与次数）、
-    ``params`` run 级参数、``inputs`` 冻结输入。
+    ``params`` run 级参数、``inputs`` 冻结输入、``metrics`` 按类型预置的任务指标。
     出：:class:`handlers.PlanContext`，其进度由 ``done`` 预置。
+
+    ``metrics`` 让用例能模拟"前序任务算出了什么"——规划器从任务指标取前序结论，
+    而不是从 run 级参数取，故不预置指标的用例看到的是"结论尚未产出"。
     """
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir(exist_ok=True)
@@ -336,6 +340,8 @@ def make_plan_context(
                 }
             )
             store.update_task(task_id, state="succeeded")
+            if metrics and kind in metrics:
+                store.record_task_metrics(task_id, metrics[kind])
     # 默认视服务存活：BASELINE 规划现在依赖它，而多数用例不关心该维度
     merged_inputs = {"service_healthy": True, "serve_pid_present": True}
     merged_inputs.update(inputs or {})
@@ -1359,3 +1365,183 @@ def test_redeploy_absorption_rejects_unverified_result(tmp_path):
 def test_handoff_required_fields_cover_every_handoff_phase(tmp_path):
     """每个交接阶段都须声明必填字段清单——缺了就没有契约可报给 AI 会话。"""
     assert handlers.HANDOFF_PHASES <= set(Coordinator.HANDOFF_REQUIRED_FIELDS)
+
+
+# ------------------------------------------- E2E_VALIDATE 的判定字段来源
+
+
+def _write_golden_index(run_dir: Path, scope: str) -> None:
+    """出：无（在给定范围下落一份 golden 清单，形态与 bench.golden 一致）。"""
+    path = run_dir / scope / "e2e" / "accuracy" / "golden.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"mode": "golden", "predictions": ["p0.jsonl"]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def test_e2e_validate_plans_golden_compare_when_baseline_has_one(tmp_path):
+    """基线侧有 golden 清单时必须规划精度比对。
+
+    此前比对分支由 run 级参数 `golden_baseline_index` 把门，而那个参数没有产出方，
+    于是比对**永远不会被规划**——连带使 EV-2（本轮 golden 产物存在）恒假，
+    E2E_VALIDATE 过不去。清单路径由 bench.golden 固定落点推算即可。
+    """
+    done = [("bench.perf", handlers.PERF_ROUNDS), ("bench.aggregate", 1)]
+    context = make_plan_context(tmp_path, pm.E2E_VALIDATE, done=done)
+    _write_golden_index(context.store.run_dir, "baseline")
+    planned = kinds_of(handlers.plan_tasks(context))
+    context.store.close()
+    assert planned == ["report.golden_compare"]
+
+
+def test_e2e_validate_runs_round_golden_before_comparing(tmp_path):
+    """给了数据集时先跑本轮 golden，再比对——比对需要两侧产物。"""
+    done = [("bench.perf", handlers.PERF_ROUNDS), ("bench.aggregate", 1)]
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        done=done,
+        params={"custom_dataset_path": "/data/golden.jsonl"},
+    )
+    _write_golden_index(context.store.run_dir, "baseline")
+    planned = kinds_of(handlers.plan_tasks(context))
+    context.store.close()
+    assert planned == ["bench.golden"]
+
+
+def test_e2e_validate_skips_golden_compare_without_baseline_golden(tmp_path):
+    """基线侧没有 golden 清单时不比对——两侧对称，单侧比对无意义。"""
+    done = [("bench.perf", handlers.PERF_ROUNDS), ("bench.aggregate", 1)]
+    context = make_plan_context(tmp_path, pm.E2E_VALIDATE, done=done)
+    planned = kinds_of(handlers.plan_tasks(context))
+    context.store.close()
+    assert "report.golden_compare" not in planned
+
+
+def test_round_summary_takes_precision_from_the_compare_task(tmp_path):
+    """精度结论取自精度比对任务的指标，不取自 run 级参数。
+
+    `precision_pass` 由 `report.golden_compare` 算出；而它此前从 run 级参数读，
+    参数无人回写，`bool(None)` 恒为假——于是每轮都被记成精度回归，而"精度回归"
+    是三条回退触发之一，**每轮都会被判回退**。
+    """
+    done = [
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+        ("report.golden_compare", 1),
+    ]
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        done=done,
+        metrics={
+            "report.golden_compare": {"precision_pass": True},
+            "bench.perf": {"failed_requests": 0},
+        },
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "report.round_summary"
+    assert task.params["precision_pass"] is True
+
+
+def test_round_summary_marks_service_unstable_on_failed_requests(tmp_path):
+    """任一轮 perf 有失败请求即判服务不稳。"""
+    done = [
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+        ("report.golden_compare", 1),
+    ]
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        done=done,
+        metrics={"bench.perf": {"failed_requests": 3}},
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.params["service_stable"] is False
+
+
+def test_round_summary_treats_missing_stability_metric_as_unstable(tmp_path):
+    """缺稳定性指标时判不稳，不假定稳定。
+
+    "没测到失败"与"测到没有失败"是两件事；把前者当后者会让服务抖动的那轮照样
+    进入判定。
+    """
+    done = [
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+        ("report.golden_compare", 1),
+    ]
+    context = make_plan_context(tmp_path, pm.E2E_VALIDATE, done=done)
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.params["service_stable"] is False
+
+
+def test_round_summary_takes_comparability_from_frozen_inputs(tmp_path):
+    """口径是否可比取自冻结输入的逐字段比对结果（与 EV-1 同源）。"""
+    done = [
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+        ("report.golden_compare", 1),
+    ]
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        done=done,
+        inputs={"bench_lock_match": False},
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.params["comparable"] is False
+
+
+def test_round_summary_takes_candidates_remaining_from_hotspots(tmp_path):
+    """剩余候选数取自本轮候选池，不取自 run 级参数。
+
+    取不到时写 0 会立刻触发"候选耗尽"，整个 run 在第一轮就收尾。
+    """
+    done = [
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+        ("report.golden_compare", 1),
+    ]
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        done=done,
+        inputs={"candidates_pending": 7},
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.params["candidates_remaining"] == 7
+
+
+def test_round_summary_passes_resolved_for_bench_lock(tmp_path):
+    """轮次摘要须拿到已解析配置才能写本轮度量口径（EV-1 的比对对象）。"""
+    done = [
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+        ("report.golden_compare", 1),
+    ]
+    context = make_plan_context(tmp_path, pm.E2E_VALIDATE, done=done)
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.params["resolved"] == RESOLVED
+
+
+def test_plan_context_metric_reads_latest_succeeded_task(tmp_path):
+    """前序结论从任务指标读取，多次执行取最后一次。"""
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        done=[("bench.perf", 2)],
+        metrics={"bench.perf": {"failed_requests": 0}},
+    )
+    assert context.metric("bench.perf", "failed_requests") == 0
+    assert len(context.metrics_all("bench.perf")) == 2
+    assert context.metric("bench.perf", "nope", "fallback") == "fallback"
+    context.store.close()

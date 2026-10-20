@@ -54,6 +54,10 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 #   # AISBench 环境激活命令（AISBench 要求 Python 3.10-3.12，通常独立 conda 环境）；
 #   # 空 = 当前环境。先用 scripts/check_aisbench_env.py --env-cmd "<命令>" 复核通过
 #   env_cmd: "conda activate ais_bench"
+#   # AISBench 所在的 python 解释器（绝对路径）。留空 = 控制面自动探测：
+#   # 优先 ais_bench 可执行文件的同目录解释器，再退回 PATH 里的 python3/python。
+#   # 仅在自动探测选错时才需显式指定——不要靠调整 PATH 来影响它。
+#   python: "/usr/local/python3.12.13/bin/python3"
 #   # AISBench 输出根目录（每轮运行在其下建时间戳子目录）
 #   work_dir: "./aisbench_out"
 #   # golden prompts 数据集（qa 类型 jsonl，格式见 assets/golden_prompts.example.jsonl）；

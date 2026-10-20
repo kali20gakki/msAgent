@@ -22,8 +22,11 @@ from msagent.tuner_orchestrator.executors.base import (
     ERROR_CONTRACT,
     ERROR_ENVIRONMENT,
     ExecutorDeps,
+    aisbench_candidates,
+    aisbench_env,
     artifact,
     failed,
+    probe_aisbench,
     probe_torch_npu,
     succeeded,
     torch_npu_candidates,
@@ -226,16 +229,40 @@ def _port_available(port: int) -> bool:
 def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """核对 AISBench 运行环境。
 
-    入：``context.task.params`` 支持 ``env_cmd``（执行前需 source 的环境脚本）与
-    ``python``（AISBench 使用的解释器）。
-    出：成功时指标记录检查通过；不通过时判失败，类别为环境问题（不重试，需人工处置）。
+    入：``context.task.params`` 支持 ``resolved``（已解析配置，缺省时从
+    ``baseline/resolved.json`` 读取）、``env_cmd``（环境激活命令）与 ``python``
+    （AISBench 使用的解释器）；后两者显式给出时优先，否则取自配置的 ``aisbench`` 段。
+    出：成功时指标记录检查通过与实际使用的解释器；不通过时仍按成功落盘（结论并入
+    预检报告，由 PF-7 决定是否放行）。
+
+    **解释器显式探测，不交给 PATH。** 检查脚本原先把 ``--python`` 默认成裸
+    ``"python"``，于是"AISBench 装没装"取决于调用方的 PATH 顺序：真机上曾因给 PATH
+    前置了另一个虚拟环境的 bin 目录，同一份环境、同一份代码，PF-7 从通过翻成不通过，
+    而排查方向完全指向别处。此处先逐个候选探测 ``import ais_bench``，把**探到的绝对
+    路径**传给检查脚本，并随报告落盘——与 PF-9 对 torch_npu 的处置同一手法。
     """
     params: dict[str, Any] = context.task.params
+    resolved = params.get("resolved") or _load_resolved(deps) or {}
+    if not isinstance(resolved, dict):
+        resolved = {}
+    env_cmd, configured = aisbench_env(resolved, params)
+
+    probed: list[str] = []
+    interpreter: str | None = None
+    for candidate in aisbench_candidates(resolved, configured):
+        probed.append(candidate)
+        if probe_aisbench(deps, candidate):
+            interpreter = candidate
+            break
+
     args: list[str] = []
-    if params.get("env_cmd"):
-        args += ["--env-cmd", str(params["env_cmd"])]
-    if params.get("python"):
-        args += ["--python", str(params["python"])]
+    if env_cmd:
+        args += ["--env-cmd", env_cmd]
+    # 探到的优先；一个都没探到时退回配置值（可能需要 env_cmd 激活后才可见），
+    # 仍为空则不传，由检查脚本自行处置并在报告里说明
+    chosen = interpreter or configured
+    if chosen:
+        args += ["--python", chosen]
 
     result = deps.scripts.run(
         E2E_SKILL,
@@ -246,16 +273,26 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     )
     ok = result.ok
     # 结果并入预检报告，使 PF-7 门禁可以消费它——只记事实不作判断，与本模块其余
-    # 检查一致。不通过时仍按任务成功落盘，由谓词决定是否放行。
-    _merge_preflight_report(deps, {"aisbench_env_ok": ok})
+    # 检查一致。解释器与候选一并落盘：PF-7 不通过时，第一个要问的就是"查的是哪个
+    # python"，而这个事实事后无法复原。
+    _merge_preflight_report(
+        deps,
+        {
+            "aisbench_env_ok": ok,
+            "aisbench_python": chosen,
+            "aisbench_probed": probed,
+            "aisbench_env_cmd": env_cmd,
+        },
+    )
     if not ok:
         return succeeded(
             metrics={
                 "aisbench_env_ok": False,
+                "aisbench_python": chosen,
                 "detail": result.error_summary(),
             }
         )
-    return succeeded(metrics={"aisbench_env_ok": True})
+    return succeeded(metrics={"aisbench_env_ok": True, "aisbench_python": chosen})
 
 
 def _merge_preflight_report(deps: ExecutorDeps, updates: dict[str, Any]) -> None:

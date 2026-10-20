@@ -23,6 +23,9 @@ from msagent.tuner_orchestrator.tasks.model import TaskResult
 
 __all__ = [
     "ExecutorDeps",
+    "aisbench_candidates",
+    "aisbench_env",
+    "probe_aisbench",
     "probe_torch_npu",
     "torch_npu_candidates",
     "artifact",
@@ -134,6 +137,76 @@ def probe_torch_npu(deps: ExecutorDeps, interpreter: str) -> bool:
     """入：``deps`` 共用依赖、``interpreter`` 解释器路径。出：该解释器能否导入 torch_npu。"""
     returncode, _, _ = deps.scripts._executor(  # noqa: SLF001 - 探测非 skill 脚本
         [interpreter, "-c", "import torch_npu"], cwd=None, env=None, timeout=120
+    )
+    return returncode == 0
+
+
+def aisbench_env(
+    resolved: dict[str, Any], params: dict[str, Any]
+) -> tuple[str | None, str | None]:
+    """取 AISBench 的环境激活命令与解释器。
+
+    入：``resolved`` 已解析配置、``params`` 动作参数（显式值优先）。
+    出：``(env_cmd, python)``，未配置的项为 None。
+
+    两者都来自 ``e2e_config.yaml`` 的 ``aisbench`` 段，经解析后落在
+    ``resolved["aisbench_args"]`` 里。**此前两个字段都只从动作参数读，而动作参数
+    没有任何产出方**——于是用户在配置里写的 `env_cmd` 从未生效过：AISBench 装在
+    独立环境时，预检与压测都不会 source 那条激活命令，表现为"装了却说没装"。
+    """
+    args = resolved.get("aisbench_args")
+    config = args if isinstance(args, dict) else {}
+    env_cmd = params.get("env_cmd") or config.get("env_cmd")
+    python = (
+        params.get("python") or params.get("aisbench_python") or config.get("python")
+    )
+    return (str(env_cmd) if env_cmd else None, str(python) if python else None)
+
+
+def aisbench_candidates(
+    resolved: dict[str, Any], explicit: str | None = None
+) -> list[str]:
+    """列出可能装有 AISBench 的解释器，按可信度排序。
+
+    入：``resolved`` 已解析配置、``explicit`` 显式指定的解释器（优先级最高）。
+    出：候选解释器路径列表（已去重）。
+
+    与 :func:`torch_npu_candidates` 同一手法，解决同一个问题：**检查脚本原先把
+    ``--python`` 默认成裸 ``"python"``，于是"AISBench 装没装"这个事实取决于调用
+    方的 PATH 顺序**。真机上曾因给 PATH 前置了另一个虚拟环境的 bin 目录，同一份
+    环境、同一份代码，PF-7 从通过翻成不通过。
+
+    候选顺序的依据是"``ais_bench`` 可执行文件同目录下的解释器一定装着它"——
+    这比依赖 PATH 顺序可靠，正如 vllm 的同目录解释器一定带 torch_npu。
+    """
+    candidates: list[str] = []
+    if explicit:
+        candidates.append(str(explicit))
+
+    ais_bench = shutil.which("ais_bench")
+    if ais_bench:
+        bin_dir = Path(ais_bench).parent
+        for name in ("python3", "python"):
+            sibling = bin_dir / name
+            if sibling.exists():
+                candidates.append(str(sibling))
+
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+
+    unique: list[str] = []
+    for item in candidates:
+        if item not in unique:
+            unique.append(item)
+    return unique
+
+
+def probe_aisbench(deps: ExecutorDeps, interpreter: str) -> bool:
+    """入：``deps`` 共用依赖、``interpreter`` 解释器路径。出：该解释器能否导入 ais_bench。"""
+    returncode, _, _ = deps.scripts._executor(  # noqa: SLF001 - 探测非 skill 脚本
+        [interpreter, "-c", "import ais_bench"], cwd=None, env=None, timeout=120
     )
     return returncode == 0
 

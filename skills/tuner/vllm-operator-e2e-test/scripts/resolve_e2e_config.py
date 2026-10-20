@@ -57,6 +57,10 @@ DEFAULTS = {
 # D 与 Q 阶段前后两轮必须逐项一致（闭环口径锁定），改任何一项都要两侧重跑。
 DEFAULT_AISBENCH = {
     "env_cmd": "",              # AISBench 环境激活命令（如 "conda activate ais_bench"）；空 = 当前环境
+    # AISBench 所在的 python 解释器。空 = 由控制面逐个候选探测 import ais_bench
+    # （优先 ais_bench 可执行文件的同目录解释器）。**不要依赖 PATH 顺序**：真机上
+    # 曾因给 PATH 前置了另一个虚拟环境的 bin，同一份环境 PF-7 从通过翻成不通过。
+    "python": "",
     "work_dir": "./aisbench_out",
     "golden_dataset": "",       # golden prompts 数据集（qa 类型 jsonl）；空 = 无 golden，退回 loss 级对比
     "perf": {

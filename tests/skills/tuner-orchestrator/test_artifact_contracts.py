@@ -558,3 +558,88 @@ def test_schema_error_lists_reach_the_blocked_detail():
             "使用者只会看到一句泛泛的 schema 不合法"
         )
     assert "_with_field_errors" in source
+
+
+# ------------------- 第六维（参数层）：规划器读的 run 级参数有没有产出方
+
+# 规划器从 run 级参数读取、而命令行并不产出的键。它们分两类，必须分开声明——
+# 混在一起正是 `golden_baseline_index` 能长期藏住的原因。
+#
+# 这一层由部署侧提出：谓词输入的孤儿查完了，`context.params.get(X)` 而全仓无人
+# 设置 X 的是同一类，只是发生在参数层。查出来的后果不轻——
+# `golden_baseline_index` 把着精度比对分支的门，取不到即整个分支永不被规划，
+# 连带使 EV-2 恒假、E2E_VALIDATE 过不去。
+
+# 一类：带内置缺省的调节旋钮。缺省值不改变任何裁决，只影响时长或清理策略，
+# 由测试与人工补跑按需注入。
+TUNING_KNOBS = {
+    "health_timeout_sec",  # 服务就绪轮询上限
+    "parse_timeout_sec",  # 逐 rank 解析超时
+    "stop_timeout_sec",  # 停服务等待
+    "ramp_up_sec",  # 压力负载爬坡余量
+    "keep_raw_rounds",  # 采集原始数据保留轮数
+    "tools",  # 预检要查的工具清单
+    "cwd",  # 脚本执行目录
+    "torch_npu_python",  # 解释器显式指定；缺省时由候选探测得出
+    "projection",  # 折算报告的算子级输入，来自调优阶段交接产物
+    "repo_dir",  # 回退用代码仓路径
+    "effective_probe",  # 生效态观测注入点（测试用）
+    "baseline_throughput",  # 基线吞吐显式覆盖；缺省时从基线汇总读
+    "golden_consistency",  # 底座一致率显式覆盖
+    "candidates_remaining",  # 剩余候选数显式覆盖；缺省时取自候选池
+}
+
+# 二类：**判定字段**。缺省值会静默决定裁决，故必须有产出方（前序任务指标或冻结
+# 输入），不得从 run 级参数兜底。这一类应当为空——有新成员就是缺了产出方。
+JUDGEMENT_PARAMS: set[str] = set()
+
+
+def planner_param_reads() -> set[str]:
+    """出：阶段规划器从 run 级参数读取的键集合。"""
+    source = (SRC / "phases" / "handlers.py").read_text(encoding="utf-8")
+    return set(re.findall(r'context\.params\.get\(\s*"([a-z0-9_]+)"', source))
+
+
+def cli_produced_params() -> set[str]:
+    """出：命令行与协调器实际产出的 run 级参数键集合。"""
+    cli = (SRC / "cli.py").read_text(encoding="utf-8")
+    coordinator = (SRC / "coordinator.py").read_text(encoding="utf-8")
+    keys = set(re.findall(r'^\s*"([a-z0-9_]+)":', cli, re.M))
+    keys |= set(re.findall(r'self\.params\.get\(\s*"([a-z0-9_]+)"', coordinator))
+    return keys
+
+
+def test_planner_params_are_produced_or_declared_as_knobs():
+    """规划器读的每个 run 级参数，要么由命令行产出，要么已声明为带缺省的旋钮。
+
+    未声明的是孤儿——它取不到时规划器会走到一条谁都没想到的分支上。
+    """
+    orphans = planner_param_reads() - cli_produced_params() - TUNING_KNOBS
+    assert not orphans, (
+        f"规划器读取的 run 级参数 {sorted(orphans)} 既无产出方也未声明为旋钮——"
+        "若是判定字段，缺的是产出方（前序任务指标或冻结输入）；"
+        "若确为可选旋钮，请加入 TUNING_KNOBS 并写明缺省语义"
+    )
+
+
+def test_judgement_fields_do_not_fall_back_to_run_params():
+    """判定字段不得从 run 级参数兜底。
+
+    `precision_pass` / `service_stable` / `comparable` 都曾如此：参数无人回写，
+    于是精度恒为假（每轮判回退）、服务恒为稳（抖动的那轮照样进判定）。它们现在
+    分别取自 `report.golden_compare` 指标、各轮 `bench.perf` 指标与冻结输入。
+    """
+    source = (SRC / "phases" / "handlers.py").read_text(encoding="utf-8")
+    for field_name in ("precision_pass", "service_stable", "comparable"):
+        assert f'context.params.get("{field_name}"' not in source, (
+            f"{field_name} 又从 run 级参数读了——该字段决定裁决，必须有产出方"
+        )
+    assert not JUDGEMENT_PARAMS, (
+        f"判定字段 {sorted(JUDGEMENT_PARAMS)} 仍挂在 run 级参数上，须补产出方"
+    )
+
+
+def test_tuning_knobs_are_still_read():
+    """声明的旋钮必须真的还被读取，否则清单会变成过期名录。"""
+    stale = TUNING_KNOBS - planner_param_reads()
+    assert not stale, f"TUNING_KNOBS 中的 {sorted(stale)} 已不再被规划器读取"

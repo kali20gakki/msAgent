@@ -30,6 +30,7 @@ from msagent.tuner_orchestrator.executors.base import (
     ERROR_ENVIRONMENT,
     ERROR_SCRIPT,
     ExecutorDeps,
+    aisbench_env,
     artifact,
     failed,
     succeeded,
@@ -149,8 +150,13 @@ def _run_aisbench(
         *_aisbench_args(resolved, params, mode=mode),
         *extra_args,
     ]
-    if params.get("env_cmd"):
-        args += ["--env-cmd", str(params["env_cmd"])]
+    # AISBench 环境激活命令取自配置的 aisbench 段（动作参数显式给出时优先）。
+    # 此前只从动作参数读，而动作参数没有产出方——于是用户在 e2e_config.yaml 里配的
+    # env_cmd 从未到达这里：AISBench 装在独立 conda 环境时，压测命令不会先 source
+    # 那条激活命令，表现为"装了却跑不起来"。
+    env_cmd, _ = aisbench_env(resolved, params)
+    if env_cmd:
+        args += ["--env-cmd", env_cmd]
 
     result = deps.scripts.run(
         E2E_SKILL,
