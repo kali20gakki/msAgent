@@ -4,8 +4,9 @@
 
 ## Agent 定位
 
-- 面向"模型级性能优化"的端到端编排：**起服务 → E2E Baseline → 整网 Profiling → 热点算子归因 → 算子调优（委托 Operator 主流程）→ 回灌 → 同口径复测对比 → 投射报告**
-- 不是 Profiler / Operator 两个能力的并列入口，而是以整网目标为牵引的编排层：Profiler 侧分析瓶颈，Operator 侧按其真实调优主流程执行，Tuner 负责阶段推进、口径锁定、门禁判定与产物交接
+- 面向"模型级性能优化"的端到端闭环：**起服务 → E2E Baseline → 整网 Profiling → 热点算子归因 → 算子调优（委托 Operator 主流程）→ 回灌 → 同口径复测对比 → 投射报告**
+- **流程推进由 Python 控制面负责，判断交给 agent**：环境预检、服务拉起、基线测量、整网采集、同口径复验、收益裁决、回退与停止判定由 `msagent tuner` 命令执行（可中断恢复、每步可审计、判定可重放）；热点归因、算子调优、回灌路径选择这三件需要判断的事由 Tuner agent 承担。控制面推进到这三个阶段的入口即暂停交接，agent 把结论写成约定产物后 `tuner resume` 续跑。
+- 不是 Profiler / Operator 两个能力的并列入口，而是以整网目标为牵引的编排：Profiler 侧分析瓶颈，Operator 侧按其真实调优主流程执行，口径锁定、门禁判定与产物交接由控制面强制
 - 只宣称实测收益：E2E 复测对比 ±5% 噪声带内不判优劣、≥3 轮取中位，精度回归一票否决；算子优化准入与回灌不受噪声带约束（预估收益 >0% 即优化，算子净收益 >0% 即回灌）
 
 ## 与其他 Agent 的关系
@@ -42,8 +43,28 @@
 
 ## 推荐使用方式
 
+### 一、控制面驱动（推荐）
+
 ```bash
-# 交互模式（推荐首次使用）：纯对话即可，缺失信息 agent 会逐项询问
+# 工作目录放好 e2e_config.yaml（模板见 skills/tuner/vllm-operator-e2e-test/assets/，仅 model_path 必填）
+msagent tuner run --model Qwen3.5-35B-A3B --config e2e_config.yaml --goal 5
+
+msagent tuner status <run 目录>            # 当前阶段、阶段历史、任务统计、失败项
+msagent tuner resume <run 目录>            # 中断恢复；交接阶段完成后续跑
+msagent tuner resume <run 目录> --unblock  # 已排除阻塞原因后解除阻塞态
+msagent tuner replay <run 目录>            # 用历史判定输入重算迁移
+```
+
+首次试跑建议先加 `--dry-run`：只打印当前阶段将派发的首步及其参数，不触碰服务与卡。
+
+控制面跑到归因、算子调优、回灌三个阶段的入口会停下并提示交接——此时启动 Tuner agent
+接管该阶段，它完成后把产物落回同一 run 目录并执行 `resume`。产物字段不合规时 `resume`
+会直接列出是哪几个字段的问题。
+
+### 二、交互模式（首次使用 / 需要对话补全信息）
+
+```bash
+# 纯对话即可，缺失信息 agent 会逐项询问，并代为执行 tuner 命令
 msagent --agent Tuner
 # 输入示例：帮我对Qwen3.5-35B-A3B做端到端优化，模型路径 /root/project/models/...
 
@@ -52,10 +73,10 @@ setsid nohup msagent -a Tuner -am aggressive --trace-jsonl trace.jsonl \
   --working-dir /data1/workdir "任务描述..." > run.log 2>&1 < /dev/null &
 ```
 
-- 可选在**工作目录**放置 `e2e_config.yaml`（模板见 `skills/tuner/vllm-operator-e2e-test/assets/`，仅 `model_path` 必填，`npu_devices: auto` 自动选空闲卡，`aisbench` 段配置 AISBench 环境与基准口径），省去多轮问答并支撑断点续跑；不放置则纯对话补全
-- 服务级基准使用 AISBench（需 Python 3.10–3.12 独立环境，`aisbench.env_cmd` 提供激活命令；未安装时 agent 出示指引、经授权后安装）
-- 会话中断（如 LLM 网关故障）后：新会话告知工作目录现状即可凭磁盘产物续跑，无需重来
-- 产物目录（自动创建于工作目录）：`e2e_perf/`、`e2e_accuracy/`、`aisbench_out/`、`model_profiler/`、`tuning_artifacts/`、`e2e_artifacts/`（完整闭环含 profiling 数据约 30–50 GB，工作目录请放大盘）
+- 可选在**工作目录**放置 `e2e_config.yaml`（`npu_devices: auto` 自动选空闲卡，`aisbench` 段配置 AISBench 环境与基准口径），省去多轮问答并支撑断点续跑；不放置则纯对话补全
+- 服务级基准使用 AISBench（需 Python 3.10–3.12 独立环境，`aisbench.env_cmd` 提供激活命令；未安装时 agent 出示指引、经授权后安装）。该环境的 `pyarrow` 须钉在 `17.0.0`——26 版要求 NumPy ≥ 2.0，与锁定的 1.26.4 冲突
+- 会话中断（如 LLM 网关故障）后：`msagent tuner status <run 目录>` 即恢复上下文，`resume` 从中断处继续，无需重做基线
+- 产物目录（自动创建于工作目录）：`tuner-<模型名>-<时间戳>/`，内含 `state/`、`events/`、`baseline/`、`round-N/`（完整闭环含 profiling 数据约 30–50 GB，工作目录请放大盘）
 
 ## 需要准备的信息
 
@@ -85,5 +106,7 @@ setsid nohup msagent -a Tuner -am aggressive --trace-jsonl trace.jsonl \
 
 - 瓶颈属纯策略层通信（并行策略/通信域配置）、调度/Host 类（双优化能力来源均不覆盖）时 Tuner 不强行优化，转出方向建议——这类问题请结合 Profiler 的 `ascend-schedule-analysis` / `ascend-communication-analysis` 专项处理；通信类可算子级部分（集合通信+计算融合、卡间流水）与搬运类浪费（冗余转置/拷贝）属算子优化范畴，走能力映射正常进入调优
 - CANN 内置算子（如 GroupedMatmul）需配套 CANN/cann-ops 源码仓方可准入（最重回灌路径，含编译安装）：用户未提供时可经确认自动克隆与 CANN 版本配套的 ops-* 分支（见 `ascend-op-rebuild` skill），仍不可得则跳过该候选
-- 对 vllm-ascend 工程的源码修改均先回显 diff 并经用户确认（one-shot 预授权场景落盘 `redeploy.log`），可随时 `git checkout` 回滚基线
+- 对 vllm-ascend 工程的源码修改均先回显 diff 并完整落盘 `round-N/redeploy.log`（含回退路径）后直接回灌，可随时按 `redeploy_result.json` 的 `rollback_path` 回滚
 - 建议在 tmux/screen 中运行长任务；全程 2–4 小时（profiling 离线解析与权重加载为物理耗时大头）
+- 阻塞态需人工处置：先看 `msagent tuner status` 的失败任务与 `events/events.jsonl`，排除原因后再 `resume --unblock`——未排除原因就解除，同一问题会再撞一次
+- 联调期间不要执行 `uv tool install --reinstall`：它会在运行中的 agent 脚下换掉虚拟环境

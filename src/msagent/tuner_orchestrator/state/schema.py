@@ -1,8 +1,13 @@
 """产物文件的字段与类型校验。
 
-覆盖判定逻辑消费的三类产物：``baseline.json``（基线摘要）、``round-N.json``
-（轮次摘要）、``hotspots.json``（候选池）。字段定义与
-``skills/tuner/tuner-workflow-controller/SKILL.md`` 的契约同步维护。
+覆盖判定逻辑消费的五类产物：``baseline.json``（基线摘要）、``round-N.json``
+（轮次摘要）、``hotspots.json``（候选池），以及两份**交接回传产物**——
+``tuning/tuning_result.json``（算子调优结论）与 ``redeploy_result.json``（回灌结论）。
+字段定义与 ``skills/tuner/tuner-workflow-controller/SKILL.md`` 的契约同步维护。
+
+后两者是 P1 分期接入的要件：调优与回灌仍由 AI 会话执行，而其结论必须以**可校验的
+产物**回传，控制面才能继续判定。缺了它们，OT 与 RD 两组门禁的输入没有产出方，
+交接出去的 run 永远回不来。
 
 **校验原则**：数据不合法时返回字段级错误（哪个文件、哪个字段、期望什么），由调用方
 转为 blocked 结论；不替缺失的字段推测默认值。P0 阶段的三个缺陷均源于此——
@@ -21,13 +26,17 @@ __all__ = [
     "CANDIDATE_DSL_VALUES",
     "CANDIDATE_SOURCE_VALUES",
     "CANDIDATE_STATUS_VALUES",
+    "CRITIC_VERDICT_VALUES",
+    "REDEPLOY_VERIFICATION_KEYS",
     "ROUND_ACTION_VALUES",
     "ROUND_STATUS_VALUES",
     "FieldError",
     "normalize_candidates_remaining",
     "validate_baseline",
     "validate_hotspots",
+    "validate_redeploy_result",
     "validate_round",
+    "validate_tuning_result",
 ]
 
 # 数值类型：bool 是 int 的子类，必须显式排除，否则 True 会被当成 1 通过校验
@@ -40,6 +49,18 @@ ROUND_ACTION_VALUES = ("keep", "rollback", "needs_review")
 CANDIDATE_SOURCE_VALUES = ("vllm-ascend", "vllm", "cann")
 CANDIDATE_DSL_VALUES = ("ascendc", "triton", "torch")
 CANDIDATE_STATUS_VALUES = ("selected", "pending", "exhausted", "blocked")
+
+# 独立审查结论词表（OT-8）。P1 期由执行调优的会话按三道门禁自评并显式写出；
+# P2 引入独立 critic 后改由其写入，词表不变。
+CRITIC_VERDICT_VALUES = ("approve", "advise", "reject")
+
+# 回灌生效的三层确认（与 ascend-op-rebuild 的验证链一一对应）。要求逐项给出而非
+# 只给一个总结论：``effective_verified`` 是自述，三项才是可审计的依据。
+REDEPLOY_VERIFICATION_KEYS = (
+    "binary_mtime_ok",  # 目标算子二进制 mtime 为刚刚
+    "maps_path_ok",  # /proc/<pid>/maps 中加载路径指向新产物
+    "no_jit_fallback",  # 首轮请求无 JIT 207000 / Custom hand fail
+)
 
 
 def _check_vocab_field(
@@ -455,5 +476,223 @@ def validate_hotspots(data: Any, *, path: str) -> tuple[list[FieldError], list[s
                 f"有 {selected_count} 个候选为 selected，一轮只允许一个",
             )
         )
+
+    return errors, warnings
+
+
+def _check_round_field(
+    data: dict, *, path: str, round_no: int | None, errors: list[FieldError]
+) -> None:
+    """校验顶层 ``round`` 字段：必填、整数，且与所在目录的轮号一致。
+
+    入：``data`` 产物对象、``path`` 相对路径、``round_no`` 目录轮号（None 则不比对）、
+    ``errors`` 错误累积列表。出：无。
+
+    轮号写错比写缺更危险：产物会被当作另一轮的事实消费，而目录名与内容不符这件事
+    本身不会报错。
+    """
+    if "round" not in data:
+        errors.append(FieldError(path, "round", "缺失（必填）"))
+        return
+    value = data["round"]
+    if not isinstance(value, int) or isinstance(value, bool):
+        errors.append(
+            FieldError(path, "round", f"类型应为整数，实际为 {type(value).__name__}")
+        )
+        return
+    if round_no is not None and value != round_no:
+        errors.append(
+            FieldError(path, "round", f"值 {value} 与所在目录的轮号 {round_no} 不一致")
+        )
+
+
+def validate_tuning_result(
+    data: Any, *, path: str, round_no: int | None = None
+) -> tuple[list[FieldError], list[str]]:
+    """校验 ``round-N/tuning/tuning_result.json``（算子调优的交接回传产物）。
+
+    入：``data`` 解析后的 JSON 对象、``path`` 相对路径、``round_no`` 目录轮号。
+    出：``(错误列表, 告警列表)``。
+
+    这份产物承载 OT-6~OT-8 三组门禁的全部输入。要求**逐项显式给出**而非从
+    ``comparison.md`` 里猜：收益与精度结论是裁决的直接依据，从人读报告里正则抽取
+    等于把裁决建立在措辞上。``converged`` 为假表示子状态机仍在迭代，控制面据此
+    继续等待而非判失败——"尚未完成"与"完成后不合格"必须可区分。
+    """
+    errors: list[FieldError] = []
+    warnings: list[str] = []
+
+    if not isinstance(data, dict):
+        return (
+            [
+                FieldError(
+                    path, "<root>", f"应为 JSON 对象，实际为 {type(data).__name__}"
+                )
+            ],
+            warnings,
+        )
+
+    _check_round_field(data, path=path, round_no=round_no, errors=errors)
+
+    if not data.get("op"):
+        errors.append(FieldError(path, "op", "缺失（必填，本轮调优的算子名）"))
+
+    for key in ("converged", "build_failed", "precision_pass"):
+        _check_bool(data, key, path=path, prefix="", errors=errors)
+
+    for key in ("op_speedup_pct", "gain_threshold_pct"):
+        _check_number(data, key, path=path, prefix="", errors=errors)
+
+    verdict = data.get("critic_verdict")
+    if verdict is None:
+        errors.append(
+            FieldError(
+                path,
+                "critic_verdict",
+                f"缺失（必填，取值 {list(CRITIC_VERDICT_VALUES)}）——"
+                "合入结论须显式给出，不得由控制面默认为通过",
+            )
+        )
+    elif verdict not in CRITIC_VERDICT_VALUES:
+        errors.append(
+            FieldError(
+                path,
+                "critic_verdict",
+                f"值 {verdict!r} 不在词表 {list(CRITIC_VERDICT_VALUES)} 内",
+            )
+        )
+
+    comparison = data.get("comparison")
+    if not comparison:
+        errors.append(
+            FieldError(
+                path,
+                "comparison",
+                "缺失（必填，delta_report 生成的 comparison.md 相对 run 目录的路径）",
+            )
+        )
+    elif not isinstance(comparison, str):
+        errors.append(
+            FieldError(
+                path,
+                "comparison",
+                f"类型应为字符串路径，实际为 {type(comparison).__name__}",
+            )
+        )
+
+    # 编译失败时无收益可言，此时不再追究收益与精度字段的取值合理性
+    if data.get("build_failed") is True:
+        return errors, warnings
+
+    # 已收敛却自述精度不通过而仍给 approve：结论门禁要求前后 precision=pass
+    if (
+        data.get("converged") is True
+        and data.get("precision_pass") is False
+        and verdict == "approve"
+    ):
+        errors.append(
+            FieldError(
+                path,
+                "critic_verdict",
+                "精度未通过却给出 approve——结论门禁要求前后 precision=pass",
+            )
+        )
+
+    return errors, warnings
+
+
+def validate_redeploy_result(
+    data: Any, *, path: str, round_no: int | None = None
+) -> tuple[list[FieldError], list[str]]:
+    """校验 ``round-N/redeploy_result.json``（回灌的交接回传产物）。
+
+    入：``data`` 解析后的 JSON 对象、``path`` 相对路径、``round_no`` 目录轮号。
+    出：``(错误列表, 告警列表)``。
+
+    承载 RD-3（是否已合入）与 RD-5（三层生效验证是否通过）两组门禁的输入，并为
+    控制面组装生效态记录提供代码态与二进制指纹。``effective_verified`` 必须与
+    ``verification`` 的三项一致——只给总结论无从审计，而"说通过了"与"三项都过了"
+    在回灌这件事上不是同一个断言。
+    """
+    errors: list[FieldError] = []
+    warnings: list[str] = []
+
+    if not isinstance(data, dict):
+        return (
+            [
+                FieldError(
+                    path, "<root>", f"应为 JSON 对象，实际为 {type(data).__name__}"
+                )
+            ],
+            warnings,
+        )
+
+    _check_round_field(data, path=path, round_no=round_no, errors=errors)
+
+    for key in ("applied", "effective_verified"):
+        _check_bool(data, key, path=path, prefix="", errors=errors)
+
+    source = data.get("source")
+    if source is None:
+        errors.append(FieldError(path, "source", "缺失（必填，算子来源决定回灌路径）"))
+    else:
+        errors.extend(
+            _check_vocab_field(
+                source,
+                CANDIDATE_SOURCE_VALUES,
+                path=path,
+                field="source",
+                single_only=True,
+                single_reason="回灌来源须单一：回退要确定恢复哪个代码仓",
+            )
+        )
+
+    if not data.get("rollback_path"):
+        errors.append(
+            FieldError(
+                path,
+                "rollback_path",
+                "缺失（必填，回退路径说明）——回灌前就须备好回退手段，"
+                "否则负收益轮无法回到上一生效态",
+            )
+        )
+
+    verification = data.get("verification")
+    if not isinstance(verification, dict):
+        errors.append(
+            FieldError(
+                path,
+                "verification",
+                f"缺失或类型错误（必填对象，含 {list(REDEPLOY_VERIFICATION_KEYS)}）",
+            )
+        )
+    else:
+        for key in REDEPLOY_VERIFICATION_KEYS:
+            _check_bool(
+                verification, key, path=path, prefix="verification.", errors=errors
+            )
+        all_ok = all(
+            verification.get(key) is True for key in REDEPLOY_VERIFICATION_KEYS
+        )
+        if data.get("effective_verified") is True and not all_ok:
+            failed = [
+                key
+                for key in REDEPLOY_VERIFICATION_KEYS
+                if verification.get(key) is not True
+            ]
+            errors.append(
+                FieldError(
+                    path,
+                    "effective_verified",
+                    f"自述生效验证通过，但 verification 的 {failed} 未通过",
+                )
+            )
+
+    # 未合入时无生效可言；代码态指纹留给下一次合入时记录
+    if data.get("applied") is not True:
+        return errors, warnings
+
+    if not data.get("commit"):
+        warnings.append(f"{path}: 未记录 commit——生效态对账将无法发现代码被外部改动")
 
     return errors, warnings

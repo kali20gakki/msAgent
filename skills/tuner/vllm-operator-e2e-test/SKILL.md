@@ -12,6 +12,18 @@ keywords: [vllm, vllm-ascend, e2e, end-to-end, redeploy, accuracy, throughput, p
 
 ## 任务边界
 
+> **在 Tuner 多轮闭环里运行时**（`msagent tuner run`），本 skill 的脚本分两类：
+> **已被控制面接管**的（`resolve_e2e_config.py` 环境解析、`check_aisbench_env.py` 预检、
+> 服务拉起与健康轮询、`gen_aisbench_cmd.py` 三模式基准、`parse_aisbench_result.py` /
+> `compare_aisbench_predictions.py` 归一化与比对、`/start_profile` `/stop_profile` 采集与
+> 逐 rank 离线解析、`e2e_projection_report.py` 投射报告）由控制面执行器调用，**AI 会话不要
+> 手工跑**；**仍由 AI 会话执行**的只有 Step 1 回灌（按来源改源码 / `check_triton_cache.py`
+> 清 JIT 缓存 / 重编译 / 重启 / 三层生效确认）。手工代劳被接管的步骤会使控制态与磁盘产物
+> 不一致，而这种不一致当时不报错，到下一轮对账时才暴露。
+>
+> 下文的命令与参数仍然有效且需要读懂——它们是产物口径的定义，排查阻塞原因时要用到；
+> 独立使用本 skill（不在 Tuner 闭环内）时按原样执行。
+
 - 算子已通过 ops-performance-tuning 的三道精度门禁、单算子级 `precision=pass`：执行本流程。
 - 单算子级精度未通过：停止，回到 ops-performance-tuning，不进入 E2E。
 - 纯部署规划（吞吐预估、PD 配比、设备选型）：转 msmodeling skills，不在此跑端到端。

@@ -193,6 +193,7 @@ class Coordinator:
         # 2. 交接阶段：协调器不为其规划任务，但照常判定出口。
         # AI 会话把产物落回同一目录后，出口谓词即可放行——无需额外的"我做完了"信号。
         if phase in handlers.HANDOFF_PHASES:
+            self._absorb_handoff(phase, round_no)
             inputs = self._freeze(phase, round_no)
             decision = decide_next_phase(inputs)
             if decision is None:
@@ -313,9 +314,135 @@ class Coordinator:
     # 交接阶段 → (产物相对路径, 该产物的校验错误键)
     HANDOFF_PRODUCTS = {
         pm.ATTRIBUTION: ("round-{round}/hotspots.json", "hotspots_schema_errors"),
-        pm.OPERATOR_TUNING: ("round-{round}/tuning/", None),
-        pm.REDEPLOY: ("round-{round}/redeploy.log", None),
+        pm.OPERATOR_TUNING: (
+            "round-{round}/tuning/tuning_result.json",
+            "tuning_result_schema_errors",
+        ),
+        pm.REDEPLOY: (
+            "round-{round}/redeploy_result.json",
+            "redeploy_result_schema_errors",
+        ),
     }
+
+    # 交接阶段 → 回传产物的必填字段清单（随交接提示一并输出，每项一行）。
+    # 与 state/schema.py 的校验规则同源，改校验须同改此处——两处不一致时，报给
+    # AI 会话的契约就是错的，而它只会按这里写。
+    # 逐行而非一整段：终端里几百字一行要靠自动折行读，而字段名正是要看清的东西。
+    HANDOFF_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
+        pm.ATTRIBUTION: (
+            "round          整数，须等于所在目录的轮号（不是 round_no）",
+            "non_operator   布尔，是否为纯策略层瓶颈",
+            "candidates[]   候选数组，每项含：",
+            "  op           算子名（不是 name）",
+            "  source       vllm-ascend | vllm | cann",
+            "  dsl          ascendc | triton | torch",
+            "  status       selected | pending | exhausted | blocked",
+            "  score_pct    数值，耗时占比（必填，排序与天花板预估的基数）",
+            "selected 候选另须 source_path 非空、shapes_topn 非空，",
+            "且一轮只允许一个 selected，其 source/dsl 须为单值",
+        ),
+        pm.OPERATOR_TUNING: (
+            "round              整数，须等于所在目录的轮号",
+            "op                 本轮调优的算子名",
+            "converged          布尔，子状态机是否已结束迭代（未完就写 false）",
+            "build_failed       布尔，编译或工程正确性全集是否失败",
+            "precision_pass     布尔，精度是否通过",
+            "op_speedup_pct     数值，算子级净收益",
+            "gain_threshold_pct 数值，本轮回灌门槛",
+            "critic_verdict     approve | advise | reject（不得省略）",
+            "comparison         comparison.md 相对 run 目录的路径（文件须真实存在）",
+        ),
+        pm.REDEPLOY: (
+            "round              整数，须等于所在目录的轮号",
+            "applied            布尔，改动是否已合入",
+            "effective_verified 布尔，三层生效验证是否通过",
+            "source             vllm-ascend | vllm | cann（单值）",
+            "rollback_path      回退路径说明（必填）",
+            "verification       对象，三项均为布尔：",
+            "  binary_mtime_ok  目标算子二进制 mtime 为刚刚",
+            "  maps_path_ok     /proc/<pid>/maps 加载路径指向新产物",
+            "  no_jit_fallback  首轮请求无 JIT 207000 / Custom hand fail",
+            "三项全真才允许 effective_verified=true；已合入时建议另记 commit/repo",
+        ),
+    }
+
+    def _absorb_handoff(self, phase: str, round_no: int) -> None:
+        """把交接阶段回传的产物吸收为控制面状态。
+
+        入：``phase`` 交接阶段、``round_no`` 轮号。出：无。
+
+        目前只有 REDEPLOY 需要：生效态记录（``state/effective_state.json``）是
+        **控制面自己的账**，不该让 AI 会话直接写——``state/`` 下的文件由控制面单写
+        才能保证对账的可信度。故 AI 只回传 ``redeploy_result.json`` 这份可校验的
+        事实，由本方法转录成生效态记录。
+
+        幂等：同一轮同一 action 的 ``state_id`` 固定，重复吸收只是覆盖同一份内容，
+        故每 tick 调用无副作用。校验不通过时**不吸收**——把不合规产物转录进控制面
+        的账，等于让后续对账建立在未经校验的代码态上。
+        """
+        if phase != pm.REDEPLOY:
+            return
+        import json
+
+        path = self.run_dir / f"round-{round_no}" / "redeploy_result.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(data, dict):
+            return
+
+        from msagent.tuner_orchestrator.state import schema
+
+        errors, _ = schema.validate_redeploy_result(
+            data, path=f"round-{round_no}/redeploy_result.json", round_no=round_no
+        )
+        if errors or not data.get("applied") or not data.get("effective_verified"):
+            return
+
+        from msagent.tuner_orchestrator.state.effective import EffectiveState
+
+        baseline = self._load_baseline()
+        state = EffectiveState.build(
+            round_no,
+            action="keep",
+            repo=str(data.get("repo") or ""),
+            commit=str(data.get("commit") or ""),
+            diff_sha256=str(data.get("diff_sha256") or ""),
+            service_pid=data.get("service_pid"),
+            port=data.get("port"),
+            binaries=list(data.get("binaries") or []),
+            bench_lock=baseline.get("bench_lock") or {},
+            evidence=[
+                f"round-{round_no}/redeploy_result.json",
+                f"round-{round_no}/redeploy.log",
+            ],
+        )
+        existing = EffectiveState.read(self.run_dir)
+        if existing is not None and existing.state_id == state.state_id:
+            return  # 已吸收过同一轮的同一结论，不重复写盘与发事件
+        state.write(self.run_dir)
+        self.store.record_effective_state(state.to_dict())
+        self.store.append_event(
+            "effective_state_recorded",
+            {"state_id": state.state_id, "commit": state.source.get("commit")},
+            phase=phase,
+            round_no=round_no,
+        )
+
+    def _load_baseline(self) -> dict[str, Any]:
+        """出：``baseline/baseline.json`` 的内容；不可读时为空字典。"""
+        import json
+
+        try:
+            data = json.loads(
+                (self.run_dir / "baseline" / "baseline.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
 
     def _handoff_detail(self, phase: str, inputs: dict[str, Any]) -> str:
         """入：``phase`` 交接阶段、``inputs`` 冻结输入。出：交接提示文案。
@@ -325,6 +452,12 @@ class Coordinator:
         两态时，AI 会话写了一份差几个字段的产物只会看到"仍在等你"，无从知道差在
         哪。真机实测即如此：27 条校验错误算出来后被丢弃，事件流与命令行输出里一
         个字都没有。
+
+        **产物尚未落回时一并给出字段契约**。真机首轮的 27 条错误全是字段名不对
+        （写 ``name`` 而非 ``op``、``round_no`` 而非 ``round``、漏 ``score_pct``），
+        而契约当时只写在 skill 文档里、要经两跳指引才找得到。靠错误清单纠正等于
+        每个新 run 都先撞一次墙；把必填字段摆在交接那一刻的输出里，才是让契约出现
+        在真正需要它的位置。
         """
         template, error_key = self.HANDOFF_PRODUCTS.get(phase, ("", None))
         product = template.format(round=self.machine.round_no) if template else ""
@@ -332,9 +465,15 @@ class Coordinator:
 
         errors = list(inputs.get(error_key) or []) if error_key else []
         if not errors:
-            if product:
-                return f"{base}\n  期望产物：{product}"
-            return base
+            if not product:
+                return base
+            lines = [base, f"  期望产物：{product}"]
+            contract = self.HANDOFF_REQUIRED_FIELDS.get(phase)
+            if contract:
+                lines.append("  必填字段：")
+                lines.extend(f"    {item}" for item in contract)
+            lines.append(f"  落盘后执行：msagent tuner resume {self.run_dir}")
+            return "\n".join(lines)
 
         # 产物在但不合规：把错误清单一并写入事件流，使它可被外部观测而非只在
         # 本次命令行输出里一闪而过

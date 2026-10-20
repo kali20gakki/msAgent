@@ -1167,3 +1167,195 @@ def test_preflight_check_fails_without_resolved(tmp_path):
         ExecutorDeps(run_dir=run_dir, scripts=FakeScripts()),
     )
     assert result.status == "failed" and result.error_class == "contract_violation"
+
+
+# --------------------------------------------------------------- 交接回传契约
+
+
+def _write_tuning_result(run_dir: Path, round_no: int = 1, **overrides: Any) -> Path:
+    """入：``run_dir`` run 目录、``round_no`` 轮号、``overrides`` 覆盖字段。
+    出：写入的 ``tuning_result.json`` 路径（同时落一份 comparison.md）。
+
+    夹具按**真实落盘形态**构造：comparison.md 真实存在且非空，路径相对 run 目录。
+    此前两次缺陷都源于夹具与真实形态不符，故此处不省略伴生文件。
+    """
+    tuning_dir = run_dir / f"round-{round_no}" / "tuning" / "demo_op"
+    tuning_dir.mkdir(parents=True, exist_ok=True)
+    (tuning_dir / "comparison.md").write_text("# delta\n", encoding="utf-8")
+    payload: dict[str, Any] = {
+        "round": round_no,
+        "op": "demo_op",
+        "converged": True,
+        "build_failed": False,
+        "precision_pass": True,
+        "op_speedup_pct": 12.0,
+        "gain_threshold_pct": 0.0,
+        "critic_verdict": "approve",
+        "comparison": f"round-{round_no}/tuning/demo_op/comparison.md",
+    }
+    payload.update(overrides)
+    path = run_dir / f"round-{round_no}" / "tuning" / "tuning_result.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def _write_redeploy_result(run_dir: Path, round_no: int = 1, **overrides: Any) -> Path:
+    """入：``run_dir`` run 目录、``round_no`` 轮号、``overrides`` 覆盖字段。
+    出：写入的 ``redeploy_result.json`` 路径（同时落一份 redeploy.log）。
+    """
+    round_dir = run_dir / f"round-{round_no}"
+    round_dir.mkdir(parents=True, exist_ok=True)
+    (round_dir / "redeploy.log").write_text("diff & verify\n", encoding="utf-8")
+    payload: dict[str, Any] = {
+        "round": round_no,
+        "applied": True,
+        "effective_verified": True,
+        "source": "vllm-ascend",
+        "rollback_path": "git checkout -- vllm_ascend/ops/triton/bincount.py",
+        "repo": "/vllm-workspace/vllm-ascend",
+        "commit": "c1",
+        "verification": {
+            "binary_mtime_ok": True,
+            "maps_path_ok": True,
+            "no_jit_fallback": True,
+        },
+    }
+    payload.update(overrides)
+    path = round_dir / "redeploy_result.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def test_operator_tuning_handoff_waits_without_result(tmp_path):
+    """调优产物未落回时停在交接点，并把必填字段清单一并给出。
+
+    契约摆在交接那一刻的输出里，而非只写在 skill 文档中——真机首轮的 27 条错误
+    全是字段名不对，根因是契约要经两跳指引才找得到。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        outcome = coordinator.run(max_ticks=2)
+        assert outcome.stop_reason == "handoff"
+        assert "tuning_result.json" in outcome.detail
+        assert "critic_verdict" in outcome.detail
+        assert "必填字段" in outcome.detail
+    finally:
+        coordinator.close()
+
+
+def test_operator_tuning_handoff_advances_on_valid_result(tmp_path):
+    """调优结论合规且收益过门槛时放行到回灌阶段——交接出去的 run 回得来。
+
+    此前 OT 组门禁的输入没有任何产出方，``op_converged`` 恒假，该阶段永远停在
+    "子状态机仍在迭代"。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_tuning_result(coordinator.run_dir)
+        outcome = coordinator.run(max_ticks=2)
+        assert outcome.phase == pm.REDEPLOY
+        assert outcome.stop_reason == "handoff"
+    finally:
+        coordinator.close()
+
+
+def test_operator_tuning_below_threshold_returns_to_attribution(tmp_path):
+    """净收益未超回灌门槛时转次候选，不进入回灌。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_tuning_result(
+            coordinator.run_dir, op_speedup_pct=0.0, gain_threshold_pct=0.0
+        )
+        coordinator.tick()
+        assert coordinator.machine.phase == pm.ATTRIBUTION
+    finally:
+        coordinator.close()
+
+
+def test_handoff_reports_schema_errors_of_tuning_result(tmp_path):
+    """产物已落回但不合规时列出错误并写事件，而非只说"仍在等你"。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        # 字段名写错（真机实测的同一类错误）：op 写成 name
+        _write_tuning_result(coordinator.run_dir)
+        path = coordinator.run_dir / "round-1" / "tuning" / "tuning_result.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["name"] = data.pop("op")
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+        outcome = coordinator.run(max_ticks=2)
+        assert outcome.stop_reason == "handoff"
+        assert "校验未通过" in outcome.detail and "op" in outcome.detail
+        rejected = coordinator.store.events(event_type="handoff_product_rejected")
+        assert rejected and rejected[-1]["payload"]["errors"]
+    finally:
+        coordinator.close()
+
+
+def test_redeploy_handoff_records_effective_state(tmp_path):
+    """回灌结论合规时吸收为生效态记录，并放行到整网复验。
+
+    ``state/effective_state.json`` 是控制面自己的账，由控制面从 AI 回传的
+    ``redeploy_result.json`` 转录——此前无任何产出方，RD-6 恒假。
+    """
+    service = FakeService(run_dir=tmp_path / "tuner-demo")
+    service.running = True  # RD-4：回灌后服务须在运行中
+    coordinator = make_coordinator(tmp_path, service=service)
+    try:
+        coordinator.machine.state.phase = pm.REDEPLOY
+        _write_redeploy_result(coordinator.run_dir)
+        outcome = coordinator.tick()
+        state_path = coordinator.run_dir / "state" / "effective_state.json"
+        assert state_path.is_file()
+        recorded = json.loads(state_path.read_text(encoding="utf-8"))
+        assert recorded["source"]["commit"] == "c1"
+        assert outcome.transition == f"{pm.REDEPLOY} → {pm.E2E_VALIDATE}"
+    finally:
+        coordinator.close()
+
+
+def test_redeploy_absorption_is_idempotent(tmp_path):
+    """重复吸收同一结论不重复写事件——交接阶段每 tick 都会走这一步。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.REDEPLOY
+        _write_redeploy_result(coordinator.run_dir)
+        coordinator._absorb_handoff(pm.REDEPLOY, 1)  # noqa: SLF001
+        coordinator._absorb_handoff(pm.REDEPLOY, 1)  # noqa: SLF001
+        events = coordinator.store.events(event_type="effective_state_recorded")
+        assert len(events) == 1
+    finally:
+        coordinator.close()
+
+
+def test_redeploy_absorption_rejects_unverified_result(tmp_path):
+    """三层验证未全过的回灌结论不被吸收，且走回退而非放行。
+
+    把未经校验的代码态转录进控制面的账，会使后续所有对账建立在未知状态上。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.REDEPLOY
+        _write_redeploy_result(
+            coordinator.run_dir,
+            effective_verified=False,
+            verification={
+                "binary_mtime_ok": True,
+                "maps_path_ok": True,
+                "no_jit_fallback": False,
+            },
+        )
+        outcome = coordinator.tick()
+        assert not (coordinator.run_dir / "state" / "effective_state.json").exists()
+        assert outcome.transition == f"{pm.REDEPLOY} → {pm.ROLLBACK}"
+    finally:
+        coordinator.close()
+
+
+def test_handoff_required_fields_cover_every_handoff_phase(tmp_path):
+    """每个交接阶段都须声明必填字段清单——缺了就没有契约可报给 AI 会话。"""
+    assert handlers.HANDOFF_PHASES <= set(Coordinator.HANDOFF_REQUIRED_FIELDS)

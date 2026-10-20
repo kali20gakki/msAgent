@@ -478,3 +478,183 @@ def test_disk_sampling_is_cross_platform(store):
     # 正常环境不应触发告警，更不应因平台差异进 failures
     assert not any("statvfs" in f for f in report.failures)
     assert report.failures == []
+
+
+# ------------------------------------------------- 交接回传产物的字段校验
+
+
+def _tuning_payload(**overrides):
+    """出：一份合规的 ``tuning_result.json`` 内容（可按需覆盖字段）。"""
+    payload = {
+        "round": 3,
+        "op": "demo_op",
+        "converged": True,
+        "build_failed": False,
+        "precision_pass": True,
+        "op_speedup_pct": 8.5,
+        "gain_threshold_pct": 0.0,
+        "critic_verdict": "approve",
+        "comparison": "round-3/tuning/demo_op/comparison.md",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _redeploy_payload(**overrides):
+    """出：一份合规的 ``redeploy_result.json`` 内容（可按需覆盖字段）。"""
+    payload = {
+        "round": 3,
+        "applied": True,
+        "effective_verified": True,
+        "source": "vllm-ascend",
+        "rollback_path": "git checkout -- ops/triton/bincount.py",
+        "commit": "c1",
+        "verification": {
+            "binary_mtime_ok": True,
+            "maps_path_ok": True,
+            "no_jit_fallback": True,
+        },
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_tuning_result_accepts_complete_payload():
+    """字段齐备的调优结论通过校验，不产生错误。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_tuning_result(
+        _tuning_payload(), path="round-3/tuning/tuning_result.json", round_no=3
+    )
+    assert errors == []
+
+
+def test_tuning_result_requires_explicit_critic_verdict():
+    """合入结论必须显式给出，不得由控制面默认为通过。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    payload = _tuning_payload()
+    payload.pop("critic_verdict")
+    errors, _ = schema.validate_tuning_result(
+        payload, path="round-3/tuning/tuning_result.json", round_no=3
+    )
+    assert any(e.field == "critic_verdict" for e in errors)
+
+
+def test_tuning_result_rejects_approve_without_precision():
+    """精度未通过却给 approve 判非法——结论门禁要求前后 precision=pass。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_tuning_result(
+        _tuning_payload(precision_pass=False, critic_verdict="approve"),
+        path="round-3/tuning/tuning_result.json",
+        round_no=3,
+    )
+    assert any(e.field == "critic_verdict" for e in errors)
+
+
+def test_tuning_result_skips_gain_checks_when_build_failed():
+    """编译失败时不再追究收益与精度取值的合理性——此时无收益可言。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_tuning_result(
+        _tuning_payload(
+            build_failed=True, precision_pass=False, critic_verdict="approve"
+        ),
+        path="round-3/tuning/tuning_result.json",
+        round_no=3,
+    )
+    assert errors == []
+
+
+def test_handoff_result_round_must_match_directory():
+    """轮号与所在目录不一致判非法：产物会被当作另一轮的事实消费，而目录名与内容
+    不符这件事本身不会报错。
+    """
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_tuning_result(
+        _tuning_payload(round=2), path="round-3/tuning/tuning_result.json", round_no=3
+    )
+    assert any(e.field == "round" for e in errors)
+
+
+def test_tuning_result_rejects_legacy_field_names():
+    """真机首轮的同类错误：``op`` 写成 ``name``、``round`` 写成 ``round_no``。
+
+    两者都报出来，使 AI 会话一次就能看全要改哪几个字段，而非改一个再撞一次。
+    """
+    from msagent.tuner_orchestrator.state import schema
+
+    payload = _tuning_payload()
+    payload["name"] = payload.pop("op")
+    payload["round_no"] = payload.pop("round")
+    errors, _ = schema.validate_tuning_result(
+        payload, path="round-3/tuning/tuning_result.json", round_no=3
+    )
+    fields = {e.field for e in errors}
+    assert {"op", "round"} <= fields
+
+
+def test_redeploy_result_accepts_complete_payload():
+    """字段齐备的回灌结论通过校验。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_redeploy_result(
+        _redeploy_payload(), path="round-3/redeploy_result.json", round_no=3
+    )
+    assert errors == []
+
+
+def test_redeploy_result_rejects_self_asserted_verification():
+    """自述生效通过而三层确认未全过判非法——只给总结论无从审计。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_redeploy_result(
+        _redeploy_payload(
+            verification={
+                "binary_mtime_ok": True,
+                "maps_path_ok": False,
+                "no_jit_fallback": True,
+            }
+        ),
+        path="round-3/redeploy_result.json",
+        round_no=3,
+    )
+    assert any(e.field == "effective_verified" for e in errors)
+
+
+def test_redeploy_result_requires_rollback_path():
+    """回退路径必填：回灌前就须备好回退手段，否则负收益轮回不到上一生效态。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    payload = _redeploy_payload()
+    payload.pop("rollback_path")
+    errors, _ = schema.validate_redeploy_result(
+        payload, path="round-3/redeploy_result.json", round_no=3
+    )
+    assert any(e.field == "rollback_path" for e in errors)
+
+
+def test_redeploy_result_requires_single_source():
+    """回灌来源须单一：回退要确定恢复哪个代码仓。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_redeploy_result(
+        _redeploy_payload(source=["vllm-ascend", "cann"]),
+        path="round-3/redeploy_result.json",
+        round_no=3,
+    )
+    assert any(e.field == "source" for e in errors)
+
+
+def test_redeploy_result_warns_without_commit():
+    """已合入但未记 commit 只告警不判错：生效态对账会因此失去代码态锚点。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    payload = _redeploy_payload()
+    payload.pop("commit")
+    errors, warnings = schema.validate_redeploy_result(
+        payload, path="round-3/redeploy_result.json", round_no=3
+    )
+    assert errors == [] and warnings

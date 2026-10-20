@@ -219,9 +219,57 @@ def freeze_predicate_inputs(
         inputs["non_operator_bottleneck"] = bool(hotspots.get("non_operator"))
 
     # --- OPERATOR_TUNING / REDEPLOY ---
-    comparison = round_dir / "tuning"
-    inputs["tuning_dir_present"] = comparison.is_dir()
+    # 两阶段仍由 AI 会话执行（P1 分期接入），其结论经两份交接回传产物进入判定。
+    # 此前 OT 与 RD 两组门禁的输入没有任何产出方：`op_converged` 恒假使调优阶段
+    # 永远停在"子状态机仍在迭代"，`effective_verified`/`effective_state_present`
+    # 恒假使回灌阶段永远过不去——交接出去的 run 回不来。
+    tuning_dir = round_dir / "tuning"
     inputs["redeploy_log_present"] = _nonempty(round_dir / "redeploy.log")
+
+    tuning_result = _json_or_none(tuning_dir / "tuning_result.json")
+    inputs["tuning_result_present"] = tuning_result is not None
+    if tuning_result is not None:
+        errors, _ = schema.validate_tuning_result(
+            tuning_result,
+            path=f"round-{round_no}/tuning/tuning_result.json",
+            round_no=round_no,
+        )
+        inputs["tuning_result_schema_ok"] = not errors
+        inputs["tuning_result_schema_errors"] = [str(e) for e in errors]
+        if not errors:
+            inputs["op_converged"] = bool(tuning_result.get("converged"))
+            inputs["op_build_failed"] = bool(tuning_result.get("build_failed"))
+            inputs["op_precision_pass"] = bool(tuning_result.get("precision_pass"))
+            inputs["critic_verdict"] = tuning_result.get("critic_verdict")
+            # 回灌门槛就地比较：门槛随轮次可变（来自 baseline.json 的
+            # user_goal.op_gain_threshold_pct），落在产物里才可离线重放
+            gain = float(tuning_result.get("op_speedup_pct") or 0.0)
+            threshold = float(tuning_result.get("gain_threshold_pct") or 0.0)
+            inputs["op_speedup_pct"] = gain
+            inputs["op_gain_threshold_pct"] = threshold
+            inputs["op_gain_above_threshold"] = gain > threshold
+            # comparison.md 须真实存在：产物里写了路径不等于文件在
+            comparison_rel = str(tuning_result.get("comparison") or "")
+            inputs["comparison_present"] = bool(comparison_rel) and _nonempty(
+                run_dir / comparison_rel
+            )
+
+    redeploy_result = _json_or_none(round_dir / "redeploy_result.json")
+    inputs["redeploy_result_present"] = redeploy_result is not None
+    if redeploy_result is not None:
+        errors, _ = schema.validate_redeploy_result(
+            redeploy_result,
+            path=f"round-{round_no}/redeploy_result.json",
+            round_no=round_no,
+        )
+        inputs["redeploy_result_schema_ok"] = not errors
+        inputs["redeploy_result_schema_errors"] = [str(e) for e in errors]
+        if not errors:
+            inputs["redeploy_applied"] = bool(redeploy_result.get("applied"))
+            inputs["effective_verified"] = bool(
+                redeploy_result.get("effective_verified")
+            )
+
     effective = _json_or_none(run_dir / "state" / "effective_state.json")
     inputs["effective_state_present"] = effective is not None
     if effective:
@@ -338,6 +386,31 @@ def _blocked(
         blocked_reason=reason_code,
         detail=detail,
     )
+
+
+# 阻塞说明里最多列几条字段错误。全列会把命令行输出冲掉，一条不列则等于把算好的
+# 诊断丢掉——交接边界的缺陷（27 条错误算出后被丢弃）正是后者，而它在 BL-4 与 EV-5
+# 上同样成立：两处都算了 ``*_schema_errors`` 却只报一句"schema 不合法"。
+MAX_SHOWN_FIELD_ERRORS = 8
+
+
+def _with_field_errors(detail: str, inputs: dict[str, Any], key: str) -> str:
+    """入：``detail`` 阻塞说明、``inputs`` 冻结输入、``key`` 字段错误所在的键。
+    出：附上具体字段错误的说明；无错误时原样返回。
+
+    判定是纯函数，不能自己写事件，故把诊断**带在结论里**——完整清单随
+    ``predicate_inputs`` 落入 ``phase_decision`` 事件，此处只负责让人在命令行上
+    直接看到是哪几个字段。
+    """
+    errors = inputs.get(key) or []
+    if not isinstance(errors, list) or not errors:
+        return detail
+    shown = [str(item) for item in errors[:MAX_SHOWN_FIELD_ERRORS]]
+    omitted = len(errors) - len(shown)
+    lines = [f"{detail}（{len(errors)} 项）：", *(f"  - {item}" for item in shown)]
+    if omitted > 0:
+        lines.append(f"  …另有 {omitted} 项，详见 events.jsonl 的 predicate_inputs")
+    return "\n".join(lines)
 
 
 def _init(inputs: dict[str, Any]) -> Decision | None:
@@ -496,8 +569,17 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
         return None
 
     failed = [k for k, v in gates.items() if not v]
+    if "BL-4" in failed:
+        return _blocked(
+            "BLOCKED_BASELINE_ARTIFACT",
+            inputs,
+            gates,
+            _with_field_errors(
+                "baseline.json 字段校验未通过", inputs, "baseline_schema_errors"
+            ),
+        )
     return _blocked(
-        "BLOCKED_BASELINE_ARTIFACT" if "BL-4" in failed else "BLOCKED_SERVICE",
+        "BLOCKED_SERVICE",
         inputs,
         gates,
         f"基线未就绪：{', '.join(failed)}",
@@ -701,7 +783,12 @@ def _e2e_validate(inputs: dict[str, Any]) -> Decision | None:
         return _decision(DECIDE, ExitReason.MEASURED, gates, inputs)
     if gates["EV-5"] is False and inputs.get("round_json_present"):
         return _blocked(
-            "BLOCKED_ROUND_ARTIFACT", inputs, gates, "round-N.json schema 不合法"
+            "BLOCKED_ROUND_ARTIFACT",
+            inputs,
+            gates,
+            _with_field_errors(
+                "round-N.json 字段校验未通过", inputs, "round_schema_errors"
+            ),
         )
     return None
 

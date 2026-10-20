@@ -30,43 +30,38 @@ SRC = Path(__file__).resolve().parents[3] / "src" / "msagent" / "tuner_orchestra
 
 # 协调器在每 tick 冻结判定输入时注入的运行期事实——它们不来自磁盘产物，故不要求
 # 有执行器产出方。来源见 coordinator._freeze。
+#
+# **本清单是豁免，必须保持最小。** 批次 7 之前这里曾列着 ``op_converged`` /
+# ``comparison_present`` / ``op_gain_above_threshold`` / ``effective_verified`` /
+# ``redeploy_applied`` 等九项，注释写的是"由 AI 会话在交接阶段产出，或由协调器按运行期
+# 状态注入"——而两者**实际都没有产出它们**。于是第一维契约检查被这条注释绕过，
+# OPERATOR_TUNING 与 REDEPLOY 两个交接阶段的出口谓词恒不放行，交接出去的 run 回不来。
+# 教训：豁免项必须指名道姓说清产出点在哪一行代码，说不出的就不是豁免、是缺产出方。
 COORDINATOR_INJECTED = {
+    # coordinator._freeze 显式注入这五项
     "service_healthy",
     "intent_mode",
     "approval_satisfied",
     "candidates_remaining",
-    # 本阶段本轮已成功的任务类型，用于区分"该步未执行"与"执行过但产物缺失"
-    "completed_kinds",
-    # 由 AI 会话在交接阶段产出，或由协调器按运行期状态注入
-    "critic_verdict",
-    "op_converged",
-    "op_precision_pass",
-    "op_gain_above_threshold",
-    "comparison_present",
-    "readmission_ok",
-    "non_operator_bottleneck",
-    "candidates_selected",
-    "candidates_pending",
-    "selected_has_source_path",
-    "selected_shapes_count",
-    "external_deliverable_validated",
-    "input_request_exhausted",
-    "service_preempted",
+    "completed_kinds",  # 区分"该步未执行"与"执行过但产物缺失"
+    # freeze_predicate_inputs 自身算出（非产物派生）
+    "run_dir_exists",
+    "phase",
+    "round_no",
+    # 尚未实现的阶段的输入。它们的产出方随对应阶段落地，落地前列在此处是**已知缺口**，
+    # 不是设计豁免——见落地计划 P1.6 的"尚未验证"清单。
+    "readmission_ok",  # AT-4 候选重复准入，待归因侧接管
+    "external_deliverable_validated",  # 旁路：用户自带 ascend_pt 交付件
+    "input_request_exhausted",  # IN-4 向用户索取输入的次数
+    "service_preempted",  # 共享集群卡被抢占
     "baseline_retry_count",
     "profile_retry_count",
     "profile_num_prompts_ok",
     "rollback_done",
     "rollback_executed",
     "rollback_verified",
-    "effective_verified",
-    "redeploy_applied",
     "verdict_action",
     "verdict_directive",
-    "run_dir_exists",
-    "phase",
-    "round_no",
-    # 调优阶段（OPERATOR_TUNING）由 AI 会话承担，其事实经交接产物或协调器注入
-    "op_build_failed",
     # DE-2：回退/保留指令是否已执行，由协调器在派发回退任务后注入。默认为真，
     # 故缺注入不会误拦——但仍列出以表明来源明确。
     "directive_executed",
@@ -472,3 +467,94 @@ def test_handoff_detail_includes_product_and_next_step():
     assert "期望产物" in handoff
     assert "resume" in handoff
     assert "handoff_product_rejected" in handoff, "被拒须留事件，便于事后追溯"
+
+
+# ------------------------------------------- 第六维：产出的事实有没有人消费
+
+# `freeze_predicate_inputs` 算出但**不参与任何门禁判定**的键。它们仍要落盘：
+# 冻结输入整体随 `phase_decision` 事件存档，是离线重放与人工排障的依据，故"无人读"
+# 本身不是缺陷——**没有声明**才是。
+#
+# 这一维是部署侧在核查交接契约时提出的，与第一维互为反向：第一维查"读的有没有人
+# 写"，第六维查"写的有没有人读"。它当场查出 `tuning_dir_present`——由 freeze 写入、
+# 全仓零读取，是 OT 回传契约从未接上留下的残迹（该阶段的门禁本应读调优结论，而当时
+# 只能看到"目录存在"这一个无人消费的事实）。孤儿键本身无害，但它往往指向某个本该
+# 存在的门禁被删掉或从未接上。
+DIAGNOSTIC_ONLY = {
+    # 阻塞说明里按需展开的字段错误清单（见 predicates._with_field_errors 与
+    # coordinator._handoff_detail）
+    "baseline_schema_errors",
+    "round_schema_errors",
+    "hotspots_schema_errors",
+    "tuning_result_schema_errors",
+    "redeploy_result_schema_errors",
+    # 产物是否存在/是否合规的中间事实：门禁读的是据它们算出的结论，这几项留作
+    # 排障时区分"产物没落回"与"落回了但不合规"
+    "tuning_result_present",
+    "tuning_result_schema_ok",
+    "redeploy_result_present",
+    "redeploy_result_schema_ok",
+    # 环境与资源的现场快照：定位阻塞原因要用，不参与判定
+    "resolved_port",
+    "service_lease_port",
+    "service_pid_namespace",
+    "tools_missing",
+    "torch_npu_python",
+    "effective_round",
+    # 候选池与轮次的统计量：事件流里用于回看当时的候选分布与裁决
+    "candidates_total",
+    "candidates_blocked_or_exhausted",
+    "selected_source",
+    "round_action",
+    "round_comparable",
+    "op_speedup_pct",
+    "op_gain_threshold_pct",
+    # 意图完整性的细分项：IN-2 读的是合并后的结论
+    "intent_has_budget",
+}
+
+
+def frozen_written_keys() -> set[str]:
+    """出：``freeze_predicate_inputs`` 直接赋值产出的输入键集合。"""
+    source = inspect.getsource(predicates.freeze_predicate_inputs)
+    return set(re.findall(r'inputs\[\s*"([a-z0-9_]+)"\s*\]\s*=', source))
+
+
+def test_frozen_inputs_are_consumed_or_declared_diagnostic():
+    """freeze 算出的每个事实，要么被门禁消费，要么显式声明为诊断用。
+
+    第六维。未声明的孤儿键是"本该有个门禁读它"的信号——`tuning_dir_present` 即如此，
+    它是 OPERATOR_TUNING 回传契约缺失期间唯一能看到的事实，而没有任何门禁读它。
+    """
+    orphans = frozen_written_keys() - gate_inputs() - DIAGNOSTIC_ONLY
+    assert not orphans, (
+        f"冻结输入 {sorted(orphans)} 无人消费且未声明为诊断用——"
+        "若确为排障所需请加入 DIAGNOSTIC_ONLY 并写明用途；"
+        "若本该有门禁读它，缺的是那个门禁"
+    )
+
+
+def test_diagnostic_only_keys_are_still_produced():
+    """声明为诊断用的键必须真的被 freeze 产出。
+
+    否则清单会随代码演进变成一份过期名录，反过来掩盖新出现的孤儿键。
+    """
+    stale = DIAGNOSTIC_ONLY - frozen_written_keys()
+    assert not stale, f"DIAGNOSTIC_ONLY 中的 {sorted(stale)} 已不再由 freeze 产出"
+
+
+def test_schema_error_lists_reach_the_blocked_detail():
+    """算出的字段错误必须进入阻塞说明，不能只算不报。
+
+    交接边界曾因此丢弃 27 条校验错误（AI 会话只看到"仍在等你"）；同一问题在
+    BL-4 与 EV-5 上同样成立过——两处都算了 `*_schema_errors` 却只报一句
+    "schema 不合法"。
+    """
+    source = (SRC / "phases" / "predicates.py").read_text(encoding="utf-8")
+    for key in ("baseline_schema_errors", "round_schema_errors"):
+        assert f'"{key}"' in source
+        assert source.count(f'"{key}"') >= 2, (
+            f"{key} 只被写入未被取用——字段错误算出后又丢弃，"
+            "使用者只会看到一句泛泛的 schema 不合法"
+        )
+    assert "_with_field_errors" in source

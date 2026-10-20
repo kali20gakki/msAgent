@@ -46,7 +46,7 @@ keywords: [hotspot, attribution, admission, 归因, 准入, operator, cannbot, c
 
 | 输入 | 来源 | 缺失时处理 |
 |---|---|---|
-| 候选清单 `round-N/hotspots.json` | F0 落盘（schema 见 tuner-workflow-controller，候选 status=pending） | **先回 F 补齐落盘再归因**——禁止只凭对话记忆开始归因 |
+| 候选清单 `round-N/hotspots.json` | F0 落盘（字段契约见下"落盘字段契约"，候选 status=pending） | **先回 F 补齐落盘再归因**——禁止只凭对话记忆开始归因 |
 | profiling 三件套 | E 阶段 `round-N/profiling/`：`op_statistic.csv` + `kernel_details.csv` + `api_statistic.csv` | 缺件回 E 补采/补解析 |
 | vllm-ascend 源码树 | `pip show vllm_ascend` 的 Editable project location | 询问用户 |
 | vllm 上游源码树 | `pip show vllm` 的位置（含 `model_executor/models/` 模型实现层） | 询问用户 |
@@ -232,6 +232,61 @@ TOP1 是非 CANN 候选（vllm-ascend/vllm 等有源码）时直接进入 H，**
   1. 不可调/未定位的热点算子（算子/占比/原因/已询问记录）
   2. `not_handled` 的发现（仅纯策略层通信、调度/Host 类：算子/占比/定性/一句话建议方向）
   3. 本轮选中进入 H 的算子与选择依据（含通信/搬运类候选的优化路径路由依据）
+- **落盘后执行 `msagent tuner resume <run 目录>`** 把控制权交回控制面：它读到合规的
+  `hotspots.json` 即推进到 OPERATOR_TUNING 并再次交接给你。字段不合规时 resume 会列出
+  具体错误（并写入 `events/events.jsonl` 的 `handoff_product_rejected`），照着改再 resume。
+  `non_operator: true` 时控制面转向非算子优化路径并收尾，不再进入调优。
+
+## 落盘字段契约（`round-N/hotspots.json`）
+
+这份产物是**交接回传产物**：控制面读到它才会继续推进，字段不合规时 `msagent tuner resume`
+会逐项报错并拒绝放行。契约写在此处而非只在别的 skill 里——归因是在这里做的，契约就该在
+这里查得到。
+
+```json
+{
+  "round": 1,
+  "non_operator": false,
+  "candidates": [
+    {
+      "op": "token_bin_counts_and_mask_kernel",
+      "source": "vllm-ascend",
+      "dsl": "triton",
+      "status": "selected",
+      "score_pct": 13.26,
+      "source_path": "/vllm-workspace/vllm-ascend/vllm_ascend/ops/triton/bincount.py",
+      "shapes_topn": [["8,157;8,151936", "int64"]],
+      "capability": "operator:ops-performance-tuning",
+      "attribution": "...", "attribution_status": "located",
+      "disposition": "candidate", "suspected_bound": "memory",
+      "blocked_reason": null, "prior_rounds": []
+    }
+  ]
+}
+```
+
+**校验会拦住的必填项与常见写错**：
+
+| 必须这样写 | 不要写成 | 原因 |
+|---|---|---|
+| 顶层 `round`（整数，等于目录轮号） | `round_no` | 轮号与目录不符时产物会被当作另一轮的事实消费，而这件事本身不报错 |
+| 候选的 `op` | `name` | 与 `round-N.json` 的 `selected_op`、生效态记录同用一个算子标识 |
+| `score_pct`（数值，必填） | 省略 | E2E 天花板预估的基数（见本文 2.x），缺了无从排序 |
+| `status` ∈ `selected`/`pending`/`exhausted`/`blocked` | 自造状态词 | 词表封闭；`exhausted` 与 `pending` 的计数直接决定候选池是否耗尽 |
+| `source` ∈ `vllm-ascend`/`vllm`/`cann` | 写仓库路径或版本 | 决定 O 阶段走哪条回灌路径 |
+| `dsl` ∈ `ascendc`/`triton`/`torch` | 写 `python`/`c++` | 决定编译工具链 |
+| `selected` 候选的 `source_path` 非空 | 留空待 H 阶段再定位 | AT-5 门禁；定位是归因的产出，不是调优的前置作业 |
+| `selected` 候选的 `shapes_topn` 非空 | 留空或写 smoke shape | AT-6 门禁；它是 H/I/L 三处的目标用例 |
+| 一轮**只有一个** `selected` | 多选备用 | "一次一个算子"纪律 |
+| `non_operator`（布尔，顶层） | 省略 | 纯策略层瓶颈的分流信号；省略时控制面无从区分"还在归因"与"已判非算子" |
+
+`source` / `dsl` 允许写成取自词表的数组（跨来源候选），但 `selected` 的那个必须是单值——
+回灌要确定改哪个代码仓、编译要确定用哪条工具链。
+
+其余语义字段（`capability` / `attribution` / `attribution_status` / `disposition` /
+`suspected_bound` / `e2e_ceiling` / `call_chain` / `optimization_route` /
+`selection_rationale` / `cann_clone_grant`）不在校验的必填集内，但归因质量依赖它们，
+按本文各步要求写全。
 
 ## 规则
 
