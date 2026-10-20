@@ -444,14 +444,21 @@ def _bump(progress: list[tuple[str, int]], kind: str) -> None:
 
 
 def test_baseline_runs_exactly_three_perf_rounds(tmp_path):
-    """性能测试跑满三轮即停：中位数需要至少三个样本，多跑则浪费机时。"""
+    """性能测试跑满三轮即停，且接着派汇总。
+
+    断言"不再派 perf"的同时必须断言"该派什么"——**沉默的缺失不会让用例变红**：
+    若规划器因别的原因一条都不派，只查"perf 不在其中"的断言照样通过。夹具不保真
+    第三次（E2E_VALIDATE 把精度比对被跳过当正常）正是这么藏住的。
+    """
     context = make_plan_context(
         tmp_path,
         pm.BASELINE,
         done=[("service.start", 1), ("bench.perf", handlers.PERF_ROUNDS)],
     )
-    assert "bench.perf" not in kinds_of(handlers.plan_tasks(context))
+    planned = kinds_of(handlers.plan_tasks(context))
     context.store.close()
+    assert "bench.perf" not in planned
+    assert planned == ["bench.aggregate"]
 
 
 def test_baseline_perf_repeat_index_follows_progress(tmp_path):
@@ -616,7 +623,11 @@ def test_e2e_validate_perf_uses_round_scope(tmp_path):
 
 
 def test_e2e_validate_skips_projection_without_operator_inputs(tmp_path):
-    """折算报告需算子级结果（来自调优阶段的交接产物），缺失时跳过交门禁拦。"""
+    """折算报告需算子级结果（来自调优阶段的交接产物），缺失时跳过交门禁拦。
+
+    并断言跳过之后接着组装轮次摘要——只查"折算报告不在其中"时，整个阶段卡住不派
+    任何任务也会让断言通过。
+    """
     done = [("bench.perf", handlers.PERF_ROUNDS), ("bench.aggregate", 1)]
     context = make_plan_context(
         tmp_path, pm.E2E_VALIDATE, done=done, params={"candidates_remaining": 1}
@@ -624,6 +635,7 @@ def test_e2e_validate_skips_projection_without_operator_inputs(tmp_path):
     planned = kinds_of(handlers.plan_tasks(context))
     context.store.close()
     assert "report.projection" not in planned
+    assert planned == ["report.round_summary"]
 
 
 def test_e2e_validate_plans_projection_with_operator_inputs(tmp_path):
@@ -717,9 +729,12 @@ def test_progress_is_scoped_to_round(tmp_path):
         round_no=2,
         done=[("bench.perf", handlers.PERF_ROUNDS)],
     )
-    # done 写在 round_no=2 上，故本轮视为已完成
-    assert "bench.perf" not in kinds_of(handlers.plan_tasks(context))
+    # done 写在 round_no=2 上，故本轮视为已完成；同时断言接下来派汇总，
+    # 避免"一条都没派"也让本断言通过
+    planned = kinds_of(handlers.plan_tasks(context))
     context.store.close()
+    assert "bench.perf" not in planned
+    assert planned == ["bench.aggregate"]
 
     run_dir = tmp_path / "tuner-demo"
     store = StateStore(run_dir, "tuner-demo")
@@ -1411,12 +1426,16 @@ def test_e2e_validate_runs_round_golden_before_comparing(tmp_path):
 
 
 def test_e2e_validate_skips_golden_compare_without_baseline_golden(tmp_path):
-    """基线侧没有 golden 清单时不比对——两侧对称，单侧比对无意义。"""
+    """基线侧没有 golden 清单时不比对——两侧对称，单侧比对无意义。
+
+    并断言跳过之后接着组装轮次摘要，不让"一条都没派"蒙过去。
+    """
     done = [("bench.perf", handlers.PERF_ROUNDS), ("bench.aggregate", 1)]
     context = make_plan_context(tmp_path, pm.E2E_VALIDATE, done=done)
     planned = kinds_of(handlers.plan_tasks(context))
     context.store.close()
     assert "report.golden_compare" not in planned
+    assert planned == ["report.round_summary"]
 
 
 def test_round_summary_takes_precision_from_the_compare_task(tmp_path):

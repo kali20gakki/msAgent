@@ -75,6 +75,7 @@ setsid nohup msagent -a Tuner -am aggressive --trace-jsonl trace.jsonl \
 
 - 可选在**工作目录**放置 `e2e_config.yaml`（`npu_devices: auto` 自动选空闲卡，`aisbench` 段配置 AISBench 环境与基准口径），省去多轮问答并支撑断点续跑；不放置则纯对话补全
 - 服务级基准使用 AISBench（需 Python 3.10–3.12 独立环境，`aisbench.env_cmd` 提供激活命令；未安装时 agent 出示指引、经授权后安装）。该环境的 `pyarrow` 须钉在 `17.0.0`——26 版要求 NumPy ≥ 2.0，与锁定的 1.26.4 冲突
+- AISBench 所在解释器**由控制面自动探测**（优先 `ais_bench` 可执行文件的同目录解释器），探测过程记在 `baseline/preflight_report.json` 的 `aisbench_probed`。自动探测选错时在 `e2e_config.yaml` 的 `aisbench.python` 里显式指定，**不要靠调整 PATH 来影响它**
 - 会话中断（如 LLM 网关故障）后：`msagent tuner status <run 目录>` 即恢复上下文，`resume` 从中断处继续，无需重做基线
 - 产物目录（自动创建于工作目录）：`tuner-<模型名>-<时间戳>/`，内含 `state/`、`events/`、`baseline/`、`round-N/`（完整闭环含 profiling 数据约 30–50 GB，工作目录请放大盘）
 
@@ -109,4 +110,5 @@ setsid nohup msagent -a Tuner -am aggressive --trace-jsonl trace.jsonl \
 - 对 vllm-ascend 工程的源码修改均先回显 diff 并完整落盘 `round-N/redeploy.log`（含回退路径）后直接回灌，可随时按 `redeploy_result.json` 的 `rollback_path` 回滚
 - 建议在 tmux/screen 中运行长任务；全程 2–4 小时（profiling 离线解析与权重加载为物理耗时大头）
 - 阻塞态需人工处置：先看 `msagent tuner status` 的失败任务与 `events/events.jsonl`，排除原因后再 `resume --unblock`——未排除原因就解除，同一问题会再撞一次
-- 联调期间不要执行 `uv tool install --reinstall`：它会在运行中的 agent 脚下换掉虚拟环境
+- 联调期间不要执行 `uv tool install --reinstall`：它会在运行中的 agent 脚下换掉虚拟环境。更新控制面须在 agent 已结束之后
+- 若用到 `msprof-mcp` / `cannbot-skills-mcp`，起 agent 时须把 uv tool 的 bin 目录前置进 PATH（`/root/.local/share/uv/tools/mindstudio-agent/bin`）——那两个 server 只装在那里；控制面本身不需要它们，PATH 保持干净即可
