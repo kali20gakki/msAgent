@@ -27,7 +27,7 @@ from typing import Any
 
 from msagent.tuner_orchestrator.executors import register_all
 from msagent.tuner_orchestrator.executors.base import ExecutorDeps
-from msagent.tuner_orchestrator.phases import handlers
+from msagent.tuner_orchestrator.phases import handlers, handoff
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases.machine import IllegalTransition, PhaseMachine
 from msagent.tuner_orchestrator.phases.predicates import (
@@ -311,61 +311,6 @@ class Coordinator:
             and row.get("kind") == kind
         )
 
-    # 交接阶段 → (产物相对路径, 该产物的校验错误键)
-    HANDOFF_PRODUCTS = {
-        pm.ATTRIBUTION: ("round-{round}/hotspots.json", "hotspots_schema_errors"),
-        pm.OPERATOR_TUNING: (
-            "round-{round}/tuning/tuning_result.json",
-            "tuning_result_schema_errors",
-        ),
-        pm.REDEPLOY: (
-            "round-{round}/redeploy_result.json",
-            "redeploy_result_schema_errors",
-        ),
-    }
-
-    # 交接阶段 → 回传产物的必填字段清单（随交接提示一并输出，每项一行）。
-    # 与 state/schema.py 的校验规则同源，改校验须同改此处——两处不一致时，报给
-    # AI 会话的契约就是错的，而它只会按这里写。
-    # 逐行而非一整段：终端里几百字一行要靠自动折行读，而字段名正是要看清的东西。
-    HANDOFF_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
-        pm.ATTRIBUTION: (
-            "round          整数，须等于所在目录的轮号（不是 round_no）",
-            "non_operator   布尔，是否为纯策略层瓶颈",
-            "candidates[]   候选数组，每项含：",
-            "  op           算子名（不是 name）",
-            "  source       vllm-ascend | vllm | cann",
-            "  dsl          ascendc | triton | torch",
-            "  status       selected | pending | exhausted | blocked",
-            "  score_pct    数值，耗时占比（必填，排序与天花板预估的基数）",
-            "selected 候选另须 source_path 非空、shapes_topn 非空，",
-            "且一轮只允许一个 selected，其 source/dsl 须为单值",
-        ),
-        pm.OPERATOR_TUNING: (
-            "round              整数，须等于所在目录的轮号",
-            "op                 本轮调优的算子名",
-            "converged          布尔，子状态机是否已结束迭代（未完就写 false）",
-            "build_failed       布尔，编译或工程正确性全集是否失败",
-            "precision_pass     布尔，精度是否通过",
-            "op_speedup_pct     数值，算子级净收益",
-            "gain_threshold_pct 数值，本轮回灌门槛",
-            "critic_verdict     approve | advise | reject（不得省略）",
-            "comparison         comparison.md 相对 run 目录的路径（文件须真实存在）",
-        ),
-        pm.REDEPLOY: (
-            "round              整数，须等于所在目录的轮号",
-            "applied            布尔，改动是否已合入",
-            "effective_verified 布尔，三层生效验证是否通过",
-            "source             vllm-ascend | vllm | cann（单值）",
-            "rollback_path      回退路径说明（必填）",
-            "verification       对象，三项均为布尔：",
-            "  binary_mtime_ok  目标算子二进制 mtime 为刚刚",
-            "  maps_path_ok     /proc/<pid>/maps 加载路径指向新产物",
-            "  no_jit_fallback  首轮请求无 JIT 207000 / Custom hand fail",
-            "三项全真才允许 effective_verified=true；已合入时建议另记 commit/repo",
-        ),
-    }
-
     def _absorb_handoff(self, phase: str, round_no: int) -> None:
         """把交接阶段回传的产物吸收为控制面状态。
 
@@ -459,8 +404,8 @@ class Coordinator:
         每个新 run 都先撞一次墙；把必填字段摆在交接那一刻的输出里，才是让契约出现
         在真正需要它的位置。
         """
-        template, error_key = self.HANDOFF_PRODUCTS.get(phase, ("", None))
-        product = template.format(round=self.machine.round_no) if template else ""
+        product = handoff.product_path(phase, self.machine.round_no)
+        error_key = handoff.error_key(phase)
         base = f"{phase} 阶段由 AI 会话接管；产物落回 {self.run_dir} 后执行 resume"
 
         errors = list(inputs.get(error_key) or []) if error_key else []
@@ -468,7 +413,7 @@ class Coordinator:
             if not product:
                 return base
             lines = [base, f"  期望产物：{product}"]
-            contract = self.HANDOFF_REQUIRED_FIELDS.get(phase)
+            contract = handoff.required_fields(phase)
             if contract:
                 lines.append("  必填字段：")
                 lines.extend(f"    {item}" for item in contract)

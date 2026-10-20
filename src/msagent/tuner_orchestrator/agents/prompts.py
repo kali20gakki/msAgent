@@ -1,0 +1,395 @@
+"""提示词装配：把状态投影渲染成交给 AI 会话的文本。
+
+**只渲染当前够得着的契约。** 不把 AI 必然被拒的东西发给它——提示词里出现一个不可
+提案的动作，它就会去提，然后被软拒绝，白耗一轮。故可提案动作、期望产物、必填字段
+全部按当前阶段取，而非把全部动作目录倒出来。
+
+**长参考不进提示词常驻。** 采集交付件清单、候选池全文、各轮历史都可能很长；此处只
+给摘要与"去哪取"，细节由 AI 用只读通道按需拉取。提示词是入口，不是档案。
+
+目前有两种渲染：
+
+* :func:`render_handoff` —— 给**人**看的交接提示词，由 ``tuner handoff-prompt`` 输出，
+  使用者粘给一个新的 AI 会话。它替代了此前"人自己凭记忆写提示词"的做法：真机第 20
+  轮的 `errors: 0` 是部署侧手工把字段契约钉进指令里换来的，那说明契约本该由控制面
+  提供——它手里本来就有全部事实。
+* :func:`render_role` —— 给**循环内角色**装配的 phase-scoped 提示词（P2 批次 4 接入
+  自动调起时使用）。两者共用同一份投影，故不会出现"人看到的契约"与"agent 收到的
+  契约"不一致。
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from msagent.tuner_orchestrator.agents.projection import StateProjection
+from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.policy import actions as ac
+
+__all__ = ["ROLE_BY_PHASE", "render_handoff", "render_role"]
+
+# 阶段 → 承接它的角色。角色与阶段 1:1，故越权必表现为越阶段（见设计 §6）。
+ROLE_BY_PHASE: dict[str, str] = {
+    pm.ATTRIBUTION: "analyst",
+    pm.OPERATOR_TUNING: "operator",
+    pm.REDEPLOY: "operator",
+}
+
+# 各交接阶段的一句话任务描述。放在提示词开头——AI 先要知道"要我干什么"，
+# 再看"有哪些事实"。
+TASK_BY_PHASE: dict[str, str] = {
+    pm.ATTRIBUTION: (
+        "读本轮整网采集的交付件，判断瓶颈在哪、是否可落地为算子问题、本轮选哪个候选，"
+        "然后把候选池落盘"
+    ),
+    pm.OPERATOR_TUNING: (
+        "对选中的那一个算子做调优：定 Bound、选机制、单变量迭代，到停止准则为止，"
+        "然后把调优结论落盘"
+    ),
+    pm.REDEPLOY: (
+        "按算子来源选回灌路径，改动前回显 diff 并落盘，回灌后做三层生效确认，"
+        "然后把回灌结论落盘"
+    ),
+}
+
+
+def render_handoff(proj: StateProjection) -> str:
+    """把投影渲染成可直接粘给 AI 会话的交接提示词。
+
+    入：``proj`` 状态投影。出：提示词全文。
+
+    非交接阶段也会渲染——此时说明该阶段由控制面执行、无需 AI 接管，而不是报错：
+    使用者在任意时刻敲这个命令都该得到一个有意义的回答。
+    """
+    lines: list[str] = []
+    role = ROLE_BY_PHASE.get(proj.phase)
+
+    if role is None:
+        return _render_not_a_handoff(proj)
+
+    lines += [
+        f"# {proj.phase} 交接任务（第 {proj.round_no} 轮）",
+        "",
+        f"你承担 **{role}** 角色。{TASK_BY_PHASE.get(proj.phase, '')}。",
+        "",
+        f"- run 目录：`{proj.run_dir}`",
+        f"- 模型：{proj.model or '未记录'}",
+        f"- 对应旧流程阶段：{proj.phase_letters}",
+    ]
+    if proj.goal.get("user_goal"):
+        lines.append(f"- 本次目标：{proj.goal['user_goal']}")
+    lines += [
+        "",
+        "读这份提示词之前先读角色说明 "
+        f"`resources/configs/default/prompts/roles/{role}.md`——那里是纪律，"
+        "这里是本轮的事实。",
+        "",
+    ]
+
+    lines += _section_deliverable(proj)
+    lines += _section_facts(proj)
+    lines += _section_history(proj)
+    lines += _section_constraints(proj)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_role(proj: StateProjection, role: str) -> str:
+    """装配循环内角色的 phase-scoped 提示词。
+
+    入：``proj`` 状态投影、``role`` 角色名。出：提示词全文。
+
+    与 :func:`render_handoff` 的差别只在**写入方式**：循环内角色经 ``emit_intent``
+    提交，故此处渲染可提案动作与被拒历史，而不是"把产物落盘后执行 resume"。
+    事实部分完全共用，避免人看到的契约与 agent 收到的契约分叉。
+    """
+    lines = [
+        f"# 当前阶段：{proj.phase}（第 {proj.round_no} 轮）",
+        "",
+        f"你是 **{role}**。{TASK_BY_PHASE.get(proj.phase, '按本阶段职责推进')}。",
+        "",
+    ]
+    lines += _section_proposable(proj)
+    lines += _section_facts(proj)
+    lines += _section_history(proj)
+    lines += _section_denials(proj)
+    lines += _section_constraints(proj)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+# ---------------------------------------------------------------- 分节
+
+
+def _render_not_a_handoff(proj: StateProjection) -> str:
+    """入：``proj`` 投影。出：非交接阶段的说明文本。"""
+    lines = [
+        f"# {proj.phase}（第 {proj.round_no} 轮）由控制面执行，无需 AI 接管",
+        "",
+        f"该阶段的动作全部 internal-only，由协调器直派。run 目录：`{proj.run_dir}`。",
+        "",
+    ]
+    if proj.stop_reason:
+        lines += [f"当前停止原因：`{proj.stop_reason}`。", ""]
+    lines += [
+        "推进它用：",
+        "",
+        "```bash",
+        f"msagent tuner resume {proj.run_dir}",
+        "```",
+        "",
+        "下一个需要 AI 接管的阶段是 ATTRIBUTION（归因）、OPERATOR_TUNING（算子调优）"
+        "或 REDEPLOY（回灌）；到达时再执行本命令取当轮提示词。",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _section_deliverable(proj: StateProjection) -> list[str]:
+    """入：``proj`` 投影。出：交付要求一节。
+
+    必填字段逐行列出，并把产物已落回但不合规的情形单独说明——这是真机第 20 轮
+    `errors: 0` 的来源：契约摆在眼前，而不是靠撞错误清单倒推。
+    """
+    lines = ["## 交付要求", ""]
+    if not proj.expected_product:
+        lines += ["本阶段未声明回传产物。", ""]
+        return lines
+
+    lines += [f"把结论写成 `{proj.expected_product}`（相对 run 目录）。", ""]
+    if proj.required_fields:
+        lines += ["必填字段，逐项都要有：", "", "```"]
+        lines += list(proj.required_fields)
+        lines += ["```", ""]
+
+    if proj.product_present and proj.schema_errors:
+        lines += [
+            f"**该产物已存在但校验未通过（{len(proj.schema_errors)} 项），故未被放行。**"
+            "照下列字段改正即可，不必重做分析：",
+            "",
+        ]
+        shown = proj.schema_errors[:12]
+        lines += [f"- {item}" for item in shown]
+        if len(proj.schema_errors) > len(shown):
+            lines.append(
+                f"- …另有 {len(proj.schema_errors) - len(shown)} 项同类错误，"
+                "详见 `events/events.jsonl`"
+            )
+        lines.append("")
+    elif proj.product_present:
+        lines += ["该产物已存在且校验通过——若无需修改，直接执行下方 resume 即可。", ""]
+
+    lines += [
+        "落盘后执行（控制面读到合规产物即自行继续，不需要另发通知）：",
+        "",
+        "```bash",
+        f"msagent tuner resume {proj.run_dir}",
+        "```",
+        "",
+    ]
+    return lines
+
+
+def _section_proposable(proj: StateProjection) -> list[str]:
+    """入：``proj`` 投影。出：可提案动作一节（循环内角色用）。"""
+    if not proj.proposable:
+        return [
+            "本阶段无可提案动作——全部由协调器直派。",
+            "",
+        ]
+    lines = ["## 本阶段可提案的动作", "", "只有这几个；提其他动作会被软拒绝。", ""]
+    for name in proj.proposable:
+        meta = ac.action(name)
+        if meta is None:
+            continue
+        evidence = (
+            "，须引用 " + "、".join(meta.evidence_required)
+            if meta.evidence_required
+            else ""
+        )
+        lines.append(f"- `{name}`：{meta.description}{evidence}")
+    lines += [
+        "",
+        "度量、裁决、回灌由协调器执行，提议即被拒。需要它们的**结果**时用 "
+        "`REQUEST`，不要自己跑一遍——自己跑的数字与基线不同口径，不可比也不可采信。",
+        "",
+    ]
+    return lines
+
+
+def _section_facts(proj: StateProjection) -> list[str]:
+    """入：``proj`` 投影。出：可用事实一节。
+
+    采集负载按"有没有算子级统计"区分——归因要按算子耗时占比排序，在只有时间线的
+    负载上找占比会找不到，而 AI 无从判断是自己找错了地方还是数据真缺。
+    """
+    lines = ["## 手上的事实", ""]
+
+    if proj.baseline_throughput is not None:
+        lines.append(f"- 基线吞吐中位数：{proj.baseline_throughput}")
+    if proj.golden_consistency is not None:
+        lines.append(
+            f"- golden 一致率底座：{proj.golden_consistency}"
+            "（判定基准是优化前后一致率不低于它，不是 100% 逐字一致）"
+        )
+    if proj.bench_lock:
+        lines.append(f"- 度量口径（已锁定，不得改动）：`{_compact(proj.bench_lock)}`")
+
+    if proj.loads:
+        lines.append("- 本轮采集负载：")
+        for load in proj.loads:
+            if load.has_operator_stats:
+                note = (
+                    "有算子级统计（op_statistic / kernel_details），按它排算子耗时占比"
+                )
+            elif load.ok:
+                note = (
+                    "交付件齐备但**只有时间线级产物**——该负载按输入输出长度判为 "
+                    "prefill 型，算子级统计不在其必需集内，别在这里找占比"
+                )
+            else:
+                note = f"交付件不全，缺 {'、'.join(load.missing) or '未记录'}"
+            lines.append(f"  - `{load.name}`：{note}")
+        if proj.profile_window_seconds is not None:
+            lines.append(f"  - 采集窗口：{proj.profile_window_seconds} 秒")
+
+    if proj.selected is not None:
+        lines += ["- **本轮选中的算子**："]
+        for key, label in (
+            ("op", "算子"),
+            ("source", "来源"),
+            ("dsl", "后端"),
+            ("score_pct", "耗时占比%"),
+            ("source_path", "源码路径"),
+            ("suspected_bound", "疑似 Bound"),
+            ("capability", "能力映射"),
+        ):
+            value = proj.selected.get(key)
+            if value not in (None, "", []):
+                lines.append(f"  - {label}：{value}")
+        shapes = proj.selected.get("shapes_topn")
+        if shapes:
+            lines.append(
+                f"  - 实际调用 shape/dtype：`{_compact(shapes)}`"
+                "（调优的目标用例一律用这组，禁止 smoke shape 替代）"
+            )
+    elif proj.candidates:
+        lines.append(
+            f"- 候选池：共 {proj.candidates_total} 条"
+            + (
+                f"（下列前 {len(proj.candidates)} 条）"
+                if proj.candidates_total > len(proj.candidates)
+                else ""
+            )
+        )
+        for item in proj.candidates:
+            lines.append(
+                f"  - `{item.get('op')}`  {item.get('source')}/{item.get('dsl')}"
+                f"  占比 {item.get('score_pct')}  状态 {item.get('status')}"
+            )
+
+    if proj.effective:
+        source = proj.effective.get("source") or {}
+        lines.append(
+            f"- 当前生效态：第 {proj.effective.get('round_no')} 轮"
+            f"（commit {source.get('commit') or '未记录'}）"
+        )
+
+    missing = proj.missing_facts
+    if missing:
+        lines += ["", "**以下事实当前确实没有**（不是漏写）：", ""]
+        lines += [f"- {item}" for item in missing]
+
+    lines.append("")
+    return lines
+
+
+def _section_history(proj: StateProjection) -> list[str]:
+    """入：``proj`` 投影。出：历史轮次一节。"""
+    if not proj.rounds:
+        return []
+    lines = [
+        "## 之前各轮",
+        "",
+        "| 轮 | 算子 | vs 基线% | vs 上一生效态% | 裁决 |",
+        "|---|---|---|---|---|",
+    ]
+    for item in proj.rounds:
+        lines.append(
+            f"| {item.round_no} | {item.op or '—'} | "
+            f"{_fmt(item.gain_vs_baseline_pct)} | "
+            f"{_fmt(item.gain_vs_last_effective_pct)} | {item.action or '待判定'} |"
+        )
+    lines += [
+        "",
+        "同算子再次选中须有新证据（占比变化 >2pp 或出现新 shape），否则记 "
+        "`exhausted`——否则两个算子轮流当热点会使候选池永不空。",
+        "",
+    ]
+    return lines
+
+
+def _section_denials(proj: StateProjection) -> list[str]:
+    """入：``proj`` 投影。出：被拒历史一节（循环内角色用）。"""
+    if not proj.denials:
+        return []
+    lines = ["## 你此前被拒的提案", "", "改正后再提；重复提同一个不会有新结果。", ""]
+    for item in proj.denials:
+        action = f"`{item.get('action')}` " if item.get("action") else ""
+        lines.append(f"- {action}rule `{item.get('rule')}`：{item.get('hint')}")
+    lines.append("")
+    return lines
+
+
+def _section_constraints(proj: StateProjection) -> list[str]:
+    """入：``proj`` 投影。出：硬性约束一节。
+
+    只列与本阶段相关的那几条。全文纪律在角色说明里，此处是会直接撞上的红线。
+    """
+    lines = ["## 本阶段红线", ""]
+    common = [
+        "产物只能落在 run 目录内的相对路径下，不写绝对路径、不含 `..`。",
+        "`state/` 下的文件由控制面单写，不要改动。",
+        "不手工执行已被接管的步骤（起服务、跑基准、采集、复测、改裁决字段）——"
+        "手工代劳会使控制态与磁盘产物不一致，而这种不一致当时不报错，下一轮对账才暴露。",
+    ]
+    if proj.phase == pm.ATTRIBUTION:
+        common += [
+            "一轮只标记一个 `selected`，校验会拦住多于一个。",
+            "不做类型预排除：通信类的可算子级部分与搬运类浪费同样进入调优，"
+            "能否优化由能力映射判定。",
+        ]
+    if proj.phase == pm.OPERATOR_TUNING:
+        common += [
+            "迭代未完就把 `converged` 写 `false`——控制面据此继续等你，而不是判你失败。",
+            "精度与性能测量由协调器执行，不要自己跑；需要结果用 `REQUEST`。",
+            "文件写入仅限 worktree 租约内。",
+        ]
+    if proj.phase == pm.REDEPLOY:
+        common += [
+            "`verification` 三项逐项给出；三项未全真而 `effective_verified=true` 会被拦住。",
+            "起服务一律 `setsid nohup ... & echo $! > serve.pid`，停服务一律 "
+            "`kill -- -$(cat serve.pid)`；**禁止 `pkill -f` 与 `ps aux | grep | kill` 扫杀**"
+            '——本进程 argv 里含 "vllm" 字样，扫杀会杀死自己。',
+        ]
+    if proj.pending_approvals:
+        common.append(
+            f"有待决审批：{'、'.join(proj.pending_approvals)}——相关动作在批准前不会执行。"
+        )
+    lines += [f"- {item}" for item in common]
+    lines.append("")
+    return lines
+
+
+# ---------------------------------------------------------------- 工具
+
+
+def _compact(value: Any) -> str:
+    """入：``value`` 任意可序列化值。出：紧凑的单行 JSON 文本。"""
+    try:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _fmt(value: float | None) -> str:
+    """入：``value`` 数值或 None。出：表格里的显示文本。"""
+    return "—" if value is None else f"{value:+.2f}"

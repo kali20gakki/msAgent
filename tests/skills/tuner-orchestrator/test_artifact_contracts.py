@@ -429,10 +429,9 @@ def test_bench_lock_comparison_reports_differing_fields():
 
 def test_every_handoff_phase_declares_its_product():
     """每个交接阶段都要声明期望产物，否则无从告知对方该交什么。"""
-    from msagent.tuner_orchestrator.coordinator import Coordinator
-    from msagent.tuner_orchestrator.phases import handlers
+    from msagent.tuner_orchestrator.phases import handlers, handoff
 
-    declared = set(Coordinator.HANDOFF_PRODUCTS)
+    declared = set(handoff.HANDOFF_PRODUCTS)
     assert handlers.HANDOFF_PHASES <= declared, (
         f"交接阶段 {sorted(handlers.HANDOFF_PHASES - declared)} 未声明期望产物——"
         "交接提示将只说由 AI 会话接管，不告知该交什么"
@@ -444,10 +443,10 @@ def test_handoff_products_with_schema_have_error_channel():
 
     错误清单算出来却没有键可取，等于没有反馈通道。
     """
-    from msagent.tuner_orchestrator.coordinator import Coordinator
+    from msagent.tuner_orchestrator.phases import handoff
 
     available = frozen_inputs()
-    for phase, (_, error_key) in Coordinator.HANDOFF_PRODUCTS.items():
+    for phase, (_, error_key) in handoff.HANDOFF_PRODUCTS.items():
         if error_key is None:
             continue
         assert error_key in available, (

@@ -1379,7 +1379,9 @@ def test_redeploy_absorption_rejects_unverified_result(tmp_path):
 
 def test_handoff_required_fields_cover_every_handoff_phase(tmp_path):
     """每个交接阶段都须声明必填字段清单——缺了就没有契约可报给 AI 会话。"""
-    assert handlers.HANDOFF_PHASES <= set(Coordinator.HANDOFF_REQUIRED_FIELDS)
+    from msagent.tuner_orchestrator.phases import handoff
+
+    assert handlers.HANDOFF_PHASES <= set(handoff.HANDOFF_REQUIRED_FIELDS)
 
 
 # ------------------------------------------- E2E_VALIDATE 的判定字段来源

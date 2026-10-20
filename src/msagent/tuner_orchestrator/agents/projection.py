@@ -1,0 +1,357 @@
+"""状态投影：把 run 当前的事实投成一份扁平数据，供提示词装配使用。
+
+**只投事实，不作判断。** 投影读产物与控制态，整理成"当前在哪个阶段、该交什么、
+手上有哪些可用的事实、历史各轮怎么裁决的"；它不决定下一步、不评价产物好坏——那是
+阶段谓词与门禁的事。投影出错最多让提示词少说一句，而投影作判断会造出第二套裁决。
+
+**为什么不复用 ``freeze_predicate_inputs``**：那是门禁的输入，形状是布尔与计数
+（"交付件齐备吗"）；提示词要的是内容（"哪个负载有算子级统计、选中的算子叫什么、
+它的 shape 是哪几组"）。同一批文件、两种读法，合并会让其中一方将就另一方。
+
+**缺失的事实要显式说"没有"，不能悄悄省略。** 提示词里少一段，AI 不会知道那段本该
+存在；而写上"本轮尚无采集清单"它就知道该先去取。这与控制面全篇的同一条纪律一致：
+"没测到"与"测到没有"不是一件事。
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from msagent.tuner_orchestrator.phases import handoff
+from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.policy import actions as ac
+
+if TYPE_CHECKING:
+    from msagent.tuner_orchestrator.state.store import StateStore
+
+__all__ = ["LoadFact", "RoundFact", "StateProjection", "project"]
+
+# 投影里每类清单的条数上限。提示词不是档案——候选池可能几十条，全渲染会把真正
+# 要看的东西挤掉；超出部分给出条数，需要细节时用 REQUEST 取产物。
+MAX_CANDIDATES = 12
+MAX_ROUNDS = 10
+MAX_DENIALS = 5
+
+
+@dataclass
+class LoadFact:
+    """一个采集负载的交付件情况。"""
+
+    name: str
+    ok: bool
+    parsed: bool
+    missing: tuple[str, ...] = ()
+    present: tuple[str, ...] = ()
+
+    @property
+    def has_operator_stats(self) -> bool:
+        """出：该负载**实际有没有**算子级统计（``op_statistic.csv`` 或
+        ``kernel_details.csv``）。
+
+        归因要按算子耗时占比排序，只有时间线的负载上找不到占比——**这个区分必须投给
+        AI**，否则它会在一个只有 timeline 的负载上找算子占比，找不到又无从知道是自己
+        找错了地方还是数据真缺。
+
+        **判据是"在不在已落盘清单里"，不是"在不在缺失清单里"。** 被判为 prefill 型的
+        负载只要求时间线级交付件，算子级统计从一开始就不在它的必需集内，故它永远不会
+        出现在 ``missing`` 里——按 ``missing`` 判就会把这类负载当成"有算子级统计"，而
+        AI 照着去找必然空手而归。这与控制面全篇同一条纪律一致：**"没在缺失列表里"
+        不等于"存在"**。
+        """
+        return any(
+            name in ("op_statistic.csv", "kernel_details.csv") for name in self.present
+        )
+
+
+@dataclass
+class RoundFact:
+    """一轮的裁决摘要。"""
+
+    round_no: int
+    op: str = ""
+    gain_vs_baseline_pct: float | None = None
+    gain_vs_last_effective_pct: float | None = None
+    action: str | None = None
+    status: str = ""
+
+
+@dataclass
+class StateProjection:
+    """run 当前状态的扁平投影。"""
+
+    run_dir: Path
+    run_id: str
+    model: str
+    phase: str
+    round_no: int
+    phase_letters: str = ""
+    # 意图与口径
+    goal: dict[str, Any] = field(default_factory=dict)
+    bench_lock: dict[str, Any] = field(default_factory=dict)
+    baseline_throughput: float | None = None
+    golden_consistency: float | None = None
+    # 本阶段的交接契约
+    expected_product: str = ""
+    required_fields: tuple[str, ...] = ()
+    product_present: bool = False
+    schema_errors: tuple[str, ...] = ()
+    proposable: tuple[str, ...] = ()
+    # 可用事实
+    profile_window_seconds: Any = None
+    loads: tuple[LoadFact, ...] = ()
+    candidates: tuple[dict[str, Any], ...] = ()
+    candidates_total: int = 0
+    selected: dict[str, Any] | None = None
+    non_operator: bool | None = None
+    rounds: tuple[RoundFact, ...] = ()
+    effective: dict[str, Any] | None = None
+    denials: tuple[dict[str, Any], ...] = ()
+    pending_approvals: tuple[str, ...] = ()
+    stop_reason: str | None = None
+    blocked_reason: str | None = None
+
+    @property
+    def missing_facts(self) -> list[str]:
+        """出：本阶段本该有、而当前确实没有的事实清单（人话描述）。
+
+        显式列出而非省略：提示词里少一段，AI 不会知道那段本该存在。
+        """
+        absent: list[str] = []
+        if self.baseline_throughput is None:
+            absent.append("基线吞吐（baseline/baseline.json 尚未组装）")
+        if not self.bench_lock:
+            absent.append("度量口径锁定（baseline.json 的 bench_lock）")
+        if self.phase in (pm.ATTRIBUTION,) and not self.loads:
+            absent.append("本轮采集清单（round-N/profile_manifest.json）")
+        if self.phase in (pm.OPERATOR_TUNING, pm.REDEPLOY) and self.selected is None:
+            absent.append(
+                "本轮选中候选（round-N/hotspots.json 里 status=selected 的那条）"
+            )
+        return absent
+
+
+def project(
+    run_dir: Path,
+    *,
+    phase: str,
+    round_no: int,
+    store: StateStore | None = None,
+) -> StateProjection:
+    """把 run 当前状态投成一份扁平数据。
+
+    入：``run_dir`` run 目录、``phase`` 当前阶段、``round_no`` 轮号、``store``
+    控制态（给定时补上模型名、待决审批、被拒历史等库内事实）。
+    出：:class:`StateProjection`。
+
+    **不抛异常**：产物缺失或损坏时对应字段留空，由 ``missing_facts`` 如实列出。
+    投影本身失败会让交接提示整段无法生成，而那时使用者连"缺什么"都看不到。
+    """
+    run_dir = Path(run_dir)
+    round_dir = run_dir / f"round-{round_no}"
+    baseline = _json(run_dir / "baseline" / "baseline.json") or {}
+    intent = _json(run_dir / "state" / "intent.json") or {}
+
+    proj = StateProjection(
+        run_dir=run_dir,
+        run_id=run_dir.name,
+        model=str(intent.get("model") or ""),
+        phase=phase,
+        round_no=round_no,
+        phase_letters=pm.PHASE_LETTERS.get(phase, ""),
+        goal=_goal(intent),
+        bench_lock=dict(baseline.get("bench_lock") or {}),
+        baseline_throughput=_number(baseline.get("throughput_median")),
+        golden_consistency=_number(baseline.get("golden_baseline_consistency")),
+        expected_product=handoff.product_path(phase, round_no),
+        required_fields=handoff.required_fields(phase),
+        proposable=tuple(m.name for m in ac.proposable_in_phase(phase)),
+    )
+
+    if proj.expected_product:
+        proj.product_present = (run_dir / proj.expected_product).exists()
+
+    manifest = _json(round_dir / "profile_manifest.json")
+    if manifest:
+        proj.profile_window_seconds = manifest.get("window_seconds")
+        proj.loads = _loads(manifest)
+
+    hotspots = _json(round_dir / "hotspots.json")
+    if hotspots:
+        proj.non_operator = bool(hotspots.get("non_operator"))
+        all_candidates = [
+            c for c in (hotspots.get("candidates") or []) if isinstance(c, dict)
+        ]
+        proj.candidates_total = len(all_candidates)
+        proj.candidates = tuple(_candidate(c) for c in all_candidates[:MAX_CANDIDATES])
+        proj.selected = next(
+            (
+                _candidate(c, full=True)
+                for c in all_candidates
+                if c.get("status") == "selected"
+            ),
+            None,
+        )
+        proj.schema_errors = _schema_errors(hotspots, round_no)
+
+    proj.rounds = _rounds(run_dir, round_no)
+    proj.effective = _json(run_dir / "state" / "effective_state.json")
+
+    if store is not None:
+        _from_store(proj, store)
+    return proj
+
+
+# ---------------------------------------------------------------- 内部
+
+
+def _json(path: Path) -> dict[str, Any] | None:
+    """入：``path`` 文件路径。出：解析后的 JSON 对象；不可读或非对象时为 None。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _number(value: Any) -> float | None:
+    """入：``value`` 任意值。出：其数值；非数值（含 bool）时为 None。"""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _goal(intent: dict[str, Any]) -> dict[str, Any]:
+    """入：``intent`` 意图产物。出：目标与预算的摘要。"""
+    goal = intent.get("goal") or {}
+    return {
+        "mode": intent.get("mode"),
+        "target_gain_pct": goal.get("target_gain_pct")
+        if isinstance(goal, dict)
+        else None,
+        "budget_minutes": intent.get("budget_minutes"),
+        "max_rounds": intent.get("max_rounds"),
+        "user_goal": intent.get("user_goal"),
+    }
+
+
+def _loads(manifest: dict[str, Any]) -> tuple[LoadFact, ...]:
+    """入：``manifest`` 采集清单。出：各负载的交付件事实。"""
+    raw = manifest.get("loads")
+    if not isinstance(raw, dict):
+        return ()
+    facts: list[LoadFact] = []
+    for name, info in sorted(raw.items()):
+        if not isinstance(info, dict):
+            continue
+        facts.append(
+            LoadFact(
+                name=str(name),
+                ok=bool(info.get("ok")),
+                parsed=bool(info.get("parsed")),
+                missing=tuple(str(m) for m in (info.get("missing") or [])),
+                # 已落盘的交付件清单。采集校验把它同时记在每个负载条目的 present 与
+                # 顶层的 deliverables_by_load 里，两处取其一即可
+                present=tuple(
+                    str(f)
+                    for f in (
+                        info.get("present")
+                        or (manifest.get("deliverables_by_load") or {}).get(name)
+                        or []
+                    )
+                ),
+            )
+        )
+    return tuple(facts)
+
+
+def _candidate(raw: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
+    """入：``raw`` 候选条目、``full`` 是否带全部归因字段。
+    出：候选摘要；``full`` 为真时附 shape 清单与能力映射等调优所需字段。
+    """
+    summary: dict[str, Any] = {
+        "op": raw.get("op"),
+        "source": raw.get("source"),
+        "dsl": raw.get("dsl"),
+        "status": raw.get("status"),
+        "score_pct": raw.get("score_pct"),
+    }
+    if not full:
+        return summary
+    summary.update(
+        {
+            "source_path": raw.get("source_path"),
+            "shapes_topn": raw.get("shapes_topn"),
+            "capability": raw.get("capability"),
+            "suspected_bound": raw.get("suspected_bound"),
+            "e2e_ceiling": raw.get("e2e_ceiling"),
+            "prior_rounds": raw.get("prior_rounds"),
+        }
+    )
+    return summary
+
+
+def _schema_errors(hotspots: dict[str, Any], round_no: int) -> tuple[str, ...]:
+    """入：``hotspots`` 候选池、``round_no`` 轮号。出：其校验错误（文本）。
+
+    产物已落回而不合规时，提示词要把具体字段错误带上——否则 AI 只看到"仍在等你"。
+    """
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_hotspots(
+        hotspots, path=f"round-{round_no}/hotspots.json"
+    )
+    return tuple(str(e) for e in errors)
+
+
+def _rounds(run_dir: Path, round_no: int) -> tuple[RoundFact, ...]:
+    """入：``run_dir`` run 目录、``round_no`` 当前轮号。出：历史各轮的裁决摘要。
+
+    倒序取最近若干轮：历史越久参考价值越低，而提示词长度有限。
+    """
+    facts: list[RoundFact] = []
+    for index in range(round_no, 0, -1):
+        data = _json(run_dir / f"round-{index}" / f"round-{index}.json")
+        if not data:
+            continue
+        e2e = data.get("e2e") or {}
+        facts.append(
+            RoundFact(
+                round_no=index,
+                op=str(data.get("selected_op") or ""),
+                gain_vs_baseline_pct=_number(e2e.get("gain_vs_baseline_pct")),
+                gain_vs_last_effective_pct=_number(
+                    e2e.get("gain_vs_last_effective_pct")
+                ),
+                action=data.get("action"),
+                status=str(data.get("status") or ""),
+            )
+        )
+        if len(facts) >= MAX_ROUNDS:
+            break
+    return tuple(reversed(facts))
+
+
+def _from_store(proj: StateProjection, store: StateStore) -> None:
+    """入：``proj`` 投影、``store`` 控制态。出：无（就地补上库内事实）。"""
+    run = store.get_run()
+    if run:
+        proj.model = str(run.get("model") or proj.model)
+        proj.stop_reason = run.get("stop_reason")
+    proj.pending_approvals = tuple(
+        str(row.get("approval_id")) for row in store.pending_approvals()
+    )
+    # 被拒历史：AI 自纠的依据，只取最近几条——更早的要么已改正，要么反复撞同一道门
+    denials: list[dict[str, Any]] = []
+    for row in store.events(event_type="policy_denial"):
+        payload = row.get("payload") or {}
+        denials.append(
+            {
+                "rule": payload.get("rule"),
+                "hint": payload.get("hint"),
+                "action": payload.get("action_name"),
+            }
+        )
+    proj.denials = tuple(denials[-MAX_DENIALS:])

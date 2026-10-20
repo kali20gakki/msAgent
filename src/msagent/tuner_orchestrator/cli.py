@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any
 
 from msagent.cli.theme import console
+from msagent.tuner_orchestrator.agents.projection import project
+from msagent.tuner_orchestrator.agents.prompts import render_handoff
 from msagent.tuner_orchestrator.coordinator import Coordinator, RunOutcome
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases.predicates import decide_next_phase
@@ -117,6 +119,26 @@ def add_tuner_parser(subparsers: Any) -> None:
         "--json", action="store_true", dest="as_json", help="以 JSON 输出"
     )
 
+    prompt_parser = actions.add_parser(
+        "handoff-prompt", help="Print the handoff prompt for the current phase"
+    )
+    prompt_parser.add_argument("run_dir", help="run 目录")
+    prompt_parser.add_argument(
+        "--phase", default=None, help="覆盖阶段（默认取控制态里的当前阶段）"
+    )
+    prompt_parser.add_argument(
+        "--round", type=int, default=None, dest="round_no", help="覆盖轮号"
+    )
+    prompt_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="输出状态投影而非提示词文本（排查投影本身用）",
+    )
+    prompt_parser.add_argument(
+        "--out", default=None, help="写入文件而非打印（便于直接喂给会话）"
+    )
+
 
 async def handle_tuner_command(args: argparse.Namespace) -> int:
     """分派 ``tuner`` 的子动作。
@@ -132,7 +154,9 @@ async def handle_tuner_command(args: argparse.Namespace) -> int:
         return await asyncio.to_thread(_resume, args)
     if action == "replay":
         return _replay(args)
-    console.print_error("请指定子命令：run / status / resume / replay")
+    if action == "handoff-prompt":
+        return _handoff_prompt(args)
+    console.print_error("请指定子命令：run / status / resume / replay / handoff-prompt")
     return 2
 
 
@@ -500,6 +524,78 @@ def _replay(args: argparse.Namespace) -> int:
         return 1 if mismatches else 0
     finally:
         store.close()
+
+
+# ---------------------------------------------------------- handoff-prompt
+
+
+def _handoff_prompt(args: argparse.Namespace) -> int:
+    """打印当前阶段的交接提示词。
+
+    入：``args`` handoff-prompt 子命令参数。出：退出码。
+
+    **只生成文本，不调起任何 agent、不改动任何状态。** 它把控制面手里已有的事实
+    （run 目录、阶段、轮号、期望产物与必填字段、选中候选、哪个负载有算子级统计、
+    各轮裁决历史）投影成一段可直接粘给 AI 会话的提示词。
+
+    此前这段提示词由人手写：真机第 20 轮那个 `errors: 0` 是部署侧把字段契约逐条
+    钉进自己的首轮指令里换来的——换个人、换个 run 就得重来一遍。契约本该由控制面
+    提供，因为它手里本来就有全部事实。自动调起 agent 属 P2 后续批次，此处先把
+    "提示词由人发明"降为"提示词由人转交"。
+    """
+    run_dir = Path(args.run_dir)
+    store = _open_store(run_dir)
+    if store is None:
+        return 1
+    try:
+        run = store.get_run()
+        if run is None:
+            console.print_error(f"{run_dir} 下没有 run 记录")
+            return 1
+        phase = args.phase or run.get("current_phase") or pm.INIT
+        round_no = (
+            args.round_no
+            if args.round_no is not None
+            else int(run.get("round_no") or 1)
+        )
+        if phase not in pm.PHASES:
+            console.print_error(f"阶段 {phase!r} 不存在；可用：{'、'.join(pm.PHASES)}")
+            return 2
+
+        projection = project(run_dir, phase=phase, round_no=round_no, store=store)
+        if args.as_json:
+            # 与提示词正文同样走 print：富文本渲染会按终端宽度折行，而折行会插入
+            # 换行符使 JSON 不可解析——机器可读的输出不该经过为人眼准备的渲染器
+            print(
+                json.dumps(_projection_json(projection), ensure_ascii=False, indent=2)
+            )
+            return 0
+
+        text = render_handoff(projection)
+        if args.out:
+            out = Path(args.out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8")
+            console.print_success(f"提示词已写入 {out}")
+            return 0
+        # 直接打印原文，不经富文本渲染：这段要被整体复制粘贴，任何装饰都会污染它
+        print(text, end="")
+        return 0
+    finally:
+        store.close()
+
+
+def _projection_json(projection: Any) -> dict[str, Any]:
+    """入：``projection`` 状态投影。出：可序列化字典（``--json`` 用）。
+
+    用于排查投影本身——提示词不对时，先看是渲染的问题还是投影取错了事实。
+    """
+    from dataclasses import asdict
+
+    data = asdict(projection)
+    data["run_dir"] = str(projection.run_dir)
+    data["missing_facts"] = projection.missing_facts
+    return data
 
 
 # ---------------------------------------------------------------- 内部

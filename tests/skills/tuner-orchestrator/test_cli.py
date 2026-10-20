@@ -65,8 +65,8 @@ def test_tuner_is_a_public_command():
     assert "tuner" in PUBLIC_COMMANDS
 
 
-def test_parser_registers_all_four_actions():
-    """四个子动作都能被解析，且参数名与实现读取的一致。"""
+def test_parser_registers_all_actions():
+    """全部子动作都能被解析，且参数名与实现读取的一致。"""
     parser = create_legacy_parser()
     run_args = parser.parse_args(
         [
@@ -99,6 +99,15 @@ def test_parser_registers_all_four_actions():
 
     replay_args = parser.parse_args(["tuner", "replay", "/tmp/r"])
     assert replay_args.tuner_action == "replay"
+
+    prompt_args = parser.parse_args(
+        ["tuner", "handoff-prompt", "/tmp/r", "--phase", "ATTRIBUTION", "--round", "3"]
+    )
+    assert (prompt_args.tuner_action, prompt_args.phase, prompt_args.round_no) == (
+        "handoff-prompt",
+        "ATTRIBUTION",
+        3,
+    )
 
 
 def test_run_requires_model():
@@ -546,3 +555,103 @@ def test_intent_artifact_contains_dataset(tmp_path):
         assert intent["custom_dataset_path"] == "/path/qa.jsonl"
     finally:
         coordinator.close()
+
+
+# ---------------------------------------------------------- handoff-prompt
+
+
+def test_handoff_prompt_prints_contract_for_current_phase(tmp_path, capsys):
+    """默认取控制态里的当前阶段，打印该阶段的交接契约。
+
+    使用者不必自己记在哪一步——阶段与轮号都从库里读。
+    """
+    run_dir = seed_run(tmp_path, phase=pm.ATTRIBUTION, round_no=2)
+    assert dispatch(["tuner", "handoff-prompt", str(run_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "ATTRIBUTION 交接任务（第 2 轮）" in out
+    assert "round-2/hotspots.json" in out
+    assert "msagent tuner resume" in out
+
+
+def test_handoff_prompt_output_is_plain_text(tmp_path, capsys):
+    """原文输出，不经富文本渲染——这段要被整体复制粘贴，装饰会污染它。"""
+    run_dir = seed_run(tmp_path, phase=pm.ATTRIBUTION)
+    dispatch(["tuner", "handoff-prompt", str(run_dir)])
+    out = capsys.readouterr().out
+    assert out.startswith("# ATTRIBUTION")
+
+
+def test_handoff_prompt_accepts_phase_and_round_overrides(tmp_path, capsys):
+    """可覆盖阶段与轮号：人工补跑某一轮的提示词时要用。"""
+    run_dir = seed_run(tmp_path, phase=pm.INIT, round_no=1)
+    dispatch(
+        [
+            "tuner",
+            "handoff-prompt",
+            str(run_dir),
+            "--phase",
+            pm.OPERATOR_TUNING,
+            "--round",
+            "4",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert "OPERATOR_TUNING 交接任务（第 4 轮）" in out
+    assert "round-4/tuning/tuning_result.json" in out
+
+
+def test_handoff_prompt_rejects_unknown_phase(tmp_path, capsys):
+    """阶段名写错时报用法错误并列出可用阶段，而不是生成一段空提示词。"""
+    run_dir = seed_run(tmp_path)
+    assert dispatch(["tuner", "handoff-prompt", str(run_dir), "--phase", "TUNING"]) == 2
+    assert "不存在" in capsys.readouterr().out
+
+
+def test_handoff_prompt_writes_to_file(tmp_path, capsys):
+    """``--out`` 写文件，便于直接喂给会话而不经剪贴板。"""
+    run_dir = seed_run(tmp_path, phase=pm.REDEPLOY)
+    target = tmp_path / "prompt" / "p.md"
+    assert (
+        dispatch(["tuner", "handoff-prompt", str(run_dir), "--out", str(target)]) == 0
+    )
+    assert target.is_file()
+    assert "REDEPLOY" in target.read_text(encoding="utf-8")
+
+
+def test_handoff_prompt_json_shows_the_projection(tmp_path, capsys):
+    """``--json`` 输出投影本身，用于排查"提示词不对"是渲染还是取错了事实。"""
+    run_dir = seed_run(tmp_path, phase=pm.ATTRIBUTION)
+    assert dispatch(["tuner", "handoff-prompt", str(run_dir), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["phase"] == pm.ATTRIBUTION
+    assert "missing_facts" in payload
+
+
+def test_handoff_prompt_rejects_dir_without_control_db(tmp_path, capsys):
+    """没有控制态的目录直接拒绝，不静默生成一段无事实的提示词。"""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert dispatch(["tuner", "handoff-prompt", str(empty)]) == 1
+
+
+def test_handoff_prompt_does_not_mutate_state(tmp_path):
+    """只生成文本：阶段、轮号、任务与事件数一个都不该变。"""
+    run_dir = seed_run(tmp_path, phase=pm.ATTRIBUTION, round_no=2)
+    store = StateStore(run_dir, run_dir.name)
+    before = (
+        dict(store.get_run()),
+        len(store.events()),
+        len(store.tasks_by_round(2)),
+    )
+    store.close()
+
+    dispatch(["tuner", "handoff-prompt", str(run_dir)])
+
+    store = StateStore(run_dir, run_dir.name)
+    after = (
+        dict(store.get_run()),
+        len(store.events()),
+        len(store.tasks_by_round(2)),
+    )
+    store.close()
+    assert before == after

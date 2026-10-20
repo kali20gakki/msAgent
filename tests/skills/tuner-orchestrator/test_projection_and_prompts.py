@@ -1,0 +1,492 @@
+"""状态投影与提示词装配测试。
+
+覆盖 `agents/projection.py`（把产物与控制态投成扁平事实）、`agents/prompts.py`
+（渲染成交给 AI 会话的文本）与 `tuner handoff-prompt` 子命令。
+
+两类用例：
+
+* **投影取对了事实**——尤其"实际有没有算子级统计"这类**不能按缺失清单反推**的判据，
+  以及缺失事实必须被显式列出而不是悄悄省略。
+* **渲染给出了可操作的东西**——期望产物、必填字段、下一步命令、本阶段红线齐备；
+  非交接阶段也要给出有意义的回答而不是报错。
+
+投影与渲染都是纯函数（投影只读、渲染不读盘），故用例只需在临时目录摆好产物。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from msagent.tuner_orchestrator.agents.projection import LoadFact, project
+from msagent.tuner_orchestrator.agents.prompts import (
+    ROLE_BY_PHASE,
+    render_handoff,
+    render_role,
+)
+from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.state.store import StateStore
+
+BASELINE = {
+    "throughput_median": 182.4,
+    "golden_baseline_consistency": 0.97,
+    "bench_lock": {
+        "num_prompts": 200,
+        "batch_size": 16,
+        "input_len": 128,
+        "output_len": 32,
+        "metric": "output_throughput",
+    },
+}
+
+INTENT = {
+    "mode": "full_loop",
+    "goal": {"target_gain_pct": 5.0},
+    "budget_minutes": 480,
+    "max_rounds": 20,
+    "user_goal": "吞吐提升 5%",
+}
+
+SELECTED = {
+    "op": "token_bin_counts_and_mask_kernel",
+    "source": "vllm-ascend",
+    "dsl": "triton",
+    "status": "selected",
+    "score_pct": 13.26,
+    "source_path": "/vllm-workspace/vllm-ascend/vllm_ascend/ops/triton/bincount.py",
+    "shapes_topn": [["8,157;8,151936", "int64"]],
+    "capability": "operator:ops-performance-tuning",
+    "suspected_bound": "memory",
+}
+
+
+def make_run(
+    tmp_path: Path,
+    *,
+    baseline: dict | None = None,
+    manifest: dict | None = None,
+    hotspots: dict | None = None,
+    rounds: dict[int, dict] | None = None,
+    round_no: int = 1,
+) -> Path:
+    """入：各产物内容（None 表示该产物不存在）。出：run 目录路径。
+
+    产物按真实落盘位置摆放。**不提供哪份就真的不摆**——投影的价值一半在于如实说出
+    缺什么，用例若一律摆齐就验不到那半。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True, exist_ok=True)
+    (run_dir / f"round-{round_no}").mkdir(parents=True, exist_ok=True)
+    _write(run_dir / "state" / "intent.json", INTENT)
+    if baseline is not None:
+        (run_dir / "baseline").mkdir(parents=True, exist_ok=True)
+        _write(run_dir / "baseline" / "baseline.json", baseline)
+    if manifest is not None:
+        _write(run_dir / f"round-{round_no}" / "profile_manifest.json", manifest)
+    if hotspots is not None:
+        _write(run_dir / f"round-{round_no}" / "hotspots.json", hotspots)
+    for index, payload in (rounds or {}).items():
+        (run_dir / f"round-{index}").mkdir(parents=True, exist_ok=True)
+        _write(run_dir / f"round-{index}" / f"round-{index}.json", payload)
+    return run_dir
+
+
+def _write(path: Path, payload: dict) -> None:
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def manifest_with(loads: dict[str, dict], window: int = 60) -> dict:
+    """入：``loads`` 各负载条目。出：采集清单，形态与 profile.validate 落盘一致。"""
+    return {
+        "round_no": 1,
+        "window_seconds": window,
+        "code_state_matches": True,
+        "loads": loads,
+        "deliverables_by_load": {
+            name: info.get("present", []) for name, info in loads.items()
+        },
+    }
+
+
+# ------------------------------------------------------- 投影取对了事实
+
+
+def test_projection_reads_baseline_and_intent(tmp_path):
+    """基线口径与意图被投进来——它们是后续一切比对的参照。"""
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.baseline_throughput == 182.4
+    assert proj.golden_consistency == 0.97
+    assert proj.bench_lock["batch_size"] == 16
+    assert proj.goal["target_gain_pct"] == 5.0
+
+
+def test_operator_stats_judged_by_present_not_missing(tmp_path):
+    """ "实际有没有算子级统计"按已落盘清单判，不按缺失清单反推。
+
+    被判为 prefill 型的负载只要求时间线级交付件，算子级统计从一开始就不在它的必需集
+    内，故永远不会出现在 `missing` 里。按 `missing` 判会把它当成"有算子级统计"，
+    而 AI 照着去找必然空手而归——**"没在缺失列表里"不等于"存在"**。
+    """
+    manifest = manifest_with(
+        {
+            "decode_128": {
+                "ok": True,
+                "parsed": True,
+                "missing": [],
+                "present": [
+                    "trace_view.json",
+                    "op_statistic.csv",
+                    "kernel_details.csv",
+                ],
+            },
+            "prefill_2048": {
+                "ok": True,
+                "parsed": True,
+                "missing": [],
+                "present": ["trace_view.json", "api_statistic.csv", "task_time.csv"],
+            },
+        }
+    )
+    run_dir = make_run(tmp_path, baseline=BASELINE, manifest=manifest)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    by_name = {load.name: load for load in proj.loads}
+    assert by_name["decode_128"].has_operator_stats is True
+    assert by_name["prefill_2048"].has_operator_stats is False
+    # 两者的 missing 都是空——这正是不能按它判的原因
+    assert by_name["prefill_2048"].missing == ()
+
+
+def test_operator_stats_falls_back_to_deliverables_by_load(tmp_path):
+    """负载条目没有 present 字段时，退回顶层的 deliverables_by_load。
+
+    两处同源，取其一即可；缺一处不该让判据失效。
+    """
+    loads = {
+        "decode_128": {"ok": True, "parsed": True, "missing": []},
+    }
+    manifest = manifest_with(loads)
+    manifest["deliverables_by_load"] = {"decode_128": ["op_statistic.csv"]}
+    run_dir = make_run(tmp_path, baseline=BASELINE, manifest=manifest)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.loads[0].has_operator_stats is True
+
+
+def test_projection_extracts_selected_candidate_in_full(tmp_path):
+    """选中候选带全部调优所需字段（shape 清单、能力映射、疑似 Bound）。"""
+    hotspots = {"round": 1, "non_operator": False, "candidates": [SELECTED]}
+    run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots)
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1)
+    assert proj.selected is not None
+    assert proj.selected["op"] == SELECTED["op"]
+    assert proj.selected["shapes_topn"] == SELECTED["shapes_topn"]
+    assert proj.selected["capability"] == SELECTED["capability"]
+
+
+def test_projection_lists_candidate_pool_when_nothing_selected(tmp_path):
+    """尚未选中时投候选池摘要——归因正要在这份清单上排序。"""
+    hotspots = {
+        "round": 1,
+        "non_operator": False,
+        "candidates": [
+            {
+                "op": f"op{i}",
+                "source": "vllm-ascend",
+                "dsl": "triton",
+                "status": "pending",
+                "score_pct": float(20 - i),
+            }
+            for i in range(20)
+        ],
+    }
+    run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.selected is None
+    assert proj.candidates_total == 20
+    # 提示词不是档案：超出上限的给条数，细节由 AI 按需拉取
+    assert len(proj.candidates) < 20
+
+
+def test_projection_surfaces_schema_errors_of_existing_product(tmp_path):
+    """产物已落回但不合规时，投影带上具体字段错误。
+
+    否则提示词只会说"仍在等你"，与真机丢弃 27 条校验错误是同一个问题。
+    """
+    hotspots = {"candidates": [{"name": "wrong_field"}]}  # 缺 round、op 写成 name
+    run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.product_present is True
+    assert proj.schema_errors
+    assert any("round" in e for e in proj.schema_errors)
+    assert any("op" in e for e in proj.schema_errors)
+
+
+def test_missing_facts_are_listed_explicitly(tmp_path):
+    """本该有而确实没有的事实要被列出，不是悄悄省略。
+
+    提示词里少一段，AI 不会知道那段本该存在；写上"本轮尚无采集清单"它才知道该先取。
+    """
+    run_dir = make_run(tmp_path)  # 既无基线也无采集清单
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    missing = proj.missing_facts
+    assert any("基线吞吐" in item for item in missing)
+    assert any("度量口径" in item for item in missing)
+    assert any("采集清单" in item for item in missing)
+
+
+def test_missing_selected_is_reported_in_tuning_phase(tmp_path):
+    """调优阶段缺选中候选时要说出来——那是本阶段唯一的输入。"""
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1)
+    assert any("选中候选" in item for item in proj.missing_facts)
+
+
+def test_projection_collects_round_history(tmp_path):
+    """历史各轮的收益与裁决被投进来，且按轮号升序。"""
+    rounds = {
+        1: {
+            "round": 1,
+            "selected_op": "opA",
+            "action": "keep",
+            "status": "active",
+            "e2e": {"gain_vs_baseline_pct": 7.3, "gain_vs_last_effective_pct": 7.3},
+        },
+        2: {
+            "round": 2,
+            "selected_op": "opB",
+            "action": "rollback",
+            "status": "active",
+            "e2e": {"gain_vs_baseline_pct": 5.1, "gain_vs_last_effective_pct": -2.0},
+        },
+    }
+    run_dir = make_run(tmp_path, baseline=BASELINE, rounds=rounds, round_no=2)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    assert [r.round_no for r in proj.rounds] == [1, 2]
+    assert proj.rounds[1].action == "rollback"
+    assert proj.rounds[1].gain_vs_last_effective_pct == -2.0
+
+
+def test_projection_tolerates_corrupt_products(tmp_path):
+    """产物损坏时对应字段留空而不抛异常。
+
+    投影失败会让整段提示词无法生成，那时使用者连"缺什么"都看不到。
+    """
+    run_dir = make_run(tmp_path)
+    (run_dir / "baseline").mkdir(parents=True, exist_ok=True)
+    (run_dir / "baseline" / "baseline.json").write_text("{ 坏的", encoding="utf-8")
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.baseline_throughput is None
+
+
+def test_projection_reads_store_facts(tmp_path):
+    """给了控制态时补上模型名与待决审批。"""
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="Qwen2.5-Coder-0.5B")
+    store.request_approval("ap-1", "CANN_CLONE", {"repo": "cann-ops"})
+    try:
+        proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1, store=store)
+    finally:
+        store.close()
+    assert proj.model == "Qwen2.5-Coder-0.5B"
+    assert proj.pending_approvals
+
+
+def test_projection_reads_denial_history(tmp_path):
+    """被拒历史被投进来——它是 AI 自纠的依据。"""
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+    store.append_event(
+        "policy_denial",
+        {
+            "rule": "coordinator_managed_action",
+            "hint": "用 REQUEST",
+            "action_name": "bench.perf",
+        },
+    )
+    try:
+        proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1, store=store)
+    finally:
+        store.close()
+    assert proj.denials and proj.denials[-1]["rule"] == "coordinator_managed_action"
+
+
+# ------------------------------------------------------- 渲染给出可操作的东西
+
+
+def _handoff(tmp_path, phase, **kwargs) -> str:
+    run_dir = make_run(tmp_path, baseline=BASELINE, **kwargs)
+    return render_handoff(project(run_dir, phase=phase, round_no=1))
+
+
+def test_handoff_prompt_states_product_fields_and_next_command(tmp_path):
+    """交接提示词三件齐备：期望产物、必填字段、下一步命令。
+
+    缺任一件，使用者就得回去翻文档——而契约放错地方正是真机 27 条字段名错误的根因。
+    """
+    text = _handoff(
+        tmp_path,
+        pm.OPERATOR_TUNING,
+        hotspots={"round": 1, "non_operator": False, "candidates": [SELECTED]},
+    )
+    assert "round-1/tuning/tuning_result.json" in text
+    assert "critic_verdict" in text and "converged" in text
+    assert "msagent tuner resume" in text
+
+
+def test_handoff_prompt_names_the_role_and_its_file(tmp_path):
+    """指明角色并指向角色说明——纪律在那边，本提示词只给本轮事实。"""
+    text = _handoff(tmp_path, pm.ATTRIBUTION)
+    assert "analyst" in text
+    assert "roles/analyst.md" in text
+
+
+def test_handoff_prompt_warns_which_load_lacks_operator_stats(tmp_path):
+    """只有时间线产物的负载要明确标出，别让 AI 在那里找算子占比。"""
+    manifest = manifest_with(
+        {
+            "decode_128": {
+                "ok": True,
+                "parsed": True,
+                "missing": [],
+                "present": ["op_statistic.csv", "kernel_details.csv"],
+            },
+            "prefill_2048": {
+                "ok": True,
+                "parsed": True,
+                "missing": [],
+                "present": ["trace_view.json", "task_time.csv"],
+            },
+        }
+    )
+    text = _handoff(tmp_path, pm.ATTRIBUTION, manifest=manifest)
+    assert "只有时间线级产物" in text
+    assert "别在这里找占比" in text
+
+
+def test_handoff_prompt_shows_schema_errors_and_says_not_to_redo(tmp_path):
+    """产物不合规时列出字段错误，并说明不必重做分析。
+
+    照字段改正与重做一遍分析，代价差一个数量级。
+    """
+    text = _handoff(tmp_path, pm.ATTRIBUTION, hotspots={"candidates": [{"name": "x"}]})
+    assert "校验未通过" in text
+    assert "不必重做分析" in text
+
+
+def test_handoff_prompt_truncates_long_error_lists(tmp_path):
+    """错误条数多时截断并指向事件流，不把命令行冲掉。"""
+    candidates = [{"name": f"op{i}"} for i in range(20)]
+    text = _handoff(tmp_path, pm.ATTRIBUTION, hotspots={"candidates": candidates})
+    assert "另有" in text and "events/events.jsonl" in text
+
+
+def test_handoff_prompt_lists_missing_facts(tmp_path):
+    """缺失的事实在提示词里被明说是"确实没有"，而非留白。"""
+    run_dir = make_run(tmp_path)
+    text = render_handoff(project(run_dir, phase=pm.ATTRIBUTION, round_no=1))
+    assert "确实没有" in text
+    assert "不是漏写" in text
+
+
+def test_handoff_prompt_carries_phase_specific_redlines(tmp_path):
+    """红线按阶段给：调优阶段提 converged 与 worktree，回灌阶段提防自杀纪律。"""
+    tuning = _handoff(tmp_path / "a", pm.OPERATOR_TUNING)
+    assert "converged" in tuning and "worktree" in tuning
+    redeploy = _handoff(tmp_path / "b", pm.REDEPLOY)
+    assert "pkill -f" in redeploy and "verification" in redeploy
+
+
+def test_handoff_prompt_mentions_pending_approvals(tmp_path):
+    """有待决审批时要说——相关动作在批准前不会执行。"""
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+    store.request_approval("ap-2", "GLOBAL_INSTALL", {})
+    try:
+        text = render_handoff(
+            project(run_dir, phase=pm.REDEPLOY, round_no=1, store=store)
+        )
+    finally:
+        store.close()
+    assert "待决审批" in text
+
+
+@pytest.mark.parametrize("phase", [pm.PREFLIGHT, pm.BASELINE, pm.PROFILE, pm.DECIDE])
+def test_non_handoff_phase_gets_a_meaningful_answer(tmp_path, phase):
+    """非交接阶段也给有意义的回答，不是报错。
+
+    使用者在任意时刻敲这个命令都该得到答案——"该阶段由控制面执行"本身就是答案。
+    """
+    text = _handoff(tmp_path, phase)
+    assert "由控制面执行" in text
+    assert "msagent tuner resume" in text
+
+
+def test_role_prompt_renders_proposable_actions(tmp_path):
+    """循环内角色的提示词渲染可提案动作与证据要求。
+
+    只渲染当前够得着的——提示词里出现一个不可提案的动作，它就会去提然后被拒。
+    """
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    text = render_role(project(run_dir, phase=pm.ATTRIBUTION, round_no=1), "analyst")
+    assert "attribution.select" in text
+    assert "score_pct" in text  # 证据要求
+    assert "bench.perf" not in text  # 不可提案的不渲染
+    assert "REQUEST" in text  # 但要告诉它怎么取度量结果
+
+
+def test_role_prompt_renders_denial_history(tmp_path):
+    """被拒历史进角色提示词，供自纠。"""
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+    store.append_event(
+        "policy_denial",
+        {"rule": "action_not_in_phase", "hint": "本阶段可提案：attribution.select"},
+    )
+    try:
+        text = render_role(
+            project(run_dir, phase=pm.ATTRIBUTION, round_no=1, store=store), "analyst"
+        )
+    finally:
+        store.close()
+    assert "action_not_in_phase" in text
+
+
+def test_role_and_handoff_share_the_same_facts(tmp_path):
+    """两种渲染共用同一份投影，故"人看到的契约"与"agent 收到的契约"不会分叉。"""
+    run_dir = make_run(
+        tmp_path,
+        baseline=BASELINE,
+        hotspots={"round": 1, "non_operator": False, "candidates": [SELECTED]},
+    )
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1)
+    handoff_text = render_handoff(proj)
+    role_text = render_role(proj, "operator")
+    for fragment in (SELECTED["op"], "182.4", SELECTED["source_path"]):
+        assert fragment in handoff_text and fragment in role_text
+
+
+def test_every_handoff_phase_has_a_role_and_task(tmp_path):
+    """每个交接阶段都要有角色与一句话任务，否则提示词开头是空的。"""
+    from msagent.tuner_orchestrator.agents.prompts import TASK_BY_PHASE
+    from msagent.tuner_orchestrator.phases import handlers
+
+    assert handlers.HANDOFF_PHASES <= set(ROLE_BY_PHASE)
+    assert handlers.HANDOFF_PHASES <= set(TASK_BY_PHASE)
+
+
+def test_load_fact_has_operator_stats_is_pure():
+    """判据只看 present，不看 ok/parsed——交付件齐备与有算子级统计是两件事。"""
+    timeline_only = LoadFact(
+        name="prefill", ok=True, parsed=True, present=("trace_view.json",)
+    )
+    assert timeline_only.has_operator_stats is False
+    with_stats = LoadFact(
+        name="decode", ok=False, parsed=False, present=("kernel_details.csv",)
+    )
+    assert with_stats.has_operator_stats is True
