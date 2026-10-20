@@ -411,6 +411,8 @@ def test_baseline_follows_fixed_order(tmp_path):
     expected = [
         "service.start",
         "bench.golden",
+        # 环境快照紧贴第一轮 perf 之前：它与复测侧同一位置，两份才是同一种测量
+        "env.snapshot",
         "bench.perf",
         "bench.perf",
         "bench.perf",
@@ -455,7 +457,11 @@ def test_baseline_runs_exactly_three_perf_rounds(tmp_path):
     context = make_plan_context(
         tmp_path,
         pm.BASELINE,
-        done=[("service.start", 1), ("bench.perf", handlers.PERF_ROUNDS)],
+        done=[
+            ("env.snapshot", 1),
+            ("service.start", 1),
+            ("bench.perf", handlers.PERF_ROUNDS),
+        ],
     )
     planned = kinds_of(handlers.plan_tasks(context))
     context.store.close()
@@ -466,7 +472,9 @@ def test_baseline_runs_exactly_three_perf_rounds(tmp_path):
 def test_baseline_perf_repeat_index_follows_progress(tmp_path):
     """每轮 perf 的序号接着已完成的轮次，产物不会相互覆盖。"""
     context = make_plan_context(
-        tmp_path, pm.BASELINE, done=[("service.start", 1), ("bench.perf", 2)]
+        tmp_path,
+        pm.BASELINE,
+        done=[("service.start", 1), ("env.snapshot", 1), ("bench.perf", 2)],
     )
     task = handlers.plan_tasks(context)[0]
     assert task.kind == "bench.perf" and task.params["repeat"] == 3
@@ -475,7 +483,9 @@ def test_baseline_perf_repeat_index_follows_progress(tmp_path):
 
 def test_baseline_skips_golden_without_dataset(tmp_path):
     """未提供问答数据集时跳过精度底座，由门禁拦住并说明原因，而非在此报错。"""
-    context = make_plan_context(tmp_path, pm.BASELINE, done=[("service.start", 1)])
+    context = make_plan_context(
+        tmp_path, pm.BASELINE, done=[("service.start", 1), ("env.snapshot", 1)]
+    )
     assert kinds_of(handlers.plan_tasks(context)) == ["bench.perf"]
     context.store.close()
 
@@ -601,7 +611,11 @@ def test_profile_parse_reads_raw_dir_from_collect_metrics(tmp_path):
 
 def test_e2e_validate_assembles_summary_last(tmp_path):
     """轮次摘要最后组装：它要汇总前面全部结果，且是判定阶段的唯一输入。"""
-    done = [("bench.perf", handlers.PERF_ROUNDS), ("bench.aggregate", 1)]
+    done = [
+        ("env.snapshot", 1),
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+    ]
     context = make_plan_context(
         tmp_path,
         pm.E2E_VALIDATE,
@@ -618,7 +632,9 @@ def test_e2e_validate_assembles_summary_last(tmp_path):
 
 def test_e2e_validate_perf_uses_round_scope(tmp_path):
     """复测的产物范围是轮号，与基线分开存放，否则轮次计数会把基线算进去。"""
-    context = make_plan_context(tmp_path, pm.E2E_VALIDATE, round_no=3)
+    context = make_plan_context(
+        tmp_path, pm.E2E_VALIDATE, round_no=3, done=[("env.snapshot", 1)]
+    )
     task = handlers.plan_tasks(context)[0]
     context.store.close()
     assert task.kind == "bench.perf" and task.params["scope"] == 3
@@ -630,7 +646,11 @@ def test_e2e_validate_skips_projection_without_operator_inputs(tmp_path):
     并断言跳过之后接着组装轮次摘要——只查"折算报告不在其中"时，整个阶段卡住不派
     任何任务也会让断言通过。
     """
-    done = [("bench.perf", handlers.PERF_ROUNDS), ("bench.aggregate", 1)]
+    done = [
+        ("env.snapshot", 1),
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+    ]
     context = make_plan_context(
         tmp_path, pm.E2E_VALIDATE, done=done, params={"candidates_remaining": 1}
     )
@@ -642,7 +662,11 @@ def test_e2e_validate_skips_projection_without_operator_inputs(tmp_path):
 
 def test_e2e_validate_plans_projection_with_operator_inputs(tmp_path):
     """算子级结果齐备时生成折算报告——该文件存在是进入判定阶段的门禁条件。"""
-    done = [("bench.perf", handlers.PERF_ROUNDS), ("bench.aggregate", 1)]
+    done = [
+        ("env.snapshot", 1),
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+    ]
     context = make_plan_context(
         tmp_path,
         pm.E2E_VALIDATE,
@@ -729,7 +753,7 @@ def test_progress_is_scoped_to_round(tmp_path):
         tmp_path,
         pm.E2E_VALIDATE,
         round_no=2,
-        done=[("bench.perf", handlers.PERF_ROUNDS)],
+        done=[("env.snapshot", 1), ("bench.perf", handlers.PERF_ROUNDS)],
     )
     # done 写在 round_no=2 上，故本轮视为已完成；同时断言接下来派汇总，
     # 避免"一条都没派"也让本断言通过
@@ -745,7 +769,10 @@ def test_progress_is_scoped_to_round(tmp_path):
     )
     planned = handlers.plan_tasks(context)
     store.close()
-    assert planned[0].kind == "bench.perf", "第 3 轮应重新复测"
+    # 第 3 轮从环境快照重新开始：快照也按轮隔离，否则第 3 轮会拿第 2 轮的环境去比，
+    # 而"那一轮的环境"恰恰是可比性判定的全部依据
+    assert planned[0].kind == "env.snapshot", "第 3 轮应重新采快照"
+    assert planned[0].params["scope"] == "round-3"
 
 
 # ---------------------------------------------------------------- tick 循环
@@ -1406,7 +1433,11 @@ def test_e2e_validate_plans_golden_compare_when_baseline_has_one(tmp_path):
     于是比对**永远不会被规划**——连带使 EV-2（本轮 golden 产物存在）恒假，
     E2E_VALIDATE 过不去。清单路径由 bench.golden 固定落点推算即可。
     """
-    done = [("bench.perf", handlers.PERF_ROUNDS), ("bench.aggregate", 1)]
+    done = [
+        ("env.snapshot", 1),
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+    ]
     context = make_plan_context(tmp_path, pm.E2E_VALIDATE, done=done)
     _write_golden_index(context.store.run_dir, "baseline")
     planned = kinds_of(handlers.plan_tasks(context))
@@ -1416,7 +1447,11 @@ def test_e2e_validate_plans_golden_compare_when_baseline_has_one(tmp_path):
 
 def test_e2e_validate_runs_round_golden_before_comparing(tmp_path):
     """给了数据集时先跑本轮 golden，再比对——比对需要两侧产物。"""
-    done = [("bench.perf", handlers.PERF_ROUNDS), ("bench.aggregate", 1)]
+    done = [
+        ("env.snapshot", 1),
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+    ]
     context = make_plan_context(
         tmp_path,
         pm.E2E_VALIDATE,
@@ -1434,7 +1469,11 @@ def test_e2e_validate_skips_golden_compare_without_baseline_golden(tmp_path):
 
     并断言跳过之后接着组装轮次摘要，不让"一条都没派"蒙过去。
     """
-    done = [("bench.perf", handlers.PERF_ROUNDS), ("bench.aggregate", 1)]
+    done = [
+        ("env.snapshot", 1),
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+    ]
     context = make_plan_context(tmp_path, pm.E2E_VALIDATE, done=done)
     planned = kinds_of(handlers.plan_tasks(context))
     context.store.close()
@@ -1450,6 +1489,7 @@ def test_round_summary_takes_precision_from_the_compare_task(tmp_path):
     是三条回退触发之一，**每轮都会被判回退**。
     """
     done = [
+        ("env.snapshot", 1),
         ("bench.perf", handlers.PERF_ROUNDS),
         ("bench.aggregate", 1),
         ("report.golden_compare", 1),
@@ -1472,6 +1512,7 @@ def test_round_summary_takes_precision_from_the_compare_task(tmp_path):
 def test_round_summary_marks_service_unstable_on_failed_requests(tmp_path):
     """任一轮 perf 有失败请求即判服务不稳。"""
     done = [
+        ("env.snapshot", 1),
         ("bench.perf", handlers.PERF_ROUNDS),
         ("bench.aggregate", 1),
         ("report.golden_compare", 1),
@@ -1494,6 +1535,7 @@ def test_round_summary_treats_missing_stability_metric_as_unstable(tmp_path):
     进入判定。
     """
     done = [
+        ("env.snapshot", 1),
         ("bench.perf", handlers.PERF_ROUNDS),
         ("bench.aggregate", 1),
         ("report.golden_compare", 1),
@@ -1507,6 +1549,7 @@ def test_round_summary_treats_missing_stability_metric_as_unstable(tmp_path):
 def test_round_summary_takes_comparability_from_frozen_inputs(tmp_path):
     """口径是否可比取自冻结输入的逐字段比对结果（与 EV-1 同源）。"""
     done = [
+        ("env.snapshot", 1),
         ("bench.perf", handlers.PERF_ROUNDS),
         ("bench.aggregate", 1),
         ("report.golden_compare", 1),
@@ -1528,6 +1571,7 @@ def test_round_summary_takes_candidates_remaining_from_hotspots(tmp_path):
     取不到时写 0 会立刻触发"候选耗尽"，整个 run 在第一轮就收尾。
     """
     done = [
+        ("env.snapshot", 1),
         ("bench.perf", handlers.PERF_ROUNDS),
         ("bench.aggregate", 1),
         ("report.golden_compare", 1),
@@ -1546,6 +1590,7 @@ def test_round_summary_takes_candidates_remaining_from_hotspots(tmp_path):
 def test_round_summary_passes_resolved_for_bench_lock(tmp_path):
     """轮次摘要须拿到已解析配置才能写本轮度量口径（EV-1 的比对对象）。"""
     done = [
+        ("env.snapshot", 1),
         ("bench.perf", handlers.PERF_ROUNDS),
         ("bench.aggregate", 1),
         ("report.golden_compare", 1),

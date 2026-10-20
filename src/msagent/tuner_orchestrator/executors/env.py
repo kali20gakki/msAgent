@@ -31,6 +31,7 @@ from msagent.tuner_orchestrator.executors.base import (
     succeeded,
     torch_npu_candidates,
 )
+from msagent.tuner_orchestrator.state import envsnap, health
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
 __all__ = [
@@ -327,8 +328,62 @@ def _merge_preflight_report(deps: ExecutorDeps, updates: dict[str, Any]) -> None
         pass
 
 
+def env_snapshot(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """落一份复测前的环境快照。
+
+    入：``context.task.params`` 需含 ``scope``（``baseline`` 或 ``round-N``）；
+    支持 ``phase``（``before`` / ``after``，仅作标注）。
+    出：成功时产物为 ``<scope>/env_snapshot.json``。
+
+    **复用健康采样的读数，不另起一次 npu-smi。** 健康采样每 tick 已采过并落盘，
+    复用它既省一次子进程，也保证"判可比性用的读数"与"判硬阻塞用的读数"同源——
+    两份独立采样会在边界上给出互相矛盾的结论。
+
+    **采不到也落盘，不判失败。** 快照的用途是比对，而"这次没采到"本身就是比对要知道
+    的事实（见 ``envsnap.compare`` 对 unknown 的处理）。判失败会让一次采样失败升级成
+    阶段卡住，而它本该只是"这轮可比性无从校验"。
+    """
+    params: dict[str, Any] = context.task.params
+    scope = str(params.get("scope") or "")
+    if not scope:
+        return failed("缺少 scope，无法确定快照落点", ERROR_CONTRACT)
+
+    health_latest = None
+    data = _read_json(deps.run_dir / health.HEALTH_REL_PATH)
+    if isinstance(data, dict) and isinstance(data.get("latest"), dict):
+        health_latest = data["latest"]
+
+    payload = envsnap.capture(
+        health_latest=health_latest, phase=str(params.get("phase") or "")
+    )
+    output = envsnap.snapshot_path(deps.run_dir, scope)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    rel = output.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "env_snapshot")],
+        metrics={
+            "scope": scope,
+            "sampled": len(payload["values"]),
+            "unknown": len(payload["unknown"]),
+        },
+        evidence=[{"path": rel, "fields": ["values"]}],
+    )
+
+
+def _read_json(path: Path) -> Any | None:
+    """入：``path`` 文件路径。出：解析后的对象；不可读时为 None。"""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def register(registry: Any, deps: ExecutorDeps) -> None:
     """入：``registry`` 执行器注册表、``deps`` 共用依赖。出：无（登记本模块的动作）。"""
     registry.register("env.resolve", lambda ctx: resolve(ctx, deps))
     registry.register("env.preflight_check", lambda ctx: preflight_check(ctx, deps))
     registry.register("env.check_aisbench", lambda ctx: check_aisbench(ctx, deps))
+    registry.register("env.snapshot", lambda ctx: env_snapshot(ctx, deps))

@@ -50,6 +50,9 @@ DEFAULT_MAX_ROUNDS = 10
 DEFAULT_GOAL_PCT = 5.0
 DEFAULT_NO_GAIN_PCT = 2.0
 DEFAULT_NO_GAIN_ROUNDS = 3  # 连续 3 轮无正收益即停止
+# 连续多少轮不可比即阻塞。不可比的轮不提供收益信息，故不能无限等下去；但它是
+# 现场问题而非结论，故阻塞（可修好环境后 resume）而不是停止（收工不可逆）。
+DEFAULT_MAX_INCOMPARABLE_ROUNDS = 3
 
 # 衰减阈值（keep_threshold_mode=decaying 时生效）：round 1→1.0%，2→0.55%，10→0.19%
 KEEP_THRESHOLD_FLOOR_PCT = 0.1
@@ -105,6 +108,7 @@ class LoopParams:
     no_gain_rounds: int
     keep_threshold_mode: str = "fixed"
     needs_review_policy: str = "rollback"
+    max_incomparable_rounds: int = DEFAULT_MAX_INCOMPARABLE_ROUNDS
 
 
 @dataclass(frozen=True)
@@ -289,6 +293,13 @@ def _resolve_loop_params(inputs: EvalInputs) -> LoopParams:
         ),
         keep_threshold_mode=mode,
         needs_review_policy=policy,
+        max_incomparable_rounds=int(
+            pick(
+                "max_incomparable_rounds",
+                "max_incomparable_rounds",
+                DEFAULT_MAX_INCOMPARABLE_ROUNDS,
+            )
+        ),
     )
 
 
@@ -400,8 +411,22 @@ def evaluate(inputs: EvalInputs) -> Verdict:
 
     # 无进展计数：从最新往前数**连续**增量 ≤ 阈值的已完成轮，遇到一个超阈值即中断。
     # 回退轮也计入——回退本身就是"这一轮没带来进展"的证据（现网语义）。
+    #
+    # **不可比的轮既不计入也不中断。** 这是 P3 批次 2 扫描查出的缺陷：此前
+    # comparable=false 的轮照样按"增量 ≤ 阈值"计入无进展，于是环境连续劣化几轮就会
+    # 判 stop_no_gain 并收手——**而那正是整个可比性判定要防的误判**，记了
+    # comparable=false 也拦不住。一个不可比的轮对"有没有收益"不提供任何信息，
+    # 故两种处置都不对：计入是替它下了"没收益"的结论，中断是替它下了"有收益"的结论。
     no_gain_count = 0
+    incomparable_streak = 0
+    counted_any = False
     for item in reversed(done):
+        if not item.e2e.get("comparable", True):
+            if not counted_any:
+                # 只统计紧邻最新轮的那一段——中间夹着的历史不可比轮不代表当前现场
+                incomparable_streak += 1
+            continue
+        counted_any = True
         if item.e2e.get("gain_vs_last_effective_pct", 0) <= _threshold_for(
             params, item.round_no
         ):
@@ -480,6 +505,11 @@ def evaluate(inputs: EvalInputs) -> Verdict:
         state["keep_threshold_pct"] = latest_threshold
     if not comparable:
         state["comparable"] = False
+        reasons = latest_e2e.get("comparable_reasons")
+        if reasons:
+            state["comparable_reasons"] = list(reasons)
+    if incomparable_streak:
+        state["consecutive_incomparable"] = incomparable_streak
     if inputs.corrupt_rounds:
         state["corrupt_rounds"] = list(inputs.corrupt_rounds)
 
@@ -493,8 +523,9 @@ def evaluate(inputs: EvalInputs) -> Verdict:
         )
 
     # ======================== 停止条件（优先级从高到低） ========================
-    # 顺序即优先级，先命中者返回。优先级设计：目标达成 > 收益枯竭 > 候选枯竭 >
-    # 轮数兜底——先看"是否已经成功"，再看"是否还值得继续"，最后才是硬上限。
+    # 顺序即优先级，先命中者返回。优先级设计：目标达成 > 环境不可比 > 收益枯竭 >
+    # 候选枯竭 > 轮数兜底——先看"是否已经成功"，再看"数字还作不作数"，然后才是
+    # "是否还值得继续"，最后是硬上限。
 
     # ① 目标达成：按**生效态累计**收益判（多轮 keep 累积 vs baseline），
     # 不要求单轮达标——单轮通常只贡献部分收益。严格大于，等于不算达成。
@@ -503,6 +534,21 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             prefix + "stop_goal_reached",
             f"生效态（round-{effective_round or 'baseline'}）累计收益 "
             f"{cumulative_gain:+.1f}% > 目标 {params.goal_pct}%",
+        )
+
+    # ①′ 环境连续不可比：在"已经成功"之后、"是否还值得继续"之前。
+    # 不可比的轮对"有没有收益"不提供信息，故不能据它下任何结论；但也不能无限等下去，
+    # 否则一个坏现场会让 run 永远跑。处置是**阻塞而非停止**：现场理好后 resume 能
+    # 接着跑，已累积的生效态不丢；停止是不可逆的收工，而这里的问题不在优化上。
+    # 排在目标达成之后：累计收益按生效态算，生效态来自历史上可比的轮，真达标了就该
+    # 收工，不该因现场劣化反而阻塞。
+    if incomparable_streak >= params.max_incomparable_rounds:
+        state["blocked_reason"] = "BLOCKED_ENV"
+        return finish(
+            "blocked",
+            f"连续 {incomparable_streak} 轮口径不可比"
+            f"（上限 {params.max_incomparable_rounds} 轮）：这些轮的数字不能用来判收益，"
+            "请理好现场后 resume 重测同一改动——不是优化无效",
         )
 
     # ② 收益枯竭：连续 no_gain_rounds 轮（默认 3）增量 ≤ 阈值。

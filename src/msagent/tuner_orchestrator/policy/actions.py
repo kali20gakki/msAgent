@@ -141,6 +141,13 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         runtime_min=1.0,
         description="核对 AISBench 环境链，结果并入预检报告",
     ),
+    _m(
+        "env.snapshot",
+        proposable=False,
+        phases=(pm.BASELINE, pm.E2E_VALIDATE),
+        runtime_min=0.1,
+        description="落复测前的环境快照（温度、负载、显存、服务内存），供可比性判定",
+    ),
     # ---- BASELINE / REDEPLOY / CLOSE：服务生命周期 ----
     _m(
         "service.start",

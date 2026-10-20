@@ -60,8 +60,6 @@ COORDINATOR_INJECTED = {
     "rollback_done",
     "rollback_executed",
     "rollback_verified",
-    "verdict_action",
-    "verdict_directive",
     # DE-2：回退/保留指令是否已执行，由协调器在派发回退任务后注入。默认为真，
     # 故缺注入不会误拦——但仍列出以表明来源明确。
     "directive_executed",

@@ -21,7 +21,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import json
+from pathlib import Path
+
 from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.state import envsnap
 from msagent.tuner_orchestrator.tasks.model import Task, make_task_id
 
 if TYPE_CHECKING:
@@ -275,6 +279,12 @@ def _baseline(context: PlanContext) -> list[Task]:
         # 拦住，故此处不再派 golden 而继续推进 perf；若最终仍缺精度底座，BL-2 会在
         # 基线摘要组装完成后指出。
 
+    # 环境快照紧贴第一轮 perf 之前，与复测侧同一位置——**两份快照必须是同一种
+    # 测量**：若基线侧采在起服务之前，服务常驻内存那一项基线侧恒为"未采到"而复测侧
+    # 有值，该项就永远无从比较。采在度量之后则失去"复测前环境如何"这个口径。
+    if not context.done("env.snapshot"):
+        return [context.task("env.snapshot", {"scope": "baseline", "phase": "before"})]
+
     perf_done = context.count("bench.perf")
     if perf_done < PERF_ROUNDS:
         return [
@@ -517,6 +527,16 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
     bench_params = {"resolved": resolved, "scope": context.round_no}
     run_dir = context.store.run_dir
 
+    # 环境快照先于复测，与基线侧同期同口径——它是"这一轮的数字能不能与基线比"的
+    # 唯一依据。顺序错了（采在复测之后）会把复测本身造成的升温算进差异里。
+    if not context.done("env.snapshot"):
+        return [
+            context.task(
+                "env.snapshot",
+                {"scope": f"round-{context.round_no}", "phase": "before"},
+            )
+        ]
+
     perf_done = context.count("bench.perf")
     if perf_done < PERF_ROUNDS:
         return [
@@ -572,6 +592,7 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
         # 折算报告需算子级结果，来自调优阶段的交接产物；缺失时由 EV 门禁拦住
 
     if not context.done("report.round_summary"):
+        comparability = _comparability(context)
         return [
             context.task(
                 "report.round_summary",
@@ -586,12 +607,46 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
                         "report.golden_compare", "precision_pass"
                     ),
                     "service_stable": _service_stable(context),
-                    # 口径一致性由冻结输入逐字段比对得出（EV-1 同源）
-                    "comparable": bool(context.inputs.get("bench_lock_match", True)),
+                    # 口径一致性 = 压测参数逐字段一致（EV-1 同源）**且**环境未显著漂移
+                    "comparable": comparability.comparable,
+                    "comparable_reasons": comparability.reasons,
+                    "comparable_unknown": comparability.unknown,
                 },
             )
         ]
     return []
+
+
+def _comparability(context: PlanContext) -> envsnap.EnvComparison:
+    """入：``context`` 规划上下文。出：本轮的可比性结论。
+
+    两项合一：压测参数逐字段一致（``bench_lock_match``，EV-1 同源）与环境未显著漂移
+    （基线/本轮两份快照逐项比）。任一不满足即不可比。
+
+    **分开记原因**：读的人要知道"为什么不可比"才能处置——参数不符是配置问题（改回去
+    重测），环境漂移是现场问题（等环境恢复或换时段重测）。只给一个 false 两种都没法处理。
+
+    ``unknown`` 一并带出：缺快照时本函数不判不可比（老 run 没有快照），但"这次没真查"
+    必须出现在产物里，否则"可比"这个结论会在从未校验的情况下被当成已校验。
+    """
+    run_dir = context.store.run_dir
+    result = envsnap.compare(
+        _json_or_none(envsnap.snapshot_path(run_dir, "baseline")),
+        _json_or_none(envsnap.snapshot_path(run_dir, f"round-{context.round_no}")),
+    )
+    if not bool(context.inputs.get("bench_lock_match", True)):
+        result.comparable = False
+        result.reasons.insert(0, "压测参数与基线锁定值不一致（EV-1）")
+    return result
+
+
+def _json_or_none(path: Path) -> dict | None:
+    """入：``path`` 文件路径。出：解析后的字典；不可读或非字典时为 None。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _candidates_remaining(context: PlanContext) -> int:

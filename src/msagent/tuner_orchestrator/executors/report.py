@@ -267,6 +267,16 @@ def round_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "comparable": bool(params.get("comparable", True)),
         },
     }
+    # 不可比的原因与"未比较的项"随产物保留。原因决定处置方式（参数不符要改回去重测、
+    # 环境漂移要等现场恢复），而 `comparable=false` 本身给不出这个区分。
+    # unknown 单列是为了让"没真查"可见——缺快照时不判不可比，但不能让"可比"看起来
+    # 像是校验过的结论。
+    reasons = params.get("comparable_reasons")
+    if reasons:
+        payload["e2e"]["comparable_reasons"] = [str(item) for item in reasons]
+    unknown = params.get("comparable_unknown")
+    if unknown:
+        payload["e2e"]["comparable_unknown"] = [str(item) for item in unknown]
 
     rel = f"round-{round_no}/round-{round_no}.json"
     errors, warnings = schema.validate_round(payload, path=rel, round_no=round_no)

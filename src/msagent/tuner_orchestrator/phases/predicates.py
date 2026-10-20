@@ -28,6 +28,7 @@ from msagent.tuner_orchestrator.phases.model import (
     ATTRIBUTION,
     BASELINE,
     BLOCKED,
+    BLOCKED_REASONS,
     CLOSE,
     DECIDE,
     E2E_VALIDATE,
@@ -289,6 +290,28 @@ def freeze_predicate_inputs(
         e2e = round_json.get("e2e") or {}
         inputs["round_comparable"] = e2e.get("comparable", True)
         inputs["round_action"] = round_json.get("action")
+
+    # DECIDE 的路由依据。``decide.evaluate`` 把判定写进 ``state/verdict-N.json``，
+    # 此处读出——**它此前没有任何产出方**：谓词读 ``verdict_action``，而契约测试的
+    # 豁免清单把它声明成"协调器注入"，协调器却从未注入过。于是 DE-1 恒假、
+    # ``_decide`` 恒返回 None，**DECIDE 永远路由不出去，run 会停在那里**。
+    # 与 P1 查出的"OT/RD 交接永远回不来"同形，也同样藏在那份手工维护的豁免清单后面。
+    #
+    # 放在 freeze 而非协调器注入：它是产物，而产物推出的事实一律在此读取，这样
+    # ``tuner replay`` 能离线复算这次路由。两个键已从豁免清单移出，自此受契约测试覆盖。
+    verdict = _json_or_none(run_dir / "state" / f"verdict-{round_no}.json")
+    inputs["verdict_present"] = verdict is not None
+    if verdict is not None:
+        inputs["verdict_action"] = verdict.get("action")
+        inputs["verdict_directive"] = (verdict.get("round_directive") or {}).get(
+            "directive"
+        )
+        # 阻塞原因由判定给出（如环境连续不可比给 BLOCKED_ENV）；缺省由消费方兜底
+        inputs["verdict_blocked_reason"] = (verdict.get("derived_state") or {}).get(
+            "blocked_reason"
+        )
+        # 判定自己的说明优先于谓词的泛化措辞——它知道是哪一条触发的
+        inputs["verdict_reason"] = verdict.get("reason")
     round_perf = round_dir / "e2e" / "perf"
     inputs["round_perf_rounds"] = (
         len(list(round_perf.glob("*.json"))) if round_perf.is_dir() else 0
@@ -808,11 +831,18 @@ def _decide(inputs: dict[str, Any]) -> Decision | None:
     if verdict is None:
         return None  # 判定尚未执行
     if verdict == "blocked":
+        # 阻塞原因由判定给出：连续不可比给 BLOCKED_ENV（现场问题，理好后 resume），
+        # 产物不全给 BLOCKED_ROUND_ARTIFACT（补齐后重判）。缺省取后者，因为那是本
+        # 分支原先唯一的含义——两种原因的处置完全不同，一律报产物问题会把现场问题
+        # 指向错误的方向。
+        reason = inputs.get("verdict_blocked_reason")
+        if reason not in BLOCKED_REASONS:
+            reason = "BLOCKED_ROUND_ARTIFACT"
         return _blocked(
-            "BLOCKED_ROUND_ARTIFACT",
+            str(reason),
             inputs,
             gates,
-            "判定返回 blocked，需补齐产物后重判",
+            inputs.get("verdict_reason") or "判定返回 blocked，需按阻塞原因处置",
         )
     # 待回退：先走 ROLLBACK，回来后再按 verdict 路由
     if directive == "rollback" and not inputs.get("rollback_done"):
