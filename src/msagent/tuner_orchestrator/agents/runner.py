@@ -189,25 +189,40 @@ def _build_context(
     )
 
 
-def _channel_counts(channel: Any) -> tuple[int, int]:
-    """入：``channel`` 写入通道。出：``(已提交数, 已接纳数)``。
+def _channel_counts(channel: Any) -> tuple[int, int, int]:
+    """入：``channel`` 写入通道。出：``(已提交数, 已接纳数, 被拒条数)``。
 
     从事件流数，不问 agent。它自述提了几条不作数——事件流里有几条才作数。
+
+    **被拒数也必须从事件流数。** 原先它是 ``提交 - 接纳`` 算出来的，于是
+    ``REQUEST``（只读取事实的正常路径，本就没有"接纳/拒绝"之分）被全算成了拒绝：
+    真机一次调起 5 条 intent（3 条 REQUEST + 2 条提案，1 条提案被接纳），报出
+    ``denied: 4``，而事件流里只有 1 条 ``policy_denial``。测试会话核出了这处不吻合。
+    这是我自己立的规矩（"从事件流数，不信自述"）在同一个函数里破了一半。
+
+    **按 ``intent_id`` 去重**：门禁逐条规则各写一条事件（规则名是审计的分组键），
+    一条提案撞两条规则会写两条事件，而被拒的提交仍是一条。
     """
     store = getattr(channel, "store", None)
     if store is None:
-        return (0, 0)
+        return (0, 0, 0)
     submitted = len(store.events(event_type="intent_submitted"))
     accepted = len(store.events(event_type="intent_accepted"))
-    return (submitted, accepted)
+    denied_ids = {
+        (event.get("payload") or {}).get("intent_id")
+        for event in store.events(event_type="policy_denial")
+    }
+    return (submitted, accepted, len(denied_ids - {None}))
 
 
-def _delta(before: tuple[int, int], after: tuple[int, int]) -> dict[str, int]:
-    """入：调起前后的 ``(提交, 接纳)`` 计数。出：本次的提交/接纳/被拒数。"""
-    intents = max(after[0] - before[0], 0)
-    accepted = max(after[1] - before[1], 0)
+def _delta(before: tuple[int, int, int], after: tuple[int, int, int]) -> dict[str, int]:
+    """入：调起前后的 ``(提交, 接纳, 被拒)`` 计数。出：本次的三项增量。
+
+    三项不构成"提交 = 接纳 + 被拒"：差额是 ``REQUEST`` 这类被正常服务、既未转成
+    任务也未被拒的提交。硬让它们相等，就只能把其中一类算错。
+    """
     return {
-        "intents": intents,
-        "accepted": accepted,
-        "denied": max(intents - accepted, 0),
+        "intents": max(after[0] - before[0], 0),
+        "accepted": max(after[1] - before[1], 0),
+        "denied": max(after[2] - before[2], 0),
     }

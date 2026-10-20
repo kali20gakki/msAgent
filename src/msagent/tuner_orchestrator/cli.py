@@ -96,6 +96,12 @@ def add_tuner_parser(subparsers: Any) -> None:
         action="store_true",
         help="交接阶段自动调起对应角色的 AI 会话（默认关闭，由人接管）",
     )
+    run_parser.add_argument(
+        "--agent-max-turns",
+        type=int,
+        default=None,
+        help="单次调起的图执行步数上限（缺省按角色取，归因类 120）",
+    )
 
     status_parser = actions.add_parser("status", help="Show run status")
     status_parser.add_argument("run_dir", help="run 目录")
@@ -119,6 +125,12 @@ def add_tuner_parser(subparsers: Any) -> None:
         "--auto-agent",
         action="store_true",
         help="交接阶段自动调起对应角色的 AI 会话（默认关闭，由人接管）",
+    )
+    resume_parser.add_argument(
+        "--agent-max-turns",
+        type=int,
+        default=None,
+        help="单次调起的图执行步数上限（缺省按角色取，归因类 120）",
     )
 
     replay_parser = actions.add_parser(
@@ -259,10 +271,16 @@ def _agent_params(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
         return {}
     from msagent.tuner_orchestrator.agents.runner import build_runner
 
-    return {
+    params: dict[str, Any] = {
         "auto_agent": True,
         "agent_runner": build_runner(working_dir=run_dir.parent),
     }
+    # 步数上限：缺省按角色取（见 RoleSpec.max_turns），此处只提供一次性覆盖。
+    # 与 --auto-agent 同样不进 intent：它是本次调用的选择，不是 run 的属性。
+    turns = getattr(args, "agent_max_turns", None)
+    if turns:
+        params["agent_max_turns"] = int(turns)
+    return params
 
 
 def _default_run_dir(model: str) -> Path:

@@ -73,9 +73,28 @@ HANDOFF_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "  binary_mtime_ok  目标算子二进制 mtime 为刚刚",
         "  maps_path_ok     /proc/<pid>/maps 加载路径指向新产物",
         "  no_jit_fallback  首轮请求无 JIT 207000 / Custom hand fail",
-        "三项全真才允许 effective_verified=true；已合入时建议另记 commit/repo",
+        "三项全真才允许 effective_verified=true。以下五项非必填，但**控制面会把它们"
+        "转录进生效态账本**，缺了那几格就是空的（回退与对账据它进行，故尽量给全）：",
+        "  repo             代码仓路径",
+        "  commit           合入后的 commit",
+        "  diff_sha256      本轮 diff 的摘要",
+        "  service_pid      重启后的服务进程号",
+        "  service_port     重启后的服务端口",
+        "  binaries         受影响的二进制清单（路径 + mtime + sha256）",
     ),
 }
+
+# 生效态账本从回传产物里转录的字段。**契约与转录器只能有一份名字**：
+# 回放时发现转录器读 ``port`` 而契约从未要求过这个名字，于是那一格在真实使用中
+# 必然为空——而空值不报错，只是让后续"按账本回退"少了一个落点。
+TRANSCRIBED_FIELDS: tuple[str, ...] = (
+    "repo",
+    "commit",
+    "diff_sha256",
+    "service_pid",
+    "service_port",
+    "binaries",
+)
 
 
 def product_path(phase: str, round_no: int) -> str:

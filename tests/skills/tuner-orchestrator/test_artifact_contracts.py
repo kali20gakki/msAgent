@@ -800,3 +800,36 @@ def test_tuning_skill_states_where_the_three_gates_live():
     assert "尚未接入" in text, "已实现而未接入的状态要明说，否则执行者会提前放手"
     for gate in ("OT-2", "OT-5", "OT-6"):
         assert gate in text, f"三道门禁要点明编号，{gate} 缺失"
+
+
+def test_transcriber_only_reads_fields_the_contract_declares():
+    """生效态转录器读的字段，必须是交接契约告诉 AI 要写的那些。
+
+    回放时查出：转录器读 ``data.get("port")``，而契约从未要求过这个名字（它说的是
+    ``service_port``）。于是那一格在真实使用中**恒为空**——而空值不报错，只是让
+    "按账本回退"少一个落点。
+
+    这是第六维参数层（"读的有没有人写"）在交接边界上的同一形态：两个端点一个在代码
+    里、一个在给 AI 看的契约文本里，而文本不会被类型检查。故此处把文本解析出来比对。
+    """
+    import inspect
+    import re
+
+    from msagent.tuner_orchestrator import coordinator as co
+    from msagent.tuner_orchestrator.phases import handoff
+    from msagent.tuner_orchestrator.phases import model as pm
+
+    declared = {
+        line.strip().split()[0]
+        for line in handoff.HANDOFF_REQUIRED_FIELDS[pm.REDEPLOY]
+        if line.strip() and not line.strip().startswith("三项")
+    }
+    declared |= set(handoff.TRANSCRIBED_FIELDS)
+
+    source = inspect.getsource(co.Coordinator._absorb_handoff)  # noqa: SLF001
+    read = set(re.findall(r'data\.get\(\s*"([a-z0-9_]+)"', source))
+    unknown = read - declared
+    assert not unknown, (
+        f"转录器读了契约未声明的字段：{sorted(unknown)}。"
+        "AI 不会写它没被要求写的字段，故这些格子在真实使用中恒为空"
+    )

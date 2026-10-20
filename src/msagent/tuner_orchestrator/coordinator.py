@@ -498,6 +498,9 @@ class Coordinator:
             channel=channel,
             reader=channel.reader,
             deadline=self.params.get("deadline"),
+            # 步数上限按角色取（见 RoleSpec.max_turns），可由 --agent-max-turns 覆盖。
+            # 真机验出 40 对归因不够：节奏正常但耗尽时还没走到写产物那一步。
+            max_turns=self._agent_max_turns(role),
             # 调起序号进会话标识：同一位置的第二次调起不恢复第一次的历史
             attempt=used + 1,
         )
@@ -614,7 +617,10 @@ class Coordinator:
             commit=str(data.get("commit") or ""),
             diff_sha256=str(data.get("diff_sha256") or ""),
             service_pid=data.get("service_pid"),
-            port=data.get("port"),
+            # 字段名与交接契约同源（见 handoff.TRANSCRIBED_FIELDS）。此处原先读
+            # ``port``，而契约从未要求过这个名字——回放时那一格恒为 null，而空值
+            # 不报错，只是让"按账本回退"少一个落点。
+            port=data.get("service_port"),
             binaries=list(data.get("binaries") or []),
             bench_lock=baseline.get("bench_lock") or {},
             evidence=[
@@ -749,6 +755,23 @@ class Coordinator:
             extra.update({k: facts[k] for k in _OP_PLANNER_KEYS if k in facts})
         extra.update(self.params.get("predicate_overrides") or {})
         return freeze_predicate_inputs(self.run_dir, phase, round_no, extra=extra)
+
+    def _agent_max_turns(self, role: str) -> int:
+        """入：``role`` 角色名。出：本次调起的图执行步数上限。
+
+        缺省取角色自己声明的值（一次调起要做的事量按角色差一个量级），run 级参数
+        ``agent_max_turns`` 可一次性覆盖。整体超支由调起次数上限那层兜，不靠把这个
+        数压小——真机验出 40 对归因不够，而压小的代价是"节奏正常却没跑完"。
+        """
+        override = self.params.get("agent_max_turns")
+        if override:
+            return int(override)
+        # 与 _invoke_agent 同样延迟导入：agents 包会拉起提示词与投影，而控制面在
+        # 不开自动调起时不该为它付导入代价
+        from msagent.tuner_orchestrator.agents import registry as reg
+
+        spec = reg.role_spec(role)
+        return int(getattr(spec, "max_turns", 120) or 120)
 
     def _env_blocking(self) -> tuple[str, ...]:
         """出：本次采样判定为硬阻塞的环境条件（无则空元组）。

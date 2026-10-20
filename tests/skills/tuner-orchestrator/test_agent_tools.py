@@ -644,3 +644,124 @@ def test_coordinator_passes_the_invocation_ordinal():
 
     source = inspect.getsource(co.Coordinator._invoke_agent)  # noqa: SLF001
     assert "attempt=" in source, "协调器没有把调起序号传给 AgentRequest"
+
+
+# ------------------------- 计数口径（真机验出的不吻合）
+
+
+def test_denied_is_counted_from_denial_events(run):
+    """被拒数从 ``policy_denial`` 事件数，不用"提交 - 接纳"算。
+
+    真机一次调起 5 条 intent（3 条 REQUEST + 2 条提案，1 条提案被接纳），原实现报
+    ``denied: 4``，而事件流里只有 1 条 ``policy_denial``——``REQUEST`` 是只读取事实的
+    正常路径，本就没有"接纳/拒绝"之分，被全算成了拒绝。测试会话核出了这处不吻合。
+
+    这是我自己立的规矩（"从事件流数，不信自述"）在同一个函数里破了一半：提交与接纳
+    从事件数，被拒却是算出来的。
+    """
+    from msagent.tuner_orchestrator.agents import runner as rn
+
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    before = rn._channel_counts(channel)  # noqa: SLF001
+    channel.emit(im.REQUEST, {"kind": "artifact", "path": "round-1/hotspots.json"})
+    channel.emit(im.REQUEST, {"kind": "state"})
+    channel.emit(im.PROPOSE_ACTION, {"action_name": "attribution.analyze"})  # 证据不齐
+    channel.emit(
+        im.PROPOSE_ACTION, {"action_name": "attribution.analyze"}, ["profile_manifest"]
+    )
+    delta = rn._delta(before, rn._channel_counts(channel))  # noqa: SLF001
+    assert delta["intents"] == 4
+    assert delta["accepted"] == 1
+    assert delta["denied"] == 1, "REQUEST 被算成了拒绝"
+
+
+def test_one_intent_breaking_two_rules_counts_once(run):
+    """一条提案撞两条规则只算一次被拒。
+
+    门禁逐条规则各写一条事件（规则名是审计的分组键），故按事件条数算会多报。
+    """
+    from msagent.tuner_orchestrator.agents import runner as rn
+
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    before = rn._channel_counts(channel)  # noqa: SLF001
+    # 绝对路径 + 词表外的产物类型：两条规则，一条提交
+    answer = channel.emit(
+        im.SUBMIT_RESULT, {"artifact_type": "nope", "path": "/abs/x.json"}
+    )
+    assert len(answer["rules"]) >= 2, answer
+    delta = rn._delta(before, rn._channel_counts(channel))  # noqa: SLF001
+    assert delta["denied"] == 1
+
+
+# ------------------------- 单次调起的步数上限
+
+
+def test_roles_declare_their_own_turn_budget():
+    """步数上限按角色声明，而不是一个全局常数。
+
+    真机验出 40 对归因不够：agent 节奏正常（取事实 → 提案被拒 → 读 hint 改对 →
+    再取事实），但 40 步耗尽时还没走到写产物那一步。一次归因要读 manifest、读
+    profiling 交付件、排占比、定候选、再落盘，而每次工具调用占两步。
+    """
+    for role in ("analyst", "operator"):
+        spec = reg.role_spec(role)
+        assert spec is not None
+        assert spec.max_turns >= 100, f"{role} 的步数上限偏小：{spec.max_turns}"
+
+
+def test_coordinator_passes_the_role_turn_budget(tmp_path, monkeypatch):
+    """协调器把角色声明的上限传进调起，且 run 级参数能覆盖它。
+
+    与"调起序号是否真的传下去"同一类检查：声明正确不等于被正确使用。
+    """
+    from msagent.tuner_orchestrator.coordinator import Coordinator
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "round-1").mkdir(parents=True)
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+    store.close()
+
+    seen: list[int] = []
+
+    def fake_runner(request):
+        seen.append(request.max_turns)
+        return reg.AgentOutcome(ok=True, turns=1)
+
+    def make(params):
+        return Coordinator(
+            run_dir,
+            "tuner-demo",
+            params=params,
+            deps=ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200),
+        )
+
+    base = {
+        "intent": {"mode": "full_loop"},
+        "auto_agent": True,
+        "agent_runner": fake_runner,
+    }
+    coordinator = make(base)
+    try:
+        coordinator._invoke_agent(_outcome(), pm.ATTRIBUTION, 1)  # noqa: SLF001
+    finally:
+        coordinator.close()
+    assert seen and seen[0] == reg.role_spec("analyst").max_turns
+
+    coordinator = make({**base, "agent_max_turns": 7})
+    try:
+        coordinator._invoke_agent(_outcome(), pm.ATTRIBUTION, 1)  # noqa: SLF001
+    finally:
+        coordinator.close()
+    assert seen[-1] == 7, "run 级覆盖没生效"
+
+
+def _outcome():
+    """出：一个空的 tick 结果（``_invoke_agent`` 要往里写说明）。"""
+    from msagent.tuner_orchestrator.coordinator import TickOutcome
+
+    return TickOutcome(phase=pm.ATTRIBUTION, round_no=1)

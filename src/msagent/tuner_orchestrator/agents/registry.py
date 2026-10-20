@@ -63,6 +63,12 @@ class RoleSpec:
     # 经 intent 通道提交；critic 为假——它的 verdict 是同步调用的返回值
     uses_intent_channel: bool = True
     forbidden: tuple[str, ...] = field(default_factory=tuple)
+    # 单次调起的图执行步数上限。**按角色给，因为一次调起要做的事量差一个量级。**
+    # 真机验出 40 对归因不够：agent 节奏正常（取事实 → 提案被拒 → 读 hint 改对 →
+    # 再取事实），但 40 步耗尽时还没走到写产物那一步。一次归因要读 manifest、读
+    # profiling 交付件、排占比、定候选、再落盘，而每次工具调用要占两步。
+    # 整体超支由调起次数上限（``MAX_AGENT_INVOCATIONS``）那层兜，不靠把这个数压小。
+    max_turns: int = 120
 
     def proposable_actions(self) -> tuple[str, ...]:
         """出：该角色在其承接阶段内可提案的动作名（取自动作目录）。
@@ -162,7 +168,7 @@ class AgentRequest:
     channel: Any
     reader: Any
     deadline: float | None = None
-    max_turns: int = 40
+    max_turns: int = 120
     # 本阶段本轮的第几次调起（从 1 起）。**它进会话标识，故每次调起都是新会话。**
     # 真机验出的后果：标识只按 phase/round 取时，三次调起共用一个会话，第三次恢复的
     # 是第二次的历史——而那段历史里全是"工具不存在"的既有事实。于是修好之后在原地
