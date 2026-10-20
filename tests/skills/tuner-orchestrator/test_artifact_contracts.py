@@ -722,3 +722,77 @@ def test_handoff_products_appear_in_the_role_prompts():
         assert filename in role_prompt_text(role), (
             f"{role} 的角色说明里没提 {filename}——读完它仍不知道要产出什么"
         )
+
+
+# ------------------------ skill 的定位：方法权威，而非时序权威
+
+# 被控制面接管的 skill 必须声明"流程走向不由我定"。这不是文风要求——skill 若仍以
+# 时序权威的口吻写，执行者会按它排下一步，而真正排下一步的是阶段机，两者冲突时
+# 没有任何机制会报错（人机边界上的断言没有校验器）。
+SKILLS_UNDER_CONTROL_PLANE = {
+    "tuner/hotspot-op-attribution": "归因",
+    "tuner/vllm-operator-e2e-test": "基准与回灌",
+    "tuner/ascend-op-rebuild": "编译安装",
+    "tuner/tuner-workflow-controller": "产物契约",
+    "operator/ops-performance-tuning": "算子调优",
+}
+
+# 声明"由控制面决定"的若干等价说法。要求出现其一而非指定措辞——检查的是有没有把
+# 边界说清，不是文字统一。
+_BOUNDARY_PHRASES = (
+    "由控制面",
+    "控制面的阶段机",
+    "执行由控制面负责",
+    "不决定流程走向",
+    "不是执行顺序",
+    "已被控制面接管",
+    "已被控制面",
+)
+
+
+def skill_text(rel: str) -> str:
+    """入：``rel`` 形如 ``tuner/hotspot-op-attribution`` 的 skill 相对路径。
+    出：其 SKILL.md 全文。
+    """
+    root = SRC.parents[2] / "skills"
+    return (root / rel / "SKILL.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("rel", sorted(SKILLS_UNDER_CONTROL_PLANE))
+def test_skill_declares_the_control_plane_boundary(rel):
+    """被接管的 skill 要明说流程走向不由自己定。
+
+    不声明的后果是执行者按 skill 排下一步，而真正排下一步的是阶段机——两者冲突时
+    没有任何机制会报错。
+    """
+    text = skill_text(rel)
+    assert any(phrase in text for phrase in _BOUNDARY_PHRASES), (
+        f"{rel} 未声明控制面边界——执行者会把它当时序权威用；"
+        f"可用说法之一：{list(_BOUNDARY_PHRASES)}"
+    )
+
+
+def test_attribution_skill_separates_enforced_from_unenforced_rules():
+    """归因 skill 要区分"已由代码强制"与"仍靠纪律守"的规则。
+
+    一律写成"由代码判定"是另一种撒谎：候选 schema 确实已强制（validate_hotspots），
+    而候选重复准入的 AT-4 至今没有产出方——把后者说成已强制，执行者就会以为漏了会被
+    拦住，而实际不会。
+    """
+    text = skill_text("tuner/hotspot-op-attribution")
+    assert "已强制" in text and "尚未强制" in text
+    assert "validate_hotspots" in text, "已强制的那条要指名代码位置，才能被核对"
+    assert "readmission_ok" in text, "尚未强制的那条要点名缺口，否则等于没说"
+
+
+def test_tuning_skill_states_where_the_three_gates_live():
+    """算子调优 skill 要说清三道门禁的判定权在代码，并标明当前是否已接入。
+
+    "已实现但尚未接入阶段"这个状态必须说出来——说成"代码会管"会让执行者现在就
+    省掉自觉遵守，而此刻还没有东西管它。
+    """
+    text = skill_text("operator/ops-performance-tuning")
+    assert "op_machine" in text
+    assert "尚未接入" in text, "已实现而未接入的状态要明说，否则执行者会提前放手"
+    for gate in ("OT-2", "OT-5", "OT-6"):
+        assert gate in text, f"三道门禁要点明编号，{gate} 缺失"

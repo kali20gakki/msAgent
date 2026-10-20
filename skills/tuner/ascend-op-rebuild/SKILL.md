@@ -95,12 +95,14 @@ soc 值按本机芯片从映射表取，**两个粒度别搞混**：
 
 ## 在 Tuner / Operator 流程中的位置
 
-本 skill 是 Tuner 端到端闭环中「优化 → 合入 → 复测」的编译安装环节，与上下游的衔接：
+本 skill 是 Tuner 端到端闭环中「优化 → 合入 → 复测」的编译安装环节。下列各条按**使用
+场合**列出，不是执行顺序——**什么时候轮到哪一条由控制面的阶段机决定**，本文件只说那个
+场合下该怎么做。阶段字母保留是为了与产物目录和历史记录对照。
 
-1. **准入联动（G 阶段）**：候选算子源码在 CANN ops-* 仓且用户未提供路径时，经用户确认成本后可自动克隆与 `ASCEND_HOME_PATH` 版本配套的分支——**先读本机 CANN 版本再定分支**（用 `scripts/resolve_cann_version.py --remote` 一键完成版本读取与分支匹配，模糊匹配时须用户确认；禁用 master）；repo url、分支、commit 记入 `tuning_artifacts/<op>/scope.json`。克隆失败或用户不同意时，该候选只出建议不修改（回到 G 换候选）。
-2. **调优迭代（I–L 阶段）**：每轮 diff 后的重编译走本 skill 对应链路；vllm 链路增量重编实测约 40s。
-3. **回灌（O 阶段）**：改动前回显 diff 获用户确认；编译/安装命令与输出、生效验证结果写入 `e2e_artifacts/<operator>/redeploy.log`。
-4. **复测衔接（Q 阶段）**：重启服务后按 `vllm-operator-e2e-test` Step 2–5 执行单算子精度门禁与 E2E golden/perf 复验——**同口径**（同 seed / 同 prompt / 同参数），baseline 侧与 optimized 侧的服务启动环境差异仅限本 skill 安装的算子产物。
+1. **候选准入时**：候选算子源码在 CANN ops-* 仓且用户未提供路径时，经用户确认成本后可自动克隆与 `ASCEND_HOME_PATH` 版本配套的分支——**先读本机 CANN 版本再定分支**（用 `scripts/resolve_cann_version.py --remote` 一键完成版本读取与分支匹配，模糊匹配时须用户确认；禁用 master）；repo url、分支、commit 记入 `tuning_artifacts/<op>/scope.json`。克隆失败或用户不同意时，该候选只出建议不修改，换下一个候选由控制面决定。
+2. **每轮 diff 之后**：每轮 diff 后的重编译走本 skill 对应链路；vllm 链路增量重编实测约 40s。
+3. **回灌时**：改动前回显 diff 并完整落盘；编译/安装命令与输出、生效验证结果写入 `e2e_artifacts/<operator>/redeploy.log`。
+4. **交回复测前**：重启服务后按 `vllm-operator-e2e-test` Step 2–5 执行单算子精度门禁与 E2E golden/perf 复验——**同口径**（同 seed / 同 prompt / 同参数），baseline 侧与 optimized 侧的服务启动环境差异仅限本 skill 安装的算子产物。
 5. **回退**：vllm 链路 `git checkout -- <文件>` 后重编（产物就地恢复）；CANN 隔离安装删 `--install-path` 目录即可；CANN 全局安装删 `vendors/<vendor>_<lib>` 目录并恢复 `config.ini` 备份。回退后必须复跑验证回到基线水平。
 
 ## 关键纪律

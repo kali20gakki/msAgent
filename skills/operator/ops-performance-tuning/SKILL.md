@@ -14,6 +14,26 @@ description: Compile, profile, diagnose, optimize, and compare Ascend NPU operat
 - 从零开发、CUDA 迁移或接口设计：先完成开发流程，算子可运行后再使用本 Skill。
 - 只要求解释 profiling 指标：只执行相应诊断，不修改源码。
 
+> **在 Tuner 闭环里运行时**（控制面经 OPERATOR_TUNING 阶段驱动）：本 skill 仍是算子
+> 调优**方法**的权威——Bound 怎么读、机制怎么选、同型案例怎么路由、单变量怎么迭代。
+> 但 **Step 编号不是执行顺序的授权：现在该做哪一步由控制面的子状态机决定**，本文件说的
+> 是每一步该怎么做。三道门禁的判定权同样在代码：
+>
+> | 门禁 | 代码位置 | 当前状态 |
+> |---|---|---|
+> | 进入门禁（建性能基线前先过工程正确性全集） | `phases/op_machine.py` 的 OT-2 | **已实现，尚未接入阶段**（接入在 P2 批次 4） |
+> | 每轮门禁（先精度后性能，精度失败本轮回滚且性能数字作废） | 同上 OT-5 | 同上 |
+> | 结论门禁（须有 `comparison.md` 且前后 `precision=pass`） | 同上 OT-6 | 同上 |
+>
+> "尚未接入"的意思是：这三道门禁的逻辑已写好、已单测，但 OPERATOR_TUNING 目前仍是
+> 交接阶段，判定还没真正由它执行——**所以现在仍须按本文件自觉遵守**，别因为"代码会管"
+> 就省掉。接入之后它们会变成硬拦截。
+>
+> 另外两件归控制面，不要自己做：**精度与性能的执行**（`op.accuracy` / `op.perf` 为
+> internal-only 动作，提案即被拒——那两个数字一旦可由提议方产出，三道门禁就全是自证）；
+> **停止准则的判定**（`op.stop_eval` 调本 skill 的 `stop_condition_eval.py`，但由谁调、
+> 何时调由子状态机决定——由提议方自己决定何时收手是利益冲突）。
+
 ## 必须解析的输入
 
 从用户信息、工程和当前环境依次获取；只有缺失字段会改变执行路径时才询问。
@@ -205,7 +225,7 @@ python3 <skill_dir>/scripts/stop_condition_eval.py --state round_state.json
 
 ### Step 8：前后对比
 
-按 Step 3 的完整参数保存优化后结果；`repo_commit` 使用优化后的提交，其余比较口径必须一致。然后执行：
+按 Step 3 的完整参数保存优化后结果；`repo_commit` 使用优化后的提交，其余比较口径必须一致。对比报告由：
 
 ```bash
 python3 <skill_dir>/scripts/delta_report.py \
