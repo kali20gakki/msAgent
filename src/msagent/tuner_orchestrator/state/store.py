@@ -23,6 +23,10 @@ __all__ = ["SCHEMA_VERSION", "StateStore"]
 
 SCHEMA_VERSION = 2
 
+# 并发访问的忙等时长。控制态现在会被多方同时打开（协调器、只读命令、暴露
+# emit_intent 的 MCP 服务），短暂的写冲突靠忙等化解而不是立刻抛 database is locked。
+BUSY_TIMEOUT_SEC = 30.0
+
 _DDL = """
 CREATE TABLE IF NOT EXISTS runs (
     run_id            TEXT PRIMARY KEY,
@@ -152,10 +156,37 @@ class StateStore:
         self.events_path = self.run_dir / "events" / "events.jsonl"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.events_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, isolation_level=None)
+        self._conn = sqlite3.connect(
+            self.db_path, isolation_level=None, timeout=BUSY_TIMEOUT_SEC
+        )
         self._conn.row_factory = sqlite3.Row
+        self._configure_concurrency()
         self._conn.executescript(_DDL)
         self._ensure_version()
+
+    def _configure_concurrency(self) -> None:
+        """开 WAL 与忙等，使控制态可被多个进程同时打开。
+
+        入：无。出：无（设置失败不抛——拿不到 WAL 时退回默认模式仍能单进程工作）。
+
+        **为什么需要**：控制态原先假定只有协调器一个使用者。现在至少有三方要开它——
+        协调器（读写）、``tuner status`` / ``handoff-prompt``（只读）、以及把
+        ``emit_intent`` 暴露给 AI 会话的 MCP 服务（写 intent 事件）。默认的 rollback
+        日志模式下，一个写者会把读者一起挡住；而不设 ``busy_timeout`` 时并发访问直接
+        抛 ``database is locked`` 而非等待。
+
+        WAL 允许"一个写者 + 多个读者"并存，忙等让短暂的写冲突自行化解。两者都不能
+        让两个写者同时写——那仍是要靠纪律（协调器在交接期间处于等待态，不写库）。
+        """
+        try:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute(f"PRAGMA busy_timeout={int(BUSY_TIMEOUT_SEC * 1000)}")
+            # 同步级别降一档：WAL 下 NORMAL 已能保证崩溃后不损坏，而每次提交都 fsync
+            # 会让逐条写事件变得很慢（本控制面每 tick 写多条）
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.DatabaseError:
+            # 网络文件系统等不支持 WAL 的场合：退回默认模式，单进程仍可用
+            pass
 
     def _ensure_version(self) -> None:
         row = self._conn.execute(

@@ -1,0 +1,365 @@
+"""按次绑定的工具目录与角色调起测试（P2 批次 4b）。
+
+覆盖 `agents/tools.py`（把写入通道与只读通道包成 ``list[BaseTool]``）与
+`agents/runner.py` 里可测的那部分（角色↔配置的对应关系）。
+
+**为什么工具目录能这样做**：``run_tool`` 从 ``runtime.context.tool_catalog`` 取目录，
+而 context 是 ``ainvoke`` 的入参——故目录天然按次绑定，正好匹配"写入通道必须绑定到
+某个 run 与某个流程位置"。这条路不改 ``AgentFactory``、不起独立进程。
+
+`runner.py` 对 bootstrap 栈的实际调用**本机验不了**（没有 LLM 网关），故此处只钉住
+它的前置条件：每个会被调起的角色都有配置文件、配置指向正确的角色说明、配置放行了
+``run_tool``。这三条错了都会在真跑时才暴露，而表现都是"agent 什么都没提"。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import yaml
+
+from msagent.tuner_orchestrator.agents import registry as reg
+from msagent.tuner_orchestrator.agents.runner import ROLE_AGENT_NAMES
+from msagent.tuner_orchestrator.agents.tools import (
+    CATALOG_TOOL_NAMES,
+    build_tool_catalog,
+)
+from msagent.tuner_orchestrator.intents import channel as ich
+from msagent.tuner_orchestrator.intents import model as im
+from msagent.tuner_orchestrator.phases import handlers
+from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.state.store import StateStore
+
+CONFIG_ROOT = Path(__file__).resolve().parents[3] / "resources" / "configs" / "default"
+
+
+@pytest.fixture
+def run(tmp_path: Path):
+    """出：``(run_dir, store)``，store 在用例结束时关闭。"""
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "round-1").mkdir(parents=True)
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+    try:
+        yield run_dir, store
+    finally:
+        store.close()
+
+
+def build_catalog(run_dir, store, role, *, phase=pm.ATTRIBUTION, round_no=1):
+    """出：``(工具目录, 通道)``。目录按角色构造，通道绑定到给定位置。"""
+    channel = ich.IntentChannel(run_dir, store, phase=phase, round_no=round_no)
+    return build_tool_catalog(role, channel=channel), channel
+
+
+def tool_named(catalog, name):
+    """出：目录里名为 ``name`` 的工具；无则 None。"""
+    return next((t for t in catalog if t.name == name), None)
+
+
+def agent_config(agent_name):
+    """出：该 agent 配置的解析结果。"""
+    return yaml.safe_load(
+        (CONFIG_ROOT / "agents" / f"{agent_name}.yml").read_text(encoding="utf-8")
+    )
+
+
+# ------------------------------------------------------- 目录按角色构造
+
+
+def test_critic_gets_an_empty_catalog(run):
+    """critic 的工具目录为空——独立性要求它无工具，由构造保证而非请它自觉。
+
+    目录为空是合法结果，不是构造失败。
+    """
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "critic")
+    assert catalog == []
+
+
+def test_loop_roles_get_one_write_path_and_three_read_paths(run):
+    """循环内角色拿到一条写路径与三条读路径，不多不少。"""
+    run_dir, store = run
+    for role in ("analyst", "operator"):
+        catalog, _ = build_catalog(run_dir, store, role)
+        assert sorted(t.name for t in catalog) == [
+            "emit_intent",
+            "get_artifact",
+            "get_state",
+            "why_denied",
+        ]
+
+
+def test_unknown_role_gets_an_empty_catalog(run):
+    """角色名不认识时给空目录，而不是给全量——默认最小权限。"""
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "nope")
+    assert catalog == []
+
+
+def test_catalog_matches_what_the_role_declares(run):
+    """构造出的工具集合必须与角色描述声明的交集完全一致。
+
+    构造出未声明的、或声明了构造不出的，都说明两处已漂移。
+    """
+    run_dir, store = run
+    for role in ("analyst", "operator", "critic"):
+        spec = reg.role_spec(role)
+        assert spec is not None
+        catalog, _ = build_catalog(run_dir, store, role)
+        built = {t.name for t in catalog}
+        assert built <= set(spec.tools), f"{role} 构造出了未声明的工具"
+        assert built == set(spec.tools) & set(CATALOG_TOOL_NAMES), (
+            f"{role} 声明与构造不一致"
+        )
+
+
+# ------------------------------------------------------- 工具行为
+
+
+@pytest.mark.asyncio
+async def test_emit_intent_tool_goes_through_the_gate(run):
+    """经工具调用的提案同样过门禁——工具只是通道的外壳。"""
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "analyst")
+    answer = await tool_named(catalog, "emit_intent").ainvoke(
+        {"intent_type": im.PROPOSE_ACTION, "payload": {"action_name": "bench.perf"}}
+    )
+    assert answer["accepted"] is False
+    assert "coordinator_managed_action" in answer["rules"]
+
+
+@pytest.mark.asyncio
+async def test_emit_intent_tool_ignores_self_reported_phase(run):
+    """payload 里自报阶段无效：位置由通道绑定，不由提交内容给定。"""
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "operator", phase=pm.ATTRIBUTION)
+    answer = await tool_named(catalog, "emit_intent").ainvoke(
+        {
+            "intent_type": im.PROPOSE_ACTION,
+            "payload": {"action_name": "op.edit", "phase": pm.OPERATOR_TUNING},
+            "evidence": ["bound_verdict"],
+        }
+    )
+    assert answer["accepted"] is False
+    assert "action_not_in_phase" in answer["rules"]
+
+
+@pytest.mark.asyncio
+async def test_emit_intent_tool_accepts_a_valid_proposal(run):
+    """合规提案经工具调用同样被接纳并转成待派发任务。"""
+    run_dir, store = run
+    catalog, channel = build_catalog(run_dir, store, "analyst")
+    answer = await tool_named(catalog, "emit_intent").ainvoke(
+        {
+            "intent_type": im.PROPOSE_ACTION,
+            "payload": {"action_name": "attribution.analyze"},
+            "evidence": ["profile_manifest"],
+        }
+    )
+    assert answer["accepted"] and answer["kind"] == "attribution.analyze"
+    assert len(channel.pending) == 1
+
+
+@pytest.mark.asyncio
+async def test_get_state_tool_returns_the_projection(run):
+    """只读工具返回状态投影，与装配提示词同源。"""
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "analyst")
+    state = await tool_named(catalog, "get_state").ainvoke({})
+    assert state["phase"] == pm.ATTRIBUTION and "missing_facts" in state
+
+
+@pytest.mark.asyncio
+async def test_get_artifact_tool_keeps_the_path_sandbox(run):
+    """读取工具的路径沙箱与门禁同源。
+
+    读取若能逃出 run 目录，"agent 无副作用"就只剩写入一侧成立了。
+    """
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "analyst")
+    answer = await tool_named(catalog, "get_artifact").ainvoke(
+        {"path": "../../etc/passwd"}
+    )
+    assert answer["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_why_denied_tool_reads_back_the_denials(run):
+    """被拒历史可经工具取回，供自纠。"""
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "analyst")
+    await tool_named(catalog, "emit_intent").ainvoke(
+        {"intent_type": im.PROPOSE_ACTION, "payload": {"action_name": "bench.perf"}}
+    )
+    answer = await tool_named(catalog, "why_denied").ainvoke({})
+    assert answer["denials"] and answer["denials"][-1]["hint"]
+
+
+def test_emit_intent_description_spells_out_the_contract(run):
+    """工具说明里就地展开契约。
+
+    agent 读 ``get_tool`` 拿到的说明与它收到的提示词同源，故两者不会分叉。
+    """
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "analyst")
+    description = tool_named(catalog, "emit_intent").description
+    assert "唯一的写入路径" in description
+    assert "action_name" in description
+    assert "自报" in description  # 明说自报阶段无效
+    for name in im.INTENT_TYPES:
+        assert name in description
+
+
+# --------------------------------- 调起的前置条件（真实调用本机验不了）
+
+
+def test_every_handoff_role_has_an_agent_config():
+    """每个承接交接阶段的角色都要有 agent 配置名。
+
+    缺一个的话，那个阶段开了自动调起也起不来——而那时才发现就太晚了。
+    """
+    for phase in handlers.HANDOFF_PHASES:
+        role = reg.role_for_phase(phase)
+        assert role in ROLE_AGENT_NAMES, f"{phase} 的角色 {role} 没有配置名"
+
+
+def test_role_agent_config_files_exist():
+    """配置文件必须真实存在，否则建图时才报错。"""
+    for role, agent_name in ROLE_AGENT_NAMES.items():
+        path = CONFIG_ROOT / "agents" / f"{agent_name}.yml"
+        assert path.is_file(), f"{role} 的配置 {agent_name}.yml 不存在"
+
+
+def test_role_configs_point_at_their_own_role_prompt():
+    """配置的 prompt 必须指向该角色自己的说明文件。
+
+    指错了会让 analyst 读到 operator 的纪律，而那不会报错。
+    """
+    for role, agent_name in ROLE_AGENT_NAMES.items():
+        spec = reg.role_spec(role)
+        assert spec is not None
+        sources = list(agent_config(agent_name).get("prompt") or [])
+        assert spec.prompt_sources[0] in sources, f"{agent_name} 未指向该角色的说明"
+
+
+def test_role_configs_expose_run_tool():
+    """配置必须放行 ``run_tool``——它是按次注入工具目录的唯一入口。
+
+    不放行的话 ``emit_intent`` 虽在目录里却调不到，而表现是"agent 什么都没提"，
+    与"它不想提"无从区分。
+    """
+    for agent_name in ROLE_AGENT_NAMES.values():
+        patterns = list(
+            (agent_config(agent_name).get("tools") or {}).get("patterns") or []
+        )
+        assert any(
+            p in ("impl:deepagents:*", "impl:deepagents:run_tool") for p in patterns
+        ), f"{agent_name} 没放行 run_tool：{patterns}"
+
+
+def test_role_configs_are_not_user_selectable():
+    """循环内角色不作为用户可选的顶层 agent（``default: false``）。"""
+    for agent_name in ROLE_AGENT_NAMES.values():
+        assert agent_config(agent_name).get("default") is False
+
+
+def test_analyst_config_does_not_grant_write_tools():
+    """归因是只读工作：不开 ``impl:deepagents:*``，免得拿到文件写入与 shell。
+
+    operator 需要写 worktree 与编译，故它开全量——写入范围由租约约束而非工具面。
+    """
+    patterns = list(
+        (agent_config("TunerAnalyst").get("tools") or {}).get("patterns") or []
+    )
+    assert "impl:deepagents:*" not in patterns
+    assert "impl:deepagents:run_tool" in patterns
+
+
+# ------------------------------- runner 的绑定路径（经假后端真跑一遍）
+
+
+@pytest.mark.asyncio
+async def test_runner_binding_path_works_against_the_fake_backend(run, monkeypatch):
+    """经 ``MSAGENT_FAKE_BACKEND`` 真跑一遍绑定路径。
+
+    这条用例把 4b 的未验证面缩到只剩"真实 LLM 会不会照提示词调工具"：建图的调用
+    形态、``AgentContext`` 的字段齐备性、``ainvoke`` 的入参与返回结构，都由它覆盖。
+    没有它，这几处只能靠读代码推断——而推断错了要等真机才发现。
+    """
+    from msagent.tuner_orchestrator.agents.runner import run_agent
+
+    monkeypatch.setenv("MSAGENT_FAKE_BACKEND", "1")
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    request = reg.AgentRequest(
+        role="analyst",
+        phase=pm.ATTRIBUTION,
+        round_no=1,
+        prompt="（用例提示词）",
+        run_dir=run_dir,
+        channel=channel,
+        reader=channel.reader,
+    )
+    outcome = await run_agent(request, working_dir=run_dir.parent)
+    assert outcome.ok, outcome.error
+    assert outcome.turns >= 1
+
+
+@pytest.mark.asyncio
+async def test_runner_rejects_a_role_without_a_config(run):
+    """没有配置名的角色直接返回失败，不去建图。"""
+    from msagent.tuner_orchestrator.agents.runner import run_agent
+
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    request = reg.AgentRequest(
+        role="critic",  # 审查是同步调用，不经 runner 调起
+        phase=pm.ATTRIBUTION,
+        round_no=1,
+        prompt="x",
+        run_dir=run_dir,
+        channel=channel,
+        reader=channel.reader,
+    )
+    outcome = await run_agent(request, working_dir=run_dir.parent)
+    assert outcome.ok is False and "没有对应的 agent 配置" in outcome.error
+
+
+def test_build_runner_never_raises(run):
+    """``build_runner`` 产出的可调用对象在任何情况下都不抛——协调器靠这条不崩。"""
+    from msagent.tuner_orchestrator.agents.runner import build_runner
+
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    runner = build_runner(working_dir=run_dir.parent)
+    # 角色名不存在 + 通道正常：应返回 ok=False 而非抛
+    outcome = runner(
+        reg.AgentRequest(
+            role="nope",
+            phase=pm.ATTRIBUTION,
+            round_no=1,
+            prompt="x",
+            run_dir=run_dir,
+            channel=channel,
+            reader=channel.reader,
+        )
+    )
+    assert outcome.ok is False and outcome.error
+
+
+def test_intent_counts_come_from_the_event_stream(run):
+    """提交计数取自事件流，不取 agent 自述——它说提了几条不作数。"""
+    from msagent.tuner_orchestrator.agents import runner as rn
+
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    before = rn._channel_counts(channel)  # noqa: SLF001
+    channel.emit(im.PROPOSE_ACTION, {"action_name": "bench.perf"})
+    channel.emit(
+        im.PROPOSE_ACTION, {"action_name": "attribution.analyze"}, ["profile_manifest"]
+    )
+    delta = rn._delta(before, rn._channel_counts(channel))  # noqa: SLF001
+    assert delta == {"intents": 2, "accepted": 1, "denied": 1}

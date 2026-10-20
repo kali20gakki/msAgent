@@ -1,0 +1,55 @@
+version: __APP_VERSION__
+name: TunerAnalyst
+# 循环内角色，由控制面在 ATTRIBUTION 阶段调起，不作为用户可选的顶层 agent
+description: Tuner in-loop role - hotspot attribution and tuning admission (ATTRIBUTION)
+prompt:
+  - prompts/roles/analyst.md
+  - prompts/suffixes/environments.md
+llm: default
+checkpointer: sqlite
+default: false
+# 不挂通用子代理：只读检索的职责已并入本角色，另起子代理会绕开工具面约束
+subagents: []
+recursion_limit: 200
+tools:
+  patterns:
+    # run_tool 是按次注入工具目录的入口：emit_intent 与三个只读工具经
+    # AgentContext.tool_catalog 提供，agent 用 run_tool 调它们。
+    # 不开 impl:deepagents:* —— 归因是只读工作，不需要文件写入与 shell。
+    - impl:deepagents:fetch_tools
+    - impl:deepagents:get_tool
+    - impl:deepagents:run_tool
+    - impl:deepagents:fetch_skills
+    - impl:deepagents:get_skill
+    - mcp:msprof-mcp:*
+    - mcp:cannbot-skills:*
+  use_catalog: false
+  output_max_tokens: 10000
+skills:
+  patterns:
+    - profiler:*
+    - tuner:hotspot-op-attribution
+    - basic:*
+    - default:*
+  use_catalog: false
+compression:
+  auto_compress_enabled: true
+  auto_compress_threshold: 0.8
+  llm: default
+  prompt:
+    - prompts/shared/general_compression.md
+    - prompts/suffixes/environments.md
+retry:
+  enabled: true
+  model:
+    enabled: true
+    max_retries: 5
+    timeout: 300.0
+  tool:
+    enabled: true
+    max_retries: 3
+    on_failure: continue
+    backoff_factor: 2.0
+    initial_delay: 5.0
+    max_delay: 60.0
+    jitter: true

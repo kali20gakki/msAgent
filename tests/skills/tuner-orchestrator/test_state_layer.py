@@ -658,3 +658,74 @@ def test_redeploy_result_warns_without_commit():
         payload, path="round-3/redeploy_result.json", round_no=3
     )
     assert errors == [] and warnings
+
+
+# ------------------------------------------- 控制态的并发打开（P2 批次 4b 前置）
+
+
+def test_store_enables_wal_for_concurrent_openers(tmp_path):
+    """控制态以 WAL 打开，使"一个写者 + 多个读者"可并存。
+
+    它原先假定只有协调器一个使用者。现在至少三方要开它——协调器（读写）、
+    `tuner status` / `handoff-prompt`（只读）、暴露 `emit_intent` 的 MCP 服务（写
+    intent 事件）。默认 rollback 模式下一个写者会把读者一起挡住。
+    """
+    store = StateStore(tmp_path / "run", "r1")
+    try:
+        mode = store._conn.execute("PRAGMA journal_mode").fetchone()[0]  # noqa: SLF001
+    finally:
+        store.close()
+    assert str(mode).lower() == "wal"
+
+
+def test_store_sets_busy_timeout(tmp_path):
+    """设了忙等：并发访问时等待而非立刻抛 database is locked。"""
+    from msagent.tuner_orchestrator.state.store import BUSY_TIMEOUT_SEC
+
+    store = StateStore(tmp_path / "run", "r1")
+    try:
+        value = store._conn.execute("PRAGMA busy_timeout").fetchone()[0]  # noqa: SLF001
+    finally:
+        store.close()
+    assert int(value) == int(BUSY_TIMEOUT_SEC * 1000)
+
+
+def test_second_opener_can_read_while_first_holds_the_db(tmp_path):
+    """第一个使用者持有连接期间，第二个仍能打开并读。
+
+    这正是此前警告过的那个隐患——"别在 run/resume 跑时敲 handoff-prompt"。WAL 之后
+    只读命令不再被写者挡住。
+    """
+    run_dir = tmp_path / "run"
+    writer = StateStore(run_dir, "r1")
+    writer.create_run(model="demo")
+    writer.append_event("probe", {"n": 1})
+    try:
+        reader = StateStore(run_dir, "r1")
+        try:
+            run = reader.get_run()
+            assert run is not None and run["model"] == "demo"
+            assert reader.events(event_type="probe")
+        finally:
+            reader.close()
+    finally:
+        writer.close()
+
+
+def test_writes_from_a_second_opener_are_visible_to_the_first(tmp_path):
+    """第二个使用者写入后，第一个能读到——MCP 服务写 intent 事件就靠这条。
+
+    若不可见，协调器在 agent 跑完后重新冻结时会读到过期事实。
+    """
+    run_dir = tmp_path / "run"
+    first = StateStore(run_dir, "r1")
+    first.create_run(model="demo")
+    try:
+        second = StateStore(run_dir, "r1")
+        try:
+            second.append_event("intent_submitted", {"intent_id": "i-1"})
+        finally:
+            second.close()
+        assert first.events(event_type="intent_submitted")
+    finally:
+        first.close()
