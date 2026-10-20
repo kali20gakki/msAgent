@@ -96,20 +96,51 @@ def test_every_registered_action_is_in_the_catalogue():
     )
 
 
-def test_catalogue_entries_without_executor_are_all_proposable():
-    """目录中尚无执行器的条目只能是待 AI 承接的提案类动作。
+def test_every_catalogue_entry_has_an_executor():
+    """**目录里每个动作都要有执行器，可提案的也不例外。**
 
-    这条把"尚未实现"与"漏了实现"分开，且**不需要手工豁免清单**——规则本身是
-    结构性的。批次 7 的教训：豁免清单只要允许写模糊理由，检查就会被理由绕过。
+    这条原先豁免了可提案动作，理由是"它们待 AI 承接"——而那个理由是错的：提案通过
+    后由路由器转成 Task、交派发层执行，没有执行器就以"未注册执行器"失败。七个可提案
+    动作曾全都没有执行器，而当时的用例只断言任务被创建与派发、没断言它成功，所以
+    测试绿着而链路是断的。
+
+    提案类动作的"执行"是**把那个决定落成下游门禁读取的产物**——agent 用自己的工具
+    做判断，协调器负责落盘与资源声明。这样 `attribution.select` 的"一轮只许一个
+    selected"从事后校验变成结构上做不到。
     """
-    pending = set(ac.ACTION_CATALOGUE) - registered_kinds()
-    internal_pending = {
-        name for name in pending if not ac.ACTION_CATALOGUE[name].proposable
-    }
-    assert not internal_pending, (
-        f"internal-only 动作 {sorted(internal_pending)} 在目录内却没有执行器——"
-        "协调器直派时会得到「未注册执行器」失败"
+    missing = set(ac.ACTION_CATALOGUE) - registered_kinds()
+    assert not missing, (
+        f"目录内的动作 {sorted(missing)} 没有执行器——"
+        "协调器直派或提案路由后都会得到「未注册执行器」失败"
     )
+
+
+def test_gate_inputs_do_not_reference_nonexistent_actions():
+    """门禁输入里引用的动作名必须真实存在。
+
+    `op_machine` 的 OP_PROFILE 曾检查 `"op.msopprof" not in completed_kinds`，而那个
+    动作从未注册——于是采集永远"没执行过"，子状态机在该子状态停死。这与第一维契约
+    （门禁输入要有产出方）同源，只是引用的是动作名而非输入键。
+    """
+    import re
+
+    registered = registered_kinds()
+    for module in ("phases/predicates.py", "phases/op_machine.py"):
+        source = (
+            Path(__file__).resolve().parents[3]
+            / "src"
+            / "msagent"
+            / "tuner_orchestrator"
+            / module
+        ).read_text(encoding="utf-8")
+        referenced = set(
+            re.findall(
+                r'"((?:op|env|bench|profile|report|service|decide|rollback|attribution)\.[a-z_]+)"',
+                source,
+            )
+        )
+        unknown = referenced - registered - set(ac.ACTION_CATALOGUE)
+        assert not unknown, f"{module} 引用了不存在的动作：{sorted(unknown)}"
 
 
 def test_catalogue_matches_handler_resource_declarations():

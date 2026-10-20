@@ -43,6 +43,7 @@ __all__ = [
     "accuracy",
     "baseline",
     "bound_analyze",
+    "msopprof",
     "critic",
     "delta_report",
     "perf",
@@ -148,6 +149,67 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         artifacts=[artifact(rel, "op_scope")],
         metrics={"op": params["op"], "shapes": len(shapes)},
         evidence=[{"path": rel, "fields": ["shapes_topn", "timing"]}],
+    )
+
+
+def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """采集算子级性能数据（``msprof op`` 上板，或 simulator）。
+
+    入：``context.task.params`` 需含 ``op``；支持 ``args``（采集参数，来自
+    ``op.plan`` 的提案）、``mode``（``device`` / ``simulator``）、``round_no``。
+    出：成功时产物目录为 ``tuning/<op>/msopprof/``。
+
+    **采集参数可由 agent 提案，执行权在代码。** 这是度量主权在采集这一环的落点：
+    提案能决定用哪组 shape、采哪些指标，决定不了"自己跑一次采集"——那样采出来的
+    数据与基线不同口径，而不同口径的两个数相减得到的不是收益。
+
+    **不跨 CANN/SoC 复制参数**：真实参数集随版本变化，故由提案给出（agent 会先探测
+    本机 ``msprof op --help``），此处只负责执行与落盘。
+    """
+    params: dict[str, Any] = context.task.params
+    base = _tuning_dir(deps, params)
+    if base is None:
+        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+
+    extra = params.get("args")
+    if not extra:
+        return failed(
+            "缺少采集参数——msprof op 的参数集随 CANN/SoC 变化，不得跨版本复制，"
+            "须由提案给出（agent 先探测本机 `msprof op --help`）",
+            ERROR_CONTRACT,
+        )
+
+    output_dir = base / "msopprof"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    mode = str(params.get("mode", "device"))
+    argv = ["msprof", "op"]
+    if mode == "simulator":
+        argv.append("simulator")
+    argv += [str(item) for item in extra]
+
+    returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 非 skill 脚本
+        argv,
+        cwd=params.get("cwd"),
+        env=None,
+        timeout=int(params.get("timeout_sec", 3600)),
+    )
+    (base / "msopprof.log").write_text(
+        f"$ {' '.join(argv)}\n[exit {returncode}]\n{out}\n--- stderr ---\n{err}\n",
+        encoding="utf-8",
+    )
+    if returncode != 0:
+        return failed(
+            f"msOpProf 采集失败（exit {returncode}）：{(err or out or '')[-500:]}",
+            ERROR_SCRIPT,
+        )
+
+    # 交付件是否非空由 OT-3 判，此处只报采到了什么——"执行过"与"采到了"是两件事，
+    # 混在一起会让"采集没跑"和"跑了但没数据"的处置分不开
+    produced = sorted(p.name for p in output_dir.rglob("*.csv"))
+    rel = output_dir.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(f"{rel}/", "op_msopprof")] if produced else [],
+        metrics={"mode": mode, "csv_files": len(produced)},
     )
 
 
@@ -491,6 +553,7 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 def register(registry: Any, deps: ExecutorDeps) -> None:
     """入：``registry`` 执行器注册表、``deps`` 共用依赖。出：无（登记本模块的动作）。"""
     registry.register("op.baseline", lambda ctx: baseline(ctx, deps))
+    registry.register("op.msopprof", lambda ctx: msopprof(ctx, deps))
     registry.register("op.bound_analyze", lambda ctx: bound_analyze(ctx, deps))
     registry.register("op.accuracy", lambda ctx: accuracy(ctx, deps))
     registry.register("op.perf", lambda ctx: perf(ctx, deps))

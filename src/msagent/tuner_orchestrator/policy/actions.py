@@ -279,6 +279,17 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         resources=("npu", "worktree"),
     ),
     _m(
+        "op.msopprof",
+        proposable=False,
+        phases=(pm.OPERATOR_TUNING,),
+        runtime_min=8.0,
+        description=(
+            "msOpProf 采集（上板或 simulator）。采集**参数**可由 op.plan 提案，"
+            "执行权在代码——自己跑一次采集会与基线不同口径"
+        ),
+        resources=("npu",),
+    ),
+    _m(
         "op.bound_analyze",
         proposable=False,
         phases=(pm.OPERATOR_TUNING,),

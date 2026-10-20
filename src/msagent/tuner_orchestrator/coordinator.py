@@ -54,6 +54,22 @@ MAX_KIND_FAILURES = 3
 # 数应为 0；出现积压说明执行被反复挡回（资源长期不可得等），继续排只会无界增长。
 MAX_QUEUED_PER_KIND = 2
 
+# 子状态机事实里可并入阶段级冻结输入的键。**白名单而非黑名单**：新增一个子状态
+# 事实时默认不外泄，要外泄得显式加进来——反过来会让某天新加的门禁字段悄悄覆盖掉
+# 阶段级的同名值。
+_OP_PLANNER_KEYS: frozenset[str] = frozenset(
+    {
+        "op_state",
+        "op_selected",
+        "op_edit_round",
+        "op_profile_retries",
+        "op_plan",
+        "op_baseline_result",
+        "op_after_result",
+        "op_iteration_state",
+    }
+)
+
 # 同一阶段同一轮内允许调起 agent 的次数。**这是本控制面唯一会烧 token 的动作**，
 # 没有上限时一个反复提案被拒的 agent 能把预算耗光而毫无进展（软拒绝不计入失败，
 # 故失败计数那条护栏管不住它）。到达上限即退回人工接管。
@@ -218,8 +234,12 @@ class Coordinator:
                     return outcome
             return self._apply_decision(outcome, decision, phase)
 
-        # 3. 规划并执行
+        # 3. 规划并执行。混合通道先推进子状态——"现在该派什么"取决于走到哪一步了，
+        # 故顺序是：冻结 → 推进子状态 → 用新子状态重新冻结 → 规划。
         inputs = self._freeze(phase, round_no)
+        if phase in handlers.MIXED_PHASES:
+            self._advance_op_state(round_no, self._op_facts(round_no))
+            inputs = self._freeze(phase, round_no)
         context = handlers.PlanContext(
             self.store,
             phase=phase,
@@ -273,6 +293,22 @@ class Coordinator:
         # 5. 判定与迁移
         decision = decide_next_phase(inputs)
         if decision is None:
+            # 混合通道阶段派不出任务、门禁又不放行，意味着**它在等一个判断**——
+            # 这与交接阶段是同一种等待，故走同一条路：开了自动调起就起会话，否则
+            # 给出交接提示由人接管。不这么做它只会空转到停滞，而"停滞"会让人去查
+            # 门禁输入缺失，方向完全指向别处。
+            if phase in handlers.MIXED_PHASES and not outcome.tasks:
+                invoked = self._invoke_agent(outcome, phase, round_no)
+                if invoked:
+                    inputs = self._freeze(phase, round_no)
+                    decision = decide_next_phase(inputs)
+                if decision is None:
+                    outcome.stop_reason = "handoff"
+                    outcome.detail = (outcome.detail or "") + self._handoff_detail(
+                        phase, inputs
+                    )
+                    return outcome
+                return self._apply_decision(outcome, decision, phase)
             return self._handle_idle(outcome)
         return self._apply_decision(outcome, decision, phase)
 
@@ -326,6 +362,74 @@ class Coordinator:
             and int(row.get("round_no") or 0) == round_no
             and row.get("kind") == kind
         )
+
+    def _advance_op_state(self, round_no: int, inputs: dict[str, Any]) -> None:
+        """推进算子调优的子状态机。
+
+        入：``round_no`` 轮号、``inputs`` 已含子状态事实的冻结输入。出：无。
+
+        **子状态由协调器单写**，与阶段游标同一纪律：``state/`` 下的文件只有控制面写，
+        这样"现在走到哪一步"只有一个事实源。子状态存在 ``state/op-r{N}.json``——
+        一轮只调一个算子，故按轮号索引足够。
+
+        与顶层迁移一样经事件落盘（``op_decision``），故任何一次子状态迁移都能离线
+        复算"当时为什么走了这条边"。
+        """
+        from msagent.tuner_orchestrator.phases import op_machine as om
+
+        decision = om.decide_next_op_state(inputs)
+        if decision is None:
+            return
+        current = str(inputs.get("op_state") or om.OP_BASELINE)
+        if not om.is_legal_op_transition(current, decision.target):
+            self.store.append_event(
+                "op_illegal_transition",
+                {"from": current, "to": decision.target, "reason": decision.reason},
+                phase=pm.OPERATOR_TUNING,
+                round_no=round_no,
+            )
+            return
+        state = self._read_op_state(round_no)
+        state["op_state"] = decision.target
+        # 回到改码即开新一轮迭代；回到采集则累计重采次数
+        if decision.target == om.CANDIDATE_EDIT and current != om.BOUND_ANALYSIS:
+            state["edit_round"] = int(state.get("edit_round") or 1) + 1
+        if decision.reason == om.OpReason.RECOLLECT:
+            state["profile_retries"] = int(state.get("profile_retries") or 0) + 1
+        self._write_op_state(round_no, state)
+        self.store.append_event(
+            "op_decision",
+            decision.as_event_payload(current),
+            phase=pm.OPERATOR_TUNING,
+            round_no=round_no,
+        )
+
+    def _read_op_state(self, round_no: int) -> dict[str, Any]:
+        """入：``round_no`` 轮号。出：该轮的子状态；尚无时为初始状态。"""
+        import json
+
+        from msagent.tuner_orchestrator.phases import op_machine as om
+
+        path = self.run_dir / "state" / f"op-r{round_no}.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.setdefault("op_state", om.OP_BASELINE)
+        data.setdefault("edit_round", 1)
+        data.setdefault("profile_retries", 0)
+        return data
+
+    def _write_op_state(self, round_no: int, state: dict[str, Any]) -> None:
+        """入：``round_no`` 轮号、``state`` 子状态。出：无（原子写）。"""
+        from msagent.tuner_orchestrator.state.artifacts import atomic_write_json
+
+        try:
+            atomic_write_json(self.run_dir / "state" / f"op-r{round_no}.json", state)
+        except OSError:
+            pass  # 落盘失败不中断循环；恢复时回落到初始子状态
 
     def _invoke_agent(self, outcome: TickOutcome, phase: str, round_no: int) -> bool:
         """在交接阶段起一次 agent。
@@ -625,8 +729,74 @@ class Coordinator:
             "candidates_remaining": self.params.get("candidates_remaining"),
             "completed_kinds": self._completed_kinds(phase, round_no),
         }
+        if phase in handlers.MIXED_PHASES:
+            # **只并入规划器要用的那几项，不并子状态机的门禁字段。**
+            # 两者对同一个判断（如 comparison_present）各有一份来源：阶段级 OT 门禁
+            # 读 tuning_result.json 推出的值，子状态机读自己产物目录里的文件。把后者
+            # 并进来会覆盖前者——那正是"同一判断两个事实源"，而不一致时不会报错。
+            facts = self._op_facts(round_no)
+            extra.update({k: facts[k] for k in _OP_PLANNER_KEYS if k in facts})
         extra.update(self.params.get("predicate_overrides") or {})
         return freeze_predicate_inputs(self.run_dir, phase, round_no, extra=extra)
+
+    def _op_facts(self, round_no: int) -> dict[str, Any]:
+        """入：``round_no`` 轮号。出：算子调优子状态机所需的事实。
+
+        把子状态、迭代轮次、选中候选与提案落盘的计划一并取出——**规划器据它派任务，
+        子状态机据它判迁移，两者同一份输入**。分成两份会让"该派什么"与"走到哪了"
+        依据不同的事实，而那种不一致不会报错。
+        """
+        from msagent.tuner_orchestrator.phases import op_machine as om
+
+        state = self._read_op_state(round_no)
+        round_dir = self.run_dir / f"round-{round_no}"
+        hotspots = self._json_or_none(round_dir / "hotspots.json") or {}
+        selected = next(
+            (
+                c
+                for c in (hotspots.get("candidates") or [])
+                if isinstance(c, dict) and c.get("status") == "selected"
+            ),
+            None,
+        )
+        op = str((selected or {}).get("op") or "")
+        tuning_dir = round_dir / "tuning" / op if op else round_dir / "tuning"
+
+        facts: dict[str, Any] = om.freeze_op_inputs(
+            tuning_dir,
+            op_state=str(state.get("op_state")),
+            edit_round=int(state.get("edit_round") or 1),
+            extra={
+                "profile_retries": int(state.get("profile_retries") or 0),
+                "completed_kinds": self._completed_kinds(pm.OPERATOR_TUNING, round_no),
+            },
+        )
+        facts["op_state"] = str(state.get("op_state"))
+        facts["op_selected"] = selected
+        facts["op_edit_round"] = int(state.get("edit_round") or 1)
+        facts["op_profile_retries"] = int(state.get("profile_retries") or 0)
+        facts["op_plan"] = self._json_or_none(tuning_dir / "plan.json") or {}
+        # 回灌门槛：来自基线的 user_goal，未配置即 0（正向收益无论多小都回灌）
+        baseline = self._load_baseline()
+        threshold = float(
+            (baseline.get("user_goal") or {}).get("op_gain_threshold_pct") or 0.0
+        )
+        gain = facts.get("round_speedup_pct")
+        facts["gain_above_threshold"] = (
+            isinstance(gain, (int, float)) and float(gain) > threshold
+        )
+        return facts
+
+    @staticmethod
+    def _json_or_none(path: Any) -> dict[str, Any] | None:
+        """入：``path`` 文件路径。出：解析后的 JSON 对象；不可读时为 None。"""
+        import json
+
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
 
     def _queued_count(self, kind: str) -> int:
         """入：``kind`` 动作类型。出：该类型处于排队状态的任务数。

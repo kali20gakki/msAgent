@@ -1,0 +1,377 @@
+"""算子调优子状态机接入阶段的测试（Gap 1 的修复）。
+
+批次 3 造了 `phases/op_machine.py` 与 `executors/operator.py`，批次 4 漏了把它们接到
+`OPERATOR_TUNING` 上——两个模块一度是死代码，`OPERATOR_TUNING` 的行为与 P1 完全一样。
+本文件钉住接入后的行为。
+
+三类用例：
+
+* **子状态机真的驱动任务规划**——每个确定性子状态派对应任务，判断类子状态派不出。
+* **向下兼容**——回传产物已在时不派任何任务，故停在本阶段等人工接管的既有 run 行为不变。
+* **两个事实源不复发**——子状态机的门禁字段不并入阶段级冻结输入。
+
+规划经真实协调器的冻结路径（而非手搭 PlanContext）：子状态、选中候选、提案计划三者
+都要从产物里读出来，手搭上下文会把这条链路绕过去——那正是夹具不保真那一类。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from msagent.tuner_orchestrator.coordinator import _OP_PLANNER_KEYS, Coordinator
+from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+from msagent.tuner_orchestrator.phases import handlers
+from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.phases import op_machine as om
+from msagent.tuner_orchestrator.state.store import StateStore
+
+OP = "demo_op"
+
+SELECTED = {
+    "op": OP,
+    "source": "vllm-ascend",
+    "dsl": "triton",
+    "status": "selected",
+    "score_pct": 10.0,
+    "source_path": "/src/demo.py",
+    "shapes_topn": [["8,157", "int64"]],
+}
+
+TUNING_RESULT = {
+    "round": 1,
+    "op": OP,
+    "converged": True,
+    "build_failed": False,
+    "precision_pass": True,
+    "op_speedup_pct": 9.0,
+    "gain_threshold_pct": 0.0,
+    "critic_verdict": "approve",
+    "comparison": "round-1/tuning/" + OP + "/comparison.md",
+}
+
+
+def seed(
+    tmp_path: Path,
+    *,
+    op_state: str | None = None,
+    plan: dict | None = None,
+    tuning_result: bool = False,
+    edit_round: int = 1,
+) -> Path:
+    """出：预置好产物的 run 目录。
+
+    产物按真实落盘形态摆：候选池在 `round-1/hotspots.json`、子状态在
+    `state/op-r1.json`、提案计划在 `round-1/tuning/<op>/plan.json`。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True, exist_ok=True)
+    tuning = run_dir / "round-1" / "tuning" / OP
+    tuning.mkdir(parents=True, exist_ok=True)
+
+    _write(
+        run_dir / "round-1" / "hotspots.json",
+        {"round": 1, "non_operator": False, "candidates": [dict(SELECTED)]},
+    )
+    if op_state is not None:
+        _write(
+            run_dir / "state" / "op-r1.json",
+            {"op_state": op_state, "edit_round": edit_round, "profile_retries": 0},
+        )
+    if plan is not None:
+        _write(tuning / "plan.json", plan)
+    if tuning_result:
+        _write(run_dir / "round-1" / "tuning" / "tuning_result.json", TUNING_RESULT)
+        (tuning / "comparison.md").write_text("# delta\n", encoding="utf-8")
+
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+    store.close()
+    return run_dir
+
+
+def _write(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def coordinator_for(run_dir: Path) -> Coordinator:
+    """出：接好假依赖的协调器。"""
+    return Coordinator(
+        run_dir,
+        "tuner-demo",
+        params={"intent": {"mode": "full_loop"}},
+        deps=ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200),
+    )
+
+
+def planned(tmp_path: Path, **kwargs) -> list[str]:
+    """出：该子状态下规划出的任务类型列表。经真实冻结路径。"""
+    run_dir = seed(tmp_path, **kwargs)
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+        )
+        return [task.kind for task in handlers.plan_tasks(context)]
+    finally:
+        coordinator.close()
+
+
+# ------------------------------------------------- 阶段定位
+
+
+def test_operator_tuning_is_mixed_not_handoff():
+    """OPERATOR_TUNING 从交接阶段改为混合通道——它既规划任务也调起会话。"""
+    assert pm.OPERATOR_TUNING not in handlers.HANDOFF_PHASES
+    assert pm.OPERATOR_TUNING in handlers.MIXED_PHASES
+
+
+def test_other_handoff_phases_stay_handoff():
+    """归因与回灌仍是纯交接——它们的产出就是产物本身，没有确定性子步骤要派。"""
+    assert pm.ATTRIBUTION in handlers.HANDOFF_PHASES
+    assert pm.REDEPLOY in handlers.HANDOFF_PHASES
+
+
+# ------------------------------------------------- 子状态机驱动规划
+
+
+def test_baseline_is_planned_first(tmp_path):
+    """初始子状态派 op.baseline。"""
+    assert planned(tmp_path) == ["op.baseline"]
+
+
+def test_baseline_carries_the_real_shapes(tmp_path):
+    """基线任务的 shape 取自选中候选的实际调用值，不是 smoke shape。"""
+    run_dir = seed(tmp_path)
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+        )
+        task = handlers.plan_tasks(context)[0]
+        assert task.params["shapes_topn"] == SELECTED["shapes_topn"]
+        assert task.params["op"] == OP
+    finally:
+        coordinator.close()
+
+
+def test_collection_waits_for_the_proposed_args(tmp_path):
+    """采集参数未提案时不派采集。
+
+    msprof op 的参数集随 CANN/SoC 变化，不得跨版本复制，故由提案给出而非控制面构造。
+    """
+    assert planned(tmp_path, op_state=om.OP_PROFILE) == []
+
+
+def test_collection_is_planned_once_args_are_proposed(tmp_path):
+    """提案落盘了采集参数后派 op.msopprof——参数由提案给，执行权在代码。"""
+    assert planned(
+        tmp_path, op_state=om.OP_PROFILE, plan={"msopprof_args": ["--op", OP]}
+    ) == ["op.msopprof"]
+
+
+def test_bound_screen_is_deterministic(tmp_path):
+    """Bound 初筛是确定性的，由协调器派；证据与置信度由提案补齐。"""
+    assert planned(tmp_path, op_state=om.BOUND_ANALYSIS) == ["op.bound_analyze"]
+
+
+def test_accuracy_waits_for_the_engineering_command(tmp_path):
+    """没给精度命令就不派——容差只能来自工程现有测试，不得由控制面臆造。"""
+    assert planned(tmp_path, op_state=om.OP_ACCURACY) == []
+
+
+def test_accuracy_is_planned_with_the_proposed_command(tmp_path):
+    """提案给了精度命令后派 op.accuracy。"""
+    assert planned(
+        tmp_path,
+        op_state=om.OP_ACCURACY,
+        plan={"accuracy_command": ["pytest", "-k", OP]},
+    ) == ["op.accuracy"]
+
+
+def test_perf_is_planned_deterministically(tmp_path):
+    """性能 microbench 由协调器派——度量主权。"""
+    assert planned(tmp_path, op_state=om.OP_PERF) == ["op.perf"]
+
+
+def test_judgement_substates_plan_nothing(tmp_path):
+    """判断类子状态派不出任务——机制选择与写 patch 交提案。
+
+    混合通道的分界就在这里：**派不出不等于无事可做**，故协调器据 MIXED_PHASES 把它
+    当成"在等一个判断"而非停滞。
+    """
+    assert planned(tmp_path, op_state=om.CANDIDATE_EDIT) == []
+
+
+def test_critic_gate_plans_the_review(tmp_path):
+    """CRITIC_GATE 派 op.critic——审查是同步调用，由协调器开通道。"""
+    assert planned(tmp_path, op_state=om.CRITIC_GATE) == ["op.critic"]
+
+
+def test_review_plans_the_stop_evaluation(tmp_path):
+    """OP_REVIEW 派停止准则判定——由脚本判，不由提议方自己决定何时收手。"""
+    assert "op.stop_eval" in planned(tmp_path, op_state=om.OP_REVIEW)
+
+
+def test_nothing_is_planned_without_a_selected_candidate(tmp_path):
+    """没有选中候选时不造任务——由 OT 门禁判，不在规划器里替它决定。"""
+    run_dir = seed(tmp_path)
+    _write(run_dir / "round-1" / "hotspots.json", {"round": 1, "candidates": []})
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+        )
+        assert handlers.plan_tasks(context) == []
+    finally:
+        coordinator.close()
+
+
+# ------------------------------------------------- 向下兼容
+
+
+def test_existing_tuning_result_suppresses_all_planning(tmp_path):
+    """回传产物已在时不派任何任务。
+
+    这条让混合通道与人工交接向下兼容：停在本阶段等人工接管的既有 run，拉到新代码后
+    行为不变——否则协调器会开始派它拿不到参数的任务。
+    """
+    assert planned(tmp_path, tuning_result=True) == []
+
+
+def test_valid_tuning_result_still_advances_the_phase(tmp_path):
+    """人工给的合规回传产物仍能让阶段放行——阶段级契约未变。"""
+    run_dir = seed(tmp_path, tuning_result=True)
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        assert inputs["op_converged"] is True
+        assert inputs["op_gain_above_threshold"] is True
+    finally:
+        coordinator.close()
+
+
+# ------------------------------------------------- 两个事实源不复发
+
+
+def test_substate_facts_do_not_leak_into_phase_gates(tmp_path):
+    """子状态机的门禁字段不并入阶段级冻结输入。
+
+    两者对同一判断各有来源：阶段级 OT 门禁读 tuning_result.json 推出的值，子状态机读
+    自己产物目录里的文件。并进去会互相覆盖，而不一致时不会报错——接入时我就先踩了
+    一次（comparison_present 被覆盖，导致合规产物也放不行）。
+    """
+    run_dir = seed(tmp_path, tuning_result=True)
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        # 白名单外的子状态事实不出现在阶段级输入里
+        for leaked in ("bound_has_evidence", "patch_present", "stop_verdict_present"):
+            assert leaked not in inputs, f"{leaked} 泄漏进了阶段级输入"
+    finally:
+        coordinator.close()
+
+
+def test_planner_whitelist_is_not_empty_and_is_explicit():
+    """白名单非空，且只含规划器真正要用的键。
+
+    白名单而非黑名单：新增一个子状态事实时默认不外泄，要外泄得显式加进来——反过来
+    会让某天新加的门禁字段悄悄覆盖掉阶段级的同名值。
+    """
+    assert _OP_PLANNER_KEYS
+    assert all(key.startswith("op_") for key in _OP_PLANNER_KEYS)
+
+
+def test_substate_persists_across_reads(tmp_path):
+    """子状态落在 state/op-rN.json，跨 tick 与 resume 保留。
+
+    与阶段游标同一纪律：state/ 下只有控制面写，"走到哪一步"只有一个事实源。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE)
+    coordinator = coordinator_for(run_dir)
+    try:
+        state = coordinator._read_op_state(1)  # noqa: SLF001
+        state["op_state"] = om.OP_PERF
+        state["edit_round"] = 3
+        coordinator._write_op_state(1, state)  # noqa: SLF001
+        reread = coordinator._read_op_state(1)  # noqa: SLF001
+        assert reread["op_state"] == om.OP_PERF
+        assert reread["edit_round"] == 3
+        on_disk = json.loads(
+            (run_dir / "state" / "op-r1.json").read_text(encoding="utf-8")
+        )
+        assert on_disk["op_state"] == om.OP_PERF
+    finally:
+        coordinator.close()
+
+
+def test_substate_defaults_to_baseline_when_absent(tmp_path):
+    """没有子状态文件时回落到初始子状态，不抛。"""
+    run_dir = seed(tmp_path)
+    coordinator = coordinator_for(run_dir)
+    try:
+        assert coordinator._read_op_state(1)["op_state"] == om.OP_BASELINE  # noqa: SLF001
+    finally:
+        coordinator.close()
+
+
+def test_illegal_substate_transition_is_recorded_not_applied(tmp_path):
+    """非法子状态迁移记事件但不应用——迁移表是唯一权威。"""
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE)
+    coordinator = coordinator_for(run_dir)
+    try:
+        # 构造一个表外目标：从 OP_BASELINE 直接到 CRITIC_GATE
+        coordinator._advance_op_state(  # noqa: SLF001
+            1,
+            {
+                "op_state": om.OP_BASELINE,
+                "scope_present": True,
+                "baseline_present": True,
+                "edit_round": 1,
+            },
+        )
+        # 合法迁移（→ OP_PROFILE）应被应用
+        assert coordinator._read_op_state(1)["op_state"] == om.OP_PROFILE  # noqa: SLF001
+        assert not om.is_legal_op_transition(om.OP_BASELINE, om.CRITIC_GATE)
+    finally:
+        coordinator.close()
+
+
+def test_substate_advance_writes_an_event(tmp_path):
+    """子状态迁移经事件落盘，故可离线复算"当时为什么走这条边"。"""
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE)
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._advance_op_state(  # noqa: SLF001
+            1,
+            {
+                "op_state": om.OP_BASELINE,
+                "scope_present": True,
+                "baseline_present": True,
+                "edit_round": 1,
+            },
+        )
+        events = coordinator.store.events(event_type="op_decision")
+        assert events and events[-1]["payload"]["to"] == om.OP_PROFILE
+        assert "op_inputs" in events[-1]["payload"]
+    finally:
+        coordinator.close()

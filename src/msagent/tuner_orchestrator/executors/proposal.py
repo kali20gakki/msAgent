@@ -1,0 +1,339 @@
+"""提案类动作的执行器：把 AI 的决定落成下游门禁读取的产物。
+
+**"执行一个判断类动作"是什么意思**——agent 用自己的工具做判断（读交付件、检索能力、
+写 patch），协调器负责**落盘与资源声明**。它不替 agent 思考，也不验证判断对不对；
+它做的是让那个决定成为可被门禁消费、可被审计、可被重放的事实。
+
+这与 Hyperloom 不同而非照搬：那边的可提案动作是具体操作（`integrate_patch`），有各自
+的程序化 handler；这边的可提案动作**本身就是判断**（选哪个候选、Bound 是什么），
+故"执行"只能是落盘。
+
+由协调器落盘而非 agent 自己写，换来一条结构性质：``attribution.select`` 的"一轮只许
+一个 selected"由写入方保证，而不是写完再校验。**写不进去**比**写进去再报错**强——后者
+的产物已经脏了，而 resume 时谁来清理没有定义。
+
+每个执行器都只做三件事：取提案内容、校验形式、落进约定产物。判断内容的对错不在此处
+把关——那由后续门禁（AT-5/AT-6、OT-4 等）与流程闭环纠正。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from msagent.tuner_orchestrator.executors.base import (
+    ERROR_CONTRACT,
+    ExecutorDeps,
+    artifact,
+    failed,
+    succeeded,
+)
+from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
+
+__all__ = [
+    "analyze",
+    "bound_verdict",
+    "edit",
+    "final_report",
+    "locate",
+    "plan",
+    "register",
+    "select",
+]
+
+
+def _round_dir(deps: ExecutorDeps, params: dict[str, Any]) -> Path:
+    """入：``deps`` 共用依赖、``params`` 动作参数。出：本轮目录。"""
+    return deps.run_dir / f"round-{int(params.get('round_no', 1))}"
+
+
+def _hotspots(deps: ExecutorDeps, params: dict[str, Any]) -> tuple[Path, dict | None]:
+    """入：``deps``、``params``。出：``(候选池路径, 内容)``；不可读时内容为 None。"""
+    path = _round_dir(deps, params) / "hotspots.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return path, None
+    return path, data if isinstance(data, dict) else None
+
+
+def _write(path: Path, payload: Any) -> None:
+    """入：``path`` 目标路径、``payload`` 可序列化内容。出：无。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+
+# ---------------------------------------------------------------- ATTRIBUTION
+
+
+def analyze(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """记录归因的分析范围与下钻方向。
+
+    入：``context.task.params`` 支持 ``scope``（分析哪些分布）、``drill_down``
+    （下钻哪个 rank/stream）、``rationale``、``round_no``。
+    出：产物为 ``round-N/attribution_plan.json``。
+
+    这份产物不被任何门禁消费——它是**审计用的**：事后复盘"这一轮为什么往这个方向看"
+    时，没有它就只能从对话记录里找，而对话记录不随 run 产物保留。
+    """
+    params: dict[str, Any] = context.task.params
+    payload = {
+        "scope": params.get("scope"),
+        "drill_down": params.get("drill_down"),
+        "rationale": params.get("rationale"),
+    }
+    path = _round_dir(deps, params) / "attribution_plan.json"
+    _write(path, payload)
+    rel = path.relative_to(deps.run_dir).as_posix()
+    return succeeded(artifacts=[artifact(rel, "attribution_plan")])
+
+
+def locate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """把源码定位与实际调用 shape 写回对应候选。
+
+    入：``context.task.params`` 需含 ``op``；支持 ``source_path``、``shapes_topn``、
+    ``call_chain``、``round_no``。
+    出：更新 ``round-N/hotspots.json`` 中该候选的字段。
+
+    写回而非另起文件：候选池是候选的唯一载体，定位结果散在别处会让 AT-5/AT-6 读不到。
+    """
+    params: dict[str, Any] = context.task.params
+    op = str(params.get("op") or "")
+    if not op:
+        return failed("缺少算子名，不知道把定位结果写回哪个候选", ERROR_CONTRACT)
+
+    path, data = _hotspots(deps, params)
+    if data is None:
+        return failed(
+            "候选池不可读——定位结果须写回候选，而候选池是其唯一载体", ERROR_CONTRACT
+        )
+    target = next(
+        (c for c in (data.get("candidates") or []) if c.get("op") == op), None
+    )
+    if target is None:
+        return failed(f"候选池里没有算子 {op}", ERROR_CONTRACT)
+
+    for key in ("source_path", "shapes_topn", "call_chain", "attribution_status"):
+        if params.get(key) is not None:
+            target[key] = params[key]
+    _write(path, data)
+    rel = path.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "hotspots")],
+        metrics={"op": op, "shapes": len(target.get("shapes_topn") or [])},
+    )
+
+
+def select(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """把某个候选标记为本轮选中。
+
+    入：``context.task.params`` 需含 ``op``；支持 ``selection_rationale``、
+    ``round_no``。
+    出：更新 ``round-N/hotspots.json``。
+
+    **"一轮只许一个 selected"由此处保证，而非事后校验。** 写入前先把已有的 selected
+    降回 pending，故多选在结构上做不到——写不进去比写进去再报错强：后者的产物已经脏了，
+    而 resume 时谁来清理没有定义。
+    """
+    params: dict[str, Any] = context.task.params
+    op = str(params.get("op") or "")
+    if not op:
+        return failed("缺少算子名，不知道选中哪个候选", ERROR_CONTRACT)
+
+    path, data = _hotspots(deps, params)
+    if data is None:
+        return failed("候选池不可读，无法标记选中", ERROR_CONTRACT)
+
+    candidates = data.get("candidates") or []
+    target = next((c for c in candidates if c.get("op") == op), None)
+    if target is None:
+        return failed(f"候选池里没有算子 {op}", ERROR_CONTRACT)
+
+    demoted = []
+    for item in candidates:
+        if item is not target and item.get("status") == "selected":
+            item["status"] = "pending"
+            demoted.append(item.get("op"))
+    target["status"] = "selected"
+    if params.get("selection_rationale"):
+        target["selection_rationale"] = params["selection_rationale"]
+
+    _write(path, data)
+    rel = path.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "hotspots")],
+        metrics={"selected": op, "demoted": demoted},
+        evidence=[{"path": rel, "fields": ["candidates[].status"]}],
+    )
+
+
+# ---------------------------------------------------------------- OPERATOR_TUNING
+
+
+def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """记录本轮调优的采集用例与机制选择。
+
+    入：``context.task.params`` 需含 ``op``；支持 ``msopprof_args``（采集参数）、
+    ``accuracy_command``（工程自带的精度测试命令）、``mechanism``、``cases``、
+    ``round_no``。
+    出：产物为 ``round-N/tuning/<op>/plan.json``。
+
+    **这份产物是确定性动作的参数来源**：``op.msopprof`` 的采集参数与 ``op.accuracy``
+    的精度命令都从这里取。设计里说"采集参数可由 agent 提案，执行权在代码"——参数经
+    此落盘，执行仍归协调器，两者由此分开。
+    """
+    params: dict[str, Any] = context.task.params
+    op = str(params.get("op") or "")
+    if not op:
+        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+
+    payload = {
+        "op": op,
+        "msopprof_args": params.get("msopprof_args"),
+        # 容差只能来自工程现有测试：此处只记命令，不替它构造
+        "accuracy_command": params.get("accuracy_command"),
+        "mechanism": params.get("mechanism"),
+        "cases": params.get("cases"),
+        "rationale": params.get("rationale"),
+    }
+    path = _round_dir(deps, params) / "tuning" / op / "plan.json"
+    _write(path, payload)
+    rel = path.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "op_plan")],
+        metrics={"has_accuracy_command": bool(payload["accuracy_command"])},
+    )
+
+
+def bound_verdict(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """落盘证据化的 Bound 判定。
+
+    入：``context.task.params`` 需含 ``op``、``bound``、``evidence``、``confidence``；
+    支持 ``counter_evidence``、``round_no``。
+    出：产物为 ``round-N/tuning/<op>/bound.json``——OT-4 的输入。
+
+    **无证据不得先猜瓶颈**：缺证据链或置信度即判失败，不落盘。落一份没有证据的判定
+    比不落更糟——OT-4 会放行它，而后面整条调优路线都建立在一个没人能反驳的结论上。
+    """
+    params: dict[str, Any] = context.task.params
+    op = str(params.get("op") or "")
+    if not op:
+        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+
+    missing = [k for k in ("bound", "evidence") if not params.get(k)]
+    if params.get("confidence") is None:
+        missing.append("confidence")
+    if missing:
+        return failed(
+            f"Bound 判定缺 {'、'.join(missing)}——无证据不得先猜瓶颈，"
+            "落一份无法被反驳的判定比不落更糟",
+            ERROR_CONTRACT,
+        )
+
+    payload = {
+        "bound": params["bound"],
+        "evidence": params["evidence"],
+        "confidence": params["confidence"],
+        "counter_evidence": params.get("counter_evidence"),
+    }
+    path = _round_dir(deps, params) / "tuning" / op / "bound.json"
+    _write(path, payload)
+    rel = path.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "op_bound")],
+        metrics={"bound": params["bound"], "confidence": params["confidence"]},
+        evidence=[{"path": rel, "fields": ["bound", "evidence", "confidence"]}],
+    )
+
+
+def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """记录本轮的单变量改动。
+
+    入：``context.task.params`` 需含 ``op``、``edit_round``、``diff``（或
+    ``diff_path``）；支持 ``variable``（本轮改的那一个变量）、``round_no``。
+    出：产物为 ``round-N/tuning/<op>/rounds/<i>/patch.diff``。
+
+    **声明了 worktree 租约与 workspace_write 副作用**（见动作目录）：改动由 agent 在
+    租约内写，此处把 diff 固定下来作为该轮的不可变记录——没有它，"这一轮改了什么"
+    事后只能靠 git 状态推断，而那时工作树可能已经被下一轮覆盖。
+    """
+    params: dict[str, Any] = context.task.params
+    op = str(params.get("op") or "")
+    if not op:
+        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+
+    diff = params.get("diff")
+    if not diff and params.get("diff_path"):
+        try:
+            diff = Path(str(params["diff_path"])).read_text(encoding="utf-8")
+        except OSError as exc:
+            return failed(f"读取 diff 失败：{exc}", ERROR_CONTRACT)
+    if not diff:
+        return failed(
+            "缺少 diff——没有它，这一轮改了什么事后只能靠工作树推断，"
+            "而那时它可能已被下一轮覆盖",
+            ERROR_CONTRACT,
+        )
+
+    round_dir = (
+        _round_dir(deps, params)
+        / "tuning"
+        / op
+        / "rounds"
+        / str(params.get("edit_round", 1))
+    )
+    round_dir.mkdir(parents=True, exist_ok=True)
+    (round_dir / "patch.diff").write_text(str(diff), encoding="utf-8")
+    if params.get("variable"):
+        _write(round_dir / "edit.json", {"variable": params["variable"]})
+
+    rel = (round_dir / "patch.diff").relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "op_patch")],
+        metrics={"edit_round": params.get("edit_round", 1), "bytes": len(str(diff))},
+    )
+
+
+# ---------------------------------------------------------------- CLOSE
+
+
+def final_report(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """落盘最终报告草稿。
+
+    入：``context.task.params`` 需含 ``content``（报告正文）；支持 ``stop_reason``、
+    ``based_on_round``、``cumulative_gain_pct``。
+    出：产物为 ``final_report.md``。
+
+    frontmatter 由本执行器拼装而非由 agent 写：``stop_reason`` 与 ``based_on_round``
+    是判定的结论，交由撰写方填会让它有机会写成另一个数。
+    """
+    params: dict[str, Any] = context.task.params
+    content = params.get("content")
+    if not content:
+        return failed("缺少报告正文", ERROR_CONTRACT)
+
+    front = [
+        "---",
+        f"stop_reason: {params.get('stop_reason') or 'unknown'}",
+        f"based_on_round: {params.get('based_on_round') or ''}",
+        f"cumulative_gain_pct: {params.get('cumulative_gain_pct') or ''}",
+        "---",
+        "",
+    ]
+    path = deps.run_dir / "final_report.md"
+    path.write_text("\n".join(front) + str(content).rstrip() + "\n", encoding="utf-8")
+    return succeeded(artifacts=[artifact("final_report.md", "final_report")])
+
+
+def register(registry: Any, deps: ExecutorDeps) -> None:
+    """入：``registry`` 执行器注册表、``deps`` 共用依赖。出：无（登记本模块的动作）。"""
+    registry.register("attribution.analyze", lambda ctx: analyze(ctx, deps))
+    registry.register("attribution.locate", lambda ctx: locate(ctx, deps))
+    registry.register("attribution.select", lambda ctx: select(ctx, deps))
+    registry.register("op.plan", lambda ctx: plan(ctx, deps))
+    registry.register("op.bound_verdict", lambda ctx: bound_verdict(ctx, deps))
+    registry.register("op.edit", lambda ctx: edit(ctx, deps))
+    registry.register("report.final", lambda ctx: final_report(ctx, deps))

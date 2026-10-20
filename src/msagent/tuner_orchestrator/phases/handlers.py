@@ -27,12 +27,17 @@ from msagent.tuner_orchestrator.tasks.model import Task, make_task_id
 if TYPE_CHECKING:
     from msagent.tuner_orchestrator.state.store import StateStore
 
-__all__ = ["HANDOFF_PHASES", "PlanContext", "plan_tasks"]
+__all__ = ["HANDOFF_PHASES", "MIXED_PHASES", "PlanContext", "plan_tasks"]
 
-# 由原 AI 会话承担的阶段：协调器在其入口交接并暂停（P1 分期接入）
-HANDOFF_PHASES: frozenset[str] = frozenset(
-    {pm.ATTRIBUTION, pm.OPERATOR_TUNING, pm.REDEPLOY}
-)
+# 由 AI 会话承担判断、协调器不为其规划确定性任务的阶段。
+#
+# **OPERATOR_TUNING 不在此列**：它是混合通道——确定性动作（采集、精度、性能、
+# 停止准则、审查）由协调器按子状态机直派，判断类动作（机制选择、Bound 判定、
+# 写 patch）由 AI 提案。两者在同一阶段内交替，故它既要规划任务、也要调起会话。
+HANDOFF_PHASES: frozenset[str] = frozenset({pm.ATTRIBUTION, pm.REDEPLOY})
+
+# 混合通道阶段：既规划确定性任务，也在判断类子状态调起会话。
+MIXED_PHASES: frozenset[str] = frozenset({pm.OPERATOR_TUNING})
 
 # 性能测试的轮数。中位数需要至少三个样本，少于此判定不可信
 PERF_ROUNDS = 3
@@ -366,6 +371,126 @@ def _profile(context: PlanContext) -> list[Task]:
     return []
 
 
+def _operator_tuning(context: PlanContext) -> list[Task]:
+    """OPERATOR_TUNING：按子状态派确定性任务；判断类子状态不派，交提案。
+
+    **混合通道的分界就在这个函数里**：能派出任务的子状态是确定性的（采集、精度、
+    性能、停止准则、审查），派不出的是判断类的（Bound 判定、机制选择与写 patch）——
+    后者返回空列表，由协调器调起会话去提案。
+
+    派不出任务**不等于本阶段无事可做**，故不能让空转计数把它判成停滞；协调器据
+    ``MIXED_PHASES`` 区分这两种空。
+
+    所有任务的参数都取自产物：选中候选来自 ``hotspots.json``，采集参数与精度命令来自
+    ``plan.json``（由 ``op.plan`` 提案落盘）。**不从 run 级参数取**——那一层没有产出方，
+    E2E_VALIDATE 的五个判定字段就是栽在这上面。
+    """
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    # 回传产物已在：有人（人工或上一次子状态机）已经给出调优结论，OT 门禁会据它
+    # 判定——**此时不再派任何任务**。这条让混合通道与人工交接向下兼容：停在本阶段
+    # 等人工接管的既有 run，拉到新代码后行为不变。
+    if context.inputs.get("tuning_result_present"):
+        return []
+
+    selected = context.inputs.get("op_selected") or {}
+    op = str(selected.get("op") or "")
+    if not op:
+        return []  # 没有选中候选：由 OT 门禁判，不在此处造任务
+
+    state = str(context.inputs.get("op_state") or om.OP_BASELINE)
+    edit_round = int(context.inputs.get("op_edit_round") or 1)
+    plan = context.inputs.get("op_plan") or {}
+    base = {"op": op, "round_no": context.round_no}
+
+    if state == om.OP_BASELINE and not context.done("op.baseline"):
+        return [
+            context.task(
+                "op.baseline",
+                {
+                    **base,
+                    "shapes_topn": selected.get("shapes_topn"),
+                    "dsl": selected.get("dsl"),
+                    "source_path": selected.get("source_path"),
+                    "soc": (context.resolved or {}).get("soc"),
+                },
+                resources=["npu", "worktree"],
+            )
+        ]
+
+    if state == om.OP_PROFILE:
+        # 采集参数由提案给出；没有就先让 agent 提 op.plan，不替它构造
+        if not plan.get("msopprof_args"):
+            return []
+        attempts = context.count("op.msopprof")
+        if attempts <= int(context.inputs.get("op_profile_retries") or 0):
+            return [
+                context.task(
+                    "op.msopprof",
+                    {**base, "args": plan["msopprof_args"], "mode": plan.get("mode")},
+                    resources=["npu"],
+                )
+            ]
+        return []
+
+    if state == om.BOUND_ANALYSIS:
+        # 初筛是确定性的；证据与置信度由 op.bound_verdict 提案补齐
+        if not context.done("op.bound_analyze"):
+            return [context.task("op.bound_analyze", base)]
+        return []
+
+    if state == om.CANDIDATE_EDIT:
+        return []  # 机制选择与写 patch 全是判断类，交提案
+
+    if state == om.OP_ACCURACY and not context.done("op.accuracy"):
+        command = plan.get("accuracy_command")
+        if not command:
+            return []  # 容差只能来自工程现有测试，不替它构造命令
+        return [
+            context.task(
+                "op.accuracy",
+                {**base, "edit_round": edit_round, "command": command},
+                resources=["npu"],
+            )
+        ]
+
+    if state == om.OP_PERF and not context.done("op.perf"):
+        return [
+            context.task(
+                "op.perf", {**base, "edit_round": edit_round}, resources=["npu"]
+            )
+        ]
+
+    if state == om.OP_REVIEW:
+        if not context.done("op.delta_report"):
+            baseline_result = context.inputs.get("op_baseline_result")
+            after_result = context.inputs.get("op_after_result")
+            if baseline_result and after_result:
+                return [
+                    context.task(
+                        "op.delta_report",
+                        {
+                            **base,
+                            "baseline_result": baseline_result,
+                            "after_result": after_result,
+                        },
+                    )
+                ]
+        if not context.done("op.stop_eval"):
+            return [
+                context.task(
+                    "op.stop_eval",
+                    {**base, "state": context.inputs.get("op_iteration_state") or {}},
+                )
+            ]
+        return []
+
+    if state == om.CRITIC_GATE and not context.done("op.critic"):
+        return [context.task("op.critic", base)]
+
+    return []
+
+
 def _golden_index(scope: str) -> str:
     """入：``scope`` 范围目录名（``baseline`` 或 ``round-N``）。
     出：该范围下 golden 清单的相对路径。
@@ -608,6 +733,7 @@ _HANDLERS = {
     pm.PREFLIGHT: _preflight,
     pm.BASELINE: _baseline,
     pm.PROFILE: _profile,
+    pm.OPERATOR_TUNING: _operator_tuning,
     pm.E2E_VALIDATE: _e2e_validate,
     pm.DECIDE: _decide,
     pm.ROLLBACK: _rollback,
