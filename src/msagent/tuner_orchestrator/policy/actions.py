@@ -1,0 +1,370 @@
+"""动作目录：谁能提案、在哪个阶段可用、占什么资源、要什么证据。
+
+这份目录是**动作元数据的单一事实源**，同时驱动三件事：
+
+1. PolicyGate 的提案准入（动作可否被提议、是否在当前阶段可用、证据是否齐备）；
+2. 装配给 AI 会话的提示词里渲染的"本阶段可提案动作"清单；
+3. 阶段预算的时间定价（``typical_runtime_min``）。
+
+**分界线按动作类型画，不按阶段画。** ``proposable=False`` 的动作是 internal-only——
+只能由协调器直派，AI 提议即软拒绝。度量类动作（基准、采集、精度）全部在此列：
+度量口径一旦可被提议方改动，各轮数字就不再可比，这是**度量主权**。
+
+**目录必须与实现一致，否则它就是第二份事实源。** 三条结构性约束由契约测试保证：
+
+* 已注册的执行器动作必须全部在目录内——不许派发未声明的动作；
+* 目录声明的资源与副作用须与阶段规划器实际传入的一致；
+* 目录中尚无执行器的条目**只能是 ``proposable=True``**——即"尚待 AI 承接的提案类
+  动作"，而不是悄悄漏了实现的内部动作。
+
+第三条不需要手工豁免清单：规则本身是结构性的。这是批次 7 的教训——豁免清单只要
+允许写模糊理由，检查就会被理由绕过。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from msagent.tuner_orchestrator.phases import model as pm
+
+__all__ = [
+    "ACTION_CATALOGUE",
+    "PROPOSABLE_ACTIONS",
+    "RESOURCE_NAMES",
+    "SIDE_EFFECT_NAMES",
+    "ActionMetadata",
+    "action",
+    "actions_for_phase",
+    "is_proposable_in",
+    "proposable_in_phase",
+]
+
+# 资源名词表（与 resources/leases.py 的租约类别同步）。租约按名互斥，故名字写错
+# 等于不互斥——必须取自封闭词表而非自由字符串。
+RESOURCE_NAMES = ("service", "npu", "port", "worktree")
+
+# 副作用类别词表。派发层据它决定是否参与幂等复用（声明了副作用的不复用），
+# 迁移栅栏据它决定是否必须等任务结束。
+SIDE_EFFECT_NAMES = (
+    "service_lifecycle",  # 起/停服务，改变端口与显存占用
+    "profiling",  # 打开采集开关，产生大量落盘
+    "workspace_write",  # 写代码工作树
+    "state_write",  # 写控制面的账（裁决、生效态）
+)
+
+
+@dataclass(frozen=True)
+class ActionMetadata:
+    """一个动作的元数据。
+
+    ``proposable``：False 表示 internal-only，AI 提议即软拒绝（不进 BLOCKED）。
+    ``phase_scope``：哪些阶段可用——阶段只管"此刻可用"，不管"谁能提案"，两者
+    是独立的两道检查，合并会使越阶段与越权限的拒绝理由混为一谈。
+    ``evidence_required``：提案时必须引用的产物字段名。**形式校验，非语义判断**——
+    门禁查"引没引"，不查"引得对不对"；后者由流程闭环纠正。
+    """
+
+    name: str
+    proposable: bool
+    phase_scope: tuple[str, ...]
+    typical_runtime_min: float
+    description: str
+    side_effects: tuple[str, ...] = ()
+    requires_resources: tuple[str, ...] = ()
+    evidence_required: tuple[str, ...] = field(default_factory=tuple)
+
+    def available_in(self, phase: str) -> bool:
+        """入：``phase`` 阶段名。出：本动作在该阶段是否可用。"""
+        return phase in self.phase_scope
+
+
+def _m(
+    name: str,
+    *,
+    proposable: bool,
+    phases: tuple[str, ...],
+    runtime_min: float,
+    description: str,
+    side_effects: tuple[str, ...] = (),
+    resources: tuple[str, ...] = (),
+    evidence: tuple[str, ...] = (),
+) -> ActionMetadata:
+    """构造一条动作元数据并就地校验词表取值。
+
+    入：见 :class:`ActionMetadata` 各字段。出：:class:`ActionMetadata`。
+    词表在构造时就查，而不是等契约测试跑——写错资源名的后果是租约不互斥，
+    那是运行期的数据竞争，越早拦住越好。
+    """
+    for item in resources:
+        if item not in RESOURCE_NAMES:
+            raise ValueError(f"{name}: 资源名 {item!r} 不在词表 {RESOURCE_NAMES} 内")
+    for item in side_effects:
+        if item not in SIDE_EFFECT_NAMES:
+            raise ValueError(f"{name}: 副作用 {item!r} 不在词表 {SIDE_EFFECT_NAMES} 内")
+    for item in phases:
+        if item not in pm.PHASES:
+            raise ValueError(f"{name}: 阶段 {item!r} 不在阶段表内")
+    return ActionMetadata(
+        name=name,
+        proposable=proposable,
+        phase_scope=phases,
+        typical_runtime_min=runtime_min,
+        description=description,
+        side_effects=side_effects,
+        requires_resources=resources,
+        evidence_required=evidence,
+    )
+
+
+# ---------------------------------------------------------------- 目录
+
+_ENTRIES: tuple[ActionMetadata, ...] = (
+    # ---- PREFLIGHT：环境解析与预检，确定性 ----
+    _m(
+        "env.resolve",
+        proposable=False,
+        phases=(pm.PREFLIGHT,),
+        runtime_min=0.5,
+        description="解析 e2e_config.yaml，输出 serve 命令、压测参数与自动选卡结果",
+    ),
+    _m(
+        "env.preflight_check",
+        proposable=False,
+        phases=(pm.PREFLIGHT,),
+        runtime_min=1.0,
+        description="核对模型路径、工具可用性、端口占用、数据集与 torch_npu 解释器",
+    ),
+    _m(
+        "env.check_aisbench",
+        proposable=False,
+        phases=(pm.PREFLIGHT,),
+        runtime_min=1.0,
+        description="核对 AISBench 环境链，结果并入预检报告",
+    ),
+    # ---- BASELINE / REDEPLOY / CLOSE：服务生命周期 ----
+    _m(
+        "service.start",
+        proposable=False,
+        phases=(pm.BASELINE, pm.REDEPLOY),
+        runtime_min=8.0,
+        description="后台拉起 vLLM 服务并轮询就绪；落 PID 与服务登记",
+        side_effects=("service_lifecycle",),
+        resources=("service", "port"),
+    ),
+    _m(
+        "service.stop",
+        proposable=False,
+        phases=(pm.BASELINE, pm.REDEPLOY, pm.CLOSE),
+        runtime_min=1.0,
+        description="按自身 serve.pid 的进程组停服务（防自杀纪律代码化）",
+        side_effects=("service_lifecycle",),
+    ),
+    # ---- 度量主权：基准与采集一律 internal-only ----
+    _m(
+        "bench.golden",
+        proposable=False,
+        phases=(pm.BASELINE, pm.E2E_VALIDATE),
+        runtime_min=15.0,
+        description="golden 精度基准（固定 seed、温度 0、并发 1，逐请求落盘）",
+        resources=("service",),
+    ),
+    _m(
+        "bench.perf",
+        proposable=False,
+        phases=(pm.BASELINE, pm.E2E_VALIDATE),
+        runtime_min=12.0,
+        description="perf 性能基准（stable_stage 稳态口径，多轮取中位）",
+        resources=("service",),
+    ),
+    _m(
+        "bench.aggregate",
+        proposable=False,
+        phases=(pm.BASELINE, pm.E2E_VALIDATE),
+        runtime_min=0.5,
+        description="把多轮 perf 结果归一化并取中位数",
+    ),
+    _m(
+        "profile.plan",
+        proposable=False,
+        phases=(pm.PROFILE,),
+        runtime_min=0.5,
+        description="按负载形状规划采集窗口与请求长度",
+    ),
+    _m(
+        "profile.collect",
+        proposable=False,
+        phases=(pm.PROFILE,),
+        runtime_min=10.0,
+        description="压力供载 → 开采集 → 稳态窗口 → 停采集 → 归档各 rank 原始目录",
+        side_effects=("profiling",),
+        resources=("service", "npu"),
+    ),
+    _m(
+        "profile.parse",
+        proposable=False,
+        phases=(pm.PROFILE,),
+        runtime_min=25.0,
+        description="逐 rank 离线解析生成 ASCEND_PROFILER_OUTPUT 交付件",
+    ),
+    _m(
+        "profile.validate",
+        proposable=False,
+        phases=(pm.PROFILE,),
+        runtime_min=1.0,
+        description="校验交付件齐备并写采集清单",
+    ),
+    _m(
+        "profile.cleanup",
+        proposable=False,
+        phases=(pm.PROFILE,),
+        runtime_min=1.0,
+        description="清理更早轮次的采集原始数据，保留摘要指针",
+    ),
+    # ---- 汇总与报告 ----
+    _m(
+        "report.baseline_summary",
+        proposable=False,
+        phases=(pm.BASELINE,),
+        runtime_min=0.5,
+        description="组装基线摘要并锁定度量口径",
+    ),
+    _m(
+        "report.golden_compare",
+        proposable=False,
+        phases=(pm.BASELINE, pm.E2E_VALIDATE),
+        runtime_min=2.0,
+        description="逐请求比对前后预测，给出一致率与是否落入底座",
+    ),
+    _m(
+        "report.round_summary",
+        proposable=False,
+        phases=(pm.E2E_VALIDATE,),
+        runtime_min=0.5,
+        description="组装本轮判定输入（两个收益口径 + 本轮度量口径）",
+    ),
+    _m(
+        "report.projection",
+        proposable=False,
+        phases=(pm.E2E_VALIDATE,),
+        runtime_min=2.0,
+        description="生成算子收益到整网收益的四级证据折算报告",
+    ),
+    # ---- 裁决与回退：状态写入，不可提案 ----
+    _m(
+        "decide.evaluate",
+        proposable=False,
+        phases=(pm.DECIDE,),
+        runtime_min=0.5,
+        description="执行判定脚本取 verdict 并裁决 keep/rollback/stop",
+        side_effects=("state_write",),
+    ),
+    _m(
+        "rollback.execute",
+        proposable=False,
+        phases=(pm.ROLLBACK,),
+        runtime_min=10.0,
+        description="回退到上一登记生效态并复验回滚干净性",
+        side_effects=("service_lifecycle", "workspace_write"),
+        resources=("service", "worktree"),
+    ),
+    # ---- 可提案动作：集中在真有多个合法下一步的两个阶段 ----
+    _m(
+        "attribution.analyze",
+        proposable=True,
+        phases=(pm.ATTRIBUTION,),
+        runtime_min=6.0,
+        description="提案分析范围与下钻方向（算哪些分布、下钻哪个 rank/stream）",
+        evidence=("profile_manifest",),
+    ),
+    _m(
+        "attribution.locate",
+        proposable=True,
+        phases=(pm.ATTRIBUTION,),
+        runtime_min=8.0,
+        description="定位候选算子源码并交接实际调用 shape/dtype",
+        evidence=("kernel_details", "source_path"),
+    ),
+    _m(
+        "attribution.select",
+        proposable=True,
+        phases=(pm.ATTRIBUTION,),
+        runtime_min=2.0,
+        description="提案本轮 TOP1 候选（形式校验由代码做，一轮只允许一个）",
+        side_effects=("state_write",),
+        evidence=("score_pct", "shapes_topn", "capability"),
+    ),
+    _m(
+        "op.plan",
+        proposable=True,
+        phases=(pm.OPERATOR_TUNING,),
+        runtime_min=5.0,
+        description="提案采集用例与同型优化机制（结合能力映射命中的 skill）",
+        evidence=("shapes_topn",),
+    ),
+    _m(
+        "op.bound_verdict",
+        proposable=True,
+        phases=(pm.OPERATOR_TUNING,),
+        runtime_min=5.0,
+        description="给出证据化 Bound 判定（含反证与置信度）",
+        evidence=("msopprof_metrics",),
+    ),
+    _m(
+        "op.edit",
+        proposable=True,
+        phases=(pm.OPERATOR_TUNING,),
+        runtime_min=15.0,
+        description="单变量 patch（文件写入限 worktree 租约内）",
+        side_effects=("workspace_write",),
+        resources=("worktree",),
+        evidence=("bound_verdict",),
+    ),
+    _m(
+        "report.final",
+        proposable=True,
+        phases=(pm.CLOSE,),
+        runtime_min=5.0,
+        description="撰写最终报告草稿，数据一律取自状态库",
+        evidence=("round_summaries",),
+    ),
+)
+
+ACTION_CATALOGUE: dict[str, ActionMetadata] = {item.name: item for item in _ENTRIES}
+
+# 可提案动作集合。**只有 7 个，且集中在 ATTRIBUTION / OPERATOR_TUNING / CLOSE**——
+# 恰好是真有多个合法下一步的阶段。其余阶段的动作全部由协调器直派。
+PROPOSABLE_ACTIONS: frozenset[str] = frozenset(
+    name for name, meta in ACTION_CATALOGUE.items() if meta.proposable
+)
+
+
+def action(name: str) -> ActionMetadata | None:
+    """入：``name`` 动作名。出：其元数据；目录中无此动作时为 None。"""
+    return ACTION_CATALOGUE.get(name)
+
+
+def actions_for_phase(phase: str) -> list[ActionMetadata]:
+    """入：``phase`` 阶段名。出：该阶段可用的全部动作（含 internal-only），按名排序。"""
+    return sorted(
+        (m for m in ACTION_CATALOGUE.values() if m.available_in(phase)),
+        key=lambda m: m.name,
+    )
+
+
+def proposable_in_phase(phase: str) -> list[ActionMetadata]:
+    """入：``phase`` 阶段名。出：该阶段**可提案**的动作，按名排序。
+
+    提示词只渲染这一份——不发给 AI 会话它必然被拒的东西。
+    """
+    return [m for m in actions_for_phase(phase) if m.proposable]
+
+
+def is_proposable_in(name: str, phase: str) -> bool:
+    """入：``name`` 动作名、``phase`` 阶段名。出：该动作此刻可否被提案。
+
+    两个条件须同时满足：动作本身可提案，且在该阶段的 scope 内。分开判是为了让
+    拒绝理由可区分——"这动作归协调器"与"这动作现在还轮不到"是两件不同的事，
+    对应的 hint 也不同。
+    """
+    meta = ACTION_CATALOGUE.get(name)
+    return meta is not None and meta.proposable and meta.available_in(phase)

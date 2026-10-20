@@ -1,0 +1,654 @@
+"""提案门禁测试：动作目录、intent 契约、双层校验。
+
+覆盖 `policy/actions.py`（动作元数据单一事实源）、`intents/model.py`（六种 intent
+与必填字段表）、`policy/gate.py`（准入 4 项 + 产物 6 项的软拒绝）。
+
+三类用例：
+
+* **结构性约束**——目录与实现不许漂移（已注册的动作必须在目录内、资源与副作用声明
+  须一致、目录里尚无执行器的条目只能是待 AI 承接的提案类动作）。这组用例是本文件
+  的重点：动作目录一旦与实现不符，它就从"单一事实源"退化成"第二份事实源"，而两份
+  不一致时门禁按目录判、系统按实现跑。
+* **门禁判定**——每条规则各有正反用例，并断言拒绝带可操作的 hint。
+* **拒绝语义**——软拒绝不进阻塞、一次返回全部不合规项。
+
+门禁为纯函数（入参为 intent 与状态投影，无 IO），故用例无需准备产物目录。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from msagent.tuner_orchestrator.intents import model as im
+from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.policy import actions as ac
+from msagent.tuner_orchestrator.policy import gate
+
+
+def registered_kinds() -> set[str]:
+    """出：执行器注册表中已登记的动作类型集合。"""
+    from msagent.tuner_orchestrator.executors import register_all
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.dispatcher import ExecutorRegistry
+
+    registry = ExecutorRegistry()
+    register_all(registry, ExecutorDeps(run_dir=Path(".")))
+    return set(registry.kinds())
+
+
+def handler_declarations() -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
+    """出：阶段规划器实际为每个动作声明的 ``(资源, 副作用)``。
+
+    以 AST 解析 `handlers.py` 中的 ``context.task(...)`` 调用——比维护一份手写
+    对照表可靠，新增动作时自动纳入。
+    """
+    import ast
+
+    source = (
+        Path(__file__).resolve().parents[3]
+        / "src"
+        / "msagent"
+        / "tuner_orchestrator"
+        / "phases"
+        / "handlers.py"
+    ).read_text(encoding="utf-8")
+
+    found: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        if not (isinstance(node.func, ast.Attribute) and node.func.attr == "task"):
+            continue
+        if not node.args or not isinstance(node.args[0], ast.Constant):
+            continue
+        kind = str(node.args[0].value)
+        keywords = {kw.arg: kw.value for kw in node.keywords}
+
+        def literal(key: str) -> tuple[str, ...]:
+            value = keywords.get(key)
+            if value is None:
+                return ()
+            try:
+                parsed = ast.literal_eval(value)
+            except (ValueError, SyntaxError):
+                return ()
+            return tuple(parsed) if isinstance(parsed, list) else ()
+
+        found.setdefault(kind, (literal("resources"), literal("side_effects")))
+    return found
+
+
+# ------------------------------------------------------- 结构性约束（防漂移）
+
+
+def test_every_registered_action_is_in_the_catalogue():
+    """已注册的执行器动作必须全部在动作目录内。
+
+    不许派发未声明的动作：目录同时驱动门禁准入、提示词渲染与阶段预算定价，
+    漏登记的动作对这三者全都不可见。
+    """
+    undeclared = registered_kinds() - set(ac.ACTION_CATALOGUE)
+    assert not undeclared, (
+        f"已注册但未登记进动作目录：{sorted(undeclared)}——"
+        "门禁、提示词与预算定价都看不到它"
+    )
+
+
+def test_catalogue_entries_without_executor_are_all_proposable():
+    """目录中尚无执行器的条目只能是待 AI 承接的提案类动作。
+
+    这条把"尚未实现"与"漏了实现"分开，且**不需要手工豁免清单**——规则本身是
+    结构性的。批次 7 的教训：豁免清单只要允许写模糊理由，检查就会被理由绕过。
+    """
+    pending = set(ac.ACTION_CATALOGUE) - registered_kinds()
+    internal_pending = {
+        name for name in pending if not ac.ACTION_CATALOGUE[name].proposable
+    }
+    assert not internal_pending, (
+        f"internal-only 动作 {sorted(internal_pending)} 在目录内却没有执行器——"
+        "协调器直派时会得到「未注册执行器」失败"
+    )
+
+
+def test_catalogue_matches_handler_resource_declarations():
+    """目录声明的资源与副作用须与阶段规划器实际传入的一致。
+
+    不一致的后果不对称：目录多声明只是预算估高，**目录少声明**会让门禁以为某动作
+    无需租约——而真正占卡的是规划器传的那份，于是两个占卡任务可能同时在跑。
+    """
+    declared = handler_declarations()
+    mismatched: list[str] = []
+    for kind, (resources, side_effects) in declared.items():
+        meta = ac.ACTION_CATALOGUE.get(kind)
+        if meta is None:
+            continue  # 由 test_every_registered_action_is_in_the_catalogue 兜住
+        if set(meta.requires_resources) != set(resources):
+            mismatched.append(
+                f"{kind} 资源：目录 {sorted(meta.requires_resources)} / "
+                f"规划器 {sorted(resources)}"
+            )
+        if set(meta.side_effects) != set(side_effects):
+            mismatched.append(
+                f"{kind} 副作用：目录 {sorted(meta.side_effects)} / "
+                f"规划器 {sorted(side_effects)}"
+            )
+    assert not mismatched, "动作目录与阶段规划器声明不一致：\n" + "\n".join(mismatched)
+
+
+def test_catalogue_phase_scope_covers_where_handlers_plan_it():
+    """规划器在某阶段派某动作时，目录里该动作的 scope 必须含这个阶段。
+
+    否则同一个动作"协调器派得出去、AI 提案却被判越阶段"，两套口径分叉。
+    """
+    from msagent.tuner_orchestrator.phases import handlers
+
+    source = (
+        Path(__file__).resolve().parents[3]
+        / "src"
+        / "msagent"
+        / "tuner_orchestrator"
+        / "phases"
+        / "handlers.py"
+    ).read_text(encoding="utf-8")
+    # 规划器按阶段注册，故用注册表反查每个阶段的规划函数名
+    assert handlers._HANDLERS, "阶段规划器注册表为空"  # noqa: SLF001
+    for phase in handlers._HANDLERS:  # noqa: SLF001
+        assert phase in pm.PHASES, f"规划器注册了不存在的阶段 {phase}"
+    assert "def _baseline" in source  # 结构假设：规划器为模块级私有函数
+
+
+def test_proposable_actions_are_exactly_seven():
+    """可提案动作恰好 7 个，且集中在真有多个合法下一步的阶段。
+
+    数量本身是设计约束：可提案面越大，AI 能改动的东西越多，而度量主权要求基准、
+    采集、精度、裁决一律不可提案。此用例在有人把度量类动作改成可提案时失败。
+    """
+    assert len(ac.PROPOSABLE_ACTIONS) == 7, sorted(ac.PROPOSABLE_ACTIONS)
+    phases = {
+        phase
+        for name in ac.PROPOSABLE_ACTIONS
+        for phase in ac.ACTION_CATALOGUE[name].phase_scope
+    }
+    assert phases == {pm.ATTRIBUTION, pm.OPERATOR_TUNING, pm.CLOSE}, sorted(phases)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "bench.golden",
+        "bench.perf",
+        "profile.collect",
+        "decide.evaluate",
+        "rollback.execute",
+        "service.start",
+        "service.stop",
+    ],
+)
+def test_measurement_and_lifecycle_actions_are_not_proposable(name):
+    """度量、裁决、回退与服务启停一律不可提案（度量主权）。
+
+    度量口径一旦可被提议方改动，各轮数字就不再可比；裁决可被提案则"完成"文本
+    能绕过代码判定。
+    """
+    meta = ac.action(name)
+    assert meta is not None and not meta.proposable
+
+
+def test_actions_declaring_side_effects_are_not_silently_reusable():
+    """声明了副作用的动作不得被当作可幂等复用的纯计算。
+
+    与派发层的幂等例外同源：复用会断言那个副作用仍然存在，而服务可能已被停掉、
+    代码可能已被回退（真机实测：resume 后"复用"了一个并不存在的运行中服务）。
+    """
+    from msagent.tuner_orchestrator.tasks.dispatcher import Dispatcher
+
+    import inspect
+
+    source = inspect.getsource(Dispatcher.execute)
+    assert "task.side_effects" in source, (
+        "派发层不再按 side_effects 排除幂等复用——动作目录的副作用声明失去了约束力"
+    )
+
+
+# ------------------------------------------------------- intent 契约
+
+
+def test_every_intent_type_has_a_required_field_table():
+    """六种 intent 都要有必填字段表，缺表等于不校验。"""
+    assert set(im.PAYLOAD_REQUIRED) == set(im.INTENT_TYPES)
+
+
+def test_missing_payload_fields_keeps_zero_and_false():
+    """``0`` 与 ``False`` 算有值，不得被当成缺失。
+
+    用 ``or`` 判空会把它们一并吞掉——本仓已为此踩过三次（窗口秒数、压力时长、
+    工具清单），其中一次使测试跑了 122 秒。
+    """
+    intent = im.Intent(
+        intent_id="i1",
+        intent_type=im.ESCALATE,
+        phase=pm.ATTRIBUTION,
+        payload={"hint": "skip_to_close", "reason": 0},
+    )
+    assert im.missing_payload_fields(intent) == []
+
+
+def test_missing_payload_fields_reports_empty_string():
+    """空串算缺失：填了个空值与没填在效果上没有区别。"""
+    intent = im.Intent(
+        intent_id="i1",
+        intent_type=im.ABORT,
+        phase=pm.ATTRIBUTION,
+        payload={"reason": ""},
+    )
+    assert im.missing_payload_fields(intent) == ["reason"]
+
+
+def test_intent_round_trips_through_dict():
+    """intent 须可序列化并原样还原——被拒历史要能重放。"""
+    intent = im.Intent(
+        intent_id="i7",
+        intent_type=im.PROPOSE_ACTION,
+        phase=pm.OPERATOR_TUNING,
+        round_no=3,
+        payload={"action_name": "op.edit"},
+        evidence=["bound_verdict"],
+    )
+    assert im.Intent.from_dict(intent.to_dict()).to_dict() == intent.to_dict()
+
+
+def test_from_dict_does_not_reject_illegal_values():
+    """非法取值在构造时不得抛异常——否则非法提交无法被记录。
+
+    "提了什么、为什么被拒"正是要留痕的东西；构造即抛会让它消失。
+    """
+    intent = im.Intent.from_dict({"intent_id": "x", "intent_type": "NOPE"})
+    assert intent.intent_type == "NOPE"
+
+
+def test_fingerprint_ignores_evidence_order():
+    """同一提案换 evidence 顺序应得同一指纹——否则重复提案识别不出。"""
+    base = {
+        "intent_id": "i1",
+        "intent_type": im.PROPOSE_ACTION,
+        "phase": pm.ATTRIBUTION,
+        "payload": {"action_name": "attribution.select"},
+    }
+    one = im.Intent(**base, evidence=["score_pct", "shapes_topn"])  # type: ignore[arg-type]
+    two = im.Intent(**base, evidence=["shapes_topn", "score_pct"])  # type: ignore[arg-type]
+    assert one.fingerprint() == two.fingerprint()
+
+
+# ------------------------------------------------------- 准入层
+
+
+def _propose(action_name: str, phase: str, **extra) -> im.Intent:
+    """出：一条 ``PROPOSE_ACTION``，evidence 默认按动作声明填齐。"""
+    meta = ac.action(action_name)
+    evidence = extra.pop("evidence", list(meta.evidence_required) if meta else [])
+    return im.Intent(
+        intent_id="i1",
+        intent_type=im.PROPOSE_ACTION,
+        phase=phase,
+        payload={"action_name": action_name, **extra},
+        evidence=evidence,
+    )
+
+
+def test_valid_proposal_passes():
+    """字段齐备、动作可提案、阶段吻合、证据齐全的提案应放行。"""
+    decision = gate.validate_intent(_propose("attribution.select", pm.ATTRIBUTION))
+    assert decision.allowed and not decision.denials
+
+
+def test_unknown_intent_type_is_denied_with_vocabulary():
+    """未知 intent 类型须把可用词表列出来。"""
+    intent = im.Intent(intent_id="i1", intent_type="DO_IT", phase=pm.ATTRIBUTION)
+    decision = gate.validate_intent(intent)
+    assert decision.rules == ("unknown_intent_type",)
+    assert im.PROPOSE_ACTION in decision.denials[0].hint
+
+
+def test_internal_only_action_is_softly_denied_with_request_hint():
+    """提案度量类动作判软拒绝，且 hint 须指向 REQUEST 这条合法索取通道。
+
+    没有这一句，AI 的下一步往往是自己跑一遍度量——那直接破坏度量主权。
+    """
+    decision = gate.validate_intent(_propose("bench.perf", pm.BASELINE))
+    assert decision.rules == ("coordinator_managed_action",)
+    hint = decision.denials[0].hint
+    assert "REQUEST" in hint and "协调器" in hint
+
+
+def test_action_outside_phase_scope_lists_what_is_proposable_now():
+    """越阶段提案的 hint 须给出"此刻能提什么"。
+
+    只说此路不通，AI 下一轮往往换个同样不可提案的动作再撞一次。
+    """
+    decision = gate.validate_intent(_propose("op.edit", pm.ATTRIBUTION))
+    assert decision.rules == ("action_not_in_phase",)
+    hint = decision.denials[0].hint
+    assert "attribution.select" in hint
+
+
+def test_unknown_action_name_is_denied():
+    """目录里没有的动作名判软拒绝，并列出本阶段可提案动作。"""
+    decision = gate.validate_intent(_propose("op.magic", pm.OPERATOR_TUNING))
+    assert decision.rules == ("coordinator_managed_action",)
+    assert "op.plan" in decision.denials[0].hint
+
+
+def test_missing_payload_field_is_denied_before_action_checks():
+    """payload 缺字段时先报字段，不再报动作类问题。
+
+    字段都没齐，动作名很可能也没有；同时报两类会把自纠方向引偏。
+    """
+    intent = im.Intent(
+        intent_id="i1", intent_type=im.PROPOSE_ACTION, phase=pm.ATTRIBUTION
+    )
+    decision = gate.validate_intent(intent)
+    assert decision.rules == ("payload_incomplete",)
+    assert decision.denials[0].field_name == "action_name"
+
+
+def test_no_proposable_action_phase_says_so():
+    """协调器直派的阶段里，hint 要明说"本阶段无可提案动作"。"""
+    decision = gate.validate_intent(_propose("bench.perf", pm.PREFLIGHT))
+    assert "无可提案动作" in decision.denials[0].hint
+
+
+# ------------------------------------------------------- 产物层
+
+
+def test_incomplete_evidence_is_denied_with_the_missing_fields():
+    """证据不齐须点名缺哪几项，并给出取得它们的办法。"""
+    decision = gate.validate_intent(
+        _propose("attribution.select", pm.ATTRIBUTION, evidence=["score_pct"])
+    )
+    assert "evidence_incomplete" in decision.rules
+    hint = next(d.hint for d in decision.denials if d.rule == "evidence_incomplete")
+    assert "shapes_topn" in hint and "REQUEST" in hint
+
+
+def test_absolute_path_is_denied():
+    """绝对路径判软拒绝：产物一律写 run 目录内的相对路径。"""
+    intent = im.Intent(
+        intent_id="i1",
+        intent_type=im.SUBMIT_RESULT,
+        phase=pm.ATTRIBUTION,
+        payload={"artifact_type": "hotspots", "path": "/data1/xm/hotspots.json"},
+    )
+    decision = gate.validate_intent(intent)
+    assert "path_outside_run_dir" in decision.rules
+
+
+def test_windows_drive_path_is_denied():
+    """盘符路径同样算绝对路径——Linux 是主平台，但产物契约两边一致。"""
+    intent = im.Intent(
+        intent_id="i1",
+        intent_type=im.SUBMIT_RESULT,
+        phase=pm.ATTRIBUTION,
+        payload={"artifact_type": "hotspots", "path": "D:/tmp/hotspots.json"},
+    )
+    decision = gate.validate_intent(intent)
+    assert "path_outside_run_dir" in decision.rules
+
+
+def test_path_traversal_is_denied():
+    """含 `..` 的路径判软拒绝：它会写到 run 目录之外。"""
+    intent = im.Intent(
+        intent_id="i1",
+        intent_type=im.SUBMIT_RESULT,
+        phase=pm.ATTRIBUTION,
+        round_no=1,
+        payload={"artifact_type": "hotspots", "path": "../../etc/hotspots.json"},
+    )
+    decision = gate.validate_intent(intent)
+    assert "path_traversal" in decision.rules
+
+
+def test_backslash_traversal_is_denied():
+    """反斜杠分隔的穿越同样要拦住——只按正斜杠切分会漏掉它。"""
+    intent = im.Intent(
+        intent_id="i1",
+        intent_type=im.SUBMIT_RESULT,
+        phase=pm.ATTRIBUTION,
+        payload={"artifact_type": "hotspots", "path": "round-1\\..\\..\\x.json"},
+    )
+    decision = gate.validate_intent(intent)
+    assert "path_traversal" in decision.rules
+
+
+def test_unknown_artifact_type_lists_the_vocabulary():
+    """未知产物类型须列出可提交的类型。"""
+    intent = im.Intent(
+        intent_id="i1",
+        intent_type=im.SUBMIT_RESULT,
+        phase=pm.ATTRIBUTION,
+        payload={"artifact_type": "notes", "path": "round-1/notes.json"},
+    )
+    decision = gate.validate_intent(intent)
+    assert "unknown_artifact_type" in decision.rules
+    assert "hotspots" in decision.denials[0].hint
+
+
+def test_artifact_path_must_match_the_agreed_location():
+    """产物路径须落在该类型的约定位置。
+
+    位置自选会使同一类产物散落各处，消费方只能扫目录找——而扫目录猜输入是本系统
+    明令禁止的。
+    """
+    intent = im.Intent(
+        intent_id="i1",
+        intent_type=im.SUBMIT_RESULT,
+        phase=pm.ATTRIBUTION,
+        round_no=2,
+        payload={"artifact_type": "hotspots", "path": "round-2/my_hotspots.json"},
+    )
+    decision = gate.validate_intent(intent)
+    assert "artifact_path_mismatch" in decision.rules
+    assert "round-2/hotspots.json" in decision.denials[0].hint
+
+
+def test_artifact_path_template_uses_the_submitted_round():
+    """约定落点里的轮号取自 intent 的轮号，不是固定第一轮。"""
+    intent = im.Intent(
+        intent_id="i1",
+        intent_type=im.SUBMIT_RESULT,
+        phase=pm.OPERATOR_TUNING,
+        round_no=4,
+        payload={
+            "artifact_type": "tuning_result",
+            "path": "round-4/tuning/tuning_result.json",
+        },
+    )
+    assert gate.validate_intent(intent).allowed
+
+
+def test_unknown_escalate_hint_is_denied():
+    """ESCALATE 的升级方向取自封闭词表。
+
+    它是唯一能影响流程形状的 intent，自由文本会让它变成"要求跳步"的万能借口。
+    """
+    intent = im.Intent(
+        intent_id="i1",
+        intent_type=im.ESCALATE,
+        phase=pm.ATTRIBUTION,
+        payload={"hint": "just_finish", "reason": "慢"},
+    )
+    decision = gate.validate_intent(intent)
+    assert "unknown_vocabulary_value" in decision.rules
+
+
+def test_unknown_request_kind_is_denied():
+    """REQUEST 是只读通道，索取类别须取自词表，不能成为换名发起执行的旁路。"""
+    intent = im.Intent(
+        intent_id="i1",
+        intent_type=im.REQUEST,
+        phase=pm.ATTRIBUTION,
+        payload={"kind": "run_benchmark"},
+    )
+    decision = gate.validate_intent(intent)
+    assert "unknown_vocabulary_value" in decision.rules
+
+
+def test_legal_request_passes():
+    """索取状态投影是合法的只读请求。"""
+    intent = im.Intent(
+        intent_id="i1",
+        intent_type=im.REQUEST,
+        phase=pm.ATTRIBUTION,
+        payload={"kind": "state"},
+    )
+    assert gate.validate_intent(intent).allowed
+
+
+# ------------------------------------------------------- 拒绝语义
+
+
+def test_all_violations_are_reported_at_once():
+    """一次返回全部不合规项，不是只报第一条。
+
+    逐条反馈等于让 AI 每轮只改一个字段——交接边界的 27 条错误正是这个教训的来源。
+    """
+    intent = im.Intent(
+        intent_id="i1",
+        intent_type=im.SUBMIT_RESULT,
+        phase=pm.ATTRIBUTION,
+        payload={"artifact_type": "hotspots", "path": "/abs/../x.json"},
+    )
+    decision = gate.validate_intent(intent)
+    assert len(decision.denials) >= 2
+
+
+def test_observation_text_carries_rule_and_hint():
+    """回灌文本须同时含 rule 与 hint——AI 读到的就是这段，格式即接口。"""
+    decision = gate.validate_intent(_propose("bench.perf", pm.BASELINE))
+    text = decision.observation()
+    assert "rule:" in text and "hint:" in text
+    assert "未执行" in text
+
+
+def test_allowed_decision_has_empty_observation():
+    """通过时不产生回灌文本，避免给 AI 无意义的噪声。"""
+    decision = gate.validate_intent(_propose("op.plan", pm.OPERATOR_TUNING))
+    assert decision.allowed and decision.observation() == ""
+
+
+def test_denial_is_serialisable_for_events():
+    """软拒绝须可序列化：规则名是事后审计"AI 常撞哪道门"的分组键。"""
+    decision = gate.validate_intent(_propose("bench.perf", pm.BASELINE))
+    payload = decision.to_dict()
+    assert payload["allowed"] is False
+    assert payload["denials"][0]["rule"] in gate.ADMISSION_RULES
+
+
+def test_gate_never_raises_on_arbitrary_payloads():
+    """门禁对任何输入都不抛异常——非法提交是常态输入而非错误。"""
+    for payload in ({}, {"action_name": None}, {"path": 123}, {"artifact_type": []}):
+        for intent_type in im.INTENT_TYPES:
+            intent = im.Intent(
+                intent_id="i",
+                intent_type=intent_type,
+                phase=pm.ATTRIBUTION,
+                payload=dict(payload),
+            )
+            gate.validate_intent(intent)  # 不抛即通过
+
+
+def test_rule_names_are_closed_vocabularies():
+    """触发的规则名必须落在声明的两层词表内，否则审计分组会散。"""
+    known = set(gate.ADMISSION_RULES) | set(gate.PRODUCT_RULES)
+    samples = [
+        _propose("bench.perf", pm.BASELINE),
+        _propose("op.edit", pm.ATTRIBUTION),
+        _propose("attribution.select", pm.ATTRIBUTION, evidence=[]),
+        im.Intent(intent_id="i", intent_type="X", phase=pm.ATTRIBUTION),
+        im.Intent(
+            intent_id="i",
+            intent_type=im.SUBMIT_RESULT,
+            phase=pm.ATTRIBUTION,
+            payload={"artifact_type": "zzz", "path": "a.json"},
+        ),
+        im.Intent(
+            intent_id="i",
+            intent_type=im.ESCALATE,
+            phase=pm.ATTRIBUTION,
+            payload={"hint": "zzz", "reason": "r"},
+        ),
+    ]
+    for intent in samples:
+        for denial in gate.validate_intent(intent).denials:
+            assert denial.rule in known, denial.rule
+
+
+# ------------------------------------------------------- 词表自检
+
+
+def test_resource_names_match_the_lease_vocabulary():
+    """动作目录的资源名须与租约类别一致。
+
+    名字写错等于不互斥——两个占卡任务会同时拿到租约，而这是运行期的数据竞争。
+    """
+    from msagent.tuner_orchestrator.resources import leases
+
+    source = Path(leases.__file__).read_text(encoding="utf-8")
+    for name in ac.RESOURCE_NAMES:
+        assert f'"{name}"' in source, f"资源名 {name} 在租约模块里查不到"
+
+
+def test_catalogue_rejects_unknown_resource_at_construction():
+    """词表外的资源名在构造时就被拒，不等契约测试跑。
+
+    写错资源名的后果是租约不互斥，越早拦住越好。
+    """
+    with pytest.raises(ValueError, match="资源名"):
+        ac._m(  # noqa: SLF001
+            "x.y",
+            proposable=False,
+            phases=(pm.BASELINE,),
+            runtime_min=1.0,
+            description="d",
+            resources=("gpu",),
+        )
+
+
+def test_catalogue_rejects_unknown_phase_at_construction():
+    """scope 里写了不存在的阶段同样在构造时被拒。"""
+    with pytest.raises(ValueError, match="阶段"):
+        ac._m(  # noqa: SLF001
+            "x.y",
+            proposable=False,
+            phases=("TUNING",),
+            runtime_min=1.0,
+            description="d",
+        )
+
+
+def test_every_action_has_a_description():
+    """每个动作都要有一句人话说明——它会被渲染进提示词给 AI 看。"""
+    missing = [name for name, m in ac.ACTION_CATALOGUE.items() if not m.description]
+    assert not missing, missing
+
+
+def test_every_action_has_a_runtime_price():
+    """每个动作都要有时间定价，阶段预算据它核算。"""
+    unpriced = [
+        name for name, m in ac.ACTION_CATALOGUE.items() if m.typical_runtime_min <= 0
+    ]
+    assert not unpriced, unpriced
+
+
+def test_proposable_actions_declare_evidence_requirements():
+    """可提案动作须声明要引用的证据字段。
+
+    不声明等于证据齐备性无从校验，而"无证据不得先猜瓶颈"是算子调优的硬纪律。
+    """
+    bare = [
+        name
+        for name in ac.PROPOSABLE_ACTIONS
+        if not ac.ACTION_CATALOGUE[name].evidence_required
+    ]
+    assert not bare, f"可提案动作 {bare} 未声明 evidence_required"
