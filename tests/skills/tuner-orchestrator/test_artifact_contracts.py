@@ -642,3 +642,83 @@ def test_tuning_knobs_are_still_read():
     """声明的旋钮必须真的还被读取，否则清单会变成过期名录。"""
     stale = TUNING_KNOBS - planner_param_reads()
     assert not stale, f"TUNING_KNOBS 中的 {sorted(stale)} 已不再被规划器读取"
+
+
+# ---------------------------- skill 入口的三处一致性
+
+# 必读 skill 的入口现在声明在三个地方：提示词装配（SKILL_BY_PHASE）、角色说明
+# （prompts/roles/*.md）、Tuner.md。三处是刻意的冗余——AI 从哪条路进来都能看到——
+# 但冗余不加检查就是漂移源。部署侧在验证时直接提出了这个风险：批次 5 改写
+# Tuner.md 时若那句 get_skill 挪了位，三处就对不上，而对不上没有任何人会发现。
+#
+# 这一条把"记得同步"变成"不同步就红"。
+
+
+def role_prompt_text(role: str) -> str:
+    """出：角色说明全文。"""
+    base = SRC.parents[2] / "resources" / "configs" / "default" / "prompts"
+    return (base / "roles" / f"{role}.md").read_text(encoding="utf-8")
+
+
+def tuner_prompt_text() -> str:
+    """出：``Tuner.md`` 全文。"""
+    base = SRC.parents[2] / "resources" / "configs" / "default" / "prompts"
+    return (base / "agents" / "Tuner.md").read_text(encoding="utf-8")
+
+
+def test_skill_entries_agree_across_the_three_places():
+    """提示词装配、角色说明、Tuner.md 三处声明的 skill 入口必须一致。
+
+    三处冗余是刻意的（AI 从哪条路进来都能看到），但冗余不加检查就是漂移源。
+    """
+    from msagent.tuner_orchestrator.agents.prompts import (
+        ROLE_BY_PHASE,
+        SKILL_BY_PHASE,
+    )
+
+    tuner_md = tuner_prompt_text()
+    for phase, skills in SKILL_BY_PHASE.items():
+        role = ROLE_BY_PHASE.get(phase)
+        assert role is not None, f"{phase} 声明了 skill 却没有承接角色"
+        role_md = role_prompt_text(role)
+        for name in skills:
+            assert name in role_md, (
+                f"{phase} 的 skill {name} 不在角色说明 roles/{role}.md 里——"
+                "AI 若从角色说明进来就看不到它"
+            )
+            assert f'get_skill(name="{name}")' in tuner_md, (
+                f"{phase} 的 skill {name} 在 Tuner.md 里没有 get_skill 入口——"
+                "三处声明已漂移"
+            )
+
+
+def test_attribution_dual_source_rule_is_stated_where_it_is_executed():
+    """双来源能力映射这条硬规则，在执行它的那几处都要出现。
+
+    漏了会把只有 cannbot 覆盖的候选误判成不可优化。它此前只写在 Tuner.md 与
+    hotspot-op-attribution 里，而 analyst 角色说明一个字都没提——真机验证时查出来的。
+    """
+    from msagent.tuner_orchestrator.agents.prompts import SKILL_BY_PHASE
+    from msagent.tuner_orchestrator.phases import model as pm
+
+    assert "cannbot" in role_prompt_text("analyst")
+    assert "hotspot-op-attribution" in SKILL_BY_PHASE[pm.ATTRIBUTION]
+
+
+def test_handoff_products_appear_in_the_role_prompts():
+    """每个交接阶段的回传产物名要出现在承接它的角色说明里。
+
+    角色说明讲"交什么形态的结论"，提示词讲"本轮交到哪个路径"；角色说明里没有产物名，
+    AI 读完角色说明仍不知道自己要产出什么。
+    """
+    from msagent.tuner_orchestrator.agents.prompts import ROLE_BY_PHASE
+    from msagent.tuner_orchestrator.phases import handoff
+
+    for phase, role in ROLE_BY_PHASE.items():
+        template, _ = handoff.HANDOFF_PRODUCTS.get(phase, ("", None))
+        if not template:
+            continue
+        filename = template.rsplit("/", 1)[-1]
+        assert filename in role_prompt_text(role), (
+            f"{role} 的角色说明里没提 {filename}——读完它仍不知道要产出什么"
+        )

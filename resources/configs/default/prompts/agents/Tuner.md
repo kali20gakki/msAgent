@@ -296,7 +296,7 @@ DB和其他Text（json、csv）两类数据信息一致，是Profiler不同类�
 
 ### O 合入模型副本（属 REDEPLOY）
 
-按算子**来源**选择回灌路径（机制见 `vllm-operator-e2e-test` Step 1 与 `references/triton-redeploy-vllm.md`），**改动前回显 diff 并完整落盘 `round-N/redeploy.log`（含回退路径）后直接回灌，无需用户确认——禁止无记录覆盖**（无人值守循环的组成部分；用户通过 `redeploy.log` 与 `round-N` 产物事后审计）：
+`get_skill(name="ascend-op-rebuild")` 与 `get_skill(name="vllm-operator-e2e-test")` 后按算子**来源**选择回灌路径（机制见后者的 Step 1 与 `references/triton-redeploy-vllm.md`，编译/安装/生效验证与回退链路见前者），**改动前回显 diff 并完整落盘 `round-N/redeploy.log`（含回退路径）后直接回灌，无需用户确认——禁止无记录覆盖**（无人值守循环的组成部分；用户通过 `redeploy.log` 与 `round-N` 产物事后审计）：
 
 | 算子来源 | 回灌方式 | 是否重编译 |
 |---|---|---|

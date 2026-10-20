@@ -45,7 +45,7 @@
 
 ## 交付
 
-迭代结束后用 `SUBMIT_RESULT {artifact_type: "tuning_result"}` 提交调优结论。几个字段的语义要分清：
+迭代结束后把调优结论落成 **`round-N/tuning/tuning_result.json`**（或用 `SUBMIT_RESULT {artifact_type: "tuning_result"}` 提交）。几个字段的语义要分清：
 
 - `converged`：**迭代没完就写 `false`**。控制面据此继续等你，而不是判你失败。写 `true` 表示已到停止准则。
 - `build_failed`：编译或工程正确性全集失败。为真时控制面转次候选，不追究收益字段。
@@ -54,3 +54,8 @@
 - `comparison`：`comparison.md` 相对 run 目录的路径，**文件须真实存在且非空**。
 
 提交后若有独立审查环节，审查只看证据（`comparison.md` / bound 判定 / patch diff / 精度报告），不看你的推理过程——这是独立性的要求，不是不信任。确定性规则优先：收益未过门槛或精度未通过时，任何 `approve` 都无效。
+
+回灌阶段（REDEPLOY）的结论落成 **`round-N/redeploy_result.json`**，另把 diff、编译命令与
+三层生效确认完整写进 `round-N/redeploy.log`（人读）。两份都要：前者给控制面判门禁与转录
+生效态，后者供事后审计。`verification` 三项逐项给出——三项未全真而 `effective_verified`
+为真会被校验拦住；`rollback_path` 必填，回灌前就要备好回退手段。
