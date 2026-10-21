@@ -177,34 +177,57 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """记录本轮调优的采集用例与机制选择。
 
     入：``context.task.params`` 需含 ``op``；支持 ``msopprof_args``（采集参数）、
-    ``accuracy_command``（工程自带的精度测试命令）、``mechanism``、``cases``、
-    ``round_no``。
+    ``accuracy_command``（工程自带的精度测试命令）、``accuracy_covers``（该命令
+    覆盖被改实现的依据）、``mechanism``、``cases``、``round_no``。
     出：产物为 ``round-N/tuning/<op>/plan.json``。
 
     **这份产物是确定性动作的参数来源**：``op.msopprof`` 的采集参数与 ``op.accuracy``
     的精度命令都从这里取。设计里说"采集参数可由 agent 提案，执行权在代码"——参数经
     此落盘，执行仍归协调器，两者由此分开。
+
+    **给了精度命令就必须说明它覆盖被改的那段实现。** 真机上部署侧确认候选算子有工程
+    自带的精度测试，而那个测试 import 的是 ``worker.v2.sample.penalties`` 里的符号，
+    候选的源码路径却是 ``ops/triton/bincount.py`` 的另一个符号——**两者是否同一实现
+    没人确认过**。若不是，测试照样全绿，而改动根本没被测到：这是"绿的测试什么都没
+    证明"，比没有测试更危险，因为它给出的是虚假的安全感。
     """
     params: dict[str, Any] = context.task.params
     op = str(params.get("op") or "")
     if not op:
         return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
 
+    if params.get("accuracy_command") and not params.get("accuracy_covers"):
+        return failed(
+            "给了精度命令但未说明它覆盖被改的实现（accuracy_covers）——"
+            "测试存在不等于它测到你改的那段：若测的是另一条路径上的同名实现，"
+            "它会照样全绿而改动未被覆盖。请给出从测试入口到被改符号的调用链",
+            ERROR_CONTRACT,
+        )
+
     payload = {
         "op": op,
         "msopprof_args": params.get("msopprof_args"),
         # 容差只能来自工程现有测试：此处只记命令，不替它构造
         "accuracy_command": params.get("accuracy_command"),
+        # 该命令为何能覆盖被改实现（调用链/import 链）。缺它则上面已判失败
+        "accuracy_covers": params.get("accuracy_covers"),
         "mechanism": params.get("mechanism"),
         "cases": params.get("cases"),
         "rationale": params.get("rationale"),
+        # 剩余与已证伪的机制：停止准则的"候选耗尽"规则读它们（见
+        # op_machine._iteration_state）。不给则两者为空，那条规则不触发
+        "remaining_mechanisms": params.get("remaining_mechanisms"),
+        "exhausted_mechanisms": params.get("exhausted_mechanisms"),
     }
     path = _round_dir(deps, params) / "tuning" / op / "plan.json"
     _write(path, payload)
     rel = path.relative_to(deps.run_dir).as_posix()
     return succeeded(
         artifacts=[artifact(rel, "op_plan")],
-        metrics={"has_accuracy_command": bool(payload["accuracy_command"])},
+        metrics={
+            "has_accuracy_command": bool(payload["accuracy_command"]),
+            "has_coverage_evidence": bool(payload["accuracy_covers"]),
+        },
     )
 
 

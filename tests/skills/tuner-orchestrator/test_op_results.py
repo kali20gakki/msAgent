@@ -241,3 +241,80 @@ def test_empty_mechanism_lists_do_not_trigger_exhaustion(tmp_path):
         "op_iteration_state"
     ]
     assert state["candidates"] == {"remaining": [], "exhausted": []}
+
+
+# ------------------------------------------------- 精度命令必须说明覆盖范围
+
+
+def plan_task(tmp_path: Path, **params):
+    """出：跑一次 ``op.plan`` 的结果。"""
+    from msagent.tuner_orchestrator.executors import proposal
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    task = Task(task_id="p1", kind="op.plan", params={"op": OP, **params})
+    deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
+    return proposal.plan(RunnerContext(task=task, run_dir=run_dir), deps), run_dir
+
+
+def test_accuracy_command_without_coverage_evidence_is_refused(tmp_path):
+    """给了精度命令但没说明它覆盖被改实现时拒收。
+
+    **"工程有精度测试"与"那个测试测到了你改的代码"是两件事。** 真机上就是这个形态：
+    候选的源码是 ``ops/triton/bincount.py`` 的一个符号，而工程自带的测试 import 的是
+    ``worker.v2.sample.penalties`` 里的另一个符号——两者是否同一实现没人确认过。
+    若不是，测试照样全绿而改动根本没被测到：那个 ``precision: pass`` 与本轮改动无关，
+    是虚假的安全感，比没有测试更危险。
+    """
+    result, _ = plan_task(tmp_path, accuracy_command=["pytest", "tests/test_x.py"])
+    assert result.ok is False
+    assert "覆盖" in (result.error or "")
+
+
+def test_accuracy_command_with_coverage_evidence_is_accepted(tmp_path):
+    """给了调用链依据后收下，并记进产物供审查者核。"""
+    result, run_dir = plan_task(
+        tmp_path,
+        accuracy_command=["pytest", "tests/test_bincount.py"],
+        accuracy_covers=(
+            "test_bincount.py 导入 worker.v2.sample.penalties._bincount_kernel，"
+            "后者转调 ops/triton/bincount.py::token_bin_counts_and_mask_kernel"
+        ),
+    )
+    assert result.ok and result.metrics["has_coverage_evidence"] is True
+    payload = json.loads(
+        (run_dir / "round-1" / "tuning" / OP / "plan.json").read_text(encoding="utf-8")
+    )
+    assert "token_bin_counts_and_mask_kernel" in payload["accuracy_covers"]
+
+
+def test_plan_without_accuracy_command_is_still_accepted(tmp_path):
+    """不给精度命令时照常收下——此时是 ``op.accuracy`` 那一步自己拦，不在这里重复拦。
+
+    钉住上面那条不是靠"一律要求 accuracy_covers"实现的：没有命令就没有覆盖范围可谈。
+    """
+    result, _ = plan_task(tmp_path, msopprof_args=["--kernel-name", OP])
+    assert result.ok and result.metrics["has_accuracy_command"] is False
+
+
+def test_mechanism_lists_reach_the_stop_criterion_state(tmp_path):
+    """提案声明的剩余/已证伪机制能被停止准则读到。
+
+    这两项是"候选耗尽"规则的输入；此前 ``plan.json`` 不记它们，故那条规则恒不触发。
+    """
+    _, run_dir = plan_task(
+        tmp_path,
+        remaining_mechanisms=["prelude 裁剪"],
+        exhausted_mechanisms=["扩核"],
+    )
+    base = run_dir / "round-1" / "tuning" / OP
+    (base / "baseline").mkdir(parents=True, exist_ok=True)
+    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+        "op_iteration_state"
+    ]
+    assert state["candidates"] == {
+        "remaining": ["prelude 裁剪"],
+        "exhausted": ["扩核"],
+    }
