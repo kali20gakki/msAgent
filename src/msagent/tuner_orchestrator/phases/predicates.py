@@ -922,6 +922,16 @@ def decide_next_phase(inputs: dict[str, Any]) -> Decision | None:
         if len(blocking) > len(shown):
             detail += f"（另有 {len(blocking) - len(shown)} 条）"
         return _blocked("BLOCKED_ENV", inputs, {}, detail)
+    undecidable = inputs.get("effective_undecidable")
+    if undecidable:
+        # 代码态**未知**（patch 半应用）而非错——此时任何度量都不可信，而不可信的
+        # 数字一旦进了账本就再也分不清是哪一份代码测出来的
+        return _blocked(
+            "BLOCKED_RECONCILE",
+            inputs,
+            {},
+            f"生效态无法判定，拒绝在度量前继续：{undecidable}",
+        )
     phase = inputs.get("phase")
     handler = _HANDLERS.get(str(phase))
     if handler is None:

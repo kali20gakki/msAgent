@@ -24,6 +24,7 @@ from msagent.tuner_orchestrator.executors.base import (
     failed,
     succeeded,
 )
+from msagent.tuner_orchestrator.state import observe
 from msagent.tuner_orchestrator.state.effective import EffectiveState, compare
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
@@ -81,9 +82,24 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         steps["restart_service"] = "跳过"
 
     # 第三步：校验回退确实生效
+    #
+    # **默认就去量真机，而不是"调用方没给采集函数就跳过"。** 原先 ``probe`` 是个
+    # 可选参数，而生产代码里没人传过它（只有用例传）——于是生产路径上回退完成后
+    # 不校验，还在指标里写"跳过"。那个钩子制造了"回退会自我校验"的假象，而回退
+    # 失败却表现为成功，后面每一轮都建立在错误的代码态上。
     probe = params.get("probe")
-    if callable(probe) and recorded is not None:
-        verdict = compare(recorded, probe())
+    if recorded is not None:
+        observed = (
+            probe()
+            if callable(probe)
+            else observe.observe(
+                deps.run_dir,
+                repo_dir=params.get("repo_dir") or (recorded.source or {}).get("repo"),
+                recorded=recorded,
+                bench_lock=(recorded.measurement or {}).get("bench_lock") or {},
+            )
+        )
+        verdict = compare(recorded, observed)
         steps["verify"] = verdict.status
         if not verdict.is_consistent:
             return failed(
@@ -92,9 +108,19 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 ERROR_ENVIRONMENT,
             )
     else:
-        steps["verify"] = "跳过（未提供实际状态采集）"
+        # 无账本即无回退目标，前面已拦住；走到这里只可能是显式指定了 target_commit
+        steps["verify"] = "跳过（尚无生效态记录可对账）"
 
-    return succeeded(metrics={"target_commit": target, "steps": steps})
+    return succeeded(
+        metrics={
+            "target_commit": target,
+            "steps": steps,
+            # 门禁的两个输入此前**没有任何产出方**，ROLLBACK 阶段因此走不出去。
+            # 由本执行器如实给出：执行到这里即已执行，校验一致才算复验通过。
+            "rollback_executed": True,
+            "rollback_verified": steps["verify"] == "consistent",
+        }
+    )
 
 
 def _restore_code(deps: ExecutorDeps, repo_dir: str, commit: str) -> tuple[bool, str]:

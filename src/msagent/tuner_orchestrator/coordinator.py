@@ -137,6 +137,11 @@ class Coordinator:
         self.params = params or {}
         self.store = store or StateStore(self.run_dir, run_id)
         self.deps = deps or ExecutorDeps(run_dir=self.run_dir)
+        # 独立审查者经 run 级参数注入（与 ``agent_runner`` 同一条路：它是可调用
+        # 对象，进不了控制态，只能由命令行在本进程里给）。**不覆盖已有的**：
+        # 显式传进来的 deps 优先，便于回放与合成测试各自接自己的审查者。
+        if self.deps.critic is None and callable(self.params.get("critic")):
+            self.deps.critic = self.params["critic"]
         self.resources = ResourceManager()
         self.artifacts = ArtifactStore(self.run_dir, self.store)
         self.registry = ExecutorRegistry()
@@ -745,6 +750,7 @@ class Coordinator:
             "artifact_tamper": tampered,
             "artifacts_unverified": unverified,
             "env_blocking": self._env_blocking(),
+            "effective_undecidable": self._effective_undecidable(),
         }
         if phase in handlers.MIXED_PHASES:
             # **只并入规划器要用的那几项，不并子状态机的门禁字段。**
@@ -772,6 +778,26 @@ class Coordinator:
 
         spec = reg.role_spec(role)
         return int(getattr(spec, "max_turns", 120) or 120)
+
+    def _effective_undecidable(self) -> str:
+        """出：生效态无法判定时的说明；可判定时为空串。
+
+        读校准落下的对账结论，不在此处重新对账——对账要跑 git 与算摘要，而冻结在
+        一个 tick 里会被调用若干次。与健康快照同一条分工：**采集一个 tick 一次，
+        判定按需读产物**，两者经 ``state/effective_reconcile.json`` 相接。
+
+        只取"无法判定"这一档。"可重建"（服务重启过、二进制被覆盖）是能自动恢复的
+        情形，不该阻塞整个流程；**"无法判定"才必须停**——patch 半应用时代码态是未知
+        的，此刻测出来的数字会被当成结论记进账本。
+        """
+        from msagent.tuner_orchestrator.state.reconcile import (
+            EFFECTIVE_RECONCILE_REL_PATH,
+        )
+
+        data = self._json_or_none(self.run_dir / EFFECTIVE_RECONCILE_REL_PATH)
+        if not isinstance(data, dict) or data.get("status") != "undecidable":
+            return ""
+        return str(data.get("detail") or "生效态无法判定")
 
     def _env_blocking(self) -> tuple[str, ...]:
         """出：本次采样判定为硬阻塞的环境条件（无则空元组）。

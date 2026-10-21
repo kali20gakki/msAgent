@@ -1,0 +1,243 @@
+"""算子调优的结果读取与迭代状态组装（H 阶段五处断链的修复）。
+
+开工前扫描 H 阶段时查出五处断链，形状全同——**读一个没人写的东西**：
+
+1. ``deps.critic`` 全仓无注入方 → 审查永远 reject → OT-8 永不通过
+2. ``op_baseline_result`` 无产出方 ┐ 两者一起门着 ``op.delta_report``，
+3. ``op_after_result`` 无产出方   ┘ 于是 comparison.md 永不生成 → OT-6 永不通过
+4. ``op_iteration_state`` 无产出方 → 停止准则脚本拿到空字典
+5. ``perf.json`` 不写 ``speedup_pct``，而冻结读它 → ``gain_above_threshold`` 恒假
+   → OT-7 永不通过
+
+第 2–4 项躺在两条契约测试之间的缝里（一条扫谓词的 ``inputs.get``、一条扫规划器的
+``context.params.get``，而它们是用 ``context.inputs.get`` 读的）；第 5 项是我自己
+两个模块之间的产出方/消费方错配，与"转录器读 port 而契约写 service_port"同形。
+
+本文件钉住修复后的行为，**并特别钉住符号口径**：收益的符号搞反不会报错，只会让
+"有收益"与"无收益"的判定整体颠倒。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from msagent.tuner_orchestrator.phases import op_machine as om
+
+OP = "demo_op"
+
+
+def result(path: Path, variant: str, us: float, *, precision: str = "pass") -> None:
+    """写一份 ``result_saver`` 形态的结果文件。
+
+    文件名与字段都取自那个脚本的实现（``{variant}_{mode}_{时间戳}.json``、
+    计时字段 ``kernel_avg_us``）——它是产出方，形状由它定，不照印象写。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "op": OP,
+                "variant": variant,
+                "mode": "event",
+                "status": "ok",
+                "precision": precision,
+                "kernel_avg_us": us,
+                "timing_method": "npu_event",
+                "timestamp": path.stem.split("_")[-1],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def seed(tmp_path: Path, *, baseline_us: float | None = 100.0, rounds=()) -> Path:
+    """出：本算子的产物目录。``rounds`` 为 ``(轮次, 计时, 精度)`` 列表。"""
+    base = tmp_path / "round-1" / "tuning" / OP
+    base.mkdir(parents=True)
+    if baseline_us is not None:
+        result(
+            base / "baseline" / "baseline_event_20261021T010000Z.json",
+            "baseline",
+            baseline_us,
+        )
+    for index, us, precision in rounds:
+        round_dir = base / "rounds" / str(index)
+        result(
+            round_dir / f"round{index}_event_20261021T02000{index}Z.json",
+            f"round{index}",
+            us,
+        )
+        round_dir.mkdir(parents=True, exist_ok=True)
+        (round_dir / "accuracy.json").write_text(
+            json.dumps({"pass": precision == "pass", "exit_code": 0}), encoding="utf-8"
+        )
+    return base
+
+
+# ------------------------------------------------- 结果路径
+
+
+def test_latest_result_is_found_for_baseline_and_round(tmp_path):
+    """前后两份 result 的路径都能取到——它们是对比报告的入参。"""
+    base = seed(tmp_path, rounds=[(1, 80.0, "pass")])
+    inputs = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)
+    assert inputs["op_baseline_result"].endswith("baseline_event_20261021T010000Z.json")
+    assert inputs["op_after_result"].endswith("round1_event_20261021T020001Z.json")
+
+
+def test_latest_result_picks_the_newest_by_timestamp(tmp_path):
+    """同一 variant 多次落盘时取最新一份——文件名里带 UTC 时间戳，字典序即时间序。"""
+    base = seed(tmp_path, rounds=[(1, 80.0, "pass")])
+    result(base / "baseline" / "baseline_event_20261021T030000Z.json", "baseline", 95.0)
+    inputs = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)
+    assert inputs["op_baseline_result"].endswith("20261021T030000Z.json")
+
+
+def test_perf_marker_is_not_mistaken_for_a_result(tmp_path):
+    """``perf.json`` 这个轻量标记不算 result——它没有计时字段。"""
+    base = seed(tmp_path, rounds=[(1, 80.0, "pass")])
+    (base / "rounds" / "1" / "perf.json").write_text(
+        json.dumps({"measured": True}), encoding="utf-8"
+    )
+    inputs = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)
+    assert "perf.json" not in inputs["op_after_result"]
+
+
+def test_missing_results_leave_the_keys_absent(tmp_path):
+    """结果缺失时不给键，而不是给空串。
+
+    规划器的判据是 ``if baseline and after``，给空串与不给键在那里等效；但给一个
+    空串会让"没测到"在日志与事件里看起来像"测到了一个空路径"。
+    """
+    base = seed(tmp_path, baseline_us=None)
+    inputs = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)
+    assert "op_baseline_result" not in inputs
+    assert "op_after_result" not in inputs
+
+
+# ------------------------------------------------- 符号口径（最容易错且不报错）
+
+
+def test_speedup_is_positive_when_faster():
+    """变快时 ``speedup_pct`` 为正——回灌门槛判的是这个。"""
+    delta = om.timing_delta(100.0, 80.0)
+    assert delta["speedup_pct"] == 20.0
+
+
+def test_delta_is_negative_when_faster():
+    """变快时 ``delta_pct`` 为负——停止准则脚本判的是这个。
+
+    **这两个符号相反，而且脚本的文档示例与它自己的代码也相反**（示例写
+    ``delta_pct: 32.6`` 表示收益，而代码里 ``direction=lower`` 的达标判据是
+    ``d <= -threshold``）。以代码为准，因为代码才是会跑的那个。
+
+    搞反的后果：真实收益被判成无收益并据此收手，而全程不报任何错。
+    """
+    delta = om.timing_delta(100.0, 80.0)
+    assert delta["delta_pct"] == -20.0
+    # 停止准则脚本的达标判据（direction=lower）：以 10% 为阈值时应判达标
+    assert delta["delta_pct"] <= -10.0
+
+
+def test_slower_flips_both_signs():
+    """变慢时两者各自反号。"""
+    delta = om.timing_delta(100.0, 130.0)
+    assert delta["speedup_pct"] == -30.0 and delta["delta_pct"] == 30.0
+
+
+def test_small_change_is_in_noise():
+    """噪声带内的变化标记为 in_noise——带内既不算收益也不算劣化。"""
+    assert om.timing_delta(100.0, 98.0)["in_noise"] is True
+    assert om.timing_delta(100.0, 80.0)["in_noise"] is False
+
+
+def test_missing_timing_yields_none_not_zero():
+    """任一侧缺读数时三项皆为 None。
+
+    给 0 会让"没测到"变成"零收益"，而后者是一个会被门禁当真的结论。
+    """
+    delta = om.timing_delta(100.0, None)
+    assert delta == {"speedup_pct": None, "delta_pct": None, "in_noise": None}
+
+
+def test_nonpositive_timing_is_treated_as_unmeasured(tmp_path):
+    """计时读数为 0 或负数视为未测到——它不是一个有效的耗时。"""
+    path = tmp_path / "baseline_event_20261021T010000Z.json"
+    result(path, "baseline", 0.0)
+    assert om.read_timing(path) is None
+
+
+# ------------------------------------------------- 迭代状态
+
+
+def test_iteration_state_matches_the_script_schema(tmp_path):
+    """组装出的状态含停止准则脚本要的全部顶层键。
+
+    形状取自那个脚本的实现而非文档 —— 文档示例在符号上已经和代码不一致了，说明
+    它不是可信的契约来源。
+    """
+    base = seed(tmp_path, rounds=[(1, 80.0, "pass")])
+    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+        "op_iteration_state"
+    ]
+    assert set(state) >= {
+        "operator",
+        "goal",
+        "rounds",
+        "candidates",
+        "budget",
+    }
+    assert state["operator"] == OP
+    assert state["goal"]["direction"] == "lower"
+    assert state["budget"]["max_rounds"] == om.MAX_EDIT_ROUNDS
+
+
+def test_iteration_state_lists_every_round_so_far(tmp_path):
+    """每一轮迭代各占一项，且带符号正确的 delta。
+
+    脚本的"连续 N 轮无收益"规则要按轮次连续性判，只给最后一轮它永远不触发。
+    """
+    base = seed(tmp_path, rounds=[(1, 98.0, "pass"), (2, 70.0, "pass")])
+    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=2)[
+        "op_iteration_state"
+    ]
+    assert [r["round"] for r in state["rounds"]] == [1, 2]
+    assert state["rounds"][0]["in_noise"] is True  # 2% 变化在噪声带内
+    assert state["rounds"][1]["delta_pct"] == -30.0
+
+
+def test_unmeasured_precision_is_none_not_pass(tmp_path):
+    """精度没测到时写 None，不写 pass。
+
+    写 pass 等于替一个没跑过的测试宣布通过，而脚本对 None 的处置是"不计入硬门禁"
+    ——两者的差别正是"没测"与"测过了"。
+    """
+    base = seed(tmp_path, rounds=[])
+    (base / "rounds" / "1").mkdir(parents=True)
+    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+        "op_iteration_state"
+    ]
+    assert state["rounds"][0]["precision"] is None
+
+
+def test_failed_precision_is_reported_as_fail(tmp_path):
+    """精度未通过时写 fail——脚本据它走硬门禁。"""
+    base = seed(tmp_path, rounds=[(1, 80.0, "fail")])
+    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+        "op_iteration_state"
+    ]
+    assert state["rounds"][0]["precision"] == "fail"
+
+
+def test_empty_mechanism_lists_do_not_trigger_exhaustion(tmp_path):
+    """提案没声明剩余机制时，"候选耗尽"那条规则不该触发。
+
+    脚本的判据是"剩余为空**且**已证伪非空"，故两者皆空时不触发——迭代上限由
+    ``MAX_EDIT_ROUNDS`` 兜住，不靠这条规则。
+    """
+    base = seed(tmp_path, rounds=[(1, 80.0, "pass")])
+    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+        "op_iteration_state"
+    ]
+    assert state["candidates"] == {"remaining": [], "exhausted": []}

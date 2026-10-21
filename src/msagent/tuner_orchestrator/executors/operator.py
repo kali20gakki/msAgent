@@ -36,6 +36,7 @@ from msagent.tuner_orchestrator.executors.base import (
     failed,
     succeeded,
 )
+from msagent.tuner_orchestrator.phases import op_machine as om
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
 __all__ = [
@@ -359,15 +360,34 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
 
     # 子状态机以 perf.json 存在为"已测量"的判据，故另落一份轻量标记：
-    # result_saver 的文件名带时间戳，拿它做判据要靠 glob，而判据越直接越好
-    marker = {"measured": True, "variant": f"round{edit_round}", "timing": timing}
+    # result_saver 的文件名带时间戳，拿它做判据要靠 glob，而判据越直接越好。
+    #
+    # **收益也在这里算进去。** 此前这份标记只有 measured/variant/timing，而
+    # ``freeze_op_inputs`` 读的是 ``speedup_pct``——读一个没人写的字段，于是
+    # ``round_speedup_pct`` 恒为 None、``gain_above_threshold`` 恒为假，OT-7 永不
+    # 通过。与"转录器读 port 而契约写 service_port"同一形状：产出方与消费方各写了
+    # 一个名字，而缺的那一格不报错。符号口径由 ``op_machine.timing_delta`` 统一给，
+    # 不在此处另算一遍。
+    timings = om.round_timings(base, int(edit_round))
+    marker = {
+        "measured": True,
+        "variant": f"round{edit_round}",
+        "timing": timing,
+        **timings,
+    }
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "perf.json").write_text(
         json.dumps(marker, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     rel = (output_dir / "perf.json").relative_to(deps.run_dir).as_posix()
     return succeeded(
-        artifacts=[artifact(rel, "op_perf")], metrics={"edit_round": edit_round}
+        artifacts=[artifact(rel, "op_perf")],
+        metrics={
+            "edit_round": edit_round,
+            "speedup_pct": timings["speedup_pct"],
+            "baseline_us": timings["baseline_us"],
+            "after_us": timings["after_us"],
+        },
     )
 
 

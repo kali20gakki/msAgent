@@ -66,6 +66,10 @@ COORDINATOR_INJECTED = {
     # 本轮登记产物里内容与登记摘要不符的那些，由 Coordinator._verify_round_artifacts
     # 注入（PolicyGate 第三层）。它只能在协调器算：谓词是纯函数，而比对要读磁盘。
     "artifact_tamper",
+    # 生效态无法判定（patch 半应用）的说明，由 Coordinator._effective_undecidable
+    # 从 state/effective_reconcile.json 读出注入。对账在校准里一个 tick 做一次
+    # （要跑 git 与算摘要），判定只读结论。
+    "effective_undecidable",
     # 环境硬阻塞条件，由 Coordinator._env_blocking 从 state/health.json 读出注入。
     # 采样本身在 Reconciler 里一个 tick 一次（要起 npu-smi 子进程），冻结只读快照。
     "env_blocking",
@@ -586,7 +590,6 @@ TUNING_KNOBS = {
     "torch_npu_python",  # 解释器显式指定；缺省时由候选探测得出
     "projection",  # 折算报告的算子级输入，来自调优阶段交接产物
     "repo_dir",  # 回退用代码仓路径
-    "effective_probe",  # 生效态观测注入点（测试用）
     "baseline_throughput",  # 基线吞吐显式覆盖；缺省时从基线汇总读
     "golden_consistency",  # 底座一致率显式覆盖
     "candidates_remaining",  # 剩余候选数显式覆盖；缺省时取自候选池
@@ -832,4 +835,133 @@ def test_transcriber_only_reads_fields_the_contract_declares():
     assert not unknown, (
         f"转录器读了契约未声明的字段：{sorted(unknown)}。"
         "AI 不会写它没被要求写的字段，故这些格子在真实使用中恒为空"
+    )
+
+
+# ------------------------------------------------- 注入点的"未注入时行为"
+#
+# 这一层来自一个提问：为什么测试要植入正式代码，而不是单独以用例形式存在。查下来
+# 注入点有三种，正当性完全不同：
+#
+#   真实可用  未注入时真的去做那件事（``http_post`` 默认即真实现、``service_probe``
+#             未注入时直接查健康端点）——假如用例全删掉它也该存在，故正当。
+#   明确拦住  未注入时拒绝放行（``critic`` 未注入时落 reject）——注入点本身正当，
+#             但"生产里谁来注入"是另一个必须有答案的问题。
+#   静默降级  未注入时跳过一步、还报成功——**不正当**。它制造"这步做过了"的假象，
+#             而用例里注入之后看到的是另一条生产永不经过的分支。
+#
+# 机制上这件事是这样发生的：注入点能让用例变绿，而用例一绿，"去把真实产出方建起来"
+# 的压力就消失了。所以判据不能是"有没有被赋值"，而要是"未注入时它干什么"。
+
+# 每个注入点的未注入时行为。放在用例里而非源码注释里，是因为它要能被机械核对：
+# 新增一个注入点而不在此声明，下面那条用例会红。
+# 三个合法取值；``silent_skip``（未注入就跳过一步还报成功）**不在其中**，这正是
+# 这张表要拦的东西。
+ABSENT_BEHAVIOUR: dict[str, str] = {
+    # __post_init__ 里就把真实现装上
+    "http_post": "real_default",
+    # 未注入时在调用点直接查健康端点（base.py::service_ok 的 else 分支）
+    "service_probe": "real_fallback",
+    # 未注入时审查执行器落 reject，由 OT-8 拦住——降级拦截而非降级放行
+    "critic": "blocks",
+    # 回退的真机观测：未给时用 state/observe.py 真的去量。**此前它是 silent_skip**
+    # （不给就跳过校验还在指标里写"跳过"），批次 3 把真实观测器建起来后才成为回落。
+    "probe": "real_fallback",
+}
+ALLOWED_ABSENT_BEHAVIOURS = frozenset({"real_default", "real_fallback", "blocks"})
+
+
+def callable_task_params() -> set[str]:
+    """出：执行器里以 ``callable()`` 消费的任务参数名。
+
+    这类参数与 ``ExecutorDeps`` 的字段是同一类东西（可注入依赖），只是经任务参数
+    传递，故两者共用一张"未注入时行为"声明表。
+    """
+    found: set[str] = set()
+    for path in (SRC / "executors").rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        for variable, key in re.findall(r'(\w+)\s*=\s*params\.get\(\s*"(\w+)"', text):
+            if re.search(rf"callable\(\s*{variable}\s*\)", text):
+                found.add(key)
+    return found
+
+
+def test_injection_points_declare_their_absent_behaviour():
+    """每个可注入依赖都要声明"没人注入时它干什么"。
+
+    漏声明即红。这条拦的是"加个口子让用例绿掉，而生产路径上那件事没人做"——
+    真机查出的审查门禁（``critic`` 全仓无产出方，故算子调优阶段永远走不完）正是
+    这么来的，而它当时在用例里是绿的。
+    """
+    import dataclasses
+    import typing
+
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+
+    hints = typing.get_type_hints(ExecutorDeps)
+    injectable = {
+        f.name
+        for f in dataclasses.fields(ExecutorDeps)
+        if "Callable" in str(hints.get(f.name, ""))
+    }
+    undeclared = injectable - set(ABSENT_BEHAVIOUR)
+    assert not undeclared, (
+        f"注入点未声明未注入时的行为：{sorted(undeclared)}。"
+        "三种取值：real_default（构造时装真实现）/ real_fallback（调用点有真回落）/ "
+        "blocks（拒绝放行）。**不接受静默降级。**"
+    )
+    stale = set(ABSENT_BEHAVIOUR) - injectable - callable_task_params()
+    assert not stale, f"声明了已不存在的注入点：{sorted(stale)}"
+
+
+def test_blocking_injection_points_have_a_production_producer():
+    """声明为「未注入时拦住」的注入点，必须有生产代码去注入它。
+
+    「拦住」是正确的安全默认，但它同时让一个**未完成的功能看起来像完成了**：用例里
+    注入一个假件就全绿，而生产路径上那道门禁永远不通过。故两件事要一起成立。
+
+    只认**关键字传参或属性赋值**两种注入形态。第一版写成"全仓有没有 ``critic =``"，
+    结果被一个同名局部变量（``critic = _json(base / "critic.json")``）骗过去了——
+    判据必须对应"注入"这个动作，不能只对应名字出现过。
+    """
+    blocking = [k for k, v in ABSENT_BEHAVIOUR.items() if v == "blocks"]
+    assert blocking, "没有 blocks 类注入点时本用例无意义，应连同声明一起删"
+    for name in blocking:
+        pattern = rf"(?:[(,]\s*{name}\s*=(?!=)|\.{name}\s*=(?!=))"
+        injected = [
+            path.name
+            for path in SRC.rglob("*.py")
+            if path.name != "base.py"
+            and re.search(pattern, path.read_text(encoding="utf-8"))
+        ]
+        assert injected, (
+            f"注入点 {name} 声明为「未注入时拦住」，但生产代码里没有任何地方注入它"
+            "——于是它依赖的那道门禁永远不通过，而用例因为自己注入了假件而全绿"
+        )
+
+
+def test_callable_params_declare_their_absent_behaviour():
+    """以 ``callable()`` 消费的任务参数也要声明"没人给时它干什么"。
+
+    **可调用对象无法经命令行或控制态传递**（前者是字符串、后者是 JSON），所以这类
+    参数只有同进程的调用方能给。于是很容易出现"只有用例会给"的局面，而那条生产
+    路径走的是另一个分支。
+
+    实例：``rollback.execute`` 的 ``probe``（采集真机实际状态）原先不给就跳过校验，
+    还在指标里写"跳过"——**制造了"回退会自我校验"的假象**，而用例里给了 probe 之后
+    看到校验正常工作。批次 3 建起真实观测器之后它才成为合法的覆盖口。
+
+    这条拦的是取值 ``silent_skip``：它不在允许集合里，故新加一个"不给就跳过"的钩子
+    必须在这张表里写下来，而写下来就会被这条断言拒绝。
+    """
+    undeclared = callable_task_params() - set(ABSENT_BEHAVIOUR)
+    assert not undeclared, f"可调用任务参数未声明未注入时的行为：{sorted(undeclared)}"
+    bad = {
+        name: value
+        for name, value in ABSENT_BEHAVIOUR.items()
+        if value not in ALLOWED_ABSENT_BEHAVIOURS
+    }
+    assert not bad, (
+        f"不接受的未注入时行为：{bad}。"
+        "静默跳过一步还报成功，会让一个未完成的功能看起来像完成了"
     )

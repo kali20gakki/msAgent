@@ -269,11 +269,15 @@ def _agent_params(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
     """
     if not getattr(args, "auto_agent", False):
         return {}
-    from msagent.tuner_orchestrator.agents.runner import build_runner
+    from msagent.tuner_orchestrator.agents.runner import build_critic, build_runner
 
     params: dict[str, Any] = {
         "auto_agent": True,
         "agent_runner": build_runner(working_dir=run_dir.parent),
+        # 独立审查者。**与自动调起同一个开关**：两者都要起会话、都要花预算，而
+        # 没有审查者时审查门禁按 reject 拦住（无人审查时默认不合入），故不开自动
+        # 调起时算子调优阶段本来就停在人工接管，不会凭空少一道门禁。
+        "critic": build_critic(working_dir=run_dir.parent),
     }
     # 步数上限：缺省按角色取（见 RoleSpec.max_turns），此处只提供一次性覆盖。
     # 与 --auto-agent 同样不进 intent：它是本次调用的选择，不是 run 的属性。

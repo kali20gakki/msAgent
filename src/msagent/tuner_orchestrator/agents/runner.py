@@ -20,6 +20,8 @@ context 里放一份——若将来核心把注入修好，两条路同值，不
 from __future__ import annotations
 
 import asyncio
+import re
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,7 +30,7 @@ from typing import Any
 from msagent.tuner_orchestrator.agents import registry as reg
 from msagent.tuner_orchestrator.agents.tools import build_tool_catalog
 
-__all__ = ["ROLE_AGENT_NAMES", "build_runner", "run_agent"]
+__all__ = ["ROLE_AGENT_NAMES", "build_critic", "build_runner", "run_agent"]
 
 # 角色 → agent 配置名。配置文件在 resources/configs/default/agents/ 下，决定该角色
 # 挂哪些 skill、用哪个模型、prompt 从哪来。
@@ -225,4 +227,151 @@ def _delta(before: tuple[int, int, int], after: tuple[int, int, int]) -> dict[st
         "intents": max(after[0] - before[0], 0),
         "accepted": max(after[1] - before[1], 0),
         "denied": max(after[2] - before[2], 0),
+    }
+
+
+# ---------------------------------------------------------------- 独立审查
+
+# 审查结论的封闭词表，与 schema 及 executors/operator.py 同源。
+CRITIC_VERDICTS: tuple[str, ...] = ("approve", "advise", "reject")
+
+# 单份证据读入提示词的上限。证据是给审查者看的，太大的交付件（采集 CSV）不该整份
+# 塞进去——截断并说明比塞爆上下文强，而**说明被截断**比静默截断强：它据此知道
+# 自己看到的不是全部。
+MAX_EVIDENCE_BYTES = 32 * 1024
+
+# 解析结论用的锚。取最后一次出现，故正文里讨论"为什么不是 reject"不受影响。
+_VERDICT_PATTERN = re.compile(r"VERDICT:\s*(approve|advise|reject)", re.IGNORECASE)
+_REASON_PATTERN = re.compile(r"REASON:\s*(.+)")
+
+
+def build_critic(*, working_dir: Path) -> Any:
+    """出：一个可注入 ``ExecutorDeps.critic`` 的审查者。
+
+    入：``working_dir`` 配置与 skill 的解析根目录。
+
+    签名为 ``(证据路径列表, 超时秒) -> {verdict, rationale, timed_out}``，与
+    ``executors/operator.py::critic`` 期望的一致。
+
+    **此前这个注入点全仓没有产出方**：审查执行器拿不到审查者时落 ``reject``
+    （无人审查时默认不合入，这条是对的），于是 OT-8 永远不通过，**算子调优阶段
+    永远走不完**。而用例里注入假审查者之后全绿——一个未完成的功能看起来像完成了。
+
+    **证据写进提示词，不给工具。** critic 的角色描述里工具面为空：它看不到调优者的
+    推理，也不能去翻别的材料为某个结论找支持。独立性由构造保证，不靠提示词请它自觉。
+    """
+
+    def _review(evidence: list[str], timeout_sec: float) -> dict[str, Any]:
+        try:
+            return asyncio.run(
+                _run_critic(evidence, timeout_sec, working_dir=working_dir)
+            )
+        except Exception as exc:  # 审查失败不得抛：拿不到结论按 reject 处置
+            return {
+                "verdict": "reject",
+                "rationale": f"审查调起失败（{type(exc).__name__}: {exc}），按 reject 处理",
+                "timed_out": False,
+            }
+
+    return _review
+
+
+async def _run_critic(
+    evidence: list[str], timeout_sec: float, *, working_dir: Path
+) -> dict[str, Any]:
+    """跑一次审查并解析结论。
+
+    入：``evidence`` 证据文件路径、``timeout_sec`` 超时、``working_dir`` 解析根。
+    出：``{verdict, rationale, timed_out}``。
+    """
+    graph, cleanup = await _create_graph("TunerCritic", working_dir)
+    try:
+        payload = {"messages": [{"role": "user", "content": _critic_prompt(evidence)}]}
+        config = {"configurable": {"thread_id": f"critic-{int(time.time())}"}}
+        try:
+            result = await asyncio.wait_for(
+                graph.ainvoke(payload, config), timeout=timeout_sec
+            )
+        except asyncio.TimeoutError:
+            return {
+                "verdict": "reject",
+                "rationale": f"审查超时（{timeout_sec:.0f}s），按 reject 处理",
+                "timed_out": True,
+            }
+    finally:
+        try:
+            await cleanup()
+        except Exception:
+            pass
+    return _parse_verdict(_last_text(result))
+
+
+def _critic_prompt(evidence: list[str]) -> str:
+    """入：``evidence`` 证据文件路径。出：提示词正文（证据就地展开）。
+
+    读不到的证据**如实写"读不到"**，而不是省略：审查者的纪律是"证据缺失就是 reject
+    的理由"，而省略会让它以为那份证据不存在于本次审查的范围内。
+    """
+    blocks = ["以下是本轮改动的全部证据。请只依据它们给结论。\n"]
+    for item in evidence:
+        path = Path(str(item))
+        blocks.append(f"\n===== {path.name}（{item}）=====")
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            blocks.append(f"[读不到：{type(exc).__name__}]")
+            continue
+        text = raw[:MAX_EVIDENCE_BYTES].decode("utf-8", errors="replace")
+        blocks.append(text)
+        if len(raw) > MAX_EVIDENCE_BYTES:
+            blocks.append(
+                f"\n[已截断：原文 {len(raw)} 字节，此处只给前 {MAX_EVIDENCE_BYTES} 字节。"
+                "若判断依赖被截断的部分，请据此判 reject 并说明缺什么]"
+            )
+    if len(blocks) == 1:
+        blocks.append("\n[本次没有任何证据可读]")
+    return "\n".join(blocks)
+
+
+def _last_text(result: Any) -> str:
+    """入：``ainvoke`` 的返回。出：最后一条消息的文本；取不到为空串。"""
+    messages = result.get("messages") if isinstance(result, dict) else None
+    for message in reversed(list(messages or [])):
+        content = getattr(message, "content", None)
+        if content is None and isinstance(message, dict):
+            content = message.get("content")
+        if isinstance(content, str) and content.strip():
+            return content
+        if isinstance(content, list):  # 分块内容：拼接其中的文本块
+            parts = [
+                str(block.get("text", ""))
+                for block in content
+                if isinstance(block, dict)
+            ]
+            if any(parts):
+                return "\n".join(parts)
+    return ""
+
+
+def _parse_verdict(text: str) -> dict[str, Any]:
+    """入：``text`` 审查者的回答。出：``{verdict, rationale, timed_out}``。
+
+    **格式不对即 reject**，并把原文尾部带回去供排查。控制面无法从一段散文里可靠地
+    读出一个裁决，而读错的方向可能是放行一个不该合入的改动。
+    """
+    matches = _VERDICT_PATTERN.findall(text or "")
+    if not matches:
+        return {
+            "verdict": "reject",
+            "rationale": (
+                "结论未按约定格式给出（缺 VERDICT: 行），按 reject 处理。"
+                f"回答尾部：{(text or '')[-300:]}"
+            ),
+            "timed_out": False,
+        }
+    reason = _REASON_PATTERN.search(text or "")
+    return {
+        "verdict": matches[-1].lower(),
+        "rationale": (reason.group(1).strip() if reason else "").strip(),
+        "timed_out": False,
     }

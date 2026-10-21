@@ -27,8 +27,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from msagent.tuner_orchestrator.state import health
+from msagent.tuner_orchestrator.state import effective, health, observe
 from msagent.tuner_orchestrator.state.artifacts import atomic_write_json
+from msagent.tuner_orchestrator.state.effective import EffectiveState
 
 if TYPE_CHECKING:
     from msagent.tuner_orchestrator.state.store import StateStore
@@ -37,6 +38,9 @@ __all__ = ["ReconcileReport", "Reconciler"]
 
 # 审批与 review 的超时（秒）——超时按否决处理，避免无限等待
 APPROVAL_TTL_SEC = 1800.0
+
+# 生效态对账结论的落点。阶段判定读它（判定是纯函数不做 IO，而对账要跑 git 与算摘要）
+EFFECTIVE_RECONCILE_REL_PATH = "state/effective_reconcile.json"
 
 # Linux 的 /proc 可用性（主路径判据）——容器与常规发行版均有，
 # Windows / macOS 则没有，退回各自的探测方式
@@ -145,6 +149,10 @@ class ReconcileReport:
     # （环境异常常伴随工具异常）恰好什么都不说。它不是告警，故不计入 ``acted``——
     # 只要环境没变，每个 tick 都会有同样的"未采到"，计入会让事件流全是噪声。
     health_unknown: list[str] = field(default_factory=list)
+    # 生效态与账本不符的项（可重建），以及无法判定的情形（patch 半应用）。
+    # 两者分开：前者知道怎么恢复，后者必须停——"不符"与"不知道"的处置相反。
+    effective_mismatches: list[str] = field(default_factory=list)
+    effective_undecidable: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
 
     @property
@@ -156,6 +164,8 @@ class ReconcileReport:
             or self.reaped_servers
             or self.reaped_leases
             or self.health_warnings
+            or self.effective_mismatches
+            or self.effective_undecidable
         )
 
     def as_payload(self) -> dict[str, Any]:
@@ -167,6 +177,8 @@ class ReconcileReport:
             "reaped_leases": self.reaped_leases,
             "health_warnings": self.health_warnings,
             "health_unknown": self.health_unknown,
+            "effective_mismatches": self.effective_mismatches,
+            "effective_undecidable": self.effective_undecidable,
             "failures": self.failures,
         }
 
@@ -187,6 +199,10 @@ class ReconcileReport:
             # 如实报"没采到"：它不是告警，但读的人需要知道这次的结论建立在多少项
             # 实际读数之上
             parts.append(f"{len(self.health_unknown)} 项环境读数未采到")
+        if self.effective_mismatches:
+            parts.append(f"{len(self.effective_mismatches)} 项生效态不符")
+        if self.effective_undecidable:
+            parts.append("生效态无法判定（patch 半应用）")
         if self.failures:
             parts.append(f"{len(self.failures)} 条规则自身失败")
         return "、".join(parts)
@@ -234,6 +250,7 @@ class Reconciler:
             self._reap_orphan_servers,
             self._reap_expired_leases,
             self._sample_health,
+            self._reconcile_effective,
         ):
             try:
                 rule(report)
@@ -343,6 +360,77 @@ class Reconciler:
         report.health_warnings.extend(result.warnings)
         report.health_unknown.extend(result.unknown)
         self._write_health(result, history, report)
+
+    def _reconcile_effective(self, report: ReconcileReport) -> None:
+        """生效态对账（只读）：账本记的那一份，是不是现在真的在跑的那一份。
+
+        入：``report`` 本次校准报告。出：无（就地累积，并落
+        ``state/effective_reconcile.json``）。
+
+        **补的是"比较函数早就写好、却没人采集它的输入"那个缺口。** 三值各自的含义：
+
+        * 一致 —— 继续
+        * 可重建 —— 现场与账本不符但知道怎么恢复（重启服务、重新部署）
+        * 无法判定 —— patch 半应用，**此时代码态是未知的而不是错的**；拒绝在度量
+          前继续，因为此刻测出来的数字会被当成结论记进账本
+
+        尚无账本（首轮还没 keep 过）时判一致：基线态本身就是起点。
+        """
+        recorded = EffectiveState.read(self.run_dir)
+        if recorded is None and not observe.patch_half_applied(self.run_dir):
+            return  # 无账本且无在途 patch：没什么可对的，不写噪声
+        baseline = self._read_baseline()
+        actual = observe.observe(
+            self.run_dir,
+            repo_dir=(recorded.source or {}).get("repo") if recorded else None,
+            recorded=recorded,
+            bench_lock=baseline.get("bench_lock") or {},
+        )
+        verdict = effective.compare(recorded, actual)
+        self._write_effective_reconcile(verdict, actual, report)
+        if verdict.needs_block:
+            report.effective_undecidable.append(verdict.detail)
+        elif not verdict.is_consistent:
+            report.effective_mismatches.extend(verdict.mismatches)
+
+    def _read_baseline(self) -> dict[str, Any]:
+        """出：基线产物内容；不可读时为空字典。"""
+        path = self.run_dir / "baseline" / "baseline.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _write_effective_reconcile(
+        self,
+        verdict: Any,
+        actual: dict[str, Any],
+        report: ReconcileReport,
+    ) -> None:
+        """落盘对账结论与观测值。
+
+        入：``verdict`` 对账结论、``actual`` 本次观测值、``report`` 校准报告。出：无。
+
+        **必须落盘**：阶段出口判定是纯函数不做 IO，而对账要跑 git 与算摘要；两者
+        经产物相接。观测值一并留下，因为"它当时量到了什么"是事后唯一能复查的依据。
+        """
+        payload = {
+            "status": verdict.status,
+            "mismatches": list(verdict.mismatches or []),
+            "detail": verdict.detail,
+            "observed": actual,
+            "checked_at": _now().isoformat(),
+        }
+        path = self.run_dir / EFFECTIVE_RECONCILE_REL_PATH
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(path, payload)
+        except OSError as exc:
+            report.failures.append(
+                f"生效态对账结论落盘失败（{type(exc).__name__}: {exc}）——"
+                "阶段判定将读不到本次对账"
+            )
 
     def _service_pid(self) -> int | None:
         """出：本 run 服务的进程号；无 PID 文件或进程已退出时为 None。

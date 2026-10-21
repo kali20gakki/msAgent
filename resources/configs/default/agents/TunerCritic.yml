@@ -1,0 +1,31 @@
+version: __APP_VERSION__
+name: TunerCritic
+# 循环内角色，由控制面在 OPERATOR_TUNING 的审查门禁处同步调起，不作为用户可选的顶层 agent
+description: Tuner in-loop role - independent merge gate for operator changes (CRITIC_GATE)
+prompt:
+  - prompts/roles/critic.md
+llm: default
+# 不接 checkpointer：审查是一次性判断，没有"接着上次谈"这回事；而留会话历史会让
+# 它看到上一轮的推理，那恰好破坏独立性
+checkpointer: none
+default: false
+subagents: []
+# 一次判断，不需要多轮：它没有工具，拿到证据就该给结论
+recursion_limit: 12
+tools:
+  # **刻意为空**。证据作为输入直接写进提示词，它不检索、不读文件、不跑命令。
+  # 独立性由构造保证：看不到调优者的推理，也无法去翻别的材料为某个结论找支持。
+  patterns: []
+  use_catalog: false
+  output_max_tokens: 4000
+skills:
+  # 不挂 skill：挂了它就能去读调优方法论，而那会把"这份证据支不支撑结论"的判断
+  # 变成"这个做法是否符合方法论"——后者不是审查者的职责
+  patterns: []
+  use_catalog: false
+retry:
+  enabled: true
+  model:
+    enabled: true
+    max_retries: 3
+    timeout: 180.0

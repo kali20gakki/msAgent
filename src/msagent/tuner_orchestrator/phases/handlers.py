@@ -719,7 +719,6 @@ def _rollback(context: PlanContext) -> list[Task]:
                     "serve_command": context.resolved.get("serve_command"),
                     "port": context.resolved.get("port"),
                     "env": context.resolved.get("env"),
-                    "probe": context.params.get("effective_probe"),
                 },
                 resources=["service", "worktree"],
                 side_effects=["service_lifecycle", "workspace_write"],

@@ -25,12 +25,17 @@ agent 用本脚本评估是否继续，输入是结构化的轮次状态 JSON，
             "noise_band_pct": 5},
   "rounds": [
     {"round": 1, "mechanism": "v-split 扩核", "precision": "pass",
-     "delta_pct": 32.6, "in_noise": false, "note": "..."}
+     "delta_pct": -32.6, "in_noise": false, "note": "..."}
   ],
   "candidates": {"remaining": ["prelude 裁剪", "barrier 链缩短"], "exhausted": ["扩核"]},
   "hardware_limit_evidence": null,
   "budget": {"max_rounds": 3, "deadline": null}
 }
+
+**delta_pct 的符号是度量本身的变化，不是改善幅度。** direction=lower（如耗时）时
+收益为负数：-32.6 表示耗时降了 32.6%，达标判据是 d <= -阈值。此前本示例写的是
++32.6 并被当作收益，与下面 goal_reached 的实现相反——符号写反不会报错，只会让真实
+收益被判成无收益并据此收手。
 
 ## verdict JSON（输出）
 

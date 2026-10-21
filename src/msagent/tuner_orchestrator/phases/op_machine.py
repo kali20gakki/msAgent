@@ -211,8 +211,167 @@ def freeze_op_inputs(
         inputs["perf_measured"] = True
         inputs["round_speedup_pct"] = perf.get("speedup_pct")
 
+    # 前后两份 result JSON 的路径。``op.delta_report`` 要它们做对比，而此前这两个键
+    # **没有任何产出方**：规划器读 ``op_baseline_result`` / ``op_after_result``，
+    # 两者都在协调器的白名单里（看着像有意为之），而没人写过它们。后果是那个
+    # ``if baseline and after`` 恒假 → 对比报告永不被规划 → comparison.md 永不生成
+    # → OT-6 永不通过，**算子调优阶段走不完**。
+    baseline_result = _latest_result(base / "baseline", "baseline")
+    if baseline_result is not None:
+        inputs["op_baseline_result"] = str(baseline_result)
+    after_result = _latest_result(round_dir, f"round{edit_round}")
+    if after_result is not None:
+        inputs["op_after_result"] = str(after_result)
+
+    inputs["op_iteration_state"] = _iteration_state(
+        base, edit_round=edit_round, goal_pct=(extra or {}).get("op_gain_threshold_pct")
+    )
+
     inputs.update(extra or {})
     return inputs
+
+
+# ---------------------------------------------------------------- 结果读取
+#
+# **口径与符号只在这里定义一次。** ``speedup_pct`` 与 ``delta_pct`` 互为相反数，
+# 而两个消费方要的恰好是不同的那一个：回灌门槛判 ``speedup_pct > 阈值``（正数为快），
+# 停止准则脚本判 ``delta_pct <= -阈值``（符号即度量变化，变小为好）。搞反了不会报错，
+# 只会让"有收益"和"无收益"的判定整体颠倒——故两者在同一处算出、各自命名。
+
+# result_saver 落盘的计时字段与文件名形态（``{variant}_{mode}_{时间戳}.json``）。
+# 取自脚本实现而非猜测：它是产出方，形状由它定。
+RESULT_TIMING_FIELD = "kernel_avg_us"
+
+# 噪声带：带内的变化既不算收益也不算劣化。与停止准则脚本的默认值一致。
+DEFAULT_NOISE_BAND_PCT = 5.0
+
+
+def _latest_result(directory: Any, prefix: str) -> Any | None:
+    """入：``directory`` 结果目录、``prefix`` 文件名前缀（即 variant）。
+    出：最新一份 result JSON 的路径；没有则 None。
+
+    按文件名排序取最后一个——``result_saver`` 的文件名里带 UTC 时间戳，故字典序即
+    时间序。``perf.json`` 那个轻量标记不在此列（它不是 result，没有计时字段）。
+    """
+    try:
+        if not directory.is_dir():
+            return None
+        files = sorted(
+            p for p in directory.glob(f"{prefix}_*.json") if p.stat().st_size > 0
+        )
+    except OSError:
+        return None
+    return files[-1] if files else None
+
+
+def read_timing(path: Any) -> float | None:
+    """入：``path`` result JSON 路径。出：计时读数（微秒）；取不到为 None。
+
+    **取不到返回 None 而不是 0**：0 会让收益计算得出一个看着正常的数（除零之外），
+    而"没测到"与"测得是 0"是两件事。
+    """
+    data = _json(path) if path is not None else None
+    if data is None:
+        return None
+    value = data.get(RESULT_TIMING_FIELD)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if value > 0 else None
+
+
+def timing_delta(baseline_us: float | None, after_us: float | None) -> dict[str, Any]:
+    """入：基线与本轮的计时读数。出：``{speedup_pct, delta_pct, in_noise}``。
+
+    ``speedup_pct`` 正数表示变快（回灌门槛用这个）；``delta_pct`` 是度量本身的变化，
+    变小为好时它是负数（停止准则脚本用这个）。两者互为相反数，分别命名是为了让调用
+    处读得出自己要的是哪一个。
+
+    任一侧缺读数时三项皆为 None——不猜，也不当作零收益。
+    """
+    if baseline_us is None or after_us is None or baseline_us <= 0:
+        return {"speedup_pct": None, "delta_pct": None, "in_noise": None}
+    speedup = (baseline_us - after_us) / baseline_us * 100.0
+    return {
+        "speedup_pct": round(speedup, 3),
+        "delta_pct": round(-speedup, 3),
+        "in_noise": abs(speedup) < DEFAULT_NOISE_BAND_PCT,
+    }
+
+
+def round_timings(base: Any, edit_round: int) -> dict[str, Any]:
+    """入：``base`` 本算子的产物目录、``edit_round`` 迭代轮次。
+    出：``{baseline_us, after_us, speedup_pct, delta_pct, in_noise}``。
+
+    给执行器用的公开入口：它要把收益写进 ``perf.json``，而**口径与符号必须与冻结
+    这边同源**——各算一遍就会出现"两个事实源"，而两者不一致时不报错。
+    """
+    baseline_us = read_timing(_latest_result(base / "baseline", "baseline"))
+    after_us = read_timing(
+        _latest_result(base / "rounds" / f"{edit_round}", f"round{edit_round}")
+    )
+    return {
+        "baseline_us": baseline_us,
+        "after_us": after_us,
+        **timing_delta(baseline_us, after_us),
+    }
+
+
+def _iteration_state(
+    base: Any, *, edit_round: int, goal_pct: Any = None
+) -> dict[str, Any]:
+    """组装停止准则脚本要的迭代状态。
+
+    入：``base`` 本算子的产物目录、``edit_round`` 当前迭代轮次、``goal_pct`` 显式
+    收益目标（无则由脚本按噪声带判）。出：``state`` 字典。
+
+    形状取自 ``stop_condition_eval.py`` 的实现（它是消费方）。**注意该脚本的文档
+    示例与它自己的代码符号相反**：示例写 ``delta_pct: 32.6`` 表示收益，而代码里
+    ``direction=lower`` 时达标判据是 ``d <= -threshold``，即收益为负数。以代码为准。
+
+    此前这个键没有产出方，停止准则任务拿到的是空字典。
+    """
+    baseline_us = read_timing(_latest_result(base / "baseline", "baseline"))
+    plan = _json(base / "plan.json") or {}
+    rounds: list[dict[str, Any]] = []
+    for index in range(1, max(int(edit_round), 1) + 1):
+        round_dir = base / "rounds" / f"{index}"
+        accuracy = _json(round_dir / "accuracy.json")
+        after_us = read_timing(_latest_result(round_dir, f"round{index}"))
+        delta = timing_delta(baseline_us, after_us)
+        edit = _json(round_dir / "edit.json") or {}
+        rounds.append(
+            {
+                "round": index,
+                "mechanism": edit.get("variable") or plan.get("mechanism") or "",
+                # 精度未测到时写 None 而非 "pass"：脚本对 None 的处置是"不计入硬门禁"，
+                # 而写 "pass" 等于替没跑过的测试宣布通过
+                "precision": (
+                    None
+                    if accuracy is None
+                    else ("pass" if accuracy.get("pass") else "fail")
+                ),
+                "delta_pct": delta["delta_pct"],
+                "in_noise": delta["in_noise"],
+            }
+        )
+    return {
+        "operator": str(getattr(base, "name", "") or ""),
+        "goal": {
+            "metric": RESULT_TIMING_FIELD,
+            "direction": "lower",
+            "goal_pct": goal_pct,
+            "noise_band_pct": DEFAULT_NOISE_BAND_PCT,
+        },
+        "rounds": rounds,
+        # 剩余/已证伪的机制由提案在 plan.json 里声明；没声明时两者皆空，而空的
+        # "已证伪"会使"候选耗尽"那条规则不触发——迭代上限由 MAX_EDIT_ROUNDS 兜
+        "candidates": {
+            "remaining": plan.get("remaining_mechanisms") or [],
+            "exhausted": plan.get("exhausted_mechanisms") or [],
+        },
+        "hardware_limit_evidence": plan.get("hardware_limit_evidence"),
+        "budget": {"max_rounds": MAX_EDIT_ROUNDS, "deadline": None},
+    }
 
 
 # ---------------------------------------------------------------- 判定
