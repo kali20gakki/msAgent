@@ -53,6 +53,9 @@ SAMPLE_ARGS: dict[str, object] = {
     "source_path": "/src/demo.py",
     "shapes_topn": [["8,157", "int64"]],
     "msopprof_args": ["--kernel-name", "demo_op"],
+    "benchmark_command": ["python", "bench.py"],
+    "work_dir": "/work/vllm-ascend",
+    "timing_regex": r"kernel_avg_us=([0-9.]+)",
     "bound": "MTE3",
     "evidence": ["aiv_mte3_ratio"],
     "confidence": 0.8,
@@ -75,6 +78,9 @@ def fill_args(action_name: str, payload: dict) -> dict:
     args = dict(payload.get("args") or {})
     for key in meta.args_required:
         args.setdefault(key, SAMPLE_ARGS[key])
+    for group in meta.args_any_of:
+        if not any(args.get(k) for k in group):
+            args[group[0]] = SAMPLE_ARGS[group[0]]
     payload["args"] = args
     return payload
 

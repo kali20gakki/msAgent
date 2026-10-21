@@ -337,7 +337,9 @@ class FakeScripts:
 
     def _executor(self, argv, cwd=None, env=None, timeout=0):
         self.calls.append(("<direct>", argv[0] if argv else "", list(argv)))
-        return (0 if self.ok else 1), "stdout", "stderr"
+        # 基准命令的输出要带一个可被 timing_regex / timing_json_field 读出的耗时：
+        # **result_saver 只记录不测量**，耗时得从这条命令的输出里来
+        return (0 if self.ok else 1), "kernel_avg_us=336.6\n", "stderr"
 
 
 def run_action(func, tmp_path, params, **deps_kwargs):
@@ -375,6 +377,10 @@ def test_baseline_writes_scope_with_timing(tmp_path):
             "shapes_topn": [["8,157", "int64"]],
             "warmup": 10,
             "repeat": 100,
+            "soc": "a2",
+            # 基准命令由提案给、控制面执行；耗时读法二选一
+            "benchmark_command": ["python", "bench.py"],
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
         },
         scripts=FakeScripts(),
     )
@@ -396,7 +402,16 @@ def test_perf_reads_timing_back_from_scope(tmp_path):
     base = run_dir / "round-1" / "tuning" / "demo"
     base.mkdir(parents=True)
     (base / "scope.json").write_text(
-        json.dumps({"timing": {"method": "npu_event", "warmup": 7, "repeat": 70}}),
+        json.dumps(
+            {
+                "timing": {"method": "npu_event", "warmup": 7, "repeat": 70},
+                "soc": "a2",
+                "mode": "board",
+                # 基准命令也冻结在 scope 里：换一条命令测出来的两个数同样不可比
+                "benchmark_command": ["python", "bench.py"],
+                "timing_regex": r"kernel_avg_us=([0-9.]+)",
+            }
+        ),
         encoding="utf-8",
     )
     scripts = FakeScripts()

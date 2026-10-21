@@ -778,3 +778,60 @@ def _outcome():
     from msagent.tuner_orchestrator.coordinator import TickOutcome
 
     return TickOutcome(phase=pm.ATTRIBUTION, round_no=1)
+
+
+# ------------------------- 配置文件的可解析性（真机回归换来的）
+
+
+def config_names(subdir: str) -> set[str]:
+    """出：``resources/configs/default/<subdir>/`` 下可被按名引用的配置名。
+
+    解析规则与批量加载器一致：文件名即名字（``memory.yml`` → ``memory``）。
+    """
+    return {p.stem for p in (CONFIG_ROOT / subdir).glob("*.yml")}
+
+
+def test_every_agent_config_references_resolvable_names():
+    """每份 agent 配置里按名引用的 llm / checkpointer / subagent 都必须解析得出。
+
+    **真机回归换来的。** 我给 TunerCritic 写了 ``checkpointer: none``（本意是"不要
+    会话历史"），而可解析的名字只有 ``memory`` / ``sqlite``。后果不是"critic 用不了"
+    ——**批量加载器一次校验整个目录，于是一份坏配置让目录里每个 agent 都建不了图**：
+    真机上 analyst 的调起直接报 ``Checkpointer 'none' not found``，一条 intent 都没提，
+    而本该在那次验到的 args 校验又没验到。
+
+    这条正是"有没有一条断言会因为这个改动失效而变红"该拦住的：此前没有任何用例走到
+    配置解析这一步（真实解析要起网关，故被整体桩掉）。本用例只核**名字解析得出**，
+    不建图、不连网关——足以拦住这一类，而且零成本。
+    """
+    available = {
+        "llm": config_names("llms") | {"default"},
+        "checkpointer": config_names("checkpointers"),
+        "subagents": config_names("subagents"),
+    }
+    problems: list[str] = []
+    for path in sorted((CONFIG_ROOT / "agents").glob("*.yml")):
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        for key in ("llm", "checkpointer"):
+            value = data.get(key)
+            if isinstance(value, str) and value not in available[key]:
+                problems.append(
+                    f"{path.name}: {key}={value!r} 解析不出"
+                    f"（可用：{sorted(available[key])}）"
+                )
+        for name in data.get("subagents") or []:
+            if isinstance(name, str) and name not in available["subagents"]:
+                problems.append(f"{path.name}: subagent {name!r} 解析不出")
+    assert not problems, "\n".join(problems)
+
+
+def test_tuner_roles_do_not_persist_sessions_across_invocations():
+    """循环内角色不得把会话落盘到跨调起共用的位置。
+
+    critic 用 ``memory``：审查是一次性判断，落盘会让它看到上一轮的推理，而那恰好
+    破坏独立性。analyst/operator 用 ``sqlite`` 没问题——它们的会话隔离靠**标识带
+    调起序号**（真机验过 `ATTRIBUTION-r1-a1` 与旧的被污染会话并存且互不可见）。
+    """
+    assert agent_config("TunerCritic")["checkpointer"] == "memory"
+    for name in ("TunerAnalyst", "TunerOperator"):
+        assert agent_config(name)["checkpointer"] in {"memory", "sqlite"}

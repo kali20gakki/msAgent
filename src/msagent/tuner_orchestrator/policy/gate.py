@@ -264,6 +264,18 @@ def _check_products(
                 for key in meta.args_required
                 if supplied.get(key) in (None, "", [], {})
             ]
+            for group in meta.args_any_of:
+                if not any(
+                    supplied.get(key) not in (None, "", [], {}) for key in group
+                ):
+                    denials.append(
+                        PolicyDenial(
+                            "args_incomplete",
+                            f"{meta.name} 需 payload.args 里给出 "
+                            f"{' 或 '.join(group)} 之一；当前都没给",
+                            "payload.args",
+                        )
+                    )
             if absent_args:
                 denials.append(
                     PolicyDenial(

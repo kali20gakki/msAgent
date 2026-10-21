@@ -1000,6 +1000,9 @@ def test_gate_requirements_cover_what_executors_refuse():
         "source_path": "/src/demo.py",
         "shapes_topn": [["8,157", "int64"]],
         "msopprof_args": ["--kernel-name", "demo_op"],
+        "benchmark_command": ["python", "bench.py"],
+        "work_dir": "/work/vllm-ascend",
+        "timing_regex": r"kernel_avg_us=([0-9.]+)",
         "bound": "MTE3",
         "evidence": ["aiv_mte3_ratio"],
         "confidence": 0.8,
@@ -1049,7 +1052,11 @@ def test_gate_requirements_cover_what_executors_refuse():
         payload: dict[str, object] = {
             "action_name": name,
             # 参数放 args 子字典——路由就是从这里取的
-            "args": {key: sample[key] for key in meta.args_required},
+            "args": {
+                **{key: sample[key] for key in meta.args_required},
+                # 任选其一组各补第一个
+                **{group[0]: sample[group[0]] for group in meta.args_any_of},
+            },
         }
         intent = im.Intent(
             intent_id=f"i-{name}",

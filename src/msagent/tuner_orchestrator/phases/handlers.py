@@ -423,6 +423,16 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                     "dsl": selected.get("dsl"),
                     "source_path": selected.get("source_path"),
                     "soc": (context.resolved or {}).get("soc"),
+                    # 基准命令与耗时读法由提案给（harness 是项目特有的），执行权在
+                    # 控制面。result_saver 只记录不测量，故这几项缺了就建不了基线
+                    "benchmark_command": plan.get("benchmark_command"),
+                    "timing_regex": plan.get("timing_regex"),
+                    "timing_json_field": plan.get("timing_json_field"),
+                    "timing_method": plan.get("timing_method"),
+                    "mode": plan.get("mode"),
+                    # 工程命令要在工程目录里跑：相对路径的测试与 harness 在控制面的
+                    # 工作目录里找不到文件，而那表现为"命令失败"而非"目录不对"
+                    "cwd": plan.get("work_dir"),
                 },
                 resources=["npu", "worktree"],
             )
@@ -459,7 +469,14 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         return [
             context.task(
                 "op.accuracy",
-                {**base, "edit_round": edit_round, "command": command},
+                {
+                    **base,
+                    "edit_round": edit_round,
+                    "command": command,
+                    # 精度测试路径通常相对工程仓根；不给 cwd 的话 pytest 在控制面的
+                    # 工作目录里跑，找不到那个文件而表现为"测试失败"
+                    "cwd": plan.get("work_dir"),
+                },
                 resources=["npu"],
             )
         ]
@@ -467,7 +484,9 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
     if state == om.OP_PERF and not context.done("op.perf"):
         return [
             context.task(
-                "op.perf", {**base, "edit_round": edit_round}, resources=["npu"]
+                "op.perf",
+                {**base, "edit_round": edit_round, "cwd": plan.get("work_dir")},
+                resources=["npu"],
             )
         ]
 

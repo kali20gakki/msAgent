@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,152 @@ CRITIC_VERDICTS = ("approve", "advise", "redirect", "reject")
 
 # 审查调用的默认超时。超时按 reject——拿不到审查结论时默认不合入。
 CRITIC_TIMEOUT_SEC = 300.0
+
+# ``result_saver.py`` 的 ``--mode`` 词表。**它不是计时方法**：计时方法是
+# ``--timing-method``（event / sim / msprof / …），而 mode 说的是跑在板上还是仿真。
+# 这两个此前被我混成一个，于是执行器恒传 ``--mode event``，而脚本只收 board|sim ——
+# 本机用真实脚本一跑就报 invalid choice，而真机上它会是算子调优的第一个任务即失败。
+RUN_MODES = ("board", "sim")
+
+# 从基准命令输出里取耗时的两种读法。**必须二选一给出**：不同工程的 harness 输出格式
+# 不同，控制面不猜。
+TIMING_READERS = ("timing_regex", "timing_json_field")
+
+
+def _measure(
+    deps: ExecutorDeps, params: dict[str, Any], *, log_path: Path
+) -> tuple[float | None, str]:
+    """跑一次工程自带的基准命令并读出耗时。
+
+    入：``deps``、``params``（需含 ``benchmark_command`` 与 ``timing_regex`` 或
+    ``timing_json_field``；支持 ``cwd``、``timeout_sec``）、``log_path`` 日志落点。
+    出：``(耗时微秒, 说明)``；读不到时耗时为 None。
+
+    **为什么测量这一步要有命令而不是调 skill 脚本**：``result_saver.py`` 的文档第一行
+    写着"结果文件落盘工具"，它的 ``--kernel-avg-us`` 是必填入参——**它不测量，只记录**。
+    真正的测量按 SKILL.md 是工程自带 benchmark，或在设备上给工程副本补 aclrtEvent
+    计时 harness。此前本模块把它当成"跑一次基准测试"的脚本来调，是设计前提错了。
+
+    **度量主权不变**：命令由提案给（harness 是项目特有的，与精度命令同理），而
+    **执行权仍在控制面**——提案不能自己跑一遍然后把数字报上来。
+    """
+    command = params.get("benchmark_command")
+    if not command:
+        return None, (
+            "缺少基准命令——result_saver 只记录不测量，耗时须由工程自带 benchmark "
+            "或设备上的计时 harness 测出。命令由提案给（op.plan 的 benchmark_command）"
+        )
+    reader = {key: params.get(key) for key in TIMING_READERS if params.get(key)}
+    if not reader:
+        return None, (
+            "缺少耗时读法——不同工程的 harness 输出格式不同，控制面不猜。"
+            f"给 {' 或 '.join(TIMING_READERS)} 之一（前者取第一个捕获组）"
+        )
+
+    argv = [str(item) for item in command]
+    returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 工程自带命令
+        argv,
+        cwd=params.get("cwd"),
+        env=None,
+        timeout=int(params.get("timeout_sec", 1800)),
+    )
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(
+        f"$ {' '.join(argv)}\n[exit {returncode}]\n{out}\n--- stderr ---\n{err}\n",
+        encoding="utf-8",
+    )
+    if returncode != 0:
+        return None, f"基准命令失败（exit {returncode}）：{(err or out or '')[-400:]}"
+    return _read_timing(out, params)
+
+
+def _read_timing(output: str, params: dict[str, Any]) -> tuple[float | None, str]:
+    """入：``output`` 基准命令的标准输出、``params``。出：``(耗时微秒, 说明)``。
+
+    **读不出来就是读不出来**，不退而求其次猜一个数——一个猜来的基线会让后面每一轮的
+    收益都算在错的基准上，而那个错不会报出来。
+    """
+    field = params.get("timing_json_field")
+    if field:
+        for line in reversed(output.splitlines()):
+            try:
+                data = json.loads(line)
+            except (ValueError, TypeError):
+                continue
+            value = data.get(str(field)) if isinstance(data, dict) else None
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return float(value), f"取自 JSON 字段 {field}"
+        return None, f"输出里没有含字段 {field} 的 JSON 行"
+
+    pattern = str(params.get("timing_regex"))
+    try:
+        match = re.search(pattern, output)
+    except re.error as exc:
+        return None, f"耗时正则不合法：{exc}"
+    if match is None or not match.groups():
+        return None, f"耗时正则 {pattern!r} 未匹配到带捕获组的内容"
+    try:
+        return float(match.group(1)), f"取自正则 {pattern!r}"
+    except ValueError:
+        return None, f"耗时正则捕获到的不是数值：{match.group(1)!r}"
+
+
+def _record_result(
+    deps: ExecutorDeps,
+    params: dict[str, Any],
+    *,
+    variant: str,
+    output_dir: Path,
+    kernel_avg_us: float,
+    precision: str,
+    log_path: Path,
+) -> Any:
+    """把测出来的数字按 skill 契约落盘（调 ``result_saver.py``）。
+
+    入：``variant`` 变体名、``output_dir`` 落点、``kernel_avg_us`` 耗时、
+    ``precision`` 精度结论（pass/fail）。出：脚本执行结果。
+
+    必填项按脚本的实际声明给齐：``--op --variant --mode --soc --precision
+    --kernel-avg-us --output``。此前漏了后三项而且 ``--mode`` 传了词表外的值。
+    """
+    mode = str(params.get("mode") or "board")
+    if mode not in RUN_MODES:
+        mode = "board"
+    args = [
+        "--op",
+        str(params["op"]),
+        "--variant",
+        variant,
+        "--mode",
+        mode,
+        "--soc",
+        str(params.get("soc") or ""),
+        "--precision",
+        precision,
+        "--kernel-avg-us",
+        f"{kernel_avg_us:.4f}",
+        "--output",
+        str(output_dir),
+    ]
+    for key, flag in (
+        ("timing_method", "--timing-method"),
+        ("shape", "--shape"),
+        ("dtype", "--dtype"),
+        ("warmup", "--warmup"),
+        ("repeat", "--repeat"),
+        ("repo_commit", "--repo-commit"),
+        ("cann_version", "--cann-version"),
+        ("device_id", "--device-id"),
+    ):
+        if params.get(key) is not None:
+            args += [flag, str(params[key])]
+    return deps.scripts.run(
+        OPS_SKILL,
+        "result_saver.py",
+        args,
+        timeout_sec=params.get("timeout_sec", 600),
+        log_path=log_path,
+    )
 
 
 def _tuning_dir(deps: ExecutorDeps, params: dict[str, Any]) -> Path | None:
@@ -101,10 +248,17 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "soc": params.get("soc"),
         "shapes_topn": shapes,
         "timing": {
-            "method": "npu_event",
+            "method": params.get("timing_method") or "npu_event",
             "warmup": params.get("warmup"),
             "repeat": params.get("repeat"),
         },
+        # 基准命令与耗时读法一并冻结进 scope：**复测必须与基线同口径**，而"用哪条
+        # 命令测的"正是口径的一部分。op.perf 从这里读回，不由调用方另给。
+        "benchmark_command": params.get("benchmark_command"),
+        "timing_regex": params.get("timing_regex"),
+        "timing_json_field": params.get("timing_json_field"),
+        "cwd": params.get("cwd"),
+        "mode": params.get("mode") or "board",
         "source_path": params.get("source_path"),
         "round_no": int(params.get("round_no", 1)),
     }
@@ -113,33 +267,18 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         json.dumps(scope, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
 
-    args = [
-        "--op",
-        str(params["op"]),
-        "--variant",
-        "baseline",
-        "--mode",
-        str(params.get("mode", "event")),
-        "--output",
-        str(base / "baseline"),
-    ]
-    for key, flag in (
-        ("soc", "--soc"),
-        ("shape", "--shape"),
-        ("dtype", "--dtype"),
-        ("warmup", "--warmup"),
-        ("repeat", "--repeat"),
-        ("repo_commit", "--repo-commit"),
-        ("cann_version", "--cann-version"),
-    ):
-        if params.get(key) is not None:
-            args += [flag, str(params[key])]
+    kernel_avg_us, note = _measure(deps, params, log_path=base / "baseline_bench.log")
+    if kernel_avg_us is None:
+        return failed(f"基线测量未得到耗时：{note}", ERROR_CONTRACT)
 
-    result = deps.scripts.run(
-        OPS_SKILL,
-        "result_saver.py",
-        args,
-        timeout_sec=params.get("timeout_sec", 1800),
+    result = _record_result(
+        deps,
+        params,
+        variant="baseline",
+        output_dir=base / "baseline",
+        kernel_avg_us=kernel_avg_us,
+        # 基线是未改动的实现，按定义即当前正确行为——它就是后续精度比对的参照
+        precision="pass",
         log_path=base / "baseline.log",
     )
     if not result.ok:
@@ -148,7 +287,12 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     rel = (base / "scope.json").relative_to(deps.run_dir).as_posix()
     return succeeded(
         artifacts=[artifact(rel, "op_scope")],
-        metrics={"op": params["op"], "shapes": len(shapes)},
+        metrics={
+            "op": params["op"],
+            "shapes": len(shapes),
+            "kernel_avg_us": kernel_avg_us,
+            "timing_source": note,
+        },
         evidence=[{"path": rel, "fields": ["shapes_topn", "timing"]}],
     )
 
@@ -331,27 +475,41 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     edit_round = str(params.get("edit_round", 1))
     output_dir = base / "rounds" / edit_round
 
-    args = [
-        "--op",
-        str(params["op"]),
-        "--variant",
-        f"round{edit_round}",
-        "--mode",
-        str(scope.get("mode") or params.get("mode", "event")),
-        "--output",
-        str(output_dir),
-    ]
-    for key, flag in (("warmup", "--warmup"), ("repeat", "--repeat")):
-        if timing.get(key) is not None:
-            args += [flag, str(timing[key])]
-    if scope.get("soc"):
-        args += ["--soc", str(scope["soc"])]
+    # **口径从 scope 读回，包括"用哪条命令测的"。** 计时方法、warmup/repeat 一致还
+    # 不够：换一条基准命令测出来的两个数同样不可比，而那种不可比不会报错。故基准
+    # 命令与耗时读法也在基线那一步冻结进 scope，此处原样取用，调用方给的不作数。
+    measured_params = {
+        **params,
+        "benchmark_command": scope.get("benchmark_command"),
+        "timing_regex": scope.get("timing_regex"),
+        "timing_json_field": scope.get("timing_json_field"),
+        "cwd": scope.get("cwd") or params.get("cwd"),
+    }
+    kernel_avg_us, note = _measure(
+        deps, measured_params, log_path=output_dir / "perf_bench.log"
+    )
+    if kernel_avg_us is None:
+        return failed(f"复测未得到耗时：{note}", ERROR_CONTRACT)
 
-    result = deps.scripts.run(
-        OPS_SKILL,
-        "result_saver.py",
-        args,
-        timeout_sec=params.get("timeout_sec", 1800),
+    # 本轮精度结论由精度任务落盘；没有它时记 fail 而不是 pass——"没测到"与"测过了
+    # 且通过"是两件事，而后者会让一个未验精度的改动进入回灌判定
+    accuracy = _read_json(output_dir / "accuracy.json")
+    precision = "pass" if (accuracy or {}).get("pass") else "fail"
+
+    result = _record_result(
+        deps,
+        {
+            **params,
+            "soc": scope.get("soc") or params.get("soc"),
+            "mode": scope.get("mode") or params.get("mode"),
+            "timing_method": timing.get("method"),
+            "warmup": timing.get("warmup"),
+            "repeat": timing.get("repeat"),
+        },
+        variant=f"round{edit_round}",
+        output_dir=output_dir,
+        kernel_avg_us=kernel_avg_us,
+        precision=precision,
         log_path=output_dir / "perf.log",
     )
     if not result.ok:

@@ -196,6 +196,14 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not op:
         return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
 
+    readers = [params.get("timing_regex"), params.get("timing_json_field")]
+    if params.get("benchmark_command") and not any(readers):
+        return failed(
+            "给了基准命令但没说怎么从它的输出里读耗时——不同工程的 harness 输出格式"
+            "不同，控制面不猜。给 timing_regex（第一个捕获组取数值）或 "
+            "timing_json_field（输出 JSON 行里的字段名）之一",
+            ERROR_CONTRACT,
+        )
     if params.get("accuracy_command") and not params.get("accuracy_covers"):
         return failed(
             "给了精度命令但未说明它覆盖被改的实现（accuracy_covers）——"
@@ -211,6 +219,16 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "accuracy_command": params.get("accuracy_command"),
         # 该命令为何能覆盖被改实现（调用链/import 链）。缺它则上面已判失败
         "accuracy_covers": params.get("accuracy_covers"),
+        # 基准命令与耗时读法：result_saver 只记录不测量，故耗时须由工程自带
+        # benchmark 或设备上的计时 harness 测出，而那条命令是项目特有的。
+        # 与精度命令同一条纪律：命令由提案给，执行权在控制面。
+        "benchmark_command": params.get("benchmark_command"),
+        "timing_regex": params.get("timing_regex"),
+        "timing_json_field": params.get("timing_json_field"),
+        "timing_method": params.get("timing_method"),
+        "mode": params.get("mode"),
+        # 工程命令的工作目录。相对路径的测试与 harness 在控制面的工作目录里找不到
+        "work_dir": params.get("work_dir"),
         "mechanism": params.get("mechanism"),
         "cases": params.get("cases"),
         "rationale": params.get("rationale"),

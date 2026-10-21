@@ -5,9 +5,11 @@ description: Tuner in-loop role - independent merge gate for operator changes (C
 prompt:
   - prompts/roles/critic.md
 llm: default
-# 不接 checkpointer：审查是一次性判断，没有"接着上次谈"这回事；而留会话历史会让
-# 它看到上一轮的推理，那恰好破坏独立性
-checkpointer: none
+# 用 memory 而非 sqlite：审查是一次性判断，没有"接着上次谈"这回事；而把会话落盘会让
+# 它看到上一轮的推理，那恰好破坏独立性。进程内的 memory 用完即丢，不跨调起。
+# **取值只有 memory / sqlite 两个**——我第一版写了 none，于是建图直接报
+# "Checkpointer 'none' not found"，而真机上它表现为整个调起失败、一条 intent 都没提。
+checkpointer: memory
 default: false
 subagents: []
 # 一次判断，不需要多轮：它没有工具，拿到证据就该给结论

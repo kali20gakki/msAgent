@@ -93,6 +93,11 @@ class ActionMetadata:
     requires_resources: tuple[str, ...] = ()
     evidence_required: tuple[str, ...] = field(default_factory=tuple)
     args_required: tuple[str, ...] = field(default_factory=tuple)
+    # 「任选其一」的参数组：每组至少给一个。有些要求天然是或关系——耗时读法可以给
+    # 正则也可以给 JSON 字段名，**但不能都不给**，而 args_required 只能表达"全都要"。
+    # 这一项同样是被那条"门禁标准必须覆盖执行器"的契约测试逼出来的：第一版只有
+    # AND 清单，于是门禁放行了一个没给读法的提案，而执行器拒收。
+    args_any_of: tuple[tuple[str, ...], ...] = field(default_factory=tuple)
 
     def available_in(self, phase: str) -> bool:
         """入：``phase`` 阶段名。出：本动作在该阶段是否可用。"""
@@ -110,6 +115,7 @@ def _m(
     resources: tuple[str, ...] = (),
     evidence: tuple[str, ...] = (),
     args: tuple[str, ...] = (),
+    args_any_of: tuple[tuple[str, ...], ...] = (),
 ) -> ActionMetadata:
     """构造一条动作元数据并就地校验词表取值。
 
@@ -136,6 +142,7 @@ def _m(
         requires_resources=resources,
         evidence_required=evidence,
         args_required=args,
+        args_any_of=args_any_of,
     )
 
 
@@ -402,8 +409,13 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         runtime_min=5.0,
         description="提案采集用例与同型优化机制（结合能力映射命中的 skill）",
         evidence=("shapes_topn",),
-        # 采集参数与精度命令都由本动作落盘，供确定性任务取用
-        args=("op", "msopprof_args"),
+        # 采集参数、基准命令与精度命令都由本动作落盘，供确定性任务取用。
+        # benchmark_command 是必填的：result_saver 只记录不测量，没有它建不了基线，
+        # 而"基线建不起来"会让整段算子调优在第一个确定性任务上就停住。
+        args=("op", "msopprof_args", "benchmark_command", "work_dir"),
+        # 耗时读法二选一：不同工程的 harness 输出格式不同，控制面不猜，但也不能
+        # 两个都不给——那样基准命令跑完了也读不出数
+        args_any_of=(("timing_regex", "timing_json_field"),),
     ),
     _m(
         "op.bound_verdict",
