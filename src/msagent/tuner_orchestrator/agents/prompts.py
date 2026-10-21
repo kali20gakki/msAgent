@@ -267,8 +267,17 @@ def _section_proposable(proj: StateProjection) -> list[str]:
             if meta.evidence_required
             else ""
         )
-        lines.append(f"- `{name}`：{meta.description}{evidence}")
+        # 必填参数与证据一并列出。**此前只列了证据**，于是真机上 agent 把证据全给
+        # 对了而参数一个没给——门禁放行、执行器拒收，而它收到的反馈只有"已接纳"。
+        args = (
+            "；args 需 " + "、".join(meta.args_required) if meta.args_required else ""
+        )
+        lines.append(f"- `{name}`：{meta.description}{evidence}{args}")
     lines += [
+        "",
+        '提案的形状是 `{"action_name": "<动作>", "args": {...}}`：**动作参数放在 '
+        "`args` 子字典里**，与 `evidence` 分开。两者回答不同的问题——evidence 是"
+        "你据什么判断，args 是这个动作作用在谁身上。参数放错位置等于没给。",
         "",
         "度量、裁决、回灌由协调器执行，提议即被拒。需要它们的**结果**时用 "
         "`REQUEST`，不要自己跑一遍——自己跑的数字与基线不同口径，不可比也不可采信。",

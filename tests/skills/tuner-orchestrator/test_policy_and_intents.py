@@ -284,7 +284,13 @@ def test_intent_round_trips_through_dict():
         intent_type=im.PROPOSE_ACTION,
         phase=pm.OPERATOR_TUNING,
         round_no=3,
-        payload={"action_name": "op.edit"},
+        payload={
+            "action_name": "op.edit",
+            "op": "demo_op",
+            "edit_round": 1,
+            "diff": "--- a\n+++ b\n",
+            "variable": "tile_size",
+        },
         evidence=["bound_verdict"],
     )
     assert im.Intent.from_dict(intent.to_dict()).to_dict() == intent.to_dict()
@@ -305,7 +311,7 @@ def test_fingerprint_ignores_evidence_order():
         "intent_id": "i1",
         "intent_type": im.PROPOSE_ACTION,
         "phase": pm.ATTRIBUTION,
-        "payload": {"action_name": "attribution.select"},
+        "payload": {"action_name": "attribution.select", "args": {"op": "demo_op"}},
     }
     one = im.Intent(**base, evidence=["score_pct", "shapes_topn"])  # type: ignore[arg-type]
     two = im.Intent(**base, evidence=["shapes_topn", "score_pct"])  # type: ignore[arg-type]
@@ -315,15 +321,51 @@ def test_fingerprint_ignores_evidence_order():
 # ------------------------------------------------------- 准入层
 
 
+# 各必填参数的示例值。**从动作目录补 args 而不是在每个用例里手写**：手写的那份会在
+# 新增必填项时悄悄过期，而真机已经验过"门禁不查 args"的后果——三条提案门禁全收、
+# 执行器全拒、agent 侧 denied 为 0。
+SAMPLE_ARGS: dict[str, object] = {
+    "scope": "rank0 decode",
+    "op": "demo_op",
+    "source_path": "/src/demo.py",
+    "shapes_topn": [["8,157", "int64"]],
+    "msopprof_args": ["--kernel-name", "demo_op"],
+    "bound": "MTE3",
+    "evidence": ["aiv_mte3_ratio"],
+    "confidence": 0.8,
+    "edit_round": 1,
+    "diff": "--- a\n+++ b\n",
+    "variable": "tile_size",
+    "content": "# 报告\n",
+}
+
+
+def fill_args(action_name: str, payload: dict) -> dict:
+    """出：补齐该动作必填参数后的 payload（已给的不覆盖）。
+
+    参数填进 ``args`` 子字典——**路由就是从那里取的**，而门禁也查那里。顶层填等于
+    没填：这正是真机上"门禁放行而执行器拒收"的成因之一。
+    """
+    meta = ac.action(action_name)
+    if meta is None:
+        return payload
+    args = dict(payload.get("args") or {})
+    for key in meta.args_required:
+        args.setdefault(key, SAMPLE_ARGS[key])
+    payload["args"] = args
+    return payload
+
+
 def _propose(action_name: str, phase: str, **extra) -> im.Intent:
-    """出：一条 ``PROPOSE_ACTION``，evidence 默认按动作声明填齐。"""
+    """出：一条 ``PROPOSE_ACTION``，evidence 与必填参数默认按动作声明填齐。"""
     meta = ac.action(action_name)
     evidence = extra.pop("evidence", list(meta.evidence_required) if meta else [])
+    payload = fill_args(action_name, {"action_name": action_name, **extra})
     return im.Intent(
         intent_id="i1",
         intent_type=im.PROPOSE_ACTION,
         phase=phase,
-        payload={"action_name": action_name, **extra},
+        payload=payload,
         evidence=evidence,
     )
 

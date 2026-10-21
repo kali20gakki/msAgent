@@ -44,13 +44,50 @@ def run(tmp_path: Path):
         store.close()
 
 
+# 各必填参数的示例值。**从动作目录补 args 而不是在每个用例里手写**：手写的那份会在
+# 新增必填项时悄悄过期，而真机已经验过"门禁不查 args"的后果——三条提案门禁全收、
+# 执行器全拒、agent 侧 denied 为 0。
+SAMPLE_ARGS: dict[str, object] = {
+    "scope": "rank0 decode",
+    "op": "demo_op",
+    "source_path": "/src/demo.py",
+    "shapes_topn": [["8,157", "int64"]],
+    "msopprof_args": ["--kernel-name", "demo_op"],
+    "bound": "MTE3",
+    "evidence": ["aiv_mte3_ratio"],
+    "confidence": 0.8,
+    "edit_round": 1,
+    "diff": "--- a\n+++ b\n",
+    "variable": "tile_size",
+    "content": "# 报告\n",
+}
+
+
+def fill_args(action_name: str, payload: dict) -> dict:
+    """出：补齐该动作必填参数后的 payload（已给的不覆盖）。
+
+    参数填进 ``args`` 子字典——**路由就是从那里取的**，而门禁也查那里。顶层填等于
+    没填：这正是真机上"门禁放行而执行器拒收"的成因之一。
+    """
+    meta = ac.action(action_name)
+    if meta is None:
+        return payload
+    args = dict(payload.get("args") or {})
+    for key in meta.args_required:
+        args.setdefault(key, SAMPLE_ARGS[key])
+    payload["args"] = args
+    return payload
+
+
 def make_intent(intent_type: str, phase: str = pm.ATTRIBUTION, **payload):
-    """出：一条 intent；提案类自动按动作声明补齐 evidence。"""
+    """出：一条 intent；提案类自动按动作声明补齐 evidence 与必填参数。"""
     evidence: list[str] = []
     if intent_type == im.PROPOSE_ACTION:
-        meta = ac.action(str(payload.get("action_name") or ""))
+        name = str(payload.get("action_name") or "")
+        meta = ac.action(name)
         if meta:
             evidence = list(meta.evidence_required)
+            payload = fill_args(name, dict(payload))
     return im.Intent(
         intent_id="i-1",
         intent_type=intent_type,
@@ -99,7 +136,12 @@ def test_task_resources_come_from_the_catalogue_not_the_proposal(run):
 
 
 def test_proposal_args_become_task_params(run):
-    """提案能决定参数——它决定不了的只是资源与副作用。"""
+    """提案能决定参数——它决定不了的只是资源与副作用。
+
+    断言"包含"而非"相等"：构造器会按动作目录补齐必填参数（``op`` 等），而本用例要
+    验的是**提案自己给的那个参数有没有传到任务上**。写成相等会把这条断言与"目录声明
+    了哪些必填项"绑死，而后者变动与本命题无关。
+    """
     run_dir, store = run
     result = ir.route(
         make_intent(
@@ -110,7 +152,10 @@ def test_proposal_args_become_task_params(run):
         ),
         store=store,
     )
-    assert result.task is not None and result.task.params == {"shape": "8,157"}
+    assert result.task is not None
+    assert result.task.params["shape"] == "8,157"
+    # 目录声明的必填参数也一并落到任务上——执行器要用它定位产物目录
+    assert result.task.params["op"] == "demo_op"
 
 
 def test_submit_result_is_recorded_not_validated(run):
@@ -251,7 +296,7 @@ def test_channel_holds_tasks_until_taken(run):
     channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
     channel.emit(
         im.PROPOSE_ACTION,
-        {"action_name": "attribution.analyze"},
+        {"action_name": "attribution.analyze", "args": {"scope": "rank0 decode"}},
         ["profile_manifest"],
     )
     assert len(channel.pending) == 1
@@ -274,7 +319,9 @@ def test_channel_tells_the_agent_not_to_run_it_itself(run):
     run_dir, store = run
     channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
     answer = channel.emit(
-        im.PROPOSE_ACTION, {"action_name": "attribution.analyze"}, ["profile_manifest"]
+        im.PROPOSE_ACTION,
+        {"action_name": "attribution.analyze", "args": {"scope": "rank0 decode"}},
+        ["profile_manifest"],
     )
     assert answer["accepted"] and "不要自己跑" in answer["detail"]
 

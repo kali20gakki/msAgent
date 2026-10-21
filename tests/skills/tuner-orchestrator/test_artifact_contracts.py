@@ -965,3 +965,113 @@ def test_callable_params_declare_their_absent_behaviour():
         f"不接受的未注入时行为：{bad}。"
         "静默跳过一步还报成功，会让一个未完成的功能看起来像完成了"
     )
+
+
+def test_gate_requirements_cover_what_executors_refuse():
+    """门禁的必填要求必须覆盖执行器会拒收的字段。
+
+    **这条是真机验出来的。** agent 三条提案的 evidence 全给对了，门禁判合格、路由成
+    任务、派发，**执行器才说"缺少算子名，不知道把定位结果写回哪个候选"**——两个任务
+    以 `contract_violation` 失败，而 agent 侧 `denied: 0`：它收到的全部反馈都是
+    "提案被接纳"。
+
+    **更要紧的是自纠回路在这里断开**：门禁拒绝走 `policy_denial`，带 rule 与可操作的
+    hint，agent 读了能改（上一轮它就是这么把缺 evidence 改对的）；执行器拒绝是**任务
+    失败**，不走那条通道，agent 收不到任何可据以修正的东西。
+
+    所以"同一件事有两套标准，而只有一方的拒绝会被反馈给提案方"这件事要机械地拦住：
+    本用例按动作目录声明的必填参数构造一个最小提案，经真实门禁、真实路由、真实派发
+    走一遍，断言执行器**不以契约违规失败**。门禁放行而执行器拒收即红。
+    """
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT, ExecutorDeps
+    from msagent.tuner_orchestrator.executors import register_all
+    from msagent.tuner_orchestrator.intents import model as im
+    from msagent.tuner_orchestrator.intents import router as ir
+    from msagent.tuner_orchestrator.policy import actions as ac
+    from msagent.tuner_orchestrator.policy import gate as pg
+    from msagent.tuner_orchestrator.resources.leases import ResourceManager
+    from msagent.tuner_orchestrator.state.artifacts import ArtifactStore
+    from msagent.tuner_orchestrator.state.store import StateStore
+    from msagent.tuner_orchestrator.tasks.dispatcher import Dispatcher, ExecutorRegistry
+
+    sample: dict[str, object] = {
+        "scope": "rank0 decode",
+        "op": "demo_op",
+        "source_path": "/src/demo.py",
+        "shapes_topn": [["8,157", "int64"]],
+        "msopprof_args": ["--kernel-name", "demo_op"],
+        "bound": "MTE3",
+        "evidence": ["aiv_mte3_ratio"],
+        "confidence": 0.8,
+        "edit_round": 1,
+        "diff": "--- a\n+++ b\n",
+        "variable": "tile_size",
+        "content": "# 报告\n",
+    }
+
+    import json
+    import tempfile
+
+    failures: list[str] = []
+    for name, meta in sorted(ac.ACTION_CATALOGUE.items()):
+        if not meta.proposable:
+            continue
+        root = Path(tempfile.mkdtemp())
+        run_dir = root / "tuner-demo"
+        (run_dir / "state").mkdir(parents=True)
+        # 候选池：locate / select 要写回它
+        round_dir = run_dir / "round-1"
+        round_dir.mkdir(parents=True)
+        (round_dir / "hotspots.json").write_text(
+            json.dumps(
+                {
+                    "round": 1,
+                    "candidates": [
+                        {"op": "demo_op", "status": "pending", "source": "vllm-ascend"}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        store = StateStore(run_dir, "tuner-demo")
+        store.create_run(model="demo")
+        deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
+        registry = ExecutorRegistry()
+        register_all(registry, deps)
+        dispatcher = Dispatcher(
+            run_dir,
+            store,
+            ResourceManager(),
+            registry,
+            artifacts=ArtifactStore(run_dir, store),
+        )
+
+        payload: dict[str, object] = {
+            "action_name": name,
+            # 参数放 args 子字典——路由就是从这里取的
+            "args": {key: sample[key] for key in meta.args_required},
+        }
+        intent = im.Intent(
+            intent_id=f"i-{name}",
+            intent_type=im.PROPOSE_ACTION,
+            phase=meta.phase_scope[0],
+            round_no=1,
+            payload=payload,
+            evidence=list(meta.evidence_required),
+        )
+        decision = pg.validate_intent(intent)
+        if not decision.allowed:
+            failures.append(f"{name}: 门禁拒了按目录构造的最小提案（{decision.rules}）")
+            store.close()
+            continue
+        routed = ir.route(intent, store=store, round_no=1)
+        if routed.task is None:
+            store.close()
+            continue
+        dispatcher.submit(routed.task)
+        result = dispatcher.execute(routed.task)
+        if not result.ok and result.error_class == ERROR_CONTRACT:
+            failures.append(f"{name}: 门禁放行但执行器以契约违规拒收——{result.error}")
+        store.close()
+
+    assert not failures, "\n".join(failures)

@@ -62,6 +62,26 @@ class ActionMetadata:
     是独立的两道检查，合并会使越阶段与越权限的拒绝理由混为一谈。
     ``evidence_required``：提案时必须引用的产物字段名。**形式校验，非语义判断**——
     门禁查"引没引"，不查"引得对不对"；后者由流程闭环纠正。
+    ``args_required``：提案时必须在 ``payload.args`` 里给出的动作参数名。
+
+    **``evidence`` 与 ``args`` 回答的是两个不同的问题**，故分成两项而非合并：
+
+    ========  ==================================================================
+    evidence  你是**据什么**做出这个判断的（``kernel_details``、``source_path``）
+    args      这个动作要**作用在谁身上**（``op``、``edit_round``、``diff``）
+    ========  ==================================================================
+
+    真机验出少了后者的后果：agent 三条提案的 evidence 全给对了，门禁判合格、路由成
+    任务、派发，**执行器才说"缺少算子名，不知道把定位结果写回哪个候选"**。两个任务以
+    ``contract_violation`` 失败，而 agent 侧 ``denied: 0``——它收到的全部反馈都是
+    "提案被接纳"。
+
+    **更要紧的是自纠回路在这里断开**：门禁拒绝走 ``policy_denial``，带 rule 与可操作
+    的 hint，agent 读了能改（上一轮它就是这么把缺 evidence 改对的）；而执行器拒绝是
+    **任务失败**，不走那条通道，agent 收不到任何可据以修正的东西。
+
+    所以必填参数要在门禁这一侧声明：**同一件事不能有两套标准，而只有一方的拒绝会被
+    反馈给提案方。**
     """
 
     name: str
@@ -72,6 +92,7 @@ class ActionMetadata:
     side_effects: tuple[str, ...] = ()
     requires_resources: tuple[str, ...] = ()
     evidence_required: tuple[str, ...] = field(default_factory=tuple)
+    args_required: tuple[str, ...] = field(default_factory=tuple)
 
     def available_in(self, phase: str) -> bool:
         """入：``phase`` 阶段名。出：本动作在该阶段是否可用。"""
@@ -88,6 +109,7 @@ def _m(
     side_effects: tuple[str, ...] = (),
     resources: tuple[str, ...] = (),
     evidence: tuple[str, ...] = (),
+    args: tuple[str, ...] = (),
 ) -> ActionMetadata:
     """构造一条动作元数据并就地校验词表取值。
 
@@ -113,6 +135,7 @@ def _m(
         side_effects=side_effects,
         requires_resources=resources,
         evidence_required=evidence,
+        args_required=args,
     )
 
 
@@ -348,6 +371,8 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         runtime_min=6.0,
         description="提案分析范围与下钻方向（算哪些分布、下钻哪个 rank/stream）",
         evidence=("profile_manifest",),
+        # 分析范围是动作语义的一部分：不说分析哪些分布，这份计划事后无从复盘
+        args=("scope",),
     ),
     _m(
         "attribution.locate",
@@ -356,6 +381,8 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         runtime_min=8.0,
         description="定位候选算子源码并交接实际调用 shape/dtype",
         evidence=("kernel_details", "source_path"),
+        # 执行器的原话："缺少算子名，不知道把定位结果写回哪个候选"
+        args=("op", "source_path", "shapes_topn"),
     ),
     _m(
         "attribution.select",
@@ -365,6 +392,8 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         description="提案本轮 TOP1 候选（形式校验由代码做，一轮只允许一个）",
         side_effects=("state_write",),
         evidence=("score_pct", "shapes_topn", "capability"),
+        # 执行器的原话："缺少算子名，不知道选中哪个候选"
+        args=("op",),
     ),
     _m(
         "op.plan",
@@ -373,6 +402,8 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         runtime_min=5.0,
         description="提案采集用例与同型优化机制（结合能力映射命中的 skill）",
         evidence=("shapes_topn",),
+        # 采集参数与精度命令都由本动作落盘，供确定性任务取用
+        args=("op", "msopprof_args"),
     ),
     _m(
         "op.bound_verdict",
@@ -381,6 +412,8 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         runtime_min=5.0,
         description="给出证据化 Bound 判定（含反证与置信度）",
         evidence=("msopprof_metrics",),
+        # 无证据不得先猜瓶颈：结论、证据链、置信度三者缺一不可（执行器同样拒收）
+        args=("op", "bound", "evidence", "confidence"),
     ),
     _m(
         "op.edit",
@@ -391,6 +424,8 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         side_effects=("workspace_write",),
         resources=("worktree",),
         evidence=("bound_verdict",),
+        # 改动必须落成不可变记录；单变量那一项另记，便于事后核"这一轮改了什么"
+        args=("op", "edit_round", "diff", "variable"),
     ),
     _m(
         "report.final",
@@ -399,6 +434,8 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         runtime_min=5.0,
         description="撰写最终报告草稿，数据一律取自状态库",
         evidence=("round_summaries",),
+        # 报告正文由提案给出；停止原因与依据轮次由执行器按判定结论拼装，不交撰写方填
+        args=("content",),
     ),
 )
 

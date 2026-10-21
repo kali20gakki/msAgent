@@ -155,7 +155,10 @@ async def test_emit_intent_tool_accepts_a_valid_proposal(run):
     answer = await tool_named(catalog, "emit_intent").ainvoke(
         {
             "intent_type": im.PROPOSE_ACTION,
-            "payload": {"action_name": "attribution.analyze"},
+            "payload": {
+                "action_name": "attribution.analyze",
+                "args": {"scope": "rank0 decode"},
+            },
             "evidence": ["profile_manifest"],
         }
     )
@@ -359,7 +362,9 @@ def test_intent_counts_come_from_the_event_stream(run):
     before = rn._channel_counts(channel)  # noqa: SLF001
     channel.emit(im.PROPOSE_ACTION, {"action_name": "bench.perf"})
     channel.emit(
-        im.PROPOSE_ACTION, {"action_name": "attribution.analyze"}, ["profile_manifest"]
+        im.PROPOSE_ACTION,
+        {"action_name": "attribution.analyze", "args": {"scope": "rank0 decode"}},
+        ["profile_manifest"],
     )
     delta = rn._delta(before, rn._channel_counts(channel))  # noqa: SLF001
     assert delta == {"intents": 2, "accepted": 1, "denied": 1}
@@ -402,7 +407,10 @@ async def test_control_plane_tools_are_reachable_through_the_real_run_tool(run):
                 "tool_name": "emit_intent",
                 "tool_args": {
                     "intent_type": im.PROPOSE_ACTION,
-                    "payload": {"action_name": "attribution.analyze"},
+                    "payload": {
+                        "action_name": "attribution.analyze",
+                        "args": {"scope": "rank0 decode"},
+                    },
                     "evidence": ["profile_manifest"],
                 },
                 "runtime": None,
@@ -666,9 +674,14 @@ def test_denied_is_counted_from_denial_events(run):
     before = rn._channel_counts(channel)  # noqa: SLF001
     channel.emit(im.REQUEST, {"kind": "artifact", "path": "round-1/hotspots.json"})
     channel.emit(im.REQUEST, {"kind": "state"})
-    channel.emit(im.PROPOSE_ACTION, {"action_name": "attribution.analyze"})  # 证据不齐
     channel.emit(
-        im.PROPOSE_ACTION, {"action_name": "attribution.analyze"}, ["profile_manifest"]
+        im.PROPOSE_ACTION,
+        {"action_name": "attribution.analyze", "args": {"scope": "rank0 decode"}},
+    )  # 证据不齐
+    channel.emit(
+        im.PROPOSE_ACTION,
+        {"action_name": "attribution.analyze", "args": {"scope": "rank0 decode"}},
+        ["profile_manifest"],
     )
     delta = rn._delta(before, rn._channel_counts(channel))  # noqa: SLF001
     assert delta["intents"] == 4

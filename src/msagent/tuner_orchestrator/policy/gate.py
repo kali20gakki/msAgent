@@ -50,9 +50,13 @@ ADMISSION_RULES: tuple[str, ...] = (
     "action_not_in_phase",
 )
 
-# 产物层规则名（6 项）
+# 产物层规则名（7 项）
 PRODUCT_RULES: tuple[str, ...] = (
     "evidence_incomplete",
+    # 动作参数缺失。与 evidence_incomplete 分成两条规则而非合并：规则名是事后审计
+    # "AI 常撞哪道门"的分组键，而"不知道据什么判断"与"没说作用在谁身上"是两类不同
+    # 的失误，合并会让分组失真。
+    "args_incomplete",
     "path_outside_run_dir",
     "path_traversal",
     "unknown_artifact_type",
@@ -242,6 +246,38 @@ def _check_products(
     # 5. 证据字段齐备（形式校验：查引没引，不查引得对不对）
     if intent.intent_type == im.PROPOSE_ACTION:
         meta = ac.action(intent.action_name)
+        if meta is not None and meta.args_required:
+            # 5′. 动作参数齐备。**与 evidence 分开查**：evidence 是"据什么判断"，
+            # args 是"作用在谁身上"，两者缺失的后果不同，hint 也不同。
+            #
+            # 真机验出少了这一项的后果：三条提案的 evidence 全给对、门禁判合格、
+            # 路由成任务、派发，**执行器才说"缺少算子名"**。于是任务以
+            # contract_violation 失败，而 agent 侧 denied 为 0——它收到的反馈全是
+            # "提案被接纳"。**而执行器的拒绝不走 policy_denial，故自纠回路在这里断开。**
+            # **读路由真正取参数的那个位置**（``payload.args``），不是 payload 顶层。
+            # 第一版查了顶层，于是门禁说齐了而路由取到空字典——两个地方对"参数在哪"
+            # 有两套理解，正是这次要修的那类缺陷本身。
+            supplied = intent.payload.get("args")
+            supplied = supplied if isinstance(supplied, dict) else {}
+            absent_args = [
+                key
+                for key in meta.args_required
+                if supplied.get(key) in (None, "", [], {})
+            ]
+            if absent_args:
+                denials.append(
+                    PolicyDenial(
+                        "args_incomplete",
+                        f"{meta.name} 需 payload.args 含 "
+                        f"{'、'.join(meta.args_required)}；当前缺 "
+                        f"{'、'.join(absent_args)}。"
+                        "这些是动作**作用的对象**（不是证据：证据说你据什么判断，"
+                        "参数说这个动作落在谁身上）。"
+                        "put 在 payload 的 args 子字典里，形如 "
+                        '{"action_name": "...", "args": {...}}',
+                        "payload.args",
+                    )
+                )
         if meta is not None and meta.evidence_required:
             cited = set(intent.evidence)
             absent = [k for k in meta.evidence_required if k not in cited]
