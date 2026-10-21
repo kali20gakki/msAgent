@@ -171,6 +171,15 @@ def _record_result(
     mode = str(params.get("mode") or "board")
     if mode not in RUN_MODES:
         mode = "board"
+    soc = str(params.get("soc") or "").strip()
+    if not soc:
+        # **不传空串糊过去。** result_saver 的 --soc 是必填项，传 "" 它收得下，然后
+        # 把一条没有代际的结果记进档案——而代际决定了这些数字能和什么比。
+        # 型号串推不出代际（910B4 属于哪一代不能从串里看出），故宁可拦住。
+        raise ValueError(
+            "缺少芯片代际（soc）：result_saver 要它且推不出来——"
+            "在 e2e_config.yaml 配 soc，或由提案给出并说明依据"
+        )
     args = [
         "--op",
         str(params["op"]),
@@ -179,7 +188,7 @@ def _record_result(
         "--mode",
         mode,
         "--soc",
-        str(params.get("soc") or ""),
+        soc,
         "--precision",
         precision,
         "--kernel-avg-us",
@@ -271,16 +280,19 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if kernel_avg_us is None:
         return failed(f"基线测量未得到耗时：{note}", ERROR_CONTRACT)
 
-    result = _record_result(
-        deps,
-        params,
-        variant="baseline",
-        output_dir=base / "baseline",
-        kernel_avg_us=kernel_avg_us,
-        # 基线是未改动的实现，按定义即当前正确行为——它就是后续精度比对的参照
-        precision="pass",
-        log_path=base / "baseline.log",
-    )
+    try:
+        result = _record_result(
+            deps,
+            params,
+            variant="baseline",
+            output_dir=base / "baseline",
+            kernel_avg_us=kernel_avg_us,
+            # 基线是未改动的实现，按定义即当前正确行为——它就是后续精度比对的参照
+            precision="pass",
+            log_path=base / "baseline.log",
+        )
+    except ValueError as exc:
+        return failed(str(exc), ERROR_CONTRACT)
     if not result.ok:
         return failed(f"基线落盘失败：{result.error_summary()}", ERROR_SCRIPT)
 
@@ -496,22 +508,25 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     accuracy = _read_json(output_dir / "accuracy.json")
     precision = "pass" if (accuracy or {}).get("pass") else "fail"
 
-    result = _record_result(
-        deps,
-        {
-            **params,
-            "soc": scope.get("soc") or params.get("soc"),
-            "mode": scope.get("mode") or params.get("mode"),
-            "timing_method": timing.get("method"),
-            "warmup": timing.get("warmup"),
-            "repeat": timing.get("repeat"),
-        },
-        variant=f"round{edit_round}",
-        output_dir=output_dir,
-        kernel_avg_us=kernel_avg_us,
-        precision=precision,
-        log_path=output_dir / "perf.log",
-    )
+    try:
+        result = _record_result(
+            deps,
+            {
+                **params,
+                "soc": scope.get("soc") or params.get("soc"),
+                "mode": scope.get("mode") or params.get("mode"),
+                "timing_method": timing.get("method"),
+                "warmup": timing.get("warmup"),
+                "repeat": timing.get("repeat"),
+            },
+            variant=f"round{edit_round}",
+            output_dir=output_dir,
+            kernel_avg_us=kernel_avg_us,
+            precision=precision,
+            log_path=output_dir / "perf.log",
+        )
+    except ValueError as exc:
+        return failed(str(exc), ERROR_CONTRACT)
     if not result.ok:
         return failed(
             f"microbench 结果落盘失败：{result.error_summary()}", ERROR_SCRIPT

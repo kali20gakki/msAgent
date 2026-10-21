@@ -1082,3 +1082,44 @@ def test_gate_requirements_cover_what_executors_refuse():
         store.close()
 
     assert not failures, "\n".join(failures)
+
+
+def test_resolved_config_reads_have_producers():
+    """凡从 ``resolved`` 读的键，解析脚本必须真的产出它。
+
+    **这是第三道扫描缝。** 前两条查的是谓词的 ``inputs.get`` 与规划器的
+    ``context.params.get``，第三条（上一次补的）查规划器的 ``context.inputs.get``
+    ——而 ``resolved`` 这一类谁都没查。
+
+    缝里躺着两个键：
+
+    * ``soc`` —— 规划器读它传给 ``op.baseline``，而解析脚本从不产出。**我上一次"修"
+      这个孤儿时，把它从一个没有产出方的地方（run 级参数）挪到了另一个没有产出方的
+      地方（resolved）**，而两处都不报错，于是它恒为 None。
+    * ``torch_npu_python`` —— 控制面读它以固定解释器，而解析脚本只透传 DEFAULTS 里的
+      键，于是配置里写了也到不了控制面。真机的表现是 PF-9 只能靠探测兜过去
+      （"python_probed 首选候选一次命中"），而文档里承诺的"配置固定"从未生效。
+
+    判据取自解析脚本的 ``DEFAULTS``（它是产出方，键集由它定）加上它另行拼装的几段。
+    """
+    resolver = next(
+        (SRC.parent.parent.parent / "skills").rglob("resolve_e2e_config.py"), None
+    )
+    assert resolver is not None, "找不到解析脚本——它是 resolved.json 的产出方"
+    produced = set(re.findall(r'"([a-z_]+)":', resolver.read_text(encoding="utf-8")))
+
+    reads: set[str] = set()
+    for path in list(SRC.rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        reads |= set(
+            re.findall(r'resolved(?:\s*or\s*\{\})?\s*\)?\.get\(\s*"([a-z_]+)"', text)
+        )
+        reads |= set(
+            re.findall(r'context\.resolved\s*or\s*\{\}\)\.get\(\s*"([a-z_]+)"', text)
+        )
+
+    orphans = sorted(reads - produced)
+    assert not orphans, (
+        f"从 resolved 读取但解析脚本不产出的键：{orphans}。"
+        "这类键恒为 None，而读它的那段代码不会报错——只会静默地少做一件事"
+    )

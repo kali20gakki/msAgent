@@ -51,6 +51,14 @@ DEFAULTS = {
     "with_profiler_config": False,
     "profiler_output_dir": "./model_profiler/e2e_pf",
     "extra_serve_args": None,   # 任意 vllm serve 附加参数（社区优化项透传）
+    # 带 torch_npu 的解释器（离线解析 profiling 交付件要用）。**此前控制面读这个键
+    # 而本脚本不放行它**（只有 DEFAULTS 里的键会透传），于是配置里写了也到不了
+    # 控制面，PF-9 只能靠探测兜。空 = 由控制面逐个候选探测。
+    "torch_npu_python": "",
+    # 芯片代际（a2/a3/a5），result_saver 的 --soc 必填项要用。**型号串推不出代际**
+    # （如 910B4 属于哪一代不能从串里看出来），故必须显式配置或由提案给出依据，
+    # 控制面不猜——猜错会把结果记在错的代际上，而那不报错。
+    "soc": "",
 }
 
 # AISBench 基准（golden 精度 / perf 性能 / pressure 负载）的默认口径。
