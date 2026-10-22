@@ -153,6 +153,7 @@ def render_role(proj: StateProjection, role: str) -> str:
     lines += _section_facts(proj)
     lines += _section_history(proj)
     lines += _section_denials(proj)
+    lines += _section_failed_proposals(proj)
     lines += _section_constraints(proj)
     return "\n".join(lines).rstrip() + "\n"
 
@@ -629,6 +630,41 @@ def _section_denials(proj: StateProjection) -> list[str]:
         action = f"`{item.get('action')}` " if item.get("action") else ""
         lines.append(f"- {action}rule `{item.get('rule')}`：{item.get('hint')}")
     lines.append("")
+    return lines
+
+
+def _section_failed_proposals(proj: StateProjection) -> list[str]:
+    """入：``proj`` 投影。出："被接纳但执行失败"一节（循环内角色用）。
+
+    **这一节补的是一条断开的反馈回路。** 门禁拒绝走 ``policy_denial``，带 rule 与
+    可操作的 hint，agent 读了能改——上一轮它就是这么把缺 evidence 改对的。而执行器
+    拒绝是**任务失败**，不走那条通道：真机验出过一次，三条提案的 evidence 全给对了、
+    门禁判合格、路由成任务、派发，执行器才说"缺少算子名"，两个任务以
+    ``contract_violation`` 失败，而 agent 侧 ``denied: 0``——**它收到的全部反馈是
+    "提案被接纳"**。
+
+    所以"被接纳"不等于"做成了"，而此前只有前者会到它手上。这一节让后者也到。
+    """
+    if not proj.failed_proposals:
+        return []
+    lines = [
+        "## 你被接纳的提案里，这些执行失败了",
+        "",
+        "**接纳只说明门禁放行，不说明动作做成了。** 下列任务是由你的提案派出来的，"
+        "执行时被拒收——同样需要你改正后重提，门禁不会替你拦住这类问题。",
+        "",
+    ]
+    for item in proj.failed_proposals:
+        kind = item.get("kind") or "未记录"
+        klass = item.get("error_class")
+        suffix = f"（{klass}）" if klass else ""
+        lines.append(f"- `{kind}`{suffix}：{item.get('error') or '未记录原因'}")
+    lines += [
+        "",
+        "其中 `environment` 类不是你的提案有问题（机器或配置不具备条件），重提同样"
+        "参数仍会失败——这类要在说明里讲清，交人工处置。",
+        "",
+    ]
     return lines
 
 

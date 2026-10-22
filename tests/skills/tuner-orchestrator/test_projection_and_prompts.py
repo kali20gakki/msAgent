@@ -1013,3 +1013,104 @@ def test_harness_scripts_belong_in_the_run_dir(tmp_path):
     text = render_role(proj, "operator")
     assert "不要写进工程仓" in text
     assert "run 目录" in text
+
+
+# ------------------------------------------------- 被接纳但执行失败
+
+
+def _seed_failed_proposal(store, *, kind: str, error: str, error_class: str, origin="agent"):
+    """入：``store`` 控制态、``kind``/``error``/``error_class``/``origin``。
+    出：无（直接写一条失败任务行）。
+    """
+    store._conn.execute(
+        "INSERT INTO tasks (task_id, run_id, phase, round_no, kind, state, error,"
+        " error_class, origin, created_at) VALUES (?,?,?,?,?,'failed',?,?,?,?)",
+        (
+            f"t-{kind}-{origin}-{error_class}",
+            store.run_id,
+            pm.OPERATOR_TUNING,
+            1,
+            kind,
+            error,
+            error_class,
+            origin,
+            "2026-10-22T08:00:00+00:00",
+        ),
+    )
+    store._conn.commit()
+
+
+def test_prompt_reports_accepted_proposals_that_failed(tmp_path):
+    """被接纳但执行失败的提案要反馈给提案方——**这是一条此前断开的回路**。
+
+    门禁拒绝走 policy_denial，带 rule 与 hint，agent 读了能改；执行器拒绝是任务失败，
+    不走那条通道。真机验出过：三条提案 evidence 全给对、门禁放行、执行器说"缺少算子
+    名"，两个任务以 contract_violation 失败，而 agent 侧 `denied: 0`——它收到的全部
+    反馈是"提案被接纳"。
+    """
+    from msagent.tuner_orchestrator.state.store import StateStore
+
+    run_dir = _seed_operator_run(tmp_path)
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="demo")
+    try:
+        _seed_failed_proposal(
+            store,
+            kind="attribution.locate",
+            error="缺少算子名，不知道把定位结果写回哪个候选",
+            error_class="contract_violation",
+        )
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        assert len(proj.failed_proposals) == 1
+        text = render_role(proj, "operator")
+        assert "被接纳的提案里，这些执行失败了" in text
+        assert "缺少算子名" in text
+        assert "接纳只说明门禁放行" in text
+    finally:
+        store.close()
+
+
+def test_coordinator_dispatched_failures_are_not_blamed_on_the_agent(tmp_path):
+    """协调器直派的任务失败不进这一节——它改不了那件事。
+
+    混进来的代价是让它去改一件自己管不着的事，而那会消耗它本就有限的调起额度。
+    """
+    from msagent.tuner_orchestrator.state.store import StateStore
+
+    run_dir = _seed_operator_run(tmp_path)
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="demo")
+    try:
+        _seed_failed_proposal(
+            store,
+            kind="op.baseline",
+            error="基准命令跑失败",
+            error_class="script_failed",
+            origin="coordinator",
+        )
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        assert proj.failed_proposals == ()
+    finally:
+        store.close()
+
+
+def test_environment_failures_are_marked_as_not_the_proposals_fault(tmp_path):
+    """environment 类要说明"重提同样参数仍会失败"——否则它会白耗额度反复重提。"""
+    from msagent.tuner_orchestrator.state.store import StateStore
+
+    run_dir = _seed_operator_run(tmp_path)
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="demo")
+    try:
+        _seed_failed_proposal(
+            store,
+            kind="op.edit",
+            error="工程仓没有版本控制",
+            error_class="environment",
+        )
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        text = render_role(proj, "operator")
+        assert "environment" in text
+        assert "重提同样" in text
+    finally:
+        store.close()

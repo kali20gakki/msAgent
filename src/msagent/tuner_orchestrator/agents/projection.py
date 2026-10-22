@@ -135,6 +135,12 @@ class StateProjection:
     # 就结束了，而下一次调起它看不到这句话，只能从头再来。
     last_note: str = ""
     invocations_used: int = 0
+    # 被接纳但执行失败的提案。**这是被反复记为"已知缺口"的那条反馈回路。**
+    # 门禁拒绝走 ``policy_denial``，带 rule 与可操作的 hint，agent 读了能改；而执行器
+    # 拒绝是**任务失败**，不走那条通道——于是 agent 收到的全部反馈是"提案被接纳"，
+    # 而那个动作其实一步没走。真机验出过一次：三条提案 evidence 全给对、门禁放行、
+    # 执行器说"缺少算子名"，两个任务以 contract_violation 失败，agent 侧 denied: 0。
+    failed_proposals: tuple[dict[str, Any], ...] = ()
 
     @property
     def missing_facts(self) -> list[str]:
@@ -508,6 +514,22 @@ def _from_store(proj: StateProjection, store: StateStore) -> None:
         and int(row.get("round_no") or 0) == proj.round_no
     ]
     proj.invocations_used = len(invoked)
+    # 被接纳但执行失败的提案：只取本阶段本轮、且确实由提案路由出来的任务
+    # （``origin`` 为 agent）。协调器直派的任务失败与提案方无关，混进来会让它去改
+    # 一件它改不了的事。
+    from msagent.tuner_orchestrator.intents.router import AGENT_ORIGIN
+
+    proj.failed_proposals = tuple(
+        {
+            "kind": row.get("kind"),
+            "error": str(row.get("error") or "")[:400],
+            "error_class": row.get("error_class"),
+        }
+        for row in store.tasks_by_state("failed")
+        if row.get("origin") == AGENT_ORIGIN
+        and row.get("phase") == proj.phase
+        and int(row.get("round_no") or 0) == proj.round_no
+    )[-MAX_DENIALS:]
     for row in reversed(store.events(event_type="agent_finished")):
         if row.get("phase") != proj.phase:
             continue
