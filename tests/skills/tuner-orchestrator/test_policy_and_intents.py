@@ -326,6 +326,8 @@ def test_fingerprint_ignores_evidence_order():
 # 执行器全拒、agent 侧 denied 为 0。
 SAMPLE_ARGS: dict[str, object] = {
     "scope": "rank0 decode",
+    "candidates": [{"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}],
+    "non_operator": False,
     "op": "demo_op",
     "source_path": "/src/demo.py",
     "shapes_topn": [["8,157", "int64"]],

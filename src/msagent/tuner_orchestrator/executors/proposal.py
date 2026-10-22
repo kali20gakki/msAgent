@@ -29,6 +29,7 @@ from msagent.tuner_orchestrator.executors.base import (
     failed,
     succeeded,
 )
+from msagent.tuner_orchestrator.state import schema
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
 __all__ = [
@@ -96,25 +97,119 @@ def _write(path: Path, payload: Any) -> None:
 
 
 def analyze(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
-    """记录归因的分析范围与下钻方向。
+    """把归因结论落成候选池，并留一份分析范围的审计记录。
 
-    入：``context.task.params`` 支持 ``scope``（分析哪些分布）、``drill_down``
-    （下钻哪个 rank/stream）、``rationale``、``round_no``。
-    出：产物为 ``round-N/attribution_plan.json``。
+    入：``context.task.params`` 需含 ``scope``（分析哪些分布）与 ``candidates``
+    （候选清单，每项需 ``op`` / ``source`` / ``score_pct``）；支持 ``non_operator``
+    （瓶颈是否非算子类）、``drill_down``、``rationale``、``round_no``。
+    出：产物为 ``round-N/hotspots.json``（候选池）与 ``round-N/attribution_plan.json``
+    （审计）。
 
-    这份产物不被任何门禁消费——它是**审计用的**：事后复盘"这一轮为什么往这个方向看"
-    时，没有它就只能从对话记录里找，而对话记录不随 run 产物保留。
+    **候选池此前没有产出方，这是真机第一次走到执行器层查出来的。** 三个提案动作里
+    ``locate`` 与 ``select`` 都是**写回**候选池（前者补源码定位与 shape，后者标选中），
+    而没有任何动作创建它——于是从干净起点进 ATTRIBUTION 时两者都报"候选池不可读"，
+    而那正是真实流程的起点（第一轮进来时它当然不存在）。
+
+    前四次真机尝试都没暴露它：前三次没走到执行器层，第四次投了一份残缺产物——
+    **候选池存在（虽然键名不对），于是"不可读"这条路径被夹具绕过去了**。夹具不保真
+    不只是浪费一次调起，它还能掩盖缺陷。
+
+    职责分三步递进，与候选池的契约对齐（``source_path``/``shapes_topn`` 只对选中
+    候选必填）：本动作建池（全 pending）→ ``locate`` 补定位 → ``select`` 标选中。
+
+    **合并而非覆盖。** 同一轮内重复提案时按算子名合并：更新占比与来源，但不动
+    ``source_path`` / ``shapes_topn`` / ``status``——否则一次重复提案会把 ``locate``
+    与 ``select`` 已经做的工作清掉，而清掉不报错。
     """
     params: dict[str, Any] = context.task.params
-    payload = {
-        "scope": params.get("scope"),
-        "drill_down": params.get("drill_down"),
-        "rationale": params.get("rationale"),
-    }
-    path = _round_dir(deps, params) / "attribution_plan.json"
-    _write(path, payload)
+    raw = params.get("candidates")
+    if not isinstance(raw, list):
+        return failed(
+            "缺少候选清单（candidates）——候选池是本阶段的交付物，而 locate/select "
+            "都是往里写回，没有它们无从下手。瓶颈非算子类时给空列表并置 "
+            "non_operator=true",
+            ERROR_CONTRACT,
+        )
+    non_operator = bool(params.get("non_operator"))
+    if not raw and not non_operator:
+        return failed(
+            "候选清单为空但未声明 non_operator——两者必有其一："
+            "要么给出候选，要么说明瓶颈不在算子上（AT-2 据它路由到非算子收尾）",
+            ERROR_CONTRACT,
+        )
+
+    round_no = int(params.get("round_no", 1))
+    path, existing = _hotspots(deps, params)
+    merged: dict[str, Any] = existing if isinstance(existing, dict) else {}
+    pool: list[dict[str, Any]] = [
+        item for item in (merged.get("candidates") or []) if isinstance(item, dict)
+    ]
+    by_op = {str(item.get("op")): item for item in pool if item.get("op")}
+
+    for item in raw:
+        if not isinstance(item, dict):
+            return failed(
+                f"候选项应为对象，实际为 {type(item).__name__}", ERROR_CONTRACT
+            )
+        op = str(item.get("op") or "")
+        if not op:
+            return failed("候选项缺少算子名（op）", ERROR_CONTRACT)
+        target = by_op.get(op)
+        if target is None:
+            target = {"op": op, "status": "pending"}
+            pool.append(target)
+            by_op[op] = target
+        # 只更新本动作负责的那几项；定位与选中的结果不动
+        for key in ("source", "score_pct", "dsl", "capability", "evidence_rank0"):
+            if item.get(key) is not None:
+                target[key] = item[key]
+        target.setdefault("status", "pending")
+
+    merged.update({"round": round_no, "non_operator": non_operator, "candidates": pool})
+    errors, _ = schema.validate_hotspots(merged, path=f"round-{round_no}/hotspots.json")
+    if errors:
+        # **写不进去比写进去再报错强**：不合规的候选池会让 AT-1 恒假而看不出原因，
+        # 而这里把字段错误直接回给提案方，它读了能改（与交接产物的回显同源）
+        shown = [str(e) for e in errors[:8]]
+        more = (
+            f"（另有 {len(errors) - len(shown)} 项）"
+            if len(errors) > len(shown)
+            else ""
+        )
+        return failed(
+            "候选池字段校验未通过，未落盘：" + "；".join(shown) + more, ERROR_CONTRACT
+        )
+    _write(path, merged)
+
+    plan_path = _round_dir(deps, params) / "attribution_plan.json"
+    _write(
+        plan_path,
+        {
+            "scope": params.get("scope"),
+            "drill_down": params.get("drill_down"),
+            "rationale": params.get("rationale"),
+            # 审计用：事后复盘"这一轮为什么往这个方向看"。它不被门禁消费，
+            # 而候选池才是交付物——两份产物各记一件事，不重复记候选
+            "candidate_count": len(pool),
+        },
+    )
     rel = path.relative_to(deps.run_dir).as_posix()
-    return succeeded(artifacts=[artifact(rel, "attribution_plan")])
+    return succeeded(
+        artifacts=[
+            artifact(rel, "hotspots"),
+            artifact(
+                plan_path.relative_to(deps.run_dir).as_posix(), "attribution_plan"
+            ),
+        ],
+        metrics={
+            "candidates": len(pool),
+            "non_operator": non_operator,
+            "pending": sum(1 for c in pool if c.get("status") == "pending"),
+        },
+        evidence=[
+            {"path": rel, "fields": ["candidates[].op", "candidates[].score_pct"]}
+        ],
+    )
 
 
 def locate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:

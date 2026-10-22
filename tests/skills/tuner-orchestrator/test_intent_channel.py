@@ -49,6 +49,8 @@ def run(tmp_path: Path):
 # 执行器全拒、agent 侧 denied 为 0。
 SAMPLE_ARGS: dict[str, object] = {
     "scope": "rank0 decode",
+    "candidates": [{"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}],
+    "non_operator": False,
     "op": "demo_op",
     "source_path": "/src/demo.py",
     "shapes_topn": [["8,157", "int64"]],
@@ -302,7 +304,16 @@ def test_channel_holds_tasks_until_taken(run):
     channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
     channel.emit(
         im.PROPOSE_ACTION,
-        {"action_name": "attribution.analyze", "args": {"scope": "rank0 decode"}},
+        {
+            "action_name": "attribution.analyze",
+            "args": {
+                "scope": "rank0 decode",
+                "candidates": [
+                    {"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}
+                ],
+                "non_operator": False,
+            },
+        },
         ["profile_manifest"],
     )
     assert len(channel.pending) == 1
@@ -326,7 +337,16 @@ def test_channel_tells_the_agent_not_to_run_it_itself(run):
     channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
     answer = channel.emit(
         im.PROPOSE_ACTION,
-        {"action_name": "attribution.analyze", "args": {"scope": "rank0 decode"}},
+        {
+            "action_name": "attribution.analyze",
+            "args": {
+                "scope": "rank0 decode",
+                "candidates": [
+                    {"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}
+                ],
+                "non_operator": False,
+            },
+        },
         ["profile_manifest"],
     )
     assert answer["accepted"] and "不要自己跑" in answer["detail"]

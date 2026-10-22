@@ -318,3 +318,201 @@ def test_mechanism_lists_reach_the_stop_criterion_state(tmp_path):
         "remaining": ["prelude 裁剪"],
         "exhausted": ["扩核"],
     }
+
+
+# ------------------------------------------------- 归因三步递进（真机查出的断链）
+
+
+def attribution_run(tmp_path: Path):
+    """出：``(run_dir, deps)``——干净起点，没有 hotspots.json。
+
+    **干净起点才是真实流程的起点**：第一轮进 ATTRIBUTION 时候选池当然不存在。
+    真机前四次尝试都没验到这一步，第四次还因为投了一份残缺产物把"候选池不可读"
+    这条路径绕过去了——夹具不保真不只浪费一次调起，它还能掩盖缺陷一整轮。
+    """
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "round-1").mkdir(parents=True)
+    return run_dir, ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
+
+
+def run_proposal(func, run_dir, deps, params):
+    """出：执行一次提案动作的结果。"""
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    task = Task(task_id="t", kind="x", params={"round_no": 1, **params})
+    return func(RunnerContext(task=task, run_dir=run_dir), deps)
+
+
+def test_analyze_creates_the_candidate_pool_from_nothing(tmp_path):
+    """``analyze`` 要能从零建出候选池——此前它只写审计用的 plan，池子没有产出方。
+
+    真机表现：``analyze`` 成功，而 ``locate``/``select`` 双双报"候选池不可读"，
+    ATTRIBUTION 在真实起点上走不通。
+    """
+    from msagent.tuner_orchestrator.executors import proposal
+
+    run_dir, deps = attribution_run(tmp_path)
+    result = run_proposal(
+        proposal.analyze,
+        run_dir,
+        deps,
+        {
+            "scope": "rank0 decode",
+            "non_operator": False,
+            "candidates": [
+                {"op": "a_kernel", "source": "vllm-ascend", "score_pct": 13.3},
+                {"op": "b_kernel", "source": "vllm", "score_pct": 4.1},
+            ],
+        },
+    )
+    assert result.ok, result.error
+    pool = json.loads(
+        (run_dir / "round-1" / "hotspots.json").read_text(encoding="utf-8")
+    )
+    assert pool["round"] == 1 and pool["non_operator"] is False
+    assert [c["op"] for c in pool["candidates"]] == ["a_kernel", "b_kernel"]
+    assert all(c["status"] == "pending" for c in pool["candidates"])
+
+
+def test_three_steps_compose_into_a_gate_passing_pool(tmp_path):
+    """analyze → locate → select 三步递进后，候选池满足 AT-1/AT-5/AT-6。
+
+    这条是真机验不到的那一段的本机版本：**三个动作各写一部分，合起来才合规**
+    （``source_path`` 与 ``shapes_topn`` 只对选中候选必填，故分步是契约允许的）。
+    """
+    from msagent.tuner_orchestrator.executors import proposal
+    from msagent.tuner_orchestrator.phases.predicates import freeze_predicate_inputs
+    from msagent.tuner_orchestrator.phases import model as pm
+
+    run_dir, deps = attribution_run(tmp_path)
+    assert run_proposal(
+        proposal.analyze,
+        run_dir,
+        deps,
+        {
+            "scope": "rank0 decode",
+            "non_operator": False,
+            "candidates": [{"op": OP, "source": "vllm-ascend", "score_pct": 13.3}],
+        },
+    ).ok
+    assert run_proposal(
+        proposal.locate,
+        run_dir,
+        deps,
+        {
+            "op": OP,
+            "source_path": "/src/bincount.py",
+            "shapes_topn": [["8,157", "int64"]],
+        },
+    ).ok
+    assert run_proposal(proposal.select, run_dir, deps, {"op": OP}).ok
+
+    inputs = freeze_predicate_inputs(run_dir, pm.ATTRIBUTION, 1)
+    assert inputs["hotspots_present"] and inputs["hotspots_schema_ok"]
+    assert inputs["candidates_selected"]
+    assert inputs["selected_has_source_path"]
+    assert inputs["selected_shapes_count"] == 1
+
+
+def test_analyze_merge_does_not_clobber_later_steps(tmp_path):
+    """重复提案 ``analyze`` 不得清掉 ``locate``/``select`` 已做的工作。
+
+    覆盖写会让一次重复提案把定位与选中结果抹掉，**而抹掉不报错**——下一步只会
+    发现"选中候选没有 shape"，而真因在上一步。
+    """
+    from msagent.tuner_orchestrator.executors import proposal
+
+    run_dir, deps = attribution_run(tmp_path)
+    base = {
+        "scope": "rank0 decode",
+        "non_operator": False,
+        "candidates": [{"op": OP, "source": "vllm-ascend", "score_pct": 13.3}],
+    }
+    assert run_proposal(proposal.analyze, run_dir, deps, base).ok
+    assert run_proposal(
+        proposal.locate,
+        run_dir,
+        deps,
+        {"op": OP, "source_path": "/src/x.py", "shapes_topn": [["8,157", "int64"]]},
+    ).ok
+    assert run_proposal(proposal.select, run_dir, deps, {"op": OP}).ok
+
+    # 再提一次：占比更新了，但定位与选中要保住
+    assert run_proposal(
+        proposal.analyze,
+        run_dir,
+        deps,
+        {
+            **base,
+            "candidates": [{"op": OP, "source": "vllm-ascend", "score_pct": 20.0}],
+        },
+    ).ok
+    pool = json.loads(
+        (run_dir / "round-1" / "hotspots.json").read_text(encoding="utf-8")
+    )
+    candidate = pool["candidates"][0]
+    assert candidate["score_pct"] == 20.0
+    assert candidate["status"] == "selected"
+    assert candidate["source_path"] == "/src/x.py"
+    assert candidate["shapes_topn"] == [["8,157", "int64"]]
+
+
+def test_non_operator_bottleneck_needs_no_candidates(tmp_path):
+    """瓶颈非算子类时给空候选 + ``non_operator=true``，AT-2 据它路由到收尾。"""
+    from msagent.tuner_orchestrator.executors import proposal
+
+    run_dir, deps = attribution_run(tmp_path)
+    result = run_proposal(
+        proposal.analyze,
+        run_dir,
+        deps,
+        {"scope": "通信", "candidates": [], "non_operator": True},
+    )
+    assert result.ok, result.error
+    pool = json.loads(
+        (run_dir / "round-1" / "hotspots.json").read_text(encoding="utf-8")
+    )
+    assert pool["non_operator"] is True and pool["candidates"] == []
+
+
+def test_empty_candidates_without_the_flag_is_refused(tmp_path):
+    """候选为空又不声明非算子瓶颈时拒收——两者必有其一。
+
+    收下的后果是 AT-2 判"是算子瓶颈"而候选池为空，于是走到"候选耗尽"收尾，
+    而真相可能只是提案漏了候选。
+    """
+    from msagent.tuner_orchestrator.executors import proposal
+
+    run_dir, deps = attribution_run(tmp_path)
+    result = run_proposal(
+        proposal.analyze, run_dir, deps, {"scope": "x", "candidates": []}
+    )
+    assert result.ok is False and "non_operator" in (result.error or "")
+
+
+def test_malformed_candidates_are_refused_with_field_errors(tmp_path):
+    """不合规的候选不落盘，并把字段错误回给提案方。
+
+    **写不进去比写进去再报错强**：不合规的池子会让 AT-1 恒假而看不出原因，而字段
+    错误回给提案方它读了能改（与交接产物的回显同源）。
+    """
+    from msagent.tuner_orchestrator.executors import proposal
+
+    run_dir, deps = attribution_run(tmp_path)
+    result = run_proposal(
+        proposal.analyze,
+        run_dir,
+        deps,
+        {
+            "scope": "x",
+            "non_operator": False,
+            # 缺 score_pct、source 用了词表外的值
+            "candidates": [{"op": OP, "source": "nowhere"}],
+        },
+    )
+    assert result.ok is False
+    assert "score_pct" in (result.error or "") or "source" in (result.error or "")
+    assert not (run_dir / "round-1" / "hotspots.json").exists()

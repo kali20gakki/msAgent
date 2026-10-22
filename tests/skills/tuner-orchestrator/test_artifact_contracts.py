@@ -996,6 +996,8 @@ def test_gate_requirements_cover_what_executors_refuse():
 
     sample: dict[str, object] = {
         "scope": "rank0 decode",
+        "candidates": [{"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}],
+        "non_operator": False,
         "op": "demo_op",
         "source_path": "/src/demo.py",
         "shapes_topn": [["8,157", "int64"]],

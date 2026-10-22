@@ -1727,7 +1727,17 @@ def test_accepted_proposal_is_dispatched_like_any_other_task(tmp_path):
                 "PROPOSE_ACTION",
                 {
                     "action_name": "attribution.analyze",
-                    "args": {"scope": "rank0 decode"},
+                    "args": {
+                        "scope": "rank0 decode",
+                        "candidates": [
+                            {
+                                "op": "demo_op",
+                                "source": "vllm-ascend",
+                                "score_pct": 13.3,
+                            }
+                        ],
+                        "non_operator": False,
+                    },
                 },
                 ["profile_manifest"],
             ),
@@ -1820,7 +1830,17 @@ def test_agent_run_is_recorded_for_audit(tmp_path):
                 "PROPOSE_ACTION",
                 {
                     "action_name": "attribution.analyze",
-                    "args": {"scope": "rank0 decode"},
+                    "args": {
+                        "scope": "rank0 decode",
+                        "candidates": [
+                            {
+                                "op": "demo_op",
+                                "source": "vllm-ascend",
+                                "score_pct": 13.3,
+                            }
+                        ],
+                        "non_operator": False,
+                    },
                 },
                 ["profile_manifest"],
             ),

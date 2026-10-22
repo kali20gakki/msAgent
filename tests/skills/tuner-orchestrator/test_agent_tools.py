@@ -157,7 +157,13 @@ async def test_emit_intent_tool_accepts_a_valid_proposal(run):
             "intent_type": im.PROPOSE_ACTION,
             "payload": {
                 "action_name": "attribution.analyze",
-                "args": {"scope": "rank0 decode"},
+                "args": {
+                    "scope": "rank0 decode",
+                    "candidates": [
+                        {"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}
+                    ],
+                    "non_operator": False,
+                },
             },
             "evidence": ["profile_manifest"],
         }
@@ -363,7 +369,16 @@ def test_intent_counts_come_from_the_event_stream(run):
     channel.emit(im.PROPOSE_ACTION, {"action_name": "bench.perf"})
     channel.emit(
         im.PROPOSE_ACTION,
-        {"action_name": "attribution.analyze", "args": {"scope": "rank0 decode"}},
+        {
+            "action_name": "attribution.analyze",
+            "args": {
+                "scope": "rank0 decode",
+                "candidates": [
+                    {"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}
+                ],
+                "non_operator": False,
+            },
+        },
         ["profile_manifest"],
     )
     delta = rn._delta(before, rn._channel_counts(channel))  # noqa: SLF001
@@ -409,7 +424,17 @@ async def test_control_plane_tools_are_reachable_through_the_real_run_tool(run):
                     "intent_type": im.PROPOSE_ACTION,
                     "payload": {
                         "action_name": "attribution.analyze",
-                        "args": {"scope": "rank0 decode"},
+                        "args": {
+                            "scope": "rank0 decode",
+                            "candidates": [
+                                {
+                                    "op": "demo_op",
+                                    "source": "vllm-ascend",
+                                    "score_pct": 13.3,
+                                }
+                            ],
+                            "non_operator": False,
+                        },
                     },
                     "evidence": ["profile_manifest"],
                 },
@@ -676,11 +701,29 @@ def test_denied_is_counted_from_denial_events(run):
     channel.emit(im.REQUEST, {"kind": "state"})
     channel.emit(
         im.PROPOSE_ACTION,
-        {"action_name": "attribution.analyze", "args": {"scope": "rank0 decode"}},
+        {
+            "action_name": "attribution.analyze",
+            "args": {
+                "scope": "rank0 decode",
+                "candidates": [
+                    {"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}
+                ],
+                "non_operator": False,
+            },
+        },
     )  # 证据不齐
     channel.emit(
         im.PROPOSE_ACTION,
-        {"action_name": "attribution.analyze", "args": {"scope": "rank0 decode"}},
+        {
+            "action_name": "attribution.analyze",
+            "args": {
+                "scope": "rank0 decode",
+                "candidates": [
+                    {"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}
+                ],
+                "non_operator": False,
+            },
+        },
         ["profile_manifest"],
     )
     delta = rn._delta(before, rn._channel_counts(channel))  # noqa: SLF001

@@ -376,10 +376,17 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         proposable=True,
         phases=(pm.ATTRIBUTION,),
         runtime_min=6.0,
-        description="提案分析范围与下钻方向（算哪些分布、下钻哪个 rank/stream）",
+        description=(
+            "落候选池（本阶段的交付物）并留一份分析范围的审计记录。"
+            "候选每项需 op / source / score_pct；status 由控制面置 pending。"
+            "瓶颈非算子类时给空 candidates 并置 non_operator=true。"
+            "源码定位与 shape 由后续 attribution.locate 补，选中由 attribution.select 标"
+        ),
         evidence=("profile_manifest",),
-        # 分析范围是动作语义的一部分：不说分析哪些分布，这份计划事后无从复盘
-        args=("scope",),
+        # **候选池是本动作的交付物**：locate/select 都是往里写回，没有建池的那一步
+        # ATTRIBUTION 从干净起点走不通（真机验出）。non_operator 由 AT-2 消费，
+        # 瓶颈非算子时据它路由到收尾，故必须显式给而不是默认为假。
+        args=("scope", "candidates", "non_operator"),
     ),
     _m(
         "attribution.locate",
