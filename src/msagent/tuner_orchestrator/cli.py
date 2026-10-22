@@ -163,6 +163,24 @@ def add_tuner_parser(subparsers: Any) -> None:
         "--out", default=None, help="写入文件而非打印（便于直接喂给会话）"
     )
 
+    code_parser = actions.add_parser(
+        "code-id", help="Print the identity of the installed code actually imported"
+    )
+    code_parser.add_argument(
+        "--expect",
+        default=None,
+        action="append",
+        metavar="TEXT",
+        help=(
+            "断言这段文本出现在装好的 tuner_orchestrator 源码里；"
+            "可多次给出，有一项不在即退出码 1。"
+            "用于『装完先验装进去的是什么』——验仓库不算验安装"
+        ),
+    )
+    code_parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="以 JSON 输出"
+    )
+
 
 async def handle_tuner_command(args: argparse.Namespace) -> int:
     """分派 ``tuner`` 的子动作。
@@ -180,7 +198,11 @@ async def handle_tuner_command(args: argparse.Namespace) -> int:
         return _replay(args)
     if action == "handoff-prompt":
         return _handoff_prompt(args)
-    console.print_error("请指定子命令：run / status / resume / replay / handoff-prompt")
+    if action == "code-id":
+        return _code_id(args)
+    console.print_error(
+        "请指定子命令：run / status / resume / replay / handoff-prompt / code-id"
+    )
     return 2
 
 
@@ -578,6 +600,81 @@ def _replay(args: argparse.Namespace) -> int:
         return 1 if mismatches else 0
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------- code-id
+
+
+def _code_id(args: argparse.Namespace) -> int:
+    """打印**当前进程实际 import 的那份代码**的身份，并可断言其中含某段文本。
+
+    入：``args`` code-id 子命令参数。出：退出码（0 一致，1 断言未过）。
+
+    这个命令存在的理由是一次完整白跑：规划器里那段"基准命令未提案就不派基线"的防护
+    在仓库里、在位、唯一，而真机上同一个任务仍被派了四次。查了三轮才发现问题不在
+    代码里——**跑着的那份不是仓库那份**（协调器进程先 import 了旧代码，安装才写完
+    新文件）。
+
+    所以：``git log`` 能告诉你"仓库里修了"，这只是必要条件。要回答"修的那份在跑吗"，
+    得问 import 进来的模块。``--expect`` 把这个问句变成一条可放进脚本的断言：
+
+    .. code-block:: bash
+
+        msagent tuner code-id --expect 'if not plan.get("benchmark_command")'
+
+    配套的顺序纪律是**装 → 验 → 才起进程，三步不交叠**。本命令只占第二步；把它和
+    启动写进同一条 shell 调用就会退化成那次白跑的形状——后台启动立即返回，而安装
+    还在写文件。
+    """
+    from msagent.tuner_orchestrator.state import codeid
+
+    info = codeid.compute()
+    missing: list[str] = []
+    for text in args.expect or []:
+        if not _installed_source_contains(text):
+            missing.append(text)
+
+    if args.as_json:
+        print(
+            json.dumps(
+                {**info, "missing_expectations": missing},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 1 if missing else 0
+
+    console.print(codeid.describe(info))
+    for text in args.expect or []:
+        mark = "✗" if text in missing else "✓"
+        console.print(f"{mark} {text}")
+    if missing:
+        console.print_error(
+            f"{len(missing)} 项断言不在装好的代码里——装的不是你以为的那份，"
+            "此时起进程等于白跑"
+        )
+        return 1
+    return 0
+
+
+def _installed_source_contains(text: str) -> bool:
+    """入：``text`` 待查文本。出：它是否出现在装好的 ``tuner_orchestrator`` 源码里。
+
+    读的是 ``msagent.__file__`` 推出的安装目录，而不是当前工作目录——在仓库里敲这个
+    命令时两者可能不是同一份，而本命令的全部意义就在于区分它们。
+    """
+    try:
+        import msagent
+
+        root = Path(msagent.__file__).resolve().parent / "tuner_orchestrator"
+        for path in sorted(root.rglob("*.py")):
+            if "__pycache__" in path.parts:
+                continue
+            if text in path.read_text(encoding="utf-8", errors="replace"):
+                return True
+    except (ImportError, AttributeError, TypeError, OSError):
+        return False
+    return False
 
 
 # ---------------------------------------------------------- handoff-prompt

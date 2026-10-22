@@ -161,6 +161,9 @@ class Coordinator:
             running_count=self.dispatcher.running_count,
         )
         self._idle_ticks = 0
+        # 代码身份要**尽早**算：进程刚 import 完，磁盘上的文件还没机会被换掉。
+        # 放到 tick 里算就会算成"当前磁盘"而不是"本进程跑的那份"。
+        self._code = self._observe_code_identity()
 
     # ------------------------------------------------------------ 循环
 
@@ -358,20 +361,59 @@ class Coordinator:
             self._record_stop("blocked", outcome.detail)
         return outcome
 
+    def _observe_code_identity(self) -> dict[str, Any]:
+        """登记本进程执行的那份代码，并在代码变化时落下失败计数的分界点。
+
+        入：无。出：:func:`codeid.observe` 的结果。
+
+        换了代码之后旧的失败不该再算在新代码头上——``MAX_KIND_FAILURES`` 要拦的是
+        "再试多少次结果都一样"，而这句话只在代码没变时为真。真机上一次完整白跑就
+        栽在这儿：四个任务由旧代码派出、必然失败，修好之后那 4 次仍压在计数里。
+
+        身份算不出来时不设分界点（``since`` 为空 → 全部历史照算）。宁可多算：少算
+        的后果是一个必然失败的任务无限重试，而那道护栏失效时不报错。
+        """
+        from datetime import datetime, timezone
+
+        from msagent.tuner_orchestrator.state import codeid
+
+        info = codeid.observe(
+            self.run_dir, now=datetime.now(timezone.utc).isoformat()
+        )
+        if info.get("changed"):
+            self.store.append_event(
+                "code_change",
+                {
+                    "code_id": info.get("code_id"),
+                    "previous": info.get("previous") or "",
+                    "package": info.get("package"),
+                    "failures_counted_since": info.get("since"),
+                },
+                phase=self.machine.phase,
+                round_no=self.machine.round_no,
+            )
+        return info
+
     def _repeated_failures(self, phase: str, round_no: int, kind: str) -> int:
         """入：``phase`` 阶段、``round_no`` 轮号、``kind`` 动作类型。
         出：该动作在此阶段此轮内的失败次数。
 
         用于区分偶发失败与确定性失败：前者下个 tick 重试即可，后者再试多少次结果
         都一样，应转阻塞交人工处置。
+
+        **只数当前这份代码产生的失败**：代码换过时分界点之前的失败不计入（见
+        :meth:`_observe_code_identity`）。没有分界点时数全部——这是降级方向。
         """
-        return sum(
-            1
+        from msagent.tuner_orchestrator.state import codeid
+
+        rows = [
+            row
             for row in self.store.tasks_by_state("failed")
             if row.get("phase") == phase
             and int(row.get("round_no") or 0) == round_no
             and row.get("kind") == kind
-        )
+        ]
+        return len(codeid.failures_since(rows, str(self._code.get("since") or "")))
 
     def _advance_op_state(self, round_no: int, inputs: dict[str, Any]) -> None:
         """推进算子调优的子状态机。

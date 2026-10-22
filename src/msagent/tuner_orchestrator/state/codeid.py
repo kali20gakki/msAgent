@@ -1,0 +1,247 @@
+"""代码身份：记录**真正被执行的那份代码**是哪一份。
+
+起因是真机上一次完整白跑的调起。现象是：`op.baseline` 被派了四次，而规划器里那段
+"基准命令未提案就不派基线"的防护明明在位、就在构造点前五行、同一个 `if` 块内，全仓
+也只有那一个构造点。查了三轮——先怀疑分支走错、再怀疑子状态不对、再拿任务参数的
+键集当版本指纹——最后发现这些全是在回答错的问题。**仓库里有那段防护，跑着的那份
+代码里没有。**（成因是非 editable 安装：代码被拷进了 site-packages，之后 `git pull`
+只改工作树。）
+
+从那次得到两条，这个模块把它们都代码化：
+
+1. **"仓库有修复"是必要条件，不是充分条件。** 问"修了没有"要去问 import 进来的那份
+   代码，不是问 git。故 :func:`compute` 哈希的是**安装位置**的文件，而不是任何
+   版本控制信息——commit 在非 editable 安装下取不到，在脏工作树下还会说谎。
+2. **失败计数要按代码版本分段。** `MAX_KIND_FAILURES` 想拦的是"再试多少次结果都
+   一样"的确定性失败，而这句话只在代码没变时为真。代码换了，旧账就不该再算在新
+   代码头上——那四次必然失败至今仍压在计数里，使修好之后的第一次真实失败立刻触发
+   阻塞。:func:`observe` 在代码变化时记一个分界点，计数从那里重新起算。
+
+**降级方向一律朝"多算"。** 哈希算不出来时返回固定哨兵（所有未知值彼此相等，于是
+计数照常累积）；分界点读不到时按"全算"。反过来——每次都算出一个新身份——会使那道
+护栏静默失效，而失效的护栏不报错，只是在某天让一个必然失败的任务无限重试下去。
+
+**身份只在进程内算一次（:data:`_CACHE`），这一条是正确性而非性能。** 真机那次的
+实际成因是安装晚于派发 43 分钟：协调器进程已经 import 了旧代码，安装才把新文件写
+完，而进程一旦 import 完成，换文件对它无效。若每个 tick 都去哈希磁盘，算出来的就是
+**新文件的身份**，而跑着的是**旧逻辑**——这个模块会亲手制造它要抓的那种错判。算一次
+并缓存，取到的就是贴近 import 时刻的那份。
+
+残余竞态关不住，得靠纪律：进程启动与安装重叠时（安装还在写文件），这里读到的是个
+半新半旧的混合态，它与新旧两份都不相等，于是下一次 run 会多出一个分界点。无法在
+进程内彻底消除——本代码库大量使用函数内 import，故进程启动时并非所有模块都已加载，
+"只哈希已加载模块的字节码"会让身份随执行路径变化，那更糟。正确的闭合方式是外部
+顺序约束：**装完 → 验完 → 才起进程，三步不交叠。**
+
+**覆盖范围有限且必须说清**：只覆盖 ``msagent`` 包内的 ``.py``。skill 目录下的脚本
+按路径调用、不随包安装，改它们不会改变这里的身份——这是故意的保守选择（宁可不该忘
+的没忘，不可不该忘的忘了），但谁拿这个身份当"全部代码的指纹"就会判错。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+__all__ = [
+    "UNKNOWN",
+    "compute",
+    "describe",
+    "failures_since",
+    "observe",
+    "reset_cache",
+    "state_path",
+]
+
+# 算不出身份时的固定取值。**固定**是要害：随机或带时间戳的哨兵会让每次比较都判
+# "代码变了"，从而把失败计数那道护栏变成无限重试。
+UNKNOWN = "unknown"
+
+# 身份记录在 run 目录里的位置。不进 SQLite——现有 run 的库里没有这一列，而给正在
+# 跑的 run 加列是在验证期动表结构。
+_REL_PATH = "state/code_id.json"
+
+# 记录多少条历史。只为了让"这个 run 期间换过几次代码"可查；无界增长没有意义。
+MAX_HISTORY = 50
+
+# 进程内的身份缓存。见模块说明：这是正确性要求——身份要贴近 import 时刻，而不是
+# 贴近当前 tick 时刻的磁盘状态。``None`` 表示尚未算过。
+_CACHE: dict[str, Any] | None = None
+
+
+def reset_cache() -> None:
+    """清空进程内身份缓存。
+
+    入：无。出：无。只给测试用——同一个进程里要验"代码变了"必须能重算，而生产
+    路径上重算就是这个模块要防的那个错。
+    """
+    global _CACHE
+    _CACHE = None
+
+
+def state_path(run_dir: Path) -> Path:
+    """入：``run_dir`` run 目录。出：身份记录文件路径。"""
+    return Path(run_dir) / _REL_PATH
+
+
+def compute() -> dict[str, Any]:
+    """算出当前进程实际 import 的那份 ``msagent`` 的身份（进程内只算一次）。
+
+    入：无。出：``{"code_id", "package", "files", "bytes"}``；算不出时 ``code_id``
+    为 :data:`UNKNOWN`。
+
+    哈希的是**安装位置**的 ``.py`` 内容，故同一份代码重装多少次身份不变，而换了
+    代码必变。相对路径一并入摘要——只哈希内容的话，挪动文件不改变身份。
+
+    结果缓存在进程内：首次调用应尽早发生（协调器构造时），此后即便磁盘上的文件被
+    换掉，返回的仍是贴近 import 时刻的那份身份。理由见模块说明。
+    """
+    global _CACHE
+    if _CACHE is None:
+        _CACHE = _compute_uncached()
+    return dict(_CACHE)
+
+
+def _compute_uncached() -> dict[str, Any]:
+    """入：无。出：现读磁盘算出的身份（不经缓存）。"""
+    try:
+        import msagent
+
+        root = Path(msagent.__file__).resolve().parent
+    except (ImportError, AttributeError, TypeError, OSError):
+        return {"code_id": UNKNOWN, "package": "", "files": 0, "bytes": 0}
+
+    digest = hashlib.sha256()
+    count = 0
+    total = 0
+    try:
+        paths = sorted(
+            path
+            for path in root.rglob("*.py")
+            if "__pycache__" not in path.parts and path.is_file()
+        )
+        for path in paths:
+            data = path.read_bytes()
+            digest.update(path.relative_to(root).as_posix().encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(data)
+            digest.update(b"\0")
+            count += 1
+            total += len(data)
+    except OSError:
+        # 读不下来就别给一个半成品摘要——那会与完整摘要不相等，表现为"代码变了"
+        return {"code_id": UNKNOWN, "package": str(root), "files": 0, "bytes": 0}
+
+    if not count:
+        return {"code_id": UNKNOWN, "package": str(root), "files": 0, "bytes": 0}
+    return {
+        "code_id": digest.hexdigest()[:16],
+        "package": str(root),
+        "files": count,
+        "bytes": total,
+    }
+
+
+def observe(run_dir: Path, *, now: str) -> dict[str, Any]:
+    """比对当前代码身份与该 run 上次记录的身份，变了就落一个分界点。
+
+    入：``run_dir`` run 目录、``now`` 当前时刻（ISO，与任务表同一来源）。
+    出：``{"code_id", "package", "files", "bytes", "since", "changed", "previous"}``；
+    ``since`` 是失败计数的起算时刻，``changed`` 表示本次调用是否观察到代码变化。
+
+    **记录文件不存在也算变化**，并同样落分界点。这不是图省事：文件缺失本身就是证据
+    ——这个 run 之前是由还没有本模块的代码驱动的，故代码必定换过。老 run 拉到新代码
+    后，此前那些由旧代码派出的失败因此被赦免一次；分界点之后的失败照常累积，三次
+    即阻塞，所以最坏情况是多试三次，而不是无限重试。
+
+    给一个全新的 run 设分界点无副作用——那时本来就没有历史失败可赦免。
+    """
+    current = compute()
+    path = state_path(run_dir)
+    previous: dict[str, Any] = {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            previous = loaded
+    except (OSError, json.JSONDecodeError):
+        previous = {}
+
+    prior_id = str(previous.get("code_id") or "")
+    changed = prior_id != current["code_id"]
+
+    if not changed:
+        return {
+            **current,
+            "since": str(previous.get("since") or ""),
+            "changed": False,
+            "previous": prior_id,
+        }
+
+    # 身份算不出来时不设分界点：此时无从判断代码是否真的换了，而降级方向是多算。
+    since = "" if current["code_id"] == UNKNOWN else now
+    history = previous.get("history")
+    history = list(history) if isinstance(history, list) else []
+    history.append({"code_id": current["code_id"], "at": now, "previous": prior_id})
+    record = {**current, "since": since, "history": history[-MAX_HISTORY:]}
+    try:
+        from msagent.tuner_orchestrator.state.artifacts import atomic_write_json
+
+        atomic_write_json(path, record)
+    except OSError:
+        # 记不下来不该挡住这个 tick：下次再记，代价只是分界点晚一点生效
+        pass
+    return {**current, "since": since, "changed": True, "previous": prior_id}
+
+
+def failures_since(rows: list[dict[str, Any]], since: str) -> list[dict[str, Any]]:
+    """从失败任务行里筛出分界点之后的那些。
+
+    入：``rows`` 失败任务行（须含 ``finished_at`` 或 ``created_at``）、``since``
+    起算时刻（空串表示全算）。出：计入失败计数的那些行。
+
+    时刻解析不了的行**计入**而不是跳过：解析失败说明这一行的时间信息不可信，而
+    不可信的时候要选严的那一侧。
+    """
+    if not since:
+        return list(rows)
+    boundary = _parse(since)
+    if boundary is None:
+        return list(rows)
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        stamp = _parse(str(row.get("finished_at") or row.get("created_at") or ""))
+        if stamp is None or stamp >= boundary:
+            kept.append(row)
+    return kept
+
+
+def describe(info: dict[str, Any]) -> str:
+    """入：:func:`compute` 或 :func:`observe` 的结果。出：给人看的多行文本。
+
+    覆盖范围写在输出里——这个身份只管包内的 ``.py``，而看到一串哈希的人会默认它
+    管全部代码。
+    """
+    lines = [
+        f"code_id : {info.get('code_id') or UNKNOWN}",
+        f"package : {info.get('package') or '未取到'}",
+        f"覆盖    : {info.get('files') or 0} 个 .py、{info.get('bytes') or 0} 字节"
+        "（只含包内 .py；skill 目录下的脚本不计入）",
+    ]
+    if info.get("code_id") == UNKNOWN:
+        lines.append("⚠ 身份算不出来——此时失败计数按全部历史累积，不会被赦免")
+    if "since" in info:
+        lines.append(f"失败计数起算: {info.get('since') or '该 run 全部历史'}")
+    if info.get("changed"):
+        lines.append(f"本次观察到代码变化（上一份 {info.get('previous') or '无'}）")
+    return "\n".join(lines)
+
+
+def _parse(value: str) -> datetime | None:
+    """入：``value`` ISO 时刻文本。出：:class:`datetime`；解析不了则为 None。"""
+    try:
+        return datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None

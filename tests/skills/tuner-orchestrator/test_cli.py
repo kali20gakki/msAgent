@@ -736,3 +736,51 @@ def test_resume_without_the_flag_does_not_inherit_auto_agent(tmp_path, capsys):
     intent_json = store.get_run().get("intent_json") or ""
     store.close()
     assert "auto_agent" not in intent_json
+
+
+# ---------------------------------------------------------------- code-id
+
+
+def test_code_id_prints_the_installed_identity(capsys):
+    """``code-id`` 打出当前进程实际 import 的那份代码的身份。
+
+    不带 run 目录：它问的是"跑着的是哪份代码"，与某个 run 无关。
+    """
+    assert dispatch(["tuner", "code-id"]) == 0
+    out = capsys.readouterr().out
+    assert "code_id" in out
+    assert "package" in out
+
+
+def test_code_id_expect_passes_on_present_text(capsys):
+    """断言命中装好的源码时退出码 0。
+
+    用例里拿的就是那段真机被绕过的防护——它必须能被这条命令确认在位。
+    """
+    code = dispatch(
+        ["tuner", "code-id", "--expect", 'if not plan.get("benchmark_command")']
+    )
+    assert code == 0
+    assert "✓" in capsys.readouterr().out
+
+
+def test_code_id_expect_fails_on_absent_text(capsys):
+    """断言未命中时退出码 1——**这条命令的全部意义在于能返回非零**。
+
+    返回 0 的版本等于没有这条命令：装错了也照样往下起进程。
+    """
+    assert dispatch(["tuner", "code-id", "--expect", "zzz-not-in-any-source"]) == 1
+    captured = capsys.readouterr()
+    assert "✗" in captured.out
+    assert "白跑" in captured.out + captured.err
+
+
+def test_code_id_json_lists_missing_expectations(capsys):
+    """JSON 形态把未命中的断言列出来，便于脚本判断。"""
+    code = dispatch(
+        ["tuner", "code-id", "--json", "--expect", "zzz-not-in-any-source"]
+    )
+    assert code == 1
+    data = json.loads(capsys.readouterr().out)
+    assert data["missing_expectations"] == ["zzz-not-in-any-source"]
+    assert data["code_id"] != "unknown"

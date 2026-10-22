@@ -1935,3 +1935,108 @@ def test_cap_message_names_the_count(tmp_path):
         assert detail.lstrip().startswith(pm.ATTRIBUTION)
     finally:
         coordinator.close()
+
+
+# ------------------------------------------------- 失败计数按代码版本分段
+
+
+def _seed_failed(store: Any, kind: str, phase: str, stamps: list[str]) -> None:
+    """入：``store`` 控制态、``kind`` 动作、``phase`` 阶段、``stamps`` 完成时刻。
+    出：无（直接写失败任务行）。
+
+    绕过派发层直接插行：这里要造的是**上一份代码留下的历史账**，而那份代码在本
+    进程里已经不存在了，没法用正常路径产生。
+    """
+    for index, stamp in enumerate(stamps):
+        store._conn.execute(
+            "INSERT INTO tasks (task_id, run_id, phase, round_no, kind, state,"
+            " created_at, finished_at) VALUES (?,?,?,?,?,'failed',?,?)",
+            (f"seed-{kind}-{index}", store.run_id, phase, 1, kind, stamp, stamp),
+        )
+    store._conn.commit()
+
+
+def test_old_failures_are_not_counted_after_code_change(tmp_path):
+    """换了代码，旧账不再算在新代码头上。
+
+    这是真机那次完整白跑的直接产物：四个 `op.baseline` 由不含防护的旧代码派出、
+    必然失败，而修好之后那 4 次仍压在计数里，使新代码第一次失败就立刻阻塞。
+    阈值要拦的是"再试多少次结果都一样"，**而这句话只在代码没变时为真**。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        _seed_failed(
+            coordinator.store,
+            "op.baseline",
+            pm.OPERATOR_TUNING,
+            [
+                "2026-10-22T04:16:35+00:00",
+                "2026-10-22T04:16:36+00:00",
+                "2026-10-22T04:16:37+00:00",
+                "2026-10-22T04:25:21+00:00",
+            ],
+        )
+        # 本进程构造时已落下分界点（该 run 此前没有身份记录 → 判为代码换过）
+        assert coordinator._code["changed"] is True
+        assert coordinator._code["since"]
+        counted = coordinator._repeated_failures(pm.OPERATOR_TUNING, 1, "op.baseline")
+        assert counted == 0, "分界点之前的失败应被赦免"
+    finally:
+        coordinator.close()
+
+
+def test_failures_after_the_boundary_still_count(tmp_path):
+    """赦免只针对分界点之前：之后的失败照常累积，护栏不被掏空。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        _seed_failed(
+            coordinator.store,
+            "op.baseline",
+            pm.OPERATOR_TUNING,
+            ["2026-10-22T04:16:35+00:00", "2099-01-01T00:00:00+00:00"],
+        )
+        counted = coordinator._repeated_failures(pm.OPERATOR_TUNING, 1, "op.baseline")
+        assert counted == 1
+    finally:
+        coordinator.close()
+
+
+def test_failures_all_count_when_identity_unchanged(tmp_path):
+    """身份没变时全部历史照算——代码没换就没有赦免的理由。"""
+    from msagent.tuner_orchestrator.state import codeid
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir(exist_ok=True)
+    (run_dir / "state").mkdir(parents=True, exist_ok=True)
+    codeid.state_path(run_dir).write_text(
+        json.dumps({**codeid.compute(), "since": ""}), encoding="utf-8"
+    )
+    coordinator = make_coordinator(tmp_path)
+    try:
+        assert coordinator._code["changed"] is False
+        _seed_failed(
+            coordinator.store,
+            "op.baseline",
+            pm.OPERATOR_TUNING,
+            ["2026-10-22T04:16:35+00:00", "2026-10-22T04:16:36+00:00"],
+        )
+        counted = coordinator._repeated_failures(pm.OPERATOR_TUNING, 1, "op.baseline")
+        assert counted == 2
+    finally:
+        coordinator.close()
+
+
+def test_code_change_is_recorded_as_an_event(tmp_path):
+    """代码变化落事件——否则"这个 run 期间换过代码"这件事只能靠回忆。
+
+    真机那次排查之所以要三轮，正是因为"派任务的是哪份代码"在账上没有记录。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        events = coordinator.store.events(event_type="code_change")
+        assert len(events) == 1
+        payload = events[0]["payload"]
+        assert payload["code_id"] != "unknown"
+        assert payload["failures_counted_since"]
+    finally:
+        coordinator.close()
