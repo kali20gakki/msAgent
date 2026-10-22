@@ -406,8 +406,10 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         description="提案本轮 TOP1 候选（形式校验由代码做，一轮只允许一个）",
         side_effects=("state_write",),
         evidence=("score_pct", "shapes_topn", "capability"),
-        # 执行器的原话："缺少算子名，不知道选中哪个候选"
-        args=("op",),
+        # 执行器的原话："缺少算子名，不知道选中哪个候选"。dsl 一并要求：选中即
+        # 承诺用哪条工具链，而 schema 只管"选中时须单值"、不管"是否存在"——真机上
+        # 选中的那条 dsl 是 None，校验过了而后面每一步都少这个事实。
+        args=("op", "dsl"),
     ),
     _m(
         "op.plan",

@@ -408,7 +408,8 @@ def test_three_steps_compose_into_a_gate_passing_pool(tmp_path):
             "shapes_topn": [["8,157", "int64"]],
         },
     ).ok
-    assert run_proposal(proposal.select, run_dir, deps, {"op": OP}).ok
+    # 选中要带 dsl：选中即承诺用哪条工具链
+    assert run_proposal(proposal.select, run_dir, deps, {"op": OP, "dsl": "triton"}).ok
 
     inputs = freeze_predicate_inputs(run_dir, pm.ATTRIBUTION, 1)
     assert inputs["hotspots_present"] and inputs["hotspots_schema_ok"]
@@ -438,7 +439,8 @@ def test_analyze_merge_does_not_clobber_later_steps(tmp_path):
         deps,
         {"op": OP, "source_path": "/src/x.py", "shapes_topn": [["8,157", "int64"]]},
     ).ok
-    assert run_proposal(proposal.select, run_dir, deps, {"op": OP}).ok
+    # 选中要带 dsl：选中即承诺用哪条工具链
+    assert run_proposal(proposal.select, run_dir, deps, {"op": OP, "dsl": "triton"}).ok
 
     # 再提一次：占比更新了，但定位与选中要保住
     assert run_proposal(
@@ -516,3 +518,33 @@ def test_malformed_candidates_are_refused_with_field_errors(tmp_path):
     assert result.ok is False
     assert "score_pct" in (result.error or "") or "source" in (result.error or "")
     assert not (run_dir / "round-1" / "hotspots.json").exists()
+
+
+def test_select_records_the_toolchain(tmp_path):
+    """选中时必须定下工具链，且它真的落进候选池。
+
+    schema 只要求"选中候选的 dsl 须单值"而**不要求它存在** —— 真机上选中的那条
+    `dsl` 是 None：校验过了、AT 门禁也不查，而它一路流到 scope.json、折算报告与
+    机制选择里都是空的。谁也不报错，只是后面每一步都少一个本该知道的事实。
+    """
+    from msagent.tuner_orchestrator.executors import proposal
+
+    run_dir, deps = attribution_run(tmp_path)
+    run_proposal(
+        proposal.analyze,
+        run_dir,
+        deps,
+        {
+            "scope": "x",
+            "non_operator": False,
+            "candidates": [{"op": OP, "source": "vllm-ascend", "score_pct": 13.3}],
+        },
+    )
+    refused = run_proposal(proposal.select, run_dir, deps, {"op": OP})
+    assert refused.ok is False and "dsl" in (refused.error or "")
+
+    assert run_proposal(proposal.select, run_dir, deps, {"op": OP, "dsl": "triton"}).ok
+    pool = json.loads(
+        (run_dir / "round-1" / "hotspots.json").read_text(encoding="utf-8")
+    )
+    assert pool["candidates"][0]["dsl"] == "triton"

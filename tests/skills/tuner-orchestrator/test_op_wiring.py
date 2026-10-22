@@ -142,14 +142,31 @@ def test_other_handoff_phases_stay_handoff():
 # ------------------------------------------------- 子状态机驱动规划
 
 
-def test_baseline_is_planned_first(tmp_path):
-    """初始子状态派 op.baseline。"""
-    assert planned(tmp_path) == ["op.baseline"]
+PLAN_WITH_BENCH = {
+    "msopprof_args": ["--kernel-name", OP],
+    "benchmark_command": ["python", "bench.py"],
+    "timing_regex": r"kernel_avg_us=([0-9.]+)",
+}
+
+
+def test_baseline_waits_for_the_proposed_benchmark_command(tmp_path):
+    """基准命令未提案时不派基线。
+
+    与采集、精度那两步同一条规则。真机验过漏掉它的后果：进 OPERATOR_TUNING 后
+    op.baseline 连失败 4 次然后阻塞，而那 4 次**全都不可能成功**——agent 还没被
+    调起提 op.plan，参数永远不会到。派一个必然失败的任务只是把它重复到失败上限。
+    """
+    assert planned(tmp_path) == []
+
+
+def test_baseline_is_planned_once_the_command_is_proposed(tmp_path):
+    """提案给了基准命令与读法之后派 op.baseline。"""
+    assert planned(tmp_path, plan=PLAN_WITH_BENCH) == ["op.baseline"]
 
 
 def test_baseline_carries_the_real_shapes(tmp_path):
     """基线任务的 shape 取自选中候选的实际调用值，不是 smoke shape。"""
-    run_dir = seed(tmp_path)
+    run_dir = seed(tmp_path, plan=PLAN_WITH_BENCH)
     coordinator = coordinator_for(run_dir)
     try:
         inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001

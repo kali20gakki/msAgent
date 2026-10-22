@@ -52,6 +52,7 @@ SAMPLE_ARGS: dict[str, object] = {
     "candidates": [{"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}],
     "non_operator": False,
     "op": "demo_op",
+    "dsl": "triton",
     "source_path": "/src/demo.py",
     "shapes_topn": [["8,157", "int64"]],
     "msopprof_args": ["--kernel-name", "demo_op"],

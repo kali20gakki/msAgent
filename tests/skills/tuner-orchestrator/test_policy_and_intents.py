@@ -325,6 +325,7 @@ def test_fingerprint_ignores_evidence_order():
 # 新增必填项时悄悄过期，而真机已经验过"门禁不查 args"的后果——三条提案门禁全收、
 # 执行器全拒、agent 侧 denied 为 0。
 SAMPLE_ARGS: dict[str, object] = {
+    "dsl": "triton",
     "scope": "rank0 decode",
     "candidates": [{"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}],
     "non_operator": False,

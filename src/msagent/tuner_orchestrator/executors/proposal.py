@@ -252,8 +252,8 @@ def locate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 def select(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """把某个候选标记为本轮选中。
 
-    入：``context.task.params`` 需含 ``op``；支持 ``selection_rationale``、
-    ``round_no``。
+    入：``context.task.params`` 需含 ``op`` 与 ``dsl``（ascendc | triton | torch）；
+    支持 ``selection_rationale``、``round_no``。
     出：更新 ``round-N/hotspots.json``。
 
     **"一轮只许一个 selected"由此处保证，而非事后校验。** 写入前先把已有的 selected
@@ -264,6 +264,14 @@ def select(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     op = str(params.get("op") or "")
     if not op:
         return failed("缺少算子名，不知道选中哪个候选", ERROR_CONTRACT)
+
+    if not params.get("dsl"):
+        return failed(
+            "缺少 dsl（ascendc | triton | torch）——选中即承诺用哪条工具链，"
+            "编译与机制选择都据它走。schema 不强制它存在，故这里拦住：空着不报错，"
+            "但后面每一步都少一个本该知道的事实",
+            ERROR_CONTRACT,
+        )
 
     path, data = _hotspots(deps, params)
     if data is None:
@@ -282,6 +290,11 @@ def select(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             item["status"] = "pending"
             demoted.append(item.get("op"))
     target["status"] = "selected"
+    # **选中即承诺用哪条工具链。** schema 只要求"选中候选的 dsl 须单值"而不要求它
+    # 存在，于是真机上选中的那条 dsl 是 None——校验过了、AT 门禁也不查，但它一路
+    # 流到 scope.json、折算报告与机制选择里都是空的。谁也不报错，只是后面每一步
+    # 都少一个它本该知道的事实。
+    target["dsl"] = params["dsl"]
     if params.get("selection_rationale"):
         target["selection_rationale"] = params["selection_rationale"]
 

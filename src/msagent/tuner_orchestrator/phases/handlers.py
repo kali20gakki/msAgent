@@ -414,6 +414,17 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
     base = {"op": op, "round_no": context.round_no}
 
     if state == om.OP_BASELINE and not context.done("op.baseline"):
+        # **基准命令未提案时不派基线**，与采集、精度那两步同一条规则：参数由提案给
+        # 的动作，参数没到就不该派——派了也只是把同一个必然失败重复到失败上限。
+        #
+        # 这处对称性是我漏的：写这段时基线还不需要提案参数（当时以为 result_saver
+        # 会自己测），改成"先跑基准命令再记录"之后它就需要了，而这个判断没跟着加。
+        # 真机表现是进 OPERATOR_TUNING 后 op.baseline 连失败 4 次然后阻塞，而那
+        # 4 次全都不可能成功——agent 根本还没被调起提 op.plan。
+        if not plan.get("benchmark_command") or not (
+            plan.get("timing_regex") or plan.get("timing_json_field")
+        ):
+            return []  # 规划不出 → 混合通道据此调起 agent 提 op.plan
         return [
             context.task(
                 "op.baseline",
