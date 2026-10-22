@@ -2160,3 +2160,85 @@ def test_invocation_cap_is_scoped_to_the_code_version(tmp_path):
         assert runner.requests, "旧账被赦免后应当真的起得来"
     finally:
         coordinator.close()
+
+
+def test_prompt_and_coordinator_agree_on_the_invocation_count(tmp_path):
+    """**同一个数只能有一个答案。**
+
+    真机验出的后果：协调器按代码版本分段算出 `attempt: 1`，而提示词渲染"第 5 次、
+    还剩 0 次"（数的是全部历史）——于是 agent 收到"这是最后一次、不要再做准备工作"，
+    而它实际还有两次额度。这个数会直接改变它的行为（放弃准备去硬提一条提案），
+    所以不是显示问题。
+
+    这条用例把两处钉在一起：协调器用来定 attempt 的那个计数，必须等于提示词渲染
+    用的那个。
+    """
+    from msagent.tuner_orchestrator.agents.projection import project
+
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        # 分界点之前的旧账：协调器与提示词都该忽略它们
+        for _ in range(5):
+            coordinator.store._conn.execute(
+                "INSERT INTO events (run_id, ts, type, phase, round_no, payload_json)"
+                " VALUES (?,?,?,?,?,?)",
+                (
+                    coordinator.run_id,
+                    "2026-10-22T04:16:35+00:00",
+                    "agent_invoked",
+                    pm.ATTRIBUTION,
+                    1,
+                    "{}",
+                ),
+            )
+        coordinator.store._conn.commit()
+
+        projected = project(
+            coordinator.run_dir,
+            phase=pm.ATTRIBUTION,
+            round_no=1,
+            store=coordinator.store,
+        )
+        assert projected.invocations_used == coordinator._agent_invocations(
+            pm.ATTRIBUTION, 1
+        )
+        assert projected.invocations_used == 0
+    finally:
+        coordinator.close()
+
+
+def test_the_previous_note_survives_a_code_change(tmp_path):
+    """额度按代码版本重算，但上次留下的工作计划不随之消失——这处不对称是有意的。
+
+    额度是一道防"同一份代码反复调起而毫无进展"的护栏；而 agent 上次写出来的脚本与
+    它的计划不会因为控制面升级而失效。按分界点过滤它等于每次升级都让它从头再来，
+    而那恰好是这一节要消除的事。
+    """
+    from msagent.tuner_orchestrator.agents.projection import project
+
+    coordinator = agent_coordinator(tmp_path, FakeRunner())
+    try:
+        coordinator.store._conn.execute(
+            "INSERT INTO events (run_id, ts, type, phase, round_no, payload_json)"
+            " VALUES (?,?,?,?,?,?)",
+            (
+                coordinator.run_id,
+                "2026-10-22T04:16:35+00:00",
+                "agent_finished",
+                pm.ATTRIBUTION,
+                1,
+                json.dumps({"last_message": "驱动脚本已落盘，下次自验后提案"}),
+            ),
+        )
+        coordinator.store._conn.commit()
+        projected = project(
+            coordinator.run_dir,
+            phase=pm.ATTRIBUTION,
+            round_no=1,
+            store=coordinator.store,
+        )
+        assert projected.invocations_used == 0, "额度应已重算"
+        assert "驱动脚本已落盘" in projected.last_note, "工作计划不该被一起清掉"
+    finally:
+        coordinator.close()

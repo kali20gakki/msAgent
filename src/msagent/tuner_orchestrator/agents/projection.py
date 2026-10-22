@@ -507,13 +507,42 @@ def _from_store(proj: StateProjection, store: StateStore) -> None:
 
     # 本阶段本轮的调起次数与上一次的收尾说明。**只取本阶段本轮的**：别的阶段留下的
     # 收尾说明与此刻无关，而无关的上下文会被当成指示。
-    invoked = [
-        row
-        for row in store.events(event_type="agent_invoked")
-        if row.get("phase") == proj.phase
-        and int(row.get("round_no") or 0) == proj.round_no
-    ]
+    #
+    # **次数必须按代码版本分段**，与协调器那边同一个分界点（``state/code_id.json``
+    # 的 ``since``）。第一版漏了这一步，于是同一个数有了两个答案：协调器算出
+    # ``attempt: 1``（分段后），而提示词渲染"第 5 次、还剩 0 次"（全部历史）——真机
+    # 上 agent 因此收到"这是最后一次、不要再做准备工作"，而实际它还有两次额度。
+    # 这个数会直接改变它的行为，所以不是显示问题。
+    from msagent.tuner_orchestrator.state import codeid
+
+    since = ""
+    record = _json(codeid.state_path(proj.run_dir))
+    if isinstance(record, dict):
+        since = str(record.get("since") or "")
+        # **装了新版之后要立刻算对，而不是等下一次 resume。** 落盘的分界点是上一次
+        # 运行时记下的；``handoff-prompt`` 不构造协调器（它承诺不改动任何状态），
+        # 故身份变了它读到的仍是旧分界点，于是又会多算。此处现读一次身份：不一致就
+        # 按"此刻"算——这与协调器下次观察时会写下的值等价，但不落盘。
+        current = codeid.compute().get("code_id")
+        if current != codeid.UNKNOWN and record.get("code_id") != current:
+            from datetime import datetime, timezone
+
+            since = datetime.now(timezone.utc).isoformat()
+    invoked = codeid.rows_since(
+        [
+            row
+            for row in store.events(event_type="agent_invoked")
+            if row.get("phase") == proj.phase
+            and int(row.get("round_no") or 0) == proj.round_no
+        ],
+        since,
+        keys=("ts",),
+    )
     proj.invocations_used = len(invoked)
+    # **收尾说明不按分界点过滤，这处不对称是有意的。** 额度是一道护栏，它要防的是
+    # "同一份代码反复调起而毫无进展"，故换了代码就重新起算；而上次留下的工作计划与
+    # 它写出来的文件不会因为控制面升级而消失。按分界点过滤它等于每次升级都让 agent
+    # 从头再来一遍，而那恰好是这一节要消除的事。
     # 被接纳但执行失败的提案：只取本阶段本轮、且确实由提案路由出来的任务
     # （``origin`` 为 agent）。协调器直派的任务失败与提案方无关，混进来会让它去改
     # 一件它改不了的事。

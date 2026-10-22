@@ -1114,3 +1114,50 @@ def test_environment_failures_are_marked_as_not_the_proposals_fault(tmp_path):
         assert "重提同样" in text
     finally:
         store.close()
+
+
+def test_count_is_right_immediately_after_an_install(tmp_path):
+    """装了新版之后立刻就要算对，不必等下一次 resume 落新分界点。
+
+    `handoff-prompt` 不构造协调器（它承诺不改动任何状态），故它读到的是上一次运行
+    记下的分界点。真机上就是这么多算的：装完之后渲染出"第 5 次、还剩 0 次"，而协调器
+    真实调起时是 `attempt: 1`。
+    """
+    import json as _json_mod
+
+    from msagent.tuner_orchestrator.state import codeid
+    from msagent.tuner_orchestrator.state.store import StateStore
+
+    run_dir = _seed_operator_run(tmp_path)
+    # 落一份"上一版代码"的身份记录，分界点在很久以前
+    path = codeid.state_path(run_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        _json_mod.dumps({"code_id": "oldoldoldoldold", "since": "2026-01-01T00:00:00+00:00"}),
+        encoding="utf-8",
+    )
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="demo")
+    try:
+        for _ in range(5):
+            store._conn.execute(
+                "INSERT INTO events (run_id, ts, type, phase, round_no, payload_json)"
+                " VALUES (?,?,?,?,?,?)",
+                (
+                    store.run_id,
+                    "2026-02-01T00:00:00+00:00",
+                    "agent_invoked",
+                    pm.OPERATOR_TUNING,
+                    1,
+                    "{}",
+                ),
+            )
+        store._conn.commit()
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        assert proj.invocations_used == 0, "身份已变，旧账不该计入"
+        # 且没有写盘——那个命令承诺不改动状态
+        assert _json_mod.loads(path.read_text(encoding="utf-8"))["code_id"] == (
+            "oldoldoldoldold"
+        )
+    finally:
+        store.close()
