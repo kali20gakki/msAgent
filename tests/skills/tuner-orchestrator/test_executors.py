@@ -42,6 +42,9 @@ class FakeScripts:
     def __init__(self, behaviors: dict[str, Any] | None = None) -> None:
         self.behaviors = behaviors or {}
         self.calls: list[tuple[str, list[str]]] = []
+        # run_command 的 cwd 逐次记录：git 跑在哪个目录是批次 4 的要害——
+        # 跑错目录的 `git checkout -- .` 会丢掉真实工程仓的改动
+        self.command_cwds: list[str | None] = []
         self.spawned: list[tuple[str, list[str]]] = []
         self.python = sys.executable
 
@@ -84,6 +87,25 @@ class FakeScripts:
         if handler is None:
             return 0, "", ""
         return handler(command, None)
+
+    def run_command(
+        self,
+        command: Any,
+        *,
+        cwd: Any = None,
+        env: Any = None,
+        timeout_sec: Any = None,
+    ) -> ScriptResult:
+        """出：非 skill 命令（git 等）的结果。
+
+        行为与 :meth:`_executor` 共用同一套 ``<direct>`` 预设，故既有用例按
+        ``("<direct>", 命令)`` 读调用记录的写法不变。
+        """
+        self.command_cwds.append(str(cwd) if cwd is not None else None)
+        returncode, stdout, stderr = self._executor(
+            list(command), cwd=cwd, env=env, timeout=timeout_sec
+        )
+        return ScriptResult(returncode, stdout, stderr, 0.0, command=list(command))
 
 
 class FakeProcess:

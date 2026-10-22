@@ -147,6 +147,7 @@ def render_role(proj: StateProjection, role: str) -> str:
         "",
     ]
     lines += _section_skills(proj)
+    lines += _section_pending(proj)
     lines += _section_proposable(proj)
     lines += _section_facts(proj)
     lines += _section_history(proj)
@@ -283,6 +284,44 @@ def _section_deliverable(proj: StateProjection) -> list[str]:
         "```bash",
         f"msagent tuner resume {proj.run_dir}",
         "```",
+        "",
+    ]
+    return lines
+
+
+def _section_pending(proj: StateProjection) -> list[str]:
+    """入：``proj`` 投影。出："控制面在等什么"一节（提案模式用）。
+
+    **这一节是本次调起的目标，所以放在最前面。** 真机上 operator 两次都没动起来：
+    一次跑了 62 步 0 提案（不知道怎么调），一次取了一遍 state 就收手（`turns: 11`、
+    `ok: true`、无 error）。第二次的原因在提示词里——它读得到"本阶段可提案的动作有
+    哪三个"，读不到"控制面此刻正等着其中哪一条"。可提案清单回答的是**权限**问题，
+    而它需要的是**下一步**。
+
+    内容取自 ``op_machine.pending_proposal``，与规划器同源：那个函数既决定"派不派
+    确定性任务"，也决定这里渲染什么。所以不会出现"规划器拦住了而提示词没说在等
+    什么"——那正是上一次的形状。
+    """
+    if not proj.pending_action:
+        return []
+    lines = [
+        "## 控制面此刻在等什么（这就是本次调起要做的事）",
+        "",
+        f"当前子状态：`{proj.op_state or '未记录'}`。",
+        "",
+        f"**控制面在等一条 `{proj.pending_action}` 提案**，缺这些参数：",
+        "",
+    ]
+    lines += [f"- `{item}`" for item in proj.pending_missing]
+    lines += [
+        "",
+        f"为什么卡在这儿：{proj.pending_why}。",
+        "",
+        "**没有这条提案，控制面一个任务都派不出来**——它不会自己往下走，也不会再提醒"
+        "你一次。所以本次调起要以提交这条提案收尾：只取事实而不提案等于没有进展，"
+        "而你结束之后流程就停在原地。",
+        "",
+        "取事实（`REQUEST`）是手段不是目的。确实缺判断依据时先取，取完就提。",
         "",
     ]
     return lines

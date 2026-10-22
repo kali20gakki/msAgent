@@ -1630,6 +1630,8 @@ class FakeRunner:
         self.ok = ok
         self.raises = raises
         self.requests: list[Any] = []
+        # 结束语。默认空串——绝大多数用例不关心它，而默认给内容会让"没记"也看起来对
+        self.last_message = ""
 
     def __call__(self, request):
         from msagent.tuner_orchestrator.agents import registry as reg
@@ -1651,6 +1653,7 @@ class FakeRunner:
             accepted=accepted,
             denied=denied,
             error="" if self.ok else "假失败",
+            last_message=self.last_message,
         )
 
 
@@ -2038,5 +2041,43 @@ def test_code_change_is_recorded_as_an_event(tmp_path):
         payload = events[0]["payload"]
         assert payload["code_id"] != "unknown"
         assert payload["failures_counted_since"]
+    finally:
+        coordinator.close()
+
+
+def test_agent_finished_records_the_closing_message(tmp_path):
+    """agent 的结束语要落进 ``agent_finished`` 事件。
+
+    不记它的代价真机付过：operator 跑了 11 步、提了 1 条 REQUEST、`ok: true`、
+    无 error 就收手，而"它为什么认为自己做完了"在全部产物里无从回答——消息列表
+    此前只被用来数长度。计数说得出做了多少，说不出它在想什么，而早停是个想法问题。
+    """
+    runner = FakeRunner()
+    runner.last_message = "我已取得状态，没有需要我做的事。"
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        coordinator.tick()
+        events = coordinator.store.events(event_type="agent_finished")
+        assert events, "没有调起记录"
+        assert events[-1]["payload"]["last_message"] == runner.last_message
+    finally:
+        coordinator.close()
+
+
+def test_closing_message_is_truncated_from_the_tail(tmp_path):
+    """超长结束语截断后入账，且取**尾部**——收手的理由在最后一段，不在开头。"""
+    from msagent.tuner_orchestrator.coordinator import AGENT_MESSAGE_CHARS
+
+    runner = FakeRunner()
+    runner.last_message = "开头" + "x" * (AGENT_MESSAGE_CHARS * 2) + "结尾在这里"
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        coordinator.tick()
+        recorded = coordinator.store.events(event_type="agent_finished")[-1]["payload"][
+            "last_message"
+        ]
+        assert len(recorded) == AGENT_MESSAGE_CHARS
+        assert recorded.endswith("结尾在这里")
+        assert "开头" not in recorded
     finally:
         coordinator.close()

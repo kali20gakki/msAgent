@@ -38,9 +38,11 @@ __all__ = [
     "MAX_PROFILE_RETRIES",
     "OpDecision",
     "OpReason",
+    "PendingProposal",
     "decide_next_op_state",
     "freeze_op_inputs",
     "is_legal_op_transition",
+    "pending_proposal",
 ]
 
 # ---------------------------------------------------------------- 状态
@@ -655,3 +657,107 @@ def _any_csv(directory: Any) -> bool:
         )
     except OSError:
         return False
+
+
+# ---------------------------------------------------------------- 在等什么
+
+
+@dataclass(frozen=True)
+class PendingProposal:
+    """控制面此刻在等的那一条提案。
+
+    ``action`` 动作名；``missing`` 缺的参数名（已带"或"关系的组合文本）；
+    ``why`` 为什么缺了它这一步就走不了——给 agent 看的，不是给日志看的。
+    """
+
+    action: str
+    missing: tuple[str, ...]
+    why: str
+
+
+def pending_proposal(
+    inputs: dict[str, Any], *, bound_analyzed: bool
+) -> PendingProposal | None:
+    """算出控制面此刻在等哪一条提案。
+
+    入：``inputs`` 阶段级冻结输入（需 ``op_state``、``op_plan``）、``bound_analyzed``
+    初筛任务是否已完成。出：:class:`PendingProposal`；无所等待（确定性任务可派）
+    时为 None。
+
+    ``bound_analyzed`` 做成**必填关键字**而不是从 ``inputs`` 里取：那个事实不在冻结
+    输入的白名单里（它是任务状态，不是产物），凭空去 ``inputs.get`` 就是又造一个
+    "读一个没人写的东西"。必填则没有调用方能忘记给。
+
+    **这是规划器与提示词的共同事实源。** 规划器据它决定"派不派任务"，提示词据它
+    渲染"你现在该提什么"。分成两份实现的代价真机付过两次：一次是规划器拦住了而提示词
+    没说要什么，agent 跑了 62 步 0 提案；一次是 agent 取了一遍 state 就收手——**它从
+    提示词里读不出控制面在等它**，而控制面也不会主动说。
+
+    两处判断必须同源，否则会漂移成"规划器要 A 而提示词说给 B"，那种不一致不报错：
+    提案照样被接纳、任务照样不被派，双方各自等对方。
+    """
+    state = str(inputs.get("op_state") or OP_BASELINE)
+    plan = inputs.get("op_plan") or {}
+    if not isinstance(plan, dict):
+        plan = {}
+
+    if state == OP_BASELINE:
+        missing: list[str] = []
+        if not plan.get("benchmark_command"):
+            missing.append("benchmark_command")
+        if not (plan.get("timing_regex") or plan.get("timing_json_field")):
+            missing.append("timing_regex 或 timing_json_field（二选一）")
+        if not missing:
+            return None
+        return PendingProposal(
+            action="op.plan",
+            missing=tuple(missing),
+            why=(
+                "基线由控制面跑你给的基准命令再记录，result_saver 只记录不测量。"
+                "没有命令与耗时读法就建不了不可变基线，而后续每一轮都以它为比较基准，"
+                "所以整段算子调优会停在这里"
+            ),
+        )
+
+    if state == OP_PROFILE:
+        if plan.get("msopprof_args"):
+            return None
+        return PendingProposal(
+            action="op.plan",
+            missing=("msopprof_args",),
+            why=(
+                "采集参数由你给、采集由控制面执行（度量主权）。"
+                "控制面不替你构造参数——猜错的采集窗口会产出一份看似正常的无用交付件"
+            ),
+        )
+
+    if state == BOUND_ANALYSIS:
+        # 初筛是确定性的，由协调器直派；初筛完才轮到证据化判定
+        if not bound_analyzed:
+            return None
+        return PendingProposal(
+            action="op.bound_verdict",
+            missing=("bound", "evidence", "confidence"),
+            why="初筛只给候选方向；要进到改动那一步须有带反证与置信度的判定",
+        )
+
+    if state == CANDIDATE_EDIT:
+        return PendingProposal(
+            action="op.edit",
+            missing=("diff", "variable"),
+            why="机制选择与改动全是判断类，控制面不替你改代码；单变量那一项另记",
+        )
+
+    if state == OP_ACCURACY:
+        if plan.get("accuracy_command"):
+            return None
+        return PendingProposal(
+            action="op.plan",
+            missing=("accuracy_command", "accuracy_covers"),
+            why=(
+                "容差只能来自工程现有测试，控制面不替你构造精度命令。"
+                "缺它精度那一步不会被规划，而算子级收益判不了"
+            ),
+        )
+
+    return None

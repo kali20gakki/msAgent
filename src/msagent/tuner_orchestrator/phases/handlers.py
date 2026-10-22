@@ -421,9 +421,11 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         # 会自己测），改成"先跑基准命令再记录"之后它就需要了，而这个判断没跟着加。
         # 真机表现是进 OPERATOR_TUNING 后 op.baseline 连失败 4 次然后阻塞，而那
         # 4 次全都不可能成功——agent 根本还没被调起提 op.plan。
-        if not plan.get("benchmark_command") or not (
-            plan.get("timing_regex") or plan.get("timing_json_field")
-        ):
+        #
+        # 判断本身在 ``om.pending_proposal``：**提示词渲染"你现在该提什么"读的是
+        # 同一个函数**。此前这里拦住了而提示词没说在等什么，于是 agent 取了一遍
+        # state 就收手——两边各自等对方，而谁都不报错。
+        if om.pending_proposal(context.inputs, bound_analyzed=False) is not None:
             return []  # 规划不出 → 混合通道据此调起 agent 提 op.plan
         return [
             context.task(
@@ -457,7 +459,7 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
 
     if state == om.OP_PROFILE:
         # 采集参数由提案给出；没有就先让 agent 提 op.plan，不替它构造
-        if not plan.get("msopprof_args"):
+        if om.pending_proposal(context.inputs, bound_analyzed=False) is not None:
             return []
         attempts = context.count("op.msopprof")
         if attempts <= int(context.inputs.get("op_profile_retries") or 0):
@@ -489,7 +491,7 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
 
     if state == om.OP_ACCURACY and not context.done("op.accuracy"):
         command = plan.get("accuracy_command")
-        if not command:
+        if om.pending_proposal(context.inputs, bound_analyzed=False) is not None:
             return []  # 容差只能来自工程现有测试，不替它构造命令
         return [
             context.task(

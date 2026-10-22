@@ -202,6 +202,41 @@ class ScriptRunner:
 
     # ------------------------------------------------------------ 执行
 
+    def run_command(
+        self,
+        command: Sequence[str],
+        *,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        timeout_sec: float | None = 300.0,
+    ) -> ScriptResult:
+        """运行一条**非 skill 脚本**的命令（git 等）。
+
+        入：``command`` 完整命令行、``cwd`` 工作目录、``env`` 追加的环境变量（与当前
+        环境合并）、``timeout_sec`` 超时秒数。出：:class:`ScriptResult`（``output``
+        恒为 None——这类命令不写 JSON 产物）。
+
+        存在的理由是此前只有 :meth:`run`：回退执行器要跑 ``git checkout``，于是直接
+        取了私有的 ``_executor`` 并挂了一行 ``noqa``。批次 4 要跑六七条 git 命令，
+        把那个形状复制下去的代价是**替换执行入口的测试会漏掉这些调用**——私有访问
+        绕过的不只是封装，还有同一个替换点。
+        """
+        merged = {**os.environ, **env} if env else None
+        started = time.monotonic()
+        returncode, stdout, stderr = self._executor(
+            list(command),
+            cwd=str(cwd) if cwd else None,
+            env=merged,
+            timeout=timeout_sec,
+        )
+        return ScriptResult(
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            elapsed_sec=time.monotonic() - started,
+            command=list(command),
+        )
+
     def run(
         self,
         skill: str,

@@ -6,7 +6,8 @@
 
 **互斥规则**（``CONFLICTS``）：声明冲突关系的资源不能同时被不同任务持有。例如
 benchmark 与 profiling 都需要独占服务与计算卡，不能并行——否则两者互相干扰，
-测出的数字都不可信。
+测出的数字都不可信。**同名资源无需出现在互斥表里：它本来就独占**，空的冲突集只表示
+"持有它不额外阻塞别的资源"。
 
 **租约超时**：每个租约带 TTL，持有者进程异常退出时由 Reconciler 回收，不会永久
 占用。TTL 为 0 表示不限时（如长时间的算子编译）。
@@ -25,13 +26,24 @@ __all__ = ["CONFLICTS", "KNOWN_RESOURCES", "Lease", "LeaseBusy", "ResourceManage
 
 KNOWN_RESOURCES: tuple[str, ...] = ("service", "npu", "port", "worktree")
 
-# 互斥关系：键资源被占用时，值中的资源也不能被其他任务获取
+# 互斥关系：键资源被占用时，值中的资源也不能被其他任务获取。
+#
+# **空集不表示"该资源可并发持有"。** 同名资源本来就独占——``_first_conflict`` 先查
+# ``holder_of(resource)`` 自身。空集只说"持有它不额外阻塞别的资源"。这条写在这里是
+# 因为它曾被误读：worktree 旁边原本的注释是"代码副本可以并行持有多个"，而实现从来
+# 不是那样，连那条用例的断言都写的是互斥——只有名字和注释在说可并行。
 CONFLICTS: dict[str, frozenset[str]] = {
     # 服务与计算卡是同一套物理资源的两面：跑 benchmark 时不能同时采 profiling
     "service": frozenset({"npu"}),
     "npu": frozenset({"service"}),
     "port": frozenset(),
-    # 代码副本可以并行持有多个（不同算子各自一份）
+    # 本 run 的代码工作树**只有一个**，这里的独占正是要依赖的：它把写 patch 与
+    # 回滚串起来，而"patch 打了一半时回滚"是 state/observe.py 的
+    # patch_half_applied 要善后的那种局面。
+    #
+    # 不与 npu 互斥是有意的：写文件本身不扰动正在跑的测量，扰动测量的是**重新编译
+    # 安装**。所以回灌阶段的重建动作必须自己声明 npu——批次 5 加那个动作时这是硬
+    # 要求，漏了就会出现"一边重建一边测量"而数字看起来仍然正常。
     "worktree": frozenset(),
 }
 

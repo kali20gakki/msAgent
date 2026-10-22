@@ -763,3 +763,138 @@ def test_proposal_prompt_states_how_to_call_the_write_tool(tmp_path):
             assert "intent_type" in text, f"{phase}：没给出 intent_type 这一层"
     finally:
         store.close()
+
+
+# ------------------------------------------------- 控制面在等什么
+
+
+def _seed_operator_run(tmp_path, *, plan: dict | None = None, op_state: str = ""):
+    """入：``tmp_path``、``plan`` 落盘的计划、``op_state`` 子状态。
+    出：已预置选中候选的 run 目录。
+    """
+    import json
+
+    run_dir = tmp_path / "run-ot"
+    (run_dir / "round-1").mkdir(parents=True, exist_ok=True)
+    (run_dir / "state").mkdir(parents=True, exist_ok=True)
+    (run_dir / "round-1" / "hotspots.json").write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {
+                        "op": "AscendMLA",
+                        "source": "vllm-ascend",
+                        "dsl": "triton",
+                        "score_pct": 31.2,
+                        "status": "selected",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    if op_state:
+        (run_dir / "state" / "op-r1.json").write_text(
+            json.dumps({"op_state": op_state}), encoding="utf-8"
+        )
+    if plan is not None:
+        tuning = run_dir / "round-1" / "tuning" / "AscendMLA"
+        tuning.mkdir(parents=True, exist_ok=True)
+        (tuning / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    return run_dir
+
+
+def test_projection_reports_what_the_control_plane_awaits(tmp_path):
+    """没有 plan 时投影要指出控制面在等 op.plan，并列出缺的参数。
+
+    真机上 operator 取了一遍 state 就收手（`turns: 11`、`ok: true`、无 error）：
+    它读得到"本阶段可提案的动作有哪三个"，读不到"控制面此刻正等其中哪一条"。
+    可提案清单回答的是**权限**，而它需要的是**下一步**。
+    """
+    proj = project(_seed_operator_run(tmp_path), phase=pm.OPERATOR_TUNING, round_no=1)
+    assert proj.op_state == "OP_BASELINE"
+    assert proj.pending_action == "op.plan"
+    assert "benchmark_command" in proj.pending_missing
+    assert any("timing_regex" in item for item in proj.pending_missing)
+    assert proj.pending_why
+
+
+def test_projection_awaits_nothing_once_the_plan_is_complete(tmp_path):
+    """计划齐备后就不再说"在等提案"——此时该派的是确定性任务。"""
+    run_dir = _seed_operator_run(
+        tmp_path, plan={"benchmark_command": "pytest -q", "timing_regex": r"(\d+)us"}
+    )
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1)
+    assert proj.pending_action == ""
+
+
+def test_pending_section_is_rendered_before_the_action_list(tmp_path):
+    """"在等什么"要排在可提案清单之前——它是本次调起的目标，不是补充说明。"""
+    proj = project(_seed_operator_run(tmp_path), phase=pm.OPERATOR_TUNING, round_no=1)
+    text = render_role(proj, "operator")
+    assert "控制面此刻在等什么" in text
+    assert text.index("控制面此刻在等什么") < text.index("本阶段可提案的动作")
+
+
+def test_pending_section_says_a_request_alone_is_not_progress(tmp_path):
+    """必须写明"只取事实不提案等于没有进展"——那正是真机那次早停的形状。"""
+    proj = project(_seed_operator_run(tmp_path), phase=pm.OPERATOR_TUNING, round_no=1)
+    text = render_role(proj, "operator")
+    assert "没有进展" in text
+    assert "REQUEST" in text
+
+
+def test_pending_section_absent_outside_operator_tuning(tmp_path):
+    """归因阶段不渲染这一节：那条待提案判断是算子子状态机的，不是通用的。"""
+    proj = project(_seed_operator_run(tmp_path), phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.pending_action == ""
+    assert "控制面此刻在等什么" not in render_role(proj, "analyst")
+
+
+def test_planner_and_prompt_read_the_same_judgement(tmp_path):
+    """**规划器与提示词同源**：同一份输入下，规划器派空等价于提示词说"在等提案"。
+
+    写两遍的后果不报错——"规划器要 A 而提示词说给 B"会让双方各自等对方，而这正是
+    真机连撞两次的那个形状。
+    """
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    incomplete = {"op_state": "OP_BASELINE", "op_plan": {}}
+    complete = {
+        "op_state": "OP_BASELINE",
+        "op_plan": {"benchmark_command": "x", "timing_json_field": "us"},
+    }
+    assert om.pending_proposal(incomplete, bound_analyzed=False) is not None
+    assert om.pending_proposal(complete, bound_analyzed=False) is None
+
+
+def test_pending_covers_every_proposal_awaiting_substate():
+    """每个"等提案"的子状态都要能说出在等谁——缺一个就是那一步上没有提示。"""
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    cases = {
+        om.OP_BASELINE: "op.plan",
+        om.OP_PROFILE: "op.plan",
+        om.CANDIDATE_EDIT: "op.edit",
+        om.OP_ACCURACY: "op.plan",
+    }
+    for state, expected in cases.items():
+        pending = om.pending_proposal({"op_state": state}, bound_analyzed=False)
+        assert pending is not None, f"{state} 说不出在等什么"
+        assert pending.action == expected
+        assert pending.missing and pending.why
+
+    after_screen = om.pending_proposal(
+        {"op_state": om.BOUND_ANALYSIS}, bound_analyzed=True
+    )
+    assert after_screen is not None and after_screen.action == "op.bound_verdict"
+    # 初筛没跑完时等的是确定性任务，不是提案
+    assert om.pending_proposal({"op_state": om.BOUND_ANALYSIS}, bound_analyzed=False) is None
+
+
+def test_pending_says_nothing_for_deterministic_substates():
+    """纯确定性的子状态不该冒出一条"在等提案"——那会让 agent 去提它提不了的东西。"""
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    for state in (om.OP_PERF, om.OP_REVIEW, om.CRITIC_GATE, om.ACCEPT, om.REJECT):
+        assert om.pending_proposal({"op_state": state}, bound_analyzed=True) is None

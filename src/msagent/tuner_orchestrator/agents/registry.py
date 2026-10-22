@@ -198,6 +198,11 @@ class AgentOutcome:
     denied: int = 0
     error: str = ""
     detail: str = ""
+    # agent 结束时说的最后一段话。**不记它的代价真机付过**：operator 跑了 11 步、
+    # 一条 REQUEST、`ok: true`、无 error 就收手了，而"它为什么认为自己做完了"在全部
+    # 产物里无从回答——消息列表此前只被用来数长度。计数能说它做了多少，说不出它在想
+    # 什么，而早停恰恰是个"想法"问题。
+    last_message: str = ""
 
 
 class AgentRunner(Protocol):

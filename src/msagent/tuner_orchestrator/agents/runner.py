@@ -131,6 +131,10 @@ async def run_agent(
         intents=counts["intents"],
         accepted=counts["accepted"],
         denied=counts["denied"],
+        # 结束语一并带回。**早停只能从它看出来**：计数说得出"提了几条"，说不出
+        # "它为什么认为自己做完了"，而真机上 operator 恰恰是 11 步、1 条 REQUEST、
+        # ok 且无 error 地收手的——那一步在全部产物里没有留下任何可读的痕迹。
+        last_message=_last_text(result),
     )
 
 

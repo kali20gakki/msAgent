@@ -118,6 +118,14 @@ class StateProjection:
     pending_approvals: tuple[str, ...] = ()
     stop_reason: str | None = None
     blocked_reason: str | None = None
+    # 控制面此刻在等什么。算子调优的子状态 + 当前待提的那一条提案（动作、缺的参数、
+    # 为什么卡在这儿）。**提示词里缺这一段的代价真机付过两次**：一次 agent 跑了 62
+    # 步 0 提案，一次它取了一遍 state 就收手——它从提示词里读不出控制面在等它，
+    # 而控制面也不会主动说。取自 ``op_machine.pending_proposal``，与规划器同源。
+    op_state: str = ""
+    pending_action: str = ""
+    pending_missing: tuple[str, ...] = ()
+    pending_why: str = ""
 
     @property
     def missing_facts(self) -> list[str]:
@@ -218,7 +226,53 @@ def project(
 
     if store is not None:
         _from_store(proj, store)
+    _pending(proj, run_dir, round_no, store)
     return proj
+
+
+def _pending(
+    proj: StateProjection,
+    run_dir: Path,
+    round_no: int,
+    store: StateStore | None,
+) -> None:
+    """入：``proj`` 投影、``run_dir``、``round_no``、``store``。出：无（补上"在等什么"）。
+
+    **与规划器同源**：调的是规划器自己用的那个 ``pending_proposal``，而不是在这里
+    照它的条件再写一遍。写两遍的后果不是报错，是"规划器要 A 而提示词说给 B"，双方
+    各自等对方。
+
+    读的两份事实与 ``Coordinator._op_facts`` 取自同样的位置（子状态在
+    ``state/op-r{N}.json``，计划在 ``round-N/tuning/<op>/plan.json``）；选不出算子时
+    直接返回——那时该提的是归因那边的事，不是本函数的职责。
+    """
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    if proj.phase != pm.OPERATOR_TUNING:
+        return
+    op_state = _json(run_dir / "state" / f"op-r{round_no}.json") or {}
+    proj.op_state = str(op_state.get("op_state") or om.OP_BASELINE)
+
+    op = str((proj.selected or {}).get("op") or "")
+    plan = _json(run_dir / f"round-{round_no}" / "tuning" / op / "plan.json") if op else None
+
+    analyzed = False
+    if store is not None:
+        analyzed = any(
+            row.get("kind") == "op.bound_analyze"
+            and int(row.get("round_no") or 0) == round_no
+            for row in store.tasks_by_state("succeeded")
+        )
+
+    pending = om.pending_proposal(
+        {"op_state": proj.op_state, "op_plan": plan or {}},
+        bound_analyzed=analyzed,
+    )
+    if pending is None:
+        return
+    proj.pending_action = pending.action
+    proj.pending_missing = pending.missing
+    proj.pending_why = pending.why
 
 
 # ---------------------------------------------------------------- 内部

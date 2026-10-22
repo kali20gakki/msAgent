@@ -135,11 +135,9 @@ def _restore_code(deps: ExecutorDeps, repo_dir: str, commit: str) -> tuple[bool,
         ["git", "-C", repo_dir, "checkout", "--", "."],
         ["git", "-C", repo_dir, "checkout", commit],
     ):
-        returncode, stdout, stderr = runner._executor(  # noqa: SLF001 - 非 skill 脚本
-            args, cwd=None, env=None, timeout=300
-        )
-        if returncode != 0:
-            return False, (stderr or stdout or "").strip()[-300:]
+        result = runner.run_command(args, timeout_sec=300)
+        if not result.ok:
+            return False, (result.stderr or result.stdout or "").strip()[-300:]
     return True, f"已恢复至 {commit}"
 
 

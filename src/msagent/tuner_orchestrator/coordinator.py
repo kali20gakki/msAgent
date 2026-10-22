@@ -76,6 +76,9 @@ _OP_PLANNER_KEYS: frozenset[str] = frozenset(
 # 故失败计数那条护栏管不住它）。到达上限即退回人工接管。
 MAX_AGENT_INVOCATIONS = 3
 
+# agent 结束语入账时保留的字符数。取尾部而非头部：收手的理由在最后一段，不在开头。
+AGENT_MESSAGE_CHARS = 2000
+
 # 阶段出口判定时逐个校验产物 hash 的体量上限。决策依据都是 JSON（很小），超限的是
 # 采集件与日志；阶段判定每 tick 跑若干次，重算 GB 级文件的摘要代价不可接受。
 MAX_VERIFY_BYTES = 8 * 1024 * 1024
@@ -578,6 +581,10 @@ class Coordinator:
                 "denied": result.denied,
                 "dispatched": dispatched,
                 "error": result.error,
+                # 结束语截断后入账。**截断而非不记**：提示词与工具回执可能很长，
+                # 而早停诊断只需要最后那段自述。不记的代价真机付过——11 步收手，
+                # 账上只有"ok: true, intents: 1"，看不出它在想什么
+                "last_message": (result.last_message or "")[-AGENT_MESSAGE_CHARS:],
             },
             phase=phase,
             round_no=round_no,

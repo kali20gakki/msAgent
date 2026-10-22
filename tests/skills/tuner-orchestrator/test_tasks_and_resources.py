@@ -164,13 +164,41 @@ def test_service_and_npu_are_mutually_exclusive():
         manager.acquire("profile", ["npu"])
 
 
-def test_worktree_allows_concurrent_holders():
-    """不同算子各持一份代码副本，可以并行。"""
+def test_worktree_is_a_single_exclusive_slot():
+    """worktree 是**一个独占槽位**，不是"每个算子一份"。
+
+    这个用例此前叫 `test_worktree_allows_concurrent_holders`，文档字符串写的是
+    "不同算子各持一份代码副本，可以并行"——而第二条断言写的恰好是反面。写名字的人
+    按意图命名，写断言时才发现实现不是那样，于是就地补了断言却没改名字。于是
+    `CONFLICTS["worktree"] = frozenset()` 旁边的注释、这个用例名、这段文档三处说
+    "可并行"，只有一条断言说"互斥"——**而会被人读到的是名字**。
+
+    实现语义：``_first_conflict`` 先查 ``holder_of(resource)`` 本身，故**任何**声明
+    过的资源名同时只能有一个任务持有。空互斥集的含义只是"持有 worktree 不额外阻塞
+    别的资源"，与自身是否可并发无关。
+
+    独占是对的、也是要依赖的：它把 ``op.edit`` 与 ``rollback.execute`` 串起来，
+    而"patch 打了一半时回滚"正是 ``state/observe.py`` 的 ``patch_half_applied``
+    要善后的那种局面。
+    """
     manager = ResourceManager()
     assert manager.acquire("t1", ["worktree"]) is not None
     assert manager.try_acquire("t2", ["worktree"]) is None, "同名资源仍互斥"
-    # 互斥表中 worktree 不与其他资源冲突
+    # 空互斥集的实际含义：持有 worktree 不阻塞无关资源
     assert manager.try_acquire("t3", ["port"]) is not None
+
+
+def test_every_known_resource_is_self_exclusive():
+    """逐个钉住"同名即独占"——这是上面那条误解的根源，值得对全部资源名都写明。
+
+    不这样写的话，下一个人仍会从空互斥集推出"这个资源可并发"。
+    """
+    from msagent.tuner_orchestrator.resources.leases import KNOWN_RESOURCES
+
+    for name in KNOWN_RESOURCES:
+        manager = ResourceManager()
+        assert manager.acquire("first", [name]) is not None
+        assert manager.try_acquire("second", [name]) is None, f"{name} 应自身独占"
 
 
 def test_release_by_task_frees_all_its_leases():
