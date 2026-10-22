@@ -53,14 +53,26 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
 
     # 第一步：恢复代码
-    repo_dir = params.get("repo_dir")
-    if repo_dir:
-        restored, detail = _restore_code(deps, str(repo_dir), str(target))
-        steps["restore_code"] = detail
-        if not restored:
-            return failed(f"恢复代码失败：{detail}", ERROR_ENVIRONMENT)
-    else:
-        steps["restore_code"] = "跳过（未指定代码仓目录）"
+    repo_dir = params.get("repo_dir") or (
+        (recorded.source or {}).get("repo") if recorded else None
+    )
+    if not repo_dir:
+        # **不跳过。** 原先这里写一句"跳过（未指定代码仓目录）"就继续往下走，而
+        # `repo_dir` 那个 run 级参数全仓没有产出方——于是生产路径上回退从来不恢复
+        # 代码，却照样重启服务、照样往下走。这与那个没人传的 `probe` 钩子是同一个
+        # 形状：一个可选项制造了"这一步会做"的假象，而它从来没被做过。
+        #
+        # 不恢复代码的回退不是回退：服务会带着被判为负收益的那版实现重启。
+        return failed(
+            "无法确定代码仓目录（配置解析的 vllm_ascend_root 与生效态记录的 "
+            "source.repo 都没有）——不恢复代码的回退会让服务带着被判负收益的那版"
+            "实现重启，故不继续",
+            ERROR_ENVIRONMENT,
+        )
+    restored, detail = _restore_code(deps, str(repo_dir), str(target))
+    steps["restore_code"] = detail
+    if not restored:
+        return failed(f"恢复代码失败：{detail}", ERROR_ENVIRONMENT)
 
     # 第二步：重启服务——旧进程仍加载着被回退的实现
     if params.get("restart_service", True):
@@ -129,7 +141,18 @@ def _restore_code(deps: ExecutorDeps, repo_dir: str, commit: str) -> tuple[bool,
     入：``repo_dir`` 代码仓目录、``commit`` 目标提交。
     出：``(是否成功, 说明)``。先丢弃工作区改动再切回目标提交——补丁可能只应用了
     一半，残留改动会使后续构建出的实现既非新版也非旧版。
+
+    **动手之前先确认这是什么目录。** ``git checkout -- .`` 会丢弃该目录下的全部未
+    提交改动，而这个路径来自上游的事实；上游算错了的后果不是报错，是别人的工作被
+    丢掉。故先经 ``patch.classify_tree`` 判一次：不是 git 工作树就拒绝，而不是让
+    git 自己去报一个看不出严重性的错误。
     """
+    from msagent.tuner_orchestrator.executors import patch as pt
+
+    kind, root = pt.classify_tree(deps, repo_dir)
+    if kind in (pt.TREE_MISSING, pt.TREE_NOT_GIT):
+        return False, f"{repo_dir} 不是可回退的 git 工作树（{root}）"
+
     runner = deps.scripts
     for args in (
         ["git", "-C", repo_dir, "checkout", "--", "."],
@@ -138,7 +161,7 @@ def _restore_code(deps: ExecutorDeps, repo_dir: str, commit: str) -> tuple[bool,
         result = runner.run_command(args, timeout_sec=300)
         if not result.ok:
             return False, (result.stderr or result.stdout or "").strip()[-300:]
-    return True, f"已恢复至 {commit}"
+    return True, f"已恢复至 {commit}（工作树根 {root}）"
 
 
 def register(registry: Any, deps: ExecutorDeps) -> None:

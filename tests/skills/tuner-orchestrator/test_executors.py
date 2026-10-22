@@ -85,8 +85,33 @@ class FakeScripts:
         self.calls.append(("<direct>", list(command)))
         handler = self.behaviors.get("<direct>")
         if handler is None:
-            return 0, "", ""
+            return self._fake_git(list(command))
         return handler(command, None)
+
+    @staticmethod
+    def _fake_git(command: list[str]) -> tuple[int, str, str]:
+        """入：``command`` 完整命令行。出：git 查询类子命令的可信默认回答。
+
+        默认回答成"一棵干净的主工作树"。**这不是在绕过护栏**：护栏的真实行为由
+        ``test_patch.py`` 用真临时 git 仓验（它要验的就是 git 自己怎么答）；本模块的
+        用例验的是步骤顺序与失败处置，那些需要一个说得过去的环境，而不是一个什么都
+        答空串的桩——答空串会让"回退"这类用例以环境不合格的理由失败，验不到它们要验
+        的东西。
+        """
+        if len(command) < 4 or command[0] != "git" or command[1] != "-C":
+            return 0, "", ""
+        tree = command[2]
+        args = command[3:]
+        if "rev-parse" not in args:
+            return 0, "", ""
+        if "--is-inside-work-tree" in args:
+            return 0, "true\n", ""
+        if "--show-toplevel" in args:
+            return 0, f"{tree}\n", ""
+        if "--absolute-git-dir" in args or "--git-common-dir" in args:
+            # 两者相同 → 判为主工作树（副本那一侧由真 git 用例覆盖）
+            return 0, f"{tree}/.git\n", ""
+        return 0, "", ""
 
     def run_command(
         self,
@@ -1038,14 +1063,25 @@ def test_rollback_discards_workspace_before_checkout(tmp_path):
     result = rollback.execute(
         make_context(
             "rollback.execute",
-            {"repo_dir": "/repo", "target_commit": "abc123", "restart_service": False},
+            {
+                "repo_dir": str(tmp_path),
+                "target_commit": "abc123",
+                "restart_service": False,
+            },
         ),
         deps,
     )
     assert result.ok
-    git_calls = [c[1] for c in scripts.calls if c[0] == "<direct>"]
-    assert git_calls[0][-2:] == ["--", "."], "第一条应为丢弃工作区改动"
-    assert git_calls[1][-1] == "abc123", "第二条应为切到目标提交"
+    # 只看 checkout 这两条的相对顺序：恢复代码之前还会先问几句 rev-parse 确认这到底
+    # 是什么目录（`git checkout -- .` 会丢弃该目录下全部未提交改动，而路径来自上游
+    # 的事实；上游算错了的后果不是报错，是别人的工作被丢掉）。按下标断言会让任何
+    # 新增的只读探测把这条用例弄红，而那不是它要守的东西
+    checkouts = [
+        c[1] for c in scripts.calls if c[0] == "<direct>" and "checkout" in c[1]
+    ]
+    assert len(checkouts) == 2
+    assert checkouts[0][-2:] == ["--", "."], "第一条 checkout 应为丢弃工作区改动"
+    assert checkouts[1][-1] == "abc123", "第二条 checkout 应为切到目标提交"
 
 
 def test_rollback_fails_when_checkout_fails(tmp_path):
@@ -1056,7 +1092,11 @@ def test_rollback_fails_when_checkout_fails(tmp_path):
     result = rollback.execute(
         make_context(
             "rollback.execute",
-            {"repo_dir": "/repo", "target_commit": "abc", "restart_service": False},
+            {
+                "repo_dir": str(tmp_path),
+                "target_commit": "abc",
+                "restart_service": False,
+            },
         ),
         make_deps(tmp_path, scripts),
     )
@@ -1073,6 +1113,7 @@ def test_rollback_restarts_service(tmp_path):
         make_context(
             "rollback.execute",
             {
+                "repo_dir": str(tmp_path),
                 "target_commit": "abc",
                 "serve_command": ["vllm", "serve", "x"],
                 "port": 8000,
@@ -1098,6 +1139,7 @@ def test_rollback_blocks_when_verification_fails(tmp_path):
         make_context(
             "rollback.execute",
             {
+                "repo_dir": str(tmp_path),
                 "restart_service": False,
                 "probe": lambda: {
                     "commit": "still-bad",
@@ -1123,6 +1165,7 @@ def test_rollback_passes_when_verification_matches(tmp_path):
         make_context(
             "rollback.execute",
             {
+                "repo_dir": str(tmp_path),
                 "restart_service": False,
                 "probe": lambda: {
                     "commit": "good",

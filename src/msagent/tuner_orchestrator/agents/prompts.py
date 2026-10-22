@@ -147,6 +147,7 @@ def render_role(proj: StateProjection, role: str) -> str:
         "",
     ]
     lines += _section_skills(proj)
+    lines += _section_continuation(proj)
     lines += _section_pending(proj)
     lines += _section_proposable(proj)
     lines += _section_facts(proj)
@@ -286,6 +287,64 @@ def _section_deliverable(proj: StateProjection) -> list[str]:
         "```",
         "",
     ]
+    return lines
+
+
+def _section_continuation(proj: StateProjection) -> list[str]:
+    """入：``proj`` 投影。出："上次做到哪"一节（提案模式用）。
+
+    **会话不跨调起复用，故接续只能走这一节。** 调起序号进 ``thread_id`` 是有意的
+    （第三次调起若恢复第二次的历史，拿到的全是"工具不存在"那类已失效的既有事实），
+    而那条设计的前提是"它需要的东西都在投影里"。真机验出前提当时不成立：operator
+    用 66 步做完准备工作、明确写下"然后落驱动脚本并提案"就结束了，下一次调起它看不到
+    这句话，只能从头再来——**而从头再来会再花 66 步**。
+
+    剩余调起次数一并给出。它是决策相关的：还剩两次可以先做准备，只剩一次就该先提一条
+    能用的提案。不告诉它，它就只能按"时间无限"来安排。
+
+    ``MAX_AGENT_INVOCATIONS`` 用函数内 import 取：``coordinator`` 导入本模块（经
+    ``registry``），模块级导入会成环。
+    """
+    if proj.phase not in _PROPOSAL_PHASES:
+        return []
+    if not proj.invocations_used and not proj.last_note:
+        return []
+
+    from msagent.tuner_orchestrator.coordinator import MAX_AGENT_INVOCATIONS
+
+    left = max(MAX_AGENT_INVOCATIONS - proj.invocations_used, 0)
+    lines = [
+        "## 上次调起你做到哪（会话不延续，只有这一段）",
+        "",
+        f"这是本阶段本轮的第 {proj.invocations_used + 1} 次调起，"
+        f"调起完本次还剩 {max(left - 1, 0)} 次。",
+        "",
+    ]
+    if left <= 1:
+        lines += [
+            "**这是最后一次。** 本次结束后不再自动调起，流程退回人工接管。"
+            "所以不要再做准备工作——用手上已有的事实提出一条能用的提案，"
+            "宁可参数保守也不要没有提案。",
+            "",
+        ]
+    if proj.last_note:
+        lines += [
+            "上次结束时你留下的说明（原文）：",
+            "",
+            "```",
+            proj.last_note,
+            "```",
+            "",
+            "**接着做，不要重做。** 你上次产出的文件仍在 run 目录里（那是你的工作"
+            "目录），先核一眼它们是否已存在，再决定还缺什么。",
+            "",
+        ]
+    else:
+        lines += [
+            "上次调起没有留下收尾说明，故无从接续——按下面的"
+            "「控制面在等什么」从当前事实出发。",
+            "",
+        ]
     return lines
 
 
@@ -595,7 +654,18 @@ def _section_constraints(proj: StateProjection) -> list[str]:
         common += [
             "迭代未完就把 `converged` 写 `false`——控制面据此继续等你，而不是判你失败。",
             "精度与性能测量由协调器执行，不要自己跑；需要结果用 `REQUEST`。",
-            "文件写入仅限 worktree 租约内。",
+            # 这条原来写的是"文件写入仅限 worktree 租约内"。**那个 worktree 不存在**
+            # ——全仓没有任何代码创建它，也没有任何地方告诉你它在哪，而实际改动落在
+            # 配置解析出的工程仓里。批次 4 把这件事定下来了：原地改 + 可靠撤销（隔离
+            # 副本在 editable 安装下根本测不到），所以这条要说真话
+            "改源码只改选中算子涉及的文件，**改在工程仓原地**（控制面从那棵树 "
+            "`git diff` 生成本轮 patch，并据它回退）。一轮只动一个变量。",
+            # 真机验出的空白：operator 判断"要给出 benchmark_command 得先造一个驱动
+            # 脚本"（工程里没有能单测这个 kernel 耗时的 harness——现成的那个用
+            # torch.equal 比对，是精度测试），而**没有任何地方说这个脚本该放哪**
+            f"需要自己写驱动脚本或 harness 时写在 run 目录下（`{proj.run_dir}`，"
+            "它就是你的工作目录），**不要写进工程仓**——它不属于本轮优化改动，"
+            "写进工程仓会混进 patch 与回退范围。`benchmark_command` 里用绝对路径引用它。",
         ]
     if proj.phase == pm.REDEPLOY:
         common += [

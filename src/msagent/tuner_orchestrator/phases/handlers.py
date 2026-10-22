@@ -789,7 +789,12 @@ def _rollback(context: PlanContext) -> list[Task]:
             context.task(
                 "rollback.execute",
                 {
-                    "repo_dir": context.params.get("repo_dir"),
+                    # **取自配置解析，不取 run 级参数。** 这一行此前是
+                    # `context.params.get("repo_dir")`，而那个键全仓没有任何产出方
+                    # ——恒为 None，于是执行器里"恢复代码"那一步被静默跳过，指标里
+                    # 写一句"跳过（未指定代码仓目录）"，而回退仍然往下走。同一行里
+                    # 其余三项都取自 resolved，只有它例外
+                    "repo_dir": _repo_root(context),
                     "serve_command": context.resolved.get("serve_command"),
                     "port": context.resolved.get("port"),
                     "env": context.resolved.get("env"),

@@ -126,6 +126,15 @@ class StateProjection:
     pending_action: str = ""
     pending_missing: tuple[str, ...] = ()
     pending_why: str = ""
+    # 上一次调起的收尾说明，以及这是第几次调起。
+    #
+    # **跨调起的接续只能走这条路。** 设计刻意不复用会话（调起序号进 thread_id），
+    # 理由是"事实一律从状态投影拉取，跨调起的对话历史只会带来陈旧的既有事实"。那条
+    # 推论的前提是**它需要的东西都在投影里**，而"我上次做到哪、下一步打算怎么做"此前
+    # 不在——真机上 operator 用 66 步做完准备工作、明确写下"然后落驱动脚本并提案"
+    # 就结束了，而下一次调起它看不到这句话，只能从头再来。
+    last_note: str = ""
+    invocations_used: int = 0
 
     @property
     def missing_facts(self) -> list[str]:
@@ -489,3 +498,22 @@ def _from_store(proj: StateProjection, store: StateStore) -> None:
             }
         )
     proj.denials = tuple(denials[-MAX_DENIALS:])
+
+    # 本阶段本轮的调起次数与上一次的收尾说明。**只取本阶段本轮的**：别的阶段留下的
+    # 收尾说明与此刻无关，而无关的上下文会被当成指示。
+    invoked = [
+        row
+        for row in store.events(event_type="agent_invoked")
+        if row.get("phase") == proj.phase
+        and int(row.get("round_no") or 0) == proj.round_no
+    ]
+    proj.invocations_used = len(invoked)
+    for row in reversed(store.events(event_type="agent_finished")):
+        if row.get("phase") != proj.phase:
+            continue
+        if int(row.get("round_no") or 0) != proj.round_no:
+            continue
+        note = str((row.get("payload") or {}).get("last_message") or "")
+        if note.strip():
+            proj.last_note = note.strip()
+        break

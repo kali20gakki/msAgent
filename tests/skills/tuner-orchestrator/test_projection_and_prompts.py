@@ -393,9 +393,17 @@ def test_handoff_prompt_lists_missing_facts(tmp_path):
 
 
 def test_handoff_prompt_carries_phase_specific_redlines(tmp_path):
-    """红线按阶段给：调优阶段提 converged 与 worktree，回灌阶段提防自杀纪律。"""
+    """红线按阶段给：调优阶段提 converged 与改动落在哪，回灌阶段提防自杀纪律。
+
+    这条用例原本断言调优红线里出现 "worktree"。**那个 worktree 不存在**——全仓没有
+    任何代码创建它，也没有任何地方告诉 agent 它在哪，而实际改动落在配置解析出的
+    工程仓里。于是这条断言守住的是一句不真的话：它只保证那个词还在，不保证它指向
+    任何东西。批次 4 把这件事定成"原地改 + 可靠撤销"，断言随之改成验真正的约束。
+    """
     tuning = _handoff(tmp_path / "a", pm.OPERATOR_TUNING)
-    assert "converged" in tuning and "worktree" in tuning
+    assert "converged" in tuning
+    assert "工程仓原地" in tuning, "要说清改动落在哪棵树上"
+    assert "git diff" in tuning, "要说清本轮 patch 由控制面从那棵树生成"
     redeploy = _handoff(tmp_path / "b", pm.REDEPLOY)
     assert "pkill -f" in redeploy and "verification" in redeploy
 
@@ -898,3 +906,110 @@ def test_pending_says_nothing_for_deterministic_substates():
 
     for state in (om.OP_PERF, om.OP_REVIEW, om.CRITIC_GATE, om.ACCEPT, om.REJECT):
         assert om.pending_proposal({"op_state": state}, bound_analyzed=True) is None
+
+
+# ------------------------------------------------- 跨调起接续
+
+
+def _with_invocations(run_dir, notes: list[str], phase=pm.OPERATOR_TUNING):
+    """入：``run_dir``、``notes`` 各次调起的收尾说明、``phase`` 阶段。
+    出：已写入调起记录的控制态。
+    """
+    from msagent.tuner_orchestrator.state.store import StateStore
+
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="demo")
+    for note in notes:
+        store.append_event("agent_invoked", {"role": "operator"}, phase=phase, round_no=1)
+        store.append_event(
+            "agent_finished", {"last_message": note}, phase=phase, round_no=1
+        )
+    return store
+
+
+def test_prompt_carries_the_previous_closing_note(tmp_path):
+    """上次调起的收尾说明要进提示词——**跨调起的接续只有这一条路**。
+
+    会话刻意不复用（调起序号进 thread_id），而那条设计的前提是"它需要的东西都在
+    投影里"。真机验出前提当时不成立：operator 用 66 步做完准备工作、写下"然后落
+    驱动脚本并提案"就结束，下一次调起看不到这句话，只能从头再来——**而从头再来会
+    再花 66 步**。
+    """
+    run_dir = _seed_operator_run(tmp_path)
+    note = "先补齐三个事实：调用链、运行环境指纹、模块可导入性，然后落驱动脚本并提案。"
+    store = _with_invocations(run_dir, [note])
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        assert proj.last_note == note
+        assert proj.invocations_used == 1
+        text = render_role(proj, "operator")
+        assert note in text
+        assert "接着做，不要重做" in text
+    finally:
+        store.close()
+
+
+def test_prompt_states_the_remaining_invocation_budget(tmp_path):
+    """剩余调起次数要给出——它是决策相关的，不说它就只能按"时间无限"安排。"""
+    run_dir = _seed_operator_run(tmp_path)
+    store = _with_invocations(run_dir, ["第一次"])
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        text = render_role(proj, "operator")
+        assert "第 2 次调起" in text
+    finally:
+        store.close()
+
+
+def test_last_invocation_is_told_to_stop_preparing(tmp_path):
+    """只剩一次时明确要求别再做准备——宁可参数保守也要有提案。"""
+    from msagent.tuner_orchestrator.coordinator import MAX_AGENT_INVOCATIONS
+
+    run_dir = _seed_operator_run(tmp_path)
+    store = _with_invocations(
+        run_dir, [f"第 {i + 1} 次" for i in range(MAX_AGENT_INVOCATIONS - 1)]
+    )
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        text = render_role(proj, "operator")
+        assert "这是最后一次" in text
+        assert "不要再做准备工作" in text
+    finally:
+        store.close()
+
+
+def test_continuation_only_reads_this_phase_and_round(tmp_path):
+    """只取本阶段本轮的收尾说明——别的位置留下的说明与此刻无关。
+
+    无关的上下文不是中性的：它会被当成指示。
+    """
+    run_dir = _seed_operator_run(tmp_path)
+    store = _with_invocations(run_dir, ["归因阶段的话"], phase=pm.ATTRIBUTION)
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        assert proj.last_note == ""
+        assert proj.invocations_used == 0
+    finally:
+        store.close()
+
+
+def test_continuation_section_absent_on_the_first_invocation(tmp_path):
+    """首次调起不渲染这一节：没有"上次"可接。"""
+    run_dir = _seed_operator_run(tmp_path)
+    store = _with_invocations(run_dir, [])
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        assert "上次调起你做到哪" not in render_role(proj, "operator")
+    finally:
+        store.close()
+
+
+def test_harness_scripts_belong_in_the_run_dir(tmp_path):
+    """要说清自己写的驱动脚本放哪——真机上 operator 判断要先造一个 harness
+    （工程里现成的那个用 torch.equal 比对，是精度测试、不测耗时），而**没有任何
+    地方说它该放哪**。放进工程仓会混进 patch 与回退范围。
+    """
+    proj = project(_seed_operator_run(tmp_path), phase=pm.OPERATOR_TUNING, round_no=1)
+    text = render_role(proj, "operator")
+    assert "不要写进工程仓" in text
+    assert "run 目录" in text
