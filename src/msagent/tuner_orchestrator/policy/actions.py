@@ -407,7 +407,13 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         proposable=True,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=5.0,
-        description="提案采集用例与同型优化机制（结合能力映射命中的 skill）",
+        description=(
+            "提案采集用例与同型优化机制（结合能力映射命中的 skill）。"
+            "另有两对条件必填：给了 accuracy_command 就要给 accuracy_covers"
+            "（从测试入口到被改符号的调用链——测试存在不等于它测到你改的那段）；"
+            "给了 benchmark_command 就要给耗时读法。缺精度命令时精度那一步不会被"
+            "规划，而算子级收益判不了"
+        ),
         evidence=("shapes_topn",),
         # 采集参数、基准命令与精度命令都由本动作落盘，供确定性任务取用。
         # benchmark_command 是必填的：result_saver 只记录不测量，没有它建不了基线，

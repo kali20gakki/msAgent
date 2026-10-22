@@ -646,3 +646,39 @@ def test_close_phase_says_no_handoff_ahead(tmp_path):
     """终态之后到不了任何交接阶段，就该这么说。"""
     text = _handoff(tmp_path, pm.CLOSE)
     assert "到不了任何交接阶段" in text
+
+
+def test_prompt_lists_every_required_arg_including_either_or(tmp_path):
+    """提示词必须把动作的全部必填项说出来，含"任选其一"那组。
+
+    **这是"契约有没有真的到达 agent"那一类检查。** 真机验过一次它的反面：动作参数
+    这件事在人机边界上整个缺位（路由从 payload.args 取，而提示词只列了 evidence），
+    于是 agent 三条提案的 evidence 全给对、参数一个没给——它不是忘了，是没人告诉它。
+
+    渲染漏一项的代价是**一轮往返**：被拒一次才补上，而那次拒绝本可以不发生。
+    """
+    from msagent.tuner_orchestrator.policy import actions as ac
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "round-1").mkdir(parents=True)
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+    try:
+        for phase, role in (
+            (pm.ATTRIBUTION, "analyst"),
+            (pm.OPERATOR_TUNING, "operator"),
+        ):
+            proj = project(run_dir, phase=phase, round_no=1, store=store)
+            text = render_role(proj, role)
+            for name in proj.proposable:
+                meta = ac.action(name)
+                assert meta is not None
+                for key in meta.args_required:
+                    assert key in text, f"{phase}/{name}：提示词里没有必填参数 {key}"
+                for group in meta.args_any_of:
+                    assert any(key in text for key in group), (
+                        f"{phase}/{name}：提示词里没有任选其一组 {group}"
+                    )
+    finally:
+        store.close()

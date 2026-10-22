@@ -272,7 +272,14 @@ def _section_proposable(proj: StateProjection) -> list[str]:
         args = (
             "；args 需 " + "、".join(meta.args_required) if meta.args_required else ""
         )
-        lines.append(f"- `{name}`：{meta.description}{evidence}{args}")
+        # "任选其一"组也要渲染。**不渲染的代价是一轮往返**：agent 给了基准命令却
+        # 不知道还要给耗时读法，被拒一次才补上——而那次拒绝本来可以不发生。
+        for group in meta.args_any_of:
+            args += "；另需 " + " 或 ".join(group) + " 之一"
+        # 要求放在前面、说明放在后面：说明可能很长（条件必填项要解释清楚才有用），
+        # 夹在中间会把"须引用 X；args 需 Y"截成读不懂的半句
+        lines.append(f"- `{name}`{evidence}{args}")
+        lines.append(f"  {meta.description}")
     lines += [
         "",
         '提案的形状是 `{"action_name": "<动作>", "args": {...}}`：**动作参数放在 '
