@@ -395,8 +395,11 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         runtime_min=8.0,
         description="定位候选算子源码并交接实际调用 shape/dtype",
         evidence=("kernel_details", "source_path"),
-        # 执行器的原话："缺少算子名，不知道把定位结果写回哪个候选"
-        args=("op", "source_path", "shapes_topn"),
+        # 执行器的原话："缺少算子名，不知道把定位结果写回哪个候选"。
+        # shapes_source 一并要求：真机上 agent 给的 dtype 是 bfloat16，而那个算子
+        # 是整数计数（输入 token id、输出计数），**值看着合理而它是错的，且不报错**
+        # ——同一组 shape/dtype 要喂给基线、采集与精度三处，于是三处一起错。
+        args=("op", "source_path", "shapes_topn", "shapes_source"),
     ),
     _m(
         "attribution.select",

@@ -226,6 +226,14 @@ def locate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not op:
         return failed("缺少算子名，不知道把定位结果写回哪个候选", ERROR_CONTRACT)
 
+    if params.get("shapes_topn") and not params.get("shapes_source"):
+        return failed(
+            "给了 shape/dtype 清单但没说它们是从哪读出来的（shapes_source）——"
+            "基线、采集与精度套三处同用这组值，写错不报错而三处一起错。"
+            "给出来源：哪份交付件的哪一列，dtype 若是从源码确认的就给文件与行号",
+            ERROR_CONTRACT,
+        )
+
     path, data = _hotspots(deps, params)
     if data is None:
         return failed(
@@ -238,7 +246,13 @@ def locate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if target is None:
         return failed(_no_candidate_detail(candidates, op), ERROR_CONTRACT)
 
-    for key in ("source_path", "shapes_topn", "call_chain", "attribution_status"):
+    for key in (
+        "source_path",
+        "shapes_topn",
+        "shapes_source",
+        "call_chain",
+        "attribution_status",
+    ):
         if params.get(key) is not None:
             target[key] = params[key]
     _write(path, data)

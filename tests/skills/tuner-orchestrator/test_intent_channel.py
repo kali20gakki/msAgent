@@ -54,6 +54,7 @@ SAMPLE_ARGS: dict[str, object] = {
     "op": "demo_op",
     "dsl": "triton",
     "source_path": "/src/demo.py",
+    "shapes_source": "kernel_details.csv 的 Input Shapes 列；dtype 由 bincount.py:110 确认",
     "shapes_topn": [["8,157", "int64"]],
     "msopprof_args": ["--kernel-name", "demo_op"],
     "benchmark_command": ["python", "bench.py"],

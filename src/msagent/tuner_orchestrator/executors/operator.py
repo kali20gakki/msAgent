@@ -310,13 +310,18 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "round_no": int(params.get("round_no", 1)),
     }
     base.mkdir(parents=True, exist_ok=True)
-    (base / "scope.json").write_text(
-        json.dumps(scope, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
 
+    # **先测量，后落 scope。** scope 记的是"这次测量用的口径"，而失败的测量没有口径
+    # 可记。原先的顺序（先写再测）在每次失败后都留下一份字段半空的 scope——而
+    # ``op.perf`` 正是从 scope 读回口径，于是一次失败的基线会给复测喂一份残缺口径。
+    # 真机上确实留下了一份 ``benchmark_command`` 为 null 的 scope.json，它还让
+    # "为什么会这样"查起来多绕了一圈：那份残留看着像"已经提过案了"。
     kernel_avg_us, note = _measure(deps, params, log_path=base / "baseline_bench.log")
     if kernel_avg_us is None:
         return failed(f"基线测量未得到耗时：{note}", ERROR_CONTRACT)
+    (base / "scope.json").write_text(
+        json.dumps(scope, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
 
     try:
         result = _record_result(

@@ -406,6 +406,8 @@ def test_three_steps_compose_into_a_gate_passing_pool(tmp_path):
             "op": OP,
             "source_path": "/src/bincount.py",
             "shapes_topn": [["8,157", "int64"]],
+            # shape/dtype 要给来源：三处同用这组值，写错不报错而三处一起错
+            "shapes_source": "kernel_details.csv；dtype 由 bincount.py:110 确认",
         },
     ).ok
     # 选中要带 dsl：选中即承诺用哪条工具链
@@ -437,7 +439,12 @@ def test_analyze_merge_does_not_clobber_later_steps(tmp_path):
         proposal.locate,
         run_dir,
         deps,
-        {"op": OP, "source_path": "/src/x.py", "shapes_topn": [["8,157", "int64"]]},
+        {
+            "op": OP,
+            "source_path": "/src/x.py",
+            "shapes_topn": [["8,157", "int64"]],
+            "shapes_source": "kernel_details.csv",
+        },
     ).ok
     # 选中要带 dsl：选中即承诺用哪条工具链
     assert run_proposal(proposal.select, run_dir, deps, {"op": OP, "dsl": "triton"}).ok
@@ -548,3 +555,85 @@ def test_select_records_the_toolchain(tmp_path):
         (run_dir / "round-1" / "hotspots.json").read_text(encoding="utf-8")
     )
     assert pool["candidates"][0]["dsl"] == "triton"
+
+
+def test_scope_is_written_only_after_a_successful_measurement(tmp_path):
+    """测量失败时不留 scope.json。
+
+    **真机上那份残留害了两次。** 原先顺序是先写 scope 再测量，于是每次失败都留下
+    一份字段半空的 scope（``benchmark_command`` 为 null）。两个后果：
+
+    * ``op.perf`` 从 scope 读回口径，于是一次失败的基线会给复测喂一份残缺口径
+    * 查"为什么 baseline 还在被派"时，那份残留看着像"已经提过案了"，多绕一圈
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
+    task = Task(
+        task_id="t",
+        kind="op.baseline",
+        # 不给基准命令：测量必然失败
+        params={
+            "op": OP,
+            "round_no": 1,
+            "shapes_topn": [["8,157", "int64"]],
+            "soc": "a2",
+        },
+    )
+    result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert not (run_dir / "round-1" / "tuning" / OP / "scope.json").exists()
+
+
+def test_locate_requires_the_source_of_the_shapes(tmp_path):
+    """给了 shape/dtype 就要说它们从哪读出来的。
+
+    **真机验出的那一类：值看着合理而它是错的，且不报错。** agent 给的 dtype 是
+    ``bfloat16``，而那个算子是整数计数（输入 token id、输出计数）——上一轮另一个
+    agent 去读了源码确认是 INT32，这一轮没读。
+
+    这组 shape/dtype 要同时喂给基线、采集与精度三处，所以写错时**三处一起错**，
+    而且错得一致不会有任何一步报错（与"禁止 smoke shape 替代"同一条理由）。
+    """
+    from msagent.tuner_orchestrator.executors import proposal
+
+    run_dir, deps = attribution_run(tmp_path)
+    run_proposal(
+        proposal.analyze,
+        run_dir,
+        deps,
+        {
+            "scope": "x",
+            "non_operator": False,
+            "candidates": [{"op": OP, "source": "vllm-ascend", "score_pct": 13.3}],
+        },
+    )
+    refused = run_proposal(
+        proposal.locate,
+        run_dir,
+        deps,
+        {"op": OP, "source_path": "/src/x.py", "shapes_topn": [["8,157", "bfloat16"]]},
+    )
+    assert refused.ok is False and "shapes_source" in (refused.error or "")
+
+    ok = run_proposal(
+        proposal.locate,
+        run_dir,
+        deps,
+        {
+            "op": OP,
+            "source_path": "/src/x.py",
+            "shapes_topn": [["8,157", "int64"]],
+            "shapes_source": "kernel_details.csv；dtype 由 bincount.py:110 确认",
+        },
+    )
+    assert ok.ok, ok.error
+    pool = json.loads(
+        (run_dir / "round-1" / "hotspots.json").read_text(encoding="utf-8")
+    )
+    # 来源随候选池保留：事后要能回答"这组 shape 是哪来的"
+    assert "bincount.py:110" in pool["candidates"][0]["shapes_source"]
