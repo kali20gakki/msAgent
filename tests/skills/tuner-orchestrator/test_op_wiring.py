@@ -392,3 +392,58 @@ def test_substate_advance_writes_an_event(tmp_path):
         assert "op_inputs" in events[-1]["payload"]
     finally:
         coordinator.close()
+
+
+def test_executed_commands_are_confined_to_this_run_cards(tmp_path):
+    """会执行外部命令的动作都要带上本 run 的可见卡。
+
+    **这一条关系到同机其他用户。** 此前三处执行外部命令都传 ``env=None``——继承父
+    环境，于是一条贪婪抓卡的 benchmark 会撞到别人正在用的卡上。后果不是"命令失败"，
+    是**别人的任务被挤掉**，而那不会出现在本 run 的任何日志里。
+
+    卡号取自配置解析的 ``npu_devices``（产出方给的事实），不让提案复述。
+    """
+    run_dir = seed(
+        tmp_path,
+        plan={
+            "msopprof_args": ["--kernel-name", OP],
+            "benchmark_command": ["python", "bench.py"],
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
+            "accuracy_command": ["pytest", "-k", OP],
+        },
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        for sub_state in (om.OP_BASELINE, om.OP_PROFILE, om.OP_ACCURACY, om.OP_PERF):
+            context = handlers.PlanContext(
+                coordinator.store,
+                phase=pm.OPERATOR_TUNING,
+                round_no=1,
+                inputs={**inputs, "op_state": sub_state},
+                resolved={"npu_devices": "2,3", "vllm_ascend_root": "/work/va"},
+                params=coordinator.params,
+            )
+            tasks = handlers.plan_tasks(context)
+            assert tasks, f"{sub_state} 没派出任务"
+            for task in tasks:
+                assert task.params.get("npu_devices") == "2,3", (
+                    f"{task.kind} 没带上本 run 的可见卡"
+                )
+    finally:
+        coordinator.close()
+
+
+def test_device_env_is_omitted_when_unknown(tmp_path):
+    """卡号解析不出时不设该变量，而不是设成空串。
+
+    设成空串在昇腾上的含义是"没有可见卡"，那会让命令直接失败——而"不知道卡号"
+    与"没有卡"是两件事。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+
+    assert op_exec._device_env({}) is None  # noqa: SLF001
+    assert op_exec._device_env({"npu_devices": ""}) is None  # noqa: SLF001
+    assert op_exec._device_env({"npu_devices": "2,3"}) == {  # noqa: SLF001
+        op_exec.NPU_VISIBLE_ENV: "2,3"
+    }

@@ -63,6 +63,32 @@ TASK_BY_PHASE: dict[str, str] = {
 }
 
 
+# 提案模式下的任务说明。**与交接模式必须分开**：交接那句以"把结论落盘"收尾，因为
+# 人接管时确实要手写那份产物；而提案模式下产物由控制面的执行器写，agent 的活是提案。
+#
+# 真机验出混用的后果：operator 收到的提示词里既有可提案动作清单、又有"然后把调优
+# 结论落盘"，它跑了 62 步、**0 提案**——按更具体的那条指令做了。它不是不会提，是
+# 被告知了另一件事。（analyst 没出问题是巧合：归因那句"把候选池落盘"恰好与
+# attribution.analyze 的职责一致。）
+ROLE_TASK_BY_PHASE: dict[str, str] = {
+    pm.ATTRIBUTION: (
+        "读本轮整网采集的交付件，判断瓶颈在哪、是否可落地为算子问题、本轮选哪个候选，"
+        "然后**经 emit_intent 提案**把结论交给控制面落盘（候选池由 attribution.analyze "
+        "写，定位与选中由后两个动作补）"
+    ),
+    pm.OPERATOR_TUNING: (
+        "对选中的那一个算子做调优：定 Bound、选机制、单变量迭代，到停止准则为止。"
+        "**你不自己跑测量、也不自己写结论文件**——基线、采集、精度、性能、对比、"
+        "停止判定都由控制面执行；你的活是经 emit_intent 提案（先 op.plan 给出基准"
+        "命令与采集参数，再按子状态推进），以及在需要判断的地方给出带证据的结论"
+    ),
+    pm.REDEPLOY: (
+        "按算子来源选回灌路径，改动前回显 diff 并落盘，回灌后做三层生效确认，"
+        "然后**经 emit_intent 提案**把回灌结论交给控制面"
+    ),
+}
+
+
 def render_handoff(proj: StateProjection) -> str:
     """把投影渲染成可直接粘给 AI 会话的交接提示词。
 
@@ -116,7 +142,8 @@ def render_role(proj: StateProjection, role: str) -> str:
     lines = [
         f"# 当前阶段：{proj.phase}（第 {proj.round_no} 轮）",
         "",
-        f"你是 **{role}**。{TASK_BY_PHASE.get(proj.phase, '按本阶段职责推进')}。",
+        f"你是 **{role}**。"
+        f"{ROLE_TASK_BY_PHASE.get(proj.phase, TASK_BY_PHASE.get(proj.phase, '按本阶段职责推进'))}。",
         "",
     ]
     lines += _section_skills(proj)
@@ -184,6 +211,11 @@ def _next_handoff(phase: str) -> str | None:
     return None
 
 
+# 走提案通道的阶段。skill 的微流程是方法论，不是给 agent 的执行清单——它照着
+# "严格执行"就会自己去跑测量，而那正是度量主权要拦的。
+_PROPOSAL_PHASES = frozenset(ROLE_TASK_BY_PHASE)
+
+
 def _section_skills(proj: StateProjection) -> list[str]:
     """入：``proj`` 投影。出：必读 skill 一节。
 
@@ -196,6 +228,12 @@ def _section_skills(proj: StateProjection) -> list[str]:
     lines = ["## 先读这些 skill（微流程在那里，本文件不复述）", ""]
     for name in names:
         lines.append(f'- `get_skill(name="{name}")`，按其微流程严格执行')
+    if proj.phase in _PROPOSAL_PHASES:
+        lines.append(
+            "  **按它的方法论判断，但不要代替控制面执行它的步骤**：微流程里那些"
+            "「跑一次基准」「采一次 profiling」「跑精度套」由控制面做，你经提案把"
+            "参数与判断给出去。自己跑的数字与基线不同口径，不可比也不可采信。"
+        )
     if proj.phase == pm.ATTRIBUTION:
         lines.append(
             "  其中**归因前的双来源能力映射是硬要求**（Operator skills + cannbot MCP，"

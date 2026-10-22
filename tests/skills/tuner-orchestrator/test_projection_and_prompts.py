@@ -682,3 +682,50 @@ def test_prompt_lists_every_required_arg_including_either_or(tmp_path):
                     )
     finally:
         store.close()
+
+
+def test_proposal_prompt_does_not_tell_it_to_hand_write_the_product(tmp_path):
+    """提案式提示词不得要求 agent 自己把结论文件写出来。
+
+    **真机验出的第二撞。** operator 收到的提示词里既有可提案动作清单、又有任务那句
+    "然后把调优结论落盘"（那句与交接模式共用），于是它跑了 62 步、**0 提案**——按更
+    具体的那条指令做了。它不是不会提，是被告知了另一件事。
+
+    analyst 没出问题是巧合：归因那句"把候选池落盘"恰好与 attribution.analyze 的职责
+    一致，而算子调优那句指向的是交接产物 tuning_result.json。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "round-1").mkdir(parents=True)
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        text = render_role(proj, "operator")
+        assert "tuning_result.json" not in text, (
+            "提案式提示词里出现了交接产物的落点——agent 会去手写它而不提案"
+        )
+        assert "emit_intent" in text
+        assert "不自己跑测量" in text or "由控制面执行" in text
+    finally:
+        store.close()
+
+
+def test_handoff_prompt_still_names_the_product_for_manual_takeover(tmp_path):
+    """交接模式仍要给出产物落点——人工接管那条路没撤。
+
+    钉住上面那条不是靠"到处删掉产物名"实现的：**两种模式要说两件不同的事**，
+    而此前它们共用同一句任务说明。
+    """
+    from msagent.tuner_orchestrator.agents.prompts import render_handoff
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "round-1").mkdir(parents=True)
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        assert "tuning_result.json" in render_handoff(proj)
+    finally:
+        store.close()

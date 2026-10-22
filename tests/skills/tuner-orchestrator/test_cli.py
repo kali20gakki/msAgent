@@ -597,7 +597,11 @@ def test_handoff_prompt_accepts_phase_and_round_overrides(tmp_path, capsys):
         ]
     )
     out = capsys.readouterr().out
-    assert "OPERATOR_TUNING 交接任务（第 4 轮）" in out
+    # 混合通道阶段打的是提案式提示词（AI 真会看到的那份），而不是交接契约——
+    # 两者不同源会误导诊断：真机上部署侧照这个命令的输出判断"agent 收到的是老式
+    # 交接契约"，而真实调起走的是另一条路径。
+    assert "OPERATOR_TUNING（第 4 轮）" in out
+    # 人工接管仍是合法路径，故产物落点要一并给出
     assert "round-4/tuning/tuning_result.json" in out
 
 

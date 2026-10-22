@@ -25,7 +25,9 @@ from typing import Any
 
 from msagent.cli.theme import console
 from msagent.tuner_orchestrator.agents.projection import project
-from msagent.tuner_orchestrator.agents.prompts import render_handoff
+from msagent.tuner_orchestrator.agents import registry as reg
+from msagent.tuner_orchestrator.phases import handoff
+from msagent.tuner_orchestrator.agents.prompts import render_handoff, render_role
 from msagent.tuner_orchestrator.coordinator import Coordinator, RunOutcome
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases.predicates import decide_next_phase
@@ -623,7 +625,26 @@ def _handoff_prompt(args: argparse.Namespace) -> int:
             )
             return 0
 
-        text = render_handoff(projection)
+        # 混合通道阶段打提案式提示词，而不是交接契约。**两者不同源会误导诊断**：
+        # 部署侧照这个命令的输出判断"agent 收到的是老式交接契约"，而真实调起走的是
+        # render_role——结论在实质上对（任务那句话共用，确实要求手写产物），但依据
+        # 不对。既然这个命令的用途是"看 AI 会看到什么"，就该打它真会看到的那份。
+        #
+        # 人工接管仍是合法路径（回传产物的契约没撤），故附一行说明怎么走。
+        from msagent.tuner_orchestrator.phases import handlers as _handlers
+
+        if projection.phase in _handlers.MIXED_PHASES:
+            role = reg.role_for_phase(projection.phase) or "operator"
+            text = render_role(projection, role)
+            text += (
+                "\n---\n"
+                "以上是自动调起时 AI 收到的提示词（提案式）。若要人工接管本阶段，"
+                f"把结论写成 {handoff.product_path(projection.phase, projection.round_no)} "
+                "后执行 resume——回传契约仍然有效，字段要求用 "
+                "`msagent tuner status` 看阻塞说明。\n"
+            )
+        else:
+            text = render_handoff(projection)
         if args.out:
             out = Path(args.out)
             out.parent.mkdir(parents=True, exist_ok=True)

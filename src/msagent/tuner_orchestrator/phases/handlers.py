@@ -447,6 +447,9 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                     # 工作目录里找不到文件，而那表现为"命令失败"而非"目录不对"。
                     # 缺省取解析出的工程仓根——**那是产出方给的事实，比让提案复述可靠**
                     "cwd": plan.get("work_dir") or _repo_root(context),
+                    # 本 run 分到哪几张卡由配置解析给出。共享机上不传它等于让命令
+                    # 自己挑卡，而挑到的可能是别人正在用的那张
+                    "npu_devices": _npu_devices(context),
                 },
                 resources=["npu", "worktree"],
             )
@@ -461,7 +464,15 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
             return [
                 context.task(
                     "op.msopprof",
-                    {**base, "args": plan["msopprof_args"], "mode": plan.get("mode")},
+                    {
+                        **base,
+                        "args": plan["msopprof_args"],
+                        "mode": plan.get("mode"),
+                        # 重采这条分支与首采共用同一组执行约束：工作目录与可见卡
+                        # 不能只在一条路径上设——漏的那条正是不会被注意到的那条
+                        "cwd": plan.get("work_dir") or _repo_root(context),
+                        "npu_devices": _npu_devices(context),
+                    },
                     resources=["npu"],
                 )
             ]
@@ -490,6 +501,7 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                     # 精度测试路径通常相对工程仓根；不给 cwd 的话 pytest 在控制面的
                     # 工作目录里跑，找不到那个文件而表现为"测试失败"
                     "cwd": plan.get("work_dir") or _repo_root(context),
+                    "npu_devices": _npu_devices(context),
                 },
                 resources=["npu"],
             )
@@ -503,6 +515,7 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                     **base,
                     "edit_round": edit_round,
                     "cwd": plan.get("work_dir") or _repo_root(context),
+                    "npu_devices": _npu_devices(context),
                 },
                 resources=["npu"],
             )
@@ -684,6 +697,17 @@ def _json_or_none(path: Path) -> dict | None:
     except (OSError, json.JSONDecodeError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _npu_devices(context: PlanContext) -> str | None:
+    """入：``context`` 规划上下文。出：本 run 的可见卡号串；解析不出为 None。
+
+    取自配置解析的 ``npu_devices``。**这条关系到同机其他用户**：不传它，执行的命令
+    会自己挑卡，而挑到的可能是别人正在用的那张——后果不是"命令失败"，是别人的任务
+    被挤掉。与 cwd 同理，取产出方给的事实而非让提案复述。
+    """
+    value = (context.resolved or {}).get("npu_devices")
+    return str(value) if value else None
 
 
 def _repo_root(context: PlanContext) -> str | None:

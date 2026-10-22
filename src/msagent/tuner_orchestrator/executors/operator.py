@@ -123,7 +123,7 @@ def _measure(
     returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 工程自带命令
         argv,
         cwd=params.get("cwd"),
-        env=None,
+        env=_device_env(params),
         timeout=int(params.get("timeout_sec", 1800)),
     )
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -232,6 +232,25 @@ def _record_result(
         timeout_sec=params.get("timeout_sec", 600),
         log_path=log_path,
     )
+
+
+# 可见卡的环境变量名。本 run 分到哪几张卡是**配置解析的产出**，不是提案能决定的。
+NPU_VISIBLE_ENV = "ASCEND_RT_VISIBLE_DEVICES"
+
+
+def _device_env(params: dict[str, Any]) -> dict[str, str] | None:
+    """入：``params`` 动作参数（取 ``npu_devices``）。出：要追加的环境变量；无则 None。
+
+    **这一条关系到别人的卡。** 共享机上同时跑着别的 run 与别人的任务，而本模块此前
+    三处执行外部命令都传 ``env=None`` ——继承父环境，于是一条贪婪抓卡的 benchmark
+    会撞到别人正在用的卡上。与 ``cwd`` 那条同理：产出方给的事实比让提案复述可靠，
+    而这一条的后果不是"命令失败"，是**别人的任务被挤掉**。
+
+    部署侧在启动壳里手工导出过这个变量兜住；那是对的应急手段，但不该是长期依赖——
+    壳里导的值与控制面知道的值是两个事实源，而不一致时没人会发现。
+    """
+    devices = str(params.get("npu_devices") or "").strip()
+    return {NPU_VISIBLE_ENV: devices} if devices else None
 
 
 def _tuning_dir(deps: ExecutorDeps, params: dict[str, Any]) -> Path | None:
@@ -366,7 +385,7 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 非 skill 脚本
         argv,
         cwd=params.get("cwd"),
-        env=None,
+        env=_device_env(params),
         timeout=int(params.get("timeout_sec", 3600)),
     )
     (base / "msopprof.log").write_text(
@@ -459,7 +478,7 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 工程自带命令
         [str(item) for item in argv],
         cwd=params.get("cwd"),
-        env=None,
+        env=_device_env(params),
         timeout=int(params.get("timeout_sec", 3600)),
     )
 
