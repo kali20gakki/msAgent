@@ -1,0 +1,243 @@
+"""包脚本的执行器：拼出的命令行，真实脚本认不认（回归用）。
+
+**这条用例是探针的固化版本。** 探针（``replay/probe_script_args.py``）是手动跑的，
+而它抓到的三处缺陷都属于"词表写在别人的代码里，而我按印象填"：
+
+======================  =====================================================
+``--mode event``        ``event`` 是 ``--timing-method`` 的取值，``--mode`` 只收 board|sim
+``--timing-method``     默认值填了 ``npu_event``，而词表里是 ``event``
+三个必填项缺失          ``--soc`` / ``--precision`` / ``--kernel-avg-us``
+======================  =====================================================
+
+这类错的共同点是：**单测桩掉脚本就看不见，而真机要花一次调起才撞上**。而它们全都
+能在本机查出来——那四个脚本是纯 Python 的分析与落盘工具，不需要昇腾卡。
+
+做法：用真实执行器代码走一遍拼参数的路径（只把"执行"换成记录），然后拿记下来的
+argv **真的去调那个脚本**。查的是"真实脚本接不接受这条真实命令行"，而不是"我以为的
+参数名对不对"——后者在我脑子里和在代码里一致，而那正是出错的地方。
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+from msagent.tuner_orchestrator.executors import operator as op_exec
+from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+from msagent.tuner_orchestrator.executors.script import ScriptResult
+from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SKILL_SCRIPTS = REPO_ROOT / "skills" / "operator" / "ops-performance-tuning" / "scripts"
+OP = "demo_op"
+
+# 基准命令的输出：耗时要能被 timing_regex 读出来（result_saver 只记录不测量）
+BENCH_STDOUT = "kernel_avg_us=336.6\n"
+
+
+@dataclass
+class Recorder:
+    """只记录执行器拼出的命令行，不真执行。
+
+    ``ScriptResult`` 按**真实字段**构造。探针第一版在这里传了 ``ok=``（凭印象写的），
+    而那个类没有这个字段——于是每个执行器都抛 TypeError，第二阶段整段没跑。
+    讽刺的是这正是本用例要查的那类错。
+    """
+
+    calls: list[tuple[str, list[str]]] = field(default_factory=list)
+
+    def run(self, skill, script, args, **kwargs):
+        self.calls.append((script, [str(a) for a in args]))
+        output_path = kwargs.get("output_path")
+        if output_path is not None:
+            Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(output_path).write_text("{}", encoding="utf-8")
+        return ScriptResult(
+            returncode=0, stdout="", stderr="", elapsed_sec=0.0, command=[], output={}
+        )
+
+    def _executor(self, argv, **kwargs):
+        self.calls.append((str(argv[0]), [str(a) for a in argv[1:]]))
+        return 0, BENCH_STDOUT, ""
+
+
+def seed(run_dir: Path) -> Path:
+    """出：摆好前置产物的算子目录。
+
+    每份前置产物都按**真实产出方的形态**摆：result 文件名是
+    ``{variant}_{mode}_{时间戳}.json``、Bound 初筛要的是 ``PipeUtilization.csv`` 且
+    列名在 ``aic_*``/``aiv_*`` 两组里。摆错的话脚本会报"没有可用数据"，而那种失败
+    会把真问题盖住——"这个输入在真实使用里会出现吗"要问的就是这个。
+    """
+    base = run_dir / "round-1" / "tuning" / OP
+    (base / "msopprof").mkdir(parents=True)
+    (base / "msopprof" / "PipeUtilization.csv").write_text(
+        "aiv_mte3_ratio,aiv_scalar_ratio,aiv_vec_ratio\n0.82,0.11,0.07\n",
+        encoding="utf-8",
+    )
+    (base / "scope.json").write_text(
+        json.dumps(
+            {
+                "op": OP,
+                "soc": "a2",
+                "mode": "board",
+                "shapes_topn": [["8,157", "int64"]],
+                "timing": {"method": "event", "warmup": 5, "repeat": 20},
+                "benchmark_command": ["python", "bench.py"],
+                "timing_regex": r"kernel_avg_us=([0-9.]+)",
+                "round_no": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    for variant, directory, us in (
+        ("baseline", base / "baseline", 336.6),
+        ("round1", base / "rounds" / "1", 268.4),
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"{variant}_board_20261022T010000Z.json").write_text(
+            json.dumps(
+                {
+                    "op": OP,
+                    "variant": variant,
+                    "mode": "board",
+                    "precision": "pass",
+                    "kernel_avg_us": us,
+                    "timing_method": "event",
+                }
+            ),
+            encoding="utf-8",
+        )
+    return base
+
+
+def params_for(kind: str, base: Path) -> dict:
+    """出：该动作的参数（按动作目录的必填项给齐）。"""
+    common = {"op": OP, "round_no": 1}
+    bench = {
+        "benchmark_command": ["python", "bench.py"],
+        "timing_regex": r"kernel_avg_us=([0-9.]+)",
+        "soc": "a2",
+        "mode": "board",
+    }
+    return {
+        "op.baseline": {
+            **common,
+            **bench,
+            "dsl": "triton",
+            "shapes_topn": [["8,157", "int64"]],
+            "warmup": 5,
+            "repeat": 20,
+        },
+        "op.perf": {**common, "edit_round": 1},  # 口径从 scope 读回
+        "op.bound_analyze": common,
+        "op.delta_report": {
+            **common,
+            "baseline_result": str(
+                base / "baseline" / "baseline_board_20261022T010000Z.json"
+            ),
+            "after_result": str(
+                base / "rounds" / "1" / "round1_board_20261022T010000Z.json"
+            ),
+        },
+        "op.stop_eval": {
+            **common,
+            "state": {
+                "operator": OP,
+                "goal": {"direction": "lower", "noise_band_pct": 5},
+                "rounds": [],
+            },
+        },
+    }[kind]
+
+
+HANDLERS = {
+    "op.baseline": op_exec.baseline,
+    "op.perf": op_exec.perf,
+    "op.bound_analyze": op_exec.bound_analyze,
+    "op.delta_report": op_exec.delta_report,
+    "op.stop_eval": op_exec.stop_eval,
+}
+
+
+def argv_of(kind: str, tmp_path: Path) -> list[tuple[str, list[str]]]:
+    """出：该执行器拼出的全部命令行 ``[(脚本, 参数)]``。"""
+    run_dir = tmp_path / "tuner-probe"
+    base = seed(run_dir)
+    recorder = Recorder()
+    deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
+    deps.scripts = recorder  # type: ignore[assignment]
+    task = Task(task_id=kind, kind=kind, params=params_for(kind, base))
+    HANDLERS[kind](RunnerContext(task=task, run_dir=run_dir), deps)
+    return recorder.calls
+
+
+@pytest.mark.parametrize("kind", sorted(HANDLERS))
+def test_real_script_accepts_the_argv_the_executor_builds(kind, tmp_path):
+    """每个包脚本的执行器拼出的命令行，真实脚本都必须接受。
+
+    不是比对参数表，而是**真的调一次**：argparse 的 choices、required、互斥关系
+    只有真调才会报出来。那四个脚本是纯 Python 的，不需要昇腾卡。
+    """
+    problems: list[str] = []
+    for script, args in argv_of(kind, tmp_path):
+        path = SKILL_SCRIPTS / script
+        if not path.is_file():
+            continue  # 非 skill 脚本（基准命令、msprof op）由真机核对
+        completed = subprocess.run(
+            [sys.executable, "-I", str(path), *args],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if completed.returncode != 0:
+            tail = (completed.stderr or completed.stdout or "").strip().splitlines()
+            problems.append(
+                f"{script} 拒收：{tail[-1] if tail else completed.returncode}\n"
+                f"  argv: {' '.join(args)}"
+            )
+    assert not problems, "\n".join(problems)
+
+
+def test_timing_method_stays_in_the_script_vocabulary():
+    """落进 scope 的计时方法必须在脚本词表内。
+
+    默认值此前是 ``npu_event``，而词表里是 ``event``——复测那一步才报错，而那时基线
+    已经建完了。**在落 scope 时纠正**比在使用时报错好。
+    """
+    assert op_exec._timing_method(None) in op_exec.TIMING_METHODS  # noqa: SLF001
+    assert op_exec._timing_method("npu_event") == "event"  # noqa: SLF001
+    assert op_exec._timing_method("msprof") == "msprof"  # noqa: SLF001
+
+
+def test_run_mode_is_not_a_timing_method():
+    """``--mode`` 与 ``--timing-method`` 是两件事，词表不得交叉。
+
+    把 ``event`` 填进 ``--mode`` 是真机上算子调优第一个任务就会失败的原因。
+    """
+    assert "event" not in op_exec.RUN_MODES
+    assert set(op_exec.RUN_MODES) == {"board", "sim"}
+
+
+def test_missing_soc_is_refused_not_passed_as_empty(tmp_path):
+    """缺芯片代际时拒收，不传空串。
+
+    ``--soc`` 是必填项，而传 ``""`` 脚本收得下——然后把一条没有代际的结果记进档案，
+    而代际决定了这些数字能和什么比。
+    """
+    run_dir = tmp_path / "tuner-probe"
+    base = seed(run_dir)
+    recorder = Recorder()
+    deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
+    deps.scripts = recorder  # type: ignore[assignment]
+    params = {k: v for k, v in params_for("op.baseline", base).items() if k != "soc"}
+    task = Task(task_id="op.baseline", kind="op.baseline", params=params)
+    result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False and "代际" in (result.error or "")

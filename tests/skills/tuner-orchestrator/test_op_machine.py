@@ -390,7 +390,8 @@ def test_baseline_writes_scope_with_timing(tmp_path):
             encoding="utf-8"
         )
     )
-    assert scope["timing"] == {"method": "npu_event", "warmup": 10, "repeat": 100}
+    # 计时方法用脚本词表里的 event（此前写的 npu_event 不在词表内，复测那一步才报错）
+    assert scope["timing"] == {"method": "event", "warmup": 10, "repeat": 100}
 
 
 def test_perf_reads_timing_back_from_scope(tmp_path):

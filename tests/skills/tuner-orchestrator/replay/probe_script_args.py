@@ -23,9 +23,13 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path  # noqa: E402 - REPO_ROOT 要用它
 
-sys.path.insert(0, "D:/work/msagent/msagent/src")
+# 仓根从本文件位置回溯（tests/skills/tuner-orchestrator/replay/ → 上四级），
+# **不写死开发机路径**：第一版写了 D:/work/...，于是在设备上整个第二阶段被跳过，
+# 而跳过的表现是"脚本不在本仓"，看起来像环境问题而不是探针缺陷。
+REPO_ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from msagent.tuner_orchestrator.executors import operator  # noqa: E402
@@ -51,12 +55,18 @@ class Captured:
         if output_path is not None:  # 让下游"读产物"那一步不至于崩在这里
             Path(output_path).parent.mkdir(parents=True, exist_ok=True)
             Path(output_path).write_text("{}", encoding="utf-8")
-        return ScriptResult(ok=True, returncode=0, stdout="", stderr="", output={})
+        # **按真实字段构造。** 第一版传了 ok=（凭印象写的），而 ScriptResult 没有
+        # 这个字段——于是每个执行器都抛 TypeError，探针的第二阶段（真调脚本）整段
+        # 没跑。讽刺的是这正是探针本身要查的那类错：凭印象写别人的接口。
+        return ScriptResult(
+            returncode=0, stdout="", stderr="", elapsed_sec=0.0, command=[], output={}
+        )
 
     # 非 skill 脚本（msprof op、工程精度命令）走的是这个口
     def _executor(self, argv, **kwargs):
         self.calls.append(("<直接执行>", argv[0], [str(a) for a in argv[1:]]))
-        return 0, "", ""
+        # 基准命令要吐一个可被 timing_regex 读出的耗时：result_saver 只记录不测量
+        return 0, "kernel_avg_us=336.6\n", ""
 
 
 def deps_for(run_dir: Path) -> tuple[ExecutorDeps, Captured]:
@@ -72,7 +82,13 @@ def seed(run_dir: Path) -> Path:
     base = run_dir / "round-1" / "tuning" / OP
     (base / "baseline").mkdir(parents=True)
     (base / "msopprof").mkdir(parents=True)
-    (base / "msopprof" / "op_summary.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    # bound_analyzer 搜的是 **/PipeUtilization.csv，列名在 aic_*/aiv_* 两组里
+    # （取自它的实现，不是猜的）。给一份名字与列都对的，否则它报"未找到"是夹具造成
+    # 的——而那种失败会把真问题盖住，正是"这个输入在真实使用里会出现吗"要问的
+    (base / "msopprof" / "PipeUtilization.csv").write_text(
+        "aiv_mte3_ratio,aiv_scalar_ratio,aiv_vec_ratio\n0.82,0.11,0.07\n",
+        encoding="utf-8",
+    )
     (base / "scope.json").write_text(
         json.dumps(
             {
@@ -80,15 +96,31 @@ def seed(run_dir: Path) -> Path:
                 "dsl": "triton",
                 "soc": "a2",
                 "shapes_topn": [["8,157", "int64"]],
-                "timing": {"method": "npu_event", "warmup": 5, "repeat": 20},
+                "timing": {"method": "event", "warmup": 5, "repeat": 20},
+                "mode": "board",
+                "benchmark_command": ["python", "bench.py"],
+                "timing_regex": r"kernel_avg_us=([0-9.]+)",
                 "round_no": 1,
             }
         ),
         encoding="utf-8",
     )
-    for name in ("baseline_board_20261021T010000Z.json",):
-        (base / "baseline" / name).write_text(
-            json.dumps({"op": OP, "variant": "baseline", "kernel_avg_us": 336.6}),
+    for variant, directory, us in (
+        ("baseline", base / "baseline", 336.6),
+        ("round1", base / "rounds" / "1", 268.4),
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / f"{variant}_board_20261021T010000Z.json").write_text(
+            json.dumps(
+                {
+                    "op": OP,
+                    "variant": variant,
+                    "mode": "board",
+                    "precision": "pass",
+                    "kernel_avg_us": us,
+                    "timing_method": "event",
+                }
+            ),
             encoding="utf-8",
         )
     return base
@@ -108,20 +140,25 @@ def build_calls() -> list[tuple[str, str, str, list[str]]]:
             "round_no": 1,
             "dsl": "triton",
             "soc": "a2",
+            "mode": "board",
+            "benchmark_command": ["python", "bench.py"],
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
             "shapes_topn": [["8,157", "int64"]],
             "warmup": 5,
             "repeat": 20,
             "source_path": "/x/bincount.py",
         },
         "op.bound_analyze": {"op": OP, "round_no": 1},
-        "op.perf": {"op": OP, "round_no": 1, "edit_round": 1},
+        "op.perf": {"op": OP, "round_no": 1, "edit_round": 1},  # 口径从 scope 读回
         "op.delta_report": {
             "op": OP,
             "round_no": 1,
             "baseline_result": str(
                 base / "baseline" / "baseline_board_20261021T010000Z.json"
             ),
-            "after_result": str(base / "rounds" / "1" / "round1_board_x.json"),
+            "after_result": str(
+                base / "rounds" / "1" / "round1_board_20261021T010000Z.json"
+            ),
         },
         "op.stop_eval": {
             "op": OP,

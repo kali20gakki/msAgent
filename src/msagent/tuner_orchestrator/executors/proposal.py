@@ -58,6 +58,32 @@ def _hotspots(deps: ExecutorDeps, params: dict[str, Any]) -> tuple[Path, dict | 
     return path, data if isinstance(data, dict) else None
 
 
+def _no_candidate_detail(candidates: list, op: str) -> str:
+    """入：``candidates`` 候选列表、``op`` 要找的算子名。出：找不到时的说明。
+
+    **报错要指向真正该改的东西。** 原先一律报"候选池里没有算子 X"，而那句话把矛头
+    指向提案方（你报了个不存在的算子）；真机上的实际情况是候选池自己用的是 ``name``
+    键而不是 ``op``——**提案给的名字是对的，是候选池的形态不对**。指错方向的代价是
+    让人去查提案，而问题在产物里。
+
+    三种情形分别说清：池空、键名不对、名字确实不在池里（此时列出池里有什么）。
+    """
+    if not candidates:
+        return f"候选池为空，无法定位 {op}——候选应由 attribution.analyze 先写出"
+    keys = {k for c in candidates if isinstance(c, dict) for k in c}
+    if "op" not in keys:
+        present = (
+            sorted(keys & {"name", "operator", "kernel", "op_name"}) or sorted(keys)[:6]
+        )
+        return (
+            f"候选池里的候选没有 op 键（现有键如 {present}），故按算子名找不到 {op}。"
+            "**这不是提案给错了名字，是候选池的形态不对**——它应由 "
+            "attribution.analyze 按契约写出，字段名以 op 为准"
+        )
+    available = [str(c.get("op")) for c in candidates if isinstance(c, dict)][:8]
+    return f"候选池里没有算子 {op}；池中现有：{'、'.join(available)}"
+
+
 def _write(path: Path, payload: Any) -> None:
     """入：``path`` 目标路径、``payload`` 可序列化内容。出：无。"""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -110,11 +136,12 @@ def locate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(
             "候选池不可读——定位结果须写回候选，而候选池是其唯一载体", ERROR_CONTRACT
         )
+    candidates = data.get("candidates") or []
     target = next(
-        (c for c in (data.get("candidates") or []) if c.get("op") == op), None
+        (c for c in candidates if isinstance(c, dict) and c.get("op") == op), None
     )
     if target is None:
-        return failed(f"候选池里没有算子 {op}", ERROR_CONTRACT)
+        return failed(_no_candidate_detail(candidates, op), ERROR_CONTRACT)
 
     for key in ("source_path", "shapes_topn", "call_chain", "attribution_status"):
         if params.get(key) is not None:
@@ -148,9 +175,11 @@ def select(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed("候选池不可读，无法标记选中", ERROR_CONTRACT)
 
     candidates = data.get("candidates") or []
-    target = next((c for c in candidates if c.get("op") == op), None)
+    target = next(
+        (c for c in candidates if isinstance(c, dict) and c.get("op") == op), None
+    )
     if target is None:
-        return failed(f"候选池里没有算子 {op}", ERROR_CONTRACT)
+        return failed(_no_candidate_detail(candidates, op), ERROR_CONTRACT)
 
     demoted = []
     for item in candidates:

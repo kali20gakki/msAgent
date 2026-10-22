@@ -67,9 +67,26 @@ CRITIC_TIMEOUT_SEC = 300.0
 # 本机用真实脚本一跑就报 invalid choice，而真机上它会是算子调优的第一个任务即失败。
 RUN_MODES = ("board", "sim")
 
+# ``--timing-method`` 的词表，同样取自脚本声明。**``npu_event`` 不在其中**——我把它
+# 当默认值写进了 scope，于是复测时 result_saver 报 invalid choice。这是同一家族的
+# 第三个取值错误（前两个是 ``--mode event``、停止准则脚本的 delta_pct 符号）：
+# **词表写在别人的代码里，而我按印象填**。探针一跑就报出来，不需要卡。
+TIMING_METHODS = ("event", "sim", "msprof", "msprof_task_duration", "profiler_summary")
+
 # 从基准命令输出里取耗时的两种读法。**必须二选一给出**：不同工程的 harness 输出格式
 # 不同，控制面不猜。
 TIMING_READERS = ("timing_regex", "timing_json_field")
+
+
+def _timing_method(value: Any) -> str:
+    """入：``value`` 调用方给的计时方法。出：词表内的取值；不合法时回落 ``event``。
+
+    回落而非报错：计时方法填错不影响测量本身（耗时是基准命令测出来的），只影响
+    档案里那一栏的标注。而**在落 scope 时纠正**比在复测时报错好——后者发生在基线
+    已经建完之后。
+    """
+    text = str(value or "").strip()
+    return text if text in TIMING_METHODS else "event"
 
 
 def _measure(
@@ -257,7 +274,9 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "soc": params.get("soc"),
         "shapes_topn": shapes,
         "timing": {
-            "method": params.get("timing_method") or "npu_event",
+            # 默认 event（设备 event 计时，脚本里标注为首选）。词表外的取值在落
+            # scope 时就纠正，免得复测那一步才报错——那时基线已经建完了
+            "method": _timing_method(params.get("timing_method")),
             "warmup": params.get("warmup"),
             "repeat": params.get("repeat"),
         },
