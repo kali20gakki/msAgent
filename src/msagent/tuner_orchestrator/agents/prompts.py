@@ -320,6 +320,25 @@ def _section_proposable(proj: StateProjection) -> list[str]:
         lines.append(f"  {meta.description}")
     lines += [
         "",
+        "### 怎么调（照抄这个形式）",
+        "",
+        "`emit_intent` 等工具**不是直接调用的**，要经 `run_tool` 转发：",
+        "",
+        "```",
+        'run_tool(tool_name="emit_intent", tool_args={',
+        '    "intent_type": "PROPOSE_ACTION",',
+        '    "payload": {"action_name": "<动作>", "args": {...}},',
+        '    "evidence": ["<产物字段名>", ...],',
+        "})",
+        "```",
+        "",
+        '`REQUEST` 同理：`tool_args={"intent_type": "REQUEST", '
+        '"payload": {"kind": "state"}}`。只读的 `get_state` / `get_artifact` / '
+        "`why_denied` 也都经 `run_tool`。",
+        "",
+        "**不用先探工具签名**：上面这个形式就是它的全部参数。真机上一次调起里 "
+        "`get_tool` 被调了 61 次、提案 0 次——它在反复确认怎么调，而不是在干活。",
+        "",
         '提案的形状是 `{"action_name": "<动作>", "args": {...}}`：**动作参数放在 '
         "`args` 子字典里**，与 `evidence` 分开。两者回答不同的问题——evidence 是"
         "你据什么判断，args 是这个动作作用在谁身上。参数放错位置等于没给。",

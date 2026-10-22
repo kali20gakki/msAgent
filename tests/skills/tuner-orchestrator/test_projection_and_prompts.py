@@ -729,3 +729,37 @@ def test_handoff_prompt_still_names_the_product_for_manual_takeover(tmp_path):
         assert "tuning_result.json" in render_handoff(proj)
     finally:
         store.close()
+
+
+def test_proposal_prompt_states_how_to_call_the_write_tool(tmp_path):
+    """提示词要写明**怎么调** emit_intent，而不只是"用它"。
+
+    **真机验出的第三撞。** operator 读懂了要提案（推理里写着"Propose via
+    emit_intent — first op.plan"），但卡在调用方式上：它的自述是
+    "presumably via a tool `run_tool` or `fetch_tools` — let me check available
+    tools"，然后 `get_tool` 被调了 61 次、提案 0 次。工具是可达的（not found 为 0），
+    它只是在反复确认怎么调。
+
+    这与"参数放哪"那次同形：**契约写了"要什么"没写"怎么给"**。靠 agent 自己摸出来
+    的那一环，摸不出来时不会报错——只表现为一次调起白跑。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "round-1").mkdir(parents=True)
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+    try:
+        for phase, role in (
+            (pm.ATTRIBUTION, "analyst"),
+            (pm.OPERATOR_TUNING, "operator"),
+        ):
+            text = render_role(
+                project(run_dir, phase=phase, round_no=1, store=store), role
+            )
+            assert "run_tool" in text, f"{phase}：没写明经 run_tool 转发"
+            assert "tool_name" in text and "tool_args" in text, (
+                f"{phase}：没给出 run_tool 的参数名"
+            )
+            assert "intent_type" in text, f"{phase}：没给出 intent_type 这一层"
+    finally:
+        store.close()
