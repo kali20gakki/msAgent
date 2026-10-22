@@ -440,10 +440,171 @@ def test_device_env_is_omitted_when_unknown(tmp_path):
     设成空串在昇腾上的含义是"没有可见卡"，那会让命令直接失败——而"不知道卡号"
     与"没有卡"是两件事。
     """
+    import os
+
     from msagent.tuner_orchestrator.executors import operator as op_exec
 
     assert op_exec._device_env({}) is None  # noqa: SLF001
     assert op_exec._device_env({"npu_devices": ""}) is None  # noqa: SLF001
-    assert op_exec._device_env({"npu_devices": "2,3"}) == {  # noqa: SLF001
-        op_exec.NPU_VISIBLE_ENV: "2,3"
-    }
+    # **给卡号时返回的是完整环境表，不是只含该变量的增量。** 下游
+    # ``subprocess.run(env=...)`` 的语义是整体替换——只回一个键的话，基准命令会在
+    # 一个没有 PATH、没有 CANN 环境的空壳里跑。第一版就是这么写的，文档还写着
+    # "追加"
+    env = op_exec._device_env({"npu_devices": "2,3"})  # noqa: SLF001
+    assert env is not None
+    assert env[op_exec.NPU_VISIBLE_ENV] == "2,3"
+    assert env.get("PATH") == os.environ.get("PATH"), "父环境的其余变量必须保留"
+    assert len(env) > 1, "只含一个键的环境表等于把基准命令扔进空环境"
+
+
+# ------------------------------------------------- import 路径交叉验证
+
+
+def _probe_interpreter(tmp_path, answers: dict):
+    """入：``tmp_path``、``answers`` 命令 → 输出。出：记录调用的假执行器。"""
+    calls: list[list[str]] = []
+
+    def fake_executor(command, *, cwd, env, timeout):
+        calls.append(list(command))
+        key = " ".join(command[:2])
+        answer = answers.get(key, answers.get(tuple(command), (0, "", "")))
+        return answer[0], answer[1], answer[2]
+
+    return calls, fake_executor
+
+
+def test_measure_blocks_when_import_resolves_elsewhere(tmp_path):
+    """改动树与 import 解析处不一致时，测量必须拦下而不是照测。
+
+    那种情形的表现是**性能毫无变化**，而"优化无效"是调优里的常态——不会被任何门禁
+    觉得异常，会被 `stop_no_gain` 正常计数三轮后收手，全链路不报错而结论是错的。
+    能抓它的只有交叉验证两个本该一致的来源。
+    """
+    import json
+
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "baseline").mkdir()
+    (run_dir / "baseline" / "resolved.json").write_text(
+        json.dumps(
+            {
+                "vllm_ascend_root": "/work/vllm-ascend",
+                "torch_npu_python": "/opt/torchnpu/bin/python",
+            }
+        ),
+        encoding="utf-8",
+    )
+    deps = ExecutorDeps(run_dir=run_dir)
+    calls, fake = _probe_interpreter(
+        tmp_path,
+        {
+            "/opt/torchnpu/bin/python -c": (
+                0,
+                "/somewhere-else/vllm_ascend/__init__.py\n",
+                "",
+            )
+        },
+    )
+    deps.scripts._executor = fake  # noqa: SLF001
+
+    value, note = op_exec._measure(
+        deps,
+        {
+            "benchmark_command": ["python", "bench.py"],
+            "timing_regex": r"(\d+)",
+            "cwd": "/work/vllm-ascend",
+        },
+        log_path=run_dir / "bench.log",
+    )
+    assert value is None
+    assert "不被 import 的那一份" in note
+    # 探测解释器用的是配置解析的那份，且带着可见卡约束
+    probe = [c for c in calls if c[0] == "/opt/torchnpu/bin/python"]
+    assert probe, "应先用配置解析的解释器探 import 路径"
+
+
+def test_measure_proceeds_when_import_matches_the_tree(tmp_path):
+    """两边一致时不得拦——这个检查的职责只是拦"两份都对、各说各话"的情形。"""
+    import json
+
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "baseline").mkdir()
+    (run_dir / "baseline" / "resolved.json").write_text(
+        json.dumps(
+            {
+                "vllm_ascend_root": str(tmp_path / "repo"),
+                "torch_npu_python": "/opt/torchnpu/bin/python",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "repo").mkdir()
+    deps = ExecutorDeps(run_dir=run_dir)
+
+    def fake_executor(command, *, cwd, env, timeout):
+        if command[0] == "/opt/torchnpu/bin/python":
+            return 0, f"{tmp_path / 'repo' / 'vllm_ascend' / '__init__.py'}\n", ""
+        return 0, "kernel_avg_us=42.0\n", ""
+
+    deps.scripts._executor = fake_executor  # noqa: SLF001
+
+    value, note = op_exec._measure(
+        deps,
+        {
+            "benchmark_command": ["python", "bench.py"],
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
+            "cwd": str(tmp_path / "repo"),
+        },
+        log_path=run_dir / "bench.log",
+    )
+    assert value == 42.0
+
+
+def test_measure_proceeds_when_the_probe_cannot_answer(tmp_path):
+    """探不出（解释器不在、模块导入不了）就放行：那条路的失败归基准命令自己报。
+
+    本检查拦的是"两份都对、各说各话"——那才是没有任何一方会报错的情形。
+    """
+    import json
+
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "baseline").mkdir()
+    (run_dir / "baseline" / "resolved.json").write_text(
+        json.dumps(
+            {
+                "vllm_ascend_root": "/work/vllm-ascend",
+                "torch_npu_python": "/no-such/python",
+            }
+        ),
+        encoding="utf-8",
+    )
+    deps = ExecutorDeps(run_dir=run_dir)
+
+    def fake_executor(command, *, cwd, env, timeout):
+        if command[0] == "/no-such/python":
+            return 1, "", "解释器不在"
+        return 0, "kernel_avg_us=7.5\n", ""
+
+    deps.scripts._executor = fake_executor  # noqa: SLF001
+
+    value, _ = op_exec._measure(
+        deps,
+        {
+            "benchmark_command": ["python", "bench.py"],
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
+            "cwd": "/work/vllm-ascend",
+        },
+        log_path=run_dir / "bench.log",
+    )
+    assert value == 7.5

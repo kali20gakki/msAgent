@@ -120,6 +120,15 @@ def _measure(
         )
 
     argv = [str(item) for item in command]
+    # **交叉验证：这次测量 import 到的实现，必须就是要改的那棵树。** 部署侧那台机上
+    # vllm-ascend 是 editable 安装且 ``import`` 直接解析到工程仓——这本来是对的；但
+    # editable 的实现方式（finder）换过、路径配错过、副本装过，任何一种都会让改动落
+    # 在不被 import 的那一份上。那种情形的表现是**性能毫无变化**，而"优化无效"是
+    # 调优里的常态，不会有任何门禁觉得异常——能抓它的只有交叉验证两个本该一致的
+    # 来源。探不出（解释器取不到、模块导入不了）就放行：测量命令自己会报它该报的。
+    mismatch = _import_mismatch(deps, params)
+    if mismatch:
+        return None, mismatch
     returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 工程自带命令
         argv,
         cwd=params.get("cwd"),
@@ -239,18 +248,98 @@ NPU_VISIBLE_ENV = "ASCEND_RT_VISIBLE_DEVICES"
 
 
 def _device_env(params: dict[str, Any]) -> dict[str, str] | None:
-    """入：``params`` 动作参数（取 ``npu_devices``）。出：要追加的环境变量；无则 None。
+    """入：``params`` 动作参数（取 ``npu_devices``）。出：完整的环境变量表；无则 None。
 
     **这一条关系到别人的卡。** 共享机上同时跑着别的 run 与别人的任务，而本模块此前
     三处执行外部命令都传 ``env=None`` ——继承父环境，于是一条贪婪抓卡的 benchmark
     会撞到别人正在用的卡上。与 ``cwd`` 那条同理：产出方给的事实比让提案复述可靠，
     而这一条的后果不是"命令失败"，是**别人的任务被挤掉**。
 
+    **返回的是完整环境表而不是增量。** 第一版只返回 ``{可见卡变量: 值}`` 一个键，
+    而下游 ``subprocess.run(env=...)`` 的语义是**整体替换**——于是给 ``npu_devices``
+    的效果不是"追加一个变量"，而是让基准命令在一个只剩一个变量的空环境里跑：没有
+    PATH、没有 ``LD_LIBRARY_PATH``、没有 CANN 的任何东西。**文档写"追加"而接线做
+    "替换"，两处各看各的都对，合起来是错的**——这就是"契约写了要什么、没写怎么给"
+    在环境变量上的形状。返回 None 时不变：继承父环境。
+
     部署侧在启动壳里手工导出过这个变量兜住；那是对的应急手段，但不该是长期依赖——
     壳里导的值与控制面知道的值是两个事实源，而不一致时没人会发现。
     """
     devices = str(params.get("npu_devices") or "").strip()
-    return {NPU_VISIBLE_ENV: devices} if devices else None
+    if not devices:
+        return None
+    import os
+
+    return {**os.environ, NPU_VISIBLE_ENV: devices}
+
+
+def _import_mismatch(deps: ExecutorDeps, params: dict[str, Any]) -> str | None:
+    """核对基准命令将 import 到的包与要改的树是否同一份。
+
+    入：``deps``、``params``（取 ``cwd``——要改的树；``npu_devices``）。出：不一致
+    的说明；一致或探不出时为 None。
+
+    包名从工程仓根的名字推（``vllm-ascend`` → ``vllm_ascend``）：全包已经以
+    ``vllm_ascend_root`` 这个键与该工程耦合，这不是新引入的耦合。解释器取配置解析
+    的 ``torch_npu_python``——测量要跑在带 torch_npu 的那份上，与服务的运行时一致。
+
+    **只在两边都探得到、且确实指向不同目录时报**。探不出（解释器不在、模块导入
+    失败、输出不认）就返回 None：那条路的失败归基准命令自己去报，本检查的职责只是
+    拦"两份都对、各说各话"的情形——那才是没有任何一方会报错的。
+    """
+    import json
+    from pathlib import Path as _P
+
+    tree = str(params.get("cwd") or "").strip()
+    if not tree:
+        return None
+    try:
+        resolved = json.loads(
+            (deps.run_dir / "baseline" / "resolved.json").read_text(encoding="utf-8")
+        )
+        if not isinstance(resolved, dict):
+            return None
+    except (OSError, ValueError):
+        return None
+    python = str(resolved.get("torch_npu_python") or "").strip()
+    root = str(resolved.get("vllm_ascend_root") or "").strip()
+    if not python or not root:
+        return None
+    module = _P(root).name.replace("-", "_")
+    if not module:
+        return None
+
+    probe = (
+        f"import {module}; print(getattr({module}, '__file__', ''))"
+    )
+    returncode, out, _err = deps.scripts._executor(  # noqa: SLF001 - 只读探测
+        [python, "-c", probe],
+        cwd=tree,
+        env=_device_env(params),
+        timeout=60,
+    )
+    if returncode != 0:
+        return None
+    imported = str(out or "").strip().splitlines()[-1] if out else ""
+    if not imported:
+        return None
+    # 包目录（…/vllm-ascend/vllm_ascend）的上一级才是工程仓根
+    package_root = _P(imported).resolve().parent.parent
+    if package_root == _P(root).resolve():
+        return None
+    if package_root == _P(tree).resolve():
+        # cwd 与 resolved 的根不是同一个，但 import 恰好落在 cwd 上：以实际为准，
+        # 顺带把 resolved 里的路径问题暴露出来（那会让别处也走错树）
+        return (
+            f"配置解析的工程仓根是 {root}，而基准命令要在 {tree} 里跑、import 也"
+            f"解析到那里——两处不一致，改 baseline/resolved.json 前不要继续测"
+        )
+    return (
+        f"改动会落在 {tree}，而基准命令 import 到的实现来自 {package_root}"
+        f"（{module} 的 __file__ 在 {imported}）。改动落在不被 import 的那一份上，"
+        "测出来必然是「这个优化无效」——而那是调优里的常态，不会有任何门禁觉得"
+        "异常。先对齐两处（editable 安装指向或工程仓根配置）再测"
+    )
 
 
 def _tuning_dir(deps: ExecutorDeps, params: dict[str, Any]) -> Path | None:
