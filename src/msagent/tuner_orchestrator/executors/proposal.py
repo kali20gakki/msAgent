@@ -364,6 +364,44 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
+    # **shape/dtype 修正通道。** 候选池里记录的 shapes_topn 是归因时落下的，而它可能
+    # 错——真机验出过：记录写着 bfloat16，而那个算子是整数计数（token id 与计数），
+    # 实际 dtype 是 int64。错的记录会被规划器原样塞进 op.baseline 的参数、冻进
+    # scope.json，于是"基准实际用的 shape"与"记录锁定的 shape"不一致，正是不可比
+    # 对账的入口。修正走本动作而不是 attribution.locate：locate 的阶段 scope 只有
+    # ATTRIBUTION，而需要修正的时刻在调优中段；且"采集用例"本就是本动作的职责域。
+    if params.get("shapes_topn") and not params.get("shapes_source"):
+        return failed(
+            "给了修正的 shape/dtype 清单但没说来源（shapes_source）——"
+            "修正一个无据可查的值等于把一个错的换成另一个错的。"
+            "给出来源：哪份交付件的哪一列，dtype 若是从源码确认的就给文件与行号",
+            ERROR_CONTRACT,
+        )
+    corrected = params.get("shapes_topn") is not None
+    if corrected:
+        path, data = _hotspots(deps, params)
+        if data is None:
+            return failed(
+                "给了 shape/dtype 修正，但候选池不可读——修正须写回候选记录",
+                ERROR_CONTRACT,
+            )
+        target = next(
+            (
+                c
+                for c in data.get("candidates") or []
+                if isinstance(c, dict) and c.get("op") == op
+            ),
+            None,
+        )
+        if target is None:
+            return failed(
+                _no_candidate_detail(data.get("candidates") or [], op), ERROR_CONTRACT
+            )
+        # 只改这两个键，status 等其余字段一概不动——修正不是重新归因
+        target["shapes_topn"] = params["shapes_topn"]
+        target["shapes_source"] = params["shapes_source"]
+        _write(path, data)
+
     payload = {
         "op": op,
         "msopprof_args": params.get("msopprof_args"),
@@ -397,6 +435,9 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         metrics={
             "has_accuracy_command": bool(payload["accuracy_command"]),
             "has_coverage_evidence": bool(payload["accuracy_covers"]),
+            # 修正是要被看见的事实：一份改过 dtype 的候选记录，事后对账时得知道它
+            # 在哪一步被谁改过，而不是发现"与归因时的值不一样"却查不出为什么
+            "shapes_corrected": corrected,
         },
     )
 

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from msagent.tuner_orchestrator.executors.base import (
@@ -161,7 +162,13 @@ def _restore_code(deps: ExecutorDeps, repo_dir: str, commit: str) -> tuple[bool,
         result = runner.run_command(args, timeout_sec=300)
         if not result.ok:
             return False, (result.stderr or result.stdout or "").strip()[-300:]
-    return True, f"已恢复至 {commit}（工作树根 {root}）"
+
+    # **恢复成功即清除半应用标记。** 不清的话，本函数的调用方在恢复后用
+    # ``observe`` 对账，而标记还在会让 compare 判 ``undecidable``——于是半应用
+    # 之后的那次回退**永远过不了自己的校验**，尽管它恰恰是半应用的处置手段。
+    # 代码已经恢复到已知提交，"代码态未知"的前提不复存在。
+    (Path(deps.run_dir) / observe.PATCH_APPLY_MARKER).unlink(missing_ok=True)
+    return True, f"已恢复至 {commit}（工作树根 {root}，半应用标记已清除）"
 
 
 def register(registry: Any, deps: ExecutorDeps) -> None:

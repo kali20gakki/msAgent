@@ -1426,3 +1426,157 @@ def test_registered_executors_are_callable_through_dispatcher(tmp_path):
     assert result.ok
     assert store.get_artifact("round-1/profiling/plan.json") is not None
     store.close()
+
+
+def test_rollback_clears_the_half_applied_marker(tmp_path):
+    """恢复成功即清除半应用标记。
+
+    不清的话，回退后的校验用 ``observe`` 对账，标记还在会让 compare 判
+    ``undecidable``——于是**半应用之后的那次回退永远过不了自己的校验**，尽管它
+    恰恰是半应用的处置手段。代码已恢复到已知提交，"代码态未知"的前提不复存在。
+    """
+    from msagent.tuner_orchestrator.executors import rollback
+    from msagent.tuner_orchestrator.state.observe import (
+        PATCH_APPLY_MARKER,
+        patch_half_applied,
+    )
+
+    marker = tmp_path / "tuner-demo" / PATCH_APPLY_MARKER
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("/repo", encoding="utf-8")
+    assert patch_half_applied(tmp_path / "tuner-demo")
+
+    scripts = FakeScripts()
+    deps = make_deps(tmp_path, scripts)
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {
+                "repo_dir": str(tmp_path),
+                "target_commit": "abc123",
+                "restart_service": False,
+            },
+        ),
+        deps,
+    )
+    assert result.ok
+    assert not patch_half_applied(
+        tmp_path / "tuner-demo"
+    ), "恢复成功后标记必须清除"
+
+
+# ------------------------------------------------- shape/dtype 修正通道
+
+
+def _pool_with_selected(tmp_path, *, dtype: str = "bfloat16", source=None):
+    """入：``tmp_path``、``dtype`` 记录里的 dtype、``source`` 记录里的来源。
+    出：(run 目录, 候选池路径)。模拟真机那份错记录：dtype bfloat16、来源 None。
+    """
+    import json
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir(exist_ok=True)
+    pool = run_dir / "round-1" / "hotspots.json"
+    pool.parent.mkdir(parents=True, exist_ok=True)
+    pool.write_text(
+        json.dumps(
+            {
+                "round": 1,
+                "candidates": [
+                    {
+                        "op": "demo_op",
+                        "status": "selected",
+                        "source": "vllm-ascend",
+                        "shapes_topn": [["8,157", dtype]],
+                        "shapes_source": source,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return run_dir, pool
+
+
+def test_plan_corrects_the_recorded_shapes(tmp_path):
+    """op.plan 可修正候选记录里错的 shape/dtype——这就是真机那条错记录的出路。
+
+    记录写着 bfloat16 而实际是 int64（整数计数算子）；错的记录会被规划器原样塞进
+    op.baseline 的参数、冻进 scope.json，于是"基准实际用的 shape"与"记录锁定的
+    shape"不一致。修正走 op.plan 而非 attribution.locate：locate 的阶段 scope 只有
+    ATTRIBUTION，而需要修正的时刻在调优中段。
+    """
+    import json
+
+    from msagent.tuner_orchestrator.executors import proposal
+
+    run_dir, pool = _pool_with_selected(tmp_path)
+    deps = make_deps(tmp_path)  # make_deps 自建 tuner-demo，与夹具同一路径
+    result = proposal.plan(
+        make_context(
+            "op.plan",
+            {
+                "op": "demo_op",
+                "shapes_topn": [["8,157", "int64"]],
+                "shapes_source": "kernel_details.csv 的 Input Shapes；dtype 由源码确认",
+                "benchmark_command": ["python", "bench.py"],
+                "timing_regex": r"us=([0-9.]+)",
+            },
+        ),
+        deps,
+    )
+    assert result.ok, result.error
+    assert result.metrics["shapes_corrected"] is True
+    fixed = json.loads(pool.read_text(encoding="utf-8"))["candidates"][0]
+    assert fixed["shapes_topn"] == [["8,157", "int64"]]
+    assert "源码" in fixed["shapes_source"]
+    # 修正不是重新归因：其余字段一概不动
+    assert fixed["status"] == "selected"
+    assert fixed["source"] == "vllm-ascend"
+
+
+def test_plan_correction_requires_a_source(tmp_path):
+    """无据的修正被拒——换一个错的值不叫修正。"""
+    from msagent.tuner_orchestrator.executors import proposal
+
+    run_dir, _pool = _pool_with_selected(tmp_path)
+    deps = make_deps(tmp_path)  # 同上
+    result = proposal.plan(
+        make_context(
+            "op.plan",
+            {
+                "op": "demo_op",
+                "shapes_topn": [["8,157", "int64"]],
+                "benchmark_command": ["python", "bench.py"],
+                "timing_regex": r"us=([0-9.]+)",
+            },
+        ),
+        deps,
+    )
+    assert result.status == "failed"
+    assert "无据可查" in (result.error or "")
+
+
+def test_plan_without_correction_leaves_the_pool_untouched(tmp_path):
+    """不给修正就不动候选池——这条通道只在显式给出时生效。"""
+    import json
+
+    from msagent.tuner_orchestrator.executors import proposal
+
+    run_dir, pool = _pool_with_selected(tmp_path)
+    before = pool.read_text(encoding="utf-8")
+    deps = make_deps(tmp_path)  # 同上
+    result = proposal.plan(
+        make_context(
+            "op.plan",
+            {
+                "op": "demo_op",
+                "benchmark_command": ["python", "bench.py"],
+                "timing_regex": r"us=([0-9.]+)",
+            },
+        ),
+        deps,
+    )
+    assert result.ok
+    assert result.metrics["shapes_corrected"] is False
+    assert pool.read_text(encoding="utf-8") == before

@@ -421,6 +421,9 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         runtime_min=5.0,
         description=(
             "提案采集用例与同型优化机制（结合能力映射命中的 skill）。"
+            "**核一眼候选记录里的 shape/dtype**：它与你在交付件或源码里实测的不符时，"
+            "在本提案的 shapes_topn 里给出修正、并在 shapes_source 里给出依据"
+            "（无据的修正等于换一个错）。记录值会被原样冻进基线口径，错了三处同错。"
             "另有两对条件必填：给了 accuracy_command 就要给 accuracy_covers"
             "（从测试入口到被改符号的调用链——测试存在不等于它测到你改的那段）；"
             "给了 benchmark_command 就要给耗时读法。缺精度命令时精度那一步不会被"
