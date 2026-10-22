@@ -1042,6 +1042,18 @@ def test_gate_requirements_cover_what_executors_refuse():
         )
         store = StateStore(run_dir, "tuner-demo")
         store.create_run(model="demo")
+        # 配置解析的产出：op.edit 要据它定"在哪棵树上改"。**故意指向一个非 git 目录**
+        # ——此处要验的不变式只针对"提案内容的毛病"，而"工程仓没有版本控制"是环境
+        # 问题（执行器以 ERROR_ENVIRONMENT 拒收，不计入本检查）。
+        #
+        # 若将来把它改成真 git 仓，**必须同时让工作树是脏的**：op.edit 在干净树上会
+        # 以契约违规拒收（"说改了而磁盘上没改"），那一条门禁查不了，于是本检查会失败。
+        (run_dir / "baseline").mkdir(parents=True, exist_ok=True)
+        (run_dir / "baseline" / "resolved.json").write_text(
+            json.dumps({"vllm_ascend_root": str(root / "not-a-git-repo")}),
+            encoding="utf-8",
+        )
+        (root / "not-a-git-repo").mkdir(parents=True, exist_ok=True)
         deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
         registry = ExecutorRegistry()
         register_all(registry, deps)

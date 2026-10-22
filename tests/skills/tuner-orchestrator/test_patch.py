@@ -1,0 +1,543 @@
+"""工作树护栏与 patch 生成/应用/撤销的用例。
+
+**用真 git 仓而不是假执行器。** 这组用例要验的恰恰是 git 自己的行为——主工作树与
+副本怎么区分、`git diff` 含不含未跟踪文件、`--check` 失败时工作树有没有被动过。
+把 git 换成假的，验的就只是我对 git 的想象，而今天这一整轮排查正是因为"想象的那份"
+和"实际跑的那份"不是一回事。
+
+按计划文档给批次 4 的顺序：**先验撤销，再验应用**。先有收拾现场的能力，再做会弄脏
+现场的事；反过来的话，一旦应用出问题，现场就脏在一个还没有工具去清的状态上。
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from msagent.tuner_orchestrator.executors import patch as pt
+from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+
+pytestmark = pytest.mark.skipif(
+    shutil.which("git") is None, reason="本机没有 git，这组用例要验 git 的真实行为"
+)
+
+
+def _git(cwd: Path, *args: str) -> None:
+    """入：``cwd`` 工作目录、``args`` git 参数。出：无（失败即抛）。"""
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+    )
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    """出：一个有一次提交、工作树干净的 git 仓。"""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    (root / "kernel.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    (root / "keep.txt").write_text("别人的东西\n", encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "init")
+    return root
+
+
+@pytest.fixture
+def deps(tmp_path: Path) -> ExecutorDeps:
+    """出：接真 ScriptRunner 的执行器依赖（run 目录另开，不与代码仓混）。"""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    return ExecutorDeps(run_dir=run_dir)
+
+
+# ---------------------------------------------------------------- 身份判定
+
+
+def test_classify_main_worktree(deps, repo):
+    """真实工程仓判为主工作树。"""
+    kind, root = pt.classify_tree(deps, repo)
+    assert kind == pt.TREE_MAIN
+    assert Path(root).resolve() == repo.resolve()
+
+
+def test_classify_linked_worktree(deps, repo, tmp_path):
+    """``git worktree add`` 建出的副本判为 linked。
+
+    判据是 ``--absolute-git-dir`` 与 ``--git-common-dir`` 是否相同，用的是 git 自己的
+    事实，而不是"路径里有没有 worktree 字样"那种约定。
+    """
+    copy = tmp_path / "copy"
+    _git(repo, "worktree", "add", "--detach", str(copy), "HEAD")
+    kind, root = pt.classify_tree(deps, copy)
+    assert kind == pt.TREE_LINKED
+    assert Path(root).resolve() == copy.resolve()
+
+
+def test_classify_non_git_directory(deps, tmp_path):
+    """普通目录判 not_git——此类目录没有自带撤销能力，处置与"路径算错"不同。"""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    kind, detail = pt.classify_tree(deps, plain)
+    assert kind == pt.TREE_NOT_GIT
+    assert detail
+
+
+def test_classify_missing_directory(deps, tmp_path):
+    """路径不存在单列：那是上游事实有问题，不是"这里没有版本控制"。"""
+    kind, detail = pt.classify_tree(deps, tmp_path / "nope")
+    assert kind == pt.TREE_MISSING
+    assert "不存在" in detail
+
+
+def test_classify_subdirectory_resolves_to_the_root(deps, repo):
+    """传子目录时解析到工作树根——git 自己会往上找，我们要和它一致。"""
+    nested = repo / "pkg" / "deep"
+    nested.mkdir(parents=True)
+    kind, root = pt.classify_tree(deps, nested)
+    assert kind == pt.TREE_MAIN
+    assert Path(root).resolve() == repo.resolve()
+
+
+# ---------------------------------------------------------------- 状态
+
+
+def test_status_of_a_clean_tree(deps, repo):
+    status = pt.tree_status(deps, repo)
+    assert status.kind == pt.TREE_MAIN
+    assert not status.dirty
+    assert status.modified == [] and status.untracked == []
+
+
+def test_status_separates_modified_from_untracked(deps, repo):
+    """已跟踪改动与未跟踪文件要分开——后者不进 ``git diff``，混在一起会漏掉新增。"""
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    (repo / "new_kernel.py").write_text("x = 1\n", encoding="utf-8")
+    status = pt.tree_status(deps, repo)
+    assert status.modified == ["kernel.py"]
+    assert status.untracked == ["new_kernel.py"]
+    assert status.dirty
+
+
+def test_status_takes_the_new_name_of_a_rename(deps, repo):
+    """重命名行取 ``->`` 右侧——那才是现在磁盘上的路径。"""
+    _git(repo, "mv", "kernel.py", "renamed.py")
+    status = pt.tree_status(deps, repo)
+    assert "renamed.py" in status.modified
+    assert "kernel.py" not in status.modified
+
+
+# ---------------------------------------------------------------- 撤销（先验）
+
+
+def test_revert_refuses_main_worktree_by_default(deps, repo):
+    """**默认不碰主工作树。** 要动真实工程仓必须显式声明，不能靠默认值滑进去。"""
+    (repo / "kernel.py").write_text("坏改动\n", encoding="utf-8")
+    ok, detail = pt.revert_tree(deps, repo)
+    assert ok is False
+    assert "只允许副本" in detail
+    assert (repo / "kernel.py").read_text(encoding="utf-8") == "坏改动\n", (
+        "被拒的撤销不该已经动过文件"
+    )
+
+
+def test_revert_main_requires_a_declared_root(deps, repo):
+    """声明了范围还要给 declared_root——它是"路径有没有算错"的核对项。"""
+    ok, detail = pt.revert_tree(deps, repo, scope=pt.SCOPE_DECLARED_MAIN)
+    assert ok is False
+    assert "declared_root" in detail
+
+
+def test_revert_refuses_when_declared_root_disagrees(deps, repo, tmp_path):
+    """声明的根与实际解析出的根不一致即拒绝。
+
+    挡的正是今天那轮排查的形状：代码在位、唯一、正确，而作用在了另一份东西上。
+    """
+    (repo / "kernel.py").write_text("坏改动\n", encoding="utf-8")
+    ok, detail = pt.revert_tree(
+        deps,
+        repo,
+        scope=pt.SCOPE_DECLARED_MAIN,
+        declared_root=tmp_path / "another-repo",
+    )
+    assert ok is False
+    assert "不一致" in detail
+    assert (repo / "kernel.py").read_text(encoding="utf-8") == "坏改动\n"
+
+
+def test_revert_main_restores_tracked_files(deps, repo):
+    """声明齐备时主工作树上的已跟踪改动被丢弃。"""
+    (repo / "kernel.py").write_text("坏改动\n", encoding="utf-8")
+    ok, _ = pt.revert_tree(
+        deps, repo, scope=pt.SCOPE_DECLARED_MAIN, declared_root=repo
+    )
+    assert ok
+    assert (repo / "kernel.py").read_text(encoding="utf-8") == "def f():\n    return 1\n"
+
+
+def test_revert_main_only_deletes_files_it_was_told_it_created(deps, repo):
+    """**主工作树上禁止宽扫。** 只删名单里的，别人的未跟踪文件一个不动。
+
+    这与"禁止 `pkill -f` 扫杀"是同一条纪律：共享的现场上只能动你确知是自己造出来的
+    东西，而"看起来像是我造的"不算确知。
+    """
+    (repo / "mine.py").write_text("本轮新建\n", encoding="utf-8")
+    (repo / "theirs.log").write_text("别人的未跟踪文件\n", encoding="utf-8")
+    ok, detail = pt.revert_tree(
+        deps,
+        repo,
+        scope=pt.SCOPE_DECLARED_MAIN,
+        declared_root=repo,
+        created=["mine.py"],
+    )
+    assert ok
+    assert not (repo / "mine.py").exists()
+    assert (repo / "theirs.log").exists(), "不在名单里的未跟踪文件必须留着"
+    assert "未动" in detail, "剩下的未跟踪文件要如实说出来，不能假装干净"
+
+
+def test_revert_linked_worktree_sweeps_clean(deps, repo, tmp_path):
+    """副本上允许 ``git clean -fd``——它本来就是可丢弃的，且不需要显式声明。"""
+    copy = tmp_path / "copy"
+    _git(repo, "worktree", "add", "--detach", str(copy), "HEAD")
+    (copy / "kernel.py").write_text("改了\n", encoding="utf-8")
+    (copy / "junk.py").write_text("新建\n", encoding="utf-8")
+    ok, detail = pt.revert_tree(deps, copy)
+    assert ok, detail
+    assert not (copy / "junk.py").exists()
+    assert (copy / "kernel.py").read_text(encoding="utf-8").startswith("def f()")
+
+
+def test_revert_reports_non_git_directories_as_needing_backups(deps, tmp_path):
+    """不是 git 仓时说清"没有自带撤销能力"，而不是报一个含糊的失败。"""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    ok, detail = pt.revert_tree(deps, plain, scope=pt.SCOPE_DECLARED_MAIN,
+                               declared_root=plain)
+    assert ok is False
+    assert "备份" in detail
+
+
+# ---------------------------------------------------------------- 生成
+
+
+def test_generate_refuses_a_clean_tree(deps, repo):
+    """**工作树干净即失败。**
+
+    "说改了而磁盘上没改"必须报出来：不报的话会落下一份记录着空改动的 patch.diff，
+    而它看起来与"改了但 diff 没取到"完全一样。
+    """
+    result = pt.generate_diff(deps, repo)
+    assert result.ok is False
+    assert "没有任何改动" in result.detail
+
+
+def test_generate_takes_the_diff_from_the_tree(deps, repo):
+    """diff 来自工作树实测，不来自提案里的字符串。"""
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    result = pt.generate_diff(deps, repo)
+    assert result.ok
+    assert "kernel.py" in result.diff
+    assert "return 2" in result.diff
+    assert result.diff.endswith("\n")
+
+
+def test_generate_flags_a_mismatch_with_the_claimed_diff(deps, repo):
+    """提案声称的 diff 与实测不一致时报出来，并按实测落盘。
+
+    这是"产物应当只在它所记录的事情真的发生之后才落盘"的同一处应用：不静默取其一，
+    因为两者不一致本身就是要知道的事。
+    """
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    result = pt.generate_diff(deps, repo, claimed="--- 我声称改的是别的东西\n")
+    assert result.ok
+    assert result.claimed_mismatch
+    assert "不一致" in result.detail
+    assert "return 2" in result.diff
+
+
+def test_generate_accepts_a_matching_claim_without_complaint(deps, repo):
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    actual = pt.generate_diff(deps, repo).diff
+    again = pt.generate_diff(deps, repo, claimed=actual)
+    assert again.ok and not again.claimed_mismatch
+
+
+def test_generate_includes_new_files_in_a_linked_worktree(deps, repo, tmp_path):
+    """副本上用 ``git add -N`` 把未跟踪文件纳入 diff——新增文件不该被静默丢掉。"""
+    copy = tmp_path / "copy"
+    _git(repo, "worktree", "add", "--detach", str(copy), "HEAD")
+    (copy / "brand_new.py").write_text("y = 2\n", encoding="utf-8")
+    result = pt.generate_diff(deps, copy)
+    assert result.ok
+    assert "brand_new.py" in result.diff
+    assert result.untracked == [], "已纳入 diff 的就不该再列为未纳入"
+
+
+def test_generate_reports_untracked_on_main_without_touching_the_index(deps, repo):
+    """主工作树上不动索引，只把未纳入的新文件报出来。
+
+    差别不是能力差别，是**该不该在别人的现场留下索引改动**——那会改变别人看到的
+    git 状态。
+    """
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    (repo / "brand_new.py").write_text("y = 2\n", encoding="utf-8")
+    result = pt.generate_diff(deps, repo)
+    assert result.ok
+    assert result.untracked == ["brand_new.py"]
+    assert "brand_new.py" not in result.diff
+    status = pt.tree_status(deps, repo)
+    assert status.untracked == ["brand_new.py"], "索引不该被动过"
+
+
+def test_generate_fails_when_the_only_change_is_untracked_on_main(deps, repo):
+    """改动全在未跟踪文件里时 diff 为空——此时要失败并说清原因，而不是落一份空 diff。"""
+    (repo / "only_new.py").write_text("y = 2\n", encoding="utf-8")
+    result = pt.generate_diff(deps, repo)
+    assert result.ok is False
+    assert "only_new.py" in result.detail
+    assert result.untracked == ["only_new.py"]
+
+
+# ---------------------------------------------------------------- 应用（后验）
+
+
+def _one_line_patch(repo: Path, deps: ExecutorDeps) -> str:
+    """出：把 kernel.py 的返回值改成 2 的补丁；生成后把工作树还原。"""
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    diff = pt.generate_diff(deps, repo).diff
+    _git(repo, "checkout", "--", ".")
+    return diff
+
+
+def test_apply_puts_the_change_in_and_clears_the_marker(deps, repo):
+    """应用成功后在途标记要删掉——标记留着等于宣告"代码态未知"。"""
+    from msagent.tuner_orchestrator.state.observe import patch_half_applied
+
+    diff = _one_line_patch(repo, deps)
+    ok, created, detail = pt.apply_patch(deps, repo, diff, run_dir=deps.run_dir)
+    assert ok, detail
+    assert created == []
+    assert "return 2" in (repo / "kernel.py").read_text(encoding="utf-8")
+    assert patch_half_applied(deps.run_dir) is False
+
+
+def test_apply_refuses_a_patch_that_does_not_fit(deps, repo):
+    """``--check`` 不过就不应用：全成或全不成，且不留在途标记。"""
+    from msagent.tuner_orchestrator.state.observe import patch_half_applied
+
+    before = (repo / "kernel.py").read_text(encoding="utf-8")
+    ok, _, detail = pt.apply_patch(
+        deps, repo, "--- a/nope.py\n+++ b/nope.py\n@@ -1 +1 @@\n-x\n+y\n",
+        run_dir=deps.run_dir,
+    )
+    assert ok is False
+    assert "未改动工作树" in detail
+    assert (repo / "kernel.py").read_text(encoding="utf-8") == before
+    assert patch_half_applied(deps.run_dir) is False, "放弃的应用不该留下在途标记"
+
+
+def test_apply_reports_files_it_created(deps, repo, tmp_path):
+    """返回新建文件名单——撤销时主工作树上要靠它逐个删，不能宽扫。
+
+    名单取自应用前后未跟踪集合的差，而不是解析补丁头：补丁头的格式有多种方言，
+    而"前后的差"是直接观测。
+    """
+    copy = tmp_path / "copy"
+    _git(repo, "worktree", "add", "--detach", str(copy), "HEAD")
+    (copy / "added.py").write_text("z = 3\n", encoding="utf-8")
+    diff = pt.generate_diff(deps, copy).diff
+    pt.revert_tree(deps, copy)
+
+    ok, created, detail = pt.apply_patch(deps, copy, diff, run_dir=deps.run_dir)
+    assert ok, detail
+    assert created == ["added.py"]
+    assert (copy / "added.py").read_text(encoding="utf-8") == "z = 3\n"
+
+
+def test_apply_then_revert_round_trips_on_main(deps, repo):
+    """应用 → 撤销要回到原样，含新建文件。这是批次 4 的闭环。"""
+    diff = _one_line_patch(repo, deps)
+    ok, created, _ = pt.apply_patch(deps, repo, diff, run_dir=deps.run_dir)
+    assert ok
+    ok, detail = pt.revert_tree(
+        deps, repo, scope=pt.SCOPE_DECLARED_MAIN, declared_root=repo, created=created
+    )
+    assert ok, detail
+    assert pt.tree_status(deps, repo).dirty is False
+
+
+def test_apply_refuses_a_non_git_target(deps, tmp_path):
+    """目标不是 git 仓就不应用——没有撤销能力的地方不该先把东西改进去。"""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    ok, _, detail = pt.apply_patch(deps, plain, "whatever", run_dir=deps.run_dir)
+    assert ok is False
+    assert detail
+
+
+def test_generated_diff_preserves_context_line_spacing(deps, repo):
+    """上下文行的前导空格必须原样保留——unified diff 的格式就靠它。
+
+    这一条是为那次 ``.strip()`` 补的回归：当时 porcelain 被当场改坏，而 diff 侧
+    只是运气好（首行恰是 `diff --git`、尾部换行又被手工补了回去）。把"运气"换成
+    用例：任何对输出的裁剪都会让这里失败。
+    """
+    (repo / "multi.py").write_text("a\nb\nc\nd\ne\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "multi")
+    (repo / "multi.py").write_text("a\nb\nC\nd\ne\n", encoding="utf-8")
+
+    diff = pt.generate_diff(deps, repo).diff
+    context = [line for line in diff.splitlines() if line.startswith(" ")]
+    assert context, "没有上下文行，这个用例就验不到东西"
+    assert " b" in context and " d" in context
+
+
+def test_patch_with_context_lines_applies_byte_exactly(deps, repo):
+    """带上下文行的补丁要能原样应用回去——内容逐字节相同，不只是"能应用"。"""
+    (repo / "multi.py").write_text("a\nb\nc\nd\ne\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "multi")
+    (repo / "multi.py").write_text("a\nb\nC\nd\ne\n", encoding="utf-8")
+    want = (repo / "multi.py").read_bytes()
+
+    diff = pt.generate_diff(deps, repo).diff
+    _git(repo, "checkout", "--", ".")
+    ok, _, detail = pt.apply_patch(deps, repo, diff, run_dir=deps.run_dir)
+    assert ok, detail
+    assert (repo / "multi.py").read_bytes() == want
+
+
+# ---------------------------------------------------------------- op.edit 接线
+
+
+def _resolved(deps: ExecutorDeps, root) -> None:
+    """入：``deps``、``root`` 工程仓根。出：无（写出配置解析产物）。"""
+    import json
+
+    path = Path(deps.run_dir) / "baseline" / "resolved.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"vllm_ascend_root": str(root)}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+def _edit(deps: ExecutorDeps, **params):
+    """入：``deps``、``params`` 任务参数。出：``op.edit`` 的执行结果。"""
+    from test_executors import make_context
+
+    from msagent.tuner_orchestrator.executors import proposal
+
+    return proposal.edit(make_context("op.edit", {"op": "demo_op", **params}), deps)
+
+
+def test_edit_records_the_diff_from_the_tree_not_the_claim(deps, repo):
+    """**记它实际改了什么，不记它声称改了什么。**
+
+    此前这里把提案里的 ``diff`` 字段直接落盘。一份记录着未发生之事的产物比没有产物
+    更糟，因为后面每一步都会信它。
+    """
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+
+    result = _edit(deps, diff="--- 我声称改的是别的东西\n", variable="tile_size")
+    assert result.ok, result.error
+    written = (
+        deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds" / "1" / "patch.diff"
+    ).read_text(encoding="utf-8")
+    assert "return 2" in written
+    assert "我声称改的是别的东西" not in written
+    assert result.metrics["claimed_diff_mismatch"] is True
+
+
+def test_edit_fails_when_the_tree_is_clean(deps, repo):
+    """声称改了而工作树干净即失败，且理由说得出是哪种。"""
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
+    _resolved(deps, repo)
+    result = _edit(deps, diff="--- a\n+++ b\n")
+    assert not result.ok
+    assert result.error_class == ERROR_CONTRACT
+    assert "没有任何改动" in result.error
+
+
+def test_edit_fails_as_environment_when_the_root_is_unknown(deps, repo):
+    """取不到工程仓根是环境问题，不是提案问题——分类错了会让门禁覆盖检查失效。"""
+    from msagent.tuner_orchestrator.executors.base import ERROR_ENVIRONMENT
+
+    _resolved(deps, "")
+    result = _edit(deps)
+    assert not result.ok
+    assert result.error_class == ERROR_ENVIRONMENT
+
+
+def test_edit_fails_as_environment_when_the_root_is_not_a_repo(deps, tmp_path):
+    """工程仓没有版本控制同样是环境问题（且此时根本没有撤销能力）。"""
+    from msagent.tuner_orchestrator.executors.base import ERROR_ENVIRONMENT
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    _resolved(deps, plain)
+    result = _edit(deps)
+    assert not result.ok
+    assert result.error_class == ERROR_ENVIRONMENT
+
+
+def test_edit_notes_a_work_dir_mismatch_without_failing(deps, repo, tmp_path):
+    """位置不一致只记录不判失败。
+
+    失败是多余的：真改在别处的话权威那棵树必然干净，"工作树没有改动"会以更准确的
+    措辞拦住；而提案本就没被要求给 ``work_dir``，为非必填项判失败只是在扣分。
+    """
+    import json
+
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+
+    result = _edit(deps, work_dir=str(tmp_path / "somewhere-else"))
+    assert result.ok, result.error
+    record = json.loads(
+        (
+            deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds" / "1" / "edit.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert "work_dir_mismatch" in record
+    assert Path(record["tree"]).resolve() == repo.resolve()
+
+
+def test_edit_records_new_files_left_out_of_the_diff(deps, repo):
+    """主工作树上未纳入 diff 的新增文件要如实记下。
+
+    不静默丢弃：一份看不出新增的 patch 在回灌与回退两处都会漏掉这些文件。
+    """
+    import json
+
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    (repo / "brand_new.py").write_text("y = 2\n", encoding="utf-8")
+
+    result = _edit(deps)
+    assert result.ok, result.error
+    record = json.loads(
+        (
+            deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds" / "1" / "edit.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert record["untracked_not_in_diff"] == ["brand_new.py"]
+    assert result.metrics["untracked_not_in_diff"] == 1

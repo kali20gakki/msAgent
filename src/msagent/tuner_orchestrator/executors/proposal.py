@@ -24,6 +24,7 @@ from typing import Any
 
 from msagent.tuner_orchestrator.executors.base import (
     ERROR_CONTRACT,
+    ERROR_ENVIRONMENT,
     ExecutorDeps,
     artifact,
     failed,
@@ -442,33 +443,46 @@ def bound_verdict(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
 
 def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
-    """记录本轮的单变量改动。
+    """记录本轮的单变量改动——**记它实际改了什么，不记它声称改了什么**。
 
-    入：``context.task.params`` 需含 ``op``、``edit_round``、``diff``（或
-    ``diff_path``）；支持 ``variable``（本轮改的那一个变量）、``round_no``。
+    入：``context.task.params`` 需含 ``op``；支持 ``variable``（本轮改的那一个变量）、
+    ``work_dir``（只用于核对）、``diff``（只用于核对）、``edit_round``、``round_no``。
     出：产物为 ``round-N/tuning/<op>/rounds/<i>/patch.diff``。
 
-    **声明了 worktree 租约与 workspace_write 副作用**（见动作目录）：改动由 agent 在
-    租约内写，此处把 diff 固定下来作为该轮的不可变记录——没有它，"这一轮改了什么"
-    事后只能靠 git 状态推断，而那时工作树可能已经被下一轮覆盖。
+    改动仍由 agent 在工程仓里写（部署侧那台机上 vllm-ascend 是 editable 安装且
+    import 直接解析到工程仓，所以改在隔离副本里根本测不到）；本执行器做三件事：
+
+    1. **工作树由控制面定**，取 ``resolved`` 的 ``vllm_ascend_root``，不取提案给的
+       路径。提案给了而不一致只记录、不判失败——真改在别处的话权威那棵树必然干净，
+       第 3 条会以更准确的措辞拦住，而为一个非必填项判失败只是扣分。
+    2. **diff 从工作树 ``git diff`` 生成**。此前这里把提案里的 ``diff`` 字段直接
+       落盘，记下的是它声称改了什么；一份记录着未发生之事的产物比没有产物更糟，
+       因为后面每一步都会信它。
+    3. **工作树干净即失败**。"说改了而磁盘上没改"必须报出来，否则会落下一份空 diff，
+       而它看起来与"改了但 diff 没取到"完全一样。
     """
+    from msagent.tuner_orchestrator.executors import patch as pt
+
     params: dict[str, Any] = context.task.params
     op = str(params.get("op") or "")
     if not op:
         return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
 
-    diff = params.get("diff")
-    if not diff and params.get("diff_path"):
-        try:
-            diff = Path(str(params["diff_path"])).read_text(encoding="utf-8")
-        except OSError as exc:
-            return failed(f"读取 diff 失败：{exc}", ERROR_CONTRACT)
-    if not diff:
-        return failed(
-            "缺少 diff——没有它，这一轮改了什么事后只能靠工作树推断，"
-            "而那时它可能已被下一轮覆盖",
-            ERROR_CONTRACT,
-        )
+    tree, mismatch = pt.resolve_tree(deps, claimed=params.get("work_dir"))
+    if not tree:
+        # 取不到工程仓根是**环境问题**，不是提案问题：提案没义务给这个事实，而门禁
+        # 也查不了它。错记成契约违规会让那条"门禁要求须覆盖执行器拒收"的契约测试
+        # 失效——那条不变式只对"提案内容的毛病"成立
+        return failed(mismatch, ERROR_ENVIRONMENT)
+
+    generated = pt.generate_diff(deps, tree, claimed=params.get("diff"))
+    if not generated.ok:
+        if not pt.tree_status(deps, tree).is_git:
+            return failed(generated.detail, ERROR_ENVIRONMENT)
+        # 工作树在、是 git 仓、而没有改动：这一条确实是提案的毛病——它声称改了而磁盘
+        # 上没改。门禁查不了（门禁不该去看文件系统），故这是个已知的反馈缺口：
+        # 任务失败不走 policy_denial，agent 收不到可据以修正的东西
+        return failed(generated.detail, ERROR_CONTRACT)
 
     round_dir = (
         _round_dir(deps, params)
@@ -478,14 +492,33 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         / str(params.get("edit_round", 1))
     )
     round_dir.mkdir(parents=True, exist_ok=True)
-    (round_dir / "patch.diff").write_text(str(diff), encoding="utf-8")
+    (round_dir / "patch.diff").write_text(generated.diff, encoding="utf-8")
+    edit_record: dict[str, Any] = {"tree": tree}
+    if mismatch:
+        # 位置不一致记下但不判失败。**失败是多余的**：真改在别处的话，权威那棵树必然
+        # 是干净的，上面那条"工作树没有改动"会以更准确的措辞拦住它。而提案本就没被
+        # 要求给 work_dir，为一个非必填项判它失败只是在扣分，改不了任何东西
+        edit_record["work_dir_mismatch"] = mismatch
     if params.get("variable"):
-        _write(round_dir / "edit.json", {"variable": params["variable"]})
+        edit_record["variable"] = params["variable"]
+    if generated.untracked:
+        # 未纳入 diff 的新增文件如实记下。不静默丢弃：一份看不出新增的 patch 在回灌
+        # 与回退两处都会漏掉这些文件
+        edit_record["untracked_not_in_diff"] = generated.untracked
+    if generated.claimed_mismatch:
+        edit_record["claimed_diff_mismatch"] = True
+    _write(round_dir / "edit.json", edit_record)
 
     rel = (round_dir / "patch.diff").relative_to(deps.run_dir).as_posix()
     return succeeded(
         artifacts=[artifact(rel, "op_patch")],
-        metrics={"edit_round": params.get("edit_round", 1), "bytes": len(str(diff))},
+        metrics={
+            "edit_round": params.get("edit_round", 1),
+            "bytes": len(generated.diff),
+            "tree": tree,
+            "untracked_not_in_diff": len(generated.untracked),
+            "claimed_diff_mismatch": generated.claimed_mismatch,
+        },
     )
 
 

@@ -2081,3 +2081,82 @@ def test_closing_message_is_truncated_from_the_tail(tmp_path):
         assert "开头" not in recorded
     finally:
         coordinator.close()
+
+
+def test_auto_agent_without_a_runner_says_so(tmp_path):
+    """开了自动调起而没注入 runner 时要说出来，不能静默跳过。
+
+    此前这条路径一个字都不写，于是"传了 --auto-agent 而没起 agent"在命令行上与
+    "根本没开自动调起"长得一样，排查它要去读代码。**静默忽略一个显式传入的开关是
+    最难发现的那一类缺陷**。
+    """
+    coordinator = make_coordinator(tmp_path, params={"auto_agent": True})
+    coordinator.machine.state.phase = pm.ATTRIBUTION
+    try:
+        outcome = coordinator.run(max_ticks=2)
+        assert outcome.stop_reason == "handoff"
+        assert "agent_runner" in outcome.detail
+    finally:
+        coordinator.close()
+
+
+def test_invocation_cap_explains_itself_and_points_at_the_prompt(tmp_path):
+    """到达调起上限时说清是上限、说清计数会按代码版本重算、给出自己驱动的办法。
+
+    真机验出不说的后果：三次调起分别撞在三个已修掉的缺陷上，修完之后上限已满，
+    而 resume 打出的只是一份人工交接契约——**那道闸恰好挡住了唯一能证明修对了的
+    那次运行，且挡的时候不说是因为上限**。
+    """
+    from msagent.tuner_orchestrator.coordinator import MAX_AGENT_INVOCATIONS
+
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        for _ in range(MAX_AGENT_INVOCATIONS):
+            coordinator.store.append_event(
+                "agent_invoked",
+                {"role": "analyst"},
+                phase=pm.ATTRIBUTION,
+                round_no=1,
+            )
+        outcome = coordinator.run(max_ticks=2)
+        assert outcome.stop_reason == "handoff"
+        assert f"{MAX_AGENT_INVOCATIONS} 次" in outcome.detail
+        assert "按代码版本分段" in outcome.detail
+        assert "handoff-prompt" in outcome.detail
+        assert runner.requests == [], "到达上限后不该再起"
+    finally:
+        coordinator.close()
+
+
+def test_invocation_cap_is_scoped_to_the_code_version(tmp_path):
+    """换过代码后旧的调起不计入上限——否则修了缺陷也跑不起来。
+
+    这与失败计数是同一条分界语义：上限要防的是"同一份代码反复调起而毫无进展"，
+    不是"代码改过之后仍按旧账计数"。
+    """
+    from msagent.tuner_orchestrator.coordinator import MAX_AGENT_INVOCATIONS
+
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        # 分界点之前的调起：直接写一条早于本进程身份分界点的事件
+        for _ in range(MAX_AGENT_INVOCATIONS + 2):
+            coordinator.store._conn.execute(
+                "INSERT INTO events (run_id, ts, type, phase, round_no, payload_json)"
+                " VALUES (?,?,?,?,?,?)",
+                (
+                    coordinator.run_id,
+                    "2026-10-22T04:16:35+00:00",
+                    "agent_invoked",
+                    pm.ATTRIBUTION,
+                    1,
+                    "{}",
+                ),
+            )
+        coordinator.store._conn.commit()
+        assert coordinator._agent_invocations(pm.ATTRIBUTION, 1) == 0
+        coordinator.tick()
+        assert runner.requests, "旧账被赦免后应当真的起得来"
+    finally:
+        coordinator.close()

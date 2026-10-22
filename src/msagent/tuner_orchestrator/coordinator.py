@@ -416,7 +416,7 @@ class Coordinator:
             and int(row.get("round_no") or 0) == round_no
             and row.get("kind") == kind
         ]
-        return len(codeid.failures_since(rows, str(self._code.get("since") or "")))
+        return len(codeid.rows_since(rows, str(self._code.get("since") or "")))
 
     def _advance_op_state(self, round_no: int, inputs: dict[str, Any]) -> None:
         """推进算子调优的子状态机。
@@ -512,6 +512,13 @@ class Coordinator:
             return False
         runner = self.params.get("agent_runner")
         if runner is None:
+            # **说出来而不是静默跳过。** 这条路径此前一个字都不写，于是"传了
+            # --auto-agent 而没起 agent"在命令行上与"根本没开自动调起"长得一样，
+            # 而排查它要去读代码。静默忽略一个显式传入的开关是最难发现的那一类缺陷
+            outcome.detail = (outcome.detail or "") + (
+                "已开自动调起但没有注入 agent_runner，故本次不起会话——"
+                "这通常是命令行没带 --auto-agent 或注入路径有问题。\n"
+            )
             return False
 
         used = self._agent_invocations(phase, round_no)
@@ -521,6 +528,10 @@ class Coordinator:
             outcome.detail = (outcome.detail or "") + (
                 f"{phase} 第 {round_no} 轮已调起 agent {used} 次仍未产出合规产物，"
                 "不再自动调起——退回人工接管。\n"
+                "  这个计数按代码版本分段：换过代码（重装）之后会重新起算，"
+                "故修了缺陷再 resume 不会被旧账挡住。\n"
+                f"  想自己驱动这一步：msagent tuner handoff-prompt {self.run_dir}"
+                "——它打的是提案式提示词（下面那份字段契约是人工写产物的路径）。\n"
             )
             return False
 
@@ -531,6 +542,10 @@ class Coordinator:
 
         role = reg.role_for_phase(phase)
         if role is None:
+            # 同样说出来：阶段没有对应角色是配置问题，不该表现为"什么都没发生"
+            outcome.detail = (outcome.detail or "") + (
+                f"{phase} 没有登记承接角色，故不自动调起——退回人工接管。\n"
+            )
             return False
 
         projection = project(
@@ -620,11 +635,26 @@ class Coordinator:
         return count
 
     def _agent_invocations(self, phase: str, round_no: int) -> int:
-        """入：``phase`` 阶段、``round_no`` 轮号。出：本阶段本轮已调起 agent 的次数。"""
-        return sum(
-            1
+        """入：``phase`` 阶段、``round_no`` 轮号。出：本阶段本轮已调起 agent 的次数。
+
+        **只数当前这份代码下的调起**，与失败计数同一条分界语义（见
+        :meth:`_observe_code_identity`）。真机验出不分段的后果：三次调起分别撞在
+        "工具不可达"、"不知道怎么调"、"不知道控制面在等什么"三个已修掉的缺陷上，而
+        修完之后上限已满——**那道闸恰好挡住了唯一能证明修对了的那次运行**，且挡的时候
+        不说是因为上限。
+
+        上限本身仍然需要：这是控制面唯一会烧 token 的动作。要防的是"同一份代码反复
+        调起而毫无进展"，而不是"代码改过之后仍按旧账计数"。
+        """
+        from msagent.tuner_orchestrator.state import codeid
+
+        rows = [
+            row
             for row in self.store.events(event_type="agent_invoked")
             if row.get("phase") == phase and int(row.get("round_no") or 0) == round_no
+        ]
+        return len(
+            codeid.rows_since(rows, str(self._code.get("since") or ""), keys=("ts",))
         )
 
     def _absorb_handoff(self, phase: str, round_no: int) -> None:

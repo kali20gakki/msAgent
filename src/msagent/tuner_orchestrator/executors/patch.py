@@ -1,0 +1,440 @@
+"""工作树的安全护栏，以及 patch 的生成、应用与撤销。
+
+P3 的目标是"危险操作在结构上不可能"。本模块是这句话在文件层的落点：它经手的每个
+动作都会先问"这是哪种工作树"，再决定允许做到哪一步。
+
+**三条设计决定，都来自已经付过的学费。**
+
+一、**不做"永不碰主工作树"的承诺，因为那会是假的。** 部署侧那台机上 vllm-ascend 是
+editable 安装且 import 直接解析到工程仓，所以"改在隔离副本里"的改动根本测不到——
+改动必须落在真实工程仓里才能被度量。既然如此，就不能把禁令写成"只允许动副本"，那样
+真实路径只会绕过本模块。改成：**动主工作树需要显式声明，并且声明的根路径要与实际
+解析出的根一致**。挡住的是"算错了目录"这类错误，而不是合法需求。
+
+二、**在主工作树上永不做宽扫。** 副本上撤销可以 ``git clean -fd``（它本来就是可丢弃
+的）；主工作树上只做 ``git checkout -- .``，而本轮新建的文件**按记录的文件名逐个删**。
+这与"禁止 ``pkill -f`` 扫杀"是同一条纪律：共享的现场上只能动你确知是自己造出来的
+东西，而"看起来像是我造的"不算确知。
+
+三、**diff 从工作树生成，不取提案里的字符串。** 原先 ``op.edit`` 把 agent 提案里的
+``diff`` 字段直接落盘，记下的是它**声称**改了什么。应当记它**实际**改了什么——这是
+"产物应当只在它所记录的事情真的发生之后才落盘"的同一处应用。两者不一致时不静默取
+其一，而是把不一致本身报出来。
+
+**未跟踪文件不静默丢弃。** ``git diff`` 不含未跟踪文件，于是"新增了一个文件"的改动
+会生成一份看不出新增的 diff。本模块把未跟踪文件单列出来，并在副本上用
+``git add -N`` 把它们纳入 diff；主工作树上不动索引（那会改变别人看到的 git 状态），
+只把名单报出来由调用方处置。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+from msagent.tuner_orchestrator.state.observe import PATCH_APPLY_MARKER
+
+__all__ = [
+    "SCOPE_DECLARED_MAIN",
+    "SCOPE_LINKED_ONLY",
+    "TREE_LINKED",
+    "TREE_MAIN",
+    "TREE_MISSING",
+    "TREE_NOT_GIT",
+    "DiffResult",
+    "TreeStatus",
+    "apply_patch",
+    "classify_tree",
+    "generate_diff",
+    "resolve_tree",
+    "revert_tree",
+    "tree_status",
+]
+
+# 工作树的四种身份。``missing`` 与 ``not_git`` 分开，因为处置不同：前者是路径算错了
+# （上游的事实有问题），后者是这个目录确实存在但没有版本控制（撤销能力得另找）。
+TREE_MAIN = "main"
+TREE_LINKED = "linked"
+TREE_NOT_GIT = "not_git"
+TREE_MISSING = "missing"
+
+# 破坏性操作的授权范围。默认只允许副本；要动主工作树必须显式给后者并带上声明的根。
+SCOPE_LINKED_ONLY = "linked_only"
+SCOPE_DECLARED_MAIN = "declared_main"
+
+_GIT_TIMEOUT_SEC = 120.0
+
+
+@dataclass
+class TreeStatus:
+    """一棵工作树的当前状态。
+
+    ``kind`` 为四种身份之一；``root`` 为 git 认定的工作树根（与传入路径可能不同——
+    传的是子目录时 git 会向上找）；``modified`` 为已跟踪文件的改动，``untracked``
+    为未跟踪文件。``detail`` 在取不到状态时说明原因。
+    """
+
+    kind: str
+    root: str = ""
+    modified: list[str] = field(default_factory=list)
+    untracked: list[str] = field(default_factory=list)
+    detail: str = ""
+
+    @property
+    def is_git(self) -> bool:
+        """出：是否是一棵 git 工作树。"""
+        return self.kind in (TREE_MAIN, TREE_LINKED)
+
+    @property
+    def dirty(self) -> bool:
+        """出：工作树是否有任何改动（含未跟踪文件）。"""
+        return bool(self.modified or self.untracked)
+
+
+@dataclass
+class DiffResult:
+    """一次 diff 生成的结果。
+
+    ``diff`` 为统一格式补丁全文；``untracked`` 为未被纳入 diff 的未跟踪文件（在主
+    工作树上不改索引，故它们只被报出而不进 diff）；``claimed_mismatch`` 在调用方给
+    了声称的 diff 且与实测不一致时为真。
+    """
+
+    ok: bool
+    diff: str = ""
+    untracked: list[str] = field(default_factory=list)
+    claimed_mismatch: bool = False
+    detail: str = ""
+
+
+def resolve_tree(
+    deps: ExecutorDeps, *, claimed: str | None = None
+) -> tuple[str, str]:
+    """定出该在哪棵工作树上改动。
+
+    入：``deps`` 执行器依赖、``claimed`` 提案声称的工作目录（只用于核对，不被采信）。
+    出：``(工作树路径, 不一致说明)``；解析不出时路径为空串、说明给出原因。
+
+    **路径取自配置解析的产出（``baseline/resolved.json`` 的 ``vllm_ascend_root``），
+    不取提案给的那个。** 这与基线那几个参数同一条规则：控制面手上已有的事实不让提案
+    复述——复述会错，而错了的表现是"改动没生效"而不是"目录不对"。
+
+    ``claimed`` 与它不一致时**报出来**而不是二选一。那种不一致正是静默假阴性的入口：
+    改动落在 A，而度量 import 的是 B，于是性能毫无变化，系统把它记成"这个优化无效"
+    ——而优化无效是调优里的常态，不会有任何门禁觉得异常。
+    """
+    path = Path(deps.run_dir) / "baseline" / "resolved.json"
+    try:
+        import json
+
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    root = str((data or {}).get("vllm_ascend_root") or "") if isinstance(data, dict) else ""
+    if not root:
+        return "", (
+            "取不到工程仓根（baseline/resolved.json 的 vllm_ascend_root）——"
+            "没有它就不知道该在哪棵树上改，也无从核对度量会 import 哪一份"
+        )
+    if claimed and Path(str(claimed)).resolve() != Path(root).resolve():
+        return root, (
+            f"提案声称在 {claimed} 改动，而配置解析出的工程仓根是 {root}。"
+            "两者不一致时改动可能落在不被 import 的那一份上——那会表现为"
+            "「这个优化无效」而不是任何错误"
+        )
+    return root, ""
+
+
+def _git(
+    deps: ExecutorDeps, tree: Path | str, args: list[str], *, timeout: float | None = None
+) -> tuple[bool, str, str]:
+    """跑一条 git 命令。
+
+    入：``deps`` 执行器依赖、``tree`` 工作目录、``args`` git 之后的参数。
+    出：``(是否成功, 标准输出原文, 错误摘要)``。
+
+    **标准输出不做任何裁剪。** 第一版对它调了 ``.strip()``，用例当场抓出后果：
+    ``git status --porcelain`` 是定宽格式，``git`` 给的首行是 `` M kernel.py``，前导
+    空格被吃掉后 ``line[3:]`` 取出的文件名少一个字母（``ernel.py``）。
+
+    diff 这一侧没被那次裁剪改坏，但原因只是运气：``.strip()`` 只动整段输出的首尾，
+    而 unified diff 的首行恰好是 ``diff --git``（无前导空格），尾部那个被吃掉的换行
+    又被生成函数手工补了回去。**那个"补回去"本身就是在给裁剪打补丁**——真正的问题是
+    不该裁剪一份格式敏感的输出。需要裁剪的调用方自己 ``strip()``。
+
+    一律带 ``-C <tree>``，**不依赖进程的当前目录**：控制面的 cwd 是 run 目录或任意
+    位置，靠 cwd 定位工作树是"跑错目录的 checkout 会丢掉真实改动"的入口。
+    """
+    result = deps.scripts.run_command(
+        ["git", "-C", str(tree), *args],
+        timeout_sec=timeout or _GIT_TIMEOUT_SEC,
+    )
+    return result.ok, (result.stdout or ""), (result.stderr or "").strip()[-400:]
+
+
+def classify_tree(deps: ExecutorDeps, tree: Path | str) -> tuple[str, str]:
+    """判定一个目录是哪种工作树。
+
+    入：``deps``、``tree`` 目录路径。出：``(身份, 工作树根或说明)``。
+
+    主工作树与副本的区分用 ``--git-dir`` 与 ``--git-common-dir`` 是否相同：副本的
+    ``.git`` 是一个指向主仓的文件，两者不同；主工作树上两者指向同一处。这是 git
+    自己的判据，比"路径里有没有 worktree 字样"可靠——后者是约定，前者是事实。
+    """
+    path = Path(tree)
+    if not path.is_dir():
+        return TREE_MISSING, f"目录不存在：{path}"
+
+    ok, out, err = _git(deps, path, ["rev-parse", "--is-inside-work-tree"])
+    if not ok or out.strip() != "true":
+        return TREE_NOT_GIT, err or "不是 git 工作树"
+
+    ok, root, err = _git(deps, path, ["rev-parse", "--show-toplevel"])
+    root = root.strip()
+    if not ok or not root:
+        return TREE_NOT_GIT, err or "取不到工作树根"
+
+    ok_a, git_dir, _ = _git(deps, path, ["rev-parse", "--absolute-git-dir"])
+    ok_b, common, _ = _git(deps, path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+    if not (ok_a and ok_b):
+        # 取不到就按主工作树处置——**朝严的一侧降级**：误判成副本会放开 clean 宽扫
+        return TREE_MAIN, root
+    same = Path(git_dir.strip()).resolve() == Path(common.strip()).resolve()
+    return (TREE_MAIN if same else TREE_LINKED), root
+
+
+def tree_status(deps: ExecutorDeps, tree: Path | str) -> TreeStatus:
+    """量一棵工作树的当前状态。
+
+    入：``deps``、``tree`` 目录路径。出：:class:`TreeStatus`。
+
+    ``git status --porcelain`` 的前两列是索引态与工作区态；``??`` 表示未跟踪。
+    重命名行形如 ``R  old -> new``，取 ``new`` 一侧——那才是现在磁盘上的路径。
+    """
+    kind, root = classify_tree(deps, tree)
+    if kind in (TREE_MISSING, TREE_NOT_GIT):
+        return TreeStatus(kind=kind, detail=root)
+
+    ok, out, err = _git(deps, tree, ["status", "--porcelain", "--untracked-files=all"])
+    if not ok:
+        return TreeStatus(kind=kind, root=root, detail=err or "取不到 git 状态")
+
+    modified: list[str] = []
+    untracked: list[str] = []
+    for line in out.splitlines():
+        if len(line) < 4:
+            continue
+        code, name = line[:2], line[3:].strip()
+        if " -> " in name:
+            name = name.split(" -> ", 1)[1].strip()
+        name = name.strip('"')
+        (untracked if code == "??" else modified).append(name)
+    return TreeStatus(
+        kind=kind, root=root, modified=sorted(modified), untracked=sorted(untracked)
+    )
+
+
+def generate_diff(
+    deps: ExecutorDeps,
+    tree: Path | str,
+    *,
+    claimed: str | None = None,
+) -> DiffResult:
+    """从工作树生成本轮改动的统一格式补丁。
+
+    入：``deps``、``tree`` 工作树路径、``claimed`` 提案声称的 diff（给了就与实测
+    比对）。出：:class:`DiffResult`。
+
+    **工作树干净即失败。** "说改了而工作树没有改动"是必须报出来的——不报的话，后面
+    会有一份记录着空改动的 patch.diff，而它看起来与"改了但 diff 没取到"完全一样。
+
+    副本上用 ``git add -N`` 把未跟踪文件纳入 diff；主工作树上不动索引，只把名单放进
+    ``untracked`` 由调用方处置。两者的差别不是能力差别，是**该不该在别人的现场留下
+    索引改动**。
+    """
+    status = tree_status(deps, tree)
+    if not status.is_git:
+        return DiffResult(ok=False, detail=status.detail or f"不是 git 工作树：{tree}")
+    if not status.dirty:
+        return DiffResult(
+            ok=False,
+            detail=(
+                "工作树没有任何改动——提案声称改了，而磁盘上没有。"
+                "不落空 diff：那与'改了但 diff 没取到'无法区分"
+            ),
+        )
+
+    untracked = list(status.untracked)
+    if untracked and status.kind == TREE_LINKED:
+        # intent-to-add：只进索引不提交，使 git diff 覆盖新增文件。副本是可丢弃的，
+        # 在它的索引上留痕没有外部影响
+        ok, _, err = _git(deps, tree, ["add", "-N", "--", *untracked])
+        if not ok:
+            return DiffResult(ok=False, detail=f"纳入新增文件失败：{err}")
+        untracked = []
+
+    ok, diff, err = _git(deps, tree, ["diff", "--no-color"])
+    if not ok:
+        return DiffResult(ok=False, detail=f"生成 diff 失败：{err}")
+    if not diff.strip():
+        return DiffResult(
+            ok=False,
+            untracked=untracked,
+            detail=(
+                "有改动但 diff 为空"
+                + (f"——改动全在未跟踪文件里：{'、'.join(untracked[:5])}" if untracked else "")
+            ),
+        )
+
+    mismatch = claimed is not None and claimed.strip() != diff.strip()
+    return DiffResult(
+        ok=True,
+        diff=diff + ("\n" if not diff.endswith("\n") else ""),
+        untracked=untracked,
+        claimed_mismatch=mismatch,
+        detail=(
+            "提案声称的 diff 与工作树实测不一致——已按实测落盘"
+            if mismatch
+            else ""
+        ),
+    )
+
+
+def apply_patch(
+    deps: ExecutorDeps,
+    tree: Path | str,
+    diff_text: str,
+    *,
+    run_dir: Path | str,
+) -> tuple[bool, list[str], str]:
+    """把一份补丁应用到工作树。
+
+    入：``deps``、``tree`` 目标工作树、``diff_text`` 补丁全文、``run_dir`` run 目录
+    （落在途标记用）。出：``(是否成功, 本次新建的文件名单, 说明)``。
+
+    **先 ``--check`` 再应用**：全成或全不成，避免把工作树留在半应用态。``--check``
+    过了而应用仍失败是极少数情形（磁盘、权限），此时在途标记仍在，由
+    ``observe.patch_half_applied`` 判出——代码态此时是**未知**，不是错，而未知比错更
+    危险，必须拦在度量之前。
+
+    返回新建文件名单是为了撤销：主工作树上不允许 ``git clean`` 宽扫，只能按名单逐个
+    删。名单从应用前后的未跟踪集合取差，不从补丁头解析——补丁头的格式有多种方言，
+    而"应用前后的差"是直接观测。
+    """
+    status = tree_status(deps, tree)
+    if not status.is_git:
+        return False, [], status.detail or f"不是 git 工作树：{tree}"
+
+    before = set(status.untracked)
+    patch_file = Path(run_dir) / "state" / "patch_apply.diff"
+    marker = Path(run_dir) / PATCH_APPLY_MARKER
+    try:
+        patch_file.parent.mkdir(parents=True, exist_ok=True)
+        patch_file.write_text(diff_text, encoding="utf-8")
+    except OSError as exc:
+        return False, [], f"写补丁临时文件失败：{exc}"
+
+    ok, _, err = _git(deps, tree, ["apply", "--check", "--verbose", str(patch_file)])
+    if not ok:
+        return False, [], f"补丁无法干净应用，已放弃（未改动工作树）：{err}"
+
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(str(tree), encoding="utf-8")
+    except OSError as exc:
+        # 标记落不下去就不应用：没有标记的应用一旦中断，半应用态无从判出
+        return False, [], f"落在途标记失败，未应用：{exc}"
+
+    ok, _, err = _git(deps, tree, ["apply", str(patch_file)])
+    if not ok:
+        return False, [], f"应用失败（在途标记保留，代码态未知）：{err}"
+
+    after = set(tree_status(deps, tree).untracked)
+    created = sorted(after - before)
+    marker.unlink(missing_ok=True)
+    return True, created, "已应用"
+
+
+def revert_tree(
+    deps: ExecutorDeps,
+    tree: Path | str,
+    *,
+    scope: str = SCOPE_LINKED_ONLY,
+    declared_root: str | Path | None = None,
+    created: list[str] | None = None,
+) -> tuple[bool, str]:
+    """把工作树恢复到干净态。
+
+    入：``deps``、``tree`` 目标工作树；``scope`` 授权范围（默认只允许副本）；
+    ``declared_root`` 动主工作树时必须给出的声明根路径；``created`` 本轮新建的文件
+    名单（主工作树上据它逐个删）。出：``(是否成功, 说明)``。
+
+    **副本与主工作树的撤销方式不同，这是有意的**：
+
+    ==========  ======================================================
+    副本        ``git checkout -- .`` + ``git clean -fd``（它可丢弃）
+    主工作树    ``git checkout -- .`` + **按名单逐个删**（禁止宽扫）
+    ==========  ======================================================
+
+    动主工作树还要求 ``declared_root`` 与 git 实际解析出的根一致。挡住的是"路径算错
+    了"——那正是今天那轮排查的形状：代码在位、唯一、正确，而作用在了另一份东西上。
+    """
+    kind, root = classify_tree(deps, tree)
+    if kind == TREE_MISSING:
+        return False, root
+    if kind == TREE_NOT_GIT:
+        return False, (
+            f"不是 git 工作树，无自带撤销能力：{tree}"
+            f"（{root}）——此类目录须改前备份、撤销即还原备份"
+        )
+
+    if kind == TREE_MAIN:
+        if scope != SCOPE_DECLARED_MAIN:
+            return False, (
+                f"{tree} 是主工作树（根 {root}），当前授权范围只允许副本。"
+                f"确需在真实工程仓上撤销须显式传 scope={SCOPE_DECLARED_MAIN} "
+                "并给出 declared_root"
+            )
+        if declared_root is None:
+            return False, "动主工作树须同时给出 declared_root，用于核对路径没算错"
+        if Path(str(declared_root)).resolve() != Path(root).resolve():
+            return False, (
+                f"声明的根 {declared_root} 与实际解析出的根 {root} 不一致——"
+                "拒绝执行：这正是'作用在了另一份东西上'的形状"
+            )
+
+    if kind == TREE_LINKED:
+        # 先撤索引再丢改动：``generate_diff`` 在副本上用过 ``git add -N``，而
+        # intent-to-add 的文件已进索引——此时 ``clean`` 不会删它、``checkout``
+        # 反而会把它落成一个空文件。用例当场抓到了这一条：第二次应用时 git 说
+        # "already exists in working directory"。
+        ok, _, err = _git(deps, tree, ["reset", "-q"])
+        if not ok:
+            return False, f"撤销索引失败：{err}"
+
+    ok, _, err = _git(deps, tree, ["checkout", "--", "."])
+    if not ok:
+        return False, f"丢弃已跟踪改动失败：{err}"
+
+    if kind == TREE_LINKED:
+        ok, _, err = _git(deps, tree, ["clean", "-fd"])
+        if not ok:
+            return False, f"清理未跟踪文件失败：{err}"
+        return True, f"副本已恢复干净（{root}）"
+
+    removed: list[str] = []
+    for name in created or []:
+        target = Path(root) / name
+        try:
+            if target.is_file():
+                target.unlink()
+                removed.append(name)
+        except OSError as exc:
+            return False, f"删除本轮新建文件 {name} 失败：{exc}"
+    leftover = tree_status(deps, tree).untracked
+    detail = f"主工作树已丢弃已跟踪改动，按名单删除 {len(removed)} 个新建文件"
+    if leftover:
+        # 不扫掉它们、也不假装干净：剩下的未跟踪文件不属本轮，宽扫会毁掉别人的东西
+        detail += f"；仍有 {len(leftover)} 个未跟踪文件非本轮所建，未动"
+    return True, detail

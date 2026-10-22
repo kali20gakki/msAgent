@@ -169,7 +169,7 @@ def test_observe_tolerates_non_dict_record(tmp_path, monkeypatch):
     assert codeid.observe(tmp_path, now="2026-10-22T06:00:00+00:00")["changed"] is True
 
 
-# ---------------------------------------------------------------- 失败筛选
+# ---------------------------------------------------------------- 记录按分界点筛选
 
 
 def _row(finished: str | None = None, created: str | None = None) -> dict:
@@ -184,7 +184,7 @@ def _row(finished: str | None = None, created: str | None = None) -> dict:
 def test_failures_since_empty_boundary_counts_all():
     """没有分界点时全算——降级方向。"""
     rows = [_row("2026-10-22T01:00:00+00:00"), _row("2026-10-22T09:00:00+00:00")]
-    assert len(codeid.failures_since(rows, "")) == 2
+    assert len(codeid.rows_since(rows, "")) == 2
 
 
 def test_failures_since_excludes_older_rows():
@@ -196,7 +196,7 @@ def test_failures_since_excludes_older_rows():
         _row("2026-10-22T04:25:21+00:00"),
         _row("2026-10-22T06:00:00+00:00"),
     ]
-    kept = codeid.failures_since(rows, "2026-10-22T05:08:21+00:00")
+    kept = codeid.rows_since(rows, "2026-10-22T05:08:21+00:00")
     assert len(kept) == 1
     assert kept[0]["finished_at"] == "2026-10-22T06:00:00+00:00"
 
@@ -204,25 +204,25 @@ def test_failures_since_excludes_older_rows():
 def test_failures_since_boundary_is_inclusive():
     """正好落在分界点上的算进来——分界点之后的代码产出的失败要计入。"""
     rows = [_row("2026-10-22T05:00:00+00:00")]
-    assert len(codeid.failures_since(rows, "2026-10-22T05:00:00+00:00")) == 1
+    assert len(codeid.rows_since(rows, "2026-10-22T05:00:00+00:00")) == 1
 
 
 def test_failures_since_falls_back_to_created_at():
     """没跑完就没有 ``finished_at``，退到 ``created_at``。"""
     rows = [_row(created="2026-10-22T01:00:00+00:00")]
-    assert codeid.failures_since(rows, "2026-10-22T05:00:00+00:00") == []
+    assert codeid.rows_since(rows, "2026-10-22T05:00:00+00:00") == []
 
 
 def test_failures_since_counts_unparseable_rows():
     """**时刻不可信时计入。** 不可信的时候要选严的那一侧。"""
     rows = [_row("not a timestamp"), _row(), _row(created="")]
-    assert len(codeid.failures_since(rows, "2026-10-22T05:00:00+00:00")) == 3
+    assert len(codeid.rows_since(rows, "2026-10-22T05:00:00+00:00")) == 3
 
 
 def test_failures_since_unparseable_boundary_counts_all():
     """分界点本身解析不了时全算，而不是全不算。"""
     rows = [_row("2026-10-22T01:00:00+00:00")]
-    assert len(codeid.failures_since(rows, "garbage")) == 1
+    assert len(codeid.rows_since(rows, "garbage")) == 1
 
 
 # ---------------------------------------------------------------- describe

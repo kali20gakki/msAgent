@@ -50,7 +50,7 @@ __all__ = [
     "UNKNOWN",
     "compute",
     "describe",
-    "failures_since",
+    "rows_since",
     "observe",
     "reset_cache",
     "state_path",
@@ -196,11 +196,20 @@ def observe(run_dir: Path, *, now: str) -> dict[str, Any]:
     return {**current, "since": since, "changed": True, "previous": prior_id}
 
 
-def failures_since(rows: list[dict[str, Any]], since: str) -> list[dict[str, Any]]:
-    """从失败任务行里筛出分界点之后的那些。
+def rows_since(
+    rows: list[dict[str, Any]],
+    since: str,
+    *,
+    keys: tuple[str, ...] = ("finished_at", "created_at"),
+) -> list[dict[str, Any]]:
+    """从带时刻的记录里筛出分界点之后的那些。
 
-    入：``rows`` 失败任务行（须含 ``finished_at`` 或 ``created_at``）、``since``
-    起算时刻（空串表示全算）。出：计入失败计数的那些行。
+    入：``rows`` 记录（任务行或事件行）、``since`` 起算时刻（空串表示全算）、
+    ``keys`` 按先后顺序尝试的时刻字段名。出：计入的那些行。
+
+    ``keys`` 可配是因为它服务两种记录：任务行的时刻在 ``finished_at`` /
+    ``created_at``，事件行在 ``ts``。两处要用同一条分界语义——**换了代码就不该再拿
+    旧代码的账算在新代码头上**，这句话对"失败了几次"与"调起了几次"同样成立。
 
     时刻解析不了的行**计入**而不是跳过：解析失败说明这一行的时间信息不可信，而
     不可信的时候要选严的那一侧。
@@ -212,7 +221,13 @@ def failures_since(rows: list[dict[str, Any]], since: str) -> list[dict[str, Any
         return list(rows)
     kept: list[dict[str, Any]] = []
     for row in rows:
-        stamp = _parse(str(row.get("finished_at") or row.get("created_at") or ""))
+        raw = ""
+        for key in keys:
+            value = row.get(key)
+            if value:
+                raw = str(value)
+                break
+        stamp = _parse(raw)
         if stamp is None or stamp >= boundary:
             kept.append(row)
     return kept
