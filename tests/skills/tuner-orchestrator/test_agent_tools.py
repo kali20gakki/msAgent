@@ -878,3 +878,29 @@ def test_tuner_roles_do_not_persist_sessions_across_invocations():
     assert agent_config("TunerCritic")["checkpointer"] == "memory"
     for name in ("TunerAnalyst", "TunerOperator"):
         assert agent_config(name)["checkpointer"] in {"memory", "sqlite"}
+
+
+def test_agent_context_working_dir_is_the_run_dir(tmp_path):
+    """AgentContext 的工作目录必须是 run 目录，不是配置解析根。
+
+    两个旋钮曾是同一个值而服务不同角色：解析根（run 目录父目录）是 e2e_config.yaml
+    与 .msagent 所在处、建图从那里解析配置；run 目录才是 agent 的工作目录——提示词
+    明确说"你上次的文件仍在 run 目录（就是你的工作目录）"。共用一个值时后者是假的：
+    agent 的 shell cwd 落在 runs 根上。真机上一次调起把三步全花在从 / 开始找目录上。
+    """
+    from pathlib import Path
+
+    from msagent.tuner_orchestrator.agents import registry as reg
+    from msagent.tuner_orchestrator.agents.runner import _build_context
+
+    request = reg.AgentRequest(
+        role="operator",
+        phase="OPERATOR_TUNING",
+        round_no=1,
+        prompt="",
+        run_dir=tmp_path / "runs" / "tuner-demo",
+        channel=None,
+        reader=None,
+    )
+    context = _build_context(request, tmp_path / "runs", catalog=[])
+    assert Path(context.working_dir) == (tmp_path / "runs" / "tuner-demo").resolve()

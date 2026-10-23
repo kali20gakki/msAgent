@@ -179,8 +179,15 @@ async def _create_graph(agent_name: str, working_dir: Path) -> tuple[Any, Any]:
 def _build_context(
     request: reg.AgentRequest, working_dir: Path, catalog: list[Any]
 ) -> Any:
-    """入：``request`` 调起输入、``working_dir`` 解析根、``catalog`` 本次的控制面工具。
+    """入：``request`` 调起输入、``working_dir`` 配置解析根、``catalog`` 控制面工具。
     出：``AgentContext``。
+
+    **AgentContext 的 ``working_dir`` 用 run 目录，不用解析根**——两个旋钮曾是同一个
+    值，而它们服务不同的角色：解析根（run 目录的父目录）是 ``e2e_config.yaml`` 与
+    ``.msagent`` 所在处，建图要从那里解析配置；run 目录是 agent 的**工作目录**，
+    提示词里明确说"你上次产出的文件仍在 run 目录（就是你的工作目录）"。共用一个值
+    时后者是假的：agent 的 shell cwd 落在 runs 根上，相对路径的读写全都不在它以为的
+    地方——真机上一次调起把三步全花在从 ``/`` 开始找目录上。
 
     这里放的 ``tool_catalog`` **当前不被工具侧读到**（见模块说明：注入要求形参标注
     ``ToolRuntime``）。仍然放，是为了两条路同值：核心若把注入修好，``run_tool`` 从
@@ -190,7 +197,7 @@ def _build_context(
     from msagent.agents.context import AgentContext
 
     return AgentContext(
-        working_dir=Path(working_dir).resolve(),
+        working_dir=Path(request.run_dir).resolve(),
         tool_catalog=catalog,
     )
 

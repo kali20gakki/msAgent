@@ -2242,3 +2242,42 @@ def test_the_previous_note_survives_a_code_change(tmp_path):
         assert "驱动脚本已落盘" in projected.last_note, "工作计划不该被一起清掉"
     finally:
         coordinator.close()
+
+
+def test_session_ids_never_reuse_after_a_code_change(tmp_path):
+    """**会话序号不随额度重置**——否则新版的第一调起恢复旧版的会话。
+
+    真机验出的形状：额度按代码版本分段（重装后重新起算），而会话标识用的是同一个
+    attempt 数——于是新代码的 attempt:1 撞上旧代码 attempt:1 的线程，调起带着前一天
+    的历史开场，而按设计每次调起都该是新会话（"工具不存在"那类陈旧事实正是要从
+    跨调起历史里隔离掉的东西）。
+    """
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        coordinator.tick()
+        first = runner.requests[0].attempt
+        coordinator.tick()
+        second = runner.requests[1].attempt
+        assert second == first + 1, "同版本内序号递增"
+
+        # 分界点之前的旧账：额度该被赦免，但会话序号不该回头
+        for _ in range(3):
+            coordinator.store._conn.execute(
+                "INSERT INTO events (run_id, ts, type, phase, round_no, payload_json)"
+                " VALUES (?,?,?,?,?,?)",
+                (
+                    coordinator.run_id,
+                    "2026-10-22T04:16:35+00:00",
+                    "agent_invoked",
+                    pm.ATTRIBUTION,
+                    1,
+                    "{}",
+                ),
+            )
+        coordinator.store._conn.commit()
+        assert coordinator._agent_invocations(pm.ATTRIBUTION, 1) == 2, "额度按分界点算"
+        serial = coordinator._invocation_serial(pm.ATTRIBUTION, 1)
+        assert serial == 6, "会话序号数全部历史：两次真实调起 + 三条旧账 + 1"
+    finally:
+        coordinator.close()

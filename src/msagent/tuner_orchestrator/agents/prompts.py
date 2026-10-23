@@ -336,8 +336,9 @@ def _section_continuation(proj: StateProjection) -> list[str]:
             proj.last_note,
             "```",
             "",
-            "**接着做，不要重做。** 你上次产出的文件仍在 run 目录里（那是你的工作"
-            "目录），先核一眼它们是否已存在，再决定还缺什么。",
+            f"**接着做，不要重做。** 你上次产出的文件仍在 run 目录"
+            f"（`{proj.run_dir}`，绝对路径在此，就是你的工作目录）里，先核一眼它们"
+            "是否已存在，再决定还缺什么。",
             "",
         ]
     else:

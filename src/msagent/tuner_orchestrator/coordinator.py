@@ -180,6 +180,9 @@ class Coordinator:
         出：:class:`RunOutcome`。
         """
         ticks = 0
+        # 预算同时约束 agent 调起（见 _agent_deadline）。原先调起读的是一个没有
+        # 产出方的 params["deadline"]，故从没被限制过
+        self._run_deadline = deadline
         while ticks < max_ticks:
             if deadline is not None and time.monotonic() > deadline:
                 self._record_stop("budget_exhausted")
@@ -562,16 +565,26 @@ class Coordinator:
             run_dir=self.run_dir,
             channel=channel,
             reader=channel.reader,
-            deadline=self.params.get("deadline"),
+            deadline=self._agent_deadline(),
             # 步数上限按角色取（见 RoleSpec.max_turns），可由 --agent-max-turns 覆盖。
             # 真机验出 40 对归因不够：节奏正常但耗尽时还没走到写产物那一步。
             max_turns=self._agent_max_turns(role),
-            # 调起序号进会话标识：同一位置的第二次调起不恢复第一次的历史
-            attempt=used + 1,
+            # 调起序号进会话标识：同一位置的第二次调起不恢复第一次的历史。
+            # **会话序号与额度序号是两个数**：额度按代码版本分段（重装后重新起算），
+            # 会话标识则必须永不回头——用分段的那个数会让新版的第一调起撞上旧版
+            # attempt:1 的线程，恢复出一段跨版本的历史。真机验出：换了代码后的
+            # 调起带着前一天的脚本知识开场，而按设计每次调起都该是新会话
+            attempt=self._invocation_serial(phase, round_no),
         )
         self.store.append_event(
             "agent_invoked",
-            {"role": role, "attempt": used + 1},
+            {
+                "role": role,
+                # 事件里两个数都记：额度序号给提示词渲染（"第 N 次"），会话序号
+                # 给排查（对得上 checkpointer 里的线程名）
+                "attempt": used + 1,
+                "invocation_serial": request.attempt,
+            },
             phase=phase,
             round_no=round_no,
         )
@@ -633,6 +646,30 @@ class Coordinator:
                 )
                 break
         return count
+
+    def _invocation_serial(self, phase: str, round_no: int) -> int:
+        """入：``phase`` 阶段、``round_no`` 轮号。出：本位置的第几次调起（**不重置**）。
+
+        这个数只用于会话标识。与 :meth:`_agent_invocations` 的区别正在于**不按代码
+        版本分段**：分段的目的是让换了代码后的额度重新起算，而会话标识要的是永不
+        撞车——撞车的后果真机验过：新版的第一调起恢复了旧版 attempt:1 的线程，带着
+        前一天的历史开场，而按设计每次调起都该是新会话。
+        """
+        return 1 + sum(
+            1
+            for row in self.store.events(event_type="agent_invoked")
+            if row.get("phase") == phase and int(row.get("round_no") or 0) == round_no
+        )
+
+    def _agent_deadline(self) -> float | None:
+        """出：agent 调起的时间上限；没设预算时为 None。
+
+        原先这里读 ``self.params.get("deadline")``，而那个键**全仓没有产出方**——
+        调起从没受过时间限制，只有 max_turns 一层。真机的表现就是 budget 早过了、
+        调起照样跑九十步。现在接 ``run(deadline=...)``：循环预算同时约束调起，
+        一份预算两层执行。
+        """
+        return getattr(self, "_run_deadline", None)
 
     def _agent_invocations(self, phase: str, round_no: int) -> int:
         """入：``phase`` 阶段、``round_no`` 轮号。出：本阶段本轮已调起 agent 的次数。
