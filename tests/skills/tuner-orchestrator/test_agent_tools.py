@@ -904,3 +904,339 @@ def test_agent_context_working_dir_is_the_run_dir(tmp_path):
     )
     context = _build_context(request, tmp_path / "runs", catalog=[])
     assert Path(context.working_dir) == (tmp_path / "runs" / "tuner-demo").resolve()
+
+
+# ------------------------- 审批中断的自动应答（真机：execute 从没被执行过）
+#
+# HITL 中间件在 execute 类工具前挂起等审批，而 auto-agent 无人值守——真机验出的
+# 后果：agent 从没能执行过任何命令（连统计 shape 分布都做不了），会话以 Interrupt
+# 挂起结束，而 agent_finished 报的是 ok=true、error=""。挂起被当成成功，是最隐蔽
+# 的不诚实。这组用例钉住四件事：应答协议（与交互 CLI 的 InterruptHandler 同构，
+# 不另造一套）、否决名单优先于策略、策略分支（approve/reject/error）、轮数上限。
+
+
+class _FakeInterrupt:
+    """冒充 langgraph 的 Interrupt：下游只读 id 与 value 两个属性。"""
+
+    def __init__(self, interrupt_id, value):
+        self.id = interrupt_id
+        self.value = value
+
+
+def _approval_result(*actions, interrupt_id="i-1"):
+    """出：一条带审批中断的 ainvoke 返回。``actions`` 为 (工具名, 命令) 序列。"""
+    value = {
+        "action_requests": [
+            {"name": name, "args": {"command": command}} for name, command in actions
+        ]
+    }
+    return {"__interrupt__": (_FakeInterrupt(interrupt_id, value),), "messages": []}
+
+
+class _ScriptedGraph:
+    """按脚本演的假图：主调用依次返回脚本结果，resume 调用返回干净结果。
+
+    ``always_interrupt`` 为真时连 resume 也返回脚本里最后那条中断——轮数上限的
+    用例要它一直挂起，模拟 agent 循环触发审批。
+    """
+
+    def __init__(self, results, *, always_interrupt=False):
+        self.results = list(results)
+        self.always_interrupt = always_interrupt
+        self.resumes: list = []
+        # 主调用会把脚本逐条 pop 空，而轮数上限的用例要 resume 永远返回同一条
+        # 中断——构造时先留一份，别到已空的脚本里去取
+        self.repeat = self.results[-1] if always_interrupt else None
+
+    async def ainvoke(self, payload, config, context=None):
+        from langgraph.types import Command
+
+        if isinstance(payload, Command):
+            self.resumes.append(payload.resume)
+            if self.always_interrupt:
+                return self.repeat
+            return {"messages": [{"role": "ai", "content": "做完了"}]}
+        return self.results.pop(0) if self.results else {"messages": []}
+
+
+async def _run_with_graph(run, monkeypatch, graph, **overrides):
+    """出：用假图跑一次 ``run_agent`` 的结果。``overrides`` 透传 AgentRequest 字段。"""
+    from msagent.tuner_orchestrator.agents import runner as rn
+
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+
+    async def _fake_graph(agent_name, working_dir):
+        async def _cleanup() -> None:
+            return None
+
+        return graph, _cleanup
+
+    monkeypatch.setattr(rn, "_create_graph", _fake_graph)
+    request = reg.AgentRequest(
+        role="analyst",
+        phase=pm.ATTRIBUTION,
+        round_no=1,
+        prompt="x",
+        run_dir=run_dir,
+        channel=channel,
+        reader=channel.reader,
+        **overrides,
+    )
+    return await rn.run_agent(request, working_dir=run_dir.parent)
+
+
+@pytest.mark.asyncio
+async def test_approval_interrupt_is_auto_answered(run, monkeypatch):
+    """审批中断被自动放行：agent 不再挂在等一个不会来的人。
+
+    单条中断回灌决策本体（不是按 id 包一层）——与交互 CLI 的应答协议同构。
+    """
+    graph = _ScriptedGraph([_approval_result(("execute", "python stat.py"))])
+    outcome = await _run_with_graph(run, monkeypatch, graph)
+    assert outcome.ok, outcome.error
+    assert outcome.auto_approved == ["python stat.py"]
+    assert graph.resumes == [{"decisions": [{"type": "approve"}]}]
+
+
+@pytest.mark.asyncio
+async def test_irreversible_commands_are_denied_even_under_approve(run, monkeypatch):
+    """否决名单优先于策略：``rm -rf`` 即使策略是 approve 也不放行。
+
+    策略放行的是"探索"，名单拦的是"不可逆"——auto 的含义是无人值守，不是无人负责。
+    """
+    graph = _ScriptedGraph(
+        [_approval_result(("execute", "rm -rf /data/runs"), ("execute", "python stat.py"))]
+    )
+    outcome = await _run_with_graph(run, monkeypatch, graph)
+    assert outcome.ok, outcome.error
+    # 被拒的不进放行账；同批里可逆的照常放行
+    assert outcome.auto_approved == ["python stat.py"]
+    decisions = graph.resumes[0]["decisions"]
+    assert decisions[0]["type"] == "reject" and "不可逆" in decisions[0]["message"]
+    assert decisions[1]["type"] == "approve"
+
+
+@pytest.mark.asyncio
+async def test_policy_error_leaves_the_interrupt_unanswered(run, monkeypatch):
+    """策略为 error：不自动应答，调起按失败处理，待审批动作写进错误说明。"""
+    graph = _ScriptedGraph([_approval_result(("execute", "python stat.py"))])
+    outcome = await _run_with_graph(run, monkeypatch, graph, approval_policy="error")
+    assert outcome.ok is False
+    assert "不自动应答" in outcome.error and "python stat.py" in outcome.error
+    assert outcome.turns is None
+    assert outcome.auto_approved == []
+    assert graph.resumes == []
+
+
+@pytest.mark.asyncio
+async def test_policy_reject_answers_every_request_with_reject(run, monkeypatch):
+    """策略为 reject：一律回拒、一条不放行，但会话照常应答后走完（不是挂起）。"""
+    graph = _ScriptedGraph([_approval_result(("execute", "python stat.py"))])
+    outcome = await _run_with_graph(run, monkeypatch, graph, approval_policy="reject")
+    assert outcome.ok, outcome.error
+    assert outcome.auto_approved == []
+    assert graph.resumes == [
+        {"decisions": [{"type": "reject", "message": "非交互审批策略为 reject。"}]}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_non_approval_interrupts_are_reported_not_answered(run, monkeypatch):
+    """非审批类中断（向人提问）不由本机制代答：如实报未决，交人工。
+
+    自动应答只该覆盖审批这一种已知协议；替人回答开放性提问是另一种越权。
+    """
+    graph = _ScriptedGraph(
+        [
+            {
+                "__interrupt__": (
+                    _FakeInterrupt("q-1", {"question": "用哪个负载做基准？"}),
+                ),
+                "messages": [],
+            }
+        ]
+    )
+    outcome = await _run_with_graph(run, monkeypatch, graph)
+    assert outcome.ok is False
+    assert "非审批类中断" in outcome.error
+    assert graph.resumes == []
+
+
+@pytest.mark.asyncio
+async def test_endless_approval_loops_hit_the_round_cap(run, monkeypatch):
+    """循环触发审批的调起被轮数上限拦下，而不是永远空转。
+
+    上限按应答轮计：被拒后立刻重试的循环不产生放行，但同样在烧步数。
+    """
+    from msagent.tuner_orchestrator.agents import runner as rn
+
+    monkeypatch.setattr(rn, "MAX_AUTO_APPROVALS", 2)
+    graph = _ScriptedGraph(
+        [_approval_result(("execute", "python stat.py"))], always_interrupt=True
+    )
+    outcome = await _run_with_graph(run, monkeypatch, graph)
+    assert outcome.ok is False
+    assert "循环触发审批" in outcome.error
+    # 应答满上限轮数之后才收手，而不是第一轮就放弃
+    assert len(graph.resumes) == 2
+
+
+@pytest.mark.asyncio
+async def test_multiple_interrupts_answer_by_id(run, monkeypatch):
+    """同一轮多个审批中断按中断 id 映射应答——与交互 CLI 的多中断协议同构。"""
+    result = {
+        "__interrupt__": (
+            _FakeInterrupt(
+                "i-1",
+                {"action_requests": [{"name": "execute", "args": {"command": "a.py"}}]},
+            ),
+            _FakeInterrupt(
+                "i-2",
+                {"action_requests": [{"name": "execute", "args": {"command": "b.py"}}]},
+            ),
+        ),
+        "messages": [],
+    }
+    graph = _ScriptedGraph([result])
+    outcome = await _run_with_graph(run, monkeypatch, graph)
+    assert outcome.ok, outcome.error
+    assert outcome.auto_approved == ["a.py", "b.py"]
+    assert graph.resumes == [
+        {
+            "i-1": {"decisions": [{"type": "approve"}]},
+            "i-2": {"decisions": [{"type": "approve"}]},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_partial_approvals_survive_a_crash_midway(run, monkeypatch):
+    """应答中途崩掉时，已放行的命令不随异常丢失——它们真实执行过。
+
+    真机撞过递归上限；若放行账在那时清零，"谁批准了这条 execute"就无从回答。
+    """
+
+    class _CrashOnSecondResume:
+        def __init__(self):
+            self.resumes = 0
+
+        async def ainvoke(self, payload, config, context=None):
+            from langgraph.types import Command
+
+            if isinstance(payload, Command):
+                self.resumes += 1
+                if self.resumes >= 2:
+                    raise RuntimeError("Recursion limit reached")
+                return _approval_result(("execute", "second.py"))
+            return _approval_result(("execute", "first.py"))
+
+    outcome = await _run_with_graph(run, monkeypatch, _CrashOnSecondResume())
+    assert outcome.ok is False
+    assert "Recursion limit" in outcome.error
+    # first.py 已批准且执行过；second.py 已批准（决策送达前崩掉，执行与否另论）。
+    # 两条都是控制面放行过的——审计面一条都不能少
+    assert outcome.auto_approved == ["first.py", "second.py"]
+
+
+def test_the_deny_list_covers_only_irreversible_operations():
+    """名单只拦不可逆操作；可逆的探索命令不在名单上，那是策略的事。"""
+    from msagent.tuner_orchestrator.agents import runner as rn
+
+    denied = (
+        "rm -rf /data",
+        "rm -fr /data",
+        "mkfs /dev/sda",
+        "git push origin main",
+        "pkill -f vllm",
+        "shutdown now",
+    )
+    for command in denied:
+        assert rn._is_denied("execute", command), command
+    reversible = ("rm old.log", "ls -la", "python stat.py", "git status")
+    for command in reversible:
+        assert not rn._is_denied("execute", command), command
+    # 名单只对 execute 类生效：同样的文本出现在别的工具里不管
+    assert not rn._is_denied("write_file", "rm -rf /data")
+
+
+def test_agent_approval_flows_from_the_cli():
+    """``--agent-approval`` 进 run 级参数；不开自动调起时不带任何 run 级参数。"""
+    from argparse import Namespace
+    from pathlib import Path
+
+    from msagent.tuner_orchestrator.cli import _agent_params
+
+    params = _agent_params(
+        Namespace(auto_agent=True, agent_max_turns=None, agent_approval="reject"),
+        Path("."),
+    )
+    assert params["agent_approval"] == "reject"
+    # 缺省 approve：auto-agent 无人值守，默认等不来人（见 AgentRequest.approval_policy）
+    assert (
+        _agent_params(
+            Namespace(auto_agent=True, agent_max_turns=None, agent_approval="approve"),
+            Path("."),
+        )["agent_approval"]
+        == "approve"
+    )
+    # 不开自动调起：审批策略没有作用对象，整体为空
+    assert (
+        _agent_params(Namespace(auto_agent=False, agent_approval="error"), Path("."))
+        == {}
+    )
+
+
+def test_coordinator_passes_the_approval_policy_and_logs_what_it_approved(tmp_path):
+    """协调器把策略传进调起（缺省 approve），放行过的命令记进 agent_finished。
+
+    与"调起序号是否真的传下去"同一类检查：字段声明正确不等于被正确使用。而
+    ``auto_approved`` 入账是审计要求——无人值守时"谁批准了这条 execute"的答案
+    要能从事件流里回答，不能只在没人看的对话记录里。
+    """
+    from msagent.tuner_orchestrator.coordinator import Coordinator
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "round-1").mkdir(parents=True)
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+
+    seen: list[str] = []
+
+    def fake_runner(request):
+        seen.append(request.approval_policy)
+        return reg.AgentOutcome(ok=True, turns=1, auto_approved=["python stat.py"])
+
+    def make(params):
+        return Coordinator(
+            run_dir,
+            "tuner-demo",
+            params=params,
+            deps=ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200),
+        )
+
+    base = {
+        "intent": {"mode": "full_loop"},
+        "auto_agent": True,
+        "agent_runner": fake_runner,
+    }
+    coordinator = make(base)
+    try:
+        assert coordinator._invoke_agent(_outcome(), pm.ATTRIBUTION, 1)
+    finally:
+        coordinator.close()
+    assert seen[0] == "approve", "缺省策略必须是 approve——auto-agent 等不来人"
+
+    coordinator = make({**base, "agent_approval": "error"})
+    try:
+        assert coordinator._invoke_agent(_outcome(), pm.ATTRIBUTION, 1)
+    finally:
+        coordinator.close()
+    assert seen[-1] == "error"
+
+    finished = store.events(event_type="agent_finished")
+    assert finished, "agent_finished 事件没写出来"
+    assert finished[-1]["payload"]["auto_approved"] == ["python stat.py"]
+    store.close()

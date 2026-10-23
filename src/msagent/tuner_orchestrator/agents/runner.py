@@ -78,6 +78,7 @@ async def run_agent(
         )
 
     before = _channel_counts(request.channel)
+    approved_commands: list[str] = []
     try:
         graph, cleanup = await _create_graph(agent_name, working_dir)
     except Exception as exc:
@@ -104,6 +105,28 @@ async def run_agent(
         # 绑定必须在建图之后：``create_graph`` 结束时会重写那份目录，先绑会被覆盖
         with _catalog_binding(catalog):
             result = await graph.ainvoke(payload, config, context=context)
+            # 审批中断的自动应答。**auto-agent 是无人值守的**，而 HITL 中间件会在
+            # execute 类工具前挂起等一个永远不会来的人——真机验出的后果：agent 从没
+            # 能执行过任何命令（连统计 shape 分布都做不了），会话以 Interrupt 挂起
+            # 结束，而 agent_finished 报的是 ok=true、error=""。挂起被当成成功，
+            # 是最隐蔽的一种不诚实。
+            #
+            # 放行账由本函数持有、就地追加：应答中途崩掉时（真机撞过递归上限），
+            # 已放行的命令不随异常丢失——那些命令真实执行过，审计面必须留住它们。
+            unresolved, result = await _resolve_approvals(
+                graph, config, context, request, result, approved_commands
+            )
+            if unresolved is not None:
+                counts = _delta(before, _channel_counts(request.channel))
+                return reg.AgentOutcome(
+                    ok=False,
+                    error=unresolved,
+                    turns=None,
+                    intents=counts["intents"],
+                    accepted=counts["accepted"],
+                    denied=counts["denied"],
+                    auto_approved=approved_commands,
+                )
         turns = len(result.get("messages", []) or []) if isinstance(result, dict) else 0
     except Exception as exc:
         counts = _delta(before, _channel_counts(request.channel))
@@ -117,6 +140,8 @@ async def run_agent(
             intents=counts["intents"],
             accepted=counts["accepted"],
             denied=counts["denied"],
+            # 放行账照带：异常前已批准并执行的命令不能从审计面上消失
+            auto_approved=approved_commands,
         )
     finally:
         try:
@@ -135,6 +160,134 @@ async def run_agent(
         # "它为什么认为自己做完了"，而真机上 operator 恰恰是 11 步、1 条 REQUEST、
         # ok 且无 error 地收手的——那一步在全部产物里没有留下任何可读的痕迹。
         last_message=_last_text(result),
+        # 控制面替它放行过的命令。审计需要：无人值守时"谁批准了这条 execute"的
+        # 答案在这里，而不在没人看的对话记录里
+        auto_approved=approved_commands,
+    )
+
+
+# 审批自动应答的轮数上限。**按应答轮计而非按放行数计**：被拒后立刻重试的循环不
+# 产生放行，但同样在空转，一样要拦。50 的量纲是"一次正常调起的 execute 次数再放
+# 余量"——一次 120 步的调起里 execute 约几十次，超过 50 轮更像在循环触发审批。
+MAX_AUTO_APPROVALS = 50
+
+
+async def _resolve_approvals(
+    graph: Any,
+    config: dict[str, Any],
+    context: Any,
+    request: reg.AgentRequest,
+    result: Any,
+    approved: list[str],
+) -> tuple[str | None, Any]:
+    """自动应答图执行中的审批中断。
+
+    入：``graph``、``config``、``context`` 同 ``ainvoke``；``request`` 携带审批策略；
+    ``result`` 主流程 ``ainvoke`` 的返回（审批中断就挂在它上面）；``approved``
+    调用方持有的放行账，**就地追加**——应答中途异常时已放行的命令不丢失。
+    出：``(未决说明, 应答完毕后的最终 result)``——全部应答完毕时说明为 None；
+    策略不允许自动应答、或应答轮数超上限时为非空，调用方须按调起失败处理。
+
+    **auto-agent 是无人值守的**：HITL 中间件在 execute 类工具前挂起等审批，而这里
+    没有人会来。真机验出的后果：agent 从没能执行过任何命令（连统计 shape 分布都做
+    不了），会话以 Interrupt 挂起结束，而 agent_finished 报的是 ok=true、error=""。
+    **挂起被当成成功，是最隐蔽的一种不诚实。**
+
+    应答协议与交互 CLI 的 ``InterruptHandler`` 完全同构（单个中断回灌决策本体、多个
+    按中断 id 映射），不另造一套——两套应答协议就是两个事实源。
+
+    **否决名单优先于策略**：``rm -rf``、``git push``、``pkill`` 这类命令即使策略是
+    approve 也不放行，直接回 reject。策略放行的是"探索"，名单拦的是"不可逆"——
+    auto 的含义是无人值守，不是无人负责。
+
+    轮数上限按**应答轮**计而非按放行数计：被拒后立刻重试的循环不产生放行，但同样
+    在空转，一样要拦。
+    """
+    from langgraph.types import Command
+
+    rounds = 0
+    while True:
+        interrupts = _pending_interrupts(result)
+        if not interrupts:
+            return None, result
+        rounds += 1
+        if rounds > MAX_AUTO_APPROVALS:
+            return (
+                f"审批应答达 {MAX_AUTO_APPROVALS} 轮仍有未决中断——这更像 agent 在"
+                "循环触发审批而非正常工作，按失败处理交人工"
+            ), result
+
+        resume: dict[str, Any] = {}
+        for interrupt in interrupts:
+            value = getattr(interrupt, "value", None)
+            if not (isinstance(value, dict) and value.get("action_requests")):
+                # 非审批类中断（提问等）：不经本函数应答，如实报未决
+                return (
+                    f"会话停在非审批类中断上（{str(value)[:200]}），"
+                    "auto-agent 无法应答，交人工"
+                ), result
+            decisions = []
+            for action in value["action_requests"]:
+                name = str(action.get("name") or "")
+                command = str((action.get("args") or {}).get("command") or "")
+                if request.approval_policy == "error":
+                    return (
+                        "会话停在审批中断上，而审批策略为 error（不自动应答）——"
+                        f"待审批动作：{name} {command[:120]}"
+                    ), result
+                if request.approval_policy == "reject":
+                    decisions.append(
+                        {"type": "reject", "message": "非交互审批策略为 reject。"}
+                    )
+                elif _is_denied(name, command):
+                    decisions.append(
+                        {
+                            "type": "reject",
+                            "message": (
+                                f"命令被控制面否决（{command[:120]}）：不可逆操作"
+                                "不在自动放行范围内"
+                            ),
+                        }
+                    )
+                else:
+                    decisions.append({"type": "approve"})
+                    if command:
+                        approved.append(command)
+            resume[interrupt.id] = {"decisions": decisions}
+
+        payload: Any = list(resume.values())[0] if len(resume) == 1 else resume
+        result = await graph.ainvoke(Command(resume=payload), config, context=context)
+
+
+def _pending_interrupts(result: Any) -> list[Any]:
+    """入：``ainvoke`` 的返回。出：其中未决的审批中断列表。"""
+    if not isinstance(result, dict):
+        return []
+    raw = result.get("__interrupt__")
+    return [item for item in (raw or ()) if getattr(item, "id", None)]
+
+
+def _is_denied(tool_name: str, command: str) -> bool:
+    """入：``tool_name`` 工具名、``command`` 命令文本。出：是否命中否决名单。
+
+    名单只拦**不可逆**的操作：删库（rm -rf / mkfs）、改远端（git push）、扫杀进程
+    （pkill——防自杀纪律的执行面）、停机（shutdown / reboot）。可逆的探索性命令
+    一律不在名单上，那是策略的事。
+    """
+    if tool_name != "execute" or not command:
+        return False
+    lowered = command.lower()
+    return any(
+        pattern in lowered
+        for pattern in (
+            "rm -rf",
+            "rm -fr",
+            "mkfs",
+            "git push",
+            "pkill",
+            "shutdown",
+            "reboot",
+        )
     )
 
 

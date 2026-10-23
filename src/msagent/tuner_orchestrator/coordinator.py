@@ -575,6 +575,9 @@ class Coordinator:
             # attempt:1 的线程，恢复出一段跨版本的历史。真机验出：换了代码后的
             # 调起带着前一天的脚本知识开场，而按设计每次调起都该是新会话
             attempt=self._invocation_serial(phase, round_no),
+            # 非交互审批策略由命令行传入（--agent-approval），缺省 approve：
+            # auto-agent 无人值守，默认等不来人（见 AgentRequest.approval_policy）
+            approval_policy=str(self.params.get("agent_approval") or "approve"),
         )
         self.store.append_event(
             "agent_invoked",
@@ -613,6 +616,10 @@ class Coordinator:
                 # 而早停诊断只需要最后那段自述。不记的代价真机付过——11 步收手，
                 # 账上只有"ok: true, intents: 1"，看不出它在想什么
                 "last_message": (result.last_message or "")[-AGENT_MESSAGE_CHARS:],
+                # 控制面放行过的命令逐条截断入账：无人值守时"谁批准了这条 execute"
+                # 的答案在事件流里，而不在没人看的对话记录里。长度上限来自应答轮数
+                # 上限（MAX_AUTO_APPROVALS），故不会失控
+                "auto_approved": [item[:120] for item in result.auto_approved],
             },
             phase=phase,
             round_no=round_no,

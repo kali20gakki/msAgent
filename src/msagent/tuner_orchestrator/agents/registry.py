@@ -181,6 +181,12 @@ class AgentRequest:
     # 从事件流拉取（``why_denied``）——两者都不依赖对话记忆，故跨调起的历史只会带来
     # 污染与 token 开销，不带来连续性。
     attempt: int = 1
+    # 非交互审批策略：approve（自动放行，不可逆命令仍被否决名单拦下）、reject
+    # （一律回拒）、error（不自动应答，调起按失败处理交人工）。auto-agent 无人值守，
+    # 默认等不来人，只能是 approve——真机验出默认挂起的代价：HITL 中间件在 execute
+    # 前等一个不会来的人，agent 从没能执行过任何命令，而会话以 Interrupt 挂起结束
+    # 时 agent_finished 仍报 ok=true。挂起被当成成功，是最隐蔽的不诚实。
+    approval_policy: str = "approve"
 
 
 @dataclass
@@ -206,6 +212,9 @@ class AgentOutcome:
     # 产物里无从回答——消息列表此前只被用来数长度。计数能说它做了多少，说不出它在想
     # 什么，而早停恰恰是个"想法"问题。
     last_message: str = ""
+    # 控制面替 agent 放行过的 execute 命令（审批自动应答的审计面）。无人值守时
+    # "谁批准了这条命令"的答案在这里，而不在没人看的对话记录里。
+    auto_approved: list[str] = field(default_factory=list)
 
 
 class AgentRunner(Protocol):

@@ -104,6 +104,15 @@ def add_tuner_parser(subparsers: Any) -> None:
         default=None,
         help="单次调起的图执行步数上限（缺省按角色取，归因类 120）",
     )
+    run_parser.add_argument(
+        "--agent-approval",
+        default="approve",
+        choices=("approve", "reject", "error"),
+        help=(
+            "非交互审批策略：approve 自动放行（不可逆命令仍被否决名单拦）、"
+            "reject 一律回拒、error 不应答按失败交人工（缺省 approve）"
+        ),
+    )
 
     status_parser = actions.add_parser("status", help="Show run status")
     status_parser.add_argument("run_dir", help="run 目录")
@@ -133,6 +142,15 @@ def add_tuner_parser(subparsers: Any) -> None:
         type=int,
         default=None,
         help="单次调起的图执行步数上限（缺省按角色取，归因类 120）",
+    )
+    resume_parser.add_argument(
+        "--agent-approval",
+        default="approve",
+        choices=("approve", "reject", "error"),
+        help=(
+            "非交互审批策略：approve 自动放行（不可逆命令仍被否决名单拦）、"
+            "reject 一律回拒、error 不应答按失败交人工（缺省 approve）"
+        ),
     )
 
     replay_parser = actions.add_parser(
@@ -308,6 +326,11 @@ def _agent_params(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
     turns = getattr(args, "agent_max_turns", None)
     if turns:
         params["agent_max_turns"] = int(turns)
+    # 审批策略同样只随本次调用走：缺省 approve（无人值守等不来人），error 用于
+    # 想让审批挂起、由人接管处置的场合。
+    policy = getattr(args, "agent_approval", None)
+    if policy:
+        params["agent_approval"] = str(policy)
     return params
 
 
