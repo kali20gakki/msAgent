@@ -453,7 +453,13 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         proposable=True,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=15.0,
-        description="单变量 patch（文件写入限 worktree 租约内）",
+        # 原描述写着"文件写入限 worktree 租约内"——那个 worktree 不存在（批次 4 查明，
+        # 定形为工程仓原地改 + 可靠撤销）。本描述会渲染进可提案动作清单，故必须说
+        # 真话：改动落哪、谁生成 diff、怎么回退
+        description=(
+            "单变量 patch：改动落在工程仓原地（控制面从那棵树 git diff 生成本轮"
+            " patch，并据它回退；写入非优化改动的文件会混进 patch 与回退范围）"
+        ),
         side_effects=("workspace_write",),
         resources=("worktree",),
         evidence=("bound_verdict",),

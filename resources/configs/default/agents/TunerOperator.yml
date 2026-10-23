@@ -15,8 +15,9 @@ tools:
   patterns:
     # run_tool 是按次注入工具目录的入口：emit_intent 与三个只读工具经
     # AgentContext.tool_catalog 提供，agent 用 run_tool 调它们。
-    # 调优与回灌要改源码、要编译、要重启服务，故开全量；写入范围由 worktree
-    # 租约约束，而非靠工具面限制。
+    # 调优与回灌要改源码、要编译、要重启服务，故开全量；写入范围由"改动落在
+    # 工程仓原地、控制面从那棵树生成 diff 并回退"约束（批次 4 定形），
+    # 而非靠工具面限制。
     - impl:deepagents:*
     - mcp:msprof-mcp:*
     - mcp:cannbot-skills:*

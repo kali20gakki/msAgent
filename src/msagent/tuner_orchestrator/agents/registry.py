@@ -9,8 +9,8 @@ bootstrap 栈，那层经 :class:`AgentRunner` 注入。
 
 **四个角色，三条纪律**（设计 §6）：
 
-* **工具面不同就拆角色**。analyst 要 profiler 工具链，operator 要编译与 worktree 写
-  权限，越权面完全不同。
+* **工具面不同就拆角色**。analyst 要 profiler 工具链，operator 要编译与源码改写
+  权限（改动落在工程仓原地，批次 4 定形），越权面完全不同。
 * **独立性是机制要求就拆**。critic 必须在不知道 operator 推理过程的独立上下文里只看
   证据，故它**不挂任何工具**、也不走 intent 通道。
 * **不按阶段拆角色**。窄上下文来自每轮按阶段装配的 prompt，不来自角色数量；按阶段拆
@@ -105,7 +105,10 @@ _ROLES: tuple[RoleSpec, ...] = (
             "tuner:vllm-operator-e2e-test",
         ),
         prompt_sources=("prompts/roles/operator.md",),
-        forbidden=("跑精度/性能测试", "宣称整网收益", "worktree 租约外写文件"),
+        # 第三条原为"worktree 租约外写文件"——那个 worktree 从来没有被创建过（批次 4
+        # 开工前扫描查明），改法是工程仓原地改 + 控制面生成 diff 并回退。禁止事项随
+        # 之说真话：约束的真实形态是"改动范围"，不是"写入位置"
+        forbidden=("跑精度/性能测试", "宣称整网收益", "改选中算子涉及文件之外的源码"),
     ),
     RoleSpec(
         name="critic",
