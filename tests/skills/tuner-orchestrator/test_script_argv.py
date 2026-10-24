@@ -134,6 +134,9 @@ def params_for(kind: str, base: Path) -> dict:
             **bench,
             "dsl": "triton",
             "shapes_topn": [["8,157", "int64"]],
+            # 自由文本计时方法（真机 a17 的 plan 原文）：plan schema 不收枚举，
+            # agent 写说明性描述合法——真调探针因此永久覆盖"CLI 边界归一"这条路
+            "timing_method": "op 级 device-event 分组计时（group=10×50 轮，20 warmup，生产 wrapper 入口）",
             "warmup": 5,
             "repeat": 20,
         },
@@ -218,6 +221,30 @@ def test_timing_method_stays_in_the_script_vocabulary():
     assert op_exec._timing_method(None) in op_exec.TIMING_METHODS  # noqa: SLF001
     assert op_exec._timing_method("npu_event") == "event"  # noqa: SLF001
     assert op_exec._timing_method("msprof") == "msprof"  # noqa: SLF001
+
+
+def test_free_text_timing_method_is_normalized_at_the_cli_boundary(tmp_path):
+    """plan 的 timing_method 是自由文本，result_saver 的 --timing-method 是枚举。
+
+    真机 op.baseline-0056 死于此：agent 给的说明文字经映射表原文直传，argparse 报
+    invalid choice，基线任务 script_failed——而同一文件里落 scope 那一侧早就走了
+    ``_timing_method`` 归一（词表教训修了一半）。归一补在 ``_record_result`` 边界
+    （与 --mode 同款），真调探针从此永久覆盖这条路。
+    """
+    run_dir = tmp_path / "tuner-probe"
+    base = seed(run_dir)
+    recorder = Recorder()
+    deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
+    deps.scripts = recorder  # type: ignore[assignment]
+    task = Task(
+        task_id="op.baseline", kind="op.baseline", params=params_for("op.baseline", base)
+    )
+    result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    saver_calls = [args for script, args in recorder.calls if script == "result_saver.py"]
+    assert any(
+        args[args.index("--timing-method") + 1] == "event" for args in saver_calls
+    ), "自由文本 timing_method 必须在 CLI 边界归一为词表值"
 
 
 def test_run_mode_is_not_a_timing_method():

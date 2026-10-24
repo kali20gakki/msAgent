@@ -251,6 +251,13 @@ def _record_result(
             "缺少芯片代际（soc）：result_saver 要它且推不出来——"
             "在 e2e_config.yaml 配 soc，或由提案给出并说明依据"
         )
+    if params.get("timing_method") is not None:
+        # 词表住在 result_saver 的参数声明里，而 plan 的 timing_method 是自由文本
+        # （agent 写说明性描述合法，schema 不收枚举）——映射表原文直传等于把枚举
+        # 校验交给运气，真机 op.baseline-0056 即死于此：说明文字一路传到 invalid
+        # choice，基线任务 script_failed。与 --mode 同款在边界归一；scope 落盘侧
+        # 走同一个 _timing_method，两边自此同源。None 保持省略（脚本默认即 event）。
+        params = {**params, "timing_method": _timing_method(params["timing_method"])}
     args = [
         "--op",
         str(params["op"]),
