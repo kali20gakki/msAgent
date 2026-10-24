@@ -68,6 +68,7 @@ class PlanContext:
         inputs: dict[str, Any],
         resolved: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
+        code_since: str = "",
     ) -> None:
         self.store = store
         self.phase = phase
@@ -75,6 +76,10 @@ class PlanContext:
         self.inputs = inputs
         self.resolved = resolved or {}
         self.params = params or {}
+        # 代码分界点（``Coordinator._observe_code_identity`` 落的）：重试门与
+        # 次数上限据它只数**这份代码判定的成功**。缺省空串=无分界，全算——
+        # 与失败计数同一降级方向
+        self.code_since = code_since
         self._done: dict[str, int] | None = None
 
     def done_counts(self) -> dict[str, int]:
@@ -101,6 +106,28 @@ class PlanContext:
     def count(self, kind: str) -> int:
         """入：``kind`` 任务类型。出：该类型在本阶段本轮已成功的次数。"""
         return self.done_counts().get(kind, 0)
+
+    def count_since_code(self, kind: str) -> int:
+        """入：``kind`` 任务类型。出：代码分界点之后该类型已成功的次数。
+
+        与 :meth:`count` 的差别在**谁的账**：``count`` 数本阶段本轮的成功总数，
+        服务幂等停派（复用也算数——那件工作确实做过了，重做只是浪费）；本方法
+        只数**这份代码判定的成功**，服务重试门与次数上限。真机验出混用的后果：
+        旧代码把"msprof 退 0 无 CSV"记成功又被幂等复用三次，四条成功行顶住
+        重试门（上限 2）——门永远关死，重采预算再怎么加都轮不到派发。旧代码
+        判下的成功对新代码不是事实，正如旧代码的失败不压新代码的计数
+        （见 ``Coordinator._observe_code_identity``）。无分界点时全算。
+        """
+        from msagent.tuner_orchestrator.state import codeid
+
+        rows = [
+            row
+            for row in self.store.tasks_by_state("succeeded")
+            if row.get("phase") == self.phase
+            and int(row.get("round_no") or 0) == self.round_no
+            and row.get("kind") == kind
+        ]
+        return len(codeid.rows_since(rows, self.code_since))
 
     def next_seq(self) -> int:
         """出：本轮内下一个任务的序号（用于生成任务标识）。"""
@@ -245,8 +272,9 @@ def _baseline(context: PlanContext) -> list[Task]:
         context.inputs.get("serve_pid_present")
     )
     if not context.done("service.start") or not service_alive:
-        # 反复重启仍不存活时不再规划，交由 BL-1 门禁判阻塞——那才是正确结局
-        if context.count("service.start") < MAX_SERVICE_STARTS:
+        # 反复重启仍不存活时不再规划，交由 BL-1 门禁判阻塞——那才是正确结局。
+        # 上限只数这份代码下的启动：换了代码重装后旧的启动次数不该压死重启额度
+        if context.count_since_code("service.start") < MAX_SERVICE_STARTS:
             return [
                 context.task(
                     "service.start",
@@ -395,7 +423,8 @@ def _ensure_service(context: PlanContext) -> Task | None:
     )
     if service_alive:
         return None
-    if context.count("service.start") >= MAX_SERVICE_STARTS:
+    # 上限只数这份代码下的启动（与 BASELINE 那处同一条分界语义）
+    if context.count_since_code("service.start") >= MAX_SERVICE_STARTS:
         return None
     return context.task(
         "service.start",
@@ -494,7 +523,9 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         # 采集参数由提案给出；没有就先让 agent 提 op.plan，不替它构造
         if om.pending_proposal(context.inputs, bound_analyzed=False) is not None:
             return []
-        attempts = context.count("op.msopprof")
+        # 重试门只数这份代码判定的成功：旧代码把"退 0 无 CSV"记成功又被复用
+        # 三次，四行存量永远顶死上限为 2 的门——修复装上后一次都派不出去
+        attempts = context.count_since_code("op.msopprof")
         if attempts <= int(context.inputs.get("op_profile_retries") or 0):
             # msopprof 采的是服务进程的算子数据，服务不在就没有可采的对象
             restart = _ensure_service(context)

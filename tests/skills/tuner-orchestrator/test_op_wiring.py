@@ -453,6 +453,131 @@ def test_substate_advance_writes_an_event(tmp_path):
         coordinator.close()
 
 
+# ------------------------------------------------- 重采预算的记账
+
+
+def test_new_collect_args_reset_the_retry_budget(tmp_path):
+    """新一份采集参数落地即重置重采计数——旧参数烧掉的预算不顶死新参数的。
+
+    真机死法：拒字典形态的那版代码使 agent 重提期间重采计数照样自增（假成功
+    行在 completed 里，机器按"采集失败"处理），新计划到手时预算已烧光，采集
+    一次都没派出去整候选就被拒。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    _write(
+        run_dir / "state" / "op-r1.json",
+        {"op_state": om.OP_PROFILE, "edit_round": 1, "profile_retries": 2},
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._op_facts(1)  # noqa: SLF001
+        state = coordinator._read_op_state(1)  # noqa: SLF001
+        assert state["profile_retries"] == 0, "第一份签名须清零预算"
+        assert state["collect_args_signature"]
+
+        # 同一份参数反复冻结不重复清零：预算变动只认参数变动——同参数失败过
+        # 两次，第三次也不会变好
+        _write(run_dir / "state" / "op-r1.json", {**state, "profile_retries": 1})
+        coordinator._op_facts(1)  # noqa: SLF001
+        assert coordinator._read_op_state(1)["profile_retries"] == 1  # noqa: SLF001
+
+        # 换一组参数：新一轮尝试，再清零
+        _write(
+            run_dir / "round-1" / "tuning" / OP / "plan.json",
+            dict(PLAN_WITH_BENCH, msopprof_args=["--kernel-name", OP, "--output", "x"]),
+        )
+        coordinator._op_facts(1)  # noqa: SLF001
+        assert coordinator._read_op_state(1)["profile_retries"] == 0  # noqa: SLF001
+    finally:
+        coordinator.close()
+
+
+def test_entering_profile_from_another_state_resets_retries(tmp_path):
+    """从别的子状态回到采集（新候选、Bound 被推翻）清零重采计数。
+
+    RECOLLECT 自环不清零——它就是这个计数器在累加的那条边。新候选带着旧候选
+    的欠账起步没有道理：那组失败对应的是另一份采集参数。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    _write(
+        run_dir / "state" / "op-r1.json",
+        {"op_state": om.OP_BASELINE, "edit_round": 1, "profile_retries": 2},
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        # OT-1/OT-2 全过 → BASELINE_READY 进采集：预算清零
+        coordinator._advance_op_state(  # noqa: SLF001
+            1,
+            {
+                "op_state": om.OP_BASELINE,
+                "scope_present": True,
+                "baseline_present": True,
+                "edit_round": 1,
+            },
+        )
+        state = coordinator._read_op_state(1)  # noqa: SLF001
+        assert state["op_state"] == om.OP_PROFILE
+        assert state["profile_retries"] == 0
+
+        # RECOLLECT 自环：不清零，照常累加
+        coordinator._advance_op_state(  # noqa: SLF001
+            1,
+            {
+                "op_state": om.OP_PROFILE,
+                "completed_kinds": ["op.msopprof"],
+                "profile_retries": 0,
+                "msopprof_present": False,
+                "edit_round": 1,
+            },
+        )
+        assert coordinator._read_op_state(1)["profile_retries"] == 1  # noqa: SLF001
+    finally:
+        coordinator.close()
+
+
+def test_msopprof_gate_ignores_stale_success_rows_from_old_code(tmp_path):
+    """假成功 + 复用的存量行（全部旧代码判的）不顶死新代码的重试门。
+
+    真机上正是这四行把门关死的：count=4 对上限 2，重采预算怎么加都轮不到
+    派发。修复后门只数当前代码分界点之后的成功。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    store = StateStore(run_dir, "tuner-demo")
+    for seq in range(1, 5):
+        task_id = f"r001-op.msopprof-{seq:04d}"
+        store.insert_task(
+            {
+                "task_id": task_id,
+                "kind": "op.msopprof",
+                "phase": pm.OPERATOR_TUNING,
+                "round_no": 1,
+                "state": "queued",
+                "idempotency_key": task_id,
+            }
+        )
+        store.update_task(
+            task_id, state="succeeded", finished_at="2020-01-01T00:00:00+00:00"
+        )
+    store.close()
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+            code_since="2099-01-01T00:00:00+00:00",
+        )
+        kinds = [task.kind for task in handlers.plan_tasks(context)]
+        assert kinds == ["op.msopprof"], f"旧代码的成功行不顶新代码的门，实际：{kinds}"
+    finally:
+        coordinator.close()
+
+
 def test_executed_commands_are_confined_to_this_run_cards(tmp_path):
     """会执行外部命令的动作都要带上本 run 的可见卡。
 

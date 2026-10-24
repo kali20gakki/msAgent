@@ -30,6 +30,7 @@ from msagent.tuner_orchestrator.executors.base import (
     failed,
     succeeded,
 )
+from msagent.tuner_orchestrator.executors.operator import msopprof_argv
 from msagent.tuner_orchestrator.state import schema
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
@@ -357,23 +358,15 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "timing_json_field（输出 JSON 里的字段名，单行与完整文档皆可）之一",
             ERROR_CONTRACT,
         )
-    # 采集参数的形态在此拦下：执行器把 msopprof_args 原样接在 `msprof op` 后执行，
-    # 它必须是参数列表。结构化字典会在此后的执行里被迭代成键名序列——真机上
-    # msprof 对着键名报"application to be profiled is not exist"却退出 0
+    # 采集参数的形态在此拦下，判定与执行器同一份（msopprof_argv）：列表是现成
+    # argv；字典只认 command——真机两轮提案的自然产出都是"说明键 + 一条整串
+    # 命令行"，唯一可执行的是那条命令。分开写两份判定会漂成"提案收下了、
+    # 执行器跑不了"，而这种不一致不报错，只在真机上多花一轮调起才撞上
     collect_args = params.get("msopprof_args")
-    if collect_args is not None and (
-        not isinstance(collect_args, list)
-        or not all(
-            isinstance(item, (str, int, float)) and not isinstance(item, bool)
-            for item in collect_args
-        )
-    ):
-        return failed(
-            "msopprof_args 须是 `msprof op` 的参数列表（探测 --help 后照抄，"
-            "执行时原样接在 `msprof op` 子命令后）——结构化字典会被迭代成键名"
-            "序列。把参数展开成 `--flag value` 的列表项",
-            ERROR_CONTRACT,
-        )
+    if collect_args is not None:
+        _argv, form_error = msopprof_argv(collect_args)
+        if form_error:
+            return failed(form_error, ERROR_CONTRACT)
     if params.get("accuracy_command") and not params.get("accuracy_covers"):
         return failed(
             "给了精度命令但未说明它覆盖被改的实现（accuracy_covers）——"

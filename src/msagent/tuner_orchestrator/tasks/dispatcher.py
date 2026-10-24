@@ -92,6 +92,7 @@ class Dispatcher:
         *,
         artifacts: ArtifactStore | None = None,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        code_boundary: str = "",
     ) -> None:
         self.run_dir = Path(run_dir)
         self.store = store
@@ -99,6 +100,9 @@ class Dispatcher:
         self.registry = registry
         self.artifacts = artifacts
         self.max_attempts = max_attempts
+        # 代码分界点（ISO 时刻；空串=无分界，复用全部历史）。在此之后判定的
+        # 成功才可复用——见 ``execute`` 里的复用过滤
+        self.code_boundary = code_boundary
         # 本 tick 内因资源占用而跳过的任务，供 Coordinator 决定是否结束本 tick
         self.deferred: list[str] = []
 
@@ -160,6 +164,17 @@ class Dispatcher:
             if task.side_effects
             else self.store.find_task_by_idempotency(task.idempotency_key)
         )
+        if cached is not None and self.code_boundary:
+            # **旧代码判下的成功不复用。**"同样的输入必然得到同样的结果"还有半个
+            # 前提：判定的代码没换。真机验出反例：msprof 对键名序列报错却退出 0，
+            # 旧代码把空交付件记成功，新代码同输入判失败——复用一个由旧判据钦定
+            # 的结论，等于让已修掉的缺陷继续做主。分界语义与失败计数同一条
+            # （``Coordinator._observe_code_identity``）：换了代码，旧账不算新
+            # 代码的。无分界点时照旧全复用——缺分界不该把纯任务全量重跑
+            from msagent.tuner_orchestrator.state import codeid
+
+            if not codeid.rows_since([cached], self.code_boundary):
+                cached = None
         if cached is not None and cached["task_id"] != task.task_id:
             # 复用时须一并落定本任务的状态：留在 queued 会使迁移栅栏认为仍有在途
             # 任务，迁移永远推迟

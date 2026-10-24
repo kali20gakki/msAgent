@@ -307,6 +307,60 @@ def test_idempotency_reuses_successful_result(dispatcher, store):
     assert any(e["type"] == "task_reused" for e in store.events())
 
 
+def test_stale_success_judged_by_old_code_is_not_reused(dispatcher, store):
+    """代码分界点之前的成功不复用——判定的代码换了，旧结论就不是这份代码的账。
+
+    真机第五次阻塞的后半段：msprof 对键名序列报错却退出 0，旧代码把空交付件记
+    成成功；修复装上后同参数重派，幂等键命中旧成功行——"复用"了一个新代码会判
+    失败的结果，修复形同虚设。分界点在装→验→起三步纪律下于进程起动前落盘，
+    故旧行必在分界之前。
+    """
+    runs: list[str] = []
+
+    def _executor(context):
+        runs.append(context.task.task_id)
+        return {"status": "succeeded"}
+
+    dispatcher.registry.register("demo", _executor)
+    first = Task(task_id="t1", kind="demo", params={"x": 1})
+    dispatcher.submit(first)
+    dispatcher.execute(first)
+    assert runs == ["t1"]
+
+    # 分界点放在旧成功之后：旧账不算这份代码的
+    dispatcher.code_boundary = "2099-01-01T00:00:00+00:00"
+    second = Task(task_id="t2", kind="demo", params={"x": 1})
+    dispatcher.submit(second)
+    result = dispatcher.execute(second)
+
+    assert runs == ["t1", "t2"], "分界点前的成功必须真执行，不能复用旧结论"
+    assert result.ok
+    assert store.get_task("t2")["state"] == "succeeded"
+
+
+def test_success_judged_after_the_boundary_is_still_reused(dispatcher, store):
+    """分界点之后的成功照常复用——分界只赦免旧代码的账，不拆幂等本身。"""
+    runs: list[str] = []
+
+    def _executor(context):
+        runs.append(context.task.task_id)
+        return {"status": "succeeded"}
+
+    dispatcher.registry.register("demo", _executor)
+    first = Task(task_id="t1", kind="demo", params={"x": 1})
+    dispatcher.submit(first)
+    dispatcher.execute(first)
+
+    dispatcher.code_boundary = "2000-01-01T00:00:00+00:00"
+    second = Task(task_id="t2", kind="demo", params={"x": 1})
+    dispatcher.submit(second)
+    result = dispatcher.execute(second)
+
+    assert runs == ["t1"], "分界点后的成功照常复用"
+    assert result.ok
+    assert result.metrics["reused_from"] == "t1"
+
+
 def test_failed_task_is_not_reused(dispatcher, store):
     """失败结果不得被复用，否则故障会被永久固化。"""
     runs: list[str] = []

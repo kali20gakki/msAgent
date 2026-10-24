@@ -727,9 +727,10 @@ def pending_proposal(
             missing=("msopprof_args",),
             why=(
                 "采集参数由你给、采集由控制面执行（度量主权）。"
-                "msopprof_args 给 `msprof op` 的参数列表：探测本机 --help 后照抄"
-                " `--flag value` 列表项，控制面原样接在 `msprof op` 后执行——"
-                "结构化字典会被迭代成键名序列。"
+                "msopprof_args 两种形态皆可：`msprof op` 的参数列表（探测本机 "
+                "--help 后照抄 `--flag value` 列表项，控制面原样接在 `msprof op` "
+                "后），或含 command 键的字典（command 给一条完整的 shell 命令行，"
+                "含 env 前缀与 &&，控制面经 bash -c 执行；其余键仅作说明）。"
                 "控制面不替你构造参数——猜错的采集窗口会产出一份看似正常的无用交付件"
             ),
         )

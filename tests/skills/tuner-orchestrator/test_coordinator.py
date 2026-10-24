@@ -362,6 +362,33 @@ def kinds_of(tasks) -> list[str]:
     return [t.kind for t in tasks]
 
 
+def test_retry_gates_count_only_successes_the_current_code_judged(tmp_path):
+    """重试门只数当前代码判定的成功——旧代码的假成功行顶不死新代码的门。
+
+    真机的死法：旧代码把"msprof 退 0 无 CSV"记成功，又被幂等复用三次，四条
+    成功行对着上限为 2 的重试门——门永远关死，重采预算加到多少都轮不到派发。
+    幂等停派（``count``）的口径不变：工作做过了就是做过了，重做只是浪费。
+    """
+    context = make_plan_context(tmp_path, pm.OPERATOR_TUNING, done=[("op.msopprof", 4)])
+    store = context.store
+    try:
+        context.code_since = "2099-01-01T00:00:00+00:00"
+        assert context.count("op.msopprof") == 4, "停派口径不变：做过就算"
+        assert context.count_since_code("op.msopprof") == 0, "旧代码的账不认"
+
+        # 分界点之后判定的成功照常计数
+        store.update_task(
+            "r001-op.msopprof-0004", finished_at="2100-01-01T00:00:00+00:00"
+        )
+        assert context.count_since_code("op.msopprof") == 1
+
+        # 无分界点时全算——与失败计数同一降级方向
+        context.code_since = ""
+        assert context.count_since_code("op.msopprof") == 4
+    finally:
+        store.close()
+
+
 # ---------------------------------------------------------------- 规划：顺序
 
 

@@ -367,6 +367,8 @@ def _dry_run(coordinator: Coordinator) -> int:
         inputs=inputs,
         resolved=coordinator._load_resolved(),  # noqa: SLF001
         params=coordinator.params,
+        # 预览与实跑同一套门计数口径：重试门只数这份代码判定的成功
+        code_since=str(coordinator._code.get("since") or ""),  # noqa: SLF001
     )
     tasks = handlers.plan_tasks(context)
     console.print(f"当前阶段：{phase}（第 {coordinator.machine.round_no} 轮）")

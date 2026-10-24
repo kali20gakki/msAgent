@@ -46,6 +46,7 @@ __all__ = [
     "baseline",
     "bound_analyze",
     "msopprof",
+    "msopprof_argv",
     "critic",
     "delta_report",
     "perf",
@@ -485,6 +486,46 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     )
 
 
+def msopprof_argv(args: Any, mode: str = "device") -> tuple[list[str], str]:
+    """入：提案给的采集参数、运行模式。出：``(argv, 错误说明)``，说明为空即可用。
+
+    **两种形态，判定只有这一份**（``op.plan`` 落盘前与 ``op.msopprof`` 执行前共用，
+    分开写会漂成"提案收下了执行器跑不了"）：
+
+    * 列表——现成 argv，逐项接在 ``msprof op`` 后（simulator 模式插 ``simulator``
+      子命令）；
+    * 字典——只认 ``command`` 键：一条完整的 shell 命令行，经 ``bash -c`` 执行。
+      真机两轮提案的自然产出都是这个形态：十来个说明键 + 一条整串命令，而唯一
+      可执行的内容是那条命令（含 env 前缀与 ``&&``，必须过 shell 解释，直接
+      execve 会把整串当程序名）。逼提案翻译成列表只是多一轮往返，翻译本身
+      不增加任何信息——故收下 command 原样执行，其余键不参与执行，mode 也
+      不注入（命令是自含的）。
+    """
+    if isinstance(args, dict):
+        command = args.get("command")
+        if isinstance(command, str) and command.strip():
+            return ["bash", "-c", command], ""
+        return [], (
+            "msopprof_args 给了字典但缺可执行的 command——字典形态只认 command 键"
+            "（一条完整的 shell 命令行，含 env 前缀与 &&，控制面经 bash -c 执行），"
+            "其余键仅作说明。没有 command 就没有可执行的内容"
+        )
+    if isinstance(args, list) and all(
+        isinstance(item, (str, int, float)) and not isinstance(item, bool)
+        for item in args
+    ):
+        argv = ["msprof", "op"]
+        if mode == "simulator":
+            argv.append("simulator")
+        return argv + [str(item) for item in args], ""
+    return [], (
+        "msopprof_args 须是 `msprof op` 的参数列表（探测 --help 后照抄 `--flag "
+        "value` 列表项，执行时原样接在 `msprof op` 后），或含 command 键的字典"
+        "（command 给一条完整的 shell 命令行，控制面经 bash -c 执行）——"
+        "其余形态执行不了"
+    )
+
+
 def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """采集算子级性能数据（``msprof op`` 上板，或 simulator）。
 
@@ -511,29 +552,17 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "须由提案给出（agent 先探测本机 `msprof op --help`）",
             ERROR_CONTRACT,
         )
-    # **参数形态是列表，且只认列表。** 提案侧探完 ``--help`` 把参数原样抄成
-    # ``--flag value`` 的列表项；结构化字典看着更好读，但对它迭代产出的是键名
-    # ——真机上 argv 由此变成键名序列，msprof 报"application to be profiled is
-    # not exist"却退出 0（假成功）。控制面不做字典→flag 的映射：那要求它知道
-    # 本版 msprof 的参数拼写，而"参数集随版本变化、由提案给"正是本动作的边界
-    if not isinstance(extra, list) or not all(
-        isinstance(item, (str, int, float)) and not isinstance(item, bool)
-        for item in extra
-    ):
-        return failed(
-            "msopprof_args 须是 `msprof op` 的参数列表（探测 --help 后照抄，"
-            "执行时原样接在 `msprof op` 子命令后）——结构化字典会被迭代成键名"
-            "序列。把参数展开成 `--flag value` 的列表项",
-            ERROR_CONTRACT,
-        )
+    # **形态判定与提案侧共用**（msopprof_argv）：列表是现成 argv；字典只认
+    # command——真机两轮提案的自然产出都是"说明键 + 一条整串命令行"，唯一可执行
+    # 的内容是那条命令（含 env 前缀与 &&，必须过 shell）。此前只认列表，真机上
+    # agent 连提两轮字典形态，拒收换来的只是多一轮往返而不是更好的参数
+    mode = str(params.get("mode", "device"))
+    argv, form_error = msopprof_argv(extra, mode)
+    if form_error:
+        return failed(form_error, ERROR_CONTRACT)
 
     output_dir = base / "msopprof"
     output_dir.mkdir(parents=True, exist_ok=True)
-    mode = str(params.get("mode", "device"))
-    argv = ["msprof", "op"]
-    if mode == "simulator":
-        argv.append("simulator")
-    argv += [str(item) for item in extra]
 
     returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 非 skill 脚本
         argv,

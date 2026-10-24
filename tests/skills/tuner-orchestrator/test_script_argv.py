@@ -268,29 +268,51 @@ def _msopprof_run(tmp_path, *, args, with_csv: bool):
     return result, recorder
 
 
-def test_msopprof_refuses_structured_dict_args(tmp_path):
-    """结构化字典的采集参数在执行前就拒收——不产生一条键名拼成的 argv。
+def test_msopprof_runs_a_dict_command_through_the_shell(tmp_path):
+    """字典形态只取 command，经 bash -c 执行——那是提案的自然产出形态。
 
-    真机第五次阻塞的根因：op.plan 落了结构化字典（command/kernel_name/…
-    十一个键），op.msopprof 对它迭代产出**键名**，argv 变成键名序列，msprof 报
-    "application to be profiled is not exist"却退出 0。字典→flag 的映射控制面
-    不做——那要求它知道本版 msprof 的参数拼写，而"参数集随版本变化、由提案给"
-    正是这条边界。
+    真机两轮提案都自然产出"十来个说明键 + 一条整串命令行"的字典：唯一可执行
+    的内容是 command（含 env 前缀与 &&，必须过 shell 解释，直接 execve 会把
+    整串当程序名）。只认列表的那版拒收换来的不是更好的参数，只是多一轮往返。
     """
+    command = (
+        "ASCEND_RT_VISIBLE_DEVICES=2 msprof op --application=/app/bench.py"
+        " --kernel-name=" + OP
+    )
     result, recorder = _msopprof_run(
         tmp_path,
         args={
-            "command": "python",
+            "command": command,
             "kernel_name": OP,
-            "launch_count": 3,
-            "warm_up": 1,
-            "aic_metrics": "PipeUtilization",
+            "说明": "采集窗口与指标按本机 --help 探测结果给",
         },
+        with_csv=True,
+    )
+    assert result.ok, result.error
+    assert recorder.calls == [("bash", ["-c", command])], "command 原样过 shell"
+    assert result.metrics["csv_files"] >= 1
+
+
+def test_msopprof_refuses_a_dict_without_a_command(tmp_path):
+    """字典缺 command 就没有可执行的内容——执行前拒收，不猜着拼一条。"""
+    result, recorder = _msopprof_run(
+        tmp_path,
+        args={"kernel_name": OP, "launch_count": 3, "warm_up": 1},
         with_csv=False,
     )
     assert result.ok is False
-    assert "参数列表" in (result.error or "")
+    assert "缺可执行的 command" in (result.error or "")
     assert recorder.calls == [], "拒收发生在执行前，不该有任何命令被拼出"
+
+
+def test_msopprof_refuses_shapes_neither_list_nor_command_dict(tmp_path):
+    """列表与 command 字典之外的形态拒收，文案说清两种可接受的形态。"""
+    result, recorder = _msopprof_run(
+        tmp_path, args="msprof op --kernel-name=" + OP, with_csv=False
+    )
+    assert result.ok is False
+    assert "或含 command 键的字典" in (result.error or "")
+    assert recorder.calls == []
 
 
 def test_msopprof_exit_zero_without_csv_is_a_failure(tmp_path):

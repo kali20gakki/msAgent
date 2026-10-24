@@ -167,6 +167,11 @@ class Coordinator:
         # 代码身份要**尽早**算：进程刚 import 完，磁盘上的文件还没机会被换掉。
         # 放到 tick 里算就会算成"当前磁盘"而不是"本进程跑的那份"。
         self._code = self._observe_code_identity()
+        # 复用与失败计数同一条分界语义（见 _observe_code_identity）：旧代码判下
+        # 的成功不算这份代码的账——装新代码后同参数须真执行，而不是把旧判据
+        # 钦定的结论再复用一遍。观测在 machine 构造之后（code_change 事件要记
+        # 当前阶段），赋值在任何派发之前（run 之前），无竞态
+        self.dispatcher.code_boundary = str(self._code.get("since") or "")
 
     # ------------------------------------------------------------ 循环
 
@@ -266,6 +271,8 @@ class Coordinator:
             inputs=inputs,
             resolved=self._load_resolved(),
             params=self.params,
+            # 重试门与次数上限只数这份代码判定的成功（见 PlanContext.count_since_code）
+            code_since=str(self._code.get("since") or ""),
         )
         for task in handlers.plan_tasks(context):
             # 在途去重：同类任务已有排队中的实例时不再新排。规划器只回答"下一步
@@ -454,6 +461,11 @@ class Coordinator:
             state["edit_round"] = int(state.get("edit_round") or 1) + 1
         if decision.reason == om.OpReason.RECOLLECT:
             state["profile_retries"] = int(state.get("profile_retries") or 0) + 1
+        elif decision.target == om.OP_PROFILE:
+            # 从别的子状态回到采集（新候选开始、Bound 被证据推翻）是**新一轮采集
+            # 的开始**，重采计数清零——上一轮的失败次数不该顶死这一轮的预算。
+            # RECOLLECT 自环不清零：它就是这个计数器在累加的那条边
+            state["profile_retries"] = 0
         self._write_op_state(round_no, state)
         self.store.append_event(
             "op_decision",
@@ -1039,6 +1051,9 @@ class Coordinator:
         )
         op = str((selected or {}).get("op") or "")
         tuning_dir = round_dir / "tuning" / op if op else round_dir / "tuning"
+        # 新一份采集参数落地即重置重采计数。须在冻结前调：本 tick 的子状态判定
+        # 与规划用的就得是新预算
+        state = self._sync_collect_signature(round_no, state, tuning_dir)
 
         facts: dict[str, Any] = om.freeze_op_inputs(
             tuning_dir,
@@ -1064,6 +1079,36 @@ class Coordinator:
             isinstance(gain, (int, float)) and float(gain) > threshold
         )
         return facts
+
+    def _sync_collect_signature(
+        self, round_no: int, state: dict[str, Any], tuning_dir: Any
+    ) -> dict[str, Any]:
+        """采集参数换了就重置重采计数（``_op_facts`` 在冻结前调用）。
+
+        换一组参数重采是**新一轮尝试**，旧参数烧掉的重采预算不该顶死新参数的。
+        真机正是这么死的：拒收字典形态的那版代码使 agent 重提期间重采计数照样
+        自增，新计划到手时预算已烧光，采集一次都没派出去整候选就被拒了。
+        签名只取 ``msopprof_args``——重试门针对的对象；同一份参数反复落盘不
+        触发重置（同参数失败过两次，第三次也不会变好）。
+        """
+        import hashlib
+        import json
+
+        plan = self._json_or_none(tuning_dir / "plan.json") or {}
+        signature = hashlib.sha256(
+            json.dumps(
+                plan.get("msopprof_args"),
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+        if signature == state.get("collect_args_signature"):
+            return state
+        state["collect_args_signature"] = signature
+        state["profile_retries"] = 0
+        self._write_op_state(round_no, state)
+        return state
 
     @staticmethod
     def _json_or_none(path: Any) -> dict[str, Any] | None:

@@ -318,10 +318,10 @@ def test_plan_without_accuracy_command_is_still_accepted(tmp_path):
     assert result.ok and result.metrics["has_accuracy_command"] is False
 
 
-def test_plan_refuses_structured_msopprof_args(tmp_path):
-    """msopprof_args 不是参数列表时在落盘前拒收——别等派发成键名拼成的 argv。
+def test_plan_refuses_a_dict_without_a_command(tmp_path):
+    """msopprof_args 给了字典但缺 command 时在落盘前拒收——没有可执行的内容。
 
-    真机第五次阻塞：op.plan 落了结构化字典，op.msopprof 迭代它产出键名序列，
+    真机第五次阻塞：op.plan 落了结构化字典，op.msopprof 迭代它产出**键名**，
     msprof 对着键名报"application to be profiled is not exist"却退出 0，任务
     假成功后被 OT-3 拒、重收集又因幂等键不变而复用空结果。在提案这里拦下，
     agent 当场能改；执行器同型再拦一次（防不经提案的其他写盘路径）。
@@ -329,14 +329,37 @@ def test_plan_refuses_structured_msopprof_args(tmp_path):
     result, _ = plan_task(
         tmp_path,
         msopprof_args={
-            "command": "python",
             "kernel_name": OP,
             "launch_count": 3,
             "warm_up": 1,
         },
     )
     assert result.ok is False
-    assert "参数列表" in (result.error or "")
+    assert "缺可执行的 command" in (result.error or "")
+
+
+def test_plan_accepts_the_command_dict_the_agent_naturally_produces(tmp_path):
+    """含 command 键的字典照常收下——那是提案的自然产出形态，别逼它翻译。
+
+    真机两轮提案都是"说明键 + 一条整串命令行"的字典，只认列表的那版把它拒了，
+    换来的只是 agent 多一轮往返。收下后执行侧经 bash -c 跑 command，其余键
+    原样落盘供审计。**判定与执行器同一份**（msopprof_argv），两处口径不会漂。
+    """
+    result, run_dir = plan_task(
+        tmp_path,
+        msopprof_args={
+            "command": "msprof op --application=/app/bench.py --kernel-name=" + OP,
+            "kernel_name": OP,
+            "说明": "参数按本机 --help 探测结果给",
+        },
+    )
+    assert result.ok, result.error
+    payload = json.loads(
+        (run_dir / "round-1" / "tuning" / OP / "plan.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert payload["msopprof_args"]["command"].startswith("msprof op")
 
 
 def test_mechanism_lists_reach_the_stop_criterion_state(tmp_path):
