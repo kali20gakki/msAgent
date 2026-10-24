@@ -1533,6 +1533,11 @@ def test_plan_corrects_the_recorded_shapes(tmp_path):
     # 修正不是重新归因：其余字段一概不动
     assert fixed["status"] == "selected"
     assert fixed["source"] == "vllm-ascend"
+    # 写回了候选池就必须连同声明：声明即摘要重登记，漏了它门禁会拿旧摘要把
+    # 有据修正判成篡改（真机 round-1 就此阻塞过）。locate 与 select 都带
+    declared = {item["path"]: item["type"] for item in result.artifacts}
+    assert declared[pool.relative_to(deps.run_dir).as_posix()] == "hotspots"
+    assert "round-1/tuning/demo_op/plan.json" in declared
 
 
 def test_plan_correction_requires_a_source(tmp_path):
@@ -1580,3 +1585,5 @@ def test_plan_without_correction_leaves_the_pool_untouched(tmp_path):
     assert result.ok
     assert result.metrics["shapes_corrected"] is False
     assert pool.read_text(encoding="utf-8") == before
+    # 没写回就不声明——声明只跟着实际的写回走
+    assert not [a for a in result.artifacts if a["path"].endswith("hotspots.json")]

@@ -381,6 +381,35 @@ def _profile(context: PlanContext) -> list[Task]:
     return []
 
 
+def _ensure_service(context: PlanContext) -> Task | None:
+    """出：服务不活时的重启任务；已活或重启额度耗尽时为 None。
+
+    OT 的基准、采集与性能任务全打在推理服务上：服务死了它们不会报"服务未运行"，
+    只会以命令失败或产物缺失收场，真因被掩盖（BASELINE 里的注释说的正是这件事）。
+    服务启停本就是控制面专属动作（见 service.py 模块头），死掉的服务由控制面自己
+    拉起。重启有界：本阶段至多 ``MAX_SERVICE_STARTS`` 次，耗尽后不再规划、交门禁
+    判阻塞——反复起不活说明环境已不适合继续，无限重试只是换个姿势重复失败。
+    """
+    service_alive = bool(context.inputs.get("service_healthy")) and bool(
+        context.inputs.get("serve_pid_present")
+    )
+    if service_alive:
+        return None
+    if context.count("service.start") >= MAX_SERVICE_STARTS:
+        return None
+    return context.task(
+        "service.start",
+        {
+            "resolved": context.resolved,
+            "health_timeout_sec": context.params.get("health_timeout_sec", 900),
+            # 已有存活实例时复用；走到这条分支说明不存活，故是真正启动
+            "reuse_running": True,
+        },
+        resources=["service", "port"],
+        side_effects=["service_lifecycle"],
+    )
+
+
 def _operator_tuning(context: PlanContext) -> list[Task]:
     """OPERATOR_TUNING：按子状态派确定性任务；判断类子状态不派，交提案。
 
@@ -427,6 +456,10 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         # state 就收手——两边各自等对方，而谁都不报错。
         if om.pending_proposal(context.inputs, bound_analyzed=False) is not None:
             return []  # 规划不出 → 混合通道据此调起 agent 提 op.plan
+        # 基准命令打在推理服务上，服务不在时它只会以"命令失败"收场——先确保存活
+        restart = _ensure_service(context)
+        if restart is not None:
+            return [restart]
         return [
             context.task(
                 "op.baseline",
@@ -463,6 +496,10 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
             return []
         attempts = context.count("op.msopprof")
         if attempts <= int(context.inputs.get("op_profile_retries") or 0):
+            # msopprof 采的是服务进程的算子数据，服务不在就没有可采的对象
+            restart = _ensure_service(context)
+            if restart is not None:
+                return [restart]
             return [
                 context.task(
                     "op.msopprof",
@@ -510,6 +547,10 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         ]
 
     if state == om.OP_PERF and not context.done("op.perf"):
+        # 性能复测走同一条基准命令，同一条"先确保服务"的纪律
+        restart = _ensure_service(context)
+        if restart is not None:
+            return [restart]
         return [
             context.task(
                 "op.perf",

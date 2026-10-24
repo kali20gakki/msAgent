@@ -2281,3 +2281,71 @@ def test_session_ids_never_reuse_after_a_code_change(tmp_path):
         assert serial == 6, "会话序号数全部历史：两次真实调起 + 三条旧账 + 1"
     finally:
         coordinator.close()
+
+
+# ------------------------------------------------- 人工接受产物当前内容
+
+
+def test_accept_artifacts_reregisters_and_silences_the_gate(tmp_path):
+    """人工接受产物当前内容：摘要刷新、元信息沿用、事件留痕、门禁转静。
+
+    真机 round-1 的存量现场：op.plan 修正候选池时漏了声明（通道本身已另修），
+    登记停留在旧摘要，门禁把有据修正判成篡改。控制面不替人猜"改动是否授权"——
+    替人猜就是删门禁——但人看过了就得有把手：接受动作机械地刷新摘要，旧→新
+    对照进事件流，事后对账查得到是谁在何时接受的。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    coordinator = Coordinator(
+        run_dir, run_dir.name, params={"intent": {"mode": "full_loop"}}
+    )
+    try:
+        # 候选池登记（旧摘要）后被改——模拟"修正落盘但没走声明"的现场
+        coordinator.artifacts.write_json(
+            "round-1/hotspots.json",
+            {"candidates": [{"op": "demo", "shapes_topn": [["8,157", "bfloat16"]]}]},
+            type_="hotspots",
+            round_no=1,
+        )
+        pool = run_dir / "round-1" / "hotspots.json"
+        pool.write_text(
+            json.dumps(
+                {"candidates": [{"op": "demo", "shapes_topn": [["8,157", "int64"]]}]},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        tampered, _ = coordinator._verify_round_artifacts(1)  # noqa: SLF001
+        assert tampered and "hotspots.json" in tampered[0]
+
+        rows = coordinator.accept_artifacts(["round-1/hotspots.json"])
+        assert not rows[0].get("error")
+        assert rows[0]["old"] != rows[0]["new"], "摘要应刷新为当前内容"
+
+        tampered, _ = coordinator._verify_round_artifacts(1)  # noqa: SLF001
+        assert tampered == (), "接受后门禁应转静"
+
+        # 沿用最近一次登记的元信息：产物属于哪一轮、是什么类型不由接受改写
+        record = coordinator.store.get_artifact("round-1/hotspots.json")
+        assert record["round_no"] == 1
+        assert record["type"] == "hotspots"
+        assert record["produced_by_task"] == "cli:accept_artifact"
+        events = coordinator.store.events(event_type="artifact_accepted")
+        assert events and events[-1]["payload"]["path"] == "round-1/hotspots.json"
+        assert events[-1]["payload"]["old_sha256"] == rows[0]["old"]
+    finally:
+        coordinator.close()
+
+
+def test_accept_artifacts_reports_missing_paths(tmp_path):
+    """不存在的产物逐项报错而不崩溃——接受动作只接受看得到的东西。"""
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    coordinator = Coordinator(
+        run_dir, run_dir.name, params={"intent": {"mode": "full_loop"}}
+    )
+    try:
+        rows = coordinator.accept_artifacts(["round-1/不存在.json"])
+        assert rows[0]["error"] == "产物不存在"
+    finally:
+        coordinator.close()

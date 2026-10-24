@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from msagent.tuner_orchestrator.coordinator import _OP_PLANNER_KEYS, Coordinator
@@ -25,6 +26,8 @@ from msagent.tuner_orchestrator.phases import handlers
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases import op_machine as om
 from msagent.tuner_orchestrator.state.store import StateStore
+
+from test_coordinator import FakeService
 
 OP = "demo_op"
 
@@ -84,6 +87,12 @@ def seed(
         _write(run_dir / "round-1" / "tuning" / "tuning_result.json", TUNING_RESULT)
         (tuning / "comparison.md").write_text("# delta\n", encoding="utf-8")
 
+    # 服务存活判定的 PID 一半（另一半是协调器注入的存活假服务）：缺了它，
+    # OT 的基准/采集/性能规划会改道去重启服务，既有用例全部跟着改道
+    baseline = run_dir / "baseline"
+    baseline.mkdir(parents=True, exist_ok=True)
+    (baseline / "serve.pid").write_text(str(os.getpid()), encoding="utf-8")
+
     store = StateStore(run_dir, "tuner-demo")
     store.create_run(model="demo")
     store.close()
@@ -95,20 +104,31 @@ def _write(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
 
-def coordinator_for(run_dir: Path) -> Coordinator:
-    """出：接好假依赖的协调器。"""
+def coordinator_for(run_dir: Path, *, service_alive: bool = True) -> Coordinator:
+    """出：接好假依赖的协调器；``service_alive`` 控制注入的假服务是否在跑。
+
+    基准/采集/性能的规划先确认服务存活：缺省存活使既有用例的规划结果不变；
+    置 False 即走"先重启服务"分支。``running`` 在构造后手动置位——构造器
+    置 False 是因为"从未启动"，而这里要模拟的是"启动过且仍在跑"。
+    """
+    service = FakeService(run_dir=run_dir)
+    service.running = service_alive
     return Coordinator(
         run_dir,
         "tuner-demo",
         params={"intent": {"mode": "full_loop"}},
-        deps=ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200),
+        deps=ExecutorDeps(
+            run_dir=run_dir,
+            http_post=lambda url, timeout: 200,
+            services=service,
+        ),
     )
 
 
-def planned(tmp_path: Path, **kwargs) -> list[str]:
+def planned(tmp_path: Path, *, service_alive: bool = True, **kwargs) -> list[str]:
     """出：该子状态下规划出的任务类型列表。经真实冻结路径。"""
     run_dir = seed(tmp_path, **kwargs)
-    coordinator = coordinator_for(run_dir)
+    coordinator = coordinator_for(run_dir, service_alive=service_alive)
     try:
         inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
         context = handlers.PlanContext(
@@ -198,6 +218,45 @@ def test_collection_is_planned_once_args_are_proposed(tmp_path):
     assert planned(
         tmp_path, op_state=om.OP_PROFILE, plan={"msopprof_args": ["--op", OP]}
     ) == ["op.msopprof"]
+
+
+# ------------------------------------------------- 度量任务先确保服务存活
+
+
+def test_baseline_ensures_the_service_before_dispatch(tmp_path):
+    """服务不在时先派重启，不派必败的基准任务。
+
+    真机验出的形状：serve 两天前已 EngineDeadError 崩掉且无监听，而 op.baseline
+    的基准命令打在它的端口上——没有这一步，解除阻塞后的第一个任务就是必败，
+    且失败文案里看不出真因（正是 BASELINE 注释说的那件事在 OT 重演）。
+    """
+    assert (
+        planned(tmp_path, plan=PLAN_WITH_BENCH, service_alive=False)
+        == ["service.start"]
+    )
+
+
+def test_collection_ensures_the_service_before_dispatch(tmp_path):
+    """msopprof 采的是服务进程的算子数据，服务不在就没有可采的对象——先重启。"""
+    assert (
+        planned(
+            tmp_path,
+            op_state=om.OP_PROFILE,
+            plan={"msopprof_args": ["--op", OP]},
+            service_alive=False,
+        )
+        == ["service.start"]
+    )
+
+
+def test_perf_ensures_the_service_before_dispatch(tmp_path):
+    """性能复测走同一条基准命令，同一条"先确保服务"的纪律。"""
+    assert (
+        planned(
+            tmp_path, op_state=om.OP_PERF, plan=PLAN_WITH_BENCH, service_alive=False
+        )
+        == ["service.start"]
+    )
 
 
 def test_bound_screen_is_deterministic(tmp_path):

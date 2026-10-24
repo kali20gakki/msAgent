@@ -973,6 +973,50 @@ class Coordinator:
                 tampered.append(note)
         return tuple(tampered), unverified
 
+    def accept_artifacts(self, rel_paths: list[str]) -> list[dict[str, Any]]:
+        """人工复核后接受产物的当前内容：按现状重登记摘要并记事件。
+
+        入：``rel_paths`` run 目录内的相对路径列表。出：逐项结果
+        ``{path, old, new, error?}``——``old`` 为空串表示此前未登记过，
+        ``error`` 非空表示该项未被接受。
+
+        门禁报"产物已被改动"有两种可能：真篡改，或授权修正没走声明——op.plan 的
+        shape 修正通道真机上就漏过声明（已修），但存量 run 里的陈旧摘要不会自愈。
+        区分两者需要人看，控制面替人猜等于删掉门禁。本方法只做机械动作：摘要刷新
+        为当前内容，旧→新对照记进事件流，事后对账查得到是谁在何时接受的。type 与
+        round 沿用最近一次登记——产物属于哪一轮、是什么类型是登记时的事实，接受
+        动作不改写它们。
+        """
+        if self.artifacts is None:
+            return [
+                {"path": rel, "old": "", "new": "", "error": "未接入产物库"}
+                for rel in rel_paths
+            ]
+        accepted: list[dict[str, Any]] = []
+        for rel in rel_paths:
+            record = self.store.get_artifact(rel)
+            old = str((record or {}).get("sha256") or "")
+            try:
+                fresh = self.artifacts.register(
+                    rel,
+                    type_=str((record or {}).get("type") or "accepted"),
+                    produced_by_task="cli:accept_artifact",
+                    round_no=(record or {}).get("round_no") or self.machine.round_no,
+                )
+            except FileNotFoundError:
+                accepted.append(
+                    {"path": rel, "old": old, "new": "", "error": "产物不存在"}
+                )
+                continue
+            self.store.append_event(
+                "artifact_accepted",
+                {"path": rel, "old_sha256": old, "new_sha256": fresh["sha256"]},
+                phase=self.machine.phase,
+                round_no=self.machine.round_no,
+            )
+            accepted.append({"path": rel, "old": old, "new": fresh["sha256"]})
+        return accepted
+
     def _op_facts(self, round_no: int) -> dict[str, Any]:
         """入：``round_no`` 轮号。出：算子调优子状态机所需的事实。
 

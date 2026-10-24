@@ -331,7 +331,8 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     入：``context.task.params`` 需含 ``op``；支持 ``msopprof_args``（采集参数）、
     ``accuracy_command``（工程自带的精度测试命令）、``accuracy_covers``（该命令
     覆盖被改实现的依据）、``mechanism``、``cases``、``round_no``。
-    出：产物为 ``round-N/tuning/<op>/plan.json``。
+    出：产物为 ``round-N/tuning/<op>/plan.json``；带 shape 修正时一并写回
+    ``round-N/hotspots.json``。
 
     **这份产物是确定性动作的参数来源**：``op.msopprof`` 的采集参数与 ``op.accuracy``
     的精度命令都从这里取。设计里说"采集参数可由 agent 提案，执行权在代码"——参数经
@@ -378,6 +379,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
     corrected = params.get("shapes_topn") is not None
+    hotspots_rel = ""
     if corrected:
         path, data = _hotspots(deps, params)
         if data is None:
@@ -401,6 +403,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         target["shapes_topn"] = params["shapes_topn"]
         target["shapes_source"] = params["shapes_source"]
         _write(path, data)
+        hotspots_rel = path.relative_to(deps.run_dir).as_posix()
 
     payload = {
         "op": op,
@@ -430,8 +433,14 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     path = _round_dir(deps, params) / "tuning" / op / "plan.json"
     _write(path, payload)
     rel = path.relative_to(deps.run_dir).as_posix()
+    declared = [artifact(rel, "op_plan")]
+    if hotspots_rel:
+        # 改了候选池就必须连同声明：任务声明即摘要重登记，漏了它登记会停留在
+        # 旧摘要上，派发后门禁拿旧摘要对新内容，把一次有据修正判成篡改（真机
+        # round-1 就此阻塞过）。locate 与 select 写回候选池时都带这条声明
+        declared.append(artifact(hotspots_rel, "hotspots"))
     return succeeded(
-        artifacts=[artifact(rel, "op_plan")],
+        artifacts=declared,
         metrics={
             "has_accuracy_command": bool(payload["accuracy_command"]),
             "has_coverage_evidence": bool(payload["accuracy_covers"]),

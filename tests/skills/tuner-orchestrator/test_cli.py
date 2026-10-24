@@ -301,6 +301,97 @@ def test_resume_unblocks_back_to_blocked_phase(tmp_path, capsys):
     assert pm.PREFLIGHT in out
 
 
+def test_resume_parser_collects_accepted_artifact_paths():
+    """``--accept-artifact`` 可重复给出，解析为相对路径列表。"""
+    parser = create_legacy_parser()
+    args = parser.parse_args(
+        [
+            "tuner",
+            "resume",
+            "/tmp/r",
+            "--unblock",
+            "--accept-artifact",
+            "round-1/hotspots.json",
+            "--accept-artifact",
+            "round-1/other.json",
+        ]
+    )
+    assert args.accept_artifact == [
+        "round-1/hotspots.json",
+        "round-1/other.json",
+    ]
+
+
+def test_resume_unblock_accepts_the_corrected_artifact(tmp_path, capsys):
+    """阻塞于"产物已被改动"的 run：接受当前内容后解除阻塞继续。
+
+    真机 round-1 的存量现场：op.plan 的 shape 修正写回了候选池但没声明（该漏
+    已另修），登记停在旧摘要，门禁判 BLOCKED_ROUND_ARTIFACT。控制面不替人猜
+    改动是否授权，但人复核认可后走这条路：摘要刷新为当前内容、对照进事件流。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=FakeScripts({"resolve_e2e_config.py": resolve_behavior()}),
+        services=FakeService(),
+    )
+    coordinator = Coordinator(
+        run_dir,
+        run_dir.name,
+        params={"intent": INTENT, "intent_mode": "full_loop"},
+        deps=deps,
+    )
+    try:
+        # 登记后改写候选池：模拟"修正落盘但没走声明"，随后门禁判阻塞
+        coordinator.artifacts.write_json(
+            "round-1/hotspots.json",
+            {"candidates": [{"op": "demo", "status": "selected"}]},
+            type_="hotspots",
+            round_no=1,
+        )
+        (run_dir / "round-1" / "hotspots.json").write_text(
+            json.dumps(
+                {"candidates": [{"op": "demo", "status": "selected", "shapes_topn": []}]},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        coordinator.machine.state.phase = pm.BLOCKED
+        coordinator.machine.state.blocked_from = pm.OPERATOR_TUNING
+        coordinator.machine.state.blocked_reason = "BLOCKED_ROUND_ARTIFACT"
+        coordinator._persist_phase_state()  # noqa: SLF001
+        coordinator.store.update_run(stop_reason="blocked")
+    finally:
+        coordinator.close()
+
+    dispatch(
+        [
+            "tuner",
+            "resume",
+            str(run_dir),
+            "--unblock",
+            "--accept-artifact",
+            "round-1/hotspots.json",
+            "--max-ticks",
+            "1",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert "已接受 round-1/hotspots.json" in out
+    assert "已解除阻塞" in out
+
+    # 登记已刷新为当前内容，事后对账能查到是谁在何时接受的
+    store = StateStore(run_dir, run_dir.name)
+    try:
+        record = store.get_artifact("round-1/hotspots.json")
+        assert record and record["produced_by_task"] == "cli:accept_artifact"
+        events = store.events(event_type="artifact_accepted")
+        assert events and events[-1]["payload"]["path"] == "round-1/hotspots.json"
+    finally:
+        store.close()
+
+
 def test_resume_rejects_run_without_record(tmp_path, capsys):
     """控制态里没有 run 记录时报错，不凭空开始一次新 run。"""
     run_dir = tmp_path / "空库"

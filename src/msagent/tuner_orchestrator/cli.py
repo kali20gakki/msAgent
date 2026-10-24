@@ -133,6 +133,16 @@ def add_tuner_parser(subparsers: Any) -> None:
         help="解除阻塞态后继续（仅在已排除阻塞原因后使用）",
     )
     resume_parser.add_argument(
+        "--accept-artifact",
+        action="append",
+        default=None,
+        metavar="REL_PATH",
+        help=(
+            "人工复核后按当前内容重登记产物摘要（可重复，配合 --unblock）。"
+            "用于门禁报'产物已被改动'而改动确属授权修正的场合"
+        ),
+    )
+    resume_parser.add_argument(
         "--auto-agent",
         action="store_true",
         help="交接阶段自动调起对应角色的 AI 会话（默认关闭，由人接管）",
@@ -497,6 +507,16 @@ def _resume(args: argparse.Namespace) -> int:
 
     coordinator = Coordinator(run_dir, run["run_id"], params=params)
     try:
+        if args.accept_artifact:
+            for row in coordinator.accept_artifacts(args.accept_artifact):
+                if row.get("error"):
+                    console.print_error(f"  {row['path']}：{row['error']}")
+                elif row["old"] == row["new"]:
+                    console.print(f"  {row['path']}：内容与登记一致，无需接受")
+                else:
+                    console.print(
+                        f"  已接受 {row['path']}：{row['old'][:12]}… → {row['new'][:12]}…"
+                    )
         if coordinator.machine.is_blocked:
             if not args.unblock:
                 console.print_error(
