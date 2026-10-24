@@ -294,12 +294,30 @@ def _check_products(
             cited = set(intent.evidence)
             absent = [k for k in meta.evidence_required if k not in cited]
             if absent:
+                # evidence 塞进 payload 是三层同名里最阴的一种（intent.evidence 是
+                # 门禁查的引用列表；payload.evidence 是不存在的槽；payload.args.evidence
+                # 是动作自己的参数）。只说"缺"，agent 会去 REQUEST 产物而不是挪位置
+                # ——真机 a13 正是这么被引偏，拐进框架反向工程被审批护栏击杀
+                if "evidence" in (intent.payload or {}):
+                    denials.append(
+                        PolicyDenial(
+                            "evidence_incomplete",
+                            "evidence 放错位置了：引用列表要放在 tool_args 顶层"
+                            "（与 intent_type/payload 平级），不是 payload 里——"
+                            "payload 里那份门禁读不到。把 payload.evidence 的内容"
+                            "挪到顶层 evidence 再提（payload.args.evidence 是动作"
+                            "自己的参数，照常给，两者不是一回事）",
+                            "evidence",
+                        )
+                    )
                 denials.append(
                     PolicyDenial(
                         "evidence_incomplete",
                         f"{meta.name} 需 evidence 含 "
                         f"{'、'.join(meta.evidence_required)}；当前缺 "
-                        f"{'、'.join(absent)}。用 REQUEST 取对应产物后再提案",
+                        f"{'、'.join(absent)}。evidence 是 tool_args 顶层的引用列表"
+                        "（引用的产物字段名，与 intent_type/payload 平级）。"
+                        "用 REQUEST 取对应产物后再提案",
                         "evidence",
                     )
                 )

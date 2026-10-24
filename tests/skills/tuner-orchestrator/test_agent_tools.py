@@ -218,6 +218,11 @@ def test_emit_intent_description_spells_out_the_contract(run):
     assert "唯一的写入路径" in description
     assert "action_name" in description
     assert "自报" in description  # 明说自报阶段无效
+    # 明说 evidence 的位置：三层同名（intent.evidence / payload.evidence /
+    # payload.args.evidence）里中间那个是不存在的槽，真机上 agent 把引用列表
+    # 塞进去后被"缺 evidence"的 hint 引去 REQUEST 产物，拐进反向工程
+    assert "tool_args 顶层" in description
+    assert "payload 里没有 evidence" in description
     for name in im.INTENT_TYPES:
         assert name in description
 

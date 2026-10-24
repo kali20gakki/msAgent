@@ -70,7 +70,10 @@ def _emit_intent_description() -> str:
         f"payload 必填字段：{required}。\n"
         f"REQUEST 的 kind 取值：{' / '.join(im.REQUEST_KINDS)}。\n"
         f"ESCALATE 的 hint 取值：{' / '.join(im.ESCALATE_HINTS)}。\n"
-        "evidence 为引用的产物字段名列表；提案动作声明了证据要求时必须齐备。\n"
+        "evidence 为引用的产物字段名列表，放在 tool_args 顶层（与 "
+        "intent_type/payload 平级）；提案动作声明了证据要求时必须齐备。\n"
+        "payload 里没有 evidence 这个位置——放进去门禁读不到（payload.args 里的"
+        "同名字段是动作自己的参数，两者不是一回事）。\n"
         "阶段与轮号由控制面绑定，不要在 payload 里自报——自报无效。"
     )
 

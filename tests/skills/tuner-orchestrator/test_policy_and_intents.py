@@ -455,6 +455,58 @@ def test_incomplete_evidence_is_denied_with_the_missing_fields():
     assert "shapes_topn" in hint and "REQUEST" in hint
 
 
+def test_incomplete_evidence_hint_says_where_evidence_lives():
+    """缺项的 hint 须说清 evidence 的位置（tool_args 顶层）。
+
+    "缺"有两种原因：真没有，或放错了。只说缺哪项，放错的那种会去 REQUEST 产物
+    ——取回来也没用，因为问题不在产物在位置。
+    """
+    decision = gate.validate_intent(
+        _propose("attribution.select", pm.ATTRIBUTION, evidence=["score_pct"])
+    )
+    hint = next(d.hint for d in decision.denials if d.rule == "evidence_incomplete")
+    assert "tool_args 顶层" in hint
+
+
+def test_evidence_stashed_in_the_payload_is_named_not_just_missed():
+    """引用列表塞进 payload 而顶层空着：点名"挪位置"，排在"缺项"之前。
+
+    真机 a13 的死法：bound_verdict 的引用列表放进 payload.evidence——三层同名
+    （intent.evidence 是门禁查的引用列表 / payload.evidence 是不存在的槽 /
+    payload.args.evidence 是动作自己的参数）里放进了中间那个。门禁只看到顶层
+    缺项，hint 说"用 REQUEST 取对应产物"，agent 顺着去取产物、没用，拐进框架
+    反向工程被审批护栏击杀。死在离答案一步之遥：它自己的探针已证明顶层存活。
+    """
+    intent = _propose(
+        "op.bound_verdict",
+        pm.OPERATOR_TUNING,
+        evidence=[],
+        op="demo_op",
+        bound="memory_latency_bound",
+        confidence=0.9,
+    )
+    intent.payload["evidence"] = ["msopprof_metrics"]
+    decision = gate.validate_intent(intent)
+    hints = [d.hint for d in decision.denials if d.rule == "evidence_incomplete"]
+    assert hints, "顶层缺引用列表必须拒"
+    assert "tool_args 顶层" in hints[0] and "挪" in hints[0], (
+        "放错位置要点名位置，别让 agent 猜"
+    )
+    # 顶层齐备时 payload 里那份只是噪音，不为它拒——与"阶段轮号自报无效"同例
+    complete = _propose(
+        "op.bound_verdict",
+        pm.OPERATOR_TUNING,
+        op="demo_op",
+        bound="memory_latency_bound",
+        confidence=0.9,
+    )
+    complete.payload["evidence"] = ["msopprof_metrics"]
+    decision = gate.validate_intent(complete)
+    assert not [
+        d for d in decision.denials if d.rule == "evidence_incomplete"
+    ], "顶层齐了就不为 payload 里的冗余键拒"
+
+
 def test_absolute_path_is_denied():
     """绝对路径判软拒绝：产物一律写 run 目录内的相对路径。"""
     intent = im.Intent(
