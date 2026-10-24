@@ -727,6 +727,9 @@ def pending_proposal(
             missing=("msopprof_args",),
             why=(
                 "采集参数由你给、采集由控制面执行（度量主权）。"
+                "msopprof_args 给 `msprof op` 的参数列表：探测本机 --help 后照抄"
+                " `--flag value` 列表项，控制面原样接在 `msprof op` 后执行——"
+                "结构化字典会被迭代成键名序列。"
                 "控制面不替你构造参数——猜错的采集窗口会产出一份看似正常的无用交付件"
             ),
         )

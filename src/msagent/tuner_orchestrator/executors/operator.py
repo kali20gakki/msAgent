@@ -511,6 +511,21 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "须由提案给出（agent 先探测本机 `msprof op --help`）",
             ERROR_CONTRACT,
         )
+    # **参数形态是列表，且只认列表。** 提案侧探完 ``--help`` 把参数原样抄成
+    # ``--flag value`` 的列表项；结构化字典看着更好读，但对它迭代产出的是键名
+    # ——真机上 argv 由此变成键名序列，msprof 报"application to be profiled is
+    # not exist"却退出 0（假成功）。控制面不做字典→flag 的映射：那要求它知道
+    # 本版 msprof 的参数拼写，而"参数集随版本变化、由提案给"正是本动作的边界
+    if not isinstance(extra, list) or not all(
+        isinstance(item, (str, int, float)) and not isinstance(item, bool)
+        for item in extra
+    ):
+        return failed(
+            "msopprof_args 须是 `msprof op` 的参数列表（探测 --help 后照抄，"
+            "执行时原样接在 `msprof op` 子命令后）——结构化字典会被迭代成键名"
+            "序列。把参数展开成 `--flag value` 的列表项",
+            ERROR_CONTRACT,
+        )
 
     output_dir = base / "msopprof"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -536,12 +551,21 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_SCRIPT,
         )
 
-    # 交付件是否非空由 OT-3 判，此处只报采到了什么——"执行过"与"采到了"是两件事，
-    # 混在一起会让"采集没跑"和"跑了但没数据"的处置分不开
+    # **退出码 0 不等于采到了：msprof 对坏参数也退 0（真机验出）。** 空交付件在
+    # 这里就判失败，不记成功——记了成功会被幂等复用，重收集原样复用空结果，
+    # OT-3 只能一遍遍拒绝同一份空。交付件的**质量**（列全不全、指标够不够）仍归
+    # OT-3 判：那类失败每次重收集都有意义，而"一个 CSV 都没有"重试也不会变好
     produced = sorted(p.name for p in output_dir.rglob("*.csv"))
+    if not produced:
+        return failed(
+            "msprof 退出码 0 但采集目录没有任何 CSV——退出码不可信（真机验出"
+            "对坏参数也退 0），空交付件按采集失败处理。核对 msopprof.log 里的"
+            "命令行与 msprof 的报错",
+            ERROR_SCRIPT,
+        )
     rel = output_dir.relative_to(deps.run_dir).as_posix()
     return succeeded(
-        artifacts=[artifact(f"{rel}/", "op_msopprof")] if produced else [],
+        artifacts=[artifact(f"{rel}/", "op_msopprof")],
         metrics={"mode": mode, "csv_files": len(produced)},
     )
 

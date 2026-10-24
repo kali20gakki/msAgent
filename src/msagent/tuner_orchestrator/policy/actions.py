@@ -421,6 +421,9 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         runtime_min=5.0,
         description=(
             "提案采集用例与同型优化机制（结合能力映射命中的 skill）。"
+            "msopprof_args 须是 `msprof op` 的参数列表（探测 --help 后照抄 `--flag "
+            "value` 列表项，执行时原样接在 `msprof op` 后）——结构化字典会被迭代成"
+            "键名序列，msprof 对着键名报错却退出 0。"
             "**核一眼候选记录里的 shape/dtype**：它与你在交付件或源码里实测的不符时，"
             "在本提案的 shapes_topn 里给出修正、并在 shapes_source 里给出依据"
             "（无据的修正等于换一个错）。记录值会被原样冻进基线口径，错了三处同错。"

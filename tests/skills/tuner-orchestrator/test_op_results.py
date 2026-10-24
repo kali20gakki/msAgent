@@ -318,6 +318,27 @@ def test_plan_without_accuracy_command_is_still_accepted(tmp_path):
     assert result.ok and result.metrics["has_accuracy_command"] is False
 
 
+def test_plan_refuses_structured_msopprof_args(tmp_path):
+    """msopprof_args 不是参数列表时在落盘前拒收——别等派发成键名拼成的 argv。
+
+    真机第五次阻塞：op.plan 落了结构化字典，op.msopprof 迭代它产出键名序列，
+    msprof 对着键名报"application to be profiled is not exist"却退出 0，任务
+    假成功后被 OT-3 拒、重收集又因幂等键不变而复用空结果。在提案这里拦下，
+    agent 当场能改；执行器同型再拦一次（防不经提案的其他写盘路径）。
+    """
+    result, _ = plan_task(
+        tmp_path,
+        msopprof_args={
+            "command": "python",
+            "kernel_name": OP,
+            "launch_count": 3,
+            "warm_up": 1,
+        },
+    )
+    assert result.ok is False
+    assert "参数列表" in (result.error or "")
+
+
 def test_mechanism_lists_reach_the_stop_criterion_state(tmp_path):
     """提案声明的剩余/已证伪机制能被停止准则读到。
 

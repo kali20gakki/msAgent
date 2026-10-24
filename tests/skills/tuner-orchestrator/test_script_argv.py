@@ -241,3 +241,77 @@ def test_missing_soc_is_refused_not_passed_as_empty(tmp_path):
     task = Task(task_id="op.baseline", kind="op.baseline", params=params)
     result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
     assert result.ok is False and "代际" in (result.error or "")
+
+
+# ------------------------------------------------- msopprof 的两道假成功闸
+
+
+def _msopprof_run(tmp_path, *, args, with_csv: bool):
+    """出：(执行结果, 命令记录)。``with_csv`` 预摆一份采集 CSV 模拟 msprof 产出。"""
+    run_dir = tmp_path / "tuner-probe"
+    run_dir.mkdir(parents=True)
+    if with_csv:
+        collect = run_dir / "round-1" / "tuning" / OP / "msopprof"
+        collect.mkdir(parents=True)
+        (collect / "PipeUtilization.csv").write_text(
+            "aiv_mte3_ratio,aiv_scalar_ratio\n0.82,0.11\n", encoding="utf-8"
+        )
+    recorder = Recorder()
+    deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
+    deps.scripts = recorder  # type: ignore[assignment]
+    task = Task(
+        task_id="op.msopprof",
+        kind="op.msopprof",
+        params={"op": OP, "round_no": 1, "args": args},
+    )
+    result = op_exec.msopprof(RunnerContext(task=task, run_dir=run_dir), deps)
+    return result, recorder
+
+
+def test_msopprof_refuses_structured_dict_args(tmp_path):
+    """结构化字典的采集参数在执行前就拒收——不产生一条键名拼成的 argv。
+
+    真机第五次阻塞的根因：op.plan 落了结构化字典（command/kernel_name/…
+    十一个键），op.msopprof 对它迭代产出**键名**，argv 变成键名序列，msprof 报
+    "application to be profiled is not exist"却退出 0。字典→flag 的映射控制面
+    不做——那要求它知道本版 msprof 的参数拼写，而"参数集随版本变化、由提案给"
+    正是这条边界。
+    """
+    result, recorder = _msopprof_run(
+        tmp_path,
+        args={
+            "command": "python",
+            "kernel_name": OP,
+            "launch_count": 3,
+            "warm_up": 1,
+            "aic_metrics": "PipeUtilization",
+        },
+        with_csv=False,
+    )
+    assert result.ok is False
+    assert "参数列表" in (result.error or "")
+    assert recorder.calls == [], "拒收发生在执行前，不该有任何命令被拼出"
+
+
+def test_msopprof_exit_zero_without_csv_is_a_failure(tmp_path):
+    """退出码 0 但一个 CSV 都没有：按采集失败处理，不记假成功。
+
+    msprof 对坏参数也退 0（真机验出）。假成功会被幂等复用——重收集的参数没变、
+    键没变，三连"成功"复用同一份空结果，OT-3 只能一遍遍拒绝。
+    """
+    result, recorder = _msopprof_run(
+        tmp_path, args=["--kernel-name", OP], with_csv=False
+    )
+    assert result.ok is False
+    assert "退出码 0" in (result.error or "")
+    assert recorder.calls, "命令确实执行过（msprof 退了 0），失败判在交付件上"
+
+
+def test_msopprof_succeeds_when_csv_is_produced(tmp_path):
+    """采到 CSV 才算成功——交付件的质量（列全不全）仍归 OT-3 判。"""
+    result, _ = _msopprof_run(
+        tmp_path, args=["--kernel-name", OP], with_csv=True
+    )
+    assert result.ok, result.error
+    assert result.metrics["csv_files"] >= 1
+    assert result.artifacts, "成功必须声明交付件"
