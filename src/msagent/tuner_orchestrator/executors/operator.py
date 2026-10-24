@@ -77,6 +77,10 @@ TIMING_METHODS = ("event", "sim", "msprof", "msprof_task_duration", "profiler_su
 # 不同，控制面不猜。
 TIMING_READERS = ("timing_regex", "timing_json_field")
 
+# 耗时兜底解析只看输出尾部这一窗口：从末尾起的解析尝试最坏 O(n²)，而字段所在的
+# 总结文档在命令的末尾——命令再长，最后一步才是解析脚本
+TIMING_JSON_WINDOW = 256 * 1024
+
 
 def _timing_method(value: Any) -> str:
     """入：``value`` 调用方给的计时方法。出：词表内的取值；不合法时回落 ``event``。
@@ -152,8 +156,37 @@ def _measure(
     return _read_timing(out, params)
 
 
+def _last_json_field(output: str, field: str) -> float | None:
+    """出：输出里最后一个 JSON 对象中该字段的数值；找不到为 None。
+
+    从文本末尾向前找 ``{``，在每个位置用 ``raw_decode`` 解析——它只取第一个完整
+    文档、不管后面跟什么，故文档后的杂音（进度行、echo）不碍事；解析不出的位置
+    （截断的、字符串值里的花括号）自然跳过。与逐行扫描同一语义：**靠后的数据先赢**。
+    """
+    decoder = json.JSONDecoder()
+    window = output[-TIMING_JSON_WINDOW:]
+    for start in range(len(window) - 1, -1, -1):
+        if window[start] != "{":
+            continue
+        try:
+            data, _end = decoder.raw_decode(window[start:])
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        value = data.get(field)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
 def _read_timing(output: str, params: dict[str, Any]) -> tuple[float | None, str]:
     """入：``output`` 基准命令的标准输出、``params``。出：``(耗时微秒, 说明)``。
+
+    ``timing_json_field`` 认两种形态：单行 JSON（逐行扫描，靠后的行先赢）与
+    **完整的 JSON 文档**（多行 pretty 打印，兜底解析）。"cat 出来必须是单行"是
+    一条只存在于消费方的隐含契约——提案侧没法预知，真机上 parse_aisbench_result.py
+    落的就是 indent=2 的 pretty JSON，字段在、值在、没有一行是完整文档。
 
     **读不出来就是读不出来**，不退而求其次猜一个数——一个猜来的基线会让后面每一轮的
     收益都算在错的基准上，而那个错不会报出来。
@@ -168,7 +201,11 @@ def _read_timing(output: str, params: dict[str, Any]) -> tuple[float | None, str
             value = data.get(str(field)) if isinstance(data, dict) else None
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 return float(value), f"取自 JSON 字段 {field}"
-        return None, f"输出里没有含字段 {field} 的 JSON 行"
+        # 逐行找不到再按完整文档兜底：不是猜数——仍只认按名字取到的数值字段
+        fallback = _last_json_field(output, str(field))
+        if fallback is not None:
+            return fallback, f"取自 JSON 文档字段 {field}"
+        return None, f"输出里没有含字段 {field} 的 JSON 行或 JSON 文档"
 
     pattern = str(params.get("timing_regex"))
     try:

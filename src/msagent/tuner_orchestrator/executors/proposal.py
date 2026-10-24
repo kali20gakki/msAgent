@@ -354,7 +354,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(
             "给了基准命令但没说怎么从它的输出里读耗时——不同工程的 harness 输出格式"
             "不同，控制面不猜。给 timing_regex（第一个捕获组取数值）或 "
-            "timing_json_field（输出 JSON 行里的字段名）之一",
+            "timing_json_field（输出 JSON 里的字段名，单行与完整文档皆可）之一",
             ERROR_CONTRACT,
         )
     if params.get("accuracy_command") and not params.get("accuracy_covers"):

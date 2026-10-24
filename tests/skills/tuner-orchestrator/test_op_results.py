@@ -675,6 +675,55 @@ def test_baseline_runs_a_list_command_as_is(tmp_path):
     assert scripts.argv == [["python", "bench.py"]]
 
 
+def test_read_timing_accepts_a_pretty_json_document():
+    """完整 JSON 文档（多行 pretty）也能读出耗时字段——第四次阻塞的形状。
+
+    真机上 parse_aisbench_result.py 落的是 indent=2 的 pretty JSON，基准命令把
+    它 cat 到 stdout：字段在、值在，但没有一行是完整 JSON 文档，逐行扫描读不到
+    （"cat 出来必须是单行"是一条只存在于消费方的隐含契约）。兜底按完整文档
+    解析——不是猜数，仍只认按名字取到的数值字段；文档前后的杂音不碍事。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+
+    output = (
+        "progress: 12/48\n"
+        "progress: 48/48\n"
+        + json.dumps(
+            {"output_throughput": 254.5035, "failed_requests": 0}, indent=2
+        )
+        + "\n[perf] normalized\n"
+    )
+    value, note = op_exec._read_timing(  # noqa: SLF001 - 单测直入纯函数
+        output, {"timing_json_field": "output_throughput"}
+    )
+    assert value == 254.5035
+    assert "JSON 文档" in note
+
+
+def test_read_timing_json_fallback_takes_the_later_document():
+    """兜底与逐行扫描同一语义：靠后的数据先赢。"""
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+
+    first = json.dumps({"output_throughput": 100.0}, indent=2)
+    second = json.dumps({"output_throughput": 200.0}, indent=2)
+    value, _ = op_exec._read_timing(  # noqa: SLF001 - 单测直入纯函数
+        f"{first}\n{second}\n", {"timing_json_field": "output_throughput"}
+    )
+    assert value == 200.0
+
+
+def test_read_timing_refuses_a_non_numeric_field():
+    """字段值不是数值就读不到——不把字符串里的数字抠出来当耗时。"""
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+
+    output = json.dumps({"output_throughput": "254.5035"}, indent=2)
+    value, note = op_exec._read_timing(  # noqa: SLF001 - 单测直入纯函数
+        output, {"timing_json_field": "output_throughput"}
+    )
+    assert value is None
+    assert "没有含字段" in note
+
+
 def test_locate_requires_the_source_of_the_shapes(tmp_path):
     """给了 shape/dtype 就要说它们从哪读出来的。
 
