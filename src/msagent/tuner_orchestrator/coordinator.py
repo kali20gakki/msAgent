@@ -68,8 +68,29 @@ _OP_PLANNER_KEYS: frozenset[str] = frozenset(
         "op_baseline_result",
         "op_after_result",
         "op_iteration_state",
+        "op_baseline_stale",
     }
 )
+
+# 基线口径由这几项构成：用哪条基准命令测、从输出里怎么读数、读出来的数往哪个方向
+# 算收益。换其中任何一项，已建基线对后续每一步都是错的量尺。timing_direction 两侧
+# 都按缺省 lower 对齐再比：基线落盘时写过显式值，plan 没提等于提了 lower——不能
+# 因为"一边显式一边缺省"就永远过期。
+_BASELINE_CALIBER_KEYS = (
+    "benchmark_command",
+    "timing_regex",
+    "timing_json_field",
+    "timing_direction",
+)
+
+
+def _baseline_caliber_stale(plan: dict[str, Any], scope: dict[str, Any]) -> bool:
+    """plan 提的基准口径与 scope 冻下的是否不一致（``_op_facts`` 调用）。"""
+    for key in _BASELINE_CALIBER_KEYS:
+        default = "lower" if key == "timing_direction" else None
+        if (plan.get(key) or default) != (scope.get(key) or default):
+            return True
+    return False
 
 # 同一阶段同一轮内允许调起 agent 的次数。**这是本控制面唯一会烧 token 的动作**，
 # 没有上限时一个反复提案被拒的 agent 能把预算耗光而毫无进展（软拒绝不计入失败，
@@ -1054,6 +1075,15 @@ class Coordinator:
         # 新一份采集参数落地即重置重采计数。须在冻结前调：本 tick 的子状态判定
         # 与规划用的就得是新预算
         state = self._sync_collect_signature(round_no, state, tuning_dir)
+        # 提案换了基准口径即拨回 OP_BASELINE。同样在冻结前调，理由同上
+        plan = self._json_or_none(tuning_dir / "plan.json")
+        scope = self._json_or_none(tuning_dir / "scope.json")
+        baseline_stale = (
+            scope is not None
+            and plan is not None
+            and _baseline_caliber_stale(plan, scope)
+        )
+        state = self._reset_on_caliber_change(round_no, state, baseline_stale)
 
         facts: dict[str, Any] = om.freeze_op_inputs(
             tuning_dir,
@@ -1068,7 +1098,10 @@ class Coordinator:
         facts["op_selected"] = selected
         facts["op_edit_round"] = int(state.get("edit_round") or 1)
         facts["op_profile_retries"] = int(state.get("profile_retries") or 0)
-        facts["op_plan"] = self._json_or_none(tuning_dir / "plan.json") or {}
+        facts["op_plan"] = plan or {}
+        # 基线口径是否与提案脱节：OP_BASELINE 的规划分支据它越过 done("op.baseline")
+        # 重派基线（口径记录在 scope.json，done() 只知道"成功过"，不知道量的是什么）
+        facts["op_baseline_stale"] = baseline_stale
         # 回灌门槛：来自基线的 user_goal，未配置即 0（正向收益无论多小都回灌）
         baseline = self._load_baseline()
         threshold = float(
@@ -1079,6 +1112,34 @@ class Coordinator:
             isinstance(gain, (int, float)) and float(gain) > threshold
         )
         return facts
+
+    def _reset_on_caliber_change(
+        self, round_no: int, state: dict[str, Any], stale: bool
+    ) -> dict[str, Any]:
+        """基线口径与提案脱节即拨回 OP_BASELINE（``_op_facts`` 冻结前调用）。
+
+        scope.json 是"基线量了什么口径"的记录。提案换了口径后，旧基线对后续每一步
+        都是错的量尺——拿吞吐当耗时判收益，符号整个颠倒，而每一步都不报错（真机
+        即如此翻车：kernel_avg_us=257.39 实为 E2E 吞吐，+8.1% 的噪声带被当成了
+        收益空间）。``done("op.baseline")`` 挡得住"没建过基线"，挡不住"建过的那份
+        口径已不对"，故显式拨回重测：轮次与重采预算一并归零，旧产物留在盘上
+        （result 文件带时间戳，取最新即新口径的）。
+
+        REJECT 与 ACCEPT 不翻案：REJECT 的"调不动"与口径无关；ACCEPT 的轮已收
+        （回灌都做完了），重开一轮是人的决定。另：这不是迁移表里的边——口径作废是
+        外来的失效事件，与人工手术同性质，由协调器直接改状态文件。
+        """
+        if not stale:
+            return state
+        from msagent.tuner_orchestrator.phases import op_machine as om
+
+        if state.get("op_state") in (om.OP_BASELINE, om.ACCEPT, om.REJECT):
+            return state
+        state["op_state"] = om.OP_BASELINE
+        state["edit_round"] = 1
+        state["profile_retries"] = 0
+        self._write_op_state(round_no, state)
+        return state
 
     def _sync_collect_signature(
         self, round_no: int, state: dict[str, Any], tuning_dir: Any

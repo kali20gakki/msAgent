@@ -421,6 +421,17 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
+    # 收益方向的词表外取值在这里拦，不静默取默认：方向错了基线照样建得起来，之后
+    # 收益判定、停止准则、对比报告的符号整个颠倒，且每一步都不报错
+    direction = params.get("timing_direction")
+    if direction is not None and direction not in ("lower", "higher"):
+        return failed(
+            f"timing_direction 只认 lower（读数越小越好，如耗时）或 higher（越大"
+            "越好，如吞吐/带宽），收到的是 {direction!r}——它决定收益的符号口径，"
+            "不敢替提案默认",
+            ERROR_CONTRACT,
+        )
+
     scope = {
         "op": params["op"],
         "dsl": params.get("dsl"),
@@ -438,6 +449,10 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "benchmark_command": params.get("benchmark_command"),
         "timing_regex": params.get("timing_regex"),
         "timing_json_field": params.get("timing_json_field"),
+        # 收益方向是口径的第三条腿：读数本身不带"大小等于好"的信息，收益计算
+        # （timing_delta）、停止准则（goal.direction）与对比报告全按它定符号。
+        # 缺省 lower——耗时类是常态；词表外的值上面已拦
+        "timing_direction": direction or "lower",
         "cwd": params.get("cwd"),
         "mode": params.get("mode") or "board",
         "source_path": params.get("source_path"),
@@ -809,6 +824,9 @@ def delta_report(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(f"缺少必需参数：{'、'.join(missing)}", ERROR_CONTRACT)
 
     output = base / "comparison.md"
+    # 方向从 scope 读回而非由调用方另给：口径（含方向）的唯一事实源是基线冻下的
+    # scope.json，复述一份就有两个事实源，而不一致时不报错
+    scope = _read_json(base / "scope.json") or {}
     args = [
         "--baseline",
         str(params["baseline_result"]),
@@ -816,6 +834,8 @@ def delta_report(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         str(params["after_result"]),
         "--output",
         str(output),
+        "--direction",
+        str(scope.get("timing_direction") or "lower"),
     ]
     if params.get("strict"):
         args.append("--strict")

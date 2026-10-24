@@ -180,6 +180,59 @@ def test_missing_timing_yields_none_not_zero():
     assert delta == {"speedup_pct": None, "delta_pct": None, "in_noise": None}
 
 
+# ------------------------------------------------- 收益方向（吞吐类不颠倒）
+
+
+def test_higher_direction_flips_the_gain_signs():
+    """higher（读数大为好）时符号翻转——吞吐涨 20% 是收益，不是劣化。
+
+    真机翻的车：基线冻的是 E2E output_throughput（kernel_avg_us=257.39，越大
+    越好），收益却按耗时（越小越好）判——涨了算亏、亏了算赚，每一步都不报错。
+    """
+    better = om.timing_delta(100.0, 120.0, "higher")
+    assert better["speedup_pct"] == 20.0 and better["delta_pct"] == 20.0
+    worse = om.timing_delta(100.0, 80.0, "higher")
+    assert worse["speedup_pct"] == -20.0
+
+
+def test_missing_readings_stay_none_in_either_direction():
+    """缺读数时不猜——方向改变的是符号，不是"没有数也能算"。"""
+    for direction in ("lower", "higher"):
+        assert om.timing_delta(None, 80.0, direction) == {
+            "speedup_pct": None,
+            "delta_pct": None,
+            "in_noise": None,
+        }
+
+
+def test_iteration_state_reads_the_direction_from_the_scope(tmp_path):
+    """goal.direction 从 scope 读回，不再硬编码 lower。
+
+    停止准则脚本的达标判据按方向走（higher 时要 ``d >= +threshold``）：硬编码
+    lower 会让吞吐类基线的收益永远够不到阈值，收手判据全程判错而不报错。
+    """
+    base = seed(tmp_path, rounds=[(1, 120.0, "pass")])
+    (base / "scope.json").write_text(
+        json.dumps({"timing_direction": "higher"}), encoding="utf-8"
+    )
+    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+        "op_iteration_state"
+    ]
+    assert state["goal"]["direction"] == "higher"
+    # 120 对 100：higher 方向下 +20% 是收益（lower 判读里它是劣化）
+    assert state["rounds"][0]["delta_pct"] == 20.0
+
+
+def test_round_timings_normalizes_the_gain_against_the_scope(tmp_path):
+    """round_timings 的 speedup 也按 scope 的方向归一——回灌门槛读的是它。"""
+    base = seed(tmp_path, rounds=[(1, 120.0, "pass")])
+    (base / "scope.json").write_text(
+        json.dumps({"timing_direction": "higher"}), encoding="utf-8"
+    )
+    timings = om.round_timings(base, 1)
+    assert timings["speedup_pct"] == 20.0 and timings["delta_pct"] == 20.0
+
+
 def test_nonpositive_timing_is_treated_as_unmeasured(tmp_path):
     """计时读数为 0 或负数视为未测到——它不是一个有效的耗时。"""
     path = tmp_path / "baseline_event_20261021T010000Z.json"
@@ -360,6 +413,32 @@ def test_plan_accepts_the_command_dict_the_agent_naturally_produces(tmp_path):
         )
     )
     assert payload["msopprof_args"]["command"].startswith("msprof op")
+
+
+def test_plan_refuses_a_timing_direction_outside_the_vocab(tmp_path):
+    """timing_direction 词表外拒收——它是符号口径，默认错了整场收益颠倒。
+
+    基线执行器同款判定再拦一次（防不经提案的其他写盘路径），两处同一份词表。
+    """
+    result, _ = plan_task(
+        tmp_path, msopprof_args=["--kernel-name", OP], timing_direction="up"
+    )
+    assert result.ok is False
+    assert "timing_direction 只认" in (result.error or "")
+
+
+def test_plan_lands_the_timing_direction_for_the_baseline(tmp_path):
+    """方向随 plan 落盘：基线派发参数与口径比对（plan 对 scope）都以它为准。"""
+    result, run_dir = plan_task(
+        tmp_path, msopprof_args=["--kernel-name", OP], timing_direction="higher"
+    )
+    assert result.ok, result.error
+    payload = json.loads(
+        (run_dir / "round-1" / "tuning" / OP / "plan.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert payload["timing_direction"] == "higher"
 
 
 def test_mechanism_lists_reach_the_stop_criterion_state(tmp_path):
@@ -717,6 +796,71 @@ def test_baseline_runs_a_list_command_as_is(tmp_path):
     result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
     assert result.ok, result.error
     assert scripts.argv == [["python", "bench.py"]]
+
+
+def _baseline_with(tmp_path: Path, name: str, **extra):
+    """出：跑一次 op.baseline 的结果与 run 目录。``extra`` 并进任务参数。"""
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / name
+    (run_dir / "state").mkdir(parents=True)
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=RecordingBenchScripts(),
+        http_post=lambda url, timeout: 200,
+    )
+    task = Task(
+        task_id="t",
+        kind="op.baseline",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "shapes_topn": [["8,157", "int64"]],
+            "soc": "a2",
+            "benchmark_command": ["python", "bench.py"],
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
+            **extra,
+        },
+    )
+    return (
+        op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps),
+        run_dir,
+    )
+
+
+def test_baseline_freezes_the_direction_into_the_scope(tmp_path):
+    """方向冻进 scope：缺省 lower（耗时类是常态），显式 higher 原样落盘。
+
+    后续每一步（收益计算、停止准则、对比报告）的方向都从 scope 读回——它不落
+    盘，整场就都按缺省判。
+    """
+    result, run_dir = _baseline_with(tmp_path, "default")
+    assert result.ok, result.error
+    scope = json.loads(
+        (run_dir / "round-1" / "tuning" / OP / "scope.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert scope["timing_direction"] == "lower"
+
+    result, run_dir = _baseline_with(tmp_path, "higher", timing_direction="higher")
+    assert result.ok, result.error
+    scope = json.loads(
+        (run_dir / "round-1" / "tuning" / OP / "scope.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert scope["timing_direction"] == "higher"
+
+
+def test_baseline_refuses_a_direction_outside_the_vocab(tmp_path):
+    """词表外的方向在基线执行器再拦一次——防不经提案的其他派发路径。"""
+    result, run_dir = _baseline_with(tmp_path, "bad", timing_direction="up")
+    assert result.ok is False
+    assert "timing_direction 只认" in (result.error or "")
+    assert not (run_dir / "round-1" / "tuning" / OP / "scope.json").exists()
 
 
 def test_read_timing_accepts_a_pretty_json_document():

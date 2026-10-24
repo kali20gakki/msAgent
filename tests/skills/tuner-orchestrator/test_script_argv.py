@@ -243,6 +243,87 @@ def test_missing_soc_is_refused_not_passed_as_empty(tmp_path):
     assert result.ok is False and "代际" in (result.error or "")
 
 
+# ------------------------------------------------- 收益方向传到对比报告
+
+
+def test_delta_report_takes_the_direction_from_the_scope(tmp_path):
+    """执行器从 scope 读方向传给脚本——口径（含方向）的唯一事实源是基线冻的 scope。
+
+    调用方复述一份就有两个事实源，而不一致时不报错。
+    """
+    run_dir = tmp_path / "tuner-probe"
+    base = seed(run_dir)
+    scope = json.loads((base / "scope.json").read_text(encoding="utf-8"))
+    scope["timing_direction"] = "higher"
+    (base / "scope.json").write_text(json.dumps(scope), encoding="utf-8")
+
+    recorder = Recorder()
+    deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
+    deps.scripts = recorder  # type: ignore[assignment]
+    task = Task(
+        task_id="op.delta_report", kind="op.delta_report",
+        params=params_for("op.delta_report", base),
+    )
+    op_exec.delta_report(RunnerContext(task=task, run_dir=run_dir), deps)
+    delta_args = next(
+        args for script, args in recorder.calls if script == "delta_report.py"
+    )
+    assert delta_args[delta_args.index("--direction") + 1] == "higher"
+
+
+def test_delta_report_math_follows_the_direction(tmp_path):
+    """higher 方向下"读数变大"判为提升——真跑脚本，不是比对参数表。
+
+    lower 判读里 +20% 是劣化：真机那份 E2E 吞吐基线若走 lower 报告，收益与
+    劣化正好对调。
+    """
+    base = tmp_path / "round-1" / "tuning" / OP
+    paths = {}
+    for variant, us in (("baseline", 100.0), ("round1", 120.0)):
+        directory = base / ("baseline" if variant == "baseline" else "rounds/1")
+        directory.mkdir(parents=True)
+        path = directory / f"{variant}_board_20261022T010000Z.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "op": OP,
+                    "variant": variant,
+                    "mode": "board",
+                    "precision": "pass",
+                    "kernel_avg_us": us,
+                    "timing_method": "event",
+                }
+            ),
+            encoding="utf-8",
+        )
+        paths[variant] = path
+    output = base / "comparison.md"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SKILL_SCRIPTS / "delta_report.py"),
+            "--baseline",
+            str(paths["baseline"]),
+            "--after",
+            str(paths["round1"]),
+            "--output",
+            str(output),
+            "--direction",
+            "higher",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert completed.returncode == 0, completed.stderr
+    report = output.read_text(encoding="utf-8")
+    assert "性能提升" in report
+    assert "1.20x" in report
+
+
 # ------------------------------------------------- msopprof 的两道假成功闸
 
 

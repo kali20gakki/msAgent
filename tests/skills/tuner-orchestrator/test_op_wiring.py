@@ -578,6 +578,194 @@ def test_msopprof_gate_ignores_stale_success_rows_from_old_code(tmp_path):
         coordinator.close()
 
 
+# ------------------------------------------------- 基线口径的失效与重测
+
+
+def _write_scope(run_dir: Path, **caliber) -> None:
+    """按基线执行器的落盘形态写一份与 plan 同口径的 scope。
+
+    ``caliber`` 覆盖要变的那一项。口径四件套（命令、正则、JSON 字段、方向）必须
+    与 plan 的缺省一致，否则测的不是"要测的那项变化"。
+    """
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "scope.json",
+        {
+            "op": OP,
+            "benchmark_command": PLAN_WITH_BENCH["benchmark_command"],
+            "timing_regex": PLAN_WITH_BENCH["timing_regex"],
+            "timing_direction": "lower",
+            **caliber,
+        },
+    )
+
+
+def test_a_changed_caliber_reopens_the_baseline(tmp_path):
+    """提案换了基准口径即拨回 OP_BASELINE 重测——旧基线是错的量尺。
+
+    真机翻的车：基线冻的是 E2E 吞吐（越大越好），收益却按耗时判，符号整个颠倒，
+    +8.1% 的噪声带被当成了收益空间。``done("op.baseline")`` 只知道"成功过"，
+    不知道那份成功量的是什么口径；口径记录在 scope.json，拿它对 plan 即可。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    _write_scope(run_dir)
+    _write(
+        run_dir / "state" / "op-r1.json",
+        {"op_state": om.OP_PROFILE, "edit_round": 3, "profile_retries": 2},
+    )
+    # 提案换了口径：换一条基准命令
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "plan.json",
+        dict(PLAN_WITH_BENCH, benchmark_command=["python", "bincount_bench.py"]),
+    )
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        state = coordinator._read_op_state(1)  # noqa: SLF001
+        assert state["op_state"] == om.OP_BASELINE, "换口径须拨回重测基线"
+        assert state["edit_round"] == 1 and state["profile_retries"] == 0
+        assert facts["op_baseline_stale"] is True
+    finally:
+        coordinator.close()
+
+
+def test_a_flipped_direction_alone_reopens_the_baseline(tmp_path):
+    """只换方向（命令与读法都不动）也算口径变化——符号口径就是口径。"""
+    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    _write_scope(run_dir)
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "plan.json",
+        dict(PLAN_WITH_BENCH, timing_direction="higher"),
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        assert coordinator._op_facts(1)["op_baseline_stale"] is True  # noqa: SLF001
+        assert (
+            coordinator._read_op_state(1)["op_state"] == om.OP_BASELINE  # noqa: SLF001
+        )
+    finally:
+        coordinator.close()
+
+
+def test_a_matching_caliber_leaves_the_machine_alone(tmp_path):
+    """口径一致时不拨——重测基线是真跑一次基准命令，不能白烧。
+
+    同时钉住缺省对齐：基线落盘时**永远写显式值**（缺省 lower），plan 没提方向
+    等于提了 lower。若按字面比较（None != "lower"），新代码建的每个基线都会被
+    判成永远过期——重测死循环。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    _write_scope(run_dir)  # timing_direction 显式 lower，plan 无此键
+    _write(
+        run_dir / "state" / "op-r1.json",
+        {"op_state": om.OP_PROFILE, "edit_round": 3, "profile_retries": 2},
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_baseline_stale"] is False
+        state = coordinator._read_op_state(1)  # noqa: SLF001
+        assert state["op_state"] == om.OP_PROFILE
+        assert state["edit_round"] == 3  # 不重测就不动轮次
+    finally:
+        coordinator.close()
+
+
+def test_reject_is_not_reopened_by_a_caliber_change(tmp_path):
+    """REJECT 不翻案：那份"调不动"的结论与口径无关。"""
+    run_dir = seed(tmp_path, op_state=om.REJECT, plan=PLAN_WITH_BENCH)
+    _write_scope(run_dir, benchmark_command=["python", "other.py"])
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_baseline_stale"] is True  # 事实照记
+        assert coordinator._read_op_state(1)["op_state"] == om.REJECT  # noqa: SLF001
+    finally:
+        coordinator.close()
+
+
+def test_stale_scope_does_not_pass_the_baseline_gate():
+    """OT-1 对脱节的 scope 不放行——否则拨回的同一 tick 又被旧产物迁走。
+
+    ``_op_baseline`` 只看 ``scope_present`` 时，盘上的旧 scope 会让刚拨回的状态
+    立刻 BASELINE_READY 进采集，重测基线永远轮不到。
+    """
+    common = {
+        "op_state": om.OP_BASELINE,
+        "scope_present": True,
+        "baseline_present": True,
+        "edit_round": 1,
+    }
+    assert om.decide_next_op_state({**common, "op_baseline_stale": True}) is None
+    decision = om.decide_next_op_state(common)
+    assert decision is not None and decision.target == om.OP_PROFILE
+
+
+def test_a_stale_baseline_is_remeasured_even_after_a_success(tmp_path):
+    """基线成功过也重测：``done()`` 记的是"派过且成功过"，量的是什么它不知道。
+
+    规划器越过 done 门重派 op.baseline（新口径=新幂等键，不会被旧行复用）。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    _write_scope(run_dir)
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "plan.json",
+        dict(PLAN_WITH_BENCH, benchmark_command=["python", "bincount_bench.py"]),
+    )
+    task_id = "r001-op.baseline-0001"
+    store = StateStore(run_dir, "tuner-demo")
+    store.insert_task(
+        {
+            "task_id": task_id,
+            "kind": "op.baseline",
+            "phase": pm.OPERATOR_TUNING,
+            "round_no": 1,
+            "state": "queued",
+            "idempotency_key": task_id,
+        }
+    )
+    store.update_task(task_id, state="succeeded")
+    store.close()
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        assert inputs["op_baseline_stale"] is True
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+        )
+        tasks = handlers.plan_tasks(context)
+        assert [task.kind for task in tasks] == ["op.baseline"]
+        assert tasks[0].params["benchmark_command"] == ["python", "bincount_bench.py"]
+    finally:
+        coordinator.close()
+
+
+def test_baseline_dispatch_carries_the_timing_direction(tmp_path):
+    """方向随口径一起派给 op.baseline——scope 里冻的值由这一步带过去。"""
+    run_dir = seed(tmp_path, plan=dict(PLAN_WITH_BENCH, timing_direction="higher"))
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+        )
+        task = handlers.plan_tasks(context)[0]
+        assert task.params["timing_direction"] == "higher"
+    finally:
+        coordinator.close()
+
+
 def test_executed_commands_are_confined_to_this_run_cards(tmp_path):
     """会执行外部命令的动作都要带上本 run 的可见卡。
 

@@ -471,7 +471,14 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
     plan = context.inputs.get("op_plan") or {}
     base = {"op": op, "round_no": context.round_no}
 
-    if state == om.OP_BASELINE and not context.done("op.baseline"):
+    if state == om.OP_BASELINE and (
+        not context.done("op.baseline") or context.inputs.get("op_baseline_stale")
+    ):
+        # ``done("op.baseline")`` 之外还有第二道门：**基线口径与当前提案脱节时重测**。
+        # 提案换了基准命令、读数字段或收益方向后，旧基线对后续每一步都是错的量尺
+        # ——拿吞吐当耗时判收益，符号整个颠倒，而每一步都不报错。``done()`` 只记
+        # "派过且成功过"，不知道那份成功量的是什么口径；口径记录在 scope.json，
+        # ``op_baseline_stale`` 由协调器逐 tick 比对 plan 与 scope 得出。
         # **基准命令未提案时不派基线**，与采集、精度那两步同一条规则：参数由提案给
         # 的动作，参数没到就不该派——派了也只是把同一个必然失败重复到失败上限。
         #
@@ -505,6 +512,9 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                     "benchmark_command": plan.get("benchmark_command"),
                     "timing_regex": plan.get("timing_regex"),
                     "timing_json_field": plan.get("timing_json_field"),
+                    # 收益方向随口径一起派：耗时类（lower）是缺省，吞吐/带宽类必须
+                    # higher——执行器词表外拒收，落进 scope 后整场收益按它定符号
+                    "timing_direction": plan.get("timing_direction"),
                     "timing_method": plan.get("timing_method"),
                     "mode": plan.get("mode"),
                     # 工程命令要在工程目录里跑：相对路径的测试与 harness 在控制面的

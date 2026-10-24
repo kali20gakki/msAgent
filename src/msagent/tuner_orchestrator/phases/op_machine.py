@@ -281,22 +281,30 @@ def read_timing(path: Any) -> float | None:
     return float(value) if value > 0 else None
 
 
-def timing_delta(baseline_us: float | None, after_us: float | None) -> dict[str, Any]:
-    """入：基线与本轮的计时读数。出：``{speedup_pct, delta_pct, in_noise}``。
+def timing_delta(
+    baseline_us: float | None, after_us: float | None, direction: str = "lower"
+) -> dict[str, Any]:
+    """入：基线与本轮的读数、``direction`` 收益方向（``lower`` 数值小为好，如耗时；
+    ``higher`` 数值大为好，如吞吐/带宽）。出：``{speedup_pct, delta_pct, in_noise}``。
 
-    ``speedup_pct`` 正数表示变快（回灌门槛用这个）；``delta_pct`` 是度量本身的变化，
-    变小为好时它是负数（停止准则脚本用这个）。两者互为相反数，分别命名是为了让调用
-    处读得出自己要的是哪一个。
+    ``delta_pct`` 恒为读数自身的变化（``(after - baseline) / baseline``）——"变了
+    多少"与好坏无关；``speedup_pct`` 恒为改善幅度（正数=更好）：``lower`` 取
+    ``-delta``、``higher`` 取 ``delta``。回灌门槛只看 ``speedup_pct``，停止准则脚本
+    按 ``direction`` 看 ``delta_pct``。
+
+    方向取错时两个值双双变号——收益判定整个颠倒，而每一步都不会报错。真机上正是
+    这样翻的车：基线冻的是 E2E 吞吐（越大越好），收益却按耗时（越小越好）判。
 
     任一侧缺读数时三项皆为 None——不猜，也不当作零收益。
     """
     if baseline_us is None or after_us is None or baseline_us <= 0:
         return {"speedup_pct": None, "delta_pct": None, "in_noise": None}
-    speedup = (baseline_us - after_us) / baseline_us * 100.0
+    delta = (after_us - baseline_us) / baseline_us * 100.0
+    speedup = delta if direction == "higher" else -delta
     return {
         "speedup_pct": round(speedup, 3),
-        "delta_pct": round(-speedup, 3),
-        "in_noise": abs(speedup) < DEFAULT_NOISE_BAND_PCT,
+        "delta_pct": round(delta, 3),
+        "in_noise": abs(delta) < DEFAULT_NOISE_BAND_PCT,
     }
 
 
@@ -306,15 +314,21 @@ def round_timings(base: Any, edit_round: int) -> dict[str, Any]:
 
     给执行器用的公开入口：它要把收益写进 ``perf.json``，而**口径与符号必须与冻结
     这边同源**——各算一遍就会出现"两个事实源"，而两者不一致时不报错。
+
+    收益方向从 ``scope.json`` 读回：方向是基线口径的一部分（哪个方向的读数算好），
+    事实源只有基线冻下的那份 scope，不由调用方另给。
     """
     baseline_us = read_timing(_latest_result(base / "baseline", "baseline"))
     after_us = read_timing(
         _latest_result(base / "rounds" / f"{edit_round}", f"round{edit_round}")
     )
+    scope = _json(base / "scope.json") or {}
     return {
         "baseline_us": baseline_us,
         "after_us": after_us,
-        **timing_delta(baseline_us, after_us),
+        **timing_delta(
+            baseline_us, after_us, str(scope.get("timing_direction") or "lower")
+        ),
     }
 
 
@@ -330,16 +344,19 @@ def _iteration_state(
     示例与它自己的代码符号相反**：示例写 ``delta_pct: 32.6`` 表示收益，而代码里
     ``direction=lower`` 时达标判据是 ``d <= -threshold``，即收益为负数。以代码为准。
 
-    此前这个键没有产出方，停止准则任务拿到的是空字典。
+    收益方向从 ``scope.json`` 读回（此前硬编码 lower，吞吐类基线会被按耗时判收益，
+    符号整个颠倒）。此前这个键也没有产出方，停止准则任务拿到的是空字典。
     """
     baseline_us = read_timing(_latest_result(base / "baseline", "baseline"))
     plan = _json(base / "plan.json") or {}
+    scope = _json(base / "scope.json") or {}
+    direction = str(scope.get("timing_direction") or "lower")
     rounds: list[dict[str, Any]] = []
     for index in range(1, max(int(edit_round), 1) + 1):
         round_dir = base / "rounds" / f"{index}"
         accuracy = _json(round_dir / "accuracy.json")
         after_us = read_timing(_latest_result(round_dir, f"round{index}"))
-        delta = timing_delta(baseline_us, after_us)
+        delta = timing_delta(baseline_us, after_us, direction)
         edit = _json(round_dir / "edit.json") or {}
         rounds.append(
             {
@@ -360,7 +377,7 @@ def _iteration_state(
         "operator": str(getattr(base, "name", "") or ""),
         "goal": {
             "metric": RESULT_TIMING_FIELD,
-            "direction": "lower",
+            "direction": direction,
             "goal_pct": goal_pct,
             "noise_band_pct": DEFAULT_NOISE_BAND_PCT,
         },
@@ -395,7 +412,11 @@ def decide_next_op_state(inputs: dict[str, Any]) -> OpDecision | None:
 def _op_baseline(inputs: dict[str, Any]) -> OpDecision | None:
     """OP_BASELINE → OP_PROFILE / REJECT：OT-1、OT-2。"""
     gates = {
-        "OT-1": bool(inputs.get("scope_present")),
+        # scope 在**且口径与当前提案一致**：脱节的 scope 是旧量尺，不算建好的基线
+        # ——否则协调器把状态拨回来后，盘上的旧产物会让本门同 tick 又放行出去，
+        # 重测基线永远轮不到（``op_baseline_stale`` 由协调器比对 plan 与 scope 得出）
+        "OT-1": bool(inputs.get("scope_present"))
+        and not inputs.get("op_baseline_stale"),
         "OT-2": bool(inputs.get("baseline_present"))
         and bool(inputs.get("build_ok", True))
         and bool(inputs.get("engineering_tests_pass", True)),

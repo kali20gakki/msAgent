@@ -374,6 +374,17 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "它会照样全绿而改动未被覆盖。请给出从测试入口到被改符号的调用链",
             ERROR_CONTRACT,
         )
+    # 收益方向词表在此拦（基线执行器同款判定）：吞吐/带宽类读数不给 higher，
+    # 之后每一步的收益符号都是反的，且不报错
+    timing_direction = params.get("timing_direction")
+    if timing_direction is not None and timing_direction not in ("lower", "higher"):
+        return failed(
+            f"timing_direction 只认 lower（读数越小越好，如耗时）或 higher（越大"
+            "越好，如吞吐/带宽），收到的是 {timing_direction!r}。benchmark_command "
+            "读出来的是吞吐/带宽类读数时必须显式给 higher——方向错了整场收益判定"
+            "颠倒",
+            ERROR_CONTRACT,
+        )
 
     # **shape/dtype 修正通道。** 候选池里记录的 shapes_topn 是归因时落下的，而它可能
     # 错——真机验出过：记录写着 bfloat16，而那个算子是整数计数（token id 与计数），
@@ -428,6 +439,10 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "benchmark_command": params.get("benchmark_command"),
         "timing_regex": params.get("timing_regex"),
         "timing_json_field": params.get("timing_json_field"),
+        # 收益方向：读数本身不带"大小等于好"的信息。耗时类缺省 lower；吞吐/带宽类
+        # 必须显式给 higher——词表外的值上面已拦。换了口径（含方向）会让已建基线
+        # 过期，协调器据此拨回 OP_BASELINE 重测
+        "timing_direction": timing_direction,
         "timing_method": params.get("timing_method"),
         "mode": params.get("mode"),
         # 工程命令的工作目录。相对路径的测试与 harness 在控制面的工作目录里找不到

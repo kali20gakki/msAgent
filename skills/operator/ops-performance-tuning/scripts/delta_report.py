@@ -32,6 +32,9 @@ def main() -> int:
     parser.add_argument("--output", required=True, help="输出 markdown 报告路径")
     parser.add_argument("--strict", action="store_true",
                         help="恢复旧行为：tiling_key/block_dim 差异也视为口径不一致")
+    parser.add_argument("--direction", choices=("lower", "higher"), default="lower",
+                        help="收益方向：lower 读数小为好（耗时类），higher 读数大为好"
+                             "（吞吐/带宽类）。控制面从 scope.json 读回传入")
     args = parser.parse_args()
 
     baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
@@ -66,8 +69,17 @@ def main() -> int:
 
     b_us = baseline.get("kernel_avg_us", 0)
     a_us = after.get("kernel_avg_us", 0)
-    speedup = b_us / a_us if a_us > 0 else 0
+    # Δ% 恒为读数自身的变化（与好坏无关）；加速比恒为"改善倍数"（>1 即更好）——
+    # higher（吞吐/带宽类）时读数变大才是变好，比值分子分母对调
     delta_pct = ((a_us - b_us) / b_us * 100) if b_us > 0 else 0
+    if args.direction == "higher":
+        speedup = a_us / b_us if b_us > 0 else 0
+        metric_label = "读数（大为好）"
+        unit = ""  # 吞吐/带宽类：字段沿用 kernel_avg_us，但单位不是微秒，不标错单位
+    else:
+        speedup = b_us / a_us if a_us > 0 else 0
+        metric_label = "kernel 耗时"
+        unit = " µs"
 
     op = baseline.get("op", after.get("op", "unknown"))
     soc = baseline.get("soc_full", baseline.get("soc", "?"))
@@ -77,7 +89,7 @@ def main() -> int:
         "",
         f"| 项目 | 基线 (before) | 优化后 (after) | Δ% | 加速比 |",
         f"|---|---|---|---|---|",
-        f"| kernel 耗时 | {b_us:.2f} µs | {a_us:.2f} µs | {delta_pct:+.1f}% | {speedup:.2f}x |",
+        f"| {metric_label} | {b_us:.2f}{unit} | {a_us:.2f}{unit} | {delta_pct:+.1f}% | {speedup:.2f}x |",
         f"| 精度 | {baseline.get('precision','?')} | {after.get('precision','?')} | — | — |",
         f"| 芯片 | {baseline.get('soc','?')} | {after.get('soc','?')} | — | — |",
         f"| 模式 | {baseline.get('mode','?')} | {after.get('mode','?')} | — | — |",
