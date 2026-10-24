@@ -844,6 +844,38 @@ def test_pending_section_is_rendered_before_the_action_list(tmp_path):
     assert text.index("控制面此刻在等什么") < text.index("本阶段可提案的动作")
 
 
+def test_pending_edit_warns_about_caliber_fit():
+    """op.edit 的"在等什么"要先核口径——真机 a15/a16 连着两次拿 E2E 整网读数判
+    单 kernel 改动，收益淹在噪声里白烧一轮。自动拨回只在 agent 重提 plan 时触发，
+    这句提醒就是让核口径发生在每一次 op.edit 之前。"""
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    pending = om.pending_proposal({"op_state": om.CANDIDATE_EDIT}, bound_analyzed=True)
+    assert pending is not None and pending.action == "op.edit"
+    assert "先核一眼口径" in pending.why
+    assert "算子级 microbench" in pending.why
+    assert "timing_direction=higher" in pending.why
+    # 渲染层要原样带出（"在等什么"一节就是 agent 读到的任务说明）
+    assert "先核一眼口径" in _section_pending_text_for(om.CANDIDATE_EDIT)
+
+
+def _section_pending_text_for(op_state: str) -> str:
+    """入：``op_state``。出：该子状态下渲染的"在等什么"节全文（供上面断言）。"""
+    from types import SimpleNamespace
+
+    from msagent.tuner_orchestrator.agents import prompts as ap
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    pending = om.pending_proposal({"op_state": op_state}, bound_analyzed=True)
+    proj = SimpleNamespace(
+        pending_action=pending.action if pending else "",
+        pending_missing=pending.missing if pending else (),
+        pending_why=pending.why if pending else "",
+        op_state=op_state,
+    )
+    return "\n".join(ap._section_pending(proj))
+
+
 def test_pending_section_says_a_request_alone_is_not_progress(tmp_path):
     """必须写明"只取事实不提案等于没有进展"——那正是真机那次早停的形状。"""
     proj = project(_seed_operator_run(tmp_path), phase=pm.OPERATOR_TUNING, round_no=1)
@@ -944,6 +976,31 @@ def test_prompt_carries_the_previous_closing_note(tmp_path):
         assert proj.invocations_used == 1
         text = render_role(proj, "operator")
         assert note in text
+        assert "接着做，不要重做" in text
+    finally:
+        store.close()
+
+
+def test_update_note_is_the_handoff_not_the_afterthought(tmp_path):
+    """UPDATE_NOTE 刻意写的交接摘要要进提示词，且优先于 agent_finished 的顺带收尾语。
+
+    router 对 UPDATE_NOTE 的应承是"下一轮装配时带上"，而此前没有任何代码读
+    ``intent_update_note`` 事件——摘要写了即沉底。真机 a16 想给下一轮留口径
+    引导时踩的就是这条断路（引导从此改走提示词正文，见 pending 一侧的用例）。
+    """
+    run_dir = _seed_operator_run(tmp_path)
+    store = _with_invocations(run_dir, ["已提 op.edit，等控制面跑对比。"])
+    store.append_event(
+        "intent_update_note",
+        {"handoff_memory": "对比口径仍是 E2E；下一轮先重提 op.plan 换算子级 microbench 再提 op.edit。"},
+        phase=pm.OPERATOR_TUNING,
+        round_no=1,
+    )
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        assert "microbench" in proj.last_note
+        text = render_role(proj, "operator")
+        assert "先重提 op.plan" in text
         assert "接着做，不要重做" in text
     finally:
         store.close()

@@ -767,10 +767,23 @@ def pending_proposal(
         )
 
     if state == CANDIDATE_EDIT:
+        # 口径核一眼的教训来自真机 a15/a16 连着两次：scope 冻的是 E2E 整网读数，
+        # 改的却是单个 kernel，直接提 diff 走完精度/性能，收益淹在 E2E 噪声里
+        # 白烧一轮（且当时方向语义也是错的）。自动拨回只在 agent 重提 plan 时触发，
+        # 没人提就永远不发生——把"先核口径"写进等什么，就是让这条判断发生在
+        # 每一次 op.edit 之前。
         return PendingProposal(
             action="op.edit",
             missing=("diff", "variable"),
-            why="机制选择与改动全是判断类，控制面不替你改代码；单变量那一项另记",
+            why=(
+                "机制选择与改动全是判断类，控制面不替你改代码；单变量那一项另记。"
+                "**提 diff 前先核一眼口径**：scope 冻的基准若是 E2E 整网读数而本轮"
+                "改的是单个 kernel，先重提 op.plan 换算子级 microbench 口径"
+                "（benchmark_command 换算子级 harness；读数是耗时/µs 则方向缺省即对，"
+                "是吞吐/带宽必须显式 timing_direction=higher）——换了口径控制面"
+                "自动拨回重测基线，新基线落盘后再回来提本条；E2E 读数对单 kernel "
+                "改动太钝，收益会淹在噪声里白烧一轮"
+            ),
         )
 
     if state == OP_ACCURACY:

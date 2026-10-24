@@ -568,3 +568,17 @@ def _from_store(proj: StateProjection, store: StateStore) -> None:
         if note.strip():
             proj.last_note = note.strip()
         break
+    # UPDATE_NOTE 是 agent 刻意写的交接摘要（``intent_update_note`` 事件，文本在
+    # ``handoff_memory``）。router 应承过"交接摘要已记录，下一轮装配时带上"，但此前
+    # 没有任何代码读这类事件——摘要写了即沉底，真机 a16 想给下一轮留口径引导时踩的
+    # 就是这条断路。有刻意摘要时它优先于 agent_finished 的顺带收尾语：多花一步写下
+    # 的就是要被下一轮看到的，不能被最后一句"已完成"盖掉。
+    for row in reversed(store.events(event_type="intent_update_note")):
+        if row.get("phase") != proj.phase:
+            continue
+        if int(row.get("round_no") or 0) != proj.round_no:
+            continue
+        note = str((row.get("payload") or {}).get("handoff_memory") or "")
+        if note.strip():
+            proj.last_note = note.strip()
+        break
