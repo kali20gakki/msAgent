@@ -731,6 +731,62 @@ def test_scope_is_written_only_after_a_successful_measurement(tmp_path):
     assert not (run_dir / "round-1" / "tuning" / OP / "scope.json").exists()
 
 
+def test_a_failed_result_saver_leaves_the_old_scope_intact(tmp_path):
+    """读数落盘失败时不覆盖 scope——口径记录与基线读数必须同源。
+
+    真机 op.baseline-0056：timing_method 自由文本一路传到 result_saver 的枚举参数，
+    报 invalid choice 而任务失败。彼时写序是测量成功即写 scope——失败后盘上留下
+    "新口径 scope + 旧口径基线读数 + 旧登记 sha"的拼盘：完整性校验按篡改拦下，
+    口径比对 plan 又一致（stale 拨不回去），重派门也打不开，机器卡死在两道门之间。
+    失败的任务不该留下口径记录：旧 scope 原样留着，对新提案自然 stale。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    tuning = run_dir / "round-1" / "tuning" / OP
+    old_scope = {
+        "op": OP,
+        "benchmark_command": ["python", "e2e_bench.py"],
+        "timing_regex": r"output throughput: ([0-9.]+)",
+        "timing_direction": "higher",
+    }
+    tuning.mkdir(parents=True)
+    (tuning / "scope.json").write_text(
+        json.dumps(old_scope, ensure_ascii=False), encoding="utf-8"
+    )
+
+    scripts = RecordingBenchScripts()
+    scripts.behaviors["result_saver.py"] = lambda args, output_path: (
+        2,
+        "",
+        "invalid choice: 'op 级 device-event 分组计时'（choose from event/sim/msprof）",
+    )
+    deps = ExecutorDeps(
+        run_dir=run_dir, scripts=scripts, http_post=lambda url, timeout: 200
+    )
+    task = Task(
+        task_id="t",
+        kind="op.baseline",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "shapes_topn": [["8,157", "int64"]],
+            "soc": "a2",
+            "benchmark_command": ["python", "bincount_bench.py"],
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
+        },
+    )
+    result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    # 旧口径的 scope 原样保留——失败的测量没有资格改写口径记录
+    assert json.loads((tuning / "scope.json").read_text(encoding="utf-8")) == old_scope
+    # 读数也没落：baseline/ 里没有新结果文件
+    baseline_dir = tuning / "baseline"
+    assert not (baseline_dir.exists() and list(baseline_dir.glob("*.json")))
+
+
 def test_baseline_runs_a_string_command_through_the_shell(tmp_path):
     """字符串形态的基准命令过 shell 执行，不被逐字符拆开。
 

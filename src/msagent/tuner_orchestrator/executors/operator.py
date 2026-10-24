@@ -472,12 +472,10 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # ``op.perf`` 正是从 scope 读回口径，于是一次失败的基线会给复测喂一份残缺口径。
     # 真机上确实留下了一份 ``benchmark_command`` 为 null 的 scope.json，它还让
     # "为什么会这样"查起来多绕了一圈：那份残留看着像"已经提过案了"。
+    # （"后落"的完整边界在下面写盘处：读数落盘成功才写，测量成功不够。）
     kernel_avg_us, note = _measure(deps, params, log_path=base / "baseline_bench.log")
     if kernel_avg_us is None:
         return failed(f"基线测量未得到耗时：{note}", ERROR_CONTRACT)
-    (base / "scope.json").write_text(
-        json.dumps(scope, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
 
     try:
         result = _record_result(
@@ -494,6 +492,17 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(str(exc), ERROR_CONTRACT)
     if not result.ok:
         return failed(f"基线落盘失败：{result.error_summary()}", ERROR_SCRIPT)
+
+    # **读数落盘成功才写 scope——scope 与基线读数必须出自同一次成功的任务。**
+    # 此前 scope 先落（测量成功即写），result_saver 失败就停在中间：盘上是
+    # "新口径 scope + 旧口径基线读数 + 旧登记 sha"的拼盘——完整性校验按篡改拦下，
+    # 而口径比对 plan 又一致，stale 拨不回去，重派门也打不开，机器卡死在两道门
+    # 之间（真机 op.baseline-0056 即如此，timing_method 自由文本传进枚举参数报
+    # invalid choice）。失败的任务不留口径记录，旧 scope 对新提案自然 stale，
+    # 机器自己拨回重测。
+    (base / "scope.json").write_text(
+        json.dumps(scope, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
 
     rel = (base / "scope.json").relative_to(deps.run_dir).as_posix()
     return succeeded(

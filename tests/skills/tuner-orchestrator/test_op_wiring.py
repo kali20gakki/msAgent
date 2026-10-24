@@ -125,9 +125,22 @@ def coordinator_for(run_dir: Path, *, service_alive: bool = True) -> Coordinator
     )
 
 
-def planned(tmp_path: Path, *, service_alive: bool = True, **kwargs) -> list[str]:
-    """出：该子状态下规划出的任务类型列表。经真实冻结路径。"""
+def planned(
+    tmp_path: Path,
+    *,
+    service_alive: bool = True,
+    baseline_done: bool = False,
+    **kwargs,
+) -> list[str]:
+    """出：该子状态下规划出的任务类型列表。经真实冻结路径。
+
+    ``baseline_done`` 摆齐"基线已建"的盘面（口径一致的 scope 与一份基线读数）。
+    子状态摆在 OP_BASELINE 之后的夹具必须给：口径失效逻辑把"有提案而无 scope"
+    判成"基线从未成立"，机器会被拨回 OP_BASELINE——测的就不再是摆的那个子状态。
+    """
     run_dir = seed(tmp_path, **kwargs)
+    if baseline_done:
+        _baseline_done(run_dir)
     coordinator = coordinator_for(run_dir, service_alive=service_alive)
     try:
         inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
@@ -214,9 +227,16 @@ def test_collection_waits_for_the_proposed_args(tmp_path):
 
 
 def test_collection_is_planned_once_args_are_proposed(tmp_path):
-    """提案落盘了采集参数后派 op.msopprof——参数由提案给，执行权在代码。"""
+    """提案落盘了采集参数后派 op.msopprof——参数由提案给，执行权在代码。
+
+    计划以 ``PLAN_WITH_BENCH`` 作底并摆齐基线盘面：摆在 OP_PROFILE 的机器其
+    基线必然已建，缺了 scope 会被口径失效逻辑拨回 OP_BASELINE。
+    """
     assert planned(
-        tmp_path, op_state=om.OP_PROFILE, plan={"msopprof_args": ["--op", OP]}
+        tmp_path,
+        op_state=om.OP_PROFILE,
+        plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
+        baseline_done=True,
     ) == ["op.msopprof"]
 
 
@@ -242,7 +262,8 @@ def test_collection_ensures_the_service_before_dispatch(tmp_path):
         planned(
             tmp_path,
             op_state=om.OP_PROFILE,
-            plan={"msopprof_args": ["--op", OP]},
+            plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
+            baseline_done=True,
             service_alive=False,
         )
         == ["service.start"]
@@ -253,7 +274,11 @@ def test_perf_ensures_the_service_before_dispatch(tmp_path):
     """性能复测走同一条基准命令，同一条"先确保服务"的纪律。"""
     assert (
         planned(
-            tmp_path, op_state=om.OP_PERF, plan=PLAN_WITH_BENCH, service_alive=False
+            tmp_path,
+            op_state=om.OP_PERF,
+            plan=PLAN_WITH_BENCH,
+            baseline_done=True,
+            service_alive=False,
         )
         == ["service.start"]
     )
@@ -274,7 +299,8 @@ def test_accuracy_is_planned_with_the_proposed_command(tmp_path):
     assert planned(
         tmp_path,
         op_state=om.OP_ACCURACY,
-        plan={"accuracy_command": ["pytest", "-k", OP]},
+        plan=dict(PLAN_WITH_BENCH, accuracy_command=["pytest", "-k", OP]),
+        baseline_done=True,
     ) == ["op.accuracy"]
 
 
@@ -542,6 +568,7 @@ def test_msopprof_gate_ignores_stale_success_rows_from_old_code(tmp_path):
     派发。修复后门只数当前代码分界点之后的成功。
     """
     run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    _baseline_done(run_dir)  # 摆在 OP_PROFILE：基线盘面必须在，否则被拨回 OP_BASELINE
     store = StateStore(run_dir, "tuner-demo")
     for seq in range(1, 5):
         task_id = f"r001-op.msopprof-{seq:04d}"
@@ -579,6 +606,20 @@ def test_msopprof_gate_ignores_stale_success_rows_from_old_code(tmp_path):
 
 
 # ------------------------------------------------- 基线口径的失效与重测
+
+
+def _baseline_done(run_dir: Path) -> None:
+    """摆齐"基线已建"的盘面：口径对齐 ``PLAN_WITH_BENCH`` 的 scope + 一份读数。
+
+    夹具的计划须带同一组口径键（用 ``PLAN_WITH_BENCH`` 作底）——scope 的口径与
+    plan 不一致同样会被判过期拨回，家具就白摆了。
+    """
+    _write_scope(run_dir)
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "baseline"
+        / "baseline_event_20261021T010000Z.json",
+        {"op": OP, "variant": "baseline", "kernel_avg_us": 42.5},
+    )
 
 
 def _write_scope(run_dir: Path, **caliber) -> None:
@@ -744,6 +785,107 @@ def test_a_stale_baseline_is_remeasured_even_after_a_success(tmp_path):
         assert tasks[0].params["benchmark_command"] == ["python", "bincount_bench.py"]
     finally:
         coordinator.close()
+
+
+def test_a_missing_scope_with_a_plan_reopens_the_baseline(tmp_path):
+    """有提案口径而无 scope 同样判过期——半写清障后的恢复路径。
+
+    真机 op.baseline-0056 半写（新口径 scope 先落、result_saver 失败）之后，恢复
+    手术把那份 scope 归了档：plan 在而 scope 不在。此前的 ``scope is not None``
+    守卫把这种状态当"无从比较"放过——stale 不置位，已进 OP_PROFILE 的机器拨
+    不回来，带着旧口径的基线读数继续走（E2E 读数当 µs 比，对比出假收益）。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    _write(
+        run_dir / "state" / "op-r1.json",
+        {"op_state": om.OP_PROFILE, "edit_round": 3, "profile_retries": 2},
+    )
+    # 不写 scope：模拟归档后的盘面
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_baseline_stale"] is True, "无 scope 须判过期"
+        state = coordinator._read_op_state(1)  # noqa: SLF001
+        assert state["op_state"] == om.OP_BASELINE, "须拨回重测基线"
+        assert state["edit_round"] == 1 and state["profile_retries"] == 0
+    finally:
+        coordinator.close()
+
+
+def test_a_baseline_result_taken_off_the_shelf_is_remeasured(tmp_path):
+    """盘上没有基线读数时重派——量尺下架而口径记录还在的恢复路径。
+
+    恢复手术把旧口径的基线结果归了档而 scope 留着（口径一致、stale 不置位）：
+    ``done()`` 记得成功过，stale 只比 plan 与 scope、看不见读数文件——前两道门
+    都放行，机器停在 OP_BASELINE 空等一个永远不会来的迁移，谁也不报错。第三道
+    门据 ``op_baseline_result``（baseline/ 里最新结果文件的路径）补上这个盲区。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    _write_scope(run_dir)  # 口径一致：stale 不置位
+    _mark_baseline_succeeded(run_dir)
+    # 不写 baseline/ 结果文件：模拟旧读数被归档
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        assert inputs["op_baseline_stale"] is False
+        assert "op_baseline_result" not in inputs, "盘上无读数，此键应缺席"
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+        )
+        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.baseline"]
+    finally:
+        coordinator.close()
+
+
+def test_a_current_baseline_is_not_remeasured(tmp_path):
+    """读数在、口径一致、成功过——三道门都关，不白烧一次基准命令。"""
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    _baseline_done(run_dir)
+    _mark_baseline_succeeded(run_dir)
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        assert inputs["op_baseline_stale"] is False
+        assert inputs["op_baseline_result"].endswith(
+            "baseline_event_20261021T010000Z.json"
+        )
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+        )
+        assert handlers.plan_tasks(context) == []
+    finally:
+        coordinator.close()
+
+
+def _mark_baseline_succeeded(run_dir: Path) -> None:
+    """在账本里记一次成功的 op.baseline——``done()`` 只认这个。"""
+    task_id = "r001-op.baseline-0001"
+    store = StateStore(run_dir, "tuner-demo")
+    store.insert_task(
+        {
+            "task_id": task_id,
+            "kind": "op.baseline",
+            "phase": pm.OPERATOR_TUNING,
+            "round_no": 1,
+            "state": "queued",
+            "idempotency_key": task_id,
+        }
+    )
+    store.update_task(task_id, state="succeeded")
+    store.close()
 
 
 def test_baseline_dispatch_carries_the_timing_direction(tmp_path):

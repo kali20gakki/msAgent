@@ -1078,10 +1078,13 @@ class Coordinator:
         # 提案换了基准口径即拨回 OP_BASELINE。同样在冻结前调，理由同上
         plan = self._json_or_none(tuning_dir / "plan.json")
         scope = self._json_or_none(tuning_dir / "scope.json")
-        baseline_stale = (
-            scope is not None
-            and plan is not None
-            and _baseline_caliber_stale(plan, scope)
+        # 有提案口径而无 scope，同样判过期：scope 连着基线读数成对落盘
+        # （``operator.baseline`` 读数成功才写 scope），它不在就说明这份提案
+        # 从未有过一次成功的基线。此前的 ``scope is not None`` 守卫把这种状态
+        # 当"无从比较"放过——真机半写清障后（scope 归档、旧读数还在）stale 不
+        # 置位：拨回门不开、重派门不开，已进 OP_PROFILE 的机器带着旧量尺继续走。
+        baseline_stale = plan is not None and (
+            scope is None or _baseline_caliber_stale(plan, scope)
         )
         state = self._reset_on_caliber_change(round_no, state, baseline_stale)
 

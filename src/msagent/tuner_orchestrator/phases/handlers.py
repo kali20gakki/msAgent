@@ -472,13 +472,21 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
     base = {"op": op, "round_no": context.round_no}
 
     if state == om.OP_BASELINE and (
-        not context.done("op.baseline") or context.inputs.get("op_baseline_stale")
+        not context.done("op.baseline")
+        or context.inputs.get("op_baseline_stale")
+        or not context.inputs.get("op_baseline_result")
     ):
         # ``done("op.baseline")`` 之外还有第二道门：**基线口径与当前提案脱节时重测**。
         # 提案换了基准命令、读数字段或收益方向后，旧基线对后续每一步都是错的量尺
         # ——拿吞吐当耗时判收益，符号整个颠倒，而每一步都不报错。``done()`` 只记
         # "派过且成功过"，不知道那份成功量的是什么口径；口径记录在 scope.json，
         # ``op_baseline_stale`` 由协调器逐 tick 比对 plan 与 scope 得出。
+        #
+        # 第三道门：**盘上没有基线读数时也重派**。``op_baseline_result`` 是
+        # ``baseline/`` 里最新一份结果文件的路径（无则键缺席）；stale 只比 plan
+        # 与 scope 的口径四件套，看不见"读数文件还在不在"。旧口径的量尺被下架
+        # （归档或误删）而 scope 还在且口径一致时，前两道门都放行——机器停在
+        # OP_BASELINE 空等一个永远不会来的迁移，而谁都不报错。
         # **基准命令未提案时不派基线**，与采集、精度那两步同一条规则：参数由提案给
         # 的动作，参数没到就不该派——派了也只是把同一个必然失败重复到失败上限。
         #
