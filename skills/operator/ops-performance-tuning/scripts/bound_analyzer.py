@@ -73,8 +73,14 @@ def category_stats(rows: list[dict[str, str]], columns: tuple[str, ...]) -> tupl
     return sum(per_row) / len(per_row), max(per_row)
 
 
-def determine_bound(rows: list[dict[str, str]]) -> dict[str, Any]:
-    """从 PipeUtilization.csv 生成 Bound 候选。"""
+def determine_bound(
+    rows: list[dict[str, str]], *, blocks_per_launch: int | None = None
+) -> dict[str, Any]:
+    """从 PipeUtilization.csv 生成 Bound 候选。
+
+    ``blocks_per_launch``：单次 launch 的 block 行数。聚合多份文件时行数是
+    "份数 × 单份行数"，occupancy 判定的分母用单份——切核数是每次 launch 的事实。
+    """
     means: dict[str, float] = {}
     maxs: dict[str, float] = {}
     for cat, cols in CATEGORY_COLUMNS.items():
@@ -110,12 +116,14 @@ def determine_bound(rows: list[dict[str, str]]) -> dict[str, Any]:
             "存在核间长尾嫌疑，按 diagnose-occupancy.md 核对各 block 行"
         )
 
-    # occupancy 可疑：block 行数少
-    if 0 < len(rows) < 16:
+    # occupancy 可疑：block 行数少（聚合多份时按单次 launch 的行数判）
+    block_rows = blocks_per_launch if blocks_per_launch is not None else len(rows)
+    if 0 < block_rows < 16:
         notes.append(
-            f"PipeUtilization 仅 {len(rows)} 个 block 行；若 OpBasicInfo 的 Block Dim "
-            f"同样远小于 SoC 物理核数（A5 约 {A5_TYPICAL_CORES} AIV / 28 AIC），"
-            "优先按 occupancy（核数不足/切核过少）排查，本工具的 pipe 占比仅统计已活跃核"
+            f"PipeUtilization 单次 launch 仅 {block_rows} 个 block 行；若 OpBasicInfo "
+            f"的 Block Dim 同样远小于 SoC 物理核数（A5 约 {A5_TYPICAL_CORES} AIV / "
+            "28 AIC），优先按 occupancy（核数不足/切核过少）排查，"
+            "本工具的 pipe 占比仅统计已活跃核"
         )
 
     # 优化方向推荐
@@ -169,37 +177,52 @@ def determine_bound(rows: list[dict[str, str]]) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Bound 自动初筛（mean/max 双口径，含 occupancy 提示）")
     parser.add_argument("--csv", default=None, help="msprof PipeUtilization.csv 路径")
-    parser.add_argument("--msprof-dir", default=None, help="msprof 输出目录，自动搜索 **/PipeUtilization.csv")
+    parser.add_argument("--msprof-dir", default=None,
+                        help="msprof 输出目录，自动搜索 **/PipeUtilization*.csv"
+                             "（文件名带时间戳，多份全部聚合）")
     parser.add_argument("--output", required=True, help="bound_report.json 输出路径")
     args = parser.parse_args()
 
     csv_path = args.csv
+    file_rows: list[tuple[Path, list[dict[str, str]]]] = []
     if not csv_path and args.msprof_dir:
-        # 自动搜索 msprof 目录下的 PipeUtilization.csv
+        # 自动搜索 msprof 目录下的 PipeUtilization CSV。msprof 实际文件名带时间戳
+        # （PipeUtilization_<时间戳>.csv，每 launch 一份）——精确名匹配一个都找不到
         msprof_root = Path(args.msprof_dir)
         if not msprof_root.is_dir():
             print(f"ERROR: msprof 目录不存在: {args.msprof_dir}", file=sys.stderr)
             return 1
-        candidates = list(msprof_root.rglob("PipeUtilization.csv"))
+        candidates = sorted(msprof_root.rglob("PipeUtilization*.csv"))
         if not candidates:
-            print(f"ERROR: 在 {args.msprof_dir} 下未找到 PipeUtilization.csv", file=sys.stderr)
-            print("提示: 确保 msprof op 采集时使用了 --aic-metrics=PipeUtilization", file=sys.stderr)
+            print(f"ERROR: 在 {args.msprof_dir} 下未找到 PipeUtilization*.csv", file=sys.stderr)
+            print("提示: msprof 的文件名带时间戳（PipeUtilization_<时间戳>.csv），"
+                  "确认采集目录与 --aic-metrics=PipeUtilization", file=sys.stderr)
             return 1
         # 优先选 roofline 目录下的
         roofline = [c for c in candidates if "roofline" in str(c).lower()]
-        chosen = roofline[0] if roofline else candidates[0]
-        csv_path = str(chosen)
-        print(f"自动选择: {csv_path}")
-    if not csv_path:
-        print("ERROR: 必须提供 --csv 或 --msprof-dir", file=sys.stderr)
-        return 1
-    if not Path(csv_path).is_file():
-        print(f"ERROR: CSV 文件不存在: {csv_path}", file=sys.stderr)
-        return 1
+        chosen = roofline if roofline else candidates
+        print(f"自动选择 {len(chosen)} 份: {chosen[0]}"
+              + (f" 等 {len(chosen) - 1} 份" if len(chosen) > 1 else ""))
+        for path in chosen:
+            file_rows.append((path, load_csv(str(path))))
+    if not file_rows:
+        if not csv_path:
+            print("ERROR: 必须提供 --csv 或 --msprof-dir", file=sys.stderr)
+            return 1
+        if not Path(csv_path).is_file():
+            print(f"ERROR: CSV 文件不存在: {csv_path}", file=sys.stderr)
+            return 1
+        file_rows.append((Path(csv_path), load_csv(csv_path)))
 
-    rows = load_csv(csv_path)
-    result = determine_bound(rows)
-    result["source_file"] = str(Path(csv_path).resolve())
+    # 每 launch 一份文件（真机 MemoryDetail 采集 50 份）：同一 kernel 的重复采样，
+    # 聚合全部再算 mean/max——挑单份等于丢样本，而"挑哪一份"本身就是一个需要
+    # 辩护的决定。occupancy 判定的分母仍是单次 launch 的 block 行数
+    rows = [row for _, fr in file_rows for row in fr]
+    per_launch_blocks = len(file_rows[0][1]) if file_rows else 0
+    result = determine_bound(rows, blocks_per_launch=per_launch_blocks)
+    result["source_files"] = [str(p.resolve()) for p, _ in file_rows]
+    if len(file_rows) == 1:
+        result["source_file"] = result["source_files"][0]
 
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)

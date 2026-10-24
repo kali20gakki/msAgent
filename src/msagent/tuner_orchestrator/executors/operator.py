@@ -545,8 +545,9 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """采集算子级性能数据（``msprof op`` 上板，或 simulator）。
 
     入：``context.task.params`` 需含 ``op``；支持 ``args``（采集参数，来自
-    ``op.plan`` 的提案）、``mode``（``device`` / ``simulator``）、``round_no``。
-    出：成功时产物目录为 ``tuning/<op>/msopprof/``。
+    ``op.plan`` 的提案）、``mode``（``device`` / ``simulator``，缺省 device）、
+    ``round_no``。出：成功时产物为 ``tuning/<op>/msopprof/manifest.json``
+    （采集 CSV 的清单；CSV 本体同目录）。
 
     **采集参数可由 agent 提案，执行权在代码。** 这是度量主权在采集这一环的落点：
     提案能决定用哪组 shape、采哪些指标，决定不了"自己跑一次采集"——那样采出来的
@@ -571,7 +572,9 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # command——真机两轮提案的自然产出都是"说明键 + 一条整串命令行"，唯一可执行
     # 的内容是那条命令（含 env 前缀与 &&，必须过 shell）。此前只认列表，真机上
     # agent 连提两轮字典形态，拒收换来的只是多一轮往返而不是更好的参数
-    mode = str(params.get("mode", "device"))
+    # plan 没写 mode 时派发侧落下的是显式 None（键在值空），get 的缺省不触发——
+    # 真机 metrics 里落过 mode="None"。``or`` 兜底：None 与缺键都落 device
+    mode = str(params.get("mode") or "device")
     argv, form_error = msopprof_argv(extra, mode)
     if form_error:
         return failed(form_error, ERROR_CONTRACT)
@@ -599,7 +602,7 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 这里就判失败，不记成功——记了成功会被幂等复用，重收集原样复用空结果，
     # OT-3 只能一遍遍拒绝同一份空。交付件的**质量**（列全不全、指标够不够）仍归
     # OT-3 判：那类失败每次重收集都有意义，而"一个 CSV 都没有"重试也不会变好
-    produced = sorted(p.name for p in output_dir.rglob("*.csv"))
+    produced = sorted(output_dir.rglob("*.csv"))
     if not produced:
         return failed(
             "msprof 退出码 0 但采集目录没有任何 CSV——退出码不可信（真机验出"
@@ -607,9 +610,31 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "命令行与 msprof 的报错",
             ERROR_SCRIPT,
         )
-    rel = output_dir.relative_to(deps.run_dir).as_posix()
+    # **产物登记只认文件**（store.register 对目录抛 FileNotFoundError）。此前
+    # 声明的是目录本身，真机上 400 份 CSV 明明采到了、任务却按 missing_artifact
+    # 记败——与"零 CSV 判失败"两头堵。落一份清单文件并声明它：清单即交付件的
+    # 摘要，可 hash 可对账；清单与成功判据出自同一份 glob，两处口径不会漂
+    manifest = output_dir / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "csv_files": [
+                    {
+                        "name": p.relative_to(output_dir).as_posix(),
+                        "bytes": p.stat().st_size,
+                    }
+                    for p in produced
+                ],
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rel = manifest.relative_to(deps.run_dir).as_posix()
     return succeeded(
-        artifacts=[artifact(f"{rel}/", "op_msopprof")],
+        artifacts=[artifact(rel, "op_msopprof")],
         metrics={"mode": mode, "csv_files": len(produced)},
     )
 

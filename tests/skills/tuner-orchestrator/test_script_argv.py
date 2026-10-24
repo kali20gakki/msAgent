@@ -39,6 +39,9 @@ OP = "demo_op"
 # 基准命令的输出：耗时要能被 timing_regex 读出来（result_saver 只记录不测量）
 BENCH_STDOUT = "kernel_avg_us=336.6\n"
 
+# "参数里没有这个键"与"键在值是 None"是两回事（后者正是派发侧 plan.get 的产物）
+_UNSET = object()
+
 
 @dataclass
 class Recorder:
@@ -327,7 +330,7 @@ def test_delta_report_math_follows_the_direction(tmp_path):
 # ------------------------------------------------- msopprof 的两道假成功闸
 
 
-def _msopprof_run(tmp_path, *, args, with_csv: bool):
+def _msopprof_run(tmp_path, *, args, with_csv: bool, mode=_UNSET):
     """出：(执行结果, 命令记录)。``with_csv`` 预摆一份采集 CSV 模拟 msprof 产出。"""
     run_dir = tmp_path / "tuner-probe"
     run_dir.mkdir(parents=True)
@@ -340,11 +343,10 @@ def _msopprof_run(tmp_path, *, args, with_csv: bool):
     recorder = Recorder()
     deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
     deps.scripts = recorder  # type: ignore[assignment]
-    task = Task(
-        task_id="op.msopprof",
-        kind="op.msopprof",
-        params={"op": OP, "round_no": 1, "args": args},
-    )
+    params = {"op": OP, "round_no": 1, "args": args}
+    if mode is not _UNSET:
+        params["mode"] = mode
+    task = Task(task_id="op.msopprof", kind="op.msopprof", params=params)
     result = op_exec.msopprof(RunnerContext(task=task, run_dir=run_dir), deps)
     return result, recorder
 
@@ -418,3 +420,79 @@ def test_msopprof_succeeds_when_csv_is_produced(tmp_path):
     assert result.ok, result.error
     assert result.metrics["csv_files"] >= 1
     assert result.artifacts, "成功必须声明交付件"
+
+
+def test_msopprof_declares_a_manifest_not_the_directory(tmp_path):
+    """产物声明是清单文件，不是目录——store.register 只认文件。
+
+    真机形状：400 份 CSV 明明采到了（92.56 秒真跑），任务却按 missing_artifact
+    记败——与"零 CSV 判失败"两头堵，两条路都到不了成功。清单与成功判据出自
+    同一份 glob，两处口径不会漂。
+    """
+    result, _ = _msopprof_run(
+        tmp_path, args=["--kernel-name", OP], with_csv=True
+    )
+    assert result.ok, result.error
+    collect = tmp_path / "tuner-probe" / "round-1" / "tuning" / OP / "msopprof"
+    declared = result.artifacts[0]["path"]
+    assert declared.endswith("msopprof/manifest.json"), "声明的是清单文件"
+    assert (tmp_path / "tuner-probe" / declared).is_file(), (
+        "声明的路径必须是已存在的文件——目录会在这里被记成 missing_artifact"
+    )
+    manifest = json.loads((collect / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["csv_files"][0]["name"] == "PipeUtilization.csv"
+    assert manifest["csv_files"][0]["bytes"] > 0
+
+
+def test_msopprof_falls_back_to_device_when_the_plan_leaves_mode_none(tmp_path):
+    """plan 没写 mode 时派发侧落的是显式 None——metrics 里不该出现 "None"。
+
+    ``get`` 的缺省只在键缺席时触发，键在值空就漏过去；``str(None)`` 是 "None"，
+    一个既非 device 也非 simulator 的词表外值。
+    """
+    result, _ = _msopprof_run(
+        tmp_path, args=["--kernel-name", OP], with_csv=True, mode=None
+    )
+    assert result.ok, result.error
+    assert result.metrics["mode"] == "device"
+
+
+def test_bound_analyzer_finds_timestamped_piputilization_files(tmp_path):
+    """分析器认 msprof 的真实文件名（带时间戳）并聚合多份——真跑脚本。
+
+    真机形状：msprof 写 ``PipeUtilization_<时间戳>.csv``（MemoryDetail 每 launch
+    一份，50 份），而分析器精确名匹配 ``PipeUtilization.csv``——名字永远对不上，
+    bound_analyze 三连败。此前这脚本从未对过真实 msprof 输出。
+    """
+    msprof_dir = tmp_path / "msopprof"
+    msprof_dir.mkdir()
+    for index, stamp in enumerate(
+        ("20261025T010101Z", "20261025T010102Z", "20261025T010103Z")
+    ):
+        (msprof_dir / f"PipeUtilization_{stamp}.csv").write_text(
+            "aiv_mte3_ratio,aiv_scalar_ratio\n"
+            "0.82,0.11\n"
+            "0.80,0.10\n",
+            encoding="utf-8",
+        )
+    output = tmp_path / "bound_report.json"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SKILL_SCRIPTS / "bound_analyzer.py"),
+            "--msprof-dir",
+            str(msprof_dir),
+            "--output",
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert len(report["source_files"]) == 3, "三份全部聚合，不挑单份"
+    assert report["row_count"] == 6, "3 份 × 2 个 block 行"
