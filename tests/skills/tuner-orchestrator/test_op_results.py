@@ -24,7 +24,26 @@ from pathlib import Path
 
 from msagent.tuner_orchestrator.phases import op_machine as om
 
+from test_coordinator import FakeScripts
+
 OP = "demo_op"
+
+
+class RecordingBenchScripts(FakeScripts):
+    """记录 ``_executor`` 收到的每次 argv，并回一行可读耗时。
+
+    耗时无条件回：两个用例的回归力都在 argv 的精确断言上（字符串形态必须是
+    ``bash -c`` 包裹、列表形态必须原样），不靠耗时缺席来报警。
+    ``run``（result_saver 走它）沿用假件缺省：未预设即成功。
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.argv: list[list[str]] = []
+
+    def _executor(self, command, *, cwd, env, timeout):
+        self.argv.append(list(command))
+        return 0, "kernel_avg_us=42.5\n", ""
 
 
 def result(path: Path, variant: str, us: float, *, precision: str = "pass") -> None:
@@ -587,6 +606,73 @@ def test_scope_is_written_only_after_a_successful_measurement(tmp_path):
     result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
     assert result.ok is False
     assert not (run_dir / "round-1" / "tuning" / OP / "scope.json").exists()
+
+
+def test_baseline_runs_a_string_command_through_the_shell(tmp_path):
+    """字符串形态的基准命令过 shell 执行，不被逐字符拆开。
+
+    真机第三次阻塞的根因：op.plan 提的 ``benchmark_command`` 天然是一条 shell
+    命令行（含 ``&&`` 与 ``$VAR``），而 ``_measure`` 对它做 for 迭代——字符串迭代
+    产出单个字符，argv 首项成了 ``'b'``，subprocess 报 ``FileNotFoundError: 'b'``、
+    elapsed 0.0s 连崩三次转阻塞（异常在写日志前抛出，连 bench log 都不留）。
+    命令串里的 shell 语法必须经 shell 解释，故走 ``bash -c``。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    scripts = RecordingBenchScripts()
+    deps = ExecutorDeps(
+        run_dir=run_dir, scripts=scripts, http_post=lambda url, timeout: 200
+    )
+    command = "PY=python && $PY bench.py && echo kernel_avg_us=42.5"
+    task = Task(
+        task_id="t",
+        kind="op.baseline",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "shapes_topn": [["8,157", "int64"]],
+            "soc": "a2",
+            "benchmark_command": command,
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
+        },
+    )
+    result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    assert scripts.argv == [["bash", "-c", command]]
+    assert result.metrics["kernel_avg_us"] == 42.5
+
+
+def test_baseline_runs_a_list_command_as_is(tmp_path):
+    """列表形态的基准命令是现成 argv，原样执行——修复不该顺手改变它。"""
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    scripts = RecordingBenchScripts()
+    deps = ExecutorDeps(
+        run_dir=run_dir, scripts=scripts, http_post=lambda url, timeout: 200
+    )
+    task = Task(
+        task_id="t",
+        kind="op.baseline",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "shapes_topn": [["8,157", "int64"]],
+            "soc": "a2",
+            "benchmark_command": ["python", "bench.py"],
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
+        },
+    )
+    result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    assert scripts.argv == [["python", "bench.py"]]
 
 
 def test_locate_requires_the_source_of_the_shapes(tmp_path):

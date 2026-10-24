@@ -119,7 +119,14 @@ def _measure(
             f"给 {' 或 '.join(TIMING_READERS)} 之一（前者取第一个捕获组）"
         )
 
-    argv = [str(item) for item in command]
+    if isinstance(command, str):
+        # 提案的天然形态是一条 shell 命令行（含 && 与 $VAR，须过 shell 解释）。
+        # 直接迭代字符串会把每个字符当一项 argv——真机上程序名成了 'b'，
+        # FileNotFoundError 连崩三次转阻塞（elapsed 0.0s，异常在写日志前抛出）。
+        # 列表形态是现成 argv，原样执行
+        argv = ["bash", "-c", command]
+    else:
+        argv = [str(item) for item in command]
     # **交叉验证：这次测量 import 到的实现，必须就是要改的那棵树。** 部署侧那台机上
     # vllm-ascend 是 editable 安装且 ``import`` 直接解析到工程仓——这本来是对的；但
     # editable 的实现方式（finder）换过、路径配错过、副本装过，任何一种都会让改动落
