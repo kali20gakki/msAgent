@@ -854,6 +854,172 @@ def test_baseline_runs_a_list_command_as_is(tmp_path):
     assert scripts.argv == [["python", "bench.py"]]
 
 
+def test_accuracy_runs_a_string_command_through_the_shell(tmp_path):
+    """字符串形态的精度命令过 shell 执行——含 env 前缀的整串不是程序名。
+
+    真机 op.accuracy 三连败熔断的根因（该阶段首次真机执行）：命令串带
+    ``ASCEND_RT_VISIBLE_DEVICES`` 前缀，整串被当成 argv[0]，
+    ``FileNotFoundError: 'ASCEND_RT_VISIBLE_DEVICES=2 /usr/local/…/python3 …'``。
+    ``_measure`` 同文件早写过这条教训，这里补上同一半。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    scripts = RecordingBenchScripts()
+    deps = ExecutorDeps(
+        run_dir=run_dir, scripts=scripts, http_post=lambda url, timeout: 200
+    )
+    command = "PY=python3 && $PY accuracy_token_bincounts.py && echo done"
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "command": command,
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    assert scripts.argv == [["bash", "-c", command]]
+    assert result.metrics["accuracy_pass"] is True
+
+
+def test_accuracy_refuses_a_command_pinned_outside_the_run_cards(tmp_path):
+    """精度命令把卡钉在 run 分配之外时拦下，不照跑也不改写。
+
+    真机 plan 带的精度命令钉了卡 2（那张卡上有别人 18.6GB 的常驻服务），而本
+    run 的 bench 走配置解析的卡 4。照跑挤的是别人的任务；静默改写把分歧藏
+    起来，下一次提案还会带。拦下并说清：去掉前缀，卡由控制面注入。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    scripts = RecordingBenchScripts()
+    deps = ExecutorDeps(
+        run_dir=run_dir, scripts=scripts, http_post=lambda url, timeout: 200
+    )
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "npu_devices": "4",
+            "command": "ASCEND_RT_VISIBLE_DEVICES=2 /usr/local/bin/python3 acc.py",
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert "ASCEND_RT_VISIBLE_DEVICES" in (result.error or "")
+    assert "4" in (result.error or "")  # 说清本 run 分到的是哪张卡
+    assert scripts.argv == [], "分配外的卡钉必须拦在执行之前"
+
+
+def test_a_card_pin_within_the_allocation_runs(tmp_path):
+    """钉在分配之内（多卡 run 里选一张）不拦——那是提案在范围内的选择。"""
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    scripts = RecordingBenchScripts()
+    deps = ExecutorDeps(
+        run_dir=run_dir, scripts=scripts, http_post=lambda url, timeout: 200
+    )
+    command = "ASCEND_RT_VISIBLE_DEVICES=2 /usr/local/bin/python3 acc.py"
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "npu_devices": "2,4",
+            "command": command,
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    assert scripts.argv == [["bash", "-c", command]]
+
+
+def test_a_benchmark_pinned_outside_the_run_cards_is_refused(tmp_path):
+    """基准命令同款卡钉门——计时跑在别人的卡上，挤别人之外数字也不可信。"""
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    scripts = RecordingBenchScripts()
+    deps = ExecutorDeps(
+        run_dir=run_dir, scripts=scripts, http_post=lambda url, timeout: 200
+    )
+    task = Task(
+        task_id="t",
+        kind="op.baseline",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "shapes_topn": [["8,157", "int64"]],
+            "soc": "a2",
+            "npu_devices": "4",
+            "benchmark_command": (
+                "ASCEND_RT_VISIBLE_DEVICES=2 /usr/local/bin/python3 bench.py"
+            ),
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
+        },
+    )
+    result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert "ASCEND_RT_VISIBLE_DEVICES" in (result.error or "")
+    assert scripts.argv == [], "分配外的卡钉必须拦在执行之前"
+
+
+def test_a_collection_command_pinned_outside_the_run_cards_is_refused(tmp_path):
+    """字典形态的采集命令同款卡钉门——env 前缀同样会盖掉 run 的分配卡。"""
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    scripts = RecordingBenchScripts()
+    deps = ExecutorDeps(
+        run_dir=run_dir, scripts=scripts, http_post=lambda url, timeout: 200
+    )
+    task = Task(
+        task_id="t",
+        kind="op.msopprof",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "npu_devices": "4",
+            "args": {
+                "command": (
+                    "ASCEND_RT_VISIBLE_DEVICES=2 msprof op --output /tmp/x"
+                    " --kernel-name demo"
+                ),
+                "说明": "真机提案的字典形态：说明键 + 一条整串命令行",
+            },
+        },
+    )
+    result = op_exec.msopprof(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert "ASCEND_RT_VISIBLE_DEVICES" in (result.error or "")
+    assert scripts.argv == [], "分配外的卡钉必须拦在执行之前"
+
+
 def _baseline_with(tmp_path: Path, name: str, **extra):
     """出：跑一次 op.baseline 的结果与 run 目录。``extra`` 并进任务参数。"""
     from msagent.tuner_orchestrator.executors import operator as op_exec

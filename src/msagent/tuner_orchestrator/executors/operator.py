@@ -129,6 +129,14 @@ def _measure(
         # 直接迭代字符串会把每个字符当一项 argv——真机上程序名成了 'b'，
         # FileNotFoundError 连崩三次转阻塞（elapsed 0.0s，异常在写日志前抛出）。
         # 列表形态是现成 argv，原样执行
+        pin = _foreign_card_pin(command, params)
+        if pin:
+            return None, (
+                f"基准命令把可见卡钉在 {pin}，而本 run 分到的是 "
+                f"{params.get('npu_devices')}——提案不得复述卡号，卡由控制面按 run "
+                "配置注入。跑在分配外的卡上挤的是别人的任务，而且那份计时数也不可"
+                "信（别人的负载在同一张卡上）；去掉 ASCEND_RT_VISIBLE_DEVICES 前缀重提"
+            )
         argv = ["bash", "-c", command]
     else:
         argv = [str(item) for item in command]
@@ -323,6 +331,33 @@ def _device_env(params: dict[str, Any]) -> dict[str, str] | None:
     import os
 
     return {**os.environ, NPU_VISIBLE_ENV: devices}
+
+
+# 字符串命令里钉可见卡的形态：``VAR=value`` 赋值（前缀、``export`` 后、``&&`` 之后
+# 的任意位置都算）。列表形态不查——execve 不解释 argv 里的 ``VAR=``，它只会把整串
+# 当程序名报 FileNotFoundError，钉不进去。
+_CARD_PIN_RE = re.compile(rf"\b{NPU_VISIBLE_ENV}=(\S+)")
+
+
+def _foreign_card_pin(command: str, params: dict[str, Any]) -> str | None:
+    """字符串命令钉的可见卡是否落在 run 分配之外；在外返回钉的值（同文件三处共用）。
+
+    ``VAR=value cmd`` 是 shell 的逐命令赋值，会盖掉继承的环境——``_device_env``
+    注入的 run 分配卡被提案复述的卡号顶掉，命令就跑在分配外的卡上（后果见
+    NPU_VISIBLE_ENV 注释：不是我们失败，是别人的任务被挤掉）。**拦下而不静默
+    改写**：改写把分歧藏起来，下一次提案还会带；说清了，提案去掉前缀即可——
+    卡由控制面按 run 配置注入。钉在分配之内（多卡 run 里选一张）不拦：那是提案
+    在分配范围内的选择。配置没解析出卡号时不判：没有事实可对照。
+    """
+    allocation = str(params.get("npu_devices") or "").strip()
+    if not allocation:
+        return None
+    allowed = {card.strip() for card in allocation.split(",") if card.strip()}
+    for pin in _CARD_PIN_RE.findall(command):
+        pinned = {card.strip() for card in pin.split(",") if card.strip()}
+        if pinned - allowed:
+            return pin
+    return None
 
 
 def _import_mismatch(deps: ExecutorDeps, params: dict[str, Any]) -> str | None:
@@ -594,6 +629,19 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     argv, form_error = msopprof_argv(extra, mode)
     if form_error:
         return failed(form_error, ERROR_CONTRACT)
+    if isinstance(extra, dict):
+        # 字典形态的 command 也是一条 shell 命令行，env 前缀同样会盖掉 run 的
+        # 分配卡——与基准、精度两处同一道门（真机 plan 带的精度命令就钉过分配外
+        # 的卡 2，那里有别人的常驻服务）
+        pin = _foreign_card_pin(str(extra.get("command") or ""), params)
+        if pin:
+            return failed(
+                f"采集命令把可见卡钉在 {pin}，而本 run 分到的是 "
+                f"{params.get('npu_devices')}——提案不得复述卡号，卡由控制面按 run "
+                "配置注入。跑在分配外的卡上挤的是别人的任务；去掉 "
+                "ASCEND_RT_VISIBLE_DEVICES 前缀重提",
+                ERROR_CONTRACT,
+            )
 
     output_dir = base / "msopprof"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -721,9 +769,26 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     round_dir = base / "rounds" / str(params.get("edit_round", 1))
     round_dir.mkdir(parents=True, exist_ok=True)
-    argv = command if isinstance(command, list) else [str(command)]
+    if isinstance(command, str):
+        # 提案的天然形态是一条 shell 命令行（含 env 前缀与 &&，须过 shell 解释）。
+        # 此前把整串当 argv[0]——真机 op.accuracy 三连败熔断：
+        # FileNotFoundError: 'ASCEND_RT_VISIBLE_DEVICES=2 /usr/local/…/python3 …'。
+        # _measure 同文件早写过这条教训（字符串命令过 bash -c），这里没跟上，
+        # "同一教训修一半"的第四次。列表形态是现成 argv，原样执行
+        pin = _foreign_card_pin(command, params)
+        if pin:
+            return failed(
+                f"精度命令把可见卡钉在 {pin}，而本 run 分到的是 "
+                f"{params.get('npu_devices')}——提案不得复述卡号，卡由控制面按 run "
+                "配置注入。跑在分配外的卡上挤的是别人的任务；去掉 "
+                "ASCEND_RT_VISIBLE_DEVICES 前缀重提",
+                ERROR_CONTRACT,
+            )
+        argv = ["bash", "-c", command]
+    else:
+        argv = [str(item) for item in command]
     returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 工程自带命令
-        [str(item) for item in argv],
+        argv,
         cwd=params.get("cwd"),
         env=_device_env(params),
         timeout=int(params.get("timeout_sec", 3600)),

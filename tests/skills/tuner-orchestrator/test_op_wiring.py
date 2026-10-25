@@ -813,6 +813,29 @@ def test_a_missing_scope_with_a_plan_reopens_the_baseline(tmp_path):
         coordinator.close()
 
 
+def test_a_caliber_reset_leaves_an_audit_event(tmp_path):
+    """口径拨回经事件落盘——迁移表里的边有 op_decision，这条外来失效边也该有名字。
+
+    真机 f3ed33d 恢复时 OP_PROFILE→OP_BASELINE 静默发生（只改状态文件），审计
+    只能靠对照 op-r1.json 的写入时间线倒推。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    _write(
+        run_dir / "state" / "op-r1.json",
+        {"op_state": om.OP_PROFILE, "edit_round": 3, "profile_retries": 2},
+    )
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._op_facts(1)  # noqa: SLF001
+        events = coordinator.store.events(event_type="op_caliber_reset")
+        assert events, "拨回必须留事件"
+        assert events[-1]["payload"]["from"] == om.OP_PROFILE
+        assert events[-1]["payload"]["to"] == om.OP_BASELINE
+    finally:
+        coordinator.close()
+
+
 def test_a_baseline_result_taken_off_the_shelf_is_remeasured(tmp_path):
     """盘上没有基线读数时重派——量尺下架而口径记录还在的恢复路径。
 

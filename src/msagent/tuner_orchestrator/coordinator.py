@@ -1138,10 +1138,20 @@ class Coordinator:
 
         if state.get("op_state") in (om.OP_BASELINE, om.ACCEPT, om.REJECT):
             return state
+        previous = state.get("op_state")
         state["op_state"] = om.OP_BASELINE
         state["edit_round"] = 1
         state["profile_retries"] = 0
         self._write_op_state(round_no, state)
+        # 与其他迁移一样经事件落盘：迁移表里的边有 op_decision 可复算，这条外来
+        # 失效边也该有名字。此前只改状态文件——真机 f3ed33d 恢复时 OP_PROFILE→
+        # OP_BASELINE 静默发生，审计只能靠对照 op-r1.json 的写入时间线倒推。
+        self.store.append_event(
+            "op_caliber_reset",
+            {"from": previous, "to": om.OP_BASELINE, "edit_round": 1},
+            phase=pm.OPERATOR_TUNING,
+            round_no=round_no,
+        )
         return state
 
     def _sync_collect_signature(
