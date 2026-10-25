@@ -70,6 +70,11 @@ _OP_PLANNER_KEYS: frozenset[str] = frozenset(
         "op_iteration_state",
         "op_baseline_stale",
         "op_refusal",
+        # 派发门的产物背书（op.accuracy/op.perf 的"记录 AND 产物"合取项）：
+        # 不进白名单门就只看得到任务表，记录与产物脱钩的死锁正是这么来的。
+        # 名字带 op_ 前缀是白名单纪律：不与阶段级同名事实撞车
+        "op_accuracy_pass",
+        "op_perf_measured",
     }
 )
 
@@ -1113,6 +1118,10 @@ class Coordinator:
         facts["op_edit_round"] = int(state.get("edit_round") or 1)
         facts["op_profile_retries"] = int(state.get("profile_retries") or 0)
         facts["op_plan"] = plan or {}
+        # 派发门的产物背书，转成带前缀的别名进白名单（freeze 词汇表归转移门，
+        # 阶段级输入归派发门——两个消费方，两套名字，同一份事实）
+        facts["op_accuracy_pass"] = facts.get("accuracy_pass")
+        facts["op_perf_measured"] = facts.get("perf_measured")
         # 基线口径是否与提案脱节：OP_BASELINE 的规划分支据它越过 done("op.baseline")
         # 重派基线（口径记录在 scope.json，done() 只知道"成功过"，不知道量的是什么）
         facts["op_baseline_stale"] = baseline_stale

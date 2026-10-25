@@ -990,8 +990,10 @@ def stop_eval(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """判定是否已达停止准则。
 
     入：``context.task.params`` 需含 ``op`` 与 ``state``（各轮迭代状态，schema 见
-    ``stop_condition_eval.py``）；支持 ``config``、``round_no``。
-    出：成功时产物为 ``tuning/<op>/stop_verdict.json``。
+    ``stop_condition_eval.py``）；支持 ``config``、``round_no``、``edit_round``
+    （落盘进 verdict 的纪元键）。
+    出：成功时产物为 ``tuning/<op>/stop_verdict.json``，含脚本结论与
+    ``state_sha256``/``edit_round`` 两个键控章。
 
     **停止准则由脚本判，不由提案判。** 它决定"还要不要再试一轮"，而这件事由提议方
     判定等于让它自己决定何时收手。
@@ -1026,6 +1028,14 @@ def stop_eval(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not isinstance(verdict, dict):
         return failed(f"停止准则未产出结论：{result.error_summary()}", ERROR_SCRIPT)
 
+    # 盖上"这份结论判的是哪一份状态"：freeze 按 state_sha256 对账，翻轮或同轮
+    # 重测后的旧 verdict 不再顶转移门（键控思想同拒收的 plan_sha256）
+    verdict["state_sha256"] = om.state_digest(state)
+    verdict["edit_round"] = int(params.get("edit_round") or 0)
+    output.write_text(
+        json.dumps(verdict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
     rel = output.relative_to(deps.run_dir).as_posix()
     return succeeded(
         artifacts=[artifact(rel, "op_stop_verdict")],
@@ -1038,8 +1048,10 @@ def critic(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """同步调用独立审查，落 verdict。
 
     入：``context.task.params`` 需含 ``op``；支持 ``evidence``（传给审查者的证据
-    路径列表，缺省按约定位置组装）、``timeout_sec``、``round_no``。
-    出：成功时产物为 ``tuning/<op>/critic.json``，含 ``verdict`` 与 ``rationale``。
+    路径列表，缺省按约定位置组装）、``timeout_sec``、``round_no``、``edit_round``
+    （落盘进 verdict 的纪元键）。
+    出：成功时产物为 ``tuning/<op>/critic.json``，含 ``verdict``、``rationale``
+    与 ``edit_round`` 键控章。
 
     **拿不到结论按 reject 落盘，而不是判任务失败。** 没有 verdict 时 OT-8 不放行，
     若此处判失败，表现会变成"任务失败"而非"审查未通过"——两者的处置完全不同。
@@ -1097,6 +1109,9 @@ def critic(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             f"原说明：{payload['rationale']}"
         )
         payload["verdict"] = "reject"
+
+    # 审查结论属于某一轮：盖上轮次，freeze 对账——翻轮后旧 verdict 不顶 OT-8
+    payload["edit_round"] = int(params.get("edit_round") or 0)
 
     base.mkdir(parents=True, exist_ok=True)
     (base / "critic.json").write_text(

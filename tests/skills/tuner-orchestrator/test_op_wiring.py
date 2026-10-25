@@ -331,8 +331,76 @@ def test_critic_gate_plans_the_review(tmp_path):
 
 
 def test_review_plans_the_stop_evaluation(tmp_path):
-    """OP_REVIEW 派停止准则判定——由脚本判，不由提议方自己决定何时收手。"""
-    assert "op.stop_eval" in planned(tmp_path, op_state=om.OP_REVIEW)
+    """OP_REVIEW 先出对比报告，再派停止准则——由脚本判，不由提议方收手。
+
+    顺序是键控的一部分：停止准则的输入（迭代状态）含各轮对比结论，对比没重算
+    过就先判停止，等于拿旧量测下新结论。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    _review_ready(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        context = _planning_context(coordinator)
+        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.delta_report"]
+
+        # 对比报告按当前两份 result 入账后，停止准则才轮到派
+        _seed_succeeded(
+            coordinator.store,
+            "op.delta_report",
+            {
+                "baseline_result": context.inputs["op_baseline_result"],
+                "after_result": context.inputs["op_after_result"],
+            },
+        )
+        context = _planning_context(coordinator)
+        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.stop_eval"]
+    finally:
+        coordinator.close()
+
+
+def _planning_context(coordinator: Coordinator) -> handlers.PlanContext:
+    """出：该 run 上的规划上下文（每次重取冻结输入，成功记录入账后须重建）。"""
+    inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+    return handlers.PlanContext(
+        coordinator.store,
+        phase=pm.OPERATOR_TUNING,
+        round_no=1,
+        inputs=inputs,
+        resolved={},
+        params=coordinator.params,
+    )
+
+
+def _review_ready(run_dir: Path) -> None:
+    """摆齐 OP_REVIEW 的合法盘面：基线读数 + 当前编辑轮的复测读数。
+
+    不摆的话两份 result 缺失，规划器无从出对比报告——旧代码在这里落穿到
+    停止准则（没对比也判停），那是把"量测还没齐"藏进了停止判定里。
+    """
+    _baseline_done(run_dir)
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
+        / "round1_event_20261021T020000Z.json",
+        {"op": OP, "variant": "round1", "kernel_avg_us": 30.1},
+    )
+
+
+def _seed_succeeded(store: StateStore, kind: str, params: dict) -> str:
+    """入：任务类型与派发参数。出：task_id（已置 succeeded 的任务行）。"""
+    task_id = f"r001-{kind}-{len(store.tasks_by_round(1)) + 1:04d}"
+    store.insert_task(
+        {
+            "task_id": task_id,
+            "kind": kind,
+            "phase": pm.OPERATOR_TUNING,
+            "round_no": 1,
+            "state": "queued",
+            "idempotency_key": task_id,
+            "params": params,
+        }
+    )
+    store.update_task(task_id, state="succeeded", finished_at="2020-01-01T00:00:00+00:00")
+    return task_id
 
 
 def test_nothing_is_planned_without_a_selected_candidate(tmp_path):
@@ -1382,5 +1450,163 @@ def test_a_reset_without_a_pending_edit_touches_nothing(tmp_path):
         assert events, "拨回必须留事件"
         assert "edit_reverted" not in events[-1]["payload"]
         assert "rounds_archived" not in events[-1]["payload"]
+    finally:
+        coordinator.close()
+
+
+# ------------------------------------------------- 完成记录的纪元键控
+#
+# b24d4d3 真机卡死的根因：完成记录（任务表 succeeded 行）与产物脱钩。口径拨回
+# 把旧 rounds/ 归档后，op.accuracy 的成功记录还在、产物已挪走，派发门只看记录
+# → 机器停在 OP_ACCURACY 既不派也不走。转移门按产物判（accuracy_pass），派发门
+# 按记录判——两扇门两把钥匙，本节让它们同源。
+
+
+def test_an_accuracy_record_without_its_artifact_does_not_hold_the_gate(tmp_path):
+    """产物随 rounds/ 归档后，旧 op.accuracy 成功记录不再顶门——重派。"""
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_ACCURACY,
+        plan=dict(PLAN_WITH_BENCH, accuracy_command=["pytest", "-k", OP]),
+    )
+    _baseline_done(run_dir)
+    store = StateStore(run_dir, "tuner-demo")
+    _seed_succeeded(store, "op.accuracy", {"op": OP, "edit_round": 1})
+    store.close()
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        context = _planning_context(coordinator)
+        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.accuracy"]
+
+        # 产物落回当前轮目录：记录与产物重新对上，门关上
+        _write(
+            run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "accuracy.json",
+            {"op": OP, "pass": True},
+        )
+        context = _planning_context(coordinator)
+        assert [task.kind for task in handlers.plan_tasks(context)] == []
+    finally:
+        coordinator.close()
+
+
+def test_a_perf_record_without_its_artifact_does_not_hold_the_gate(tmp_path):
+    """op.perf 同款产物背书——本次 run 它只有失败记录没踩到，重入必踩。"""
+    run_dir = seed(tmp_path, op_state=om.OP_PERF, plan=PLAN_WITH_BENCH)
+    _baseline_done(run_dir)
+    store = StateStore(run_dir, "tuner-demo")
+    _seed_succeeded(store, "op.perf", {"op": OP, "edit_round": 1})
+    store.close()
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        context = _planning_context(coordinator)
+        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.perf"]
+
+        _write(
+            run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "perf.json",
+            {"op": OP, "speedup_pct": 12.5},
+        )
+        context = _planning_context(coordinator)
+        assert [task.kind for task in handlers.plan_tasks(context)] == []
+    finally:
+        coordinator.close()
+
+
+def test_the_delta_report_is_rekeyed_when_the_measured_result_changes(tmp_path):
+    """复测换了结果文件（翻轮或同轮重测），旧对比报告记录对不上即重出。
+
+    多轮编辑是 MAX_EDIT_ROUNDS=8 的主路径：第二轮起若旧记录仍顶门，机器会拿
+    第一轮的 comparison 判第二轮的收益。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    _review_ready(run_dir)
+    store = StateStore(run_dir, "tuner-demo")
+    # 旧记录量的是另一份 after_result（旧轮次的结果文件）
+    _seed_succeeded(
+        store,
+        "op.delta_report",
+        {
+            "baseline_result": "round-1/tuning/demo_op/baseline/baseline_event_old.json",
+            "after_result": "round-1/tuning/demo_op/rounds/1/round1_event_old.json",
+        },
+    )
+    store.close()
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        context = _planning_context(coordinator)
+        tasks = handlers.plan_tasks(context)
+        assert [task.kind for task in tasks] == ["op.delta_report"]
+        # 且这次派的是当前盘面上的那两份 result，不是旧记录里的
+        assert tasks[0].params["after_result"] == context.inputs["op_after_result"]
+        assert tasks[0].params["baseline_result"] == context.inputs["op_baseline_result"]
+    finally:
+        coordinator.close()
+
+
+def test_the_stop_verdict_only_counts_for_the_state_it_judged(tmp_path):
+    """stop_verdict 按迭代状态摘要对账：换轮/重测后旧 verdict 视同不存在。
+
+    转移门读 ``stop_action``——不键控的话，多轮循环里机器会在再入的 OP_REVIEW
+    上拿着上一轮的结论直接走人，重判根本不会发生。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    _review_ready(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        # 转移门消费的是 _op_facts 的未过滤事实（_freeze 按白名单裁剪）
+        inputs = coordinator._op_facts(1)  # noqa: SLF001
+        verdict_path = run_dir / "round-1" / "tuning" / OP / "stop_verdict.json"
+
+        # 无键的旧文件：对不上账，视同不存在（重跑一次脚本的代价远小于拿旧结论）
+        _write(verdict_path, {"action": "continue", "reason": "带内"})
+        assert coordinator._op_facts(1)["stop_verdict_present"] is False  # noqa: SLF001
+
+        # 盖上当前状态的摘要：verdict 生效
+        _write(
+            verdict_path,
+            {
+                "action": "continue",
+                "reason": "带内",
+                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
+                "edit_round": 1,
+            },
+        )
+        fresh = coordinator._op_facts(1)  # noqa: SLF001
+        assert fresh["stop_verdict_present"] is True
+        assert fresh["stop_action"] == "continue"
+
+        # 同轮重测换了结果文件：迭代状态变了，旧 verdict 不再顶门
+        _write(
+            run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
+            / "round1_event_20261021T030000Z.json",
+            {"op": OP, "variant": "round1", "kernel_avg_us": 28.7},
+        )
+        assert coordinator._op_facts(1)["stop_verdict_present"] is False  # noqa: SLF001
+    finally:
+        coordinator.close()
+
+
+def test_the_critic_verdict_only_counts_for_its_edit_round(tmp_path):
+    """critic 结论属于某一轮：翻轮后旧 verdict 不顶 OT-8，重审。"""
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2)
+    _baseline_done(run_dir)
+    store = StateStore(run_dir, "tuner-demo")
+    _seed_succeeded(store, "op.critic", {"op": OP, "edit_round": 1})
+    store.close()
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        context = _planning_context(coordinator)
+        tasks = handlers.plan_tasks(context)
+        assert [task.kind for task in tasks] == ["op.critic"]
+        # 派出的任务带上当前轮次——执行器落盘盖章用
+        assert tasks[0].params["edit_round"] == 2
+
+        # 审查记录属于当前轮：门关上
+        _seed_succeeded(coordinator.store, "op.critic", {"op": OP, "edit_round": 2})
+        context = _planning_context(coordinator)
+        assert [task.kind for task in handlers.plan_tasks(context)] == []
     finally:
         coordinator.close()

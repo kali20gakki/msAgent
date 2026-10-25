@@ -44,6 +44,7 @@ __all__ = [
     "freeze_op_inputs",
     "is_legal_op_transition",
     "pending_proposal",
+    "state_digest",
 ]
 
 # ---------------------------------------------------------------- 状态
@@ -96,6 +97,24 @@ MAX_EDIT_ROUNDS = 8
 
 # 采集失败后的重采次数。重采两次仍拿不到交付件，问题不在偶发因素。
 MAX_PROFILE_RETRIES = 2
+
+
+def state_digest(state: Any) -> str:
+    """入：``state`` 停止准则的迭代状态。出：其内容摘要（键排序后序列化取 sha256）。
+
+    停止结论的纪元键。``stop_eval`` 落盘 verdict 时盖上、freeze 对账时重算——
+    两处必须共用本函数，任何一处自算都会让"同一份状态"出现两个摘要。状态相同
+    则结论必然相同（脚本是确定性的），故键控在状态上比控在轮次上更严：同轮
+    重测换了结果文件也会失配，恰是该重判的时机。
+    """
+    import hashlib
+    import json
+
+    try:
+        blob = json.dumps(state or {}, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        blob = repr(state)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 class OpReason:
@@ -183,8 +202,6 @@ def freeze_op_inputs(
         "msopprof_present": _any_csv(base / "msopprof"),
         "bound_present": _nonempty(base / "bound.json"),
         "comparison_present": _nonempty(base / "comparison.md"),
-        "stop_verdict_present": _nonempty(base / "stop_verdict.json"),
-        "critic_present": _nonempty(base / "critic.json"),
     }
 
     bound = _json(base / "bound.json")
@@ -193,16 +210,6 @@ def freeze_op_inputs(
         inputs["bound_kind"] = bound.get("bound")
         inputs["bound_has_evidence"] = bool(bound.get("evidence"))
         inputs["bound_confidence"] = bound.get("confidence")
-
-    stop = _json(base / "stop_verdict.json")
-    if stop is not None:
-        inputs["stop_action"] = stop.get("action")
-        inputs["stop_reason"] = stop.get("reason")
-
-    critic = _json(base / "critic.json")
-    if critic is not None:
-        inputs["critic_verdict"] = critic.get("verdict")
-        inputs["critic_rationale"] = critic.get("rationale")
 
     round_dir = base / "rounds" / f"{edit_round}"
     inputs["patch_present"] = _nonempty(round_dir / "patch.diff")
@@ -229,6 +236,29 @@ def freeze_op_inputs(
     inputs["op_iteration_state"] = _iteration_state(
         base, edit_round=edit_round, goal_pct=(extra or {}).get("op_gain_threshold_pct")
     )
+
+    # 结论类产物带纪元键，键不匹配即视同不存在——转移门与派发门同源键控。
+    # 停止准则的键是迭代状态摘要：翻轮编辑或同轮重测都会改变状态，旧 verdict
+    # 就不再顶 ``stop_verdict_present``（不键控的话，多轮循环里机器会在再入的
+    # OP_REVIEW 上拿着上一轮的结论直接走人，重判根本不会发生）。无键的旧文件
+    # 按对不上账处理——重跑一次停止脚本的代价，远小于拿旧结论当新结论
+    stop = _json(base / "stop_verdict.json")
+    inputs["stop_verdict_present"] = bool(
+        stop is not None
+        and stop.get("state_sha256") == state_digest(inputs["op_iteration_state"])
+    )
+    if inputs["stop_verdict_present"]:
+        inputs["stop_action"] = stop.get("action")
+        inputs["stop_reason"] = stop.get("reason")
+
+    # 审查结论属于某一轮的 comparison：``edit_round`` 对不上即重审
+    critic = _json(base / "critic.json")
+    inputs["critic_present"] = bool(
+        critic is not None and int(critic.get("edit_round") or 0) == edit_round
+    )
+    if inputs["critic_present"]:
+        inputs["critic_verdict"] = critic.get("verdict")
+        inputs["critic_rationale"] = critic.get("rationale")
 
     inputs.update(extra or {})
     return inputs

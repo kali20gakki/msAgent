@@ -129,6 +129,31 @@ class PlanContext:
         ]
         return len(codeid.rows_since(rows, self.code_since))
 
+    def done_with(self, kind: str, matches: dict[str, Any]) -> bool:
+        """入：``kind`` 任务类型、``matches`` 须逐项相等的派发参数。出：是否存在
+        参数匹配的成功记录。
+
+        ``done`` 只知道"成功过"，不知道成功时量的是哪一份产物。口径拨回归档了
+        旧 rounds/、编辑翻了轮、同轮重测换了结果文件——旧成功记录就成了顶住
+        派发门的空账（真机即如此卡死：op.accuracy 的成功记录还在，产物已随
+        rounds/ 挪进归档目录，机器停在 OP_ACCURACY 空转）。此方法按派发时落库
+        的参数比对，与 ``op_baseline_stale``、拒收的 plan_sha256 同一键控思想：
+        **解除只认"量的是当前这一份"**。
+        """
+        from msagent.tuner_orchestrator.tasks.model import Task
+
+        for row in self.store.tasks_by_state("succeeded"):
+            if row.get("phase") != self.phase:
+                continue
+            if int(row.get("round_no") or 0) != self.round_no:
+                continue
+            if row.get("kind") != kind:
+                continue
+            params = Task.from_row(row).params
+            if all(params.get(key) == value for key, value in matches.items()):
+                return True
+        return False
+
     def next_seq(self) -> int:
         """出：本轮内下一个任务的序号（用于生成任务标识）。"""
         return len(self.store.tasks_by_round(self.round_no)) + 1
@@ -575,7 +600,14 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
     if state == om.CANDIDATE_EDIT:
         return []  # 机制选择与写 patch 全是判断类，交提案
 
-    if state == om.OP_ACCURACY and not context.done("op.accuracy"):
+    if state == om.OP_ACCURACY and not (
+        # 完成记录须有产物背书：转移门看 ``accuracy_pass``（产物在不在），派发门
+        # 此前却只看任务表——口径拨回把旧 rounds/ 归档后，记录还在、产物没了，
+        # 机器停在 OP_ACCURACY 既不派也不走（真机 r13/r14 即如此空转）。
+        # ``op_accuracy_pass`` 是它的白名单别名（``_op_facts`` 落）
+        context.done("op.accuracy")
+        and context.inputs.get("op_accuracy_pass") is not None
+    ):
         command = plan.get("accuracy_command")
         if om.pending_proposal(context.inputs, bound_analyzed=False) is not None:
             return []  # 容差只能来自工程现有测试，不替它构造命令
@@ -595,7 +627,13 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
             )
         ]
 
-    if state == om.OP_PERF and not context.done("op.perf"):
+    if state == om.OP_PERF and not (
+        # 与 op.accuracy 同一条产物背书：perf.json 随 rounds/ 归档或轮次翻新后，
+        # 旧成功记录不再顶门（本次 run 的 op.perf 只有失败记录没踩到，重入必踩）。
+        # ``op_perf_measured`` 是 perf_measured 的白名单别名
+        context.done("op.perf")
+        and context.inputs.get("op_perf_measured")
+    ):
         # 与基准/采集/精度同一条"等提案"门，而这里曾是唯一没有门的派发分支：
         # op.perf 的基准命令来自 scope（提案冻结）、工作目录来自 plan，内容被
         # 执行器拒收时（卡钉门等）重派只会重复同一个失败。真机四连败熔断、
@@ -621,9 +659,17 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         ]
 
     if state == om.OP_REVIEW:
-        if not context.done("op.delta_report"):
-            baseline_result = context.inputs.get("op_baseline_result")
-            after_result = context.inputs.get("op_after_result")
+        # 对比报告键控在它量的那两份 result 上：``after_result`` 路径内嵌编辑轮次
+        # 与时间戳，翻轮或同轮重测都会换文件，旧记录对不上即重出。多轮编辑是
+        # MAX_EDIT_ROUNDS=8 的主路径——不键控的话第二轮起机器会拿着第一轮的
+        # comparison 直接判
+        baseline_result = context.inputs.get("op_baseline_result")
+        after_result = context.inputs.get("op_after_result")
+        delta_done = context.done_with(
+            "op.delta_report",
+            {"baseline_result": baseline_result, "after_result": after_result},
+        )
+        if not delta_done:
             if baseline_result and after_result:
                 return [
                     context.task(
@@ -635,17 +681,27 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                         },
                     )
                 ]
+            return []  # 两份 result 还没齐：等，不造
+        # 停止准则跟着对比走：对比重算过，旧 verdict 就不是这份量测的结论
+        # （verdict 文件本身也盖了状态摘要章，转移门同源键控——见 freeze）
         if not context.done("op.stop_eval"):
             return [
                 context.task(
                     "op.stop_eval",
-                    {**base, "state": context.inputs.get("op_iteration_state") or {}},
+                    {
+                        **base,
+                        "edit_round": edit_round,
+                        "state": context.inputs.get("op_iteration_state") or {},
+                    },
                 )
             ]
         return []
 
-    if state == om.CRITIC_GATE and not context.done("op.critic"):
-        return [context.task("op.critic", base)]
+    if state == om.CRITIC_GATE and not context.done_with(
+        # critic 的结论属于某一轮的 comparison——翻轮后旧 verdict 不顶门，重审
+        "op.critic", {"edit_round": edit_round}
+    ):
+        return [context.task("op.critic", {**base, "edit_round": edit_round})]
 
     return []
 

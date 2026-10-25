@@ -1287,3 +1287,67 @@ def test_locate_requires_the_source_of_the_shapes(tmp_path):
     )
     # 来源随候选池保留：事后要能回答"这组 shape 是哪来的"
     assert "bincount.py:110" in pool["candidates"][0]["shapes_source"]
+
+
+# ------------------------------------------------- 结论类产物的纪元章
+#
+# 完成记录与产物脱钩的死锁（b24d4d3 真机）修在派发门与转移门两处，键控章由
+# 执行器落盘：stop_eval 盖状态摘要（换轮/重测即失配），critic 盖编辑轮次。
+
+
+def test_stop_eval_stamps_the_state_it_judged(tmp_path):
+    """verdict 落盘时盖上 state_sha256 与 edit_round——freeze 按它对账。"""
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.phases import op_machine as om
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    tuning = run_dir / "round-1" / "tuning" / OP
+    tuning.mkdir(parents=True)
+    scripts = RecordingBenchScripts()
+    scripts.behaviors["stop_condition_eval.py"] = lambda args, output_path: (
+        json.dump({"action": "continue", "reason": "带内"}, Path(output_path).open("w")),
+        (0, "", ""),
+    )[1]
+    deps = ExecutorDeps(run_dir=run_dir, scripts=scripts)
+    state = {"rounds": [{"round": 1, "delta_pct": -3.1}]}
+    task = Task(
+        task_id="t",
+        kind="op.stop_eval",
+        params={"op": OP, "state": state, "edit_round": 2},
+    )
+
+    result = op_exec.stop_eval(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    verdict = json.loads((tuning / "stop_verdict.json").read_text(encoding="utf-8"))
+    assert verdict["action"] == "continue"  # 脚本结论原样保留
+    assert verdict["state_sha256"] == om.state_digest(state)
+    assert verdict["edit_round"] == 2
+
+
+def test_critic_stamps_its_edit_round(tmp_path):
+    """critic verdict 落盘时盖上 edit_round——翻轮后旧 verdict 不顶 OT-8。"""
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    tuning = run_dir / "round-1" / "tuning" / OP
+    tuning.mkdir(parents=True)
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=RecordingBenchScripts(),
+        critic=lambda evidence, timeout: {"verdict": "approve", "rationale": "收益真实"},
+    )
+    task = Task(
+        task_id="t",
+        kind="op.critic",
+        params={"op": OP, "edit_round": 3},
+    )
+
+    result = op_exec.critic(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    verdict = json.loads((tuning / "critic.json").read_text(encoding="utf-8"))
+    assert verdict["verdict"] == "approve"
+    assert verdict["edit_round"] == 3
