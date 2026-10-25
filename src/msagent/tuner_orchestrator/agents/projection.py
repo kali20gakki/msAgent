@@ -269,18 +269,33 @@ def _pending(
     proj.op_state = str(op_state.get("op_state") or om.OP_BASELINE)
 
     op = str((proj.selected or {}).get("op") or "")
-    plan = _json(run_dir / f"round-{round_no}" / "tuning" / op / "plan.json") if op else None
+    plan_path = run_dir / f"round-{round_no}" / "tuning" / op / "plan.json"
+    plan = _json(plan_path) if op else None
 
     analyzed = False
+    refusal = None
     if store is not None:
         analyzed = any(
             row.get("kind") == "op.bound_analyze"
             and int(row.get("round_no") or 0) == round_no
             for row in store.tasks_by_state("succeeded")
         )
+        # plan 被执行器拒收的事实与协调器同一份算法（``om.active_plan_refusal``）：
+        # 规划器据它停派、这里据它渲染"在等什么"。各写一份会漂移成"规划器在等 A
+        # 而提示词说提 B"——那是这条反馈回路要堵的原始缺口
+        if op:
+            refusal = om.active_plan_refusal(
+                store.events(event_type="op_plan_refused"),
+                plan_path,
+                round_no=round_no,
+            )
 
     pending = om.pending_proposal(
-        {"op_state": proj.op_state, "op_plan": plan or {}},
+        {
+            "op_state": proj.op_state,
+            "op_plan": plan or {},
+            "op_refusal": refusal,
+        },
         bound_analyzed=analyzed,
     )
     if pending is None:

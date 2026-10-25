@@ -39,6 +39,7 @@ __all__ = [
     "OpDecision",
     "OpReason",
     "PendingProposal",
+    "active_plan_refusal",
     "decide_next_op_state",
     "freeze_op_inputs",
     "is_legal_op_transition",
@@ -722,6 +723,26 @@ def pending_proposal(
     if not isinstance(plan, dict):
         plan = {}
 
+    # 拒收优先于一切子状态判断：plan 的内容被执行器判为不合法（卡钉门、词表、
+    # 缺必填）时，机器停在哪个子状态都一样——重派同一个任务只会重复同一个失败。
+    # 真机 op.perf 四连败熔断、每次 --unblock 再烧一次，就是拒收没有停派语义
+    # 时的形状。事实的产出方是协调器（``op_plan_refused`` 事件键控 plan 内容
+    # 摘要），此处只判断"当前这份 plan 是否仍被拒着"
+    refusal = inputs.get("op_refusal")
+    if isinstance(refusal, dict) and refusal.get("error"):
+        kind = str(refusal.get("kind") or "plan 源任务")
+        return PendingProposal(
+            action="op.plan",
+            missing=(f"修正 {kind} 所用参数后重提",),
+            why=(
+                f"{kind} 拒收过当前这份 plan 的内容：{refusal['error']}。\n"
+                "拒收按内容判定，重派多少次都一样，故控制面停派等新提案。"
+                "注意重提若动了基准口径（benchmark_command、读法、方向），控制面"
+                "会自动拨回重测基线、并回退本轮编辑现场——新基线落盘后编辑要"
+                "重新提"
+            ),
+        )
+
     if state == OP_BASELINE:
         missing: list[str] = []
         if not plan.get("benchmark_command"):
@@ -798,4 +819,41 @@ def pending_proposal(
             ),
         )
 
+    return None
+
+
+def active_plan_refusal(
+    events: Any, plan_path: Any, *, round_no: int
+) -> dict[str, Any] | None:
+    """算出"当前这份 plan 是否仍被拒收着"（``Coordinator._op_facts`` 与投影 ``_pending`` 调）。
+
+    入：``events`` ``op_plan_refused`` 事件行（``store.events`` 的原始返回）、
+    ``plan_path`` 当前 plan.json 的路径、``round_no`` 轮号。
+    出：拒收仍生效时为 ``{"kind": ..., "error": ...}``；已解除或无记录时为 None。
+
+    拒收的解除条件是**提案换了内容**，不是任何清除动作：事件里记着失败时刻
+    plan.json 的内容摘要，摘要对不上即解除。不比时间戳——事件与提案各写各的，
+    时钟对不齐时"先后"这个依据本身就会说谎；内容摘要没有这个问题。**两处
+    调用方必须共用本函数**：规划器据它停派、提示词据它说"在等什么"，各写一份
+    会漂移成"规划器在等 A 而提示词说提 B"——那种不一致不报错。
+    """
+    import hashlib
+    from pathlib import Path
+
+    for row in reversed(list(events or [])):
+        if int(row.get("round_no") or 0) != round_no:
+            continue
+        payload = row.get("payload") or {}
+        digest = str(payload.get("plan_sha256") or "")
+        if not digest:
+            continue
+        try:
+            current = hashlib.sha256(Path(plan_path).read_bytes()).hexdigest()
+        except OSError:
+            # plan 都不在了：这份拒收无从键控，让缺参门去要新提案
+            return None
+        if current == digest:
+            return {"kind": payload.get("kind"), "error": payload.get("error")}
+        # 最新一条拒收针对的是旧内容：已解除
+        return None
     return None

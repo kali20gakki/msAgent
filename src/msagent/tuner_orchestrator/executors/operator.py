@@ -31,6 +31,7 @@ from typing import Any
 
 from msagent.tuner_orchestrator.executors.base import (
     ERROR_CONTRACT,
+    ERROR_ENVIRONMENT,
     ERROR_SCRIPT,
     ExecutorDeps,
     artifact,
@@ -501,6 +502,29 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "round_no": int(params.get("round_no", 1)),
     }
     base.mkdir(parents=True, exist_ok=True)
+
+    # **基线量的是未改动的实现，量之前先验树。** 树上有已跟踪改动时量出来的是
+    # edited vs edited，delta≈0 的假 no-gain 会把真能收的优化判死（真机 a15 即
+    # 如此，当时靠人工手术回退后重测才拿到真基线）。口径拨回时控制面会先按
+    # patch 记录回退，这里拦的是回退没做成、或现场被别的手动过的情形——故判
+    # environment 而非 contract：它不是提案的毛病，重提同样参数救不了。树定位
+    # 不出时放行，与 import 交叉验证同一条降级纪律（探不出不拦，让失败自己报）
+    from msagent.tuner_orchestrator.executors import patch as pt
+
+    tree, _mismatch = pt.resolve_tree(deps, claimed=params.get("cwd"))
+    if tree:
+        status = pt.tree_status(deps, tree)
+        if status.is_git and status.modified:
+            preview = "、".join(status.modified[:3])
+            suffix = " 等" if len(status.modified) > 3 else ""
+            return failed(
+                f"基线要求未改动的实现，而工作树 {tree} 上还有 "
+                f"{len(status.modified)} 个已跟踪改动（{preview}{suffix}）。"
+                "先回退再重提——量脏树的基线会把每个优化都判成无收益。"
+                "口径拨回时控制面会按 patch 记录自动回退；走到这一步说明回退"
+                "没做成或现场另有来历，须先查清再继续",
+                ERROR_ENVIRONMENT,
+            )
 
     # **先测量，后落 scope。** scope 记的是"这次测量用的口径"，而失败的测量没有口径
     # 可记。原先的顺序（先写再测）在每次失败后都留下一份字段半空的 scope——而

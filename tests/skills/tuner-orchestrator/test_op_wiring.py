@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 from msagent.tuner_orchestrator.coordinator import _OP_PLANNER_KEYS, Coordinator
 from msagent.tuner_orchestrator.executors.base import ExecutorDeps
@@ -27,7 +28,7 @@ from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases import op_machine as om
 from msagent.tuner_orchestrator.state.store import StateStore
 
-from test_coordinator import FakeService
+from test_coordinator import FakeScripts, FakeService
 
 OP = "demo_op"
 
@@ -104,24 +105,30 @@ def _write(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
 
-def coordinator_for(run_dir: Path, *, service_alive: bool = True) -> Coordinator:
+def coordinator_for(
+    run_dir: Path, *, service_alive: bool = True, scripts: FakeScripts | None = None
+) -> Coordinator:
     """出：接好假依赖的协调器；``service_alive`` 控制注入的假服务是否在跑。
 
     基准/采集/性能的规划先确认服务存活：缺省存活使既有用例的规划结果不变；
     置 False 即走"先重启服务"分支。``running`` 在构造后手动置位——构造器
     置 False 是因为"从未启动"，而这里要模拟的是"启动过且仍在跑"。
+    ``scripts`` 可注入带 git 回放的假件（拨回回退要走 git 原语）。
     """
     service = FakeService(run_dir=run_dir)
     service.running = service_alive
+    deps: dict[str, Any] = {
+        "run_dir": run_dir,
+        "http_post": lambda url, timeout: 200,
+        "services": service,
+    }
+    if scripts is not None:
+        deps["scripts"] = scripts
     return Coordinator(
         run_dir,
         "tuner-demo",
         params={"intent": {"mode": "full_loop"}},
-        deps=ExecutorDeps(
-            run_dir=run_dir,
-            http_post=lambda url, timeout: 200,
-            services=service,
-        ),
+        deps=ExecutorDeps(**deps),
     )
 
 
@@ -1145,3 +1152,235 @@ def test_measure_proceeds_when_the_probe_cannot_answer(tmp_path):
         log_path=run_dir / "bench.log",
     )
     assert value == 7.5
+
+
+# ------------------------------------------------- plan 拒收的路由
+
+
+def _refuse_the_plan(
+    run_dir: Path, *, kind: str = "op.perf", error: str = "基准命令把可见卡钉在 4"
+) -> None:
+    """按协调器的键控方式落一条拒收事件：摘要取盘上 plan.json 的当前内容。"""
+    import hashlib
+
+    digest = hashlib.sha256(
+        (run_dir / "round-1" / "tuning" / OP / "plan.json").read_bytes()
+    ).hexdigest()
+    store = StateStore(run_dir, "tuner-demo")
+    store.append_event(
+        "op_plan_refused",
+        {"kind": kind, "error": error, "plan_sha256": digest},
+        phase=pm.OPERATOR_TUNING,
+        round_no=1,
+    )
+    store.close()
+
+
+def test_a_refused_plan_stops_redispatching_perf(tmp_path):
+    """plan 被执行器拒收时 OP_PERF 停派——重派只会重复同一个失败。
+
+    真机形状：卡钉门拦下 op.perf，四连败熔断，每次 --unblock 再烧一次失败，
+    而 agent 侧 denied: 0——执行器拒收走任务失败行，唯一的反馈通道
+    （failed_proposals）又只收提案路由出来的任务。停派后混合通道把"派不出
+    任务"当"在等一个判断"调起 agent，拒收原因经"在等什么"到它手上。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_PERF, plan=PLAN_WITH_BENCH)
+    _baseline_done(run_dir)
+    _refuse_the_plan(run_dir)
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        assert inputs["op_refusal"] and inputs["op_refusal"]["kind"] == "op.perf"
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+        )
+        assert handlers.plan_tasks(context) == []
+    finally:
+        coordinator.close()
+
+
+def test_a_reproposed_plan_clears_the_refusal(tmp_path):
+    """拒收的解除只认"提案换了内容"——重提后照常派发。
+
+    这里换的是非口径字段（不触发拨回），验证摘要键控而不是"永久拉黑"：
+    同一份内容重提多少次都仍被拒（内容没变），换了内容即解除。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_PERF, plan=PLAN_WITH_BENCH)
+    _baseline_done(run_dir)
+    _refuse_the_plan(run_dir)
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "plan.json",
+        dict(PLAN_WITH_BENCH, accuracy_command=["pytest", "-k", OP]),
+    )
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        assert inputs["op_refusal"] is None
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+        )
+        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.perf"]
+    finally:
+        coordinator.close()
+
+
+def test_the_recorder_gates_on_kind_and_error_class(tmp_path):
+    """只有 plan 源类型的 contract 拒收才入账，且同一份 plan 只记一次。
+
+    script 失败与确定性任务照走熔断门——拒收路由只管"提案内容不合法"这一类：
+    命令跑了而世界说不（script）不是提案形状的毛病，重试与人工处置是对的。
+    """
+    from types import SimpleNamespace
+
+    from msagent.tuner_orchestrator.executors.base import (
+        ERROR_CONTRACT,
+        ERROR_SCRIPT,
+        failed,
+    )
+
+    run_dir = seed(tmp_path, op_state=om.OP_PERF, plan=PLAN_WITH_BENCH)
+    coordinator = coordinator_for(run_dir)
+    try:
+        task = SimpleNamespace(kind="op.perf", params={"op": OP, "round_no": 1})
+        coordinator._record_plan_refusal(  # noqa: SLF001
+            1, task, failed("钉卡", ERROR_CONTRACT)
+        )
+        coordinator._record_plan_refusal(  # noqa: SLF001
+            1, task, failed("钉卡", ERROR_CONTRACT)
+        )
+        coordinator._record_plan_refusal(  # noqa: SLF001
+            1, task, failed("命令崩了", ERROR_SCRIPT)
+        )
+        coordinator._record_plan_refusal(
+            1,
+            SimpleNamespace(kind="op.bound_analyze", params={"op": OP}),
+            failed("x", ERROR_CONTRACT),
+        )  # noqa: SLF001
+        events = coordinator.store.events(event_type="op_plan_refused")
+        assert len(events) == 1, f"去重与类别门都要起作用，实际 {len(events)} 条"
+        assert events[0]["payload"]["kind"] == "op.perf"
+        assert "钉卡" in events[0]["payload"]["error"]
+        assert events[0]["payload"]["plan_sha256"]
+    finally:
+        coordinator.close()
+
+
+# ------------------------------------------------- 拨回对编辑现场的处置
+
+
+class FakeGitScripts(FakeScripts):
+    """按 git 子命令回放的假件——拨回的回退要过 classify/revert 全套 git 问询。
+
+    回放成一棵主工作树（``--git-common-dir`` 与 ``--absolute-git-dir`` 同指
+    ``<tree>/.git``）；``porcelain`` 控制 ``status`` 看到什么。非 git 命令走
+    假件缺省（成功 + 一行可读耗时）。
+    """
+
+    def __init__(self, tree: Path, *, porcelain: str = "") -> None:
+        super().__init__()
+        self.tree = tree
+        self.porcelain = porcelain
+        self.git: list[str] = []
+
+    def _executor(self, command, *, cwd, env, timeout):
+        if command[:1] == ["git"]:
+            args = command[3:]  # git -C <tree> 之后
+            self.git.append(" ".join(args))
+            if "--is-inside-work-tree" in args:
+                return 0, "true\n", ""
+            if "--show-toplevel" in args:
+                return 0, f"{self.tree}\n", ""
+            if "rev-parse" in args:
+                return 0, f"{self.tree}/.git\n", ""
+            if "status" in args:
+                return 0, self.porcelain, ""
+            return 0, "", ""
+        return 0, "kernel_avg_us=42.5\n", ""
+
+
+def test_a_caliber_reset_reverts_the_edit_and_archives_rounds(tmp_path):
+    """拨回先回退编辑现场再归档旧轮次——两颗都会把新基线判成假 no-gain 的雷。
+
+    ①树=M 时重测基线量的是 edited vs edited，delta≈0（真机 a15 的教训，当时靠
+    人工手术回退）；②旧 rounds/1/patch.diff 会在 CANDIDATE_EDIT 被不等新提案
+    直接消费，而树已回退、patch 实际未应用。回退按 op.edit 落盘的记录来：
+    已跟踪改动过 checkout，新建文件按名单逐个删。
+    """
+    tree = tmp_path / "vllm-ascend"
+    tree.mkdir()
+    (tree / "untracked_helper.py").write_text("x = 1\n", encoding="utf-8")
+
+    run_dir = seed(
+        tmp_path, op_state=om.OP_ACCURACY, plan=PLAN_WITH_BENCH, edit_round=1
+    )
+    _baseline_done(run_dir)
+    rounds = run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
+    rounds.mkdir(parents=True)
+    (rounds / "patch.diff").write_text("diff --git a/x.py b/x.py\n", encoding="utf-8")
+    _write(
+        rounds / "edit.json",
+        {"tree": str(tree), "untracked_not_in_diff": ["untracked_helper.py"]},
+    )
+    # 提案换了口径（换基准命令）触发拨回
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "plan.json",
+        dict(PLAN_WITH_BENCH, benchmark_command=["python", "micro.py"]),
+    )
+
+    scripts = FakeGitScripts(tree)
+    coordinator = coordinator_for(run_dir, scripts=scripts)
+    try:
+        coordinator._op_facts(1)  # noqa: SLF001
+        state = coordinator._read_op_state(1)  # noqa: SLF001
+        assert state["op_state"] == om.OP_BASELINE
+        assert state["edit_round"] == 1
+        # 旧轮次整体归档：rounds/ 不在，patch_present 随之归零
+        assert not (run_dir / "round-1" / "tuning" / OP / "rounds").is_dir()
+        archived = list((run_dir / "round-1" / "tuning" / OP).glob("rounds-*"))
+        assert archived and (archived[0] / "1" / "patch.diff").is_file()
+        # 回退真的动了树：checkout 已跟踪改动，按名单删了新建文件
+        assert "checkout -- ." in scripts.git
+        assert not (tree / "untracked_helper.py").exists()
+        events = coordinator.store.events(event_type="op_caliber_reset")
+        assert events[-1]["payload"]["edit_reverted"].startswith("已按记录回退")
+        assert events[-1]["payload"]["rounds_archived"]
+    finally:
+        coordinator.close()
+
+
+def test_a_reset_without_a_pending_edit_touches_nothing(tmp_path):
+    """无挂起编辑的拨回只动状态——不碰 git、不造归档目录、事件里不带现场键。"""
+    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    _write_scope(run_dir)
+    _write(
+        run_dir / "state" / "op-r1.json",
+        {"op_state": om.OP_PROFILE, "edit_round": 1, "profile_retries": 0},
+    )
+    # 只换方向也算口径变化
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "plan.json",
+        dict(PLAN_WITH_BENCH, timing_direction="higher"),
+    )
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._op_facts(1)  # noqa: SLF001
+        assert coordinator._read_op_state(1)["op_state"] == om.OP_BASELINE  # noqa: SLF001
+        events = coordinator.store.events(event_type="op_caliber_reset")
+        assert events, "拨回必须留事件"
+        assert "edit_reverted" not in events[-1]["payload"]
+        assert "rounds_archived" not in events[-1]["payload"]
+    finally:
+        coordinator.close()

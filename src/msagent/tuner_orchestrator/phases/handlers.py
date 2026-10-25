@@ -596,6 +596,13 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         ]
 
     if state == om.OP_PERF and not context.done("op.perf"):
+        # 与基准/采集/精度同一条"等提案"门，而这里曾是唯一没有门的派发分支：
+        # op.perf 的基准命令来自 scope（提案冻结）、工作目录来自 plan，内容被
+        # 执行器拒收时（卡钉门等）重派只会重复同一个失败。真机四连败熔断、
+        # 每次 --unblock 再烧一次，就是没有门的硬派——拒收事实在
+        # ``om.pending_proposal`` 的首分支，与提示词同源
+        if om.pending_proposal(context.inputs, bound_analyzed=False) is not None:
+            return []
         # 性能复测走同一条基准命令，同一条"先确保服务"的纪律
         restart = _ensure_service(context)
         if restart is not None:

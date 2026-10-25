@@ -120,6 +120,17 @@ class FakeScripts:
         self.calls.append("<direct>")
         return 0, "", ""
 
+    def run_command(self, command, *, cwd=None, env=None, timeout_sec=None):
+        """出：非 skill 命令（git 等）的执行结果——与真件同走 ``_executor``。
+
+        控制面的拨回回退要跑 git（``patch.py`` 的原语经 ``run_command``）；此前
+        这个假件没有该通道，凡走到 git 的路径只能靠子类各造一个。
+        """
+        code, out, err = self._executor(
+            list(command), cwd=cwd, env=env, timeout=timeout_sec
+        )
+        return ScriptResult(code, out, err, 0.0)
+
 
 class _FakeProcess:
     def poll(self) -> int | None:

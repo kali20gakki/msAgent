@@ -836,6 +836,100 @@ def test_projection_awaits_nothing_once_the_plan_is_complete(tmp_path):
     assert proj.pending_action == ""
 
 
+def test_projection_awaits_a_reproposal_when_the_plan_is_refused(tmp_path):
+    """plan 被执行器拒收时，"在等什么"说的是修正重提并带上拒收原因。
+
+    这是反馈回路的出口侧：门禁拒绝有 denials 一节、提案路由的执行失败有
+    failed_proposals 一节，而协调器直派的 plan 源任务（op.perf/op.baseline 等）
+    被拒收时只有这条路能到 agent 手上——拒收原因必须在"在等什么"里，不能
+    只剩"提案被接纳"（真机：卡钉门拦下 op.perf 四连败，agent 侧 denied: 0）。
+    """
+    import hashlib
+
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    run_dir = _seed_operator_run(
+        tmp_path,
+        plan={"benchmark_command": "pytest -q", "timing_regex": r"(\d+)us"},
+        op_state=om.OP_PERF,
+    )
+    plan_path = run_dir / "round-1" / "tuning" / "AscendMLA" / "plan.json"
+    store = StateStore(run_dir, "run-ot")
+    store.create_run(model="demo")
+    store.append_event(
+        "op_plan_refused",
+        {
+            "kind": "op.perf",
+            "error": "基准命令把可见卡钉在 4，而本 run 分到的是 2,3",
+            "plan_sha256": hashlib.sha256(plan_path.read_bytes()).hexdigest(),
+        },
+        phase=pm.OPERATOR_TUNING,
+        round_no=1,
+    )
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+    finally:
+        store.close()
+    assert proj.pending_action == "op.plan"
+    assert "op.perf" in proj.pending_why
+    assert "钉" in proj.pending_why, "拒收原因必须原文到 agent 手上"
+
+
+def test_a_refusal_beats_the_missing_parameter_wait():
+    """拒收优先于缺参判断：内容不合法时说"修正重提"，不再说"缺 benchmark_command"。
+
+    两类等待同一个出口（op.plan），但含义不同：缺参是"没给"，拒收是"给了但
+    不合法"——后者必须带上拒收原因，否则 agent 只会原样再提一遍。
+    """
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    pending = om.pending_proposal(
+        {
+            "op_state": om.OP_BASELINE,
+            "op_plan": {"benchmark_command": "ASCEND_RT_VISIBLE_DEVICES=4 bench"},
+            "op_refusal": {"kind": "op.baseline", "error": "词表外方向"},
+        },
+        bound_analyzed=False,
+    )
+    assert pending is not None and pending.action == "op.plan"
+    assert "op.baseline" in pending.why and "词表外方向" in pending.why
+
+
+def test_the_refusal_keys_on_plan_content_not_time(tmp_path):
+    """拒收键控 plan 内容摘要：同一份内容仍拒、换了内容即解除、别轮不跟过来。
+
+    不比时间戳——事件与提案各写各的，时钟对不齐时"先后"这个依据本身就会
+    说谎；plan 不在则无从键控，让缺参门去要新提案。
+    """
+    import hashlib
+
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    plan = tmp_path / "plan.json"
+    plan.write_text('{"benchmark_command": "a"}', encoding="utf-8")
+    events = [
+        {
+            "round_no": 1,
+            "payload": {
+                "kind": "op.perf",
+                "error": "钉卡",
+                "plan_sha256": hashlib.sha256(plan.read_bytes()).hexdigest(),
+            },
+        }
+    ]
+    assert om.active_plan_refusal(events, plan, round_no=1) == {
+        "kind": "op.perf",
+        "error": "钉卡",
+    }
+    # 别轮的拒收不跟过来：新一轮是新的 plan 文件、新的事实
+    assert om.active_plan_refusal(events, plan, round_no=2) is None
+    # 换了内容即解除——这就是"重提"能解开的全部机制，没有任何清除动作
+    plan.write_text('{"benchmark_command": "b"}', encoding="utf-8")
+    assert om.active_plan_refusal(events, plan, round_no=1) is None
+    # plan 不在：拒收无从键控
+    assert om.active_plan_refusal(events, tmp_path / "absent.json", round_no=1) is None
+
+
 def test_pending_section_is_rendered_before_the_action_list(tmp_path):
     """"在等什么"要排在可提案清单之前——它是本次调起的目标，不是补充说明。"""
     proj = project(_seed_operator_run(tmp_path), phase=pm.OPERATOR_TUNING, round_no=1)

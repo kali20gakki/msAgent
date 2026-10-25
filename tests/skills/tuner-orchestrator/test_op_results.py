@@ -1020,6 +1020,111 @@ def test_a_collection_command_pinned_outside_the_run_cards_is_refused(tmp_path):
     assert scripts.argv == [], "分配外的卡钉必须拦在执行之前"
 
 
+# ------------------------------------------------- 基线量前验树（脏树不量）
+
+
+class GitAnsweringScripts(RecordingBenchScripts):
+    """按 git 子命令回放的假件：``porcelain`` 控制 status 看到什么。
+
+    回放成一棵主工作树（两个 git-dir 问询同指 ``<tree>/.git``）；import 探测
+    解释器的命令回一个落在树内的模块路径，其余非 git 命令走假件缺省（成功 +
+    一行可读耗时）。
+    """
+
+    def __init__(self, tree: Path, *, porcelain: str = "") -> None:
+        super().__init__()
+        self.tree = tree
+        self.porcelain = porcelain
+
+    def _executor(self, command, *, cwd, env, timeout):
+        if command[:1] == ["git"]:
+            args = command[3:]  # git -C <tree> 之后
+            if "--is-inside-work-tree" in args:
+                return 0, "true\n", ""
+            if "--show-toplevel" in args:
+                return 0, f"{self.tree}\n", ""
+            if "rev-parse" in args:
+                return 0, f"{self.tree}/.git\n", ""
+            if "status" in args:
+                return 0, self.porcelain, ""
+            return 0, "", ""
+        if command[:1] == ["/opt/fake/python"]:
+            return 0, f"{self.tree}/vllm_ascend/__init__.py\n", ""
+        return super()._executor(command, cwd=cwd, env=env, timeout=timeout)
+
+
+def _dirty_tree_run(tmp_path, *, porcelain: str):
+    """出：接好 git 回放假件的 op.baseline 执行结果、脚本假件与 run 目录。"""
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    tree = tmp_path / "repo"
+    tree.mkdir()
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "baseline").mkdir()
+    (run_dir / "baseline" / "resolved.json").write_text(
+        json.dumps(
+            {"vllm_ascend_root": str(tree), "torch_npu_python": "/opt/fake/python"}
+        ),
+        encoding="utf-8",
+    )
+    scripts = GitAnsweringScripts(tree, porcelain=porcelain)
+    deps = ExecutorDeps(
+        run_dir=run_dir, scripts=scripts, http_post=lambda url, timeout: 200
+    )
+    task = Task(
+        task_id="t",
+        kind="op.baseline",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "shapes_topn": [["8,157", "int64"]],
+            "soc": "a2",
+            "benchmark_command": ["python", "bench.py"],
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
+            "cwd": str(tree),
+        },
+    )
+    return (
+        op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps),
+        scripts,
+        run_dir,
+    )
+
+
+def test_a_baseline_refuses_to_measure_a_dirty_tree(tmp_path):
+    """基线量的是未改动的实现——树上有已跟踪改动时拦下，不量出一把假尺。
+
+    这颗雷在拨回链路上会自动复发：重提 plan 换口径 → 拨回重测基线，而上一轮
+    的 edit 还在树上——edited vs edited，delta≈0，真能收的优化被判死（真机
+    a15 即如此）。拨回时控制面会先按 patch 记录回退；这里拦的是回退没做成
+    或现场另有来历的情形，故判 environment：重提救不了，须先把树收拾干净。
+    """
+    result, scripts, _ = _dirty_tree_run(
+        tmp_path, porcelain=" M vllm_ascend/core.py\n M vllm_ascend/ops/x.py\n"
+    )
+    assert result.ok is False
+    assert result.error_class == "environment"
+    assert "已跟踪改动" in (result.error or "")
+    assert scripts.argv == [], "脏树上不得开跑基准命令"
+
+
+def test_a_baseline_measures_a_clean_tree(tmp_path):
+    """树干净时照测——这个门的职责只是拦"量脏树"，不是拦测量。"""
+    result, scripts, _ = _dirty_tree_run(tmp_path, porcelain="")
+    assert result.ok, result.error
+    assert scripts.argv, "干净树上基准命令应该跑"
+
+
+def test_untracked_files_alone_do_not_block_the_baseline(tmp_path):
+    """未跟踪文件不拦——与 ``revert_tree`` 对主工作树的纪律一致：不属于本轮的
+    不碰、也不替现场做主。真拦的是已跟踪改动（那才是会被 import 到的编辑）。"""
+    result, _, _ = _dirty_tree_run(tmp_path, porcelain="?? stray.log\n")
+    assert result.ok, result.error
+
+
 def _baseline_with(tmp_path: Path, name: str, **extra):
     """出：跑一次 op.baseline 的结果与 run 目录。``extra`` 并进任务参数。"""
     from msagent.tuner_orchestrator.executors import operator as op_exec

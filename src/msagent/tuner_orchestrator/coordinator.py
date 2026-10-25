@@ -69,8 +69,15 @@ _OP_PLANNER_KEYS: frozenset[str] = frozenset(
         "op_after_result",
         "op_iteration_state",
         "op_baseline_stale",
+        "op_refusal",
     }
 )
+
+# 参数全部来自 op.plan 提案（基准/采集/精度直接取自 plan，性能取自 plan 冻结的
+# scope）的任务类型。它们因**内容**被拒收（ERROR_CONTRACT）时，该改的是提案，
+# 重派只会重复同一个失败——真机 op.perf 四连败熔断、每次 --unblock 再烧一次，
+# 就是这个集合里的任务在没有反馈通道的情况下被硬派。
+_PLAN_SOURCED_KINDS = ("op.baseline", "op.msopprof", "op.accuracy", "op.perf")
 
 # 基线口径由这几项构成：用哪条基准命令测、从输出里怎么读数、读出来的数往哪个方向
 # 算收益。换其中任何一项，已建基线对后续每一步都是错的量尺。timing_direction 两侧
@@ -323,6 +330,10 @@ class Coordinator:
                 outcome.detail = result.error or "资源占用，推迟执行"
                 return outcome
             if not result.ok:
+                # 拒收先入账再谈熔断：熔断那一次失败同样是"内容被拒"的证据，
+                # 事件带上 plan 内容摘要，停派与提示词都靠它比对（见
+                # ``_record_plan_refusal``）
+                self._record_plan_refusal(round_no, task, result)
                 repeated = self._repeated_failures(phase, round_no, task.kind)
                 if repeated >= MAX_KIND_FAILURES:
                     outcome.stop_reason = "blocked"
@@ -1086,7 +1097,7 @@ class Coordinator:
         baseline_stale = plan is not None and (
             scope is None or _baseline_caliber_stale(plan, scope)
         )
-        state = self._reset_on_caliber_change(round_no, state, baseline_stale)
+        state = self._reset_on_caliber_change(round_no, state, baseline_stale, tuning_dir)
 
         facts: dict[str, Any] = om.freeze_op_inputs(
             tuning_dir,
@@ -1105,6 +1116,14 @@ class Coordinator:
         # 基线口径是否与提案脱节：OP_BASELINE 的规划分支据它越过 done("op.baseline")
         # 重派基线（口径记录在 scope.json，done() 只知道"成功过"，不知道量的是什么）
         facts["op_baseline_stale"] = baseline_stale
+        # 当前 plan 是否仍被执行器拒收着。与 op_baseline_stale 同一条通道：
+        # 事实算一次，规划器据它停派、提示词据它说"在等什么"（键控与解除条件
+        # 见 ``om.active_plan_refusal``——解除只认"提案换了内容"）
+        facts["op_refusal"] = om.active_plan_refusal(
+            self.store.events(event_type="op_plan_refused"),
+            tuning_dir / "plan.json",
+            round_no=round_no,
+        )
         # 回灌门槛：来自基线的 user_goal，未配置即 0（正向收益无论多小都回灌）
         baseline = self._load_baseline()
         threshold = float(
@@ -1117,7 +1136,11 @@ class Coordinator:
         return facts
 
     def _reset_on_caliber_change(
-        self, round_no: int, state: dict[str, Any], stale: bool
+        self,
+        round_no: int,
+        state: dict[str, Any],
+        stale: bool,
+        tuning_dir: Any,
     ) -> dict[str, Any]:
         """基线口径与提案脱节即拨回 OP_BASELINE（``_op_facts`` 冻结前调用）。
 
@@ -1127,6 +1150,15 @@ class Coordinator:
         收益空间）。``done("op.baseline")`` 挡得住"没建过基线"，挡不住"建过的那份
         口径已不对"，故显式拨回重测：轮次与重采预算一并归零，旧产物留在盘上
         （result 文件带时间戳，取最新即新口径的）。
+
+        拨回同时处置**编辑现场**（2026-10 真机链路推演补的两颗雷）：
+
+        1. 挂在本轮的编辑先回退——新口径的基线量的是未改动的实现，留着旧编辑
+           量出来的是 edited vs edited，delta≈0 的假 no-gain 会把真能收的优化
+           判死（真机 a15 即如此，当时靠人工手术回退）。
+        2. 旧编辑轮次整体归档——重拨后 edit_round 从 1 起，而 rounds/1 里若还
+           躺着旧 patch，CANDIDATE_EDIT 会不等新提案直接消费它；树已回退时
+           patch 实际未应用，走完精度/性能得出的还是假 no-gain。
 
         REJECT 与 ACCEPT 不翻案：REJECT 的"调不动"与口径无关；ACCEPT 的轮已收
         （回灌都做完了），重开一轮是人的决定。另：这不是迁移表里的边——口径作废是
@@ -1139,6 +1171,9 @@ class Coordinator:
         if state.get("op_state") in (om.OP_BASELINE, om.ACCEPT, om.REJECT):
             return state
         previous = state.get("op_state")
+        edit_round = int(state.get("edit_round") or 1)
+        revert_note = self._revert_round_edit(tuning_dir, edit_round)
+        archive_note = self._archive_rounds(tuning_dir)
         state["op_state"] = om.OP_BASELINE
         state["edit_round"] = 1
         state["profile_retries"] = 0
@@ -1146,13 +1181,117 @@ class Coordinator:
         # 与其他迁移一样经事件落盘：迁移表里的边有 op_decision 可复算，这条外来
         # 失效边也该有名字。此前只改状态文件——真机 f3ed33d 恢复时 OP_PROFILE→
         # OP_BASELINE 静默发生，审计只能靠对照 op-r1.json 的写入时间线倒推。
+        # 现场的回退与归档也一并记进去：它们是同一记拨回的外延，"树到底动没动"
+        # 不该靠现场对账才能知道
+        payload: dict[str, Any] = {
+            "from": previous,
+            "to": om.OP_BASELINE,
+            "edit_round": 1,
+        }
+        if revert_note:
+            payload["edit_reverted"] = revert_note
+        if archive_note:
+            payload["rounds_archived"] = archive_note
         self.store.append_event(
             "op_caliber_reset",
-            {"from": previous, "to": om.OP_BASELINE, "edit_round": 1},
+            payload,
             phase=pm.OPERATOR_TUNING,
             round_no=round_no,
         )
         return state
+
+    def _revert_round_edit(self, tuning_dir: Any, edit_round: int) -> str:
+        """把挂在本轮编辑上的工作树改动回退（``_reset_on_caliber_change`` 调）。
+
+        入：``tuning_dir`` 该算子的产物目录、``edit_round`` 拨回前的编辑轮次。
+        出：回退说明；无挂起编辑时为空串。**失败不抛也不拦拨回**：基线执行器另有
+        脏树门兜底，这里做不成的会以更准确的措辞在那里拦下。
+
+        回退按 op.edit 落盘的记录来（``patch.py`` 的既有原语，此前一直没有调用
+        方）：patch.diff 对应已跟踪改动，edit.json 的 ``untracked_not_in_diff``
+        对应新建文件。机器只撤销自己记过账的改动——新建文件按名单逐个删、
+        不属于本轮的未跟踪文件不碰，与 ``revert_tree`` 对主工作树的纪律一致。
+        """
+        from msagent.tuner_orchestrator.executors import patch as pt
+
+        round_dir = Path(tuning_dir) / "rounds" / str(edit_round)
+        if not (round_dir / "patch.diff").is_file():
+            return ""
+        record = self._json_or_none(round_dir / "edit.json") or {}
+        tree = str(record.get("tree") or "")
+        if not tree:
+            tree, _mismatch = pt.resolve_tree(self.deps)
+        if not tree:
+            return "有 patch 而定位不到工程仓根，未回退"
+        ok, detail = pt.revert_tree(
+            self.deps,
+            tree,
+            scope=pt.SCOPE_DECLARED_MAIN,
+            declared_root=tree,
+            created=[str(name) for name in (record.get("untracked_not_in_diff") or [])],
+        )
+        return f"{'已按记录回退' if ok else '回退未成'}：{detail}"
+
+    def _archive_rounds(self, tuning_dir: Any) -> str:
+        """把旧编辑轮次整体挪走（``_reset_on_caliber_change`` 调）。
+
+        出：归档目录名；本就没有 rounds/ 时为空串。挪走而非删除——旧 patch 是
+        "上一口径纪元试过什么"的证据，判定复盘时还要看。
+        """
+        import shutil
+        from datetime import datetime, timezone
+
+        rounds = Path(tuning_dir) / "rounds"
+        if not rounds.is_dir():
+            return ""
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        target = Path(tuning_dir) / f"rounds-{stamp}"
+        shutil.move(str(rounds), str(target))
+        return target.name
+
+    def _record_plan_refusal(self, round_no: int, task: Any, result: Any) -> None:
+        """plan 源任务因内容被拒收时落一条 ``op_plan_refused`` 事件（tick 调）。
+
+        这是反馈回路的入口。执行器拒收走任务失败行，而 agent 侧唯一的失败通道
+        （投影的 failed_proposals）只收提案路由出来的任务——协调器直派的
+        op.perf/op.baseline 们不在其中，于是"提案被接纳"是 agent 收到的全部反馈
+        （真机：卡钉门拦下 op.perf，四连败熔断，agent 侧 denied: 0）。
+        事件经 ``om.active_plan_refusal`` 变成停派事实与提示词里的"在等什么"；
+        解除条件是提案换内容（摘要比对），不靠任何清除动作。
+        """
+        import hashlib
+
+        from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
+        if task.kind not in _PLAN_SOURCED_KINDS:
+            return
+        if result.error_class != ERROR_CONTRACT:
+            return
+        op = str(task.params.get("op") or "")
+        plan_path = self.run_dir / f"round-{round_no}" / "tuning" / op / "plan.json"
+        try:
+            digest = hashlib.sha256(plan_path.read_bytes()).hexdigest()
+        except OSError:
+            # plan 不在，拒收无从键控；失败统计照走，熔断门不受影响
+            return
+        for row in reversed(self.store.events(event_type="op_plan_refused")):
+            payload = row.get("payload") or {}
+            if (
+                int(row.get("round_no") or 0) == round_no
+                and payload.get("kind") == task.kind
+                and payload.get("plan_sha256") == digest
+            ):
+                return  # 同一份 plan 的同一类拒收已记过，不重复记
+        self.store.append_event(
+            "op_plan_refused",
+            {
+                "kind": task.kind,
+                "error": str(result.error or "")[:800],
+                "plan_sha256": digest,
+            },
+            phase=pm.OPERATOR_TUNING,
+            round_no=round_no,
+        )
 
     def _sync_collect_signature(
         self, round_no: int, state: dict[str, Any], tuning_dir: Any
