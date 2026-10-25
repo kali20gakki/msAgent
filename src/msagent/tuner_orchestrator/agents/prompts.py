@@ -151,6 +151,7 @@ def render_role(proj: StateProjection, role: str) -> str:
     lines += _section_pending(proj)
     lines += _section_proposable(proj)
     lines += _section_facts(proj)
+    lines += _section_edit_history(proj)
     lines += _section_history(proj)
     lines += _section_denials(proj)
     lines += _section_failed_proposals(proj)
@@ -594,6 +595,71 @@ def _section_facts(proj: StateProjection) -> list[str]:
         lines += [f"- {item}" for item in missing]
 
     lines.append("")
+    return lines
+
+
+def _section_edit_history(proj: StateProjection) -> list[str]:
+    """入：``proj`` 投影。出：已试编辑与实测结果一节（算子调优专属）。
+
+    2026-10 真机 #28：stop verdict 给了 continue、开了新一轮编辑，而 agent 对
+    上一轮的实测一无所知——state.rounds 里只有 ``delta_pct: 6.377``，没有方向
+    也没有绝对读数，-6.4% 的劣化在它眼里与"6.377% 的变化量"无法区分，于是原样
+    重提了同一份改动。本节把方向、读数与结论写成人话，并点破**树是累积的**：
+    负收益轮的改动不会自动消失，叠着它继续改会毁掉单变量归因。
+    """
+    state = proj.op_iteration
+    rounds = [r for r in (state.get("rounds") or []) if isinstance(r, dict)]
+    if not rounds:
+        return []
+    goal = state.get("goal") or {}
+    direction = str(goal.get("direction") or "lower")
+    noun, good_word, bad_word = (
+        ("耗时", "变快", "变慢")
+        if direction == "lower"
+        else ("读数", "变大", "变小")
+    )
+    lines = [
+        "## 已试过的编辑与实测结果（当前候选，改动都在工程仓里）",
+        "",
+        f"收益方向：{noun}类读数（direction={direction}），数值"
+        f"{'小' if direction == 'lower' else '大'}" "才是改善；基线读数 "
+        f"{state.get('baseline_us')}µs，噪声带 ±{goal.get('noise_band_pct')}%"
+        "——带内的变化不可归因。",
+        "",
+        "| 轮 | 改的变量 | 改后读数µs | 读数变化 | 实测结论 | 精度 |",
+        "|---|---|---|---|---|---|",
+    ]
+    worse_rounds: list[Any] = []
+    for item in rounds:
+        speedup = item.get("speedup_pct")
+        delta = item.get("delta_pct")
+        if item.get("in_noise") is True:
+            verdict = "噪声带内（不可归因）"
+        elif isinstance(speedup, (int, float)) and speedup < 0:
+            verdict = f"{bad_word} {abs(speedup)}%"
+            worse_rounds.append(item.get("round"))
+        elif isinstance(speedup, (int, float)):
+            verdict = f"{good_word} {speedup}%"
+        else:
+            verdict = "未测到读数"
+        precision = item.get("precision")
+        lines.append(
+            f"| {item.get('round')} | {item.get('mechanism') or '—'} | "
+            f"{item.get('after_us') if item.get('after_us') is not None else '—'} | "
+            f"{_fmt(delta)}% | {verdict} | "
+            f"{'通过' if precision == 'pass' else ('未过' if precision else '未测')} |"
+        )
+    lines.append("")
+    if worse_rounds:
+        rounds_txt = "、".join(str(r) for r in worse_rounds)
+        lines += [
+            f"**第 {rounds_txt} 轮实测是负收益，且那些改动仍在工程仓里**——控制面"
+            "不会自动回退。下一轮若不先回退它们，新改动的 diff 会叠着旧的，测出来的"
+            "变化分不清是谁的贡献，单变量归因就此失守；重提同一份改动也会在执行时"
+            "被拒（已有实测结论）。正确的下一轮是：先回退负收益改动，再提**别的**"
+            "变量或方向。",
+            "",
+        ]
     return lines
 
 

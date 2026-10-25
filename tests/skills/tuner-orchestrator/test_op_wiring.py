@@ -1454,6 +1454,97 @@ def test_a_reset_without_a_pending_edit_touches_nothing(tmp_path):
         coordinator.close()
 
 
+def test_a_reject_decision_reverts_the_candidate_edit(tmp_path):
+    """REJECT 弃候选前先把编辑现场收拾干净（真机 #28d 同源）。
+
+    stop verdict 的 rollback_and_stop 只改子状态走向，此前**没人执行"rollback"**：
+    REJECT 转次候选后树还挂着本候选的改动，下一个候选的基线量的是脏树，会被
+    "基线必须量干净实现"的门拦死在原地。多轮累积时回退要聚合各轮的新建名单——
+    只拿最后一轮的名单会漏掉早前轮次建的新文件。
+    """
+    tree = tmp_path / "vllm-ascend"
+    tree.mkdir()
+    (tree / "helper_r1.py").write_text("x = 1\n", encoding="utf-8")
+    (tree / "helper_r2.py").write_text("y = 2\n", encoding="utf-8")
+    (tree / "bystander.py").write_text("别人的东西\n", encoding="utf-8")
+
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
+    _review_ready(run_dir)
+    # 第二轮读数劣化（42.5 → 45.0：delta +5.9%、speedup -5.9%）→ OT-7 不过
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "rounds" / "2"
+        / "round2_event_20261021T030000Z.json",
+        {"op": OP, "variant": "round2", "kernel_avg_us": 45.0},
+    )
+    for index, helper in ((1, "helper_r1.py"), (2, "helper_r2.py")):
+        rounds_dir = run_dir / "round-1" / "tuning" / OP / "rounds" / str(index)
+        _write(rounds_dir / "patch.diff", "diff --git a/x.py b/x.py\n")
+        _write(
+            rounds_dir / "edit.json",
+            {"tree": str(tree), "untracked_not_in_diff": [helper]},
+        )
+
+    scripts = FakeGitScripts(tree)
+    coordinator = coordinator_for(run_dir, scripts=scripts)
+    try:
+        inputs = coordinator._op_facts(1)  # noqa: SLF001
+        _write(
+            run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
+            {
+                "action": "rollback_and_stop",
+                "reason": "连续多轮无稳定收益",
+                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
+                "edit_round": 2,
+            },
+        )
+        fresh = coordinator._op_facts(1)  # noqa: SLF001
+        assert fresh["stop_action"] == "rollback_and_stop"
+
+        coordinator._advance_op_state(1, fresh)  # noqa: SLF001
+        assert coordinator._read_op_state(1)["op_state"] == om.REJECT  # noqa: SLF001
+        # 两轮新建的文件都按名单删了（聚合），别人的东西一根毫毛没动
+        assert not (tree / "helper_r1.py").exists()
+        assert not (tree / "helper_r2.py").exists()
+        assert (tree / "bystander.py").exists()
+        assert "checkout -- ." in scripts.git
+        events = coordinator.store.events(event_type="op_decision")
+        assert events[-1]["payload"]["to"] == om.REJECT
+        assert events[-1]["payload"]["edit_reverted"].startswith("已按记录回退")
+    finally:
+        coordinator.close()
+
+
+def test_a_reject_without_a_pending_edit_records_no_revert(tmp_path):
+    """无挂起编辑的 REJECT（如采集就失败）不留回退键——事件如实反映"没动树"。"""
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    _review_ready(run_dir)
+    # 唯一读数在噪声带内（42.5 → 44.0：+3.5%）→ OT-7 不过、且无任何 patch
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
+        / "round1_event_20261021T030000Z.json",
+        {"op": OP, "variant": "round1", "kernel_avg_us": 44.0},
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._op_facts(1)  # noqa: SLF001
+        _write(
+            run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
+            {
+                "action": "rollback_and_stop",
+                "reason": "无稳定收益",
+                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
+                "edit_round": 1,
+            },
+        )
+        coordinator._advance_op_state(1, coordinator._op_facts(1))  # noqa: SLF001
+        assert coordinator._read_op_state(1)["op_state"] == om.REJECT  # noqa: SLF001
+        events = coordinator.store.events(event_type="op_decision")
+        assert events[-1]["payload"]["to"] == om.REJECT
+        assert "edit_reverted" not in events[-1]["payload"]
+    finally:
+        coordinator.close()
+
+
 # ------------------------------------------------- 完成记录的纪元键控
 #
 # b24d4d3 真机卡死的根因：完成记录（任务表 succeeded 行）与产物脱钩。口径拨回

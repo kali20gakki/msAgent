@@ -42,6 +42,7 @@ __all__ = [
     "active_plan_refusal",
     "decide_next_op_state",
     "freeze_op_inputs",
+    "iteration_state",
     "is_legal_op_transition",
     "pending_proposal",
     "state_digest",
@@ -233,7 +234,7 @@ def freeze_op_inputs(
     if after_result is not None:
         inputs["op_after_result"] = str(after_result)
 
-    inputs["op_iteration_state"] = _iteration_state(
+    inputs["op_iteration_state"] = iteration_state(
         base, edit_round=edit_round, goal_pct=(extra or {}).get("op_gain_threshold_pct")
     )
 
@@ -363,10 +364,10 @@ def round_timings(base: Any, edit_round: int) -> dict[str, Any]:
     }
 
 
-def _iteration_state(
+def iteration_state(
     base: Any, *, edit_round: int, goal_pct: Any = None
 ) -> dict[str, Any]:
-    """组装停止准则脚本要的迭代状态。
+    """组装迭代状态：停止准则脚本与 agent 提示词各消费一份，此处同源产出。
 
     入：``base`` 本算子的产物目录、``edit_round`` 当前迭代轮次、``goal_pct`` 显式
     收益目标（无则由脚本按噪声带判）。出：``state`` 字典。
@@ -377,6 +378,9 @@ def _iteration_state(
 
     收益方向从 ``scope.json`` 读回（此前硬编码 lower，吞吐类基线会被按耗时判收益，
     符号整个颠倒）。此前这个键也没有产出方，停止准则任务拿到的是空字典。
+
+    投影（``agents/projection.py``）也从这里取数渲染"已试过的编辑与实测结果"：
+    同一个组装器喂两处，提示词里各轮数字与停止准则判据用的就不会是两套口径。
     """
     baseline_us = read_timing(_latest_result(base / "baseline", "baseline"))
     plan = _json(base / "plan.json") or {}
@@ -402,10 +406,18 @@ def _iteration_state(
                 ),
                 "delta_pct": delta["delta_pct"],
                 "in_noise": delta["in_noise"],
+                # 绝对读数与方向化收益一并给出（2026-10 真机 #28：只有 delta_pct
+                # 时，-6.4% 的劣化在 agent 眼里与"6.4% 的变化"无法区分——它不知
+                # 道该回退重试还是乘胜追击。speedup 正数=更好，与方向无关）
+                "after_us": after_us,
+                "speedup_pct": delta["speedup_pct"],
             }
         )
     return {
         "operator": str(getattr(base, "name", "") or ""),
+        # 基线绝对读数放顶层：各轮 delta 都是"相对谁"算的，那个"谁"本身也得在场，
+        # 否则读数只能靠 delta 反推——而 delta 的符号还依赖 direction 才可解读
+        "baseline_us": baseline_us,
         "goal": {
             "metric": RESULT_TIMING_FIELD,
             "direction": direction,

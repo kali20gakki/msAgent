@@ -25,7 +25,7 @@ agent 用本脚本评估是否继续，输入是结构化的轮次状态 JSON，
             "noise_band_pct": 5},
   "rounds": [
     {"round": 1, "mechanism": "v-split 扩核", "precision": "pass",
-     "delta_pct": -32.6, "in_noise": false, "note": "..."}
+     "delta_pct": -32.6, "in_noise": false, "after_us": 67.4, "speedup_pct": 32.6}
   ],
   "candidates": {"remaining": ["prelude 裁剪", "barrier 链缩短"], "exhausted": ["扩核"]},
   "hardware_limit_evidence": null,
@@ -162,9 +162,17 @@ def _rule_hits(state: dict, cfg: dict) -> tuple[list[dict], str | None]:
     reached = d is not None and (
         (direction == "lower" and d <= -threshold) or
         (direction == "higher" and d >= threshold))
+    # 文案必须带方向（2026-10 真机 #28）：只写"delta 6.377%（达标线 5.0%）"时，
+    # -6.4% 的劣化与 6.4% 的改善在人眼与 agent 眼里都区分不开
+    improve_word = ("数值变小才是改善，达标需 delta ≤ -" if direction == "lower"
+                    else "数值变大才是改善，达标需 delta ≥ +")
+    speedup_note = ""
+    if isinstance(last.get("speedup_pct"), (int, float)):
+        speedup_note = f"；该轮 speedup {last['speedup_pct']}%（正数=改善）"
     hits.append({"rule": "goal_reached",
                  "hit": bool(reached and last.get("precision") == "pass"),
-                 "detail": f"最近一轮 delta {d}%（达标线 {threshold:.1f}%，来源: {threshold_src}）"})
+                 "detail": (f"最近一轮 delta {d}%（方向 {direction}：{improve_word}"
+                            f"{threshold:.1f}%，来源: {threshold_src}{speedup_note}）")})
 
     # ② candidates_exhausted：无剩余候选机制
     remaining = cand.get("remaining", [])

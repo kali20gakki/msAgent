@@ -141,6 +141,11 @@ class StateProjection:
     # 而那个动作其实一步没走。真机验出过一次：三条提案 evidence 全给对、门禁放行、
     # 执行器说"缺少算子名"，两个任务以 contract_violation 失败，agent 侧 denied: 0。
     failed_proposals: tuple[dict[str, Any], ...] = ()
+    # 已试过的编辑与实测结果（算子调优专属）。2026-10 真机 #28：continue 后 agent
+    # 对上一轮的实测一无所知——state.rounds 只有 delta_pct:-6.377，它看不出那是
+    # 变慢 6.4%，于是原样重提了同一份改动。从 ``om.iteration_state`` 同源取数：
+    # 提示词里各轮的数字与停止准则判据用的是同一份组装，不是两套口径。
+    op_iteration: dict[str, Any] = field(default_factory=dict)
 
     @property
     def missing_facts(self) -> list[str]:
@@ -229,6 +234,19 @@ def project(
     proj.effective = _json(run_dir / "state" / "effective_state.json")
     proj.service = _service(run_dir)
     proj.noise = _noise(run_dir)
+
+    # 算子调优的迭代历史。edit_round 取控制面 ``state/op-r{N}.json``——那个文件是
+    # 唯一事实源（真机 #28b：意图体自带 edit_round 被照收，产物写错了轮目录）；
+    # goal_pct 不传，与协调器喂冻结的口径一致（脚本据噪声带判达标）
+    if proj.phase == pm.OPERATOR_TUNING and proj.selected is not None:
+        from msagent.tuner_orchestrator.phases import op_machine as om
+
+        op = str(proj.selected.get("op") or "")
+        op_state = _json(run_dir / "state" / f"op-r{round_no}.json") or {}
+        proj.op_iteration = om.iteration_state(
+            round_dir / "tuning" / op,
+            edit_round=int(op_state.get("edit_round") or 1),
+        )
 
     # CANN 源码自动克隆的预授权状态。**现读而非让 AI 去现读**——投影本身就是现读，
     # 而"禁止凭会话记忆断言授权状态"这条规则，由控制面直接给出值比叮嘱它去查更稳。

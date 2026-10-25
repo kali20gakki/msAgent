@@ -279,6 +279,24 @@ def test_iteration_state_lists_every_round_so_far(tmp_path):
     assert state["rounds"][1]["delta_pct"] == -30.0
 
 
+def test_iteration_state_carries_absolute_readings_and_speedup(tmp_path):
+    """每轮带绝对读数与方向化收益（真机 #28a）。
+
+    只有 delta_pct 时，-6.4% 的劣化与"6.4% 的变化量"无法区分——agent 看不出
+    该回退重试还是乘胜追击，真机上它把变慢 6.4% 当成变化量原样重提了同一份
+    改动。speedup 恒为"正数=改善"，与方向无关。
+    """
+    base = seed(tmp_path, rounds=[(1, 120.0, "pass")])
+    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+        "op_iteration_state"
+    ]
+    assert state["baseline_us"] == 100.0
+    row = state["rounds"][0]
+    assert row["after_us"] == 120.0
+    assert row["delta_pct"] == 20.0
+    assert row["speedup_pct"] == -20.0  # lower 方向：读数变大 20% 即劣化 20%
+
+
 def test_unmeasured_precision_is_none_not_pass(tmp_path):
     """精度没测到时写 None，不写 pass。
 
@@ -1351,3 +1369,73 @@ def test_critic_stamps_its_edit_round(tmp_path):
     verdict = json.loads((tuning / "critic.json").read_text(encoding="utf-8"))
     assert verdict["verdict"] == "approve"
     assert verdict["edit_round"] == 3
+
+
+# ------------------------------------------------- 停止准则的判读文案
+
+
+def test_goal_reached_detail_states_the_direction(tmp_path):
+    """达标判读必须带方向与 speedup（真机 #28a）。
+
+    真机 round 1 的 verdict detail 是"最近一轮 delta 6.377%（达标线 5.0%）"——
+    没有方向、没有绝对读数，-6.4% 的劣化在 agent 眼里与"6.377% 的变化量"无法
+    区分，它原样重提了同一份改动。直跑随包分发的脚本钉住新文案。
+    """
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[3]
+    script = (
+        repo
+        / "skills"
+        / "operator"
+        / "ops-performance-tuning"
+        / "scripts"
+        / "stop_condition_eval.py"
+    )
+    if not script.is_file():
+        import pytest
+
+        pytest.skip(f"脚本不在预期位置：{script}")
+
+    # 真机 round 1 的实测形态：250.053 → 266.0µs，劣化 6.377%
+    state = {
+        "operator": "demo",
+        "goal": {
+            "metric": "kernel_avg_us",
+            "direction": "lower",
+            "goal_pct": None,
+            "noise_band_pct": 5.0,
+        },
+        "rounds": [
+            {
+                "round": 1,
+                "mechanism": "SEQ_BLOCK 256→32",
+                "precision": "pass",
+                "delta_pct": 6.377,
+                "in_noise": False,
+                "after_us": 266.0,
+                "speedup_pct": -6.377,
+            }
+        ],
+        "candidates": {"remaining": ["别的机制"], "exhausted": []},
+        "hardware_limit_evidence": None,
+        "budget": {"max_rounds": 8, "deadline": None},
+    }
+    state_path = tmp_path / "state.json"
+    verdict_path = tmp_path / "verdict.json"
+    state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(script), "--state", str(state_path), "--output", str(verdict_path)],
+        capture_output=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+    goal = next(h for h in verdict["rule_hits"] if h["rule"] == "goal_reached")
+    assert goal["hit"] is False  # 劣化不达标
+    assert "数值变小才是改善" in goal["detail"]
+    assert "≤ -5.0%" in goal["detail"]
+    assert "speedup -6.377%" in goal["detail"]
+    # 单轮劣化不触发"连续 N 轮无收益"（N=2），也不判停——该继续试
+    assert verdict["action"] == "continue"

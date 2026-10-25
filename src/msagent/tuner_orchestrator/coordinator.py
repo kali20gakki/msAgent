@@ -503,10 +503,26 @@ class Coordinator:
             # 的开始**，重采计数清零——上一轮的失败次数不该顶死这一轮的预算。
             # RECOLLECT 自环不清零：它就是这个计数器在累加的那条边
             state["profile_retries"] = 0
+        payload = decision.as_event_payload(current)
+        if decision.target == om.REJECT and current != om.REJECT:
+            # 弃候选即收拾编辑现场（真机 #28d 同源）：stop verdict 的
+            # rollback_and_stop 只改了走向，树还挂着本候选的改动——下一个候选
+            # 的基线量的是脏树，会被"基线必须量干净实现"的脏树门拦死在原地。
+            # 回退整棵树（多轮累积一并洗掉，见 ``_revert_round_edit``）；rounds/
+            # 不归档——下一个候选是新的轮号与新的产物目录，旧轮次是要留档的证据
+            selected = inputs.get("op_selected") or {}
+            op = str((selected or {}).get("op") or "")
+            round_dir = self.run_dir / f"round-{round_no}"
+            tuning_dir = round_dir / "tuning" / op if op else round_dir / "tuning"
+            revert_note = self._revert_round_edit(
+                tuning_dir, int(state.get("edit_round") or 1)
+            )
+            if revert_note:
+                payload["edit_reverted"] = revert_note
         self._write_op_state(round_no, state)
         self.store.append_event(
             "op_decision",
-            decision.as_event_payload(current),
+            payload,
             phase=pm.OPERATOR_TUNING,
             round_no=round_no,
         )
@@ -1210,24 +1226,35 @@ class Coordinator:
         return state
 
     def _revert_round_edit(self, tuning_dir: Any, edit_round: int) -> str:
-        """把挂在本轮编辑上的工作树改动回退（``_reset_on_caliber_change`` 调）。
+        """把挂在本候选各编辑轮次上的工作树改动回退。
 
-        入：``tuning_dir`` 该算子的产物目录、``edit_round`` 拨回前的编辑轮次。
-        出：回退说明；无挂起编辑时为空串。**失败不抛也不拦拨回**：基线执行器另有
-        脏树门兜底，这里做不成的会以更准确的措辞在那里拦下。
+        入：``tuning_dir`` 该算子的产物目录、``edit_round`` 最后一个编辑轮次。
+        出：回退说明；无挂起编辑时为空串。**失败不抛也不拦调用方**：基线执行器
+        另有脏树门兜底，这里做不成的会以更准确的措辞在那里拦下。调用方两处——
+        口径拨回（``_reset_on_caliber_change``）与 REJECT 弃候选
+        （``_advance_op_state``）——要的都是"整棵树回干净"，故**聚合 1..edit_round
+        各轮的记录**：``revert_tree`` 撤的是全部已跟踪改动（多轮累积一并洗掉），
+        而新建文件的删除按名单走，只拿最后一轮的名单会漏掉早前轮次建的新文件。
 
         回退按 op.edit 落盘的记录来（``patch.py`` 的既有原语，此前一直没有调用
         方）：patch.diff 对应已跟踪改动，edit.json 的 ``untracked_not_in_diff``
         对应新建文件。机器只撤销自己记过账的改动——新建文件按名单逐个删、
-        不属于本轮的未跟踪文件不碰，与 ``revert_tree`` 对主工作树的纪律一致。
+        不属于这些轮次的未跟踪文件不碰，与 ``revert_tree`` 对主工作树的纪律一致。
         """
         from msagent.tuner_orchestrator.executors import patch as pt
 
-        round_dir = Path(tuning_dir) / "rounds" / str(edit_round)
-        if not (round_dir / "patch.diff").is_file():
+        rounds = Path(tuning_dir) / "rounds"
+        created: list[str] = []
+        tree = ""
+        found_patch = False
+        for index in range(1, max(int(edit_round), 1) + 1):
+            record = self._json_or_none(rounds / str(index) / "edit.json") or {}
+            if (rounds / str(index) / "patch.diff").is_file():
+                found_patch = True
+            tree = tree or str(record.get("tree") or "")
+            created += [str(name) for name in (record.get("untracked_not_in_diff") or [])]
+        if not found_patch:
             return ""
-        record = self._json_or_none(round_dir / "edit.json") or {}
-        tree = str(record.get("tree") or "")
         if not tree:
             tree, _mismatch = pt.resolve_tree(self.deps)
         if not tree:
@@ -1237,7 +1264,7 @@ class Coordinator:
             tree,
             scope=pt.SCOPE_DECLARED_MAIN,
             declared_root=tree,
-            created=[str(name) for name in (record.get("untracked_not_in_diff") or [])],
+            created=created,
         )
         return f"{'已按记录回退' if ok else '回退未成'}：{detail}"
 

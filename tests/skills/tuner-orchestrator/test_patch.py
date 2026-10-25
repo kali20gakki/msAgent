@@ -541,3 +541,122 @@ def test_edit_records_new_files_left_out_of_the_diff(deps, repo):
     )
     assert record["untracked_not_in_diff"] == ["brand_new.py"]
     assert result.metrics["untracked_not_in_diff"] == 1
+
+
+# ------------------------------------------------- 落盘位置与同款拦截
+
+
+def _control_state(deps: ExecutorDeps, edit_round: int) -> None:
+    """写一份控制面子状态（``state/op-r1.json``），edit_round 为给定值。"""
+    import json
+
+    path = deps.run_dir / "state" / "op-r1.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {"op_state": "CANDIDATE_EDIT", "edit_round": edit_round, "profile_retries": 0}
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_edit_round_comes_from_the_control_plane_not_the_intent(deps, repo):
+    """迭代轮次以 ``state/op-r{N}.json`` 为准，意图体里的旧值不照收（真机 #28b）。
+
+    continue 之后控制面已把 edit_round 递增，而 agent 提案时带的还是它以为的
+    旧值——真机上它带着 edit_round:1 重提，产物把 rounds/1/patch.diff 覆盖了，
+    第一轮的实测记录就地灭失。
+    """
+    _resolved(deps, repo)
+    _control_state(deps, 2)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+
+    result = _edit(deps, edit_round=1)  # 意图里的过期值
+    assert result.ok, result.error
+    assert result.metrics["edit_round"] == 2
+    assert result.metrics["edit_round_source"] == "control"
+    rounds = deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds"
+    assert (rounds / "2" / "patch.diff").is_file()
+    assert not (rounds / "1").exists()
+
+
+def test_edit_round_falls_back_to_the_intent_without_control_state(deps, repo):
+    """控制面状态读不到（手工恢复的残盘）时回落意图值，metrics 注明来源。
+
+    不静默回落：判定复盘时要看得出这份产物挂在哪个口径上。
+    """
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 3\n", encoding="utf-8")
+
+    result = _edit(deps, edit_round=3)
+    assert result.ok, result.error
+    assert result.metrics["edit_round"] == 3
+    assert result.metrics["edit_round_source"] == "intent"
+    assert (
+        deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds" / "3" / "patch.diff"
+    ).is_file()
+
+
+def test_edit_refuses_a_diff_already_measured_in_a_prior_round(deps, repo):
+    """与前轮 patch 字节相同且那轮已实测 → 拒，消息带那轮的实测结论（真机 #28c）。
+
+    plan 拒收有 plan_sha256 键控，edit 此前没有同款拦截：同一份改动用同一把
+    量尺再量一遍不会有新信息，只会烧一轮 bench。
+    """
+    import json
+
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    first = _edit(deps, edit_round=1)
+    assert first.ok, first.error
+
+    rounds = deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds"
+    (rounds / "1" / "perf.json").write_text(
+        json.dumps(
+            {
+                "measured": True,
+                "speedup_pct": -6.377,
+                "baseline_us": 250.053,
+                "after_us": 266.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    # 控制面翻到第 2 轮；agent 回退后原样重改同一处——diff 与第 1 轮字节相同
+    _control_state(deps, 2)
+    _git(repo, "checkout", "--", ".")
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+
+    result = _edit(deps, edit_round=2)
+    assert not result.ok
+    assert result.error_class == ERROR_CONTRACT
+    assert "第 1 轮" in result.error
+    assert "-6.377" in result.error
+    assert "劣化" in result.error
+    # 前轮产物原样在盘上，没有被这次拒绝碰过
+    assert (rounds / "1" / "patch.diff").is_file()
+    assert not (rounds / "2").exists()
+
+
+def test_edit_allows_retrying_a_diff_that_was_never_measured(deps, repo):
+    """前轮没实测（如精度就没过）时，同款改动可以重试——上次根本没量到。
+
+    拦截条件是"已实测"，不是"出现过"：没量过的重跑是补测，不是重复实验。
+    """
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    first = _edit(deps, edit_round=1)
+    assert first.ok, first.error
+
+    # rounds/1 无 perf.json（未实测）
+    _control_state(deps, 2)
+    _git(repo, "checkout", "--", ".")
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+
+    result = _edit(deps, edit_round=2)
+    assert result.ok, result.error
+    assert result.metrics["edit_round"] == 2
+    rounds = deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds"
+    assert (rounds / "2" / "patch.diff").is_file()

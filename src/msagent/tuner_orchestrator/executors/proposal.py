@@ -51,6 +51,52 @@ def _round_dir(deps: ExecutorDeps, params: dict[str, Any]) -> Path:
     return deps.run_dir / f"round-{int(params.get('round_no', 1))}"
 
 
+def _read_json(path: Path) -> Any:
+    """入：``path``。出：解析后的 JSON；不可读/损坏时为 None（调用方自行回落）。"""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _measured_duplicate(
+    rounds_dir: Path, edit_round: int, diff: str
+) -> dict[str, Any] | None:
+    """比对当前 diff 与同口径纪元内的前轮 patch（``op.edit`` 的同款拦截）。
+
+    入：``rounds_dir`` 本算子的 ``rounds/`` 目录、``edit_round`` 当前迭代轮次、
+    ``diff`` 刚从工作树生成的 diff 文本。出：撞车时为该轮记录（轮号 + ``perf.json``
+    的读数，给失败消息引用）；无撞车为 None。
+
+    只认 **有实测结论** 的前轮（``perf.json`` 在且 ``measured`` 为真）：没测过的
+    同款改动可以重试——上次可能根本没量到。比对范围是 ``rounds/1..edit_round-1``，
+    归档目录（``rounds-*``）不在其中，跨口径纪元的重试不受此限。
+    """
+    import hashlib
+
+    # 比对走文本而非裸字节：patch 落盘用 write_text，Windows 上换行会被翻译成
+    # CRLF——拿盘上字节对内存里的 LF 串做哈希，同一份改动会被判成不同
+    digest = hashlib.sha256(diff.encode("utf-8")).hexdigest()
+    for index in range(1, max(edit_round, 1)):
+        prior = rounds_dir / str(index)
+        patch = prior / "patch.diff"
+        if not patch.is_file():
+            continue
+        try:
+            on_disk = hashlib.sha256(
+                patch.read_text(encoding="utf-8").encode("utf-8")
+            ).hexdigest()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if on_disk != digest:
+            continue
+        perf = _read_json(prior / "perf.json")
+        if not isinstance(perf, dict) or not perf.get("measured"):
+            continue
+        return {"round": index, **perf}
+    return None
+
+
 def _hotspots(deps: ExecutorDeps, params: dict[str, Any]) -> tuple[Path, dict | None]:
     """入：``deps``、``params``。出：``(候选池路径, 内容)``；不可读时内容为 None。"""
     path = _round_dir(deps, params) / "hotspots.json"
@@ -451,7 +497,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "cases": params.get("cases"),
         "rationale": params.get("rationale"),
         # 剩余与已证伪的机制：停止准则的"候选耗尽"规则读它们（见
-        # op_machine._iteration_state）。不给则两者为空，那条规则不触发
+        # op_machine.iteration_state）。不给则两者为空，那条规则不触发
         "remaining_mechanisms": params.get("remaining_mechanisms"),
         "exhausted_mechanisms": params.get("exhausted_mechanisms"),
     }
@@ -525,7 +571,7 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     出：产物为 ``round-N/tuning/<op>/rounds/<i>/patch.diff``。
 
     改动仍由 agent 在工程仓里写（部署侧那台机上 vllm-ascend 是 editable 安装且
-    import 直接解析到工程仓，所以改在隔离副本里根本测不到）；本执行器做三件事：
+    import 直接解析到工程仓，所以改在隔离副本里根本测不到）；本执行器做四件事：
 
     1. **工作树由控制面定**，取 ``resolved`` 的 ``vllm_ascend_root``，不取提案给的
        路径。提案给了而不一致只记录、不判失败——真改在别处的话权威那棵树必然干净，
@@ -535,6 +581,9 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
        因为后面每一步都会信它。
     3. **工作树干净即失败**。"说改了而磁盘上没改"必须报出来，否则会落下一份空 diff，
        而它看起来与"改了但 diff 没取到"完全一样。
+    4. **落盘位置由控制面定**（轮号与迭代轮次都取 ``state/op-r{N}.json`` 与任务
+       自带的轮号，不取意图体参数），且**与已实测过的前轮 diff 相同即拒**——
+       同一份改动用同一把量尺再量一遍不会有新信息。
     """
     from msagent.tuner_orchestrator.executors import patch as pt
 
@@ -559,13 +608,40 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         # 任务失败不走 policy_denial，agent 收不到可据以修正的东西
         return failed(generated.detail, ERROR_CONTRACT)
 
-    round_dir = (
-        _round_dir(deps, params)
-        / "tuning"
-        / op
-        / "rounds"
-        / str(params.get("edit_round", 1))
-    )
+    # 落盘位置由控制面定（真机 #28b）：continue 之后控制面已把 edit_round 递增，
+    # 而意图体里带的还是它提案当时以为的旧值——真机上 agent 带着 edit_round:1 重提，
+    # 产物把 rounds/1/patch.diff 覆盖了。``state/op-r{N}.json`` 由协调器单写、是
+    # 子状态的唯一事实源；读不到（如手工恢复的残盘）回落意图值并在 metrics 注明
+    # 来源，判定复盘时才看得出这份产物挂在哪个口径上。轮号同理取任务自带的
+    # 控制面值，不信 args 里的
+    round_no = int(context.task.round_no or 1)
+    op_state = _read_json(deps.run_dir / "state" / f"op-r{round_no}.json")
+    if isinstance(op_state, dict) and op_state.get("edit_round"):
+        edit_round = int(op_state["edit_round"])
+        edit_round_source = "control"
+    else:
+        edit_round = int(params.get("edit_round") or 1)
+        edit_round_source = "intent"
+    tuning_base = deps.run_dir / f"round-{round_no}" / "tuning" / op
+
+    # 同款改动拦截（真机 #28c）：plan 拒收有 plan_sha256 键控，edit 这边此前没有。
+    # 只拦"同一口径纪元内、且实测过的轮次"——diff 字节相同而那轮已有 perf.json，
+    # 说明这份改动已经用同一把量尺量过，重跑一遍不会有新信息；前轮没实测（比如
+    # 精度就没过）时重试是合法的。归档的 ``rounds-*`` 天然不在比对范围内：跨口径
+    # 纪元重试同款改动是正当的——旧量尺量错了，正该再量一次
+    duplicate = _measured_duplicate(tuning_base / "rounds", edit_round, generated.diff)
+    if duplicate is not None:
+        speedup = duplicate.get("speedup_pct")
+        word = "改善" if isinstance(speedup, (int, float)) and speedup >= 0 else "劣化"
+        return failed(
+            f"这份改动与第 {duplicate['round']} 轮完全相同，而那一轮已实测过："
+            f"speedup {speedup}%（{word}，改后 {duplicate.get('after_us')}µs vs "
+            f"基线 {duplicate.get('baseline_us')}µs）。同一份改动再跑一遍不会有新"
+            "结果——先把那一轮的改动回退，再提别的变量或方向",
+            ERROR_CONTRACT,
+        )
+
+    round_dir = tuning_base / "rounds" / str(edit_round)
     round_dir.mkdir(parents=True, exist_ok=True)
     (round_dir / "patch.diff").write_text(generated.diff, encoding="utf-8")
     edit_record: dict[str, Any] = {"tree": tree}
@@ -588,7 +664,8 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     return succeeded(
         artifacts=[artifact(rel, "op_patch")],
         metrics={
-            "edit_round": params.get("edit_round", 1),
+            "edit_round": edit_round,
+            "edit_round_source": edit_round_source,
             "bytes": len(generated.diff),
             "tree": tree,
             "untracked_not_in_diff": len(generated.untracked),

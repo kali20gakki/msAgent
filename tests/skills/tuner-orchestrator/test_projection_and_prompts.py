@@ -1312,3 +1312,88 @@ def test_count_is_right_immediately_after_an_install(tmp_path):
         )
     finally:
         store.close()
+
+
+# ------------------------------------------------- 算子迭代历史的投影与渲染
+
+
+def _tuning_run(tmp_path: Path, *, round1_us: float = 266.0) -> Path:
+    """摆一个有两轮实测的算子调优 run（round1 缺省劣化，round2 改善）。
+
+    读数形态按 result_saver 落盘的实样（``{variant}_event_*.json`` +
+    ``kernel_avg_us``）——投影走 ``om.iteration_state`` 同源组装，摆错形态
+    读到的就是 None，用例会以"读数缺失"而非"断言失败"暴露。
+    """
+    run_dir = make_run(
+        tmp_path,
+        baseline=BASELINE,
+        hotspots={"round": 1, "non_operator": False, "candidates": [SELECTED]},
+    )
+    op = SELECTED["op"]
+    base = run_dir / "round-1" / "tuning" / op
+    base.mkdir(parents=True, exist_ok=True)
+    _write(
+        run_dir / "state" / "op-r1.json",
+        {"op_state": "CANDIDATE_EDIT", "edit_round": 2, "profile_retries": 0},
+    )
+    _write(base / "scope.json", {"op": op, "timing_direction": "lower"})
+    (base / "baseline").mkdir(exist_ok=True)
+    _write(
+        base / "baseline" / "baseline_event_20261021T010000Z.json",
+        {"op": op, "variant": "baseline", "kernel_avg_us": 250.053, "status": "ok"},
+    )
+    for index, us in ((1, round1_us), (2, 230.0)):
+        round_dir = base / "rounds" / str(index)
+        round_dir.mkdir(parents=True, exist_ok=True)
+        _write(
+            round_dir / f"round{index}_event_20261021T02000{index}Z.json",
+            {"op": op, "variant": f"round{index}", "kernel_avg_us": us, "status": "ok"},
+        )
+        _write(round_dir / "edit.json", {"tree": "/x", "variable": f"变量{index}"})
+        _write(round_dir / "accuracy.json", {"pass": True, "exit_code": 0})
+    return run_dir
+
+
+def test_projection_carries_the_iteration_history(tmp_path):
+    """算子调优阶段投影带出迭代历史（真机 #28a）：continue 后 agent 得看得到
+    上一轮实测了什么、方向如何。"""
+    proj = project(_tuning_run(tmp_path), phase=pm.OPERATOR_TUNING, round_no=1)
+    assert proj.op_iteration["baseline_us"] == 250.053
+    rounds = proj.op_iteration["rounds"]
+    assert [r["round"] for r in rounds] == [1, 2]
+    assert rounds[0]["after_us"] == 266.0
+    assert rounds[0]["speedup_pct"] == -6.377  # 250.053 → 266.0：变慢 6.4%
+    assert rounds[1]["speedup_pct"] > 0
+
+
+def test_other_phases_carry_no_iteration_history(tmp_path):
+    """非算子调优阶段不组装迭代历史——那节的数字只对当前候选有意义。"""
+    proj = project(_tuning_run(tmp_path), phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.op_iteration == {}
+
+
+def test_role_prompt_renders_edit_history_with_direction_words(tmp_path):
+    """角色提示词渲染迭代历史，方向写成人话（真机 #28：-6.377% 的 delta 在
+    agent 眼里与"6.377% 的变化量"无法区分，它原样重提了同一份改动）。"""
+    text = render_role(
+        project(_tuning_run(tmp_path), phase=pm.OPERATOR_TUNING, round_no=1), "operator"
+    )
+    assert "已试过的编辑与实测结果" in text
+    assert "250.053" in text  # 基线绝对读数
+    assert "变慢 6.377%" in text  # 劣化轮的方向化结论，不是裸 delta
+    assert "变快" in text
+    # 累积树引导（#28d）：负收益改动不会自动消失，重提前先回退
+    assert "仍在工程仓里" in text
+    assert "单变量归因" in text
+
+
+def test_role_prompt_omits_revert_guidance_without_a_worse_round(tmp_path):
+    """没有负收益轮时不渲染回退引导——引导须与事实相符，空喊会稀释可信度。"""
+    text = render_role(
+        project(
+            _tuning_run(tmp_path, round1_us=240.0), phase=pm.OPERATOR_TUNING, round_no=1
+        ),
+        "operator",
+    )
+    assert "已试过的编辑与实测结果" in text
+    assert "仍在工程仓里" not in text
