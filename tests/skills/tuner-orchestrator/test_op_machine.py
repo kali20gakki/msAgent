@@ -286,8 +286,23 @@ def test_freeze_reads_products_into_flat_facts(tmp_path):
         ),
         encoding="utf-8",
     )
+    (base / "rounds" / "1" / "patch.diff").write_text(
+        "diff --git a/x b/x\n", encoding="utf-8"
+    )
+    (base / "rounds" / "1" / "edit.json").write_text(
+        json.dumps({"variable": "v1"}), encoding="utf-8"
+    )
+    # 实测产物带章（真机 #1）：章由 patch+edit 算，对不上账即视同不在
     (base / "rounds" / "1" / "accuracy.json").write_text(
-        json.dumps({"pass": True}), encoding="utf-8"
+        json.dumps(
+            {
+                "pass": True,
+                "measured_diff_sha256": om.round_edit_fingerprint(
+                    base / "rounds" / "1"
+                ),
+            }
+        ),
+        encoding="utf-8",
     )
     inputs = om.freeze_op_inputs(base, op_state=om.BOUND_ANALYSIS, edit_round=1)
     assert inputs["scope_present"] is True
@@ -429,6 +444,46 @@ def test_perf_reads_timing_back_from_scope(tmp_path):
     assert "--repeat" in args and "70" in args
 
 
+def test_perf_stamps_the_edit_it_measures(tmp_path):
+    """perf 落盘带编辑指纹（真机 #1）：测量开始前抄盘上编辑的章——同轮再次
+
+    落盘后，旧读数按指纹对账不再顶新编辑的门。章在跑基准**前**取：测量中途
+    落盘的新编辑抢不走这份读数的归属。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    base = run_dir / "round-1" / "tuning" / "demo"
+    base.mkdir(parents=True)
+    (base / "scope.json").write_text(
+        json.dumps(
+            {
+                "timing": {"method": "npu_event", "warmup": 7, "repeat": 70},
+                "soc": "a2",
+                "mode": "board",
+                "benchmark_command": ["python", "bench.py"],
+                "timing_regex": r"kernel_avg_us=([0-9.]+)",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rd = base / "rounds" / "2"
+    rd.mkdir(parents=True)
+    (rd / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    (rd / "edit.json").write_text(
+        json.dumps({"variable": "v1", "untracked_not_in_diff": []}),
+        encoding="utf-8",
+    )
+    deps = ExecutorDeps(run_dir=run_dir, scripts=FakeScripts())
+    task = Task(
+        task_id="t1",
+        kind="op.perf",
+        params={"op": "demo", "round_no": 1, "edit_round": 2},
+    )
+    result = op_exec.perf(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+    assert result.ok, result.error
+    marker = json.loads((rd / "perf.json").read_text(encoding="utf-8"))
+    assert marker["measured_diff_sha256"] == om.round_edit_fingerprint(rd)
+
+
 def test_perf_refuses_without_scope(tmp_path):
     """没有 scope.json 就不跑——口径无从对齐。"""
     result, _ = run_action(
@@ -475,6 +530,27 @@ def test_accuracy_refuses_to_invent_a_command(tmp_path):
         scripts=FakeScripts(),
     )
     assert result.status == "failed" and "臆造" in result.error
+
+
+def test_accuracy_stamps_the_edit_it_measures(tmp_path):
+    """accuracy 落盘带编辑指纹（真机 #1）：精度结论归属于跑测试那一刻的编辑。"""
+    run_dir = tmp_path / "tuner-demo"
+    rd = run_dir / "round-1" / "tuning" / "demo" / "rounds" / "1"
+    rd.mkdir(parents=True)
+    (rd / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    (rd / "edit.json").write_text(
+        json.dumps({"variable": "v1", "untracked_not_in_diff": []}),
+        encoding="utf-8",
+    )
+    result, _ = run_action(
+        op_exec.accuracy,
+        tmp_path,
+        {"op": "demo", "round_no": 1, "edit_round": 1, "command": ["pytest"]},
+        scripts=FakeScripts(),
+    )
+    assert result.ok
+    payload = json.loads((rd / "accuracy.json").read_text(encoding="utf-8"))
+    assert payload["measured_diff_sha256"] == om.round_edit_fingerprint(rd)
 
 
 def test_critic_without_reviewer_rejects(tmp_path):

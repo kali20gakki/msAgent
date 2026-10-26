@@ -386,17 +386,24 @@ def _planning_context(coordinator: Coordinator) -> handlers.PlanContext:
 
 
 def _review_ready(run_dir: Path) -> None:
-    """摆齐 OP_REVIEW 的合法盘面：基线读数 + 当前编辑轮的复测读数。
+    """摆齐 OP_REVIEW 的合法盘面：基线读数 + 当前编辑轮的可归属实测集。
 
     不摆的话两份 result 缺失，规划器无从出对比报告——旧代码在这里落穿到
     停止准则（没对比也判停），那是把"量测还没齐"藏进了停止判定里。
+    真机 #1 起实测须带章（patch+edit 定指纹）：无章的读数按"未测到"处理，
+    "同轮重测换了结果文件"也就不再改变迭代状态——digest 键控测试靠它。
     """
     _baseline_done(run_dir)
+    round1 = run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
+    round1.mkdir(parents=True, exist_ok=True)
+    (round1 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    _write(round1 / "edit.json", {"variable": "v1"})
+    stamp = om.round_edit_fingerprint(round1)
     _write(
-        run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
-        / "round1_event_20261021T020000Z.json",
+        round1 / "round1_event_20261021T020000Z.json",
         {"op": OP, "variant": "round1", "kernel_avg_us": 30.1},
     )
+    _write(round1 / "perf.json", {"measured": True, "measured_diff_sha256": stamp})
 
 
 def _seed_succeeded(store: StateStore, kind: str, params: dict) -> str:
@@ -1599,8 +1606,9 @@ def test_a_reject_decision_reverts_the_candidate_edit(tmp_path):
 def test_a_reject_without_a_pending_edit_records_no_revert(tmp_path):
     """无挂起编辑的 REJECT（如采集就失败）不留回退键——事件如实反映"没动树"。"""
     run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
-    _review_ready(run_dir)
+    _baseline_done(run_dir)
     # 唯一读数在噪声带内（42.5 → 44.0：+3.5%）→ OT-7 不过、且无任何 patch
+    #（不走 _review_ready：那会摆上可归属实测集，本用例要的恰是无挂起编辑）
     _write(
         run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
         / "round1_event_20261021T030000Z.json",
@@ -1652,10 +1660,19 @@ def test_an_accuracy_record_without_its_artifact_does_not_hold_the_gate(tmp_path
         context = _planning_context(coordinator)
         assert [task.kind for task in handlers.plan_tasks(context)] == ["op.accuracy"]
 
-        # 产物落回当前轮目录：记录与产物重新对上，门关上
+        # 产物落回当前轮目录（可归属集，真机 #1：patch+edit 定指纹、实测带同章）：
+        # 记录与产物重新对上，门关上
+        round1 = run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
+        round1.mkdir(parents=True, exist_ok=True)
+        (round1 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+        _write(round1 / "edit.json", {"variable": "v1"})
         _write(
-            run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "accuracy.json",
-            {"op": OP, "pass": True},
+            round1 / "accuracy.json",
+            {
+                "op": OP,
+                "pass": True,
+                "measured_diff_sha256": om.round_edit_fingerprint(round1),
+            },
         )
         context = _planning_context(coordinator)
         assert [task.kind for task in handlers.plan_tasks(context)] == []
@@ -1676,12 +1693,62 @@ def test_a_perf_record_without_its_artifact_does_not_hold_the_gate(tmp_path):
         context = _planning_context(coordinator)
         assert [task.kind for task in handlers.plan_tasks(context)] == ["op.perf"]
 
+        # 同款可归属集（真机 #1）：无章的 perf 不背书——章由 patch+edit 算
+        round1 = run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
+        round1.mkdir(parents=True, exist_ok=True)
+        (round1 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+        _write(round1 / "edit.json", {"variable": "v1"})
         _write(
-            run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "perf.json",
-            {"op": OP, "speedup_pct": 12.5},
+            round1 / "perf.json",
+            {
+                "op": OP,
+                "speedup_pct": 12.5,
+                "measured_diff_sha256": om.round_edit_fingerprint(round1),
+            },
         )
         context = _planning_context(coordinator)
         assert [task.kind for task in handlers.plan_tasks(context)] == []
+    finally:
+        coordinator.close()
+
+
+def test_a_stale_stamp_reopens_the_measurement_gate(tmp_path):
+    """同轮再次落盘编辑后，旧实测的章对不上——记录与产物都在也不顶门，重派。
+
+    真机 #1（r22 round 2）：实测发生在 a26、冻结时盘上是 a29，旧代码把 a26 的
+    数安在 a29 头上。指纹对账后这种盘面不再算"测过了"——重派实测自愈，新读数
+    盖上新章才把门关上。与上一节的"产物不在"同走键缺席分支，但盘面不同：
+    产物在、记录在、章失配。
+    """
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_ACCURACY,
+        plan=dict(PLAN_WITH_BENCH, accuracy_command=["pytest", "-k", OP]),
+    )
+    _baseline_done(run_dir)
+    round1 = run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
+    round1.mkdir(parents=True, exist_ok=True)
+    (round1 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    _write(round1 / "edit.json", {"variable": "v1"})
+    stamp = om.round_edit_fingerprint(round1)
+    _write(
+        round1 / "accuracy.json",
+        {"pass": True, "exit_code": 0, "measured_diff_sha256": stamp},
+    )
+    store = StateStore(run_dir, "tuner-demo")
+    _seed_succeeded(store, "op.accuracy", {"op": OP, "edit_round": 1})
+    store.close()
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        # 记录与产物都在、章也对：门关着
+        context = _planning_context(coordinator)
+        assert [task.kind for task in handlers.plan_tasks(context)] == []
+
+        # 同轮再次落盘另一份编辑：章失配，门重开——错配的精度结论不顶门
+        (round1 / "patch.diff").write_text("diff --git a/y b/y\n", encoding="utf-8")
+        context = _planning_context(coordinator)
+        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.accuracy"]
     finally:
         coordinator.close()
 
@@ -1819,11 +1886,19 @@ def test_a_stale_stop_verdict_replans_the_stop_evaluation(tmp_path):
         },
     )
 
-    # 第二轮读数落地——迭代状态变了，旧 verdict 对不上账
+    # 第二轮读数落地——读数与 perf 章同落（真机 #1 起，OP_PERF 的转移以量测
+    # 过为前提，无章读数不进迭代状态）——迭代状态变了，旧 verdict 对不上账
     _write(
         run_dir / "round-1" / "tuning" / OP / "rounds" / "2"
         / "round2_event_20261021T030000Z.json",
         {"op": OP, "variant": "round2", "kernel_avg_us": 28.7},
+    )
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "rounds" / "2" / "perf.json",
+        {
+            "measured": True,
+            "measured_diff_sha256": om.round_edit_fingerprint(rounds2),
+        },
     )
     coordinator = coordinator_for(run_dir)
     try:

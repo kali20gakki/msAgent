@@ -47,6 +47,8 @@ __all__ = [
     "is_legal_op_transition",
     "pending_proposal",
     "round_result_present",
+    "edit_fingerprint",
+    "round_edit_fingerprint",
     "state_digest",
 ]
 
@@ -216,11 +218,17 @@ def freeze_op_inputs(
 
     round_dir = base / "rounds" / f"{edit_round}"
     inputs["patch_present"] = _nonempty(round_dir / "patch.diff")
+    # 编辑指纹对账（真机 #1）：同轮内再次落盘编辑会覆盖 patch.diff/edit.json
+    # （最后落盘者赢），而实测只测过其中一次。accuracy/perf 落盘时抄当时的
+    # 指纹，这里对不上账即视同"该编辑未被测过"——不设这两个键，门禁与派发门
+    # 走"产物不在"分支重派对应任务，错配的读数不顶门（r22：mechanism 取
+    # a27、数字取 a26，出生即错配）
+    fingerprint = round_edit_fingerprint(round_dir)
     accuracy = _json(round_dir / "accuracy.json")
-    if accuracy is not None:
+    if accuracy is not None and _measured_for_current_edit(fingerprint, accuracy):
         inputs["accuracy_pass"] = bool(accuracy.get("pass"))
     perf = _json(round_dir / "perf.json")
-    if perf is not None:
+    if perf is not None and _measured_for_current_edit(fingerprint, perf):
         inputs["perf_measured"] = True
         inputs["round_speedup_pct"] = perf.get("speedup_pct")
 
@@ -371,6 +379,47 @@ def timing_delta(
     }
 
 
+def edit_fingerprint(diff: str, untracked: Any = ()) -> str:
+    """入：``diff`` patch 全文、``untracked`` 未纳入 diff 的新增文件名。出：指纹。
+
+    指纹回答"这份编辑是哪一次落盘的"：同轮内多次落盘会覆盖 patch.diff/edit.json
+    （最后落盘者赢），而实测只测过其中一次——条目配对全靠它对账（真机 #1：
+    stop_state 的 mechanism 取自最后落盘的 edit.json、数字取自唯一一次实测，
+    出生即错配）。
+
+    比对走文本而非裸字节：patch 落盘用 write_text，Windows 上换行会被翻译成
+    CRLF——与 ``executors.proposal._measured_duplicate`` 同一纪律。untracked
+    参与指纹：diff 不含新增文件，只差新增文件的两份编辑在工程仓里不是同一份
+    改动，实测结论不能互换
+    """
+    import hashlib
+
+    digest = hashlib.sha256(diff.encode("utf-8"))
+    for name in sorted(untracked or []):
+        digest.update(name.encode("utf-8"))
+    return digest.hexdigest()
+
+
+def round_edit_fingerprint(round_dir: Any) -> str | None:
+    """入：``round_dir`` 某编辑轮的产物目录（``rounds/<i>/``）。出：该轮**当前**
+    编辑的指纹；patch 不在或读不出为 None（无从归属，按未测处理）。"""
+    from pathlib import Path
+
+    base = Path(round_dir)
+    try:
+        diff = (base / "patch.diff").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    edit = _json(base / "edit.json") or {}
+    return edit_fingerprint(diff, edit.get("untracked_not_in_diff"))
+
+
+def _measured_for_current_edit(fingerprint: str | None, record: dict[str, Any]) -> bool:
+    """实测记录（perf/accuracy）是否属于当前编辑：指纹对不上即不是——旧编辑
+    的读数与结论不顶新编辑的门。"""
+    return bool(fingerprint and record.get("measured_diff_sha256") == fingerprint)
+
+
 def round_timings(base: Any, edit_round: int) -> dict[str, Any]:
     """入：``base`` 本算子的产物目录、``edit_round`` 迭代轮次。
     出：``{baseline_us, after_us, speedup_pct, delta_pct, in_noise}``。
@@ -412,6 +461,9 @@ def iteration_state(
 
     投影（``agents/projection.py``）也从这里取数渲染"已试过的编辑与实测结果"：
     同一个组装器喂两处，提示词里各轮数字与停止准则判据用的就不会是两套口径。
+
+    读数与精度按编辑指纹对账（真机 #1）：同轮内再次落盘编辑后，旧实测对新编辑
+    无从归属——对不上指纹的轮次按"未测到"处理，mechanism 仍如实记当前编辑。
     """
     # 显式目标只认正数：0/负数/非数一律按"未配置"落 None（真机账 #4）。0 是各处
     # 缺省门槛的形状，透传会让脚本把达标线判成 0——一轮微量改善且精度通过即停，
@@ -432,8 +484,18 @@ def iteration_state(
     rounds: list[dict[str, Any]] = []
     for index in range(1, max(int(edit_round), 1) + 1):
         round_dir = base / "rounds" / f"{index}"
+        # 指纹对账（真机 #1）：数字与精度只在与当前编辑同指纹时入账——同轮多次
+        # 落盘时最后落盘者赢 edit.json/patch.diff、实测者赢 result/accuracy，
+        # 对不上就把该轮按"未测到"处理，不把旧编辑的数安在新编辑头上
+        fingerprint = round_edit_fingerprint(round_dir)
         accuracy = _json(round_dir / "accuracy.json")
-        after_us = read_timing(_latest_result(round_dir, f"round{index}"))
+        after_us = (
+            read_timing(_latest_result(round_dir, f"round{index}"))
+            if _measured_for_current_edit(
+                fingerprint, _json(round_dir / "perf.json") or {}
+            )
+            else None
+        )
         delta = timing_delta(baseline_us, after_us, direction)
         edit = _json(round_dir / "edit.json") or {}
         rounds.append(
@@ -441,10 +503,12 @@ def iteration_state(
                 "round": index,
                 "mechanism": edit.get("variable") or plan.get("mechanism") or "",
                 # 精度未测到时写 None 而非 "pass"：脚本对 None 的处置是"不计入硬门禁"，
-                # 而写 "pass" 等于替没跑过的测试宣布通过
+                # 而写 "pass" 等于替没跑过的测试宣布通过。指纹对不上同理——那是
+                # 另一份编辑的精度结论，替当前编辑宣布通过同属"没测过"
                 "precision": (
                     None
                     if accuracy is None
+                    or not _measured_for_current_edit(fingerprint, accuracy)
                     else ("pass" if accuracy.get("pass") else "fail")
                 ),
                 "delta_pct": delta["delta_pct"],

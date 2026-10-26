@@ -109,10 +109,22 @@ def _build_board(
     rd.mkdir(parents=True, exist_ok=True)
     (rd / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
     _write(rd / "edit.json", {"tree": "/x", "variable": "v1"})
-    _write(rd / "accuracy.json", {"pass": True, "exit_code": 0})
+    # 实测产物带章（真机 #1）：章由 patch+edit 算——满盘的语义是"产物齐且可
+    # 归属"，无章产物在门禁眼里是旧编辑的读数，不顶门
+    stamp = om.round_edit_fingerprint(rd)
+    _write(
+        rd / "accuracy.json",
+        {"pass": True, "exit_code": 0, "measured_diff_sha256": stamp},
+    )
     _write(
         rd / "perf.json",
-        {"measured": True, "speedup_pct": 5.0, "baseline_us": 100.0, "after_us": 95.0},
+        {
+            "measured": True,
+            "speedup_pct": 5.0,
+            "baseline_us": 100.0,
+            "after_us": 95.0,
+            "measured_diff_sha256": stamp,
+        },
     )
     _write(
         rd / "round1_event_20261021T020000Z.json",

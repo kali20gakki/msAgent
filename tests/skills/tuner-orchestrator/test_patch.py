@@ -606,6 +606,7 @@ def test_edit_refuses_a_diff_already_measured_in_a_prior_round(deps, repo):
     import json
 
     from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+    from msagent.tuner_orchestrator.phases import op_machine as om
 
     _resolved(deps, repo)
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
@@ -613,6 +614,8 @@ def test_edit_refuses_a_diff_already_measured_in_a_prior_round(deps, repo):
     assert first.ok, first.error
 
     rounds = deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds"
+    # perf 带匹配章（真机 #1）：拦截的前提是"那份 patch 被量过"——章由
+    # patch+edit 算，无章的 perf 对不上账，拦截不成立
     (rounds / "1" / "perf.json").write_text(
         json.dumps(
             {
@@ -620,6 +623,7 @@ def test_edit_refuses_a_diff_already_measured_in_a_prior_round(deps, repo):
                 "speedup_pct": -6.377,
                 "baseline_us": 250.053,
                 "after_us": 266.0,
+                "measured_diff_sha256": om.round_edit_fingerprint(rounds / "1"),
             }
         ),
         encoding="utf-8",
@@ -660,3 +664,88 @@ def test_edit_allows_retrying_a_diff_that_was_never_measured(deps, repo):
     assert result.metrics["edit_round"] == 2
     rounds = deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds"
     assert (rounds / "2" / "patch.diff").is_file()
+
+
+def test_edit_blocks_a_diff_by_its_measurement_stamp_not_the_disk_patch(deps, repo):
+    """拦截按 perf 的章判，不按盘上 patch 判（真机 #1 的 r22 形态）。
+
+    同轮再次落盘会覆盖 patch：round 1 里前一份编辑落盘被实测、后一份随后覆盖
+    ——重提前一份时盘上指纹已是后一份的，但 perf 的章记的正是前一份：这份
+    diff 确实被量过，拦截成立。比对若只看盘上 patch，这个已测过的改动会
+    溜过去白烧一轮 bench。
+    """
+    import json
+
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    assert _edit(deps, edit_round=1).ok
+
+    rounds = deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds"
+    (rounds / "1" / "perf.json").write_text(
+        json.dumps(
+            {
+                "measured": True,
+                "speedup_pct": -6326.0,
+                "baseline_us": 250.053,
+                "after_us": 266.0,
+                "measured_diff_sha256": om.round_edit_fingerprint(rounds / "1"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    # 同轮再次落盘另一份编辑（后来者赢）：盘上 patch 换了，perf 的章还是前一份的
+    (repo / "kernel.py").write_text("def f():\n    return 3\n", encoding="utf-8")
+    assert _edit(deps, edit_round=1).ok
+
+    # 控制面翻到第 2 轮；回退后重提前一份（被实测过的那份）
+    _control_state(deps, 2)
+    _git(repo, "checkout", "--", ".")
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+
+    result = _edit(deps, edit_round=2)
+    assert not result.ok
+    assert result.error_class == ERROR_CONTRACT
+    assert "第 1 轮" in result.error
+    assert "-6326" in result.error
+
+
+def test_edit_allows_a_diff_that_landed_after_the_measured_one(deps, repo):
+    """同轮后落盘、从未实测的编辑可以再提（真机 #1）。
+
+    perf 的章对不上这份 diff——上次量的是同轮更早的另一份编辑，这份其实
+    从没被量过。盘上 patch 与提议相同也不拦：**"出现过"与"量过"是两件事**。
+    """
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    assert _edit(deps, edit_round=1).ok
+
+    rounds = deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds"
+    import json
+
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    (rounds / "1" / "perf.json").write_text(
+        json.dumps(
+            {
+                "measured": True,
+                "speedup_pct": -6.377,
+                "baseline_us": 250.053,
+                "after_us": 266.0,
+                "measured_diff_sha256": om.round_edit_fingerprint(rounds / "1"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    # 同轮再次落盘另一份编辑：它没被量过（perf 的章是前一份的）
+    (repo / "kernel.py").write_text("def f():\n    return 3\n", encoding="utf-8")
+    assert _edit(deps, edit_round=1).ok
+
+    _control_state(deps, 2)
+    _git(repo, "checkout", "--", ".")
+    (repo / "kernel.py").write_text("def f():\n    return 3\n", encoding="utf-8")
+
+    result = _edit(deps, edit_round=2)
+    assert result.ok, result.error

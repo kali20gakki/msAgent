@@ -60,38 +60,32 @@ def _read_json(path: Path) -> Any:
 
 
 def _measured_duplicate(
-    rounds_dir: Path, edit_round: int, diff: str
+    rounds_dir: Path, edit_round: int, diff: str, untracked: Any = ()
 ) -> dict[str, Any] | None:
-    """比对当前 diff 与同口径纪元内的前轮 patch（``op.edit`` 的同款拦截）。
+    """比对当前 diff 与同口径纪元内前轮的**实测记录**（``op.edit`` 的同款拦截）。
 
     入：``rounds_dir`` 本算子的 ``rounds/`` 目录、``edit_round`` 当前迭代轮次、
-    ``diff`` 刚从工作树生成的 diff 文本。出：撞车时为该轮记录（轮号 + ``perf.json``
-    的读数，给失败消息引用）；无撞车为 None。
+    ``diff`` 刚从工作树生成的 diff 文本、``untracked`` 未纳入 diff 的新增文件。
+    出：撞车时为该轮记录（轮号 + ``perf.json`` 的读数，给失败消息引用）；无撞车
+    为 None。
 
-    只认 **有实测结论** 的前轮（``perf.json`` 在且 ``measured`` 为真）：没测过的
-    同款改动可以重试——上次可能根本没量到。比对范围是 ``rounds/1..edit_round-1``，
-    归档目录（``rounds-*``）不在其中，跨口径纪元的重试不受此限。
+    比对对象是 perf 落盘的**编辑指纹**而非盘上的 patch（真机 #1）：同轮多次落盘
+    时 patch 会被后来者覆盖，而 perf 的章记的是"测量那一刻盘上那份编辑"——
+    拿提议指纹对 perf 章才是"这份 diff 被量过没有"的直接证据。章失配（测的是
+    同轮更早的另一份编辑）或无章（升级前的旧产物）即拦截不成立：没量过的重跑
+    是补测，不是重复实验。比对范围是 ``rounds/1..edit_round-1``，归档目录
+    （``rounds-*``）不在其中，跨口径纪元的重试不受此限。
     """
-    import hashlib
+    from msagent.tuner_orchestrator.phases import op_machine as om
 
-    # 比对走文本而非裸字节：patch 落盘用 write_text，Windows 上换行会被翻译成
-    # CRLF——拿盘上字节对内存里的 LF 串做哈希，同一份改动会被判成不同
-    digest = hashlib.sha256(diff.encode("utf-8")).hexdigest()
+    # 指纹含未纳入 diff 的新增文件：只比 diff 文本会把"同 diff 不同新增文件"的
+    # 两份编辑判成同款（口径与 om.edit_fingerprint 同源）
+    digest = om.edit_fingerprint(diff, untracked)
     for index in range(1, max(edit_round, 1)):
-        prior = rounds_dir / str(index)
-        patch = prior / "patch.diff"
-        if not patch.is_file():
-            continue
-        try:
-            on_disk = hashlib.sha256(
-                patch.read_text(encoding="utf-8").encode("utf-8")
-            ).hexdigest()
-        except (OSError, UnicodeDecodeError):
-            continue
-        if on_disk != digest:
-            continue
-        perf = _read_json(prior / "perf.json")
+        perf = _read_json((rounds_dir / str(index)) / "perf.json")
         if not isinstance(perf, dict) or not perf.get("measured"):
+            continue
+        if perf.get("measured_diff_sha256") != digest:
             continue
         return {"round": index, **perf}
     return None
@@ -644,11 +638,15 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     tuning_base = deps.run_dir / f"round-{round_no}" / "tuning" / op
 
     # 同款改动拦截（真机 #28c）：plan 拒收有 plan_sha256 键控，edit 这边此前没有。
-    # 只拦"同一口径纪元内、且实测过的轮次"——diff 字节相同而那轮已有 perf.json，
-    # 说明这份改动已经用同一把量尺量过，重跑一遍不会有新信息；前轮没实测（比如
-    # 精度就没过）时重试是合法的。归档的 ``rounds-*`` 天然不在比对范围内：跨口径
-    # 纪元重试同款改动是正当的——旧量尺量错了，正该再量一次
-    duplicate = _measured_duplicate(tuning_base / "rounds", edit_round, generated.diff)
+    # 只拦"同一口径纪元内、且这份 diff 被实测过"——比对对象是 perf 落盘的编辑
+    # 指纹而非盘上 patch（真机 #1：同轮多次落盘会覆盖 patch，章才是"量过谁"
+    # 的直接证据），重跑一遍不会有新信息；章失配（测的是同轮更早的另一份编辑）
+    # 或无章（没测过/升级前旧产物）时重试是合法的补测。归档的 ``rounds-*``
+    # 天然不在比对范围内：跨口径纪元重试同款改动是正当的——旧量尺量错了，
+    # 正该再量一次
+    duplicate = _measured_duplicate(
+        tuning_base / "rounds", edit_round, generated.diff, generated.untracked
+    )
     if duplicate is not None:
         speedup = duplicate.get("speedup_pct")
         word = "改善" if isinstance(speedup, (int, float)) and speedup >= 0 else "劣化"

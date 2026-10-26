@@ -27,6 +27,7 @@ from msagent.tuner_orchestrator.agents.prompts import (
     render_role,
 )
 from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.phases import op_machine as om
 from msagent.tuner_orchestrator.state.store import StateStore
 
 BASELINE = {
@@ -1473,8 +1474,21 @@ def _tuning_run(tmp_path: Path, *, round1_us: float = 266.0) -> Path:
             round_dir / f"round{index}_event_20261021T02000{index}Z.json",
             {"op": op, "variant": f"round{index}", "kernel_avg_us": us, "status": "ok"},
         )
+        # 可归属产物集（真机 #1）：patch+edit 定指纹、实测产物带同章——缺章的
+        # 读数在 iteration_state 里按"未测到"处理，after_us 断言会翻 None
+        (round_dir / "patch.diff").write_text(
+            f"diff --git a/ops/{op}.py b/ops/{op}.py\n", encoding="utf-8"
+        )
         _write(round_dir / "edit.json", {"tree": "/x", "variable": f"变量{index}"})
-        _write(round_dir / "accuracy.json", {"pass": True, "exit_code": 0})
+        stamp = om.round_edit_fingerprint(round_dir)
+        _write(
+            round_dir / "accuracy.json",
+            {"pass": True, "exit_code": 0, "measured_diff_sha256": stamp},
+        )
+        _write(
+            round_dir / "perf.json",
+            {"measured": True, "measured_diff_sha256": stamp},
+        )
     return run_dir
 
 

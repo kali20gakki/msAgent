@@ -89,7 +89,12 @@ def result(path: Path, variant: str, us: float, *, precision: str = "pass") -> N
 
 
 def seed(tmp_path: Path, *, baseline_us: float | None = 100.0, rounds=()) -> Path:
-    """出：本算子的产物目录。``rounds`` 为 ``(轮次, 计时, 精度)`` 列表。"""
+    """出：本算子的产物目录。``rounds`` 为 ``(轮次, 计时, 精度)`` 列表。
+
+    每轮摆的是**可归属产物集**（真机 #1 的口径）：patch+edit 定指纹、实测产物
+    带同章——章由 ``om.round_edit_fingerprint`` 按刚落盘的 patch/edit 算，模拟
+    执行器的盖章行为。缺章的产物在冻结与迭代状态里视同不在。
+    """
     base = tmp_path / "round-1" / "tuning" / OP
     base.mkdir(parents=True)
     if baseline_us is not None:
@@ -106,8 +111,27 @@ def seed(tmp_path: Path, *, baseline_us: float | None = 100.0, rounds=()) -> Pat
             us,
         )
         round_dir.mkdir(parents=True, exist_ok=True)
+        (round_dir / "patch.diff").write_text(
+            f"diff --git a/ops/{OP}.py b/ops/{OP}.py\n", encoding="utf-8"
+        )
+        (round_dir / "edit.json").write_text(
+            json.dumps({"variable": f"机制 {index}", "untracked_not_in_diff": []}),
+            encoding="utf-8",
+        )
+        stamp = om.round_edit_fingerprint(round_dir)
         (round_dir / "accuracy.json").write_text(
-            json.dumps({"pass": precision == "pass", "exit_code": 0}), encoding="utf-8"
+            json.dumps(
+                {
+                    "pass": precision == "pass",
+                    "exit_code": 0,
+                    "measured_diff_sha256": stamp,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (round_dir / "perf.json").write_text(
+            json.dumps({"measured": True, "measured_diff_sha256": stamp}),
+            encoding="utf-8",
         )
     return base
 
@@ -377,6 +401,84 @@ def test_iteration_state_treats_nonpositive_or_nonnumeric_goal_as_unset(tmp_path
         base, op_state=om.OP_REVIEW, edit_round=1, extra={"op_stop_goal_pct": goal}
     )["op_iteration_state"]
     assert state["goal"]["goal_pct"] is None
+
+
+# ------------------------------------------------- 编辑指纹对账（真机 #1）
+#
+# r22 round 2 的实形：a26 落盘并被实测（劣化 6326%），随后 a27/a28/a29 依次
+# 落盘覆盖 patch——冻结时 mechanism 取最后落盘者、数字取唯一一次实测，出生即
+# 错配；同一陷阱先后坑了 iteration_state 组装、a29、a31'' 与验证方的首发证据
+# 包（四个读者在不同时间各自把 -6326% 配给了当时最新的编辑描述）。修法是
+# 编辑指纹绑定：patch+edit 定指纹，实测产物落盘时抄章，组装与门禁按章对账。
+
+
+def test_edit_fingerprint_binds_the_diff_and_its_untracked_files():
+    """指纹绑定 diff 全文与未跟踪文件名——两者任一不同即不同次编辑。"""
+    base = om.edit_fingerprint("diff a\n", [])
+    assert base == om.edit_fingerprint("diff a\n", None)  # 缺省与空表同指纹
+    # 顺序无关：参与指纹前先排序，agent 报文件名的次序不影响判定
+    assert om.edit_fingerprint("diff a\n", ["x.py", "a.py"]) == om.edit_fingerprint(
+        "diff a\n", ["a.py", "x.py"]
+    )
+    assert base != om.edit_fingerprint("diff b\n", [])
+    # untracked 参与指纹：diff 不含新增文件，只差新增文件的两份编辑在工程仓里
+    # 不是同一份改动，实测结论不能互换
+    assert base != om.edit_fingerprint("diff a\n", ["x.py"])
+
+
+def test_round_edit_fingerprint_reads_the_rounds_current_edit(tmp_path):
+    """章从盘上 patch+edit 算：patch 不在为 None；untracked 变了章也变。"""
+    rd = tmp_path / "rounds" / "1"
+    rd.mkdir(parents=True)
+    assert om.round_edit_fingerprint(rd) is None  # 无从归属，按未测处理
+    (rd / "patch.diff").write_text("diff a\n", encoding="utf-8")
+    bare = om.round_edit_fingerprint(rd)  # edit.json 不在：untracked 按"无"算
+    assert bare == om.edit_fingerprint("diff a\n")
+    (rd / "edit.json").write_text(
+        json.dumps({"untracked_not_in_diff": ["new.py"]}), encoding="utf-8"
+    )
+    stamped = om.round_edit_fingerprint(rd)
+    assert stamped == om.edit_fingerprint("diff a\n", ["new.py"])
+    assert stamped != bare
+
+
+def test_a_relanded_edit_orphans_the_rounds_earlier_measurement(tmp_path):
+    """同轮再次落盘编辑后，早先的实测不再入账（真机 #1 的 r22 形态）。
+
+    冻结时数字取最新 result、mechanism 取最后落盘的 edit.json——修前这就是
+    错配本身；指纹对账后：数字与精度按"未测到"处理，mechanism 仍如实记当前
+    编辑。门禁侧同义：两键缺席即派发门重开，重派实测自愈。
+    """
+    base = seed(tmp_path, rounds=[(1, 120.0, "pass")])
+    round1 = base / "rounds" / "1"
+    # 同轮再次落盘：patch 与 edit 换成另一份编辑（后来者赢），实测产物原样留在盘上
+    (round1 / "patch.diff").write_text("diff --git a/y b/y\n", encoding="utf-8")
+    (round1 / "edit.json").write_text(
+        json.dumps({"variable": "后来的机制", "untracked_not_in_diff": []}),
+        encoding="utf-8",
+    )
+    inputs = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)
+    # 扁平事实：章对不上即视同"该编辑未被测过"——键缺席，门禁走重派分支
+    assert "accuracy_pass" not in inputs
+    assert "perf_measured" not in inputs
+    assert "round_speedup_pct" not in inputs
+    row = inputs["op_iteration_state"]["rounds"][0]
+    assert row["after_us"] is None and row["precision"] is None
+    assert row["speedup_pct"] is None
+    assert row["mechanism"] == "后来的机制"
+
+
+def test_an_unstamped_measurement_from_an_older_build_is_not_trusted(tmp_path):
+    """升级前的旧产物无章——不可归属的实测不顶门（每算子重派一次实测自愈）。"""
+    base = seed(tmp_path, rounds=[(1, 80.0, "pass")])
+    round1 = base / "rounds" / "1"
+    # 抹掉两份实测产物的章，模拟升级前的落盘形态
+    (round1 / "accuracy.json").write_text(
+        json.dumps({"pass": True, "exit_code": 0}), encoding="utf-8"
+    )
+    (round1 / "perf.json").write_text(json.dumps({"measured": True}), encoding="utf-8")
+    inputs = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)
+    assert "accuracy_pass" not in inputs and "perf_measured" not in inputs
 
 
 # ------------------------------------------------- 精度命令必须说明覆盖范围

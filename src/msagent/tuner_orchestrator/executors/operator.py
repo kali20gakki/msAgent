@@ -807,6 +807,9 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     round_dir = base / "rounds" / str(params.get("edit_round", 1))
     round_dir.mkdir(parents=True, exist_ok=True)
+    # 抄当前编辑的指纹（真机 #1）：同轮内再次落盘编辑后，这份精度结论属于哪次
+    # 编辑就说不清了——组装与门禁按指纹对账，对不上的结论不顶门
+    measured_diff_sha256 = om.round_edit_fingerprint(round_dir)
     if isinstance(command, str):
         # 提案的天然形态是一条 shell 命令行（含 env 前缀与 &&，须过 shell 解释）。
         # 此前把整串当 argv[0]——真机 op.accuracy 三连败熔断：
@@ -835,6 +838,7 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     payload = {
         "pass": returncode == 0,
         "exit_code": returncode,
+        "measured_diff_sha256": measured_diff_sha256,
         "command": [str(item) for item in argv],
         "stdout_tail": (out or "")[-4000:],
         "stderr_tail": (err or "")[-4000:],
@@ -846,7 +850,9 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     return succeeded(
         artifacts=[artifact(rel, "op_accuracy")],
         metrics={"accuracy_pass": payload["pass"], "exit_code": returncode},
-        evidence=[{"path": rel, "fields": ["pass", "exit_code"]}],
+        evidence=[
+            {"path": rel, "fields": ["pass", "exit_code", "measured_diff_sha256"]}
+        ],
     )
 
 
@@ -874,6 +880,10 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     timing = scope.get("timing") or {}
     edit_round = str(params.get("edit_round", 1))
     output_dir = base / "rounds" / edit_round
+    # 抄当前编辑的指纹（真机 #1）：测量开始前先记"测的是哪份编辑"——同轮内
+    # 再次落盘后，这份读数属于哪次编辑就说不清了；组装与门禁按指纹对账，
+    # 对不上不顶门
+    measured_diff_sha256 = om.round_edit_fingerprint(output_dir)
 
     # **口径从 scope 读回，包括"用哪条命令测的"。** 计时方法、warmup/repeat 一致还
     # 不够：换一条基准命令测出来的两个数同样不可比，而那种不可比不会报错。故基准
@@ -932,6 +942,7 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     timings = om.round_timings(base, int(edit_round))
     marker = {
         "measured": True,
+        "measured_diff_sha256": measured_diff_sha256,
         "variant": f"round{edit_round}",
         "timing": timing,
         **timings,
