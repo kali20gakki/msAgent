@@ -27,6 +27,7 @@ from msagent.tuner_orchestrator.intents import model as im
 from msagent.tuner_orchestrator.intents import router as ir
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.policy import actions as ac
+from msagent.tuner_orchestrator.state.artifacts import ArtifactStore
 from msagent.tuner_orchestrator.state.store import StateStore
 
 
@@ -477,6 +478,165 @@ def test_emit_intent_schema_spells_out_the_vocabularies(run):
     schema = ich.EMIT_INTENT_SCHEMA
     assert set(schema["parameters"]["intent_type"]["enum"]) == set(im.INTENT_TYPES)
     assert "action_name" in schema["parameters"]["payload"]["description"]
+
+
+# --------------------------------------------- 已登记产物守卫（#31 四件套之二）
+
+# 守卫用的已登记产物路径（与真机 #31 的 comparison.md 同构）
+_GUARD_REL = "round-1/tuning/comparison.md"
+
+
+def _dirty_artifact(run):
+    """出：``(artifacts, 相对路径)``——登记一份产物并越轨改动它（模拟 a31''）。"""
+    run_dir, store = run
+    artifacts = ArtifactStore(run_dir, store)
+    artifacts.write_text(_GUARD_REL, "原始对照", round_no=1)
+    (run_dir / _GUARD_REL).write_text("原始对照 + 越轨扩写", encoding="utf-8")
+    return artifacts, _GUARD_REL
+
+
+def test_write_intents_are_denied_while_a_registered_artifact_is_dirty(run):
+    """越轨改动未清理时，提案与产物提交被拒——此刻 agent 还握着笔，能照 hint 自纠。
+
+    真机 #31 的教训是反馈到得太晚：写入全程无拦，会话已结束门禁才拦下，agent
+    带着错误认知退场。拒词必须指路（登记副本在哪、勘误走哪），不只是说不行。
+    """
+    run_dir, store = run
+    artifacts, _ = _dirty_artifact(run)
+    for intent in (
+        make_intent(
+            im.PROPOSE_ACTION, phase=pm.OPERATOR_TUNING, action_name="op.edit"
+        ),
+        make_intent(
+            im.SUBMIT_RESULT,
+            phase=pm.OPERATOR_TUNING,
+            artifact_type="tuning_result",
+            path="round-1/tuning/tuning_result.json",
+        ),
+    ):
+        result = ir.route(intent, store=store, round_no=1, artifacts=artifacts)
+        assert result.accepted is False
+        assert result.denial.rules == ("artifact_modified_out_of_channel",)
+        assert "UPDATE_NOTE" in result.detail
+        assert "state/artifact-backup/" in result.detail
+    # 拒绝照走回灌回路：事件记了，下一轮提示词才说得出为什么
+    rules = [e["payload"]["rule"] for e in store.events(event_type="policy_denial")]
+    assert rules == ["artifact_modified_out_of_channel"] * 2
+
+
+def test_note_and_read_intents_stay_open_with_a_warning(run):
+    """记类与读类提交放行但附 warning——纠错通道不能被这道门自己堵死。
+
+    把 UPDATE_NOTE 也拦掉，agent 就连"交代改动缘由"的地方都没了；ESCALATE 再
+    被拦，外部篡改连报告通道都没有。
+    """
+    run_dir, store = run
+    artifacts, _ = _dirty_artifact(run)
+    note = ir.route(
+        make_intent(im.UPDATE_NOTE, handoff_memory="勘误：round-2 机制实为 relaxed"),
+        store=store,
+        round_no=1,
+        artifacts=artifacts,
+    )
+    assert note.accepted and note.recorded
+    assert "已登记产物不可改写" in note.warning
+    escalate = ir.route(
+        make_intent(im.ESCALATE, hint="skip_to_close", reason="产物被外部改动"),
+        store=store,
+        round_no=1,
+        artifacts=artifacts,
+    )
+    assert escalate.accepted and escalate.warning
+
+
+def test_channel_denies_and_warns_through_the_wiring(run):
+    """通道接线：agent 经 emit_intent 提交时守卫照拦——拒给 rules、警给 warning。"""
+    run_dir, store = run
+    artifacts, _ = _dirty_artifact(run)
+    channel = ich.IntentChannel(
+        run_dir, store, phase=pm.OPERATOR_TUNING, round_no=1, artifacts=artifacts
+    )
+    denied = channel.emit(
+        im.SUBMIT_RESULT,
+        {
+            "artifact_type": "tuning_result",
+            "path": "round-1/tuning/tuning_result.json",
+            "summary": "九字段结论",
+        },
+    )
+    assert denied["accepted"] is False
+    assert "artifact_modified_out_of_channel" in denied["rules"]
+    noted = channel.emit(im.UPDATE_NOTE, {"handoff_memory": "勘误进这里"})
+    assert noted["accepted"] is True
+    assert "已登记产物不可改写" in noted["warning"]
+
+
+def test_agent_can_self_correct_via_the_backup(run):
+    """拒词指的路要走得通：agent 把登记副本拷回原位后，同一条提交即被接纳。
+
+    这条用例钉的是反馈回路的完整性——拒词给了出路，出路必须真的存在。
+    """
+    run_dir, store = run
+    artifacts, rel = _dirty_artifact(run)
+    channel = ich.IntentChannel(
+        run_dir, store, phase=pm.OPERATOR_TUNING, round_no=1, artifacts=artifacts
+    )
+    payload = {
+        "artifact_type": "tuning_result",
+        "path": "round-1/tuning/tuning_result.json",
+        "summary": "九字段结论",
+    }
+    assert channel.emit(im.SUBMIT_RESULT, payload)["accepted"] is False
+    # agent 视角：照 hint 恢复登记内容（cp 副本回原位）
+    assert artifacts.restore(rel) == ""
+    assert channel.emit(im.SUBMIT_RESULT, payload)["accepted"] is True
+
+
+def test_missing_artifact_is_not_treated_as_a_modification(run):
+    """缺失不算改动——口径与 tamper 门一致，缺失的语义归各阶段门禁。"""
+    run_dir, store = run
+    artifacts = ArtifactStore(run_dir, store)
+    artifacts.write_text("round-1/gone.json", "{}", round_no=1)
+    (run_dir / "round-1/gone.json").unlink()
+    result = ir.route(
+        make_intent(im.SUBMIT_RESULT, artifact_type="hotspots", path="round-1/hotspots.json"),
+        store=store,
+        round_no=1,
+        artifacts=artifacts,
+    )
+    assert result.accepted and result.warning == ""
+
+
+def test_oversized_registered_artifacts_are_not_swept(run, monkeypatch):
+    """超限大件不进守卫扫描——每条提交重算 GB 级摘要不可接受（与门禁同尺）。"""
+    run_dir, store = run
+    artifacts = ArtifactStore(run_dir, store)
+    artifacts.write_text("round-1/big.csv", "x" * 32, round_no=1)
+    (run_dir / "round-1/big.csv").write_text("y" * 32, encoding="utf-8")
+    monkeypatch.setattr(ir, "MAX_BACKUP_BYTES", 8)
+    result = ir.route(
+        make_intent(im.SUBMIT_RESULT, artifact_type="hotspots", path="round-1/hotspots.json"),
+        store=store,
+        round_no=1,
+        artifacts=artifacts,
+    )
+    assert result.accepted and result.warning == ""
+
+
+def test_guard_is_opt_in_for_direct_route_callers(run):
+    """不给产物库则保持纯路由行为——既有调用方（含一次性 emit_intent）不受影响。"""
+    run_dir, store = run
+    _dirty_artifact(run)
+    result = ir.route(
+        make_intent(
+            im.SUBMIT_RESULT,
+            artifact_type="tuning_result",
+            path="round-1/tuning/tuning_result.json",
+        ),
+        store=store,
+        round_no=1,
+    )
+    assert result.accepted is True
 
 
 # ------------------------------------------------------------- 只读工具

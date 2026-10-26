@@ -214,6 +214,83 @@ def test_sha256_of_matches_hashlib(tmp_path):
     assert sha256_of(path) == hashlib.sha256(b"hello").hexdigest()
 
 
+# ------------------------------------------------- 留底与恢复（#31 四件套之一）
+
+
+def test_register_keeps_backup_and_restore_roundtrip(store):
+    """登记即留底：小件产物登记时留内容副本；越轨改动后可从副本恢复登记版。
+
+    真机 #31 的根子：只算 sha 不留底，"同一性"检出了也无从恢复，人工只剩
+    "转正改动"一条路。
+    """
+    artifacts = ArtifactStore(store.run_dir, store)
+    info = artifacts.write_json("round-1/tuning/comparison.md", {"v": 1})
+    backup = store.run_dir / "state/artifact-backup/round-1/tuning/comparison.md"
+    assert backup.is_file()
+    assert sha256_of(backup) == info["sha256"]
+
+    # 越轨改动 → 恢复 → 校验回到一致
+    (store.run_dir / "round-1/tuning/comparison.md").write_text(
+        "## 收口补充记录", encoding="utf-8"
+    )
+    ok, _ = artifacts.verify("round-1/tuning/comparison.md")
+    assert ok is False
+    assert artifacts.restore("round-1/tuning/comparison.md") == ""
+    ok, note = artifacts.verify("round-1/tuning/comparison.md")
+    assert ok is True and note == "一致"
+
+
+def test_restore_without_backup_reports_reason(store):
+    """无副本（存量 run、留底失败）时恢复报原因，不抛、不假装成功。"""
+    artifacts = ArtifactStore(store.run_dir, store)
+    artifacts.write_text("round-1/x.txt", "hello")
+    (store.run_dir / "state/artifact-backup/round-1/x.txt").unlink()
+    error = artifacts.restore("round-1/x.txt")
+    assert error == "无登记副本"
+
+
+def test_quarantine_keeps_dirty_content_before_restore(store):
+    """隔离留证：恢复登记版之前，改动版抄进 artifact-quarantine（越轨不等于无价值）。"""
+    artifacts = ArtifactStore(store.run_dir, store)
+    artifacts.write_text("round-1/note.md", "original")
+    target = store.run_dir / "round-1/note.md"
+    target.write_text("original + 勘误", encoding="utf-8")
+
+    rel = artifacts.quarantine("round-1/note.md", tag="abc123def456")
+    assert rel == "state/artifact-quarantine/round-1/note.md.abc123def456"
+    assert (store.run_dir / rel).read_text(encoding="utf-8") == "original + 勘误"
+
+    # 产物不存在时如实返回空串——没有内容可隔离，不造空档
+    assert artifacts.quarantine("round-1/gone.md", tag="x") == ""
+
+
+def test_backup_refreshes_on_reregister(store):
+    """重登记刷新副本：追加写（如 redeploy.log）后副本须跟到新内容，否则恢复
+    会把正常演进回退成旧账。"""
+    artifacts = ArtifactStore(store.run_dir, store)
+    artifacts.append_text("round-1/redeploy.log", "line1\n")
+    artifacts.append_text("round-1/redeploy.log", "line2\n")
+    backup = store.run_dir / "state/artifact-backup/round-1/redeploy.log"
+    assert backup.read_text(encoding="utf-8") == "line1\nline2\n"
+    ok, _ = artifacts.verify("round-1/redeploy.log")
+    assert ok is True
+
+
+def test_backup_skips_oversized(monkeypatch, store):
+    """超限大件不留副本（与校验跳过的是同一批）——给 GB 级采集件留副本不可接受。"""
+    from msagent.tuner_orchestrator.state import artifacts as mod
+
+    monkeypatch.setattr(mod, "MAX_BACKUP_BYTES", 8)
+    artifacts = ArtifactStore(store.run_dir, store)
+    artifacts.write_text("round-1/big.csv", "x" * 16)
+    assert not (
+        store.run_dir / "state/artifact-backup/round-1/big.csv"
+    ).is_file()
+    # 登记与校验不受影响：锚照记，只是退化为只检不恢
+    ok, _ = artifacts.verify("round-1/big.csv")
+    assert ok is True
+
+
 # ---------------------------------------------------------------- EffectiveState
 
 

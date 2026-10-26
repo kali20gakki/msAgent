@@ -310,7 +310,7 @@ def _section_continuation(proj: StateProjection) -> list[str]:
     """
     if proj.phase not in _PROPOSAL_PHASES:
         return []
-    if not proj.invocations_used and not proj.last_note:
+    if not proj.invocations_used and not proj.last_note and not proj.restored_artifacts:
         return []
 
     from msagent.tuner_orchestrator.coordinator import MAX_AGENT_INVOCATIONS
@@ -347,6 +347,17 @@ def _section_continuation(proj: StateProjection) -> list[str]:
         lines += [
             "上次调起没有留下收尾说明，故无从接续——按下面的"
             "「控制面在等什么」从当前事实出发。",
+            "",
+        ]
+    if proj.restored_artifacts:
+        lines += [
+            "**你上次调起期间改写过这些已登记产物，控制面已恢复为登记版**"
+            f"（改动版存档在 state/artifact-quarantine/）："
+            + "、".join(proj.restored_artifacts)
+            + "。",
+            "",
+            "已登记产物不可改写——勘误/补充一律进 UPDATE_NOTE；需要更新产物内容时，"
+            "提案让执行器重写并重登记。",
             "",
         ]
     return lines
@@ -405,6 +416,9 @@ def _section_proposable(proj: StateProjection) -> list[str]:
             "本次要做的是交付调优结论：SUBMIT_RESULT（artifact_type="
             "tuning_result），必填字段以「控制面此刻在等什么」一节的清单为准"
             "（round 须等于所在目录的轮号，op 为本轮调优的算子名）。",
+            "",
+            "已登记产物不可改写——收口要引用的对照、基线等文件保持原样，"
+            "勘误/补充一律进 UPDATE_NOTE；控制面留有登记副本，越轨改动会被恢复。",
             "",
         ]
     if not proj.proposable:

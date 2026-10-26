@@ -23,6 +23,7 @@ from msagent.tuner_orchestrator.agents.context_tools import ContextReader
 from msagent.tuner_orchestrator.intents import model as im
 from msagent.tuner_orchestrator.intents import router as ir
 from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.state.artifacts import ArtifactStore
 
 if TYPE_CHECKING:
     from msagent.tuner_orchestrator.state.store import StateStore
@@ -87,12 +88,17 @@ class IntentChannel:
         phase: str,
         round_no: int,
         available_evidence: set[str] | None = None,
+        artifacts: ArtifactStore | None = None,
     ) -> None:
         self.run_dir = Path(run_dir)
         self.store = store
         self.phase = phase
         self.round_no = round_no
         self.available_evidence = available_evidence
+        # 产物库给路由层查已登记产物守卫用（#31）：agent 的文件写入不经本通道，
+        # 越轨改动只能在它下一次控制面交互上被反馈。缺省自建一份——产物库只是
+        # run 目录与控制态的无状态包装，自建与注入等价
+        self.artifacts = artifacts or ArtifactStore(run_dir, store)
         self.reader = ContextReader(self.run_dir, store, phase=phase, round_no=round_no)
         # 本通道已接纳、尚未派发的任务。协调器取走它们交派发层——**通道自己不派发**，
         # 否则"AI 想做什么"与"系统实际做了什么"会糊成一条记录
@@ -127,6 +133,7 @@ class IntentChannel:
             available_evidence=self.available_evidence,
             reader=self.reader,
             op_state=self._op_state(),
+            artifacts=self.artifacts,
         )
         if result.task is not None:
             self.pending.append(result.task)
@@ -193,6 +200,10 @@ def _as_dict(result: ir.RouteResult) -> dict[str, Any]:
         "intent_id": result.intent_id,
         "accepted": result.accepted,
     }
+    if result.warning:
+        # 与 rule/detail 平级的显式字段：warning 说的是"这次接纳了，但有一件事
+        # 你必须知道"——混进 detail 会被当成普通回执略过
+        answer["warning"] = result.warning
     if result.denial is not None:
         answer["rules"] = list(result.denial.rules)
         answer["denials"] = [item.to_dict() for item in result.denial.denials]

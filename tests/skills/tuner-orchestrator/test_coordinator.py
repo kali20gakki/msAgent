@@ -1857,6 +1857,112 @@ def test_runner_failure_falls_back_to_handoff(tmp_path):
         coordinator.close()
 
 
+# --------------------------------- 会话窗口的越轨写入恢复（#31 四件套之三）
+
+# 本节用的已登记产物。放 round-1/attribution/ 下，与交接阶段的真实产物同构。
+DIRTY_REL = "round-1/attribution/comparison.md"
+
+
+class OutOfChannelRunner(FakeRunner):
+    """会话期间用文件工具直接改写已登记产物——真机 #31 a31'' 的形状。
+
+    FakeRunner 只经通道提交；本类补"绕过通道直接落盘"这一手。真机上 agent 有
+    框架文件工具（edit_file 等），这条路真实存在，且不经过任何 intent。
+    """
+
+    def __init__(self, rel_path: str, content: str, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.rel_path = rel_path
+        self.dirty_content = content
+
+    def __call__(self, request):
+        (Path(request.run_dir) / self.rel_path).write_text(
+            self.dirty_content, encoding="utf-8"
+        )
+        return super().__call__(request)
+
+
+def test_out_of_channel_write_is_quarantined_and_restored(tmp_path):
+    """会话窗口内的越轨写入：改动版隔离留证、登记版从副本恢复，run 不停。
+
+    真机 #31 的形状：op_converged=true 被自己的证据文件卡死在出口前——事后门
+    拦得下，但拦下即死锁。会话结束的差集恢复让判定依据回到登记内容，同 tick
+    的冻结判定照常进行。
+    """
+    runner = OutOfChannelRunner(DIRTY_REL, "原始对照 + 越轨扩写（含对 stop_state 的勘误）")
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        coordinator.artifacts.write_text(DIRTY_REL, "原始对照", round_no=1)
+        outcome = coordinator.tick()
+        # 登记版已恢复，同 tick 冻结判定不再被绊
+        assert (coordinator.run_dir / DIRTY_REL).read_text(encoding="utf-8") == "原始对照"
+        ok, _ = coordinator.artifacts.verify(DIRTY_REL)
+        assert ok is True
+        assert coordinator.machine.is_blocked is False
+        # 改动版留证：隔离件内容是越轨版，事件带登记/实测摘要与隔离位置
+        events = coordinator.store.events(event_type="artifact_restored")
+        assert len(events) == 1
+        payload = events[0]["payload"]
+        assert payload["path"] == DIRTY_REL and payload["restored"] is True
+        quarantined = coordinator.run_dir / str(payload["quarantined_rel"])
+        assert "越轨扩写" in quarantined.read_text(encoding="utf-8")
+        assert str(payload["quarantined_rel"]).endswith(payload["observed_sha256"][:12])
+        # 给人看的一面：tick 详情要说得清发生了什么
+        assert "越轨写入" in (outcome.detail or "")
+    finally:
+        coordinator.close()
+
+
+def test_preexisting_dirt_hits_the_gate_before_any_session(tmp_path):
+    """会话开始前就脏的产物由门禁拦下——恢复机制不得替人抹掉外部篡改。
+
+    交接分支在 tick 顶部冻结判定（tamper 先于一切阶段谓词），预先存在的脏会让
+    tick 直接 BLOCKED，会话根本不起。若恢复机制在这里"顺手恢复"，外部篡改就被
+    静默洗白成正常产物了——差集归因只认本会话窗口内出现的脏。
+    """
+    runner = FakeRunner()  # 就算起了会话也是干净的
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        coordinator.artifacts.write_text(DIRTY_REL, "原始对照", round_no=1)
+        (coordinator.run_dir / DIRTY_REL).write_text("会话之前就被改了", encoding="utf-8")
+        coordinator.tick()
+        assert coordinator.machine.is_blocked
+        assert "ROUND_ARTIFACT" in str(coordinator.machine.state.blocked_reason)
+        # 门禁拦下，会话未起，无恢复事件，文件保持脏（人去看）
+        assert runner.requests == []
+        assert coordinator.store.events(event_type="artifact_restored") == []
+        assert coordinator.store.events(event_type="artifact_out_of_channel") == []
+        assert "会话之前就被改了" in (coordinator.run_dir / DIRTY_REL).read_text(
+            encoding="utf-8"
+        )
+    finally:
+        coordinator.close()
+
+
+def test_unrecoverable_write_is_recorded_and_left_for_the_gate(tmp_path):
+    """无副本（存量 run、留底失败）时恢复不了：记事件说明，判定留给门禁。
+
+    与没有恢复机制时的行为一致，不更糟——退路是既有的人工通道
+    （resume --accept-artifact）。
+    """
+    runner = OutOfChannelRunner(DIRTY_REL, "无副本也拦不住我")
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        coordinator.artifacts.write_text(DIRTY_REL, "原始对照", round_no=1)
+        # 模拟存量 run：登记发生在留底机制之前，没有副本
+        (coordinator.run_dir / "state/artifact-backup" / DIRTY_REL).unlink()
+        coordinator.tick()
+        events = coordinator.store.events(event_type="artifact_out_of_channel")
+        assert len(events) == 1
+        assert events[0]["payload"]["error"] == "无登记副本"
+        assert "无副本也拦不住我" in (coordinator.run_dir / DIRTY_REL).read_text(
+            encoding="utf-8"
+        )
+        assert coordinator.machine.is_blocked
+    finally:
+        coordinator.close()
+
+
 def test_runner_exception_is_contained(tmp_path):
     """runner 违约抛异常时 tick 不崩——契约要求不抛，但不能指望它守约。"""
     runner = FakeRunner(raises=True)

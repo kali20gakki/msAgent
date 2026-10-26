@@ -74,7 +74,9 @@ def _emit_intent_description() -> str:
         "intent_type/payload 平级）；提案动作声明了证据要求时必须齐备。\n"
         "payload 里没有 evidence 这个位置——放进去门禁读不到（payload.args 里的"
         "同名字段是动作自己的参数，两者不是一回事）。\n"
-        "阶段与轮号由控制面绑定，不要在 payload 里自报——自报无效。"
+        "阶段与轮号由控制面绑定，不要在 payload 里自报——自报无效。\n"
+        "已登记产物不可改写：勘误/补充走 UPDATE_NOTE，不要直接改其他产物文件——"
+        "控制面留有登记副本，越轨改动会被恢复。"
     )
 
 

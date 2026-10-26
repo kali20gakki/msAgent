@@ -141,6 +141,10 @@ class StateProjection:
     # 而那个动作其实一步没走。真机验出过一次：三条提案 evidence 全给对、门禁放行、
     # 执行器说"缺少算子名"，两个任务以 contract_violation 失败，agent 侧 denied: 0。
     failed_proposals: tuple[dict[str, Any], ...] = ()
+    # 本阶段本会话位上被恢复的越轨写入（#31）。**必须投给下一会话**：会话结束时的
+    # 隔离恢复是静默的——agent 若不知道自己上次的改动已被恢复，只会照旧认知再写
+    # 一遍，然后再次被恢复，直到调起额度耗尽。路径取自 artifact_restored 事件。
+    restored_artifacts: tuple[str, ...] = ()
     # 已试过的编辑与实测结果（算子调优专属）。2026-10 真机 #28：continue 后 agent
     # 对上一轮的实测一无所知——state.rounds 只有 delta_pct:-6.377，它看不出那是
     # 变慢 6.4%，于是原样重提了同一份改动。从 ``om.iteration_state`` 同源取数：
@@ -615,3 +619,14 @@ def _from_store(proj: StateProjection, store: StateStore) -> None:
         if note.strip():
             proj.last_note = note.strip()
         break
+    # 会话结束时的越轨写入恢复（#31）：同轮同阶段的恢复记录按路径去重（同一路径
+    # 多次越轨只说一次，事件流里另有全量），让下一会话知道"上次写的那些没生效"
+    proj.restored_artifacts = tuple(
+        dict.fromkeys(
+            str((row.get("payload") or {}).get("path") or "")
+            for row in store.events(event_type="artifact_restored")
+            if row.get("phase") == proj.phase
+            and int(row.get("round_no") or 0) == proj.round_no
+            and (row.get("payload") or {}).get("path")
+        )
+    )

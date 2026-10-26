@@ -36,7 +36,11 @@ from msagent.tuner_orchestrator.phases.predicates import (
 )
 from msagent.tuner_orchestrator.resources.leases import ResourceManager
 from msagent.tuner_orchestrator.state import health
-from msagent.tuner_orchestrator.state.artifacts import ArtifactStore
+from msagent.tuner_orchestrator.state.artifacts import (
+    MAX_BACKUP_BYTES,
+    ArtifactStore,
+    sha256_of,
+)
 from msagent.tuner_orchestrator.state.reconcile import Reconciler
 from msagent.tuner_orchestrator.state.store import StateStore
 from msagent.tuner_orchestrator.tasks.dispatcher import Dispatcher, ExecutorRegistry
@@ -121,7 +125,9 @@ AGENT_MESSAGE_CHARS = 2000
 
 # 阶段出口判定时逐个校验产物 hash 的体量上限。决策依据都是 JSON（很小），超限的是
 # 采集件与日志；阶段判定每 tick 跑若干次，重算 GB 级文件的摘要代价不可接受。
-MAX_VERIFY_BYTES = 8 * 1024 * 1024
+# 取 state.artifacts 的 MAX_BACKUP_BYTES 为别名：校验跳过的与留副本的是同一批小件，
+# 两处各写一个数会出现"校验得了的却恢复不了"（#31 的教训写成了单一事实源）。
+MAX_VERIFY_BYTES = MAX_BACKUP_BYTES
 
 
 @dataclass
@@ -598,7 +604,8 @@ class Coordinator:
             self.run_dir, phase=phase, round_no=round_no, store=self.store
         )
         channel = IntentChannel(
-            self.run_dir, self.store, phase=phase, round_no=round_no
+            self.run_dir, self.store, phase=phase, round_no=round_no,
+            artifacts=self.artifacts,
         )
         request = reg.AgentRequest(
             role=role,
@@ -635,10 +642,24 @@ class Coordinator:
             round_no=round_no,
         )
 
+        # 会话窗口快照（#31）：agent 的文件工具不经 intent 通道，改写已登记产物
+        # 不会在写入时被拦。起会话前记下"已经脏了的"，会后取差集——新出现的脏
+        # 就是本会话窗口内的越轨写入，恢复它；窗口外本来就脏的归门禁与人工。
+        dirty_before = self._dirty_registered_artifacts(round_no)
+
         try:
             result = runner(request)
         except Exception as exc:  # runner 契约要求不抛，但不能指望它守约
             result = reg.AgentOutcome(ok=False, error=f"{type(exc).__name__}: {exc}")
+
+        # 会话结束清点：隔离改动版、恢复登记版。放在派发之前——通道接纳的任务
+        # 若要合法重写某产物，执行器会走 register 重登记，锚与副本一起刷新，
+        # 不与这里的恢复打架
+        recovered = self._recover_out_of_channel_writes(
+            dirty_before, phase=phase, round_no=round_no
+        )
+        if recovered:
+            outcome.detail = (outcome.detail or "") + recovered
 
         # 通道接纳的任务由派发层执行——通道自己不派发，否则"AI 想做什么"与"系统
         # 实际做了什么"会糊成一条记录
@@ -1101,6 +1122,99 @@ class Coordinator:
                 # 阶段含义不同）；此处只管"在、但不是原来那份"
                 tampered.append(note)
         return tuple(tampered), unverified
+
+    def _dirty_registered_artifacts(self, round_no: int) -> dict[str, str]:
+        """入：``round_no`` 轮号。出：``{相对路径: 当前摘要}``——本轮登记产物中
+        "在、但不是登记那份"者。
+
+        与 :meth:`_verify_round_artifacts` 同一把尺（同轮、同体量上限、缺失不算
+        改动），但输出按路径带实际摘要：会话恢复要按路径隔离与恢复，说明文案里
+        没有这两个字段。无产物库接入时返回空（与 ``_verify_round_artifacts``
+        的降级一致——没有登记就没有"同一性"可言）。
+        """
+        dirty: dict[str, str] = {}
+        if self.artifacts is None:
+            return dirty
+        for record in self.store.artifacts_by_round(round_no):
+            path = str(record.get("path") or "")
+            if not path or not record.get("sha256"):
+                continue
+            if int(record.get("size_bytes") or 0) > MAX_VERIFY_BYTES:
+                continue
+            target = self.run_dir / path
+            if not target.is_file():
+                continue  # 缺失不算改动，口径与 _verify_round_artifacts 一致
+            actual = sha256_of(target)
+            if actual != record["sha256"]:
+                dirty[path] = actual
+        return dirty
+
+    def _recover_out_of_channel_writes(
+        self, before: dict[str, str], *, phase: str, round_no: int
+    ) -> str:
+        """会话结束清点：本会话窗口内出现的越轨写入，隔离改动版并恢复登记版。
+
+        入：``before`` 会话开始时的脏产物集合（见 :meth:`_dirty_registered_artifacts`）、
+        ``phase``/``round_no`` 位置。出：给人看的处置摘要（无新脏为空串）。
+
+        **差集即归因**：起会话前后各扫一次，"会后新出现的脏"就是本会话窗口内的
+        越轨写入——tick 内单写者，会话期间没有任务在跑。窗口外本来就脏的不动：
+        那不是本次会话干的，归门禁与人工（``--accept-artifact`` 或人工恢复），
+        控制面替人猜等于删掉门禁。
+
+        处置是**隔离 + 恢复**而不是阻塞：改动版抄进 ``state/artifact-quarantine/``
+        留证（越轨不等于无价值——#31 的扩写里就有对 stop_state 的正当勘误），再从
+        登记副本恢复原内容，记 ``artifact_restored`` 事件、投影告知下一会话。判定
+        依据因此回到登记内容，run 不必停——#31 正是反例：op_converged=true 被自己
+        的证据文件卡死在出口前。无副本（存量 run、留底失败、超限大件）时恢复不了：
+        记 ``artifact_out_of_channel`` 事件，判定留给门禁，与既有行为一致，不更糟。
+        """
+        after = self._dirty_registered_artifacts(round_no)
+        fresh = sorted(set(after) - set(before))
+        if not fresh:
+            return ""
+        restored: list[str] = []
+        unresolved: list[str] = []
+        for path in fresh:
+            observed = after[path]
+            record = self.store.get_artifact(path) or {}
+            payload = {
+                "path": path,
+                "registered_sha256": str(record.get("sha256") or ""),
+                "observed_sha256": observed,
+                "quarantined_rel": self.artifacts.quarantine(
+                    path, tag=observed[:12]
+                ),
+                "restored": False,
+            }
+            error = self.artifacts.restore(path)
+            payload["restored"] = not error
+            if error:
+                payload["error"] = error
+                unresolved.append(path)
+            else:
+                restored.append(path)
+            self.store.append_event(
+                "artifact_restored" if not error else "artifact_out_of_channel",
+                payload,
+                phase=phase,
+                round_no=round_no,
+            )
+        lines = [
+            f"本会话对 {len(fresh)} 份已登记产物有越轨写入：{'、'.join(fresh)}。"
+            "改动版已存档至 state/artifact-quarantine/，"
+        ]
+        if restored:
+            lines.append(
+                f"其中 {len(restored)} 份已从登记副本恢复（{ '、'.join(restored) }），"
+                "判定不受影响；"
+            )
+        if unresolved:
+            lines.append(
+                f"{len(unresolved)} 份无副本恢复不了（{ '、'.join(unresolved) }），"
+                "将按门禁走人工。"
+            )
+        return "".join(lines) + "\n"
 
     def accept_artifacts(self, rel_paths: list[str]) -> list[dict[str, Any]]:
         """人工复核后接受产物的当前内容：按现状重登记摘要并记事件。

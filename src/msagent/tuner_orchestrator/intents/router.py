@@ -30,9 +30,11 @@ from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases import op_machine as om
 from msagent.tuner_orchestrator.policy import actions as ac
 from msagent.tuner_orchestrator.policy import gate as pg
+from msagent.tuner_orchestrator.state.artifacts import MAX_BACKUP_BYTES
 from msagent.tuner_orchestrator.tasks.model import Task, make_task_id
 
 if TYPE_CHECKING:
+    from msagent.tuner_orchestrator.state.artifacts import ArtifactStore
     from msagent.tuner_orchestrator.state.store import StateStore
 
 __all__ = ["RouteResult", "route"]
@@ -47,7 +49,8 @@ class RouteResult:
     """一次路由的结果。
 
     四者互斥：``denial`` 非空表示被软拒绝；否则 ``task`` / ``payload`` /
-    ``recorded`` 三者之一有值。
+    ``recorded`` 三者之一有值。``warning`` 与四者正交：接纳的同时附带的告诫
+    （已登记产物有越轨改动时给记类/读类提交的——纠错通道不能被门自己堵死）。
     """
 
     intent_id: str
@@ -57,6 +60,7 @@ class RouteResult:
     recorded: bool = False
     denial: pg.PolicyDecision | None = None
     detail: str = ""
+    warning: str = ""
 
     @property
     def observation(self) -> str:
@@ -72,6 +76,7 @@ def route(
     available_evidence: set[str] | None = None,
     reader: Any = None,
     op_state: str | None = None,
+    artifacts: ArtifactStore | None = None,
 ) -> RouteResult:
     """校验并路由一条 intent。
 
@@ -79,7 +84,8 @@ def route(
     当前轮号（缺省取 intent 自带）、``available_evidence`` 当前可引用的证据字段集合、
     ``reader`` 只读数据提供者（答复 ``REQUEST``，见
     :mod:`~msagent.tuner_orchestrator.agents.context_tools`）、``op_state`` 当前
-    算子子状态（OPERATOR_TUNING 专用，缺省不查）。
+    算子子状态（OPERATOR_TUNING 专用，缺省不查）、``artifacts`` 产物库
+    （给了才查已登记产物守卫，见下方；不给则保持纯路由行为）。
     出：:class:`RouteResult`。
 
     **不抛异常。** 非法提交是常态输入，必须能被记录——"提了什么、为什么被拒"正是
@@ -137,6 +143,42 @@ def route(
             detail=closed.observation(),
         )
 
+    # 已登记产物守卫（#31）：agent 的文件工具不经 intent 通道，改写已登记产物不会
+    # 在写入时被拦——这里在它必经的下一次控制面交互上给出反馈。写类提交（提案/
+    # 产物）在改动未清理前拒收，此刻它还握着笔，能照 hint 从登记副本恢复或改走
+    # UPDATE_NOTE；记类（UPDATE_NOTE/ESCALATE/ABORT）与 REQUEST 放行但附
+    # warning——纠错通道不能被这道门自己堵死。口径与协调器的 tamper 门同一把尺：
+    # 同轮登记、同体量上限、缺失不算改动（缺失的语义归各阶段门禁）。#31 的教训
+    # 正是反馈到得太晚：写入全程无拦，会话已结束门禁才在 574 拦下，agent 带着
+    # 错误认知退场，op_converged=true 被自己的证据文件卡死在出口前。
+    out_of_channel = _out_of_channel_notes(store, round_no, artifacts)
+    warning = ""
+    if out_of_channel:
+        if intent.intent_type in (im.PROPOSE_ACTION, im.SUBMIT_RESULT):
+            denial = pg.PolicyDenial(
+                "artifact_modified_out_of_channel",
+                "已登记产物与登记摘要不符，写入类提交暂不接纳："
+                + "；".join(out_of_channel)
+                + "。已登记产物不可改写——勘误/补充进 UPDATE_NOTE；若改动出自"
+                "你手，用文件工具把登记副本（state/artifact-backup/ 下同名路径）"
+                "拷回原位再重提；非你所为用 ESCALATE 报告。",
+                "path",
+            )
+            blocked = pg.PolicyDecision(allowed=False, denials=(denial,))
+            _record_denials(intent, blocked, store, round_no)
+            return RouteResult(
+                intent.intent_id,
+                accepted=False,
+                denial=blocked,
+                detail=blocked.observation(),
+            )
+        warning = (
+            "注意：已登记产物与登记摘要不符（"
+            + "；".join(out_of_channel)
+            + "）。已登记产物不可改写——勘误/补充进 UPDATE_NOTE；写入类提交在"
+            "改动清理前会被拒收。"
+        )
+
     decision = pg.validate_intent(intent, available_evidence=available_evidence)
 
     if not decision.allowed:
@@ -149,12 +191,15 @@ def route(
         )
 
     if intent.intent_type == im.PROPOSE_ACTION:
-        return _to_task(intent, store, round_no)
-    if intent.intent_type == im.SUBMIT_RESULT:
-        return _register_product(intent, store, round_no)
-    if intent.intent_type == im.REQUEST:
-        return _answer_request(intent, store, round_no, reader)
-    return _record_only(intent, store, round_no)
+        result = _to_task(intent, store, round_no)
+    elif intent.intent_type == im.SUBMIT_RESULT:
+        result = _register_product(intent, store, round_no)
+    elif intent.intent_type == im.REQUEST:
+        result = _answer_request(intent, store, round_no, reader)
+    else:
+        result = _record_only(intent, store, round_no)
+    result.warning = warning
+    return result
 
 
 # ---------------------------------------------------------------- 分支
@@ -286,6 +331,31 @@ def _record_only(intent: im.Intent, store: StateStore, round_no: int) -> RouteRe
 
 
 # ---------------------------------------------------------------- 内部
+
+
+def _out_of_channel_notes(
+    store: StateStore, round_no: int, artifacts: ArtifactStore | None
+) -> list[str]:
+    """出：本轮登记产物中与登记摘要不符者的说明列表（未接入产物库或干净时为空）。
+
+    与协调器 ``_verify_round_artifacts`` 同一把尺：同轮登记、超 ``MAX_BACKUP_BYTES``
+    者跳过（每条提交都重算 GB 级摘要不可接受）、缺失不算改动（缺失的语义归各阶段
+    门禁）。口径分叉的后果是"这里放行、门禁拦下"——agent 在通道里被告知没问题，
+    下一 tick 却被 BLOCKED，两道门说法不一。
+    """
+    if artifacts is None:
+        return []
+    notes: list[str] = []
+    for record in store.artifacts_by_round(round_no):
+        path = str(record.get("path") or "")
+        if not path or not record.get("sha256"):
+            continue
+        if int(record.get("size_bytes") or 0) > MAX_BACKUP_BYTES:
+            continue
+        ok, note = artifacts.verify(path)
+        if not ok and "缺失" not in note:
+            notes.append(note)
+    return notes
 
 
 def _record_denials(
