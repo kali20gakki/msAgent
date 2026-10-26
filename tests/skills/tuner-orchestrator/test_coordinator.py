@@ -1963,6 +1963,27 @@ def test_unrecoverable_write_is_recorded_and_left_for_the_gate(tmp_path):
         coordinator.close()
 
 
+def test_cross_round_write_is_swept_too(tmp_path):
+    """会话改**旧轮**登记产物同样是越轨：全轮扫描把它拦下并恢复。
+
+    emit 守卫与冻结门都按当前轮圈定（每条提交/每 tick 一查，全量撑不起），跨轮
+    改写只靠会话结束的这次全量清点——差集逻辑与同轮完全一致。
+    """
+    old_rel = "round-0/attribution/comparison.md"  # 会话在 round-1，产物属 round-0
+    runner = OutOfChannelRunner(old_rel, "旧轮产物 + 本会话的越轨扩写")
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        coordinator.artifacts.write_text(old_rel, "旧轮登记版", round_no=0)
+        coordinator.tick()
+        assert (coordinator.run_dir / old_rel).read_text(encoding="utf-8") == "旧轮登记版"
+        events = coordinator.store.events(event_type="artifact_restored")
+        assert len(events) == 1
+        assert events[0]["payload"]["path"] == old_rel
+        assert coordinator.machine.is_blocked is False
+    finally:
+        coordinator.close()
+
+
 def test_runner_exception_is_contained(tmp_path):
     """runner 违约抛异常时 tick 不崩——契约要求不抛，但不能指望它守约。"""
     runner = FakeRunner(raises=True)

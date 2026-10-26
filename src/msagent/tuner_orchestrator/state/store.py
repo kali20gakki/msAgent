@@ -480,6 +480,24 @@ class StateStore:
             latest.setdefault(record["path"], record)
         return list(latest.values())
 
+    def all_artifacts(self) -> list[dict]:
+        """出：全部登记产物（不限轮次），每个路径只取**最近一次**登记。
+
+        与 :meth:`artifacts_by_round` 同一套去重口径。消费方是会话窗口的越轨扫描
+        （#31 补）：会话里改**旧轮**登记产物同样是越轨，而 emit 守卫与冻结门都按
+        当前轮圈定——全量只有这里查。轮次键 ``round_no`` 可为空（不限轮的产物），
+        一并纳入。
+        """
+        rows = self._conn.execute(
+            "SELECT * FROM artifacts WHERE run_id = ? ORDER BY artifact_id DESC",
+            (self.run_id,),
+        ).fetchall()
+        latest: dict[str, dict] = {}
+        for row in rows:
+            record = dict(row)
+            latest.setdefault(record["path"], record)
+        return list(latest.values())
+
     # ------------------------------------------------------------ effective state
     def record_effective_state(self, state: dict) -> None:
         """入：``state`` 生效态字典（``EffectiveState.to_dict()`` 的产物，含

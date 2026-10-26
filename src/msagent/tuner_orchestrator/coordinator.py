@@ -645,7 +645,9 @@ class Coordinator:
         # 会话窗口快照（#31）：agent 的文件工具不经 intent 通道，改写已登记产物
         # 不会在写入时被拦。起会话前记下"已经脏了的"，会后取差集——新出现的脏
         # 就是本会话窗口内的越轨写入，恢复它；窗口外本来就脏的归门禁与人工。
-        dirty_before = self._dirty_registered_artifacts(round_no)
+        # 扫全轮不限当前轮：会话里改**旧轮**登记产物同样是越轨，而 emit 守卫与
+        # 冻结门都按当前轮圈定——跨轮的那份只有这里查（每会话两次，撑得起全量）
+        dirty_before = self._dirty_registered_artifacts()
 
         try:
             result = runner(request)
@@ -1123,19 +1125,22 @@ class Coordinator:
                 tampered.append(note)
         return tuple(tampered), unverified
 
-    def _dirty_registered_artifacts(self, round_no: int) -> dict[str, str]:
-        """入：``round_no`` 轮号。出：``{相对路径: 当前摘要}``——本轮登记产物中
+    def _dirty_registered_artifacts(self) -> dict[str, str]:
+        """出：``{相对路径: 当前摘要}``——全部登记产物（不限轮）中
         "在、但不是登记那份"者。
 
-        与 :meth:`_verify_round_artifacts` 同一把尺（同轮、同体量上限、缺失不算
-        改动），但输出按路径带实际摘要：会话恢复要按路径隔离与恢复，说明文案里
-        没有这两个字段。无产物库接入时返回空（与 ``_verify_round_artifacts``
-        的降级一致——没有登记就没有"同一性"可言）。
+        与 :meth:`_verify_round_artifacts` 同一把尺（体量上限、缺失不算改动），
+        差别在轮次范围：冻结门只查当前轮（每 tick 要跑若干次，圈定是成本纪律），
+        本方法查全部——会话窗口的越轨扫描每会话只跑两次，撑得起全量，而**跨轮
+        改写**（本会话改旧轮产物）只有这里能拦。输出按路径带实际摘要：会话恢复
+        要按路径隔离与恢复，说明文案里没有这两个字段。无产物库接入时返回空
+        （与 ``_verify_round_artifacts`` 的降级一致——没有登记就没有"同一性"
+        可言）。
         """
         dirty: dict[str, str] = {}
         if self.artifacts is None:
             return dirty
-        for record in self.store.artifacts_by_round(round_no):
+        for record in self.store.all_artifacts():
             path = str(record.get("path") or "")
             if not path or not record.get("sha256"):
                 continue
@@ -1169,7 +1174,7 @@ class Coordinator:
         的证据文件卡死在出口前。无副本（存量 run、留底失败、超限大件）时恢复不了：
         记 ``artifact_out_of_channel`` 事件，判定留给门禁，与既有行为一致，不更糟。
         """
-        after = self._dirty_registered_artifacts(round_no)
+        after = self._dirty_registered_artifacts()
         fresh = sorted(set(after) - set(before))
         if not fresh:
             return ""
