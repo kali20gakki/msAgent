@@ -241,15 +241,21 @@ def project(
 
     # 算子调优的迭代历史。edit_round 取控制面 ``state/op-r{N}.json``——那个文件是
     # 唯一事实源（真机 #28b：意图体自带 edit_round 被照收，产物写错了轮目录）；
-    # goal_pct 不传，与协调器喂冻结的口径一致（脚本据噪声带判达标）
+    # goal_pct 与协调器喂冻结同源（intent.goal.target_gain_pct，用户显式收益
+    # 目标，真机账 #4）——非正数在 iteration_state 里按未配置处理，脚本退回
+    # 噪声带判达标
     if proj.phase == pm.OPERATOR_TUNING and proj.selected is not None:
         from msagent.tuner_orchestrator.phases import op_machine as om
 
         op = str(proj.selected.get("op") or "")
         op_state = _json(run_dir / "state" / f"op-r{round_no}.json") or {}
+        goal_cfg = intent.get("goal")
         proj.op_iteration = om.iteration_state(
             round_dir / "tuning" / op,
             edit_round=int(op_state.get("edit_round") or 1),
+            goal_pct=goal_cfg.get("target_gain_pct")
+            if isinstance(goal_cfg, dict)
+            else None,
         )
 
     # CANN 源码自动克隆的预授权状态。**现读而非让 AI 去现读**——投影本身就是现读，

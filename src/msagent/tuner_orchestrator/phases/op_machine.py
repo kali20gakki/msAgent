@@ -236,8 +236,10 @@ def freeze_op_inputs(
     if after_result is not None:
         inputs["op_after_result"] = str(after_result)
 
+    # extra 的键名取 stop_goal：与阶段级谓词输入里的 op_gain_threshold_pct
+    # （OT-7 回灌门槛，来自 baseline.user_goal）是两个量，勿混（真机账 #4）
     inputs["op_iteration_state"] = iteration_state(
-        base, edit_round=edit_round, goal_pct=(extra or {}).get("op_gain_threshold_pct")
+        base, edit_round=edit_round, goal_pct=(extra or {}).get("op_stop_goal_pct")
     )
 
     # 结论类产物带纪元键，键不匹配即视同不存在——转移门与派发门同源键控。
@@ -399,7 +401,7 @@ def iteration_state(
     """组装迭代状态：停止准则脚本与 agent 提示词各消费一份，此处同源产出。
 
     入：``base`` 本算子的产物目录、``edit_round`` 当前迭代轮次、``goal_pct`` 显式
-    收益目标（无则由脚本按噪声带判）。出：``state`` 字典。
+    收益目标（正数才生效，其余按未配置处理，由脚本按噪声带判）。出：``state`` 字典。
 
     形状取自 ``stop_condition_eval.py`` 的实现（它是消费方）。**注意该脚本的文档
     示例与它自己的代码符号相反**：示例写 ``delta_pct: 32.6`` 表示收益，而代码里
@@ -411,6 +413,18 @@ def iteration_state(
     投影（``agents/projection.py``）也从这里取数渲染"已试过的编辑与实测结果"：
     同一个组装器喂两处，提示词里各轮数字与停止准则判据用的就不会是两套口径。
     """
+    # 显式目标只认正数：0/负数/非数一律按"未配置"落 None（真机账 #4）。0 是各处
+    # 缺省门槛的形状，透传会让脚本把达标线判成 0——一轮微量改善且精度通过即停，
+    # 噪声带就是防这个的；宁可漏传不可传 0。缺省 --goal 5.0 与噪声带同值，故
+    # 无显式目标的 run 数值上完全不动现状
+    if (
+        isinstance(goal_pct, (int, float))
+        and not isinstance(goal_pct, bool)
+        and 0 < float(goal_pct) < float("inf")
+    ):
+        goal_pct = float(goal_pct)
+    else:
+        goal_pct = None
     baseline_us = read_timing(_latest_result(base / "baseline", "baseline"))
     plan = _json(base / "plan.json") or {}
     scope = _json(base / "scope.json") or {}

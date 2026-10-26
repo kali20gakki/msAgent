@@ -715,6 +715,51 @@ def test_msopprof_gate_ignores_stale_success_rows_from_old_code(tmp_path):
         coordinator.close()
 
 
+# ------------------------------------------------- 显式收益目标进停止判据（#4）
+
+
+def test_op_facts_carry_the_run_goal_into_the_stop_state(tmp_path):
+    """run 级 target_gain_pct（--goal）经冻结进 op_iteration_state——停止准则
+    的达标线随用户目标走，不再恒按噪声带（真机账 #4）。
+
+    消费方是随包分发的 stop_condition_eval.py：goal_pct 非 None 时达标线取
+    abs(goal_pct) 而非噪声带。缺省 --goal 5.0 与噪声带同值，数值上不动现状；
+    显式改目标（如 20）时单轮 6% 的改善不再够线。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    coordinator = coordinator_for(run_dir, extra_params={"target_gain_pct": 20.0})
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_iteration_state"]["goal"]["goal_pct"] == 20.0
+        # extra 折进冻结事实：重放与事件里看得到当时的目标线
+        assert facts["op_stop_goal_pct"] == 20.0
+    finally:
+        coordinator.close()
+
+
+def test_op_facts_leave_the_goal_unset_without_run_params(tmp_path):
+    """run 级参数没带目标时维持现状：goal_pct 恒 None，脚本按噪声带判达标。"""
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_iteration_state"]["goal"]["goal_pct"] is None
+    finally:
+        coordinator.close()
+
+
+def test_op_facts_do_not_forward_a_zero_goal(tmp_path):
+    """目标为 0 不透传：0 是缺省门槛的形状，goal_reached 会在一轮微量改善上
+    即停——噪声带就是防这个的（宁可漏传不可传 0）。"""
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    coordinator = coordinator_for(run_dir, extra_params={"target_gain_pct": 0.0})
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_iteration_state"]["goal"]["goal_pct"] is None
+    finally:
+        coordinator.close()
+
+
 # ------------------------------------------------- 基线口径的失效与重测
 
 

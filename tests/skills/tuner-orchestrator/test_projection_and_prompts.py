@@ -1496,6 +1496,51 @@ def test_other_phases_carry_no_iteration_history(tmp_path):
     assert proj.op_iteration == {}
 
 
+def test_projection_carries_the_run_goal_into_the_iteration_state(tmp_path):
+    """intent.goal.target_gain_pct 同源进迭代状态——投影与协调器喂冻结的口径
+    一致（真机账 #4：用户显式收益目标没进停止判据）。
+
+    投影这一份喂给提示词：agent 看到的达标线得和机器判的停止准则是同一条，
+    两条线不一致时它的编辑策略（何时乘胜追击、何时收手）就是错的。
+    """
+    run_dir = _tuning_run(tmp_path)
+    _write(
+        run_dir / "state" / "intent.json",
+        {**INTENT, "goal": {"target_gain_pct": 20.0}},
+    )
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1)
+    assert proj.op_iteration["goal"]["goal_pct"] == 20.0
+
+
+def test_projection_leaves_the_goal_unset_without_one_in_intent(tmp_path):
+    """意图没带目标时维持现状——不造缺省值，脚本按噪声带判达标。"""
+    run_dir = _tuning_run(tmp_path)
+    _write(
+        run_dir / "state" / "intent.json",
+        {k: v for k, v in INTENT.items() if k != "goal"},
+    )
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1)
+    assert proj.op_iteration["goal"]["goal_pct"] is None
+
+
+def test_role_prompt_states_the_goal_line_when_set(tmp_path):
+    """显式目标时提示词写明达标线按目标判——agent 得知道"多好才算够"。
+
+    只渲染噪声带的话，agent 会按噪声带的线预期收手，而机器按 20% 的目标判：
+    它在 6% 改善时就停手提案，机器却判 continue 继续派活——两边预期脱节。
+    """
+    run_dir = _tuning_run(tmp_path)
+    _write(
+        run_dir / "state" / "intent.json",
+        {**INTENT, "goal": {"target_gain_pct": 20.0}},
+    )
+    text = render_role(
+        project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1), "operator"
+    )
+    assert "用户目标收益 20.0%" in text
+    assert "达标线按它判" in text
+
+
 def test_role_prompt_renders_edit_history_with_direction_words(tmp_path):
     """角色提示词渲染迭代历史，方向写成人话（真机 #28：-6.377% 的 delta 在
     agent 眼里与"6.377% 的变化量"无法区分，它原样重提了同一份改动）。"""

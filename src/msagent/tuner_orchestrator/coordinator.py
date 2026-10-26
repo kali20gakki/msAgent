@@ -1412,6 +1412,13 @@ class Coordinator:
                 # 预算再交人工。只数当前候选的：换候选后旧失败不顶新账
                 "build_failed": bool(op)
                 and self._op_build_failures(round_no, op) >= BUILD_FAILURES_TO_REJECT,
+                # 用户显式收益目标（--goal → intent.goal.target_gain_pct → run 级
+                # 参数，run/resume 两条构造路径都带）：停止准则的达标线随它走，
+                # 不再恒按噪声带（真机账 #4）。非正数在 iteration_state 里按
+                # 未配置处理——0 透传会让 goal_reached 一轮微量改善即停。与回灌
+                # 门槛（OT-7，baseline.user_goal.op_gain_threshold_pct）是两个
+                # 量，键名故取 stop_goal 以示区分
+                "op_stop_goal_pct": self.params.get("target_gain_pct"),
             },
         )
         facts["op_state"] = str(state.get("op_state"))

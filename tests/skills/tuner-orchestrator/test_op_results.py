@@ -22,6 +22,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from msagent.tuner_orchestrator.phases import op_machine as om
 
 from test_coordinator import FakeScripts
@@ -347,6 +349,34 @@ def test_empty_mechanism_lists_do_not_trigger_exhaustion(tmp_path):
         "op_iteration_state"
     ]
     assert state["candidates"] == {"remaining": [], "exhausted": []}
+
+
+def test_iteration_state_carries_the_explicit_goal_into_the_stop_state(tmp_path):
+    """extra 带显式目标时进 state.goal.goal_pct——停止准则的达标线随用户目标走。
+
+    真机账 #4：用户 --goal 从未进停止判据，脚本恒按噪声带判达标——目标 20% 的
+    run 在一轮 6% 的改善上就够线收手（6% > 噪声带 5%），与"目标 20%"自相矛盾。
+    """
+    base = seed(tmp_path, rounds=[(1, 80.0, "pass")])
+    state = om.freeze_op_inputs(
+        base, op_state=om.OP_REVIEW, edit_round=1, extra={"op_stop_goal_pct": 20.0}
+    )["op_iteration_state"]
+    assert state["goal"]["goal_pct"] == 20.0
+
+
+@pytest.mark.parametrize("goal", [0, -3, "20", True, None])
+def test_iteration_state_treats_nonpositive_or_nonnumeric_goal_as_unset(tmp_path, goal):
+    """非正数/非数的目标按未配置处理——宁可漏传不可传 0。
+
+    0 是各处缺省门槛的形状（真机账 #4）：透传会让脚本把达标线判成 0，一轮微量
+    改善且精度通过即 goal_reached——噪声带就是防这个的。字符串与布尔同样不收：
+    目标是数值配置，不是可以顺手传的任意值。
+    """
+    base = seed(tmp_path, rounds=[(1, 80.0, "pass")])
+    state = om.freeze_op_inputs(
+        base, op_state=om.OP_REVIEW, edit_round=1, extra={"op_stop_goal_pct": goal}
+    )["op_iteration_state"]
+    assert state["goal"]["goal_pct"] is None
 
 
 # ------------------------------------------------- 精度命令必须说明覆盖范围
@@ -1703,3 +1733,81 @@ def test_hardware_limit_evidence_stops_only_when_the_run_enables_it(tmp_path):
     assert verdict["action"] == "stop"
     assert verdict["reason"] == "存在接近硬件上限的证据——继续迭代无空间"
     assert code == 1  # 退出码契约：1=停止类
+
+
+def test_stop_script_judges_the_goal_line_by_the_explicit_target(tmp_path):
+    """显式目标时达标线取目标值而非噪声带——直跑随包脚本钉住（真机账 #4）。
+
+    同一份实测（-8.377% 改善、精度通过）：目标 8% 时达标即停；目标 20% 时
+    不够线继续——两个方向都钉，防的是"接线后达标线纹丝不动"的假修复。
+    """
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[3]
+    script = (
+        repo
+        / "skills"
+        / "operator"
+        / "ops-performance-tuning"
+        / "scripts"
+        / "stop_condition_eval.py"
+    )
+    if not script.is_file():
+        pytest.skip(f"脚本不在预期位置：{script}")
+
+    def state_with(goal_pct):
+        return {
+            "operator": "demo",
+            "goal": {
+                "metric": "kernel_avg_us",
+                "direction": "lower",
+                "goal_pct": goal_pct,
+                "noise_band_pct": 5.0,
+            },
+            "rounds": [
+                {
+                    "round": 1,
+                    "mechanism": "SEQ_BLOCK 256→32",
+                    "precision": "pass",
+                    "delta_pct": -8.377,
+                    "in_noise": False,
+                    "after_us": 229.1,
+                    "speedup_pct": 8.377,
+                }
+            ],
+            "candidates": {"remaining": ["别的机制"], "exhausted": []},
+            "hardware_limit_evidence": None,
+            "budget": {"max_rounds": 8, "deadline": None},
+        }
+
+    def run(goal_pct):
+        state_path = tmp_path / "state.json"
+        verdict_path = tmp_path / "verdict.json"
+        state_path.write_text(
+            json.dumps(state_with(goal_pct), ensure_ascii=False), encoding="utf-8"
+        )
+        proc = subprocess.run(
+            [sys.executable, str(script), "--state", str(state_path),
+             "--output", str(verdict_path)],
+            capture_output=True,
+            timeout=60,
+        )
+        assert proc.stderr == b"", proc.stderr
+        return proc.returncode, json.loads(verdict_path.read_text(encoding="utf-8"))
+
+    # 目标 8%：-8.377% 的改善够线，达标即停
+    code, verdict = run(8.0)
+    goal = next(h for h in verdict["rule_hits"] if h["rule"] == "goal_reached")
+    assert goal["hit"] is True
+    assert "显式目标 8.0%" in goal["detail"]
+    assert verdict["action"] == "stop"
+    assert code == 1  # 退出码契约：1=停止类
+
+    # 目标 20%：同一份改善不够线——继续（不是噪声带说了算）
+    code, verdict = run(20.0)
+    goal = next(h for h in verdict["rule_hits"] if h["rule"] == "goal_reached")
+    assert goal["hit"] is False
+    assert "显式目标 20.0%" in goal["detail"]
+    assert verdict["action"] == "continue"
+    assert code == 0  # 退出码契约：0=continue

@@ -668,13 +668,23 @@ def _section_edit_history(proj: StateProjection) -> list[str]:
         if direction == "lower"
         else ("读数", "变大", "变小")
     )
-    lines = [
-        "## 已试过的编辑与实测结果（当前候选，改动都在工程仓里）",
-        "",
+    goal_line = (
         f"收益方向：{noun}类读数（direction={direction}），数值"
         f"{'小' if direction == 'lower' else '大'}" "才是改善；基线读数 "
         f"{state.get('baseline_us')}µs，噪声带 ±{goal.get('noise_band_pct')}%"
-        "——带内的变化不可归因。",
+        "——带内的变化不可归因。"
+    )
+    if goal.get("goal_pct") is not None:
+        # 达标线随用户目标走（真机账 #4）：agent 若只看到噪声带，会按噪声带的线
+        # 预期收手，而机器按目标判——两条线不一致时它的编辑策略就是错的
+        goal_line += (
+            f"用户目标收益 {goal['goal_pct']}%：停止准则的达标线按它判"
+            "（不是噪声带），单轮改善够到它且精度通过才算达标。"
+        )
+    lines = [
+        "## 已试过的编辑与实测结果（当前候选，改动都在工程仓里）",
+        "",
+        goal_line,
         "",
         "| 轮 | 改的变量 | 改后读数µs | 读数变化 | 实测结论 | 精度 |",
         "|---|---|---|---|---|---|",
