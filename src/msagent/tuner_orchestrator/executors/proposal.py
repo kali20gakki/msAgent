@@ -432,6 +432,20 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
+    # 硬件上限证据只收非空字符串：它会被原样记进停止判读的 detail，供人事后
+    # 核查"当时凭什么说到了硬件上限"。裸 true / 空串等于让提案一句话终止整场
+    # 调优，而这正是停止准则刻意留给脚本按配置判的事
+    hardware_limit = params.get("hardware_limit_evidence")
+    if hardware_limit is not None and not (
+        isinstance(hardware_limit, str) and hardware_limit.strip()
+    ):
+        return failed(
+            "hardware_limit_evidence 只收非空字符串——须是可核查的证据陈述"
+            "（如 msopprof 的带宽/计算利用率对设备理论峰值的占比与数据出处），"
+            "裸 true 或空串不收。证据是否足以终止由停止准则按 run 级配置采信，"
+            "不由提案自证",
+            ERROR_CONTRACT,
+        )
     # **shape/dtype 修正通道。** 候选池里记录的 shapes_topn 是归因时落下的，而它可能
     # 错——真机验出过：记录写着 bfloat16，而那个算子是整数计数（token id 与计数），
     # 实际 dtype 是 int64。错的记录会被规划器原样塞进 op.baseline 的参数、冻进
@@ -500,6 +514,11 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         # op_machine.iteration_state）。不给则两者为空，那条规则不触发
         "remaining_mechanisms": params.get("remaining_mechanisms"),
         "exhausted_mechanisms": params.get("exhausted_mechanisms"),
+        # 硬件上限证据：停止准则"硬件上限"规则的输入（见 op_machine.iteration_state
+        # 与 stop_condition_eval.py）。bound 分析判得已接近硬件上限时给出，上面
+        # 已拦裸断言。默认仅记录不终止——是否采信由 run 级 stop_conditions 配置
+        # 决定，提案不能自证收手
+        "hardware_limit_evidence": params.get("hardware_limit_evidence"),
     }
     path = _round_dir(deps, params) / "tuning" / op / "plan.json"
     _write(path, payload)

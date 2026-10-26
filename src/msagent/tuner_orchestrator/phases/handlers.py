@@ -698,6 +698,10 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                         **base,
                         "edit_round": edit_round,
                         "state": context.inputs.get("op_iteration_state") or {},
+                        # 停止准则的采信开关走 run 级参数（与 config/npu_devices
+                        # 同一先例）：硬件上限证据默认仅记录不终止，由人按 run
+                        # 决定是否采信——提案不能自证收手
+                        "stop_conditions": context.params.get("stop_conditions"),
                     },
                 )
             ]

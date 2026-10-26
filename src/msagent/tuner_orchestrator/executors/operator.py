@@ -1004,13 +1004,15 @@ def stop_eval(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """判定是否已达停止准则。
 
     入：``context.task.params`` 需含 ``op`` 与 ``state``（各轮迭代状态，schema 见
-    ``stop_condition_eval.py``）；支持 ``config``、``round_no``、``edit_round``
-    （落盘进 verdict 的纪元键）。
+    ``stop_condition_eval.py``）；支持 ``config``、``stop_conditions``（run 级采信
+    开关，handlers 从 context.params 透传，物化成临时配置文件与默认值深合并）、
+    ``round_no``、``edit_round``（落盘进 verdict 的纪元键）。
     出：成功时产物为 ``tuning/<op>/stop_verdict.json``，含脚本结论与
     ``state_sha256``/``edit_round`` 两个键控章。
 
     **停止准则由脚本判，不由提案判。** 它决定"还要不要再试一轮"，而这件事由提议方
-    判定等于让它自己决定何时收手。
+    判定等于让它自己决定何时收手。``hardware_limit_evidence`` 即便由提案落盘，
+    默认也只记录不终止——采信须 run 级 ``stop_conditions`` 配置显式开启。
     """
     params: dict[str, Any] = context.task.params
     base = _tuning_dir(deps, params)
@@ -1029,6 +1031,20 @@ def stop_eval(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     args = ["--state", str(state_path), "--output", str(output)]
     if params.get("config"):
         args += ["--config", str(params["config"])]
+    # run 级停止准则配置（handlers 从 context.params 透传）：物化成文件走
+    # --config，脚本会与默认值深合并，故只需写要改的键。不在此处替人开任何
+    # 开关——默认值就是"仅记录"
+    stop_conditions = params.get("stop_conditions")
+    if isinstance(stop_conditions, dict) and stop_conditions:
+        config_path = base / "stop_config.json"
+        config_path.write_text(
+            json.dumps(
+                {"stop_conditions": stop_conditions}, indent=2, ensure_ascii=False
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        args += ["--config", str(config_path)]
 
     result = deps.scripts.run(
         OPS_SKILL,

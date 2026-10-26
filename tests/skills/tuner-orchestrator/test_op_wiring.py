@@ -107,7 +107,11 @@ def _write(path: Path, payload: dict) -> None:
 
 
 def coordinator_for(
-    run_dir: Path, *, service_alive: bool = True, scripts: FakeScripts | None = None
+    run_dir: Path,
+    *,
+    service_alive: bool = True,
+    scripts: FakeScripts | None = None,
+    extra_params: dict[str, Any] | None = None,
 ) -> Coordinator:
     """出：接好假依赖的协调器；``service_alive`` 控制注入的假服务是否在跑。
 
@@ -115,6 +119,7 @@ def coordinator_for(
     置 False 即走"先重启服务"分支。``running`` 在构造后手动置位——构造器
     置 False 是因为"从未启动"，而这里要模拟的是"启动过且仍在跑"。
     ``scripts`` 可注入带 git 回放的假件（拨回回退要走 git 原语）。
+    ``extra_params`` 并进 run 级参数（如停止准则的采信开关）。
     """
     service = FakeService(run_dir=run_dir)
     service.running = service_alive
@@ -128,7 +133,7 @@ def coordinator_for(
     return Coordinator(
         run_dir,
         "tuner-demo",
-        params={"intent": {"mode": "full_loop"}},
+        params={"intent": {"mode": "full_loop"}, **(extra_params or {})},
         deps=ExecutorDeps(**deps),
     )
 
@@ -335,11 +340,14 @@ def test_review_plans_the_stop_evaluation(tmp_path):
     """OP_REVIEW 先出对比报告，再派停止准则——由脚本判，不由提议方收手。
 
     顺序是键控的一部分：停止准则的输入（迭代状态）含各轮对比结论，对比没重算
-    过就先判停止，等于拿旧量测下新结论。
+    过就先判停止，等于拿旧量测下新结论。run 级 ``stop_conditions``（采信开关）
+    随派发透传进任务参数：默认不开，开了也只影响 stop_eval 怎么读证据。
     """
     run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
     _review_ready(run_dir)
-    coordinator = coordinator_for(run_dir)
+    coordinator = coordinator_for(
+        run_dir, extra_params={"stop_conditions": {"hardware_limit_evidence": True}}
+    )
     try:
         context = _planning_context(coordinator)
         assert [task.kind for task in handlers.plan_tasks(context)] == ["op.delta_report"]
@@ -354,7 +362,12 @@ def test_review_plans_the_stop_evaluation(tmp_path):
             },
         )
         context = _planning_context(coordinator)
-        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.stop_eval"]
+        tasks = handlers.plan_tasks(context)
+        assert [task.kind for task in tasks] == ["op.stop_eval"]
+        # 采信开关原样进任务参数，执行器据此物化 --config
+        assert tasks[0].params["stop_conditions"] == {
+            "hardware_limit_evidence": True
+        }
     finally:
         coordinator.close()
 

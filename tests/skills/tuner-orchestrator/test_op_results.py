@@ -496,6 +496,38 @@ def test_mechanism_lists_reach_the_stop_criterion_state(tmp_path):
     }
 
 
+def test_plan_refuses_a_bare_hardware_limit_assertion(tmp_path):
+    """hardware_limit_evidence 只收非空字符串——裸 true 不收。
+
+    这个键是停止规则④的输入，会被原样记进判读 detail 供人事后核查。收一句
+    "我认为到硬件上限了"等于让提案一句话终止整场调优——停止准则刻意留给
+    脚本按 run 级配置采信，不由提案自证收手。
+    """
+    result, _ = plan_task(tmp_path, hardware_limit_evidence=True)
+    assert result.ok is False
+    assert "非空字符串" in (result.error or "")
+    assert "证据" in (result.error or "")
+
+
+def test_hardware_limit_evidence_reaches_the_stop_criterion_state(tmp_path):
+    """证据陈述随 plan 落盘、经 iteration_state 进停止准则的 state——通道打通。
+
+    此前 payload 白名单不收这个键（agent 给了也被丢），规则④永远哑火。钉住
+    全链：plan.json → iteration_state → stop_eval 的 state。
+    """
+    evidence = (
+        "msopprof：aicore 利用率 95.2%、HBM 带宽占实测峰值 93%"
+        "（出处 round-1/tuning/demo/msopprof.json）"
+    )
+    _, run_dir = plan_task(tmp_path, hardware_limit_evidence=evidence)
+    base = run_dir / "round-1" / "tuning" / OP
+    (base / "baseline").mkdir(parents=True, exist_ok=True)
+    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+        "op_iteration_state"
+    ]
+    assert state["hardware_limit_evidence"] == evidence
+
+
 # ------------------------------------------------- 归因三步递进（真机查出的断链）
 
 
@@ -1440,6 +1472,54 @@ def test_stop_eval_stamps_the_state_it_judged(tmp_path):
     assert verdict["edit_round"] == 2
 
 
+def test_stop_eval_materializes_run_level_stop_conditions(tmp_path):
+    """run 级 stop_conditions 物化成配置文件走 --config；不传则一个字都不加。
+
+    采信开关由人按 run 决定（handlers 从 context.params 透传到这里），默认值
+    就是"仅记录"——不在这里替人开任何开关。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    tuning = run_dir / "round-1" / "tuning" / OP
+    tuning.mkdir(parents=True)
+    seen: list[list[str]] = []
+
+    def fake_stop_eval(args, output_path):
+        seen.append(list(args))
+        json.dump({"action": "continue", "reason": "带内"}, Path(output_path).open("w"))
+        return 0, "", ""
+
+    scripts = RecordingBenchScripts()
+    scripts.behaviors["stop_condition_eval.py"] = fake_stop_eval
+    deps = ExecutorDeps(run_dir=run_dir, scripts=scripts)
+    state = {"rounds": [{"round": 1, "delta_pct": -3.1}]}
+
+    # 不给 run 级配置：argv 里不得出现 --config（默认仅记录）
+    task = Task(task_id="t1", kind="op.stop_eval", params={"op": OP, "state": state})
+    assert op_exec.stop_eval(RunnerContext(task=task, run_dir=run_dir), deps).ok
+    assert "--config" not in seen[0]
+
+    # 给了：物化成 tuning/<op>/stop_config.json 并接 --config（脚本与默认值深合并）
+    task = Task(
+        task_id="t2",
+        kind="op.stop_eval",
+        params={
+            "op": OP,
+            "state": state,
+            "stop_conditions": {"hardware_limit_evidence": True},
+        },
+    )
+    assert op_exec.stop_eval(RunnerContext(task=task, run_dir=run_dir), deps).ok
+    config_flag = seen[1].index("--config")
+    assert seen[1][config_flag + 1] == str(tuning / "stop_config.json")
+    assert json.loads(
+        (tuning / "stop_config.json").read_text(encoding="utf-8")
+    ) == {"stop_conditions": {"hardware_limit_evidence": True}}
+
+
 def test_critic_stamps_its_edit_round(tmp_path):
     """critic verdict 落盘时盖上 edit_round——翻轮后旧 verdict 不顶 OT-8。"""
     from msagent.tuner_orchestrator.executors import operator as op_exec
@@ -1535,3 +1615,91 @@ def test_goal_reached_detail_states_the_direction(tmp_path):
     assert "speedup -6.377%" in goal["detail"]
     # 单轮劣化不触发"连续 N 轮无收益"（N=2），也不判停——该继续试
     assert verdict["action"] == "continue"
+
+
+def test_hardware_limit_evidence_stops_only_when_the_run_enables_it(tmp_path):
+    """规则④默认仅记录；run 级配置开启才据此终止——直跑随包脚本钉住。
+
+    证据进 state、判读记原文，都不足以停：是否采信是 run 级配置的事（人决定，
+    不让提案自证收手）。这条直跑钉的是"开了真停、不开真不停"。
+    """
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[3]
+    script = (
+        repo
+        / "skills"
+        / "operator"
+        / "ops-performance-tuning"
+        / "scripts"
+        / "stop_condition_eval.py"
+    )
+    if not script.is_file():
+        import pytest
+
+        pytest.skip(f"脚本不在预期位置：{script}")
+
+    evidence = (
+        "msopprof：aicore 利用率 95.2%、HBM 带宽占实测峰值 93%"
+        "（出处 round-1/tuning/demo/msopprof.json）"
+    )
+    # 一轮噪声内的小幅波动：其余停止条件都不命中，判读只看规则④
+    state = {
+        "operator": "demo",
+        "goal": {
+            "metric": "kernel_avg_us",
+            "direction": "lower",
+            "goal_pct": None,
+            "noise_band_pct": 5.0,
+        },
+        "rounds": [
+            {
+                "round": 1,
+                "mechanism": "SEQ_BLOCK 256→32",
+                "precision": "pass",
+                "delta_pct": 0.2,
+                "in_noise": True,
+                "after_us": 100.2,
+                "speedup_pct": -0.2,
+            }
+        ],
+        "candidates": {"remaining": ["别的机制"], "exhausted": []},
+        "hardware_limit_evidence": evidence,
+        "budget": {"max_rounds": 8, "deadline": None},
+    }
+    state_path = tmp_path / "state.json"
+
+    def run_script(*extra: str) -> tuple[int, dict]:
+        verdict_path = tmp_path / f"verdict{len(extra)}.json"
+        state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(script), "--state", str(state_path),
+             "--output", str(verdict_path), *extra],
+            capture_output=True,
+            timeout=60,
+        )
+        assert proc.stderr == b"", proc.stderr
+        return proc.returncode, json.loads(verdict_path.read_text(encoding="utf-8"))
+
+    # 默认（不传 --config）：规则④不采信——证据记进 detail 但不停
+    code, verdict = run_script()
+    rule = next(h for h in verdict["rule_hits"] if h["rule"] == "hardware_limit_evidence")
+    assert rule["hit"] is False
+    assert evidence in rule["detail"]
+    assert "仅记录" in rule["detail"]
+    assert verdict["action"] == "continue"
+    assert code == 0  # 退出码契约：0=continue
+
+    # run 级配置开启采信：据此终止
+    config_path = tmp_path / "stop_config.json"
+    config_path.write_text(
+        json.dumps({"stop_conditions": {"hardware_limit_evidence": True}}),
+        encoding="utf-8",
+    )
+    code, verdict = run_script("--config", str(config_path))
+    rule = next(h for h in verdict["rule_hits"] if h["rule"] == "hardware_limit_evidence")
+    assert rule["hit"] is True
+    assert verdict["action"] == "stop"
+    assert verdict["reason"] == "存在接近硬件上限的证据——继续迭代无空间"
+    assert code == 1  # 退出码契约：1=停止类

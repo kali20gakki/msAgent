@@ -209,6 +209,7 @@ python3 <skill_dir>/scripts/stop_condition_eval.py --state round_state.json
 
 - `--state`：轮次状态 JSON（schema 见脚本 docstring：rounds[]/goal/candidates/hardware_limit_evidence/budget），由当前轮的 result JSON + 机制归因组装
 - 默认 `--evaluator rules`：确定性实现 Step 7 四条停止条件（goal_reached / candidates_exhausted / consecutive_no_gain / hardware_limit_evidence）+ 精度硬门禁（precision_gate 优先级最高）
+- `hardware_limit_evidence` 的来源与采信：编排流里由 `op.plan` 提案落进 plan.json（须为非空证据陈述——引 msopprof 读数与出处，裸断言会被拒收），`iteration_state` 组装 state 时带上；默认**仅记录不终止**（`stop_conditions.hardware_limit_evidence=false`），要据此终止须 `--config` 传配置文件显式开启——编排流里这个开关走 run 级 `stop_conditions` 参数，由人决定，不让提案自证收手
 - `--evaluator cmd --evaluator-cmd <命令>`：**外部评估器接入点（模型接口）**——外部进程收 state JSON（stdin）、回 verdict JSON（stdout，action ∈ continue/rollback_and_next/rollback_and_stop/stop/recollect），契约与内置 rules 完全一致，未来接入评估模型无需改本 skill
 - 退出码：0=continue，1=停止/回滚类（供编排脚本判定）
 - verdict JSON 落 `tuning_artifacts/<op>/verdict_round_N.json`，判定理由写进 comparison.md
