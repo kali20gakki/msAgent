@@ -771,7 +771,38 @@ def pending_proposal(
     if not isinstance(plan, dict):
         plan = {}
 
-    # 拒收优先于一切子状态判断：plan 的内容被执行器判为不合法（卡钉门、词表、
+    # 终态优先于一切（含拒收）：ACCEPT/REJECT 无出边，机器对这个候选的任何新
+    # 提案都不再消费。真机 #29 就栽在这句缺席——REJECT 后两轮 resume 各调起一
+    # 次 agent，agent 即兴提 op.edit（意图层照收、编辑照落盘），机器停在 REJECT
+    # 一步不动，编辑全成孤儿。出口只有阶段层的调优结论（tuning_result）
+    if state in (ACCEPT, REJECT):
+        if state == REJECT:
+            why = (
+                "本候选已被判弃，子状态机不再消费它的任何新提案——op.edit 提了"
+                "也会被拒收。请交付本候选的调优结论：把 JSON 写到 "
+                "round-<轮号>/tuning/tuning_result.json（execute 落盘），字段 "
+                "converged=true、build_failed、precision_pass、op_speedup_pct、"
+                "gain_threshold_pct、critic_verdict、comparison（comparison.md 的"
+                "约定路径；候选连基线都没建起来则 build_failed=true，comparison "
+                "仍须给非空串——schema 零错才放行出口）。写完 SUBMIT_RESULT 登记"
+                "（artifact_type=tuning_result）。控制面据此转次候选"
+                "（ATTRIBUTION）——下一个候选从新基线重来，与本候选的编辑轮次无关"
+            )
+        else:
+            why = (
+                "本候选已过结论门禁（ACCEPT），等调优结论回传以判定回灌。把 JSON "
+                "写到 round-<轮号>/tuning/tuning_result.json（execute 落盘）："
+                "converged=true、precision_pass=true、op_speedup_pct、"
+                "gain_threshold_pct、critic_verdict、comparison（comparison.md 的"
+                "路径）——写完 SUBMIT_RESULT 登记，控制面据此进入回灌（REDEPLOY）"
+            )
+        return PendingProposal(
+            action="SUBMIT_RESULT（tuning_result）",
+            missing=("converged", "critic_verdict", "op_speedup_pct", "comparison"),
+            why=why,
+        )
+
+    # 拒收优先于其余子状态判断：plan 的内容被执行器判为不合法（卡钉门、词表、
     # 缺必填）时，机器停在哪个子状态都一样——重派同一个任务只会重复同一个失败。
     # 真机 op.perf 四连败熔断、每次 --unblock 再烧一次，就是拒收没有停派语义
     # 时的形状。事实的产出方是协调器（``op_plan_refused`` 事件键控 plan 内容

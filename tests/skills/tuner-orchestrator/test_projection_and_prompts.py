@@ -1027,11 +1027,55 @@ def test_pending_covers_every_proposal_awaiting_substate():
 
 
 def test_pending_says_nothing_for_deterministic_substates():
-    """纯确定性的子状态不该冒出一条"在等提案"——那会让 agent 去提它提不了的东西。"""
+    """纯确定性的子状态不该冒出一条"在等提案"——那会让 agent 去提它提不了的东西。
+
+    终态（ACCEPT/REJECT）不在此列：它们等的恰是一条交付（调优结论）。真机 #29
+    之前把它俩归进这里——agent 得不到"该交什么"的提示而即兴提 op.edit，两轮
+    resume 全部白烧。"""
     from msagent.tuner_orchestrator.phases import op_machine as om
 
-    for state in (om.OP_PERF, om.OP_REVIEW, om.CRITIC_GATE, om.ACCEPT, om.REJECT):
+    for state in (om.OP_PERF, om.OP_REVIEW, om.CRITIC_GATE):
         assert om.pending_proposal({"op_state": state}, bound_analyzed=True) is None
+
+
+def test_pending_for_a_rejected_candidate_points_to_the_phase_exit():
+    """REJECT 后"在等什么"指向阶段层出口——终态无出边，出路只有调优结论。
+
+    子状态机 REJECT 后机器不再消费本候选的任何提案；不把出口说死，agent 只能
+    即兴（真机 #29：两轮 resume 各提一个 op.edit，全被意图层收下、落盘成孤儿，
+    机器停在 REJECT 一步不动）。指引要说到可执行：文件落点、必填字段、登记
+    动作，缺一段 agent 就得猜一段。
+    """
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    pending = om.pending_proposal({"op_state": om.REJECT}, bound_analyzed=True)
+    assert pending is not None
+    assert "SUBMIT_RESULT" in pending.action and "tuning_result" in pending.action
+    assert "tuning_result.json" in pending.why
+    assert "build_failed=true" in pending.why
+    assert "ATTRIBUTION" in pending.why
+    # 终态优先于拒收：候选都弃了，修 plan 无从救起——别把指引让给拒收文案
+    with_refusal = om.pending_proposal(
+        {
+            "op_state": om.REJECT,
+            "op_refusal": {"kind": "op.baseline", "error": "词表外方向"},
+        },
+        bound_analyzed=True,
+    )
+    assert with_refusal is not None and with_refusal.action != "op.plan"
+    # 渲染层原样带出——agent 读到的就是"在等什么"这一节
+    assert "tuning_result.json" in _section_pending_text_for(om.REJECT)
+
+
+def test_pending_for_an_accepted_candidate_asks_for_the_final_report():
+    """ACCEPT 后等的是回灌判定要的调优结论——终态两头都指向同一份交付。"""
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    pending = om.pending_proposal({"op_state": om.ACCEPT}, bound_analyzed=True)
+    assert pending is not None
+    assert "tuning_result" in pending.action
+    assert "REDEPLOY" in pending.why
+    assert "tuning_result.json" in pending.why
 
 
 # ------------------------------------------------- 跨调起接续

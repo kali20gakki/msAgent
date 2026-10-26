@@ -123,6 +123,84 @@ def test_proposal_becomes_a_task_with_agent_origin(run):
     assert result.task.origin_intent_id == "i-1"
 
 
+def test_proposals_are_refused_once_the_candidate_is_closed(run):
+    """REJECT/ACCEPT 后新提案被拒——落盘即孤儿（真机 #29）。
+
+    子状态机的终态无出边，机器对这个候选的新提案一概不消费。不拒的话 agent
+    会照提：真机两轮 resume 各提一个 op.edit，意图层照收、编辑照落盘（还把树
+    弄脏），机器停在 REJECT 一步不动，每次 resume 白烧一次调起。拒词必须把
+    出口说死——tuning_result 是唯一去处。
+    """
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    run_dir, store = run
+    intent = make_intent(
+        im.PROPOSE_ACTION, phase=pm.OPERATOR_TUNING, action_name="op.edit"
+    )
+    for closed in (om.REJECT, om.ACCEPT):
+        result = ir.route(intent, store=store, round_no=1, op_state=closed)
+        assert result.accepted is False, f"{closed} 须拒新提案"
+        assert result.denial is not None
+        assert result.denial.rules == ("op_candidate_closed",)
+        assert "tuning_result" in result.detail
+    # 拒绝走同一条回灌回路：事件记了，下一轮提示词才说得出为什么
+    denials = store.events(event_type="policy_denial")
+    assert [d["payload"]["rule"] for d in denials] == ["op_candidate_closed"] * 2
+
+    # 迭代中的子状态不受此门——正常提案照常转任务
+    result = ir.route(intent, store=store, round_no=1, op_state=om.CANDIDATE_EDIT)
+    assert result.accepted is True and result.task is not None
+
+
+def test_the_exit_stays_open_in_a_closed_state(run):
+    """收口只拦新提案：调优结论、只读索取不受影响——出口必须常开。
+
+    把 SUBMIT_RESULT 一并拦掉就真死锁了：终态的唯一出路是调优结论，这条
+    通道在 REJECT/ACCEPT 下必须畅通。
+    """
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    run_dir, store = run
+    result = ir.route(
+        make_intent(
+            im.SUBMIT_RESULT,
+            phase=pm.OPERATOR_TUNING,
+            artifact_type="tuning_result",
+            path="round-1/tuning/tuning_result.json",
+        ),
+        store=store,
+        round_no=1,
+        op_state=om.REJECT,
+    )
+    assert result.accepted is True and result.recorded
+
+
+def test_the_channel_sees_a_mid_session_reject(run):
+    """会话中段发生的收口要立即拦住后续提案——构造时缓存会漏掉这个窗口。
+
+    一次调起里子状态会随意图执行推进；op_state 若在构造 IntentChannel 时读一次，
+    会话中段的 REJECT 对后续 emit 不可见，编辑又落一轮孤儿（#29 的窗口期）。
+    """
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    run_dir, store = run
+    payload = fill_args("op.edit", {"action_name": "op.edit"})
+    # evidence 的结构性检查（动作声明的必引字段）不走 available_evidence 缺省
+    evidence = list(ac.action("op.edit").evidence_required)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.OPERATOR_TUNING, round_no=1)
+    # 迭代中：提案照收
+    assert channel.emit(im.PROPOSE_ACTION, payload, evidence)["accepted"] is True
+    # 会话中段候选被判弃（REJECT 落盘）
+    (run_dir / "state" / "op-r1.json").write_text(
+        json.dumps({"op_state": om.REJECT, "edit_round": 2, "profile_retries": 0}),
+        encoding="utf-8",
+    )
+    second = channel.emit(im.PROPOSE_ACTION, payload, evidence)
+    assert second["accepted"] is False
+    assert "op_candidate_closed" in second["rules"]
+    assert "tuning_result" in second["observation"]
+
+
 def test_task_resources_come_from_the_catalogue_not_the_proposal(run):
     """资源与副作用取自动作目录，提案里写什么都不作数。
 

@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from msagent.tuner_orchestrator.intents import model as im
+from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.phases import op_machine as om
 from msagent.tuner_orchestrator.policy import actions as ac
 from msagent.tuner_orchestrator.policy import gate as pg
 from msagent.tuner_orchestrator.tasks.model import Task, make_task_id
@@ -69,13 +71,15 @@ def route(
     round_no: int | None = None,
     available_evidence: set[str] | None = None,
     reader: Any = None,
+    op_state: str | None = None,
 ) -> RouteResult:
     """校验并路由一条 intent。
 
     入：``intent`` 提交内容、``store`` 控制态（记事件与登记产物）、``round_no``
     当前轮号（缺省取 intent 自带）、``available_evidence`` 当前可引用的证据字段集合、
     ``reader`` 只读数据提供者（答复 ``REQUEST``，见
-    :mod:`~msagent.tuner_orchestrator.agents.context_tools`）。
+    :mod:`~msagent.tuner_orchestrator.agents.context_tools`）、``op_state`` 当前
+    算子子状态（OPERATOR_TUNING 专用，缺省不查）。
     出：:class:`RouteResult`。
 
     **不抛异常。** 非法提交是常态输入，必须能被记录——"提了什么、为什么被拒"正是
@@ -103,6 +107,32 @@ def route(
             accepted=False,
             denial=decision,
             detail=decision.observation(),
+        )
+
+    # 子状态门：候选已收口（ACCEPT/REJECT 无出边）后，新提案不会被机器消费——
+    # 落盘即孤儿（真机 #29：两轮 resume 的 op.edit 全部白写，还把树弄脏）。出口
+    # 只有阶段层的调优结论，在这里把方向说死，让 agent 下一轮自纠
+    if (
+        intent.intent_type == im.PROPOSE_ACTION
+        and intent.phase == pm.OPERATOR_TUNING
+        and op_state in (om.ACCEPT, om.REJECT)
+    ):
+        denial = pg.PolicyDenial(
+            "op_candidate_closed",
+            f"当前候选的子状态是 {op_state}（已收口），它的任何新提案都不会被执行"
+            "或判定。请提交本候选的调优结论：SUBMIT_RESULT（artifact_type="
+            "tuning_result，字段 converged/build_failed/precision_pass/"
+            "op_speedup_pct/gain_threshold_pct/critic_verdict/comparison）——"
+            "控制面据此转次候选或进入回灌",
+            "action_name",
+        )
+        closed = pg.PolicyDecision(allowed=False, denials=(denial,))
+        _record_denials(intent, closed, store, round_no)
+        return RouteResult(
+            intent.intent_id,
+            accepted=False,
+            denial=closed,
+            detail=closed.observation(),
         )
 
     if intent.intent_type == im.PROPOSE_ACTION:

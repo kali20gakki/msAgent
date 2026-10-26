@@ -15,12 +15,14 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from msagent.tuner_orchestrator.agents.context_tools import ContextReader
 from msagent.tuner_orchestrator.intents import model as im
 from msagent.tuner_orchestrator.intents import router as ir
+from msagent.tuner_orchestrator.phases import model as pm
 
 if TYPE_CHECKING:
     from msagent.tuner_orchestrator.state.store import StateStore
@@ -124,10 +126,29 @@ class IntentChannel:
             round_no=self.round_no,
             available_evidence=self.available_evidence,
             reader=self.reader,
+            op_state=self._op_state(),
         )
         if result.task is not None:
             self.pending.append(result.task)
         return _as_dict(result)
+
+    def _op_state(self) -> str | None:
+        """出：当前算子子状态；非算子调优阶段或读不到时为 None。
+
+        每次 emit 现读而非构造时缓存：一次 agent 会话里子状态会随意图执行推进，
+        缓存会把会话中段发生的收口（REJECT/ACCEPT）漏给子状态门。
+        """
+        if self.phase != pm.OPERATOR_TUNING:
+            return None
+        try:
+            data = json.loads(
+                (self.run_dir / "state" / f"op-r{self.round_no}.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+        except (OSError, json.JSONDecodeError):
+            return None
+        return str(data.get("op_state")) if isinstance(data, dict) else None
 
     def take_pending(self) -> list[Task]:
         """出：取走并清空待派发任务列表（协调器调用）。"""
