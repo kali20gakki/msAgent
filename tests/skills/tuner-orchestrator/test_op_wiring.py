@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from msagent.tuner_orchestrator.coordinator import _OP_PLANNER_KEYS, Coordinator
-from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+from msagent.tuner_orchestrator.executors.base import ERROR_BUILD, ExecutorDeps
 from msagent.tuner_orchestrator.phases import handlers
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases import op_machine as om
@@ -400,6 +400,27 @@ def _seed_succeeded(store: StateStore, kind: str, params: dict) -> str:
         }
     )
     store.update_task(task_id, state="succeeded", finished_at="2020-01-01T00:00:00+00:00")
+    return task_id
+
+
+def _seed_failed(store: StateStore, kind: str, params: dict, error_class: str) -> str:
+    """入：任务类型、派发参数、失败类别。出：task_id（已置 failed 的任务行）。
+
+    失败行带 ``error_class``（任务表列）——换候选计数读的就是它，不翻事件流。
+    """
+    task_id = f"r001-{kind}-{len(store.tasks_by_round(1)) + 1:04d}"
+    store.insert_task(
+        {
+            "task_id": task_id,
+            "kind": kind,
+            "phase": pm.OPERATOR_TUNING,
+            "round_no": 1,
+            "state": "queued",
+            "idempotency_key": task_id,
+            "params": params,
+        }
+    )
+    store.update_task(task_id, state="failed", error_class=error_class)
     return task_id
 
 
@@ -1821,5 +1842,60 @@ def test_a_critic_record_without_its_artifact_does_not_hold_the_gate(tmp_path):
         )
         context = _planning_context(coordinator)
         assert [task.kind for task in handlers.plan_tasks(context)] == ["op.critic"]
+    finally:
+        coordinator.close()
+
+
+def test_two_build_failures_on_the_current_candidate_reject_it(tmp_path):
+    """基准命令连续两次跑不动（ERROR_BUILD）→ REJECT_ENV_OR_BUILD 换次候选。
+
+    审计死线①：转移门读 ``build_failed``，但全仓没有写方——键恒缺席，REJECT
+    分支从未被走过；基线失败又一律归 ERROR_CONTRACT，烧满三连熔断交人工。
+    现在协调器按失败行数出这个键（``BUILD_FAILURES_TO_REJECT``=2）：第一次
+    失败仍重试（单次可能是偶发），第二次即早停换次候选。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    coordinator = coordinator_for(run_dir)
+    try:
+        # 第一次跑不动：还不换
+        _seed_failed(
+            coordinator.store, "op.baseline", {"op": OP, "round_no": 1}, ERROR_BUILD
+        )
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["build_failed"] is False
+        # 基线尚未建好：停留 OP_BASELINE，不 REJECT
+        assert om.decide_next_op_state(facts) is None
+
+        # 第二次跑不动：当前候选起不来
+        _seed_failed(
+            coordinator.store, "op.baseline", {"op": OP, "round_no": 1}, ERROR_BUILD
+        )
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["build_failed"] is True
+        decision = om.decide_next_op_state(facts)
+        assert decision is not None
+        assert decision.target == om.REJECT
+        assert decision.reason == om.OpReason.REJECT_ENV_OR_BUILD
+    finally:
+        coordinator.close()
+
+
+def test_build_failures_of_a_previous_candidate_do_not_count(tmp_path):
+    """只数当前候选的失败行——换候选后旧账不顶新门（与 ``done_with`` 同纪律）。
+
+    每个候选有自己的 tuning/<op>/ 与自己的基线：旧候选跑不动说明不了新候选
+    起不来。计数按 ``params.op`` 过滤，与成功记录的键控同一出处。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    coordinator = coordinator_for(run_dir)
+    try:
+        # 前一个候选烧满了两次，换到当前候选（demo_op）后账清零
+        for _ in range(2):
+            _seed_failed(
+                coordinator.store, "op.baseline", {"op": "old_op", "round_no": 1},
+                ERROR_BUILD,
+            )
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["build_failed"] is False
     finally:
         coordinator.close()

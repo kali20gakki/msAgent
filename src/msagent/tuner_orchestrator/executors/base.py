@@ -42,6 +42,10 @@ ERROR_SCRIPT = "script_failed"
 ERROR_PRECISION = "precision"
 ERROR_CONTRACT = "contract_violation"
 ERROR_ENVIRONMENT = "environment"
+# 基准命令非零退出——候选本身起不来。与 environment 的分界：换一个候选能救
+# （当前候选连续两次即 REJECT_ENV_OR_BUILD 换次候选），而 environment 是现场
+# 问题（脏树/资源占用），交人工才能解
+ERROR_BUILD = "build_failed"
 
 
 @dataclass

@@ -453,24 +453,30 @@ def decide_next_op_state(inputs: dict[str, Any]) -> OpDecision | None:
 
 
 def _op_baseline(inputs: dict[str, Any]) -> OpDecision | None:
-    """OP_BASELINE → OP_PROFILE / REJECT：OT-1、OT-2。"""
+    """OP_BASELINE → OP_PROFILE / REJECT：OT-1、OT-2。
+
+    ``build_failed`` 由协调器从任务表数出（当前候选的 ``op.baseline`` 连续
+    ``BUILD_FAILURES_TO_REJECT`` 次 ERROR_BUILD 失败——基准命令非零退出）：算子
+    本身跑不起来时早停换次候选，不烧完重试预算再交人工。原先这里还读
+    ``build_ok`` / ``engineering_tests_pass`` 两个无人写的键——前者是本键的否定式
+    冗余，后者设想的"基线前工程正确性全集"没有执行器产它（读一个没人写的键，
+    恒走默认即恒放行），均已拔除。
+    """
     gates = {
         # scope 在**且口径与当前提案一致**：脱节的 scope 是旧量尺，不算建好的基线
         # ——否则协调器把状态拨回来后，盘上的旧产物会让本门同 tick 又放行出去，
         # 重测基线永远轮不到（``op_baseline_stale`` 由协调器比对 plan 与 scope 得出）
         "OT-1": bool(inputs.get("scope_present"))
         and not inputs.get("op_baseline_stale"),
-        "OT-2": bool(inputs.get("baseline_present"))
-        and bool(inputs.get("build_ok", True))
-        and bool(inputs.get("engineering_tests_pass", True)),
+        "OT-2": bool(inputs.get("baseline_present")),
     }
-    if inputs.get("build_failed") or inputs.get("engineering_tests_pass") is False:
+    if inputs.get("build_failed"):
         return _decision(
             REJECT,
             OpReason.REJECT_ENV_OR_BUILD,
             gates,
             inputs,
-            "编译或工程正确性全集失败——算子本身跑不起来，换次候选",
+            "基准命令连续跑不动——算子本身起不来，换次候选",
         )
     if all(gates.values()):
         return _decision(OP_PROFILE, OpReason.BASELINE_READY, gates, inputs)

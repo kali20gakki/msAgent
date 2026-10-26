@@ -46,6 +46,22 @@ class RecordingBenchScripts(FakeScripts):
         return 0, "kernel_avg_us=42.5\n", ""
 
 
+class PresetBenchScripts(FakeScripts):
+    """基准命令按构造时给定的 ``(退出码, stdout, stderr)`` 回话。
+
+    分流用例（ERROR_BUILD vs ERROR_CONTRACT）要的正是退出码与输出内容的组合；
+    基类 ``_executor`` 恒回成功，``RecordingBenchScripts`` 恒回可读耗时——
+    都钉不住"命令跑了但读不出数"这类形态。
+    """
+
+    def __init__(self, returncode: int, stdout: str, stderr: str = "") -> None:
+        super().__init__()
+        self._reply = (returncode, stdout, stderr)
+
+    def _executor(self, command, *, cwd, env, timeout):
+        return self._reply
+
+
 def result(path: Path, variant: str, us: float, *, precision: str = "pass") -> None:
     """写一份 ``result_saver`` 形态的结果文件。
 
@@ -870,6 +886,86 @@ def test_baseline_runs_a_list_command_as_is(tmp_path):
     result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
     assert result.ok, result.error
     assert scripts.argv == [["python", "bench.py"]]
+
+
+def test_a_broken_benchmark_command_is_classified_as_build_failure(tmp_path):
+    """基准命令非零退出归 ERROR_BUILD——"候选起不来"的证据，不是读法问题。
+
+    REJECT_ENV_OR_BUILD（连续两次换次候选）数的就是这类失败行；归错类它就
+    永远数不到。此前一律 ERROR_CONTRACT：那个语义是"提案的口径/读法不对，
+    重提可救"，而命令本身就跑不起来时重提救不了——该换候选。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import (
+        ERROR_BUILD,
+        ExecutorDeps,
+    )
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    scripts = PresetBenchScripts(
+        2, "", "ImportError: cannot import name 'npu_bins' from 'torch_npu'\n"
+    )
+    deps = ExecutorDeps(
+        run_dir=run_dir, scripts=scripts, http_post=lambda url, timeout: 200
+    )
+    task = Task(
+        task_id="t",
+        kind="op.baseline",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "shapes_topn": [["8,157", "int64"]],
+            "soc": "a2",
+            "benchmark_command": ["python", "bench.py"],
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
+        },
+    )
+    result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert result.error_class == ERROR_BUILD
+    # 失败说明里带原始报错尾部——换次候选的决定要能对上人看日志看到的东西
+    assert "ImportError" in (result.error or "")
+    # 失败的测量不留口径记录（与既有纪律同一条：先测量后落 scope）
+    assert not (run_dir / "round-1" / "tuning" / OP / "scope.json").exists()
+
+
+def test_an_unreadable_timing_stays_a_contract_failure(tmp_path):
+    """命令跑完但读不出数仍是 ERROR_CONTRACT——读法问题重提可救，别跟着升级。
+
+    分流的判据是 ``_measure`` 的固定文案前缀（``BENCH_EXIT_FAILED``），钉住
+    两个类别的分界，防止文案漂移把契约失败悄悄划进换候选的账。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import (
+        ERROR_CONTRACT,
+        ExecutorDeps,
+    )
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    # 命令成功，但输出里没有能被 timing_regex 命中的耗时
+    scripts = PresetBenchScripts(0, "done, no timing\n")
+    deps = ExecutorDeps(
+        run_dir=run_dir, scripts=scripts, http_post=lambda url, timeout: 200
+    )
+    task = Task(
+        task_id="t",
+        kind="op.baseline",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "shapes_topn": [["8,157", "int64"]],
+            "soc": "a2",
+            "benchmark_command": ["python", "bench.py"],
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
+        },
+    )
+    result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert result.error_class == ERROR_CONTRACT
 
 
 def test_accuracy_runs_a_string_command_through_the_shell(tmp_path):

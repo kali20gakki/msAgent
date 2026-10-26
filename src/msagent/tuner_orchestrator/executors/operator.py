@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from msagent.tuner_orchestrator.executors.base import (
+    ERROR_BUILD,
     ERROR_CONTRACT,
     ERROR_ENVIRONMENT,
     ERROR_SCRIPT,
@@ -82,6 +83,11 @@ TIMING_READERS = ("timing_regex", "timing_json_field")
 # 耗时兜底解析只看输出尾部这一窗口：从末尾起的解析尝试最坏 O(n²)，而字段所在的
 # 总结文档在命令的末尾——命令再长，最后一步才是解析脚本
 TIMING_JSON_WINDOW = 256 * 1024
+
+# 基准命令非零退出时 ``_measure`` 说明的固定前缀。``baseline`` 据它把"命令跑不动"
+# （ERROR_BUILD——换次候选的依据）与"命令跑完但读不出数"（ERROR_CONTRACT——提案
+# 的读法问题，重提可救）分开。改这句文案须同步 baseline 的分流判据
+BENCH_EXIT_FAILED = "基准命令失败（exit "
 
 
 def _timing_method(value: Any) -> str:
@@ -162,7 +168,7 @@ def _measure(
         encoding="utf-8",
     )
     if returncode != 0:
-        return None, f"基准命令失败（exit {returncode}）：{(err or out or '')[-400:]}"
+        return None, f"{BENCH_EXIT_FAILED}{returncode}）：{(err or out or '')[-400:]}"
     return _read_timing(out, params)
 
 
@@ -534,6 +540,14 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # （"后落"的完整边界在下面写盘处：读数落盘成功才写，测量成功不够。）
     kernel_avg_us, note = _measure(deps, params, log_path=base / "baseline_bench.log")
     if kernel_avg_us is None:
+        # 两种"没测到"处置不同：基准命令本身跑不动（非零退出）是候选起不来的
+        # 证据——当前候选连续两次即换次候选（REJECT_ENV_OR_BUILD，协调器按
+        # ERROR_BUILD 失败行数出）；命令跑完但读不出数是提案的读法问题，重提可救
+        if note.startswith(BENCH_EXIT_FAILED):
+            return failed(
+                f"基准命令跑不动：{note}——当前候选连续两次即按换次候选处理",
+                ERROR_BUILD,
+            )
         return failed(f"基线测量未得到耗时：{note}", ERROR_CONTRACT)
 
     try:

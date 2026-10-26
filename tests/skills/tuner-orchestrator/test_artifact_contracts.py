@@ -793,14 +793,17 @@ def test_attribution_skill_separates_enforced_from_unenforced_rules():
 
 
 def test_tuning_skill_states_where_the_three_gates_live():
-    """算子调优 skill 要说清三道门禁的判定权在代码，并标明当前是否已接入。
+    """算子调优 skill 要说清三道门禁的判定权在代码，并标明当前已接入。
 
-    "已实现但尚未接入阶段"这个状态必须说出来——说成"代码会管"会让执行者现在就
-    省掉自觉遵守，而此刻还没有东西管它。
+    接入前这里钉的是"尚未接入"必须明说——说成"代码会管"会让执行者提前放手。
+    接入后要钉的反面：状态过时同样误导（以为没人管而自觉代行判定，或以为还要
+    自觉遵守而与控制面重复）。skill 文本与代码现实对账，两头都不许漂——
+    OT-2 的换次候选账（``build_failed``）接线后，门禁表不再是"将来时"。
     """
     text = skill_text("operator/ops-performance-tuning")
     assert "op_machine" in text
-    assert "尚未接入" in text, "已实现而未接入的状态要明说，否则执行者会提前放手"
+    assert "已接入" in text
+    assert "尚未接入" not in text, "门禁已接入，状态不许留在过去"
     for gate in ("OT-2", "OT-5", "OT-6"):
         assert gate in text, f"三道门禁要点明编号，{gate} 缺失"
 

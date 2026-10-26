@@ -51,6 +51,11 @@ MAX_IDLE_TICKS = 3
 # 反复失败说明问题不在偶发因素；规划器每 tick 会重派同一步，若不设限会一直空转。
 MAX_KIND_FAILURES = 3
 
+# 当前候选的基准命令连续跑不动多少次即换次候选（REJECT_ENV_OR_BUILD）。取 2：
+# 1 次可能是偶发（首次编译抖动/OOM），不换；3 次与失败熔断（MAX_KIND_FAILURES）
+# 同点——那是交人工，不叫"换次候选"提前接管
+BUILD_FAILURES_TO_REJECT = 2
+
 # 同一动作允许的排队任务数。正常情况下规划器每次只排一条、当 tick 即执行，故排队
 # 数应为 0；出现积压说明执行被反复挡回（资源长期不可得等），继续排只会无界增长。
 MAX_QUEUED_PER_KIND = 2
@@ -1129,6 +1134,11 @@ class Coordinator:
             extra={
                 "profile_retries": int(state.get("profile_retries") or 0),
                 "completed_kinds": self._completed_kinds(pm.OPERATOR_TUNING, round_no),
+                # 基线早停依据：当前候选的基准命令连续跑不动（ERROR_BUILD 失败行
+                # 计数）——转移门（OT-2 的 REJECT 分支）据此换次候选，不烧完重试
+                # 预算再交人工。只数当前候选的：换候选后旧失败不顶新账
+                "build_failed": bool(op)
+                and self._op_build_failures(round_no, op) >= BUILD_FAILURES_TO_REJECT,
             },
         )
         facts["op_state"] = str(state.get("op_state"))
@@ -1397,6 +1407,32 @@ class Coordinator:
             if row.get("phase") == phase and int(row.get("round_no") or 0) == round_no
         }
         return sorted(kinds)
+
+    def _op_build_failures(self, round_no: int, op: str) -> int:
+        """入：``round_no`` 轮号、``op`` 当前候选算子名。
+        出：该轮该候选 ``op.baseline`` 的 ERROR_BUILD 失败行数。
+
+        失败行带 ``error_class``（任务表列），无需翻事件流。按候选过滤是对
+        ``done_with`` 同一条纪律的镜像：只认"量的是当前这一份"——换候选后
+        旧失败不该顶新账。
+        """
+        from msagent.tuner_orchestrator.executors.base import ERROR_BUILD
+        from msagent.tuner_orchestrator.tasks.model import Task
+
+        count = 0
+        for row in self.store.tasks_by_state("failed"):
+            if row.get("phase") != pm.OPERATOR_TUNING:
+                continue
+            if int(row.get("round_no") or 0) != round_no:
+                continue
+            if row.get("kind") != "op.baseline":
+                continue
+            if row.get("error_class") != ERROR_BUILD:
+                continue
+            if str(Task.from_row(row).params.get("op") or "") != op:
+                continue
+            count += 1
+        return count
 
     def _load_resolved(self) -> dict[str, Any]:
         """出：``baseline/resolved.json`` 的内容；尚未解析时为空字典。"""
