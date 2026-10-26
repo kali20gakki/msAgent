@@ -152,6 +152,38 @@ def test_proposals_are_refused_once_the_candidate_is_closed(run):
     assert result.accepted is True and result.task is not None
 
 
+def test_a_closed_state_refuses_before_the_action_catalog_does(run):
+    """收口态的提案先撞子状态门，不撞目录门（#30）。
+
+    真机 a30 按提示词把 SUBMIT_RESULT 当动作名提案，目录拒词回它"本阶段可提案：
+    op.bound_verdict / op.edit / op.plan"——把刚被预告"提了也会被拒收"的动作又
+    推销回给它，白撞一次。目录清单是阶段口径、没有收口概念，而收口态里任何
+    PROPOSE_ACTION 的答案只有一个，故这道门放在准入层之前。拒词里的字段名与
+    handoff 契约逐名同步——a30 一字不差按旧清单交付、被 handoff 拒掉
+    round/op 两必填，是同一轮真机账。
+    """
+    from msagent.tuner_orchestrator.phases import handoff
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    run_dir, store = run
+    result = ir.route(
+        make_intent(
+            im.PROPOSE_ACTION, phase=pm.OPERATOR_TUNING, action_name="SUBMIT_RESULT"
+        ),
+        store=store,
+        round_no=1,
+        op_state=om.REJECT,
+    )
+    assert result.accepted is False
+    assert result.denial is not None
+    # 撞的是收口门而非目录门——拒词不再把 op.edit 当去处推销
+    assert result.denial.rules == ("op_candidate_closed",)
+    assert "op.edit" not in result.detail
+    for line in handoff.required_fields(pm.OPERATOR_TUNING):
+        if line and not line.startswith(" "):
+            assert line.split()[0] in result.detail
+
+
 def test_the_exit_stays_open_in_a_closed_state(run):
     """收口只拦新提案：调优结论、只读索取不受影响——出口必须常开。
 

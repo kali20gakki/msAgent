@@ -776,29 +776,41 @@ def pending_proposal(
     # 次 agent，agent 即兴提 op.edit（意图层照收、编辑照落盘），机器停在 REJECT
     # 一步不动，编辑全成孤儿。出口只有阶段层的调优结论（tuning_result）
     if state in (ACCEPT, REJECT):
+        # 字段清单从 handoff 契约单源渲染，不在此手抄（#30：手抄的七字段与 schema
+        # 的九字段脱节，真机 a30 一字不差按这份清单交付，被 handoff 拒掉
+        # round/op 两个必填——它给出的每个字都照做了，缺的字单上说没有）
+        from msagent.tuner_orchestrator.phases import handoff
+        from msagent.tuner_orchestrator.phases import model as pm
+
+        fields = "\n".join(handoff.required_fields(pm.OPERATOR_TUNING))
         if state == REJECT:
             why = (
                 "本候选已被判弃，子状态机不再消费它的任何新提案——op.edit 提了"
                 "也会被拒收。请交付本候选的调优结论：把 JSON 写到 "
-                "round-<轮号>/tuning/tuning_result.json（execute 落盘），字段 "
-                "converged=true、build_failed、precision_pass、op_speedup_pct、"
-                "gain_threshold_pct、critic_verdict、comparison（comparison.md 的"
-                "约定路径；候选连基线都没建起来则 build_failed=true，comparison "
-                "仍须给非空串——schema 零错才放行出口）。写完 SUBMIT_RESULT 登记"
+                "round-<轮号>/tuning/tuning_result.json（execute 落盘），必填字段"
+                "（与 handoff 契约同源，一项都不能少）：\n" + fields + "\n"
+                "候选连基线都没建起来则 build_failed=true，comparison 仍须给非空串"
+                "——schema 零错才放行出口。写完 SUBMIT_RESULT 登记"
                 "（artifact_type=tuning_result）。控制面据此转次候选"
                 "（ATTRIBUTION）——下一个候选从新基线重来，与本候选的编辑轮次无关"
             )
         else:
             why = (
                 "本候选已过结论门禁（ACCEPT），等调优结论回传以判定回灌。把 JSON "
-                "写到 round-<轮号>/tuning/tuning_result.json（execute 落盘）："
-                "converged=true、precision_pass=true、op_speedup_pct、"
-                "gain_threshold_pct、critic_verdict、comparison（comparison.md 的"
-                "路径）——写完 SUBMIT_RESULT 登记，控制面据此进入回灌（REDEPLOY）"
+                "写到 round-<轮号>/tuning/tuning_result.json（execute 落盘），"
+                "必填字段（与 handoff 契约同源，一项都不能少）：\n" + fields + "\n"
+                "写完 SUBMIT_RESULT 登记，控制面据此进入回灌（REDEPLOY）"
             )
         return PendingProposal(
             action="SUBMIT_RESULT（tuning_result）",
-            missing=("converged", "critic_verdict", "op_speedup_pct", "comparison"),
+            missing=(
+                "round",
+                "op",
+                "converged",
+                "critic_verdict",
+                "op_speedup_pct",
+                "comparison",
+            ),
             why=why,
         )
 

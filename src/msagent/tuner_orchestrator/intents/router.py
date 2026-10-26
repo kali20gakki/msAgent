@@ -85,7 +85,6 @@ def route(
     **不抛异常。** 非法提交是常态输入，必须能被记录——"提了什么、为什么被拒"正是
     要留痕的东西。
     """
-    decision = pg.validate_intent(intent, available_evidence=available_evidence)
     round_no = round_no if round_no is not None else intent.round_no
 
     store.append_event(
@@ -100,30 +99,33 @@ def route(
         round_no=round_no,
     )
 
-    if not decision.allowed:
-        _record_denials(intent, decision, store, round_no)
-        return RouteResult(
-            intent.intent_id,
-            accepted=False,
-            denial=decision,
-            detail=decision.observation(),
-        )
-
     # 子状态门：候选已收口（ACCEPT/REJECT 无出边）后，新提案不会被机器消费——
     # 落盘即孤儿（真机 #29：两轮 resume 的 op.edit 全部白写，还把树弄脏）。出口
-    # 只有阶段层的调优结论，在这里把方向说死，让 agent 下一轮自纠
+    # 只有阶段层的调优结论，在这里把方向说死，让 agent 下一轮自纠。
+    # **这道门放在准入层之前**（#30）：准入层的"本阶段可提案"清单是阶段口径，
+    # 收口态下会列出 op.edit 等实际已被这道门挡死的动作——真机 a30 提
+    # SUBMIT_RESULT 动作名，被目录拒词引向 op.edit，白撞一次。收口态里任何
+    # PROPOSE_ACTION 的答案只有一个，先于目录检查给出
     if (
         intent.intent_type == im.PROPOSE_ACTION
         and intent.phase == pm.OPERATOR_TUNING
         and op_state in (om.ACCEPT, om.REJECT)
     ):
+        # 字段名从 handoff 契约逐行取首词，不另立清单（与 op_machine 终态文案
+        # 同一条"单源"纪律；缩进行是续述不是字段，跳过）
+        from msagent.tuner_orchestrator.phases import handoff
+
+        names = "、".join(
+            line.split()[0]
+            for line in handoff.required_fields(pm.OPERATOR_TUNING)
+            if line and not line.startswith(" ")
+        )
         denial = pg.PolicyDenial(
             "op_candidate_closed",
             f"当前候选的子状态是 {op_state}（已收口），它的任何新提案都不会被执行"
             "或判定。请提交本候选的调优结论：SUBMIT_RESULT（artifact_type="
-            "tuning_result，字段 converged/build_failed/precision_pass/"
-            "op_speedup_pct/gain_threshold_pct/critic_verdict/comparison）——"
-            "控制面据此转次候选或进入回灌",
+            f"tuning_result），必填字段 {names}——逐项说明见「控制面此刻在等什么」"
+            "一节（round 须等于所在目录的轮号）。控制面据此转次候选或进入回灌",
             "action_name",
         )
         closed = pg.PolicyDecision(allowed=False, denials=(denial,))
@@ -133,6 +135,17 @@ def route(
             accepted=False,
             denial=closed,
             detail=closed.observation(),
+        )
+
+    decision = pg.validate_intent(intent, available_evidence=available_evidence)
+
+    if not decision.allowed:
+        _record_denials(intent, decision, store, round_no)
+        return RouteResult(
+            intent.intent_id,
+            accepted=False,
+            denial=decision,
+            detail=decision.observation(),
         )
 
     if intent.intent_type == im.PROPOSE_ACTION:

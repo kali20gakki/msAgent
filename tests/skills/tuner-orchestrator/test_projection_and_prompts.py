@@ -1046,6 +1046,7 @@ def test_pending_for_a_rejected_candidate_points_to_the_phase_exit():
     机器停在 REJECT 一步不动）。指引要说到可执行：文件落点、必填字段、登记
     动作，缺一段 agent 就得猜一段。
     """
+    from msagent.tuner_orchestrator.phases import handoff
     from msagent.tuner_orchestrator.phases import op_machine as om
 
     pending = om.pending_proposal({"op_state": om.REJECT}, bound_analyzed=True)
@@ -1054,6 +1055,11 @@ def test_pending_for_a_rejected_candidate_points_to_the_phase_exit():
     assert "tuning_result.json" in pending.why
     assert "build_failed=true" in pending.why
     assert "ATTRIBUTION" in pending.why
+    # 字段清单与 handoff 契约逐行同步（#30）：手抄清单漏了 round/op，真机 a30
+    # 一字不差按单交付、被 handoff 拒掉两个必填——agent 给出的每个字都照做了，
+    # 缺的字单上说没有
+    for line in handoff.required_fields(pm.OPERATOR_TUNING):
+        assert line in pending.why, f"终态指引缺契约行：{line}"
     # 终态优先于拒收：候选都弃了，修 plan 无从救起——别把指引让给拒收文案
     with_refusal = om.pending_proposal(
         {
@@ -1069,6 +1075,7 @@ def test_pending_for_a_rejected_candidate_points_to_the_phase_exit():
 
 def test_pending_for_an_accepted_candidate_asks_for_the_final_report():
     """ACCEPT 后等的是回灌判定要的调优结论——终态两头都指向同一份交付。"""
+    from msagent.tuner_orchestrator.phases import handoff
     from msagent.tuner_orchestrator.phases import op_machine as om
 
     pending = om.pending_proposal({"op_state": om.ACCEPT}, bound_analyzed=True)
@@ -1076,6 +1083,33 @@ def test_pending_for_an_accepted_candidate_asks_for_the_final_report():
     assert "tuning_result" in pending.action
     assert "REDEPLOY" in pending.why
     assert "tuning_result.json" in pending.why
+    for line in handoff.required_fields(pm.OPERATOR_TUNING):
+        assert line in pending.why, f"终态指引缺契约行：{line}"
+
+
+def test_proposable_section_yields_to_the_exit_in_a_closed_state():
+    """收口态下可提案清单整节让位（#30）。
+
+    这一节按阶段口径列 op.edit 等动作，而收口后它们全部被子状态门拒收——
+    与「在等什么」一节自相矛盾，真机 a30 就是被目录拒词引去再提 op.edit 的
+    一步之差。收口态不列清单，改说唯一出口；迭代中的子状态照常列。
+    """
+    from types import SimpleNamespace
+
+    from msagent.tuner_orchestrator.agents import prompts as ap
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    def text_for(op_state: str) -> str:
+        proj = SimpleNamespace(proposable=("op.edit", "op.plan"), op_state=op_state)
+        return "\n".join(ap._section_proposable(proj))
+
+    for closed in (om.REJECT, om.ACCEPT):
+        text = text_for(closed)
+        assert "不再消费任何新提案" in text
+        assert "SUBMIT_RESULT" in text
+        assert "op.edit" not in text
+    # 迭代中的子状态不受影响——清单照常渲染
+    assert "op.edit" in text_for(om.CANDIDATE_EDIT)
 
 
 # ------------------------------------------------- 跨调起接续

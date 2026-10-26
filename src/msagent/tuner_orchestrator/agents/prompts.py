@@ -25,6 +25,7 @@ from typing import Any
 
 from msagent.tuner_orchestrator.agents.projection import StateProjection
 from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.phases import op_machine as om
 from msagent.tuner_orchestrator.policy import actions as ac
 
 __all__ = ["ROLE_BY_PHASE", "render_handoff", "render_role"]
@@ -391,6 +392,21 @@ def _section_pending(proj: StateProjection) -> list[str]:
 
 def _section_proposable(proj: StateProjection) -> list[str]:
     """入：``proj`` 投影。出：可提案动作一节（循环内角色用）。"""
+    if proj.op_state in (om.ACCEPT, om.REJECT):
+        # 收口态不再列清单（#30 a30 的误导源之一）：这一节按阶段口径列 op.edit
+        # 等可提案动作，而收口后它们全部被子状态门拒收——与「在等什么」一节
+        # 自相矛盾，agent 要撞一次拒词才知道该听谁的。整节改说唯一出口
+        return [
+            "## 本阶段可提案的动作",
+            "",
+            f"当前候选已收口（子状态 {proj.op_state}）：不再消费任何新提案，"
+            "提了也会被拒收。",
+            "",
+            "本次要做的是交付调优结论：SUBMIT_RESULT（artifact_type="
+            "tuning_result），必填字段以「控制面此刻在等什么」一节的清单为准"
+            "（round 须等于所在目录的轮号，op 为本轮调优的算子名）。",
+            "",
+        ]
     if not proj.proposable:
         return [
             "本阶段无可提案动作——全部由协调器直派。",
