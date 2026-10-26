@@ -215,6 +215,11 @@ def _to_task(intent: im.Intent, store: StateStore, round_no: int) -> RouteResult
     assert meta is not None  # 准入层已验过存在性
     args = intent.payload.get("args")
     params = dict(args) if isinstance(args, dict) else {}
+    # 轮号由控制面绑定进参数（#32）：执行器按 ``params["round_no"]`` 定产物目录
+    # （proposal.py 的 ``_round_dir`` 缺省 1——不带就写错轮），且幂等键由参数
+    # 派生，注入后天然含轮——旧轮的同参成功记录不再顶新轮的派发门（#27 家族
+    # 的跨轮形态）。绑定值覆盖自报值，与"阶段轮号不由 payload 自报"同一纪律
+    params["round_no"] = round_no
 
     task = Task(
         task_id=make_task_id(round_no, meta.name, _next_seq(store, round_no)),

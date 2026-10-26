@@ -7,9 +7,11 @@
 任务在运行则返回 False，迁移推迟到下一个 tick 重试（不阻塞等待）。这保证新阶段
 在资源静默的状态下开始——例如进入算子调优前服务已停、显存已释放。
 
-``advance()`` 的三项副作用：从 DECIDE 迁往 PROFILE 时递增轮号（这是多轮循环的
-边界）；进入 BLOCKED 时记录来源阶段；停止类退出原因进入 CLOSE 时写入 run 级
-停止原因。
+``advance()`` 的四项副作用：从 DECIDE 迁往 PROFILE 时递增轮号（宏循环边界）；
+从 OPERATOR_TUNING 拒绝回流 ATTRIBUTION 时同样递增（**换候选即换轮**——调优
+产物、任务账与调起预算全按轮隔离，不换轮则旧候选的 tuning_result 与 selected
+原样顶着两边的门，真机 #32 的 286 次对踢正是这么来的）；进入 BLOCKED 时记录
+来源阶段；停止类退出原因进入 CLOSE 时写入 run 级停止原因。
 """
 
 from __future__ import annotations
@@ -76,7 +78,7 @@ class PhaseMachine:
 
     @property
     def round_no(self) -> int:
-        """出：当前轮号（DECIDE → PROFILE 时递增）。"""
+        """出：当前轮号（DECIDE → PROFILE、OPERATOR_TUNING 拒绝回流时递增）。"""
         return self.state.round_no
 
     @property
@@ -92,6 +94,42 @@ class PhaseMachine:
     def legal_targets(self) -> frozenset[str]:
         """出：当前阶段的合法迁移目标集合。"""
         return pm.TRANSITIONS.get(self.state.phase, frozenset())
+
+    def pingpong_streak(self, decision: Decision) -> int:
+        """出：本迁移若执行，此前的迁移史里同一形态的对踢已出现过几次。
+
+        入：``decision`` 待执行的迁移。出：计数——"同一形态"指 ``(from, to,
+        reason)`` 逐项相同；只在**尾部交替串**里数（从最新一条往回，只认在这对
+        阶段之间来回的迁移，遇到别的迁移即断）。三种不算：自环（同阶段的合法
+        重入，如 ATTRIBUTION 跳过不可用候选——重复是设计内行为）；轮号动过
+        （换轮即结构性进展，多次换候选各有各的轮，不是对踢）；串已断（中间夹过
+        别的迁移，更早的同形态不算连续）。
+
+        消费方是协调器的对踢熔断（#32 兜底）：真机的 OT↔ATTRIBUTION 286 次来回
+        里，每 tick 迁移一次、零任务执行，而 phase_decision 算进展、idle 永不
+        触发、max-ticks 1000 拦在很后面。熔断不该拦的东西由本方法的三种豁免
+        保证，而不该放的东西由"同形态 + 轮号未动"钉死。
+        """
+        source = self.state.phase
+        target = decision.target
+        if source == target:
+            return 0
+        count = 0
+        rounds = {self.state.round_no}
+        for entry in reversed(self.state.history):
+            pair = {entry.get("from"), entry.get("to")}
+            if pair != {source, target}:
+                break  # 交替串断了：更早的同形态不连续
+            rounds.add(int(entry.get("round_no") or 0))
+            if (
+                entry.get("from") == source
+                and entry.get("to") == target
+                and entry.get("reason") == decision.reason
+            ):
+                count += 1
+        if len(rounds) > 1:
+            return 0  # 轮号动过 = 结构性进展（换候选即换轮），不是对踢
+        return count
 
     # ------------------------------------------------------------ 迁移
 
@@ -125,8 +163,9 @@ class PhaseMachine:
         入：``decision`` 出口判定结果（target / reason / gate_results /
         predicate_inputs / blocked_reason）。出：无——就地更新阶段游标与历史，
         写 ``phase_decision`` 事件；目标非法抛 :class:`IllegalTransition`。
-        副作用：DECIDE → PROFILE 递增轮号；进 BLOCKED 记来源阶段；
-        停止类 reason 进 CLOSE 时镜像为 ``stop_reason``。
+        副作用：DECIDE → PROFILE 与 OPERATOR_TUNING 拒绝回流 ATTRIBUTION 递增
+        轮号；进 BLOCKED 记来源阶段；停止类 reason 进 CLOSE 时镜像为
+        ``stop_reason``。
         """
         source = self.state.phase
         target = decision.target
@@ -161,6 +200,13 @@ class PhaseMachine:
 
         # 开新一轮：DECIDE → PROFILE 是宏循环边界
         if source == pm.DECIDE and target == pm.PROFILE:
+            self.state.round_no += 1
+        # 换候选即换轮（#32）：OT 拒绝回流时同样递增。两处递增共用"轮是隔离边界"
+        # 这一定义——tuning_result、op-rN、completed_kinds、调起预算全按轮键控，
+        # 换候选不换轮则旧候选的结论原样顶着新候选的门（真机 286 次对踢的脊柱）。
+        # _advance_op_state 的弃候选清场注释（"下一个候选是新的轮号与新的产物
+        # 目录"）早在 #28d 就写下了这个意图，这里兑现它
+        if source == pm.OPERATOR_TUNING and target == pm.ATTRIBUTION:
             self.state.round_no += 1
 
         # 只有停止类 exit reason 才镜像为 run 级 stop_reason——避免"算子阶段

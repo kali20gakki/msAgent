@@ -1297,6 +1297,48 @@ def _write_tuning_result(run_dir: Path, round_no: int = 1, **overrides: Any) -> 
     return path
 
 
+def _write_hotspots(
+    run_dir: Path, round_no: int = 1, candidates: list[dict[str, Any]] | None = None
+) -> Path:
+    """入：``run_dir`` run 目录、``round_no`` 轮号、``candidates`` 候选池条目。
+    出：写入的 ``hotspots.json`` 路径。
+
+    缺省条目按真实落盘形状构造：一个 selected（已定位，带 shape）加一个
+    pending（locate 补过 source_path）——#32 的结转要验的正是这两个身份的
+    去向。schema 要求 selected 的 source/dsl 单值、shape 清单非空。
+    """
+    if candidates is None:
+        candidates = [
+            {
+                "op": "demo_op",
+                "source": "vllm-ascend",
+                "dsl": "triton",
+                "status": "selected",
+                "score_pct": 13.3,
+                "source_path": "/src/demo.py",
+                "shapes_topn": [["8,157", "int64"]],
+            },
+            {
+                "op": "other_op",
+                "source": "vllm-ascend",
+                "status": "pending",
+                "score_pct": 9.1,
+                "source_path": "/src/other.py",
+                "shapes_topn": [["4,64", "int32"]],
+            },
+        ]
+    path = run_dir / f"round-{round_no}" / "hotspots.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {"round": round_no, "non_operator": False, "candidates": candidates},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
 def _write_redeploy_result(run_dir: Path, round_no: int = 1, **overrides: Any) -> Path:
     """入：``run_dir`` run 目录、``round_no`` 轮号、``overrides`` 覆盖字段。
     出：写入的 ``redeploy_result.json`` 路径（同时落一份 redeploy.log）。
@@ -1369,6 +1411,149 @@ def test_operator_tuning_below_threshold_returns_to_attribution(tmp_path):
         )
         coordinator.tick()
         assert coordinator.machine.phase == pm.ATTRIBUTION
+    finally:
+        coordinator.close()
+
+
+# ------------------------------------------- 换候选即换轮与对踢熔断（#32）
+
+
+def test_ot_reject_opens_new_round_and_carries_candidates(tmp_path):
+    """真机 #32 的形状：拒绝回流时换轮，并把候选账本结转进新轮。
+
+    修前轮号不动，旧 tuning_result 顶着 OT 的门、selected 顶着 AT 的门，
+    两个阶段每 tick 互踢一次（真机 286 次、零任务执行）。修后同一次迁移
+    递增轮号并结转候选池：选中者标 exhausted 附拒因，pending 原样照搬
+    （locate 补过的定位结论一并带过去，次候选不必重定位），旧轮留档不动。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        _write_tuning_result(
+            coordinator.run_dir, op_speedup_pct=0.0, gain_threshold_pct=0.0
+        )
+        outcome = coordinator.tick()
+        assert coordinator.machine.phase == pm.ATTRIBUTION
+        assert coordinator.machine.round_no == 2
+        # 结转后的新轮候选池：选中者已标 exhausted 并附"哪轮、为何"
+        carried = json.loads(
+            (coordinator.run_dir / "round-2" / "hotspots.json").read_text("utf-8")
+        )
+        [rejected] = [c for c in carried["candidates"] if c["op"] == "demo_op"]
+        assert rejected["status"] == "exhausted"
+        assert rejected["rejected_in_round"] == 1
+        assert rejected["reject_reason"] == "reject_below_threshold"
+        [pending] = [c for c in carried["candidates"] if c["op"] == "other_op"]
+        assert pending["status"] == "pending"
+        assert pending["source_path"] == "/src/other.py"  # 定位结论随池结转
+        assert carried["round"] == 2
+        # 旧轮原样留档：结转是抄写不是搬走
+        old = json.loads(
+            (coordinator.run_dir / "round-1" / "hotspots.json").read_text("utf-8")
+        )
+        assert old["candidates"][0]["status"] == "selected"
+        # 事件留痕：换轮与结转对人工复盘可见
+        events = coordinator.store.events(event_type="candidates_carried")
+        assert [e["payload"]["to_round"] for e in events] == [2]
+        assert events[0]["payload"]["rejected"] == ["demo_op"]
+        assert events[0]["payload"]["pending"] == 1
+    finally:
+        coordinator.close()
+
+
+def test_carried_pool_does_not_reselect_the_rejected_candidate(tmp_path):
+    """换轮后的下一 tick 不再立即 candidate_selected——乒乓的另一半也拆掉。
+
+    修前 AT 读到的还是旧轮的池（selected 还顶着 AT-3），门禁全绿立刻回流
+    OT；修后新轮的池里没有 selected，AT 判"仍在归因"停在交接点等会话。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        _write_tuning_result(
+            coordinator.run_dir, op_speedup_pct=0.0, gain_threshold_pct=0.0
+        )
+        coordinator.tick()  # 拒绝 → 换轮结转
+        outcome = coordinator.tick()
+        assert coordinator.machine.phase == pm.ATTRIBUTION
+        assert coordinator.machine.round_no == 2
+        assert outcome.stop_reason == "handoff"
+    finally:
+        coordinator.close()
+
+
+def test_all_candidates_rejected_lets_attribution_report_exhaustion(tmp_path):
+    """结转后 pending=0：CANDIDATES_EXHAUSTED 直接交 DECIDE，不起会话等选。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(
+            coordinator.run_dir,
+            candidates=[
+                {
+                    "op": "demo_op",
+                    "source": "vllm-ascend",
+                    "dsl": "triton",
+                    "status": "selected",
+                    "score_pct": 13.3,
+                    "source_path": "/src/demo.py",
+                    "shapes_topn": [["8,157", "int64"]],
+                }
+            ],
+        )
+        _write_tuning_result(
+            coordinator.run_dir, op_speedup_pct=0.0, gain_threshold_pct=0.0
+        )
+        coordinator.tick()  # 拒绝 → 换轮结转（池里只剩 exhausted，pending=0）
+        coordinator.tick()  # AT 判耗尽 → DECIDE
+        assert coordinator.machine.phase == pm.DECIDE
+        entry = coordinator.machine.state.history[-1]
+        assert entry["reason"] == pm.ExitReason.CANDIDATES_EXHAUSTED
+    finally:
+        coordinator.close()
+
+
+def test_pingpong_fuse_blocks_the_third_same_form_transition(tmp_path):
+    """对踢熔断（#32 兜底）：同形态且轮号未动的第 3 次迁移拦下交人工。
+
+    构造的是修前的死旋现场（286 次来回里轮号从未动过）：历史尾部已有两次
+    OT→AT(reject)，本次第 3 次——两边的门禁各自成立却互相触发，机器无法
+    自行脱身，转 BLOCKED 人工对账，而不是烧到 tick 上限。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        state = coordinator.machine.state
+        state.phase = pm.OPERATOR_TUNING
+        for _ in range(2):
+            state.history.append(
+                {
+                    "from": pm.OPERATOR_TUNING,
+                    "to": pm.ATTRIBUTION,
+                    "reason": "reject_below_threshold",
+                    "round_no": 1,
+                }
+            )
+            state.history.append(
+                {
+                    "from": pm.ATTRIBUTION,
+                    "to": pm.OPERATOR_TUNING,
+                    "reason": "candidate_selected",
+                    "round_no": 1,
+                }
+            )
+        _write_tuning_result(
+            coordinator.run_dir, op_speedup_pct=0.0, gain_threshold_pct=0.0
+        )
+        outcome = coordinator.tick()
+        assert coordinator.machine.is_blocked
+        assert coordinator.machine.state.blocked_reason == "BLOCKED_RECONCILE"
+        assert outcome.stop_reason == "blocked"
+        assert "熔断" in outcome.detail
+        # 拦在 advance 之前：轮号未动、也没有结转发生
+        assert coordinator.machine.round_no == 1
+        assert not (coordinator.run_dir / "round-2" / "hotspots.json").exists()
     finally:
         coordinator.close()
 

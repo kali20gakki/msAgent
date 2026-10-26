@@ -279,6 +279,51 @@ def test_proposal_args_become_task_params(run):
     assert result.task.params["op"] == "demo_op"
 
 
+def test_control_plane_binds_round_no_into_task_params(run):
+    """轮号由控制面绑定进任务参数，自报无效（#32）。
+
+    执行器按 ``params["round_no"]`` 定产物目录（``_round_dir`` 缺省 1——不带
+    就写错轮），而 agent 提案天然不带它。绑定值覆盖自报值，与"阶段轮号不由
+    payload 自报"同一纪律。
+    """
+    run_dir, store = run
+    result = ir.route(
+        make_intent(
+            im.PROPOSE_ACTION,
+            phase=pm.ATTRIBUTION,
+            action_name="attribution.analyze",
+            args={"round_no": 99},  # 自报一个错误轮号：绑定值必须覆盖它
+        ),
+        store=store,
+        round_no=2,
+    )
+    assert result.task is not None
+    assert result.task.params["round_no"] == 2
+
+
+def test_idempotency_key_differs_across_rounds(run):
+    """同参数提案跨轮不同键：旧轮的成功记录不再顶新轮的派发门（#27 家族）。
+
+    幂等键由 (kind, params) 派生而本不含轮——轮号注入参数后天然含轮，这是
+    同一个改动的第二重收益。
+    """
+    run_dir, store = run
+    keys = []
+    for round_no in (1, 2):
+        result = ir.route(
+            make_intent(
+                im.PROPOSE_ACTION,
+                phase=pm.ATTRIBUTION,
+                action_name="attribution.analyze",
+            ),
+            store=store,
+            round_no=round_no,
+        )
+        assert result.task is not None
+        keys.append(result.task.idempotency_key)
+    assert keys[0] != keys[1]
+
+
 def test_submit_result_is_recorded_not_validated(run):
     """产物提交只登记"声称交了什么"，合规由阶段门禁判。
 

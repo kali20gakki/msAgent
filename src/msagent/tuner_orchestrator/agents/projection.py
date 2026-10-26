@@ -417,6 +417,11 @@ def _output_dirs(round_dir: Path, load_name: str) -> tuple[str, ...]:
 def _candidate(raw: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
     """入：``raw`` 候选条目、``full`` 是否带全部归因字段。
     出：候选摘要；``full`` 为真时附 shape 清单与能力映射等调优所需字段。
+
+    摘要附结转标记（#32）：``rejected_in_round`` / ``reject_reason`` 只在换轮
+    结转标过的条目上出现，``located`` 只在已定位的条目上出现——提示词据此告诉
+    AT 会话哪条是被拒结转（状态词之外还有"哪轮、为何"）、哪条已带着源码定位
+    不必重跑 locate。
     """
     summary: dict[str, Any] = {
         "op": raw.get("op"),
@@ -425,6 +430,11 @@ def _candidate(raw: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
         "status": raw.get("status"),
         "score_pct": raw.get("score_pct"),
     }
+    if raw.get("rejected_in_round") is not None:
+        summary["rejected_in_round"] = raw.get("rejected_in_round")
+        summary["reject_reason"] = raw.get("reject_reason")
+    if raw.get("source_path"):
+        summary["located"] = True
     if not full:
         return summary
     summary.update(

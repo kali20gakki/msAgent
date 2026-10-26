@@ -82,6 +82,134 @@ def test_other_transitions_keep_round_no():
     assert machine.round_no == 2
 
 
+# ------------------------------------------------ 换候选即换轮（#32）
+
+
+def test_ot_reject_back_to_attribution_opens_new_round():
+    """OT 拒绝回流同样递增轮号——换候选即换轮。
+
+    调优产物、任务账与调起预算全按轮键控：换候选不换轮，旧候选的
+    tuning_result 与 selected 原样顶着新候选两边的门，真机 #32 的 286 次
+    对踢正是这么来的。
+    """
+    machine = PhaseMachine(PhaseState(phase=pm.OPERATOR_TUNING, round_no=1))
+    machine.advance(
+        Decision(target=pm.ATTRIBUTION, reason=pm.ExitReason.REJECT_BELOW_THRESHOLD)
+    )
+    assert machine.round_no == 2
+
+
+def test_ot_accept_keeps_round_no():
+    """达标放行 REDEPLOY 不换轮——轮的边界是"换候选"，不是"离开调优阶段"。"""
+    machine = PhaseMachine(PhaseState(phase=pm.OPERATOR_TUNING, round_no=2))
+    machine.advance(Decision(target=pm.REDEPLOY, reason=pm.ExitReason.ACCEPT))
+    assert machine.round_no == 2
+
+
+def test_at_selection_keeps_round_no():
+    """AT 选定候选进 OT 不换轮——换轮只发生在拒绝回流那一步。"""
+    machine = PhaseMachine(PhaseState(phase=pm.ATTRIBUTION, round_no=2))
+    machine.advance(
+        Decision(target=pm.OPERATOR_TUNING, reason=pm.ExitReason.CANDIDATE_SELECTED)
+    )
+    assert machine.round_no == 2
+
+
+# ------------------------------------------------ 对踢熔断的判定输入（#32）
+
+
+def _history_entry(frm: str, to: str, reason: str, round_no: int = 1) -> dict:
+    """出：一条最简迁移史条目——``pingpong_streak`` 只读 from/to/reason/round_no。"""
+    return {"from": frm, "to": to, "reason": reason, "round_no": round_no}
+
+
+def test_pingpong_streak_counts_prior_same_form_in_tail_alternation():
+    """尾部交替串里数同形态迁移：此前已有两次 OT→AT(reject)，本次是第 3 次。"""
+    state = PhaseState(phase=pm.OPERATOR_TUNING, round_no=1)
+    state.history += [
+        _history_entry(pm.ATTRIBUTION, pm.OPERATOR_TUNING, "candidate_selected"),
+        _history_entry(pm.OPERATOR_TUNING, pm.ATTRIBUTION, "reject_below_threshold"),
+        _history_entry(pm.ATTRIBUTION, pm.OPERATOR_TUNING, "candidate_selected"),
+        _history_entry(pm.OPERATOR_TUNING, pm.ATTRIBUTION, "reject_below_threshold"),
+        _history_entry(pm.ATTRIBUTION, pm.OPERATOR_TUNING, "candidate_selected"),
+    ]
+    machine = PhaseMachine(state)
+    streak = machine.pingpong_streak(
+        Decision(target=pm.ATTRIBUTION, reason="reject_below_threshold")
+    )
+    assert streak == 2
+
+
+def test_pingpong_streak_is_zero_once_round_moved():
+    """轮号动过即结构性进展：合法的多次换候选各有各的轮，不算对踢。
+
+    修后每次 OT 拒绝都开新轮，同形态迁移天然分处不同轮——熔断不得拦它，
+    否则候选一多必误伤（这正是熔断条件里"轮号未动"的存在理由）。
+    """
+    state = PhaseState(phase=pm.OPERATOR_TUNING, round_no=3)
+    state.history += [
+        _history_entry(pm.ATTRIBUTION, pm.OPERATOR_TUNING, "candidate_selected", 1),
+        _history_entry(pm.OPERATOR_TUNING, pm.ATTRIBUTION, "reject_below_threshold", 1),
+        _history_entry(pm.ATTRIBUTION, pm.OPERATOR_TUNING, "candidate_selected", 2),
+        _history_entry(pm.OPERATOR_TUNING, pm.ATTRIBUTION, "reject_below_threshold", 2),
+        _history_entry(pm.ATTRIBUTION, pm.OPERATOR_TUNING, "candidate_selected", 3),
+    ]
+    machine = PhaseMachine(state)
+    streak = machine.pingpong_streak(
+        Decision(target=pm.ATTRIBUTION, reason="reject_below_threshold")
+    )
+    assert streak == 0
+
+
+def test_pingpong_streak_is_zero_for_self_loop():
+    """自环不计：同阶段重入（如 AT 跳过不可用候选）是设计内的合法重复。"""
+    state = PhaseState(phase=pm.ATTRIBUTION, round_no=1)
+    state.history += [
+        _history_entry(pm.ATTRIBUTION, pm.ATTRIBUTION, "next_candidate")
+    ] * 5
+    machine = PhaseMachine(state)
+    streak = machine.pingpong_streak(
+        Decision(target=pm.ATTRIBUTION, reason="next_candidate")
+    )
+    assert streak == 0
+
+
+def test_pingpong_streak_stops_at_broken_chain():
+    """串断了就停：中间夹过别的迁移，更早的同形态不算连续。"""
+    state = PhaseState(phase=pm.OPERATOR_TUNING, round_no=1)
+    state.history += [
+        _history_entry(pm.OPERATOR_TUNING, pm.ATTRIBUTION, "reject_below_threshold"),
+        _history_entry(pm.DECIDE, pm.PROFILE, "keep_continue"),  # 交替串在此断开
+        _history_entry(pm.ATTRIBUTION, pm.OPERATOR_TUNING, "candidate_selected"),
+        _history_entry(pm.OPERATOR_TUNING, pm.ATTRIBUTION, "reject_below_threshold"),
+        _history_entry(pm.ATTRIBUTION, pm.OPERATOR_TUNING, "candidate_selected"),
+    ]
+    machine = PhaseMachine(state)
+    streak = machine.pingpong_streak(
+        Decision(target=pm.ATTRIBUTION, reason="reject_below_threshold")
+    )
+    # 尾部三步连续：同形态只数到 1 次，串外的第 1 条不并账
+    assert streak == 1
+
+
+def test_pingpong_streak_counts_only_the_same_reason():
+    """同方向不同原因的迁移延续串但不计数——形态是 (from, to, reason) 三元组。"""
+    state = PhaseState(phase=pm.OPERATOR_TUNING, round_no=1)
+    state.history += [
+        _history_entry(pm.ATTRIBUTION, pm.OPERATOR_TUNING, "candidate_selected"),
+        _history_entry(pm.OPERATOR_TUNING, pm.ATTRIBUTION, "reject_env_or_build"),
+        _history_entry(pm.ATTRIBUTION, pm.OPERATOR_TUNING, "candidate_selected"),
+        _history_entry(pm.OPERATOR_TUNING, pm.ATTRIBUTION, "reject_below_threshold"),
+        _history_entry(pm.ATTRIBUTION, pm.OPERATOR_TUNING, "candidate_selected"),
+    ]
+    machine = PhaseMachine(state)
+    streak = machine.pingpong_streak(
+        Decision(target=pm.ATTRIBUTION, reason="reject_below_threshold")
+    )
+    # reject_env_or_build 那次同方向不同原因：串没断，但不并进本形态的账
+    assert streak == 1
+
+
 def test_stop_reason_mirrors_only_for_stop_class():
     """只有停止类 exit reason 才镜像为 run 级 stop_reason。"""
     machine = PhaseMachine(PhaseState(phase=pm.DECIDE))

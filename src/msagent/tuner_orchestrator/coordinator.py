@@ -60,6 +60,13 @@ MAX_KIND_FAILURES = 3
 # 同点——那是交人工，不叫"换次候选"提前接管
 BUILD_FAILURES_TO_REJECT = 2
 
+# 对踢熔断阈值（#32 兜底）：同一 ``(from, to, reason)`` 且轮号未动的迁移出现到
+# 第 3 次即拦下交人工。真机 286 次来回里零任务执行、每 tick 一次迁移，phase_decision
+# 算进展、idle 永不触发——本该 3 次就停。轮号未动这个条件（见
+# ``PhaseMachine.pingpong_streak``）把合法的多次换候选（每次换轮=结构性进展）与
+# 死旋分开，不误伤
+PINGPONG_LIMIT = 3
+
 # 同一动作允许的排队任务数。正常情况下规划器每次只排一条、当 tick 即执行，故排队
 # 数应为 0；出现积压说明执行被反复挡回（资源长期不可得等），继续排只会无界增长。
 MAX_QUEUED_PER_KIND = 2
@@ -367,13 +374,32 @@ class Coordinator:
         """执行一次迁移并把结果写入 tick 结果。
 
         入：``outcome`` 本 tick 结果、``decision`` 出口判定、``phase`` 迁移前的阶段。
-        出：补充了迁移与停止原因的同一对象。迁移前先过栅栏；非法迁移按阻塞处理而非
-        抛出，使循环不因单步错误中断。
+        出：补充了迁移与停止原因的同一对象。迁移前先过栅栏与对踢熔断；非法迁移按
+        阻塞处理而非抛出，使循环不因单步错误中断。
         """
         self._idle_ticks = 0
+        # 对踢熔断（#32 兜底）：同形态迁移在对踢串里已是第 PINGPONG_LIMIT 次，
+        # 不再执行，改判 BLOCKED 交人工。真机的 286 次来回零任务执行，每 tick
+        # 一次迁移即算进展——idle 拦不住它，只有这里拦得住
+        if decision.target != pm.BLOCKED and self.machine.pingpong_streak(
+            decision
+        ) >= PINGPONG_LIMIT - 1:
+            detail = (
+                f"对踢熔断：{phase} → {decision.target}（{decision.reason}）已是"
+                f"第 {PINGPONG_LIMIT} 次同形态迁移，且轮号未动、期间无结构性进展。"
+                "两边的门禁各自成立却互相触发，机器无法自行脱身，转人工对账。"
+            )
+            blocked = pm.Decision(
+                target=pm.BLOCKED,
+                reason="pingpong_blocked",
+                detail=detail,
+                blocked_reason="BLOCKED_RECONCILE",
+            )
+            return self._apply_decision(outcome, blocked, phase)
         if not self.machine.barrier(decision.target):
             outcome.detail = "迁移栅栏推迟：仍有任务在执行"
             return outcome
+        source_round = self.machine.round_no
         try:
             self.machine.advance(decision)
         except IllegalTransition as exc:
@@ -381,6 +407,21 @@ class Coordinator:
             outcome.detail = f"非法迁移：{exc}"
             self._record_stop("blocked", outcome.detail)
             return outcome
+
+        # 换候选即换轮的伴生副作用（#32）：拒绝回流时结转候选账本——新轮读到
+        # 自己的 hotspots（选中者已标 exhausted、pending 照搬、定位结论保留），
+        # AT-1 真 / AT-3 假，起会话选次候选即可；候选全拒则 pending=0 直接走
+        # CANDIDATES_EXHAUSTED，不起会话。不结转的话新轮没有候选池，agent 只能
+        # 从头归因——而它读得到旧轮的池，重选刚被拒的候选也不无可能
+        if (
+            phase == pm.OPERATOR_TUNING
+            and decision.target == pm.ATTRIBUTION
+            and decision.reason
+            in (pm.ExitReason.REJECT_BELOW_THRESHOLD, pm.ExitReason.REJECT_ENV_OR_BUILD)
+        ):
+            self._carry_candidates_forward(
+                source_round, self.machine.round_no, decision.reason
+            )
 
         self._persist_phase_state()
         outcome.transition = f"{phase} → {decision.target}"
@@ -394,6 +435,56 @@ class Coordinator:
             outcome.detail = decision.detail or decision.reason
             self._record_stop("blocked", outcome.detail)
         return outcome
+
+    def _carry_candidates_forward(
+        self, from_round: int, to_round: int, reason: str
+    ) -> None:
+        """换轮时结转候选账本：旧轮 hotspots 抄到新轮，选中者标记为已拒。
+
+        入：``from_round`` 拒绝迁移所在的轮、``to_round`` 新轮（迁移已递增）、
+        ``reason`` 拒绝原因（随候选入档，agent 读池时看得见"它为什么躺这儿"）。
+        出：无。新轮落 ``round-{to_round}/hotspots.json`` 并登记；旧轮原样留档。
+
+        标记用词表内的 ``exhausted``（试过、不再入池），附 ``rejected_in_round`` /
+        ``reject_reason``。其余候选原样照搬——locate 补过的 ``source_path`` /
+        ``shapes_topn`` 一起带过去，次候选不必重新定位，直接 select。没有候选池
+        可结转（异常盘面）时静默返回：新轮从干净起点重新归因，不比修前更糟。
+        """
+        import json
+
+        src = self.run_dir / f"round-{from_round}" / "hotspots.json"
+        try:
+            data = json.loads(src.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(data, dict):
+            return
+        rejected: list[str] = []
+        pending = 0
+        for item in data.get("candidates") or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") == "selected":
+                item["status"] = "exhausted"
+                item["rejected_in_round"] = from_round
+                item["reject_reason"] = reason
+                rejected.append(str(item.get("op") or ""))
+            elif item.get("status") == "pending":
+                pending += 1
+        data["round"] = to_round
+        rel = f"round-{to_round}/hotspots.json"
+        self.artifacts.write_json(rel, data, type_="hotspots", round_no=to_round)
+        self.store.append_event(
+            "candidates_carried",
+            {
+                "from_round": from_round,
+                "to_round": to_round,
+                "rejected": rejected,
+                "pending": pending,
+            },
+            phase=pm.ATTRIBUTION,
+            round_no=to_round,
+        )
 
     def _observe_code_identity(self) -> dict[str, Any]:
         """登记本进程执行的那份代码，并在代码变化时落下失败计数的分界点。

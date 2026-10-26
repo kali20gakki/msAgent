@@ -209,6 +209,52 @@ def test_projection_lists_candidate_pool_when_nothing_selected(tmp_path):
     assert len(proj.candidates) < 20
 
 
+def test_carried_pool_renders_reject_provenance_and_ready_pendings(tmp_path):
+    """结转候选池的投影与渲染（#32）：exhausted 带"哪轮、为何"，已定位的 pending
+    有指引。
+
+    AT 会话没有前轮记忆——只看到一个 exhausted 状态词，它会当成普通的
+    "已试过"，无从判断该选谁、哪个不必重定位。渲染必须把出处与下一步说全。
+    """
+    hotspots = {
+        "round": 2,
+        "non_operator": False,
+        "candidates": [
+            {
+                "op": "demo_op",
+                "source": "vllm-ascend",
+                "dsl": "triton",
+                "status": "exhausted",
+                "score_pct": 13.3,
+                "rejected_in_round": 1,
+                "reject_reason": "reject_below_threshold",
+                "source_path": "/src/demo.py",
+                "shapes_topn": [["8,157", "int64"]],
+            },
+            {
+                "op": "other_op",
+                "source": "vllm-ascend",
+                "status": "pending",
+                "score_pct": 9.1,
+                "source_path": "/src/other.py",
+                "shapes_topn": [["4,64", "int32"]],
+            },
+        ],
+    }
+    run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots, round_no=2)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    assert proj.candidates[0]["rejected_in_round"] == 1
+    assert proj.candidates[0]["reject_reason"] == "reject_below_threshold"
+    assert proj.candidates[1]["located"] is True
+    text = render_role(proj, "analyst")
+    # 被拒出处：状态词之外还有"哪轮、为何"
+    assert "第 1 轮调优后被拒：reject_below_threshold" in text
+    # 已定位的 pending 直接可辨，指引说全"不重选谁、怎么选下一个"
+    assert "已定位" in text
+    assert "不要重选" in text
+    assert "round-2/hotspots.json" in text
+
+
 def test_projection_surfaces_schema_errors_of_existing_product(tmp_path):
     """产物已落回但不合规时，投影带上具体字段错误。
 

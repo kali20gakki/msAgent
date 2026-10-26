@@ -564,9 +564,29 @@ def _section_facts(proj: StateProjection) -> list[str]:
             )
         )
         for item in proj.candidates:
+            status = str(item.get("status") or "")
+            if item.get("rejected_in_round") is not None:
+                # 结转来的被拒候选：状态词之外带上"哪轮、为何"——AT 会话没有
+                # 前轮记忆，只看到 exhausted 一个词会当成普通的已试过（#32）
+                status += (
+                    f"（第 {item.get('rejected_in_round')} 轮调优后被拒："
+                    f"{item.get('reject_reason')}）"
+                )
+            elif status == "pending" and item.get("located"):
+                status += "（已定位）"
             lines.append(
                 f"  - `{item.get('op')}`  {item.get('source')}/{item.get('dsl')}"
-                f"  占比 {item.get('score_pct')}  状态 {item.get('status')}"
+                f"  占比 {item.get('score_pct')}  状态 {status}"
+            )
+        if any(
+            item.get("rejected_in_round") is not None for item in proj.candidates
+        ):
+            lines.append(
+                "  - 本池从前轮结转（换候选即换轮）：`exhausted` 条目是前一轮"
+                "调优后被拒的，无新证据（占比变化 >2pp 或出现新 shape）不要重选；"
+                "已定位的 `pending` 不必重跑 attribution.locate，完整字段"
+                "（source_path/shapes_topn/capability）用 get_artifact 读 "
+                f"`round-{proj.round_no}/hotspots.json` 后直接 select。"
             )
 
     if proj.effective:
