@@ -683,8 +683,14 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                 ]
             return []  # 两份 result 还没齐：等，不造
         # 停止准则跟着对比走：对比重算过，旧 verdict 就不是这份量测的结论
-        # （verdict 文件本身也盖了状态摘要章，转移门同源键控——见 freeze）
-        if not context.done("op.stop_eval"):
+        # （verdict 文件本身也盖了状态摘要章，转移门同源键控——见 freeze）。
+        # 派发门同样要产物背书：多轮编辑同住一个 round_no，``done`` 只知道
+        # "本阶段本轮成功过"——只认记录的话，第二轮起旧记录把重判顶住，转移门
+        # 等重判、这里不派，机器死锁在 OP_REVIEW（verdict 损坏亦然）
+        if not (
+            context.done("op.stop_eval")
+            and context.inputs.get("op_stop_verdict_present")
+        ):
             return [
                 context.task(
                     "op.stop_eval",
@@ -697,9 +703,14 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
             ]
         return []
 
-    if state == om.CRITIC_GATE and not context.done_with(
-        # critic 的结论属于某一轮的 comparison——翻轮后旧 verdict 不顶门，重审
-        "op.critic", {"edit_round": edit_round}
+    if state == om.CRITIC_GATE and not (
+        context.done_with(
+            # critic 的结论属于某一轮的 comparison——翻轮后旧 verdict 不顶门，重审
+            "op.critic", {"edit_round": edit_round}
+        )
+        # 记录之外还要产物在：critic.json 损坏时记录对不上账，只认记录会让
+        # 转移门（critic_present 键控）等重审、这里不派——与 stop_eval 同款死锁
+        and context.inputs.get("op_critic_present")
     ):
         return [context.task("op.critic", {**base, "edit_round": edit_round})]
 

@@ -1695,9 +1695,131 @@ def test_the_critic_verdict_only_counts_for_its_edit_round(tmp_path):
         # 派出的任务带上当前轮次——执行器落盘盖章用
         assert tasks[0].params["edit_round"] == 2
 
-        # 审查记录属于当前轮：门关上
+        # 审查记录属于当前轮、且 verdict 文件可读：门关上
         _seed_succeeded(coordinator.store, "op.critic", {"op": OP, "edit_round": 2})
+        _write(
+            run_dir / "round-1" / "tuning" / OP / "critic.json",
+            {"verdict": "approve", "rationale": "ok", "edit_round": 2},
+        )
         context = _planning_context(coordinator)
         assert [task.kind for task in handlers.plan_tasks(context)] == []
+    finally:
+        coordinator.close()
+
+
+def test_a_stale_stop_verdict_replans_the_stop_evaluation(tmp_path):
+    """第二轮编辑再入 OP_REVIEW：第一轮的 stop_eval 记录不再顶派发门。
+
+    多轮编辑同住一个 round_no——``done`` 只知道"本阶段本轮成功过"，不知道判的
+    是哪一份状态。转移门按状态摘要对账（翻轮后旧 verdict 视同不存在，等重判），
+    派发门若只认记录就永远不派重判：两门各等各的，机器死锁在 OP_REVIEW。多轮
+    编辑是 MAX_EDIT_ROUNDS=8 的主路径，这是第二轮起必踩的死锁。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
+    _review_ready(run_dir)  # 第一轮读数
+    coordinator = coordinator_for(run_dir)
+    try:
+        # 第一轮判过的 verdict：盖的是"只有第一轮读数"时的状态摘要
+        first = coordinator._op_facts(1)  # noqa: SLF001
+        verdict = run_dir / "round-1" / "tuning" / OP / "stop_verdict.json"
+        _write(
+            verdict,
+            {
+                "action": "continue",
+                "reason": "带内",
+                "state_sha256": om.state_digest(first["op_iteration_state"]),
+                "edit_round": 1,
+            },
+        )
+    finally:
+        coordinator.close()
+
+    # 第二轮读数落地——迭代状态变了，旧 verdict 对不上账
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "rounds" / "2"
+        / "round2_event_20261021T030000Z.json",
+        {"op": OP, "variant": "round2", "kernel_avg_us": 28.7},
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        # 对比报告已按当前两份 result 入账（delta 键控放行），第一轮的 stop_eval
+        # 记录也在——但 verdict 纪元已失效，重判必须派得出去
+        context = _planning_context(coordinator)
+        _seed_succeeded(
+            coordinator.store,
+            "op.delta_report",
+            {
+                "op": OP,
+                "baseline_result": context.inputs["op_baseline_result"],
+                "after_result": context.inputs["op_after_result"],
+            },
+        )
+        _seed_succeeded(
+            coordinator.store, "op.stop_eval", {"op": OP, "edit_round": 1, "state": {}}
+        )
+        context = _planning_context(coordinator)
+        tasks = handlers.plan_tasks(context)
+        assert [task.kind for task in tasks] == ["op.stop_eval"]
+        # 派出的任务带上当前迭代状态——执行器据此落盘盖新章
+        assert tasks[0].params["state"] == context.inputs["op_iteration_state"]
+    finally:
+        coordinator.close()
+
+
+def test_a_corrupted_stop_verdict_replans_the_stop_evaluation(tmp_path):
+    """stop_verdict.json 写坏（进程被杀落半截文件）：记录在也要重判。
+
+    记录只知道"做过"，不知道 verdict 还读不读得出来——只认记录的话，转移门
+    （``stop_verdict_present`` 对不上账，等重判）与派发门（记录顶门，不派）各等
+    各的，死锁。产物背书与 op.accuracy/op.perf 的门同款。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    _review_ready(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        context = _planning_context(coordinator)
+        _seed_succeeded(
+            coordinator.store,
+            "op.delta_report",
+            {
+                "op": OP,
+                "baseline_result": context.inputs["op_baseline_result"],
+                "after_result": context.inputs["op_after_result"],
+            },
+        )
+        _seed_succeeded(
+            coordinator.store, "op.stop_eval", {"op": OP, "edit_round": 1, "state": {}}
+        )
+        # 半截 JSON：读不出来，视同没判过
+        (run_dir / "round-1" / "tuning" / OP / "stop_verdict.json").write_text(
+            '{"action": "contin', encoding="utf-8"
+        )
+        context = _planning_context(coordinator)
+        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.stop_eval"]
+    finally:
+        coordinator.close()
+
+
+def test_a_critic_record_without_its_artifact_does_not_hold_the_gate(tmp_path):
+    """critic.json 损坏：审查记录在也要重审——记录与产物脱钩的死锁。
+
+    ``done_with`` 键控住了翻轮（记录的 edit_round 对不上即重审），但键控在任务
+    表上，不知道 verdict 文件是否还读得出来。转移门读 ``critic_present`` 等重审，
+    派发门只认记录不派——死锁在 CRITIC_GATE。与 op.perf 的产物背书门同款。
+    """
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=1)
+    _baseline_done(run_dir)
+    store = StateStore(run_dir, "tuner-demo")
+    _seed_succeeded(store, "op.critic", {"op": OP, "edit_round": 1})
+    store.close()
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        # 记录的轮次对得上当前轮，但 verdict 文件是半截 JSON
+        (run_dir / "round-1" / "tuning" / OP / "critic.json").write_text(
+            '{"verdict": "appr', encoding="utf-8"
+        )
+        context = _planning_context(coordinator)
+        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.critic"]
     finally:
         coordinator.close()

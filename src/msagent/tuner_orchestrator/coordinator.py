@@ -75,6 +75,8 @@ _OP_PLANNER_KEYS: frozenset[str] = frozenset(
         # 名字带 op_ 前缀是白名单纪律：不与阶段级同名事实撞车
         "op_accuracy_pass",
         "op_perf_measured",
+        "op_stop_verdict_present",
+        "op_critic_present",
     }
 )
 
@@ -1138,6 +1140,11 @@ class Coordinator:
         # 阶段级输入归派发门——两个消费方，两套名字，同一份事实）
         facts["op_accuracy_pass"] = facts.get("accuracy_pass")
         facts["op_perf_measured"] = facts.get("perf_measured")
+        # stop_eval/critic 的背书同理：verdict 文件带纪元章（状态摘要/编辑轮次），
+        # 记录只知道"做过"，不知道判的是哪一份状态——只认记录会把翻轮后的重判
+        # 顶住，转移门等重判、派发门不派，机器死锁在 OP_REVIEW/CRITIC_GATE
+        facts["op_stop_verdict_present"] = facts.get("stop_verdict_present")
+        facts["op_critic_present"] = facts.get("critic_present")
         # 基线口径是否与提案脱节：OP_BASELINE 的规划分支据它越过 done("op.baseline")
         # 重派基线（口径记录在 scope.json，done() 只知道"成功过"，不知道量的是什么）
         facts["op_baseline_stale"] = baseline_stale
