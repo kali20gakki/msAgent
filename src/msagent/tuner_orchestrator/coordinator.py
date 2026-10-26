@@ -1126,6 +1126,12 @@ class Coordinator:
             scope is None or _baseline_caliber_stale(plan, scope)
         )
         state = self._reset_on_caliber_change(round_no, state, baseline_stale, tuning_dir)
+        # 基线读数丢失（崩溃残留/半写清障的另一半，与口径脱节分属两条拨回）与
+        # OP_REVIEW 的当轮读数丢失（rounds/ 整棵没了）——都是残局枚举矩阵扫出的
+        # 死端：派发门与转移门各等一个没有产出方的东西，机器空转烧调起预算。
+        # 两个拨回都只改子状态、不动现场，理由见各自身
+        state = self._reset_on_baseline_loss(round_no, state, plan, scope, tuning_dir)
+        state = self._reset_on_edit_loss(round_no, state, tuning_dir)
 
         facts: dict[str, Any] = om.freeze_op_inputs(
             tuning_dir,
@@ -1237,6 +1243,88 @@ class Coordinator:
         self.store.append_event(
             "op_caliber_reset",
             payload,
+            phase=pm.OPERATOR_TUNING,
+            round_no=round_no,
+        )
+        return state
+
+    def _reset_on_baseline_loss(
+        self,
+        round_no: int,
+        state: dict[str, Any],
+        plan: dict[str, Any] | None,
+        scope: dict[str, Any] | None,
+        tuning_dir: Any,
+    ) -> dict[str, Any]:
+        """基线读数丢失即拨回 OP_BASELINE 重测（``_op_facts`` 冻结前调用）。
+
+        口径记录在（plan 与 scope 都在）而 ``baseline/`` 读数没了——崩溃残留，
+        或半写清障的另一半（scope 归档那一半由 ``_reset_on_caliber_change``
+        处置）。与口径脱节不同：量尺没换，本轮编辑量的仍是这把尺，故**只拨回
+        重测**——不回退编辑、不归档轮次、轮次计数不动。重测落新读数文件后机器
+        沿既有任务记录重走（OP_PROFILE 起各门禁按记录+产物放行），delta 因基线
+        换了新文件自然重算。若在这里沿用口径拨回的破坏性处置，会把一份完好、
+        只是没被消费的编辑也退掉，重走反而从 CANDIDATE_EDIT 白等一轮提案。
+
+        死端的形状（残局枚举矩阵扫出）：OP_REVIEW 上读数丢失，转移门等新摘要
+        的 verdict、派发门等两份 result——都在等没有产出方的东西。
+
+        REJECT 与 ACCEPT 不翻案（理由同口径拨回）；OP_BASELINE 不拨——它的
+        派发门自己会重派。判定口径与 freeze 共用
+        ``om.baseline_reading_present``，不另写。
+        """
+        from msagent.tuner_orchestrator.phases import op_machine as om
+
+        if plan is None or scope is None:
+            return state  # 无口径记录可依（scope 缺失走口径拨回的破坏性处置）
+        if state.get("op_state") in (om.OP_BASELINE, om.ACCEPT, om.REJECT):
+            return state
+        if om.baseline_reading_present(tuning_dir):
+            return state
+        previous = state.get("op_state")
+        state["op_state"] = om.OP_BASELINE
+        self._write_op_state(round_no, state)
+        # 事件命名与 op_caliber_reset 并列：外来失效边要留下名字，审计不该靠
+        # 对照 op-r{N}.json 的写入时间线倒推（口径拨回归档过的教训）
+        self.store.append_event(
+            "op_baseline_loss_reset",
+            {"from": previous, "to": om.OP_BASELINE},
+            phase=pm.OPERATOR_TUNING,
+            round_no=round_no,
+        )
+        return state
+
+    def _reset_on_edit_loss(
+        self, round_no: int, state: dict[str, Any], tuning_dir: Any
+    ) -> dict[str, Any]:
+        """OP_REVIEW 的当轮读数丢失即拨回 CANDIDATE_EDIT（``_op_facts`` 冻结前调用）。
+
+        正常流进 OP_REVIEW 必带着当轮读数——OP_PERF 的转移以量测过为前提，读数
+        文件由量测一并落盘。读数不在即残局（``rounds/`` 整棵被归档或误删）：
+        OP_REVIEW 的派发门"两份 result 不齐：等，不造"等的是没有产出方的东西
+        （op.delta_report 只在此态派，而它的输入缺一半），转移门的 verdict 又因
+        迭代状态变化而失配——三面皆空。拨回 CANDIDATE_EDIT 重新提案编辑：
+        ``edit_round`` 计数不动（已完成的轮次不抹账），下一轮编辑落
+        ``rounds/<edit_round+1>/``，accuracy/perf/critic 的旧记录按轮次键控
+        自然失效、全链重走。
+
+        只动 OP_REVIEW：OP_ACCURACY/OP_PERF 的派发门有产物背书、自己会重派
+        重测；CRITIC_GATE 键控 ``edit_round`` 与 critic.json，不依赖读数文件。
+        编辑现场不回退——rounds/ 没了，回退所依的记录也一并没了，树上的改动
+        由下一份提案的执行去对账。
+        """
+        from msagent.tuner_orchestrator.phases import op_machine as om
+
+        if state.get("op_state") != om.OP_REVIEW:
+            return state
+        edit_round = int(state.get("edit_round") or 1)
+        if om.round_result_present(tuning_dir, edit_round):
+            return state
+        state["op_state"] = om.CANDIDATE_EDIT
+        self._write_op_state(round_no, state)
+        self.store.append_event(
+            "op_edit_loss_reset",
+            {"from": om.OP_REVIEW, "to": om.CANDIDATE_EDIT, "edit_round": edit_round},
             phase=pm.OPERATOR_TUNING,
             round_no=round_no,
         )

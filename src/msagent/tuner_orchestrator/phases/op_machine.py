@@ -43,8 +43,10 @@ __all__ = [
     "decide_next_op_state",
     "freeze_op_inputs",
     "iteration_state",
+    "baseline_reading_present",
     "is_legal_op_transition",
     "pending_proposal",
+    "round_result_present",
     "state_digest",
 ]
 
@@ -296,6 +298,33 @@ def _latest_result(directory: Any, prefix: str) -> Any | None:
     except OSError:
         return None
     return files[-1] if files else None
+
+
+def baseline_reading_present(tuning_dir: Any) -> bool:
+    """入：``tuning_dir`` 算子产物目录。出：基线读数文件在不在。
+
+    与 :func:`freeze_op_inputs` 的 ``op_baseline_result`` 同一取数口径
+    （``_latest_result``）。给协调器的残局拨回判定用——两处各写一份会出现
+    "冻结说在、拨回说不在"的口径漂移，而它不报错。
+    """
+    from pathlib import Path
+
+    return _latest_result(Path(tuning_dir) / "baseline", "baseline") is not None
+
+
+def round_result_present(tuning_dir: Any, edit_round: int) -> bool:
+    """入：``tuning_dir`` 算子产物目录、``edit_round`` 编辑轮次。出：该轮读数在不在。
+
+    与 :func:`freeze_op_inputs` 的 ``op_after_result`` 同一取数口径，消费方同上。
+    """
+    from pathlib import Path
+
+    return (
+        _latest_result(
+            Path(tuning_dir) / "rounds" / f"{edit_round}", f"round{edit_round}"
+        )
+        is not None
+    )
 
 
 def read_timing(path: Any) -> float | None:

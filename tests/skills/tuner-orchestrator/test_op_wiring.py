@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -792,7 +793,9 @@ def test_a_matching_caliber_leaves_the_machine_alone(tmp_path):
     判成永远过期——重测死循环。
     """
     run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
-    _write_scope(run_dir)  # timing_direction 显式 lower，plan 无此键
+    # 读数与 scope 成对落盘（基线执行器成功才写 scope）——只摆 scope 的盘面
+    # 在残局拨回看来是"读数丢了"，测不到"口径一致"这一层
+    _baseline_done(run_dir)  # timing_direction 显式 lower，plan 无此键
     _write(
         run_dir / "state" / "op-r1.json",
         {"op_state": om.OP_PROFILE, "edit_round": 3, "profile_retries": 2},
@@ -1738,22 +1741,25 @@ def test_a_stale_stop_verdict_replans_the_stop_evaluation(tmp_path):
     """
     run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
     _review_ready(run_dir)  # 第一轮读数
-    coordinator = coordinator_for(run_dir)
-    try:
-        # 第一轮判过的 verdict：盖的是"只有第一轮读数"时的状态摘要
-        first = coordinator._op_facts(1)  # noqa: SLF001
-        verdict = run_dir / "round-1" / "tuning" / OP / "stop_verdict.json"
-        _write(
-            verdict,
-            {
-                "action": "continue",
-                "reason": "带内",
-                "state_sha256": om.state_digest(first["op_iteration_state"]),
-                "edit_round": 1,
-            },
-        )
-    finally:
-        coordinator.close()
+    # edit_round=2 记的是已完成的第二轮编辑——patch 在。它的读数尚未落地不是
+    # 真机形态（读数与 OP_REVIEW 入口同时落：OP_PERF 的转移以量测过为前提），
+    # 故第一份摘要直接按 iteration_state 算、不经协调器——残局拨回会把
+    # "读数不在的 OP_REVIEW"当残局拨走，而这个块只是要盖旧章
+    rounds2 = run_dir / "round-1" / "tuning" / OP / "rounds" / "2"
+    rounds2.mkdir(parents=True)
+    (rounds2 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    old_state = om.iteration_state(
+        run_dir / "round-1" / "tuning" / OP, edit_round=2, goal_pct=None
+    )
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
+        {
+            "action": "continue",
+            "reason": "带内",
+            "state_sha256": om.state_digest(old_state),
+            "edit_round": 1,
+        },
+    )
 
     # 第二轮读数落地——迭代状态变了，旧 verdict 对不上账
     _write(
@@ -1897,5 +1903,105 @@ def test_build_failures_of_a_previous_candidate_do_not_count(tmp_path):
             )
         facts = coordinator._op_facts(1)  # noqa: SLF001
         assert facts["build_failed"] is False
+    finally:
+        coordinator.close()
+
+
+def test_a_lost_baseline_reading_dials_back_to_remeasure_without_touching_the_edit(
+    tmp_path,
+):
+    """基线读数丢失只拨回重测——不回退编辑、不归档轮次（残局枚举矩阵的死端之一）。
+
+    口径记录在（plan+scope 相称）而 ``baseline/`` 读数没了：量尺没换，本轮编辑
+    量的仍是这把尺。沿用口径拨回的破坏性处置会把完好的编辑也退掉——重测落新
+    读数后机器沿既有记录重走，delta 因基线换了新文件自然重算，编辑无须重提。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    _review_ready(run_dir)
+    shutil.rmtree(run_dir / "round-1" / "tuning" / OP / "baseline")
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001 —— 拨回发生在冻结前
+        assert facts["op_state"] == om.OP_BASELINE
+        # 编辑现场原封不动：轮次计数与当轮读数都在
+        assert facts["edit_round"] == 1
+        assert facts["op_after_result"]
+        # 重测的路开着：OP_BASELINE 的派发门自己会重派基线
+        context = _planning_context(coordinator)
+        kinds = [task.kind for task in handlers.plan_tasks(context)]
+        assert "op.baseline" in kinds
+    finally:
+        coordinator.close()
+    # 外来失效边留名：审计不该靠对照 op-r1.json 的写入时间线倒推
+    store = StateStore(run_dir, "tuner-demo")
+    try:
+        resets = [
+            e["payload"] for e in store.events(event_type="op_baseline_loss_reset")
+        ]
+    finally:
+        store.close()
+    assert resets == [{"from": om.OP_REVIEW, "to": om.OP_BASELINE}]
+
+
+def test_a_lost_round_measurement_dials_back_to_a_new_edit(tmp_path):
+    """OP_REVIEW 的当轮读数丢失（rounds/ 整棵没了）→ 拨回 CANDIDATE_EDIT 重提案。
+
+    正常流进 OP_REVIEW 必带着当轮读数（OP_PERF 的转移以量测过为前提），读数不在
+    即残局：派发门"两份 result 不齐：等，不造"等的是没有产出方的东西，转移门
+    的 verdict 又因迭代状态变化而失配——三面皆空，每次 resume 空转一次调起
+    预算。拨回后"在等什么"说得出下一步（op.edit 提案），自纠回路接上。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    _review_ready(run_dir)
+    shutil.rmtree(run_dir / "round-1" / "tuning" / OP / "rounds")
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_state"] == om.CANDIDATE_EDIT
+        # 活路是提案不是空等
+        pending = om.pending_proposal(facts, bound_analyzed=True)
+        assert pending is not None and pending.action == "op.edit"
+    finally:
+        coordinator.close()
+    store = StateStore(run_dir, "tuner-demo")
+    try:
+        resets = [e["payload"] for e in store.events(event_type="op_edit_loss_reset")]
+    finally:
+        store.close()
+    assert resets == [
+        {"from": om.OP_REVIEW, "to": om.CANDIDATE_EDIT, "edit_round": 1}
+    ]
+
+
+def test_residual_dial_backs_do_not_reopen_a_closed_candidate(tmp_path):
+    """终态不翻案：REJECT 后读数再丢也不拨——弃候选的现场没人再消费。"""
+    run_dir = seed(tmp_path, op_state=om.REJECT, plan=PLAN_WITH_BENCH)
+    _review_ready(run_dir)
+    shutil.rmtree(run_dir / "round-1" / "tuning" / OP / "baseline")
+    shutil.rmtree(run_dir / "round-1" / "tuning" / OP / "rounds")
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_state"] == om.REJECT
+    finally:
+        coordinator.close()
+
+
+def test_a_lost_round_measurement_in_op_perf_keeps_its_own_recovery(tmp_path):
+    """读数丢失只拨 OP_REVIEW：OP_PERF 的派发门有产物背书、自己重派重测。"""
+    run_dir = seed(tmp_path, op_state=om.OP_PERF, plan=PLAN_WITH_BENCH)
+    _review_ready(run_dir)
+    shutil.rmtree(run_dir / "round-1" / "tuning" / OP / "rounds")
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_state"] == om.OP_PERF
+        context = _planning_context(coordinator)
+        kinds = [task.kind for task in handlers.plan_tasks(context)]
+        assert "op.perf" in kinds
     finally:
         coordinator.close()
