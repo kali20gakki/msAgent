@@ -754,12 +754,22 @@ def test_close_stops_service(tmp_path):
     context.store.close()
 
 
-def test_handoff_phases_have_no_handler(tmp_path):
-    """归因、调优、回灌由 AI 会话承担，本模块不为其规划任务。"""
-    for phase in handlers.HANDOFF_PHASES:
-        context = make_plan_context(tmp_path, phase)
-        assert handlers.plan_tasks(context) == []
-        context.store.close()
+def test_handoff_phases_do_not_race_the_human_path(tmp_path):
+    """交接阶段不得与人工路径抢跑。
+
+    ATTRIBUTION 仍无规划器（判断全由 AI 会话承担）；REDEPLOY 批次 5 起有了
+    执行器通道，但**人工已回灌的产物优先**——产物在时规划为空，交 RD 门禁判定，
+    执行器不得覆盖（双产出方的先后规则在规划层的第一道体现）。
+    """
+    context = make_plan_context(tmp_path, pm.ATTRIBUTION)
+    assert handlers.plan_tasks(context) == []
+    context.store.close()
+
+    context = make_plan_context(
+        tmp_path, pm.REDEPLOY, inputs={"redeploy_result_present": True}
+    )
+    assert handlers.plan_tasks(context) == []
+    context.store.close()
 
 
 def test_failed_tasks_do_not_count_as_progress(tmp_path):

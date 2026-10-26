@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from msagent.tuner_orchestrator.executors.script import ScriptRunner
-from msagent.tuner_orchestrator.resources.http import post_status
+from msagent.tuner_orchestrator.resources.http import post_status, request_json
 from msagent.tuner_orchestrator.resources.service import ServiceManager
 from msagent.tuner_orchestrator.tasks.model import TaskResult
 
@@ -61,6 +61,10 @@ class ExecutorDeps:
     scripts: ScriptRunner = field(default_factory=ScriptRunner)
     services: ServiceManager | None = None
     http_post: Callable[[str, float], int] | None = None
+    # 带 JSON 体的请求（回灌执行器的冒烟请求）：``(method, url, payload, timeout_sec)
+    # -> (状态码, 响应体文本)``。与 ``http_post`` 分开而不是合成一个通道：后者被
+    # 采集时序的测试大量注入，改它的签名会牵动一批既有用例；冒烟是回灌独有需求。
+    http_json: Callable[[str, str, Any, float], tuple[int, str]] | None = None
     # 服务可用性探测。度量任务据此区分"产物缺失"与"服务不可连"——两者表现相同
     # 而处置完全不同。可替换以便测试不依赖真实监听端口。
     service_probe: Callable[[int], bool] | None = None
@@ -76,6 +80,8 @@ class ExecutorDeps:
             self.services = ServiceManager(self.run_dir)
         if self.http_post is None:
             self.http_post = post_status
+        if self.http_json is None:
+            self.http_json = request_json
 
     def service_manager(self) -> ServiceManager:
         """出：服务进程管理器（构造时已确保非空，此处仅收敛类型）。"""

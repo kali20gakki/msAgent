@@ -304,6 +304,20 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         side_effects=("service_lifecycle", "workspace_write"),
         resources=("service", "worktree"),
     ),
+    _m(
+        "redeploy.execute",
+        proposable=False,
+        phases=(pm.REDEPLOY,),
+        runtime_min=15.0,
+        description=(
+            "自动回灌五类来源中的三类（python 层/triton/csrc）：清缓存或增量重编后"
+            "重启服务，冒烟请求 + 产物 mtime + /proc/<pid>/maps 三层生效验证，"
+            "redeploy_result.json 带 producer=executor 落盘；独立 AscendC 工程与"
+            "CANN 内置只 dry-run 拼命令写日志，交人工按 ascend-op-rebuild 回灌"
+        ),
+        side_effects=("service_lifecycle", "workspace_write"),
+        resources=("service", "worktree"),
+    ),
     # ---- OPERATOR_TUNING 的确定性动作：度量主权 ----
     # 精度与性能一律 internal-only。提案能决定改什么、怎么改，决定不了自己跑一遍
     # 精度或性能——那两个数字一旦可由提议方产出，三道门禁就全是自证。

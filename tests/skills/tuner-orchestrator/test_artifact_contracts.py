@@ -864,6 +864,10 @@ def test_transcriber_only_reads_fields_the_contract_declares():
 ABSENT_BEHAVIOUR: dict[str, str] = {
     # __post_init__ 里就把真实现装上
     "http_post": "real_default",
+    # 回灌执行器的冒烟请求（要读响应体取 model id）：构造时装真实现
+    # （resources/http.request_json）。与 http_post 分开而非合成一个通道——后者
+    # 被采集时序的用例大量注入，改签名会牵动一批既有用例
+    "http_json": "real_default",
     # 未注入时在调用点直接查健康端点（base.py::service_ok 的 else 分支）
     "service_probe": "real_fallback",
     # 未注入时审查执行器落 reject，由 OT-8 拦住——降级拦截而非降级放行

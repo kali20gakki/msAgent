@@ -279,11 +279,30 @@ class Coordinator:
         # AI 会话把产物落回同一目录后，出口谓词即可放行——无需额外的"我做完了"信号。
         # 开了自动调起时，这里会先起一次 agent；它仍经同一条 intent 通道写入，
         # 产物与判定路径与人工接管完全一致。
+        # 批次 5 起 REDEPLOY 多了一条执行器通道：谓词给不出结论时先派自动回灌
+        # （五类来源三类自动执行、两类 dry-run 后交人工），派无可派才起 agent/
+        # 交接。ATTRIBUTION 无执行器动作，行为与原先完全一致。
         if phase in handlers.HANDOFF_PHASES:
             self._absorb_handoff(phase, round_no)
             inputs = self._freeze(phase, round_no)
             decision = decide_next_phase(inputs)
             if decision is None:
+                context = self._plan_context(phase, round_no, inputs)
+                status = self._dispatch_planned(outcome, context)
+                if status == "yield":
+                    return outcome
+                if status == "ran":
+                    # 执行器跑过，产物可能已变——与 agent 路径同一条纪律：
+                    # 重新吸收再判，让 RD 门禁在本 tick 内见到新事实
+                    self._absorb_handoff(phase, round_no)
+                    inputs = self._freeze(phase, round_no)
+                    decision = decide_next_phase(inputs)
+                    if decision is not None:
+                        return self._apply_decision(outcome, decision, phase)
+                    # dry-run/manual 通道不落盘产物，下一 tick 起走交接路径
+                    return outcome
+                # "none"（无可派）或 "failed"（自动通道走不通）：AI 会话仍是合法
+                # 兜底，与原先的纯交接行为一致
                 invoked = self._invoke_agent(outcome, phase, round_no)
                 if invoked:
                     # agent 跑过一轮，产物可能已变——重新冻结后再判
@@ -304,57 +323,9 @@ class Coordinator:
         if phase in handlers.MIXED_PHASES:
             self._advance_op_state(round_no, self._op_facts(round_no))
             inputs = self._freeze(phase, round_no)
-        context = handlers.PlanContext(
-            self.store,
-            phase=phase,
-            round_no=round_no,
-            inputs=inputs,
-            resolved=self._load_resolved(),
-            params=self.params,
-            # 重试门与次数上限只数这份代码判定的成功（见 PlanContext.count_since_code）
-            code_since=str(self._code.get("since") or ""),
-        )
-        for task in handlers.plan_tasks(context):
-            # 在途去重：同类任务已有排队中的实例时不再新排。规划器只回答"下一步
-            # 该做什么"，不知道上一个 tick 排的那个还没执行——若不去重，执行被挡回
-            # 的每个 tick 都会新排一条，排队行无界增长，迁移栅栏也因"仍有在途任务"
-            # 而永远过不去（真机实测累计 998 条排队的 service.start）。
-            pending = self._queued_count(task.kind)
-            if pending >= MAX_QUEUED_PER_KIND:
-                outcome.stop_reason = "blocked"
-                outcome.detail = (
-                    f"{task.kind} 已有 {pending} 条排队任务未执行，规划停止——"
-                    "通常因所需资源长期不可得或执行被反复挡回，须查该动作的资源声明"
-                    "与租约持有情况"
-                )
-                self._record_stop("blocked", outcome.detail)
-                return outcome
-            if pending > 0:
-                outcome.detail = f"{task.kind} 已在排队中，本 tick 不重复规划"
-                return outcome
-
-            self.dispatcher.submit(task)
-            result = self.dispatcher.execute(task, extra={"inputs": inputs})
-            outcome.tasks.append(task.task_id)
-            outcome.progressed = True
-            if result.status == "blocked":
-                # 资源被占用：本 tick 跳过，下一 tick 重试
-                outcome.detail = result.error or "资源占用，推迟执行"
-                return outcome
-            if not result.ok:
-                # 拒收先入账再谈熔断：熔断那一次失败同样是"内容被拒"的证据，
-                # 事件带上 plan 内容摘要，停派与提示词都靠它比对（见
-                # ``_record_plan_refusal``）
-                self._record_plan_refusal(round_no, task, result)
-                repeated = self._repeated_failures(phase, round_no, task.kind)
-                if repeated >= MAX_KIND_FAILURES:
-                    outcome.stop_reason = "blocked"
-                    outcome.detail = (
-                        f"{task.kind} 在 {phase} 第 {round_no} 轮已失败 {repeated} 次："
-                        f"{result.error}"
-                    )
-                    self._record_stop("blocked", outcome.detail)
-                    return outcome
+        context = self._plan_context(phase, round_no, inputs)
+        if self._dispatch_planned(outcome, context) == "yield":
+            return outcome
 
         # 4. 任务执行后重新冻结：产物已变，判定须基于最新事实
         if outcome.tasks:
@@ -772,6 +743,92 @@ class Coordinator:
         return len(
             codeid.rows_since(rows, str(self._code.get("since") or ""), keys=("ts",))
         )
+
+    def _plan_context(
+        self, phase: str, round_no: int, inputs: dict[str, Any]
+    ) -> handlers.PlanContext:
+        """出：当前 tick 的规划上下文（常规路径与交接分支共用同一构造）。
+
+        两处各写一份就会漂：交接分支少带一个 ``code_since``，重试门在那条路径上
+        就悄悄按"无分界全算"记账——同一条门、两套口径。
+        """
+        return handlers.PlanContext(
+            self.store,
+            phase=phase,
+            round_no=round_no,
+            inputs=inputs,
+            resolved=self._load_resolved(),
+            params=self.params,
+            # 重试门与次数上限只数这份代码判定的成功（见 PlanContext.count_since_code）
+            code_since=str(self._code.get("since") or ""),
+        )
+
+    def _dispatch_planned(
+        self, outcome: TickOutcome, context: handlers.PlanContext
+    ) -> str:
+        """派发规划出的任务（原 tick 第 3 步的派发循环，交接阶段共用）。
+
+        入：``outcome`` 本 tick 的结果（任务、状态都记在它身上）、``context``
+        规划上下文。出："none"（规划为空，无事可派）、"ran"（循环走完且至少
+        一个任务成功）、"failed"（派了但全部失败，交接分支据此滑落到 agent/
+        人工路径——自动通道走不通时，AI 会话仍是合法兜底）、"yield"（outcome
+        已盖章，调用方须立即返回）。
+
+        "yield" 覆盖四种情形：同类任务排队让路、队容上限、资源挡回、熔断——
+        它们的共同点是本 tick 不能再往下走，但差异只在文案，故共用一个返回值。
+        常规路径对 "ran" 与 "failed" 同处置（往下走第 4/5 步，失败已按序入账）。
+        """
+        ran_any = False
+        any_ok = False
+        for task in handlers.plan_tasks(context):
+            ran_any = True
+            # 在途去重：同类任务已有排队中的实例时不再新排。规划器只回答"下一步
+            # 该做什么"，不知道上一个 tick 排的那个还没执行——若不去重，执行被挡回
+            # 的每个 tick 都会新排一条，排队行无界增长，迁移栅栏也因"仍有在途任务"
+            # 而永远过不去（真机实测累计 998 条排队的 service.start）。
+            pending = self._queued_count(task.kind)
+            if pending >= MAX_QUEUED_PER_KIND:
+                outcome.stop_reason = "blocked"
+                outcome.detail = (
+                    f"{task.kind} 已有 {pending} 条排队任务未执行，规划停止——"
+                    "通常因所需资源长期不可得或执行被反复挡回，须查该动作的资源声明"
+                    "与租约持有情况"
+                )
+                self._record_stop("blocked", outcome.detail)
+                return "yield"
+            if pending > 0:
+                outcome.detail = f"{task.kind} 已在排队中，本 tick 不重复规划"
+                return "yield"
+
+            self.dispatcher.submit(task)
+            result = self.dispatcher.execute(task, extra={"inputs": context.inputs})
+            outcome.tasks.append(task.task_id)
+            outcome.progressed = True
+            if result.status == "blocked":
+                # 资源被占用：本 tick 跳过，下一 tick 重试
+                outcome.detail = result.error or "资源占用，推迟执行"
+                return "yield"
+            if result.ok:
+                any_ok = True
+            else:
+                # 拒收先入账再谈熔断：熔断那一次失败同样是"内容被拒"的证据，
+                # 事件带上 plan 内容摘要，停派与提示词都靠它比对（见
+                # ``_record_plan_refusal``）
+                self._record_plan_refusal(context.round_no, task, result)
+                repeated = self._repeated_failures(
+                    context.phase, context.round_no, task.kind
+                )
+                if repeated >= MAX_KIND_FAILURES:
+                    outcome.stop_reason = "blocked"
+                    outcome.detail = (
+                        f"{task.kind} 在 {context.phase} 第 {context.round_no} 轮"
+                        f"已失败 {repeated} 次：{result.error}"
+                    )
+                    self._record_stop("blocked", outcome.detail)
+                    return "yield"
+        if not ran_any:
+            return "none"
+        return "ran" if any_ok else "failed"
 
     def _absorb_handoff(self, phase: str, round_no: int) -> None:
         """把交接阶段回传的产物吸收为控制面状态。

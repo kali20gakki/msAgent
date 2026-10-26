@@ -13,8 +13,9 @@
 **不做阶段判定**。本模块只回答"派什么"，不回答"能不能走"——后者属出口谓词。
 两者分开后，任务规划可以单测，而迁移判定保持可重放。
 
-P1 范围内只规划八个确定性阶段。归因、算子调优与回灌仍由原 AI 会话承担，协调器
-在这些阶段的入口交接并暂停。
+P1 范围内只规划八个确定性阶段。归因与算子调优中的判断类动作仍由 AI 会话承担，
+协调器在这些阶段的入口交接并暂停；回灌（REDEPLOY）自批次 5 起有了执行器通道
+（五类来源中三类自动执行、两类 dry-run 后交人工），人工回传产物的路径保留。
 """
 
 from __future__ import annotations
@@ -974,6 +975,38 @@ def _rollback(context: PlanContext) -> list[Task]:
     return []
 
 
+def _redeploy(context: PlanContext) -> list[Task]:
+    """REDEPLOY：派自动回灌执行器（五类来源中的三类自动、两类 dry-run）。
+
+    REDEPLOY 仍在 ``HANDOFF_PHASES``（人工回传产物的路径保留），本规划器只在
+    出口谓词给不出结论时被协调器调用——产物已在（人工先回灌或执行器已写）就不
+    派，交 RD 门禁判定；执行器成功过而产物仍不在，说明走了 dry-run/manual 通道，
+    重复派只会反复 dry-run，此时停留等人工按交接路径回灌。
+    """
+    if context.inputs.get("redeploy_result_present"):
+        return []
+    if context.done("redeploy.execute"):
+        return []
+    return [
+        context.task(
+            "redeploy.execute",
+            {
+                "round_no": context.round_no,
+                # 与 _rollback 同一先例：repo 取配置解析的产出，其余运行期事实
+                # 亦取 resolved——让提案复述会错，而错了的表现是命令失败
+                "repo_dir": _repo_root(context),
+                "serve_command": context.resolved.get("serve_command"),
+                "port": context.resolved.get("port"),
+                "env": context.resolved.get("env"),
+                "model_name": context.resolved.get("model_name"),
+                "soc": context.resolved.get("soc"),
+            },
+            resources=["service", "worktree"],
+            side_effects=["service_lifecycle", "workspace_write"],
+        )
+    ]
+
+
 def _close(context: PlanContext) -> list[Task]:
     """CLOSE：停止服务，释放卡与端口。
 
@@ -1038,5 +1071,6 @@ _HANDLERS = {
     pm.E2E_VALIDATE: _e2e_validate,
     pm.DECIDE: _decide,
     pm.ROLLBACK: _rollback,
+    pm.REDEPLOY: _redeploy,
     pm.CLOSE: _close,
 }

@@ -1,0 +1,771 @@
+"""回灌的执行器（REDEPLOY 阶段）——批次 5：五类来源矩阵 + 三层生效验证。
+
+**写侧替换，不是新契约。** 本执行器写的 ``round-N/redeploy_result.json`` 与 AI
+回传是同一文件、同一 schema、同一批消费方（RD 门禁的冻结、``_absorb_handoff``
+的转录、``validate_redeploy_result`` 的校验）——消费侧读的始终是那份文件，不
+关心谁写的，人工回灌依旧是合法路径（双轨）。开工前扫描的五条结论落在本模块：
+
+一、**双产出方要先后规则，不能"谁后写谁算"。** 执行器动笔之前若文件已在
+（人工先回灌），拒绝执行并报告冲突，由人工裁决哪个成立——静默覆盖任何一方
+都会让另一方的判断凭空消失。产物带 ``producer`` 字段（``executor`` /
+``handoff``），事后可查这份结论出自哪条通道。
+
+二、**三层的每一层都有独立于"执行器说了算"的观测。** 写的人与判的人合一后，
+"三项全真才允许 effective_verified=true" 那条校验对执行器产出退化为恒真——故
+验收落点在观测本身：``binary_mtime_ok`` 扫真实 mtime、``maps_path_ok`` 读
+``/proc/<pid>/maps``、``no_jit_fallback`` 发一次冒烟请求再查 serve.log。执行器
+只是把观测拼成结论，不是结论的来源。**观测不到即不通过**（与 ``_service_stable``
+"缺指标判不稳定"同一条纪律）：三层是 AND，"没测到"与"测到没有"必须同样挡住。
+
+三、**验证失败照写产物，不藏进任务错误。** ``applied=true`` 而
+``effective_verified=false`` 时照常落盘——RD-3 真 RD-5 假，阶段会走 ROLLBACK，
+那正是"验证没过就回退"的正确处置；写成任务失败反而把"改动已合入但未验证"
+这个危险的事实从产物里抹掉了。
+
+四、**五类来源的判定事实来自归因侧**（hotspots.json 里 selected 候选的
+``source``/``dsl``），缺这个事实时不猜——报"无法判定来源类别"交人工，与 soc
+取不到时的处置同一条纪律。
+
+五、**两类只 dry-run。** 独立 AscendC 工程与 CANN 内置是全矩阵里最重的两条
+路径（克仓、编译、可能改全局 ``opp/vendors``），自动执行的收益远小于把环境
+弄脏的代价——执行器为它们拼好命令写进 redeploy.log 后即交人工，按
+ascend-op-rebuild 的流程回灌并回传产物。这是分配风险，不是能力缺失。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+from msagent.tuner_orchestrator.executors.base import (
+    ERROR_BUILD,
+    ERROR_CONTRACT,
+    ERROR_ENVIRONMENT,
+    ExecutorDeps,
+    artifact,
+    failed,
+    succeeded,
+    torch_npu_candidates,
+    probe_torch_npu,
+)
+from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
+
+__all__ = [
+    "AUTO_CLASSES",
+    "CLASS_CANN_BUILTIN",
+    "CLASS_PYTHON_LAYER",
+    "CLASS_STANDALONE_ASCENDC",
+    "CLASS_TRITON_KERNEL",
+    "CLASS_VLLM_ASCEND_CSRC",
+    "MANUAL_CLASSES",
+    "classify",
+    "execute",
+    "plan_steps",
+    "register",
+]
+
+# 五类回灌来源（与落地计划"五类回灌来源的验证分档"一一对应）。
+CLASS_PYTHON_LAYER = "python_layer"  # vllm / vllm-ascend 的 .py 改动：重启即生效
+CLASS_TRITON_KERNEL = "triton_kernel"  # vllm-ascend Triton kernel：清 JIT 缓存 + 重启
+CLASS_VLLM_ASCEND_CSRC = "vllm_ascend_csrc"  # vllm-ascend csrc/（AscendC）：增量重编
+CLASS_STANDALONE_ASCENDC = "standalone_ascendc"  # 独立 AscendC 工程（仓外）：打包安装
+CLASS_CANN_BUILTIN = "cann_builtin"  # CANN 内置算子（ops-*）：最重路径
+
+# 自动执行的类。manual 两类只 dry-run（见模块 docstring 第五条）。
+AUTO_CLASSES = frozenset(
+    {CLASS_PYTHON_LAYER, CLASS_TRITON_KERNEL, CLASS_VLLM_ASCEND_CSRC}
+)
+MANUAL_CLASSES = frozenset({CLASS_STANDALONE_ASCENDC, CLASS_CANN_BUILTIN})
+
+# 芯片代际（e2e_config 的 soc）→ 编译架构（build_aclnn.sh / build.sh 的 --soc）。
+# **同一块芯片各仓叫法不同**：配置里是代际（a2/a3），编译脚本要家族级名
+# （ascend910b）。拿错的表现不是报错，是工具按默认代际编译出一份装不上的包。
+# 未知代际不猜，列出已知映射交人工。
+_SOC_FAMILY: dict[str, str] = {
+    "a2": "ascend910b",
+    "a3": "ascend910_93",
+    "310p": "ascend310p",
+}
+
+# serve.log 里 JIT 回退的错误标记（三层验证的第三层查的就是它们）。重启后的
+# 首轮请求出现任意一个，都说明新算子没被加载、回退到了 JIT 兜底——改动没生效。
+JIT_FALLBACK_MARKERS = ("207000", "Custom hand fail")
+
+# 服务重启的默认等待上限（模型加载通常需数分钟；与 rollback 同款缺省）
+_HEALTH_TIMEOUT_SEC = 900.0
+
+# 冒烟请求的上限：清缓存后的首轮请求会触发 JIT 编译，比常规请求慢得多
+_SMOKE_TIMEOUT_SEC = 300.0
+
+# _fresh_files 的扫描护栏：site-packages 一类根目录可能非常大，超限即停
+# （该层验证会如实记 False，而不是无限扫下去）
+_MAX_SCAN_ENTRIES = 20000
+
+
+def classify(source: Any, dsl: Any) -> tuple[str, str]:
+    """按 selected 候选的 source/dsl 定回灌类别。
+
+    入：``source``（vllm-ascend | vllm | cann）、``dsl``（ascendc | triton | torch）。
+    出：``(类别, 说明)``；判不出时类别为空串、说明给出原因，由调用方拦下交人工。
+
+    矩阵按归因侧既有交付选路径，**缺事实或组合不合法不猜**——与 soc 取不到时的
+    处置同一条纪律。
+    """
+    src = str(source or "").strip()
+    dialect = str(dsl or "").strip()
+    if not src or not dialect:
+        return "", (
+            f"候选缺 source/dsl 判定事实（source={source!r}, dsl={dsl!r}）——"
+            "无法判定来源类别，回灌路径不能猜。请核对 hotspots.json 里 selected "
+            "候选的两项字段"
+        )
+    if src == "cann":
+        if dialect != "ascendc":
+            return "", (
+                f"CANN 来源配了 dsl={dialect!r}——CANN 算子库只有 AscendC 实现，"
+                "这个组合要么归因有误要么字段写错，不猜"
+            )
+        # 独立工程与内置算子的 build 命令同型（build.sh --pkg），差别在仓的形态；
+        # 细分在 execute 里按 source_path 的实测形态做，这里先给出大类
+        return CLASS_CANN_BUILTIN, "CANN 算子库（ops-*）链路"
+    if src in ("vllm", "vllm-ascend"):
+        if dialect == "ascendc":
+            if src != "vllm-ascend":
+                return "", (
+                    f"source={src!r} 配 dsl=ascendc——vllm 主仓没有 AscendC 域，"
+                    "AscendC 实现只在 vllm-ascend/csrc 或 CANN 仓里"
+                )
+            return CLASS_VLLM_ASCEND_CSRC, "vllm-ascend csrc/（AscendC）链路"
+        if dialect == "triton":
+            return CLASS_TRITON_KERNEL, "Triton kernel：清 JIT 缓存 + 重启"
+        if dialect == "torch":
+            return CLASS_PYTHON_LAYER, f"{src} 的 Python 层改动：重启即生效"
+        return "", f"不认识的 dsl={dialect!r}——词表外不猜"
+    return "", f"不认识的 source={src!r}——词表外不猜"
+
+
+def plan_steps(
+    cls: str,
+    *,
+    op: str,
+    repo: str,
+    arch: str,
+) -> list[dict[str, Any]]:
+    """出某类来源的回灌步骤序列（纯拼装，不执行）。
+
+    入：``cls`` 类别、``op`` 算子名、``repo`` 代码仓根、``arch`` 编译架构
+    （家族级，如 ascend910b）。出：步骤列表，每项含 ``step``（步骤名）、
+    ``argv``（外部命令，``<skill>`` 为 skill 根的占位；内部动作为 None）、
+    ``note``（这一步在干什么、为什么必须）。
+
+    命令矩阵与 ascend-op-rebuild 的两条链路一一对应。dry-run 与真执行共用这一份
+    拼装——拼装逻辑写两遍，就会漂成"plan 里说的和执行的不是一件事"。
+    """
+    steps: list[dict[str, Any]] = [
+        {
+            "step": "verify_change",
+            "argv": None,
+            "note": f"确认工作树带着 {op} 的改动（改动不在源码树就不编译——增量"
+            "编译会判无改动，旧产物被误当新产物）",
+        }
+    ]
+    if cls == CLASS_PYTHON_LAYER:
+        steps.append(
+            {
+                "step": "restart_service",
+                "argv": None,
+                "note": "纯 .py 改动无编译产物，重启服务加载新实现",
+            }
+        )
+    elif cls == CLASS_TRITON_KERNEL:
+        steps.append(
+            {
+                "step": "clean_jit_cache",
+                "argv": [
+                    "python3",
+                    "<skill>/vllm-operator-e2e-test/scripts/check_triton_cache.py",
+                    "--clean",
+                    "--yes",
+                ],
+                "note": "清 Triton-Ascend JIT 缓存——不清则旧 CCE 二进制污染重编译、"
+                "改动不生效且不报错（--yes 跳过交互确认，脚本自身可非交互运行）",
+            }
+        )
+        steps.append(
+            {
+                "step": "restart_service",
+                "argv": None,
+                "note": "重启服务，首轮请求重新 JIT 编译新 kernel",
+            }
+        )
+    elif cls == CLASS_VLLM_ASCEND_CSRC:
+        steps.append(
+            {
+                "step": "build_aclnn",
+                "argv": ["bash", f"{repo}/csrc/build_aclnn.sh", repo, arch],
+                "note": "csrc 增量重编（首选，快；完整重建 pip install -e . 兜底）——"
+                "产物落在 Python 包内",
+            }
+        )
+        steps.append(
+            {
+                "step": "restart_service",
+                "argv": None,
+                "note": "重启服务加载新算子库",
+            }
+        )
+    else:  # standalone_ascendc / cann_builtin
+        steps.append(
+            {
+                "step": "resolve_cann_version",
+                "argv": [
+                    "python3",
+                    "<skill>/ascend-op-rebuild/scripts/resolve_cann_version.py",
+                ],
+                "note": "读本机 CANN 版本并匹配 ops-* 配套分支（精确/模糊/无匹配"
+                "三档防呆，禁用 master）",
+            }
+        )
+        steps.append(
+            {
+                "step": "build_ops_pkg",
+                "argv": ["bash", "build.sh", "--pkg", f"--soc={arch}", f"--ops={op}"],
+                "note": "单算子编译出 CANN 自定义算子 .run 包（cwd 为 ops-* 仓根）",
+            }
+        )
+        steps.append(
+            {
+                "step": "install_pkg",
+                "argv": None,
+                "note": ".run 包隔离安装（--install-path）——装全局 opp/vendors 影响"
+                "该环境所有进程，必须先向用户说明并确认",
+            }
+        )
+        steps.append(
+            {
+                "step": "restart_service",
+                "argv": None,
+                "note": "重启服务（环境变量指向隔离安装目录）",
+            }
+        )
+    steps.append(
+        {
+            "step": "verify_effective",
+            "argv": None,
+            "note": "三层生效验证：产物 mtime / /proc/<pid>/maps / 首轮无 JIT 回退",
+        }
+    )
+    return steps
+
+
+def _json_or_none(path: Path) -> Any:
+    """入：``path`` JSON 文件。出：解析结果；不可读或非 JSON 时为 None。"""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _selected_candidate(run_dir: Path, round_no: int) -> dict[str, Any] | None:
+    """入：run 目录与轮号。出：hotspots.json 里 status=selected 的候选。
+
+    一个 selected 是归因侧的既有契约（一轮只允许一个）；取不到或多个都返回
+    None，由调用方按"缺判定事实"处置——不取第一个凑数。
+    """
+    hotspots = _json_or_none(run_dir / f"round-{round_no}" / "hotspots.json")
+    if not isinstance(hotspots, dict):
+        return None
+    candidates = [c for c in hotspots.get("candidates") or [] if isinstance(c, dict)]
+    selected = [c for c in candidates if c.get("status") == "selected"]
+    return selected[0] if len(selected) == 1 else None
+
+
+def _is_standalone_project(path: str) -> bool:
+    """入：候选的 source_path。出：是否带 build.sh 的独立 AscendC 工程。
+
+    判据是 ascend-op-rebuild 第 1 步的定位规则：仓库根下有 ``build.sh`` 且含
+    ``op_host/``——这是 git 与目录形态的事实，不是路径约定。向上找的过程里撞到
+    ``.git`` 或 ``csrc/`` 即止：那是 vllm-ascend 形态的仓根，再往上就出工程了。
+    """
+    if not path:
+        return False
+    root = Path(path)
+    while root != root.parent:
+        if (root / "build.sh").is_file() and (root / "op_host").is_dir():
+            return True
+        if (root / ".git").exists() or (root / "csrc").is_dir():
+            return False
+        root = root.parent
+    return False
+
+
+def _fresh_files(roots: list[Path], name_part: str, since_ts: float) -> list[Path]:
+    """在若干根目录下找 mtime 不早于 ``since_ts`` 且路径含 ``name_part`` 的文件。
+
+    入：``roots`` 待扫根目录（不存在的跳过）、``name_part`` 路径须包含的算子名、
+    ``since_ts`` 时间下限（回灌开始时刻）。出：命中的文件列表。
+
+    扫描带护栏上限：site-packages 一类根目录可能非常大，超限即停——该层验证
+    会如实记 False（观测不到即不通过），而不是无限扫下去。
+    """
+    found: list[Path] = []
+    scanned = 0
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in root.rglob("*"):
+            scanned += 1
+            if scanned > _MAX_SCAN_ENTRIES:
+                return found
+            try:
+                if path.is_file() and path.stat().st_mtime >= since_ts:
+                    if name_part in str(path):
+                        found.append(path)
+            except OSError:
+                continue
+    return found
+
+
+def _triton_cache_dirs() -> list[Path]:
+    """Triton-Ascend JIT 缓存的可能位置（与 check_triton_cache.py 同一张表）。"""
+    dirs: list[Path] = []
+    env = os.environ.get("TRITON_CACHE_DIR")
+    if env:
+        dirs.append(Path(env).expanduser())
+    dirs.append(Path.home() / ".triton" / "cache")
+    dirs.append(Path.home() / ".cache" / "triton-ascend")
+    return [d for d in dirs if d.is_dir()]
+
+
+def _maps_contains(pid: int, substrings: list[str]) -> tuple[bool, str]:
+    """读 ``/proc/<pid>/maps``，看加载路径是否落在期望的实现里。
+
+    入：``pid`` 服务进程号、``substrings`` 期望出现的路径片段（命中任一即可）。
+    出：``(是否命中, 说明)``。读不到（非 Linux、进程不在）即不通过并说明——
+    **"没测到"不等于"测到没有"，但三层是 AND，两者必须同样挡住**。
+    """
+    try:
+        maps = Path(f"/proc/{pid}/maps").read_text(encoding="utf-8")
+    except OSError as exc:
+        return False, f"读不到 /proc/{pid}/maps（{exc}）——该层无从验证"
+    for fragment in substrings:
+        if fragment and fragment in maps:
+            return True, f"maps 含 {fragment}"
+    present = "、".join(s for s in substrings if s) or "（无期望片段）"
+    return False, f"maps 中未见期望的加载路径：{present}"
+
+
+def _serve_log_since_restart(log_path: Path) -> str | None:
+    """serve.log 里最近一次重启标记之后的文本。
+
+    入：``log_path`` 服务日志路径。出：重启之后的文本；日志缺失或没有重启标记
+    （无法划窗口）时为 None——窗口划不出就不能把旧日志的错误算到本次头上，
+    也不能反过来把旧日志的干净当成本次的干净。
+    """
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    marker = text.rfind("=== start ")
+    if marker < 0:
+        return None
+    return text[marker:]
+
+
+def _vllm_ascend_pkg_dir(deps: ExecutorDeps, resolved: dict[str, Any]) -> str:
+    """定位 vllm_ascend 包目录（二进制的落点与 maps 的期望路径都要它）。
+
+    用装着 torch_npu 的解释器问 import——**不能用当前进程的解释器**（控制面
+    装在隔离环境里，那里没有 vllm_ascend）。定位不到返回空串，相关观测按
+    "量不到"处置，不猜路径。
+    """
+    code = "import vllm_ascend, os; print(os.path.dirname(vllm_ascend.__file__))"
+    for interpreter in torch_npu_candidates(resolved):
+        if not probe_torch_npu(deps, interpreter):
+            continue
+        returncode, stdout, _ = deps.scripts._executor(  # noqa: SLF001 - 探测非 skill 脚本
+            [interpreter, "-c", code], cwd=None, env=None, timeout=120
+        )
+        location = (stdout or "").strip().splitlines()[-1].strip() if stdout else ""
+        if returncode == 0 and location:
+            return location
+    return ""
+
+
+def _log_steps(log_path: Path, cls: str, steps: list[dict[str, Any]], note: str) -> None:
+    """把步骤序列与说明追加进 redeploy.log（RD-2 的产出方，dry-run 亦写）。"""
+    lines = [
+        f"\n=== redeploy（{cls}）{time.strftime('%Y-%m-%d %H:%M:%S')} ===",
+        f"# {note}",
+    ]
+    for item in steps:
+        argv = (
+            " ".join(str(a) for a in item["argv"])
+            if item.get("argv")
+            else "（控制面内部动作）"
+        )
+        lines.append(f"[{item['step']}] {argv}")
+        lines.append(f"    {item['note']}")
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write("\n".join(lines) + "\n")
+    except OSError:
+        pass  # 日志写不进不阻止主流程；RD-2 会如实反映它的缺失
+
+
+def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """执行回灌：按候选来源选链路，编译/清缓存/重启后做三层生效验证。
+
+    入：``context.task.params`` 支持 ``round_no``（定位产物目录）、``repo_dir``
+    （代码仓根，缺省取配置解析的 ``vllm_ascend_root``）、``serve_command``/
+    ``port``/``env``/``model_name``/``soc``（重启与冒烟用，缺省取已解析配置）、
+    ``dry_run``（只拼命令写日志，不执行且不写产物）。
+    出：成功时产物为 ``round-N/redeploy_result.json`` 与 ``round-N/redeploy.log``；
+    manual 两类与 dry-run 成功时只写日志（指标带 ``manual_required``/``dry_run``），
+    交人工按 ascend-op-rebuild 流程回灌后回传产物。
+    """
+    params: dict[str, Any] = context.task.params
+    round_no = int(params.get("round_no") or 0)
+    if round_no <= 0:
+        return failed("缺少轮号，无法定位回灌产物目录", ERROR_CONTRACT)
+
+    round_dir = deps.run_dir / f"round-{round_no}"
+    result_path = round_dir / "redeploy_result.json"
+    log_path = round_dir / "redeploy.log"
+
+    # 结论一：双产出方冲突——文件已在（人工先回灌）就拒绝执行，不抢写
+    if result_path.exists():
+        existing = _json_or_none(result_path)
+        producer = (
+            str(existing.get("producer") or "handoff")
+            if isinstance(existing, dict)
+            else "未知"
+        )
+        return failed(
+            f"round-{round_no}/redeploy_result.json 已在（producer={producer}）——"
+            "人工回传与执行器两个产出方不可相互覆盖，谁的结论成立由人工裁决。"
+            "若确认弃用现有产物，先移走该文件再重派本任务",
+            ERROR_CONTRACT,
+        )
+
+    # 结论四：来源判定事实来自归因侧，缺了不猜
+    candidate = _selected_candidate(deps.run_dir, round_no)
+    if candidate is None:
+        return failed(
+            f"round-{round_no}/hotspots.json 里取不到唯一的 selected 候选——"
+            "回灌来源（source/dsl）是它的判定事实，缺了不猜，请先核对归因产物",
+            ERROR_CONTRACT,
+        )
+    op = str(candidate.get("op") or "")
+    if not op:
+        return failed("selected 候选缺算子名（op）——无从定位产物与编译目标", ERROR_CONTRACT)
+
+    cls, cls_detail = classify(candidate.get("source"), candidate.get("dsl"))
+    if not cls:
+        return failed(cls_detail, ERROR_CONTRACT)
+    # 独立 AscendC 工程的细分：source_path 的仓形态带 build.sh + op_host 即是
+    if cls == CLASS_CANN_BUILTIN and _is_standalone_project(
+        str(candidate.get("source_path") or "")
+    ):
+        cls = CLASS_STANDALONE_ASCENDC
+
+    resolved = _json_or_none(deps.run_dir / "baseline" / "resolved.json")
+    if not isinstance(resolved, dict):
+        resolved = {}
+
+    repo = str(params.get("repo_dir") or resolved.get("vllm_ascend_root") or "")
+    if not repo:
+        return failed(
+            "取不到代码仓根（配置解析的 vllm_ascend_root 与任务参数都没有）——"
+            "改动不在可定位的源码树里，回灌无从做起",
+            ERROR_CONTRACT,
+        )
+
+    soc = str(params.get("soc") or resolved.get("soc") or "").strip()
+    arch = _SOC_FAMILY.get(soc, "")
+    needs_arch = cls in (
+        CLASS_VLLM_ASCEND_CSRC,
+        CLASS_STANDALONE_ASCENDC,
+        CLASS_CANN_BUILTIN,
+    )
+    if needs_arch and not arch:
+        known = "、".join(f"{k}→{v}" for k, v in _SOC_FAMILY.items())
+        return failed(
+            f"芯片代际 {soc!r} 换算不出编译架构（已知映射：{known}）——同一块芯片"
+            "各仓叫法不同，拿错会静默按默认代际编译，不猜。请在 e2e_config.yaml "
+            "配对 soc",
+            ERROR_CONTRACT,
+        )
+
+    steps = plan_steps(cls, op=op, repo=repo, arch=arch)
+
+    # dry-run（显式要求，或 manual 两类的固有行为）：拼好命令写日志即止
+    if params.get("dry_run") or cls in MANUAL_CLASSES:
+        manual = cls in MANUAL_CLASSES and not params.get("dry_run")
+        reason = (
+            "dry-run（显式要求）：只拼命令不执行，不写 redeploy_result.json"
+            if not manual
+            else "该类来源未开自动执行（独立工程/CANN 内置是全矩阵最重的路径，"
+            "自动执行的收益远小于把环境弄脏的代价）——请按 ascend-op-rebuild "
+            "流程人工回灌，完成后回传 redeploy_result.json（回传契约未撤）"
+        )
+        _log_steps(log_path, cls, steps, reason)
+        return succeeded(
+            artifacts=[
+                artifact(log_path.relative_to(deps.run_dir).as_posix(), "redeploy")
+            ],
+            metrics={
+                "redeploy_class": cls,
+                "dry_run": True,
+                "manual_required": manual,
+                "steps": [item["step"] for item in steps],
+            },
+        )
+
+    # ---------------- 自动执行（python / triton / csrc 三类） ----------------
+    from msagent.tuner_orchestrator.executors import patch as pt
+
+    start_ts = time.time()
+
+    # 步骤 1：改动在源码树里（不在就不编译——增量编译判无改动，旧产物被误当新产物）
+    kind, root = pt.classify_tree(deps, repo)
+    if kind in (pt.TREE_MISSING, pt.TREE_NOT_GIT):
+        return failed(
+            f"{repo} 不是可回灌的 git 工作树（{root}）——改动与回退都无从谈起",
+            ERROR_ENVIRONMENT,
+        )
+    status = pt.tree_status(deps, repo)
+    if not (status.modified or status.untracked):
+        return failed(
+            f"工作树没有任何改动——调优的 diff 不在 {repo} 里（可能在别的 checkout "
+            "或没保存）。此时编译会判无改动、旧产物被误当新产物，故不继续。"
+            "先定位改动实际落在哪",
+            ERROR_ENVIRONMENT,
+        )
+
+    # 步骤 2（triton）：清 JIT 缓存
+    if cls == CLASS_TRITON_KERNEL:
+        result = deps.scripts.run(
+            "vllm-operator-e2e-test",
+            "check_triton_cache.py",
+            ["--clean", "--yes"],
+            timeout_sec=300,
+            log_path=log_path,
+        )
+        if not result.ok:
+            return failed(
+                f"清 Triton JIT 缓存失败：{result.error_summary()}——不清缓存则旧 "
+                "CCE 二进制污染重编译，改动不生效且不报错",
+                ERROR_ENVIRONMENT,
+            )
+
+    # 步骤 2（csrc）：增量重编
+    if cls == CLASS_VLLM_ASCEND_CSRC:
+        build = deps.scripts.run_command(
+            ["bash", f"{repo}/csrc/build_aclnn.sh", repo, arch],
+            cwd=Path(repo),
+            timeout_sec=1800,
+        )
+        if not build.ok:
+            return failed(f"csrc 增量重编失败：{build.error_summary()}", ERROR_BUILD)
+
+    # 步骤 3：重启服务（旧进程仍加载着旧实现，不重启测的还是旧代码）
+    manager = deps.service_manager()
+    old_pid = manager.read_pid()
+    serve_command = params.get("serve_command") or resolved.get("serve_command")
+    port = int(params.get("port") or resolved.get("port") or 0)
+    if not isinstance(serve_command, list) or not serve_command or port <= 0:
+        return failed(
+            "重启服务缺启动命令或端口（resolved 的 serve_command/port）——"
+            "不重启则服务加载的还是旧实现",
+            ERROR_CONTRACT,
+        )
+    if manager.is_running():
+        manager.stop()
+    handle = manager.start(
+        list(serve_command),
+        port=port,
+        env=resolved.get("env") if isinstance(resolved.get("env"), dict) else None,
+    )
+    if not manager.wait_healthy(
+        port, timeout_sec=float(params.get("health_timeout_sec", _HEALTH_TIMEOUT_SEC))
+    ):
+        manager.stop()
+        return failed("回灌后服务未能就绪，已终止", ERROR_ENVIRONMENT)
+
+    # 步骤 4：三层生效验证——每层都是独立观测，执行器只拼结论。
+    # **冒烟在前**：Triton 的新缓存条目正是首轮请求触发的 JIT 编译写出的，
+    # 先扫后冒烟会扫不到该层的证据。
+    notes: list[str] = []
+    verification: dict[str, bool] = {}
+
+    # 第三层 no_jit_fallback：一次冒烟请求后 serve.log（重启之后那段）无 JIT 回退标记
+    smoke_note = ""
+    smoke_ok = False
+    model_name = str(
+        params.get("model_name")
+        or resolved.get("model_name")
+        or resolved.get("served_model_name")
+        or resolved.get("model")
+        or ""
+    )
+    if deps.http_json is not None:
+        code, body = deps.http_json(
+            "GET", f"http://127.0.0.1:{port}/v1/models", None, _SMOKE_TIMEOUT_SEC
+        )
+        if code == 200 and not model_name:
+            try:
+                data = json.loads(body)
+                model_name = str((((data or {}).get("data") or [{}])[0]).get("id") or "")
+            except (ValueError, IndexError, AttributeError):
+                model_name = ""
+        if model_name:
+            code, _ = deps.http_json(
+                "POST",
+                f"http://127.0.0.1:{port}/v1/completions",
+                {"model": model_name, "prompt": "hi", "max_tokens": 1, "temperature": 0},
+                _SMOKE_TIMEOUT_SEC,
+            )
+            smoke_ok = code == 200
+            smoke_note = f"冒烟请求（model={model_name}）→ HTTP {code}"
+        else:
+            smoke_note = "取不到 model 名（/v1/models 未返回可用 id）——冒烟请求发不出"
+    else:
+        smoke_note = "HTTP 通道不可用——冒烟请求发不出"
+    log_tail = _serve_log_since_restart(manager.log_path)
+    if log_tail is None:
+        verification["no_jit_fallback"] = False
+        smoke_note += "；serve.log 无重启标记，验证窗口划不出"
+    else:
+        hit = [m for m in JIT_FALLBACK_MARKERS if m in log_tail]
+        verification["no_jit_fallback"] = smoke_ok and not hit
+        if hit:
+            smoke_note += f"；serve.log 出现 JIT 回退标记：{'、'.join(hit)}"
+    notes.append(smoke_note)
+
+    # 第一层 binary_mtime_ok：生效载体新鲜。逐类各有一条独立证据：triton 查
+    # JIT 缓存新条目；csrc 查仓内构建目录与包内 op_impl 的新文件；python 无
+    # 编译产物，以"服务进程是回灌之后新起的"为证。
+    binaries: list[dict[str, Any]] = []
+    pkg_dir = _vllm_ascend_pkg_dir(deps, resolved)
+    if cls == CLASS_PYTHON_LAYER:
+        verification["binary_mtime_ok"] = bool(handle.pid) and (
+            old_pid is None or handle.pid != old_pid
+        )
+        notes.append(
+            "python 层无编译产物：以服务进程为回灌后新起为该层证据"
+            f"（old_pid={old_pid} → new_pid={handle.pid}）"
+        )
+    else:
+        if cls == CLASS_TRITON_KERNEL:
+            roots = _triton_cache_dirs()
+        else:
+            roots = [Path(repo) / "csrc", Path(repo) / "build"]
+            if pkg_dir:
+                roots.append(Path(pkg_dir) / "op_impl")
+        fresh = _fresh_files(roots, op, start_ts)
+        verification["binary_mtime_ok"] = bool(fresh)
+        notes.append(
+            f"扫描 {[str(r) for r in roots]} 中 mtime≥回灌起点且路径含 {op!r} 的文件："
+            f"{len(fresh)} 个"
+        )
+        from msagent.tuner_orchestrator.state.artifacts import sha256_of
+
+        for path in fresh[:20]:
+            entry: dict[str, Any] = {"path": str(path)}
+            try:
+                entry["mtime"] = path.stat().st_mtime
+                entry["sha256"] = sha256_of(path)
+            except OSError:
+                pass
+            binaries.append(entry)
+
+    # 第二层 maps_path_ok：/proc/<pid>/maps 指向本 run 的实现（包目录或源码仓）
+    verification["maps_path_ok"], maps_note = _maps_contains(
+        handle.pid, [pkg_dir, repo]
+    )
+    notes.append(f"maps 检查（期望含 {pkg_dir or repo}）：{maps_note}")
+
+    effective_verified = all(
+        verification.get(key) is True
+        for key in ("binary_mtime_ok", "maps_path_ok", "no_jit_fallback")
+    )
+
+    # 结论三：验证失败照写产物（applied=true, effective_verified=false）——
+    # RD-3 真 RD-5 假会走 ROLLBACK，这正是"验证没过就回退"的处置
+    from msagent.tuner_orchestrator.state import observe, schema
+
+    observed = observe.observe(deps.run_dir, repo_dir=repo)
+    rollback_path = {
+        CLASS_PYTHON_LAYER: f"git -C {repo} checkout -- . 后重启服务（.py 改动无编译产物）",
+        CLASS_TRITON_KERNEL: f"git -C {repo} checkout -- . 后重启服务（首轮重新 JIT 编译）",
+        CLASS_VLLM_ASCEND_CSRC: f"git -C {repo} checkout -- . 后重编（csrc/build_aclnn.sh）并重启服务",
+    }.get(cls, "见 ascend-op-rebuild 关键纪律（隔离安装删目录 / 全局安装恢复备份）")
+    payload = {
+        "round": round_no,
+        "applied": True,
+        "effective_verified": effective_verified,
+        "source": candidate.get("source"),
+        "rollback_path": rollback_path,
+        "verification": verification,
+        "producer": "executor",
+        "redeploy_class": cls,
+        "repo": repo,
+        "commit": observed.get("commit"),
+        "diff_sha256": observed.get("diff_sha256"),
+        "service_pid": handle.pid,
+        "service_port": port,
+        "binaries": binaries,
+    }
+
+    # 写侧自检：执行器产出也过同一把 schema 尺——不合规的产物写出去，等于把
+    # 校验的分量从"拦住错误"降级成"拦住别人"
+    errors, _ = schema.validate_redeploy_result(
+        payload, path=f"round-{round_no}/redeploy_result.json", round_no=round_no
+    )
+    if errors:
+        return failed(
+            "执行器拼出的回灌产物不合规（写侧自检）："
+            + "；".join(str(e) for e in errors),
+            ERROR_CONTRACT,
+        )
+
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    result_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    _log_steps(
+        log_path,
+        cls,
+        steps,
+        "已执行；三层验证："
+        + "；".join(f"{k}={v}" for k, v in verification.items())
+        + "（"
+        + "；".join(notes)
+        + "）",
+    )
+
+    rel = result_path.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[
+            artifact(rel, "redeploy"),
+            artifact(log_path.relative_to(deps.run_dir).as_posix(), "redeploy"),
+        ],
+        metrics={
+            "redeploy_class": cls,
+            "effective_verified": effective_verified,
+            **verification,
+        },
+        evidence=[
+            {"path": rel, "fields": ["applied", "effective_verified", "verification"]}
+        ],
+    )
+
+
+def register(registry: Any, deps: ExecutorDeps) -> None:
+    """入：``registry`` 执行器注册表、``deps`` 共用依赖。出：无（登记本模块的动作）。"""
+    registry.register("redeploy.execute", lambda ctx: execute(ctx, deps))
