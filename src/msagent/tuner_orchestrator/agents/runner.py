@@ -60,6 +60,39 @@ def build_runner(*, working_dir: Path | None = None) -> reg.AgentRunner:
     return _runner
 
 
+class _AgentBudgetSpent(Exception):
+    """调起的时间预算耗尽（或单步挂死到预算线）。由 ``run_agent`` 归一为失败。"""
+
+
+async def _ainvoke_within_deadline(
+    graph: Any, payload: Any, config: dict[str, Any], context: Any, deadline: float | None
+) -> Any:
+    """带预算的 ``ainvoke``：预算到了就杀，不陪挂。
+
+    入：``graph``、``payload``、``config``、``context`` 同 ``ainvoke``；
+    ``deadline`` ``time.monotonic`` 基准的截止时刻，None 即无时间预算
+    （仅 max_turns 一层护栏）。
+    出：``ainvoke`` 的返回；预算耗尽/超时抛 :class:`_AgentBudgetSpent`。
+
+    ``deadline`` 由 ``AgentRequest`` 带进来（``run(deadline=...)`` 的循环预算），
+    此前它传了却没人消费——单次 chat 请求挂死在代理层时 ``ainvoke`` 无超时，
+    整个调起陪挂（真机：GLM 代理间歇挂死 26min，CPU 8s 挂起，杀进程重试又
+    挂在下一个请求上）。与 ``_run_critic`` 的 ``wait_for`` 同一条纪律，两条路
+    不另造一套超时语义。审批应答轮的 ``ainvoke`` 同样要走这里。
+    """
+    if deadline is None:
+        return await graph.ainvoke(payload, config, context=context)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _AgentBudgetSpent
+    try:
+        return await asyncio.wait_for(
+            graph.ainvoke(payload, config, context=context), timeout=remaining
+        )
+    except asyncio.TimeoutError:
+        raise _AgentBudgetSpent from None
+
+
 async def run_agent(
     request: reg.AgentRequest, *, working_dir: Path
 ) -> reg.AgentOutcome:
@@ -79,6 +112,8 @@ async def run_agent(
 
     before = _channel_counts(request.channel)
     approved_commands: list[str] = []
+    if request.deadline is not None and time.monotonic() > request.deadline:
+        return reg.AgentOutcome(ok=False, error="调起前时间预算已耗尽——不再建图起会话")
     try:
         graph, cleanup = await _create_graph(agent_name, working_dir)
     except Exception as exc:
@@ -104,7 +139,9 @@ async def run_agent(
         }
         # 绑定必须在建图之后：``create_graph`` 结束时会重写那份目录，先绑会被覆盖
         with _catalog_binding(catalog):
-            result = await graph.ainvoke(payload, config, context=context)
+            result = await _ainvoke_within_deadline(
+                graph, payload, config, context, request.deadline
+            )
             # 审批中断的自动应答。**auto-agent 是无人值守的**，而 HITL 中间件会在
             # execute 类工具前挂起等一个永远不会来的人——真机验出的后果：agent 从没
             # 能执行过任何命令（连统计 shape 分布都做不了），会话以 Interrupt 挂起
@@ -128,6 +165,24 @@ async def run_agent(
                     auto_approved=approved_commands,
                 )
         turns = len(result.get("messages", []) or []) if isinstance(result, dict) else 0
+    except _AgentBudgetSpent:
+        # 预算耗尽/单步挂死到线：与其它失败同一条归一（不抛、退回人工），但文案
+        # 单列——排查方向完全不同（预算与代理异常 vs 图执行缺陷）
+        counts = _delta(before, _channel_counts(request.channel))
+        return reg.AgentOutcome(
+            ok=False,
+            error=(
+                "调起达时间预算被截断（若发生在首轮请求，多半是代理/网关挂死——"
+                "预算这层是挂死时唯一会到期的护栏；详见 stop_reason=budget_exhausted）"
+            ),
+            # turns 留空：与异常路径同理，"没跑"与"跑了很久被截断"的处置不同
+            turns=None,
+            intents=counts["intents"],
+            accepted=counts["accepted"],
+            denied=counts["denied"],
+            # 放行账照带：截断前已批准并执行的命令不能从审计面上消失
+            auto_approved=approved_commands,
+        )
     except Exception as exc:
         counts = _delta(before, _channel_counts(request.channel))
         return reg.AgentOutcome(
@@ -256,7 +311,10 @@ async def _resolve_approvals(
             resume[interrupt.id] = {"decisions": decisions}
 
         payload: Any = list(resume.values())[0] if len(resume) == 1 else resume
-        result = await graph.ainvoke(Command(resume=payload), config, context=context)
+        # 应答轮与主流程同一条预算线：挂死在应答请求上同样要被截断
+        result = await _ainvoke_within_deadline(
+            graph, Command(resume=payload), config, context, request.deadline
+        )
 
 
 def _pending_interrupts(result: Any) -> list[Any]:
