@@ -349,10 +349,13 @@ def validate_round(
     return errors, warnings
 
 
-def validate_hotspots(data: Any, *, path: str) -> tuple[list[FieldError], list[str]]:
+def validate_hotspots(
+    data: Any, *, path: str, round_no: int | None = None
+) -> tuple[list[FieldError], list[str]]:
     """校验 ``round-N/hotspots.json``（归因阶段的候选池载体）。
 
-    入：``data`` 解析后的 JSON 对象、``path`` 相对路径（错误定位用）。
+    入：``data`` 解析后的 JSON 对象、``path`` 相对路径（错误定位用）、
+    ``round_no`` 目录轮号（None 则不比对——谓词层历来只传前两者，行为不变）。
     出：``(错误列表, 告警列表)``。
     校验重点与 round-N.json 一致——**形式完好、来源可溯**：字段齐备、词表合法、
     selected 候选的 shape 清单非空、一轮只允许一个 selected；"选得对不对"不在
@@ -371,14 +374,7 @@ def validate_hotspots(data: Any, *, path: str) -> tuple[list[FieldError], list[s
             warnings,
         )
 
-    if "round" not in data:
-        errors.append(FieldError(path, "round", "缺失（必填）"))
-    elif not isinstance(data["round"], int) or isinstance(data["round"], bool):
-        errors.append(
-            FieldError(
-                path, "round", f"类型应为整数，实际为 {type(data['round']).__name__}"
-            )
-        )
+    _check_round_field(data, path=path, round_no=round_no, errors=errors)
 
     candidates = data.get("candidates")
     if "candidates" not in data:

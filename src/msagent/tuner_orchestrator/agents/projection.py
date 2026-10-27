@@ -98,6 +98,9 @@ class StateProjection:
     expected_product: str = ""
     required_fields: tuple[str, ...] = ()
     product_present: bool = False
+    # **本阶段期望产物**的校验错误（随阶段取产物，不是盘上随便哪份）；产物读不出
+    # 或解析不了时也是这里的条目——product_present 与 schema_errors 合起来才能
+    # 如实区分"没交 / 交了没过 / 交了但文件是坏的"三种盘面
     schema_errors: tuple[str, ...] = ()
     proposable: tuple[str, ...] = ()
     # 可用事实
@@ -209,7 +212,27 @@ def project(
     )
 
     if proj.expected_product:
-        proj.product_present = (run_dir / proj.expected_product).exists()
+        # 产物在盘上时顺手校验（真机 #2）：三个交接产物此前只有 hotspots 的错误
+        # 进得了 agent 视图，tuning_result / redeploy_result 已落回但不合规时，
+        # 交付一节会照"校验通过"陈述——比不说话更糟，resume 弹回后它手里没有
+        # 字段级错误。校验器经 handoff 契约表分发，与谓词层同源，两处不会各判各的。
+        product = run_dir / proj.expected_product
+        proj.product_present = product.exists()
+        if proj.product_present:
+            try:
+                data = json.loads(product.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                # 读不出/解析不了的文件同样不能报"校验通过"——那等于让 agent 对着
+                # 一份坏文件直接 resume 再撞一次门。ValueError 罩住 JSONDecodeError
+                # 与编码错误两类。
+                proj.schema_errors = (
+                    f"{proj.expected_product} 无法读取或解析为 JSON：{exc}",
+                )
+            else:
+                errors, _ = handoff.validate_product(
+                    phase, data, path=proj.expected_product, round_no=round_no
+                )
+                proj.schema_errors = tuple(errors)
 
     manifest = _json(round_dir / "profile_manifest.json")
     if manifest:
@@ -232,7 +255,6 @@ def project(
             ),
             None,
         )
-        proj.schema_errors = _schema_errors(hotspots, round_no)
 
     proj.rounds = _rounds(run_dir, round_no)
     proj.effective = _json(run_dir / "state" / "effective_state.json")
@@ -454,19 +476,6 @@ def _candidate(raw: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
         }
     )
     return summary
-
-
-def _schema_errors(hotspots: dict[str, Any], round_no: int) -> tuple[str, ...]:
-    """入：``hotspots`` 候选池、``round_no`` 轮号。出：其校验错误（文本）。
-
-    产物已落回而不合规时，提示词要把具体字段错误带上——否则 AI 只看到"仍在等你"。
-    """
-    from msagent.tuner_orchestrator.state import schema
-
-    errors, _ = schema.validate_hotspots(
-        hotspots, path=f"round-{round_no}/hotspots.json"
-    )
-    return tuple(str(e) for e in errors)
 
 
 def _rounds(run_dir: Path, round_no: int) -> tuple[RoundFact, ...]:

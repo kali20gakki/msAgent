@@ -1,7 +1,8 @@
 """交接契约：每个交接阶段期望什么产物、该产物有哪些必填字段。
 
-这份契约有**三个消费方**，故不能挂在任一方身上：协调器用它生成交接提示与错误回显、
-提示词装配用它告诉 AI 会话该交什么、契约测试用它核对每个交接阶段都声明了产物。
+这份契约有**四个消费方**，故不能挂在任一方身上：协调器用它生成交接提示与错误回显、
+提示词装配用它告诉 AI 会话该交什么、状态投影用它校验盘上那份交接产物（错误进
+agent 视图）、契约测试用它核对每个交接阶段都声明了产物与校验器。
 此前它是 ``Coordinator`` 的类属性，而提示词装配要用就得反过来 import 协调器——
 那条依赖在协调器开始调起 AI 会话之后必成环。
 
@@ -12,26 +13,43 @@
 
 from __future__ import annotations
 
+from typing import Any, Callable
+
 from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.state import schema
 
 __all__ = [
     "HANDOFF_PRODUCTS",
     "HANDOFF_REQUIRED_FIELDS",
     "product_path",
     "required_fields",
+    "validate_product",
 ]
 
 
-# 交接阶段 → (产物相对路径, 该产物的校验错误键)
-HANDOFF_PRODUCTS = {
-    pm.ATTRIBUTION: ("round-{round}/hotspots.json", "hotspots_schema_errors"),
+# 交接阶段 → (产物相对路径, 该产物的校验错误键, 校验器)
+#
+# 第三个元素是 state/schema.py 里校验这份产物的那个函数——"哪份产物归哪个校验器"
+# 此前只活在谓词层的冻结函数里（predicates 逐段手写调用），agent 视图要复现就得
+# 再抄一份分发表。两份表必漂移，而漂移的那份一定是没人维护的那份，故校验器进
+# 契约表本身：改校验规则时，路径、错误键、校验器在同一行上一起改。
+HANDOFF_PRODUCTS: dict[
+    str, tuple[str, str | None, Callable[..., tuple[list, list]]]
+] = {
+    pm.ATTRIBUTION: (
+        "round-{round}/hotspots.json",
+        "hotspots_schema_errors",
+        schema.validate_hotspots,
+    ),
     pm.OPERATOR_TUNING: (
         "round-{round}/tuning/tuning_result.json",
         "tuning_result_schema_errors",
+        schema.validate_tuning_result,
     ),
     pm.REDEPLOY: (
         "round-{round}/redeploy_result.json",
         "redeploy_result_schema_errors",
+        schema.validate_redeploy_result,
     ),
 }
 
@@ -101,16 +119,33 @@ def product_path(phase: str, round_no: int) -> str:
     """入：``phase`` 交接阶段、``round_no`` 轮号。
     出：该阶段期望产物的相对路径；未声明产物的阶段返回空串。
     """
-    template, _ = HANDOFF_PRODUCTS.get(phase, ("", None))
+    template = HANDOFF_PRODUCTS.get(phase, ("", None, None))[0]
     return template.format(round=round_no) if template else ""
 
 
 def error_key(phase: str) -> str | None:
     """入：``phase`` 交接阶段。出：该产物校验错误在冻结输入里的键名；无则为 None。"""
-    _, key = HANDOFF_PRODUCTS.get(phase, ("", None))
-    return key
+    return HANDOFF_PRODUCTS.get(phase, ("", None, None))[1]
 
 
 def required_fields(phase: str) -> tuple[str, ...]:
     """入：``phase`` 交接阶段。出：该产物的必填字段清单（每项一行）。"""
     return HANDOFF_REQUIRED_FIELDS.get(phase, ())
+
+
+def validate_product(
+    phase: str, data: Any, *, path: str, round_no: int
+) -> tuple[list[str], list[str]]:
+    """入：``phase`` 交接阶段、``data`` 解析后的产物 JSON、``path`` 相对路径、
+    ``round_no`` 目录轮号。
+    出：``(错误文本列表, 告警列表)``——错误非空即该产物未过校验。
+
+    按契约表分发到 state/schema.py 的对应校验器。谓词层在冻结函数里逐段手写
+    调用（那边要的是错误键与门槛输入，各取所需）；本函数给**只需要校验结论**
+    的消费方（agent 视图的投影）一个同源入口——两处不会各判各的。
+    """
+    validator = HANDOFF_PRODUCTS.get(phase, ("", None, None))[2]
+    if validator is None:
+        return [], []
+    errors, warnings = validator(data, path=path, round_no=round_no)
+    return [str(e) for e in errors], list(warnings)

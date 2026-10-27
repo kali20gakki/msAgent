@@ -62,6 +62,20 @@ SELECTED = {
     "suspected_bound": "memory",
 }
 
+# 过校验的 tuning_result.json 实样（字段清单与 handoff.HANDOFF_REQUIRED_FIELDS
+# 同源；comparison 只查路径形态，文件存在性由谓词层另查）
+TUNING_RESULT = {
+    "round": 1,
+    "op": SELECTED["op"],
+    "converged": True,
+    "build_failed": False,
+    "precision_pass": True,
+    "op_speedup_pct": 12.5,
+    "gain_threshold_pct": 5.0,
+    "critic_verdict": "approve",
+    "comparison": "round-1/tuning/comparison.md",
+}
+
 
 def make_run(
     tmp_path: Path,
@@ -96,6 +110,12 @@ def make_run(
 
 def _write(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def _write_nested(path: Path, payload: dict) -> None:
+    """``_write`` 的建父目录版——tuning/redeploy 产物在 round 目录的子目录里。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write(path, payload)
 
 
 def manifest_with(loads: dict[str, dict], window: int = 60) -> dict:
@@ -270,6 +290,99 @@ def test_projection_surfaces_schema_errors_of_existing_product(tmp_path):
     assert any("op" in e for e in proj.schema_errors)
 
 
+# ----------------- 交接产物校验错误进 agent 视图（真机 #2：推广 hotspots 先例）
+#
+# 谓词层早就把三个交接产物的校验错误读进冻结输入；agent 视图却只有 hotspots
+# 一条通路——tuning_result / redeploy_result 已落回但不合规时，交付一节照
+# "校验通过"陈述，agent 对着坏产物直接 resume、门禁弹回，它手里没有字段级错误。
+
+
+def test_tuning_phase_surfaces_its_own_products_schema_errors(tmp_path):
+    """OT 阶段的校验错误来自 tuning_result.json，字段级可见。"""
+    run_dir = make_run(
+        tmp_path,
+        baseline=BASELINE,
+        hotspots={"round": 1, "non_operator": False, "candidates": [SELECTED]},
+    )
+    _write_nested(
+        run_dir / "round-1" / "tuning" / "tuning_result.json",
+        {  # round 写错、critic_verdict 与 comparison 缺失
+            "round": 2,
+            "op": SELECTED["op"],
+            "converged": False,
+            "build_failed": False,
+            "precision_pass": True,
+            "op_speedup_pct": 0.0,
+            "gain_threshold_pct": 5.0,
+        },
+    )
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1)
+    assert proj.product_present is True
+    assert any("round" in e for e in proj.schema_errors)
+    assert any("critic_verdict" in e for e in proj.schema_errors)
+
+
+def test_redeploy_phase_surfaces_its_own_products_schema_errors(tmp_path):
+    """RD 阶段同理——回灌产物缺项时错误进视图，不静默。"""
+    run_dir = make_run(
+        tmp_path,
+        baseline=BASELINE,
+        hotspots={"round": 1, "non_operator": False, "candidates": [SELECTED]},
+    )
+    _write_nested(run_dir / "round-1" / "redeploy_result.json", {"round": 1})
+    proj = project(run_dir, phase=pm.REDEPLOY, round_no=1)
+    assert proj.product_present is True
+    assert any("rollback_path" in e for e in proj.schema_errors)
+    assert any("verification" in e for e in proj.schema_errors)
+
+
+def test_hotspots_errors_do_not_leak_into_the_tuning_phase(tmp_path):
+    """错误随阶段取产物：OT 阶段不把 hotspots 的错误当成自己产物的错误。
+
+    旧通路无差别读 hotspots 进 schema_errors——阶段错了等于把别家产物的字段错误
+    摆在"该产物已存在但校验未通过"名下，agent 照着改也过不了门。
+    """
+    run_dir = make_run(
+        tmp_path, baseline=BASELINE, hotspots={"candidates": [{"name": "x"}]}
+    )
+    _write_nested(run_dir / "round-1" / "tuning" / "tuning_result.json", TUNING_RESULT)
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1)
+    assert proj.schema_errors == ()
+
+
+def test_an_unparseable_product_is_not_declared_passing(tmp_path):
+    """产物文件在但读不出/解析不了：报"校验未通过"并带上读文件错误。
+
+    照"校验通过"陈述等于让 agent 对着坏文件直接 resume 再撞一次门。
+    """
+    run_dir = make_run(
+        tmp_path,
+        baseline=BASELINE,
+        hotspots={"round": 1, "non_operator": False, "candidates": [SELECTED]},
+    )
+    (run_dir / "round-1" / "tuning").mkdir(parents=True, exist_ok=True)
+    (run_dir / "round-1" / "tuning" / "tuning_result.json").write_text(
+        "{ 坏的", encoding="utf-8"
+    )
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1)
+    assert proj.product_present is True
+    assert any("无法读取或解析" in e for e in proj.schema_errors)
+    text = render_handoff(proj)
+    assert "校验未通过" in text
+    assert "校验通过" not in text
+
+
+def test_a_corrupt_hotspots_file_is_not_declared_passing(tmp_path):
+    """hotspots 撞的是同一个洞：解析不了时此前也照"校验通过"陈述。"""
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    (run_dir / "round-1" / "hotspots.json").write_text("{ 坏的", encoding="utf-8")
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.product_present is True
+    assert any("无法读取或解析" in e for e in proj.schema_errors)
+    text = render_handoff(proj)
+    assert "校验通过" not in text
+
+
 def test_missing_facts_are_listed_explicitly(tmp_path):
     """本该有而确实没有的事实要被列出，不是悄悄省略。
 
@@ -429,6 +542,45 @@ def test_handoff_prompt_truncates_long_error_lists(tmp_path):
     candidates = [{"name": f"op{i}"} for i in range(20)]
     text = _handoff(tmp_path, pm.ATTRIBUTION, hotspots={"candidates": candidates})
     assert "另有" in text and "events/events.jsonl" in text
+
+
+def test_handoff_prompt_shows_tuning_result_errors_in_the_tuning_phase(tmp_path):
+    """OT 阶段的字段错误进交接提示词——与 hotspots 同一条反馈通路（真机 #2）。"""
+    run_dir = make_run(
+        tmp_path,
+        baseline=BASELINE,
+        hotspots={"round": 1, "non_operator": False, "candidates": [SELECTED]},
+    )
+    _write_nested(
+        run_dir / "round-1" / "tuning" / "tuning_result.json",
+        {  # 缺 critic_verdict 与 comparison
+            "round": 1,
+            "op": SELECTED["op"],
+            "converged": False,
+            "build_failed": False,
+            "precision_pass": True,
+            "op_speedup_pct": 0.0,
+            "gain_threshold_pct": 5.0,
+        },
+    )
+    text = render_handoff(project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1))
+    assert "校验未通过" in text
+    assert "校验通过" not in text
+    assert "critic_verdict" in text
+    assert "不必重做分析" in text
+
+
+def test_handoff_prompt_declares_a_valid_tuning_result_passing(tmp_path):
+    """产物过了校验才陈述"校验通过"——OT 阶段此前从未校验过自己的产物。"""
+    run_dir = make_run(
+        tmp_path,
+        baseline=BASELINE,
+        hotspots={"round": 1, "non_operator": False, "candidates": [SELECTED]},
+    )
+    _write_nested(run_dir / "round-1" / "tuning" / "tuning_result.json", TUNING_RESULT)
+    text = render_handoff(project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1))
+    assert "校验通过" in text
+    assert "校验未通过" not in text
 
 
 def test_handoff_prompt_lists_missing_facts(tmp_path):

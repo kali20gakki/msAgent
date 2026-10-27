@@ -454,12 +454,27 @@ def test_handoff_products_with_schema_have_error_channel():
     from msagent.tuner_orchestrator.phases import handoff
 
     available = frozen_inputs()
-    for phase, (_, error_key) in handoff.HANDOFF_PRODUCTS.items():
+    for phase, (_, error_key, _validator) in handoff.HANDOFF_PRODUCTS.items():
         if error_key is None:
             continue
         assert error_key in available, (
             f"{phase} 声明的错误键 {error_key} 不由 freeze 产出——校验失败时无错误可报"
         )
+
+
+def test_every_handoff_product_row_carries_its_validator():
+    """契约表每行都带校验器，且对空产物真能报错（真机 #2）。
+
+    漏了那一格，agent 视图对"产物已落回但不合规"的盘面就会照"校验通过"
+    陈述——与错误键缺通道是同一类断掉的反馈。
+    """
+    from msagent.tuner_orchestrator.phases import handoff
+
+    for phase, (template, _, validator) in handoff.HANDOFF_PRODUCTS.items():
+        assert template, f"{phase} 未声明产物路径"
+        assert callable(validator), f"{phase} 未声明校验器——错误进不了 agent 视图"
+        errors, _ = handoff.validate_product(phase, {}, path=template, round_no=1)
+        assert errors, f"{phase} 的校验器对空产物不报错——形同虚设"
 
 
 def test_handoff_detail_includes_product_and_next_step():
@@ -723,7 +738,7 @@ def test_handoff_products_appear_in_the_role_prompts():
     from msagent.tuner_orchestrator.phases import handoff
 
     for phase, role in ROLE_BY_PHASE.items():
-        template, _ = handoff.HANDOFF_PRODUCTS.get(phase, ("", None))
+        template = handoff.HANDOFF_PRODUCTS.get(phase, ("", None, None))[0]
         if not template:
             continue
         filename = template.rsplit("/", 1)[-1]
