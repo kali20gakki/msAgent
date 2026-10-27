@@ -55,10 +55,11 @@ def add_tuner_parser(subparsers: Any) -> None:
     入：``subparsers`` 顶层解析器的子命令集合。出：无。
     """
     parser = subparsers.add_parser(
-        "tuner", help="Model-level tuning orchestration (run/status/resume/replay)"
+        "tuner", help="Model-level tuning orchestration (run/status/resume/replay/approve)"
     )
     actions = parser.add_subparsers(
-        dest="tuner_action", metavar="{run,status,resume,replay}"
+        dest="tuner_action",
+        metavar="{run,status,resume,replay,handoff-prompt,code-id,approve}",
     )
 
     run_parser = actions.add_parser("run", help="Start a new tuning run")
@@ -209,6 +210,17 @@ def add_tuner_parser(subparsers: Any) -> None:
         "--json", action="store_true", dest="as_json", help="以 JSON 输出"
     )
 
+    approve_parser = actions.add_parser(
+        "approve", help="Decide a pending approval (human twin of the facade tool)"
+    )
+    approve_parser.add_argument("run_dir", help="run 目录")
+    approve_parser.add_argument("approval_id", help="审批标识（status 的待决清单可见）")
+    approve_parser.add_argument(
+        "decision",
+        choices=("approved", "denied"),
+        help="审批决定（与 store 的词表一致：reconciler 的超时判为 timeout，不归人答）",
+    )
+
 
 async def handle_tuner_command(args: argparse.Namespace) -> int:
     """分派 ``tuner`` 的子动作。
@@ -228,6 +240,8 @@ async def handle_tuner_command(args: argparse.Namespace) -> int:
         return _handoff_prompt(args)
     if action == "code-id":
         return _code_id(args)
+    if action == "approve":
+        return _approve(args)
     console.print_error(
         "请指定子命令：run / status / resume / replay / handoff-prompt / code-id"
     )
@@ -243,7 +257,7 @@ def _run(args: argparse.Namespace) -> int:
     入：``args`` run 子命令参数。出：退出码。
     循环为同步实现，本函数在线程中执行，故可直接阻塞。
     """
-    run_dir = Path(args.run_dir) if args.run_dir else _default_run_dir(args.model)
+    run_dir = Path(args.run_dir) if args.run_dir else default_run_dir(args.model)
     if run_dir.exists() and any(run_dir.iterdir()):
         console.print_error(
             f"run 目录已非空：{run_dir}\n"
@@ -344,8 +358,12 @@ def _agent_params(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
     return params
 
 
-def _default_run_dir(model: str) -> Path:
-    """入：``model`` 模型名。出：``tuner-<模型>-<时间戳>`` 形式的 run 目录路径。"""
+def default_run_dir(model: str) -> Path:
+    """入：``model`` 模型名。出：``tuner-<模型>-<时间戳>`` 形式的 run 目录路径。
+
+    CLI 与 facade 工具 ``tuner_run`` 共用（facade 生成目录后经 ``--run-dir``
+    显式传给子进程，否则它不知道子进程会落在哪）。
+    """
     safe = "".join(c if c.isalnum() or c in "-_." else "-" for c in model)
     return Path.cwd() / f"{RUN_DIR_PREFIX}-{safe}-{time.strftime('%Y%m%d%H%M%S')}"
 
@@ -428,26 +446,10 @@ def _status(args: argparse.Namespace) -> int:
     if store is None:
         return 1
     try:
-        run = store.get_run()
-        if run is None:
+        payload = status_payload(store)
+        if payload is None:
             console.print_error(f"{run_dir} 下没有 run 记录")
             return 1
-        payload = {
-            "run_id": run["run_id"],
-            "model": run.get("model"),
-            "phase": run.get("current_phase"),
-            "round_no": run.get("round_no"),
-            "stop_reason": run.get("stop_reason"),
-            "tasks": {
-                state: len(store.tasks_by_state(state))
-                for state in ("queued", "running", "succeeded", "failed", "cancelled")
-            },
-            "pending_approvals": [a["approval_id"] for a in store.pending_approvals()],
-            "phase_history": [
-                {"phase": h["phase"], "exit_reason": h.get("exit_reason")}
-                for h in store.phase_history()
-            ],
-        }
         if args.as_json:
             console.print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
@@ -455,6 +457,34 @@ def _status(args: argparse.Namespace) -> int:
         return 0
     finally:
         store.close()
+
+
+def status_payload(store: StateStore) -> dict[str, Any] | None:
+    """入：已打开的 ``store``。出：状态摘要字典；无 run 记录返回 None。
+
+    CLI 的 ``status`` 与 facade 工具 ``tuner_status`` 共用这份投影——同一
+    个"run 现在怎么样"两个出口各写一份迟早漂移，漂移的那份一定是没人
+    维护的那份（facade 在此之上加进程活度与审批明细等自己的视图键）。
+    """
+    run = store.get_run()
+    if run is None:
+        return None
+    return {
+        "run_id": run["run_id"],
+        "model": run.get("model"),
+        "phase": run.get("current_phase"),
+        "round_no": run.get("round_no"),
+        "stop_reason": run.get("stop_reason"),
+        "tasks": {
+            state: len(store.tasks_by_state(state))
+            for state in ("queued", "running", "succeeded", "failed", "cancelled")
+        },
+        "pending_approvals": [a["approval_id"] for a in store.pending_approvals()],
+        "phase_history": [
+            {"phase": h["phase"], "exit_reason": h.get("exit_reason")}
+            for h in store.phase_history()
+        ],
+    }
 
 
 def _print_status(payload: dict[str, Any], store: StateStore) -> None:
@@ -482,6 +512,37 @@ def _print_status(payload: dict[str, Any], store: StateStore) -> None:
             console.print(
                 f"  {row['task_id']}  {row['kind']}  {row.get('error') or ''}"
             )
+
+
+# ---------------------------------------------------------------- approve
+
+
+def _approve(args: argparse.Namespace) -> int:
+    """对待决审批作出决定（facade ``tuner_approve`` 的人侧孪生）。
+
+    入：``args`` approve 子命令参数。出：退出码（不在待决清单返回 1）。
+    """
+    run_dir = Path(args.run_dir)
+    store = _open_store(run_dir)
+    if store is None:
+        return 1
+    try:
+        pending = {a["approval_id"]: a for a in store.pending_approvals()}
+        if args.approval_id not in pending:
+            current = "、".join(pending) or "无"
+            console.print_error(
+                f"{args.approval_id} 不在待决清单（已判定或不存在）；当前待决：{current}"
+            )
+            return 1
+        store.decide_approval(args.approval_id, args.decision, by="user")
+        remaining = [a["approval_id"] for a in store.pending_approvals()]
+        console.print_success(
+            f"{args.approval_id} → {args.decision}"
+            + (f"；剩余待决：{'、'.join(remaining)}" if remaining else "；待决已清空")
+        )
+        return 0
+    finally:
+        store.close()
 
 
 # ---------------------------------------------------------------- resume

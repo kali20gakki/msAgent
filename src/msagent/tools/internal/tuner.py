@@ -1,0 +1,258 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+# -------------------------------------------------------------------------
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This file is part of the MindStudio project.
+#
+# MindStudio is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#
+#    http://license.coscl.org.cn/MulanPSL2
+#
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+# -------------------------------------------------------------------------
+
+"""Tuner facade 的三个受限工具（工具瘦身的设计件，框架设计文档 747）。
+
+旧 Tuner 拿着全家桶（deepagents:* + msprof-mcp + cannbot-skills + tavily）
+自己干所有领域工作；收窄后的 facade 只开车：起 run、看状态、答审批。领域
+工具面在各角色配置（TunerAnalyst/TunerOperator）里，由控制面按角色调起
+会话时接入——设计表把"碰领域工具"列进 facade 的禁止项。
+
+**tuner_run 为什么必须是 detached**：一轮调优是小时级的事，同步执行会把
+agent 会话整个挂死在协调器循环上。故 run/resume 一律经
+:mod:`msagent.tuner_orchestrator.process` 转投子进程：工具立刻返回
+``run_dir`` 与 pid，进度靠 ``tuner_status`` 轮询（或看 run 目录日志）。
+
+**对 orchestrator 的 import 一律惰性**（函数体内）：本模块被
+``agents/factory`` 在模块级引用，而 factory 服务所有 agent——不把两万行的
+调优编排链拖进每一个普通会话的导入路径。
+
+工具说明就地展开契约（封闭词表、参数口径），与瘦身后的 Tuner.md 同源——
+agent 读到的说明与收到的提示词不分叉，这是真机那 27 条字段名错误换来的
+纪律。
+
+**参数名避开 ``config``**：pydantic 字段叫 ``config`` 会被 langchain 工具
+调用机制当作 RunnableConfig 吞掉（实测：入参被静默丢弃、落到默认值），
+故此字段叫 ``config_path``，CLI 旗标仍是 ``--config``。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Literal
+
+from langchain_core.tools import tool
+from pydantic import BaseModel, Field
+
+__all__ = ["TUNER_FACADE_TOOLS", "TUNER_FACADE_TOOL_NAMES", "tuner_approve", "tuner_run", "tuner_status"]
+
+_RUN_MODES = ("full_loop", "analysis_only", "operator_only")
+_APPROVAL_POLICIES = ("approve", "reject", "error")
+
+
+class _TunerRunArgs(BaseModel):
+    """``tuner_run`` 的参数表（词表与 CLI 旗标同源）。"""
+
+    action: Literal["run", "resume"] = Field(
+        default="run",
+        description="run 新起一轮调优；resume 续跑已停泊的 run（需给 run_dir）",
+    )
+    model: str | None = Field(
+        default=None, description="模型名（action=run 必填；用于 run 目录命名与记录）"
+    )
+    run_dir: str | None = Field(
+        default=None,
+        description="run 目录；run 时缺省按模型名与时间戳生成，resume 时必填",
+    )
+    config_path: str = Field(
+        default="e2e_config.yaml",
+        description="e2e 配置文件路径（action=run；对应 CLI 的 --config 旗标）",
+    )
+    mode: Literal["full_loop", "analysis_only", "operator_only"] = Field(
+        default="full_loop", description="意图模式：完整循环 / 仅分析 / 仅算子优化"
+    )
+    goal_pct: float = Field(default=5.0, description="目标收益百分比")
+    budget_minutes: float = Field(default=480.0, description="时间预算（分钟）")
+    max_rounds: int = Field(default=20, description="轮次上限")
+    dataset: str | None = Field(
+        default=None, description="golden 问答数据集路径（精度底座；缺省用配置内默认）"
+    )
+    npu_devices: str | None = Field(default=None, description="覆盖可见卡号（如 0,1）")
+    port: int | None = Field(default=None, description="覆盖服务端口")
+    auto_agent: bool = Field(
+        default=False,
+        description="交接阶段自动调起角色 AI 会话（无人值守）；缺省停泊待人",
+    )
+    agent_approval: Literal["approve", "reject", "error"] = Field(
+        default="approve",
+        description="无人值守时图内审批策略：approve 放行可逆命令（不可逆命令仍被否决名单拦）、"
+        "reject 一律回拒、error 不应答交人工",
+    )
+    unblock: bool = Field(
+        default=False,
+        description="resume 时解除阻塞态（仅在已排除阻塞原因后使用）",
+    )
+
+
+class _TunerStatusArgs(BaseModel):
+    """``tuner_status`` 的参数表。"""
+
+    run_dir: str = Field(description="run 目录")
+
+
+class _TunerApproveArgs(BaseModel):
+    """``tuner_approve`` 的参数表。"""
+
+    run_dir: str = Field(description="run 目录")
+    approval_id: str = Field(description="审批标识（tuner_status 的待决清单可见）")
+    decision: Literal["approved", "denied"] = Field(
+        description="审批决定；词表与控制态一致（超时判 timeout 由回收器写，不归人答）"
+    )
+
+
+@tool("tuner_run", args_schema=_TunerRunArgs)
+async def tuner_run(**kwargs: Any) -> dict[str, Any]:
+    """Detached 起（或续跑）一轮调优：立即返回 run_dir 与 pid，不等待完成。
+
+    一轮调优是小时级的事——本工具转投独立子进程执行（会话断开 run 不死），
+    进度用 tuner_status 轮询，或读 run 目录下 logs/run.log。参数与
+    `msagent tuner run/resume` 旗标同源；action=run 时 model 必填，
+    action=resume 时 run_dir 必填。返回 {run_dir, pid, log, argv}——argv
+    是子进程实际收到的完整命令，复盘以此为准。
+    """
+    args = _TunerRunArgs(**kwargs)
+    from msagent.tuner_orchestrator import process
+    from msagent.tuner_orchestrator.cli import default_run_dir
+
+    if args.action == "resume":
+        if not args.run_dir:
+            return {"error": "action=resume 需要给 run_dir"}
+        run_dir = Path(args.run_dir)
+        argv = ["tuner", "resume", str(run_dir)]
+        if args.unblock:
+            argv.append("--unblock")
+    else:
+        if not args.model:
+            return {"error": "action=run 需要 model（用于目录命名与记录）"}
+        run_dir = Path(args.run_dir) if args.run_dir else default_run_dir(args.model)
+        if run_dir.exists() and any(run_dir.iterdir()):
+            return {
+                "error": f"run 目录已非空：{run_dir}；续跑请用 action=resume，新建请换目录"
+            }
+        argv = [
+            "tuner",
+            "run",
+            "--model",
+            args.model,
+            "--run-dir",
+            str(run_dir),
+            "--config",
+            args.config_path,
+            "--mode",
+            args.mode,
+            "--goal",
+            str(args.goal_pct),
+            "--budget-minutes",
+            str(args.budget_minutes),
+            "--max-rounds",
+            str(args.max_rounds),
+        ]
+        if args.dataset:
+            argv += ["--dataset", args.dataset]
+        if args.npu_devices:
+            argv += ["--npu-devices", args.npu_devices]
+        if args.port is not None:
+            argv += ["--port", str(args.port)]
+    if args.auto_agent:
+        argv.append("--auto-agent")
+    argv += ["--agent-approval", args.agent_approval]
+
+    info = process.spawn_detached(argv, run_dir=run_dir)
+    return {
+        "run_dir": str(info.run_dir),
+        "pid": info.pid,
+        "log": str(info.log_path),
+        "argv": list(info.argv),
+    }
+
+
+@tool("tuner_status", args_schema=_TunerStatusArgs)
+async def tuner_status(*, run_dir: str) -> dict[str, Any]:
+    """读一个 run 的当前状态：阶段、轮号、停止原因、任务计数、待决审批、进程活度。
+
+    与 `msagent tuner status --json` 同一份投影，另加 facade 自己的视图键：
+    pending_approval_details（每个待决审批的类型与内容，答审批前先看这里）、
+    process_alive（run.pid 所指进程是否还在——进程死了不等于 run 完了，
+    正常结束的进程也不在了，推进与结束看 stop_reason 与日志）。
+    """
+    from msagent.tuner_orchestrator import process
+    from msagent.tuner_orchestrator.cli import status_payload
+    from msagent.tuner_orchestrator.state.store import StateStore
+
+    path = Path(run_dir)
+    if not path.is_dir():
+        return {"error": f"run 目录不存在：{run_dir}"}
+    if not (path / "state" / "coordinator.db").is_file():
+        return {"error": f"{run_dir} 下没有控制态数据库，可能不是 run 目录"}
+    store = StateStore(path, path.name)
+    try:
+        payload = status_payload(store)
+        if payload is None:
+            return {"error": f"{run_dir} 下没有 run 记录"}
+        pending = [
+            {
+                "approval_id": row.get("approval_id"),
+                "kind": row.get("kind"),
+                "payload": row.get("payload_json"),
+                "requested_at": row.get("requested_at"),
+            }
+            for row in store.pending_approvals()
+        ]
+    finally:
+        store.close()
+    payload["pending_approval_details"] = pending
+    payload["process_alive"] = process.run_process_alive(path)
+    return payload
+
+
+@tool("tuner_approve", args_schema=_TunerApproveArgs)
+async def tuner_approve(*, run_dir: str, approval_id: str, decision: str) -> dict[str, Any]:
+    """对一个待决审批作出决定（approved / denied）。
+
+    审批标识先从 tuner_status 的待决清单取；不在清单上（已判定或不存在）
+    会如实报错并附当前待决。决定落控制态后立即生效，等审批的动作在下一
+    个 tick 继续推进——本工具只写决定，不驱动循环。
+    """
+    from msagent.tuner_orchestrator.state.store import StateStore
+
+    path = Path(run_dir)
+    if not path.is_dir():
+        return {"error": f"run 目录不存在：{run_dir}"}
+    if not (path / "state" / "coordinator.db").is_file():
+        return {"error": f"{run_dir} 下没有控制态数据库，可能不是 run 目录"}
+    store = StateStore(path, path.name)
+    try:
+        pending = {row["approval_id"]: row for row in store.pending_approvals()}
+        if approval_id not in pending:
+            current = "、".join(pending) or "无"
+            return {
+                "error": f"{approval_id} 不在待决清单（已判定或不存在）；当前待决：{current}"
+            }
+        store.decide_approval(approval_id, decision, by="facade")
+        remaining = [row["approval_id"] for row in store.pending_approvals()]
+    finally:
+        store.close()
+    return {
+        "approval_id": approval_id,
+        "decision": decision,
+        "remaining_pending": remaining,
+    }
+
+
+TUNER_FACADE_TOOLS = [tuner_run, tuner_status, tuner_approve]
+TUNER_FACADE_TOOL_NAMES = frozenset({"tuner_run", "tuner_status", "tuner_approve"})

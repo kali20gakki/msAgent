@@ -199,7 +199,7 @@ def test_run_builds_intent_from_arguments(tmp_path):
 
 def test_default_run_dir_sanitizes_model_name():
     """模型名中的路径分隔符等字符须被替换，避免生成嵌套或非法目录名。"""
-    path = tuner_cli._default_run_dir("Qwen3/8B:awq")
+    path = tuner_cli.default_run_dir("Qwen3/8B:awq")
     assert "/" not in path.name and ":" not in path.name
     assert path.name.startswith("tuner-Qwen3-8B-awq-")
 

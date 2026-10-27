@@ -54,6 +54,7 @@ from msagent.tools.catalog import (
 )
 from msagent.tools.factory import ToolFactory
 from msagent.tools.internal.memory import is_default_memory_content, read_memory_file
+from msagent.tools.internal.tuner import TUNER_FACADE_TOOLS, TUNER_FACADE_TOOL_NAMES
 from msagent.tools.web_search import web_search
 from msagent.utils.deepagents_compat import patch_deepagents_windows_absolute_paths
 
@@ -409,6 +410,10 @@ class AgentFactory:
             fetch_skills,
             get_skill,
             web_search,
+            # Tuner facade 三受限工具（工具瘦身）：默认对所有 agent 可见，
+            # 但只有 patterns 放行 `impl:tuner:*` 的 agent（收窄后的 Tuner）
+            # 真正拿得到——工具面由各 agent 配置决定，这里只是注册面
+            *TUNER_FACADE_TOOLS,
         ]
         mcp_tools: list[BaseTool] = []
         mcp_module_map: dict[str, str] = {}
@@ -904,7 +909,10 @@ class AgentFactory:
 
     @staticmethod
     def _runtime_modules_for_tool(tool_name: str) -> set[str]:
-        del tool_name
+        # Tuner facade 工具归 tuner 模块——`impl:tuner:*` 精确圈住它们，
+        # 也避免收窄后的 Tuner 用 `impl:deepagents:*` 误纳文件写入等内建
+        if tool_name in TUNER_FACADE_TOOL_NAMES:
+            return {"tuner"}
         return {"deepagents"}
 
     @staticmethod
