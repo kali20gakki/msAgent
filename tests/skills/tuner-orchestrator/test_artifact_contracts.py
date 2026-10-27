@@ -877,9 +877,9 @@ ABSENT_BEHAVIOUR: dict[str, str] = {
     "service_probe": "real_fallback",
     # 未注入时审查执行器落 reject，由 OT-8 拦住——降级拦截而非降级放行
     "critic": "blocks",
-    # 回退的真机观测：未给时用 state/observe.py 真的去量。**此前它是 silent_skip**
-    # （不给就跳过校验还在指标里写"跳过"），批次 3 把真实观测器建起来后才成为回落。
-    "probe": "real_fallback",
+    # （rollback 的 ``probe`` 曾在此声明 real_fallback——批次 6 删掉了这个参数：
+    # 它是"可选项制造假象"的老形状，用例注入假件看到的是生产永不经过的分支；
+    # 复验改为执行器自己去量，与 redeploy 三层验证同一套观测。）
 }
 ALLOWED_ABSENT_BEHAVIOURS = frozenset({"real_default", "real_fallback", "blocks"})
 

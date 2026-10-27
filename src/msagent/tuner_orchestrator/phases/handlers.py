@@ -962,17 +962,34 @@ def _rollback(context: PlanContext) -> list[Task]:
                     # `context.params.get("repo_dir")`，而那个键全仓没有任何产出方
                     # ——恒为 None，于是执行器里"恢复代码"那一步被静默跳过，指标里
                     # 写一句"跳过（未指定代码仓目录）"，而回退仍然往下走。同一行里
-                    # 其余三项都取自 resolved，只有它例外
-                    "repo_dir": _repo_root(context),
+                    # 其余三项都取自 resolved，只有它例外。现按编辑落点的同一口径
+                    # 给**列表**：编辑可落在上游 vllm 仓（kernel 真身在上游而
+                    # vllm-ascend 只是接线层），回退只清主树会留着负收益那轮的实现
+                    "repo_dir": _editable_roots(context),
                     "serve_command": context.resolved.get("serve_command"),
                     "port": context.resolved.get("port"),
                     "env": context.resolved.get("env"),
+                    "model_name": context.resolved.get("model_name"),
                 },
                 resources=["service", "worktree"],
                 side_effects=["service_lifecycle", "workspace_write"],
             )
         ]
     return []
+
+
+def _editable_roots(context: PlanContext) -> list[str]:
+    """入：``context`` 规划上下文。出：回退要恢复的树根列表（主树在前）。
+
+    与 op.edit 的选树同一口径（``editable_trees``）：配了上游 vllm 仓根就一起
+    给——回退的恢复面必须覆盖编辑的落点面，只回主树会把落上游的改动留在树上。
+    """
+    resolved = context.resolved or {}
+    return [
+        str(value)
+        for value in (resolved.get("vllm_ascend_root"), resolved.get("vllm_root"))
+        if value
+    ]
 
 
 def _redeploy(context: PlanContext) -> list[Task]:

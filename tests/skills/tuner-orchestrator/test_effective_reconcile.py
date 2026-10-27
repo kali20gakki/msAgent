@@ -256,6 +256,8 @@ def test_undecidable_blocks_every_phase():
         assert decision is not None, f"{phase} 没有拦住"
         assert decision.blocked_reason == "BLOCKED_RECONCILE"
         assert "半应用" in decision.detail
+        # 阻塞说明须带处置路径：半应用不是"等着就会好"的态，要给出路
+        assert "resume --unblock" in decision.detail
 
 
 def test_rebuildable_does_not_block():

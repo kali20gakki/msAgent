@@ -47,6 +47,9 @@ class FakeScripts:
         self.command_cwds: list[str | None] = []
         self.spawned: list[tuple[str, list[str]]] = []
         self.python = sys.executable
+        # git 有状态：checkout 移动 HEAD，rev-parse HEAD 读回——假件也得有，
+        # 否则"防御性切回提交后复验 HEAD"的用例永远对不上
+        self._heads: dict[str, str] = {}
 
     def run(
         self,
@@ -88,8 +91,7 @@ class FakeScripts:
             return self._fake_git(list(command))
         return handler(command, None)
 
-    @staticmethod
-    def _fake_git(command: list[str]) -> tuple[int, str, str]:
+    def _fake_git(self, command: list[str]) -> tuple[int, str, str]:
         """入：``command`` 完整命令行。出：git 查询类子命令的可信默认回答。
 
         默认回答成"一棵干净的主工作树"。**这不是在绕过护栏**：护栏的真实行为由
@@ -97,11 +99,16 @@ class FakeScripts:
         用例验的是步骤顺序与失败处置，那些需要一个说得过去的环境，而不是一个什么都
         答空串的桩——答空串会让"回退"这类用例以环境不合格的理由失败，验不到它们要验
         的东西。
+
+        ``rev-parse HEAD`` 有默认值且随 ``checkout <commit>`` 移动——真 git 是这样，
+        复验"切回提交后 HEAD 是否为目标"的用例依赖这个状态。
         """
         if len(command) < 4 or command[0] != "git" or command[1] != "-C":
             return 0, "", ""
         tree = command[2]
         args = command[3:]
+        if args[:1] == ["checkout"] and len(args) > 1 and args[1] != "--":
+            self._heads[tree] = str(args[1])
         if "rev-parse" not in args:
             return 0, "", ""
         if "--is-inside-work-tree" in args:
@@ -111,6 +118,8 @@ class FakeScripts:
         if "--absolute-git-dir" in args or "--git-common-dir" in args:
             # 两者相同 → 判为主工作树（副本那一侧由真 git 用例覆盖）
             return 0, f"{tree}/.git\n", ""
+        if args[:2] == ["rev-parse", "HEAD"]:
+            return 0, f"{self._heads.get(tree, 'deadbeef')}\n", ""
         return 0, "", ""
 
     def run_command(
@@ -1104,7 +1113,10 @@ def test_rollback_fails_when_checkout_fails(tmp_path):
 
 
 def test_rollback_restarts_service(tmp_path):
-    """回退后须重启服务：旧进程仍加载着被回退的实现。"""
+    """回退后须重启服务：旧进程仍加载着被回退的实现。
+
+    本条验的是重启这一步，故降 minimal 档——full 的生效观测（maps/冒烟）另有
+    用例，且那些观测在无假件注入的桩环境里本就量不到。"""
     from msagent.tuner_orchestrator.executors import rollback
 
     manager = FakeServiceManager(running=True)
@@ -1118,6 +1130,7 @@ def test_rollback_restarts_service(tmp_path):
                 "serve_command": ["vllm", "serve", "x"],
                 "port": 8000,
                 "health_timeout_sec": 1,
+                "verify_mode": "minimal",
             },
         ),
         deps,
@@ -1126,57 +1139,279 @@ def test_rollback_restarts_service(tmp_path):
     assert manager.stop_calls >= 1 and len(manager.started) == 1
 
 
-def test_rollback_blocks_when_verification_fails(tmp_path):
-    """回退后生效态仍与记录不一致时判失败：此时实际运行的代码已无法确定，
-    再往下的任何度量都不可采信。"""
-    from msagent.tuner_orchestrator.executors import rollback
-    from msagent.tuner_orchestrator.state.effective import EffectiveState
+class FakeRollbackService:
+    """带 log_path 的假服务管理器——三层生效观测的第三层要读 serve.log 的重启
+    窗口，而 FakeServiceManager 没有这个属性（与 test_redeploy 的假件同款形状）。
+    """
 
-    deps = make_deps(tmp_path)
-    state = EffectiveState.build(1, commit="good", bench_lock={"seed": 0})
-    state.write(deps.run_dir)
+    def __init__(self, run_dir: Path, *, jit_markers: str = ""):
+        self.run_dir = Path(run_dir)
+        self.jit_markers = jit_markers
+        self.running = False
+        self.started: list[list[str]] = []
+        self.stop_calls = 0
+        self.log_path = self.run_dir / "baseline" / "serve.log"
+
+    def read_pid(self) -> int | None:
+        return 4321 if self.running else None
+
+    def is_running(self) -> bool:
+        return self.running
+
+    def start(self, command, *, port, env=None, cwd=None):
+        from msagent.tuner_orchestrator.resources.service import ServiceHandle
+
+        self.started.append(list(command))
+        self.running = True
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.log_path.open("a", encoding="utf-8") as log:
+            log.write("\n=== start 2026-10-27 00:00:00 ===\n")
+            if self.jit_markers:
+                log.write(self.jit_markers)
+        return ServiceHandle(
+            pid=9999,
+            pgid=9999,
+            port=port,
+            command=list(command),
+            log_path=self.log_path,
+            pid_path=self.run_dir / "baseline" / "serve.pid",
+        )
+
+    def wait_healthy(self, port, *, timeout_sec: float = 0.0) -> bool:
+        return True
+
+    def stop(self, *, timeout_sec: float = 0.0) -> bool:
+        self.stop_calls += 1
+        self.running = False
+        return True
+
+
+def test_rollback_full_mode_verifies_effective_layers(tmp_path, monkeypatch):
+    """full 档复验走三层生效观测（服务新起 / maps 指向本 run 实现 / 冒烟后
+    serve.log 无 JIT 回退标记）——与 redeploy 同一套观测、方向无关。
+
+    服务重启后 PID 必然变化，这是"与上次 keep 的瞬时指纹比对"必假阴性的地方，
+    也是旧 compare 口径不能当回退复验的原因；这里钉的是新口径。"""
+    from msagent.tuner_orchestrator.executors import redeploy, rollback
+
+    manager = FakeRollbackService(tmp_path / "tuner-demo")
+    deps = make_deps(
+        tmp_path,
+        services=manager,
+        http_json=lambda method, url, payload, timeout: (200, "{}"),
+    )
+    monkeypatch.setattr(
+        redeploy, "_maps_contains", lambda pid, subs: (True, "fake maps")
+    )
     result = rollback.execute(
         make_context(
             "rollback.execute",
             {
                 "repo_dir": str(tmp_path),
-                "restart_service": False,
-                "probe": lambda: {
-                    "commit": "still-bad",
-                    "bench_lock_sha256": state.measurement["bench_lock_sha256"],
-                    "binary": [],
-                },
+                "target_commit": "abc123",
+                "serve_command": ["vllm", "serve", "x"],
+                "port": 8000,
+                "health_timeout_sec": 1,
+                "model_name": "demo",
             },
         ),
         deps,
     )
-    assert result.status == "failed" and "仍与记录不一致" in (result.error or "")
+    assert result.ok
+    effective = result.metrics["steps"]["verify"]["effective"]
+    assert effective["new_process"] is True  # 9999 != 4321：重启本身就是一层证据
+    assert effective["maps"] is True
+    assert effective["no_jit_fallback"] is True
+    assert result.metrics["rollback_verified"] is True
 
 
-def test_rollback_passes_when_verification_matches(tmp_path):
-    """校验一致时回退成功，各步骤结果记入指标供审计。"""
-    from msagent.tuner_orchestrator.executors import rollback
-    from msagent.tuner_orchestrator.state.effective import EffectiveState
+def test_rollback_fails_when_effective_observation_fails(tmp_path, monkeypatch):
+    """maps 指不到本 run 的实现即判失败：实际在跑的不是回退到的实现，再往
+    下的度量会把别的代码的数字记进账本。"""
+    from msagent.tuner_orchestrator.executors import redeploy, rollback
 
-    deps = make_deps(tmp_path)
-    state = EffectiveState.build(1, commit="good", bench_lock={"seed": 0})
-    state.write(deps.run_dir)
+    manager = FakeRollbackService(tmp_path / "tuner-demo")
+    deps = make_deps(
+        tmp_path,
+        services=manager,
+        http_json=lambda method, url, payload, timeout: (200, "{}"),
+    )
+    monkeypatch.setattr(
+        redeploy, "_maps_contains", lambda pid, subs: (False, "fake miss")
+    )
     result = rollback.execute(
         make_context(
             "rollback.execute",
             {
                 "repo_dir": str(tmp_path),
-                "restart_service": False,
-                "probe": lambda: {
-                    "commit": "good",
-                    "bench_lock_sha256": state.measurement["bench_lock_sha256"],
-                    "binary": [],
-                },
+                "target_commit": "abc123",
+                "serve_command": ["vllm", "serve", "x"],
+                "port": 8000,
+                "health_timeout_sec": 1,
+                "model_name": "demo",
             },
         ),
         deps,
     )
-    assert result.ok and result.metrics["steps"]["verify"] == "consistent"
+    assert result.status == "failed" and "生效观测未过" in (result.error or "")
+
+
+def test_rollback_fails_when_jit_fallback_markers_appear(tmp_path, monkeypatch):
+    """回退后冒烟请求让 serve.log 出现 JIT 回退标记（207000 等）→ 第三层挡住：
+    旧实现没被加载、回了 JIT 兜底——源码对了不等于跑的是它。"""
+    from msagent.tuner_orchestrator.executors import redeploy, rollback
+
+    manager = FakeRollbackService(tmp_path / "tuner-demo", jit_markers="207000 boom\n")
+    deps = make_deps(
+        tmp_path,
+        services=manager,
+        http_json=lambda method, url, payload, timeout: (200, "{}"),
+    )
+    monkeypatch.setattr(
+        redeploy, "_maps_contains", lambda pid, subs: (True, "fake maps")
+    )
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {
+                "repo_dir": str(tmp_path),
+                "target_commit": "abc123",
+                "serve_command": ["vllm", "serve", "x"],
+                "port": 8000,
+                "health_timeout_sec": 1,
+                "model_name": "demo",
+            },
+        ),
+        deps,
+    )
+    assert result.status == "failed" and "生效观测未过" in (result.error or "")
+
+
+def test_rollback_minimal_mode_skips_effective_observation(tmp_path):
+    """minimal 档只验代码组（观测通道受限或调试时显式降档），生效观测记跳过。"""
+    from msagent.tuner_orchestrator.executors import rollback
+
+    manager = FakeServiceManager(running=True)
+    deps = make_deps(tmp_path, services=manager)
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {
+                "repo_dir": str(tmp_path),
+                "target_commit": "abc",
+                "serve_command": ["vllm", "serve", "x"],
+                "port": 8000,
+                "health_timeout_sec": 1,
+                "verify_mode": "minimal",
+            },
+        ),
+        deps,
+    )
+    assert result.ok
+    assert "跳过" in result.metrics["steps"]["verify"]["effective"]
+
+
+def test_rollback_restores_every_editable_tree(tmp_path):
+    """编辑可落上游 vllm 仓（kernel 真身在上游），回退就清两棵树——只清主树
+    会把负收益轮落在上游的实现继续留在树上被 import（真机 r25 的形状）。"""
+    from msagent.tuner_orchestrator.executors import rollback
+
+    deps = make_deps(tmp_path)
+    (tmp_path / "main").mkdir()
+    (tmp_path / "up").mkdir()
+    write_json(
+        deps.run_dir / "baseline" / "resolved.json",
+        {
+            "vllm_ascend_root": str(tmp_path / "main"),
+            "vllm_root": str(tmp_path / "up"),
+        },
+    )
+    result = rollback.execute(
+        make_context(
+            "rollback.execute", {"target_commit": "abc123", "restart_service": False}
+        ),
+        deps,
+    )
+    assert result.ok
+    scripts = deps.scripts
+    assert isinstance(scripts, FakeScripts)
+
+    def ran(tree: Path, *tail: str) -> bool:
+        return any(
+            c[0] == "<direct>"
+            and c[1][:3] == ["git", "-C", str(tree)]
+            and c[1][3:] == list(tail)
+            for c in scripts.calls
+        )
+
+    assert ran(tmp_path / "main", "checkout", "--", ".")
+    assert ran(tmp_path / "main", "checkout", "abc123")
+    assert ran(tmp_path / "up", "checkout", "--", ".")
+    # 上游树只清工作树改动、不切提交：编辑不动 HEAD，它的好态就是当前 HEAD
+    assert not ran(tmp_path / "up", "checkout", "abc123")
+
+
+def test_rollback_notes_partial_restore_when_ledger_has_diff(tmp_path):
+    """账本 keep 的是"commit + 工作树改动"时，回退只能回到提交基态——如实记
+    partial_restore，不装作完整回退（完整恢复 keep 工作树态需 keep 时的快照，
+    属轮间回退件的范畴）。"""
+    from msagent.tuner_orchestrator.executors import rollback
+    from msagent.tuner_orchestrator.state.effective import (
+        EffectiveState,
+        fingerprint_dict,
+    )
+
+    deps = make_deps(tmp_path)
+    state = EffectiveState.build(
+        1,
+        commit="good",
+        repo=str(tmp_path),
+        diff_sha256=fingerprint_dict({"diff": "+ 改动\n"}),
+        bench_lock={"seed": 0},
+    )
+    state.write(deps.run_dir)
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {"repo_dir": str(tmp_path), "restart_service": False},
+        ),
+        deps,
+    )
+    assert result.ok
+    assert "提交基态" in result.metrics["steps"]["partial_restore"]
+
+
+def test_rollback_fails_when_tree_still_dirty_after_restore(tmp_path):
+    """复验独立量到已跟踪改动仍在（恢复没生效）即判失败：树不是回退到的态，
+    此时任何度量测的都是不明代码。"""
+    from msagent.tuner_orchestrator.executors import rollback
+
+    def direct(command, _output):
+        if command[:2] != ["git", "-C"]:
+            return 0, "", ""
+        args = command[3:]
+        if "status" in args:
+            return 0, " M kernel.py\n", ""
+        if "--is-inside-work-tree" in args:
+            return 0, "true\n", ""
+        if "--show-toplevel" in args:
+            return 0, f"{command[2]}\n", ""
+        if "--absolute-git-dir" in args or "--git-common-dir" in args:
+            return 0, f"{command[2]}/.git\n", ""
+        if args[:2] == ["rev-parse", "HEAD"]:
+            return 0, "abc123\n", ""
+        return 0, "", ""
+
+    scripts = FakeScripts({"<direct>": direct})
+    deps = make_deps(tmp_path, scripts)
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {"repo_dir": str(tmp_path), "target_commit": "abc123", "restart_service": False},
+        ),
+        deps,
+    )
+    assert result.status == "failed" and "仍有已跟踪改动" in (result.error or "")
 
 
 # ---------------------------------------------------------------- report
@@ -1564,8 +1799,6 @@ def test_plan_correction_requires_a_source(tmp_path):
 
 def test_plan_without_correction_leaves_the_pool_untouched(tmp_path):
     """不给修正就不动候选池——这条通道只在显式给出时生效。"""
-    import json
-
     from msagent.tuner_orchestrator.executors import proposal
 
     run_dir, pool = _pool_with_selected(tmp_path)

@@ -65,6 +65,7 @@ __all__ = [
     "execute",
     "plan_steps",
     "register",
+    "smoke_check",
 ]
 
 # 五类回灌来源（与落地计划"五类回灌来源的验证分档"一一对应）。
@@ -375,6 +376,54 @@ def _serve_log_since_restart(log_path: Path) -> str | None:
     return text[marker:]
 
 
+def smoke_check(
+    deps: ExecutorDeps, *, port: int, model_name: str, log_path: Path
+) -> tuple[bool, str, str]:
+    """冒烟一次，再查 serve.log 无 JIT 回退标记（三层生效验证的第三层）。
+
+    入：``deps`` 共用依赖、``port`` 服务端口、``model_name`` 已知模型名（空则先问
+    ``/v1/models``）、``log_path`` 服务日志路径。出：``(第三层是否通过, 实际使用的
+    模型名, 说明)``。
+
+    与 :func:`_maps_contains` 同一条纪律：冒烟发不出、日志窗口划不出，都算**没测到**
+    ——没测到与测到没有同样挡住。这层观测与方向无关（部署新实现与回退旧实现都靠它
+    确认"当前进程跑的是什么"），故从 ``execute`` 抽出供 rollback 的复验共用。
+    """
+    note = ""
+    smoke_ok = False
+    resolved_name = str(model_name or "")
+    if deps.http_json is not None:
+        code, body = deps.http_json(
+            "GET", f"http://127.0.0.1:{port}/v1/models", None, _SMOKE_TIMEOUT_SEC
+        )
+        if code == 200 and not resolved_name:
+            try:
+                data = json.loads(body)
+                resolved_name = str((((data or {}).get("data") or [{}])[0]).get("id") or "")
+            except (ValueError, IndexError, AttributeError):
+                resolved_name = ""
+        if resolved_name:
+            code, _ = deps.http_json(
+                "POST",
+                f"http://127.0.0.1:{port}/v1/completions",
+                {"model": resolved_name, "prompt": "hi", "max_tokens": 1, "temperature": 0},
+                _SMOKE_TIMEOUT_SEC,
+            )
+            smoke_ok = code == 200
+            note = f"冒烟请求（model={resolved_name}）→ HTTP {code}"
+        else:
+            note = "取不到 model 名（/v1/models 未返回可用 id）——冒烟请求发不出"
+    else:
+        note = "HTTP 通道不可用——冒烟请求发不出"
+    log_tail = _serve_log_since_restart(log_path)
+    if log_tail is None:
+        return False, resolved_name, note + "；serve.log 无重启标记，验证窗口划不出"
+    hit = [m for m in JIT_FALLBACK_MARKERS if m in log_tail]
+    if hit:
+        return False, resolved_name, note + f"；serve.log 出现 JIT 回退标记：{'、'.join(hit)}"
+    return smoke_ok, resolved_name, note
+
+
 def _vllm_ascend_pkg_dir(deps: ExecutorDeps, resolved: dict[str, Any]) -> str:
     """定位 vllm_ascend 包目录（二进制的落点与 maps 的期望路径都要它）。
 
@@ -604,8 +653,6 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     verification: dict[str, bool] = {}
 
     # 第三层 no_jit_fallback：一次冒烟请求后 serve.log（重启之后那段）无 JIT 回退标记
-    smoke_note = ""
-    smoke_ok = False
     model_name = str(
         params.get("model_name")
         or resolved.get("model_name")
@@ -613,38 +660,9 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         or resolved.get("model")
         or ""
     )
-    if deps.http_json is not None:
-        code, body = deps.http_json(
-            "GET", f"http://127.0.0.1:{port}/v1/models", None, _SMOKE_TIMEOUT_SEC
-        )
-        if code == 200 and not model_name:
-            try:
-                data = json.loads(body)
-                model_name = str((((data or {}).get("data") or [{}])[0]).get("id") or "")
-            except (ValueError, IndexError, AttributeError):
-                model_name = ""
-        if model_name:
-            code, _ = deps.http_json(
-                "POST",
-                f"http://127.0.0.1:{port}/v1/completions",
-                {"model": model_name, "prompt": "hi", "max_tokens": 1, "temperature": 0},
-                _SMOKE_TIMEOUT_SEC,
-            )
-            smoke_ok = code == 200
-            smoke_note = f"冒烟请求（model={model_name}）→ HTTP {code}"
-        else:
-            smoke_note = "取不到 model 名（/v1/models 未返回可用 id）——冒烟请求发不出"
-    else:
-        smoke_note = "HTTP 通道不可用——冒烟请求发不出"
-    log_tail = _serve_log_since_restart(manager.log_path)
-    if log_tail is None:
-        verification["no_jit_fallback"] = False
-        smoke_note += "；serve.log 无重启标记，验证窗口划不出"
-    else:
-        hit = [m for m in JIT_FALLBACK_MARKERS if m in log_tail]
-        verification["no_jit_fallback"] = smoke_ok and not hit
-        if hit:
-            smoke_note += f"；serve.log 出现 JIT 回退标记：{'、'.join(hit)}"
+    verification["no_jit_fallback"], _resolved_name, smoke_note = smoke_check(
+        deps, port=port, model_name=model_name, log_path=manager.log_path
+    )
     notes.append(smoke_note)
 
     # 第一层 binary_mtime_ok：生效载体新鲜。逐类各有一条独立证据：triton 查

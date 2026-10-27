@@ -748,6 +748,31 @@ def test_rollback_declares_code_and_service_effects(tmp_path):
     assert task.params["serve_command"] == RESOLVED["serve_command"]
 
 
+def test_rollback_params_cover_every_editable_tree(tmp_path):
+    """回退的恢复面覆盖编辑的落点面：resolved 配了上游 vllm 仓根就两棵都给——
+    只回主树会把落上游的改动留在树上继续被 import（r25 真机案的回退侧）。"""
+    store = StateStore(tmp_path / "tuner-demo", "tuner-demo")
+    store.create_run(model="demo")
+    try:
+        context = handlers.PlanContext(
+            store,
+            phase=pm.ROLLBACK,
+            round_no=1,
+            inputs={},
+            resolved={
+                **RESOLVED,
+                "vllm_ascend_root": "/repo/vllm-ascend",
+                "vllm_root": "/repo/vllm",
+            },
+            params={},
+        )
+        task = handlers.plan_tasks(context)[0]
+        assert task.kind == "rollback.execute"
+        assert task.params["repo_dir"] == ["/repo/vllm-ascend", "/repo/vllm"]
+    finally:
+        store.close()
+
+
 def test_close_stops_service(tmp_path):
     """终态停服，释放共享集群的卡与端口。"""
     context = make_plan_context(tmp_path, pm.CLOSE)
@@ -1434,7 +1459,7 @@ def test_ot_reject_opens_new_round_and_carries_candidates(tmp_path):
         _write_tuning_result(
             coordinator.run_dir, op_speedup_pct=0.0, gain_threshold_pct=0.0
         )
-        outcome = coordinator.tick()
+        coordinator.tick()
         assert coordinator.machine.phase == pm.ATTRIBUTION
         assert coordinator.machine.round_no == 2
         # 结转后的新轮候选池：选中者已标 exhausted 并附"哪轮、为何"

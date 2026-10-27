@@ -930,7 +930,10 @@ def decide_next_phase(inputs: dict[str, Any]) -> Decision | None:
             "BLOCKED_RECONCILE",
             inputs,
             {},
-            f"生效态无法判定，拒绝在度量前继续：{undecidable}",
+            f"生效态无法判定，拒绝在度量前继续：{undecidable}。"
+            "处置：确认 patch 应用状态后重新应用完整 diff，或清工作树回退"
+            "（rollback.execute 即处置手段，恢复成功会清掉在途标记），"
+            "再以 resume --unblock 解除",
         )
     phase = inputs.get("phase")
     handler = _HANDLERS.get(str(phase))
