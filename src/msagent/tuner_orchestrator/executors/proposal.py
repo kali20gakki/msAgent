@@ -30,7 +30,7 @@ from msagent.tuner_orchestrator.executors.base import (
     failed,
     succeeded,
 )
-from msagent.tuner_orchestrator.executors.operator import msopprof_argv
+from msagent.tuner_orchestrator.executors.operator import SOC_GENERATIONS, msopprof_argv
 from msagent.tuner_orchestrator.state import schema
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
@@ -371,7 +371,8 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     入：``context.task.params`` 需含 ``op``；支持 ``msopprof_args``（采集参数）、
     ``accuracy_command``（工程自带的精度测试命令）、``accuracy_covers``（该命令
-    覆盖被改实现的依据）、``mechanism``、``cases``、``round_no``。
+    覆盖被改实现的依据）、``soc``/``soc_basis``（芯片代际及其依据，配置没配时
+    由提案补上）、``mechanism``、``cases``、``round_no``。
     出：产物为 ``round-N/tuning/<op>/plan.json``；带 shape 修正时一并写回
     ``round-N/hotspots.json``。
 
@@ -425,6 +426,34 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "颠倒",
             ERROR_CONTRACT,
         )
+
+    # 芯片代际与依据成对收（与 accuracy_command/accuracy_covers 同一条纪律），词表
+    # 与基线执行器同一份（SOC_GENERATIONS）——分开写两份会漂成"提案收下了执行器
+    # 拒收"。**只认代际串**：型号串（如 Ascend910B3）推不出代际，收下它不会报错，
+    # 只会把结果静默记到错的代际名下。配置（e2e_config.yaml 的 soc）已给时提案
+    # 不必重复给——规划器取值时配置侧优先
+    soc = params.get("soc")
+    if soc is not None:
+        soc = str(soc).strip()
+        if soc not in SOC_GENERATIONS:
+            return failed(
+                f"soc 只认代际串 {'/'.join(SOC_GENERATIONS)}，收到的是 "
+                f"{params.get('soc')!r}——型号串推不出代际，记档会静默落在错的代际"
+                "名下，而代际决定这些数字能和什么比。对照同场既有 run 的"
+                " resolved.json/plan.json 里记的值给出代际，并在 soc_basis 里说明"
+                "现场型号与版本如何对应到这一代",
+                ERROR_CONTRACT,
+            )
+        if not (
+            isinstance(params.get("soc_basis"), str) and params["soc_basis"].strip()
+        ):
+            return failed(
+                "给了 soc（芯片代际）但没给 soc_basis——无据的代际等于把整场结果"
+                "记到说不清出处的一代名下。给出依据：现场 npu-smi 型号与 "
+                "CANN/torch_npu 版本如何对应到这一代，或抄录同场既有 run 记录的"
+                "出处",
+                ERROR_CONTRACT,
+            )
 
     # 硬件上限证据只收非空字符串：它会被原样记进停止判读的 detail，供人事后
     # 核查"当时凭什么说到了硬件上限"。裸 true / 空串等于让提案一句话终止整场
@@ -499,6 +528,13 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "timing_direction": timing_direction,
         "timing_method": params.get("timing_method"),
         "mode": params.get("mode"),
+        # 芯片代际与依据：配置（e2e_config.yaml 的 soc）缺时由提案补上，词表与依据
+        # 上面已拦。op.baseline 的派发参数从 plan 取它（resolved 或 plan 双源）——
+        # 此前 payload 白名单漏了这两个键，agent 提了、落盘即丢，双源皆空被拒又调
+        # agent 重提（再丢）：真机 27B 的三个 attempt 会话（26/50 轮）全烧在这个
+        # 环上
+        "soc": soc,
+        "soc_basis": params.get("soc_basis"),
         # 工程命令的工作目录。相对路径的测试与 harness 在控制面的工作目录里找不到
         "work_dir": params.get("work_dir"),
         "mechanism": params.get("mechanism"),
@@ -528,6 +564,9 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         metrics={
             "has_accuracy_command": bool(payload["accuracy_command"]),
             "has_coverage_evidence": bool(payload["accuracy_covers"]),
+            # 芯片代际是否由本提案给出——task_done 的可见事实；配置侧给的则
+            # False（与 has_accuracy_command 的"记录什么"同款语义）
+            "has_soc": bool(soc),
             # 修正是要被看见的事实：一份改过 dtype 的候选记录，事后对账时得知道它
             # 在哪一步被谁改过，而不是发现"与归因时的值不一样"却查不出为什么
             "shapes_corrected": corrected,

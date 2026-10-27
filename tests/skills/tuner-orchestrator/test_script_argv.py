@@ -273,6 +273,27 @@ def test_missing_soc_is_refused_not_passed_as_empty(tmp_path):
     assert result.ok is False and "代际" in (result.error or "")
 
 
+def test_model_string_soc_is_refused_before_any_measurement(tmp_path):
+    """soc 词表外（型号串）在基准测量之前拒收。
+
+    型号串（如 Ascend910B3）过得了必填门，然后静默记到错的代际名下——真机 27B 的
+    attempt-3 提案给的正是它。词表与提案侧同一份（SOC_GENERATIONS）；时序也要
+    钉住：拒在测量之前。真机上缺参的那个 attempt 是测完一轮基准（81.83s）才在
+    落盘步被拒的，词表外若同样后置，烧的就不止测量。
+    """
+    run_dir = tmp_path / "tuner-probe"
+    base = seed(run_dir)
+    recorder = Recorder()
+    deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
+    deps.scripts = recorder  # type: ignore[assignment]
+    params = {**params_for("op.baseline", base), "soc": "Ascend910B3"}
+    task = Task(task_id="op.baseline", kind="op.baseline", params=params)
+    result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert "代际串" in (result.error or "")
+    assert recorder.calls == [], "词表外 soc 必须拦在基准测量之前，而不是测完再拒"
+
+
 # ------------------------------------------------- 收益方向传到对比报告
 
 

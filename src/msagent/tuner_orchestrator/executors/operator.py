@@ -80,6 +80,12 @@ TIMING_METHODS = ("event", "sim", "msprof", "msprof_task_duration", "profiler_su
 # 不同，控制面不猜。
 TIMING_READERS = ("timing_regex", "timing_json_field")
 
+# ``--soc`` 的词表，同样取自脚本声明（help 写着 a2/a3/a5）。收的是**代际串**：
+# 型号串（如 Ascend910B3）推不出代际——收下它不会报错，只会把结果静默记到错的
+# 代际名下，而代际决定这些数字能和什么比。真机 27B 的 attempt-3 提案给的正是
+# 型号串：即便落库修好，词表不拦它还是会一路绿着进档案
+SOC_GENERATIONS = ("a2", "a3", "a5")
+
 # 耗时兜底解析只看输出尾部这一窗口：从末尾起的解析尝试最坏 O(n²)，而字段所在的
 # 总结文档在命令的末尾——命令再长，最后一步才是解析脚本
 TIMING_JSON_WINDOW = 256 * 1024
@@ -527,6 +533,27 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "timing_direction 只认 lower（读数越小越好，如耗时）或 higher（越大"
             "越好，如吞吐/带宽），收到的是 {direction!r}——它决定收益的符号口径，"
             "不敢替提案默认",
+            ERROR_CONTRACT,
+        )
+
+    # 芯片代际赶在测量之前拦（词表与缺失两层）：result_saver 的 --soc 必填，缺了或
+    # 错了这次任务都到不了落盘。原先缺参要等基准测完才在 _record_result 拒——真机
+    # 27B 每个缺 soc 的 attempt 都白烧一遍基准测量（一轮 81.83s）；词表外的值（型号
+    # 串）则更糟：一路绿着记进档案。_record_result 的缺失拦收仍保留——op.perf 从
+    # scope 读回 soc，scope 缺席时它兜底
+    soc = str(params.get("soc") or "").strip()
+    if soc and soc not in SOC_GENERATIONS:
+        return failed(
+            f"soc 只认代际串 {'/'.join(SOC_GENERATIONS)}，收到的是 {soc!r}——型号串"
+            "推不出代际，记档会静默落在错的代际名下。对照同场既有 run 的"
+            " resolved.json/plan.json 里记的值，或经 op.plan 提案给出并附 soc_basis"
+            "依据",
+            ERROR_CONTRACT,
+        )
+    if not soc:
+        return failed(
+            "缺少芯片代际（soc）：result_saver 要它且推不出来——"
+            "在 e2e_config.yaml 配 soc，或由提案给出并说明依据",
             ERROR_CONTRACT,
         )
 

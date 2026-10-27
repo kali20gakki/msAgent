@@ -1095,6 +1095,39 @@ def test_baseline_dispatch_carries_the_timing_direction(tmp_path):
         coordinator.close()
 
 
+def test_baseline_dispatch_takes_the_planned_soc_when_config_has_none(tmp_path):
+    """配置没配 soc 时派发参数取 plan 落盘的值——双源的 plan 一侧真的通。
+
+    真机 27B：提案带了 soc 而 plan 落库剥掉它，resolved 与 plan 双源皆空，
+    op.baseline 拒收又调 agent 重提（再剥），三个 attempt 会话空转。配置侧
+    优先一并在本测试钉住——提案只是配置缺时的兜底，不是另一票。
+    """
+    run_dir = seed(tmp_path, plan=dict(PLAN_WITH_BENCH, soc="a2"))
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+        )
+        assert handlers.plan_tasks(context)[0].params["soc"] == "a2"
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={"soc": "a3"},
+            params=coordinator.params,
+        )
+        assert handlers.plan_tasks(context)[0].params["soc"] == "a3"
+    finally:
+        coordinator.close()
+
+
 def test_executed_commands_are_confined_to_this_run_cards(tmp_path):
     """会执行外部命令的动作都要带上本 run 的可见卡。
 

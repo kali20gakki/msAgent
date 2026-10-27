@@ -623,6 +623,60 @@ def test_plan_lands_the_timing_direction_for_the_baseline(tmp_path):
     assert payload["timing_direction"] == "higher"
 
 
+# ------------------------------------------------- 芯片代际随提案落盘
+
+
+def test_plan_lands_soc_with_its_basis_for_the_baseline(tmp_path):
+    """soc/soc_basis 随 plan 落盘——op.baseline 的派发参数从 plan 取（双源之一）。
+
+    真机 27B：agent 提案带了 soc，而 payload 白名单漏了这两个键，落盘即丢——
+    op.baseline 双源皆空拒收又调 agent 重提（再丢），三个 attempt 会话全烧在
+    这个环上。此测试钉住"提了就落"。
+    """
+    result, run_dir = plan_task(
+        tmp_path,
+        msopprof_args=["--kernel-name", OP],
+        soc="a2",
+        soc_basis="npu-smi 现读 8 卡 Ascend910B3，CANN 9.1.0——910B 系属 a2 代",
+    )
+    assert result.ok, result.error
+    assert result.metrics["has_soc"] is True
+    payload = json.loads(
+        (run_dir / "round-1" / "tuning" / OP / "plan.json").read_text(encoding="utf-8")
+    )
+    assert payload["soc"] == "a2"
+    assert "Ascend910B3" in payload["soc_basis"]
+
+
+def test_plan_refuses_a_model_string_as_soc(tmp_path):
+    """soc 只认代际串——型号串过得了必填门，然后静默记到错的代际名下。
+
+    真机 27B 的 attempt-3 提案给的正是 Ascend910B3：若只补落库不拦词表，它会
+    一路绿着进档案。基线执行器同款判定再拦一次（防不经提案的写盘路径），
+    两处同一份词表（SOC_GENERATIONS）。
+    """
+    result, _ = plan_task(
+        tmp_path,
+        msopprof_args=["--kernel-name", OP],
+        soc="Ascend910B3",
+        soc_basis="现场型号即依据",
+    )
+    assert result.ok is False
+    assert "代际串" in (result.error or "")
+    assert "a2/a3/a5" in (result.error or "")
+
+
+def test_plan_refuses_soc_without_a_basis(tmp_path):
+    """给了 soc 但没给 soc_basis 拒收——无据的代际说不清出处。
+
+    与 accuracy_command/accuracy_covers 同一条纪律：值决定结果记到哪，依据
+    说明凭什么。缺 soc 的拒收文案里写的正是"由提案给出并说明依据"。
+    """
+    result, _ = plan_task(tmp_path, msopprof_args=["--kernel-name", OP], soc="a2")
+    assert result.ok is False
+    assert "soc_basis" in (result.error or "")
+
+
 def test_mechanism_lists_reach_the_stop_criterion_state(tmp_path):
     """提案声明的剩余/已证伪机制能被停止准则读到。
 
