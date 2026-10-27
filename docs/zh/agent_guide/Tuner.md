@@ -107,7 +107,7 @@ setsid nohup msagent -a Tuner -am aggressive --trace-jsonl trace.jsonl \
 | 模型路径 | 必需 | 无则询问 |
 | NPU 卡号 / 端口 | 可选 | auto 自动选空闲卡 / 默认 8000 |
 | 整网 profiling 数据路径 | 可选 | 无数据且环境具备时自采（会确认成本） |
-| vllm / vllm-ascend / CANN 源码仓路径 | 按需 | 算子源码在外部仓时索取；未提供则该候选只出建议不修改（CANN 候选可经审批自动克隆配套分支） |
+| vllm / vllm-ascend / CANN 源码仓路径 | 按需 | vllm-ascend 仓在 `e2e_config.yaml` 的 `vllm_ascend_root` 配置；算子 kernel 真身在上游 vllm 仓时**另配 `vllm_root`**（控制面按哪棵树有改动选编辑落点，不配则只认 vllm-ascend 树）；CANN 候选未提供时可经审批自动克隆配套分支 |
 | 期望指标（吞吐/TPOT 目标、TTFT 上限、时间预算） | 可选 | 默认"TTFT 硬门 20 ms + 吞吐/TPOT 任一超噪声带提升且精度不回归"，报告中声明口径 |
 
 ## 终止条件

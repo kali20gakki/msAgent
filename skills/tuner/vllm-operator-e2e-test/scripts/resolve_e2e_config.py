@@ -48,6 +48,11 @@ DEFAULTS = {
     "served_model_name": None,  # 默认从 model_path 派生
     "tokenizer": None,          # 默认 = model_path
     "vllm_ascend_root": None,
+    # 上游 vllm 仓根（可选）。算子 kernel 真身可在上游（vllm-ascend 只是平台接线层，
+    # 如 block_table 的 _compute_slot_mapping_kernel 实现在 vllm/vllm/v1/worker/），
+    # 编辑落上游时只有配了它控制面才核得到那棵树——不配则 op.edit 仍只认
+    # vllm_ascend_root（与旧口径一致）。控制面不探测不猜：上游仓位置是环境事实
+    "vllm_root": None,
     "with_profiler_config": False,
     "profiler_output_dir": "./model_profiler/e2e_pf",
     "extra_serve_args": None,   # 任意 vllm serve 附加参数（社区优化项透传）

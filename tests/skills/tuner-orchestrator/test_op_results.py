@@ -1372,6 +1372,93 @@ def _dirty_tree_run(tmp_path, *, porcelain: str):
     )
 
 
+class TwoTreeGitScripts(GitAnsweringScripts):
+    """双树版 git 假件：按 ``-C`` 的目录分派主树与上游仓两套答案。
+
+    editable_trees 验的树不止主树一棵，git 答案须随问的那棵走——否则上游树
+    会拿到主树的状态，双树口径就验不出来。
+    """
+
+    def __init__(
+        self, main: Path, upstream: Path, *, main_porcelain: str, upstream_porcelain: str
+    ) -> None:
+        super().__init__(main, porcelain=main_porcelain)
+        self.upstream = upstream
+        self.upstream_porcelain = upstream_porcelain
+
+    def _executor(self, command, *, cwd, env, timeout):
+        if command[:2] == ["git", "-C"] and len(command) > 2:
+            try:
+                asked = Path(str(command[2])).resolve()
+            except OSError:
+                asked = None
+            if asked is not None and asked == Path(self.upstream).resolve():
+                args = command[3:]
+                if "--is-inside-work-tree" in args:
+                    return 0, "true\n", ""
+                if "--show-toplevel" in args:
+                    return 0, f"{self.upstream}\n", ""
+                if "rev-parse" in args:
+                    return 0, f"{self.upstream}/.git\n", ""
+                if "status" in args:
+                    return 0, self.upstream_porcelain, ""
+                return 0, "", ""
+        return super()._executor(command, cwd=cwd, env=env, timeout=timeout)
+
+
+def _two_tree_baseline_run(tmp_path, *, main_porcelain: str, upstream_porcelain: str):
+    """出：接双树 git 假件的 op.baseline 执行结果、脚本假件与 run 目录。
+
+    resolved.json 同时配主树与上游仓（``vllm_root``）——没配它时上游树根本
+    不进验树清单，那是另一条用例的事。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    main = tmp_path / "main"
+    main.mkdir()
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "baseline").mkdir()
+    (run_dir / "baseline" / "resolved.json").write_text(
+        json.dumps(
+            {
+                "vllm_ascend_root": str(main),
+                "vllm_root": str(upstream),
+                "torch_npu_python": "/opt/fake/python",
+            }
+        ),
+        encoding="utf-8",
+    )
+    scripts = TwoTreeGitScripts(
+        main, upstream, main_porcelain=main_porcelain, upstream_porcelain=upstream_porcelain
+    )
+    deps = ExecutorDeps(
+        run_dir=run_dir, scripts=scripts, http_post=lambda url, timeout: 200
+    )
+    task = Task(
+        task_id="t",
+        kind="op.baseline",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "shapes_topn": [["8,157", "int64"]],
+            "soc": "a2",
+            "benchmark_command": ["python", "bench.py"],
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
+            "cwd": str(main),
+        },
+    )
+    return (
+        op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps),
+        scripts,
+        run_dir,
+    )
+
+
 def test_a_baseline_refuses_to_measure_a_dirty_tree(tmp_path):
     """基线量的是未改动的实现——树上有已跟踪改动时拦下，不量出一把假尺。
 
@@ -1387,6 +1474,32 @@ def test_a_baseline_refuses_to_measure_a_dirty_tree(tmp_path):
     assert result.error_class == "environment"
     assert "已跟踪改动" in (result.error or "")
     assert scripts.argv == [], "脏树上不得开跑基准命令"
+
+
+def test_a_baseline_refuses_when_only_the_upstream_tree_is_dirty(tmp_path):
+    """主树干净而上游 vllm 仓（``vllm_root``）有改动——同样拦，不量出一把假尺。
+
+    编辑落上游时主树必然干净（真机 r25：kernel 真身在上游仓）：只验主树会把
+    带改动的实现当基线量，之后每个优化都被判成无收益——比 op.edit 被误拦
+    更隐蔽，静默假阴性没有任何门禁会觉得异常。
+    """
+    result, scripts, _ = _two_tree_baseline_run(
+        tmp_path, main_porcelain="", upstream_porcelain=" M vllm/v1/worker/block_table.py\n"
+    )
+    assert result.ok is False
+    assert result.error_class == "environment"
+    assert "已跟踪改动" in (result.error or "")
+    assert "block_table" in (result.error or "")
+    assert scripts.argv == [], "上游树脏时同样不得开跑基准命令"
+
+
+def test_a_baseline_measures_when_both_trees_are_clean(tmp_path):
+    """双树都干净时照测——配了 ``vllm_root`` 不收紧放行条件。"""
+    result, scripts, _ = _two_tree_baseline_run(
+        tmp_path, main_porcelain="", upstream_porcelain=""
+    )
+    assert result.ok, result.error
+    assert scripts.argv, "双树干净时基准命令应该跑"
 
 
 def test_a_baseline_measures_a_clean_tree(tmp_path):

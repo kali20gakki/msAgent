@@ -475,7 +475,7 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     direction = params.get("timing_direction")
     if direction is not None and direction not in ("lower", "higher"):
         return failed(
-            f"timing_direction 只认 lower（读数越小越好，如耗时）或 higher（越大"
+            "timing_direction 只认 lower（读数越小越好，如耗时）或 higher（越大"
             "越好，如吞吐/带宽），收到的是 {direction!r}——它决定收益的符号口径，"
             "不敢替提案默认",
             ERROR_CONTRACT,
@@ -509,16 +509,18 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     }
     base.mkdir(parents=True, exist_ok=True)
 
-    # **基线量的是未改动的实现，量之前先验树。** 树上有已跟踪改动时量出来的是
-    # edited vs edited，delta≈0 的假 no-gain 会把真能收的优化判死（真机 a15 即
-    # 如此，当时靠人工手术回退后重测才拿到真基线）。口径拨回时控制面会先按
-    # patch 记录回退，这里拦的是回退没做成、或现场被别的手动过的情形——故判
-    # environment 而非 contract：它不是提案的毛病，重提同样参数救不了。树定位
-    # 不出时放行，与 import 交叉验证同一条降级纪律（探不出不拦，让失败自己报）
+    # **基线量的是未改动的实现，量之前先验树——每棵可能承载编辑的树都验。**
+    # 树上有已跟踪改动时量出来的是 edited vs edited，delta≈0 的假 no-gain 会把
+    # 真能收的优化判死（真机 a15 即如此，当时靠人工手术回退后重测才拿到真基线）。
+    # 算子 kernel 真身可在上游 vllm 仓（vllm_root 配了才验那棵）：编辑落上游时
+    # 主树是干净的，只验主树会把带改动的实现当基线量——与 op.edit 的选树是
+    # 同一双仓口径。口径拨回时控制面会先按 patch 记录回退，这里拦的是回退没
+    # 做成、或现场被别的手动过的情形——故判 environment 而非 contract：它不是
+    # 提案的毛病，重提同样参数救不了。树定位不出时放行，与 import 交叉验证同
+    # 一条降级纪律（探不出不拦，让失败自己报）
     from msagent.tuner_orchestrator.executors import patch as pt
 
-    tree, _mismatch = pt.resolve_tree(deps, claimed=params.get("cwd"))
-    if tree:
+    for tree in pt.editable_trees(deps):
         status = pt.tree_status(deps, tree)
         if status.is_git and status.modified:
             preview = "、".join(status.modified[:3])

@@ -426,16 +426,32 @@ def test_patch_with_context_lines_applies_byte_exactly(deps, repo):
 # ---------------------------------------------------------------- op.edit 接线
 
 
-def _resolved(deps: ExecutorDeps, root) -> None:
-    """入：``deps``、``root`` 工程仓根。出：无（写出配置解析产物）。"""
+def _resolved(deps: ExecutorDeps, root, *, vllm_root=None) -> None:
+    """入：``deps``、``root`` 主树根、``vllm_root`` 上游仓根（None=不配）。
+    出：无（写出配置解析产物）。"""
     import json
 
+    payload = {"vllm_ascend_root": str(root)}
+    if vllm_root is not None:
+        payload["vllm_root"] = str(vllm_root)
     path = Path(deps.run_dir) / "baseline" / "resolved.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"vllm_ascend_root": str(root)}, ensure_ascii=False),
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+@pytest.fixture
+def upstream(tmp_path: Path) -> Path:
+    """出：第二个干净 git 仓——上游 vllm 仓的替身（kernel 真身在此）。"""
+    root = tmp_path / "upstream"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    (root / "block_table.py").write_text(
+        "class BlockTable:\n    def compute_slot_mapping(self):\n        return []\n",
         encoding="utf-8",
     )
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "init")
+    return root
 
 
 def _edit(deps: ExecutorDeps, **params):
@@ -499,28 +515,6 @@ def test_edit_fails_as_environment_when_the_root_is_not_a_repo(deps, tmp_path):
     assert result.error_class == ERROR_ENVIRONMENT
 
 
-def test_edit_notes_a_work_dir_mismatch_without_failing(deps, repo, tmp_path):
-    """位置不一致只记录不判失败。
-
-    失败是多余的：真改在别处的话权威那棵树必然干净，"工作树没有改动"会以更准确的
-    措辞拦住；而提案本就没被要求给 ``work_dir``，为非必填项判失败只是在扣分。
-    """
-    import json
-
-    _resolved(deps, repo)
-    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
-
-    result = _edit(deps, work_dir=str(tmp_path / "somewhere-else"))
-    assert result.ok, result.error
-    record = json.loads(
-        (
-            deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds" / "1" / "edit.json"
-        ).read_text(encoding="utf-8")
-    )
-    assert "work_dir_mismatch" in record
-    assert Path(record["tree"]).resolve() == repo.resolve()
-
-
 def test_edit_records_new_files_left_out_of_the_diff(deps, repo):
     """主工作树上未纳入 diff 的新增文件要如实记下。
 
@@ -541,6 +535,107 @@ def test_edit_records_new_files_left_out_of_the_diff(deps, repo):
     )
     assert record["untracked_not_in_diff"] == ["brand_new.py"]
     assert result.metrics["untracked_not_in_diff"] == 1
+
+
+# ------------------------------------------------- 双仓选树（真机 r25 落点盲区）
+
+
+def test_edit_selects_the_upstream_tree_when_main_is_clean(deps, repo, upstream):
+    """kernel 真身在上游 vllm 仓时，编辑落上游树——单树口径曾把它判成违约。
+
+    真机 r25：算子实现在上游仓，编辑会话在上游树上做出了与提案逐字节一致的
+    diff，而控制面只核 vllm-ascend 主树——主树在结构上不可能出现该改动，两次
+    contract_violation"工作树没有任何改动"。配置 ``vllm_root`` 后按哪棵树有
+    改动选树：本用例即那单的直测。
+    """
+    import json
+
+    _resolved(deps, repo, vllm_root=upstream)
+    (upstream / "block_table.py").write_text(
+        "class BlockTable:\n    def compute_slot_mapping(self):\n"
+        "        return [1]  # token 并行 grid\n",
+        encoding="utf-8",
+    )
+
+    result = _edit(deps, work_dir=str(upstream))
+    assert result.ok, result.error
+    written = (
+        deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds" / "1" / "patch.diff"
+    ).read_text(encoding="utf-8")
+    assert "token 并行 grid" in written
+    record = json.loads(
+        (
+            deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds" / "1" / "edit.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert Path(record["tree"]).resolve() == upstream.resolve()
+    assert "上游" in record["tree_note"]
+    # work_dir 与选中树一致：不是位置不符，无 mismatch 提示
+    assert "提案声称" not in record["tree_note"]
+
+
+def test_edit_prefers_the_main_tree_when_it_has_changes(deps, repo, upstream):
+    """主树有改动时仍选主树——配了上游仓不改变主树优先的旧口径。"""
+    _resolved(deps, repo, vllm_root=upstream)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    (upstream / "block_table.py").write_text("x = 1\n", encoding="utf-8")
+
+    result = _edit(deps)
+    assert result.ok, result.error
+    assert Path(result.metrics["tree"]).resolve() == repo.resolve()
+
+
+def test_edit_without_vllm_root_configured_keeps_the_single_tree_rule(deps, repo):
+    """没配上游仓时行为与旧口径一字不差：主树干净即失败（无静默回退）。"""
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
+    _resolved(deps, repo)  # 不配 vllm_root
+    result = _edit(deps, diff="--- a\n+++ b\n")
+    assert not result.ok
+    assert result.error_class == ERROR_CONTRACT
+    assert "没有任何改动" in result.error
+
+
+def test_edit_notes_when_the_claimed_dir_differs_from_the_selected_tree(
+    deps, repo, upstream, tmp_path
+):
+    """选中上游树而提案声称别处：tree_note 如实记位置不符，不判失败。"""
+    import json
+
+    _resolved(deps, repo, vllm_root=upstream)
+    (upstream / "block_table.py").write_text("y = 1\n", encoding="utf-8")
+
+    elsewhere = tmp_path / "somewhere-else"
+    result = _edit(deps, work_dir=str(elsewhere))
+    assert result.ok, result.error
+    record = json.loads(
+        (
+            deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds" / "1" / "edit.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert "提案声称" in record["tree_note"]
+
+
+def test_edit_notes_a_work_dir_mismatch_without_failing(deps, repo, tmp_path):
+    """位置不一致只记录不判失败（单树口径下的同款行为，键名改为 tree_note）。
+
+    失败是多余的：真改在别处的话权威那棵树必然干净，"工作树没有改动"会以更准确的
+    措辞拦住；而提案本就没被要求给 ``work_dir``，为非必填项判失败只是在扣分。
+    """
+    import json
+
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+
+    result = _edit(deps, work_dir=str(tmp_path / "somewhere-else"))
+    assert result.ok, result.error
+    record = json.loads(
+        (
+            deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds" / "1" / "edit.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert "提案声称" in record["tree_note"]
+    assert Path(record["tree"]).resolve() == repo.resolve()
 
 
 # ------------------------------------------------- 落盘位置与同款拦截

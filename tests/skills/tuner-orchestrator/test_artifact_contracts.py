@@ -1146,6 +1146,11 @@ def test_resolved_config_reads_have_producers():
         reads |= set(
             re.findall(r'context\.resolved\s*or\s*\{\}\)\.get\(\s*"([a-z_]+)"', text)
         )
+        # ``_resolved_value(deps, "key")`` 是同一条读取的间接形态（双仓选树
+        # 引入）——漏扫它会让 ``vllm_root`` 这类键的产出方契约形同虚设
+        reads |= set(
+            re.findall(r'_resolved_value\(\s*\w+,\s*"([a-z_]+)"', text)
+        )
 
     orphans = sorted(reads - produced)
     assert not orphans, (

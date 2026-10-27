@@ -419,7 +419,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     timing_direction = params.get("timing_direction")
     if timing_direction is not None and timing_direction not in ("lower", "higher"):
         return failed(
-            f"timing_direction 只认 lower（读数越小越好，如耗时）或 higher（越大"
+            "timing_direction 只认 lower（读数越小越好，如耗时）或 higher（越大"
             "越好，如吞吐/带宽），收到的是 {timing_direction!r}。benchmark_command "
             "读出来的是吞吐/带宽类读数时必须显式给 higher——方向错了整场收益判定"
             "颠倒",
@@ -586,8 +586,11 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     改动仍由 agent 在工程仓里写（部署侧那台机上 vllm-ascend 是 editable 安装且
     import 直接解析到工程仓，所以改在隔离副本里根本测不到）；本执行器做四件事：
 
-    1. **工作树由控制面定**，取 ``resolved`` 的 ``vllm_ascend_root``，不取提案给的
-       路径。提案给了而不一致只记录、不判失败——真改在别处的话权威那棵树必然干净，
+    1. **工作树由控制面定**，不取提案给的路径：主树取 ``resolved`` 的
+       ``vllm_ascend_root``；主树干净而配置的上游仓（``vllm_root``）有改动时选
+       上游树——算子 kernel 真身可在上游 vllm 仓，编辑落上游时主树结构上不可能
+       出现该改动，单树口径会把真编辑判成"工作树没有任何改动"（真机 r25 验出）。
+       提案给了而不一致只记录、不判失败——真改在别处的话各棵树必然干净，
        第 3 条会以更准确的措辞拦住，而为一个非必填项判失败只是扣分。
     2. **diff 从工作树 ``git diff`` 生成**。此前这里把提案里的 ``diff`` 字段直接
        落盘，记下的是它声称改了什么；一份记录着未发生之事的产物比没有产物更糟，
@@ -605,12 +608,12 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not op:
         return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
 
-    tree, mismatch = pt.resolve_tree(deps, claimed=params.get("work_dir"))
+    tree, note = pt.resolve_edit_tree(deps, claimed=params.get("work_dir"))
     if not tree:
         # 取不到工程仓根是**环境问题**，不是提案问题：提案没义务给这个事实，而门禁
         # 也查不了它。错记成契约违规会让那条"门禁要求须覆盖执行器拒收"的契约测试
         # 失效——那条不变式只对"提案内容的毛病"成立
-        return failed(mismatch, ERROR_ENVIRONMENT)
+        return failed(note, ERROR_ENVIRONMENT)
 
     generated = pt.generate_diff(deps, tree, claimed=params.get("diff"))
     if not generated.ok:
@@ -661,12 +664,15 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     round_dir = tuning_base / "rounds" / str(edit_round)
     round_dir.mkdir(parents=True, exist_ok=True)
     (round_dir / "patch.diff").write_text(generated.diff, encoding="utf-8")
+    # ``tree`` 是实际核对的树（可为主树或上游仓树）——口径拨回的自动回退按这
+    # 份记录定位树，编辑落上游时回退才会退对地方
     edit_record: dict[str, Any] = {"tree": tree}
-    if mismatch:
-        # 位置不一致记下但不判失败。**失败是多余的**：真改在别处的话，权威那棵树必然
-        # 是干净的，上面那条"工作树没有改动"会以更准确的措辞拦住它。而提案本就没被
-        # 要求给 work_dir，为一个非必填项判它失败只是在扣分，改不了任何东西
-        edit_record["work_dir_mismatch"] = mismatch
+    if note:
+        # 选树说明（落点在上游 / 位置与声称不符）记下但不判失败。**失败是多余的**：
+        # 真改在别处的话各棵树必然干净，上面那条"工作树没有改动"会以更准确的措辞
+        # 拦住它。而提案本就没被要求给 work_dir，为一个非必填项判它失败只是在扣分，
+        # 改不了任何东西
+        edit_record["tree_note"] = note
     if params.get("variable"):
         edit_record["variable"] = params["variable"]
     if generated.untracked:

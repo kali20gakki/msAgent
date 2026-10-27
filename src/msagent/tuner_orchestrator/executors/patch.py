@@ -108,10 +108,25 @@ class DiffResult:
     detail: str = ""
 
 
+def _resolved_value(deps: ExecutorDeps, key: str) -> str:
+    """入：``deps`` 执行器依赖、``key`` 键名。出：配置解析产物里该键的字符串值。
+
+    读 ``baseline/resolved.json``；读不到或键缺失返回空串。
+    """
+    import json
+
+    path = Path(deps.run_dir) / "baseline" / "resolved.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    return str((data or {}).get(key) or "") if isinstance(data, dict) else ""
+
+
 def resolve_tree(
     deps: ExecutorDeps, *, claimed: str | None = None
 ) -> tuple[str, str]:
-    """定出该在哪棵工作树上改动。
+    """定出该在哪棵工作树上改动（主树口径）。
 
     入：``deps`` 执行器依赖、``claimed`` 提案声称的工作目录（只用于核对，不被采信）。
     出：``(工作树路径, 不一致说明)``；解析不出时路径为空串、说明给出原因。
@@ -123,15 +138,11 @@ def resolve_tree(
     ``claimed`` 与它不一致时**报出来**而不是二选一。那种不一致正是静默假阴性的入口：
     改动落在 A，而度量 import 的是 B，于是性能毫无变化，系统把它记成"这个优化无效"
     ——而优化无效是调优里的常态，不会有任何门禁觉得异常。
-    """
-    path = Path(deps.run_dir) / "baseline" / "resolved.json"
-    try:
-        import json
 
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = None
-    root = str((data or {}).get("vllm_ascend_root") or "") if isinstance(data, dict) else ""
+    只认主树的调用方用本函数（基线验树、无记录回退等）；**编辑落点要按哪棵树有
+    改动来选**的用 :func:`resolve_edit_tree`。
+    """
+    root = _resolved_value(deps, "vllm_ascend_root")
     if not root:
         return "", (
             "取不到工程仓根（baseline/resolved.json 的 vllm_ascend_root）——"
@@ -144,6 +155,81 @@ def resolve_tree(
             "「这个优化无效」而不是任何错误"
         )
     return root, ""
+
+
+def editable_trees(deps: ExecutorDeps) -> list[str]:
+    """出：本轮编辑可能落到的树，主树（``vllm_ascend_root``）在前。
+
+    上游 vllm 仓根（``vllm_root``）配了才进来——它是环境事实，控制面不探测不猜。
+    基线要求"未改动的实现"时**每一棵**都得验：编辑落上游时主树是干净的，
+    只验主树会把带改动的实现当基线量，之后每个优化都被判成无收益（真机 r25：
+    归因给出的 kernel 真身在上游仓，单树口径把真编辑判成 contract_violation）。
+    """
+    trees = [t for t in (_resolved_value(deps, "vllm_ascend_root"), _resolved_value(deps, "vllm_root")) if t]
+    seen: set[str] = set()
+    unique = []
+    for t in trees:
+        key = str(Path(t).resolve())
+        if key not in seen:
+            seen.add(key)
+            unique.append(t)
+    return unique
+
+
+def _tree_has_tracked_changes(deps: ExecutorDeps, tree: str) -> bool:
+    """出：该树是否有已跟踪改动（未跟踪新文件不算——与基线验树同口径）。"""
+    status = tree_status(deps, tree)
+    return status.is_git and bool(status.modified)
+
+
+def resolve_edit_tree(
+    deps: ExecutorDeps, *, claimed: str | None = None
+) -> tuple[str, str]:
+    """op.edit 的选树：主树优先，**按哪棵树上有改动**在上游仓树上回退。
+
+    入：``deps``、``claimed`` 提案声称的工作目录（只核对，不采信）。
+    出：``(选中的树, 说明)``；说明非空时记入 edit 记录（不判失败）；一棵都取不到
+    时树为空串、说明给出原因。
+
+    算子 kernel 真身可在上游 vllm 仓（vllm-ascend 只是平台接线层）：编辑落在上游
+    时主树在结构上不可能出现该改动——原先单树口径把这种编辑一律判成
+    contract_violation"工作树没有任何改动"，而磁盘上明明有与提案逐字节一致的
+    真改动（真机 r25 验出）。选树规则：
+
+    - 主树有改动 → 主树（配置了上游仓与否都不影响，与旧口径完全一致）；
+    - 主树干净、上游树有改动 → 上游树，说明记下落点在上游；
+    - 都干净 → 主树——"干净即失败"的措辞以主树为准；
+    - 主树缺失、上游树在 → 上游树；两棵都没有 → 失败，沿用
+      :func:`resolve_tree` 的原因。
+    """
+    main, main_reason = resolve_tree(deps)
+    fallback = _resolved_value(deps, "vllm_root")
+    if not fallback:
+        # 没配上游仓：选树与旧口径一字不差
+        selected, note = main, ""
+    elif main and _tree_has_tracked_changes(deps, main):
+        selected = main
+        note = ""
+    elif fallback and _tree_has_tracked_changes(deps, fallback):
+        selected = fallback
+        note = (
+            f"主树 {main} 干净而上游 vllm 仓 {fallback} 有本轮改动——编辑落在上游仓"
+            if main
+            else f"主树缺失，核上游 vllm 仓 {fallback}"
+        )
+    elif main:
+        selected, note = main, ""
+    elif fallback:
+        selected, note = fallback, f"只配置了上游仓根（vllm_root）：{fallback}"
+    else:
+        return "", main_reason
+    if claimed and Path(str(claimed)).resolve() != Path(selected).resolve():
+        note = (note + "；" if note else "") + (
+            f"提案声称在 {claimed} 改动，而控制面核对的树是 {selected}。"
+            "两者不一致时改动可能落在不被 import 的那一份上——那会表现为"
+            "「这个优化无效」而不是任何错误"
+        )
+    return selected, note
 
 
 def _git(
