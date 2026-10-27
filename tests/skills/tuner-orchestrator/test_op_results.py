@@ -507,7 +507,18 @@ def plan_task(tmp_path: Path, **params):
     from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
 
     run_dir = tmp_path / "tuner-demo"
-    (run_dir / "state").mkdir(parents=True)
+    # exist_ok：同用例二次调用（门的错拒+对收两半）不再撞已建目录
+    (run_dir / "state").mkdir(parents=True, exist_ok=True)
+    # --output 门（采集件落点＝验收目录）的缺省补齐：列表形态且未显式给
+    # --output 的用例统一指到验收目录；测门本身的用例在调用处自带（含错误值）
+    if isinstance(params.get("msopprof_args"), list) and "--output" not in [
+        str(item) for item in params["msopprof_args"]
+    ]:
+        params["msopprof_args"] = [
+            *params["msopprof_args"],
+            "--output",
+            str(run_dir / "round-1" / "tuning" / OP / "msopprof"),
+        ]
     task = Task(task_id="p1", kind="op.plan", params={"op": OP, **params})
     deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
     return proposal.plan(RunnerContext(task=task, run_dir=run_dir), deps), run_dir
@@ -583,7 +594,11 @@ def test_plan_accepts_the_command_dict_the_agent_naturally_produces(tmp_path):
     result, run_dir = plan_task(
         tmp_path,
         msopprof_args={
-            "command": "msprof op --application=/app/bench.py --kernel-name=" + OP,
+            "command": (
+                "msprof op --application=/app/bench.py --kernel-name=" + OP
+                + " --output "
+                + str(tmp_path / "tuner-demo" / "round-1" / "tuning" / OP / "msopprof")
+            ),
             "kernel_name": OP,
             "说明": "参数按本机 --help 探测结果给",
         },
@@ -675,6 +690,87 @@ def test_plan_refuses_soc_without_a_basis(tmp_path):
     result, _ = plan_task(tmp_path, msopprof_args=["--kernel-name", OP], soc="a2")
     assert result.ok is False
     assert "soc_basis" in (result.error or "")
+
+
+# ------------------------------------------------- 采集件落点＝验收目录
+
+
+def test_plan_refuses_msopprof_output_pointing_elsewhere(tmp_path):
+    """--output 指到验收目录之外拒收——msprof 采集成功了验收也是空的。
+
+    真机 27B：plan 把 --output 指到 tuning 根的自命名目录，四件 CSV 采集完好、
+    控制面在 ``tuning/<op>/msopprof/`` 验收为空，三次同败熔断（每次约 255s）。
+    根因是验收目录约定从未在 agent 可见面声明——此门把约定钉成契约，拒文里
+    带确切路径可照抄。
+    """
+    result, _ = plan_task(
+        tmp_path,
+        msopprof_args=[
+            "--kernel-name",
+            OP,
+            "--output",
+            str(
+                tmp_path / "tuner-demo" / "round-1" / "tuning" / "msopprof_matmulv2_r1"
+            ),
+        ],
+    )
+    assert result.ok is False
+    assert "验收" in (result.error or "")
+    assert "msopprof_matmulv2_r1" in (result.error or "")
+
+
+def test_plan_refuses_a_relative_msopprof_output(tmp_path):
+    """相对 --output 拒收——msprof 的运行目录是工程仓，相对落点必错位。"""
+    result, _ = plan_task(
+        tmp_path, msopprof_args=["--kernel-name", OP, "--output", "round-1/tuning/x"]
+    )
+    assert result.ok is False
+    assert "相对路径" in (result.error or "")
+
+
+def test_plan_refuses_msopprof_args_without_an_output(tmp_path):
+    """--output 缺席（字典形态的 command 里没有）拒收——交付件会落在工程仓里。"""
+    result, _ = plan_task(
+        tmp_path, msopprof_args={"command": f"msprof op --kernel-name={OP}"}
+    )
+    assert result.ok is False
+    assert "--output" in (result.error or "")
+
+
+def test_plan_gate_reads_the_output_from_the_command_form(tmp_path):
+    """字典形态从 command 串里读 --output 同款判定——提取与执行器诊断一份。"""
+    expected = tmp_path / "tuner-demo" / "round-1" / "tuning" / OP / "msopprof"
+    result, _ = plan_task(
+        tmp_path,
+        msopprof_args={
+            "command": f"msprof op --output=/tmp/elsewhere --kernel-name={OP}",
+            "说明": "参数按本机 --help 探测结果给",
+        },
+    )
+    assert result.ok is False
+    # Path 把 POSIX 串按平台归一（Windows 上是反斜杠），断言只锚文件名段
+    assert "elsewhere" in (result.error or "")
+    result, _ = plan_task(
+        tmp_path,
+        msopprof_args={
+            "command": f"msprof op --output {expected} --kernel-name={OP}",
+            "说明": "参数按本机 --help 探测结果给",
+        },
+    )
+    assert result.ok, result.error
+
+
+def test_plan_accepts_the_output_at_the_acceptance_dir(tmp_path):
+    """--output 给验收目录的绝对路径时照常收下，参数原样落盘。"""
+    expected = tmp_path / "tuner-demo" / "round-1" / "tuning" / OP / "msopprof"
+    result, run_dir = plan_task(
+        tmp_path, msopprof_args=["--kernel-name", OP, "--output", str(expected)]
+    )
+    assert result.ok, result.error
+    payload = json.loads(
+        (run_dir / "round-1" / "tuning" / OP / "plan.json").read_text(encoding="utf-8")
+    )
+    assert str(expected) in [str(item) for item in payload["msopprof_args"]]
 
 
 def test_mechanism_lists_reach_the_stop_criterion_state(tmp_path):

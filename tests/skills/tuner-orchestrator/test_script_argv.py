@@ -460,6 +460,42 @@ def test_msopprof_exit_zero_without_csv_is_a_failure(tmp_path):
     assert recorder.calls, "命令确实执行过（msprof 退了 0），失败判在交付件上"
 
 
+def test_empty_acceptance_reports_where_the_collection_actually_landed(tmp_path):
+    """验收目录空时，拒文指出采集的实际落点——27B 三烧 255s 才查到的路径错位。
+
+    真机形态：msprof 退出码 0、四件 CSV 落在 plan 自选的目录，验收目录空——验收
+    目录钉在代码里却没写进任何 agent 可见面，agent 无从得知（锅在声明方）。拒文
+    把"落到了哪"说出来，agent 下一轮提案就不用再猜；plan 落盘门已在源头拦新
+    提案，此处兜的是存量盘。
+    """
+    stray_root = tmp_path / "msopprof_matmulv2_r1"
+    (stray_root / "OPPROF_x").mkdir(parents=True)
+    (stray_root / "OPPROF_x" / "PipeUtilization.csv").write_text(
+        "aiv_mte3_ratio\n0.82\n", encoding="utf-8"
+    )
+    result, _ = _msopprof_run(
+        tmp_path,
+        args=["--kernel-name", OP, "--output", str(stray_root)],
+        with_csv=False,
+    )
+    assert result.ok is False
+    assert "msopprof_matmulv2_r1" in (result.error or "")
+    assert "1 份 CSV" in (result.error or "")
+    assert "op.plan" in (result.error or "")
+
+
+def test_empty_acceptance_without_output_names_the_acceptance_dir(tmp_path):
+    """没给 --output 的落空拒文直接报验收目录的绝对路径——重提有明确的靶子。"""
+    result, _ = _msopprof_run(
+        tmp_path, args=["--kernel-name", OP], with_csv=False
+    )
+    assert result.ok is False
+    error = result.error or ""
+    assert "参数里没给 --output" in error
+    acceptance = str(tmp_path / "tuner-probe" / "round-1" / "tuning" / OP / "msopprof")
+    assert acceptance in error, "拒文给出重提时要指的绝对路径"
+
+
 def test_msopprof_succeeds_when_csv_is_produced(tmp_path):
     """采到 CSV 才算成功——交付件的质量（列全不全）仍归 OT-3 判。"""
     result, _ = _msopprof_run(

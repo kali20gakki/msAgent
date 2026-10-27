@@ -30,7 +30,11 @@ from msagent.tuner_orchestrator.executors.base import (
     failed,
     succeeded,
 )
-from msagent.tuner_orchestrator.executors.operator import SOC_GENERATIONS, msopprof_argv
+from msagent.tuner_orchestrator.executors.operator import (
+    SOC_GENERATIONS,
+    msopprof_argv,
+    msopprof_output_target,
+)
 from msagent.tuner_orchestrator.state import schema
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
@@ -408,6 +412,33 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         _argv, form_error = msopprof_argv(collect_args)
         if form_error:
             return failed(form_error, ERROR_CONTRACT)
+        # 采集件的落点是控制面的验收目录（manifest 登记与下游 bound 分析都从
+        # tuning/<op>/msopprof/ 读），而这条约定此前没在任何 agent 可见面声明过
+        # ——真机 27B 的 plan 把 --output 指到 tuning 根的自命名目录：msprof 采集
+        # 成功、四件 CSV 完好，验收目录空，三次同败熔断（每次约 255s）。在此钉成
+        # 门：--output 必须给、且必须是验收目录的绝对路径；执行器侧同款提取
+        # （msopprof_output_target）做落空诊断，兜存量盘与不经提案的写盘路径
+        expected_output = _round_dir(deps, params) / "tuning" / op / "msopprof"
+        collect_output = msopprof_output_target(collect_args)
+        if collect_output is None:
+            return failed(
+                f"msopprof_args 里没给 --output——msprof 会把交付件落在运行目录"
+                f"（工程仓）里，而采集件由控制面在 {expected_output} 验收。重提时"
+                "--output 给该目录的绝对路径",
+                ERROR_CONTRACT,
+            )
+        if not (
+            collect_output.is_absolute()
+            and collect_output.resolve() == expected_output.resolve()
+        ):
+            return failed(
+                f"msopprof_args 的 --output 指到 {collect_output}，而采集件由控制面"
+                f"在 {expected_output} 验收（清单登记与下游分析都从那里读）——"
+                "msprof 采集成功了验收也是空的（真机 27B 三次同败于此）。重提时"
+                "--output 给该目录的绝对路径；相对路径不收——msprof 的运行目录是"
+                "工程仓，相对落点必错位",
+                ERROR_CONTRACT,
+            )
     if params.get("accuracy_command") and not params.get("accuracy_covers"):
         return failed(
             "给了精度命令但未说明它覆盖被改的实现（accuracy_covers）——"

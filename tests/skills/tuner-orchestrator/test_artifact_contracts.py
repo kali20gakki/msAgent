@@ -1087,6 +1087,14 @@ def test_gate_requirements_cover_what_executors_refuse():
                 **{group[0]: sample[group[0]] for group in meta.args_any_of},
             },
         }
+        if name == "op.plan":
+            # --output 门（采集件落点＝验收目录）：最小合法提案须带上它
+            payload["args"]["msopprof_args"] = [
+                "--kernel-name",
+                "demo_op",
+                "--output",
+                str(run_dir / "round-1" / "tuning" / "demo_op" / "msopprof"),
+            ]
         intent = im.Intent(
             intent_id=f"i-{name}",
             intent_type=im.PROPOSE_ACTION,

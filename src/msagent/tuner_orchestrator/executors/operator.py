@@ -49,6 +49,7 @@ __all__ = [
     "bound_analyze",
     "msopprof",
     "msopprof_argv",
+    "msopprof_output_target",
     "critic",
     "delta_report",
     "perf",
@@ -708,6 +709,31 @@ def msopprof_argv(args: Any, mode: str = "device") -> tuple[list[str], str]:
     )
 
 
+def msopprof_output_target(args: Any) -> Path | None:
+    """入：提案给的采集参数（列表或含 ``command`` 的字典）。出：``--output`` 的值。
+
+    **只提取不判对错**——对错由两处调用方各定：``op.plan`` 落盘前要求它等于
+    验收目录（绝对路径），本执行器在验收落空时拿它做诊断（"采集其实落到了
+    哪"）。两处共用一份提取，口径不会漂成"plan 认的路径执行器读不出来"。
+    """
+    if isinstance(args, dict):
+        match = re.search(
+            r"--output(?:=|\s+)(?:\"([^\"]+)\"|'([^']+)'|([^\s&;]+))",
+            str(args.get("command") or ""),
+        )
+        if match is None:
+            return None
+        return Path(match.group(1) or match.group(2) or match.group(3))
+    if isinstance(args, list):
+        items = [str(item) for item in args]
+        for index, item in enumerate(items):
+            if item == "--output" and index + 1 < len(items):
+                return Path(items[index + 1])
+            if item.startswith("--output="):
+                return Path(item.split("=", 1)[1])
+    return None
+
+
 def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """采集算子级性能数据（``msprof op`` 上板，或 simulator）。
 
@@ -789,12 +815,35 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # OT-3 判：那类失败每次重收集都有意义，而"一个 CSV 都没有"重试也不会变好
     produced = sorted(output_dir.rglob("*.csv"))
     if not produced:
-        return failed(
+        # 落空诊断先看参数里的 --output 指到哪：真机 27B 的形态是 msprof 采集
+        # 成功、四件 CSV 落在 plan 自选的目录，验收目录空——三次同败熔断后才由
+        # 部署侧翻 msopprof.log 查到路径约定不一致。把"落到了哪"直接写进拒文，
+        # 第三次的 255s 不用再烧（plan 落盘门已在源头拦新提案，此处兜存量盘）
+        detail = (
             "msprof 退出码 0 但采集目录没有任何 CSV——退出码不可信（真机验出"
-            "对坏参数也退 0），空交付件按采集失败处理。核对 msopprof.log 里的"
-            "命令行与 msprof 的报错",
-            ERROR_SCRIPT,
+            "对坏参数也退 0），空交付件按采集失败处理。"
         )
+        stray_target = msopprof_output_target(extra)
+        if stray_target is not None:
+            stray = (
+                sorted(stray_target.rglob("*.csv")) if stray_target.is_dir() else []
+            )
+            if stray:
+                detail += (
+                    f"采集其实落到了 {stray_target}（{len(stray)} 份 CSV）——"
+                    f"--output 与验收约定不一致，验收只认 {output_dir}。经 "
+                    "op.plan 重提把 --output 指到该目录的绝对路径（msprof 的"
+                    "运行目录是工程仓，相对路径会解析错位）"
+                )
+            else:
+                detail += "核对 msopprof.log 里的命令行与 msprof 的报错"
+        else:
+            detail += (
+                "参数里没给 --output——msprof 会把交付件落在运行目录（工程仓）"
+                f"里，验收目录必空。经 op.plan 重提，--output 给绝对路径 "
+                f"{output_dir}"
+            )
+        return failed(detail, ERROR_SCRIPT)
     # **产物登记只认文件**（store.register 对目录抛 FileNotFoundError）。此前
     # 声明的是目录本身，真机上 400 份 CSV 明明采到了、任务却按 missing_artifact
     # 记败——与"零 CSV 判失败"两头堵。落一份清单文件并声明它：清单即交付件的
