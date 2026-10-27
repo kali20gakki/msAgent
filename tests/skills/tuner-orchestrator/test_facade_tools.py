@@ -330,3 +330,16 @@ def test_cli_approve_rejects_unknown_id(tmp_path: Path, capsys):
     run_dir = seed_run(tmp_path)
     assert dispatch(["tuner", "approve", str(run_dir), "ap-9", "denied"]) == 1
     assert "不在待决清单" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- code-id 探针
+
+
+def test_code_id_expect_reaches_the_whole_installed_package():
+    """``code-id --expect`` 探整个装好的 msagent 包，不只 ``tuner_orchestrator`` 子包。
+
+    探照灯曾只照子包：facade 标记有一半在 ``tools/internal`` 与 ``agents`` 下，
+    它们假阴性——字符串装进包里、探针报 FAIL，验证方只能 grep 手工补验（真机
+    首装验出）。此测试拿子包外的真实标记钉住：探针范围与 code_id 身份同覆盖。
+    """
+    assert dispatch(["tuner", "code-id", "--expect", "TUNER_FACADE_TOOL_NAMES"]) == 0

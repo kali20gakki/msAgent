@@ -201,7 +201,7 @@ def add_tuner_parser(subparsers: Any) -> None:
         action="append",
         metavar="TEXT",
         help=(
-            "断言这段文本出现在装好的 tuner_orchestrator 源码里；"
+            "断言这段文本出现在装好的 msagent 包源码里（与 code_id 同覆盖）；"
             "可多次给出，有一项不在即退出码 1。"
             "用于『装完先验装进去的是什么』——验仓库不算验安装"
         ),
@@ -764,15 +764,20 @@ def _code_id(args: argparse.Namespace) -> int:
 
 
 def _installed_source_contains(text: str) -> bool:
-    """入：``text`` 待查文本。出：它是否出现在装好的 ``tuner_orchestrator`` 源码里。
+    """入：``text`` 待查文本。出：它是否出现在装好的 ``msagent`` 包源码里。
 
     读的是 ``msagent.__file__`` 推出的安装目录，而不是当前工作目录——在仓库里敲这个
     命令时两者可能不是同一份，而本命令的全部意义就在于区分它们。
+
+    范围与 :func:`msagent.tuner_orchestrator.state.codeid.compute` 的身份同覆盖
+    （整个包的 ``.py``）。曾只扫 ``tuner_orchestrator`` 子包：工具瘦身把 facade
+    标记放进 ``tools/internal`` 与 ``agents`` 后它们假阴性——字符串装进包里、探针
+    却报 FAIL，验证方只能 grep 手工补验，而这道门本该一道命令关死（真机首装验出）。
     """
     try:
         import msagent
 
-        root = Path(msagent.__file__).resolve().parent / "tuner_orchestrator"
+        root = Path(msagent.__file__).resolve().parent
         for path in sorted(root.rglob("*.py")):
             if "__pycache__" in path.parts:
                 continue
