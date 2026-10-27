@@ -44,6 +44,9 @@ CLI_MODULE = "msagent.cli.bootstrap.app"
 RUN_LOG_NAME = "logs/run.log"
 PID_FILE_NAME = "run.pid"
 PROC_FILE_NAME = "run.proc.json"
+# 协作式暂停的请求文件（CLI 写、协调器在 tick 边界消费）：平台中立、跨进程，
+# 不依赖信号能否送达 detached 进程。json 含 pid——请求归属于写它时的持有进程
+PAUSE_REQUEST_NAME = "state/pause.request"
 
 __all__ = [
     "CLI_MODULE",
@@ -51,7 +54,10 @@ __all__ = [
     "PID_FILE_NAME",
     "PROC_FILE_NAME",
     "RUN_LOG_NAME",
+    "PAUSE_REQUEST_NAME",
+    "read_pid",
     "read_spawn_info",
+    "request_pause",
     "run_process_alive",
     "spawn_detached",
     "terminate_run",
@@ -151,6 +157,14 @@ def read_spawn_info(run_dir: Path) -> SpawnInfo | None:
     )
 
 
+def read_pid(run_dir: Path) -> int | None:
+    """出：``run.pid`` 记录的当前持有进程号；没有或读不出为 None。"""
+    try:
+        return int((run_dir / PID_FILE_NAME).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
 def run_process_alive(run_dir: Path) -> bool:
     """run 的当前持有进程是否存活（按 run.pid，非"run 是否还在推进"）。
 
@@ -158,11 +172,29 @@ def run_process_alive(run_dir: Path) -> bool:
     要看控制态（stop_reason）与日志。这个判活只回答"还有进程在跑吗"，
     供 status 区分"运行中 / 已结束 / 成了孤儿账"。
     """
-    try:
-        pid = int((run_dir / PID_FILE_NAME).read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        return False
-    return _pid_alive(pid)
+    pid = read_pid(run_dir)
+    return pid is not None and _pid_alive(pid)
+
+
+def request_pause(run_dir: Path, pid: int) -> Path:
+    """落一个暂停请求，出：请求文件路径。
+
+    入：``pid`` 请求归属的持有进程号（CLI 侧取 ``run.pid`` 当时的值）。
+    协调器在 tick 边界见到请求即优雅停泊（stop_reason=paused）并消费文件；
+    **pid 对不上当前进程的请求视为死进程遗留**，被下一个 run/resume 收尸——
+    于是「CLI 探活后进程恰好死亡」的竞态窗口里，resume 不会被旧请求绊住。
+    """
+    path = run_dir / PAUSE_REQUEST_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {"pid": pid, "requested_at": datetime.now(timezone.utc).isoformat()},
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return path
 
 
 def terminate_run(run_dir: Path, *, grace_seconds: float = 10.0) -> bool:

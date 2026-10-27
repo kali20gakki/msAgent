@@ -20,11 +20,14 @@
 
 from __future__ import annotations
 
+import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from msagent.tuner_orchestrator import process
 from msagent.tuner_orchestrator.executors import register_all
 from msagent.tuner_orchestrator.executors.base import ExecutorDeps
 from msagent.tuner_orchestrator.phases import handlers, handoff
@@ -143,7 +146,8 @@ class TickOutcome:
 
     ``progressed`` 表示本 tick 是否有实际进展（派了任务或发生了迁移）；
     ``stop_reason`` 非空表示循环应结束，取值为 ``closed`` / ``blocked`` /
-    ``handoff`` / ``stalled`` / ``budget_exhausted``。
+    ``handoff`` / ``stalled`` / ``budget_exhausted``（``paused`` 由循环边界的
+    暂停检查产生，不出现在 tick 结果里）。
     """
 
     phase: str
@@ -159,8 +163,9 @@ class TickOutcome:
 class RunOutcome:
     """一次 ``run`` 调用的结果。
 
-    ``stop_reason`` 说明循环为何结束；``handoff_phase`` 在交接点停止时给出待接管的
-    阶段，调用方据此转交 AI 会话。
+    ``stop_reason`` 说明循环为何结束（``paused`` = 收到暂停请求在 tick 边界停泊，
+    resume 即续跑）；``handoff_phase`` 在交接点停止时给出待接管的阶段，调用方
+    据此转交 AI 会话。
     """
 
     phase: str
@@ -241,6 +246,11 @@ class Coordinator:
         # 预算同时约束 agent 调起（见 _agent_deadline）。原先调起读的是一个没有
         # 产出方的 params["deadline"]，故从没被限制过
         self._run_deadline = deadline
+        # 入口即一个 tick 边界：合法的暂停请求在此停泊（含 spawn 后立刻 pause 的
+        # 竞态情形）；死进程遗留的请求（pid 对不上）在此收尸——resume 不被旧请求绊住
+        paused = self._consume_pause_request(ticks)
+        if paused is not None:
+            return paused
         while ticks < max_ticks:
             if deadline is not None and time.monotonic() > deadline:
                 self._record_stop("budget_exhausted")
@@ -251,6 +261,9 @@ class Coordinator:
                     "budget_exhausted",
                     "已达时间预算",
                 )
+            paused = self._consume_pause_request(ticks)
+            if paused is not None:
+                return paused
             ticks += 1
             outcome = self.tick()
             if outcome.stop_reason:
@@ -270,6 +283,33 @@ class Coordinator:
             ticks,
             "tick_limit",
             f"已达 tick 上限 {max_ticks}",
+        )
+
+    def _consume_pause_request(self, ticks: int) -> RunOutcome | None:
+        """消费暂停请求：归属本进程就停泊，别人的（进程已死遗留）就收尸。
+
+        入：``ticks`` 已完成的 tick 数。出：停泊时的 :class:`RunOutcome`；无请求
+        或不归本进程时为 None（后者顺手删除请求文件）。
+
+        暂停是协作式的：控制文件（``state/pause.request``，见 :mod:`..process`）
+        平台中立、跨进程，tick 边界检查生效——tick 可为分钟到小时级（基线、采集、
+        agent 调起都在 tick 内），等不及的人走 ``stop`` 硬停。停泊发生在边界上，
+        **已完成的 tick 不重跑**：resume 从下一个 tick 继续，与中断恢复同一入口。
+        """
+        path = self.run_dir / process.PAUSE_REQUEST_NAME
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None  # 没有请求文件（或读不了）不拦循环
+        if isinstance(data, dict) and data.get("pid") not in (None, os.getpid()):
+            # 归属别的 pid：那是给一个已死进程的请求，本进程只是替它收尸
+            path.unlink(missing_ok=True)
+            return None
+        path.unlink(missing_ok=True)
+        detail = "收到暂停请求，在 tick 边界停泊（已完成的 tick 不重跑）"
+        self._record_stop("paused", detail)
+        return RunOutcome(
+            self.machine.phase, self.machine.round_no, ticks, "paused", detail
         )
 
     def tick(self) -> TickOutcome:

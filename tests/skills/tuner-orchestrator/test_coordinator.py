@@ -24,6 +24,7 @@ from msagent.tuner_orchestrator.coordinator import (
     Coordinator,
     TickOutcome,
 )
+from msagent.tuner_orchestrator import process
 from msagent.tuner_orchestrator.executors.base import ExecutorDeps
 from msagent.tuner_orchestrator.executors.script import ScriptResult
 from msagent.tuner_orchestrator.phases import handlers
@@ -2707,5 +2708,69 @@ def test_accept_artifacts_reports_missing_paths(tmp_path):
     try:
         rows = coordinator.accept_artifacts(["round-1/不存在.json"])
         assert rows[0]["error"] == "产物不存在"
+    finally:
+        coordinator.close()
+
+
+# ---------------------------------------------------------------- 暂停（协作式停泊）
+
+
+def _write_pause_request(coordinator: Coordinator, pid: int) -> Path:
+    """入：``pid`` 请求归属的进程号。出：已落盘的请求文件路径。"""
+    path = coordinator.run_dir / process.PAUSE_REQUEST_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"pid": pid}), encoding="utf-8")
+    return path
+
+
+def test_pause_request_stops_the_loop_at_the_entry_boundary(tmp_path):
+    """归属本进程的暂停请求：入口边界即停泊（stop_reason=paused），请求被消费。
+
+    消费即删除：停泊的事实落在控制态（stop_reason + run_stopped 事件），
+    文件留着只会绊住下一次 resume。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        path = _write_pause_request(coordinator, os.getpid())
+        outcome = coordinator.run(max_ticks=0)
+        assert outcome.stop_reason == "paused"
+        assert "不重跑" in outcome.detail
+        assert not path.exists()
+        assert coordinator.store.get_run().get("stop_reason") == "paused"
+    finally:
+        coordinator.close()
+
+
+def test_stale_pause_request_is_reaped_not_honored(tmp_path):
+    """归属别的 pid 的请求（持有进程已死）：收尸删除、不拦循环。
+
+    竞态窗口：CLI 探活后进程恰好死亡，请求文件遗留——resume 起的新进程 pid
+    对不上，若不收尸它会在入口被旧请求绊住，刚起跑就"停泊"。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        path = _write_pause_request(coordinator, 999999)
+        outcome = coordinator.run(max_ticks=0)
+        assert outcome.stop_reason == "tick_limit"
+        assert not path.exists()
+    finally:
+        coordinator.close()
+
+
+def test_pause_takes_effect_between_ticks(tmp_path, monkeypatch):
+    """tick 执行期间到达的请求：下一个 tick 边界停泊——不是只在入口看一眼。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        real_tick = coordinator.tick
+
+        def _tick_then_request():
+            result = real_tick()
+            process.request_pause(coordinator.run_dir, os.getpid())
+            return result
+
+        monkeypatch.setattr(coordinator, "tick", _tick_then_request)
+        outcome = coordinator.run(max_ticks=5)
+        assert outcome.stop_reason == "paused"
+        assert outcome.ticks == 1, "第 1 个 tick 完成后、第 2 个开始前停泊"
     finally:
         coordinator.close()

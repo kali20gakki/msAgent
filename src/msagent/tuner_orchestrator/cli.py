@@ -10,6 +10,8 @@
 - ``replay`` 用事件流中记录的判定输入重算每次迁移，与当时的结论比对。结论不一致
   说明判定逻辑已变更，据此可定位哪一次迁移受影响。
 - ``report`` 打印 run 已产出的人读报告（终报优先，否则最新一轮的投射报告）。
+- ``pause`` 协作式停泊：控制文件 + tick 边界生效（tick 可长，等不及用 ``stop``）；
+  ``stop`` 硬停机闸：立即终止 run 进程，善后交给下次 resume 的校准环节。
 
 命令本身不含判定或编排逻辑，只负责参数解析、构造协调器与结果呈现。循环为同步
 实现（sqlite、子进程、HTTP 调用皆同步），在异步的命令行入口中经线程执行，避免
@@ -26,6 +28,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from msagent.cli.theme import console
+from msagent.tuner_orchestrator import process
 from msagent.tuner_orchestrator.agents.projection import project
 from msagent.tuner_orchestrator.agents import registry as reg
 from msagent.tuner_orchestrator.phases import handoff
@@ -48,6 +51,7 @@ STOP_REASON_TEXT = {
     "stalled": "停滞：无任务可派且出口条件未满足",
     "budget_exhausted": "已达时间预算",
     "tick_limit": "已达 tick 上限",
+    "paused": "已暂停（收到暂停请求，在 tick 边界停泊）",
 }
 
 
@@ -61,7 +65,8 @@ def add_tuner_parser(subparsers: Any) -> None:
     )
     actions = parser.add_subparsers(
         dest="tuner_action",
-        metavar="{run,status,events,resume,replay,handoff-prompt,code-id,approve,report}",
+        metavar="{run,status,events,resume,replay,handoff-prompt,code-id,approve,"
+        "report,pause,stop}",
     )
 
     run_parser = actions.add_parser("run", help="Start a new tuning run")
@@ -270,6 +275,23 @@ def add_tuner_parser(subparsers: Any) -> None:
         help="以 JSON 输出（路径与正文），而非直接打印报告原文",
     )
 
+    pause_parser = actions.add_parser(
+        "pause", help="Request a graceful pause at the next tick boundary"
+    )
+    pause_parser.add_argument("run_dir", help="run 目录")
+
+    stop_parser = actions.add_parser(
+        "stop", help="Terminate the run process now (emergency brake)"
+    )
+    stop_parser.add_argument("run_dir", help="run 目录")
+    stop_parser.add_argument(
+        "--grace",
+        type=float,
+        default=10.0,
+        help="POSIX 上 SIGTERM 后等进程退出的宽限秒数（超时 SIGKILL）；"
+        "Windows 对非子进程没有温和信号，直接终止",
+    )
+
 
 async def handle_tuner_command(args: argparse.Namespace) -> int:
     """分派 ``tuner`` 的子动作。
@@ -295,9 +317,13 @@ async def handle_tuner_command(args: argparse.Namespace) -> int:
         return _events(args)
     if action == "report":
         return _report(args)
+    if action == "pause":
+        return _pause(args)
+    if action == "stop":
+        return _stop(args)
     console.print_error(
         "请指定子命令：run / status / events / resume / replay / handoff-prompt /"
-        " code-id / approve / report"
+        " code-id / approve / report / pause / stop"
     )
     return 2
 
@@ -332,7 +358,8 @@ def _run(args: argparse.Namespace) -> int:
         deadline = time.monotonic() + args.budget_minutes * 60
         outcome = coordinator.run(max_ticks=args.max_ticks, deadline=deadline)
         _report_outcome(outcome, run_dir)
-        return 0 if outcome.stop_reason in ("closed", "handoff") else 1
+        # paused 与 closed/handoff 同组：它是预期操作的结果，不是失败
+        return 0 if outcome.stop_reason in ("closed", "handoff", "paused") else 1
     finally:
         coordinator.close()
 
@@ -469,7 +496,7 @@ def _report_outcome(outcome: RunOutcome, run_dir: Path) -> None:
     )
     if outcome.stop_reason == "closed":
         console.print_success(line)
-    elif outcome.stop_reason == "handoff":
+    elif outcome.stop_reason in ("handoff", "paused"):
         console.print_warning(line)
     else:
         console.print_error(line)
@@ -481,6 +508,8 @@ def _report_outcome(outcome: RunOutcome, run_dir: Path) -> None:
             f"\n交接 {outcome.handoff_phase} 给 AI 会话；产物落回 {run_dir} 后执行：\n"
             f"  msagent tuner resume {run_dir}"
         )
+    elif outcome.stop_reason == "paused":
+        console.print(f"\n停泊可续跑：\n  msagent tuner resume {run_dir}")
     elif outcome.stop_reason == "blocked":
         console.print(
             f"\n排除阻塞原因后可继续：\n  msagent tuner resume {run_dir} --unblock"
@@ -595,6 +624,88 @@ def _approve(args: argparse.Namespace) -> int:
             + (f"；剩余待决：{'、'.join(remaining)}" if remaining else "；待决已清空")
         )
         return 0
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------- pause / stop
+
+
+def _pause(args: argparse.Namespace) -> int:
+    """请求协作式暂停：控制文件 + tick 边界生效（run 进程须在跑）。
+
+    入：``args`` pause 子命令参数。出：退出码（没有在跑的进程返回 1）。
+
+    tick 可为分钟到小时级（基线、采集、agent 调起都在 tick 内），停泊等的是
+    **当前 tick 完成**——等不及的人走 ``stop``。已停的 run 不接受暂停（请求
+    给的是活进程），直接 resume 续跑。
+    """
+    run_dir = Path(args.run_dir)
+    run = _read_run(run_dir)
+    if run is None:
+        return 1
+    if not process.run_process_alive(run_dir):
+        reason = run.get("stop_reason") or "无停止记录"
+        console.print_error(
+            f"没有在跑的 run 进程（停止原因：{reason}）。暂停请求给的是活进程；"
+            f"已停的 run 直接续跑：msagent tuner resume {run_dir}"
+        )
+        return 1
+    process.request_pause(run_dir, process.read_pid(run_dir) or 0)
+    console.print_success(
+        f"已请求暂停（{process.PAUSE_REQUEST_NAME}）。在当前 tick 完成后的边界"
+        "生效——tick 可为分钟到小时级；等不及用 stop 硬停。"
+        f"停泊后续跑：msagent tuner resume {run_dir}"
+    )
+    return 0
+
+
+def _stop(args: argparse.Namespace) -> int:
+    """硬停机闸：立即终止 run 进程（不等 tick 边界）。
+
+    入：``args`` stop 子命令参数。出：退出码（没有在跑的进程返回 1）。
+
+    detached 进程没有可继承的终端，Ctrl-C 到不了它——这是人与后续工具的唯一
+    停止路。硬停可能截断正在执行的任务；善后（死任务、超时租约、孤儿服务）由
+    下次 resume 的校准环节处理，不假装优雅。
+    """
+    run_dir = Path(args.run_dir)
+    run = _read_run(run_dir)
+    if run is None:
+        return 1
+    if not process.run_process_alive(run_dir):
+        reason = run.get("stop_reason") or "无停止记录"
+        console.print_error(f"没有在跑的 run 进程（停止原因：{reason}）——无事可停")
+        return 1
+    stopped = process.terminate_run(run_dir, grace_seconds=args.grace)
+    if not stopped:
+        console.print_error(
+            "未能确认进程已退出（pid 可能已被复用或权限不足）——"
+            "先核对 run.pid 与系统进程再处置"
+        )
+        return 1
+    console.print_warning(
+        "run 进程已终止。硬停不等 tick 边界：正在执行的任务可能被截断，其善后"
+        "（死任务、超时租约、孤儿服务）由下次 resume 的校准环节处理。"
+        f"续跑：msagent tuner resume {run_dir}"
+    )
+    return 0
+
+
+def _read_run(run_dir: Path) -> dict[str, Any] | None:
+    """入：``run_dir`` run 目录。出：runs 表记录；目录/控制态/run 记录缺失时为 None。
+
+    pause/stop 都要它：既验"这是个 run 目录"，又要 run 的 stop_reason 做
+    诚实报错（"没有在跑的进程"时说清它上次是怎么停的）。
+    """
+    store = _open_store(run_dir)
+    if store is None:
+        return None
+    try:
+        run = store.get_run()
+        if run is None:
+            console.print_error(f"{run_dir} 下没有 run 记录")
+        return run
     finally:
         store.close()
 
@@ -842,7 +953,7 @@ def _resume(args: argparse.Namespace) -> int:
         )
         outcome = coordinator.run(max_ticks=args.max_ticks)
         _report_outcome(outcome, run_dir)
-        return 0 if outcome.stop_reason in ("closed", "handoff") else 1
+        return 0 if outcome.stop_reason in ("closed", "handoff", "paused") else 1
     finally:
         coordinator.close()
 

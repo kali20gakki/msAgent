@@ -404,3 +404,77 @@ def test_facade_prompt_and_tools_agree_on_the_surface():
     )
     for name in sorted(TUNER_FACADE_TOOL_NAMES):
         assert name in text, f"{name} 不在 TunerController.md——提示词与工具面已漂移"
+
+
+# ---------------------------------------------------------------- CLI pause / stop
+
+
+def _sleeper() -> subprocess.Popen:
+    """出：一个睡 30s 的子进程（run 持有进程的替身）。"""
+    return subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def test_cli_pause_reports_honestly_without_a_live_process(tmp_path: Path, capsys):
+    """没有在跑的 run 进程：退出码 1、报上次的停止原因，不落请求文件。
+
+    暂停请求给的是活进程；已停的 run 落一个没人消费的请求，只会绊住
+    下一次 resume。
+    """
+    run_dir = seed_run(tmp_path)
+    store = StateStore(run_dir, run_dir.name)
+    store.update_run(stop_reason="handoff")
+    store.close()
+
+    assert dispatch(["tuner", "pause", str(run_dir)]) == 1
+    captured = capsys.readouterr()
+    assert "没有在跑的 run 进程" in captured.out + captured.err
+    assert "handoff" in captured.out + captured.err
+    assert not (run_dir / "state" / "pause.request").exists()
+
+
+def test_cli_pause_writes_the_request_for_a_live_process(tmp_path: Path, capsys):
+    """活进程：落归属该 pid 的请求文件，输出说清生效时机与续跑入口。"""
+    run_dir = seed_run(tmp_path)
+    sleeper = _sleeper()
+    try:
+        (run_dir / "run.pid").write_text(f"{sleeper.pid}\n", encoding="utf-8")
+        assert dispatch(["tuner", "pause", str(run_dir)]) == 0
+        captured = capsys.readouterr()
+        assert "已请求暂停" in captured.out + captured.err
+        assert "tick" in captured.out + captured.err  # 生效时机说清是边界不是立即
+        data = json.loads(
+            (run_dir / "state" / "pause.request").read_text(encoding="utf-8")
+        )
+        assert data["pid"] == sleeper.pid
+    finally:
+        if sleeper.poll() is None:  # pragma: no cover - 清场兜底
+            sleeper.kill()
+
+
+def test_cli_stop_terminates_a_live_process(tmp_path: Path, capsys):
+    """``stop`` 是硬停机闸：进程终止、退出码 0，善后口径如实说（不假装优雅）。"""
+    run_dir = seed_run(tmp_path)
+    sleeper = _sleeper()
+    try:
+        (run_dir / "run.pid").write_text(f"{sleeper.pid}\n", encoding="utf-8")
+        assert process.run_process_alive(run_dir) is True
+        assert dispatch(["tuner", "stop", str(run_dir)]) == 0
+        assert process.run_process_alive(run_dir) is False
+        captured = capsys.readouterr()
+        assert "善后" in captured.out + captured.err
+        assert "resume" in captured.out + captured.err
+    finally:
+        if sleeper.poll() is None:  # pragma: no cover - 清场兜底
+            sleeper.kill()
+
+
+def test_cli_stop_reports_without_a_live_process(tmp_path: Path, capsys):
+    """没有在跑的进程：退出码 1——与 pause 同款诚实，不给错觉。"""
+    run_dir = seed_run(tmp_path)
+    assert dispatch(["tuner", "stop", str(run_dir)]) == 1
+    captured = capsys.readouterr()
+    assert "没有在跑的 run 进程" in captured.out + captured.err

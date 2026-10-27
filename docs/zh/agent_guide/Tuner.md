@@ -64,11 +64,15 @@ msagent tuner run --model Qwen3.5-35B-A3B --config e2e_config.yaml --goal 5
 msagent tuner status <run 目录>            # 当前阶段、阶段历史、任务统计、失败项
 msagent tuner events <run 目录> --follow   # 尾随事件流实时看进展（Ctrl-C 退出；--type/--since 过滤）
 msagent tuner report <run 目录>            # 看人读报告：终报优先，否则最新一轮投射报告
-msagent tuner resume <run 目录>            # 中断恢复；交接阶段完成后续跑
+msagent tuner pause <run 目录>             # 协作式停泊：当前 tick 完成后暂停（resume 续跑）
+msagent tuner stop <run 目录>              # 硬停机闸：立即终止 run 进程（善后归 resume 校准）
+msagent tuner resume <run 目录>            # 中断恢复；交接阶段完成后续跑；停泊后续跑
 msagent tuner resume <run 目录> --unblock  # 已排除阻塞原因后解除阻塞态
 msagent tuner replay <run 目录>            # 用历史判定输入重算迁移
 msagent tuner approve <run 目录> <审批id> approved  # 答待决审批（denied 同式；清单见 status）
 ```
+
+`pause` 与 `stop` 的分工：`pause` 在 tick 边界优雅生效（tick 可为分钟到小时级——基线、采集、agent 调起都在 tick 内，等的是**当前 tick 完成**），停泊即 `resume` 续跑；等不及（或进程已失控）用 `stop` 立即终止——被截断的任务、超时租约、孤儿服务由下次 `resume` 的校准环节回收。
 
 首次试跑建议先加 `--dry-run`：只打印当前阶段将派发的首步及其参数，不触碰服务与卡。
 
