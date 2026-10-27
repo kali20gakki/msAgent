@@ -101,6 +101,48 @@ def _timing_method(value: Any) -> str:
     return text if text in TIMING_METHODS else "event"
 
 
+def _work_dir(deps: ExecutorDeps, params: dict[str, Any]) -> str | None:
+    """把 ``params`` 里的 ``cwd`` 归一成子进程可用的绝对路径。
+
+    入：``deps``、``params``（``cwd`` 可缺省）。出：绝对路径字符串；未给为
+    None（子进程沿用当前目录）。**相对路径**解析后的目录不存在时抛
+    :class:`ValueError`；绝对路径照原样交还——它是调用方自陈的机器事实
+    （配置解析的仓根、plan 的绝对 work_dir），不存在时由子进程自己的报错
+    说话，语义与本函数介入前一字不差。存在性校验只对自己归一出来的路径
+    负责：解析是这里的动作，校验才是这里的责任；对借用来的路径也校验，
+    拦下的就不只是路径问题了（import 交叉验证等既有的探测逻辑排在它后面
+    会整体失效）。
+
+    "绝对"的判定认两种形态：本机绝对（带盘符），以及**POSIX 绝对（以 ``/``
+    开头）**——运行目标是 Linux 机器，``/work/…`` 是调用方的绝对事实；而在
+    Windows 开发机上 ``Path('/work/…').is_absolute()`` 为假，不认它会把
+    一条绝对路径当 run 目录相对路径归一掉。
+
+    ``cwd`` 的上游是 ``plan.json`` 的 ``work_dir``（机器派发与 run_test 触发都
+    原样透传），而 plan 里的路径按产物约定（``ARTIFACT_TYPES`` 同款）写**相对
+    run 目录**是合法形态——27B 真机 run（r001-op.baseline 三连崩）即死于此：
+    相对 ``'round-1/tuning'`` 被 subprocess 按 resume 进程的当前目录解析，
+    ``Errno 2`` 后 crash 转阻塞，而重派同参数必然再炸。归一放在消费边界而
+    不在提案门禁：相对路径是控制面自己的口径，解析就是控制面的责任；且
+    mid-run 的 run 不必重提案即解锁。相对路径解析落空按契约失败报人话，
+    不再让它变成 crash——crash 类失败要重试三次才阻塞，而路径错误不是
+    重试可恢复的。
+    """
+    cwd = str(params.get("cwd") or "").strip()
+    if not cwd:
+        return None
+    if Path(cwd).is_absolute() or cwd.startswith("/"):
+        # 原样交还，不重排分隔符：字符串怎么来的就怎么交给子进程
+        return cwd
+    path = Path(deps.run_dir) / cwd
+    if not path.is_dir():
+        raise ValueError(
+            f"工作目录不存在：{path}（cwd 原文 {cwd!r}，已按 run 目录解析）"
+            "——核对 op.plan 的 work_dir 与现场目录"
+        )
+    return str(path)
+
+
 def _measure(
     deps: ExecutorDeps, params: dict[str, Any], *, log_path: Path
 ) -> tuple[float | None, str]:
@@ -130,6 +172,13 @@ def _measure(
             "缺少耗时读法——不同工程的 harness 输出格式不同，控制面不猜。"
             f"给 {' 或 '.join(TIMING_READERS)} 之一（前者取第一个捕获组）"
         )
+
+    try:
+        # 相对 work_dir 按 run 目录归一（``_work_dir`` 的教训记录）：子进程只认
+        # 绝对路径；也为了让下面的 import 交叉验证探对目录
+        params = {**params, "cwd": _work_dir(deps, params)}
+    except ValueError as exc:
+        return None, str(exc)
 
     if isinstance(command, str):
         # 提案的天然形态是一条 shell 命令行（含 && 与 $VAR，须过 shell 解释）。
@@ -686,6 +735,11 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     output_dir = base / "msopprof"
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    try:
+        # 相对 work_dir 按 run 目录归一（``_work_dir`` 的教训记录）
+        params = {**params, "cwd": _work_dir(deps, params)}
+    except ValueError as exc:
+        return failed(str(exc), ERROR_CONTRACT)
     returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 非 skill 脚本
         argv,
         cwd=params.get("cwd"),
@@ -830,6 +884,11 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         argv = ["bash", "-c", command]
     else:
         argv = [str(item) for item in command]
+    try:
+        # 相对 work_dir 按 run 目录归一（``_work_dir`` 的教训记录）
+        params = {**params, "cwd": _work_dir(deps, params)}
+    except ValueError as exc:
+        return failed(str(exc), ERROR_CONTRACT)
     returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 工程自带命令
         argv,
         cwd=params.get("cwd"),

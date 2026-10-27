@@ -48,6 +48,22 @@ class RecordingBenchScripts(FakeScripts):
         return 0, "kernel_avg_us=42.5\n", ""
 
 
+class CwdRecordingBenchScripts(FakeScripts):
+    """记录 ``_executor`` 收到的每次 cwd——相对 work_dir 的归一要验的就是它。
+
+    耗时与 :class:`RecordingBenchScripts` 同款（可读一行），保证测量路径走得通，
+    断言力集中在 cwd 的精确取值上。
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cwds: list[str | None] = []
+
+    def _executor(self, command, *, cwd, env, timeout):
+        self.cwds.append(str(cwd) if cwd is not None else None)
+        return 0, "kernel_avg_us=42.5\n", ""
+
+
 class PresetBenchScripts(FakeScripts):
     """基准命令按构造时给定的 ``(退出码, stdout, stderr)`` 回话。
 
@@ -1229,6 +1245,141 @@ def test_a_card_pin_within_the_allocation_runs(tmp_path):
     result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
     assert result.ok, result.error
     assert scripts.argv == [["bash", "-c", command]]
+
+
+def test_a_relative_work_dir_resolves_against_the_run_dir(tmp_path):
+    """相对 work_dir 按 run 目录解析成绝对路径再进子进程。
+
+    27B 真机 op.baseline 三连崩（r001-op.baseline-0024/25/26）的根因：
+    ``plan.json`` 的 ``work_dir`` 按产物约定（``ARTIFACT_TYPES`` 同款）写相对
+    run 目录（``'round-1/tuning'``），而 subprocess 的 cwd 只认绝对路径——
+    相对路径被按 resume 进程的当前目录解析，``Errno 2`` 后 crash 转阻塞，
+    unblock 后原样重派同参数必然再炸。归一放在消费边界（``_work_dir``）：
+    相对路径约定是控制面自己定的口径，解析就是控制面的责任，不要求提案方
+    改写，mid-run 的 run 不必重提案即解锁。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "round-1" / "tuning").mkdir(parents=True)
+    scripts = CwdRecordingBenchScripts()
+    deps = ExecutorDeps(run_dir=run_dir, scripts=scripts)
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "command": "pytest -q",
+            # plan 的 work_dir 原话：相对 run 目录的产物路径
+            "cwd": "round-1/tuning",
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    assert scripts.cwds == [str(run_dir / "round-1" / "tuning")]
+
+
+def test_a_missing_work_dir_fails_as_contract_not_a_crash(tmp_path):
+    """归一后的目录不存在：契约失败并说清，拦在子进程之前，不当 crash。
+
+    crash 类失败要重试三次才转阻塞，而路径错误不是重试可恢复的——27B 那次
+    三连崩之后即 blocked↔unblock 死循环（unblock 后原样重派再炸）。契约失败
+    一次到位、错误里带解析后的路径与原文，agent 与运维都能据以修正。
+    """
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    scripts = CwdRecordingBenchScripts()
+    deps = ExecutorDeps(run_dir=run_dir, scripts=scripts)
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "command": "pytest -q",
+            "cwd": "round-1/nothere",
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert result.error_class == ERROR_CONTRACT
+    assert "工作目录不存在" in (result.error or "")
+    assert "round-1/nothere" in (result.error or "")
+    assert scripts.cwds == [], "目录不存在必须拦在子进程之前"
+
+    # 绝对路径（含 POSIX 形态——运行目标是 Linux，Windows 开发机上
+    # Path('/work/…').is_absolute() 为假）不在归一器这里拦：它是调用方自陈的
+    # 机器事实，不存在时由子进程自己的报错说话；也不抢在 import 交叉验证
+    # 前面拦——那会把"两份都对、各说各话"的探查整体短路掉
+    scripts_abs = CwdRecordingBenchScripts()
+    deps_abs = ExecutorDeps(run_dir=run_dir, scripts=scripts_abs)
+    task_abs = Task(
+        task_id="t2",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "command": "pytest -q",
+            "cwd": "/work/fictional",
+        },
+    )
+    result_abs = op_exec.accuracy(
+        RunnerContext(task=task_abs, run_dir=run_dir), deps_abs
+    )
+    assert result_abs.ok, result_abs.error
+    assert scripts_abs.cwds == ["/work/fictional"]
+
+
+def test_baseline_measure_runs_with_a_relative_work_dir(tmp_path):
+    """op.baseline 的测量路径吃同一归一——27B 报障的现场形状。
+
+    真机那份 plan 正是两种口径混用：产物字段（work_dir）按约定写相对 run
+    目录，命令写给机器执行用绝对路径（``bash /data1/…/bench_e2e.sh``——
+    chdir 之后 bash 按绝对路径找脚本，不受 cwd 影响）。归一后测量跑得通；
+    scope.json 仍记 plan 的原话（相对路径）：产物记提案说了什么，子进程拿
+    控制面归一后的可执行形态——两本账各司其职。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "round-1" / "tuning").mkdir(parents=True)
+    scripts = CwdRecordingBenchScripts()
+    deps = ExecutorDeps(run_dir=run_dir, scripts=scripts)
+    task = Task(
+        task_id="t",
+        kind="op.baseline",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "shapes_topn": [["8,157", "int64"]],
+            "soc": "a2",
+            "benchmark_command": ["python", "bench.py"],
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
+            "cwd": "round-1/tuning",
+        },
+    )
+    result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    assert scripts.cwds == [str(run_dir / "round-1" / "tuning")]
+    scope = json.loads(
+        (run_dir / "round-1" / "tuning" / OP / "scope.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert scope["cwd"] == "round-1/tuning", "scope 记 plan 原话，不记归一形态"
 
 
 def test_a_benchmark_pinned_outside_the_run_cards_is_refused(tmp_path):
