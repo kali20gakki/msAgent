@@ -1,13 +1,15 @@
-"""``tuner`` 命令的实现：run / status / resume / replay。
+"""``tuner`` 命令的实现：run / status / events / resume / replay / report 等。
 
-四个命令对应优化循环的四种操作：
+命令对应优化循环的几种操作：
 
 - ``run`` 新建一次 run 并驱动循环，直至结束、阻塞或到达交接点。
 - ``status`` 读取控制态，显示当前阶段、各阶段历史、任务统计与待决审批。
+- ``events`` 读事件流（SQLite 可索引、jsonl 可尾随），``--follow`` 持续输出新增事件。
 - ``resume`` 从控制态恢复后继续驱动。中断恢复、以及 AI 会话完成交接阶段后的续跑
   都用它——恢复前先经校准清理残留。
 - ``replay`` 用事件流中记录的判定输入重算每次迁移，与当时的结论比对。结论不一致
   说明判定逻辑已变更，据此可定位哪一次迁移受影响。
+- ``report`` 打印 run 已产出的人读报告（终报优先，否则最新一轮的投射报告）。
 
 命令本身不含判定或编排逻辑，只负责参数解析、构造协调器与结果呈现。循环为同步
 实现（sqlite、子进程、HTTP 调用皆同步），在异步的命令行入口中经线程执行，避免
@@ -21,7 +23,7 @@ import asyncio
 import json
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from msagent.cli.theme import console
 from msagent.tuner_orchestrator.agents.projection import project
@@ -59,7 +61,7 @@ def add_tuner_parser(subparsers: Any) -> None:
     )
     actions = parser.add_subparsers(
         dest="tuner_action",
-        metavar="{run,status,resume,replay,handoff-prompt,code-id,approve}",
+        metavar="{run,status,events,resume,replay,handoff-prompt,code-id,approve,report}",
     )
 
     run_parser = actions.add_parser("run", help="Start a new tuning run")
@@ -221,6 +223,53 @@ def add_tuner_parser(subparsers: Any) -> None:
         help="审批决定（与 store 的词表一致：reconciler 的超时判为 timeout，不归人答）",
     )
 
+    events_parser = actions.add_parser(
+        "events", help="Show the event stream (append-only, followable)"
+    )
+    events_parser.add_argument("run_dir", help="run 目录")
+    events_parser.add_argument(
+        "--type",
+        default=None,
+        dest="event_type",
+        help="只看该类型事件（phase_decision / task_done / run_stopped…）",
+    )
+    events_parser.add_argument(
+        "--since",
+        type=int,
+        default=0,
+        dest="since_seq",
+        help="只取序号大于它的事件（follow 游标；配合 status 里记下的最后序号续看）",
+    )
+    events_parser.add_argument(
+        "--limit", type=int, default=1000, help="条数上限（非 follow 模式）"
+    )
+    events_parser.add_argument(
+        "--follow",
+        action="store_true",
+        help="打印完已有事件后持续尾随新增（Ctrl-C 退出）；跟随的是 jsonl 文件",
+    )
+    events_parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="逐行以 JSON 输出"
+    )
+
+    report_parser = actions.add_parser(
+        "report", help="Show the run's human-readable reports"
+    )
+    report_parser.add_argument("run_dir", help="run 目录")
+    report_parser.add_argument(
+        "--round",
+        type=int,
+        default=None,
+        dest="round_no",
+        help="看指定轮的投射报告（缺省：终报优先，否则最新一轮）",
+    )
+    report_parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="以 JSON 输出（路径与正文），而非直接打印报告原文",
+    )
+
 
 async def handle_tuner_command(args: argparse.Namespace) -> int:
     """分派 ``tuner`` 的子动作。
@@ -242,8 +291,13 @@ async def handle_tuner_command(args: argparse.Namespace) -> int:
         return _code_id(args)
     if action == "approve":
         return _approve(args)
+    if action == "events":
+        return _events(args)
+    if action == "report":
+        return _report(args)
     console.print_error(
-        "请指定子命令：run / status / resume / replay / handoff-prompt / code-id"
+        "请指定子命令：run / status / events / resume / replay / handoff-prompt /"
+        " code-id / approve / report"
     )
     return 2
 
@@ -543,6 +597,199 @@ def _approve(args: argparse.Namespace) -> int:
         return 0
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------- events
+
+
+def _events(args: argparse.Namespace) -> int:
+    """读事件流；``--follow`` 时尾随 jsonl 持续输出新增事件。
+
+    入：``args`` events 子命令参数。出：退出码（run 目录不存在返回 1）。
+
+    历史（非 follow）从 SQLite 读：可索引、可过滤、run 进程持有写句柄时读并发
+    安全；follow 尾随的是 ``events/events.jsonl``——store 的事件双写里 jsonl
+    就是"可移交/可 follow"的那一路，纯追加语义天然可 tail，且不长期占住任何
+    数据库句柄。
+    """
+    run_dir = Path(args.run_dir)
+    if args.follow:
+        return _events_follow(run_dir, args)
+
+    store = _open_store(run_dir)
+    if store is None:
+        return 1
+    try:
+        rows = store.events(
+            since_seq=args.since_seq, event_type=args.event_type, limit=args.limit
+        )
+        for row in rows:
+            _print_event(row, as_json=args.as_json)
+        if not rows:
+            hint = (
+                f"（过滤条件：type={args.event_type}，since>{args.since_seq}）"
+                if args.event_type or args.since_seq
+                else ""
+            )
+            console.print_warning(f"没有匹配的事件{hint}")
+        return 0
+    finally:
+        store.close()
+
+
+def _print_event(row: dict[str, Any], *, as_json: bool) -> None:
+    """入：``row`` 事件行（store.events 或 jsonl 解析结果，同构）。出：无。
+
+    经 ``print`` 而非 console：payload 是 JSON，方括号会被富文本当标记解析、
+    折行也会污染机器可读性——同一理由 ``--json`` 输出从来都走 print。
+    """
+    if as_json:
+        print(json.dumps(row, ensure_ascii=False, default=str))
+        return
+    loc = f"{row['phase']}#{row['round_no']}" if row.get("phase") else ""
+    payload = json.dumps(row["payload"], ensure_ascii=False, default=str)
+    print(f"#{row['seq']}  {row['ts']}  {row['type']}  {loc}  {payload}".rstrip())
+
+
+def _events_follow(run_dir: Path, args: argparse.Namespace) -> int:
+    """follow 模式：打印已有事件后尾随 jsonl 新增，Ctrl-C 干净退出。
+
+    run 目录校验与其他只读命令同一口径（不静默新建、不给错目录陪跑）；但
+    ``events.jsonl`` 本身不要求已存在——刚起跑的 run 还没写第一条事件，follow
+    的意义恰是等它出现。
+    """
+    store = _open_store(run_dir)
+    if store is None:
+        return 1
+    events_path = store.events_path
+    store.close()
+
+    console.print(f"尾随 {events_path}（Ctrl-C 退出）")
+    try:
+        for row in _tail_jsonl(events_path, since_seq=args.since_seq,
+                               event_type=args.event_type):
+            _print_event(row, as_json=args.as_json)
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+def _tail_jsonl(
+    path: Path, *, since_seq: int = 0, event_type: str | None = None
+) -> Iterator[dict[str, Any]]:
+    """尾随 jsonl 事件文件：先吐已有行，再轮询新增。
+
+    入：``path`` 事件文件、``since_seq`` 只产出序号大于它的行、``event_type``
+    只产出该类型。出：逐行产出解析后的事件字典（与 ``store.events`` 的行同构）。
+
+    永不自行结束——结束是调用方的事（CLI 靠 Ctrl-C，测试里关掉生成器）。
+    半行容错：写进程可能写到一半（行未带换行符），此时不产出、偏移不推进，
+    下一轮从行首重读；解析失败但完整的行跳过——它不是"还没写完"，是坏了。
+    """
+    offset = 0
+    while True:
+        if path.is_file():
+            with path.open("rb") as handle:
+                handle.seek(offset)
+                chunk = handle.read()
+            lines = chunk.split(b"\n")
+            # 两种情形都去掉末段再消费：完整文件（带尾换行）的末段是 split
+            # 产生的空串，半行的末段是写了一半的内容——把空串算进偏移会
+            # 越过文件末尾 1 字节，追加的新行就从中间读起、解析失败被丢弃
+            complete = lines[:-1]
+            offset += sum(len(raw) + 1 for raw in complete)
+            for raw in complete:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if since_seq and int(data.get("seq") or 0) <= since_seq:
+                    continue
+                if event_type and data.get("type") != event_type:
+                    continue
+                yield data
+        time.sleep(0.5)
+
+
+# ---------------------------------------------------------------- report
+
+
+def _report(args: argparse.Namespace) -> int:
+    """打印 run 已产出的人读报告：终报优先，否则最新一轮的投射报告。
+
+    入：``args`` report 子命令参数。出：退出码（无任何报告产物返回 1——
+    与 status 对"没有 run 记录"的口径一致：没产物不是错误操作，但结果上
+    没有可报的东西）。
+    """
+    run_dir = Path(args.run_dir)
+    store = _open_store(run_dir)
+    if store is None:
+        return 1
+    try:
+        run = store.get_run()
+        if run is None:
+            console.print_error(f"{run_dir} 下没有 run 记录")
+            return 1
+    finally:
+        store.close()
+
+    rounds = _available_round_reports(run_dir)
+    final = run_dir / "final_report.md"
+
+    if args.round_no is not None:
+        chosen = run_dir / f"round-{args.round_no}" / "projection_report.md"
+        if not chosen.is_file():
+            available = "、".join(f"第 {r.parent.name.removeprefix('round-')} 轮"
+                                  for r in rounds) or "无"
+            console.print_error(
+                f"第 {args.round_no} 轮没有投射报告；有投射报告的轮：{available}"
+            )
+            return 1
+    elif final.is_file():
+        chosen = final
+    elif rounds:
+        chosen = rounds[-1]
+    else:
+        console.print_error(
+            "还没有任何报告产物。投射报告在每轮 REPORT 阶段生成"
+            f"（round-N/projection_report.md），终报在结束时生成（final_report.md）。"
+            f"当前：{run.get('current_phase')} 第 {run.get('round_no')} 轮"
+        )
+        return 1
+
+    text = chosen.read_text(encoding="utf-8", errors="replace")
+    if args.as_json:
+        print(json.dumps({"path": str(chosen), "content": text}, ensure_ascii=False))
+        return 0
+
+    # 清单先行：让人知道还有什么可看，再进正文
+    console.print(
+        f"终报：{'有' if final.is_file() else '无'}；"
+        f"有投射报告的轮：{'、'.join(r.parent.name.removeprefix('round-') for r in rounds) or '无'}"
+    )
+    console.print(f"报告：{chosen}")
+    # 正文经 print：报告是 markdown 原文，任何渲染装饰都会污染它（同 handoff-prompt）
+    print(text, end="" if text.endswith("\n") else "\n")
+    return 0
+
+
+def _available_round_reports(run_dir: Path) -> list[Path]:
+    """出：有投射报告的轮目录列表，按**轮号数值序**排列。
+
+    字典序会把 round-10 排在 round-2 前面——"最新一轮"就选错了。
+    """
+    out = []
+    for d in run_dir.glob("round-*"):
+        if (d / "projection_report.md").is_file():
+            try:
+                no = int(d.name.removeprefix("round-"))
+            except ValueError:
+                continue
+            out.append((no, d / "projection_report.md"))
+    return [p for _, p in sorted(out, key=lambda pair: pair[0])]
 
 
 # ---------------------------------------------------------------- resume

@@ -875,3 +875,208 @@ def test_code_id_json_lists_missing_expectations(capsys):
     data = json.loads(capsys.readouterr().out)
     assert data["missing_expectations"] == ["zzz-not-in-any-source"]
     assert data["code_id"] != "unknown"
+
+
+# ---------------------------------------------------------------- events
+
+
+def _seed_events(run_dir: Path, specs: list[tuple[str, dict]]) -> None:
+    """入：``specs`` (类型, payload) 列表。出：无（逐条写入事件流并关库）。"""
+    store = StateStore(run_dir, run_dir.name)
+    for event_type, payload in specs:
+        store.append_event(event_type, payload, phase="BASELINE", round_no=2)
+    store.close()
+
+
+def test_events_lists_the_stream(tmp_path, capsys):
+    """``events`` 逐行列出事件：序号、类型、payload 都在，走人读格式。"""
+    run_dir = seed_run(tmp_path)
+    _seed_events(
+        run_dir,
+        [("task_done", {"task_id": "t-1"}), ("phase_decision", {"to": "PROFILE"})],
+    )
+    assert dispatch(["tuner", "events", str(run_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "#1" in out and "task_done" in out
+    assert "#2" in out and "phase_decision" in out and "PROFILE" in out
+
+
+def test_events_filters_by_type_and_since(tmp_path, capsys):
+    """``--type`` 按类型过滤、``--since`` 只取序号大于它的行（follow 游标）。"""
+    run_dir = seed_run(tmp_path)
+    _seed_events(
+        run_dir,
+        [("task_done", {}), ("phase_decision", {}), ("phase_decision", {})],
+    )
+    assert dispatch(["tuner", "events", str(run_dir), "--type", "phase_decision"]) == 0
+    out = capsys.readouterr().out
+    assert "phase_decision" in out and "task_done" not in out
+
+    assert dispatch(["tuner", "events", str(run_dir), "--since", "1"]) == 0
+    out = capsys.readouterr().out
+    assert "#1" not in out and "#2" in out and "#3" in out
+
+
+def test_events_json_lines_are_parseable(tmp_path, capsys):
+    """``--json`` 逐行可解析，字段与 store.events 的行同构。"""
+    run_dir = seed_run(tmp_path)
+    _seed_events(run_dir, [("task_done", {"task_id": "t-1"})])
+    assert dispatch(["tuner", "events", str(run_dir), "--json"]) == 0
+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x.strip()]
+    assert lines and set(lines[0]) >= {"seq", "type", "payload"}
+    assert lines[0]["payload"]["task_id"] == "t-1"
+
+
+def test_events_on_missing_run_dir_is_honest(tmp_path, capsys):
+    """目录不存在退出码 1——follow 与非 follow 同一口径，不给错目录陪跑。
+
+    follow 的校验在尾随循环**之前**：坏路径立即退出而不是挂着等一个
+    永远不会出现的文件。
+    """
+    assert dispatch(["tuner", "events", str(tmp_path / "没有")]) == 1
+    assert dispatch(["tuner", "events", str(tmp_path / "没有"), "--follow"]) == 1
+    assert "不存在" in capsys.readouterr().out
+
+
+class _EventPump:
+    """把永不结束的 :func:`_tail_jsonl` 变成可断言的队列。
+
+    生成器经**单个**泵线程逐个产出塞进队列（生成器非线程安全，两个线程同时
+    ``next`` 会直接 ValueError）；队列超时即"此刻没有可产出行"——把死等
+    变成两态断言。
+    """
+
+    def __init__(self, path: Path, **kwargs):
+        import queue
+        import threading
+
+        self._queue: queue.Queue = queue.Queue()
+        self._gen = tuner_cli._tail_jsonl(path, **kwargs)
+        self._thread = threading.Thread(target=self._pump, daemon=True)
+        self._thread.start()
+
+    def _pump(self) -> None:
+        for row in self._gen:
+            self._queue.put(row)
+
+    def next(self, timeout: float = 2.0):
+        return self._queue.get(timeout=timeout)
+
+    def close(self) -> None:
+        """无操作：正在轮询的生成器不能跨线程 ``close``（ValueError）。
+
+        泵线程是 daemon，随测试进程消亡；轮询循环对已删除文件只做
+        ``is_file`` 判断，不持有句柄，留给 tmp_path 清理没有残留。
+        """
+
+
+def test_tail_jsonl_yields_history_then_appends(tmp_path):
+    """先吐已有行，文件被追加后继续吐——tail 的两段语义。"""
+    events_path = tmp_path / "events" / "events.jsonl"
+    events_path.parent.mkdir(parents=True)
+    _append_jsonl(events_path, {"seq": 1, "type": "task_done"})
+    _append_jsonl(events_path, {"seq": 2, "type": "phase_decision"})
+
+    pump = _EventPump(events_path)
+    assert [pump.next()["seq"] for _ in range(2)] == [1, 2]
+    _append_jsonl(events_path, {"seq": 3, "type": "task_done"})
+    assert pump.next()["seq"] == 3
+    pump.close()
+
+
+def test_tail_jsonl_filters_and_survives_partial_lines(tmp_path):
+    """``since_seq``/``event_type`` 过滤生效；写一半的行不产出，补完才产出。
+
+    半行容错是 follow 的生存条件：写进程的行可以写到一半，把它当坏行丢掉
+    会让那条事件永远丢失。
+    """
+    import queue
+
+    events_path = tmp_path / "events" / "events.jsonl"
+    events_path.parent.mkdir(parents=True)
+    _append_jsonl(events_path, {"seq": 1, "type": "task_done"})
+    _append_jsonl(events_path, {"seq": 2, "type": "phase_decision"})
+
+    pump = _EventPump(events_path, since_seq=1, event_type="task_done")
+    # seq<=1 与 type 不匹配的行都被滤掉：此刻没有可产出行
+    with pytest.raises(queue.Empty):
+        pump.next(timeout=1.0)
+    # 写一半（无换行）也不产出
+    with events_path.open("a", encoding="utf-8") as handle:
+        handle.write('{"seq": 3, "type": "task_do')
+    with pytest.raises(queue.Empty):
+        pump.next(timeout=1.0)
+    # 补完同一行：半行没有丢，此刻产出
+    with events_path.open("a", encoding="utf-8") as handle:
+        handle.write('ne", "payload": {}}\n')
+    assert pump.next()["seq"] == 3
+    pump.close()
+
+
+def _append_jsonl(path: Path, obj: dict) -> None:
+    """入：``obj`` 可序列化对象。出：无（作为一行追加进 jsonl）。"""
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+# ---------------------------------------------------------------- report
+
+
+def test_report_prefers_final_report(tmp_path, capsys):
+    """终报存在时优先打终报，轮投射报告只进清单不进正文。"""
+    run_dir = seed_run(tmp_path)
+    (run_dir / "round-1").mkdir()
+    (run_dir / "round-1" / "projection_report.md").write_text("第一轮投射", encoding="utf-8")
+    (run_dir / "final_report.md").write_text("# 终报\n收益 +6.2%", encoding="utf-8")
+
+    assert dispatch(["tuner", "report", str(run_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "收益 +6.2%" in out and "第一轮投射" not in out
+
+
+def test_report_falls_back_to_latest_round_in_numeric_order(tmp_path, capsys):
+    """无终报时打最新一轮——round-10 须排在 round-2 后面（数值序非字典序）。"""
+    run_dir = seed_run(tmp_path)
+    for no, text in ((2, "第二轮"), (10, "第十轮")):
+        d = run_dir / f"round-{no}"
+        d.mkdir(parents=True)
+        (d / "projection_report.md").write_text(text, encoding="utf-8")
+
+    assert dispatch(["tuner", "report", str(run_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "第十轮" in out and "第二轮" not in out
+
+
+def test_report_round_flag_selects_that_round(tmp_path, capsys):
+    """``--round`` 看指定轮；不存在的轮报可用轮，退出码 1。"""
+    run_dir = seed_run(tmp_path)
+    for no in (1, 2):
+        d = run_dir / f"round-{no}"
+        d.mkdir(parents=True)
+        (d / "projection_report.md").write_text(f"第{no}轮投射", encoding="utf-8")
+
+    assert dispatch(["tuner", "report", str(run_dir), "--round", "1"]) == 0
+    assert "第1轮投射" in capsys.readouterr().out
+    assert dispatch(["tuner", "report", str(run_dir), "--round", "9"]) == 1
+    captured = capsys.readouterr()
+    assert "第 9 轮没有投射报告" in captured.out + captured.err
+    assert "第 1 轮、第 2 轮" in captured.out + captured.err  # 可用轮清单
+
+
+def test_report_json_carries_path_and_content(tmp_path, capsys):
+    """``--json`` 输出路径与正文，正文不经任何渲染装饰。"""
+    run_dir = seed_run(tmp_path)
+    (run_dir / "final_report.md").write_text("终报正文", encoding="utf-8")
+    assert dispatch(["tuner", "report", str(run_dir), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["content"] == "终报正文"
+    assert data["path"].endswith("final_report.md")
+
+
+def test_report_without_any_reports_is_honest(tmp_path, capsys):
+    """什么都没产出时如实说，并指明报告何时才会出现。"""
+    run_dir = seed_run(tmp_path)
+    assert dispatch(["tuner", "report", str(run_dir)]) == 1
+    out = capsys.readouterr().out
+    assert "还没有任何报告产物" in out
+    assert "round-N/projection_report.md" in out

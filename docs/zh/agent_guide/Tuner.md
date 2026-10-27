@@ -62,6 +62,8 @@ TunerAnalyst / TunerOperator / TunerCritic 是循环内角色，由控制面在 
 msagent tuner run --model Qwen3.5-35B-A3B --config e2e_config.yaml --goal 5
 
 msagent tuner status <run 目录>            # 当前阶段、阶段历史、任务统计、失败项
+msagent tuner events <run 目录> --follow   # 尾随事件流实时看进展（Ctrl-C 退出；--type/--since 过滤）
+msagent tuner report <run 目录>            # 看人读报告：终报优先，否则最新一轮投射报告
 msagent tuner resume <run 目录>            # 中断恢复；交接阶段完成后续跑
 msagent tuner resume <run 目录> --unblock  # 已排除阻塞原因后解除阻塞态
 msagent tuner replay <run 目录>            # 用历史判定输入重算迁移
