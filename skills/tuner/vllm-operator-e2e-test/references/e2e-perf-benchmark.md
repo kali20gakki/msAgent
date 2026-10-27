@@ -286,4 +286,4 @@ AISBench 字段 → 规范字段映射（规范 schema 沿用旧 vllm bench 字�
    ITL / E2EL / p90 / p99 只进报告展示。
 4. 精度回归时性能数字同时作废（SKILL.md 失败分流与红线）；golden 底座法
    **疑似**回归（低于底座下沿）须先加采样复测再定论，不得据此单次回滚
-   （判定规则见 e2e-accuracy-verify.md §2a 与 Tuner.md Q 阶段口径）。
+   （判定规则见 e2e-accuracy-verify.md §2a 与控制面 Q 阶段口径）。

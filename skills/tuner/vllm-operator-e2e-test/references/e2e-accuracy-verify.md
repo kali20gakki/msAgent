@@ -67,7 +67,7 @@ python3 <skill_dir>/scripts/gen_aisbench_cmd.py \
 - baseline = 未做任何算子修改的原始 vLLM 版本，不是"上一次替换后的版本"。
 - 每次算子修改独立对比 baseline，不累积。
 
-**判定（底座法，与 Tuner.md Q 阶段锁定口径一致）**：该服务栈 temp 0 同 seed
+**判定（底座法，与控制面 Q 阶段锁定口径一致）**：该服务栈 temp 0 同 seed
 也无法逐字 100% 复现（batch 组合数值微扰），判定基准是 **Baseline 自身轮间
 一致率底座**，用 `compare_aisbench_predictions.py`：
 

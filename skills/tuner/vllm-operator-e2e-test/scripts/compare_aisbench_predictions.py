@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """对比两轮（或多轮）AISBench predictions，产出 golden_compare.json。
 
-供 D（精度基线）与 Q（复验）阶段使用，判定口径与 Tuner.md Q 阶段锁定的
-golden 底座法一致：
+供 D（精度基线）与 Q（复验）阶段使用，判定口径与控制面 Q 阶段
+（tuner_orchestrator，E2E_VALIDATE）锁定的 golden 底座法一致：
 
 - 单配对模式（--baseline 1 份 + --optimized 1 份）：逐请求字面一致率，
   不给最终 passed（交由 e2e_projection_report.py 按 match_rate 阈值判定）。

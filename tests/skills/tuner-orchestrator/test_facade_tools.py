@@ -1,11 +1,13 @@
-"""Tuner facade 三受限工具与 detached 进程管理的契约测试（工具瘦身 Phase A）。
+"""Tuner facade 三受限工具与 detached 进程管理的契约测试（工具瘦身 Phase A + B）。
 
-覆盖三件：①``process.py`` 的 spawn/探活/停机（**真子进程**——经
+覆盖四件：①``process.py`` 的 spawn/探活/停机（**真子进程**——经
 ``python -m msagent.cli.bootstrap.app`` 自举真实 CLI，子进程自举路径与
 日志重定向只有真跑才验得出）；②facade 工具的参数→CLI 旗标组装与校验
 （spawn 打桩捕获 argv，钉 facade 与 CLI 的旗标契约——两处各写一份迟早
 漂移）；③status/approve 的读写契约与 factory 装配（``impl:tuner:*``
-恰纳三件、不纳 deepagents 内建）。
+恰纳三件、不纳 deepagents 内建）；④Phase B 下线面——Tuner.yml 收窄为
+三工具/零 skill/零子代理、prompt 换指 TunerController.md、旧 Tuner.md
+退役哨兵（两份 facade 说明的漂移不会有任何检查抓，单一事实源靠删除兜底）。
 
 facade 起**真**调优 run 的端到端不在此层（小时级），装机验收归真机。
 """
@@ -197,6 +199,20 @@ async def test_tuner_run_resume_assembles_resume_flags(tmp_path: Path, captured:
 
 
 @pytest.mark.asyncio
+async def test_tuner_run_dry_run_flag_passes_through(tmp_path: Path, captured: _Captured):
+    """dry_run 透传 --dry-run（仅 action=run）：TunerController.md 承诺的试跑路径。
+
+    CLI 的 resume 没有这个旗标，故只在 run 分支组装——TunerController.md 的
+    首跑建议（先试跑确认编排顺序）靠的就是它。
+    """
+    await tuner_run.ainvoke(
+        {"action": "run", "model": "Qwen3-8B", "run_dir": str(tmp_path / "r"), "dry_run": True}
+    )
+    argv = captured.calls[0][0]
+    assert "--dry-run" in argv
+
+
+@pytest.mark.asyncio
 async def test_tuner_run_validates_required_inputs(tmp_path: Path, captured: _Captured):
     """校验先行、不空投子进程：resume 缺 run_dir、run 缺 model、目录已非空。"""
     assert "error" in await tuner_run.ainvoke({"action": "resume"})
@@ -343,3 +359,48 @@ def test_code_id_expect_reaches_the_whole_installed_package():
     首装验出）。此测试拿子包外的真实标记钉住：探针范围与 code_id 身份同覆盖。
     """
     assert dispatch(["tuner", "code-id", "--expect", "TUNER_FACADE_TOOL_NAMES"]) == 0
+
+
+# ---------------------------------------------------------------- Phase B 下线面
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_DEFAULT_CONFIGS = _REPO_ROOT / "resources" / "configs" / "default"
+
+
+def test_tuner_yml_is_narrowed_to_the_facade_tools():
+    """Tuner.yml 收窄后的配置面：patterns 只放行三件、skill 面清空、无子代理。
+
+    这是下线面的落点断言——装配语义（``impl:tuner:*`` 恰纳三件）已有专门
+    测试，这里钉的是配置文件本身说的就是那件事，且 prompt 引用的文件真实
+    存在（收窄把 Tuner.md 换成了 TunerController.md，写错路径没有任何人报错）。
+    """
+    import yaml
+
+    cfg = yaml.safe_load((_DEFAULT_CONFIGS / "agents" / "Tuner.yml").read_text(encoding="utf-8"))
+    assert cfg["tools"]["patterns"] == ["impl:tuner:*"]
+    assert cfg["skills"]["patterns"] == []
+    assert cfg["subagents"] == []
+    for rel in cfg["prompt"]:
+        assert (_DEFAULT_CONFIGS / rel).is_file(), f"prompt 引用不存在：{rel}"
+
+
+def test_old_tuner_prompt_is_retired():
+    """旧 Tuner.md 已退役：文件不复存在，Tuner.yml 也不再引用。
+
+    留着两份 facade 说明（旧 Tuner.md + TunerController.md）不会有任何检查
+    抓它们的漂移——单一事实源靠物理删除兜底，谁想复活它先过这条测试。
+    """
+    assert not (_DEFAULT_CONFIGS / "prompts" / "agents" / "Tuner.md").exists()
+
+
+def test_facade_prompt_and_tools_agree_on_the_surface():
+    """TunerController.md 与三件工具同源：工具名变了提示词必须跟。
+
+    名字对不上时 agent 会去调一个不存在的工具——真机那 27 条字段名错误
+    换来的同款教训，此处用最便宜的存在性断言钉住。
+    """
+    text = (_DEFAULT_CONFIGS / "prompts" / "agents" / "TunerController.md").read_text(
+        encoding="utf-8"
+    )
+    for name in sorted(TUNER_FACADE_TOOL_NAMES):
+        assert name in text, f"{name} 不在 TunerController.md——提示词与工具面已漂移"

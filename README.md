@@ -42,7 +42,7 @@ MindStudio-Agent（简称 `msagent`）是面向昇腾 Ascend NPU 开发、调试
 | [**Quantizer**](docs/zh/agent_guide/Quantizer.md) | **【模型量化】**  聚焦 msModelSlim 量化与压缩场景，协助完成模型适配可行性、结构风险评估与基础适配器开发。 |
 | [**Modeling**](docs/zh/agent_guide/Modeling.md) | **【仿真建模】** 聚焦大模型（LLM/VLM）仿真建模场景，承接性能建模、单点仿真、吞吐规划、设备画像与模型接入准备类问题。 |
 | [**Operator**](docs/zh/agent_guide/Operator.md) | **【算子调优】**  聚焦 Ascend NPU 算子性能调优，包括算子性能深度分析、端到端算子性能优化，辅助提升调优效率并降低开发难度。 |
-| [**Tuner**](docs/zh/agent_guide/Tuner.md) | **【端到端调优】** 聚焦 Ascend NPU 整网性能闭环编排：起模型服务 → E2E Baseline → 整网 Profiling → 热点算子归因 → 算子调优 → 回灌 → 同口径复测对比与收益投射报告。 |
+| [**Tuner**](docs/zh/agent_guide/Tuner.md) | **【端到端调优】** 聚焦 Ascend NPU 整网性能闭环：前台 agent 收意图/报状态/转审批，`msagent tuner` 控制面推进「起服务 → E2E Baseline → 整网 Profiling → 热点归因 → 算子调优 → 回灌 → 同口径复测」，归因/调优/审查由循环内角色承担，收益投射报告全程可审计。 |
 | [**Minos**](docs/zh/agent_guide/Minos.md) | **【文档体验与代码审查】**  聚焦 README 走查、安装流程验证、Quick Start 体验、新手 onboarding、文档可用性评估，以及 GitCode PR 审查与评审意见整理。 |
 
 ## 🧩 Skills

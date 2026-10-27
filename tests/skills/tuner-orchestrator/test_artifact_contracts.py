@@ -667,12 +667,13 @@ def test_tuning_knobs_are_still_read():
     assert not stale, f"TUNING_KNOBS 中的 {sorted(stale)} 已不再被规划器读取"
 
 
-# ---------------------------- skill 入口的三处一致性
+# ---------------------------- skill 入口的两处一致性
 
-# 必读 skill 的入口现在声明在三个地方：提示词装配（SKILL_BY_PHASE）、角色说明
-# （prompts/roles/*.md）、Tuner.md。三处是刻意的冗余——AI 从哪条路进来都能看到——
-# 但冗余不加检查就是漂移源。部署侧在验证时直接提出了这个风险：批次 5 改写
-# Tuner.md 时若那句 get_skill 挪了位，三处就对不上，而对不上没有任何人会发现。
+# 必读 skill 的入口现在声明在两个地方：提示词装配（SKILL_BY_PHASE）与角色说明
+# （prompts/roles/*.md）。两处是刻意的冗余——AI 从哪条路进来都能看到——但冗余
+# 不加检查就是漂移源。此前还有第三处：旧 Tuner.md（双轨期兜底路径的输入）；
+# 工具瘦身下线旧面时它随 Tuner.md 一并退役——前台（TunerController.md）没有
+# skill 面，老入口消失，一致性检查从三处收敛到两处。
 #
 # 这一条把"记得同步"变成"不同步就红"。
 
@@ -683,23 +684,16 @@ def role_prompt_text(role: str) -> str:
     return (base / "roles" / f"{role}.md").read_text(encoding="utf-8")
 
 
-def tuner_prompt_text() -> str:
-    """出：``Tuner.md`` 全文。"""
-    base = SRC.parents[2] / "resources" / "configs" / "default" / "prompts"
-    return (base / "agents" / "Tuner.md").read_text(encoding="utf-8")
+def test_skill_entries_agree_across_prompt_and_role_docs():
+    """提示词装配与角色说明两处声明的 skill 入口必须一致。
 
-
-def test_skill_entries_agree_across_the_three_places():
-    """提示词装配、角色说明、Tuner.md 三处声明的 skill 入口必须一致。
-
-    三处冗余是刻意的（AI 从哪条路进来都能看到），但冗余不加检查就是漂移源。
+    两处冗余是刻意的（AI 从哪条路进来都能看到），但冗余不加检查就是漂移源。
     """
     from msagent.tuner_orchestrator.agents.prompts import (
         ROLE_BY_PHASE,
         SKILL_BY_PHASE,
     )
 
-    tuner_md = tuner_prompt_text()
     for phase, skills in SKILL_BY_PHASE.items():
         role = ROLE_BY_PHASE.get(phase)
         assert role is not None, f"{phase} 声明了 skill 却没有承接角色"
@@ -708,10 +702,6 @@ def test_skill_entries_agree_across_the_three_places():
             assert name in role_md, (
                 f"{phase} 的 skill {name} 不在角色说明 roles/{role}.md 里——"
                 "AI 若从角色说明进来就看不到它"
-            )
-            assert f'get_skill(name="{name}")' in tuner_md, (
-                f"{phase} 的 skill {name} 在 Tuner.md 里没有 get_skill 入口——"
-                "三处声明已漂移"
             )
 
 

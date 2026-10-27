@@ -307,7 +307,7 @@ def main() -> int:
 
     if e2e_acc_verdict == "fail":
         if e2e_acc_note and "低于底座下沿" in str(e2e_acc_note):
-            # 底座法纪律：低于下沿不得单次判否，先加采样复测（Tuner.md Q 阶段口径）
+            # 底座法纪律：低于下沿不得单次判否，先加采样复测（控制面 Q 阶段口径）
             lines.append(f"- ⚠ 疑似精度回归（低于底座下沿）：先加采样轮次或扩大 prompt 集"
                          f"复测，仍稳定低于才判回归；复测定论前不得回滚也不得宣称收益")
         else:

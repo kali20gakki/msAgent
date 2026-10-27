@@ -124,7 +124,8 @@ _ROLES: tuple[RoleSpec, ...] = (
         name="facade",
         phases=(),  # 不在循环内
         description="前台入口：收意图、报状态、转审批",
-        # 三个受限工具属 P4，此处先声明名字；收窄 Tuner.yml 要等它们存在
+        # 三个受限工具已在 tools/internal/tuner.py 落地（工具瘦身 Phase A），
+        # Tuner.yml 的 patterns 也已收窄为 impl:tuner:* 放行它们（Phase B 下线面）
         tools=("tuner_run", "tuner_status", "tuner_approve"),
         prompt_sources=("prompts/agents/TunerController.md",),
         uses_intent_channel=False,

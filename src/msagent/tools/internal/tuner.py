@@ -32,9 +32,9 @@ agent 会话整个挂死在协调器循环上。故 run/resume 一律经
 ``agents/factory`` 在模块级引用，而 factory 服务所有 agent——不把两万行的
 调优编排链拖进每一个普通会话的导入路径。
 
-工具说明就地展开契约（封闭词表、参数口径），与瘦身后的 Tuner.md 同源——
-agent 读到的说明与收到的提示词不分叉，这是真机那 27 条字段名错误换来的
-纪律。
+工具说明就地展开契约（封闭词表、参数口径），与 TunerController.md（瘦身后
+facade 的角色说明）同源——agent 读到的说明与收到的提示词不分叉，这是真机那
+27 条字段名错误换来的纪律。
 
 **参数名避开 ``config``**：pydantic 字段叫 ``config`` 会被 langchain 工具
 调用机制当作 RunnableConfig 吞掉（实测：入参被静默丢弃、落到默认值），
@@ -96,6 +96,11 @@ class _TunerRunArgs(BaseModel):
     unblock: bool = Field(
         default=False,
         description="resume 时解除阻塞态（仅在已排除阻塞原因后使用）",
+    )
+    dry_run: bool = Field(
+        default=False,
+        description="只规划不执行（仅 action=run）：打印将派发的首步即退，不触碰服务与卡；"
+        "首次试跑建议先用它确认编排顺序",
     )
 
 
@@ -168,6 +173,8 @@ async def tuner_run(**kwargs: Any) -> dict[str, Any]:
             argv += ["--npu-devices", args.npu_devices]
         if args.port is not None:
             argv += ["--port", str(args.port)]
+        if args.dry_run:
+            argv.append("--dry-run")
     if args.auto_agent:
         argv.append("--auto-agent")
     argv += ["--agent-approval", args.agent_approval]
