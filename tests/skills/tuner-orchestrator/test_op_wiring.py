@@ -1445,10 +1445,21 @@ class FakeGitScripts(FakeScripts):
     假件缺省（成功 + 一行可读耗时）。
     """
 
-    def __init__(self, tree: Path, *, porcelain: str = "") -> None:
+    def __init__(
+        self,
+        tree: Path,
+        *,
+        porcelain: str = "",
+        apply_check_ok: bool = True,
+        apply_ok: bool = True,
+    ) -> None:
         super().__init__()
         self.tree = tree
         self.porcelain = porcelain
+        # 轮间劣化回退走 ``git apply --reverse``：``--check`` 与正式应用各给一个
+        # 失败开关，两者分开才测得出"--check 过而应用失败"的在途标记窗口
+        self.apply_check_ok = apply_check_ok
+        self.apply_ok = apply_ok
         self.git: list[str] = []
 
     def _executor(self, command, *, cwd, env, timeout):
@@ -1463,6 +1474,14 @@ class FakeGitScripts(FakeScripts):
                 return 0, f"{self.tree}/.git\n", ""
             if "status" in args:
                 return 0, self.porcelain, ""
+            if args[:1] == ["apply"]:
+                if "--check" in args:
+                    return (
+                        (0, "", "")
+                        if self.apply_check_ok
+                        else (1, "", "error: 反向应用校验未过\n")
+                    )
+                return (0, "", "") if self.apply_ok else (1, "", "error: 应用失败\n")
             return 0, "", ""
         return 0, "kernel_avg_us=42.5\n", ""
 
@@ -1631,6 +1650,222 @@ def test_a_reject_without_a_pending_edit_records_no_revert(tmp_path):
         events = coordinator.store.events(event_type="op_decision")
         assert events[-1]["payload"]["to"] == om.REJECT
         assert "edit_reverted" not in events[-1]["payload"]
+    finally:
+        coordinator.close()
+
+
+def _degrading_round(run_dir: Path, tree: Path, *, after_us: float) -> None:
+    """摆一个带指纹章的第 2 轮实测（含 patch 与新建名单）——劣化判定读的就是它。"""
+    round2 = run_dir / "round-1" / "tuning" / OP / "rounds" / "2"
+    round2.mkdir(parents=True)
+    (round2 / "patch.diff").write_text("diff --git a/y.py b/y.py\n", encoding="utf-8")
+    _write(
+        round2 / "edit.json",
+        {"variable": "v2", "tree": str(tree), "untracked_not_in_diff": ["helper_r2.py"]},
+    )
+    stamp = om.round_edit_fingerprint(round2)
+    _write(
+        round2 / "round2_event_20261021T030000Z.json",
+        {"op": OP, "variant": "round2", "kernel_avg_us": after_us},
+    )
+    _write(round2 / "perf.json", {"measured": True, "measured_diff_sha256": stamp})
+
+
+def test_a_continue_reverts_only_the_degraded_round(tmp_path):
+    """劣化轮在继续迭代前被**单轮**回退——早前轮的有意叠加不动（0e56bd9 记账②）。
+
+    continue 此前只递增轮次计数，劣化改动留在树上跟着进下一轮：新改动的 diff
+    叠着旧的，测出来的变化分不清是谁的贡献，单变量归因就此失守。机器现在在
+    迁移点上反向应用该轮 patch——与 REJECT 的整树洗分工：那边弃候选现场全废，
+    这边迭代继续，正收益轮（第 1 轮 30.1µs）叠加逼近门是提案方的正当策略。
+    """
+    tree = tmp_path / "vllm-ascend"
+    tree.mkdir()
+    (tree / "helper_r1.py").write_text("x = 1\n", encoding="utf-8")
+    (tree / "helper_r2.py").write_text("y = 2\n", encoding="utf-8")
+    (tree / "bystander.py").write_text("别人的东西\n", encoding="utf-8")
+
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
+    _review_ready(run_dir)
+    # 第 1 轮补上落树记录（_review_ready 摆的是无 tree 形状）——它是叠加轮，回退
+    # 绝不能碰它
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "edit.json",
+        {"variable": "v1", "tree": str(tree), "untracked_not_in_diff": ["helper_r1.py"]},
+    )
+    # 第 2 轮劣化（42.5 → 45.0：speedup -5.882%、出 5% 噪声带）
+    _degrading_round(run_dir, tree, after_us=45.0)
+
+    scripts = FakeGitScripts(tree)
+    coordinator = coordinator_for(run_dir, scripts=scripts)
+    try:
+        inputs = coordinator._op_facts(1)  # noqa: SLF001
+        _write(
+            run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
+            {
+                "action": "continue",
+                "reason": "未达停止准则",
+                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
+                "edit_round": 2,
+            },
+        )
+        fresh = coordinator._op_facts(1)  # noqa: SLF001
+        assert fresh["stop_action"] == "continue"
+
+        coordinator._advance_op_state(1, fresh)  # noqa: SLF001
+        state = coordinator._read_op_state(1)  # noqa: SLF001
+        assert state["op_state"] == om.CANDIDATE_EDIT
+        assert state["edit_round"] == 3
+        # 单轮回退的形状：反向应用；整树洗的 checkout 一步都没跑
+        assert any(cmd.startswith("apply --reverse ") for cmd in scripts.git)
+        assert not any("checkout" in cmd for cmd in scripts.git)
+        # 第 2 轮新建文件按名单删了；第 1 轮的叠加与别人的东西原封不动
+        assert not (tree / "helper_r2.py").exists()
+        assert (tree / "helper_r1.py").exists()
+        assert (tree / "bystander.py").exists()
+        events = coordinator.store.events(event_type="op_decision")
+        payload = events[-1]["payload"]
+        assert payload["to"] == om.CANDIDATE_EDIT
+        assert "第 2 轮" in payload["degraded_revert"]
+        assert "-5.882" in payload["degraded_revert"]
+        assert "已回退该轮改动" in payload["degraded_revert"]
+        # 与 REJECT 的键分开：弃候选洗整树与继续迭代撤单轮是两种处置
+        assert "edit_reverted" not in payload
+    finally:
+        coordinator.close()
+
+
+def test_a_continue_keeps_an_improving_round(tmp_path):
+    """正收益轮不撤——叠加逼近门是提案方的决策空间，机器不替它做掉。"""
+    tree = tmp_path / "vllm-ascend"
+    tree.mkdir()
+    (tree / "helper_r2.py").write_text("y = 2\n", encoding="utf-8")
+
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
+    _review_ready(run_dir)
+    # 第 2 轮继续改善（42.5 → 30.0：speedup +29.4%）
+    _degrading_round(run_dir, tree, after_us=30.0)
+
+    scripts = FakeGitScripts(tree)
+    coordinator = coordinator_for(run_dir, scripts=scripts)
+    try:
+        inputs = coordinator._op_facts(1)  # noqa: SLF001
+        _write(
+            run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
+            {
+                "action": "continue",
+                "reason": "未达停止准则",
+                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
+                "edit_round": 2,
+            },
+        )
+        coordinator._advance_op_state(1, coordinator._op_facts(1))  # noqa: SLF001
+        assert coordinator._read_op_state(1)["op_state"] == om.CANDIDATE_EDIT  # noqa: SLF001
+        assert not any("apply" in cmd or "checkout" in cmd for cmd in scripts.git)
+        assert (tree / "helper_r2.py").exists()
+        events = coordinator.store.events(event_type="op_decision")
+        assert "degraded_revert" not in events[-1]["payload"]
+    finally:
+        coordinator.close()
+
+
+def test_a_continue_keeps_a_noise_band_round(tmp_path):
+    """带内微小劣化不撤——无可归因效应，撤与不撤测不出差别，白扰一次树。"""
+    tree = tmp_path / "vllm-ascend"
+    tree.mkdir()
+
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
+    _review_ready(run_dir)
+    # 第 2 轮劣化但出不了噪声带（42.5 → 44.0：speedup -3.5%、|delta| < 5%）
+    _degrading_round(run_dir, tree, after_us=44.0)
+
+    scripts = FakeGitScripts(tree)
+    coordinator = coordinator_for(run_dir, scripts=scripts)
+    try:
+        inputs = coordinator._op_facts(1)  # noqa: SLF001
+        _write(
+            run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
+            {
+                "action": "continue",
+                "reason": "未达停止准则",
+                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
+                "edit_round": 2,
+            },
+        )
+        coordinator._advance_op_state(1, coordinator._op_facts(1))  # noqa: SLF001
+        assert coordinator._read_op_state(1)["op_state"] == om.CANDIDATE_EDIT  # noqa: SLF001
+        assert not any("apply" in cmd for cmd in scripts.git)
+        events = coordinator.store.events(event_type="op_decision")
+        assert "degraded_revert" not in events[-1]["payload"]
+    finally:
+        coordinator.close()
+
+
+def test_a_failed_degraded_revert_records_and_continues(tmp_path):
+    """回退未成不拦迁移——挡住只会把"一轮劣化"升级成"一轮卡死"；如实记事件，
+    基线脏树门兜底（那边的措辞会指向该处置的正是这份残留）。"""
+    tree = tmp_path / "vllm-ascend"
+    tree.mkdir()
+
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
+    _review_ready(run_dir)
+    _degrading_round(run_dir, tree, after_us=45.0)
+
+    scripts = FakeGitScripts(tree, apply_check_ok=False)
+    coordinator = coordinator_for(run_dir, scripts=scripts)
+    try:
+        inputs = coordinator._op_facts(1)  # noqa: SLF001
+        _write(
+            run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
+            {
+                "action": "continue",
+                "reason": "未达停止准则",
+                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
+                "edit_round": 2,
+            },
+        )
+        coordinator._advance_op_state(1, coordinator._op_facts(1))  # noqa: SLF001
+        assert coordinator._read_op_state(1)["op_state"] == om.CANDIDATE_EDIT  # noqa: SLF001
+        events = coordinator.store.events(event_type="op_decision")
+        note = events[-1]["payload"]["degraded_revert"]
+        assert "回退未成" in note
+        assert "校验未过" in note
+        # --check 就没过：树一步没动，在途标记也不该在
+        assert not (run_dir / "state" / "patch_apply.inprogress").exists()
+    finally:
+        coordinator.close()
+
+
+def test_a_failed_reverse_apply_keeps_the_inflight_marker(tmp_path):
+    """``--check`` 过而正式应用失败的窗口：在途标记保留——反向的半应用与正向的
+    半应用是同一种"代码态未知"，拦截逻辑不分方向。"""
+    tree = tmp_path / "vllm-ascend"
+    tree.mkdir()
+
+    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
+    _review_ready(run_dir)
+    _degrading_round(run_dir, tree, after_us=45.0)
+
+    scripts = FakeGitScripts(tree, apply_ok=False)
+    coordinator = coordinator_for(run_dir, scripts=scripts)
+    try:
+        inputs = coordinator._op_facts(1)  # noqa: SLF001
+        _write(
+            run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
+            {
+                "action": "continue",
+                "reason": "未达停止准则",
+                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
+                "edit_round": 2,
+            },
+        )
+        coordinator._advance_op_state(1, coordinator._op_facts(1))  # noqa: SLF001
+        assert coordinator._read_op_state(1)["op_state"] == om.CANDIDATE_EDIT  # noqa: SLF001
+        events = coordinator.store.events(event_type="op_decision")
+        note = events[-1]["payload"]["degraded_revert"]
+        assert "回退未成" in note
+        assert "在途标记保留" in note
+        assert (run_dir / "state" / "patch_apply.inprogress").exists()
     finally:
         coordinator.close()
 

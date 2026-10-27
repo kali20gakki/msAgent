@@ -609,8 +609,13 @@ class Coordinator:
         state = self._read_op_state(round_no)
         state["op_state"] = decision.target
         # 回到改码即开新一轮迭代；回到采集则累计重采次数
+        measured_round = int(state.get("edit_round") or 1)
+        degraded_revert = ""
         if decision.target == om.CANDIDATE_EDIT and current != om.BOUND_ANALYSIS:
-            state["edit_round"] = int(state.get("edit_round") or 1) + 1
+            state["edit_round"] = measured_round + 1
+            # 留在身后的这一轮若是劣化，进下一轮前先撤掉它——单轮回退，早前轮次
+            # 的有意叠加不动（判定与分工见 ``_revert_degraded_round``）
+            degraded_revert = self._revert_degraded_round(round_no, inputs, measured_round)
         if decision.reason == om.OpReason.RECOLLECT:
             state["profile_retries"] = int(state.get("profile_retries") or 0) + 1
         elif decision.target == om.OP_PROFILE:
@@ -619,6 +624,10 @@ class Coordinator:
             # RECOLLECT 自环不清零：它就是这个计数器在累加的那条边
             state["profile_retries"] = 0
         payload = decision.as_event_payload(current)
+        if degraded_revert:
+            # 与 REJECT 的 ``edit_reverted`` 分键：弃候选洗整棵树与继续迭代撤单轮
+            # 是两种处置，审计要能分开看
+            payload["degraded_revert"] = degraded_revert
         if decision.target == om.REJECT and current != om.REJECT:
             # 弃候选即收拾编辑现场（真机 #28d 同源）：stop verdict 的
             # rollback_and_stop 只改了走向，树还挂着本候选的改动——下一个候选
@@ -1686,6 +1695,89 @@ class Coordinator:
             created=created,
         )
         return f"{'已按记录回退' if ok else '回退未成'}：{detail}"
+
+    def _revert_degraded_round(
+        self, round_no: int, inputs: dict[str, Any], measured_round: int
+    ) -> str:
+        """继续迭代前撤掉刚测完的劣化轮（0e56bd9 记账②的"轮间自动回退"）。
+
+        入：``round_no`` 轮号、``inputs`` 已含子状态事实的冻结输入、
+        ``measured_round`` 留在身后的编辑轮次。出：回退说明；不该撤或无可撤时为
+        空串。**失败不抛也不拦迁移**：回退未成如实记进 ``op_decision`` 事件的
+        ``degraded_revert`` 键，基线脏树门兜底——挡住迁移只会把"一轮劣化"升级
+        成"一轮卡死"。
+
+        判定取 ``op_iteration_state`` 该轮记录：``speedup_pct`` 为负且不在噪声带
+        （带内的微小变化无可归因效应，撤了也测不出差别，白扰一次树）。注意这是
+        **vs 冻结基线的累计口径**，不是该轮的边际贡献——本特性开启后留在树上
+        的早前轮全是有意保留的，"累计为负"在正常路径上恰等于"最新轮把树拖过
+        线"；即便历史上有回退未成的残轮，累计为负仍是保守合法的触发（撤掉最新
+        轮不比留着差，且事件里点名了撤的是谁）。
+
+        撤的是**这一轮**：反向应用 ``rounds/<N>/patch.diff`` 并按名单删该轮新建
+        文件，早前轮次的有意叠加不动——整树洗（``_revert_round_edit``）会替提案
+        方做掉"正收益轮要不要留着继续叠"的决策。与 REJECT 挂钩的分工：那边弃
+        候选、现场全部作废；这边迭代还在继续，只拿走拖后腿的那一份。
+        """
+        from msagent.tuner_orchestrator.executors import patch as pt
+
+        records = (inputs.get("op_iteration_state") or {}).get("rounds") or []
+        record = next(
+            (
+                row
+                for row in records
+                if isinstance(row, dict)
+                and int(row.get("round") or 0) == measured_round
+            ),
+            None,
+        )
+        if record is None:
+            return ""
+        speedup = record.get("speedup_pct")
+        if not (isinstance(speedup, (int, float)) and speedup < 0):
+            return ""
+        if record.get("in_noise") is True:
+            return ""
+
+        selected = inputs.get("op_selected") or {}
+        op = str((selected or {}).get("op") or "")
+        round_dir = self.run_dir / f"round-{round_no}"
+        tuning_dir = round_dir / "tuning" / op if op else round_dir / "tuning"
+        rounds_dir = Path(tuning_dir) / "rounds" / str(measured_round)
+        patch_path = rounds_dir / "patch.diff"
+        if not patch_path.is_file():
+            # 无挂起编辑可撤（残局路径 _reset_on_edit_loss 另行处置）——与 REJECT
+            # 挂键的先例一致：无 patch 即无现场键
+            return ""
+        try:
+            diff_text = patch_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return (
+                f"第 {measured_round} 轮实测劣化（speedup {speedup}%），"
+                f"读取该轮 patch 失败：{exc}"
+            )
+        edit_record = self._json_or_none(rounds_dir / "edit.json") or {}
+        tree = str(edit_record.get("tree") or "")
+        if not tree:
+            tree, _mismatch = pt.resolve_tree(self.deps)
+        if not tree:
+            return (
+                f"第 {measured_round} 轮实测劣化（speedup {speedup}%），"
+                "定位不到工程仓根，未回退"
+            )
+        ok, detail = pt.revert_round(
+            self.deps,
+            tree,
+            diff_text,
+            run_dir=self.run_dir,
+            created=[
+                str(name) for name in (edit_record.get("untracked_not_in_diff") or [])
+            ],
+            scope=pt.SCOPE_DECLARED_MAIN,
+            declared_root=tree,
+        )
+        word = "已回退该轮改动" if ok else "回退未成"
+        return f"第 {measured_round} 轮实测劣化（speedup {speedup}%），{word}：{detail}"
 
     def _archive_rounds(self, tuning_dir: Any) -> str:
         """把旧编辑轮次整体挪走（``_reset_on_caliber_change`` 调）。

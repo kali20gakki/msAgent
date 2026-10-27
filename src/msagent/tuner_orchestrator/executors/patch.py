@@ -48,6 +48,7 @@ __all__ = [
     "classify_tree",
     "generate_diff",
     "resolve_tree",
+    "revert_round",
     "revert_tree",
     "tree_status",
 ]
@@ -522,5 +523,104 @@ def revert_tree(
     detail = f"主工作树已丢弃已跟踪改动，按名单删除 {len(removed)} 个新建文件"
     if leftover:
         # 不扫掉它们、也不假装干净：剩下的未跟踪文件不属本轮，宽扫会毁掉别人的东西
+        detail += f"；仍有 {len(leftover)} 个未跟踪文件非本轮所建，未动"
+    return True, detail
+
+
+def revert_round(
+    deps: ExecutorDeps,
+    tree: Path | str,
+    diff_text: str,
+    *,
+    run_dir: Path | str,
+    created: list[str] | None = None,
+    scope: str = SCOPE_LINKED_ONLY,
+    declared_root: str | Path | None = None,
+) -> tuple[bool, str]:
+    """撤销**单轮**编辑：反向应用该轮 patch，早前轮次的改动不动。
+
+    入：``deps``、``tree`` 该轮记录的工作树（``edit.json`` 的 ``tree``）、
+    ``diff_text`` 该轮 patch 全文、``run_dir`` run 目录（在途标记与补丁临时文件
+    落在这）、``created`` 该轮新建文件名单（未纳入 diff 的那部分）、``scope`` /
+    ``declared_root`` 与 :func:`revert_tree` 同义的授权范围。出：
+    ``(是否成功, 说明)``。
+
+    与 :func:`revert_tree` 的分工：那是"整棵树回干净"（REJECT 弃候选、口径拨回
+    ——现场全部作废）；本函数是"轮间继续迭代时撤掉刚测完的劣化轮"——早前轮次
+    的改动可能是提案方有意叠加的正收益，整树洗掉等于替它做掉这个决策。反向应用
+    恰好只动这一轮记过账的改动。
+
+    原子性与正向应用（:func:`apply_patch`）同一套纪律：先 ``--check --reverse``
+    再应用，全成或全不成。``--check`` 未过即树态与该轮 patch 已不符（之后有人
+    动过同一处）：不硬撕、不 ``--reject`` 部分应用，如实报失败由调用方记事件，
+    基线脏树门兜底。在途标记同用 :data:`PATCH_APPLY_MARKER`——反向应用中断在
+    半途与正向半应用是同一种"代码态未知"，拦截逻辑不分方向。
+    """
+    kind, root = classify_tree(deps, tree)
+    if kind == TREE_MISSING:
+        return False, root
+    if kind == TREE_NOT_GIT:
+        return False, (
+            f"不是 git 工作树，无自带撤销能力：{tree}"
+            f"（{root}）——此类目录须改前备份、撤销即还原备份"
+        )
+    if kind == TREE_MAIN:
+        if scope != SCOPE_DECLARED_MAIN:
+            return False, (
+                f"{tree} 是主工作树（根 {root}），当前授权范围只允许副本。"
+                f"确须撤销须显式传 scope={SCOPE_DECLARED_MAIN} 并给出 declared_root"
+            )
+        if declared_root is None:
+            return False, "动主工作树须同时给出 declared_root，用于核对路径没算错"
+        if Path(str(declared_root)).resolve() != Path(root).resolve():
+            return False, (
+                f"声明的根 {declared_root} 与实际解析出的根 {root} 不一致——"
+                "拒绝执行：这正是'作用在了另一份东西上'的形状"
+            )
+
+    if kind == TREE_LINKED:
+        # generate_diff 在副本上用过 git add -N，intent-to-add 残留会让反向应用
+        # 判"文件已存在"——先撤索引（与 revert_tree 同一条学费）
+        ok, _, err = _git(deps, tree, ["reset", "-q"])
+        if not ok:
+            return False, f"撤销索引失败：{err}"
+
+    applied = False
+    if diff_text.strip():
+        patch_file = Path(run_dir) / "state" / "revert_round.diff"
+        marker = Path(run_dir) / PATCH_APPLY_MARKER
+        try:
+            patch_file.parent.mkdir(parents=True, exist_ok=True)
+            patch_file.write_text(diff_text, encoding="utf-8")
+        except OSError as exc:
+            return False, f"写补丁临时文件失败：{exc}"
+        ok, _, err = _git(deps, tree, ["apply", "--check", "--reverse", str(patch_file)])
+        if not ok:
+            return False, f"反向应用校验未过（树态与该轮 patch 不符），未动树：{err}"
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(str(tree), encoding="utf-8")
+        except OSError as exc:
+            return False, f"落在途标记失败，未应用：{exc}"
+        ok, _, err = _git(deps, tree, ["apply", "--reverse", str(patch_file)])
+        if not ok:
+            return False, f"反向应用失败（在途标记保留，代码态未知）：{err}"
+        marker.unlink(missing_ok=True)
+        applied = True
+
+    removed: list[str] = []
+    for name in created or []:
+        target = Path(root) / name
+        try:
+            if target.is_file():
+                target.unlink()
+                removed.append(name)
+        except OSError as exc:
+            return False, f"删除该轮新建文件 {name} 失败：{exc}"
+    detail = "已反向应用该轮 patch" if applied else "该轮 patch 为空，无已跟踪改动可撤"
+    detail += f"，按名单删除 {len(removed)} 个新建文件"
+    leftover = tree_status(deps, tree).untracked
+    if leftover:
+        # 早前轮次与别人的未跟踪文件不属本轮，宽扫会毁掉不属于这份撤销的东西
         detail += f"；仍有 {len(leftover)} 个未跟踪文件非本轮所建，未动"
     return True, detail

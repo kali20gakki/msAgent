@@ -352,7 +352,7 @@ def _section_continuation(proj: StateProjection) -> list[str]:
     if proj.restored_artifacts:
         lines += [
             "**你上次调起期间改写过这些已登记产物，控制面已恢复为登记版**"
-            f"（改动版存档在 state/artifact-quarantine/）："
+            "（改动版存档在 state/artifact-quarantine/）："
             + "、".join(proj.restored_artifacts)
             + "。",
             "",
@@ -654,8 +654,9 @@ def _section_edit_history(proj: StateProjection) -> list[str]:
     2026-10 真机 #28：stop verdict 给了 continue、开了新一轮编辑，而 agent 对
     上一轮的实测一无所知——state.rounds 里只有 ``delta_pct: 6.377``，没有方向
     也没有绝对读数，-6.4% 的劣化在它眼里与"6.377% 的变化量"无法区分，于是原样
-    重提了同一份改动。本节把方向、读数与结论写成人话，并点破**树是累积的**：
-    负收益轮的改动不会自动消失，叠着它继续改会毁掉单变量归因。
+    重提了同一份改动。本节把方向、读数与结论写成人话，并说明轮间回退的机器
+    行为：劣化轮在迭代继续时由控制面自动回退（``degraded_revert``），噪声带内
+    与回退未成的情形才落在 agent 头上——提示词与机器说的是同一套口径。
     """
     state = proj.op_iteration
     rounds = [r for r in (state.get("rounds") or []) if isinstance(r, dict)]
@@ -713,11 +714,14 @@ def _section_edit_history(proj: StateProjection) -> list[str]:
     if worse_rounds:
         rounds_txt = "、".join(str(r) for r in worse_rounds)
         lines += [
-            f"**第 {rounds_txt} 轮实测是负收益，且那些改动仍在工程仓里**——控制面"
-            "不会自动回退。下一轮若不先回退它们，新改动的 diff 会叠着旧的，测出来的"
-            "变化分不清是谁的贡献，单变量归因就此失守；重提同一份改动也会在执行时"
-            "被拒（已有实测结论）。正确的下一轮是：先回退负收益改动，再提**别的**"
-            "变量或方向。",
+            f"**第 {rounds_txt} 轮实测是负收益**——迭代继续时控制面会自动回退该轮"
+            "改动（单轮回退：反向应用该轮 patch，早前轮的叠加不动，叠加正收益轮"
+            "仍是你的决策）。回退结果记在 op_decision 事件的 degraded_revert 键："
+            "若那里记的是“回退未成”，先按说明处置再提案，否则新改动的 diff 会叠着"
+            "旧的，测出来的变化分不清是谁的贡献，单变量归因就此失守。噪声带内的"
+            "微小变化不自动回退——"
+            "无可归因效应，撤与不撤测不出差别。重提同一份改动仍会在执行时被拒"
+            "（已有实测结论）。下一轮提**别的**变量或方向。",
             "",
         ]
     return lines

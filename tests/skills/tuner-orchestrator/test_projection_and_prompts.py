@@ -1717,8 +1717,8 @@ def test_role_prompt_renders_edit_history_with_direction_words(tmp_path):
     assert "250.053" in text  # 基线绝对读数
     assert "变慢 6.377%" in text  # 劣化轮的方向化结论，不是裸 delta
     assert "变快" in text
-    # 累积树引导（#28d）：负收益改动不会自动消失，重提前先回退
-    assert "仍在工程仓里" in text
+    # 轮间回退（0e56bd9 记账②）：劣化轮由控制面自动回退，回退未成才落在 agent 头上
+    assert "自动回退" in text
     assert "单变量归因" in text
 
 
@@ -1731,4 +1731,4 @@ def test_role_prompt_omits_revert_guidance_without_a_worse_round(tmp_path):
         "operator",
     )
     assert "已试过的编辑与实测结果" in text
-    assert "仍在工程仓里" not in text
+    assert "自动回退" not in text
