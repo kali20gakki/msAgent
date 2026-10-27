@@ -7,6 +7,17 @@
 （前两者是确定性推进，第三者是混合通道调 agent 提案/交付）。三者皆空即死端：
 机器既不走也不派，每次 resume 空转一次调起预算（真机 #29 修前的形状）。
 
+**伤型判据随消费方的读法走，不随扩展名走**（真机 #3/#7 的 taxonomy 修正）：
+json.loads 型消费方（scope/plan/bound/verdict/critic/accuracy/perf——经
+``_json``/``_json_or_none``）眼里"坏 ≡ 缺"，坏式一档即覆盖两型；glob 型消费方
+（读数文件——``_latest_result`` 按非空计数，坏文件占着位）与文本型消费方
+（patch.diff——read_text 原样入指纹，坏内容是"另一份编辑"）眼里"坏 ≠ 缺"，
+两型都得单列。此前 .json 一律按"坏"摆，**删除从未进过矩阵**——而归档、误删、
+清障手术恰恰是删。双伤（一个编辑轮内两件产物同时受损）同样从未进过矩阵：
+a412366 的留洞声称"读数与 perf.json 同丢 + verdict 失配"是死端，1200 盘
+全空间扫描（6 产物两两 × 删/坏混合 × 10 子状态 × 两记录模式）实证**零死端**
+——拨回链把双伤也盖住了；本文件把其中交互最密的一簇收编常驻，留洞除名。
+
 **记录 params 一律按真实派发口径构造**（审计换来的教训）：一次性脚本手写
 params 极易摆错口径——相对路径 vs freeze 绝对路径、文件名时间戳差一位、
 动作 kind 拼错（"op.bound" 不是真 kind）——摆错即假活或假死，两种都漏报。
@@ -56,22 +67,27 @@ STATES = (
     om.REJECT,
 )
 
-# 十三类产物伤。.json 走"损坏"（写半截 JSON——盘上有文件但读不出来），
-# 其余走"缺失"（unlink / rmtree）：两种残局的恢复路径不同，都得验
+# 产物伤：``(标签, ((相对路径, 伤型), ...))``。伤型两型——"坏"（.json 写半截、
+# 其余写垃圾文本：盘上有文件而内容不可信）与"缺"（unlink / rmtree）。
+# json.loads 型消费方坏 ≡ 缺（见模块 docstring），那些产物只摆坏式一档；
+# glob 型（读数、baseline 读数）与文本型（patch）两型分列。
 INJURIES = (
-    ("scope.json", ("scope.json",)),
-    ("baseline 读数", ("baseline",)),
-    ("plan.json", ("plan.json",)),
-    ("msopprof/", ("msopprof",)),
-    ("bound.json", ("bound.json",)),
-    ("comparison.md", ("comparison.md",)),
-    ("stop_verdict.json", ("stop_verdict.json",)),
-    ("critic.json", ("critic.json",)),
-    ("整棵 rounds/", ("rounds",)),
-    ("本轮 patch", ("rounds/1/patch.diff",)),
-    ("本轮 accuracy", ("rounds/1/accuracy.json",)),
-    ("本轮 perf", ("rounds/1/perf.json",)),
-    ("本轮读数文件", ("rounds/1/round1_event_20261021T020000Z.json",)),
+    ("scope.json 坏", (("scope.json", "坏"),)),
+    ("baseline 读数 缺", (("baseline", "缺"),)),
+    ("baseline 读数 坏", (("baseline/baseline_event_20261021T010000Z.json", "坏"),)),
+    ("plan.json 坏", (("plan.json", "坏"),)),
+    ("msopprof/ 缺", (("msopprof", "缺"),)),
+    ("bound.json 坏", (("bound.json", "坏"),)),
+    ("comparison.md 缺", (("comparison.md", "缺"),)),
+    ("stop_verdict.json 坏", (("stop_verdict.json", "坏"),)),
+    ("critic.json 坏", (("critic.json", "坏"),)),
+    ("整棵 rounds/ 缺", (("rounds", "缺"),)),
+    ("本轮 patch 缺", (("rounds/1/patch.diff", "缺"),)),
+    ("本轮 patch 坏", (("rounds/1/patch.diff", "坏"),)),
+    ("本轮 accuracy 坏", (("rounds/1/accuracy.json", "坏"),)),
+    ("本轮 perf 坏", (("rounds/1/perf.json", "坏"),)),
+    ("本轮读数 坏", (("rounds/1/round1_event_20261021T020000Z.json", "坏"),)),
+    ("本轮读数 缺", (("rounds/1/round1_event_20261021T020000Z.json", "缺"),)),
 )
 
 RECORD_MODES = ("无记录", "全记录")
@@ -83,9 +99,16 @@ def _tuning(run_dir: Path) -> Path:
 
 
 def _build_board(
-    tmp_path: Path, *, op_state: str, injuries: tuple[str, ...], full_records: bool
+    tmp_path: Path,
+    *,
+    op_state: str,
+    injuries: tuple[tuple[str, str], ...],
+    full_records: bool,
 ) -> Path:
     """出：摆好盘、施完伤的 run 目录（含真实口径的任务记录）。
+
+    injuries 是 ``((相对路径, 伤型), ...)``，伤型"坏"=盘上有文件而内容不可信
+    （.json 写半截、其余写垃圾文本），"缺"=unlink/rmtree。
 
     摆序：满盘产物 → freeze 一遍取真实派发参数（delta 的 result 路径、
     stop_eval 的迭代状态）→ 按口径摆记录 → verdict/critic 盖真实摘要章 →
@@ -154,13 +177,15 @@ def _build_board(
         t / "critic.json", {"verdict": "approve", "rationale": "ok", "edit_round": 1}
     )
 
-    for injury in injuries:
-        p = t / injury
-        if injury == "rounds":
-            shutil.rmtree(t / "rounds")
-        elif injury.endswith(".json"):
-            # .json 一律"损坏"而非删除：文件在而读不出，是升级残留里更阴的形态
-            p.write_text("{ 坏 JSON", encoding="utf-8")
+    for rel, mode in injuries:
+        p = t / rel
+        if mode == "坏":
+            # .json 写半截（json.loads 型消费方读不出）；其余写垃圾文本
+            # （文本型消费方 read_text 原样入指纹——垃圾内容等于"另一份编辑"）
+            p.write_text(
+                "{ 坏 JSON" if rel.endswith(".json") else "垃圾内容",
+                encoding="utf-8",
+            )
         elif p.is_file():
             p.unlink()
         elif p.is_dir():
@@ -258,4 +283,96 @@ def test_no_residual_board_is_dead(tmp_path, op_state, injury_label, injuries, r
     assert alive, (
         f"死端盘面：state={op_state} 伤={injury_label} 记录={rec_mode}；"
         f"三面观察={observation}"
+    )
+
+
+# 双伤：同一编辑轮内两件产物同时受损。单伤矩阵证明拨回链对单点缺失自愈；
+# 双伤的交互面——拨回条件与门禁键控互相踩（读数丢拨回 CANDIDATE_EDIT、
+# patch 在又推 patch_ready、perf 的章对不上新指纹……）——只有组合矩阵盖得住。
+# 取 {读数, perf, accuracy, patch} 两两 6 对：四件都是本轮编辑的产物，
+# 伤型两两组合覆盖删/坏的全部混合。
+_DOUBLE_PRODUCTS = (
+    ("读数", "rounds/1/round1_event_20261021T020000Z.json"),
+    ("perf", "rounds/1/perf.json"),
+    ("accuracy", "rounds/1/accuracy.json"),
+    ("patch", "rounds/1/patch.diff"),
+)
+_DOUBLE_PAIRS = tuple(
+    (a, b)
+    for i, a in enumerate(_DOUBLE_PRODUCTS)
+    for b in _DOUBLE_PRODUCTS[i + 1 :]
+)
+_MODE_COMBOS = (
+    ("删删", ("缺", "缺")),
+    ("坏坏", ("坏", "坏")),
+    ("删坏", ("缺", "坏")),
+    ("坏删", ("坏", "缺")),
+)
+# 消费这四件产物的五个状态；OP_BASELINE/OP_PROFILE/BOUND_ANALYSIS 与本轮
+# 产物无交互（单伤矩阵已盖），终态的活路不经过编辑轮产物
+_DOUBLE_STATES = (
+    om.CANDIDATE_EDIT,
+    om.OP_ACCURACY,
+    om.OP_PERF,
+    om.OP_REVIEW,
+    om.CRITIC_GATE,
+)
+
+
+@pytest.mark.parametrize("combo", _MODE_COMBOS, ids=[c for c, _ in _MODE_COMBOS])
+@pytest.mark.parametrize(
+    "pair", _DOUBLE_PAIRS, ids=[f"{a[0]}+{b[0]}" for a, b in _DOUBLE_PAIRS]
+)
+@pytest.mark.parametrize("op_state", _DOUBLE_STATES, ids=list(_DOUBLE_STATES))
+def test_no_double_injury_board_is_dead(tmp_path, op_state, pair, combo):
+    """同一编辑轮两件产物同时受损仍不得死端：拨回链与门禁键控的交互面。
+
+    1200 盘全空间扫描（6 产物两两 × 删/坏四型 × 10 状态 × 两记录模式）实证
+    零死端后，把交互最密的一簇收编常驻：6 对 × 4 型 × 5 消费态 × 全记录。
+    任何新键控若把其中一格推成死端，这里先红。
+    """
+    combo_label, modes = combo
+    injuries = (
+        (pair[0][1], modes[0]),
+        (pair[1][1], modes[1]),
+    )
+    run_dir = _build_board(
+        tmp_path, op_state=op_state, injuries=injuries, full_records=True
+    )
+    alive, observation = _is_alive(run_dir)
+    assert alive, (
+        f"双伤死端：state={op_state} 伤={pair[0][0]}{modes[0]}+{pair[1][0]}{modes[1]}"
+        f"（{combo_label}）；三面观察={observation}"
+    )
+
+
+@pytest.mark.parametrize("rec_mode", RECORD_MODES)
+@pytest.mark.parametrize("combo", _MODE_COMBOS, ids=[c for c, _ in _MODE_COMBOS])
+def test_the_documented_leftover_hole_is_not_a_dead_end(tmp_path, combo, rec_mode):
+    """a412366 留洞的点名哨兵：读数与 perf.json 同伤、verdict 章恰好失配。
+
+    文档当年按分析外推记了"patch 在、读数与 perf.json 同丢、verdict 恰好
+    失配——仍是死端"；1200 盘实证扫描推翻了它：OP_REVIEW 的拨回链
+    （读数丢 → ``_reset_on_edit_loss`` 拨回 CANDIDATE_EDIT → patch 在 →
+    patch_ready 推 OP_ACCURACY）把四种伤型组合全部接住，坏式也一样——坏
+    读数占着 glob 的位时拨回不触发，但 op.delta_report 会把坏文件喂给
+    执行器，失败记录可见，属"活着但喂坏料"，不是静默死端。留洞除名后
+    这道哨兵留着：谁改拨回条件，最先红的应该是这里。
+    """
+    combo_label, modes = combo
+    readout, perf = _DOUBLE_PRODUCTS[0], _DOUBLE_PRODUCTS[1]
+    injuries = (
+        (readout[1], modes[0]),
+        (perf[1], modes[1]),
+    )
+    run_dir = _build_board(
+        tmp_path,
+        op_state=om.OP_REVIEW,
+        injuries=injuries,
+        full_records=(rec_mode == "全记录"),
+    )
+    alive, observation = _is_alive(run_dir)
+    assert alive, (
+        f"留洞组合死端：state=OP_REVIEW 伤=读数{modes[0]}+perf{modes[1]}"
+        f"（{combo_label}）记录={rec_mode}；三面观察={observation}"
     )
