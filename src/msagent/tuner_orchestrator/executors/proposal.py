@@ -663,6 +663,34 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     round_dir = tuning_base / "rounds" / str(edit_round)
     round_dir.mkdir(parents=True, exist_ok=True)
+
+    # 时效绑定（P2.7，run_test 通道）：本轮已有实测产物时，其指纹须与本次提交的
+    # 编辑一致——测的是 A、提交的是 A′，数字与改动的对应关系就被静默偷换了。
+    # 会话内 run_test 的读数盖的是测量时刻的工作树指纹（operator.py 的盖章
+    # 回落）；本次提交的 patch 与测量时同树即同 diff、同指纹。**只拦失配，不拦
+    # 缺失**：缺 accuracy/perf 任一边是合法的混合提交（那半边提交后由代码测量
+    # ——双轨兜底），把"藏起来的一份"交机器复测发现，比为省一次复测而误伤混合
+    # 提交划算。指纹为 None 的产物（无可归因改动时测的）同样不拦——机器按未测
+    # 处理。**在写 patch.diff 之前**：拒了的提交不该改动轮目录现场
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    fingerprint = om.edit_fingerprint(generated.diff, generated.untracked)
+    stale = [
+        name
+        for name in ("accuracy.json", "perf.json")
+        if isinstance(
+            (record := _read_json(round_dir / name)), dict
+        )
+        and record.get("measured_diff_sha256") not in (None, fingerprint)
+    ]
+    if stale:
+        return failed(
+            "测量后工作树已变化：" + "、".join(stale)
+            + " 的读数属于改动前的树（指纹对不上）。先 run_test 重测当前改动，"
+            "再提交——否则数字与改动的对应关系对不上",
+            ERROR_CONTRACT,
+        )
+
     (round_dir / "patch.diff").write_text(generated.diff, encoding="utf-8")
     # ``tree`` 是实际核对的树（可为主树或上游仓树）——口径拨回的自动回退按这
     # 份记录定位树，编辑落上游时回退才会退对地方

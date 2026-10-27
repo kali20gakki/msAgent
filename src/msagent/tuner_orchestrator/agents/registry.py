@@ -44,6 +44,11 @@ CONTEXT_TOOLS: tuple[str, ...] = ("get_state", "get_artifact", "why_denied")
 # 登记产物，"每次写入都经校验且留痕"这个性质就不成立。
 WRITE_TOOLS: tuple[str, ...] = ("emit_intent",)
 
+# 触发工具（P2.7 thin-trigger）。它不是写入：``run_test`` 只能选"测哪一类"，
+# 测量的命令、口径与执行全在代码侧——触发权归 agent，执行权归代码。同样只有
+# 一个入口（``tasks/run_test.py``），不开放成通用"帮我跑个任务"。
+TRIGGER_TOOLS: tuple[str, ...] = ("run_test",)
+
 
 @dataclass(frozen=True)
 class RoleSpec:
@@ -98,7 +103,7 @@ _ROLES: tuple[RoleSpec, ...] = (
         name="operator",
         phases=(pm.OPERATOR_TUNING, pm.REDEPLOY),
         description="算子域：瓶颈机制是什么、怎么改、改到什么程度收手、走哪条回灌路径",
-        tools=CONTEXT_TOOLS + WRITE_TOOLS,
+        tools=CONTEXT_TOOLS + WRITE_TOOLS + TRIGGER_TOOLS,
         skills=(
             "operator:*",
             "tuner:ascend-op-rebuild",
@@ -108,7 +113,13 @@ _ROLES: tuple[RoleSpec, ...] = (
         # 第三条原为"worktree 租约外写文件"——那个 worktree 从来没有被创建过（批次 4
         # 开工前扫描查明），改法是工程仓原地改 + 控制面生成 diff 并回退。禁止事项随
         # 之说真话：约束的真实形态是"改动范围"，不是"写入位置"
-        forbidden=("跑精度/性能测试", "宣称整网收益", "改选中算子涉及文件之外的源码"),
+        # 第一条在 P2.7 后收窄：测量可以经 run_test 触发（执行在代码侧），禁止的
+        # 是用 shell 自跑——自跑的数字与基线不同口径，不可比也不可采信
+        forbidden=(
+            "用 shell 自跑精度/性能测量（测量经 run_test 触发，口径与执行在代码侧）",
+            "宣称整网收益",
+            "改选中算子涉及文件之外的源码",
+        ),
     ),
     RoleSpec(
         name="critic",
@@ -173,6 +184,11 @@ class AgentRequest:
     reader: Any
     deadline: float | None = None
     max_turns: int = 120
+    # 同步触发通道（P2.7）：``tasks/run_test.py`` 的 RunTestTrigger，按次构造。
+    # None 时 run_test 不进目录——绑定未齐即不可达（见 tools.build_tool_catalog）。
+    # 它与 channel 并列是第三个桥：channel 管写入（提案），reader 管只读，tester
+    # 管触发（测量）——三条通道各管一类交互，不共用一条
+    tester: Any = None
     # 本阶段本轮的第几次调起（从 1 起）。**它进会话标识，故每次调起都是新会话。**
     # 真机验出的后果：标识只按 phase/round 取时，三次调起共用一个会话，第三次恢复的
     # 是第二次的历史——而那段历史里全是"工具不存在"的既有事实。于是修好之后在原地

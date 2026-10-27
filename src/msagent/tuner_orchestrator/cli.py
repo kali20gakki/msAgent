@@ -113,6 +113,12 @@ def add_tuner_parser(subparsers: Any) -> None:
         help="单次调起的图执行步数上限（缺省按角色取，归因类 120）",
     )
     run_parser.add_argument(
+        "--agent-run-test-budget",
+        type=int,
+        default=None,
+        help="单会话 run_test 测量次数上限（P2.7；缺省 12，只对 operator 生效）",
+    )
+    run_parser.add_argument(
         "--agent-approval",
         default="approve",
         choices=("approve", "reject", "error"),
@@ -160,6 +166,12 @@ def add_tuner_parser(subparsers: Any) -> None:
         type=int,
         default=None,
         help="单次调起的图执行步数上限（缺省按角色取，归因类 120）",
+    )
+    resume_parser.add_argument(
+        "--agent-run-test-budget",
+        type=int,
+        default=None,
+        help="单会话 run_test 测量次数上限（P2.7；缺省 12，只对 operator 生效）",
     )
     resume_parser.add_argument(
         "--agent-approval",
@@ -431,6 +443,11 @@ def _agent_params(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
     turns = getattr(args, "agent_max_turns", None)
     if turns:
         params["agent_max_turns"] = int(turns)
+    # run_test 测量预算（P2.7）：与步数上限同层的护栏、同款一次性语义——缺省 12
+    # （tasks/run_test.py），此处覆盖；预算随触发器实例走，跨调起不累计
+    budget = getattr(args, "agent_run_test_budget", None)
+    if budget:
+        params["agent_run_test_budget"] = int(budget)
     # 审批策略同样只随本次调用走：缺省 approve（无人值守等不来人），error 用于
     # 想让审批挂起、由人接管处置的场合。
     policy = getattr(args, "agent_approval", None)

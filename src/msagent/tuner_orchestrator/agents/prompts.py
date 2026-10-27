@@ -398,6 +398,27 @@ def _section_pending(proj: StateProjection) -> list[str]:
         "取事实（`REQUEST`）是手段不是目的。确实缺判断依据时先取，取完就提。",
         "",
     ]
+    if proj.pending_action == "op.edit":
+        # 改-测循环的明路（P2.7）。只在等 op.edit 时渲染——该等待只发生在
+        # OPERATOR_TUNING 的 operator 会话里，角色面天然正确，不用再传角色参数。
+        # 此前组合探索（"A 单独为负、A+B 才过"）其实一直可行但没有任何文档写它
+        # 是明路，连用户都以为被拦了——这就是那条明路
+        lines += [
+            "### 改-测循环：提交前把组合试出来",
+            "",
+            "等 `op.edit` 期间你不必干等：**改动直接写在工程仓里**，每步用 `run_test` "
+            "触发一次控制面测量（`run_tool(tool_name=\"run_test\", "
+            "tool_args={\"kind\": \"accuracy\"})`，kind 取 accuracy 或 perf）——测量由"
+            "控制面执行，口径与基线一致，结论直接落产物，不经你转述。典型循环："
+            "改 A → `run_test(kind=\"accuracy\")` 挂了 → 加 B → 还挂 → 加 C → 过了 → "
+            "`run_test(kind=\"perf\")` 有收益 → `emit_intent(op.edit, "
+            "variable=\"A+B+C 原子组\")` 提交整组。",
+            "",
+            "两条纪律：**测完别再改码**——提交时校验测量指纹与提交时的工作树一致，"
+            "不一致会被拒（先重测再提交）；**精度先行**——perf 会把缺失的精度结论记"
+            "为 fail，先 accuracy 后 perf。`run_test` 有次数上限，超限拒绝并说明。",
+            "",
+        ]
     return lines
 
 

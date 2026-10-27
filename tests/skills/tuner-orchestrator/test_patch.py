@@ -768,6 +768,11 @@ def test_edit_blocks_a_diff_by_its_measurement_stamp_not_the_disk_patch(deps, re
     ——重提前一份时盘上指纹已是后一份的，但 perf 的章记的正是前一份：这份
     diff 确实被量过，拦截成立。比对若只看盘上 patch，这个已测过的改动会
     溜过去白烧一轮 bench。
+
+    P2.7 的时效绑定之后 op.edit 不再能自己造出这形态（实测之后落同轮新编辑会被
+    拒，见 test_run_test.py），故这里把量测记录摆在两次落盘之后写——盘面与 r22
+    一字不差（patch 是后一份的、章是前一份的）。升级前的存量盘就是这个形态，
+    查重仍须按章对账。
     """
     import json
 
@@ -779,6 +784,12 @@ def test_edit_blocks_a_diff_by_its_measurement_stamp_not_the_disk_patch(deps, re
     assert _edit(deps, edit_round=1).ok
 
     rounds = deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds"
+    # 章先按第一份编辑算好（量测记录稍后写盘，值取此刻的这份）
+    stamp = om.round_edit_fingerprint(rounds / "1")
+    # 同轮再次落盘另一份编辑（后来者赢）：盘上 patch 换了
+    (repo / "kernel.py").write_text("def f():\n    return 3\n", encoding="utf-8")
+    assert _edit(deps, edit_round=1).ok
+    # 量测记录到盘：章是前一份的（r22 现场：patch 是后一份的、章是前一份的）
     (rounds / "1" / "perf.json").write_text(
         json.dumps(
             {
@@ -786,14 +797,11 @@ def test_edit_blocks_a_diff_by_its_measurement_stamp_not_the_disk_patch(deps, re
                 "speedup_pct": -6326.0,
                 "baseline_us": 250.053,
                 "after_us": 266.0,
-                "measured_diff_sha256": om.round_edit_fingerprint(rounds / "1"),
+                "measured_diff_sha256": stamp,
             }
         ),
         encoding="utf-8",
     )
-    # 同轮再次落盘另一份编辑（后来者赢）：盘上 patch 换了，perf 的章还是前一份的
-    (repo / "kernel.py").write_text("def f():\n    return 3\n", encoding="utf-8")
-    assert _edit(deps, edit_round=1).ok
 
     # 控制面翻到第 2 轮；回退后重提前一份（被实测过的那份）
     _control_state(deps, 2)
@@ -812,6 +820,9 @@ def test_edit_allows_a_diff_that_landed_after_the_measured_one(deps, repo):
 
     perf 的章对不上这份 diff——上次量的是同轮更早的另一份编辑，这份其实
     从没被量过。盘上 patch 与提议相同也不拦：**"出现过"与"量过"是两件事**。
+
+    构造与上一条同款（量测记录摆在两次落盘之后写，摆出 r22 的盘面）：盘上
+    patch 是后一份的、章是前一份的——按盘上 patch 比对会把这份误判成已测过。
     """
     _resolved(deps, repo)
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
@@ -822,6 +833,10 @@ def test_edit_allows_a_diff_that_landed_after_the_measured_one(deps, repo):
 
     from msagent.tuner_orchestrator.phases import op_machine as om
 
+    stamp = om.round_edit_fingerprint(rounds / "1")
+    # 同轮再次落盘另一份编辑：它没被量过（perf 的章是前一份的）
+    (repo / "kernel.py").write_text("def f():\n    return 3\n", encoding="utf-8")
+    assert _edit(deps, edit_round=1).ok
     (rounds / "1" / "perf.json").write_text(
         json.dumps(
             {
@@ -829,14 +844,11 @@ def test_edit_allows_a_diff_that_landed_after_the_measured_one(deps, repo):
                 "speedup_pct": -6.377,
                 "baseline_us": 250.053,
                 "after_us": 266.0,
-                "measured_diff_sha256": om.round_edit_fingerprint(rounds / "1"),
+                "measured_diff_sha256": stamp,
             }
         ),
         encoding="utf-8",
     )
-    # 同轮再次落盘另一份编辑：它没被量过（perf 的章是前一份的）
-    (repo / "kernel.py").write_text("def f():\n    return 3\n", encoding="utf-8")
-    assert _edit(deps, edit_round=1).ok
 
     _control_state(deps, 2)
     _git(repo, "checkout", "--", ".")

@@ -1,0 +1,346 @@
+"""run_test：精度/性能测量的会话内触发通道（P2.7 thin-trigger）。
+
+设计定位（计划文档 P2.7）：**触发权归 agent，执行权归代码。** ``run_test`` 不是新
+动作——动作目录不变，``op.accuracy`` / ``op.perf`` 仍是 internal-only、不可提案；
+它是这两个动作的**新触发通道**：会话内由 agent 触发，任务由本模块按规划器同形
+构造，走同一条 ``Dispatcher.submit/execute``——门禁、租约、提交全部复用，
+"两条通道产出同一执行器、同一产物 schema"由构造保证，而非由纪律约定。幂等机制
+也是同一条，但**键不同形**：本通道的键带测量时刻的工作树指纹（见
+``_build_task``）——测量参数不含树态，同参数跨树态会被派发层当同一次执行而复用
+旧成功，执行器不跑、产物不翻新，agent 拿到的是改动前那份读数的幻影 ok，且同键
+复用使它此后永远测不到新树。
+
+与 intent 通道的分工：intent 是**提案**通道（agent 说要做什么，经门禁校验后路由，
+参数由 agent 给）；本通道是**触发**通道（agent 只能选测哪一类，命令、口径、目录、
+卡号、超时全部由控制面绑定——测量参数不由 agent 给一个字）。所以它不经
+``IntentChannel``，也不写 ``intent_*`` 事件：自己的审计键是 ``run_test_triggered``。
+
+四个安全设计（计划文档"缺一不可"表）在本模块的落点：
+
+- **产物直落盘**：执行器照旧把结论写 ``tuning/<op>/rounds/<i>/`` 下的产物；本通道
+  返回给 agent 的只有"跑完了 + 产物路径 + 失败说明"，**数字一律不回传**——数字经
+  agent 转述就是自证，要用 ``get_artifact`` 读产物。
+- **预算**：单会话调用次数上限（``budget``，与 max_turns 同层的护栏）。只数实际
+  执行的测量：词表/状态/服务未过与租约被占（blocked）的不计——那些没跑。
+- **租约**：经 Dispatcher 的既有机制 acquire/release（任务从动作目录带 ``npu``）。
+- **时效绑定**不在本模块：执行器在测量开始前抄工作树指纹盖章（见
+  ``executors/patch.py`` 的 ``worktree_fingerprint``），提交时由 op.edit 执行器
+  校验——测的是 A、提交的是 A′，在提交那一步被拒。
+
+同步执行的先例是 ``intents/router.py`` 的 REQUEST 同步答复。阻塞会占住 agent 会话
+的事件循环——测量以分钟计，调起级的 deadline 看门狗在测量期间唤不醒；测量自身的
+超时由派发层（默认 1800s）与执行器超时兜底，这是接受的边界（记入计划文档）。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from msagent.tuner_orchestrator.phases import op_machine as om
+from msagent.tuner_orchestrator.policy import actions as ac
+from msagent.tuner_orchestrator.tasks.model import Task, make_idempotency_key, make_task_id
+
+if TYPE_CHECKING:
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.state.store import StateStore
+    from msagent.tuner_orchestrator.tasks.dispatcher import Dispatcher
+
+__all__ = ["DEFAULT_RUN_TEST_BUDGET", "KIND_BY_TEST", "RunTestTrigger"]
+
+# 会话内测量次数上限的缺省。量级对标旧路径：MAX_EDIT_ROUNDS 轮 × 每轮精度/性能
+# 各一次的形态，压进一次会话后再留组合探索的余量。命令行可覆盖
+# （``--agent-run-test-budget``）。
+DEFAULT_RUN_TEST_BUDGET = 12
+
+# run_test 的 kind 字面量 → 动作目录里的动作名。词表封闭：测量的两类之外不接受
+# （e2e 复测、采集不在"会话内触发"的设计范围——前者不由提议方触发，后者参数
+# 须先经 op.plan 冻结）
+KIND_BY_TEST: dict[str, str] = {"accuracy": "op.accuracy", "perf": "op.perf"}
+
+
+def _read_json(path: Path) -> Any:
+    """入：``path``。出：解析后的 JSON；不可读/损坏时为 None（调用方自行回落）。"""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+class RunTestTrigger:
+    """``op.accuracy`` / ``op.perf`` 的会话内同步触发器（P2.7）。
+
+    构造后即可调用：``trigger("accuracy")`` / ``trigger("perf")``。每次 agent 调起
+    一个新实例——预算随实例走，"单会话"由构造寿命保证，不靠跨调起记账。
+    """
+
+    def __init__(
+        self,
+        *,
+        deps: ExecutorDeps,
+        store: StateStore,
+        dispatcher: Dispatcher,
+        run_dir: Path | str,
+        phase: str,
+        round_no: int,
+        budget: int = DEFAULT_RUN_TEST_BUDGET,
+    ) -> None:
+        self._deps = deps
+        self._store = store
+        self._dispatcher = dispatcher
+        self._run_dir = Path(run_dir)
+        self._phase = phase
+        self._round_no = round_no
+        self._budget = int(budget)
+        self._used = 0
+
+    def __call__(self, kind: str) -> dict[str, Any]:
+        """触发一次测量。
+
+        入：``kind`` ``accuracy`` 或 ``perf``。出：结果字典——``ok`` / ``status`` /
+        ``task_id`` / ``artifacts``（产物相对路径）/ ``error`` / ``hint`` / ``used`` /
+        ``budget``。**没有测量数字**：结论在产物里，用 ``get_artifact`` 读。
+        不抛异常：词表外、状态不符、服务不在、超预算都如实返回 ``ok=False`` 与
+        可操作的指引——工具面抛异常会让整个会话崩掉，比一次失败的调用糟得多。
+        """
+        try:
+            return self._trigger(kind)
+        except Exception as exc:  # noqa: BLE001 - 工具契约：不抛
+            return {
+                "ok": False,
+                "status": "error",
+                "kind": kind,
+                "task_id": "",
+                "artifacts": [],
+                "error": f"触发通道自身故障（{type(exc).__name__}: {exc}）",
+                "hint": "这不是测量失败——可重试一次；仍如此则提交改动，交控制面测量",
+                "used": self._used,
+                "budget": self._budget,
+            }
+
+    # ------------------------------------------------------------ 内部
+
+    def _trigger(self, kind: str) -> dict[str, Any]:
+        action = KIND_BY_TEST.get(kind)
+        if action is None:
+            return self._refusal(
+                f"kind 须是 accuracy 或 perf——{kind!r} 不在词表内",
+                "精度全集测 accuracy，同口径 microbench 测 perf；"
+                "其他测量不在会话内触发范围",
+            )
+
+        # 状态门：只有改码会话（CANDIDATE_EDIT）里可测。提交之后测量归机器
+        # （OP_ACCURACY/OP_PERF），别处触发会把"会话内探索"与"提交态验证"两段
+        # 流程搅在一起
+        state = _read_json(self._run_dir / "state" / f"op-r{self._round_no}.json") or {}
+        op_state = str(state.get("op_state") or "")
+        if op_state != om.CANDIDATE_EDIT:
+            return self._refusal(
+                "run_test 只在改码会话（子状态 CANDIDATE_EDIT）里可用，"
+                f"当前是 {op_state or '未记录'}",
+                "本子状态的推进不靠测量——按「控制面此刻在等什么」一节行动",
+            )
+
+        # 服务门（perf 基准打在推理服务上；accuracy 的工程测试集不打）。**查活
+        # 不代起**：服务启停是控制面专属动作，把重启策略复制进触发通道就是第二
+        # 事实源；不活时指路提交——提交后控制面先复起服务再测，双轨兜底
+        if action == "op.perf" and not self._service_alive():
+            return self._refusal(
+                "推理服务不在运行——perf 基准打在服务上，而服务启停是控制面专属"
+                "动作，会话内不代起",
+                "先把当前改动 emit_intent(op.edit) 提交：控制面会在测量前复起服务；"
+                "或收手等控制面处理后再继续探索",
+            )
+
+        if self._used >= self._budget:
+            return self._refusal(
+                f"本会话 run_test 已用 {self._used} 次（上限 {self._budget}）",
+                "测量预算耗尽——基于已有实测结论提交 op.edit；或直接提交，"
+                "提交后的测量由控制面完成",
+            )
+
+        facts = self._facts(state)
+        if facts is None:
+            return self._refusal(
+                "选不出调优算子（round 目录里没有 status=selected 的候选）",
+                "这是状态不一致——用 get_state 核对当前事实，不要猜",
+            )
+
+        task = self._build_task(action, facts)
+        self._dispatcher.submit(task)
+        # 审计键与 intent_* 分开：这不是提案，是触发。used 记本次调用的序号
+        # （blocked 不计数，故可能与返回值差一——事件记"第几次按了扳机"，
+        # 返回值记"烧了几发"）
+        self._store.append_event(
+            "run_test_triggered",
+            {
+                "kind": kind,
+                "action": action,
+                "task_id": task.task_id,
+                "op": facts["op"],
+                "edit_round": facts["edit_round"],
+                "used": self._used + 1,
+                "budget": self._budget,
+            },
+            phase=self._phase,
+            round_no=self._round_no,
+        )
+        result = self._dispatcher.execute(task)
+        if result.status != "blocked":
+            self._used += 1
+
+        if result.status == "blocked":
+            hint = (
+                "npu 租约被占用——稍后重试本次调用（不计入次数上限）；"
+                "持续被占则提交改动，交控制面测量"
+            )
+        elif result.ok and result.metrics.get("reused_from"):
+            hint = (
+                "工作树与上次测量时一致，复用了那次实测（没有重跑）——结论同样在"
+                "产物里，用 get_artifact 读"
+            )
+        elif result.ok:
+            hint = "跑完了。结论与数字在产物里，用 get_artifact 读；要继续改-测循环就再改码再测"
+        else:
+            hint = "读 error 里的说明修正后重试；测量失败不等于探索失败——换变量或换方向也是合法的下一步"
+        paths = [
+            item.get("path") for item in result.artifacts if isinstance(item, dict)
+        ]
+        if result.ok and not paths:
+            # 复用的成功记录不带产物清单（执行器没跑）；盘上那份就是本次的结论
+            # 载体——同指纹才复用。读数的入口不能因为复用而消失
+            artifact_name = "accuracy.json" if action == "op.accuracy" else "perf.json"
+            expected = (
+                self._run_dir
+                / f"round-{self._round_no}"
+                / "tuning"
+                / facts["op"]
+                / "rounds"
+                / str(facts["edit_round"])
+                / artifact_name
+            )
+            if expected.is_file():
+                paths = [expected.relative_to(self._run_dir).as_posix()]
+        return {
+            "ok": result.ok,
+            "status": result.status,
+            "kind": action,
+            "task_id": task.task_id,
+            "artifacts": paths,
+            "error": result.error if not result.ok else None,
+            "hint": hint,
+            "used": self._used,
+            "budget": self._budget,
+        }
+
+    def _refusal(self, error: str, hint: str) -> dict[str, Any]:
+        """入：拒绝说明与指引。出：未派发的拒绝结果（不消耗预算）。"""
+        return {
+            "ok": False,
+            "status": "refused",
+            "kind": "",
+            "task_id": "",
+            "artifacts": [],
+            "error": error,
+            "hint": hint,
+            "used": self._used,
+            "budget": self._budget,
+        }
+
+    def _facts(self, state: dict[str, Any]) -> dict[str, Any] | None:
+        """读触发一次测量所需的事实——全部来自产物文件，与提示词投影同源。
+
+        选中算子取 ``round-N/hotspots.json`` 里 ``status=selected`` 的候选（投影的
+        ``selected`` 同一处）；计划取 ``round-N/tuning/<op>/plan.json``（精度命令与
+        工作目录由 op.plan 提案冻结）；卡号与仓根取 ``baseline/resolved.json``
+        （配置解析的产出，不由调用方复述）。
+        """
+        round_dir = self._run_dir / f"round-{self._round_no}"
+        hotspots = _read_json(round_dir / "hotspots.json") or {}
+        op = ""
+        for candidate in hotspots.get("candidates") or []:
+            if isinstance(candidate, dict) and candidate.get("status") == "selected":
+                op = str(candidate.get("op") or "")
+                break
+        if not op:
+            return None
+        plan = _read_json(round_dir / "tuning" / op / "plan.json") or {}
+        resolved = _read_json(self._run_dir / "baseline" / "resolved.json") or {}
+        return {
+            "op": op,
+            "edit_round": int(state.get("edit_round") or 1),
+            "plan": plan if isinstance(plan, dict) else {},
+            "resolved": resolved if isinstance(resolved, dict) else {},
+        }
+
+    def _build_task(self, action: str, facts: dict[str, Any]) -> Task:
+        """按规划器直派的同形构造测量任务（OP_ACCURACY/OP_PERF handler 的形状）。
+
+        资源与副作用取自动作目录（提案不能决定占什么资源的同一纪律，触发也不
+        能）；超时留 0 走派发层默认——与 handler 的 ``context.task`` 一致，不给
+        目录里的典型时长另设短超时（真实测量以分钟计，10 分钟的典型值会截断大
+        套件）。任务序号与本轮任务总数同源（``PlanContext.next_seq`` 同式）。
+
+        **幂等键带测量时刻的工作树指纹**（与机器通道唯一的形状差别）。测量参数
+        不含树态——``op``/``edit_round``/命令在改码会话里都是常量，agent 每改一
+        版码参数一个字不变；若键同形，改码后的重测会命中改码前的成功记录而"复
+        用"：执行器不跑、产物不翻新，返回的 ok 是幻影，且同键复用使该轮此后
+        永远测不到新树（重测→复用→提交被指纹门拒→再重测→再复用的死循环）。
+        键入指纹后：同树重测复用（预算友好，测的本来就是同一份编辑）；树变了
+        键就变，必然重跑。机器通道的键不带指纹也不受影响——其 params 含
+        ``edit_round``，翻轮自然换键；而本通道的键因带指纹不会与机器通道相撞，
+        机器侧的重派（产物缺背书时）也不会吞掉会话测量后的补测。
+        """
+        from msagent.tuner_orchestrator.executors import patch as pt
+
+        meta = ac.action(action)
+        plan = facts["plan"]
+        resolved = facts["resolved"]
+        params: dict[str, Any] = {
+            "op": facts["op"],
+            "round_no": self._round_no,
+            "edit_round": facts["edit_round"],
+            # cwd/npu_devices 缺着就缺着（与 handler 同形）：执行器按 None 处置，
+            # 失败说明会回来——不在触发层臆造
+            "cwd": plan.get("work_dir") or resolved.get("vllm_ascend_root"),
+            "npu_devices": str(resolved["npu_devices"])
+            if resolved.get("npu_devices")
+            else None,
+        }
+        if action == "op.accuracy":
+            # 精度命令只能来自工程现有测试（op.plan 提案冻结），缺了由执行器拒收
+            # 并说明——不在触发层复制那条契约
+            params["command"] = plan.get("accuracy_command")
+        fingerprint = pt.worktree_fingerprint(self._deps)
+        return Task(
+            task_id=make_task_id(
+                self._round_no, action, len(self._store.tasks_by_round(self._round_no)) + 1
+            ),
+            kind=action,
+            phase=self._phase,
+            round_no=self._round_no,
+            params=params,
+            # 指纹只进键不进 params：任务行里的参数仍是 handler 同形（读账的人
+            # 按 params 对账不会被通道私键干扰）
+            idempotency_key=make_idempotency_key(
+                action, {**params, "worktree_fingerprint": fingerprint}
+            ),
+            requires_resources=list(meta.requires_resources) if meta else ["npu"],
+            side_effects=list(meta.side_effects) if meta else [],
+            timeout_sec=0,
+            # 度量类任务由代码发起（Task 模块的不变式）；通道之别在事件流里
+            # （run_test_triggered），不在 origin 字段上另造词表
+            origin="coordinator",
+        )
+
+    def _service_alive(self) -> bool:
+        """出：推理服务是否在运行；查不活按不活处置。
+
+        与协调器冻结 ``service_healthy`` 同一个调用（``deps.service_manager()
+        .is_running()``）。宁可拒一次触发，不盲跑一次注定失败的基准。
+        """
+        try:
+            return bool(self._deps.service_manager().is_running())
+        except Exception:  # noqa: BLE001 - 查询失败视同不活
+            return False

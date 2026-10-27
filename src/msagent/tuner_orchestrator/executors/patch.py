@@ -388,6 +388,32 @@ def generate_diff(
     )
 
 
+def worktree_fingerprint(deps: ExecutorDeps) -> str | None:
+    """出：当前工作树的编辑指纹；树取不到或没有改动时为 None。
+
+    会话内测量（``run_test``，P2.7）发生在提交之前——``rounds/<i>/patch.diff``
+    尚未落盘，轮指纹无从盖起，此时从工作树现抄"测的是哪份编辑"。选树与 op.edit
+    提交同一条规则（:func:`resolve_edit_tree`：主树优先，按哪棵树上有改动回退
+    上游仓）——两处选不同的树，提交时的对账就对不上；diff 同样出自
+    :func:`generate_diff`，与提交落盘的 patch.diff 同源，同一棵树上两者逐字节
+    相同，``om.edit_fingerprint`` 因此相等。树没有改动（测无可归因的编辑）时为
+    None：与轮指纹缺 patch 的语义一致——无从归属，按未测处理。
+
+    两个调用方（operator 的盖章回落、run_test 的幂等键）共用这一个函数：
+    指纹口径两处各自算就会出现"同一棵树两个指纹"，而对不上不报错——那正是
+    时效绑定要防的错配，不能由实现自己再制造一遍。
+    """
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    tree, _ = resolve_edit_tree(deps)
+    if not tree:
+        return None
+    generated = generate_diff(deps, tree)
+    if not generated.ok:
+        return None
+    return om.edit_fingerprint(generated.diff, generated.untracked)
+
+
 def apply_patch(
     deps: ExecutorDeps,
     tree: Path | str,

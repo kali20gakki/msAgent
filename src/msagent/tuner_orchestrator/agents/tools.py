@@ -46,11 +46,14 @@ __all__ = ["CATALOG_TOOL_NAMES", "build_tool_catalog"]
 
 # 本目录可能提供的工具名。与 RoleSpec.tools 的取值域一致——角色描述里写了哪些，
 # 这里就能构造出哪些；写了构造不出的名字会在装配时被发现（有用例钉住）。
+# run_test 例外地需要第三种绑定（``tester``，同步触发通道）：未绑定时它不出现在
+# 目录里，这不是与 RoleSpec 漂移——绑定未齐即不可达，同样有用例钉住。
 CATALOG_TOOL_NAMES: tuple[str, ...] = (
     "emit_intent",
     "get_state",
     "get_artifact",
     "why_denied",
+    "run_test",
 )
 
 
@@ -112,17 +115,45 @@ class _WhyDeniedArgs(BaseModel):
     )
 
 
+def _run_test_description() -> str:
+    """出：``run_test`` 的工具说明（契约就地展开）。"""
+    return (
+        "触发一次控制面测量（P2.7 thin-trigger）：kind=accuracy 跑本轮改动的工程"
+        "精度全集，kind=perf 跑同口径 microbench。**测量由控制面执行**——命令、"
+        "口径、目录、卡号全部代码侧绑定，与你无关；结论直接落产物，不经你转述。\n"
+        "返回的只有：跑没跑成、产物路径、失败说明与下一步指引。**数字要用 "
+        "get_artifact 读产物**——工具不回传数字，这是防自证的设计，不是缺陷。\n"
+        "只在改码会话（子状态 CANDIDATE_EDIT）里可用；有次数上限，超限拒绝并"
+        "说明；perf 需要推理服务在运行。\n"
+        "两条纪律：**测完别再改码**——提交 op.edit 时校验测量指纹与提交时的工作树"
+        "一致，不一致会被拒（先重测再提交）；**精度先行**——perf 会把缺失的精度"
+        "结论记为 fail，先 accuracy 后 perf。"
+    )
+
+
+class _RunTestArgs(BaseModel):
+    """``run_test`` 的参数表。"""
+
+    kind: str = Field(
+        description="测哪一类：accuracy（精度全集）或 perf（同口径 microbench）"
+    )
+
+
 def build_tool_catalog(
     role: str,
     *,
     channel: ich.IntentChannel,
+    tester: Any | None = None,
 ) -> list[BaseTool]:
     """按角色构造本次调起可用的控制面工具。
 
-    入：``role`` 角色名、``channel`` 已绑定到当前 run 与流程位置的写入通道。
-    出：``list[BaseTool]``；角色描述里没声明的工具不会出现在其中。
+    入：``role`` 角色名、``channel`` 已绑定到当前 run 与流程位置的写入通道、
+    ``tester`` 同步触发通道（``tasks/run_test.py`` 的 :class:`RunTestTrigger`，
+    按次构造）。出：``list[BaseTool]``；角色描述里没声明的工具不会出现在其中。
 
     **返回空列表是合法结果**（critic 即如此），不是构造失败——独立性要求它无工具。
+    ``tester`` 未绑定时 run_test 不出现：它的执行权在控制面，绑定未齐即不可达
+    ——与"位置由控制面绑定"是同一条纪律的另一种形态。
     """
     from langchain_core.tools import StructuredTool
 
@@ -201,6 +232,22 @@ def build_tool_catalog(
                     "动作的。**连续撞同一条 rule 说明没在读 hint**。"
                 ),
                 args_schema=_WhyDeniedArgs,
+            )
+        )
+
+    if "run_test" in allowed and tester is not None:
+
+        async def _run_test(kind: str) -> dict[str, Any]:
+            # 同步调用（与 channel.emit 同款形态）：阻塞在事件循环里直到测量完成
+            # ——这正是"同步触发"的设计（见 tasks/run_test.py 模块头）
+            return tester(kind)
+
+        tools.append(
+            StructuredTool.from_function(
+                coroutine=_run_test,
+                name="run_test",
+                description=_run_test_description(),
+                args_schema=_RunTestArgs,
             )
         )
 

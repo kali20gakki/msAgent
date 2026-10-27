@@ -866,6 +866,11 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 抄当前编辑的指纹（真机 #1）：同轮内再次落盘编辑后，这份精度结论属于哪次
     # 编辑就说不清了——组装与门禁按指纹对账，对不上的结论不顶门
     measured_diff_sha256 = om.round_edit_fingerprint(round_dir)
+    if measured_diff_sha256 is None:
+        # 提交前的会话内测量（run_test，P2.7）：patch 尚未落盘，从工作树现抄
+        from msagent.tuner_orchestrator.executors import patch as pt
+
+        measured_diff_sha256 = pt.worktree_fingerprint(deps)
     if isinstance(command, str):
         # 提案的天然形态是一条 shell 命令行（含 env 前缀与 &&，须过 shell 解释）。
         # 此前把整串当 argv[0]——真机 op.accuracy 三连败熔断：
@@ -945,6 +950,11 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 再次落盘后，这份读数属于哪次编辑就说不清了；组装与门禁按指纹对账，
     # 对不上不顶门
     measured_diff_sha256 = om.round_edit_fingerprint(output_dir)
+    if measured_diff_sha256 is None:
+        # 提交前的会话内测量（run_test，P2.7）：patch 尚未落盘，从工作树现抄
+        from msagent.tuner_orchestrator.executors import patch as pt
+
+        measured_diff_sha256 = pt.worktree_fingerprint(deps)
 
     # **口径从 scope 读回，包括"用哪条命令测的"。** 计时方法、warmup/repeat 一致还
     # 不够：换一条基准命令测出来的两个数同样不可比，而那种不可比不会报错。故基准

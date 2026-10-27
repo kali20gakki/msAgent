@@ -731,6 +731,7 @@ class Coordinator:
         from msagent.tuner_orchestrator.agents.projection import project
         from msagent.tuner_orchestrator.agents.prompts import render_role
         from msagent.tuner_orchestrator.intents.channel import IntentChannel
+        from msagent.tuner_orchestrator.tasks.run_test import RunTestTrigger
 
         role = reg.role_for_phase(phase)
         if role is None:
@@ -747,6 +748,23 @@ class Coordinator:
             self.run_dir, self.store, phase=phase, round_no=round_no,
             artifacts=self.artifacts,
         )
+        # 同步触发通道（P2.7）：声明了 run_test 的角色才构造——测量任务经同一条
+        # Dispatcher 派发，触发器只补"会话内按一下扳机"这一段。每次调起一个新
+        # 实例（预算随实例走）
+        spec = reg.role_spec(role)
+        tester = (
+            RunTestTrigger(
+                deps=self.deps,
+                store=self.store,
+                dispatcher=self.dispatcher,
+                run_dir=self.run_dir,
+                phase=phase,
+                round_no=round_no,
+                budget=self._agent_run_test_budget(),
+            )
+            if spec is not None and "run_test" in spec.tools
+            else None
+        )
         request = reg.AgentRequest(
             role=role,
             phase=phase,
@@ -755,6 +773,7 @@ class Coordinator:
             run_dir=self.run_dir,
             channel=channel,
             reader=channel.reader,
+            tester=tester,
             deadline=self._agent_deadline(),
             # 步数上限按角色取（见 RoleSpec.max_turns），可由 --agent-max-turns 覆盖。
             # 真机验出 40 对归因不够：节奏正常但耗尽时还没走到写产物那一步。
@@ -1193,6 +1212,21 @@ class Coordinator:
 
         spec = reg.role_spec(role)
         return int(getattr(spec, "max_turns", 120) or 120)
+
+    def _agent_run_test_budget(self) -> int:
+        """出：单会话 run_test 次数上限（P2.7）。
+
+        与 max_turns 同层的护栏：那层防"步数失控"，这层防"测量烧卡"。缺省取
+        ``tasks/run_test.py`` 的 DEFAULT_RUN_TEST_BUDGET，run 级参数
+        ``agent_run_test_budget``（``--agent-run-test-budget``）可覆盖。预算随
+        RunTestTrigger 实例走——每次调起一个新实例，跨调起不累计。
+        """
+        override = self.params.get("agent_run_test_budget")
+        if override:
+            return int(override)
+        from msagent.tuner_orchestrator.tasks.run_test import DEFAULT_RUN_TEST_BUDGET
+
+        return int(DEFAULT_RUN_TEST_BUDGET)
 
     def _effective_undecidable(self) -> str:
         """出：生效态无法判定时的说明；可判定时为空串。

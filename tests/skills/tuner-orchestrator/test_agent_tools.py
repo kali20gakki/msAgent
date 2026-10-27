@@ -48,10 +48,10 @@ def run(tmp_path: Path):
         store.close()
 
 
-def build_catalog(run_dir, store, role, *, phase=pm.ATTRIBUTION, round_no=1):
+def build_catalog(run_dir, store, role, *, phase=pm.ATTRIBUTION, round_no=1, tester=None):
     """出：``(工具目录, 通道)``。目录按角色构造，通道绑定到给定位置。"""
     channel = ich.IntentChannel(run_dir, store, phase=phase, round_no=round_no)
-    return build_tool_catalog(role, channel=channel), channel
+    return build_tool_catalog(role, channel=channel, tester=tester), channel
 
 
 def tool_named(catalog, name):
@@ -64,6 +64,32 @@ def agent_config(agent_name):
     return yaml.safe_load(
         (CONFIG_ROOT / "agents" / f"{agent_name}.yml").read_text(encoding="utf-8")
     )
+
+
+class _StubTester:
+    """假触发通道：记收到的 kind、按预设应答。
+
+    本文件验的是接线（工具是否在目录、调用是否透传），测量本身的四道门与
+    派发链在 ``test_run_test.py`` 验——那里的 Dispatcher 与产物登记都是真的。
+    """
+
+    def __init__(self, answer=None):
+        self.calls: list[str] = []
+        self.answer = answer
+
+    def __call__(self, kind: str):
+        self.calls.append(kind)
+        return self.answer if self.answer is not None else {
+            "ok": True,
+            "status": "succeeded",
+            "kind": kind,
+            "task_id": "t1",
+            "artifacts": ["round-1/tuning/demo_op/rounds/2/accuracy.json"],
+            "error": None,
+            "hint": "（用例预设）",
+            "used": 1,
+            "budget": 12,
+        }
 
 
 # ------------------------------------------------------- 目录按角色构造
@@ -80,16 +106,27 @@ def test_critic_gets_an_empty_catalog(run):
 
 
 def test_loop_roles_get_one_write_path_and_three_read_paths(run):
-    """循环内角色拿到一条写路径与三条读路径，不多不少。"""
+    """循环内角色拿到一条写路径与三条读路径；operator 另有一条测量触发路径。
+
+    run_test 是第四种通道（触发，不是写入）：只有 operator 的目录里多它一个
+    ——测哪一类由它选，命令与执行全在代码侧。
+    """
     run_dir, store = run
-    for role in ("analyst", "operator"):
-        catalog, _ = build_catalog(run_dir, store, role)
-        assert sorted(t.name for t in catalog) == [
-            "emit_intent",
-            "get_artifact",
-            "get_state",
-            "why_denied",
-        ]
+    catalog, _ = build_catalog(run_dir, store, "analyst")
+    assert sorted(t.name for t in catalog) == [
+        "emit_intent",
+        "get_artifact",
+        "get_state",
+        "why_denied",
+    ]
+    catalog, _ = build_catalog(run_dir, store, "operator", tester=_StubTester())
+    assert sorted(t.name for t in catalog) == [
+        "emit_intent",
+        "get_artifact",
+        "get_state",
+        "run_test",
+        "why_denied",
+    ]
 
 
 def test_unknown_role_gets_an_empty_catalog(run):
@@ -102,13 +139,15 @@ def test_unknown_role_gets_an_empty_catalog(run):
 def test_catalog_matches_what_the_role_declares(run):
     """构造出的工具集合必须与角色描述声明的交集完全一致。
 
-    构造出未声明的、或声明了构造不出的，都说明两处已漂移。
+    构造出未声明的、或声明了构造不出的，都说明两处已漂移。tester 传桩：声明了
+    run_test 的角色（operator）在绑定齐备时应构造出它——契约按"绑定齐"的那一侧
+    验，缺绑定的一侧由下面专门的用例钉住。
     """
     run_dir, store = run
     for role in ("analyst", "operator", "critic"):
         spec = reg.role_spec(role)
         assert spec is not None
-        catalog, _ = build_catalog(run_dir, store, role)
+        catalog, _ = build_catalog(run_dir, store, role, tester=_StubTester())
         built = {t.name for t in catalog}
         assert built <= set(spec.tools), f"{role} 构造出了未声明的工具"
         assert built == set(spec.tools) & set(CATALOG_TOOL_NAMES), (
@@ -225,6 +264,69 @@ def test_emit_intent_description_spells_out_the_contract(run):
     assert "payload 里没有 evidence" in description
     for name in im.INTENT_TYPES:
         assert name in description
+
+
+# --------------------------------- run_test 工具（P2.7 thin-trigger 的工具面）
+
+
+def test_run_test_stays_absent_without_a_tester_bound(run):
+    """tester 未绑定即缺席：声明了 run_test 的角色也拿不到它。
+
+    执行权在控制面——绑定未齐即不可达，与"位置由控制面绑定"是同一条纪律。
+    缺席不报错、其余四个照常在场：绑定顺序问题不该连累整个目录。
+    """
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "operator")
+    assert tool_named(catalog, "run_test") is None
+    assert sorted(t.name for t in catalog) == [
+        "emit_intent",
+        "get_artifact",
+        "get_state",
+        "why_denied",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_run_test_tool_forwards_to_the_bound_tester(run):
+    """经工具调用的触发原样到达绑定通道：kind 透传、应答原样返回。
+
+    工具只是通道的外壳（与 emit_intent 同款形态）——四道门、派发与产物都在
+    通道那一侧，不在这里复制。
+    """
+    run_dir, store = run
+    answer = {
+        "ok": False,
+        "status": "refused",
+        "kind": "op.accuracy",
+        "task_id": "",
+        "artifacts": [],
+        "error": "（用例预设的拒绝）",
+        "hint": "x",
+        "used": 0,
+        "budget": 12,
+    }
+    tester = _StubTester(answer=answer)
+    catalog, _ = build_catalog(run_dir, store, "operator", tester=tester)
+    got = await tool_named(catalog, "run_test").ainvoke({"kind": "accuracy"})
+    assert tester.calls == ["accuracy"]
+    assert got == answer
+
+
+def test_run_test_description_spells_out_the_contract(run):
+    """run_test 的工具说明就地展开契约：数字不回传、状态门、上限、精度先行。
+
+    agent 读 ``get_tool`` 拿到的说明与交接提示词同源——说明里少写一条纪律，
+    表现就是它在会话里凭直觉行事。
+    """
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "operator", tester=_StubTester())
+    description = tool_named(catalog, "run_test").description
+    assert "kind" in description  # 它唯一能选的东西：测哪一类
+    assert "get_artifact" in description  # 数字要读产物，不经 agent 转述
+    assert "CANDIDATE_EDIT" in description  # 状态门：只在改码会话里可用
+    assert "次数上限" in description  # 预算是护栏，说明里要提前说
+    assert "先 accuracy 后 perf" in description  # 精度先行
+    assert "测完别再改码" in description  # 时效绑定的纪律提前说
 
 
 # --------------------------------- 调起的前置条件（真实调用本机验不了）
