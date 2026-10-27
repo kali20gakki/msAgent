@@ -735,19 +735,15 @@ def _critic_gate(inputs: dict[str, Any]) -> OpDecision | None:
     未过时它的 approve 无效（那两道门在上一个子状态就把路堵死了，走不到这里）。
 
     **无 verdict 不可进 REDEPLOY**，超时按 reject——拿不到审查结论时默认不合入，
-    而不是默认合入。这与"缺指标判不稳"同一取向：没测到不等于测到没有。
+    而不是默认合入。超时在执行器侧即落 reject verdict（critic 执行器契约：
+    拿不到结论按 reject 落盘、不是判任务失败），到达这里时走下方 reject 边，
+    超时来源留在 rationale 里随 detail 透传。"无 verdict + 超时标记"的形态没有
+    产出方——这里曾单设读 ``critic_timed_out`` 的超时分支，键无写方、永不
+    触发（真机 #5 除误导）：判据与机制不符的死分支比没有分支更糟。
     """
     verdict = inputs.get("critic_verdict")
     gates = {"OT-8": verdict in ("approve", "advise")}
     if verdict is None:
-        if inputs.get("critic_timed_out"):
-            return _decision(
-                REJECT,
-                OpReason.REJECT_CRITIC,
-                {"OT-8": False},
-                inputs,
-                "审查调用超时，按 reject 处理——拿不到结论时默认不合入",
-            )
         return None  # 审查还没做
     if gates["OT-8"]:
         return _decision(ACCEPT, OpReason.CRITIC_APPROVED, gates, inputs)

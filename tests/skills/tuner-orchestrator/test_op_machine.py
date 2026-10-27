@@ -72,7 +72,6 @@ def test_every_decision_target_is_a_legal_transition():
         (om.CRITIC_GATE, {"critic_verdict": "approve"}),
         (om.CRITIC_GATE, {"critic_verdict": "redirect"}),
         (om.CRITIC_GATE, {"critic_verdict": "reject"}),
-        (om.CRITIC_GATE, {"critic_timed_out": True}),
     ]
     for state, inputs in samples:
         decision = decide(state, **inputs)
@@ -243,10 +242,21 @@ def test_critic_absent_verdict_blocks_rather_than_passes():
 def test_critic_timeout_is_treated_as_reject():
     """审查超时按 reject：拿不到结论时默认不合入，而不是默认合入。
 
-    与"缺稳定性指标判不稳"同一取向——没测到不等于测到没有。
+    超时在执行器侧即落 reject verdict（执行器层已钉：超时 → critic.json
+    reject + timed_out 标记）——到达机器时就是一份 reject 的 critic.json，
+    走通用 reject 边，超时来源留在 rationale 里随 detail 透传。机器侧曾单设
+    ``critic_timed_out`` 超时分支，键无写方、永不触发（真机 #5 除误导）。
+    "拿不到结论默认不合入"的取向不变：与缺稳定性指标判不稳同理，没测到
+    不等于测到没有。
     """
-    decision = decide(om.CRITIC_GATE, critic_timed_out=True)
+    decision = decide(
+        om.CRITIC_GATE,
+        critic_verdict="reject",
+        critic_rationale="审查调用超时，按 reject 处理",
+    )
     assert decision is not None and decision.target == om.REJECT
+    assert decision.reason == om.OpReason.REJECT_CRITIC
+    assert "超时" in decision.detail
 
 
 @pytest.mark.parametrize("verdict", ["approve", "advise"])
@@ -571,7 +581,8 @@ def test_critic_without_reviewer_rejects(tmp_path):
 
 
 def test_critic_timeout_is_recorded_as_reject(tmp_path):
-    """审查超时落 reject 并标记 timed_out，供子状态机区分来源。"""
+    """审查超时落 reject 并标记 timed_out——标记留痕供复盘区分超时与结论性
+    拒绝，子状态机不消费它（超时到达机器时即已是 reject verdict）。"""
 
     def slow(evidence, timeout):
         raise TimeoutError("审查超时")
