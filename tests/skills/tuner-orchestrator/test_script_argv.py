@@ -378,8 +378,9 @@ def test_delta_report_math_follows_the_direction(tmp_path):
 # ------------------------------------------------- msopprof 的两道假成功闸
 
 
-def _msopprof_run(tmp_path, *, args, with_csv: bool, mode=_UNSET):
-    """出：(执行结果, 命令记录)。``with_csv`` 预摆一份采集 CSV 模拟 msprof 产出。"""
+def _msopprof_run(tmp_path, *, args, with_csv: bool, mode=_UNSET, recorder=None):
+    """出：(执行结果, 命令记录)。``with_csv`` 预摆一份采集 CSV 模拟 msprof 产出；
+    ``recorder`` 注入定制执行记录器（默认 Recorder）。"""
     run_dir = tmp_path / "tuner-probe"
     run_dir.mkdir(parents=True)
     if with_csv:
@@ -388,7 +389,7 @@ def _msopprof_run(tmp_path, *, args, with_csv: bool, mode=_UNSET):
         (collect / "PipeUtilization.csv").write_text(
             "aiv_mte3_ratio,aiv_scalar_ratio\n0.82,0.11\n", encoding="utf-8"
         )
-    recorder = Recorder()
+    recorder = recorder or Recorder()
     deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
     deps.scripts = recorder  # type: ignore[assignment]
     params = {"op": OP, "round_no": 1, "args": args}
@@ -457,6 +458,39 @@ def test_msopprof_exit_zero_without_csv_is_a_failure(tmp_path):
     )
     assert result.ok is False
     assert "退出码 0" in (result.error or "")
+    assert recorder.calls, "命令确实执行过（msprof 退了 0），失败判在交付件上"
+
+
+def test_empty_acceptance_renders_the_msprof_output_tail(tmp_path):
+    """空交付件拒文带上 msprof 自身输出末尾——诊断证据要在渲染面（#52 真机 r003）。
+
+    真机形态：plan 命令里 TRANSPOSE_DRIVER_DEVICE=3 裸指物理卡号（npu-smi 全机
+    视图里的空闲卡），msprof 子进程可见域只有 run 分配（EE1003: Expected value
+    [0, 2)），driver 崩溃而 msprof 吞掉照退 0——三连空交付件熔断后靠部署侧人工
+    翻 msopprof.log 才钉死根因。旧拒文教「核对 msopprof.log」，把诊断寄望在
+    agent 会主动翻文件上；EE1003 就打在 stderr，exit≠0 分支本就渲染尾行，空
+    交付件同款补上——错误行直达任务错误与停泊 errors 清单，agent 下轮调起即可
+    自诊。
+    """
+
+    class SwallowedCrash(Recorder):
+        """msprof 吞子进程崩溃照退 0：stderr 带 EE1003，交付件零份。"""
+
+        def _executor(self, argv, **kwargs):
+            self.calls.append((str(argv[0]), [str(a) for a in argv[1:]]))
+            return (
+                0,
+                "",
+                "[ERROR] EE1003: userDevId=3 invalid, Expected value: [0, 2)\n",
+            )
+
+    result, recorder = _msopprof_run(
+        tmp_path, args=["--kernel-name", OP], with_csv=False, recorder=SwallowedCrash()
+    )
+    assert result.ok is False
+    error = result.error or ""
+    assert "EE1003" in error, "msprof 的报错直达拒文——不用再翻 msopprof.log"
+    assert "userDevId=3" in error
     assert recorder.calls, "命令确实执行过（msprof 退了 0），失败判在交付件上"
 
 

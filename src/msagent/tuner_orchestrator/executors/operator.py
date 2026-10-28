@@ -859,6 +859,14 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 f"里，验收目录必空。经 op.plan 重提，--output 给绝对路径 "
                 f"{output_dir}"
             )
+        # 空交付件的落空原因常就打在 msprof 自己的输出里（真机 #52：plan 命令
+        # 裸指物理卡号，子进程可见域只有 run 分配，EE1003 落在 stderr 而 msprof
+        # 吞子进程崩溃照退 0）。err/out 全程在手，exit≠0 分支本就渲染 [-500:] 尾
+        # 行——空交付件分支却只教「核对 msopprof.log」，把诊断寄望在 agent 会主
+        # 动翻文件上：证据不在渲染面＝不存在（#51 同病，profiler 通道复发）
+        tail = (err or out or "").strip()
+        if tail:
+            detail += f"msprof 自身输出末尾（完整见 msopprof.log）：{tail[-500:]}"
         return failed(detail, ERROR_SCRIPT)
     # **产物登记只认文件**（store.register 对目录抛 FileNotFoundError）。此前
     # 声明的是目录本身，真机上 400 份 CSV 明明采到了、任务却按 missing_artifact
