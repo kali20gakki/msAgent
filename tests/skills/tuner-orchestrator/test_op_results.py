@@ -2410,6 +2410,48 @@ def test_critic_stamps_its_edit_round(tmp_path):
     assert verdict["edit_round"] == 3
 
 
+def test_critic_gets_the_patch_diff_of_the_reviewed_round(tmp_path):
+    """默认证据包带当前编辑轮的 patch diff——单变量归因的验材。
+
+    真机 1.95 round 2 的 critic 三缺之首：评审指导要求验「改动是否单变量、
+    范围与机制是否一致」，但默认证据包只有 comparison.md 与 bound.json——
+    审查者想验也没料，只能按「证据缺失」拒，+8.299% 唯一过线真收益被烧。
+    三缺里两缺是控制面没给料，不是调优者没交。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    tuning = run_dir / "round-1" / "tuning" / OP
+    (tuning / "rounds" / "3").mkdir(parents=True)
+    (tuning / "comparison.md").write_text("# delta\n", encoding="utf-8")
+    (tuning / "rounds" / "3" / "patch.diff").write_text("+ one line\n", encoding="utf-8")
+
+    captured: dict = {}
+
+    def reviewer(evidence, timeout):
+        captured["evidence"] = list(evidence)
+        return {"verdict": "approve", "rationale": "单变量成立"}
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=RecordingBenchScripts(), critic=reviewer)
+    task = Task(
+        task_id="t",
+        kind="op.critic",
+        params={"op": OP, "edit_round": 3},
+    )
+    result = op_exec.critic(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    # patch 在证据包里且在最前（先看改了什么，再看对比结论），判的是第 3 轮
+    assert captured["evidence"][0] == str(tuning / "rounds" / "3" / "patch.diff")
+    assert str(tuning / "comparison.md") in captured["evidence"]
+    # 无 patch 的旧形态（文件不在）保持原两组件，不因缺这一份而整个拒收
+    (tuning / "rounds" / "3" / "patch.diff").unlink()
+    result = op_exec.critic(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    assert captured["evidence"] == [str(tuning / "comparison.md")]
+
+
 # ------------------------------------------------- 停止准则的判读文案
 
 

@@ -27,6 +27,7 @@ from msagent.tuner_orchestrator.executors.base import ERROR_BUILD, ExecutorDeps
 from msagent.tuner_orchestrator.phases import handlers
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases import op_machine as om
+from msagent.tuner_orchestrator.phases.predicates import decide_next_phase
 from msagent.tuner_orchestrator.state.store import StateStore
 
 from test_coordinator import FakeScripts, FakeService
@@ -94,6 +95,13 @@ def seed(
     baseline = run_dir / "baseline"
     baseline.mkdir(parents=True, exist_ok=True)
     (baseline / "serve.pid").write_text(str(os.getpid()), encoding="utf-8")
+    # 回灌门槛的权威源（真机 115 的形态）：用户在 e2e_config.yaml tuning 段配置、
+    # resolver 透传落盘。缺这份文件时 OT-7 收口判定按 BLOCKED_MISSING_INPUT
+    # 报缺——需要的用例自行删掉它
+    _write(
+        baseline / "resolved.json",
+        {"tuning": {"op_gain_threshold_pct": 5.0}},
+    )
 
     store = StateStore(run_dir, "tuner-demo")
     store.create_run(model="demo")
@@ -532,7 +540,12 @@ def test_existing_tuning_result_suppresses_all_planning(tmp_path):
 
 
 def test_valid_tuning_result_still_advances_the_phase(tmp_path):
-    """人工给的合规回传产物仍能让阶段放行——阶段级契约未变。"""
+    """人工给的合规回传产物仍能让阶段放行——阶段级契约未变。
+
+    seed 目录里 resolved.json 的 tuning 节配了门槛（真机 115 的权威源形态），
+    合规产物的收益 10% 过 5% 门槛——放行链不因门槛收紧（missing → BLOCKED）
+    而被误伤：只有门槛读不到时才拦。
+    """
     run_dir = seed(tmp_path, tuning_result=True)
     coordinator = coordinator_for(run_dir)
     try:
@@ -540,8 +553,32 @@ def test_valid_tuning_result_still_advances_the_phase(tmp_path):
         assert inputs["op_converged"] is True
         assert inputs["op_gain_above_threshold"] is True
         # 门槛显式落键（可观测性）：此前判定事件里只能从 op_iteration_state.goal
-        # 猜门槛——那其实不是它。缺省未配置时 0 兜底与既有行为一致
-        assert inputs["op_gain_threshold_pct"] == 0.0
+        # 猜门槛——那其实不是它
+        assert inputs["op_gain_threshold_pct"] is not None
+        assert inputs["op_gain_threshold_missing"] is False
+    finally:
+        coordinator.close()
+
+
+def test_missing_threshold_blocks_instead_of_defaulting_to_zero(tmp_path):
+    """门槛读不到时不再 0 兜底——收口判定 BLOCKED 报缺。
+
+    真机 115 全 run 取证：resolved.json 配了 20 而 c0b7b0f 之前的 reader 读
+    baseline.json user_goal 节（不存在）→ 0 兜底放走带错符号的 +9.457% 假
+    收益。收紧后缺配置当场说破，配置补齐前不做回灌判定。
+    """
+    run_dir = seed(tmp_path, tuning_result=True)
+    resolved = run_dir / "baseline" / "resolved.json"
+    if resolved.is_file():
+        resolved.unlink()
+    coordinator = coordinator_for(run_dir)
+    try:
+        decision = decide_next_phase(
+            coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        )
+        assert decision is not None
+        assert decision.target == pm.BLOCKED
+        assert decision.blocked_reason == "BLOCKED_MISSING_INPUT"
     finally:
         coordinator.close()
 
@@ -885,8 +922,10 @@ def test_a_changed_caliber_reopens_the_baseline(tmp_path):
         assert state["op_state"] == om.OP_BASELINE, "换口径须拨回重测基线"
         assert state["edit_round"] == 1 and state["profile_retries"] == 0
         assert facts["op_baseline_stale"] is True
-        # 门槛显式落键（真机 115 round 1）：判定事件里此前猜不出 op 层用的门槛
-        assert facts["op_gain_threshold_pct"] == 0.0  # 基线未配置时 0 兜底
+        # 门槛显式落键（真机 115 round 1）：判定事件里此前猜不出 op 层用的门槛。
+        # seed 的 resolved.json 配了 5.0——同源单点读得到，不再 0 兜底
+        assert facts["op_gain_threshold_pct"] == 5.0
+        assert facts["op_gain_threshold_missing"] is False
     finally:
         coordinator.close()
 

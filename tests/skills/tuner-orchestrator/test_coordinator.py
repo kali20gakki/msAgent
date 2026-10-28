@@ -1296,16 +1296,30 @@ def test_preflight_check_fails_without_resolved(tmp_path):
 # --------------------------------------------------------------- 交接回传契约
 
 
-def _write_tuning_result(run_dir: Path, round_no: int = 1, **overrides: Any) -> Path:
-    """入：``run_dir`` run 目录、``round_no`` 轮号、``overrides`` 覆盖字段。
-    出：写入的 ``tuning_result.json`` 路径（同时落一份 comparison.md）。
+def _write_tuning_result(
+    run_dir: Path, round_no: int = 1, *, threshold_pct: float = 5.0, **overrides: Any
+) -> Path:
+    """入：``run_dir`` run 目录、``round_no`` 轮号、``threshold_pct`` 回灌门槛、
+    ``overrides`` 覆盖字段。出：写入的 ``tuning_result.json`` 路径（同时落一份
+    comparison.md）。
 
     夹具按**真实落盘形态**构造：comparison.md 真实存在且非空，路径相对 run 目录。
     此前两次缺陷都源于夹具与真实形态不符，故此处不省略伴生文件。
+
+    门槛走 resolved.json（门槛同源刀）：真机上该值由 resolver 从 e2e_config.yaml
+    的 tuning 段透传落盘，判定唯一读数口是 ``op_gain_threshold``——产物里的
+    ``gain_threshold_pct`` 仍写（九字段契约，档案对账用），但判定不吃它。缺省
+    5.0 使缺省收益 12.0 过门、显式给 0.0 收益的用例不过门，两个方向都不用另给。
     """
     tuning_dir = run_dir / f"round-{round_no}" / "tuning" / "demo_op"
     tuning_dir.mkdir(parents=True, exist_ok=True)
     (tuning_dir / "comparison.md").write_text("# delta\n", encoding="utf-8")
+    baseline_dir = run_dir / "baseline"
+    baseline_dir.mkdir(parents=True, exist_ok=True)
+    (baseline_dir / "resolved.json").write_text(
+        json.dumps({"tuning": {"op_gain_threshold_pct": threshold_pct}}),
+        encoding="utf-8",
+    )
     payload: dict[str, Any] = {
         "round": round_no,
         "op": "demo_op",
@@ -1313,7 +1327,7 @@ def _write_tuning_result(run_dir: Path, round_no: int = 1, **overrides: Any) -> 
         "build_failed": False,
         "precision_pass": True,
         "op_speedup_pct": 12.0,
-        "gain_threshold_pct": 0.0,
+        "gain_threshold_pct": threshold_pct,
         "critic_verdict": "approve",
         "comparison": f"round-{round_no}/tuning/demo_op/comparison.md",
     }

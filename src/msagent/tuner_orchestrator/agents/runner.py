@@ -30,6 +30,7 @@ from typing import Any
 
 from msagent.tuner_orchestrator.agents import registry as reg
 from msagent.tuner_orchestrator.agents.tools import build_tool_catalog
+from msagent.tuner_orchestrator.state.schema import CRITIC_VERDICT_VALUES
 
 __all__ = ["ROLE_AGENT_NAMES", "build_critic", "build_runner", "run_agent"]
 
@@ -491,8 +492,10 @@ def _delta(before: tuple[int, int, int], after: tuple[int, int, int]) -> dict[st
 
 # ---------------------------------------------------------------- 独立审查
 
-# 审查结论的封闭词表，与 schema 及 executors/operator.py 同源。
-CRITIC_VERDICTS: tuple[str, ...] = ("approve", "advise", "reject")
+# 审查结论的封闭词表，真同源自 schema（此前手抄三值而 schema/executors 各执一词，
+# redirect 在 op_machine 有消费分支却在这里产不出——真机 1.95 round 2 的 +8.299%
+# 真收益被「证据三缺」终审烧掉，回炉通道机制上不可达）
+CRITIC_VERDICTS: tuple[str, ...] = CRITIC_VERDICT_VALUES
 
 # 单份证据读入提示词的上限。证据是给审查者看的，太大的交付件（采集 CSV）不该整份
 # 塞进去——截断并说明比塞爆上下文强，而**说明被截断**比静默截断强：它据此知道
@@ -500,7 +503,9 @@ CRITIC_VERDICTS: tuple[str, ...] = ("approve", "advise", "reject")
 MAX_EVIDENCE_BYTES = 32 * 1024
 
 # 解析结论用的锚。取最后一次出现，故正文里讨论"为什么不是 reject"不受影响。
-_VERDICT_PATTERN = re.compile(r"VERDICT:\s*(approve|advise|reject)", re.IGNORECASE)
+_VERDICT_PATTERN = re.compile(
+    r"VERDICT:\s*(approve|advise|redirect|reject)", re.IGNORECASE
+)
 _REASON_PATTERN = re.compile(r"REASON:\s*(.+)")
 
 

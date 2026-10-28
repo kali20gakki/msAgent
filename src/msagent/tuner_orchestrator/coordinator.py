@@ -36,6 +36,7 @@ from msagent.tuner_orchestrator.phases.machine import IllegalTransition, PhaseMa
 from msagent.tuner_orchestrator.phases.predicates import (
     decide_next_phase,
     freeze_predicate_inputs,
+    op_gain_threshold,
 )
 from msagent.tuner_orchestrator.resources.leases import ResourceManager
 from msagent.tuner_orchestrator.state import health
@@ -457,7 +458,14 @@ class Coordinator:
             phase == pm.OPERATOR_TUNING
             and decision.target == pm.ATTRIBUTION
             and decision.reason
-            in (pm.ExitReason.REJECT_BELOW_THRESHOLD, pm.ExitReason.REJECT_ENV_OR_BUILD)
+            in (
+                pm.ExitReason.REJECT_BELOW_THRESHOLD,
+                pm.ExitReason.REJECT_ENV_OR_BUILD,
+                # critic 否决同烧候选（真机 1.95 round 2：+8.299% 真收益被
+                # 否决后随轮转出池，永久不可再选——不结转则下轮 agent 从头
+                # 归因可能重提名同候选，再否决再提名，轮烧在循环上）
+                pm.ExitReason.REJECT_CRITIC,
+            )
         ):
             self._carry_candidates_forward(
                 source_round, self.machine.round_no, decision.reason
@@ -1518,8 +1526,8 @@ class Coordinator:
                 # 参数，run/resume 两条构造路径都带）：停止准则的达标线随它走，
                 # 不再恒按噪声带（真机账 #4）。非正数在 iteration_state 里按
                 # 未配置处理——0 透传会让 goal_reached 一轮微量改善即停。与回灌
-                # 门槛（OT-7，baseline.user_goal.op_gain_threshold_pct）是两个
-                # 量，键名故取 stop_goal 以示区分
+                # 门槛（OT-7，resolved.json tuning 节的 op_gain_threshold_pct）
+                # 是两个量，键名故取 stop_goal 以示区分
                 "op_stop_goal_pct": self.params.get("target_gain_pct"),
             },
         )
@@ -1548,20 +1556,24 @@ class Coordinator:
             tuning_dir / "plan.json",
             round_no=round_no,
         )
-        # 回灌门槛：来自基线的 user_goal，未配置即 0（正向收益无论多小都回灌）
-        baseline = self._load_baseline()
-        threshold = float(
-            (baseline.get("user_goal") or {}).get("op_gain_threshold_pct") or 0.0
-        )
+        # 回灌门槛与 phase 层谓词同源：都从 predicates.op_gain_threshold 读
+        # resolved.json 的 tuning 节（此前这里读 baseline.json 的 user_goal 节
+        # ——真机 115 全 run 取证该节不存在，配了 20 也读成 0，任何正收益都过门，
+        # +9.457% 的带错符号收益就是从这放的行）。读不到时不兜 0：missing 键
+        # 让 op 层转移门停住、phase 层 BLOCKED 报缺，配置补齐前不做回灌判定
+        threshold = op_gain_threshold(self.run_dir)
         gain = facts.get("round_speedup_pct")
         facts["gain_above_threshold"] = (
-            isinstance(gain, (int, float)) and float(gain) > threshold
+            threshold is not None
+            and isinstance(gain, (int, float))
+            and float(gain) > threshold
         )
         # 门槛显式落键（可观测性，真机 115 round 1）：判定事件里此前只能从
         # op_iteration_state.goal 猜门槛——那其实不是它（stop_goal 是停止准则
         # 的量）。键名与 phase 层谓词输入的 op_gain_threshold_pct 同名同源，
         # 两层从同一行读数里都能直接对出「当时门槛是多少」
         facts["op_gain_threshold_pct"] = threshold
+        facts["op_gain_threshold_missing"] = threshold is None
         return facts
 
     def _reset_on_caliber_change(

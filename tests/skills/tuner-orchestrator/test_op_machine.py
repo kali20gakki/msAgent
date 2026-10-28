@@ -266,6 +266,25 @@ def test_review_advances_to_critic_when_both_gates_pass():
     assert decision is not None and decision.target == om.CRITIC_GATE
 
 
+def test_review_stalls_when_the_threshold_is_missing():
+    """门槛读不到时回灌判定不可做：停住等 phase 层 BLOCKED 报缺。
+
+    真机 115 全 run 取证：resolver 配了 20 而 reader 读错源读成 0，0 兜底
+    放走带错符号的 +9.457% 假收益。收紧后此处**既不兜 0 也不按 False 烧
+    候选**——OT-7 为假会走 REJECT 转次候选，把配置缺失记在候选头上。
+    """
+    decision = decide(
+        om.OP_REVIEW,
+        stop_verdict_present=True,
+        stop_action="stop",
+        comparison_present=True,
+        precision_pass=True,
+        op_gain_threshold_missing=True,
+        gain_above_threshold=False,
+    )
+    assert decision is None
+
+
 def test_critic_absent_verdict_blocks_rather_than_passes():
     """没有 verdict 时停留，不放行——**无 verdict 不可进 REDEPLOY**。"""
     assert decide(om.CRITIC_GATE) is None

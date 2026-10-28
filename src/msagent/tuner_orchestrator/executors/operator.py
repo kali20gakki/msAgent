@@ -40,6 +40,7 @@ from msagent.tuner_orchestrator.executors.base import (
     succeeded,
 )
 from msagent.tuner_orchestrator.phases import op_machine as om
+from msagent.tuner_orchestrator.state.schema import CRITIC_VERDICT_VALUES
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
 __all__ = [
@@ -59,8 +60,10 @@ __all__ = [
 
 OPS_SKILL = "ops-performance-tuning"
 
-# 审查结论词表。``redirect`` 带改进方向回迭代，其余三个与 schema 同源。
-CRITIC_VERDICTS = ("approve", "advise", "redirect", "reject")
+# 审查结论词表，真同源自 schema（``redirect`` 带改进方向回迭代）。此前五处
+# 手抄四处缺 redirect——op_machine 的 redirect 分支（回炉补证不烧候选）在全链
+# 产不出这个词，「补齐后重审」的承诺机制上不可达（真机 1.95 round 2 误杀）
+CRITIC_VERDICTS = CRITIC_VERDICT_VALUES
 
 # 审查调用的默认超时。超时按 reject——拿不到审查结论时默认不合入。
 CRITIC_TIMEOUT_SEC = 300.0
@@ -1337,6 +1340,7 @@ def critic(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if base is None:
         return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
 
+    edit_round = int(params.get("edit_round") or 0)
     evidence = params.get("evidence")
     if not isinstance(evidence, list) or not evidence:
         evidence = [
@@ -1344,6 +1348,15 @@ def critic(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             for name in ("comparison.md", "bound.json")
             if (base / name).is_file()
         ]
+        # 单变量归因的验材（真机 1.95 round 2 critic 三缺之首）：评审指导要求
+        # 验「改动是否单变量、范围与机制是否一致」，但默认证据包此前不带
+        # patch diff——审查者想验也没料，只能按「证据缺失」拒。三缺里两缺是
+        # 控制面没给料，不是调优者没交。带当前编辑轮的 patch（多轮编辑最后
+        # 落盘者赢，审的是收口这轮），文件不在则跳过——无 patch 的旧形态
+        # 保持原两组件，不因缺这一份而整个拒收
+        patch_path = base / "rounds" / str(edit_round) / "patch.diff"
+        if patch_path.is_file():
+            evidence.insert(0, str(patch_path))
 
     reviewer = getattr(deps, "critic", None)
     if reviewer is None:
@@ -1384,7 +1397,7 @@ def critic(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         payload["verdict"] = "reject"
 
     # 审查结论属于某一轮：盖上轮次，freeze 对账——翻轮后旧 verdict 不顶 OT-8
-    payload["edit_round"] = int(params.get("edit_round") or 0)
+    payload["edit_round"] = edit_round
 
     base.mkdir(parents=True, exist_ok=True)
     (base / "critic.json").write_text(

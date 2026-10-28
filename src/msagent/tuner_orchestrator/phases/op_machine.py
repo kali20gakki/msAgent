@@ -251,7 +251,7 @@ def freeze_op_inputs(
         inputs["op_after_result"] = str(after_result)
 
     # extra 的键名取 stop_goal：与阶段级谓词输入里的 op_gain_threshold_pct
-    # （OT-7 回灌门槛，来自 baseline.user_goal）是两个量，勿混（真机账 #4）
+    # （OT-7 回灌门槛，来自 resolved.json 的 tuning 节）是两个量，勿混（真机账 #4）
     inputs["op_iteration_state"] = iteration_state(
         base, edit_round=edit_round, goal_pct=(extra or {}).get("op_stop_goal_pct")
     )
@@ -737,6 +737,13 @@ def _op_review(inputs: dict[str, Any]) -> OpDecision | None:
         return _decision(CANDIDATE_EDIT, OpReason.NEXT_OP_ROUND, gates, inputs)
 
     # 已达停止准则：先看结论门禁，再看回灌门槛
+    # 门槛读不到时回灌判定不可做（真机 115 全 run 取证：resolved.json 配了 20
+    # 而 reader 读不到的形态下，0 兜底放走带错符号的 +9.457% 假收益）。此处
+    # 既不兜 0 也不按 False 烧候选——OT-7 为假会走 REJECT 转次候选，把配置
+    # 缺失转嫁成候选被拒（真机 slot_mapping 误杀形态）。停住，由 phase 层
+    # 判定的 BLOCKED_MISSING_INPUT 落 stop_reason 说破配置落点
+    if inputs.get("op_gain_threshold_missing"):
+        return None
     if not gates["OT-6"]:
         return _decision(
             REJECT,

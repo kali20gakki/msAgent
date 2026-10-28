@@ -52,7 +52,11 @@ CANDIDATE_STATUS_VALUES = ("selected", "pending", "exhausted", "blocked")
 
 # 独立审查结论词表（OT-8）。P1 期由执行调优的会话按三道门禁自评并显式写出；
 # P2 引入独立 critic 后改由其写入，词表不变。
-CRITIC_VERDICT_VALUES = ("approve", "advise", "reject")
+# **全链唯一源**：runner 的解析锚与执行器收口都从这里取（真机 1.95 round 2 的
+# +8.299% 唯一过线真收益被烧掉的根因之一就是词表五处手抄四处缺 redirect——
+# op_machine 有 redirect 分支（回炉补证，不烧候选），但审查者产不出这个词，
+# 于是「证据三缺、补齐后重审」只能落成终审 reject）
+CRITIC_VERDICT_VALUES = ("approve", "advise", "redirect", "reject")
 
 # 回灌生效的三层确认（与 ascend-op-rebuild 的验证链一一对应）。要求逐项给出而非
 # 只给一个总结论：``effective_verified`` 是自述，三项才是可审计的依据。

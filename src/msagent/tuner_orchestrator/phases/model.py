@@ -136,6 +136,9 @@ class ExitReason:
     ACCEPT = "accept"
     REJECT_BELOW_THRESHOLD = "reject_below_threshold"
     REJECT_ENV_OR_BUILD = "reject_env_or_build"
+    # critic 否决是独立于收益门槛的另一种拒（OT-8），与 op_machine 的
+    # OpReason.REJECT_CRITIC 同名——两种拒的处置不同：不达标换候选，否决记档案
+    REJECT_CRITIC = "reject_critic"
     # REDEPLOY / E2E / DECIDE / ROLLBACK
     EFFECTIVE_VERIFIED = "effective_verified"
     VERIFY_FAILED = "verify_failed"

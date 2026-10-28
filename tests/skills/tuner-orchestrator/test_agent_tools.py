@@ -105,6 +105,48 @@ def test_critic_gets_an_empty_catalog(run):
     assert catalog == []
 
 
+# ------------------------------------------------------- 审查结论的解析锚
+
+
+def test_verdict_pattern_accepts_all_four_values():
+    """解析锚认全四值词表——redirect 从这里到达 op_machine 的回炉分支。
+
+    真机 1.95 round 2：词表五处手抄四处缺 redirect（schema 三值、runner 三值、
+    handoff 三值、critic.md 三值，唯 executors 四值），op_machine 的 redirect
+    分支（回炉补证不烧候选）在全链产不出这个词，「补齐后重审」机制上不可达，
+    +8.299% 唯一过线真收益被终审烧掉。现在 schema 是唯一源，runner 与执行器
+    都从它取。
+    """
+    from msagent.tuner_orchestrator.agents import runner
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.state.schema import CRITIC_VERDICT_VALUES
+
+    # 锚、词表、schema 三者同源（词表直接 import schema 的常量）
+    assert runner.CRITIC_VERDICTS == CRITIC_VERDICT_VALUES
+    assert op_exec.CRITIC_VERDICTS == CRITIC_VERDICT_VALUES
+    assert sorted(CRITIC_VERDICT_VALUES) == [
+        "advise",
+        "approve",
+        "redirect",
+        "reject",
+    ]
+    for verdict in CRITIC_VERDICT_VALUES:
+        parsed = runner._parse_verdict(
+            f"正文可以说为什么不是 reject。\nVERDICT: {verdict}\nREASON: 因为。"
+        )
+        assert parsed["verdict"] == verdict, f"verdict={verdict}"
+        assert parsed["rationale"] == "因为。"
+
+
+def test_verdict_pattern_still_rejects_prose():
+    """散文无 VERDICT 行仍按 reject——拿不到结论默认不合入。"""
+    from msagent.tuner_orchestrator.agents import runner
+
+    parsed = runner._parse_verdict("我觉得这个改动还行，可以合入。")
+    assert parsed["verdict"] == "reject"
+    assert "未按约定格式" in parsed["rationale"]
+
+
 def test_loop_roles_get_one_write_path_and_three_read_paths(run):
     """循环内角色拿到一条写路径与三条读路径；operator 另有一条测量触发路径。
 

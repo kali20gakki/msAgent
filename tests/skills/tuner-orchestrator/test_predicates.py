@@ -19,6 +19,7 @@ from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases.predicates import (
     decide_next_phase,
     freeze_predicate_inputs,
+    op_gain_threshold,
 )
 
 
@@ -341,6 +342,10 @@ def test_operator_tuning_requires_critic_verdict():
     for verdict, expect in [
         ("approve", pm.REDEPLOY),
         ("advise", pm.REDEPLOY),
+        # redirect 有专门的回炉通道（op 层 CRITIC_GATE 回 CANDIDATE_EDIT），
+        # 但**它不是放行词**：收口产物里仍写着 redirect，意味着回炉后子状态机
+        # 结束了（编辑轮数耗尽等终态）——phase 层按不合入处理
+        ("redirect", pm.ATTRIBUTION),
         ("reject", pm.ATTRIBUTION),
         (None, pm.ATTRIBUTION),
     ]:
@@ -544,12 +549,16 @@ def test_freeze_marks_missing_products(tmp_path):
 
 
 def test_operator_tuning_threshold_reads_the_baseline_not_the_handoff(tmp_path):
-    """回灌门槛与 op 层同源：读 baseline 的 user_goal，不吃 agent 手抄。
+    """回灌门槛与 op 层同源：读 resolved.json 的 tuning 节，不吃 agent 手抄。
 
     真机 115 round 1：两层同轮翻转（op 层按基线判 True、phase 层按手抄判
     False）——手抄的数决定 phase 层裁决，等于把回灌门槛的笔交给被评的人。
     agent 写低门槛（想让小收益过门）或写高门槛（想让大收益被拦）都改不了
-    判定，两层从同一行读数。
+    判定，两层从同一行读数。真机 115 全 run 取证再补一刀：权威源是
+    resolved.json 的 tuning.op_gain_threshold_pct（resolver 透传用户
+    e2e_config.yaml tuning 段），baseline.json 的 user_goal 节不存在——
+    agent 若把门槛摘进 baseline.json 也不算数，手抄链条上的任何一环都可能
+    没人走。
     """
     import json
 
@@ -557,8 +566,13 @@ def test_operator_tuning_threshold_reads_the_baseline_not_the_handoff(tmp_path):
     (run / "baseline").mkdir(parents=True)
     tuning_dir = run / "round-1" / "tuning"
     tuning_dir.mkdir(parents=True)
+    (run / "baseline" / "resolved.json").write_text(
+        json.dumps({"tuning": {"op_gain_threshold_pct": 20.0}}),
+        encoding="utf-8",
+    )
+    # agent 摘进 baseline.json 的 user_goal 节：不被吃（读错源的静默形态）
     (run / "baseline" / "baseline.json").write_text(
-        json.dumps({"user_goal": {"op_gain_threshold_pct": 20.0}}),
+        json.dumps({"user_goal": {"op_gain_threshold_pct": 99.0}}),
         encoding="utf-8",
     )
     (tuning_dir / "comparison.md").write_text("# delta\n", encoding="utf-8")
@@ -579,9 +593,10 @@ def test_operator_tuning_threshold_reads_the_baseline_not_the_handoff(tmp_path):
     )
     inputs = freeze_predicate_inputs(run, pm.OPERATOR_TUNING, 1)
     assert inputs["op_gain_threshold_pct"] == 20.0
-    assert inputs["op_gain_above_threshold"] is False  # 9.457 < 基线 20
+    assert inputs["op_gain_threshold_missing"] is False
+    assert inputs["op_gain_above_threshold"] is False  # 9.457 < 配置 20
 
-    # 反向：收益真够基线门槛时，agent 把手抄门槛写高也拦不住放行
+    # 反向：收益真够门槛时，agent 把手抄门槛写高也拦不住放行
     payload["op_speedup_pct"] = 25.0
     payload["gain_threshold_pct"] = 99.0
     (tuning_dir / "tuning_result.json").write_text(
@@ -590,3 +605,99 @@ def test_operator_tuning_threshold_reads_the_baseline_not_the_handoff(tmp_path):
     inputs = freeze_predicate_inputs(run, pm.OPERATOR_TUNING, 1)
     assert inputs["op_gain_threshold_pct"] == 20.0
     assert inputs["op_gain_above_threshold"] is True
+
+
+def test_operator_tuning_blocks_when_threshold_is_missing(tmp_path):
+    """门槛读不到时 BLOCKED 报缺，不兜 0 也不烧候选。
+
+    真机 115 全 run 取证的两种形态在此合并判：配置真没写，与 resolver 配了
+    20 而 reader 读错源（c0b7b0f 之前的 user_goal 路径）——后者在 0 兜底下
+    静默成「任何正收益过门」，带错符号的 +9.457% 假收益就是从这放的行。
+    门槛缺失的正确出口是停下补配置：按 False 烧候选会把「配置没读」记在
+    候选头上（真机 slot_mapping 误杀形态）。
+    """
+    import json
+
+    run = tmp_path / "tuner-demo"
+    (run / "baseline").mkdir(parents=True)
+    tuning_dir = run / "round-1" / "tuning"
+    tuning_dir.mkdir(parents=True)
+    # resolved.json 存在但 tuning 节没配门槛——最常见的未配置形态
+    (run / "baseline" / "resolved.json").write_text(
+        json.dumps({"serve_command": ["vllm", "serve"]}),
+        encoding="utf-8",
+    )
+    (tuning_dir / "comparison.md").write_text("# delta\n", encoding="utf-8")
+    payload = {
+        "round": 1,
+        "op": "demo_op",
+        "converged": True,
+        "build_failed": False,
+        "precision_pass": True,
+        "op_speedup_pct": 9.457,
+        "gain_threshold_pct": 5.0,
+        "critic_verdict": "approve",
+        "comparison": "round-1/tuning/comparison.md",
+    }
+    (tuning_dir / "tuning_result.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+    inputs = freeze_predicate_inputs(run, pm.OPERATOR_TUNING, 1)
+    assert inputs["op_gain_threshold_pct"] is None
+    assert inputs["op_gain_threshold_missing"] is True
+    assert inputs["op_gain_above_threshold"] is False
+    # 收口判定在门槛可读之前不做：BLOCKED 说破配置落点，不转次候选
+    decision = decide_next_phase(inputs)
+    assert decision is not None
+    assert decision.target == pm.BLOCKED
+    assert decision.blocked_reason == "BLOCKED_MISSING_INPUT"
+    # 未收敛（仍在迭代）时门槛不拦——它只在收口判定时被吃
+    payload["converged"] = False
+    (tuning_dir / "tuning_result.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+    inputs = freeze_predicate_inputs(run, pm.OPERATOR_TUNING, 1)
+    assert decide_next_phase(inputs) is None
+
+
+def test_operator_tuning_blocks_on_a_malformed_threshold(tmp_path):
+    """门槛值非数值或为负时同按缺失报：不猜一个数替用户配置。"""
+    import json
+
+    run = tmp_path / "tuner-demo"
+    (run / "baseline").mkdir(parents=True)
+    tuning_dir = run / "round-1" / "tuning"
+    tuning_dir.mkdir(parents=True)
+    for bad in ("5", True, -1):
+        (run / "baseline" / "resolved.json").write_text(
+            json.dumps({"tuning": {"op_gain_threshold_pct": bad}}),
+            encoding="utf-8",
+        )
+        assert op_gain_threshold(run) is None, f"bad={bad!r}"
+
+
+def test_operator_tuning_critic_reject_has_its_own_reason():
+    """critic 否决与收益不达标是两种拒——档案里分得清，处置才分得开。
+
+    真机 1.95 round 2：+8.299% 唯一过线真收益被 critic 拒，档案记的却是
+    reject_below_threshold——对账时分不清是收益不够还是审查否决。
+    """
+    common = dict(
+        op_converged=True,
+        comparison_present=True,
+        op_precision_pass=True,
+        op_gain_above_threshold=True,
+    )
+    decision = decide_next_phase(
+        _inputs(pm.OPERATOR_TUNING, critic_verdict="reject", **common)
+    )
+    assert decision is not None
+    assert decision.target == pm.ATTRIBUTION
+    assert decision.reason == pm.ExitReason.REJECT_CRITIC
+    # redirect 不在 OT-8 的放行词表里，但它有专门的回炉通道（op 层
+    # CRITIC_REDIRECT），phase 层按不合入处理、理由与 reject 分开可辨
+    decision = decide_next_phase(
+        _inputs(pm.OPERATOR_TUNING, critic_verdict="redirect", **common)
+    )
+    assert decision is not None
+    assert decision.reason == pm.ExitReason.REJECT_CRITIC

@@ -81,8 +81,12 @@ HANDOFF_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "precision_pass     布尔，精度是否通过",
         "op_speedup_pct     数值，算子级净收益",
         "gain_threshold_pct 数值，本轮回灌门槛",
-        "critic_verdict     approve | advise | reject（不得省略）",
+        "critic_verdict     approve | advise | redirect | reject（不得省略）",
         "comparison         comparison.md 相对 run 目录的路径（文件须真实存在）",
+        "  comparison.md 的内容须足以支撑独立审查：计时方法、warmup/repeat、",
+        "  测试 shape/dtype 前后是否一致，编辑前与基线两份数值各自多少——",
+        "  审查者据它验口径一致性，口径栏空缺或两基线关系不明会被拒（真机",
+        "  round 2 实测：数字对而口径栏 shape/dtype=None，被按证据不全拒）",
     ),
     pm.REDEPLOY: (
         "round              整数，须等于所在目录的轮号",
