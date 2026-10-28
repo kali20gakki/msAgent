@@ -1,1 +1,1 @@
-登记回执当场预检：SUBMIT_RESULT 登记成功即按收口同款校验器预检并把错误清单装进 warning（1.95 三连拒全是收工了才知道错——反馈环慢一整轮烧一次调起）
+OT-3b 采集早绑定门：msopprof 交付缺 PipeUtilization*.csv 即拨回重采并说破通道区别（msprof CLI 产它/torch_npu profiler 不产——hcom 实测迟绑定烧完基线采集才爆）；phase 层回灌门槛与 op 层同源改读基线 user_goal（agent 手抄不参与判定——115 两层同轮翻转根因）；op 层门槛显式落键

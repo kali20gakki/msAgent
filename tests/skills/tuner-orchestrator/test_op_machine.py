@@ -48,7 +48,7 @@ def test_every_decision_target_is_a_legal_transition():
     samples = [
         (om.OP_BASELINE, {"build_failed": True}),
         (om.OP_BASELINE, {"scope_present": True, "baseline_present": True}),
-        (om.OP_PROFILE, {"msopprof_present": True}),
+        (om.OP_PROFILE, {"msopprof_present": True, "profile_has_pipe_csv": True}),
         (om.OP_PROFILE, {"completed_kinds": ["op.msopprof"], "profile_retries": 0}),
         (om.OP_PROFILE, {"completed_kinds": ["op.msopprof"], "profile_retries": 9}),
         (
@@ -120,6 +120,38 @@ def test_profile_recollects_after_a_failed_run():
     decision = decide(om.OP_PROFILE, completed_kinds=["op.msopprof"], profile_retries=0)
     assert decision is not None and decision.target == om.OP_PROFILE
     assert decision.reason == om.OpReason.RECOLLECT
+
+
+def test_profile_recollects_without_the_pipe_utilization_csv():
+    """交付件在但缺 PipeUtilization*.csv 时拨回重采并说破改法（真机 115 round 2）。
+
+    采集配置漏 aic-metrics=PipeUtilization 时 msopprof 照样「成功」出默认五件套，
+    缺口迟绑定到 bound_analyze 三连败才爆——baseline+profile 已烧完。OT-3b 在
+    交付件上直接核对消费方契约，detail 须指明这是配置问题（重提 plan 修
+    msopprof_args），不是偶发失败（白烧重采额度）。
+    """
+    decision = decide(
+        om.OP_PROFILE,
+        msopprof_present=True,
+        profile_has_pipe_csv=False,
+        completed_kinds=["op.msopprof"],
+        profile_retries=0,
+    )
+    assert decision is not None and decision.target == om.OP_PROFILE
+    assert decision.reason == om.OpReason.RECOLLECT
+    assert "aic-metrics=PipeUtilization" in decision.detail
+    assert "采集配置问题" in decision.detail
+    assert decision.gate_results == {"OT-3": True, "OT-3b": False}
+
+
+def test_profile_ready_requires_both_csv_kinds():
+    """默认五件套齐而 PipeUtilization 缺时不得进 BOUND_ANALYSIS。"""
+    blocked = decide(om.OP_PROFILE, msopprof_present=True, profile_has_pipe_csv=False)
+    assert blocked is None or blocked.target != om.BOUND_ANALYSIS
+    ready = decide(
+        om.OP_PROFILE, msopprof_present=True, profile_has_pipe_csv=True
+    )
+    assert ready is not None and ready.target == om.BOUND_ANALYSIS
 
 
 def test_profile_rejects_after_retries_exhausted():
@@ -328,6 +360,36 @@ def test_freeze_tolerates_missing_products(tmp_path):
         tmp_path / "nope", op_state=om.OP_BASELINE, edit_round=1
     )
     assert inputs["scope_present"] is False and inputs["baseline_present"] is False
+
+
+def test_freeze_checks_the_pipe_utilization_csv(tmp_path):
+    """freeze 区分「有 CSV」与「有 bound_analyzer 要的那份 CSV」。
+
+    真机 115 round 2：默认五件套 20 个 CSV 全在场，msopprof_present 真——
+    但全库无 PipeUtilization*。文件名带时间戳每 launch 一份，通配搜索与
+    bound_analyzer 脚本的自动搜索同一写法。
+    """
+    msopprof = tmp_path / "msopprof"
+    msopprof.mkdir()
+    inputs = om.freeze_op_inputs(
+        tmp_path, op_state=om.OP_PROFILE, edit_round=1
+    )
+    assert inputs["msopprof_present"] is False
+    assert inputs["profile_has_pipe_csv"] is False
+
+    # 默认五件套：有 CSV（msopprof_present 真），无契约输入（OT-3b 假）
+    (msopprof / "operator_details.csv").write_text("x\n", encoding="utf-8")
+    inputs = om.freeze_op_inputs(tmp_path, op_state=om.OP_PROFILE, edit_round=1)
+    assert inputs["msopprof_present"] is True
+    assert inputs["profile_has_pipe_csv"] is False
+
+    # 带时间戳的契约输入落地（子目录也算——msprof 输出树）
+    (msopprof / "rank0").mkdir()
+    (msopprof / "rank0" / "PipeUtilization_20261028_120000.csv").write_text(
+        "y\n", encoding="utf-8"
+    )
+    inputs = om.freeze_op_inputs(tmp_path, op_state=om.OP_PROFILE, edit_round=1)
+    assert inputs["profile_has_pipe_csv"] is True
 
 
 # ------------------------------------------------------------- 执行器

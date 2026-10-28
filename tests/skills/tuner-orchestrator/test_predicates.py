@@ -541,3 +541,52 @@ def test_freeze_marks_missing_products(tmp_path):
     assert inputs["intent_present"] is False
     assert inputs["baseline_present"] is False
     assert inputs["baseline_perf_rounds"] == 0
+
+
+def test_operator_tuning_threshold_reads_the_baseline_not_the_handoff(tmp_path):
+    """回灌门槛与 op 层同源：读 baseline 的 user_goal，不吃 agent 手抄。
+
+    真机 115 round 1：两层同轮翻转（op 层按基线判 True、phase 层按手抄判
+    False）——手抄的数决定 phase 层裁决，等于把回灌门槛的笔交给被评的人。
+    agent 写低门槛（想让小收益过门）或写高门槛（想让大收益被拦）都改不了
+    判定，两层从同一行读数。
+    """
+    import json
+
+    run = tmp_path / "tuner-demo"
+    (run / "baseline").mkdir(parents=True)
+    tuning_dir = run / "round-1" / "tuning"
+    tuning_dir.mkdir(parents=True)
+    (run / "baseline" / "baseline.json").write_text(
+        json.dumps({"user_goal": {"op_gain_threshold_pct": 20.0}}),
+        encoding="utf-8",
+    )
+    (tuning_dir / "comparison.md").write_text("# delta\n", encoding="utf-8")
+
+    payload = {
+        "round": 1,
+        "op": "demo_op",
+        "converged": True,
+        "build_failed": False,
+        "precision_pass": True,
+        "op_speedup_pct": 9.457,
+        "gain_threshold_pct": 5.0,  # agent 写低：想让 9.457 过门
+        "critic_verdict": "approve",
+        "comparison": "round-1/tuning/comparison.md",
+    }
+    (tuning_dir / "tuning_result.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+    inputs = freeze_predicate_inputs(run, pm.OPERATOR_TUNING, 1)
+    assert inputs["op_gain_threshold_pct"] == 20.0
+    assert inputs["op_gain_above_threshold"] is False  # 9.457 < 基线 20
+
+    # 反向：收益真够基线门槛时，agent 把手抄门槛写高也拦不住放行
+    payload["op_speedup_pct"] = 25.0
+    payload["gain_threshold_pct"] = 99.0
+    (tuning_dir / "tuning_result.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+    inputs = freeze_predicate_inputs(run, pm.OPERATOR_TUNING, 1)
+    assert inputs["op_gain_threshold_pct"] == 20.0
+    assert inputs["op_gain_above_threshold"] is True

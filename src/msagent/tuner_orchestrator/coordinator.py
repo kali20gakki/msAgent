@@ -1557,6 +1557,11 @@ class Coordinator:
         facts["gain_above_threshold"] = (
             isinstance(gain, (int, float)) and float(gain) > threshold
         )
+        # 门槛显式落键（可观测性，真机 115 round 1）：判定事件里此前只能从
+        # op_iteration_state.goal 猜门槛——那其实不是它（stop_goal 是停止准则
+        # 的量）。键名与 phase 层谓词输入的 op_gain_threshold_pct 同名同源，
+        # 两层从同一行读数里都能直接对出「当时门槛是多少」
+        facts["op_gain_threshold_pct"] = threshold
         return facts
 
     def _reset_on_caliber_change(

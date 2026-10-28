@@ -539,6 +539,9 @@ def test_valid_tuning_result_still_advances_the_phase(tmp_path):
         inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
         assert inputs["op_converged"] is True
         assert inputs["op_gain_above_threshold"] is True
+        # 门槛显式落键（可观测性）：此前判定事件里只能从 op_iteration_state.goal
+        # 猜门槛——那其实不是它。缺省未配置时 0 兜底与既有行为一致
+        assert inputs["op_gain_threshold_pct"] == 0.0
     finally:
         coordinator.close()
 
@@ -882,6 +885,8 @@ def test_a_changed_caliber_reopens_the_baseline(tmp_path):
         assert state["op_state"] == om.OP_BASELINE, "换口径须拨回重测基线"
         assert state["edit_round"] == 1 and state["profile_retries"] == 0
         assert facts["op_baseline_stale"] is True
+        # 门槛显式落键（真机 115 round 1）：判定事件里此前猜不出 op 层用的门槛
+        assert facts["op_gain_threshold_pct"] == 0.0  # 基线未配置时 0 兜底
     finally:
         coordinator.close()
 

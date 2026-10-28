@@ -205,6 +205,12 @@ def freeze_op_inputs(
         "scope_present": _nonempty(base / "scope.json"),
         "baseline_present": _any_result(base / "baseline"),
         "msopprof_present": _any_csv(base / "msopprof"),
+        # 早绑定（真机 115 round 2）：msopprof 出了默认五件套却没出
+        # PipeUtilization*.csv 时，缺口迟绑定到 BOUND_ANALYSIS 的 bound_analyze
+        # 才爆——baseline+profile 已烧完。glob 模式与 skill 脚本
+        # bound_analyzer.py 的搜索同一写法（该脚本不能被包 import，两处各写
+        # 一份、改需同改）
+        "profile_has_pipe_csv": _pipe_csv(base / "msopprof"),
         "bound_present": _nonempty(base / "bound.json"),
         "comparison_present": _nonempty(base / "comparison.md"),
     }
@@ -591,21 +597,43 @@ def _op_baseline(inputs: dict[str, Any]) -> OpDecision | None:
 
 
 def _op_profile(inputs: dict[str, Any]) -> OpDecision | None:
-    """OP_PROFILE → BOUND_ANALYSIS / 自环重采 / REJECT：OT-3。"""
-    gates = {"OT-3": bool(inputs.get("msopprof_present"))}
-    if gates["OT-3"]:
+    """OP_PROFILE → BOUND_ANALYSIS / 自环重采 / REJECT：OT-3。
+
+    OT-3b 是**早绑定门**（真机 115 round 2）：采集配置漏了
+    aic-metrics=PipeUtilization 时，msopprof 照样成功出默认五件套，缺口迟绑定
+    到 BOUND_ANALYSIS 的 bound_analyze 三连败才爆——baseline（82.4s）+profile
+    （89.7s）已烧完。在交付件上直接核对消费方的契约输入，缺它就拨回重采并
+    说破改法：重提 op.plan 修 msopprof_args 即可，基准口径未变不用重测。
+    """
+    gates = {
+        "OT-3": bool(inputs.get("msopprof_present")),
+        "OT-3b": bool(inputs.get("profile_has_pipe_csv")),
+    }
+    if gates["OT-3"] and gates["OT-3b"]:
         return _decision(BOUND_ANALYSIS, OpReason.PROFILE_READY, gates, inputs)
     # 采集没执行过就停留——"尚未采集"不是"采集失败"
     if "op.msopprof" not in (inputs.get("completed_kinds") or []):
         return None
     retries = int(inputs.get("profile_retries") or 0)
+    if gates["OT-3"] and not gates["OT-3b"]:
+        detail = (
+            "msopprof 已交付但缺 PipeUtilization*.csv——bound_analyzer 的契约"
+            "输入。注意采集通道：PipeUtilization*.csv 只有 msprof op CLI 产出"
+            "（参数 aic-metrics=PipeUtilization）；torch_npu profiler 只出"
+            " ASCEND_PROFILER_OUTPUT 默认套，给它加参数也不产。若采集 harness 走"
+            "了 torch_npu profiler（产出目录带 rank*_ascend_pt 即是），须改回"
+            " msprof op CLI。这是采集配置问题不是偶发失败，重提 op.plan 修正"
+            " msopprof_args 后重采；基准口径未变，不用重测"
+        )
+    else:
+        detail = f"采集交付件为空，第 {retries + 1} 次重采"
     if retries < MAX_PROFILE_RETRIES:
         return _decision(
             OP_PROFILE,
             OpReason.RECOLLECT,
             gates,
             inputs,
-            f"采集交付件为空，第 {retries + 1} 次重采",
+            detail,
         )
     return _decision(
         REJECT,
@@ -827,6 +855,21 @@ def _any_csv(directory: Any) -> bool:
     try:
         return directory.is_dir() and any(
             p.stat().st_size > 0 for p in directory.rglob("*.csv")
+        )
+    except OSError:
+        return False
+
+
+def _pipe_csv(directory: Any) -> bool:
+    """入：``directory`` msopprof 交付目录。出：其下有无 PipeUtilization*.csv。
+
+    bound_analyzer（BOUND_ANALYSIS 的消费方）的契约输入是它——文件名带时间戳
+    每 launch 一份，故按通配搜。缺它即采集配置漏了 aic-metrics=PipeUtilization，
+    交付件在也白在。
+    """
+    try:
+        return directory.is_dir() and any(
+            p.stat().st_size > 0 for p in directory.rglob("PipeUtilization*.csv")
         )
     except OSError:
         return False

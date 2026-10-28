@@ -242,10 +242,21 @@ def freeze_predicate_inputs(
             inputs["op_build_failed"] = bool(tuning_result.get("build_failed"))
             inputs["op_precision_pass"] = bool(tuning_result.get("precision_pass"))
             inputs["critic_verdict"] = tuning_result.get("critic_verdict")
-            # 回灌门槛就地比较：门槛随轮次可变（来自 baseline.json 的
-            # user_goal.op_gain_threshold_pct），落在产物里才可离线重放
+            # 回灌门槛与 op 层（coordinator 的 gain_above_threshold）同源：都读
+            # baseline.json 的 user_goal.op_gain_threshold_pct。此前这里读 agent
+            # 手抄的 tuning_result.gain_threshold_pct——真机 115 round 1 实测
+            # 两层同轮翻转（op 层按基线判 True、phase 层按手抄判 False）：
+            # 手抄的数决定 phase 层裁决，等于把回灌门槛的笔交给被评的人（agent
+            # 写高门槛放走真收益、写低门槛放行假收益都是它的自由）。产物里的
+            # gain_threshold_pct 仍按九字段契约收（档案对账用），判定不吃它
             gain = float(tuning_result.get("op_speedup_pct") or 0.0)
-            threshold = float(tuning_result.get("gain_threshold_pct") or 0.0)
+            baseline = _json_or_none(run_dir / "baseline" / "baseline.json")
+            threshold = float(
+                ((baseline or {}).get("user_goal") or {}).get(
+                    "op_gain_threshold_pct"
+                )
+                or 0.0
+            )
             inputs["op_speedup_pct"] = gain
             inputs["op_gain_threshold_pct"] = threshold
             inputs["op_gain_above_threshold"] = gain > threshold
