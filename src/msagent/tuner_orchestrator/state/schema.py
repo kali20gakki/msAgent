@@ -530,6 +530,23 @@ def validate_tuning_result(
 
     _check_round_field(data, path=path, round_no=round_no, errors=errors)
 
+    # 嵌套分组形态的定向提示（真机 1.95 attempt 1：算子名写 operator.name、精度
+    # 写 precision.final_state）：平铺键缺失的报错只说「缺失」，agent 无法从错误
+    # 清单推出「要平铺」这个改法，自纠只能靠猜。检测到分组键时把形态要求说破
+    nested_keys = [
+        key for key in ("operator", "precision") if key in data
+    ]
+    if nested_keys:
+        errors.append(
+            FieldError(
+                path,
+                "<root>",
+                f"检测到嵌套分组键 {nested_keys}——本产物的字段全部为顶层平铺键"
+                "（算子名直接写 op，精度结论直接写 precision_pass），不得写成"
+                " operator.name / precision.final_state 之类的嵌套形态",
+            )
+        )
+
     if not data.get("op"):
         errors.append(FieldError(path, "op", "缺失（必填，本轮调优的算子名）"))
 

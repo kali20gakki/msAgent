@@ -174,12 +174,28 @@ def _rule_hits(state: dict, cfg: dict) -> tuple[list[dict], str | None]:
                  "detail": (f"最近一轮 delta {d}%（方向 {direction}：{improve_word}"
                             f"{threshold:.1f}%，来源: {threshold_src}{speedup_note}）")})
 
-    # ② candidates_exhausted：无剩余候选机制
-    remaining = cand.get("remaining", [])
-    exhausted = cand.get("exhausted", [])
+    # ② candidates_exhausted：无剩余候选机制。形态不符或键缺失时如实报（真机
+    # 1.95：耗尽信息记在自由文本、remaining/exhausted 键形态不对，判读显示
+    # 「? ?」后照常 continue——档案里分不清是「还有候选」还是「组装错了形态」；
+    # 键缺失时此前的默认值 [] 更糟：显示「剩余 0 个」像已耗尽，hit 却是 False）。
+    # 判定维持保守：非列表形态不臆造成「空」（错报耗尽会直接判停，比多试
+    # 一轮危险），但 detail 必须把形态不符说破，让组装方当轮就看见
+    remaining = cand.get("remaining")
+    exhausted = cand.get("exhausted")
+    malformed = not (isinstance(remaining, list) and isinstance(exhausted, list))
     no_remaining = isinstance(remaining, list) and len(remaining) == 0
-    hits.append({"rule": "candidates_exhausted", "hit": bool(no_remaining and exhausted),
-                 "detail": f"剩余候选 {len(remaining) if isinstance(remaining, list) else '?'} 个，已证伪 {len(exhausted) if isinstance(exhausted, list) else '?'} 个"})
+    detail = (
+        f"剩余候选 {len(remaining) if isinstance(remaining, list) else '？'} 个，"
+        f"已证伪 {len(exhausted) if isinstance(exhausted, list) else '？'} 个"
+    )
+    if malformed:
+        detail += (
+            "（candidates 形态不符：remaining/exhausted 须为字符串数组，"
+            "耗尽与否只从这两个键判，自由文本不参与判读）"
+        )
+    hits.append({"rule": "candidates_exhausted",
+                 "hit": bool(no_remaining and exhausted),
+                 "detail": detail})
 
     # ③ consecutive_no_gain：连续 N 轮无稳定收益（劣化或噪声带内）
     # N 来自配置文件 stop_conditions.max_consecutive_no_gain（默认 2）

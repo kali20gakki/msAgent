@@ -732,6 +732,12 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
             inputs,
             detail="编译或工程正确性全集失败，转次候选",
         )
+    # 注：调优结论在盘但 schema 拒收时，op_converged 等键全不落（freeze 的
+    # ``if not errors`` 分支），本谓词照走「仍在迭代」——这不是漏：tuning_result
+    # 是 agent 产物，schema 错误的正确出口是 handoff 反馈环（交接文本带明细，
+    # agent 收到反馈自纠重写），而非 BLOCKED 停给人。曾试过在此判
+    # BLOCKED_ROUND_ARTIFACT，被 test_handoff_reports_schema_errors_of_
+    # tuning_result 拦下——它钉的正是这条反馈通路
     if not inputs.get("op_converged"):
         return None  # 子状态机仍在迭代
     if all(gates.values()):

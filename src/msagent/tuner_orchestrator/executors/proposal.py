@@ -478,6 +478,34 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "颠倒",
             ERROR_CONTRACT,
         )
+    # 反向防线（真机 115 r6 实证）：读数字段名本身是耗时语义（kernel_avg_us、
+    # latency_ms、duration_ns……）却声明 higher——劣化会被折算成正收益过门。
+    # 词表取子串：单位词（us/ms/ns/micro/milli/nano）与耗时词（latency/
+    # duration/elapsed/time）。误伤方向只是多一轮重提（反馈环兜着），漏放
+    # 方向是符号反了整场颠倒——宁可拦紧
+    if timing_direction == "higher":
+        reader_text = " ".join(
+            str(r) for r in readers if r
+        ).lower()
+        duration_hit = next(
+            (
+                word
+                for word in (
+                    "us", "ms", "ns", "latency", "duration",
+                    "elapsed", "time", "micro", "milli", "nano",
+                )
+                if word in reader_text
+            ),
+            None,
+        )
+        if duration_hit is not None:
+            return failed(
+                f"timing_direction=higher 但读数来源带耗时语义（命中 {duration_hit!r}）——"
+                "读数越小越好（耗时类）必须给 lower：higher 会把劣化折算成收益，"
+                "符号反了不报错，直到门禁放行假收益。若读数确为吞吐/带宽类，"
+                "请换用吞吐语义的读数字段（如 throughput、tokens_per_sec）再给 higher",
+                ERROR_CONTRACT,
+            )
 
     # 芯片代际与依据成对收（与 accuracy_command/accuracy_covers 同一条纪律），词表
     # 与基线执行器同一份（SOC_GENERATIONS）——分开写两份会漂成"提案收下了执行器

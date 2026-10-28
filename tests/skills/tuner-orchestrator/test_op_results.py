@@ -658,6 +658,39 @@ def test_plan_refuses_a_timing_direction_outside_the_vocab(tmp_path):
     assert "timing_direction 只认" in (result.error or "")
 
 
+def test_plan_refuses_higher_over_a_duration_semantic_reader(tmp_path):
+    """真机 115 r6：读数字段名是耗时语义（kernel_avg_us）却声明 higher——
+    劣化 9.5% 被折算成 +9.457% 收益过门。方向与读数语义相反时提案层直接拒收。
+    """
+    result, _ = plan_task(
+        tmp_path,
+        msopprof_args=["--kernel-name", OP],
+        timing_direction="higher",
+        timing_json_field="kernel_avg_us",
+    )
+    assert result.ok is False
+    assert "耗时语义" in (result.error or "")
+    assert "lower" in (result.error or "")
+
+    # 吞吐语义字段配 higher 是正路，不得误伤
+    ok, _ = plan_task(
+        tmp_path,
+        msopprof_args=["--kernel-name", OP],
+        timing_direction="higher",
+        timing_json_field="throughput",
+    )
+    assert ok.ok, ok.error
+
+    # 耗时语义字段配 lower 也是正路（115 的正确形态）
+    ok, _ = plan_task(
+        tmp_path,
+        msopprof_args=["--kernel-name", OP],
+        timing_direction="lower",
+        timing_json_field="kernel_avg_us",
+    )
+    assert ok.ok, ok.error
+
+
 def test_plan_lands_the_timing_direction_for_the_baseline(tmp_path):
     """方向随 plan 落盘：基线派发参数与口径比对（plan 对 scope）都以它为准。"""
     result, run_dir = plan_task(
@@ -2533,6 +2566,74 @@ def test_hardware_limit_evidence_stops_only_when_the_run_enables_it(tmp_path):
     assert verdict["action"] == "stop"
     assert verdict["reason"] == "存在接近硬件上限的证据——继续迭代无空间"
     assert code == 1  # 退出码契约：1=停止类
+
+
+def test_stop_script_names_a_malformed_candidates_field(tmp_path):
+    """candidates 形态不符时判读说破，不显示「? ?」装作数过了。
+
+    真机 1.95 的形态：耗尽信息记在自由文本、remaining/exhausted 键形态
+    不对，判读显示「剩余候选 ? 个，已证伪 ? 个」后照常 continue——档案里
+    分不清是「还有候选」还是「组装错了形态」。判定维持保守（非列表不
+    臆造成空——错报耗尽会直接判停，比多试一轮危险），detail 必须把形态
+    不符说破，让组装方当轮就看见。
+    """
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[3]
+    script = (
+        repo
+        / "skills"
+        / "operator"
+        / "ops-performance-tuning"
+        / "scripts"
+        / "stop_condition_eval.py"
+    )
+    if not script.is_file():
+        import pytest
+
+        pytest.skip(f"脚本不在预期位置：{script}")
+
+    state = {
+        "operator": "demo",
+        "goal": {
+            "metric": "kernel_avg_us",
+            "direction": "lower",
+            "goal_pct": None,
+            "noise_band_pct": 5.0,
+        },
+        "rounds": [
+            {
+                "round": 1,
+                "mechanism": "SEQ_BLOCK 256→32",
+                "precision": "pass",
+                "delta_pct": 0.2,
+                "in_noise": True,
+                "after_us": 100.2,
+                "speedup_pct": -0.2,
+            }
+        ],
+        # 真机形态：耗尽记在自由文本，结构化键缺失
+        "candidates": {"note": "机制①②已证伪；机制③越权移交人工"},
+        "hardware_limit_evidence": None,
+        "budget": {"max_rounds": 8, "deadline": None},
+    }
+    state_path = tmp_path / "state.json"
+    verdict_path = tmp_path / "verdict.json"
+    state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(script), "--state", str(state_path), "--output", str(verdict_path)],
+        capture_output=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+    rule = next(h for h in verdict["rule_hits"] if h["rule"] == "candidates_exhausted")
+    # 保守判定：形态不符不算耗尽（臆造「空」比「未知」危险）
+    assert rule["hit"] is False
+    assert "形态不符" in rule["detail"]
+    assert "remaining/exhausted 须为字符串数组" in rule["detail"]
+    assert verdict["action"] == "continue"
 
 
 def test_stop_script_judges_the_goal_line_by_the_explicit_target(tmp_path):

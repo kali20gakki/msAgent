@@ -673,6 +673,27 @@ def test_tuning_result_rejects_legacy_field_names():
     assert {"op", "round"} <= fields
 
 
+def test_tuning_result_names_the_nested_grouping_form():
+    """真机 1.95 attempt 1：算子名写 operator.name、精度写 precision.final_state。
+
+    平铺键缺失的报错只说「缺失」，AI 会话无从推出「要平铺」这个改法——检测到
+    分组键时须把形态要求说破，自纠才不靠猜。
+    """
+    from msagent.tuner_orchestrator.state import schema
+
+    payload = _tuning_payload()
+    payload["operator"] = {"name": payload.pop("op")}
+    payload["precision"] = {"final_state": "pass"}
+    payload.pop("precision_pass")
+    errors, _ = schema.validate_tuning_result(
+        payload, path="round-3/tuning/tuning_result.json", round_no=3
+    )
+    messages = " ".join(e.message for e in errors)
+    assert "顶层平铺" in messages
+    fields = {e.field for e in errors}
+    assert {"op", "precision_pass"} <= fields
+
+
 def test_redeploy_result_accepts_complete_payload():
     """字段齐备的回灌结论通过校验。"""
     from msagent.tuner_orchestrator.state import schema

@@ -71,6 +71,9 @@ HANDOFF_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "且一轮只允许一个 selected，其 source/dsl 须为单值",
     ),
     pm.OPERATOR_TUNING: (
+        # 缩进行是形态总述不是字段（router 逐行取首词拼必填清单，缩进行跳过）
+        "  下面九个字段全部写在根对象上（顶层平铺），不得嵌套分组——",
+        "  写成 operator:{name} 或 precision:{final_state} 会被 schema 拒收",
         "round              整数，须等于所在目录的轮号",
         "op                 本轮调优的算子名",
         "converged          布尔，子状态机是否已结束迭代（未完就写 false）",
