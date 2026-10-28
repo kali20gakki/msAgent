@@ -134,6 +134,7 @@ class IntentChannel:
             reader=self.reader,
             op_state=self._op_state(),
             artifacts=self.artifacts,
+            product_errors=self._rejected_product_errors(),
         )
         if result.task is not None:
             self.pending.append(result.task)
@@ -156,6 +157,30 @@ class IntentChannel:
         except (OSError, json.JSONDecodeError):
             return None
         return str(data.get("op_state")) if isinstance(data, dict) else None
+
+    def _rejected_product_errors(self) -> list[str] | None:
+        """出：回传产物当前校验错误清单；不存在或合规时为 None。
+
+        与 :meth:`_op_state` 同一条纪律——现读现判不缓存：会话中途把产物补
+        合规，提案通道须立即解冻（冻结门跟着最新校验态走）。**只认 OPERATOR_TUNING
+        的 tuning_result**（真机实证的使命漂移形态；其他阶段同型场景待实证再推）。
+        文件不存在=产物尚未提交，属正常流程不拦；存在但 JSON 坏也是拒收态——
+        该修的是它而不是另起炉灶。
+        """
+        if self.phase != pm.OPERATOR_TUNING:
+            return None
+        from msagent.tuner_orchestrator.state import schema
+
+        rel = f"round-{self.round_no}/tuning/tuning_result.json"
+        path = self.run_dir / f"round-{self.round_no}" / "tuning" / "tuning_result.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except OSError:
+            return None
+        except json.JSONDecodeError as exc:
+            return [f"{rel} 不是合法 JSON：{exc}"]
+        errors, _ = schema.validate_tuning_result(data, path=rel, round_no=self.round_no)
+        return [str(e) for e in errors] or None
 
     def take_pending(self) -> list[Task]:
         """出：取走并清空待派发任务列表（协调器调用）。"""

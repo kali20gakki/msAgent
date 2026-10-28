@@ -77,6 +77,7 @@ def route(
     reader: Any = None,
     op_state: str | None = None,
     artifacts: ArtifactStore | None = None,
+    product_errors: list[str] | None = None,
 ) -> RouteResult:
     """校验并路由一条 intent。
 
@@ -85,7 +86,9 @@ def route(
     ``reader`` 只读数据提供者（答复 ``REQUEST``，见
     :mod:`~msagent.tuner_orchestrator.agents.context_tools`）、``op_state`` 当前
     算子子状态（OPERATOR_TUNING 专用，缺省不查）、``artifacts`` 产物库
-    （给了才查已登记产物守卫，见下方；不给则保持纯路由行为）。
+    （给了才查已登记产物守卫，见下方；不给则保持纯路由行为）、
+    ``product_errors`` 当前阶段回传产物的校验错误清单（非空=产物被拒收中，
+    OPERATOR_TUNING 专用，缺省不查）。
     出：:class:`RouteResult`。
 
     **不抛异常。** 非法提交是常态输入，必须能被记录——"提了什么、为什么被拒"正是
@@ -104,6 +107,38 @@ def route(
         phase=intent.phase,
         round_no=round_no,
     )
+
+    # 产物拒收冻结门（真机 1.95 attempt 2）：回传产物被 schema 拒收期间，agent
+    # 被调起的唯一使命是修正该产物——但它拿着拒因自由发挥去了：一发 20 分钟
+    # 大脑轮+提交 op.plan（新口径触发 caliber reset，已接纳的 edit 被回退），
+    # 全程没碰 tuning_result.json。提示词的「照下列字段改正即可」是软约束，
+    # 这里把提案通道硬冻住，让自由发挥无路可走；产物补合规后本门自动解除。
+    # SUBMIT_RESULT/REQUEST/记类不拦——纠错通道不能被这道门自己堵死
+    if (
+        product_errors
+        and intent.intent_type == im.PROPOSE_ACTION
+        and intent.phase == pm.OPERATOR_TUNING
+    ):
+        shown = product_errors[:3]
+        more = len(product_errors) - len(shown)
+        denial = pg.PolicyDenial(
+            "product_rejected_freeze",
+            f"本候选的回传产物被校验拒收（{len(product_errors)} 项错误），提案通道"
+            "冻结至它补合规。你被调起的唯一使命是修正该产物并重新提交"
+            "（SUBMIT_RESULT）——此刻不要提任何新提案：新计划会触发口径重置，"
+            f"把已接纳的改动回退。错误清单：{'；'.join(shown)}"
+            + (f" 等 {more} 项" if more > 0 else "")
+            + "（完整清单见交付要求一节与 events/events.jsonl）",
+            "action_name",
+        )
+        frozen = pg.PolicyDecision(allowed=False, denials=(denial,))
+        _record_denials(intent, frozen, store, round_no)
+        return RouteResult(
+            intent.intent_id,
+            accepted=False,
+            denial=frozen,
+            detail=frozen.observation(),
+        )
 
     # 子状态门：候选已收口（ACCEPT/REJECT 无出边）后，新提案不会被机器消费——
     # 落盘即孤儿（真机 #29：两轮 resume 的 op.edit 全部白写，还把树弄脏）。出口

@@ -267,8 +267,10 @@ def _section_deliverable(proj: StateProjection) -> list[str]:
 
     if proj.product_present and proj.schema_errors:
         lines += [
-            f"**该产物已存在但校验未通过（{len(proj.schema_errors)} 项），故未被放行。**"
-            "照下列字段改正即可，不必重做分析：",
+            f"**该产物已存在但校验未通过（{len(proj.schema_errors)} 项），故未被"
+            "放行——这正是你被调起的原因。**你的唯一使命是修正下列字段并重新落盘"
+            "该文件，不必重做分析，也**不要在此刻提交任何新提案**：产物补合规前"
+            "提案通道是冻结的，而新计划会改变战场状态，把此前的工作作废",
             "",
         ]
         shown = proj.schema_errors[:12]

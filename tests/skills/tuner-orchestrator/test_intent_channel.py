@@ -153,6 +153,125 @@ def test_proposals_are_refused_once_the_candidate_is_closed(run):
     assert result.accepted is True and result.task is not None
 
 
+def test_proposals_are_frozen_while_the_product_is_rejected(run):
+    """回传产物被 schema 拒收期间提案通道冻结（真机 1.95 attempt 2）。
+
+    agent 拿着拒因自由发挥：调调用链取证+提交 op.plan——新口径触发 caliber
+    reset，已接纳的 edit 被回退，全程没碰 tuning_result.json。使命传导不能
+    只靠提示词的软约束（「照下列字段改正即可」它当背景信息读），提案硬冻住，
+    修产物才是唯一去处；SUBMIT_RESULT 照放——它正是修复通道，纠错出口不能
+    被这道门自己堵死。产物补合规（错误清单清空）后门自动解除。
+    """
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    run_dir, store = run
+    proposal = make_intent(
+        im.PROPOSE_ACTION, phase=pm.OPERATOR_TUNING, action_name="op.plan"
+    )
+    result = ir.route(
+        proposal,
+        store=store,
+        round_no=1,
+        op_state=om.CANDIDATE_EDIT,
+        product_errors=["op 缺失（必填，本轮调优的算子名）", "precision_pass 缺失"],
+    )
+    assert result.accepted is False
+    assert result.denial is not None
+    assert result.denial.rules == ("product_rejected_freeze",)
+    assert "唯一使命" in result.observation
+    assert "口径重置" in result.observation
+    # 拒绝走同一条回灌回路
+    denials = store.events(event_type="policy_denial")
+    assert denials and denials[-1]["payload"]["rule"] == "product_rejected_freeze"
+
+    # 修复通道不冻：SUBMIT_RESULT 照走正常登记
+    submit = make_intent(
+        im.SUBMIT_RESULT,
+        phase=pm.OPERATOR_TUNING,
+        artifact_type="tuning_result",
+        path="round-1/tuning/tuning_result.json",
+    )
+    fixed = ir.route(
+        submit,
+        store=store,
+        round_no=1,
+        op_state=om.CANDIDATE_EDIT,
+        product_errors=["op 缺失（必填，本轮调优的算子名）"],
+    )
+    assert fixed.accepted
+
+    # 错误清单清空（产物已补合规）后门解除，提案照常转任务
+    again = ir.route(
+        proposal, store=store, round_no=1, op_state=om.CANDIDATE_EDIT
+    )
+    assert again.accepted is True and again.task is not None
+
+
+def test_channel_freezes_proposals_until_the_product_is_fixed(run):
+    """通道现读产物校验态（与子状态同一条纪律）：拒收中冻结，补合规即解冻。
+
+    现读而非构造时缓存——会话中途把产物修好，提案通道须立即恢复，冻结门
+    跟着最新校验态走才不会粘死。
+    """
+    run_dir, store = run
+    tuning_dir = run_dir / "round-1" / "tuning"
+    tuning_dir.mkdir(parents=True, exist_ok=True)
+    product = tuning_dir / "tuning_result.json"
+    # 非算子调优阶段不启用本门（其他阶段同型场景待实证再推）
+    other = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    product.write_text("{bad json", encoding="utf-8")
+    assert other._rejected_product_errors() is None
+
+    channel = ich.IntentChannel(
+        run_dir, store, phase=pm.OPERATOR_TUNING, round_no=1
+    )
+    # 产物不在=尚未提交，属正常流程，不拦
+    product.unlink()
+    assert channel._rejected_product_errors() is None
+
+    # 存在但 JSON 坏也是拒收态——该修的是它而不是另起炉灶
+    product.write_text("{bad json", encoding="utf-8")
+    assert channel._rejected_product_errors()
+
+    # 嵌套形态（1.95 attempt 1/2 同款）：op.plan 被冻结门拒收
+    product.write_text(
+        json.dumps(
+            {
+                "round": 1,
+                "operator": {"name": "demo_op"},
+                "precision": {"final_state": "pass"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    first = channel.emit(im.PROPOSE_ACTION, payload={"action_name": "op.plan"})
+    assert first["accepted"] is False
+    assert first["rules"] == ["product_rejected_freeze"]
+
+    # 补合规（平铺九字段）后现读即解冻——解冻侧的提案按目录要求补齐必填
+    product.write_text(
+        json.dumps(
+            {
+                "round": 1,
+                "op": "demo_op",
+                "converged": True,
+                "build_failed": False,
+                "precision_pass": True,
+                "op_speedup_pct": 8.5,
+                "gain_threshold_pct": 5.0,
+                "critic_verdict": "approve",
+                "comparison": "round-1/tuning/demo_op/comparison.md",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert channel._rejected_product_errors() is None
+    proposal = fill_args("op.plan", {"action_name": "op.plan"})
+    evidence = list(ac.action("op.plan").evidence_required)
+    second = channel.emit(im.PROPOSE_ACTION, proposal, evidence)
+    assert second["accepted"] is True
+
+
 def test_a_closed_state_refuses_before_the_action_catalog_does(run):
     """收口态的提案先撞子状态门，不撞目录门（#30）。
 
