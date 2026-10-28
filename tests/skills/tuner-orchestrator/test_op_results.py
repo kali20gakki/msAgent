@@ -378,6 +378,48 @@ def test_failed_precision_is_reported_as_fail(tmp_path):
     assert state["rounds"][0]["precision"] == "fail"
 
 
+def test_suite_error_precision_is_none_not_fail(tmp_path):
+    """撞声明码的旧 FAIL 在停止状态里按「未测到」入账（#50 第三个消费者）。
+
+    r28 实锤形态：rounds/1 的 exit 3 FAIL 早于任何声明落盘，停止脚本的硬门禁对
+    ``precision != "pass"`` 一票 rollback_and_stop——旧件以 "fail" 入账就是拿幻影
+    精度失败烧掉整个候选，且烧的是历史轮，修好 harness 也无济于事。声明码从
+    config 回退层来（plan 未声明），与门禁消费的是同一个合并口径。
+    """
+    base = seed(tmp_path, rounds=[(1, 80.0, "fail"), (2, 70.0, "pass")])
+    accuracy = base / "rounds" / "1" / "accuracy.json"
+    record = json.loads(accuracy.read_text(encoding="utf-8"))
+    record["exit_code"] = 3
+    accuracy.write_text(json.dumps(record), encoding="utf-8")
+    (tmp_path / "baseline").mkdir(parents=True)
+    (tmp_path / "baseline" / "resolved.json").write_text(
+        json.dumps({"tuning": {"accuracy_suite_error_codes": [3]}}),
+        encoding="utf-8",
+    )
+    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=2)[
+        "op_iteration_state"
+    ]
+    assert state["rounds"][0]["precision"] is None
+    assert state["rounds"][1]["precision"] == "pass"
+
+
+def test_undeclared_codes_keep_the_failed_verdict_in_the_stop_state(tmp_path):
+    """未声明时维持 #50 口径：旧 FAIL 仍按业务判据入账。
+
+    宁可把套件自爆记成未通过被人看见，不可吞掉合法的未通过——config 层不配
+    码时这里的 "fail" 与门禁的 accuracy_pass=false 是同一个结论。
+    """
+    base = seed(tmp_path, rounds=[(1, 80.0, "fail"), (2, 70.0, "pass")])
+    accuracy = base / "rounds" / "1" / "accuracy.json"
+    record = json.loads(accuracy.read_text(encoding="utf-8"))
+    record["exit_code"] = 3
+    accuracy.write_text(json.dumps(record), encoding="utf-8")
+    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=2)[
+        "op_iteration_state"
+    ]
+    assert state["rounds"][0]["precision"] == "fail"
+
+
 def test_empty_mechanism_lists_do_not_trigger_exhaustion(tmp_path):
     """提案没声明剩余机制时，"候选耗尽"那条规则不该触发。
 

@@ -554,6 +554,12 @@ def iteration_state(
 
     读数与精度按编辑指纹对账（真机 #1）：同轮内再次落盘编辑后，旧实测对新编辑
     无从归属——对不上指纹的轮次按"未测到"处理，mechanism 仍如实记当前编辑。
+
+    撞声明码的套件自爆与门禁同口径判无效测量（#50）：停止脚本的硬门禁对
+    ``precision != "pass"`` 一律 ``rollback_and_stop``，先于声明落盘的旧 FAIL 若以
+    "fail" 入账，幻影精度失败会烧掉整个候选（r28 rounds/1：exit 3 早于任何声明
+    落盘，停止准则是门禁与派发之外被漏掉的第三个消费者）——同一份测量不能
+    两处两个结论。
     """
     # 显式目标只认正数：0/负数/非数一律按"未配置"落 None（真机账 #4）。0 是各处
     # 缺省门槛的形状，透传会让脚本把达标线判成 0——一轮微量改善且精度通过即停，
@@ -572,6 +578,7 @@ def iteration_state(
     scope = _json(base / "scope.json") or {}
     direction = str(scope.get("timing_direction") or "lower")
     rounds: list[dict[str, Any]] = []
+    codes = suite_error_codes(base)
     for index in range(1, max(int(edit_round), 1) + 1):
         round_dir = base / "rounds" / f"{index}"
         # 指纹对账（真机 #1）：数字与精度只在与当前编辑同指纹时入账——同轮多次
@@ -588,19 +595,24 @@ def iteration_state(
         )
         delta = timing_delta(baseline_us, after_us, direction)
         edit = _json(round_dir / "edit.json") or {}
+        # 精度三种不入账：没测到（写 pass 是替没跑过的测试宣布通过）、指纹对
+        # 不上（那是另一份编辑的结论）、撞声明码的套件自爆（#50，含先于声明
+        # 落盘的旧件）。脚本对 None 的处置是"不计入硬门禁"，对 "fail" 是一票
+        # rollback_and_stop——先于声明落盘的旧自爆以 "fail" 入账，幻影精度失败
+        # 就烧掉整个候选（r28 rounds/1 实锤形态）；门禁对同一份记录已按「未测
+        # 到」重派，这里再落 "fail" 会成同一份测量两处两个结论
+        precision = None
+        if (
+            accuracy is not None
+            and _measured_for_current_edit(fingerprint, accuracy)
+            and int(accuracy.get("exit_code") or 0) not in codes
+        ):
+            precision = "pass" if accuracy.get("pass") else "fail"
         rounds.append(
             {
                 "round": index,
                 "mechanism": edit.get("variable") or plan.get("mechanism") or "",
-                # 精度未测到时写 None 而非 "pass"：脚本对 None 的处置是"不计入硬门禁"，
-                # 而写 "pass" 等于替没跑过的测试宣布通过。指纹对不上同理——那是
-                # 另一份编辑的精度结论，替当前编辑宣布通过同属"没测过"
-                "precision": (
-                    None
-                    if accuracy is None
-                    or not _measured_for_current_edit(fingerprint, accuracy)
-                    else ("pass" if accuracy.get("pass") else "fail")
-                ),
+                "precision": precision,
                 "delta_pct": delta["delta_pct"],
                 "in_noise": delta["in_noise"],
                 # 绝对读数与方向化收益一并给出（2026-10 真机 #28：只有 delta_pct
