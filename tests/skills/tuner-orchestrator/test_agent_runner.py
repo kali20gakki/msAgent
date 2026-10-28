@@ -120,3 +120,49 @@ def test_without_a_deadline_the_graph_runs_to_completion():
     )
     assert result == {"messages": []}
     assert graph.invoked == 1
+
+
+# ---------------------------------------------------------------- 清理护栏
+
+
+async def _hung_cleanup() -> None:
+    """永不返回的清理——模拟清理卡在与挂死同一个死资源上（aiosqlite 线程）。"""
+    await asyncio.sleep(60)
+
+
+def test_a_hung_cleanup_is_abandoned_not_awaited(monkeypatch, tmp_path):
+    """挂死的清理被护栏放弃：调起结论照常返回，不陪挂。
+
+    真机 27B 间歇挂死现场的配套：清理若卡在死资源上，没有护栏时 finally
+    永不返回，agent_finished/budget_exhausted 一起被吞——挂死从"无声"变
+    "更无声"。护栏语义是结论先行：超时放弃清理（资源泄漏可接受），结论
+    必然入账。
+    """
+    monkeypatch.setattr(runner, "CLEANUP_TIMEOUT_SEC", 0.2)
+    graph = _InstantGraph()
+
+    async def fake_create_graph(agent_name, working_dir):  # noqa: ANN001
+        return graph, _hung_cleanup
+
+    monkeypatch.setattr(runner, "_create_graph", fake_create_graph)
+    request = _request(run_dir=tmp_path)
+    t0 = time.monotonic()
+    outcome = asyncio.run(runner.run_agent(request, working_dir=tmp_path))
+    assert outcome.ok is True
+    # 结论在护栏时限内拿到，没陪挂清理的 60 秒
+    assert time.monotonic() - t0 < 10
+
+
+def test_a_hung_cleanup_does_not_swallow_the_budget_verdict(monkeypatch, tmp_path):
+    """图挂死+清理也挂死：预算结论仍然返回——两层挂死不叠加成无声。"""
+    monkeypatch.setattr(runner, "CLEANUP_TIMEOUT_SEC", 0.2)
+    graph = _HungGraph()
+
+    async def fake_create_graph(agent_name, working_dir):  # noqa: ANN001
+        return graph, _hung_cleanup
+
+    monkeypatch.setattr(runner, "_create_graph", fake_create_graph)
+    request = _request(run_dir=tmp_path, deadline=time.monotonic() + 1.0)
+    outcome = asyncio.run(runner.run_agent(request, working_dir=tmp_path))
+    assert outcome.ok is False
+    assert "时间预算" in outcome.error

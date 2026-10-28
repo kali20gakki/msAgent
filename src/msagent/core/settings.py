@@ -87,6 +87,16 @@ class Settings(BaseSettings):
         description="The log level",
         validation_alias="MSAGENT_LOG_LEVEL",
     )
+    # 诊断旋钮（真机间歇性挂死采样用）：开 httpcore/httpx 的 TRACE 级连接轨迹
+    # 与 langchain 请求层 DEBUG。挂死在"请求发出之前"的场合（零 connect、零
+    # retry 日志），常规日志面什么都不会留下——连接池获取→socket 创建→connect
+    # 协程调度这段只有 httpcore 的 TRACE 日志能照亮。默认关：TRACE 级每请求
+    # 若干行，日常跑是噪音，采样期才开
+    trace_http: bool = Field(
+        default=False,
+        description="Trace-level logging for HTTP/LLM request paths (diagnostics)",
+        validation_alias="MSAGENT_TRACE_HTTP",
+    )
     suppress_grpc_warnings: bool = Field(default=True, description="Suppress gRPC warnings")
     llm: LLMSettings = Field(default_factory=LLMSettings, description="The LLM settings")
     tool_settings: ToolSettings = Field(default_factory=ToolSettings, description="The tool settings")

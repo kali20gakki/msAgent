@@ -43,6 +43,30 @@ _WARNING_LOGGERS = (
     "markdown_it",
 )
 
+# httpcore 自定义的 TRACE 级别（标准 logging 没有）：连接池获取、socket 创建、
+# connect 协程调度全在 TRACE 上，DEBUG 都打不到。诊断模式放开时用这个数字
+_TRACE_LEVEL = 5
+
+
+def _apply_trace_profile() -> None:
+    """诊断模式（``MSAGENT_TRACE_HTTP=1``）放开被压制的请求层日志。
+
+    常规把 httpx/httpcore 压到 WARNING 是对的——正常请求没有值得留的日志，
+    而 openai 客户端 HTTP 层失败必留 retry 记录（WARNING），压不到它。但真机
+    出过"挂死在请求发出之前"的形态：socket 建了从未 connect、零 retry 日志、
+    600s 超时从未触发——**没有任何一次 HTTP 尝试在途可供记录**。这种形态下
+    唯一能照亮挂点的是 httpcore 的 TRACE 轨迹（连接池获取→socket→connect
+    协程调度逐行留痕，挂死时日志停在最后一行=挂点后一帧）。间歇性触发的事
+    故没法复刻探针，只能让采样常开：本函数把 httpcore 提到 TRACE、httpx
+    与请求层框架提到 DEBUG，日志量上升是采样成本，可接受。
+    """
+    logging.getLogger("httpcore").setLevel(_TRACE_LEVEL)
+    logging.getLogger("httpx").setLevel(logging.DEBUG)
+    # 请求层外圈：langchain 进出模型调用的轨迹（被 _ERROR_LOGGERS 压死的
+    # langchain_openai 也放开——诊断期错误本身就是要看的）
+    for name in ("langchain_openai", "langchain_core", "langgraph.checkpoint", "aiosqlite"):
+        logging.getLogger(name).setLevel(logging.DEBUG)
+
 
 def _install_unraisablehook_filter() -> None:
     original_hook = sys.unraisablehook
@@ -88,6 +112,8 @@ def configure_logging(
         logging.getLogger(logger_name).setLevel(logging.ERROR)
     for logger_name in _WARNING_LOGGERS:
         logging.getLogger(logger_name).setLevel(logging.WARNING)
+    if settings.trace_http:
+        _apply_trace_profile()
 
     # Suppress langchain_aws warnings
     warnings.filterwarnings("ignore", module="langchain_aws.chat_models.bedrock")

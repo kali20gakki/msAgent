@@ -20,6 +20,7 @@ context 里放一份——若将来核心把注入修好，两条路同值，不
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from collections.abc import Iterator
@@ -31,6 +32,18 @@ from msagent.tuner_orchestrator.agents import registry as reg
 from msagent.tuner_orchestrator.agents.tools import build_tool_catalog
 
 __all__ = ["ROLE_AGENT_NAMES", "build_critic", "build_runner", "run_agent"]
+
+# 边界日志的 logger。INFO 级进 app.log：间歇性挂死（真机 27B 四发、零 connect
+# 零 retry 日志）没法复刻探针，只能让每次调起的免费采样常在——挂死时最后一行
+# 边界日志=挂点前最后一个已知位置，与 MSAGENT_TRACE_HTTP 的 httpcore 轨迹
+# 一起把"请求发出之前"的暗区夹在中间
+_log = logging.getLogger("msagent.tuner.runner")
+
+# 清理护栏的时限。正常清理（MCP close + checkpointer close）亚秒级；60s 是给
+# 挂死现场的——结论已到手，清理被放弃（资源泄漏）换 agent_finished 必然入账。
+# 没有这道护栏时清理若挂在同一个死资源上（如卡死的 aiosqlite 线程），finally
+# 永不返回、调起结论连同 budget_exhausted 一起被吞——挂死从"无声"变"更无声"
+CLEANUP_TIMEOUT_SEC = 60.0
 
 # 角色 → agent 配置名。配置文件在 resources/configs/default/agents/ 下，决定该角色
 # 挂哪些 skill、用哪个模型、prompt 从哪来。
@@ -114,12 +127,14 @@ async def run_agent(
     approved_commands: list[str] = []
     if request.deadline is not None and time.monotonic() > request.deadline:
         return reg.AgentOutcome(ok=False, error="调起前时间预算已耗尽——不再建图起会话")
+    _log.info("runner: 建图开始（%s，根 %s）", agent_name, working_dir)
     try:
         graph, cleanup = await _create_graph(agent_name, working_dir)
     except Exception as exc:
         return reg.AgentOutcome(
             ok=False, error=f"建图失败（{type(exc).__name__}: {exc}）"
         )
+    _log.info("runner: 建图完成")
 
     try:
         catalog = build_tool_catalog(
@@ -141,9 +156,18 @@ async def run_agent(
         }
         # 绑定必须在建图之后：``create_graph`` 结束时会重写那份目录，先绑会被覆盖
         with _catalog_binding(catalog):
+            _log.info(
+                "runner: ainvoke 进入（thread=%s-r%d-a%d，turns 上限 %d，prompt %d 字符）",
+                request.phase,
+                request.round_no,
+                request.attempt,
+                request.max_turns,
+                len(request.prompt),
+            )
             result = await _ainvoke_within_deadline(
                 graph, payload, config, context, request.deadline
             )
+            _log.info("runner: ainvoke 返回")
             # 审批中断的自动应答。**auto-agent 是无人值守的**，而 HITL 中间件会在
             # execute 类工具前挂起等一个永远不会来的人——真机验出的后果：agent 从没
             # 能执行过任何命令（连统计 shape 分布都做不了），会话以 Interrupt 挂起
@@ -201,8 +225,18 @@ async def run_agent(
             auto_approved=approved_commands,
         )
     finally:
+        # 清理带护栏：挂死现场清理若卡在同一个死资源上（aiosqlite 线程之类），
+        # finally 永不返回会把 agent_finished/budget_exhausted 一起吞掉——挂死
+        # 从"无声"变"更无声"。护栏语义是**结论先行**：超时即放弃清理（资源
+        # 泄漏：一条 aiosqlite 线程与若干句柄，进程后续调起各建各的连接不受
+        # 影响），换取调起结论必然入账。日志用 WARNING 留痕——泄漏不能无声
         try:
-            await cleanup()
+            await asyncio.wait_for(cleanup(), timeout=CLEANUP_TIMEOUT_SEC)
+        except asyncio.TimeoutError:
+            _log.warning(
+                "runner: 清理超 %.0fs 被放弃（资源泄漏，调起结论不受影响）",
+                CLEANUP_TIMEOUT_SEC,
+            )
         except Exception:  # 清理失败不该改写运行结论
             pass
 
@@ -314,6 +348,7 @@ async def _resolve_approvals(
 
         payload: Any = list(resume.values())[0] if len(resume) == 1 else resume
         # 应答轮与主流程同一条预算线：挂死在应答请求上同样要被截断
+        _log.info("runner: 审批应答轮进入（第 %d 轮，%d 个中断）", rounds, len(interrupts))
         result = await _ainvoke_within_deadline(
             graph, Command(resume=payload), config, context, request.deadline
         )
