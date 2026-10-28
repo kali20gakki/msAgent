@@ -2603,6 +2603,117 @@ def test_a_suite_error_record_does_not_hold_the_gate_and_redispatches(tmp_path):
         coordinator.close()
 
 
+def test_config_declared_codes_cover_a_plan_that_predates_the_declaration(tmp_path):
+    """plan 未声明、config 声明——在盘旧记录照样判无效（r28 首发必烧的回退层）。
+
+    r28 实锤：装新版本后 resume，首 tick 的判定就消费在盘旧记录，而 plan 还
+    没有任何机会声明——CANDIDATE_EDIT 态机器不向 plan 要提案，agent 只能在
+    烧轮之后才被调起，「先重提 plan 再判旧件」的恢复弧在机器次序上不可执行。
+    config（resolved.json 的 tuning 段）在 run setup 时就落盘，装机后第一
+    tick 即生效——mid-run 恢复的声明通道由此走配置不走提案。
+    """
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_ACCURACY,
+        plan=dict(
+            PLAN_WITH_BENCH,
+            accuracy_command=["python", "accuracy_apply_penalties.py"],
+        ),
+    )
+    _write(
+        run_dir / "baseline" / "resolved.json",
+        {"tuning": {"op_gain_threshold_pct": 5.0, "accuracy_suite_error_codes": [3]}},
+    )
+    _baseline_done(run_dir)
+    round1 = run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
+    round1.mkdir(parents=True, exist_ok=True)
+    (round1 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    _write(round1 / "edit.json", {"variable": "v1"})
+    _write(
+        round1 / "accuracy.json",
+        {
+            "pass": False,
+            "exit_code": 3,
+            "measured_diff_sha256": om.round_edit_fingerprint(round1),
+        },
+    )
+    store = StateStore(run_dir, "tuner-demo")
+    _seed_succeeded(store, "op.accuracy", {"op": OP, "edit_round": 1})
+    store.close()
+
+    inputs = om.freeze_op_inputs(
+        run_dir / "round-1" / "tuning" / OP,
+        op_state=om.OP_ACCURACY,
+        edit_round=1,
+    )
+    assert "accuracy_pass" not in inputs
+    assert inputs["accuracy_suite_error"] is True
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        assert [task.kind for task in tasks] == ["op.accuracy"]
+        # 重派传参与冻结判定同源：config 的 [3] 一路带到执行器
+        assert tasks[0].params["accuracy_suite_error_codes"] == [3]
+    finally:
+        coordinator.close()
+
+
+def test_plan_codes_override_the_config_fallback(tmp_path):
+    """plan 声明整体优先于 config 回退——套件源码语义由读过它的 agent 按算子定。
+
+    换套件即换语义：config 的口径是装机时的人类快照，本算子真用哪套码以 plan
+    为准。既不是并集也不是 config 盖 plan——plan 声明 [4] 而 config 给 [3]
+    时，exit 4 判无效、exit 3 维持业务判据收账，重派传参带 [4] 不带 [3]。
+    """
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_ACCURACY,
+        plan=dict(
+            PLAN_WITH_BENCH,
+            accuracy_command=["python", "accuracy_apply_penalties.py"],
+            accuracy_suite_error_codes=[4],
+        ),
+    )
+    _write(
+        run_dir / "baseline" / "resolved.json",
+        {"tuning": {"op_gain_threshold_pct": 5.0, "accuracy_suite_error_codes": [3]}},
+    )
+    _baseline_done(run_dir)
+    round1 = run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
+    round1.mkdir(parents=True, exist_ok=True)
+    (round1 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    _write(round1 / "edit.json", {"variable": "v1"})
+    _write(
+        round1 / "accuracy.json",
+        {
+            "pass": False,
+            "exit_code": 4,
+            "measured_diff_sha256": om.round_edit_fingerprint(round1),
+        },
+    )
+    store = StateStore(run_dir, "tuner-demo")
+    _seed_succeeded(store, "op.accuracy", {"op": OP, "edit_round": 1})
+    store.close()
+
+    inputs = om.freeze_op_inputs(
+        run_dir / "round-1" / "tuning" / OP,
+        op_state=om.OP_ACCURACY,
+        edit_round=1,
+    )
+    # exit 4 只在 plan 的 [4] 里：config 若参与（并集或覆盖），判据就不是这组
+    assert "accuracy_pass" not in inputs
+    assert inputs["accuracy_suite_error"] is True
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        assert [task.kind for task in tasks] == ["op.accuracy"]
+        assert tasks[0].params["accuracy_suite_error_codes"] == [4]
+    finally:
+        coordinator.close()
+
+
 def test_the_delta_report_is_rekeyed_when_the_measured_result_changes(tmp_path):
     """复测换了结果文件（翻轮或同轮重测），旧对比报告记录对不上即重出。
 

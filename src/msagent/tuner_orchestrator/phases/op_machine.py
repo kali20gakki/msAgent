@@ -241,7 +241,7 @@ def freeze_op_inputs(
     fingerprint = round_edit_fingerprint(round_dir)
     accuracy = _json(round_dir / "accuracy.json")
     if accuracy is not None and _measured_for_current_edit(fingerprint, accuracy):
-        if int(accuracy.get("exit_code") or 0) in _plan_suite_error_codes(base):
+        if int(accuracy.get("exit_code") or 0) in suite_error_codes(base):
             # 套件自爆＝测量无效（#50，真机 1.95 r27）：apply_penalties 首跑自爆
             # exit 3 被记成 pass=false 的业务结论照走 ACCURACY_FAIL_RETRY——烧
             # edit_round、逼换机制而机制从未被测过。无效测量不落 accuracy_pass：
@@ -445,28 +445,69 @@ def _measured_for_current_edit(fingerprint: str | None, record: dict[str, Any]) 
     return bool(fingerprint and record.get("measured_diff_sha256") == fingerprint)
 
 
+def _valid_code_list(value: Any) -> tuple[int, ...]:
+    """声明码的形态口径（#50）：非清单一律未声明。bool 是 int 子类：True 会
+    混进整数比对，显式排除——plan 侧与 config 侧共用这一条，两处各写一份会
+    漂成「plan 的 True 不算、config 的 True 算」。"""
+    if not isinstance(value, list):
+        return ()
+    return tuple(
+        code
+        for code in value
+        if isinstance(code, int) and not isinstance(code, bool)
+    )
+
+
 def _plan_suite_error_codes(base: Any) -> tuple[int, ...]:
     """入：``base`` 算子产物目录。出：plan 声明的「套件自身错误」退出码（#50）。
 
     退出码语义是**套件自己定的**（真机 1.95 的 apply_penalties：1=异常、
     2=断言失败、3=套件错误；pytest 另一套），控制面不猜——提案在
-    ``accuracy_suite_error_codes`` 里按套件源码声明，plan.json 落盘后此处与
-    执行器（经派发参数同源传下）各消费一份。形态不合法（缺键/非清单/非整数）
-    一律视为未声明：宁可按旧口径把套件自爆记成未通过被人看见，不可把合法的
-    未通过吞成「无效测量」。
+    ``accuracy_suite_error_codes`` 里按套件源码声明。形态不合法（缺键/非
+    清单/非整数）一律视为未声明：宁可按旧口径把套件自爆记成未通过被人
+    看见，不可把合法的未通过吞成「无效测量」。
     """
     from pathlib import Path
 
     plan = _json(Path(base) / "plan.json")
-    codes = plan.get("accuracy_suite_error_codes") if isinstance(plan, dict) else None
-    if not isinstance(codes, list):
-        return ()
-    # bool 是 int 子类：True 会混进整数比对，显式排除
-    return tuple(
-        code
-        for code in codes
-        if isinstance(code, int) and not isinstance(code, bool)
+    return _valid_code_list(
+        plan.get("accuracy_suite_error_codes") if isinstance(plan, dict) else None
     )
+
+
+def suite_error_codes(base: Any) -> tuple[int, ...]:
+    """入：``base`` 算子产物目录。出：**生效**的「套件自身错误」退出码——声明
+    码的唯一合并口径，冻结侧的无效化判定与派发侧的执行器传参都从这取。
+
+    plan 声明优先（套件源码的语义由读过它的 agent 按算子声明，per-op 特异）；
+    plan 未声明（含形态不合法）时回退 ``baseline/resolved.json`` 的 tuning 段
+    ——那是 run setup 时就落盘的人类通道（e2e_config.yaml 的 tuning 段，resolver
+    原样透传）。补这一层的实锤是真机 r28：装新版本后 resume，首 tick 的判定就
+    消费在盘旧记录，而 plan 还没有任何机会声明——CANDIDATE_EDIT 态机器不向
+    plan 要提案，agent 只能在烧轮之后才被调起，「先重提 plan 再判旧件」的
+    恢复弧在机器次序上不可执行，首发必烧。config 在盘上，装机后第一 tick
+    就读得到。两侧都未声明维持 #50 口径：按业务判据收账。
+
+    回退源由目录布局定位：``base`` 是 ``round-N/tuning/<op>/``（或无选中算子时
+    的 ``round-N/tuning/``），向上找最近的 ``baseline/resolved.json``——run 目录
+    是最近的一个，先命中即返回；找不到按未声明处理（退化为 #50 原口径）。
+    """
+    from pathlib import Path
+
+    plan_codes = _plan_suite_error_codes(base)
+    if plan_codes:
+        return plan_codes
+    for ancestor in Path(base).parents:
+        resolved_path = ancestor / "baseline" / "resolved.json"
+        if resolved_path.is_file():
+            resolved = _json(resolved_path) or {}
+            tuning = resolved.get("tuning")
+            return _valid_code_list(
+                tuning.get("accuracy_suite_error_codes")
+                if isinstance(tuning, dict)
+                else None
+            )
+    return ()
 
 
 def round_timings(base: Any, edit_round: int) -> dict[str, Any]:

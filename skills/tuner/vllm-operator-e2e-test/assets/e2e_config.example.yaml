@@ -89,6 +89,11 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 #   默认 0 = 只要优化后有正向收益（>0%）即回灌，负/零收益不回灌；
 #   设为更大值（如 50）可要求算子收益达门槛才回灌。
 #   op_gain_threshold_pct: 50
+#   算子精度套件「自身错误」的退出码清单（默认空＝不声明）：套件约定如
+#   1=异常 / 2=断言失败 / 3=套件错误（pytest 另一套）时，撞这些码的测量按
+#   「测试没跑成」处理，不记精度结论、不烧 edit_round 逼换机制。op.plan 的
+#   accuracy_suite_error_codes 声明优先于本段（per-op 特异）。
+#   accuracy_suite_error_codes: [3]
 #   G 阶段 TOP1 为 CANN 内置候选时的源码自动克隆预授权（免询问，默认 false）；
 #   true 时成本说明落盘后直接克隆配套版本分支，repo/commit 记入 scope
 #   cann_auto_clone: true

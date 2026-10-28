@@ -645,9 +645,12 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                     # 套件自爆退出码同源传下（#50，真机 1.95 r27）：这些码表示
                     # 套件自身错误＝测量无效，执行器撞码判任务失败不落精度结论
                     # ——不传的话套件自爆会被记成 accuracy_pass=false 照走
-                    # ACCURACY_FAIL_RETRY，烧 edit_round 逼换机制而机制从未被测过
-                    "accuracy_suite_error_codes": plan.get(
-                        "accuracy_suite_error_codes"
+                    # ACCURACY_FAIL_RETRY，烧 edit_round 逼换机制而机制从未被测过。
+                    # 取冻结事实里的 ``op_suite_error_codes``（om.suite_error_codes
+                    # 的合并口径：plan 优先、config 回退）而非直读 plan——冻结侧
+                    # 无效化判定吃的就是它，两侧各读各的会漂成两个口径
+                    "accuracy_suite_error_codes": context.inputs.get(
+                        "op_suite_error_codes"
                     ),
                     # 精度测试路径通常相对工程仓根；不给 cwd 的话 pytest 在控制面的
                     # 工作目录里跑，找不到那个文件而表现为"测试失败"

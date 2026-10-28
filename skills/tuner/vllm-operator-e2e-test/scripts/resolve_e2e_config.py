@@ -105,6 +105,9 @@ DEFAULT_TUNING_ARGS = {
     "no_gain_pct": 2.0,             # 增量收益低于该 % 视为无进展
     "op_gain_threshold_pct": 0.0,   # 算子级收益回灌门槛（%）：净收益 > 该值才回灌模型复测；
                                      # 默认 0 = 只要有正向收益（>0%）即回灌，负/零收益不回灌
+    "accuracy_suite_error_codes": [],  # 套件自身错误退出码（#50 config 回退通道，如 [3]）：
+                                     # plan 未声明 accuracy_suite_error_codes 时按此口径判
+                                     # 套件自爆＝测量无效（不烧 edit_round 逼换机制）
     "cann_auto_clone": False,       # G 阶段 TOP1 为 CANN 候选时自动克隆配套源码（预授权，免询问）
 }
 
@@ -158,6 +161,17 @@ def _validate_tuning(tuning: dict) -> None:
         sys.exit(1)
     if not isinstance(tuning["cann_auto_clone"], bool):
         print("[ERROR] tuning.cann_auto_clone 必须是 true/false", file=sys.stderr)
+        sys.exit(1)
+    # 套件自爆退出码（#50 config 回退通道）：人写 config 没有 proposal 反馈环，
+    # typo 只能在这拦——读侧静默降级会把「配错了」隐形成「未配置」，套件自爆
+    # 又会被记成精度未通过照烧轮（r27 形态）。空清单＝未声明，不在此报错
+    codes = tuning["accuracy_suite_error_codes"]
+    if codes and (
+        not isinstance(codes, list)
+        or any(isinstance(c, bool) or not isinstance(c, int) for c in codes)
+    ):
+        print("[ERROR] tuning.accuracy_suite_error_codes 必须是非空整数清单"
+              "（套件自身错误退出码，如 [3]）", file=sys.stderr)
         sys.exit(1)
 
 
