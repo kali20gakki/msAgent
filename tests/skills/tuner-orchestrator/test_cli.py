@@ -353,6 +353,63 @@ def test_resume_unblocks_back_to_blocked_phase(tmp_path, capsys):
     assert pm.PREFLIGHT in out
 
 
+def test_resume_unblock_persists_the_restored_phase(tmp_path, capsys):
+    """unblock 的还原必须落盘——否则每次 resume 都读到昨天的 BLOCKED（粘性）。
+
+    真机 27B 实证：machine.unblock 只还原内存态，而阶段落盘只挂在
+    _apply_decision 的 advance 之后（unblock 是 advance 直调不经过它）。
+    顶层停在 OPERATOR_TUNING 的 run 可以整天没有新的顶层迁移来触发落盘，
+    phase.json 与 runs 表双双冻结在进 BLOCKED 的那一刻——每次 resume 都得
+    再 --unblock，哪次忘了带就停摆（真机的 resume 脚本焊死了 --unblock
+    才没炸）。断言两条持久化通道都换出 BLOCKED：下次 resume 不带
+    --unblock 也能起。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=FakeScripts({"resolve_e2e_config.py": resolve_behavior()}),
+        services=FakeService(),
+    )
+    coordinator = Coordinator(
+        run_dir,
+        run_dir.name,
+        params={"intent": INTENT, "intent_mode": "full_loop"},
+        deps=deps,
+    )
+    try:
+        coordinator.machine.state.phase = pm.BLOCKED
+        coordinator.machine.state.blocked_from = pm.OPERATOR_TUNING
+        coordinator.machine.state.blocked_reason = "BLOCKED_ROUND_ARTIFACT"
+        coordinator._persist_phase_state()  # noqa: SLF001
+        coordinator.store.update_run(stop_reason="blocked")
+    finally:
+        coordinator.close()
+
+    dispatch(["tuner", "resume", str(run_dir), "--unblock", "--max-ticks", "1"])
+    capsys.readouterr()  # 清缓冲：终验只看第二次 dispatch 的输出
+
+    snapshot = json.loads(
+        (run_dir / "state" / "phase.json").read_text(encoding="utf-8")
+    )
+    assert snapshot["phase"] == pm.OPERATOR_TUNING
+    # block 的 entry 留在 history 里作审计尾迹
+    assert snapshot["history"]
+    assert snapshot["history"][-1]["to"] == pm.OPERATOR_TUNING
+    assert snapshot["history"][-1]["reason"] == "unblocked"
+    store = StateStore(run_dir, run_dir.name)
+    try:
+        run = store.get_run()
+        assert run["current_phase"] == pm.OPERATOR_TUNING
+        assert run["stop_reason"] is None
+    finally:
+        store.close()
+    # 终验：不带 --unblock 的 resume 不再被拦
+    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1"])
+    out = capsys.readouterr().out
+    assert "已解除阻塞" not in out
+
+
 def test_resume_parser_collects_accepted_artifact_paths():
     """``--accept-artifact`` 可重复给出，解析为相对路径列表。"""
     parser = create_legacy_parser()

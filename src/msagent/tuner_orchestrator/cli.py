@@ -962,8 +962,13 @@ def _resume(args: argparse.Namespace) -> int:
                     "排除原因后加 --unblock 继续"
                 )
                 return 1
-            coordinator.machine.unblock(detail="命令行解除")
-            coordinator.store.update_run(stop_reason=None)
+            # 解除走 coordinator.unblock：还原后立即落盘。此前直调
+            # machine.unblock 只改内存态，而阶段落盘只挂在 _apply_decision
+            # 的 advance 之后——顶层停在 OPERATOR_TUNING 的 run 可以整天没有
+            # 新的顶层迁移，phase.json 与 runs 表双双冻结在进 BLOCKED 的
+            # 那一刻，每次 resume 都读到 BLOCKED 都得再 --unblock（真机 27B
+            # 粘性实证：115 的 resume 脚本恰好焊死了 --unblock 才没停摆）
+            coordinator.unblock(detail="命令行解除")
             console.print_warning(f"已解除阻塞，回到 {coordinator.machine.phase}")
         console.print(
             f"从 {coordinator.machine.phase}（第 {coordinator.machine.round_no} 轮）继续"

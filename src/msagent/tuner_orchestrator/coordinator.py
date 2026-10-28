@@ -1395,6 +1395,25 @@ class Coordinator:
             )
         return "".join(lines) + "\n"
 
+    def unblock(self, *, detail: str = "") -> None:
+        """解除 BLOCKED 并立即落盘——还原不落盘即是粘性地雷。
+
+        入：``detail`` 解除说明（记入迁移历史）。出：无；当前非 BLOCKED 时
+        机器层空操作，但落盘照做（幂等地对齐两条持久化通道也无害）。
+
+        真机 27B 实证（BLOCKED 粘性）：``machine.unblock`` 只还原内存态，而
+        阶段落盘（``_persist_phase_state``）只挂在 ``_apply_decision`` 的
+        advance 之后——unblock 是 advance 直调，不经过它。顶层停在
+        OPERATOR_TUNING 的 run 可以整天没有新的顶层迁移，两条持久化通道
+        （``state/phase.json`` 与 runs 表的 current_phase）便双双冻结在进
+        BLOCKED 的那一刻：每次 resume 读到的都是那个 BLOCKED，都得再
+        --unblock；哪次忘了带就停摆。此处还原后立即落盘，block 的 entry
+        留在 history 里作审计尾迹。
+        """
+        self.machine.unblock(detail=detail)
+        self.store.update_run(stop_reason=None)
+        self._persist_phase_state()  # noqa: SLF001 - 本方法就是它的公开薄壳
+
     def accept_artifacts(self, rel_paths: list[str]) -> list[dict[str, Any]]:
         """人工复核后接受产物的当前内容：按现状重登记摘要并记事件。
 
