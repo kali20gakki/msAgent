@@ -837,10 +837,13 @@ def _seed_succeeded(store: StateStore, kind: str, params: dict) -> str:
     return task_id
 
 
-def _seed_failed(store: StateStore, kind: str, params: dict, error_class: str) -> str:
-    """入：任务类型、派发参数、失败类别。出：task_id（已置 failed 的任务行）。
+def _seed_failed(
+    store: StateStore, kind: str, params: dict, error_class: str, error: str | None = None
+) -> str:
+    """入：任务类型、派发参数、失败类别、失败文本（可缺）。出：task_id（已置 failed 的任务行）。
 
-    失败行带 ``error_class``（任务表列）——换候选计数读的就是它，不翻事件流。
+    失败行带 ``error_class``（任务表列）——量具连败计数读的就是它，不翻事件流；
+    ``error`` 是任务表 ``error`` 列——量具自爆窗的尾行渲染读它（#51）。
     """
     task_id = f"r001-{kind}-{len(store.tasks_by_round(1)) + 1:04d}"
     store.insert_task(
@@ -854,7 +857,7 @@ def _seed_failed(store: StateStore, kind: str, params: dict, error_class: str) -
             "params": params,
         }
     )
-    store.update_task(task_id, state="failed", error_class=error_class)
+    store.update_task(task_id, state="failed", error_class=error_class, error=error)
     return task_id
 
 
@@ -2946,29 +2949,109 @@ def test_a_critic_record_without_its_artifact_does_not_hold_the_gate(tmp_path):
         coordinator.close()
 
 
-def test_two_build_failures_on_the_current_candidate_reject_it(tmp_path):
-    """基准命令连续两次跑不动（ERROR_BUILD）→ REJECT_ENV_OR_BUILD 换次候选。
+def test_two_gauge_failures_open_a_window_instead_of_burning_the_candidate(tmp_path):
+    """同一量具身份两连败开窗停派——量具自爆不记成候选判决（#51）。
 
-    审计死线①：转移门读 ``build_failed``，但全仓没有写方——键恒缺席，REJECT
-    分支从未被走过；基线失败又一律归 ERROR_CONTRACT，烧满三连熔断交人工。
-    现在协调器按失败行数出这个键（``BUILD_FAILURES_TO_REJECT``=2）：第一次
-    失败仍重试（单次可能是偶发），第二次即早停换次候选。
+    真机 115 r30 实锤：agent 写的基准脚本一行 kDouble bug 两连败，烧掉
+    11.5% 头号候选；可基线跑在拨回后的干净参考树上，对候选机制证据量为零。
+    现在两连败先开窗：停派等修量具（``pending_proposal`` 同源渲染尾行与
+    修法），候选不烧、轮次不动；审计事件 ``op_bench_broken`` 按身份×败次
+    去重留名。
     """
     run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
     coordinator = coordinator_for(run_dir)
     try:
-        # 第一次跑不动：还不换
-        _seed_failed(
-            coordinator.store, "op.baseline", {"op": OP, "round_no": 1}, ERROR_BUILD
-        )
+        gauge = coordinator._op_facts(1)["op_bench_gauge"]  # noqa: SLF001
+        assert gauge is not None
+        for _ in range(om.BENCH_FAILURES_TO_WINDOW):
+            _seed_failed(
+                coordinator.store,
+                "op.baseline",
+                {"op": OP, "round_no": 1, "bench_gauge": gauge},
+                ERROR_BUILD,
+                error=(
+                    "Traceback (most recent call last):\n"
+                    "RuntimeError: ERR02007 kDouble not supported"
+                ),
+            )
         facts = coordinator._op_facts(1)  # noqa: SLF001
         assert facts["build_failed"] is False
-        # 基线尚未建好：停留 OP_BASELINE，不 REJECT
+        assert facts["op_bench_window"] is True
+        assert any("ERR02007" in t for t in facts["op_bench_tails"])
+        # 停留 OP_BASELINE：窗是停派不是弃候选
         assert om.decide_next_op_state(facts) is None
+        # 派发层同源停派：pending_proposal 开窗分支挡住基线任务并说破修法
+        context = _planning_context(coordinator)
+        assert handlers.plan_tasks(context) == []
+        pending = om.pending_proposal(context.inputs, bound_analyzed=False)
+        assert pending is not None and pending.action == "op.plan"
+        assert "量具自爆" in pending.why
+        assert "ERR02007" in pending.why
+        # 审计留名按（身份，败次）去重：同败次第二次冻结不重发
+        events = coordinator.store.events(event_type="op_bench_broken")
+        assert len(events) == 1 and events[0]["payload"]["strikes"] == 2
+        coordinator._op_facts(1)  # noqa: SLF001
+        assert len(coordinator.store.events(event_type="op_bench_broken")) == 1
+    finally:
+        coordinator.close()
 
-        # 第二次跑不动：当前候选起不来
+
+def test_gauge_failures_of_a_previous_candidate_do_not_count(tmp_path):
+    """只数当前候选的失败行——换候选后旧账不顶新门（与 ``done_with`` 同纪律）。
+
+    每个候选有自己的 tuning/<op>/ 与自己的基线：旧候选跑不动说明不了新候选
+    起不来。计数按 ``params.op`` 过滤（身份章同轮同候选才归账），与成功记录
+    的键控同一出处。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    coordinator = coordinator_for(run_dir)
+    try:
+        # 前一个候选烧满了整个窗与弃的额度，换到当前候选（demo_op）后账清零
+        gauge = coordinator._op_facts(1)["op_bench_gauge"]  # noqa: SLF001
+        for _ in range(om.BENCH_FAILURES_TO_REJECT):
+            _seed_failed(
+                coordinator.store,
+                "op.baseline",
+                {"op": "old_op", "round_no": 1, "bench_gauge": gauge},
+                ERROR_BUILD,
+            )
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_bench_window"] is False
+        assert facts["build_failed"] is False
+    finally:
+        coordinator.close()
+
+
+def test_four_same_gauge_failures_reject_and_a_new_plan_clears_the_account(tmp_path):
+    """同一量具身份四败弃候选（REJECT_ENV_OR_BUILD）是强派兜底；plan 一换旧账即清。
+
+    窗停派后按构造到不了 4——这条是安全带：强派路径（--unblock 恢复、并发
+    排队越过 pending 闸）绕过停派时第 4 败烧候选，不让量具坏死的候选在强派
+    下无限空转。弃候选的正常出口是教的产物门（tuning_result build_failed，
+    见 ``test_the_taught_product_escape_exits_the_window``）。而身份是 plan
+    全文摘要＋量具文件指纹的纯内容键：重提 plan（内容一变）即换身份，同一批
+    失败行不再顶门——烧候选的账只属于那一份量具。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    coordinator = coordinator_for(run_dir)
+    try:
+        gauge = coordinator._op_facts(1)["op_bench_gauge"]  # noqa: SLF001
+        for _ in range(om.BENCH_FAILURES_TO_REJECT - 1):
+            _seed_failed(
+                coordinator.store,
+                "op.baseline",
+                {"op": OP, "round_no": 1, "bench_gauge": gauge},
+                ERROR_BUILD,
+            )
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        # 窗开着（三败）但不弃：修量具的机会给满
+        assert facts["op_bench_window"] is True
+        assert facts["build_failed"] is False
         _seed_failed(
-            coordinator.store, "op.baseline", {"op": OP, "round_no": 1}, ERROR_BUILD
+            coordinator.store,
+            "op.baseline",
+            {"op": OP, "round_no": 1, "bench_gauge": gauge},
+            ERROR_BUILD,
         )
         facts = coordinator._op_facts(1)  # noqa: SLF001
         assert facts["build_failed"] is True
@@ -2976,27 +3059,193 @@ def test_two_build_failures_on_the_current_candidate_reject_it(tmp_path):
         assert decision is not None
         assert decision.target == om.REJECT
         assert decision.reason == om.OpReason.REJECT_ENV_OR_BUILD
+
+        # 重提 plan（内容一变）即换身份：同一批失败行不再顶任何门
+        _write(
+            run_dir / "round-1" / "tuning" / OP / "plan.json",
+            {**PLAN_WITH_BENCH, "mechanism": "re-proposed after gauge repair"},
+        )
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["build_failed"] is False
+        assert facts["op_bench_window"] is False
     finally:
         coordinator.close()
 
 
-def test_build_failures_of_a_previous_candidate_do_not_count(tmp_path):
-    """只数当前候选的失败行——换候选后旧账不顶新门（与 ``done_with`` 同纪律）。
+def test_a_gauge_file_fix_clears_the_window_without_re_proposing(tmp_path):
+    """声明了 benchmark_files 时修脚本即换身份——不用重提 op.plan，下一 tick 自动重派。
 
-    每个候选有自己的 tuning/<op>/ 与自己的基线：旧候选跑不动说明不了新候选
-    起不来。计数按 ``params.op`` 过滤，与成功记录的键控同一出处。
+    这是量具文件声明的核心价值（真机 kDouble 现场）：修复发生在脚本文件里，
+    命令与 plan 都不用动；指纹一变窗即自动解除，重派的任务带着新身份章。
+    """
+    plan = {**PLAN_WITH_BENCH, "benchmark_files": ["gauge.py"]}
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=plan)
+    gauge_file = run_dir / "gauge.py"
+    gauge_file.write_text(
+        "dist.all_reduce(med, op=dist.ReduceOp.MAX)  # kDouble bug", encoding="utf-8"
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        old_gauge = coordinator._op_facts(1)["op_bench_gauge"]  # noqa: SLF001
+        for _ in range(om.BENCH_FAILURES_TO_WINDOW):
+            _seed_failed(
+                coordinator.store,
+                "op.baseline",
+                {"op": OP, "round_no": 1, "bench_gauge": old_gauge},
+                ERROR_BUILD,
+                error="RuntimeError: ERR02007 kDouble not supported",
+            )
+        assert coordinator._op_facts(1)["op_bench_window"] is True  # noqa: SLF001
+        # 修脚本、不重提 plan：指纹一变窗即自动解除，重派开路且带新身份章
+        gauge_file.write_text("med = med.float()", encoding="utf-8")
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_bench_window"] is False
+        assert facts["op_bench_gauge"] != old_gauge
+        context = _planning_context(coordinator)
+        tasks = handlers.plan_tasks(context)
+        assert [t.kind for t in tasks] == ["op.baseline"]
+        assert tasks[0].params["bench_gauge"] == facts["op_bench_gauge"]
+    finally:
+        coordinator.close()
+
+
+def test_pre_knife_failure_rows_do_not_match_any_gauge(tmp_path):
+    """装刀前的失败行无身份章——装机后干净起账，旧账不烧新协议的窗或弃。
+
+    r30 的 kDouble 两败是装刀前派发的（无 ``bench_gauge``）：装机起跑时它们
+    不匹配任何身份，既不立刻开窗、更不立刻弃——机器按新账重走，量具修没修
+    好由新派发的成败自己证明。
     """
     run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
     coordinator = coordinator_for(run_dir)
     try:
-        # 前一个候选烧满了两次，换到当前候选（demo_op）后账清零
-        for _ in range(2):
+        for _ in range(om.BENCH_FAILURES_TO_REJECT):
             _seed_failed(
-                coordinator.store, "op.baseline", {"op": "old_op", "round_no": 1},
+                coordinator.store,
+                "op.baseline",
+                {"op": OP, "round_no": 1},  # 无身份章＝装刀前的旧行
                 ERROR_BUILD,
+                error="RuntimeError: ERR02007 kDouble not supported",
             )
         facts = coordinator._op_facts(1)  # noqa: SLF001
         assert facts["build_failed"] is False
+        assert facts["op_bench_window"] is False
+        # 起跑不受旧账牵连：基线照派
+        context = _planning_context(coordinator)
+        assert [t.kind for t in handlers.plan_tasks(context)] == ["op.baseline"]
+    finally:
+        coordinator.close()
+
+
+def test_the_taught_product_escape_exits_the_window(tmp_path):
+    """窗开着的量具坏死候选走教的产物门换次候选（#51）。
+
+    窗停派后计数器按构造到不了 4，量具真修不好时不能让候选在窗里永远等——
+    开窗文案教的出口是 tuning_result（build_failed=true，阶段谓词在
+    ``op_converged`` 之前就读 ``op_build_failed``）：会话落产物即换轮结转，
+    机器子状态根本不必到 REJECT。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        gauge = coordinator._op_facts(1)["op_bench_gauge"]  # noqa: SLF001
+        for _ in range(om.BENCH_FAILURES_TO_WINDOW):
+            _seed_failed(
+                coordinator.store,
+                "op.baseline",
+                {"op": OP, "round_no": 1, "bench_gauge": gauge},
+                ERROR_BUILD,
+                error="RuntimeError: ERR02007 kDouble not supported",
+            )
+        # 窗开着（两连败、停派），子状态还在 OP_BASELINE
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_state"] == om.OP_BASELINE
+        assert facts["op_bench_window"] is True
+        # 会话按窗文案落产物（build_failed=true）：阶段经产物门换轮，
+        # 不等子状态机走到 REJECT
+        _write(
+            run_dir / "round-1" / "tuning" / "tuning_result.json",
+            {
+                **TUNING_RESULT,
+                "converged": False,
+                "build_failed": True,
+                "precision_pass": False,
+                "op_speedup_pct": 0.0,
+                "critic_verdict": "advise",
+            },
+        )
+        coordinator.tick()
+        assert coordinator.machine.phase == pm.ATTRIBUTION
+        assert coordinator.machine.round_no == 2
+        carried = json.loads(
+            (run_dir / "round-2" / "hotspots.json").read_text(encoding="utf-8")
+        )
+        [rejected] = [c for c in carried["candidates"] if c["op"] == OP]
+        assert rejected["reject_reason"] == "reject_env_or_build"
+        assert "ERR02007" in rejected["reject_detail"]
+    finally:
+        coordinator.close()
+
+
+def test_env_or_build_rejection_carries_the_failure_tail_to_the_next_round(tmp_path):
+    """env_or_build 弃掉的候选把基准失败末行随池结转（#51）。
+
+    真机 AT round-3 实测：kDouble 标签就躺在归因会话读过的池条目里，分析
+    照套软闸收工、零语义追究——证据不在渲染面＝不存在。结转条目带上
+    ``reject_detail``（末行），下一轮归因会话的复活判断才有据可依。
+
+    全弧两跳：机器侧 REJECT 是「写产物」的交接信号（pending 终态分支→
+    SUBMIT_RESULT 指引），阶段出口认产物门（``op_build_failed``）——tuning_
+    result 落盘后阶段才换轮结转。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        gauge = coordinator._op_facts(1)["op_bench_gauge"]  # noqa: SLF001
+        for _ in range(om.BENCH_FAILURES_TO_REJECT):
+            _seed_failed(
+                coordinator.store,
+                "op.baseline",
+                {"op": OP, "round_no": 1, "bench_gauge": gauge},
+                ERROR_BUILD,
+                error=(
+                    "Traceback (most recent call last):\n"
+                    "RuntimeError: ERR02007 kDouble not supported"
+                ),
+            )
+        # 第一跳：机器判 REJECT（交接信号），阶段等产物
+        coordinator.tick()
+        assert coordinator.machine.phase == pm.OPERATOR_TUNING
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_state"] == om.REJECT
+        # 交接信号渲染的是产物契约：终态等的是 tuning_result
+        context = _planning_context(coordinator)
+        pending = om.pending_proposal(context.inputs, bound_analyzed=False)
+        assert pending is not None and "tuning_result" in (pending.why or "")
+        # 第二跳：会话按指引落产物，阶段经产物门换轮结转
+        _write(
+            run_dir / "round-1" / "tuning" / "tuning_result.json",
+            {
+                **TUNING_RESULT,
+                "converged": False,
+                "build_failed": True,
+                "precision_pass": False,
+                "op_speedup_pct": 0.0,
+                "critic_verdict": "advise",
+            },
+        )
+        coordinator.tick()
+        assert coordinator.machine.phase == pm.ATTRIBUTION
+        assert coordinator.machine.round_no == 2
+        carried = json.loads(
+            (run_dir / "round-2" / "hotspots.json").read_text(encoding="utf-8")
+        )
+        [rejected] = [c for c in carried["candidates"] if c["op"] == OP]
+        assert rejected["status"] == "exhausted"
+        assert rejected["reject_reason"] == "reject_env_or_build"
+        assert "ERR02007 kDouble not supported" in rejected["reject_detail"]
     finally:
         coordinator.close()
 

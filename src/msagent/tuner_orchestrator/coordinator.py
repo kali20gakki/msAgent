@@ -59,10 +59,10 @@ MAX_IDLE_TICKS = 3
 # 反复失败说明问题不在偶发因素；规划器每 tick 会重派同一步，若不设限会一直空转。
 MAX_KIND_FAILURES = 3
 
-# 当前候选的基准命令连续跑不动多少次即换次候选（REJECT_ENV_OR_BUILD）。取 2：
-# 1 次可能是偶发（首次编译抖动/OOM），不换；3 次与失败熔断（MAX_KIND_FAILURES）
-# 同点——那是交人工，不叫"换次候选"提前接管
-BUILD_FAILURES_TO_REJECT = 2
+# 基准连败的窗与弃阈值移居子状态机（``om.BENCH_FAILURES_TO_WINDOW`` /
+# ``BENCH_FAILURES_TO_REJECT``，#51）：窗开在量具身份键控上，弃候选
+# （``build_failed``）键控在同一身份上——两处阈值必须同源，分裂会漂成
+# "窗开了弃不掉"或"弃了却从没开过窗"
 
 # 对踢熔断阈值（#32 兜底）：同一 ``(from, to, reason)`` 且轮号未动的迁移出现到
 # 第 3 次即拦下交人工。真机 286 次来回里零任务执行、每 tick 一次迁移，phase_decision
@@ -106,6 +106,14 @@ _OP_PLANNER_KEYS: frozenset[str] = frozenset(
         # 同上：不与阶段级同名事实撞车
         "op_msopprof_present",
         "op_profile_has_pipe_csv",
+        # 量具自爆窗口（#51）：``op_bench_gauge`` 是派发时盖进 op.baseline
+        # params 的身份章（失败行按它归账）；``op_bench_window``/``op_bench_tails``
+        # 给 ``pending_proposal`` 的开窗分支停派并渲染尾行。不进白名单派发侧
+        # 读到的就是 None——冻结侧算得出、派发侧用不上，正是 config 回退刀
+        # （5ece635）踩过的"冻结侧通≠派发侧通"
+        "op_bench_gauge",
+        "op_bench_window",
+        "op_bench_tails",
     }
 )
 
@@ -541,6 +549,13 @@ class Coordinator:
                 item["status"] = "exhausted"
                 item["rejected_in_round"] = from_round
                 item["reject_reason"] = reason
+                # 失败尾行随候选入档（#51）：真机 AT round-3 实测——kDouble 的
+                # 标签就躺在 AT 读过的池条目里、分析照套软闸收工、零语义追究
+                # （证据不在渲染面＝不存在）。env_or_build 弃掉的候选，把
+                # 基准跑不动的末行带给下一轮的归因会话，复活判断才有据可依
+                detail = self._bench_reject_detail(from_round, str(item.get("op") or ""))
+                if detail:
+                    item["reject_detail"] = detail
                 rejected.append(str(item.get("op") or ""))
             elif item.get("status") == "pending":
                 pending += 1
@@ -1591,6 +1606,46 @@ class Coordinator:
         state = self._reset_on_baseline_loss(round_no, state, plan, scope, tuning_dir)
         state = self._reset_on_edit_loss(round_no, state, tuning_dir)
 
+        # 量具身份与连败账（#51）：纯内容键——plan 全文摘要＋benchmark_files
+        # 文件指纹（``om.bench_failure_state``，与投影 ``_pending`` 同一取数口）。
+        # 两连败开窗停派等修量具，四连败 REJECT_ENV_OR_BUILD。装刀前的旧行
+        # 无身份章不匹配任何身份——装机后干净起账
+        bench = (
+            om.bench_failure_state(
+                self.store.tasks_by_state("failed"),
+                tuning_dir / "plan.json",
+                op,
+                round_no=round_no,
+            )
+            if op
+            else None
+        )
+        if bench is not None and bench["strikes"] >= om.BENCH_FAILURES_TO_WINDOW:
+            # 审计留名（按身份×败次去重，``_record_plan_refusal`` 的事件去重
+            # 同款）：离线复算 op_decision 时分得清"窗开过、量具自爆"与
+            # "候选从未被基线测过"
+            bench_key = (
+                f"{round_no}:{op}:{bench['gauge']['plan']}:"
+                f"{bench['gauge']['tool']}:{bench['strikes']}"
+            )
+            logged = {
+                str((row.get("payload") or {}).get("key") or "")
+                for row in self.store.events(event_type="op_bench_broken")
+            }
+            if bench_key not in logged:
+                self.store.append_event(
+                    "op_bench_broken",
+                    {
+                        "key": bench_key,
+                        "op": op,
+                        "gauge": bench["gauge"],
+                        "strikes": bench["strikes"],
+                        "tails": list(bench["tails"]),
+                    },
+                    phase=pm.OPERATOR_TUNING,
+                    round_no=round_no,
+                )
+
         facts: dict[str, Any] = om.freeze_op_inputs(
             tuning_dir,
             op_state=str(state.get("op_state")),
@@ -1598,11 +1653,17 @@ class Coordinator:
             extra={
                 "profile_retries": int(state.get("profile_retries") or 0),
                 "completed_kinds": self._completed_kinds(pm.OPERATOR_TUNING, round_no),
-                # 基线早停依据：当前候选的基准命令连续跑不动（ERROR_BUILD 失败行
-                # 计数）——转移门（OT-2 的 REJECT 分支）据此换次候选，不烧完重试
-                # 预算再交人工。只数当前候选的：换候选后旧失败不顶新账
-                "build_failed": bool(op)
-                and self._op_build_failures(round_no, op) >= BUILD_FAILURES_TO_REJECT,
+                # 基线早停依据：当前候选的基准命令在**同一量具身份**下连败满
+                # ``om.BENCH_FAILURES_TO_REJECT`` 才换次候选——两连败先开窗
+                # 停派（``op_bench_window``，``pending_proposal`` 同源渲染修法），
+                # 烧候选之前给满修量具机会。只数当前候选当前身份的：换候选或
+                # 换量具后旧失败不顶新账
+                "build_failed": bool(bench and bench["reject"]),
+                # 身份章与开窗事实：派发层盖章、pending_proposal 开窗都从冻结
+                # 输入取——两个消费方与 ``_freeze`` 的白名单同一出处
+                "op_bench_gauge": bench["gauge"] if bench else None,
+                "op_bench_window": bool(bench and bench["window"]),
+                "op_bench_tails": tuple(bench["tails"]) if bench else (),
                 # 用户显式收益目标（--goal → intent.goal.target_gain_pct → run 级
                 # 参数，run/resume 两条构造路径都带）：停止准则的达标线随它走，
                 # 不再恒按噪声带（真机账 #4）。非正数在 iteration_state 里按
@@ -2064,18 +2125,21 @@ class Coordinator:
         }
         return sorted(kinds)
 
-    def _op_build_failures(self, round_no: int, op: str) -> int:
-        """入：``round_no`` 轮号、``op`` 当前候选算子名。
-        出：该轮该候选 ``op.baseline`` 的 ERROR_BUILD 失败行数。
+    def _bench_reject_detail(self, round_no: int, op: str) -> str:
+        """入：``round_no`` 拒绝迁移所在的轮、``op`` 被弃候选算子名。
+        出：该轮该候选 ``op.baseline`` 基准失败的尾行合串（最近三笔，空串＝无）。
 
-        失败行带 ``error_class``（任务表列），无需翻事件流。按候选过滤是对
-        ``done_with`` 同一条纪律的镜像：只认"量的是当前这一份"——换候选后
-        旧失败不该顶新账。
+        结转注记用（``_carry_candidates_forward``），与连败账（``om.bench_failure_state``）
+        分工不同：这里**不看身份章**——装刀前派发的旧行、换过 plan 的行同样
+        要捞，AT 下一轮看到的"它为什么躺这儿"以事实末行为准，不以键控口径为
+        准。按候选过滤是对 ``done_with`` 同一条纪律的镜像：只认"量的是当前
+        这一份"。
         """
         from msagent.tuner_orchestrator.executors.base import ERROR_BUILD
+        from msagent.tuner_orchestrator.phases import op_machine as om
         from msagent.tuner_orchestrator.tasks.model import Task
 
-        count = 0
+        rows = []
         for row in self.store.tasks_by_state("failed"):
             if row.get("phase") != pm.OPERATOR_TUNING:
                 continue
@@ -2087,8 +2151,11 @@ class Coordinator:
                 continue
             if str(Task.from_row(row).params.get("op") or "") != op:
                 continue
-            count += 1
-        return count
+            rows.append(row)
+        if not rows:
+            return ""
+        rows.sort(key=lambda r: str(r.get("finished_at") or r.get("created_at") or ""))
+        return " / ".join(om.error_tail(r.get("error")) for r in rows[-3:])
 
     def _load_resolved(self) -> dict[str, Any]:
         """出：``baseline/resolved.json`` 的内容；尚未解析时为空字典。"""

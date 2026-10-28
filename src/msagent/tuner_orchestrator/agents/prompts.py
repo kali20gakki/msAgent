@@ -590,11 +590,17 @@ def _section_facts(proj: StateProjection) -> list[str]:
             status = str(item.get("status") or "")
             if item.get("rejected_in_round") is not None:
                 # 结转来的被拒候选：状态词之外带上"哪轮、为何"——AT 会话没有
-                # 前轮记忆，只看到 exhausted 一个词会当成普通的已试过（#32）
+                # 前轮记忆，只看到 exhausted 一个词会当成普通的已试过（#32）。
+                # env_or_build 弃掉的候选把基准失败末行一并带上（#51）：真机
+                # AT round-3 实测，标签就躺在它读过的池条目里仍零语义追究——
+                # 证据不在渲染面＝不存在
                 status += (
                     f"（第 {item.get('rejected_in_round')} 轮调优后被拒："
-                    f"{item.get('reject_reason')}）"
+                    f"{item.get('reject_reason')}"
                 )
+                if item.get("reject_detail"):
+                    status += f"；失败尾行：{item.get('reject_detail')}"
+                status += "）"
             elif status == "pending" and item.get("located"):
                 status += "（已定位）"
             lines.append(
@@ -606,7 +612,11 @@ def _section_facts(proj: StateProjection) -> list[str]:
         ):
             lines.append(
                 "  - 本池从前轮结转（换候选即换轮）：`exhausted` 条目是前一轮"
-                "调优后被拒的，无新证据（占比变化 >2pp 或出现新 shape）不要重选；"
+                "调优后被拒的，无新证据（占比变化 >2pp 或出现新 shape）不要重选"
+                "——但被拒原因是环境或量具（env_or_build）的除外：量具修好（脚本"
+                "改对、环境恢复）本身就是新证据，可直接 select 复活该候选，并把"
+                "修好的脚本路径写进新 op.plan 的 benchmark_files 让控制面看见"
+                "量具身份变化（弃掉时带的失败尾行就是病灶）；"
                 "已定位的 `pending` 不必重跑 attribution.locate，完整字段"
                 "（source_path/shapes_topn/capability）用 get_artifact 读 "
                 f"`round-{proj.round_no}/hotspots.json` 后直接 select。"

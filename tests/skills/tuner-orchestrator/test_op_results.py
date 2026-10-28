@@ -700,6 +700,54 @@ def test_plan_accepts_declared_suite_error_codes(tmp_path):
     assert payload["accuracy_suite_error_codes"] == [3]
 
 
+def test_plan_refuses_malformed_benchmark_files(tmp_path):
+    """benchmark_files 须为字符串路径清单——非字符串项进不了量具指纹的拼合。
+
+    量具身份＝plan 摘要＋benchmark_files 各文件内容指纹（#51）：混进数字/
+    空串或整串字符串的"清单"在指纹层没有定义（拼出不可复算的身份），落盘
+    前拦下。空清单不拒——它就是"未声明"，与缺键同语义（修脚本不清账，
+    开窗文案自会说破）。
+    """
+    result, _ = plan_task(
+        tmp_path,
+        benchmark_command=["python", "bench.py"],
+        timing_regex=r"kernel_avg_us=([0-9.]+)",
+        benchmark_files=["bench/allreduce_bench.py", 3],
+    )
+    assert result.ok is False
+    assert "字符串路径清单" in (result.error or "")
+
+    # 整串字符串不是清单（真机提案的常见形态是"一条路径"）
+    result, _ = plan_task(
+        tmp_path,
+        benchmark_command=["python", "bench.py"],
+        timing_regex=r"kernel_avg_us=([0-9.]+)",
+        benchmark_files="bench/allreduce_bench.py",
+    )
+    assert result.ok is False
+    assert "字符串路径清单" in (result.error or "")
+
+
+def test_plan_accepts_and_records_declared_benchmark_files(tmp_path):
+    """合法声明收下并记进 plan——量具身份的文件指纹读这一份（#51）。
+
+    真机恢复配方的落点（kDouble 现场的抽象）：重提 op.plan 加声明
+    benchmark_files，之后修脚本文件即换量具身份、连败账自动清，不必再动
+    plan。
+    """
+    result, run_dir = plan_task(
+        tmp_path,
+        benchmark_command=["python", "bench.py"],
+        timing_regex=r"kernel_avg_us=([0-9.]+)",
+        benchmark_files=["bench/allreduce_bench.py"],
+    )
+    assert result.ok, result.error
+    payload = json.loads(
+        (run_dir / "round-1" / "tuning" / OP / "plan.json").read_text(encoding="utf-8")
+    )
+    assert payload["benchmark_files"] == ["bench/allreduce_bench.py"]
+
+
 def test_plan_refuses_a_dict_without_a_command(tmp_path):
     """msopprof_args 给了字典但缺 command 时在落盘前拒收——没有可执行的内容。
 

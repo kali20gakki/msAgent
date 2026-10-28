@@ -406,6 +406,23 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "timing_json_field（输出 JSON 里的字段名，单行与完整文档皆可）之一",
             ERROR_CONTRACT,
         )
+    # 量具文件声明（#51，真机 115 r30 实锤）：基准命令调用的脚本路径清单。
+    # 声明了它，控制面才把文件内容计入量具身份——脚本修对即换身份、连败账
+    # 自动清，不必重提 op.plan；不声明则脚本修复不清账（身份不变），须改
+    # 命令重提。相对路径相对 run 目录解析（绝对路径原样）——派发与对账两侧
+    # 从同一份 plan 出发，解析规则只有一条
+    bench_files = params.get("benchmark_files")
+    if bench_files is not None and (
+        not isinstance(bench_files, list)
+        or any(not isinstance(p, str) or not p.strip() for p in bench_files)
+    ):
+        return failed(
+            "benchmark_files 须为字符串路径清单（基准命令调用的量具脚本，如 "
+            '["bench/allreduce_bench.py"]；绝对路径原样使用，相对路径相对 '
+            "run 目录解析）。声明后修脚本即换量具身份、连败账自动清；空清单"
+            "视同未声明",
+            ERROR_CONTRACT,
+        )
     # 采集参数的形态在此拦下，判定与执行器同一份（msopprof_argv）：列表是现成
     # argv；字典只认 command——真机两轮提案的自然产出都是"说明键 + 一条整串
     # 命令行"，唯一可执行的是那条命令。分开写两份判定会漂成"提案收下了、
@@ -640,6 +657,9 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "timing_direction": timing_direction,
         "timing_method": params.get("timing_method"),
         "mode": params.get("mode"),
+        # 量具文件（#51）：量具身份键的一部分（``om.bench_failure_state`` 的
+        # 文件指纹读它），类型已在校验段拦下
+        "benchmark_files": params.get("benchmark_files"),
         # 芯片代际与依据：配置（e2e_config.yaml 的 soc）缺时由提案补上，词表与依据
         # 上面已拦。op.baseline 的派发参数从 plan 取它（resolved 或 plan 双源）——
         # 此前 payload 白名单漏了这两个键，agent 提了、落盘即丢，双源皆空被拒又调

@@ -40,6 +40,10 @@ __all__ = [
     "OpReason",
     "PendingProposal",
     "active_plan_refusal",
+    "bench_failure_state",
+    "error_tail",
+    "BENCH_FAILURES_TO_WINDOW",
+    "BENCH_FAILURES_TO_REJECT",
     "decide_next_op_state",
     "freeze_op_inputs",
     "profile_form_facts",
@@ -106,6 +110,30 @@ MAX_EDIT_ROUNDS = 8
 
 # 采集失败后的重采次数。重采两次仍拿不到交付件，问题不在偶发因素。
 MAX_PROFILE_RETRIES = 2
+
+# 量具自爆的窗与弃（#51，真机 115 r30 实锤）：基准命令连败先开窗后弃候选。
+# 取 2——单次失败可能偶发（首次编译抖动/OOM），两连败即开窗：不烧候选，
+# 只停派并把失败尾行与修法递到 agent 面前。窗与账都键控在量具身份上
+# （``bench_failure_state``），修量具文件或换 plan 即换身份清账——烧候选之前
+# 给满修复机会，与 ``done_with`` 同一条"只数当前这一份"纪律。
+# 弃候选的**正常出口**是教过的产物门（tuning_result build_failed=true），
+# 不是计数器。4 只是兜底：窗停派后按构造到不了 4——强派路径（--unblock
+# 恢复、并发排队越过 pending 闸）绕过停派时，第 4 败烧候选兜底，不让
+# 量具坏死的候选在强派下无限空转。与本窗并行的还有 ``MAX_KIND_FAILURES``
+# （按 codeid 分段的原始失败行数、error_class 无关）：量具修错（非修对）
+# 时第 3 笔原始失败先撞它交人工——不与本窗冲突，恰好给"修了几次仍坏"
+# 兜底；量具修对即成功不累计，主路径不受影响
+BENCH_FAILURES_TO_WINDOW = 2
+BENCH_FAILURES_TO_REJECT = 4
+
+# 任务表 ``error_class`` 列里基准命令类失败的值（执行器 ``executors/base.py``
+# 的 ``ERROR_BUILD``）。此处复写而不是导入：om 是纯函数层，导入执行器会成环；
+# 列值是落库契约，两侧必须同值
+BENCH_ERROR_CLASS = "build_failed"
+
+# 量具文件指纹读入上限：声明出的脚本是小文件，上限只防病态声明把对账读成
+# 全盘扫描
+BENCH_FILE_MAX_BYTES = 4 * 1024 * 1024
 
 
 def state_digest(state: Any) -> str:
@@ -664,12 +692,16 @@ def decide_next_op_state(inputs: dict[str, Any]) -> OpDecision | None:
 def _op_baseline(inputs: dict[str, Any]) -> OpDecision | None:
     """OP_BASELINE → OP_PROFILE / REJECT：OT-1、OT-2。
 
-    ``build_failed`` 由协调器从任务表数出（当前候选的 ``op.baseline`` 连续
-    ``BUILD_FAILURES_TO_REJECT`` 次 ERROR_BUILD 失败——基准命令非零退出）：算子
-    本身跑不起来时早停换次候选，不烧完重试预算再交人工。原先这里还读
-    ``build_ok`` / ``engineering_tests_pass`` 两个无人写的键——前者是本键的否定式
-    冗余，后者设想的"基线前工程正确性全集"没有执行器产它（读一个没人写的键，
-    恒走默认即恒放行），均已拔除。
+    ``build_failed`` 由协调器从任务表数出（当前候选的 ``op.baseline`` 在**同一
+    量具身份**下连败满 ``BENCH_FAILURES_TO_REJECT`` 次——基准命令非零退出）：
+    量具自爆先经两连败开窗（``op_bench_window`` 停派等修，见 ``pending_proposal``
+    与 ``bench_failure_state``），窗停派后按构造到不了四连败——这条是强派路径
+    （--unblock 恢复、并发排队越过 pending 闸）的安全带；弃候选的正常出口是
+    教过的产物门（tuning_result build_failed），量具修复或换 plan 则换身份清账
+    （#51，真机 115 r30 实锤：量具自爆被记成候选判决，11.5% 头号候选白烧）。
+    原先这里还读 ``build_ok`` / ``engineering_tests_pass`` 两个无人写的键——前者
+    是本键的否定式冗余，后者设想的"基线前工程正确性全集"没有执行器产它（读
+    一个没人写的键，恒走默认即恒放行），均已拔除。
     """
     gates = {
         # scope 在**且口径与当前提案一致**：脱节的 scope 是旧量尺，不算建好的基线
@@ -685,7 +717,7 @@ def _op_baseline(inputs: dict[str, Any]) -> OpDecision | None:
             OpReason.REJECT_ENV_OR_BUILD,
             gates,
             inputs,
-            "基准命令连续跑不动——算子本身起不来，换次候选",
+            "基准命令在同一份量具身份下四连败——环境或量具起不来，换次候选",
         )
     if all(gates.values()):
         return _decision(OP_PROFILE, OpReason.BASELINE_READY, gates, inputs)
@@ -1142,6 +1174,35 @@ def pending_proposal(
         )
 
     if state == OP_BASELINE:
+        # 量具自爆窗口（#51，真机 115 r30 实锤）：agent 写的基准脚本一行
+        # kDouble bug 两连败，烧掉 11.5% 头号候选——可基线跑在拨回后的干净
+        # 参考树上，对候选机制证据量为零：量具自爆被记成了候选判决。两连败
+        # 后停派开窗（同键同源：规划器停派与提示词文案都从本函数走），候选
+        # 不烧、轮次不动，把失败尾行与修法递到 agent 面前
+        if inputs.get("op_bench_window"):
+            tails = tuple(inputs.get("op_bench_tails") or ())
+            shown = "\n".join(f"    {t}" for t in tails) or "    （失败行未带错误文本）"
+            return PendingProposal(
+                action="op.plan",
+                missing=("修好的量具（基准命令或其脚本文件）",),
+                why=(
+                    "基准命令在同一份量具身份下两连败：这是量具自爆，不是候选"
+                    "判决——基线跑在拨回后的干净参考树上，对候选机制证据量为零，"
+                    "候选与轮次都不动，控制面停派等你修量具。最近两笔失败的末行：\n"
+                    f"{shown}\n"
+                    "修法：改 benchmark_command 重提；或修脚本文件——plan 里声明"
+                    " benchmark_files（基准命令调用的脚本路径清单，绝对路径原样、"
+                    "相对路径相对 run 目录），声明后修文件即换量具身份、连败账"
+                    "自动清，不用重提 op.plan，下一 tick 自动重派基线。身份一变"
+                    "旧账即清；环境侧自愈（命令与文件都没坏过）要重试的，给 plan"
+                    "加 benchmark_files 声明或任何内容变化后重提——与 plan 拒收"
+                    "同一条内容键纪律，原样重提同一份 plan 不清账。确认量具修不"
+                    "好、要跳过本候选换次候选的：把 tuning_result.json"
+                    "（build_failed=true，九字段按 handoff 契约）写进 "
+                    "round-<轮号>/tuning/ 后 SUBMIT_RESULT 登记，控制面据此转"
+                    "次候选"
+                ),
+            )
         missing: list[str] = []
         if not plan.get("benchmark_command"):
             missing.append("benchmark_command")
@@ -1278,3 +1339,121 @@ def active_plan_refusal(
         # 最新一条拒收针对的是旧内容：已解除
         return None
     return None
+
+
+def bench_failure_state(
+    rows: Any, plan_path: Any, op: str, *, round_no: int
+) -> dict[str, Any] | None:
+    """算量具身份与它名下的基准连败账（#51；协调器 ``_op_facts`` 与投影 ``_pending`` 调）。
+
+    入：``rows`` 失败任务行（``store.tasks_by_state("failed")`` 的原始返回）、
+    ``plan_path`` 当前 plan.json 的路径、``op`` 当前候选算子名、``round_no`` 轮号。
+    出：plan 可读时为 ``{"gauge": {"plan": …, "tool": …}, "strikes": n,
+    "window": bool, "reject": bool, "tails": (…)}``；plan 不在时为 None。
+
+    量具身份是**纯内容键**：plan.json 全文摘要＋``benchmark_files`` 声明出的
+    量具文件指纹。不比时间戳——与 ``active_plan_refusal`` 同一条纪律，事件与
+    提案各写各的，时钟对不齐时"先后"这个依据本身会说谎，内容摘要没有这个
+    问题。连败账只数身份对得上的失败行（派发时把本函数算出的身份盖进
+    op.baseline 任务 params 的 ``bench_gauge``），修量具文件或换 plan 即换
+    身份、旧账即清。**无章的失败行（装刀前派发的旧行）不匹配任何身份**——
+    装机后干净起账。
+
+    ``window``（≥ ``BENCH_FAILURES_TO_WINDOW``）：停派并渲染"修量具"等待项
+    （``pending_proposal`` 的 OP_BASELINE 分支同源消费），候选不烧、轮次
+    不动。``reject``（≥ ``BENCH_FAILURES_TO_REJECT``）：强派路径绕过停派的
+    安全带（窗停派后按构造到不了 4），弃候选的正常出口是教的产物门
+    （tuning_result build_failed），REJECT_ENV_OR_BUILD 换次候选。**两处
+    调用方必须共用本函数**：协调器据它冻结事实、投影据它渲染在等什么，各写
+    一份会漂成"规划器停派而提示词说等新提案"——那种不一致不报错。
+    """
+    import hashlib
+    import json
+
+    from pathlib import Path
+
+    path = Path(plan_path)
+    try:
+        plan_bytes = path.read_bytes()
+    except OSError:
+        # plan 都不在了：身份无从键控，缺参门自会要新提案
+        return None
+    gauge = {
+        "plan": hashlib.sha256(plan_bytes).hexdigest(),
+        "tool": _bench_tool_fingerprint(_json(path) or {}, path.parents[3]),
+    }
+
+    strikes = 0
+    matched: list[dict] = []
+    for row in rows or []:
+        if int(row.get("round_no") or 0) != round_no:
+            continue
+        if row.get("kind") != "op.baseline":
+            continue
+        if row.get("error_class") != BENCH_ERROR_CLASS:
+            continue
+        try:
+            params = json.loads(row.get("params_json") or "{}")
+        except ValueError:
+            continue
+        if not isinstance(params, dict):
+            continue
+        if str(params.get("op") or "") != op:
+            continue
+        if params.get("bench_gauge") != gauge:
+            continue
+        strikes += 1
+        matched.append(row)
+
+    # 尾行取最近两笔（ISO 时间戳同格式，字典序即时序），只给最后一行非空文本
+    # ——kDouble 现场里 ERROR02007 的 RuntimeError 恰在末行，报错头反而没用
+    matched.sort(key=lambda r: str(r.get("finished_at") or r.get("created_at") or ""))
+    tails = tuple(error_tail(r.get("error")) for r in matched[-2:] if r.get("error"))
+    return {
+        "gauge": gauge,
+        "strikes": strikes,
+        "window": strikes >= BENCH_FAILURES_TO_WINDOW,
+        "reject": strikes >= BENCH_FAILURES_TO_REJECT,
+        "tails": tails,
+    }
+
+
+def error_tail(error: Any) -> str:
+    """入：任务表 ``error`` 列文本。出：最后一个非空行，超长截断（提示词要的是病灶，不是全文）。"""
+    lines = [ln.strip() for ln in str(error).splitlines() if ln.strip()]
+    tail = lines[-1] if lines else "（失败行未带错误文本）"
+    return tail if len(tail) <= 200 else tail[:197] + "…"
+
+
+def _bench_tool_fingerprint(plan: dict[str, Any], base_dir: Any) -> str:
+    """入：``plan``（benchmark_files 声明在其中）、``base_dir`` 相对路径的锚（run 目录）。出：指纹串。
+
+    未声明（或声明了空清单）＝固定值 ``undeclared``：修量具文件不换身份、不清
+    连败账，须改命令重提 plan——开窗文案把这条讲明。声明了＝各文件内容摘要按
+    声明序拼合；文件不在＝缺席标记（缺席与在场内容可区分：脚本后来落盘也换
+    身份）。派发与对账从同一份 plan 出发，解析规则只有一条：绝对路径原样、
+    相对路径相对 run 目录。
+    """
+    import hashlib
+
+    from pathlib import Path
+
+    declared = plan.get("benchmark_files")
+    if not isinstance(declared, list) or not declared:
+        return "undeclared"
+    parts: list[str] = []
+    for name in declared:
+        if not isinstance(name, str) or not name.strip():
+            parts.append("invalid")
+            continue
+        target = Path(name)
+        if not target.is_absolute():
+            target = Path(base_dir) / target
+        try:
+            with target.open("rb") as fh:
+                data = fh.read(BENCH_FILE_MAX_BYTES)
+        except OSError:
+            parts.append(f"absent:{name}")
+            continue
+        parts.append(hashlib.sha256(data).hexdigest())
+    return ";".join(parts)

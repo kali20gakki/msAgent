@@ -276,6 +276,73 @@ def test_carried_pool_renders_reject_provenance_and_ready_pendings(tmp_path):
     assert "round-2/hotspots.json" in text
 
 
+def test_carried_env_or_build_rejection_renders_the_failure_tail(tmp_path):
+    """env_or_build 结转条目渲染失败末行与复活指引（#51）。
+
+    真机 AT round-3 实测零语义追究：标签躺在它读过的池条目里而渲染面没有
+    ——证据不在渲染面＝不存在。渲染必须把病灶末行与「量具修好即新证据」
+    一起给，复活判断才有据可依。
+    """
+    hotspots = {
+        "round": 2,
+        "non_operator": False,
+        "candidates": [
+            {
+                "op": "demo_op",
+                "source": "vllm-ascend",
+                "dsl": "triton",
+                "status": "exhausted",
+                "score_pct": 11.5,
+                "rejected_in_round": 1,
+                "reject_reason": "reject_env_or_build",
+                "reject_detail": "RuntimeError: ERR02007 kDouble not supported",
+                "source_path": "/src/demo.py",
+                "shapes_topn": [["8,157", "int64"]],
+            }
+        ],
+    }
+    run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots, round_no=2)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    text = render_role(proj, "analyst")
+    assert "第 1 轮调优后被拒：reject_env_or_build" in text
+    assert "失败尾行：RuntimeError: ERR02007 kDouble not supported" in text
+    # 软闸的证据定义扩到量具侧：修好量具即新证据，复活配方随渲染给出
+    assert "量具修好" in text
+    assert "benchmark_files" in text
+
+
+def test_pending_proposal_renders_the_gauge_window():
+    """量具自爆窗的等待项（#51）：说破「自爆非判决」、带失败末行与修法。
+
+    规划器停派与提示词文案同一函数——窗开时两边都在等修量具，等的东西
+    必须长一个样；缺 benchmark_command 的缺参分支不得抢先（窗是更具体
+    的等待，先说窗）。
+    """
+    pending = om.pending_proposal(
+        {
+            "op_state": om.OP_BASELINE,
+            "op_plan": {
+                "benchmark_command": ["python", "bench.py"],
+                "timing_regex": r"kernel_avg_us=([0-9.]+)",
+            },
+            "op_bench_window": True,
+            "op_bench_tails": (
+                "RuntimeError: ERR02007 kDouble not supported",
+            ),
+        },
+        bound_analyzed=False,
+    )
+    assert pending is not None
+    assert pending.action == "op.plan"
+    assert pending.missing == ("修好的量具（基准命令或其脚本文件）",)
+    assert "量具自爆" in pending.why
+    assert "ERR02007" in pending.why
+    assert "benchmark_files" in pending.why
+    # 教的放弃通道：量具修不好时走产物门换次候选，窗不能是死等
+    assert "tuning_result" in pending.why
+    assert "build_failed" in pending.why
+
+
 def test_projection_surfaces_schema_errors_of_existing_product(tmp_path):
     """产物已落回但不合规时，投影带上具体字段错误。
 

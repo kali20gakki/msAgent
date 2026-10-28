@@ -553,6 +553,11 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                     # 基准命令与耗时读法由提案给（harness 是项目特有的），执行权在
                     # 控制面。result_saver 只记录不测量，故这几项缺了就建不了基线
                     "benchmark_command": plan.get("benchmark_command"),
+                    # 量具身份章（#51）：冻结侧同一份（``om.bench_failure_state``
+                    # 算出、经 ``_OP_PLANNER_KEYS`` 白名单到派发层）——失败行按
+                    # 它归连败账，修量具文件或换 plan 即换章清账。执行器不消费
+                    # 它，纯审计键
+                    "bench_gauge": context.inputs.get("op_bench_gauge"),
                     "timing_regex": plan.get("timing_regex"),
                     "timing_json_field": plan.get("timing_json_field"),
                     # 收益方向随口径一起派：耗时类（lower）是缺省，吞吐/带宽类必须

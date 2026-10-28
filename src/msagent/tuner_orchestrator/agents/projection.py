@@ -324,6 +324,7 @@ def _pending(
 
     analyzed = False
     refusal = None
+    bench = None
     if store is not None:
         analyzed = any(
             row.get("kind") == "op.bound_analyze"
@@ -337,6 +338,16 @@ def _pending(
             refusal = om.active_plan_refusal(
                 store.events(event_type="op_plan_refused"),
                 plan_path,
+                round_no=round_no,
+            )
+            # 量具自爆窗口（#51）同一条纪律：协调器 ``_op_facts`` 与这里共用
+            # ``om.bench_failure_state``，规划器停派读冻结值、这里读盘上现场
+            # ——漏了它，agent 在量具两连败时收不到「在等什么」，停泊文案与
+            # 提示词各说各话
+            bench = om.bench_failure_state(
+                store.tasks_by_state("failed"),
+                plan_path,
+                op,
                 round_no=round_no,
             )
 
@@ -354,6 +365,8 @@ def _pending(
             "op_refusal": refusal,
             "op_msopprof_present": present,
             "op_profile_has_pipe_csv": has_pipe,
+            "op_bench_window": bool(bench and bench["window"]),
+            "op_bench_tails": tuple(bench["tails"]) if bench else (),
         },
         bound_analyzed=analyzed,
     )
@@ -458,7 +471,8 @@ def _candidate(raw: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
     摘要附结转标记（#32）：``rejected_in_round`` / ``reject_reason`` 只在换轮
     结转标过的条目上出现，``located`` 只在已定位的条目上出现——提示词据此告诉
     AT 会话哪条是被拒结转（状态词之外还有"哪轮、为何"）、哪条已带着源码定位
-    不必重跑 locate。
+    不必重跑 locate。env_or_build 弃掉的还带 ``reject_detail``（基准失败末行，
+    #51）——真机实锤：证据不在渲染面＝不存在。
     """
     summary: dict[str, Any] = {
         "op": raw.get("op"),
@@ -470,6 +484,8 @@ def _candidate(raw: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
     if raw.get("rejected_in_round") is not None:
         summary["rejected_in_round"] = raw.get("rejected_in_round")
         summary["reject_reason"] = raw.get("reject_reason")
+        if raw.get("reject_detail"):
+            summary["reject_detail"] = raw.get("reject_detail")
     if raw.get("source_path"):
         summary["located"] = True
     if not full:
