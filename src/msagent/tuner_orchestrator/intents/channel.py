@@ -138,7 +138,26 @@ class IntentChannel:
         )
         if result.task is not None:
             self.pending.append(result.task)
-        return _as_dict(result)
+        answer = _as_dict(result)
+        # 预检回执（真机 1.95 三连拒）：登记回执只说「已登记」，schema 错误要等
+        # 收工后的 handoff 才暴露——反馈环慢一整轮，三个 attempt 全是「收工了
+        # 才知道错」。放行权仍在阶段谓词（登记不判合规的设计不变），这里只是
+        # 把收口校验会说的话**当场**先说一遍：warning 正交于接纳，agent 同会话
+        # 即可改文件重提，不必烧一次调起
+        if result.accepted and str(intent_type) == im.SUBMIT_RESULT:
+            errors = self._product_schema_errors(
+                str(intent.payload.get("artifact_type") or "")
+            )
+            if errors:
+                prefix = answer.get("warning") or ""
+                answer["warning"] = (
+                    (prefix + " " if prefix else "")
+                    + f"预检：刚登记的产物有 {len(errors)} 项不合规，收口门禁会"
+                    "拒收——当场改当场重提，不要收工："
+                    + "；".join(errors[:3])
+                    + (f" 等 {len(errors) - 3} 项" if len(errors) > 3 else "")
+                )
+        return answer
 
     def _op_state(self) -> str | None:
         """出：当前算子子状态；非算子调优阶段或读不到时为 None。
@@ -181,6 +200,32 @@ class IntentChannel:
             return [f"{rel} 不是合法 JSON：{exc}"]
         errors, _ = schema.validate_tuning_result(data, path=rel, round_no=self.round_no)
         return [str(e) for e in errors] or None
+
+    def _product_schema_errors(self, artifact_type: str) -> list[str] | None:
+        """出：本阶段回传产物按收口校验器预检的错误清单；合规或文件不在为 None。
+
+        与 :meth:`_rejected_product_errors` 的差别：那个查冻结门的通道态（只有
+        OPERATOR_TUNING），这个对任何阶段的**回传产物**都跑一遍收口同款校验
+        （validate_product 与 handoff 收口同一份契约表，不另立口径）。只认
+        artifact_type 与本阶段回传产物对上的提交——bound_verdict 等中间产物
+        不预检（它们没有收口校验器，警告它们等于答非所问）。文件不在不预检：
+        登记了但还没落盘归阶段谓词管，预检不抢这个语义。
+        """
+        from msagent.tuner_orchestrator.phases import handoff
+
+        template = handoff.HANDOFF_PRODUCTS.get(self.phase, ("", None, None))[0]
+        if not template or im.ARTIFACT_TYPES.get(artifact_type) != template:
+            return None
+        rel = template.format(round=self.round_no)
+        path = self.run_dir / rel
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except OSError:
+            return None
+        except json.JSONDecodeError as exc:
+            return [f"{rel} 不是合法 JSON：{exc}"]
+        errors, _ = handoff.validate_product(self.phase, data, path=rel, round_no=self.round_no)
+        return errors or None
 
     def take_pending(self) -> list[Task]:
         """出：取走并清空待派发任务列表（协调器调用）。"""

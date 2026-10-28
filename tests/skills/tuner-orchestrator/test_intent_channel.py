@@ -272,6 +272,67 @@ def test_channel_freezes_proposals_until_the_product_is_fixed(run):
     assert second["accepted"] is True
 
 
+def test_submit_receipt_warns_of_schema_errors_on_the_spot(run):
+    """登记回执当场预检：收口校验会说的话先说一遍（真机 1.95 三连拒）。
+
+    三个 attempt 全是「收工了才知道错」——登记回执只说已登记，schema 错误要等
+    收工后的 handoff 才暴露，反馈环慢一整轮（每慢一轮烧一次调起）。预检把
+    错误清单装进 warning（正交于接纳——放行权仍在阶段谓词），agent 同会话
+    改文件重提即可闭环。
+    """
+    run_dir, store = run
+    tuning_dir = run_dir / "round-1" / "tuning"
+    tuning_dir.mkdir(parents=True, exist_ok=True)
+    product = tuning_dir / "tuning_result.json"
+    channel = ich.IntentChannel(
+        run_dir, store, phase=pm.OPERATOR_TUNING, round_no=1
+    )
+    submit = {
+        "artifact_type": "tuning_result",
+        "path": "round-1/tuning/tuning_result.json",
+    }
+    # 嵌套形态（1.95 attempt 1/3 同款）：登记成功，但回执当场说破会拒收
+    product.write_text(
+        json.dumps({"round": 1, "operator": {"name": "demo_op"}}),
+        encoding="utf-8",
+    )
+    answer = channel.emit(im.SUBMIT_RESULT, submit)
+    assert answer["accepted"] is True
+    assert "预检" in answer["warning"]
+    assert "收口门禁会拒收" in answer["warning"]
+    assert "当场改当场重提" in answer["warning"]
+
+    # 同会话补合规重提：warning 消失——闭环不再跨调起
+    product.write_text(
+        json.dumps(
+            {
+                "round": 1,
+                "op": "demo_op",
+                "converged": True,
+                "build_failed": False,
+                "precision_pass": True,
+                "op_speedup_pct": 8.5,
+                "gain_threshold_pct": 5.0,
+                "critic_verdict": "approve",
+                "comparison": "round-1/tuning/demo_op/comparison.md",
+            }
+        ),
+        encoding="utf-8",
+    )
+    clean = channel.emit(im.SUBMIT_RESULT, submit)
+    assert clean["accepted"] is True
+    assert "warning" not in clean
+
+    # 非回传产物不预检：bound_verdict 没有收口校验器，警告它等于答非所问
+    (tuning_dir / "bound.json").write_text("{}", encoding="utf-8")
+    other = channel.emit(
+        im.SUBMIT_RESULT,
+        {"artifact_type": "bound_verdict", "path": "round-1/tuning/bound.json"},
+    )
+    assert other["accepted"] is True
+    assert "warning" not in other
+
+
 def test_a_closed_state_refuses_before_the_action_catalog_does(run):
     """收口态的提案先撞子状态门，不撞目录门（#30）。
 
