@@ -29,7 +29,11 @@ from langchain_core.messages import SystemMessage
 
 import msagent.agents.factory as factory_module
 from msagent.agents.context import RetryNotice
-from msagent.agents.factory import AgentFactory, _SystemMessageMiddleware
+from msagent.agents.factory import (
+    AgentFactory,
+    _DEFAULT_MODEL_RETRY_ON_EXCEPTIONS,
+    _SystemMessageMiddleware,
+)
 from msagent.middlewares.model_retry import LoggingModelRetryMiddleware
 
 
@@ -557,6 +561,30 @@ def test_build_model_retry_middleware_should_use_default_streaming_whitelist_whe
     assert isinstance(middleware, LoggingModelRetryMiddleware)
     assert middleware.max_retries == 4
     assert middleware.on_failure == "error"
+
+
+def test_default_model_retry_whitelist_covers_openai_timeout() -> None:
+    """默认白名单须含 openai 的超时/连接异常——openai SDK 自包异常体系。
+
+    真机 1.95：编辑会话后期大上下文单请求超时，SDK 重试全超后
+    openai.APITimeoutError 抛给 middleware，而白名单只有 httpx/asyncio 两项
+    （APITimeoutError 不是它们的子类）——不重试直接穿透杀会话，30 分钟
+    零产出。ModelRetryConfig.retry_on 的 description 举的例子恰是
+    openai.APITimeoutError，默认列表此前不含自己文档举的例子。
+    """
+    import openai
+
+    names = set(_DEFAULT_MODEL_RETRY_ON_EXCEPTIONS)
+
+    assert "openai.APITimeoutError" in names
+    assert "openai.APIConnectionError" in names
+
+    resolved = AgentFactory(llm_factory=_DummyLLMFactory())._resolve_retry_on_exceptions(
+        list(_DEFAULT_MODEL_RETRY_ON_EXCEPTIONS)
+    )
+    assert resolved is not None
+    assert openai.APITimeoutError in resolved
+    assert openai.APIConnectionError in resolved
 
 
 def test_build_model_retry_middleware_should_return_none_when_disabled() -> None:

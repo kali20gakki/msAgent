@@ -43,7 +43,9 @@ retry:
   model:
     enabled: true
     max_retries: 5
-    timeout: 300.0
+    # 不钉 timeout：回落 LLMConfig.request_timeout_seconds（config.llms.yml
+    # 用户级可调）——此处显式 300.0 会盖掉用户级调参，编辑类会话（重上下文）
+    # 后期单请求超 300s 时用户无从放宽（真机 1.95 两发超时阵亡于此）
   tool:
     enabled: true
     max_retries: 3

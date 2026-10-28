@@ -44,7 +44,8 @@ retry:
   model:
     enabled: true
     max_retries: 5
-    timeout: 300.0
+    # 不钉 timeout：回落 LLMConfig.request_timeout_seconds（用户级 config.llms.yml
+    # 可调）——显式值会盖掉用户级调参（与 TunerOperator 同款修法）
   tool:
     enabled: true
     max_retries: 3

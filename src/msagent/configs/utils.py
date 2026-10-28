@@ -59,7 +59,17 @@ def _migrate_items(items: list[dict], config_class: type[VersionedConfig], file_
 
     for item in items:
         item = _resolve_config_item_version(item, latest_version)
-        current_version = item.get("version", "0.0.0")
+        # 缺 version 键的条目按最新处理、不跑迁移：迁移的 default 填充会把整段
+        # 默认值写进数据（AgentConfig 2.4.0 段的 default_retry 即是），validate
+        # 后这些键全进 fields_set——用户级 override 的最小补丁被当"显式写全"，
+        # 合并层（registry._overlay_model）按显式键覆盖包内，继承被填充值顶掉；
+        # 且迁移结果写回用户文件，最小补丁被改写成全量冻结（真机 1.95：
+        # override 不写 version → 首读触发迁移 → max_retries 被填 3 盖掉包内
+        # 继承的 5）。带真实旧版本串的旧文件不受影响——迁移照跑。
+        if "version" not in item:
+            migrated_items.append(item)
+            continue
+        current_version = item["version"]
 
         if pkg_version.parse(current_version) < pkg_version.parse(latest_version):
             migrated_item = config_class.migrate(item, current_version)

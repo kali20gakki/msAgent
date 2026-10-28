@@ -78,6 +78,14 @@ _SEARCH_TOOL_NAME_KEYWORDS = ("search", "web_search")
 _SEARCH_TOOL_DESCRIPTION_KEYWORDS = ("search", "web", "internet", "query")
 _THIRD_PARTY_PROMPTS_PATCHED = False
 _DEFAULT_MODEL_RETRY_ON_EXCEPTIONS = (
+    # openai SDK 自包异常体系：APITimeoutError/APIConnectionError 不是 httpx
+    # 异常的子类——白名单漏它们时 mid-stream 超时穿透 middleware 直杀会话
+    # （真机 1.95：编辑会话后期大上下文单请求超时，SDK 5 次重试全超后
+    # APITimeoutError 穿透，30 分钟会话零产出阵亡）。ModelRetryConfig.retry_on
+    # 的 description 举的例子恰是 openai.APITimeoutError——默认列表此前不含
+    # 自己文档举的例子
+    "openai.APITimeoutError",
+    "openai.APIConnectionError",
     "httpx.ReadTimeout",
     "asyncio.TimeoutError",
 )
