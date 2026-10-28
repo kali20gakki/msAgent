@@ -991,7 +991,16 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 控制面不猜读法），payload 记判据口径，两类结论在档案里可辨
     accuracy_regex = params.get("accuracy_regex")
     if accuracy_regex is not None:
-        matched = re.search(str(accuracy_regex), out or "")
+        # 兼搜 stdout 与 stderr（真机 27B 装机后实测：gen_aisbench_cmd.py 的
+        # stdout 只有固定三行无成败区分，ais_bench 的读数/Traceback/进度条全走
+        # stderr——gen 无 capture 走继承通道，落进这里的 err。判读器静态写死搜
+        # 哪条流，与"读法可选"犯的是同一种猜：pytest 汇总行在 stdout、aisbench
+        # 完成标记在 stderr，控制面分不出命令形态，regex 在两条流上任一命中即
+        # 视为测到读数。只搜一条流的后果比假 pass 更糟——真成功也永远 failed，
+        # 直接锁死
+        matched = re.search(str(accuracy_regex), out or "") or re.search(
+            str(accuracy_regex), err or ""
+        )
         verdict_basis = "exit_code+accuracy_regex"
         if returncode == 0 and matched is None:
             return failed(

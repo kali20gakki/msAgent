@@ -1373,12 +1373,13 @@ def test_accuracy_runs_a_string_command_through_the_shell(tmp_path):
 class RegexBenchScripts(FakeScripts):
     """回退出码 0 与一段不含精度读数的输出——真机 27B 的服务未起形态。"""
 
-    def __init__(self, stdout: str = "aisbench exited normally\n") -> None:
+    def __init__(self, stdout: str = "aisbench exited normally\n", stderr: str = "") -> None:
         super().__init__()
         self.stdout = stdout
+        self.stderr = stderr
 
     def _executor(self, command, *, cwd, env, timeout):
-        return 0, self.stdout, ""
+        return 0, self.stdout, self.stderr
 
 
 def test_accuracy_with_regex_fails_when_the_reading_is_absent(tmp_path):
@@ -1459,6 +1460,45 @@ def test_accuracy_with_regex_passes_when_the_reading_matches(tmp_path):
         )
     )
     assert payload["verdict_basis"] == "exit_code+accuracy_regex"
+
+
+def test_accuracy_regex_matches_the_reading_on_stderr(tmp_path):
+    """读数在 stderr 也命中——判读器不猜命令把输出写进哪条流。
+
+    真机 27B 装机后实测（97f8007 版只搜 stdout 的后果）：gen_aisbench_cmd.py
+    的 stdout 只有固定三行无成败区分，ais_bench 的读数/Traceback/进度条全走
+    stderr——只搜 stdout 的话真成功也永远 failed，比假 pass 更糟（假 pass 还
+    能靠 report 层兜底，锁死没有任何兜底）。pytest 汇总行在 stdout、aisbench
+    完成标记在 stderr，regex 在两条流上任一命中即测到读数。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=RegexBenchScripts(
+            stdout="[exec] ais_bench --port 8003\n",
+            stderr="INFO ... 10 requests done\nInference tasks completed\n",
+        ),
+        http_post=lambda url, timeout: 200,
+    )
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "command": ["python", "gen_aisbench_cmd.py"],
+            "accuracy_regex": "Inference tasks completed",
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    assert result.metrics["accuracy_pass"] is True
 
 
 def test_accuracy_without_regex_keeps_the_exit_code_verdict(tmp_path):
