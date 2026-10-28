@@ -183,22 +183,52 @@ def _tree_has_tracked_changes(deps: ExecutorDeps, tree: str) -> bool:
     return status.is_git and bool(status.modified)
 
 
+def _claimed_edit_tree(deps: ExecutorDeps, claimed: str | None) -> str | None:
+    """核验提案声称的编辑树是否为 agent 自主克隆仓（cann_auto_clone 预授权面）。
+
+    ``cann_auto_clone=true`` 预授权 agent 克隆 CANN 算子源仓，而克隆树路径只有
+    agent 知道（控制面代码里没有它，配置解析的 ``resolved`` 也不含它）——"claimed
+    只核对不采信"的规则理由是"控制面手上已有的事实不让提案复述"，在这第三棵树上
+    前提不成立：这正是控制面**没有**的事实。于是核验后采信，不是盲信——四条全过
+    才收：路径在 run 目录之内（防声称系统目录或别人的工程）、存在、是 git 仓、
+    有已跟踪改动（与 resolved 两树的判据同口径）。克隆后从未动过的仓不会被选中。
+    """
+    if not claimed:
+        return None
+    try:
+        resolved = Path(str(claimed)).resolve()
+        run_root = Path(deps.run_dir).resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(run_root):
+        return None
+    status = tree_status(deps, resolved)
+    if status.is_git and status.modified:
+        return str(resolved)
+    return None
+
+
 def resolve_edit_tree(
     deps: ExecutorDeps, *, claimed: str | None = None
 ) -> tuple[str, str]:
-    """op.edit 的选树：主树优先，**按哪棵树上有改动**在上游仓树上回退。
+    """op.edit 的选树：主树优先，**按哪棵树上有改动**回退上游仓，再核验声称树。
 
-    入：``deps``、``claimed`` 提案声称的工作目录（只核对，不采信）。
+    入：``deps``、``claimed`` 提案声称的工作目录（resolved 两树之外时按
+    :func:`_claimed_edit_tree` 核验采信）。
     出：``(选中的树, 说明)``；说明非空时记入 edit 记录（不判失败）；一棵都取不到
     时树为空串、说明给出原因。
 
     算子 kernel 真身可在上游 vllm 仓（vllm-ascend 只是平台接线层）：编辑落在上游
     时主树在结构上不可能出现该改动——原先单树口径把这种编辑一律判成
     contract_violation"工作树没有任何改动"，而磁盘上明明有与提案逐字节一致的
-    真改动（真机 r25 验出）。选树规则：
+    真改动（真机 r25 验出）。同一形态第三次出现（真机 27B：对 CANN 内置算子，
+    工程仓根本不含被改文件，agent 按 ``cann_auto_clone`` 预授权克隆了算子源仓、
+    编辑真实落上去，而收账面只认 resolved 两棵树——真改动被判空 diff）。选树规则：
 
     - 主树有改动 → 主树（配置了上游仓与否都不影响，与旧口径完全一致）；
     - 主树干净、上游树有改动 → 上游树，说明记下落点在上游；
+    - resolved 两树都干净、声称树核验过（:func:`_claimed_edit_tree`）→ 声称树，
+      说明记下落点在 agent 自主克隆仓；
     - 都干净 → 主树——"干净即失败"的措辞以主树为准；
     - 主树缺失、上游树在 → 上游树；两棵都没有 → 失败，沿用
       :func:`resolve_tree` 的原因。
@@ -224,6 +254,22 @@ def resolve_edit_tree(
         selected, note = fallback, f"只配置了上游仓根（vllm_root）：{fallback}"
     else:
         return "", main_reason
+    if (
+        selected
+        and not _tree_has_tracked_changes(deps, selected)
+        and (claimed_tree := _claimed_edit_tree(deps, claimed)) is not None
+    ):
+        # resolved 两树皆干净而核验过的声称树上有改动：cann_auto_clone 预授权的
+        # 第三棵树。优先级钉在 resolved 树之后——控制面知道的事实先于 agent 的
+        # 声称，两处都有改动时（单变量纪律下已是异常）以 resolved 树为准并由
+        # 下方的不一致说明报出来
+        selected = claimed_tree
+        note = (
+            f"resolved 两树（{main or '主树缺失'}"
+            f"{'、' + fallback if fallback else ''}）干净，编辑落在 agent 自主"
+            f"克隆的仓 {claimed_tree}（cann_auto_clone 预授权面，已核验在 run "
+            "目录内且为带改动的 git 仓）"
+        )
     if claimed and Path(str(claimed)).resolve() != Path(selected).resolve():
         note = (note + "；" if note else "") + (
             f"提案声称在 {claimed} 改动，而控制面核对的树是 {selected}。"

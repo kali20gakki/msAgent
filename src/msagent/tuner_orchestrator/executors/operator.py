@@ -920,11 +920,15 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """跑本轮 patch 的精度全集。
 
     入：``context.task.params`` 需含 ``op``、``edit_round``、``command``（工程自带
-    的精度测试命令）；支持 ``cwd``、``round_no``。
-    出：成功时产物为 ``tuning/<op>/rounds/<i>/accuracy.json``。
+    的精度测试命令）；支持 ``accuracy_regex``（精度读法，来自 op.plan——输出中
+    命中它才算测到了读数）、``cwd``、``round_no``。
+    出：成功时产物为 ``tuning/<op>/rounds/<i>/accuracy.json``，带 ``verdict_basis``
+    记判据口径（``exit_code`` 或 ``exit_code+accuracy_regex``）。
 
     **精度不通过不判任务失败**——那是有效的业务结论，须落盘供子状态机路由（回滚本轮
-    diff 换机制）。任务失败只指"测试没跑成"。
+    diff 换机制）。任务失败只指"测试没跑成"：给了 ``accuracy_regex`` 而退出码 0
+    却无读数（真机 27B：服务未起时 aisbench 外壳照样退出码 0——假 pass 落过
+    events 档案）在此拦下，不落精度结论。
     """
     params: dict[str, Any] = context.task.params
     base = _tuning_dir(deps, params)
@@ -977,9 +981,34 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         timeout=int(params.get("timeout_sec", 3600)),
     )
 
+    # 精度读法（真机 27B：serve 未起、:8003 拒连，aisbench 外壳照样退出码 0——
+    # "pass": true 假阳性落进 events 档案，agent 认知层自己识破而执行层照记）。
+    # 退出码是外壳的，不是结论的；给了 accuracy_regex 的精度命令按"退出码 0
+    # 且输出命中读数"双重判据收账——与 perf 的 timing_regex 同一哲学（perf
+    # 解析不到耗时即 failed，本处此前唯一退化为退出码判据）。不命中是"测试
+    # 没跑成"（failed），不落精度结论——那是测过了才配有的东西。没给
+    # accuracy_regex 时维持退出码判据（工程测试集形态——pytest 汇总行自证，
+    # 控制面不猜读法），payload 记判据口径，两类结论在档案里可辨
+    accuracy_regex = params.get("accuracy_regex")
+    if accuracy_regex is not None:
+        matched = re.search(str(accuracy_regex), out or "")
+        verdict_basis = "exit_code+accuracy_regex"
+        if returncode == 0 and matched is None:
+            return failed(
+                "精度命令退出码 0 但输出中未见精度读数（accuracy_regex 未命中）"
+                "——测试没有跑成，不得记精度结论。真机 27B 形态：推理服务未起时"
+                "外壳照样退出码 0（假 pass 已落过档案）。先核服务在不在、精度命令"
+                "打的输出形态是否与 accuracy_regex 相符",
+                ERROR_CONTRACT,
+            )
+        passed = returncode == 0 and matched is not None
+    else:
+        verdict_basis = "exit_code"
+        passed = returncode == 0
     payload = {
-        "pass": returncode == 0,
+        "pass": passed,
         "exit_code": returncode,
+        "verdict_basis": verdict_basis,
         "measured_diff_sha256": measured_diff_sha256,
         "command": [str(item) for item in argv],
         "stdout_tail": (out or "")[-4000:],
@@ -991,9 +1020,21 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     rel = (round_dir / "accuracy.json").relative_to(deps.run_dir).as_posix()
     return succeeded(
         artifacts=[artifact(rel, "op_accuracy")],
-        metrics={"accuracy_pass": payload["pass"], "exit_code": returncode},
+        metrics={
+            "accuracy_pass": payload["pass"],
+            "exit_code": returncode,
+            "verdict_basis": verdict_basis,
+        },
         evidence=[
-            {"path": rel, "fields": ["pass", "exit_code", "measured_diff_sha256"]}
+            {
+                "path": rel,
+                "fields": [
+                    "pass",
+                    "exit_code",
+                    "verdict_basis",
+                    "measured_diff_sha256",
+                ],
+            }
         ],
     )
 

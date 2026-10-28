@@ -619,6 +619,10 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                     **base,
                     "edit_round": edit_round,
                     "command": command,
+                    # 精度读法同源传下（plan 冻结的 accuracy_regex）：给了它，
+                    # 精度结论按"退出码 0 且输出命中读数"双重判据收——退出码
+                    # 是外壳的不是结论的，服务未起时外壳照样 0（真机 27B 假 pass）
+                    "accuracy_regex": plan.get("accuracy_regex"),
                     # 精度测试路径通常相对工程仓根；不给 cwd 的话 pytest 在控制面的
                     # 工作目录里跑，找不到那个文件而表现为"测试失败"
                     "cwd": plan.get("work_dir") or _repo_root(context),

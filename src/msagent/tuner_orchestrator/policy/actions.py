@@ -448,7 +448,12 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
             "（无据的修正等于换一个错）。记录值会被原样冻进基线口径，错了三处同错。"
             "另有两对条件必填：给了 accuracy_command 就要给 accuracy_covers"
             "（从测试入口到被改符号的调用链——测试存在不等于它测到你改的那段）；"
-            "给了 benchmark_command 就要给耗时读法。缺精度命令时精度那一步不会被"
+            "给了 benchmark_command 就要给耗时读法。"
+            "**精度命令的输出可读出精度读数时一并给 accuracy_regex**（正则，命中"
+            "输出即视为测到了读数）：精度结论按「退出码 0 且输出命中」双重判据收账"
+            "——退出码是外壳的不是结论的，推理服务未起时外壳照样退出码 0（假 pass"
+            "落过档案）；命令打在推理服务上（如 aisbench）时这条尤其必给，纯工程"
+            "测试集（pytest 自证汇总行）可不给。缺精度命令时精度那一步不会被"
             "规划，而算子级收益判不了。**读出来的是吞吐/带宽类读数（越大越好）时"
             "必须显式给 timing_direction=higher**——缺省按耗时（越小越好）算，"
             "方向错了整场收益判定颠倒而每一步都不报错。换了基准口径（命令、读法或"
@@ -490,10 +495,15 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         runtime_min=15.0,
         # 原描述写着"文件写入限 worktree 租约内"——那个 worktree 不存在（批次 4 查明，
         # 定形为工程仓原地改 + 可靠撤销）。本描述会渲染进可提案动作清单，故必须说
-        # 真话：改动落哪、谁生成 diff、怎么回退
+        # 真话：改动落哪、谁生成 diff、怎么回退。第三棵树（cann_auto_clone 预授权的
+        # 算子源仓）也要说：对 CANN 内置算子工程仓不含被改文件，agent 克隆仓上的
+        # 真实编辑曾被收账面判成空 diff（真机 27B）——收账范围扩到核验后的 work_dir，
+        # 但 agent 得先知道要在 work_dir 里报路径
         description=(
             "单变量 patch：改动落在工程仓原地（控制面从那棵树 git diff 生成本轮"
-            " patch，并据它回退；写入非优化改动的文件会混进 patch 与回退范围）"
+            " patch，并据它回退；写入非优化改动的文件会混进 patch 与回退范围）。"
+            "改动落在自己按 cann_auto_clone 预授权克隆的算子源仓时，须在 work_dir "
+            "报那棵仓的路径（在 run 目录内）——控制面核验后从那里收 diff"
         ),
         side_effects=("workspace_write",),
         resources=("worktree",),

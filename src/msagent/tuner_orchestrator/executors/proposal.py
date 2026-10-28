@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -446,6 +447,26 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "它会照样全绿而改动未被覆盖。请给出从测试入口到被改符号的调用链",
             ERROR_CONTRACT,
         )
+    # 精度读法与耗时读法同一条纪律：退出码是外壳的，不是结论的（真机 27B：
+    # serve 未起、:8003 拒连，aisbench 外壳照样退出码 0——"pass": true 假阳性
+    # 落进 events 档案）。给了 accuracy_regex 的精度命令按"退出码 0 且输出
+    # 命中读数"双重判据收账；孤立的 regex（没有精度命令）编译了也没处用
+    accuracy_regex = params.get("accuracy_regex")
+    if accuracy_regex is not None and not params.get("accuracy_command"):
+        return failed(
+            "给了 accuracy_regex 但没有 accuracy_command——精度读法挂在精度命令"
+            "的输出上，孤立的正则没有可判读的对象",
+            ERROR_CONTRACT,
+        )
+    if accuracy_regex is not None:
+        try:
+            re.compile(str(accuracy_regex))
+        except re.error as exc:
+            return failed(
+                f"accuracy_regex 不是可用的正则（{exc}）——执行器侧编译不了，"
+                "测量时才会炸，损失一轮调起",
+                ERROR_CONTRACT,
+            )
     # 收益方向词表在此拦（基线执行器同款判定）：吞吐/带宽类读数不给 higher，
     # 之后每一步的收益符号都是反的，且不报错
     timing_direction = params.get("timing_direction")
@@ -545,6 +566,9 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "msopprof_args": params.get("msopprof_args"),
         # 容差只能来自工程现有测试：此处只记命令，不替它构造
         "accuracy_command": params.get("accuracy_command"),
+        # 精度读法（与 timing_regex 同位）：精度结论按「退出码 0 且输出命中读数」
+        # 双重判据收账——退出码是外壳的不是结论的（真机 27B 服务未起假 pass）
+        "accuracy_regex": params.get("accuracy_regex"),
         # 该命令为何能覆盖被改实现（调用链/import 链）。缺它则上面已判失败
         "accuracy_covers": params.get("accuracy_covers"),
         # 基准命令与耗时读法：result_saver 只记录不测量，故耗时须由工程自带
@@ -660,8 +684,13 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
        ``vllm_ascend_root``；主树干净而配置的上游仓（``vllm_root``）有改动时选
        上游树——算子 kernel 真身可在上游 vllm 仓，编辑落上游时主树结构上不可能
        出现该改动，单树口径会把真编辑判成"工作树没有任何改动"（真机 r25 验出）。
-       提案给了而不一致只记录、不判失败——真改在别处的话各棵树必然干净，
-       第 3 条会以更准确的措辞拦住，而为一个非必填项判失败只是扣分。
+       resolved 两树都干净时，提案给的 ``work_dir`` 若核验为 run 目录内带改动
+       的 git 仓则采信为第三棵树（``cann_auto_clone`` 预授权的算子源仓——对 CANN
+       内置算子，工程仓根本不含被改文件，控制面又不知道 agent 把它克隆到了哪；
+       真机 27B：真实编辑 +11/-2 落在克隆仓，收账面只认两棵树，真改动被判空
+       diff）。提案路径与选中的树不一致只记录、不判失败——真改在别处的话各棵
+       树必然干净，第 3 条会以更准确的措辞拦住，而为一个非必填项判失败只是
+       扣分。
     2. **diff 从工作树 ``git diff`` 生成**。此前这里把提案里的 ``diff`` 字段直接
        落盘，记下的是它声称改了什么；一份记录着未发生之事的产物比没有产物更糟，
        因为后面每一步都会信它。

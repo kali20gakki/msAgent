@@ -638,6 +638,106 @@ def test_edit_notes_a_work_dir_mismatch_without_failing(deps, repo, tmp_path):
     assert Path(record["tree"]).resolve() == repo.resolve()
 
 
+# ------------------------------------------------- 第三棵树（真机 27B 落点盲区）
+
+
+@pytest.fixture
+def clone_tree(deps) -> Path:
+    """出：run 目录内的第三个干净 git 仓——agent 按 cann_auto_clone 预授权克隆的
+    算子源仓替身（路径形态照真机：``cann-src/ops-nn``）。"""
+    root = Path(deps.run_dir) / "cann-src" / "ops-nn"
+    root.mkdir(parents=True)
+    _git(root, "init", "-q", "-b", "main")
+    (root / "matmul.cpp").write_text("// MatMulNd: route V2\n", encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-qm", "init")
+    return root
+
+
+def test_edit_collects_the_diff_from_a_claimed_clone_tree(deps, repo, clone_tree):
+    """真机 27B 直测：编辑真实落在 agent 自主克隆的算子源仓（+11/-2），收账面只认
+    resolved 两树——真改动被判空 diff contract_violation。
+
+    ``cann_auto_clone`` 预授权了这棵树的存在，路径却只有 agent 知道——"claimed
+    只核对不采信"的前提（控制面已有的事实）在此不成立。核验后采信：在 run 目录
+    内、是 git 仓、有已跟踪改动。
+    """
+    import json
+
+    _resolved(deps, repo)  # 不配上游；主树干净
+    (clone_tree / "matmul.cpp").write_text("// MatMulNd: route V3\n", encoding="utf-8")
+
+    result = _edit(deps, work_dir=str(clone_tree))
+    assert result.ok, result.error
+    written = (
+        deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds" / "1" / "patch.diff"
+    ).read_text(encoding="utf-8")
+    assert "route V3" in written
+    record = json.loads(
+        (
+            deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds" / "1" / "edit.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert Path(record["tree"]).resolve() == clone_tree.resolve()
+    assert "自主克隆" in record["tree_note"]
+    # work_dir 与选中树一致：核验采信，不是位置不符
+    assert "提案声称" not in record["tree_note"]
+
+
+def test_edit_ignores_a_claimed_tree_outside_the_run_dir(deps, repo, tmp_path):
+    """范围约束：声称的树不在 run 目录内（系统目录、别人的工程）不采信。
+
+    核验采信的前提是那棵树在本 run 的地界内——克隆是本 run 的预授权动作，出了
+    地界的"有改动的 git 仓"与本案无关，采信它等于把别处的现场收进本轮 patch。
+    """
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
+    outside = tmp_path / "outside-repo"
+    outside.mkdir()
+    _git(outside, "init", "-q", "-b", "main")
+    (outside / "x.py").write_text("a = 1\n", encoding="utf-8")
+    _git(outside, "add", "-A")
+    _git(outside, "commit", "-qm", "init")
+    (outside / "x.py").write_text("a = 2\n", encoding="utf-8")
+    _resolved(deps, repo)
+
+    result = _edit(deps, work_dir=str(outside))
+    assert not result.ok
+    assert result.error_class == ERROR_CONTRACT
+    assert "没有任何改动" in result.error
+
+
+def test_edit_ignores_a_clean_claimed_clone_tree(deps, repo, clone_tree):
+    """克隆后从未动过的仓不会被选中：核验要求树上有已跟踪改动。
+
+    没有这条核验，一个只被 clone 过的仓也能顶掉"干净即失败"——那会把空 diff
+    洗成合法收账。
+    """
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
+    _resolved(deps, repo)
+    result = _edit(deps, work_dir=str(clone_tree))
+    assert not result.ok
+    assert result.error_class == ERROR_CONTRACT
+
+
+def test_edit_prefers_resolved_trees_over_the_claimed_clone_tree(
+    deps, repo, upstream, clone_tree
+):
+    """优先级：resolved 树先于 agent 声称——两处都有改动时以控制面知道的树为准。
+
+    单变量纪律下两棵树同时有改动已是异常，此时不猜 agent 的落点：主树（或上游树，
+    同一优先序）优先，位置不符由 tree_note 报出来。
+    """
+    _resolved(deps, repo, vllm_root=upstream)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    (clone_tree / "matmul.cpp").write_text("// V3\n", encoding="utf-8")
+
+    result = _edit(deps, work_dir=str(clone_tree))
+    assert result.ok, result.error
+    assert Path(result.metrics["tree"]).resolve() == repo.resolve()
+
+
 # ------------------------------------------------- 落盘位置与同款拦截
 
 

@@ -564,6 +564,40 @@ def test_plan_without_accuracy_command_is_still_accepted(tmp_path):
     assert result.ok and result.metrics["has_accuracy_command"] is False
 
 
+def test_plan_refuses_an_accuracy_regex_without_a_command(tmp_path):
+    """孤立的 accuracy_regex 拒收：读法挂在精度命令的输出上，没有命令就没有可判读的对象。"""
+    result, _ = plan_task(tmp_path, accuracy_regex="accuracy.*=\\s*([0-9.]+)")
+    assert result.ok is False
+    assert "accuracy_command" in (result.error or "")
+
+
+def test_plan_refuses_an_uncompilable_accuracy_regex(tmp_path):
+    """编译不了的正则在门上拒——留到执行器侧才炸，损失的是一整轮调起。"""
+    result, _ = plan_task(
+        tmp_path,
+        accuracy_command=["pytest", "tests/test_x.py"],
+        accuracy_covers="test_x.py 直接导入被改符号",
+        accuracy_regex="([unclosed",
+    )
+    assert result.ok is False
+    assert "可用的正则" in (result.error or "")
+
+
+def test_plan_accepts_a_wellformed_accuracy_regex(tmp_path):
+    """成对的命令+读法+覆盖依据照常收下，regex 记进产物供执行器取用。"""
+    result, run_dir = plan_task(
+        tmp_path,
+        accuracy_command=["aisbench", "--port", "8003"],
+        accuracy_covers="aisbench 全集打在推理服务上，覆盖被改算子的调用路径",
+        accuracy_regex="acc_avg.*=\\s*([0-9.]+)",
+    )
+    assert result.ok, result.error
+    payload = json.loads(
+        (run_dir / "round-1" / "tuning" / OP / "plan.json").read_text(encoding="utf-8")
+    )
+    assert payload["accuracy_regex"] == "acc_avg.*=\\s*([0-9.]+)"
+
+
 def test_plan_refuses_a_dict_without_a_command(tmp_path):
     """msopprof_args 给了字典但缺 command 时在落盘前拒收——没有可执行的内容。
 
@@ -1331,6 +1365,133 @@ def test_accuracy_runs_a_string_command_through_the_shell(tmp_path):
     assert result.ok, result.error
     assert scripts.argv == [["bash", "-c", command]]
     assert result.metrics["accuracy_pass"] is True
+
+
+# ------------------------------------------------- 精度读法：退出码不是结论
+
+
+class RegexBenchScripts(FakeScripts):
+    """回退出码 0 与一段不含精度读数的输出——真机 27B 的服务未起形态。"""
+
+    def __init__(self, stdout: str = "aisbench exited normally\n") -> None:
+        super().__init__()
+        self.stdout = stdout
+
+    def _executor(self, command, *, cwd, env, timeout):
+        return 0, self.stdout, ""
+
+
+def test_accuracy_with_regex_fails_when_the_reading_is_absent(tmp_path):
+    """真机 27B 直测：服务未起、外壳退出码 0、输出里没有读数——不落精度结论。
+
+    退出码是外壳的不是结论的：那发 ``"pass": returncode == 0`` 把假阳性写进了
+    events 档案（agent 认知层自己识破而执行层照记）。给了 ``accuracy_regex``
+    的精度命令按「退出码 0 且输出命中读数」双重判据收账，不命中是"测试没跑成"
+    ——failed、不落 accuracy.json，与 perf 解析不到耗时同款（ERROR_CONTRACT，
+    该改的是读法或命令，重派同参数只是重烧）。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import (
+        ERROR_CONTRACT,
+        ExecutorDeps,
+    )
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=RegexBenchScripts("connection refused on :8003\n"),
+        http_post=lambda url, timeout: 200,
+    )
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "command": ["aisbench", "--port", "8003"],
+            "accuracy_regex": "acc_avg.*=\\s*([0-9.]+)",
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert result.error_class == ERROR_CONTRACT
+    assert "未见精度读数" in (result.error or "")
+    # 不落精度结论：测都没测成，一份 pass 字段都没资格写
+    assert not (run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "accuracy.json").exists()
+
+
+def test_accuracy_with_regex_passes_when_the_reading_matches(tmp_path):
+    """退出码 0 且读数命中 → pass，产物记双重判据口径。"""
+    import json as _json
+
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=RegexBenchScripts("acc_avg = 0.9876  (token-level)\n"),
+        http_post=lambda url, timeout: 200,
+    )
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "command": ["aisbench", "--port", "8003"],
+            "accuracy_regex": "acc_avg.*=\\s*([0-9.]+)",
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    assert result.metrics["accuracy_pass"] is True
+    assert result.metrics["verdict_basis"] == "exit_code+accuracy_regex"
+    payload = _json.loads(
+        (run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "accuracy.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert payload["verdict_basis"] == "exit_code+accuracy_regex"
+
+
+def test_accuracy_without_regex_keeps_the_exit_code_verdict(tmp_path):
+    """没给读法的精度命令维持退出码判据——工程测试集形态（pytest 汇总行自证）。
+
+    控制面静态分不出命令打不打服务（0.5B 线 pytest 不打、27B 线 aisbench 打），
+    故读法可选；两类结论靠 ``verdict_basis`` 在档案里可辨。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=RegexBenchScripts("3 passed in 0.5s\n"),
+        http_post=lambda url, timeout: 200,
+    )
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "command": ["pytest", "tests/test_bincount.py"],
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    assert result.metrics["accuracy_pass"] is True
+    assert result.metrics["verdict_basis"] == "exit_code"
 
 
 def test_accuracy_refuses_a_command_pinned_outside_the_run_cards(tmp_path):

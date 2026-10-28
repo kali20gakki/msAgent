@@ -317,6 +317,40 @@ def test_accuracy_is_planned_with_the_proposed_command(tmp_path):
     ) == ["op.accuracy"]
 
 
+def test_accuracy_task_carries_the_plan_s_accuracy_regex(tmp_path):
+    """精度读法随派发透传——plan 冻结的 accuracy_regex 原样进任务参数。
+
+    判读升级（真机 27B 假 pass）的接线端：执行器只认 task.params，这条链断在
+    派发侧的话 regex 永远是 None，精度结论退回退出码判据而 nobody 报错。
+    """
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_ACCURACY,
+        plan=dict(
+            PLAN_WITH_BENCH,
+            accuracy_command=["aisbench", "--port", "8003"],
+            accuracy_regex=r"acc_avg.*=\s*([0-9.]+)",
+        ),
+    )
+    _baseline_done(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+        )
+        tasks = handlers.plan_tasks(context)
+    finally:
+        coordinator.close()
+    assert [t.kind for t in tasks] == ["op.accuracy"]
+    assert tasks[0].params["accuracy_regex"] == r"acc_avg.*=\s*([0-9.]+)"
+
+
 def test_perf_is_planned_deterministically(tmp_path):
     """性能 microbench 由协调器派——度量主权。"""
     assert planned(tmp_path, op_state=om.OP_PERF) == ["op.perf"]
