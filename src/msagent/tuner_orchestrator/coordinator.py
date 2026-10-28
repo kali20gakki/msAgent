@@ -1126,6 +1126,27 @@ class Coordinator:
         base = f"{phase} 阶段由 AI 会话接管；产物落回 {self.run_dir} 后执行 resume"
 
         errors = list(inputs.get(error_key) or []) if error_key else []
+
+        # 混合通道阶段的等待物由子状态机说了算（真机 1.95 serial 21 停泊记
+        # #48）：下面的 phase 层契约（tuning_result 九字段）只在子机器走到
+        # ACCEPT/REJECT 时才是真实等待；中途停泊（如 bound.json 形态缺位卡在
+        # BOUND_ANALYSIS）时它把现场指向一个要靠测量才能填的产物，而测量恰被
+        # 这次停泊拦住。``om.pending_proposal`` 是规划器与提示词的共同事实源
+        # （停派与文案同键），此处消费同一份——终态停泊时它渲染的 SUBMIT_RESULT
+        # 契约同样从 handoff.required_fields 单源渲染，内容与 phase 层契约一致。
+        # **排在被拒产物反馈之后**：产物已落回而不合规时，真实等待是「修这份
+        # 产物」，此时渲染子机器的下一提案等于把视线从错误清单上引开——真机
+        # 1.95 三连拒烧的就是这条反馈环（收工了才知道错在哪）
+        if phase in handlers.MIXED_PHASES and not errors:
+            pending = self._operator_pending(phase, inputs)
+            if pending is not None:
+                missing = "、".join(pending.missing)
+                return (
+                    f"{base}。此刻在等：{pending.action}（缺：{missing}）\n"
+                    f"{pending.why}\n"
+                    f"  落盘后执行：msagent tuner resume {self.run_dir}"
+                )
+
         if not errors:
             if not product:
                 return base
@@ -1156,6 +1177,28 @@ class Coordinator:
             lines.append(f"  …另有 {omitted} 项同类错误，详见 events.jsonl")
         lines.append(f"  修正后重新执行：msagent tuner resume {self.run_dir}")
         return "\n".join(lines)
+
+    def _operator_pending(
+        self, phase: str, inputs: dict[str, Any]
+    ) -> Any:
+        """出：混合通道阶段此刻在等的提案（停泊文案用，#48）。
+
+        与规划器停派（handlers 各子状态的 ``pending_proposal`` 前置）同键
+        同源。``bound_analyzed`` 与 ``PlanContext.done`` 同一条口径（任务表
+        成功行按阶段/轮号/kind），两处各写一份会漂成「文案说在等 A、规划器
+        停在等 B」——不报错，只会让两边互相等。
+        """
+        from msagent.tuner_orchestrator.phases import op_machine as om
+
+        return om.pending_proposal(
+            inputs,
+            bound_analyzed=any(
+                row.get("phase") == phase
+                and int(row.get("round_no") or 0) == self.machine.round_no
+                and row.get("kind") == "op.bound_analyze"
+                for row in self.store.tasks_by_state("succeeded")
+            ),
+        )
 
     def _handle_idle(self, outcome: TickOutcome) -> TickOutcome:
         """处理空转 tick。

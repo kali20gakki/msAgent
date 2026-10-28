@@ -348,6 +348,69 @@ def test_stale_collection_after_a_new_plan_redispatches(tmp_path):
         coordinator.close()
 
 
+# ------------------------------------------------- 停泊文案说破真实等待
+
+
+def test_operator_tuning_handoff_detail_names_the_real_wait(tmp_path):
+    """混合通道停泊文案渲染子机器此刻的等待项（#48，真机 1.95 serial 21）。
+
+    phase 层契约（tuning_result 九字段）只在子机器走到 ACCEPT/REJECT 时才是
+    真实等待；中途停泊时渲染它，等于把现场指向一个要靠测量才能填的产物——
+    而测量恰被这次停泊拦住。错通道卡在 OP_PROFILE 的停泊该说的是「改
+    msopprof_args 重提 plan」。
+    """
+    import os as _os
+    import time as _time
+
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_PROFILE,
+        plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
+    )
+    _baseline_done(run_dir)
+    tuning = run_dir / "round-1" / "tuning" / OP
+    ms = tuning / "msopprof"
+    ms.mkdir(parents=True, exist_ok=True)
+    (ms / "timeline.csv").write_text("x\n", encoding="utf-8")
+    now = _time.time()
+    _os.utime(tuning / "plan.json", (now - 100, now - 100))
+    _write(
+        run_dir / "state" / "op-r1.json",
+        {"op_state": om.OP_PROFILE, "edit_round": 1, "profile_retries": 1},
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_succeeded(coordinator.store, "op.msopprof", {"op": OP})
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        detail = coordinator._handoff_detail(pm.OPERATOR_TUNING, inputs)  # noqa: SLF001
+        assert "op.plan" in detail
+        assert "msprof op CLI" in detail
+        assert "tuning_result" not in detail
+    finally:
+        coordinator.close()
+
+
+def test_operator_tuning_handoff_detail_keeps_the_terminal_contract(tmp_path):
+    """终态停泊仍给 tuning_result 契约——只是换了渲染源，内容不缩水。
+
+    pending_proposal 的 ACCEPT/REJECT 分支同样从 handoff.required_fields 单源
+    渲染必填字段，故换源后终态停泊的交接信息与原 phase 层契约一致。
+    """
+    run_dir = seed(tmp_path, op_state=om.REJECT, plan=PLAN_WITH_BENCH)
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        detail = coordinator._handoff_detail(pm.OPERATOR_TUNING, inputs)  # noqa: SLF001
+        assert "tuning_result.json" in detail
+        assert "converged" in detail and "critic_verdict" in detail
+        assert "SUBMIT_RESULT" in detail
+    finally:
+        coordinator.close()
+
+
+# ------------------------------------------------- 停泊与推进的次序（#49）
+
+
 # ------------------------------------------------- 度量任务先确保服务存活
 
 

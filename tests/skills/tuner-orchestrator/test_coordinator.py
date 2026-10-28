@@ -1407,19 +1407,22 @@ def _write_redeploy_result(run_dir: Path, round_no: int = 1, **overrides: Any) -
 
 
 def test_operator_tuning_handoff_waits_without_result(tmp_path):
-    """调优产物未落回时停在交接点，并把必填字段清单一并给出。
+    """混合通道停泊说破子机器此刻在等什么，而非总给终局契约。
 
-    契约摆在交接那一刻的输出里，而非只写在 skill 文档中——真机首轮的 27 条错误
-    全是字段名不对，根因是契约要经两跳指引才找得到。
+    契约摆在交接那一刻的输出里，这条原则不变；变的是给**哪份**契约。机器
+    还停在 OP_BASELINE（连 plan 都没有）时，真实等待是基准命令的提案——
+    此时打印 tuning_result 九字段等于把现场指向一个要靠整段调优才能填的
+    产物（#48，真机 1.95 serial 21 停泊即此形）。终局契约在子机器走到
+    ACCEPT/REJECT 的停泊里仍然给出（单源渲染自 handoff.required_fields）。
     """
     coordinator = make_coordinator(tmp_path)
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
         outcome = coordinator.run(max_ticks=2)
         assert outcome.stop_reason == "handoff"
-        assert "tuning_result.json" in outcome.detail
-        assert "critic_verdict" in outcome.detail
-        assert "必填字段" in outcome.detail
+        assert "op.plan" in outcome.detail
+        assert "benchmark_command" in outcome.detail
+        assert "tuning_result" not in outcome.detail
     finally:
         coordinator.close()
 
