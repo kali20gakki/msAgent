@@ -411,6 +411,173 @@ def test_operator_tuning_handoff_detail_keeps_the_terminal_contract(tmp_path):
 # ------------------------------------------------- 停泊与推进的次序（#49）
 
 
+class _VerdictRunner:
+    """调起即经通道提交一条 op.bound_verdict 提案（真机 serial 21 的形态）。
+
+    只在第一次调起时提案：第二次调起是「走到真需要判断的等待位」的证据，
+    它什么也不交——正好钉「无产物则诚实停泊」的下半场。
+    """
+
+    def __init__(self) -> None:
+        self.requests: list[Any] = []
+
+    def __call__(self, request):
+        from msagent.tuner_orchestrator.agents import registry as reg
+
+        self.requests.append(request)
+        accepted = denied = intents = 0
+        if len(self.requests) == 1:
+            intents = 1
+            answer = request.channel.emit(
+                "PROPOSE_ACTION",
+                {
+                    "action_name": "op.bound_verdict",
+                    "args": {
+                        "op": OP,
+                        "bound": "VEC_COMPUTE + LAUNCH_CHAIN",
+                        "evidence": ["msopprof 读数：PipeUtilization 向量打满"],
+                        "confidence": 0.78,
+                    },
+                },
+                ["msopprof_metrics"],
+            )
+            accepted, denied = (1, 0) if answer.get("accepted") else (0, 1)
+        return reg.AgentOutcome(
+            ok=True,
+            turns=1,
+            intents=intents,
+            accepted=accepted,
+            denied=denied,
+            error="",
+            last_message="",
+        )
+
+
+def _bound_analysis_waiting_for_a_verdict(tmp_path) -> Path:
+    """摆出 serial 21 停泊现场的盘面：BOUND_ANALYSIS、初筛已毕、判证未落。
+
+    采集是 CLI 通道形态（PipeUtilization 在场且新于 plan）——错通道会让 115
+    刀的拨回边先把机器送回 OP_PROFILE，测的就不是 #49。patch 先落（serial 21
+    同会话里 op.edit 也收了 diff），好让拨回后的机器在 CANDIDATE_EDIT 还能
+    继续往前走。
+    """
+    import os as _os
+    import time as _time
+
+    run_dir = seed(
+        tmp_path,
+        op_state=om.BOUND_ANALYSIS,
+        plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
+    )
+    _baseline_done(run_dir)
+    tuning = run_dir / "round-1" / "tuning" / OP
+    ms = tuning / "msopprof"
+    ms.mkdir(parents=True, exist_ok=True)
+    (ms / "PipeUtilization_20261028.csv").write_text("x\n", encoding="utf-8")
+    now = _time.time()
+    _os.utime(tuning / "plan.json", (now - 100, now - 100))
+    rounds1 = tuning / "rounds" / "1"
+    rounds1.mkdir(parents=True, exist_ok=True)
+    (rounds1 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    return run_dir
+
+
+def _op_state_of(run_dir: Path) -> str:
+    return json.loads(
+        (run_dir / "state" / "op-r1.json").read_text(encoding="utf-8")
+    )["op_state"]
+
+
+def test_post_agent_products_keep_the_run_alive_instead_of_parking(tmp_path):
+    """会话产物落盘的同 tick 不停泊（#49，真机 1.95 serial 21）。
+
+    serial 21 现场：agent 经通道提交 bound_verdict 与 op.edit，写盘任务在会话
+    返回前已同步执行完；tick 尾段只重判 phase 层——它按设计返回 None（子
+    机器在迭代期）——于是停泊退出，新落盘的 bound.json 永远没人再读，测量
+    零派发。真机 r26/r27 用逐发 resume 换来了推进（每发推一格再 park），
+    证明产物无损、缺的只是停泊前没人再问一句子机器。修法：MIXED 停泊门在
+    调起前后各设一道闸——子机器还能走就放行下一 tick，走到真需要判断的
+    等待位再调起或停泊。
+    """
+    run_dir = _bound_analysis_waiting_for_a_verdict(tmp_path)
+    tuning = run_dir / "round-1" / "tuning" / OP
+    runner = _VerdictRunner()
+    coordinator = coordinator_for(
+        run_dir, extra_params={"auto_agent": True, "agent_runner": runner}
+    )
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        # 初筛已成功（serial 21 现场）：不摆的话本 tick 会先派 op.bound_analyze，
+        # 走不进调起分支
+        _seed_succeeded(coordinator.store, "op.bound_analyze", {"op": OP})
+        # tick 1：调起 → 会话经通道落 bound.json（写盘在会话返回前同步完）→
+        # 子机器可推进 → 不停泊。缺这道闸时这里即停成 handoff：产物落了盘，
+        # 要等下一次 resume 才有人读——serial 21 的测量零派发即此形
+        outcome = coordinator.tick()
+        assert outcome.stop_reason is None
+        assert (tuning / "bound.json").is_file()
+        assert len(runner.requests) == 1
+        # tick 2：步 1 推进到 CANDIDATE_EDIT。它无可派任务、phase 层不放行，
+        # 但 patch 在场还能再走——不能再多烧一次调起（「一次 run 最多调起
+        # 一次」此前靠「停泊即退出」兜着，闸门挪到停泊门后由它接管）
+        outcome = coordinator.tick()
+        assert outcome.stop_reason is None
+        assert len(runner.requests) == 1
+        assert _op_state_of(run_dir) == om.CANDIDATE_EDIT
+        # tick 3：推进到 OP_ACCURACY。plan 没给 accuracy_command——这是真需要
+        # 判断的等待位：调起第二次会话，它交不出产物，诚实停泊并说破在等什么
+        # （#48 的渲染：等待项来自 pending_proposal，不是 phase 层契约）
+        outcome = coordinator.tick()
+        assert outcome.stop_reason == "handoff"
+        assert len(runner.requests) == 2
+        assert "accuracy_command" in outcome.detail
+        assert "tuning_result" not in outcome.detail
+        assert _op_state_of(run_dir) == om.OP_ACCURACY
+    finally:
+        coordinator.close()
+
+
+def test_a_walking_machine_does_not_wake_the_agent(tmp_path):
+    """子机器还能走时调起分支不起会话（#49 的前半道闸）。
+
+    判证已落、patch 已收的盘面：旧闸会在第一个「无可派任务」的 tick 立刻
+    调起一次会话——而子机器自己两步就能走到 OP_ACCURACY，那一发纯属白烧
+    （真机 r26 即此形：走一格就 park，额度却被 cap 记着）。闸在前：能走
+    先走，走不动了再喊人。
+    """
+    run_dir = _bound_analysis_waiting_for_a_verdict(tmp_path)
+    tuning = run_dir / "round-1" / "tuning" / OP
+    _write(
+        tuning / "bound.json",
+        {
+            "bound": "VEC_COMPUTE + LAUNCH_CHAIN",
+            "evidence": ["msopprof 读数：PipeUtilization 向量打满"],
+            "confidence": 0.78,
+            "counter_evidence": None,
+        },
+    )
+    runner = _VerdictRunner()
+    coordinator = coordinator_for(
+        run_dir, extra_params={"auto_agent": True, "agent_runner": runner}
+    )
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _seed_succeeded(coordinator.store, "op.bound_analyze", {"op": OP})
+        # tick 1：步 1 推进 BOUND_ANALYSIS→CANDIDATE_EDIT，patch 又在场——
+        # 旧闸此刻已烧掉一发；新闸零调起放行
+        outcome = coordinator.tick()
+        assert outcome.stop_reason is None
+        assert runner.requests == []
+        # tick 2：推进到 OP_ACCURACY，plan 没给 accuracy_command——走不动了，
+        # 这才喊人；交不出产物即诚实停泊
+        outcome = coordinator.tick()
+        assert outcome.stop_reason == "handoff"
+        assert len(runner.requests) == 1
+        assert "accuracy_command" in outcome.detail
+    finally:
+        coordinator.close()
+
+
 # ------------------------------------------------- 度量任务先确保服务存活
 
 

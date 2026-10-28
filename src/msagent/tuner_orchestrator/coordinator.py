@@ -398,10 +398,26 @@ class Coordinator:
             # 给出交接提示由人接管。不这么做它只会空转到停滞，而"停滞"会让人去查
             # 门禁输入缺失，方向完全指向别处。
             if phase in handlers.MIXED_PHASES and not outcome.tasks:
+                if self._op_can_advance(round_no):
+                    # 子状态机还能走：缺的不是判断，是步 1 的下一格推进——派
+                    # 不出任务、phase 层不放行，都只因一次 tick 只迁一格。此刻
+                    # 起会话是白烧（它答不了子机器的事），停泊更是把进展掐死
+                    # （#49 同族：park 即进程退出，下一 tick 永远不来）。放行
+                    # 继续循环，走到真需要判断的那格再回来调起或停泊
+                    return outcome
                 invoked = self._invoke_agent(outcome, phase, round_no)
                 if invoked:
                     inputs = self._freeze(phase, round_no)
                     decision = decide_next_phase(inputs)
+                    if decision is None and self._op_can_advance(round_no):
+                        # 会话产物刚落盘时 phase 层照例 None——本来就该 None，
+                        # 该动的是子机器（#49，真机 1.95 serial 21：bound_verdict/
+                        # op.edit 落盘后 run 停在 tuning_result 契约的打印上，
+                        # 测量零派发即此形；产物在会话内经通道同步写盘，重冻已
+                        # 读到，缺的只是没人再问一句子机器）。停泊即进程退出，
+                        # 下一 tick 永远不来，把「晚一步」变成「永远」——放行
+                        # 继续循环：步 1 的推进每 tick 都做
+                        return outcome
                 if decision is None:
                     outcome.stop_reason = "handoff"
                     outcome.detail = (outcome.detail or "") + self._handoff_detail(
@@ -592,6 +608,19 @@ class Coordinator:
             and row.get("kind") == kind
         ]
         return len(codeid.rows_since(rows, str(self._code.get("since") or "")))
+
+    def _op_can_advance(self, round_no: int) -> bool:
+        """入：``round_no`` 轮号。出：算子子状态机此刻还能不能迁移。
+
+        与 ``_advance_op_state`` 同一条判定（``decide_next_op_state`` 对现冻结
+        事实），只问不动手——迁移留给下一 tick 的步 1，与常规路径同一节奏。
+        MIXED 停泊门拿它当放行条件（#49）：会话产物刚落盘的那 tick，phase 层
+        判定照例 None（子机器在迭代期它就该 None），若无此问，「子机器还能
+        走」会被误判成「等人工」——而停泊即进程退出，下一 tick 永远不来。
+        """
+        from msagent.tuner_orchestrator.phases import op_machine as om
+
+        return om.decide_next_op_state(self._op_facts(round_no)) is not None
 
     def _advance_op_state(self, round_no: int, inputs: dict[str, Any]) -> None:
         """推进算子调优的子状态机。
