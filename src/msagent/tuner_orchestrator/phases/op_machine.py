@@ -42,6 +42,7 @@ __all__ = [
     "active_plan_refusal",
     "decide_next_op_state",
     "freeze_op_inputs",
+    "profile_form_facts",
     "iteration_state",
     "baseline_reading_present",
     "is_legal_op_transition",
@@ -84,7 +85,10 @@ OP_TRANSITIONS: dict[str, frozenset[str]] = {
     OP_BASELINE: frozenset({OP_PROFILE, REJECT}),
     # 自环：采集交付件缺失时重采（次数受限）
     OP_PROFILE: frozenset({BOUND_ANALYSIS, OP_PROFILE, REJECT}),
-    BOUND_ANALYSIS: frozenset({CANDIDATE_EDIT}),
+    # 回 OP_PROFILE：交付件形态缺口在消费点补检（真机 115 round 2 的错通道
+    # 产物越过早绑定门停在这里，bound_analyze 只能三连瞬败烧计数）——拨回让
+    # OT-3b 在正确的位置上咬住
+    BOUND_ANALYSIS: frozenset({CANDIDATE_EDIT, OP_PROFILE}),
     CANDIDATE_EDIT: frozenset({OP_ACCURACY, REJECT}),
     # 回 CANDIDATE_EDIT：精度失败回滚本轮 diff 换机制
     OP_ACCURACY: frozenset({OP_PERF, CANDIDATE_EDIT, REJECT}),
@@ -128,6 +132,9 @@ class OpReason:
     BASELINE_READY = "op_baseline_ready"
     PROFILE_READY = "op_profile_ready"
     RECOLLECT = "op_recollect"
+    # 从 BOUND_ANALYSIS 拨回 OP_PROFILE：交付件形态缺口在消费点补检（115 刀）。
+    # 不复用 RECOLLECT：那条边在烧重采计数，这条是补检拨回、不应烧预算
+    PROFILE_FORM_BACK = "op_profile_form_back"
     BOUND_SETTLED = "bound_settled"
     PATCH_READY = "patch_ready"
     ACCURACY_PASS = "accuracy_pass"
@@ -199,18 +206,20 @@ def freeze_op_inputs(
     from pathlib import Path
 
     base = Path(tuning_dir)
+    present, has_pipe = profile_form_facts(base)
     inputs: dict[str, Any] = {
         "op_state": op_state,
         "edit_round": edit_round,
         "scope_present": _nonempty(base / "scope.json"),
         "baseline_present": _any_result(base / "baseline"),
-        "msopprof_present": _any_csv(base / "msopprof"),
+        "msopprof_present": present,
         # 早绑定（真机 115 round 2）：msopprof 出了默认五件套却没出
         # PipeUtilization*.csv 时，缺口迟绑定到 BOUND_ANALYSIS 的 bound_analyze
         # 才爆——baseline+profile 已烧完。glob 模式与 skill 脚本
         # bound_analyzer.py 的搜索同一写法（该脚本不能被包 import，两处各写
-        # 一份、改需同改）
-        "profile_has_pipe_csv": _pipe_csv(base / "msopprof"),
+        # 一份、改需同改）。纪元与 msopprof_present 同键：旧 plan 的 pipe CSV
+        # 不给新 plan 顶账
+        "profile_has_pipe_csv": has_pipe,
         "bound_present": _nonempty(base / "bound.json"),
         "comparison_present": _nonempty(base / "comparison.md"),
     }
@@ -604,6 +613,12 @@ def _op_profile(inputs: dict[str, Any]) -> OpDecision | None:
     到 BOUND_ANALYSIS 的 bound_analyze 三连败才爆——baseline（82.4s）+profile
     （89.7s）已烧完。在交付件上直接核对消费方的契约输入，缺它就拨回重采并
     说破改法：重提 op.plan 修 msopprof_args 即可，基准口径未变不用重测。
+
+    错通道形态（交付件在而契约输入缺）**不走 RECOLLECT**：用同一份
+    msopprof_args 再采还是同一套错通道产物，自环只会把 89.7s×N 烧在确定性
+    复现上、还白烧重采预算。停留等修正后的新 plan——``pending_proposal``
+    据同一组事实停派重采并把修法渲染给 agent（115 刀），新 plan 落地即按
+    纪元判旧交付件过期、转入下面的重采分支。
     """
     gates = {
         "OT-3": bool(inputs.get("msopprof_present")),
@@ -614,26 +629,18 @@ def _op_profile(inputs: dict[str, Any]) -> OpDecision | None:
     # 采集没执行过就停留——"尚未采集"不是"采集失败"
     if "op.msopprof" not in (inputs.get("completed_kinds") or []):
         return None
-    retries = int(inputs.get("profile_retries") or 0)
     if gates["OT-3"] and not gates["OT-3b"]:
-        detail = (
-            "msopprof 已交付但缺 PipeUtilization*.csv——bound_analyzer 的契约"
-            "输入。注意采集通道：PipeUtilization*.csv 只有 msprof op CLI 产出"
-            "（参数 aic-metrics=PipeUtilization）；torch_npu profiler 只出"
-            " ASCEND_PROFILER_OUTPUT 默认套，给它加参数也不产。若采集 harness 走"
-            "了 torch_npu profiler（产出目录带 rank*_ascend_pt 即是），须改回"
-            " msprof op CLI。这是采集配置问题不是偶发失败，重提 op.plan 修正"
-            " msopprof_args 后重采；基准口径未变，不用重测"
-        )
-    else:
-        detail = f"采集交付件为空，第 {retries + 1} 次重采"
+        # 错通道是采集配置问题不是偶发失败：停在这里等新 plan，重采交给
+        # 纪元失效后的第一次判定
+        return None
+    retries = int(inputs.get("profile_retries") or 0)
     if retries < MAX_PROFILE_RETRIES:
         return _decision(
             OP_PROFILE,
             OpReason.RECOLLECT,
             gates,
             inputs,
-            detail,
+            f"采集交付件为空，第 {retries + 1} 次重采",
         )
     return _decision(
         REJECT,
@@ -645,10 +652,19 @@ def _op_profile(inputs: dict[str, Any]) -> OpDecision | None:
 
 
 def _bound_analysis(inputs: dict[str, Any]) -> OpDecision | None:
-    """BOUND_ANALYSIS → CANDIDATE_EDIT：OT-4。
+    """BOUND_ANALYSIS → CANDIDATE_EDIT / OP_PROFILE：OT-4。
 
     **无证据不得先猜瓶颈。** 有结论而无证据链或无置信度时停留——这不是"判定失败"，
     而是"判定还没做完"：初筛给出的是候选方向，证据与反证要由提案补上。
+
+    交付件形态缺口在消费点补检（真机 115 round 2）：错通道产物越过早绑定门
+    停在这里时，OT-3b 的位置在 OP_PROFILE、对已越过它的状态从不回头，
+    bound_analyze 只能三连瞬败烧计数（baseline 82.4s+profile 89.7s 已烧完
+    才爆）。**只咬错通道形态**（交付件在而契约输入缺）——它让本状态的判定
+    原料确定性地不存在，重跑 bound_analyze 多少次都一样；交付件整个不在的
+    形态不属于它（verdict 提案路径照走，口径变了另有拨回）。这条边不烧
+    重采预算：coordinator._advance_op_state 对回到采集的非 RECOLLECT 边
+    清零计数。
     """
     gates = {
         "OT-4": bool(inputs.get("bound_present"))
@@ -658,6 +674,17 @@ def _bound_analysis(inputs: dict[str, Any]) -> OpDecision | None:
     }
     if gates["OT-4"]:
         return _decision(CANDIDATE_EDIT, OpReason.BOUND_SETTLED, gates, inputs)
+    if bool(inputs.get("msopprof_present")) and not bool(
+        inputs.get("profile_has_pipe_csv")
+    ):
+        return _decision(
+            OP_PROFILE,
+            OpReason.PROFILE_FORM_BACK,
+            gates,
+            inputs,
+            "msopprof 交付件缺 PipeUtilization*.csv（bound_analyzer 的契约"
+            "输入）——错通道形态，拨回采集",
+        )
     return None
 
 
@@ -857,29 +884,69 @@ def _any_result(directory: Any) -> bool:
         return False
 
 
-def _any_csv(directory: Any) -> bool:
-    """入：``directory`` 目录。出：其下（含子目录）是否有非空 CSV。"""
+def _any_csv(directory: Any, epoch: float | None = None) -> bool:
+    """入：``directory`` 目录、``epoch`` plan 纪元时刻（None 为不键控）。
+    出：其下（含子目录）是否有纪元之后的非空 CSV。"""
     try:
-        return directory.is_dir() and any(
-            p.stat().st_size > 0 for p in directory.rglob("*.csv")
+        if not directory.is_dir():
+            return False
+        return any(
+            _fresh_nonempty(p, epoch) for p in directory.rglob("*.csv")
         )
     except OSError:
         return False
 
 
-def _pipe_csv(directory: Any) -> bool:
-    """入：``directory`` msopprof 交付目录。出：其下有无 PipeUtilization*.csv。
+def _pipe_csv(directory: Any, epoch: float | None = None) -> bool:
+    """入：``directory`` msopprof 交付目录、``epoch`` plan 纪元时刻（None 为
+    不键控）。出：其下有无纪元之后的 PipeUtilization*.csv。
 
     bound_analyzer（BOUND_ANALYSIS 的消费方）的契约输入是它——文件名带时间戳
     每 launch 一份，故按通配搜。缺它即采集配置漏了 aic-metrics=PipeUtilization，
     交付件在也白在。
     """
     try:
-        return directory.is_dir() and any(
-            p.stat().st_size > 0 for p in directory.rglob("PipeUtilization*.csv")
+        if not directory.is_dir():
+            return False
+        return any(
+            _fresh_nonempty(p, epoch)
+            for p in directory.rglob("PipeUtilization*.csv")
         )
     except OSError:
         return False
+
+
+def _fresh_nonempty(path: Any, epoch: float | None) -> bool:
+    """入：``path`` 文件、``epoch`` plan 纪元时刻（None 为不键控）。
+    出：文件非空且（键控时）晚于纪元。
+
+    纪元是 plan.json 的 mtime——它每次接纳都重写，故即"最近一次采纳的采集
+    参数"生效时刻。采集交付件早于它即陈旧：量的是另一组参数的形态，留着
+    也不顶新账（真机 115 round 2 修通道重提 plan 后，torch profiler 的旧
+    五件套还在 msopprof/ 里顶着 present）。不删现场产物（现场纪律），判定
+    按纪元失效。
+    """
+    info = path.stat()
+    return info.st_size > 0 and (epoch is None or info.st_mtime > epoch)
+
+
+def profile_form_facts(base: Any) -> tuple[bool, bool]:
+    """入：``base`` 算子产物目录。出：(msopprof_present, profile_has_pipe_csv)。
+
+    采集交付件形态的**唯一取数口**（115 刀）：``freeze_op_inputs`` 与投影
+    （agents/projection——它不经过冻结输入）都从这取。``pending_proposal``
+    的错通道分支靠这两项停派并渲染修法，各写一份会漂成「规划器停派说通道
+    错、提示词看盘说没事」。
+    """
+    from pathlib import Path
+
+    base = Path(base)
+    try:
+        epoch = (base / "plan.json").stat().st_mtime
+    except OSError:
+        # plan 不在（从未提案过）则不键控：退化成裸存在性，与既有口径一致
+        epoch = None
+    return _any_csv(base / "msopprof", epoch), _pipe_csv(base / "msopprof", epoch)
 
 
 # ---------------------------------------------------------------- 在等什么
@@ -1006,6 +1073,29 @@ def pending_proposal(
         )
 
     if state == OP_PROFILE:
+        # 错通道形态（真机 115 round 2，115 刀）：交付件在而 bound_analyzer 的
+        # 契约输入（PipeUtilization*.csv）不在。同一份 msopprof_args 再采还是
+        # 同一套缺，控制面已停派重采（见 ``_op_profile``）——把它渲染成等待项，
+        # 规划器停派与提示词文案同键同源。修法在参数层，不必改 harness 文件
+        if inputs.get("op_msopprof_present") and not inputs.get(
+            "op_profile_has_pipe_csv"
+        ):
+            return PendingProposal(
+                action="op.plan",
+                missing=("msopprof_args（改走 msprof op CLI）",),
+                why=(
+                    "msopprof 交付件缺 PipeUtilization*.csv——bound_analyzer 的"
+                    "契约输入，缺它初筛做不了。PipeUtilization*.csv 只有"
+                    " msprof op CLI 产出（参数 aic-metrics=PipeUtilization）；"
+                    "torch_npu profiler 只出 ASCEND_PROFILER_OUTPUT 默认套，"
+                    "给它加参数也不产（产出目录带 rank*_ascend_pt 即是走了"
+                    "这条）。这是采集配置问题不是偶发失败：同一份 msopprof_args"
+                    " 再采还是同样的缺，控制面已停派重采。修法：把 msopprof_args"
+                    " 改成 msprof op CLI 的参数列表（含"
+                    " aic-metrics=PipeUtilization）后重提 op.plan——新 plan 落地"
+                    " 即判旧交付件过期并自动重采；基准口径未变，不用重测"
+                ),
+            )
         if plan.get("msopprof_args"):
             return None
         return PendingProposal(

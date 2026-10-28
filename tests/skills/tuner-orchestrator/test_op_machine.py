@@ -60,6 +60,8 @@ def test_every_decision_target_is_a_legal_transition():
                 "bound_confidence": 0.8,
             },
         ),
+        # 错通道形态的消费点补检（115 刀）：拨回 OP_PROFILE 让早绑定门咬住
+        (om.BOUND_ANALYSIS, {"msopprof_present": True, "profile_has_pipe_csv": False}),
         (om.CANDIDATE_EDIT, {"patch_present": True}),
         (om.CANDIDATE_EDIT, {"edit_round": om.MAX_EDIT_ROUNDS + 1}),
         (om.OP_ACCURACY, {"accuracy_pass": True}),
@@ -122,13 +124,16 @@ def test_profile_recollects_after_a_failed_run():
     assert decision.reason == om.OpReason.RECOLLECT
 
 
-def test_profile_recollects_without_the_pipe_utilization_csv():
-    """交付件在但缺 PipeUtilization*.csv 时拨回重采并说破改法（真机 115 round 2）。
+def test_profile_stalls_on_the_wrong_channel_form():
+    """交付件在而缺 PipeUtilization*.csv 时停留，不进重采（真机 115 round 2）。
 
     采集配置漏 aic-metrics=PipeUtilization 时 msopprof 照样「成功」出默认五件套，
     缺口迟绑定到 bound_analyze 三连败才爆——baseline+profile 已烧完。OT-3b 在
-    交付件上直接核对消费方契约，detail 须指明这是配置问题（重提 plan 修
-    msopprof_args），不是偶发失败（白烧重采额度）。
+    交付件上直接核对消费方契约。错通道是采集配置问题不是偶发失败：同一份
+    msopprof_args 再采还是同一套缺，RECOLLECT 只会把 89.7s×N 烧在确定性复现上、
+    还白烧重采预算——停留等修正后的新 plan（115 刀），``pending_proposal``
+    同键停派并把修法渲染给 agent；新 plan 落地即按纪元判旧交付件过期、转入
+    重采分支。
     """
     decision = decide(
         om.OP_PROFILE,
@@ -137,11 +142,92 @@ def test_profile_recollects_without_the_pipe_utilization_csv():
         completed_kinds=["op.msopprof"],
         profile_retries=0,
     )
+    assert decision is None
+
+
+def test_profile_form_facts_are_epoch_keyed_by_the_plan(tmp_path):
+    """采集交付件按 plan.json mtime 纪元键控（115 刀）：早于它的即陈旧。
+
+    真机 115 round 2 修通道重提 plan 后，torch profiler 的旧五件套还在
+    msopprof/ 里顶着 present——不删现场产物（现场纪律），判定按纪元失效，
+    重提自动触发重采。plan.json 不在（从未提案过）则不键控：退化成裸存在性。
+    """
+    import os
+    import time
+
+    base = tmp_path / "tuning" / "op"
+    base.mkdir(parents=True)
+    ms = base / "msopprof"
+    ms.mkdir()
+    stale = ms / "timeline.csv"
+    stale.write_text("x\n", encoding="utf-8")
+
+    assert om.profile_form_facts(base) == (True, False)
+
+    plan = base / "plan.json"
+    plan.write_text("{}", encoding="utf-8")
+    now = time.time()
+    os.utime(plan, (now - 100, now - 100))
+    os.utime(stale, (now - 200, now - 200))
+    assert om.profile_form_facts(base) == (False, False)
+
+    fresh = ms / "PipeUtilization_20261028_0001.csv"
+    fresh.write_text("x\n", encoding="utf-8")
+    assert om.profile_form_facts(base) == (True, True)
+
+
+def test_bound_analysis_dials_back_to_profile_on_the_wrong_channel():
+    """错通道产物越过早绑定门停在 BOUND_ANALYSIS 时拨回采集（真机 115 round 2）。
+
+    OT-3b 的位置在 OP_PROFILE、对已越过它的状态从不回头——门装上前已交付的
+    错通道产物只能由 bound_analyze 三连瞬败来「发现」，计数烧完即 blocked，
+    agent 会话一次都起不来。缺口在消费点补检后，第一次 tick 就把它送回
+    早绑定门咬得住的位置；这条边不烧重采预算（非 RECOLLECT）。
+    """
+    decision = decide(
+        om.BOUND_ANALYSIS,
+        msopprof_present=True,
+        profile_has_pipe_csv=False,
+    )
     assert decision is not None and decision.target == om.OP_PROFILE
-    assert decision.reason == om.OpReason.RECOLLECT
-    assert "aic-metrics=PipeUtilization" in decision.detail
-    assert "采集配置问题" in decision.detail
-    assert decision.gate_results == {"OT-3": True, "OT-3b": False}
+    assert decision.reason == om.OpReason.PROFILE_FORM_BACK
+    assert om.is_legal_op_transition(om.BOUND_ANALYSIS, decision.target)
+
+
+def test_pending_proposal_names_the_channel_fix():
+    """错通道停采的等待项说破修法：改 msopprof_args 走 msprof op CLI 后重提 plan。
+
+    规划器据 pending_proposal 停派重采，提示词据它渲染「在等什么」——同键
+    同源。漏了这项就是 pending_proposal 的 docstring 记的形态：控制面在等，
+    agent 从提示词里读不出控制面在等它。交付件整个不在（新 plan 落地后旧件
+    过期）时不渲染通道错——该走重采派发，pending 为 None 才放行 dispatch。
+    """
+    pending = om.pending_proposal(
+        {
+            "op_state": om.OP_PROFILE,
+            "op_plan": {"msopprof_args": ["--output", "x"]},
+            "op_msopprof_present": True,
+            "op_profile_has_pipe_csv": False,
+        },
+        bound_analyzed=False,
+    )
+    assert pending is not None
+    assert pending.action == "op.plan"
+    assert "aic-metrics=PipeUtilization" in pending.why
+    assert "msprof op CLI" in pending.why
+    assert "不用重测" in pending.why
+    assert (
+        om.pending_proposal(
+            {
+                "op_state": om.OP_PROFILE,
+                "op_plan": {"msopprof_args": ["--output", "x"]},
+                "op_msopprof_present": False,
+                "op_profile_has_pipe_csv": False,
+            },
+            bound_analyzed=False,
+        )
+        is None
+    )
 
 
 def test_profile_ready_requires_both_csv_kinds():

@@ -340,11 +340,20 @@ def _pending(
                 round_no=round_no,
             )
 
+    # 错通道形态的两项与冻结同一取数口（``om.profile_form_facts``，plan.json
+    # mtime 纪元键控）：规划器经白名单别名读冻结值，这里读盘上现场——同一份
+    # 事实两个入口。漏了这项，agent 会话在错通道停采时收不到「在等什么」，
+    # 而 pending_proposal 的 docstring 记的正是这种两头互等
+    present, has_pipe = (
+        om.profile_form_facts(plan_path.parent) if op else (False, False)
+    )
     pending = om.pending_proposal(
         {
             "op_state": proj.op_state,
             "op_plan": plan or {},
             "op_refusal": refusal,
+            "op_msopprof_present": present,
+            "op_profile_has_pipe_csv": has_pipe,
         },
         bound_analyzed=analyzed,
     )

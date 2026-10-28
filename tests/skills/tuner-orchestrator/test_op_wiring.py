@@ -261,6 +261,93 @@ def test_collection_is_planned_once_args_are_proposed(tmp_path):
     ) == ["op.msopprof"]
 
 
+def test_wrong_channel_collection_parks_instead_of_redispatching(tmp_path):
+    """错通道交付件停采不重派（真机 115 round 2 的现场，115 刀）。
+
+    采集执行过、交付件在而缺 PipeUtilization*.csv（torch profiler 的默认
+    五件套形态）：同一份 msopprof_args 再采还是同一套缺，重派只会把
+    89.7s×N 烧在确定性复现上。子机器停留（不进 RECOLLECT 自环）、规划器
+    零派发，等待项经 pending_proposal 说破修法——规划器停派与提示词/
+    停泊文案同键同源，协调器据此把「在等什么」交到 agent 会话面前。
+    """
+    import os as _os
+    import time as _time
+
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_PROFILE,
+        plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
+    )
+    _baseline_done(run_dir)
+    tuning = run_dir / "round-1" / "tuning" / OP
+    ms = tuning / "msopprof"
+    ms.mkdir(parents=True, exist_ok=True)
+    (ms / "timeline.csv").write_text("x\n", encoding="utf-8")
+    # plan 提前 100 秒落：交付件是「plan 纪元之后」的——不是陈旧件，
+    # 陈旧与否走的是另一条重采分支，两种形态不得混在一个用例里
+    now = _time.time()
+    _os.utime(tuning / "plan.json", (now - 100, now - 100))
+    # 重采预算抬高到派发门放行的位置（1 次成功对 1 次预算）：零派发只能
+    # 来自 pending 停派，不是重试门挡的——不然这个用例证的是别的事
+    _write(
+        run_dir / "state" / "op-r1.json",
+        {"op_state": om.OP_PROFILE, "edit_round": 1, "profile_retries": 1},
+    )
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_succeeded(coordinator.store, "op.msopprof", {"op": OP})
+        assert om.decide_next_op_state(coordinator._op_facts(1)) is None  # noqa: SLF001
+        context = _planning_context(coordinator)
+        assert handlers.plan_tasks(context) == []
+        pending = om.pending_proposal(context.inputs, bound_analyzed=False)
+        assert pending is not None
+        assert "msprof op CLI" in pending.why
+    finally:
+        coordinator.close()
+
+
+def test_stale_collection_after_a_new_plan_redispatches(tmp_path):
+    """重提 plan 后旧交付件按纪元失效，重采照派（115 刀的回收半场）。
+
+    agent 修通道重提 op.plan：新 plan.json 落地即改纪元，旧五件套不再顶
+    present——子机器转入重采分支，派发门放出 op.msopprof（带新 plan 的
+    msopprof_args）。不键控的话，旧交付件会把机器钉死在「交付件在而契约
+    输入缺」的停泊里，修了参数也永远采不上来。
+    """
+    import os as _os
+    import time as _time
+
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_PROFILE,
+        plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
+    )
+    _baseline_done(run_dir)
+    tuning = run_dir / "round-1" / "tuning" / OP
+    ms = tuning / "msopprof"
+    ms.mkdir(parents=True, exist_ok=True)
+    (ms / "timeline.csv").write_text("x\n", encoding="utf-8")
+    now = _time.time()
+    _os.utime(tuning / "plan.json", (now + 100, now + 100))  # 新 plan 晚于交付件
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_succeeded(coordinator.store, "op.msopprof", {"op": OP})
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        decision = om.decide_next_op_state(facts)
+        assert decision is not None and decision.target == om.OP_PROFILE
+        assert decision.reason == om.OpReason.RECOLLECT
+        # 真 tick 的次序：先迁移（RECOLLECT 自环累加重采预算）再按新账派发。
+        # 跳过迁移的话预算停在 0，1 次成功记录会把派发门顶死——测的就不是
+        # 纪元失效而是重试门了
+        coordinator._advance_op_state(1, facts)  # noqa: SLF001
+        context = _planning_context(coordinator)
+        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.msopprof"]
+    finally:
+        coordinator.close()
+
+
 # ------------------------------------------------- 度量任务先确保服务存活
 
 

@@ -97,6 +97,11 @@ _OP_PLANNER_KEYS: frozenset[str] = frozenset(
         "op_perf_measured",
         "op_stop_verdict_present",
         "op_critic_present",
+        # 采集交付件形态（115 刀）：``pending_proposal`` 的错通道分支据这两项
+        # 停派重采并渲染修法——键不进白名单它读到的就是没人写的键。前缀纪律
+        # 同上：不与阶段级同名事实撞车
+        "op_msopprof_present",
+        "op_profile_has_pipe_csv",
     }
 )
 
@@ -1545,6 +1550,11 @@ class Coordinator:
         # 顶住，转移门等重判、派发门不派，机器死锁在 OP_REVIEW/CRITIC_GATE
         facts["op_stop_verdict_present"] = facts.get("stop_verdict_present")
         facts["op_critic_present"] = facts.get("critic_present")
+        # 采集交付件形态（115 刀）：错通道产物在而契约输入缺时，
+        # ``pending_proposal`` 据这两个键停派重采并把修法渲染给 agent 与停泊
+        # 文案。取数口是 ``om.profile_form_facts``（plan.json mtime 纪元键控）
+        facts["op_msopprof_present"] = facts.get("msopprof_present")
+        facts["op_profile_has_pipe_csv"] = facts.get("profile_has_pipe_csv")
         # 基线口径是否与提案脱节：OP_BASELINE 的规划分支据它越过 done("op.baseline")
         # 重派基线（口径记录在 scope.json，done() 只知道"成功过"，不知道量的是什么）
         facts["op_baseline_stale"] = baseline_stale
