@@ -481,10 +481,19 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
     """
     from msagent.tuner_orchestrator.phases import op_machine as om
 
-    # 回传产物已在：有人（人工或上一次子状态机）已经给出调优结论，OT 门禁会据它
-    # 判定——**此时不再派任何任务**。这条让混合通道与人工交接向下兼容：停在本阶段
-    # 等人工接管的既有 run，拉到新代码后行为不变。
-    if context.inputs.get("tuning_result_present"):
+    # 回传产物在盘：三态分派。终稿（schema 过且 converged=true）→ 零派发，OT
+    # 门禁据此判定收口——这条让混合通道与人工交接向下兼容：停在本阶段等人工
+    # 接管的既有 run，拉到新代码后行为不变。schema 拒收 → 同样零派发：agent
+    # 产物错误的正确出口是 handoff 反馈环自纠，不掺新任务进来混跑。
+    # **converged=false 的中间态结论 → 照常按子状态派发**：真机 1.95 实测
+    # （serial 19 合格交卷反成死锁源）——此前 present 即零派发，与出口谓词
+    # （converged=false 判"仍在迭代"不放行）两头夹死：零任务+不迁移，每 tick
+    # 只能空调起 agent，口径重置后的流水（基线→采集→……）永远走不动。
+    # 据实写 converged=false 是正确交卷，堵死它的不是它自己，是这里
+    if context.inputs.get("tuning_result_present") and (
+        context.inputs.get("tuning_result_schema_ok") is False
+        or context.inputs.get("op_converged") is True
+    ):
         return []
 
     selected = context.inputs.get("op_selected") or {}

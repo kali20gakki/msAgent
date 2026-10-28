@@ -560,6 +560,76 @@ def test_valid_tuning_result_still_advances_the_phase(tmp_path):
         coordinator.close()
 
 
+def test_in_progress_tuning_result_does_not_stop_planning(tmp_path):
+    """converged=false 的中间态收口产物不拦派发——解两头的死锁（真机 #46）。
+
+    serial 19 合格交卷（converged=false 据实）反成死锁源：派发门 present 即
+    零派发，出口谓词见 converged=false 判"仍在迭代"不放行——两头夹死，每
+    tick 只能空调起 agent，口径重置后的流水（基线→采集→…）永远走不动。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    _write_scope(run_dir)
+    # 口径重置后 agent 据实交的中间态结论：产物合规、但子状态机没收敛
+    _write(
+        run_dir / "round-1" / "tuning" / "tuning_result.json",
+        {**TUNING_RESULT, "converged": False},
+    )
+    (run_dir / "round-1" / "tuning" / OP / "comparison.md").write_text(
+        "# delta\n", encoding="utf-8"
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        assert inputs["tuning_result_present"] is True
+        assert inputs["op_converged"] is False
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+        )
+        kinds = [task.kind for task in handlers.plan_tasks(context)]
+        # 流水照派：口径已换，基线是第一步。不再两头夹死
+        assert "op.baseline" in kinds
+    finally:
+        coordinator.close()
+
+
+def test_schema_rejected_tuning_result_still_suppresses_planning(tmp_path):
+    """schema 拒收的产物仍零派发——三连拒的正交设计不动（真机 1.95 attempt 1-3）。
+
+    产物错误的正确出口是 handoff 反馈环自纠重写；掺新任务进来混跑，会把
+    「等 agent 改产物」变成「等一个没人要的新测量」。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    _write_scope(run_dir)
+    bad = {**TUNING_RESULT}
+    del bad["op"]  # 缺必填：schema 拒收
+    _write(run_dir / "round-1" / "tuning" / "tuning_result.json", bad)
+    (run_dir / "round-1" / "tuning" / OP / "comparison.md").write_text(
+        "# delta\n", encoding="utf-8"
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        assert inputs["tuning_result_present"] is True
+        assert inputs["tuning_result_schema_ok"] is False
+        assert "op_converged" not in inputs
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+        )
+        assert handlers.plan_tasks(context) == []
+    finally:
+        coordinator.close()
+
+
 def test_missing_threshold_blocks_instead_of_defaulting_to_zero(tmp_path):
     """门槛读不到时不再 0 兜底——收口判定 BLOCKED 报缺。
 
