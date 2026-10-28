@@ -96,6 +96,19 @@ TIMING_JSON_WINDOW = 256 * 1024
 # 的读法问题，重提可救）分开。改这句文案须同步 baseline 的分流判据
 BENCH_EXIT_FAILED = "基准命令失败（exit "
 
+# aisbench 生态的运行时失败签名（真机 27B 两发假 pass 逐字同款的残骸）：
+# warmup 全灭的 Traceback 带 ``AISBenchRuntimeError`` 与 ``warmup failed``，
+# 外壳错误行带 ``ERR99999``——而退出码照样 0、收尾总结行照样打（plan 冻结的
+# accuracy_regex 若取了那条总结行，双判据被同一个两态都打的标记击穿）。控制面
+# 不猜成功读法（accuracy_regex 给了才用），但失败签名是实证过的固定字符串，
+# 内置不算臆造：任一在场即"测试没跑成"，failed 不落精度结论，优先于一切
+# 成功判据。子串匹配足够——没有元字符
+ACCURACY_FAIL_SIGNATURES = (
+    "AISBenchRuntimeError",
+    "warmup failed",
+    "ERR99999",
+)
+
 
 def _timing_method(value: Any) -> str:
     """入：``value`` 调用方给的计时方法。出：词表内的取值；不合法时回落 ``event``。
@@ -980,6 +993,28 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         env=_device_env(params),
         timeout=int(params.get("timeout_sec", 3600)),
     )
+
+    # 失败签名一票否决（真机 27B 第二次假 pass：warmup 全灭时外壳退出码 0、
+    # 收尾总结行照打——accuracy_regex 命中了那条两态都打的标记，双判据被击穿；
+    # 同一次输出里 AISBenchRuntimeError 与 ERR99999 齐飞）。命中即"测试没跑成"：
+    # failed、不落精度结论，优先于退出码与 regex 两个成功判据——它们说的是
+    # 外壳的，签名说的是结论的。须在一切成功判据之前判
+    fail_hit = next(
+        (
+            sig
+            for sig in ACCURACY_FAIL_SIGNATURES
+            if sig in (out or "") or sig in (err or "")
+        ),
+        None,
+    )
+    if fail_hit is not None:
+        return failed(
+            f"精度命令输出含失败签名（{fail_hit}）——测试没有跑成，不得记"
+            "精度结论。真机 27B 形态：推理服务未起/运行时异常时 aisbench 外壳"
+            "照样退出码 0，退出码与 accuracy_regex 都是外壳的口径。先核服务"
+            "（curl /v1/models），再重派",
+            ERROR_CONTRACT,
+        )
 
     # 精度读法（真机 27B：serve 未起、:8003 拒连，aisbench 外壳照样退出码 0——
     # "pass": true 假阳性落进 events 档案，agent 认知层自己识破而执行层照记）。

@@ -351,6 +351,26 @@ def test_accuracy_task_carries_the_plan_s_accuracy_regex(tmp_path):
     assert tasks[0].params["accuracy_regex"] == r"acc_avg.*=\s*([0-9.]+)"
 
 
+def test_accuracy_ensures_the_service_before_dispatch(tmp_path):
+    """精度全集打在推理服务上——服务不在时先重启，不派必败的精度任务。
+
+    真机 27B 第二次假 pass 的另一半：OP_ACCURACY 直派（origin=coordinator，
+    resume 后 6 秒）比 service.start 早 3 个事件，aisbench 打在拒连的 :8003
+    上——warmup 全灭后外壳照样退出码 0，判读层再准也是对着空转的外壳出
+    结论。基准/采集/性能早有同一条纪律，精度是漏网的那条。
+    """
+    assert (
+        planned(
+            tmp_path,
+            op_state=om.OP_ACCURACY,
+            plan=dict(PLAN_WITH_BENCH, accuracy_command=["pytest", "-k", OP]),
+            baseline_done=True,
+            service_alive=False,
+        )
+        == ["service.start"]
+    )
+
+
 def test_perf_is_planned_deterministically(tmp_path):
     """性能 microbench 由协调器派——度量主权。"""
     assert planned(tmp_path, op_state=om.OP_PERF) == ["op.perf"]

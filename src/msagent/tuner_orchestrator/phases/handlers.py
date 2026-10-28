@@ -612,6 +612,16 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         command = plan.get("accuracy_command")
         if om.pending_proposal(context.inputs, bound_analyzed=False) is not None:
             return []  # 容差只能来自工程现有测试，不替它构造命令
+        # 精度全集打在同一条推理服务上（真机 27B 第二次假 pass：op.accuracy
+        # 直派比 service.start 早 3 个事件——origin=coordinator 的 resume 直派，
+        # warmup 全灭时 aisbench 外壳照样退出码 0，判读层再准也是对着空转的
+        # 外壳出结论）。与基准/采集/性能同一条"先确保服务"纪律。注意它只管
+        # "活着"这半：改动态 cann-src/ops-nn 要 build+install+重启才生效，
+        # 服务活着但载着旧 kernel 时测的仍是旧货——那一半靠 agent 侧的
+        # 重部署交接纪律，控制面看不见 build 是否发生
+        restart = _ensure_service(context)
+        if restart is not None:
+            return [restart]
         return [
             context.task(
                 "op.accuracy",

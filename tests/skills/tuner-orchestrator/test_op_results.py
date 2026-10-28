@@ -1501,6 +1501,89 @@ def test_accuracy_regex_matches_the_reading_on_stderr(tmp_path):
     assert result.metrics["accuracy_pass"] is True
 
 
+def test_accuracy_fail_signature_beats_the_green_verdict(tmp_path):
+    """失败签名一票否决：退出码 0、regex 命中、签名在场 → failed 不落精度结论。
+
+    真机 27B 第二次假 pass 逐字复刻：warmup 全灭（AISBenchRuntimeError +
+    ERR99999，Traceback 走 stderr、错误行走 stdout——golden.out 两流都捞
+    到过），外壳退出码 0，收尾总结行 "Inference tasks completed" 照打——
+    plan 冻结的 accuracy_regex 若取了那条总结行，双判据被同一个两态都打
+    的标记击穿。退出码与 regex 说的都是外壳的，签名说的是结论的：三态
+    并存时听签名的。须对不带 regex 的判据同样生效（退出码判据同骗）。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import (
+        ERROR_CONTRACT,
+        ExecutorDeps,
+    )
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=RegexBenchScripts(
+            stdout="[ERROR] ERR99999 UNKNOWN applicaiton exception\n"
+            "Inference tasks completed\n",
+            stderr="AISBenchRuntimeError: [TINFER-RUNTIME-001] warmup failed.\n"
+            "ClientConnectorError: Cannot connect to host 127.0.0.1:8003\n",
+        ),
+        http_post=lambda url, timeout: 200,
+    )
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "command": ["python", "gen_aisbench_cmd.py"],
+            "accuracy_regex": "Inference tasks completed",
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert result.error_class == ERROR_CONTRACT
+    assert "失败签名" in (result.error or "")
+    # 不落精度结论：测都没测成，一份 pass 字段都没资格写
+    assert not (run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "accuracy.json").exists()
+
+
+def test_accuracy_fail_signature_guards_the_exit_code_verdict_too(tmp_path):
+    """没给读法的精度命令同样被签名拦下——退出码判据对空转外壳同骗。"""
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import (
+        ERROR_CONTRACT,
+        ExecutorDeps,
+    )
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=RegexBenchScripts(
+            stderr="AISBenchRuntimeError: warmup failed. Exit task\n"
+            "Inference tasks completed\n",
+        ),
+        http_post=lambda url, timeout: 200,
+    )
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "command": ["python", "gen_aisbench_cmd.py"],
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert result.error_class == ERROR_CONTRACT
+    assert not (run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "accuracy.json").exists()
+
+
 def test_accuracy_without_regex_keeps_the_exit_code_verdict(tmp_path):
     """没给读法的精度命令维持退出码判据——工程测试集形态（pytest 汇总行自证）。
 
