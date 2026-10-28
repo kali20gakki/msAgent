@@ -22,7 +22,7 @@ from msagent.cli.bootstrap.legacy import (
     dispatch_legacy_command,
 )
 from msagent.tuner_orchestrator import cli as tuner_cli
-from msagent.tuner_orchestrator.coordinator import Coordinator
+from msagent.tuner_orchestrator.coordinator import Coordinator, RunOutcome
 from msagent.tuner_orchestrator.executors.base import ExecutorDeps
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.state.store import StateStore
@@ -261,6 +261,58 @@ def test_resume_restores_phase_from_store(tmp_path, capsys):
     run_dir = seed_run(tmp_path, phase=pm.DECIDE, round_no=4)
     dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1"])
     assert f"{pm.DECIDE}" in capsys.readouterr().out
+
+
+def test_resume_wires_the_registered_budget_into_the_run_deadline(
+    tmp_path, monkeypatch
+):
+    """resume 把 runs 表登记的预算接成 ``run(deadline=...)``。
+
+    真机 27B 两连死实证：resume 此前调 run() 不带 deadline——预算只在 run
+    子命令接了线，resume 起的车一毫秒预算都没有。后果落在 agent 调起上最重：
+    ``_run_deadline`` 为 None 时单个请求挂死在裸 await 上即永久挂死，零事件、
+    零日志、无 traceback，杀进程是唯一出路。
+    """
+    import time as time_mod
+
+    run_dir = seed_run(tmp_path)
+    captured: dict[str, object] = {}
+
+    def fake_run(self, *, max_ticks=1000, deadline=None):  # noqa: ANN001
+        captured["deadline"] = deadline
+        return RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", "")
+
+    monkeypatch.setattr(Coordinator, "run", fake_run)
+    t0 = time_mod.monotonic()
+    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1"])
+    t1 = time_mod.monotonic()
+    deadline = captured.get("deadline")
+    assert deadline is not None
+    # 480 分钟（seed_run 登记值）的单进程会话窗：起点取算 deadline 那一刻的
+    # 单调钟，与 run 子命令同一语义——不与上次进程已烧掉的墙钟纠缠
+    assert t0 + 480 * 60 <= deadline <= t1 + 480 * 60
+
+
+def test_resume_without_a_registered_budget_keeps_deadline_none(tmp_path, monkeypatch):
+    """存量 run 没登记过预算时不凭空造：``deadline=None`` 维持旧行为。
+
+    预算的两个登记位（runs 表列与 intent 内层）都不给：intent 里带
+    budget_minutes 的 run 本就登记过预算，测的是两头皆空的形态。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="Qwen3-8B", intent={"mode": "full_loop"})
+    store.close()
+    captured: dict[str, object] = {}
+
+    def fake_run(self, *, max_ticks=1000, deadline=None):  # noqa: ANN001
+        captured["deadline"] = deadline
+        return RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", "")
+
+    monkeypatch.setattr(Coordinator, "run", fake_run)
+    dispatch(["tuner", "resume", str(run_dir)])
+    assert captured.get("deadline") is None
 
 
 def test_resume_refuses_blocked_run_without_flag(tmp_path, capsys):

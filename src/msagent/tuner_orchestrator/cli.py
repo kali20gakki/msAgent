@@ -968,7 +968,20 @@ def _resume(args: argparse.Namespace) -> int:
         console.print(
             f"从 {coordinator.machine.phase}（第 {coordinator.machine.round_no} 轮）继续"
         )
-        outcome = coordinator.run(max_ticks=args.max_ticks)
+        # 预算窗与 run 对称（真机 27B 两连死实证）：resume 此前调 run() 不带
+        # deadline——预算只在 run 子命令接了线（_run 里 monotonic()+budget*60），
+        # resume 起的车一毫秒预算都没有。两层后果：tick 循环不查预算只是慢；
+        # 而 agent 调起读 _run_deadline=None 时走裸 await（runner.py 的
+        # _ainvoke_within_deadline），单个请求挂死在 await 上即永久挂死——零事件、
+        # 零日志、无 traceback，杀进程是唯一出路。预算值取 runs 表登记的
+        # budget_minutes（_params_from_run 已带回 params）：单进程会话窗语义与
+        # run 一致；存量 run 没登记过预算时不凭空造（deadline=None 维持旧行为
+        # ——没说过预算的 run 不替它定）
+        budget = params.get("budget_minutes")
+        deadline = (
+            time.monotonic() + float(budget) * 60 if budget is not None else None
+        )
+        outcome = coordinator.run(max_ticks=args.max_ticks, deadline=deadline)
         _report_outcome(outcome, run_dir)
         return 0 if outcome.stop_reason in ("closed", "handoff", "paused") else 1
     finally:
