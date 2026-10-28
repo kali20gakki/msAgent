@@ -241,7 +241,17 @@ def freeze_op_inputs(
     fingerprint = round_edit_fingerprint(round_dir)
     accuracy = _json(round_dir / "accuracy.json")
     if accuracy is not None and _measured_for_current_edit(fingerprint, accuracy):
-        inputs["accuracy_pass"] = bool(accuracy.get("pass"))
+        if int(accuracy.get("exit_code") or 0) in _plan_suite_error_codes(base):
+            # 套件自爆＝测量无效（#50，真机 1.95 r27）：apply_penalties 首跑自爆
+            # exit 3 被记成 pass=false 的业务结论照走 ACCURACY_FAIL_RETRY——烧
+            # edit_round、逼换机制而机制从未被测过。无效测量不落 accuracy_pass：
+            # 门禁与派发门走「未测到」分支重派，重派后的有效测量覆盖本件（无效
+            # 那次的痕在任务表与事件流里）。标 ``accuracy_suite_error`` 进事件
+            # payload——离线复算 op_decision 时才分得清「盘上有记录却不顶门」
+            # 是指纹错配还是无效测量，两种缺口的处置完全不同
+            inputs["accuracy_suite_error"] = True
+        else:
+            inputs["accuracy_pass"] = bool(accuracy.get("pass"))
     perf = _json(round_dir / "perf.json")
     if perf is not None and _measured_for_current_edit(fingerprint, perf):
         inputs["perf_measured"] = True
@@ -433,6 +443,30 @@ def _measured_for_current_edit(fingerprint: str | None, record: dict[str, Any]) 
     """实测记录（perf/accuracy）是否属于当前编辑：指纹对不上即不是——旧编辑
     的读数与结论不顶新编辑的门。"""
     return bool(fingerprint and record.get("measured_diff_sha256") == fingerprint)
+
+
+def _plan_suite_error_codes(base: Any) -> tuple[int, ...]:
+    """入：``base`` 算子产物目录。出：plan 声明的「套件自身错误」退出码（#50）。
+
+    退出码语义是**套件自己定的**（真机 1.95 的 apply_penalties：1=异常、
+    2=断言失败、3=套件错误；pytest 另一套），控制面不猜——提案在
+    ``accuracy_suite_error_codes`` 里按套件源码声明，plan.json 落盘后此处与
+    执行器（经派发参数同源传下）各消费一份。形态不合法（缺键/非清单/非整数）
+    一律视为未声明：宁可按旧口径把套件自爆记成未通过被人看见，不可把合法的
+    未通过吞成「无效测量」。
+    """
+    from pathlib import Path
+
+    plan = _json(Path(base) / "plan.json")
+    codes = plan.get("accuracy_suite_error_codes") if isinstance(plan, dict) else None
+    if not isinstance(codes, list):
+        return ()
+    # bool 是 int 子类：True 会混进整数比对，显式排除
+    return tuple(
+        code
+        for code in codes
+        if isinstance(code, int) and not isinstance(code, bool)
+    )
 
 
 def round_timings(base: Any, edit_round: int) -> dict[str, Any]:

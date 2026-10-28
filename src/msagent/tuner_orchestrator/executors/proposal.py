@@ -376,7 +376,9 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     入：``context.task.params`` 需含 ``op``；支持 ``msopprof_args``（采集参数）、
     ``accuracy_command``（工程自带的精度测试命令）、``accuracy_covers``（该命令
-    覆盖被改实现的依据）、``soc``/``soc_basis``（芯片代际及其依据，配置没配时
+    覆盖被改实现的依据）、``accuracy_regex``（精度读法）、
+    ``accuracy_suite_error_codes``（套件自爆退出码，#50——见校验段）、
+    ``soc``/``soc_basis``（芯片代际及其依据，配置没配时
     由提案补上）、``mechanism``、``cases``、``round_no``。
     出：产物为 ``round-N/tuning/<op>/plan.json``；带 shape 修正时一并写回
     ``round-N/hotspots.json``。
@@ -465,6 +467,30 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             return failed(
                 f"accuracy_regex 不是可用的正则（{exc}）——执行器侧编译不了，"
                 "测量时才会炸，损失一轮调起",
+                ERROR_CONTRACT,
+            )
+    # 套件自爆退出码（#50，真机 1.95 r27）：apply_penalties 套件首跑第一用例
+    # 自爆 exit 3，执行器只认「非 0 即未通过」，把套件自身的崩溃记成
+    # accuracy_pass=false 照走 ACCURACY_FAIL_RETRY——烧 edit_round、逼换机制，
+    # 而机制从未被测过（九用例 0 跑成）。退出码语义是**套件自己定的**（该套件
+    # 1=异常、2=断言失败、3=套件错误；pytest 又是另一套），控制面不猜——由
+    # 提案按套件源码声明哪些码表示「套件自身错误＝测量无效」。声明了的码，
+    # 执行器判任务失败不落精度结论、判定层把在盘旧记录视为无效重派重测
+    suite_codes = params.get("accuracy_suite_error_codes")
+    if suite_codes is not None and not params.get("accuracy_command"):
+        return failed(
+            "给了 accuracy_suite_error_codes 但没有 accuracy_command——错误码"
+            "语义挂在精度命令的套件上，孤立的清单没有可判读的对象",
+            ERROR_CONTRACT,
+        )
+    if suite_codes is not None:
+        if not isinstance(suite_codes, list) or not suite_codes or any(
+            isinstance(code, bool) or not isinstance(code, int) for code in suite_codes
+        ):
+            return failed(
+                "accuracy_suite_error_codes 须为非空整数清单（套件自爆退出码，"
+                "如 [3]）——退出码语义见套件源码的 exit 编码约定，非整数项"
+                "无法与命令退出码比对",
                 ERROR_CONTRACT,
             )
     # 收益方向词表在此拦（基线执行器同款判定）：吞吐/带宽类读数不给 higher，
@@ -599,6 +625,9 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "accuracy_regex": params.get("accuracy_regex"),
         # 该命令为何能覆盖被改实现（调用链/import 链）。缺它则上面已判失败
         "accuracy_covers": params.get("accuracy_covers"),
+        # 套件自爆退出码（#50）：这些码表示套件自身错误＝测量无效，执行器与
+        # 判定层同源消费（见上面校验段的真机现场）
+        "accuracy_suite_error_codes": suite_codes,
         # 基准命令与耗时读法：result_saver 只记录不测量，故耗时须由工程自带
         # benchmark 或设备上的计时 harness 测出，而那条命令是项目特有的。
         # 与精度命令同一条纪律：命令由提案给，执行权在控制面。

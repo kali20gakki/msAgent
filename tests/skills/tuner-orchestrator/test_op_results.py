@@ -598,6 +598,66 @@ def test_plan_accepts_a_wellformed_accuracy_regex(tmp_path):
     assert payload["accuracy_regex"] == "acc_avg.*=\\s*([0-9.]+)"
 
 
+def test_plan_refuses_suite_error_codes_without_an_accuracy_command(tmp_path):
+    """孤立的 accuracy_suite_error_codes 拒收——错误码语义挂在精度命令的套件上。
+
+    与 accuracy_regex 的孤立拒收同形：没有命令就没有可判读的对象。真机上
+    「套件自爆码」只可能来自某个具体套件的 exit 编码约定（1.95 的
+    apply_penalties 套件是 1=异常/2=断言失败/3=套件错误，pytest 另一套），
+    悬空的清单是抄来的口径，控制面替它找对象就是猜。
+    """
+    result, _ = plan_task(tmp_path, accuracy_suite_error_codes=[3])
+    assert result.ok is False
+    assert "accuracy_command" in (result.error or "")
+    assert "错误码" in (result.error or "")
+
+
+def test_plan_refuses_malformed_suite_error_codes(tmp_path):
+    """非「非空整数清单」的形态拒收——非整数项无法与命令退出码比对。
+
+    ``True`` 须显式排除（bool 是 int 子类，会混进 ``returncode in codes``
+    的比对——退出码 1 撞上 ``[True]`` 就是把套件错误猜成了测量）。
+    """
+    malformed = [True, "3"]  # bool 混进整数清单的实证形态
+    result, _ = plan_task(
+        tmp_path,
+        accuracy_command=["python", "accuracy_apply_penalties.py"],
+        accuracy_covers="该套件 ref_chain 直接转调被改实现",
+        accuracy_suite_error_codes=malformed,
+    )
+    assert result.ok is False
+    assert "非空整数清单" in (result.error or "")
+
+    result, _ = plan_task(
+        tmp_path,
+        accuracy_command=["python", "accuracy_apply_penalties.py"],
+        accuracy_covers="该套件 ref_chain 直接转调被改实现",
+        accuracy_suite_error_codes=[],
+    )
+    assert result.ok is False
+    assert "非空整数清单" in (result.error or "")
+
+
+def test_plan_accepts_declared_suite_error_codes(tmp_path):
+    """合法声明收下并记进产物——执行器与判定层同源消费这一份。
+
+    真机恢复弧的现成形态：agent 重提 op.plan 只加 ``accuracy_suite_error_
+    codes=[3]``（不动 benchmark_command/timing/方向 → 不触发口径重置），
+    装机后旧 accuracy.json 的 exit 3 记录即按「测量无效」解锁重派。
+    """
+    result, run_dir = plan_task(
+        tmp_path,
+        accuracy_command=["python", "accuracy_apply_penalties.py"],
+        accuracy_covers="该套件 ref_chain 直接转调被改实现",
+        accuracy_suite_error_codes=[3],
+    )
+    assert result.ok, result.error
+    payload = json.loads(
+        (run_dir / "round-1" / "tuning" / OP / "plan.json").read_text(encoding="utf-8")
+    )
+    assert payload["accuracy_suite_error_codes"] == [3]
+
+
 def test_plan_refuses_a_dict_without_a_command(tmp_path):
     """msopprof_args 给了字典但缺 command 时在落盘前拒收——没有可执行的内容。
 
@@ -1648,6 +1708,116 @@ def test_accuracy_without_regex_keeps_the_exit_code_verdict(tmp_path):
     assert result.ok, result.error
     assert result.metrics["accuracy_pass"] is True
     assert result.metrics["verdict_basis"] == "exit_code"
+
+
+class ExitingBenchScripts(RegexBenchScripts):
+    """``RegexBenchScripts`` 的可变退出码变体——套件自爆用例只差这一格。"""
+
+    def __init__(self, returncode: int, stderr: str = "") -> None:
+        super().__init__(stderr=stderr)
+        self.returncode = returncode
+
+    def _executor(self, command, *, cwd, env, timeout):
+        return self.returncode, self.stdout, self.stderr
+
+
+def test_a_declared_suite_error_code_is_an_unmeasured_run_not_a_verdict(tmp_path):
+    """撞 plan 声明的套件错误码 → 测试没跑成：failed 不落精度结论。
+
+    真机 1.95 r27 定案形态：apply_penalties 套件首跑第一用例即自爆
+    （ref_chain 侧 torch.where 广播错，151936 vs 8），退出码 3——该套件
+    约定的「套件自身错误」（1=异常、2=断言失败、3=套件错误，pytest 另
+    一套）。旧口径把它记成 ``accuracy_pass=false`` 照走 ACCURACY_FAIL_
+    RETRY：烧 edit_round、逼换机制，而九用例零跑成、机制从未被测过。
+    撞码判任务失败（ERROR_ENVIRONMENT——套件的 bug 不是提案的错，与
+    resolve_edit_tree 同位），白烧由既有失败计数兜住（连败即 blocked）。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import (
+        ERROR_ENVIRONMENT,
+        ExecutorDeps,
+    )
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=ExitingBenchScripts(
+            3,
+            stderr=(
+                "Traceback (most recent call last):\n"
+                "RuntimeError: The size of tensor a (151936) must match the size"
+                " of tensor b (8) at non-singleton dimension 1\n"
+            ),
+        ),
+        http_post=lambda url, timeout: 200,
+    )
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "command": ["python", "accuracy_apply_penalties.py"],
+            "accuracy_suite_error_codes": [3],
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert result.error_class == ERROR_ENVIRONMENT
+    assert "套件自身错误" in (result.error or "")
+    assert "重派" in (result.error or "")  # 说破修套件后的出路
+    # 不落精度结论：测都没测成，一份 pass 字段都没资格写
+    assert not (
+        run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "accuracy.json"
+    ).exists()
+
+
+def test_an_undeclared_exit_code_stays_a_business_verdict(tmp_path):
+    """同一退出码未声明时维持旧口径——宁可把自爆记成未通过被人看见。
+
+    退出码语义只有套件作者知道：不声明时 3 就只是「命令以 3 退出」，按
+    退出码判据收账（pass=false 落盘，verdict_basis 可辨），agent 在档案
+    里看得见失败、还有机会补声明。反过来若控制面擅自猜「非零即套件错」，
+    真跑出来的未通过会被吞成「测量无效」，门禁永远过不去且无人知道为什么
+    ——吞真比记假更糟（记假至少还在档案里）。
+    """
+    import json as _json
+
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=ExitingBenchScripts(3, stderr="RuntimeError: broadcast fail\n"),
+        http_post=lambda url, timeout: 200,
+    )
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "command": ["python", "accuracy_apply_penalties.py"],
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    assert result.metrics["accuracy_pass"] is False
+    assert result.metrics["verdict_basis"] == "exit_code"
+    payload = _json.loads(
+        (
+            run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "accuracy.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert payload["pass"] is False
+    assert payload["exit_code"] == 3
 
 
 def test_accuracy_refuses_a_command_pinned_outside_the_run_cards(tmp_path):

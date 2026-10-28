@@ -1052,6 +1052,24 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     else:
         verdict_basis = "exit_code"
         passed = returncode == 0
+    # 套件自爆退出码（#50，真机 1.95 r27）：apply_penalties 套件首跑第一用例
+    # 即自爆 exit 3（ref_chain 广播错），九用例零跑成——而退出码非 0 在此只被
+    # 记成 pass=false 的**业务结论**，机器照走 ACCURACY_FAIL_RETRY：烧
+    # edit_round、逼换机制，机制却从未被测过（事后取证：编辑无辜，套件修好后
+    # 9/9 位精确全过）。退出码语义是套件自己定的（该套件 1=异常、2=断言失败、
+    # 3=套件错误；pytest 另一套），控制面不猜——plan 声明哪些码是套件自身
+    # 错误，撞码即"测试没跑成"：判任务失败、不落精度结论，与失败签名同位。
+    # 判任务失败而非落 false，测量烧的预算由既有失败计数兜住（连败即 blocked）
+    suite_codes = params.get("accuracy_suite_error_codes")
+    if suite_codes and returncode in suite_codes:
+        return failed(
+            f"精度命令退出码 {returncode}，plan 声明它是套件自身错误的码"
+            f"（accuracy_suite_error_codes={list(suite_codes)}）——测试没跑成，"
+            "不落精度结论：套件自爆是测量无效，不是「未通过」，照 ACCURACY_FAIL_"
+            "RETRY 走会烧 edit_round 逼换机制而机制从未被测过。修套件后 resume——"
+            "重派由「未测到」分支自动发生",
+            ERROR_ENVIRONMENT,
+        )
     payload = {
         "pass": passed,
         "exit_code": returncode,

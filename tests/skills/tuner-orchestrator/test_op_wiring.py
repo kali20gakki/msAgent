@@ -676,6 +676,40 @@ def test_accuracy_task_carries_the_plan_s_accuracy_regex(tmp_path):
     assert tasks[0].params["accuracy_regex"] == r"acc_avg.*=\s*([0-9.]+)"
 
 
+def test_accuracy_task_carries_the_plan_s_suite_error_codes(tmp_path):
+    """套件自爆退出码随派发透传——与 accuracy_regex 同一条链。
+
+    断在派发侧的话（真机 1.95 r27 解锁弧正等这条链）：plan 声明 [3]、
+    执行器收不到，套件自爆照旧被记成 accuracy_pass=false 烧 edit_round。
+    """
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_ACCURACY,
+        plan=dict(
+            PLAN_WITH_BENCH,
+            accuracy_command=["python", "accuracy_apply_penalties.py"],
+            accuracy_suite_error_codes=[3],
+        ),
+    )
+    _baseline_done(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+        )
+        tasks = handlers.plan_tasks(context)
+    finally:
+        coordinator.close()
+    assert [t.kind for t in tasks] == ["op.accuracy"]
+    assert tasks[0].params["accuracy_suite_error_codes"] == [3]
+
+
 def test_accuracy_ensures_the_service_before_dispatch(tmp_path):
     """精度全集打在推理服务上——服务不在时先重启，不派必败的精度任务。
 
@@ -2502,6 +2536,69 @@ def test_a_stale_stamp_reopens_the_measurement_gate(tmp_path):
         (round1 / "patch.diff").write_text("diff --git a/y b/y\n", encoding="utf-8")
         context = _planning_context(coordinator)
         assert [task.kind for task in handlers.plan_tasks(context)] == ["op.accuracy"]
+    finally:
+        coordinator.close()
+
+
+def test_a_suite_error_record_does_not_hold_the_gate_and_redispatches(tmp_path):
+    """撞声明码的在盘旧记录判无效——不顶门、照派 op.accuracy（#50）。
+
+    真机 1.95 r27 的解锁弧：旧口径把套件自爆（exit 3）记成
+    ``accuracy_pass=false`` 的业务结论，ACCURACY_FAIL_RETRY 烧掉一轮
+    edit_round、逼换机制，而九用例零跑成、机制从未被测过。plan 补声明
+    ``accuracy_suite_error_codes=[3]`` 后，同一份在盘记录按「测量无效」
+    处理——不落 ``accuracy_pass``（子状态机不动，不烧轮次）、派发门走
+    「未测到」分支自动重派；修好 harness 后 resume，重派的有效测量覆盖
+    本件。**旧件不删不改名**：无效那次的痕留在任务表与事件流里，
+    ``accuracy_suite_error`` 标进冻结事实随 op_decision 事件落盘——离线
+    复算时才分得清「盘上有记录却不顶门」是指纹错配还是无效测量，两种
+    缺口的处置完全不同。
+    """
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_ACCURACY,
+        plan=dict(
+            PLAN_WITH_BENCH,
+            accuracy_command=["python", "accuracy_apply_penalties.py"],
+            accuracy_suite_error_codes=[3],
+        ),
+    )
+    _baseline_done(run_dir)
+    round1 = run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
+    round1.mkdir(parents=True, exist_ok=True)
+    (round1 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    _write(round1 / "edit.json", {"variable": "v1"})
+    _write(
+        round1 / "accuracy.json",
+        {
+            "pass": False,
+            "exit_code": 3,
+            "measured_diff_sha256": om.round_edit_fingerprint(round1),
+        },
+    )
+    store = StateStore(run_dir, "tuner-demo")
+    _seed_succeeded(store, "op.accuracy", {"op": OP, "edit_round": 1})
+    store.close()
+
+    # 冻结事实：无效测量不落 accuracy_pass，落 suite_error 标记
+    inputs = om.freeze_op_inputs(
+        run_dir / "round-1" / "tuning" / OP,
+        op_state=om.OP_ACCURACY,
+        edit_round=1,
+    )
+    assert "accuracy_pass" not in inputs
+    assert inputs["accuracy_suite_error"] is True
+    # 子状态机不动——不是「未通过」，是「没有可判的东西」
+    assert om.decide_next_op_state(inputs) is None
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        # 记录在、产物在、章也对——仍按「未测到」重派，不短路
+        context = _planning_context(coordinator)
+        tasks = handlers.plan_tasks(context)
+        assert [task.kind for task in tasks] == ["op.accuracy"]
+        # 重派的任务仍带声明码：harness 未修好时再爆，执行器还能认出来
+        assert tasks[0].params["accuracy_suite_error_codes"] == [3]
     finally:
         coordinator.close()
 
