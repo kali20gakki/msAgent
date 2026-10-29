@@ -44,14 +44,25 @@ def start(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     resolved = params.get("resolved") or _load_resolved(deps)
     if not isinstance(resolved, dict):
-        return failed("缺少已解析配置，无法构造启动命令", ERROR_CONTRACT)
+        return failed(
+            "缺少已解析配置，无法构造启动命令"
+            "——先跑 op.baseline 生成 baseline/resolved.json，再重提本任务",
+            ERROR_CONTRACT,
+        )
 
     command = resolved.get("serve_command")
     if not isinstance(command, list) or not command:
-        return failed("已解析配置中的 serve_command 缺失或格式非法", ERROR_CONTRACT)
+        return failed(
+            "已解析配置中的 serve_command 缺失或格式非法"
+            "——在 e2e 配置里写明 serve_command（命令词数组）后重跑",
+            ERROR_CONTRACT,
+        )
     port = int(params.get("port") or resolved.get("port") or 0)
     if port <= 0:
-        return failed("已解析配置中的端口非法", ERROR_CONTRACT)
+        return failed(
+            "已解析配置中的端口非法——在 e2e 配置里写明合法端口号后重跑",
+            ERROR_CONTRACT,
+        )
 
     if manager.is_running() and params.get("reuse_running", True):
         pid = manager.read_pid()

@@ -101,13 +101,19 @@ def resolve(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     resolved = result.output
     if not isinstance(resolved, dict):
-        return failed(f"{RESOLVED_REL_PATH} 未生成或内容非 JSON 对象", ERROR_CONTRACT)
+        return failed(
+            f"{RESOLVED_REL_PATH} 未生成或内容非 JSON 对象"
+            "——先核对 e2e 配置输入与解析脚本的日志输出，再重跑本任务",
+            ERROR_CONTRACT,
+        )
     missing = [
         key for key in ("serve_command", "aisbench_args", "port") if key not in resolved
     ]
     if missing:
         return failed(
-            f"{RESOLVED_REL_PATH} 缺少必需字段：{'、'.join(missing)}", ERROR_CONTRACT
+            f"{RESOLVED_REL_PATH} 缺少必需字段：{'、'.join(missing)}"
+            "——在 e2e 配置里补上对应项后重跑",
+            ERROR_CONTRACT,
         )
 
     return succeeded(
@@ -346,7 +352,11 @@ def env_snapshot(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     scope = str(params.get("scope") or "")
     if not scope:
-        return failed("缺少 scope，无法确定快照落点", ERROR_CONTRACT)
+        return failed(
+            "缺少 scope，无法确定快照落点"
+            "——派发参数里带上 scope（before / after）后重提",
+            ERROR_CONTRACT,
+        )
 
     health_latest = None
     data = _read_json(deps.run_dir / health.HEALTH_REL_PATH)

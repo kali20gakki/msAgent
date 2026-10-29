@@ -51,7 +51,12 @@ def evaluate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     try:
         verdict = decision.evaluate_from_root(deps.run_dir, cli_params)
     except Exception as exc:  # 判定库对损坏产物已有处置，此处只兜住意外
-        return failed(f"判定执行失败：{type(exc).__name__}: {exc}", ERROR_CONTRACT)
+        return failed(
+            f"判定执行失败：{type(exc).__name__}: {exc}"
+            "——交人工：这是编排机器段判定脚手的意外故障，重试重提无用，"
+            "须先修 decision 库或本轮产物后重跑",
+            ERROR_CONTRACT,
+        )
 
     payload = verdict.as_dict()
     output_path = deps.run_dir / "state" / f"verdict-{round_no}.json"

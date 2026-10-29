@@ -72,7 +72,8 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     mode = str(params.get("verify_mode") or "full")
     if mode not in _VERIFY_MODES:
         return failed(
-            f"未知的复验档位 {mode!r}（可选：{'、'.join(_VERIFY_MODES)}）",
+            f"未知的复验档位 {mode!r}（可选：{'、'.join(_VERIFY_MODES)}）"
+            "——改成所列档位之一后重提",
             ERROR_CONTRACT,
         )
     steps: dict[str, Any] = {"verify_mode": mode}
@@ -83,7 +84,8 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     )
     if not target:
         return failed(
-            "既未指定回退目标提交，生效态中也无记录，无法确定回退到哪个版本",
+            "既未指定回退目标提交，生效态中也无记录，无法确定回退到哪个版本"
+            "——派发参数里带上 target_commit 后重提",
             ERROR_CONTRACT,
         )
 
@@ -122,7 +124,11 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         port = int(params.get("port") or 0)
         serve_command = params.get("serve_command")
         if not serve_command or port <= 0:
-            return failed("需要重启服务，但缺少启动命令或端口", ERROR_CONTRACT)
+            return failed(
+                "需要重启服务，但缺少启动命令或端口"
+                "——派发参数里带上 serve_command 与 port 后重提",
+                ERROR_CONTRACT,
+            )
         handle = manager.start(list(serve_command), port=port, env=params.get("env"))
         new_pid = handle.pid
         healthy = manager.wait_healthy(

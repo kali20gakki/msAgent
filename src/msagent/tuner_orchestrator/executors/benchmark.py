@@ -136,7 +136,11 @@ def _run_aisbench(
     params: dict[str, Any] = context.task.params
     resolved = params.get("resolved") or _load_resolved(deps)
     if not isinstance(resolved, dict):
-        return None, failed("缺少已解析配置，无法构造基准命令", ERROR_CONTRACT)
+        return None, failed(
+            "缺少已解析配置，无法构造基准命令"
+            "——先跑 op.baseline 生成 baseline/resolved.json，再重提本任务",
+            ERROR_CONTRACT,
+        )
 
     work_dir.mkdir(parents=True, exist_ok=True)
     before = {p.name for p in work_dir.iterdir() if p.is_dir()}
@@ -173,7 +177,8 @@ def _run_aisbench(
     produced = _new_run_dir(work_dir, before)
     if produced is None:
         return None, failed(
-            f"{mode} 模式执行返回成功，但 {work_dir} 下未出现新的结果目录",
+            f"{mode} 模式执行返回成功，但 {work_dir} 下未出现新的结果目录"
+            "——先核对 aisbench.log 与 work-dir 参数是否指到同一处，再重跑",
             ERROR_CONTRACT,
         )
     return produced, None
@@ -193,7 +198,11 @@ def golden(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     dataset = params.get("custom_dataset_path")
     if not dataset:
-        return failed("golden 模式缺少 custom_dataset_path", ERROR_CONTRACT)
+        return failed(
+            "golden 模式缺少 custom_dataset_path"
+            "——提案里带上 custom_dataset_path（问答 jsonl 路径）后重提",
+            ERROR_CONTRACT,
+        )
 
     base = scope_dir(deps.run_dir, params)
     work_dir = base / "e2e" / "accuracy" / "raw"
@@ -220,7 +229,11 @@ def golden(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
         if unreachable:
             return failed(unreachable, ERROR_ENVIRONMENT)
-        return failed(f"{produced} 下未找到预测结果文件", ERROR_CONTRACT)
+        return failed(
+            f"{produced} 下未找到预测结果文件"
+            "——先核对 aisbench.log 里推理是否真跑成，再重跑",
+            ERROR_CONTRACT,
+        )
 
     index_path = base / "e2e" / "accuracy" / "golden.json"
     index_path.parent.mkdir(parents=True, exist_ok=True)
@@ -292,7 +305,9 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         if unreachable:
             return failed(unreachable, ERROR_ENVIRONMENT)
         return failed(
-            f"归一化结果缺少 {THROUGHPUT_KEY} 字段，无法参与中位数计算", ERROR_CONTRACT
+            f"归一化结果缺少 {THROUGHPUT_KEY} 字段，无法参与中位数计算"
+            "——先核对 aisbench.log 里压测是否真跑成，再重跑",
+            ERROR_CONTRACT,
         )
 
     # 稳态样本数门禁：stable_stage 只统计在飞并发维持在上限附近的那段请求，样本
@@ -342,7 +357,8 @@ def aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     files = sorted(perf_dir.glob("*.json")) if perf_dir.is_dir() else []
     if len(files) < min_rounds:
         return failed(
-            f"{perf_dir} 下仅 {len(files)} 轮结果，少于要求的 {min_rounds} 轮",
+            f"{perf_dir} 下仅 {len(files)} 轮结果，少于要求的 {min_rounds} 轮"
+            f"——先跑满 {min_rounds} 轮 perf 再重提本汇总",
             ERROR_CONTRACT,
         )
 
@@ -352,10 +368,18 @@ def aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            return failed(f"{path.name} 不可读：{exc}", ERROR_CONTRACT)
+            return failed(
+                f"{path.name} 不可读：{exc}"
+                "——先核对该轮结果文件是否损坏，必要时重跑该轮",
+                ERROR_CONTRACT,
+            )
         value = data.get(THROUGHPUT_KEY) if isinstance(data, dict) else None
         if not isinstance(value, (int, float)) or isinstance(value, bool):
-            return failed(f"{path.name} 缺少数值型 {THROUGHPUT_KEY}", ERROR_CONTRACT)
+            return failed(
+                f"{path.name} 缺少数值型 {THROUGHPUT_KEY}"
+                "——重跑该轮使产出完整读数后再提汇总",
+                ERROR_CONTRACT,
+            )
         throughputs.append(float(value))
         load = data.get("host_load") if isinstance(data, dict) else None
         if isinstance(load, dict) and load.get("loadavg_1m") is not None:

@@ -334,7 +334,7 @@ def test_unknown_soc_refuses_with_known_mapping(tmp_path):
     result = run_execute(deps)
     assert not result.ok
     assert result.error_class == "contract_violation"
-    assert "ascend910b" in result.error and "配对 soc" in result.error
+    assert "ascend910b" in result.error and "写明 soc" in result.error
 
 
 # ---------------------------------------------------------------- 先后规则

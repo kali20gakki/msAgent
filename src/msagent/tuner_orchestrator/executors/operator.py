@@ -559,13 +559,17 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     base = _tuning_dir(deps, params)
     if base is None:
-        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+        return failed(
+            "缺少算子名，无法定位调优产物目录——提案里带上 op 后重提",
+            ERROR_CONTRACT,
+        )
 
     shapes = params.get("shapes_topn")
     if not shapes:
         return failed(
             "缺少实际调用 shape/dtype 清单——基线、采集与精度套三处同用它，"
-            "禁止 smoke shape 替代",
+            "禁止 smoke shape 替代——提案里带上 shapes_topn（归因交接的实际调用值）"
+            "后重提",
             ERROR_CONTRACT,
         )
 
@@ -576,7 +580,7 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(
             "timing_direction 只认 lower（读数越小越好，如耗时）或 higher（越大"
             "越好，如吞吐/带宽），收到的是 {direction!r}——它决定收益的符号口径，"
-            "不敢替提案默认",
+            "不敢替提案默认——把 timing_direction 改成 lower 或 higher 后重提",
             ERROR_CONTRACT,
         )
 
@@ -670,7 +674,11 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 f"基准命令跑不动：{note}——当前候选连续两次即按换次候选处理",
                 ERROR_BUILD,
             )
-        return failed(f"基线测量未得到耗时：{note}", ERROR_CONTRACT)
+        return failed(
+            f"基线测量未得到耗时：{note}"
+            "——核对基准命令输出与读法（timing_regex/timing_json_field）后重跑",
+            ERROR_CONTRACT,
+        )
 
     try:
         result = _record_result(
@@ -684,7 +692,7 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             log_path=base / "baseline.log",
         )
     except ValueError as exc:
-        return failed(str(exc), ERROR_CONTRACT)
+        return failed(str(exc) + "——按报错修正后重提", ERROR_CONTRACT)
     if not result.ok:
         return failed(f"基线落盘失败：{result.error_summary()}", ERROR_SCRIPT)
 
@@ -803,7 +811,10 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     base = _tuning_dir(deps, params)
     if base is None:
-        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+        return failed(
+            "缺少算子名，无法定位调优产物目录——提案里带上 op 后重提",
+            ERROR_CONTRACT,
+        )
 
     extra = params.get("args")
     if not extra:
@@ -821,7 +832,9 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     mode = str(params.get("mode") or "device")
     argv, form_error = msopprof_argv(extra, mode)
     if form_error:
-        return failed(form_error, ERROR_CONTRACT)
+        return failed(
+            form_error + "——按报错修正采集参数形态后重提", ERROR_CONTRACT
+        )
     if isinstance(extra, dict):
         # 字典形态的 command 也是一条 shell 命令行，env 前缀同样会盖掉 run 的
         # 分配卡——与基准、精度两处同一道门（真机 plan 带的精度命令就钉过分配外
@@ -846,7 +859,7 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         # 相对 work_dir 按 run 目录归一（``_work_dir`` 的教训记录）
         params = {**params, "cwd": _work_dir(deps, params)}
     except ValueError as exc:
-        return failed(str(exc), ERROR_CONTRACT)
+        return failed(str(exc) + "——按报错修正后重提", ERROR_CONTRACT)
     returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 非 skill 脚本
         argv,
         cwd=params.get("cwd"),
@@ -956,12 +969,16 @@ def bound_analyze(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     base = _tuning_dir(deps, params)
     if base is None:
-        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+        return failed(
+            "缺少算子名，无法定位调优产物目录——提案里带上 op 后重提",
+            ERROR_CONTRACT,
+        )
 
     msprof_dir = Path(str(params.get("msprof_dir") or base / "msopprof"))
     if not msprof_dir.is_dir():
         return failed(
-            f"msOpProf 采集目录不存在：{msprof_dir}——Bound 初筛需要指标 CSV",
+            f"msOpProf 采集目录不存在：{msprof_dir}——Bound 初筛需要指标 CSV"
+            "——先跑 op.msopprof 生成指标 CSV 后重提",
             ERROR_CONTRACT,
         )
 
@@ -1057,13 +1074,17 @@ def caller_scan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     base = _tuning_dir(deps, params)
     if base is None:
-        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+        return failed(
+            "缺少算子名，无法定位调优产物目录——提案里带上 op 后重提",
+            ERROR_CONTRACT,
+        )
     op = str(params.get("op") or "")
     raw_term = str(params.get("term") or "").strip()
     term = raw_term or op
     if len(term) > 200:
         return failed(
-            f"搜索词过长（{len(term)} > 200 字符）——反查的是符号名，不是一段文本",
+            f"搜索词过长（{len(term)} > 200 字符）——反查的是符号名，不是一段文本"
+            "——把 term 换成符号名后重提",
             ERROR_CONTRACT,
         )
 
@@ -1134,11 +1155,15 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     base = _tuning_dir(deps, params)
     if base is None:
-        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+        return failed(
+            "缺少算子名，无法定位调优产物目录——提案里带上 op 后重提",
+            ERROR_CONTRACT,
+        )
     command = params.get("command")
     if not command:
         return failed(
-            "缺少精度测试命令——容差只能来自工程现有测试，不得由控制面臆造",
+            "缺少精度测试命令——容差只能来自工程现有测试，不得由控制面臆造"
+            "——提案里带上 command（工程现有测试的命令行）后重提",
             ERROR_CONTRACT,
         )
 
@@ -1174,7 +1199,7 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         # 相对 work_dir 按 run 目录归一（``_work_dir`` 的教训记录）
         params = {**params, "cwd": _work_dir(deps, params)}
     except ValueError as exc:
-        return failed(str(exc), ERROR_CONTRACT)
+        return failed(str(exc) + "——按报错修正后重提", ERROR_CONTRACT)
     returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 工程自带命令
         argv,
         cwd=params.get("cwd"),
@@ -1199,7 +1224,7 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(
             f"精度命令输出含失败签名（{fail_hit}）——测试没有跑成，不得记"
             "精度结论。真机 27B 形态：推理服务未起/运行时异常时 aisbench 外壳"
-            "照样退出码 0，退出码与 accuracy_regex 都是外壳的口径。先核服务"
+            "照样退出码 0，退出码与 accuracy_regex 都是外壳的口径。先核对服务"
             "（curl /v1/models），再重派",
             ERROR_CONTRACT,
         )
@@ -1229,7 +1254,7 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             return failed(
                 "精度命令退出码 0 但输出中未见精度读数（accuracy_regex 未命中）"
                 "——测试没有跑成，不得记精度结论。真机 27B 形态：推理服务未起时"
-                "外壳照样退出码 0（假 pass 已落过档案）。先核服务在不在、精度命令"
+                "外壳照样退出码 0（假 pass 已落过档案）。先核对服务在不在、精度命令"
                 "打的输出形态是否与 accuracy_regex 相符",
                 ERROR_CONTRACT,
             )
@@ -1302,12 +1327,16 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     base = _tuning_dir(deps, params)
     if base is None:
-        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+        return failed(
+            "缺少算子名，无法定位调优产物目录——提案里带上 op 后重提",
+            ERROR_CONTRACT,
+        )
 
     scope = _read_json(base / "scope.json")
     if scope is None:
         return failed(
-            "缺少 scope.json——计时口径须与基线一致，而口径记在那里",
+            "缺少 scope.json——计时口径须与基线一致，而口径记在那里"
+            "——先跑 op.baseline 生成 scope.json 后重提",
             ERROR_CONTRACT,
         )
     timing = scope.get("timing") or {}
@@ -1337,7 +1366,11 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         deps, measured_params, log_path=output_dir / "perf_bench.log"
     )
     if kernel_avg_us is None:
-        return failed(f"复测未得到耗时：{note}", ERROR_CONTRACT)
+        return failed(
+            f"复测未得到耗时：{note}"
+            "——核对基准命令输出与读法（timing_regex/timing_json_field）后重跑",
+            ERROR_CONTRACT,
+        )
 
     # 本轮精度结论由精度任务落盘；没有它时记 fail 而不是 pass——"没测到"与"测过了
     # 且通过"是两件事，而后者会让一个未验精度的改动进入回灌判定
@@ -1362,7 +1395,7 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             log_path=output_dir / "perf.log",
         )
     except ValueError as exc:
-        return failed(str(exc), ERROR_CONTRACT)
+        return failed(str(exc) + "——按报错修正后重提", ERROR_CONTRACT)
     if not result.ok:
         return failed(
             f"microbench 结果落盘失败：{result.error_summary()}", ERROR_SCRIPT
@@ -1412,10 +1445,17 @@ def delta_report(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     base = _tuning_dir(deps, params)
     if base is None:
-        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+        return failed(
+            "缺少算子名，无法定位调优产物目录——提案里带上 op 后重提",
+            ERROR_CONTRACT,
+        )
     missing = [k for k in ("baseline_result", "after_result") if not params.get(k)]
     if missing:
-        return failed(f"缺少必需参数：{'、'.join(missing)}", ERROR_CONTRACT)
+        return failed(
+            f"缺少必需参数：{'、'.join(missing)}"
+            "——派发参数里带上所列结果文件的路径后重提",
+            ERROR_CONTRACT,
+        )
 
     output = base / "comparison.md"
     # 方向从 scope 读回而非由调用方另给：口径（含方向）的唯一事实源是基线冻下的
@@ -1444,7 +1484,11 @@ def delta_report(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not result.ok:
         return failed(f"对比报告生成失败：{result.error_summary()}", ERROR_SCRIPT)
     if not (output.is_file() and output.stat().st_size > 0):
-        return failed("对比报告生成返回成功，但产物为空", ERROR_CONTRACT)
+        return failed(
+            "对比报告生成返回成功，但产物为空"
+            "——重跑本任务；再空则对照 delta.log 查明原因后重提",
+            ERROR_CONTRACT,
+        )
 
     rel = output.relative_to(deps.run_dir).as_posix()
     return succeeded(artifacts=[artifact(rel, "op_comparison")])
@@ -1467,10 +1511,17 @@ def stop_eval(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     base = _tuning_dir(deps, params)
     if base is None:
-        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+        return failed(
+            "缺少算子名，无法定位调优产物目录——提案里带上 op 后重提",
+            ERROR_CONTRACT,
+        )
     state = params.get("state")
     if not isinstance(state, dict):
-        return failed("缺少迭代状态，无法判定停止准则", ERROR_CONTRACT)
+        return failed(
+            "缺少迭代状态，无法判定停止准则"
+            "——派发参数里带上 state（各轮迭代状态）后重提",
+            ERROR_CONTRACT,
+        )
 
     base.mkdir(parents=True, exist_ok=True)
     state_path = base / "stop_state.json"
@@ -1542,7 +1593,10 @@ def critic(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     base = _tuning_dir(deps, params)
     if base is None:
-        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+        return failed(
+            "缺少算子名，无法定位调优产物目录——提案里带上 op 后重提",
+            ERROR_CONTRACT,
+        )
 
     edit_round = int(params.get("edit_round") or 0)
     evidence = params.get("evidence")

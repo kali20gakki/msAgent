@@ -480,7 +480,11 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     round_no = int(params.get("round_no") or 0)
     if round_no <= 0:
-        return failed("缺少轮号，无法定位回灌产物目录", ERROR_CONTRACT)
+        return failed(
+            "缺少轮号，无法定位回灌产物目录"
+            "——派发参数里带上 round_no 后重提",
+            ERROR_CONTRACT,
+        )
 
     round_dir = deps.run_dir / f"round-{round_no}"
     result_path = round_dir / "redeploy_result.json"
@@ -511,11 +515,17 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
     op = str(candidate.get("op") or "")
     if not op:
-        return failed("selected 候选缺算子名（op）——无从定位产物与编译目标", ERROR_CONTRACT)
+        return failed(
+            "selected 候选缺算子名（op）——无从定位产物与编译目标；"
+            "先核对归因产物补齐 op 后重提",
+            ERROR_CONTRACT,
+        )
 
     cls, cls_detail = classify(candidate.get("source"), candidate.get("dsl"))
     if not cls:
-        return failed(cls_detail, ERROR_CONTRACT)
+        return failed(
+            cls_detail + "——按报错修正候选的 source/dsl 后重提", ERROR_CONTRACT
+        )
     # 独立 AscendC 工程的细分：source_path 的仓形态带 build.sh + op_host 即是
     if cls == CLASS_CANN_BUILTIN and _is_standalone_project(
         str(candidate.get("source_path") or "")
@@ -530,7 +540,9 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not repo:
         return failed(
             "取不到代码仓根（配置解析的 vllm_ascend_root 与任务参数都没有）——"
-            "改动不在可定位的源码树里，回灌无从做起",
+            "改动不在可定位的源码树里，回灌无从做起；"
+            "在 e2e 配置里写明 vllm_ascend_root"
+            "（或派发参数带上 repo_dir）后重提",
             ERROR_CONTRACT,
         )
 
@@ -546,7 +558,7 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(
             f"芯片代际 {soc!r} 换算不出编译架构（已知映射：{known}）——同一块芯片"
             "各仓叫法不同，拿错会静默按默认代际编译，不猜。请在 e2e_config.yaml "
-            "配对 soc",
+            "写明 soc（按已知映射）后重跑",
             ERROR_CONTRACT,
         )
 
@@ -620,7 +632,11 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             timeout_sec=1800,
         )
         if not build.ok:
-            return failed(f"csrc 增量重编失败：{build.error_summary()}", ERROR_BUILD)
+            return failed(
+                f"csrc 增量重编失败：{build.error_summary()}"
+                "——按编译日志修正源码后重提；环境缺件则交人工",
+                ERROR_BUILD,
+            )
 
     # 步骤 3：重启服务（旧进程仍加载着旧实现，不重启测的还是旧代码）
     manager = deps.service_manager()
@@ -630,7 +646,8 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not isinstance(serve_command, list) or not serve_command or port <= 0:
         return failed(
             "重启服务缺启动命令或端口（resolved 的 serve_command/port）——"
-            "不重启则服务加载的还是旧实现",
+            "不重启则服务加载的还是旧实现；"
+            "在 e2e 配置里写明 serve_command 与 port 后重提",
             ERROR_CONTRACT,
         )
     if manager.is_running():
@@ -748,7 +765,8 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if errors:
         return failed(
             "执行器拼出的回灌产物不合规（写侧自检）："
-            + "；".join(str(e) for e in errors),
+            + "；".join(str(e) for e in errors)
+            + "——执行器自拼不合规属编排缺陷，交人工修好后重跑",
             ERROR_CONTRACT,
         )
 

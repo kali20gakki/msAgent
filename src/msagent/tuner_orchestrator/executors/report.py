@@ -102,20 +102,31 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     throughput = _throughput_median(baseline_dir / "e2e" / "perf_summary.json")
     if throughput is None:
         return failed(
-            "缺少基线性能汇总：baseline/e2e/perf_summary.json", ERROR_CONTRACT
+            "缺少基线性能汇总：baseline/e2e/perf_summary.json"
+            "——先跑满基线 perf 轮并汇总，再重提本任务",
+            ERROR_CONTRACT,
         )
 
     resolved = params.get("resolved") or _load_resolved(deps)
     if not isinstance(resolved, dict):
-        return failed("缺少已解析配置，无法锁定度量口径", ERROR_CONTRACT)
+        return failed(
+            "缺少已解析配置，无法锁定度量口径"
+            "——先跑 op.baseline 生成 baseline/resolved.json，再重提本任务",
+            ERROR_CONTRACT,
+        )
     bench_lock = build_bench_lock(resolved)
     if not bench_lock:
-        return failed("已解析配置缺少基准参数，度量口径无从锁定", ERROR_CONTRACT)
+        return failed(
+            "已解析配置缺少基准参数，度量口径无从锁定"
+            "——在 e2e 配置里补上基准参数后重跑",
+            ERROR_CONTRACT,
+        )
     absent = [key for key in CALIBER_KEYS if key not in bench_lock]
     if absent:
         return failed(
             f"度量口径缺少决定吞吐可比性的字段：{'、'.join(absent)}——"
-            "锁不住这些参数，后续轮次改了压测口径也无从发现",
+            "锁不住这些参数，后续轮次改了压测口径也无从发现；"
+            "在 e2e 配置里补上所缺字段后重跑",
             ERROR_CONTRACT,
         )
 
@@ -130,7 +141,8 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     errors = schema.validate_baseline(payload, path=rel)
     if errors:
         return failed(
-            "组装的基线摘要不符合约定：" + "；".join(str(e) for e in errors),
+            "组装的基线摘要不符合约定：" + "；".join(str(e) for e in errors)
+            + "——按所列字段修正后重提",
             ERROR_CONTRACT,
         )
 
@@ -162,7 +174,11 @@ def golden_compare(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     round_no = int(params.get("round_no", context.task.round_no))
     baselines = _prediction_files(params.get("baseline"))
     if not baselines:
-        return failed("缺少基线预测文件", ERROR_CONTRACT)
+        return failed(
+            "缺少基线预测文件"
+            "——先跑 golden 生成基线预测，再带上 baseline 清单重提",
+            ERROR_CONTRACT,
+        )
 
     output_path = (
         deps.run_dir / f"round-{round_no}" / "e2e" / "accuracy" / "golden_compare.json"
@@ -226,7 +242,9 @@ def round_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     current = _throughput_median(round_dir / "e2e" / "perf_summary.json")
     if current is None:
         return failed(
-            f"缺少本轮性能汇总：{round_dir.name}/e2e/perf_summary.json", ERROR_CONTRACT
+            f"缺少本轮性能汇总：{round_dir.name}/e2e/perf_summary.json"
+            "——先跑满本轮 perf 轮并汇总，再重提本任务",
+            ERROR_CONTRACT,
         )
 
     baseline = params.get("baseline_throughput")
@@ -235,7 +253,11 @@ def round_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             deps.run_dir / "baseline" / "e2e" / "perf_summary.json"
         )
     if baseline is None:
-        return failed("缺少基线吞吐，无法计算相对基线收益", ERROR_CONTRACT)
+        return failed(
+            "缺少基线吞吐，无法计算相对基线收益"
+            "——先跑基线 perf 汇总，或提案里带上 baseline_throughput 后重提",
+            ERROR_CONTRACT,
+        )
 
     last_effective = params.get("last_effective_throughput")
     if last_effective is None:
@@ -243,7 +265,8 @@ def round_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     if "candidates_remaining" not in params:
         return failed(
-            "缺少 candidates_remaining——漏填会使候选耗尽的停止条件永不触发",
+            "缺少 candidates_remaining——漏填会使候选耗尽的停止条件永不触发；"
+            "派发参数里带上 candidates_remaining 后重提",
             ERROR_CONTRACT,
         )
 
@@ -282,7 +305,8 @@ def round_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     errors, warnings = schema.validate_round(payload, path=rel, round_no=round_no)
     if errors:
         return failed(
-            "组装的轮次产物不符合约定：" + "；".join(str(e) for e in errors),
+            "组装的轮次产物不符合约定：" + "；".join(str(e) for e in errors)
+            + "——按所列字段修正后重提",
             ERROR_CONTRACT,
         )
 
@@ -325,7 +349,10 @@ def projection(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     )
     missing = [key for key in required if not params.get(key)]
     if missing:
-        return failed(f"缺少必需参数：{'、'.join(missing)}", ERROR_CONTRACT)
+        return failed(
+            f"缺少必需参数：{'、'.join(missing)}——提案里补上所缺参数后重提",
+            ERROR_CONTRACT,
+        )
 
     output_path = deps.run_dir / f"round-{round_no}" / "projection_report.md"
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -363,7 +390,11 @@ def projection(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not result.ok:
         return failed(f"折算报告生成失败：{result.error_summary()}", ERROR_SCRIPT)
     if not _nonempty(output_path):
-        return failed("折算报告生成返回成功，但产物为空", ERROR_CONTRACT)
+        return failed(
+            "折算报告生成返回成功，但产物为空"
+            "——先核对 report.log 的输出，再重跑",
+            ERROR_CONTRACT,
+        )
 
     rel = output_path.relative_to(deps.run_dir).as_posix()
     return succeeded(artifacts=[artifact(rel, "projection_report")])

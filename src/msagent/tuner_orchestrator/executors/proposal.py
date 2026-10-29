@@ -174,7 +174,7 @@ def analyze(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(
             "缺少候选清单（candidates）——候选池是本阶段的交付物，而 locate/select "
             "都是往里写回，没有它们无从下手。瓶颈非算子类时给空列表并置 "
-            "non_operator=true",
+            "non_operator=true。提案里带上 candidates 后重提",
             ERROR_CONTRACT,
         )
     non_operator = bool(params.get("non_operator"))
@@ -196,11 +196,13 @@ def analyze(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     for item in raw:
         if not isinstance(item, dict):
             return failed(
-                f"候选项应为对象，实际为 {type(item).__name__}", ERROR_CONTRACT
+                f"候选项应为对象，实际为 {type(item).__name__}"
+                "——把候选项改成对象后重提",
+                ERROR_CONTRACT,
             )
         op = str(item.get("op") or "")
         if not op:
-            return failed("候选项缺少算子名（op）", ERROR_CONTRACT)
+            return failed("候选项缺少算子名（op）——补上 op 后重提", ERROR_CONTRACT)
         target = by_op.get(op)
         if target is None:
             target = {"op": op, "status": "pending"}
@@ -224,7 +226,9 @@ def analyze(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             else ""
         )
         return failed(
-            "候选池字段校验未通过，未落盘：" + "；".join(shown) + more, ERROR_CONTRACT
+            "候选池字段校验未通过，未落盘：" + "；".join(shown) + more
+            + "——按所列字段修正提案后重提",
+            ERROR_CONTRACT,
         )
     _write(path, merged)
 
@@ -271,7 +275,11 @@ def locate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     op = str(params.get("op") or "")
     if not op:
-        return failed("缺少算子名，不知道把定位结果写回哪个候选", ERROR_CONTRACT)
+        return failed(
+            "缺少算子名，不知道把定位结果写回哪个候选"
+            "——提案里带上 op 后重提",
+            ERROR_CONTRACT,
+        )
 
     if params.get("shapes_topn") and not params.get("shapes_source"):
         return failed(
@@ -284,14 +292,20 @@ def locate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     path, data = _hotspots(deps, params)
     if data is None:
         return failed(
-            "候选池不可读——定位结果须写回候选，而候选池是其唯一载体", ERROR_CONTRACT
+            "候选池不可读——定位结果须写回候选，而候选池是其唯一载体；"
+            "先跑建池动作生成候选池，再重提本任务",
+            ERROR_CONTRACT,
         )
     candidates = data.get("candidates") or []
     target = next(
         (c for c in candidates if isinstance(c, dict) and c.get("op") == op), None
     )
     if target is None:
-        return failed(_no_candidate_detail(candidates, op), ERROR_CONTRACT)
+        return failed(
+            _no_candidate_detail(candidates, op)
+            + "——先跑建池动作把该候选写进候选池，再重提",
+            ERROR_CONTRACT,
+        )
 
     for key in (
         "source_path",
@@ -324,26 +338,34 @@ def select(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     op = str(params.get("op") or "")
     if not op:
-        return failed("缺少算子名，不知道选中哪个候选", ERROR_CONTRACT)
+        return failed("缺少算子名，不知道选中哪个候选——提案里带上 op 后重提", ERROR_CONTRACT)
 
     if not params.get("dsl"):
         return failed(
             "缺少 dsl（ascendc | triton | torch）——选中即承诺用哪条工具链，"
             "编译与机制选择都据它走。schema 不强制它存在，故这里拦住：空着不报错，"
-            "但后面每一步都少一个本该知道的事实",
+            "但后面每一步都少一个本该知道的事实。提案里带上 dsl 后重提",
             ERROR_CONTRACT,
         )
 
     path, data = _hotspots(deps, params)
     if data is None:
-        return failed("候选池不可读，无法标记选中", ERROR_CONTRACT)
+        return failed(
+            "候选池不可读，无法标记选中"
+            "——先跑建池动作生成候选池，再重提本任务",
+            ERROR_CONTRACT,
+        )
 
     candidates = data.get("candidates") or []
     target = next(
         (c for c in candidates if isinstance(c, dict) and c.get("op") == op), None
     )
     if target is None:
-        return failed(_no_candidate_detail(candidates, op), ERROR_CONTRACT)
+        return failed(
+            _no_candidate_detail(candidates, op)
+            + "——先跑建池动作把该候选写进候选池，再重提",
+            ERROR_CONTRACT,
+        )
 
     demoted = []
     for item in candidates:
@@ -396,14 +418,18 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     op = str(params.get("op") or "")
     if not op:
-        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+        return failed(
+            "缺少算子名，无法定位调优产物目录——提案里带上 op 后重提",
+            ERROR_CONTRACT,
+        )
 
     readers = [params.get("timing_regex"), params.get("timing_json_field")]
     if params.get("benchmark_command") and not any(readers):
         return failed(
             "给了基准命令但没说怎么从它的输出里读耗时——不同工程的 harness 输出格式"
             "不同，控制面不猜。给 timing_regex（第一个捕获组取数值）或 "
-            "timing_json_field（输出 JSON 里的字段名，单行与完整文档皆可）之一",
+            "timing_json_field（输出 JSON 里的字段名，单行与完整文档皆可）之一"
+            "——补上后重提",
             ERROR_CONTRACT,
         )
     # 量具文件声明（#51，真机 115 r30 实锤）：基准命令调用的脚本路径清单。
@@ -420,7 +446,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "benchmark_files 须为字符串路径清单（基准命令调用的量具脚本，如 "
             '["bench/allreduce_bench.py"]；绝对路径原样使用，相对路径相对 '
             "run 目录解析）。声明后修脚本即换量具身份、连败账自动清；空清单"
-            "视同未声明",
+            "视同未声明——把 benchmark_files 改成字符串路径清单后重提",
             ERROR_CONTRACT,
         )
     # 采集参数的形态在此拦下，判定与执行器同一份（msopprof_argv）：列表是现成
@@ -431,7 +457,9 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if collect_args is not None:
         _argv, form_error = msopprof_argv(collect_args)
         if form_error:
-            return failed(form_error, ERROR_CONTRACT)
+            return failed(
+                form_error + "——按报错修正采集参数形态后重提", ERROR_CONTRACT
+            )
         # 采集件的落点是控制面的验收目录（manifest 登记与下游 bound 分析都从
         # tuning/<op>/msopprof/ 读），而这条约定此前没在任何 agent 可见面声明过
         # ——真机 27B 的 plan 把 --output 指到 tuning 根的自命名目录：msprof 采集
@@ -474,7 +502,8 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if accuracy_regex is not None and not params.get("accuracy_command"):
         return failed(
             "给了 accuracy_regex 但没有 accuracy_command——精度读法挂在精度命令"
-            "的输出上，孤立的正则没有可判读的对象",
+            "的输出上，孤立的正则没有可判读的对象——给上 accuracy_command（或"
+            "去掉 accuracy_regex）后重提",
             ERROR_CONTRACT,
         )
     if accuracy_regex is not None:
@@ -483,7 +512,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         except re.error as exc:
             return failed(
                 f"accuracy_regex 不是可用的正则（{exc}）——执行器侧编译不了，"
-                "测量时才会炸，损失一轮调起",
+                "测量时才会炸，损失一轮调起——把 accuracy_regex 改成可用正则后重提",
                 ERROR_CONTRACT,
             )
     # 套件自爆退出码（#50，真机 1.95 r27）：apply_penalties 套件首跑第一用例
@@ -497,7 +526,8 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if suite_codes is not None and not params.get("accuracy_command"):
         return failed(
             "给了 accuracy_suite_error_codes 但没有 accuracy_command——错误码"
-            "语义挂在精度命令的套件上，孤立的清单没有可判读的对象",
+            "语义挂在精度命令的套件上，孤立的清单没有可判读的对象——给上 "
+            "accuracy_command（或去掉该清单）后重提",
             ERROR_CONTRACT,
         )
     if suite_codes is not None:
@@ -507,7 +537,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             return failed(
                 "accuracy_suite_error_codes 须为非空整数清单（套件自爆退出码，"
                 "如 [3]）——退出码语义见套件源码的 exit 编码约定，非整数项"
-                "无法与命令退出码比对",
+                "无法与命令退出码比对——把清单改成非空整数列表后重提",
                 ERROR_CONTRACT,
             )
     # 收益方向词表在此拦（基线执行器同款判定）：吞吐/带宽类读数不给 higher，
@@ -518,7 +548,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "timing_direction 只认 lower（读数越小越好，如耗时）或 higher（越大"
             "越好，如吞吐/带宽），收到的是 {timing_direction!r}。benchmark_command "
             "读出来的是吞吐/带宽类读数时必须显式给 higher——方向错了整场收益判定"
-            "颠倒",
+            "颠倒——把 timing_direction 改成 lower 或 higher 后重提",
             ERROR_CONTRACT,
         )
     # 反向防线（真机 115 r6 实证）：读数字段名本身是耗时语义（kernel_avg_us、
@@ -546,7 +576,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 f"timing_direction=higher 但读数来源带耗时语义（命中 {duration_hit!r}）——"
                 "读数越小越好（耗时类）必须给 lower：higher 会把劣化折算成收益，"
                 "符号反了不报错，直到门禁放行假收益。若读数确为吞吐/带宽类，"
-                "请换用吞吐语义的读数字段（如 throughput、tokens_per_sec）再给 higher",
+                "请换成吞吐语义的读数字段（如 throughput、tokens_per_sec）再给 higher",
                 ERROR_CONTRACT,
             )
 
@@ -611,7 +641,8 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         path, data = _hotspots(deps, params)
         if data is None:
             return failed(
-                "给了 shape/dtype 修正，但候选池不可读——修正须写回候选记录",
+                "给了 shape/dtype 修正，但候选池不可读——修正须写回候选记录；"
+                "先跑归因建池生成候选池，再重提修正",
                 ERROR_CONTRACT,
             )
         target = next(
@@ -624,7 +655,9 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
         if target is None:
             return failed(
-                _no_candidate_detail(data.get("candidates") or [], op), ERROR_CONTRACT
+                _no_candidate_detail(data.get("candidates") or [], op)
+                + "——先跑建池动作把该候选写进候选池，再重提",
+                ERROR_CONTRACT,
             )
         # 只改这两个键，status 等其余字段一概不动——修正不是重新归因
         target["shapes_topn"] = params["shapes_topn"]
@@ -719,7 +752,10 @@ def bound_verdict(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     op = str(params.get("op") or "")
     if not op:
-        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+        return failed(
+            "缺少算子名，无法定位调优产物目录——提案里带上 op 后重提",
+            ERROR_CONTRACT,
+        )
 
     missing = [k for k in ("bound", "evidence") if not params.get(k)]
     if params.get("confidence") is None:
@@ -727,7 +763,7 @@ def bound_verdict(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if missing:
         return failed(
             f"Bound 判定缺 {'、'.join(missing)}——无证据不得先猜瓶颈，"
-            "落一份无法被反驳的判定比不落更糟",
+            "落一份无法被反驳的判定比不落更糟——提案里补上所缺字段后重提",
             ERROR_CONTRACT,
         )
 
@@ -805,7 +841,10 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     op = str(params.get("op") or "")
     if not op:
-        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+        return failed(
+            "缺少算子名，无法定位调优产物目录——提案里带上 op 后重提",
+            ERROR_CONTRACT,
+        )
 
     tree, note = pt.resolve_edit_tree(deps, claimed=params.get("work_dir"))
     if not tree:
@@ -835,7 +874,8 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "填该克隆仓路径重提即接通第三树通道；若改动还没写盘，先写盘再重提这份提案"
         )
         return failed(
-            generated.detail + "；" + no_claim + way_out + (f"；{note}" if note else ""),
+            generated.detail + "；" + no_claim + way_out + (f"；{note}" if note else "")
+            + "——按上面对照修正 work_dir 或先写盘，再重提这份提案",
             ERROR_CONTRACT,
             metrics=diagnostics,
         )
@@ -889,7 +929,7 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 f"这份改动与第 {duplicate['round']} 轮完全相同，而那一轮已实测过："
                 f"speedup {speedup}%（{word}，改后 {duplicate.get('after_us')}µs vs "
                 f"基线 {duplicate.get('baseline_us')}µs）。同一份改动再跑一遍不会有新"
-                "结果——先把那一轮的改动回退，再提别的变量或方向",
+                "结果——先回退那一轮的改动，再重提别的变量或方向",
                 ERROR_CONTRACT,
             )
 
@@ -1061,7 +1101,9 @@ def final_report(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     content = params.get("content")
     if not content:
-        return failed("缺少报告正文", ERROR_CONTRACT)
+        return failed(
+            "缺少报告正文——提案里带上 content（报告正文）后重提", ERROR_CONTRACT
+        )
 
     front = [
         "---",

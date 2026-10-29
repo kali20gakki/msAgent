@@ -158,12 +158,15 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     window = int(window)
     if window > WINDOW_HARD_CAP_SEC:
         return failed(
-            f"采集窗口 {window}s 超过硬上限 {WINDOW_HARD_CAP_SEC}s", ERROR_CONTRACT
+            f"采集窗口 {window}s 超过硬上限 {WINDOW_HARD_CAP_SEC}s"
+            "——把 window_seconds 改成不超过硬上限后重提",
+            ERROR_CONTRACT,
         )
     loads = params.get("loads") or profiling.get("loads") or []
     if len(loads) < 2:
         return failed(
-            f"采集负载仅 {len(loads)} 类，至少需覆盖 decode 型与 prefill 型两类",
+            f"采集负载仅 {len(loads)} 类，至少需覆盖 decode 型与 prefill 型两类"
+            "——在 profiling 配置里补齐两类负载后重提",
             ERROR_CONTRACT,
         )
 
@@ -181,7 +184,8 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         if load_window > WINDOW_HARD_CAP_SEC:
             return failed(
                 f"负载 {load.get('name')} 的采集窗口 {load_window}s 超过硬上限"
-                f" {WINDOW_HARD_CAP_SEC}s",
+                f" {WINDOW_HARD_CAP_SEC}s"
+                "——把该负载的 window_seconds 改小后重提",
                 ERROR_CONTRACT,
             )
         # 输出长度决定单请求产出的 token 数，据此把吞吐换算为请求数
@@ -240,10 +244,17 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     load = params.get("load")
     if not isinstance(load, dict):
-        return failed("缺少负载描述（load），无法执行采集", ERROR_CONTRACT)
+        return failed(
+            "缺少负载描述（load），无法执行采集"
+            "——派发参数里带上采集计划中的负载项（load）后重提",
+            ERROR_CONTRACT,
+        )
     port = int(params.get("port") or 0)
     if port <= 0:
-        return failed("缺少服务端口，无法发出采集请求", ERROR_CONTRACT)
+        return failed(
+            "缺少服务端口，无法发出采集请求——派发参数里带上 port 后重提",
+            ERROR_CONTRACT,
+        )
 
     resolved = params.get("resolved") or _load_resolved(deps) or {}
     round_no = int(params.get("round_no", context.task.round_no))
@@ -259,7 +270,9 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not profiler_dir:
         return failed(
             "无法确定服务侧 profiler 落盘目录：已解析配置的 serve_command 中缺"
-            " --profiler-config，且无 profiler_output_dir",
+            " --profiler-config，且无 profiler_output_dir"
+            "——在 e2e 配置的 serve_command 里带上 --profiler-config"
+            "（或写明 profiler_output_dir）后重跑",
             ERROR_CONTRACT,
         )
     profiler_dir = Path(profiler_dir)
@@ -384,16 +397,26 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     params: dict[str, Any] = context.task.params
     raw_dir = params.get("raw_dir")
     if not raw_dir:
-        return failed("缺少原始数据目录（raw_dir）", ERROR_CONTRACT)
+        return failed(
+            "缺少原始数据目录（raw_dir）"
+            "——派发参数里带上 raw_dir（采集归档目录）后重提",
+            ERROR_CONTRACT,
+        )
     raw_path = Path(raw_dir)
     if not raw_path.is_dir():
-        return failed(f"原始数据目录不存在：{raw_path}", ERROR_CONTRACT)
+        return failed(
+            f"原始数据目录不存在：{raw_path}"
+            "——先核对路径是否写对，或先跑采集生成原始数据后重提",
+            ERROR_CONTRACT,
+        )
 
     started_at = time.monotonic()
     targets = _ascend_pt_dirs(raw_path)
     if not targets:
         return failed(
-            f"{raw_path} 下未找到 ascend_pt 目录，无可解析的原始数据", ERROR_CONTRACT
+            f"{raw_path} 下未找到 ascend_pt 目录，无可解析的原始数据"
+            "——先重跑采集使原始数据落盘，再重提解析",
+            ERROR_CONTRACT,
         )
 
     # 跳过已解析完成的 rank：解析耗时随数据量增长（真机实测 5.2GB 原始约 100 分钟），
@@ -451,7 +474,8 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     output_dir = _find_profiler_output(raw_path)
     if output_dir is None:
         return failed(
-            f"解析返回成功，但 {raw_path} 下未生成 ASCEND_PROFILER_OUTPUT",
+            f"解析返回成功，但 {raw_path} 下未生成 ASCEND_PROFILER_OUTPUT"
+            "——先核对解析日志的输出，再重跑",
             ERROR_CONTRACT,
         )
 
@@ -500,7 +524,11 @@ def validate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if params.get("deliverable_dir"):
         targets = [Path(params["deliverable_dir"])]
     elif not profiling_dir.is_dir():
-        return failed(f"采集目录不存在：{profiling_dir}", ERROR_CONTRACT)
+        return failed(
+            f"采集目录不存在：{profiling_dir}"
+            "——先跑 profile.plan 与采集落盘，再重提校验",
+            ERROR_CONTRACT,
+        )
     else:
         targets = [p for p in sorted(profiling_dir.iterdir()) if p.is_dir()]
 
@@ -551,9 +579,17 @@ def validate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 missing.append(f"{target.name}: 缺 {'、'.join(absent)}（解析未完成）")
 
     if not report:
-        return failed("未找到任何采集负载目录", ERROR_CONTRACT)
+        return failed(
+            "未找到任何采集负载目录"
+            "——先跑采集生成负载目录，或用 deliverable_dir 带上外部采集结果重提",
+            ERROR_CONTRACT,
+        )
     if missing:
-        return failed("采集交付件不完整——" + "；".join(missing), ERROR_CONTRACT)
+        return failed(
+            "采集交付件不完整——" + "；".join(missing)
+            + "——按所列缺失项补齐（重跑采集或加大窗口）后重提",
+            ERROR_CONTRACT,
+        )
 
     # 校验通过即写采集口径清单。它是 PR-1/PR-4/PR-5 的唯一输入，而此刻才是所有
     # 事实齐备的时点：窗口来自计划、交付件情况刚校验完、代码态在采集期间未变更
