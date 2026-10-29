@@ -2564,6 +2564,461 @@ def test_locate_requires_the_source_of_the_shapes(tmp_path):
 # 执行器落盘：critic 盖编辑轮次（stop_eval 随派发退役，章与消费一并撤）。
 
 
+    # 派发方已退役（④）而执行器保留——历史 run 的任务回放是活机制
+    # （actions.py 条目注释），盖章行为照旧被钉：
+
+def test_stop_eval_stamps_the_state_it_judged(tmp_path):
+    """verdict 落盘时盖上 state_sha256 与 edit_round——freeze 按它对账。"""
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.phases import op_machine as om
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    tuning = run_dir / "round-1" / "tuning" / OP
+    tuning.mkdir(parents=True)
+    scripts = RecordingBenchScripts()
+    scripts.behaviors["stop_condition_eval.py"] = lambda args, output_path: (
+        json.dump({"action": "continue", "reason": "带内"}, Path(output_path).open("w")),
+        (0, "", ""),
+    )[1]
+    deps = ExecutorDeps(run_dir=run_dir, scripts=scripts)
+    state = {"rounds": [{"round": 1, "delta_pct": -3.1}]}
+    task = Task(
+        task_id="t",
+        kind="op.stop_eval",
+        params={"op": OP, "state": state, "edit_round": 2},
+    )
+
+    result = op_exec.stop_eval(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    verdict = json.loads((tuning / "stop_verdict.json").read_text(encoding="utf-8"))
+    assert verdict["action"] == "continue"  # 脚本结论原样保留
+    assert verdict["state_sha256"] == om.state_digest(state)
+    assert verdict["edit_round"] == 2
+
+
+def test_stop_eval_materializes_run_level_stop_conditions(tmp_path):
+    """run 级 stop_conditions 物化成配置文件走 --config；不传则一个字都不加。
+
+    采信开关由人按 run 决定（handlers 从 context.params 透传到这里），默认值
+    就是"仅记录"——不在这里替人开任何开关。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    tuning = run_dir / "round-1" / "tuning" / OP
+    tuning.mkdir(parents=True)
+    seen: list[list[str]] = []
+
+    def fake_stop_eval(args, output_path):
+        seen.append(list(args))
+        json.dump({"action": "continue", "reason": "带内"}, Path(output_path).open("w"))
+        return 0, "", ""
+
+    scripts = RecordingBenchScripts()
+    scripts.behaviors["stop_condition_eval.py"] = fake_stop_eval
+    deps = ExecutorDeps(run_dir=run_dir, scripts=scripts)
+    state = {"rounds": [{"round": 1, "delta_pct": -3.1}]}
+
+    # 不给 run 级配置：argv 里不得出现 --config（默认仅记录）
+    task = Task(task_id="t1", kind="op.stop_eval", params={"op": OP, "state": state})
+    assert op_exec.stop_eval(RunnerContext(task=task, run_dir=run_dir), deps).ok
+    assert "--config" not in seen[0]
+
+    # 给了：物化成 tuning/<op>/stop_config.json 并接 --config（脚本与默认值深合并）
+    task = Task(
+        task_id="t2",
+        kind="op.stop_eval",
+        params={
+            "op": OP,
+            "state": state,
+            "stop_conditions": {"hardware_limit_evidence": True},
+        },
+    )
+    assert op_exec.stop_eval(RunnerContext(task=task, run_dir=run_dir), deps).ok
+    config_flag = seen[1].index("--config")
+    assert seen[1][config_flag + 1] == str(tuning / "stop_config.json")
+    assert json.loads(
+        (tuning / "stop_config.json").read_text(encoding="utf-8")
+    ) == {"stop_conditions": {"hardware_limit_evidence": True}}
+
+
+def test_critic_stamps_its_edit_round(tmp_path):
+    """critic verdict 落盘时盖上 edit_round——翻轮后旧 verdict 不顶 OT-8。"""
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    tuning = run_dir / "round-1" / "tuning" / OP
+    tuning.mkdir(parents=True)
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=RecordingBenchScripts(),
+        critic=lambda evidence, timeout: {"verdict": "approve", "rationale": "收益真实"},
+    )
+    task = Task(
+        task_id="t",
+        kind="op.critic",
+        params={"op": OP, "edit_round": 3},
+    )
+
+    result = op_exec.critic(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    verdict = json.loads((tuning / "critic.json").read_text(encoding="utf-8"))
+    assert verdict["verdict"] == "approve"
+    assert verdict["edit_round"] == 3
+
+
+def test_critic_gets_the_patch_diff_of_the_reviewed_round(tmp_path):
+    """默认证据包带当前编辑轮的 patch diff——单变量归因的验材。
+
+    真机 1.95 round 2 的 critic 三缺之首：评审指导要求验「改动是否单变量、
+    范围与机制是否一致」，但默认证据包只有 comparison.md 与 bound.json——
+    审查者想验也没料，只能按「证据缺失」拒，+8.299% 唯一过线真收益被烧。
+    三缺里两缺是控制面没给料，不是调优者没交。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    tuning = run_dir / "round-1" / "tuning" / OP
+    (tuning / "rounds" / "3").mkdir(parents=True)
+    (tuning / "comparison.md").write_text("# delta\n", encoding="utf-8")
+    (tuning / "rounds" / "3" / "patch.diff").write_text("+ one line\n", encoding="utf-8")
+
+    captured: dict = {}
+
+    def reviewer(evidence, timeout):
+        captured["evidence"] = list(evidence)
+        return {"verdict": "approve", "rationale": "单变量成立"}
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=RecordingBenchScripts(), critic=reviewer)
+    task = Task(
+        task_id="t",
+        kind="op.critic",
+        params={"op": OP, "edit_round": 3},
+    )
+    result = op_exec.critic(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    # patch 在证据包里且在最前（先看改了什么，再看对比结论），判的是第 3 轮
+    assert captured["evidence"][0] == str(tuning / "rounds" / "3" / "patch.diff")
+    assert str(tuning / "comparison.md") in captured["evidence"]
+    # 无 patch 的旧形态（文件不在）保持原两组件，不因缺这一份而整个拒收
+    (tuning / "rounds" / "3" / "patch.diff").unlink()
+    result = op_exec.critic(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    assert captured["evidence"] == [str(tuning / "comparison.md")]
+
+
+# ------------------------------------------------- 停止准则的判读文案
+
+
+def test_goal_reached_detail_states_the_direction(tmp_path):
+    """达标判读必须带方向与 speedup（真机 #28a）。
+
+    真机 round 1 的 verdict detail 是"最近一轮 delta 6.377%（达标线 5.0%）"——
+    没有方向、没有绝对读数，-6.4% 的劣化在 agent 眼里与"6.377% 的变化量"无法
+    区分，它原样重提了同一份改动。直跑随包分发的脚本钉住新文案。
+    """
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[3]
+    script = (
+        repo
+        / "skills"
+        / "operator"
+        / "ops-performance-tuning"
+        / "scripts"
+        / "stop_condition_eval.py"
+    )
+    if not script.is_file():
+        import pytest
+
+        pytest.skip(f"脚本不在预期位置：{script}")
+
+    # 真机 round 1 的实测形态：250.053 → 266.0µs，劣化 6.377%
+    state = {
+        "operator": "demo",
+        "goal": {
+            "metric": "kernel_avg_us",
+            "direction": "lower",
+            "goal_pct": None,
+            "noise_band_pct": 5.0,
+        },
+        "rounds": [
+            {
+                "round": 1,
+                "mechanism": "SEQ_BLOCK 256→32",
+                "precision": "pass",
+                "delta_pct": 6.377,
+                "in_noise": False,
+                "after_us": 266.0,
+                "speedup_pct": -6.377,
+            }
+        ],
+        "candidates": {"remaining": ["别的机制"], "exhausted": []},
+        "hardware_limit_evidence": None,
+        "budget": {"max_rounds": 8, "deadline": None},
+    }
+    state_path = tmp_path / "state.json"
+    verdict_path = tmp_path / "verdict.json"
+    state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(script), "--state", str(state_path), "--output", str(verdict_path)],
+        capture_output=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+    goal = next(h for h in verdict["rule_hits"] if h["rule"] == "goal_reached")
+    assert goal["hit"] is False  # 劣化不达标
+    assert "数值变小才是改善" in goal["detail"]
+    assert "≤ -5.0%" in goal["detail"]
+    assert "speedup -6.377%" in goal["detail"]
+    # 单轮劣化不触发"连续 N 轮无收益"（N=2），也不判停——该继续试
+    assert verdict["action"] == "continue"
+
+
+def test_hardware_limit_evidence_stops_only_when_the_run_enables_it(tmp_path):
+    """规则④默认仅记录；run 级配置开启才据此终止——直跑随包脚本钉住。
+
+    证据进 state、判读记原文，都不足以停：是否采信是 run 级配置的事（人决定，
+    不让提案自证收手）。这条直跑钉的是"开了真停、不开真不停"。
+    """
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[3]
+    script = (
+        repo
+        / "skills"
+        / "operator"
+        / "ops-performance-tuning"
+        / "scripts"
+        / "stop_condition_eval.py"
+    )
+    if not script.is_file():
+        import pytest
+
+        pytest.skip(f"脚本不在预期位置：{script}")
+
+    evidence = (
+        "msopprof：aicore 利用率 95.2%、HBM 带宽占实测峰值 93%"
+        "（出处 round-1/tuning/demo/msopprof.json）"
+    )
+    # 一轮噪声内的小幅波动：其余停止条件都不命中，判读只看规则④
+    state = {
+        "operator": "demo",
+        "goal": {
+            "metric": "kernel_avg_us",
+            "direction": "lower",
+            "goal_pct": None,
+            "noise_band_pct": 5.0,
+        },
+        "rounds": [
+            {
+                "round": 1,
+                "mechanism": "SEQ_BLOCK 256→32",
+                "precision": "pass",
+                "delta_pct": 0.2,
+                "in_noise": True,
+                "after_us": 100.2,
+                "speedup_pct": -0.2,
+            }
+        ],
+        "candidates": {"remaining": ["别的机制"], "exhausted": []},
+        "hardware_limit_evidence": evidence,
+        "budget": {"max_rounds": 8, "deadline": None},
+    }
+    state_path = tmp_path / "state.json"
+
+    def run_script(*extra: str) -> tuple[int, dict]:
+        verdict_path = tmp_path / f"verdict{len(extra)}.json"
+        state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(script), "--state", str(state_path),
+             "--output", str(verdict_path), *extra],
+            capture_output=True,
+            timeout=60,
+        )
+        assert proc.stderr == b"", proc.stderr
+        return proc.returncode, json.loads(verdict_path.read_text(encoding="utf-8"))
+
+    # 默认（不传 --config）：规则④不采信——证据记进 detail 但不停
+    code, verdict = run_script()
+    rule = next(h for h in verdict["rule_hits"] if h["rule"] == "hardware_limit_evidence")
+    assert rule["hit"] is False
+    assert evidence in rule["detail"]
+    assert "仅记录" in rule["detail"]
+    assert verdict["action"] == "continue"
+    assert code == 0  # 退出码契约：0=continue
+
+    # run 级配置开启采信：据此终止
+    config_path = tmp_path / "stop_config.json"
+    config_path.write_text(
+        json.dumps({"stop_conditions": {"hardware_limit_evidence": True}}),
+        encoding="utf-8",
+    )
+    code, verdict = run_script("--config", str(config_path))
+    rule = next(h for h in verdict["rule_hits"] if h["rule"] == "hardware_limit_evidence")
+    assert rule["hit"] is True
+    assert verdict["action"] == "stop"
+    assert verdict["reason"] == "存在接近硬件上限的证据——继续迭代无空间"
+    assert code == 1  # 退出码契约：1=停止类
+
+
+def test_stop_script_names_a_malformed_candidates_field(tmp_path):
+    """candidates 形态不符时判读说破，不显示「? ?」装作数过了。
+
+    真机 1.95 的形态：耗尽信息记在自由文本、remaining/exhausted 键形态
+    不对，判读显示「剩余候选 ? 个，已证伪 ? 个」后照常 continue——档案里
+    分不清是「还有候选」还是「组装错了形态」。判定维持保守（非列表不
+    臆造成空——错报耗尽会直接判停，比多试一轮危险），detail 必须把形态
+    不符说破，让组装方当轮就看见。
+    """
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[3]
+    script = (
+        repo
+        / "skills"
+        / "operator"
+        / "ops-performance-tuning"
+        / "scripts"
+        / "stop_condition_eval.py"
+    )
+    if not script.is_file():
+        import pytest
+
+        pytest.skip(f"脚本不在预期位置：{script}")
+
+    state = {
+        "operator": "demo",
+        "goal": {
+            "metric": "kernel_avg_us",
+            "direction": "lower",
+            "goal_pct": None,
+            "noise_band_pct": 5.0,
+        },
+        "rounds": [
+            {
+                "round": 1,
+                "mechanism": "SEQ_BLOCK 256→32",
+                "precision": "pass",
+                "delta_pct": 0.2,
+                "in_noise": True,
+                "after_us": 100.2,
+                "speedup_pct": -0.2,
+            }
+        ],
+        # 真机形态：耗尽记在自由文本，结构化键缺失
+        "candidates": {"note": "机制①②已证伪；机制③越权移交人工"},
+        "hardware_limit_evidence": None,
+        "budget": {"max_rounds": 8, "deadline": None},
+    }
+    state_path = tmp_path / "state.json"
+    verdict_path = tmp_path / "verdict.json"
+    state_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(script), "--state", str(state_path), "--output", str(verdict_path)],
+        capture_output=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+    rule = next(h for h in verdict["rule_hits"] if h["rule"] == "candidates_exhausted")
+    # 保守判定：形态不符不算耗尽（臆造「空」比「未知」危险）
+    assert rule["hit"] is False
+    assert "形态不符" in rule["detail"]
+    assert "remaining/exhausted 须为字符串数组" in rule["detail"]
+    assert verdict["action"] == "continue"
+
+
+def test_stop_script_judges_the_goal_line_by_the_explicit_target(tmp_path):
+    """显式目标时达标线取目标值而非噪声带——直跑随包脚本钉住（真机账 #4）。
+
+    同一份实测（-8.377% 改善、精度通过）：目标 8% 时达标即停；目标 20% 时
+    不够线继续——两个方向都钉，防的是"接线后达标线纹丝不动"的假修复。
+    """
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[3]
+    script = (
+        repo
+        / "skills"
+        / "operator"
+        / "ops-performance-tuning"
+        / "scripts"
+        / "stop_condition_eval.py"
+    )
+    if not script.is_file():
+        pytest.skip(f"脚本不在预期位置：{script}")
+
+    def state_with(goal_pct):
+        return {
+            "operator": "demo",
+            "goal": {
+                "metric": "kernel_avg_us",
+                "direction": "lower",
+                "goal_pct": goal_pct,
+                "noise_band_pct": 5.0,
+            },
+            "rounds": [
+                {
+                    "round": 1,
+                    "mechanism": "SEQ_BLOCK 256→32",
+                    "precision": "pass",
+                    "delta_pct": -8.377,
+                    "in_noise": False,
+                    "after_us": 229.1,
+                    "speedup_pct": 8.377,
+                }
+            ],
+            "candidates": {"remaining": ["别的机制"], "exhausted": []},
+            "hardware_limit_evidence": None,
+            "budget": {"max_rounds": 8, "deadline": None},
+        }
+
+    def run(goal_pct):
+        state_path = tmp_path / "state.json"
+        verdict_path = tmp_path / "verdict.json"
+        state_path.write_text(
+            json.dumps(state_with(goal_pct), ensure_ascii=False), encoding="utf-8"
+        )
+        proc = subprocess.run(
+            [sys.executable, str(script), "--state", str(state_path),
+             "--output", str(verdict_path)],
+            capture_output=True,
+            timeout=60,
+        )
+        assert proc.stderr == b"", proc.stderr
+        return proc.returncode, json.loads(verdict_path.read_text(encoding="utf-8"))
+
+    # 目标 8%：-8.377% 的改善够线，达标即停
+    code, verdict = run(8.0)
+    goal = next(h for h in verdict["rule_hits"] if h["rule"] == "goal_reached")
+    assert goal["hit"] is True
+    assert "显式目标 8.0%" in goal["detail"]
+    assert verdict["action"] == "stop"
+    assert code == 1  # 退出码契约：1=停止类
+
+    # 目标 20%：同一份改善不够线——继续（不是噪声带说了算）
+    code, verdict = run(20.0)
+    goal = next(h for h in verdict["rule_hits"] if h["rule"] == "goal_reached")
+    assert goal["hit"] is False
+    assert "显式目标 20.0%" in goal["detail"]
+    assert verdict["action"] == "continue"
+    assert code == 0  # 退出码契约：0=continue
+
+
 def test_critic_stamps_its_edit_round(tmp_path):
     """critic verdict 落盘时盖上 edit_round——翻轮后旧 verdict 不顶 OT-8。"""
     from msagent.tuner_orchestrator.executors import operator as op_exec
