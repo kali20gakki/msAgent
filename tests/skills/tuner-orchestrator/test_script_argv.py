@@ -24,6 +24,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -377,14 +378,22 @@ def test_delta_report_math_follows_the_direction(tmp_path):
 
 # ------------------------------------------------- msopprof 的两道假成功闸
 
+# ⑥c 按次隔离的子目录名：helper 里 patch 定死 strftime，预摆与断言都对准它
+_BATCH = "20261029-000000"
+
 
 def _msopprof_run(tmp_path, *, args, with_csv: bool, mode=_UNSET, recorder=None):
     """出：(执行结果, 命令记录)。``with_csv`` 预摆一份采集 CSV 模拟 msprof 产出；
-    ``recorder`` 注入定制执行记录器（默认 Recorder）。"""
+    ``recorder`` 注入定制执行记录器（默认 Recorder）。
+
+    ⑥c（10-29 用户）产物按次隔离：每次采集落 ``msopprof/<时间戳>/`` 子目录，
+    预摆须对准执行器将选的子目录——helper 把时间戳 patch 定死。旧形态（平铺
+    在 msopprof/ 下）留给「兼容读旧轮次」的读侧用例。
+    """
     run_dir = tmp_path / "tuner-probe"
-    run_dir.mkdir(parents=True)
+    run_dir.mkdir(parents=True, exist_ok=True)  # 用例可能已预摆旧批次在场
     if with_csv:
-        collect = run_dir / "round-1" / "tuning" / OP / "msopprof"
+        collect = run_dir / "round-1" / "tuning" / OP / "msopprof" / _BATCH
         collect.mkdir(parents=True)
         (collect / "PipeUtilization.csv").write_text(
             "aiv_mte3_ratio,aiv_scalar_ratio\n0.82,0.11\n", encoding="utf-8"
@@ -396,7 +405,8 @@ def _msopprof_run(tmp_path, *, args, with_csv: bool, mode=_UNSET, recorder=None)
     if mode is not _UNSET:
         params["mode"] = mode
     task = Task(task_id="op.msopprof", kind="op.msopprof", params=params)
-    result = op_exec.msopprof(RunnerContext(task=task, run_dir=run_dir), deps)
+    with patch.object(op_exec.time, "strftime", lambda _fmt: _BATCH):
+        result = op_exec.msopprof(RunnerContext(task=task, run_dir=run_dir), deps)
     return result, recorder
 
 
@@ -526,7 +536,9 @@ def test_empty_acceptance_without_output_names_the_acceptance_dir(tmp_path):
     assert result.ok is False
     error = result.error or ""
     assert "参数里没给 --output" in error
-    acceptance = str(tmp_path / "tuner-probe" / "round-1" / "tuning" / OP / "msopprof")
+    acceptance = str(
+        tmp_path / "tuner-probe" / "round-1" / "tuning" / OP / "msopprof" / _BATCH
+    )
     assert acceptance in error, "拒文给出重提时要指的绝对路径"
 
 
@@ -551,15 +563,40 @@ def test_msopprof_declares_a_manifest_not_the_directory(tmp_path):
         tmp_path, args=["--kernel-name", OP], with_csv=True
     )
     assert result.ok, result.error
-    collect = tmp_path / "tuner-probe" / "round-1" / "tuning" / OP / "msopprof"
+    collect = (
+        tmp_path / "tuner-probe" / "round-1" / "tuning" / OP / "msopprof" / _BATCH
+    )
     declared = result.artifacts[0]["path"]
-    assert declared.endswith("msopprof/manifest.json"), "声明的是清单文件"
+    assert declared.endswith(
+        f"msopprof/{_BATCH}/manifest.json"
+    ), "声明的是清单文件"
     assert (tmp_path / "tuner-probe" / declared).is_file(), (
         "声明的路径必须是已存在的文件——目录会在这里被记成 missing_artifact"
     )
     manifest = json.loads((collect / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["csv_files"][0]["name"] == "PipeUtilization.csv"
     assert manifest["csv_files"][0]["bytes"] > 0
+
+
+def test_msopprof_empty_delivery_is_not_masked_by_earlier_batches(tmp_path):
+    """⑥c：本次采集落独立子目录——早前批次的 CSV 掩蔽不了本次空交付。
+
+    #53 的掩蔽形态（真机拆账 1128＝1120＋8）：共享目录累计清点让「exit 0 零
+    CSV」的空采集被旧 CSV 顶成 succeeded，幂等粘死、空交付窗结构性不可达。
+    按次隔离后旧批次在隔壁子目录，本次验收数零即判失败。
+    """
+    stale = tmp_path / "tuner-probe" / "round-1" / "tuning" / OP / "msopprof" / (
+        "20261001-000000"
+    )
+    stale.mkdir(parents=True)
+    (stale / "PipeUtilization.csv").write_text(
+        "aiv_mte3_ratio,aiv_scalar_ratio\n0.82,0.11\n", encoding="utf-8"
+    )
+    result, _ = _msopprof_run(
+        tmp_path, args=["--kernel-name", OP], with_csv=False
+    )
+    assert result.ok is False
+    assert "没有任何 CSV" in (result.error or "")
 
 
 def test_msopprof_falls_back_to_device_when_the_plan_leaves_mode_none(tmp_path):

@@ -1,1 +1,1 @@
-OT-7 净收益门裁撤（10-29 用户裁决）：op/phase 两层判定撤除、stop_action 动作词表显式认领（rollback_and_stop/rollback_and_next→REJECT、refuted/recollect→OP_PROFILE）、门槛三键退役（op_speedup_pct 留审计落档、resolved.json 照落无消费方）；serial 28 +10.318% 被旧杠 20 毙即此形，测试面同步（拒收改 critic_verdict 驱动）
+⑥c 交付按次隔离（10-29 用户改良：改对结构即天然隔离，快照差集刀撤销）：msopprof 产物每采各落 msopprof/<时间戳>/ 子目录，manifest 与空交付清点只认本次子目录——同轮重采不再累计清点、空交付件不被旧 CSV 掩蔽成 succeeded（#53 掩蔽形态 1128=1120+8 拆账的结构性消除），读侧 rglob 递归兼容读旧 run 平铺 CSV，msopprof.log 随本次交付落盘（此前同轮重采互相覆盖）

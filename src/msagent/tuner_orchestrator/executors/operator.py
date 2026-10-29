@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -755,8 +756,16 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     入：``context.task.params`` 需含 ``op``；支持 ``args``（采集参数，来自
     ``op.plan`` 的提案）、``mode``（``device`` / ``simulator``，缺省 device）、
-    ``round_no``。出：成功时产物为 ``tuning/<op>/msopprof/manifest.json``
-    （采集 CSV 的清单；CSV 本体同目录）。
+    ``round_no``。出：成功时产物为 ``tuning/<op>/msopprof/<采集时刻>/
+    manifest.json``（本次交付 CSV 的清单；CSV 本体同目录）。
+
+    **产物按次隔离（⑥c，10-29 用户：改对目录结构即天然隔离——快照差集刀
+    撤销，那是在错误结构上补记账）**：每次采集各落 ``msopprof/<时间戳>/``
+    子目录，交付清点与 manifest 只认本子目录——同轮重采不再累计清点，
+    空交付件（exit 0 零 CSV）不会被本目录早前的 CSV 掩蔽成 succeeded
+    （#53「掩蔽 succeeded 幂等粘死」形态的结构性消除）。旧 run 的平铺
+    CSV 兼容读（读侧一律 rglob 递归，共享 msopprof/ 只留读旧轮次）；
+    判定侧的陈旧键控仍按 plan 纪元（``_fresh_nonempty``）。
 
     **采集参数可由 agent 提案，执行权在代码。** 这是度量主权在采集这一环的落点：
     提案能决定用哪组 shape、采哪些指标，决定不了"自己跑一次采集"——那样采出来的
@@ -801,8 +810,11 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 ERROR_CONTRACT,
             )
 
-    output_dir = base / "msopprof"
+    # 每次采集一个子目录（⑥c）：交付清点只认本次，重采不累计、空交付不被
+    # 旧 CSV 掩蔽。时间戳名——无需状态、天然按次唯一，排序即新旧
+    output_dir = base / "msopprof" / time.strftime("%Y%m%d-%H%M%S")
     output_dir.mkdir(parents=True, exist_ok=True)
+    log_rel = output_dir.relative_to(deps.run_dir).as_posix()
 
     try:
         # 相对 work_dir 按 run 目录归一（``_work_dir`` 的教训记录）
@@ -815,7 +827,9 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         env=_device_env(params),
         timeout=int(params.get("timeout_sec", 3600)),
     )
-    (base / "msopprof.log").write_text(
+    # 日志跟本次交付同目录（此前落 base/msopprof.log，同轮重采互相覆盖——
+    # 排障翻的是哪一次的命令行无从知道）
+    (output_dir / "msopprof.log").write_text(
         f"$ {' '.join(argv)}\n[exit {returncode}]\n{out}\n--- stderr ---\n{err}\n",
         encoding="utf-8",
     )
@@ -852,7 +866,10 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                     "运行目录是工程仓，相对路径会解析错位）"
                 )
             else:
-                detail += "核对 msopprof.log 里的命令行与 msprof 的报错"
+                detail += (
+                    f"核对本次采集日志 {log_rel}/msopprof.log 里的命令行"
+                    "与 msprof 的报错"
+                )
         else:
             detail += (
                 "参数里没给 --output——msprof 会把交付件落在运行目录（工程仓）"
@@ -866,7 +883,10 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         # 动翻文件上：证据不在渲染面＝不存在（#51 同病，profiler 通道复发）
         tail = (err or out or "").strip()
         if tail:
-            detail += f"msprof 自身输出末尾（完整见 msopprof.log）：{tail[-500:]}"
+            detail += (
+                f"msprof 自身输出末尾（完整见 {log_rel}/msopprof.log）："
+                f"{tail[-500:]}"
+            )
         return failed(detail, ERROR_SCRIPT)
     # **产物登记只认文件**（store.register 对目录抛 FileNotFoundError）。此前
     # 声明的是目录本身，真机上 400 份 CSV 明明采到了、任务却按 missing_artifact
