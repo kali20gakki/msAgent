@@ -596,6 +596,11 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                         **base,
                         "args": plan["msopprof_args"],
                         "mode": plan.get("mode"),
+                        # 采集身份章（#53）：冻结侧同一份（``om.prof_failure_state``
+                        # 算出、经 ``_OP_PLANNER_KEYS`` 白名单到派发层）——失败行按
+                        # 它归连败账，改 msopprof_args 重提即换章清账。执行器不消费
+                        # 它，纯审计键
+                        "prof_gauge": context.inputs.get("op_prof_gauge"),
                         # 重采这条分支与首采共用同一组执行约束：工作目录与可见卡
                         # 不能只在一条路径上设——漏的那条正是不会被注意到的那条
                         "cwd": plan.get("work_dir") or _repo_root(context),

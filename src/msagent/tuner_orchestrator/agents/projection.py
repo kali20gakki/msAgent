@@ -325,6 +325,7 @@ def _pending(
     analyzed = False
     refusal = None
     bench = None
+    prof = None
     if store is not None:
         analyzed = any(
             row.get("kind") == "op.bound_analyze"
@@ -350,6 +351,16 @@ def _pending(
                 op,
                 round_no=round_no,
             )
+            # 采集通道自爆窗口（#53）同一条纪律：``om.prof_failure_state`` 共用，
+            # 规划器停派读冻结值、这里读盘上现场——漏了它，agent 在采集两连败
+            # 开窗时收不到「在等什么」（r004 实锤的正是这种互等：尾行进了
+            # 渲染面却无人消费）
+            prof = om.prof_failure_state(
+                store.tasks_by_state("failed"),
+                plan_path,
+                op,
+                round_no=round_no,
+            )
 
     # 错通道形态的两项与冻结同一取数口（``om.profile_form_facts``，plan.json
     # mtime 纪元键控）：规划器经白名单别名读冻结值，这里读盘上现场——同一份
@@ -367,6 +378,8 @@ def _pending(
             "op_profile_has_pipe_csv": has_pipe,
             "op_bench_window": bool(bench and bench["window"]),
             "op_bench_tails": tuple(bench["tails"]) if bench else (),
+            "op_prof_window": bool(prof and prof["window"]),
+            "op_prof_tails": tuple(prof["tails"]) if prof else (),
         },
         bound_analyzed=analyzed,
     )

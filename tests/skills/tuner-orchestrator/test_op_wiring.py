@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from msagent.tuner_orchestrator.coordinator import _OP_PLANNER_KEYS, Coordinator
-from msagent.tuner_orchestrator.executors.base import ERROR_BUILD, ExecutorDeps
+from msagent.tuner_orchestrator.executors.base import ERROR_BUILD, ERROR_SCRIPT, ExecutorDeps
 from msagent.tuner_orchestrator.phases import handlers
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases import op_machine as om
@@ -3246,6 +3246,211 @@ def test_env_or_build_rejection_carries_the_failure_tail_to_the_next_round(tmp_p
         assert rejected["status"] == "exhausted"
         assert rejected["reject_reason"] == "reject_env_or_build"
         assert "ERR02007 kDouble not supported" in rejected["reject_detail"]
+    finally:
+        coordinator.close()
+
+
+# ------------------------------------------------- 采集通道自爆窗（#53）
+
+
+def test_two_prof_failures_open_a_window_instead_of_blind_redispatch(tmp_path):
+    """同一采集身份两连败开窗停派——r004 证伪的盲重派路径不再烧到 kind 熔断。
+
+    真机 r003/r004 实锤：msopprof 空交付件（EE1003 卡号越界，msprof 吞子进程
+    崩溃照退 0）三连败 kind 熔断，全 tick 零 agent 事件——#52 把尾行埋进渲染
+    面却无消费者。现在同 plan 两连败先开窗：停派（``pending_proposal`` 同源
+    渲染尾行与修法），RECOLLECT 自环不再烧重采预算；审计事件
+    ``op_prof_broken`` 按身份×败次去重留名。
+    """
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_PROFILE,
+        plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
+    )
+    _baseline_done(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        # 曾成功采过一轮（completed_kinds 有账）再连败：decide 走得到窗检查
+        # ——窗不开则 RECOLLECT 自环照走（retries=0<2）
+        _seed_succeeded(coordinator.store, "op.msopprof", {"op": OP})
+        gauge = coordinator._op_facts(1)["op_prof_gauge"]  # noqa: SLF001
+        assert gauge is not None
+        for _ in range(om.PROF_FAILURES_TO_WINDOW):
+            _seed_failed(
+                coordinator.store,
+                "op.msopprof",
+                {"op": OP, "round_no": 1, "prof_gauge": gauge},
+                ERROR_SCRIPT,
+                error=(
+                    "msOpProf 采集失败（exit 0）：EE1003: userDevId=3 invalid,"
+                    " Expected value: [0, 2)"
+                ),
+            )
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_prof_window"] is True
+        assert any("EE1003" in t for t in facts["op_prof_tails"])
+        # 停留 OP_PROFILE：窗拦住 RECOLLECT，重采预算不烧、候选不动
+        assert om.decide_next_op_state(facts) is None
+        # 派发层同源停派：pending_proposal 开窗分支挡住采集任务并说破修法
+        context = _planning_context(coordinator)
+        assert handlers.plan_tasks(context) == []
+        pending = om.pending_proposal(context.inputs, bound_analyzed=False)
+        assert pending is not None and pending.action == "op.plan"
+        assert "采集通道自爆" in pending.why
+        assert "EE1003" in pending.why
+        # 教的修法要点破卡号病灶与产物门逃逸
+        assert "卡号" in pending.why
+        assert "tuning_result" in pending.why
+        # 审计留名按（身份，败次）去重：同败次第二次冻结不重发
+        events = coordinator.store.events(event_type="op_prof_broken")
+        assert len(events) == 1 and events[0]["payload"]["strikes"] == 2
+        coordinator._op_facts(1)  # noqa: SLF001
+        assert len(coordinator.store.events(event_type="op_prof_broken")) == 1
+    finally:
+        coordinator.close()
+
+
+def test_prof_window_parks_even_when_msopprof_never_succeeded(tmp_path):
+    """r004 精确形态：零成功记录的空交付件连败同样开窗停泊（#53）。
+
+    completed_kinds 只数成功行，从未采成的现场 decide 停在「尚未采集」——
+    r004 的盲重派正是从这里出发的（pending 旧版无窗渲染，派发门放行）。
+    窗键控在冻结侧，与 completed_kinds 无关：零成功两连败一样窗开、一样
+    停派、等待项一样递到 agent 面前。
+    """
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_PROFILE,
+        plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
+    )
+    _baseline_done(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        gauge = coordinator._op_facts(1)["op_prof_gauge"]  # noqa: SLF001
+        for _ in range(om.PROF_FAILURES_TO_WINDOW):
+            _seed_failed(
+                coordinator.store,
+                "op.msopprof",
+                {"op": OP, "round_no": 1, "prof_gauge": gauge},
+                ERROR_SCRIPT,
+                error="EE1003: userDevId=3 invalid, Expected value: [0, 2)",
+            )
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_prof_window"] is True
+        # 停留在「尚未采集」的位置，但窗渲染可达（窗键在冻结侧）、停派可达
+        assert om.decide_next_op_state(facts) is None
+        context = _planning_context(coordinator)
+        assert handlers.plan_tasks(context) == []
+        pending = om.pending_proposal(context.inputs, bound_analyzed=False)
+        assert pending is not None and "采集通道自爆" in pending.why
+    finally:
+        coordinator.close()
+
+
+def test_a_single_prof_failure_still_gets_one_recollect(tmp_path):
+    """单败不开窗：偶发失败给一次重采机会（窗在两连败上）。"""
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_PROFILE,
+        plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
+    )
+    _baseline_done(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_succeeded(coordinator.store, "op.msopprof", {"op": OP})
+        gauge = coordinator._op_facts(1)["op_prof_gauge"]  # noqa: SLF001
+        _seed_failed(
+            coordinator.store,
+            "op.msopprof",
+            {"op": OP, "round_no": 1, "prof_gauge": gauge},
+            ERROR_SCRIPT,
+            error="采集偶发失败",
+        )
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_prof_window"] is False
+        decision = om.decide_next_op_state(facts)
+        assert decision is not None
+        assert decision.target == om.OP_PROFILE
+        assert decision.reason == om.OpReason.RECOLLECT
+    finally:
+        coordinator.close()
+
+
+def test_a_re_proposed_plan_clears_the_prof_account_and_redispatches_stamped(tmp_path):
+    """重提 plan（内容一变）即换采集身份：窗关、账清、重派带新章（#53）。
+
+    身份是 plan 全文摘要单键（msopprof_args 全在 plan 里，无独立量具文件
+    要指纹）：r005 手改实证——命令串删一个卡号前缀即新纪元。修好的新 plan
+    落地后窗自动解除，重派的任务带新身份章起账。
+    """
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_PROFILE,
+        plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
+    )
+    _baseline_done(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_succeeded(coordinator.store, "op.msopprof", {"op": OP})
+        old_gauge = coordinator._op_facts(1)["op_prof_gauge"]  # noqa: SLF001
+        for _ in range(om.PROF_FAILURES_TO_WINDOW):
+            _seed_failed(
+                coordinator.store,
+                "op.msopprof",
+                {"op": OP, "round_no": 1, "prof_gauge": old_gauge},
+                ERROR_SCRIPT,
+                error="EE1003: userDevId=3 invalid, Expected value: [0, 2)",
+            )
+        assert coordinator._op_facts(1)["op_prof_window"] is True  # noqa: SLF001
+        # agent 按窗文案改 msopprof_args 重提（去掉命令里的卡号前缀形态）
+        _write(
+            run_dir / "round-1" / "tuning" / OP / "plan.json",
+            {**PLAN_WITH_BENCH, "msopprof_args": ["--op", OP, "--re-proposed"]},
+        )
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_prof_window"] is False
+        assert facts["op_prof_gauge"] != old_gauge
+        # 真 tick 的次序：先迁移（RECOLLECT 自环累加重采预算）再按新账派发——
+        # 跳过迁移的话预算停在 0，既有成功记录会把派发门顶死（与
+        # test_stale_collection_after_a_new_plan_redispatches 同款）
+        coordinator._advance_op_state(1, facts)  # noqa: SLF001
+        context = _planning_context(coordinator)
+        tasks = handlers.plan_tasks(context)
+        assert [t.kind for t in tasks] == ["op.msopprof"]
+        assert tasks[0].params["prof_gauge"] == facts["op_prof_gauge"]
+    finally:
+        coordinator.close()
+
+
+def test_pre_knife_prof_failures_do_not_open_the_window(tmp_path):
+    """装刀前的失败行无身份章——装机后干净起账，r004 的三笔旧账不立刻开窗。
+
+    旧失败行（无 ``prof_gauge``）不匹配任何身份：装机起跑既不开窗也不停派，
+    修没修好由新派发的成败自己证明。
+    """
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_PROFILE,
+        plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
+    )
+    _baseline_done(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        for _ in range(3):  # r004 的 0009-0011 三笔即此形态
+            _seed_failed(
+                coordinator.store,
+                "op.msopprof",
+                {"op": OP, "round_no": 1},  # 无身份章＝装刀前的旧行
+                ERROR_SCRIPT,
+                error="EE1003: userDevId=3 invalid, Expected value: [0, 2)",
+            )
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_prof_window"] is False
+        # 起跑不受旧账牵连：采集照派（带新章）
+        context = _planning_context(coordinator)
+        tasks = handlers.plan_tasks(context)
+        assert [t.kind for t in tasks] == ["op.msopprof"]
+        assert tasks[0].params["prof_gauge"] == facts["op_prof_gauge"]
     finally:
         coordinator.close()
 

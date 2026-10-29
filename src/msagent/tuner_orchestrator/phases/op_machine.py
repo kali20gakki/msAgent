@@ -135,6 +135,25 @@ BENCH_ERROR_CLASS = "build_failed"
 # 全盘扫描
 BENCH_FILE_MAX_BYTES = 4 * 1024 * 1024
 
+# 采集通道自爆的窗（#53，真机 r003/r004 实锤）：msopprof 空交付件（exit 0
+# 零指标 CSV——msprof 吞子进程崩溃也照退 0）两连败即开窗停派等修。r004 证伪
+# 的正是原路径：空交付件分支盲走 RECOLLECT 自环重采，全 tick 零 agent 事件，
+# 三笔烧完 kind 熔断——#52 把失败尾行埋进了渲染面，这条路径上却没有消费者。
+# 窗把证据面接到消费者：尾行与修法递到 agent 面前，候选不烧、轮次不动。
+# 身份键比 ``BENCH_FAILURES_TO_WINDOW`` 那套简一档：msopprof_args 全在
+# plan.json 里、没有独立量具文件要指纹，plan 全文摘要单键即身——改 args 重提
+# op.plan 即换身份清账（真机 r005 实证：命令串删一个卡号前缀即新纪元）。兜底
+# 仍是 ``MAX_KIND_FAILURES``（按 codeid 分段的原始失败行数）：窗停派后按构造
+# 烧不了第 3 笔，强派路径（--unblock 恢复、并发越过 pending 闸）绕过停派时
+# 由它封顶交人工；``_op_profile`` 的 RECOLLECT 旧计数路保留为窗键失效
+# （plan 不可读、无章可盖）时的降级路径
+PROF_FAILURES_TO_WINDOW = 2
+
+# 任务表 ``error_class`` 列里采集命令类失败的值（执行器 ``executors/base.py``
+# 的 ``ERROR_SCRIPT``）。复写而不导入的理由同 ``BENCH_ERROR_CLASS``：om 是纯
+# 函数层，导入执行器会成环；列值是落库契约，两侧必须同值
+PROF_ERROR_CLASS = "script_failed"
+
 
 def state_digest(state: Any) -> str:
     """入：``state`` 停止准则的迭代状态。出：其内容摘要（键排序后序列化取 sha256）。
@@ -752,6 +771,13 @@ def _op_profile(inputs: dict[str, Any]) -> OpDecision | None:
         # 错通道是采集配置问题不是偶发失败：停在这里等新 plan，重采交给
         # 纪元失效后的第一次判定
         return None
+    # 采集通道自爆窗（#53，r004 证伪修正）：空交付件两连败（``prof_failure_state``
+    # 按身份章归账）是确定性失败，再派只重复同一个失败——停在这里等修正后的
+    # 新 plan，尾行与修法经 ``pending_proposal`` 递到 agent 面前（r004 实锤的
+    # 原路径：此分支盲走 RECOLLECT 自环，全 tick 零 agent 事件，三笔烧完 kind
+    # 熔断，#52 埋好的尾行无人消费）
+    if inputs.get("op_prof_window"):
+        return None
     retries = int(inputs.get("profile_retries") or 0)
     if retries < MAX_PROFILE_RETRIES:
         return _decision(
@@ -1221,6 +1247,40 @@ def pending_proposal(
         )
 
     if state == OP_PROFILE:
+        # 采集通道自爆窗（#53，真机 r003/r004 实锤）：msopprof 空交付件两连败
+        # ——exit 0 零指标 CSV，EE1003 卡号越界这类病灶只在执行器错误尾行里
+        # （#52 已渲染）。同源纪律：规划器停派与这里的文案都从
+        # ``prof_failure_state`` 的冻结键取
+        if inputs.get("op_prof_window"):
+            tails = tuple(inputs.get("op_prof_tails") or ())
+            shown = (
+                "\n".join(f"    {t}" for t in tails)
+                or "    （失败行未带错误文本）"
+            )
+            return PendingProposal(
+                action="op.plan",
+                missing=("修正后的 msopprof_args（经 op.plan 重提）",),
+                why=(
+                    "采集命令在同一份 plan 下两连败：这是采集通道自爆，不是"
+                    "候选判决——空交付件（msprof 对坏参数照样退出码 0 且零"
+                    "指标 CSV）再采多少次都一样，控制面停派等你修参数。最近"
+                    "两笔失败的末行：\n"
+                    f"{shown}\n"
+                    "完整输出在 msopprof.log。修法：改 msopprof_args 后重提"
+                    " op.plan——新 plan 即新身份，连败账自动清、下一 tick 自动"
+                    "重派。常见病灶是卡号越界（EE1003 Expected [0,2) 一类）："
+                    "msprof 子进程只看得见 run 分到的设备，命令里裸指物理"
+                    "卡号（npu-smi 全机视图里的号）必越界——去掉命令串里的卡号"
+                    "指定（device/环境变量前缀），让子进程用可见域内默认卡。"
+                    "病灶若在 --application 指向的工程文件里，修好后仍须重提"
+                    " op.plan（msopprof_args 任意内容变化即可）——控制面只认"
+                    " plan 变化换身份，改文件不重提则窗不解。确认修不好、要"
+                    "跳过本候选换次候选的：把 tuning_result.json"
+                    "（build_failed=true，九字段按 handoff 契约）写进 "
+                    "round-<轮号>/tuning/ 后 SUBMIT_RESULT 登记，控制面据此转"
+                    "次候选"
+                ),
+            )
         # 错通道形态（真机 115 round 2，115 刀）：交付件在而 bound_analyzer 的
         # 契约输入（PipeUtilization*.csv）不在。同一份 msopprof_args 再采还是
         # 同一套缺，控制面已停派重采（见 ``_op_profile``）——把它渲染成等待项，
@@ -1255,7 +1315,10 @@ def pending_proposal(
                 "--help 后照抄 `--flag value` 列表项，控制面原样接在 `msprof op` "
                 "后），或含 command 键的字典（command 给一条完整的 shell 命令行，"
                 "含 env 前缀与 &&，控制面经 bash -c 执行；其余键仅作说明）。"
-                "控制面不替你构造参数——猜错的采集窗口会产出一份看似正常的无用交付件"
+                "控制面不替你构造参数——猜错的采集窗口会产出一份看似正常的无用交付件。"
+                "卡号纪律：msprof 子进程只看得见 run 分到的设备，命令里别裸指"
+                "物理卡号（npu-smi 全机视图里的号）——越界时 msprof 照样退出码 0"
+                " 但零产出，看不出坏在哪"
             ),
         )
 
@@ -1414,6 +1477,81 @@ def bench_failure_state(
         "strikes": strikes,
         "window": strikes >= BENCH_FAILURES_TO_WINDOW,
         "reject": strikes >= BENCH_FAILURES_TO_REJECT,
+        "tails": tails,
+    }
+
+
+def prof_failure_state(
+    rows: Any, plan_path: Any, op: str, *, round_no: int
+) -> dict[str, Any] | None:
+    """算采集身份与它名下的采集连败账（#53；协调器 ``_op_facts`` 与投影 ``_pending`` 调）。
+
+    入：``rows`` 失败任务行（``store.tasks_by_state("failed")`` 的原始返回）、
+    ``plan_path`` 当前 plan.json 的路径、``op`` 当前候选算子名、``round_no`` 轮号。
+    出：plan 可读时为 ``{"gauge": {"plan": …}, "strikes": n, "window": bool,
+    "tails": (…)}``；plan 不在时为 None。
+
+    采集身份是**纯内容键**且比 ``bench_failure_state`` 简一档：msopprof_args
+    全在 plan.json 里、没有独立量具文件要指纹，plan 全文摘要单键即身——改
+    msopprof_args 重提 op.plan 即换身份、旧账即清（真机 r005 实证：命令串里
+    删一个卡号前缀即新纪元）。不比时间戳，与 ``active_plan_refusal`` 同一条
+    内容键纪律。连败账只数身份对得上的失败行（派发时把本函数算出的身份盖进
+    op.msopprof 任务 params 的 ``prof_gauge``），**无章的失败行不匹配任何
+    身份**——装刀前派发的旧行不入账，装机后干净起账。注意与基准窗的语义差：
+    采集窗没有 ``benchmark_files`` 那样的文件声明通道——修 ``--application``
+    指向的工程文件不换身份，窗的等待项文案因此把「重提 op.plan」钉成唯一
+    解锁路。**两处调用方必须共用本函数**：协调器据它冻结事实、投影据它渲染
+    在等什么，各写一份会漂成「规划器停派而提示词说等新提案」——那种不一致
+    不报错。
+
+    ``window``（≥ ``PROF_FAILURES_TO_WINDOW``）：停派并渲染「修采集参数」
+    等待项（``pending_proposal`` 的 OP_PROFILE 分支同源消费）。plan 不可读
+    时返回 None——窗不工作，``_op_profile`` 的 RECOLLECT 计数路作为降级
+    路径接管。
+    """
+    import hashlib
+    import json
+
+    from pathlib import Path
+
+    path = Path(plan_path)
+    try:
+        plan_bytes = path.read_bytes()
+    except OSError:
+        # plan 都不在了：身份无从键控，缺参门自会要新提案
+        return None
+    gauge = {"plan": hashlib.sha256(plan_bytes).hexdigest()}
+
+    strikes = 0
+    matched: list[dict] = []
+    for row in rows or []:
+        if int(row.get("round_no") or 0) != round_no:
+            continue
+        if row.get("kind") != "op.msopprof":
+            continue
+        if row.get("error_class") != PROF_ERROR_CLASS:
+            continue
+        try:
+            params = json.loads(row.get("params_json") or "{}")
+        except ValueError:
+            continue
+        if not isinstance(params, dict):
+            continue
+        if str(params.get("op") or "") != op:
+            continue
+        if params.get("prof_gauge") != gauge:
+            continue
+        strikes += 1
+        matched.append(row)
+
+    # 尾行取最近两笔——EE1003 现场里「Expected value: [0, 2)」恰在末行，
+    # 报错头（EE1003 本身）反而没有可见域信息
+    matched.sort(key=lambda r: str(r.get("finished_at") or r.get("created_at") or ""))
+    tails = tuple(error_tail(r.get("error")) for r in matched[-2:] if r.get("error"))
+    return {
+        "gauge": gauge,
+        "strikes": strikes,
+        "window": strikes >= PROF_FAILURES_TO_WINDOW,
         "tails": tails,
     }
 

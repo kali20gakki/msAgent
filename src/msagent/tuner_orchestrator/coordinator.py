@@ -114,6 +114,13 @@ _OP_PLANNER_KEYS: frozenset[str] = frozenset(
         "op_bench_gauge",
         "op_bench_window",
         "op_bench_tails",
+        # 采集通道自爆窗口（#53）：``op_prof_gauge`` 是派发时盖进 op.msopprof
+        # params 的身份章（失败行按它归账）；``op_prof_window``/``op_prof_tails``
+        # 给 ``pending_proposal`` 的开窗分支停派并渲染尾行。白名单纪律同上：
+        # 不进白名单派发侧读到的就是 None
+        "op_prof_gauge",
+        "op_prof_window",
+        "op_prof_tails",
     }
 )
 
@@ -1646,6 +1653,46 @@ class Coordinator:
                     round_no=round_no,
                 )
 
+        # 采集身份与连败账（#53，r003/r004 实锤）：msopprof 空交付件两连败开窗
+        # 停派（``om.prof_failure_state``，与投影 ``_pending`` 同一取数口）——
+        # r004 证伪的原路径盲走 RECOLLECT 自环重采，三笔烧完 kind 熔断、零
+        # agent 事件。plan 全文摘要单键即身（msopprof_args 全在 plan 里，无
+        # 独立量具文件），装刀前的旧行无章不入账
+        prof = (
+            om.prof_failure_state(
+                self.store.tasks_by_state("failed"),
+                tuning_dir / "plan.json",
+                op,
+                round_no=round_no,
+            )
+            if op
+            else None
+        )
+        if prof is not None and prof["strikes"] >= om.PROF_FAILURES_TO_WINDOW:
+            # 审计留名（按身份×败次去重，与 op_bench_broken 同款）：离线复算
+            # op_decision 时分得清「窗开过、采集通道自爆」与「候选从未被采到过
+            # 指标」
+            prof_key = (
+                f"{round_no}:{op}:{prof['gauge']['plan']}:{prof['strikes']}"
+            )
+            prof_logged = {
+                str((row.get("payload") or {}).get("key") or "")
+                for row in self.store.events(event_type="op_prof_broken")
+            }
+            if prof_key not in prof_logged:
+                self.store.append_event(
+                    "op_prof_broken",
+                    {
+                        "key": prof_key,
+                        "op": op,
+                        "gauge": prof["gauge"],
+                        "strikes": prof["strikes"],
+                        "tails": list(prof["tails"]),
+                    },
+                    phase=pm.OPERATOR_TUNING,
+                    round_no=round_no,
+                )
+
         facts: dict[str, Any] = om.freeze_op_inputs(
             tuning_dir,
             op_state=str(state.get("op_state")),
@@ -1664,6 +1711,11 @@ class Coordinator:
                 "op_bench_gauge": bench["gauge"] if bench else None,
                 "op_bench_window": bool(bench and bench["window"]),
                 "op_bench_tails": tuple(bench["tails"]) if bench else (),
+                # 采集窗的章与开窗事实（#53）：派发层盖章、pending_proposal
+                # 开窗渲染都从冻结输入取——两个消费方与 _freeze 的白名单同一出处
+                "op_prof_gauge": prof["gauge"] if prof else None,
+                "op_prof_window": bool(prof and prof["window"]),
+                "op_prof_tails": tuple(prof["tails"]) if prof else (),
                 # 用户显式收益目标（--goal → intent.goal.target_gain_pct → run 级
                 # 参数，run/resume 两条构造路径都带）：停止准则的达标线随它走，
                 # 不再恒按噪声带（真机账 #4）。非正数在 iteration_state 里按
