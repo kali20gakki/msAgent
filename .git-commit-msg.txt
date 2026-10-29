@@ -1,1 +1,1 @@
-#56 教导面收敛刀：CANDIDATE_EDIT pending 拒收感知＋why_denied 补 task 层＋开场句/角色说明翻新（serial 26 实锤；取数单点 om.agent_task_failures/last_edit_refusal）
+#56 补：红线节测量句对齐 thin-trigger 口径（serial 26 会话实读的一面对，「不要自己跑＋需要结果用 REQUEST」与改-测循环节自相矛盾）

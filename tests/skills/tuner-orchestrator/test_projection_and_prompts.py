@@ -1003,6 +1003,10 @@ def test_proposal_prompt_does_not_tell_it_to_hand_write_the_product(tmp_path):
         # #56：正面钉「谁执行测量」——旧 OR 的第一臂（「不自己跑测量」）是与
         # 改-测循环节自相矛盾的旧口径，serial 26 的会话照它走了 0 次 run_test
         assert "测量由控制面执行" in text
+        # 红线节的测量句同口径（#56 补）：教触发形态，不再只说「不要自己跑＋
+        # REQUEST」——serial 26 的会话正是读那条线得出「查 op_metrics 就够」
+        assert "触发 `run_test`" in text
+        assert "不要自己跑；" not in text
     finally:
         store.close()
 

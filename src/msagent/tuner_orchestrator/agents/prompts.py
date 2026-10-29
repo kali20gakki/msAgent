@@ -855,7 +855,14 @@ def _section_constraints(proj: StateProjection) -> list[str]:
     if proj.phase == pm.OPERATOR_TUNING:
         common += [
             "迭代未完就把 `converged` 写 `false`——控制面据此继续等你，而不是判你失败。",
-            "精度与性能测量由协调器执行，不要自己跑；需要结果用 `REQUEST`。",
+            # #56 补：这句原来只写「不要自己跑＋需要结果用 REQUEST」——serial 26
+            # 的会话正是照它得出「查 op_metrics 就够、不用 run_test」，红线节与
+            # 改-测循环节（唯一明指 run_test 的那节）自相矛盾。现在与新教导面同
+            # 口径：执行权在控制面、触发权在会话，禁的只是 shell 自跑
+            "精度与性能测量由协调器执行；改-测循环里经 `run_tool` 触发 `run_test`"
+            "（读数即回），历史读数用 "
+            '`REQUEST {kind: "op_metrics"}`。'
+            "不要 shell 自跑——自跑的数字与基线不同口径，不可比也不可采信。",
             # 这条原来写的是"文件写入仅限 worktree 租约内"。**那个 worktree 不存在**
             # ——全仓没有任何代码创建它，也没有任何地方告诉你它在哪，而实际改动落在
             # 配置解析出的工程仓里。批次 4 把这件事定下来了：原地改 + 可靠撤销（隔离
