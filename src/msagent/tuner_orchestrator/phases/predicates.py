@@ -43,7 +43,7 @@ from msagent.tuner_orchestrator.phases.model import (
 )
 from msagent.tuner_orchestrator.state import schema
 
-__all__ = ["decide_next_phase", "freeze_predicate_inputs", "op_gain_threshold"]
+__all__ = ["decide_next_phase", "freeze_predicate_inputs"]
 
 # 采集窗口硬校验（现网口径）
 PROFILE_WINDOW_MIN_S = 30
@@ -69,30 +69,6 @@ def _json_or_none(path: Path) -> dict | None:
 
 def _nonempty(path: Path) -> bool:
     return path.is_file() and path.stat().st_size > 0
-
-
-def op_gain_threshold(run_dir: Path) -> float | None:
-    """入：``run_dir`` run 目录。出：回灌门槛（OT-7）数值；读不到时为 None。
-
-    **全链唯一读数口**（phase 层谓词与 coordinator 的 op 层 facts 都从这里取，
-    不得另写一份路径）。权威源是 ``baseline/resolved.json`` 的
-    ``tuning.op_gain_threshold_pct``——用户在 e2e_config.yaml 的 tuning 段配
-    置，resolver 原样透传落盘（同节的 ``cann_auto_clone`` 已有同款消费）。
-
-    **不读 baseline/baseline.json 的 user_goal 节**：真机 115 全 run 取证该节
-    不存在（agent 按设计本应把 tuning 段摘进 user_goal 节，但从不曾摘过——
-    手抄链条上的任何一环都可能没人走），旧 reader 读它=读空路径，配了 20 也
-    读成 0。读不到或值非正数（含类型错）一律返回 None，由消费方 BLOCKED 报缺
-    ——此前 ``or 0.0`` 兜底会把「读错源」静默成「未配置即任何正收益过门」，
-    真机 115 的 +9.457% 带错符号收益就是从这放的行。
-    """
-    resolved = _json_or_none(Path(run_dir) / "baseline" / "resolved.json")
-    tuning = (resolved or {}).get("tuning")
-    value = tuning.get("op_gain_threshold_pct") if isinstance(tuning, dict) else None
-    # bool 是 int 子类：True 会被 isinstance 放过，显式排除
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
-        return None
-    return float(value)
 
 
 def freeze_predicate_inputs(
@@ -266,22 +242,14 @@ def freeze_predicate_inputs(
             inputs["op_build_failed"] = bool(tuning_result.get("build_failed"))
             inputs["op_precision_pass"] = bool(tuning_result.get("precision_pass"))
             inputs["critic_verdict"] = tuning_result.get("critic_verdict")
-            # 回灌门槛与 op 层（coordinator 的 gain_above_threshold）同源：都从
-            # op_gain_threshold 单源函数读 resolved.json 的 tuning 节。此前这里
-            # 读 agent 手抄的 tuning_result.gain_threshold_pct——真机 115 round 1
-            # 实测两层同轮翻转（op 层按基线判 True、phase 层按手抄判 False）：
-            # 手抄的数决定 phase 层裁决，等于把回灌门槛的笔交给被评的人（agent
-            # 写高门槛放走真收益、写低门槛放行假收益都是它的自由）。产物里的
-            # gain_threshold_pct 仍按九字段契约收（档案对账用），判定不吃它。
-            # 门槛读不到时**不兜 0**：missing 键交给判定段 BLOCKED 报缺（此前
-            # ``or 0.0`` 兜底=未配置时任何正收益过门，读错源也静默成这个形态）
-            gain = float(tuning_result.get("op_speedup_pct") or 0.0)
-            threshold = op_gain_threshold(run_dir)
-            inputs["op_speedup_pct"] = gain
-            inputs["op_gain_threshold_pct"] = threshold
-            inputs["op_gain_threshold_missing"] = threshold is None
-            inputs["op_gain_above_threshold"] = (
-                threshold is not None and gain > threshold
+            # OT-7 净收益门已裁撤（10-29 用户：值不值得保留由 agent 在停止准则里
+            # 自判，机器不复核收益值）：门槛三键（op_gain_threshold_pct/
+            # op_gain_threshold_missing/op_gain_above_threshold）整键退役、判定
+            # 不再因配置缺失 BLOCKED。op_speedup_pct 仍记入 predicate_inputs
+            # 落档（审计事实）；产物九字段契约里的 gain_threshold_pct 照收
+            # （档案对账用），判定不吃它
+            inputs["op_speedup_pct"] = float(
+                tuning_result.get("op_speedup_pct") or 0.0
             )
             # comparison.md 须真实存在：产物里写了路径不等于文件在
             comparison_rel = str(tuning_result.get("comparison") or "")
@@ -751,11 +719,14 @@ def _attribution(inputs: dict[str, Any]) -> Decision | None:
 
 
 def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
-    """OPERATOR_TUNING → REDEPLOY / ATTRIBUTION：OT-6~OT-8。"""
+    """OPERATOR_TUNING → REDEPLOY / ATTRIBUTION：OT-6、OT-8。
+
+    OT-7 净收益门已裁撤（10-29 用户：值不值得保留由 agent 自判——它看得见自己
+    的读数、目标与噪声带；收益申报与读数对不上的夹带归 OT-8 对账兜底）。
+    """
     gates = {
         "OT-6": bool(inputs.get("comparison_present"))
         and bool(inputs.get("op_precision_pass")),
-        "OT-7": bool(inputs.get("op_gain_above_threshold")),
         "OT-8": inputs.get("critic_verdict") in ("approve", "advise"),
     }
     if inputs.get("op_build_failed"):
@@ -774,33 +745,12 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
     # tuning_result 拦下——它钉的正是这条反馈通路
     if not inputs.get("op_converged"):
         return None  # 子状态机仍在迭代
-    # 门槛缺失在门槛判定之前拦下：OT-7 按假值 False 走会把「配置没读」转嫁成
-    # 「候选被拒」烧掉当前候选（真机 slot_mapping 的误杀形态），配置问题该停
-    # 给人补配置，不该记在候选头上
-    if inputs.get("op_gain_threshold_missing"):
-        return _blocked(
-            "BLOCKED_MISSING_INPUT",
-            inputs,
-            gates,
-            "回灌门槛（OT-7）读不到：baseline/resolved.json 的 "
-            "tuning.op_gain_threshold_pct 缺失或值非法——用户在 e2e_config.yaml "
-            "的 tuning 段配置该值（resolver 原样透传落盘）后 resume。收口判定"
-            "在门槛可读之前不做",
-        )
     if all(gates.values()):
         return _decision(REDEPLOY, ExitReason.ACCEPT, gates, inputs)
-    if not gates["OT-7"]:
-        return _decision(
-            ATTRIBUTION,
-            ExitReason.REJECT_BELOW_THRESHOLD,
-            gates,
-            inputs,
-            detail="算子净收益未超回灌门槛，记 aborted(candidate) 转次候选",
-        )
     if not gates["OT-8"]:
-        # critic 否决与收益不达标是两种拒（真机 1.95 round 2：+8.299% 唯一过线
-        # 真收益被 critic 拒，档案里却记 reject_below_threshold——对账时分不清是
-        # 收益不够还是审查否决，两种拒的处置完全不同）
+        # critic 否决是唯一的拒（真机 1.95 round 2：+8.299% 唯一过线真收益被
+        # critic 拒，档案里却记 reject_below_threshold——对账时分不清是收益不够
+        # 还是审查否决，两种拒的处置完全不同）
         return _decision(
             ATTRIBUTION,
             ExitReason.REJECT_CRITIC,

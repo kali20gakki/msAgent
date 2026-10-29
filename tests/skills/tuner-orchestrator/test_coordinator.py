@@ -1299,17 +1299,17 @@ def test_preflight_check_fails_without_resolved(tmp_path):
 def _write_tuning_result(
     run_dir: Path, round_no: int = 1, *, threshold_pct: float = 5.0, **overrides: Any
 ) -> Path:
-    """入：``run_dir`` run 目录、``round_no`` 轮号、``threshold_pct`` 回灌门槛、
+    """入：``run_dir`` run 目录、``round_no`` 轮号、``threshold_pct`` 门槛值
+    （写进 resolved.json 与九字段契约，OT-7 撤门后已无判定方、纯落盘形态）、
     ``overrides`` 覆盖字段。出：写入的 ``tuning_result.json`` 路径（同时落一份
     comparison.md）。
 
     夹具按**真实落盘形态**构造：comparison.md 真实存在且非空，路径相对 run 目录。
     此前两次缺陷都源于夹具与真实形态不符，故此处不省略伴生文件。
 
-    门槛走 resolved.json（门槛同源刀）：真机上该值由 resolver 从 e2e_config.yaml
-    的 tuning 段透传落盘，判定唯一读数口是 ``op_gain_threshold``——产物里的
-    ``gain_threshold_pct`` 仍写（九字段契约，档案对账用），但判定不吃它。缺省
-    5.0 使缺省收益 12.0 过门、显式给 0.0 收益的用例不过门，两个方向都不用另给。
+    OT-7 净收益门已裁撤（10-29 用户）：拒收不再由收益驱动，需要拒的用例显式给
+    ``critic_verdict="reject"``；``op_speedup_pct``/``gain_threshold_pct`` 照
+    写（九字段契约与审计，判定不吃它们）。
     """
     tuning_dir = run_dir / f"round-{round_no}" / "tuning" / "demo_op"
     tuning_dir.mkdir(parents=True, exist_ok=True)
@@ -1428,10 +1428,11 @@ def test_operator_tuning_handoff_waits_without_result(tmp_path):
 
 
 def test_operator_tuning_handoff_advances_on_valid_result(tmp_path):
-    """调优结论合规且收益过门槛时放行到回灌阶段——交接出去的 run 回得来。
+    """调优结论合规即放行到回灌阶段——交接出去的 run 回得来。
 
     此前 OT 组门禁的输入没有任何产出方，``op_converged`` 恒假，该阶段永远停在
-    "子状态机仍在迭代"。
+    "子状态机仍在迭代"。OT-7 净收益门已裁撤（10-29 用户）：放行只看 OT-6/OT-8，
+    收益不再过机器门槛。
     """
     coordinator = make_coordinator(tmp_path)
     try:
@@ -1444,16 +1445,16 @@ def test_operator_tuning_handoff_advances_on_valid_result(tmp_path):
         coordinator.close()
 
 
-def test_operator_tuning_below_threshold_returns_to_attribution(tmp_path):
-    """净收益未超回灌门槛时转次候选，不进入回灌。"""
+def test_operator_tuning_zero_gain_still_redeploys(tmp_path):
+    """OT-7 撤门（10-29 用户）：零收益也不再被机器门槛毙——值不值得保留由
+    agent 在停止准则里自判，收口只看 OT-6/OT-8。"""
     coordinator = make_coordinator(tmp_path)
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
-        _write_tuning_result(
-            coordinator.run_dir, op_speedup_pct=0.0, gain_threshold_pct=0.0
-        )
-        coordinator.tick()
-        assert coordinator.machine.phase == pm.ATTRIBUTION
+        _write_tuning_result(coordinator.run_dir, op_speedup_pct=0.0)
+        outcome = coordinator.run(max_ticks=2)
+        assert outcome.phase == pm.REDEPLOY
+        assert outcome.stop_reason == "handoff"
     finally:
         coordinator.close()
 
@@ -1473,9 +1474,7 @@ def test_ot_reject_opens_new_round_and_carries_candidates(tmp_path):
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
         _write_hotspots(coordinator.run_dir)
-        _write_tuning_result(
-            coordinator.run_dir, op_speedup_pct=0.0, gain_threshold_pct=0.0
-        )
+        _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
         coordinator.tick()
         assert coordinator.machine.phase == pm.ATTRIBUTION
         assert coordinator.machine.round_no == 2
@@ -1486,7 +1485,7 @@ def test_ot_reject_opens_new_round_and_carries_candidates(tmp_path):
         [rejected] = [c for c in carried["candidates"] if c["op"] == "demo_op"]
         assert rejected["status"] == "exhausted"
         assert rejected["rejected_in_round"] == 1
-        assert rejected["reject_reason"] == "reject_below_threshold"
+        assert rejected["reject_reason"] == "reject_critic"
         [pending] = [c for c in carried["candidates"] if c["op"] == "other_op"]
         assert pending["status"] == "pending"
         assert pending["source_path"] == "/src/other.py"  # 定位结论随池结转
@@ -1515,9 +1514,7 @@ def test_carried_pool_does_not_reselect_the_rejected_candidate(tmp_path):
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
         _write_hotspots(coordinator.run_dir)
-        _write_tuning_result(
-            coordinator.run_dir, op_speedup_pct=0.0, gain_threshold_pct=0.0
-        )
+        _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
         coordinator.tick()  # 拒绝 → 换轮结转
         outcome = coordinator.tick()
         assert coordinator.machine.phase == pm.ATTRIBUTION
@@ -1546,9 +1543,7 @@ def test_all_candidates_rejected_lets_attribution_report_exhaustion(tmp_path):
                 }
             ],
         )
-        _write_tuning_result(
-            coordinator.run_dir, op_speedup_pct=0.0, gain_threshold_pct=0.0
-        )
+        _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
         coordinator.tick()  # 拒绝 → 换轮结转（池里只剩 exhausted，pending=0）
         coordinator.tick()  # AT 判耗尽 → DECIDE
         assert coordinator.machine.phase == pm.DECIDE
@@ -1574,7 +1569,7 @@ def test_pingpong_fuse_blocks_the_third_same_form_transition(tmp_path):
                 {
                     "from": pm.OPERATOR_TUNING,
                     "to": pm.ATTRIBUTION,
-                    "reason": "reject_below_threshold",
+                    "reason": "reject_critic",
                     "round_no": 1,
                 }
             )
@@ -1586,9 +1581,7 @@ def test_pingpong_fuse_blocks_the_third_same_form_transition(tmp_path):
                     "round_no": 1,
                 }
             )
-        _write_tuning_result(
-            coordinator.run_dir, op_speedup_pct=0.0, gain_threshold_pct=0.0
-        )
+        _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
         outcome = coordinator.tick()
         assert coordinator.machine.is_blocked
         assert coordinator.machine.state.blocked_reason == "BLOCKED_RECONCILE"

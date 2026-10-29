@@ -530,7 +530,6 @@ DIAGNOSTIC_ONLY = {
     "round_action",
     "round_comparable",
     "op_speedup_pct",
-    "op_gain_threshold_pct",
     # 意图完整性的细分项：IN-2 读的是合并后的结论
     "intent_has_budget",
 }

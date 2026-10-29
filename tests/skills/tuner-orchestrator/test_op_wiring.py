@@ -95,9 +95,9 @@ def seed(
     baseline = run_dir / "baseline"
     baseline.mkdir(parents=True, exist_ok=True)
     (baseline / "serve.pid").write_text(str(os.getpid()), encoding="utf-8")
-    # 回灌门槛的权威源（真机 115 的形态）：用户在 e2e_config.yaml tuning 段配置、
-    # resolver 透传落盘。缺这份文件时 OT-7 收口判定按 BLOCKED_MISSING_INPUT
-    # 报缺——需要的用例自行删掉它
+    # 真机 resolved.json 的形态（用户在 e2e_config.yaml tuning 段配置、resolver
+    # 透传落盘）。OT-7 净收益门已裁撤（10-29 用户），该键已无判定方——照旧落盘
+    # 贴近真机形态，需要的用例可自行删掉它
     _write(
         baseline / "resolved.json",
         {"tuning": {"op_gain_threshold_pct": 5.0}},
@@ -896,20 +896,20 @@ def test_existing_tuning_result_suppresses_all_planning(tmp_path):
 def test_valid_tuning_result_still_advances_the_phase(tmp_path):
     """人工给的合规回传产物仍能让阶段放行——阶段级契约未变。
 
-    seed 目录里 resolved.json 的 tuning 节配了门槛（真机 115 的权威源形态），
-    合规产物的收益 10% 过 5% 门槛——放行链不因门槛收紧（missing → BLOCKED）
-    而被误伤：只有门槛读不到时才拦。
+    OT-7 净收益门已裁撤（10-29 用户）：门槛三键不再产出，配置在不在都不再
+    拦收口（此前「只有门槛读不到时才拦」的收紧刀随门退役）。
     """
     run_dir = seed(tmp_path, tuning_result=True)
     coordinator = coordinator_for(run_dir)
     try:
         inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
         assert inputs["op_converged"] is True
-        assert inputs["op_gain_above_threshold"] is True
-        # 门槛显式落键（可观测性）：此前判定事件里只能从 op_iteration_state.goal
-        # 猜门槛——那其实不是它
-        assert inputs["op_gain_threshold_pct"] is not None
-        assert inputs["op_gain_threshold_missing"] is False
+        for key in (
+            "op_gain_above_threshold",
+            "op_gain_threshold_pct",
+            "op_gain_threshold_missing",
+        ):
+            assert key not in inputs
     finally:
         coordinator.close()
 
@@ -984,12 +984,13 @@ def test_schema_rejected_tuning_result_still_suppresses_planning(tmp_path):
         coordinator.close()
 
 
-def test_missing_threshold_blocks_instead_of_defaulting_to_zero(tmp_path):
-    """门槛读不到时不再 0 兜底——收口判定 BLOCKED 报缺。
+def test_missing_threshold_config_no_longer_blocks(tmp_path):
+    """OT-7 撤门（10-29 用户）：门槛配置缺失不再 BLOCKED——门没了，配置在
+    不在都不影响收口判定。
 
-    真机 115 全 run 取证：resolved.json 配了 20 而 c0b7b0f 之前的 reader 读
-    baseline.json user_goal 节（不存在）→ 0 兜底放走带错符号的 +9.457% 假
-    收益。收紧后缺配置当场说破，配置补齐前不做回灌判定。
+    此前 resolved.json 缺失时 BLOCKED_MISSING_INPUT 报缺（不兜 0 的收紧刀）；
+    净收益门整体裁撤后该分支随门退役，带错符号收益的防线移交指纹门与 OT-8
+    对账。
     """
     run_dir = seed(tmp_path, tuning_result=True)
     resolved = run_dir / "baseline" / "resolved.json"
@@ -1001,8 +1002,7 @@ def test_missing_threshold_blocks_instead_of_defaulting_to_zero(tmp_path):
             coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
         )
         assert decision is not None
-        assert decision.target == pm.BLOCKED
-        assert decision.blocked_reason == "BLOCKED_MISSING_INPUT"
+        assert decision.target == pm.REDEPLOY
     finally:
         coordinator.close()
 
@@ -1346,10 +1346,6 @@ def test_a_changed_caliber_reopens_the_baseline(tmp_path):
         assert state["op_state"] == om.OP_BASELINE, "换口径须拨回重测基线"
         assert state["edit_round"] == 1 and state["profile_retries"] == 0
         assert facts["op_baseline_stale"] is True
-        # 门槛显式落键（真机 115 round 1）：判定事件里此前猜不出 op 层用的门槛。
-        # seed 的 resolved.json 配了 5.0——同源单点读得到，不再 0 兜底
-        assert facts["op_gain_threshold_pct"] == 5.0
-        assert facts["op_gain_threshold_missing"] is False
     finally:
         coordinator.close()
 
@@ -2133,7 +2129,8 @@ def test_a_reject_decision_reverts_the_candidate_edit(tmp_path):
 
     run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
     _review_ready(run_dir)
-    # 第二轮读数劣化（42.5 → 45.0：delta +5.9%、speedup -5.9%）→ OT-7 不过
+    # 第二轮读数劣化（42.5 → 45.0：delta +5.9%）→ 停止准则申报 rollback_and_stop
+    #（agent 判定不保留——OT-7 撤后由显式动作分支进 REJECT）
     _write(
         run_dir / "round-1" / "tuning" / OP / "rounds" / "2"
         / "round2_event_20261021T030000Z.json",
@@ -2181,8 +2178,9 @@ def test_a_reject_without_a_pending_edit_records_no_revert(tmp_path):
     """无挂起编辑的 REJECT（如采集就失败）不留回退键——事件如实反映"没动树"。"""
     run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
     _baseline_done(run_dir)
-    # 唯一读数在噪声带内（42.5 → 44.0：+3.5%）→ OT-7 不过、且无任何 patch
-    #（不走 _review_ready：那会摆上可归属实测集，本用例要的恰是无挂起编辑）
+    # 唯一读数在噪声带内（42.5 → 44.0：+3.5%）→ 申报 rollback_and_stop、且无
+    # 任何 patch（不走 _review_ready：那会摆上可归属实测集，本用例要的恰是
+    # 无挂起编辑）
     _write(
         run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
         / "round1_event_20261021T030000Z.json",

@@ -13,7 +13,7 @@
 ``CANDIDATE_EDIT``   机制选择与单变量 patch
 ``OP_ACCURACY``      **每轮先精度**
 ``OP_PERF``          同口径 microbench
-``OP_REVIEW``        停止准则、comparison.md、回灌门槛
+``OP_REVIEW``        停止准则、comparison.md
 ``CRITIC_GATE``      独立审查（硬门禁）
 ``ACCEPT``/``REJECT`` 终态
 ===================  ========================================================
@@ -316,8 +316,8 @@ def freeze_op_inputs(
     if after_result is not None:
         inputs["op_after_result"] = str(after_result)
 
-    # extra 的键名取 stop_goal：与阶段级谓词输入里的 op_gain_threshold_pct
-    # （OT-7 回灌门槛，来自 resolved.json 的 tuning 节）是两个量，勿混（真机账 #4）
+    # extra 的键名取 stop_goal：与已裁撤的 OT-7 回灌门槛（resolved.json tuning
+    # 节的 op_gain_threshold_pct，现无判定方）是两个量，勿混（真机账 #4）
     inputs["op_iteration_state"] = iteration_state(
         base, edit_round=edit_round, goal_pct=(extra or {}).get("op_stop_goal_pct")
     )
@@ -352,9 +352,10 @@ def freeze_op_inputs(
 # ---------------------------------------------------------------- 结果读取
 #
 # **口径与符号只在这里定义一次。** ``speedup_pct`` 与 ``delta_pct`` 互为相反数，
-# 而两个消费方要的恰好是不同的那一个：回灌门槛判 ``speedup_pct > 阈值``（正数为快），
-# 停止准则脚本判 ``delta_pct <= -阈值``（符号即度量变化，变小为好）。搞反了不会报错，
-# 只会让"有收益"和"无收益"的判定整体颠倒——故两者在同一处算出、各自命名。
+# 停止准则脚本判 ``delta_pct <= -阈值``（符号即度量变化，变小为好），审计与
+# 投影读 ``speedup_pct``（正数为快；OT-7 净收益门裁撤前它还被回灌门槛判，
+# 现已无门禁消费方）。搞反了不会报错，只会让"有收益"和"无收益"的判定整体
+# 颠倒——故两者在同一处算出、各自命名。
 
 # result_saver 落盘的计时字段与文件名形态（``{variant}_{mode}_{时间戳}.json``）。
 # 取自脚本实现而非猜测：它是产出方，形状由它定。
@@ -432,8 +433,9 @@ def timing_delta(
 
     ``delta_pct`` 恒为读数自身的变化（``(after - baseline) / baseline``）——"变了
     多少"与好坏无关；``speedup_pct`` 恒为改善幅度（正数=更好）：``lower`` 取
-    ``-delta``、``higher`` 取 ``delta``。回灌门槛只看 ``speedup_pct``，停止准则脚本
-    按 ``direction`` 看 ``delta_pct``。
+    ``-delta``、``higher`` 取 ``delta``。停止准则脚本按 ``direction`` 看
+    ``delta_pct``；``speedup_pct`` 自 OT-7 净收益门裁撤（10-29 用户）后无门禁
+    消费方，仍作审计事实随 predicate_inputs 落档。
 
     方向取错时两个值双双变号——收益判定整个颠倒，而每一步都不会报错。真机上正是
     这样翻的车：基线冻的是 E2E 吞吐（越大越好），收益却按耗时（越小越好）判。
@@ -886,36 +888,51 @@ def _op_perf(inputs: dict[str, Any]) -> OpDecision | None:
 
 
 def _op_review(inputs: dict[str, Any]) -> OpDecision | None:
-    """OP_REVIEW → CRITIC_GATE / CANDIDATE_EDIT / OP_PROFILE / REJECT：OT-6、OT-7。"""
+    """OP_REVIEW → CRITIC_GATE / CANDIDATE_EDIT / OP_PROFILE / REJECT：OT-6。
+
+    OT-7 净收益门已裁撤（10-29 用户：值不值得保留由 agent 在停止准则里自判，
+    机器不复核收益值；申报与读数对不上的夹带归 OT-8 对账兜底）。副作用：此前
+    「agent 明说放弃」的停止动作（rollback_and_stop 等）靠 OT-7 假值兜着进
+    REJECT——门撤了若无显式分支会漏进 CRITIC_GATE，把明说不保留的候选交给
+    审查裁决，故把 stop_condition_eval 的动作词表逐一认领。
+    """
     gates = {
         "OT-6": bool(inputs.get("comparison_present"))
         and bool(inputs.get("stop_verdict_present"))
         and bool(inputs.get("precision_pass", inputs.get("accuracy_pass", False))),
-        "OT-7": bool(inputs.get("gain_above_threshold")),
     }
     if not inputs.get("stop_verdict_present"):
         return None  # 停止准则还没判
 
     action = inputs.get("stop_action")
-    if action == "refuted":
+    # refuted 是旧版脚本的词（盘上历史 verdict 仍可能带）；recollect 是外部
+    # 评估器词表的对应词——语义同：假设被证伪，回采集重取
+    if action in ("refuted", "recollect"):
         return _decision(
             OP_PROFILE,
             OpReason.BOUND_REFUTED,
             gates,
             inputs,
-            "Bound 假设被证据推翻，回到采集重取——不在错的假设上继续试",
+            "停止准则申报 refuted/recollect：Bound 假设被证据推翻，"
+            "回到采集重取——不在错的假设上继续试",
         )
     if action == "continue":
         return _decision(CANDIDATE_EDIT, OpReason.NEXT_OP_ROUND, gates, inputs)
+    # agent 自己判了不保留（精度门禁失败、连续无稳定收益、机制耗尽、预算
+    # 上限等负结果申报；rollback_and_next 同义——转次候选）。此前这路靠
+    # OT-7 假值兜着进 REJECT，现在显式认领，脚本 reason 随 detail 入档
+    # （诚实负结果的证据链跟着 REJECT 事件走）
+    if action in ("rollback_and_stop", "rollback_and_next"):
+        reason = str(inputs.get("stop_reason") or "").strip()
+        detail = (
+            f"停止准则申报 {action}：agent 判定不保留本候选"
+            "——回退编辑、记 aborted(candidate)、转次候选"
+        )
+        if reason:
+            detail += f"（{reason}）"
+        return _decision(REJECT, OpReason.REJECT_EXHAUSTED, gates, inputs, detail)
 
-    # 已达停止准则：先看结论门禁，再看回灌门槛
-    # 门槛读不到时回灌判定不可做（真机 115 全 run 取证：resolved.json 配了 20
-    # 而 reader 读不到的形态下，0 兜底放走带错符号的 +9.457% 假收益）。此处
-    # 既不兜 0 也不按 False 烧候选——OT-7 为假会走 REJECT 转次候选，把配置
-    # 缺失转嫁成候选被拒（真机 slot_mapping 误杀形态）。停住，由 phase 层
-    # 判定的 BLOCKED_MISSING_INPUT 落 stop_reason 说破配置落点
-    if inputs.get("op_gain_threshold_missing"):
-        return None
+    # 已达停止准则（stop）：结论门禁过了即交审查
     if not gates["OT-6"]:
         return _decision(
             REJECT,
@@ -924,22 +941,16 @@ def _op_review(inputs: dict[str, Any]) -> OpDecision | None:
             inputs,
             "结论门禁未过：缺 comparison.md 或前后精度未全 pass",
         )
-    if not gates["OT-7"]:
-        return _decision(
-            REJECT,
-            OpReason.REJECT_BELOW_THRESHOLD,
-            gates,
-            inputs,
-            "算子净收益未超回灌门槛，记 aborted(candidate) 转次候选——本轮不进 E2E",
-        )
     return _decision(CRITIC_GATE, OpReason.CONVERGED, gates, inputs)
 
 
 def _critic_gate(inputs: dict[str, Any]) -> OpDecision | None:
     """CRITIC_GATE → ACCEPT / CANDIDATE_EDIT / REJECT：OT-8。
 
-    **确定性规则优先。** critic 只能在代码门禁已过的候选上行使否决权：OT-6/OT-7
-    未过时它的 approve 无效（那两道门在上一个子状态就把路堵死了，走不到这里）。
+    **确定性规则优先。** critic 只能在代码门禁已过的候选上行使否决权：OT-6
+    未过时它的 approve 无效（那道门在上一个子状态就把路堵死了，走不到这里）。
+    OT-7 净收益门已裁撤（10-29 用户：保留与否 agent 自判）——申报正收益夹
+    负读数的夹带，由这里对账兜底。
 
     **无 verdict 不可进 REDEPLOY**，超时按 reject——拿不到审查结论时默认不合入，
     而不是默认合入。超时在执行器侧即落 reject verdict（critic 执行器契约：

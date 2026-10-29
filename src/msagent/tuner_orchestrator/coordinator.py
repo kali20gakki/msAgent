@@ -36,7 +36,6 @@ from msagent.tuner_orchestrator.phases.machine import IllegalTransition, PhaseMa
 from msagent.tuner_orchestrator.phases.predicates import (
     decide_next_phase,
     freeze_predicate_inputs,
-    op_gain_threshold,
 )
 from msagent.tuner_orchestrator.resources.leases import ResourceManager
 from msagent.tuner_orchestrator.state import health
@@ -1725,9 +1724,10 @@ class Coordinator:
                 # 用户显式收益目标（--goal → intent.goal.target_gain_pct → run 级
                 # 参数，run/resume 两条构造路径都带）：停止准则的达标线随它走，
                 # 不再恒按噪声带（真机账 #4）。非正数在 iteration_state 里按
-                # 未配置处理——0 透传会让 goal_reached 一轮微量改善即停。与回灌
-                # 门槛（OT-7，resolved.json tuning 节的 op_gain_threshold_pct）
-                # 是两个量，键名故取 stop_goal 以示区分
+                # 未配置处理——0 透传会让 goal_reached 一轮微量改善即停。与已
+                # 裁撤的回灌门槛（OT-7，resolved.json tuning 节的
+                # op_gain_threshold_pct——现无判定方，档案留档）是两个量，键名
+                # 故取 stop_goal 以示区分
                 "op_stop_goal_pct": self.params.get("target_gain_pct"),
             },
         )
@@ -1767,24 +1767,14 @@ class Coordinator:
             tuning_dir / "plan.json",
             round_no=round_no,
         )
-        # 回灌门槛与 phase 层谓词同源：都从 predicates.op_gain_threshold 读
-        # resolved.json 的 tuning 节（此前这里读 baseline.json 的 user_goal 节
-        # ——真机 115 全 run 取证该节不存在，配了 20 也读成 0，任何正收益都过门，
-        # +9.457% 的带错符号收益就是从这放的行）。读不到时不兜 0：missing 键
-        # 让 op 层转移门停住、phase 层 BLOCKED 报缺，配置补齐前不做回灌判定
-        threshold = op_gain_threshold(self.run_dir)
-        gain = facts.get("round_speedup_pct")
-        facts["gain_above_threshold"] = (
-            threshold is not None
-            and isinstance(gain, (int, float))
-            and float(gain) > threshold
-        )
-        # 门槛显式落键（可观测性，真机 115 round 1）：判定事件里此前只能从
-        # op_iteration_state.goal 猜门槛——那其实不是它（stop_goal 是停止准则
-        # 的量）。键名与 phase 层谓词输入的 op_gain_threshold_pct 同名同源，
-        # 两层从同一行读数里都能直接对出「当时门槛是多少」
-        facts["op_gain_threshold_pct"] = threshold
-        facts["op_gain_threshold_missing"] = threshold is None
+        # OT-7 净收益门已裁撤（10-29 用户：值不值得保留由 agent 在停止准则里
+        # 自判——它看得见自己的 run_test 读数、目标与噪声带，机器不复核收益值）。
+        # resolved.json tuning 节的 op_gain_threshold_pct 不再有判定方（resolver
+        # 照旧透传落盘、档案留档；bank→0 是裁撤前两台落地的过渡值，自此成死
+        # 配置）。这根杠的账：20＝装配遗留值毙掉 serial 28 的 +10.318%、bank=0
+        # 后 serial 3 的 +21.555% 险过——两种命运全看读数够不够高。撤门后收益
+        # 的诚实性归 OT-8 对账（critic 对账申报与机器记录），确定性归指纹门/
+        # OT-6/机制清单
         return facts
 
     def _reset_on_caliber_change(

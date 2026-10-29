@@ -6,8 +6,8 @@
 2. ``op_baseline_result`` 无产出方 ┐ 两者一起门着 ``op.delta_report``，
 3. ``op_after_result`` 无产出方   ┘ 于是 comparison.md 永不生成 → OT-6 永不通过
 4. ``op_iteration_state`` 无产出方 → 停止准则脚本拿到空字典
-5. ``perf.json`` 不写 ``speedup_pct``，而冻结读它 → ``gain_above_threshold`` 恒假
-   → OT-7 永不通过
+5. ``perf.json`` 不写 ``speedup_pct``，而冻结读它 → ``round_speedup_pct`` 恒
+   None，OT-7 时代的净收益门永不通过（门已裁撤 10-29，speedup 仍写：审计事实）
 
 第 2–4 项躺在两条契约测试之间的缝里（一条扫谓词的 ``inputs.get``、一条扫规划器的
 ``context.params.get``，而它们是用 ``context.inputs.get`` 读的）；第 5 项是我自己

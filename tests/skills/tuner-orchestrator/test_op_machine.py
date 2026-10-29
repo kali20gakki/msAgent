@@ -355,24 +355,28 @@ def test_accuracy_failure_rolls_back_and_voids_perf():
 
 
 def test_review_returns_to_profile_when_bound_is_refuted():
-    """Bound 假设被推翻时回到采集——不在错的假设上继续试。"""
-    decision = decide(om.OP_REVIEW, stop_verdict_present=True, stop_action="refuted")
-    assert decision is not None and decision.target == om.OP_PROFILE
-    assert decision.reason == om.OpReason.BOUND_REFUTED
+    """Bound 假设被推翻时回到采集——不在错的假设上继续试。
+
+    refuted 是旧版脚本的词（盘上历史 verdict 仍可能带）；recollect 是外部
+    评估器词表的对应词——OT-7 撤门把 stop_condition_eval 的动作词表逐一
+    认领后，两者同归 OP_PROFILE。
+    """
+    for action in ("refuted", "recollect"):
+        decision = decide(om.OP_REVIEW, stop_verdict_present=True, stop_action=action)
+        assert decision is not None and decision.target == om.OP_PROFILE
+        assert decision.reason == om.OpReason.BOUND_REFUTED
 
 
-def test_review_rejects_below_gain_threshold():
-    """达停止准则但净收益未超门槛：不合入、不进 E2E、转次候选。"""
+def test_review_advances_regardless_of_gain():
+    """OT-7 撤门：达停止准则、结论门禁过即交审查——收益值不再有机器门槛。"""
     decision = decide(
         om.OP_REVIEW,
         stop_verdict_present=True,
         stop_action="stop",
         comparison_present=True,
         precision_pass=True,
-        gain_above_threshold=False,
     )
-    assert decision is not None and decision.target == om.REJECT
-    assert "不进 E2E" in decision.detail
+    assert decision is not None and decision.target == om.CRITIC_GATE
 
 
 def test_review_requires_comparison_and_precision():
@@ -383,42 +387,30 @@ def test_review_requires_comparison_and_precision():
         stop_action="stop",
         comparison_present=False,
         precision_pass=True,
-        gain_above_threshold=True,
     )
     assert decision is not None and decision.target == om.REJECT
     assert "结论门禁" in decision.detail
 
 
-def test_review_advances_to_critic_when_both_gates_pass():
-    """OT-6 与 OT-7 都过才进审查——确定性规则优先于审查判断。"""
-    decision = decide(
-        om.OP_REVIEW,
-        stop_verdict_present=True,
-        stop_action="stop",
-        comparison_present=True,
-        precision_pass=True,
-        gain_above_threshold=True,
-    )
-    assert decision is not None and decision.target == om.CRITIC_GATE
+def test_review_honors_the_agents_rollback_declaration():
+    """stop 动作申报放弃（rollback_and_stop/rollback_and_next）→ REJECT 转次候选。
 
-
-def test_review_stalls_when_the_threshold_is_missing():
-    """门槛读不到时回灌判定不可做：停住等 phase 层 BLOCKED 报缺。
-
-    真机 115 全 run 取证：resolver 配了 20 而 reader 读错源读成 0，0 兜底
-    放走带错符号的 +9.457% 假收益。收紧后此处**既不兜 0 也不按 False 烧
-    候选**——OT-7 为假会走 REJECT 转次候选，把配置缺失记在候选头上。
+    此前这路靠 OT-7 假值兜着进 REJECT——门撤后若无显式分支会漏进 CRITIC_GATE，
+    把「明说不保留」的候选交给审查裁决；脚本 reason 随 detail 入档（诚实负
+    结果的证据链跟着 REJECT 事件走）。
     """
-    decision = decide(
-        om.OP_REVIEW,
-        stop_verdict_present=True,
-        stop_action="stop",
-        comparison_present=True,
-        precision_pass=True,
-        op_gain_threshold_missing=True,
-        gain_above_threshold=False,
-    )
-    assert decision is None
+    for action in ("rollback_and_stop", "rollback_and_next"):
+        decision = decide(
+            om.OP_REVIEW,
+            stop_verdict_present=True,
+            stop_action=action,
+            stop_reason="连续多轮无稳定收益——按 Step 7 停止准则终止",
+            comparison_present=True,
+            precision_pass=True,
+        )
+        assert decision is not None and decision.target == om.REJECT, action
+        assert "不保留本候选" in decision.detail, action
+        assert "连续多轮无稳定收益" in decision.detail, action
 
 
 def test_critic_absent_verdict_blocks_rather_than_passes():

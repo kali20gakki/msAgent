@@ -1,1 +1,1 @@
-#56 补：红线节测量句对齐 thin-trigger 口径（serial 26 会话实读的一面对，「不要自己跑＋需要结果用 REQUEST」与改-测循环节自相矛盾）
+OT-7 净收益门裁撤（10-29 用户裁决）：op/phase 两层判定撤除、stop_action 动作词表显式认领（rollback_and_stop/rollback_and_next→REJECT、refuted/recollect→OP_PROFILE）、门槛三键退役（op_speedup_pct 留审计落档、resolved.json 照落无消费方）；serial 28 +10.318% 被旧杠 20 毙即此形，测试面同步（拒收改 critic_verdict 驱动）

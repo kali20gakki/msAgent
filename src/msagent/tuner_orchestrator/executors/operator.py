@@ -1196,10 +1196,11 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     #
     # **收益也在这里算进去。** 此前这份标记只有 measured/variant/timing，而
     # ``freeze_op_inputs`` 读的是 ``speedup_pct``——读一个没人写的字段，于是
-    # ``round_speedup_pct`` 恒为 None、``gain_above_threshold`` 恒为假，OT-7 永不
-    # 通过。与"转录器读 port 而契约写 service_port"同一形状：产出方与消费方各写了
-    # 一个名字，而缺的那一格不报错。符号口径由 ``op_machine.timing_delta`` 统一给，
-    # 不在此处另算一遍。
+    # ``round_speedup_pct`` 恒为 None，OT-7 时代的净收益门永不通过（门已裁撤
+    # 10-29，speedup 仍写：审计事实随 predicate_inputs 落档）。与"转录器读 port
+    # 而契约写 service_port"同一形状：产出方与消费方各写了一个名字，而缺的那
+    # 一格不报错。符号口径由 ``op_machine.timing_delta`` 统一给，不在此处另算
+    # 一遍。
     timings = om.round_timings(base, int(edit_round))
     marker = {
         "measured": True,
