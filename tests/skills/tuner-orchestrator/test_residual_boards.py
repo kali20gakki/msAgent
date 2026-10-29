@@ -250,7 +250,7 @@ def _is_alive(run_dir: Path) -> tuple[bool, dict[str, Any]]:
             params=coordinator.params,
         )
         kinds = [task.kind for task in handlers.plan_tasks(context)]
-        pending = om.pending_proposal(facts, bound_analyzed=True)
+        pending = om.pending_proposal(facts, bound_analyzed=True, edit_refusal=None)
     finally:
         coordinator.close()
     observation = {

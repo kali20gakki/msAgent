@@ -331,6 +331,7 @@ def test_pending_proposal_renders_the_gauge_window():
             ),
         },
         bound_analyzed=False,
+        edit_refusal=None,
     )
     assert pending is not None
     assert pending.action == "op.plan"
@@ -906,6 +907,25 @@ def test_role_prompt_files_name_their_skill():
     assert "ops-performance-tuning" in operator and "ascend-op-rebuild" in operator
 
 
+def test_operator_role_file_teaches_the_probe_not_abstinence():
+    """资源侧角色说明与新开场句同口径（#56，serial 26）。
+
+    serial 26 的角色说明全篇零 run_test、「你不跑测量」压过提示词循环节——
+    资源随包分发，装机前在此钉住口径：禁的是 shell 自跑（自跑数字与基线不同
+    口径、不可比），不是测量本身；run_test 的调用形态与指纹校验教导都要在。
+    """
+    base = Path(__file__).resolve().parents[3] / "resources" / "configs" / "default"
+    operator = (base / "prompts" / "roles" / "operator.md").read_text(encoding="utf-8")
+    assert "run_test" in operator, "会话内测量的触发形态必须在角色说明里"
+    assert "测量**由控制面执行**" in operator
+    assert "指纹校验拒回" in operator
+    assert "仍不要的是 shell 自跑" in operator
+    # 旧句不再出现——「不要自己跑」把 run_test 也一并禁了，serial 26 的
+    # 0 次 run_test 正是照这个口径走的
+    assert "不要自己跑" not in operator
+    assert "你不自己跑测量" not in operator
+
+
 def test_next_handoff_phase_is_computed_from_the_transition_table(tmp_path):
     """ "下一个要接管的阶段"按迁移表算，不是静态列举三个。
 
@@ -980,9 +1000,29 @@ def test_proposal_prompt_does_not_tell_it_to_hand_write_the_product(tmp_path):
             "提案式提示词里出现了交接产物的落点——agent 会去手写它而不提案"
         )
         assert "emit_intent" in text
-        assert "不自己跑测量" in text or "由控制面执行" in text
+        # #56：正面钉「谁执行测量」——旧 OR 的第一臂（「不自己跑测量」）是与
+        # 改-测循环节自相矛盾的旧口径，serial 26 的会话照它走了 0 次 run_test
+        assert "测量由控制面执行" in text
     finally:
         store.close()
+
+
+def test_role_task_opening_teaches_the_probe_not_abstinence():
+    """开场任务句与改-测循环节同口径（#56，serial 26）。
+
+    serial 26 实锤：开场句说「你不自己跑测量…都由控制面执行」，同份提示词的
+    改-测循环节却说「每步用 run_test」——会话按最先读到的口径走：0 次
+    run_test 直提被拒后还自评「红线全守」。开场句必须自己教 run_test；两个
+    口径之间的调和不该是读者的活。渲染只是把本常量插进提示词
+    （``render_role``），故钉常量即钉会话读到的开场句。
+    """
+    from msagent.tuner_orchestrator.agents import prompts
+
+    text = prompts.ROLE_TASK_BY_PHASE[pm.OPERATOR_TUNING]
+    assert "run_test" in text, "开场句必须教测量怎么触发，不是只教不做什么"
+    assert "测量由控制面执行" in text
+    assert "你不自己跑测量" not in text
+    assert "不要自己跑" not in text
 
 
 def test_handoff_prompt_still_names_the_product_for_manual_takeover(tmp_path):
@@ -1141,6 +1181,158 @@ def test_projection_awaits_a_reproposal_when_the_plan_is_refused(tmp_path):
     assert "钉" in proj.pending_why, "拒收原因必须原文到 agent 手上"
 
 
+def test_agent_task_failures_is_the_one_intake_for_all_three_consumers(tmp_path):
+    """agent 起源失败任务的统一取数口：维度过滤与截断长度都在一处定。
+
+    三个消费方（pending 拒收感知、failed_proposals 节、``why_denied`` 的 task
+    层）共用本口——各写一份过滤会漂成「提示词说被拒、停泊文案说在等、查询面
+    说无事发生」，serial 26 的会话正是照后两者自评「红线全守」的。error 截
+    400 与失败提案节同长：拒绝文案的可执行指引段必须完整在内。
+    """
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    def _fail(store, *, task_id, kind, phase, round_no, origin, error):
+        store.insert_task(
+            {
+                "task_id": task_id,
+                "kind": kind,
+                "phase": phase,
+                "round_no": round_no,
+                "origin": origin,
+                "origin_intent_id": f"i-{task_id}",
+            }
+        )
+        store.update_task(
+            task_id, state="failed", error=error, error_class="contract_violation"
+        )
+
+    run_dir = _seed_operator_run(tmp_path)
+    store = StateStore(run_dir, "run-ot")
+    store.create_run(model="demo")
+    _fail(
+        store,
+        task_id="r001-op.edit-0045",
+        kind="op.edit",
+        phase=pm.OPERATOR_TUNING,
+        round_no=1,
+        origin="agent",
+        error="旧一笔：方向词表外",
+    )
+    _fail(
+        store,
+        task_id="r001-op.plan-0009",
+        kind="op.plan",
+        phase=pm.OPERATOR_TUNING,
+        round_no=1,
+        origin="agent",
+        error="缺 timing_direction",
+    )
+    _fail(
+        store,
+        task_id="r002-op.edit-0001",
+        kind="op.edit",
+        phase=pm.OPERATOR_TUNING,
+        round_no=2,
+        origin="agent",
+        error="下一轮的拒收",
+    )
+    # 直派任务失败与提案方无关，混进来会让它去改一件它改不了的事
+    _fail(
+        store,
+        task_id="r001-op.edit-0500",
+        kind="op.edit",
+        phase=pm.OPERATOR_TUNING,
+        round_no=1,
+        origin="coordinator",
+        error="直派任务的失败",
+    )
+    try:
+        # 轮内不过滤 kind；只认 agent 起源；别轮的行不混进来
+        assert [r["task_id"] for r in om.agent_task_failures(
+            store, phase=pm.OPERATOR_TUNING, round_no=1
+        )] == ["r001-op.edit-0045", "r001-op.plan-0009"]
+        # phase / 全量不过滤（why_denied 走的形态）
+        assert om.agent_task_failures(store, phase=pm.ATTRIBUTION) == []
+        assert len(om.agent_task_failures(store)) == 3
+        # limit=1 取本轮末笔；跨轮不携带：上轮的拒收不说给下轮的新现场
+        last = om.last_edit_refusal(store, phase=pm.OPERATOR_TUNING, round_no=1)
+        assert last is not None and last["task_id"] == "r001-op.edit-0045"
+        assert (
+            om.last_edit_refusal(store, phase=pm.OPERATOR_TUNING, round_no=2)["task_id"]
+            == "r002-op.edit-0001"
+        )
+        assert om.last_edit_refusal(store, phase=pm.OPERATOR_TUNING, round_no=3) is None
+        # error 截 400：拒绝文案的指引段必须完整在内
+        _fail(
+            store,
+            task_id="r001-op.edit-0046",
+            kind="op.edit",
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            origin="agent",
+            error="x" * 500,
+        )
+        rows = om.agent_task_failures(
+            store, phase=pm.OPERATOR_TUNING, round_no=1, kind="op.edit"
+        )
+        assert [r["task_id"] for r in rows] == ["r001-op.edit-0045", "r001-op.edit-0046"]
+        assert len(rows[-1]["error"]) == 400
+    finally:
+        store.close()
+
+
+def test_projection_awaits_a_retest_when_the_last_edit_was_refused(tmp_path):
+    """上一笔 op.edit 被拒收时，「在等什么」先说拒收与重测，failed_proposals 带原文。
+
+    serial 26 实锤（预期链一格没走）：提交会话读不到自己的 task 层拒收（指纹
+    校验在会话结束后的派发层才跑），下段会话读到的 pending 面又说无条件
+    「等 op.edit（diff、variable）」——它合规地原样重提，0 次 run_test，同一个
+    拒绝 0.1s 再到账。修的是下段会话的读取面：pending 说「先重测再提」、
+    failed_proposals 节带拒绝文案原文，同一取数口、两个渲染面。
+    """
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    run_dir = _seed_operator_run(
+        tmp_path,
+        plan={"benchmark_command": "pytest -q", "timing_regex": r"(\d+)us"},
+        op_state=om.CANDIDATE_EDIT,
+    )
+    store = StateStore(run_dir, "run-ot")
+    store.create_run(model="demo")
+    store.insert_task(
+        {
+            "task_id": "r001-op.edit-0048",
+            "kind": "op.edit",
+            "phase": pm.OPERATOR_TUNING,
+            "round_no": 1,
+            "origin": "agent",
+            "origin_intent_id": "i-r001-0048",
+        }
+    )
+    store.update_task(
+        "r001-op.edit-0048",
+        state="failed",
+        error="测量指纹与工作树不一致：perf.json 的读数属于改动前的树，"
+        "提交时树已变——按本文案重测刷新读数后重提",
+        error_class="contract_violation",
+    )
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+    finally:
+        store.close()
+    assert proj.pending_action == "op.edit"
+    assert "上一笔 op.edit 被拒收" in proj.pending_why
+    assert "原样重提吃同一个拒绝" in proj.pending_why
+    # 指路到失败提案节；拒绝文案原文走那一节，pending 不复制第二份
+    assert "这些执行失败了" in proj.pending_why
+    assert "perf.json 的读数属于改动前的树" not in proj.pending_why
+    assert proj.failed_proposals, "拒绝文案必须在失败提案节里原文到 agent 手上"
+    row = proj.failed_proposals[-1]
+    assert row["kind"] == "op.edit"
+    assert "perf.json 的读数属于改动前的树" in row["error"]
+    assert row["error_class"] == "contract_violation"
+
+
 def test_a_refusal_beats_the_missing_parameter_wait():
     """拒收优先于缺参判断：内容不合法时说"修正重提"，不再说"缺 benchmark_command"。
 
@@ -1156,6 +1348,7 @@ def test_a_refusal_beats_the_missing_parameter_wait():
             "op_refusal": {"kind": "op.baseline", "error": "词表外方向"},
         },
         bound_analyzed=False,
+        edit_refusal=None,
     )
     assert pending is not None and pending.action == "op.plan"
     assert "op.baseline" in pending.why and "词表外方向" in pending.why
@@ -1210,7 +1403,7 @@ def test_pending_edit_warns_about_caliber_fit():
     这句提醒就是让核口径发生在每一次 op.edit 之前。"""
     from msagent.tuner_orchestrator.phases import op_machine as om
 
-    pending = om.pending_proposal({"op_state": om.CANDIDATE_EDIT}, bound_analyzed=True)
+    pending = om.pending_proposal({"op_state": om.CANDIDATE_EDIT}, bound_analyzed=True, edit_refusal=None)
     assert pending is not None and pending.action == "op.edit"
     assert "先核一眼口径" in pending.why
     assert "算子级 microbench" in pending.why
@@ -1226,7 +1419,7 @@ def _section_pending_text_for(op_state: str) -> str:
     from msagent.tuner_orchestrator.agents import prompts as ap
     from msagent.tuner_orchestrator.phases import op_machine as om
 
-    pending = om.pending_proposal({"op_state": op_state}, bound_analyzed=True)
+    pending = om.pending_proposal({"op_state": op_state}, bound_analyzed=True, edit_refusal=None)
     proj = SimpleNamespace(
         pending_action=pending.action if pending else "",
         pending_missing=pending.missing if pending else (),
@@ -1264,8 +1457,8 @@ def test_planner_and_prompt_read_the_same_judgement(tmp_path):
         "op_state": "OP_BASELINE",
         "op_plan": {"benchmark_command": "x", "timing_json_field": "us"},
     }
-    assert om.pending_proposal(incomplete, bound_analyzed=False) is not None
-    assert om.pending_proposal(complete, bound_analyzed=False) is None
+    assert om.pending_proposal(incomplete, bound_analyzed=False, edit_refusal=None) is not None
+    assert om.pending_proposal(complete, bound_analyzed=False, edit_refusal=None) is None
 
 
 def test_pending_covers_every_proposal_awaiting_substate():
@@ -1279,17 +1472,18 @@ def test_pending_covers_every_proposal_awaiting_substate():
         om.OP_ACCURACY: "op.plan",
     }
     for state, expected in cases.items():
-        pending = om.pending_proposal({"op_state": state}, bound_analyzed=False)
+        pending = om.pending_proposal({"op_state": state}, bound_analyzed=False, edit_refusal=None)
         assert pending is not None, f"{state} 说不出在等什么"
         assert pending.action == expected
         assert pending.missing and pending.why
 
     after_screen = om.pending_proposal(
-        {"op_state": om.BOUND_ANALYSIS}, bound_analyzed=True
+        {"op_state": om.BOUND_ANALYSIS}, bound_analyzed=True,
+        edit_refusal=None,
     )
     assert after_screen is not None and after_screen.action == "op.bound_verdict"
     # 初筛没跑完时等的是确定性任务，不是提案
-    assert om.pending_proposal({"op_state": om.BOUND_ANALYSIS}, bound_analyzed=False) is None
+    assert om.pending_proposal({"op_state": om.BOUND_ANALYSIS}, bound_analyzed=False, edit_refusal=None) is None
 
 
 def test_pending_says_nothing_for_deterministic_substates():
@@ -1301,7 +1495,7 @@ def test_pending_says_nothing_for_deterministic_substates():
     from msagent.tuner_orchestrator.phases import op_machine as om
 
     for state in (om.OP_PERF, om.OP_REVIEW, om.CRITIC_GATE):
-        assert om.pending_proposal({"op_state": state}, bound_analyzed=True) is None
+        assert om.pending_proposal({"op_state": state}, bound_analyzed=True, edit_refusal=None) is None
 
 
 def test_pending_for_a_rejected_candidate_points_to_the_phase_exit():
@@ -1315,7 +1509,7 @@ def test_pending_for_a_rejected_candidate_points_to_the_phase_exit():
     from msagent.tuner_orchestrator.phases import handoff
     from msagent.tuner_orchestrator.phases import op_machine as om
 
-    pending = om.pending_proposal({"op_state": om.REJECT}, bound_analyzed=True)
+    pending = om.pending_proposal({"op_state": om.REJECT}, bound_analyzed=True, edit_refusal=None)
     assert pending is not None
     assert "SUBMIT_RESULT" in pending.action and "tuning_result" in pending.action
     assert "tuning_result.json" in pending.why
@@ -1333,6 +1527,7 @@ def test_pending_for_a_rejected_candidate_points_to_the_phase_exit():
             "op_refusal": {"kind": "op.baseline", "error": "词表外方向"},
         },
         bound_analyzed=True,
+        edit_refusal=None,
     )
     assert with_refusal is not None and with_refusal.action != "op.plan"
     # 渲染层原样带出——agent 读到的就是"在等什么"这一节
@@ -1344,7 +1539,7 @@ def test_pending_for_an_accepted_candidate_asks_for_the_final_report():
     from msagent.tuner_orchestrator.phases import handoff
     from msagent.tuner_orchestrator.phases import op_machine as om
 
-    pending = om.pending_proposal({"op_state": om.ACCEPT}, bound_analyzed=True)
+    pending = om.pending_proposal({"op_state": om.ACCEPT}, bound_analyzed=True, edit_refusal=None)
     assert pending is not None
     assert "tuning_result" in pending.action
     assert "REDEPLOY" in pending.why

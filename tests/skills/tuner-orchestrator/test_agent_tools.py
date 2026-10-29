@@ -288,6 +288,46 @@ async def test_why_denied_tool_reads_back_the_denials(run):
     assert answer["denials"] and answer["denials"][-1]["hint"]
 
 
+@pytest.mark.asyncio
+async def test_why_denied_also_answers_task_layer_rejections(run):
+    """task 层拒收也在被拒历史里——只答 policy 层是查询面盲区（#56）。
+
+    serial 26 实锤：op.edit 的指纹校验在会话结束后的派发层才跑，拒收落在任务表
+    而非 policy_denial 事件。会话查本口得「无新拒绝」，据此误诊「上一笔已接纳、
+    库重建丢了它」，零 run_test 原样重提再吃同一个拒。task 层行带
+    ``source: "task"``、拒绝文本就在行里，``action_name`` 过滤对两层同样生效。
+    """
+    run_dir, store = run
+    store.insert_task(
+        {
+            "task_id": "r001-op.edit-0048",
+            "kind": "op.edit",
+            "phase": pm.ATTRIBUTION,
+            "round_no": 1,
+            "origin": "agent",
+            "origin_intent_id": "i-r001-0048",
+        }
+    )
+    store.update_task(
+        "r001-op.edit-0048",
+        state="failed",
+        error="测量指纹与工作树不一致：perf.json 属于改动前的树",
+        error_class="contract_violation",
+    )
+    catalog, _ = build_catalog(run_dir, store, "analyst")
+    answer = await tool_named(catalog, "why_denied").ainvoke({})
+    task_rows = [r for r in answer["denials"] if r.get("source") == "task"]
+    assert task_rows, "task 层拒收必须能查到——证据不在查询面＝不存在"
+    assert task_rows[-1]["error"] == "测量指纹与工作树不一致：perf.json 属于改动前的树"
+    assert task_rows[-1]["error_class"] == "contract_violation"
+    assert task_rows[-1]["action_name"] == "op.edit"
+    # action_name 过滤：问别的动作，task 层行也按动作名筛
+    answer = await tool_named(catalog, "why_denied").ainvoke(
+        {"action_name": "op.plan"}
+    )
+    assert all(r.get("source") != "task" for r in answer["denials"])
+
+
 def test_emit_intent_description_spells_out_the_contract(run):
     """工具说明里就地展开契约。
 

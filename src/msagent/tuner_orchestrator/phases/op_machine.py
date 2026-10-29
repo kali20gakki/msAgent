@@ -1110,18 +1110,87 @@ class PendingProposal:
     why: str
 
 
+def agent_task_failures(
+    store: Any,
+    *,
+    phase: str = "",
+    round_no: int = 0,
+    kind: str = "",
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """出：agent 起源任务失败行的统一取数口（#56 单点）。
+
+    入：``store`` 控制态；``phase`` / ``round_no`` 非空时按其过滤（空串/0＝不过滤，
+    轮号从 1 起，0 不会与真实轮撞）；``kind`` 非空只看该动作；``limit`` 取最近几笔。
+
+    「证据不在渲染面＝不存在」在提交通道的复发（#56，serial 26 实锤）：op.edit 的
+    指纹校验在会话结束后的派发层才跑（coordinator 先 runner 后 dispatch），被拒
+    会话自己永远读不到自己的拒绝——能读到它的只有下一段会话。而它读得着的面里，
+    ``why_denied`` 只含 policy 拒绝、``op_metrics`` 只读成功行，四处全盲，会话据此
+    自评「红线全守」。这个取数口是拒收事实的唯一单点：pending_proposal 的拒收
+    感知、投影的失败提案节、``why_denied`` 的 task 层补全全部经它取数——三处各写
+    一份会漂成「提示词说被拒、停泊文案说在等、查询面说无事发生」。
+
+    行序＝任务表插入序（与投影 ``failed_proposals`` 的 ``[-limit:]`` 同一假设）。
+    ``error`` 截 400 字，与失败提案节同长——拒绝文案的可执行指引段必须完整在内。
+    """
+    from msagent.tuner_orchestrator.intents.router import AGENT_ORIGIN
+
+    rows: list[dict[str, Any]] = []
+    for row in store.tasks_by_state("failed"):
+        if row.get("origin") != AGENT_ORIGIN:
+            continue
+        if phase and row.get("phase") != phase:
+            continue
+        if round_no and int(row.get("round_no") or 0) != round_no:
+            continue
+        if kind and row.get("kind") != kind:
+            continue
+        rows.append(
+            {
+                "kind": row.get("kind"),
+                "error": str(row.get("error") or "")[:400],
+                "error_class": row.get("error_class"),
+                "phase": row.get("phase"),
+                "round_no": row.get("round_no"),
+                "task_id": row.get("task_id"),
+            }
+        )
+    return rows[-limit:] if len(rows) > limit else list(rows)
+
+
+def last_edit_refusal(
+    store: Any, *, phase: str, round_no: int
+) -> dict[str, Any] | None:
+    """出：本阶段本轮最后一笔 agent 起源 op.edit 的拒收（无则 None）。
+
+    pending_proposal 拒收感知（#56）的事实源，经 :func:`agent_task_failures` 取数。
+    只看本轮：拒收属当轮提交的账，跨轮携带会把上轮的拒绝说给下轮的新现场。
+    """
+    failures = agent_task_failures(
+        store, phase=phase, round_no=round_no, kind="op.edit", limit=1
+    )
+    return failures[-1] if failures else None
+
+
 def pending_proposal(
-    inputs: dict[str, Any], *, bound_analyzed: bool
+    inputs: dict[str, Any],
+    *,
+    bound_analyzed: bool,
+    edit_refusal: dict[str, Any] | None,
 ) -> PendingProposal | None:
     """算出控制面此刻在等哪一条提案。
 
     入：``inputs`` 阶段级冻结输入（需 ``op_state``、``op_plan``）、``bound_analyzed``
-    初筛任务是否已完成。出：:class:`PendingProposal`；无所等待（确定性任务可派）
-    时为 None。
+    初筛任务是否已完成、``edit_refusal`` 本轮最后一笔 agent 起源 op.edit 的拒收
+    （:func:`last_edit_refusal` 取数，无拒收时传 None）。出：:class:`PendingProposal`；
+    无所等待（确定性任务可派）时为 None。
 
-    ``bound_analyzed`` 做成**必填关键字**而不是从 ``inputs`` 里取：那个事实不在冻结
-    输入的白名单里（它是任务状态，不是产物），凭空去 ``inputs.get`` 就是又造一个
-    "读一个没人写的东西"。必填则没有调用方能忘记给。
+    ``bound_analyzed`` 与 ``edit_refusal`` 都做成**必填关键字**而不是从 ``inputs``
+    里取：两个都是任务状态而非产物，不在冻结输入的白名单里，凭空去 ``inputs.get``
+    就是又造一个"读一个没人写的东西"。必填则没有调用方能忘记给——忘给
+    ``edit_refusal``＝CANDIDATE_EDIT 的等待文案退回无条件「等 op.edit」，serial 26
+    实锤那正是 pending 面与提交门互指成环的环点（机器在等它刚拒收过的事）。
 
     **这是规划器与提示词的共同事实源。** 规划器据它决定"派不派任务"，提示词据它
     渲染"你现在该提什么"。分成两份实现的代价真机付过两次：一次是规划器拦住了而提示词
@@ -1333,6 +1402,19 @@ def pending_proposal(
         )
 
     if state == CANDIDATE_EDIT:
+        # 拒收感知（#56，serial 26 实锤）：op.edit 的指纹校验在会话结束后的派发层
+        # 才跑，被拒会话读不到自己的拒绝，读它的只有下一段会话。此处若仍无条件说
+        # 「等 op.edit」，下段会话照「控制面此刻在等什么」行动就是重提——机器在
+        # 等它刚拒收过的事，pending 面与提交门互指成环。有拒收在案时改说：先按
+        # 拒绝文案的指引重测刷新读数再提。原因文本不在此复述——失败提案节与这里
+        # 是同一份事实的两个渲染面，复制文本才是第二事实源。
+        refusal_lead = ""
+        if isinstance(edit_refusal, dict) and edit_refusal.get("error"):
+            refusal_lead = (
+                "**你上一笔 op.edit 被拒收**——按拒绝文案的指引重测刷新读数后再"
+                "提本条（拒绝文案在提示词「你被接纳的提案里，这些执行失败了」一"
+                "节）；原样重提吃同一个拒绝。拒收不烧轮次。\n"
+            )
         # 口径核一眼的教训来自真机 a15/a16 连着两次：scope 冻的是 E2E 整网读数，
         # 改的却是单个 kernel，直接提 diff 走完精度/性能，收益淹在 E2E 噪声里
         # 白烧一轮（且当时方向语义也是错的）。自动拨回只在 agent 重提 plan 时触发，
@@ -1342,7 +1424,8 @@ def pending_proposal(
             action="op.edit",
             missing=("diff", "variable"),
             why=(
-                "机制选择与改动全是判断类，控制面不替你改代码；单变量那一项另记。"
+                refusal_lead
+                + "机制选择与改动全是判断类，控制面不替你改代码；单变量那一项另记。"
                 "**提 diff 前先核一眼口径**：scope 冻的基准若是 E2E 整网读数而本轮"
                 "改的是单个 kernel，先重提 op.plan 换算子级 microbench 口径"
                 "（benchmark_command 换算子级 harness；读数是耗时/µs 则方向缺省即对，"

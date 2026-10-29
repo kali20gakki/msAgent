@@ -11,8 +11,9 @@ Dispatcher 派发给执行器。
 若已有成功记录则直接复用，不重复执行；这使得中断恢复后可以安全重跑未完成的任务。
 
 **来源**（``origin``）区分任务由谁发起：``coordinator`` 为确定性阶段直接派发，
-``llm`` 为 AI 提议经校验后生成（此时 ``origin_intent_id`` 记录提议来源，供审计
-追溯）。度量类任务只能由 coordinator 发起。
+``agent`` 为 AI 提议经校验后生成（此时 ``origin_intent_id`` 记录提议来源，供审计
+追溯；字面常量在 ``intents.router.AGENT_ORIGIN``）。度量类任务只能由 coordinator
+发起。
 """
 
 from __future__ import annotations

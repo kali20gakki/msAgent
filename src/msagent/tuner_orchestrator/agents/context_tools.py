@@ -145,8 +145,14 @@ def why_denied(
 
     入：``store`` 控制态、``limit`` 条数上限、``action_name`` 只看某个动作的。
 
-    给 AI 看自己撞过哪些门。**按规则名分组的意义在于区分"改了还撞"与"换个动作又
-    撞同一条"**——前者说明 hint 没说清，后者说明它没读 hint。
+    给 AI 看自己撞过哪些门。**两层都要**（#56，serial 26 实锤）：policy 层拒绝
+    （词表/格式/阶段门禁，``policy_denial`` 事件）与 task 层拒收（agent 起源任务
+    失败——提交校验在这层跑）是两道不同的门，只答前者时后者成了查询面盲区：
+    serial 26 的会话查本口得「无新拒绝」，据此误诊「上一笔已接纳、库重建丢了它」，
+    零 run_test 直提再吃同一个拒。task 层行带 ``source: "task"``、拒绝文本就在
+    行里（``kind`` 即动作名，``action_name`` 同值便于过滤）。「证据不在查询面＝
+    不存在」在提交通道的复发，本口补上。按规则名分组的意义在于区分"改了还撞"与
+    "换个动作又撞同一条"——前者说明 hint 没说清，后者说明它没读 hint。
     """
     rows: list[dict[str, Any]] = []
     for row in store.events(event_type="policy_denial"):
@@ -165,7 +171,27 @@ def why_denied(
                 "hint": payload.get("hint"),
             }
         )
-    return rows[-limit:]
+    # task 层拒收（#56）：经 om.agent_task_failures 单点取数（与投影失败提案节、
+    # pending 拒收感知同一过滤），不在此再写一份。policy 行保留原有「最近 limit
+    # 笔」语义，task 行由取数口限笔数，两层各自截尾
+    rows = rows[-limit:]
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    for row in om.agent_task_failures(store, limit=limit):
+        if action_name and row.get("kind") != action_name:
+            continue
+        rows.append(
+            {
+                "source": "task",
+                "phase": row.get("phase"),
+                "round_no": row.get("round_no"),
+                "action_name": row.get("kind"),
+                "kind": row.get("kind"),
+                "error": row.get("error"),
+                "error_class": row.get("error_class"),
+            }
+        )
+    return rows
 
 
 class ContextReader:

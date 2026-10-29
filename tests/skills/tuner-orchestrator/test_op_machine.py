@@ -210,6 +210,7 @@ def test_pending_proposal_names_the_channel_fix():
             "op_profile_has_pipe_csv": False,
         },
         bound_analyzed=False,
+        edit_refusal=None,
     )
     assert pending is not None
     assert pending.action == "op.plan"
@@ -225,9 +226,58 @@ def test_pending_proposal_names_the_channel_fix():
                 "op_profile_has_pipe_csv": False,
             },
             bound_analyzed=False,
+            edit_refusal=None,
         )
         is None
     )
+
+
+def test_candidate_edit_pending_announces_the_last_refusal():
+    """有拒收在案时，「在等什么」先说拒收与重测，不再无条件只说等 op.edit。
+
+    serial 26 实锤：op.edit 的指纹校验在会话结束后的派发层才跑，被拒会话读不到
+    自己的拒绝；读它的只有下一段会话，而它行动的依据就是「控制面此刻在等
+    什么」。此处若仍无条件说等 op.edit，下段会话的合规动作就是原样重提——机器
+    在等它刚拒收过的事，pending 面与提交门互指成环。拒绝文案本体不在此复述
+    （失败提案节才是它的渲染面，复制文本＝第二事实源），只指路。
+    """
+    pending = om.pending_proposal(
+        {"op_state": om.CANDIDATE_EDIT},
+        bound_analyzed=True,
+        edit_refusal={
+            "kind": "op.edit",
+            "error": "测量指纹与工作树不一致：perf.json 属于改动前的树",
+            "error_class": "contract_violation",
+            "phase": "operator_tuning",
+            "round_no": 3,
+            "task_id": "r003-op.edit-0048",
+        },
+    )
+    assert pending is not None and pending.action == "op.edit"
+    assert "上一笔 op.edit 被拒收" in pending.why
+    assert "重测刷新读数后再提本条" in pending.why
+    assert "原样重提吃同一个拒绝" in pending.why
+    # 指路到失败提案节；原文不复制进 pending
+    assert "这些执行失败了" in pending.why
+    assert "perf.json 属于改动前的树" not in pending.why
+    # 拒收导语不顶掉口径核对段——它防的是另一类白烧（a15/a16）
+    assert "先核一眼口径" in pending.why
+
+
+def test_candidate_edit_pending_without_a_refusal_keeps_the_plain_wait():
+    """无拒收时等待文案保持原样——拒收感知不是新增的常态话术。
+
+    拒收感知只该在有拒收可感知时出现；把导语写死进文案会稀释等待项本来的
+    信息（缺什么、怎么提）。
+    """
+    pending = om.pending_proposal(
+        {"op_state": om.CANDIDATE_EDIT},
+        bound_analyzed=True,
+        edit_refusal=None,
+    )
+    assert pending is not None and pending.action == "op.edit"
+    assert "被拒收" not in pending.why
+    assert "先核一眼口径" in pending.why
 
 
 def test_profile_ready_requires_both_csv_kinds():

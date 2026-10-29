@@ -297,7 +297,8 @@ class StateStore:
         """入：``task`` 任务字典，必填 ``task_id`` / ``kind``；可选 ``phase``、
         ``round_no``、``params``（执行参数，序列化入库）、``state``（默认 queued）、
         ``idempotency_key``（幂等键，复用已成功结果用）、``origin``
-        （coordinator=直派 / llm=AI 提案）、``origin_intent_id``（提案溯源）。
+        （coordinator=直派 / agent=AI 提案，字面常量在
+        ``intents.router.AGENT_ORIGIN``）、``origin_intent_id``（提案溯源）。
         出：无（同 task_id 重复调用会覆盖）。
         """
         columns = (

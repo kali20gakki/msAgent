@@ -1253,6 +1253,12 @@ class Coordinator:
                 and row.get("kind") == "op.bound_analyze"
                 for row in self.store.tasks_by_state("succeeded")
             ),
+            # op.edit 拒收感知（#56）：停泊文案与提示词同一事实源——上一笔提交被
+            # 拒收时，停泊面也要说「先重测再提」，不能只说「在等 op.edit」让下段
+            # 会话原样重提（serial 26 实锤的环点）
+            edit_refusal=om.last_edit_refusal(
+                self.store, phase=phase, round_no=self.machine.round_no
+            ),
         )
 
     def _handle_idle(self, outcome: TickOutcome) -> TickOutcome:

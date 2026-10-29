@@ -300,7 +300,7 @@ def test_wrong_channel_collection_parks_instead_of_redispatching(tmp_path):
         assert om.decide_next_op_state(coordinator._op_facts(1)) is None  # noqa: SLF001
         context = _planning_context(coordinator)
         assert handlers.plan_tasks(context) == []
-        pending = om.pending_proposal(context.inputs, bound_analyzed=False)
+        pending = om.pending_proposal(context.inputs, bound_analyzed=False, edit_refusal=None)
         assert pending is not None
         assert "msprof op CLI" in pending.why
     finally:
@@ -2983,7 +2983,7 @@ def test_two_gauge_failures_open_a_window_instead_of_burning_the_candidate(tmp_p
         # 派发层同源停派：pending_proposal 开窗分支挡住基线任务并说破修法
         context = _planning_context(coordinator)
         assert handlers.plan_tasks(context) == []
-        pending = om.pending_proposal(context.inputs, bound_analyzed=False)
+        pending = om.pending_proposal(context.inputs, bound_analyzed=False, edit_refusal=None)
         assert pending is not None and pending.action == "op.plan"
         assert "量具自爆" in pending.why
         assert "ERR02007" in pending.why
@@ -3222,7 +3222,7 @@ def test_env_or_build_rejection_carries_the_failure_tail_to_the_next_round(tmp_p
         assert facts["op_state"] == om.REJECT
         # 交接信号渲染的是产物契约：终态等的是 tuning_result
         context = _planning_context(coordinator)
-        pending = om.pending_proposal(context.inputs, bound_analyzed=False)
+        pending = om.pending_proposal(context.inputs, bound_analyzed=False, edit_refusal=None)
         assert pending is not None and "tuning_result" in (pending.why or "")
         # 第二跳：会话按指引落产物，阶段经产物门换轮结转
         _write(
@@ -3294,7 +3294,7 @@ def test_two_prof_failures_open_a_window_instead_of_blind_redispatch(tmp_path):
         # 派发层同源停派：pending_proposal 开窗分支挡住采集任务并说破修法
         context = _planning_context(coordinator)
         assert handlers.plan_tasks(context) == []
-        pending = om.pending_proposal(context.inputs, bound_analyzed=False)
+        pending = om.pending_proposal(context.inputs, bound_analyzed=False, edit_refusal=None)
         assert pending is not None and pending.action == "op.plan"
         assert "采集通道自爆" in pending.why
         assert "EE1003" in pending.why
@@ -3341,7 +3341,7 @@ def test_prof_window_parks_even_when_msopprof_never_succeeded(tmp_path):
         assert om.decide_next_op_state(facts) is None
         context = _planning_context(coordinator)
         assert handlers.plan_tasks(context) == []
-        pending = om.pending_proposal(context.inputs, bound_analyzed=False)
+        pending = om.pending_proposal(context.inputs, bound_analyzed=False, edit_refusal=None)
         assert pending is not None and "采集通道自爆" in pending.why
     finally:
         coordinator.close()
@@ -3509,7 +3509,7 @@ def test_a_lost_round_measurement_dials_back_to_a_new_edit(tmp_path):
         facts = coordinator._op_facts(1)  # noqa: SLF001
         assert facts["op_state"] == om.CANDIDATE_EDIT
         # 活路是提案不是空等
-        pending = om.pending_proposal(facts, bound_analyzed=True)
+        pending = om.pending_proposal(facts, bound_analyzed=True, edit_refusal=None)
         assert pending is not None and pending.action == "op.edit"
     finally:
         coordinator.close()

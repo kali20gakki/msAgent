@@ -326,6 +326,7 @@ def _pending(
     refusal = None
     bench = None
     prof = None
+    edit_refusal: dict[str, Any] | None = None
     if store is not None:
         analyzed = any(
             row.get("kind") == "op.bound_analyze"
@@ -361,6 +362,11 @@ def _pending(
                 op,
                 round_no=round_no,
             )
+            # op.edit 拒收（#56）：同一取数口 om.last_edit_refusal，与协调器停泊文案
+            # 共用——pending 面不感知拒收，下段会话照「在等 op.edit」原样重提
+            edit_refusal = om.last_edit_refusal(
+                store, phase=proj.phase, round_no=round_no
+            )
 
     # 错通道形态的两项与冻结同一取数口（``om.profile_form_facts``，plan.json
     # mtime 纪元键控）：规划器经白名单别名读冻结值，这里读盘上现场——同一份
@@ -382,6 +388,11 @@ def _pending(
             "op_prof_tails": tuple(prof["tails"]) if prof else (),
         },
         bound_analyzed=analyzed,
+        # 拒收感知（#56）：op.edit 的指纹校验在会话结束后才跑，被拒会话读不到自己
+        # 的拒绝，下段会话的「控制面此刻在等什么」若无条件说等 op.edit，它会照做
+        # 重提再吃同一个拒——pending 面与提交门互指成环（serial 26 实锤）。
+        # 事实经 om.last_edit_refusal 取，与失败提案节同一单点
+        edit_refusal=edit_refusal,
     )
     if pending is None:
         return
@@ -615,6 +626,10 @@ def _from_store(proj: StateProjection, store: StateStore) -> None:
     # 这个数会直接改变它的行为，所以不是显示问题。
     from msagent.tuner_orchestrator.state import codeid
 
+    # #56：failed_proposals 改经 om.agent_task_failures 单点取数（与 pending
+    # 拒收感知、why_denied task 层同一口）
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
     since = ""
     record = _json(codeid.state_path(proj.run_dir))
     if isinstance(record, dict):
@@ -645,20 +660,20 @@ def _from_store(proj: StateProjection, store: StateStore) -> None:
     # 从头再来一遍，而那恰好是这一节要消除的事。
     # 被接纳但执行失败的提案：只取本阶段本轮、且确实由提案路由出来的任务
     # （``origin`` 为 agent）。协调器直派的任务失败与提案方无关，混进来会让它去改
-    # 一件它改不了的事。
-    from msagent.tuner_orchestrator.intents.router import AGENT_ORIGIN
-
+    # 一件它改不了的事。过滤经 ``om.agent_task_failures`` 单点取数（#56）：此处、
+    # pending 的拒收感知、``why_denied`` 的 task 层补全三处共用一个过滤——各写一份
+    # 会漂成「提示词说被拒、停泊文案说在等、查询面说无事发生」，serial 26 的会话
+    # 正是照后两者自评「红线全守」的
     proj.failed_proposals = tuple(
         {
             "kind": row.get("kind"),
-            "error": str(row.get("error") or "")[:400],
+            "error": row.get("error"),
             "error_class": row.get("error_class"),
         }
-        for row in store.tasks_by_state("failed")
-        if row.get("origin") == AGENT_ORIGIN
-        and row.get("phase") == proj.phase
-        and int(row.get("round_no") or 0) == proj.round_no
-    )[-MAX_DENIALS:]
+        for row in om.agent_task_failures(
+            store, phase=proj.phase, round_no=proj.round_no, limit=MAX_DENIALS
+        )
+    )
     for row in reversed(store.events(event_type="agent_finished")):
         if row.get("phase") != proj.phase:
             continue

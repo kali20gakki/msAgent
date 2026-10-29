@@ -539,8 +539,21 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         #
         # 判断本身在 ``om.pending_proposal``：**提示词渲染"你现在该提什么"读的是
         # 同一个函数**。此前这里拦住了而提示词没说在等什么，于是 agent 取了一遍
-        # state 就收手——两边各自等对方，而谁都不报错。
-        if om.pending_proposal(context.inputs, bound_analyzed=False) is not None:
+        # state 就收手——两边各自等对方，而谁都不报错。edit_refusal 是门判断用不
+        # 上的事实（有拒收也照样要调 agent），但必填键保证没人能漏传——漏传＝
+        # 提示词侧退回无条件「等 op.edit」（#56，serial 26 的环点）
+        if (
+            om.pending_proposal(
+                context.inputs,
+                bound_analyzed=False,
+                edit_refusal=om.last_edit_refusal(
+                    context.store,
+                    phase=context.phase,
+                    round_no=context.round_no,
+                ),
+            )
+            is not None
+        ):
             return []  # 规划不出 → 混合通道据此调起 agent 提 op.plan
         # 基准命令打在推理服务上，服务不在时它只会以"命令失败"收场——先确保存活
         restart = _ensure_service(context)
@@ -586,7 +599,18 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
 
     if state == om.OP_PROFILE:
         # 采集参数由提案给出；没有就先让 agent 提 op.plan，不替它构造
-        if om.pending_proposal(context.inputs, bound_analyzed=False) is not None:
+        if (
+            om.pending_proposal(
+                context.inputs,
+                bound_analyzed=False,
+                edit_refusal=om.last_edit_refusal(
+                    context.store,
+                    phase=context.phase,
+                    round_no=context.round_no,
+                ),
+            )
+            is not None
+        ):
             return []
         # 重试门只数这份代码判定的成功：旧代码把"退 0 无 CSV"记成功又被复用
         # 三次，四行存量永远顶死上限为 2 的门——修复装上后一次都派不出去
@@ -636,7 +660,18 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         and context.inputs.get("op_accuracy_pass") is not None
     ):
         command = plan.get("accuracy_command")
-        if om.pending_proposal(context.inputs, bound_analyzed=False) is not None:
+        if (
+            om.pending_proposal(
+                context.inputs,
+                bound_analyzed=False,
+                edit_refusal=om.last_edit_refusal(
+                    context.store,
+                    phase=context.phase,
+                    round_no=context.round_no,
+                ),
+            )
+            is not None
+        ):
             return []  # 容差只能来自工程现有测试，不替它构造命令
         # 精度全集打在同一条推理服务上（真机 27B 第二次假 pass：op.accuracy
         # 直派比 service.start 早 3 个事件——origin=coordinator 的 resume 直派，
@@ -690,7 +725,18 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         # 执行器拒收时（卡钉门等）重派只会重复同一个失败。真机四连败熔断、
         # 每次 --unblock 再烧一次，就是没有门的硬派——拒收事实在
         # ``om.pending_proposal`` 的首分支，与提示词同源
-        if om.pending_proposal(context.inputs, bound_analyzed=False) is not None:
+        if (
+            om.pending_proposal(
+                context.inputs,
+                bound_analyzed=False,
+                edit_refusal=om.last_edit_refusal(
+                    context.store,
+                    phase=context.phase,
+                    round_no=context.round_no,
+                ),
+            )
+            is not None
+        ):
             return []
         # 性能复测走同一条基准命令，同一条"先确保服务"的纪律
         restart = _ensure_service(context)
