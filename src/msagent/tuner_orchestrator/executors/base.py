@@ -251,13 +251,27 @@ def succeeded(
 
 
 def failed(
-    error: str, error_class: str = ERROR_SCRIPT, *, exit_code: int = 1
+    error: str,
+    error_class: str = ERROR_SCRIPT,
+    *,
+    exit_code: int = 1,
+    metrics: dict[str, Any] | None = None,
 ) -> TaskResult:
     """入：``error`` 失败原因、``error_class`` 失败类别（决定是否重试）、
-    ``exit_code`` 退出码。出：失败的 :class:`TaskResult`。
+    ``exit_code`` 退出码、``metrics`` 失败时的结构化诊断。出：失败的
+    :class:`TaskResult`。
+
+    派发层对失败任务同样持久化指标（dispatcher 只认 ``result.metrics`` 非空），
+    而失败恰恰是最需要诊断的时候——真机 115 0032：选树说明只在成功记录里有、
+    失败行 ``metrics_json`` 为空，排障只能靠猜。失败原因属文案、诊断属结构化
+    字段，两者都进失败行。
     """
     return TaskResult(
-        status="failed", error=error, error_class=error_class, exit_code=exit_code
+        status="failed",
+        error=error,
+        error_class=error_class,
+        exit_code=exit_code,
+        metrics=metrics or {},
     )
 
 

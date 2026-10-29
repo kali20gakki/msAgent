@@ -483,7 +483,13 @@ def test_edit_records_the_diff_from_the_tree_not_the_claim(deps, repo):
 
 
 def test_edit_fails_when_the_tree_is_clean(deps, repo):
-    """声称改了而工作树干净即失败，且理由说得出是哪种。"""
+    """声称改了而工作树干净即失败，且理由说得出是哪种。
+
+    真机 115 0032 后：拒收只对**选中的树**说「没有」，要带上出路（work_dir 补
+    work_dir / 先写盘再重提），诊断（选中的树、work_dir、选树 note）随失败行
+    落盘——此前 note 在失败路径上整段丢弃（metrics_json 为空），文案照字面读
+    「磁盘上没有任何改动」＝对世界说了假话。
+    """
     from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
 
     _resolved(deps, repo)
@@ -491,6 +497,13 @@ def test_edit_fails_when_the_tree_is_clean(deps, repo):
     assert not result.ok
     assert result.error_class == ERROR_CONTRACT
     assert "没有任何改动" in result.error
+    assert "控制面核对的这棵树上没有" in result.error
+    assert "提案没带 work_dir" in result.error
+    assert "第三树通道" in result.error
+    assert "先写盘再重提" in result.error
+    assert Path(result.metrics["tree"]).resolve() == repo.resolve()
+    assert result.metrics["work_dir"] is None
+    assert result.metrics["tree_note"] is None
 
 
 def test_edit_fails_as_environment_when_the_root_is_unknown(deps, repo):
@@ -689,6 +702,7 @@ def test_edit_ignores_a_claimed_tree_outside_the_run_dir(deps, repo, tmp_path):
 
     核验采信的前提是那棵树在本 run 的地界内——克隆是本 run 的预授权动作，出了
     地界的"有改动的 git 仓"与本案无关，采信它等于把别处的现场收进本轮 patch。
+    0032 后：没采信的**原因**（不在 run 目录内）进失败文案与失败行。
     """
     from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
 
@@ -705,13 +719,17 @@ def test_edit_ignores_a_claimed_tree_outside_the_run_dir(deps, repo, tmp_path):
     assert not result.ok
     assert result.error_class == ERROR_CONTRACT
     assert "没有任何改动" in result.error
+    assert "未被采信" in result.error
+    assert "不在 run 目录内" in result.error
+    assert result.metrics["work_dir"] == str(outside)
+    assert "提案声称" in (result.metrics["tree_note"] or "")
 
 
 def test_edit_ignores_a_clean_claimed_clone_tree(deps, repo, clone_tree):
     """克隆后从未动过的仓不会被选中：核验要求树上有已跟踪改动。
 
     没有这条核验，一个只被 clone 过的仓也能顶掉"干净即失败"——那会把空 diff
-    洗成合法收账。
+    洗成合法收账。0032 后：没采信的原因（其上没有已跟踪改动）进失败文案。
     """
     from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
 
@@ -719,6 +737,70 @@ def test_edit_ignores_a_clean_claimed_clone_tree(deps, repo, clone_tree):
     result = _edit(deps, work_dir=str(clone_tree))
     assert not result.ok
     assert result.error_class == ERROR_CONTRACT
+    assert "没有已跟踪改动" in result.error
+
+
+def test_edit_clean_tree_refusal_shows_the_way_out_when_the_edit_is_in_a_clone(
+    deps, repo
+):
+    """真机 115 0032 直测（work_dir 缺失形态）：改动真实落盘在 agent 自主克隆仓、
+    声称 diff 与磁盘逐字合，而提案没带 work_dir——第三树通道无从核验，主树干净
+    即拒。拒收要说真话并给出路：点明提案没带 work_dir、教 work_dir 填克隆仓路径
+    重提即接通第三树通道，而不是让下段会话对着「磁盘上没有」猜。
+    """
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
+    _resolved(deps, repo)  # 主树干净、不配上游
+    clone = Path(deps.run_dir) / "cann-src" / "ops-math"
+    clone.mkdir(parents=True)
+    _git(clone, "init", "-q", "-b", "main")
+    (clone / "transpose.cpp").write_text("// route V1\n", encoding="utf-8")
+    _git(clone, "add", "-A")
+    _git(clone, "commit", "-qm", "init")
+    (clone / "transpose.cpp").write_text(
+        "// r004 round-2：2D 张量直传 TransposeV2\n", encoding="utf-8"
+    )
+
+    result = _edit(deps, diff="--- a\n+++ b\n")  # 提案没带 work_dir
+    assert not result.ok
+    assert result.error_class == ERROR_CONTRACT
+    assert "没有任何改动" in result.error
+    assert "提案没带 work_dir" in result.error
+    assert "重提即接通第三树通道" in result.error
+    assert result.metrics["work_dir"] is None
+    # 改动明明在克隆仓里——拒绝文案不得对整个磁盘宣称「没有改动」
+    assert "这棵树上没有" in result.error
+
+
+def test_edit_clean_tree_refusal_carries_the_reason_for_a_mispointed_work_dir(
+    deps, repo, tmp_path
+):
+    """真机 115 0032 直测（work_dir 指错层形态）：拓扑照真机——克隆根 cann-src
+    本身非 git 仓，真身 git 仓在其下的 ops-math；提案把 work_dir 填成克隆根，
+    核验不采信。未采信原因（不是 git 仓）要进失败文案与失败行，选树 note 不再
+    在失败路径上丢弃。
+    """
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
+    _resolved(deps, repo)
+    clone_root = Path(deps.run_dir) / "cann-src"  # 克隆根：非 git 仓
+    clone_root.mkdir(parents=True)
+    ops_math = clone_root / "ops-math"  # 真身：带改动的 git 仓
+    ops_math.mkdir()
+    _git(ops_math, "init", "-q", "-b", "main")
+    (ops_math / "transpose.cpp").write_text("// route V1\n", encoding="utf-8")
+    _git(ops_math, "add", "-A")
+    _git(ops_math, "commit", "-qm", "init")
+    (ops_math / "transpose.cpp").write_text("// route V2\n", encoding="utf-8")
+
+    result = _edit(deps, diff="--- a\n+++ b\n", work_dir=str(clone_root))
+    assert not result.ok
+    assert result.error_class == ERROR_CONTRACT
+    assert "未被采信" in result.error
+    assert "不是 git 仓" in result.error
+    assert result.metrics["work_dir"] == str(clone_root)
+    assert "提案声称" in (result.metrics["tree_note"] or "")
+    assert "不是 git 仓" in result.metrics["tree_note"]
 
 
 def test_edit_prefers_resolved_trees_over_the_claimed_clone_tree(

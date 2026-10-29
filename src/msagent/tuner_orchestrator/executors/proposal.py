@@ -772,7 +772,9 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
        落盘，记下的是它声称改了什么；一份记录着未发生之事的产物比没有产物更糟，
        因为后面每一步都会信它。
     3. **工作树干净即失败**。"说改了而磁盘上没改"必须报出来，否则会落下一份空 diff，
-       而它看起来与"改了但 diff 没取到"完全一样。
+       而它看起来与"改了但 diff 没取到"完全一样。失败文案只对**选中的树**说「没有」，
+       并带选树说明、声称树未采信原因与出路（真机 115 0032：真改动在 agent 自主
+       克隆仓、work_dir 缺失，假话文案＋note 丢弃让下段会话与排障都只能靠猜）。
     4. **落盘位置由控制面定**（轮号与迭代轮次都取 ``state/op-r{N}.json`` 与任务
        自带的轮号，不取意图体参数），且**与已实测过的前轮 diff 相同即拒**——
        同一份改动用同一把量尺再量一遍不会有新信息。
@@ -793,12 +795,29 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     generated = pt.generate_diff(deps, tree, claimed=params.get("diff"))
     if not generated.ok:
+        # 真机 115 0032：改动真实落盘在 agent 自主克隆仓、声称 diff 与磁盘逐字合，
+        # 但第三树通道没接住（work_dir 缺失/未过核验），拒绝文案照字面读＝「磁盘
+        # 上没有任何改动」＝假话，且选树 note 在失败路径上整段丢弃（metrics_json
+        # 为空）。修两面：说真话＋给出路（work_dir 填克隆仓路径重提即接通第三
+        # 树通道）；note 与 claimed 核验结果随失败行落盘。agent_task_failures 把
+        # error 截到 400 字——出路句放前面，截断也截不到它
+        claim = params.get("work_dir")
+        diagnostics = {"tree": tree, "work_dir": claim, "tree_note": note or None}
         if not pt.tree_status(deps, tree).is_git:
-            return failed(generated.detail, ERROR_ENVIRONMENT)
+            return failed(generated.detail, ERROR_ENVIRONMENT, metrics=diagnostics)
         # 工作树在、是 git 仓、而没有改动：这一条确实是提案的毛病——它声称改了而磁盘
         # 上没改。门禁查不了（门禁不该去看文件系统），故这是个已知的反馈缺口：
         # 任务失败不走 policy_denial，agent 收不到可据以修正的东西
-        return failed(generated.detail, ERROR_CONTRACT)
+        no_claim = "" if claim else "提案没带 work_dir，第三树通道无从核验；"
+        way_out = (
+            "若改动在 agent 自主克隆的仓里（cann_auto_clone 预授权面），work_dir "
+            "填该克隆仓路径重提即接通第三树通道；若改动还没写盘，先写盘再重提这份提案"
+        )
+        return failed(
+            generated.detail + "；" + no_claim + way_out + (f"；{note}" if note else ""),
+            ERROR_CONTRACT,
+            metrics=diagnostics,
+        )
 
     # 落盘位置由控制面定（真机 #28b）：continue 之后控制面已把 edit_round 递增，
     # 而意图体里带的还是它提案当时以为的旧值——真机上 agent 带着 edit_round:1 重提，
@@ -886,8 +905,9 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     edit_record: dict[str, Any] = {"tree": tree}
     if note:
         # 选树说明（落点在上游 / 位置与声称不符）记下但不判失败。**失败是多余的**：
-        # 真改在别处的话各棵树必然干净，上面那条"工作树没有改动"会以更准确的措辞
-        # 拦住它。而提案本就没被要求给 work_dir，为一个非必填项判它失败只是在扣分，
+        # 真改在别处的话各棵树必然干净，上面那条"工作树没有改动"会拦住它；0032 后
+        # note 与未采信原因已随失败文案与失败行落盘，「更准确的措辞」不再只在成功
+        # 记录里。而提案本就没被要求给 work_dir，为一个非必填项判它失败只是在扣分，
         # 改不了任何东西
         edit_record["tree_note"] = note
     if params.get("variable"):

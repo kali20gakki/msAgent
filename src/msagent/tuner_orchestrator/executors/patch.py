@@ -183,7 +183,7 @@ def _tree_has_tracked_changes(deps: ExecutorDeps, tree: str) -> bool:
     return status.is_git and bool(status.modified)
 
 
-def _claimed_edit_tree(deps: ExecutorDeps, claimed: str | None) -> str | None:
+def _claimed_edit_tree(deps: ExecutorDeps, claimed: str | None) -> tuple[str | None, str]:
     """核验提案声称的编辑树是否为 agent 自主克隆仓（cann_auto_clone 预授权面）。
 
     ``cann_auto_clone=true`` 预授权 agent 克隆 CANN 算子源仓，而克隆树路径只有
@@ -192,20 +192,27 @@ def _claimed_edit_tree(deps: ExecutorDeps, claimed: str | None) -> str | None:
     前提不成立：这正是控制面**没有**的事实。于是核验后采信，不是盲信——四条全过
     才收：路径在 run 目录之内（防声称系统目录或别人的工程）、存在、是 git 仓、
     有已跟踪改动（与 resolved 两树的判据同口径）。克隆后从未动过的仓不会被选中。
+
+    出：``(采信的树, 未采信原因)``——采信时原因为空串。原因随选树 note 与
+    op.edit 的失败文案落盘：真机 115 0032，声称 diff 与克隆仓磁盘逐字合，
+    work_dir 指错层（克隆根非 git 仓）核验不采信，失败文案只说「磁盘上没有
+    任何改动」＝对世界说了假话，下段会话与排障都只能靠猜。
     """
     if not claimed:
-        return None
+        return None, "提案没带 work_dir"
     try:
         resolved = Path(str(claimed)).resolve()
         run_root = Path(deps.run_dir).resolve()
     except OSError:
-        return None
+        return None, "work_dir 路径解不开"
     if not resolved.is_relative_to(run_root):
-        return None
+        return None, "work_dir 不在 run 目录内"
     status = tree_status(deps, resolved)
-    if status.is_git and status.modified:
-        return str(resolved)
-    return None
+    if not status.is_git:
+        return None, "work_dir 不是 git 仓（或不存在）"
+    if not status.modified:
+        return None, "work_dir 是 git 仓但其上没有已跟踪改动"
+    return str(resolved), ""
 
 
 def resolve_edit_tree(
@@ -254,26 +261,29 @@ def resolve_edit_tree(
         selected, note = fallback, f"只配置了上游仓根（vllm_root）：{fallback}"
     else:
         return "", main_reason
-    if (
-        selected
-        and not _tree_has_tracked_changes(deps, selected)
-        and (claimed_tree := _claimed_edit_tree(deps, claimed)) is not None
-    ):
-        # resolved 两树皆干净而核验过的声称树上有改动：cann_auto_clone 预授权的
-        # 第三棵树。优先级钉在 resolved 树之后——控制面知道的事实先于 agent 的
-        # 声称，两处都有改动时（单变量纪律下已是异常）以 resolved 树为准并由
-        # 下方的不一致说明报出来
-        selected = claimed_tree
-        note = (
-            f"resolved 两树（{main or '主树缺失'}"
-            f"{'、' + fallback if fallback else ''}）干净，编辑落在 agent 自主"
-            f"克隆的仓 {claimed_tree}（cann_auto_clone 预授权面，已核验在 run "
-            "目录内且为带改动的 git 仓）"
-        )
+    claim_reason = ""
+    if selected and not _tree_has_tracked_changes(deps, selected):
+        # resolved 两树皆干净时才试声称树：cann_auto_clone 预授权的第三棵树。
+        # 优先级钉在 resolved 树之后——控制面知道的事实先于 agent 的声称，
+        # 两处都有改动时（单变量纪律下已是异常）以 resolved 树为准并由下方
+        # 的不一致说明报出来。没采信时原因进 note（随后随 op.edit 的失败文案
+        # 与失败行落盘——真机 115 0032：真改动在克隆仓、work_dir 指错层，文案
+        # 只说「磁盘上没有」＝假话且无因可查）
+        claimed_tree, claim_reason = _claimed_edit_tree(deps, claimed)
+        if claimed_tree is not None:
+            selected = claimed_tree
+            claim_reason = ""
+            note = (
+                f"resolved 两树（{main or '主树缺失'}"
+                f"{'、' + fallback if fallback else ''}）干净，编辑落在 agent 自主"
+                f"克隆的仓 {claimed_tree}（cann_auto_clone 预授权面，已核验在 run "
+                "目录内且为带改动的 git 仓）"
+            )
     if claimed and Path(str(claimed)).resolve() != Path(selected).resolve():
         note = (note + "；" if note else "") + (
             f"提案声称在 {claimed} 改动，而控制面核对的树是 {selected}。"
-            "两者不一致时改动可能落在不被 import 的那一份上——那会表现为"
+            + (f"声称树未被采信：{claim_reason}。" if claim_reason else "")
+            + "两者不一致时改动可能落在不被 import 的那一份上——那会表现为"
             "「这个优化无效」而不是任何错误"
         )
     return selected, note
@@ -381,6 +391,8 @@ def generate_diff(
 
     **工作树干净即失败。** "说改了而工作树没有改动"是必须报出来的——不报的话，后面
     会有一份记录着空改动的 patch.diff，而它看起来与"改了但 diff 没取到"完全一样。
+    文案只对**这棵树**说「没有」，不对整个磁盘说——真改动可能落在控制面没选中的
+    树上（哪棵树、为何没选中，由调用方补进失败文案）。
 
     副本上用 ``git add -N`` 把未跟踪文件纳入 diff；主工作树上不动索引，只把名单放进
     ``untracked`` 由调用方处置。两者的差别不是能力差别，是**该不该在别人的现场留下
@@ -393,7 +405,7 @@ def generate_diff(
         return DiffResult(
             ok=False,
             detail=(
-                "工作树没有任何改动——提案声称改了，而磁盘上没有。"
+                "工作树没有任何改动——提案声称改了，而控制面核对的这棵树上没有。"
                 "不落空 diff：那与'改了但 diff 没取到'无法区分"
             ),
         )
