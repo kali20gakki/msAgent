@@ -860,10 +860,23 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         and record.get("measured_diff_sha256") not in (None, fingerprint)
     ]
     if stale:
+        # 教导缺口两连拒实锤（1.95 r003 op.edit-0045/0046）：两代会话都读懂了
+        # 拒绝、都没执行「先重测」——serial 24 的「重提合法」论证恰说中病灶：
+        # 它预期无 perf 记录会按「缺半边」交机器补测，而门对测过别的树的旧读数
+        # 走的是拒；会话的心智模型停在旧顺序循环（「控制面将从树收 diff、复起
+        # 服务并执行 perf」）。改-测循环一节与 skill 明路教的调用形态漏读，拒绝
+        # 文案是唯一保证在失败当口被读到的面，必须自带可执行指引：点名工具调
+        # 用形态、说破「提交不触发代跑」、按失配清单给 kind
+        example = stale[0].removesuffix(".json")
+        kinds = "、".join(name.removesuffix(".json") for name in stale)
+        order = "（先 accuracy 后 perf）" if len(stale) > 1 else ""
         return failed(
             "测量后工作树已变化：" + "、".join(stale)
-            + " 的读数属于改动前的树（指纹对不上）。先 run_test 重测当前改动，"
-            "再提交——否则数字与改动的对应关系对不上",
+            + " 的读数属于改动前的树（指纹对不上）。提交不会触发控制面测量，"
+            "机器补测也只补缺失的半边——测过别的树的旧读数只能由你在会话内重测"
+            '刷新：`run_tool(tool_name="run_test", tool_args={"kind": "'
+            + example + '"})`，需重测 ' + kinds + order
+            + "。读数落盘后重提这份改动，本条拒绝即消除",
             ERROR_CONTRACT,
         )
 

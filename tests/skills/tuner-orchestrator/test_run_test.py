@@ -679,6 +679,11 @@ def test_edit_refused_when_the_tree_changed_after_measuring(tmp_path, repo):
     assert "测量后工作树已变化" in result.error
     assert "accuracy.json" in result.error
     assert "run_test" in result.error  # 拒绝里要有出路：先重测再提交
+    # 出路必须可执行（0045/0046 两代会话读懂拒绝却不行动——心智模型停在旧
+    # 顺序循环）：点名调用形态、说破「提交不触发代跑」、kind 跟失配清单走
+    assert 'run_tool(tool_name="run_test"' in result.error
+    assert '{"kind": "accuracy"}' in result.error
+    assert "提交不会触发控制面测量" in result.error
     assert not (round_dir / "patch.diff").exists(), "拒了的提交不该改动轮目录现场"
 
 
@@ -695,6 +700,7 @@ def test_a_stale_perf_record_refuses_the_same_way(tmp_path, repo):
     result = _edit(deps)
     assert result.ok is False
     assert "测量后工作树已变化" in result.error and "perf.json" in result.error
+    assert '{"kind": "perf"}' in result.error  # kind 跟失配清单走：perf 半边教 perf
 
 
 @needs_git
