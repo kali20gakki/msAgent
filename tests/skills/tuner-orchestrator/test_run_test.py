@@ -19,6 +19,11 @@
 不含树态，同参数跨树态会被派发层当同一次执行而复用旧成功——执行器不跑、产物
 不翻新，返回的 ok 是幻影，且同键复用使该轮此后永远测不到新树。`test_a_changed_
 tree_gets_a_fresh_measurement_not_a_phantom_ok` 钉的就是它。
+
+**#55（服务门代起）**：perf 查活不活时经 ensure_start_request 共享配方代起（真
+service.start 执行器、真 Dispatcher），起不来如实报环境问题且每会话只试一次；
+拒绝调用落 `run_test_refused` 事件——工具层被拒此前零机器侧痕迹，会话自述是
+唯一证据（1.95 serial 25：会话真按了扳机，事件流里却看不到）。
 """
 
 from __future__ import annotations
@@ -43,7 +48,7 @@ from msagent.tuner_orchestrator.resources.leases import ResourceManager
 from msagent.tuner_orchestrator.state.artifacts import ArtifactStore
 from msagent.tuner_orchestrator.state.store import StateStore
 from msagent.tuner_orchestrator.tasks.dispatcher import Dispatcher, ExecutorRegistry
-from msagent.tuner_orchestrator.tasks.model import make_task_id
+from msagent.tuner_orchestrator.tasks.model import Task, make_task_id
 from msagent.tuner_orchestrator.tasks.run_test import (
     DEFAULT_RUN_TEST_BUDGET,
     KIND_BY_TEST,
@@ -162,16 +167,22 @@ def _register_measurement(env: _Env, *, kind: str = "op.accuracy") -> list[dict]
     """注册真写产物的假执行器；出：调用时收到的 params 清单。
 
     派发层的产物登记会校验文件在场（missing_artifact 判失败），故假执行器必须
-    真落盘——answer["ok"] 为真本身就证明产物登记过了。
+    真落盘——answer["ok"] 为真本身就证明产物登记过了。产物文件名随动作走
+    （op.accuracy→accuracy.json、op.perf→perf.json）。
     """
     calls: list[dict] = []
+    name, label = (
+        ("accuracy.json", "op_accuracy")
+        if kind == "op.accuracy"
+        else ("perf.json", "op_perf")
+    )
 
     def executor(context: Any) -> Any:
         params = dict(context.task.params)
         calls.append(params)
-        rel = _write_measurement(env.run_dir, params)
+        rel = _write_measurement(env.run_dir, params, name=name)
         return succeeded(
-            artifacts=[artifact(rel, "op_accuracy")],
+            artifacts=[artifact(rel, label)],
             metrics={"accuracy_pass": True},
         )
 
@@ -180,9 +191,13 @@ def _register_measurement(env: _Env, *, kind: str = "op.accuracy") -> list[dict]
 
 
 def _write_measurement(
-    run_dir: Path, params: dict[str, Any], *, stamp: str | None = None
+    run_dir: Path,
+    params: dict[str, Any],
+    *,
+    stamp: str | None = None,
+    name: str = "accuracy.json",
 ) -> str:
-    """落一份 accuracy 产物；出：相对 run 目录的产物路径。"""
+    """落一份测量产物；出：相对 run 目录的产物路径。"""
     round_dir = (
         run_dir
         / f"round-{params.get('round_no', 1)}"
@@ -194,8 +209,8 @@ def _write_measurement(
     payload: dict[str, Any] = {"pass": True, "exit_code": 0}
     if stamp is not None:
         payload["measured_diff_sha256"] = stamp
-    _write(round_dir / "accuracy.json", payload)
-    return (round_dir / "accuracy.json").relative_to(run_dir).as_posix()
+    _write(round_dir / name, payload)
+    return (round_dir / name).relative_to(run_dir).as_posix()
 
 
 # ------------------------------------------------------------ 真仓脚手架
@@ -317,6 +332,9 @@ def test_kind_outside_the_vocabulary_is_refused_without_spending(env):
     assert answer["used"] == 0 and answer["budget"] == DEFAULT_RUN_TEST_BUDGET
     assert env.store.tasks_by_round(1) == []
     assert env.store.events(event_type="run_test_triggered") == []
+    # 拒绝也落事件：会话按了扳机这件事要留在机器侧账本里（#55）
+    refused = env.store.events(event_type="run_test_refused")
+    assert refused and refused[-1]["payload"]["reason"] == "vocab"
 
 
 def test_only_candidate_edit_sessions_can_trigger(env):
@@ -328,18 +346,130 @@ def test_only_candidate_edit_sessions_can_trigger(env):
     assert answer["used"] == 0
 
 
-def test_perf_needs_a_live_service_accuracy_does_not(env):
-    """perf 打在推理服务上、服务不活即拒；accuracy 的工程测试集不打服务。"""
+def _serveable_resolved(env: _Env) -> None:
+    """写出带启动命令的解析产物——代起走真 service.start 执行器要真命令。"""
+    _write(
+        env.run_dir / "baseline" / "resolved.json",
+        {
+            "npu_devices": "0,1",
+            "serve_command": ["vllm", "serve", "/models/demo"],
+            "port": 8000,
+        },
+    )
+
+
+def _register_real_service(env: _Env) -> None:
+    """注册真 service 执行器（服务管理器是假的）——代起测的是真配方真执行。"""
+    from msagent.tuner_orchestrator.executors import service as svc
+
+    svc.register(env.dispatcher.registry, env.deps)
+
+
+def test_perf_starts_the_service_via_the_machine_recipe_then_measures(env):
+    """服务不活时 perf 先经机器同配方代起再测量；accuracy 不碰服务。
+
+    1.95 serial 25 实锤的死角：停泊态服务已释放，旧门「查活不代起」指路提交、
+    提交校验门指路 run_test，两门互指成环。代起走 ensure_start_request 的共享
+    配方（与 OP_ACCURACY/OP_PERF handler 同形），「启停归控制面」由配方单源
+    保证，不再靠拒答保证。
+    """
     env.deps.services.running = False  # type: ignore[attr-defined]
-    answer = _trigger(env)("perf")
-    assert answer["status"] == "refused"
-    assert "推理服务不在运行" in answer["error"]
-    assert "提交" in answer["hint"]  # 指路提交，不是叫它自己想办法
-    assert answer["used"] == 0
-    # accuracy 不受服务门影响：照常派发执行
-    _register_measurement(env, kind="op.accuracy")
+    _serveable_resolved(env)
+    _register_real_service(env)
+    accuracy_calls = _register_measurement(env, kind="op.accuracy")
+    perf_calls = _register_measurement(env, kind="op.perf")
+
+    # accuracy 不受服务门影响：服务不活也照常派发执行，且不为它起服务
     fine = _trigger(env)("accuracy")
     assert fine["ok"] and fine["used"] == 1
+    assert accuracy_calls and env.deps.services.started == []
+
+    # perf：查活→不活→经真执行器真启动→测量照常
+    answer = _trigger(env)("perf")
+    assert answer["ok"], answer["error"]
+    assert answer["used"] == 1
+    assert env.deps.services.started == [["vllm", "serve", "/models/demo"]]
+    assert perf_calls  # 测量真的跑了
+    events = env.store.events(event_type="run_test_service_start")
+    assert events and events[-1]["payload"]["action"] == "service.start"
+    # 代起任务与机器派发同形：行里的参数可对账（配方单源）
+    rows = [
+        row
+        for row in env.store.tasks_by_state("succeeded")
+        if row["kind"] == "service.start"
+    ]
+    assert rows
+    params = Task.from_row(rows[0]).params
+    assert params["reuse_running"] is True
+    assert params["resolved"]["port"] == 8000
+
+
+def test_perf_refuses_when_the_service_will_not_start_and_does_not_retry(env):
+    """代起失败如实报环境问题且不烧测量预算；本会话不再自动重试。"""
+    env.deps.services.running = False  # type: ignore[attr-defined]
+    env.deps.services.healthy = False  # type: ignore[attr-defined]
+    _serveable_resolved(env)
+    _register_real_service(env)
+    perf_calls = _register_measurement(env, kind="op.perf")
+    # 「单会话」由实例寿命保证：同一会话两次调用走同一个触发器
+    trigger = _trigger(env)
+
+    first = trigger("perf")
+    assert first["status"] == "refused" and first["used"] == 0
+    assert "代起未成功" in first["error"] and "环境问题" in first["error"]
+    assert "未就绪" in first["error"]  # 真 service.start 执行器的失败说明透传
+    assert perf_calls == []  # 没测量——服务没起来
+    refused = env.store.events(event_type="run_test_refused")
+    assert refused and refused[-1]["payload"]["reason"] == "service_start_failed"
+    starts_before_second = len(env.deps.services.started)
+
+    second = trigger("perf")
+    assert second["status"] == "refused"
+    assert "已试过代起" in second["error"]
+    refused = env.store.events(event_type="run_test_refused")
+    assert refused[-1]["payload"]["reason"] == "service_start_once"
+    # 两次调用只落一条 service.start 任务行：第二次连试都没试（首跑条数不动——
+    # 不钉派发层内部重试几次，钉的是「没有新派发」这个不变量）
+    starts = [row for row in env.store.tasks_by_round(1) if row["kind"] == "service.start"]
+    assert len(starts) == 1
+    assert len(env.deps.services.started) == starts_before_second
+
+
+def test_a_blocked_service_start_does_not_burn_the_once(env):
+    """租约被占的代起不算试过——blocked 不计数，释放后重试真的会起。"""
+    env.deps.services.running = False  # type: ignore[attr-defined]
+    _serveable_resolved(env)
+    _register_real_service(env)
+    _register_measurement(env, kind="op.perf")
+    lease = env.resources.try_acquire("holder", ["service", "port"], ttl_sec=600)
+    assert lease is not None
+
+    blocked = _trigger(env)("perf")
+    assert blocked["status"] == "refused" and "租约" in blocked["error"]
+    refused = env.store.events(event_type="run_test_refused")
+    assert refused[-1]["payload"]["reason"] == "service_start_blocked"
+    assert env.deps.services.started == []  # 没起——租约被占
+
+    env.resources.release(lease)
+    answer = _trigger(env)("perf")
+    assert answer["ok"], answer["error"]
+    assert env.deps.services.started == [["vllm", "serve", "/models/demo"]]
+
+
+def test_the_ensure_recipe_is_single_sourced_from_the_catalog():
+    """配方只有一份：资源与副作用取自动作目录，reuse 语义写死在配方里。"""
+    from msagent.tuner_orchestrator.executors import service as svc
+    from msagent.tuner_orchestrator.policy import actions as ac
+
+    request = svc.ensure_start_request({"port": 8000})
+    meta = ac.action("service.start")
+    assert request["requires_resources"] == list(meta.requires_resources)
+    assert request["side_effects"] == list(meta.side_effects)
+    assert request["params"]["reuse_running"] is True
+    # health_timeout_sec 省略时走执行器缺省；显式传入则原样携带
+    assert "health_timeout_sec" not in request["params"]
+    explicit = svc.ensure_start_request({}, health_timeout_sec=900)
+    assert explicit["params"]["health_timeout_sec"] == 900
 
 
 def test_the_budget_cap_refuses_further_calls(env):

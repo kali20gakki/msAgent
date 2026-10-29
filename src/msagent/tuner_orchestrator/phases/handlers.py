@@ -443,6 +443,12 @@ def _ensure_service(context: PlanContext) -> Task | None:
     服务启停本就是控制面专属动作（见 service.py 模块头），死掉的服务由控制面自己
     拉起。重启有界：本阶段至多 ``MAX_SERVICE_STARTS`` 次，耗尽后不再规划、交门禁
     判阻塞——反复起不活说明环境已不适合继续，无限重试只是换个姿势重复失败。
+
+    配方参数经 :func:`executors.service.ensure_start_request` 与 run_test 触发器
+    的 perf 代起共用（#55）：reuse 语义、就绪等待、解析来源这条「怎么起」只写
+    一份，两处同源。资源与副作用照旧以字面量声明——目录才是它们的事实源，
+    一致性由目录契约测试静态钉住（``handler_declarations`` 抓的就是这里的
+    字面量），不塞进共享函数里躲开钉子。
     """
     service_alive = bool(context.inputs.get("service_healthy")) and bool(
         context.inputs.get("serve_pid_present")
@@ -452,14 +458,15 @@ def _ensure_service(context: PlanContext) -> Task | None:
     # 上限只数这份代码下的启动（与 BASELINE 那处同一条分界语义）
     if context.count_since_code("service.start") >= MAX_SERVICE_STARTS:
         return None
+    from msagent.tuner_orchestrator.executors import service as svc
+
+    request = svc.ensure_start_request(
+        context.resolved,
+        health_timeout_sec=context.params.get("health_timeout_sec", 900),
+    )
     return context.task(
         "service.start",
-        {
-            "resolved": context.resolved,
-            "health_timeout_sec": context.params.get("health_timeout_sec", 900),
-            # 已有存活实例时复用；走到这条分支说明不存活，故是真正启动
-            "reuse_running": True,
-        },
+        request["params"],
         resources=["service", "port"],
         side_effects=["service_lifecycle"],
     )

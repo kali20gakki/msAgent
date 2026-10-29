@@ -21,7 +21,7 @@
   返回给 agent 的只有"跑完了 + 产物路径 + 失败说明"，**数字一律不回传**——数字经
   agent 转述就是自证，要用 ``get_artifact`` 读产物。
 - **预算**：单会话调用次数上限（``budget``，与 max_turns 同层的护栏）。只数实际
-  执行的测量：词表/状态/服务未过与租约被占（blocked）的不计——那些没跑。
+  执行的测量：词表/状态/服务起不来与租约被占（blocked）的不计——那些没跑。
 - **租约**：经 Dispatcher 的既有机制 acquire/release（任务从动作目录带 ``npu``）。
 - **时效绑定**不在本模块：执行器在测量开始前抄工作树指纹盖章（见
   ``executors/patch.py`` 的 ``worktree_fingerprint``），提交时由 op.edit 执行器
@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from msagent.tuner_orchestrator.executors.base import ExecutorDeps
     from msagent.tuner_orchestrator.state.store import StateStore
     from msagent.tuner_orchestrator.tasks.dispatcher import Dispatcher
+    from msagent.tuner_orchestrator.tasks.model import TaskResult
 
 __all__ = ["DEFAULT_RUN_TEST_BUDGET", "KIND_BY_TEST", "RunTestTrigger"]
 
@@ -94,6 +95,9 @@ class RunTestTrigger:
         self._round_no = round_no
         self._budget = int(budget)
         self._used = 0
+        # 代起机会整会话一次：起不来的失败是环境问题，重按扳机换不来不同的
+        # 结果，只会多一条同样的失败任务行
+        self._service_start_attempted = False
 
     def __call__(self, kind: str) -> dict[str, Any]:
         """触发一次测量。
@@ -101,7 +105,7 @@ class RunTestTrigger:
         入：``kind`` ``accuracy`` 或 ``perf``。出：结果字典——``ok`` / ``status`` /
         ``task_id`` / ``artifacts``（产物相对路径）/ ``error`` / ``hint`` / ``used`` /
         ``budget``。**没有测量数字**：结论在产物里，用 ``get_artifact`` 读。
-        不抛异常：词表外、状态不符、服务不在、超预算都如实返回 ``ok=False`` 与
+        不抛异常：词表外、状态不符、服务起不来、超预算都如实返回 ``ok=False`` 与
         可操作的指引——工具面抛异常会让整个会话崩掉，比一次失败的调用糟得多。
         """
         try:
@@ -114,7 +118,7 @@ class RunTestTrigger:
                 "task_id": "",
                 "artifacts": [],
                 "error": f"触发通道自身故障（{type(exc).__name__}: {exc}）",
-                "hint": "这不是测量失败——可重试一次；仍如此则提交改动，交控制面测量",
+                "hint": "这不是测量失败——可重试一次；仍如此则基于已有实测结论提交 op.edit",
                 "used": self._used,
                 "budget": self._budget,
             }
@@ -128,6 +132,8 @@ class RunTestTrigger:
                 f"kind 须是 accuracy 或 perf——{kind!r} 不在词表内",
                 "精度全集测 accuracy，同口径 microbench 测 perf；"
                 "其他测量不在会话内触发范围",
+                reason="vocab",
+                kind=kind,
             )
 
         # 状态门：只有改码会话（CANDIDATE_EDIT）里可测。提交之后测量归机器
@@ -140,24 +146,16 @@ class RunTestTrigger:
                 "run_test 只在改码会话（子状态 CANDIDATE_EDIT）里可用，"
                 f"当前是 {op_state or '未记录'}",
                 "本子状态的推进不靠测量——按「控制面此刻在等什么」一节行动",
-            )
-
-        # 服务门（perf 基准打在推理服务上；accuracy 的工程测试集不打）。**查活
-        # 不代起**：服务启停是控制面专属动作，把重启策略复制进触发通道就是第二
-        # 事实源；不活时指路提交——提交后控制面先复起服务再测，双轨兜底
-        if action == "op.perf" and not self._service_alive():
-            return self._refusal(
-                "推理服务不在运行——perf 基准打在服务上，而服务启停是控制面专属"
-                "动作，会话内不代起",
-                "先把当前改动 emit_intent(op.edit) 提交：控制面会在测量前复起服务；"
-                "或收手等控制面处理后再继续探索",
+                reason="state",
+                kind=kind,
             )
 
         if self._used >= self._budget:
             return self._refusal(
                 f"本会话 run_test 已用 {self._used} 次（上限 {self._budget}）",
-                "测量预算耗尽——基于已有实测结论提交 op.edit；或直接提交，"
-                "提交后的测量由控制面完成",
+                "测量预算耗尽——基于已有实测结论提交 op.edit",
+                reason="budget",
+                kind=kind,
             )
 
         facts = self._facts(state)
@@ -165,7 +163,49 @@ class RunTestTrigger:
             return self._refusal(
                 "选不出调优算子（round 目录里没有 status=selected 的候选）",
                 "这是状态不一致——用 get_state 核对当前事实，不要猜",
+                reason="no_facts",
+                kind=kind,
             )
+
+        # 服务门（perf 基准打在推理服务上；accuracy 的工程测试集不打）。
+        # **查活＋不活时经机器同一配方代起**（#55 翻批次 8 的「查活不代起」）：
+        # 停泊态服务已释放，而失配读数的唯一刷新通道就是会话内重测——只查
+        # 不代时两道门互指成环（1.95 serial 25 实锤：本门旧 hint 指提交、
+        # 提交校验门指 run_test，会话按 #54 文案真去按了扳机，被本门弹回）。
+        # 「启停归控制面」不靠拒答保证，靠共享配方保证：代起经
+        # ensure_start_request 拿到与 OP_ACCURACY/OP_PERF handler 完全同一的
+        # 任务形状，走同一条 Dispatcher，副作用标记使幂等层不复用旧成功——
+        # 不存在触发器私设的启动参数。有界：每会话至多代起一次，失败由
+        # 执行器如实落任务行，环境问题按环境问题浮出
+        if action == "op.perf" and not self._service_alive():
+            ensure = self._ensure_service(facts)
+            if ensure is None:
+                return self._refusal(
+                    "perf 基准打在推理服务上；本会话已试过代起，服务仍未运行"
+                    "——环境问题，不是改动的问题",
+                    "改用 run_test(kind=\"accuracy\") 走工程测试集（不依赖服务），"
+                    "或基于已有实测结论提交 op.edit",
+                    reason="service_start_once",
+                    kind=kind,
+                )
+            if ensure.status == "blocked":
+                return self._refusal(
+                    "服务启动任务被资源占用（service/port 租约），本 tick 跳过",
+                    "稍后重试本次调用（不计入次数上限）；持续被占则改用 "
+                    "run_test(kind=\"accuracy\")，或基于已有实测结论提交 op.edit",
+                    reason="service_start_blocked",
+                    kind=kind,
+                )
+            if not ensure.ok:
+                return self._refusal(
+                    "perf 基准打在推理服务上，代起未成功——"
+                    + (ensure.error or "执行器未给出原因")
+                    + "；这是环境问题，不是改动的问题",
+                    "本会话不再自动重试起服务；改用 run_test(kind=\"accuracy\") "
+                    "走工程测试集（不依赖服务），或基于已有实测结论提交 op.edit",
+                    reason="service_start_failed",
+                    kind=kind,
+                )
 
         task = self._build_task(action, facts)
         self._dispatcher.submit(task)
@@ -193,7 +233,7 @@ class RunTestTrigger:
         if result.status == "blocked":
             hint = (
                 "npu 租约被占用——稍后重试本次调用（不计入次数上限）；"
-                "持续被占则提交改动，交控制面测量"
+                "持续被占则基于已有实测结论提交 op.edit"
             )
         elif result.ok and result.metrics.get("reused_from"):
             hint = (
@@ -234,8 +274,27 @@ class RunTestTrigger:
             "budget": self._budget,
         }
 
-    def _refusal(self, error: str, hint: str) -> dict[str, Any]:
-        """入：拒绝说明与指引。出：未派发的拒绝结果（不消耗预算）。"""
+    def _refusal(
+        self, error: str, hint: str, *, reason: str = "", kind: str = ""
+    ) -> dict[str, Any]:
+        """入：拒绝说明、指引、拒绝原因与所请求的 kind。出：未派发的拒绝结果。
+
+        拒绝也落事件（``run_test_refused``，#55）：工具层被拒的调用此前零机器侧
+        痕迹、会话自述是唯一证据（serial 25：会话确实按了扳机，事件流里却看不
+        到）——「证据不在渲染面＝不存在」，这笔账要记进事件流，离线复算才分得
+        清「会话没试」与「试了被门弹回」。
+        """
+        self._store.append_event(
+            "run_test_refused",
+            {
+                "reason": reason,
+                "kind": kind,
+                "used": self._used,
+                "budget": self._budget,
+            },
+            phase=self._phase,
+            round_no=self._round_no,
+        )
         return {
             "ok": False,
             "status": "refused",
@@ -333,6 +392,51 @@ class RunTestTrigger:
             # （run_test_triggered），不在 origin 字段上另造词表
             origin="coordinator",
         )
+
+    def _ensure_service(self, facts: dict[str, Any]) -> TaskResult | None:
+        """出：代起的执行结果；本会话已试过一次后为 None（不再自动重试）。
+
+        走与机器完全同一的配方（``ensure_start_request``）与派发路径，同形
+        保证见服务门注释。blocked（租约被占）不算试过——没起就没有消耗这次
+        机会，与测量任务的 blocked 不计数同一条纪律。``run_test_service_start``
+        事件与任务行一起，把「会话请求代起」留进机器侧账本。
+        """
+        if self._service_start_attempted:
+            return None
+        from msagent.tuner_orchestrator.executors import service as svc
+
+        request = svc.ensure_start_request(
+            facts["resolved"], health_timeout_sec=svc.DEFAULT_HEALTH_TIMEOUT_SEC
+        )
+        task = Task(
+            task_id=make_task_id(
+                self._round_no,
+                "service.start",
+                len(self._store.tasks_by_round(self._round_no)) + 1,
+            ),
+            kind="service.start",
+            phase=self._phase,
+            round_no=self._round_no,
+            params=request["params"],
+            requires_resources=request["requires_resources"],
+            side_effects=request["side_effects"],
+            # 超时留 0 走派发层默认——健康等待以分钟计（模型加载），与机器
+            # 派发同一待遇；幂等键由 Task 按参数自生（与机器同形），而
+            # side_effects 非空使派发层不复用旧成功——代起永远真跑
+            timeout_sec=0,
+            origin="coordinator",
+        )
+        self._dispatcher.submit(task)
+        self._store.append_event(
+            "run_test_service_start",
+            {"kind": "perf", "action": "service.start", "task_id": task.task_id},
+            phase=self._phase,
+            round_no=self._round_no,
+        )
+        result = self._dispatcher.execute(task)
+        if result.status != "blocked":
+            self._service_start_attempted = True
+        return result
 
     def _service_alive(self) -> bool:
         """出：推理服务是否在运行；查不活按不活处置。
