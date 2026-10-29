@@ -188,10 +188,22 @@ def _check_admission(intent: im.Intent) -> list[PolicyDenial]:
 
     # 3. 动作存在且可提案
     if meta is None:
+        # 意图类型名被当动作名时当场说破两个轴（a30 家族，serial 4 第三次复发）：
+        # 拒词只报「不在目录」时，agent 下一轮往往换个同样不存在的动作名再撞；
+        # freeze 文案指路 SUBMIT_RESULT、它照字面塞进 action_name 就是这么撞的
+        axis_note = ""
+        if name in im.INTENT_TYPES:
+            axis_note = (
+                f"{name} 是独立意图类型（intent_type），不是动作名（action_name），"
+                f"不要塞进 PROPOSE_ACTION 的 action_name；以 intent_type={name} 提交"
+            )
+            if name == im.SUBMIT_RESULT:
+                axis_note += "，payload 必填字段：artifact_type、path"
+            axis_note += "。"
         return [
             PolicyDenial(
                 "coordinator_managed_action",
-                f"动作 {name!r} 不在动作目录内。本阶段可提案："
+                f"动作 {name!r} 不在动作目录内。{axis_note}本阶段可提案："
                 + _proposable_hint(intent.phase),
                 "action_name",
             )

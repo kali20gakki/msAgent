@@ -113,7 +113,10 @@ def route(
     # 大脑轮+提交 op.plan（新口径触发 caliber reset，已接纳的 edit 被回退），
     # 全程没碰 tuning_result.json。提示词的「照下列字段改正即可」是软约束，
     # 这里把提案通道硬冻住，让自由发挥无路可走；产物补合规后本门自动解除。
-    # SUBMIT_RESULT/REQUEST/记类不拦——纠错通道不能被这道门自己堵死
+    # SUBMIT_RESULT/REQUEST/记类不拦——纠错通道不能被这道门自己堵死。
+    # 「以 intent_type=SUBMIT_RESULT 提交」半句是 10-30 真机补的（serial 4：文案
+    # 只写「重新提交（SUBMIT_RESULT）」时，agent 照字面把它当动作名塞进
+    # PROPOSE_ACTION 再撞目录门——两个轴同两个名，16 turns 认知税）
     if (
         product_errors
         and intent.intent_type == im.PROPOSE_ACTION
@@ -124,9 +127,12 @@ def route(
         denial = pg.PolicyDenial(
             "product_rejected_freeze",
             f"本候选的回传产物被校验拒收（{len(product_errors)} 项错误），提案通道"
-            "冻结至它补合规。你被调起的唯一使命是修正该产物并重新提交"
-            "（SUBMIT_RESULT）——此刻不要提任何新提案：新计划会触发口径重置，"
-            f"把已接纳的改动回退。错误清单：{'；'.join(shown)}"
+            "冻结至它补合规。你被调起的唯一使命是修正该产物，并以 "
+            "intent_type=SUBMIT_RESULT 重新提交——SUBMIT_RESULT 是独立意图类型"
+            "（intent_type），不是动作名（action_name），不要塞进 PROPOSE_ACTION "
+            "的 action_name；payload 必填字段：artifact_type、path。此刻不要提"
+            f"任何新提案：新计划会触发口径重置，把已接纳的改动回退。错误清单："
+            f"{'；'.join(shown)}"
             + (f" 等 {more} 项" if more > 0 else "")
             + "（完整清单见交付要求一节与 events/events.jsonl）",
             "action_name",

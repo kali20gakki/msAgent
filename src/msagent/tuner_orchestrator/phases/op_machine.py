@@ -92,7 +92,8 @@ OP_TRANSITIONS: dict[str, frozenset[str]] = {
     # 自环：采集交付件为空时重采（次数受限）；REJECT：量具自爆四连败
     OP_BASELINE: frozenset({CANDIDATE_EDIT, OP_BASELINE, REJECT}),
     # CRITIC_GATE：提交门过（op.edit 接纳＝四检查全过）直达审查；
-    # REJECT：轮次耗尽、或负结果申报出口（remaining=[]＋exhausted 带证据）
+    # REJECT：轮次耗尽、或负结果申报出口（remaining=[]＋exhausted 每条
+    # {mechanism, evidence} 字典——机器按结构判，内嵌文字再详尽也不算）
     CANDIDATE_EDIT: frozenset({CRITIC_GATE, REJECT}),
     CRITIC_GATE: frozenset({ACCEPT, CANDIDATE_EDIT, REJECT}),
     ACCEPT: frozenset(),
@@ -730,10 +731,13 @@ def mechanism_closure(plan: Any) -> tuple[bool, str]:
     入：``plan`` 落盘的 plan.json（dict 或 None）。出：``(收口与否, 缺口描述)``。
     「收敛」不能只是一句自述：每个机制要么实测过（轮次在案），要么声明证伪并
     给证据。``remaining_mechanisms`` 非空＝还有没试过的就宣布收口；
-    ``exhausted_mechanisms`` 的裸字符串＝证伪声明没带证据——两种形态都在
-    拒收文案里点名，经 op.plan 重提收口后即解除。
+    ``exhausted_mechanisms`` 的条目须收 dict 形态（``{"mechanism": ...,
+    "evidence": ...}``）——裸字符串、或 dict 缺 ``evidence``＝证伪声明没带
+    证据。**机器按结构判、不读内嵌文字**（真机 serial 5/6 连续两会话把「带
+    证据」读成内容判定：详尽证据全内嵌在字符串里、零 dict 结构，判据照样
+    不过）。缺口一次报全——逐条只报首个曾让 3 条裸串烧三轮（serial 4 三连
+    拒教训家族）。
 
-    exhausted 条目收 dict 形态（``{"mechanism": ..., "evidence": ...}``）：
     证伪是判断类结论，无证据的证伪与先猜瓶颈同罪。裸字符串是旧形态——
     历史盘上合法，但不再过得了提交门
     """
@@ -744,21 +748,28 @@ def mechanism_closure(plan: Any) -> tuple[bool, str]:
         names = "、".join(str(item) for item in remaining[:3])
         return False, (
             f"remaining_mechanisms 还有 {len(remaining)} 项没试过（{names}"
-            "…）——每个机制要么实测过、要么声明证伪并给证据，经 op.plan 重提"
-            "收口后再提交"
+            "…）——每个机制要么实测过、要么声明证伪并给证据：exhausted 每条"
+            "须为 {mechanism, evidence} 字典（证据内嵌字符串不算、机器按结构"
+            "判），经 op.plan 重提收口后再提交"
         )
+    form_errors: list[str] = []
     exhausted = plan.get("exhausted_mechanisms") or []
     for item in exhausted if isinstance(exhausted, (list, tuple)) else ():
         if isinstance(item, dict):
             name = str(item.get("mechanism") or item.get("name") or "未具名机制")
-            evidence = str(item.get("evidence") or "").strip()
+            if str(item.get("evidence") or "").strip():
+                continue
+            form_errors.append(f"{name} 的 evidence 为空")
         else:
-            name, evidence = str(item), ""
-        if not evidence:
-            return False, (
-                f"exhausted_mechanisms 里的 {name} 没带证据——证伪是判断类结论，"
-                "经 op.plan 重提为带 evidence 的条目后即收口"
-            )
+            form_errors.append(f"{str(item)} 是裸字符串")
+    if form_errors:
+        return False, (
+            "exhausted_mechanisms 机器按结构判、不读内嵌文字——每条须为 "
+            "{mechanism, evidence} 字典：" + "；".join(form_errors)
+            + "。经 op.plan 重提为带 evidence 的条目后即收口（只改此段；"
+            "benchmark_command/timing_regex/timing_json_field/timing_direction "
+            "四口径键原样不动，不触发口径重置、不回退已接纳改动）"
+        )
     return True, ""
 
 
@@ -1408,7 +1419,8 @@ def pending_proposal(
                 "diff",
                 "variable",
                 "与工作树同指纹的精度 pass 记录与 perf 读数（先测后提）",
-                "机制清单收口（remaining 清空、exhausted 带证据）",
+                "机制清单收口（remaining 清空、exhausted 每条 "
+                "{mechanism, evidence} 字典）",
             ),
             why=(
                 refusal_lead
@@ -1417,11 +1429,13 @@ def pending_proposal(
                 "（先 accuracy 后 perf，读数落盘后用 get_artifact 读）→ 自判："
                 "有收益空间就加改再测，无收益就回退换机制。机制穷尽且无收益可保留"
                 "的诚实负结果，写 tuning_result.json（converged=false，九字段按"
-                " handoff 契约）后 SUBMIT_RESULT 登记收口申报，不吃硬拒收。\n"
+                " handoff 契约）后以 intent_type=SUBMIT_RESULT 登记收口申报"
+                "（独立意图类型，不是动作名），不吃硬拒收。\n"
                 "op.edit 即提交：控制面从工作树收 diff（先测后提——提交物须自带"
                 "与本次改动同指纹的精度 pass 记录与 perf 读数，缺半边拒收并指路"
                 " run_test；机制清单须收口——remaining_mechanisms 清空、"
-                "exhausted_mechanisms 每条带证据，经 op.plan 重提收口）。提交门"
+                "exhausted_mechanisms 每条 {mechanism, evidence} 字典（证据内嵌"
+                "字符串不算、机器按结构判），经 op.plan 重提收口）。提交门"
                 "过＝候选登记、无中间态直达审查；批不批、何时批归你自判——机器"
                 "只核验提交物。单变量那一项另记，便于事后核「这一轮改了什么」。\n"
                 "**提交前先核一眼口径**：scope 冻的基准若是 E2E 整网读数而本轮"

@@ -1042,8 +1042,9 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not closed:
         return failed(
             "机制清单未收口：" + gap + "。收口经 op.plan 重提——达标早停把 "
-            "remaining_mechanisms 清空，机制穷尽给每条 exhausted_mechanisms 附"
-            "尝试证据；收口后重提本条即过",
+            "remaining_mechanisms 清空，机制穷尽把每条 exhausted_mechanisms 收成 "
+            "{mechanism, evidence} 字典（证据内嵌字符串不算、机器按结构判）；"
+            "收口后重提本条即过",
             ERROR_CONTRACT,
         )
 

@@ -90,7 +90,8 @@ ROLE_TASK_BY_PHASE: dict[str, str] = {
         "在会话内触发（⑥d：谁在调这个算子、哪一行——清单落盘可引用，grep 的与"
         "基准跑的是同一棵树同一口径）。基线与采集由控制面按机器段两锚点推进、对比"
         "在审查前生成；停止判定归你自判——机制穷尽而无收益可保留时，经 op.plan 把"
-        "机制清单收口（remaining 清空或 exhausted 带证据）后写 converged=false "
+        "机制清单收口（remaining 清空或 exhausted 每条 {mechanism, evidence} "
+        "字典——证据内嵌字符串不算、机器按结构判）后写 converged=false "
         "申报诚实负结果。你的活是经 emit_intent 提案（先 op.plan 给出基准命令与"
         "采集参数），以及在需要判断的地方给出带证据的结论"
     ),
@@ -432,7 +433,8 @@ def _section_pending(proj: StateProjection) -> list[str]:
             "并指路 `run_test`，先 accuracy 后 perf（精度记录是 fail 的改动按 fail"
             " 拒收，出路是回滚本轮改动换机制，不是攒着读数硬提）。`run_test` 有次数"
             "上限，超限拒绝并说明；机制清单收口经 op.plan（remaining 清空或 "
-            "exhausted 带证据），不收口提交门不放行。",
+            "exhausted 每条 {mechanism, evidence} 字典——证据内嵌字符串不算、"
+            "机器按结构判），不收口提交门不放行。",
             "",
             "机制要看调用方时用 `caller_scan` 反查（`run_tool(tool_name="
             "\"caller_scan\")`——查谁在调这个算子、哪一行；term 可换更具体的符号"
@@ -873,11 +875,14 @@ def _section_constraints(proj: StateProjection) -> list[str]:
         common += [
             # converged=false 的两副面孔：迭代未完时照写（控制面据此继续等你，
             # 不判你失败）；机制穷尽的诚实负结果申报也写它——但须先经 op.plan 把
-            # 机制清单收口（remaining 清空或 exhausted 带证据），否则机器停在原地
-            # 说缺口、申报不出
+            # 机制清单收口（remaining 清空或 exhausted 每条 {mechanism, evidence}
+            # 字典——机器按结构判、不读内嵌文字），否则机器停在原地说缺口、申报
+            # 不出
             "迭代未完就把 `converged` 写 `false`——控制面据此继续等你，而不是判你"
             "失败；机制穷尽而无收益可保留时也写 `false`＝诚实负结果申报，但先经 "
-            "op.plan 把机制清单收口（remaining 清空或 exhausted 带证据）再写。",
+            "op.plan 把机制清单收口（remaining 清空或 exhausted 每条 "
+            "{mechanism, evidence} 字典——证据内嵌字符串不算、机器按结构判）"
+            "再写。",
             # #56 补：这句原来只写「不要自己跑＋需要结果用 REQUEST」——serial 26
             # 的会话正是照它得出「查 op_metrics 就够、不用 run_test」，红线节与
             # 改-测循环节（唯一明指 run_test 的那节）自相矛盾。现在与新教导面同
