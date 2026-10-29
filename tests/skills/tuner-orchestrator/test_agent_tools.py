@@ -1060,8 +1060,9 @@ def test_agent_context_working_dir_is_the_run_dir(tmp_path):
 # HITL 中间件在 execute 类工具前挂起等审批，而 auto-agent 无人值守——真机验出的
 # 后果：agent 从没能执行过任何命令（连统计 shape 分布都做不了），会话以 Interrupt
 # 挂起结束，而 agent_finished 报的是 ok=true、error=""。挂起被当成成功，是最隐蔽
-# 的不诚实。这组用例钉住四件事：应答协议（与交互 CLI 的 InterruptHandler 同构，
-# 不另造一套）、否决名单优先于策略、策略分支（approve/reject/error）、轮数上限。
+# 的不诚实。这组用例钉住：应答协议（与交互 CLI 的 InterruptHandler 同构，不另造
+# 一套）、否决名单优先于策略、策略分支（approve/reject/error）、轮数上限（随
+# max_turns 缩放）、否决重复快杀。
 
 
 class _FakeInterrupt:
@@ -1106,6 +1107,30 @@ class _ScriptedGraph:
                 return self.repeat
             return {"messages": [{"role": "ai", "content": "做完了"}]}
         return self.results.pop(0) if self.results else {"messages": []}
+
+
+class _ChainedApprovalGraph:
+    """连续多轮审批中断后收尾的假图：主调用与 resume 都出中断，耗尽后回干净结果。
+
+    重探索会话的形状——真机 115 的 operator 编辑轮就是这样撞上定值 50 的：每翻一段
+    源码/每跑一次探测脚本都是一条 execute，几十轮应答是正常工作量。
+    """
+
+    def __init__(self, rounds):
+        self.remaining = rounds
+        self.resumes: list = []
+
+    async def ainvoke(self, payload, config, context=None):
+        from langgraph.types import Command
+
+        if isinstance(payload, Command):
+            self.resumes.append(payload.resume)
+        if self.remaining > 0:
+            self.remaining -= 1
+            return _approval_result(
+                ("execute", f"grep -rn tiling /cann-src/{self.remaining}")
+            )
+        return {"messages": [{"role": "ai", "content": "改完了"}]}
 
 
 async def _run_with_graph(run, monkeypatch, graph, **overrides):
@@ -1216,7 +1241,10 @@ async def test_non_approval_interrupts_are_reported_not_answered(run, monkeypatc
 async def test_endless_approval_loops_hit_the_round_cap(run, monkeypatch):
     """循环触发审批的调起被轮数上限拦下，而不是永远空转。
 
-    上限按应答轮计：被拒后立刻重试的循环不产生放行，但同样在烧步数。
+    上限按应答轮计且随 max_turns 缩放（115 实锤：定值 50 把正常重探索会话拦腰
+    斩断，故有效上限 = max(下限, 2×max_turns)）——本例把两个旋钮都拧小，钉住
+    "应答满上限轮数之后才收手"的行为。被拒后立刻重试的循环不产生放行，但同样
+    在烧步数。
     """
     from msagent.tuner_orchestrator.agents import runner as rn
 
@@ -1224,11 +1252,47 @@ async def test_endless_approval_loops_hit_the_round_cap(run, monkeypatch):
     graph = _ScriptedGraph(
         [_approval_result(("execute", "python stat.py"))], always_interrupt=True
     )
-    outcome = await _run_with_graph(run, monkeypatch, graph)
+    outcome = await _run_with_graph(run, monkeypatch, graph, max_turns=1)
     assert outcome.ok is False
     assert "循环触发审批" in outcome.error
     # 应答满上限轮数之后才收手，而不是第一轮就放弃
     assert len(graph.resumes) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_heavy_exploration_session_passes_the_old_flat_cap(run, monkeypatch):
+    """重探索会话越过定值 50 轮照常收尾（115 实锤的量纲错配反例）。
+
+    operator 编辑轮翻源码、写探测脚本，50+ 应答轮是正常工作量；上限按预算缩放
+    （120 步角色 → 240 轮）后，这类会话不再被拦腰斩断，attempt 账不烧在工具墙上。
+    """
+    graph = _ChainedApprovalGraph(60)
+    outcome = await _run_with_graph(run, monkeypatch, graph)
+    assert outcome.ok, outcome.error
+    assert len(outcome.auto_approved) == 60
+    assert len(graph.resumes) == 60
+
+
+@pytest.mark.asyncio
+async def test_a_denied_command_retried_verbatim_is_named_and_stopped(run, monkeypatch):
+    """否决后原样重试的循环被点名快杀，而不是烧满总界才收手。
+
+    总界升到预算级之后，"被拒后立刻重试"型空转必须另设快门：同一批被否决命令
+    连续三轮一字不改，说明否决回执已被无视两轮，再答只是烧预算——错误文案带上
+    命令本身，人工一眼看到它在循环什么。
+    """
+    from msagent.tuner_orchestrator.agents import runner as rn
+
+    graph = _ScriptedGraph(
+        [_approval_result(("execute", "rm -rf /data/runs"))], always_interrupt=True
+    )
+    outcome = await _run_with_graph(run, monkeypatch, graph)
+    assert outcome.ok is False
+    assert "原样重试" in outcome.error
+    assert "rm -rf /data/runs" in outcome.error
+    # 第 3 轮点破即收手：只付过 2 轮 resume，不再白付第 3 轮的图执行
+    assert len(graph.resumes) == rn.DENIED_REPEAT_STRIKES - 1
+    assert outcome.auto_approved == []
 
 
 @pytest.mark.asyncio

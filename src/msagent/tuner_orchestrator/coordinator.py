@@ -911,7 +911,7 @@ class Coordinator:
                 "last_message": (result.last_message or "")[-AGENT_MESSAGE_CHARS:],
                 # 控制面放行过的命令逐条截断入账：无人值守时"谁批准了这条 execute"
                 # 的答案在事件流里，而不在没人看的对话记录里。长度上限来自应答轮数
-                # 上限（MAX_AUTO_APPROVALS），故不会失控
+                # 上限（MAX_AUTO_APPROVALS 及其按 max_turns 的缩放），故不会失控
                 "auto_approved": [item[:120] for item in result.auto_approved],
             },
             phase=phase,

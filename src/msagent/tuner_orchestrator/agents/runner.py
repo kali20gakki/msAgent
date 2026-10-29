@@ -258,10 +258,22 @@ async def run_agent(
     )
 
 
-# 审批自动应答的轮数上限。**按应答轮计而非按放行数计**：被拒后立刻重试的循环不
-# 产生放行，但同样在空转，一样要拦。50 的量纲是"一次正常调起的 execute 次数再放
-# 余量"——一次 120 步的调起里 execute 约几十次，超过 50 轮更像在循环触发审批。
+# 审批自动应答的轮数下限。**按应答轮计而非按放行数计**：被拒后立刻重试的循环不
+# 产生放行，但同样在空转，一样要拦。这道上限不能拆、只能按预算定标：langgraph 的
+# 步数上限按 invoke 计（``_loop`` 里 ``stop = step + recursion_limit``，resume 从
+# 断点重新起算），每次应答 resume 都是一次新的 ainvoke——**它是应答环上唯一跨
+# resume 的总界**。定值 50 真机 115 实锤过反例：operator 编辑会话是 execute 重
+# 探索型（翻 cann 源码、写探测脚本、试错自纠），50+ 应答轮是正常工作量而非病态
+# ——定值把一次正常编辑拦腰斩断，attempt 账烧在工具量纲错配上（与 #51 量具自爆
+# 同类：基础设施墙烧候选判决）。有效上限按角色步数预算缩放：max(下限,
+# 2×max_turns)——正常调用的工具数约步数的一半（见 RoleSpec.max_turns 的注），
+# 翻倍即"合法工作的天花板再加余量"；真循环不靠这道总界慢杀，由否决重复快杀拦。
 MAX_AUTO_APPROVALS = 50
+
+# 否决重复的连击上限：**同一批被否决的命令指纹连续 N 轮一字不改地重试**＝真
+# "被拒后立刻重试"型循环（agent 已连续 N-1 轮无视否决回执）。点名命令快杀——
+# 总界升到预算级之后，这型空转若靠慢慢撞墙要烧掉整段预算，而它的签名是确定的。
+DENIED_REPEAT_STRIKES = 3
 
 
 async def _resolve_approvals(
@@ -292,24 +304,34 @@ async def _resolve_approvals(
     approve 也不放行，直接回 reject。策略放行的是"探索"，名单拦的是"不可逆"——
     auto 的含义是无人值守，不是无人负责。
 
-    轮数上限按**应答轮**计而非按放行数计：被拒后立刻重试的循环不产生放行，但同样
-    在空转，一样要拦。
+    轮数上限按**应答轮**计而非按放行数计，并按角色步数预算缩放（定标见
+    :data:`MAX_AUTO_APPROVALS`）；"被拒后原样重试"型循环另设快门——同一批被否决
+    命令连续 :data:`DENIED_REPEAT_STRIKES` 轮一字不改即点名收手，不靠总界慢杀。
     """
     from langgraph.types import Command
 
     rounds = 0
+    # 定标见常量注：总界按角色预算缩放，这是应答环上唯一跨 resume 的界
+    cap = max(MAX_AUTO_APPROVALS, 2 * int(request.max_turns or 0))
+    denied_fingerprint: tuple[str, ...] = ()
+    denied_streak = 0
+    # 最近几笔已应答命令：总界收手时点名它——"超过 N 轮"说不出它在循环什么，
+    # 人工判断"是病态还是重探索"要看的就是这几条
+    answered_tail: list[str] = []
     while True:
         interrupts = _pending_interrupts(result)
         if not interrupts:
             return None, result
         rounds += 1
-        if rounds > MAX_AUTO_APPROVALS:
+        if rounds > cap:
             return (
-                f"审批应答达 {MAX_AUTO_APPROVALS} 轮仍有未决中断——这更像 agent 在"
+                f"审批应答达 {cap} 轮仍有未决中断——最近应答过的命令："
+                f"{'；'.join(answered_tail[-3:]) or '（无）'}。这更像 agent 在"
                 "循环触发审批而非正常工作，按失败处理交人工"
             ), result
 
         resume: dict[str, Any] = {}
+        batch_denied: list[str] = []
         for interrupt in interrupts:
             value = getattr(interrupt, "value", None)
             if not (isinstance(value, dict) and value.get("action_requests")):
@@ -322,6 +344,7 @@ async def _resolve_approvals(
             for action in value["action_requests"]:
                 name = str(action.get("name") or "")
                 command = str((action.get("args") or {}).get("command") or "")
+                answered_tail.append(f"{name} {command[:80]}".rstrip())
                 if request.approval_policy == "error":
                     return (
                         "会话停在审批中断上，而审批策略为 error（不自动应答）——"
@@ -331,6 +354,7 @@ async def _resolve_approvals(
                     decisions.append(
                         {"type": "reject", "message": "非交互审批策略为 reject。"}
                     )
+                    batch_denied.append(command)
                 elif _is_denied(name, command):
                     decisions.append(
                         {
@@ -341,11 +365,29 @@ async def _resolve_approvals(
                             ),
                         }
                     )
+                    batch_denied.append(command)
                 else:
                     decisions.append({"type": "approve"})
                     if command:
                         approved.append(command)
             resume[interrupt.id] = {"decisions": decisions}
+
+        # 否决重复快杀：整批指纹比对而非单条——批里任何一条换了都算"换了打法"，
+        # 回到慢杀轨道。点破即收手：第 3 轮的应答备好也不再 resume，不白付那一轮图执行
+        fingerprint = tuple(batch_denied)
+        if fingerprint:
+            if fingerprint == denied_fingerprint:
+                denied_streak += 1
+            else:
+                denied_fingerprint, denied_streak = fingerprint, 1
+            if denied_streak >= DENIED_REPEAT_STRIKES:
+                return (
+                    f"同一批被否决的命令连续 {denied_streak} 轮原样重试"
+                    f"（{fingerprint[0][:120]}）——agent 无视否决回执，"
+                    "按失败处理交人工"
+                ), result
+        else:
+            denied_fingerprint, denied_streak = (), 0
 
         payload: Any = list(resume.values())[0] if len(resume) == 1 else resume
         # 应答轮与主流程同一条预算线：挂死在应答请求上同样要被截断
