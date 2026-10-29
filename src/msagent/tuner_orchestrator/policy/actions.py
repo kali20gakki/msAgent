@@ -348,6 +348,18 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         description="对 msOpProf 交付件做 Bound 初筛（给候选方向，证据由提案补）",
     ),
     _m(
+        "op.caller_scan",
+        proposable=False,
+        phases=(pm.OPERATOR_TUNING,),
+        runtime_min=1.0,
+        description=(
+            "反查算子调用方（⑥d：机制②的会话内通道）——在工程树里 grep 引用该算子"
+            "或指定符号的每一行，逐条给文件、行号与命中行。grep 目标是 op.plan 落盘"
+            "的 work_dir 那棵树；搜索词缺省为算子名，可换更具体的符号沿包装链上溯。"
+            "清单落产物不回传（经 get_artifact 读），同一搜索词同一次采集下幂等复用"
+        ),
+    ),
+    _m(
         "op.accuracy",
         proposable=False,
         phases=(pm.OPERATOR_TUNING,),

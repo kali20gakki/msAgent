@@ -49,11 +49,17 @@ def run(tmp_path: Path):
 
 
 def build_catalog(
-    run_dir, store, role, *, phase=pm.ATTRIBUTION, round_no=1, tester=None, bound=None
+    run_dir, store, role, *, phase=pm.ATTRIBUTION, round_no=1, tester=None,
+    bound=None, caller=None
 ):
     """出：``(工具目录, 通道)``。目录按角色构造，通道绑定到给定位置。"""
     channel = ich.IntentChannel(run_dir, store, phase=phase, round_no=round_no)
-    return build_tool_catalog(role, channel=channel, tester=tester, bound=bound), channel
+    return (
+        build_tool_catalog(
+            role, channel=channel, tester=tester, bound=bound, caller=caller
+        ),
+        channel,
+    )
 
 
 def tool_named(catalog, name):
@@ -132,6 +138,31 @@ class _StubBound:
         )
 
 
+class _StubCaller:
+    """假调用方反查通道（⑥d）：记收到的搜索词、按预设应答。
+
+    分工同上——接线在本文件验，三门与派发链在 ``test_caller_tools.py`` 验。
+    """
+
+    def __init__(self, answer=None):
+        self.calls: list[str | None] = []
+        self.answer = answer
+
+    def scan(self, term=None):
+        self.calls.append(term)
+        return self.answer if self.answer is not None else {
+            "ok": True,
+            "status": "succeeded",
+            "tool": "caller_scan",
+            "task_id": "t1",
+            "artifacts": ["round-1/tuning/demo_op/caller_scan_ab12cd34.json"],
+            "error": None,
+            "hint": "（用例预设）",
+            "used": 1,
+            "budget": 3,
+        }
+
+
 # ------------------------------------------------------- 目录按角色构造
 
 
@@ -188,10 +219,10 @@ def test_verdict_pattern_still_rejects_prose():
 
 
 def test_loop_roles_get_one_write_path_and_three_read_paths(run):
-    """循环内角色拿到一条写路径与三条读路径；operator 另有一条测量触发路径。
+    """循环内角色拿到一条写路径与三条读路径；operator 另有触发路径。
 
-    run_test 是第四种通道（触发，不是写入）：只有 operator 的目录里多它一个
-    ——测哪一类由它选，命令与执行全在代码侧。
+    run_test / bound 工具 / caller_scan 是同一类通道（触发，不是写入）：
+    只有 operator 的目录里多这三个——执行权全在代码侧。
     """
     run_dir, store = run
     catalog, _ = build_catalog(run_dir, store, "analyst")
@@ -202,11 +233,16 @@ def test_loop_roles_get_one_write_path_and_three_read_paths(run):
         "why_denied",
     ]
     catalog, _ = build_catalog(
-        run_dir, store, "operator", tester=_StubTester(), bound=_StubBound()
+        run_dir, store,
+        "operator",
+        tester=_StubTester(),
+        bound=_StubBound(),
+        caller=_StubCaller(),
     )
     assert sorted(t.name for t in catalog) == [
         "bound_analyze",
         "bound_verdict",
+        "caller_scan",
         "emit_intent",
         "get_artifact",
         "get_state",
@@ -225,8 +261,8 @@ def test_unknown_role_gets_an_empty_catalog(run):
 def test_catalog_matches_what_the_role_declares(run):
     """构造出的工具集合必须与角色描述声明的交集完全一致。
 
-    构造出未声明的、或声明了构造不出的，都说明两处已漂移。tester 与 bound 传桩：
-    声明了 run_test / bound_analyze 的角色（operator）在绑定齐备时应构造出它们
+    构造出未声明的、或声明了构造不出的，都说明两处已漂移。tester / bound /
+    caller 传桩：声明了触发工具的角色（operator）在绑定齐备时应构造出它们
     ——契约按"绑定齐"的那一侧验，缺绑定的一侧由下面专门的用例钉住。
     """
     run_dir, store = run
@@ -234,7 +270,11 @@ def test_catalog_matches_what_the_role_declares(run):
         spec = reg.role_spec(role)
         assert spec is not None
         catalog, _ = build_catalog(
-            run_dir, store, role, tester=_StubTester(), bound=_StubBound()
+            run_dir, store,
+            role,
+            tester=_StubTester(),
+            bound=_StubBound(),
+            caller=_StubCaller(),
         )
         built = {t.name for t in catalog}
         assert built <= set(spec.tools), f"{role} 构造出了未声明的工具"
@@ -455,6 +495,64 @@ def test_run_test_description_spells_out_the_contract(run):
     assert "次数上限" in description  # 预算是护栏，说明里要提前说
     assert "先 accuracy 后 perf" in description  # 精度先行
     assert "测完别再改码" in description  # 时效绑定的纪律提前说
+
+
+def test_caller_scan_stays_absent_without_a_channel_bound(run):
+    """caller 通道未绑定即缺席：声明了 caller_scan 的角色也拿不到它（⑥d）。
+
+    与 tester / bound 同一条纪律——绑定未齐即不可达，缺席不报错、其余工具
+    照常在场。"""
+    run_dir, store = run
+    catalog, _ = build_catalog(
+        run_dir, store, "operator", tester=_StubTester(), bound=_StubBound()
+    )
+    assert tool_named(catalog, "caller_scan") is None
+    names = sorted(t.name for t in catalog)
+    assert "caller_scan" not in names
+    assert "run_test" in names  # 缺席只缺这一个，其余工具照常在场
+
+
+@pytest.mark.asyncio
+async def test_caller_scan_tool_forwards_the_term(run):
+    """经工具调用的反查原样到达绑定通道：term 透传（含缺省 None）、应答原样
+    返回——工具只是通道的外壳，三门与派发在通道那一侧（``test_caller_tools.py``）。"""
+    run_dir, store = run
+    answer = {
+        "ok": False,
+        "status": "refused",
+        "tool": "caller_scan",
+        "task_id": "",
+        "artifacts": [],
+        "error": "（用例预设的拒绝）",
+        "hint": "x",
+        "used": 0,
+        "budget": 3,
+    }
+    caller = _StubCaller(answer=answer)
+    catalog, _ = build_catalog(run_dir, store, "operator", caller=caller)
+    got_default = await tool_named(catalog, "caller_scan").ainvoke({})
+    assert caller.calls == [None]
+    assert got_default == answer
+    got_term = await tool_named(catalog, "caller_scan").ainvoke(
+        {"term": "token_bin_counts"}
+    )
+    assert caller.calls == [None, "token_bin_counts"]
+    assert got_term == answer
+
+
+def test_caller_scan_description_spells_out_the_contract(run):
+    """caller_scan 的工具说明就地展开契约：清单经 get_artifact 读、term 是
+    问题焦点、幂等与上限提前说——机制②的会话若读不到这些，撞的还是
+    policy_denial（清点 #8 的缺口形态）。"""
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "operator", caller=_StubCaller())
+    description = tool_named(catalog, "caller_scan").description
+    assert "get_artifact" in description  # 清单要读产物，不经 agent 转述
+    assert "term" in description  # 可换符号沿链上溯
+    assert "工程树" in description  # grep 的树由控制面绑定（同一棵树同一口径）
+    assert "幂等复用" in description  # 同词同采集幂等，说明里提前说
+    assert "次数上限" in description  # 预算是护栏
+    assert "run_test" in description  # 反查是发现工具不是测量，验证走 run_test
 
 
 # --------------------------------- 调起的前置条件（真实调用本机验不了）

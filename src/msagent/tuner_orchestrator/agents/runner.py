@@ -143,6 +143,7 @@ async def run_agent(
             channel=request.channel,
             tester=request.tester,
             bound=request.bound,
+            caller=request.caller,
         )
         context = _build_context(request, working_dir, catalog)
         payload = {"messages": [{"role": "user", "content": request.prompt}]}

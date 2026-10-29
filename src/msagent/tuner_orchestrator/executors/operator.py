@@ -24,7 +24,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -49,6 +51,8 @@ __all__ = [
     "accuracy",
     "baseline",
     "bound_analyze",
+    "caller_scan",
+    "caller_scan_filename",
     "msopprof",
     "msopprof_argv",
     "msopprof_output_target",
@@ -60,6 +64,28 @@ __all__ = [
 ]
 
 OPS_SKILL = "ops-performance-tuning"
+
+# 调用方反查的扫描护栏（⑥d）：黑名单目录里没有调用方（版本控制、字节码缓存、
+# 依赖树），单文件大小、文件数与命中数都有上限——清单是判读用的样本，不是全量
+# 镜像；文件名按搜索词哈希隔离（见 ``caller_scan_filename``）
+_CALLER_SCAN_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "__pycache__",
+        "node_modules",
+        ".venv",
+        "venv",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+    }
+)
+_CALLER_SCAN_MAX_FILE_BYTES = 2_000_000
+_CALLER_SCAN_MAX_FILES = 20_000
+_CALLER_SCAN_MAX_MATCHES = 200
+_CALLER_SCAN_MAX_LINE_CHARS = 400
 
 # 审查结论词表，真同源自 schema（``redirect`` 带改进方向回迭代）。此前五处
 # 手抄四处缺 redirect——op_machine 的 redirect 分支（回炉补证不烧候选）在全链
@@ -960,6 +986,137 @@ def bound_analyze(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     )
 
 
+def caller_scan_filename(term: str) -> str:
+    """入：``term`` 搜索词。出：该词的调用方清单产物文件名。
+
+    按词哈希隔离：换词即换文件，多份清单并存互不覆写——产物层按 sha 登记内容，
+    同一路径改写就是「已登记产物不可改写」要拦的形态，触发通道的复用兜底也靠
+    这个规则重建路径（``tasks/caller_tools.py``，``run_test`` 同款兜底）。
+    """
+    digest = hashlib.sha1(term.encode("utf-8")).hexdigest()[:8]
+    return f"caller_scan_{digest}.json"
+
+
+def _scan_callers(
+    tree: Path, term: str
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """入：``tree`` 工程树根、``term`` 搜索词。出：``(命中清单, 扫过文件数, 是否截断)``。
+
+    标识符边界匹配（``Greater`` 不命中 ``GreaterOrEqual``）；跳过黑名单目录、
+    过大文件与解码失败的内容；遍历与命中均排序——同一棵树产出同一份产物
+    （幂等复用按内容哈希登记，乱序会让"复用"长出一份新文件）。
+    """
+    pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])")
+    matches: list[dict[str, Any]] = []
+    files_scanned = 0
+    visited = 0
+    truncated = False
+    for dirpath, dirnames, filenames in os.walk(tree):
+        dirnames[:] = sorted(d for d in dirnames if d not in _CALLER_SCAN_SKIP_DIRS)
+        for name in sorted(filenames):
+            if (
+                visited >= _CALLER_SCAN_MAX_FILES
+                or len(matches) >= _CALLER_SCAN_MAX_MATCHES
+            ):
+                truncated = True
+                return matches, files_scanned, truncated
+            visited += 1
+            path = Path(dirpath) / name
+            try:
+                if path.stat().st_size > _CALLER_SCAN_MAX_FILE_BYTES:
+                    continue
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                # 二进制或读不动的文件没有调用方可言，跳过不算失败
+                continue
+            files_scanned += 1
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                if pattern.search(line):
+                    matches.append(
+                        {
+                            "file": path.relative_to(tree).as_posix(),
+                            "line": lineno,
+                            "text": line.strip()[:_CALLER_SCAN_MAX_LINE_CHARS],
+                        }
+                    )
+    truncated = len(matches) >= _CALLER_SCAN_MAX_MATCHES
+    return matches, files_scanned, truncated
+
+
+def caller_scan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """反查算子调用方（⑥d：机制②的会话内通道——agent 调、机器执行、产出落盘）。
+
+    入：``context.task.params`` 需含 ``op``；支持 ``term``（搜索词，缺省为算子名）、
+    ``round_no``。grep 目标是 ``tuning/<op>/plan.json`` 落盘的 ``work_dir`` 那棵
+    工程树——调用方就在调用发生的地方；相对路径先锚 run 目录再核（与 msopprof
+    执行器的 ``_work_dir`` 同一条归一纪律，115 serial 8 的教训）。
+    出：成功时产物为 ``tuning/<op>/caller_scan_<词哈希>.json``——逐条给文件、
+    行号与命中行。清单不回传给 agent，经 ``get_artifact`` 读（与 bound 初筛同一条
+    防自证纪律）。
+    """
+    params: dict[str, Any] = context.task.params
+    base = _tuning_dir(deps, params)
+    if base is None:
+        return failed("缺少算子名，无法定位调优产物目录", ERROR_CONTRACT)
+    op = str(params.get("op") or "")
+    raw_term = str(params.get("term") or "").strip()
+    term = raw_term or op
+    if len(term) > 200:
+        return failed(
+            f"搜索词过长（{len(term)} > 200 字符）——反查的是符号名，不是一段文本",
+            ERROR_CONTRACT,
+        )
+
+    plan: dict[str, Any] = {}
+    try:
+        loaded = json.loads((base / "plan.json").read_text(encoding="utf-8"))
+        plan = loaded if isinstance(loaded, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        plan = {}
+    work_dir = str(plan.get("work_dir") or "").strip()
+    if not work_dir:
+        return failed(
+            "plan.json 没落 work_dir——调用方反查没有树可查。经 emit_intent 重提 "
+            "op.plan 带 work_dir（工程命令的工作目录，树相对/绝对均可）即接通",
+            ERROR_CONTRACT,
+        )
+    from msagent.tuner_orchestrator.executors import patch as pt
+
+    anchored = pt._anchor_work_dir(deps, work_dir)  # noqa: SLF001 - 归一纪律单点
+    if anchored is None or not anchored.is_dir():
+        return failed(
+            f"work_dir 解不开或不是目录：{work_dir}——核对 plan.json 里记的工程树"
+            "是否还在（相对路径须在 run 目录内）",
+            ERROR_ENVIRONMENT,
+        )
+
+    matches, files_scanned, truncated = _scan_callers(anchored, term)
+    payload = {
+        "op": op,
+        "term": term,
+        "work_dir": str(anchored),
+        "files_scanned": files_scanned,
+        "match_count": len(matches),
+        "truncated": truncated,
+        "matches": matches,
+    }
+    path = base / caller_scan_filename(term)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    rel = path.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "caller_scan")],
+        metrics={
+            "term": term,
+            "matches": len(matches),
+            "files_scanned": files_scanned,
+            "truncated": truncated,
+        },
+    )
+
+
 def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """跑本轮 patch 的精度全集。
 
@@ -1475,6 +1632,7 @@ def register(registry: Any, deps: ExecutorDeps) -> None:
     registry.register("op.baseline", lambda ctx: baseline(ctx, deps))
     registry.register("op.msopprof", lambda ctx: msopprof(ctx, deps))
     registry.register("op.bound_analyze", lambda ctx: bound_analyze(ctx, deps))
+    registry.register("op.caller_scan", lambda ctx: caller_scan(ctx, deps))
     registry.register("op.accuracy", lambda ctx: accuracy(ctx, deps))
     registry.register("op.perf", lambda ctx: perf(ctx, deps))
     registry.register("op.delta_report", lambda ctx: delta_report(ctx, deps))

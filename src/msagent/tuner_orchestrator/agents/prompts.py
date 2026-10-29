@@ -83,7 +83,9 @@ ROLE_TASK_BY_PHASE: dict[str, str] = {
         "里的精度/性能测量经 `run_test` 在会话内触发（等 op.edit 期间的每步组合"
         "都要测，提交时校验测量指纹与工作树一致）；Bound 初筛与判读经 "
         "`bound_analyze` / `bound_verdict` 在会话内触发（⑥a：分析判读＝会话"
-        "工具，判读内容归你、执行与落盘归控制面）；基线、采集、对比、停止判定"
+        "工具，判读内容归你、执行与落盘归控制面）；调用方反查经 `caller_scan` "
+        "在会话内触发（⑥d：谁在调这个算子、哪一行——清单落盘可引用，grep 的与"
+        "基准跑的是同一棵树同一口径）；基线、采集、对比、停止判定"
         "仍由控制面按子状态派发。你的活是经 emit_intent 提案（先 op.plan 给出"
         "基准命令与采集参数，再按子状态推进），以及在需要判断的地方给出带证据的结论"
     ),
@@ -423,6 +425,11 @@ def _section_pending(proj: StateProjection) -> list[str]:
             "两条纪律：**测完别再改码**——提交时校验测量指纹与提交时的工作树一致，"
             "不一致会被拒（先重测再提交）；**精度先行**——perf 会把缺失的精度结论记"
             "为 fail，先 accuracy 后 perf。`run_test` 有次数上限，超限拒绝并说明。",
+            "",
+            "机制要看调用方时用 `caller_scan` 反查（`run_tool(tool_name="
+            "\"caller_scan\")`——查谁在调这个算子、哪一行；term 可换更具体的符号"
+            "沿包装链上溯，清单用 get_artifact 读）。清单落盘、可作证据引用："
+            "shell 自查的读数进不了证据链，落盘的这份才算数。",
             "",
         ]
     if proj.pending_action == "op.bound_verdict":

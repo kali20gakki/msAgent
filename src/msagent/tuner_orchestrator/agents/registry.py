@@ -47,9 +47,17 @@ WRITE_TOOLS: tuple[str, ...] = ("emit_intent",)
 # 触发工具（P2.7 thin-trigger）。它不是写入：``run_test`` 只能选"测哪一类"，
 # 测量的命令、口径与执行全在代码侧——触发权归 agent，执行权归代码。
 # bound_analyze/bound_verdict 同一形态（⑥a，10-29 用户：分析判读＝会话工具）：
-# 前者无参数全绑定，后者的判读内容归 agent、核验落盘归代码。各只有一个入口
-# （``tasks/run_test.py`` / ``tasks/bound_tools.py``），不开放成通用"帮我跑个任务"。
-TRIGGER_TOOLS: tuple[str, ...] = ("run_test", "bound_analyze", "bound_verdict")
+# 前者无参数全绑定，后者的判读内容归 agent、核验落盘归代码。
+# caller_scan 同一形态（⑥d，10-29 用户裁「给通道」）：机制②的调用方反查——
+# 树与算子绑定，``term`` 是 agent 的问题焦点，grep 执行在代码侧。各只有一个
+# 入口（``tasks/run_test.py`` / ``tasks/bound_tools.py`` /
+# ``tasks/caller_tools.py``），不开放成通用"帮我跑个任务"。
+TRIGGER_TOOLS: tuple[str, ...] = (
+    "run_test",
+    "bound_analyze",
+    "bound_verdict",
+    "caller_scan",
+)
 
 
 @dataclass(frozen=True)
@@ -195,6 +203,9 @@ class AgentRequest:
     # None 时 bound_analyze/bound_verdict 不进目录——绑定未齐即不可达
     #（与 tester 同一条纪律，见 tools.build_tool_catalog）
     bound: Any = None
+    # 调用方反查通道（⑥d）：``tasks/caller_tools.py`` 的 CallerTools，按次构造。
+    # None 时 caller_scan 不进目录——同一条「声明才构造、绑定未齐即不可达」纪律
+    caller: Any = None
     # 本阶段本轮的第几次调起（从 1 起）。**它进会话标识，故每次调起都是新会话。**
     # 真机验出的后果：标识只按 phase/round 取时，三次调起共用一个会话，第三次恢复的
     # 是第二次的历史——而那段历史里全是"工具不存在"的既有事实。于是修好之后在原地

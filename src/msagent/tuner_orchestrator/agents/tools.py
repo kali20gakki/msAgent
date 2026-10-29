@@ -46,9 +46,9 @@ __all__ = ["CATALOG_TOOL_NAMES", "build_tool_catalog"]
 
 # 本目录可能提供的工具名。与 RoleSpec.tools 的取值域一致——角色描述里写了哪些，
 # 这里就能构造出哪些；写了构造不出的名字会在装配时被发现（有用例钉住）。
-# run_test 与 bound_analyze/bound_verdict（⑥a）例外地需要第三种绑定（``tester`` /
-# ``bound``，同步触发通道）：未绑定时它们不出现在目录里，这不是与 RoleSpec 漂移
-# ——绑定未齐即不可达，同样有用例钉住。
+# run_test 与 bound_analyze/bound_verdict（⑥a）、caller_scan（⑥d）例外地需要
+# 第三种绑定（``tester`` / ``bound`` / ``caller``，同步触发通道）：未绑定时它们
+# 不出现在目录里，这不是与 RoleSpec 漂移——绑定未齐即不可达，同样有用例钉住。
 CATALOG_TOOL_NAMES: tuple[str, ...] = (
     "emit_intent",
     "get_state",
@@ -57,6 +57,7 @@ CATALOG_TOOL_NAMES: tuple[str, ...] = (
     "run_test",
     "bound_analyze",
     "bound_verdict",
+    "caller_scan",
 )
 
 
@@ -183,18 +184,43 @@ class _BoundVerdictArgs(BaseModel):
     )
 
 
+def _caller_scan_description() -> str:
+    """出：``caller_scan`` 的工具说明（⑥d，契约就地展开）。"""
+    return (
+        "反查算子调用方（⑥d：机制②的会话内通道）——在工程树里 grep 引用该算子"
+        "或指定符号的每一行，清单逐条给文件、行号与命中行。\n"
+        "**清单在产物里，用 get_artifact 读**——工具只回产物路径不回清单"
+        "（与 bound 初筛同一条防自证纪律）。树与算子由控制面绑定：grep 的是 "
+        "op.plan 落盘 work_dir 的那棵工程树，缺省查算子名；``term`` 可换更具体"
+        "的符号沿包装链上溯（谁调了调用方）。\n"
+        "同一搜索词同一次采集下幂等复用，换词即新任务；有次数上限。改码后的"
+        "验证走 run_test——反查是发现工具，不是测量。"
+    )
+
+
+class _CallerScanArgs(BaseModel):
+    """``caller_scan`` 的参数表。"""
+
+    term: str | None = Field(
+        default=None,
+        description="搜索词；缺省查算子名。换更具体的符号可沿包装链上溯",
+    )
+
+
 def build_tool_catalog(
     role: str,
     *,
     channel: ich.IntentChannel,
     tester: Any | None = None,
     bound: Any | None = None,
+    caller: Any | None = None,
 ) -> list[BaseTool]:
     """按角色构造本次调起可用的控制面工具。
 
     入：``role`` 角色名、``channel`` 已绑定到当前 run 与流程位置的写入通道、
     ``tester`` 同步触发通道（``tasks/run_test.py`` 的 :class:`RunTestTrigger`，
-    按次构造）。出：``list[BaseTool]``；角色描述里没声明的工具不会出现在其中。
+    按次构造）、``bound`` bound 工具通道、``caller`` 调用方反查通道（⑥d）。
+    出：``list[BaseTool]``；角色描述里没声明的工具不会出现在其中。
 
     **返回空列表是合法结果**（critic 即如此），不是构造失败——独立性要求它无工具。
     ``tester`` 未绑定时 run_test 不出现：它的执行权在控制面，绑定未齐即不可达
@@ -333,6 +359,23 @@ def build_tool_catalog(
                 name="bound_verdict",
                 description=_bound_verdict_description(),
                 args_schema=_BoundVerdictArgs,
+            )
+        )
+
+    if "caller_scan" in allowed and caller is not None:
+
+        async def _caller_scan(term: str | None = None) -> dict[str, Any]:
+            # 同步触发同款（tasks/caller_tools.py）：grep 以秒计，阻塞在事件
+            # 循环里直到清单落盘。形参名与 args_schema 字段一致，与外层通道
+            # 参数名（``caller``）不同名，无需取别名
+            return caller.scan(term)
+
+        tools.append(
+            StructuredTool.from_function(
+                coroutine=_caller_scan,
+                name="caller_scan",
+                description=_caller_scan_description(),
+                args_schema=_CallerScanArgs,
             )
         )
 

@@ -799,6 +799,7 @@ class Coordinator:
         from msagent.tuner_orchestrator.agents.prompts import render_role
         from msagent.tuner_orchestrator.intents.channel import IntentChannel
         from msagent.tuner_orchestrator.tasks.bound_tools import BoundTools
+        from msagent.tuner_orchestrator.tasks.caller_tools import CallerTools
         from msagent.tuner_orchestrator.tasks.run_test import RunTestTrigger
 
         role = reg.role_for_phase(phase)
@@ -848,6 +849,20 @@ class Coordinator:
             if spec is not None and "bound_analyze" in spec.tools
             else None
         )
+        # 调用方反查通道（⑥d，10-29 用户裁「给通道」）：机制②的可见域缺口
+        # 补口——声明了 caller_scan 的角色才构造，同一条「声明才构造」纪律
+        caller = (
+            CallerTools(
+                deps=self.deps,
+                store=self.store,
+                dispatcher=self.dispatcher,
+                run_dir=self.run_dir,
+                phase=phase,
+                round_no=round_no,
+            )
+            if spec is not None and "caller_scan" in spec.tools
+            else None
+        )
         request = reg.AgentRequest(
             role=role,
             phase=phase,
@@ -858,6 +873,7 @@ class Coordinator:
             reader=channel.reader,
             tester=tester,
             bound=bound,
+            caller=caller,
             deadline=self._agent_deadline(),
             # 步数上限按角色取（见 RoleSpec.max_turns），可由 --agent-max-turns 覆盖。
             # 真机验出 40 对归因不够：节奏正常但耗尽时还没走到写产物那一步。
