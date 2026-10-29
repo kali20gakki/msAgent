@@ -134,18 +134,19 @@ class BoundTools:
     # ------------------------------------------------------------ 内部
 
     def _state_gate(self) -> dict[str, Any] | None:
-        """状态门：BOUND_ANALYSIS（承接初筛与判读）或 CANDIDATE_EDIT（改码
-        会话里换 bound 假设重判读）两态可用；别处触发把「分析判读」与流程
-        位置搅在一起，拒（与 run_test 状态门同形）。"""
+        """状态门：CANDIDATE_EDIT（会话主循环——判读、改码、换 bound 假设重判
+        读都在这一场里）可用；别处触发把「分析判读」与流程位置搅在一起，拒（与
+        run_test 状态门同形）。四段收敛前判读在 BOUND_ANALYSIS 专属态，收敛后
+        判读就是会话主循环的一部分（⑥a）。"""
         state = _read_json(
             self._run_dir / "state" / f"op-r{self._round_no}.json"
         ) or {}
         op_state = str(state.get("op_state") or "")
-        if op_state in (om.BOUND_ANALYSIS, om.CANDIDATE_EDIT):
+        if op_state == om.CANDIDATE_EDIT:
             return None
         return self._refusal(
-            "bound 工具只在 Bound 判定（BOUND_ANALYSIS）或改码"
-            f"（CANDIDATE_EDIT）会话里可用，当前是 {op_state or '未记录'}",
+            "bound 工具只在改码会话（CANDIDATE_EDIT 主循环）里可用，"
+            f"当前是 {op_state or '未记录'}",
             "本子状态不做 bound 分析——按「控制面此刻在等什么」一节行动",
             reason="state",
         )

@@ -52,16 +52,14 @@ from test_op_wiring import (
     seed,
 )
 
-# 全部十个子状态：八个迭代态加两个终态（终态的活路是 pending 指向调优结论——
-# bc0302e 修 #29 前它们是死端，收编后一并钉住）
+# 全部子状态：四段收敛（P2.7 ①②③）后的三活态加两个终态（终态的活路是
+# pending 指向调优结论——bc0302e 修 #29 前它们是死端，收编后一并钉住）。
+# 被撤的五态（OP_PROFILE/BOUND_ANALYSIS/OP_ACCURACY/OP_PERF/OP_REVIEW）
+# 移入会话后不再出现于 state/，矩阵随之收窄——新盘面由会话面（run_test/bound
+# 工具/caller_scan 的状态门）接住，那是 test_agent_tools 的地界
 STATES = (
     om.OP_BASELINE,
-    om.OP_PROFILE,
-    om.BOUND_ANALYSIS,
     om.CANDIDATE_EDIT,
-    om.OP_ACCURACY,
-    om.OP_PERF,
-    om.OP_REVIEW,
     om.CRITIC_GATE,
     om.ACCEPT,
     om.REJECT,
@@ -250,7 +248,7 @@ def _is_alive(run_dir: Path) -> tuple[bool, dict[str, Any]]:
             params=coordinator.params,
         )
         kinds = [task.kind for task in handlers.plan_tasks(context)]
-        pending = om.pending_proposal(facts, bound_analyzed=True, edit_refusal=None)
+        pending = om.pending_proposal(facts, edit_refusal=None)
     finally:
         coordinator.close()
     observation = {
@@ -308,13 +306,11 @@ _MODE_COMBOS = (
     ("删坏", ("缺", "坏")),
     ("坏删", ("坏", "缺")),
 )
-# 消费这四件产物的五个状态；OP_BASELINE/OP_PROFILE/BOUND_ANALYSIS 与本轮
-# 产物无交互（单伤矩阵已盖），终态的活路不经过编辑轮产物
+# 消费这四件产物的两个状态（原五个态里的 OP_ACCURACY/OP_PERF/OP_REVIEW 已
+# 移入会话）；OP_BASELINE 与本轮编辑产物无交互（单伤矩阵已盖），终态的活路
+# 不经过编辑轮产物
 _DOUBLE_STATES = (
     om.CANDIDATE_EDIT,
-    om.OP_ACCURACY,
-    om.OP_PERF,
-    om.OP_REVIEW,
     om.CRITIC_GATE,
 )
 
@@ -352,12 +348,14 @@ def test_the_documented_leftover_hole_is_not_a_dead_end(tmp_path, combo, rec_mod
     """a412366 留洞的点名哨兵：读数与 perf.json 同伤、verdict 章恰好失配。
 
     文档当年按分析外推记了"patch 在、读数与 perf.json 同丢、verdict 恰好
-    失配——仍是死端"；1200 盘实证扫描推翻了它：OP_REVIEW 的拨回链
-    （读数丢 → ``_reset_on_edit_loss`` 拨回 CANDIDATE_EDIT → patch 在 →
-    patch_ready 推 OP_ACCURACY）把四种伤型组合全部接住，坏式也一样——坏
-    读数占着 glob 的位时拨回不触发，但 op.delta_report 会把坏文件喂给
+    失配——仍是死端"；1200 盘实证扫描推翻了它：审查态的拨回链
+    （读数丢 → ``_reset_on_edit_loss`` 拨回 CANDIDATE_EDIT → 会话主循环
+    重走测量与提交）把四种伤型组合全部接住，坏式也一样——坏读数占着
+    glob 的位时拨回不触发，但 op.delta_report 会把坏文件喂给
     执行器，失败记录可见，属"活着但喂坏料"，不是静默死端。留洞除名后
     这道哨兵留着：谁改拨回条件，最先红的应该是这里。
+    （四段收敛前此哨兵挂在 OP_REVIEW，随①④换态到 CRITIC_GATE——
+    死端形状变了，哨兵不变。）
     """
     combo_label, modes = combo
     readout, perf = _DOUBLE_PRODUCTS[0], _DOUBLE_PRODUCTS[1]
@@ -367,12 +365,12 @@ def test_the_documented_leftover_hole_is_not_a_dead_end(tmp_path, combo, rec_mod
     )
     run_dir = _build_board(
         tmp_path,
-        op_state=om.OP_REVIEW,
+        op_state=om.CRITIC_GATE,
         injuries=injuries,
         full_records=(rec_mode == "全记录"),
     )
     alive, observation = _is_alive(run_dir)
     assert alive, (
-        f"留洞组合死端：state=OP_REVIEW 伤=读数{modes[0]}+perf{modes[1]}"
+        f"留洞组合死端：state=CRITIC_GATE 伤=读数{modes[0]}+perf{modes[1]}"
         f"（{combo_label}）记录={rec_mode}；三面观察={observation}"
     )

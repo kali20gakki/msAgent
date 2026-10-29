@@ -607,7 +607,8 @@ TUNING_KNOBS = {
     "baseline_throughput",  # 基线吞吐显式覆盖；缺省时从基线汇总读
     "golden_consistency",  # 底座一致率显式覆盖
     "candidates_remaining",  # 剩余候选数显式覆盖；缺省时取自候选池
-    "stop_conditions",  # 停止准则采信开关（如 hardware_limit_evidence）；缺省仅记录不终止
+    # stop_conditions 随 op.stop_eval 派发退役（④）移出：停止判定归 agent 自判，
+    # 采信开关不再由 handlers 物化进 stop_config.json——清单留着就是过期名录
 }
 
 # 二类：**判定字段**。缺省值会静默决定裁决，故必须有产出方（前序任务指标或冻结

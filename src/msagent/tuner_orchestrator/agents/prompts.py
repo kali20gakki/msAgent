@@ -78,16 +78,21 @@ ROLE_TASK_BY_PHASE: dict[str, str] = {
         "写，定位与选中由后两个动作补）"
     ),
     pm.OPERATOR_TUNING: (
-        "对选中的那一个算子做调优：定 Bound、选机制、单变量迭代，到停止准则为止。"
+        "对选中的那一个算子做调优：定 Bound、选机制、单变量改-测迭代，到停止准则为止。"
         "**测量由控制面执行**——不要 shell 自跑测量，也不自己写结论文件。改-测循环"
-        "里的精度/性能测量经 `run_test` 在会话内触发（等 op.edit 期间的每步组合"
-        "都要测，提交时校验测量指纹与工作树一致）；Bound 初筛与判读经 "
+        "在你的会话内打完：改工程树 → `run_test` 触发精度/性能测量（会话预算＝时长"
+        "＋测量次数上限＋轮次上限）→ 读数自判：有空间就加改再测、无收益就回退换机制。"
+        "`op.edit` 即提交：提交门四检查核「与工作树同指纹的精度 pass 记录＋perf 读数"
+        "＋机制清单收口」（缺半边拒收并指路 `run_test`，先测后提），过＝候选登记"
+        "直达审查，批不批、何时批归你自判。Bound 初筛与判读经 "
         "`bound_analyze` / `bound_verdict` 在会话内触发（⑥a：分析判读＝会话"
         "工具，判读内容归你、执行与落盘归控制面）；调用方反查经 `caller_scan` "
         "在会话内触发（⑥d：谁在调这个算子、哪一行——清单落盘可引用，grep 的与"
-        "基准跑的是同一棵树同一口径）；基线、采集、对比、停止判定"
-        "仍由控制面按子状态派发。你的活是经 emit_intent 提案（先 op.plan 给出"
-        "基准命令与采集参数，再按子状态推进），以及在需要判断的地方给出带证据的结论"
+        "基准跑的是同一棵树同一口径）。基线与采集由控制面按机器段两锚点推进、对比"
+        "在审查前生成；停止判定归你自判——机制穷尽而无收益可保留时，经 op.plan 把"
+        "机制清单收口（remaining 清空或 exhausted 带证据）后写 converged=false "
+        "申报诚实负结果。你的活是经 emit_intent 提案（先 op.plan 给出基准命令与"
+        "采集参数），以及在需要判断的地方给出带证据的结论"
     ),
     pm.REDEPLOY: (
         "按算子来源选回灌路径，改动前回显 diff 并落盘，回灌后做三层生效确认，"
@@ -422,32 +427,17 @@ def _section_pending(proj: StateProjection) -> list[str]:
             "`run_test(kind=\"perf\")` 有收益 → `emit_intent(op.edit, "
             "variable=\"A+B+C 原子组\")` 提交整组。",
             "",
-            "两条纪律：**测完别再改码**——提交时校验测量指纹与提交时的工作树一致，"
-            "不一致会被拒（先重测再提交）；**精度先行**——perf 会把缺失的精度结论记"
-            "为 fail，先 accuracy 后 perf。`run_test` 有次数上限，超限拒绝并说明。",
+            "两条纪律：**测完别再改码**——提交门校验测量指纹与提交时的工作树一致，"
+            "不一致会被拒（先重测再提交）；**先测后提**——缺任一半边读数的提交被拒收"
+            "并指路 `run_test`，先 accuracy 后 perf（精度记录是 fail 的改动按 fail"
+            " 拒收，出路是回滚本轮改动换机制，不是攒着读数硬提）。`run_test` 有次数"
+            "上限，超限拒绝并说明；机制清单收口经 op.plan（remaining 清空或 "
+            "exhausted 带证据），不收口提交门不放行。",
             "",
             "机制要看调用方时用 `caller_scan` 反查（`run_tool(tool_name="
             "\"caller_scan\")`——查谁在调这个算子、哪一行；term 可换更具体的符号"
             "沿包装链上溯，清单用 get_artifact 读）。清单落盘、可作证据引用："
             "shell 自查的读数进不了证据链，落盘的这份才算数。",
-            "",
-        ]
-    if proj.pending_action == "op.bound_verdict":
-        # Bound 判读的工具明路（⑥a）：Bound 分析与判读工具化后的调用形态。
-        # 与改-测循环明路同一条纪律——可行路径必须写在唯一保证被读到的面上
-        lines += [
-            "### Bound 判读的工具明路",
-            "",
-            "`bound_analyze` 触发控制面初筛（无参数——算子、轮号、交付件目录"
-            "全部由控制面绑定；结论在 bound_report.json 里，用 get_artifact 读，"
-            "工具不回传数字）；补上证据链与置信度后用 `bound_verdict` 落判读："
-            "`run_tool(tool_name=\"bound_verdict\", tool_args={\"bound\": ..., "
-            "\"evidence\": ..., \"confidence\": ...})`。四要素缺一会被拒收"
-            "——无证据不得先猜瓶颈。",
-            "",
-            "落盘自动盖当前采集纪元戳：重提 `op.plan` 换采集参数后旧判读即过期"
-            "（提交时按纪元失配拒收），须在新交付件上重新初筛与判读。同一次"
-            "采集下 `bound_analyze` 幂等复用、有次数上限。",
             "",
         ]
     return lines
@@ -881,7 +871,13 @@ def _section_constraints(proj: StateProjection) -> list[str]:
         ]
     if proj.phase == pm.OPERATOR_TUNING:
         common += [
-            "迭代未完就把 `converged` 写 `false`——控制面据此继续等你，而不是判你失败。",
+            # converged=false 的两副面孔：迭代未完时照写（控制面据此继续等你，
+            # 不判你失败）；机制穷尽的诚实负结果申报也写它——但须先经 op.plan 把
+            # 机制清单收口（remaining 清空或 exhausted 带证据），否则机器停在原地
+            # 说缺口、申报不出
+            "迭代未完就把 `converged` 写 `false`——控制面据此继续等你，而不是判你"
+            "失败；机制穷尽而无收益可保留时也写 `false`＝诚实负结果申报，但先经 "
+            "op.plan 把机制清单收口（remaining 清空或 exhausted 带证据）再写。",
             # #56 补：这句原来只写「不要自己跑＋需要结果用 REQUEST」——serial 26
             # 的会话正是照它得出「查 op_metrics 就够、不用 run_test」，红线节与
             # 改-测循环节（唯一明指 run_test 的那节）自相矛盾。现在与新教导面同

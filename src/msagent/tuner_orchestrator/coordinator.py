@@ -89,16 +89,19 @@ _OP_PLANNER_KEYS: frozenset[str] = frozenset(
         "op_iteration_state",
         "op_baseline_stale",
         "op_refusal",
-        # 派发门的产物背书（op.accuracy/op.perf 的"记录 AND 产物"合取项）：
-        # 不进白名单门就只看得到任务表，记录与产物脱钩的死锁正是这么来的。
-        # 名字带 op_ 前缀是白名单纪律：不与阶段级同名事实撞车
-        "op_accuracy_pass",
-        "op_perf_measured",
-        # 生效的套件自爆声明码（r28 config 回退层）：op.accuracy 派发传参取它，
-        # 与冻结侧的无效化判定同一份——不进白名单派发门读到的就是 None，执行器
-        # 撞码按业务失败落件而冻结层判套件错误，两个口径对不上账
-        "op_suite_error_codes",
-        "op_stop_verdict_present",
+        # 基线锚点事实（①③两锚点同段）：``pending_proposal`` 的基线段/采集段
+        # 守卫读这两键分流——基线已齐才有「在等 msopprof_args」可言。freeze
+        # 侧（freeze_op_inputs）落了它们，不进白名单派发侧读到的就是 None：
+        # 守卫恒 False＝「基线没建」假判，机器派 op.baseline 与真实现场互跳。
+        # 投影侧（agents/projection）从同一取数口（om.baseline_anchor_facts）
+        # 补传——三条消费路径同一份事实，各漏一条就漂
+        "scope_present",
+        "baseline_present",
+        # 派发门的产物背书：``op_critic_present`` 是"记录 AND 产物"合取项的
+        # 白名单别名（``_op_facts`` 落）——不进白名单门就只看得到任务表，记录与
+        # 产物脱钩的死锁正是这么来的。原 op.accuracy/op.perf/op.stop_eval 三组
+        # 背书随派发分支撤（①④）而退役：会话内测量经 run_test，其产物背书在
+        # 提交门（proposal.py 的 edit() 直读盘）核，不走这层白名单
         "op_critic_present",
         # 采集交付件形态（115 刀）：``pending_proposal`` 的错通道分支据这两项
         # 停派重采并渲染修法——键不进白名单它读到的就是没人写的键。前缀纪律
@@ -675,21 +678,20 @@ class Coordinator:
             return
         state = self._read_op_state(round_no)
         state["op_state"] = decision.target
-        # 回到改码即开新一轮迭代；回到采集则累计重采次数
+        # 审查拨回改码（redirect）即开新一轮迭代；重采自环则累计次数。四段收敛后
+        # →CANDIDATE_EDIT 只剩两条入边：OP_BASELINE（BASELINE_READY，首轮进会话，
+        # 不翻轮）与 CRITIC_GATE（redirect，开新一轮）——计数器只认后者，而
+        # profile_retries 不需要「回到采集清零」的分支：新候选从 OP_BASELINE
+        # 起步且新 plan 即新身份，``_sync_collect_signature`` 落新签名自然清账
         measured_round = int(state.get("edit_round") or 1)
         degraded_revert = ""
-        if decision.target == om.CANDIDATE_EDIT and current != om.BOUND_ANALYSIS:
+        if decision.target == om.CANDIDATE_EDIT and current == om.CRITIC_GATE:
             state["edit_round"] = measured_round + 1
             # 留在身后的这一轮若是劣化，进下一轮前先撤掉它——单轮回退，早前轮次
             # 的有意叠加不动（判定与分工见 ``_revert_degraded_round``）
             degraded_revert = self._revert_degraded_round(round_no, inputs, measured_round)
         if decision.reason == om.OpReason.RECOLLECT:
             state["profile_retries"] = int(state.get("profile_retries") or 0) + 1
-        elif decision.target == om.OP_PROFILE:
-            # 从别的子状态回到采集（新候选开始、Bound 被证据推翻）是**新一轮采集
-            # 的开始**，重采计数清零——上一轮的失败次数不该顶死这一轮的预算。
-            # RECOLLECT 自环不清零：它就是这个计数器在累加的那条边
-            state["profile_retries"] = 0
         payload = decision.as_event_payload(current)
         if degraded_revert:
             # 与 REJECT 的 ``edit_reverted`` 分键：弃候选洗整棵树与继续迭代撤单轮
@@ -791,6 +793,24 @@ class Coordinator:
                 "故修了缺陷再 resume 不会被旧账挡住。\n"
                 f"  想自己驱动这一步：msagent tuner handoff-prompt {self.run_dir}"
                 "——它打的是提案式提示词（下面那份字段契约是人工写产物的路径）。\n"
+            )
+            return False
+
+        # REDEPLOY manual 闸（115 [805] 实锤）：回灌执行器已判 dry-run/manual
+        # （cann_builtin 等两类来源不自动执行，只拼命令写日志）时，本阶段的活是
+        # 六步人工回灌（ascend-op-rebuild 流程：编译、装包、重启服务、三验——
+        # 全是 shell 物理活）。AI 会话的工具面没有一条能干六步的路（文件读写
+        # 不是 shell，产物三验 binary_mtime_ok、maps_path_ok、no_jit_fallback
+        # 全真才 effective_verified=true——超出口头推理可得），调起只会空转到
+        # 步限（真机 serial 1：200 步零 intent 爆 GraphRecursionError，8 分钟
+        # 白烧）。manual 语义里的「人工」指真人——这里直接退人工接管，不烧这一发
+        if phase == pm.REDEPLOY and self._redeploy_dry_run_recorded(round_no):
+            outcome.detail = (outcome.detail or "") + (
+                "回灌执行器已判 dry-run/manual（manual_required 或显式 dry-run）——"
+                "本候选的回灌是六步人工活（ascend-op-rebuild 流程），AI 会话的工具面"
+                "没有 shell/装包/服务通道，调起只会空转到步限（115 serial 1 实锤："
+                "200 步零 intent）。不自动调起，退回人工接管：按流程人工回灌后把 "
+                f"round-{round_no}/redeploy_result.json 回传（resume）。\n"
             )
             return False
 
@@ -1026,6 +1046,25 @@ class Coordinator:
             codeid.rows_since(rows, str(self._code.get("since") or ""), keys=("ts",))
         )
 
+    def _redeploy_dry_run_recorded(self, round_no: int) -> bool:
+        """出：本轮自动回灌是否已记为 dry-run/manual（无记录时 False）。
+
+        执行器的 dry-run/manual 分支不写 redeploy_result.json，只在任务成功行的
+        metrics 里记 ``dry_run``（manual_required 与显式 dry-run 两种形态都带该
+        键）——manual 闸（:meth:`_invoke_agent`）据此判「产物只可能由真人回传」。
+        行过滤与 handlers._collected_raw_dirs 同一先例：kind 键控、轮号过滤。
+        """
+        for row in self.store.tasks_by_state("succeeded"):
+            if row.get("kind") != "redeploy.execute":
+                continue
+            if int(row.get("round_no") or 0) != round_no:
+                continue
+            if row.get("phase") != pm.REDEPLOY:
+                continue
+            if self.store.task_metric(row["task_id"], "dry_run"):
+                return True
+        return False
+
     def _plan_context(
         self, phase: str, round_no: int, inputs: dict[str, Any]
     ) -> handlers.PlanContext:
@@ -1216,8 +1255,8 @@ class Coordinator:
 
         # 混合通道阶段的等待物由子状态机说了算（真机 1.95 serial 21 停泊记
         # #48）：下面的 phase 层契约（tuning_result 九字段）只在子机器走到
-        # ACCEPT/REJECT 时才是真实等待；中途停泊（如 bound.json 形态缺位卡在
-        # BOUND_ANALYSIS）时它把现场指向一个要靠测量才能填的产物，而测量恰被
+        # ACCEPT/REJECT 时才是真实等待；中途停泊（如提交门缺半边读数卡在
+        # CANDIDATE_EDIT）时它把现场指向一个要靠测量才能填的产物，而测量恰被
         # 这次停泊拦住。``om.pending_proposal`` 是规划器与提示词的共同事实源
         # （停派与文案同键），此处消费同一份——终态停泊时它渲染的 SUBMIT_RESULT
         # 契约同样从 handoff.required_fields 单源渲染，内容与 phase 层契约一致。
@@ -1271,20 +1310,13 @@ class Coordinator:
         """出：混合通道阶段此刻在等的提案（停泊文案用，#48）。
 
         与规划器停派（handlers 各子状态的 ``pending_proposal`` 前置）同键
-        同源。``bound_analyzed`` 与 ``PlanContext.done`` 同一条口径（任务表
-        成功行按阶段/轮号/kind），两处各写一份会漂成「文案说在等 A、规划器
-        停在等 B」——不报错，只会让两边互相等。
+        同源——两处各写一份会漂成「文案说在等 A、规划器停在等 B」，不报错，
+        只会让两边互相等。
         """
         from msagent.tuner_orchestrator.phases import op_machine as om
 
         return om.pending_proposal(
             inputs,
-            bound_analyzed=any(
-                row.get("phase") == phase
-                and int(row.get("round_no") or 0) == self.machine.round_no
-                and row.get("kind") == "op.bound_analyze"
-                for row in self.store.tasks_by_state("succeeded")
-            ),
             # op.edit 拒收感知（#56）：停泊文案与提示词同一事实源——上一笔提交被
             # 拒收时，停泊面也要说「先重测再提」，不能只说「在等 op.edit」让下段
             # 会话原样重提（serial 26 实锤的环点）
@@ -1639,15 +1671,15 @@ class Coordinator:
         # （``operator.baseline`` 读数成功才写 scope），它不在就说明这份提案
         # 从未有过一次成功的基线。此前的 ``scope is not None`` 守卫把这种状态
         # 当"无从比较"放过——真机半写清障后（scope 归档、旧读数还在）stale 不
-        # 置位：拨回门不开、重派门不开，已进 OP_PROFILE 的机器带着旧量尺继续走。
+        # 置位：拨回门不开、重派门不开，机器带着旧量尺继续走。
         baseline_stale = plan is not None and (
             scope is None or _baseline_caliber_stale(plan, scope)
         )
         state = self._reset_on_caliber_change(round_no, state, baseline_stale, tuning_dir)
         # 基线读数丢失（崩溃残留/半写清障的另一半，与口径脱节分属两条拨回）与
-        # OP_REVIEW 的当轮读数丢失（rounds/ 整棵没了）——都是残局枚举矩阵扫出的
-        # 死端：派发门与转移门各等一个没有产出方的东西，机器空转烧调起预算。
-        # 两个拨回都只改子状态、不动现场，理由见各自身
+        # CRITIC_GATE 的当轮读数丢失（rounds/ 整棵没了）——都是残局枚举矩阵
+        # 扫出的死端：派发门与转移门各等一个没有产出方的东西，机器空转烧调起
+        # 预算。两个拨回都只改子状态、不动现场，理由见各自身
         state = self._reset_on_baseline_loss(round_no, state, plan, scope, tuning_dir)
         state = self._reset_on_edit_loss(round_no, state, tuning_dir)
 
@@ -1770,19 +1802,11 @@ class Coordinator:
         facts["op_profile_retries"] = int(state.get("profile_retries") or 0)
         facts["op_plan"] = plan or {}
         # 派发门的产物背书，转成带前缀的别名进白名单（freeze 词汇表归转移门，
-        # 阶段级输入归派发门——两个消费方，两套名字，同一份事实）
-        facts["op_accuracy_pass"] = facts.get("accuracy_pass")
-        facts["op_perf_measured"] = facts.get("perf_measured")
-        # 生效的套件自爆声明码（r28 首发必烧后补的 config 回退层）：``om.
-        # suite_error_codes`` 唯一合并口径（plan 优先、resolved.json tuning
-        # 段回退）。冻结事实里落一次，派发侧的执行器传参数从这取——无效化
-        # 判定用的码与执行器撞码判定用的码必须同源，各读各的会漂成「冻结层
-        # 判套件错误、执行器按业务失败落件」，任务表与事件流对不上账
-        facts["op_suite_error_codes"] = list(om.suite_error_codes(tuning_dir)) or None
-        # stop_eval/critic 的背书同理：verdict 文件带纪元章（状态摘要/编辑轮次），
-        # 记录只知道"做过"，不知道判的是哪一份状态——只认记录会把翻轮后的重判
-        # 顶住，转移门等重判、派发门不派，机器死锁在 OP_REVIEW/CRITIC_GATE
-        facts["op_stop_verdict_present"] = facts.get("stop_verdict_present")
+        # 阶段级输入归派发门——两个消费方，两套名字，同一份事实）。op.accuracy/
+        # op.perf/op.stop_eval 的派发分支撤后（①④），它们的背书别名随之退役：
+        # freeze 侧的 accuracy_pass/perf_measured 仍落（指纹绑定的读数视图随
+        # op_decision 事件快照留档，复算历史时看得到当时机器视角的读数——与
+        # op_stop_goal_pct 同一条留档先例），但派发门不再有消费方
         facts["op_critic_present"] = facts.get("critic_present")
         # 采集交付件形态（115 刀）：错通道产物在而契约输入缺时，
         # ``pending_proposal`` 据这两个键停派重采并把修法渲染给 agent 与停泊
@@ -1889,12 +1913,14 @@ class Coordinator:
         或半写清障的另一半（scope 归档那一半由 ``_reset_on_caliber_change``
         处置）。与口径脱节不同：量尺没换，本轮编辑量的仍是这把尺，故**只拨回
         重测**——不回退编辑、不归档轮次、轮次计数不动。重测落新读数文件后机器
-        沿既有任务记录重走（OP_PROFILE 起各门禁按记录+产物放行），delta 因基线
-        换了新文件自然重算。若在这里沿用口径拨回的破坏性处置，会把一份完好、
-        只是没被消费的编辑也退掉，重走反而从 CANDIDATE_EDIT 白等一轮提案。
+        沿既有任务记录重走（机器段的基线/采集门禁按记录+产物放行），delta 因
+        基线换了新文件自然重算。若在这里沿用口径拨回的破坏性处置，会把一份
+        完好、只是没被消费的编辑也退掉，重走反而从 CANDIDATE_EDIT 白等一轮
+        提案。
 
-        死端的形状（残局枚举矩阵扫出）：OP_REVIEW 上读数丢失，转移门等新摘要
-        的 verdict、派发门等两份 result——都在等没有产出方的东西。
+        死端的形状（残局枚举矩阵扫出）：CRITIC_GATE 上读数丢失，转移门等
+        verdict、派发门等两份 result——都在等没有产出方的东西（那条死端由
+        ``_reset_on_edit_loss`` 处置，本方法管的是基线这半边）。
 
         REJECT 与 ACCEPT 不翻案（理由同口径拨回）；OP_BASELINE 不拨——它的
         派发门自己会重派。判定口径与 freeze 共用
@@ -1924,25 +1950,27 @@ class Coordinator:
     def _reset_on_edit_loss(
         self, round_no: int, state: dict[str, Any], tuning_dir: Any
     ) -> dict[str, Any]:
-        """OP_REVIEW 的当轮读数丢失即拨回 CANDIDATE_EDIT（``_op_facts`` 冻结前调用）。
+        """CRITIC_GATE 的当轮读数丢失即拨回 CANDIDATE_EDIT（``_op_facts`` 冻结前调用）。
 
-        正常流进 OP_REVIEW 必带着当轮读数——OP_PERF 的转移以量测过为前提，读数
-        文件由量测一并落盘。读数不在即残局（``rounds/`` 整棵被归档或误删）：
-        OP_REVIEW 的派发门"两份 result 不齐：等，不造"等的是没有产出方的东西
-        （op.delta_report 只在此态派，而它的输入缺一半），转移门的 verdict 又因
-        迭代状态变化而失配——三面皆空。拨回 CANDIDATE_EDIT 重新提案编辑：
-        ``edit_round`` 计数不动（已完成的轮次不抹账），下一轮编辑落
-        ``rounds/<edit_round+1>/``，accuracy/perf/critic 的旧记录按轮次键控
-        自然失效、全链重走。
+        正常流进 CRITIC_GATE 必带着当轮读数——提交门四检查以"精度 pass 记录
+        与 perf 读数与工作树同指纹"为接纳前提（proposal.py 直读 ``rounds/``），
+        读数文件由测量（run_test）一并落盘。读数不在即残局（``rounds/`` 整棵
+        被归档或误删）：CRITIC_GATE 的 delta 段"两份 result 不齐：等，不造"
+        等的是此时没有产出方的东西（run_test 的状态门只放 CANDIDATE_EDIT），
+        转移门又因 critic 产物键控失配而停留——三面皆空。拨回 CANDIDATE_EDIT
+        重新走：agent 在会话里补测量、重新提交，提交门的指纹绑定拦得住空心
+        提交。``edit_round`` 计数不动（已完成的轮次不抹账），同轮重落——最后
+        落盘者赢，指纹对账核同轮覆盖。
 
-        只动 OP_REVIEW：OP_ACCURACY/OP_PERF 的派发门有产物背书、自己会重派
-        重测；CRITIC_GATE 键控 ``edit_round`` 与 critic.json，不依赖读数文件。
-        编辑现场不回退——rounds/ 没了，回退所依的记录也一并没了，树上的改动
-        由下一份提案的执行去对账。
+        只动 CRITIC_GATE：OP_BASELINE 的基线/采集派发门有各自的产物背书、
+        自己会重派；CANDIDATE_EDIT 无机器任务。编辑现场不回退——rounds/ 没了，
+        回退所依的记录也一并没了，树上的改动由下一份提交的执行去对账。
+        （四段收敛前此拨回挂在 OP_REVIEW，随①④换态到 CRITIC_GATE——
+        死端的形状变了，防御不变。）
         """
         from msagent.tuner_orchestrator.phases import op_machine as om
 
-        if state.get("op_state") != om.OP_REVIEW:
+        if state.get("op_state") != om.CRITIC_GATE:
             return state
         edit_round = int(state.get("edit_round") or 1)
         if om.round_result_present(tuning_dir, edit_round):
@@ -1951,7 +1979,7 @@ class Coordinator:
         self._write_op_state(round_no, state)
         self.store.append_event(
             "op_edit_loss_reset",
-            {"from": om.OP_REVIEW, "to": om.CANDIDATE_EDIT, "edit_round": edit_round},
+            {"from": om.CRITIC_GATE, "to": om.CANDIDATE_EDIT, "edit_round": edit_round},
             phase=pm.OPERATOR_TUNING,
             round_no=round_no,
         )

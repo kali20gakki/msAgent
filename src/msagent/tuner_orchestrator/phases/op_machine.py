@@ -1,25 +1,27 @@
-"""OPERATOR_TUNING 的子状态机：算子调优的九个子状态与 OT-1~OT-8 门禁。
+"""OPERATOR_TUNING 的子状态机：四段收敛后的五个子状态与 OT 门禁。
 
 顶层阶段机回答"流水走到哪一段"，本子状态机回答"这一个算子调到哪一步"。两者同构
 而不共用：子状态的迁移频次比阶段高一个量级（每个候选内多轮迭代），混进顶层迁移表
 会让阶段历史被 patch 轮次淹没，``tuner replay`` 也就读不出流水形状了。
 
-九个子状态：
+四段收敛（P2.7 ①②③，10-29 拍板）后的子状态：
 
 ===================  ========================================================
-``OP_BASELINE``      环境对齐、编译、进入精度门禁、不可变基线
-``OP_PROFILE``       msOpProf 采集
-``BOUND_ANALYSIS``   证据化 Bound 判定
-``CANDIDATE_EDIT``   机制选择与单变量 patch
-``OP_ACCURACY``      **每轮先精度**
-``OP_PERF``          同口径 microbench
-``OP_REVIEW``        停止准则、comparison.md
-``CRITIC_GATE``      独立审查（硬门禁）
+``OP_BASELINE``      机器纯代码段：op.baseline＋op.msopprof 测量采集两锚点
+``CANDIDATE_EDIT``   agent 会话：改-测循环（run_test）＋Bound 判读工具＋提交
+``CRITIC_GATE``      独立审查（OT-8 对账；comparison 在此段生成）
 ``ACCEPT``/``REJECT`` 终态
 ===================  ========================================================
 
+切线原则：**测量采集＝机器锚点、分析判读＝会话工具、校验＝门**。原九态里的
+OP_PROFILE 并回机器段（采集本就是机器锚点），BOUND_ANALYSIS/OP_ACCURACY/
+OP_PERF/OP_REVIEW 移入会话——bound 判读已工具化（⑥a）、精度与性能测量走
+run_test（改-测循环一场内完成）、停止判定归 agent 自判（OT-7 撤后保留与否它
+说了算）。
+
 **判定是纯函数。** 与顶层谓词同一套做法：输入先冻结成扁平数据，再交纯函数算下一个
-子状态，故可离线重放。门禁编号 OT-1~OT-8 与设计文档一一对应。
+子状态，故可离线重放。门禁编号 OT-1~OT-8 与设计文档一一对应（OT-4/OT-5 随态撤
+而退役、OT-7 已裁撤，编号留档不复用）。
 
 **"尚未完成"与"完成后不合格"必须可区分。** 这条在顶层踩过三次（PREFLIGHT、
 BASELINE、PROFILE），子状态机里同样成立：本步没执行就返回 None 停留，执行过而产物
@@ -47,6 +49,9 @@ __all__ = [
     "decide_next_op_state",
     "freeze_op_inputs",
     "profile_form_facts",
+    "baseline_anchor_facts",
+    "accuracy_reading_state",
+    "perf_measured_for",
     "iteration_state",
     "baseline_reading_present",
     "is_legal_op_transition",
@@ -59,25 +64,23 @@ __all__ = [
 
 # ---------------------------------------------------------------- 状态
 
+# 四段收敛（P2.7 ①②③，10-29 拍板）：机器纯代码段（OP_BASELINE＝op.baseline＋
+# op.msopprof 两采集锚点）→ agent 会话（CANDIDATE_EDIT＝改-测循环＋提交）→
+# CRITIC_GATE → ACCEPT / REJECT。被移走的五态各有去处：OP_PROFILE 并回机器段
+# （采集本就是机器锚点，两锚点同段）、BOUND_ANALYSIS/OP_ACCURACY/OP_PERF/
+# OP_REVIEW 移入会话——bound 判读已工具化（⑥a），精度与性能测量走 run_test
+# （改-测循环在一场内完成「改 → 测 → 加改 → 再测 → 提交」），停止判定归
+# agent 自判（OT-7 撤后保留与否它说了算），机器不再用三个顺序态牵着会话走。
+# 旧盘上的九态历史照档可读，但本表不再认它们——迁移表是唯一权威
 OP_BASELINE = "OP_BASELINE"
-OP_PROFILE = "OP_PROFILE"
-BOUND_ANALYSIS = "BOUND_ANALYSIS"
 CANDIDATE_EDIT = "CANDIDATE_EDIT"
-OP_ACCURACY = "OP_ACCURACY"
-OP_PERF = "OP_PERF"
-OP_REVIEW = "OP_REVIEW"
 CRITIC_GATE = "CRITIC_GATE"
 ACCEPT = "ACCEPT"
 REJECT = "REJECT"
 
 OP_STATES: tuple[str, ...] = (
     OP_BASELINE,
-    OP_PROFILE,
-    BOUND_ANALYSIS,
     CANDIDATE_EDIT,
-    OP_ACCURACY,
-    OP_PERF,
-    OP_REVIEW,
     CRITIC_GATE,
     ACCEPT,
     REJECT,
@@ -86,19 +89,11 @@ OP_STATES: tuple[str, ...] = (
 # 迁移表是唯一权威，表外一律非法。与顶层同款——穷举它即可覆盖全部合法路径，
 # 而"忘了声明某条边"会在用例里立刻变红，不会等到真机。
 OP_TRANSITIONS: dict[str, frozenset[str]] = {
-    OP_BASELINE: frozenset({OP_PROFILE, REJECT}),
-    # 自环：采集交付件缺失时重采（次数受限）
-    OP_PROFILE: frozenset({BOUND_ANALYSIS, OP_PROFILE, REJECT}),
-    # 回 OP_PROFILE：交付件形态缺口在消费点补检（真机 115 round 2 的错通道
-    # 产物越过早绑定门停在这里，bound_analyze 只能三连瞬败烧计数）——拨回让
-    # OT-3b 在正确的位置上咬住
-    BOUND_ANALYSIS: frozenset({CANDIDATE_EDIT, OP_PROFILE}),
-    CANDIDATE_EDIT: frozenset({OP_ACCURACY, REJECT}),
-    # 回 CANDIDATE_EDIT：精度失败回滚本轮 diff 换机制
-    OP_ACCURACY: frozenset({OP_PERF, CANDIDATE_EDIT, REJECT}),
-    OP_PERF: frozenset({OP_REVIEW}),
-    # 回 OP_PROFILE：Bound 假设被证据推翻，重新采集
-    OP_REVIEW: frozenset({CRITIC_GATE, CANDIDATE_EDIT, OP_PROFILE, REJECT}),
+    # 自环：采集交付件为空时重采（次数受限）；REJECT：量具自爆四连败
+    OP_BASELINE: frozenset({CANDIDATE_EDIT, OP_BASELINE, REJECT}),
+    # CRITIC_GATE：提交门过（op.edit 接纳＝四检查全过）直达审查；
+    # REJECT：轮次耗尽、或负结果申报出口（remaining=[]＋exhausted 带证据）
+    CANDIDATE_EDIT: frozenset({CRITIC_GATE, REJECT}),
     CRITIC_GATE: frozenset({ACCEPT, CANDIDATE_EDIT, REJECT}),
     ACCEPT: frozenset(),
     REJECT: frozenset(),
@@ -176,27 +171,22 @@ def state_digest(state: Any) -> str:
 class OpReason:
     """子状态迁移原因（进调优历史，不进阶段历史）。"""
 
+    # 机器段两锚点齐（scope＋基线读数＋采集交付件形态全过）
     BASELINE_READY = "op_baseline_ready"
-    PROFILE_READY = "op_profile_ready"
     RECOLLECT = "op_recollect"
-    # 从 BOUND_ANALYSIS 拨回 OP_PROFILE：交付件形态缺口在消费点补检（115 刀）。
-    # 不复用 RECOLLECT：那条边在烧重采计数，这条是补检拨回、不应烧预算
-    PROFILE_FORM_BACK = "op_profile_form_back"
-    BOUND_SETTLED = "bound_settled"
+    # 提交门过＝接纳：op.edit 在派发层过了四检查（契约解析＋指纹门＋OT-6＋
+    # 机制清单收口），patch 已按轮登记——无中间态直达审查
     PATCH_READY = "patch_ready"
-    ACCURACY_PASS = "accuracy_pass"
-    ACCURACY_FAIL_RETRY = "accuracy_fail_retry"
-    PERF_MEASURED = "perf_measured"
-    CONVERGED = "converged"
-    BOUND_REFUTED = "bound_refuted"
-    NEXT_OP_ROUND = "next_op_round"
     CRITIC_APPROVED = "critic_approved"
     CRITIC_REDIRECT = "critic_redirect"
     # 终止类
     REJECT_ENV_OR_BUILD = "reject_env_or_build"
-    REJECT_BELOW_THRESHOLD = "reject_below_threshold"
     REJECT_CRITIC = "reject_critic"
+    # 轮次耗尽与机制穷尽共用：前者机器数轮次，后者 agent 申报（细节进 detail）
     REJECT_EXHAUSTED = "reject_exhausted"
+    # 负结果申报出口（⑥e）：机制清单收口后 agent 申报「无可保留收益」——
+    # 诚实负结果走这条边，不吃提交门的硬拒收；证据链随 REJECT 事件入档
+    REJECT_DECLARED_NEGATIVE = "reject_declared_negative"
     REJECT_COLLECT_FAILED = "reject_collect_failed"
 
 
@@ -254,34 +244,28 @@ def freeze_op_inputs(
 
     base = Path(tuning_dir)
     present, has_pipe = profile_form_facts(base)
+    # 机器段两锚点与采集形态同一条纪律：取数口单点（``baseline_anchor_facts``），
+    # 冻结侧与投影侧共用——pending 的基线段/采集段分流靠这两键
+    scope_present, baseline_present = baseline_anchor_facts(base)
     inputs: dict[str, Any] = {
         "op_state": op_state,
         "edit_round": edit_round,
-        "scope_present": _nonempty(base / "scope.json"),
-        "baseline_present": _any_result(base / "baseline"),
+        "scope_present": scope_present,
+        "baseline_present": baseline_present,
         "msopprof_present": present,
         # 早绑定（真机 115 round 2）：msopprof 出了默认五件套却没出
-        # PipeUtilization*.csv 时，缺口迟绑定到 BOUND_ANALYSIS 的 bound_analyze
+        # PipeUtilization*.csv 时，缺口迟绑定到 bound_analyze 的消费点
         # 才爆——baseline+profile 已烧完。glob 模式与 skill 脚本
         # bound_analyzer.py 的搜索同一写法（该脚本不能被包 import，两处各写
         # 一份、改需同改）。纪元与 msopprof_present 同键：旧 plan 的 pipe CSV
         # 不给新 plan 顶账
         "profile_has_pipe_csv": has_pipe,
-        # bound 判定也按 plan 纪元键控（⑥b，10-29 用户）：presence-gated 无
-        # 纪元的旧形态下，重采/口径换代后旧 bound 自动沿用——「证据化」的
-        # 那份 verdict 顶的是旧采集的账，而机器无从发现。键控口径与
-        # profile_has_pipe_csv 同一个 epoch（``plan_epoch`` 单点）；旧盘上
-        # 的 bound.json 不带 prof_epoch 键也自然成立：mtime 晚于新 plan 才算
-        "bound_present": _fresh_nonempty(base / "bound.json", plan_epoch(base)),
         "comparison_present": _nonempty(base / "comparison.md"),
     }
 
-    bound = _json(base / "bound.json")
-    if bound is not None:
-        # 证据化：有结论还不够，要有证据与置信度——无证据不得先猜瓶颈
-        inputs["bound_kind"] = bound.get("bound")
-        inputs["bound_has_evidence"] = bool(bound.get("evidence"))
-        inputs["bound_confidence"] = bound.get("confidence")
+    # bound 的机器态门（OT-4）随 BOUND_ANALYSIS 撤（①③）：判读走会话工具
+    # （⑥a），提交门只核纪元（⑥b，``edit()`` 直读 bound.json），机器不再
+    # 消费 bound presence——不再冻结这三键
 
     round_dir = base / "rounds" / f"{edit_round}"
     inputs["patch_present"] = _nonempty(round_dir / "patch.diff")
@@ -289,23 +273,24 @@ def freeze_op_inputs(
     # （最后落盘者赢），而实测只测过其中一次。accuracy/perf 落盘时抄当时的
     # 指纹，这里对不上账即视同"该编辑未被测过"——不设这两个键，门禁与派发门
     # 走"产物不在"分支重派对应任务，错配的读数不顶门（r22：mechanism 取
-    # a27、数字取 a26，出生即错配）
+    # a27、数字取 a26，出生即错配）。三态判定与提交门（proposal.edit 读数
+    # 半边）同一取数口（``accuracy_reading_state``/``perf_measured_for``）——
+    # 同轮的 op_decision 快照与提交门的拒绝行才对得上账
     fingerprint = round_edit_fingerprint(round_dir)
-    accuracy = _json(round_dir / "accuracy.json")
-    if accuracy is not None and _measured_for_current_edit(fingerprint, accuracy):
-        if int(accuracy.get("exit_code") or 0) in suite_error_codes(base):
-            # 套件自爆＝测量无效（#50，真机 1.95 r27）：apply_penalties 首跑自爆
-            # exit 3 被记成 pass=false 的业务结论照走 ACCURACY_FAIL_RETRY——烧
-            # edit_round、逼换机制而机制从未被测过。无效测量不落 accuracy_pass：
-            # 门禁与派发门走「未测到」分支重派，重派后的有效测量覆盖本件（无效
-            # 那次的痕在任务表与事件流里）。标 ``accuracy_suite_error`` 进事件
-            # payload——离线复算 op_decision 时才分得清「盘上有记录却不顶门」
-            # 是指纹错配还是无效测量，两种缺口的处置完全不同
-            inputs["accuracy_suite_error"] = True
-        else:
-            inputs["accuracy_pass"] = bool(accuracy.get("pass"))
-    perf = _json(round_dir / "perf.json")
-    if perf is not None and _measured_for_current_edit(fingerprint, perf):
+    reading = accuracy_reading_state(round_dir, fingerprint, base)
+    if reading == "suite_error":
+        # 套件自爆＝测量无效（#50，真机 1.95 r27）：apply_penalties 首跑自爆
+        # exit 3 被记成 pass=false 的业务结论照走 ACCURACY_FAIL_RETRY——烧
+        # edit_round、逼换机制而机制从未被测过。无效测量不落 accuracy_pass：
+        # 门禁与派发门走「未测到」分支重派，重派后的有效测量覆盖本件（无效
+        # 那次的痕在任务表与事件流里）。标 ``accuracy_suite_error`` 进事件
+        # payload——离线复算 op_decision 时才分得清「盘上有记录却不顶门」
+        # 是指纹错配还是无效测量，两种缺口的处置完全不同
+        inputs["accuracy_suite_error"] = True
+    elif reading in ("pass", "fail"):
+        inputs["accuracy_pass"] = reading == "pass"
+    if perf_measured_for(round_dir, fingerprint):
+        perf = _json(round_dir / "perf.json") or {}
         inputs["perf_measured"] = True
         inputs["round_speedup_pct"] = perf.get("speedup_pct")
 
@@ -327,19 +312,10 @@ def freeze_op_inputs(
         base, edit_round=edit_round, goal_pct=(extra or {}).get("op_stop_goal_pct")
     )
 
-    # 结论类产物带纪元键，键不匹配即视同不存在——转移门与派发门同源键控。
-    # 停止准则的键是迭代状态摘要：翻轮编辑或同轮重测都会改变状态，旧 verdict
-    # 就不再顶 ``stop_verdict_present``（不键控的话，多轮循环里机器会在再入的
-    # OP_REVIEW 上拿着上一轮的结论直接走人，重判根本不会发生）。无键的旧文件
-    # 按对不上账处理——重跑一次停止脚本的代价，远小于拿旧结论当新结论
-    stop = _json(base / "stop_verdict.json")
-    inputs["stop_verdict_present"] = bool(
-        stop is not None
-        and stop.get("state_sha256") == state_digest(inputs["op_iteration_state"])
-    )
-    if inputs["stop_verdict_present"]:
-        inputs["stop_action"] = stop.get("action")
-        inputs["stop_reason"] = stop.get("reason")
+    # 停止准则的机器侧复跑随 OP_REVIEW 撤（④）：verdict 键控那套连同
+    # ``stop_verdict_present``/``stop_action``/``stop_reason`` 一并退役——
+    # 停止判定归 agent（OT-7 撤后它看得见自己的读数），防悬空职责移交
+    # 机制清单（``mechanism_closure``，提交门与申报出口同源核）
 
     # 审查结论属于某一轮的 comparison：``edit_round`` 对不上即重审
     critic = _json(base / "critic.json")
@@ -349,6 +325,15 @@ def freeze_op_inputs(
     if inputs["critic_present"]:
         inputs["critic_verdict"] = critic.get("verdict")
         inputs["critic_rationale"] = critic.get("rationale")
+
+    # 负结果申报出口（⑥e）：agent 把 converged=false 的调优结论写进
+    # tuning_result.json＝申报「机制清单已收口而无收益可保留」。机器只认
+    # converged 这个布尔（九字段全schema 由阶段层出口校验，此处不重复判）
+    tuning_result = _json(base.parent / "tuning_result.json")
+    inputs["op_negative_result"] = bool(
+        isinstance(tuning_result, dict)
+        and tuning_result.get("converged") is False
+    )
 
     inputs.update(extra or {})
     return inputs
@@ -497,6 +482,43 @@ def _measured_for_current_edit(fingerprint: str | None, record: dict[str, Any]) 
     """实测记录（perf/accuracy）是否属于当前编辑：指纹对不上即不是——旧编辑
     的读数与结论不顶新编辑的门。"""
     return bool(fingerprint and record.get("measured_diff_sha256") == fingerprint)
+
+
+def accuracy_reading_state(round_dir: Any, fingerprint: str | None, base: Any) -> str:
+    """入：``round_dir`` 本轮产物目录（``rounds/<i>/``）、``fingerprint`` 本次
+    编辑的指纹、``base`` 算子产物目录。出：精度读数相对本次编辑的状态——
+    ``"pass"`` / ``"fail"`` / ``"suite_error"`` / ``"absent"``。
+
+    freeze（``accuracy_pass``/``accuracy_suite_error`` 键）与提交门
+    （``executors/proposal.py`` 的 edit() 读数半边）**同一判定**：同指纹的
+    读数才算数（测的是 A、提交的是 A′，对应关系不得静默偷换）；套件自爆
+    （退出码撞 :func:`suite_error_codes`，#50）＝测量无效，与业务 fail 是两种
+    处置——前者指路重测、后者回滚换机制。两处各写一份会漂成「冻结层判
+    无效、提交门按 fail 拒」，同轮的拒绝行与 op_decision 事件快照对不上账。
+    """
+    from pathlib import Path
+
+    record = _json(Path(round_dir) / "accuracy.json")
+    if not isinstance(record, dict) or not _measured_for_current_edit(fingerprint, record):
+        return "absent"  # 不在或错配＝未测到本次编辑（错配另有时效绑定门拦）
+    if int(record.get("exit_code") or 0) in suite_error_codes(base):
+        return "suite_error"
+    return "pass" if record.get("pass") else "fail"
+
+
+def perf_measured_for(round_dir: Any, fingerprint: str | None) -> bool:
+    """入：``round_dir`` 本轮产物目录、``fingerprint`` 本次编辑的指纹。
+    出：perf 读数是否属于本次编辑（同指纹在盘才算数）。
+
+    与 :func:`accuracy_reading_state` 同一条纪律：freeze（``perf_measured``
+    键）与提交门读数半边同一判定，perf 读数缺或错配＝未测到。
+    """
+    from pathlib import Path
+
+    record = _json(Path(round_dir) / "perf.json")
+    return bool(
+        isinstance(record, dict) and _measured_for_current_edit(fingerprint, record)
+    )
 
 
 def _valid_code_list(value: Any) -> tuple[int, ...]:
@@ -702,6 +724,44 @@ def iteration_state(
 # ---------------------------------------------------------------- 判定
 
 
+def mechanism_closure(plan: Any) -> tuple[bool, str]:
+    """机制清单收口检查（④防悬空约束；提交门与申报出口同一取数口）。
+
+    入：``plan`` 落盘的 plan.json（dict 或 None）。出：``(收口与否, 缺口描述)``。
+    「收敛」不能只是一句自述：每个机制要么实测过（轮次在案），要么声明证伪并
+    给证据。``remaining_mechanisms`` 非空＝还有没试过的就宣布收口；
+    ``exhausted_mechanisms`` 的裸字符串＝证伪声明没带证据——两种形态都在
+    拒收文案里点名，经 op.plan 重提收口后即解除。
+
+    exhausted 条目收 dict 形态（``{"mechanism": ..., "evidence": ...}``）：
+    证伪是判断类结论，无证据的证伪与先猜瓶颈同罪。裸字符串是旧形态——
+    历史盘上合法，但不再过得了提交门
+    """
+    if not isinstance(plan, dict):
+        return True, ""
+    remaining = plan.get("remaining_mechanisms") or []
+    if isinstance(remaining, (list, tuple)) and remaining:
+        names = "、".join(str(item) for item in remaining[:3])
+        return False, (
+            f"remaining_mechanisms 还有 {len(remaining)} 项没试过（{names}"
+            "…）——每个机制要么实测过、要么声明证伪并给证据，经 op.plan 重提"
+            "收口后再提交"
+        )
+    exhausted = plan.get("exhausted_mechanisms") or []
+    for item in exhausted if isinstance(exhausted, (list, tuple)) else ():
+        if isinstance(item, dict):
+            name = str(item.get("mechanism") or item.get("name") or "未具名机制")
+            evidence = str(item.get("evidence") or "").strip()
+        else:
+            name, evidence = str(item), ""
+        if not evidence:
+            return False, (
+                f"exhausted_mechanisms 里的 {name} 没带证据——证伪是判断类结论，"
+                "经 op.plan 重提为带 evidence 的条目后即收口"
+            )
+    return True, ""
+
+
 def decide_next_op_state(inputs: dict[str, Any]) -> OpDecision | None:
     """算出下一个子状态。
 
@@ -716,7 +776,11 @@ def decide_next_op_state(inputs: dict[str, Any]) -> OpDecision | None:
 
 
 def _op_baseline(inputs: dict[str, Any]) -> OpDecision | None:
-    """OP_BASELINE → OP_PROFILE / REJECT：OT-1、OT-2。
+    """OP_BASELINE → CANDIDATE_EDIT / 自环重采 / REJECT：机器段两锚点。
+
+    机器纯代码段只跑 op.baseline＋op.msopprof（⑥a 已裁：测量采集＝机器锚点，
+    分析判读＝会话工具）。原 OP_PROFILE 的判定并入本 handler——基线锚点齐后
+    接着核采集锚点，四门全过才放行进会话段。
 
     ``build_failed`` 由协调器从任务表数出（当前候选的 ``op.baseline`` 在**同一
     量具身份**下连败满 ``BENCH_FAILURES_TO_REJECT`` 次——基准命令非零退出）：
@@ -725,9 +789,6 @@ def _op_baseline(inputs: dict[str, Any]) -> OpDecision | None:
     （--unblock 恢复、并发排队越过 pending 闸）的安全带；弃候选的正常出口是
     教过的产物门（tuning_result build_failed），量具修复或换 plan 则换身份清账
     （#51，真机 115 r30 实锤：量具自爆被记成候选判决，11.5% 头号候选白烧）。
-    原先这里还读 ``build_ok`` / ``engineering_tests_pass`` 两个无人写的键——前者
-    是本键的否定式冗余，后者设想的"基线前工程正确性全集"没有执行器产它（读
-    一个没人写的键，恒走默认即恒放行），均已拔除。
     """
     gates = {
         # scope 在**且口径与当前提案一致**：脱节的 scope 是旧量尺，不算建好的基线
@@ -736,6 +797,11 @@ def _op_baseline(inputs: dict[str, Any]) -> OpDecision | None:
         "OT-1": bool(inputs.get("scope_present"))
         and not inputs.get("op_baseline_stale"),
         "OT-2": bool(inputs.get("baseline_present")),
+        "OT-3": bool(inputs.get("msopprof_present")),
+        # 早绑定（真机 115 round 2）：交付件在而契约输入缺的错通道形态——
+        # 同一份 msopprof_args 再采还是同一套缺，停留等新 plan（重采交给
+        # 纪元失效后的第一次判定）
+        "OT-3b": bool(inputs.get("profile_has_pipe_csv")),
     }
     if inputs.get("build_failed"):
         return _decision(
@@ -746,37 +812,14 @@ def _op_baseline(inputs: dict[str, Any]) -> OpDecision | None:
             "基准命令在同一份量具身份下四连败——环境或量具起不来，换次候选",
         )
     if all(gates.values()):
-        return _decision(OP_PROFILE, OpReason.BASELINE_READY, gates, inputs)
-    return None  # 基线尚未建好
-
-
-def _op_profile(inputs: dict[str, Any]) -> OpDecision | None:
-    """OP_PROFILE → BOUND_ANALYSIS / 自环重采 / REJECT：OT-3。
-
-    OT-3b 是**早绑定门**（真机 115 round 2）：采集配置漏了
-    aic-metrics=PipeUtilization 时，msopprof 照样成功出默认五件套，缺口迟绑定
-    到 BOUND_ANALYSIS 的 bound_analyze 三连败才爆——baseline（82.4s）+profile
-    （89.7s）已烧完。在交付件上直接核对消费方的契约输入，缺它就拨回重采并
-    说破改法：重提 op.plan 修 msopprof_args 即可，基准口径未变不用重测。
-
-    错通道形态（交付件在而契约输入缺）**不走 RECOLLECT**：用同一份
-    msopprof_args 再采还是同一套错通道产物，自环只会把 89.7s×N 烧在确定性
-    复现上、还白烧重采预算。停留等修正后的新 plan——``pending_proposal``
-    据同一组事实停派重采并把修法渲染给 agent（115 刀），新 plan 落地即按
-    纪元判旧交付件过期、转入下面的重采分支。
-    """
-    gates = {
-        "OT-3": bool(inputs.get("msopprof_present")),
-        "OT-3b": bool(inputs.get("profile_has_pipe_csv")),
-    }
-    if gates["OT-3"] and gates["OT-3b"]:
-        return _decision(BOUND_ANALYSIS, OpReason.PROFILE_READY, gates, inputs)
+        return _decision(CANDIDATE_EDIT, OpReason.BASELINE_READY, gates, inputs)
+    if not (gates["OT-1"] and gates["OT-2"]):
+        return None  # 基线锚点尚未建好——第一个锚点没齐，采集无从谈起
+    # —— 采集锚点段（原 OP_PROFILE 判定并入，机器段两锚点同段推进）
     # 采集没执行过就停留——"尚未采集"不是"采集失败"
     if "op.msopprof" not in (inputs.get("completed_kinds") or []):
         return None
     if gates["OT-3"] and not gates["OT-3b"]:
-        # 错通道是采集配置问题不是偶发失败：停在这里等新 plan，重采交给
-        # 纪元失效后的第一次判定
         return None
     # 采集通道自爆窗（#53，r004 证伪修正）：空交付件两连败（``prof_failure_state``
     # 按身份章归账）是确定性失败，再派只重复同一个失败——停在这里等修正后的
@@ -788,7 +831,7 @@ def _op_profile(inputs: dict[str, Any]) -> OpDecision | None:
     retries = int(inputs.get("profile_retries") or 0)
     if retries < MAX_PROFILE_RETRIES:
         return _decision(
-            OP_PROFILE,
+            OP_BASELINE,
             OpReason.RECOLLECT,
             gates,
             inputs,
@@ -803,46 +846,36 @@ def _op_profile(inputs: dict[str, Any]) -> OpDecision | None:
     )
 
 
-def _bound_analysis(inputs: dict[str, Any]) -> OpDecision | None:
-    """BOUND_ANALYSIS → CANDIDATE_EDIT / OP_PROFILE：OT-4。
+def _candidate_edit(inputs: dict[str, Any]) -> OpDecision | None:
+    """CANDIDATE_EDIT → CRITIC_GATE / REJECT：提交门过＝接纳直达审查（①）。
 
-    **无证据不得先猜瓶颈。** 有结论而无证据链或无置信度时停留——这不是"判定失败"，
-    而是"判定还没做完"：初筛给出的是候选方向，证据与反证要由提案补上。
+    会话主循环段：改-测循环（改工程树 → run_test accuracy → run_test perf →
+    加改再测）全在 agent 一场内完成，机器不牵走。op.edit 即提交——派发层的
+    提交门四检查（契约解析＋指纹门＋OT-6 精度 pass 树绑定＋机制清单收口，
+    ``executors/proposal.py`` 的 edit()）全过才有 task_done succeeded、patch
+    按轮登记；``patch_present`` 在场＝接纳在案，无中间态直达审查。机器不复
+    查提交物——判定单点在提交门，这里只看「接纳的产物在不在」。
 
-    交付件形态缺口在消费点补检（真机 115 round 2）：错通道产物越过早绑定门
-    停在这里时，OT-3b 的位置在 OP_PROFILE、对已越过它的状态从不回头，
-    bound_analyze 只能三连瞬败烧计数（baseline 82.4s+profile 89.7s 已烧完
-    才爆）。**只咬错通道形态**（交付件在而契约输入缺）——它让本状态的判定
-    原料确定性地不存在，重跑 bound_analyze 多少次都一样；交付件整个不在的
-    形态不属于它（verdict 提案路径照走，口径变了另有拨回）。这条边不烧
-    重采预算：coordinator._advance_op_state 对回到采集的非 RECOLLECT 边
-    清零计数。
+    负结果申报出口（⑥e）：机制清单收口后 agent 把 converged=false 的结论写进
+    tuning_result.json＝申报「无可保留收益」。收口不过则停在会话（pending 面
+    据同一 ``mechanism_closure`` 说清缺口）——申报不吃提交门的硬拒收。
     """
     gates = {
-        "OT-4": bool(inputs.get("bound_present"))
-        and bool(inputs.get("bound_kind"))
-        and bool(inputs.get("bound_has_evidence"))
-        and inputs.get("bound_confidence") is not None
+        "patch": bool(inputs.get("patch_present")),
+        "declared": bool(inputs.get("op_negative_result")),
     }
-    if gates["OT-4"]:
-        return _decision(CANDIDATE_EDIT, OpReason.BOUND_SETTLED, gates, inputs)
-    if bool(inputs.get("msopprof_present")) and not bool(
-        inputs.get("profile_has_pipe_csv")
-    ):
-        return _decision(
-            OP_PROFILE,
-            OpReason.PROFILE_FORM_BACK,
-            gates,
-            inputs,
-            "msopprof 交付件缺 PipeUtilization*.csv（bound_analyzer 的契约"
-            "输入）——错通道形态，拨回采集",
-        )
-    return None
-
-
-def _candidate_edit(inputs: dict[str, Any]) -> OpDecision | None:
-    """CANDIDATE_EDIT → OP_ACCURACY / REJECT。"""
-    gates = {"patch": bool(inputs.get("patch_present"))}
+    if gates["declared"]:
+        closed, gap = mechanism_closure(inputs.get("op_plan"))
+        if closed:
+            return _decision(
+                REJECT,
+                OpReason.REJECT_DECLARED_NEGATIVE,
+                gates,
+                inputs,
+                "负结果申报：机制清单已收口而无收益可保留——回退编辑现场、"
+                "记 aborted(candidate)、转次候选",
+            )
+        return None  # 申报在而清单未收口：停泊面说缺口，会话补收口
     if int(inputs.get("edit_round") or 0) > MAX_EDIT_ROUNDS:
         return _decision(
             REJECT,
@@ -852,110 +885,16 @@ def _candidate_edit(inputs: dict[str, Any]) -> OpDecision | None:
             f"已迭代 {MAX_EDIT_ROUNDS} 轮仍未收敛，交次候选",
         )
     if gates["patch"]:
-        return _decision(OP_ACCURACY, OpReason.PATCH_READY, gates, inputs)
-    return None  # patch 还没写出来
-
-
-def _op_accuracy(inputs: dict[str, Any]) -> OpDecision | None:
-    """OP_ACCURACY → OP_PERF / 回 CANDIDATE_EDIT / REJECT：OT-5 前半。
-
-    **先精度后性能**：精度失败时本轮 diff 回滚，性能数字不得进入结论。这里判的
-    正是那道闸——放行到 OP_PERF 的前提是精度已过。
-    """
-    if "accuracy_pass" not in inputs:
-        return None  # 精度还没跑
-    gates = {"OT-5": bool(inputs.get("accuracy_pass"))}
-    if gates["OT-5"]:
-        return _decision(OP_PERF, OpReason.ACCURACY_PASS, gates, inputs)
-    if int(inputs.get("edit_round") or 0) >= MAX_EDIT_ROUNDS:
-        return _decision(
-            REJECT,
-            OpReason.REJECT_EXHAUSTED,
-            gates,
-            inputs,
-            "精度失败且机制已耗尽",
-        )
-    return _decision(
-        CANDIDATE_EDIT,
-        OpReason.ACCURACY_FAIL_RETRY,
-        gates,
-        inputs,
-        "精度未过：回滚本轮 diff，换机制重试；本轮性能数字作废",
-    )
-
-
-def _op_perf(inputs: dict[str, Any]) -> OpDecision | None:
-    """OP_PERF → OP_REVIEW。"""
-    gates = {"perf": bool(inputs.get("perf_measured"))}
-    if gates["perf"]:
-        return _decision(OP_REVIEW, OpReason.PERF_MEASURED, gates, inputs)
-    return None
-
-
-def _op_review(inputs: dict[str, Any]) -> OpDecision | None:
-    """OP_REVIEW → CRITIC_GATE / CANDIDATE_EDIT / OP_PROFILE / REJECT：OT-6。
-
-    OT-7 净收益门已裁撤（10-29 用户：值不值得保留由 agent 在停止准则里自判，
-    机器不复核收益值；申报与读数对不上的夹带归 OT-8 对账兜底）。副作用：此前
-    「agent 明说放弃」的停止动作（rollback_and_stop 等）靠 OT-7 假值兜着进
-    REJECT——门撤了若无显式分支会漏进 CRITIC_GATE，把明说不保留的候选交给
-    审查裁决，故把 stop_condition_eval 的动作词表逐一认领。
-    """
-    gates = {
-        "OT-6": bool(inputs.get("comparison_present"))
-        and bool(inputs.get("stop_verdict_present"))
-        and bool(inputs.get("precision_pass", inputs.get("accuracy_pass", False))),
-    }
-    if not inputs.get("stop_verdict_present"):
-        return None  # 停止准则还没判
-
-    action = inputs.get("stop_action")
-    # refuted 是旧版脚本的词（盘上历史 verdict 仍可能带）；recollect 是外部
-    # 评估器词表的对应词——语义同：假设被证伪，回采集重取
-    if action in ("refuted", "recollect"):
-        return _decision(
-            OP_PROFILE,
-            OpReason.BOUND_REFUTED,
-            gates,
-            inputs,
-            "停止准则申报 refuted/recollect：Bound 假设被证据推翻，"
-            "回到采集重取——不在错的假设上继续试",
-        )
-    if action == "continue":
-        return _decision(CANDIDATE_EDIT, OpReason.NEXT_OP_ROUND, gates, inputs)
-    # agent 自己判了不保留（精度门禁失败、连续无稳定收益、机制耗尽、预算
-    # 上限等负结果申报；rollback_and_next 同义——转次候选）。此前这路靠
-    # OT-7 假值兜着进 REJECT，现在显式认领，脚本 reason 随 detail 入档
-    # （诚实负结果的证据链跟着 REJECT 事件走）
-    if action in ("rollback_and_stop", "rollback_and_next"):
-        reason = str(inputs.get("stop_reason") or "").strip()
-        detail = (
-            f"停止准则申报 {action}：agent 判定不保留本候选"
-            "——回退编辑、记 aborted(candidate)、转次候选"
-        )
-        if reason:
-            detail += f"（{reason}）"
-        return _decision(REJECT, OpReason.REJECT_EXHAUSTED, gates, inputs, detail)
-
-    # 已达停止准则（stop）：结论门禁过了即交审查
-    if not gates["OT-6"]:
-        return _decision(
-            REJECT,
-            OpReason.REJECT_BELOW_THRESHOLD,
-            gates,
-            inputs,
-            "结论门禁未过：缺 comparison.md 或前后精度未全 pass",
-        )
-    return _decision(CRITIC_GATE, OpReason.CONVERGED, gates, inputs)
+        return _decision(CRITIC_GATE, OpReason.PATCH_READY, gates, inputs)
+    return None  # 提交还没发生：会话改-测循环中
 
 
 def _critic_gate(inputs: dict[str, Any]) -> OpDecision | None:
     """CRITIC_GATE → ACCEPT / CANDIDATE_EDIT / REJECT：OT-8。
 
-    **确定性规则优先。** critic 只能在代码门禁已过的候选上行使否决权：OT-6
-    未过时它的 approve 无效（那道门在上一个子状态就把路堵死了，走不到这里）。
-    OT-7 净收益门已裁撤（10-29 用户：保留与否 agent 自判）——申报正收益夹
-    负读数的夹带，由这里对账兜底。
+    **确定性规则优先。** critic 只能在提交门已过的候选上行使否决权：四检查
+    未全过时它的 approve 无效（那道门在上一个子状态就把路堵死了，走不到这里）。
+    申报正收益夹负读数的夹带，由这里对账兜底（OT-7 撤后的诚实性归口）。
 
     **无 verdict 不可进 REDEPLOY**，超时按 reject——拿不到审查结论时默认不合入，
     而不是默认合入。超时在执行器侧即落 reject verdict（critic 执行器契约：
@@ -989,12 +928,7 @@ def _critic_gate(inputs: dict[str, Any]) -> OpDecision | None:
 
 _HANDLERS = {
     OP_BASELINE: _op_baseline,
-    OP_PROFILE: _op_profile,
-    BOUND_ANALYSIS: _bound_analysis,
     CANDIDATE_EDIT: _candidate_edit,
-    OP_ACCURACY: _op_accuracy,
-    OP_PERF: _op_perf,
-    OP_REVIEW: _op_review,
     CRITIC_GATE: _critic_gate,
 }
 
@@ -1132,6 +1066,22 @@ def profile_form_facts(base: Any) -> tuple[bool, bool]:
     return _any_csv(base / "msopprof", epoch), _pipe_csv(base / "msopprof", epoch)
 
 
+def baseline_anchor_facts(base: Any) -> tuple[bool, bool]:
+    """入：``base`` 算子产物目录。出：(scope_present, baseline_present)。
+
+    机器段两锚点（①①③ 收敛后 OP_BASELINE 同段推进）的**唯一取数口**：
+    ``freeze_op_inputs``（冻结侧）与投影（agents/projection——它不经过冻结
+    输入）都从这取。``pending_proposal`` 的基线段与采集段靠这两项分流——
+    基线已齐才有「在等 msopprof_args」可言。投影侧漏传＝pending 读一个没人
+    写的键，采集等待项永不渲染，而基线侧两头互等不报错——正是该函数
+    docstring 记的那种死等。
+    """
+    from pathlib import Path
+
+    base = Path(base)
+    return _nonempty(base / "scope.json"), _any_result(base / "baseline")
+
+
 # ---------------------------------------------------------------- 在等什么
 
 
@@ -1214,21 +1164,21 @@ def last_edit_refusal(
 def pending_proposal(
     inputs: dict[str, Any],
     *,
-    bound_analyzed: bool,
     edit_refusal: dict[str, Any] | None,
 ) -> PendingProposal | None:
     """算出控制面此刻在等哪一条提案。
 
-    入：``inputs`` 阶段级冻结输入（需 ``op_state``、``op_plan``）、``bound_analyzed``
-    初筛任务是否已完成、``edit_refusal`` 本轮最后一笔 agent 起源 op.edit 的拒收
-    （:func:`last_edit_refusal` 取数，无拒收时传 None）。出：:class:`PendingProposal`；
-    无所等待（确定性任务可派）时为 None。
+    入：``inputs`` 阶段级冻结输入（需 ``op_state``、``op_plan``）、``edit_refusal``
+    本轮最后一笔 agent 起源 op.edit 的拒收（:func:`last_edit_refusal` 取数，无
+    拒收时传 None）。出：:class:`PendingProposal`；无所等待（确定性任务可派）
+    时为 None。
 
-    ``bound_analyzed`` 与 ``edit_refusal`` 都做成**必填关键字**而不是从 ``inputs``
-    里取：两个都是任务状态而非产物，不在冻结输入的白名单里，凭空去 ``inputs.get``
-    就是又造一个"读一个没人写的东西"。必填则没有调用方能忘记给——忘给
-    ``edit_refusal``＝CANDIDATE_EDIT 的等待文案退回无条件「等 op.edit」，serial 26
-    实锤那正是 pending 面与提交门互指成环的环点（机器在等它刚拒收过的事）。
+    ``edit_refusal`` 做成**必填关键字**而不是从 ``inputs`` 里取：它是任务状态
+    而非产物，不在冻结输入的白名单里，凭空去 ``inputs.get`` 就是又造一个"读一
+    个没人写的东西"。必填则没有调用方能忘记给——忘给＝CANDIDATE_EDIT 的等待
+    文案退回无条件「提交」，serial 26 实锤那正是 pending 面与提交门互指成环的
+    环点（机器在等它刚拒收过的事）。BOUND_ANALYSIS 撤后 ``bound_analyzed`` 同
+    步退役：初筛判读走会话工具（⑥a），任务状态不再是任何等待分支的输入。
 
     **这是规划器与提示词的共同事实源。** 规划器据它决定"派不派任务"，提示词据它
     渲染"你现在该提什么"。分成两份实现的代价真机付过两次：一次是规划器拦住了而提示词
@@ -1341,119 +1291,105 @@ def pending_proposal(
             missing.append("benchmark_command")
         if not (plan.get("timing_regex") or plan.get("timing_json_field")):
             missing.append("timing_regex 或 timing_json_field（二选一）")
-        if not missing:
-            return None
-        return PendingProposal(
-            action="op.plan",
-            missing=tuple(missing),
-            why=(
-                "基线由控制面跑你给的基准命令再记录，result_saver 只记录不测量。"
-                "没有命令与耗时读法就建不了不可变基线，而后续每一轮都以它为比较基准，"
-                "所以整段算子调优会停在这里"
-            ),
-        )
-
-    if state == OP_PROFILE:
-        # 采集通道自爆窗（#53，真机 r003/r004 实锤）：msopprof 空交付件两连败
-        # ——exit 0 零指标 CSV，EE1003 卡号越界这类病灶只在执行器错误尾行里
-        # （#52 已渲染）。同源纪律：规划器停派与这里的文案都从
-        # ``prof_failure_state`` 的冻结键取
-        if inputs.get("op_prof_window"):
-            tails = tuple(inputs.get("op_prof_tails") or ())
-            shown = (
-                "\n".join(f"    {t}" for t in tails)
-                or "    （失败行未带错误文本）"
-            )
+        if missing:
             return PendingProposal(
                 action="op.plan",
-                missing=("修正后的 msopprof_args（经 op.plan 重提）",),
+                missing=tuple(missing),
                 why=(
-                    "采集命令在同一份 plan 下两连败：这是采集通道自爆，不是"
-                    "候选判决——空交付件（msprof 对坏参数照样退出码 0 且零"
-                    "指标 CSV）再采多少次都一样，控制面停派等你修参数。最近"
-                    "两笔失败的末行：\n"
-                    f"{shown}\n"
-                    "完整输出在该次采集目录（msopprof/ 下按时间戳隔离的子"
-                    "目录）的 msopprof.log。修法：改 msopprof_args 后重提"
-                    " op.plan——新 plan 即新身份，连败账自动清、下一 tick 自动"
-                    "重派。常见病灶是卡号越界（EE1003 Expected [0,2) 一类）："
-                    "msprof 子进程只看得见 run 分到的设备，命令里裸指物理"
-                    "卡号（npu-smi 全机视图里的号）必越界——去掉命令串里的卡号"
-                    "指定（device/环境变量前缀），让子进程用可见域内默认卡。"
-                    "病灶若在 --application 指向的工程文件里，修好后仍须重提"
-                    " op.plan（msopprof_args 任意内容变化即可）——控制面只认"
-                    " plan 变化换身份，改文件不重提则窗不解。确认修不好、要"
-                    "跳过本候选换次候选的：把 tuning_result.json"
-                    "（build_failed=true，九字段按 handoff 契约）写进 "
-                    "round-<轮号>/tuning/ 后 SUBMIT_RESULT 登记，控制面据此转"
-                    "次候选"
+                    "基线由控制面跑你给的基准命令再记录，result_saver 只记录不测量。"
+                    "没有命令与耗时读法就建不了不可变基线，而后续每一轮都以它为比较基准，"
+                    "所以整段算子调优会停在这里"
                 ),
             )
-        # 错通道形态（真机 115 round 2，115 刀）：交付件在而 bound_analyzer 的
-        # 契约输入（PipeUtilization*.csv）不在。同一份 msopprof_args 再采还是
-        # 同一套缺，控制面已停派重采（见 ``_op_profile``）——把它渲染成等待项，
-        # 规划器停派与提示词文案同键同源。修法在参数层，不必改 harness 文件
-        if inputs.get("op_msopprof_present") and not inputs.get(
-            "op_profile_has_pipe_csv"
-        ):
-            return PendingProposal(
-                action="op.plan",
-                missing=("msopprof_args（改走 msprof op CLI）",),
-                why=(
-                    "msopprof 交付件缺 PipeUtilization*.csv——bound_analyzer 的"
-                    "契约输入，缺它初筛做不了。PipeUtilization*.csv 只有"
-                    " msprof op CLI 产出（参数 aic-metrics=PipeUtilization）；"
-                    "torch_npu profiler 只出 ASCEND_PROFILER_OUTPUT 默认套，"
-                    "给它加参数也不产（产出目录带 rank*_ascend_pt 即是走了"
-                    "这条）。这是采集配置问题不是偶发失败：同一份 msopprof_args"
-                    " 再采还是同样的缺，控制面已停派重采。修法：把 msopprof_args"
-                    " 改成 msprof op CLI 的参数列表（含"
-                    " aic-metrics=PipeUtilization）后重提 op.plan——新 plan 落地"
-                    " 即判旧交付件过期并自动重采；基准口径未变，不用重测"
-                ),
-            )
-        if plan.get("msopprof_args"):
-            return None
-        return PendingProposal(
-            action="op.plan",
-            missing=("msopprof_args",),
-            why=(
-                "采集参数由你给、采集由控制面执行（度量主权）。"
-                "msopprof_args 两种形态皆可：`msprof op` 的参数列表（探测本机 "
-                "--help 后照抄 `--flag value` 列表项，控制面原样接在 `msprof op` "
-                "后），或含 command 键的字典（command 给一条完整的 shell 命令行，"
-                "含 env 前缀与 &&，控制面经 bash -c 执行；其余键仅作说明）。"
-                "控制面不替你构造参数——猜错的采集窗口会产出一份看似正常的无用交付件。"
-                "卡号纪律：msprof 子进程只看得见 run 分到的设备，命令里别裸指"
-                "物理卡号（npu-smi 全机视图里的号）——越界时 msprof 照样退出码 0"
-                " 但零产出，看不出坏在哪"
-            ),
-        )
-
-    if state == BOUND_ANALYSIS:
-        # 初筛是确定性的，由协调器直派；初筛完才轮到证据化判定
-        if not bound_analyzed:
-            return None
-        return PendingProposal(
-            action="op.bound_verdict",
-            missing=("bound", "evidence", "confidence"),
-            why=(
-                "初筛只给候选方向；带证据与置信度的判读经 `bound_verdict` 工具"
-                "落盘（四要素：bound、evidence、confidence，可带 counter_evidence）"
-                "——无证据不得先猜瓶颈。初筛没跑过或想重看读数，用 `bound_analyze` "
-                "工具触发（同一次采集下幂等复用，读数在 bound_report.json 里用 "
-                "get_artifact 读）；经 emit_intent 提案 op.bound_verdict 也可达，"
-                "工具与提案落的是同一份 bound.json"
-            ),
-        )
+        # —— 基线锚点已齐时接采集锚点的等待项（原 OP_PROFILE 分支并入：机器段
+        # 两锚点同段，等待面同一段；两个「锚点在等什么」共用本函数，规划器与
+        # 提示词同源）
+        if inputs.get("scope_present") and inputs.get("baseline_present"):
+            # 采集通道自爆窗（#53，真机 r003/r004 实锤）：msopprof 空交付件两连败
+            # ——exit 0 零指标 CSV，EE1003 卡号越界这类病灶只在执行器错误尾行里
+            # （#52 已渲染）。同源纪律：规划器停派与这里的文案都从
+            # ``prof_failure_state`` 的冻结键取
+            if inputs.get("op_prof_window"):
+                tails = tuple(inputs.get("op_prof_tails") or ())
+                shown = (
+                    "\n".join(f"    {t}" for t in tails)
+                    or "    （失败行未带错误文本）"
+                )
+                return PendingProposal(
+                    action="op.plan",
+                    missing=("修正后的 msopprof_args（经 op.plan 重提）",),
+                    why=(
+                        "采集命令在同一份 plan 下两连败：这是采集通道自爆，不是"
+                        "候选判决——空交付件（msprof 对坏参数照样退出码 0 且零"
+                        "指标 CSV）再采多少次都一样，控制面停派等你修参数。最近"
+                        "两笔失败的末行：\n"
+                        f"{shown}\n"
+                        "完整输出在该次采集目录（msopprof/ 下按时间戳隔离的子"
+                        "目录）的 msopprof.log。修法：改 msopprof_args 后重提"
+                        " op.plan——新 plan 即新身份，连败账自动清、下一 tick 自动"
+                        "重派。常见病灶是卡号越界（EE1003 Expected [0,2) 一类）："
+                        "msprof 子进程只看得见 run 分到的设备，命令里裸指物理"
+                        "卡号（npu-smi 全机视图里的号）必越界——去掉命令串里的卡号"
+                        "指定（device/环境变量前缀），让子进程用可见域内默认卡。"
+                        "病灶若在 --application 指向的工程文件里，修好后仍须重提"
+                        " op.plan（msopprof_args 任意内容变化即可）——控制面只认"
+                        " plan 变化换身份，改文件不重提则窗不解。确认修不好、要"
+                        "跳过本候选换次候选的：把 tuning_result.json"
+                        "（build_failed=true，九字段按 handoff 契约）写进 "
+                        "round-<轮号>/tuning/ 后 SUBMIT_RESULT 登记，控制面据此转"
+                        "次候选"
+                    ),
+                )
+            # 错通道形态（真机 115 round 2，115 刀）：交付件在而 bound_analyzer 的
+            # 契约输入（PipeUtilization*.csv）不在。同一份 msopprof_args 再采还是
+            # 同一套缺，控制面已停派重采——把它渲染成等待项，规划器停派与提示词
+            # 文案同键同源。修法在参数层，不必改 harness 文件
+            if inputs.get("op_msopprof_present") and not inputs.get(
+                "op_profile_has_pipe_csv"
+            ):
+                return PendingProposal(
+                    action="op.plan",
+                    missing=("msopprof_args（改走 msprof op CLI）",),
+                    why=(
+                        "msopprof 交付件缺 PipeUtilization*.csv——bound_analyzer 的"
+                        "契约输入，缺它初筛做不了。PipeUtilization*.csv 只有"
+                        " msprof op CLI 产出（参数 aic-metrics=PipeUtilization）；"
+                        "torch_npu profiler 只出 ASCEND_PROFILER_OUTPUT 默认套，"
+                        "给它加参数也不产（产出目录带 rank*_ascend_pt 即是走了"
+                        "这条）。这是采集配置问题不是偶发失败：同一份 msopprof_args"
+                        " 再采还是同样的缺，控制面已停派重采。修法：把 msopprof_args"
+                        " 改成 msprof op CLI 的参数列表（含"
+                        " aic-metrics=PipeUtilization）后重提 op.plan——新 plan 落地"
+                        " 即判旧交付件过期并自动重采；基准口径未变，不用重测"
+                    ),
+                )
+            if not plan.get("msopprof_args"):
+                return PendingProposal(
+                    action="op.plan",
+                    missing=("msopprof_args",),
+                    why=(
+                        "采集参数由你给、采集由控制面执行（度量主权）。"
+                        "msopprof_args 两种形态皆可：`msprof op` 的参数列表（探测本机 "
+                        "--help 后照抄 `--flag value` 列表项，控制面原样接在 `msprof op` "
+                        "后），或含 command 键的字典（command 给一条完整的 shell 命令行，"
+                        "含 env 前缀与 &&，控制面经 bash -c 执行；其余键仅作说明）。"
+                        "控制面不替你构造参数——猜错的采集窗口会产出一份看似正常的无用交付件。"
+                        "卡号纪律：msprof 子进程只看得见 run 分到的设备，命令里别裸指"
+                        "物理卡号（npu-smi 全机视图里的号）——越界时 msprof 照样退出码 0"
+                        "且零指标 CSV，看不出来坏了。这半段建好之前控制面不会放行"
+                        "改-测会话"
+                    ),
+                )
+        return None
 
     if state == CANDIDATE_EDIT:
-        # 拒收感知（#56，serial 26 实锤）：op.edit 的指纹校验在会话结束后的派发层
-        # 才跑，被拒会话读不到自己的拒绝，读它的只有下一段会话。此处若仍无条件说
-        # 「等 op.edit」，下段会话照「控制面此刻在等什么」行动就是重提——机器在
-        # 等它刚拒收过的事，pending 面与提交门互指成环。有拒收在案时改说：先按
-        # 拒绝文案的指引重测刷新读数再提。原因文本不在此复述——失败提案节与这里
-        # 是同一份事实的两个渲染面，复制文本才是第二事实源。
+        # 会话主循环渲染（③）：本段是 agent 的主场——改-测循环在一场内完成，
+        # op.edit 即提交。等待面不再说「等 op.edit」而说「这场会话怎么打」：
+        # 控制面等的不是一条提案，是会话把自己的循环跑完再交提交物。
+        # 拒收感知（#56，serial 26 实锤）的 lead 原样保留：op.edit 的提交校验在
+        # 派发层跑，被拒会话读不到自己的拒绝，读它的只有下一段会话。有拒收在案
+        # 时改说：先按拒绝文案的指引重测刷新读数再提。原因文本不在此复述——
+        # 失败提案节与这里是同一份事实的两个渲染面，复制文本才是第二事实源。
         refusal_lead = ""
         if isinstance(edit_refusal, dict) and edit_refusal.get("error"):
             refusal_lead = (
@@ -1465,31 +1401,35 @@ def pending_proposal(
         # 改的却是单个 kernel，直接提 diff 走完精度/性能，收益淹在 E2E 噪声里
         # 白烧一轮（且当时方向语义也是错的）。自动拨回只在 agent 重提 plan 时触发，
         # 没人提就永远不发生——把"先核口径"写进等什么，就是让这条判断发生在
-        # 每一次 op.edit 之前。
+        # 每一次提交之前。
         return PendingProposal(
             action="op.edit",
-            missing=("diff", "variable"),
+            missing=(
+                "diff",
+                "variable",
+                "与工作树同指纹的精度 pass 记录与 perf 读数（先测后提）",
+                "机制清单收口（remaining 清空、exhausted 带证据）",
+            ),
             why=(
                 refusal_lead
-                + "机制选择与改动全是判断类，控制面不替你改代码；单变量那一项另记。"
-                "**提 diff 前先核一眼口径**：scope 冻的基准若是 E2E 整网读数而本轮"
+                + "本段是你的会话主场：改-测循环在一场内完成——改工程树"
+                "（写入非优化改动的文件会混进 diff 与回退范围）→ `run_test` 测"
+                "（先 accuracy 后 perf，读数落盘后用 get_artifact 读）→ 自判："
+                "有收益空间就加改再测，无收益就回退换机制。机制穷尽且无收益可保留"
+                "的诚实负结果，写 tuning_result.json（converged=false，九字段按"
+                " handoff 契约）后 SUBMIT_RESULT 登记收口申报，不吃硬拒收。\n"
+                "op.edit 即提交：控制面从工作树收 diff（先测后提——提交物须自带"
+                "与本次改动同指纹的精度 pass 记录与 perf 读数，缺半边拒收并指路"
+                " run_test；机制清单须收口——remaining_mechanisms 清空、"
+                "exhausted_mechanisms 每条带证据，经 op.plan 重提收口）。提交门"
+                "过＝候选登记、无中间态直达审查；批不批、何时批归你自判——机器"
+                "只核验提交物。单变量那一项另记，便于事后核「这一轮改了什么」。\n"
+                "**提交前先核一眼口径**：scope 冻的基准若是 E2E 整网读数而本轮"
                 "改的是单个 kernel，先重提 op.plan 换算子级 microbench 口径"
                 "（benchmark_command 换算子级 harness；读数是耗时/µs 则方向缺省即对，"
                 "是吞吐/带宽必须显式 timing_direction=higher）——换了口径控制面"
-                "自动拨回重测基线，新基线落盘后再回来提本条；E2E 读数对单 kernel "
+                "自动拨回重测基线，新基线落盘后再回来提交；E2E 读数对单 kernel "
                 "改动太钝，收益会淹在噪声里白烧一轮"
-            ),
-        )
-
-    if state == OP_ACCURACY:
-        if plan.get("accuracy_command"):
-            return None
-        return PendingProposal(
-            action="op.plan",
-            missing=("accuracy_command", "accuracy_covers"),
-            why=(
-                "容差只能来自工程现有测试，控制面不替你构造精度命令。"
-                "缺它精度那一步不会被规划，而算子级收益判不了"
             ),
         )
 

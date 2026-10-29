@@ -158,7 +158,7 @@ def seed(tmp_path: Path, *, baseline_us: float | None = 100.0, rounds=()) -> Pat
 def test_latest_result_is_found_for_baseline_and_round(tmp_path):
     """前后两份 result 的路径都能取到——它们是对比报告的入参。"""
     base = seed(tmp_path, rounds=[(1, 80.0, "pass")])
-    inputs = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)
+    inputs = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=1)
     assert inputs["op_baseline_result"].endswith("baseline_event_20261021T010000Z.json")
     assert inputs["op_after_result"].endswith("round1_event_20261021T020001Z.json")
 
@@ -167,7 +167,7 @@ def test_latest_result_picks_the_newest_by_timestamp(tmp_path):
     """同一 variant 多次落盘时取最新一份——文件名里带 UTC 时间戳，字典序即时间序。"""
     base = seed(tmp_path, rounds=[(1, 80.0, "pass")])
     result(base / "baseline" / "baseline_event_20261021T030000Z.json", "baseline", 95.0)
-    inputs = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)
+    inputs = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=1)
     assert inputs["op_baseline_result"].endswith("20261021T030000Z.json")
 
 
@@ -177,7 +177,7 @@ def test_perf_marker_is_not_mistaken_for_a_result(tmp_path):
     (base / "rounds" / "1" / "perf.json").write_text(
         json.dumps({"measured": True}), encoding="utf-8"
     )
-    inputs = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)
+    inputs = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=1)
     assert "perf.json" not in inputs["op_after_result"]
 
 
@@ -188,7 +188,7 @@ def test_missing_results_leave_the_keys_absent(tmp_path):
     空串会让"没测到"在日志与事件里看起来像"测到了一个空路径"。
     """
     base = seed(tmp_path, baseline_us=None)
-    inputs = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)
+    inputs = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=1)
     assert "op_baseline_result" not in inputs
     assert "op_after_result" not in inputs
 
@@ -273,7 +273,7 @@ def test_iteration_state_reads_the_direction_from_the_scope(tmp_path):
     (base / "scope.json").write_text(
         json.dumps({"timing_direction": "higher"}), encoding="utf-8"
     )
-    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+    state = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=1)[
         "op_iteration_state"
     ]
     assert state["goal"]["direction"] == "higher"
@@ -308,7 +308,7 @@ def test_iteration_state_matches_the_script_schema(tmp_path):
     它不是可信的契约来源。
     """
     base = seed(tmp_path, rounds=[(1, 80.0, "pass")])
-    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+    state = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=1)[
         "op_iteration_state"
     ]
     assert set(state) >= {
@@ -329,7 +329,7 @@ def test_iteration_state_lists_every_round_so_far(tmp_path):
     脚本的"连续 N 轮无收益"规则要按轮次连续性判，只给最后一轮它永远不触发。
     """
     base = seed(tmp_path, rounds=[(1, 98.0, "pass"), (2, 70.0, "pass")])
-    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=2)[
+    state = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=2)[
         "op_iteration_state"
     ]
     assert [r["round"] for r in state["rounds"]] == [1, 2]
@@ -345,7 +345,7 @@ def test_iteration_state_carries_absolute_readings_and_speedup(tmp_path):
     改动。speedup 恒为"正数=改善"，与方向无关。
     """
     base = seed(tmp_path, rounds=[(1, 120.0, "pass")])
-    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+    state = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=1)[
         "op_iteration_state"
     ]
     assert state["baseline_us"] == 100.0
@@ -363,7 +363,7 @@ def test_unmeasured_precision_is_none_not_pass(tmp_path):
     """
     base = seed(tmp_path, rounds=[])
     (base / "rounds" / "1").mkdir(parents=True)
-    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+    state = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=1)[
         "op_iteration_state"
     ]
     assert state["rounds"][0]["precision"] is None
@@ -372,7 +372,7 @@ def test_unmeasured_precision_is_none_not_pass(tmp_path):
 def test_failed_precision_is_reported_as_fail(tmp_path):
     """精度未通过时写 fail——脚本据它走硬门禁。"""
     base = seed(tmp_path, rounds=[(1, 80.0, "fail")])
-    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+    state = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=1)[
         "op_iteration_state"
     ]
     assert state["rounds"][0]["precision"] == "fail"
@@ -396,7 +396,7 @@ def test_suite_error_precision_is_none_not_fail(tmp_path):
         json.dumps({"tuning": {"accuracy_suite_error_codes": [3]}}),
         encoding="utf-8",
     )
-    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=2)[
+    state = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=2)[
         "op_iteration_state"
     ]
     assert state["rounds"][0]["precision"] is None
@@ -414,7 +414,7 @@ def test_undeclared_codes_keep_the_failed_verdict_in_the_stop_state(tmp_path):
     record = json.loads(accuracy.read_text(encoding="utf-8"))
     record["exit_code"] = 3
     accuracy.write_text(json.dumps(record), encoding="utf-8")
-    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=2)[
+    state = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=2)[
         "op_iteration_state"
     ]
     assert state["rounds"][0]["precision"] == "fail"
@@ -427,7 +427,7 @@ def test_empty_mechanism_lists_do_not_trigger_exhaustion(tmp_path):
     ``MAX_EDIT_ROUNDS`` 兜住，不靠这条规则。
     """
     base = seed(tmp_path, rounds=[(1, 80.0, "pass")])
-    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+    state = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=1)[
         "op_iteration_state"
     ]
     assert state["candidates"] == {"remaining": [], "exhausted": []}
@@ -441,7 +441,7 @@ def test_iteration_state_carries_the_explicit_goal_into_the_stop_state(tmp_path)
     """
     base = seed(tmp_path, rounds=[(1, 80.0, "pass")])
     state = om.freeze_op_inputs(
-        base, op_state=om.OP_REVIEW, edit_round=1, extra={"op_stop_goal_pct": 20.0}
+        base, op_state=om.CRITIC_GATE, edit_round=1, extra={"op_stop_goal_pct": 20.0}
     )["op_iteration_state"]
     assert state["goal"]["goal_pct"] == 20.0
 
@@ -456,7 +456,7 @@ def test_iteration_state_treats_nonpositive_or_nonnumeric_goal_as_unset(tmp_path
     """
     base = seed(tmp_path, rounds=[(1, 80.0, "pass")])
     state = om.freeze_op_inputs(
-        base, op_state=om.OP_REVIEW, edit_round=1, extra={"op_stop_goal_pct": goal}
+        base, op_state=om.CRITIC_GATE, edit_round=1, extra={"op_stop_goal_pct": goal}
     )["op_iteration_state"]
     assert state["goal"]["goal_pct"] is None
 
@@ -515,7 +515,7 @@ def test_a_relanded_edit_orphans_the_rounds_earlier_measurement(tmp_path):
         json.dumps({"variable": "后来的机制", "untracked_not_in_diff": []}),
         encoding="utf-8",
     )
-    inputs = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)
+    inputs = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=1)
     # 扁平事实：章对不上即视同"该编辑未被测过"——键缺席，门禁走重派分支
     assert "accuracy_pass" not in inputs
     assert "perf_measured" not in inputs
@@ -535,7 +535,7 @@ def test_an_unstamped_measurement_from_an_older_build_is_not_trusted(tmp_path):
         json.dumps({"pass": True, "exit_code": 0}), encoding="utf-8"
     )
     (round1 / "perf.json").write_text(json.dumps({"measured": True}), encoding="utf-8")
-    inputs = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)
+    inputs = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=1)
     assert "accuracy_pass" not in inputs and "perf_measured" not in inputs
 
 
@@ -1002,7 +1002,7 @@ def test_mechanism_lists_reach_the_stop_criterion_state(tmp_path):
     )
     base = run_dir / "round-1" / "tuning" / OP
     (base / "baseline").mkdir(parents=True, exist_ok=True)
-    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+    state = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=1)[
         "op_iteration_state"
     ]
     assert state["candidates"] == {
@@ -1037,7 +1037,7 @@ def test_hardware_limit_evidence_reaches_the_stop_criterion_state(tmp_path):
     _, run_dir = plan_task(tmp_path, hardware_limit_evidence=evidence)
     base = run_dir / "round-1" / "tuning" / OP
     (base / "baseline").mkdir(parents=True, exist_ok=True)
-    state = om.freeze_op_inputs(base, op_state=om.OP_REVIEW, edit_round=1)[
+    state = om.freeze_op_inputs(base, op_state=om.CRITIC_GATE, edit_round=1)[
         "op_iteration_state"
     ]
     assert state["hardware_limit_evidence"] == evidence
@@ -2561,86 +2561,7 @@ def test_locate_requires_the_source_of_the_shapes(tmp_path):
 # ------------------------------------------------- 结论类产物的纪元章
 #
 # 完成记录与产物脱钩的死锁（b24d4d3 真机）修在派发门与转移门两处，键控章由
-# 执行器落盘：stop_eval 盖状态摘要（换轮/重测即失配），critic 盖编辑轮次。
-
-
-def test_stop_eval_stamps_the_state_it_judged(tmp_path):
-    """verdict 落盘时盖上 state_sha256 与 edit_round——freeze 按它对账。"""
-    from msagent.tuner_orchestrator.executors import operator as op_exec
-    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
-    from msagent.tuner_orchestrator.phases import op_machine as om
-    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
-
-    run_dir = tmp_path / "tuner-demo"
-    tuning = run_dir / "round-1" / "tuning" / OP
-    tuning.mkdir(parents=True)
-    scripts = RecordingBenchScripts()
-    scripts.behaviors["stop_condition_eval.py"] = lambda args, output_path: (
-        json.dump({"action": "continue", "reason": "带内"}, Path(output_path).open("w")),
-        (0, "", ""),
-    )[1]
-    deps = ExecutorDeps(run_dir=run_dir, scripts=scripts)
-    state = {"rounds": [{"round": 1, "delta_pct": -3.1}]}
-    task = Task(
-        task_id="t",
-        kind="op.stop_eval",
-        params={"op": OP, "state": state, "edit_round": 2},
-    )
-
-    result = op_exec.stop_eval(RunnerContext(task=task, run_dir=run_dir), deps)
-    assert result.ok, result.error
-    verdict = json.loads((tuning / "stop_verdict.json").read_text(encoding="utf-8"))
-    assert verdict["action"] == "continue"  # 脚本结论原样保留
-    assert verdict["state_sha256"] == om.state_digest(state)
-    assert verdict["edit_round"] == 2
-
-
-def test_stop_eval_materializes_run_level_stop_conditions(tmp_path):
-    """run 级 stop_conditions 物化成配置文件走 --config；不传则一个字都不加。
-
-    采信开关由人按 run 决定（handlers 从 context.params 透传到这里），默认值
-    就是"仅记录"——不在这里替人开任何开关。
-    """
-    from msagent.tuner_orchestrator.executors import operator as op_exec
-    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
-    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
-
-    run_dir = tmp_path / "tuner-demo"
-    tuning = run_dir / "round-1" / "tuning" / OP
-    tuning.mkdir(parents=True)
-    seen: list[list[str]] = []
-
-    def fake_stop_eval(args, output_path):
-        seen.append(list(args))
-        json.dump({"action": "continue", "reason": "带内"}, Path(output_path).open("w"))
-        return 0, "", ""
-
-    scripts = RecordingBenchScripts()
-    scripts.behaviors["stop_condition_eval.py"] = fake_stop_eval
-    deps = ExecutorDeps(run_dir=run_dir, scripts=scripts)
-    state = {"rounds": [{"round": 1, "delta_pct": -3.1}]}
-
-    # 不给 run 级配置：argv 里不得出现 --config（默认仅记录）
-    task = Task(task_id="t1", kind="op.stop_eval", params={"op": OP, "state": state})
-    assert op_exec.stop_eval(RunnerContext(task=task, run_dir=run_dir), deps).ok
-    assert "--config" not in seen[0]
-
-    # 给了：物化成 tuning/<op>/stop_config.json 并接 --config（脚本与默认值深合并）
-    task = Task(
-        task_id="t2",
-        kind="op.stop_eval",
-        params={
-            "op": OP,
-            "state": state,
-            "stop_conditions": {"hardware_limit_evidence": True},
-        },
-    )
-    assert op_exec.stop_eval(RunnerContext(task=task, run_dir=run_dir), deps).ok
-    config_flag = seen[1].index("--config")
-    assert seen[1][config_flag + 1] == str(tuning / "stop_config.json")
-    assert json.loads(
-        (tuning / "stop_config.json").read_text(encoding="utf-8")
-    ) == {"stop_conditions": {"hardware_limit_evidence": True}}
+# 执行器落盘：critic 盖编辑轮次（stop_eval 随派发退役，章与消费一并撤）。
 
 
 def test_critic_stamps_its_edit_round(tmp_path):

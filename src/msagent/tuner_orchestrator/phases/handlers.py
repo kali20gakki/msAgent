@@ -513,11 +513,11 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
     plan = context.inputs.get("op_plan") or {}
     base = {"op": op, "round_no": context.round_no}
 
-    if state == om.OP_BASELINE and (
-        not context.done("op.baseline")
-        or context.inputs.get("op_baseline_stale")
-        or not context.inputs.get("op_baseline_result")
-    ):
+    if state == om.OP_BASELINE:
+        # 机器段两锚点同段（①③收敛）：基线（op.baseline）与采集（op.msopprof）
+        # 都在本分支派。判定节（``om._op_baseline``）四门全过才放行进会话段，
+        # 派发面按「哪个锚点缺派哪个」分岔——完成判据与判定同一组键（freeze
+        # 落、白名单放行），不在此另立一套
         # ``done("op.baseline")`` 之外还有第二道门：**基线口径与当前提案脱节时重测**。
         # 提案换了基准命令、读数字段或收益方向后，旧基线对后续每一步都是错的量尺
         # ——拿吞吐当耗时判收益，符号整个颠倒，而每一步都不报错。``done()`` 只记
@@ -529,13 +529,10 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         # 与 scope 的口径四件套，看不见"读数文件还在不在"。旧口径的量尺被下架
         # （归档或误删）而 scope 还在且口径一致时，前两道门都放行——机器停在
         # OP_BASELINE 空等一个永远不会来的迁移，而谁都不报错。
-        # **基准命令未提案时不派基线**，与采集、精度那两步同一条规则：参数由提案给
-        # 的动作，参数没到就不该派——派了也只是把同一个必然失败重复到失败上限。
-        #
-        # 这处对称性是我漏的：写这段时基线还不需要提案参数（当时以为 result_saver
-        # 会自己测），改成"先跑基准命令再记录"之后它就需要了，而这个判断没跟着加。
-        # 真机表现是进 OPERATOR_TUNING 后 op.baseline 连失败 4 次然后阻塞，而那
-        # 4 次全都不可能成功——agent 根本还没被调起提 op.plan。
+        # **基准命令未提案时不派基线**，与采集同一条规则：参数由提案给的动作，
+        # 参数没到就不该派——派了也只是把同一个必然失败重复到失败上限。真机实锤：
+        # 进 OPERATOR_TUNING 后 op.baseline 连失败 4 次然后阻塞，而那 4 次全都
+        # 不可能成功——agent 根本还没被调起提 op.plan。
         #
         # 判断本身在 ``om.pending_proposal``：**提示词渲染"你现在该提什么"读的是
         # 同一个函数**。此前这里拦住了而提示词没说在等什么，于是 agent 取了一遍
@@ -545,7 +542,6 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         if (
             om.pending_proposal(
                 context.inputs,
-                bound_analyzed=False,
                 edit_refusal=om.last_edit_refusal(
                     context.store,
                     phase=context.phase,
@@ -555,6 +551,41 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
             is not None
         ):
             return []  # 规划不出 → 混合通道据此调起 agent 提 op.plan
+        if (
+            context.done("op.baseline")
+            and not context.inputs.get("op_baseline_stale")
+            and context.inputs.get("op_baseline_result")
+        ):
+            # —— 采集锚点（原 OP_PROFILE 派发并入）。重试门只数这份代码判定的
+            # 成功：旧代码把"退 0 无 CSV"记成功又被复用三次，四行存量永远顶死
+            # 上限为 2 的门——修复装上后一次都派不出去
+            attempts = context.count_since_code("op.msopprof")
+            if attempts > int(context.inputs.get("op_profile_retries") or 0):
+                return []
+            # msopprof 采的是服务进程的算子数据，服务不在就没有可采的对象
+            restart = _ensure_service(context)
+            if restart is not None:
+                return [restart]
+            return [
+                context.task(
+                    "op.msopprof",
+                    {
+                        **base,
+                        "args": plan["msopprof_args"],
+                        "mode": plan.get("mode"),
+                        # 采集身份章（#53）：冻结侧同一份（``om.prof_failure_state``
+                        # 算出、经 ``_OP_PLANNER_KEYS`` 白名单到派发层）——失败行按
+                        # 它归连败账，改 msopprof_args 重提即换章清账。执行器不消费
+                        # 它，纯审计键
+                        "prof_gauge": context.inputs.get("op_prof_gauge"),
+                        # 基线与采集共用同一组执行约束：工作目录与可见卡不能只在
+                        # 一条路径上设——漏的那条正是不会被注意到的那条
+                        "cwd": plan.get("work_dir") or _repo_root(context),
+                        "npu_devices": _npu_devices(context),
+                    },
+                    resources=["npu"],
+                )
+            ]
         # 基准命令打在推理服务上，服务不在时它只会以"命令失败"收场——先确保存活
         restart = _ensure_service(context)
         if restart is not None:
@@ -597,169 +628,19 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
             )
         ]
 
-    if state == om.OP_PROFILE:
-        # 采集参数由提案给出；没有就先让 agent 提 op.plan，不替它构造
-        if (
-            om.pending_proposal(
-                context.inputs,
-                bound_analyzed=False,
-                edit_refusal=om.last_edit_refusal(
-                    context.store,
-                    phase=context.phase,
-                    round_no=context.round_no,
-                ),
-            )
-            is not None
-        ):
-            return []
-        # 重试门只数这份代码判定的成功：旧代码把"退 0 无 CSV"记成功又被复用
-        # 三次，四行存量永远顶死上限为 2 的门——修复装上后一次都派不出去
-        attempts = context.count_since_code("op.msopprof")
-        if attempts <= int(context.inputs.get("op_profile_retries") or 0):
-            # msopprof 采的是服务进程的算子数据，服务不在就没有可采的对象
-            restart = _ensure_service(context)
-            if restart is not None:
-                return [restart]
-            return [
-                context.task(
-                    "op.msopprof",
-                    {
-                        **base,
-                        "args": plan["msopprof_args"],
-                        "mode": plan.get("mode"),
-                        # 采集身份章（#53）：冻结侧同一份（``om.prof_failure_state``
-                        # 算出、经 ``_OP_PLANNER_KEYS`` 白名单到派发层）——失败行按
-                        # 它归连败账，改 msopprof_args 重提即换章清账。执行器不消费
-                        # 它，纯审计键
-                        "prof_gauge": context.inputs.get("op_prof_gauge"),
-                        # 重采这条分支与首采共用同一组执行约束：工作目录与可见卡
-                        # 不能只在一条路径上设——漏的那条正是不会被注意到的那条
-                        "cwd": plan.get("work_dir") or _repo_root(context),
-                        "npu_devices": _npu_devices(context),
-                    },
-                    resources=["npu"],
-                )
-            ]
-        return []
-
-    if state == om.BOUND_ANALYSIS:
-        # 初筛是确定性的；证据与置信度由 op.bound_verdict 提案补齐
-        if not context.done("op.bound_analyze"):
-            return [context.task("op.bound_analyze", base)]
-        return []
-
     if state == om.CANDIDATE_EDIT:
-        return []  # 机制选择与写 patch 全是判断类，交提案
+        # 会话主循环段（③）：改-测循环一场内完成（改工程树 → run_test 测 → 自判
+        # → op.edit 提交），机器在此无确定性任务可派——测量经会话的 run_test 工具
+        # 触发（thin-trigger），Bound 判读经 ⑥a 会话工具，机器只等提交物
+        return []
 
-    if state == om.OP_ACCURACY and not (
-        # 完成记录须有产物背书：转移门看 ``accuracy_pass``（产物在不在），派发门
-        # 此前却只看任务表——口径拨回把旧 rounds/ 归档后，记录还在、产物没了，
-        # 机器停在 OP_ACCURACY 既不派也不走（真机 r13/r14 即如此空转）。
-        # ``op_accuracy_pass`` 是它的白名单别名（``_op_facts`` 落）
-        context.done("op.accuracy")
-        and context.inputs.get("op_accuracy_pass") is not None
-    ):
-        command = plan.get("accuracy_command")
-        if (
-            om.pending_proposal(
-                context.inputs,
-                bound_analyzed=False,
-                edit_refusal=om.last_edit_refusal(
-                    context.store,
-                    phase=context.phase,
-                    round_no=context.round_no,
-                ),
-            )
-            is not None
-        ):
-            return []  # 容差只能来自工程现有测试，不替它构造命令
-        # 精度全集打在同一条推理服务上（真机 27B 第二次假 pass：op.accuracy
-        # 直派比 service.start 早 3 个事件——origin=coordinator 的 resume 直派，
-        # warmup 全灭时 aisbench 外壳照样退出码 0，判读层再准也是对着空转的
-        # 外壳出结论）。与基准/采集/性能同一条"先确保服务"纪律。注意它只管
-        # "活着"这半：改动态 cann-src/ops-nn 要 build+install+重启才生效，
-        # 服务活着但载着旧 kernel 时测的仍是旧货——那一半靠 agent 侧的
-        # 重部署交接纪律，控制面看不见 build 是否发生
-        restart = _ensure_service(context)
-        if restart is not None:
-            return [restart]
-        return [
-            context.task(
-                "op.accuracy",
-                {
-                    **base,
-                    "edit_round": edit_round,
-                    "command": command,
-                    # 精度读法同源传下（plan 冻结的 accuracy_regex）：给了它，
-                    # 精度结论按"退出码 0 且输出命中读数"双重判据收——退出码
-                    # 是外壳的不是结论的，服务未起时外壳照样 0（真机 27B 假 pass）
-                    "accuracy_regex": plan.get("accuracy_regex"),
-                    # 套件自爆退出码同源传下（#50，真机 1.95 r27）：这些码表示
-                    # 套件自身错误＝测量无效，执行器撞码判任务失败不落精度结论
-                    # ——不传的话套件自爆会被记成 accuracy_pass=false 照走
-                    # ACCURACY_FAIL_RETRY，烧 edit_round 逼换机制而机制从未被测过。
-                    # 取冻结事实里的 ``op_suite_error_codes``（om.suite_error_codes
-                    # 的合并口径：plan 优先、config 回退）而非直读 plan——冻结侧
-                    # 无效化判定吃的就是它，两侧各读各的会漂成两个口径
-                    "accuracy_suite_error_codes": context.inputs.get(
-                        "op_suite_error_codes"
-                    ),
-                    # 精度测试路径通常相对工程仓根；不给 cwd 的话 pytest 在控制面的
-                    # 工作目录里跑，找不到那个文件而表现为"测试失败"
-                    "cwd": plan.get("work_dir") or _repo_root(context),
-                    "npu_devices": _npu_devices(context),
-                },
-                resources=["npu"],
-            )
-        ]
-
-    if state == om.OP_PERF and not (
-        # 与 op.accuracy 同一条产物背书：perf.json 随 rounds/ 归档或轮次翻新后，
-        # 旧成功记录不再顶门（本次 run 的 op.perf 只有失败记录没踩到，重入必踩）。
-        # ``op_perf_measured`` 是 perf_measured 的白名单别名
-        context.done("op.perf")
-        and context.inputs.get("op_perf_measured")
-    ):
-        # 与基准/采集/精度同一条"等提案"门，而这里曾是唯一没有门的派发分支：
-        # op.perf 的基准命令来自 scope（提案冻结）、工作目录来自 plan，内容被
-        # 执行器拒收时（卡钉门等）重派只会重复同一个失败。真机四连败熔断、
-        # 每次 --unblock 再烧一次，就是没有门的硬派——拒收事实在
-        # ``om.pending_proposal`` 的首分支，与提示词同源
-        if (
-            om.pending_proposal(
-                context.inputs,
-                bound_analyzed=False,
-                edit_refusal=om.last_edit_refusal(
-                    context.store,
-                    phase=context.phase,
-                    round_no=context.round_no,
-                ),
-            )
-            is not None
-        ):
-            return []
-        # 性能复测走同一条基准命令，同一条"先确保服务"的纪律
-        restart = _ensure_service(context)
-        if restart is not None:
-            return [restart]
-        return [
-            context.task(
-                "op.perf",
-                {
-                    **base,
-                    "edit_round": edit_round,
-                    "cwd": plan.get("work_dir") or _repo_root(context),
-                    "npu_devices": _npu_devices(context),
-                },
-                resources=["npu"],
-            )
-        ]
-
-    if state == om.OP_REVIEW:
-        # 对比报告键控在它量的那两份 result 上：``after_result`` 路径内嵌编辑轮次
-        # 与时间戳，翻轮或同轮重测都会换文件，旧记录对不上即重出。多轮编辑是
-        # MAX_EDIT_ROUNDS=8 的主路径——不键控的话第二轮起机器会拿着第一轮的
-        # comparison 直接判
+    if state == om.CRITIC_GATE:
+        # 对比报告先于审查（原 OP_REVIEW 的 delta 段随④并入，stop_eval 机器复跑
+        # 退役——停止判定归 agent 自判）：critic 审的是 diff 与读数的对账
+        # （OT-8），comparison.md 是它的契约输入。对比键控在它量的那两份
+        # result 上：``after_result`` 路径内嵌编辑轮次与时间戳，翻轮或同轮重测
+        # 都会换文件，旧记录对不上即重出。多轮编辑是 MAX_EDIT_ROUNDS=8 的
+        # 主路径——不键控的话第二轮起机器会拿着第一轮的 comparison 直接判
         baseline_result = context.inputs.get("op_baseline_result")
         after_result = context.inputs.get("op_after_result")
         delta_done = context.done_with(
@@ -778,42 +659,18 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                         },
                     )
                 ]
-            return []  # 两份 result 还没齐：等，不造
-        # 停止准则跟着对比走：对比重算过，旧 verdict 就不是这份量测的结论
-        # （verdict 文件本身也盖了状态摘要章，转移门同源键控——见 freeze）。
-        # 派发门同样要产物背书：多轮编辑同住一个 round_no，``done`` 只知道
-        # "本阶段本轮成功过"——只认记录的话，第二轮起旧记录把重判顶住，转移门
-        # 等重判、这里不派，机器死锁在 OP_REVIEW（verdict 损坏亦然）
+            return []  # 两份 result 还没齐：等，不造（读数由会话 run_test 落）
         if not (
-            context.done("op.stop_eval")
-            and context.inputs.get("op_stop_verdict_present")
+            context.done_with(
+                # critic 的结论属于某一轮的 comparison——翻轮后旧 verdict 不顶门，重审
+                "op.critic", {"edit_round": edit_round}
+            )
+            # 记录之外还要产物在：critic.json 损坏时记录对不上账，只认记录会让
+            # 转移门（critic_present 键控）等重审、这里不派——两头互等死锁
+            and context.inputs.get("op_critic_present")
         ):
-            return [
-                context.task(
-                    "op.stop_eval",
-                    {
-                        **base,
-                        "edit_round": edit_round,
-                        "state": context.inputs.get("op_iteration_state") or {},
-                        # 停止准则的采信开关走 run 级参数（与 config/npu_devices
-                        # 同一先例）：硬件上限证据默认仅记录不终止，由人按 run
-                        # 决定是否采信——提案不能自证收手
-                        "stop_conditions": context.params.get("stop_conditions"),
-                    },
-                )
-            ]
+            return [context.task("op.critic", {**base, "edit_round": edit_round})]
         return []
-
-    if state == om.CRITIC_GATE and not (
-        context.done_with(
-            # critic 的结论属于某一轮的 comparison——翻轮后旧 verdict 不顶门，重审
-            "op.critic", {"edit_round": edit_round}
-        )
-        # 记录之外还要产物在：critic.json 损坏时记录对不上账，只认记录会让
-        # 转移门（critic_present 键控）等重审、这里不派——与 stop_eval 同款死锁
-        and context.inputs.get("op_critic_present")
-    ):
-        return [context.task("op.critic", {**base, "edit_round": edit_round})]
 
     return []
 

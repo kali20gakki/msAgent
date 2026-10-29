@@ -1959,6 +1959,42 @@ def test_auto_agent_needs_both_switch_and_runner(tmp_path):
         coordinator.close()
 
 
+def test_manual_redeploy_does_not_wake_the_agent(tmp_path):
+    """manual/dry-run 回灌不调会话——交接给 AI 的活它没有工具干（115 [805] 实锤）。
+
+    cann_builtin 等来源的回灌是六步人工活（编译、装包、重启、三验全是 shell
+    物理活）；执行器已判 dry_run/manual_required（不写 redeploy_result.json，
+    metrics 里记 ``dry_run``），而 AI 会话的工具面没有 shell/装包/服务通道——
+    产物三验（全真才 effective_verified=true）超出口头推理可得，调起只会空转
+    到步限（真机 serial 1：200 步零 intent 爆 GraphRecursionError，8 分钟
+    白烧）。manual 语义的「人工」指真人：闸拦下调起，直接停泊人工接管。
+    """
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        coordinator.machine.state.phase = pm.REDEPLOY
+        coordinator.store.insert_task(
+            {
+                "task_id": "t1",
+                "kind": "redeploy.execute",
+                "phase": pm.REDEPLOY,
+                "round_no": 1,
+                "state": "succeeded",
+                "idempotency_key": "t1",
+            }
+        )
+        coordinator.store.record_task_metrics(
+            "t1", {"dry_run": True, "manual_required": True}
+        )
+        outcome = coordinator.tick()
+        assert runner.requests == []  # 闸生效：没烧那一发
+        assert outcome.stop_reason == "handoff"  # 停泊人工接管，不判阻塞
+        assert "不自动调起" in (outcome.detail or "")
+        assert "redeploy_result.json" in (outcome.detail or "")
+    finally:
+        coordinator.close()
+
+
 def test_agent_gets_the_role_prompt_for_the_phase(tmp_path):
     """调起时喂的是按阶段渲染的角色提示词，位置由控制面给定。"""
     runner = FakeRunner()
@@ -2332,6 +2368,36 @@ def test_cap_message_names_the_count(tmp_path):
         detail = coordinator.tick().detail
         assert f"已调起 agent {MAX_AGENT_INVOCATIONS} 次仍未产出合规产物" in detail
         assert detail.lstrip().startswith(pm.ATTRIBUTION)
+    finally:
+        coordinator.close()
+
+
+def test_the_cap_counts_per_phase_and_round(tmp_path):
+    """上限按「阶段×轮」计数：换轮或换阶段都重新起算（MAX_AGENT_INVOCATIONS=3）。
+
+    防的是"同一阶段同一轮里反复 resume 烧 token 而无进展"；轮次推进或阶段
+    迁移本身就是进展——进展了就不该被旧账挡住。计数的过滤面与失败计数同形
+    （phase+round_no 双键），旧轮的调起不顶新轮的账。
+    """
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        # 同阶段同轮：烧满三发
+        for _ in range(MAX_AGENT_INVOCATIONS):
+            assert coordinator._invoke_agent(  # noqa: SLF001
+                TickOutcome(phase=pm.ATTRIBUTION, round_no=1), pm.ATTRIBUTION, 1
+            )
+        assert not coordinator._invoke_agent(  # noqa: SLF001
+            TickOutcome(phase=pm.ATTRIBUTION, round_no=1), pm.ATTRIBUTION, 1
+        )
+        # 换轮：新轮新账，照常起
+        assert coordinator._invoke_agent(  # noqa: SLF001
+            TickOutcome(phase=pm.ATTRIBUTION, round_no=2), pm.ATTRIBUTION, 2
+        )
+        # 换阶段：同样重新计数
+        assert coordinator._invoke_agent(  # noqa: SLF001
+            TickOutcome(phase=pm.OPERATOR_TUNING, round_no=2), pm.OPERATOR_TUNING, 2
+        )
     finally:
         coordinator.close()
 

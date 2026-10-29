@@ -322,17 +322,11 @@ def _pending(
     plan_path = run_dir / f"round-{round_no}" / "tuning" / op / "plan.json"
     plan = _json(plan_path) if op else None
 
-    analyzed = False
     refusal = None
     bench = None
     prof = None
     edit_refusal: dict[str, Any] | None = None
     if store is not None:
-        analyzed = any(
-            row.get("kind") == "op.bound_analyze"
-            and int(row.get("round_no") or 0) == round_no
-            for row in store.tasks_by_state("succeeded")
-        )
         # plan 被执行器拒收的事实与协调器同一份算法（``om.active_plan_refusal``）：
         # 规划器据它停派、这里据它渲染"在等什么"。各写一份会漂移成"规划器在等 A
         # 而提示词说提 B"——那是这条反馈回路要堵的原始缺口
@@ -375,11 +369,19 @@ def _pending(
     present, has_pipe = (
         om.profile_form_facts(plan_path.parent) if op else (False, False)
     )
+    # 机器段两锚点同理（``om.baseline_anchor_facts``）：pending 的基线段/采集段
+    # 按 scope 与 baseline 读数分流，这里不读盘传过去＝读一个没人写的键——
+    # 基线已齐时会话永远收不到「在等 msopprof_args」的文案
+    scope_present, baseline_present = (
+        om.baseline_anchor_facts(plan_path.parent) if op else (False, False)
+    )
     pending = om.pending_proposal(
         {
             "op_state": proj.op_state,
             "op_plan": plan or {},
             "op_refusal": refusal,
+            "scope_present": scope_present,
+            "baseline_present": baseline_present,
             "op_msopprof_present": present,
             "op_profile_has_pipe_csv": has_pipe,
             "op_bench_window": bool(bench and bench["window"]),
@@ -387,7 +389,6 @@ def _pending(
             "op_prof_window": bool(prof and prof["window"]),
             "op_prof_tails": tuple(prof["tails"]) if prof else (),
         },
-        bound_analyzed=analyzed,
         # 拒收感知（#56）：op.edit 的指纹校验在会话结束后才跑，被拒会话读不到自己
         # 的拒绝，下段会话的「控制面此刻在等什么」若无条件说等 op.edit，它会照做
         # 重提再吃同一个拒——pending 面与提交门互指成环（serial 26 实锤）。

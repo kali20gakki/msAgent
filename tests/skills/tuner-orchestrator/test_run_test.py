@@ -338,8 +338,8 @@ def test_kind_outside_the_vocabulary_is_refused_without_spending(env):
 
 
 def test_only_candidate_edit_sessions_can_trigger(env):
-    """非改码会话（如 OP_ACCURACY）里触发即拒——那是提交态，测量归机器。"""
-    _seed_facts(env.run_dir, op_state=om.OP_ACCURACY)
+    """非改码会话（如 CRITIC_GATE）里触发即拒——那是提交后的态，测量归会话外的机器。"""
+    _seed_facts(env.run_dir, op_state=om.CRITIC_GATE)
     answer = _trigger(env)("accuracy")
     assert answer["status"] == "refused"
     assert "CANDIDATE_EDIT" in answer["error"]
@@ -530,7 +530,8 @@ def test_full_dispatch_chain_and_an_answer_without_numbers(env):
     assert answer["artifacts"] == ["round-1/tuning/demo_op/rounds/2/accuracy.json"]
     assert answer["used"] == 1 and answer["budget"] == DEFAULT_RUN_TEST_BUDGET
 
-    # 事实全部从产物流进任务参数——调用方一个字都没给（也不许给）
+    # 事实全部从产物流进任务参数——调用方一个字都没给（也不许给）。
+    # 读法键随 plan 透传（None=plan 没摆，执行器按命令裸输出判）
     assert calls == [
         {
             "op": OP,
@@ -539,6 +540,8 @@ def test_full_dispatch_chain_and_an_answer_without_numbers(env):
             "cwd": "/work/repo",
             "npu_devices": "0,1",
             "command": "pytest -q tests/",
+            "accuracy_regex": None,
+            "accuracy_suite_error_codes": None,
         }
     ]
 
@@ -834,32 +837,41 @@ def test_a_stale_perf_record_refuses_the_same_way(tmp_path, repo):
 
 
 @needs_git
-def test_missing_or_unstamped_records_do_not_block_the_submission(tmp_path, repo):
-    """只拦失配不拦缺失：混合提交（会话内只测了一边）与无章产物照常提交。
+def test_missing_or_unstamped_records_refuse_until_remeasured(tmp_path, repo):
+    """缺半边拒收（②翻面，10-29 拍板）：混合提交与无章产物都不放行。
 
-    缺的那半边由机器测量补（双轨兜底）；为省一次复测而拦混合提交，误伤的是
-    合法流程。章为 None（无可归因改动时测的）同不拦——机器按未测处理。
+    双轨兜底（缺的那半边由机器补测）随九态撤而退役——机器不再代跑测量，
+    「为省一次复测而放行混合提交」的口子一并关上。拒收指路 run_test：缺
+    accuracy 教 accuracy、缺 perf 教 perf，测完重提即消除。章为 None（无可
+    归因改动时测的）按未测处理，同拒。
     """
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
     deps = _git_deps(tmp_path)
     _resolved(deps, repo)
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
     stamp = _tree_fingerprint(deps, repo)
 
-    # 混合提交：accuracy 章新鲜、perf 整个缺席——过
+    # 混合提交：accuracy 章新鲜、perf 整个缺席——拒，指路补 perf
     round_dir = deps.run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
     _write(round_dir / "accuracy.json", {"pass": True, "exit_code": 0,
                                           "measured_diff_sha256": stamp})
     result = _edit(deps, variable="tile_size")
-    assert result.ok, result.error
+    assert result.ok is False and result.error_class == ERROR_CONTRACT
+    assert "同指纹的 perf 读数" in result.error
+    assert '{"kind": "perf"}' in result.error
+    assert not (round_dir / "patch.diff").exists()  # 拒收不动轮目录现场
 
-    # 无章（旧产物/无可归因改动时测的）——过
+    # 无章（旧产物/无可归因改动时测的）——按未测拒，指路补 accuracy
+    (repo / "kernel.py").write_text("def f():\n    return 4\n", encoding="utf-8")
     round_dir = deps.run_dir / "round-1" / "tuning" / OP / "rounds" / "2"
     _write(round_dir / "accuracy.json", {"pass": True, "exit_code": 0,
                                           "measured_diff_sha256": None})
-    (repo / "kernel.py").write_text("def f():\n    return 4\n", encoding="utf-8")
     # edit_round=2：state 缺席时回落 params，指到第 2 轮的产物（无章那份）
     result = _edit(deps, variable="unroll", edit_round=2)
-    assert result.ok, result.error
+    assert result.ok is False and result.error_class == ERROR_CONTRACT
+    assert "同指纹的精度记录" in result.error
+    assert '{"kind": "accuracy"}' in result.error
 
 
 # ------------------------------------------------------------ 整环：测→交→机器接管
@@ -867,12 +879,13 @@ def test_missing_or_unstamped_records_do_not_block_the_submission(tmp_path, repo
 
 @needs_git
 def test_the_whole_loop_from_trigger_to_machine_takeover(tmp_path, repo):
-    """真执行器经触发器跑通整环：测（会话内）→ 交（op.edit）→ 机器接管。
+    """真执行器经触发器跑通整环：测（会话内）→ 交（先测后提）→ 机器接管。
 
     同一性在这条用例里是"跑出来"的而非"声明出来"的：触发器构造的任务落进
     同一个注册表、被同一个 ``operator.accuracy`` 执行、写同一份产物 schema；
-    提交后的轮指纹与测量章相等，机器的冻结输入带上 ``accuracy_pass``——
-    双轨自动流过，不再重测。
+    提交后的轮指纹与测量章相等，机器的冻结输入带上 ``accuracy_pass`` 与
+    ``perf_measured``——不再重测（双轨兜底退役后，perf 半边由会话补测重提
+    闭环，拒收是环上的第一站而非终局）。
     """
     from test_executors import FakeServiceManager, make_context
 
@@ -919,7 +932,18 @@ def test_the_whole_loop_from_trigger_to_machine_takeover(tmp_path, repo):
         )
         assert record["measured_diff_sha256"] == pt.worktree_fingerprint(deps)
 
-        # 测完不再改码，直接提交整组
+        # 只测了一边就交：perf 半边拒收——先测后提的环上第一站
+        result = proposal.edit(
+            make_context("op.edit", {"op": OP, "variable": "A+B 原子组"}), deps
+        )
+        assert result.ok is False and "同指纹的 perf 读数" in result.error
+
+        # 会话补测 perf（真落产物带章），原样重提——接纳
+        stamp = pt.worktree_fingerprint(deps)
+        _write(
+            run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "perf.json",
+            {"measured": True, "measured_diff_sha256": stamp},
+        )
         result = proposal.edit(
             make_context("op.edit", {"op": OP, "variable": "A+B 原子组"}), deps
         )
@@ -932,11 +956,11 @@ def test_the_whole_loop_from_trigger_to_machine_takeover(tmp_path, repo):
         )
         inputs = om.freeze_op_inputs(
             run_dir / "round-1" / "tuning" / OP,
-            op_state=om.OP_ACCURACY,
+            op_state=om.CRITIC_GATE,
             edit_round=1,
         )
-        assert inputs["accuracy_pass"] is True, "双轨没有流过：机器会重测一次"
-        assert "perf_measured" not in inputs  # perf 缺席按未测处理，不造结论
+        assert inputs["accuracy_pass"] is True, "会话读数没有流过：机器会重测一次"
+        assert inputs["perf_measured"] is True
     finally:
         env.store.close()
 
@@ -958,5 +982,5 @@ def test_the_edit_test_loop_section_renders_only_while_awaiting_op_edit():
     assert 'tool_name="run_test"' in text  # 写明怎么调（真机第三撞的教训）
     assert "先 accuracy 后 perf" in text  # 精度先行
     assert "测完别再改码" in text  # 时效绑定的纪律提前说
-    for other in (om.OP_BASELINE, om.OP_ACCURACY, om.REJECT):
+    for other in (om.OP_BASELINE, om.CRITIC_GATE, om.REJECT):
         assert "改-测循环" not in _section_pending_text_for(other)

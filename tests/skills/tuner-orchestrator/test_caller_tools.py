@@ -325,13 +325,13 @@ def test_the_full_chain_lands_the_roster_and_answers_without_it(env):
 
 
 def test_other_substates_refuse_and_leave_a_trace(env):
-    """状态门：BOUND_ANALYSIS 与 CANDIDATE_EDIT 之外拒收（与 bound 工具同款
-    门），拒绝也落 ``caller_scan_refused``——「证据不在渲染面＝不存在」。"""
+    """状态门：CANDIDATE_EDIT（初筛判读走会话工具，⑥a）之外拒收，拒绝也落
+    ``caller_scan_refused``——「证据不在渲染面＝不存在」。"""
     _seed_facts(env.run_dir, env.tree, op_state=om.CRITIC_GATE)
     answer = _tools(env).scan()
     assert answer["ok"] is False
     assert answer["status"] == "refused"
-    assert "BOUND_ANALYSIS" in answer["error"]
+    assert "CANDIDATE_EDIT" in answer["error"]
     assert _refusals(env, reason="state")
     assert answer["used"] == 0
 

@@ -380,14 +380,19 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         proposable=False,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=2.0,
-        description="生成 comparison.md（结论门禁 OT-6 的输入）",
+        description=(
+            "生成 comparison.md——审查（OT-8 对账）与阶段结论门禁 OT-6 的共同输入"
+        ),
     ),
     _m(
         "op.stop_eval",
         proposable=False,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=1.0,
-        description="判定是否已达停止准则——由脚本判，不由提议方自己决定何时收手",
+        # 停止判定已归 agent 自判（④，OT-7 撤后它看得见自己的 run_test 读数、
+        # 目标与噪声带）；本动作不再有派发方，条目保留供历史 run 的任务回放
+        # ——判据与机制不符的死分支才该删，回放能力是活机制
+        description="（已退役的派发方）停止准则判定——停止判定现归 agent 自判",
     ),
     _m(
         "op.critic",
@@ -525,11 +530,19 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         # 算子源仓）也要说：对 CANN 内置算子工程仓不含被改文件，agent 克隆仓上的
         # 真实编辑曾被收账面判成空 diff（真机 27B）——收账范围扩到核验后的 work_dir，
         # 但 agent 得先知道要在 work_dir 里报路径
+        # op.edit 即提交（①②，10-29 拍板）：会话内改-测循环不经此门，走到这里
+        # 就是判收——描述必须把「先测后提」与四检查说在前头，渲染面（可提案
+        # 清单与 pending 文案）是 agent 拿到的唯一契约文本
         description=(
-            "单变量 patch：改动落在工程仓原地（控制面从那棵树 git diff 生成本轮"
-            " patch，并据它回退；写入非优化改动的文件会混进 patch 与回退范围）。"
-            "改动落在自己按 cann_auto_clone 预授权克隆的算子源仓时，须在 work_dir "
-            "报那棵仓的路径（在 run 目录内）——控制面核验后从那里收 diff"
+            "提交本轮单变量改动（先测后提）：改动落在工程仓原地（控制面从那棵树"
+            " git diff 生成本轮 patch，并据它回退；写入非优化改动的文件会混进 "
+            "patch 与回退范围）。提交门四检查全过才算接纳：改动须自带同指纹的"
+            "精度 pass 记录与 perf 读数（会话内 run_test 先测，缺半边拒收指路"
+            " run_test，fail 拒收指路回滚换机制），机制清单须收口（remaining "
+            "清空或 exhausted 带证据，经 op.plan）。过＝候选登记直达审查；批不"
+            "批、何时批归你自判——机器只核验提交物。改动落在自己按 "
+            "cann_auto_clone 预授权克隆的算子源仓时，须在 work_dir 报那棵仓的"
+            "路径（在 run 目录内）——控制面核验后从那里收 diff"
         ),
         side_effects=("workspace_write",),
         resources=("worktree",),

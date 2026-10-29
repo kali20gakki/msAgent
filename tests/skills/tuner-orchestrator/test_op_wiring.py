@@ -243,22 +243,37 @@ def test_collection_waits_for_the_proposed_args(tmp_path):
     """采集参数未提案时不派采集。
 
     msprof op 的参数集随 CANN/SoC 变化，不得跨版本复制，故由提案给出而非控制面构造。
+    四段收敛后基线与采集同段（①）：摆在 OP_BASELINE 且基线锚点已齐的盘面，
+    机器下一步只剩采集——参数没到就停在原地等 op.plan，不派必然失败的任务。
     """
-    assert planned(tmp_path, op_state=om.OP_PROFILE) == []
+    assert planned(
+        tmp_path,
+        op_state=om.OP_BASELINE,
+        plan={k: v for k, v in PLAN_WITH_BENCH.items() if k != "msopprof_args"},
+        baseline_done=True,
+    ) == []
 
 
 def test_collection_is_planned_once_args_are_proposed(tmp_path):
     """提案落盘了采集参数后派 op.msopprof——参数由提案给，执行权在代码。
 
-    计划以 ``PLAN_WITH_BENCH`` 作底并摆齐基线盘面：摆在 OP_PROFILE 的机器其
-    基线必然已建，缺了 scope 会被口径失效逻辑拨回 OP_BASELINE。
+    计划以 ``PLAN_WITH_BENCH`` 作底并摆齐基线盘面：基线锚点齐＝op.baseline
+    的成功行＋口径一致的 scope＋一份读数（done 门与口径门都过），机器段两
+    锚点按「哪个缺派哪个」分岔——缺的正是采集。
     """
-    assert planned(
+    run_dir = seed(
         tmp_path,
-        op_state=om.OP_PROFILE,
+        op_state=om.OP_BASELINE,
         plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
-        baseline_done=True,
-    ) == ["op.msopprof"]
+    )
+    _baseline_done(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_succeeded(coordinator.store, "op.baseline", {"op": OP})
+        context = _planning_context(coordinator)
+        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.msopprof"]
+    finally:
+        coordinator.close()
 
 
 def test_wrong_channel_collection_parks_instead_of_redispatching(tmp_path):
@@ -266,8 +281,8 @@ def test_wrong_channel_collection_parks_instead_of_redispatching(tmp_path):
 
     采集执行过、交付件在而缺 PipeUtilization*.csv（torch profiler 的默认
     五件套形态）：同一份 msopprof_args 再采还是同一套缺，重派只会把
-    89.7s×N 烧在确定性复现上。子机器停留（不进 RECOLLECT 自环）、规划器
-    零派发，等待项经 pending_proposal 说破修法——规划器停派与提示词/
+    89.7s×N 烧在确定性复现上。子机器停留（OT-3 在而 OT-3b 缺，四门不放行）、
+    规划器零派发，等待项经 pending_proposal 说破修法——规划器停派与提示词/
     停泊文案同键同源，协调器据此把「在等什么」交到 agent 会话面前。
     """
     import os as _os
@@ -275,7 +290,7 @@ def test_wrong_channel_collection_parks_instead_of_redispatching(tmp_path):
 
     run_dir = seed(
         tmp_path,
-        op_state=om.OP_PROFILE,
+        op_state=om.OP_BASELINE,
         plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
     )
     _baseline_done(run_dir)
@@ -291,16 +306,19 @@ def test_wrong_channel_collection_parks_instead_of_redispatching(tmp_path):
     # 来自 pending 停派，不是重试门挡的——不然这个用例证的是别的事
     _write(
         run_dir / "state" / "op-r1.json",
-        {"op_state": om.OP_PROFILE, "edit_round": 1, "profile_retries": 1},
+        {"op_state": om.OP_BASELINE, "edit_round": 1, "profile_retries": 1},
     )
 
     coordinator = coordinator_for(run_dir)
     try:
+        # 基线锚点齐（op.baseline 成功行＋scope＋读数）——机器段的判定与派发
+        # 才会走到采集锚点那半段
+        _seed_succeeded(coordinator.store, "op.baseline", {"op": OP})
         _seed_succeeded(coordinator.store, "op.msopprof", {"op": OP})
         assert om.decide_next_op_state(coordinator._op_facts(1)) is None  # noqa: SLF001
         context = _planning_context(coordinator)
         assert handlers.plan_tasks(context) == []
-        pending = om.pending_proposal(context.inputs, bound_analyzed=False, edit_refusal=None)
+        pending = om.pending_proposal(context.inputs, edit_refusal=None)
         assert pending is not None
         assert "msprof op CLI" in pending.why
     finally:
@@ -311,16 +329,17 @@ def test_stale_collection_after_a_new_plan_redispatches(tmp_path):
     """重提 plan 后旧交付件按纪元失效，重采照派（115 刀的回收半场）。
 
     agent 修通道重提 op.plan：新 plan.json 落地即改纪元，旧五件套不再顶
-    present——子机器转入重采分支，派发门放出 op.msopprof（带新 plan 的
-    msopprof_args）。不键控的话，旧交付件会把机器钉死在「交付件在而契约
-    输入缺」的停泊里，修了参数也永远采不上来。
+    present——子机器转入重采自环（OP_BASELINE→OP_BASELINE，RECOLLECT 记
+    重采预算），派发门放出 op.msopprof（带新 plan 的 msopprof_args）。不键控
+    的话，旧交付件会把机器钉死在「交付件在而契约输入缺」的停泊里，修了参数
+    也永远采不上来。
     """
     import os as _os
     import time as _time
 
     run_dir = seed(
         tmp_path,
-        op_state=om.OP_PROFILE,
+        op_state=om.OP_BASELINE,
         plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
     )
     _baseline_done(run_dir)
@@ -333,10 +352,11 @@ def test_stale_collection_after_a_new_plan_redispatches(tmp_path):
 
     coordinator = coordinator_for(run_dir)
     try:
+        _seed_succeeded(coordinator.store, "op.baseline", {"op": OP})
         _seed_succeeded(coordinator.store, "op.msopprof", {"op": OP})
         facts = coordinator._op_facts(1)  # noqa: SLF001
         decision = om.decide_next_op_state(facts)
-        assert decision is not None and decision.target == om.OP_PROFILE
+        assert decision is not None and decision.target == om.OP_BASELINE
         assert decision.reason == om.OpReason.RECOLLECT
         # 真 tick 的次序：先迁移（RECOLLECT 自环累加重采预算）再按新账派发。
         # 跳过迁移的话预算停在 0，1 次成功记录会把派发门顶死——测的就不是
@@ -356,7 +376,7 @@ def test_operator_tuning_handoff_detail_names_the_real_wait(tmp_path):
 
     phase 层契约（tuning_result 九字段）只在子机器走到 ACCEPT/REJECT 时才是
     真实等待；中途停泊时渲染它，等于把现场指向一个要靠测量才能填的产物——
-    而测量恰被这次停泊拦住。错通道卡在 OP_PROFILE 的停泊该说的是「改
+    而测量恰被这次停泊拦住。错通道卡在采集段的停泊该说的是「改
     msopprof_args 重提 plan」。
     """
     import os as _os
@@ -364,7 +384,7 @@ def test_operator_tuning_handoff_detail_names_the_real_wait(tmp_path):
 
     run_dir = seed(
         tmp_path,
-        op_state=om.OP_PROFILE,
+        op_state=om.OP_BASELINE,
         plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
     )
     _baseline_done(run_dir)
@@ -376,10 +396,11 @@ def test_operator_tuning_handoff_detail_names_the_real_wait(tmp_path):
     _os.utime(tuning / "plan.json", (now - 100, now - 100))
     _write(
         run_dir / "state" / "op-r1.json",
-        {"op_state": om.OP_PROFILE, "edit_round": 1, "profile_retries": 1},
+        {"op_state": om.OP_BASELINE, "edit_round": 1, "profile_retries": 1},
     )
     coordinator = coordinator_for(run_dir)
     try:
+        _seed_succeeded(coordinator.store, "op.baseline", {"op": OP})
         _seed_succeeded(coordinator.store, "op.msopprof", {"op": OP})
         inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
         detail = coordinator._handoff_detail(pm.OPERATOR_TUNING, inputs)  # noqa: SLF001
@@ -411,14 +432,18 @@ def test_operator_tuning_handoff_detail_keeps_the_terminal_contract(tmp_path):
 # ------------------------------------------------- 停泊与推进的次序（#49）
 
 
-class _VerdictRunner:
-    """调起即经通道提交一条 op.bound_verdict 提案（真机 serial 21 的形态）。
+class _PlanRunner:
+    """调起即经通道提交一条 op.plan 提案（会话产物落盘的最小真实通道）。
 
-    只在第一次调起时提案：第二次调起是「走到真需要判断的等待位」的证据，
-    它什么也不交——正好钉「无产物则诚实停泊」的下半场。
+    只在第一次调起时提案（并同步落配套的 PipeUtilization csv）：第二次调起
+    是「走到真需要判断的等待位」的证据，它什么也不交——正好钉「无产物则
+    诚实停泊」的下半场。四段收敛后 BOUND_ANALYSIS 撤走、bound 判读走会话
+    工具（⑥a），机器段等的第一条提案就是 op.plan——serial 21 现场
+    （bound_verdict）的新等价。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, run_dir: Path) -> None:
+        self.run_dir = run_dir
         self.requests: list[Any] = []
 
     def __call__(self, request):
@@ -428,18 +453,39 @@ class _VerdictRunner:
         accepted = denied = intents = 0
         if len(self.requests) == 1:
             intents = 1
+            # 会话产物先于通道提交同步落盘：修正采集参数的新 plan（重写
+            # plan.json 即推进纪元）配套的 PipeUtilization csv 一起交——交付
+            # 件拨到未来顶得起新纪元（纪元=plan.json 的 mtime）
+            import os as _os
+            import time as _time
+
+            ms = self.run_dir / "round-1" / "tuning" / OP / "msopprof"
+            pipe = ms / "PipeUtilization_20261028.csv"
+            pipe.write_text("x,y\n0,1\n", encoding="utf-8")
+            _os.utime(pipe, (_time.time() + 200, _time.time() + 200))
             answer = request.channel.emit(
                 "PROPOSE_ACTION",
                 {
-                    "action_name": "op.bound_verdict",
+                    "action_name": "op.plan",
                     "args": {
                         "op": OP,
-                        "bound": "VEC_COMPUTE + LAUNCH_CHAIN",
-                        "evidence": ["msopprof 读数：PipeUtilization 向量打满"],
-                        "confidence": 0.78,
+                        "msopprof_args": [
+                            "--aic-metrics=PipeUtilization",
+                            "--output",
+                            str(
+                                self.run_dir
+                                / "round-1"
+                                / "tuning"
+                                / OP
+                                / "msopprof"
+                            ),
+                        ],
+                        "benchmark_command": PLAN_WITH_BENCH["benchmark_command"],
+                        "work_dir": str(self.run_dir),
+                        "timing_regex": PLAN_WITH_BENCH["timing_regex"],
                     },
                 },
-                ["msopprof_metrics"],
+                ["shapes_topn"],
             )
             accepted, denied = (1, 0) if answer.get("accepted") else (0, 1)
         return reg.AgentOutcome(
@@ -453,35 +499,6 @@ class _VerdictRunner:
         )
 
 
-def _bound_analysis_waiting_for_a_verdict(tmp_path) -> Path:
-    """摆出 serial 21 停泊现场的盘面：BOUND_ANALYSIS、初筛已毕、判证未落。
-
-    采集是 CLI 通道形态（PipeUtilization 在场且新于 plan）——错通道会让 115
-    刀的拨回边先把机器送回 OP_PROFILE，测的就不是 #49。patch 先落（serial 21
-    同会话里 op.edit 也收了 diff），好让拨回后的机器在 CANDIDATE_EDIT 还能
-    继续往前走。
-    """
-    import os as _os
-    import time as _time
-
-    run_dir = seed(
-        tmp_path,
-        op_state=om.BOUND_ANALYSIS,
-        plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
-    )
-    _baseline_done(run_dir)
-    tuning = run_dir / "round-1" / "tuning" / OP
-    ms = tuning / "msopprof"
-    ms.mkdir(parents=True, exist_ok=True)
-    (ms / "PipeUtilization_20261028.csv").write_text("x\n", encoding="utf-8")
-    now = _time.time()
-    _os.utime(tuning / "plan.json", (now - 100, now - 100))
-    rounds1 = tuning / "rounds" / "1"
-    rounds1.mkdir(parents=True, exist_ok=True)
-    (rounds1 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
-    return run_dir
-
-
 def _op_state_of(run_dir: Path) -> str:
     return json.loads(
         (run_dir / "state" / "op-r1.json").read_text(encoding="utf-8")
@@ -491,48 +508,48 @@ def _op_state_of(run_dir: Path) -> str:
 def test_post_agent_products_keep_the_run_alive_instead_of_parking(tmp_path):
     """会话产物落盘的同 tick 不停泊（#49，真机 1.95 serial 21）。
 
-    serial 21 现场：agent 经通道提交 bound_verdict 与 op.edit，写盘任务在会话
-    返回前已同步执行完；tick 尾段只重判 phase 层——它按设计返回 None（子
-    机器在迭代期）——于是停泊退出，新落盘的 bound.json 永远没人再读，测量
-    零派发。真机 r26/r27 用逐发 resume 换来了推进（每发推一格再 park），
-    证明产物无损、缺的只是停泊前没人再问一句子机器。修法：MIXED 停泊门在
-    调起前后各设一道闸——子机器还能走就放行下一 tick，走到真需要判断的
-    等待位再调起或停泊。
+    serial 21 现场：agent 经通道提交提案，写盘任务在会话返回前已同步执行完；
+    tick 尾段只重判 phase 层——它按设计返回 None（子机器在迭代期）——于是
+    停泊退出，新落盘的产物永远没人再读。真机 r26/r27 用逐发 resume 换来了
+    推进（每发推一格再 park），证明产物无损、缺的只是停泊前没人再问一句
+    子机器。修法：MIXED 停泊门在调起前后各设一道闸——子机器还能走就放行
+    下一 tick，走到真需要判断的等待位再调起或停泊。
     """
-    run_dir = _bound_analysis_waiting_for_a_verdict(tmp_path)
-    tuning = run_dir / "round-1" / "tuning" / OP
-    runner = _VerdictRunner()
+    import os as _os
+    import time as _time
+
+    # 错通道停留形态（真机 115 round 2 的等价现场）：msopprof 执行过、默认
+    # 五件套在（有 csv 且新鲜），却没出 PipeUtilization*.csv——OT-3 真而
+    # OT-3b 缺，decide 停留 None，等修正采集参数的新 plan。基线两锚点摆好。
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    _baseline_done(run_dir)
+    ms = run_dir / "round-1" / "tuning" / OP / "msopprof"
+    ms.mkdir(parents=True, exist_ok=True)
+    torch_csv = ms / "torch_profiler_export.csv"
+    torch_csv.write_text("x\n", encoding="utf-8")
+    # 五件套须新于 seed 落盘的 plan.json（纪元=plan.json 的 mtime）
+    _os.utime(torch_csv, (_time.time() + 100, _time.time() + 100))
+
+    runner = _PlanRunner(run_dir)
     coordinator = coordinator_for(
         run_dir, extra_params={"auto_agent": True, "agent_runner": runner}
     )
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
-        # 初筛已成功（serial 21 现场）：不摆的话本 tick 会先派 op.bound_analyze，
-        # 走不进调起分支
-        _seed_succeeded(coordinator.store, "op.bound_analyze", {"op": OP})
-        # tick 1：调起 → 会话经通道落 bound.json（写盘在会话返回前同步完）→
-        # 子机器可推进 → 不停泊。缺这道闸时这里即停成 handoff：产物落了盘，
-        # 要等下一次 resume 才有人读——serial 21 的测量零派发即此形
+        _seed_succeeded(coordinator.store, "op.msopprof", {"op": OP})
+        # tick 1：错通道停留 → phase 层 None → 闸 1（子机器还能走才放行）
+        # 不放行 → 调起。会话经通道重提 op.plan 并落 PipeUtilization csv
+        # （写盘在会话返回前同步完）→ 重冻后四门全过（BASELINE_READY 可迁）
+        # → 闸 2 放行不停泊。缺闸 2 时这里即停成 handoff：产物落了盘，要等
+        # 下一次 resume 才有人读——serial 21 的测量零派发即此形
         outcome = coordinator.tick()
         assert outcome.stop_reason is None
-        assert (tuning / "bound.json").is_file()
+        assert (run_dir / "round-1" / "tuning" / OP / "plan.json").is_file()
         assert len(runner.requests) == 1
-        # tick 2：步 1 推进到 CANDIDATE_EDIT。它无可派任务、phase 层不放行，
-        # 但 patch 在场还能再走——不能再多烧一次调起（「一次 run 最多调起
-        # 一次」此前靠「停泊即退出」兜着，闸门挪到停泊门后由它接管）
-        outcome = coordinator.tick()
-        assert outcome.stop_reason is None
-        assert len(runner.requests) == 1
+        # tick 2：步 1 兑现推进 OP_BASELINE→CANDIDATE_EDIT——上一 tick「放行
+        # 继续循环」接的那一格真的有人走，新落盘的产物没有被停泊掐死
+        coordinator.tick()
         assert _op_state_of(run_dir) == om.CANDIDATE_EDIT
-        # tick 3：推进到 OP_ACCURACY。plan 没给 accuracy_command——这是真需要
-        # 判断的等待位：调起第二次会话，它交不出产物，诚实停泊并说破在等什么
-        # （#48 的渲染：等待项来自 pending_proposal，不是 phase 层契约）
-        outcome = coordinator.tick()
-        assert outcome.stop_reason == "handoff"
-        assert len(runner.requests) == 2
-        assert "accuracy_command" in outcome.detail
-        assert "tuning_result" not in outcome.detail
-        assert _op_state_of(run_dir) == om.OP_ACCURACY
     finally:
         coordinator.close()
 
@@ -540,40 +557,40 @@ def test_post_agent_products_keep_the_run_alive_instead_of_parking(tmp_path):
 def test_a_walking_machine_does_not_wake_the_agent(tmp_path):
     """子机器还能走时调起分支不起会话（#49 的前半道闸）。
 
-    判证已落、patch 已收的盘面：旧闸会在第一个「无可派任务」的 tick 立刻
-    调起一次会话——而子机器自己两步就能走到 OP_ACCURACY，那一发纯属白烧
-    （真机 r26 即此形：走一格就 park，额度却被 cap 记着）。闸在前：能走
-    先走，走不动了再喊人。
+    采集交付件过期（重提 plan 改了纪元）而重采预算未用尽的盘面：子机器有
+    RECOLLECT 自环可走、派发门被重试账顶住零派发——旧闸会在这种「无可派
+    任务」的 tick 立刻调起一次会话，而子机器自己下一 tick 就能自环重派，
+    那一发纯属白烧（真机 r26 即此形：走一格就 park，额度却被 cap 记着）。
+    闸在前：能走先走，走不动了再喊人。
     """
-    run_dir = _bound_analysis_waiting_for_a_verdict(tmp_path)
-    tuning = run_dir / "round-1" / "tuning" / OP
-    _write(
-        tuning / "bound.json",
-        {
-            "bound": "VEC_COMPUTE + LAUNCH_CHAIN",
-            "evidence": ["msopprof 读数：PipeUtilization 向量打满"],
-            "confidence": 0.78,
-            "counter_evidence": None,
-        },
+    import os as _os
+    import time as _time
+
+    run_dir = seed(
+        tmp_path,
+        op_state=om.OP_BASELINE,
+        plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
     )
-    runner = _VerdictRunner()
+    _baseline_done(run_dir)
+    now = _time.time()
+    _os.utime(
+        run_dir / "round-1" / "tuning" / OP / "plan.json", (now + 100, now + 100)
+    )  # 新 plan 晚于交付件——旧件按纪元失效
+
+    runner = _PlanRunner(run_dir)
     coordinator = coordinator_for(
         run_dir, extra_params={"auto_agent": True, "agent_runner": runner}
     )
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
-        _seed_succeeded(coordinator.store, "op.bound_analyze", {"op": OP})
-        # tick 1：步 1 推进 BOUND_ANALYSIS→CANDIDATE_EDIT，patch 又在场——
-        # 旧闸此刻已烧掉一发；新闸零调起放行
+        _seed_succeeded(coordinator.store, "op.baseline", {"op": OP})
+        _seed_succeeded(coordinator.store, "op.msopprof", {"op": OP})
+        # tick 1：decide 给 RECOLLECT 自环（子机器还能走）而派发门零派发
+        # （1 次成功对 0 预算顶住 attempts 门）——零调起放行
         outcome = coordinator.tick()
         assert outcome.stop_reason is None
         assert runner.requests == []
-        # tick 2：推进到 OP_ACCURACY，plan 没给 accuracy_command——走不动了，
-        # 这才喊人；交不出产物即诚实停泊
-        outcome = coordinator.tick()
-        assert outcome.stop_reason == "handoff"
-        assert len(runner.requests) == 1
-        assert "accuracy_command" in outcome.detail
+        assert _op_state_of(run_dir) == om.OP_BASELINE  # 自环：迁移后仍在本态
     finally:
         coordinator.close()
 
@@ -596,143 +613,19 @@ def test_baseline_ensures_the_service_before_dispatch(tmp_path):
 
 def test_collection_ensures_the_service_before_dispatch(tmp_path):
     """msopprof 采的是服务进程的算子数据，服务不在就没有可采的对象——先重启。"""
-    assert (
-        planned(
-            tmp_path,
-            op_state=om.OP_PROFILE,
-            plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
-            baseline_done=True,
-            service_alive=False,
-        )
-        == ["service.start"]
-    )
-
-
-def test_perf_ensures_the_service_before_dispatch(tmp_path):
-    """性能复测走同一条基准命令，同一条"先确保服务"的纪律。"""
-    assert (
-        planned(
-            tmp_path,
-            op_state=om.OP_PERF,
-            plan=PLAN_WITH_BENCH,
-            baseline_done=True,
-            service_alive=False,
-        )
-        == ["service.start"]
-    )
-
-
-def test_bound_screen_is_deterministic(tmp_path):
-    """Bound 初筛是确定性的，由协调器派；证据与置信度由提案补齐。"""
-    assert planned(tmp_path, op_state=om.BOUND_ANALYSIS) == ["op.bound_analyze"]
-
-
-def test_accuracy_waits_for_the_engineering_command(tmp_path):
-    """没给精度命令就不派——容差只能来自工程现有测试，不得由控制面臆造。"""
-    assert planned(tmp_path, op_state=om.OP_ACCURACY) == []
-
-
-def test_accuracy_is_planned_with_the_proposed_command(tmp_path):
-    """提案给了精度命令后派 op.accuracy。"""
-    assert planned(
-        tmp_path,
-        op_state=om.OP_ACCURACY,
-        plan=dict(PLAN_WITH_BENCH, accuracy_command=["pytest", "-k", OP]),
-        baseline_done=True,
-    ) == ["op.accuracy"]
-
-
-def test_accuracy_task_carries_the_plan_s_accuracy_regex(tmp_path):
-    """精度读法随派发透传——plan 冻结的 accuracy_regex 原样进任务参数。
-
-    判读升级（真机 27B 假 pass）的接线端：执行器只认 task.params，这条链断在
-    派发侧的话 regex 永远是 None，精度结论退回退出码判据而 nobody 报错。
-    """
     run_dir = seed(
         tmp_path,
-        op_state=om.OP_ACCURACY,
-        plan=dict(
-            PLAN_WITH_BENCH,
-            accuracy_command=["aisbench", "--port", "8003"],
-            accuracy_regex=r"acc_avg.*=\s*([0-9.]+)",
-        ),
+        op_state=om.OP_BASELINE,
+        plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
     )
     _baseline_done(run_dir)
-    coordinator = coordinator_for(run_dir)
+    coordinator = coordinator_for(run_dir, service_alive=False)
     try:
-        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
-        context = handlers.PlanContext(
-            coordinator.store,
-            phase=pm.OPERATOR_TUNING,
-            round_no=1,
-            inputs=inputs,
-            resolved={},
-            params=coordinator.params,
-        )
-        tasks = handlers.plan_tasks(context)
+        _seed_succeeded(coordinator.store, "op.baseline", {"op": OP})
+        context = _planning_context(coordinator)
+        assert [task.kind for task in handlers.plan_tasks(context)] == ["service.start"]
     finally:
         coordinator.close()
-    assert [t.kind for t in tasks] == ["op.accuracy"]
-    assert tasks[0].params["accuracy_regex"] == r"acc_avg.*=\s*([0-9.]+)"
-
-
-def test_accuracy_task_carries_the_plan_s_suite_error_codes(tmp_path):
-    """套件自爆退出码随派发透传——与 accuracy_regex 同一条链。
-
-    断在派发侧的话（真机 1.95 r27 解锁弧正等这条链）：plan 声明 [3]、
-    执行器收不到，套件自爆照旧被记成 accuracy_pass=false 烧 edit_round。
-    """
-    run_dir = seed(
-        tmp_path,
-        op_state=om.OP_ACCURACY,
-        plan=dict(
-            PLAN_WITH_BENCH,
-            accuracy_command=["python", "accuracy_apply_penalties.py"],
-            accuracy_suite_error_codes=[3],
-        ),
-    )
-    _baseline_done(run_dir)
-    coordinator = coordinator_for(run_dir)
-    try:
-        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
-        context = handlers.PlanContext(
-            coordinator.store,
-            phase=pm.OPERATOR_TUNING,
-            round_no=1,
-            inputs=inputs,
-            resolved={},
-            params=coordinator.params,
-        )
-        tasks = handlers.plan_tasks(context)
-    finally:
-        coordinator.close()
-    assert [t.kind for t in tasks] == ["op.accuracy"]
-    assert tasks[0].params["accuracy_suite_error_codes"] == [3]
-
-
-def test_accuracy_ensures_the_service_before_dispatch(tmp_path):
-    """精度全集打在推理服务上——服务不在时先重启，不派必败的精度任务。
-
-    真机 27B 第二次假 pass 的另一半：OP_ACCURACY 直派（origin=coordinator，
-    resume 后 6 秒）比 service.start 早 3 个事件，aisbench 打在拒连的 :8003
-    上——warmup 全灭后外壳照样退出码 0，判读层再准也是对着空转的外壳出
-    结论。基准/采集/性能早有同一条纪律，精度是漏网的那条。
-    """
-    assert (
-        planned(
-            tmp_path,
-            op_state=om.OP_ACCURACY,
-            plan=dict(PLAN_WITH_BENCH, accuracy_command=["pytest", "-k", OP]),
-            baseline_done=True,
-            service_alive=False,
-        )
-        == ["service.start"]
-    )
-
-
-def test_perf_is_planned_deterministically(tmp_path):
-    """性能 microbench 由协调器派——度量主权。"""
-    assert planned(tmp_path, op_state=om.OP_PERF) == ["op.perf"]
 
 
 def test_judgement_substates_plan_nothing(tmp_path):
@@ -745,27 +638,23 @@ def test_judgement_substates_plan_nothing(tmp_path):
 
 
 def test_critic_gate_plans_the_review(tmp_path):
-    """CRITIC_GATE 派 op.critic——审查是同步调用，由协调器开通道。"""
-    assert planned(tmp_path, op_state=om.CRITIC_GATE) == ["op.critic"]
+    """CRITIC_GATE 先出对比报告，再派审查——审查是同步调用，由协调器开通道。
 
-
-def test_review_plans_the_stop_evaluation(tmp_path):
-    """OP_REVIEW 先出对比报告，再派停止准则——由脚本判，不由提议方收手。
-
-    顺序是键控的一部分：停止准则的输入（迭代状态）含各轮对比结论，对比没重算
-    过就先判停止，等于拿旧量测下新结论。run 级 ``stop_conditions``（采信开关）
-    随派发透传进任务参数：默认不开，开了也只影响 stop_eval 怎么读证据。
+    顺序是键控的一部分（④随态并入）：对比报告键控在它量的那两份 result 上，
+    报告入账后 op.critic 才轮到派。读数丢失的残局另由拨回刀接管（
+    ``_reset_on_edit_loss`` 拨回 CANDIDATE_EDIT 重走），不走「停留等」——
+    正常流进 CRITIC_GATE 必带着当轮读数（提交门的指纹绑定），缺读数的
+    等待位在这里构造不出来。
     """
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH)
+    _baseline_done(run_dir)
     _review_ready(run_dir)
-    coordinator = coordinator_for(
-        run_dir, extra_params={"stop_conditions": {"hardware_limit_evidence": True}}
-    )
+    coordinator = coordinator_for(run_dir)
     try:
         context = _planning_context(coordinator)
         assert [task.kind for task in handlers.plan_tasks(context)] == ["op.delta_report"]
 
-        # 对比报告按当前两份 result 入账后，停止准则才轮到派
+        # 对比报告按当前两份 result 入账后，审查才轮到派
         _seed_succeeded(
             coordinator.store,
             "op.delta_report",
@@ -775,12 +664,7 @@ def test_review_plans_the_stop_evaluation(tmp_path):
             },
         )
         context = _planning_context(coordinator)
-        tasks = handlers.plan_tasks(context)
-        assert [task.kind for task in tasks] == ["op.stop_eval"]
-        # 采信开关原样进任务参数，执行器据此物化 --config
-        assert tasks[0].params["stop_conditions"] == {
-            "hardware_limit_evidence": True
-        }
+        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.critic"]
     finally:
         coordinator.close()
 
@@ -1028,14 +912,18 @@ def test_substate_facts_do_not_leak_into_phase_gates(tmp_path):
         coordinator.close()
 
 
-def test_planner_whitelist_is_not_empty_and_is_explicit():
+def test_planner_whitelist_is_not_empty_and_is_explicit(tmp_path):
     """白名单非空，且只含规划器真正要用的键。
 
     白名单而非黑名单：新增一个子状态事实时默认不外泄，要外泄得显式加进来——反过来
-    会让某天新加的门禁字段悄悄覆盖掉阶段级的同名值。
+    会让某天新加的门禁字段悄悄覆盖掉阶段级的同名值。键两类：协调器侧补的
+    ``op_`` 前缀事实（前缀纪律＝不与阶段级同名事实撞车），或 ``freeze_op_inputs``
+    的原生键（①③起的基线锚点两键即此——消费方 pending/handlers 读裸名）。
     """
     assert _OP_PLANNER_KEYS
-    assert all(key.startswith("op_") for key in _OP_PLANNER_KEYS)
+    native = set(om.freeze_op_inputs(tmp_path / "tuning", op_state="", edit_round=0))
+    for key in _OP_PLANNER_KEYS:
+        assert key.startswith("op_") or key in native, key
 
 
 def test_substate_persists_across_reads(tmp_path):
@@ -1047,16 +935,16 @@ def test_substate_persists_across_reads(tmp_path):
     coordinator = coordinator_for(run_dir)
     try:
         state = coordinator._read_op_state(1)  # noqa: SLF001
-        state["op_state"] = om.OP_PERF
+        state["op_state"] = om.CRITIC_GATE
         state["edit_round"] = 3
         coordinator._write_op_state(1, state)  # noqa: SLF001
         reread = coordinator._read_op_state(1)  # noqa: SLF001
-        assert reread["op_state"] == om.OP_PERF
+        assert reread["op_state"] == om.CRITIC_GATE
         assert reread["edit_round"] == 3
         on_disk = json.loads(
             (run_dir / "state" / "op-r1.json").read_text(encoding="utf-8")
         )
-        assert on_disk["op_state"] == om.OP_PERF
+        assert on_disk["op_state"] == om.CRITIC_GATE
     finally:
         coordinator.close()
 
@@ -1076,18 +964,20 @@ def test_illegal_substate_transition_is_recorded_not_applied(tmp_path):
     run_dir = seed(tmp_path, op_state=om.OP_BASELINE)
     coordinator = coordinator_for(run_dir)
     try:
-        # 构造一个表外目标：从 OP_BASELINE 直接到 CRITIC_GATE
+        # 四门全过：合法迁移（→ CANDIDATE_EDIT，BASELINE_READY）应被应用
         coordinator._advance_op_state(  # noqa: SLF001
             1,
             {
                 "op_state": om.OP_BASELINE,
                 "scope_present": True,
                 "baseline_present": True,
+                "msopprof_present": True,
+                "profile_has_pipe_csv": True,
                 "edit_round": 1,
             },
         )
-        # 合法迁移（→ OP_PROFILE）应被应用
-        assert coordinator._read_op_state(1)["op_state"] == om.OP_PROFILE  # noqa: SLF001
+        assert coordinator._read_op_state(1)["op_state"] == om.CANDIDATE_EDIT  # noqa: SLF001
+        # 表外目标（从 OP_BASELINE 直接到 CRITIC_GATE）非法——迁移表是唯一权威
         assert not om.is_legal_op_transition(om.OP_BASELINE, om.CRITIC_GATE)
     finally:
         coordinator.close()
@@ -1104,11 +994,13 @@ def test_substate_advance_writes_an_event(tmp_path):
                 "op_state": om.OP_BASELINE,
                 "scope_present": True,
                 "baseline_present": True,
+                "msopprof_present": True,
+                "profile_has_pipe_csv": True,
                 "edit_round": 1,
             },
         )
         events = coordinator.store.events(event_type="op_decision")
-        assert events and events[-1]["payload"]["to"] == om.OP_PROFILE
+        assert events and events[-1]["payload"]["to"] == om.CANDIDATE_EDIT
         assert "op_inputs" in events[-1]["payload"]
     finally:
         coordinator.close()
@@ -1124,10 +1016,10 @@ def test_new_collect_args_reset_the_retry_budget(tmp_path):
     行在 completed 里，机器按"采集失败"处理），新计划到手时预算已烧光，采集
     一次都没派出去整候选就被拒。
     """
-    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
     _write(
         run_dir / "state" / "op-r1.json",
-        {"op_state": om.OP_PROFILE, "edit_round": 1, "profile_retries": 2},
+        {"op_state": om.OP_BASELINE, "edit_round": 1, "profile_retries": 2},
     )
     coordinator = coordinator_for(run_dir)
     try:
@@ -1153,58 +1045,17 @@ def test_new_collect_args_reset_the_retry_budget(tmp_path):
         coordinator.close()
 
 
-def test_entering_profile_from_another_state_resets_retries(tmp_path):
-    """从别的子状态回到采集（新候选、Bound 被推翻）清零重采计数。
-
-    RECOLLECT 自环不清零——它就是这个计数器在累加的那条边。新候选带着旧候选
-    的欠账起步没有道理：那组失败对应的是另一份采集参数。
-    """
-    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
-    _write(
-        run_dir / "state" / "op-r1.json",
-        {"op_state": om.OP_BASELINE, "edit_round": 1, "profile_retries": 2},
-    )
-    coordinator = coordinator_for(run_dir)
-    try:
-        # OT-1/OT-2 全过 → BASELINE_READY 进采集：预算清零
-        coordinator._advance_op_state(  # noqa: SLF001
-            1,
-            {
-                "op_state": om.OP_BASELINE,
-                "scope_present": True,
-                "baseline_present": True,
-                "edit_round": 1,
-            },
-        )
-        state = coordinator._read_op_state(1)  # noqa: SLF001
-        assert state["op_state"] == om.OP_PROFILE
-        assert state["profile_retries"] == 0
-
-        # RECOLLECT 自环：不清零，照常累加
-        coordinator._advance_op_state(  # noqa: SLF001
-            1,
-            {
-                "op_state": om.OP_PROFILE,
-                "completed_kinds": ["op.msopprof"],
-                "profile_retries": 0,
-                "msopprof_present": False,
-                "edit_round": 1,
-            },
-        )
-        assert coordinator._read_op_state(1)["profile_retries"] == 1  # noqa: SLF001
-    finally:
-        coordinator.close()
-
-
 def test_msopprof_gate_ignores_stale_success_rows_from_old_code(tmp_path):
     """假成功 + 复用的存量行（全部旧代码判的）不顶死新代码的重试门。
 
     真机上正是这四行把门关死的：count=4 对上限 2，重采预算怎么加都轮不到
-    派发。修复后门只数当前代码分界点之后的成功。
+    派发。修复后门只数当前代码分界点之后的成功。四段收敛后基线与采集同段
+    （OP_BASELINE），基线盘面在即门可达。
     """
-    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
-    _baseline_done(run_dir)  # 摆在 OP_PROFILE：基线盘面必须在，否则被拨回 OP_BASELINE
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    _baseline_done(run_dir)
     store = StateStore(run_dir, "tuner-demo")
+    _seed_succeeded(store, "op.baseline", {"op": OP})  # 基线 done：采集门可达
     for seq in range(1, 5):
         task_id = f"r001-op.msopprof-{seq:04d}"
         store.insert_task(
@@ -1251,7 +1102,7 @@ def test_op_facts_carry_the_run_goal_into_the_stop_state(tmp_path):
     abs(goal_pct) 而非噪声带。缺省 --goal 5.0 与噪声带同值，数值上不动现状；
     显式改目标（如 20）时单轮 6% 的改善不再够线。
     """
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH)
     coordinator = coordinator_for(run_dir, extra_params={"target_gain_pct": 20.0})
     try:
         facts = coordinator._op_facts(1)  # noqa: SLF001
@@ -1264,7 +1115,7 @@ def test_op_facts_carry_the_run_goal_into_the_stop_state(tmp_path):
 
 def test_op_facts_leave_the_goal_unset_without_run_params(tmp_path):
     """run 级参数没带目标时维持现状：goal_pct 恒 None，脚本按噪声带判达标。"""
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH)
     coordinator = coordinator_for(run_dir)
     try:
         facts = coordinator._op_facts(1)  # noqa: SLF001
@@ -1276,7 +1127,7 @@ def test_op_facts_leave_the_goal_unset_without_run_params(tmp_path):
 def test_op_facts_do_not_forward_a_zero_goal(tmp_path):
     """目标为 0 不透传：0 是缺省门槛的形状，goal_reached 会在一轮微量改善上
     即停——噪声带就是防这个的（宁可漏传不可传 0）。"""
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH)
     coordinator = coordinator_for(run_dir, extra_params={"target_gain_pct": 0.0})
     try:
         facts = coordinator._op_facts(1)  # noqa: SLF001
@@ -1327,11 +1178,11 @@ def test_a_changed_caliber_reopens_the_baseline(tmp_path):
     +8.1% 的噪声带被当成了收益空间。``done("op.baseline")`` 只知道"成功过"，
     不知道那份成功量的是什么口径；口径记录在 scope.json，拿它对 plan 即可。
     """
-    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.CANDIDATE_EDIT, plan=PLAN_WITH_BENCH)
     _write_scope(run_dir)
     _write(
         run_dir / "state" / "op-r1.json",
-        {"op_state": om.OP_PROFILE, "edit_round": 3, "profile_retries": 2},
+        {"op_state": om.CANDIDATE_EDIT, "edit_round": 3, "profile_retries": 2},
     )
     # 提案换了口径：换一条基准命令
     _write(
@@ -1352,7 +1203,7 @@ def test_a_changed_caliber_reopens_the_baseline(tmp_path):
 
 def test_a_flipped_direction_alone_reopens_the_baseline(tmp_path):
     """只换方向（命令与读法都不动）也算口径变化——符号口径就是口径。"""
-    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.CANDIDATE_EDIT, plan=PLAN_WITH_BENCH)
     _write_scope(run_dir)
     _write(
         run_dir / "round-1" / "tuning" / OP / "plan.json",
@@ -1375,20 +1226,20 @@ def test_a_matching_caliber_leaves_the_machine_alone(tmp_path):
     等于提了 lower。若按字面比较（None != "lower"），新代码建的每个基线都会被
     判成永远过期——重测死循环。
     """
-    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.CANDIDATE_EDIT, plan=PLAN_WITH_BENCH)
     # 读数与 scope 成对落盘（基线执行器成功才写 scope）——只摆 scope 的盘面
     # 在残局拨回看来是"读数丢了"，测不到"口径一致"这一层
     _baseline_done(run_dir)  # timing_direction 显式 lower，plan 无此键
     _write(
         run_dir / "state" / "op-r1.json",
-        {"op_state": om.OP_PROFILE, "edit_round": 3, "profile_retries": 2},
+        {"op_state": om.CANDIDATE_EDIT, "edit_round": 3, "profile_retries": 2},
     )
     coordinator = coordinator_for(run_dir)
     try:
         facts = coordinator._op_facts(1)  # noqa: SLF001
         assert facts["op_baseline_stale"] is False
         state = coordinator._read_op_state(1)  # noqa: SLF001
-        assert state["op_state"] == om.OP_PROFILE
+        assert state["op_state"] == om.CANDIDATE_EDIT
         assert state["edit_round"] == 3  # 不重测就不动轮次
     finally:
         coordinator.close()
@@ -1417,11 +1268,13 @@ def test_stale_scope_does_not_pass_the_baseline_gate():
         "op_state": om.OP_BASELINE,
         "scope_present": True,
         "baseline_present": True,
+        "msopprof_present": True,
+        "profile_has_pipe_csv": True,
         "edit_round": 1,
     }
     assert om.decide_next_op_state({**common, "op_baseline_stale": True}) is None
     decision = om.decide_next_op_state(common)
-    assert decision is not None and decision.target == om.OP_PROFILE
+    assert decision is not None and decision.target == om.CANDIDATE_EDIT
 
 
 def test_a_stale_baseline_is_remeasured_even_after_a_success(tmp_path):
@@ -1477,10 +1330,10 @@ def test_a_missing_scope_with_a_plan_reopens_the_baseline(tmp_path):
     守卫把这种状态当"无从比较"放过——stale 不置位，已进 OP_PROFILE 的机器拨
     不回来，带着旧口径的基线读数继续走（E2E 读数当 µs 比，对比出假收益）。
     """
-    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.CANDIDATE_EDIT, plan=PLAN_WITH_BENCH)
     _write(
         run_dir / "state" / "op-r1.json",
-        {"op_state": om.OP_PROFILE, "edit_round": 3, "profile_retries": 2},
+        {"op_state": om.CANDIDATE_EDIT, "edit_round": 3, "profile_retries": 2},
     )
     # 不写 scope：模拟归档后的盘面
 
@@ -1501,10 +1354,10 @@ def test_a_caliber_reset_leaves_an_audit_event(tmp_path):
     真机 f3ed33d 恢复时 OP_PROFILE→OP_BASELINE 静默发生（只改状态文件），审计
     只能靠对照 op-r1.json 的写入时间线倒推。
     """
-    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.CANDIDATE_EDIT, plan=PLAN_WITH_BENCH)
     _write(
         run_dir / "state" / "op-r1.json",
-        {"op_state": om.OP_PROFILE, "edit_round": 3, "profile_retries": 2},
+        {"op_state": om.CANDIDATE_EDIT, "edit_round": 3, "profile_retries": 2},
     )
 
     coordinator = coordinator_for(run_dir)
@@ -1512,7 +1365,7 @@ def test_a_caliber_reset_leaves_an_audit_event(tmp_path):
         coordinator._op_facts(1)  # noqa: SLF001
         events = coordinator.store.events(event_type="op_caliber_reset")
         assert events, "拨回必须留事件"
-        assert events[-1]["payload"]["from"] == om.OP_PROFILE
+        assert events[-1]["payload"]["from"] == om.CANDIDATE_EDIT
         assert events[-1]["payload"]["to"] == om.OP_BASELINE
     finally:
         coordinator.close()
@@ -1550,7 +1403,11 @@ def test_a_baseline_result_taken_off_the_shelf_is_remeasured(tmp_path):
 
 
 def test_a_current_baseline_is_not_remeasured(tmp_path):
-    """读数在、口径一致、成功过——三道门都关，不白烧一次基准命令。"""
+    """读数在、口径一致、成功过——不重派 op.baseline，往前派的是采集。
+
+    四段收敛后基线与采集同段（OP_BASELINE）：基线锚点已立时下一格是
+    op.msopprof，基线不白烧第二次。
+    """
     run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
     _baseline_done(run_dir)
     _mark_baseline_succeeded(run_dir)
@@ -1570,7 +1427,7 @@ def test_a_current_baseline_is_not_remeasured(tmp_path):
             resolved={},
             params=coordinator.params,
         )
-        assert handlers.plan_tasks(context) == []
+        assert [t.kind for t in handlers.plan_tasks(context)] == ["op.msopprof"]
     finally:
         coordinator.close()
 
@@ -1666,22 +1523,24 @@ def test_executed_commands_are_confined_to_this_run_cards(tmp_path):
     )
     coordinator = coordinator_for(run_dir)
     try:
+        # 四段收敛后跑外部命令的机器任务只剩基线段（op.baseline/op.msopprof）；
+        # 其余两段是会话与同步调用，无 shell 面
         inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
-        for sub_state in (om.OP_BASELINE, om.OP_PROFILE, om.OP_ACCURACY, om.OP_PERF):
-            context = handlers.PlanContext(
-                coordinator.store,
-                phase=pm.OPERATOR_TUNING,
-                round_no=1,
-                inputs={**inputs, "op_state": sub_state},
-                resolved={"npu_devices": "2,3", "vllm_ascend_root": "/work/va"},
-                params=coordinator.params,
+        assert str(inputs.get("op_state")) == om.OP_BASELINE
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={"npu_devices": "2,3", "vllm_ascend_root": "/work/va"},
+            params=coordinator.params,
+        )
+        tasks = handlers.plan_tasks(context)
+        assert tasks, "基线段没派出任务"
+        for task in tasks:
+            assert task.params.get("npu_devices") == "2,3", (
+                f"{task.kind} 没带上本 run 的可见卡"
             )
-            tasks = handlers.plan_tasks(context)
-            assert tasks, f"{sub_state} 没派出任务"
-            for task in tasks:
-                assert task.params.get("npu_devices") == "2,3", (
-                    f"{task.kind} 没带上本 run 的可见卡"
-                )
     finally:
         coordinator.close()
 
@@ -1884,22 +1743,24 @@ def _refuse_the_plan(
     store.close()
 
 
-def test_a_refused_plan_stops_redispatching_perf(tmp_path):
-    """plan 被执行器拒收时 OP_PERF 停派——重派只会重复同一个失败。
+def test_a_refused_plan_stops_redispatching_the_baseline(tmp_path):
+    """plan 被执行器拒收时停派——重派只会重复同一个失败。
 
-    真机形状：卡钉门拦下 op.perf，四连败熔断，每次 --unblock 再烧一次失败，
+    真机形状：卡钉门拦下基准任务，四连败熔断，每次 --unblock 再烧一次失败，
     而 agent 侧 denied: 0——执行器拒收走任务失败行，唯一的反馈通道
     （failed_proposals）又只收提案路由出来的任务。停派后混合通道把"派不出
     任务"当"在等一个判断"调起 agent，拒收原因经"在等什么"到它手上。
+    四段收敛后机器派发只剩基线段，拒收停派挂 op.baseline（op.perf 撤时该
+    用例的等价现场，语义原样）。
     """
-    run_dir = seed(tmp_path, op_state=om.OP_PERF, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
     _baseline_done(run_dir)
-    _refuse_the_plan(run_dir)
+    _refuse_the_plan(run_dir, kind="op.baseline")
 
     coordinator = coordinator_for(run_dir)
     try:
         inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
-        assert inputs["op_refusal"] and inputs["op_refusal"]["kind"] == "op.perf"
+        assert inputs["op_refusal"] and inputs["op_refusal"]["kind"] == "op.baseline"
         context = handlers.PlanContext(
             coordinator.store,
             phase=pm.OPERATOR_TUNING,
@@ -1919,9 +1780,9 @@ def test_a_reproposed_plan_clears_the_refusal(tmp_path):
     这里换的是非口径字段（不触发拨回），验证摘要键控而不是"永久拉黑"：
     同一份内容重提多少次都仍被拒（内容没变），换了内容即解除。
     """
-    run_dir = seed(tmp_path, op_state=om.OP_PERF, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
     _baseline_done(run_dir)
-    _refuse_the_plan(run_dir)
+    _refuse_the_plan(run_dir, kind="op.baseline")
     _write(
         run_dir / "round-1" / "tuning" / OP / "plan.json",
         dict(PLAN_WITH_BENCH, accuracy_command=["pytest", "-k", OP]),
@@ -1939,7 +1800,7 @@ def test_a_reproposed_plan_clears_the_refusal(tmp_path):
             resolved={},
             params=coordinator.params,
         )
-        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.perf"]
+        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.baseline"]
     finally:
         coordinator.close()
 
@@ -1958,7 +1819,7 @@ def test_the_recorder_gates_on_kind_and_error_class(tmp_path):
         failed,
     )
 
-    run_dir = seed(tmp_path, op_state=om.OP_PERF, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
     coordinator = coordinator_for(run_dir)
     try:
         task = SimpleNamespace(kind="op.perf", params={"op": OP, "round_no": 1})
@@ -2050,7 +1911,7 @@ def test_a_caliber_reset_reverts_the_edit_and_archives_rounds(tmp_path):
     (tree / "untracked_helper.py").write_text("x = 1\n", encoding="utf-8")
 
     run_dir = seed(
-        tmp_path, op_state=om.OP_ACCURACY, plan=PLAN_WITH_BENCH, edit_round=1
+        tmp_path, op_state=om.CANDIDATE_EDIT, plan=PLAN_WITH_BENCH, edit_round=1
     )
     _baseline_done(run_dir)
     rounds = run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
@@ -2089,11 +1950,11 @@ def test_a_caliber_reset_reverts_the_edit_and_archives_rounds(tmp_path):
 
 def test_a_reset_without_a_pending_edit_touches_nothing(tmp_path):
     """无挂起编辑的拨回只动状态——不碰 git、不造归档目录、事件里不带现场键。"""
-    run_dir = seed(tmp_path, op_state=om.OP_PROFILE, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.CANDIDATE_EDIT, plan=PLAN_WITH_BENCH)
     _write_scope(run_dir)
     _write(
         run_dir / "state" / "op-r1.json",
-        {"op_state": om.OP_PROFILE, "edit_round": 1, "profile_retries": 0},
+        {"op_state": om.CANDIDATE_EDIT, "edit_round": 1, "profile_retries": 0},
     )
     # 只换方向也算口径变化
     _write(
@@ -2116,10 +1977,10 @@ def test_a_reset_without_a_pending_edit_touches_nothing(tmp_path):
 def test_a_reject_decision_reverts_the_candidate_edit(tmp_path):
     """REJECT 弃候选前先把编辑现场收拾干净（真机 #28d 同源）。
 
-    stop verdict 的 rollback_and_stop 只改子状态走向，此前**没人执行"rollback"**：
-    REJECT 转次候选后树还挂着本候选的改动，下一个候选的基线量的是脏树，会被
-    "基线必须量干净实现"的门拦死在原地。多轮累积时回退要聚合各轮的新建名单——
-    只拿最后一轮的名单会漏掉早前轮次建的新文件。
+    审查结论 reject 只改子状态走向，此前**没人执行"rollback"**：REJECT 转次
+    候选后树还挂着本候选的改动，下一个候选的基线量的是脏树，会被"基线必须量
+    干净实现"的门拦死在原地。多轮累积时回退要聚合各轮的新建名单——只拿最后
+    一轮的名单会漏掉早前轮次建的新文件。
     """
     tree = tmp_path / "vllm-ascend"
     tree.mkdir()
@@ -2127,10 +1988,10 @@ def test_a_reject_decision_reverts_the_candidate_edit(tmp_path):
     (tree / "helper_r2.py").write_text("y = 2\n", encoding="utf-8")
     (tree / "bystander.py").write_text("别人的东西\n", encoding="utf-8")
 
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2)
     _review_ready(run_dir)
-    # 第二轮读数劣化（42.5 → 45.0：delta +5.9%）→ 停止准则申报 rollback_and_stop
-    #（agent 判定不保留——OT-7 撤后由显式动作分支进 REJECT）
+    # 第二轮读数劣化（42.5 → 45.0：delta +5.9%）→ 审查结论 reject（④随态
+    # 并入：OT-8 词表外即 REJECT_CRITIC，不再消费 stop_verdict）
     _write(
         run_dir / "round-1" / "tuning" / OP / "rounds" / "2"
         / "round2_event_20261021T030000Z.json",
@@ -2147,18 +2008,16 @@ def test_a_reject_decision_reverts_the_candidate_edit(tmp_path):
     scripts = FakeGitScripts(tree)
     coordinator = coordinator_for(run_dir, scripts=scripts)
     try:
-        inputs = coordinator._op_facts(1)  # noqa: SLF001
         _write(
-            run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
+            run_dir / "round-1" / "tuning" / OP / "critic.json",
             {
-                "action": "rollback_and_stop",
-                "reason": "连续多轮无稳定收益",
-                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
+                "verdict": "reject",
+                "rationale": "连续多轮无稳定收益",
                 "edit_round": 2,
             },
         )
         fresh = coordinator._op_facts(1)  # noqa: SLF001
-        assert fresh["stop_action"] == "rollback_and_stop"
+        assert fresh["critic_verdict"] == "reject"
 
         coordinator._advance_op_state(1, fresh)  # noqa: SLF001
         assert coordinator._read_op_state(1)["op_state"] == om.REJECT  # noqa: SLF001
@@ -2176,11 +2035,11 @@ def test_a_reject_decision_reverts_the_candidate_edit(tmp_path):
 
 def test_a_reject_without_a_pending_edit_records_no_revert(tmp_path):
     """无挂起编辑的 REJECT（如采集就失败）不留回退键——事件如实反映"没动树"。"""
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH)
     _baseline_done(run_dir)
-    # 唯一读数在噪声带内（42.5 → 44.0：+3.5%）→ 申报 rollback_and_stop、且无
-    # 任何 patch（不走 _review_ready：那会摆上可归属实测集，本用例要的恰是
-    # 无挂起编辑）
+    # 唯一读数在噪声带内（42.5 → 44.0：+3.5%）→ 审查结论 reject、且无任何
+    # patch（不走 _review_ready：那会摆上可归属实测集，本用例要的恰是无挂起
+    # 编辑）
     _write(
         run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
         / "round1_event_20261021T030000Z.json",
@@ -2188,13 +2047,11 @@ def test_a_reject_without_a_pending_edit_records_no_revert(tmp_path):
     )
     coordinator = coordinator_for(run_dir)
     try:
-        inputs = coordinator._op_facts(1)  # noqa: SLF001
         _write(
-            run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
+            run_dir / "round-1" / "tuning" / OP / "critic.json",
             {
-                "action": "rollback_and_stop",
-                "reason": "无稳定收益",
-                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
+                "verdict": "reject",
+                "rationale": "无稳定收益",
                 "edit_round": 1,
             },
         )
@@ -2238,7 +2095,7 @@ def test_a_continue_reverts_only_the_degraded_round(tmp_path):
     (tree / "helper_r2.py").write_text("y = 2\n", encoding="utf-8")
     (tree / "bystander.py").write_text("别人的东西\n", encoding="utf-8")
 
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2)
     _review_ready(run_dir)
     # 第 1 轮补上落树记录（_review_ready 摆的是无 tree 形状）——它是叠加轮，回退
     # 绝不能碰它
@@ -2252,18 +2109,16 @@ def test_a_continue_reverts_only_the_degraded_round(tmp_path):
     scripts = FakeGitScripts(tree)
     coordinator = coordinator_for(run_dir, scripts=scripts)
     try:
-        inputs = coordinator._op_facts(1)  # noqa: SLF001
         _write(
-            run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
+            run_dir / "round-1" / "tuning" / OP / "critic.json",
             {
-                "action": "continue",
-                "reason": "未达停止准则",
-                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
+                "verdict": "redirect",
+                "rationale": "未达停止准则",
                 "edit_round": 2,
             },
         )
         fresh = coordinator._op_facts(1)  # noqa: SLF001
-        assert fresh["stop_action"] == "continue"
+        assert fresh["critic_verdict"] == "redirect"
 
         coordinator._advance_op_state(1, fresh)  # noqa: SLF001
         state = coordinator._read_op_state(1)  # noqa: SLF001
@@ -2294,7 +2149,7 @@ def test_a_continue_keeps_an_improving_round(tmp_path):
     tree.mkdir()
     (tree / "helper_r2.py").write_text("y = 2\n", encoding="utf-8")
 
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2)
     _review_ready(run_dir)
     # 第 2 轮继续改善（42.5 → 30.0：speedup +29.4%）
     _degrading_round(run_dir, tree, after_us=30.0)
@@ -2302,13 +2157,11 @@ def test_a_continue_keeps_an_improving_round(tmp_path):
     scripts = FakeGitScripts(tree)
     coordinator = coordinator_for(run_dir, scripts=scripts)
     try:
-        inputs = coordinator._op_facts(1)  # noqa: SLF001
         _write(
-            run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
+            run_dir / "round-1" / "tuning" / OP / "critic.json",
             {
-                "action": "continue",
-                "reason": "未达停止准则",
-                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
+                "verdict": "redirect",
+                "rationale": "未达停止准则",
                 "edit_round": 2,
             },
         )
@@ -2327,7 +2180,7 @@ def test_a_continue_keeps_a_noise_band_round(tmp_path):
     tree = tmp_path / "vllm-ascend"
     tree.mkdir()
 
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2)
     _review_ready(run_dir)
     # 第 2 轮劣化但出不了噪声带（42.5 → 44.0：speedup -3.5%、|delta| < 5%）
     _degrading_round(run_dir, tree, after_us=44.0)
@@ -2335,13 +2188,11 @@ def test_a_continue_keeps_a_noise_band_round(tmp_path):
     scripts = FakeGitScripts(tree)
     coordinator = coordinator_for(run_dir, scripts=scripts)
     try:
-        inputs = coordinator._op_facts(1)  # noqa: SLF001
         _write(
-            run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
+            run_dir / "round-1" / "tuning" / OP / "critic.json",
             {
-                "action": "continue",
-                "reason": "未达停止准则",
-                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
+                "verdict": "redirect",
+                "rationale": "未达停止准则",
                 "edit_round": 2,
             },
         )
@@ -2360,20 +2211,18 @@ def test_a_failed_degraded_revert_records_and_continues(tmp_path):
     tree = tmp_path / "vllm-ascend"
     tree.mkdir()
 
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2)
     _review_ready(run_dir)
     _degrading_round(run_dir, tree, after_us=45.0)
 
     scripts = FakeGitScripts(tree, apply_check_ok=False)
     coordinator = coordinator_for(run_dir, scripts=scripts)
     try:
-        inputs = coordinator._op_facts(1)  # noqa: SLF001
         _write(
-            run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
+            run_dir / "round-1" / "tuning" / OP / "critic.json",
             {
-                "action": "continue",
-                "reason": "未达停止准则",
-                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
+                "verdict": "redirect",
+                "rationale": "未达停止准则",
                 "edit_round": 2,
             },
         )
@@ -2395,20 +2244,18 @@ def test_a_failed_reverse_apply_keeps_the_inflight_marker(tmp_path):
     tree = tmp_path / "vllm-ascend"
     tree.mkdir()
 
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2)
     _review_ready(run_dir)
     _degrading_round(run_dir, tree, after_us=45.0)
 
     scripts = FakeGitScripts(tree, apply_ok=False)
     coordinator = coordinator_for(run_dir, scripts=scripts)
     try:
-        inputs = coordinator._op_facts(1)  # noqa: SLF001
         _write(
-            run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
+            run_dir / "round-1" / "tuning" / OP / "critic.json",
             {
-                "action": "continue",
-                "reason": "未达停止准则",
-                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
+                "verdict": "redirect",
+                "rationale": "未达停止准则",
                 "edit_round": 2,
             },
         )
@@ -2426,91 +2273,24 @@ def test_a_failed_reverse_apply_keeps_the_inflight_marker(tmp_path):
 # ------------------------------------------------- 完成记录的纪元键控
 #
 # b24d4d3 真机卡死的根因：完成记录（任务表 succeeded 行）与产物脱钩。口径拨回
-# 把旧 rounds/ 归档后，op.accuracy 的成功记录还在、产物已挪走，派发门只看记录
-# → 机器停在 OP_ACCURACY 既不派也不走。转移门按产物判（accuracy_pass），派发门
-# 按记录判——两扇门两把钥匙，本节让它们同源。
-
-
-def test_an_accuracy_record_without_its_artifact_does_not_hold_the_gate(tmp_path):
-    """产物随 rounds/ 归档后，旧 op.accuracy 成功记录不再顶门——重派。"""
-    run_dir = seed(
-        tmp_path,
-        op_state=om.OP_ACCURACY,
-        plan=dict(PLAN_WITH_BENCH, accuracy_command=["pytest", "-k", OP]),
-    )
-    _baseline_done(run_dir)
-    store = StateStore(run_dir, "tuner-demo")
-    _seed_succeeded(store, "op.accuracy", {"op": OP, "edit_round": 1})
-    store.close()
-
-    coordinator = coordinator_for(run_dir)
-    try:
-        context = _planning_context(coordinator)
-        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.accuracy"]
-
-        # 产物落回当前轮目录（可归属集，真机 #1：patch+edit 定指纹、实测带同章）：
-        # 记录与产物重新对上，门关上
-        round1 = run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
-        round1.mkdir(parents=True, exist_ok=True)
-        (round1 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
-        _write(round1 / "edit.json", {"variable": "v1"})
-        _write(
-            round1 / "accuracy.json",
-            {
-                "op": OP,
-                "pass": True,
-                "measured_diff_sha256": om.round_edit_fingerprint(round1),
-            },
-        )
-        context = _planning_context(coordinator)
-        assert [task.kind for task in handlers.plan_tasks(context)] == []
-    finally:
-        coordinator.close()
-
-
-def test_a_perf_record_without_its_artifact_does_not_hold_the_gate(tmp_path):
-    """op.perf 同款产物背书——本次 run 它只有失败记录没踩到，重入必踩。"""
-    run_dir = seed(tmp_path, op_state=om.OP_PERF, plan=PLAN_WITH_BENCH)
-    _baseline_done(run_dir)
-    store = StateStore(run_dir, "tuner-demo")
-    _seed_succeeded(store, "op.perf", {"op": OP, "edit_round": 1})
-    store.close()
-
-    coordinator = coordinator_for(run_dir)
-    try:
-        context = _planning_context(coordinator)
-        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.perf"]
-
-        # 同款可归属集（真机 #1）：无章的 perf 不背书——章由 patch+edit 算
-        round1 = run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
-        round1.mkdir(parents=True, exist_ok=True)
-        (round1 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
-        _write(round1 / "edit.json", {"variable": "v1"})
-        _write(
-            round1 / "perf.json",
-            {
-                "op": OP,
-                "speedup_pct": 12.5,
-                "measured_diff_sha256": om.round_edit_fingerprint(round1),
-            },
-        )
-        context = _planning_context(coordinator)
-        assert [task.kind for task in handlers.plan_tasks(context)] == []
-    finally:
-        coordinator.close()
+# 把旧 rounds/ 归档后，成功记录还在、产物已挪走。四段收敛（①①④）后测量收进
+# 会话 run_test，机器不再派 op.accuracy/op.perf——记录背书不顶门的语义由
+# freeze 层的指纹对账（accuracy_reading_state/perf_measured_for）与提交门
+# （proposal.py 的 edit() 直读盘）承担，会话内重测自愈；本节钉 freeze 层的
+# 键控形态（suite_error 回退层、指纹章、config/plan 声明码优先级）。
 
 
 def test_a_stale_stamp_reopens_the_measurement_gate(tmp_path):
-    """同轮再次落盘编辑后，旧实测的章对不上——记录与产物都在也不顶门，重派。
+    """同轮再次落盘编辑后，旧实测的章对不上——读数键缺席＝未测过，须重测。
 
     真机 #1（r22 round 2）：实测发生在 a26、冻结时盘上是 a29，旧代码把 a26 的
-    数安在 a29 头上。指纹对账后这种盘面不再算"测过了"——重派实测自愈，新读数
-    盖上新章才把门关上。与上一节的"产物不在"同走键缺席分支，但盘面不同：
-    产物在、记录在、章失配。
+    数安在 a29 头上。指纹对账后这种盘面不再算"测过了"——会话内重测自愈，新
+    读数盖上新章才把门关上（消费方：``_candidate_edit`` 的 OT-6 树绑定与提交门
+    四检查，同取数口 ``accuracy_reading_state``）。
     """
     run_dir = seed(
         tmp_path,
-        op_state=om.OP_ACCURACY,
+        op_state=om.CANDIDATE_EDIT,
         plan=dict(PLAN_WITH_BENCH, accuracy_command=["pytest", "-k", OP]),
     )
     _baseline_done(run_dir)
@@ -2523,41 +2303,34 @@ def test_a_stale_stamp_reopens_the_measurement_gate(tmp_path):
         round1 / "accuracy.json",
         {"pass": True, "exit_code": 0, "measured_diff_sha256": stamp},
     )
-    store = StateStore(run_dir, "tuner-demo")
-    _seed_succeeded(store, "op.accuracy", {"op": OP, "edit_round": 1})
-    store.close()
 
-    coordinator = coordinator_for(run_dir)
-    try:
-        # 记录与产物都在、章也对：门关着
-        context = _planning_context(coordinator)
-        assert [task.kind for task in handlers.plan_tasks(context)] == []
+    tuning = run_dir / "round-1" / "tuning" / OP
+    # 记录与产物都在、章也对：读数键在，精度结论顶门
+    inputs = om.freeze_op_inputs(tuning, op_state=om.CANDIDATE_EDIT, edit_round=1)
+    assert inputs["accuracy_pass"] is True
 
-        # 同轮再次落盘另一份编辑：章失配，门重开——错配的精度结论不顶门
-        (round1 / "patch.diff").write_text("diff --git a/y b/y\n", encoding="utf-8")
-        context = _planning_context(coordinator)
-        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.accuracy"]
-    finally:
-        coordinator.close()
+    # 同轮再次落盘另一份编辑：章失配——错配的精度结论不顶门，键缺席＝未测过
+    (round1 / "patch.diff").write_text("diff --git a/y b/y\n", encoding="utf-8")
+    inputs = om.freeze_op_inputs(tuning, op_state=om.CANDIDATE_EDIT, edit_round=1)
+    assert "accuracy_pass" not in inputs
 
 
-def test_a_suite_error_record_does_not_hold_the_gate_and_redispatches(tmp_path):
-    """撞声明码的在盘旧记录判无效——不顶门、照派 op.accuracy（#50）。
+def test_a_suite_error_record_is_marked_invalid_not_failed(tmp_path):
+    """撞声明码的在盘旧记录判无效——不落 accuracy_pass，落 suite_error 标记（#50）。
 
     真机 1.95 r27 的解锁弧：旧口径把套件自爆（exit 3）记成
-    ``accuracy_pass=false`` 的业务结论，ACCURACY_FAIL_RETRY 烧掉一轮
-    edit_round、逼换机制，而九用例零跑成、机制从未被测过。plan 补声明
+    ``accuracy_pass=false`` 的业务结论，烧掉一轮 edit_round、逼换机制，
+    而九用例零跑成、机制从未被测过。plan 补声明
     ``accuracy_suite_error_codes=[3]`` 后，同一份在盘记录按「测量无效」
-    处理——不落 ``accuracy_pass``（子状态机不动，不烧轮次）、派发门走
-    「未测到」分支自动重派；修好 harness 后 resume，重派的有效测量覆盖
-    本件。**旧件不删不改名**：无效那次的痕留在任务表与事件流里，
-    ``accuracy_suite_error`` 标进冻结事实随 op_decision 事件落盘——离线
-    复算时才分得清「盘上有记录却不顶门」是指纹错配还是无效测量，两种
+    处理——不落 ``accuracy_pass``（机器不动轮次），会话里修好 harness 重测，
+    有效测量覆盖本件。**旧件不删不改名**：无效那次的痕留在任务表与事件流
+    里，``accuracy_suite_error`` 标进冻结事实随 op_decision 事件落盘——
+    离线复算时才分得清「盘上有记录却不顶门」是指纹错配还是无效测量，两种
     缺口的处置完全不同。
     """
     run_dir = seed(
         tmp_path,
-        op_state=om.OP_ACCURACY,
+        op_state=om.CANDIDATE_EDIT,
         plan=dict(
             PLAN_WITH_BENCH,
             accuracy_command=["python", "accuracy_apply_penalties.py"],
@@ -2577,31 +2350,15 @@ def test_a_suite_error_record_does_not_hold_the_gate_and_redispatches(tmp_path):
             "measured_diff_sha256": om.round_edit_fingerprint(round1),
         },
     )
-    store = StateStore(run_dir, "tuner-demo")
-    _seed_succeeded(store, "op.accuracy", {"op": OP, "edit_round": 1})
-    store.close()
 
     # 冻结事实：无效测量不落 accuracy_pass，落 suite_error 标记
     inputs = om.freeze_op_inputs(
         run_dir / "round-1" / "tuning" / OP,
-        op_state=om.OP_ACCURACY,
+        op_state=om.CANDIDATE_EDIT,
         edit_round=1,
     )
     assert "accuracy_pass" not in inputs
     assert inputs["accuracy_suite_error"] is True
-    # 子状态机不动——不是「未通过」，是「没有可判的东西」
-    assert om.decide_next_op_state(inputs) is None
-
-    coordinator = coordinator_for(run_dir)
-    try:
-        # 记录在、产物在、章也对——仍按「未测到」重派，不短路
-        context = _planning_context(coordinator)
-        tasks = handlers.plan_tasks(context)
-        assert [task.kind for task in tasks] == ["op.accuracy"]
-        # 重派的任务仍带声明码：harness 未修好时再爆，执行器还能认出来
-        assert tasks[0].params["accuracy_suite_error_codes"] == [3]
-    finally:
-        coordinator.close()
 
 
 def test_config_declared_codes_cover_a_plan_that_predates_the_declaration(tmp_path):
@@ -2615,7 +2372,7 @@ def test_config_declared_codes_cover_a_plan_that_predates_the_declaration(tmp_pa
     """
     run_dir = seed(
         tmp_path,
-        op_state=om.OP_ACCURACY,
+        op_state=om.CANDIDATE_EDIT,
         plan=dict(
             PLAN_WITH_BENCH,
             accuracy_command=["python", "accuracy_apply_penalties.py"],
@@ -2638,26 +2395,13 @@ def test_config_declared_codes_cover_a_plan_that_predates_the_declaration(tmp_pa
             "measured_diff_sha256": om.round_edit_fingerprint(round1),
         },
     )
-    store = StateStore(run_dir, "tuner-demo")
-    _seed_succeeded(store, "op.accuracy", {"op": OP, "edit_round": 1})
-    store.close()
-
     inputs = om.freeze_op_inputs(
         run_dir / "round-1" / "tuning" / OP,
-        op_state=om.OP_ACCURACY,
+        op_state=om.CANDIDATE_EDIT,
         edit_round=1,
     )
     assert "accuracy_pass" not in inputs
     assert inputs["accuracy_suite_error"] is True
-
-    coordinator = coordinator_for(run_dir)
-    try:
-        tasks = handlers.plan_tasks(_planning_context(coordinator))
-        assert [task.kind for task in tasks] == ["op.accuracy"]
-        # 重派传参与冻结判定同源：config 的 [3] 一路带到执行器
-        assert tasks[0].params["accuracy_suite_error_codes"] == [3]
-    finally:
-        coordinator.close()
 
 
 def test_plan_codes_override_the_config_fallback(tmp_path):
@@ -2665,11 +2409,11 @@ def test_plan_codes_override_the_config_fallback(tmp_path):
 
     换套件即换语义：config 的口径是装机时的人类快照，本算子真用哪套码以 plan
     为准。既不是并集也不是 config 盖 plan——plan 声明 [4] 而 config 给 [3]
-    时，exit 4 判无效、exit 3 维持业务判据收账，重派传参带 [4] 不带 [3]。
+    时，exit 4 判无效、exit 3 维持业务判据收账，判据就是 plan 的 [4] 不带 [3]。
     """
     run_dir = seed(
         tmp_path,
-        op_state=om.OP_ACCURACY,
+        op_state=om.CANDIDATE_EDIT,
         plan=dict(
             PLAN_WITH_BENCH,
             accuracy_command=["python", "accuracy_apply_penalties.py"],
@@ -2693,26 +2437,14 @@ def test_plan_codes_override_the_config_fallback(tmp_path):
             "measured_diff_sha256": om.round_edit_fingerprint(round1),
         },
     )
-    store = StateStore(run_dir, "tuner-demo")
-    _seed_succeeded(store, "op.accuracy", {"op": OP, "edit_round": 1})
-    store.close()
-
     inputs = om.freeze_op_inputs(
         run_dir / "round-1" / "tuning" / OP,
-        op_state=om.OP_ACCURACY,
+        op_state=om.CANDIDATE_EDIT,
         edit_round=1,
     )
     # exit 4 只在 plan 的 [4] 里：config 若参与（并集或覆盖），判据就不是这组
     assert "accuracy_pass" not in inputs
     assert inputs["accuracy_suite_error"] is True
-
-    coordinator = coordinator_for(run_dir)
-    try:
-        tasks = handlers.plan_tasks(_planning_context(coordinator))
-        assert [task.kind for task in tasks] == ["op.accuracy"]
-        assert tasks[0].params["accuracy_suite_error_codes"] == [4]
-    finally:
-        coordinator.close()
 
 
 def test_the_delta_report_is_rekeyed_when_the_measured_result_changes(tmp_path):
@@ -2721,7 +2453,7 @@ def test_the_delta_report_is_rekeyed_when_the_measured_result_changes(tmp_path):
     多轮编辑是 MAX_EDIT_ROUNDS=8 的主路径：第二轮起若旧记录仍顶门，机器会拿
     第一轮的 comparison 判第二轮的收益。
     """
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH)
     _review_ready(run_dir)
     store = StateStore(run_dir, "tuner-demo")
     # 旧记录量的是另一份 after_result（旧轮次的结果文件）
@@ -2747,59 +2479,36 @@ def test_the_delta_report_is_rekeyed_when_the_measured_result_changes(tmp_path):
         coordinator.close()
 
 
-def test_the_stop_verdict_only_counts_for_the_state_it_judged(tmp_path):
-    """stop_verdict 按迭代状态摘要对账：换轮/重测后旧 verdict 视同不存在。
-
-    转移门读 ``stop_action``——不键控的话，多轮循环里机器会在再入的 OP_REVIEW
-    上拿着上一轮的结论直接走人，重判根本不会发生。
-    """
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
-    _review_ready(run_dir)
-    coordinator = coordinator_for(run_dir)
-    try:
-        # 转移门消费的是 _op_facts 的未过滤事实（_freeze 按白名单裁剪）
-        inputs = coordinator._op_facts(1)  # noqa: SLF001
-        verdict_path = run_dir / "round-1" / "tuning" / OP / "stop_verdict.json"
-
-        # 无键的旧文件：对不上账，视同不存在（重跑一次脚本的代价远小于拿旧结论）
-        _write(verdict_path, {"action": "continue", "reason": "带内"})
-        assert coordinator._op_facts(1)["stop_verdict_present"] is False  # noqa: SLF001
-
-        # 盖上当前状态的摘要：verdict 生效
-        _write(
-            verdict_path,
-            {
-                "action": "continue",
-                "reason": "带内",
-                "state_sha256": om.state_digest(inputs["op_iteration_state"]),
-                "edit_round": 1,
-            },
-        )
-        fresh = coordinator._op_facts(1)  # noqa: SLF001
-        assert fresh["stop_verdict_present"] is True
-        assert fresh["stop_action"] == "continue"
-
-        # 同轮重测换了结果文件：迭代状态变了，旧 verdict 不再顶门
-        _write(
-            run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
-            / "round1_event_20261021T030000Z.json",
-            {"op": OP, "variant": "round1", "kernel_avg_us": 28.7},
-        )
-        assert coordinator._op_facts(1)["stop_verdict_present"] is False  # noqa: SLF001
-    finally:
-        coordinator.close()
-
-
 def test_the_critic_verdict_only_counts_for_its_edit_round(tmp_path):
     """critic 结论属于某一轮：翻轮后旧 verdict 不顶 OT-8，重审。"""
     run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2)
-    _baseline_done(run_dir)
+    _review_ready(run_dir)  # 基线 + 第一轮读数
+    # 第二轮的当轮读数（消残局拨回；after_result 也随 latest 取到它）
+    rounds2 = run_dir / "round-1" / "tuning" / OP / "rounds" / "2"
+    rounds2.mkdir(parents=True, exist_ok=True)
+    (rounds2 / "patch.diff").write_text("diff --git a/y b/y\n", encoding="utf-8")
+    _write(rounds2 / "edit.json", {"variable": "v2"})
+    stamp2 = om.round_edit_fingerprint(rounds2)
+    _write(
+        rounds2 / "round2_event_20261021T030000Z.json",
+        {"op": OP, "variant": "round2", "kernel_avg_us": 28.7},
+    )
+    _write(rounds2 / "perf.json", {"measured": True, "measured_diff_sha256": stamp2})
     store = StateStore(run_dir, "tuner-demo")
     _seed_succeeded(store, "op.critic", {"op": OP, "edit_round": 1})
     store.close()
 
     coordinator = coordinator_for(run_dir)
     try:
+        context = _planning_context(coordinator)
+        _seed_succeeded(
+            coordinator.store,
+            "op.delta_report",
+            {
+                "baseline_result": context.inputs["op_baseline_result"],
+                "after_result": context.inputs["op_after_result"],
+            },
+        )
         context = _planning_context(coordinator)
         tasks = handlers.plan_tasks(context)
         assert [task.kind for task in tasks] == ["op.critic"]
@@ -2818,110 +2527,6 @@ def test_the_critic_verdict_only_counts_for_its_edit_round(tmp_path):
         coordinator.close()
 
 
-def test_a_stale_stop_verdict_replans_the_stop_evaluation(tmp_path):
-    """第二轮编辑再入 OP_REVIEW：第一轮的 stop_eval 记录不再顶派发门。
-
-    多轮编辑同住一个 round_no——``done`` 只知道"本阶段本轮成功过"，不知道判的
-    是哪一份状态。转移门按状态摘要对账（翻轮后旧 verdict 视同不存在，等重判），
-    派发门若只认记录就永远不派重判：两门各等各的，机器死锁在 OP_REVIEW。多轮
-    编辑是 MAX_EDIT_ROUNDS=8 的主路径，这是第二轮起必踩的死锁。
-    """
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH, edit_round=2)
-    _review_ready(run_dir)  # 第一轮读数
-    # edit_round=2 记的是已完成的第二轮编辑——patch 在。它的读数尚未落地不是
-    # 真机形态（读数与 OP_REVIEW 入口同时落：OP_PERF 的转移以量测过为前提），
-    # 故第一份摘要直接按 iteration_state 算、不经协调器——残局拨回会把
-    # "读数不在的 OP_REVIEW"当残局拨走，而这个块只是要盖旧章
-    rounds2 = run_dir / "round-1" / "tuning" / OP / "rounds" / "2"
-    rounds2.mkdir(parents=True)
-    (rounds2 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
-    old_state = om.iteration_state(
-        run_dir / "round-1" / "tuning" / OP, edit_round=2, goal_pct=None
-    )
-    _write(
-        run_dir / "round-1" / "tuning" / OP / "stop_verdict.json",
-        {
-            "action": "continue",
-            "reason": "带内",
-            "state_sha256": om.state_digest(old_state),
-            "edit_round": 1,
-        },
-    )
-
-    # 第二轮读数落地——读数与 perf 章同落（真机 #1 起，OP_PERF 的转移以量测
-    # 过为前提，无章读数不进迭代状态）——迭代状态变了，旧 verdict 对不上账
-    _write(
-        run_dir / "round-1" / "tuning" / OP / "rounds" / "2"
-        / "round2_event_20261021T030000Z.json",
-        {"op": OP, "variant": "round2", "kernel_avg_us": 28.7},
-    )
-    _write(
-        run_dir / "round-1" / "tuning" / OP / "rounds" / "2" / "perf.json",
-        {
-            "measured": True,
-            "measured_diff_sha256": om.round_edit_fingerprint(rounds2),
-        },
-    )
-    coordinator = coordinator_for(run_dir)
-    try:
-        # 对比报告已按当前两份 result 入账（delta 键控放行），第一轮的 stop_eval
-        # 记录也在——但 verdict 纪元已失效，重判必须派得出去
-        context = _planning_context(coordinator)
-        _seed_succeeded(
-            coordinator.store,
-            "op.delta_report",
-            {
-                "op": OP,
-                "baseline_result": context.inputs["op_baseline_result"],
-                "after_result": context.inputs["op_after_result"],
-            },
-        )
-        _seed_succeeded(
-            coordinator.store, "op.stop_eval", {"op": OP, "edit_round": 1, "state": {}}
-        )
-        context = _planning_context(coordinator)
-        tasks = handlers.plan_tasks(context)
-        assert [task.kind for task in tasks] == ["op.stop_eval"]
-        # 派出的任务带上当前迭代状态——执行器据此落盘盖新章
-        assert tasks[0].params["state"] == context.inputs["op_iteration_state"]
-    finally:
-        coordinator.close()
-
-
-def test_a_corrupted_stop_verdict_replans_the_stop_evaluation(tmp_path):
-    """stop_verdict.json 写坏（进程被杀落半截文件）：记录在也要重判。
-
-    记录只知道"做过"，不知道 verdict 还读不读得出来——只认记录的话，转移门
-    （``stop_verdict_present`` 对不上账，等重判）与派发门（记录顶门，不派）各等
-    各的，死锁。产物背书与 op.accuracy/op.perf 的门同款。
-    """
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
-    _review_ready(run_dir)
-    coordinator = coordinator_for(run_dir)
-    try:
-        context = _planning_context(coordinator)
-        _seed_succeeded(
-            coordinator.store,
-            "op.delta_report",
-            {
-                "op": OP,
-                "baseline_result": context.inputs["op_baseline_result"],
-                "after_result": context.inputs["op_after_result"],
-            },
-        )
-        _seed_succeeded(
-            coordinator.store, "op.stop_eval", {"op": OP, "edit_round": 1, "state": {}}
-        )
-        # 半截 JSON：读不出来，视同没判过
-        (run_dir / "round-1" / "tuning" / OP / "stop_verdict.json").write_text(
-            '{"action": "contin', encoding="utf-8"
-        )
-        context = _planning_context(coordinator)
-        assert [task.kind for task in handlers.plan_tasks(context)] == ["op.stop_eval"]
-    finally:
-        coordinator.close()
-
-
 def test_a_critic_record_without_its_artifact_does_not_hold_the_gate(tmp_path):
     """critic.json 损坏：审查记录在也要重审——记录与产物脱钩的死锁。
 
@@ -2930,13 +2535,22 @@ def test_a_critic_record_without_its_artifact_does_not_hold_the_gate(tmp_path):
     派发门只认记录不派——死锁在 CRITIC_GATE。与 op.perf 的产物背书门同款。
     """
     run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=1)
-    _baseline_done(run_dir)
+    _review_ready(run_dir)  # 两份 result 齐：对比报告才派得出去、审查才轮得到
     store = StateStore(run_dir, "tuner-demo")
     _seed_succeeded(store, "op.critic", {"op": OP, "edit_round": 1})
     store.close()
 
     coordinator = coordinator_for(run_dir)
     try:
+        context = _planning_context(coordinator)
+        _seed_succeeded(
+            coordinator.store,
+            "op.delta_report",
+            {
+                "baseline_result": context.inputs["op_baseline_result"],
+                "after_result": context.inputs["op_after_result"],
+            },
+        )
         # 记录的轮次对得上当前轮，但 verdict 文件是半截 JSON
         (run_dir / "round-1" / "tuning" / OP / "critic.json").write_text(
             '{"verdict": "appr', encoding="utf-8"
@@ -2981,7 +2595,7 @@ def test_two_gauge_failures_open_a_window_instead_of_burning_the_candidate(tmp_p
         # 派发层同源停派：pending_proposal 开窗分支挡住基线任务并说破修法
         context = _planning_context(coordinator)
         assert handlers.plan_tasks(context) == []
-        pending = om.pending_proposal(context.inputs, bound_analyzed=False, edit_refusal=None)
+        pending = om.pending_proposal(context.inputs, edit_refusal=None)
         assert pending is not None and pending.action == "op.plan"
         assert "量具自爆" in pending.why
         assert "ERR02007" in pending.why
@@ -3220,7 +2834,7 @@ def test_env_or_build_rejection_carries_the_failure_tail_to_the_next_round(tmp_p
         assert facts["op_state"] == om.REJECT
         # 交接信号渲染的是产物契约：终态等的是 tuning_result
         context = _planning_context(coordinator)
-        pending = om.pending_proposal(context.inputs, bound_analyzed=False, edit_refusal=None)
+        pending = om.pending_proposal(context.inputs, edit_refusal=None)
         assert pending is not None and "tuning_result" in (pending.why or "")
         # 第二跳：会话按指引落产物，阶段经产物门换轮结转
         _write(
@@ -3262,7 +2876,7 @@ def test_two_prof_failures_open_a_window_instead_of_blind_redispatch(tmp_path):
     """
     run_dir = seed(
         tmp_path,
-        op_state=om.OP_PROFILE,
+        op_state=om.OP_BASELINE,
         plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
     )
     _baseline_done(run_dir)
@@ -3287,12 +2901,12 @@ def test_two_prof_failures_open_a_window_instead_of_blind_redispatch(tmp_path):
         facts = coordinator._op_facts(1)  # noqa: SLF001
         assert facts["op_prof_window"] is True
         assert any("EE1003" in t for t in facts["op_prof_tails"])
-        # 停留 OP_PROFILE：窗拦住 RECOLLECT，重采预算不烧、候选不动
+        # 停留 OP_BASELINE：窗拦住 RECOLLECT，重采预算不烧、候选不动
         assert om.decide_next_op_state(facts) is None
         # 派发层同源停派：pending_proposal 开窗分支挡住采集任务并说破修法
         context = _planning_context(coordinator)
         assert handlers.plan_tasks(context) == []
-        pending = om.pending_proposal(context.inputs, bound_analyzed=False, edit_refusal=None)
+        pending = om.pending_proposal(context.inputs, edit_refusal=None)
         assert pending is not None and pending.action == "op.plan"
         assert "采集通道自爆" in pending.why
         assert "EE1003" in pending.why
@@ -3318,7 +2932,7 @@ def test_prof_window_parks_even_when_msopprof_never_succeeded(tmp_path):
     """
     run_dir = seed(
         tmp_path,
-        op_state=om.OP_PROFILE,
+        op_state=om.OP_BASELINE,
         plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
     )
     _baseline_done(run_dir)
@@ -3339,7 +2953,7 @@ def test_prof_window_parks_even_when_msopprof_never_succeeded(tmp_path):
         assert om.decide_next_op_state(facts) is None
         context = _planning_context(coordinator)
         assert handlers.plan_tasks(context) == []
-        pending = om.pending_proposal(context.inputs, bound_analyzed=False, edit_refusal=None)
+        pending = om.pending_proposal(context.inputs, edit_refusal=None)
         assert pending is not None and "采集通道自爆" in pending.why
     finally:
         coordinator.close()
@@ -3349,7 +2963,7 @@ def test_a_single_prof_failure_still_gets_one_recollect(tmp_path):
     """单败不开窗：偶发失败给一次重采机会（窗在两连败上）。"""
     run_dir = seed(
         tmp_path,
-        op_state=om.OP_PROFILE,
+        op_state=om.OP_BASELINE,
         plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
     )
     _baseline_done(run_dir)
@@ -3368,7 +2982,7 @@ def test_a_single_prof_failure_still_gets_one_recollect(tmp_path):
         assert facts["op_prof_window"] is False
         decision = om.decide_next_op_state(facts)
         assert decision is not None
-        assert decision.target == om.OP_PROFILE
+        assert decision.target == om.OP_BASELINE
         assert decision.reason == om.OpReason.RECOLLECT
     finally:
         coordinator.close()
@@ -3383,12 +2997,13 @@ def test_a_re_proposed_plan_clears_the_prof_account_and_redispatches_stamped(tmp
     """
     run_dir = seed(
         tmp_path,
-        op_state=om.OP_PROFILE,
+        op_state=om.OP_BASELINE,
         plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
     )
     _baseline_done(run_dir)
     coordinator = coordinator_for(run_dir)
     try:
+        _seed_succeeded(coordinator.store, "op.baseline", {"op": OP})
         _seed_succeeded(coordinator.store, "op.msopprof", {"op": OP})
         old_gauge = coordinator._op_facts(1)["op_prof_gauge"]  # noqa: SLF001
         for _ in range(om.PROF_FAILURES_TO_WINDOW):
@@ -3428,12 +3043,13 @@ def test_pre_knife_prof_failures_do_not_open_the_window(tmp_path):
     """
     run_dir = seed(
         tmp_path,
-        op_state=om.OP_PROFILE,
+        op_state=om.OP_BASELINE,
         plan=dict(PLAN_WITH_BENCH, msopprof_args=["--op", OP]),
     )
     _baseline_done(run_dir)
     coordinator = coordinator_for(run_dir)
     try:
+        _seed_succeeded(coordinator.store, "op.baseline", {"op": OP})
         for _ in range(3):  # r004 的 0009-0011 三笔即此形态
             _seed_failed(
                 coordinator.store,
@@ -3462,7 +3078,7 @@ def test_a_lost_baseline_reading_dials_back_to_remeasure_without_touching_the_ed
     量的仍是这把尺。沿用口径拨回的破坏性处置会把完好的编辑也退掉——重测落新
     读数后机器沿既有记录重走，delta 因基线换了新文件自然重算，编辑无须重提。
     """
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH)
     _review_ready(run_dir)
     shutil.rmtree(run_dir / "round-1" / "tuning" / OP / "baseline")
 
@@ -3487,7 +3103,7 @@ def test_a_lost_baseline_reading_dials_back_to_remeasure_without_touching_the_ed
         ]
     finally:
         store.close()
-    assert resets == [{"from": om.OP_REVIEW, "to": om.OP_BASELINE}]
+    assert resets == [{"from": om.CRITIC_GATE, "to": om.OP_BASELINE}]
 
 
 def test_a_lost_round_measurement_dials_back_to_a_new_edit(tmp_path):
@@ -3498,7 +3114,7 @@ def test_a_lost_round_measurement_dials_back_to_a_new_edit(tmp_path):
     的 verdict 又因迭代状态变化而失配——三面皆空，每次 resume 空转一次调起
     预算。拨回后"在等什么"说得出下一步（op.edit 提案），自纠回路接上。
     """
-    run_dir = seed(tmp_path, op_state=om.OP_REVIEW, plan=PLAN_WITH_BENCH)
+    run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH)
     _review_ready(run_dir)
     shutil.rmtree(run_dir / "round-1" / "tuning" / OP / "rounds")
 
@@ -3507,7 +3123,7 @@ def test_a_lost_round_measurement_dials_back_to_a_new_edit(tmp_path):
         facts = coordinator._op_facts(1)  # noqa: SLF001
         assert facts["op_state"] == om.CANDIDATE_EDIT
         # 活路是提案不是空等
-        pending = om.pending_proposal(facts, bound_analyzed=True, edit_refusal=None)
+        pending = om.pending_proposal(facts, edit_refusal=None)
         assert pending is not None and pending.action == "op.edit"
     finally:
         coordinator.close()
@@ -3517,7 +3133,7 @@ def test_a_lost_round_measurement_dials_back_to_a_new_edit(tmp_path):
     finally:
         store.close()
     assert resets == [
-        {"from": om.OP_REVIEW, "to": om.CANDIDATE_EDIT, "edit_round": 1}
+        {"from": om.CRITIC_GATE, "to": om.CANDIDATE_EDIT, "edit_round": 1}
     ]
 
 
@@ -3536,18 +3152,24 @@ def test_residual_dial_backs_do_not_reopen_a_closed_candidate(tmp_path):
         coordinator.close()
 
 
-def test_a_lost_round_measurement_in_op_perf_keeps_its_own_recovery(tmp_path):
-    """读数丢失只拨 OP_REVIEW：OP_PERF 的派发门有产物背书、自己重派重测。"""
-    run_dir = seed(tmp_path, op_state=om.OP_PERF, plan=PLAN_WITH_BENCH)
+def test_a_lost_round_measurement_in_the_baseline_state_keeps_its_own_recovery(
+    tmp_path,
+):
+    """读数丢失只拨 CRITIC_GATE：OP_BASELINE 的派发门有产物背书、自己重派。
+
+    基线段不靠 rounds/ 的读数顶门（基线/采集各有产物背书），删了 rounds/
+    它照派基线任务——不进残局拨回的名单。
+    """
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
     _review_ready(run_dir)
     shutil.rmtree(run_dir / "round-1" / "tuning" / OP / "rounds")
 
     coordinator = coordinator_for(run_dir)
     try:
         facts = coordinator._op_facts(1)  # noqa: SLF001
-        assert facts["op_state"] == om.OP_PERF
+        assert facts["op_state"] == om.OP_BASELINE
         context = _planning_context(coordinator)
         kinds = [task.kind for task in handlers.plan_tasks(context)]
-        assert "op.perf" in kinds
+        assert "op.baseline" in kinds
     finally:
         coordinator.close()

@@ -755,14 +755,20 @@ def bound_verdict(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
 
 def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
-    """记录本轮的单变量改动——**记它实际改了什么，不记它声称改了什么**。
+    """提交本轮的单变量改动——**记它实际改了什么，不记它声称改了什么**。
 
     入：``context.task.params`` 需含 ``op``；支持 ``variable``（本轮改的那一个变量）、
     ``work_dir``（只用于核对）、``diff``（只用于核对）、``edit_round``、``round_no``。
     出：产物为 ``round-N/tuning/<op>/rounds/<i>/patch.diff``。
 
+    **op.edit 即提交**（①②，10-29 拍板）：会话主循环内改-测循环（改工程树 →
+    run_test 测 → 自判）不落此门；走到这里的就是把本轮改动交上去判收——四检查
+    全过＝接纳（候选登记、无中间态直达审查），任何一项不过＝拒收并指路。本函数
+    是接纳判定的**唯一判定点**：机器判定节（``_candidate_edit``）不复核提交物，
+    只看接纳产物在不在。
+
     改动仍由 agent 在工程仓里写（部署侧那台机上 vllm-ascend 是 editable 安装且
-    import 直接解析到工程仓，所以改在隔离副本里根本测不到）；本执行器做四件事：
+    import 直接解析到工程仓，所以改在隔离副本里根本测不到）；本执行器做五件事：
 
     1. **工作树由控制面定**，不取提案给的路径：主树取 ``resolved`` 的
        ``vllm_ascend_root``；主树干净而配置的上游仓（``vllm_root``）有改动时选
@@ -787,6 +793,12 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
        同一份改动用同一把量尺再量一遍不会有新信息；**critic redirect 在案时
        豁免**（回炉重审的处方正是同 diff 补证重提，豁免记 ``duplicate_exempted``
        入 edit 记录）。
+    5. **提交门四检查**：读数半边（OT-6 精度 pass 树绑定——accuracy 记录须与
+       本次编辑同指纹且 pass，套件自爆按未测到算；perf 读数同指纹在场）与机制
+       清单收口（remaining 清空或 exhausted 带证据）。四检查与契约解析/指纹门
+       全过＝接纳；缺半边拒收指路 run_test 先测后提（②翻面：双轨兜底退役，
+       提交不触发控制面测量），fail 拒收指路回滚换机制，清单缺口指路 op.plan
+       收口（④：停止判定归 agent，清单是收手的防悬空凭据）。
     """
     from msagent.tuner_orchestrator.executors import patch as pt
 
@@ -887,11 +899,11 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 时效绑定（P2.7，run_test 通道）：本轮已有实测产物时，其指纹须与本次提交的
     # 编辑一致——测的是 A、提交的是 A′，数字与改动的对应关系就被静默偷换了。
     # 会话内 run_test 的读数盖的是测量时刻的工作树指纹（operator.py 的盖章
-    # 回落）；本次提交的 patch 与测量时同树即同 diff、同指纹。**只拦失配，不拦
-    # 缺失**：缺 accuracy/perf 任一边是合法的混合提交（那半边提交后由代码测量
-    # ——双轨兜底），把"藏起来的一份"交机器复测发现，比为省一次复测而误伤混合
-    # 提交划算。指纹为 None 的产物（无可归因改动时测的）同样不拦——机器按未测
-    # 处理。**在写 patch.diff 之前**：拒了的提交不该改动轮目录现场
+    # 回落）；本次提交的 patch 与测量时同树即同 diff、同指纹。**此门只拦失配**：
+    # 缺失不再放行（②翻面，10-29 拍板——「缺半边交机器补测」的双轨兜底随九态
+    # 撤而退役），由下方读数半边检查拒收并指路 run_test 先测后提。指纹为 None
+    # 的产物（无可归因改动时测的）在此不拦——读数半边按未测处理。
+    # **在写 patch.diff 之前**：拒了的提交不该改动轮目录现场
     from msagent.tuner_orchestrator.phases import op_machine as om
 
     fingerprint = om.edit_fingerprint(generated.diff, generated.untracked)
@@ -917,7 +929,7 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(
             "测量后工作树已变化：" + "、".join(stale)
             + " 的读数属于改动前的树（指纹对不上）。提交不会触发控制面测量，"
-            "机器补测也只补缺失的半边——测过别的树的旧读数只能由你在会话内重测"
+            "机器不代跑——测过别的树的旧读数只能由你在会话内重测"
             '刷新：`run_tool(tool_name="run_test", tool_args={"kind": "'
             + example + '"})`，需重测 ' + kinds + order
             + "。读数落盘后重提这份改动，本条拒绝即消除",
@@ -946,6 +958,54 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 "本条拒绝即消除",
                 ERROR_CONTRACT,
             )
+
+    # —— 提交门四检查（①②④，10-29 拍板）：契约解析与指纹门在上方已过
+    # （generate_diff/重复门/时效绑定/⑥b 纪元核），这里是读数半边（OT-6 精度
+    # pass 树绑定＋perf 在场）与机制清单收口。四检查全过＝接纳：候选登记、轮次
+    # 推进、无中间态直达 CRITIC_GATE——本函数是接纳判定的**唯一判定点**，机器
+    # 判定节不复核提交物（``_candidate_edit`` 只看接纳产物在不在）。判定与
+    # freeze 同一取数口（``om.accuracy_reading_state``/``om.perf_measured_for``
+    # /``om.mechanism_closure``），同轮的拒绝行与 op_decision 事件快照才对得
+    # 上账
+    reading = om.accuracy_reading_state(round_dir, fingerprint, tuning_base)
+    if reading in ("absent", "suite_error"):
+        reason = (
+            "本轮改动的精度记录撞了套件自爆退出码（measurement 无效，#50）"
+            if reading == "suite_error"
+            else "本轮改动还没有同指纹的精度记录"
+        )
+        return failed(
+            reason + "——提交不触发控制面测量，先测后提：会话内 "
+            '`run_tool(tool_name="run_test", tool_args={"kind": "accuracy"})` '
+            "落读数后重提这份改动，本条拒绝即消除",
+            ERROR_CONTRACT,
+        )
+    if reading == "fail":
+        return failed(
+            "本轮改动的精度记录是 fail——这不是缺读数，是读数说「不收」。先回滚"
+            "本轮改动（工作树恢复干净）换别的机制或变量：fail 的改动不进提交门，"
+            "提交上去也过不了对账；确认精度结论本身可疑（如精度命令口径错）时，"
+            "经 op.plan 重提 accuracy_command/accuracy_regex 后重测",
+            ERROR_CONTRACT,
+        )
+    if not om.perf_measured_for(round_dir, fingerprint):
+        return failed(
+            "本轮改动还没有同指纹的 perf 读数——提交不触发控制面测量，先测后提："
+            '会话内 `run_tool(tool_name="run_test", tool_args={"kind": "perf"})` '
+            "落读数后重提这份改动，本条拒绝即消除",
+            ERROR_CONTRACT,
+        )
+    # 机制清单（④防悬空）：停止判定归 agent 自判后，「何时收手」的凭据落在
+    # 清单上——critic 对账（OT-8）与负结果申报出口（``_candidate_edit``）都读
+    # 同一份。缺口文案自带 op.plan 收口指引
+    closed, gap = om.mechanism_closure(_read_json(tuning_base / "plan.json"))
+    if not closed:
+        return failed(
+            "机制清单未收口：" + gap + "。收口经 op.plan 重提——达标早停把 "
+            "remaining_mechanisms 清空，机制穷尽给每条 exhausted_mechanisms 附"
+            "尝试证据；收口后重提本条即过",
+            ERROR_CONTRACT,
+        )
 
     (round_dir / "patch.diff").write_text(generated.diff, encoding="utf-8")
     # ``tree`` 是实际核对的树（可为主树或上游仓树）——口径拨回的自动回退按这

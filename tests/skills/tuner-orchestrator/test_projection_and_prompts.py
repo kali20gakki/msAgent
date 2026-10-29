@@ -330,7 +330,6 @@ def test_pending_proposal_renders_the_gauge_window():
                 "RuntimeError: ERR02007 kDouble not supported",
             ),
         },
-        bound_analyzed=False,
         edit_refusal=None,
     )
     assert pending is not None
@@ -1150,9 +1149,9 @@ def test_projection_awaits_a_reproposal_when_the_plan_is_refused(tmp_path):
     """plan 被执行器拒收时，"在等什么"说的是修正重提并带上拒收原因。
 
     这是反馈回路的出口侧：门禁拒绝有 denials 一节、提案路由的执行失败有
-    failed_proposals 一节，而协调器直派的 plan 源任务（op.perf/op.baseline 等）
-    被拒收时只有这条路能到 agent 手上——拒收原因必须在"在等什么"里，不能
-    只剩"提案被接纳"（真机：卡钉门拦下 op.perf 四连败，agent 侧 denied: 0）。
+    failed_proposals 一节，而协调器直派的 plan 源任务（op.baseline 等）被
+    拒收时只有这条路能到 agent 手上——拒收原因必须在"在等什么"里，不能
+    只剩"提案被接纳"（真机：卡钉门拦下基线四连败，agent 侧 denied: 0）。
     """
     import hashlib
 
@@ -1161,7 +1160,7 @@ def test_projection_awaits_a_reproposal_when_the_plan_is_refused(tmp_path):
     run_dir = _seed_operator_run(
         tmp_path,
         plan={"benchmark_command": "pytest -q", "timing_regex": r"(\d+)us"},
-        op_state=om.OP_PERF,
+        op_state=om.OP_BASELINE,
     )
     plan_path = run_dir / "round-1" / "tuning" / "AscendMLA" / "plan.json"
     store = StateStore(run_dir, "run-ot")
@@ -1169,7 +1168,7 @@ def test_projection_awaits_a_reproposal_when_the_plan_is_refused(tmp_path):
     store.append_event(
         "op_plan_refused",
         {
-            "kind": "op.perf",
+            "kind": "op.baseline",
             "error": "基准命令把可见卡钉在 4，而本 run 分到的是 2,3",
             "plan_sha256": hashlib.sha256(plan_path.read_bytes()).hexdigest(),
         },
@@ -1181,7 +1180,7 @@ def test_projection_awaits_a_reproposal_when_the_plan_is_refused(tmp_path):
     finally:
         store.close()
     assert proj.pending_action == "op.plan"
-    assert "op.perf" in proj.pending_why
+    assert "op.baseline" in proj.pending_why
     assert "钉" in proj.pending_why, "拒收原因必须原文到 agent 手上"
 
 
@@ -1351,7 +1350,6 @@ def test_a_refusal_beats_the_missing_parameter_wait():
             "op_plan": {"benchmark_command": "ASCEND_RT_VISIBLE_DEVICES=4 bench"},
             "op_refusal": {"kind": "op.baseline", "error": "词表外方向"},
         },
-        bound_analyzed=False,
         edit_refusal=None,
     )
     assert pending is not None and pending.action == "op.plan"
@@ -1407,7 +1405,7 @@ def test_pending_edit_warns_about_caliber_fit():
     这句提醒就是让核口径发生在每一次 op.edit 之前。"""
     from msagent.tuner_orchestrator.phases import op_machine as om
 
-    pending = om.pending_proposal({"op_state": om.CANDIDATE_EDIT}, bound_analyzed=True, edit_refusal=None)
+    pending = om.pending_proposal({"op_state": om.CANDIDATE_EDIT}, edit_refusal=None)
     assert pending is not None and pending.action == "op.edit"
     assert "先核一眼口径" in pending.why
     assert "算子级 microbench" in pending.why
@@ -1423,7 +1421,7 @@ def _section_pending_text_for(op_state: str) -> str:
     from msagent.tuner_orchestrator.agents import prompts as ap
     from msagent.tuner_orchestrator.phases import op_machine as om
 
-    pending = om.pending_proposal({"op_state": op_state}, bound_analyzed=True, edit_refusal=None)
+    pending = om.pending_proposal({"op_state": op_state}, edit_refusal=None)
     proj = SimpleNamespace(
         pending_action=pending.action if pending else "",
         pending_missing=pending.missing if pending else (),
@@ -1461,45 +1459,41 @@ def test_planner_and_prompt_read_the_same_judgement(tmp_path):
         "op_state": "OP_BASELINE",
         "op_plan": {"benchmark_command": "x", "timing_json_field": "us"},
     }
-    assert om.pending_proposal(incomplete, bound_analyzed=False, edit_refusal=None) is not None
-    assert om.pending_proposal(complete, bound_analyzed=False, edit_refusal=None) is None
+    assert om.pending_proposal(incomplete, edit_refusal=None) is not None
+    assert om.pending_proposal(complete, edit_refusal=None) is None
 
 
 def test_pending_covers_every_proposal_awaiting_substate():
-    """每个"等提案"的子状态都要能说出在等谁——缺一个就是那一步上没有提示。"""
+    """每个"等提案"的子状态都要能说出在等谁——缺一个就是那一步上没有提示。
+
+    四段收敛后等提案的只剩两段：基线＋采集同段等 op.plan（量具与采集参数都由
+    agent 给、控制面执行），编辑段等 op.edit。终态（ACCEPT/REJECT）等的
+    tuning_result 有专门用例；CRITIC_GATE 与机器段的其余时刻是确定性任务，
+    由 test_pending_says_nothing_for_deterministic_substates 盯着。
+    """
     from msagent.tuner_orchestrator.phases import op_machine as om
 
     cases = {
         om.OP_BASELINE: "op.plan",
-        om.OP_PROFILE: "op.plan",
         om.CANDIDATE_EDIT: "op.edit",
-        om.OP_ACCURACY: "op.plan",
     }
     for state, expected in cases.items():
-        pending = om.pending_proposal({"op_state": state}, bound_analyzed=False, edit_refusal=None)
+        pending = om.pending_proposal({"op_state": state}, edit_refusal=None)
         assert pending is not None, f"{state} 说不出在等什么"
         assert pending.action == expected
         assert pending.missing and pending.why
-
-    after_screen = om.pending_proposal(
-        {"op_state": om.BOUND_ANALYSIS}, bound_analyzed=True,
-        edit_refusal=None,
-    )
-    assert after_screen is not None and after_screen.action == "op.bound_verdict"
-    # 初筛没跑完时等的是确定性任务，不是提案
-    assert om.pending_proposal({"op_state": om.BOUND_ANALYSIS}, bound_analyzed=False, edit_refusal=None) is None
 
 
 def test_pending_says_nothing_for_deterministic_substates():
     """纯确定性的子状态不该冒出一条"在等提案"——那会让 agent 去提它提不了的东西。
 
-    终态（ACCEPT/REJECT）不在此列：它们等的恰是一条交付（调优结论）。真机 #29
-    之前把它俩归进这里——agent 得不到"该交什么"的提示而即兴提 op.edit，两轮
-    resume 全部白烧。"""
+    四段收敛后机器确定性段只剩结论门禁（CRITIC_GATE）：critic 裁定由控制面
+    落盘与消费，agent 没有可提案的入口。终态（ACCEPT/REJECT）不在此列：它们
+    等的恰是一条交付（调优结论）。真机 #29 之前把它俩归进这里——agent 得不到
+    "该交什么"的提示而即兴提 op.edit，两轮 resume 全部白烧。"""
     from msagent.tuner_orchestrator.phases import op_machine as om
 
-    for state in (om.OP_PERF, om.OP_REVIEW, om.CRITIC_GATE):
-        assert om.pending_proposal({"op_state": state}, bound_analyzed=True, edit_refusal=None) is None
+    assert om.pending_proposal({"op_state": om.CRITIC_GATE}, edit_refusal=None) is None
 
 
 def test_pending_for_a_rejected_candidate_points_to_the_phase_exit():
@@ -1513,7 +1507,7 @@ def test_pending_for_a_rejected_candidate_points_to_the_phase_exit():
     from msagent.tuner_orchestrator.phases import handoff
     from msagent.tuner_orchestrator.phases import op_machine as om
 
-    pending = om.pending_proposal({"op_state": om.REJECT}, bound_analyzed=True, edit_refusal=None)
+    pending = om.pending_proposal({"op_state": om.REJECT}, edit_refusal=None)
     assert pending is not None
     assert "SUBMIT_RESULT" in pending.action and "tuning_result" in pending.action
     assert "tuning_result.json" in pending.why
@@ -1530,7 +1524,6 @@ def test_pending_for_a_rejected_candidate_points_to_the_phase_exit():
             "op_state": om.REJECT,
             "op_refusal": {"kind": "op.baseline", "error": "词表外方向"},
         },
-        bound_analyzed=True,
         edit_refusal=None,
     )
     assert with_refusal is not None and with_refusal.action != "op.plan"
@@ -1543,7 +1536,7 @@ def test_pending_for_an_accepted_candidate_asks_for_the_final_report():
     from msagent.tuner_orchestrator.phases import handoff
     from msagent.tuner_orchestrator.phases import op_machine as om
 
-    pending = om.pending_proposal({"op_state": om.ACCEPT}, bound_analyzed=True, edit_refusal=None)
+    pending = om.pending_proposal({"op_state": om.ACCEPT}, edit_refusal=None)
     assert pending is not None
     assert "tuning_result" in pending.action
     assert "REDEPLOY" in pending.why

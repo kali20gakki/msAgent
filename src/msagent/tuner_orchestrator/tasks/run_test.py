@@ -324,13 +324,17 @@ class RunTestTrigger:
                 break
         if not op:
             return None
-        plan = _read_json(round_dir / "tuning" / op / "plan.json") or {}
+        tuning_dir = round_dir / "tuning" / op
+        plan = _read_json(tuning_dir / "plan.json") or {}
         resolved = _read_json(self._run_dir / "baseline" / "resolved.json") or {}
         return {
             "op": op,
             "edit_round": int(state.get("edit_round") or 1),
             "plan": plan if isinstance(plan, dict) else {},
             "resolved": resolved if isinstance(resolved, dict) else {},
+            # 套件自爆码的取数口（``om.suite_error_codes``：plan 优先、config 回退）
+            # ——与冻结侧同一合并口径，直调函数不走白名单别名
+            "tuning_dir": tuning_dir,
         }
 
     def _build_task(self, action: str, facts: dict[str, Any]) -> Task:
@@ -371,6 +375,16 @@ class RunTestTrigger:
             # 精度命令只能来自工程现有测试（op.plan 提案冻结），缺了由执行器拒收
             # 并说明——不在触发层复制那条契约
             params["command"] = plan.get("accuracy_command")
+            # 精度读法与套件自爆码同源传下（原 OP_ACCURACY 派发分支的传参，随该
+            # 分支撤并入——run_test 是收敛后的唯一测量轨道，"同形"不是风格偏好：
+            # 缺 accuracy_regex 则双判据退化成纯退出码，服务空转的外壳照样 0
+            # （真机 27B 假 pass）；缺自爆码则套件自爆被记成 pass=false 的业务
+            # 结论（#50，烧的是 agent 自判的轮次），而冻结侧按同源合并口径判
+            # 「套件自爆不落 accuracy_pass」，两侧各读各的就漂成两个口径
+            params["accuracy_regex"] = plan.get("accuracy_regex")
+            params["accuracy_suite_error_codes"] = (
+                list(om.suite_error_codes(facts["tuning_dir"])) or None
+            )
         fingerprint = pt.worktree_fingerprint(self._deps)
         return Task(
             task_id=make_task_id(

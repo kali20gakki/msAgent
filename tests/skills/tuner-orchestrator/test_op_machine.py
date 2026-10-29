@@ -44,33 +44,58 @@ def test_transition_table_covers_every_state():
 
 
 def test_every_decision_target_is_a_legal_transition():
-    """判定给出的每个目标都必须在迁移表内——表是唯一权威。"""
+    """判定给出的每个目标都必须在迁移表内——表是唯一权威。
+
+    四段收敛后判定入口只剩三态：基线段（含采集锚点）、编辑段、结论门禁。
+    """
     samples = [
         (om.OP_BASELINE, {"build_failed": True}),
-        (om.OP_BASELINE, {"scope_present": True, "baseline_present": True}),
-        (om.OP_PROFILE, {"msopprof_present": True, "profile_has_pipe_csv": True}),
-        (om.OP_PROFILE, {"completed_kinds": ["op.msopprof"], "profile_retries": 0}),
-        (om.OP_PROFILE, {"completed_kinds": ["op.msopprof"], "profile_retries": 9}),
+        # 四门齐（scope+基线读数+采集件+契约 CSV）才进编辑段
         (
-            om.BOUND_ANALYSIS,
+            om.OP_BASELINE,
             {
-                "bound_present": True,
-                "bound_kind": "memory",
-                "bound_has_evidence": True,
-                "bound_confidence": 0.8,
+                "scope_present": True,
+                "baseline_present": True,
+                "msopprof_present": True,
+                "profile_has_pipe_csv": True,
             },
         ),
-        # 错通道形态的消费点补检（115 刀）：拨回 OP_PROFILE 让早绑定门咬住
-        (om.BOUND_ANALYSIS, {"msopprof_present": True, "profile_has_pipe_csv": False}),
+        # 已执行而交付件为空→RECOLLECT 自环；重采耗尽→REJECT_COLLECT_FAILED。
+        # 注意四门全齐会先走 BASELINE_READY，故重采样本须锚点齐而交付件空
+        (
+            om.OP_BASELINE,
+            {
+                "scope_present": True,
+                "baseline_present": True,
+                "completed_kinds": ["op.msopprof"],
+                "profile_retries": 0,
+            },
+        ),
+        (
+            om.OP_BASELINE,
+            {
+                "scope_present": True,
+                "baseline_present": True,
+                "completed_kinds": ["op.msopprof"],
+                "profile_retries": 9,
+            },
+        ),
+        # 错通道形态（115 刀）：OT-3 真而 OT-3b 缺——停留，不烧重采预算
+        (om.OP_BASELINE, {"msopprof_present": True, "profile_has_pipe_csv": False}),
         (om.CANDIDATE_EDIT, {"patch_present": True}),
         (om.CANDIDATE_EDIT, {"edit_round": om.MAX_EDIT_ROUNDS + 1}),
-        (om.OP_ACCURACY, {"accuracy_pass": True}),
-        (om.OP_ACCURACY, {"accuracy_pass": False, "edit_round": 1}),
-        (om.OP_ACCURACY, {"accuracy_pass": False, "edit_round": om.MAX_EDIT_ROUNDS}),
-        (om.OP_PERF, {"perf_measured": True}),
-        (om.OP_REVIEW, {"stop_verdict_present": True, "stop_action": "refuted"}),
-        (om.OP_REVIEW, {"stop_verdict_present": True, "stop_action": "continue"}),
-        (om.OP_REVIEW, {"stop_verdict_present": True, "stop_action": "stop"}),
+        # 诚实负结果申报：机制清单收口（exhausted 带证据、remaining 空）才判弃
+        (
+            om.CANDIDATE_EDIT,
+            {
+                "op_negative_result": True,
+                "op_plan": {
+                    "exhausted_mechanisms": [
+                        {"mechanism": "双缓冲", "evidence": "实测 -2.1%"}
+                    ]
+                },
+            },
+        ),
         (om.CRITIC_GATE, {"critic_verdict": "approve"}),
         (om.CRITIC_GATE, {"critic_verdict": "redirect"}),
         (om.CRITIC_GATE, {"critic_verdict": "reject"}),
@@ -86,11 +111,11 @@ def test_every_decision_target_is_a_legal_transition():
 
 def test_decision_carries_inputs_for_replay():
     """判定带上冻结输入——没有它就无法离线复算"当时为什么走这条边"。"""
-    decision = decide(om.OP_PERF, perf_measured=True)
+    decision = decide(om.CRITIC_GATE, critic_verdict="approve")
     assert decision is not None
-    assert decision.inputs["perf_measured"] is True
-    payload = decision.as_event_payload(om.OP_PERF)
-    assert payload["from"] == om.OP_PERF and "op_inputs" in payload
+    assert decision.inputs["critic_verdict"] == "approve"
+    payload = decision.as_event_payload(om.CRITIC_GATE)
+    assert payload["from"] == om.CRITIC_GATE and "op_inputs" in payload
 
 
 # ------------------------------------- "尚未完成"与"完成后不合格"可区分
@@ -112,15 +137,23 @@ def test_profile_stays_before_collection_runs():
     """采集还没执行时停留——"尚未采集"不是"采集失败"。
 
     顶层 PROFILE 的死锁就是这个区分缺失造成的：产物由某任务写出，而缺产物的门禁
-    在该任务被规划前就判了终态。
+    在该任务被规划前就判了终态。四段收敛后采集锚点并入基线段，区分不变。
     """
-    assert decide(om.OP_PROFILE, msopprof_present=False) is None
+    assert decide(om.OP_BASELINE, msopprof_present=False) is None
 
 
 def test_profile_recollects_after_a_failed_run():
     """采集执行过而交付件为空时重采，次数受限。"""
-    decision = decide(om.OP_PROFILE, completed_kinds=["op.msopprof"], profile_retries=0)
-    assert decision is not None and decision.target == om.OP_PROFILE
+    decision = decide(
+        om.OP_BASELINE,
+        completed_kinds=["op.msopprof"],
+        profile_retries=0,
+        scope_present=True,
+        baseline_present=True,
+        msopprof_present=False,
+        profile_has_pipe_csv=False,
+    )
+    assert decision is not None and decision.target == om.OP_BASELINE
     assert decision.reason == om.OpReason.RECOLLECT
 
 
@@ -136,7 +169,7 @@ def test_profile_stalls_on_the_wrong_channel_form():
     重采分支。
     """
     decision = decide(
-        om.OP_PROFILE,
+        om.OP_BASELINE,
         msopprof_present=True,
         profile_has_pipe_csv=False,
         completed_kinds=["op.msopprof"],
@@ -176,24 +209,6 @@ def test_profile_form_facts_are_epoch_keyed_by_the_plan(tmp_path):
     assert om.profile_form_facts(base) == (True, True)
 
 
-def test_bound_analysis_dials_back_to_profile_on_the_wrong_channel():
-    """错通道产物越过早绑定门停在 BOUND_ANALYSIS 时拨回采集（真机 115 round 2）。
-
-    OT-3b 的位置在 OP_PROFILE、对已越过它的状态从不回头——门装上前已交付的
-    错通道产物只能由 bound_analyze 三连瞬败来「发现」，计数烧完即 blocked，
-    agent 会话一次都起不来。缺口在消费点补检后，第一次 tick 就把它送回
-    早绑定门咬得住的位置；这条边不烧重采预算（非 RECOLLECT）。
-    """
-    decision = decide(
-        om.BOUND_ANALYSIS,
-        msopprof_present=True,
-        profile_has_pipe_csv=False,
-    )
-    assert decision is not None and decision.target == om.OP_PROFILE
-    assert decision.reason == om.OpReason.PROFILE_FORM_BACK
-    assert om.is_legal_op_transition(om.BOUND_ANALYSIS, decision.target)
-
-
 def test_pending_proposal_names_the_channel_fix():
     """错通道停采的等待项说破修法：改 msopprof_args 走 msprof op CLI 后重提 plan。
 
@@ -201,15 +216,22 @@ def test_pending_proposal_names_the_channel_fix():
     同源。漏了这项就是 pending_proposal 的 docstring 记的形态：控制面在等，
     agent 从提示词里读不出控制面在等它。交付件整个不在（新 plan 落地后旧件
     过期）时不渲染通道错——该走重采派发，pending 为 None 才放行 dispatch。
+    四段收敛后采集等待项并入基线段：基线锚点（scope+读数）齐时才轮到它。
     """
     pending = om.pending_proposal(
         {
-            "op_state": om.OP_PROFILE,
-            "op_plan": {"msopprof_args": ["--output", "x"]},
+            "op_state": om.OP_BASELINE,
+            # 基准口径须齐：错通道分支排在缺参分支之后，缺参时先说缺参
+            "op_plan": {
+                "benchmark_command": "pytest -q",
+                "timing_json_field": "us",
+                "msopprof_args": ["--output", "x"],
+            },
+            "scope_present": True,
+            "baseline_present": True,
             "op_msopprof_present": True,
             "op_profile_has_pipe_csv": False,
         },
-        bound_analyzed=False,
         edit_refusal=None,
     )
     assert pending is not None
@@ -220,12 +242,17 @@ def test_pending_proposal_names_the_channel_fix():
     assert (
         om.pending_proposal(
             {
-                "op_state": om.OP_PROFILE,
-                "op_plan": {"msopprof_args": ["--output", "x"]},
+                "op_state": om.OP_BASELINE,
+                "op_plan": {
+                    "benchmark_command": "pytest -q",
+                    "timing_json_field": "us",
+                    "msopprof_args": ["--output", "x"],
+                },
+                "scope_present": True,
+                "baseline_present": True,
                 "op_msopprof_present": False,
                 "op_profile_has_pipe_csv": False,
             },
-            bound_analyzed=False,
             edit_refusal=None,
         )
         is None
@@ -243,7 +270,6 @@ def test_candidate_edit_pending_announces_the_last_refusal():
     """
     pending = om.pending_proposal(
         {"op_state": om.CANDIDATE_EDIT},
-        bound_analyzed=True,
         edit_refusal={
             "kind": "op.edit",
             "error": "测量指纹与工作树不一致：perf.json 属于改动前的树",
@@ -272,7 +298,6 @@ def test_candidate_edit_pending_without_a_refusal_keeps_the_plain_wait():
     """
     pending = om.pending_proposal(
         {"op_state": om.CANDIDATE_EDIT},
-        bound_analyzed=True,
         edit_refusal=None,
     )
     assert pending is not None and pending.action == "op.edit"
@@ -281,136 +306,84 @@ def test_candidate_edit_pending_without_a_refusal_keeps_the_plain_wait():
 
 
 def test_profile_ready_requires_both_csv_kinds():
-    """默认五件套齐而 PipeUtilization 缺时不得进 BOUND_ANALYSIS。"""
-    blocked = decide(om.OP_PROFILE, msopprof_present=True, profile_has_pipe_csv=False)
-    assert blocked is None or blocked.target != om.BOUND_ANALYSIS
-    ready = decide(
-        om.OP_PROFILE, msopprof_present=True, profile_has_pipe_csv=True
+    """默认五件套齐而 PipeUtilization 缺时不得进编辑段。"""
+    blocked = decide(
+        om.OP_BASELINE,
+        scope_present=True,
+        baseline_present=True,
+        msopprof_present=True,
+        profile_has_pipe_csv=False,
     )
-    assert ready is not None and ready.target == om.BOUND_ANALYSIS
+    assert blocked is None or blocked.target != om.CANDIDATE_EDIT
+    ready = decide(
+        om.OP_BASELINE,
+        scope_present=True,
+        baseline_present=True,
+        msopprof_present=True,
+        profile_has_pipe_csv=True,
+    )
+    assert ready is not None and ready.target == om.CANDIDATE_EDIT
 
 
 def test_profile_rejects_after_retries_exhausted():
     """重采耗尽判 REJECT：问题不在偶发因素。"""
     decision = decide(
-        om.OP_PROFILE,
+        om.OP_BASELINE,
         completed_kinds=["op.msopprof"],
         profile_retries=om.MAX_PROFILE_RETRIES,
+        scope_present=True,
+        baseline_present=True,
+        msopprof_present=False,
+        profile_has_pipe_csv=False,
     )
     assert decision is not None and decision.target == om.REJECT
 
 
-def test_accuracy_stays_before_it_runs():
-    """精度还没跑时停留，不按"未通过"处理。"""
-    assert decide(om.OP_ACCURACY) is None
+def test_edit_stays_while_the_session_has_not_committed():
+    """会话还没交提交物时停留，不按"未通过"处理。
 
-
-# ------------------------------------------------------------- 证据化
-
-
-def test_bound_without_evidence_does_not_pass():
-    """有结论而无证据链时停留——**无证据不得先猜瓶颈**。
-
-    这不是"判定失败"而是"判定还没做完"：初筛给的是候选方向，证据与反证由提案补。
+    编辑段主场在会话：改-测循环在一场内完成，控制面只认提交物（patch+读数）。
+    「会话没跑完」与「跑完而不合格」可区分，精度未过的拒收发生在提交门。
     """
-    assert decide(om.BOUND_ANALYSIS, bound_present=True, bound_kind="memory") is None
+    assert decide(om.CANDIDATE_EDIT) is None
 
 
-def test_bound_without_confidence_does_not_pass():
-    """缺置信度同样不放行——没有置信度的判定无法被反驳。"""
-    assert (
-        decide(
-            om.BOUND_ANALYSIS,
-            bound_present=True,
-            bound_kind="memory",
-            bound_has_evidence=True,
-        )
-        is None
-    )
+# ------------------------------------------------- 诚实负结果申报、结论门禁
 
 
-def test_bound_with_full_evidence_advances():
-    """证据与置信度齐备才进入改码。"""
-    decision = decide(
-        om.BOUND_ANALYSIS,
-        bound_present=True,
-        bound_kind="memory",
-        bound_has_evidence=True,
-        bound_confidence=0.75,
-    )
-    assert decision is not None and decision.target == om.CANDIDATE_EDIT
+def test_declared_negative_requires_mechanism_closure():
+    """申报负结果（declared）而机制清单未收口时停留——判弃要带证据链。
 
-
-# ------------------------------------------------- 先精度后性能、门槛、审查
-
-
-def test_accuracy_failure_rolls_back_and_voids_perf():
-    """精度未过时回退改码，并明说本轮性能数字作废。
-
-    "每轮先精度后性能"这条闸就在这里——放行到 OP_PERF 的前提是精度已过。
+    四段收敛把「申报放弃」从 stop_eval 动作词表挪进编辑段分支：op.edit 被申报
+    为负结果（op_negative_result）时，收口判定读 plan 的机制清单
+    （``mechanism_closure(op_plan)``——remaining_mechanisms 清空、
+    exhausted_mechanisms 带证据）才判弃。未收口＝「还没试完」，机器不做 agent
+    的结论——此前这路靠 OT-7 假值兜着，门撤后必须显式。取数口与提交门同源。
     """
-    decision = decide(om.OP_ACCURACY, accuracy_pass=False, edit_round=2)
-    assert decision is not None and decision.target == om.CANDIDATE_EDIT
-    assert "性能数字作废" in decision.detail
-
-
-def test_review_returns_to_profile_when_bound_is_refuted():
-    """Bound 假设被推翻时回到采集——不在错的假设上继续试。
-
-    refuted 是旧版脚本的词（盘上历史 verdict 仍可能带）；recollect 是外部
-    评估器词表的对应词——OT-7 撤门把 stop_condition_eval 的动作词表逐一
-    认领后，两者同归 OP_PROFILE。
-    """
-    for action in ("refuted", "recollect"):
-        decision = decide(om.OP_REVIEW, stop_verdict_present=True, stop_action=action)
-        assert decision is not None and decision.target == om.OP_PROFILE
-        assert decision.reason == om.OpReason.BOUND_REFUTED
-
-
-def test_review_advances_regardless_of_gain():
-    """OT-7 撤门：达停止准则、结论门禁过即交审查——收益值不再有机器门槛。"""
-    decision = decide(
-        om.OP_REVIEW,
-        stop_verdict_present=True,
-        stop_action="stop",
-        comparison_present=True,
-        precision_pass=True,
+    stalled = decide(
+        om.CANDIDATE_EDIT,
+        op_negative_result=True,
+        op_plan={"remaining_mechanisms": ["双缓冲"]},
     )
-    assert decision is not None and decision.target == om.CRITIC_GATE
-
-
-def test_review_requires_comparison_and_precision():
-    """结论门禁：缺 comparison.md 或前后精度未全 pass 即不合入。"""
+    assert stalled is None
+    no_evidence = decide(
+        om.CANDIDATE_EDIT,
+        op_negative_result=True,
+        op_plan={"exhausted_mechanisms": ["双缓冲"]},  # 裸字符串＝证伪没带证据
+    )
+    assert no_evidence is None
     decision = decide(
-        om.OP_REVIEW,
-        stop_verdict_present=True,
-        stop_action="stop",
-        comparison_present=False,
-        precision_pass=True,
+        om.CANDIDATE_EDIT,
+        op_negative_result=True,
+        op_plan={
+            "exhausted_mechanisms": [
+                {"mechanism": "双缓冲", "evidence": "实测 -2.1%"}
+            ]
+        },
+        edit_round=2,
     )
     assert decision is not None and decision.target == om.REJECT
-    assert "结论门禁" in decision.detail
-
-
-def test_review_honors_the_agents_rollback_declaration():
-    """stop 动作申报放弃（rollback_and_stop/rollback_and_next）→ REJECT 转次候选。
-
-    此前这路靠 OT-7 假值兜着进 REJECT——门撤后若无显式分支会漏进 CRITIC_GATE，
-    把「明说不保留」的候选交给审查裁决；脚本 reason 随 detail 入档（诚实负
-    结果的证据链跟着 REJECT 事件走）。
-    """
-    for action in ("rollback_and_stop", "rollback_and_next"):
-        decision = decide(
-            om.OP_REVIEW,
-            stop_verdict_present=True,
-            stop_action=action,
-            stop_reason="连续多轮无稳定收益——按 Step 7 停止准则终止",
-            comparison_present=True,
-            precision_pass=True,
-        )
-        assert decision is not None and decision.target == om.REJECT, action
-        assert "不保留本候选" in decision.detail, action
-        assert "连续多轮无稳定收益" in decision.detail, action
+    assert decision.reason == om.OpReason.REJECT_DECLARED_NEGATIVE
 
 
 def test_critic_absent_verdict_blocks_rather_than_passes():
@@ -465,16 +438,14 @@ def test_edit_rounds_are_capped():
 
 
 def test_freeze_reads_products_into_flat_facts(tmp_path):
-    """冻结把产物读成扁平事实，可 JSON 序列化故能随事件落盘。"""
+    """冻结把产物读成扁平事实，可 JSON 序列化故能随事件落盘。
+
+    BOUND_ANALYSIS 撤后 freeze 不再读 bound.json（判读走会话工具），此处
+    钉的是四段收敛后仍在消费的键：锚点、提交物指纹、critic 键控。
+    """
     base = tmp_path / "tuning" / "demo_op"
     (base / "rounds" / "1").mkdir(parents=True)
     (base / "scope.json").write_text("{}", encoding="utf-8")
-    (base / "bound.json").write_text(
-        json.dumps(
-            {"bound": "memory", "evidence": ["PipeUtilization.csv"], "confidence": 0.8}
-        ),
-        encoding="utf-8",
-    )
     (base / "rounds" / "1" / "patch.diff").write_text(
         "diff --git a/x b/x\n", encoding="utf-8"
     )
@@ -493,11 +464,17 @@ def test_freeze_reads_products_into_flat_facts(tmp_path):
         ),
         encoding="utf-8",
     )
-    inputs = om.freeze_op_inputs(base, op_state=om.BOUND_ANALYSIS, edit_round=1)
+    # critic 按 edit_round 键控：对上账才进冻结面（错轮的旧审不顶门）
+    (base / "critic.json").write_text(
+        json.dumps({"verdict": "approve", "edit_round": 1, "rationale": "收益稳定"}),
+        encoding="utf-8",
+    )
+    inputs = om.freeze_op_inputs(base, op_state=om.CANDIDATE_EDIT, edit_round=1)
     assert inputs["scope_present"] is True
-    assert inputs["bound_kind"] == "memory"
-    assert inputs["bound_has_evidence"] is True
+    assert inputs["patch_present"] is True
     assert inputs["accuracy_pass"] is True
+    assert inputs["critic_present"] is True
+    assert inputs["critic_verdict"] == "approve"
     json.dumps(inputs)  # 可序列化即通过
 
 
@@ -519,14 +496,14 @@ def test_freeze_checks_the_pipe_utilization_csv(tmp_path):
     msopprof = tmp_path / "msopprof"
     msopprof.mkdir()
     inputs = om.freeze_op_inputs(
-        tmp_path, op_state=om.OP_PROFILE, edit_round=1
+        tmp_path, op_state=om.OP_BASELINE, edit_round=1
     )
     assert inputs["msopprof_present"] is False
     assert inputs["profile_has_pipe_csv"] is False
 
     # 默认五件套：有 CSV（msopprof_present 真），无契约输入（OT-3b 假）
     (msopprof / "operator_details.csv").write_text("x\n", encoding="utf-8")
-    inputs = om.freeze_op_inputs(tmp_path, op_state=om.OP_PROFILE, edit_round=1)
+    inputs = om.freeze_op_inputs(tmp_path, op_state=om.OP_BASELINE, edit_round=1)
     assert inputs["msopprof_present"] is True
     assert inputs["profile_has_pipe_csv"] is False
 
@@ -535,7 +512,7 @@ def test_freeze_checks_the_pipe_utilization_csv(tmp_path):
     (msopprof / "rank0" / "PipeUtilization_20261028_120000.csv").write_text(
         "y\n", encoding="utf-8"
     )
-    inputs = om.freeze_op_inputs(tmp_path, op_state=om.OP_PROFILE, edit_round=1)
+    inputs = om.freeze_op_inputs(tmp_path, op_state=om.OP_BASELINE, edit_round=1)
     assert inputs["profile_has_pipe_csv"] is True
 
 

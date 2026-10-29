@@ -463,6 +463,33 @@ def _edit(deps: ExecutorDeps, **params):
     return proposal.edit(make_context("op.edit", {"op": "demo_op", **params}), deps)
 
 
+def _stamp_readings(deps: ExecutorDeps, tree: Path, *, edit_round: int = 1) -> None:
+    """提交门读数半边的配套读数（先测后提，②翻面后的接纳前提）。
+
+    按当前工作树的 diff 算章、落同章的精度 pass 与 perf 读数——模拟会话内
+    run_test 的盖章行为：``edit()`` 对同一棵树收同一份 diff，章即对得上，
+    提交门四检查全过。须在工作树改动落定之后、``_edit`` 之前调。
+    """
+    import json as _json
+
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    generated = pt.generate_diff(deps, tree)
+    stamp = om.edit_fingerprint(generated.diff, generated.untracked)
+    round_dir = (
+        deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds" / str(edit_round)
+    )
+    round_dir.mkdir(parents=True, exist_ok=True)
+    (round_dir / "accuracy.json").write_text(
+        _json.dumps({"pass": True, "exit_code": 0, "measured_diff_sha256": stamp}),
+        encoding="utf-8",
+    )
+    (round_dir / "perf.json").write_text(
+        _json.dumps({"measured": True, "measured_diff_sha256": stamp}),
+        encoding="utf-8",
+    )
+
+
 def test_edit_records_the_diff_from_the_tree_not_the_claim(deps, repo):
     """**记它实际改了什么，不记它声称改了什么。**
 
@@ -471,6 +498,7 @@ def test_edit_records_the_diff_from_the_tree_not_the_claim(deps, repo):
     """
     _resolved(deps, repo)
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    _stamp_readings(deps, repo)
 
     result = _edit(deps, diff="--- 我声称改的是别的东西\n", variable="tile_size")
     assert result.ok, result.error
@@ -538,6 +566,7 @@ def test_edit_records_new_files_left_out_of_the_diff(deps, repo):
     _resolved(deps, repo)
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
     (repo / "brand_new.py").write_text("y = 2\n", encoding="utf-8")
+    _stamp_readings(deps, repo)
 
     result = _edit(deps)
     assert result.ok, result.error
@@ -569,6 +598,7 @@ def test_edit_selects_the_upstream_tree_when_main_is_clean(deps, repo, upstream)
         "        return [1]  # token 并行 grid\n",
         encoding="utf-8",
     )
+    _stamp_readings(deps, upstream)
 
     result = _edit(deps, work_dir=str(upstream))
     assert result.ok, result.error
@@ -592,6 +622,7 @@ def test_edit_prefers_the_main_tree_when_it_has_changes(deps, repo, upstream):
     _resolved(deps, repo, vllm_root=upstream)
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
     (upstream / "block_table.py").write_text("x = 1\n", encoding="utf-8")
+    _stamp_readings(deps, repo)
 
     result = _edit(deps)
     assert result.ok, result.error
@@ -617,6 +648,7 @@ def test_edit_notes_when_the_claimed_dir_differs_from_the_selected_tree(
 
     _resolved(deps, repo, vllm_root=upstream)
     (upstream / "block_table.py").write_text("y = 1\n", encoding="utf-8")
+    _stamp_readings(deps, upstream)
 
     elsewhere = tmp_path / "somewhere-else"
     result = _edit(deps, work_dir=str(elsewhere))
@@ -639,6 +671,7 @@ def test_edit_notes_a_work_dir_mismatch_without_failing(deps, repo, tmp_path):
 
     _resolved(deps, repo)
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    _stamp_readings(deps, repo)
 
     result = _edit(deps, work_dir=str(tmp_path / "somewhere-else"))
     assert result.ok, result.error
@@ -679,6 +712,7 @@ def test_edit_collects_the_diff_from_a_claimed_clone_tree(deps, repo, clone_tree
 
     _resolved(deps, repo)  # 不配上游；主树干净
     (clone_tree / "matmul.cpp").write_text("// MatMulNd: route V3\n", encoding="utf-8")
+    _stamp_readings(deps, clone_tree)
 
     result = _edit(deps, work_dir=str(clone_tree))
     assert result.ok, result.error
@@ -814,6 +848,7 @@ def test_edit_prefers_resolved_trees_over_the_claimed_clone_tree(
     _resolved(deps, repo, vllm_root=upstream)
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
     (clone_tree / "matmul.cpp").write_text("// V3\n", encoding="utf-8")
+    _stamp_readings(deps, repo)
 
     result = _edit(deps, work_dir=str(clone_tree))
     assert result.ok, result.error
@@ -847,6 +882,7 @@ def test_edit_round_comes_from_the_control_plane_not_the_intent(deps, repo):
     _resolved(deps, repo)
     _control_state(deps, 2)
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    _stamp_readings(deps, repo, edit_round=2)
 
     result = _edit(deps, edit_round=1)  # 意图里的过期值
     assert result.ok, result.error
@@ -864,6 +900,7 @@ def test_edit_round_falls_back_to_the_intent_without_control_state(deps, repo):
     """
     _resolved(deps, repo)
     (repo / "kernel.py").write_text("def f():\n    return 3\n", encoding="utf-8")
+    _stamp_readings(deps, repo, edit_round=3)
 
     result = _edit(deps, edit_round=3)
     assert result.ok, result.error
@@ -892,6 +929,7 @@ def test_edit_trusts_a_relative_work_dir_inside_the_run(deps, repo):
     _git(clone, "add", "-A")
     _git(clone, "commit", "-qm", "init")
     (clone / "transpose.cpp").write_text("// route V2\n", encoding="utf-8")
+    _stamp_readings(deps, clone)
 
     result = _edit(deps, work_dir="cann-src/ops-math")
     assert result.ok, result.error
@@ -928,6 +966,7 @@ def test_edit_exempts_the_duplicate_gate_when_critic_redirects_the_candidate(
 
     _resolved(deps, repo)
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    _stamp_readings(deps, repo, edit_round=1)
     first = _edit(deps, edit_round=1)
     assert first.ok, first.error
 
@@ -954,6 +993,8 @@ def test_edit_exempts_the_duplicate_gate_when_critic_redirects_the_candidate(
     _control_state(deps, 2)
     _git(repo, "checkout", "--", ".")
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    # 同 diff 重提（redirect 的处方）：第二轮读数半边也要同章在案
+    _stamp_readings(deps, repo, edit_round=2)
 
     result = _edit(deps, edit_round=2)
     assert result.ok, result.error
@@ -976,6 +1017,7 @@ def test_edit_refuses_a_diff_already_measured_in_a_prior_round(deps, repo):
 
     _resolved(deps, repo)
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    _stamp_readings(deps, repo, edit_round=1)
     first = _edit(deps, edit_round=1)
     assert first.ok, first.error
 
@@ -1011,39 +1053,45 @@ def test_edit_refuses_a_diff_already_measured_in_a_prior_round(deps, repo):
 
 
 def test_edit_allows_retrying_a_diff_that_was_never_measured(deps, repo):
-    """前轮没实测（如精度就没过）时，同款改动可以重试——上次根本没量到。
+    """被读数半边拒收过的同款改动，补测后重提即过——拒收不烧轮次。
 
-    拦截条件是"已实测"，不是"出现过"：没量过的重跑是补测，不是重复实验。
+    先测后提（②翻面）之后「前轮未实测的提交」不再有合法路径：提交成功
+    必带同章读数，而带读数＝已实测，同 diff 重提必被重复门拦（redirect 之外
+    不豁免）。仍要存在的通道是**拒收后的补测重提**——这正是 op.edit-0045/0046
+    教导缺口两连拒（1.95 r003）的正面闭环：读数半边拒收时轮目录现场一个
+    字不动（拒了的提交不落盘），会话补 run_test 后重提，重复门对这笔从未
+    落盘的提交无账可查，四检查全过即接纳。
     """
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
     _resolved(deps, repo)
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+
+    # 第一次提交：读数不在场，被读数半边拒收——产物不落盘（拒了的提交不
+    # 改轮目录现场；入口处的空目录壳不算现场）
     first = _edit(deps, edit_round=1)
-    assert first.ok, first.error
-
-    # rounds/1 无 perf.json（未实测）
-    _control_state(deps, 2)
-    _git(repo, "checkout", "--", ".")
-    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
-
-    result = _edit(deps, edit_round=2)
-    assert result.ok, result.error
-    assert result.metrics["edit_round"] == 2
+    assert not first.ok
+    assert first.error_class == ERROR_CONTRACT
+    assert "先测后提" in first.error
     rounds = deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds"
-    assert (rounds / "2" / "patch.diff").is_file()
+    assert not (rounds / "1" / "patch.diff").exists()
+
+    # 会话补测（盖章读数落 rounds/1）后原样重提：不撞重复门，接纳
+    _stamp_readings(deps, repo, edit_round=1)
+    result = _edit(deps, edit_round=1)
+    assert result.ok, result.error
+    assert result.metrics["edit_round"] == 1
+    assert (rounds / "1" / "patch.diff").is_file()
 
 
 def test_edit_blocks_a_diff_by_its_measurement_stamp_not_the_disk_patch(deps, repo):
     """拦截按 perf 的章判，不按盘上 patch 判（真机 #1 的 r22 形态）。
 
-    同轮再次落盘会覆盖 patch：round 1 里前一份编辑落盘被实测、后一份随后覆盖
-    ——重提前一份时盘上指纹已是后一份的，但 perf 的章记的正是前一份：这份
-    diff 确实被量过，拦截成立。比对若只看盘上 patch，这个已测过的改动会
-    溜过去白烧一轮 bench。
-
-    P2.7 的时效绑定之后 op.edit 不再能自己造出这形态（实测之后落同轮新编辑会被
-    拒，见 test_run_test.py），故这里把量测记录摆在两次落盘之后写——盘面与 r22
-    一字不差（patch 是后一份的、章是前一份的）。升级前的存量盘就是这个形态，
-    查重仍须按章对账。
+    存量盘形态：同轮两次落盘（前一份被实测、后一份覆盖盘面）——P2.7 时效
+    绑定后 op.edit 不再能自己造出这形态（实测后落同轮新编辑会被拒），但升级
+    前的存量盘就是它：盘上 patch 是后一份的、perf 的章是前一份的。重提前
+    一份时按盘上 patch 比对会误判「没量过」白烧一轮 bench；按章对账才拦得
+    住。这里手摆 r22 盘面直测存量盘的查重。
     """
     import json
 
@@ -1051,16 +1099,22 @@ def test_edit_blocks_a_diff_by_its_measurement_stamp_not_the_disk_patch(deps, re
     from msagent.tuner_orchestrator.phases import op_machine as om
 
     _resolved(deps, repo)
+    # 前一份编辑（被实测过的那份）：章取它的 diff
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
-    assert _edit(deps, edit_round=1).ok
-
-    rounds = deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds"
-    # 章先按第一份编辑算好（量测记录稍后写盘，值取此刻的这份）
-    stamp = om.round_edit_fingerprint(rounds / "1")
-    # 同轮再次落盘另一份编辑（后来者赢）：盘上 patch 换了
+    measured_diff = pt.generate_diff(deps, repo).diff
+    stamp = om.edit_fingerprint(measured_diff, [])
+    # 后一份编辑（后来者赢）：盘面 patch 是它的
     (repo / "kernel.py").write_text("def f():\n    return 3\n", encoding="utf-8")
-    assert _edit(deps, edit_round=1).ok
-    # 量测记录到盘：章是前一份的（r22 现场：patch 是后一份的、章是前一份的）
+    later_diff = pt.generate_diff(deps, repo).diff
+
+    # 手摆 r22 盘面：patch 是后一份的、章是前一份的（已实测）
+    rounds = deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds"
+    (rounds / "1").mkdir(parents=True)
+    (rounds / "1" / "patch.diff").write_text(later_diff, encoding="utf-8")
+    (rounds / "1" / "edit.json").write_text(
+        json.dumps({"variable": "机制 5", "untracked_not_in_diff": []}),
+        encoding="utf-8",
+    )
     (rounds / "1" / "perf.json").write_text(
         json.dumps(
             {
@@ -1092,22 +1146,30 @@ def test_edit_allows_a_diff_that_landed_after_the_measured_one(deps, repo):
     perf 的章对不上这份 diff——上次量的是同轮更早的另一份编辑，这份其实
     从没被量过。盘上 patch 与提议相同也不拦：**"出现过"与"量过"是两件事**。
 
-    构造与上一条同款（量测记录摆在两次落盘之后写，摆出 r22 的盘面）：盘上
-    patch 是后一份的、章是前一份的——按盘上 patch 比对会把这份误判成已测过。
+    r22 存量盘形态手摆（与上一条同款：patch 是后一份的、章是前一份的），
+    重提**后一份**——按盘上 patch 比对会把这份误判成已测过而误拦；按章
+    对账才放行。本轮读数由先测后提半边把关（重提前先补同章读数）。
     """
-    _resolved(deps, repo)
-    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
-    assert _edit(deps, edit_round=1).ok
-
-    rounds = deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds"
     import json
 
     from msagent.tuner_orchestrator.phases import op_machine as om
 
-    stamp = om.round_edit_fingerprint(rounds / "1")
-    # 同轮再次落盘另一份编辑：它没被量过（perf 的章是前一份的）
+    _resolved(deps, repo)
+    # 前一份编辑（被实测的）：章取它的 diff
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    stamp = om.edit_fingerprint(pt.generate_diff(deps, repo).diff, [])
+    # 后一份编辑（盘面 patch 与本轮重提的都是它）
     (repo / "kernel.py").write_text("def f():\n    return 3\n", encoding="utf-8")
-    assert _edit(deps, edit_round=1).ok
+
+    rounds = deps.run_dir / "round-1" / "tuning" / "demo_op" / "rounds"
+    (rounds / "1").mkdir(parents=True)
+    (rounds / "1" / "patch.diff").write_text(
+        pt.generate_diff(deps, repo).diff, encoding="utf-8"
+    )
+    (rounds / "1" / "edit.json").write_text(
+        json.dumps({"variable": "机制 5", "untracked_not_in_diff": []}),
+        encoding="utf-8",
+    )
     (rounds / "1" / "perf.json").write_text(
         json.dumps(
             {
@@ -1121,9 +1183,8 @@ def test_edit_allows_a_diff_that_landed_after_the_measured_one(deps, repo):
         encoding="utf-8",
     )
 
+    # 控制面翻到第 2 轮；重提后一份（未被量过的那份）——先补同章读数再提
     _control_state(deps, 2)
-    _git(repo, "checkout", "--", ".")
-    (repo / "kernel.py").write_text("def f():\n    return 3\n", encoding="utf-8")
-
+    _stamp_readings(deps, repo, edit_round=2)
     result = _edit(deps, edit_round=2)
     assert result.ok, result.error

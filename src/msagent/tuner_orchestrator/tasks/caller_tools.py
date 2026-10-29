@@ -12,7 +12,8 @@ baseline/why_denied）里没有这一类事实，会话自己也没有文件系�
 与 bound 工具的分工：bound 工具判读的是**采集交付件**（这轮采集说明算子卡在
 哪里）；本通道反查的是**工程树的调用面**（谁引用了这个符号、哪一行）——判读
 Bound 与设计机制②（改调用方侧）都要它，故状态门与 bound 工具同款
-（BOUND_ANALYSIS｜CANDIDATE_EDIT 两态可用）。参数纪律同款：算子、轮号、树全部
+（CANDIDATE_EDIT 会话主循环内可用——判读与机制设计都是主循环的一部分）。
+参数纪律同款：算子、轮号、树全部
 由控制面绑定，``term`` 是 agent 的问题焦点（换更具体的符号沿包装链上溯），
 grep 本身一字不由 agent 决定。
 
@@ -104,18 +105,18 @@ class CallerTools:
     # ------------------------------------------------------------ 内部
 
     def _state_gate(self) -> dict[str, Any] | None:
-        """状态门：与 bound 工具同款——BOUND_ANALYSIS（判读要调用面）或
-        CANDIDATE_EDIT（机制②设计要调用面）两态可用；别处触发把「反查」与流程
-        位置搅在一起，拒（与 run_test 状态门同形）。"""
+        """状态门：与 bound 工具同款——CANDIDATE_EDIT（判读与机制设计都在
+        会话主循环里，都要调用面）可用；别处触发把「反查」与流程位置搅在
+        一起，拒（与 run_test 状态门同形）。"""
         state = _read_json(
             self._run_dir / "state" / f"op-r{self._round_no}.json"
         ) or {}
         op_state = str(state.get("op_state") or "")
-        if op_state in (om.BOUND_ANALYSIS, om.CANDIDATE_EDIT):
+        if op_state == om.CANDIDATE_EDIT:
             return None
         return self._refusal(
-            "caller_scan 只在 Bound 判定（BOUND_ANALYSIS）或改码"
-            f"（CANDIDATE_EDIT）会话里可用，当前是 {op_state or '未记录'}",
+            "caller_scan 只在改码会话（CANDIDATE_EDIT 主循环）里可用，"
+            f"当前是 {op_state or '未记录'}",
             "本子状态不做调用方反查——按「控制面此刻在等什么」一节行动",
             reason="state",
         )
