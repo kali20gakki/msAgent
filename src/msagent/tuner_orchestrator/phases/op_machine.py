@@ -267,7 +267,12 @@ def freeze_op_inputs(
         # 一份、改需同改）。纪元与 msopprof_present 同键：旧 plan 的 pipe CSV
         # 不给新 plan 顶账
         "profile_has_pipe_csv": has_pipe,
-        "bound_present": _nonempty(base / "bound.json"),
+        # bound 判定也按 plan 纪元键控（⑥b，10-29 用户）：presence-gated 无
+        # 纪元的旧形态下，重采/口径换代后旧 bound 自动沿用——「证据化」的
+        # 那份 verdict 顶的是旧采集的账，而机器无从发现。键控口径与
+        # profile_has_pipe_csv 同一个 epoch（``plan_epoch`` 单点）；旧盘上
+        # 的 bound.json 不带 prof_epoch 键也自然成立：mtime 晚于新 plan 才算
+        "bound_present": _fresh_nonempty(base / "bound.json", plan_epoch(base)),
         "comparison_present": _nonempty(base / "comparison.md"),
     }
 
@@ -1080,10 +1085,35 @@ def _fresh_nonempty(path: Any, epoch: float | None) -> bool:
     参数"生效时刻。采集交付件早于它即陈旧：量的是另一组参数的形态，留着
     也不顶新账（真机 115 round 2 修通道重提 plan 后，torch profiler 的旧
     五件套还在 msopprof/ 里顶着 present）。不删现场产物（现场纪律），判定
-    按纪元失效。
+    按纪元失效。文件不在同样按不 fresh 处置（此前靠 _any_csv/_pipe_csv 的
+    外层 except 兜，⑥b 起它还被 freeze 的 bound_present 直调——防护内化，
+    不存在＝不 fresh 在每个调用点都是同一句话）
     """
-    info = path.stat()
-    return info.st_size > 0 and (epoch is None or info.st_mtime > epoch)
+    try:
+        info = path.stat()
+        return info.st_size > 0 and (epoch is None or info.st_mtime > epoch)
+    except OSError:
+        return False
+
+
+def plan_epoch(base: Any) -> float | None:
+    """入：``base`` 算子产物目录。出：plan 纪元时刻（``plan.json`` 的 mtime）；
+    plan 不在（从未提案过）为 None——调用方按不键控处置。
+
+    「当前采集参数生效时刻」的**单点取数口**（⑥b）：msopprof 交付件的陈旧
+    键控（``profile_form_facts``）、bound 判定的纪元键控（``bound_present``
+    /``freeze_op_inputs``）、触发通道的幂等键（``tasks/bound_tools.py``）与
+    提交门的 bound 纪元核对（``executors/proposal.py``）共用同一口径——
+    五处各写一份 mtime 取法就会漂，漂后「判定判陈旧、门里判有效」这类
+    跨面失配排查只能靠逐处比对。plan.json 每次接纳都重写，故即"最近一次
+    采纳的采集参数"生效时刻。
+    """
+    from pathlib import Path
+
+    try:
+        return (Path(base) / "plan.json").stat().st_mtime
+    except OSError:
+        return None
 
 
 def profile_form_facts(base: Any) -> tuple[bool, bool]:
@@ -1097,11 +1127,8 @@ def profile_form_facts(base: Any) -> tuple[bool, bool]:
     from pathlib import Path
 
     base = Path(base)
-    try:
-        epoch = (base / "plan.json").stat().st_mtime
-    except OSError:
-        # plan 不在（从未提案过）则不键控：退化成裸存在性，与既有口径一致
-        epoch = None
+    # plan 不在（从未提案过）则不键控：退化成裸存在性，与既有口径一致
+    epoch = plan_epoch(base)
     return _any_csv(base / "msopprof", epoch), _pipe_csv(base / "msopprof", epoch)
 
 
@@ -1410,7 +1437,14 @@ def pending_proposal(
         return PendingProposal(
             action="op.bound_verdict",
             missing=("bound", "evidence", "confidence"),
-            why="初筛只给候选方向；要进到改动那一步须有带反证与置信度的判定",
+            why=(
+                "初筛只给候选方向；带证据与置信度的判读经 `bound_verdict` 工具"
+                "落盘（四要素：bound、evidence、confidence，可带 counter_evidence）"
+                "——无证据不得先猜瓶颈。初筛没跑过或想重看读数，用 `bound_analyze` "
+                "工具触发（同一次采集下幂等复用，读数在 bound_report.json 里用 "
+                "get_artifact 读）；经 emit_intent 提案 op.bound_verdict 也可达，"
+                "工具与提案落的是同一份 bound.json"
+            ),
         )
 
     if state == CANDIDATE_EDIT:

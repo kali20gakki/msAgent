@@ -139,7 +139,10 @@ async def run_agent(
 
     try:
         catalog = build_tool_catalog(
-            request.role, channel=request.channel, tester=request.tester
+            request.role,
+            channel=request.channel,
+            tester=request.tester,
+            bound=request.bound,
         )
         context = _build_context(request, working_dir, catalog)
         payload = {"messages": [{"role": "user", "content": request.prompt}]}

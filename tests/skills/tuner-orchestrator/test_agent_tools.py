@@ -48,10 +48,12 @@ def run(tmp_path: Path):
         store.close()
 
 
-def build_catalog(run_dir, store, role, *, phase=pm.ATTRIBUTION, round_no=1, tester=None):
+def build_catalog(
+    run_dir, store, role, *, phase=pm.ATTRIBUTION, round_no=1, tester=None, bound=None
+):
     """出：``(工具目录, 通道)``。目录按角色构造，通道绑定到给定位置。"""
     channel = ich.IntentChannel(run_dir, store, phase=phase, round_no=round_no)
-    return build_tool_catalog(role, channel=channel, tester=tester), channel
+    return build_tool_catalog(role, channel=channel, tester=tester, bound=bound), channel
 
 
 def tool_named(catalog, name):
@@ -90,6 +92,44 @@ class _StubTester:
             "used": 1,
             "budget": 12,
         }
+
+
+class _StubBound:
+    """假 bound 工具通道（⑥a）：记收到的调用、按方法名应答。
+
+    接线在本文件验，四道门与派发链在 bound_tools 通道那一侧验
+    （``test_run_test.py`` 同款分工）。
+    """
+
+    def __init__(self, answer=None):
+        self.calls: list[tuple[str, tuple, dict]] = []
+        self.answer = answer
+
+    def _record(self, name: str, args: tuple, kwargs: dict):
+        self.calls.append((name, args, kwargs))
+        if self.answer is not None:
+            return self.answer
+        return {
+            "ok": True,
+            "status": "succeeded",
+            "tool": name,
+            "task_id": "t1",
+            "artifacts": ["round-1/tuning/demo_op/bound_report.json"],
+            "error": None,
+            "hint": "（用例预设）",
+            "used": 1,
+            "budget": 3,
+        }
+
+    def analyze(self):
+        return self._record("analyze", (), {})
+
+    def verdict(self, bound, evidence, confidence, counter_evidence=None):
+        return self._record(
+            "verdict",
+            (bound, evidence, confidence),
+            {"counter_evidence": counter_evidence},
+        )
 
 
 # ------------------------------------------------------- 目录按角色构造
@@ -161,8 +201,12 @@ def test_loop_roles_get_one_write_path_and_three_read_paths(run):
         "get_state",
         "why_denied",
     ]
-    catalog, _ = build_catalog(run_dir, store, "operator", tester=_StubTester())
+    catalog, _ = build_catalog(
+        run_dir, store, "operator", tester=_StubTester(), bound=_StubBound()
+    )
     assert sorted(t.name for t in catalog) == [
+        "bound_analyze",
+        "bound_verdict",
         "emit_intent",
         "get_artifact",
         "get_state",
@@ -181,15 +225,17 @@ def test_unknown_role_gets_an_empty_catalog(run):
 def test_catalog_matches_what_the_role_declares(run):
     """构造出的工具集合必须与角色描述声明的交集完全一致。
 
-    构造出未声明的、或声明了构造不出的，都说明两处已漂移。tester 传桩：声明了
-    run_test 的角色（operator）在绑定齐备时应构造出它——契约按"绑定齐"的那一侧
-    验，缺绑定的一侧由下面专门的用例钉住。
+    构造出未声明的、或声明了构造不出的，都说明两处已漂移。tester 与 bound 传桩：
+    声明了 run_test / bound_analyze 的角色（operator）在绑定齐备时应构造出它们
+    ——契约按"绑定齐"的那一侧验，缺绑定的一侧由下面专门的用例钉住。
     """
     run_dir, store = run
     for role in ("analyst", "operator", "critic"):
         spec = reg.role_spec(role)
         assert spec is not None
-        catalog, _ = build_catalog(run_dir, store, role, tester=_StubTester())
+        catalog, _ = build_catalog(
+            run_dir, store, role, tester=_StubTester(), bound=_StubBound()
+        )
         built = {t.name for t in catalog}
         assert built <= set(spec.tools), f"{role} 构造出了未声明的工具"
         assert built == set(spec.tools) & set(CATALOG_TOOL_NAMES), (

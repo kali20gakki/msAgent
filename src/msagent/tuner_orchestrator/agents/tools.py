@@ -46,14 +46,17 @@ __all__ = ["CATALOG_TOOL_NAMES", "build_tool_catalog"]
 
 # 本目录可能提供的工具名。与 RoleSpec.tools 的取值域一致——角色描述里写了哪些，
 # 这里就能构造出哪些；写了构造不出的名字会在装配时被发现（有用例钉住）。
-# run_test 例外地需要第三种绑定（``tester``，同步触发通道）：未绑定时它不出现在
-# 目录里，这不是与 RoleSpec 漂移——绑定未齐即不可达，同样有用例钉住。
+# run_test 与 bound_analyze/bound_verdict（⑥a）例外地需要第三种绑定（``tester`` /
+# ``bound``，同步触发通道）：未绑定时它们不出现在目录里，这不是与 RoleSpec 漂移
+# ——绑定未齐即不可达，同样有用例钉住。
 CATALOG_TOOL_NAMES: tuple[str, ...] = (
     "emit_intent",
     "get_state",
     "get_artifact",
     "why_denied",
     "run_test",
+    "bound_analyze",
+    "bound_verdict",
 )
 
 
@@ -139,11 +142,53 @@ class _RunTestArgs(BaseModel):
     )
 
 
+def _bound_analyze_description() -> str:
+    """出：``bound_analyze`` 的工具说明（⑥a，契约就地展开）。"""
+    return (
+        "触发一次 Bound 初筛（⑥a：分析判读是会话工具，执行在控制面）——读当前"
+        "采集交付件出候选方向，无参数：算子、轮号、目录全部由控制面绑定。\n"
+        "**初筛给的是候选方向不是结论**——初筛读数要用 get_artifact 读"
+        "bound_report.json（工具不回传数字，防自证）；补上证据链与置信度后用"
+        " bound_verdict 落判读。\n"
+        "同一次采集（plan 未换）下幂等复用；重提 op.plan 换采集参数后再调"
+        "才会真跑新交付件。有次数上限。"
+    )
+
+
+def _bound_verdict_description() -> str:
+    """出：``bound_verdict`` 的工具说明（⑥a，契约就地展开）。"""
+    return (
+        "落盘证据化的 Bound 判读（⑥a：判读内容归你，核验与落盘归控制面）。"
+        "四要素缺一会被拒收——无证据不得先猜瓶颈：一份没有证据的判定比不落"
+        "更糟，后面整条调优路线会建立在一个没人能反驳的结论上。\n"
+        "落盘自动盖当前采集纪元戳：重提 op.plan 换采集后旧判读过期，提交时"
+        "被按纪元失配拒收——须在新交付件上重新初筛（bound_analyze）与本判读。"
+    )
+
+
+class _BoundAnalyzeArgs(BaseModel):
+    """``bound_analyze`` 的参数表（无参数：位置由控制面绑定）。"""
+
+
+class _BoundVerdictArgs(BaseModel):
+    """``bound_verdict`` 的参数表。"""
+
+    bound: str = Field(description="Bound 结论（如 memory_bound / compute_bound）")
+    evidence: str = Field(
+        description="支撑该结论的证据链——引用初筛读数里的具体数字与出处"
+    )
+    confidence: float = Field(description="置信度，0 到 1")
+    counter_evidence: str | None = Field(
+        default=None, description="反证或不支持该结论的观测；没有可不给"
+    )
+
+
 def build_tool_catalog(
     role: str,
     *,
     channel: ich.IntentChannel,
     tester: Any | None = None,
+    bound: Any | None = None,
 ) -> list[BaseTool]:
     """按角色构造本次调起可用的控制面工具。
 
@@ -248,6 +293,46 @@ def build_tool_catalog(
                 name="run_test",
                 description=_run_test_description(),
                 args_schema=_RunTestArgs,
+            )
+        )
+
+    if "bound_analyze" in allowed and bound is not None:
+
+        async def _bound_analyze() -> dict[str, Any]:
+            # 同步触发同款（tasks/bound_tools.py）：初筛以秒到分钟计，
+            # 阻塞在事件循环里直到执行完成
+            return bound.analyze()
+
+        tools.append(
+            StructuredTool.from_function(
+                coroutine=_bound_analyze,
+                name="bound_analyze",
+                description=_bound_analyze_description(),
+                args_schema=_BoundAnalyzeArgs,
+            )
+        )
+
+    if "bound_verdict" in allowed and bound is not None:
+        # 形参名与 args_schema 字段一致（agent 传参按字段名）；它遮蔽外层的
+        # 通道参数名，通道对象先取别名再进闭包
+        bound_channel = bound
+
+        async def _bound_verdict(
+            bound: str,
+            evidence: str,
+            confidence: float,
+            counter_evidence: str | None = None,
+        ) -> dict[str, Any]:
+            return bound_channel.verdict(
+                bound, evidence, confidence, counter_evidence
+            )
+
+        tools.append(
+            StructuredTool.from_function(
+                coroutine=_bound_verdict,
+                name="bound_verdict",
+                description=_bound_verdict_description(),
+                args_schema=_BoundVerdictArgs,
             )
         )
 

@@ -737,7 +737,14 @@ def bound_verdict(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "confidence": params["confidence"],
         "counter_evidence": params.get("counter_evidence"),
     }
-    path = _round_dir(deps, params) / "tuning" / op / "bound.json"
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    base_dir = _round_dir(deps, params) / "tuning" / op
+    # 盖当前采集纪元戳（⑥b，10-29 用户）：提交门核「verdict 纪元＝当前采集
+    # 纪元」，重采（换 plan）后旧 verdict 按失配拒收——presence-gated 静默
+    # 沿用路径在提交侧封口。口径与判定侧陈旧键控同一单点（``plan_epoch``）
+    payload["prof_epoch"] = om.plan_epoch(base_dir)
+    path = base_dir / "bound.json"
     _write(path, payload)
     rel = path.relative_to(deps.run_dir).as_posix()
     return succeeded(
@@ -777,7 +784,9 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
        克隆仓、work_dir 缺失，假话文案＋note 丢弃让下段会话与排障都只能靠猜）。
     4. **落盘位置由控制面定**（轮号与迭代轮次都取 ``state/op-r{N}.json`` 与任务
        自带的轮号，不取意图体参数），且**与已实测过的前轮 diff 相同即拒**——
-       同一份改动用同一把量尺再量一遍不会有新信息。
+       同一份改动用同一把量尺再量一遍不会有新信息；**critic redirect 在案时
+       豁免**（回炉重审的处方正是同 diff 补证重提，豁免记 ``duplicate_exempted``
+       入 edit 记录）。
     """
     from msagent.tuner_orchestrator.executors import patch as pt
 
@@ -845,16 +854,32 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     duplicate = _measured_duplicate(
         tuning_base / "rounds", edit_round, generated.diff, generated.untracked
     )
+    duplicate_exempted = None
     if duplicate is not None:
-        speedup = duplicate.get("speedup_pct")
-        word = "改善" if isinstance(speedup, (int, float)) and speedup >= 0 else "劣化"
-        return failed(
-            f"这份改动与第 {duplicate['round']} 轮完全相同，而那一轮已实测过："
-            f"speedup {speedup}%（{word}，改后 {duplicate.get('after_us')}µs vs "
-            f"基线 {duplicate.get('baseline_us')}µs）。同一份改动再跑一遍不会有新"
-            "结果——先把那一轮的改动回退，再提别的变量或方向",
-            ERROR_CONTRACT,
-        )
+        # redirect 回炉豁免（1.95 serial 4 实锤）：critic 判 redirect（证据不足、
+        # 回来补证重审）时，同 diff 重提正是 redirect 的处方——重复门拦的本是
+        # 「无指示的原样重提」（同改动再跑无新信息），不该把回炉也拦死：两条
+        # 机器声音相抵时，会话听哪条都走不通，处方被门吃掉会让 redirect 场景
+        # 的候选在 critic 未重审下终结。verdict 与判定/freeze 同一取数口
+        #（critic.json，本口径纪元目录），最近一次审查结论说了算。豁免不
+        # 静默：edit 记录落 ``duplicate_exempted``，离线复算分得清「过了门」
+        # 与「门没开」
+        critic = _read_json(tuning_base / "critic.json")
+        if isinstance(critic, dict) and critic.get("verdict") == "redirect":
+            duplicate_exempted = "critic_redirect"
+        else:
+            speedup = duplicate.get("speedup_pct")
+            word = (
+                "改善" if isinstance(speedup, (int, float)) and speedup >= 0
+                else "劣化"
+            )
+            return failed(
+                f"这份改动与第 {duplicate['round']} 轮完全相同，而那一轮已实测过："
+                f"speedup {speedup}%（{word}，改后 {duplicate.get('after_us')}µs vs "
+                f"基线 {duplicate.get('baseline_us')}µs）。同一份改动再跑一遍不会有新"
+                "结果——先把那一轮的改动回退，再提别的变量或方向",
+                ERROR_CONTRACT,
+            )
 
     round_dir = tuning_base / "rounds" / str(edit_round)
     round_dir.mkdir(parents=True, exist_ok=True)
@@ -899,10 +924,36 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
+    # bound 纪元核（⑥b，10-29 用户）：本候选已有 Bound 判读时，其纪元须等于
+    # 当前采集纪元（``plan_epoch`` 同一单点）——重提 op.plan 换采集后旧判读
+    # 不再顶新账，失配拒收指路重跑。**只核「在场而陈旧」**：判读不在场归
+    # OT-4 位置的判定（BOUND_ANALYSIS 停留等判读），不在此越权；旧盘上的
+    # bound.json 不带 prof_epoch 键也不核（判定侧的 mtime 键控已兜住它们）
+    bound_record = _read_json(tuning_base / "bound.json")
+    if isinstance(bound_record, dict):
+        recorded_epoch = bound_record.get("prof_epoch")
+        current_epoch = om.plan_epoch(tuning_base)
+        if recorded_epoch is not None and current_epoch is not None \
+                and float(recorded_epoch) != float(current_epoch):
+            return failed(
+                "Bound 判读已过期：bound.json 盖的是采集纪元 "
+                f"{recorded_epoch}，当前是 {current_epoch}——重提过 op.plan"
+                "（换采集参数）后没有重新判读，旧判读顶的是旧采集的账。"
+                "提交不会替你重判：会话内重跑 "
+                '`run_tool(tool_name="bound_analyze")` 拿新交付件的初筛，'
+                '再 `run_tool(tool_name="bound_verdict", tool_args={"bound": '
+                '..., "evidence": ..., "confidence": ...})` 落新判读，'
+                "本条拒绝即消除",
+                ERROR_CONTRACT,
+            )
+
     (round_dir / "patch.diff").write_text(generated.diff, encoding="utf-8")
     # ``tree`` 是实际核对的树（可为主树或上游仓树）——口径拨回的自动回退按这
     # 份记录定位树，编辑落上游时回退才会退对地方
     edit_record: dict[str, Any] = {"tree": tree}
+    if duplicate_exempted:
+        # 豁免如实入档：这份提交在重复门命中后经 redirect 在案放行
+        edit_record["duplicate_exempted"] = duplicate_exempted
     if note:
         # 选树说明（落点在上游 / 位置与声称不符）记下但不判失败。**失败是多余的**：
         # 真改在别处的话各棵树必然干净，上面那条"工作树没有改动"会拦住它；0032 后

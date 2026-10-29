@@ -183,6 +183,25 @@ def _tree_has_tracked_changes(deps: ExecutorDeps, tree: str) -> bool:
     return status.is_git and bool(status.modified)
 
 
+def _anchor_work_dir(deps: ExecutorDeps, claimed: str) -> Path | None:
+    """入：``claimed`` 声称的工作目录（绝对或相对路径）。出：锚定后的绝对
+    路径；解不开为 None。
+
+    **相对路径锚 run 目录归一**（115 serial 8 实证：克隆树物理上就在
+    ``<run>/cann-src/ops-math``，会话按其视角给了相对形态，而裸 ``resolve``
+    按进程 cwd 解析——树明明在 run 目录内，被判成「不在」）。与 msopprof
+    执行器的 ``_work_dir`` 是同一条归一纪律：路径锚定是控制面的职责，
+    不该逼提案面用任何一种特定形态。
+    """
+    raw = Path(str(claimed))
+    try:
+        if raw.is_absolute():
+            return raw.resolve()
+        return (Path(deps.run_dir).resolve() / raw).resolve()
+    except OSError:
+        return None
+
+
 def _claimed_edit_tree(deps: ExecutorDeps, claimed: str | None) -> tuple[str | None, str]:
     """核验提案声称的编辑树是否为 agent 自主克隆仓（cann_auto_clone 预授权面）。
 
@@ -190,8 +209,9 @@ def _claimed_edit_tree(deps: ExecutorDeps, claimed: str | None) -> tuple[str | N
     agent 知道（控制面代码里没有它，配置解析的 ``resolved`` 也不含它）——"claimed
     只核对不采信"的规则理由是"控制面手上已有的事实不让提案复述"，在这第三棵树上
     前提不成立：这正是控制面**没有**的事实。于是核验后采信，不是盲信——四条全过
-    才收：路径在 run 目录之内（防声称系统目录或别人的工程）、存在、是 git 仓、
-    有已跟踪改动（与 resolved 两树的判据同口径）。克隆后从未动过的仓不会被选中。
+    才收：路径在 run 目录之内（防声称系统目录或别人的工程；相对路径先锚 run
+    目录再核）、存在、是 git 仓、有已跟踪改动（与 resolved 两树的判据同口径）。
+    克隆后从未动过的仓不会被选中。
 
     出：``(采信的树, 未采信原因)``——采信时原因为空串。原因随选树 note 与
     op.edit 的失败文案落盘：真机 115 0032，声称 diff 与克隆仓磁盘逐字合，
@@ -200,11 +220,10 @@ def _claimed_edit_tree(deps: ExecutorDeps, claimed: str | None) -> tuple[str | N
     """
     if not claimed:
         return None, "提案没带 work_dir"
-    try:
-        resolved = Path(str(claimed)).resolve()
-        run_root = Path(deps.run_dir).resolve()
-    except OSError:
+    resolved = _anchor_work_dir(deps, claimed)
+    if resolved is None:
         return None, "work_dir 路径解不开"
+    run_root = Path(deps.run_dir).resolve()
     if not resolved.is_relative_to(run_root):
         return None, "work_dir 不在 run 目录内"
     status = tree_status(deps, resolved)
@@ -279,13 +298,17 @@ def resolve_edit_tree(
                 f"克隆的仓 {claimed_tree}（cann_auto_clone 预授权面，已核验在 run "
                 "目录内且为带改动的 git 仓）"
             )
-    if claimed and Path(str(claimed)).resolve() != Path(selected).resolve():
-        note = (note + "；" if note else "") + (
-            f"提案声称在 {claimed} 改动，而控制面核对的树是 {selected}。"
-            + (f"声称树未被采信：{claim_reason}。" if claim_reason else "")
-            + "两者不一致时改动可能落在不被 import 的那一份上——那会表现为"
-            "「这个优化无效」而不是任何错误"
-        )
+    if claimed:
+        # 一致性比对同一把锚（相对路径先锚 run 目录）：比对的两侧若一边按
+        # cwd 解析、一边是选树的绝对路径，相对形态会永远判不一致
+        anchored = _anchor_work_dir(deps, claimed)
+        if anchored is not None and anchored != Path(selected).resolve():
+            note = (note + "；" if note else "") + (
+                f"提案声称在 {claimed} 改动，而控制面核对的树是 {selected}。"
+                + (f"声称树未被采信：{claim_reason}。" if claim_reason else "")
+                + "两者不一致时改动可能落在不被 import 的那一份上——那会表现为"
+                "「这个优化无效」而不是任何错误"
+            )
     return selected, note
 
 

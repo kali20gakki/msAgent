@@ -874,6 +874,95 @@ def test_edit_round_falls_back_to_the_intent_without_control_state(deps, repo):
     ).is_file()
 
 
+def test_edit_trusts_a_relative_work_dir_inside_the_run(deps, repo):
+    """真机 115 serial 8 直测（「带对了仍 fire」形态）：克隆树物理上就在
+    ``<run>/cann-src/ops-math``，会话按其视角带相对路径 work_dir——裸
+    ``resolve`` 按进程 cwd 解析后判成「不在 run 目录内」，树明明在而拒收
+    说它不在＝对世界说假话，自纠环只差路径形态一步。相对路径锚 run 目录
+    归一（与 msopprof 执行器的 ``_work_dir`` 同一条纪律：路径锚定是控制面的
+    职责，不逼提案面用特定形态）。
+    """
+    import json
+
+    _resolved(deps, repo)  # 主树干净、不配上游
+    clone = Path(deps.run_dir) / "cann-src" / "ops-math"
+    clone.mkdir(parents=True)
+    _git(clone, "init", "-q", "-b", "main")
+    (clone / "transpose.cpp").write_text("// route V1\n", encoding="utf-8")
+    _git(clone, "add", "-A")
+    _git(clone, "commit", "-qm", "init")
+    (clone / "transpose.cpp").write_text("// route V2\n", encoding="utf-8")
+
+    result = _edit(deps, work_dir="cann-src/ops-math")
+    assert result.ok, result.error
+    # 采信的是 run 目录内那棵树（edit 记录的 tree），不是按 cwd 误解析的位置
+    edit_record = json.loads(
+        (
+            deps.run_dir
+            / "round-1"
+            / "tuning"
+            / "demo_op"
+            / "rounds"
+            / "1"
+            / "edit.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert edit_record["tree"] == str(clone)
+
+
+def test_edit_exempts_the_duplicate_gate_when_critic_redirects_the_candidate(
+    deps, repo
+):
+    """redirect 回炉豁免（1.95 serial 4 实锤）：critic 判 redirect（证据不足、
+    回来补证重审）后，同 diff 重提正是 redirect 的处方——重复门照拦会让两条
+    机器声音相抵（pending 面教重提、提交门拒重提），处方被门吃掉，候选在
+    critic 未重审下终结（serial 28 回声，这次是设计相抵非配置）。
+
+    豁免不静默：edit 记录落 ``duplicate_exempted``，离线复算分得清「过了门」
+    与「门没开」。redirect 之外不豁免——无 critic.json 的照拒由
+    ``test_edit_refuses_a_diff_already_measured_in_a_prior_round`` 钉住。
+    """
+    import json
+
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    first = _edit(deps, edit_round=1)
+    assert first.ok, first.error
+
+    tuning = deps.run_dir / "round-1" / "tuning" / "demo_op"
+    rounds = tuning / "rounds"
+    (rounds / "1" / "perf.json").write_text(
+        json.dumps(
+            {
+                "measured": True,
+                "speedup_pct": 21.555,
+                "baseline_us": 729.288,
+                "after_us": 572.091,
+                "measured_diff_sha256": om.round_edit_fingerprint(rounds / "1"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    # critic 判 redirect：证据链不全，回来补证重审——处方就是同 diff 补证重提
+    (tuning / "critic.json").write_text(
+        json.dumps({"verdict": "redirect", "rationale": "精度证据链不全"}),
+        encoding="utf-8",
+    )
+
+    _control_state(deps, 2)
+    _git(repo, "checkout", "--", ".")
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+
+    result = _edit(deps, edit_round=2)
+    assert result.ok, result.error
+    edit_record = json.loads(
+        (rounds / "2" / "edit.json").read_text(encoding="utf-8")
+    )
+    assert edit_record["duplicate_exempted"] == "critic_redirect"
+
+
 def test_edit_refuses_a_diff_already_measured_in_a_prior_round(deps, repo):
     """与前轮 patch 字节相同且那轮已实测 → 拒，消息带那轮的实测结论（真机 #28c）。
 

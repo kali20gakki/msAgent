@@ -45,9 +45,11 @@ CONTEXT_TOOLS: tuple[str, ...] = ("get_state", "get_artifact", "why_denied")
 WRITE_TOOLS: tuple[str, ...] = ("emit_intent",)
 
 # 触发工具（P2.7 thin-trigger）。它不是写入：``run_test`` 只能选"测哪一类"，
-# 测量的命令、口径与执行全在代码侧——触发权归 agent，执行权归代码。同样只有
-# 一个入口（``tasks/run_test.py``），不开放成通用"帮我跑个任务"。
-TRIGGER_TOOLS: tuple[str, ...] = ("run_test",)
+# 测量的命令、口径与执行全在代码侧——触发权归 agent，执行权归代码。
+# bound_analyze/bound_verdict 同一形态（⑥a，10-29 用户：分析判读＝会话工具）：
+# 前者无参数全绑定，后者的判读内容归 agent、核验落盘归代码。各只有一个入口
+# （``tasks/run_test.py`` / ``tasks/bound_tools.py``），不开放成通用"帮我跑个任务"。
+TRIGGER_TOOLS: tuple[str, ...] = ("run_test", "bound_analyze", "bound_verdict")
 
 
 @dataclass(frozen=True)
@@ -189,6 +191,10 @@ class AgentRequest:
     # 它与 channel 并列是第三个桥：channel 管写入（提案），reader 管只读，tester
     # 管触发（测量）——三条通道各管一类交互，不共用一条
     tester: Any = None
+    # bound 工具通道（⑥a）：``tasks/bound_tools.py`` 的 BoundTools，按次构造。
+    # None 时 bound_analyze/bound_verdict 不进目录——绑定未齐即不可达
+    #（与 tester 同一条纪律，见 tools.build_tool_catalog）
+    bound: Any = None
     # 本阶段本轮的第几次调起（从 1 起）。**它进会话标识，故每次调起都是新会话。**
     # 真机验出的后果：标识只按 phase/round 取时，三次调起共用一个会话，第三次恢复的
     # 是第二次的历史——而那段历史里全是"工具不存在"的既有事实。于是修好之后在原地
