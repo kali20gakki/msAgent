@@ -71,11 +71,15 @@ def test_capture_takes_the_busiest_device_memory():
     assert out["values"]["npu_hbm_used_mb"] == 5000
 
 
-def test_capture_records_what_it_could_not_read():
+def test_capture_records_what_it_could_not_read(monkeypatch):
     """采不到的项如实记进 unknown，不写默认值。
 
     写 0 会让"读不到负载"变成"负载为零"，而后者看起来是最好的环境。
+    loadavg=None 的语义是「给 None 就自行读取」（envsnap.capture 文档）——
+    POSIX 上 os.getloadavg 真读得到，Windows 上才是 None。所以「读不到」
+    这一侧要 monkeypatch 钉死探针，平台差异不进用例。
     """
+    monkeypatch.setattr(envsnap, "_read_loadavg", lambda: None)
     out = envsnap.capture(health_latest={"values": {}}, loadavg=None)
     assert "npu_temp_max_c" in out["unknown"]
     assert "host_loadavg_1m" in out["unknown"]

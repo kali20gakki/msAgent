@@ -507,7 +507,11 @@ def test_resume_rejects_run_without_record(tmp_path, capsys):
     (run_dir / "state").mkdir(parents=True)
     StateStore(run_dir, run_dir.name).close()
     assert dispatch(["tuner", "resume", str(run_dir)]) == 1
-    assert "没有 run 记录" in capsys.readouterr().out
+    # rich 控制台按宽度换行，路径长的环境下断言串会被拆到两行（真机 10-30
+    # 实测：tmp_path 长度差把换行点推进了断言串中间）——空白归一后再断言，
+    # 断言语义不随终端宽度和路径长度漂移
+    out = " ".join(capsys.readouterr().out.split())
+    assert "没有 run 记录" in out
 
 
 def test_resume_recovers_intent_from_store(tmp_path):
