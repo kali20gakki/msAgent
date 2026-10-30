@@ -1307,9 +1307,10 @@ def _write_tuning_result(
     夹具按**真实落盘形态**构造：comparison.md 真实存在且非空，路径相对 run 目录。
     此前两次缺陷都源于夹具与真实形态不符，故此处不省略伴生文件。
 
-    OT-7 净收益门已裁撤（10-29 用户）：拒收不再由收益驱动，需要拒的用例显式给
-    ``critic_verdict="reject"``；``op_speedup_pct``/``gain_threshold_pct`` 照
-    写（九字段契约与审计，判定不吃它们）。
+    OT-7 净收益门已裁撤（10-29 用户）：大小区间不再过机器门槛，需要拒的用例
+    显式给 ``critic_verdict="reject"``；``op_speedup_pct``/``gain_threshold_pct``
+    照写（九字段契约与审计）。正负号路由（10-30 复装）判 ``op_speedup_pct``
+    正负：≤0 的收口被谓词拦转次候选，要走到 REDEPLOY 的用例给正值。
     """
     tuning_dir = run_dir / f"round-{round_no}" / "tuning" / "demo_op"
     tuning_dir.mkdir(parents=True, exist_ok=True)
@@ -1445,15 +1446,19 @@ def test_operator_tuning_handoff_advances_on_valid_result(tmp_path):
         coordinator.close()
 
 
-def test_operator_tuning_zero_gain_still_redeploys(tmp_path):
-    """OT-7 撤门（10-29 用户）：零收益也不再被机器门槛毙——值不值得保留由
-    agent 在停止准则里自判，收口只看 OT-6/OT-8。"""
+def test_operator_tuning_zero_gain_goes_to_next_candidate(tmp_path):
+    """正负号路由（10-30 复装）：零收益收口不再进 REDEPLOY——skill L0「净
+    收益 ≤ 0 本轮不合入、记 aborted(candidate)、转次候选、不进入 E2E 复测」。
+
+    10-29 撤的 OT-7 是大小区间门槛，零/负收益收口此前跟着一起漏进了
+    REDEPLOY（真机 115 round-4 缺陷实例）。
+    """
     coordinator = make_coordinator(tmp_path)
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
         _write_tuning_result(coordinator.run_dir, op_speedup_pct=0.0)
         outcome = coordinator.run(max_ticks=2)
-        assert outcome.phase == pm.REDEPLOY
+        assert outcome.phase == pm.ATTRIBUTION
         assert outcome.stop_reason == "handoff"
     finally:
         coordinator.close()

@@ -877,12 +877,14 @@ def _section_constraints(proj: StateProjection) -> list[str]:
             # 不判你失败）；机制穷尽的诚实负结果申报也写它——但须先经 op.plan 把
             # 机制清单收口（remaining 清空或 exhausted 每条 {mechanism, evidence}
             # 字典——机器按结构判、不读内嵌文字），否则机器停在原地说缺口、申报
-            # 不出
+            # 不出。true 只留给正收益收口：净 ≤0 的收口写真会被机器的正负号路由
+            # 拦下转次候选（115 缺陷实例）
             "迭代未完就把 `converged` 写 `false`——控制面据此继续等你，而不是判你"
             "失败；机制穷尽而无收益可保留时也写 `false`＝诚实负结果申报，但先经 "
             "op.plan 把机制清单收口（remaining 清空或 exhausted 每条 "
             "{mechanism, evidence} 字典——证据内嵌字符串不算、机器按结构判）"
-            "再写。",
+            "再写。只有正收益收口才写 `true`——净收益 ≤0 的收口写 `true` 会被机器"
+            "的正负号路由拦下转次候选（不合入不回灌）。",
             # #56 补：这句原来只写「不要自己跑＋需要结果用 REQUEST」——serial 26
             # 的会话正是照它得出「查 op_metrics 就够、不用 run_test」，红线节与
             # 改-测循环节（唯一明指 run_test 的那节）自相矛盾。现在与新教导面同

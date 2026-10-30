@@ -139,6 +139,12 @@ class ExitReason:
     # critic 否决是独立于收益门槛的另一种拒（OT-8），与 op_machine 的
     # OpReason.REJECT_CRITIC 同名——两种拒的处置不同：不达标换候选，否决记档案
     REJECT_CRITIC = "reject_critic"
+    # 净收益 ≤ 0 收口的正负号路由（10-30 复装，skill L0 不变式：净≤0 不合入
+    # 不回灌、转次候选）。不是 OT-7 还魂——10-29 裁撤的是收益**大小区间**门槛，
+    # 此处只判正负号；与 op_machine 的 OpReason.REJECT_DECLARED_NEGATIVE 不同
+    # 层：那个是 agent 诚实申报负结果（converged=false）的出口，这个是收口形态
+    # 写错（converged=true 而净≤0）时的机器防线，处置同为转次候选
+    REJECT_NON_POSITIVE = "reject_non_positive"
     # REDEPLOY / E2E / DECIDE / ROLLBACK
     EFFECTIVE_VERIFIED = "effective_verified"
     VERIFY_FAILED = "verify_failed"

@@ -331,11 +331,16 @@ def test_attribution_next_candidate_when_source_unavailable():
 
 
 def test_operator_tuning_requires_critic_verdict():
-    """OT-8：无 critic 同意不得进 REDEPLOY。"""
+    """OT-8：无 critic 同意不得进 REDEPLOY。
+
+    收益给正（10-318 型真收益）：本用例钉的是 critic 路由，正负号路由
+    （10-30 复装）须先放行才轮到 OT-8 说话。
+    """
     common = dict(
         op_converged=True,
         comparison_present=True,
         op_precision_pass=True,
+        op_speedup_pct=10.318,
     )
     for verdict, expect in [
         ("approve", pm.REDEPLOY),
@@ -355,25 +360,52 @@ def test_operator_tuning_requires_critic_verdict():
 
 
 def test_operator_tuning_accepts_regardless_of_gain():
-    """OT-7 撤门（10-29 用户）：收口不再看收益门槛——值不值得保留由 agent
-    在停止准则里自判，机器不复核收益值。
+    """OT-7 撤门（10-29 用户）：收口不再看收益**大小区间**——值不值得保留由
+    agent 在停止准则里自判，机器不复核收益值。
 
     serial 28 的 +10.318% 被旧杠 20 毙在杠下即此形的实证；撤门后 critic
-    同意即回灌，读数劣化的夹带归 OT-8 对账兜底。
+    同意即回灌，读数与申报对不上的夹带归 OT-8 对账兜底。正负号路由（10-30
+    复装）只判 ≤0 转次候选，正收益无论多小（带内 1.5%、乃至 0.025%）照回灌。
     """
-    decision = decide_next_phase(
-        _inputs(
-            pm.OPERATOR_TUNING,
-            op_converged=True,
-            comparison_present=True,
-            op_precision_pass=True,
-            op_speedup_pct=-5.9,  # 读数劣化也轮不到机器门槛毙——由申报与对账把关
-            critic_verdict="approve",
+    for gain in (10.318, 1.5, 0.025):
+        decision = decide_next_phase(
+            _inputs(
+                pm.OPERATOR_TUNING,
+                op_converged=True,
+                comparison_present=True,
+                op_precision_pass=True,
+                op_speedup_pct=gain,
+                critic_verdict="approve",
+            )
         )
-    )
-    assert decision is not None
-    assert decision.target == pm.REDEPLOY
-    assert decision.reason == pm.ExitReason.ACCEPT
+        assert decision is not None, f"gain={gain}"
+        assert decision.target == pm.REDEPLOY, f"gain={gain}"
+        assert decision.reason == pm.ExitReason.ACCEPT, f"gain={gain}"
+
+
+def test_operator_tuning_non_positive_gain_never_redeploys():
+    """正负号路由（10-30 复装，skill L0 不变式）：净收益 ≤ 0 的收口不合入、
+    不回灌——OT-6/OT-8 两门全过也不得路由 REDEPLOY。
+
+    真机 115 round-4 缺陷实例的防回归钉：reject_exhausted 收口以
+    converged=true 落盘、两门皆真进了 REDEPLOY，违背「停止准则命中不构成
+    回灌依据」。负收益终局的正确申报面是 converged=false（⑥e 出口），
+    本分支是收口形态写错时的机器防线。
+    """
+    for gain in (-5.9, -1.7, 0.0):
+        decision = decide_next_phase(
+            _inputs(
+                pm.OPERATOR_TUNING,
+                op_converged=True,
+                comparison_present=True,
+                op_precision_pass=True,
+                op_speedup_pct=gain,
+                critic_verdict="approve",
+            )
+        )
+        assert decision is not None, f"gain={gain}"
+        assert decision.target == pm.ATTRIBUTION, f"gain={gain}"
+        assert decision.reason == pm.ExitReason.REJECT_NON_POSITIVE, f"gain={gain}"
 
 
 def test_operator_tuning_not_converged_stays():
@@ -642,11 +674,14 @@ def test_operator_tuning_critic_reject_has_its_own_reason():
 
     真机 1.95 round 2：+8.299% 唯一过线真收益被 critic 拒，档案记的却是
     reject_below_threshold——对账时分不清是收益不够还是审查否决。
+
+    收益给正（8.299 型真收益）：钉 critic 路由，正负号路由须先放行。
     """
     common = dict(
         op_converged=True,
         comparison_present=True,
         op_precision_pass=True,
+        op_speedup_pct=8.299,
     )
     decision = decide_next_phase(
         _inputs(pm.OPERATOR_TUNING, critic_verdict="reject", **common)

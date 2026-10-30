@@ -243,11 +243,12 @@ def freeze_predicate_inputs(
             inputs["op_precision_pass"] = bool(tuning_result.get("precision_pass"))
             inputs["critic_verdict"] = tuning_result.get("critic_verdict")
             # OT-7 净收益门已裁撤（10-29 用户：值不值得保留由 agent 在停止准则里
-            # 自判，机器不复核收益值）：门槛三键（op_gain_threshold_pct/
+            # 自判，机器不复核收益**大小区间**）：门槛三键（op_gain_threshold_pct/
             # op_gain_threshold_missing/op_gain_above_threshold）整键退役、判定
-            # 不再因配置缺失 BLOCKED。op_speedup_pct 仍记入 predicate_inputs
-            # 落档（审计事实）；产物九字段契约里的 gain_threshold_pct 照收
-            # （档案对账用），判定不吃它
+            # 不再因配置缺失 BLOCKED。op_speedup_pct 记入 predicate_inputs 落档
+            # （审计事实）且供正负号路由判 ≤0（10-30 复装，skill L0：净≤0 不合入
+            # 不回灌——大小区间仍不复核）；产物九字段契约里的 gain_threshold_pct
+            # 照收（档案对账用），判定不吃它
             inputs["op_speedup_pct"] = float(
                 tuning_result.get("op_speedup_pct") or 0.0
             )
@@ -719,10 +720,12 @@ def _attribution(inputs: dict[str, Any]) -> Decision | None:
 
 
 def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
-    """OPERATOR_TUNING → REDEPLOY / ATTRIBUTION：OT-6、OT-8。
+    """OPERATOR_TUNING → REDEPLOY / ATTRIBUTION：正负号路由、OT-6、OT-8。
 
     OT-7 净收益门已裁撤（10-29 用户：值不值得保留由 agent 自判——它看得见自己
-    的读数、目标与噪声带；收益申报与读数对不上的夹带归 OT-8 对账兜底）。
+    的读数、目标与噪声带；收益申报与读数对不上的夹带归 OT-8 对账兜底）；大小区间
+    不复核，净收益 ≤ 0 的收口仍不合入不回灌（skill L0 硬规则，10-30 复装正负号
+    路由）。
     """
     gates = {
         "OT-6": bool(inputs.get("comparison_present"))
@@ -745,6 +748,25 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
     # tuning_result 拦下——它钉的正是这条反馈通路
     if not inputs.get("op_converged"):
         return None  # 子状态机仍在迭代
+    # 正负号路由（skill L0 不变式，10-30 用户拍板复装）：净收益 ≤ 0 的收口
+    # 不合入、不回灌——转次候选。10-29 裁撤的 OT-7 是收益**大小区间**门槛
+    # （值不值得保留 agent 自判），正负号是出口路由、不在裁撤面内；净 ≤ 0 时
+    # OT-6/OT-8 即便全过也不得路由 REDEPLOY（真机 115 round-4 缺陷实例：
+    # reject_exhausted 收口以 converged=true 落盘、两门皆真进了 REDEPLOY，
+    # 违背「停止准则命中不构成回灌依据」）。负收益终局的正确申报面是
+    # converged=false（⑥e 出口），此分支是机器防线：收口形态写错也不放行
+    speedup = float(inputs.get("op_speedup_pct") or 0.0)
+    if speedup <= 0:
+        return _decision(
+            ATTRIBUTION,
+            ExitReason.REJECT_NON_POSITIVE,
+            gates,
+            inputs,
+            detail=(
+                f"净收益 {speedup}% ≤ 0：不合入不回灌，记 aborted(candidate) "
+                "转次候选（负收益终局应以 converged=false 申报）"
+            ),
+        )
     if all(gates.values()):
         return _decision(REDEPLOY, ExitReason.ACCEPT, gates, inputs)
     if not gates["OT-8"]:
