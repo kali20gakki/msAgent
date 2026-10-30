@@ -145,6 +145,16 @@ class ExitReason:
     # 层：那个是 agent 诚实申报负结果（converged=false）的出口，这个是收口形态
     # 写错（converged=true 而净≤0）时的机器防线，处置同为转次候选
     REJECT_NON_POSITIVE = "reject_non_positive"
+    # ① 保底回桌（10-30 拍板）：redirect 链走到头＝非终审性死因（critic 打回
+    # 重审而非实质否决），而历史轮有实测达标记录的候选不烧——恢复达标版上树、
+    # 标「曾达标待裁」送 E2E 复测终审。判真自然入合入轨道；判伪由 DECIDE→
+    # ROLLBACK 后处理正式毙（REJECT_E2E_FINAL）。与 ACCEPT 同路进 REDEPLOY
+    # 但不共用 reason：这条 E2E 的语义是「裁决」而非「验收」，档案要分得清
+    ESCORT_FINAL_REVIEW = "escort_final_review"
+    # ① 的判伪终局：E2E 复测否决（verdict directive=rollback）——曾达标候选
+    # 正式毙，落 rejected_ops 档案（AT-4 禁令据此禁复活）。不进 carry 触发
+    # 元组：候选早已移出活池（qualified_pending_review），结转没有对象
+    REJECT_E2E_FINAL = "reject_e2e_final"
     # REDEPLOY / E2E / DECIDE / ROLLBACK
     EFFECTIVE_VERIFIED = "effective_verified"
     VERIFY_FAILED = "verify_failed"

@@ -855,3 +855,72 @@ def test_measurement_actions_are_internal_only():
     for name in ("op.accuracy", "op.perf", "op.baseline", "op.critic", "op.stop_eval"):
         meta = ac.action(name)
         assert meta is not None and not meta.proposable, name
+
+
+def _state(rounds, *, direction="lower", goal_pct=None, noise=5.0):
+    return {
+        "operator": "op",
+        "baseline_us": 100.0,
+        "goal": {
+            "metric": "kernel_avg_us",
+            "direction": direction,
+            "goal_pct": goal_pct,
+            "noise_band_pct": noise,
+        },
+        "rounds": rounds,
+    }
+
+
+def _row(index, *, precision="pass", delta=None, speedup=None):
+    return {
+        "round": index,
+        "mechanism": f"m{index}",
+        "precision": precision,
+        "delta_pct": delta,
+        "in_noise": delta is not None and abs(delta) <= 5.0,
+        "after_us": 100.0,
+        "speedup_pct": speedup,
+    }
+
+
+def test_qualified_round_requires_a_reached_history():
+    """① 保底回桌判据：历史任一轮达标即认——与 goal_reached 同源同形、唯一
+    差异是不只看最近一轮（达标后被 redirect 打回、链尾再没摸到线的候选，
+    达标事实不蒸发）。"""
+    # 链尾未达标、历史轮达标：取历史轮（多达标轮取 speedup 最大者）
+    state = _state(
+        [
+            _row(1, delta=-6.2, speedup=6.2),
+            _row(2, delta=-8.5, speedup=8.5),
+            _row(3, delta=-0.3, speedup=0.3),
+        ]
+    )
+    qualified = om.qualified_round(state)
+    assert qualified is not None and qualified["round"] == 2
+    # 全在噪声带内（默认达标线）：无达标轮
+    assert om.qualified_round(_state([_row(1, delta=-3.0, speedup=3.0)])) is None
+
+
+def test_qualified_round_respects_direction_and_threshold():
+    """判据方向化、阈值来源两形态（显式目标/噪声带）与 goal_reached 逐字同形。"""
+    # higher 方向：数值变大才是改善——正 delta 达标，负 delta 不算
+    state = _state([_row(1, delta=6.2, speedup=-6.2)], direction="higher")
+    assert om.qualified_round(state)["round"] == 1
+    assert om.qualified_round(_state([_row(1, delta=-6.2, speedup=6.2)], direction="higher")) is None
+    # 显式目标 10：-8.5 不够线（噪声带 5 才是它的线时不达标）
+    assert om.qualified_round(_state([_row(1, delta=-8.5, speedup=8.5)], goal_pct=10)) is None
+    assert om.qualified_round(_state([_row(1, delta=-10.5, speedup=10.5)], goal_pct=10)) is not None
+    # 0 阈值不透传（宁可漏判不可判松）：按未配置回落噪声带
+    assert om.qualified_round(_state([_row(1, delta=-5.5, speedup=5.5)], goal_pct=0)) is not None
+    assert om.qualified_round(_state([_row(1, delta=-3.0, speedup=3.0)], goal_pct=0)) is None
+
+
+def test_qualified_round_needs_valid_measurement():
+    """精度三种不入账（None）与无读数（delta 缺）的轮不构成达标——幻影达标轮
+    进不了保底面（指纹对账后才算实测）。"""
+    assert om.qualified_round(_state([_row(1, precision=None, delta=-9.9, speedup=9.9)])) is None
+    assert om.qualified_round(_state([_row(1, precision="fail", delta=-9.9, speedup=9.9)])) is None
+    assert om.qualified_round(_state([_row(1, delta=None)])) is None
+    # 非法输入防御：形态不对按无达标轮处理，不臆造
+    assert om.qualified_round(None) is None
+    assert om.qualified_round({"rounds": "不是列表"}) is None

@@ -48,7 +48,20 @@ ROUND_ACTION_VALUES = ("keep", "rollback", "needs_review")
 # hotspots.json 的候选词表（与 tuner-workflow-controller/SKILL.md 同步）
 CANDIDATE_SOURCE_VALUES = ("vllm-ascend", "vllm", "cann")
 CANDIDATE_DSL_VALUES = ("ascendc", "triton", "torch")
-CANDIDATE_STATUS_VALUES = ("selected", "pending", "exhausted", "blocked")
+# ``qualified_pending_review``（① 保底回桌，10-30 拍板）：redirect 链走到头而
+# 历史轮有实测达标记录的候选——不随池转次候选，标「曾达标待裁」送 E2E 复测
+# 终审。**不进 rejected_ops 档案**：待裁非已拒（AT-4 禁令读档案，混入会让
+# 「判真后继续用同算子」的合法路径被误禁）；判伪才由 DECIDE→ROLLBACK 后处理
+# 正式落档。也不算活候选：耗尽计数（predicates 的 candidates_blocked_or_
+# exhausted）把它计入非活集合——判定库据此分得清「池里还有活候选」与
+# 「候选在终审」
+CANDIDATE_STATUS_VALUES = (
+    "selected",
+    "pending",
+    "exhausted",
+    "blocked",
+    "qualified_pending_review",
+)
 
 # 独立审查结论词表（OT-8）。P1 期由执行调优的会话按三道门禁自评并显式写出；
 # P2 引入独立 critic 后改由其写入，词表不变。

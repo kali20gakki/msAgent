@@ -24,6 +24,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from msagent.tuner_orchestrator.phases import op_machine as om
 from msagent.tuner_orchestrator.phases.model import (
     ATTRIBUTION,
     BASELINE,
@@ -217,7 +218,14 @@ def freeze_predicate_inputs(
             1 for c in candidates if c.get("status") == "pending"
         )
         inputs["candidates_blocked_or_exhausted"] = sum(
-            1 for c in candidates if c.get("status") in ("blocked", "exhausted")
+            1
+            for c in candidates
+            # qualified_pending_review（① 保底回桌）同样非活：候选在 E2E 终审、
+            # 不在本轮可选池——归入此计数，判定库才分得清「池里还有活候选」与
+            # 「候选移去终审后池已空」（后者该走 CANDIDATES_EXHAUSTED 而非
+            # 空转等一个不会回来的 selected）
+            if c.get("status")
+            in ("blocked", "exhausted", "qualified_pending_review")
         )
         selected = next((c for c in candidates if c.get("status") == "selected"), None)
         if selected:
@@ -819,12 +827,33 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
         # critic 否决是唯一的拒（真机 1.95 round 2：+8.299% 唯一过线真收益被
         # critic 拒，档案里却记 reject_below_threshold——对账时分不清是收益不够
         # 还是审查否决，两种拒的处置完全不同）
+        verdict = str(inputs.get("critic_verdict") or "")
+        # ① 保底回桌（10-30 拍板）：redirect＝中间门非终审——critic 打回重审
+        # （补证回炉），不是实质否决。redirect 链走到头（子状态机到终态仍没过
+        # OT-8）而历史轮有实测达标记录的候选不烧：恢复达标版送 E2E 复测终审。
+        # verdict=reject/超时是实质否决、不保底照旧转次候选——保底只认「证据还
+        # 没凑齐但收益真实在过」的形态，否决过的重测是浪费 E2E 预算。净收益
+        # 检查在本分支之前（定案「非负收益」）：净≤0 的收口不属保底面
+        if verdict == "redirect":
+            qualified = om.qualified_round(inputs.get("op_iteration_state"))
+            if qualified is not None:
+                return _decision(
+                    REDEPLOY,
+                    ExitReason.ESCORT_FINAL_REVIEW,
+                    gates,
+                    inputs,
+                    detail=(
+                        f"redirect 链走到头而轮 {qualified['round']} 实测达标"
+                        f"（speedup {qualified['speedup_pct']}%）——曾达标待裁，"
+                        "恢复达标版送 E2E 复测终审"
+                    ),
+                )
         return _decision(
             ATTRIBUTION,
             ExitReason.REJECT_CRITIC,
             gates,
             inputs,
-            detail=f"critic verdict={inputs.get('critic_verdict')}，不予合入",
+            detail=f"critic verdict={verdict}，不予合入",
         )
     return None
 

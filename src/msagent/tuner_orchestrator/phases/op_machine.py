@@ -722,6 +722,76 @@ def iteration_state(
     }
 
 
+def qualified_round(state: Any) -> dict[str, Any] | None:
+    """① 保底回桌的判据：本候选历史轮里有没有「实测达标」轮。
+
+    入：``state`` :func:`iteration_state` 的产出（谓词从冻结输入的
+    ``op_iteration_state`` 直接拿，不另做 IO）。出：达标轮中 ``speedup_pct``
+    最大者的摘要；无达标轮时为 None。
+
+    判据与停止准则的 ``goal_reached``（stop_condition_eval.py）同源同形：
+    精度 ``pass`` ＋方向化达标（``lower`` 需 ``delta <= -threshold``、
+    ``higher`` 需 ``delta >= threshold``，阈值＝显式 goal_pct 否则噪声带）。
+    **唯一差异是判历史任一轮**：``goal_reached`` 只看最近一轮——「达标后被
+    redirect 打回、回炉几轮后再也没摸到过线」的候选在它眼里的最后一轮是
+    未达标的，达标事实就此蒸发。① 定案的判据正是历史轮：死因非终审性
+    （redirect 链）而曾有实测达标记录的候选不烧。
+
+    精度三种不入账（未测到/指纹错配/套件自爆，见 :func:`iteration_state`）在
+    rounds 里都落 None——``== "pass"`` 天然只认指纹对账后的有效实测，幻影
+    达标轮进不来。多达标轮取 speedup 最大者：E2E 复测终审最想要的版本。
+
+    纯函数：不读盘、不写盘。同一份冻结输入永远得出同一结论，``tuner replay``
+    复算历史 tick 时判据不漂移。
+    """
+    if not isinstance(state, dict):
+        return None
+    goal = state.get("goal") if isinstance(state.get("goal"), dict) else {}
+    direction = str(goal.get("direction") or "lower")
+    goal_pct = goal.get("goal_pct")
+    if (
+        isinstance(goal_pct, (int, float))
+        and not isinstance(goal_pct, bool)
+        and float(goal_pct) > 0
+    ):
+        # 与 iteration_state 同款守卫：0/负数按未配置处理（宁可漏判不可判松——
+        # 0 阈值会让一轮微量改善即成「达标」，保底回桌就滥了）
+        threshold = float(goal_pct)
+    else:
+        noise = goal.get("noise_band_pct")
+        threshold = float(noise) if isinstance(noise, (int, float)) else 5.0
+    best: dict[str, Any] | None = None
+    for row in state.get("rounds") or []:
+        if not isinstance(row, dict) or row.get("precision") != "pass":
+            continue
+        delta = row.get("delta_pct")
+        if not isinstance(delta, (int, float)) or isinstance(delta, bool):
+            continue
+        reached = (direction == "lower" and float(delta) <= -threshold) or (
+            direction == "higher" and float(delta) >= threshold
+        )
+        if not reached:
+            continue
+        if best is None:
+            best = row
+            continue
+        old = best.get("speedup_pct")
+        new = row.get("speedup_pct")
+        if isinstance(new, (int, float)) and (
+            not isinstance(old, (int, float)) or float(new) > float(old)
+        ):
+            best = row
+    if best is None:
+        return None
+    return {
+        "round": best.get("round"),
+        "mechanism": best.get("mechanism"),
+        "delta_pct": best.get("delta_pct"),
+        "speedup_pct": best.get("speedup_pct"),
+        "precision": best.get("precision"),
+    }
+
+
 # ---------------------------------------------------------------- 判定
 
 

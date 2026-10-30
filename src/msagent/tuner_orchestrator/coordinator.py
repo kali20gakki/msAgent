@@ -517,6 +517,36 @@ class Coordinator:
                 source_round, self.machine.round_no, decision.reason
             )
 
+        # ① 保底回桌（10-30 拍板）的伴生现场处置：redirect 链走到头而有实测达标
+        # 记录的候选送 E2E 终审（ESCORT_FINAL_REVIEW）——迁移当刻三件事齐做：
+        # 恢复达标版上树（REDEPLOY 的回灌语义是「改动已在树上」，executors/redeploy
+        # 不 apply patch——链尾挂的是最后一轮形态，不恢复送审的就是错版本）＋
+        # 候选标 qualified_pending_review ＋凭证快照落盘。判据材料从判定的冻结输入
+        # 取（predicate_inputs），与谓词得出 ESCORT 结论用的是同一份事实
+        if (
+            phase == pm.OPERATOR_TUNING
+            and decision.target == pm.REDEPLOY
+            and decision.reason == pm.ExitReason.ESCORT_FINAL_REVIEW
+        ):
+            self._escort_qualified_candidate(source_round, decision)
+        # 判伪终局：ESCORT 轮走到 DECIDE 而 verdict 指回退（含 rollback_then_stop
+        # ——先走 ROLLBACK 再 CLOSE，同经这条迁移）——曾达标候选正式毙：标
+        # exhausted ＋落 rejected_ops 档案（AT-4 据此禁复活，防下轮重提名重烧
+        # 整条 redirect 链）。判真（continue/stop_keep）不动：候选自然入合入
+        # 轨道。快照在场即判据：非 ESCORT 轮没有这份凭证
+        if (
+            phase == pm.DECIDE
+            and decision.target == pm.ROLLBACK
+            and decision.reason == pm.ExitReason.ROLLBACK_CONTINUE
+            and (
+                self.run_dir
+                / f"round-{source_round}"
+                / "tuning"
+                / "qualified_snapshot.json"
+            ).is_file()
+        ):
+            self._finalize_escort_rejection(source_round)
+
         self._persist_phase_state()
         outcome.transition = f"{phase} → {decision.target}"
         outcome.progressed = True
@@ -577,8 +607,10 @@ class Coordinator:
         self.artifacts.write_json(rel, data, type_="hotspots", round_no=to_round)
         # ③ 拒证持久档案（10-30 晚拍板）：池条目的拒因会被 agent 重新归因的整池
         # 重写覆盖、「旧轮原样留档」留的又是拒绝前的 selected 形态，跨轮禁令
-        # （freeze 据此算 AT-4）拿不到拒证——落 run 级累积档案，本函数唯一写、
-        # freeze 唯一读。后拒覆盖前拒（同一候选再拒即更新轮次与拒因）
+        # （freeze 据此算 AT-4）拿不到拒证——落 run 级累积档案。写点两个：本函数
+        # （换轮结转）与 ① 判伪终局（``_finalize_escort_rejection``，E2E 复测
+        # 否决曾达标候选）；读点唯一（freeze）。后拒覆盖前拒（同一候选再拒即
+        # 更新轮次与拒因）
         if rejected:
             archive_path = self.run_dir / "state" / "rejected_ops.json"
             try:
@@ -604,6 +636,199 @@ class Coordinator:
             },
             phase=pm.ATTRIBUTION,
             round_no=to_round,
+        )
+
+    def _escort_qualified_candidate(self, round_no: int, decision: Any) -> None:
+        """① 保底回桌的现场处置（ESCORT 迁移当刻调用）。
+
+        入：``round_no`` 调优轮号、``decision`` 谓词判定（``predicate_inputs`` 是
+        得出 ESCORT 结论的那份冻结事实）。出：无。
+
+        三件事：恢复达标版上树、候选标 ``qualified_pending_review``、凭证快照
+        落盘。**全部如实记进事件，失败不拦迁移**：恢复未成时 REDEPLOY 的树门
+        （executors/redeploy「工作树没有任何改动」失败行）与三层生效验证自然拦
+        下，挡住迁移只会把「送审版本错」升级成「阶段卡死」——与劣化轮回退同条
+        纪律。
+
+        判据材料从 ``decision.predicate_inputs`` 取，与谓词判 ESCORT 用的是同一
+        份事实（``op_selected``/``op_iteration_state``/``op_edit_round`` 都在
+        ``_OP_PLANNER_KEYS`` 白名单里、都随判定落盘）——处置侧另读一遍盘会出现
+        「判定时的达标轮」与「恢复时的达标轮」两个事实源，而两者不一致时不报错。
+        """
+        from msagent.tuner_orchestrator.phases import op_machine as om
+
+        inputs = decision.predicate_inputs or {}
+        selected = inputs.get("op_selected") or {}
+        op = str(selected.get("op") or "")
+        qualified = om.qualified_round(inputs.get("op_iteration_state"))
+        payload: dict[str, Any] = {
+            "op": op,
+            "reason": decision.reason,
+        }
+        if not op or qualified is None:
+            # 谓词判 ESCORT 时材料在场、处置时不在＝盘面在判定与迁移之间被外力
+            # 动过。如实记、不补造：树恢复不了，REDEPLOY 侧自然拦
+            payload["restored"] = False
+            payload["detail"] = "判定材料在处置时缺失（op 或达标轮不在）"
+            self.store.append_event(
+                "qualified_escort", payload, phase=pm.OPERATOR_TUNING, round_no=round_no
+            )
+            return
+        tuning_dir = self.run_dir / f"round-{round_no}" / "tuning" / op
+        restored, restore_detail, missing = self._restore_qualified_tree(
+            tuning_dir,
+            qualified_round=int(qualified["round"]),
+            edit_round=int(inputs.get("op_edit_round") or 1),
+        )
+        # 候选标「曾达标待裁」：同轮改写 hotspots 走登记面（write_json 更新
+        # 完整性账并留前版备份），下轮 agent 与判定库读到的池才与迁移一致——
+        # 不改的话池里还是 selected，ATTRIBUTION 侧会当成活候选再调一轮
+        rel = f"round-{round_no}/hotspots.json"
+        hotspots = self._json_or_none(self.run_dir / rel) or {}
+        for item in hotspots.get("candidates") or []:
+            if isinstance(item, dict) and item.get("status") == "selected":
+                item["status"] = "qualified_pending_review"
+                item["qualified_round"] = qualified["round"]
+                item["qualified_speedup_pct"] = qualified["speedup_pct"]
+        self.artifacts.write_json(rel, hotspots, type_="hotspots", round_no=round_no)
+        # 凭证快照：E2E 终审判伪时据此定位毙谁（_finalize_escort_rejection 的
+        # 判据），审计时据此对账「判据材料当时长什么样」——与 predicate_inputs
+        # 落盘同一条留档先例
+        snapshot = {
+            "op": op,
+            "qualified_round": qualified["round"],
+            "mechanism": qualified["mechanism"],
+            "delta_pct": qualified["delta_pct"],
+            "speedup_pct": qualified["speedup_pct"],
+            "precision": qualified["precision"],
+            "restored": restored,
+            "restore_detail": restore_detail,
+            "restored_missing": missing,
+            "patch": f"round-{round_no}/tuning/{op}/rounds/{qualified['round']}/patch.diff",
+        }
+        self.artifacts.write_json(
+            f"round-{round_no}/tuning/qualified_snapshot.json",
+            snapshot,
+            type_="qualified_snapshot",
+            round_no=round_no,
+        )
+        payload.update(
+            {
+                "qualified_round": qualified["round"],
+                "mechanism": qualified["mechanism"],
+                "speedup_pct": qualified["speedup_pct"],
+                "restored": restored,
+                "restore_detail": restore_detail,
+                "restored_missing": missing,
+            }
+        )
+        self.store.append_event(
+            "qualified_escort", payload, phase=pm.OPERATOR_TUNING, round_no=round_no
+        )
+
+    def _restore_qualified_tree(
+        self, tuning_dir: Any, *, qualified_round: int, edit_round: int
+    ) -> tuple[bool, str, list[str]]:
+        """把工作树恢复成达标轮 q 实测时的形态。
+
+        入：``tuning_dir`` 算子产物目录、``qualified_round`` 达标轮次、
+        ``edit_round`` 链尾轮次。出：``(是否成功, 说明, 恢复后仍缺的新建文件)``。
+
+        恢复 = 抢救新建文件 → 回退整链 → 应用 q 轮 patch → 写回抢救件。
+        ``rounds/<q>/patch.diff`` 是**全树累计差**（proposal.py 的 edit() 从工作树
+        ``git diff`` 生成——run_test 实测的就是这棵树），所以回退到 baseline 再
+        应用单份 patch 即精确到 q 轮形态，无需按轮重放。新建文件不在 diff 里
+        （主树不动索引、名单入 edit.json），回退按名单删，内容无处可寻——先
+        抢救进内存，应用后写回。抢不到的（链尾轮已删/改名）如实报缺：E2E 复测
+        兜底（形态不对自然判伪），不静默放过。
+        """
+        from pathlib import Path as _P
+
+        from msagent.tuner_orchestrator.executors import patch as pt
+
+        q_dir = _P(tuning_dir) / "rounds" / str(qualified_round)
+        q_edit = self._json_or_none(q_dir / "edit.json") or {}
+        tree = str(q_edit.get("tree") or "")
+        patch_file = q_dir / "patch.diff"
+        if not tree or not patch_file.is_file():
+            return False, f"达标轮 {qualified_round} 的树记录或补丁不在", []
+        salvage: dict[str, bytes] = {}
+        for name in q_edit.get("untracked_not_in_diff") or []:
+            source = _P(tree) / str(name)
+            if source.is_file():
+                try:
+                    salvage[str(name)] = source.read_bytes()
+                except OSError:
+                    pass
+        revert_note = self._revert_round_edit(tuning_dir, edit_round)
+        if revert_note and not revert_note.startswith("已按记录回退"):
+            return False, f"回退未成，未应用补丁：{revert_note}", []
+        ok, _created, apply_detail = pt.apply_patch(
+            self.deps, tree, patch_file.read_text(encoding="utf-8"), run_dir=self.run_dir
+        )
+        if not ok:
+            return False, f"补丁应用失败：{apply_detail}", []
+        missing: list[str] = []
+        for name, content in salvage.items():
+            target = _P(tree) / name
+            if not target.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+        for name in q_edit.get("untracked_not_in_diff") or []:
+            if not (_P(tree) / str(name)).is_file():
+                missing.append(str(name))
+        return True, (
+            f"已恢复轮 {qualified_round} 达标形态（回退：{revert_note or '无可回退'}；"
+            f"补丁：{apply_detail}）"
+        ), missing
+
+    def _finalize_escort_rejection(self, round_no: int) -> None:
+        """① 保底回桌的判伪终局（ESCORT 轮的 DECIDE→ROLLBACK 迁移当刻调用）。
+
+        入：``round_no`` 调优轮号。出：无。
+
+        E2E 复测否决了曾达标候选——正式毙：候选标 ``exhausted``（带拒因）、
+        落 rejected_ops 档案。档案是 AT-4 准入禁令的判据面：不落的话下轮 agent
+        重新归因时重提名同算子，redirect 整条链重烧一遍，而它上轮已被终审证伪。
+        判拒不用等回退完成：复测否决在 DECIDE 路由回退那一刻已定，rollback
+        执行失败不翻案（BLOCKED_ROLLBACK_FAILED 拦的是现场，不是结论）。
+        """
+        import json as _json
+
+        rel = f"round-{round_no}/hotspots.json"
+        hotspots = self._json_or_none(self.run_dir / rel) or {}
+        rejected: list[str] = []
+        for item in hotspots.get("candidates") or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("status") == "qualified_pending_review":
+                item["status"] = "exhausted"
+                item["rejected_in_round"] = round_no
+                item["reject_reason"] = pm.ExitReason.REJECT_E2E_FINAL
+                rejected.append(str(item.get("op") or ""))
+        if hotspots.get("candidates") is not None:
+            self.artifacts.write_json(rel, hotspots, type_="hotspots", round_no=round_no)
+        if not rejected:
+            return
+        archive_path = self.run_dir / "state" / "rejected_ops.json"
+        try:
+            archive = _json.loads(archive_path.read_text(encoding="utf-8"))
+        except (OSError, _json.JSONDecodeError):
+            archive = {}
+        if not isinstance(archive, dict):
+            archive = {}
+        for op in rejected:
+            archive[op] = {"round": round_no, "reason": pm.ExitReason.REJECT_E2E_FINAL}
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        archive_path.write_text(
+            _json.dumps(archive, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        self.store.append_event(
+            "qualified_rejected",
+            {"round": round_no, "rejected": rejected, "reason": pm.ExitReason.REJECT_E2E_FINAL},
+            phase=pm.DECIDE,
+            round_no=round_no,
         )
 
     def _observe_code_identity(self) -> dict[str, Any]:

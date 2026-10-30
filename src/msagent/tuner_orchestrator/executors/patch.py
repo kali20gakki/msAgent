@@ -525,7 +525,9 @@ def apply_patch(
     marker = Path(run_dir) / PATCH_APPLY_MARKER
     try:
         patch_file.parent.mkdir(parents=True, exist_ok=True)
-        patch_file.write_text(diff_text, encoding="utf-8")
+        # 补丁按字节往返：write_text 默认在 Windows 把 LF 译成 CRLF，git apply
+        # 会拿译过的上下文去对工作树（① 树恢复用例当场抓到）——补丁是字节级产物
+        patch_file.write_text(diff_text, encoding="utf-8", newline="\n")
     except OSError as exc:
         return False, [], f"写补丁临时文件失败：{exc}"
 
@@ -698,7 +700,8 @@ def revert_round(
         marker = Path(run_dir) / PATCH_APPLY_MARKER
         try:
             patch_file.parent.mkdir(parents=True, exist_ok=True)
-            patch_file.write_text(diff_text, encoding="utf-8")
+            # 与 apply_patch 同款：补丁按字节往返，不接受平台换行翻译
+            patch_file.write_text(diff_text, encoding="utf-8", newline="\n")
         except OSError as exc:
             return False, f"写补丁临时文件失败：{exc}"
         ok, _, err = _git(deps, tree, ["apply", "--check", "--reverse", str(patch_file)])

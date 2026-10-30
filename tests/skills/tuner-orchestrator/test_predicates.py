@@ -748,6 +748,145 @@ def test_operator_tuning_critic_reject_has_its_own_reason():
     assert decision.reason == pm.ExitReason.REJECT_CRITIC
 
 
+def _iteration_state(rounds, *, direction="lower", goal_pct=None, noise=5.0):
+    """构造 ① 保底回桌判据所读的迭代状态（om.iteration_state 的产出形态）。"""
+    return {
+        "operator": "op",
+        "baseline_us": 100.0,
+        "goal": {
+            "metric": "kernel_avg_us",
+            "direction": direction,
+            "goal_pct": goal_pct,
+            "noise_band_pct": noise,
+        },
+        "rounds": rounds,
+    }
+
+
+def _round_row(index, *, precision="pass", delta=None, speedup=None):
+    return {
+        "round": index,
+        "mechanism": f"m{index}",
+        "precision": precision,
+        "delta_pct": delta,
+        "in_noise": delta is not None and abs(delta) <= 5.0,
+        "after_us": None if delta is None else 100.0 / (1 + (speedup or 0) / 100),
+        "speedup_pct": speedup,
+    }
+
+
+def test_operator_tuning_redirect_with_qualified_round_escorts():
+    """① 保底回桌（10-30 拍板）：redirect 链走到头而有实测达标轮的候选不烧——
+    送 E2E 复测终审，而不是随池转次候选。
+
+    达标轮在历史（round 2）而链尾（round 3）未达标：goal_reached 只看最近
+    一轮会漏掉它，保底判据正是历史任一轮。"""
+    state = _iteration_state(
+        [
+            _round_row(1, delta=-1.2, speedup=1.2),
+            _round_row(2, delta=-8.5, speedup=8.5),
+            _round_row(3, delta=-0.3, speedup=0.3),
+        ]
+    )
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_converged=True,
+            comparison_present=True,
+            op_precision_pass=True,
+            op_speedup_pct=8.5,
+            critic_verdict="redirect",
+            op_iteration_state=state,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.REDEPLOY
+    assert decision.reason == pm.ExitReason.ESCORT_FINAL_REVIEW
+    assert "轮 2" in decision.detail
+
+
+def test_operator_tuning_redirect_without_qualified_round_rejects():
+    """① 保底的判据缺一不可：redirect 在场而无达标轮（全在噪声带内/精度没过）
+    ——不保底，照旧转次候选。保底只认「收益真实在过」的形态。"""
+    state = _iteration_state(
+        [
+            _round_row(1, delta=-1.2, speedup=1.2),
+            _round_row(2, delta=-3.0, speedup=3.0),
+        ]
+    )
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_converged=True,
+            comparison_present=True,
+            op_precision_pass=True,
+            op_speedup_pct=3.0,
+            critic_verdict="redirect",
+            op_iteration_state=state,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.ATTRIBUTION
+    assert decision.reason == pm.ExitReason.REJECT_CRITIC
+    # 精度三种不入账（None）的轮同样不构成达标——幻影达标轮进不来保底
+    state = _iteration_state([_round_row(1, precision=None, delta=-9.9, speedup=9.9)])
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_converged=True,
+            comparison_present=True,
+            op_precision_pass=True,
+            op_speedup_pct=9.9,
+            critic_verdict="redirect",
+            op_iteration_state=state,
+        )
+    )
+    assert decision is not None
+    assert decision.reason == pm.ExitReason.REJECT_CRITIC
+
+
+def test_operator_tuning_substantive_reject_does_not_escort():
+    """① 保底只认 redirect（中间门）：verdict=reject 是实质否决——曾有达标轮
+    也不保底，重测是否决过的东西是浪费 E2E 预算。"""
+    state = _iteration_state([_round_row(2, delta=-8.5, speedup=8.5)])
+    for verdict in ("reject", None):
+        decision = decide_next_phase(
+            _inputs(
+                pm.OPERATOR_TUNING,
+                op_converged=True,
+                comparison_present=True,
+                op_precision_pass=True,
+                op_speedup_pct=8.5,
+                critic_verdict=verdict,
+                op_iteration_state=state,
+            )
+        )
+        assert decision is not None, f"verdict={verdict}"
+        assert decision.target == pm.ATTRIBUTION, f"verdict={verdict}"
+        assert decision.reason == pm.ExitReason.REJECT_CRITIC, f"verdict={verdict}"
+
+
+def test_operator_tuning_negative_gain_precedes_escort():
+    """① 定案「非负收益」：净 ≤0 的收口不属保底面——正负号路由在前，redirect
+    ＋达标轮也拦不回。115 round-4 缺陷实例的防线不因保底松动。"""
+    state = _iteration_state([_round_row(2, delta=-8.5, speedup=8.5)])
+    for gain in (-5.9, 0.0):
+        decision = decide_next_phase(
+            _inputs(
+                pm.OPERATOR_TUNING,
+                op_converged=True,
+                comparison_present=True,
+                op_precision_pass=True,
+                op_speedup_pct=gain,
+                critic_verdict="redirect",
+                op_iteration_state=state,
+            )
+        )
+        assert decision is not None, f"gain={gain}"
+        assert decision.target == pm.ATTRIBUTION, f"gain={gain}"
+        assert decision.reason == pm.ExitReason.REJECT_NON_POSITIVE, f"gain={gain}"
+
+
 # ------------------------------------------- ③ 准入禁令的冻结面（10-30 晚拍板）
 
 

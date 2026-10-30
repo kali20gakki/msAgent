@@ -72,6 +72,11 @@ COORDINATOR_INJECTED = {
     # 环境硬阻塞条件，由 Coordinator._env_blocking 从 state/health.json 读出注入。
     # 采样本身在 Reconciler 里一个 tick 一次（要起 npu-smi 子进程），冻结只读快照。
     "env_blocking",
+    # 迭代状态（rounds[] 读数与精度、goal 口径）：coordinator._freeze 的
+    # MIXED_PHASES 分支经 _OP_PLANNER_KEYS 白名单注入（产出方 om.freeze_op_inputs
+    # 组装 op_iteration_state），产出点真实在场。① 保底回桌的 ESCORT 分叉是谓词侧
+    # 首个消费方——判「历史轮曾达标」须读它，而不读的保底判据就只剩 detail 文本
+    "op_iteration_state",
 }
 
 

@@ -3146,3 +3146,310 @@ def test_pause_takes_effect_between_ticks(tmp_path, monkeypatch):
         assert outcome.ticks == 1, "第 1 个 tick 完成后、第 2 个开始前停泊"
     finally:
         coordinator.close()
+
+
+# ------------------------------------------------------------- ① 保底回桌
+#
+# redirect 链走到头而有实测达标记录的候选不烧：标「曾达标待裁」送 E2E 复测
+# 终审（ESCORT_FINAL_REVIEW），判伪正式毙（REJECT_E2E_FINAL）。伴生处置挂
+# _apply_decision 的迁移面——用例直调该方法并预置阶段游标，不走全 tick：挂点
+# 逻辑恰好是靶，盘面构造最小。
+
+import shutil  # noqa: E402  # git skipif 在装饰期就要它
+
+
+def _hotspots_with_selected(op: str = "demo.op") -> dict[str, Any]:
+    return {
+        "round": 1,
+        "candidates": [
+            {"op": op, "source": "vllm-ascend", "status": "selected"},
+            {"op": "other.op", "source": "vllm-ascend", "status": "pending"},
+        ],
+    }
+
+
+def _escort_decision(op: str = "demo.op") -> pm.Decision:
+    """出：谓词会产出的 ESCORT 形态判定（处置侧只信 predicate_inputs）。"""
+    return pm.Decision(
+        target=pm.REDEPLOY,
+        reason=pm.ExitReason.ESCORT_FINAL_REVIEW,
+        detail="redirect 链走到头而轮 2 实测达标",
+        predicate_inputs={
+            "op_selected": {"op": op, "source": "vllm-ascend", "status": "selected"},
+            "op_edit_round": 3,
+            "op_iteration_state": {
+                "operator": op,
+                "goal": {
+                    "metric": "kernel_avg_us",
+                    "direction": "lower",
+                    "goal_pct": None,
+                    "noise_band_pct": 5.0,
+                },
+                "rounds": [
+                    {
+                        "round": 2,
+                        "mechanism": "tile",
+                        "precision": "pass",
+                        "delta_pct": -8.5,
+                        "speedup_pct": 8.5,
+                    }
+                ],
+            },
+        },
+    )
+
+
+def test_escort_marks_candidate_and_drops_snapshot(tmp_path, monkeypatch):
+    """ESCORT 迁移的伴生处置三件齐做：恢复达标版、候选标态、凭证快照。
+
+    恢复参数与判据同源（达标轮 2、链尾 3）；**不结转**——不进 carry 触发元组，
+    结转会把 selected 标成 exhausted 抄去新轮，与「待裁」语义顶牛，且终审
+    驳回后靠这份池面定位毙谁。pending 候选不动：它不是被裁的对象。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        coordinator.artifacts.write_json(
+            "round-1/hotspots.json",
+            _hotspots_with_selected(),
+            type_="hotspots",
+            round_no=1,
+        )
+        restored: list[tuple[int, int]] = []
+        monkeypatch.setattr(
+            coordinator,
+            "_restore_qualified_tree",
+            lambda tuning_dir, *, qualified_round, edit_round: restored.append(
+                (qualified_round, edit_round)
+            )
+            or (True, "已恢复", []),
+        )
+        outcome = coordinator._apply_decision(  # noqa: SLF001
+            TickOutcome(phase=pm.OPERATOR_TUNING, round_no=1),
+            _escort_decision(),
+            pm.OPERATOR_TUNING,
+        )
+        assert outcome.transition == f"{pm.OPERATOR_TUNING} → {pm.REDEPLOY}"
+        assert restored == [(2, 3)]
+        hotspots = json.loads(
+            (coordinator.run_dir / "round-1" / "hotspots.json").read_text(encoding="utf-8")
+        )
+        marked = hotspots["candidates"][0]
+        assert marked["status"] == "qualified_pending_review"
+        assert marked["qualified_round"] == 2
+        assert marked["qualified_speedup_pct"] == 8.5
+        assert hotspots["candidates"][1]["status"] == "pending"
+        snapshot = json.loads(
+            (coordinator.run_dir / "round-1" / "tuning" / "qualified_snapshot.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert snapshot["op"] == "demo.op"
+        assert snapshot["qualified_round"] == 2
+        assert snapshot["restored"] is True
+        assert snapshot["patch"].endswith("rounds/2/patch.diff")
+        events = coordinator.store.events(event_type="qualified_escort")
+        assert events and events[-1]["payload"]["qualified_round"] == 2
+        # 不结转：没有新轮的池面拷贝
+        assert not (coordinator.run_dir / "round-2" / "hotspots.json").exists()
+    finally:
+        coordinator.close()
+
+
+def test_escort_records_missing_material_without_restoring(tmp_path, monkeypatch):
+    """判据材料在处置时缺失（判定与迁移之间盘面被外力动过）：如实记事件、
+    不落快照、不动池——树恢复不了由 REDEPLOY 侧的树门自然拦，挡迁移只会
+    把「送审版本错」升级成「阶段卡死」。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        coordinator.artifacts.write_json(
+            "round-1/hotspots.json",
+            _hotspots_with_selected(),
+            type_="hotspots",
+            round_no=1,
+        )
+        monkeypatch.setattr(
+            coordinator,
+            "_restore_qualified_tree",
+            lambda *a, **kw: pytest.fail("材料缺失时不得碰树"),
+        )
+        decision = _escort_decision()
+        decision.predicate_inputs["op_selected"] = None  # 材料没了
+        outcome = coordinator._apply_decision(  # noqa: SLF001
+            TickOutcome(phase=pm.OPERATOR_TUNING, round_no=1), decision, pm.OPERATOR_TUNING
+        )
+        assert outcome.transition, "迁移照走：拦下来只会升级成阶段卡死"
+        events = coordinator.store.events(event_type="qualified_escort")
+        assert events and events[-1]["payload"]["restored"] is False
+        assert not (
+            coordinator.run_dir / "round-1" / "tuning" / "qualified_snapshot.json"
+        ).exists()
+        hotspots = json.loads(
+            (coordinator.run_dir / "round-1" / "hotspots.json").read_text(encoding="utf-8")
+        )
+        assert hotspots["candidates"][0]["status"] == "selected"
+    finally:
+        coordinator.close()
+
+
+def test_escort_rejection_kills_the_candidate(tmp_path):
+    """判伪终局：E2E 复测否决（DECIDE→ROLLBACK）——曾达标候选正式毙：
+    标 exhausted ＋落 rejected_ops 档案（AT-4 据此禁复活）。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.DECIDE
+        hotspots = _hotspots_with_selected()
+        hotspots["candidates"][0]["status"] = "qualified_pending_review"
+        coordinator.artifacts.write_json(
+            "round-1/hotspots.json", hotspots, type_="hotspots", round_no=1
+        )
+        coordinator.artifacts.write_json(
+            "round-1/tuning/qualified_snapshot.json",
+            {"op": "demo.op", "qualified_round": 2},
+            type_="qualified_snapshot",
+            round_no=1,
+        )
+        outcome = coordinator._apply_decision(  # noqa: SLF001
+            TickOutcome(phase=pm.DECIDE, round_no=1),
+            pm.Decision(target=pm.ROLLBACK, reason=pm.ExitReason.ROLLBACK_CONTINUE),
+            pm.DECIDE,
+        )
+        assert outcome.transition == f"{pm.DECIDE} → {pm.ROLLBACK}"
+        hotspots = json.loads(
+            (coordinator.run_dir / "round-1" / "hotspots.json").read_text(encoding="utf-8")
+        )
+        killed = hotspots["candidates"][0]
+        assert killed["status"] == "exhausted"
+        assert killed["rejected_in_round"] == 1
+        assert killed["reject_reason"] == pm.ExitReason.REJECT_E2E_FINAL
+        archive = json.loads(
+            (coordinator.run_dir / "state" / "rejected_ops.json").read_text(encoding="utf-8")
+        )
+        assert archive["demo.op"]["reason"] == pm.ExitReason.REJECT_E2E_FINAL
+        events = coordinator.store.events(event_type="qualified_rejected")
+        assert events and events[-1]["payload"]["rejected"] == ["demo.op"]
+    finally:
+        coordinator.close()
+
+
+def test_escort_rejection_requires_the_snapshot(tmp_path):
+    """挂点判据＝凭证快照在场：非 ESCORT 轮的普通回退不走正式毙——判伪只对
+    「送去过终审」的候选成立，普通轮的回退另有各轮自己的语义。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.DECIDE
+        coordinator.artifacts.write_json(
+            "round-1/hotspots.json",
+            _hotspots_with_selected(),  # selected 形态：从未送审
+            type_="hotspots",
+            round_no=1,
+        )
+        coordinator._apply_decision(  # noqa: SLF001
+            TickOutcome(phase=pm.DECIDE, round_no=1),
+            pm.Decision(target=pm.ROLLBACK, reason=pm.ExitReason.ROLLBACK_CONTINUE),
+            pm.DECIDE,
+        )
+        hotspots = json.loads(
+            (coordinator.run_dir / "round-1" / "hotspots.json").read_text(encoding="utf-8")
+        )
+        assert hotspots["candidates"][0]["status"] == "selected"
+        assert not (coordinator.run_dir / "state" / "rejected_ops.json").exists()
+        assert not list(coordinator.store.events(event_type="qualified_rejected"))
+    finally:
+        coordinator.close()
+
+
+class _GitScripts(FakeScripts):
+    """run 假、run_command 真：树恢复用例走真 git（apply/revert 的实际行为），
+    skill 脚本仍按预设假跑。"""
+
+    def _executor(self, command, *, cwd, env, timeout):
+        import subprocess
+
+        proc = subprocess.run(command, capture_output=True, text=True)
+        return proc.returncode, proc.stdout, proc.stderr
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="本机没有 git，验不了真树恢复")
+def test_restore_qualified_tree_round_trips(tmp_path):
+    """恢复语义＝精确到达标轮实测形态：patch.diff 是全树累计差（实测的就是
+    这棵树），回退整链后应用单份即回到 q 轮；新建文件不在 diff 里（主树不动
+    索引），抢救进内存再写回；抢不到的如实报缺。"""
+    import subprocess as sp
+
+    def _git(cwd, *args):
+        sp.run(
+            [
+                "git",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=t",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+        )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    # 钉死换行策略：apply/revert 要按字节往返，别让全局 autocrlf 把内容改了
+    _git(repo, "config", "core.autocrlf", "false")
+    (repo / "kernel.py").write_bytes(b"def f():\n    return 1\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "init")
+
+    coordinator = make_coordinator(
+        tmp_path, scripts=_GitScripts({"resolve_e2e_config.py": resolve_behavior()})
+    )
+    try:
+        tuning_dir = coordinator.run_dir / "round-1" / "tuning" / "demo.op"
+        rounds = tuning_dir / "rounds"
+
+        # 轮 1（达标版）：改已跟踪文件＋新建一个不进 diff 的未跟踪文件
+        (repo / "kernel.py").write_bytes(b"def f():\n    return 2\n")
+        (repo / "new_file.py").write_bytes(b"NEW\n")
+        r1 = rounds / "1"
+        r1.mkdir(parents=True)
+        (r1 / "patch.diff").write_bytes(
+            sp.run(
+                ["git", "-C", str(repo), "diff", "--no-color"],
+                capture_output=True,
+                check=True,
+            ).stdout
+        )
+        (r1 / "edit.json").write_text(
+            json.dumps(
+                {"tree": str(repo), "untracked_not_in_diff": ["new_file.py", "gone.py"]}
+            ),
+            encoding="utf-8",
+        )
+        # 轮 3（链尾）：从干净基线再改一版——恢复的对象要能区分出来
+        _git(repo, "checkout", "--", ".")
+        (repo / "kernel.py").write_bytes(b"def f():\n    return 999\n")
+        r3 = rounds / "3"
+        r3.mkdir()
+        (r3 / "patch.diff").write_bytes(
+            sp.run(
+                ["git", "-C", str(repo), "diff", "--no-color"],
+                capture_output=True,
+                check=True,
+            ).stdout
+        )
+        (r3 / "edit.json").write_text(json.dumps({"tree": str(repo)}), encoding="utf-8")
+
+        # gone.py 抢不到（树上从来没有）：恢复后仍在缺件名单
+        ok, detail, missing = coordinator._restore_qualified_tree(  # noqa: SLF001
+            tuning_dir, qualified_round=1, edit_round=3
+        )
+        assert ok, detail
+        assert (repo / "kernel.py").read_bytes() == b"def f():\n    return 2\n"
+        assert (repo / "new_file.py").read_bytes() == b"NEW\n"
+        assert missing == ["gone.py"]
+    finally:
+        coordinator.close()
