@@ -330,6 +330,56 @@ def test_attribution_next_candidate_when_source_unavailable():
     assert decision.reason == pm.ExitReason.NEXT_CANDIDATE
 
 
+def test_attribution_readmission_ban_redirects_to_next_candidate():
+    """③ 准入禁令（10-30 晚拍板）：上一轮 rejected 的算子被重选为 selected →
+    AT-4 不过，本阶段自环换候选，交接文本带命中名单。
+
+    禁令拦在 all(gates) 前：禁了的候选不该再看源码面（AT-5/AT-6 都给过了
+    也要先换）。此时 readmission_ok 终值由 freeze 从 run 级拒证档案算出。
+    """
+    decision = decide_next_phase(
+        _inputs(
+            pm.ATTRIBUTION,
+            hotspots_present=True,
+            hotspots_schema_ok=True,
+            non_operator_bottleneck=False,
+            candidates_selected=["demo_op"],
+            candidates_pending=1,
+            readmission_banned=["demo_op"],
+            readmission_ok=False,
+            selected_has_source_path=True,
+            selected_shapes_count=2,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.ATTRIBUTION
+    assert decision.reason == pm.ExitReason.NEXT_CANDIDATE
+    assert "demo_op" in decision.detail
+    assert "准入禁令" in decision.detail
+
+
+def test_attribution_readmission_ban_off_in_debug_allows_selection():
+    """禁令是 config 冻结点上的开关（默认开）：调试期置关后，重选不再被拦，
+    照常进算子调优——开关终值由 freeze 算好（readmission_ok=True）。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.ATTRIBUTION,
+            hotspots_present=True,
+            hotspots_schema_ok=True,
+            non_operator_bottleneck=False,
+            candidates_selected=["demo_op"],
+            candidates_pending=1,
+            readmission_banned=["demo_op"],
+            readmission_ok=True,
+            selected_has_source_path=True,
+            selected_shapes_count=2,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.OPERATOR_TUNING
+    assert decision.gate_results["AT-4"] is True
+
+
 def test_operator_tuning_requires_critic_verdict():
     """OT-8：无 critic 同意不得进 REDEPLOY。
 
@@ -696,3 +746,155 @@ def test_operator_tuning_critic_reject_has_its_own_reason():
     )
     assert decision is not None
     assert decision.reason == pm.ExitReason.REJECT_CRITIC
+
+
+# ------------------------------------------- ③ 准入禁令的冻结面（10-30 晚拍板）
+
+
+def _write_selected_pool(run: Path, round_no: int = 1) -> Path:
+    """构造「已选定一个候选」的最小合规归因轮产物。
+
+    selected 的 demo_op 带 source/shape（schema 对 selected 的硬要求），
+    另给一个 pending 的 other_op——禁令只看 selected 交集，它用来钉这个边界。
+    """
+    import json
+
+    path = run / f"round-{round_no}" / "hotspots.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "round": round_no,
+                "non_operator": False,
+                "candidates": [
+                    {
+                        "op": "demo_op",
+                        "source": "vllm-ascend",
+                        "dsl": "triton",
+                        "status": "selected",
+                        "score_pct": 13.3,
+                        "source_path": "/src/demo.py",
+                        "shapes_topn": [["8,157", "int64"]],
+                    },
+                    {
+                        "op": "other_op",
+                        "source": "vllm-ascend",
+                        "status": "pending",
+                        "score_pct": 9.1,
+                        "source_path": "/src/other.py",
+                        "shapes_topn": [["4,64", "int32"]],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _write_rejected_archive(run: Path, entries: dict) -> Path:
+    """构造 run 级拒证档案 state/rejected_ops.json（结转单点累积的落盘形态）。"""
+    import json
+
+    path = run / "state" / "rejected_ops.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(entries, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return path
+
+
+def test_freeze_flags_readmission_from_rejected_archive(tmp_path):
+    """拒证档案里有 selected 同名且拒因非 env_or_build → 冻结面报
+    readmission_banned（只含 selected 交集），readmission_ok=False。
+
+    拒证必须读 run 级累积档案：池条目的拒因会被 agent 重新归因的整池重写
+    覆盖、历史轮留档又是拒绝前的 selected 形态——都拿不到跨轮拒证。
+    """
+    import json
+
+    run = tmp_path / "tuner-demo"
+    (run / "baseline").mkdir(parents=True)
+    (run / "baseline" / "resolved.json").write_text(
+        json.dumps({"tuning": {"candidate_readmission_ban": True}}),
+        encoding="utf-8",
+    )
+    _write_selected_pool(run)
+    _write_rejected_archive(
+        run,
+        {
+            "demo_op": {"round": 1, "reason": "reject_critic"},
+            "other_op": {"round": 1, "reason": "reject_critic"},
+        },
+    )
+    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    # other_op 拒证在案但本轮是 pending：禁令只拦被重新选中的
+    assert inputs["readmission_banned"] == ["demo_op"]
+    assert inputs["readmission_ok"] is False
+    assert inputs["readmission_ban_enabled"] is True
+
+
+def test_freeze_readmission_env_or_build_exception(tmp_path):
+    """例外拒因可复活：env_or_build 拒的是现场（环境/工程），修好后该候选
+    该能回来——freeze 侧剔除该拒因，AT-4 放行。拒因在案机器可判。"""
+    run = tmp_path / "tuner-demo"
+    _write_selected_pool(run)
+    _write_rejected_archive(
+        run, {"demo_op": {"round": 1, "reason": "reject_env_or_build"}}
+    )
+    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    assert inputs["readmission_banned"] == []
+    assert inputs["readmission_ok"] is True
+
+
+def test_freeze_readmission_without_archive(tmp_path):
+    """无拒证档案（首归因轮的常态）→ 不设禁令，照常放行。"""
+    run = tmp_path / "tuner-demo"
+    _write_selected_pool(run)
+    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    assert inputs["readmission_banned"] == []
+    assert inputs["readmission_ok"] is True
+
+
+def test_freeze_readmission_ban_flag_reads_resolved_tuning(tmp_path):
+    """禁令开关落 e2e_config.yaml 的 tuning 节、随 resolved.json 冻结落盘
+    （单 flag 单 owner，freeze 是唯一读点）：调试期置关即放行。
+
+    命中名单照算（审计事实），拦不拦由开关终值说话。
+    """
+    import json
+
+    run = tmp_path / "tuner-demo"
+    (run / "baseline").mkdir(parents=True)
+    (run / "baseline" / "resolved.json").write_text(
+        json.dumps({"tuning": {"candidate_readmission_ban": False}}),
+        encoding="utf-8",
+    )
+    _write_selected_pool(run)
+    _write_rejected_archive(
+        run, {"demo_op": {"round": 1, "reason": "reject_critic"}}
+    )
+    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    assert inputs["readmission_ban_enabled"] is False
+    assert inputs["readmission_banned"] == ["demo_op"]
+    assert inputs["readmission_ok"] is True
+
+
+def test_freeze_readmission_ban_defaults_on_without_flag(tmp_path):
+    """resolved.json 没配该键（旧配置升级前形态）→ 缺省开：禁令仍生效。
+    resolver 落盘有 DEFAULT_TUNING_ARGS 兜底，此处钉的是 freeze 侧缺省。"""
+    import json
+
+    run = tmp_path / "tuner-demo"
+    (run / "baseline").mkdir(parents=True)
+    (run / "baseline" / "resolved.json").write_text(
+        json.dumps({"tuning": {"op_gain_threshold_pct": 5.0}}),
+        encoding="utf-8",
+    )
+    _write_selected_pool(run)
+    _write_rejected_archive(
+        run, {"demo_op": {"round": 1, "reason": "reject_critic"}}
+    )
+    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    assert inputs["readmission_ban_enabled"] is True
+    assert inputs["readmission_ok"] is False

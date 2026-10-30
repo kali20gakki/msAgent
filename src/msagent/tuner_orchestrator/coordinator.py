@@ -575,6 +575,25 @@ class Coordinator:
         data["round"] = to_round
         rel = f"round-{to_round}/hotspots.json"
         self.artifacts.write_json(rel, data, type_="hotspots", round_no=to_round)
+        # ③ 拒证持久档案（10-30 晚拍板）：池条目的拒因会被 agent 重新归因的整池
+        # 重写覆盖、「旧轮原样留档」留的又是拒绝前的 selected 形态，跨轮禁令
+        # （freeze 据此算 AT-4）拿不到拒证——落 run 级累积档案，本函数唯一写、
+        # freeze 唯一读。后拒覆盖前拒（同一候选再拒即更新轮次与拒因）
+        if rejected:
+            archive_path = self.run_dir / "state" / "rejected_ops.json"
+            try:
+                archive = json.loads(archive_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                archive = {}
+            if not isinstance(archive, dict):
+                archive = {}
+            for op in rejected:
+                archive[op] = {"round": from_round, "reason": reason}
+            archive_path.parent.mkdir(parents=True, exist_ok=True)
+            archive_path.write_text(
+                json.dumps(archive, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
         self.store.append_event(
             "candidates_carried",
             {

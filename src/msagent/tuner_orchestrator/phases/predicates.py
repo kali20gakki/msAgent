@@ -118,6 +118,13 @@ def freeze_predicate_inputs(
         inputs["profiler_enabled"] = isinstance(command, list) and any(
             str(item) == "--profiler-config" for item in command
         )
+        # ③ 准入禁令的 config 冻结点（10-30 晚拍板）：flag 落 e2e_config.yaml 的
+        # tuning 节、随 resolved.json 冻结落盘，本函数是唯一读点（单 flag 单
+        # owner）——谓词层不读 config，只消费冻结输入；缺省开，调试期在 config
+        # 关掉即放行
+        inputs["readmission_ban_enabled"] = bool(
+            (resolved.get("tuning") or {}).get("candidate_readmission_ban", True)
+        )
 
     # 环境事实（模型路径、工具、端口）由 env.preflight_check 查明后落盘，
     # 此处只读取——冻结输入一律来自产物，判定才可离线重放
@@ -218,6 +225,31 @@ def freeze_predicate_inputs(
             inputs["selected_shapes_count"] = len(selected.get("shapes_topn") or [])
             inputs["selected_source"] = selected.get("source")
         inputs["non_operator_bottleneck"] = bool(hotspots.get("non_operator"))
+        if inputs["candidates_selected"]:
+            # ③ 准入禁令（10-30 晚拍板）：正式阶段上一轮 rejected 的算子不得
+            # 作为下一轮 selected。拒证读 run 级累积档案 state/rejected_ops.json
+            # ——池条目的拒因会被 agent 重新归因的整池重写覆盖、历史轮留档又是
+            # 拒绝前的 selected 形态，都拿不到跨轮拒证，故档案由结转单点累积
+            # （_carry_candidates_forward 唯一写、本处唯一读）。例外
+            # env_or_build 拒因（拒因在案机器可判：现场修好后这类候选该能复活，
+            # #51 的 reject_detail 尾行正是复活判断素材）；弧内 attempt 在
+            # op_machine 层自环、不经 AT 门，天然不在禁令面内
+            archive = _json_or_none(run_dir / "state" / "rejected_ops.json") or {}
+            rejected_reason = {
+                str(op): str((entry or {}).get("reason") or "")
+                for op, entry in archive.items()
+                if isinstance(entry, dict)
+            }
+            banned = [
+                op
+                for op in inputs["candidates_selected"]
+                if rejected_reason.get(op)
+                and rejected_reason[op] != ExitReason.REJECT_ENV_OR_BUILD
+            ]
+            inputs["readmission_banned"] = banned
+            inputs["readmission_ok"] = not (
+                banned and inputs.get("readmission_ban_enabled", True)
+            )
 
     # --- OPERATOR_TUNING / REDEPLOY ---
     # 两阶段仍由 AI 会话执行（P1 分期接入），其结论经两份交接回传产物进入判定。
@@ -711,6 +743,20 @@ def _attribution(inputs: dict[str, Any]) -> Decision | None:
         "candidates_selected"
     ):
         return _decision(DECIDE, ExitReason.CANDIDATES_EXHAUSTED, gates, inputs)
+    # 准入禁令命中（10-30 晚拍板③）：rejected 算子被重选为 selected——转次
+    # 候选（本阶段自环），交接文本带命中名单，agent 换选择；env_or_build
+    # 拒因在 freeze 侧已剔除。放在 all(gates) 前：禁了的候选不该再看源码面
+    if gates["AT-3"] and not gates["AT-4"]:
+        return _decision(
+            ATTRIBUTION,
+            ExitReason.NEXT_CANDIDATE,
+            gates,
+            inputs,
+            detail=(
+                "准入禁令：上一轮 rejected 的算子不得作为下一轮 selected"
+                f"（命中 {inputs.get('readmission_banned')}）——换候选重新归因"
+            ),
+        )
     if all(gates.values()):
         return _decision(OPERATOR_TUNING, ExitReason.CANDIDATE_SELECTED, gates, inputs)
     # 候选不可用 → 转次候选（本阶段自环）

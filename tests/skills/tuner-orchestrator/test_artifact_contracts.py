@@ -50,7 +50,6 @@ COORDINATOR_INJECTED = {
     "round_no",
     # 尚未实现的阶段的输入。它们的产出方随对应阶段落地，落地前列在此处是**已知缺口**，
     # 不是设计豁免——见落地计划 P1.6 的"尚未验证"清单。
-    "readmission_ok",  # AT-4 候选重复准入，待归因侧接管
     "external_deliverable_validated",  # 旁路：用户自带 ascend_pt 交付件
     "input_request_exhausted",  # IN-4 向用户索取输入的次数
     "service_preempted",  # 共享集群卡被抢占
@@ -786,16 +785,20 @@ def test_skill_declares_the_control_plane_boundary(rel):
 
 
 def test_attribution_skill_separates_enforced_from_unenforced_rules():
-    """归因 skill 要区分"已由代码强制"与"仍靠纪律守"的规则。
+    """归因 skill 要区分"已由代码强制"与"仍靠纪律守"的规则，且状态不得过时。
 
-    一律写成"由代码判定"是另一种撒谎：候选 schema 确实已强制（validate_hotspots），
-    而候选重复准入的 AT-4 至今没有产出方——把后者说成已强制，执行者就会以为漏了会被
-    拦住，而实际不会。
+    一律写成"由代码判定"是另一种撒谎；反过来，已落产出方的门禁（AT-4 候选
+    重复准入，10-30 ③刀接通 rejected_ops 档案）若仍写成"尚未强制"，执行者
+    会自觉代行判定、与控制面重复——文本与代码现实两头都不许漂。
     """
     text = skill_text("tuner/hotspot-op-attribution")
     assert "已强制" in text and "尚未强制" in text
     assert "validate_hotspots" in text, "已强制的那条要指名代码位置，才能被核对"
-    assert "readmission_ok" in text, "尚未强制的那条要点名缺口，否则等于没说"
+    assert "readmission_ok" in text, "准入禁令那条要点名 AT-4 的输入键，才能被核对"
+    assert "rejected_ops.json" in text, (
+        "AT-4 已有产出方（10-30 ③刀），文案要指名拒证档案，"
+        "否则状态过时同样误导"
+    )
 
 
 def test_tuning_skill_states_where_the_three_gates_live():

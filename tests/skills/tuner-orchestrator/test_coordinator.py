@@ -1601,6 +1601,148 @@ def test_non_positive_reject_carries_candidates_too(tmp_path):
         coordinator.close()
 
 
+# ------------------------------------- ③ 准入禁令（10-30 晚拍板）
+
+
+def test_critic_reject_archives_rejected_op(tmp_path):
+    """拒证随结转落 run 级档案：state/rejected_ops.json 单点累积。
+
+    池条目的拒因会被 agent 重新归因的整池重写覆盖、旧轮留档又是拒绝前的
+    selected 形态——跨轮禁令（freeze 据此算 AT-4）只有这份档案可读，
+    后拒覆盖前拒（同一候选再拒即更新轮次与拒因）。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
+        coordinator.tick()  # 拒 → 换轮结转
+        archive = json.loads(
+            (coordinator.run_dir / "state" / "rejected_ops.json").read_text(
+                "utf-8"
+            )
+        )
+        assert archive == {"demo_op": {"round": 1, "reason": "reject_critic"}}
+    finally:
+        coordinator.close()
+
+
+def test_readmission_ban_redirects_reselected_candidate(tmp_path):
+    """禁令全链：critic 拒后 agent 把刚被拒的候选重新选成 selected →
+    freeze 从拒证档案算出 AT-4 不过 → 归因阶段自环换候选（交接带命中名单），
+    不进算子调优——非干涸邻轮重选不再烧一轮。
+
+    池里 demo_op 明明标着 exhausted，agent 整池重写时把它捞回来——单靠
+    池条目状态拦不住「重写覆盖」（真机重提名同款），故禁令判据在档案不在池。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
+        coordinator.tick()  # 拒 → 换轮结转，demo_op 拒证入档
+        assert coordinator.machine.phase == pm.ATTRIBUTION
+        # agent 重新归因后把刚被拒的 demo_op 又选了回来（整池重写）。结转已把
+        # round-2/hotspots.json 登记进产物账，合规重写须走登记面（SUBMIT_RESULT
+        # 提交即刷新摘要）——盘上直写不刷登记正是 #31 越轨改写门的靶面
+        coordinator.artifacts.write_json(
+            "round-2/hotspots.json",
+            {
+                "round": 2,
+                "non_operator": False,
+                "candidates": [
+                    {
+                        "op": "demo_op",
+                        "source": "vllm-ascend",
+                        "dsl": "triton",
+                        "status": "selected",
+                        "score_pct": 13.3,
+                        "source_path": "/src/demo.py",
+                        "shapes_topn": [["8,157", "int64"]],
+                    },
+                    {
+                        "op": "other_op",
+                        "source": "vllm-ascend",
+                        "status": "pending",
+                        "score_pct": 9.1,
+                        "source_path": "/src/other.py",
+                        "shapes_topn": [["4,64", "int32"]],
+                    },
+                ],
+            },
+            type_="hotspots",
+            round_no=2,
+        )
+        outcome = coordinator.tick()
+        # 禁令命中 → ATTRIBUTION 自环换候选，停回交接等新选择
+        assert coordinator.machine.phase == pm.ATTRIBUTION
+        assert coordinator.machine.round_no == 2
+        assert outcome.transition == "ATTRIBUTION → ATTRIBUTION"
+        entry = coordinator.machine.state.history[-1]
+        assert entry["reason"] == pm.ExitReason.NEXT_CANDIDATE
+        frozen = coordinator._freeze(
+            pm.ATTRIBUTION, coordinator.machine.round_no
+        )
+        assert frozen["readmission_banned"] == ["demo_op"]
+        assert frozen["readmission_ok"] is False
+    finally:
+        coordinator.close()
+
+
+def test_readmission_env_or_build_rejection_can_be_reselected(tmp_path):
+    """例外拒因全链：env_or_build 拒的是现场（环境/工程），现场修好后该候选
+    该能复活——重选后 AT-4 放行，照常进算子调优。拒因在案机器可判。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        _write_tuning_result(coordinator.run_dir, build_failed=True)
+        coordinator.tick()  # 环境拒 → 换轮结转，拒证入档
+        archive = json.loads(
+            (coordinator.run_dir / "state" / "rejected_ops.json").read_text(
+                "utf-8"
+            )
+        )
+        assert archive == {
+            "demo_op": {"round": 1, "reason": "reject_env_or_build"}
+        }
+        # 现场修好后的正当复活：agent 重选 demo_op（重写走登记面，同上）
+        coordinator.artifacts.write_json(
+            "round-2/hotspots.json",
+            {
+                "round": 2,
+                "non_operator": False,
+                "candidates": [
+                    {
+                        "op": "demo_op",
+                        "source": "vllm-ascend",
+                        "dsl": "triton",
+                        "status": "selected",
+                        "score_pct": 13.3,
+                        "source_path": "/src/demo.py",
+                        "shapes_topn": [["8,157", "int64"]],
+                    },
+                    {
+                        "op": "other_op",
+                        "source": "vllm-ascend",
+                        "status": "pending",
+                        "score_pct": 9.1,
+                        "source_path": "/src/other.py",
+                        "shapes_topn": [["4,64", "int32"]],
+                    },
+                ],
+            },
+            type_="hotspots",
+            round_no=2,
+        )
+        outcome = coordinator.tick()
+        assert coordinator.machine.phase == pm.OPERATOR_TUNING
+        assert coordinator.machine.round_no == 2
+        assert outcome.transition == "ATTRIBUTION → OPERATOR_TUNING"
+    finally:
+        coordinator.close()
+
+
 def test_decide_freeze_injects_exhausted_entry(tmp_path):
     """池耗尽入口从机器迁移历史注入 DECIDE 冻结面：弃选链不落 round-N.json，
     判定库无法从产物推导——运行期事实只能走 freeze 通道（10-30 拍板

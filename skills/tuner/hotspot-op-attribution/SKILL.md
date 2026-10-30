@@ -29,7 +29,7 @@ keywords: [hotspot, attribution, admission, 归因, 准入, operator, cannbot, c
 > |---|---|
 > | 候选清单的字段与词表（`round` 整数、`op` 而非 `name`、`score_pct` 必填、selected 须有 `source_path` 与非空 `shapes_topn`、一轮只允许一个 selected） | **已强制**：`state/schema.py` 的 `validate_hotspots`，AT-1 门禁消费；不合规时 `tuner resume` 会逐项报错并拒绝放行 |
 > | 一次一个算子 | **已强制**：同上（多于一个 selected 判非法） |
-> | 候选重复准入须有新证据 | **尚未强制**：AT-4 读 `readmission_ok` 但该输入目前没有产出方。**这条仍靠本 skill 的纪律守**，写错不会有人报错；但 env_or_build 被拒结转的**证据**已由控制面渲染进池（条目带 `reject_detail` 失败尾行，#51）——"量具修好即新证据"的判断素材在渲染面，准入与否仍靠纪律守 |
+> | 候选重复准入须有新证据 | **已强制**（10-30 ③刀）：AT-4 读 `readmission_ok`，由控制面 freeze 从 run 级拒证档案 `state/rejected_ops.json` 算出——上一轮 rejected 的算子被重选为 selected 时 AT 门判转次候选（`NEXT_CANDIDATE`），交接文本带命中名单。例外：`reject_env_or_build` 拒因可复活（拒因在案机器可判，结转进池的 `reject_detail` 失败尾行即复活判断素材，#51）；禁令开关落 e2e_config.yaml tuning 节 `candidate_readmission_ban`（默认开，调试期可关）。弧内 attempt 在 op 层自环、不经 AT 门，不在禁令面内 |
 > | 双来源能力映射 | **尚未强制**：`capability` 字段不在校验的必填集内。同样靠纪律守 |
 >
 > 凡标"尚未强制"的，执行者漏了不会有任何机制发现——这类比已强制的更要当心。

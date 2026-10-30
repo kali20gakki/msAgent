@@ -109,6 +109,9 @@ DEFAULT_TUNING_ARGS = {
                                      # plan 未声明 accuracy_suite_error_codes 时按此口径判
                                      # 套件自爆＝测量无效（不烧 edit_round 逼换机制）
     "cann_auto_clone": False,       # G 阶段 TOP1 为 CANN 候选时自动克隆配套源码（预授权，免询问）
+    "candidate_readmission_ban": True,  # ③ 准入禁令（10-30 拍板）：正式阶段上一轮 rejected 的
+                                     # 算子不得作为下一轮 selected（env_or_build 拒因例外可复活）。
+                                     # 默认开；调试期在 e2e_config.yaml tuning 节置 false 关掉
 }
 
 # D/E/Q 阶段 bench 口径（调优循环与判定脚本消费；temperature 固定 0 不开放）
@@ -158,6 +161,9 @@ def _validate_tuning(tuning: dict) -> None:
         sys.exit(1)
     if tuning["op_gain_threshold_pct"] is not None and tuning["op_gain_threshold_pct"] < 0:
         print("[ERROR] tuning.op_gain_threshold_pct 必须 ≥ 0（默认 0=正向收益即回灌）", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(tuning["candidate_readmission_ban"], bool):
+        print("[ERROR] tuning.candidate_readmission_ban 必须是 true/false（默认 true）", file=sys.stderr)
         sys.exit(1)
     if not isinstance(tuning["cann_auto_clone"], bool):
         print("[ERROR] tuning.cann_auto_clone 必须是 true/false", file=sys.stderr)
