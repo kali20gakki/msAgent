@@ -535,6 +535,31 @@ def test_params_from_run_tolerates_corrupt_intent():
     assert params["intent_mode"] == "full_loop"
 
 
+def test_params_from_run_carries_projection_section():
+    """115修 A 的注入面：intent_json 里的 projection 段经 _expand_intent 展开
+    进顶层参数——resume 路径下 handler 派发条件与 EV-4 谓词都读
+    self.params["projection"]，段进不了顶层参数＝BLOCKED 报文的修法无操作面
+    （115 手术 B 前置核验的缺口正是此断点）。"""
+    section = {
+        "op": "Transpose",
+        "operator_baseline": "/run/round-4/tuning/Transpose/baseline/board.json",
+        "operator_optimized": "/run/round-4/tuning/Transpose/rounds/2/board.json",
+        "e2e_perf_baseline": "/run/baseline/e2e/perf/r1.json",
+        "e2e_perf_optimized": "/run/round-4/e2e/perf/r2.json",
+    }
+    params = tuner_cli._params_from_run(
+        {
+            "model": "m",
+            "budget_minutes": 1.0,
+            "intent_json": json.dumps({"mode": "full_loop", "projection": section}),
+        }
+    )
+    assert params["projection"] == section
+    # 段缺席时为 None——EV-4 据此 BLOCKED 报人，而非派发空段
+    absent = tuner_cli._params_from_run({"model": "m", "intent_json": "{}"})
+    assert absent["projection"] is None
+
+
 # ---------------------------------------------------------------- replay
 
 

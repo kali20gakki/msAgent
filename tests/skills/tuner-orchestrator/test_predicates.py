@@ -513,6 +513,9 @@ def test_e2e_blocks_when_projection_params_missing():
     assert decision is not None
     assert decision.blocked_reason == "BLOCKED_PROJECTION_PARAMS_MISSING"
     assert "projection" in decision.detail and "resume" in decision.detail
+    # 修法必须指到操作面：说「补段」不说「在哪补」＝补段无门（115 手术 B
+    # 前置核验实锤——intent_json 外无任何注入面）
+    assert "intent_json" in decision.detail
 
 
 def test_e2e_projection_params_present_stays_in_failure_loop():

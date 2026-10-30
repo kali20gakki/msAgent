@@ -949,8 +949,9 @@ def _e2e_validate(inputs: dict[str, Any]) -> Decision | None:
             inputs,
             gates,
             "折算报告的参数不在 run 级 projection 段——EV-4 无从满足而本阶段只会"
-            "空转：补上 projection 段（op、operator_baseline/operator_optimized、"
-            "e2e_perf_baseline/e2e_perf_optimized，算子级结果来自调优阶段交接产物）"
+            "空转：在 runs 表 intent_json 补 projection 段（op、operator_baseline/"
+            "operator_optimized、e2e_perf_baseline/e2e_perf_optimized，算子级结果"
+            "来自调优阶段交接产物；路径写绝对路径——脚本按编排进程 CWD 解析）"
             "后 resume；若本轮确无算子级结果，按现场决定收口方式",
         )
     return None

@@ -413,6 +413,11 @@ def _expand_intent(intent: dict[str, Any]) -> dict[str, Any]:
         "npu_devices": intent.get("npu_devices"),
         "port": intent.get("port"),
         "max_rounds": intent.get("max_rounds"),
+        # 折算报告的 run 级配置（115修 A 的注入面）：五键的值在调优阶段收口
+        # 后才已知，故不走 run 子命令的 CLI 旗、随 intent_json 落库——resume
+        # 经此展开进顶层参数，handler 派发与 EV-4 谓词同读 self.params。缺席
+        # 为 None，EV-4 据此 BLOCKED 报人
+        "projection": intent.get("projection"),
     }
 
 
