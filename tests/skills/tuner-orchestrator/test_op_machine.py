@@ -209,6 +209,55 @@ def test_profile_form_facts_are_epoch_keyed_by_the_plan(tmp_path):
     assert om.profile_form_facts(base) == (True, True)
 
 
+def test_plan_epoch_prefers_the_payload_stamp_over_the_file_mtime(tmp_path):
+    """刀三：plan.json 落盘带 prof_epoch 键时纪元读它——mtime 只是旧盘的
+    回落口径（升级前落盘的 plan 无此键，mtime 即接纳时刻）。
+
+    纪元推进键自 mtime 换成采集基准身份后，「时刻」必须由落盘方带着走：
+    mtime 每次重写都变，程序性重提会把纪元顶走——判读作废的假阳性正是
+    1.95 三撞（r004 op.edit-0011）的形态。
+    """
+    import os
+    import time
+
+    base = tmp_path / "tuning" / "op"
+    base.mkdir(parents=True)
+    plan = base / "plan.json"
+    plan.write_text(json.dumps({"prof_epoch": 1000.5}), encoding="utf-8")
+    now = time.time()
+    os.utime(plan, (now, now))
+    assert om.plan_epoch(base) == 1000.5
+
+    # 旧盘：无键回落 mtime；plan 不在（从未提案）不键控
+    plan.write_text("{}", encoding="utf-8")
+    assert om.plan_epoch(base) == plan.stat().st_mtime
+    plan.unlink()
+    assert om.plan_epoch(base) is None
+
+
+def test_collect_args_signature_keys_on_args_and_tree():
+    """采集基准身份（刀三）：参数与工程树都进身份——采集在工程树里跑，
+    换树与换口径同基准（caller_scan 的「换了工程树或口径」两分由同一身份
+    兜住）；形态换了值没换也视为换：宁可多推进一次重采，不可漏放一次换
+    基准。
+    """
+    sig1 = om.collect_args_signature(["--kernel-name", "op"], "/tree/a")
+    assert sig1 == om.collect_args_signature(["--kernel-name", "op"], "/tree/a")
+    # 换口径
+    assert sig1 != om.collect_args_signature(
+        ["--kernel-name", "op", "--aic-metrics", "PipeUtilization"], "/tree/a"
+    )
+    # 换树
+    assert sig1 != om.collect_args_signature(["--kernel-name", "op"], "/tree/b")
+    # 形态换（列表 → 字典 command 串）、值同实质——视为换
+    assert sig1 != om.collect_args_signature(
+        {"command": "msprof op --kernel-name op"}, "/tree/a"
+    )
+    # 缺席也是稳定身份（无采集参数的 plan ↔ 无采集参数的 plan）
+    assert om.collect_args_signature(None) == om.collect_args_signature(None)
+    assert om.collect_args_signature(None) != sig1
+
+
 def test_pending_proposal_names_the_channel_fix():
     """错通道停采的等待项说破修法：改 msopprof_args 走 msprof op CLI 后重提 plan。
 

@@ -74,6 +74,7 @@ WAY_OUT_MARKERS: tuple[str, ...] = (
 # 在别处出现必须带模块限定（om./schema.），裸用法即「第二个实现」
 SINGLE_SOURCE_NAMES: dict[str, str] = {
     "plan_epoch": "phases/op_machine.py",
+    "collect_args_signature": "phases/op_machine.py",
     "suite_error_codes": "phases/op_machine.py",
     "last_edit_refusal": "phases/op_machine.py",
     "active_plan_refusal": "phases/op_machine.py",

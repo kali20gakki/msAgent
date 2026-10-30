@@ -716,6 +716,34 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "hardware_limit_evidence": params.get("hardware_limit_evidence"),
     }
     path = _round_dir(deps, params) / "tuning" / op / "plan.json"
+    # bound 纪元的推进键＝采集基准身份，不是 plan 落盘这个动作（刀三，1.95
+    # 三撞定谳）：提交门的门指引会要求 op.edit 前重提 op.plan（机制收口等
+    # 程序性重提），mtime 口径下重提即推进纪元——刚落的 bound 判读被程序性
+    # 动作作废，op.edit 按纪元失配拒收，门与门互相顶牛（r004 op.edit-0011
+    # 三撞同因）。采集基准（msopprof_args＋work_dir，``collect_args_signature``
+    # 单点）没换则沿旧纪元，判读与交付件顶账不变；真换了照旧推进。旧盘无
+    # 键由 ``plan_epoch`` 回落 mtime——升级前在盘的判读照旧对账
+    import time
+
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    prev_plan = _read_json(path)
+    signature = om.collect_args_signature(
+        params.get("msopprof_args"), params.get("work_dir")
+    )
+    prev_epoch = om.plan_epoch(path.parent)
+    if (
+        isinstance(prev_plan, dict)
+        and om.collect_args_signature(
+            prev_plan.get("msopprof_args"), prev_plan.get("work_dir")
+        )
+        == signature
+        and prev_epoch is not None
+    ):
+        payload["prof_epoch"] = prev_epoch
+    else:
+        payload["prof_epoch"] = time.time()
+    payload["prof_fingerprint"] = signature
     _write(path, payload)
     rel = path.relative_to(deps.run_dir).as_posix()
     declared = [artifact(rel, "op_plan")]
@@ -777,8 +805,9 @@ def bound_verdict(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     base_dir = _round_dir(deps, params) / "tuning" / op
     # 盖当前采集纪元戳（⑥b，10-29 用户）：提交门核「verdict 纪元＝当前采集
-    # 纪元」，重采（换 plan）后旧 verdict 按失配拒收——presence-gated 静默
-    # 沿用路径在提交侧封口。口径与判定侧陈旧键控同一单点（``plan_epoch``）
+    # 纪元」，换了采集基准（刀三：程序性重提不推进纪元）后旧 verdict 按失配
+    # 拒收——presence-gated 静默沿用路径在提交侧封口。口径与判定侧陈旧键控
+    # 同一单点（``plan_epoch``）
     payload["prof_epoch"] = om.plan_epoch(base_dir)
     path = base_dir / "bound.json"
     _write(path, payload)
@@ -977,10 +1006,12 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
 
     # bound 纪元核（⑥b，10-29 用户）：本候选已有 Bound 判读时，其纪元须等于
-    # 当前采集纪元（``plan_epoch`` 同一单点）——重提 op.plan 换采集后旧判读
-    # 不再顶新账，失配拒收指路重跑。**只核「在场而陈旧」**：判读不在场归
-    # OT-4 位置的判定（BOUND_ANALYSIS 停留等判读），不在此越权；旧盘上的
-    # bound.json 不带 prof_epoch 键也不核（判定侧的 mtime 键控已兜住它们）
+    # 当前采集纪元（``plan_epoch`` 同一单点）——**换了采集基准**（采集参数或
+    # 工程树，``collect_args_signature``）重提 op.plan 后旧判读不再顶新账，
+    # 失配拒收指路重跑；程序性重提不推进纪元（刀三），不会误作废判读。
+    # **只核「在场而陈旧」**：判读不在场归 OT-4 位置的判定（BOUND_ANALYSIS
+    # 停留等判读），不在此越权；旧盘上的 bound.json 不带 prof_epoch 键也不核
+    # （判定侧的键控已兜住它们）
     bound_record = _read_json(tuning_base / "bound.json")
     if isinstance(bound_record, dict):
         recorded_epoch = bound_record.get("prof_epoch")
@@ -990,8 +1021,8 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             return failed(
                 "Bound 判读已过期：bound.json 盖的是采集纪元 "
                 f"{recorded_epoch}，当前是 {current_epoch}——重提过 op.plan"
-                "（换采集参数）后没有重新判读，旧判读顶的是旧采集的账。"
-                "提交不会替你重判：会话内重跑 "
+                "（换了采集参数或工程树）后没有重新判读，旧判读顶的是旧采集"
+                "的账。提交不会替你重判：会话内重跑 "
                 '`run_tool(tool_name="bound_analyze")` 拿新交付件的初筛，'
                 '再 `run_tool(tool_name="bound_verdict", tool_args={"bound": '
                 '..., "evidence": ..., "confidence": ...})` 落新判读，'

@@ -17,8 +17,9 @@
 （无证据不得先猜瓶颈）。
 
 ⑥b 纪元戳随本通道落地：``op.bound_verdict`` 执行体落盘时盖 ``prof_epoch``
-（plan.json 的 mtime，与判定侧陈旧键控同一口径，取数口 ``op_machine.
-plan_epoch`` 单点）；提交门核「verdict 纪元＝当前采集纪元」，失配拒收
+（采集纪元，取数口 ``op_machine.plan_epoch`` 单点——刀三起纪元推进键在
+采集基准身份〔``collect_args_signature``〕，程序性重提不推进、旧盘无键
+回落 mtime）；提交门核「verdict 纪元＝当前采集纪元」，失配拒收
 指路重跑——presence-gated 静默沿用旧 verdict 的路径由此消失。
 
 预算：``analyze`` 限额（缺省 3）——初筛是确定性的，同键复用（幂等），
@@ -201,11 +202,12 @@ class BoundTools:
             )
 
         params: dict[str, Any] = {**param_builder(op), **agent_params}
-        # 幂等键带采集纪元（⑥b）：analyze 在同 plan 下确定性复用、换 plan
-        # （重采）必真跑——不带纪元则重采后触发会命中旧成功，agent 拿到
-        # 的是旧交付件的初筛幻影；verdict 同判读内容幂等、改判读即新任务。
-        # 键只进 idempotency 不进 params：任务行参数与机器通道同形，读账的
-        # 人按 params 对账不被通道私键干扰
+        # 幂等键带采集纪元（⑥b）：analyze 在同一份采集基准下确定性复用
+        # （程序性重提 op.plan 不推进纪元——刀三）、真换采集参数必真跑
+        # ——不带纪元则重采后触发会命中旧成功，agent 拿到的是旧交付件的
+        # 初筛幻影；verdict 同判读内容幂等、改判读即新任务。键只进
+        # idempotency 不进 params：任务行参数与机器通道同形，读账的人按
+        # params 对账不被通道私键干扰
         key_extra: dict[str, Any] = {}
         if tool == "analyze":
             key_extra["prof_epoch"] = om.plan_epoch(
@@ -254,7 +256,7 @@ class BoundTools:
             hint = "资源被占——稍后重试本次调用（不计入次数上限）"
         elif result.ok and result.metrics.get("reused_from"):
             hint = (
-                "采集没换（同 plan 纪元），复用了上次执行——结论在产物里，"
+                "采集基准没换（纪元未推进），复用了上次执行——结论在产物里，"
                 "用 get_artifact 读"
             )
         elif result.ok and tool == "analyze":
@@ -265,9 +267,10 @@ class BoundTools:
             )
         elif result.ok:
             hint = (
-                "判读已落盘并盖当前采集纪元戳。注意：重提 op.plan 换采集参数"
-                "后本判读即过期（提交门按纪元核对失配拒收），须在新采集上"
-                "重新初筛与判读"
+                "判读已落盘并盖当前采集纪元戳。注意：真换了采集参数（或工程"
+                "树）重提 op.plan 后本判读即过期（提交门按纪元核对失配拒收），"
+                "须在新采集上重新初筛与判读；采集参数没变的程序性重提不推进"
+                "纪元，判读照常顶账"
             )
         else:
             hint = "读 error 里的说明修正后重试——被拒的说明都带着修法"

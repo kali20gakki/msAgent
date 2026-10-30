@@ -990,6 +990,167 @@ def test_plan_accepts_the_output_at_the_acceptance_dir(tmp_path):
     assert str(expected) in [str(item) for item in payload["msopprof_args"]]
 
 
+# ------------------------------------------------- bound 纪元（刀三）
+
+
+def _bound_verdict_task(run_dir: Path):
+    """跑一次 ``op.bound_verdict``：判读落盘并盖当前采集纪元戳（⑥b）。"""
+    from msagent.tuner_orchestrator.executors import proposal
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    task = Task(
+        task_id="bv1",
+        kind="op.bound_verdict",
+        params={
+            "op": OP,
+            "bound": "memory_bound",
+            "evidence": "PipeUtilization 读数：AI Core 利用率 12%、带宽 88%",
+            "confidence": 0.8,
+        },
+    )
+    deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
+    return proposal.bound_verdict(RunnerContext(task=task, run_dir=run_dir), deps)
+
+
+def test_a_procedural_replan_keeps_the_bound_verdict_current(tmp_path):
+    """1.95 三撞的钉子（r004 op.edit-0011 同因）：提交门的门指引会要求
+    op.edit 前重提 op.plan（机制收口等程序性重提），mtime 口径下重提即推进
+    纪元——bound_verdict 刚落的判读被程序性动作作废，op.edit 按「verdict
+    纪元≠当前采集纪元」拒收，门与门互相顶牛。修后：采集基准（参数＋工程树）
+    未变的重提不推进纪元——判读盖的章与当前纪元始终对账，⑥b 纪元核放行。
+    """
+    result, run_dir = plan_task(tmp_path, msopprof_args=["--kernel-name", OP])
+    assert result.ok, result.error
+    verdict = _bound_verdict_task(run_dir)
+    assert verdict.ok, verdict.error
+    tuning = run_dir / "round-1" / "tuning" / OP
+    recorded = json.loads((tuning / "bound.json").read_text(encoding="utf-8"))[
+        "prof_epoch"
+    ]
+
+    # 程序性重提：机制/rationale 换了说法，采集参数与工程树原样
+    result, run_dir = plan_task(
+        tmp_path,
+        msopprof_args=["--kernel-name", OP],
+        mechanism="改为调整流水级数",
+        rationale="机制收口重提",
+    )
+    assert result.ok, result.error
+    # 提交门 ⑥b 比对的就是这两个数：相等＝判读不作废
+    assert recorded == om.plan_epoch(tuning)
+
+
+def test_a_collect_args_change_stales_the_bound_verdict(tmp_path):
+    """真换采集参数（115 round 2 修通道语义）：重提改 msopprof_args 后纪元
+    照旧推进——旧判读失配，提交门 ⑥b 拒收指路在新采集上重判。"""
+    result, run_dir = plan_task(tmp_path, msopprof_args=["--kernel-name", OP])
+    assert result.ok, result.error
+    verdict = _bound_verdict_task(run_dir)
+    assert verdict.ok, verdict.error
+    tuning = run_dir / "round-1" / "tuning" / OP
+    recorded = json.loads((tuning / "bound.json").read_text(encoding="utf-8"))[
+        "prof_epoch"
+    ]
+
+    result, run_dir = plan_task(
+        tmp_path,
+        msopprof_args=[
+            "--kernel-name", OP, "--aic-metrics", "PipeUtilization",
+            "--output", str(
+                run_dir / "round-1" / "tuning" / OP / "msopprof"
+            ),
+        ],
+    )
+    assert result.ok, result.error
+    assert recorded != om.plan_epoch(tuning)
+
+
+def test_plan_carries_the_epoch_when_the_collect_basis_is_unchanged(tmp_path):
+    """重提而采集基准未变（机制收口、rationale 换说法）沿旧纪元——身份键
+    随 prof_epoch 一并入 payload，离线复算读 plan.json 就能对出「判读为何
+    还顶账」。"""
+    result, run_dir = plan_task(tmp_path, msopprof_args=["--kernel-name", OP])
+    assert result.ok, result.error
+    plan_path = run_dir / "round-1" / "tuning" / OP / "plan.json"
+    first = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert isinstance(first["prof_epoch"], float)
+    assert first["prof_fingerprint"] == om.collect_args_signature(
+        first["msopprof_args"], first.get("work_dir")
+    )
+
+    result, run_dir = plan_task(
+        tmp_path, msopprof_args=["--kernel-name", OP], mechanism="换机制方向"
+    )
+    assert result.ok, result.error
+    second = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert second["prof_epoch"] == first["prof_epoch"]
+    assert second["prof_fingerprint"] == first["prof_fingerprint"]
+
+
+def test_plan_advances_the_epoch_when_the_collect_basis_changes(tmp_path):
+    """换树与换口径同基准（caller_scan 的「换了工程树或口径必真跑」由同一
+    身份兜住）：msopprof_args 或 work_dir 任一变化即推进纪元。"""
+    result, run_dir = plan_task(tmp_path, msopprof_args=["--kernel-name", OP])
+    assert result.ok, result.error
+    plan_path = run_dir / "round-1" / "tuning" / OP / "plan.json"
+    first = json.loads(plan_path.read_text(encoding="utf-8"))
+
+    result, run_dir = plan_task(
+        tmp_path, msopprof_args=["--kernel-name", OP], work_dir="/other/tree"
+    )
+    assert result.ok, result.error
+    second = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert second["prof_epoch"] != first["prof_epoch"]
+    assert second["prof_fingerprint"] != first["prof_fingerprint"]
+
+    result, run_dir = plan_task(
+        tmp_path,
+        msopprof_args=["--kernel-name", OP, "--aic-metrics", "PipeUtilization"],
+        work_dir="/other/tree",
+    )
+    assert result.ok, result.error
+    third = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert third["prof_epoch"] != second["prof_epoch"]
+
+
+def test_plan_carries_a_legacy_plans_mtime_as_the_epoch(tmp_path):
+    """旧盘（升级前落盘、无 prof_epoch 键）重提而基准未变：纪元沿旧盘的
+    mtime——升级前盖的判读（章＝当时 mtime）装新包后照旧对账，不逼在跑的
+    run 重判。"""
+    tuning = tmp_path / "tuner-demo" / "round-1" / "tuning" / OP
+    tuning.mkdir(parents=True)
+    args = ["--kernel-name", OP, "--output", str(tuning / "msopprof")]
+    (tuning / "plan.json").write_text(
+        json.dumps({"op": OP, "msopprof_args": args}), encoding="utf-8"
+    )
+    legacy_epoch = om.plan_epoch(tuning)  # 旧盘回落口径＝mtime
+
+    result, run_dir = plan_task(tmp_path, msopprof_args=args)
+    assert result.ok, result.error
+    payload = json.loads((tuning / "plan.json").read_text(encoding="utf-8"))
+    assert payload["prof_epoch"] == legacy_epoch
+
+
+def test_plan_without_collect_args_stamps_a_stable_epoch(tmp_path):
+    """无采集参数的 plan 也有稳定基准身份（None↔None）：程序性重提不推进
+    纪元；补上采集参数（None→args）＝换基准，推进。"""
+    result, run_dir = plan_task(tmp_path)
+    assert result.ok, result.error
+    plan_path = run_dir / "round-1" / "tuning" / OP / "plan.json"
+    first = json.loads(plan_path.read_text(encoding="utf-8"))
+
+    result, run_dir = plan_task(tmp_path, rationale="程序性重提")
+    assert result.ok, result.error
+    second = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert second["prof_epoch"] == first["prof_epoch"]
+
+    result, run_dir = plan_task(tmp_path, msopprof_args=["--kernel-name", OP])
+    assert result.ok, result.error
+    third = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert third["prof_epoch"] != first["prof_epoch"]
+
+
 def test_mechanism_lists_reach_the_stop_criterion_state(tmp_path):
     """提案声明的剩余/已证伪机制能被停止准则读到。
 

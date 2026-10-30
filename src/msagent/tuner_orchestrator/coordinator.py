@@ -2071,7 +2071,8 @@ class Coordinator:
         facts["op_critic_present"] = facts.get("critic_present")
         # 采集交付件形态（115 刀）：错通道产物在而契约输入缺时，
         # ``pending_proposal`` 据这两个键停派重采并把修法渲染给 agent 与停泊
-        # 文案。取数口是 ``om.profile_form_facts``（plan.json mtime 纪元键控）
+        # 文案。取数口是 ``om.profile_form_facts``（采集纪元键控，``plan_epoch``
+        # 单点：程序性重提不推进）
         facts["op_msopprof_present"] = facts.get("msopprof_present")
         facts["op_profile_has_pipe_csv"] = facts.get("profile_has_pipe_csv")
         # 基线口径是否与提案脱节：OP_BASELINE 的规划分支据它越过 done("op.baseline")
@@ -2442,20 +2443,14 @@ class Coordinator:
         真机正是这么死的：拒收字典形态的那版代码使 agent 重提期间重采计数照样
         自增，新计划到手时预算已烧光，采集一次都没派出去整候选就被拒了。
         签名只取 ``msopprof_args``——重试门针对的对象；同一份参数反复落盘不
-        触发重置（同参数失败过两次，第三次也不会变好）。
+        触发重置（同参数失败过两次，第三次也不会变好）。身份取数口归
+        ``om.collect_args_signature`` 单点（刀三起与 bound 纪元推进判定同一
+        身份函数——此处不带 ``work_dir``，重试门只看参数本身）
         """
-        import hashlib
-        import json
+        from msagent.tuner_orchestrator.phases import op_machine as om
 
         plan = self._json_or_none(tuning_dir / "plan.json") or {}
-        signature = hashlib.sha256(
-            json.dumps(
-                plan.get("msopprof_args"),
-                ensure_ascii=False,
-                sort_keys=True,
-                default=str,
-            ).encode("utf-8")
-        ).hexdigest()[:16]
+        signature = om.collect_args_signature(plan.get("msopprof_args"))
         if signature == state.get("collect_args_signature"):
             return state
         state["collect_args_signature"] = signature

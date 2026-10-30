@@ -17,11 +17,11 @@ Bound 与设计机制②（改调用方侧）都要它，故状态门与 bound �
 由控制面绑定，``term`` 是 agent 的问题焦点（换更具体的符号沿包装链上溯），
 grep 本身一字不由 agent 决定。
 
-幂等键带采集纪元（⑥b 同一口径，``om.plan_epoch`` 单点）：同一搜索词同一份
-plan 下复用上次清单；重提 op.plan 换了工程树或口径后纪元变即必真跑——不带
-纪元则换树后的反查会命中旧成功，agent 拿到的是旧树的调用面幻影。改码本身不
-换纪元：反查是发现工具不是验证工具，单变量改动不搬调用点，验证改动效果走
-``run_test``，不在这里。
+幂等键带采集纪元（⑥b 同一口径，``om.plan_epoch`` 单点）：同一搜索词、同一
+份采集基准（工程树与口径——刀三起程序性重提不换基准）下复用上次清单；重提
+op.plan 换了工程树或口径后纪元变即必真跑——不带纪元则换树后的反查会命中旧
+成功，agent 拿到的是旧树的调用面幻影。改码本身不换纪元：反查是发现工具不是
+验证工具，单变量改动不搬调用点，验证改动效果走 ``run_test``，不在这里。
 """
 
 from __future__ import annotations
@@ -161,9 +161,10 @@ class CallerTools:
         params: dict[str, Any] = {"op": op, "round_no": self._round_no}
         if term:
             params["term"] = str(term)
-        # 幂等键带采集纪元（⑥b 同一口径）：同一搜索词同 plan 下复用、换 plan
-        #（树或口径变了）必真跑。键只进 idempotency 不进 params：任务行参数与
-        # 机器通道同形，读账的人按 params 对账不被通道私键干扰
+        # 幂等键带采集纪元（⑥b 同一口径）：同一搜索词、同一份采集基准下复用
+        #（程序性重提不换基准——刀三）、换了树或口径必真跑。键只进 idempotency
+        # 不进 params：任务行参数与机器通道同形，读账的人按 params 对账不被
+        # 通道私键干扰
         base_dir = self._run_dir / f"round-{self._round_no}" / "tuning" / op
         key_extra = {"prof_epoch": om.plan_epoch(base_dir)}
         action = "op.caller_scan"

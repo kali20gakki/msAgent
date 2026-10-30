@@ -1096,13 +1096,13 @@ def _fresh_nonempty(path: Any, epoch: float | None) -> bool:
     """入：``path`` 文件、``epoch`` plan 纪元时刻（None 为不键控）。
     出：文件非空且（键控时）晚于纪元。
 
-    纪元是 plan.json 的 mtime——它每次接纳都重写，故即"最近一次采纳的采集
-    参数"生效时刻。采集交付件早于它即陈旧：量的是另一组参数的形态，留着
-    也不顶新账（真机 115 round 2 修通道重提 plan 后，torch profiler 的旧
-    五件套还在 msopprof/ 里顶着 present）。不删现场产物（现场纪律），判定
-    按纪元失效。文件不在同样按不 fresh 处置（此前靠 _any_csv/_pipe_csv 的
-    外层 except 兜，⑥b 起它还被 freeze 的 bound_present 直调——防护内化，
-    不存在＝不 fresh 在每个调用点都是同一句话）
+    纪元是最近一次换了采集基准的 plan 接纳时刻（``plan_epoch`` 单点口径：
+    程序性重提不推进、换了基准才推进）。采集交付件早于它即陈旧：量的是
+    另一组基准的形态，留着也不顶新账（真机 115 round 2 修通道重提 plan 后，
+    torch profiler 的旧五件套还在 msopprof/ 里顶着 present）。不删现场
+    产物（现场纪律），判定按纪元失效。文件不在同样按不 fresh 处置（此前靠
+    _any_csv/_pipe_csv 的外层 except 兜，⑥b 起它还被 freeze 的 bound_present
+    直调——防护内化，不存在＝不 fresh 在每个调用点都是同一句话）
     """
     try:
         info = path.stat()
@@ -1111,22 +1111,61 @@ def _fresh_nonempty(path: Any, epoch: float | None) -> bool:
         return False
 
 
-def plan_epoch(base: Any) -> float | None:
-    """入：``base`` 算子产物目录。出：plan 纪元时刻（``plan.json`` 的 mtime）；
-    plan 不在（从未提案过）为 None——调用方按不键控处置。
+def collect_args_signature(msopprof_args: Any, work_dir: Any = None) -> str:
+    """入：``msopprof_args`` plan 里的采集参数原值（列表/字典/None 皆可）、
+    ``work_dir`` 工程树落点（纪元推进判定带上它——采集在工程树里跑，换树与
+    换口径同基准；重采计数重置不带，重试门针对的只是参数本身）。
+    出：采集基准的内容身份（键排序 JSON 的 sha256 前 16 位）。
 
-    「当前采集参数生效时刻」的**单点取数口**（⑥b）：msopprof 交付件的陈旧
-    键控（``profile_form_facts``）、bound 判定的纪元键控（``bound_present``
-    /``freeze_op_inputs``）、触发通道的幂等键（``tasks/bound_tools.py``）与
-    提交门的 bound 纪元核对（``executors/proposal.py``）共用同一口径——
-    五处各写一份 mtime 取法就会漂，漂后「判定判陈旧、门里判有效」这类
-    跨面失配排查只能靠逐处比对。plan.json 每次接纳都重写，故即"最近一次
-    采纳的采集参数"生效时刻。
+    「采集基准换了没有」的**单点判定口**（刀三）：``executors/proposal.plan``
+    的纪元推进判定（``msopprof_args``＋``work_dir``）与协调器的重采计数重置
+    （``_sync_collect_signature``，只判 ``msopprof_args``）共用——各写一份
+    哈希口径就会漂成「计数器认没换、纪元认换了」，两侧行为对不上只能靠
+    逐处比对。值取 plan 落盘形态而非规范化 argv：形态换了值没换视为换
+    （宁可多推进一次重采，不可漏放一次换基准）
+    """
+    import hashlib
+    import json
+
+    try:
+        blob = json.dumps(
+            [msopprof_args, work_dir],
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+        )
+    except (TypeError, ValueError):
+        blob = repr((msopprof_args, work_dir))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def plan_epoch(base: Any) -> float | None:
+    """入：``base`` 算子产物目录。出：采集纪元时刻；plan 不在（从未提案过）
+    为 None——调用方按不键控处置。
+
+    「当前采集基准生效时刻」的**单点取数口**（⑥b）：msopprof 交付件的陈旧
+    键控（``profile_form_facts``）、提交门的 bound 纪元核对（``executors/
+    proposal.py``）与触发通道的幂等键（``tasks/bound_tools.py`` /
+    ``caller_tools.py``）共用同一口径——各写一份取法就会漂，漂后「判定判
+    陈旧、门里判有效」这类跨面失配排查只能靠逐处比对。
+
+    纪元＝**最近一次换了采集基准的 plan 接纳时刻**（刀三，1.95 三撞定谳）：
+    plan.json 落盘带 ``prof_epoch`` 键，重提 ``op.plan`` 而采集基准身份
+    （``collect_args_signature``）未变则沿旧值——提交门指引要求 op.edit 前
+    重提 op.plan（机制收口等程序性重提）不作废刚落的 bound 判读；换了基准
+    才推进，旧交付件旧判读一并过期（115 round 2 修通道语义不变）。旧盘不
+    带该键则回落 ``plan.json`` 的 mtime——升级前口径（mtime 即接纳时刻），
+    在盘的判读与交付件升级后照旧对账
     """
     from pathlib import Path
 
+    plan_path = Path(base) / "plan.json"
+    payload = _json(plan_path)
+    stamped = payload.get("prof_epoch") if isinstance(payload, dict) else None
+    if isinstance(stamped, (int, float)) and not isinstance(stamped, bool):
+        return float(stamped)
     try:
-        return (Path(base) / "plan.json").stat().st_mtime
+        return plan_path.stat().st_mtime
     except OSError:
         return None
 
