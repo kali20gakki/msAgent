@@ -380,6 +380,107 @@ def test_attribution_readmission_ban_off_in_debug_allows_selection():
     assert decision.gate_results["AT-4"] is True
 
 
+def test_attribution_grant_stop_blocks_unauthorized_cann_top1():
+    """② grant 停点（10-30 晚拍板）：TOP1 是待取源码的 CANN 内置候选
+    （needs_external_source 标记、无 source_path）而预授权关、无 cann_clone_grant
+    授权记录 → 机器 BLOCKED 停泊报人，不当不可用候选静默跳过（115 resume #6
+    撞 cann_clone_grant 墙的正是此形态——此前只有会话自觉，机器面缺席）。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.ATTRIBUTION,
+            hotspots_present=True,
+            hotspots_schema_ok=True,
+            non_operator_bottleneck=False,
+            candidates_selected=["MatMulV2"],
+            candidates_pending=2,
+            readmission_ok=True,
+            selected_has_source_path=False,
+            selected_needs_external_source=True,
+            selected_shapes_count=2,
+            cann_auto_clone=False,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.BLOCKED
+    assert decision.blocked_reason == "BLOCKED_CANN_GRANT_MISSING"
+    assert decision.gate_results["AT-7"] is False
+    # 报文指名操作面（第五刀同款纪律）：说「等授权」不说「在哪授、授完怎么
+    # 走」＝白停；拒绝出路带措辞纪律（事后审计可区分死因）
+    detail = decision.detail
+    assert "cann_clone_grant" in detail and "hotspots.json" in detail
+    assert "resume --unblock" in detail
+    assert "granted" in detail
+    assert "已询问，用户拒绝/克隆失败" in detail
+
+
+def test_attribution_grant_stop_catches_cann_source_without_marker():
+    """双信号判定：会话漏写 needs_external_source 软标记不丢停点——
+    source=cann 词表值（schema 对 selected 必填）同样命中。真机撞墙弧
+    的现场不保证带软标记，机器面靠必填词表值兜住。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.ATTRIBUTION,
+            hotspots_present=True,
+            hotspots_schema_ok=True,
+            non_operator_bottleneck=False,
+            candidates_selected=["MatMulV2"],
+            candidates_pending=2,
+            readmission_ok=True,
+            selected_has_source_path=False,
+            selected_source="cann",
+            selected_shapes_count=2,
+            cann_auto_clone=False,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.BLOCKED
+    assert decision.blocked_reason == "BLOCKED_CANN_GRANT_MISSING"
+
+
+def test_attribution_grant_relief_after_human_grant_stays_in_progress():
+    """真人回灌授权记录后不再停泊：授权在手、源码获取在途（source_path 未
+    落）＝归因仍在进行，返回 None——不把授权已解决的候选当不可用跳掉，机器
+    等会话克隆落盘（115 回灌后 resume 的正确形态）。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.ATTRIBUTION,
+            hotspots_present=True,
+            hotspots_schema_ok=True,
+            non_operator_bottleneck=False,
+            candidates_selected=["MatMulV2"],
+            candidates_pending=2,
+            readmission_ok=True,
+            selected_has_source_path=False,
+            selected_needs_external_source=True,
+            selected_shapes_count=2,
+            cann_auto_clone=False,
+            cann_clone_grant={"granted": True, "time": "10-30", "note": "原话摘要"},
+        )
+    )
+    assert decision is None
+
+
+def test_attribution_preauth_on_leaves_cann_in_flight():
+    """预授权开（② 默认翻 True 后的默认形态）：CANN 候选源码获取在途不停
+    泊——会话按时序分支②直接克隆，机器等 source_path 落盘。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.ATTRIBUTION,
+            hotspots_present=True,
+            hotspots_schema_ok=True,
+            non_operator_bottleneck=False,
+            candidates_selected=["MatMulV2"],
+            candidates_pending=2,
+            readmission_ok=True,
+            selected_has_source_path=False,
+            selected_needs_external_source=True,
+            selected_shapes_count=2,
+            cann_auto_clone=True,
+        )
+    )
+    assert decision is None
+
+
 def test_operator_tuning_requires_critic_verdict():
     """OT-8：无 critic 同意不得进 REDEPLOY。
 
@@ -1055,6 +1156,87 @@ def test_freeze_readmission_below_threshold_exception(tmp_path):
     inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
     assert inputs["readmission_banned"] == []
     assert inputs["readmission_ok"] is True
+
+
+def _write_cann_selected_pool(run: Path, round_no: int = 1, grant: dict | None = None):
+    """「TOP1 是待取源码的 CANN 内置候选」的最小合规归因轮产物——
+    source=cann 词表值＋needs_external_source 软标记、无 source_path；
+    grant 给定时落盘 cann_clone_grant 记录（granted/时间/原话摘要）。"""
+    import json
+
+    path = run / f"round-{round_no}" / "hotspots.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "round": round_no,
+        "non_operator": False,
+        "candidates": [
+            {
+                "op": "MatMulV2",
+                "source": "cann",
+                "dsl": "ascendc",
+                "status": "selected",
+                "score_pct": 30.21,
+                "needs_external_source": True,
+                "shapes_topn": [["16,256", "float16"]],
+            }
+        ],
+    }
+    if grant is not None:
+        data["cann_clone_grant"] = grant
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_freeze_reads_cann_grant_faces(tmp_path):
+    """② grant 停点的冻结读面全部来自落盘事实（可离线重放）：预授权读
+    frozen tuning、CANN 双标记与授权记录读本轮 hotspots.json——软字段
+    （needs_external_source/cann_clone_grant）过 schema，不破坏 AT-1。"""
+    import json
+
+    run = tmp_path / "tuner-demo"
+    (run / "baseline").mkdir(parents=True)
+    (run / "baseline" / "resolved.json").write_text(
+        json.dumps({"tuning": {"cann_auto_clone": False}}), encoding="utf-8"
+    )
+    grant = {"granted": True, "time": "2026-10-30", "note": "用户原话摘要"}
+    _write_cann_selected_pool(run, grant=grant)
+    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    assert inputs["hotspots_schema_ok"] is True
+    assert inputs["cann_auto_clone"] is False
+    assert inputs["selected_needs_external_source"] is True
+    assert inputs["selected_has_source_path"] is False
+    assert inputs["selected_source"] == "cann"
+    assert inputs["cann_clone_grant"] == grant
+
+
+def test_freeze_absent_cann_auto_clone_means_not_preauthorized(tmp_path):
+    """旧盘冻结面缺字段＝未预授权（与 skill 判定面「字段缺失走第 3 条」同
+    口径）——缺省只在 config 源头补（resolve_e2e_config 已翻 True），读点不
+    补，「新默认只对装后新 run 生效」由此实现。"""
+    import json
+
+    run = tmp_path / "tuner-demo"
+    (run / "baseline").mkdir(parents=True)
+    (run / "baseline" / "resolved.json").write_text(
+        json.dumps({"tuning": {}}), encoding="utf-8"
+    )
+    _write_cann_selected_pool(run)
+    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    assert inputs["cann_auto_clone"] is False
+
+
+def test_freeze_cann_auto_clone_true_when_frozen(tmp_path):
+    """config 冻结面带 true＝已预授权——AT-7 对 CANN 候选不拦，会话按时序
+    分支②直接克隆。"""
+    import json
+
+    run = tmp_path / "tuner-demo"
+    (run / "baseline").mkdir(parents=True)
+    (run / "baseline" / "resolved.json").write_text(
+        json.dumps({"tuning": {"cann_auto_clone": True}}), encoding="utf-8"
+    )
+    _write_cann_selected_pool(run)
+    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    assert inputs["cann_auto_clone"] is True
 
 
 def test_freeze_counts_under_threshold_as_not_live(tmp_path):

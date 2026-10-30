@@ -900,6 +900,12 @@ def test_projection_reads_cann_preauthorization(tmp_path):
     assert proj.cann_auto_clone is False
     text = render_handoff(proj)
     assert "未预授权" in text and "cann_auto_clone" in text
+    # ② grant 停点（10-30 晚拍板）：机器停泊契约与拒绝措辞纪律进渲染面
+    # ——会话无人值守时把现场留给机器，不静默跳候选
+    assert "BLOCKED_CANN_GRANT_MISSING" in text
+    assert "needs_external_source" in text
+    assert "已询问，用户拒绝/克隆失败" in text
+    assert "无重试" in text
 
 
 def test_preauthorization_absent_is_not_rendered_as_false(tmp_path):

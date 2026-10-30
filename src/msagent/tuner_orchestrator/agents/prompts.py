@@ -703,8 +703,19 @@ def _section_facts(proj: StateProjection) -> list[str]:
         )
         if not proj.cann_auto_clone:
             lines.append(
-                "  - 选中的 TOP1 若是 CANN 内置算子，须先征得授权再克隆；"
-                "对话中获得的授权要落盘进 `hotspots.json` 的 `cann_clone_grant`"
+                "  - 选中的 TOP1 若是 CANN 内置算子：已预授权或已落盘"
+                " `cann_clone_grant` 才可直接克隆（成本说明落盘，配套分支用"
+                " `resolve_cann_version.py --remote` 匹配、禁用 master）；"
+                "两者都无＝授权缺口，**不得静默跳候选**——把候选照常标"
+                " `selected` 并保留 `needs_external_source: true`，机器会以"
+                " `BLOCKED_CANN_GRANT_MISSING` 停泊报人，真人答复落盘"
+                " `cann_clone_grant`（granted/时间/原话摘要）后 resume 续跑"
+            )
+            lines.append(
+                "  - 拒绝/克隆失败：拒因记录须含「已询问，用户拒绝/克隆失败」"
+                "或「预授权克隆失败」字样（事后审计可区分死因），候选标"
+                " `blocked` 转下一候选、无重试——CANN 克隆授权是全流程唯一"
+                "确认点，不泛化成其他确认项"
             )
     if proj.cann_clone_grant is not None:
         lines.append(

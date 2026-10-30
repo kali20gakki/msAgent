@@ -1177,3 +1177,39 @@ def test_resolved_config_reads_have_producers():
         f"从 resolved 读取但解析脚本不产出的键：{orphans}。"
         "这类键恒为 None，而读它的那段代码不会报错——只会静默地少做一件事"
     )
+
+
+def test_resolver_defaults_cann_auto_clone_true():
+    """② grant 停点（10-30 晚拍板）把 cann_auto_clone 默认翻 True：默认形态
+    走源码获取时序分支②直接克隆；置 false＝TOP1 撞 CANN 时停泊报人
+    （BLOCKED_CANN_GRANT_MISSING）。缺省只在 config 源头实现——读点
+    （predicates.freeze）不补缺省，「新默认只对装后新 run 生效」由此成立。
+
+    上面那条键集契约只核键不核值，值翻不翻它不响——这条钉住值，防再被
+    无意翻回（那会让装后新 run 一遇到 CANN 候选就全员停泊报人）。"""
+    import ast
+
+    resolver = next(
+        (SRC.parent.parent.parent / "skills").rglob("resolve_e2e_config.py"), None
+    )
+    assert resolver is not None, "找不到解析脚本——它是 resolved.json 的产出方"
+    tree = ast.parse(resolver.read_text(encoding="utf-8"))
+    defaults = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(t, ast.Name) and t.id == "DEFAULT_TUNING_ARGS"
+            for t in node.targets
+        )
+    )
+    assert isinstance(defaults.value, ast.Dict)
+    clone = [
+        v
+        for k, v in zip(defaults.value.keys, defaults.value.values)
+        if isinstance(k, ast.Constant) and k.value == "cann_auto_clone"
+    ]
+    assert clone and isinstance(clone[0], ast.Constant) and clone[0].value is True, (
+        "cann_auto_clone 缺省必须是 True——它是 ② grant 停点的预授权闸，"
+        "翻回 False 会让装后新 run 一遇到 CANN 候选就停泊报人"
+    )

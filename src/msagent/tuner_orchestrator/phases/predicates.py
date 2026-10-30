@@ -126,6 +126,13 @@ def freeze_predicate_inputs(
         inputs["readmission_ban_enabled"] = bool(
             (resolved.get("tuning") or {}).get("candidate_readmission_ban", True)
         )
+        # ② grant 停点（10-30 晚拍板）的 config 冻结读点，同款单读点纪律。缺省
+        # 只在源头 resolve_e2e_config（② 拍板翻 True）——此处不补缺省：旧
+        # resolved.json 字段缺失＝未预授权（与 skill 判定面「字段缺失走第 3 条」
+        # 同口径），「新默认只对装后新 run 生效」＝缺省只在 config 源头实现
+        inputs["cann_auto_clone"] = bool(
+            (resolved.get("tuning") or {}).get("cann_auto_clone")
+        )
 
     # 环境事实（模型路径、工具、端口）由 env.preflight_check 查明后落盘，
     # 此处只读取——冻结输入一律来自产物，判定才可离线重放
@@ -240,7 +247,17 @@ def freeze_predicate_inputs(
             inputs["selected_has_source_path"] = bool(selected.get("source_path"))
             inputs["selected_shapes_count"] = len(selected.get("shapes_topn") or [])
             inputs["selected_source"] = selected.get("source")
+            # ② grant 停点的 CANN 标记面之一：排序阶段给 CANN 内置候选的
+            # needs_external_source 软标记（skill 第 3 步），与 source=cann 词表
+            # 值在判定侧互为备份——会话漏写标记不丢停点
+            inputs["selected_needs_external_source"] = bool(
+                selected.get("needs_external_source")
+            )
         inputs["non_operator_bottleneck"] = bool(hotspots.get("non_operator"))
+        # 真人回灌面（② grant 停点）：对话授权/拒绝须立即落盘进本轮
+        # hotspots.json 的 cann_clone_grant（granted/时间/原话摘要）——记录
+        # 在场＝已授权，跨轮轮值同样认（配置关了但先前轮授权落盘的不再问）
+        inputs["cann_clone_grant"] = hotspots.get("cann_clone_grant")
         if inputs["candidates_selected"]:
             # ③ 准入禁令（10-30 晚拍板）：正式阶段上一轮 rejected 的算子不得
             # 作为下一轮 selected。拒证读 run 级累积档案 state/rejected_ops.json
@@ -740,7 +757,21 @@ def phase_work_pending(inputs: dict[str, Any], required_kinds: tuple[str, ...]) 
 
 
 def _attribution(inputs: dict[str, Any]) -> Decision | None:
-    """ATTRIBUTION → OPERATOR_TUNING / CLOSE / DECIDE：AT-1~AT-6。"""
+    """ATTRIBUTION → OPERATOR_TUNING / CLOSE / DECIDE：AT-1~AT-7。"""
+    # ② grant 停点（10-30 晚拍板）的判定原料：待取源码的 CANN 候选认双信号
+    # ——needs_external_source 软标记（skill 第 3 步排序时标）或 source=cann
+    # 词表值，任一即认（会话漏写标记不丢停点）；两源任一即预授权：冻结面
+    # tuning.cann_auto_clone，或本轮 hotspots.json 已落盘的 cann_clone_grant
+    # （先前轮人工授权落盘的同样直接克隆、不再问）
+    cann_pending = not inputs.get("selected_has_source_path") and (
+        bool(inputs.get("selected_needs_external_source"))
+        or inputs.get("selected_source") == "cann"
+    )
+    grant_ok = (
+        not cann_pending
+        or bool(inputs.get("cann_auto_clone"))
+        or inputs.get("cann_clone_grant") is not None
+    )
     gates = {
         "AT-1": bool(inputs.get("hotspots_present"))
         and bool(inputs.get("hotspots_schema_ok")),
@@ -749,6 +780,7 @@ def _attribution(inputs: dict[str, Any]) -> Decision | None:
         "AT-4": bool(inputs.get("readmission_ok", True)),
         "AT-5": bool(inputs.get("selected_has_source_path")),
         "AT-6": int(inputs.get("selected_shapes_count") or 0) > 0,
+        "AT-7": grant_ok,
     }
     if not gates["AT-1"]:
         return None  # 归因仍在进行
@@ -781,10 +813,33 @@ def _attribution(inputs: dict[str, Any]) -> Decision | None:
                 f"（命中 {inputs.get('readmission_banned')}）——换候选重新归因"
             ),
         )
+    # 授权缺口停泊（② grant 停点）：机器面替代会话自觉——不拦则缺授权的
+    # CANN 候选会落进下面「候选不可用」分支被静默跳过烧掉（115 resume #6 撞
+    # cann_clone_grant 墙的正是此形态）。CANN 克隆授权＝全流程唯一确认点
+    # （窄义）：只对当前 selected（TOP1）问、只问授权这一件事、无重试
+    if gates["AT-3"] and not gates["AT-7"]:
+        return _blocked(
+            "BLOCKED_CANN_GRANT_MISSING",
+            inputs,
+            gates,
+            detail=(
+                "TOP1 是 CANN 内置候选（待取源码、无 source_path）而源码自动克隆"
+                "未预授权（resolved.json 的 tuning.cann_auto_clone 非 true）、本轮"
+                "hotspots.json 也无 cann_clone_grant 授权记录——停泊等真人。"
+                "授权：把决定落盘进本轮 hotspots.json 的 cann_clone_grant"
+                "（形态：granted/时间/原话摘要）后 resume --unblock；拒绝："
+                "把该候选标 blocked（拒因记录须含「已询问，用户拒绝/克隆失败」"
+                "或「预授权克隆失败」字样）、改选下一候选后 resume --unblock"
+            ),
+        )
     if all(gates.values()):
         return _decision(OPERATOR_TUNING, ExitReason.CANDIDATE_SELECTED, gates, inputs)
-    # 候选不可用 → 转次候选（本阶段自环）
+    # 候选不可用 → 转次候选（本阶段自环）；待取源码的 CANN 候选例外＝
+    # 授权已在手（预授权或已回灌）、源码获取在途，归因仍在进行——等会话
+    # 克隆落盘，不当不可用跳掉
     if gates["AT-3"] and not (gates["AT-5"] and gates["AT-6"]):
+        if cann_pending:
+            return None
         return _decision(ATTRIBUTION, ExitReason.NEXT_CANDIDATE, gates, inputs)
     return None
 

@@ -218,7 +218,10 @@ python3 -c "import json; r=json.load(open('baseline/resolved.json')); t=r.get('t
    （禁用 master），repo/branch/commit 记入 `scope.json`；克隆失败按第 4 条处理
 3. 未提供且未预授权（上方强制判定结果为 False/缺失）→ 向用户提出自动克隆选项：说明成本（仓库体积/网络/时长），
    `resolve_cann_version.py --remote` 匹配配套分支；交互模式问询并等待回答；
-   **禁止静默标记"待确认"后继续下一候选**
+   **禁止静默标记"待确认"后继续下一候选**；无人值守（无对话可问）时把候选照常标
+   `selected` 并保留 `needs_external_source: true` 留现场——编排机器判
+   `BLOCKED_CANN_GRANT_MISSING` 停泊报人，真人答复落盘 `cann_clone_grant`
+   （granted/时间/原话摘要）后 resume 续跑
 4. 用户拒绝 / 克隆失败 → 记录阻塞原因（须含"已询问，用户拒绝/克隆失败"或"预授权克隆失败"字样），
    候选标记 `blocked`，**转下一候选**（下一候选若仍是 CANN 类则同样在选中时处理）
 

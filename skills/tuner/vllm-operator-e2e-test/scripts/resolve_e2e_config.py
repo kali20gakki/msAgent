@@ -108,7 +108,12 @@ DEFAULT_TUNING_ARGS = {
     "accuracy_suite_error_codes": [],  # 套件自身错误退出码（#50 config 回退通道，如 [3]）：
                                      # plan 未声明 accuracy_suite_error_codes 时按此口径判
                                      # 套件自爆＝测量无效（不烧 edit_round 逼换机制）
-    "cann_auto_clone": False,       # G 阶段 TOP1 为 CANN 候选时自动克隆配套源码（预授权，免询问）
+    "cann_auto_clone": True,        # G 阶段 TOP1 为 CANN 候选时自动克隆配套源码（预授权，免询问）。
+                                     # ② grant 停点（10-30 拍板）默认翻 True：默认形态走源码获取时序
+                                     # 分支②直接克隆，无人值守不被 CANN 候选打断；置 false＝TOP1 撞
+                                     # CANN 时机器停泊报人（BLOCKED_CANN_GRANT_MISSING）等真人回灌
+                                     # hotspots.json 的 cann_clone_grant。缺省只在源头——旧 resolved.json
+                                     # 冻结面保持旧值，「新默认只对装后新 run 生效」由此实现
     "candidate_readmission_ban": True,  # ③ 准入禁令（10-30 拍板）：正式阶段上一轮 rejected 的
                                      # 算子不得作为下一轮 selected（env_or_build 拒因例外可复活）。
                                      # 默认开；调试期在 e2e_config.yaml tuning 节置 false 关掉
