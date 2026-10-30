@@ -771,7 +771,11 @@ def bound_verdict(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """落盘证据化的 Bound 判定。
 
     入：``context.task.params`` 需含 ``op``、``bound``、``evidence``、``confidence``；
-    支持 ``counter_evidence``、``round_no``。
+    支持 ``counter_evidence``、``channel``、``basis``、``round_no``。
+    ``channel`` 是判读通道（词表 ``msopprof``|``backup``，缺省 ``msopprof``
+    ＝旧盘兼容）：``backup`` 给 msopprof CLI 覆盖不了的算子留弹性判读路
+    （辩点 4 拍板：放宽弹性＋保留可审计），此时 ``basis``（判读引用的交付件
+    或 diagnose-* 文档）必填——通道选择与判读依据落盘可回放，审计不丢。
     出：产物为 ``round-N/tuning/<op>/bound.json``——OT-4 的输入。
 
     **无证据不得先猜瓶颈**：缺证据链或置信度即判失败，不落盘。落一份没有证据的判定
@@ -795,11 +799,35 @@ def bound_verdict(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
+    # 判读通道核（辩点 4 拍板：放宽弹性＋保留可审计）：msopprof 是缺省正路
+    # （bound_analyze 初筛），backup 给 CLI 覆盖不了的算子留弹性路——但通道
+    # 选择与判读依据必须落盘可回放。backup 而无 basis ＝只借了弹性没留审计
+    # 面，拒收并指路；basis 不做路径存在性核验（diagnose-* 文档在 skill 包内，
+    # 存在性核验会错杀文档引用——「可回放」＝声明与依据在盘上，事后查得到）。
+    channel = str(params.get("channel") or "msopprof")
+    if channel not in ("msopprof", "backup"):
+        return failed(
+            "判读通道不在词表（msopprof|backup）："
+            f"收到 {channel}——msopprof＝bound_analyze 初筛路（缺省），"
+            "backup＝CLI 覆盖不了该算子时的备用判读路——改用词表值后重提",
+            ERROR_CONTRACT,
+        )
+    basis = params.get("basis")
+    if channel == "backup" and not basis:
+        return failed(
+            "backup 通道的判读缺 basis——弹性判读必须留下依据：引用的交付件"
+            "（如 torch_npu profiler 交付件）或 diagnose-* 文档的哪一节，"
+            "带上 basis 后重提——通道选择与判读依据落盘可回放，审计不丢",
+            ERROR_CONTRACT,
+        )
+
     payload = {
         "bound": params["bound"],
         "evidence": params["evidence"],
         "confidence": params["confidence"],
         "counter_evidence": params.get("counter_evidence"),
+        "channel": channel,
+        "basis": basis,
     }
     from msagent.tuner_orchestrator.phases import op_machine as om
 
@@ -814,8 +842,12 @@ def bound_verdict(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     rel = path.relative_to(deps.run_dir).as_posix()
     return succeeded(
         artifacts=[artifact(rel, "op_bound")],
-        metrics={"bound": params["bound"], "confidence": params["confidence"]},
-        evidence=[{"path": rel, "fields": ["bound", "evidence", "confidence"]}],
+        metrics={
+            "bound": params["bound"],
+            "confidence": params["confidence"],
+            "channel": channel,
+        },
+        evidence=[{"path": rel, "fields": ["bound", "evidence", "channel", "basis"]}],
     )
 
 
@@ -1011,7 +1043,10 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 失配拒收指路重跑；程序性重提不推进纪元（刀三），不会误作废判读。
     # **只核「在场而陈旧」**：判读不在场归 OT-4 位置的判定（BOUND_ANALYSIS
     # 停留等判读），不在此越权；旧盘上的 bound.json 不带 prof_epoch 键也不核
-    # （判定侧的键控已兜住它们）
+    # （判定侧的键控已兜住它们）。
+    # 另核 backup 通道的依据面（辩点 4 拍板：放宽弹性＋保留可审计）：backup
+    # 判读必须有 basis。执行器侧已拦「backup 而无 basis」，这里是手写盘兜底
+    # ——绕过 op.bound_verdict 直写 bound.json 借弹性时，审计面不能跟着丢。
     bound_record = _read_json(tuning_base / "bound.json")
     if isinstance(bound_record, dict):
         recorded_epoch = bound_record.get("prof_epoch")
@@ -1027,6 +1062,15 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 '再 `run_tool(tool_name="bound_verdict", tool_args={"bound": '
                 '..., "evidence": ..., "confidence": ...})` 落新判读，'
                 "本条拒绝即消除",
+                ERROR_CONTRACT,
+            )
+        if bound_record.get("channel") == "backup" and not bound_record.get("basis"):
+            return failed(
+                "Bound 判读走的是 backup 通道但没有 basis——弹性判读必须留下"
+                "依据（引用的交付件或 diagnose-* 文档的哪一节）。补齐依据"
+                '重落：`run_tool(tool_name="bound_verdict", tool_args='
+                '{"bound": ..., "evidence": ..., "confidence": ..., '
+                '"channel": "backup", "basis": ...})`，本条拒绝即消除',
                 ERROR_CONTRACT,
             )
 

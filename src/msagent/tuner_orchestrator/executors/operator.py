@@ -978,7 +978,10 @@ def bound_analyze(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not msprof_dir.is_dir():
         return failed(
             f"msOpProf 采集目录不存在：{msprof_dir}——Bound 初筛需要指标 CSV"
-            "——先跑 op.msopprof 生成指标 CSV 后重提",
+            "——先跑 op.msopprof 生成指标 CSV 后重提；该算子 msopprof CLI 覆盖"
+            "不了（如通信算子无 PipeUtilization CSV）时走 backup 弹性判读路："
+            "自己采集（如 torch_npu profiler）或引用 skill 的 diagnose-* 文档"
+            '判读，用 bound_verdict 带 channel="backup" 与 basis 落盘',
             ERROR_CONTRACT,
         )
 

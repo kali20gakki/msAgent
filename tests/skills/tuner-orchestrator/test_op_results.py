@@ -993,8 +993,12 @@ def test_plan_accepts_the_output_at_the_acceptance_dir(tmp_path):
 # ------------------------------------------------- bound 纪元（刀三）
 
 
-def _bound_verdict_task(run_dir: Path):
-    """跑一次 ``op.bound_verdict``：判读落盘并盖当前采集纪元戳（⑥b）。"""
+def _bound_verdict_task(run_dir: Path, **params):
+    """跑一次 ``op.bound_verdict``：判读落盘并盖当前采集纪元戳（⑥b）。
+
+    ``params`` 透传任务参数（channel/basis 等）——辩点 4 的通道面用例
+    在此补通道声明与依据。
+    """
     from msagent.tuner_orchestrator.executors import proposal
     from msagent.tuner_orchestrator.executors.base import ExecutorDeps
     from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
@@ -1007,6 +1011,7 @@ def _bound_verdict_task(run_dir: Path):
             "bound": "memory_bound",
             "evidence": "PipeUtilization 读数：AI Core 利用率 12%、带宽 88%",
             "confidence": 0.8,
+            **params,
         },
     )
     deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
@@ -1064,6 +1069,74 @@ def test_a_collect_args_change_stales_the_bound_verdict(tmp_path):
     )
     assert result.ok, result.error
     assert recorded != om.plan_epoch(tuning)
+
+
+# ------------------------------------------------- 判读通道面（辩点 4 拍板）
+#
+# 真机 1.95 hcom_allReduce：11.5% 头名是通信算子，torch_npu profiler 通道
+# 无 PipeUtilization*.csv——op.bound_analyze 只认 msopprof CLI 形态，3 连败
+# 烧尽 BOUND_ANALYZE_BUDGET 后 blocked「一直挂」。skill 原有的弹性分支（无
+# CSV 走 diagnose-* 参考判读）在编排下变成硬通道＝能力面静默收窄。拍板＝放宽
+# 弹性＋保留可审计：backup 通道放开，通道选择与判读依据必须落盘可回放。
+
+
+def test_a_backup_channel_verdict_lands_with_its_basis_on_disk(tmp_path):
+    """辩点 4 验收②（审计回放面）：backup 弹性判读落盘时通道选择与判读
+    依据随判读一起在 bound.json 上——事后读盘就能对出「这条结论是从哪条
+    通道、凭哪份依据来的」，审计面不丢。"""
+    result, run_dir = plan_task(tmp_path, msopprof_args=["--kernel-name", OP])
+    assert result.ok, result.error
+    verdict = _bound_verdict_task(
+        run_dir,
+        channel="backup",
+        basis=(
+            "torch_npu profiler 交付件：hcom_allReduce 跨卡通信占比 62%；"
+            "diagnose-bandwidth.md「通信算子」节"
+        ),
+    )
+    assert verdict.ok, verdict.error
+    assert verdict.metrics["channel"] == "backup"
+    tuning = run_dir / "round-1" / "tuning" / OP
+    recorded = json.loads((tuning / "bound.json").read_text(encoding="utf-8"))
+    # 审计回放三件：结论、通道、依据——与纪元章一起在同一份盘上
+    assert recorded["bound"] == "memory_bound"
+    assert recorded["channel"] == "backup"
+    assert "hcom_allReduce" in recorded["basis"]
+    assert recorded["prof_epoch"] == om.plan_epoch(tuning)
+
+
+def test_a_backup_verdict_without_a_basis_is_refused(tmp_path):
+    """只借弹性不留审计面＝拒收：backup 通道必须带 basis（引用的交付件或
+    diagnose-* 文档哪一节）——没有依据的弹性判读回到「没人能反驳的结论」，
+    正是四要素纪律要拦的形态。"""
+    result, run_dir = plan_task(tmp_path, msopprof_args=["--kernel-name", OP])
+    assert result.ok, result.error
+    verdict = _bound_verdict_task(run_dir, channel="backup")
+    assert verdict.ok is False
+    assert "basis" in (verdict.error or "")
+
+
+def test_a_channel_outside_the_vocabulary_is_refused(tmp_path):
+    """通道取封闭词表而非自由字符串：词表外的值说明提案方在自造通道名，
+    落盘了审计面也读不懂——拒收并指回词表。"""
+    result, run_dir = plan_task(tmp_path, msopprof_args=["--kernel-name", OP])
+    assert result.ok, result.error
+    verdict = _bound_verdict_task(run_dir, channel="凭感觉")
+    assert verdict.ok is False
+    assert "词表" in (verdict.error or "")
+
+
+def test_a_verdict_without_a_channel_defaults_to_msopprof(tmp_path):
+    """不带 channel 的判读按 msopprof 正路落账——旧形态调用与旧盘兼容，
+    落盘补记缺省通道，审计面照样读得出通道。"""
+    result, run_dir = plan_task(tmp_path, msopprof_args=["--kernel-name", OP])
+    assert result.ok, result.error
+    verdict = _bound_verdict_task(run_dir)
+    assert verdict.ok, verdict.error
+    recorded = json.loads(
+        (run_dir / "round-1" / "tuning" / OP / "bound.json").read_text(encoding="utf-8")
+    )
+    assert recorded["channel"] == "msopprof"
 
 
 def test_plan_carries_the_epoch_when_the_collect_basis_is_unchanged(tmp_path):

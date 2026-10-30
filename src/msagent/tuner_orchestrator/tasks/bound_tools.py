@@ -111,11 +111,16 @@ class BoundTools:
         evidence: str,
         confidence: float,
         counter_evidence: str | None = None,
+        channel: str = "msopprof",
+        basis: str | None = None,
     ) -> dict[str, Any]:
         """落盘证据化的 Bound 判读（内容归 agent，核验与落盘归机器）。
 
         入：``bound`` 结论、``evidence`` 证据链、``confidence`` 置信度、
-        ``counter_evidence`` 反证（可缺）。四要素由 ``op.bound_verdict``
+        ``counter_evidence`` 反证（可缺）、``channel`` 判读通道（缺省
+        ``msopprof``＝初筛路；``backup``＝CLI 覆盖不了该算子时的弹性
+        判读路，此时 ``basis`` 必填——依据落盘可回放，辩点 4 拍板：
+        放宽弹性＋保留可审计）。四要素与通道契约由 ``op.bound_verdict``
         执行器核齐才落盘——缺了会被它拒收并说明（无证据不得先猜瓶颈：
         一份没有证据的判定比不落更糟，OT-4 会放行它而整条调优路线就
         建立在一个没人能反驳的结论上）。落盘盖当前采集纪元戳（⑥b）。
@@ -126,6 +131,8 @@ class BoundTools:
             "evidence": evidence,
             "confidence": confidence,
             "counter_evidence": counter_evidence,
+            "channel": channel,
+            "basis": basis,
         }
         try:
             return self._trigger("verdict", self._verdict_params, params)
@@ -189,7 +196,11 @@ class BoundTools:
             return self._refusal(
                 f"本会话 bound_analyze 已用 {self._used} 次（上限 {self._budget}）",
                 "初筛预算耗尽——初筛是确定性的，复用产物里的结论即可；"
-                "要新初筛先经 op.plan 换采集参数（纪元变即必真跑、账重起）",
+                "要新初筛先经 op.plan 换采集参数（纪元变即必真跑、账重起）。"
+                "msopprof CLI 覆盖不了该算子（如通信算子无 PipeUtilization "
+                "CSV）时不烧初筛预算：走 backup 弹性判读路——自己采集或引用 "
+                "skill 的 diagnose-* 文档判读，用 bound_verdict 带 "
+                "channel=\"backup\" 与 basis 落盘",
                 reason="budget",
             )
 

@@ -163,6 +163,11 @@ def _bound_verdict_description() -> str:
         "落盘证据化的 Bound 判读（⑥a：判读内容归你，核验与落盘归控制面）。"
         "四要素缺一会被拒收——无证据不得先猜瓶颈：一份没有证据的判定比不落"
         "更糟，后面整条调优路线会建立在一个没人能反驳的结论上。\n"
+        "channel 选判读通道（缺省 msopprof＝bound_analyze 初筛路）：msopprof "
+        "CLI 覆盖不了该算子（如通信算子无 PipeUtilization CSV）时走 backup "
+        "弹性判读路——自己采集（如 torch_npu profiler）或引用 skill 的 "
+        "diagnose-* 文档判读，basis 必填（引用的交付件或文档哪一节）。"
+        "通道选择与判读依据随判读落盘可回放——审计面不丢。\n"
         "落盘自动盖当前采集纪元戳：真换了采集参数（或工程树）重提 op.plan 后"
         "旧判读才过期，提交时被按纪元失配拒收——须在新交付件上重新初筛"
         "（bound_analyze）与本判读；采集参数没变的程序性重提不推进纪元，判读"
@@ -184,6 +189,18 @@ class _BoundVerdictArgs(BaseModel):
     confidence: float = Field(description="置信度，0 到 1")
     counter_evidence: str | None = Field(
         default=None, description="反证或不支持该结论的观测；没有可不给"
+    )
+    channel: str = Field(
+        default="msopprof",
+        description="判读通道：msopprof＝bound_analyze 初筛路（缺省）；"
+        "backup＝CLI 覆盖不了该算子时的弹性判读路（自己采集或引用 "
+        "diagnose-* 文档）",
+    )
+    basis: str | None = Field(
+        default=None,
+        description="判读依据——backup 通道必填：引用的交付件（如 "
+        "torch_npu profiler 交付件）或 diagnose-* 文档的哪一节，"
+        "随判读落盘供审计回放",
     )
 
 

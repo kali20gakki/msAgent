@@ -1188,3 +1188,75 @@ def test_edit_allows_a_diff_that_landed_after_the_measured_one(deps, repo):
     _stamp_readings(deps, repo, edit_round=2)
     result = _edit(deps, edit_round=2)
     assert result.ok, result.error
+
+
+# ------------------------------------------------- Bound 判读的通道面（辩点 4）
+#
+# 真机 1.95 hcom_allReduce：头名通信算子无 PipeUtilization*.csv，
+# op.bound_analyze 只认 msopprof CLI 形态——3 连败烧尽预算后 blocked「一直
+# 挂」。拍板＝放宽弹性＋保留可审计：backup 弹性判读合法化，提交门改核
+# 「依据可回放」而非「规定形态」。本节钉门的两半。
+
+
+def _write_bound_verdict(deps: ExecutorDeps, record: dict) -> None:
+    """入：``deps``、``record`` 判读记录。出：手写盘一份 bound.json。
+
+    直写盘绕过 ``op.bound_verdict`` 执行器——门侧兜底用例需要这个形态。
+    """
+    import json
+
+    path = deps.run_dir / "round-1" / "tuning" / "demo_op" / "bound.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+
+
+def test_edit_gate_accepts_a_backup_channel_verdict_with_a_basis(deps, repo):
+    """辩点 4 验收①（hcom_allReduce 形态）：备用通道＋弹性判读合法过提交门。
+
+    门核「依据可回放」而非「规定形态」——backup 判读带着 basis 在盘上，
+    提交不再因「不是 msopprof 初筛形态」拒收。此前这条路的终点是预算
+    烧尽 blocked；现在判读归 agent、审计归盘，路通。
+    """
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    _stamp_readings(deps, repo)
+    _write_bound_verdict(
+        deps,
+        {
+            "bound": "communication_bound",
+            "evidence": "torch_npu profiler 交付件：hcom_allReduce 跨卡通信占比 62%",
+            "confidence": 0.7,
+            "channel": "backup",
+            "basis": "diagnose-bandwidth.md「通信算子」节",
+        },
+    )
+
+    result = _edit(deps, variable="通信算子")
+    assert result.ok, result.error
+
+
+def test_edit_gate_refuses_a_hand_written_backup_verdict_without_a_basis(
+    deps, repo,
+):
+    """手写盘兜底：绕过执行器直写 bound.json 借 backup 弹性时，审计面不能
+    跟着丢——执行器侧已拦「backup 而无 basis」，这里是门的第二道。"""
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    _stamp_readings(deps, repo)
+    _write_bound_verdict(
+        deps,
+        {
+            "bound": "communication_bound",
+            "evidence": "torch_npu profiler 交付件：跨卡通信占比 62%",
+            "confidence": 0.7,
+            "channel": "backup",
+        },
+    )
+
+    result = _edit(deps, variable="通信算子")
+    assert not result.ok
+    assert result.error_class == ERROR_CONTRACT
+    assert "basis" in (result.error or "")
+    assert "backup" in (result.error or "")
