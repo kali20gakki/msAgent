@@ -228,3 +228,123 @@ def test_baseline_schema_error_blocks(make_run):
     verdict = decision.evaluate_from_root(root, {})
     assert verdict.action == "blocked"
     assert any("bench_lock" in err for err in verdict.derived_state["schema_errors"])
+
+
+# ------------------------------------------ 池耗尽＝整体停（10-30 拍板）
+#
+# 拍板语义：候选池耗尽＝本轮扫描干净收工（stop_exhausted 正常终止，状态落档
+# 不占卡）；「从头开始再来一轮」由外层重新起 run。修的两处「停不干净」：
+# 全弃选扫描（零 E2E 轮）误报 blocked；中途池干读的是过期计数、空勘无上限。
+# 两者共同根因：弃选链不落 round-N.json（aborted 轮无轮文件），产物侧判据
+# 读不到真值，只能走 exhausted_entry 运行期事实注入（机器迁移历史）。
+
+
+def test_exhausted_entry_zero_rounds_stops_clean(make_run):
+    """全弃选扫描＝零 E2E 轮＝零 round-N.json：入口事实判 stop_exhausted 正常
+    收工，而非 blocked 误报（真机 1.95 现役零 E2E 形态一旦池干即中招）。"""
+    root = make_run({})  # 弃选链不落轮文件，产物侧只剩基线
+    verdict = decision.evaluate_from_root(root, {}, exhausted_entry=True)
+    assert verdict.action == "stop_exhausted"
+    assert verdict.is_blocked is False
+    assert verdict.derived_state["rounds_completed"] == 0
+    assert "外层" in verdict.reason
+
+
+def test_zero_rounds_without_entry_fact_stays_blocked(make_run):
+    """同一语料不传入口事实＝人工补跑/旧语义：照旧 blocked——差分回归保真。"""
+    root = make_run({})
+    verdict = decision.evaluate_from_root(root, {})
+    assert verdict.action == "blocked"
+    # 旧实现同一语料同样 blocked：缺陷不在"判错"，而在停不干净＋文案指错方向
+    _, payload = run_legacy(root)
+    assert payload["action"] == "blocked"
+
+
+def test_exhausted_entry_midway_dry_stops_instead_of_continue(make_run):
+    """中途池干：上一 done 轮的 candidates_remaining 是旧池时代的过期数——
+    换候选即换轮，弃选链全落 aborted 轮不进 done，旧判据读它误判 continue、
+    空勘白烧无上限（done 不增 → 无进展/轮数上限永不触发）。"""
+    rounds = {
+        1: make_round(
+            1, action="keep", candidates_remaining=2, effective_commit="c1"
+        ),
+        2: make_round(2, status="aborted", action=None, candidates_remaining=0),
+    }
+    root = make_run(rounds)
+    # 修前：最新 done 轮（round-1）remaining=2 → continue——真值读不到
+    assert decision.evaluate_from_root(root, {}).action == "continue"
+    # 修后：入口事实优先于产物侧过期判据
+    verdict = decision.evaluate_from_root(root, {}, exhausted_entry=True)
+    assert verdict.action == "stop_exhausted"
+
+
+def test_exhausted_entry_keeps_rollback_prefix(make_run):
+    """待回退轮撞上池干：先回退再停——rollback_then_ 前缀语义照旧，
+    坏改动不留在生效态上收工。"""
+    rounds = {
+        1: make_round(1, action="keep", effective_commit="c1"),
+        2: make_round(2, gain_last=-3.0, candidates_remaining=5, action=None),
+    }
+    root = make_run(rounds)
+    verdict = decision.evaluate_from_root(
+        root, {"max_rounds": 20}, exhausted_entry=True
+    )
+    assert verdict.round_directive["directive"] == "rollback"
+    assert verdict.action == "rollback_then_stop_exhausted"
+    # 修前同一语料：remaining=5 → 先回退再续勘（过期判据）
+    assert decision.evaluate_from_root(
+        root, {"max_rounds": 20}
+    ).action == "rollback_then_continue"
+
+
+def test_exhausted_entry_does_not_override_goal(make_run):
+    """优先级 ① 在 ③ 前：池干但目标已达＝成功收工 stop_goal_reached，
+    不是耗尽停——池干不应吞掉已经拿到的成果。"""
+    rounds = {1: make_round(1, action="keep", effective_commit="c1")}
+    root = make_run(rounds)
+    verdict = decision.evaluate_from_root(
+        root, {"goal_throughput_pct": 1}, exhausted_entry=True
+    )
+    assert verdict.action == "stop_goal_reached"
+
+
+def test_exhausted_entry_zero_rounds_schema_corrupt_still_blocks(make_run):
+    """入口事实不是免死金牌：轮产物损坏＝真异常（前置检查在前），照旧 blocked
+    ——干涸终态的豁免只认"零轮目录"，不认"有轮但坏了"。"""
+    root = make_run({2: None})
+    verdict = decision.evaluate_from_root(root, {}, exhausted_entry=True)
+    assert verdict.action == "blocked"
+
+
+def _carried_round(root, no: int) -> None:
+    """弃选轮的真实落盘形态：结转只写 hotspots.json，round-N.json 从不存在。"""
+    d = root / f"round-{no}"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "hotspots.json").write_text('{"candidates": []}', encoding="utf-8")
+
+
+def test_exhausted_entry_carried_shape_stops_clean(make_run):
+    """真机全弃选扫描的落盘形：每个被拒轮只有 hotspots.json、无 round-N.json。
+    修前 collect 把「目录在、文件缺」与「写坏」同罪标损坏轮，前置② blocked
+    抢在 done 空检查之前——整体停根本走不到；修后入口事实豁免"缺文件"。"""
+    root = make_run({})
+    _carried_round(root, 1)
+    _carried_round(root, 2)
+    # 修前形态：前置② 误拦（盘面无法区分"弃选轮"与"写盘被杀"，缺省按损坏处理）
+    assert decision.evaluate_from_root(root, {}).action == "blocked"
+    verdict = decision.evaluate_from_root(root, {}, exhausted_entry=True)
+    assert verdict.action == "stop_exhausted"
+    assert verdict.derived_state["rounds_completed"] == 0
+
+
+def test_exhausted_entry_midway_carried_shape_stops(make_run):
+    """中途池干真机形：E2E 轮有轮文件、其后弃选轮只有 hotspots.json——
+    豁免前置②后落到候选枯竭判据，上一 done 轮的过期 remaining 不再顶门。"""
+    root = make_run(
+        {1: make_round(1, action="keep", candidates_remaining=2, effective_commit="c1")}
+    )
+    _carried_round(root, 2)
+    _carried_round(root, 3)
+    assert decision.evaluate_from_root(root, {}).action == "blocked"  # 修前：误拦
+    verdict = decision.evaluate_from_root(root, {}, exhausted_entry=True)
+    assert verdict.action == "stop_exhausted"

@@ -233,6 +233,36 @@ class PhaseMachine:
         )
         self.advance(decision)
 
+    def decide_entry_exhausted(self) -> bool:
+        """本次居留在 DECIDE 的入口是否为候选池耗尽（ATTRIBUTION 的拒尽迁入）。
+
+        供 freeze 注入 ``exhausted_entry`` 运行期事实（10-30 拍板「候选池耗尽＝
+        整体停」）。倒查迁移历史找**本次居留段的入口迁移**（迁入 DECIDE 的那条），
+        两条回流不改写入口事实、跳过不认：
+
+        - ``BLOCKED → DECIDE``（unblock 回流）：阻塞前是哪条入口就是哪条；
+        - ``ROLLBACK → DECIDE``（rolled_back 弹回）：rollback_then_stop_exhausted
+          先回退再重判，DECIDE↔ROLLBACK 对踢防重是设计（decide.evaluate 的
+          state_write 非幂等），只认最近一条入口会丢耗尽事实——停退化成续勘。
+
+        history 随 state/phase.json 全量落盘，resume 后查询照常成立。
+        当前相位非 DECIDE 时恒 False。
+        """
+        if self.state.phase != pm.DECIDE:
+            return False
+        for entry in reversed(self.state.history):
+            if entry.get("to") != pm.DECIDE:
+                continue  # DECIDE → X 出口迁移，往前找迁入
+            if entry.get("from") == pm.BLOCKED:
+                continue  # unblock 回流：不改写入口事实
+            if (
+                entry.get("from") == pm.ROLLBACK
+                and entry.get("reason") == pm.ExitReason.ROLLED_BACK
+            ):
+                continue  # ROLLBACK 弹回：同一居留段判定重跑，入口事实沿用
+            return entry.get("reason") == pm.ExitReason.CANDIDATES_EXHAUSTED
+        return False
+
     # ------------------------------------------------------------ 内部
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:

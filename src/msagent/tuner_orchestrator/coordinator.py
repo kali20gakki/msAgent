@@ -507,6 +507,10 @@ class Coordinator:
                 # 否决后随轮转出池，永久不可再选——不结转则下轮 agent 从头
                 # 归因可能重提名同候选，再否决再提名，轮烧在循环上）
                 pm.ExitReason.REJECT_CRITIC,
+                # 正负号路由（e5edb50）拒掉的负收益候选同属"烧掉一个"：不结转
+                # 则拒后账本不落新轮，agent 重选刚被拒的候选再测一轮负收益——
+                # 装机后一直没跑过该分支，本批补齐
+                pm.ExitReason.REJECT_NON_POSITIVE,
             )
         ):
             self._carry_candidates_forward(
@@ -1367,6 +1371,11 @@ class Coordinator:
             "env_blocking": self._env_blocking(),
             "effective_undecidable": self._effective_undecidable(),
         }
+        if phase == pm.DECIDE:
+            # 池耗尽入口事实（10-30 拍板「候选池耗尽＝整体停」）：判定库靠它区分
+            # 「弃选链干涸」与「产物缺失」。弃选轮不落 round-N.json，产物侧无从
+            # 推导——只能从机器迁移历史倒查注入
+            extra["exhausted_entry"] = self.machine.decide_entry_exhausted()
         if phase in handlers.MIXED_PHASES:
             # **只并入规划器要用的那几项，不并子状态机的门禁字段。**
             # 两者对同一个判断（如 comparison_present）各有一份来源：阶段级 OT 门禁

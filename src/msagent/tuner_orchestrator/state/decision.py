@@ -123,6 +123,16 @@ class EvalInputs:
     schema_errors: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     baseline_missing: bool = False
+    # 池耗尽入口事实（10-30 拍板「候选池耗尽＝整体停」）：本次 DECIDE 是否经
+    # ATTRIBUTION 的 CANDIDATES_EXHAUSTED 迁入。运行期事实，由编排层 freeze 从
+    # 机器迁移历史注入（随 state/phase.json 持久、resume 后仍在）；弃选链不落
+    # round-N.json，产物侧无从推导。人工补跑判定不传＝False＝判据照旧走产物
+    exhausted_entry: bool = False
+    # 「目录在、round-N.json 缺」的轮号。编排器时代弃选轮的落盘形正是它：
+    # 结转只写 hotspots.json（aborted 轮无轮文件），E2E 轮才有 round-N.json。
+    # 与「写了但读不出」（写盘中断/损坏）区分开——池耗尽入口据它豁免"缺文件"，
+    # 真损坏不在豁免面内。缺省空 + 入口事实缺省 False ⇒ 旧语义逐字节不变
+    json_less_rounds: tuple[int, ...] = ()
     root: str = ""
 
 
@@ -168,7 +178,9 @@ def _load_json(path: Path) -> tuple[dict | None, str | None]:
         return None, f"{path}: {exc}"
 
 
-def collect(root: Path, cli_params: dict | None = None) -> EvalInputs:
+def collect(
+    root: Path, cli_params: dict | None = None, *, exhausted_entry: bool = False
+) -> EvalInputs:
     """扫描产物目录，产出冻结的判定输入。
 
     这是**唯一的 IO 入口**：按轮号数字排序（修复缺陷①）、记录损坏轮与最大轮号
@@ -197,6 +209,7 @@ def collect(root: Path, cli_params: dict | None = None) -> EvalInputs:
 
     rounds: list[RoundData] = []
     corrupt: list[int] = []
+    json_less: list[int] = []
     all_round_nos: list[int] = []
 
     entries = sorted(root.iterdir(), key=lambda p: p.name) if root.is_dir() else []
@@ -216,6 +229,11 @@ def collect(root: Path, cli_params: dict | None = None) -> EvalInputs:
         if data is None:
             # 文件不可读（JSON 语法错误 / 权限 / 写盘中断）→ 记为损坏轮
             corrupt.append(round_no)
+            if not (entry / f"{entry.name}.json").is_file():
+                # 目录在、文件缺：编排器时代弃选轮就是这个形态（结转只写
+                # hotspots.json）——分记入 json_less。缺省仍按损坏轮处理（写盘
+                # 被杀与弃选轮盘面无法区分），池耗尽入口事实才是豁免的开关
+                json_less.append(round_no)
             schema_errors.append(f"{rel} 不可读：{load_error}")
             continue
 
@@ -248,6 +266,8 @@ def collect(root: Path, cli_params: dict | None = None) -> EvalInputs:
         schema_errors=tuple(schema_errors),
         warnings=tuple(warnings),
         baseline_missing=baseline_missing,
+        exhausted_entry=exhausted_entry,
+        json_less_rounds=tuple(sorted(json_less)),
         root=str(root),
     )
 
@@ -374,6 +394,14 @@ def evaluate(inputs: EvalInputs) -> Verdict:
     if (
         inputs.latest_round_no is not None
         and inputs.latest_round_no in inputs.corrupt_rounds
+        and not (
+            # 池耗尽入口的豁免（10-30 拍板「候选池耗尽＝整体停」）：弃选链结转
+            # 只写 hotspots.json，「最新轮目录在、round-N.json 缺」是干涸前的
+            # 正常形态，不是写盘被杀。只豁免「缺文件」——文件在而解析/schema
+            # 不过的真损坏照拦：干涸终态不产生轮文件，出了坏文件另属异常
+            inputs.exhausted_entry
+            and inputs.latest_round_no in inputs.json_less_rounds
+        )
     ):
         n = inputs.latest_round_no
         return _blocked(
@@ -387,10 +415,28 @@ def evaluate(inputs: EvalInputs) -> Verdict:
     if inputs.baseline is None or inputs.baseline_missing:
         return _blocked("baseline/baseline.json 缺失、不可读或 schema 不合法", inputs)
 
-    # 无任何可判定的轮 → blocked。注意"轮目录存在"不等于"轮可判定"：
-    # aborted 轮与 schema 不合法轮都不计入 done。
+    # 无任何可判定的轮 → 两种：弃选扫描的干涸终态，或真产物问题。
     done = _completed(inputs.rounds)
     if not done:
+        # 池耗尽入口 + 零 E2E 轮＝合法的干涸终态（10-30 拍板「候选池耗尽＝
+        # 整体停」）：全弃选扫描里被拒候选换轮即弃、不落 round-N.json，产物侧
+        # 只剩零轮目录——按"产物缺失"停车会把停不干净伪装成待修盘面，且
+        # blocked 文案指错方向（轮既不缺失、schema 也合法）。真机 1.95 现役
+        # 即此形态：零 E2E 轮，池一旦干涸只能停在这条误报上
+        if inputs.exhausted_entry:
+            return Verdict(
+                action="stop_exhausted",
+                reason=(
+                    "候选池耗尽（弃选链干涸，零 E2E 轮）：整体停、正常收工；"
+                    "从头开始再来一轮由外层重新起 run（10-30 拍板）"
+                ),
+                derived_state={
+                    "rounds_found": len(inputs.rounds),
+                    "rounds_completed": 0,
+                },
+                warnings=inputs.warnings,
+            )
+        # 非池耗尽入口的零可判轮＝真异常（产物缺失/损坏），宁可停车交人工
         return _blocked(
             "无任何已完成复测的轮（round-N.json 缺失或 schema 不合法）", inputs
         )
@@ -561,8 +607,20 @@ def evaluate(inputs: EvalInputs) -> Verdict:
         )
 
     # ③ 候选枯竭：最新轮归因后无可落地候选。
-    # 判据严格等于 0（数组写法已在 schema 层折算为长度）；字段缺失时 schema
-    # 已拦为 blocked——旧实现因该字段非必填而使本条**永不触发**，循环空转到轮数上限。
+    # 池耗尽入口（10-30 拍板「候选池耗尽＝整体停」）：中途干涸时上一 done 轮的
+    # candidates_remaining 是旧池时代的过期数——换候选即换轮，弃选链全落
+    # aborted 轮、不进 done，按旧判据会把干涸误判成 continue，空勘白烧无上限。
+    # 整体停交外层再起：环境没变时重勘无所获；生效态变了时，done 轮的 keep
+    # 本就会在 continue 层重新采集——池干时重勘不产生新信息
+    if inputs.exhausted_entry:
+        return finish(
+            prefix + "stop_exhausted",
+            "本轮归因后无可落地候选（候选池耗尽，弃选链干涸）：整体停，"
+            "从头再来一轮由外层重新起 run（10-30 拍板）",
+        )
+    # E2E 入口的判据照旧：本轮自身候选池的剩余数——判据严格等于 0（数组写法
+    # 已在 schema 层折算为长度）；字段缺失时 schema 已拦为 blocked——旧实现因
+    # 该字段非必填而使本条**永不触发**，循环空转到轮数上限。
     remaining, _ = schema.normalize_candidates_remaining(
         latest.raw.get("candidates_remaining")
     )
@@ -609,9 +667,13 @@ def evaluate(inputs: EvalInputs) -> Verdict:
     )
 
 
-def evaluate_from_root(root: Path, cli_params: dict | None = None) -> Verdict:
+def evaluate_from_root(
+    root: Path, cli_params: dict | None = None, *, exhausted_entry: bool = False
+) -> Verdict:
     """便利函数 = :func:`collect` + :func:`evaluate`，供 CLI 壳子调用。
 
-    入：``root`` 产物根目录、``cli_params`` 同 :func:`collect`。出：:class:`Verdict`。
+    入：``root`` 产物根目录、``cli_params`` 同 :func:`collect`、
+    ``exhausted_entry`` 池耗尽入口事实（编排器 decide 执行器注入，10-30 拍板；
+    人工补跑不传＝判据走产物侧旧语义）。出：:class:`Verdict`。
     """
-    return evaluate(collect(root, cli_params))
+    return evaluate(collect(root, cli_params, exhausted_entry=exhausted_entry))

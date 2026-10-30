@@ -316,3 +316,66 @@ def test_phase_state_roundtrip():
     assert restored.phase == pm.DECIDE
     assert restored.round_no == 3
     assert restored.history == state.history
+
+
+# ------------------------------------------------ 池耗尽入口事实（10-30 拍板）
+#
+# 「候选池耗尽＝整体停」的运行期事实：本次居留在 DECIDE 的入口是否为
+# ATTRIBUTION 的拒尽迁入。弃选链不落 round-N.json，判定库无法从产物推导，
+# 只能由 freeze 从迁移历史注入——查询法的正确性是整条管道的地基。
+
+
+def _at_decide_via(reason: str, *, from_phase: str = pm.ATTRIBUTION) -> PhaseMachine:
+    """入：``reason`` 迁入理由、``from_phase`` 来源阶段。出：刚迁入 DECIDE 的机器。"""
+    machine = PhaseMachine(PhaseState(phase=from_phase))
+    machine.advance(Decision(target=pm.DECIDE, reason=reason))
+    return machine
+
+
+def test_exhausted_entry_true_when_attribution_reports_exhaustion():
+    """AT 拒尽迁入 DECIDE：查询为真——这是判定库区分干涸终态与产物缺失的依据。"""
+    machine = _at_decide_via(pm.ExitReason.CANDIDATES_EXHAUSTED)
+    assert machine.decide_entry_exhausted() is True
+
+
+def test_exhausted_entry_false_for_normal_e2e_entry():
+    """正常 E2E 测完迁入（measured）：查询为假——池没干，判定照旧走产物判据。"""
+    machine = _at_decide_via(pm.ExitReason.MEASURED, from_phase=pm.E2E_VALIDATE)
+    assert machine.decide_entry_exhausted() is False
+
+
+def test_exhausted_entry_false_outside_decide():
+    """非 DECIDE 相位恒假：入口事实只描述 DECIDE 居留段，离开即失效。"""
+    machine = _at_decide_via(pm.ExitReason.CANDIDATES_EXHAUSTED)
+    machine.advance(Decision(target=pm.PROFILE, reason=pm.ExitReason.KEEP_CONTINUE))
+    assert machine.decide_entry_exhausted() is False
+
+
+def test_exhausted_entry_survives_blocked_roundtrip():
+    """BLOCKED → DECIDE 回流（unblock）不改写入口事实：阻塞是停车不是重入。"""
+    machine = _at_decide_via(pm.ExitReason.CANDIDATES_EXHAUSTED)
+    machine.advance(Decision(target=pm.BLOCKED, reason="decide_gate_missing"))
+    machine.unblock(detail="人工解除后重判")
+    assert machine.phase == pm.DECIDE
+    assert machine.decide_entry_exhausted() is True
+
+
+def test_exhausted_entry_survives_rollback_bounce():
+    """ROLLBACK 弹回（rollback_then_stop_exhausted 先回退再停）不丢耗尽事实。
+
+    弹回后入口理由变 rolled_back——只认最近一条迁入会把「停」判回「续勘」，
+    空勘白烧无上限（1.95 现役零 E2E 形态的真机风险）。
+    """
+    machine = _at_decide_via(pm.ExitReason.CANDIDATES_EXHAUSTED)
+    machine.advance(
+        Decision(target=pm.ROLLBACK, reason=pm.ExitReason.ROLLBACK_CONTINUE)
+    )
+    machine.advance(Decision(target=pm.DECIDE, reason=pm.ExitReason.ROLLED_BACK))
+    assert machine.decide_entry_exhausted() is True
+
+
+def test_exhausted_entry_survives_resume_replay():
+    """history 随 state/phase.json 全量落盘：resume 重建的机器查询照常成立。"""
+    machine = _at_decide_via(pm.ExitReason.CANDIDATES_EXHAUSTED)
+    restored = PhaseMachine(PhaseState.from_dict(machine.state.to_dict()))
+    assert restored.decide_entry_exhausted() is True

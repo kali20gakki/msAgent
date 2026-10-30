@@ -1046,6 +1046,39 @@ def test_decide_persists_blocked_verdict_as_success(tmp_path):
     assert (deps.run_dir / "state" / "verdict-1.json").is_file()
 
 
+def test_decide_exhausted_entry_zero_rounds_stops(tmp_path):
+    """池耗尽入口事实随任务参数传入：全弃选扫描（零 E2E 轮）判 stop_exhausted
+    正常收工，而非 blocked 误报「产物缺失」（10-30 拍板「候选池耗尽＝整体停」）。
+    """
+    from msagent.tuner_orchestrator.executors import decide
+
+    deps = make_deps(tmp_path)
+    write_json(
+        deps.run_dir / "baseline" / "baseline.json",
+        {"throughput_median": 100.0, "bench_lock": {"seed": 0}},
+    )
+    result = decide.evaluate(
+        make_context("decide.evaluate", {"round_no": 1, "exhausted_entry": True}),
+        deps,
+    )
+    assert result.ok
+    assert result.metrics["action"] == "stop_exhausted"
+
+
+def test_decide_without_entry_fact_zero_rounds_still_blocks(tmp_path):
+    """同一语料不传入口事实＝人工补跑路径＝旧语义 blocked：差分回归面不动。"""
+    from msagent.tuner_orchestrator.executors import decide
+
+    deps = make_deps(tmp_path)
+    write_json(
+        deps.run_dir / "baseline" / "baseline.json",
+        {"throughput_median": 100.0, "bench_lock": {"seed": 0}},
+    )
+    result = decide.evaluate(make_context("decide.evaluate", {"round_no": 1}), deps)
+    assert result.ok
+    assert result.metrics["action"] == "blocked"
+
+
 # ---------------------------------------------------------------- rollback
 
 

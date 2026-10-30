@@ -737,6 +737,24 @@ def test_decide_plans_once(tmp_path):
     context.store.close()
 
 
+def test_decide_passes_exhausted_entry_from_frozen_inputs(tmp_path):
+    """池耗尽入口事实随规划进任务参数：freeze 注入 → 执行器透传判定库
+    （10-30 拍板「候选池耗尽＝整体停」）。"""
+    context = make_plan_context(tmp_path, pm.DECIDE, inputs={"exhausted_entry": True})
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "decide.evaluate"
+    assert task.params["exhausted_entry"] is True
+
+
+def test_decide_defaults_exhausted_entry_when_not_injected(tmp_path):
+    """冻结面没有该键时缺省 False：人工补跑/未注入路径＝旧语义。"""
+    context = make_plan_context(tmp_path, pm.DECIDE, params={"max_rounds": 20})
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.params["exhausted_entry"] is False
+
+
 def test_rollback_declares_code_and_service_effects(tmp_path):
     """回退会改动代码与服务，故声明相应资源与副作用，确保不与度量并发。"""
     context = make_plan_context(tmp_path, pm.ROLLBACK, params={"repo_dir": "/repo"})
@@ -1554,6 +1572,112 @@ def test_all_candidates_rejected_lets_attribution_report_exhaustion(tmp_path):
         assert coordinator.machine.phase == pm.DECIDE
         entry = coordinator.machine.state.history[-1]
         assert entry["reason"] == pm.ExitReason.CANDIDATES_EXHAUSTED
+    finally:
+        coordinator.close()
+
+
+def test_non_positive_reject_carries_candidates_too(tmp_path):
+    """正负号路由（10-30 复装）的拒也结转候选账本：REJECT_NON_POSITIVE 不在
+    触发元组的话，拒后账本不落新轮，下轮 agent 从头归因可能重选刚被拒的
+    候选、再测一轮负收益。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        _write_tuning_result(coordinator.run_dir, op_speedup_pct=-1.713)
+        coordinator.tick()  # 净收益 ≤ 0 → 拒 → 换轮结转
+        assert coordinator.machine.phase == pm.ATTRIBUTION
+        assert coordinator.machine.round_no == 2
+        carried = json.loads(
+            (coordinator.run_dir / "round-2" / "hotspots.json").read_text("utf-8")
+        )
+        [rejected] = [c for c in carried["candidates"] if c["op"] == "demo_op"]
+        assert rejected["status"] == "exhausted"
+        assert rejected["rejected_in_round"] == 1
+        assert rejected["reject_reason"] == "reject_non_positive"
+        [pending] = [c for c in carried["candidates"] if c["op"] == "other_op"]
+        assert pending["status"] == "pending"
+    finally:
+        coordinator.close()
+
+
+def test_decide_freeze_injects_exhausted_entry(tmp_path):
+    """池耗尽入口从机器迁移历史注入 DECIDE 冻结面：弃选链不落 round-N.json，
+    判定库无法从产物推导——运行期事实只能走 freeze 通道（10-30 拍板
+    「候选池耗尽＝整体停」）。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(
+            coordinator.run_dir,
+            candidates=[
+                {
+                    "op": "demo_op",
+                    "source": "vllm-ascend",
+                    "dsl": "triton",
+                    "status": "selected",
+                    "score_pct": 13.3,
+                    "source_path": "/src/demo.py",
+                    "shapes_topn": [["8,157", "int64"]],
+                }
+            ],
+        )
+        _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
+        coordinator.tick()  # 拒 → 换轮结转，池里只剩 exhausted（pending=0）
+        coordinator.tick()  # AT 判耗尽 → DECIDE
+        assert coordinator.machine.phase == pm.DECIDE
+        frozen = coordinator._freeze(pm.DECIDE, coordinator.machine.round_no)
+        assert frozen["exhausted_entry"] is True
+        # 正常 E2E 入口对照：measured 迁入不为真，判定照旧走产物侧判据
+        coordinator.machine.state.history.append(
+            {"from": pm.E2E_VALIDATE, "to": pm.DECIDE, "reason": pm.ExitReason.MEASURED}
+        )
+        frozen = coordinator._freeze(pm.DECIDE, coordinator.machine.round_no)
+        assert frozen["exhausted_entry"] is False
+    finally:
+        coordinator.close()
+
+
+def test_exhausted_entry_stops_the_run_cleanly(tmp_path):
+    """池干 → DECIDE 判 stop_exhausted → CLOSE 正常收工（10-30 拍板）。
+
+    全弃选扫描＝零 E2E 轮＝零 round-N.json：修前 done 空只能 blocked 误报
+    「无任何已完成复测的轮」，run 停在待修盘面上；修后整体停、stop_reason
+    落档，外层重新起 run。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(
+            coordinator.run_dir,
+            candidates=[
+                {
+                    "op": "demo_op",
+                    "source": "vllm-ascend",
+                    "dsl": "triton",
+                    "status": "selected",
+                    "score_pct": 13.3,
+                    "source_path": "/src/demo.py",
+                    "shapes_topn": [["8,157", "int64"]],
+                }
+            ],
+        )
+        _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
+        coordinator.tick()  # 拒 → 换轮结转，pending=0
+        coordinator.tick()  # AT 判耗尽 → DECIDE
+        assert coordinator.machine.phase == pm.DECIDE
+        # 判定库要对比锚点：干涸停也走基线完整性检查
+        (coordinator.run_dir / "baseline").mkdir(exist_ok=True)
+        (coordinator.run_dir / "baseline" / "baseline.json").write_text(
+            json.dumps({"throughput_median": 100.0, "bench_lock": {"seed": 0}}),
+            encoding="utf-8",
+        )
+        for _ in range(3):
+            if coordinator.machine.phase == pm.CLOSE:
+                break
+            coordinator.tick()
+        assert coordinator.machine.phase == pm.CLOSE
+        assert coordinator.machine.state.stop_reason == pm.ExitReason.STOP_EXHAUSTED
     finally:
         coordinator.close()
 

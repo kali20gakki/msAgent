@@ -34,7 +34,9 @@ def evaluate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """计算本轮判定。
 
     入：``context.task.params`` 支持 ``max_rounds``（轮次上限）、``target_gain_pct``
-    （目标收益）、``round_no``（判定结果的落盘序号），以及判定库接受的其余口径参数。
+    （目标收益）、``round_no``（判定结果的落盘序号）、``exhausted_entry``（池耗尽
+    入口事实，10-30 拍板「候选池耗尽＝整体停」的运行期注入，见
+    ``machine.decide_entry_exhausted``），以及判定库接受的其余口径参数。
     出：成功时产物为 ``state/verdict-N.json``，指标含判定动作、指令与理由；
     产物缺失或损坏导致判定无法进行时，判定库返回 ``blocked``，此处仍按成功落盘
     （阻塞是有效结论，须留痕），由阶段谓词据 ``action`` 决定进入阻塞态。
@@ -45,11 +47,15 @@ def evaluate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     cli_params = {
         key: value
         for key, value in params.items()
-        if key not in ("round_no", "resolved")
+        if key not in ("round_no", "resolved", "exhausted_entry")
     }
+    # 池耗尽入口事实不是口径参数：单独传给判定库，不随 cli_params 外泄进口径回显
+    exhausted_entry = bool(params.get("exhausted_entry"))
 
     try:
-        verdict = decision.evaluate_from_root(deps.run_dir, cli_params)
+        verdict = decision.evaluate_from_root(
+            deps.run_dir, cli_params, exhausted_entry=exhausted_entry
+        )
     except Exception as exc:  # 判定库对损坏产物已有处置，此处只兜住意外
         return failed(
             f"判定执行失败：{type(exc).__name__}: {exc}"

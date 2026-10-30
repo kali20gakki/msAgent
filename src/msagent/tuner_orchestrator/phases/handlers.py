@@ -894,6 +894,10 @@ def _decide(context: PlanContext) -> list[Task]:
                     "round_no": context.round_no,
                     "max_rounds": context.params.get("max_rounds"),
                     "target_gain_pct": context.params.get("target_gain_pct"),
+                    # 池耗尽入口事实（10-30 拍板「候选池耗尽＝整体停」）：freeze
+                    # 从机器迁移历史注入、执行器透传判定库；不落产物、不进口径
+                    # 参数——人工补跑路径不经过这里＝缺省 False＝差分回归不动
+                    "exhausted_entry": bool(context.inputs.get("exhausted_entry")),
                 },
                 side_effects=["state_write"],
             )
