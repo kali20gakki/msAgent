@@ -3106,6 +3106,195 @@ def test_a_lost_baseline_reading_dials_back_to_remeasure_without_touching_the_ed
     assert resets == [{"from": om.CRITIC_GATE, "to": om.OP_BASELINE}]
 
 
+def test_a_drifted_remeasure_archives_rounds_and_reverts_the_edit(tmp_path):
+    """2b 基线漂移防御（10-30 晚拍板）：同口径重采对不上 ±5% → 拨回重验。
+
+    ``_reset_on_baseline_loss`` 的「只重测、轮次不动」让旧轮 delta 静默换分母
+    ——跨态除法（1.95 r004：重采 729.288 vs 消费过的 630.674，+15.6% 分母
+    虚高，+21.555% 的账悬空）。漂移拨回沿用口径拨回的破坏性处置＝重验制：
+    回退编辑、归档旧轮、edit_round 归 1——旧读数不对新尺入账，agent 在新尺
+    下重走编辑轮；跨态除法结构上无从发生（归档后旧 after_us 不在场）。
+    """
+    tree = tmp_path / "vllm-ascend"
+    tree.mkdir()
+    (tree / "untracked_helper.py").write_text("x = 1\n", encoding="utf-8")
+
+    run_dir = seed(tmp_path, op_state=om.CANDIDATE_EDIT, plan=PLAN_WITH_BENCH)
+    _baseline_done(run_dir)
+    tuning = run_dir / "round-1" / "tuning" / OP
+    # 同口径重采：次新 42.5 → 最新 48.9（+15.1% > 5%）；旧轮消费的分母是 42.5
+    _write(
+        tuning / "baseline" / "baseline_event_20261021T020000Z.json",
+        {"op": OP, "variant": "baseline", "kernel_avg_us": 48.9},
+    )
+    rounds = tuning / "rounds" / "1"
+    rounds.mkdir(parents=True)
+    (rounds / "patch.diff").write_text("diff --git a/x.py b/x.py\n", encoding="utf-8")
+    _write(
+        rounds / "edit.json",
+        {"tree": str(tree), "untracked_not_in_diff": ["untracked_helper.py"]},
+    )
+    _write(
+        rounds / "perf.json",
+        {
+            "measured": True,
+            "variant": "round1",
+            "timing": 40.0,
+            "baseline_us": 42.5,
+            "after_us": 40.0,
+            "speedup_pct": 5.88,
+            "delta_pct": -5.88,
+            "in_noise": False,
+        },
+    )
+
+    scripts = FakeGitScripts(tree)
+    coordinator = coordinator_for(run_dir, scripts=scripts)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001 —— 拨回发生在冻结前
+        state = coordinator._read_op_state(1)  # noqa: SLF001
+        assert facts["op_state"] == om.OP_BASELINE
+        assert state["op_state"] == om.OP_BASELINE
+        assert state["edit_round"] == 1 and state["profile_retries"] == 0
+        # 重验制：旧轮归档、编辑回退——旧读数不对新尺入账
+        assert not (tuning / "rounds").is_dir()
+        archived = list(tuning.glob("rounds-*"))
+        assert archived and (archived[0] / "1" / "perf.json").is_file()
+        assert "checkout -- ." in scripts.git
+        assert not (tree / "untracked_helper.py").exists()
+        payload = coordinator.store.events(event_type="op_baseline_drift_reset")[-1][
+            "payload"
+        ]
+        # 三方读数与最大偏差入事件——漂移拨回的「为什么」不靠现场对账
+        assert payload["readings"]["new_us"] == 48.9
+        assert payload["readings"]["previous_us"] == 42.5
+        assert payload["readings"]["consumed_us"] == [42.5]
+        assert payload["deviation_pct"] > om.BASELINE_DRIFT_PCT
+        assert payload["edit_reverted"].startswith("已按记录回退")
+        assert payload["rounds_archived"]
+        # 幂等：拨回后停在 OP_BASELINE，第二个 tick 不再记第二笔
+        coordinator._op_facts(1)  # noqa: SLF001
+        assert len(coordinator.store.events(event_type="op_baseline_drift_reset")) == 1
+    finally:
+        coordinator.close()
+
+
+def test_a_reconciled_ruler_does_not_refire_on_later_rounds(tmp_path):
+    """已对过账的读数不拿「次新文件」面反复触发——拨回不删旧读数文件。
+
+    没有这层对账（事件里的 new_us），新轮在新尺下落账的每个 tick 都会把旧
+    文件（42.5）对当前尺（48.9）再判一次漂移：拨回→归档→新编辑→落账→又
+    拨回……自环烧预算，候选永远走不进编辑态。
+    """
+    run_dir = seed(tmp_path, op_state=om.CANDIDATE_EDIT, plan=PLAN_WITH_BENCH)
+    _baseline_done(run_dir)
+    tuning = run_dir / "round-1" / "tuning" / OP
+    _write(
+        tuning / "baseline" / "baseline_event_20261021T020000Z.json",
+        {"op": OP, "variant": "baseline", "kernel_avg_us": 48.9},
+    )
+    rounds = tuning / "rounds" / "1"
+    rounds.mkdir(parents=True)
+    _write(
+        rounds / "perf.json",
+        {"measured": True, "baseline_us": 42.5, "after_us": 40.0, "variant": "round1"},
+    )
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._op_facts(1)  # noqa: SLF001 —— 第一笔拨回（漂移坐实）
+        assert len(coordinator.store.events(event_type="op_baseline_drift_reset")) == 1
+        # agent 在新尺下重走编辑轮：状态回到 CANDIDATE_EDIT、新轮消费 48.9
+        _write(
+            run_dir / "state" / "op-r1.json",
+            {"op_state": om.CANDIDATE_EDIT, "edit_round": 1, "profile_retries": 0},
+        )
+        _write(
+            tuning / "rounds" / "1" / "perf.json",
+            {"measured": True, "baseline_us": 48.9, "after_us": 46.0, "variant": "round1"},
+        )
+        facts = coordinator._op_facts(1)  # noqa: SLF001 —— 第二 tick：不得再拨
+        assert facts["op_state"] == om.CANDIDATE_EDIT
+        assert len(coordinator.store.events(event_type="op_baseline_drift_reset")) == 1
+    finally:
+        coordinator.close()
+
+
+def test_a_drift_is_caught_from_the_consumed_ledger_alone(tmp_path):
+    """丢失重测后旧读数文件不在——消费账（perf.json 的 baseline_us）独自承重。
+
+    r004 的真实形状：baseline/ 只剩重采的新读数，旧的那把尺只剩各轮消费过的
+    分母记录。次新文件面缺席时对账退化两方（新读数 vs 消费账），照拦。
+    """
+    run_dir = seed(tmp_path, op_state=om.CANDIDATE_EDIT, plan=PLAN_WITH_BENCH)
+    _baseline_done(run_dir)
+    tuning = run_dir / "round-1" / "tuning" / OP
+    # 丢失重测：旧读数文件清掉、只留新读数（scope/plan 口径不动——口径面归
+    # caliber 拨回管，此处只测读数面）
+    shutil.rmtree(tuning / "baseline")
+    _write(
+        tuning / "baseline" / "baseline_event_20261021T020000Z.json",
+        {"op": OP, "variant": "baseline", "kernel_avg_us": 48.9},
+    )
+    rounds = tuning / "rounds" / "1"
+    rounds.mkdir(parents=True)
+    _write(
+        rounds / "perf.json",
+        {"measured": True, "baseline_us": 42.5, "after_us": 40.0, "variant": "round1"},
+    )
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_state"] == om.OP_BASELINE
+        payload = coordinator.store.events(event_type="op_baseline_drift_reset")[-1][
+            "payload"
+        ]
+        assert payload["readings"]["previous_us"] is None
+        assert payload["readings"]["consumed_us"] == [42.5]
+    finally:
+        coordinator.close()
+
+
+def test_a_stable_baseline_never_dials_back(tmp_path):
+    """尺没动不拨——带内重采（42.5 → 43.5，+2.4% < 5%）与消费账一致照常走。"""
+    run_dir = seed(tmp_path, op_state=om.CANDIDATE_EDIT, plan=PLAN_WITH_BENCH)
+    _baseline_done(run_dir)
+    tuning = run_dir / "round-1" / "tuning" / OP
+    _write(
+        tuning / "baseline" / "baseline_event_20261021T020000Z.json",
+        {"op": OP, "variant": "baseline", "kernel_avg_us": 43.5},
+    )
+    rounds = tuning / "rounds" / "1"
+    rounds.mkdir(parents=True)
+    _write(
+        rounds / "perf.json",
+        {"measured": True, "baseline_us": 42.5, "after_us": 40.0, "variant": "round1"},
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_state"] == om.CANDIDATE_EDIT
+        assert not coordinator.store.events(event_type="op_baseline_drift_reset")
+    finally:
+        coordinator.close()
+
+
+def test_a_first_baseline_without_rounds_has_nothing_to_reconcile(tmp_path):
+    """头一次建基线（无轮次消费、无次新读数）＝对账无从谈起：None 面、不拨。"""
+    run_dir = seed(tmp_path, op_state=om.CANDIDATE_EDIT, plan=PLAN_WITH_BENCH)
+    _baseline_done(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_state"] == om.CANDIDATE_EDIT
+        assert not coordinator.store.events(event_type="op_baseline_drift_reset")
+        tuning = run_dir / "round-1" / "tuning" / OP
+        assert om.baseline_drift_state(tuning) is None
+    finally:
+        coordinator.close()
+
+
 def test_a_lost_round_measurement_dials_back_to_a_new_edit(tmp_path):
     """OP_REVIEW 的当轮读数丢失（rounds/ 整棵没了）→ 拨回 CANDIDATE_EDIT 重提案。
 

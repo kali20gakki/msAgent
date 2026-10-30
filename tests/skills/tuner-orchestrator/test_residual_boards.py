@@ -142,7 +142,10 @@ def _build_board(
         {
             "measured": True,
             "speedup_pct": 5.0,
-            "baseline_us": 100.0,
+            # 消费分母须与盘上的基线读数同值（真实机器形态：perf.json 的
+            # baseline_us 由 round_timings 从 baseline/ 现读——2b 漂移对账
+            # 的消费账面读它，随手写一个不符值会被拨回当真漂移拦下）
+            "baseline_us": 42.5,
             "after_us": 95.0,
             "measured_diff_sha256": stamp,
         },

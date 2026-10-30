@@ -1974,6 +1974,11 @@ class Coordinator:
         # 预算。两个拨回都只改子状态、不动现场，理由见各自身
         state = self._reset_on_baseline_loss(round_no, state, plan, scope, tuning_dir)
         state = self._reset_on_edit_loss(round_no, state, tuning_dir)
+        # 基线漂移三方对账（2b，10-30 晚拍板）：同口径重采落了新读数、而既有轮次
+        # 消费过的分母对不上 ±5%——旧轮的 delta 换了分母，速度读数是运气不是事实。
+        # 触发点在 op.baseline 采集侧、不在 critic_gate（漂移是量尺的事，等收益
+        # 判定再看已经晚了）。详见 _reset_on_baseline_drift 自身
+        state = self._reset_on_baseline_drift(round_no, state, tuning_dir)
 
         # 量具身份与连败账（#51）：纯内容键——plan 全文摘要＋benchmark_files
         # 文件指纹（``om.bench_failure_state``，与投影 ``_pending`` 同一取数口）。
@@ -2235,6 +2240,74 @@ class Coordinator:
         self.store.append_event(
             "op_baseline_loss_reset",
             {"from": previous, "to": om.OP_BASELINE},
+            phase=pm.OPERATOR_TUNING,
+            round_no=round_no,
+        )
+        return state
+
+    def _reset_on_baseline_drift(
+        self, round_no: int, state: dict[str, Any], tuning_dir: Any
+    ) -> dict[str, Any]:
+        """基线读数漂移即拨回重验（``_op_facts`` 冻结前调用；2b 基线漂移防御）。
+
+        三方对账（``om.baseline_drift_state``：当前读数 vs 次新读数 vs 各轮
+        perf.json 消费过的分母，±5% 任一面超线）＝同口径重采出的却是另一把尺。
+        ``_reset_on_baseline_loss`` 的处置是「只拨回重测、轮次计数不动，delta
+        因基线换了新文件自然重算」——重算出的正是拍板明令禁止的**跨态除法**：
+        旧轮的 after_us 出自旧尺的时代，除以新基线后速度读数是分母的运气而不是
+        改动的事实（1.95 r004：重采 729.288 vs 消费过的 630.674，+15.6% 分母
+        虚高，+21.555% 的账因此悬空）。故沿用口径拨回的破坏性处置＝**重验制**：
+        回退本轮编辑、旧轮整体归档、``edit_round`` 归 1——旧读数不对新尺入账，
+        agent 在新尺下重走编辑轮；跨态除法结构上无从发生（归档后旧 after_us
+        不在场）。**判定与拨回都在采集侧、不在 critic_gate**：漂移是量尺的事，
+        等收益判定再看已经晚了。
+
+        已对过账的读数（``op_baseline_drift_reset`` 事件里的 ``new_us``）不再拿
+        它的「次新文件」面反复触发——拨回不删旧读数文件，没有这层对账，新轮在
+        新尺下落账的每个 tick 都会再拨一次，候选永远走不进编辑态。
+
+        REJECT/ACCEPT 不翻案（理由同口径拨回）；OP_BASELINE 不拨——消费侧的
+        轮账归档只有在建好基线之后的态里才有意义。
+        """
+        from msagent.tuner_orchestrator.phases import op_machine as om
+
+        if state.get("op_state") in (om.OP_BASELINE, om.ACCEPT, om.REJECT):
+            return state
+        reconciled = [
+            ((row.get("payload") or {}).get("readings") or {}).get("new_us")
+            for row in self.store.events(event_type="op_baseline_drift_reset")
+        ]
+        drift = om.baseline_drift_state(tuning_dir, reconciled)
+        if drift is None or not drift["drift"]:
+            return state
+        previous = state.get("op_state")
+        edit_round = int(state.get("edit_round") or 1)
+        revert_note = self._revert_round_edit(tuning_dir, edit_round)
+        archive_note = self._archive_rounds(tuning_dir)
+        state["op_state"] = om.OP_BASELINE
+        state["edit_round"] = 1
+        state["profile_retries"] = 0
+        self._write_op_state(round_no, state)
+        # 事件命名与 op_caliber_reset / op_baseline_loss_reset 并列；三方读数与
+        # 最大偏差一并入 payload——漂移拨回的「为什么」不该靠现场对账才能知道
+        payload: dict[str, Any] = {
+            "from": previous,
+            "to": om.OP_BASELINE,
+            "edit_round": 1,
+            "readings": {
+                "new_us": drift["new_us"],
+                "previous_us": drift["previous_us"],
+                "consumed_us": drift["consumed_us"],
+            },
+            "deviation_pct": drift["deviation_pct"],
+        }
+        if revert_note:
+            payload["edit_reverted"] = revert_note
+        if archive_note:
+            payload["rounds_archived"] = archive_note
+        self.store.append_event(
+            "op_baseline_drift_reset",
+            payload,
             phase=pm.OPERATOR_TUNING,
             round_no=round_no,
         )

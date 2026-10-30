@@ -355,6 +355,31 @@ RESULT_TIMING_FIELD = "kernel_avg_us"
 # 噪声带：带内的变化既不算收益也不算劣化。与停止准则脚本的默认值一致。
 DEFAULT_NOISE_BAND_PCT = 5.0
 
+# 基线漂移对账阈值（2b 基线漂移防御，10-30 晚拍板）：同口径下基线读数对不上
+# 这个量，既有轮次的 delta 就换了分母——速度读数是分母的运气而不是改动的事实
+# （1.95 r004：729.288 vs 消费过的 630.674，+15.6% 分母虚高）。量级与噪声带
+# 同值，与「盯新仪器基线 ±5%」的盯守口径一致
+BASELINE_DRIFT_PCT = 5.0
+
+
+def _latest_results(directory: Any, prefix: str, count: int = 1) -> list[Any]:
+    """入：``directory`` 结果目录、``prefix`` 文件名前缀（即 variant）、``count``
+    要的份数。出：最新 ``count`` 份 result JSON 的路径，最新者在末尾。
+
+    按文件名排序取尾部——``result_saver`` 的文件名里带 UTC 时间戳，故字典序即
+    时间序。``perf.json`` 那个轻量标记不在此列（它不是 result，没有计时字段）。
+    漂移对账要「最新与次新」两份，取数纪律仍单源于此——不另写一份排序逻辑。
+    """
+    try:
+        if not directory.is_dir():
+            return []
+        files = sorted(
+            p for p in directory.glob(f"{prefix}_*.json") if p.stat().st_size > 0
+        )
+    except OSError:
+        return []
+    return files[-count:] if count > 0 else []
+
 
 def _latest_result(directory: Any, prefix: str) -> Any | None:
     """入：``directory`` 结果目录、``prefix`` 文件名前缀（即 variant）。
@@ -363,14 +388,7 @@ def _latest_result(directory: Any, prefix: str) -> Any | None:
     按文件名排序取最后一个——``result_saver`` 的文件名里带 UTC 时间戳，故字典序即
     时间序。``perf.json`` 那个轻量标记不在此列（它不是 result，没有计时字段）。
     """
-    try:
-        if not directory.is_dir():
-            return None
-        files = sorted(
-            p for p in directory.glob(f"{prefix}_*.json") if p.stat().st_size > 0
-        )
-    except OSError:
-        return None
+    files = _latest_results(directory, prefix, 1)
     return files[-1] if files else None
 
 
@@ -414,6 +432,68 @@ def read_timing(path: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value) if value > 0 else None
+
+
+def baseline_drift_state(
+    tuning_dir: Any, reconciled_us: Any = None
+) -> dict[str, Any] | None:
+    """2b 基线漂移防御的三方对账面（协调器 ``_reset_on_baseline_drift`` 调）。
+
+    入：``tuning_dir`` 算子产物目录、``reconciled_us`` 已对过账的新读数集合
+    （过去的 ``op_baseline_drift_reset`` 事件里记的 ``new_us``——拨回过一次的读数
+    不再拿它的旧文件面反复触发）。出：``{"new_us", "previous_us", "consumed_us",
+    "deviation_pct", "drift"}``；凑不出任何一对可比的两方时为 None（只有一份读
+    数、也没消费过读数的轮次＝头一次建基线，对账无从谈起）。
+
+    三方＝①``baseline/`` 最新读数（当前这把尺）、②同一目录次新读数（上一把尺
+    ——result 文件带时间戳累积在盘）、③各编辑轮 ``rounds/<N>/perf.json`` 落的
+    ``baseline_us``（**各轮 delta 实际除过的分母**——消费账；丢失重测后旧读数
+    文件不在了它还在）。当前读数对任一方相对偏差超 ``BASELINE_DRIFT_PCT`` 即
+    drift：新读数对旧轮是另一把尺，旧轮的 after_us 除以它＝跨态除法（拍板明令
+    禁止）。③是承重面——②（上把尺）已入 ``reconciled_us`` 对过账就跳过，否则
+    拨回后它永久留着、每 tick 都再触发；①对③天然自愈（拨回归档轮次后消费账清
+    空，新轮消费的就是当前尺）。
+
+    偏差分母取双方较小者：对称且偏保守（同一对读数从哪个方向看都是同一个触发
+    判定，不会因哪边当分母而漏报）。
+    """
+    from pathlib import Path
+
+    base = Path(tuning_dir)
+    files = _latest_results(base / "baseline", "baseline", 2)
+    new_us = read_timing(files[-1]) if files else None
+    previous_us = read_timing(files[0]) if len(files) > 1 else None
+    consumed: list[float] = []
+    rounds_dir = base / "rounds"
+    if rounds_dir.is_dir():
+        for perf_path in sorted(rounds_dir.glob("*/perf.json")):
+            value = (_json(perf_path) or {}).get("baseline_us")
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and value > 0
+            ):
+                consumed.append(float(value))
+    if new_us is None:
+        return None
+    reconciled = {
+        float(v)
+        for v in (reconciled_us or ())
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    }
+    others: list[float] = list(consumed)
+    if previous_us is not None and new_us not in reconciled:
+        others.append(previous_us)
+    if not others:
+        return None
+    deviation = max(abs(new_us - v) / min(new_us, v) * 100.0 for v in others)
+    return {
+        "new_us": new_us,
+        "previous_us": previous_us,
+        "consumed_us": consumed,
+        "deviation_pct": deviation,
+        "drift": deviation > BASELINE_DRIFT_PCT,
+    }
 
 
 def timing_delta(
