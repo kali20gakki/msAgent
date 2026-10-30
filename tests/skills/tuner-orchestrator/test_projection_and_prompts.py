@@ -311,6 +311,50 @@ def test_carried_env_or_build_rejection_renders_the_failure_tail(tmp_path):
     assert "benchmark_files" in text
 
 
+def test_carried_under_threshold_renders_reading_and_revival_guide(tmp_path):
+    """杠下降级条目渲染实测读数与 patch 定位＋复活指引（2a 杠下不丢档）。
+
+    基线失真误杀的甄别（115 serial 28：+10.318% 被漂移基线毙掉）靠的就是
+    条目里这组数字——读数不在渲染面＝不存在，复活判断无从谈起。
+    """
+    hotspots = {
+        "round": 2,
+        "non_operator": False,
+        "candidates": [
+            {
+                "op": "demo_op",
+                "source": "vllm-ascend",
+                "dsl": "triton",
+                "status": "under_threshold",
+                "score_pct": 11.5,
+                "rejected_in_round": 1,
+                "reject_reason": "reject_below_threshold",
+                "reject_facts": {
+                    "speedup_pct": 10.318,
+                    "baseline_us": 630.674,
+                    "after_us": 565.601,
+                    "edit_round": 2,
+                    "patch": "round-1/tuning/demo_op/rounds/2/patch.diff",
+                },
+                "source_path": "/src/demo.py",
+                "shapes_topn": [["8,157", "int64"]],
+            }
+        ],
+    }
+    run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots, round_no=2)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    assert proj.candidates[0]["reject_facts"]["speedup_pct"] == 10.318
+    text = render_role(proj, "analyst")
+    assert "under_threshold" in text
+    assert "第 1 轮调优后被拒：reject_below_threshold" in text
+    assert "实测 10.318%" in text
+    assert "基线 630.674µs → 改后 565.601µs" in text
+    assert "patch 在 round-1/tuning/demo_op/rounds/2/patch.diff" in text
+    # 复活配方随渲染给出：基线重建/占比变化/新 shape 即新证据
+    assert "基线重建" in text
+    assert "可直接 select 复活重测" in text
+
+
 def test_pending_proposal_renders_the_gauge_window():
     """量具自爆窗的等待项（#51）：说破「自爆非判决」、带失败末行与修法。
 

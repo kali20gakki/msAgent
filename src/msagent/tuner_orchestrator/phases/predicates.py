@@ -225,7 +225,15 @@ def freeze_predicate_inputs(
             # 「候选移去终审后池已空」（后者该走 CANDIDATES_EXHAUSTED 而非
             # 空转等一个不会回来的 selected）
             if c.get("status")
-            in ("blocked", "exhausted", "qualified_pending_review")
+            in (
+                "blocked",
+                "exhausted",
+                "qualified_pending_review",
+                # 2a 杠下不丢档：under_threshold（杠下降级）同样非活——复活走
+                # 归因重新提名（新条目或重选，AT-4 豁免放行），不是把降级条目
+                # 当活候选空等；池全杠下照样走 CANDIDATES_EXHAUSTED
+                "under_threshold",
+            )
         )
         selected = next((c for c in candidates if c.get("status") == "selected"), None)
         if selected:
@@ -238,10 +246,14 @@ def freeze_predicate_inputs(
             # 作为下一轮 selected。拒证读 run 级累积档案 state/rejected_ops.json
             # ——池条目的拒因会被 agent 重新归因的整池重写覆盖、历史轮留档又是
             # 拒绝前的 selected 形态，都拿不到跨轮拒证，故档案由结转单点累积
-            # （_carry_candidates_forward 唯一写、本处唯一读）。例外
-            # env_or_build 拒因（拒因在案机器可判：现场修好后这类候选该能复活，
-            # #51 的 reject_detail 尾行正是复活判断素材）；弧内 attempt 在
-            # op_machine 层自环、不经 AT 门，天然不在禁令面内
+            # （_carry_candidates_forward 唯一写、本处唯一读）。例外两类拒因
+            # 可复活：env_or_build（拒因在案机器可判：现场修好后这类候选该能
+            # 复活，#51 的 reject_detail 尾行正是复活判断素材）与
+            # below_threshold（2a 杠下不丢档：杠下＝「测过不达杠」非判死，可能
+            # 是基线失真的误杀——115 serial 28 同款；读数与 patch 定位随档案
+            # reject_facts 留，基线重建/占比变化/新 shape 即新证据，复活归归因
+            # 会话判断。读面豁免对旧档案追溯生效：升级前烧掉的杠下候选自动解锁）。
+            # 弧内 attempt 在 op_machine 层自环、不经 AT 门，天然不在禁令面内
             archive = _json_or_none(run_dir / "state" / "rejected_ops.json") or {}
             rejected_reason = {
                 str(op): str((entry or {}).get("reason") or "")
@@ -252,7 +264,11 @@ def freeze_predicate_inputs(
                 op
                 for op in inputs["candidates_selected"]
                 if rejected_reason.get(op)
-                and rejected_reason[op] != ExitReason.REJECT_ENV_OR_BUILD
+                and rejected_reason[op]
+                not in (
+                    ExitReason.REJECT_ENV_OR_BUILD,
+                    ExitReason.REJECT_BELOW_THRESHOLD,
+                )
             ]
             inputs["readmission_banned"] = banned
             inputs["readmission_ok"] = not (

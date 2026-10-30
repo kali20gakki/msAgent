@@ -569,8 +569,11 @@ class Coordinator:
         ``reason`` 拒绝原因（随候选入档，agent 读池时看得见"它为什么躺这儿"）。
         出：无。新轮落 ``round-{to_round}/hotspots.json`` 并登记；旧轮原样留档。
 
-        标记用词表内的 ``exhausted``（试过、不再入池），附 ``rejected_in_round`` /
-        ``reject_reason``。其余候选原样照搬——locate 补过的 ``source_path`` /
+        标记用词表内状态，附 ``rejected_in_round`` / ``reject_reason``：杠下
+        （``REJECT_BELOW_THRESHOLD``）降级 ``under_threshold``——「测过、收益
+        不达杠」非判死，读数与 patch 定位随条目留档（2a 杠下不丢档，
+        ``reject_facts``）、AT-4 读面豁免可复活；其余拒因照旧 ``exhausted``
+        （试过、不再入池）。其余候选原样照搬——locate 补过的 ``source_path`` /
         ``shapes_topn`` 一起带过去，次候选不必重新定位，直接 select。没有候选池
         可结转（异常盘面）时静默返回：新轮从干净起点重新归因，不比修前更糟。
         """
@@ -584,12 +587,21 @@ class Coordinator:
         if not isinstance(data, dict):
             return
         rejected: list[str] = []
+        demoted: list[str] = []
+        carried_facts: dict[str, dict[str, Any]] = {}
         pending = 0
+        # 2a 杠下不丢档（10-30 拍板）：杠下拒的是「测过、收益不达杠」，与
+        # critic 否决/负收益/环境失败的判死类不同——它可能是基线失真的误杀
+        # （真机 115 serial 28：+10.318% 被漂移基线毙掉，净树真改善 ~22.4%
+        # 过杠）。降级态用 under_threshold 而非 exhausted：读数与 patch 定位
+        # 随条目留档（reject_facts），复活判据归下一轮归因（基线重建/占比
+        # 变化/新 shape 都是新证据），机器面只保证不终身禁（AT-4 读面豁免）
+        under_threshold = reason == pm.ExitReason.REJECT_BELOW_THRESHOLD
         for item in data.get("candidates") or []:
             if not isinstance(item, dict):
                 continue
             if item.get("status") == "selected":
-                item["status"] = "exhausted"
+                item["status"] = "under_threshold" if under_threshold else "exhausted"
                 item["rejected_in_round"] = from_round
                 item["reject_reason"] = reason
                 # 失败尾行随候选入档（#51）：真机 AT round-3 实测——kDouble 的
@@ -599,6 +611,16 @@ class Coordinator:
                 detail = self._bench_reject_detail(from_round, str(item.get("op") or ""))
                 if detail:
                     item["reject_detail"] = detail
+                if under_threshold:
+                    # 杠下的复活素材：杀它的那笔读数（OT-6 同款 speedup 口径）
+                    # 与 patch 定位——下一轮归因会话不必翻轮目录做考古
+                    facts = self._under_threshold_facts(
+                        from_round, str(item.get("op") or "")
+                    )
+                    if facts:
+                        item["reject_facts"] = facts
+                        carried_facts[str(item.get("op") or "")] = facts
+                    demoted.append(str(item.get("op") or ""))
                 rejected.append(str(item.get("op") or ""))
             elif item.get("status") == "pending":
                 pending += 1
@@ -620,7 +642,13 @@ class Coordinator:
             if not isinstance(archive, dict):
                 archive = {}
             for op in rejected:
-                archive[op] = {"round": from_round, "reason": reason}
+                entry = {"round": from_round, "reason": reason}
+                if op in carried_facts:
+                    # 杠下拒证也带读数与 patch 定位：档案是跨轮拒证唯一存续面
+                    # （池条目会被 agent 重新归因的整池重写覆盖），复活素材要能
+                    # 在重写后幸存——读面（AT-4）只读 reason，多出的键不干扰
+                    entry["reject_facts"] = carried_facts[op]
+                archive[op] = entry
             archive_path.parent.mkdir(parents=True, exist_ok=True)
             archive_path.write_text(
                 json.dumps(archive, ensure_ascii=False, indent=2) + "\n",
@@ -632,6 +660,9 @@ class Coordinator:
                 "from_round": from_round,
                 "to_round": to_round,
                 "rejected": rejected,
+                # 2a 杠下不丢档：降级（under_threshold）名单与判死（exhausted）
+                # 分开记——离线复算分得清「谁还留着复活面」
+                "under_threshold": demoted,
                 "pending": pending,
             },
             phase=pm.ATTRIBUTION,
@@ -2521,6 +2552,57 @@ class Coordinator:
             return ""
         rows.sort(key=lambda r: str(r.get("finished_at") or r.get("created_at") or ""))
         return " / ".join(om.error_tail(r.get("error")) for r in rows[-3:])
+
+    def _under_threshold_facts(self, round_no: int, op: str) -> dict[str, Any]:
+        """入：``round_no`` 拒绝迁移所在的轮、``op`` 被弃候选算子名。
+        出：杠下读数与 patch 定位（``speedup_pct`` / ``baseline_us`` /
+        ``after_us`` / ``edit_round`` / ``patch``，读不到读数为空字典）。
+
+        2a 杠下不丢档的取数笔（``_carry_candidates_forward`` 结转注记用）：
+        杀候选的那笔读数取 ``rounds/<i>/perf.json`` 的末笔（OT-6 同款
+        ``speedup_pct`` 口径，读数件随轮留档不删），patch 定位指到同一子轮。
+        与 ``_bench_reject_detail`` 同一条「以盘面末笔为准」纪律：不重算指纹
+        ——结转注记是给下一轮归因的复活素材，不是门禁判据；对账需求由
+        ``edit_round`` 兜底，按它可复核到原始件。
+        """
+        import json
+
+        rounds_dir = self.run_dir / f"round-{round_no}" / "tuning" / op / "rounds"
+        facts: dict[str, Any] = {}
+        if not rounds_dir.is_dir():
+            return facts
+        latest: tuple[int, dict[str, Any]] | None = None
+        # 数值序扫子轮（字典序会把 rounds/10 排到 rounds/2 前，末笔取错）
+        for child in sorted(
+            (c for c in rounds_dir.iterdir() if c.name.isdigit() and c.is_dir()),
+            key=lambda c: int(c.name),
+        ):
+            try:
+                record = json.loads(
+                    (child / "perf.json").read_text(encoding="utf-8")
+                )
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(record, dict):
+                continue
+            speedup = record.get("speedup_pct")
+            if isinstance(speedup, bool) or not isinstance(speedup, (int, float)):
+                continue
+            latest = (int(child.name), record)
+        if latest is None:
+            return facts
+        index, record = latest
+        facts["speedup_pct"] = record["speedup_pct"]
+        for key in ("baseline_us", "after_us"):
+            value = record.get(key)
+            if not isinstance(value, bool) and isinstance(value, (int, float)):
+                facts[key] = value
+        facts["edit_round"] = index
+        if (rounds_dir / str(index) / "patch.diff").is_file():
+            facts["patch"] = (
+                f"round-{round_no}/tuning/{op}/rounds/{index}/patch.diff"
+            )
+        return facts
 
     def _load_resolved(self) -> dict[str, Any]:
         """出：``baseline/resolved.json`` 的内容；尚未解析时为空字典。"""

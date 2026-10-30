@@ -1021,6 +1021,94 @@ def test_freeze_readmission_env_or_build_exception(tmp_path):
     assert inputs["readmission_ok"] is True
 
 
+def test_freeze_readmission_below_threshold_exception(tmp_path):
+    """2a 杠下不丢档：杠下拒因同样豁免禁令——「测过、收益不达杠」非判死，
+    可能是基线失真的误杀（真机 115 serial 28：+10.318% 被漂移基线毙掉，
+    净树真改善 ~22.4% 过杠）。读面豁免对旧档案追溯生效：升级前以
+    reject_below_threshold 落档的候选自动解锁。档案条目多出的 reject_facts
+    （读数与 patch 定位）不干扰禁令计算——读面只认 reason。"""
+    run = tmp_path / "tuner-demo"
+    _write_selected_pool(run)
+    _write_rejected_archive(
+        run,
+        {
+            "demo_op": {
+                "round": 1,
+                "reason": "reject_below_threshold",
+                "reject_facts": {
+                    "speedup_pct": 10.318,
+                    "baseline_us": 630.674,
+                    "after_us": 565.601,
+                    "edit_round": 2,
+                    "patch": "round-1/tuning/demo_op/rounds/2/patch.diff",
+                },
+            },
+            # 混合档案：critic 判死类在案但本轮未被重选——禁令只拦被重新
+            # 选中的（选了它照样禁，见 test_freeze_flags_readmission_from_
+            # rejected_archive）
+            "other_op": {"round": 1, "reason": "reject_critic"},
+        },
+    )
+    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    assert inputs["readmission_banned"] == []
+    assert inputs["readmission_ok"] is True
+
+
+def test_freeze_counts_under_threshold_as_not_live(tmp_path):
+    """2a 杠下不丢档：降级条目计入非活集合（candidates_blocked_or_exhausted）
+    ——判定库据此分得清「池里还有活候选」与「池全降级」；池全杠下（无
+    pending 无 selected）照走 CANDIDATES_EXHAUSTED，不空转等复活条目。"""
+    import json
+
+    run = tmp_path / "tuner-demo"
+    round_dir = run / "round-1"
+    round_dir.mkdir(parents=True)
+    (round_dir / "hotspots.json").write_text(
+        json.dumps(
+            {
+                "round": 1,
+                "non_operator": False,
+                "candidates": [
+                    {
+                        "op": "demo_op",
+                        "source": "vllm-ascend",
+                        "status": "under_threshold",
+                        "score_pct": 13.3,
+                        "rejected_in_round": 1,
+                        "reject_reason": "reject_below_threshold",
+                    },
+                    {
+                        "op": "other_op",
+                        "source": "vllm-ascend",
+                        "status": "under_threshold",
+                        "score_pct": 9.1,
+                        "rejected_in_round": 1,
+                        "reject_reason": "reject_below_threshold",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    assert inputs["candidates_pending"] == 0
+    assert inputs["candidates_blocked_or_exhausted"] == 2
+    # 池全降级＝无活候选：耗尽路由照走（键在 pending/selected）
+    decision = decide_next_phase(
+        _inputs(
+            pm.ATTRIBUTION,
+            hotspots_present=True,
+            hotspots_schema_ok=True,
+            non_operator_bottleneck=False,
+            candidates_selected=[],
+            candidates_pending=0,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.DECIDE
+    assert decision.reason == pm.ExitReason.CANDIDATES_EXHAUSTED
+
+
 def test_freeze_readmission_without_archive(tmp_path):
     """无拒证档案（首归因轮的常态）→ 不设禁令，照常放行。"""
     run = tmp_path / "tuner-demo"

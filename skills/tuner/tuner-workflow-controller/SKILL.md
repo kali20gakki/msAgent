@@ -179,7 +179,7 @@ AI 把回传产物落在 run 目录里，执行 `msagent tuner resume <run 目�
           "fp16"
         ]
       ],
-      "status": "selected|pending|exhausted|blocked",
+      "status": "selected|pending|exhausted|blocked|under_threshold",
       "blocked_reason": null,
       "prior_rounds": []
     }
@@ -202,7 +202,9 @@ AI 把回传产物落在 run 目录里，执行 `msagent tuner resume <run 目�
 回灌要确定改哪个代码仓、编译要确定用哪条工具链。
 
 **候选重复准入**：同算子再次 `selected` 必须有新证据（score_pct 变化 >2pp 或出现新 shape），
-否则记 `exhausted`——防止 A/B 轮流当热点导致候选池永不空。
+否则记 `exhausted`——防止 A/B 轮流当热点导致候选池永不空。上一轮杠下（`under_threshold`，
+条目带实测读数与 patch 定位）与 env_or_build 的候选属可复活类：有新证据（基线重建、
+量具更换、占比变化 >2pp、新 shape）可直接重新 select。
 
 **tuning_result.json**（★ OPERATOR_TUNING 回传，落在 `round-N/tuning/` 下）：
 ```json

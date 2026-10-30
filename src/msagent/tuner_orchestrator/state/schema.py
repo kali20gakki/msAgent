@@ -55,12 +55,19 @@ CANDIDATE_DSL_VALUES = ("ascendc", "triton", "torch")
 # 正式落档。也不算活候选：耗尽计数（predicates 的 candidates_blocked_or_
 # exhausted）把它计入非活集合——判定库据此分得清「池里还有活候选」与
 # 「候选在终审」
+# ``under_threshold``（2a 杠下不丢档，10-30 拍板）：REJECT_BELOW_THRESHOLD
+# 结转降级态——「测过、收益不达杠」区别于 exhausted 的判死类。读数与 patch
+# 定位随条目留档（``reject_facts``），复活判据归下一轮归因会话（基线重建、
+# 占比变化 >2pp、新 shape 都是新证据）；AT-4 禁令读面豁免此拒因（档案在案
+# 但不禁）。非活候选：耗尽计数把它计入非活集合——池全杠下照样走
+# CANDIDATES_EXHAUSTED，不空转等一个不会回来的 selected
 CANDIDATE_STATUS_VALUES = (
     "selected",
     "pending",
     "exhausted",
     "blocked",
     "qualified_pending_review",
+    "under_threshold",
 )
 
 # 独立审查结论词表（OT-8）。P1 期由执行调优的会话按三道门禁自评并显式写出；

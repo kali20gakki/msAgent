@@ -1743,6 +1743,264 @@ def test_readmission_env_or_build_rejection_can_be_reselected(tmp_path):
         coordinator.close()
 
 
+# ------------------------------------- 2a 杠下不丢档（10-30 拍板）
+
+
+def _below_threshold_decision() -> pm.Decision:
+    """出：会话按 skill L0 申报的杠下拒形态判定——predicates 不产此 reason，
+    它是 OT 会话「收益不达杠」的申报出口（115 serial 28 同款）。"""
+    return pm.Decision(
+        target=pm.ATTRIBUTION,
+        reason=pm.ExitReason.REJECT_BELOW_THRESHOLD,
+        detail="实测收益低于门槛，转次候选",
+    )
+
+
+def _write_under_threshold_reading(
+    run_dir: Path, op: str, edit_round: int = 2, speedup_pct: float = 10.318
+) -> None:
+    """落一笔杠下读数（``rounds/<i>/perf.json``，OT-6 同款 speedup 口径）
+    与同子轮的 patch——serial 28 误杀案的读数形状（+10.318% vs 旧基线）。"""
+    rounds_dir = run_dir / "round-1" / "tuning" / op / "rounds" / str(edit_round)
+    rounds_dir.mkdir(parents=True, exist_ok=True)
+    (rounds_dir / "perf.json").write_text(
+        json.dumps(
+            {
+                "measured": True,
+                "speedup_pct": speedup_pct,
+                "baseline_us": 630.674,
+                "after_us": 565.601,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (rounds_dir / "patch.diff").write_text(
+        "diff --git a/demo.py b/demo.py\n", encoding="utf-8"
+    )
+
+
+def test_below_threshold_reject_demotes_with_reading_and_patch(tmp_path):
+    """杠下降级＝不丢档：结转条目标 ``under_threshold``（非判死类 exhausted）
+    且带 ``reject_facts``——杀它的那笔读数（OT-6 同款口径）与 patch 定位随
+    条目留档，下一轮归因会话不必翻轮目录做考古。pending 照搬（#32）。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        _write_under_threshold_reading(coordinator.run_dir, "demo_op")
+        coordinator._apply_decision(  # noqa: SLF001
+            TickOutcome(phase=pm.OPERATOR_TUNING, round_no=1),
+            _below_threshold_decision(),
+            pm.OPERATOR_TUNING,
+        )
+        carried = json.loads(
+            (coordinator.run_dir / "round-2" / "hotspots.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        entry = next(c for c in carried["candidates"] if c["op"] == "demo_op")
+        assert entry["status"] == "under_threshold"
+        assert entry["rejected_in_round"] == 1
+        assert entry["reject_reason"] == "reject_below_threshold"
+        assert entry["reject_facts"] == {
+            "speedup_pct": 10.318,
+            "baseline_us": 630.674,
+            "after_us": 565.601,
+            "edit_round": 2,
+            "patch": "round-1/tuning/demo_op/rounds/2/patch.diff",
+        }
+        pending = next(c for c in carried["candidates"] if c["op"] == "other_op")
+        assert pending["status"] == "pending"
+        # 降级名单随事件分记：离线复算分得清「谁还留着复活面」
+        carried_events = [
+            e for e in coordinator.store.events() if e["type"] == "candidates_carried"
+        ]
+        assert carried_events[-1]["payload"]["under_threshold"] == ["demo_op"]
+    finally:
+        coordinator.close()
+
+
+def test_under_threshold_facts_take_the_numeric_latest_round(tmp_path):
+    """末笔判定按数值序：``rounds/10`` 不得被字典序压到 ``rounds/2`` 前
+    （≥10 个编辑子轮的真机盘面形态，末笔取错＝归档读数对不上杀它的那笔）。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        _write_under_threshold_reading(coordinator.run_dir, "demo_op", edit_round=2)
+        _write_under_threshold_reading(
+            coordinator.run_dir, "demo_op", edit_round=10, speedup_pct=9.9
+        )
+        facts = coordinator._under_threshold_facts(1, "demo_op")  # noqa: SLF001
+        assert facts["edit_round"] == 10
+        assert facts["speedup_pct"] == 9.9
+        assert facts["patch"] == "round-1/tuning/demo_op/rounds/10/patch.diff"
+    finally:
+        coordinator.close()
+
+
+def test_below_threshold_reject_without_reading_still_demotes(tmp_path):
+    """读数件缺失（异常盘面）时降级照做：状态与拒因先落，``reject_facts``
+    空缺不阻塞结转——复活素材退到轮目录原档（``edit_round`` 兜底对账）。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        coordinator._apply_decision(  # noqa: SLF001
+            TickOutcome(phase=pm.OPERATOR_TUNING, round_no=1),
+            _below_threshold_decision(),
+            pm.OPERATOR_TUNING,
+        )
+        carried = json.loads(
+            (coordinator.run_dir / "round-2" / "hotspots.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        entry = next(c for c in carried["candidates"] if c["op"] == "demo_op")
+        assert entry["status"] == "under_threshold"
+        assert "reject_facts" not in entry
+    finally:
+        coordinator.close()
+
+
+def test_below_threshold_archive_keeps_reading_facts(tmp_path):
+    """杠下拒证入档案且带复活素材：池条目会被 agent 整池重写覆盖，跨轮存续
+    面是 state/rejected_ops.json——读面（AT-4）只读 reason，多出的
+    ``reject_facts`` 不干扰禁令计算。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        _write_under_threshold_reading(coordinator.run_dir, "demo_op")
+        coordinator._apply_decision(  # noqa: SLF001
+            TickOutcome(phase=pm.OPERATOR_TUNING, round_no=1),
+            _below_threshold_decision(),
+            pm.OPERATOR_TUNING,
+        )
+        archive = json.loads(
+            (coordinator.run_dir / "state" / "rejected_ops.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert archive == {
+            "demo_op": {
+                "round": 1,
+                "reason": "reject_below_threshold",
+                "reject_facts": {
+                    "speedup_pct": 10.318,
+                    "baseline_us": 630.674,
+                    "after_us": 565.601,
+                    "edit_round": 2,
+                    "patch": "round-1/tuning/demo_op/rounds/2/patch.diff",
+                },
+            }
+        }
+    finally:
+        coordinator.close()
+
+
+def test_below_threshold_reject_can_be_reselected(tmp_path):
+    """杠下复活全链：AT-4 读面豁免 below_threshold——重选不判
+    NEXT_CANDIDATE，照常进算子调优（与 env_or_build 例外同格；critic/
+    non_positive 判死类仍禁，见 ③ 的禁令用例）。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        _write_under_threshold_reading(coordinator.run_dir, "demo_op")
+        coordinator._apply_decision(  # noqa: SLF001
+            TickOutcome(phase=pm.OPERATOR_TUNING, round_no=1),
+            _below_threshold_decision(),
+            pm.OPERATOR_TUNING,
+        )
+        assert coordinator.machine.phase == pm.ATTRIBUTION
+        # 基线漂移定谳后的正当复活：agent 重新归因把刚杠下的 demo_op 又选了
+        # 回来（整池重写走登记面，同 ③ 的重选用例）
+        coordinator.artifacts.write_json(
+            "round-2/hotspots.json",
+            {
+                "round": 2,
+                "non_operator": False,
+                "candidates": [
+                    {
+                        "op": "demo_op",
+                        "source": "vllm-ascend",
+                        "dsl": "triton",
+                        "status": "selected",
+                        "score_pct": 13.3,
+                        "source_path": "/src/demo.py",
+                        "shapes_topn": [["8,157", "int64"]],
+                    },
+                    {
+                        "op": "other_op",
+                        "source": "vllm-ascend",
+                        "status": "pending",
+                        "score_pct": 9.1,
+                        "source_path": "/src/other.py",
+                        "shapes_topn": [["4,64", "int32"]],
+                    },
+                ],
+            },
+            type_="hotspots",
+            round_no=2,
+        )
+        outcome = coordinator.tick()
+        assert coordinator.machine.phase == pm.OPERATOR_TUNING
+        assert coordinator.machine.round_no == 2
+        assert outcome.transition == "ATTRIBUTION → OPERATOR_TUNING"
+    finally:
+        coordinator.close()
+
+
+def test_critic_reject_still_burns_when_below_threshold_exempt(tmp_path):
+    """豁免面不外溢：同池里杠下候选降级可复活，critic 否决的照旧 exhausted
+    ＋禁令——两类拒因的处置分开（1.95 round 2 的 +8.299% 真收益被 critic
+    烧掉是判死类，禁令面正是 ③ 为它立的）。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
+        coordinator.tick()  # critic 拒 → 换轮结转，判死类档案在案
+        archive = json.loads(
+            (coordinator.run_dir / "state" / "rejected_ops.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert archive["demo_op"]["reason"] == "reject_critic"
+        carried = json.loads(
+            (coordinator.run_dir / "round-2" / "hotspots.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        entry = next(c for c in carried["candidates"] if c["op"] == "demo_op")
+        assert entry["status"] == "exhausted"
+        # critic 拒因不在豁免面：重选照判 NEXT_CANDIDATE（禁令读档案）
+        coordinator.artifacts.write_json(
+            "round-2/hotspots.json",
+            {
+                "round": 2,
+                "non_operator": False,
+                "candidates": [
+                    {
+                        "op": "demo_op",
+                        "source": "vllm-ascend",
+                        "dsl": "triton",
+                        "status": "selected",
+                        "score_pct": 13.3,
+                        "source_path": "/src/demo.py",
+                        "shapes_topn": [["8,157", "int64"]],
+                    },
+                ],
+            },
+            type_="hotspots",
+            round_no=2,
+        )
+        outcome = coordinator.tick()
+        assert coordinator.machine.phase == pm.ATTRIBUTION
+        assert outcome.transition == "ATTRIBUTION → ATTRIBUTION"
+    finally:
+        coordinator.close()
+
+
 def test_decide_freeze_injects_exhausted_entry(tmp_path):
     """池耗尽入口从机器迁移历史注入 DECIDE 冻结面：弃选链不落 round-N.json，
     判定库无法从产物推导——运行期事实只能走 freeze 通道（10-30 拍板

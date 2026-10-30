@@ -1840,6 +1840,35 @@ def test_concatenated_string_is_still_rejected():
     assert any("不在词表" in str(e) for e in errors)
 
 
+def test_under_threshold_status_is_in_the_vocabulary():
+    """2a 杠下不丢档：结转降级态 ``under_threshold`` 在候选状态词表内
+    （结转写的池要在下一轮过 AT-1 的 schema 校验，词表缺词＝降级条目
+    整池被判不合规），自造状态词仍拒。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_hotspots(
+        {
+            "round": 2,
+            "candidates": [
+                _candidate(
+                    status="under_threshold",
+                    rejected_in_round=1,
+                    reject_reason="reject_below_threshold",
+                    reject_facts={"speedup_pct": 10.318, "edit_round": 2},
+                )
+            ],
+        },
+        path="round-2/hotspots.json",
+    )
+    assert errors == [], [str(e) for e in errors]
+
+    bogus, _ = schema.validate_hotspots(
+        {"round": 2, "candidates": [_candidate(status="below_bar")]},
+        path="round-2/hotspots.json",
+    )
+    assert any("不在词表" in str(e) for e in bogus)
+
+
 def test_handoff_surfaces_schema_errors(tmp_path):
     """交接点的产物不合规时，校验错误须出现在提示文案与事件流里。
 

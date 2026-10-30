@@ -497,7 +497,8 @@ def _candidate(raw: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
     结转标过的条目上出现，``located`` 只在已定位的条目上出现——提示词据此告诉
     AT 会话哪条是被拒结转（状态词之外还有"哪轮、为何"）、哪条已带着源码定位
     不必重跑 locate。env_or_build 弃掉的还带 ``reject_detail``（基准失败末行，
-    #51）——真机实锤：证据不在渲染面＝不存在。
+    #51）；杠下降级的还带 ``reject_facts``（实测读数与 patch 定位，2a 杠下
+    不丢档）——真机实锤：证据不在渲染面＝不存在。
     """
     summary: dict[str, Any] = {
         "op": raw.get("op"),
@@ -511,6 +512,8 @@ def _candidate(raw: dict[str, Any], *, full: bool = False) -> dict[str, Any]:
         summary["reject_reason"] = raw.get("reject_reason")
         if raw.get("reject_detail"):
             summary["reject_detail"] = raw.get("reject_detail")
+        if isinstance(raw.get("reject_facts"), dict):
+            summary["reject_facts"] = raw.get("reject_facts")
     if raw.get("source_path"):
         summary["located"] = True
     if not full:

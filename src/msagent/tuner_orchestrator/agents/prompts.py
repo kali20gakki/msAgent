@@ -611,16 +611,30 @@ def _section_facts(proj: StateProjection) -> list[str]:
             status = str(item.get("status") or "")
             if item.get("rejected_in_round") is not None:
                 # 结转来的被拒候选：状态词之外带上"哪轮、为何"——AT 会话没有
-                # 前轮记忆，只看到 exhausted 一个词会当成普通的已试过（#32）。
-                # env_or_build 弃掉的候选把基准失败末行一并带上（#51）：真机
-                # AT round-3 实测，标签就躺在它读过的池条目里仍零语义追究——
-                # 证据不在渲染面＝不存在
+                # 前轮记忆，只看到 exhausted/under_threshold 一个词会当成普通
+                # 的已试过（#32）。env_or_build 弃掉的候选把基准失败末行一并
+                # 带上（#51）：真机 AT round-3 实测，标签就躺在它读过的池条目里
+                # 仍零语义追究——证据不在渲染面＝不存在。杠下降级候选把读数与
+                # patch 定位一并带上（2a 杠下不丢档）：基线失真误杀的甄别靠的
+                # 就是这组数字，同样不在渲染面＝不存在
                 status += (
                     f"（第 {item.get('rejected_in_round')} 轮调优后被拒："
                     f"{item.get('reject_reason')}"
                 )
                 if item.get("reject_detail"):
                     status += f"；失败尾行：{item.get('reject_detail')}"
+                facts = item.get("reject_facts")
+                if isinstance(facts, dict) and facts.get("speedup_pct") is not None:
+                    status += f"；实测 {facts.get('speedup_pct')}%"
+                    if facts.get("baseline_us") is not None and facts.get(
+                        "after_us"
+                    ) is not None:
+                        status += (
+                            f"（基线 {facts.get('baseline_us')}µs → 改后 "
+                            f"{facts.get('after_us')}µs）"
+                        )
+                    if facts.get("patch"):
+                        status += f"，patch 在 {facts.get('patch')}"
                 status += "）"
             elif status == "pending" and item.get("located"):
                 status += "（已定位）"
@@ -634,10 +648,14 @@ def _section_facts(proj: StateProjection) -> list[str]:
             lines.append(
                 "  - 本池从前轮结转（换候选即换轮）：`exhausted` 条目是前一轮"
                 "调优后被拒的，无新证据（占比变化 >2pp 或出现新 shape）不要重选"
-                "——但被拒原因是环境或量具（env_or_build）的除外：量具修好（脚本"
-                "改对、环境恢复）本身就是新证据，可直接 select 复活该候选，并把"
-                "修好的脚本路径写进新 op.plan 的 benchmark_files 让控制面看见"
-                "量具身份变化（弃掉时带的失败尾行就是病灶）；"
+                "——两类拒因例外可复活：环境或量具（env_or_build）——量具修好"
+                "（脚本改对、环境恢复）本身就是新证据，可直接 select 复活该候选，"
+                "并把修好的脚本路径写进新 op.plan 的 benchmark_files 让控制面看见"
+                "量具身份变化（弃掉时带的失败尾行就是病灶）；杠下"
+                "（under_threshold）——条目里带着实测读数与 patch 定位，基线重建"
+                "（同壳基线偏差大）、占比变化 >2pp、出现新 shape 或换量具都算"
+                "新证据，可直接 select 复活重测；无新证据勿重选杠下候选——"
+                "同一份基线下重测还是杠下，白烧一轮；"
                 "已定位的 `pending` 不必重跑 attribution.locate，完整字段"
                 "（source_path/shapes_topn/capability）用 get_artifact 读 "
                 f"`round-{proj.round_no}/hotspots.json` 后直接 select。"
@@ -800,7 +818,10 @@ def _section_history(proj: StateProjection) -> list[str]:
     lines += [
         "",
         "同算子再次选中须有新证据（占比变化 >2pp 或出现新 shape），否则记 "
-        "`exhausted`——否则两个算子轮流当热点会使候选池永不空。",
+        "`exhausted`——否则两个算子轮流当热点会使候选池永不空。杠下降级条目"
+        "（`under_threshold`，带实测读数与 patch 定位）保留原状态勿改写回 "
+        "`exhausted`：有新证据（基线重建、量具更换）可重新 select 复活，"
+        "无新证据不选。",
         "",
     ]
     return lines

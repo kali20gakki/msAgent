@@ -29,7 +29,7 @@ keywords: [hotspot, attribution, admission, 归因, 准入, operator, cannbot, c
 > |---|---|
 > | 候选清单的字段与词表（`round` 整数、`op` 而非 `name`、`score_pct` 必填、selected 须有 `source_path` 与非空 `shapes_topn`、一轮只允许一个 selected） | **已强制**：`state/schema.py` 的 `validate_hotspots`，AT-1 门禁消费；不合规时 `tuner resume` 会逐项报错并拒绝放行 |
 > | 一次一个算子 | **已强制**：同上（多于一个 selected 判非法） |
-> | 候选重复准入须有新证据 | **已强制**（10-30 ③刀）：AT-4 读 `readmission_ok`，由控制面 freeze 从 run 级拒证档案 `state/rejected_ops.json` 算出——上一轮 rejected 的算子被重选为 selected 时 AT 门判转次候选（`NEXT_CANDIDATE`），交接文本带命中名单。例外：`reject_env_or_build` 拒因可复活（拒因在案机器可判，结转进池的 `reject_detail` 失败尾行即复活判断素材，#51）；禁令开关落 e2e_config.yaml tuning 节 `candidate_readmission_ban`（默认开，调试期可关）。弧内 attempt 在 op 层自环、不经 AT 门，不在禁令面内 |
+> | 候选重复准入须有新证据 | **已强制**（10-30 ③刀）：AT-4 读 `readmission_ok`，由控制面 freeze 从 run 级拒证档案 `state/rejected_ops.json` 算出——上一轮 rejected 的算子被重选为 selected 时 AT 门判转次候选（`NEXT_CANDIDATE`），交接文本带命中名单。例外两类拒因可复活：`reject_env_or_build`（拒因在案机器可判，结转进池的 `reject_detail` 失败尾行即复活判断素材，#51）与 `reject_below_threshold`（2a 杠下不丢档：结转进池的 `reject_facts` 带实测读数与 patch 定位，基线重建/占比变化 >2pp/新 shape/换量具即新证据，可直接 select 复活重测）；禁令开关落 e2e_config.yaml tuning 节 `candidate_readmission_ban`（默认开，调试期可关）。弧内 attempt 在 op 层自环、不经 AT 门，不在禁令面内 |
 > | 双来源能力映射 | **尚未强制**：`capability` 字段不在校验的必填集内。同样靠纪律守 |
 >
 > 凡标"尚未强制"的，执行者漏了不会有任何机制发现——这类比已强制的更要当心。
@@ -71,7 +71,8 @@ keywords: [hotspot, attribution, admission, 归因, 准入, operator, cannbot, c
 `not_handled-non_operator_scope` 视为等价）/ `exhausted` / `blocked`）。
 
 **字段纪律（勿混用）**：`disposition` 表达**分类处置**（上列四值，所有候选必填）；
-`status` 表达**循环状态**（`selected` / `pending` / `exhausted` / `blocked`，仅 candidate 类
+`status` 表达**循环状态**（`selected` / `pending` / `exhausted` / `blocked` /
+`under_threshold`〔杠下降级，控制面结转写入，保留勿改写〕，仅 candidate 类
 填写，not_handled 类 status 置 null）——两者正交，禁止用 `status` 表达分类处置或用
 `disposition` 表达循环状态。
 
@@ -234,7 +235,9 @@ TOP1 是非 CANN 候选（vllm-ascend/vllm 等有源码）时直接进入 H，**
 ## 第 5 步：落盘与告知义务
 
 - `round-N/hotspots.json`：每个候选补齐归因字段、capability 与 disposition；TOP1 标记 `status: selected`，
-  其余按结论标记（`pending` / `exhausted` / `blocked`），`candidates_remaining` 相应更新
+  其余按结论标记（`pending` / `exhausted` / `blocked`；前轮杠下降级的候选保留 `under_threshold`
+  及其 `reject_facts` 实测读数与 patch 定位，勿改写回 `exhausted`——有新证据〔基线重建、
+  量具更换、占比变化 >2pp、新 shape〕可直接 select 复活），`candidates_remaining` 相应更新
 - 交接 H：源码路径 + 来源/后端分类 + capability 能力映射结果（Operator 主流程 + 命中的
   cannbot 优化 skill 名单，供 I–L 机制选择引用；搬运类附 waste_hint 与 optimization_route）+
   实际 shape/dtype 清单 +（如需）外部源码仓路径
@@ -282,7 +285,7 @@ TOP1 是非 CANN 候选（vllm-ascend/vllm 等有源码）时直接进入 H，**
 | 顶层 `round`（整数，等于目录轮号） | `round_no` | 轮号与目录不符时产物会被当作另一轮的事实消费，而这件事本身不报错 |
 | 候选的 `op` | `name` | 与 `round-N.json` 的 `selected_op`、生效态记录同用一个算子标识 |
 | `score_pct`（数值，必填） | 省略 | E2E 天花板预估的基数（见本文 2.x），缺了无从排序 |
-| `status` ∈ `selected`/`pending`/`exhausted`/`blocked` | 自造状态词 | 词表封闭；`exhausted` 与 `pending` 的计数直接决定候选池是否耗尽 |
+| `status` ∈ `selected`/`pending`/`exhausted`/`blocked`/`under_threshold` | 自造状态词 | 词表封闭；`exhausted`/`under_threshold` 与 `pending` 的计数直接决定候选池是否耗尽 |
 | `source` ∈ `vllm-ascend`/`vllm`/`cann` | 写仓库路径或版本 | 决定 O 阶段走哪条回灌路径 |
 | `dsl` ∈ `ascendc`/`triton`/`torch` | 写 `python`/`c++` | 决定编译工具链 |
 | `selected` 候选的 `source_path` 非空 | 留空待 H 阶段再定位 | AT-5 门禁；定位是归因的产出，不是调优的前置作业 |
