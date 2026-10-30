@@ -250,7 +250,7 @@ def freeze_predicate_inputs(
             # 可复活：env_or_build（拒因在案机器可判：现场修好后这类候选该能
             # 复活，#51 的 reject_detail 尾行正是复活判断素材）与
             # below_threshold（2a 杠下不丢档：杠下＝「测过不达杠」非判死，可能
-            # 是基线失真的误杀——115 serial 28 同款；读数与 patch 定位随档案
+            # 是基线失真的误杀——1.95 serial 28 同款；读数与 patch 定位随档案
             # reject_facts 留，基线重建/占比变化/新 shape 即新证据，复活归归因
             # 会话判断。读面豁免对旧档案追溯生效：升级前烧掉的杠下候选自动解锁）。
             # 弧内 attempt 在 op_machine 层自环、不经 AT 门，天然不在禁令面内

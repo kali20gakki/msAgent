@@ -1023,7 +1023,7 @@ def test_freeze_readmission_env_or_build_exception(tmp_path):
 
 def test_freeze_readmission_below_threshold_exception(tmp_path):
     """2a 杠下不丢档：杠下拒因同样豁免禁令——「测过、收益不达杠」非判死，
-    可能是基线失真的误杀（真机 115 serial 28：+10.318% 被漂移基线毙掉，
+    可能是基线失真的误杀（真机 1.95 serial 28：+10.318% 被漂移基线毙掉，
     净树真改善 ~22.4% 过杠）。读面豁免对旧档案追溯生效：升级前以
     reject_below_threshold 落档的候选自动解锁。档案条目多出的 reject_facts
     （读数与 patch 定位）不干扰禁令计算——读面只认 reason。"""

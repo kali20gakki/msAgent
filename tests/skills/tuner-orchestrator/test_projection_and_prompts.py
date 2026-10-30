@@ -314,7 +314,7 @@ def test_carried_env_or_build_rejection_renders_the_failure_tail(tmp_path):
 def test_carried_under_threshold_renders_reading_and_revival_guide(tmp_path):
     """杠下降级条目渲染实测读数与 patch 定位＋复活指引（2a 杠下不丢档）。
 
-    基线失真误杀的甄别（115 serial 28：+10.318% 被漂移基线毙掉）靠的就是
+    基线失真误杀的甄别（1.95 serial 28：+10.318% 被漂移基线毙掉）靠的就是
     条目里这组数字——读数不在渲染面＝不存在，复活判断无从谈起。
     """
     hotspots = {

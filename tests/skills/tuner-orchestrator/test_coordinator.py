@@ -1748,7 +1748,7 @@ def test_readmission_env_or_build_rejection_can_be_reselected(tmp_path):
 
 def _below_threshold_decision() -> pm.Decision:
     """出：会话按 skill L0 申报的杠下拒形态判定——predicates 不产此 reason，
-    它是 OT 会话「收益不达杠」的申报出口（115 serial 28 同款）。"""
+    它是 OT 会话「收益不达杠」的申报出口（1.95 serial 28 同款）。"""
     return pm.Decision(
         target=pm.ATTRIBUTION,
         reason=pm.ExitReason.REJECT_BELOW_THRESHOLD,
