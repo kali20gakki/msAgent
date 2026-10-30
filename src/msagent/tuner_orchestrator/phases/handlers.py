@@ -763,7 +763,10 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
                     {"round_no": context.round_no, **projection_params},
                 )
             ]
-        # 折算报告需算子级结果，来自调优阶段的交接产物；缺失时由 EV 门禁拦住
+        # 折算报告需算子级结果，来自调优阶段的交接产物；run 级 projection 段
+        # 缺失时本步无从派发——EV-4 谓词据 projection_params_present 转
+        # BLOCKED_PROJECTION_PARAMS_MISSING 报人（115修 A：此前静默跳过，
+        # 门恒假空转到停泊）
 
     if not context.done("report.round_summary"):
         comparability = _comparability(context)

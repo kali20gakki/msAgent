@@ -916,6 +916,27 @@ def _e2e_validate(inputs: dict[str, Any]) -> Decision | None:
                 "round-N.json 字段校验未通过", inputs, "round_schema_errors"
             ),
         )
+    if (
+        not gates["EV-4"]
+        and not inputs.get("projection_params_present")
+        # round-N.json 在场＝phase 其余步已全部跑完（轮摘要排在折算之后），
+        # 只差折算这一步——此前不拦：门禁不得抢在产出任务有机会被调度之前
+        # 判终态（第二维契约）。115 的实际形状也正是走完十二 tick 后停在这
+        and inputs.get("round_json_present")
+    ):
+        # 115修 A：折算参数不在（run 级 projection 段缺失）而 EV-4 只认产物——
+        # handler 无从派发 report.projection，谓词恒 None，阶段空转到停泊
+        # （115 E2E 十二 tick 停泊实锤）。与「参数在场而报告不在」分开：后者是
+        # 任务失败环，既有重试/失败上限接手；参数缺席是配置缺口，机器无从自愈
+        return _blocked(
+            "BLOCKED_PROJECTION_PARAMS_MISSING",
+            inputs,
+            gates,
+            "折算报告的参数不在 run 级 projection 段——EV-4 无从满足而本阶段只会"
+            "空转：补上 projection 段（op、operator_baseline/operator_optimized、"
+            "e2e_perf_baseline/e2e_perf_optimized，算子级结果来自调优阶段交接产物）"
+            "后 resume；若本轮确无算子级结果，按现场决定收口方式",
+        )
     return None
 
 

@@ -1572,7 +1572,7 @@ def test_golden_compare_keeps_failing_precision_as_success(tmp_path):
     from msagent.tuner_orchestrator.executors import report
 
     def _compare(args, output_path):
-        write_json(Path(output_path), {"pass": False, "mismatch_count": 7})
+        write_json(Path(output_path), {"passed": False, "mismatch_count": 7})
         return 0, "", ""
 
     deps = make_deps(
@@ -1589,6 +1589,46 @@ def test_golden_compare_keeps_failing_precision_as_success(tmp_path):
     assert result.metrics["mismatch_count"] == 7
 
 
+def test_golden_compare_reads_only_script_keys(tmp_path):
+    """执行器只认脚本实产键（115修 C）：首选的 ``pass`` 从无产出方、单配对
+    又不写 ``passed``——一律折叠成 False，一轮字面全对也记成精度回归。
+    修后：passed 在场即如实透传，缺键走保守侧 False。"""
+    from msagent.tuner_orchestrator.executors import report
+
+    def _compare(args, output_path):
+        write_json(Path(output_path), {"passed": True, "mismatch_count": 0})
+        return 0, "", ""
+
+    deps = make_deps(
+        tmp_path, FakeScripts({"compare_aisbench_predictions.py": _compare})
+    )
+    result = report.golden_compare(
+        make_context(
+            "report.golden_compare", {"round_no": 1, "baseline": ["/p/0.json"]}
+        ),
+        deps,
+    )
+    assert result.ok
+    assert result.metrics["precision_pass"] is True
+
+    def _no_verdict(args, output_path):
+        # 灰带形态：脚本判不了就不写 passed
+        write_json(Path(output_path), {"match_rate": 99.5, "mismatch_count": 1})
+        return 0, "", ""
+
+    deps = make_deps(
+        tmp_path, FakeScripts({"compare_aisbench_predictions.py": _no_verdict})
+    )
+    result = report.golden_compare(
+        make_context(
+            "report.golden_compare", {"round_no": 1, "baseline": ["/p/0.json"]}
+        ),
+        deps,
+    )
+    assert result.ok
+    assert result.metrics["precision_pass"] is False, "缺 passed＝判不了，保守侧"
+
+
 def test_golden_compare_expands_prediction_index(tmp_path):
     """基线可传 golden 清单文件，比对时自动展开为逐个预测文件。"""
     from msagent.tuner_orchestrator.executors import report
@@ -1598,7 +1638,7 @@ def test_golden_compare_expands_prediction_index(tmp_path):
     write_json(index, {"predictions": ["/p/0.json", "/p/1.json"]})
 
     def _compare(args, output_path):
-        write_json(Path(output_path), {"pass": True, "mismatch_count": 0})
+        write_json(Path(output_path), {"passed": True, "mismatch_count": 0})
         return 0, "", ""
 
     scripts = FakeScripts({"compare_aisbench_predictions.py": _compare})

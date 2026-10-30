@@ -130,7 +130,11 @@ e2e_artifacts/<operator>/
 确定性生成）跑固定 prompt 集合，逐请求输出落盘 predictions/；用
 `compare_aisbench_predictions.py` 按**底座法**对比——先建 baseline 自身轮间
 一致率底座（≥3 轮互比），optimized 对各轮一致率中位数 ≥ 底座下沿判"无可
-归因回归"；低于下沿不得单次判否，加采样复测后再定论。
+归因回归"；低于下沿不得单次判否，加采样复测后再定论。判定（passed）由该
+脚本一处给出：baseline 仅 1 份的单配对模式也落 passed，按 match_rate 阈值
+（≥100% 一致 pass、<99% fail、[99,100) 未知），与 `e2e_projection_report.py`
+口径同款；`--optimized` 可重复传入（多份复测采样，聚合一致率＝配对全集中
+位数），golden_compare.json 的 mismatch_count 是最差配对的真值计数。
 
 **无 golden prompts（loss 级范式）**：在 vLLM 启动时打开 loss 日志，用
 `gen_aisbench_cmd.py --mode perf/pressure` 跑 ≥50 次推理迭代，对比修改前后

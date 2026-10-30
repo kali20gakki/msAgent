@@ -88,6 +88,15 @@ python3 <skill_dir>/scripts/compare_aisbench_predictions.py \
 - 低于底座下沿**不得单次判否**——先加采样轮次或扩大 prompt 集（一致率是
   二项量，n=32 时置信区间约 ±14pp，判定须用 ≥2 组优化-基线配对取中位），
   复测仍稳定低于（或微基准精度同时失败）才判回归。
+- baseline 仅 1 份（单配对模式）：无底座可建，passed 按 match_rate 阈值
+  判定（≥100% 一致 pass、<99% fail、[99,100) 未知不落 passed——加采样轮次
+  后复测），与 `e2e_projection_report.py` 的口径同款。**判定权归
+  `compare_aisbench_predictions.py` 一处**，下游（执行器/投射报告）只读
+  `passed`/`mismatch_count`，不再各自折叠判读。
+- `--optimized` 可重复传入（多份复测采样）：每份 optimized 对每个 baseline
+  各比一次，聚合一致率＝配对全集中位数；golden_compare.json 落 `mismatch_count`
+  真值计数（最差配对），`mismatch_examples` 是其截断示例
+  （`--max-mismatch-show`，默认 10）。
 - mismatch 明细落盘在 golden_compare.json，须抽样做**语义级复核**（仅标点/
   空白/长度差 1-2 token 的差异可接受），不能只看字面一致率。
 

@@ -1614,6 +1614,14 @@ class Coordinator:
             "artifacts_unverified": unverified,
             "env_blocking": self._env_blocking(),
             "effective_undecidable": self._effective_undecidable(),
+            # EV-4 两态判据的在场事实（115修 A）：折算参数是 run 级配置，产物侧无
+            # 从推导。取值式与 handler 的派发条件同一份 self.params——缺席时
+            # report.projection 无从派发、EV-4 只会恒假空转（115 E2E 十二 tick
+            # 停泊的形状），谓词据此转 BLOCKED 报人而非静默 stall
+            "projection_params_present": isinstance(
+                self.params.get("projection"), dict
+            )
+            and bool(self.params.get("projection")),
         }
         if phase == pm.DECIDE:
             # 池耗尽入口事实（10-30 拍板「候选池耗尽＝整体停」）：判定库靠它区分

@@ -211,14 +211,17 @@ def golden_compare(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(f"精度比对未产出结果：{result.error_summary()}", ERROR_SCRIPT)
 
     rel = output_path.relative_to(deps.run_dir).as_posix()
-    passed = bool(compared.get("pass", compared.get("passed", False)))
+    # 只读脚本实产键（115修 C）：此前首选的 ``pass`` 键从无产出方，单配对模式
+    # 脚本又不写 ``passed``——一律折叠成 False，一轮字面全对也被记成精度回归
+    # （115 E2E 停泊链的一环）。缺 ``passed``＝灰带判不了，按缺省 False 走保守侧
+    passed = bool(compared.get("passed", False))
     return succeeded(
         artifacts=[artifact(rel, "golden_compare")],
         metrics={
             "precision_pass": passed,
             "mismatch_count": compared.get("mismatch_count"),
         },
-        evidence=[{"path": rel, "fields": ["pass", "mismatch_count"]}],
+        evidence=[{"path": rel, "fields": ["passed", "match_rate", "mismatch_count"]}],
     )
 
 

@@ -496,6 +496,41 @@ def test_e2e_blocks_on_bench_lock_mismatch():
     assert decision.blocked_reason == "BLOCKED_MEASUREMENT_MISMATCH"
 
 
+def test_e2e_blocks_when_projection_params_missing():
+    """EV-4 两态之「参数缺失」（115修 A）：折算参数不在 run 级 projection 段
+    时，handler 无从派发 report.projection、EV-4 只会恒假——静默空转停泊是
+    115 E2E 十二 tick 的实锤形状。须 BLOCKED 报人，detail 带修法。"""
+    inputs = _inputs(
+        pm.E2E_VALIDATE,
+        bench_lock_match=True,
+        round_golden_present=True,
+        round_perf_rounds=3,
+        projection_report_present=False,
+        round_json_present=True,
+        round_schema_ok=True,
+    )
+    decision = decide_next_phase(inputs)
+    assert decision is not None
+    assert decision.blocked_reason == "BLOCKED_PROJECTION_PARAMS_MISSING"
+    assert "projection" in decision.detail and "resume" in decision.detail
+
+
+def test_e2e_projection_params_present_stays_in_failure_loop():
+    """EV-4 两态之「任务失败环」：参数在场而报告不在＝派了没成，走既有重试/
+    失败上限——谓词返回 None 让 tick 继续派发，不得误报参数缺失。"""
+    inputs = _inputs(
+        pm.E2E_VALIDATE,
+        bench_lock_match=True,
+        round_golden_present=True,
+        round_perf_rounds=3,
+        projection_report_present=False,
+        projection_params_present=True,
+        round_json_present=True,
+        round_schema_ok=True,
+    )
+    assert decide_next_phase(inputs) is None
+
+
 def test_decide_routes_by_verdict():
     """DECIDE 只做路由，verdict 由 decision.evaluate 计算。"""
     cont = decide_next_phase(

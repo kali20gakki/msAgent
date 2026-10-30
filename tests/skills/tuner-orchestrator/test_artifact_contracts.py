@@ -77,6 +77,10 @@ COORDINATOR_INJECTED = {
     # 组装 op_iteration_state），产出点真实在场。① 保底回桌的 ESCORT 分叉是谓词侧
     # 首个消费方——判「历史轮曾达标」须读它，而不读的保底判据就只剩 detail 文本
     "op_iteration_state",
+    # 折算参数在场事实（115修 A）：coordinator._freeze 显式注入，取值式与
+    # handlers._e2e_validate 的派发条件同一份 self.params（run 级配置，产物侧
+    # 无从推导）。EV-4 谓词据它分「参数缺失＝BLOCKED 报人」与「任务失败环」两态
+    "projection_params_present",
 }
 
 
