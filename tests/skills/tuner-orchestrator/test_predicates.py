@@ -711,6 +711,72 @@ def test_rollback_success_returns_to_decide():
     assert decision.target == pm.DECIDE
 
 
+def test_rollback_unavailable_blocks_with_distinct_wording():
+    """① 三态的谓词面：观测不可得与确定未过的阻塞码相同
+    （BLOCKED_ROLLBACK_FAILED——都卡在"复验没通过"这层），但文案分开——
+    前者交人工观测后 --unblock resume，后者交人工比对回退目标与运行实现，
+    处置方向完全不同。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.ROLLBACK,
+            rollback_executed=True,
+            rollback_verified=False,
+            rollback_unavailable=True,
+            rollback_unavailable_note="maps：读不到 /proc/123/maps",
+        )
+    )
+    assert decision is not None
+    assert decision.blocked_reason == "BLOCKED_ROLLBACK_FAILED"
+    assert "观测不可得" in decision.detail
+    assert "读不到 /proc/123/maps" in decision.detail
+    # 确定未过的文案不带"观测不可得"
+    plain = decide_next_phase(
+        _inputs(pm.ROLLBACK, rollback_executed=True, rollback_verified=False)
+    )
+    assert plain is not None
+    assert "观测不可得" not in plain.detail
+
+
+def test_freeze_reads_rollback_state_file(tmp_path):
+    """state/rollback-N.json 是 RB-1/RB-2/rollback_done 的产出方（① 的收口件）
+    ——此前三键无产出方（契约测试缺口清单记着），成功回退也走不出 ROLLBACK。"""
+    import json
+
+    run = tmp_path / "tuner-demo"
+    (run / "state").mkdir(parents=True)
+    (run / "state" / "rollback-1.json").write_text(
+        json.dumps(
+            {
+                "round": 1,
+                "executed": True,
+                "verified": False,
+                "verify_unavailable": True,
+                "unavailable_note": "maps：读不到",
+            }
+        ),
+        encoding="utf-8",
+    )
+    inputs = freeze_predicate_inputs(run, pm.ROLLBACK, 1)
+    assert inputs["rollback_state_present"] is True
+    assert inputs["rollback_executed"] is True
+    assert inputs["rollback_verified"] is False
+    # rollback_done＝执行过即 done（DECIDE 的路由依据）：若定义成 verified，
+    # 复验不可得的轮会在 ROLLBACK ↔ DECIDE 之间弹环
+    assert inputs["rollback_done"] is True
+    assert inputs["rollback_unavailable"] is True
+    assert inputs["rollback_unavailable_note"] == "maps：读不到"
+
+
+def test_freeze_without_rollback_state_file_stays_pending(tmp_path):
+    """无 state 文件的轮：RB 门保持待执行（RB-1 假），不误判已回退。"""
+    run = tmp_path / "tuner-demo"
+    run.mkdir()
+    inputs = freeze_predicate_inputs(run, pm.ROLLBACK, 1)
+    assert inputs["rollback_state_present"] is False
+    assert inputs.get("rollback_executed") is None
+    assert inputs.get("rollback_done") is None
+
+
 # ---------------------------------------------------------------- 冻结输入
 
 

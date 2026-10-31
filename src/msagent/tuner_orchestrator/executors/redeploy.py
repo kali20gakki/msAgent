@@ -112,8 +112,18 @@ def classify(source: Any, dsl: Any) -> tuple[str, str]:
     入：``source``（vllm-ascend | vllm | cann）、``dsl``（ascendc | triton | torch）。
     出：``(类别, 说明)``；判不出时类别为空串、说明给出原因，由调用方拦下交人工。
 
-    矩阵按归因侧既有交付选路径，**缺事实或组合不合法不猜**——与 soc 取不到时的
-    处置同一条纪律。
+    两字段语义不同，矩阵按各自己的语义排：
+
+    * ``dsl`` 是**改面工具链承诺**（proposal 选中执行器的字段语义：选中即承诺
+      用哪条工具链改，编译与回灌路径都据它走），决定回灌走哪条链路；
+    * ``source`` 是**算子定义所在**（归因事实），决定编译目标与授权面，但不
+      锁死改面方言——CANN 算子库里的算子同样可以有 torch/triton 层的改法
+      （真机 1.95 round-6 Cast 工件即 source=cann×dsl=torch 且带 source_path：
+      归因钉在 CANN、改面走 torch 层重启即生效，照旧矩阵会把这个合法形态
+      当字段写错拒掉）。
+
+    组合不合法不猜——与 soc 取不到时的处置同一条纪律。vllm×ascendc 的拒绝
+    保留：vllm 主仓没有 AscendC 域，那是两个字段真矛盾，不是语义重排能解的。
     """
     src = str(source or "").strip()
     dialect = str(dsl or "").strip()
@@ -123,15 +133,24 @@ def classify(source: Any, dsl: Any) -> tuple[str, str]:
             "无法判定来源类别，回灌路径不能猜。请核对 hotspots.json 里 selected "
             "候选的两项字段"
         )
+    if dialect not in ("ascendc", "triton", "torch"):
+        return "", f"不认识的 dsl={dialect!r}——词表外不猜"
     if src == "cann":
-        if dialect != "ascendc":
-            return "", (
-                f"CANN 来源配了 dsl={dialect!r}——CANN 算子库只有 AscendC 实现，"
-                "这个组合要么归因有误要么字段写错，不猜"
+        if dialect == "ascendc":
+            # 独立工程与内置算子的 build 命令同型（build.sh --pkg），差别在仓的形态；
+            # 细分在 execute 里按 source_path 的实测形态做，这里先给出大类
+            return CLASS_CANN_BUILTIN, "CANN 算子库（ops-*）链路"
+        if dialect == "torch":
+            return (
+                CLASS_PYTHON_LAYER,
+                "CANN 算子的 Python 层改动（dsl=torch：改面走 torch 工具链）："
+                "纯 .py 改动无编译产物，重启服务即生效",
             )
-        # 独立工程与内置算子的 build 命令同型（build.sh --pkg），差别在仓的形态；
-        # 细分在 execute 里按 source_path 的实测形态做，这里先给出大类
-        return CLASS_CANN_BUILTIN, "CANN 算子库（ops-*）链路"
+        return (
+            CLASS_TRITON_KERNEL,
+            "CANN 算子的 Triton kernel 改动（dsl=triton：改面走 triton 工具链）："
+            "清 JIT 缓存 + 重启",
+        )
     if src in ("vllm", "vllm-ascend"):
         if dialect == "ascendc":
             if src != "vllm-ascend":
@@ -142,9 +161,7 @@ def classify(source: Any, dsl: Any) -> tuple[str, str]:
             return CLASS_VLLM_ASCEND_CSRC, "vllm-ascend csrc/（AscendC）链路"
         if dialect == "triton":
             return CLASS_TRITON_KERNEL, "Triton kernel：清 JIT 缓存 + 重启"
-        if dialect == "torch":
-            return CLASS_PYTHON_LAYER, f"{src} 的 Python 层改动：重启即生效"
-        return "", f"不认识的 dsl={dialect!r}——词表外不猜"
+        return CLASS_PYTHON_LAYER, f"{src} 的 Python 层改动：重启即生效"
     return "", f"不认识的 source={src!r}——词表外不猜"
 
 
@@ -341,22 +358,39 @@ def _triton_cache_dirs() -> list[Path]:
     return [d for d in dirs if d.is_dir()]
 
 
-def _maps_contains(pid: int, substrings: list[str]) -> tuple[bool, str]:
-    """读 ``/proc/<pid>/maps``，看加载路径是否落在期望的实现里。
+def maps_layer(pid: int, substrings: list[str]) -> tuple[str, str]:
+    """读 ``/proc/<pid>/maps``，看加载路径是否落在期望的实现里（三态）。
 
     入：``pid`` 服务进程号、``substrings`` 期望出现的路径片段（命中任一即可）。
-    出：``(是否命中, 说明)``。读不到（非 Linux、进程不在）即不通过并说明——
-    **"没测到"不等于"测到没有"，但三层是 AND，两者必须同样挡住**。
+    出：``("pass" | "fail" | "unavailable", 说明)``。**"没测到"与"测到没有"分开**：
+    /proc 读不到是观测通道不在（unavailable），读到了而期望路径不在场才是确定
+    的未通过（fail）。期望片段列表为空时同样 unavailable——没有期望就无所谓
+    命中，那是部署事实没派生出期望路径，不是实现真的不在跑。
     """
     try:
         maps = Path(f"/proc/{pid}/maps").read_text(encoding="utf-8")
     except OSError as exc:
-        return False, f"读不到 /proc/{pid}/maps（{exc}）——该层无从验证"
-    for fragment in substrings:
-        if fragment and fragment in maps:
-            return True, f"maps 含 {fragment}"
-    present = "、".join(s for s in substrings if s) or "（无期望片段）"
-    return False, f"maps 中未见期望的加载路径：{present}"
+        return "unavailable", f"读不到 /proc/{pid}/maps（{exc}）——该层无从验证"
+    fragments = [s for s in substrings if s]
+    if not fragments:
+        return "unavailable", "无期望路径片段可查（部署事实未派生出期望），该层无从验证"
+    for fragment in fragments:
+        if fragment in maps:
+            return "pass", f"maps 含 {fragment}"
+    present = "、".join(fragments)
+    return "fail", f"maps 中未见期望的加载路径：{present}"
+
+
+def _maps_contains(pid: int, substrings: list[str]) -> tuple[bool, str]:
+    """``maps_layer`` 的布尔折叠（redeploy 三层验证的既有口径，行为不变）。
+
+    入出参同 :func:`maps_layer`，出折为 ``(是否命中, 说明)``——redeploy 的
+    verification 载荷按布尔记层结果，"没测到"与"测到没有"在该面同样挡住
+    （RD-3/RD-5 据假走回退，不区分是哪种假）。三态消费方（rollback 复验）
+    直接用 :func:`maps_layer`。
+    """
+    status, note = maps_layer(pid, substrings)
+    return status == "pass", note
 
 
 def _serve_log_since_restart(log_path: Path) -> str | None:
@@ -376,21 +410,24 @@ def _serve_log_since_restart(log_path: Path) -> str | None:
     return text[marker:]
 
 
-def smoke_check(
+def _smoke_parts(
     deps: ExecutorDeps, *, port: int, model_name: str, log_path: Path
-) -> tuple[bool, str, str]:
-    """冒烟一次，再查 serve.log 无 JIT 回退标记（三层生效验证的第三层）。
+) -> dict[str, Any]:
+    """冒烟 + serve.log 窗口检查的**结构化**结果（三态消费方用）。
 
-    入：``deps`` 共用依赖、``port`` 服务端口、``model_name`` 已知模型名（空则先问
-    ``/v1/models``）、``log_path`` 服务日志路径。出：``(第三层是否通过, 实际使用的
-    模型名, 说明)``。
+    入参与 :func:`smoke_check` 相同。出：字典——``request_issued``（冒烟 POST
+    是否发出去了）、``status_code``（POST 返回码；未发出为 None）、
+    ``log_window``（重启标记之后的日志文本；划不出为 None）、``jit_markers``
+    （窗口里命中的 JIT 回退标记）、``resolved_name``（实际使用的模型名）、
+    ``note``（人读说明，文案与 ``smoke_check`` 逐字一致）。
 
-    与 :func:`_maps_contains` 同一条纪律：冒烟发不出、日志窗口划不出，都算**没测到**
-    ——没测到与测到没有同样挡住。这层观测与方向无关（部署新实现与回退旧实现都靠它
-    确认"当前进程跑的是什么"），故从 ``execute`` 抽出供 rollback 的复验共用。
+    拆这一层的动因：rollback 复验的三态判定要区分"发不出/窗口划不出"（观测
+    通道不在）与"发出去了而非 200 / 窗口里有回退标记"（确定的未通过）——
+    布尔结果丢掉了这个区分，靠解析 note 文本分辨则会随文案漂移。
     """
     note = ""
-    smoke_ok = False
+    request_issued = False
+    status_code: int | None = None
     resolved_name = str(model_name or "")
     if deps.http_json is not None:
         code, body = deps.http_json(
@@ -403,25 +440,59 @@ def smoke_check(
             except (ValueError, IndexError, AttributeError):
                 resolved_name = ""
         if resolved_name:
-            code, _ = deps.http_json(
+            status_code, _ = deps.http_json(
                 "POST",
                 f"http://127.0.0.1:{port}/v1/completions",
                 {"model": resolved_name, "prompt": "hi", "max_tokens": 1, "temperature": 0},
                 _SMOKE_TIMEOUT_SEC,
             )
-            smoke_ok = code == 200
-            note = f"冒烟请求（model={resolved_name}）→ HTTP {code}"
+            request_issued = True
+            note = f"冒烟请求（model={resolved_name}）→ HTTP {status_code}"
         else:
             note = "取不到 model 名（/v1/models 未返回可用 id）——冒烟请求发不出"
     else:
         note = "HTTP 通道不可用——冒烟请求发不出"
-    log_tail = _serve_log_since_restart(log_path)
-    if log_tail is None:
-        return False, resolved_name, note + "；serve.log 无重启标记，验证窗口划不出"
-    hit = [m for m in JIT_FALLBACK_MARKERS if m in log_tail]
-    if hit:
-        return False, resolved_name, note + f"；serve.log 出现 JIT 回退标记：{'、'.join(hit)}"
-    return smoke_ok, resolved_name, note
+    log_window = _serve_log_since_restart(log_path)
+    if log_window is None:
+        note += "；serve.log 无重启标记，验证窗口划不出"
+        jit_markers: list[str] = []
+    else:
+        jit_markers = [m for m in JIT_FALLBACK_MARKERS if m in log_window]
+        if jit_markers:
+            note += f"；serve.log 出现 JIT 回退标记：{'、'.join(jit_markers)}"
+    return {
+        "request_issued": request_issued,
+        "status_code": status_code,
+        "log_window": log_window,
+        "jit_markers": jit_markers,
+        "resolved_name": resolved_name,
+        "note": note,
+    }
+
+
+def smoke_check(
+    deps: ExecutorDeps, *, port: int, model_name: str, log_path: Path
+) -> tuple[bool, str, str]:
+    """冒烟一次，再查 serve.log 无 JIT 回退标记（三层生效验证的第三层）。
+
+    入：``deps`` 共用依赖、``port`` 服务端口、``model_name`` 已知模型名（空则先问
+    ``/v1/models``）、``log_path`` 服务日志路径。出：``(第三层是否通过, 实际使用的
+    模型名, 说明)``。
+
+    与 :func:`maps_layer` 同一条纪律：冒烟发不出、日志窗口划不出，都算**没测到**
+    ——没测到与测到没有同样挡住。这层观测与方向无关（部署新实现与回退旧实现都靠它
+    确认"当前进程跑的是什么"），故从 ``execute`` 抽出供 rollback 的复验共用。
+    结构化判据（发没发出、窗口划没划出）见 :func:`_smoke_parts`，本函数是它的
+    布尔折叠——redeploy 的 verification 载荷按布尔记层结果，行为不变。
+    """
+    parts = _smoke_parts(deps, port=port, model_name=model_name, log_path=log_path)
+    ok = (
+        parts["request_issued"]
+        and parts["status_code"] == 200
+        and parts["log_window"] is not None
+        and not parts["jit_markers"]
+    )
+    return ok, parts["resolved_name"], parts["note"]
 
 
 def _vllm_ascend_pkg_dir(deps: ExecutorDeps, resolved: dict[str, Any]) -> str:
@@ -598,6 +669,10 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(
             f"{repo} 不是可回灌的 git 工作树（{root}）——改动与回退都无从谈起",
             ERROR_ENVIRONMENT,
+            # 失败行同样带结构化诊断（③：失败时层明细不丢——0057/0058 那类
+            # 排障只能靠猜的教训）：走到哪步、按哪类链路、计划序列是什么
+            metrics={"redeploy_class": cls, "failed_step": "verify_change",
+                     "steps": [item["step"] for item in steps]},
         )
     status = pt.tree_status(deps, repo)
     if not (status.modified or status.untracked):
@@ -606,6 +681,8 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "或没保存）。此时编译会判无改动、旧产物被误当新产物，故不继续。"
             "先定位改动实际落在哪",
             ERROR_ENVIRONMENT,
+            metrics={"redeploy_class": cls, "failed_step": "verify_change",
+                     "steps": [item["step"] for item in steps]},
         )
 
     # 步骤 2（triton）：清 JIT 缓存
@@ -622,6 +699,8 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 f"清 Triton JIT 缓存失败：{result.error_summary()}——不清缓存则旧 "
                 "CCE 二进制污染重编译，改动不生效且不报错",
                 ERROR_ENVIRONMENT,
+                metrics={"redeploy_class": cls, "failed_step": "clean_jit_cache",
+                         "steps": [item["step"] for item in steps]},
             )
 
     # 步骤 2（csrc）：增量重编
@@ -636,6 +715,8 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 f"csrc 增量重编失败：{build.error_summary()}"
                 "——按编译日志修正源码后重提；环境缺件则交人工",
                 ERROR_BUILD,
+                metrics={"redeploy_class": cls, "failed_step": "build_aclnn",
+                         "steps": [item["step"] for item in steps]},
             )
 
     # 步骤 3：重启服务（旧进程仍加载着旧实现，不重启测的还是旧代码）
@@ -657,11 +738,23 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         port=port,
         env=resolved.get("env") if isinstance(resolved.get("env"), dict) else None,
     )
-    if not manager.wait_healthy(
-        port, timeout_sec=float(params.get("health_timeout_sec", _HEALTH_TIMEOUT_SEC))
-    ):
+    health_timeout = float(
+        params.get("health_timeout_sec", _HEALTH_TIMEOUT_SEC)
+    )
+    if not manager.wait_healthy(port, timeout_sec=health_timeout):
         manager.stop()
-        return failed("回灌后服务未能就绪，已终止", ERROR_ENVIRONMENT)
+        return failed(
+            f"回灌后服务未能就绪（窗口 {health_timeout:.0f}s），已终止",
+            ERROR_ENVIRONMENT,
+            # ③ 同款：失败行带层明细。窗口值一并落指标——大模型冷加载可远超
+            # 缺省 900s（真机 27B 实测 931s），排障时先要看的就是"窗口给够了吗"
+            metrics={
+                "redeploy_class": cls,
+                "failed_step": "restart_service",
+                "health_timeout_sec": health_timeout,
+                "steps": [item["step"] for item in steps],
+            },
+        )
 
     # 步骤 4：三层生效验证——每层都是独立观测，执行器只拼结论。
     # **冒烟在前**：Triton 的新缓存条目正是首轮请求触发的 JIT 编译写出的，

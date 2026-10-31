@@ -256,7 +256,10 @@ def freeze_predicate_inputs(
         inputs["non_operator_bottleneck"] = bool(hotspots.get("non_operator"))
         # 真人回灌面（② grant 停点）：对话授权/拒绝须立即落盘进本轮
         # hotspots.json 的 cann_clone_grant（granted/时间/原话摘要）——记录
-        # 在场＝已授权，跨轮轮值同样认（配置关了但先前轮授权落盘的不再问）
+        # 在场＝已授权。此处只认**本轮**文件：freeze 读的就是当前轮
+        # hotspots.json，先前轮落的 grant 不会出现在这里——跨轮不再问实际
+        # 靠的是 source_path 持久化（克隆落盘后 AT-5 放行、不再进 cann_pending
+        # 判定），不是旧轮 grant 被本处读到
         inputs["cann_clone_grant"] = hotspots.get("cann_clone_grant")
         if inputs["candidates_selected"]:
             # ③ 准入禁令（10-30 晚拍板）：正式阶段上一轮 rejected 的算子不得
@@ -393,6 +396,31 @@ def freeze_predicate_inputs(
         len(list(round_perf.glob("*.json"))) if round_perf.is_dir() else 0
     )
     inputs["projection_report_present"] = _nonempty(round_dir / "projection_report.md")
+
+    # ROLLBACK 的复验结论。与 verdict-N 同形的历史：谓词读 rollback_executed /
+    # rollback_verified / rollback_done，而此前**没有任何产出方**——契约测试把
+    # 前两者记在"已知缺口"清单（声明成"协调器注入"而协调器从未注入），ROLLBACK
+    # 阶段成功回退一样走不出去（RB 门恒假停摆），DECIDE 回来后 rollback_done
+    # 恒假又弹回 ROLLBACK 成环。现在 rollback.execute 把结论落
+    # state/rollback-N.json，此处读出。放在 freeze 而非协调器注入：它是产物，
+    # ``tuner replay`` 能离线复算这次路由；三个键自此受契约测试覆盖。
+    rb_state = _json_or_none(run_dir / "state" / f"rollback-{round_no}.json")
+    inputs["rollback_state_present"] = rb_state is not None
+    if rb_state is not None:
+        executed = bool(rb_state.get("executed"))
+        inputs["rollback_executed"] = executed
+        inputs["rollback_verified"] = bool(rb_state.get("verified"))
+        # DECIDE 的路由依据：回退执行过即算 done——它要区分的是"还没回退"与
+        # "回退过了"（后者按 verdict 路由，不再弹回 ROLLBACK）；复验结论由 RB-2
+        # 单独表达。若把 done 定义成"verified"，复验不可得的轮会永远在
+        # ROLLBACK ↔ DECIDE 之间弹环
+        inputs["rollback_done"] = executed
+        unavailable = bool(rb_state.get("verify_unavailable"))
+        inputs["rollback_unavailable"] = unavailable
+        if unavailable:
+            inputs["rollback_unavailable_note"] = str(
+                rb_state.get("unavailable_note") or ""
+            )
 
     # EV-2 本轮 golden 复测产物。与基线侧同构：精度底座要前后两轮对比才有意义，
     # 只有基线一侧无法判定精度是否保持。
@@ -1057,7 +1085,14 @@ def _decide(inputs: dict[str, Any]) -> Decision | None:
 
 
 def _rollback(inputs: dict[str, Any]) -> Decision | None:
-    """ROLLBACK → DECIDE：回退完成且复验通过；失败则 BLOCKED（不得进下一轮）。"""
+    """ROLLBACK → DECIDE：回退完成且复验通过；失败则 BLOCKED（不得进下一轮）。
+
+    RB-2 为假分两种，处置方向不同，文案分开（阻塞码同为
+    BLOCKED_ROLLBACK_FAILED——两者都卡在"复验没有通过"这一层，但下一步动作
+    不同）：观测不可得（① 的 unavailable 态——执行器以"已执行未复验"收口）
+    交人工观测，确认回退实现在跑后 resume；确定未过交人工比对回退目标与
+    实际运行的实现。
+    """
     gates = {
         "RB-1": bool(inputs.get("rollback_executed")),
         "RB-2": bool(inputs.get("rollback_verified")),
@@ -1065,6 +1100,16 @@ def _rollback(inputs: dict[str, Any]) -> Decision | None:
     if all(gates.values()):
         return _decision(DECIDE, ExitReason.ROLLED_BACK, gates, inputs)
     if inputs.get("rollback_executed") and not inputs.get("rollback_verified"):
+        if inputs.get("rollback_unavailable"):
+            note = str(inputs.get("rollback_unavailable_note") or "")
+            return _blocked(
+                "BLOCKED_ROLLBACK_FAILED",
+                inputs,
+                gates,
+                "回退已执行但复验观测不可得——"
+                + (f"（{note}）" if note else "")
+                + "需人工观测确认回退实现在跑后 resume（--unblock）",
+            )
         return _blocked(
             "BLOCKED_ROLLBACK_FAILED", inputs, gates, "回退后复验未通过，不得进入下一轮"
         )

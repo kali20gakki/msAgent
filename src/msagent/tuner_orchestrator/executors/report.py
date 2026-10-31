@@ -28,7 +28,7 @@ from msagent.tuner_orchestrator.executors.base import (
     failed,
     succeeded,
 )
-from msagent.tuner_orchestrator.state import schema
+from msagent.tuner_orchestrator.state import codeid, schema
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
 __all__ = [
@@ -90,8 +90,9 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     入：``context.task.params`` 支持 ``resolved``（已解析配置，缺省时从
     ``baseline/resolved.json`` 读取）与 ``golden_consistency``（底座一致率）。
-    出：成功时产物为 ``baseline/baseline.json``，含吞吐中位数、度量口径锁定与底座
-    一致率；缺性能汇总或口径参数不全时判失败。
+    出：成功时产物为 ``baseline/baseline.json``，含吞吐中位数、度量口径锁定、
+    底座一致率与 ``measured_at``（基线测于何时，取环境快照的 captured_at——
+    基线新鲜度门 ④ 的读时来源）；缺性能汇总或口径参数不全时判失败。
 
     该文件是后续所有轮次的参照：收益相对它计算，口径与它比对。故口径锁定必须在
     此刻完整落盘——事后无法复原当时用的是哪组基准参数。
@@ -135,6 +136,11 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "bench_lock": bench_lock,
         "golden_baseline_consistency": params.get("golden_consistency"),
         "metric": "output_throughput",
+        # 基线测于何时（④ 基线新鲜度）。取基线环境快照的 captured_at——那是
+        # 与这组吞吐数字同一场测量的时间，比文件 mtime 可靠（mv/cp 会改 mtime）。
+        # 快照缺失（老 run / 未采）时为 None：年龄门读到 None 按"量不到"放行，
+        # 不拿猜的时间拦人
+        "measured_at": _env_captured_at(baseline_dir),
     }
 
     rel = "baseline/baseline.json"
@@ -278,6 +284,16 @@ def round_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "status": params.get("status", "active"),
         "action": None,
         "candidates_remaining": params["candidates_remaining"],
+        # 【第六刀产出面】写这份轮摘要的代码身份。消费面（decision.collect）拿
+        # 它与当前进程身份比对，失配轮不被新判定代码消费——判据在新代码里跑、
+        # 读数在旧代码语义下产出，路由结论两边都不认。codeid.compute 进程内只算
+        # 一次，这里的身份是**写侧 import 时刻的那份**，不是本 tick 磁盘上的
+        # 那份（见 codeid 模块说明）。task_id 一并落：查"这份摘要是哪次任务写的"
+        # 不用再翻任务库
+        "producer": {
+            "code_id": codeid.compute()["code_id"],
+            "task_id": context.task.task_id,
+        },
         # 本轮实际使用的度量口径。EV-1 拿它与基线的锁定值逐字段比对——不写则
         # 比对方取不到值，口径一致性判定必然失败。此前 round-N.json 没有这一段，
         # 意味着 E2E_VALIDATE 一旦走到就会判不可比（真机尚未走到该阶段故未暴露）。
@@ -480,6 +496,20 @@ def _load_resolved(deps: ExecutorDeps) -> dict[str, Any] | None:
     except (OSError, json.JSONDecodeError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _env_captured_at(scope_dir: Path) -> str | None:
+    """入：``scope_dir`` 基线目录。出：环境快照的 ``captured_at``；不可读时为 None。
+
+    基线新鲜度（④）的取时来源：快照与吞吐数字同一场测量落盘，故它的采集时间
+    就是"基线测于何时"最贴身的答案。读不到不猜——年龄门按"量不到"放行。
+    """
+    try:
+        data = json.loads((scope_dir / "env_snapshot.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    captured = data.get("captured_at") if isinstance(data, dict) else None
+    return str(captured) if captured else None
 
 
 def register(registry: Any, deps: ExecutorDeps) -> None:

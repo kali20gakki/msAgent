@@ -170,10 +170,15 @@ class EnvComparison:
 def compare(
     baseline_snapshot: dict[str, Any] | None,
     round_snapshot: dict[str, Any] | None,
+    *,
+    tolerance_overrides: dict[str, Any] | None = None,
 ) -> EnvComparison:
     """比较基线与本轮的环境快照。
 
-    入：两份 :func:`capture` 的产物（任一为 None 表示该侧没采到）。
+    入：两份 :func:`capture` 的产物（任一为 None 表示该侧没采到）；
+    ``tolerance_overrides`` 按 key 覆盖 :data:`TOLERANCES` 的容差（④ 拍板：
+    容差可配，来自 ``resolved["tuning"]["env_tolerances"]``，形如
+    ``{"npu_temp_max_c": 20.0}``）。
     出：:class:`EnvComparison`。
 
     **缺一侧即无从判定**，此时返回 ``comparable=True`` 并把原因记进 ``unknown``——
@@ -181,6 +186,11 @@ def compare(
 
     逐项判据是**差值**而非绝对值：两边都在降频区是可比的，一边在一边不在才不可比。
     绝对阈值归健康采样的硬档。
+
+    覆盖面纪律：只认 :data:`TOLERANCES` 里已有的键——新键加不出读数项（读什么、
+    怎么采都在 :func:`capture` 侧，配了也永远没有读数可比）；值非数值的条目不
+    覆盖并记进 ``unknown``——配置笔误不让判定崩溃，但必须可见（本模块的降级方向
+    一律是"可见的没生效"，不是"静默的没生效"）。
     """
     result = EnvComparison()
     if not baseline_snapshot or not round_snapshot:
@@ -194,20 +204,36 @@ def compare(
         )
         return result
 
+    overrides = {
+        str(key): value for key, value in (tolerance_overrides or {}).items()
+    }
     base_values = baseline_snapshot.get("values") or {}
     round_values = round_snapshot.get("values") or {}
     for item in TOLERANCES:
+        delta = item.delta
+        override = overrides.pop(item.key, None)
+        if isinstance(override, (int, float)) and not isinstance(override, bool):
+            delta = float(override)
+        elif override is not None:
+            result.unknown.append(
+                f"{item.label}：env_tolerances 值 {override!r} 非数值，"
+                f"本项容差仍用缺省 {delta:g}"
+            )
         before = base_values.get(item.key)
         after = round_values.get(item.key)
         if not isinstance(before, (int, float)) or not isinstance(after, (int, float)):
             result.unknown.append(f"{item.label}：两侧读数不全，本项未比较")
             continue
         diff = float(after) - float(before)
-        exceeded = diff > item.delta if item.higher_is_worse else abs(diff) > item.delta
+        exceeded = diff > delta if item.higher_is_worse else abs(diff) > delta
         if exceeded:
             result.comparable = False
             result.reasons.append(
                 f"{item.label}由 {before:g} 变为 {after:g}"
-                f"（差 {diff:+g} > 容差 {item.delta:g}）"
+                f"（差 {diff:+g} > 容差 {delta:g}）"
             )
+    for key in sorted(overrides):
+        result.unknown.append(
+            f"env_tolerances 的 {key} 不是认识的环境读数项（以容差表为准），已忽略"
+        )
     return result

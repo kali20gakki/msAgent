@@ -117,6 +117,14 @@ DEFAULT_TUNING_ARGS = {
     "candidate_readmission_ban": True,  # ③ 准入禁令（10-30 拍板）：正式阶段上一轮 rejected 的
                                      # 算子不得作为下一轮 selected（env_or_build 拒因例外可复活）。
                                      # 默认开；调试期在 e2e_config.yaml tuning 节置 false 关掉
+    "health_timeout_sec": None,       # ② 服务就绪等待窗口（秒）。None=自校准（成功 service.start
+                                     # 实测耗时×2，下限 900 上限 3600）；给数即固定窗口。
+                                     # 27B 冷加载实测 931s 超 900 缺省——大模型给显式值或靠自校准
+    "baseline_max_age_hours": 48,     # ④ 基线新鲜度门（小时）：基线测得比这旧，本轮判不可比。
+                                     # null=关门（夜班长跑可自主决定）；缺省 48
+    "env_tolerances": {},             # ④ 环境容差覆盖（key→允许差值），只认容差表已有键
+                                     # （npu_temp_max_c/host_loadavg_1m/npu_hbm_used_mb/
+                                     # service_rss_mb）；值非数值的条目忽略并记进产物 unknown
 }
 
 # D/E/Q 阶段 bench 口径（调优循环与判定脚本消费；temperature 固定 0 不开放）
@@ -183,6 +191,34 @@ def _validate_tuning(tuning: dict) -> None:
     ):
         print("[ERROR] tuning.accuracy_suite_error_codes 必须是非空整数清单"
               "（套件自身错误退出码，如 [3]）", file=sys.stderr)
+        sys.exit(1)
+    # ② ②/④ 三键（10-31 拍板刀批）：typo 在这拦——读侧静默降级会把「配错了」
+    # 隐形成「未配置」（与 accuracy_suite_error_codes 同一条纪律）
+    health = tuning["health_timeout_sec"]
+    if health is not None and (
+        isinstance(health, bool) or not isinstance(health, (int, float)) or health <= 0
+    ):
+        print("[ERROR] tuning.health_timeout_sec 必须是正数（秒）或 null（=自校准）",
+              file=sys.stderr)
+        sys.exit(1)
+    max_age = tuning["baseline_max_age_hours"]
+    if max_age is not None and (
+        isinstance(max_age, bool) or not isinstance(max_age, (int, float)) or max_age <= 0
+    ):
+        print("[ERROR] tuning.baseline_max_age_hours 必须是正数（小时）或 null（=关门）",
+              file=sys.stderr)
+        sys.exit(1)
+    tolerances = tuning["env_tolerances"]
+    if tolerances and (
+        not isinstance(tolerances, dict)
+        or any(
+            isinstance(v, bool) or not isinstance(v, (int, float))
+            for v in tolerances.values()
+        )
+    ):
+        print("[ERROR] tuning.env_tolerances 必须是 key→数值 的 mapping"
+              "（只认容差表已有键：npu_temp_max_c/host_loadavg_1m/"
+              "npu_hbm_used_mb/service_rss_mb）", file=sys.stderr)
         sys.exit(1)
 
 

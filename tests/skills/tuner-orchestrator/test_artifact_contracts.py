@@ -56,9 +56,10 @@ COORDINATOR_INJECTED = {
     "baseline_retry_count",
     "profile_retry_count",
     "profile_num_prompts_ok",
-    "rollback_done",
-    "rollback_executed",
-    "rollback_verified",
+    # rollback_done / rollback_executed / rollback_verified 曾在此列（声明成
+    # "协调器注入"而协调器从未注入——成功回退也走不出 ROLLBACK 阶段）。现在
+    # rollback.execute 落 state/rollback-N.json、freeze 读出，三键移出缺口清单
+    # 自此受本契约覆盖；勿再列回。
     # DE-2：回退/保留指令是否已执行，由协调器在派发回退任务后注入。默认为真，
     # 故缺注入不会误拦——但仍列出以表明来源明确。
     "directive_executed",

@@ -238,6 +238,12 @@ def run_execute(
         ("vllm-ascend", "triton", rd.CLASS_TRITON_KERNEL),
         ("vllm-ascend", "ascendc", rd.CLASS_VLLM_ASCEND_CSRC),
         ("cann", "ascendc", rd.CLASS_CANN_BUILTIN),
+        # 1.95 round-6 Cast 工件钉的口径（10-31 classify 小刀）：dsl＝改面
+        # 工具链承诺（proposal 选中面）、source＝算子定义所在。CANN 算子的
+        # 改面可走 torch/triton 工具链——source=cann×dsl=torch×带 source_path
+        # 是真实形态，旧矩阵把这类拒了＝契约误报
+        ("cann", "torch", rd.CLASS_PYTHON_LAYER),
+        ("cann", "triton", rd.CLASS_TRITON_KERNEL),
     ],
 )
 def test_classify_matrix(source, dsl, expected):
@@ -252,15 +258,16 @@ def test_classify_matrix(source, dsl, expected):
         (None, "triton"),
         ("vllm", None),
         ("", ""),
-        ("vllm", "ascendc"),  # vllm 主仓没有 AscendC 域
-        ("cann", "triton"),  # CANN 算子库只有 AscendC 实现
-        ("cann", "torch"),
+        ("vllm", "ascendc"),  # vllm 主仓没有 AscendC 域——真矛盾，拒绝保留
         ("k8s", "triton"),  # 词表外
         ("vllm", "cuda"),  # 词表外
     ],
 )
 def test_classify_refuses_missing_or_illegal_facts(source, dsl):
-    """缺事实或组合不合法一律拒收，说明里讲清原因——回灌路径不能猜。"""
+    """缺事实或组合不合法一律拒收，说明里讲清原因——回灌路径不能猜。
+
+    cann×torch / cann×triton 已移出拒绝清单（改面语义，见上方矩阵）；
+    vllm×ascendc 保留拒绝——那是真矛盾（主仓没有 AscendC 域），不是改面问题。"""
     cls, reason = rd.classify(source, dsl)
     assert cls == ""
     assert reason

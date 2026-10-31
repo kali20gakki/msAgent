@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from msagent.tuner_orchestrator.state import schema
+from msagent.tuner_orchestrator.state import codeid, schema
 
 __all__ = [
     "DEFAULT_GOAL_PCT",
@@ -59,6 +59,8 @@ KEEP_THRESHOLD_FLOOR_PCT = 0.1
 KEEP_THRESHOLD_SPAN_PCT = 0.9
 
 KEEP_THRESHOLD_MODES = ("fixed", "decaying")
+# ④ 拍板后不再按此旋钮路由（不可比轮一律转 BLOCKED_ENV）；保留解析是为了
+# 旧 baseline/CLI 带着它不报错——配了 keep 不再意味着"保留后继续"
 NEEDS_REVIEW_POLICIES = ("rollback", "keep")
 
 
@@ -133,6 +135,13 @@ class EvalInputs:
     # 与「写了但读不出」（写盘中断/损坏）区分开——池耗尽入口据它豁免"缺文件"，
     # 真损坏不在豁免面内。缺省空 + 入口事实缺省 False ⇒ 旧语义逐字节不变
     json_less_rounds: tuple[int, ...] = ()
+    # 【第六刀消费面】producer 戳与当前进程代码身份不符的可读轮号。round-N.json
+    # 由 report.round_summary 落 ``producer.code_id``（写侧身份，进程内缓存）；
+    # :func:`collect` 用**当前进程**身份比对全部可读轮，失配记入此处，
+    # :func:`evaluate` 对最新 done 轮转 blocked——判定代码升级后不消费旧代码
+    # 语义下的读数。旧盘无戳（升级前落盘）与当前身份 UNKNOWN 都不核：
+    # 不用猜的身份拦人，也不用新纪律要求旧产物
+    stale_producer_rounds: tuple[int, ...] = ()
     root: str = ""
 
 
@@ -257,6 +266,21 @@ def collect(
     # 默认 max_rounds=10 跑满即触发误判。
     rounds.sort(key=lambda item: item.round_no)
 
+    # 【第六刀消费面】消费侧出处核：可读轮的 producer 戳 vs 当前进程代码身份。
+    # 写侧（report.round_summary）落的是**写它那份代码**的身份（codeid.compute
+    # 进程内缓存、贴近 import 时刻）；此处算当前身份逐轮比对。判据只用
+    # "有戳且失配"——旧盘无戳（升级前落盘的轮）不核（115 round-4 那类旧产物由
+    # ④ 的 comparable 面拦，不由身份面拦），当前身份 UNKNOWN 也不核（哈希不出
+    # 身份时的降级方向是"多算/不拦"，见 codeid 模块说明）。
+    current_code_id = codeid.compute()["code_id"]
+    stale_producer: list[int] = []
+    if current_code_id != codeid.UNKNOWN:
+        for item in rounds:
+            producer = item.raw.get("producer")
+            stamp = producer.get("code_id") if isinstance(producer, dict) else None
+            if isinstance(stamp, str) and stamp and stamp != current_code_id:
+                stale_producer.append(item.round_no)
+
     return EvalInputs(
         baseline=baseline,
         rounds=tuple(rounds),
@@ -268,6 +292,7 @@ def collect(
         baseline_missing=baseline_missing,
         exhausted_entry=exhausted_entry,
         json_less_rounds=tuple(sorted(json_less)),
+        stale_producer_rounds=tuple(sorted(stale_producer)),
         root=str(root),
     )
 
@@ -441,6 +466,21 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             "无任何已完成复测的轮（round-N.json 缺失或 schema 不合法）", inputs
         )
 
+    # 【第六刀消费面】最新 done 轮的 producer 戳与当前进程身份不符 → blocked。
+    # 产出面（规划器的 done_by_current_code）负责不派发不消费旧码成功行；此处
+    # 兜的是消费面：判定代码升级后，若最新轮仍是旧码产出的轮摘要——判据在新
+    # 代码里跑、读数在旧代码语义下产出，路由结论两边都不认。转阻塞报人重跑
+    # 该轮 E2E（阶段可重派、自愈），不替它猜一个结论。历史轮不拦：它们只作
+    # 审计证据，进判定的只有最新 done 轮
+    if done[-1].round_no in inputs.stale_producer_rounds:
+        n = done[-1].round_no
+        return _blocked(
+            f"round-{n} 的轮摘要是旧代码产出的（producer 戳与当前代码身份不符），"
+            "当前判定代码不消费它——请重跑该轮 E2E 复测（阶段可重派）后重判",
+            inputs,
+            latest_round_no=n,
+        )
+
     # ======================== 状态推导 ========================
 
     params = _resolve_loop_params(inputs)
@@ -504,21 +544,27 @@ def evaluate(inputs: EvalInputs) -> Verdict:
     needs_review = not comparable
 
     round_directive: dict | None = None
-    # 仅对**待决轮**（action=null）给出处置指令；已回填 action 的轮是历史，不再改判
+    # 仅对**待决轮**（action=null）给出处置指令；已回填 action 的轮是历史，不再改判。
+    # 顺序即路由（④ 拍板重排）：**口径不可比先于回退判据**。comparable=false 时
+    # gain / precision_pass / service_stable 与它同源（同一场 E2E 复测、同一个
+    # 分母）——读数整体不作数，"回退判据成立"本身就从不可信的读数里推出来。
+    # 真机 115 round-4 的教训：分母虚高 15.6% 的负增益被旧顺序按 need_rollback
+    # 路由走回退，把"数据说不清"错当成了"确定变差"。
     if latest.action is None:
-        if need_rollback:
+        if needs_review:
+            # 第三态：数据说不清。既不路由回退也不路由保留——读数不可信时，两种
+            # 处置都是在替不可信的数据做决定（回退会丢掉可能真实的改动，保留会
+            # 把未经证实的读数当生效态）。direct 给 needs_review，停止条件区据它
+            # 转 BLOCKED_ENV；needs_review_policy 旋钮保留解析、不再路由
+            directive = "needs_review"
+            note = (
+                "口径不可比（comparable=false）：本轮读数整体不作数，"
+                "请理好现场后 resume 重测同一改动——不是优化无效"
+            )
+        elif need_rollback:
             # 回退目标是上一生效态而非 baseline——多轮累积的收益不能因一轮失败清零
             directive = "rollback"
             note = "回退到上一生效态（非 baseline）；round-N 产物保留，action 字段回填后重跑判定"
-        elif needs_review:
-            # 第三态：数据说不清。默认按 rollback 处置（保守），可配 keep
-            directive = (
-                "rollback" if params.needs_review_policy == "rollback" else "keep"
-            )
-            note = (
-                "口径不可比（comparable=false）：不计入收益，生效态不变；"
-                f"按 needs_review_policy={params.needs_review_policy} 处置"
-            )
         else:
             directive = "keep"
             note = "改动保留并作为下一轮的生效态"
@@ -597,6 +643,21 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             "请理好现场后 resume 重测同一改动——不是优化无效",
         )
 
+    # ①″ 本轮口径不可比（④ 拍板）：待决轮且 directive=needs_review 时转阻塞。
+    # 与 ①′ 同向（环境问题阻塞、可 resume），但判据是**本轮**不可比而非连续
+    # 累积——上一轮不可比就该停下，不该带着不作数的读数再跑下一轮（旧路径按
+    # needs_review_policy 走 keep-continue 或 rollback，两条都是在替不可信读数
+    # 做决定）。E2E 阶段可重派：理好现场后 resume 会重测同一改动，自愈，无结论
+    # 损失。排在 ①′ 之后——连续累积的文案更具体，两者阻塞码相同。
+    if round_directive is not None and round_directive["directive"] == "needs_review":
+        state["blocked_reason"] = "BLOCKED_ENV"
+        return finish(
+            "blocked",
+            f"round-{latest.round_no} 口径不可比，本轮读数整体不作数"
+            "（gain/precision/stability 与 comparable 同源）：请理好现场后 resume "
+            "重测同一改动——回退与继续都建立在不可信的读数上",
+        )
+
     # ② 收益枯竭：连续 no_gain_rounds 轮（默认 3）增量 ≤ 阈值。
     # 防的是"还能跑但不值得跑"——继续投入产出比过低。
     if no_gain_count >= params.no_gain_rounds:
@@ -646,17 +707,9 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             f"round-{latest.round_no} 增量 {latest_gain:+.1f}% / 精度 "
             f"{'pass' if latest_e2e.get('precision_pass') else 'FAIL'} → 回退后继续",
         )
-    # needs_review 且策略为 keep：保留改动但明示收益不可信
-    if (
-        round_directive is not None
-        and round_directive["directive"] == "keep"
-        and needs_review
-    ):
-        return finish(
-            "continue",
-            f"round-{latest.round_no} 口径不可比，不计收益；"
-            f"按 needs_review_policy=keep 保留后继续",
-        )
+    # needs_review 的 keep-continue 分支已删（④ 拍板）：不可比轮在停止条件区
+    # （①″）转 BLOCKED_ENV，不再"按 needs_review_policy=keep 保留后继续"——
+    # 那会在生效态上留下收益未经证实的改动，还把"数据说不清"静默记成了一次 keep
     cumulative_text = (
         cumulative_gain if cumulative_gain is None else round(cumulative_gain, 1)
     )

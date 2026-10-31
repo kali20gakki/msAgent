@@ -19,12 +19,23 @@
    * 代码组（两档都做）：每棵树无已跟踪改动；切过提交的树 HEAD 与目标一致。
    * ``full`` 追加生效观测，与 redeploy 的三层验证同一套（方向无关）：服务
      进程为回退后新起、``/proc/<pid>/maps`` 指向本 run 的实现、冒烟后 serve.log
-     无 JIT 回退标记。**"没测到"与"测到没有"同样挡住**。
+     无 JIT 回退标记。每层结论**三态**：pass / fail / unavailable（① 拍板）——
+     "没测到"与"测到没有"是两回事：前者是观测通道不在（/proc 读不到、日志窗口
+     划不出、HTTP 通道不可用），后者才是实打实的"在跑的不是回退到的实现"。
+     任一层 fail 即整体判失败（确定的未过）；无 fail 而有 unavailable 即整体
+     **不可得**——不判失败（重派只会原样再来一遍、还多烧一次服务重启），以
+     "已执行未复验"落 ``state/rollback-<轮>.json``，由阶段谓词转阻塞交人工观测。
    * ``minimal`` 只验代码组（观测通道受限或调试时显式降档）。
 
 第三步失败不得继续：此时实际运行的是什么代码已无法确定，再往下的任何度量都不可
 采信。故校验不通过时返回失败，由阶段谓词转入阻塞态等待人工处置，而非带病进入
 下一轮。
+
+**复验结论落 ``state/rollback-<轮>.json``**：ROLLBACK 门禁（RB-1/RB-2）与 DECIDE
+路由的 ``rollback_done`` 此前读的是协调器注入项——而协调器从未注入过（契约测试
+的已知缺口清单记着它们），成功回退一样走不出本阶段。现在由本执行器把
+``executed``/``verified``/``verify_unavailable`` 如实落盘，冻结输入从文件读取，
+``tuner replay`` 因此可离线复算这次路由。
 
 **回退到哪一档如实记**：账本 keep 的是"commit + 工作树改动"时，丢弃工作树改动只能
 回到提交基态——那是更早的已知好态（保守方向合法），但不是账本记的那个实现。此时
@@ -35,6 +46,7 @@ keep 时的快照，属"轮间回退"件的范畴。
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -64,9 +76,12 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     （回退目标提交，缺省时取生效态记录值）、``restart_service``（是否重启服务，
     默认是；为否时服务层观测一并跳过——那是"声明本次回退不涉运行时"，不是
     "没测到"）、``serve_command``、``port``、``model_name``（冒烟用）、
+    ``health_timeout_sec``（就绪等待上限；规划器按配置与起服实测自校准后下发）、
     ``verify_mode``（``full`` 默认 / ``minimal`` 只验代码组）。
     出：成功时指标记录各步骤结果与 ``rollback_executed``/``rollback_verified``
-    （RB-1/RB-2 门禁的输入）；任一步骤失败即判失败，类别为环境问题（不重试）。
+    （RB-1/RB-2 门禁的输入），并把复验结论落 ``state/rollback-<轮>.json``；
+    任一步骤失败即判失败（类别为环境问题，不重试）且失败行**带 steps 层明细**
+    ——真机 0057/0058 复验层误报时排障只能靠猜，就是失败行丢了明细的教训（③）。
     """
     params: dict[str, Any] = context.task.params
     mode = str(params.get("verify_mode") or "full")
@@ -106,7 +121,9 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
         details.append(f"{tree}：{detail}")
         if not restored:
-            return failed(f"恢复代码失败：{detail}", ERROR_ENVIRONMENT)
+            # ③：失败行带 steps——恢复到哪棵树失败、之前各树恢复到什么状态，
+            # 都是继续排障要用的层明细
+            return failed(f"恢复代码失败：{detail}", ERROR_ENVIRONMENT, metrics={"steps": steps})
     steps["restore_code"] = "；".join(details)
     steps["trees"] = trees
     # 恢复成功即清除半应用标记：代码已回到已知提交/干净树，"代码态未知"的前提
@@ -128,16 +145,28 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 "需要重启服务，但缺少启动命令或端口"
                 "——派发参数里带上 serve_command 与 port 后重提",
                 ERROR_CONTRACT,
+                metrics={"steps": steps},
             )
+        health_timeout = float(params.get("health_timeout_sec", 900))
+        steps["health_timeout_sec"] = health_timeout
+        started = time.monotonic()
         handle = manager.start(list(serve_command), port=port, env=params.get("env"))
         new_pid = handle.pid
-        healthy = manager.wait_healthy(
-            port, timeout_sec=float(params.get("health_timeout_sec", 900))
+        healthy = manager.wait_healthy(port, timeout_sec=health_timeout)
+        health_wait = time.monotonic() - started
+        steps["health_wait_sec"] = round(health_wait, 1)
+        steps["restart_service"] = (
+            f"就绪（{health_wait:.0f}s）" if healthy else f"未就绪（窗口 {health_timeout:.0f}s）"
         )
-        steps["restart_service"] = "就绪" if healthy else "未就绪"
         if not healthy:
             manager.stop()
-            return failed("回退后服务未能就绪", ERROR_ENVIRONMENT)
+            # ③：就绪窗口与实际等待时长都进失败行——大模型冷加载可远超缺省
+            # 900s（真机 27B 实测 931s），先要看的就是"窗口给够了吗"
+            return failed(
+                f"回退后服务未能就绪（窗口 {health_timeout:.0f}s，已等待 {health_wait:.0f}s）",
+                ERROR_ENVIRONMENT,
+                metrics={"steps": steps},
+            )
     else:
         steps["restart_service"] = "跳过"
 
@@ -146,7 +175,7 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     code_ok, code_note = _verify_code(deps, trees, commit_tree, target)
     verify: dict[str, Any] = {"code_ok": code_ok, "code_note": code_note}
     if mode == "full" and restarted:
-        effective_ok, effective = _verify_effective(
+        effective_status, effective = _verify_effective(
             deps,
             params,
             trees=trees,
@@ -154,32 +183,116 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             new_pid=new_pid,
         )
         verify["effective"] = effective
+        verify["effective_status"] = effective_status
     elif mode == "full":
         verify["effective"] = "跳过（未重启服务——声明本次回退不涉运行时）"
-        effective_ok = True
+        effective_status = "pass"
     else:
         verify["effective"] = "跳过（minimal 档只验代码组）"
-        effective_ok = True
+        effective_status = "pass"
     steps["verify"] = verify
     if not code_ok:
-        return failed(f"回退后代码组复核未过：{code_note}", ERROR_ENVIRONMENT)
-    if not effective_ok:
-        return failed("回退后生效观测未过：实际在跑的不是回退到的实现", ERROR_ENVIRONMENT)
+        return failed(
+            f"回退后代码组复核未过：{code_note}",
+            ERROR_ENVIRONMENT,
+            metrics={"steps": steps},
+        )
+    if effective_status == "fail":
+        return failed(
+            "回退后生效观测未过：实际在跑的不是回退到的实现",
+            ERROR_ENVIRONMENT,
+            metrics={"steps": steps},
+        )
+    verified = code_ok and effective_status == "pass"
 
     partial_note = _partial_restore_note(recorded)
     if partial_note:
         steps["partial_restore"] = partial_note
 
+    unavailable_note = ""
+    if effective_status == "unavailable":
+        # ① 拍板：观测不可得 ≠ 确定未过。回退序列本身已执行完（代码已恢复、
+        # 服务已重启），复验的某一层是"没测到"——重派本任务只会原样再来一遍、
+        # 还多烧一次服务重启。以"已执行未复验"收口，交人工观测后处置
+        layers = effective if isinstance(effective, dict) else {}
+        statuses = layers.get("layer_status") or {}
+        layer_notes = layers.get("layer_notes") or {}
+        unavailable_note = (
+            "；".join(
+                f"{name}：{layer_notes.get(name, '')}"
+                for name, st in statuses.items()
+                if st == "unavailable"
+            )
+            or "生效观测通道不可用"
+        )
+
+    # 复验结论落盘：RB-1/RB-2 与 rollback_done 的产出方（此前是协调器注入项
+    # 而协调器从未注入——契约测试已知缺口清单记着它们，成功回退也走不出本阶段）
+    state_written = _write_state(
+        deps,
+        context,
+        target=target,
+        verified=verified,
+        unavailable=bool(unavailable_note),
+        unavailable_note=unavailable_note,
+        steps=steps,
+    )
+    if not state_written:
+        steps["state_write"] = "落盘失败——复验门输入缺失，机器会重派本任务"
+
     return succeeded(
         metrics={
             "target_commit": target,
             "steps": steps,
-            # 门禁的两个输入此前**没有任何产出方**，ROLLBACK 阶段因此走不出去。
-            # 由本执行器如实给出：执行到这里即已执行，复验通过才算复验通过。
+            # 门禁的两个输入：执行到这里即已执行，复验通过才算复验通过。
+            # unavailable 时 verified=False——谓词据此转阻塞（不判失败：那会
+            # 按确定性失败烧三次重派，每次都白白重启一回服务）
             "rollback_executed": True,
-            "rollback_verified": code_ok and effective_ok,
+            "rollback_verified": verified,
+            "verify_unavailable": bool(unavailable_note),
+            **({"verify_unavailable_note": unavailable_note} if unavailable_note else {}),
         }
     )
+
+
+def _write_state(
+    deps: ExecutorDeps,
+    context: RunnerContext,
+    *,
+    target: str,
+    verified: bool,
+    unavailable: bool,
+    unavailable_note: str,
+    steps: dict[str, Any],
+) -> bool:
+    """把复验结论写进 ``state/rollback-<轮>.json``。
+
+    入：``deps``、``context``（取轮号）、``verified`` 复验是否通过、
+    ``unavailable``/``unavailable_note`` 观测不可得与否及其层明细、``steps``
+    各步骤结果。出：是否落盘成功（失败不挡主流程——代价是复验门输入缺失、
+    机器重派本任务，见调用处 steps 注记）。
+    """
+    from msagent.tuner_orchestrator.state.artifacts import atomic_write_json
+
+    round_no = int(context.task.round_no or 0)
+    if round_no <= 0:
+        return False
+    payload = {
+        "round": round_no,
+        "executed": True,
+        "verified": verified,
+        "verify_unavailable": unavailable,
+        "unavailable_note": unavailable_note,
+        "target_commit": target,
+        "steps": steps,
+    }
+    try:
+        atomic_write_json(
+            Path(deps.run_dir) / "state" / f"rollback-{round_no}.json", payload
+        )
+    except OSError:
+        return False
+    return True
 
 
 def _restore_targets(
@@ -284,32 +397,83 @@ def _verify_effective(
     trees: list[str],
     old_pid: int | None,
     new_pid: int | None,
-) -> tuple[bool, dict[str, Any]]:
+) -> tuple[str, dict[str, Any]]:
     """full 档的生效观测（redeploy 三层同款、方向无关）：新起进程 / maps / 冒烟。
 
-    出：``(是否通过, 各层结果)``。任一层"没测到"（/proc 读不到、日志窗口划不出、
-    HTTP 通道不可用）都算不通过——与 redeploy 的"三层是 AND"同一条纪律。
+    出：``(整体结论, 各层结果)``。整体结论**三态**（① 拍板）：任一层 ``fail``
+    即 ``"fail"``（确定的未过——在跑的不是回退到的实现）；无 fail 而有
+    ``unavailable`` 即 ``"unavailable"``（观测通道不在，重派只会原样再来一遍）；
+    否则 ``"pass"``。各层结果带 ``layer_status``/``layer_notes``（层名→三态/
+    说明）与既有布尔键（``new_process``/``maps``/``no_jit_fallback``——pass 的
+    折叠，redeploy 布尔口径可对照读）。
+
+    三层判据：新起进程（新 pid 缺→unavailable、与旧同→fail）；maps 走
+    ``rd.maps_layer``（/proc 读不到或无期望片段→unavailable、读到了而期望路径
+    不在场→fail）；冒烟走 ``rd._smoke_parts``（发不出/无响应/窗口划不出→
+    unavailable，发出了而非 200 或窗口里有 JIT 回退标记→fail）。判据取自结构化
+    字段而非解析 note 文本——后者会随文案漂移。
     """
-    layers: dict[str, Any] = {}
-    pid = new_pid or old_pid or 0
-    layers["new_process"] = bool(new_pid) and new_pid != old_pid
+    statuses: dict[str, str] = {}
+    notes: dict[str, str] = {}
+    # 第一层：新起进程
+    if not new_pid:
+        statuses["new_process"] = "unavailable"
+        notes["new_process"] = "重启后拿不到新进程号——进程面无从验证"
+    elif new_pid == old_pid:
+        statuses["new_process"] = "fail"
+        notes["new_process"] = f"进程号未变（{new_pid}）——跑着的还是重启前那个进程"
+    else:
+        statuses["new_process"] = "pass"
+        notes["new_process"] = f"新进程号 {new_pid}（旧 {old_pid}）"
+    # 第二层：maps 指向本 run 的实现（期望 = 恢复的树 + 部署包目录）
     expected = [str(t) for t in trees]
     pkg_dir = rd._vllm_ascend_pkg_dir(deps, _read_resolved(deps))  # noqa: SLF001 - 与 test_redeploy 同款引用
     if pkg_dir:
         expected.append(pkg_dir)
-    layers["maps"], maps_note = rd._maps_contains(pid, expected)  # noqa: SLF001 - 同上
-    layers["maps_note"] = maps_note
+    pid = new_pid or old_pid or 0
+    statuses["maps"], notes["maps"] = rd.maps_layer(pid, expected)
+    # 第三层：冒烟后 serve.log 无 JIT 回退标记
     manager = deps.service_manager()
-    no_jit, _model, smoke_note = rd.smoke_check(
+    parts = rd._smoke_parts(
         deps,
         port=int(params.get("port") or 0),
         model_name=str(params.get("model_name") or ""),
         log_path=manager.log_path,
     )
-    layers["no_jit_fallback"] = no_jit
-    layers["smoke_note"] = smoke_note
-    ok = bool(layers["new_process"]) and bool(layers["maps"]) and bool(no_jit)
-    return ok, layers
+    if parts["jit_markers"]:
+        statuses["smoke"] = "fail"
+        notes["smoke"] = parts["note"]
+    elif not parts["request_issued"] or parts["status_code"] in (None, 0):
+        # status 0＝传输层没拿到响应（连不上/无应答），与"没发出"同属观测通道
+        # 不在；拿到了真实状态码而非 200 才是"测到没有"
+        statuses["smoke"] = "unavailable"
+        notes["smoke"] = parts["note"] or "冒烟请求未能发出"
+    elif parts["status_code"] != 200:
+        statuses["smoke"] = "fail"
+        notes["smoke"] = parts["note"]
+    elif parts["log_window"] is None:
+        statuses["smoke"] = "unavailable"
+        notes["smoke"] = parts["note"] or "日志窗口划不出，JIT 面没核到"
+    else:
+        statuses["smoke"] = "pass"
+        notes["smoke"] = parts["note"]
+
+    if "fail" in statuses.values():
+        status = "fail"
+    elif "unavailable" in statuses.values():
+        status = "unavailable"
+    else:
+        status = "pass"
+    layers: dict[str, Any] = {
+        "new_process": statuses["new_process"] == "pass",
+        "maps": statuses["maps"] == "pass",
+        "no_jit_fallback": statuses["smoke"] == "pass",
+        "maps_note": notes["maps"],
+        "smoke_note": notes["smoke"],
+        "layer_status": statuses,
+        "layer_notes": notes,
+    }
+    return status, layers
 
 
 def _partial_restore_note(recorded: EffectiveState | None) -> str:

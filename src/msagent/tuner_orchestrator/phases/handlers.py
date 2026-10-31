@@ -23,6 +23,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 from msagent.tuner_orchestrator.phases import model as pm
@@ -129,6 +130,20 @@ class PlanContext:
             and row.get("kind") == kind
         ]
         return len(codeid.rows_since(rows, self.code_since))
+
+    def done_by_current_code(self, kind: str) -> bool:
+        """入：``kind`` 任务类型。出：**这份代码**是否已成功过该类型。
+
+        【第六刀产出面】``done`` 的账本语义是"这件事做过了"，本方法是"当前代码
+        认可这件事做过"。控制面代码升级后，旧代码的成功行不再顶住派发门——
+        判据换了语义（如 ④ 的可比性、⑥ 的收敛批）或修了把"空转"记成功的缺陷
+        时，重派让新代码把那件事按新语义再做/再判一遍（115 手术「作废 done
+        记录」的代码化：机器已过该阶段的罕见形态走手术册，在跑的 run 靠重派
+        自愈）。与派发层幂等复用面（dispatcher 的 code-aware 复用）互补：那边
+        管"同一份代码不重复做"，这边管"换了代码的旧成功不顶门"。无分界点时
+        全算——降级方向与 :meth:`count_since_code` 一致。
+        """
+        return self.count_since_code(kind) > 0
 
     def done_with(self, kind: str, matches: dict[str, Any]) -> bool:
         """入：``kind`` 任务类型、``matches`` 须逐项相等的派发参数。出：是否存在
@@ -306,9 +321,7 @@ def _baseline(context: PlanContext) -> list[Task]:
                     "service.start",
                     {
                         "resolved": resolved,
-                        "health_timeout_sec": context.params.get(
-                            "health_timeout_sec", 900
-                        ),
+                        "health_timeout_sec": _health_timeout(context),
                         # 已有存活实例时复用；此处是"不存活"路径，故需真正启动
                         "reuse_running": True,
                     },
@@ -348,9 +361,12 @@ def _baseline(context: PlanContext) -> list[Task]:
                 resources=["service"],
             )
         ]
-    if not context.done("bench.aggregate"):
+    # 【第六刀】汇总与摘要按 done_by_current_code 判：它们是判据的组装面，
+    # 换代码＝换判据语义（perf 的执行面则照旧 done——测量的"做过"不随控制面
+    # 代码变）
+    if not context.done_by_current_code("bench.aggregate"):
         return [context.task("bench.aggregate", {"scope": "baseline"})]
-    if not context.done("report.baseline_summary"):
+    if not context.done_by_current_code("report.baseline_summary"):
         return [
             context.task(
                 "report.baseline_summary",
@@ -462,7 +478,7 @@ def _ensure_service(context: PlanContext) -> Task | None:
 
     request = svc.ensure_start_request(
         context.resolved,
-        health_timeout_sec=context.params.get("health_timeout_sec", 900),
+        health_timeout_sec=_health_timeout(context),
     )
     return context.task(
         "service.start",
@@ -470,6 +486,53 @@ def _ensure_service(context: PlanContext) -> Task | None:
         resources=["service", "port"],
         side_effects=["service_lifecycle"],
     )
+
+
+def _health_timeout(context: PlanContext) -> float:
+    """出：服务就绪等待窗口（秒）。② 拍板——窗口按体量可配＋自校准。
+
+    优先级：run 级参数 ``health_timeout_sec``（既有路径，保留）> 配置
+    ``resolved["tuning"]["health_timeout_sec"]``（数即返回；``None``/缺省走
+    自校准）> 自校准 > 缺省 900。
+
+    自校准＝成功的 ``service.start`` 行里最长一次的执行耗时（任务内含
+    ``wait_healthy``，执行时长≈就绪等待）×2——×2 是给重启后的首请求与冷缓存
+    留量；下限 900（缺省不因一次快启动而缩水）、上限 3600（护栏：观测异常如
+    时钟漂移不该把窗口推到小时级）。真机教训：27B 冷加载实测 931s，超缺省
+    900s——大模型起不活不是环境坏了，是窗口没按体量给。
+
+    读**任务史**而非本 tick 现测：窗口要在起服**之前**就知道，唯一可用的先验
+    就是上一次起服实测。无任何成功起服记录时回落缺省（首轮/全新 run）。
+    """
+    override = context.params.get("health_timeout_sec")
+    if isinstance(override, (int, float)) and not isinstance(override, bool) and override > 0:
+        return float(override)
+    tuning = ((context.resolved or {}).get("tuning") or {}).get("health_timeout_sec")
+    if (
+        isinstance(tuning, (int, float))
+        and not isinstance(tuning, bool)
+        and tuning > 0
+    ):
+        return float(tuning)
+    observed = 0.0
+    for row in context.store.tasks_by_state("succeeded"):
+        if row.get("kind") != "service.start":
+            continue
+        started = row.get("started_at")
+        finished = row.get("finished_at")
+        if not started or not finished:
+            continue
+        try:
+            elapsed = (
+                datetime.fromisoformat(str(finished))
+                - datetime.fromisoformat(str(started))
+            ).total_seconds()
+        except ValueError:
+            continue
+        observed = max(observed, elapsed)
+    if observed <= 0:
+        return 900.0
+    return max(900.0, min(3600.0, 2.0 * observed))
 
 
 def _operator_tuning(context: PlanContext) -> list[Task]:
@@ -720,13 +783,13 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
                 resources=["service"],
             )
         ]
-    if not context.done("bench.aggregate"):
+    if not context.done_by_current_code("bench.aggregate"):
         return [context.task("bench.aggregate", {"scope": context.round_no})]
 
     # 精度比对：基线侧有 golden 清单才做（无 golden 数据集时基线侧也没跑，
     # 两侧对称）。本轮侧的清单由 bench.golden 落在同构位置。
     baseline_index = _golden_index("baseline")
-    if (run_dir / baseline_index).is_file() and not context.done(
+    if (run_dir / baseline_index).is_file() and not context.done_by_current_code(
         "report.golden_compare"
     ):
         dataset = context.params.get("custom_dataset_path")
@@ -754,7 +817,7 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
             )
         ]
 
-    if not context.done("report.projection"):
+    if not context.done_by_current_code("report.projection"):
         projection_params = context.params.get("projection")
         if isinstance(projection_params, dict) and projection_params:
             return [
@@ -768,7 +831,7 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
         # BLOCKED_PROJECTION_PARAMS_MISSING 报人（115修 A：此前静默跳过，
         # 门恒假空转到停泊）
 
-    if not context.done("report.round_summary"):
+    if not context.done_by_current_code("report.round_summary"):
         comparability = _comparability(context)
         return [
             context.task(
@@ -797,24 +860,83 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
 def _comparability(context: PlanContext) -> envsnap.EnvComparison:
     """入：``context`` 规划上下文。出：本轮的可比性结论。
 
-    两项合一：压测参数逐字段一致（``bench_lock_match``，EV-1 同源）与环境未显著漂移
-    （基线/本轮两份快照逐项比）。任一不满足即不可比。
+    三项合一：压测参数逐字段一致（``bench_lock_match``，EV-1 同源）、环境未显著
+    漂移（基线/本轮两份快照逐项比，容差可配 ④）、基线够新（年龄门 ④，缺省
+    48h）。任一不满足即不可比。
 
-    **分开记原因**：读的人要知道"为什么不可比"才能处置——参数不符是配置问题（改回去
-    重测），环境漂移是现场问题（等环境恢复或换时段重测）。只给一个 false 两种都没法处理。
+    **分开记原因**：读的人要知道"为什么不可比"才能处置——参数不符是配置问题（改
+    回去重测），环境漂移是现场问题（等环境恢复或换时段重测），基线太老是时效问题
+    （重测基线），只给一个 false 谁都没法处理。基线新鲜度排 reasons 首位：它是
+    另两项的前提——快照比对说"环境没怎么变"的前提是"比的是不久前的基线"。
 
-    ``unknown`` 一并带出：缺快照时本函数不判不可比（老 run 没有快照），但"这次没真查"
-    必须出现在产物里，否则"可比"这个结论会在从未校验的情况下被当成已校验。
+    ``unknown`` 一并带出：缺快照时本函数不判不可比（老 run 没有快照），但"这次
+    没真查"必须出现在产物里，否则"可比"这个结论会在从未校验的情况下被当成已
+    校验。年龄门同款纪律：量不到基线的测量时间就不拦——不用猜的时间拦人。
     """
     run_dir = context.store.run_dir
     result = envsnap.compare(
         _json_or_none(envsnap.snapshot_path(run_dir, "baseline")),
         _json_or_none(envsnap.snapshot_path(run_dir, f"round-{context.round_no}")),
+        tolerance_overrides=((context.resolved or {}).get("tuning") or {}).get(
+            "env_tolerances"
+        ),
     )
     if not bool(context.inputs.get("bench_lock_match", True)):
         result.comparable = False
         result.reasons.insert(0, "压测参数与基线锁定值不一致（EV-1）")
+    max_age_hours = _baseline_max_age_hours(context)
+    if max_age_hours is not None:
+        measured = _baseline_measured_at(run_dir)
+        if measured:
+            try:
+                age_hours = (
+                    datetime.now(timezone.utc) - datetime.fromisoformat(measured)
+                ).total_seconds() / 3600
+            except (ValueError, TypeError):
+                age_hours = None
+            if age_hours is not None and age_hours > max_age_hours:
+                result.comparable = False
+                result.reasons.insert(
+                    0,
+                    f"基线测于 {measured}（距今 {age_hours:.0f}h > "
+                    f"{max_age_hours:g}h 上限）——现场早已不是基线时的现场，"
+                    "重测基线后再比",
+                )
     return result
+
+
+def _baseline_max_age_hours(context: PlanContext) -> float | None:
+    """出：基线新鲜度门的小时上限；``None``＝显式关（④）。
+
+    取值自 ``resolved["tuning"]["baseline_max_age_hours"]``，缺省 48——长于共享
+    集群的一个稳定窗，短到不至于把换了一批负载的现场还当同一个现场。显式
+    ``null`` 关门（真机夜班长跑可自主决定）；配置笔误（非正数/非数值）回落
+    缺省——关门必须显式，笔误不配上"悄悄不比新鲜度"。
+    """
+    raw = ((context.resolved or {}).get("tuning") or {}).get(
+        "baseline_max_age_hours", 48
+    )
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        return float(raw)
+    return 48.0
+
+
+def _baseline_measured_at(run_dir: Path) -> str | None:
+    """出：基线测于何时；量不到为 ``None``。
+
+    先读 ``baseline/baseline.json`` 的 ``measured_at``（report.baseline_summary
+    从基线环境快照的 captured_at 落的，与本轮判定同源）；旧 run 的 baseline.json
+    无此键时直接读快照的 captured_at 兜底。都读不到不猜。
+    """
+    baseline = _json_or_none(run_dir / "baseline" / "baseline.json")
+    measured = (baseline or {}).get("measured_at")
+    if not measured:
+        measured = (_json_or_none(envsnap.snapshot_path(run_dir, "baseline")) or {}).get(
+            "captured_at"
+        )
+    return str(measured) if measured else None
 
 
 def _json_or_none(path: Path) -> dict | None:
@@ -880,7 +1002,10 @@ def _service_stable(context: PlanContext) -> bool:
 def _decide(context: PlanContext) -> list[Task]:
     """DECIDE：执行判定。
 
-    判定一轮只需一次，重复执行无意义。
+    同一份代码下一轮只需一次；**换了控制面代码则重派**（【第六刀】done_by_
+    current_code）——判据随代码变（④ 的可比性路由、⑥ 的收敛批），旧代码判下的
+    结论对新代码不是事实。115 手术「作废 done 记录」的代码化：装机后 resume，
+    新判定代码重判 round-N.json 走新路由，机器已过 DECIDE 的罕见形态走手术册。
 
     **声明 ``state_write`` 副作用，使其不参与幂等复用。** 判定虽是对产物的纯计算，
     但幂等键只覆盖动作参数，不覆盖它读的那些磁盘产物——而 ``ROLLBACK → DECIDE``
@@ -889,7 +1014,7 @@ def _decide(context: PlanContext) -> list[Task]:
     第 17 轮"复用了一个并不存在的运行中服务"是同一类：**幂等的前提是输入全在键
     里，读磁盘的动作不满足这个前提**。
     """
-    if not context.done("decide.evaluate"):
+    if not context.done_by_current_code("decide.evaluate"):
         return [
             context.task(
                 "decide.evaluate",
@@ -913,29 +1038,37 @@ def _rollback(context: PlanContext) -> list[Task]:
 
     回退会改动代码与服务，故声明相应资源与副作用，确保执行期间不与度量并发。
     """
-    if not context.done("rollback.execute"):
-        return [
-            context.task(
-                "rollback.execute",
-                {
-                    # **取自配置解析，不取 run 级参数。** 这一行此前是
-                    # `context.params.get("repo_dir")`，而那个键全仓没有任何产出方
-                    # ——恒为 None，于是执行器里"恢复代码"那一步被静默跳过，指标里
-                    # 写一句"跳过（未指定代码仓目录）"，而回退仍然往下走。同一行里
-                    # 其余三项都取自 resolved，只有它例外。现按编辑落点的同一口径
-                    # 给**列表**：编辑可落在上游 vllm 仓（kernel 真身在上游而
-                    # vllm-ascend 只是接线层），回退只清主树会留着负收益那轮的实现
-                    "repo_dir": _editable_roots(context),
-                    "serve_command": context.resolved.get("serve_command"),
-                    "port": context.resolved.get("port"),
-                    "env": context.resolved.get("env"),
-                    "model_name": context.resolved.get("model_name"),
-                },
-                resources=["service", "worktree"],
-                side_effects=["service_lifecycle", "workspace_write"],
-            )
-        ]
-    return []
+    # 已执行且**复验通过**才不派（① 的收口语义）：复验不可得（unavailable）时
+    # 执行器以 succeeded 收口、复验门转 BLOCKED——阻塞解除（--unblock）后由
+    # 这里重派一次复验，是受控动作而非自动重试（自动重试会按确定性失败烧重启，
+    # 每次都白白重启一回服务）。历史成功但无 state/rollback-N.json 的旧 run
+    # （本刀之前落盘的）同样重派：复验门的输入由此补上（115 的 resume 正路）
+    if context.done("rollback.execute") and context.inputs.get("rollback_verified"):
+        return []
+    return [
+        context.task(
+            "rollback.execute",
+            {
+                # **取自配置解析，不取 run 级参数。** 这一行此前是
+                # `context.params.get("repo_dir")`，而那个键全仓没有任何产出方
+                # ——恒为 None，于是执行器里"恢复代码"那一步被静默跳过，指标里
+                # 写一句"跳过（未指定代码仓目录）"，而回退仍然往下走。同一行里
+                # 其余三项都取自 resolved，只有它例外。现按编辑落点的同一口径
+                # 给**列表**：编辑可落在上游 vllm 仓（kernel 真身在上游而
+                # vllm-ascend 只是接线层），回退只清主树会留着负收益那轮的实现
+                "repo_dir": _editable_roots(context),
+                "serve_command": context.resolved.get("serve_command"),
+                "port": context.resolved.get("port"),
+                "env": context.resolved.get("env"),
+                "model_name": context.resolved.get("model_name"),
+                # ② 就绪等待窗口（自校准含在 _health_timeout 里）：27B 冷加载
+                # 实测 931s，缺省 900s 会把"起得慢"误判成"起不来"
+                "health_timeout_sec": _health_timeout(context),
+            },
+            resources=["service", "worktree"],
+            side_effects=["service_lifecycle", "workspace_write"],
+        )
+    ]
 
 
 def _editable_roots(context: PlanContext) -> list[str]:
@@ -977,6 +1110,8 @@ def _redeploy(context: PlanContext) -> list[Task]:
                 "env": context.resolved.get("env"),
                 "model_name": context.resolved.get("model_name"),
                 "soc": context.resolved.get("soc"),
+                # ② 与 _rollback 同一先例：回灌后起服的等待窗口按体量给
+                "health_timeout_sec": _health_timeout(context),
             },
             resources=["service", "worktree"],
             side_effects=["service_lifecycle", "workspace_write"],

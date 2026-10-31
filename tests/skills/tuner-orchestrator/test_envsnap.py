@@ -147,8 +147,10 @@ def test_partially_missing_metric_is_unknown_not_pass():
 # ------------------------------------------------- 接线
 
 
-def plan_context(tmp_path: Path, **inputs):
-    """出：E2E_VALIDATE 的规划上下文（第 1 轮，复测与汇总已完成）。"""
+def plan_context(tmp_path: Path, resolved: dict | None = None, **inputs):
+    """出：E2E_VALIDATE 的规划上下文（第 1 轮，复测与汇总已完成）。
+
+    ``resolved`` 供携带 tuning 配置的用例（④ 容差覆盖/年龄门）注入。"""
     run_dir = tmp_path / "tuner-demo"
     (run_dir / "state").mkdir(parents=True, exist_ok=True)
     store = StateStore(run_dir, "tuner-demo")
@@ -178,7 +180,7 @@ def plan_context(tmp_path: Path, **inputs):
             phase=pm.E2E_VALIDATE,
             round_no=1,
             inputs=inputs,
-            resolved={},
+            resolved=resolved or {},
         ),
     )
 
@@ -249,6 +251,134 @@ def test_snapshot_scope_is_per_round(tmp_path):
     task = handlers.plan_tasks(context)[0]
     store.close()
     assert task.kind == "env.snapshot" and task.params["scope"] == "round-4"
+
+
+# ------------------------------------------------- ④ 基线新鲜度与容差可配
+
+
+def test_old_baseline_age_gates_comparability(tmp_path):
+    """④ 基线新鲜度：基线测得太久（缺省 48h 上限）本轮判不可比——快照比对说
+    "环境没怎么变"的前提是"比的是不久前的基线"，现场早换了批次时这份比对
+    支撑不了"可比"这个结论。"""
+    from datetime import datetime, timedelta, timezone
+
+    run_dir, store, context = plan_context(tmp_path, bench_lock_match=True)
+    write_snapshots(run_dir, snap(npu_temp_max_c=45.0), snap(npu_temp_max_c=46.0))
+    stale = (datetime.now(timezone.utc) - timedelta(hours=100)).isoformat()
+    (run_dir / "baseline" / "baseline.json").write_text(
+        json.dumps({"throughput_median": 100.0, "measured_at": stale}),
+        encoding="utf-8",
+    )
+    task = handlers.plan_tasks(context)[0]
+    store.close()
+    assert task.params["comparable"] is False
+    assert task.params["comparable_reasons"][0].startswith("基线测于")
+
+
+def test_fresh_baseline_stays_comparable(tmp_path):
+    """基线在年龄门内的干净环境照旧可比——钉住年龄门不是"一律不可比"。"""
+    from datetime import datetime, timezone
+
+    run_dir, store, context = plan_context(tmp_path, bench_lock_match=True)
+    write_snapshots(run_dir, snap(npu_temp_max_c=45.0), snap(npu_temp_max_c=46.0))
+    (run_dir / "baseline" / "baseline.json").write_text(
+        json.dumps(
+            {
+                "throughput_median": 100.0,
+                "measured_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    task = handlers.plan_tasks(context)[0]
+    store.close()
+    assert task.params["comparable"] is True
+    assert not task.params["comparable_reasons"]
+
+
+def test_age_gate_reads_snapshot_captured_at_as_fallback(tmp_path):
+    """旧 run 的 baseline.json 无 measured_at 时读快照 captured_at 兜底；量不到
+    测量时间则不拦——不用猜的时间拦人。"""
+    from datetime import datetime, timedelta, timezone
+
+    run_dir, store, context = plan_context(tmp_path, bench_lock_match=True)
+    stale = (datetime.now(timezone.utc) - timedelta(hours=100)).isoformat()
+    # 快照带 captured_at（capture() 本就落它），baseline.json 不带 measured_at
+    write_snapshots(
+        run_dir,
+        {"captured_at": stale, "values": {"npu_temp_max_c": 45.0}, "unknown": []},
+        {"captured_at": "t", "values": {"npu_temp_max_c": 46.0}, "unknown": []},
+    )
+    task = handlers.plan_tasks(context)[0]
+    store.close()
+    assert task.params["comparable"] is False
+    assert task.params["comparable_reasons"][0].startswith("基线测于")
+
+
+def test_age_gate_null_config_disables(tmp_path):
+    """tuning.baseline_max_age_hours=null 显式关门（夜班长跑可自主决定）；
+    配了笔误值回落缺省 48——关门必须显式，笔误不配上"悄悄不比新鲜度"。"""
+    from datetime import datetime, timedelta, timezone
+
+    stale = (datetime.now(timezone.utc) - timedelta(hours=100)).isoformat()
+    run_dir, store, context = plan_context(
+        tmp_path,
+        resolved={"tuning": {"baseline_max_age_hours": None}},
+        bench_lock_match=True,
+    )
+    write_snapshots(run_dir, snap(npu_temp_max_c=45.0), snap(npu_temp_max_c=46.0))
+    (run_dir / "baseline" / "baseline.json").write_text(
+        json.dumps({"throughput_median": 100.0, "measured_at": stale}),
+        encoding="utf-8",
+    )
+    task = handlers.plan_tasks(context)[0]
+    store.close()
+    assert task.params["comparable"] is True
+
+
+def test_env_tolerance_override_widens_the_band(tmp_path):
+    """④ 容差可配：调宽的温度容差下同款温差判可比——现场按自身波动幅度标定，
+    缺省 15℃ 是保守设定〔设〕。"""
+    run_dir, store, context = plan_context(
+        tmp_path,
+        resolved={"tuning": {"env_tolerances": {"npu_temp_max_c": 100.0}}},
+        bench_lock_match=True,
+    )
+    write_snapshots(run_dir, snap(npu_temp_max_c=45.0), snap(npu_temp_max_c=95.0))
+    task = handlers.plan_tasks(context)[0]
+    store.close()
+    assert task.params["comparable"] is True
+
+
+def test_env_tolerance_bad_value_falls_back_with_visible_note(tmp_path):
+    """容差覆盖值非数值：该项回落缺省且记进 unknown——配置笔误不让判定崩溃，
+    但必须可见（降级方向是"可见的没生效"，不是"静默的没生效"）。"""
+    run_dir, store, context = plan_context(
+        tmp_path,
+        resolved={"tuning": {"env_tolerances": {"npu_temp_max_c": "很多"}}},
+        bench_lock_match=True,
+    )
+    write_snapshots(run_dir, snap(npu_temp_max_c=45.0), snap(npu_temp_max_c=95.0))
+    task = handlers.plan_tasks(context)[0]
+    store.close()
+    assert task.params["comparable"] is False  # 回落缺省 15℃ → 拦
+    assert any("非数值" in u for u in task.params["comparable_unknown"])
+
+
+def test_env_tolerance_unknown_key_is_noted_not_applied(tmp_path):
+    """容差覆盖只认容差表已有键——新键加不出读数项；忽略并记进 unknown。"""
+    run_dir, store, context = plan_context(
+        tmp_path,
+        resolved={"tuning": {"env_tolerances": {"made_up_metric": 1.0}}},
+        bench_lock_match=True,
+    )
+    write_snapshots(run_dir, snap(npu_temp_max_c=45.0), snap(npu_temp_max_c=46.0))
+    task = handlers.plan_tasks(context)[0]
+    store.close()
+    assert task.params["comparable"] is True
+    assert any(
+        "made_up_metric" in u for u in task.params["comparable_unknown"]
+    )
 
 
 # ------------------------------------------------- 判定侧
@@ -345,7 +475,8 @@ def test_incomparable_streak_counts_only_the_latest_run():
     """只统计紧邻最新轮的那一段不可比，中间夹的历史不可比轮不算。
 
     中间那些不代表当前现场；把它们算进来会让一次早期抖动永远记在账上。
-    """
+    ④ 之后单轮不可比即阻塞（①″）——streak 计数的语义仍在
+    ``consecutive_incomparable`` 上钉住（历史段不计数：3 而不是 2）。"""
     verdict = evaluate(
         [
             round_data(1, 0.0, comparable=False),
@@ -354,8 +485,140 @@ def test_incomparable_streak_counts_only_the_latest_run():
         ],
         max_incomparable_rounds=2,
     )
-    assert verdict.action != "blocked", verdict.reason
+    assert verdict.action == "blocked", verdict.reason
+    assert verdict.derived_state["blocked_reason"] == "BLOCKED_ENV"
     assert verdict.derived_state["consecutive_incomparable"] == 1
+
+
+def test_incomparable_negative_gain_blocks_instead_of_rolling_back():
+    """④ 路由重排（真机 115 round-4 形态）：comparable=false 时 gain/precision/
+    stability 与它同源——读数整体不作数，"回退判据成立"本身就从不可信读数里
+    推出来。旧顺序按 need_rollback 路由 rollback_then_continue，把"数据说不清"
+    错当"确定变差"。"""
+    rounds = [round_data(1, -5.0, comparable=False)]
+    verdict = evaluate(rounds)
+    assert verdict.action == "blocked", verdict.reason
+    assert verdict.derived_state["blocked_reason"] == "BLOCKED_ENV"
+    assert verdict.round_directive is not None
+    assert verdict.round_directive["directive"] == "needs_review"
+    assert verdict.round_directive["rollback_to"] is None  # 不给回退目标
+    assert "不作数" in verdict.round_directive["note"]
+
+
+def test_comparable_negative_gain_still_rolls_back():
+    """读数作数的负增益照旧回退——④ 只重排不可比轮的路由，不动可比轮的既有判定。"""
+    verdict = evaluate([round_data(1, -5.0, comparable=True)])
+    assert verdict.action == "rollback_then_continue", verdict.reason
+    assert verdict.round_directive["directive"] == "rollback"
+    assert verdict.round_directive["rollback_to"] == "abc"  # 上一生效态（无 keep 轮→baseline）
+
+
+def test_needs_review_policy_knob_no_longer_routes():
+    """④：needs_review_policy=keep 不再路由——"保留后继续"会在生效态上留下收益
+    未经证实的改动，还把"数据说不清"静默记成了一次 keep。旋钮保留解析（旧
+    baseline/CLI 带着它不报错），不再改变行为。"""
+    verdict = evaluate(
+        [round_data(1, 1.0, comparable=False)], needs_review_policy="keep"
+    )
+    assert verdict.action == "blocked", verdict.reason
+    assert verdict.derived_state["blocked_reason"] == "BLOCKED_ENV"
+
+
+def test_historical_incomparable_round_is_not_rejudged():
+    """已回填 action 的轮是历史，不再改判——①″ 只对**待决轮**转阻塞，回填过
+    needs_review 的历史轮在新一轮判定时按其后的轮走。"""
+    rounds = [
+        {**round_data(1, 0.0, comparable=False), "action": "needs_review"},
+        round_data(2, 3.0),
+    ]
+    verdict = evaluate(rounds)
+    assert verdict.action == "continue", verdict.reason
+    assert verdict.round_directive is not None
+    assert verdict.round_directive["directive"] == "keep"
+
+
+# ------------------------------------------------- 【第六刀】producer 戳的产出与消费
+
+
+def _write_collect_run(root: Path, producer: dict | None) -> Path:
+    """出一套可 collect 的最小 run 目录（schema 合法的 baseline 与一轮产物）。
+
+    ``producer`` 控制轮产物的身份戳：None＝旧盘（升级前落盘，无戳）。"""
+    (root / "baseline").mkdir(parents=True)
+    (root / "baseline" / "baseline.json").write_text(
+        json.dumps({"throughput_median": 100.0, "bench_lock": {"seed": 0}}),
+        encoding="utf-8",
+    )
+    payload = {
+        "round": 1,
+        "status": "active",
+        "action": None,
+        "candidates_remaining": 5,
+        "e2e": {
+            "throughput_median": 101.0,
+            "gain_vs_baseline_pct": 1.0,
+            "gain_vs_last_effective_pct": 1.0,
+            "precision_pass": True,
+            "service_stable": True,
+            "comparable": True,
+        },
+    }
+    if producer is not None:
+        payload["producer"] = producer
+    round_dir = root / "round-1"
+    round_dir.mkdir()
+    (round_dir / "round-1.json").write_text(json.dumps(payload), encoding="utf-8")
+    return root
+
+
+def test_stale_producer_round_blocks_evaluation(tmp_path, monkeypatch):
+    """【第六刀消费面】最新轮的 producer 戳与当前代码身份不符 → blocked 不消费：
+    判据在新代码里跑、读数在旧代码语义下产出，路由结论两边都不认。转阻塞报人
+    重跑该轮 E2E（阶段可重派、自愈），不替它猜一个结论。"""
+    monkeypatch.setattr(
+        decision.codeid, "compute", lambda: {"code_id": "new-code", "files": 1}
+    )
+    root = _write_collect_run(tmp_path, {"code_id": "old-code", "task_id": "r001-x-1"})
+    inputs = decision.collect(root)
+    assert inputs.stale_producer_rounds == (1,)
+    verdict = decision.evaluate(inputs)
+    assert verdict.action == "blocked", verdict.reason
+    assert "旧代码产出" in verdict.reason
+
+
+def test_matching_producer_stamp_is_consumed(tmp_path, monkeypatch):
+    """戳与当前身份一致 → 照常判定——消费面挡的是失配，不是身份核对本身。"""
+    monkeypatch.setattr(
+        decision.codeid, "compute", lambda: {"code_id": "new-code", "files": 1}
+    )
+    root = _write_collect_run(tmp_path, {"code_id": "new-code", "task_id": "r001-x-1"})
+    inputs = decision.collect(root)
+    assert inputs.stale_producer_rounds == ()
+    assert decision.evaluate(inputs).action == "continue"
+
+
+def test_unstamped_legacy_round_is_not_flagged(tmp_path, monkeypatch):
+    """旧盘无戳（升级前落盘的轮）不核——新纪律不追溯旧产物；那类轮由 ④ 的
+    comparable 面拦（读数本身说不清时），不由身份面拦。"""
+    monkeypatch.setattr(
+        decision.codeid, "compute", lambda: {"code_id": "new-code", "files": 1}
+    )
+    root = _write_collect_run(tmp_path, None)
+    inputs = decision.collect(root)
+    assert inputs.stale_producer_rounds == ()
+    assert decision.evaluate(inputs).action == "continue"
+
+
+def test_unknown_identity_disables_the_check(tmp_path, monkeypatch):
+    """当前身份哈希不出（UNKNOWN）时不核——不用猜的身份拦人（codeid 模块的
+    降级方向：多算/不拦，不做反向）。"""
+    monkeypatch.setattr(
+        decision.codeid, "compute", lambda: {"code_id": decision.codeid.UNKNOWN}
+    )
+    root = _write_collect_run(tmp_path, {"code_id": "whatever", "task_id": "r001-x-1"})
+    inputs = decision.collect(root)
+    assert inputs.stale_producer_rounds == ()
+    assert decision.evaluate(inputs).action == "continue"
 
 
 # ------------------------------------------------- verdict 的产出方

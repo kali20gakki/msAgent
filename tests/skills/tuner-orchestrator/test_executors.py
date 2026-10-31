@@ -1234,7 +1234,7 @@ def test_rollback_full_mode_verifies_effective_layers(tmp_path, monkeypatch):
         http_json=lambda method, url, payload, timeout: (200, "{}"),
     )
     monkeypatch.setattr(
-        redeploy, "_maps_contains", lambda pid, subs: (True, "fake maps")
+        redeploy, "maps_layer", lambda pid, subs: ("pass", "fake maps")
     )
     result = rollback.execute(
         make_context(
@@ -1256,6 +1256,12 @@ def test_rollback_full_mode_verifies_effective_layers(tmp_path, monkeypatch):
     assert effective["maps"] is True
     assert effective["no_jit_fallback"] is True
     assert result.metrics["rollback_verified"] is True
+    # 复验结论落盘：RB-1/RB-2 与 rollback_done 的产出方（① 的收口件）。
+    # make_context 默认 round_no=1 → state/rollback-1.json
+    state = json.loads(
+        (deps.run_dir / "state" / "rollback-1.json").read_text(encoding="utf-8")
+    )
+    assert state["executed"] is True and state["verified"] is True
 
 
 def test_rollback_fails_when_effective_observation_fails(tmp_path, monkeypatch):
@@ -1270,7 +1276,7 @@ def test_rollback_fails_when_effective_observation_fails(tmp_path, monkeypatch):
         http_json=lambda method, url, payload, timeout: (200, "{}"),
     )
     monkeypatch.setattr(
-        redeploy, "_maps_contains", lambda pid, subs: (False, "fake miss")
+        redeploy, "maps_layer", lambda pid, subs: ("fail", "fake miss")
     )
     result = rollback.execute(
         make_context(
@@ -1301,7 +1307,7 @@ def test_rollback_fails_when_jit_fallback_markers_appear(tmp_path, monkeypatch):
         http_json=lambda method, url, payload, timeout: (200, "{}"),
     )
     monkeypatch.setattr(
-        redeploy, "_maps_contains", lambda pid, subs: (True, "fake maps")
+        redeploy, "maps_layer", lambda pid, subs: ("pass", "fake maps")
     )
     result = rollback.execute(
         make_context(
@@ -1318,6 +1324,155 @@ def test_rollback_fails_when_jit_fallback_markers_appear(tmp_path, monkeypatch):
         deps,
     )
     assert result.status == "failed" and "生效观测未过" in (result.error or "")
+
+
+def test_rollback_unavailable_observation_is_succeeded_but_unverified(
+    tmp_path, monkeypatch
+):
+    """① 三态：观测通道不在（maps 读不到）＝"没测到"，不判失败——回退序列
+    本身已执行完，判失败会按确定性失败自动重试、每次白白重启一回服务。以
+    "已执行未复验"收口：succeeded + verified=False + verify_unavailable=True，
+    复验门据 state 文件转 BLOCKED 交人工观测。"""
+    from msagent.tuner_orchestrator.executors import redeploy, rollback
+
+    manager = FakeRollbackService(tmp_path / "tuner-demo")
+    deps = make_deps(
+        tmp_path,
+        services=manager,
+        http_json=lambda method, url, payload, timeout: (200, "{}"),
+    )
+    monkeypatch.setattr(
+        redeploy,
+        "maps_layer",
+        lambda pid, subs: ("unavailable", "读不到 /proc/{pid}/maps——该层无从验证"),
+    )
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {
+                "repo_dir": str(tmp_path),
+                "target_commit": "abc123",
+                "serve_command": ["vllm", "serve", "x"],
+                "port": 8000,
+                "health_timeout_sec": 1,
+                "model_name": "demo",
+            },
+        ),
+        deps,
+    )
+    assert result.ok
+    assert result.metrics["rollback_executed"] is True
+    assert result.metrics["rollback_verified"] is False
+    assert result.metrics["verify_unavailable"] is True
+    assert "maps" in result.metrics["verify_unavailable_note"]
+    state = json.loads(
+        (deps.run_dir / "state" / "rollback-1.json").read_text(encoding="utf-8")
+    )
+    assert state["executed"] is True
+    assert state["verified"] is False
+    assert state["verify_unavailable"] is True
+    assert "maps" in state["unavailable_note"]
+
+
+def test_rollback_same_pid_is_definite_fail(tmp_path, monkeypatch):
+    """① 三态：重启后进程号未变＝"测到没有"（确定的未过）——跑着的还是重启前
+    那个进程，判失败；失败行带 steps 层明细（③）。"""
+    from msagent.tuner_orchestrator.executors import redeploy, rollback
+
+    class SamePidService(FakeRollbackService):
+        def read_pid(self) -> int | None:
+            return 9999
+
+    manager = SamePidService(tmp_path / "tuner-demo")
+    deps = make_deps(
+        tmp_path,
+        services=manager,
+        http_json=lambda method, url, payload, timeout: (200, "{}"),
+    )
+    monkeypatch.setattr(
+        redeploy, "maps_layer", lambda pid, subs: ("pass", "fake maps")
+    )
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {
+                "repo_dir": str(tmp_path),
+                "target_commit": "abc123",
+                "serve_command": ["vllm", "serve", "x"],
+                "port": 8000,
+                "health_timeout_sec": 1,
+                "model_name": "demo",
+            },
+        ),
+        deps,
+    )
+    assert result.status == "failed" and "生效观测未过" in (result.error or "")
+    layer_status = result.metrics["steps"]["verify"]["effective"]["layer_status"]
+    assert layer_status["new_process"] == "fail"
+
+
+def test_rollback_smoke_unavailable_without_http_channel(tmp_path, monkeypatch):
+    """① 三态：HTTP 通道不可用＝冒烟层"没测到"（unavailable），其余层通过 →
+    整体不可得而非未过——与 maps 不可得同一条纪律。"""
+    from msagent.tuner_orchestrator.executors import redeploy, rollback
+
+    manager = FakeRollbackService(tmp_path / "tuner-demo")
+    deps = make_deps(tmp_path, services=manager)  # 无 http_json → 冒烟发不出
+    monkeypatch.setattr(
+        redeploy, "maps_layer", lambda pid, subs: ("pass", "fake maps")
+    )
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {
+                "repo_dir": str(tmp_path),
+                "target_commit": "abc123",
+                "serve_command": ["vllm", "serve", "x"],
+                "port": 8000,
+                "health_timeout_sec": 1,
+                "model_name": "demo",
+            },
+        ),
+        deps,
+    )
+    assert result.ok
+    assert result.metrics["rollback_verified"] is False
+    assert result.metrics["verify_unavailable"] is True
+    assert "冒烟" in result.metrics["verify_unavailable_note"]
+
+
+def test_rollback_failed_attempt_carries_steps_detail(tmp_path, monkeypatch):
+    """③：复验判失败的失败行带 steps 层明细——真机 0057/0058 复验层误报时
+    排障只能靠猜，就是失败行丢了层明细的教训。"""
+    from msagent.tuner_orchestrator.executors import redeploy, rollback
+
+    manager = FakeRollbackService(tmp_path / "tuner-demo")
+    deps = make_deps(
+        tmp_path,
+        services=manager,
+        http_json=lambda method, url, payload, timeout: (200, "{}"),
+    )
+    monkeypatch.setattr(
+        redeploy, "maps_layer", lambda pid, subs: ("fail", "fake miss")
+    )
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {
+                "repo_dir": str(tmp_path),
+                "target_commit": "abc123",
+                "serve_command": ["vllm", "serve", "x"],
+                "port": 8000,
+                "health_timeout_sec": 1,
+                "model_name": "demo",
+            },
+        ),
+        deps,
+    )
+    assert result.status == "failed"
+    steps = result.metrics["steps"]
+    assert steps["verify"]["effective"]["layer_status"]["maps"] == "fail"
+    assert steps["restart_service"].startswith("就绪")  # 计时进 steps（② 面）
 
 
 def test_rollback_minimal_mode_skips_effective_observation(tmp_path):
@@ -1552,6 +1707,91 @@ def test_round_summary_output_passes_schema(tmp_path):
     errors, _ = schema.validate_round(payload, path="round-1/round-1.json", round_no=1)
     assert errors == []
     assert payload["action"] is None, "本轮尚未裁决，裁决由判定阶段写回"
+
+
+def test_round_summary_stamps_producer_identity(tmp_path):
+    """【第六刀产出面】轮摘要落 producer 戳（写侧的代码身份 + 任务号）：消费面
+    （decision.collect）拿它与当前进程身份比对，失配轮不被新判定代码消费。"""
+    from msagent.tuner_orchestrator.executors import report
+    from msagent.tuner_orchestrator.state import codeid
+
+    deps = make_deps(tmp_path)
+    write_json(
+        deps.run_dir / "baseline" / "e2e" / "perf_summary.json",
+        {"throughput_median": 100.0},
+    )
+    write_json(
+        deps.run_dir / "round-1" / "e2e" / "perf_summary.json",
+        {"throughput_median": 100.0},
+    )
+    result = report.round_summary(
+        make_context("report.round_summary", {"round_no": 1, "candidates_remaining": 0}),
+        deps,
+    )
+    assert result.ok
+    payload = json.loads(
+        (deps.run_dir / "round-1" / "round-1.json").read_text(encoding="utf-8")
+    )
+    producer = payload["producer"]
+    # 戳＝写侧 import 时刻的代码身份（codeid 进程内缓存），不是磁盘现值
+    assert producer["code_id"] == codeid.compute()["code_id"]
+    assert producer["task_id"] == "t1"  # make_context 的任务号
+
+
+def test_baseline_summary_records_measured_at(tmp_path):
+    """④ 基线新鲜度：baseline.json 落 measured_at（取基线环境快照的 captured_at
+    ——与吞吐数字同一场测量的时间）；快照缺失时为 None，年龄门按"量不到"放行。"""
+    from msagent.tuner_orchestrator.executors import report
+
+    def _make(resolved: dict, snapshot: dict | None):
+        deps = make_deps(tmp_path)
+        write_json(
+            deps.run_dir / "baseline" / "e2e" / "perf_summary.json",
+            {"throughput_median": 100.0},
+        )
+        if snapshot is not None:
+            write_json(deps.run_dir / "baseline" / "env_snapshot.json", snapshot)
+        return (
+            report.baseline_summary(
+                make_context("report.baseline_summary", {"resolved": resolved}),
+                deps,
+            ),
+            deps,
+        )
+
+    resolved = {
+        "model_name": "demo",
+        "model_path": "/m",
+        "aisbench_args": {
+            "model_name": "demo",
+            "model_path": "/m",
+            "perf": {
+                "input_len": 128,
+                "output_len": 128,
+                "num_prompts": 64,
+                "batch_size": 16,
+                "request_rate": 1,
+                "temperature": 0,
+                "seed": 0,
+            },
+        },
+    }
+    result, deps = _make(
+        resolved, {"captured_at": "2026-10-30T00:00:00+00:00", "values": {}}
+    )
+    assert result.ok
+    payload = json.loads(
+        (deps.run_dir / "baseline" / "baseline.json").read_text(encoding="utf-8")
+    )
+    assert payload["measured_at"] == "2026-10-30T00:00:00+00:00"
+    # 快照缺失（老 run / 未采）→ None，不猜
+    (deps.run_dir / "baseline" / "env_snapshot.json").unlink()
+    result, deps = _make(resolved, None)
+    assert result.ok
+    payload = json.loads(
+        (deps.run_dir / "baseline" / "baseline.json").read_text(encoding="utf-8")
+    )
+    assert payload["measured_at"] is None
 
 
 def test_round_summary_requires_perf_summary(tmp_path):
