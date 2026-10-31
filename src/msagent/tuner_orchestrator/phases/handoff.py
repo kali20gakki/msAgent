@@ -102,10 +102,15 @@ HANDOFF_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "转录进生效态账本**，缺了那几格就是空的（回退与对账据它进行，故尽量给全）：",
         "  repo             代码仓路径",
         "  commit           合入后的 commit",
-        "  diff_sha256      本轮 diff 的摘要",
+        "  diff_sha256      本轮 diff 的摘要（diff 文件原样 sha256sum，",
+        "  勿自造 JSON 包装口径——对账认 observe 两种口径，会话侧约定是原样口径）",
         "  service_pid      重启后的服务进程号",
         "  service_port     重启后的服务端口",
         "  binaries         受影响的二进制清单（路径 + mtime + sha256）",
+        "  支撑文件位置也是契约：redeploy.log 须写在本轮目录（round-N/）顶层",
+        "  （机器推进门 RD-2 与账本 evidence 读的都是这个位置，写进子目录＝门",
+        "  读不到＝停泊）；手工重启 vLLM 后立即回写服务登记两件套 baseline/serve.pid",
+        "  ＋同目录 service_lease.json（RD-4 探活读的就是这份登记，缺席＝停泊）",
     ),
 }
 

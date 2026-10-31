@@ -590,6 +590,45 @@ def test_redeploy_blocks_on_approval_denied():
     assert decision.blocked_reason == "BLOCKED_APPROVAL"
 
 
+def test_redeploy_blocks_on_missing_service_registration():
+    """RD-4 断供两态之一（10-31 1.95 r33~r35 实锤）：AI 会话手工路径起服
+    不回写登记两件套，is_running 恒假使 RD 门停在 None——反复调会话它也补不了
+    登记面，循环了三批才定位。登记缺席必须停泊说破指路，不烧 HANDOFF 循环。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.REDEPLOY,
+            approval_satisfied=True,
+            redeploy_log_present=True,
+            redeploy_applied=True,
+            service_healthy=False,
+            effective_verified=True,
+            effective_state_present=True,
+            serve_pid_present=False,
+        )
+    )
+    assert decision is not None
+    assert decision.blocked_reason == "BLOCKED_SERVICE_REGISTRATION_MISSING"
+
+
+def test_redeploy_blocks_when_registered_service_is_dead():
+    """RD-4 断供两态之二：登记在案、探活失败＝真服务问题，同样停泊报人处置，
+    不回 None 烧 HANDOFF——会话对已交割的工作只会说「已交割不重发」。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.REDEPLOY,
+            approval_satisfied=True,
+            redeploy_log_present=True,
+            redeploy_applied=True,
+            service_healthy=False,
+            effective_verified=True,
+            effective_state_present=True,
+            serve_pid_present=True,
+        )
+    )
+    assert decision is not None
+    assert decision.blocked_reason == "BLOCKED_SERVICE_DOWN"
+
+
 def test_e2e_blocks_on_bench_lock_mismatch():
     """EV-1：口径不一致直接 BLOCKED——数字作废优于结论含糊。"""
     decision = decide_next_phase(_inputs(pm.E2E_VALIDATE, bench_lock_match=False))

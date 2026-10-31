@@ -32,6 +32,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -73,6 +74,7 @@ def observe(
     actual: dict[str, Any] = {
         "commit": None,
         "diff_sha256": None,
+        "diff_sha256_raw": None,
         "service_pid": None,
         "port": None,
         "binary": [],
@@ -87,6 +89,13 @@ def observe(
             # 空 diff 也要给出摘要而不是 None：**"工作树是干净的"是一个观测结果**，
             # 而 None 表示"没量到"。两者在 compare 里的处置不同。
             actual["diff_sha256"] = fingerprint_dict({"diff": diff})
+            # 两种写账人两种口径（10-31 1.95 实锤）：执行器与 observe 自身记
+            # fingerprint_dict 包装口径，AI 会话交接天然给 diff 文件原样 sha256sum。
+            # 都算都带，compare 侧任一吻合即一致——两种口径都是对全部内容的等强度
+            # 承诺，容双口径不弱化漂移检测，只消除写账人差异造成的假阳性。
+            actual["diff_sha256_raw"] = hashlib.sha256(
+                diff.encode("utf-8")
+            ).hexdigest()
 
     pid, port = _service_identity(run_dir)
     actual["service_pid"] = pid

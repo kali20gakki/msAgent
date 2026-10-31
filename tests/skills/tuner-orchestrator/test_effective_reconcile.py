@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -23,7 +24,11 @@ from pathlib import Path
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases.predicates import decide_next_phase
 from msagent.tuner_orchestrator.state import observe
-from msagent.tuner_orchestrator.state.effective import EffectiveState
+from msagent.tuner_orchestrator.state.effective import (
+    EffectiveState,
+    compare,
+    fingerprint_dict,
+)
 from msagent.tuner_orchestrator.state.reconcile import (
     EFFECTIVE_RECONCILE_REL_PATH,
     Reconciler,
@@ -105,6 +110,52 @@ def test_dirty_tree_changes_the_diff_fingerprint(tmp_path):
     (repo / "a.txt").write_text("two\n", encoding="utf-8")
     after = observe.observe(run_dir, repo_dir=repo)["diff_sha256"]
     assert before != after
+
+
+def test_observe_reports_raw_diff_digest_alongside_the_wrapped_one(tmp_path):
+    """观测同时给出 diff 原样摘要（AI 会话交接的 sha256sum 约定）——对账要认
+    两种口径，只算包装口径就没得认。干净树（空 diff）下原样口径＝空串的
+    sha256，包装口径非空，两者并存且不同。"""
+    repo = git_repo(tmp_path)
+    if repo is None:
+        return
+    run_dir, _ = run_dir_with_state(tmp_path)
+    actual = observe.observe(run_dir, repo_dir=repo)
+    assert actual["diff_sha256_raw"] == hashlib.sha256(b"").hexdigest()
+    assert actual["diff_sha256"] == fingerprint_dict({"diff": ""})
+
+
+def test_compare_accepts_both_diff_digest_conventions():
+    """两种写账人两种口径（10-31 1.95 实锤）：执行器记 fingerprint_dict 包装
+    口径，AI 会话交接天然给 diff 文件原样 sha256sum。同一工作树下两种账本都
+    得判一致——否则 agent 路径每 tick 报「未登记改动」假阳性，并经 rebuildable
+    档漏成错判恢复动作。两种口径对全部内容等强度，容双口径不弱化漂移检测。"""
+    diff_text = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n"
+    raw = hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
+    wrapped = fingerprint_dict({"diff": diff_text})
+    actual = {
+        "diff_sha256": wrapped,
+        "diff_sha256_raw": raw,
+        "bench_lock_sha256": fingerprint_dict({}),
+    }
+    assert (
+        compare(
+            EffectiveState.build(1, action="keep", diff_sha256=raw), actual
+        ).status
+        == "consistent"
+    )
+    assert (
+        compare(
+            EffectiveState.build(1, action="keep", diff_sha256=wrapped), actual
+        ).status
+        == "consistent"
+    )
+    # 第三种值（谁都没写过的）仍然判不符——容双口径不是不比
+    stranger = compare(
+        EffectiveState.build(1, action="keep", diff_sha256="0" * 64), actual
+    )
+    assert stranger.status == "rebuildable"
+    assert "diff_sha256 不符" in "; ".join(stranger.mismatches)
 
 
 def test_missing_repo_leaves_code_state_unmeasured(tmp_path):

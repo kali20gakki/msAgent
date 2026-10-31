@@ -950,6 +950,12 @@ def _section_constraints(proj: StateProjection) -> list[str]:
             "起服务一律 `setsid nohup ... & echo $! > serve.pid`，停服务一律 "
             "`kill -- -$(cat serve.pid)`；**禁止 `pkill -f` 与 `ps aux | grep | kill` 扫杀**"
             '——本进程 argv 里含 "vllm" 字样，扫杀会杀死自己。',
+            f"手工重启 vLLM 后立即回写登记两件套：`{proj.run_dir}` 下 "
+            "`baseline/serve.pid`（协调器可探活的进程号）＋同目录 "
+            "`service_lease.json`（字段见 resources/service.py 的 _write_lease）"
+            "——机器 RD-4 推进门探活读的就是这份登记，缺席＝BLOCKED 停泊不推进。",
+            "`redeploy.log` 写在本轮目录顶层（RD-2 读的就是这个位置）；"
+            "`diff_sha256` 用 diff 文件原样 `sha256sum`，勿自造 JSON 包装口径。",
         ]
     if proj.pending_approvals:
         common.append(

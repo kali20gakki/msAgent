@@ -109,6 +109,12 @@ e2e_artifacts/<operator>/
 - 独立 Ascend C 工程：`bash build.sh --pkg` → 隔离安装并注入环境变量（细节遵循 `ascend-op-rebuild`；隔离不可行时改全局 `opp/vendors` 自动执行，config.ini 备份与回退路径记录进 redeploy.log）→ 重启 vLLM。
 - TileLang / PyPTO / CATLASS / SHMEM：见 §4 指引。
 
+**所有路径共同硬性要求**（机器推进门读的位置与口径，写错地方＝门读不到＝run 停泊；1.95 实证三处分叉）：
+
+- `redeploy.log` 写在本轮目录 `round-<N>/` **顶层**——RD-2 与账本 evidence 读的都是这个位置，写进子目录＝门读不到。
+- 手工重启 vLLM 后立即回写服务登记两件套（`baseline/serve.pid`＋`baseline/service_lease.json`，见红线）——RD-4 探活读这份登记。
+- `diff_sha256` 用 diff 文件原样 `sha256sum`（与 measured 同约定）——勿自造 JSON 包装口径，对账侧虽容双口径但会话侧约定是原样口径。
+
 ### Step 2：单算子级精度对齐（E2E 前置门禁）
 
 复用 `ascend-fusion-op-replace` 的两段式第一段，详见 [e2e-accuracy-verify.md](references/e2e-accuracy-verify.md)。
@@ -220,6 +226,7 @@ loss 序列，要求：
 
 - **改源码必须经用户确认**：回灌涉及改 vLLM-Ascend 工程源码，改动前向用户回显 diff 并获确认。
 - **serve 生命周期一律用 PID 文件管理**：起服务 `echo $! > serve.pid`，停服务 `kill -- -$(cat serve.pid)`，绝不用 `ps aux | grep | kill` / `pkill -f` 模式扫杀（one-shot 任务文本在 agent 进程 argv 里，扫杀会自杀，实战已发生）；清理疑似残留进程时先 `ps -o pid,lstart,cmd -p <pid>` 核实归属再按精确 PID 处理。
+- **手工路径起服后必须回写服务登记两件套**：`baseline/serve.pid`（协调器可探活的进程号）＋同目录 `service_lease.json`（pid/pgid/port/npu_devices/started_at/pid_namespace/stop_command，字段同 `resources/service.py` 的 `_write_lease`）。机器推进门 RD-4 探活读的就是这份登记——不回写＝登记缺席＝REDEPLOY 段按 `BLOCKED_SERVICE_REGISTRATION_MISSING` 停泊不推进，反复交回 AI 会话也补不了（1.95 r33~r35 三批循环实证）。
 - **原 vLLM 业务逻辑不变**：只替换目标 kernel，不改调度/采样/批处理逻辑。
 - **成本控制**：E2E 压测耗时高，每轮需用户确认；用有限 prompt 数 + 短采集窗口控成本。
 - **精度优先于性能**：精度未通过时禁止继续性能验证；生效验证（kernel 真实加载）未通过时禁止开始测量——跑通 ≠ 生效。

@@ -979,6 +979,31 @@ def _redeploy(inputs: dict[str, Any]) -> Decision | None:
             inputs,
             detail="三层生效验证未通过，回退到上一生效态",
         )
+    if not gates["RD-4"] and all(v for k, v in gates.items() if k != "RD-4"):
+        # RD-4 断供分两态说破（10-31 1.95 r33~r35 实锤）：AI 会话手工路径起服
+        # 不回写登记，is_running 恒假使本门停在 None——反复调会话它也补不了登记面，
+        # 循环了三批才定位到。停泊报人一次说破，不再烧 HANDOFF 循环。
+        # 只在「余门全真、独缺服务健康」的饥饿形态出手：余门有假＝回灌还没
+        # 做完，仍走 None 交 HANDOFF 干活（执行器起步、manual_required 人工
+        # 接管停泊都不受此门影响）。
+        if not inputs.get("serve_pid_present"):
+            return _blocked(
+                "BLOCKED_SERVICE_REGISTRATION_MISSING",
+                inputs,
+                gates,
+                "服务登记缺席（baseline/serve.pid 不在）：手工路径起服后必须回写"
+                "登记两件套——serve.pid（协调器可探活的进程号）与同目录 "
+                "service_lease.json（字段见 resources/service.py 的 _write_lease）。"
+                "推进门 RD-4 探活读的就是这份登记，登记缺席时反复交由 AI 会话也"
+                "补不了；回写后 resume 推进。",
+            )
+        return _blocked(
+            "BLOCKED_SERVICE_DOWN",
+            inputs,
+            gates,
+            "服务登记在案但进程探活失败（RD-4）：真服务问题，按现场处置"
+            "（重启后回写登记两件套），resume 推进。",
+        )
     return None
 
 

@@ -180,8 +180,11 @@ def compare(
 
     入：``expected`` 最近一条生效态记录（None 表示尚未 keep 过）；``actual``
     现实世界的观测值，由 Reconciler 采集，字段为
-    ``{commit, diff_sha256, service_pid, port, binary: [{path, sha256}],
-    bench_lock_sha256, patch_half_applied}``——其中 ``patch_half_applied``
+    ``{commit, diff_sha256, diff_sha256_raw, service_pid, port,
+    binary: [{path, sha256}], bench_lock_sha256, patch_half_applied}``——其中
+    ``diff_sha256_raw`` 是 diff 文件原样口径（AI 会话交接的约定），
+    ``diff_sha256`` 是 fingerprint_dict 包装口径（执行器口径）；
+    ``patch_half_applied``
     为真表示 patch 处于半应用状态（最危险的情形）。
     出：:class:`ReconcileVerdict`（status + 不符项列表 + 说明）。
 
@@ -208,7 +211,15 @@ def compare(
             f"commit：记录 {expected_commit} / 实际 {actual.get('commit')}"
         )
     expected_diff = expected.source.get("diff_sha256")
-    if expected_diff and actual.get("diff_sha256") != expected_diff:
+    # 双口径任一吻合即一致（10-31 1.95 实锤）：账本里这条摘要有两种写账人——
+    # 执行器走 observe 的 fingerprint_dict 包装口径，AI 会话交接天然给 diff 文件
+    # 原样 sha256sum。只认一种会把 agent 路径报成"未登记改动"的假阳性，并经
+    # rebuildable 档漏成错判恢复动作。两种口径都是对全部内容的等强度承诺，
+    # 容双口径不弱化漂移检测。
+    if expected_diff and expected_diff not in (
+        actual.get("diff_sha256"),
+        actual.get("diff_sha256_raw"),
+    ):
         mismatches.append("diff_sha256 不符（工作树有未登记的改动）")
 
     expected_binaries = {b.get("path"): b.get("sha256") for b in expected.binary}
