@@ -881,9 +881,18 @@ def _comparability(context: PlanContext) -> envsnap.EnvComparison:
             "env_tolerances"
         ),
     )
-    if not bool(context.inputs.get("bench_lock_match", True)):
+    match = context.inputs.get("bench_lock_match")
+    if match is False:
+        # 真比过且不一致：判不可比并指明是配置问题（改回去重测）。
         result.comparable = False
         result.reasons.insert(0, "压测参数与基线锁定值不一致（EV-1）")
+    elif match is None:
+        # None＝尚不可判，不是比输了（刀③）：freeze 侧在轮文件与 resolved 双缺席
+        # 时才留 None。此前 not bool(None) 把"还没法判"塌成"判了不可比"，EV-1
+        # 幽灵由此而来——1.95 r36~r38 每个新轮的 round-N.json 都带着这条假 EV-1。
+        # 不判不可比，但按"未校验必须可见"的纪律记进 unknown：不让"可比"看起来
+        # 像校验过的结论，也不给口径漂移留静默通道。
+        result.unknown.append("压测参数口径未比对（基线锁或本轮锁不可得）")
     max_age_hours = _baseline_max_age_hours(context)
     if max_age_hours is not None:
         measured = _baseline_measured_at(run_dir)

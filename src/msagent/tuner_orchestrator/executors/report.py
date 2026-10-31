@@ -29,6 +29,7 @@ from msagent.tuner_orchestrator.executors.base import (
     succeeded,
 )
 from msagent.tuner_orchestrator.state import codeid, schema
+from msagent.tuner_orchestrator.state.bench_lock import CALIBER_KEYS, build_bench_lock
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
 __all__ = [
@@ -41,48 +42,10 @@ __all__ = [
 
 E2E_SKILL = "vllm-operator-e2e-test"
 
-# 构成度量口径的基准参数。这些值一旦变化，各轮数字即不再可比，故锁定后随基线存档，
-# 每轮复测前与之比对。
-BENCH_LOCK_KEYS = (
-    "model_name",
-    "model_path",
-    "input_len",
-    "output_len",
-    "num_prompts",
-    "batch_size",
-    "request_rate",
-    "temperature",
-    "seed",
-    "max_out_len",
-    "model_task",
-)
-
-
-# 决定吞吐可比性的字段：缺任一项，改了它都会使两轮数字不可比而门禁看不出来。
-# 真机实测暴露：此前 bench_lock 只含模型标识，batch_size 由 4 改 16 吞吐天差地别
-# 而 EV-1 照样放行——门禁守不住它要守的东西。
-CALIBER_KEYS = ("num_prompts", "batch_size", "input_len", "output_len")
-
-
-def build_bench_lock(resolved: dict[str, Any]) -> dict[str, Any]:
-    """入：``resolved`` 已解析配置。出：度量口径锁定字典。
-
-    压测口径在 ``aisbench_args["perf"]`` 嵌套段内，模型标识在其顶层，故两处都要
-    取——只看顶层会只锁到模型名与路径，压测参数一个都进不来。这与
-    ``benchmark._aisbench_args`` 是同一处结构，此前只修了那一处。
-    """
-    args = resolved.get("aisbench_args")
-    if not isinstance(args, dict):
-        return {}
-    merged: dict[str, Any] = {}
-    nested = args.get("perf")
-    if isinstance(nested, dict):
-        merged.update(nested)
-    merged.update({k: v for k, v in args.items() if k != "perf"})
-    lock = {key: merged[key] for key in BENCH_LOCK_KEYS if key in merged}
-    # 指标名一并锁定：换了统计指标，数值本身就不是同一个量
-    lock["metric"] = "output_throughput"
-    return lock
+# 口径锁（BENCH_LOCK_KEYS / CALIBER_KEYS / build_bench_lock）已搬至
+# state/bench_lock.py——谓词层（冻结输入）与执行器层共用同一把锁的构造，
+# 此处经 import 保持本模块命名空间可见（契约测试按 report.build_bench_lock
+# 取用），行为不变。
 
 
 def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:

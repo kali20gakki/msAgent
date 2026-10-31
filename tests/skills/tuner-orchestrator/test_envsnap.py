@@ -218,6 +218,21 @@ def test_bench_lock_mismatch_still_marks_incomparable(tmp_path):
     assert "EV-1" in task.params["comparable_reasons"][0]
 
 
+def test_unverifiable_bench_lock_is_unknown_not_incomparable(tmp_path):
+    """bench_lock_match=None 是"尚不可判"，记进 unknown，不判不可比（刀③）。
+
+    旧语义 ``not bool(None)`` 把"还没法比"塌成"比输了"，EV-1 幽灵由此而来：
+    全新轮的首个摘要规划 tick 上轮文件必然缺席，freeze 产 None，消费侧再当
+    False——每个新轮的 comparable=false 都带着一条假 EV-1。
+    """
+    run_dir, store, context = plan_context(tmp_path, bench_lock_match=None)
+    write_snapshots(run_dir, snap(npu_temp_max_c=45.0), snap(npu_temp_max_c=46.0))
+    task = handlers.plan_tasks(context)[0]
+    store.close()
+    assert task.params["comparable"] is True
+    assert any("口径未比对" in u for u in task.params["comparable_unknown"])
+
+
 def test_clean_environment_stays_comparable(tmp_path):
     """两项都满足时可比——钉住上面两条不是靠"一律不可比"实现的。"""
     run_dir, store, context = plan_context(tmp_path, bench_lock_match=True)
@@ -456,10 +471,13 @@ def test_long_incomparable_streak_blocks_instead_of_stopping():
     assert "不是优化无效" in verdict.reason
 
 
-def test_goal_reached_wins_over_incomparable_block():
-    """已达标时收工，不因现场劣化反而阻塞。
+def test_incomparable_streak_blocks_even_when_goal_reached():
+    """环境连续不可比压过达标收口（刀④ 翻转 a9c4915 旧序）。
 
-    累计收益按生效态算，而生效态来自历史上可比的轮——真达标了就该收工。
+    旧序的依据是"累计收益按生效态算，生效态来自历史上可比的轮，真达标了就该
+    收工，不该因现场劣化反而阻塞"。r40 推翻：现场正连续失证时收口＝让失证
+    现场给达标结论盖章，后续轮再也不会验证这条已收口的达标。阻塞不损失真
+    收益——现场理好后 resume 重测，真达标会在可比读数上再次成立。
     """
     rounds = [
         {**round_data(1, 30.0), "action": "keep", "effective_commit": "c1"},
@@ -468,7 +486,59 @@ def test_goal_reached_wins_over_incomparable_block():
         round_data(4, 0.0, comparable=False),
     ]
     verdict = evaluate(rounds, goal_throughput_pct=5.0)
+    assert verdict.action == "blocked", verdict.reason
+    assert verdict.derived_state["blocked_reason"] == "BLOCKED_ENV"
+    assert "连续 3 轮" in verdict.reason
+    assert "stop_goal_reached" not in verdict.reason
+
+
+def test_current_round_incomparable_beats_goal_reached():
+    """单轮不可比也压过达标收口（刀④）：生效轮真达标，最新轮失证仍先阻塞。
+
+    与上一条不同：streak 未到上限，拦的是 ①″。生效态的累计收益是真的，但
+    它来自历史可比读数；带着本轮不作数的读数收口，挂起改动就再也不会被验证。
+    """
+    rounds = [
+        {**round_data(1, 30.0), "action": "keep", "effective_commit": "c1"},
+        round_data(2, 5.0, comparable=False),
+    ]
+    verdict = evaluate(rounds, goal_throughput_pct=5.0)
+    assert verdict.action == "blocked", verdict.reason
+    assert verdict.derived_state["blocked_reason"] == "BLOCKED_ENV"
+    assert verdict.round_directive["directive"] == "needs_review"
+    assert "round-2" in verdict.reason
+
+
+def test_r40_form_incomparable_gain_never_closes_the_run():
+    """r40 缺陷形态钉死（刀④）：零 keep 轮退化读 latest、latest 不可比时，
+    +11.1% 根本不进达标门。
+
+    旧形态：cumulative 从 latest 取 +11.1%（不可比轮）→ ① 早返回
+    stop_goal_reached——同一份 verdict 前脚 needs_review 宣布本轮读数
+    不作数，后脚拿它关停 run（CLOSE 缺陷路由）。双面修：fallback 守卫把
+    cumulative 置 None，阶梯重排让 ①″ 先拦。
+    """
+    verdict = evaluate(
+        [round_data(1, 11.1, comparable=False)], goal_throughput_pct=5.0
+    )
+    assert verdict.action == "blocked", verdict.reason
+    assert verdict.derived_state["blocked_reason"] == "BLOCKED_ENV"
+    assert "round-1" in verdict.reason
+    assert "stop_goal_reached" not in verdict.reason
+
+
+def test_goal_reached_in_degenerate_case_reports_latest_round():
+    """零 keep 轮达标时文案报最新轮号（刀④）：收益从来不是 baseline 的。
+
+    旧文案 round-baseline 把排查引向"基线自己达标"，实际是最新轮的读数把
+    run 关停的。
+    """
+    verdict = evaluate(
+        [round_data(1, 11.1, comparable=True)], goal_throughput_pct=5.0
+    )
     assert verdict.action.endswith("stop_goal_reached"), verdict.reason
+    assert "round-1" in verdict.reason
+    assert "baseline" not in verdict.reason
 
 
 def test_incomparable_streak_counts_only_the_latest_run():

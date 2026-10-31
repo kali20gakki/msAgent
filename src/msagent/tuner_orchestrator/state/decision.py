@@ -492,8 +492,22 @@ def evaluate(inputs: EvalInputs) -> Verdict:
         "effective_commit"
     ) or inputs.baseline.get("base_commit")
     # 累计收益按**生效态**计（多轮 keep 的收益累积 vs baseline），不是最新轮——
-    # 最新轮可能待回退。无 keep 轮时退化为最新轮（首轮场景）。
-    cumulative_gain = (eff or latest).e2e.get("gain_vs_baseline_pct")
+    # 最新轮可能待回退。无 keep 轮时退化为最新轮（首轮场景），但**仅当该轮可比**
+    # （刀④）：不可比的读数不进累计面。r40 缺陷形态：零 keep 轮＋首个 E2E 轮
+    # comparable=false（219h 陈基线被判不可比），+11.1% 正是从这条退化喂进达标门
+    # 早返回 stop_goal_reached——同一份 verdict 前脚宣布"本轮读数整体不作数"
+    # （needs_review）后脚拿它关停了 run。fail-closed 此前已落在处置面
+    # （latest_gain 不计入）与无进展面（不可比轮既不计入也不中断），累计/达标面
+    # 漏网——与 e5edb50"负收益轮不进 REDEPLOY"同一条不变式：**被判定不作数的
+    # 读数，不得成为任何收口判定的输入**。
+    fallback_latest_incomparable = eff is None and not latest.e2e.get(
+        "comparable", True
+    )
+    cumulative_gain = (
+        None
+        if fallback_latest_incomparable
+        else (eff or latest).e2e.get("gain_vs_baseline_pct")
+    )
 
     # 无进展计数：从最新往前数**连续**增量 ≤ 阈值的已完成轮，遇到一个超阈值即中断。
     # 回退轮也计入——回退本身就是"这一轮没带来进展"的证据（现网语义）。
@@ -615,25 +629,23 @@ def evaluate(inputs: EvalInputs) -> Verdict:
         )
 
     # ======================== 停止条件（优先级从高到低） ========================
-    # 顺序即优先级，先命中者返回。优先级设计：目标达成 > 环境不可比 > 收益枯竭 >
-    # 候选枯竭 > 轮数兜底——先看"是否已经成功"，再看"数字还作不作数"，然后才是
+    # 顺序即优先级，先命中者返回。优先级设计：环境口径 > 目标达成 > 收益枯竭 >
+    # 候选枯竭 > 轮数兜底——先看"数字还作不作数"，再看"是否已经成功"，然后才是
     # "是否还值得继续"，最后是硬上限。
+    #
+    # 序面翻转（刀④）：环境口径关先于达标关——翻转 a9c4915 旧序（目标达成曾排在
+    # ①′/①″ 之前）。旧序的依据是"真达标了就该收工，不该因现场劣化反而阻塞"，
+    # r40 实锤其不成立：零 keep 轮退化到 latest 时，达标门的输入恰恰可能是当前
+    # 不可比轮的读数（刀④ fallback 守卫之前），① 早返回压过 ①″——同一份 verdict
+    # 自斥（needs_review 宣布本轮读数不作数，stop_goal_reached 却拿同一读数
+    # 收口）。达标收口是对终态的背书：现场失证时收口＝把未验证的挂起 delta 留在
+    # 生效态上收工。阻塞不损失真收益——现场理好后 resume 重测，真达标会在可比
+    # 读数上再次成立；先理现场只拦假背书，不拦真达标。
 
-    # ① 目标达成：按**生效态累计**收益判（多轮 keep 累积 vs baseline），
-    # 不要求单轮达标——单轮通常只贡献部分收益。严格大于，等于不算达成。
-    if cumulative_gain is not None and cumulative_gain > params.goal_pct:
-        return finish(
-            prefix + "stop_goal_reached",
-            f"生效态（round-{effective_round or 'baseline'}）累计收益 "
-            f"{cumulative_gain:+.1f}% > 目标 {params.goal_pct}%",
-        )
-
-    # ①′ 环境连续不可比：在"已经成功"之后、"是否还值得继续"之前。
+    # ①′ 环境连续不可比：排在达标收口之前（刀④）——现场失证时先阻塞。
     # 不可比的轮对"有没有收益"不提供信息，故不能据它下任何结论；但也不能无限等下去，
     # 否则一个坏现场会让 run 永远跑。处置是**阻塞而非停止**：现场理好后 resume 能
     # 接着跑，已累积的生效态不丢；停止是不可逆的收工，而这里的问题不在优化上。
-    # 排在目标达成之后：累计收益按生效态算，生效态来自历史上可比的轮，真达标了就该
-    # 收工，不该因现场劣化反而阻塞。
     if incomparable_streak >= params.max_incomparable_rounds:
         state["blocked_reason"] = "BLOCKED_ENV"
         return finish(
@@ -656,6 +668,18 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             f"round-{latest.round_no} 口径不可比，本轮读数整体不作数"
             "（gain/precision/stability 与 comparable 同源）：请理好现场后 resume "
             "重测同一改动——回退与继续都建立在不可信的读数上",
+        )
+
+    # ① 目标达成：按**生效态累计**收益判（多轮 keep 累积 vs baseline），
+    # 不要求单轮达标——单轮通常只贡献部分收益。严格大于，等于不算达成。
+    # 文本轮号取收益的真实来源（刀④）：有生效轮报生效轮；零 keep 轮退化到最新轮时
+    # 报最新轮——旧文本此时误报 baseline，收益从来不是 baseline 自己的。
+    if cumulative_gain is not None and cumulative_gain > params.goal_pct:
+        gain_round = effective_round or latest.round_no
+        return finish(
+            prefix + "stop_goal_reached",
+            f"生效态（round-{gain_round}）累计收益 "
+            f"{cumulative_gain:+.1f}% > 目标 {params.goal_pct}%",
         )
 
     # ② 收益枯竭：连续 no_gain_rounds 轮（默认 3）增量 ≤ 阈值。

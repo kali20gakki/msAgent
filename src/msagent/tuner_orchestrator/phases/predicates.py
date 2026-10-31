@@ -43,6 +43,7 @@ from msagent.tuner_orchestrator.phases.model import (
     ExitReason,
 )
 from msagent.tuner_orchestrator.state import schema
+from msagent.tuner_orchestrator.state.bench_lock import build_bench_lock
 
 __all__ = ["decide_next_phase", "freeze_predicate_inputs"]
 
@@ -432,6 +433,19 @@ def freeze_predicate_inputs(
     # EV-1 度量口径一致性：本轮复测的 bench_lock 须与基线锁定的一致，否则两轮
     # 数字不可比，收益无从计算。这是整个判定可比性的根基，故在此逐字段比对而非
     # 依赖外部注入——此前该输入无产出方，EV-1 恒假。
+    #
+    # 轮侧锁的取值（刀③）：先读已落盘的 round-N.json（重放/复算时的既成事实）；
+    # 轮文件缺席时**从同一份 resolved 现算**——round-N.json 由 report.round_summary
+    # 写出，每个全新轮的首个摘要规划 tick 它必然不存在，而摘要落盘的锁正是从这份
+    # resolved 构造的（state.bench_lock 同源），故此刻比出的结论与落盘后比同值。
+    # 没有这一步时轮文件缺席 → 比对返回 None（尚不可判）→ 下游把 None 塌成
+    # False，EV-1 幽灵烙进每个新轮的 comparable=false（1.95 r36~r38 实测：旧摘要
+    # 换新码重产后 EV-1 理由消失＝幽灵性质坐实）。resolved 也缺席才留 None——
+    # 那才是真的"没比过"，由消费面按 unknown 记录，不判不可比。
+    if not isinstance(round_json, dict) and isinstance(resolved, dict):
+        fallback_lock = build_bench_lock(resolved)
+        if fallback_lock:
+            round_json = {"bench_lock": fallback_lock}
     match, mismatched = _bench_lock_diff(baseline, round_json)
     inputs["bench_lock_match"] = match
     inputs["bench_lock_mismatches"] = mismatched

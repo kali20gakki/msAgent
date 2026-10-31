@@ -876,6 +876,137 @@ def test_freeze_marks_missing_products(tmp_path):
     assert inputs["baseline_perf_rounds"] == 0
 
 
+def test_freeze_builds_round_lock_from_resolved_when_round_file_missing(tmp_path):
+    """轮文件缺席时从 resolved 现算口径锁（刀③）——EV-1 幽灵的根因钉死。
+
+    全新轮的首个摘要规划 tick 上 round-N.json 必然不存在（它由
+    report.round_summary 自己写出），旧实现据此让比对返回 None，消费侧再把
+    None 塌成 False——每个新轮都带着假 EV-1。resolved 现算的锁与摘要落盘的
+    锁同源同值（state.bench_lock 一份构造两处用），此刻比出的结论与落盘后
+    比同值。
+    """
+    import json
+
+    run = tmp_path / "tuner-demo"
+    (run / "baseline").mkdir(parents=True)
+    (run / "baseline" / "baseline.json").write_text(
+        json.dumps(
+            {
+                "throughput_median": 100.0,
+                "bench_lock": {
+                    "model_name": "demo",
+                    "num_prompts": 16,
+                    "batch_size": 4,
+                    "input_len": 128,
+                    "output_len": 128,
+                    "metric": "output_throughput",
+                },
+                "golden_baseline_consistency": 0.97,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run / "baseline" / "resolved.json").write_text(
+        json.dumps(
+            {
+                "aisbench_args": {
+                    "model_name": "demo",
+                    "perf": {
+                        "num_prompts": 16,
+                        "batch_size": 4,
+                        "input_len": 128,
+                        "output_len": 128,
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    inputs = freeze_predicate_inputs(run, pm.E2E_VALIDATE, 1)
+    assert inputs["round_json_present"] is False
+    assert inputs["bench_lock_match"] is True
+    assert inputs["bench_lock_mismatches"] == []
+
+
+def test_freeze_fallback_lock_catches_config_drift(tmp_path):
+    """resolved 现算不是恒真：口径真漂了照判不一致——这才是 EV-1 该拦的。
+
+    真机形态：batch_size 4→16 吞吐天差地别。旧实现要等轮文件落盘才发现（而
+    新轮首个 tick 上它必缺席）；刀③ 让派发时就比出来。
+    """
+    import json
+
+    run = tmp_path / "tuner-demo"
+    (run / "baseline").mkdir(parents=True)
+    (run / "baseline" / "baseline.json").write_text(
+        json.dumps(
+            {
+                "throughput_median": 100.0,
+                "bench_lock": {
+                    "model_name": "demo",
+                    "num_prompts": 16,
+                    "batch_size": 4,
+                    "input_len": 128,
+                    "output_len": 128,
+                    "metric": "output_throughput",
+                },
+                "golden_baseline_consistency": 0.97,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run / "baseline" / "resolved.json").write_text(
+        json.dumps(
+            {
+                "aisbench_args": {
+                    "model_name": "demo",
+                    "perf": {
+                        "num_prompts": 16,
+                        "batch_size": 16,
+                        "input_len": 128,
+                        "output_len": 128,
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    inputs = freeze_predicate_inputs(run, pm.E2E_VALIDATE, 1)
+    assert inputs["bench_lock_match"] is False
+    assert any("batch_size" in m for m in inputs["bench_lock_mismatches"])
+
+
+def test_freeze_leaves_bench_lock_unverifiable_when_no_aisbench_args(tmp_path):
+    """resolved 在场但没有 aisbench_args 时锁为空、不进回退——留 None 交消费面
+    记 unknown（刀③）。空锁不是"一致"：拿空锁当一致会让缺配置的 run 静默通过。"""
+    import json
+
+    run = tmp_path / "tuner-demo"
+    (run / "baseline").mkdir(parents=True)
+    (run / "baseline" / "baseline.json").write_text(
+        json.dumps(
+            {
+                "throughput_median": 100.0,
+                "bench_lock": {
+                    "model_name": "demo",
+                    "num_prompts": 16,
+                    "batch_size": 4,
+                    "input_len": 128,
+                    "output_len": 128,
+                    "metric": "output_throughput",
+                },
+                "golden_baseline_consistency": 0.97,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run / "baseline" / "resolved.json").write_text(
+        json.dumps({"tuning": {}}), encoding="utf-8"
+    )
+    inputs = freeze_predicate_inputs(run, pm.E2E_VALIDATE, 1)
+    assert inputs["bench_lock_match"] is None
+
+
 def test_operator_tuning_retires_the_threshold_keys(tmp_path):
     """OT-7 撤门后冻结输入不再产出门槛三键；收益仍落档作审计事实。
 
