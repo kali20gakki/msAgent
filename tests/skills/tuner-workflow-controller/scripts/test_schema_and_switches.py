@@ -131,29 +131,47 @@ def test_decaying_threshold_values():
 
 
 def test_incomparable_round_is_fail_closed(make_run):
-    """comparable=false：不计入收益，默认按 rollback 处置（fail-closed）。"""
+    """comparable=false：读数整体不作数——④ 拍板后不再按 rollback 路由（不可比
+    先于回退判据：gain/precision/stability 与 comparable 同源，读数不可信时
+    「回退」也是在替不可信数据做决定），转 needs_review→BLOCKED_ENV 停泊，
+    理好现场 resume 重测同一改动（fail-closed 语义不变：停住，不带病推进）。"""
     root = make_run({1: make_round(1, gain_last=3.0, action=None, comparable=False)})
     verdict = decision.evaluate_from_root(root, {})
-    assert verdict.round_directive["directive"] == "rollback"
+    assert verdict.round_directive["directive"] == "needs_review"
+    assert verdict.action == "blocked"
+    assert verdict.derived_state["blocked_reason"] == "BLOCKED_ENV"
     assert verdict.derived_state["comparable"] is False
 
 
 def test_needs_review_policy_keep(make_run):
-    """needs_review_policy=keep：保留但记录不可比。"""
+    """needs_review_policy=keep：旋钮保留解析、不再路由（④ 拍板）——不可比一律
+    needs_review→BLOCKED_ENV，配 keep 不再意味着「保留后继续」（那会在生效态
+    留下收益未经证实的改动，还把数据说不清静默记成一次 keep）。"""
     root = make_run({1: make_round(1, gain_last=3.0, action=None, comparable=False)})
     verdict = decision.evaluate_from_root(root, {"needs_review_policy": "keep"})
-    assert verdict.round_directive["directive"] == "keep"
+    assert verdict.round_directive["directive"] == "needs_review"
+    assert verdict.action == "blocked"
+    assert verdict.derived_state["blocked_reason"] == "BLOCKED_ENV"
     assert verdict.derived_state["comparable"] is False
 
 
 def test_switches_from_user_goal(make_run):
-    """开关同样支持从 baseline.json 的 user_goal 读取（三层解析第二层）。"""
+    """开关同样支持从 baseline.json 的 user_goal 读取（三层解析第二层）。
+
+    ④ 拍板后 needs_review_policy 不再路由——原断言「user_goal 配 keep →
+    directive=keep」钉的是已删的 keep-continue 分支；改用仍可观测的
+    keep_threshold_mode 证第二层解析在生效。"""
     root = make_run(
-        {1: make_round(1, gain_last=3.0, action=None, comparable=False)},
-        baseline=make_baseline(user_goal={"needs_review_policy": "keep"}),
+        {
+            1: make_round(1, gain_last=1.5, gain_baseline=1.5, action="keep"),
+            2: make_round(2, gain_last=1.5, gain_baseline=3.0, action="keep"),
+            3: make_round(3, gain_last=1.5, gain_baseline=4.5, action=None),
+        },
+        baseline=make_baseline(user_goal={"keep_threshold_mode": "decaying"}),
     )
     verdict = decision.evaluate_from_root(root, {})
-    assert verdict.round_directive["directive"] == "keep"
+    assert verdict.derived_state["keep_threshold_mode"] == "decaying"
+    assert verdict.action == "continue"
 
 
 def test_cli_overrides_user_goal(make_run):
