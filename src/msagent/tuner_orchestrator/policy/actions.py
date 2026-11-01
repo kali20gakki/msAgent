@@ -450,12 +450,19 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         proposable=True,
         phases=(pm.ATTRIBUTION,),
         runtime_min=2.0,
-        description="提案本轮 TOP1 候选（形式校验由代码做，一轮只允许一个）",
+        description=(
+            "提案本轮 TOP1 候选（形式校验由代码做，一轮只允许一个）。"
+            "双源候选（池里 source 是列表）须在 args 里带单值 source（vllm-ascend"
+            " | vllm | cann）：选中即承诺回灌改哪个代码仓——真机 27B round-2 "
+            "两发 attempt 就烧在没这条通道上"
+        ),
         side_effects=("state_write",),
         evidence=("score_pct", "shapes_topn", "capability"),
         # 执行器的原话："缺少算子名，不知道选中哪个候选"。dsl 一并要求：选中即
         # 承诺用哪条工具链，而 schema 只管"选中时须单值"、不管"是否存在"——真机上
         # 选中的那条 dsl 是 None，校验过了而后面每一步都少这个事实。
+        # source 不进 args_required：单源候选无需它，只有双源候选定夺时才要
+        #（执行器按候选池现状拦），全局必填会把正常路径一起卡死。
         args=("op", "dsl"),
     ),
     _m(

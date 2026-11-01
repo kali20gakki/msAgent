@@ -349,7 +349,8 @@ def select(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """把某个候选标记为本轮选中。
 
     入：``context.task.params`` 需含 ``op`` 与 ``dsl``（ascendc | triton | torch）；
-    支持 ``selection_rationale``、``round_no``。
+    支持 ``selection_rationale``、``round_no``；双源候选（池里 ``source`` 是列表）
+    须另给单值 ``source``（vllm-ascend | vllm | cann）——选中即定夺回灌改哪个仓。
     出：更新 ``round-N/hotspots.json``。
 
     **"一轮只许一个 selected"由此处保证，而非事后校验。** 写入前先把已有的 selected
@@ -366,6 +367,26 @@ def select(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "缺少 dsl（ascendc | triton | torch）——选中即承诺用哪条工具链，"
             "编译与机制选择都据它走。schema 不强制它存在，故这里拦住：空着不报错，"
             "但后面每一步都少一个本该知道的事实。提案里带上 dsl 后重提",
+            ERROR_CONTRACT,
+        )
+
+    # **双源候选的定夺通道（真机 27B round-2 两连拒）。** 候选池允许未选中候选带
+    # 来源列表（同一热点在 vllm-ascend 与 cann 两侧都有可改处），而交接门要求
+    # 选中候选的 source 须单值——回灌要确定改哪个代码仓。当时 agent 已把单值
+    # source 放进提案参数（coordinator.db 的 params_json 可证），而本动作不消费
+    # 它、落盘照抄池里的列表：门要求的事在 agent 唯一的写回通道里递不进去，
+    # 整轮拖到 handoff 才死，两发 attempt 烧完——与 converged 两义同族（一个
+    # 字段两套契约）。现在此处消费：给了就校验后写回；候选仍是列表而没给，
+    # 任务层拒绝并指路，把整轮级停泊换成会话内可自纠的失败。
+    source = params.get("source")
+    if source is not None and (
+        not isinstance(source, str) or source not in schema.CANDIDATE_SOURCE_VALUES
+    ):
+        return failed(
+            "source 须为词表内单值（"
+            + " | ".join(schema.CANDIDATE_SOURCE_VALUES)
+            + f"），实际为 {source!r}——选中即承诺回灌改哪个代码仓，列表与"
+            "词表外的值写不进选中记录。给一个单值 source 后重提",
             ERROR_CONTRACT,
         )
 
@@ -388,6 +409,21 @@ def select(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
+    # 定夺缺口在写盘前拦下：写盘后再由交接门拒，一轮已经烧完（attempt-1 的
+    # 真实形态：select 成功、selected 候选带着来源列表落盘，两发 attempt 之一
+    # 就死在这）。
+    current = target.get("source")
+    if source is None and not (
+        isinstance(current, str) and current in schema.CANDIDATE_SOURCE_VALUES
+    ):
+        return failed(
+            f"候选 {op} 现有来源是 {current!r}，而选中候选的 source 须单值——"
+            "选中即定夺回灌改哪个代码仓。提案里带上单值 source（"
+            + " | ".join(schema.CANDIDATE_SOURCE_VALUES)
+            + "）后重提",
+            ERROR_CONTRACT,
+        )
+
     demoted = []
     for item in candidates:
         if item is not target and item.get("status") == "selected":
@@ -399,6 +435,9 @@ def select(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 流到 scope.json、折算报告与机制选择里都是空的。谁也不报错，只是后面每一步
     # 都少一个它本该知道的事实。
     target["dsl"] = params["dsl"]
+    if source is not None:
+        # 落进双源中的一支：选哪支是 agent 的判断，此处只保证单值形态落盘
+        target["source"] = source
     if params.get("selection_rationale"):
         target["selection_rationale"] = params["selection_rationale"]
 

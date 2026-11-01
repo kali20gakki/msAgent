@@ -1590,6 +1590,100 @@ def test_select_records_the_toolchain(tmp_path):
     assert pool["candidates"][0]["dsl"] == "triton"
 
 
+def _dual_source_pool(run_dir, deps):
+    """出：建好一个双源候选的池（真实形态：同一热点在 vllm-ascend 与 cann
+    两侧都有可改处，pending 候选带来源列表是 schema 允许的描述形态）。"""
+    from msagent.tuner_orchestrator.executors import proposal
+
+    assert run_proposal(
+        proposal.analyze,
+        run_dir,
+        deps,
+        {
+            "scope": "x",
+            "non_operator": False,
+            "candidates": [
+                {"op": OP, "source": ["vllm-ascend", "cann"], "score_pct": 3.26}
+            ],
+        },
+    ).ok
+    assert run_proposal(
+        proposal.locate,
+        run_dir,
+        deps,
+        {
+            "op": OP,
+            "source_path": "/src/transpose.py",
+            "shapes_topn": [["8,157", "bfloat16"]],
+            "shapes_source": "kernel_details.csv",
+        },
+    ).ok
+
+
+def test_select_consumes_the_source_decision_for_a_dual_source_candidate(tmp_path):
+    """双源候选选中即定夺：提案给的单值 source 要真的落进候选池。
+
+    真机 27B round-2 两连拒的病根（coordinator.db 亲读定谳）：agent 已在提案
+    参数里带了单值 source，而 select 不消费它、落盘照抄池里的双源列表——交接
+    门要求的事在 agent 唯一的写回通道里递不进去，两发 attempt 烧完。
+    """
+    from msagent.tuner_orchestrator.executors import proposal
+    from msagent.tuner_orchestrator.state import schema
+
+    run_dir, deps = attribution_run(tmp_path)
+    _dual_source_pool(run_dir, deps)
+    assert run_proposal(
+        proposal.select,
+        run_dir,
+        deps,
+        {"op": OP, "dsl": "triton", "source": "vllm-ascend"},
+    ).ok
+    pool = json.loads(
+        (run_dir / "round-1" / "hotspots.json").read_text(encoding="utf-8")
+    )
+    assert pool["candidates"][0]["source"] == "vllm-ascend"
+    # 修复的终点不是落盘，而是交接门放行：选中候选按 handoff 同源校验零错
+    errors, _ = schema.validate_hotspots(
+        pool, path="round-1/hotspots.json", round_no=1
+    )
+    assert errors == [], [str(e) for e in errors]
+
+
+def test_select_without_source_decision_fails_before_the_handoff_gate(tmp_path):
+    """候选仍是双源而提案没给 source：任务层拒绝并保池原状，不写盘后死在门上。
+
+    attempt-1 的真实形态：select 成功、selected 候选带着来源列表落盘，一轮
+    烧完才在 handoff 被拒。任务层拒绝把同一个错误提前到会话内可自纠的位置
+    ——错误文案回给提案方，它读了就能在同一会话里带 source 重提。
+    """
+    from msagent.tuner_orchestrator.executors import proposal
+
+    run_dir, deps = attribution_run(tmp_path)
+    _dual_source_pool(run_dir, deps)
+    refused = run_proposal(proposal.select, run_dir, deps, {"op": OP, "dsl": "triton"})
+    assert refused.ok is False
+    assert "source" in (refused.error or "")
+    # 写不进去比写进去再报错强：池子没有 selected 条目，仍是干净的 pending
+    pool = json.loads(
+        (run_dir / "round-1" / "hotspots.json").read_text(encoding="utf-8")
+    )
+    assert pool["candidates"][0]["status"] == "pending"
+
+
+def test_select_rejects_a_source_outside_the_vocabulary(tmp_path):
+    """定夺通道只收词表内单值：列表或词表外的串写不进选中记录。"""
+    from msagent.tuner_orchestrator.executors import proposal
+
+    run_dir, deps = attribution_run(tmp_path)
+    _dual_source_pool(run_dir, deps)
+    for bad in (["vllm-ascend", "cann"], "nowhere"):
+        refused = run_proposal(
+            proposal.select, run_dir, deps, {"op": OP, "dsl": "triton", "source": bad}
+        )
+        assert refused.ok is False, bad
+        assert "单值" in (refused.error or "") or "词表" in (refused.error or "")
+
+
 def test_scope_is_written_only_after_a_successful_measurement(tmp_path):
     """测量失败时不留 scope.json。
 

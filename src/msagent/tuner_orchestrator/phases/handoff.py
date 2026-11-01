@@ -69,6 +69,7 @@ HANDOFF_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "  score_pct    数值，耗时占比（必填，排序与天花板预估的基数）",
         "selected 候选另须 source_path 非空、shapes_topn 非空，",
         "且一轮只允许一个 selected，其 source/dsl 须为单值",
+        "（双源候选在 attribution.select 提案时以 args 的 source 定夺单值）",
     ),
     pm.OPERATOR_TUNING: (
         # 缩进行是形态总述不是字段（router 逐行取首词拼必填清单，缩进行跳过）
