@@ -464,6 +464,88 @@ def test_rerun_keeps_the_first_commit_and_closes_by_record(deps, repo):
     assert _head(repo) == head1
 
 
+def test_a_redispatch_completes_steps_interrupted_after_the_marker(deps, repo, monkeypatch):
+    """首跑在标记落盘后被异常打穿（第三/四步缺席）——重派命中幂等入口时按
+    committed 明细校验并补齐，不留「半账」。
+
+    打穿窗口的实害：生效态账本停在转正前的旧记录上，下一轮对账把「账本记带
+    diff 的态 vs 实际干净树」误判 rebuildable——恰是第四件要防的错在它自己的
+    失败窗口内复发。补齐后账本与生效态必须与一次跑完同形。
+    """
+    _setup_round(deps, repo, 6)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+
+    def punched(*args, **kwargs):
+        raise OSError("simulated punch-through after the marker")
+
+    monkeypatch.setattr(keep, "_append_kept_ops", punched)
+    with pytest.raises(OSError):
+        _keep(deps, repo)
+    monkeypatch.undo()
+    head1 = _head(repo)
+    state_dir = Path(deps.run_dir) / "state"
+    assert (state_dir / "kept-6.json").is_file(), "标记先落——重派的补齐输入"
+    assert not (state_dir / "kept_ops.json").exists()
+    assert not (state_dir / "effective_state.json").exists()
+
+    resumed = _keep(deps, repo)
+
+    assert resumed.ok, resumed.error
+    assert "resumed" in resumed.metrics["steps"]
+    assert resumed.metrics["committed"][str(repo)] == head1
+    assert _head(repo) == head1, "补齐不重跑 commit"
+    ledger = json.loads((state_dir / "kept_ops.json").read_text(encoding="utf-8"))
+    assert ledger["Cast"]["round"] == 6
+    effective = EffectiveState.read(Path(deps.run_dir))
+    assert effective.state_id == "effective-r006-keep"
+    assert effective.source["commit"] == head1
+
+
+def test_a_resume_refuses_when_the_tree_moved_after_the_interruption(deps, repo, monkeypatch):
+    """补齐窗口的防御：树在物化中断后被外部动过（HEAD 离开转正记录）——
+    拒收交人工，别把陈旧指针写进生效态。"""
+    _setup_round(deps, repo, 6)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+
+    def punched(*args, **kwargs):
+        raise OSError("simulated punch-through after the marker")
+
+    monkeypatch.setattr(keep, "_append_kept_ops", punched)
+    with pytest.raises(OSError):
+        _keep(deps, repo)
+    monkeypatch.undo()
+
+    # 中断后树被外部动：一笔手工提交把 HEAD 推离转正记录
+    (repo / "kernel.py").write_text("def f():\n    return 9\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "external change during the interruption")
+
+    resumed = _keep(deps, repo)
+
+    assert not resumed.ok
+    assert resumed.error_class == ERROR_ENVIRONMENT
+    assert "已离开转正记录" in resumed.error
+    state_dir = Path(deps.run_dir) / "state"
+    assert not (state_dir / "kept_ops.json").exists()
+    assert not (state_dir / "effective_state.json").exists()
+
+
+def test_a_resume_refuses_a_marker_without_committed_details(deps, repo):
+    """标记在而 committed 明细缺失——记录不完整无从校验补齐，如实报错交
+    人工，不按「标记在」静默收口。"""
+    _setup_round(deps, repo, 6)
+    (Path(deps.run_dir) / "state" / "kept-6.json").write_text(
+        json.dumps({"round": 6, "executed": True}), encoding="utf-8"
+    )
+
+    result = _keep(deps, repo)
+
+    assert not result.ok
+    assert result.error_class == ERROR_ENVIRONMENT
+    assert "committed 明细" in result.error
+    assert not (Path(deps.run_dir) / "state" / "kept_ops.json").exists()
+
+
 def test_refuses_without_a_verdict(deps, repo):
     """物化的是判定结论：结论不在场不物化（先让 decide.evaluate 落盘后重提）。"""
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
