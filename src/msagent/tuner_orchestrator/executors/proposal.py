@@ -1188,6 +1188,14 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # freeze 同一取数口（``om.accuracy_reading_state``/``om.perf_measured_for``
     # /``om.mechanism_closure``），同轮的拒绝行与 op_decision 事件快照才对得
     # 上账
+    #
+    # 读数半边认 redirect 迁移（第四案一致化刀，11-02 真机 27B r002 op.edit-0016
+    # 实锤）：critic redirect 拨回开新轮后当轮目录没有实测记录是常态——处方只
+    # 要求补口径材料重审（critic 处方原文明写「补齐即可重审，候选不烧」），不
+    # 要求重测；读数半边若只认当轮章，与上方重复门的 redirect 豁免对同一编辑
+    # 指纹各执一套契约，「处方不被门吃」在两邻接门之间复发。迁移判准与豁免面
+    # 同源（critic.json verdict==redirect＋前轮章逐位一致），落在共享取数口
+    # 里——freeze 与这里构造性同判
     reading = om.accuracy_reading_state(round_dir, fingerprint, tuning_base)
     if reading in ("absent", "suite_error"):
         reason = (
@@ -1196,7 +1204,10 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             else "本轮改动还没有同指纹的精度记录"
         )
         return failed(
-            reason + "——提交不触发控制面测量，先测后提：会话内 "
+            reason + "——提交不触发控制面测量，先测后提：critic redirect 后树"
+            "未变的原样重提，前轮同指纹读数自动顶本轮账（走到本拒＝这份改动与"
+            "被 redirect 的那份不一致，或前轮没有可顶账的读数，须当轮重落章）；"
+            "会话内 "
             '`run_tool(tool_name="run_test", tool_args={"kind": "accuracy"})` '
             "落读数后重提这份改动，本条拒绝即消除",
             ERROR_CONTRACT,
@@ -1209,10 +1220,13 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "经 op.plan 重提 accuracy_command/accuracy_regex 后重测",
             ERROR_CONTRACT,
         )
-    if not om.perf_measured_for(round_dir, fingerprint):
+    if not om.perf_measured_for(round_dir, fingerprint, tuning_base):
         return failed(
             "本轮改动还没有同指纹的 perf 读数——提交不触发控制面测量，先测后提："
-            '会话内 `run_tool(tool_name="run_test", tool_args={"kind": "perf"})` '
+            "critic redirect 后树未变的原样重提，前轮同指纹读数自动顶本轮账"
+            "（走到本拒＝这份改动与被 redirect 的那份不一致，或前轮没有可顶账的"
+            "读数，须当轮重落章）；会话内 "
+            '`run_tool(tool_name="run_test", tool_args={"kind": "perf"})` '
             "落读数后重提这份改动，本条拒绝即消除",
             ERROR_CONTRACT,
         )

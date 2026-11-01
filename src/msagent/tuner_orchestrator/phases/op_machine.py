@@ -52,6 +52,7 @@ __all__ = [
     "baseline_anchor_facts",
     "accuracy_reading_state",
     "perf_measured_for",
+    "perf_record_for",
     "iteration_state",
     "baseline_reading_present",
     "is_legal_op_transition",
@@ -290,8 +291,8 @@ def freeze_op_inputs(
         inputs["accuracy_suite_error"] = True
     elif reading in ("pass", "fail"):
         inputs["accuracy_pass"] = reading == "pass"
-    if perf_measured_for(round_dir, fingerprint):
-        perf = _json(round_dir / "perf.json") or {}
+    perf = perf_record_for(round_dir, fingerprint, base)
+    if perf is not None:
         inputs["perf_measured"] = True
         inputs["round_speedup_pct"] = perf.get("speedup_pct")
 
@@ -565,6 +566,56 @@ def _measured_for_current_edit(fingerprint: str | None, record: dict[str, Any]) 
     return bool(fingerprint and record.get("measured_diff_sha256") == fingerprint)
 
 
+def _redirect_carried_record(
+    round_dir: Any, fingerprint: str | None, base: Any, kind: str
+) -> dict[str, Any] | None:
+    """critic redirect 后，前轮同指纹实测记录的迁移检索（第四案一致化刀）。
+
+    入：``round_dir`` 本轮产物目录（``rounds/<i>/``）、``fingerprint`` 本次
+    提交的编辑指纹、``base`` 算子产物目录（``critic.json`` 所在地）、``kind``
+    记录名（``"accuracy"`` / ``"perf"``）。出：可顶本轮账的前轮实测记录；
+    条件不全为 None。
+
+    病灶（真机 27B r002 op.edit-0016，11-02）：critic 判 redirect 拨回即开新
+    轮（coordinator ``CRITIC_GATE``→``CANDIDATE_EDIT`` 记 ``edit_round+1``），
+    处方只要求补口径材料重审，而读数半边只认当轮 ``rounds/<i>/`` 的章——同
+    一棵树、同一份 diff、同一份实测记录，轮号一翻页就成了「没测过」。重复门
+    的 redirect 豁免（``executors/proposal.py`` 的 ``_measured_duplicate`` 消费
+    处）认前轮章放行重提，读数半边不认＝两邻接门对同一字段（编辑指纹）各写
+    各的契约——「一个字段两套契约」第四案，「处方不被门吃」在两门之间复发。
+    修法＝豁免面认哪轮，读数半边就采信哪轮：**判准与豁免面同源**——
+    critic.json 最近一次 verdict 为 redirect；前轮记录的
+    ``measured_diff_sha256`` 与本次提交逐位一致。
+
+    门序保证迁移只在 redirect 场景生效：非 redirect 的同 diff 重提到不了这里
+    ——重复门在前，无 redirect 在案已被它拦下。redirect 后改了 diff 的重提
+    在前轮没有同指纹记录，本函数返回 None，照旧按未测拒收指路重测。迁移不
+    弱化指纹纪律（防偷换零弱化）：采信的记录章印与提交指纹逐位比对；当轮
+    已有记录时不迁移（轮目录里自己的章优先，错配的旧账由时效绑定门拦——
+    迁移只补「缺」，不豁「错」）。
+    """
+    from pathlib import Path
+
+    if not fingerprint:
+        return None
+    try:
+        edit_round = int(Path(round_dir).name)
+    except (TypeError, ValueError):
+        return None
+    critic = _json(Path(base) / "critic.json")
+    if not (isinstance(critic, dict) and critic.get("verdict") == "redirect"):
+        return None
+    for index in range(edit_round - 1, 0, -1):
+        record = _json(Path(round_dir).parent / str(index) / f"{kind}.json")
+        if not isinstance(record, dict):
+            continue
+        if kind == "perf" and not record.get("measured"):
+            continue  # 与重复门同一判准：没测成（measured 不真）的不顶账
+        if record.get("measured_diff_sha256") == fingerprint:
+            return record  # 同一指纹被多轮量过时取最新实测
+    return None
+
+
 def accuracy_reading_state(round_dir: Any, fingerprint: str | None, base: Any) -> str:
     """入：``round_dir`` 本轮产物目录（``rounds/<i>/``）、``fingerprint`` 本次
     编辑的指纹、``base`` 算子产物目录。出：精度读数相对本次编辑的状态——
@@ -576,30 +627,56 @@ def accuracy_reading_state(round_dir: Any, fingerprint: str | None, base: Any) -
     （退出码撞 :func:`suite_error_codes`，#50）＝测量无效，与业务 fail 是两种
     处置——前者指路重测、后者回滚换机制。两处各写一份会漂成「冻结层判
     无效、提交门按 fail 拒」，同轮的拒绝行与 op_decision 事件快照对不上账。
+    当轮记录缺失时按 :func:`_redirect_carried_record` 迁移 redirect 前轮的
+    同指纹读数——迁移在共享判定里，freeze 与提交门构造性同判。
     """
     from pathlib import Path
 
     record = _json(Path(round_dir) / "accuracy.json")
-    if not isinstance(record, dict) or not _measured_for_current_edit(fingerprint, record):
-        return "absent"  # 不在或错配＝未测到本次编辑（错配另有时效绑定门拦）
+    if isinstance(record, dict) and not _measured_for_current_edit(fingerprint, record):
+        # 错配＝测过别的树：不迁移（迁移只补「缺」），另有时效绑定门拦
+        return "absent"
+    if not isinstance(record, dict):
+        # 缺＝redirect 拨回开新轮后的常态：处方不要求重测，前轮同章记录
+        # 迁移顶账（第四案一致化刀）
+        record = _redirect_carried_record(round_dir, fingerprint, base, "accuracy")
+        if record is None:
+            return "absent"
     if int(record.get("exit_code") or 0) in suite_error_codes(base):
         return "suite_error"
     return "pass" if record.get("pass") else "fail"
 
 
-def perf_measured_for(round_dir: Any, fingerprint: str | None) -> bool:
-    """入：``round_dir`` 本轮产物目录、``fingerprint`` 本次编辑的指纹。
-    出：perf 读数是否属于本次编辑（同指纹在盘才算数）。
+def perf_record_for(
+    round_dir: Any, fingerprint: str | None, base: Any
+) -> dict[str, Any] | None:
+    """入：``round_dir`` 本轮产物目录（``rounds/<i>/``）、``fingerprint`` 本次
+    编辑的指纹、``base`` 算子产物目录。出：属于本次编辑的 perf 实测记录
+    （当轮同章，或 redirect 迁移来的前轮同章记录，见
+    :func:`_redirect_carried_record`）；无则 None。
 
-    与 :func:`accuracy_reading_state` 同一条纪律：freeze（``perf_measured``
-    键）与提交门读数半边同一判定，perf 读数缺或错配＝未测到。
+    freeze 的 ``round_speedup_pct`` 连读数本体也从这里取：迁移场景当轮目录
+    里没有 perf.json，逐键另读会把速度数字读丢——记录与判定同一份。
     """
     from pathlib import Path
 
     record = _json(Path(round_dir) / "perf.json")
-    return bool(
-        isinstance(record, dict) and _measured_for_current_edit(fingerprint, record)
-    )
+    if not isinstance(record, dict):
+        record = _redirect_carried_record(round_dir, fingerprint, base, "perf")
+    if isinstance(record, dict) and _measured_for_current_edit(fingerprint, record):
+        return record
+    return None
+
+
+def perf_measured_for(round_dir: Any, fingerprint: str | None, base: Any) -> bool:
+    """入：``round_dir`` 本轮产物目录、``fingerprint`` 本次编辑的指纹、
+    ``base`` 算子产物目录。出：perf 读数是否属于本次编辑（当轮同章在盘，或
+    critic redirect 迁移的前轮同章记录——判准与重复门豁免同源）。
+
+    与 :func:`accuracy_reading_state` 同一条纪律：freeze（``perf_measured``
+    键）与提交门读数半边同一判定，perf 读数缺或错配＝未测到。
+    """
+    return perf_record_for(round_dir, fingerprint, base) is not None
 
 
 def _valid_code_list(value: Any) -> tuple[int, ...]:

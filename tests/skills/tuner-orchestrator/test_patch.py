@@ -993,7 +993,9 @@ def test_edit_exempts_the_duplicate_gate_when_critic_redirects_the_candidate(
     _control_state(deps, 2)
     _git(repo, "checkout", "--", ".")
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
-    # 同 diff 重提（redirect 的处方）：第二轮读数半边也要同章在案
+    # 同 diff 重提（redirect 的处方）。这里落第二轮同章读数＝走当轮自己的章
+    # （不迁移路径）；第二轮不落读数的迁移路径由
+    # test_edit_carries_redirect_readings_without_retesting 钉住
     _stamp_readings(deps, repo, edit_round=2)
 
     result = _edit(deps, edit_round=2)
@@ -1002,6 +1004,110 @@ def test_edit_exempts_the_duplicate_gate_when_critic_redirects_the_candidate(
         (rounds / "2" / "edit.json").read_text(encoding="utf-8")
     )
     assert edit_record["duplicate_exempted"] == "critic_redirect"
+
+
+def test_edit_carries_redirect_readings_without_retesting(deps, repo):
+    """redirect 拨回后同 diff 原样重提，前轮读数迁移顶账——无需重测（第四案）。
+
+    真机 27B r002（11-02 op.edit-0016）：redirect 开新轮后轮目录翻页，读数
+    半边只认当轮章，把同一棵树、同一份 diff、同一份实测判成「没测过」——而
+    critic 处方只要求补口径材料（原文明写「补齐即可重审，候选不烧」）。重复
+    门豁免认前轮章放行重提、读数半边不认，两条机器声音相抵，处方被门吃掉，
+    三轮烧尽退回人工。一致化刀＝读数半边与豁免面同源：redirect 在案＋前轮
+    章与提交指纹逐位一致，当轮目录缺读数时采信前轮记录。指纹纪律不弱化——
+    改 diff 重提照旧必须重测（下一用例钉住）。
+    """
+    import json
+
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    _stamp_readings(deps, repo, edit_round=1)
+    first = _edit(deps, edit_round=1)
+    assert first.ok, first.error
+
+    tuning = deps.run_dir / "round-1" / "tuning" / "demo_op"
+    rounds = tuning / "rounds"
+    # critic 判 redirect：处方＝补口径材料重审，不要求重测
+    (tuning / "critic.json").write_text(
+        json.dumps({"verdict": "redirect", "rationale": "口径材料不全"}),
+        encoding="utf-8",
+    )
+    _control_state(deps, 2)
+
+    # 树未变、第二轮不落任何读数（机器 op.edit-0016 形态）：同 diff 原样重提
+    result = _edit(deps, edit_round=2)
+    assert result.ok, result.error
+    assert result.metrics["edit_round"] == 2
+    assert (rounds / "2" / "patch.diff").is_file()
+    assert not (rounds / "2" / "accuracy.json").exists()
+    assert not (rounds / "2" / "perf.json").exists()
+    edit_record = json.loads(
+        (rounds / "2" / "edit.json").read_text(encoding="utf-8")
+    )
+    assert edit_record["duplicate_exempted"] == "critic_redirect"
+
+
+def test_edit_requires_retesting_when_the_redirected_tree_changed(deps, repo):
+    """redirect 后改出另一份 diff 重提＝前轮章天然失配，照旧必须重测（③防偷换）。"""
+    import json
+
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    _stamp_readings(deps, repo, edit_round=1)
+    first = _edit(deps, edit_round=1)
+    assert first.ok, first.error
+
+    tuning = deps.run_dir / "round-1" / "tuning" / "demo_op"
+    (tuning / "critic.json").write_text(
+        json.dumps({"verdict": "redirect", "rationale": "口径材料不全"}),
+        encoding="utf-8",
+    )
+    _control_state(deps, 2)
+    (repo / "kernel.py").write_text("def f():\n    return 3\n", encoding="utf-8")
+
+    result = _edit(deps, edit_round=2)
+    assert not result.ok
+    assert result.error_class == ERROR_CONTRACT
+    assert "本轮改动还没有同指纹的精度记录" in result.error
+    assert "先测后提" in result.error
+    rounds = tuning / "rounds"
+    assert not (rounds / "2" / "patch.diff").exists()
+
+
+def test_edit_still_refuses_a_replay_when_critic_did_not_redirect(deps, repo):
+    """critic.json 在案但 verdict 不是 redirect＝豁免与迁移都不生效（④）。
+
+    redirect 之外不豁免的「无 critic.json」形态由
+    ``test_edit_refuses_a_diff_already_measured_in_a_prior_round`` 钉住；这里
+    钉「有 critic.json、判的不是 redirect」——重复门照拒在前，读数半边的
+    迁移到不了场。无指示的同 diff 原样重提没有活路（设计内：再跑一遍没有
+    新信息）。
+    """
+    import json
+
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    _stamp_readings(deps, repo, edit_round=1)
+    first = _edit(deps, edit_round=1)
+    assert first.ok, first.error
+
+    tuning = deps.run_dir / "round-1" / "tuning" / "demo_op"
+    (tuning / "critic.json").write_text(
+        json.dumps({"verdict": "approve", "rationale": "达标"}),
+        encoding="utf-8",
+    )
+    _control_state(deps, 2)
+
+    result = _edit(deps, edit_round=2)
+    assert not result.ok
+    assert result.error_class == ERROR_CONTRACT
+    assert "这份改动与第 1 轮完全相同" in result.error
+    rounds = tuning / "rounds"
+    assert not (rounds / "2" / "patch.diff").exists()
 
 
 def test_edit_refuses_a_diff_already_measured_in_a_prior_round(deps, repo):

@@ -2319,6 +2319,55 @@ def test_a_stale_stamp_reopens_the_measurement_gate(tmp_path):
     assert "accuracy_pass" not in inputs
 
 
+def test_a_redirect_carries_the_prior_rounds_readings_into_the_freeze(tmp_path):
+    """redirect 开新轮后，前轮同指纹读数迁移顶 freeze 的账（第四案刀）。
+
+    真机 27B r002（11-02 op.edit-0016）：redirect 拨回开新轮、处方只要求补
+    口径材料重审，轮目录翻页后读数半边只认当轮章＝同一份实测判成「没测过」，
+    3-strike 烧尽退回人工。迁移落共享取数口（``accuracy_reading_state``/
+    ``perf_record_for``），freeze 与提交门构造性同判；速度数字跟着记录走
+    （迁移场景当轮目录没有 perf.json，逐键另读会把数字读丢）。拨回不是
+    redirect 判的＝没有迁移，读数键缺席。
+    """
+    run_dir = seed(
+        tmp_path,
+        op_state=om.CANDIDATE_EDIT,
+        plan=dict(PLAN_WITH_BENCH, accuracy_command=["pytest", "-k", OP]),
+    )
+    _baseline_done(run_dir)
+    tuning = run_dir / "round-1" / "tuning" / OP
+    round1 = tuning / "rounds" / "1"
+    round1.mkdir(parents=True, exist_ok=True)
+    (round1 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    _write(round1 / "edit.json", {"variable": "v1"})
+    stamp = om.round_edit_fingerprint(round1)
+    _write(
+        round1 / "accuracy.json",
+        {"pass": True, "exit_code": 0, "measured_diff_sha256": stamp},
+    )
+    _write(
+        round1 / "perf.json",
+        {"measured": True, "speedup_pct": 93.7, "measured_diff_sha256": stamp},
+    )
+    # redirect 开的新轮：接纳后 patch/edit 落当轮，读数留在前轮（未重测）
+    round2 = tuning / "rounds" / "2"
+    round2.mkdir(parents=True, exist_ok=True)
+    (round2 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    _write(round2 / "edit.json", {"variable": "v1"})
+    _write(tuning / "critic.json", {"verdict": "redirect", "edit_round": 1})
+
+    inputs = om.freeze_op_inputs(tuning, op_state=om.CANDIDATE_EDIT, edit_round=2)
+    assert inputs["accuracy_pass"] is True
+    assert inputs["perf_measured"] is True
+    assert inputs["round_speedup_pct"] == 93.7
+
+    # 拨回不是 redirect 判的：没有迁移，读数键缺席＝当轮真没测过
+    _write(tuning / "critic.json", {"verdict": "approve", "edit_round": 1})
+    inputs = om.freeze_op_inputs(tuning, op_state=om.CANDIDATE_EDIT, edit_round=2)
+    assert "accuracy_pass" not in inputs
+    assert "perf_measured" not in inputs
+
+
 def test_a_suite_error_record_is_marked_invalid_not_failed(tmp_path):
     """撞声明码的在盘旧记录判无效——不落 accuracy_pass，落 suite_error 标记（#50）。
 
