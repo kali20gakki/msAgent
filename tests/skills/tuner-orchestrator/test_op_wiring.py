@@ -826,6 +826,19 @@ def test_in_progress_tuning_result_does_not_stop_planning(tmp_path):
     )
     coordinator = coordinator_for(run_dir)
     try:
+        # 合规交卷已过登记（serial 6 自纠后的形态：SUBMIT_RESULT 申报落事件流）
+        # ——A 案后 present＝写盘∧登记，纯直写未登记的 serial 5 形态另有用例钉
+        coordinator.store.append_event(
+            "intent_product_submitted",
+            {
+                "intent_id": "i-r001-0001",
+                "artifact_type": "tuning_result",
+                "path": "round-1/tuning/tuning_result.json",
+                "summary": "口径重置后的中间态结论（converged=false 据实）",
+            },
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+        )
         inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
         assert inputs["tuning_result_present"] is True
         assert inputs["op_converged"] is False
@@ -840,6 +853,66 @@ def test_in_progress_tuning_result_does_not_stop_planning(tmp_path):
         kinds = [task.kind for task in handlers.plan_tasks(context)]
         # 流水照派：口径已换，基线是第一步。不再两头夹死
         assert "op.baseline" in kinds
+    finally:
+        coordinator.close()
+
+
+def test_unregistered_tuning_result_reads_as_absent_serial5(tmp_path):
+    """直写盘未登记＝serial 5 实锤形态（A 案的靶面）：present False→机器视角
+    「仍在迭代」，与产物不在盘同形——流水照派（口径重置后基线是第一步）、
+    不 BLOCKED 不死锁；反馈环稍后自会召 agent 补登记（serial 6 自愈实证的
+    闭环形态）。已登记对照面＝正上方的 in_progress 用例。"""
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    _write_scope(run_dir)
+    # serial 5：写盘即收工，intents 里没有 SUBMIT_RESULT——事件流零登记
+    _write(
+        run_dir / "round-1" / "tuning" / "tuning_result.json",
+        {**TUNING_RESULT, "converged": False},
+    )
+    (run_dir / "round-1" / "tuning" / OP / "comparison.md").write_text(
+        "# delta\n", encoding="utf-8"
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        assert inputs["tuning_result_present"] is False
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+            inputs=inputs,
+            resolved={},
+            params=coordinator.params,
+        )
+        kinds = [task.kind for task in handlers.plan_tasks(context)]
+        # 与不在盘同形：delta 照派（口径重置后基线是第一步）
+        assert "op.baseline" in kinds
+    finally:
+        coordinator.close()
+
+
+def test_unregistered_negative_result_does_not_close_round(tmp_path):
+    """收口侧的登记维度（⑥e 收口 _concluded 的另一半）：REJECT 终态×负收益
+    如实申报，但产物未经登记（serial 5 直写盘形态）→ 判弃不收口，轮不换——
+    「交卷＝写盘＋登记」，直写盘的结论进不了收口门。已登记对照面＝
+    test_coordinator 的 test_declared_negative_close_carries_candidates_too
+    （补登记后同形态即收口结转）。"""
+    run_dir = seed(tmp_path, op_state=om.REJECT)
+    _write(
+        run_dir / "round-1" / "tuning" / "tuning_result.json",
+        {**TUNING_RESULT, "converged": False, "op_speedup_pct": -0.034},
+    )
+    (run_dir / "round-1" / "tuning" / OP / "comparison.md").write_text(
+        "# delta\n", encoding="utf-8"
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        assert inputs["tuning_result_present"] is False
+        assert inputs["op_state"] == om.REJECT
+        # 无登记维度时这里会走 REJECT_DECLARED_NEGATIVE 收口换轮——A 案后
+        # 直写盘被挡在收口门外（反馈环教登记，serial 6 闭环）
+        assert decide_next_phase(inputs) is None
     finally:
         coordinator.close()
 
@@ -860,6 +933,20 @@ def test_schema_rejected_tuning_result_still_suppresses_planning(tmp_path):
     )
     coordinator = coordinator_for(run_dir)
     try:
+        # 三连拒是「提交了但写得不对」的反馈环形态——产物已过登记（SUBMIT_RESULT
+        # 申报落事件流），schema 错误由反馈环教 agent 改。未登记的直写盘另有
+        # serial 5 用例钉（present False、不抑制）
+        coordinator.store.append_event(
+            "intent_product_submitted",
+            {
+                "intent_id": "i-r001-0001",
+                "artifact_type": "tuning_result",
+                "path": "round-1/tuning/tuning_result.json",
+                "summary": "schema 有错的提交（等反馈环自纠）",
+            },
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+        )
         inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
         assert inputs["tuning_result_present"] is True
         assert inputs["tuning_result_schema_ok"] is False

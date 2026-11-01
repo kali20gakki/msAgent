@@ -305,7 +305,18 @@ def freeze_predicate_inputs(
     inputs["redeploy_log_present"] = _nonempty(round_dir / "redeploy.log")
 
     tuning_result = _json_or_none(tuning_dir / "tuning_result.json")
-    inputs["tuning_result_present"] = tuning_result is not None
+    # 写通道守卫（A 案、serial 5 实锤、17 裁）：present＝「调优结论已提交」，
+    # 交卷＝写盘＋登记。serial 5 直写盘当交卷（last_message「结论落盘」、
+    # intents 无 SUBMIT_RESULT）＝本守卫要挡的形态。登记维度＝协调器注入的
+    # ``op_tuning_result_registered``（predicates 纯函数无 store；事件流两面认读
+    # 见 coordinator._tuning_result_registered——SUBMIT_RESULT 申报 ∪ 人工
+    # 接受）。未登记在盘＝present False→「仍在迭代」→:429 反馈环调起教
+    # SUBMIT_RESULT（serial 6 自愈实证的闭环形态），不 BLOCKED 不死锁。
+    # 文件面分支（:309- 以下 schema 预检与申报键落档）不设登记维度：
+    # channel 预检/收口校验的语义是「你写的这份对不对」，读盘即正确
+    inputs["tuning_result_present"] = tuning_result is not None and bool(
+        (extra or {}).get("op_tuning_result_registered")
+    )
     if tuning_result is not None:
         errors, _ = schema.validate_tuning_result(
             tuning_result,

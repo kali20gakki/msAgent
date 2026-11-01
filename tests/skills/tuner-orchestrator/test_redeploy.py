@@ -476,12 +476,17 @@ def test_dry_run_flag_skips_execution_for_auto_class(tmp_path):
 # ---------------------------------------------------------------- 自动执行 + 三层验证
 
 
-def _auto_deps(tmp_path, repo, *, jit_markers="", healthy=True, http=None, scripts=None):
-    """出：python 层自动回灌全套假依赖（maps 层由用例自行 monkeypatch）。"""
+def _auto_deps(
+    tmp_path, repo, *, jit_markers="", healthy=True, http=None, scripts=None,
+    service=None,
+):
+    """出：python 层自动回灌全套假依赖（服务可注入替换形态）。"""
     run_dir = tmp_path / "run"
     run_dir.mkdir(exist_ok=True)
     write_fixtures(run_dir, repo)
-    service = FakeRedeployService(run_dir, healthy=healthy, jit_markers=jit_markers)
+    service = service or FakeRedeployService(
+        run_dir, healthy=healthy, jit_markers=jit_markers
+    )
     deps = ExecutorDeps(
         run_dir=run_dir,
         scripts=scripts or make_scripts(),
@@ -491,9 +496,12 @@ def _auto_deps(tmp_path, repo, *, jit_markers="", healthy=True, http=None, scrip
     return deps, service
 
 
-def test_python_layer_end_to_end_writes_verified_result(tmp_path, repo, monkeypatch):
-    """python 层全链：重启后三层观测全真，产物过同一把 schema 尺。"""
-    monkeypatch.setattr(rd, "_maps_contains", lambda pid, subs: (True, "fake maps"))
+def test_python_layer_end_to_end_writes_verified_result(tmp_path, repo):
+    """python 层全链（口一 27B r002 redeploy-0025 实锤后的形态）：maps 层对
+    纯 .py 结构性测不到，载荷照记 False＋note「不适用非未通过」，但合成键集
+    按类别分派为两键（binary 进程新起＋冒烟无回退）——maps 不参与合取，
+    effective_verified 仍为真，产物过同一把 schema 尺（尺也按 redeploy_class
+    分派；没分派的话这份 maps=False 的产物会被自洽校验拒掉）。"""
     deps, service = _auto_deps(tmp_path, repo)
     result = run_execute(deps)
     assert result.ok, result.error
@@ -502,16 +510,19 @@ def test_python_layer_end_to_end_writes_verified_result(tmp_path, repo, monkeypa
         (deps.run_dir / "round-1" / "redeploy_result.json").read_text(encoding="utf-8")
     )
     assert payload["applied"] is True
+    assert payload["redeploy_class"] == rd.CLASS_PYTHON_LAYER
     assert payload["effective_verified"] is True
     assert payload["verification"] == {
         "binary_mtime_ok": True,
-        "maps_path_ok": True,
+        "maps_path_ok": False,
         "no_jit_fallback": True,
     }
     assert payload["producer"] == "executor"
     assert payload["source"] == "vllm"
     assert payload["service_port"] == 8000
     assert "checkout" in payload["rollback_path"]
+    log = (deps.run_dir / "round-1" / "redeploy.log").read_text(encoding="utf-8")
+    assert "无 maps 证据面" in log, "不适用要写明原因，不能混进「测到没有」"
 
     # 同一性：执行器产出过消费侧同一把尺，而不是"自己说自己合规"
     from msagent.tuner_orchestrator.state.schema import validate_redeploy_result
@@ -522,11 +533,15 @@ def test_python_layer_end_to_end_writes_verified_result(tmp_path, repo, monkeypa
     assert errors == []
 
 
-def test_verification_failure_still_writes_honest_result(tmp_path, repo, monkeypatch):
+def test_verification_failure_still_writes_honest_result(tmp_path, repo):
     """验证失败照写产物（applied=true, effective_verified=false）——写成任务
-    失败会把"改动已合入但未验证"这个危险事实从产物里抹掉。"""
-    monkeypatch.setattr(rd, "_maps_contains", lambda pid, subs: (False, "fake miss"))
-    deps, service = _auto_deps(tmp_path, repo)
+    失败会把"改动已合入但未验证"这个危险事实从产物里抹掉。
+
+    python 层（口一后）maps 不参与合取，失败注入面换成 binary 层：服务重启
+    前后进程号未变（read_pid 与 start 同号）＝改动八成没被加载。"""
+    service = FakeRedeployService(tmp_path / "run")
+    service.read_pid = lambda: 9999  # 与 start 返回的 handle 同号：进程未新起
+    deps, _ = _auto_deps(tmp_path, repo, service=service)
     result = run_execute(deps)
     assert result.ok, "验证未过不是任务失败：RD-3 真 RD-5 假由谓词路由到 ROLLBACK"
     payload = json.loads(
@@ -534,7 +549,7 @@ def test_verification_failure_still_writes_honest_result(tmp_path, repo, monkeyp
     )
     assert payload["applied"] is True
     assert payload["effective_verified"] is False
-    assert payload["verification"]["maps_path_ok"] is False
+    assert payload["verification"]["binary_mtime_ok"] is False
     assert result.metrics["effective_verified"] is False
 
 

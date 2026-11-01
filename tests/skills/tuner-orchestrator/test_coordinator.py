@@ -1701,6 +1701,20 @@ def test_declared_negative_close_carries_candidates_too(tmp_path):
             ),
             encoding="utf-8",
         )
+        # 合规交卷已过登记（serial 6 自纠后的形态）：SUBMIT_RESULT 申报落事件
+        # 流——A 案后 present＝写盘∧登记，⑥e 收口的 _concluded 含登记维度，
+        # 直写未登记＝仍在迭代不收口（对照面＝op_wiring 的 serial 5 用例）
+        coordinator.store.append_event(
+            "intent_product_submitted",
+            {
+                "intent_id": "i-r001-0001",
+                "artifact_type": "tuning_result",
+                "path": "round-1/tuning/tuning_result.json",
+                "summary": "负收益如实申报（converged=false）",
+            },
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+        )
         coordinator.tick()  # 判弃即收口 → 拒 → 换轮结转
         assert coordinator.machine.phase == pm.ATTRIBUTION
         assert coordinator.machine.round_no == 2
@@ -1713,6 +1727,60 @@ def test_declared_negative_close_carries_candidates_too(tmp_path):
         assert rejected["reject_reason"] == "reject_declared_negative"
         [pending] = [c for c in carried["candidates"] if c["op"] == "other_op"]
         assert pending["status"] == "pending"
+    finally:
+        coordinator.close()
+
+
+def test_tuning_result_registration_reads_both_faces_and_matches_suffix(tmp_path):
+    """写通道登记查询（A 案、serial 5 实锤）：登记唯一完备事实源＝事件流两面
+    ——SUBMIT_RESULT 申报（intent_product_submitted）∪ 人工接受
+    （artifact_accepted，保人工路径）；路径匹配＝以标准相对路径
+    ``round-<轮号>/tuning/tuning_result.json`` 结尾——轮号在标准尾里带着，跨轮
+    误认不可能；suffix 对齐容 agent 申报的绝对路径形态、不容「别的文件」。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        # 人工接受面单独在场也认：accept_artifacts 落的载荷形（path＋双 sha）
+        coordinator.store.append_event(
+            "artifact_accepted",
+            {
+                "path": "round-1/tuning/tuning_result.json",
+                "old_sha256": "x",
+                "new_sha256": "y",
+            },
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+        )
+        assert coordinator._tuning_result_registered(1) is True  # noqa: SLF001
+        # 跨轮不误认：round-1 的登记对不上 round-2 的标准尾
+        assert coordinator._tuning_result_registered(2) is False  # noqa: SLF001
+        # agent 申报的绝对路径形态也认（尾部对齐容前缀形态）
+        coordinator.store.append_event(
+            "intent_product_submitted",
+            {
+                "intent_id": "i-r002-0001",
+                "artifact_type": "tuning_result",
+                "path": str(
+                    coordinator.run_dir / "round-2" / "tuning" / "tuning_result.json"
+                ),
+                "summary": "绝对路径形态申报",
+            },
+            phase=pm.OPERATOR_TUNING,
+            round_no=2,
+        )
+        assert coordinator._tuning_result_registered(2) is True  # noqa: SLF001
+        # 同轮的别的文件不认：结尾必须落在标准相对路径上
+        coordinator.store.append_event(
+            "intent_product_submitted",
+            {
+                "intent_id": "i-r003-0001",
+                "artifact_type": "tuning_result",
+                "path": "round-3/tuning/other_file.json",
+                "summary": "别的文件",
+            },
+            phase=pm.OPERATOR_TUNING,
+            round_no=3,
+        )
+        assert coordinator._tuning_result_registered(3) is False  # noqa: SLF001
     finally:
         coordinator.close()
 

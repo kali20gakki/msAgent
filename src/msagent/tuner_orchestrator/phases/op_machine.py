@@ -339,7 +339,10 @@ def freeze_op_inputs(
 
     # 负结果申报出口（⑥e）：agent 把 converged=false 的调优结论写进
     # tuning_result.json＝申报「机制清单已收口而无收益可保留」。机器只认
-    # converged 这个布尔（九字段全schema 由阶段层出口校验，此处不重复判）
+    # converged 这个布尔（九字段全schema 由阶段层出口校验，此处不重复判）。
+    # 此处保持文件面不设登记维度（A 案只动阶段级 present）：负结果申报是候选
+    # 级事实，直写未登记形态由阶段级收口门（_concluded 含登记维度）挡在出口
+    # 前——两面判据不对称是分工不是遗漏
     tuning_result = _json(base.parent / "tuning_result.json")
     inputs["op_negative_result"] = bool(
         isinstance(tuning_result, dict)
@@ -1500,16 +1503,19 @@ def pending_proposal(
                 "候选连基线都没建起来则 build_failed=true，comparison 仍须给非空串"
                 "——schema 零错才放行出口。converged 如实申报即可（判弃即收口："
                 "负收益终局照 ⑥e 写 false），控制面不再要求 converged=true——写完 "
-                "SUBMIT_RESULT 登记（artifact_type=tuning_result）。控制面据此"
-                "转次候选（ATTRIBUTION）——下一个候选从新基线重来，与本候选的"
-                "编辑轮次无关"
+                "SUBMIT_RESULT 登记（artifact_type=tuning_result）。写盘≠交卷："
+                "控制面只认登记面，直写盘不登记＝机器视角「仍在迭代」（serial 5 "
+                "实锤）。控制面据此转次候选（ATTRIBUTION）——下一个候选从新基线"
+                "重来，与本候选的编辑轮次无关"
             )
         else:
             why = (
                 "本候选已过结论门禁（ACCEPT），等调优结论回传以判定回灌。把 JSON "
                 "写到 round-<轮号>/tuning/tuning_result.json（execute 落盘），"
                 "必填字段（与 handoff 契约同源，一项都不能少）：\n" + fields + "\n"
-                "写完 SUBMIT_RESULT 登记，控制面据此进入回灌（REDEPLOY）"
+                "写完 SUBMIT_RESULT 登记（artifact_type=tuning_result），控制面"
+                "据此进入回灌（REDEPLOY）。写盘≠交卷：只认登记面——直写盘不登记"
+                "＝机器视角「仍在迭代」，反馈环会再召你补登记（serial 5 实锤）"
             )
         return PendingProposal(
             action="SUBMIT_RESULT（tuning_result）",

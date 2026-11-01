@@ -113,6 +113,12 @@ _OP_PLANNER_KEYS: frozenset[str] = frozenset(
         # 不复发「同键名两事实源」
         "critic_verdict",
         "critic_latest_verdict",
+        # 写通道守卫（A 案、serial 5 实锤、11-02 裁）：``op_tuning_result_registered``
+        # 由 ``_op_facts`` 查事件流落（intent_product_submitted〔SUBMIT_RESULT
+        # 申报〕∪ artifact_accepted〔人工接受〕），freeze_predicate_inputs 的
+        # 文件面 ``tuning_result_present`` 读它合取——present＝「调优结论已提交」
+        # ＝写盘＋登记。不进白名单派发侧照旧＝serial 5「直写盘当交卷」无门可拦
+        "op_tuning_result_registered",
         # 采集交付件形态（115 刀）：``pending_proposal`` 的错通道分支据这两项
         # 停派重采并渲染修法——键不进白名单它读到的就是没人写的键。前缀纪律
         # 同上：不与阶段级同名事实撞车
@@ -2150,7 +2156,35 @@ class Coordinator:
         # 后 serial 3 的 +21.555% 险过——两种命运全看读数够不够高。撤门后收益
         # 的诚实性归 OT-8 对账（critic 对账申报与机器记录），确定性归指纹门/
         # OT-6/机制清单
+        # 写通道守卫的登记维度（A 案、serial 5 实锤、17 裁）：present＝已交卷，
+        # 交卷＝写盘＋登记。登记只查事件流——_register_product 只落事件流不写
+        # 摘要表（摘要表是「已登记不可改」守卫面、非登记事实源），两面认读见
+        # _tuning_result_registered 自身
+        facts["op_tuning_result_registered"] = self._tuning_result_registered(round_no)
         return facts
+
+    def _tuning_result_registered(self, round_no: int) -> bool:
+        """出：该轮 tuning_result.json 是否经登记（事件流查询、A 案）。
+
+        两面认读：``intent_product_submitted``（SUBMIT_RESULT 申报面，router
+        的 ``_register_product`` 落）∪ ``artifact_accepted``（人工接受面，cli
+        ``accept_artifacts`` 落）——保人工路径：人工登记过的照过门。路径匹配
+        ＝以标准相对路径 ``round-<轮号>/tuning/tuning_result.json`` 结尾——轮
+        号在标准尾里带着，跨轮误认不可能；尾部对齐容 agent 申报的绝对路径/
+        带前缀形态（分隔符按 posix 归一后比对，Windows 盘上开发的用例与跨
+        平台的绝对路径申报都不过判），不容「别的文件」。机器写方排查
+        （11-02）：控制面/执行器对 tuning_result.json 零写盘路径、唯一写方
+        ＝agent 会话——本维度无机器方误拦面
+        """
+        rel = f"round-{round_no}/tuning/tuning_result.json"
+        for event_type in ("intent_product_submitted", "artifact_accepted"):
+            for row in self.store.events(event_type=event_type, limit=100000):
+                path = str((row.get("payload") or {}).get("path") or "").replace(
+                    "\\", "/"
+                )
+                if path.endswith(rel):
+                    return True
+        return False
 
     def _reset_on_caliber_change(
         self,

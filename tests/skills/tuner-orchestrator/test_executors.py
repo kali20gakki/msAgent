@@ -1082,17 +1082,82 @@ def test_decide_without_entry_fact_zero_rounds_still_blocks(tmp_path):
 # ---------------------------------------------------------------- rollback
 
 
-def test_rollback_requires_a_target(tmp_path):
-    """既无显式目标提交、生效态也无记录时判失败，不猜测回退到哪个版本。"""
+def test_rollback_double_missing_falls_back_to_head_semantics(tmp_path):
+    """双缺（参数无 target_commit、生效态无记录〔keep 未跑〕）不再拒收：按
+    丢弃未提交改动语义回退到 HEAD——27B r002 rollback-0026/0027/0028 三连败
+    停泊的结构口（生效态只在 keep 物化时写、REJECT/ROLLBACK 弧永不到 keep，
+    任何首轮/未 keep 形态都结构性双缺，等一个没人能补的参数就是死锁）。
+    recorded 缺席×repo_dir 在＝17 落码边界 a 钉的形态：trees 解析靠参数，
+    恢复通道走 target=None 语义（丢弃工作树改动、不切提交）。"""
+    from msagent.tuner_orchestrator.executors import rollback
+
+    scripts = FakeScripts()
+    deps = make_deps(tmp_path, scripts)
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {"repo_dir": str(tmp_path), "restart_service": False},
+        ),
+        deps,
+    )
+    assert result.ok, result.error
+    steps = result.metrics["steps"]
+    # 双缺标记进 steps：审计面分得清「回退到了 HEAD」与「回退到了记录态」
+    assert "双缺" in steps["target_source"]
+    # 双缺语义＝只丢工作树改动、不切提交：允许 checkout -- .（丢弃通道），
+    # 不允许 checkout <commit>（切提交通道）——按命令里有无 "--" 判，不按位置
+    checkouts = [
+        c[1] for c in scripts.calls if c[0] == "<direct>" and "checkout" in c[1]
+    ]
+    assert checkouts, "双缺形态也须走丢弃工作树改动的恢复通道"
+    for cmd in checkouts:
+        assert "--" in cmd, f"双缺形态不该切提交，却发了 {cmd}"
+    # 落档如实：state/rollback-1.json 里 target_commit=null（无目标可记），
+    # 不冒充一个 HEAD 短串
+    state = json.loads(
+        (deps.run_dir / "state" / "rollback-1.json").read_text(encoding="utf-8")
+    )
+    assert state["target_commit"] is None
+    assert result.metrics["target_commit"] is None
+
+
+def test_rollback_double_missing_resolves_tree_from_config(tmp_path):
+    """双缺的第二种树解析形态（17 落码边界 a 的「resolved 在」半边）：参数不带
+    repo_dir、生效态无记录，但 baseline/resolved.json 解析出了 vllm_ascend_root
+    ——editable_trees 接得住，双缺语义照走（树从配置来、目标从 HEAD 语义来，
+    两个来源互不挡：recorded 缺席×resolved 在，两头各管各的）。"""
+    from msagent.tuner_orchestrator.executors import rollback
+
+    scripts = FakeScripts()
+    deps = make_deps(tmp_path, scripts)
+    baseline = Path(deps.run_dir) / "baseline"
+    baseline.mkdir(parents=True, exist_ok=True)
+    (baseline / "resolved.json").write_text(
+        json.dumps({"vllm_ascend_root": str(tmp_path)}), encoding="utf-8"
+    )
+    result = rollback.execute(
+        make_context("rollback.execute", {"restart_service": False}),
+        deps,
+    )
+    assert result.ok, result.error
+    steps = result.metrics["steps"]
+    assert "双缺" in steps["target_source"]
+    assert steps["trees"] == [str(tmp_path)]
+
+
+def test_rollback_still_fails_when_no_tree_can_be_determined(tmp_path):
+    """真多解形态的失败文案保留：repo 无从解析（无参数也无 resolved 配置）时
+    仍判失败交人工——HEAD 语义的前提是「有一棵可恢复的树」，树都没有就无从
+    谈回退（原 requires_a_target 的守卫语义收缩到这里，双缺不再属于它）。"""
     from msagent.tuner_orchestrator.executors import rollback
 
     result = rollback.execute(
         make_context("rollback.execute", {"restart_service": False}),
         make_deps(tmp_path),
     )
-    assert result.status == "failed" and "无法确定回退到哪个版本" in (
+    assert result.status == "failed" and "无法确定代码仓目录" in (
         result.error or ""
-    )
+    ), result.error
 
 
 def test_rollback_discards_workspace_before_checkout(tmp_path):

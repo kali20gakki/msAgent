@@ -97,11 +97,20 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     target = params.get("target_commit") or (
         (recorded.source or {}).get("commit") if recorded else None
     )
+    # 双缺→HEAD 语义（27B r002 rollback-0026/0027/0028 三连败停泊、17 裁）：
+    # 生效态 commit 只在 keep 物化时写（keep.py 第四步），REJECT/ROLLBACK 弧
+    # 永不到 keep——任何首轮/未 keep 形态结构性双缺，等一个不存在的
+    # target_commit 就是死锁（qwen 现场三连败实证：没有谁能补此参数）。这不
+    # 是「猜」：双缺时回退的唯一语义＝丢弃未提交改动、树回 HEAD——与
+    # redeploy.py 写进产物里的回退路径文案（「git checkout -- . 后重启服务」）
+    # 同一条事实，此前是 rollback 执行器契约没认它。_restore_tree 对
+    # target=None 的语义早已完备（恢复＝丢弃工作树改动），本入口此前是全链
+    # 唯一把这语义挡死的地方；target_commit:null 如实落档保审计
     if not target:
-        return failed(
-            "既未指定回退目标提交，生效态中也无记录，无法确定回退到哪个版本"
-            "——派发参数里带上 target_commit 后重提",
-            ERROR_CONTRACT,
+        target = None
+        steps["target_source"] = (
+            "双缺（参数无 target_commit、生效态无记录〔keep 未跑〕）——"
+            "按丢弃未提交改动语义回退到 HEAD"
         )
 
     # 第一步：恢复代码——每一棵可能承载编辑的树都要清，含上游 vllm 仓
@@ -259,7 +268,7 @@ def _write_state(
     deps: ExecutorDeps,
     context: RunnerContext,
     *,
-    target: str,
+    target: str | None,
     verified: bool,
     unavailable: bool,
     unavailable_note: str,
@@ -267,7 +276,8 @@ def _write_state(
 ) -> bool:
     """把复验结论写进 ``state/rollback-<轮>.json``。
 
-    入：``deps``、``context``（取轮号）、``verified`` 复验是否通过、
+    入：``deps``、``context``（取轮号）、``target`` 回退目标提交（双缺走 HEAD
+    语义时为 None、如实落 null 保审计）、``verified`` 复验是否通过、
     ``unavailable``/``unavailable_note`` 观测不可得与否及其层明细、``steps``
     各步骤结果。出：是否落盘成功（失败不挡主流程——代价是复验门输入缺失、
     机器重派本任务，见调用处 steps 注记）。

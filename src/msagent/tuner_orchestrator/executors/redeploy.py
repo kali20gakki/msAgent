@@ -812,15 +812,40 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 pass
             binaries.append(entry)
 
-    # 第二层 maps_path_ok：/proc/<pid>/maps 指向本 run 的实现（包目录或源码仓）
-    verification["maps_path_ok"], maps_note = _maps_contains(
-        handle.pid, [pkg_dir, repo]
-    )
-    notes.append(f"maps 检查（期望含 {pkg_dir or repo}）：{maps_note}")
+    # 第二层 maps_path_ok：/proc/<pid>/maps 指向本 run 的实现（包目录或源码仓）。
+    # python_layer 例外（27B r002 redeploy-0025 实锤、17 裁 c1）：纯 .py 不经
+    # mmap，「新 .py 生效」这个事实在 maps 里没有证据面——期望片段给出后 maps
+    # 可读而片段结构性永不出现，fail＝「结构性测不到」混进「测到没有」
+    # （maps_layer 的 unavailable 只覆盖 maps 读不到/期望空两种）。该形态生效
+    # 机制全在重启里（classify 注释自证），重启被 binary 层证实、响应被冒烟
+    # （第三层载体）证实——maps 层对它 True/False 都不构成证据＝结构性噪声层。
+    # 载荷照记 False（三键必落布尔契约不动、审计面可见），note 写明「不适用」
+    # 非未通过，合成键集在下方按类别分派时摘除它——与 binary 层 :783-790 的
+    # python 形态适配同一条纪律：按形态换证据面，不是少验
+    if cls == CLASS_PYTHON_LAYER:
+        verification["maps_path_ok"] = False
+        notes.append(
+            "python 层无 maps 证据面：纯 .py 不经 mmap，该层对本形态不适用"
+            f"（pkg_dir={pkg_dir or '未解析'}，repo={repo}）——生效证据＝"
+            "binary 层进程新起＋冒烟响应"
+        )
+    else:
+        verification["maps_path_ok"], maps_note = _maps_contains(
+            handle.pid, [pkg_dir, repo]
+        )
+        notes.append(f"maps 检查（期望含 {pkg_dir or repo}）：{maps_note}")
 
+    # 合成键集按类别分派：python_layer 的生效证据链＝binary（进程新起）＋
+    # 冒烟（无回退），maps 面不参与合取；其余类别三键照旧。schema 的
+    # effective_verified 自洽校验按产物内 redeploy_class 同款分派（手写产物
+    # 缺该键保守退回三键合取）——写侧与校验侧同判据，单源在类别字段
+    verify_keys = (
+        ("binary_mtime_ok", "no_jit_fallback")
+        if cls == CLASS_PYTHON_LAYER
+        else ("binary_mtime_ok", "maps_path_ok", "no_jit_fallback")
+    )
     effective_verified = all(
-        verification.get(key) is True
-        for key in ("binary_mtime_ok", "maps_path_ok", "no_jit_fallback")
+        verification.get(key) is True for key in verify_keys
     )
 
     # 结论三：验证失败照写产物（applied=true, effective_verified=false）——

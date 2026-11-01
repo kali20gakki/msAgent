@@ -722,6 +722,49 @@ def test_redeploy_result_rejects_self_asserted_verification():
     assert any(e.field == "effective_verified" for e in errors)
 
 
+def test_redeploy_result_python_layer_dispatch_skips_inapplicable_maps():
+    """口一（27B r002 redeploy-0025 实锤、17 裁 c1）：python_layer 的合成键集
+    分派为两键（binary 进程新起＋冒烟无回退）——maps 层对纯 .py 结构性测不到
+    （不经 mmap）、载荷照记 False，effective_verified=true 不再被三键合取拒掉。
+    分派依据＝产物内 ``redeploy_class`` 字段（执行器写侧落的同一个键），
+    写读同判据、单源在类别字段；手写产物缺该键保守退回三键（上一条用例钉）。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_redeploy_result(
+        _redeploy_payload(
+            redeploy_class="python_layer",
+            verification={
+                "binary_mtime_ok": True,
+                "maps_path_ok": False,
+                "no_jit_fallback": True,
+            },
+        ),
+        path="round-3/redeploy_result.json",
+        round_no=3,
+    )
+    assert errors == []
+
+
+def test_redeploy_result_python_layer_dispatch_still_requires_both_keys():
+    """分派不是放水：python_layer 的两键缺一不可——binary False 时
+    effective_verified=true 照样拒（合取发生在分派键集上，只是键集换了）。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_redeploy_result(
+        _redeploy_payload(
+            redeploy_class="python_layer",
+            verification={
+                "binary_mtime_ok": False,
+                "maps_path_ok": False,
+                "no_jit_fallback": True,
+            },
+        ),
+        path="round-3/redeploy_result.json",
+        round_no=3,
+    )
+    assert any(e.field == "effective_verified" for e in errors)
+
+
 def test_redeploy_result_requires_rollback_path():
     """回退路径必填：回灌前就须备好回退手段，否则负收益轮回不到上一生效态。"""
     from msagent.tuner_orchestrator.state import schema

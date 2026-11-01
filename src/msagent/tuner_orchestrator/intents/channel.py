@@ -185,6 +185,11 @@ class IntentChannel:
         的 tuning_result**（真机实证的使命漂移形态；其他阶段同型场景待实证再推）。
         文件不存在=产物尚未提交，属正常流程不拦；存在但 JSON 坏也是拒收态——
         该修的是它而不是另起炉灶。
+
+        本面保持**文件面直读**（A 案 11-02 落码对齐）：预检的语义是「你写的
+        这份对不对」，与 present 的登记维度（freeze 面「交卷了没」）分工不
+        同——agent 刚写盘、还没走到 SUBMIT_RESULT 时就要能拿到 schema 反馈，
+        在这里设登记维度等于把预检反馈环也掐死。
         """
         if self.phase != pm.OPERATOR_TUNING:
             return None
@@ -210,6 +215,10 @@ class IntentChannel:
         artifact_type 与本阶段回传产物对上的提交——bound_verdict 等中间产物
         不预检（它们没有收口校验器，警告它们等于答非所问）。文件不在不预检：
         登记了但还没落盘归阶段谓词管，预检不抢这个语义。
+
+        本面同样保持**文件面直读**（A 案 11-02 落码对齐）：预检挂在
+        SUBMIT_RESULT 登记回执上、语义是「刚登记的这份当场改」，读盘即正确；
+        登记维度是 freeze 面 present 的事，不在此双判（预检不抢收口语义）。
         """
         from msagent.tuner_orchestrator.phases import handoff
 

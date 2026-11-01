@@ -86,6 +86,18 @@ REDEPLOY_VERIFICATION_KEYS = (
     "no_jit_fallback",  # 首轮请求无 JIT 207000 / Custom hand fail
 )
 
+# python_layer 形态的合成键集（27B r002 真机 11-02、17 裁 c1）：纯 .py 不经
+# mmap，maps 层对该形态结构性测不到（.py 生效机制全在重启里、重启被 binary 层
+# 证实、响应被冒烟证实）——载荷照记三键（必落布尔契约不动）、自洽校验只合取
+# 另两键。**与 executors/redeploy.py 的 CLASS_PYTHON_LAYER 同值**：写侧按
+# ``redeploy_class`` 分派合成键集、校验侧读产物内同一字段分派，写读同判据；
+# 手写产物（agent 回传）缺该键时保守退回三键合取＝手写面行为零变化
+PYTHON_LAYER_REDEPLOY_CLASS = "python_layer"
+PYTHON_LAYER_VERIFY_KEYS = (
+    "binary_mtime_ok",
+    "no_jit_fallback",
+)
+
 
 def _check_vocab_field(
     value: Any,
@@ -712,13 +724,23 @@ def validate_redeploy_result(
             _check_bool(
                 verification, key, path=path, prefix="verification.", errors=errors
             )
-        all_ok = all(
-            verification.get(key) is True for key in REDEPLOY_VERIFICATION_KEYS
+        # 自洽校验的键集按产物内类别分派（17 裁 c1 修正）：python_layer 的
+        # maps 层是结构性噪声（载荷如实 False），合取只看另两键——否则该形态
+        # 两键过门 effective_verified=True 必被这里的单向校验当场拒掉
+        # （「自述生效验证通过，但 verification 的 ['maps_path_ok'] 未通过」）。
+        # 类别字段优先读产物内 ``redeploy_class``（执行器写侧 payload 必落）；
+        # 手写产物缺该键时保守退回三键合取＝手写面行为零变化
+        verify_keys = (
+            PYTHON_LAYER_VERIFY_KEYS
+            if str(data.get("redeploy_class") or "").strip()
+            == PYTHON_LAYER_REDEPLOY_CLASS
+            else REDEPLOY_VERIFICATION_KEYS
         )
+        all_ok = all(verification.get(key) is True for key in verify_keys)
         if data.get("effective_verified") is True and not all_ok:
             failed = [
                 key
-                for key in REDEPLOY_VERIFICATION_KEYS
+                for key in verify_keys
                 if verification.get(key) is not True
             ]
             errors.append(

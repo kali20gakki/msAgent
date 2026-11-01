@@ -88,6 +88,10 @@ HANDOFF_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "  测试 shape/dtype 前后是否一致，编辑前与基线两份数值各自多少——",
         "  审查者据它验口径一致性，口径栏空缺或两基线关系不明会被拒（真机",
         "  round 2 实测：数字对而口径栏 shape/dtype=None，被按证据不全拒）",
+        "  写盘≠交卷：tuning_result.json 落盘后还须 SUBMIT_RESULT 登记",
+        "  （artifact_type=tuning_result、path 指向该文件），控制面只认登记面",
+        "  ——直写盘不登记＝机器视角「仍在迭代」，反馈环会再召你补登记",
+        "  （真机 serial 5 实锤：写完收工，结论永远进不了收口门）",
     ),
     pm.REDEPLOY: (
         "round              整数，须等于所在目录的轮号",
