@@ -676,9 +676,13 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     kernel_avg_us, note = _measure(deps, params, log_path=base / "baseline_bench.log")
     if kernel_avg_us is None:
         # 工作目录类失败的指路在 note 原文里（_work_dir 的 ValueError），直出
-        # 不再拼读法尾巴——「核对基准命令输出与读法」对它是错向：读法还没轮到读
+        # 不再拼读法尾巴——「核对基准命令输出与读法」对它是错向：读法还没轮到读。
+        # 字面出路尾巴（验收条款：拒绝文案带「下一步怎么做」段）保留——与读法
+        # 尾巴两类语义不同，指引在渲染面才算数
         if note.startswith("工作目录不存在"):
-            return failed(note, ERROR_CONTRACT)
+            return failed(
+                note + "——改提现场已存在的目录后重提", ERROR_CONTRACT
+            )
         # 两种"没测到"处置不同：基准命令本身跑不动（非零退出）是候选起不来的
         # 证据——当前候选连续两次即换次候选（REJECT_ENV_OR_BUILD，协调器按
         # ERROR_BUILD 失败行数出）；命令跑完但读不出数是提案的读法问题，重提可救
@@ -1383,8 +1387,11 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     )
     if kernel_avg_us is None:
         # 工作目录类失败直出（同 baseline：指路在 note 原文里，读法尾巴是错向）
+        # 字面出路尾巴保留（验收条款同款，见 baseline 处注释）
         if note.startswith("工作目录不存在"):
-            return failed(note, ERROR_CONTRACT)
+            return failed(
+                note + "——改提现场已存在的目录后重提", ERROR_CONTRACT
+            )
         return failed(
             f"复测未得到耗时：{note}"
             "——核对基准命令输出与读法（timing_regex/timing_json_field）后重跑",

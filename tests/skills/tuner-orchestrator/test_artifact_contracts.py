@@ -1031,7 +1031,8 @@ def test_gate_requirements_cover_what_executors_refuse():
         "shapes_topn": [["8,157", "int64"]],
         "msopprof_args": ["--kernel-name", "demo_op"],
         "benchmark_command": ["python", "bench.py"],
-        "work_dir": "/work/vllm-ascend",
+        # work_dir 不在共享池给静态值：提交门契约（7bcb137）要求现场已存在
+        # 的目录，虚构路径会在门就被拦下——每轮循环里注入一棵真实树
         "timing_regex": r"kernel_avg_us=([0-9.]+)",
         "bound": "MTE3",
         "evidence": ["aiv_mte3_ratio"],
@@ -1052,6 +1053,12 @@ def test_gate_requirements_cover_what_executors_refuse():
         root = Path(tempfile.mkdtemp())
         run_dir = root / "tuner-demo"
         (run_dir / "state").mkdir(parents=True)
+        # 工作树（同轮真实存在）：work_dir 是机器消费面的 cwd，要求它的动作
+        # 从共享池取到的须是现存目录——本检查要验「提案内容的毛病」，目录
+        # 存在性是环境面，不与门契约混在同一断言里
+        work_tree = root / "work" / "vllm-ascend"
+        work_tree.mkdir(parents=True)
+        sample["work_dir"] = str(work_tree)
         # 候选池：locate / select 要写回它
         round_dir = run_dir / "round-1"
         round_dir.mkdir(parents=True)
