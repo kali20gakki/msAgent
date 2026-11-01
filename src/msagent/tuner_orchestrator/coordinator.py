@@ -103,6 +103,16 @@ _OP_PLANNER_KEYS: frozenset[str] = frozenset(
         # 背书随派发分支撤（①④）而退役：会话内测量经 run_test，其产物背书在
         # 提交门（proposal.py 的 edit() 直读盘）核，不走这层白名单
         "op_critic_present",
+        # 审查门接线（第六案，11-02）：``critic_verdict`` 是 critic.json 键控版
+        # （freeze_op_inputs 落、edit_round 对得上才写）——OT-8 判据只认它；
+        # ``critic_latest_verdict`` 是非键控历史事实键（critic.json 现行版
+        # verdict、始终落）——predicates 保底窗（D'-扩）吃它判「redirect 在案」。
+        # 此前只有 present 别名在白名单、verdict 不在：独立审查从未接到阶段级
+        # 门上，OT-8 自建成读的一直是申报面（P1 遗存），11-02 才把漏的线接上。
+        # 两键与申报面（declared_critic_verdict）不同名、各有唯一写入方，
+        # 不复发「同键名两事实源」
+        "critic_verdict",
+        "critic_latest_verdict",
         # 采集交付件形态（115 刀）：``pending_proposal`` 的错通道分支据这两项
         # 停派重采并渲染修法——键不进白名单它读到的就是没人写的键。前缀纪律
         # 同上：不与阶段级同名事实撞车
@@ -1668,6 +1678,12 @@ class Coordinator:
             # 两者对同一个判断（如 comparison_present）各有一份来源：阶段级 OT 门禁
             # 读 tuning_result.json 推出的值，子状态机读自己产物目录里的文件。把后者
             # 并进来会覆盖前者——那正是"同一判断两个事实源"，而不一致时不会报错。
+            # 例外＝判据面本身在子状态机侧的键（critic_verdict/critic_latest_
+            # verdict，第六案 11-02 接线）：OT-8 的判据源是 critic.json 审查器，
+            # 阶段级文件面同名键曾是 P1 申报门遗存（predicates 读 tuning_result
+            # 申报值）——申报值已改落 declared_critic_verdict 与审查键不同名，
+            # 白名单并入不再构成同键覆盖，覆盖论按「哪面是判据面」逐键看，
+            # 不能反过来当普遍禁则
             facts = self._op_facts(round_no)
             extra.update({k: facts[k] for k in _OP_PLANNER_KEYS if k in facts})
         extra.update(self.params.get("predicate_overrides") or {})

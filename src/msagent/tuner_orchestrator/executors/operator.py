@@ -1601,6 +1601,37 @@ def stop_eval(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     )
 
 
+def _declared_review_materials(
+    deps: ExecutorDeps, base: Path, edit_round: int
+) -> list[str]:
+    """收 edit.json materials 与 tuning_result artifacts 两面的声明路径（B'）。
+
+    入：``deps`` 执行器依赖（仅取 run_dir 作锚）、``base`` 本算子的 tuning
+    目录、``edit_round`` 当前编辑轮（edit.json 键控）。出：声明路径清单。
+
+    只收声明、不做实存过滤——实存判断留给调用方（文件挪走的声明如实跳过，
+    与缺省证据组「文件不在则跳过」同形态）。字符串项直收、带 path 键的字典
+    项取其 path：tuning_result.artifacts 的两种登记形态都认。
+    """
+    items: list[str] = []
+    for path, key in (
+        (base / "rounds" / str(edit_round) / "edit.json", "materials"),
+        (base.parent / "tuning_result.json", "artifacts"),
+    ):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get(key), list):
+            continue
+        for item in data[key]:
+            if isinstance(item, str) and item:
+                items.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("path"), str):
+                items.append(item["path"])
+    return items
+
+
 def critic(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """同步调用独立审查，落 verdict。
 
@@ -1641,6 +1672,18 @@ def critic(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         patch_path = base / "rounds" / str(edit_round) / "patch.diff"
         if patch_path.is_file():
             evidence.insert(0, str(patch_path))
+
+    # 审查补充材料双声明面（B'，第五案）：redirect 补证材料此前只能旁挂自由
+    # 文本——写侧在 edit.json 里写「供重审直接取用」、读侧证据面只组装
+    # 结构件，应答永远到不了审查者（27B r002 redirect #2 实锤「写×读不相交」）。
+    # 两个结构化声明源、同一判据＝实存才收（缺件跳过、不整拒）：edit.json 的
+    # materials 键（随 op.edit 提交声明、提交门已校验实存，此处防提交后挪走）
+    # 与 tuning_result.json 的 artifacts 键（收口申报面、收口后重审场景）。
+    # 显式给 evidence 的调用同样认——声明面与证据清单是并集不是替换
+    for rel_material in _declared_review_materials(deps, base, edit_round):
+        material_path = deps.run_dir / rel_material
+        if material_path.is_file():
+            evidence.append(str(material_path))
 
     reviewer = getattr(deps, "critic", None)
     if reviewer is None:

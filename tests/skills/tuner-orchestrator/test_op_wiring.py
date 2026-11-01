@@ -63,6 +63,7 @@ def seed(
     op_state: str | None = None,
     plan: dict | None = None,
     tuning_result: bool = False,
+    critic_verdict: str | None = None,
     edit_round: int = 1,
 ) -> Path:
     """出：预置好产物的 run 目录。
@@ -89,6 +90,14 @@ def seed(
     if tuning_result:
         _write(run_dir / "round-1" / "tuning" / "tuning_result.json", TUNING_RESULT)
         (tuning / "comparison.md").write_text("# delta\n", encoding="utf-8")
+    # 键控审查版（第六案 11-02 接线后 OT-8 判据只认它）：critic 执行器真实
+    # 落盘形态＝verdict/rationale 全文＋edit_round 键控；要走 REDEPLOY 的用例
+    # 须摆本件（tuning_result 自写的 critic_verdict 只落 declared 键留档）
+    if critic_verdict is not None:
+        _write(
+            tuning / "critic.json",
+            {"verdict": critic_verdict, "rationale": "ok", "edit_round": edit_round},
+        )
 
     # 服务存活判定的 PID 一半（另一半是协调器注入的存活假服务）：缺了它，
     # OT 的基准/采集/性能规划会改道去重启服务，既有用例全部跟着改道
@@ -876,7 +885,7 @@ def test_missing_threshold_config_no_longer_blocks(tmp_path):
     净收益门整体裁撤后该分支随门退役，带错符号收益的防线移交指纹门与 OT-8
     对账。
     """
-    run_dir = seed(tmp_path, tuning_result=True)
+    run_dir = seed(tmp_path, tuning_result=True, critic_verdict="approve")
     resolved = run_dir / "baseline" / "resolved.json"
     if resolved.is_file():
         resolved.unlink()
@@ -921,7 +930,16 @@ def test_planner_whitelist_is_not_empty_and_is_explicit(tmp_path):
     的原生键（①③起的基线锚点两键即此——消费方 pending/handlers 读裸名）。
     """
     assert _OP_PLANNER_KEYS
-    native = set(om.freeze_op_inputs(tmp_path / "tuning", op_state="", edit_round=0))
+    # critic.json 在场时 freeze_op_inputs 才落条件键 critic_verdict（键控版，
+    # op_machine 的 critic 段）——第六案接线（11-02）后该键进白名单，空现场
+    # 跑 native 取不到条件键。edit_round=0 与现场盘上的键控轮对上
+    tuning = tmp_path / "tuning"
+    tuning.mkdir(parents=True)
+    (tuning / "critic.json").write_text(
+        json.dumps({"verdict": "approve", "rationale": "ok", "edit_round": 0}),
+        encoding="utf-8",
+    )
+    native = set(om.freeze_op_inputs(tuning, op_state="", edit_round=0))
     for key in _OP_PLANNER_KEYS:
         assert key.startswith("op_") or key in native, key
 

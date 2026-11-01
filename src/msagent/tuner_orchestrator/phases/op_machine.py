@@ -327,6 +327,15 @@ def freeze_op_inputs(
     if inputs["critic_present"]:
         inputs["critic_verdict"] = critic.get("verdict")
         inputs["critic_rationale"] = critic.get("rationale")
+    # 非键控历史事实（17 裁 D'-扩，11-02）：现行 critic.json 的 verdict 始终
+    # 落、不键控 edit_round——predicates 保底窗吃它判「redirect 在案」。
+    # 与键控版分键＝两个事实各自单源：键控版是「本轮审查过」（OT-8 门、不
+    # 扩），本键是「盘上最新审查说了什么」（历史事实，翻轮后收口形态下键控
+    # 缺席而它仍在——27B r002 serial 6 实锤形）。不在案落 None：审计面照见
+    # 「机器当时看到的最新 verdict」
+    inputs["critic_latest_verdict"] = (
+        critic.get("verdict") if critic is not None else None
+    )
 
     # 负结果申报出口（⑥e）：agent 把 converged=false 的调优结论写进
     # tuning_result.json＝申报「机制清单已收口而无收益可保留」。机器只认
@@ -1706,6 +1715,11 @@ def pending_proposal(
                 "字符串不算、机器按结构判），经 op.plan 重提收口）。提交门"
                 "过＝候选登记、无中间态直达审查；批不批、何时批归你自判——机器"
                 "只核验提交物。单变量那一项另记，便于事后核「这一轮改了什么」。\n"
+                "审查若打过 redirect，补证材料（覆盖链证明、口径说明等）先落进"
+                " run 目录，再随 op.edit 在 materials 键里声明——相对 run 目录的"
+                "路径清单（如 round-2/tuning/<op>/accuracy_covers.md），提交门校验"
+                "实存、critic 证据面自动认它。只在编辑记录的自由文本里写「供重审"
+                "直接取用」审查者读不到——写×读不相交。\n"
                 "**提交前先核一眼口径**：scope 冻的基准若是 E2E 整网读数而本轮"
                 "改的是单个 kernel，先重提 op.plan 换算子级 microbench 口径"
                 "（benchmark_command 换算子级 harness；读数是耗时/µs 则方向缺省即对，"

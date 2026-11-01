@@ -1357,6 +1357,34 @@ def _write_tuning_result(
     return path
 
 
+def _write_critic(
+    run_dir: Path,
+    round_no: int = 1,
+    *,
+    op: str = "demo_op",
+    verdict: str = "approve",
+    edit_round: int | None = 1,
+    rationale: str = "ok",
+) -> Path:
+    """入：``run_dir`` run 目录、``round_no`` 轮号、``op`` 算子名、``verdict``
+    审查结论、``edit_round`` 键控轮（None＝不写该键，模拟无键控信息的旧件）、
+    ``rationale`` 审查理由。出：写入的 ``critic.json`` 路径。
+
+    真实形态＝critic 执行器落盘（覆盖写、verdict/rationale 全文、edit_round 键控）。
+    第六案判据面归一（11-02）后 OT-8 只认这份键控版——tuning_result 里自写的
+    critic_verdict 只落 declared_critic_verdict 留档、不顶门；要走到 REDEPLOY
+    的用例须摆本件。
+    """
+    critic_dir = run_dir / f"round-{round_no}" / "tuning" / op
+    critic_dir.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {"verdict": verdict, "rationale": rationale}
+    if edit_round is not None:
+        payload["edit_round"] = edit_round
+    path = critic_dir / "critic.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
 def _write_hotspots(
     run_dir: Path, round_no: int = 1, candidates: list[dict[str, Any]] | None = None
 ) -> Path:
@@ -1452,15 +1480,66 @@ def test_operator_tuning_handoff_advances_on_valid_result(tmp_path):
 
     此前 OT 组门禁的输入没有任何产出方，``op_converged`` 恒假，该阶段永远停在
     "子状态机仍在迭代"。OT-7 净收益门已裁撤（10-29 用户）：放行只看 OT-6/OT-8，
-    收益不再过机器门槛。
+    收益不再过机器门槛。第六案判据面归一（11-02）：OT-8 只认 critic.json 键控版
+    （审查器落盘），tuning_result 申报值不再顶门——合规＝独立审查真的 approve
+    在案。
     """
     coordinator = make_coordinator(tmp_path)
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
         _write_tuning_result(coordinator.run_dir)
+        _write_critic(coordinator.run_dir)
         outcome = coordinator.run(max_ticks=2)
         assert outcome.phase == pm.REDEPLOY
         assert outcome.stop_reason == "handoff"
+    finally:
+        coordinator.close()
+
+
+def test_operator_tuning_declared_verdict_alone_no_longer_gates(tmp_path):
+    """第六案回归（真机 27B r002 serial 6，11-02）：tuning_result 自写
+    critic_verdict="approve" 曾单方面顶过 OT-8 独立审查门——判据面归一后，
+    申报值只落 declared_critic_verdict 留档，无 critic.json 键控版时不再放行：
+    与 serial 6 同形（机器审查从未 approve）的收口被拦在 REJECT_CRITIC 转次候选，
+    账面如实记 verdict 空、不再冒 accept。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        # tuning_result 缺省自写 critic_verdict="approve"；不摆 critic.json
+        _write_tuning_result(coordinator.run_dir)
+        outcome = coordinator.run(max_ticks=2)
+        assert outcome.phase == pm.ATTRIBUTION
+        assert outcome.stop_reason == "handoff"
+    finally:
+        coordinator.close()
+
+
+def test_operator_tuning_critic_keys_pass_whitelist_into_freeze(tmp_path):
+    """第六案接线钉：键控版与历史事实键经 _OP_PLANNER_KEYS 并进阶段级冻结输入
+    ——此前只有 present 别名在白名单、verdict 不在（漏接线），OT-8 自建成读的
+    一直是申报面。并键后 OT-8 的事实源与子状态机同源（critic.json 键控版）；
+    critic_latest_verdict 非键控、翻轮后收口形态下仍在（保底窗 D'-扩吃它）。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        _write_tuning_result(coordinator.run_dir)
+        _write_critic(coordinator.run_dir)  # edit_round=1＝当前子状态轮 → 键控在
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        assert inputs["critic_verdict"] == "approve"
+        assert inputs["critic_latest_verdict"] == "approve"
+        assert inputs["declared_critic_verdict"] == "approve"
+        # 翻轮后收口形态（serial 6 实锤）：critic.json 是旧轮 redirect、
+        # 键控缺席——latest 仍在，门读不到键控版
+        _write_critic(coordinator.run_dir, verdict="redirect", edit_round=2)
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        assert inputs.get("critic_verdict") is None
+        assert inputs["critic_latest_verdict"] == "redirect"
+        assert inputs["declared_critic_verdict"] == "approve"
     finally:
         coordinator.close()
 

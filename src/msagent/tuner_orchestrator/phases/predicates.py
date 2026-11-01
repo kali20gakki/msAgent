@@ -318,7 +318,17 @@ def freeze_predicate_inputs(
             inputs["op_converged"] = bool(tuning_result.get("converged"))
             inputs["op_build_failed"] = bool(tuning_result.get("build_failed"))
             inputs["op_precision_pass"] = bool(tuning_result.get("precision_pass"))
-            inputs["critic_verdict"] = tuning_result.get("critic_verdict")
+            # 第六案（真机 27B r002 serial 6，11-02）：agent 在 tuning_result 里
+            # 自写 critic_verdict="approve" 单方面顶过 OT-8——该门自建成起读的
+            # 就是这里的申报值（P1「两阶段由 AI 会话执行、结论经交接回传产物进
+            # 判定」的遗存），critic.json 键控版从未接到阶段级门上（不在
+            # _OP_PLANNER_KEYS 白名单；present 别名在、verdict 不在＝漏接线，
+            # 非有意断开）。17 裁「判据面归一、档案面保留」：判定键
+            # critic_verdict 只认审查器落盘版（白名单并入的键控版）；申报值改落
+            # declared_ 前缀键留档——predicate_inputs 全量落盘，审计面「agent
+            # 申报 vs 机器审」两面如实可对。schema 仍照收 critic_verdict 字段
+            # （产物九字段契约不动、留档面保留），只是不再顶门
+            inputs["declared_critic_verdict"] = tuning_result.get("critic_verdict")
             # OT-7 净收益门已裁撤（10-29 用户：值不值得保留由 agent 在停止准则里
             # 自判，机器不复核收益**大小区间**）：门槛三键（op_gain_threshold_pct/
             # op_gain_threshold_missing/op_gain_above_threshold）整键退役、判定
@@ -983,8 +993,21 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
         # OT-8）而历史轮有实测达标记录的候选不烧：恢复达标版送 E2E 复测终审。
         # verdict=reject/超时是实质否决、不保底照旧转次候选——保底只认「证据还
         # 没凑齐但收益真实在过」的形态，否决过的重测是浪费 E2E 预算。净收益
-        # 检查在本分支之前（定案「非负收益」）：净≤0 的收口不属保底面
-        if verdict == "redirect":
+        # 检查在本分支之前（定案「非负收益」）：净≤0 的收口不属保底面。
+        # 触发面两路（17 裁 D'-扩，11-02）：键控版 redirect＝同窗形态（critic
+        # 刚打回、edit_round 未翻即收口）；翻轮后收口形态（27B r002 serial 6
+        # 实锤：critic.json 现行版是旧轮 redirect、edit_round 键控缺席）下键控
+        # 版不在键——保底若只认键控版就把「redirect 链走到头＋历史达标」弃了，
+        # 寄生在门的输入键上是窄实现。扩面吃非键控历史事实键 critic_latest_verdict
+        # （critic.json 现行版 verdict、freeze_op_inputs 始终落、经白名单并入）：
+        # 保底初衷本就是历史累计语义、「redirect 历史在案跨轮有效」与 10-29
+        # 豁免门认旧章同一家族判例。门不扩——OT-8 仍只认键控版（现轮独立
+        # 审查）；扩面下游由 E2E 终审背书/证伪兜底。现行版 reject 不保底：
+        # 「历史 redirect」不救济「实质否决」
+        redirect_in_record = verdict == "redirect" or str(
+            inputs.get("critic_latest_verdict") or ""
+        ) == "redirect"
+        if redirect_in_record:
             qualified = om.qualified_round(inputs.get("op_iteration_state"))
             if qualified is not None:
                 return _decision(

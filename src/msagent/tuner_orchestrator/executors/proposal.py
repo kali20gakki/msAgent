@@ -1243,6 +1243,39 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
+    # 审查补充材料声明（B'，第五案：27B r002 redirect #2 实锤「写×读不相交」
+    # ——agent 把应答材料旁挂在 tuning/<op>/ 下、在 edit.json 自由文本里写「供
+    # 重审直接取用」，而 critic 证据面只组装结构件，应答永远到不了审查者）。
+    # 本键是结构化通道：声明＝相对 run 目录的路径清单，提交门校验实存后落
+    # edit_record，critic 证据组装认它。判据边界＝结构化键×路径实存：不在盘的
+    # 声明是给审查者递空头支票，拒收指路先落盘再提
+    materials = params.get("materials")
+    if materials is not None:
+        if not isinstance(materials, list) or not all(
+            isinstance(item, str) and item for item in materials
+        ):
+            return failed(
+                "materials 声明应为相对 run 目录的路径清单（非空字符串列表），"
+                "实际形态不符——带上路径清单重提",
+                ERROR_CONTRACT,
+            )
+        for rel_material in materials:
+            material_path = Path(rel_material)
+            if material_path.is_absolute() or ".." in material_path.parts:
+                return failed(
+                    f"materials 里的 {rel_material!r} 不是相对 run 目录的路径"
+                    "（绝对路径与 .. 上跳都不收，审查锚只在 run 目录内）——"
+                    "改成相对 run 目录的路径重提",
+                    ERROR_CONTRACT,
+                )
+            if not (deps.run_dir / material_path).is_file():
+                return failed(
+                    f"materials 里声明的 {rel_material!r} 在 run 目录内不存在——"
+                    "审查材料先写进 run 目录（任意位置）再随提交声明，critic "
+                    "证据面只认在盘文件",
+                    ERROR_CONTRACT,
+                )
+
     (round_dir / "patch.diff").write_text(generated.diff, encoding="utf-8")
     # ``tree`` 是实际核对的树（可为主树或上游仓树）——口径拨回的自动回退按这
     # 份记录定位树，编辑落上游时回退才会退对地方
@@ -1259,6 +1292,10 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         edit_record["tree_note"] = note
     if params.get("variable"):
         edit_record["variable"] = params["variable"]
+    if materials:
+        # 审查补充材料声明（B'）：控制面校验实存过的相对路径清单照原样入档，
+        # critic 证据组装认它（operator.critic 的双声明面之一）
+        edit_record["materials"] = materials
     if generated.untracked:
         # 未纳入 diff 的新增文件如实记下。不静默丢弃：一份看不出新增的 patch 在回灌
         # 与回退两处都会漏掉这些文件
@@ -1277,6 +1314,7 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "tree": tree,
             "untracked_not_in_diff": len(generated.untracked),
             "claimed_diff_mismatch": generated.claimed_mismatch,
+            "materials": len(materials or []),
         },
     )
 

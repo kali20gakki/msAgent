@@ -510,6 +510,79 @@ def test_edit_records_the_diff_from_the_tree_not_the_claim(deps, repo):
     assert result.metrics["claimed_diff_mismatch"] is True
 
 
+def test_edit_records_declared_materials(deps, repo):
+    """materials 声明（B'，第五案）：随提交声明的审查补充材料清单照原样入档
+    ——写侧「供重审直接取用」曾到不了审查者（27B r002 redirect #2 写×读
+    不相交），结构化键＋实存校验是它唯一的通道。"""
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    _stamp_readings(deps, repo)
+    material = deps.run_dir / "round-1" / "tuning" / "demo_op" / "accuracy_covers.md"
+    material.parent.mkdir(parents=True, exist_ok=True)
+    material.write_text("覆盖链证明\n", encoding="utf-8")
+
+    result = _edit(
+        deps,
+        variable="tile_size",
+        materials=["round-1/tuning/demo_op/accuracy_covers.md"],
+    )
+    assert result.ok, result.error
+    assert result.metrics["materials"] == 1
+    import json as _json
+
+    edit_record = _json.loads(
+        (
+            deps.run_dir
+            / "round-1"
+            / "tuning"
+            / "demo_op"
+            / "rounds"
+            / "1"
+            / "edit.json"
+        ).read_text("utf-8")
+    )
+    assert edit_record["materials"] == [
+        "round-1/tuning/demo_op/accuracy_covers.md"
+    ]
+
+
+def test_edit_refuses_materials_that_are_not_a_path_list(deps, repo):
+    """materials 非清单形态拒收指路——结构化键不收自由形态。"""
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    _stamp_readings(deps, repo)
+    result = _edit(deps, variable="tile_size", materials="accuracy_covers.md")
+    assert not result.ok
+    assert result.error_class == ERROR_CONTRACT
+    assert "路径清单" in result.error
+
+
+def test_edit_refuses_absolute_or_escaping_material_paths(deps, repo):
+    """绝对路径与 .. 上跳拒收——审查锚只在 run 目录内。"""
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    _stamp_readings(deps, repo)
+    for bad in ("C:/tmp/covers.md", "../outside.md"):
+        result = _edit(deps, variable="tile_size", materials=[bad])
+        assert not result.ok, bad
+        assert "相对 run 目录" in result.error
+
+
+def test_edit_refuses_materials_missing_from_disk(deps, repo):
+    """声明了而不在盘的路径拒收指路先落盘——空头支票不进审查证据面。"""
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    _stamp_readings(deps, repo)
+    result = _edit(
+        deps, variable="tile_size", materials=["round-1/tuning/demo_op/missing.md"]
+    )
+    assert not result.ok
+    assert "不存在" in result.error
+    assert "先写进" in result.error
+
+
 def test_edit_fails_when_the_tree_is_clean(deps, repo):
     """声称改了而工作树干净即失败，且理由说得出是哪种。
 

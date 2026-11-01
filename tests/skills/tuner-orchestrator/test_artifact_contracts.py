@@ -84,6 +84,15 @@ COORDINATOR_INJECTED = {
     # 消费方：REJECT 终态×结论 schema 全过即收口转次候选——此前只归规划器
     # （pending_proposal）
     "op_state",
+    # 审查结论两键（第六案接线，11-02）：同一注入通道（_OP_PLANNER_KEYS 白名单）
+    # ——产出方 om.freeze_op_inputs 的 critic 段从 round-N/tuning/<op>/critic.json
+    # 读（critic 执行器单写：覆盖写、verdict/rationale 全文、edit_round 键控）。
+    # critic_verdict 是键控版（OT-8 判据、edit_round 对上才落，此前从未接到
+    # 阶段级门上——申报面顶着，serial 6 实锤）；critic_latest_verdict 是非键控
+    # 历史事实键（保底窗 D'-扩吃它判「redirect 在案」）。申报值已改落
+    # declared_critic_verdict（frozen_inputs 覆盖），判定键不再有第二个写入方
+    "critic_verdict",
+    "critic_latest_verdict",
     # 折算参数在场事实（115修 A）：coordinator._freeze 显式注入，取值式与
     # handlers._e2e_validate 的派发条件同一份 self.params（run 级配置，产物侧
     # 无从推导）。EV-4 谓词据它分「参数缺失＝BLOCKED 报人」与「任务失败环」两态

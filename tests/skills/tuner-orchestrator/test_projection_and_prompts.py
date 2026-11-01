@@ -1464,6 +1464,22 @@ def test_pending_edit_warns_about_caliber_fit():
     assert "先核一眼口径" in _section_pending_text_for(om.CANDIDATE_EDIT)
 
 
+def test_pending_edit_teaches_the_materials_declaration_channel():
+    """op.edit 的"在等什么"要教 materials 声明通道（B'，第五案）：redirect 补证
+    材料曾只能旁挂自由文本、写「供重审直接取用」审查者读不到——27B r002
+    redirect #2 写×读不相交实锤。教学句让「怎么把材料送进证据面」发生在每一
+    次 op.edit 之前。"""
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    pending = om.pending_proposal({"op_state": om.CANDIDATE_EDIT}, edit_refusal=None)
+    assert pending is not None and pending.action == "op.edit"
+    assert "materials" in pending.why
+    assert "相对 run 目录" in pending.why
+    assert "写×读不相交" in pending.why
+    # 渲染层原样带出
+    assert "materials" in _section_pending_text_for(om.CANDIDATE_EDIT)
+
+
 def _section_pending_text_for(op_state: str) -> str:
     """入：``op_state``。出：该子状态下渲染的"在等什么"节全文（供上面断言）。"""
     from types import SimpleNamespace

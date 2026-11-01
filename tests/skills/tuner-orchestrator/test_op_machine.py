@@ -872,6 +872,82 @@ def test_critic_approve_is_recorded(tmp_path):
     assert result.metrics["critic_verdict"] == "approve"
 
 
+def test_critic_collects_declared_review_materials(tmp_path):
+    """审查补充材料双声明面（B'，第五案）：edit.json 的 materials 与
+    tuning_result 的 artifacts 两面声明、实存才进证据包——写侧「供重审直接
+    取用」曾到不了审查者（27B r002 redirect #2 写×读不相交）。artifacts 的
+    字符串与 {path: …} 字典两种登记形态都认；挪走的声明如实跳过。"""
+    seen: dict = {}
+    run_dir = tmp_path / "tuner-demo"  # run_action 的 run_dir 形态
+    material = run_dir / "round-1" / "tuning" / "demo" / "accuracy_covers.md"
+    material.parent.mkdir(parents=True, exist_ok=True)
+    material.write_text("覆盖链证明\n", encoding="utf-8")
+    edit_record = (
+        run_dir / "round-1" / "tuning" / "demo" / "rounds" / "1" / "edit.json"
+    )
+    edit_record.parent.mkdir(parents=True, exist_ok=True)
+    edit_record.write_text(
+        json.dumps({"materials": ["round-1/tuning/demo/accuracy_covers.md"]}),
+        encoding="utf-8",
+    )
+    (run_dir / "round-1" / "tuning").mkdir(parents=True, exist_ok=True)
+    (run_dir / "round-1" / "tuning" / "tuning_result.json").write_text(
+        json.dumps(
+            {
+                "artifacts": [
+                    {"path": "round-1/tuning/demo/perf_caliber.md"},
+                    "round-1/tuning/demo/handover_notes.md",
+                    {"path": "round-1/tuning/demo/gone.md"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    for rel in (
+        "round-1/tuning/demo/perf_caliber.md",
+        "round-1/tuning/demo/handover_notes.md",
+    ):
+        (run_dir / rel).write_text("材料\n", encoding="utf-8")
+
+    def capture(evidence, timeout):
+        seen["evidence"] = list(evidence)
+        return {"verdict": "approve", "rationale": "证据完整"}
+
+    result, deps = run_action(
+        op_exec.critic,
+        tmp_path,
+        {"op": "demo", "round_no": 1, "edit_round": 1},
+        scripts=FakeScripts(),
+        critic=capture,
+    )
+    assert result.ok, result.error
+    joined = str(seen["evidence"])
+    assert "accuracy_covers.md" in joined  # edit.json materials 面
+    assert "perf_caliber.md" in joined  # artifacts 字典形态
+    assert "handover_notes.md" in joined  # artifacts 字符串形态
+    assert "gone.md" not in joined  # 挪走的声明如实跳过——实存才收
+
+
+def test_critic_skips_absent_material_declarations(tmp_path):
+    """双声明面缺席时证据包照缺省组装——不因声明面缺位整拒（缺件跳过同
+    形态），无 materials/artifacts 键的旧形态行为零变化。"""
+    seen: dict = {}
+
+    def capture(evidence, timeout):
+        seen["evidence"] = list(evidence)
+        return {"verdict": "approve", "rationale": "ok"}
+
+    result, deps = run_action(
+        op_exec.critic,
+        tmp_path,
+        {"op": "demo", "round_no": 1, "edit_round": 1},
+        scripts=FakeScripts(),
+        critic=capture,
+    )
+    assert result.ok, result.error
+    assert seen["evidence"] == []  # 三件结构件皆不在盘、无声明面——照旧空
+
+
 def test_stop_eval_requires_iteration_state(tmp_path):
     """没有迭代状态就判不了停止准则。"""
     result, _ = run_action(

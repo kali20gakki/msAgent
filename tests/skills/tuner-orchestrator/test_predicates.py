@@ -1171,6 +1171,9 @@ def test_operator_tuning_retires_the_threshold_keys(tmp_path):
         "op_gain_above_threshold",
     ):
         assert key not in inputs
+    # 键控审查版由 op freeze 经 _OP_PLANNER_KEYS 白名单并入（coordinator 面，
+    # 第六案 11-02 接线）；本用例测门槛退役、不是测审查门，直注凑两门全过
+    inputs["critic_verdict"] = "approve"
     # 配置在不在都放行：收口判定不再被门槛绊住
     assert decide_next_phase(inputs).target == pm.REDEPLOY
 
@@ -1208,6 +1211,8 @@ def test_operator_tuning_ignores_a_missing_threshold_config(tmp_path):
         json.dumps(payload), encoding="utf-8"
     )
     inputs = freeze_predicate_inputs(run, pm.OPERATOR_TUNING, 1)
+    # 键控审查版由 coordinator 白名单并入（同上用例注记），单元面直注
+    inputs["critic_verdict"] = "approve"
     assert decide_next_phase(inputs).target == pm.REDEPLOY
     # 未收敛（仍在迭代）时照旧停留
     payload["converged"] = False
@@ -1363,6 +1368,85 @@ def test_operator_tuning_substantive_reject_does_not_escort():
         assert decision is not None, f"verdict={verdict}"
         assert decision.target == pm.ATTRIBUTION, f"verdict={verdict}"
         assert decision.reason == pm.ExitReason.REJECT_CRITIC, f"verdict={verdict}"
+
+
+def test_operator_tuning_stale_redirect_escorts_via_latest_key():
+    """D'-扩（17 裁，11-02）：翻轮后收口形态——critic.json 现行版是旧轮
+    redirect、edit_round 键控缺席（27B r002 serial 6 实锤形），保底触发面扩到
+    非键控历史事实键 critic_latest_verdict：redirect 在案跨轮有效（与豁免门
+    认旧章同族判例），历史达标行不烧。门不扩——OT-8 仍只认键控版。"""
+    state = _iteration_state(
+        [
+            _round_row(1, delta=-8.5, speedup=8.5),
+            _round_row(2, delta=-0.3, speedup=0.3),
+        ]
+    )
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_converged=True,
+            comparison_present=True,
+            op_precision_pass=True,
+            op_speedup_pct=8.5,
+            critic_latest_verdict="redirect",
+            op_iteration_state=state,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.REDEPLOY
+    assert decision.reason == pm.ExitReason.ESCORT_FINAL_REVIEW
+    assert "轮 1" in decision.detail
+
+
+def test_operator_tuning_stale_reject_does_not_escort():
+    """D'-扩负例：「历史 redirect」不救济「实质否决」——critic.json 现行版是
+    reject（键控缺席、latest 摆 reject）时不保底，照旧 REJECT_CRITIC；无
+    critic.json（latest=None）同样不保底。"""
+    state = _iteration_state([_round_row(2, delta=-8.5, speedup=8.5)])
+    for latest in ("reject", None):
+        decision = decide_next_phase(
+            _inputs(
+                pm.OPERATOR_TUNING,
+                op_converged=True,
+                comparison_present=True,
+                op_precision_pass=True,
+                op_speedup_pct=8.5,
+                critic_latest_verdict=latest,
+                op_iteration_state=state,
+            )
+        )
+        assert decision is not None, f"latest={latest}"
+        assert decision.target == pm.ATTRIBUTION, f"latest={latest}"
+        assert decision.reason == pm.ExitReason.REJECT_CRITIC, f"latest={latest}"
+
+
+def test_operator_tuning_declared_verdict_does_not_gate():
+    """第六案单元回归：申报值改落 declared_critic_verdict 后不再顶 OT-8——
+    只有 declared approve 而无键控版（机器审查从未 approve）时不放行照拒；
+    键控 approve 在案时照走 ACCEPT，两键并存不冲突（各有唯一写入方）。"""
+    common = dict(
+        op_converged=True,
+        comparison_present=True,
+        op_precision_pass=True,
+        op_speedup_pct=8.5,
+    )
+    decision = decide_next_phase(
+        _inputs(pm.OPERATOR_TUNING, declared_critic_verdict="approve", **common)
+    )
+    assert decision is not None
+    assert decision.target == pm.ATTRIBUTION
+    assert decision.reason == pm.ExitReason.REJECT_CRITIC
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            declared_critic_verdict="approve",
+            critic_verdict="approve",
+            **common,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.REDEPLOY
+    assert decision.reason == pm.ExitReason.ACCEPT
 
 
 def test_operator_tuning_negative_gain_precedes_escort():
