@@ -155,13 +155,16 @@ def _work_dir(deps: ExecutorDeps, params: dict[str, Any]) -> str | None:
     """把 ``params`` 里的 ``cwd`` 归一成子进程可用的绝对路径。
 
     入：``deps``、``params``（``cwd`` 可缺省）。出：绝对路径字符串；未给为
-    None（子进程沿用当前目录）。**相对路径**解析后的目录不存在时抛
-    :class:`ValueError`；绝对路径照原样交还——它是调用方自陈的机器事实
-    （配置解析的仓根、plan 的绝对 work_dir），不存在时由子进程自己的报错
-    说话，语义与本函数介入前一字不差。存在性校验只对自己归一出来的路径
-    负责：解析是这里的动作，校验才是这里的责任；对借用来的路径也校验，
-    拦下的就不只是路径问题了（import 交叉验证等既有的探测逻辑排在它后面
-    会整体失效）。
+    None（子进程沿用当前目录）。**目录不存在时一律抛** :class:`ValueError`
+    ——相对与绝对同一待遇。绝对路径原样交还（不重排分隔符：字符串怎么来
+    的就怎么交给子进程），但存在性与相对路径同责：``cwd`` 的上游全数是
+    ``plan.json`` 的 ``work_dir`` 透传（机器派发与 run_test 触发都原样透传），
+    校验它＝校验提案的引用，拦下的是 plan 的引用错。此前绝对路径走「由子
+    进程自己的报错说话」——27B 真机五连败（0032-0038）证伪了这条：子进程的
+    ``FileNotFoundError`` 落进派发层 crash 兜转，三条路全死（``crash`` 不走
+    ``op_plan_refused``、进不了量具连败账、kind 桶烧三笔熔断停泊），resume
+    只重演「起服五分钟＋同参秒败」。消费边界抛出的 :class:`ValueError`
+    三处消费面（基准/采集/精度）都转契约失败——有人话可读、agent 可自纠。
 
     "绝对"的判定认两种形态：本机绝对（带盘符），以及**POSIX 绝对（以 ``/``
     开头）**——运行目标是 Linux 机器，``/work/…`` 是调用方的绝对事实；而在
@@ -182,7 +185,13 @@ def _work_dir(deps: ExecutorDeps, params: dict[str, Any]) -> str | None:
     if not cwd:
         return None
     if Path(cwd).is_absolute() or cwd.startswith("/"):
-        # 原样交还，不重排分隔符：字符串怎么来的就怎么交给子进程
+        # 原样交还，不重排分隔符：字符串怎么来的就怎么交给子进程——但存在性
+        # 与相对路径同责（见 docstring：「由子进程自己的报错说话」＝crash 兜转死循环）
+        if not Path(cwd).is_dir():
+            raise ValueError(
+                f"工作目录不存在：{cwd}（cwd 原文为绝对路径）"
+                "——核对 op.plan 的 work_dir 与现场目录"
+            )
         return cwd
     path = Path(deps.run_dir) / cwd
     if not path.is_dir():
@@ -666,6 +675,10 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # （"后落"的完整边界在下面写盘处：读数落盘成功才写，测量成功不够。）
     kernel_avg_us, note = _measure(deps, params, log_path=base / "baseline_bench.log")
     if kernel_avg_us is None:
+        # 工作目录类失败的指路在 note 原文里（_work_dir 的 ValueError），直出
+        # 不再拼读法尾巴——「核对基准命令输出与读法」对它是错向：读法还没轮到读
+        if note.startswith("工作目录不存在"):
+            return failed(note, ERROR_CONTRACT)
         # 两种"没测到"处置不同：基准命令本身跑不动（非零退出）是候选起不来的
         # 证据——当前候选连续两次即换次候选（REJECT_ENV_OR_BUILD，协调器按
         # ERROR_BUILD 失败行数出）；命令跑完但读不出数是提案的读法问题，重提可救
@@ -1369,6 +1382,9 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         deps, measured_params, log_path=output_dir / "perf_bench.log"
     )
     if kernel_avg_us is None:
+        # 工作目录类失败直出（同 baseline：指路在 note 原文里，读法尾巴是错向）
+        if note.startswith("工作目录不存在"):
+            return failed(note, ERROR_CONTRACT)
         return failed(
             f"复测未得到耗时：{note}"
             "——核对基准命令输出与读法（timing_regex/timing_json_field）后重跑",

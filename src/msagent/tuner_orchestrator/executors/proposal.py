@@ -140,6 +140,27 @@ def _write(path: Path, payload: Any) -> None:
     )
 
 
+def _card_pin_sighting(command: Any) -> str:
+    """入：``command`` 基准命令（str/list）、或 ``msopprof_argv`` 的返回（argv
+    列表）。出：见到的 ``ASCEND_RT_VISIBLE_DEVICES=…`` 分词原文；没见到为空串。
+
+    **只找不复现**：门查字面，不做外卡比对——``op.plan`` 执行器手上没有 run
+    的卡配置，而提案永远不该带卡号（控制面按 run 配置注入），任何形态都是
+    复述，见即拒。执行器侧的 ``_foreign_card_pin`` 保留兜底（它还拦不经提案
+    的消费路径），两道门同一条纪律。
+    """
+    if isinstance(command, str):
+        text = command
+    elif isinstance(command, (list, tuple)):
+        text = " ".join(str(item) for item in command)
+    else:
+        return ""
+    for chunk in text.split():
+        if chunk.startswith("ASCEND_RT_VISIBLE_DEVICES="):
+            return chunk
+    return ""
+
+
 # ---------------------------------------------------------------- ATTRIBUTION
 
 
@@ -432,6 +453,17 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "——补上后重提",
             ERROR_CONTRACT,
         )
+    # 提交门卡号契约（0029 真机先例：门放行、执行器才拦——一次拒收＝run-block
+    # 加 resume 一圈；门查在 op 会话内即拒即改）。提案永远不该带卡号：控制面按
+    # run 配置注入，复述任何值（哪怕是本 run 的卡）都拆掉了注入这道防线
+    pin = _card_pin_sighting(params.get("benchmark_command"))
+    if pin:
+        return failed(
+            f"benchmark_command 复述了卡号（{pin}）——提案不得复述卡号，卡由"
+            "控制面按 run 配置注入。跑在分配外的卡上挤的是别人的任务，而且"
+            "那份计时数也不可信（别人的负载在同一张卡上）。去掉该前缀后重提",
+            ERROR_CONTRACT,
+        )
     # 量具文件声明（#51，真机 115 r30 实锤）：基准命令调用的脚本路径清单。
     # 声明了它，控制面才把文件内容计入量具身份——脚本修对即换身份、连败账
     # 自动清，不必重提 op.plan；不声明则脚本修复不清账（身份不变），须改
@@ -459,6 +491,16 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         if form_error:
             return failed(
                 form_error + "——按报错修正采集参数形态后重提", ERROR_CONTRACT
+            )
+        # 卡号契约同款（采集与基准同一条纪律）：采集命令同样由控制面注入卡，
+        # bash -c 的整串或列表项里见即拒
+        pin = _card_pin_sighting(_argv)
+        if pin:
+            return failed(
+                f"msopprof_args 复述了卡号（{pin}）——提案不得复述卡号，卡由"
+                "控制面按 run 配置注入（采集与基准同一条纪律）。去掉该前缀"
+                "后重提",
+                ERROR_CONTRACT,
             )
         # 采集件的落点是控制面的验收目录（manifest 登记与下游 bound 分析都从
         # tuning/<op>/msopprof/ 读），而这条约定此前没在任何 agent 可见面声明过
@@ -605,6 +647,31 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 "记到说不清出处的一代名下。给出依据：现场 npu-smi 型号与 "
                 "CANN/torch_npu 版本如何对应到这一代，或抄录同场既有 run 记录的"
                 "出处",
+                ERROR_CONTRACT,
+            )
+
+    # 提交门 work_dir 契约（27B 真机 0032-0038 五连败实证：plan 的 work_dir 指了
+    # 「克隆将来才会建的落点」，门放行、执行器/子进程才炸——FileNotFoundError 落
+    # 派发层 crash 兜转，三条路全死〔不走 op_plan_refused、进不了量具连败账、
+    # kind 桶烧三笔熔断〕，resume 只重演同参秒败）。基准/采集/精度三处消费都拿
+    # work_dir 当命令的 cwd，「等那棵树建出来才存在」的位置不是工作目录——克隆
+    # 落点是 op.edit 执行期的事，不经本字段。检查只挂基准消费面字段，不触碰
+    # op.edit 的克隆落点参数（阶段感知）。相对路径先锚 run 目录再核——锚定是
+    # 控制面自己的口径（``_anchor_work_dir`` 同一条归一纪律）
+    claimed = str(params.get("work_dir") or "").strip()
+    if claimed:
+        from msagent.tuner_orchestrator.executors import patch as pt
+
+        anchored = pt._anchor_work_dir(deps, claimed)  # noqa: SLF001 - 归一纪律单点
+        if anchored is None or not anchored.is_dir():
+            where = f"，锚定后为 {anchored}" if anchored is not None else ""
+            return failed(
+                f"基准与采集命令的工作目录 work_dir 须是现场已存在的目录——收到 "
+                f"{claimed!r}{where}。基准量的是当前实现，「克隆之后才会有」的"
+                "位置不是工作目录：克隆落点由 op.edit 阶段执行期自建，写进 "
+                "work_dir 会让基准、采集、精度三处都死在同一个 FileNotFoundError"
+                "上。改提现存目录（对照 0.5B 先例 round-N/tuning 一类现场目录）"
+                "后重提",
                 ERROR_CONTRACT,
             )
 

@@ -606,6 +606,79 @@ def test_plan_without_accuracy_command_is_still_accepted(tmp_path):
     assert result.ok and result.metrics["has_accuracy_command"] is False
 
 
+def test_plan_refuses_a_card_pin_in_the_benchmark_command(tmp_path):
+    """op.plan 提交门钉卡号契约——0029 真机形态前移到会话内即拒即改。
+
+    真机那次是门放行、执行器才拦：op.baseline 一笔即败转 run-block，改掉
+    前缀要隔一次 resume。门查让同一处错误在 agent 会话内闭环——提案本来
+    就不该带卡号（控制面按 run 配置注入），门侧不做外卡比对，见即拒。
+    """
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
+    result, _ = plan_task(
+        tmp_path,
+        benchmark_command=(
+            "ASCEND_RT_VISIBLE_DEVICES=4 /usr/local/bin/python3 bench.py"
+        ),
+        timing_regex=r"kernel_avg_us=([0-9.]+)",
+    )
+    assert result.ok is False
+    assert result.error_class == ERROR_CONTRACT
+    assert "复述了卡号" in (result.error or "")
+    assert "ASCEND_RT_VISIBLE_DEVICES=4" in (result.error or "")
+
+
+def test_plan_refuses_a_card_pin_in_the_msopprof_command(tmp_path):
+    """采集命令同一条卡号纪律——bash -c 整串里的 env 前缀见即拒。"""
+    run_dir = tmp_path / "tuner-demo"
+    result, _ = plan_task(
+        tmp_path,
+        msopprof_args={
+            "command": (
+                "ASCEND_RT_VISIBLE_DEVICES=4 msprof op --output "
+                + str(run_dir / "round-1" / "tuning" / OP / "msopprof")
+            )
+        },
+    )
+    assert result.ok is False
+    assert "复述了卡号" in (result.error or "")
+    assert "去掉该前缀" in (result.error or "")
+
+
+def test_plan_refuses_a_work_dir_that_does_not_exist(tmp_path):
+    """work_dir 须指现场已存在的目录——相对形态先锚 run 目录再核。"""
+    result, _ = plan_task(tmp_path, work_dir="round-1/nothere")
+    assert result.ok is False
+    assert "work_dir 须是现场已存在的目录" in (result.error or "")
+    assert "round-1/nothere" in (result.error or "")
+
+
+def test_plan_refuses_a_future_clone_target_as_the_work_dir(tmp_path):
+    """27B 0032-0038 真机形态：work_dir 绝对路径指「克隆之后才会有」的落点。
+
+    agent 按「克隆将发生在此」提前引用未来路径——门放行的代价是五连败死
+    循环（FileNotFoundError 落派发层 crash 兜转，三条路全死：不走
+    op_plan_refused、进不了量具连败账、kind 桶烧三笔熔断停泊）。现在落盘
+    前就拒，拒因说破克隆落点是 op.edit 执行期的事并指路现存目录。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    result, _ = plan_task(tmp_path, work_dir=str(run_dir / "cann-ops-nn"))
+    assert result.ok is False
+    assert "克隆之后才会有" in (result.error or "")
+    assert "cann-ops-nn" in (result.error or "")
+
+
+def test_plan_accepts_an_existing_work_dir(tmp_path):
+    """现存目录照常收下——0.5B 六轮先例形态（round-N/tuning）。"""
+    (tmp_path / "tuner-demo" / "round-1" / "tuning").mkdir(parents=True)
+    result, run_dir = plan_task(tmp_path, work_dir="round-1/tuning")
+    assert result.ok, result.error
+    payload = json.loads(
+        (run_dir / "round-1" / "tuning" / OP / "plan.json").read_text(encoding="utf-8")
+    )
+    assert payload["work_dir"] == "round-1/tuning"
+
+
 def test_plan_refuses_an_accuracy_regex_without_a_command(tmp_path):
     """孤立的 accuracy_regex 拒收：读法挂在精度命令的输出上，没有命令就没有可判读的对象。"""
     result, _ = plan_task(tmp_path, accuracy_regex="accuracy.*=\\s*([0-9.]+)")
@@ -1163,14 +1236,17 @@ def test_plan_carries_the_epoch_when_the_collect_basis_is_unchanged(tmp_path):
 
 def test_plan_advances_the_epoch_when_the_collect_basis_changes(tmp_path):
     """换树与换口径同基准（caller_scan 的「换了工程树或口径必真跑」由同一
-    身份兜住）：msopprof_args 或 work_dir 任一变化即推进纪元。"""
+    身份兜住）：msopprof_args 或 work_dir 任一变化即推进纪元。work_dir 是
+    现场目录（提交门契约：须真实存在），换树即换到另一棵现存的树。"""
+    other_tree = tmp_path / "other-tree"
+    other_tree.mkdir()
     result, run_dir = plan_task(tmp_path, msopprof_args=["--kernel-name", OP])
     assert result.ok, result.error
     plan_path = run_dir / "round-1" / "tuning" / OP / "plan.json"
     first = json.loads(plan_path.read_text(encoding="utf-8"))
 
     result, run_dir = plan_task(
-        tmp_path, msopprof_args=["--kernel-name", OP], work_dir="/other/tree"
+        tmp_path, msopprof_args=["--kernel-name", OP], work_dir=str(other_tree)
     )
     assert result.ok, result.error
     second = json.loads(plan_path.read_text(encoding="utf-8"))
@@ -1180,7 +1256,7 @@ def test_plan_advances_the_epoch_when_the_collect_basis_changes(tmp_path):
     result, run_dir = plan_task(
         tmp_path,
         msopprof_args=["--kernel-name", OP, "--aic-metrics", "PipeUtilization"],
-        work_dir="/other/tree",
+        work_dir=str(other_tree),
     )
     assert result.ok, result.error
     third = json.loads(plan_path.read_text(encoding="utf-8"))
@@ -2278,13 +2354,52 @@ def test_a_missing_work_dir_fails_as_contract_not_a_crash(tmp_path):
     assert "round-1/nothere" in (result.error or "")
     assert scripts.cwds == [], "目录不存在必须拦在子进程之前"
 
-    # 绝对路径（含 POSIX 形态——运行目标是 Linux，Windows 开发机上
-    # Path('/work/…').is_absolute() 为假）不在归一器这里拦：它是调用方自陈的
-    # 机器事实，不存在时由子进程自己的报错说话；也不抢在 import 交叉验证
-    # 前面拦——那会把"两份都对、各说各话"的探查整体短路掉
-    scripts_abs = CwdRecordingBenchScripts()
-    deps_abs = ExecutorDeps(run_dir=run_dir, scripts=scripts_abs)
-    task_abs = Task(
+
+def test_a_missing_absolute_work_dir_fails_as_contract_not_a_crash(tmp_path):
+    """绝对路径的 cwd 不存在：同款契约失败——27B 0032-0038 五连败的形态。
+
+    此前绝对路径原样交还、「由子进程自己的报错说话」：FileNotFoundError 落
+    进派发层 crash 兜转，三条路全死（不走 op_plan_refused、进不了量具连败
+    账、kind 桶烧三笔熔断停泊），resume 只重演「起服五分钟＋同参秒败」。
+    现在消费边界与相对路径同责——有人话可读、agent 可自纠、一次到位。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import (
+        ERROR_CONTRACT,
+        ExecutorDeps,
+    )
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    scripts = CwdRecordingBenchScripts()
+    deps = ExecutorDeps(run_dir=run_dir, scripts=scripts)
+    absent = str(run_dir / "cann-ops-nn")
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "command": "pytest -q",
+            "cwd": absent,
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert result.error_class == ERROR_CONTRACT
+    assert "工作目录不存在" in (result.error or "")
+    assert absent in (result.error or "")
+    assert scripts.cwds == [], "目录不存在必须拦在子进程之前"
+
+    # POSIX 形态（运行目标是 Linux；Windows 开发机上 Path('/work/…')
+    # .is_absolute() 为假——归一器靠 startswith("/") 认它）同样拦下：
+    # 此前它被当「调用方自陈的机器事实」原样放行、由子进程自己的报错说话，
+    # 27B 五连败证伪的正是这条放行
+    posix_scripts = CwdRecordingBenchScripts()
+    posix_deps = ExecutorDeps(run_dir=run_dir, scripts=posix_scripts)
+    posix_task = Task(
         task_id="t2",
         kind="op.accuracy",
         params={
@@ -2295,11 +2410,54 @@ def test_a_missing_work_dir_fails_as_contract_not_a_crash(tmp_path):
             "cwd": "/work/fictional",
         },
     )
-    result_abs = op_exec.accuracy(
-        RunnerContext(task=task_abs, run_dir=run_dir), deps_abs
+    posix_result = op_exec.accuracy(
+        RunnerContext(task=posix_task, run_dir=run_dir), posix_deps
     )
-    assert result_abs.ok, result_abs.error
-    assert scripts_abs.cwds == ["/work/fictional"]
+    assert posix_result.ok is False
+    assert posix_result.error_class == ERROR_CONTRACT
+    assert "工作目录不存在" in (posix_result.error or "")
+    assert posix_scripts.cwds == []
+
+
+def test_baseline_a_missing_absolute_work_dir_fails_with_its_own_direction(tmp_path):
+    """baseline 的测量路径同款：绝对 cwd 不存在→契约失败，文案直出自带指路。
+
+    此前这类失败会拼上「核对基准命令输出与读法（timing_regex…）」的尾巴
+    ——对目录不存在是错向：读法还没轮到读。现在按 note 前缀识别直出，
+    工作目录的指路独占。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import (
+        ERROR_CONTRACT,
+        ExecutorDeps,
+    )
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "round-1" / "tuning").mkdir(parents=True)
+    scripts = CwdRecordingBenchScripts()
+    deps = ExecutorDeps(run_dir=run_dir, scripts=scripts)
+    absent = str(run_dir / "cann-ops-nn")
+    task = Task(
+        task_id="t",
+        kind="op.baseline",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "shapes_topn": [["8,157", "int64"]],
+            "soc": "a2",
+            "benchmark_command": ["python", "bench.py"],
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
+            "cwd": absent,
+        },
+    )
+    result = op_exec.baseline(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert result.error_class == ERROR_CONTRACT
+    assert "工作目录不存在" in (result.error or "")
+    assert absent in (result.error or "")
+    assert "timing_regex" not in (result.error or ""), "读法尾巴不得再错向"
+    assert scripts.cwds == []
 
 
 def test_baseline_measure_runs_with_a_relative_work_dir(tmp_path):

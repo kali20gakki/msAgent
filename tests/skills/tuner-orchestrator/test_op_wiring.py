@@ -1599,10 +1599,12 @@ def test_measure_blocks_when_import_resolves_elsewhere(tmp_path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     (run_dir / "baseline").mkdir()
+    tree = tmp_path / "work" / "vllm-ascend"
+    tree.mkdir(parents=True)
     (run_dir / "baseline" / "resolved.json").write_text(
         json.dumps(
             {
-                "vllm_ascend_root": "/work/vllm-ascend",
+                "vllm_ascend_root": str(tree),
                 "torch_npu_python": "/opt/torchnpu/bin/python",
             }
         ),
@@ -1626,7 +1628,7 @@ def test_measure_blocks_when_import_resolves_elsewhere(tmp_path):
         {
             "benchmark_command": ["python", "bench.py"],
             "timing_regex": r"(\d+)",
-            "cwd": "/work/vllm-ascend",
+            "cwd": str(tree),
         },
         log_path=run_dir / "bench.log",
     )
@@ -1691,10 +1693,12 @@ def test_measure_proceeds_when_the_probe_cannot_answer(tmp_path):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     (run_dir / "baseline").mkdir()
+    tree = tmp_path / "work" / "vllm-ascend"
+    tree.mkdir(parents=True)
     (run_dir / "baseline" / "resolved.json").write_text(
         json.dumps(
             {
-                "vllm_ascend_root": "/work/vllm-ascend",
+                "vllm_ascend_root": str(tree),
                 "torch_npu_python": "/no-such/python",
             }
         ),
@@ -1714,7 +1718,7 @@ def test_measure_proceeds_when_the_probe_cannot_answer(tmp_path):
         {
             "benchmark_command": ["python", "bench.py"],
             "timing_regex": r"kernel_avg_us=([0-9.]+)",
-            "cwd": "/work/vllm-ascend",
+            "cwd": str(tree),
         },
         log_path=run_dir / "bench.log",
     )
