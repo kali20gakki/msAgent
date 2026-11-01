@@ -145,6 +145,13 @@ class ExitReason:
     # 层：那个是 agent 诚实申报负结果（converged=false）的出口，这个是收口形态
     # 写错（converged=true 而净≤0）时的机器防线，处置同为转次候选
     REJECT_NON_POSITIVE = "reject_non_positive"
+    # 判弃即收口（B①，本批）：子状态机 REJECT 终态（⑥e 如实申报负收益或轮次
+    # 耗尽判弃候选）×调优结论 schema 全过 → 相位不再等 converged=true，转次
+    # 候选。与 OpReason.REJECT_DECLARED_NEGATIVE 同名透传、两级各记各的账：
+    # 子级 op_decision 记候选判弃，相位级 phase_history 记轮次收口。补的是 ⑥e
+    # 的死锁夹角——出口曾把同一个 converged=false 读成「仍在迭代」，判弃后
+    # 相位永不出（27B round-1 停泊：三发调起烧满退人工）
+    REJECT_DECLARED_NEGATIVE = "reject_declared_negative"
     # ① 保底回桌（10-30 拍板）：redirect 链走到头＝非终审性死因（critic 打回
     # 重审而非实质否决），而历史轮有实测达标记录的候选不烧——恢复达标版上树、
     # 标「曾达标待裁」送 E2E 复测终审。判真自然入合入轨道；判伪由 DECIDE→

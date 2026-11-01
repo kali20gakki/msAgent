@@ -29,6 +29,7 @@ from msagent.tuner_orchestrator.executors.base import ExecutorDeps
 from msagent.tuner_orchestrator.executors.script import ScriptResult
 from msagent.tuner_orchestrator.phases import handlers
 from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.phases import op_machine as om
 from msagent.tuner_orchestrator.resources.service import ServiceHandle
 from msagent.tuner_orchestrator.state.store import StateStore
 
@@ -1595,6 +1596,42 @@ def test_non_positive_reject_carries_candidates_too(tmp_path):
         assert rejected["status"] == "exhausted"
         assert rejected["rejected_in_round"] == 1
         assert rejected["reject_reason"] == "reject_non_positive"
+        [pending] = [c for c in carried["candidates"] if c["op"] == "other_op"]
+        assert pending["status"] == "pending"
+    finally:
+        coordinator.close()
+
+
+def test_declared_negative_close_carries_candidates_too(tmp_path):
+    """判弃即收口（B①）的拒也结转候选账本：REJECT_DECLARED_NEGATIVE 不在
+    触发元组的话，⑥e 如实申报负收益被判弃的候选不落新轮，下轮 agent 从头
+    归因可能重选刚判弃的候选、再测一轮负收益（27B round-1 停泊案的同族）。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        # ⑥e 如实申报：converged=false、负收益——子状态机已判弃（REJECT 终态）
+        _write_tuning_result(
+            coordinator.run_dir, converged=False, op_speedup_pct=-0.034
+        )
+        state_dir = coordinator.run_dir / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "op-r1.json").write_text(
+            json.dumps(
+                {"op_state": om.REJECT, "edit_round": 1, "profile_retries": 0}
+            ),
+            encoding="utf-8",
+        )
+        coordinator.tick()  # 判弃即收口 → 拒 → 换轮结转
+        assert coordinator.machine.phase == pm.ATTRIBUTION
+        assert coordinator.machine.round_no == 2
+        carried = json.loads(
+            (coordinator.run_dir / "round-2" / "hotspots.json").read_text("utf-8")
+        )
+        [rejected] = [c for c in carried["candidates"] if c["op"] == "demo_op"]
+        assert rejected["status"] == "exhausted"
+        assert rejected["rejected_in_round"] == 1
+        assert rejected["reject_reason"] == "reject_declared_negative"
         [pending] = [c for c in carried["candidates"] if c["op"] == "other_op"]
         assert pending["status"] == "pending"
     finally:

@@ -916,13 +916,41 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
             inputs,
             detail="编译或工程正确性全集失败，转次候选",
         )
+    # 判弃即收口（B①，本批）：子状态机终态（ACCEPT/REJECT 无出边、新提案不再
+    # 消费——op_machine「终态优先于一切」）之后，converged=false 的「仍在迭代」
+    # 是伪状态：迭代客观已无法继续，而 ⑥e 教面恰恰要求负收益终局如实申报 false。
+    # 同一个布尔曾有两张消费面、语义相反：⑥e freeze 把 converged=false 定义为
+    # 负结果申报（子机器据此判弃），本出口却把它读成仍在迭代——27B round-1
+    # 停泊实锤（判弃后相位永不出、三发调起烧满退人工）。调优结论在盘且 schema
+    # 全过时收口不再等 converged=true：
+    #   REJECT 终态＝判弃（⑥e 申报或轮次耗尽）——一律转次候选，速度为正也不
+    #     回灌：「停止准则命中不构成回灌依据」，115 round-4 以 converged=true
+    #     两门皆真混进 REDEPLOY 的形状在此面一并收口
+    #   ACCEPT 终态＝判定已过结论门——converged 检查让位于下方正负号路由
+    #     （≤0 防线与两门照旧），converged=false 的如实申报不再堵出口
+    _concluded = bool(inputs.get("tuning_result_present")) and bool(
+        inputs.get("tuning_result_schema_ok")
+    )
+    if str(inputs.get("op_state") or "") == om.REJECT and _concluded:
+        return _decision(
+            ATTRIBUTION,
+            ExitReason.REJECT_DECLARED_NEGATIVE,
+            gates,
+            inputs,
+            detail="本候选已被判弃（子状态机 REJECT 终态、新提案不再消费）——"
+            "判弃即收口：记 aborted(candidate) 不合入不回灌，转次候选；"
+            "converged 如实申报即可，不再要求 true",
+        )
+    _accepted_concluded = (
+        str(inputs.get("op_state") or "") == om.ACCEPT and _concluded
+    )
     # 注：调优结论在盘但 schema 拒收时，op_converged 等键全不落（freeze 的
     # ``if not errors`` 分支），本谓词照走「仍在迭代」——这不是漏：tuning_result
     # 是 agent 产物，schema 错误的正确出口是 handoff 反馈环（交接文本带明细，
     # agent 收到反馈自纠重写），而非 BLOCKED 停给人。曾试过在此判
     # BLOCKED_ROUND_ARTIFACT，被 test_handoff_reports_schema_errors_of_
     # tuning_result 拦下——它钉的正是这条反馈通路
-    if not inputs.get("op_converged"):
+    if not _accepted_concluded and not inputs.get("op_converged"):
         return None  # 子状态机仍在迭代
     # 正负号路由（skill L0 不变式，10-30 用户拍板复装）：净收益 ≤ 0 的收口
     # 不合入、不回灌——转次候选。10-29 裁撤的 OT-7 是收益**大小区间**门槛

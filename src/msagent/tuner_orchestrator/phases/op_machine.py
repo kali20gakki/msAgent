@@ -1412,9 +1412,11 @@ def pending_proposal(
                 "round-<轮号>/tuning/tuning_result.json（execute 落盘），必填字段"
                 "（与 handoff 契约同源，一项都不能少）：\n" + fields + "\n"
                 "候选连基线都没建起来则 build_failed=true，comparison 仍须给非空串"
-                "——schema 零错才放行出口。写完 SUBMIT_RESULT 登记"
-                "（artifact_type=tuning_result）。控制面据此转次候选"
-                "（ATTRIBUTION）——下一个候选从新基线重来，与本候选的编辑轮次无关"
+                "——schema 零错才放行出口。converged 如实申报即可（判弃即收口："
+                "负收益终局照 ⑥e 写 false），控制面不再要求 converged=true——写完 "
+                "SUBMIT_RESULT 登记（artifact_type=tuning_result）。控制面据此"
+                "转次候选（ATTRIBUTION）——下一个候选从新基线重来，与本候选的"
+                "编辑轮次无关"
             )
         else:
             why = (

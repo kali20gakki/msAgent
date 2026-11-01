@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.phases import op_machine as om
 from msagent.tuner_orchestrator.phases.predicates import (
     decide_next_phase,
     freeze_predicate_inputs,
@@ -562,6 +563,116 @@ def test_operator_tuning_non_positive_gain_never_redeploys():
 def test_operator_tuning_not_converged_stays():
     """算子优化尚未收敛时返回 None，即停留本阶段继续迭代，不触发迁移。"""
     assert decide_next_phase(_inputs(pm.OPERATOR_TUNING, op_converged=False)) is None
+
+
+def test_reject_terminal_declared_negative_closes_the_round():
+    """判弃即收口（B①）：⑥e 如实申报负收益（converged=false）被子状态机判弃后，
+    相位不再把同一个 false 读成「仍在迭代」——REJECT 终态×结论 schema 全过即
+    转次候选。
+
+    27B round-1 停泊实锤的防回归钉：agent 照 ⑥e 教面申报、子机器判弃候选、
+    相位卡「仍在迭代」永不出，attempt 三发烧满退人工。同一个布尔在 ⑥e freeze
+    （负结果申报）与相位出口（仍在迭代）两张消费面语义相反——终态后后者是伪状态。
+    """
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_state=om.REJECT,
+            tuning_result_present=True,
+            tuning_result_schema_ok=True,
+            op_converged=False,
+            op_speedup_pct=-0.034,
+            critic_verdict="advise",
+            comparison_present=True,
+            op_precision_pass=True,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.ATTRIBUTION
+    assert decision.reason == pm.ExitReason.REJECT_DECLARED_NEGATIVE
+
+
+def test_reject_terminal_never_redeploys_even_with_positive_speedup():
+    """判弃即收口的速度防线：REJECT 终态×结论在盘，速度为正、两门皆真也不回灌
+    ——「停止准则命中不构成回灌依据」的 115 round-4 形状（reject_exhausted 以
+    converged=true 落盘、两门皆真混进 REDEPLOY）在判弃面上被一并收口。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_state=om.REJECT,
+            tuning_result_present=True,
+            tuning_result_schema_ok=True,
+            op_converged=True,
+            op_speedup_pct=10.318,
+            critic_verdict="approve",
+            comparison_present=True,
+            op_precision_pass=True,
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.ATTRIBUTION
+    assert decision.reason == pm.ExitReason.REJECT_DECLARED_NEGATIVE
+
+
+def test_reject_terminal_without_conclusion_keeps_waiting():
+    """守卫：判弃但调优结论未落盘（REJECT_EXHAUSTED 未交卷的形态）不得空手出
+    相位——出口等的是结论，不是终态本身；缺卷仍走 handoff 反馈环。"""
+    assert (
+        decide_next_phase(
+            _inputs(pm.OPERATOR_TUNING, op_state=om.REJECT, op_converged=False)
+        )
+        is None
+    )
+    # 结论在盘但 schema 拒收：同样不放行——schema 错误的出口是 handoff 反馈环
+    # （交接文本带明细、agent 自纠重写），不是带着坏卷收口
+    assert (
+        decide_next_phase(
+            _inputs(
+                pm.OPERATOR_TUNING,
+                op_state=om.REJECT,
+                tuning_result_present=True,
+                tuning_result_schema_ok=False,
+                op_converged=False,
+            )
+        )
+        is None
+    )
+
+
+def test_accept_terminal_skips_the_converged_wait():
+    """对称夹角（B① 同刀收）：ACCEPT 终态＝判定已过结论门，converged=false 的
+    如实申报（「还能再调但按停止准则收工」）不再堵出口——照正负号路由走
+    REDEPLOY；负收益仍被 ≤0 防线拦下转次候选，两门与防线语义不变。"""
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_state=om.ACCEPT,
+            tuning_result_present=True,
+            tuning_result_schema_ok=True,
+            op_converged=False,
+            op_speedup_pct=0.025,
+            critic_verdict="approve",
+            comparison_present=True,
+            op_precision_pass=True,
+        )
+    )
+    assert decision is not None and decision.target == pm.REDEPLOY
+    negative = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_state=om.ACCEPT,
+            tuning_result_present=True,
+            tuning_result_schema_ok=True,
+            op_converged=False,
+            op_speedup_pct=-1.7,
+            critic_verdict="approve",
+            comparison_present=True,
+            op_precision_pass=True,
+        )
+    )
+    assert negative is not None
+    assert negative.target == pm.ATTRIBUTION
+    assert negative.reason == pm.ExitReason.REJECT_NON_POSITIVE
 
 
 def test_redeploy_verify_failure_goes_to_rollback():

@@ -511,6 +511,10 @@ class Coordinator:
                 # 则拒后账本不落新轮，agent 重选刚被拒的候选再测一轮负收益——
                 # 装机后一直没跑过该分支，本批补齐
                 pm.ExitReason.REJECT_NON_POSITIVE,
+                # 判弃即收口（B①）拒掉的候选同入档：⑥e 如实申报负收益被判弃的
+                # 候选结转带 reject_reason=reject_declared_negative——不结转则
+                # 同上，下轮从头归因可能重选刚判弃的候选再测一轮负收益
+                pm.ExitReason.REJECT_DECLARED_NEGATIVE,
             )
         ):
             self._carry_candidates_forward(
