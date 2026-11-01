@@ -675,14 +675,27 @@ def test_e2e_projection_params_present_stays_in_failure_loop():
 
 
 def test_decide_routes_by_verdict():
-    """DECIDE 只做路由，verdict 由 decision.evaluate 计算。"""
+    """DECIDE 只做路由，verdict 由 decision.evaluate 计算。
+
+    keep 判定须带 ``keep_materialized=True``（树已转正）：迁移门等物化完成后
+    才放行——本用例测的是路由本身，物化门的「等待」形态在 test_keep.py。"""
     cont = decide_next_phase(
-        _inputs(pm.DECIDE, verdict_action="continue", verdict_directive="keep")
+        _inputs(
+            pm.DECIDE,
+            verdict_action="continue",
+            verdict_directive="keep",
+            keep_materialized=True,
+        )
     )
     assert cont is not None and cont.target == pm.PROFILE
 
     stop = decide_next_phase(
-        _inputs(pm.DECIDE, verdict_action="stop_goal_reached", verdict_directive="keep")
+        _inputs(
+            pm.DECIDE,
+            verdict_action="stop_goal_reached",
+            verdict_directive="keep",
+            keep_materialized=True,
+        )
     )
     assert stop is not None and stop.target == pm.CLOSE
     assert stop.reason == "stop_goal_reached"

@@ -296,6 +296,19 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         side_effects=("state_write",),
     ),
     _m(
+        "keep.execute",
+        proposable=False,
+        phases=(pm.DECIDE,),
+        runtime_min=0.5,
+        description=(
+            "keep 物化：把判定裁 keep 的树转正（git add -u 只收已跟踪、provenance "
+            "全链 message），落 kept-N.json 物化标记与 kept_ops.json 正面资产账本，"
+            "生效态指针改写为转正后的 HEAD"
+        ),
+        side_effects=("state_write", "workspace_write"),
+        resources=("worktree",),
+    ),
+    _m(
         "rollback.execute",
         proposable=False,
         phases=(pm.ROLLBACK,),

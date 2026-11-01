@@ -1039,6 +1039,29 @@ def _decide(context: PlanContext) -> list[Task]:
                 side_effects=["state_write"],
             )
         ]
+    # keep 物化（迁移门的前置任务）：判定裁 keep 时把树转正。上界＝下一轮
+    # freeze / op.baseline 脏树前置之前——终局裁 keep 的 run（stop_* 类 verdict）
+    # 同样先钉树再落 CLOSE，否则就是「账面已 CLOSE 而树还挂着未提交改动」跨
+    # run 残留（27B 首个 op.baseline 撞停的实害形态）。非 keep 判定不派。
+    # 幂等不复用与 decide.evaluate 同一理由：读磁盘产物（verdict-N.json），
+    # 幂等键只覆盖动作参数不覆盖读的产物
+    if (
+        context.inputs.get("verdict_directive") == "keep"
+        and not context.done_by_current_code("keep.execute")
+    ):
+        return [
+            context.task(
+                "keep.execute",
+                {
+                    "round_no": context.round_no,
+                    # 与回退的恢复面同一口径：编辑可落上游 vllm 仓，只转正主树
+                    # 会留着另一棵上的改动以未提交形态跨 run 残留
+                    "repo_dir": _editable_roots(context),
+                },
+                resources=["worktree"],
+                side_effects=["state_write", "workspace_write"],
+            )
+        ]
     return []
 
 

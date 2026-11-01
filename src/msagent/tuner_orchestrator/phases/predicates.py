@@ -423,6 +423,15 @@ def freeze_predicate_inputs(
                 rb_state.get("unavailable_note") or ""
             )
 
+    # keep 物化结论。与 rollback-N 同形：产出方是 keep.execute 落的
+    # state/kept-N.json，DECIDE 迁移门据此等树转正完成（账面 keep 而树还挂着
+    # 未提交改动的形态不放进下一轮或终局）。放在 freeze 而非协调器注入——同
+    # 上，replay 可离线复算
+    kept_state = _json_or_none(run_dir / "state" / f"kept-{round_no}.json")
+    inputs["keep_state_present"] = kept_state is not None
+    if kept_state is not None:
+        inputs["keep_materialized"] = bool(kept_state.get("executed"))
+
     # EV-2 本轮 golden 复测产物。与基线侧同构：精度底座要前后两轮对比才有意义，
     # 只有基线一侧无法判定精度是否保持。
     round_acc = round_dir / "e2e" / "accuracy"
@@ -1090,6 +1099,8 @@ def _decide(inputs: dict[str, Any]) -> Decision | None:
         "DE-1": verdict is not None,
         "DE-2": bool(inputs.get("directive_executed", True)),
         "DE-3": verdict is not None and verdict != "blocked",
+        # keep 物化门：directive 非 keep 时恒真（不拦），keep 时看树是否已转正
+        "DE-4": directive != "keep" or bool(inputs.get("keep_materialized")),
     }
     if verdict is None:
         return None  # 判定尚未执行
@@ -1110,6 +1121,11 @@ def _decide(inputs: dict[str, Any]) -> Decision | None:
     # 待回退：先走 ROLLBACK，回来后再按 verdict 路由
     if directive == "rollback" and not inputs.get("rollback_done"):
         return _decision(ROLLBACK, ExitReason.ROLLBACK_CONTINUE, gates, inputs)
+    # 待物化：keep 判定的树转正未毕。上界＝下一轮 freeze / op.baseline 脏树前置
+    # 之前、终局＝CLOSE 落账之前——两条路都要等 keep.execute 完成。返回 None
+    # 停在本阶段，规划器会派 keep.execute；物化失败时门恒关，按失败熔断停泊
+    if directive == "keep" and not inputs.get("keep_materialized"):
+        return None
     if verdict.startswith("stop_") or verdict.startswith("rollback_then_stop"):
         reason = verdict.replace("rollback_then_", "")
         return _decision(CLOSE, reason, gates, inputs)
