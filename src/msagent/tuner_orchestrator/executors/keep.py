@@ -14,12 +14,14 @@ op.baseline 即被拦）。与 EV-5 / RD-4 同族：边界处状态不落地。
    纪律），提交来路不明的脏文件违背本刀「只物化自己判定过的改动」。commit
    message 是 provenance 全链（run / 模型 / 算子 / 轮号 / 双级读数 / golden /
    code-id / verdict 引用）——手工正账走同一格式，两边互为 dry-run。
-2. **``state/kept-<轮>.json``**——物化完成标记。DECIDE 迁移门
-   （``keep_materialized``）的输入，与 ``rollback-<轮>.json`` 对称；物化
-   失败不落盘，迁移门恒假停在 DECIDE，不把「账面已 keep 而树还挂着改动」
-   的形态放去下一轮或终局。标记先于账本与生效态落盘，首跑在后两步上被
-   异常打穿时，重派从幂等入口按标记里的 committed 明细校验并补齐（见
-   :func:`_resume_or_idempotent`）——不把中断的物化留成半账。
+2. **``state/kept-<轮>.json``**——物化记录，DECIDE 迁移门
+   （``keep_materialized``）的输入。**两阶段落盘**：commit 毕先落占位
+   （``executed: false``），账本与生效态改写毕才翻真（``executed: true``）
+   ——DECIDE 的判定只吃冻结注入、不看任务行成败，打穿发生在翻真之前时，
+   同 tick 步 5 的再冻结读到假、迁移门拦下停泊，重派由幂等入口按
+   committed 明细验树补齐并翻真（见 :func:`_resume_or_idempotent`）。与
+   ``rollback-<轮>.json``（落盘即完成）不同，这半步之差正是 keep 与回退
+   的结构差异：不把中断的物化留成半账，也不放半账过门。
 3. **``state/kept_ops.json``**——正面资产账本（``rejected_ops.json`` 的正面
    版）：commit sha＋双级读数＋文件指纹。纯 provenance 注解、零控制流；唯一
    附加动作＝文件名面交集检查——轮 keep 撞上账内条目覆盖的文件时旧条目记
@@ -76,9 +78,9 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     入：``context.task.params`` 支持 ``round_no``（判定轮号）、``repo_dir``（树根
     列表；缺省取 ``editable_trees``，与回退的恢复面同一口径）。出：成功时把
-    keep 判定的改动转正并落三份记录（kept-<轮>/kept_ops/生效态指针）；判定轮
-    的 ``state/verdict-<轮>.json`` 缺席或 directive 非 keep 时拒收——本动作
-    物化的是判定结论，结论不存在不物化。
+    keep 判定的改动转正并落齐三份记录（kept-<轮> 占位先落、末步翻真/
+    kept_ops/生效态指针）；判定轮的 ``state/verdict-<轮>.json`` 缺席或
+    directive 非 keep 时拒收——本动作物化的是判定结论，结论不存在不物化。
     """
     params: dict[str, Any] = context.task.params
     round_no = int(params.get("round_no") or context.task.round_no or 0)
@@ -111,9 +113,9 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
 
     # 物化幂等：同轮已物化过（kept-<轮>.json 在）则按首跑记录收口，不重复
-    # commit——重跑的入口是失败重派或手术后 resume，树已干净。首跑可能在标记
-    # 落盘后被异常打穿（第三/四步没跑完），故入口还要校验账本与生效态是否随
-    # 首跑落齐，缺则按记录补齐
+    # commit——重跑的入口是失败重派或手术后 resume，树已干净。记录可能停在
+    # 占位（executed=false，首跑在翻真之前被打穿），也可能已是真值——一律按
+    # 记录校验后两步，已齐收口、缺则补齐翻真
     kept_path = deps.run_dir / "state" / f"kept-{round_no}.json"
     kept_record = _json_or_none(kept_path)
     if kept_record is not None:
@@ -176,18 +178,18 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     steps["committed"] = [f"{item['tree']} → {item['head'][:12]}" for item in committed]
 
-    # 第二步：kept-<轮>.json 物化标记（迁移门输入）。先于账本与生效态落盘——
-    # 标记在，后两步被打穿时的重派才能从幂等入口按记录校验补齐（committed
-    # 明细就是补齐输入）；标记不在则无从补齐、重走完整物化
-    _atomic_write_json(
-        kept_path,
-        {
-            "round": round_no,
-            "executed": True,
-            "committed": committed,
-            "steps": steps,
-        },
-    )
+    # 第二步：kept-<轮>.json 物化记录（迁移门输入）——占位先落。门读的正是
+    # executed 键（freeze 里 bool(kept.get("executed"))）：占位在场、后两步
+    # 被打穿时，同 tick 步 5 的再冻结读到假，DECIDE 不放行（判定只吃注入、
+    # 不看任务行成败），停泊后重派才能从幂等入口按 committed 明细补齐翻真；
+    # 占位不落则无从补齐、重走完整物化
+    kept_record: dict[str, Any] = {
+        "round": round_no,
+        "executed": False,
+        "committed": committed,
+        "steps": steps,
+    }
+    _atomic_write_json(kept_path, kept_record)
 
     # 第三步：正面资产账本（rejected_ops 的正面版；纯 provenance，零控制流）
     steps["kept_ops"] = _append_kept_ops(deps, round_no, committed, provenance)
@@ -196,6 +198,10 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 照抄现有记录（物化只改代码态）。不改则下一轮对账按「账本记带 diff 的态
     # vs 实际干净树」误判 rebuildable，触发一次不必要的错恢复
     _rewrite_effective_state(deps, round_no, committed, provenance)
+
+    # 第五步：翻真。占位在场期间迁移门读到的恒是假，真值只在账本与生效态都
+    # 落齐之后出现——半账永远过不了门，这是两阶段的全部意义
+    _mark_executed(deps, round_no, kept_record)
 
     return succeeded(
         metrics={
@@ -213,19 +219,24 @@ def _resume_or_idempotent(
     verdict: dict[str, Any],
     kept_record: dict[str, Any],
 ) -> TaskResult:
-    """幂等入口的校验补齐：标记在场时按记录判后两步，已齐收口、缺则补齐。
+    """幂等入口的校验补齐：记录在场时按记录判后两步，已齐收口、缺则补齐。
 
-    为什么要校验而不只看标记在不在：标记先于账本与生效态落盘，首跑可能在
-    标记落盘后被异常打穿（IO 异常直穿 executor）——若入口按「标记在即收口」，
-    第三/四步永久缺席，生效态账本停在转正前的旧记录上，下一轮对账把「账本记
-    带 diff 的态 vs 实际干净树」误判 rebuildable——恰是第四件要防的实害在它
-    自己的失败窗口内仍然发生。三个形态分别对待：
+    为什么要校验而不只看记录在不在：记录先以占位（``executed: false``）
+    落盘、翻真在后，首跑可能在占位落下后被异常打穿（IO 异常直穿 executor）
+    ——若入口按「记录在即收口」，第三/四步永久缺席，生效态账本停在转正前
+    的旧记录上，下一轮对账把「账本记带 diff 的态 vs 实际干净树」误判
+    rebuildable——恰是第四件要防的实害在它自己的失败窗口内仍然发生。
+    ``executed`` 键就是物化进度，各形态分别对待：
 
-    * 生效态已在本轮 keep 的转正 HEAD 上、或已被更晚轮次推进（更晚轮次只能
-      在本轮物化毕之后出现）——后两步已齐，纯幂等收口；
-    * 生效态落后（尚无记录、或停在本轮之前）——首跑中断的补齐窗口：先验各
-      树 HEAD 仍在转正记录上（树被外部动了就停手，别把陈旧指针写进生效态），
-      再补账本与生效态改写；
+    * 真值且生效态已齐（或已被更晚轮次推进——更晚轮次只能在本轮物化毕
+      之后出现）——后两步已落，纯幂等收口；
+    * 占位但生效态已在本轮转正 HEAD 上——物化在翻真之前被打穿，账本与
+      生效态已齐、只欠真值键：补翻真收口，不重跑任何一步；
+    * 占位且生效态落后——首跑中断的补齐窗口：先验各树 HEAD 仍在转正记录
+      上（树被外部动了就停手，别把陈旧指针写进生效态），再补账本与生效态
+      改写、翻真；
+    * 占位却见更晚轮次的生效态——轮次史与记录矛盾（更晚轮次以本轮翻真为
+      先决），必有一方被外部改过，如实报错交人工，不走补齐；
     * committed 明细形态异常——无从校验补齐，如实报错交人工，不猜。
     """
     committed = kept_record.get("committed")
@@ -233,7 +244,10 @@ def _resume_or_idempotent(
         not isinstance(committed, list)
         or not committed
         or not all(
-            isinstance(item, dict) and item.get("tree") and item.get("head")
+            isinstance(item, dict)
+            and item.get("tree")
+            and item.get("head")
+            and isinstance(item.get("files"), list)
             for item in committed
         )
     ):
@@ -243,20 +257,54 @@ def _resume_or_idempotent(
             "msagent-tuner 转正提交再继续",
             ERROR_ENVIRONMENT,
         )
+    executed = bool(kept_record.get("executed"))
     keep_state_id = f"effective-r{round_no:03d}-keep"
     existing = EffectiveState.read(deps.run_dir)
-    if existing is not None and (
-        existing.round_no > round_no
-        or (
-            existing.state_id == keep_state_id
-            and str(existing.source.get("commit")) == str(committed[0].get("head"))
-        )
-    ):
+    if existing is not None and existing.round_no > round_no:
+        if not executed:
+            return failed(
+                f"state/kept-{round_no}.json 还是占位（executed=false），生效态"
+                f"却已推进到第 {existing.round_no} 轮——轮次史以本轮翻真为先决，"
+                "物化记录与生效态必有一方被外部改过；先核 state/kept-"
+                f"{round_no}.json 与 state/effective_state.json 再继续",
+                ERROR_ENVIRONMENT,
+            )
         return succeeded(
             metrics={
                 "keep_materialized": True,
                 "steps": {
-                    "idempotent": f"state/kept-{round_no}.json 已在，按首跑记录收口"
+                    "idempotent": (
+                        f"state/kept-{round_no}.json 已在，生效态已由更晚轮次"
+                        "推进——按首跑记录收口"
+                    ),
+                },
+            }
+        )
+    if existing is not None and (
+        existing.state_id == keep_state_id
+        and str(existing.source.get("commit")) == str(committed[0].get("head"))
+    ):
+        if executed:
+            return succeeded(
+                metrics={
+                    "keep_materialized": True,
+                    "steps": {
+                        "idempotent": f"state/kept-{round_no}.json 已在，按首跑记录收口"
+                    },
+                }
+            )
+        # 占位在场而生效态已齐：物化在翻真之前被打穿，账面只欠真值键——补翻真
+        # 即完整收口，不重跑任何一步
+        _mark_executed(deps, round_no, kept_record)
+        return succeeded(
+            metrics={
+                "keep_materialized": True,
+                "committed": {item["tree"]: item["head"] for item in committed},
+                "steps": {
+                    "resumed": (
+                        f"账本与生效态已齐、只差标记翻真——按 kept-{round_no}.json "
+                        "补齐收口"
+                    ),
                 },
             }
         )
@@ -274,17 +322,41 @@ def _resume_or_idempotent(
     provenance = _provenance(deps, round_no, verdict)
     note = _append_kept_ops(deps, round_no, committed, provenance)
     _rewrite_effective_state(deps, round_no, committed, provenance)
+    if executed:
+        # 真值在场而生效态落后：后两步不是被打穿的——是落齐之后被外部动了，
+        # 按记录重建（同输入重建），但读的人需要知道这不是正常的补齐窗口
+        resumed_note = (
+            f"生效态落后于已翻真的物化记录，按 kept-{round_no}.json 重建账本与生效态"
+        )
+    else:
+        _mark_executed(deps, round_no, kept_record)
+        resumed_note = (
+            f"首跑物化在占位标记后中断，按 kept-{round_no}.json 补齐账本与生效态并翻真"
+        )
     return succeeded(
         metrics={
             "keep_materialized": True,
             "committed": {item["tree"]: item["head"] for item in committed},
             "op": provenance["op"] or "",
             "steps": {
-                "resumed": f"首跑物化在标记后中断，按 kept-{round_no}.json 补齐账本与生效态",
+                "resumed": resumed_note,
                 "kept_ops": note,
             },
         }
     )
+
+
+def _mark_executed(
+    deps: ExecutorDeps, round_no: int, kept_record: dict[str, Any]
+) -> None:
+    """把占位物化记录翻真（``executed: true``）并落盘。
+
+    单独成步（而非并进第三/四步）是因为它是物化序列的收口笔：真值只在账本
+    与生效态都落齐之后出现，迁移门（``keep_materialized``）自此才放行；单成
+    函数也让「翻真之前被打穿」的重派形态可测——幂等入口按记录找到此步即收口。
+    """
+    kept_record["executed"] = True
+    _atomic_write_json(deps.run_dir / "state" / f"kept-{round_no}.json", kept_record)
 
 
 def _targets(deps: ExecutorDeps, params: dict[str, Any]) -> list[str]:

@@ -465,12 +465,13 @@ def test_rerun_keeps_the_first_commit_and_closes_by_record(deps, repo):
 
 
 def test_a_redispatch_completes_steps_interrupted_after_the_marker(deps, repo, monkeypatch):
-    """首跑在标记落盘后被异常打穿（第三/四步缺席）——重派命中幂等入口时按
-    committed 明细校验并补齐，不留「半账」。
+    """首跑在占位标记落盘后被异常打穿（第三/四步缺席）——重派命中幂等入口
+    时按 committed 明细校验并补齐、翻真，不留「半账」。
 
     打穿窗口的实害：生效态账本停在转正前的旧记录上，下一轮对账把「账本记带
     diff 的态 vs 实际干净树」误判 rebuildable——恰是第四件要防的错在它自己的
-    失败窗口内复发。补齐后账本与生效态必须与一次跑完同形。
+    失败窗口内复发。补齐后账本与生效态必须与一次跑完同形，且占位翻真——
+    迁移门自此才放行。
     """
     _setup_round(deps, repo, 6)
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
@@ -484,7 +485,11 @@ def test_a_redispatch_completes_steps_interrupted_after_the_marker(deps, repo, m
     monkeypatch.undo()
     head1 = _head(repo)
     state_dir = Path(deps.run_dir) / "state"
-    assert (state_dir / "kept-6.json").is_file(), "标记先落——重派的补齐输入"
+    assert (state_dir / "kept-6.json").is_file(), "占位先落——重派的补齐输入"
+    assert (
+        json.loads((state_dir / "kept-6.json").read_text(encoding="utf-8"))["executed"]
+        is False
+    ), "两阶段：打穿窗口内迁移门读到的必须是假"
     assert not (state_dir / "kept_ops.json").exists()
     assert not (state_dir / "effective_state.json").exists()
 
@@ -499,6 +504,10 @@ def test_a_redispatch_completes_steps_interrupted_after_the_marker(deps, repo, m
     effective = EffectiveState.read(Path(deps.run_dir))
     assert effective.state_id == "effective-r006-keep"
     assert effective.source["commit"] == head1
+    assert (
+        json.loads((state_dir / "kept-6.json").read_text(encoding="utf-8"))["executed"]
+        is True
+    ), "补齐毕翻真"
 
 
 def test_a_resume_refuses_when_the_tree_moved_after_the_interruption(deps, repo, monkeypatch):
@@ -528,6 +537,10 @@ def test_a_resume_refuses_when_the_tree_moved_after_the_interruption(deps, repo,
     state_dir = Path(deps.run_dir) / "state"
     assert not (state_dir / "kept_ops.json").exists()
     assert not (state_dir / "effective_state.json").exists()
+    assert (
+        json.loads((state_dir / "kept-6.json").read_text(encoding="utf-8"))["executed"]
+        is False
+    ), "拒收不翻真——占位留在场，现场原形态交人工"
 
 
 def test_a_resume_refuses_a_marker_without_committed_details(deps, repo):
@@ -544,6 +557,134 @@ def test_a_resume_refuses_a_marker_without_committed_details(deps, repo):
     assert result.error_class == ERROR_ENVIRONMENT
     assert "committed 明细" in result.error
     assert not (Path(deps.run_dir) / "state" / "kept_ops.json").exists()
+
+
+def test_a_resume_refuses_committed_details_without_file_digests(deps, repo):
+    """committed 明细带 tree/head 而缺 files 指纹——账本补齐（文件名面交集
+    检查）要用它，半构造记录无从补账，判形拒收不猜。"""
+    _setup_round(deps, repo, 6)
+    (Path(deps.run_dir) / "state" / "kept-6.json").write_text(
+        json.dumps(
+            {
+                "round": 6,
+                "executed": True,
+                "committed": [{"tree": str(repo), "head": "0" * 40}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = _keep(deps, repo)
+
+    assert not result.ok
+    assert result.error_class == ERROR_ENVIRONMENT
+    assert "committed 明细" in result.error
+
+
+def test_a_redispatch_completes_after_an_interruption_before_the_flag_flip(
+    deps, repo, monkeypatch
+):
+    """第四步（生效态改写）被打穿——账本已落、占位在场，重派补齐生效态并
+    翻真；账本同键替换天然幂等，补齐后与一次跑完同形。"""
+    _setup_round(deps, repo, 6)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+
+    def punched(*args, **kwargs):
+        raise OSError("simulated punch-through before the flag flip")
+
+    monkeypatch.setattr(keep, "_rewrite_effective_state", punched)
+    with pytest.raises(OSError):
+        _keep(deps, repo)
+    monkeypatch.undo()
+    head1 = _head(repo)
+    state_dir = Path(deps.run_dir) / "state"
+    assert (
+        json.loads((state_dir / "kept-6.json").read_text(encoding="utf-8"))["executed"]
+        is False
+    )
+    assert (state_dir / "kept_ops.json").is_file(), "账本先于生效态落盘"
+    assert not (state_dir / "effective_state.json").exists()
+
+    resumed = _keep(deps, repo)
+
+    assert resumed.ok, resumed.error
+    assert "resumed" in resumed.metrics["steps"]
+    assert _head(repo) == head1
+    ledger = json.loads((state_dir / "kept_ops.json").read_text(encoding="utf-8"))
+    assert ledger["Cast"]["round"] == 6
+    effective = EffectiveState.read(Path(deps.run_dir))
+    assert effective.state_id == "effective-r006-keep"
+    assert effective.source["commit"] == head1
+    assert (
+        json.loads((state_dir / "kept-6.json").read_text(encoding="utf-8"))["executed"]
+        is True
+    )
+
+
+def test_a_redispatch_only_flips_the_flag_when_the_rest_is_in_place(
+    deps, repo, monkeypatch
+):
+    """翻真这一步本身被打穿——账本与生效态已齐、只欠真值键：重派不得重做
+    任何一步，只补翻真即收口。"""
+    _setup_round(deps, repo, 6)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+
+    def punched(*args, **kwargs):
+        raise OSError("simulated punch-through at the flag flip")
+
+    monkeypatch.setattr(keep, "_mark_executed", punched)
+    with pytest.raises(OSError):
+        _keep(deps, repo)
+    monkeypatch.undo()
+    head1 = _head(repo)
+    state_dir = Path(deps.run_dir) / "state"
+    assert (
+        json.loads((state_dir / "kept-6.json").read_text(encoding="utf-8"))["executed"]
+        is False
+    )
+    ledger_before = (state_dir / "kept_ops.json").read_text(encoding="utf-8")
+    eff_before = (state_dir / "effective_state.json").read_text(encoding="utf-8")
+
+    resumed = _keep(deps, repo)
+
+    assert resumed.ok, resumed.error
+    assert "resumed" in resumed.metrics["steps"]
+    assert "只差标记翻真" in resumed.metrics["steps"]["resumed"]
+    assert _head(repo) == head1
+    assert (state_dir / "kept_ops.json").read_text(encoding="utf-8") == ledger_before
+    assert (state_dir / "effective_state.json").read_text(encoding="utf-8") == eff_before
+    assert (
+        json.loads((state_dir / "kept-6.json").read_text(encoding="utf-8"))["executed"]
+        is True
+    )
+
+
+def test_a_resume_refuses_a_placeholder_against_a_later_effective_state(deps, repo):
+    """占位记录与更晚轮次的生效态并存＝轮次史与记录矛盾（更晚轮次以本轮
+    翻真为先决）——如实报错交人工，不走补齐：补齐会把更晚的生效态倒写回
+    本轮，静默抹掉一轮进展。"""
+    _setup_round(deps, repo, 6)
+    (Path(deps.run_dir) / "state" / "kept-6.json").write_text(
+        json.dumps(
+            {
+                "round": 6,
+                "executed": False,
+                "committed": [
+                    {"tree": str(repo), "head": "0" * 40, "files": ["kernel.py@abc"]}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    EffectiveState.build(7, action="keep", repo=str(repo), commit="f" * 40).write(
+        Path(deps.run_dir)
+    )
+
+    result = _keep(deps, repo)
+
+    assert not result.ok
+    assert result.error_class == ERROR_ENVIRONMENT
+    assert "必有一方被外部改过" in result.error
 
 
 def test_refuses_without_a_verdict(deps, repo):
@@ -650,6 +791,15 @@ def test_freeze_reads_materialization_from_the_artifact(tmp_path):
     bare = freeze_predicate_inputs(run_dir, pm.DECIDE, 6)
     assert bare["keep_state_present"] is False
     assert "keep_materialized" not in bare
+
+    # 两阶段：占位（executed=false）注入假——物化在途，迁移门照拦；翻真后
+    # 才注入真。门放行的是「物化完成」，不是「物化开跑」
+    (run_dir / "state" / "kept-6.json").write_text(
+        json.dumps({"round": 6, "executed": False}), encoding="utf-8"
+    )
+    placeholder = freeze_predicate_inputs(run_dir, pm.DECIDE, 6)
+    assert placeholder["keep_state_present"] is True
+    assert placeholder["keep_materialized"] is False
 
     (run_dir / "state" / "kept-6.json").write_text(
         json.dumps({"round": 6, "executed": True}), encoding="utf-8"
