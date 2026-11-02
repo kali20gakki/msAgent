@@ -221,8 +221,15 @@ class ReferenceCompleter(Completer):
         fragment = self._fragment_hint or ""
         type_filter = self._type_hint
 
-        if candidates := self._get_path_fragment_candidates(fragment, type_filter):
+        candidates = self._get_path_fragment_candidates(fragment, type_filter)
+        if candidates:
             return candidates
+        if candidates is not None and fragment.startswith(("/", "~")):
+            # 挂点/家前缀的目录已解析成功、无命中＝真无命中：不回落全库
+            # fuzzy——否则 @/us（挂点目录无 us 项时）会静默收到一批工作
+            # 目录相对路径，显式意图被替换。相对前缀保持 fuzzy 救拼错
+            # （既有体验不动）
+            return []
 
         if "/" not in fragment and len(fragment) < 3:
             return self._filter_candidates(self._get_top_level_paths(), type_filter)
@@ -298,15 +305,18 @@ class ReferenceCompleter(Completer):
         self,
         fragment: str,
         type_filter: RefType | None,
-    ) -> list[str]:
+    ) -> list[str] | None:
+        """显式目录前缀的候选。返回 ``None``＝前缀不可解析（未表达目录意图，
+        调用方可按普通片段处理）；``[]``＝目录已解析、无命中（真无命中）。
+        """
         split_fragment = self._split_path_fragment(fragment)
         if split_fragment is None:
-            return []
+            return None
 
         directory_fragment, name_prefix = split_fragment
         resolved_directory = self._resolve_directory(directory_fragment)
         if resolved_directory is None or not resolved_directory.is_dir():
-            return []
+            return None
 
         prefix_lower = name_prefix.lower()
         candidates: list[str] = []
@@ -331,6 +341,8 @@ class ReferenceCompleter(Completer):
                 if len(candidates) >= self._cache_limit:
                     break
         except OSError:
+            # 目录已定位、读取失败：按「已解析、无命中」处理（不回落
+            # fuzzy），目录不可读不改变用户表达的目录意图
             return []
 
         return candidates
@@ -347,6 +359,13 @@ class ReferenceCompleter(Completer):
         path_fragment = Path(fragment)
         directory_fragment = str(path_fragment.parent)
         name_prefix = path_fragment.name
+
+        if directory_fragment in ("\\", "/"):
+            # Windows 下 Path("/us").parent 的 str 是 '\\'（POSIX 是 '/'）——
+            # 挂点根统一归 '/：_resolve_directory 的 Path("/") 在 Windows 解析为
+            # 当前盘根、与 POSIX 文件系统根语义对应；归一前 '\\' 无消费分支，
+            # 绝对挂点输入会漏进 fuzzy 全库相对补全（跨平台盲实锤）
+            directory_fragment = "/"
 
         if directory_fragment == ".":
             if fragment.startswith("./"):

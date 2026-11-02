@@ -75,7 +75,14 @@ async def test_reference_completer_supports_absolute_root_prefix_completion() ->
 
     # Cross-platform sanity: completion should either be empty or absolute-path-style.
     normalized = {completion.replace("\\", "/") for completion in completions}
-    assert all(item.startswith("/") for item in normalized)
+
+    def _is_absolute_path(item: str) -> bool:
+        # POSIX 挂点（/…）与 Windows 盘符（D:/…）两形态
+        return item.startswith("/") or (
+            len(item) > 2 and item[0].isalpha() and item[1] == ":" and item[2] == "/"
+        )
+
+    assert all(_is_absolute_path(item) for item in normalized)
 
 
 @pytest.mark.asyncio

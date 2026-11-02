@@ -284,6 +284,13 @@ def test_cli_stdout_matches_output_file(make_run, tmp_path):
         check=False,
         capture_output=True,
         text=True,
+        # 父进程 pytest 以 -X utf8 跑、subprocess text=True 默认随之 UTF-8；
+        # 子进程（无 -X utf8）在 Windows 输出走 locale（GBK）——错配会炸
+        # reader 线程、stdout 成 None，曾伪装成「stdout 不可捕获」静默 skip
+        # （假 skip 实锤）。encoding="locale" 让两侧对齐：Windows＝GBK、
+        # Linux＝UTF-8；中文断言面必须解出真值（utf-8+replace 会 mojibake）
+        encoding="locale",
+        errors="replace",
         timeout=120,
     )
     assert proc.returncode == 0
@@ -327,6 +334,11 @@ def test_cli_reports_clear_error_when_package_missing(make_run):
         check=False,
         capture_output=True,
         text=True,
+        # 同 stdout 用例：-S -E 子进程在 Windows 输出走 locale（GBK），父进程
+        # -X utf8 默认错配会炸 reader 线程、stderr 整体成 None（本测试败因
+        # 实锤）；encoding="locale" 两侧对齐、断言面（纯 ASCII）双平台一致
+        encoding="locale",
+        errors="replace",
         timeout=120,
     )
     assert proc.returncode != 0

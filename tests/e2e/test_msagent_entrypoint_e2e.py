@@ -119,7 +119,9 @@ def test_entrypoint_blocks_legacy_global_home_but_allows_help(tmp_path: Path) ->
     blocked = _run_msagent("config", "--show", cwd=tmp_path, env=env)
     output = _normalize_terminal_output(blocked.stdout + blocked.stderr)
     assert blocked.returncode != 0
-    assert str(home.resolve()) in output
+    # 文案按行宽折行：长路径会被腰斩成两行（Windows tmp 目录名长必现），
+    # 折叠全部空白后再比对——「目录完整出现在输出里」的语义不变
+    assert str(home.resolve()) in re.sub(r"\s+", "", output)
     assert "msAgent 启动已中止：检测到不兼容的旧版配置目录" in output
     assert "新版改为统一使用全局目录" in output
     assert "配置只需设置一次" in output
