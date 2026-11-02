@@ -586,6 +586,99 @@ def test_profile_plans_then_collects_each_load(tmp_path):
     assert planned[0].params["load"]["name"] == "prefill_2048"
 
 
+def test_profile_ensures_service_before_first_collect(tmp_path):
+    """[1407] 实锤形态：服务不在时进 PROFILE 采集——先派 service.start、
+    下 tick 才轮到 collect（顺序钉）。
+
+    采集打在推理服务上：服务不在时 collect 不报「服务未运行」，只会以
+    「服务返回 0」连败熔断收场。rollback 收口释放服务（[1387]）、[1382]
+    continue 直送 PROFILE 重采集即此形态，而派发链此前零 service 前置。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    dead = {"service_healthy": False, "serve_pid_present": False}
+
+    # 服务不活也不拦 cleanup/plan：纯本地操作不打服务，前置只护采集
+    context = make_plan_context(tmp_path, pm.PROFILE, inputs=dead)
+    assert kinds_of(handlers.plan_tasks(context)) == ["profile.cleanup"]
+    context.store.close()
+
+    plan_path = run_dir / "round-1" / "profiling" / "plan.json"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_text(json.dumps({"loads": [{"name": "decode_128"}]}), encoding="utf-8")
+
+    # cleanup/plan 已毕、服务不在：本 tick 派的是 service.start 而非 collect
+    context = make_plan_context(
+        tmp_path,
+        pm.PROFILE,
+        done=[("profile.cleanup", 1), ("profile.plan", 1)],
+        inputs=dead,
+    )
+    tasks = handlers.plan_tasks(context)
+    context.store.close()
+    assert kinds_of(tasks) == ["service.start"]
+    # 参数面同 BASELINE（resolved/health_timeout_sec/reuse_running 复用在位服务）
+    assert tasks[0].params["reuse_running"] is True
+    assert tasks[0].params["resolved"] == RESOLVED
+    assert tasks[0].params["health_timeout_sec"] > 0
+    assert set(tasks[0].requires_resources) == {"service", "port"}
+    assert "service_lifecycle" in tasks[0].side_effects
+
+    # start 已毕、服务在位：下 tick 才派 collect——顺序闭环
+    context = make_plan_context(
+        tmp_path,
+        pm.PROFILE,
+        done=[("profile.cleanup", 1), ("profile.plan", 1), ("service.start", 1)],
+    )
+    tasks = handlers.plan_tasks(context)
+    context.store.close()
+    assert kinds_of(tasks) == ["profile.collect"]
+    assert tasks[0].params["load"]["name"] == "decode_128"
+
+
+def test_profile_with_live_service_collects_without_restart(tmp_path):
+    """服在位 → 直接派 collect、不派 service.start（复用钉）。
+
+    重起会使采集口径偏离基线口径，复用在位服务的语义在 PROFILE 侧同款。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    plan_path = run_dir / "round-1" / "profiling" / "plan.json"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_text(json.dumps({"loads": [{"name": "decode_128"}]}), encoding="utf-8")
+    context = make_plan_context(
+        tmp_path,
+        pm.PROFILE,
+        done=[("profile.cleanup", 1), ("profile.plan", 1)],
+        inputs={"service_healthy": True, "serve_pid_present": True},
+    )
+    tasks = handlers.plan_tasks(context)
+    context.store.close()
+    assert kinds_of(tasks) == ["profile.collect"]
+
+
+def test_profile_start_quota_exhausted_still_dispatches_collect(tmp_path):
+    """start 额度耗尽 → 不再派 start、collect 照旧派（交熔断收口钉）。
+
+    不新造门禁：连败由 3-strike 熔断收口（[1407] 实弹已验熔断面正常）。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    plan_path = run_dir / "round-1" / "profiling" / "plan.json"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_text(json.dumps({"loads": [{"name": "decode_128"}]}), encoding="utf-8")
+    context = make_plan_context(
+        tmp_path,
+        pm.PROFILE,
+        done=[
+            ("profile.cleanup", 1),
+            ("profile.plan", 1),
+            ("service.start", handlers.MAX_SERVICE_STARTS),
+        ],
+        inputs={"service_healthy": False, "serve_pid_present": False},
+    )
+    tasks = handlers.plan_tasks(context)
+    context.store.close()
+    assert kinds_of(tasks) == ["profile.collect"]
+
+
 def test_profile_validates_as_last_step(tmp_path):
     """两个负载都采集并解析后校验交付件——校验是本阶段末位，清理已前移到队首。"""
     run_dir = tmp_path / "tuner-demo"

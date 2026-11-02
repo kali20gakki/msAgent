@@ -415,6 +415,17 @@ def _profile(context: PlanContext) -> list[Task]:
     loads = _planned_loads(context)
     collected = context.count("profile.collect")
     if collected < len(loads):
+        # 采集打在推理服务上：服务不在时 collect 不会报"服务未运行"，只会以
+        # 「服务返回 0」连败熔断收场（[1407] 实锤——rollback 收口释放了服务
+        # [1387]、[1382] continue 又直送 PROFILE 重采集，而本派发链原本零
+        # service 前置；服务存活事实的消费面此前只有 BASELINE 与 E2E 两处）。
+        # 先确保存活再派采集，与 OT 侧 op.baseline/op.msopprof 同款：restart
+        # 单独成 tick，成功后下 tick 重派 collect；额度耗尽不新造门禁——
+        # collect 照旧派、由 3-strike 熔断收口（本坑实弹已验熔断面正常）。
+        # cleanup/plan 在本块之前，不受服务前置影响（纯本地操作不打服务）
+        restart = _ensure_service(context)
+        if restart is not None:
+            return [restart]
         load = loads[collected]
         return [
             context.task(
