@@ -75,6 +75,40 @@ PINGPONG_LIMIT = 3
 # 数应为 0；出现积压说明执行被反复挡回（资源长期不可得等），继续排只会无界增长。
 MAX_QUEUED_PER_KIND = 2
 
+# 【retest 作废集】重测可比性所依赖的测量与判定记录（kind 白名单，分两侧）。
+# 语义原则是"两侧同窗"：只作废复测侧，新读数除以旧基线——分母还是污染时代的尺
+# （27B 基线三轮 4.71/32.89/68.11 相差 14 倍的教训）；只作废基线侧，复测侧的
+# 旧成功行顶住派发门，E2E 一步都不重跑。
+# 基线侧取**全轮**而非当轮：它只服务于派发层幂等复用面——规划面的 done 键控带
+# (阶段, 轮)，重走发生在停泊轮号上本就看不见别的轮的行；但 make_idempotency_key
+# 只哈希 kind+params，三轮 perf/快照/汇总/摘要的参数与初测逐位相同，不翻态就会被
+# 原样复用，重测等于没发生。service.start 不在其中：side_effects 任务派发层不复
+# 用，启动额度按 count_since_code 记账本就该延续；bench.golden 亦不在（精度底座
+# 不随宿主负载漂移，重测处方明令排除）。
+RETEST_BASELINE_KINDS = frozenset(
+    {"bench.perf", "env.snapshot", "bench.aggregate", "report.baseline_summary"}
+)
+# 复测侧取**停泊轮**——规划面与复用面都要：旧成功行既顶住 E2E 的派发门（perf 计
+# 数、快照 done、四件 done_by_current_code），也在参数相同时被幂等复用。
+# REDEPLOY 的执行行同轮作废（配合产物文件退役，否则双产出方守卫直接拒执行）；
+# DECIDE 的 evaluate 行作废即「reflux 无效证」的闭合：非交接阶段 tick 先规划派发
+# 后判定，evaluate 重派覆写 verdict 之后，路由才读得到新结论。
+RETEST_ROUND_KINDS = frozenset(
+    {
+        "bench.perf",
+        "env.snapshot",
+        "bench.aggregate",
+        "report.golden_compare",
+        "report.projection",
+        "report.round_summary",
+    }
+)
+# 作废标记态。不在 tasks/model.py 的 TASK_STATES 里——那是任务自身生命周期的
+# 状态机（终态不可再变更），本标记是**外来失效事件**，与 op_caliber_reset 绕过
+# 转移表同一性质；行翻此态即退出一切 state='succeeded' 的键控查询，审计账留在
+# 原地（事件流 + 行本身），不靠删除。
+RETEST_INVALIDATED_STATE = "invalidated"
+
 # 子状态机事实里可并入阶段级冻结输入的键。**白名单而非黑名单**：新增一个子状态
 # 事实时默认不外泄，要外泄得显式加进来——反过来会让某天新加的门禁字段悄悄覆盖掉
 # 阶段级的同名值。
@@ -218,6 +252,10 @@ class RunOutcome:
     stop_reason: str
     detail: str = ""
     handoff_phase: str | None = None
+    # blocked 停泊时的阻塞码（其余停法为 None）：CLI 据此把处置指向正确的门——
+    # BLOCKED_ENV 的出路是 retest（resume --unblock 只会回流一圈再停回来），
+    # 产物类阻塞才是 --unblock 的领地
+    blocked_reason: str | None = None
 
 
 class Coordinator:
@@ -319,6 +357,11 @@ class Coordinator:
                     outcome.detail,
                     handoff_phase=(
                         outcome.phase if outcome.stop_reason == "handoff" else None
+                    ),
+                    blocked_reason=(
+                        self.machine.state.blocked_reason
+                        if outcome.stop_reason == "blocked"
+                        else None
                     ),
                 )
         return RunOutcome(
@@ -1938,6 +1981,163 @@ class Coordinator:
         self.machine.unblock(detail=detail)
         self.store.update_run(stop_reason=None)
         self._persist_phase_state()  # noqa: SLF001 - 本方法就是它的公开薄壳
+
+    def retest(self, *, authority: str = "user") -> dict[str, Any]:
+        """BLOCKED_ENV 停泊后的两侧同窗重测（``tuner retest`` 的执行面）。
+
+        入：``authority`` 发起者标识（记入事件账）。出：结果字典——拒绝时
+        ``{"ok": False, "reason", "hint"}``；执行时 ``{"ok": True, "round_no",
+        "invalidated", "baseline_count", "round_count", "retired", "routed_to"}``。
+
+        【病根】判定层的处方承诺「理好现场后重测同一改动」，但测量层纯任务史
+        键控：bench.perf 按 (阶段, 轮, repeat) 计数、汇总与摘要按 done_by_current_code
+        认账、派发层幂等复用按参数哈希**不分轮**——resume 对这些记录一律视而不
+        见地复用，重测永不发生；evaluate 同被键控跳过，旧 verdict 原样顶门，
+        BLOCKED_ENV 停泊没有机器原生的出路。此前的解法是人工手术（0.5B seq 4448
+        / 27B seq 1101 两例 manual_surgery 落账）。本方法把那套手术代码化：作废
+        两侧的测量与判定记录，路由回 BASELINE 让机器重走同一改动。
+
+        【ops 前置·声明不执行】回退补丁不在本方法内，且是**两段时序**：retest
+        前物理树须已回退本轮改动（否则 BASELINE 量的是补丁态代码）；基线测毕、
+        重走到达 REDEPLOY 前须把补丁重贴回树（redeploy.execute 只重编＋重启，
+        要求改动已在树上，它不回退也不贴补丁）。物理树与安装包的核对是 ops
+        领地，控制面替它动手＝越权。
+
+        幂等性是天然的：执行后阶段已是 BASELINE，再调即被合法性门拒；后续再
+        次合法停泊时允许一次新的 retest（那时的作废集按新停泊轮重算）。
+        """
+        state = self.machine.state
+        if state.phase != pm.BLOCKED:
+            return {
+                "ok": False,
+                "reason": f"retest 只在 BLOCKED 停泊态可用，当前阶段是 {state.phase}",
+                "hint": "环境不可比的停泊由判定层给出；运行中的 run 等它停泊，其他诉求走 resume",
+            }
+        if state.blocked_reason != "BLOCKED_ENV":
+            return {
+                "ok": False,
+                "reason": (
+                    "retest 只处理 BLOCKED_ENV（环境不可比）停泊，"
+                    f"本次停泊原因是 {state.blocked_reason or '未记录'}"
+                ),
+                "hint": (
+                    "产物类阻塞走 msagent tuner resume --unblock"
+                    "（门禁报改动时配合 --accept-artifact）"
+                ),
+            }
+        if process.run_process_alive(self.run_dir):
+            return {
+                "ok": False,
+                "reason": "run 进程仍在运行，retest 不得与它并发改控制态",
+                "hint": "先 msagent tuner stop 停掉，停泊窗内再做 retest",
+            }
+        round_no = state.round_no
+        invalidated_rows = self._retest_invalidation_set(round_no)
+        retired = self._retire_redeploy_result(round_no)
+        for row in invalidated_rows:
+            self.store.update_task(row["task_id"], state=RETEST_INVALIDATED_STATE)
+        # 事件账与 manual_surgery 的人工落账同位：谁在何时作废了什么、退役了
+        # 什么、凭什么——事后对账查得到，不靠对照任务表的时间线倒推
+        self.store.append_event(
+            "run_retest",
+            {
+                "authority": authority,
+                "blocked_reason": state.blocked_reason,
+                "round_no": round_no,
+                "invalidated": [
+                    {
+                        "task_id": row["task_id"],
+                        "kind": row["kind"],
+                        "phase": row["phase"],
+                        "round_no": int(row.get("round_no") or 0),
+                    }
+                    for row in invalidated_rows
+                ],
+                "retired": retired,
+                "ops_precondition": (
+                    "回退补丁属 ops 前置，控制面只声明不执行：retest 前物理树须已"
+                    "回退本轮改动（否则 BASELINE 量的是补丁态代码）；基线测毕、"
+                    "重走到达 REDEPLOY 前须把补丁重贴回树——执行器只重编＋重启"
+                    "（要求改动已在树上），它不回退也不贴补丁"
+                ),
+            },
+            phase=pm.BLOCKED,
+            round_no=round_no,
+        )
+        # 路由走 advance 而非 unblock：unblock 回到 blocked_from（E2E_VALIDATE），
+        # 旧 verdict 还在门上，回流一圈照样停回 BLOCKED_ENV；重测要的是回
+        # BASELINE 从头量。BLOCKED→BASELINE 合法迁移，advance 清掉 blocked_*
+        # 三键；落盘三通道与 unblock 同款（BLOCKED 粘性地雷的教训：还原不落
+        # 盘即是每次 resume 都读到 BLOCKED）
+        self.machine.advance(
+            pm.Decision(
+                target=pm.BASELINE,
+                reason="retest",
+                detail=f"BLOCKED_ENV 两侧同窗重测（round-{round_no}）",
+            )
+        )
+        self.store.update_run(stop_reason=None)
+        self._persist_phase_state()
+        baseline_rows = [r for r in invalidated_rows if r.get("phase") == pm.BASELINE]
+        return {
+            "ok": True,
+            "round_no": round_no,
+            "invalidated": [row["task_id"] for row in invalidated_rows],
+            "baseline_count": len(baseline_rows),
+            "round_count": len(invalidated_rows) - len(baseline_rows),
+            "retired": retired,
+            "routed_to": pm.BASELINE,
+        }
+
+    def _retest_invalidation_set(self, round_no: int) -> list[dict[str, Any]]:
+        """入：``round_no`` 停泊轮号。出：须作废的任务行（succeeded 态）。
+
+        白名单而非「两侧全作废」：op.* 行不在内——算子级基线与 run 级基线是
+        两把尺，OT 前推过门靠的就是这些行还在（op_machine 的 OT-1 读的就是它
+        们的产物）；profile.* 行不在内（清理/计划/采集按轮键控，重走时旧轮记
+        录放行）；历史轮的 E2E 行不在内（轮号不同即不同参数域，既不顶停泊轮
+        的门也不参与复用，evaluate 收全轮账还要读它们）；service.start 与
+        bench.golden 的豁免理由见常量处。
+        """
+        rows: list[dict[str, Any]] = []
+        for row in self.store.tasks_by_state("succeeded"):
+            phase = row.get("phase")
+            kind = row.get("kind")
+            if phase == pm.BASELINE and kind in RETEST_BASELINE_KINDS:
+                rows.append(row)  # 全轮：复用面不分轮
+                continue
+            if int(row.get("round_no") or 0) != round_no:
+                continue
+            if phase == pm.E2E_VALIDATE and kind in RETEST_ROUND_KINDS:
+                rows.append(row)
+            elif phase == pm.REDEPLOY and kind == "redeploy.execute":
+                rows.append(row)
+            elif phase == pm.DECIDE and kind == "decide.evaluate":
+                rows.append(row)
+        return rows
+
+    def _retire_redeploy_result(self, round_no: int) -> list[str]:
+        """入：``round_no`` 停泊轮号。出：退役文件的相对路径列表。
+
+        双产出方守卫（执行器拒写已存在的 redeploy_result.json）与回传门
+        （redeploy_result_present 文件门先于 done 检查）都盯着这份文件——不退
+        役它，REDEPLOY 重走时执行器直接拒执行，重贴永远不会发生，E2E 量到的
+        还是旧二进制（假回退事故）。退役到 state/retest-retired/ 留证而非删
+        除；登记库里的旧行随之悬空（缺失不算改动），重跑重登记新摘要。
+        """
+        rel = f"round-{round_no}/redeploy_result.json"
+        src = self.run_dir / rel
+        if not src.exists():
+            return []
+        dest_dir = self.run_dir / "state" / "retest-retired"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        seq = 1
+        dest = dest_dir / f"round-{round_no:03d}-redeploy_result.{seq}.json"
+        while dest.exists():
+            seq += 1
+            dest = dest_dir / f"round-{round_no:03d}-redeploy_result.{seq}.json"
+        src.replace(dest)
+        return [rel]
 
     def accept_artifacts(self, rel_paths: list[str]) -> list[dict[str, Any]]:
         """人工复核后接受产物的当前内容：按现状重登记摘要并记事件。

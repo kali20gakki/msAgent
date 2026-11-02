@@ -98,6 +98,9 @@ def test_parser_registers_all_actions():
     resume_args = parser.parse_args(["tuner", "resume", "/tmp/r", "--unblock"])
     assert (resume_args.tuner_action, resume_args.unblock) == ("resume", True)
 
+    retest_args = parser.parse_args(["tuner", "retest", "/tmp/r"])
+    assert (retest_args.tuner_action, retest_args.run_dir) == ("retest", "/tmp/r")
+
     replay_args = parser.parse_args(["tuner", "replay", "/tmp/r"])
     assert replay_args.tuner_action == "replay"
 
@@ -512,6 +515,59 @@ def test_resume_rejects_run_without_record(tmp_path, capsys):
     # 断言语义不随终端宽度和路径长度漂移
     out = " ".join(capsys.readouterr().out.split())
     assert "没有 run 记录" in out
+
+
+# ---------------------------------------------------------------- retest
+
+
+def seed_parked_run(tmp_path: Path, *, round_no: int = 3, reason: str = "BLOCKED_ENV") -> Path:
+    """入：``tmp_path``、``round_no`` 停泊轮号、``reason`` 阻塞码。
+    出：停在 BLOCKED 的 run 目录（phase.json 带阻塞来源，控制态带游标）。
+
+    阻塞来源只在 phase.json 里（runs 表只存游标）——``_load_phase_state``
+    以控制态的阶段与轮号为准、其余字段取快照，两侧都播才能还原停泊态。
+    """
+    run_dir = seed_run(tmp_path, phase=pm.BLOCKED, round_no=round_no)
+    (run_dir / "state").mkdir(exist_ok=True)
+    (run_dir / "state" / "phase.json").write_text(
+        json.dumps(
+            {
+                "phase": pm.BLOCKED,
+                "round_no": round_no,
+                "blocked_from": pm.DECIDE,
+                "blocked_reason": reason,
+                "blocked_detail": {"detail": f"round-{round_no} 口径不可比"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return run_dir
+
+
+def test_retest_routes_a_blocked_env_park_to_baseline(tmp_path, capsys):
+    """``retest`` 子命令接线：BLOCKED_ENV 停泊作废两侧记录并路由 BASELINE，
+    打印 ops 前置与下一步；再跑一次被合法性门拒绝（幂等双跑的命令行面）。"""
+    run_dir = seed_parked_run(tmp_path)
+    assert dispatch(["tuner", "retest", str(run_dir)]) == 0
+    out = " ".join(capsys.readouterr().out.split())
+    assert pm.BASELINE in out
+    assert "tuner resume" in out
+    assert "ops 前置" in out
+
+    # 幂等双跑：路由后阶段已是 BASELINE，第二次拒绝并指路
+    assert dispatch(["tuner", "retest", str(run_dir)]) == 1
+    out = " ".join(capsys.readouterr().out.split())
+    assert "拒绝重测" in out
+
+
+def test_retest_refuses_runs_parked_for_other_reasons(tmp_path, capsys):
+    """非 BLOCKED_ENV 停泊（产物类阻塞）拒绝 retest 并指路 --unblock——
+    各阻塞码各有各的处置，retest 不作废别人的账。"""
+    run_dir = seed_parked_run(tmp_path, reason="BLOCKED_ROUND_ARTIFACT")
+    assert dispatch(["tuner", "retest", str(run_dir)]) == 1
+    out = " ".join(capsys.readouterr().out.split())
+    assert "BLOCKED_ROUND_ARTIFACT" in out
+    assert "resume --unblock" in out
 
 
 def test_resume_recovers_intent_from_store(tmp_path):

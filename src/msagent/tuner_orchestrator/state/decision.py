@@ -51,7 +51,8 @@ DEFAULT_GOAL_PCT = 5.0
 DEFAULT_NO_GAIN_PCT = 2.0
 DEFAULT_NO_GAIN_ROUNDS = 3  # 连续 3 轮无正收益即停止
 # 连续多少轮不可比即阻塞。不可比的轮不提供收益信息，故不能无限等下去；但它是
-# 现场问题而非结论，故阻塞（可修好环境后 resume）而不是停止（收工不可逆）。
+# 现场问题而非结论，故阻塞（可修好环境后 ``tuner retest`` 两侧同窗重测）而不是
+# 停止（收工不可逆）。
 DEFAULT_MAX_INCOMPARABLE_ROUNDS = 3
 
 # 衰减阈值（keep_threshold_mode=decaying 时生效）：round 1→1.0%，2→0.55%，10→0.19%
@@ -628,7 +629,7 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             directive = "needs_review"
             note = (
                 "口径不可比（comparable=false）：本轮读数整体不作数，"
-                "请理好现场后 resume 重测同一改动——不是优化无效"
+                "请理好现场后用 msagent tuner retest 两侧同窗重测——不是优化无效"
             )
         elif need_rollback:
             # 回退目标是上一生效态而非 baseline——多轮累积的收益不能因一轮失败清零
@@ -694,35 +695,37 @@ def evaluate(inputs: EvalInputs) -> Verdict:
     # 不可比轮的读数（刀④ fallback 守卫之前），① 早返回压过 ①″——同一份 verdict
     # 自斥（needs_review 宣布本轮读数不作数，stop_goal_reached 却拿同一读数
     # 收口）。达标收口是对终态的背书：现场失证时收口＝把未验证的挂起 delta 留在
-    # 生效态上收工。阻塞不损失真收益——现场理好后 resume 重测，真达标会在可比
-    # 读数上再次成立；先理现场只拦假背书，不拦真达标。
+    # 生效态上收工。阻塞不损失真收益——现场理好后 ``tuner retest`` 两侧同窗重测，
+    # 真达标会在可比读数上再次成立；先理现场只拦假背书，不拦真达标。
 
     # ①′ 环境连续不可比：排在达标收口之前（刀④）——现场失证时先阻塞。
     # 不可比的轮对"有没有收益"不提供信息，故不能据它下任何结论；但也不能无限等下去，
-    # 否则一个坏现场会让 run 永远跑。处置是**阻塞而非停止**：现场理好后 resume 能
-    # 接着跑，已累积的生效态不丢；停止是不可逆的收工，而这里的问题不在优化上。
+    # 否则一个坏现场会让 run 永远跑。处置是**阻塞而非停止**：现场理好后
+    # ``tuner retest`` 作废两侧记录重测接着跑，已累积的生效态不丢；停止是不可逆的
+    # 收工，而这里的问题不在优化上。
     if incomparable_streak >= params.max_incomparable_rounds:
         state["blocked_reason"] = "BLOCKED_ENV"
         return finish(
             "blocked",
             f"连续 {incomparable_streak} 轮口径不可比"
             f"（上限 {params.max_incomparable_rounds} 轮）：这些轮的数字不能用来判收益，"
-            "请理好现场后 resume 重测同一改动——不是优化无效",
+            "请理好现场后用 msagent tuner retest 两侧同窗重测——不是优化无效",
         )
 
     # ①″ 本轮口径不可比（④ 拍板）：待决轮且 directive=needs_review 时转阻塞。
-    # 与 ①′ 同向（环境问题阻塞、可 resume），但判据是**本轮**不可比而非连续
+    # 与 ①′ 同向（环境问题阻塞、可 retest），但判据是**本轮**不可比而非连续
     # 累积——上一轮不可比就该停下，不该带着不作数的读数再跑下一轮（旧路径按
     # needs_review_policy 走 keep-continue 或 rollback，两条都是在替不可信读数
-    # 做决定）。E2E 阶段可重派：理好现场后 resume 会重测同一改动，自愈，无结论
-    # 损失。排在 ①′ 之后——连续累积的文案更具体，两者阻塞码相同。
+    # 做决定）。``tuner retest`` 作废两侧测量记录并路由 BASELINE：重走会重测
+    # 同一改动，自愈，无结论损失。排在 ①′ 之后——连续累积的文案更具体，两者
+    # 阻塞码相同。
     if round_directive is not None and round_directive["directive"] == "needs_review":
         state["blocked_reason"] = "BLOCKED_ENV"
         return finish(
             "blocked",
             f"round-{latest.round_no} 口径不可比，本轮读数整体不作数"
-            "（gain/precision/stability 与 comparable 同源）：请理好现场后 resume "
-            "重测同一改动——回退与继续都建立在不可信的读数上",
+            "（gain/precision/stability 与 comparable 同源）：请理好现场后用 "
+            "msagent tuner retest 两侧同窗重测——回退与继续都建立在不可信的读数上",
         )
 
     # ① 目标达成：按**生效态累计**收益判（多轮 keep 累积 vs baseline），

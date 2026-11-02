@@ -4491,3 +4491,501 @@ def test_restore_qualified_tree_round_trips(tmp_path):
         assert missing == ["gone.py"]
     finally:
         coordinator.close()
+
+
+# ------------------------------------------------- retest（BLOCKED_ENV 原生重测）
+
+
+def _seed_retest_row(
+    store: StateStore, kind: str, phase: str, round_no: int, *, seq: int
+) -> str:
+    """入：任务四元组与全局序号。出：task_id（行落库为 succeeded）。
+
+    序号由调用方统一发（跨阶段递增），task_id 唯一即可；idempotency_key 用
+    可复算的固定串——钉 2 拿它验「作废后复用查询查不到」。
+    """
+    task_id = f"r{round_no:03d}-{kind}-{seq:04d}"
+    store.insert_task(
+        {
+            "task_id": task_id,
+            "kind": kind,
+            "phase": phase,
+            "round_no": round_no,
+            "state": "queued",
+            "idempotency_key": f"{kind}:retest-seed-{seq}",
+        }
+    )
+    store.update_task(task_id, state="succeeded")
+    return task_id
+
+
+def _park_blocked_env(
+    coordinator: Coordinator, *, round_no: int = 3, blocked_reason: str = "BLOCKED_ENV"
+) -> None:
+    """把协调器停进停泊态并落盘（判定层 BLOCKED 的机器面原样走）。
+
+    轮号直接置位——真实来路是两轮 DECIDE→PROFILE 的递增，与本刀断言面无关；
+    阶段链走真实迁移表，blocked_from 由此落在 DECIDE，与真机 [5578]
+    （comparable 门拦→needs_review→BLOCKED_ENV）同源。
+    """
+    coordinator.machine.state.round_no = round_no
+    for target in (
+        pm.PREFLIGHT,
+        pm.BASELINE,
+        pm.PROFILE,
+        pm.ATTRIBUTION,
+        pm.OPERATOR_TUNING,
+        pm.REDEPLOY,
+        pm.E2E_VALIDATE,
+        pm.DECIDE,
+    ):
+        coordinator.machine.advance(pm.Decision(target=target, reason="walk"))
+    coordinator.machine.advance(
+        pm.Decision(
+            target=pm.BLOCKED,
+            reason="needs_review",
+            blocked_reason=blocked_reason,
+            detail=f"round-{round_no} 口径不可比，本轮读数整体不作数",
+        )
+    )
+    coordinator._persist_phase_state()  # noqa: SLF001 - 播种的就是持久化停泊态
+    coordinator.store.update_run(stop_reason="blocked")
+
+
+def _seed_retest_scene(coordinator: Coordinator, *, round_no: int = 3) -> dict[str, str]:
+    """入：``coordinator``、``round_no`` 停泊轮号。出：task_id 按语义命名的字典。
+
+    27B resume25 停泊形态的任务史与盘面（真机事实照录）：基线侧 r1 全套（含
+    豁免件 service.start / bench.golden）、历史轮 r2 压测、r3 的 PROFILE / OT /
+    REDEPLOY / E2E / DECIDE 全链，重贴产物与轮摘要、needs_review 判定件在盘。
+    """
+    store = coordinator.store
+    seeded: dict[str, str] = {}
+    seq = 0
+
+    def row(key: str, kind: str, phase: str, rno: int) -> None:
+        nonlocal seq
+        seq += 1
+        seeded[key] = _seed_retest_row(store, kind, phase, rno, seq=seq)
+
+    # 基线侧（round 1；service.start / bench.golden 是设计内豁免件）
+    row("start", "service.start", pm.BASELINE, 1)
+    row("golden", "bench.golden", pm.BASELINE, 1)
+    row("snap", "env.snapshot", pm.BASELINE, 1)
+    for i in range(3):
+        row(f"perf{i}", "bench.perf", pm.BASELINE, 1)
+    row("agg", "bench.aggregate", pm.BASELINE, 1)
+    row("summary", "report.baseline_summary", pm.BASELINE, 1)
+    # 历史轮（r2）压测：轮号不同＝不同参数域，evaluate 收全轮账还要读它
+    for i in range(3):
+        row(f"r2perf{i}", "bench.perf", pm.E2E_VALIDATE, 2)
+    # r3 全链（PROFILE / OT 前推过门靠的就是这些行还在）
+    row("cleanup", "profile.cleanup", pm.PROFILE, round_no)
+    row("plan", "profile.plan", pm.PROFILE, round_no)
+    row("collect", "profile.collect", pm.PROFILE, round_no)
+    row("parse", "profile.parse", pm.PROFILE, round_no)
+    row("opbase", "op.baseline", pm.OPERATOR_TUNING, round_no)
+    row("oprun", "op.run_test", pm.OPERATOR_TUNING, round_no)
+    row("opedit", "op.edit", pm.OPERATOR_TUNING, round_no)
+    row("redeploy", "redeploy.execute", pm.REDEPLOY, round_no)
+    # E2E 侧（bench.golden 同为豁免件：精度底座不随宿主负载漂移）
+    row("r3snap", "env.snapshot", pm.E2E_VALIDATE, round_no)
+    for i in range(3):
+        row(f"r3perf{i}", "bench.perf", pm.E2E_VALIDATE, round_no)
+    row("r3agg", "bench.aggregate", pm.E2E_VALIDATE, round_no)
+    row("r3golden", "bench.golden", pm.E2E_VALIDATE, round_no)
+    row("r3gcompare", "report.golden_compare", pm.E2E_VALIDATE, round_no)
+    row("r3proj", "report.projection", pm.E2E_VALIDATE, round_no)
+    row("r3summary", "report.round_summary", pm.E2E_VALIDATE, round_no)
+    row("evaluate", "decide.evaluate", pm.DECIDE, round_no)
+
+    # 盘面：重贴产物（双产出方守卫盯的就是它）＋轮摘要＋needs_review 判定件
+    round_dir = coordinator.run_dir / f"round-{round_no}"
+    round_dir.mkdir(parents=True, exist_ok=True)
+    (round_dir / "redeploy_result.json").write_text(
+        json.dumps({"applied": True, "producer": "executor"}), encoding="utf-8"
+    )
+    (round_dir / f"round-{round_no}.json").write_text(
+        json.dumps(
+            {
+                "round": round_no,
+                "e2e": {"comparable": False, "gain_vs_last_effective_pct": 113.7},
+                "producer": {
+                    "code_id": "9c4a85fcc0be7759",
+                    "task_id": "r003-report.round_summary-0043",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    state_dir = coordinator.run_dir / "state"
+    state_dir.mkdir(exist_ok=True)
+    (state_dir / f"verdict-{round_no}.json").write_text(
+        json.dumps(
+            {
+                "action": "blocked",
+                "reason": "round-3 口径不可比，本轮读数整体不作数",
+                "round_directive": {"directive": "needs_review"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    _park_blocked_env(coordinator, round_no=round_no)
+    return seeded
+
+
+# 作废面的期望清单（钉 2/钉 7 共用）：(kind, phase, round) 的多重集
+_RETEST_EXPECT_INVALIDATED: list[tuple[str, str, int]] = [
+    # 基线侧全轮（复用面不分轮）
+    ("bench.perf", pm.BASELINE, 1),
+    ("bench.perf", pm.BASELINE, 1),
+    ("bench.perf", pm.BASELINE, 1),
+    ("env.snapshot", pm.BASELINE, 1),
+    ("bench.aggregate", pm.BASELINE, 1),
+    ("report.baseline_summary", pm.BASELINE, 1),
+    # 停泊轮侧（规划门＋复用面）
+    ("env.snapshot", pm.E2E_VALIDATE, 3),
+    ("bench.perf", pm.E2E_VALIDATE, 3),
+    ("bench.perf", pm.E2E_VALIDATE, 3),
+    ("bench.perf", pm.E2E_VALIDATE, 3),
+    ("bench.aggregate", pm.E2E_VALIDATE, 3),
+    ("report.golden_compare", pm.E2E_VALIDATE, 3),
+    ("report.projection", pm.E2E_VALIDATE, 3),
+    ("report.round_summary", pm.E2E_VALIDATE, 3),
+    ("redeploy.execute", pm.REDEPLOY, 3),
+    ("decide.evaluate", pm.DECIDE, 3),
+]
+
+# 设计内存活面（钉 2/钉 7 共用）：这些行必须仍是 succeeded
+_RETEST_EXPECT_SURVIVORS = (
+    "start",
+    "golden",
+    "r2perf0",
+    "r2perf1",
+    "r2perf2",
+    "cleanup",
+    "plan",
+    "collect",
+    "parse",
+    "opbase",
+    "oprun",
+    "opedit",
+    "r3golden",
+)
+
+
+def test_retest_refuses_non_parked_wrong_reason_and_live_process(tmp_path, monkeypatch):
+    """钉 1（状态合法性）：非 BLOCKED 态、BLOCKED 非 BLOCKED_ENV 族、run 进程
+    活着——三种形态一律拒绝并指路，机器态与任务行零改动。
+
+    retest 是显式作废入口，合法态收窄到「BLOCKED_ENV 族停泊」：别的原因的
+    阻塞各有各的处置（产物类走 --unblock / --accept-artifact），retest 混进去
+    作废的就是别人的账。运行中的 run 由并发写控制态一票否决。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        # 形态一：正常运行态（INIT）——拒绝，机器不动
+        report = coordinator.retest()
+        assert report["ok"] is False
+        assert "INIT" in report["reason"]
+        assert coordinator.machine.phase == pm.INIT
+        assert coordinator.store.events(event_type="run_retest") == []
+
+        # 形态二：BLOCKED 但原因非 BLOCKED_ENV（真机 resume24 形态）——拒绝并
+        # 指路 --unblock，不得作废别人的账
+        _park_blocked_env(coordinator, blocked_reason="BLOCKED_ROUND_ARTIFACT")
+        report = coordinator.retest()
+        assert report["ok"] is False
+        assert "BLOCKED_ROUND_ARTIFACT" in report["reason"]
+        assert "resume --unblock" in report["hint"]
+        assert coordinator.machine.phase == pm.BLOCKED
+        assert coordinator.store.events(event_type="run_retest") == []
+
+        # 形态三：BLOCKED_ENV 但 run 进程活着——拒绝（不与它并发改控制态）。
+        # 机器已在 BLOCKED（形态二拒绝后未动），原地改阻塞码即得本形态
+        monkeypatch.setattr(process, "run_process_alive", lambda run_dir: True)
+        coordinator.machine.state.blocked_reason = "BLOCKED_ENV"
+        report = coordinator.retest()
+        assert report["ok"] is False
+        assert "进程" in report["reason"]
+        assert coordinator.machine.phase == pm.BLOCKED
+        assert coordinator.store.events(event_type="run_retest") == []
+    finally:
+        coordinator.close()
+
+
+def test_retest_invalidates_both_sides_and_spares_the_exemptions(tmp_path):
+    """钉 2（作废集两侧同窗＋豁免面）：基线侧全轮×停泊轮侧全链作废恰 16 行；
+    service.start / bench.golden / op.* / profile.* / 历史轮 / bench.golden 轮侧
+    全部存活；作废后复用查询（find_task_by_idempotency）与规划门双双查不到。
+
+    甲案 7 组是起点，本刀按键控逐行核验后补齐四类：基线侧 aggregate /
+    baseline_summary（done_by_current_code 不因换码失效，旧摘要顶门＝量具年龄
+    门再拦）与轮侧 aggregate / golden_compare / projection / round_summary
+    （同款键控）。豁免件各有各的理由，见 _seed_retest_scene 的行内注释。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        seeded = _seed_retest_scene(coordinator)
+        invalidated_ids = set(coordinator.retest()["invalidated"])
+
+        # 作废面恰 16 行，(kind, phase, round) 多重集逐位对上
+        rows = [
+            (coordinator.store.get_task(tid) or {}) for tid in invalidated_ids
+        ]
+        assert len(rows) == 16
+        assert sorted((r["kind"], r["phase"], int(r["round_no"])) for r in rows) == (
+            sorted(_RETEST_EXPECT_INVALIDATED)
+        )
+        for row in rows:
+            assert row["state"] == "invalidated"
+
+        # 存活面逐个点名：op.baseline（算子级基线＝另一把尺）、profile.*（前推
+        # 过门）、历史轮 r2（evaluate 的全轮账）、两侧 bench.golden（精度底座）、
+        # service.start（启动额度按当前代码记账）
+        for key in _RETEST_EXPECT_SURVIVORS:
+            row = coordinator.store.get_task(seeded[key])
+            assert row is not None and row["state"] == "succeeded", key
+
+        # 复用面已断：作废前这条查询能顶回旧行（参数哈希不分轮），作废后查不到
+        assert (
+            coordinator.store.find_task_by_idempotency("bench.perf:retest-seed-4")
+            is None
+        )
+        # 规划门已断：停泊轮的 E2E 第一步重新可派（作废前 six 键控全顶住）
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.E2E_VALIDATE,
+            round_no=3,
+            inputs={"service_healthy": True, "serve_pid_present": True},
+            resolved=RESOLVED,
+            params={"custom_dataset_path": str(tmp_path / "golden.jsonl")},
+        )
+        assert kinds_of(handlers.plan_tasks(context)) == ["env.snapshot"]
+    finally:
+        coordinator.close()
+
+
+def test_retest_records_the_audit_event_on_both_channels(tmp_path):
+    """钉 3（事件账）：run_retest 事件落 SQLite 与 events.jsonl 双通道，载有
+    authority、作废集审计面（task_id/kind/phase/round_no 逐行）、退役清单与
+    ops 前置声明——事后对账查得到谁在何时作废了什么，不靠倒推。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        _seed_retest_scene(coordinator)
+        coordinator.retest(authority="17")
+
+        events = coordinator.store.events(event_type="run_retest")
+        assert len(events) == 1
+        payload = events[0]["payload"]
+        assert payload["authority"] == "17"
+        assert payload["blocked_reason"] == "BLOCKED_ENV"
+        assert payload["round_no"] == 3
+        assert sorted(
+            (item["kind"], item["phase"], item["round_no"])
+            for item in payload["invalidated"]
+        ) == sorted(_RETEST_EXPECT_INVALIDATED)
+        assert set(payload["invalidated"][0]) == {
+            "task_id",
+            "kind",
+            "phase",
+            "round_no",
+        }
+        assert payload["retired"] == ["round-3/redeploy_result.json"]
+        assert "回退" in payload["ops_precondition"]
+        assert "REDEPLOY" in payload["ops_precondition"]
+
+        # 双通道：events.jsonl 里同一事件在盘（append_event 的双写面）
+        jsonl = coordinator.run_dir / "events" / "events.jsonl"
+        lines = [
+            json.loads(line)
+            for line in jsonl.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        retest_lines = [e for e in lines if e.get("type") == "run_retest"]
+        assert len(retest_lines) == 1
+        assert retest_lines[0]["payload"]["authority"] == "17"
+        assert len(retest_lines[0]["payload"]["invalidated"]) == 16
+        # 事件里的 task_id 与实际作废的行逐位对上
+        invalidated_on_disk = {
+            row["task_id"] for row in coordinator.store.tasks_by_state("invalidated")
+        }
+        assert {item["task_id"] for item in payload["invalidated"]} == invalidated_on_disk
+    finally:
+        coordinator.close()
+
+
+def test_retest_routes_to_baseline_and_persists_all_three_channels(tmp_path):
+    """钉 4（路由＋三通道落盘）：BLOCKED→BASELINE 走 advance（合法迁移、清
+    blocked_* 三键、落 phase_decision 事件），phase.json / runs 表 / phases 表
+    与 unblock 同款立即落盘——还原不落盘即是粘性地雷（BLOCKED 每次 resume 都
+    读到、都得再处理）。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        _seed_retest_scene(coordinator)
+        report = coordinator.retest()
+
+        assert report["ok"] is True
+        assert report["routed_to"] == pm.BASELINE
+        assert coordinator.machine.phase == pm.BASELINE
+        assert coordinator.machine.round_no == 3  # 重走同一轮：轮号是隔离边界
+        assert coordinator.machine.state.blocked_reason is None
+        assert coordinator.machine.state.blocked_from is None
+
+        # 迁移事件在账（advance 经 on_emit 落 phase_decision）
+        routed = [
+            e
+            for e in coordinator.store.events(event_type="phase_decision")
+            if e["payload"].get("reason") == "retest"
+        ]
+        assert len(routed) == 1
+        assert routed[0]["payload"]["from"] == pm.BLOCKED
+        assert routed[0]["payload"]["to"] == pm.BASELINE
+
+        # 三通道：phase.json（快照）＋ runs 行（游标与 stop_reason）＋ phases 表
+        snapshot = json.loads(
+            (coordinator.run_dir / "state" / "phase.json").read_text(encoding="utf-8")
+        )
+        assert snapshot["phase"] == pm.BASELINE
+        assert not snapshot.get("blocked_reason")
+        run = coordinator.store.get_run()
+        assert run["current_phase"] == pm.BASELINE
+        assert run["stop_reason"] is None
+        assert coordinator.store.phase_history()[-1]["phase"] == pm.BASELINE
+    finally:
+        coordinator.close()
+
+
+def test_retest_twice_refuses_the_second_time(tmp_path):
+    """钉 5（幂等双跑）：retest 执行后阶段已是 BASELINE，第二次调用被合法性
+    门拒绝——不重复作废、不重复退役、不重复记账。后续再次合法停泊时允许一次
+    新的 retest（作废集按新停泊轮重算，本钉不重复验）。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        _seed_retest_scene(coordinator)
+        assert coordinator.retest()["ok"] is True
+        retired = coordinator.run_dir / "state" / "retest-retired"
+        before = sorted(p.name for p in retired.iterdir())
+
+        second = coordinator.retest()
+        assert second["ok"] is False
+        assert "BASELINE" in second["reason"]
+        # 账面零动：事件仍一次、退役件仍一份、作废行不增
+        assert len(coordinator.store.events(event_type="run_retest")) == 1
+        assert sorted(p.name for p in retired.iterdir()) == before
+        assert len(coordinator.store.tasks_by_state("invalidated")) == 16
+    finally:
+        coordinator.close()
+
+
+def test_retest_closes_the_decide_reflux_gap(tmp_path):
+    """钉 6（新发现二闭合）：停泊时 DECIDE 规划器对 evaluate 无事可派（旧成功
+    行经 done_by_current_code 顶门）——这正是「BLOCKED_ENV 后 --unblock 回流
+    无效」的病根；retest 作废 evaluate 行后，同一上下文重派 decide.evaluate。
+    非交接阶段 tick 先规划派发后判定：新 verdict 覆写旧文件之后，路由才读它。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        _seed_retest_scene(coordinator)
+
+        def decide_plan() -> list[str]:
+            context = handlers.PlanContext(
+                coordinator.store,
+                phase=pm.DECIDE,
+                round_no=3,
+                inputs={},
+                resolved=RESOLVED,
+                params={"max_rounds": 20},
+            )
+            return kinds_of(handlers.plan_tasks(context))
+
+        # 作废前：evaluate 的成功行顶门（回流一圈读到的还是旧 verdict）
+        assert decide_plan() == []
+        assert coordinator.retest()["ok"] is True
+        # 作废后：evaluate 重新可派——重走 DECIDE 的 tick 会先派它再判定
+        assert decide_plan() == ["decide.evaluate"]
+    finally:
+        coordinator.close()
+
+
+def test_retest_replicates_the_27b_round3_park(tmp_path):
+    """钉 7（27B 现场复刻·resume25 停泊形态全链）：基线三轮 4.7117/32.8856/
+    68.1096 的污染基线×round-3 侧 70.2911 不可比读数×producer 戳 9c4a85fcc0be
+    7759（真机取证件逐位）——retest 后作废恰 16 行、重贴产物退役留证、四个
+    重走面的规划器全部重新开派（BASELINE 起服 / REDEPLOY 重贴 / E2E 快照 /
+    DECIDE 重判），豁免件原样。
+
+    这是「两侧同窗重测」的机器面：BASELINE 量的回基线码（ops 先回退）、
+    REDEPLOY 重贴（ops 补丁回树后执行器重编＋重启）、E2E 与 evaluate 全部
+    重跑重判——处方承诺的重测自此有机制承载。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        seeded = _seed_retest_scene(coordinator)
+        # 基线三轮逐值照录真机（污染窗形态：离散 14 倍）
+        baseline_dir = coordinator.run_dir / "baseline"
+        baseline_dir.mkdir(exist_ok=True)
+        for i, throughput in enumerate((4.7117, 32.8856, 68.1096), start=1):
+            (baseline_dir / "e2e" / "perf").mkdir(parents=True, exist_ok=True)
+            (baseline_dir / "e2e" / "perf" / f"r{i}.json").write_text(
+                json.dumps({"output_throughput": throughput}), encoding="utf-8"
+            )
+        (baseline_dir / "baseline.json").write_text(
+            json.dumps(
+                {"throughput_median": 32.8856, "measured_at": "2026-10-31T09:07:31Z"}
+            ),
+            encoding="utf-8",
+        )
+
+        report = coordinator.retest()
+
+        # 作废账：恰 16 行、基线 6＋停泊轮 10、逐位对上期望清单
+        assert report["ok"] is True
+        assert (report["baseline_count"], report["round_count"]) == (6, 10)
+        assert len(report["invalidated"]) == 16
+        for key in _RETEST_EXPECT_SURVIVORS:
+            row = coordinator.store.get_task(seeded[key])
+            assert row is not None and row["state"] == "succeeded", key
+
+        # 重贴产物退役留证：原位不在、留证件内容逐字保留
+        assert not (coordinator.run_dir / "round-3" / "redeploy_result.json").exists()
+        retired = coordinator.run_dir / "state" / "retest-retired"
+        retired_files = sorted(p.name for p in retired.iterdir())
+        assert retired_files == ["round-003-redeploy_result.1.json"]
+        assert json.loads(
+            (retired / "round-003-redeploy_result.1.json").read_text(encoding="utf-8")
+        ) == {"applied": True, "producer": "executor"}
+
+        # 盘面不动：轮摘要与判定件留给重走覆写（retest 不抢写产物）
+        assert (coordinator.run_dir / "round-3" / "round-3.json").exists()
+        assert (coordinator.run_dir / "state" / "verdict-3.json").exists()
+
+        # 四个重走面的规划器全部重新开派
+        def plan(phase: str, inputs: dict[str, Any]) -> list[str]:
+            context = handlers.PlanContext(
+                coordinator.store,
+                phase=phase,
+                round_no=3,
+                inputs=inputs,
+                resolved=RESOLVED,
+                params={"custom_dataset_path": str(tmp_path / "golden.jsonl")},
+            )
+            return kinds_of(handlers.plan_tasks(context))
+
+        # BASELINE：停泊释放了服务（真机 8007 CLOSED），按存活度重新起服
+        assert plan(pm.BASELINE, {"service_healthy": False, "serve_pid_present": False}) == ["service.start"]
+        # REDEPLOY：产物已退役（文件门关）＋执行行已作废 → 重贴可派
+        assert plan(pm.REDEPLOY, {"redeploy_result_present": False}) == ["redeploy.execute"]
+        # E2E：六键全作废 → 从环境快照起重测优化侧
+        assert plan(pm.E2E_VALIDATE, {"service_healthy": True, "serve_pid_present": True}) == ["env.snapshot"]
+        # DECIDE：evaluate 行作废 → 重判可派（新发现二闭合的重走面）
+        assert plan(pm.DECIDE, {}) == ["decide.evaluate"]
+
+        # 基线侧重测的复用面也断了：三轮 perf 的旧成功行不再可复用
+        for i in range(3):
+            assert (
+                coordinator.store.find_task_by_idempotency(
+                    f"bench.perf:retest-seed-{4 + i}"
+                )
+                is None
+            )
+    finally:
+        coordinator.close()

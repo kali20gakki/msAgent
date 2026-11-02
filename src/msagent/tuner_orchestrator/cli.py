@@ -65,8 +65,8 @@ def add_tuner_parser(subparsers: Any) -> None:
     )
     actions = parser.add_subparsers(
         dest="tuner_action",
-        metavar="{run,status,events,resume,replay,handoff-prompt,code-id,approve,"
-        "report,pause,stop}",
+        metavar="{run,status,events,resume,retest,replay,handoff-prompt,code-id,"
+        "approve,report,pause,stop}",
     )
 
     run_parser = actions.add_parser("run", help="Start a new tuning run")
@@ -181,6 +181,15 @@ def add_tuner_parser(subparsers: Any) -> None:
             "非交互审批策略：approve 自动放行（不可逆命令仍被否决名单拦）、"
             "reject 一律回拒、error 不应答按失败交人工（缺省 approve）"
         ),
+    )
+
+    retest_parser = actions.add_parser(
+        "retest",
+        help="Retest both sides in one window after a BLOCKED_ENV park",
+    )
+    retest_parser.add_argument(
+        "run_dir",
+        help="run 目录（须停在 BLOCKED_ENV；重测本身只清通路，重走由 resume 驱动）",
     )
 
     replay_parser = actions.add_parser(
@@ -317,6 +326,8 @@ async def handle_tuner_command(args: argparse.Namespace) -> int:
         return _status(args)
     if action == "resume":
         return await asyncio.to_thread(_resume, args)
+    if action == "retest":
+        return _retest(args)
     if action == "replay":
         return _replay(args)
     if action == "handoff-prompt":
@@ -334,8 +345,8 @@ async def handle_tuner_command(args: argparse.Namespace) -> int:
     if action == "stop":
         return _stop(args)
     console.print_error(
-        "请指定子命令：run / status / events / resume / replay / handoff-prompt /"
-        " code-id / approve / report / pause / stop"
+        "请指定子命令：run / status / events / resume / retest / replay /"
+        " handoff-prompt / code-id / approve / report / pause / stop"
     )
     return 2
 
@@ -534,9 +545,16 @@ def _report_outcome(outcome: RunOutcome, run_dir: Path) -> None:
     elif outcome.stop_reason == "paused":
         console.print(f"\n停泊可续跑：\n  msagent tuner resume {run_dir}")
     elif outcome.stop_reason == "blocked":
-        console.print(
-            f"\n排除阻塞原因后可继续：\n  msagent tuner resume {run_dir} --unblock"
-        )
+        if outcome.blocked_reason == "BLOCKED_ENV":
+            console.print(
+                f"\n环境不可比停泊：理好现场、回退本轮补丁后两侧同窗重测：\n"
+                f"  msagent tuner retest {run_dir}\n"
+                f"  msagent tuner resume {run_dir}"
+            )
+        else:
+            console.print(
+                f"\n排除阻塞原因后可继续：\n  msagent tuner resume {run_dir} --unblock"
+            )
 
 
 # ---------------------------------------------------------------- status
@@ -583,7 +601,14 @@ def status_payload(store: StateStore) -> dict[str, Any] | None:
         "stop_reason": run.get("stop_reason"),
         "tasks": {
             state: len(store.tasks_by_state(state))
-            for state in ("queued", "running", "succeeded", "failed", "cancelled")
+            for state in (
+                "queued",
+                "running",
+                "succeeded",
+                "failed",
+                "cancelled",
+                "invalidated",
+            )
         },
         "pending_approvals": [a["approval_id"] for a in store.pending_approvals()],
         "phase_history": [
@@ -1022,6 +1047,58 @@ def _params_from_run(run: dict[str, Any]) -> dict[str, Any]:
     if not params.get("target_gain_pct"):
         params["target_gain_pct"] = goal.get("target_gain_pct")
     return params
+
+
+# ---------------------------------------------------------------- retest
+
+
+def _retest(args: argparse.Namespace) -> int:
+    """BLOCKED_ENV 停泊的两侧同窗重测：作废两侧记录，路由回 BASELINE。
+
+    入：``args`` retest 子命令参数。出：退出码。
+    重测本身不跑测量——它只清出重测的通路（作废记录、退役重贴产物、路由），
+    实际重走由 ``resume`` 驱动。拒绝时把处置方向一并打印（哪个停泊原因该走
+    哪条路），不让人对着退出码猜。
+    """
+    run_dir = Path(args.run_dir)
+    store = _open_store(run_dir)
+    if store is None:
+        return 1
+    run = store.get_run()
+    if run is None:
+        console.print_error(f"{run_dir} 下没有 run 记录，无法重测")
+        store.close()
+        return 1
+    params = _params_from_run(run)
+    store.close()
+
+    coordinator = Coordinator(run_dir, run["run_id"], params=params)
+    try:
+        report = coordinator.retest()
+        if not report.get("ok"):
+            console.print_error(f"拒绝重测：{report.get('reason')}")
+            console.print(f"  处置：{report.get('hint')}")
+            return 1
+        console.print(
+            f"已作废 {len(report['invalidated'])} 条测量/判定记录"
+            f"（基线侧 {report['baseline_count']}、"
+            f"round-{report['round_no']} 侧 {report['round_count']}）"
+        )
+        for rel in report["retired"]:
+            console.print(f"  退役产物：{rel} → state/retest-retired/")
+        console.print(
+            f"已路由回 {report['routed_to']}"
+            f"（第 {report['round_no']} 轮起重走同一改动）"
+        )
+        console.print_warning(
+            "ops 前置（两段时序，retest 不代劳）：retest 前物理树须已回退本轮改动"
+            "（否则基线量的是补丁态代码）；基线测毕、重走到达 REDEPLOY 前须把补丁"
+            "重贴回树（执行器只重编＋重启，要求改动已在树上）"
+        )
+        console.print(f"下一步：msagent tuner resume {run_dir}")
+        return 0
+    finally:
+        coordinator.close()
 
 
 # ---------------------------------------------------------------- replay
