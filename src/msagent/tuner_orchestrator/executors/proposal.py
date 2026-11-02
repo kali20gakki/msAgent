@@ -1078,10 +1078,11 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         # 回来补证重审）时，同 diff 重提正是 redirect 的处方——重复门拦的本是
         # 「无指示的原样重提」（同改动再跑无新信息），不该把回炉也拦死：两条
         # 机器声音相抵时，会话听哪条都走不通，处方被门吃掉会让 redirect 场景
-        # 的候选在 critic 未重审下终结。verdict 与判定/freeze 同一取数口
-        #（critic.json，本口径纪元目录），最近一次审查结论说了算。豁免不
-        # 静默：edit 记录落 ``duplicate_exempted``，离线复算分得清「过了门」
-        # 与「门没开」
+        # 的候选在 critic 未重审下终结。verdict 取 critic.json 现行版（本口径
+        # 纪元目录）——豁免面在提交时刻跑，复审尚未覆写、锚现行 verdict 语义
+        # 正确（刀3 换锚后两门各锚各的时点：迁移检索改读本门落的
+        # ``duplicate_exempted`` 章，勿再并轨）。豁免不静默：edit 记录落
+        # ``duplicate_exempted``，离线复算分得清「过了门」与「门没开」
         critic = _read_json(tuning_base / "critic.json")
         if isinstance(critic, dict) and critic.get("verdict") == "redirect":
             duplicate_exempted = "critic_redirect"
@@ -1192,10 +1193,17 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 实锤）：critic redirect 拨回开新轮后当轮目录没有实测记录是常态——处方只
     # 要求补口径材料重审（critic 处方原文明写「补齐即可重审，候选不烧」），不
     # 要求重测；读数半边若只认当轮章，与上方重复门的 redirect 豁免对同一编辑
-    # 指纹各执一套契约，「处方不被门吃」在两邻接门之间复发。迁移判准与豁免面
-    # 同源（critic.json verdict==redirect＋前轮章逐位一致），落在共享取数口
-    # 里——freeze 与这里构造性同判
-    reading = om.accuracy_reading_state(round_dir, fingerprint, tuning_base)
+    # 指纹各执一套契约，「处方不被门吃」在两邻接门之间复发。迁移判准锚重复门
+    # 落的豁免章（刀3）：同一事实的两个时点——这里传重复门刚判下的豁免（章在
+    # 接纳后才落盘，读数半边与章同一次提交里跑），freeze 读落盘后的章、复审
+    # 覆写不了它。前轮章与提交指纹逐位一致，落在共享取数口里——freeze 与这里
+    # 构造性同判
+    reading = om.accuracy_reading_state(
+        round_dir,
+        fingerprint,
+        tuning_base,
+        exempted=duplicate_exempted == "critic_redirect",
+    )
     if reading in ("absent", "suite_error"):
         reason = (
             "本轮改动的精度记录撞了套件自爆退出码（measurement 无效，#50）"
@@ -1219,7 +1227,9 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "经 op.plan 重提 accuracy_command/accuracy_regex 后重测",
             ERROR_CONTRACT,
         )
-    if not om.perf_measured_for(round_dir, fingerprint, tuning_base):
+    if not om.perf_measured_for(
+        round_dir, fingerprint, tuning_base, exempted=duplicate_exempted == "critic_redirect"
+    ):
         return failed(
             "本轮改动还没有同指纹的 perf 读数——提交不触发控制面测量，先测后提："
             "critic redirect 后树未变的原样重提，前轮同指纹读数自动顶本轮账"

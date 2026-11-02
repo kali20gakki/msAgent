@@ -22,6 +22,8 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from msagent.tuner_orchestrator.coordinator import _OP_PLANNER_KEYS, Coordinator
 from msagent.tuner_orchestrator.executors.base import ERROR_BUILD, ERROR_SCRIPT, ExecutorDeps
 from msagent.tuner_orchestrator.phases import handlers
@@ -736,11 +738,16 @@ def _redirect_resubmitted(run_dir: Path) -> Path:
     )
     carried = round1 / "round1_event_20261021T020000Z.json"
     _write(carried, {"op": OP, "variant": "round1", "kernel_avg_us": 30.1})
-    # redirect 开的新轮：同 diff 原样重提，读数留在前轮（处方不要求重测）
+    # redirect 开的新轮：同 diff 原样重提，读数留在前轮（处方不要求重测）。
+    # edit.json 带 ``duplicate_exempted`` 豁免章——重复门放行重提时落（刀3
+    # 迁移判准的锚）：静态历史事实，复审覆写 critic.json 抹不掉它
     round2 = tuning / "rounds" / "2"
     round2.mkdir(parents=True, exist_ok=True)
     (round2 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
-    _write(round2 / "edit.json", {"variable": "v1"})
+    _write(
+        round2 / "edit.json",
+        {"variable": "v1", "duplicate_exempted": "critic_redirect"},
+    )
     _write(
         tuning / "critic.json",
         {"verdict": "redirect", "rationale": "补口径材料重审", "edit_round": 1},
@@ -2467,8 +2474,10 @@ def test_a_redirect_carries_the_prior_rounds_readings_into_the_freeze(tmp_path):
     口径材料重审，轮目录翻页后读数半边只认当轮章＝同一份实测判成「没测过」，
     3-strike 烧尽退回人工。迁移落共享取数口（``accuracy_reading_state``/
     ``perf_record_for``），freeze 与提交门构造性同判；速度数字跟着记录走
-    （迁移场景当轮目录没有 perf.json，逐键另读会把数字读丢）。拨回不是
-    redirect 判的＝没有迁移，读数键缺席。
+    （迁移场景当轮目录没有 perf.json，逐键另读会把数字读丢）。判准锚当轮
+    edit.json 的 ``duplicate_exempted`` 豁免章（刀3）：章是重复门放行时落的
+    历史事实，复审覆写 critic.json（approve/advise）也抹不掉它；重提未经
+    豁免放行（章缺席）＝没有迁移，读数键缺席＝当轮真没测过。
     """
     run_dir = seed(
         tmp_path,
@@ -2490,11 +2499,15 @@ def test_a_redirect_carries_the_prior_rounds_readings_into_the_freeze(tmp_path):
         round1 / "perf.json",
         {"measured": True, "speedup_pct": 93.7, "measured_diff_sha256": stamp},
     )
-    # redirect 开的新轮：接纳后 patch/edit 落当轮，读数留在前轮（未重测）
+    # redirect 开的新轮：接纳后 patch/edit 落当轮（带豁免章——重复门放行
+    # 重提时落），读数留在前轮（未重测）
     round2 = tuning / "rounds" / "2"
     round2.mkdir(parents=True, exist_ok=True)
     (round2 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
-    _write(round2 / "edit.json", {"variable": "v1"})
+    _write(
+        round2 / "edit.json",
+        {"variable": "v1", "duplicate_exempted": "critic_redirect"},
+    )
     _write(tuning / "critic.json", {"verdict": "redirect", "edit_round": 1})
 
     inputs = om.freeze_op_inputs(tuning, op_state=om.CANDIDATE_EDIT, edit_round=2)
@@ -2502,8 +2515,8 @@ def test_a_redirect_carries_the_prior_rounds_readings_into_the_freeze(tmp_path):
     assert inputs["perf_measured"] is True
     assert inputs["round_speedup_pct"] == 93.7
 
-    # 拨回不是 redirect 判的：没有迁移，读数键缺席＝当轮真没测过
-    _write(tuning / "critic.json", {"verdict": "approve", "edit_round": 1})
+    # 重提未经豁免放行（章缺席）：没有迁移，读数键缺席＝当轮真没测过
+    _write(round2 / "edit.json", {"variable": "v1"})
     inputs = om.freeze_op_inputs(tuning, op_state=om.CANDIDATE_EDIT, edit_round=2)
     assert "accuracy_pass" not in inputs
     assert "perf_measured" not in inputs
@@ -3549,6 +3562,50 @@ def test_a_redirect_resubmit_does_not_oscillate_back_to_edit(tmp_path):
         store.close()
 
 
+@pytest.mark.parametrize("verdict", ["approve", "advise"])
+def test_a_review_overwrite_does_not_erase_the_carry(tmp_path, verdict):
+    """刀3 镜像复现钉：复审覆写 critic.json 抹不掉迁移凭证——两种放行形态都钉。
+
+    真机 27B Transpose round-3 resume22（11-02 停报原样）：redirect 重提
+    rounds/2/ 落 patch.diff＋edit.json（豁免章在），复审跑完落盘 verdict 被
+    覆写成 approve／advise（四值枚举设计内，advise＝实质放行）——旧锚读
+    critic.json 现行 verdict，判准证据被这一步合法抹掉：
+    ``round_result_present`` 判 False、freeze 的 ``op_after_result`` 不落、
+    ``_reset_on_edit_loss`` 每 tick 拨回 CE、``_candidate_edit`` 判
+    patch_present 又升 CG——1:1 镜像自旋（tick 上限自灭停泊）。新锚读当轮
+    edit.json 的豁免章（重复门放行时落的静态事实），复审覆写不了它：迁移
+    仍成立、CG 不被拨回、delta 派发门照常拿到迁移轮 result 路径。
+    """
+    run_dir = seed(
+        tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2
+    )
+    carried = _redirect_resubmitted(run_dir)
+    # 复审跑完落盘：verdict 覆写成放行形态（键控重审后的当轮），rationale 换新
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "critic.json",
+        {"verdict": verdict, "rationale": "复审放行", "edit_round": 2},
+    )
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_state"] == om.CRITIC_GATE
+        assert facts["op_after_result"] == str(carried)
+        assert om.round_result_present(run_dir / "round-1" / "tuning" / OP, 2) is True
+        context = _planning_context(coordinator)
+        assert context.inputs["op_after_result"] == str(carried)
+        tasks = handlers.plan_tasks(context)
+        assert [task.kind for task in tasks] == ["op.delta_report"]
+        assert tasks[0].params["after_result"] == str(carried)
+    finally:
+        coordinator.close()
+    store = StateStore(run_dir, "tuner-demo")
+    try:
+        assert store.events(event_type="op_edit_loss_reset") == []
+    finally:
+        store.close()
+
+
 def test_a_migrated_after_result_unparks_the_delta_dispatch(tmp_path):
     """同场景 CG 段：``op_after_result`` 取迁移轮路径——派 op.delta_report 而非死停泊。
 
@@ -3604,20 +3661,23 @@ def test_a_wholesale_round_loss_still_dials_back_under_redirect(tmp_path):
     ]
 
 
-def test_a_non_redirect_verdict_does_not_carry_the_result(tmp_path):
-    """守卫：critic 判的不是 redirect 就没有迁移——result 半边照旧按未测拨回。
+def test_a_resubmission_without_the_exemption_stamp_does_not_carry(tmp_path):
+    """守卫：当轮 edit.json 无豁免章就没有迁移——章＝门放行过的凭证。
 
-    判准与豁免面同源：重复门的 redirect 豁免认前轮章放行重提，非 redirect 的
-    同 diff 重提本就被它拦在提交门前；万一走到 CG，result 族不认前轮读数
-    ——loss_reset 照旧拨回重走（``op_after_result`` 不落）。
+    刀3 换锚的判准面：豁免章由重复门放行 redirect 重提时落，章缺席＝提交门
+    没放行过这次重提（非 redirect 的同 diff 重提被它拦在提交前；这里如实摆
+    出章缺席的旁路盘面——归档残留/人工摆盘）。旧锚看 critic.json 现行
+    verdict，redirect 在案即认；新锚看章，没放行就没章、没章就没迁移
+    ——门序保证内嵌在判据里。result 半边照旧按未测拨回（``op_after_result``
+    不落），loss_reset 照旧拨回重走。
     """
     run_dir = seed(
         tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2
     )
     _redirect_resubmitted(run_dir)
     _write(
-        run_dir / "round-1" / "tuning" / OP / "critic.json",
-        {"verdict": "approve", "rationale": "ok", "edit_round": 1},
+        run_dir / "round-1" / "tuning" / OP / "rounds" / "2" / "edit.json",
+        {"variable": "v1"},
     )
 
     coordinator = coordinator_for(run_dir)
