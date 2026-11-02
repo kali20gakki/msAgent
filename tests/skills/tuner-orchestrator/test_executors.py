@@ -39,7 +39,12 @@ class FakeScripts:
     写出产物文件以模拟脚本落盘。
     """
 
-    def __init__(self, behaviors: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        behaviors: dict[str, Any] | None = None,
+        *,
+        status_lines: dict[str, str] | None = None,
+    ) -> None:
         self.behaviors = behaviors or {}
         self.calls: list[tuple[str, list[str]]] = []
         # run_command 的 cwd 逐次记录：git 跑在哪个目录是批次 4 的要害——
@@ -50,6 +55,10 @@ class FakeScripts:
         # git 有状态：checkout 移动 HEAD，rev-parse HEAD 读回——假件也得有，
         # 否则"防御性切回提交后复验 HEAD"的用例永远对不上
         self._heads: dict[str, str] = {}
+        # git status 同样有状态：回退形态判定扫的是**丢弃前**的树、代码组复验
+        # 量的是**丢弃后**的树，两次 status 要看见不同的树态——预设的
+        # porcelain 行挂在树上，丢弃（checkout -- .）即清（真 git 如此）
+        self._status_lines: dict[str, str] = dict(status_lines or {})
 
     def run(
         self,
@@ -107,8 +116,14 @@ class FakeScripts:
             return 0, "", ""
         tree = command[2]
         args = command[3:]
-        if args[:1] == ["checkout"] and len(args) > 1 and args[1] != "--":
-            self._heads[tree] = str(args[1])
+        if args[:1] == ["checkout"] and len(args) > 1:
+            if args[1] == "--":
+                # 丢弃工作区改动 → 该树后续 status 答干净（真 git 如此）
+                self._status_lines.pop(tree, None)
+            else:
+                self._heads[tree] = str(args[1])
+        if args[:1] == ["status"]:
+            return 0, self._status_lines.get(tree, ""), ""
         if "rev-parse" not in args:
             return 0, "", ""
         if "--is-inside-work-tree" in args:
@@ -1330,8 +1345,89 @@ def test_rollback_full_mode_verifies_effective_layers(tmp_path, monkeypatch):
 
 
 def test_rollback_fails_when_effective_observation_fails(tmp_path, monkeypatch):
-    """maps 指不到本 run 的实现即判失败：实际在跑的不是回退到的实现，再往
-    下的度量会把别的代码的数字记进账本。"""
+    """② 形态分派的反向钉（17 裁）：树改动带编译产物（.so）→ 编译形态，maps
+    fail 仍判整体失败——分派不是放水。maps 指不到本 run 的实现即判失败：实际
+    在跑的不是回退到的实现，再往下的度量会把别的代码的数字记进账本。（树净
+    形态下 maps fail 不再判失败，由
+    test_rollback_python_form_maps_fail_does_not_gate 钉另一半。）"""
+    from msagent.tuner_orchestrator.executors import redeploy, rollback
+
+    scripts = FakeScripts(status_lines={str(tmp_path): " M lib/libgdn.so\n"})
+    manager = FakeRollbackService(tmp_path / "tuner-demo")
+    deps = make_deps(
+        tmp_path,
+        scripts=scripts,
+        services=manager,
+        http_json=lambda method, url, payload, timeout: (200, "{}"),
+    )
+    monkeypatch.setattr(
+        redeploy, "maps_layer", lambda pid, subs: ("fail", "fake miss")
+    )
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {
+                "repo_dir": str(tmp_path),
+                "target_commit": "abc123",
+                "serve_command": ["vllm", "serve", "x"],
+                "port": 8000,
+                "health_timeout_sec": 1,
+                "model_name": "demo",
+            },
+        ),
+        deps,
+    )
+    assert result.status == "failed" and "生效观测未过" in (result.error or "")
+    assert result.metrics["steps"]["verify_form"] == "compiled"
+
+
+def test_rollback_python_form_maps_fail_does_not_gate(tmp_path, monkeypatch):
+    """① 形态分派（17 裁、27B r002 rollback-0029 同形状）：丢弃前的树改动全
+    .py → python 形态，maps 层照跑照记（布尔 False、三态 fail 落档、note 写明
+    不适用非未通过）但不参与三态合成——整体由进程新起＋冒烟定过。真机形状：
+    qwen 物理回退全对（树回 HEAD、冷加载重启、新进程、冒烟 200），挂的只有
+    maps 层对纯 .py 的结构性失明（期望路径给了工程树、serve 不 mmap 工程树）。"""
+    from msagent.tuner_orchestrator.executors import redeploy, rollback
+
+    scripts = FakeScripts(status_lines={str(tmp_path): " M gdn.py\n"})
+    manager = FakeRollbackService(tmp_path / "tuner-demo")
+    deps = make_deps(
+        tmp_path,
+        scripts=scripts,
+        services=manager,
+        http_json=lambda method, url, payload, timeout: (200, "{}"),
+    )
+    monkeypatch.setattr(
+        redeploy, "maps_layer", lambda pid, subs: ("fail", "fake miss")
+    )
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {
+                "repo_dir": str(tmp_path),
+                "target_commit": "abc123",
+                "serve_command": ["vllm", "serve", "x"],
+                "port": 8000,
+                "health_timeout_sec": 1,
+                "model_name": "demo",
+            },
+        ),
+        deps,
+    )
+    assert result.ok, result.error
+    assert result.metrics["rollback_verified"] is True
+    steps = result.metrics["steps"]
+    assert steps["verify_form"] == "python_layer"
+    effective = steps["verify"]["effective"]
+    assert effective["maps"] is False  # 照记：实测 fail 的布尔照落
+    assert effective["layer_status"]["maps"] == "fail"  # 照记：实测三态在档
+    assert "不适用非未通过" in effective["maps_note"]  # note 写明非未通过
+    assert "fake miss" in effective["maps_note"]  # 实测明细同样在档
+
+
+def test_rollback_clean_tree_retry_dispatches_python_form(tmp_path, monkeypatch):
+    """③ 树净重派形态：熔断重试时树已回净（rollback-0030/0031 的形状），零改动
+    天然落 python 侧——maps 照跑照记不参与合成，重派照走通，不再三连败停泊。"""
     from msagent.tuner_orchestrator.executors import redeploy, rollback
 
     manager = FakeRollbackService(tmp_path / "tuner-demo")
@@ -1357,7 +1453,48 @@ def test_rollback_fails_when_effective_observation_fails(tmp_path, monkeypatch):
         ),
         deps,
     )
+    assert result.ok, result.error
+    assert result.metrics["rollback_verified"] is True
+    assert result.metrics["steps"]["verify_form"] == "python_layer"
+    effective = result.metrics["steps"]["verify"]["effective"]
+    assert effective["maps"] is False
+    assert "不适用非未通过" in effective["maps_note"]
+
+
+def test_rollback_mixed_py_and_so_changes_stay_compiled(tmp_path, monkeypatch):
+    """④ 混合改动（.py＋.so 同树）：有编译产物级改动即编译形态——.py 的存在
+    不把形态拉回 python 侧，maps 照旧参与三态合成，fail 即整体失败。"""
+    from msagent.tuner_orchestrator.executors import redeploy, rollback
+
+    scripts = FakeScripts(
+        status_lines={str(tmp_path): " M gdn.py\n M lib/libgdn.so\n"}
+    )
+    manager = FakeRollbackService(tmp_path / "tuner-demo")
+    deps = make_deps(
+        tmp_path,
+        scripts=scripts,
+        services=manager,
+        http_json=lambda method, url, payload, timeout: (200, "{}"),
+    )
+    monkeypatch.setattr(
+        redeploy, "maps_layer", lambda pid, subs: ("fail", "fake miss")
+    )
+    result = rollback.execute(
+        make_context(
+            "rollback.execute",
+            {
+                "repo_dir": str(tmp_path),
+                "target_commit": "abc123",
+                "serve_command": ["vllm", "serve", "x"],
+                "port": 8000,
+                "health_timeout_sec": 1,
+                "model_name": "demo",
+            },
+        ),
+        deps,
+    )
     assert result.status == "failed" and "生效观测未过" in (result.error or "")
+    assert result.metrics["steps"]["verify_form"] == "compiled"
 
 
 def test_rollback_fails_when_jit_fallback_markers_appear(tmp_path, monkeypatch):
@@ -1397,12 +1534,15 @@ def test_rollback_unavailable_observation_is_succeeded_but_unverified(
     """① 三态：观测通道不在（maps 读不到）＝"没测到"，不判失败——回退序列
     本身已执行完，判失败会按确定性失败自动重试、每次白白重启一回服务。以
     "已执行未复验"收口：succeeded + verified=False + verify_unavailable=True，
-    复验门据 state 文件转 BLOCKED 交人工观测。"""
+    复验门据 state 文件转 BLOCKED 交人工观测。（树带 .so 改动＝编译形态：
+    python 形态的 maps 不参与合成，其"没测到"也不再走这条阻塞路径。）"""
     from msagent.tuner_orchestrator.executors import redeploy, rollback
 
+    scripts = FakeScripts(status_lines={str(tmp_path): " M lib/libgdn.so\n"})
     manager = FakeRollbackService(tmp_path / "tuner-demo")
     deps = make_deps(
         tmp_path,
+        scripts=scripts,
         services=manager,
         http_json=lambda method, url, payload, timeout: (200, "{}"),
     )
@@ -1508,12 +1648,15 @@ def test_rollback_smoke_unavailable_without_http_channel(tmp_path, monkeypatch):
 
 def test_rollback_failed_attempt_carries_steps_detail(tmp_path, monkeypatch):
     """③：复验判失败的失败行带 steps 层明细——真机 0057/0058 复验层误报时
-    排障只能靠猜，就是失败行丢了层明细的教训。"""
+    排障只能靠猜，就是失败行丢了层明细的教训。（树带 .so 改动＝编译形态，
+    maps fail 判失败；python 形态下同注入不再判失败。）"""
     from msagent.tuner_orchestrator.executors import redeploy, rollback
 
+    scripts = FakeScripts(status_lines={str(tmp_path): " M lib/libgdn.so\n"})
     manager = FakeRollbackService(tmp_path / "tuner-demo")
     deps = make_deps(
         tmp_path,
+        scripts=scripts,
         services=manager,
         http_json=lambda method, url, payload, timeout: (200, "{}"),
     )

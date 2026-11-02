@@ -22,7 +22,12 @@
      无 JIT 回退标记。每层结论**三态**：pass / fail / unavailable（① 拍板）——
      "没测到"与"测到没有"是两回事：前者是观测通道不在（/proc 读不到、日志窗口
      划不出、HTTP 通道不可用），后者才是实打实的"在跑的不是回退到的实现"。
-     任一层 fail 即整体判失败（确定的未过）；无 fail 而有 unavailable 即整体
+     maps 层按**回退形态**分派参与（27B r002 rollback-0029/0030/0031 同形态
+     停报、17 裁）：丢弃前的树改动带编译产物（.so/.o 等）→ 三层照旧；全 .py
+     或树净（熔断重试时树已回净）→ python 形态，纯 .py 不经 mmap、maps 对它
+     True/False 都不构成证据，照跑照记（note 写明不适用非未通过）但不参与
+     合成——生效证据＝进程新起＋冒烟。任一**参与**层 fail 即整体判失败
+     （确定的未过）；无 fail 而有 unavailable 即整体
      **不可得**——不判失败（重派只会原样再来一遍、还多烧一次服务重启），以
      "已执行未复验"落 ``state/rollback-<轮>.json``，由阶段谓词转阻塞交人工观测。
    * ``minimal`` 只验代码组（观测通道受限或调试时显式降档）。
@@ -66,6 +71,11 @@ from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 __all__ = ["execute", "register"]
 
 _VERIFY_MODES = ("full", "minimal")
+
+# 回退形态判定的编译产物后缀口径：已跟踪改动里出现任一即编译形态。与 redeploy
+# ``CLASS_PYTHON_LAYER`` 注释（「纯 .py 改动无编译产物，重启即生效」）同一事实
+# 的反面；.yaml/.toml 一类配置与 .py 同侧——重启即生效、在 maps 里同样无证据面
+_COMPILED_SUFFIXES = (".so", ".o", ".a", ".dylib", ".dll", ".pyd")
 
 
 def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
@@ -123,6 +133,13 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_ENVIRONMENT,
         )
     commit_tree = _commit_tree(deps, params, recorded, trees)
+    # 回退形态判定（17 裁、27B r002 rollback-0029/0030/0031 同形态停报定谳）：
+    # 判定源＝丢弃前的树改动——恢复动作一做就看不见了；且 rollback 面前没有
+    # 候选 source/dsl，redeploy classify 的输入面在这里不存在，要丢弃的树改动
+    # 自己就是形态事实。python 形态（全 .py／树净）里 maps 是结构性噪声层，
+    # 照跑照记但不参与三态合成（处置见 _verify_effective）
+    python_form = not _tree_has_compiled_changes(deps, trees)
+    steps["verify_form"] = "python_layer" if python_form else "compiled"
     details: list[str] = []
     for tree in trees:
         restored, detail = _restore_tree(
@@ -190,6 +207,7 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             trees=trees,
             old_pid=old_pid,
             new_pid=new_pid,
+            python_form=python_form,
         )
         verify["effective"] = effective
         verify["effective_status"] = effective_status
@@ -226,11 +244,14 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         layers = effective if isinstance(effective, dict) else {}
         statuses = layers.get("layer_status") or {}
         layer_notes = layers.get("layer_notes") or {}
+        # python 形态的 maps 不参与合成，「没测到」同样不进不可得明细——它不是
+        # 这条复验链的证据层
+        exempt = {"maps"} if python_form else set()
         unavailable_note = (
             "；".join(
                 f"{name}：{layer_notes.get(name, '')}"
                 for name, st in statuses.items()
-                if st == "unavailable"
+                if st == "unavailable" and name not in exempt
             )
             or "生效观测通道不可用"
         )
@@ -344,6 +365,23 @@ def _commit_tree(
     return trees[0]
 
 
+def _tree_has_compiled_changes(deps: ExecutorDeps, trees: list[str]) -> bool:
+    """出：任一树的**已跟踪**改动里是否有编译产物类文件（后缀口径见常量）。
+
+    回退形态的判定源＝丢弃前的树 diff：rollback 面前没有候选 source/dsl，
+    redeploy ``classify`` 的输入面在这里不存在，回退动作要丢弃的树改动自己
+    就是形态事实（恢复一做就看不见了，故在恢复循环之前扫）。带编译产物 →
+    maps 参与三态合成；全 .py 或零改动（含树净重派形态——熔断重试时树已
+    回净）→ python 形态。非 git 树读不到改动、按无编译产物计：那样的树
+    过不了恢复步骤，到不了复验，判定结果无从影响结局。
+    """
+    for tree in trees:
+        for name in pt.tree_status(deps, tree).modified:
+            if Path(name).suffix.lower() in _COMPILED_SUFFIXES:
+                return True
+    return False
+
+
 def _restore_tree(
     deps: ExecutorDeps, tree: str, target: str | None
 ) -> tuple[bool, str]:
@@ -407,13 +445,23 @@ def _verify_effective(
     trees: list[str],
     old_pid: int | None,
     new_pid: int | None,
+    python_form: bool,
 ) -> tuple[str, dict[str, Any]]:
     """full 档的生效观测（redeploy 三层同款、方向无关）：新起进程 / maps / 冒烟。
 
-    出：``(整体结论, 各层结果)``。整体结论**三态**（① 拍板）：任一层 ``fail``
-    即 ``"fail"``（确定的未过——在跑的不是回退到的实现）；无 fail 而有
-    ``unavailable`` 即 ``"unavailable"``（观测通道不在，重派只会原样再来一遍）；
-    否则 ``"pass"``。各层结果带 ``layer_status``/``layer_notes``（层名→三态/
+    入：``deps``、``params``（冒烟用）、``trees`` 恢复的树、``old_pid``/
+    ``new_pid`` 重启前后进程号、``python_form`` 回退形态（丢弃前的树改动无
+    编译产物类文件——判定在 execute 里、恢复动作之前做，丢弃后即不可复现）。
+    出：``(整体结论, 各层结果)``。整体结论**三态**（① 拍板）：任一**参与**层
+    ``fail`` 即 ``"fail"``（确定的未过——在跑的不是回退到的实现）；无 fail
+    而有 ``unavailable`` 即 ``"unavailable"``（观测通道不在，重派只会原样再来
+    一遍）；否则 ``"pass"``。参与层集按形态分派（17 裁、27B r002
+    rollback-0029/0030/0031 同形态停报定谳——与 redeploy 口一同一条根：maps
+    对 python 形态 True/False 都不构成证据＝结构性噪声层）：python 形态剥离
+    maps，生效证据＝进程新起（重启加载 HEAD 版 .py）＋冒烟，maps 照跑照记
+    ——三态与布尔如实落档、note 写明「不适用非未通过」，读档的人不必猜
+    maps=False 是「测到没有」还是「结构性测不到」；编译形态三层照旧。各层
+    结果带 ``layer_status``/``layer_notes``（层名→三态/
     说明）与既有布尔键（``new_process``/``maps``/``no_jit_fallback``——pass 的
     折叠，redeploy 布尔口径可对照读）。
 
@@ -442,6 +490,14 @@ def _verify_effective(
         expected.append(pkg_dir)
     pid = new_pid or old_pid or 0
     statuses["maps"], notes["maps"] = rd.maps_layer(pid, expected)
+    if python_form:
+        # 照跑照记之后的「不适用」标注（照抄口一 note 文案形态）：实测三态留在
+        # layer_status、布尔照落，note 写明该层对本形态不适用非未通过
+        notes["maps"] = (
+            "python 层改动不经 mmap，该层对本形态不适用非未通过——生效证据＝"
+            "进程新起（重启加载 HEAD 版 .py）＋冒烟；maps 实测照记："
+            + notes["maps"]
+        )
     # 第三层：冒烟后 serve.log 无 JIT 回退标记
     manager = deps.service_manager()
     parts = rd._smoke_parts(
@@ -468,9 +524,17 @@ def _verify_effective(
         statuses["smoke"] = "pass"
         notes["smoke"] = parts["note"]
 
-    if "fail" in statuses.values():
+    # 三态合成按形态分派参与层集：python 形态剥离 maps（fail 判定只看
+    # new_process＋smoke），编译形态照旧任一层 fail 即 fail。合取框架本身
+    # 不变——变的只是参与集，与 redeploy 口一「按形态换证据面不是少验」
+    # 同一条纪律：分派不是放水，编译形态的 maps fail 照样整体判失败
+    participating = (
+        ("new_process", "smoke") if python_form else ("new_process", "maps", "smoke")
+    )
+    verdicts = [statuses[name] for name in participating]
+    if "fail" in verdicts:
         status = "fail"
-    elif "unavailable" in statuses.values():
+    elif "unavailable" in verdicts:
         status = "unavailable"
     else:
         status = "pass"
