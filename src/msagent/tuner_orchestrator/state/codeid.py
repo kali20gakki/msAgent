@@ -50,6 +50,7 @@ __all__ = [
     "UNKNOWN",
     "compute",
     "describe",
+    "producer_matches_current",
     "rows_since",
     "observe",
     "reset_cache",
@@ -143,6 +144,34 @@ def _compute_uncached() -> dict[str, Any]:
         "files": count,
         "bytes": total,
     }
+
+
+def producer_matches_current(payload: dict[str, Any]) -> bool:
+    """入：``payload`` 落盘产物内容（如 round-N.json）。出：其 producer 戳是否与
+    当前进程代码身份**一致**（含三种"不拦"形态）。
+
+    【第六刀消费面·单源】消费侧出处核：写侧（report.round_summary）落的是**写它
+    那份代码**的身份（:func:`compute` 进程内缓存、贴近 import 时刻）；本函数算当前
+    身份与之比对。判据只用"有戳且失配"——旧盘无戳（升级前落盘的轮）不核（115
+    round-4 那类旧产物由 ④ 的 comparable 面拦，不由身份面拦），当前身份 UNKNOWN
+    也不核（哈希不出身份时的降级方向是"多算/不拦"，见模块说明），producer 段
+    非字典或戳非非空字符串同样不核（无戳不核）。
+
+    语义自 decision.collect 的原地内联逐条照抄、行为等价；两张消费面——decision
+    的 ``stale_producer_rounds``（DECIDE 面）与 predicates 冻结的
+    ``round_json_current_producer``（EV-5 面）——自此同源。这正是第五案（一个
+    产物两套新鲜度契约）的接线点：装机续行时旧戳轮摘要若从 EV 面直通 DECIDE 才
+    被拦（resume24 的 BLOCKED_ROUND_ARTIFACT），两套契约各说各话；单源后 EV-5
+    加严，失配轮在装配面就停下等重派刷新，不再漏到消费面兜底。
+    """
+    current = compute()["code_id"]
+    if current == UNKNOWN:
+        return True
+    producer = payload.get("producer") if isinstance(payload, dict) else None
+    stamp = producer.get("code_id") if isinstance(producer, dict) else None
+    if not (isinstance(stamp, str) and stamp):
+        return True
+    return stamp == current
 
 
 def observe(run_dir: Path, *, now: str) -> dict[str, Any]:

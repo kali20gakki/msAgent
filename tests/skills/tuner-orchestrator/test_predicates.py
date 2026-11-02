@@ -56,6 +56,7 @@ def test_decide_performs_no_io(monkeypatch):
             projection_report_present=True,
             round_json_present=True,
             round_schema_ok=True,
+            round_json_current_producer=True,
         )
     )
     assert decision is not None and decision.target == pm.DECIDE
@@ -761,6 +762,7 @@ def test_e2e_blocks_when_projection_params_missing():
         projection_report_present=False,
         round_json_present=True,
         round_schema_ok=True,
+        round_json_current_producer=True,
     )
     decision = decide_next_phase(inputs)
     assert decision is not None
@@ -783,8 +785,33 @@ def test_e2e_projection_params_present_stays_in_failure_loop():
         projection_params_present=True,
         round_json_present=True,
         round_schema_ok=True,
+        round_json_current_producer=True,
     )
     assert decide_next_phase(inputs) is None
+
+
+def test_e2e_producer_stale_stays_schema_bad_still_blocks():
+    """EV-5 三键合取后 ：1119 分支的两半：producer 失配＝产物**旧了**（不是
+    坏了）——停留本阶段等 report.round_summary 重派刷新（None 自愈，不
+    BLOCKED）；schema 不过＝产物坏了——照旧 BLOCKED_ROUND_ARTIFACT 报人。
+    收窄前两态共用一个 BLOCKED 分支（EV-5 关且件在场），语义按病种分开后
+    各自钉死，谁也不许漂回对方。"""
+    inputs = _inputs(
+        pm.E2E_VALIDATE,
+        bench_lock_match=True,
+        round_golden_present=True,
+        round_perf_rounds=3,
+        projection_report_present=True,
+        round_json_present=True,
+        round_schema_ok=True,
+        round_json_current_producer=False,
+    )
+    assert decide_next_phase(inputs) is None
+
+    inputs["round_schema_ok"] = False
+    decision = decide_next_phase(inputs)
+    assert decision is not None
+    assert decision.blocked_reason == "BLOCKED_ROUND_ARTIFACT"
 
 
 def test_decide_routes_by_verdict():

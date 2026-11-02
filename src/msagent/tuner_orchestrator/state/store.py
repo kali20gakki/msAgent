@@ -150,7 +150,10 @@ class StateStore:
         """入：``run_dir`` run 目录（库与事件落在其 ``state/`` 与 ``events/`` 下）、
         ``run_id`` run 标识。出：无（建库建表；schema 版本不符时抛 RuntimeError）。
         """
-        self.run_dir = Path(run_dir)
+        # resolve 与 coordinator/freeze 的 run_dir 口径对齐：真机以 CWD 相对路径
+        # 起 run，库、事件与下游（如 effective_projection_params 的推算）自此
+        # 一律拿绝对路径
+        self.run_dir = Path(run_dir).resolve()
         self.run_id = run_id
         self.db_path = self.run_dir / "state" / "coordinator.db"
         self.events_path = self.run_dir / "events" / "events.jsonl"

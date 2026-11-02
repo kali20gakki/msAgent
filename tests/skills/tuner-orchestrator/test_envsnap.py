@@ -691,6 +691,58 @@ def test_unknown_identity_disables_the_check(tmp_path, monkeypatch):
     assert decision.evaluate(inputs).action == "continue"
 
 
+def test_degrade_forms_open_both_consumer_faces(tmp_path, monkeypatch):
+    """【第五案接线·降级同源双向】无戳的各形态与当前身份 UNKNOWN：EV-5 面
+    （freeze 的 round_json_current_producer）与 DECIDE 面（collect 的
+    stale_producer_rounds）必须**同开**——降级方向朝"多算/不拦"，且两张
+    消费面共 codeid.producer_matches_current 单源，不许一个开一个关。"""
+
+    def _assert_both_open(root: Path) -> None:
+        assert decision.collect(root).stale_producer_rounds == ()
+        frozen = freeze_predicate_inputs(root, pm.E2E_VALIDATE, 1)
+        assert frozen["round_json_current_producer"] is True
+
+    monkeypatch.setattr(
+        decision.codeid, "compute", lambda: {"code_id": "new-code", "files": 1}
+    )
+    for name, producer in (
+        ("unstamped", None),
+        ("empty-segment", {}),
+        ("empty-stamp", {"code_id": ""}),
+        ("non-str-stamp", {"code_id": 123}),
+        ("non-dict-segment", "handoff"),
+    ):
+        _assert_both_open(_write_collect_run(tmp_path / name, producer))
+
+    # 当前身份 UNKNOWN → 两面同开（不用猜的身份拦人）
+    monkeypatch.setattr(
+        decision.codeid, "compute", lambda: {"code_id": decision.codeid.UNKNOWN}
+    )
+    _assert_both_open(
+        _write_collect_run(
+            tmp_path / "unknown-current", {"code_id": "whatever", "task_id": "r001-x-1"}
+        )
+    )
+
+
+def test_both_consumer_faces_flip_with_the_single_source(tmp_path, monkeypatch):
+    """【第五案接线·同源钉】把单源辅助整个换掉，两张消费面必须一起翻——
+    EV-5 面（freeze 键）关、DECIDE 面（collect 报失配）同刻红。
+
+    若两面各自内联判据（第五案的成因），换掉一个只会翻一面：装配面放行、
+    消费面拦截——resume24 的 BLOCKED_ROUND_ARTIFACT 即此形态的实锤
+    （一个产物两套新鲜度契约）。"""
+    monkeypatch.setattr(
+        decision.codeid, "producer_matches_current", lambda payload: False
+    )
+    root = _write_collect_run(
+        tmp_path, {"code_id": "any-stamp", "task_id": "r001-x-1"}
+    )
+    assert decision.collect(root).stale_producer_rounds == (1,)
+    frozen = freeze_predicate_inputs(root, pm.E2E_VALIDATE, 1)
+    assert frozen["round_json_current_producer"] is False
+
+
 # ------------------------------------------------- verdict 的产出方
 
 

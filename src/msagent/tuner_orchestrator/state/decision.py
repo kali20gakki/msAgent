@@ -267,19 +267,13 @@ def collect(
     rounds.sort(key=lambda item: item.round_no)
 
     # 【第六刀消费面】消费侧出处核：可读轮的 producer 戳 vs 当前进程代码身份。
-    # 写侧（report.round_summary）落的是**写它那份代码**的身份（codeid.compute
-    # 进程内缓存、贴近 import 时刻）；此处算当前身份逐轮比对。判据只用
-    # "有戳且失配"——旧盘无戳（升级前落盘的轮）不核（115 round-4 那类旧产物由
-    # ④ 的 comparable 面拦，不由身份面拦），当前身份 UNKNOWN 也不核（哈希不出
-    # 身份时的降级方向是"多算/不拦"，见 codeid 模块说明）。
-    current_code_id = codeid.compute()["code_id"]
-    stale_producer: list[int] = []
-    if current_code_id != codeid.UNKNOWN:
-        for item in rounds:
-            producer = item.raw.get("producer")
-            stamp = producer.get("code_id") if isinstance(producer, dict) else None
-            if isinstance(stamp, str) and stamp and stamp != current_code_id:
-                stale_producer.append(item.round_no)
+    # 判据单源在 codeid.producer_matches_current（无戳不核、UNKNOWN 不核、有戳
+    # 且失配才算旧产出；叙事见该函数 docstring）——predicates 冻结的
+    # round_json_current_producer（EV-5 面）与这里的 stale_producer_rounds 同一
+    # 判据，一个产物不许再有两套新鲜度契约（第五案）。
+    stale_producer: list[int] = [
+        item.round_no for item in rounds if not codeid.producer_matches_current(item.raw)
+    ]
 
     return EvalInputs(
         baseline=baseline,
@@ -523,14 +517,21 @@ def evaluate(inputs: EvalInputs) -> Verdict:
     # 【第六刀消费面】最新 done 轮的 producer 戳与当前进程身份不符 → blocked。
     # 产出面（规划器的 done_by_current_code）负责不派发不消费旧码成功行；此处
     # 兜的是消费面：判定代码升级后，若最新轮仍是旧码产出的轮摘要——判据在新
-    # 代码里跑、读数在旧代码语义下产出，路由结论两边都不认。转阻塞报人重跑
-    # 该轮 E2E（阶段可重派、自愈），不替它猜一个结论。历史轮不拦：它们只作
-    # 审计证据，进判定的只有最新 done 轮
+    # 代码里跑、读数在旧代码语义下产出，路由结论两边都不认。转阻塞报人（处置
+    # 见下方文案：刷新轮摘要而非重跑压测），不替它猜一个结论。历史轮不拦：它们
+    # 只作审计证据，进判定的只有最新 done 轮。EV-5 加严（装配面同判据拦截）后
+    # 本门正常只剩回流兜底位——装机续行的新失配轮在 E2E_VALIDATE 就停下等
+    # report.round_summary 重派刷新了
     if done[-1].round_no in inputs.stale_producer_rounds:
         n = done[-1].round_no
         return _blocked(
             f"round-{n} 的轮摘要是旧代码产出的（producer 戳与当前代码身份不符），"
-            "当前判定代码不消费它——请重跑该轮 E2E 复测（阶段可重派）后重判",
+            "当前判定代码不消费它。修复**不需要重跑压测**——压测件是幂等键控的，"
+            "重派也不会再跑；要刷新的是轮摘要本身：回 E2E_VALIDATE 阶段重派"
+            " report.round_summary（同轮重写、新代码落新戳，不重测）。若当前阻塞"
+            "停泊自 DECIDE 面（state/phase.json 的 blocked_from=DECIDE），直通"
+            " DECIDE 不会重派轮摘要、旧 verdict 会继续顶门——先把 blocked_from "
+            "指回 E2E_VALIDATE 再 resume --unblock（解除走 blocked_from）",
             inputs,
             latest_round_no=n,
         )

@@ -1052,6 +1052,162 @@ def test_e2e_projection_derivation_replicates_27b_round3(tmp_path):
     assert (run_dir / "baseline" / "e2e" / "perf" / "r2.json").exists()
 
 
+def _seed_ev_green_round(
+    run_dir: Path,
+    round_no: int,
+    *,
+    producer: dict | None,
+) -> None:
+    """入：EV-1~EV-4 全绿的盘面＋带 ``producer`` 戳的 schema 合法轮摘要。
+    出：无（全落 ``run_dir`` 下）。
+
+    【第五案接线·自愈钉夹具】EV-1（基线与轮摘要同锁）、EV-2（本轮精度件）、
+    EV-3（三轮压测件）、EV-4（折算报告）齐备——EV-5 是唯一变量，由轮摘要的
+    ``producer`` 戳与 monkeypatch 的当前身份共同决定。golden 清单刻意不落
+    ``baseline/e2e/accuracy/golden.json``：规划器的精度比对分支由此跳过，
+    夹具不掺无关变量。
+    """
+    (run_dir / "baseline").mkdir(parents=True, exist_ok=True)
+    (run_dir / "baseline" / "baseline.json").write_text(
+        json.dumps({"throughput_median": 100.0, "bench_lock": {"seed": 0}}),
+        encoding="utf-8",
+    )
+    round_dir = run_dir / f"round-{round_no}"
+    (round_dir / "e2e" / "accuracy").mkdir(parents=True, exist_ok=True)
+    (round_dir / "e2e" / "accuracy" / "golden-1.json").write_text(
+        json.dumps({"precision_pass": True}), encoding="utf-8"
+    )
+    perf = round_dir / "e2e" / "perf"
+    perf.mkdir(parents=True, exist_ok=True)
+    for repeat in range(1, handlers.PERF_ROUNDS + 1):
+        (perf / f"r{repeat}.json").write_text(
+            json.dumps({"output_throughput": 101.0}), encoding="utf-8"
+        )
+    (round_dir / "projection_report.md").write_text("# 折算报告\n", encoding="utf-8")
+    payload = {
+        "round": round_no,
+        "status": "active",
+        "action": None,
+        "candidates_remaining": 0,
+        "bench_lock": {"seed": 0},
+        "e2e": {
+            "throughput_median": 101.0,
+            "gain_vs_baseline_pct": 1.0,
+            "gain_vs_last_effective_pct": 1.0,
+            "precision_pass": True,
+            "service_stable": True,
+            "comparable": True,
+        },
+    }
+    if producer is not None:
+        payload["producer"] = producer
+    (round_dir / f"round-{round_no}.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+
+
+def test_e2e_stale_producer_stays_and_redispatches_round_summary(
+    tmp_path, monkeypatch
+):
+    """钉 1（自愈钉·第五案接线）：EV-1~EV-4 全绿×轮摘要 producer 失配——
+    EV-5 关、阶段**不判 BLOCKED 也不迁 DECIDE**（BLOCKED 分支收窄为 schema
+    专属），规划器按当前代码键控重派 report.round_summary（旧码成功行不顶
+    门）；同轮重写盖新戳后重冻 EV-5 开、迁 DECIDE。
+
+    修前此形态直通 DECIDE 才被消费面拦成 BLOCKED_ROUND_ARTIFACT（resume24
+    实锤——aggregate/golden/projection 新界重派而 round_summary 派发格被同
+    tick 迁移跳过），且处方说「重跑该轮 E2E」而压测是幂等键控的、永不重跑
+    ——修后装配面自愈，报人面不再被触发。"""
+    from msagent.tuner_orchestrator.phases.predicates import (
+        decide_next_phase,
+        freeze_predicate_inputs,
+    )
+    from msagent.tuner_orchestrator.state import codeid
+
+    monkeypatch.setattr(
+        codeid, "compute", lambda: {"code_id": "fresh-code", "files": 1}
+    )
+    run_dir = tmp_path / "tuner-demo"
+    _seed_ev_green_round(
+        run_dir, 1, producer={"code_id": "old-code", "task_id": "r001-x-0009"}
+    )
+
+    frozen = freeze_predicate_inputs(run_dir, pm.E2E_VALIDATE, 1)
+    assert frozen["round_json_present"] is True
+    assert frozen["round_schema_ok"] is True
+    assert frozen["round_json_current_producer"] is False
+    decision = decide_next_phase(frozen)
+    assert decision is None  # 自愈：停留本阶段，不 BLOCKED、不迁 DECIDE
+
+    # 规划面：其余 E2E 步的成功行 finished_at 缺省＝计入（当前码认账），唯
+    # 轮摘要的成功行拨回分界点之前（resume24 的 0035 即此形态）→ 重派
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        done=[
+            ("env.snapshot", 1),
+            ("bench.perf", handlers.PERF_ROUNDS),
+            ("bench.aggregate", 1),
+            ("report.projection", 1),
+            ("report.round_summary", 1),
+        ],
+    )
+    try:
+        for row in context.store.tasks_by_state("succeeded"):
+            if row["kind"] == "report.round_summary":
+                context.store.update_task(
+                    row["task_id"], finished_at="2020-01-01T00:00:00+00:00"
+                )
+        context.code_since = "2021-01-01T00:00:00+00:00"
+        assert kinds_of(handlers.plan_tasks(context)) == ["report.round_summary"]
+    finally:
+        context.store.close()
+
+    # 同轮重写（新代码落新戳）→ 重冻 EV-5 开 → 迁 DECIDE
+    _seed_ev_green_round(
+        run_dir, 1, producer={"code_id": "fresh-code", "task_id": "r001-x-0010"}
+    )
+    frozen = freeze_predicate_inputs(run_dir, pm.E2E_VALIDATE, 1)
+    assert frozen["round_json_current_producer"] is True
+    decision = decide_next_phase(frozen)
+    assert decision is not None and decision.target == pm.DECIDE
+    assert decision.gate_results["EV-5"] is True
+
+
+def test_e2e_stale_producer_selfheal_replicates_27b_resume24(tmp_path, monkeypatch):
+    """钉 2（27B 现场复刻·resume24 实锤形态）：round-3.json 的 producer 戳是
+    42e53db 时代的 b9737c17ec830b76、当前进程是装机后的新身份，EV-1~EV-4
+    全绿（projection_report.md 已落、三轮压测件在、精度件在、口径锁一致）。
+    修前：EV 门全过→同 tick 迁 DECIDE→evaluate 消费面拦 BLOCKED_ROUND_
+    ARTIFACT；修后：EV-5 在装配面即关→停留→重派 round_summary 同轮重写→
+    重冻迁 DECIDE。两步与钉 1 同款，戳值逐位取自真机取证件。"""
+    from msagent.tuner_orchestrator.phases.predicates import (
+        decide_next_phase,
+        freeze_predicate_inputs,
+    )
+    from msagent.tuner_orchestrator.state import codeid
+
+    monkeypatch.setattr(
+        codeid, "compute", lambda: {"code_id": "post-install", "files": 1}
+    )
+    run_dir = tmp_path / "tuner-demo"
+    _seed_ev_green_round(
+        run_dir, 3, producer={"code_id": "b9737c17ec830b76", "task_id": "r003-x-0035"}
+    )
+
+    frozen = freeze_predicate_inputs(run_dir, pm.E2E_VALIDATE, 3)
+    assert frozen["round_json_current_producer"] is False
+    assert decide_next_phase(frozen) is None
+
+    # 装机单捎的手术步之外的机器面：重写即自愈（不动 DB、不动压测件）
+    _seed_ev_green_round(
+        run_dir, 3, producer={"code_id": "post-install", "task_id": "r003-x-0036"}
+    )
+    frozen = freeze_predicate_inputs(run_dir, pm.E2E_VALIDATE, 3)
+    decision = decide_next_phase(frozen)
+    assert decision is not None and decision.target == pm.DECIDE
+
+
 def test_decide_plans_once(tmp_path):
     """判定一轮只需一次：它只读产物不改状态，重复执行无意义。"""
     context = make_plan_context(tmp_path, pm.DECIDE, params={"max_rounds": 20})

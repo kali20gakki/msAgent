@@ -42,6 +42,7 @@ from msagent.tuner_orchestrator.phases.model import (
     Decision,
     ExitReason,
 )
+from msagent.tuner_orchestrator.state import codeid
 from msagent.tuner_orchestrator.state import schema
 from msagent.tuner_orchestrator.state.bench_lock import build_bench_lock
 
@@ -388,6 +389,18 @@ def freeze_predicate_inputs(
         )
         inputs["round_schema_ok"] = not errors
         inputs["round_schema_errors"] = [str(e) for e in errors]
+        # 【第五案接线·EV-5 加严】轮摘要的 producer 新鲜度与 schema 同格冻结
+        # （strict：件缺席则键不落，门读 bool 缺省 False）。判据单源＝codeid.
+        # producer_matches_current——decision.collect 的 stale_producer_rounds
+        # 同款。此前 EV-5 只查在场×schema，而 DECIDE 消费面查 producer 戳：一个
+        # 产物两套新鲜度契约，装机续行时 aggregate/golden/projection 新界重派而
+        # round_summary 派发格被同 tick 迁移跳过，旧戳轮摘要直通 DECIDE 才被拦
+        # （BLOCKED_ROUND_ARTIFACT，resume24 实锤）。加严后失配轮在装配面就
+        # 停下（EV-5 关、阶段不迁移），规划器重派 report.round_summary 同轮重写
+        # 新戳自愈
+        inputs["round_json_current_producer"] = codeid.producer_matches_current(
+            round_json
+        )
         e2e = round_json.get("e2e") or {}
         inputs["round_comparable"] = e2e.get("comparable", True)
         inputs["round_action"] = round_json.get("action")
@@ -1093,14 +1106,23 @@ def _redeploy(inputs: dict[str, Any]) -> Decision | None:
 
 
 def _e2e_validate(inputs: dict[str, Any]) -> Decision | None:
-    """E2E_VALIDATE → DECIDE：EV-1~EV-5。本阶段只采集落盘，不做裁决。"""
+    """E2E_VALIDATE → DECIDE：EV-1~EV-5。本阶段只采集落盘，不做裁决。
+
+    EV-5 是三键合取（在场×schema×producer 新鲜）——producer 失配**不再判
+    BLOCKED**（:1119 分支收窄为 schema 专属），而是返回 None 停留本阶段：
+    规划器对 report.round_summary 按当前代码键控重派（done_by_current_code），
+    同轮重写轮摘要即盖新戳，下一 tick 重冻 EV-5 打开、再迁 DECIDE——自愈
+    而非报人。判据与 DECIDE 消费面（decision.collect 的 stale_producer_rounds）
+    同源（codeid.producer_matches_current），两套新鲜度契约由此合一（第五案）。
+    """
     gates = {
         "EV-1": bool(inputs.get("bench_lock_match")),
         "EV-2": bool(inputs.get("round_golden_present")),
         "EV-3": int(inputs.get("round_perf_rounds") or 0) >= MIN_PERF_ROUNDS,
         "EV-4": bool(inputs.get("projection_report_present")),
         "EV-5": bool(inputs.get("round_json_present"))
-        and bool(inputs.get("round_schema_ok")),
+        and bool(inputs.get("round_schema_ok"))
+        and bool(inputs.get("round_json_current_producer")),
     }
     if not gates["EV-1"] and inputs.get("bench_lock_match") is not None:
         detail_suffix = (
@@ -1116,7 +1138,10 @@ def _e2e_validate(inputs: dict[str, Any]) -> Decision | None:
         )
     if all(gates.values()):
         return _decision(DECIDE, ExitReason.MEASURED, gates, inputs)
-    if gates["EV-5"] is False and inputs.get("round_json_present"):
+    # BLOCKED 收窄为 schema 专属：条件与旧 EV-5 定义（在场×schema）下的
+    # 「EV-5 关且件在场」逐字等价，而 producer 失配不再落此门——那不是产物
+    # 坏了（人无从修 schema），是产物旧了（阶段重派刷新即自愈，见函数 docstring）
+    if inputs.get("round_json_present") and not inputs.get("round_schema_ok"):
         return _blocked(
             "BLOCKED_ROUND_ARTIFACT",
             inputs,

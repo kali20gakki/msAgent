@@ -57,6 +57,20 @@ def test_create_and_read_run(store):
     assert json.loads(run["intent_json"])["mode"] == "full_loop"
 
 
+def test_relative_run_dir_is_resolved_to_absolute(tmp_path, monkeypatch):
+    """相对路径起 run（真机 CWD 相对形态）→ run_dir 绝对化：库、事件与下游
+    推算（如 effective_projection_params 的五参路径）自此一律拿绝对路径，
+    与 coordinator/freeze 的 run_dir resolve 口径对齐（结构口刀的观察项收口，
+    捎带小刀）。"""
+    monkeypatch.chdir(tmp_path)
+    instance = StateStore(Path("tuner-demo"), "tuner-demo")
+    try:
+        assert instance.run_dir.is_absolute()
+        assert instance.run_dir == (tmp_path / "tuner-demo").resolve()
+    finally:
+        instance.close()
+
+
 def test_phase_lifecycle(store):
     """进入与退出阶段各留一条历史记录，退出原因随之落库，run 的当前阶段同步更新。"""
     store.enter_phase("PREFLIGHT", 1)
