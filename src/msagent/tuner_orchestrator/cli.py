@@ -887,8 +887,8 @@ def _report(args: argparse.Namespace) -> int:
         chosen = rounds[-1]
     else:
         console.print_error(
-            "还没有任何报告产物。投射报告在每轮 REPORT 阶段生成"
-            f"（round-N/projection_report.md），终报在结束时生成（final_report.md）。"
+            "还没有任何报告产物。投射报告在每轮 E2E_VALIDATE 阶段生成"
+            f"（round-N/projection_report.md），终报在收口时生成（final_report.md）。"
             f"当前：{run.get('current_phase')} 第 {run.get('round_no')} 轮"
         )
         return 1

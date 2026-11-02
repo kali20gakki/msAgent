@@ -29,6 +29,7 @@ from typing import Any
 
 from msagent.tuner_orchestrator import process
 from msagent.tuner_orchestrator.executors import register_all
+from msagent.tuner_orchestrator.executors import report as report_exec
 from msagent.tuner_orchestrator.executors.base import ExecutorDeps
 from msagent.tuner_orchestrator.phases import handlers, handoff
 from msagent.tuner_orchestrator.phases import model as pm
@@ -572,8 +573,28 @@ class Coordinator:
         outcome.progressed = True
 
         if decision.target == pm.CLOSE:
+            # 终报内联生成（0.5B 断链修复，用户拍板方案 A）：收口当刻由代码从
+            # 盘上产物确定性拼装 final_report.md——零 LLM 零会话零提案。旧路
+            # report.final 是活死条目：目录有条目、执行器有注册，但 CLOSE 不在
+            # 任何角色的承接面里，无人能提案，0.5B 收口后终报从未生成。
+            # fail-soft：终报缺失不该让 run 收不了口，失败只记入 detail 留痕
+            ok, note = report_exec.write_final_report(
+                self.run_dir,
+                stop_reason=decision.reason,
+                based_on_round=source_round,
+            )
             outcome.stop_reason = "closed"
-            outcome.detail = decision.reason
+            outcome.detail = (
+                decision.reason
+                if ok
+                else f"{decision.reason}；终报生成失败：{note}"
+            )
+            # 收口即停服（同批修）：此前本分支只置位即返回——run_stopped 事件、
+            # run 行 stop_reason 与服务/租约回收全不发生，而 CLOSE tick 永远不
+            # 来（run 循环见 stop_reason 即退出），0.5B 收口后服务占着共享集群
+            # 的卡直到人工发现。语义红线不变：停服失败不影响收口结论——
+            # _release_service 吞 OSError 不上抛
+            self._record_stop("closed", decision.reason)
         elif decision.target == pm.BLOCKED:
             outcome.stop_reason = "blocked"
             outcome.detail = decision.detail or decision.reason
@@ -2843,10 +2864,12 @@ class Coordinator:
     def _release_service(self, reason: str) -> None:
         """入：``reason`` 停止原因。出：无（停止服务并释放租约）。
 
-        非正常结束时（阻塞、停滞、预算耗尽）同样要回收服务——它占着共享集群的
-        计算卡与端口，不释放会使下一个 run 在预检阶段被端口占用拦住，而排查方向
-        完全指向别处。``CLOSE`` 阶段本就会派停服任务，故此处只处理未走到终态的
-        路径。
+        非正常结束时（阻塞、停滞、预算耗尽）与收口（closed）都经此回收——服务
+        占着共享集群的计算卡与端口，不释放会使下一个 run 在预检阶段被端口占用
+        拦住，而排查方向完全指向别处。收口路径原以为「CLOSE 阶段本就会派停服
+        任务」，实际 CLOSE tick 永远不来（run 循环见 stop_reason 即退出），
+        0.5B 收口后服务一直占着——故收口当刻在 ``_apply_decision`` 内同步调用
+        本方法；``_close`` 规划器的 service.stop 派发只作 resume 兜底路径。
 
         以 ``keep_service_on_stop`` 关闭该行为：阻塞后若要连上服务排查现场，
         保留它比产物更直接。默认回收，因为"下一个 run 被莫名拦住"的代价高于

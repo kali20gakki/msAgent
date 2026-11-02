@@ -190,19 +190,40 @@ def test_catalogue_phase_scope_covers_where_handlers_plan_it():
     assert "def _baseline" in source  # 结构假设：规划器为模块级私有函数
 
 
-def test_proposable_actions_are_exactly_seven():
-    """可提案动作恰好 7 个，且集中在真有多个合法下一步的阶段。
+def test_proposable_actions_are_exactly_six():
+    """可提案动作恰好 6 个，且集中在真有多个合法下一步的阶段。
 
     数量本身是设计约束：可提案面越大，AI 能改动的东西越多，而度量主权要求基准、
     采集、精度、裁决一律不可提案。此用例在有人把度量类动作改成可提案时失败。
+    终报不走提案（收口当刻由协调器内联确定性生成，方案 A）：report.final 退役后
+    CLOSE 阶段无可提案动作，CLOSE 从阶段集合里消失。
     """
-    assert len(ac.PROPOSABLE_ACTIONS) == 7, sorted(ac.PROPOSABLE_ACTIONS)
+    assert len(ac.PROPOSABLE_ACTIONS) == 6, sorted(ac.PROPOSABLE_ACTIONS)
     phases = {
         phase
         for name in ac.PROPOSABLE_ACTIONS
         for phase in ac.ACTION_CATALOGUE[name].phase_scope
     }
-    assert phases == {pm.ATTRIBUTION, pm.OPERATOR_TUNING, pm.CLOSE}, sorted(phases)
+    assert phases == {pm.ATTRIBUTION, pm.OPERATOR_TUNING}, sorted(phases)
+
+
+def test_proposable_actions_have_a_role_that_covers_their_phase():
+    """结构防复发：每个可提案动作的阶段面必须有角色承接（交集非空）。
+
+    report.final 曾是活死条目——phases=(CLOSE,) 而无任何角色承接 CLOSE：目录里
+    有条目、执行器也注册了，却永远无人提案，0.5B run 收口后终报从未生成。此用例
+    在再出现这类条目时失败：有目录条目就必须有潜在提案人，否则它只是看起来
+    可达。
+    """
+    from msagent.tuner_orchestrator.agents.registry import AGENT_ROLES
+
+    covered = {phase for spec in AGENT_ROLES.values() for phase in spec.phases}
+    for name in sorted(ac.PROPOSABLE_ACTIONS):
+        scope = set(ac.ACTION_CATALOGUE[name].phase_scope)
+        assert scope & covered, (
+            f"{name} 的阶段面 {sorted(scope)} 无任何角色承接——"
+            "有条目无提案人，是又一枚活死条目"
+        )
 
 
 @pytest.mark.parametrize(
@@ -421,6 +442,20 @@ def test_unknown_action_name_is_denied():
     decision = gate.validate_intent(_propose("op.magic", pm.OPERATOR_TUNING))
     assert decision.rules == ("coordinator_managed_action",)
     assert "op.plan" in decision.denials[0].hint
+
+
+def test_retired_final_report_proposal_is_denied_by_catalog():
+    """退役后的 report.final 提案在准入层就拒（条目不在目录）。
+
+    终报改由收口内联生成（方案 A）后目录里不再有条目——旧提案撞进来要当场说破
+    「不在动作目录」并指路，不能留成有执行器没目录（或反向）的悬空态。CLOSE 阶段
+    的指路文案应明说该阶段无可提案动作。
+    """
+    decision = gate.validate_intent(_propose("report.final", pm.CLOSE))
+    assert decision.rules == ("coordinator_managed_action",)
+    hint = decision.denials[0].hint
+    assert "不在动作目录" in hint
+    assert "无可提案动作" in hint
 
 
 def test_missing_payload_field_is_denied_before_action_checks():

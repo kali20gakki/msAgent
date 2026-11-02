@@ -10,6 +10,9 @@
 - ``report.projection`` 调用 ``e2e_projection_report.py`` 生成算子收益到整网收益的
   折算报告。
 
+终报 ``final_report.md`` 不在其中：它不是任务而是收口的一部分，由协调器在进入
+CLOSE 的当刻经 :func:`write_final_report` 内联确定性生成（零 LLM 零提案）。
+
 收益口径有两个且都必须给出：相对基线反映累计效果，相对上次保留态反映本轮增量。
 判定按后者决定保留还是回退——只看累计收益会把"本轮变差但仍高于基线"误判为有效。
 """
@@ -38,6 +41,7 @@ __all__ = [
     "projection",
     "register",
     "round_summary",
+    "write_final_report",
 ]
 
 E2E_SKILL = "vllm-operator-e2e-test"
@@ -382,6 +386,146 @@ def projection(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     return succeeded(artifacts=[artifact(rel, "projection_report")])
 
 
+# ---------------------------------------------------------------- 终报（收口内联）
+
+
+def write_final_report(
+    run_dir: Path, *, stop_reason: str, based_on_round: int
+) -> tuple[bool, str]:
+    """确定性拼装终报 ``final_report.md``（收口当刻由协调器调用）。
+
+    入：``run_dir`` 产物根目录、``stop_reason`` 收口原因（判定结论，取
+    ``decision.reason``）、``based_on_round`` 收口所依据的轮号（迁往 CLOSE 前的
+    机器轮号）。出：``(是否成功落盘, 失败说明)``。**不抛异常**——终报缺失不该
+    让 run 收不了口，失败说明交调用方记入 tick 的 detail 留痕。
+
+    纯计算零 LLM 零会话，数据一律取盘上产物：baseline.json 出基线读数，
+    round-N/round-N.json 出各轮裁决与读数，state/verdict-N.json 出判定推导态。
+    frontmatter 三键照旧契约，但由收口代码拼装而非任何撰写方填——``stop_reason``
+    与 ``based_on_round`` 是判定的结论，交撰写方填会让它有机会写成另一个数；
+    ``cumulative_gain_pct`` 取判定 derived_state 的累计收益，判定文件缺席（非判定
+    入口的收口形态，如 close_non_operator）时照旧契约留空。
+
+    本函数是终报的**唯一写方**：原 ``report.final`` 是活死条目——目录有条目、
+    执行器有注册，但 CLOSE 不在任何角色的阶段承接面里，无人能提案；0.5B run
+    收口后协调器零事件，终报从未生成。
+    """
+    try:
+        verdict = _read_json_dict(
+            run_dir / "state" / f"verdict-{based_on_round}.json"
+        )
+        derived = verdict.get("derived_state") if verdict else None
+        derived = derived if isinstance(derived, dict) else {}
+        baseline = _read_json_dict(run_dir / "baseline" / "baseline.json")
+
+        def _pct(value: Any) -> str:
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return f"{float(value):+.1f}%"
+            return "—"
+
+        cumulative = derived.get("cumulative_gain_vs_baseline_pct")
+        if isinstance(cumulative, (int, float)) and not isinstance(cumulative, bool):
+            cumulative = round(float(cumulative), 1)
+        effective_round = derived.get("current_effective_round")
+        effective_text = (
+            f"round-{effective_round}"
+            if isinstance(effective_round, int)
+            and not isinstance(effective_round, bool)
+            and effective_round > 0
+            else "基线（无 keep 轮）"
+        )
+
+        lines: list[str] = [
+            "---",
+            f"stop_reason: {stop_reason}",
+            f"based_on_round: {based_on_round}",
+            f"cumulative_gain_pct: {'' if cumulative is None else cumulative}",
+            "---",
+            "",
+            f"# 调优终报：{run_dir.name}",
+            "",
+            f"- 收口原因：{stop_reason}",
+            f"- 依据轮次：round-{based_on_round}",
+            f"- 累计收益（vs 基线）：{_pct(cumulative)}",
+        ]
+
+        # 判定结论：判定文件缺席时如实说明而非猜——close_non_operator 一类的
+        # 收口本就不经判定入口，缺文件是正常形态
+        if verdict is not None:
+            lines += [
+                "",
+                f"## 判定结论（state/verdict-{based_on_round}.json）",
+                "",
+                f"- 判定动作：{verdict.get('action', '未知')}",
+                f"- 判定理由：{verdict.get('reason', '')}",
+                f"- 用户目标：{_pct(derived.get('user_goal_pct'))}",
+                f"- 已完成轮数：{derived.get('rounds_completed', '—')}"
+                f" / max_rounds={derived.get('max_rounds', '—')}",
+                f"- 当前生效轮：{effective_text}",
+                f"- 连续无进展轮：{derived.get('consecutive_no_gain', '—')}",
+            ]
+        else:
+            lines += [
+                "",
+                "## 判定结论",
+                "",
+                f"state/verdict-{based_on_round}.json 不在盘上——本次收口不经"
+                "判定入口（如 close_non_operator），累计收益无从取数、frontmatter"
+                "该键留空。",
+            ]
+
+        if baseline is not None:
+            lines += [
+                "",
+                "## 基线（baseline/baseline.json）",
+                "",
+                f"- 吞吐中位数：{baseline.get('throughput_median', '—')}"
+                f"（{baseline.get('metric', 'output_throughput')}）",
+                f"- 测量时间：{baseline.get('measured_at') or '未知'}",
+            ]
+        else:
+            lines += ["", "## 基线", "", "baseline/baseline.json 不在盘上。"]
+
+        rounds = _final_report_rounds(run_dir)
+        lines += [
+            "",
+            "## 各轮读数（round-N/round-N.json）",
+            "",
+            "| 轮 | 状态 | 裁决 | 吞吐中位数 | vs 基线 | vs 上次生效 | 精度 | 可比 |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+        for number, data in rounds:
+            e2e = data.get("e2e") if isinstance(data.get("e2e"), dict) else {}
+            lines.append(
+                f"| {number} | {data.get('status', '—')} |"
+                f" {data.get('action') or '待裁决'} |"
+                f" {e2e.get('throughput_median', '—')} |"
+                f" {_pct(e2e.get('gain_vs_baseline_pct'))} |"
+                f" {_pct(e2e.get('gain_vs_last_effective_pct'))} |"
+                f" {'pass' if e2e.get('precision_pass') else 'FAIL'} |"
+                f" {'是' if e2e.get('comparable', True) else '否'} |"
+            )
+        if not rounds:
+            lines.append("（无 round-N/round-N.json——零 E2E 轮形态）")
+
+        lines += ["", "## 产物索引", ""]
+        if baseline is not None:
+            lines.append("- baseline/baseline.json")
+        if verdict is not None:
+            lines.append(f"- state/verdict-{based_on_round}.json")
+        for number, _data in rounds:
+            lines.append(f"- round-{number}/round-{number}.json")
+            if (run_dir / f"round-{number}" / "projection_report.md").is_file():
+                lines.append(f"- round-{number}/projection_report.md")
+
+        path = run_dir / "final_report.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return True, ""
+    except Exception as exc:  # fail-soft：终报缺失不该让 run 收不了口
+        return False, f"{type(exc).__name__}: {exc}"
+
+
 # ---------------------------------------------------------------- 内部
 
 
@@ -414,6 +558,36 @@ def _throughput_median(path: Path) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
     return None
+
+
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    """入：``path`` JSON 文件。出：解析后的对象；不可读或非对象时为 None。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _final_report_rounds(run_dir: Path) -> list[tuple[int, dict[str, Any]]]:
+    """入：``run_dir`` run 根目录。出：按轮号升序的 ``(轮号, 轮摘要)`` 列表。
+
+    与判定库 collect 同判据：只认 ``round-<数字>/round-<数字>.json``；轮摘要
+    缺失或损坏的轮跳过（终报是收口快照不是校验器，异常盘面交给判定阶段报）。
+    """
+    entries: list[tuple[int, Path]] = []
+    for entry in run_dir.glob("round-*"):
+        if not entry.is_dir() or not (entry / f"{entry.name}.json").is_file():
+            continue
+        try:
+            entries.append((int(entry.name.removeprefix("round-")), entry))
+        except ValueError:
+            continue
+    entries.sort(key=lambda item: item[0])
+    return [
+        (number, _read_json_dict(entry / f"{entry.name}.json") or {})
+        for number, entry in entries
+    ]
 
 
 def _last_effective_throughput(run_dir: Path, round_no: int) -> float | None:

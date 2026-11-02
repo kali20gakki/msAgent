@@ -2359,6 +2359,121 @@ def test_exhausted_entry_stops_the_run_cleanly(tmp_path):
         coordinator.close()
 
 
+def _seed_decide_on_one_done_round(coordinator: Coordinator) -> None:
+    """入：``coordinator`` 协调器。出：无（置 DECIDE 并落收口锚盘面）。
+
+    stop_max_rounds 收口锚（0.5B 案）的盘面：一件 baseline、一轮已回填 keep 的
+    round-1.json。action 已回填＝历史轮，round_directive 为 None，不经
+    keep.execute 直接路由 CLOSE——锚的是收口分支本身，不掺树转正的变量。
+    """
+    run_dir = coordinator.run_dir
+    (run_dir / "baseline").mkdir(parents=True, exist_ok=True)
+    (run_dir / "baseline" / "baseline.json").write_text(
+        json.dumps({"throughput_median": 100.0, "bench_lock": {"seed": 0}}),
+        encoding="utf-8",
+    )
+    (run_dir / "round-1").mkdir(parents=True, exist_ok=True)
+    (run_dir / "round-1" / "round-1.json").write_text(
+        json.dumps(
+            {
+                "round": 1,
+                "status": "active",
+                "action": "keep",
+                "candidates_remaining": 2,
+                "e2e": {
+                    "throughput_median": 101.0,
+                    "gain_vs_baseline_pct": 1.0,
+                    "gain_vs_last_effective_pct": 1.0,
+                    "precision_pass": True,
+                    "service_stable": True,
+                    "comparable": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    coordinator.machine.state.phase = pm.DECIDE
+
+
+def test_stop_max_rounds_close_writes_final_report_and_stops_service(tmp_path):
+    """stop_max_rounds 收口（0.5B 案为锚）：CLOSE 当刻终报落盘＋停服走通。
+
+    修前断链两处：CLOSE 分支只置位即返回，而终报是死条目（report.final 有目录
+    有执行器、无角色承接 CLOSE，无人能提案）——收口后协调器零事件、终报从未
+    生成、服务占着共享集群的卡直到人工发现。修后终报由收口代码内联拼装（纯
+    计算零 LLM）、停服随收口同步（run_stopped / service_released 落账）。
+    """
+    service = FakeService(run_dir=tmp_path / "tuner-demo")
+    coordinator = make_coordinator(tmp_path, service=service, params={"max_rounds": 1})
+    try:
+        _seed_decide_on_one_done_round(coordinator)
+        service.start(["vllm", "serve", "demo"], port=8000)
+        outcome = None
+        for _ in range(3):
+            if coordinator.machine.phase == pm.CLOSE:
+                break
+            outcome = coordinator.tick()
+        assert coordinator.machine.phase == pm.CLOSE
+        assert coordinator.machine.state.stop_reason == pm.ExitReason.STOP_MAX_ROUNDS
+        assert outcome is not None and outcome.stop_reason == "closed"
+
+        # 终报在盘且三键对：stop_reason＝判定结论、based_on_round＝收口依据轮、
+        # cumulative_gain_pct＝判定 derived_state 的累计收益（纯计算取盘上事实）
+        text = (coordinator.run_dir / "final_report.md").read_text(encoding="utf-8")
+        assert "stop_reason: stop_max_rounds" in text
+        assert "based_on_round: 1" in text
+        assert "cumulative_gain_pct: 1.0" in text
+        assert "100.0" in text and "101.0" in text  # 基线与轮读数都取自盘面
+        assert "round-1/round-1.json" in text  # 产物索引
+
+        # 停服在收口路径上有执行记录：服务真停、事件落账；run 行按结果类记
+        # closed（与 blocked/budget_exhausted 同约定），具体原因在 machine 状态
+        # 与事件 detail 里
+        assert service.stop_count == 1 and not service.running
+        stopped = coordinator.store.events(event_type="run_stopped")
+        assert stopped and stopped[-1]["payload"]["reason"] == "closed"
+        assert stopped[-1]["payload"]["detail"] == "stop_max_rounds"
+        released = coordinator.store.events(event_type="service_released")
+        assert released and released[-1]["payload"]["stopped"] is True
+        assert coordinator.store.get_run()["stop_reason"] == "closed"
+    finally:
+        coordinator.close()
+
+
+def test_close_survives_final_report_failure(tmp_path, monkeypatch):
+    """终报生成失败不拦收口（fail-soft）：照常 closed，失败记入 detail 留痕。
+
+    终报缺失不该让 run 收不了口——收口是判定结论，报告是快照；快照写不出时
+    收口照走，失败原因进 tick detail 与事件流可查。
+    """
+    from msagent.tuner_orchestrator.executors import report as report_exec
+
+    coordinator = make_coordinator(tmp_path, params={"max_rounds": 1})
+    try:
+        _seed_decide_on_one_done_round(coordinator)
+        monkeypatch.setattr(
+            report_exec,
+            "write_final_report",
+            lambda *args, **kwargs: (False, "注入的落盘失败"),
+        )
+        outcome = None
+        for _ in range(3):
+            if coordinator.machine.phase == pm.CLOSE:
+                break
+            outcome = coordinator.tick()
+        assert coordinator.machine.phase == pm.CLOSE
+        assert outcome is not None and outcome.stop_reason == "closed"
+        assert "终报生成失败" in outcome.detail
+        assert "注入的落盘失败" in outcome.detail
+        assert not (coordinator.run_dir / "final_report.md").exists()
+        # 收口本体不受牵连：run 行照记 closed，事件照落
+        assert coordinator.store.get_run()["stop_reason"] == "closed"
+        stopped = coordinator.store.events(event_type="run_stopped")
+        assert stopped and stopped[-1]["payload"]["reason"] == "closed"
+    finally:
+        coordinator.close()
+
+
 def test_pingpong_fuse_blocks_the_third_same_form_transition(tmp_path):
     """对踢熔断（#32 兜底）：同形态且轮号未动的第 3 次迁移拦下交人工。
 

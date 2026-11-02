@@ -43,7 +43,6 @@ __all__ = [
     "analyze",
     "bound_verdict",
     "edit",
-    "final_report",
     "locate",
     "plan",
     "register",
@@ -1319,45 +1318,16 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     )
 
 
-# ---------------------------------------------------------------- CLOSE
-
-
-def final_report(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
-    """落盘最终报告草稿。
-
-    入：``context.task.params`` 需含 ``content``（报告正文）；支持 ``stop_reason``、
-    ``based_on_round``、``cumulative_gain_pct``。
-    出：产物为 ``final_report.md``。
-
-    frontmatter 由本执行器拼装而非由 agent 写：``stop_reason`` 与 ``based_on_round``
-    是判定的结论，交由撰写方填会让它有机会写成另一个数。
-    """
-    params: dict[str, Any] = context.task.params
-    content = params.get("content")
-    if not content:
-        return failed(
-            "缺少报告正文——提案里带上 content（报告正文）后重提", ERROR_CONTRACT
-        )
-
-    front = [
-        "---",
-        f"stop_reason: {params.get('stop_reason') or 'unknown'}",
-        f"based_on_round: {params.get('based_on_round') or ''}",
-        f"cumulative_gain_pct: {params.get('cumulative_gain_pct') or ''}",
-        "---",
-        "",
-    ]
-    path = deps.run_dir / "final_report.md"
-    path.write_text("\n".join(front) + str(content).rstrip() + "\n", encoding="utf-8")
-    return succeeded(artifacts=[artifact("final_report.md", "final_report")])
-
-
 def register(registry: Any, deps: ExecutorDeps) -> None:
-    """入：``registry`` 执行器注册表、``deps`` 共用依赖。出：无（登记本模块的动作）。"""
+    """入：``registry`` 执行器注册表、``deps`` 共用依赖。出：无（登记本模块的动作）。
+
+    终报不在此登记：它已改由协调器收口当刻内联确定性生成（方案 A，
+    ``executors/report.py::write_final_report``）——旧 ``report.final`` 是无人能
+    提案的活死条目（CLOSE 无角色承接），留着只会再长出第二条写方。
+    """
     registry.register("attribution.analyze", lambda ctx: analyze(ctx, deps))
     registry.register("attribution.locate", lambda ctx: locate(ctx, deps))
     registry.register("attribution.select", lambda ctx: select(ctx, deps))
     registry.register("op.plan", lambda ctx: plan(ctx, deps))
     registry.register("op.bound_verdict", lambda ctx: bound_verdict(ctx, deps))
     registry.register("op.edit", lambda ctx: edit(ctx, deps))
-    registry.register("report.final", lambda ctx: final_report(ctx, deps))

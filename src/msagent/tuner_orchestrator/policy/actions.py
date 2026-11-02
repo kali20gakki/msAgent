@@ -571,22 +571,14 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         # 改动必须落成不可变记录；单变量那一项另记，便于事后核"这一轮改了什么"
         args=("op", "edit_round", "diff", "variable"),
     ),
-    _m(
-        "report.final",
-        proposable=True,
-        phases=(pm.CLOSE,),
-        runtime_min=5.0,
-        description="撰写最终报告草稿，数据一律取自状态库",
-        evidence=("round_summaries",),
-        # 报告正文由提案给出；停止原因与依据轮次由执行器按判定结论拼装，不交撰写方填
-        args=("content",),
-    ),
 )
 
 ACTION_CATALOGUE: dict[str, ActionMetadata] = {item.name: item for item in _ENTRIES}
 
-# 可提案动作集合。**只有 7 个，且集中在 ATTRIBUTION / OPERATOR_TUNING / CLOSE**——
-# 恰好是真有多个合法下一步的阶段。其余阶段的动作全部由协调器直派。
+# 可提案动作集合。**只有 6 个，且集中在 ATTRIBUTION / OPERATOR_TUNING**——
+# 恰好是真有多个合法下一步的阶段。其余阶段的动作全部由协调器直派。终报不走提案：
+# 收口当刻由协调器内联确定性生成（方案 A）；旧 report.final 条目 phases=(CLOSE,)
+# 而无任何角色承接 CLOSE，是无人能提案的活死条目（0.5B 收口后终报从未生成），已退役。
 PROPOSABLE_ACTIONS: frozenset[str] = frozenset(
     name for name, meta in ACTION_CATALOGUE.items() if meta.proposable
 )
