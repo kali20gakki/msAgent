@@ -309,11 +309,14 @@ def test_exhausted_entry_does_not_override_goal(make_run):
 
 
 def test_exhausted_entry_zero_rounds_schema_corrupt_still_blocks(make_run):
-    """入口事实不是免死金牌：轮产物损坏＝真异常（前置检查在前），照旧 blocked
-    ——干涸终态的豁免只认"零轮目录"，不认"有轮但坏了"。"""
+    """入口事实不是免死金牌：轮产物损坏＝真异常（[1382] 刀后由零可判轮分支的
+    真损坏门承接，语义不动），照旧 blocked——干涸/继续两个出口的豁免都只认
+    "轮摘要从未产出"（目录在、文件缺），不认"有轮但坏了"。"""
     root = make_run({2: None})
     verdict = decision.evaluate_from_root(root, {}, exhausted_entry=True)
     assert verdict.action == "blocked"
+    # 人工补跑（无入口事实）同形：文件在而坏＝真损坏，照旧停车交人工
+    assert decision.evaluate_from_root(root, {}).action == "blocked"
 
 
 def _carried_round(root, no: int) -> None:
@@ -330,8 +333,10 @@ def test_exhausted_entry_carried_shape_stops_clean(make_run):
     root = make_run({})
     _carried_round(root, 1)
     _carried_round(root, 2)
-    # 修前形态：前置② 误拦（盘面无法区分"弃选轮"与"写盘被杀"，缺省按损坏处理）
-    assert decision.evaluate_from_root(root, {}).action == "blocked"
+    # [1382] 刀改判：缺省（无入口事实）不再误拦——全轮 json_less×非干涸＝
+    # continue 回流程试下一候选；"写盘被杀"与"弃选轮"盘面无法区分的残留风险
+    # 由「文件在而坏仍 blocked」守（真损坏＝写盘被杀的指纹）
+    assert decision.evaluate_from_root(root, {}).action == "continue"
     verdict = decision.evaluate_from_root(root, {}, exhausted_entry=True)
     assert verdict.action == "stop_exhausted"
     assert verdict.derived_state["rounds_completed"] == 0
@@ -348,3 +353,44 @@ def test_exhausted_entry_midway_carried_shape_stops(make_run):
     assert decision.evaluate_from_root(root, {}).action == "blocked"  # 修前：误拦
     verdict = decision.evaluate_from_root(root, {}, exhausted_entry=True)
     assert verdict.action == "stop_exhausted"
+
+
+# ---------------------------------------- [1382] 刀：零可判轮×轮摘要从未产出
+#
+# 27B 实锤形态：rollback→DECIDE 回流首派 decide.evaluate，round-N.json（判定
+# 阶段唯一输入）全程缺席——round-1 REJECT 负向申报出口、round-2 回退收口均
+# 不经 E2E 复测，唯一写方（E2E_VALIDATE 的 report.round_summary）没跑；
+# rounds_found=0、corrupt=[1,2]（全 json_less）、exhausted_entry=False。
+# 修前 :419 门把「从未产出」误拦成「请补齐后重判」——补齐面不存在，
+# --unblock 重读同盘必再 blocked，回流冻死。
+
+
+def test_zero_done_all_json_less_continues_without_entry(make_run):
+    """[1382] 本 run 形态复刻：round-1/round-2 目录在、round-N.json 全缺、
+    无入口事实 → continue 回流程重采集热点试下一候选（而非 blocked 冻死）。"""
+    root = make_run({})
+    _carried_round(root, 1)
+    _carried_round(root, 2)
+    verdict = decision.evaluate_from_root(root, {})
+    assert verdict.action == "continue"
+    assert verdict.is_blocked is False
+    assert verdict.derived_state["rounds_found"] == 0
+    assert verdict.derived_state["rounds_completed"] == 0
+    assert verdict.derived_state["json_less_rounds"] == [1, 2]
+    assert "候选流收口形态" in verdict.reason
+    assert "回流程" in verdict.reason
+
+
+def test_zero_done_mixed_broken_and_json_less_stays_blocked(make_run):
+    """混合形态：一轮「文件在而坏」＋一轮「目录在文件缺」、零可判轮——
+    corrupt 中有非 json_less 项即真损坏在场，continue 出口不接（豁免只认
+    「从未产出」不认「写了但坏」），照旧 blocked 交人工。"""
+    root = make_run({1: None})
+    _carried_round(root, 2)
+    verdict = decision.evaluate_from_root(root, {})
+    assert verdict.action == "blocked"
+    assert "round-1" in verdict.reason
+    # 干涸入口同形也不豁免真损坏（与零轮目录的干涸终态相对）
+    assert decision.evaluate_from_root(root, {}, exhausted_entry=True).action == (
+        "blocked"
+    )

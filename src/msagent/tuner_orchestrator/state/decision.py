@@ -411,13 +411,27 @@ def evaluate(inputs: EvalInputs) -> Verdict:
     """
     # ======================== 阻塞前置检查（三道） ========================
 
+    # 有可判轮（已完成复测的 active 轮）先行求出——最新轮损坏门（缺陷②）自此
+    # 带「有可判轮」前置：该门防的是「静默拿上一轮可判结论充当最新」，无可判
+    # 结论即无可被顶替的面；零可判轮的轮产物形态统一交给下面的零可判轮分支
+    # 分流（那里有自己的出口语义：干涸收工 / 回流程继续 / 停车交人工）。
+    done = _completed(inputs.rounds)
+
     # 【缺陷②修复】最新轮损坏 → blocked。
     # 判据：目录中最大轮号（含损坏轮）落在 corrupt_rounds 内。
     # 为何必须 blocked：旧实现在此静默跳过，拿上一轮数据充当最新结论且退出码 0，
     # 自动化不会停——例如第 5 轮复测结果写盘时进程被杀，会基于第 4 轮输出
     # continue，第 5 轮工作全部丢失且无人知晓。中间轮损坏仍容忍（跳过 + 记录）。
+    # 【有可判轮前置（[1382] 刀）】零可判轮时不在本门拦：本门旧形会把「轮摘要
+    # 从未产出」误拦成「请补齐后重判」，而那类形态的判定输入根本无从补齐——
+    # round-N.json 的唯一写方是 E2E_VALIDATE 的 report.round_summary，REJECT
+    # 负向申报出口与 rollback 收口都不经 E2E 复测（27B 实锤：round-1/round-2
+    # 目录俱在、round-N.json 全缺，本门 blocked 把 rollback→DECIDE 回流冻死在
+    # 不存在的补齐面上）。有可判轮时最新轮 json_less/文件坏照拦不动（缺陷②
+    # 语义保全）。
     if (
-        inputs.latest_round_no is not None
+        done
+        and inputs.latest_round_no is not None
         and inputs.latest_round_no in inputs.corrupt_rounds
         and not (
             # 池耗尽入口的豁免（10-30 拍板「候选池耗尽＝整体停」）：弃选链结转
@@ -440,9 +454,21 @@ def evaluate(inputs: EvalInputs) -> Verdict:
     if inputs.baseline is None or inputs.baseline_missing:
         return _blocked("baseline/baseline.json 缺失、不可读或 schema 不合法", inputs)
 
-    # 无任何可判定的轮 → 两种：弃选扫描的干涸终态，或真产物问题。
-    done = _completed(inputs.rounds)
+    # 无任何可判定的轮 → 三种：弃选扫描的干涸终态、候选流收口形态（[1382] 刀）、
+    # 或真产物问题。
     if not done:
+        # 「文件在而坏」（corrupt 中有非 json_less 项）＝真损坏：先于干涸/继续
+        # 两个出口判——两个出口的豁免都只认「轮摘要从未产出」（目录在、文件
+        # 缺），不认「写了但读不出」：写盘被杀与 schema 不过是现场异常，干涸
+        # 终态不产生轮文件、收口形态不产生轮文件，出了坏文件另属一类。
+        broken = [n for n in inputs.corrupt_rounds if n not in inputs.json_less_rounds]
+        if broken:
+            names = "、".join(f"round-{n}/round-{n}.json" for n in broken)
+            return _blocked(
+                f"{names} 不可读或 schema 不合法（零可判轮、文件在而坏）："
+                "真损坏非「从未产出」，请补齐后重判",
+                inputs,
+            )
         # 池耗尽入口 + 零 E2E 轮＝合法的干涸终态（10-30 拍板「候选池耗尽＝
         # 整体停」）：全弃选扫描里被拒候选换轮即弃、不落 round-N.json，产物侧
         # 只剩零轮目录——按"产物缺失"停车会把停不干净伪装成待修盘面，且
@@ -458,6 +484,34 @@ def evaluate(inputs: EvalInputs) -> Verdict:
                 derived_state={
                     "rounds_found": len(inputs.rounds),
                     "rounds_completed": 0,
+                },
+                warnings=inputs.warnings,
+            )
+        # 【[1382] 刀新出口】全轮 json_less（文件缺＝轮摘要从未产出，真损坏已被
+        # 上面的门拦下）×非干涸（候选池还有货）×至少一轮目录在 → continue——
+        # 与上面 stop_exhausted「零轮×干涸＝收工」对偶：零轮×池有货＝回流程
+        # 继续。轮摘要从未产出＝候选流收口形态：REJECT 负向申报出口、回退收口
+        # 均不经 E2E 复测，唯一写方（E2E_VALIDATE 的 report.round_summary）
+        # 全程没跑——这不是产物缺陷而是流程形态，无判定输入但有后续候选，回
+        # 流程重采集热点试下一候选。零损坏轮的可读弃选形态不属本出口（裁定
+        # 未列，照旧停车交人工）。json_less 非空已蕴含「至少一轮目录在」，
+        # 显式保留该判据与裁定逐字对应。
+        if (
+            inputs.json_less_rounds
+            and not inputs.exhausted_entry
+            and inputs.latest_round_no is not None
+        ):
+            return Verdict(
+                action="continue",
+                reason=(
+                    "零可判轮、轮摘要从未产出＝候选流收口形态（REJECT 负向申报"
+                    "出口、回退收口均不经 E2E 复测）×候选池未干涸——无判定输入"
+                    "但有后续候选，回流程重采集热点试下一候选"
+                ),
+                derived_state={
+                    "rounds_found": len(inputs.rounds),
+                    "rounds_completed": 0,
+                    "json_less_rounds": list(inputs.json_less_rounds),
                 },
                 warnings=inputs.warnings,
             )
