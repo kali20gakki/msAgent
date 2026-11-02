@@ -78,3 +78,6 @@ AGENT.md
 
 # JetBrains IDE 测试报告（PyCharm 跑 pytest 时生成）
 .jb_sim.xml
+
+# 本地暂存的 commit 消息草稿（历史误进版本库，17 裁 untrack）
+.git-commit-msg.txt

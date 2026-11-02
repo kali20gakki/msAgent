@@ -1,1 +1,0 @@
-test_op_results 恢复两个 stop_eval 执行器用例：④撤的是派发方（规划器不再派 op.stop_eval），执行器与目录条目按「历史 run 回放是活机制」刻意保留（actions.py 条目注释），盖章行为（stop_verdict.json 的 state_sha256/edit_round 纪元章、run 级 stop_conditions 物化）照旧钉住——前一笔误删了仍绿的两用例
