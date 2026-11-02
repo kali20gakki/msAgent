@@ -33,7 +33,13 @@ from msagent.tuner_orchestrator.tasks.model import Task, make_task_id
 if TYPE_CHECKING:
     from msagent.tuner_orchestrator.state.store import StateStore
 
-__all__ = ["HANDOFF_PHASES", "MIXED_PHASES", "PlanContext", "plan_tasks"]
+__all__ = [
+    "HANDOFF_PHASES",
+    "MIXED_PHASES",
+    "PlanContext",
+    "effective_projection_params",
+    "plan_tasks",
+]
 
 # 由 AI 会话承担判断、协调器不为其规划确定性任务的阶段。
 #
@@ -763,6 +769,162 @@ def _golden_index(scope: str) -> str:
     return f"{scope}/e2e/accuracy/golden.json"
 
 
+# 折算报告 E2E 侧的吞吐键族：与消费脚本 e2e_projection_report.py 的 safe_get
+# 回退序列同一份（规范键在前、旧 vllm bench 键与裸 throughput 兜后）。两处各写
+# 一份会漂成「推算验过的键、脚本不认」
+_E2E_THROUGHPUT_KEYS = (
+    "output_throughput",
+    "total_token_throughput",
+    "request_throughput",
+    "throughput",
+)
+
+
+def _e2e_perf_value(data: dict | None) -> float | None:
+    """入：``data`` 一份 E2E 归一化件的内容。出：吞吐键族命中的数值；无则 None。"""
+    if not isinstance(data, dict):
+        return None
+    for key in _E2E_THROUGHPUT_KEYS:
+        value = data.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
+def _e2e_perf_median_file(scope_dir: Any) -> Path | None:
+    """入：``scope_dir`` 范围目录（``baseline`` 或 ``round-N``）。
+    出：该范围 E2E 压测归一化件中的**中位轮**那一份；无可选中位的吞吐件时
+    为 None。
+
+    选件原则（判读注记一）：与判定库同口径的中位面、**机器不裁量哪轮干净**。
+    判定库的中位数（perf_summary → baseline.json / round-N.json 的
+    throughput_median）由本目录全部 r{N}.json 的吞吐取 ``median`` 算出——折算
+    报告引用的必须是那个数的**源件**，否则报告与判定各报一个数（27B 实测：
+    基线三轮 4.71/32.89/68.11 离散 192.78%，选 r3「干净水位」＝替 comparable
+    门与 needs_review 路由做了基线重建的越权裁量）。文件集与 ``bench.aggregate``
+    同一 glob、按值排序取下中位（奇数轮恰＝统计中位；偶数轮取确定性的下中位），
+    并列时保持文件名序——确定性规则，不构成对量具质量的判断。
+
+    不选 ``perf_summary.json``：它只有中位数没有逐轮延迟键，TTFT 硬门整面永远
+    报「未知」——「键缺不判推算失败」（判读注记二）的前提是件里通常有那些键。
+    ``bench.perf`` 落的 r{N}.json 才是键全的归一化件。
+    """
+    perf_dir = Path(scope_dir) / "e2e" / "perf"
+    try:
+        files = [p for p in sorted(perf_dir.glob("*.json")) if p.stat().st_size > 0]
+    except OSError:
+        return None
+    valued: list[tuple[float, Path]] = []
+    for path in files:
+        value = _e2e_perf_value(_json_or_none(path))
+        if value is not None:
+            valued.append((value, path))
+    if not valued:
+        return None
+    valued.sort(key=lambda item: item[0])
+    return valued[(len(valued) - 1) // 2][1]
+
+
+def _result_has_timing(path: Any) -> bool:
+    """入：``path`` 算子级 result 件路径。出：脚本消费键 ``kernel_avg_us``
+    是否真在件内。
+
+    键面校验的必需/可选分界（判读注记二修正后）：E2E 侧吞吐键＝必需（折算
+    报告存在的理由），TTFT/TPOT＝可选（缺了脚本如实报「性能判定：未知」，
+    不拦链路——盘上件不会改，判失败就成永远出不去的 BLOCKED）；算子侧
+    ``kernel_avg_us`` 沿移交单原口径＝必需（speedup 一栏的唯一数据源，件在
+    而键不在＝无效计时件）。校验不过按该参推算失败计，不带残缺半套派报告。
+    """
+    data = _json_or_none(Path(path))
+    return isinstance(data, dict) and data.get("kernel_avg_us") is not None
+
+
+def _derive_projection_params(run_dir: Any, round_no: int) -> dict[str, Any] | None:
+    """入：``run_dir`` run 根目录、``round_no`` 轮号。出：推算兜底的折算五参；
+    必需五参任一不齐＝None——不带残缺半套出去，半套参数派出的报告比没有
+    报告更误导。
+
+    五参全是盘上事实（结构口刀，11-02 拍板 A）：
+
+    - ``op``＝本轮 hotspots.json 的 selected 候选（与协调器 ``_op_facts``
+      同一取数）；
+    - 算子级两件＝freeze 键 ``op_baseline_result`` / ``op_after_result`` 现值
+      ——经 ``om.freeze_op_inputs`` 现算（OT 冻结的同一取数口，含 redirect
+      迁移轮路径；勿重读 events.jsonl，判读注记四）。``edit_round`` 取
+      state/op-r{N}.json（协调器 ``_read_op_state`` 同一文件、同一缺省）；
+    - E2E 两件＝两侧范围的中位轮归一化件（``_e2e_perf_median_file``）。
+
+    run_dir 先 resolve：freeze 存的是 run 相对路径（真机以 CWD 相对路径起
+    run 的形态，27B [3504] 实锤），推算产出须是绝对路径——消费脚本按编排
+    进程 CWD 解析，相对路径在哪个目录起就解析到哪。
+    """
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    base = Path(run_dir).resolve()
+    round_dir = base / f"round-{round_no}"
+    hotspots = _json_or_none(round_dir / "hotspots.json") or {}
+    selected = next(
+        (
+            c
+            for c in (hotspots.get("candidates") or [])
+            if isinstance(c, dict) and c.get("status") == "selected"
+        ),
+        None,
+    )
+    op = str((selected or {}).get("op") or "")
+    if not op:
+        return None
+    state = _json_or_none(base / "state" / f"op-r{round_no}.json") or {}
+    edit_round = state.get("edit_round")
+    if not isinstance(edit_round, int) or isinstance(edit_round, bool):
+        edit_round = 1
+    facts = om.freeze_op_inputs(
+        round_dir / "tuning" / op,
+        op_state=str(state.get("op_state") or om.OP_BASELINE),
+        edit_round=edit_round,
+    )
+    operator_baseline = facts.get("op_baseline_result")
+    operator_optimized = facts.get("op_after_result")
+    e2e_baseline = _e2e_perf_median_file(base / "baseline")
+    e2e_optimized = _e2e_perf_median_file(round_dir)
+    if not (
+        operator_baseline
+        and _result_has_timing(operator_baseline)
+        and operator_optimized
+        and _result_has_timing(operator_optimized)
+        and e2e_baseline is not None
+        and e2e_optimized is not None
+    ):
+        return None
+    return {
+        "op": op,
+        "operator_baseline": str(Path(operator_baseline).resolve()),
+        "operator_optimized": str(Path(operator_optimized).resolve()),
+        "e2e_perf_baseline": str(e2e_baseline.resolve()),
+        "e2e_perf_optimized": str(e2e_optimized.resolve()),
+    }
+
+
+def effective_projection_params(
+    params: dict[str, Any], run_dir: Any, round_no: int
+) -> dict[str, Any] | None:
+    """入：``params`` run 级参数、``run_dir`` run 根目录、``round_no`` 轮号。
+    出：折算报告的有效参数——run 级 ``projection`` 显式段**原样优先**（人工
+    口径压过机器推算；其中的相对路径也是人自己签的字，不代改），缺席时从
+    盘上事实推算兜底（``_derive_projection_params``）；两者皆无＝None。
+
+    判据面（``projection_params_present``）与派发面（report.projection 的
+    任务参数）共本函数单源——「一个字段两套契约」第四案教训：两处各写一份
+    推算会漂成「判据说参数在、派发面派不出」，而不一致不报错。显式段不做
+    键校验：缺键走执行器契约门（ERROR_CONTRACT 失败环），那是「参数在场而
+    报告不在」的既有两态语义，不得并进「参数缺失」态。
+    """
+    explicit = params.get("projection")
+    if isinstance(explicit, dict) and explicit:
+        return dict(explicit)
+    return _derive_projection_params(run_dir, round_no)
+
+
 def _e2e_validate(context: PlanContext) -> list[Task]:
     """E2E_VALIDATE：同口径复测 → 汇总 → 精度比对 → 折算报告 → 轮次摘要。
 
@@ -832,18 +994,22 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
         ]
 
     if not context.done_by_current_code("report.projection"):
-        projection_params = context.params.get("projection")
-        if isinstance(projection_params, dict) and projection_params:
+        # 显式段优先、盘上推算兜底（结构口刀）：两消费面共 effective_
+        # projection_params 单源，判据面的 projection_params_present 与此处
+        # 派出的任务参数不可能各说各话
+        projection_params = effective_projection_params(
+            context.params, run_dir, context.round_no
+        )
+        if projection_params is not None:
             return [
                 context.task(
                     "report.projection",
                     {"round_no": context.round_no, **projection_params},
                 )
             ]
-        # 折算报告需算子级结果，来自调优阶段的交接产物；run 级 projection 段
-        # 缺失时本步无从派发——EV-4 谓词据 projection_params_present 转
-        # BLOCKED_PROJECTION_PARAMS_MISSING 报人（115修 A：此前静默跳过，
-        # 门恒假空转到停泊）
+        # 双缺席（115修 A → 结构口刀）：显式段不在、盘上推算也不齐（必需五参
+        # 任一缺）——本步无从派发，EV-4 谓词据 projection_params_present 转
+        # BLOCKED_PROJECTION_PARAMS_MISSING 报人而非静默空转到停泊
 
     if not context.done_by_current_code("report.round_summary"):
         comparability = _comparability(context)

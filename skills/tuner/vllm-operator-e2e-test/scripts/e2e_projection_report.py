@@ -209,14 +209,22 @@ def main() -> int:
     # AISBench perf 结果经 parse_aisbench_result.py 归一化后的规范字段（兼容旧
     # vllm bench 字段名）：output_throughput / total_token_throughput /
     # request_throughput / mean_ttft_ms / mean_tpot_ms / mean_itl_ms。
-    thr_b = safe_get(perf_b, "output_throughput", "total_token_throughput", "request_throughput", "throughput")
-    thr_o = safe_get(perf_o, "output_throughput", "total_token_throughput", "request_throughput", "throughput")
-    ttft_b = safe_get(perf_b, "mean_ttft_ms", "mean_ttft")
-    ttft_o = safe_get(perf_o, "mean_ttft_ms", "mean_ttft")
-    tpot_b = safe_get(perf_b, "mean_tpot_ms", "mean_tpot")
-    tpot_o = safe_get(perf_o, "mean_tpot_ms", "mean_tpot")
-    itl_b = safe_get(perf_b, "mean_itl_ms", "mean_itl")
-    itl_o = safe_get(perf_o, "mean_itl_ms", "mean_itl")
+    # 键链补 median 变体与 throughput_median（结构口刀，11-02 判读注记三）：
+    # 归一化件同时落 mean_*/median_* 两套延迟键（CSV 的 Average 与 Median 两
+    # 列都提，件内以哪套为实面当以盘上原文为准）；汇总件（perf_summary /
+    # baseline / round-N 一族）只有 throughput_median——人工补段指向中位面
+    # 汇总件时吞吐也得读得到。规范键在前，变体只在规范键缺席时兜底，既有
+    # 件面的读数不变
+    thr_b = safe_get(perf_b, "output_throughput", "total_token_throughput",
+                     "request_throughput", "throughput", "throughput_median")
+    thr_o = safe_get(perf_o, "output_throughput", "total_token_throughput",
+                     "request_throughput", "throughput", "throughput_median")
+    ttft_b = safe_get(perf_b, "mean_ttft_ms", "median_ttft_ms", "mean_ttft")
+    ttft_o = safe_get(perf_o, "mean_ttft_ms", "median_ttft_ms", "mean_ttft")
+    tpot_b = safe_get(perf_b, "mean_tpot_ms", "median_tpot_ms", "mean_tpot")
+    tpot_o = safe_get(perf_o, "mean_tpot_ms", "median_tpot_ms", "mean_tpot")
+    itl_b = safe_get(perf_b, "mean_itl_ms", "median_itl_ms", "mean_itl")
+    itl_o = safe_get(perf_o, "mean_itl_ms", "median_itl_ms", "mean_itl")
     thr_pct = pct_change(thr_b, thr_o)
     ttft_pct = pct_change(ttft_b, ttft_o)
     tpot_pct = pct_change(tpot_b, tpot_o)

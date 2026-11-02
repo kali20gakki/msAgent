@@ -93,9 +93,10 @@ COORDINATOR_INJECTED = {
     # declared_critic_verdict（frozen_inputs 覆盖），判定键不再有第二个写入方
     "critic_verdict",
     "critic_latest_verdict",
-    # 折算参数在场事实（115修 A）：coordinator._freeze 显式注入，取值式与
-    # handlers._e2e_validate 的派发条件同一份 self.params（run 级配置，产物侧
-    # 无从推导）。EV-4 谓词据它分「参数缺失＝BLOCKED 报人」与「任务失败环」两态
+    # 折算参数在场事实（115修 A → 结构口刀）：coordinator._freeze 显式注入，
+    # 经 handlers.effective_projection_params（显式段优先、盘上推算兜底）与
+    # handlers._e2e_validate 的派发条件单源。EV-4 谓词据它分「双缺席＝BLOCKED
+    # 报人」与「参数在场而报告不在＝任务失败环」两态
     "projection_params_present",
 }
 
@@ -626,7 +627,7 @@ TUNING_KNOBS = {
     "tools",  # 预检要查的工具清单
     "cwd",  # 脚本执行目录
     "torch_npu_python",  # 解释器显式指定；缺省时由候选探测得出
-    "projection",  # 折算报告的算子级输入，来自调优阶段交接产物
+    "projection",  # 折算报告的显式段（人工口径优先）；缺席时盘上推算兜底（结构口刀）
     "repo_dir",  # 回退用代码仓路径
     "baseline_throughput",  # 基线吞吐显式覆盖；缺省时从基线汇总读
     "golden_consistency",  # 底座一致率显式覆盖
@@ -641,9 +642,14 @@ JUDGEMENT_PARAMS: set[str] = set()
 
 
 def planner_param_reads() -> set[str]:
-    """出：阶段规划器从 run 级参数读取的键集合。"""
+    """出：阶段规划器从 run 级参数读取的键集合。
+
+    匹配 ``context.params.get("x")`` 与裸 ``params.get("x")`` 两种形态——
+    结构口刀后 ``projection`` 经 ``effective_projection_params(params, ...)``
+    的形参读（判据面与派发面共用的单源辅助），裸形态就是它的读法。
+    """
     source = (SRC / "phases" / "handlers.py").read_text(encoding="utf-8")
-    return set(re.findall(r'context\.params\.get\(\s*"([a-z0-9_]+)"', source))
+    return set(re.findall(r'(?:context\.)?params\.get\(\s*"([a-z0-9_]+)"', source))
 
 
 def cli_produced_params() -> set[str]:

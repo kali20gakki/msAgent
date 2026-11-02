@@ -415,8 +415,9 @@ def _expand_intent(intent: dict[str, Any]) -> dict[str, Any]:
         "max_rounds": intent.get("max_rounds"),
         # 折算报告的 run 级配置（115修 A 的注入面）：五键的值在调优阶段收口
         # 后才已知，故不走 run 子命令的 CLI 旗、随 intent_json 落库——resume
-        # 经此展开进顶层参数，handler 派发与 EV-4 谓词同读 self.params。缺席
-        # 为 None，EV-4 据此 BLOCKED 报人
+        # 经此展开进顶层参数，handler 派发与 EV-4 谓词同读 self.params。显式段
+        # 缺席时推算兜底接手（结构口刀，11-02）；段缺×盘上也缺的双缺席，
+        # EV-4 才 BLOCKED 报人
         "projection": intent.get("projection"),
     }
 

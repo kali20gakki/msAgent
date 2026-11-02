@@ -748,9 +748,11 @@ def test_e2e_blocks_on_bench_lock_mismatch():
 
 
 def test_e2e_blocks_when_projection_params_missing():
-    """EV-4 两态之「参数缺失」（115修 A）：折算参数不在 run 级 projection 段
-    时，handler 无从派发 report.projection、EV-4 只会恒假——静默空转停泊是
-    115 E2E 十二 tick 的实锤形状。须 BLOCKED 报人，detail 带修法。"""
+    """EV-4 两态之「参数缺失」（115修 A → 结构口刀）：折算参数**双缺席**——
+    run 级 projection 段不在、盘上推算也不齐（present 由 effective_
+    projection_params 单源算出）——handler 无从派发 report.projection、EV-4
+    只会恒假。静默空转停泊是 115 E2E 十二 tick 的实锤形状。须 BLOCKED 报人，
+    detail 带修法（补段或补盘上件两出口）。"""
     inputs = _inputs(
         pm.E2E_VALIDATE,
         bench_lock_match=True,

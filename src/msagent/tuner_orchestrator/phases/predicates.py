@@ -1133,19 +1133,23 @@ def _e2e_validate(inputs: dict[str, Any]) -> Decision | None:
         # 判终态（第二维契约）。115 的实际形状也正是走完十二 tick 后停在这
         and inputs.get("round_json_present")
     ):
-        # 115修 A：折算参数不在（run 级 projection 段缺失）而 EV-4 只认产物——
-        # handler 无从派发 report.projection，谓词恒 None，阶段空转到停泊
-        # （115 E2E 十二 tick 停泊实锤）。与「参数在场而报告不在」分开：后者是
-        # 任务失败环，既有重试/失败上限接手；参数缺席是配置缺口，机器无从自愈
+        # 115修 A → 结构口刀（11-02 拍板 A）：折算参数**双缺席**——run 级
+        # projection 段不在、盘上推算也不齐（op、freeze 两键、两侧 E2E 中位轮
+        # 件，必需五参任一缺）——handler 无从派发 report.projection，谓词恒
+        # None，阶段空转到停泊（115 E2E 十二 tick 停泊实锤）。与「参数在场而
+        # 报告不在」分开：后者是任务失败环，既有重试/失败上限接手；参数双缺席
+        # 是配置缺口，机器无从自愈。显式段补齐或盘上件补齐任一即出环（推算
+        # 兜底自动装配），不再是「只在 intent_json 补段」的单出口
         return _blocked(
             "BLOCKED_PROJECTION_PARAMS_MISSING",
             inputs,
             gates,
-            "折算报告的参数不在 run 级 projection 段——EV-4 无从满足而本阶段只会"
-            "空转：在 runs 表 intent_json 补 projection 段（op、operator_baseline/"
-            "operator_optimized、e2e_perf_baseline/e2e_perf_optimized，算子级结果"
-            "来自调优阶段交接产物；路径写绝对路径——脚本按编排进程 CWD 解析）"
-            "后 resume；若本轮确无算子级结果，按现场决定收口方式",
+            "折算报告的参数不在——run 级 projection 段缺、盘上推算也缺（op、"
+            "operator_baseline/operator_optimized、e2e_perf_baseline/e2e_perf_"
+            "optimized，任一不齐）：EV-4 无从满足而本阶段只会空转。在 runs 表"
+            " intent_json 补 projection 段（算子级结果来自调优阶段交接产物；路径"
+            "写绝对路径——脚本按编排进程 CWD 解析）后 resume，或补齐盘上缺件"
+            "（推算兜底自动装配）；若本轮确无算子级结果，按现场决定收口方式",
         )
     return None
 

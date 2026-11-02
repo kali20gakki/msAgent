@@ -12,6 +12,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -774,7 +775,8 @@ def test_e2e_validate_perf_uses_round_scope(tmp_path):
 
 
 def test_e2e_validate_skips_projection_without_operator_inputs(tmp_path):
-    """折算报告需算子级结果（来自调优阶段的交接产物），缺失时跳过交门禁拦。
+    """双缺席（段缺×盘上推算也缺）时跳过折算步交门禁拦——BLOCKED 报人
+    （结构口刀后语义：推算兜底接手了「段缺」单缺席，只剩双缺席走到这）。
 
     并断言跳过之后接着组装轮次摘要——只查"折算报告不在其中"时，整个阶段卡住不派
     任何任务也会让断言通过。
@@ -818,6 +820,236 @@ def test_e2e_validate_plans_projection_with_operator_inputs(tmp_path):
     task = handlers.plan_tasks(context)[0]
     context.store.close()
     assert task.kind == "report.projection" and task.params["op"] == "matmul"
+
+
+def _seed_projection_facts(
+    run_dir: Path,
+    round_no: int,
+    *,
+    op: str,
+    baseline_us: float,
+    optimized_us: float,
+    baseline_board: str,
+    optimized_board: str,
+    baseline_rounds: list[float],
+    optimized_rounds: list[float],
+) -> None:
+    """入：推算兜底所需的盘上事实——hotspots 选中态、state 游标、算子级两件
+    计时件、两侧 E2E 每轮一件归一化件。出：无（全落 ``run_dir`` 下）。
+
+    ``baseline_board``/``optimized_board`` 是文件名（带时间戳，钉 4 复刻真机
+    件名形态用）；归一化件带 ``mean_ttft_ms`` 是键全形态——中位选件只核吞吐
+    键，TTFT 在场只是让件更接近真机。
+    """
+    round_dir = run_dir / f"round-{round_no}"
+    tuning = round_dir / "tuning" / op
+    (tuning / "baseline").mkdir(parents=True, exist_ok=True)
+    (tuning / "baseline" / baseline_board).write_text(
+        json.dumps({"kernel_avg_us": baseline_us}), encoding="utf-8"
+    )
+    edit_dir = tuning / "rounds" / "1"
+    edit_dir.mkdir(parents=True, exist_ok=True)
+    (edit_dir / optimized_board).write_text(
+        json.dumps({"kernel_avg_us": optimized_us}), encoding="utf-8"
+    )
+    (round_dir / "hotspots.json").write_text(
+        json.dumps({"candidates": [{"op": op, "status": "selected"}]}),
+        encoding="utf-8",
+    )
+    (run_dir / "state").mkdir(exist_ok=True)
+    (run_dir / "state" / f"op-r{round_no}.json").write_text(
+        json.dumps({"op_state": om.ACCEPT, "edit_round": 1}), encoding="utf-8"
+    )
+    for scope, rounds in (
+        ("baseline", baseline_rounds),
+        (f"round-{round_no}", optimized_rounds),
+    ):
+        perf = run_dir / scope / "e2e" / "perf"
+        perf.mkdir(parents=True, exist_ok=True)
+        for repeat, throughput in enumerate(rounds, 1):
+            (perf / f"r{repeat}.json").write_text(
+                json.dumps({"output_throughput": throughput, "mean_ttft_ms": 30.0}),
+                encoding="utf-8",
+            )
+
+
+_E2E_DONE = [
+    ("env.snapshot", 1),
+    ("bench.perf", handlers.PERF_ROUNDS),
+    ("bench.aggregate", 1),
+]
+
+
+def test_e2e_validate_derives_projection_params_from_disk(tmp_path):
+    """钉 1（推算兜底）：run 级段缺席×盘上五件齐 → present 真、任务参数五值
+    带绝对路径——「折算参数产物侧无从推导」的 115修 A 口径就此勘误（结构口
+    刀，同族先例 golden_baseline_index）。派发面与冻结面（projection_params_
+    present）同一辅助单源，本钉两面一起断。"""
+    _seed_projection_facts(
+        tmp_path / "tuner-demo",
+        1,
+        op="matmul",
+        baseline_us=100.0,
+        optimized_us=80.0,
+        baseline_board="baseline_board_20261102T080814Z.json",
+        optimized_board="round1_board_20261102T082143Z.json",
+        baseline_rounds=[10.0, 20.0, 30.0],
+        optimized_rounds=[21.0, 22.0, 23.0],
+    )
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        round_no=1,
+        done=_E2E_DONE,
+        params={"candidates_remaining": 1},
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "report.projection"
+    assert task.params["op"] == "matmul"
+    for key in (
+        "operator_baseline",
+        "operator_optimized",
+        "e2e_perf_baseline",
+        "e2e_perf_optimized",
+    ):
+        assert Path(task.params[key]).is_absolute()
+    assert task.params["operator_baseline"].endswith(
+        "baseline_board_20261102T080814Z.json"
+    )
+    assert task.params["operator_optimized"].endswith(
+        "round1_board_20261102T082143Z.json"
+    )
+    # 三轮 [10, 20, 30] 的中位是 r2——不是末轮 r3，机器不按新近度挑件
+    assert Path(task.params["e2e_perf_baseline"]).name == "r2.json"
+    assert Path(task.params["e2e_perf_optimized"]).name == "r2.json"
+
+    coordinator = make_coordinator(tmp_path)
+    try:
+        frozen = coordinator._freeze(pm.E2E_VALIDATE, 1)
+        assert frozen["projection_params_present"] is True
+    finally:
+        coordinator.close()
+
+
+def test_e2e_validate_explicit_projection_segment_wins_over_disk(tmp_path):
+    """钉 2（显式段优先）：run 级段在场＝原样用（人工口径压过机器推算，含
+    相对路径也是人自己签的字），盘上事实再齐全也不顶——推算是兜底不是覆盖。"""
+    _seed_projection_facts(
+        tmp_path / "tuner-demo",
+        1,
+        op="gemm",
+        baseline_us=100.0,
+        optimized_us=80.0,
+        baseline_board="baseline_board_20261102T080814Z.json",
+        optimized_board="round1_board_20261102T082143Z.json",
+        baseline_rounds=[10.0, 20.0, 30.0],
+        optimized_rounds=[21.0, 22.0, 23.0],
+    )
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        round_no=1,
+        done=_E2E_DONE,
+        params={
+            "candidates_remaining": 1,
+            "projection": {
+                "op": "matmul",
+                "operator_baseline": "a.json",
+                "operator_optimized": "b.json",
+                "e2e_perf_baseline": "c.json",
+                "e2e_perf_optimized": "d.json",
+            },
+        },
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "report.projection"
+    # 逐值原样：盘上推得出的是 gemm 与绝对路径，一个字都不采
+    assert task.params == {
+        "round_no": 1,
+        "op": "matmul",
+        "operator_baseline": "a.json",
+        "operator_optimized": "b.json",
+        "e2e_perf_baseline": "c.json",
+        "e2e_perf_optimized": "d.json",
+    }
+
+
+def test_e2e_projection_double_absence_blocks(tmp_path):
+    """钉 3（双缺席）：段缺×盘上推算也缺 → present 假——谓词面据此 BLOCKED
+    （test_predicates 已钉），此处钉冻结面取假与「任一不齐＝None」的半套
+    语义：五件去一件，推算整体作废，不带残缺半套派报告。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        frozen = coordinator._freeze(pm.E2E_VALIDATE, 1)
+        assert frozen["projection_params_present"] is False
+    finally:
+        coordinator.close()
+
+    _seed_projection_facts(
+        tmp_path / "tuner-demo",
+        1,
+        op="matmul",
+        baseline_us=100.0,
+        optimized_us=80.0,
+        baseline_board="baseline_board_20261102T080814Z.json",
+        optimized_board="round1_board_20261102T082143Z.json",
+        baseline_rounds=[10.0, 20.0, 30.0],
+        optimized_rounds=[21.0, 22.0, 23.0],
+    )
+    # 五件去一（基线侧 E2E 件全下架）：必需五参任一缺＝整体 None
+    shutil.rmtree(tmp_path / "tuner-demo" / "baseline" / "e2e")
+    assert (
+        handlers.effective_projection_params(
+            {}, tmp_path / "tuner-demo", 1
+        )
+        is None
+    )
+
+
+def test_e2e_projection_derivation_replicates_27b_round3(tmp_path):
+    """钉 4（27B round-3 现场复刻，取证件 11-02 逐值复刻）：Transpose、
+    board 件名带真机时间戳、基线三轮 4.71/32.89/68.11（离散 192.78%）。
+    断言中位轮选件：基线侧引 r2（中位 32.8856，与判定库 baseline.json 的
+    throughput_median 同源）而非 r3「干净水位」68.11——机器不做基线重建的
+    越权裁量，量具质量交 comparable 门与 needs_review 路由把关。只断派发
+    参数面，脚本不真跑。"""
+    run_dir = tmp_path / "tuner-demo"
+    _seed_projection_facts(
+        run_dir,
+        3,
+        op="Transpose",
+        baseline_us=68.164,
+        optimized_us=4.343,
+        baseline_board="baseline_board_20261102T080814Z.json",
+        optimized_board="round1_board_20261102T082143Z.json",
+        baseline_rounds=[4.7117, 32.8856, 68.1096],
+        optimized_rounds=[69.5, 70.2911, 71.2],
+    )
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        round_no=3,
+        done=_E2E_DONE,
+        params={"candidates_remaining": 0},
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "report.projection"
+    assert task.params["op"] == "Transpose"
+    # 算子级两件＝freeze 键现值（[3504] 逐位对应的两份 board 件）
+    assert Path(task.params["operator_baseline"]).as_posix().endswith(
+        "tuning/Transpose/baseline/baseline_board_20261102T080814Z.json"
+    )
+    assert Path(task.params["operator_optimized"]).as_posix().endswith(
+        "tuning/Transpose/rounds/1/round1_board_20261102T082143Z.json"
+    )
+    # E2E 两件＝两侧中位轮：基线 r2（32.8856）不是 r3（68.1096）；优化侧
+    # 中位 70.2911 落在 r2——报告口径与判定库同源
+    assert Path(task.params["e2e_perf_baseline"]).name == "r2.json"
+    assert Path(task.params["e2e_perf_optimized"]).name == "r2.json"
+    assert (run_dir / "baseline" / "e2e" / "perf" / "r2.json").exists()
 
 
 def test_decide_plans_once(tmp_path):
@@ -3804,8 +4036,8 @@ def test_pause_takes_effect_between_ticks(tmp_path, monkeypatch):
 # 终审（ESCORT_FINAL_REVIEW），判伪正式毙（REJECT_E2E_FINAL）。伴生处置挂
 # _apply_decision 的迁移面——用例直调该方法并预置阶段游标，不走全 tick：挂点
 # 逻辑恰好是靶，盘面构造最小。
-
-import shutil  # noqa: E402  # git skipif 在装饰期就要它
+# （shutil 曾在此处就近导入供 git skipif 装饰期使用；钉 3 也用它，已上移
+# 顶部 import，装饰期照常满足）
 
 
 def _hotspots_with_selected(op: str = "demo.op") -> dict[str, Any]:
