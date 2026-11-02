@@ -305,6 +305,21 @@ def freeze_op_inputs(
     if baseline_result is not None:
         inputs["op_baseline_result"] = str(baseline_result)
     after_result = _latest_result(round_dir, f"round{edit_round}")
+    if after_result is None:
+        # 当轮 result 缺时按迁移判准认前轮（result 族一体，11-02）：redirect 拨回
+        # 原样重提后 ``rounds/<i>/`` 只有 patch.diff＋edit.json——result 计时件在
+        # 前轮。标记件（perf.json）与 result 件是同一次测量的两个落盘面，读数
+        # 半边（``_redirect_carried_record``）认前轮章迁移顶账，result 半边不认
+        # ＝「一个字段两套契约」在两族间复发：loss_reset 拨回 CE、CE 判
+        # patch_present 又升 CG——1:1 互搏成 op_edit_loss_reset 自旋（真机
+        # 27B Transpose round-3 实锤）。判准经 ``_redirect_carry_round`` 与豁免面
+        # 同源；迁移路径内嵌**迁移轮**号与时间戳，同轮重测落新文件换路径、键控
+        # （``done_with``）自洽不变
+        carry = _redirect_carry_round(round_dir, fingerprint, base, "perf")
+        if carry is not None:
+            after_result = _latest_result(
+                base / "rounds" / str(carry), f"round{carry}"
+            )
     if after_result is not None:
         inputs["op_after_result"] = str(after_result)
 
@@ -421,14 +436,25 @@ def round_result_present(tuning_dir: Any, edit_round: int) -> bool:
     """入：``tuning_dir`` 算子产物目录、``edit_round`` 编辑轮次。出：该轮读数在不在。
 
     与 :func:`freeze_op_inputs` 的 ``op_after_result`` 同一取数口径，消费方同上。
+    当轮 result 缺时按 :func:`_redirect_carry_round` 的迁移判准认前轮——redirect
+    拨回原样重提后当轮只有 patch.diff＋edit.json，result 计时件在前轮（标记件
+    与 result 件是同一次测量的两个落盘面）。迁移不成立（非 redirect／前轮章对
+    不上／前轮 result 也不在）照旧返回 False，``_reset_on_edit_loss`` 照旧拨回
+    ——真残局（``rounds/`` 整棵归档/误删）走的就是这条路。
     """
     from pathlib import Path
 
+    base = Path(tuning_dir)
+    round_dir = base / "rounds" / f"{edit_round}"
+    if _latest_result(round_dir, f"round{edit_round}") is not None:
+        return True
+    carry = _redirect_carry_round(
+        round_dir, round_edit_fingerprint(round_dir), base, "perf"
+    )
+    if carry is None:
+        return False
     return (
-        _latest_result(
-            Path(tuning_dir) / "rounds" / f"{edit_round}", f"round{edit_round}"
-        )
-        is not None
+        _latest_result(base / "rounds" / str(carry), f"round{carry}") is not None
     )
 
 
@@ -578,33 +604,25 @@ def _measured_for_current_edit(fingerprint: str | None, record: dict[str, Any]) 
     return bool(fingerprint and record.get("measured_diff_sha256") == fingerprint)
 
 
-def _redirect_carried_record(
+def _redirect_carry_round(
     round_dir: Any, fingerprint: str | None, base: Any, kind: str
-) -> dict[str, Any] | None:
-    """critic redirect 后，前轮同指纹实测记录的迁移检索（第四案一致化刀）。
+) -> int | None:
+    """critic redirect 后，前轮同指纹标记件所在轮号的迁移检索（两族共用判准）。
 
     入：``round_dir`` 本轮产物目录（``rounds/<i>/``）、``fingerprint`` 本次
     提交的编辑指纹、``base`` 算子产物目录（``critic.json`` 所在地）、``kind``
-    记录名（``"accuracy"`` / ``"perf"``）。出：可顶本轮账的前轮实测记录；
+    标记件名（``"accuracy"`` / ``"perf"``）。出：可顶本轮账的前轮轮号；
     条件不全为 None。
 
-    病灶（真机 27B r002 op.edit-0016，11-02）：critic 判 redirect 拨回即开新
-    轮（coordinator ``CRITIC_GATE``→``CANDIDATE_EDIT`` 记 ``edit_round+1``），
-    处方只要求补口径材料重审，而读数半边只认当轮 ``rounds/<i>/`` 的章——同
-    一棵树、同一份 diff、同一份实测记录，轮号一翻页就成了「没测过」。重复门
-    的 redirect 豁免（``executors/proposal.py`` 的 ``_measured_duplicate`` 消费
-    处）认前轮章放行重提，读数半边不认＝两邻接门对同一字段（编辑指纹）各写
-    各的契约——「一个字段两套契约」第四案，「处方不被门吃」在两门之间复发。
-    修法＝豁免面认哪轮，读数半边就采信哪轮：**判准与豁免面同源**——
-    critic.json 最近一次 verdict 为 redirect；前轮记录的
-    ``measured_diff_sha256`` 与本次提交逐位一致。
-
-    门序保证迁移只在 redirect 场景生效：非 redirect 的同 diff 重提到不了这里
-    ——重复门在前，无 redirect 在案已被它拦下。redirect 后改了 diff 的重提
-    在前轮没有同指纹记录，本函数返回 None，照旧按未测拒收指路重测。迁移不
-    弱化指纹纪律（防偷换零弱化）：采信的记录章印与提交指纹逐位比对；当轮
-    已有记录时不迁移（轮目录里自己的章优先，错配的旧账由时效绑定门拦——
-    迁移只补「缺」，不豁「错」）。
+    判准与豁免面同源（第四案一致化刀，6a3a2b5）：critic.json 最近一次
+    verdict 为 redirect；``range(edit_round-1, 0, -1)`` 首个标记件
+    ``measured_diff_sha256`` 与本次提交指纹逐位一致的轮（同一指纹被多轮量过
+    时取最新实测）。标记族（``_redirect_carried_record``）与 result 族
+    （``round_result_present``、freeze 的 ``op_after_result``）都经本函数取
+    轮号——标记件与 result 件是同一次测量的两个落盘面，两族各写一份判准会
+    漂成两个事实源（「一个字段两套契约」第四案正是在两族间复发的）。perf
+    分支与重复门同一判准：没测成（``measured`` 不真）的不顶账——result 计
+    时件正是测量跑成才落的，标记件自认没测成的轮没有可迁移的 result。
     """
     from pathlib import Path
 
@@ -624,8 +642,44 @@ def _redirect_carried_record(
         if kind == "perf" and not record.get("measured"):
             continue  # 与重复门同一判准：没测成（measured 不真）的不顶账
         if record.get("measured_diff_sha256") == fingerprint:
-            return record  # 同一指纹被多轮量过时取最新实测
+            return index  # 同一指纹被多轮量过时取最新实测
     return None
+
+
+def _redirect_carried_record(
+    round_dir: Any, fingerprint: str | None, base: Any, kind: str
+) -> dict[str, Any] | None:
+    """critic redirect 后，前轮同指纹实测记录的迁移检索（第四案一致化刀）。
+
+    入：``round_dir`` 本轮产物目录（``rounds/<i>/``）、``fingerprint`` 本次
+    提交的编辑指纹、``base`` 算子产物目录（``critic.json`` 所在地）、``kind``
+    记录名（``"accuracy"`` / ``"perf"``）。出：可顶本轮账的前轮实测记录；
+    条件不全为 None。
+
+    病灶（真机 27B r002 op.edit-0016，11-02）：critic 判 redirect 拨回即开新
+    轮（coordinator ``CRITIC_GATE``→``CANDIDATE_EDIT`` 记 ``edit_round+1``），
+    处方只要求补口径材料重审，而读数半边只认当轮 ``rounds/<i>/`` 的章——同
+    一棵树、同一份 diff、同一份实测记录，轮号一翻页就成了「没测过」。重复门
+    的 redirect 豁免（``executors/proposal.py`` 的 ``_measured_duplicate`` 消费
+    处）认前轮章放行重提，读数半边不认＝两邻接门对同一字段（编辑指纹）各写
+    各的契约——「一个字段两套契约」第四案，「处方不被门吃」在两门之间复发。
+    修法＝豁免面认哪轮，读数半边就采信哪轮：轮号检索归
+    :func:`_redirect_carry_round`（result 族同判准），本函数取回该轮的记录。
+
+    门序保证迁移只在 redirect 场景生效：非 redirect 的同 diff 重提到不了这里
+    ——重复门在前，无 redirect 在案已被它拦下。redirect 后改了 diff 的重提
+    在前轮没有同指纹记录，本函数返回 None，照旧按未测拒收指路重测。迁移不
+    弱化指纹纪律（防偷换零弱化）：采信的记录章印与提交指纹逐位比对；当轮
+    已有记录时不迁移（轮目录里自己的章优先，错配的旧账由时效绑定门拦——
+    迁移只补「缺」，不豁「错」）。
+    """
+    from pathlib import Path
+
+    carry = _redirect_carry_round(round_dir, fingerprint, base, kind)
+    if carry is None:
+        return None
+    record = _json(Path(round_dir).parent / str(carry) / f"{kind}.json")
+    return record if isinstance(record, dict) else None
 
 
 def accuracy_reading_state(round_dir: Any, fingerprint: str | None, base: Any) -> str:

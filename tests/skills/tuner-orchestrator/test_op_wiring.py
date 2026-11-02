@@ -712,6 +712,42 @@ def _review_ready(run_dir: Path) -> None:
     _write(round1 / "perf.json", {"measured": True, "measured_diff_sha256": stamp})
 
 
+def _redirect_resubmitted(run_dir: Path) -> Path:
+    """摆 redirect 拨回后原样重提的盘面（result 族一体刀的真机形状）。
+
+    前轮完整实测（标记件 perf.json＋result 计时件同落），redirect 开的新轮
+    同指纹重提、只落 patch.diff＋edit.json——读数半边靠标记件迁移顶账（第四
+    案刀），result 计时件物理在前轮。出：前轮 result 文件路径（迁移应指向它）。
+    """
+    _baseline_done(run_dir)
+    tuning = run_dir / "round-1" / "tuning" / OP
+    round1 = tuning / "rounds" / "1"
+    round1.mkdir(parents=True, exist_ok=True)
+    (round1 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    _write(round1 / "edit.json", {"variable": "v1"})
+    stamp = om.round_edit_fingerprint(round1)
+    _write(
+        round1 / "accuracy.json",
+        {"pass": True, "exit_code": 0, "measured_diff_sha256": stamp},
+    )
+    _write(
+        round1 / "perf.json",
+        {"measured": True, "measured_diff_sha256": stamp, "speedup_pct": 93.7},
+    )
+    carried = round1 / "round1_event_20261021T020000Z.json"
+    _write(carried, {"op": OP, "variant": "round1", "kernel_avg_us": 30.1})
+    # redirect 开的新轮：同 diff 原样重提，读数留在前轮（处方不要求重测）
+    round2 = tuning / "rounds" / "2"
+    round2.mkdir(parents=True, exist_ok=True)
+    (round2 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    _write(round2 / "edit.json", {"variable": "v1"})
+    _write(
+        tuning / "critic.json",
+        {"verdict": "redirect", "rationale": "补口径材料重审", "edit_round": 1},
+    )
+    return carried
+
+
 def _seed_succeeded(store: StateStore, kind: str, params: dict) -> str:
     """入：任务类型与派发参数。出：task_id（已置 succeeded 的任务行）。"""
     task_id = f"r001-{kind}-{len(store.tasks_by_round(1)) + 1:04d}"
@@ -3482,6 +3518,164 @@ def test_a_lost_round_measurement_dials_back_to_a_new_edit(tmp_path):
     assert resets == [
         {"from": om.CRITIC_GATE, "to": om.CANDIDATE_EDIT, "edit_round": 1}
     ]
+
+
+def test_a_redirect_resubmit_does_not_oscillate_back_to_edit(tmp_path):
+    """redirect 后原样重提进 CG：读数经迁移判「在」——loss_reset 不拨回（result 族一体刀）。
+
+    真机 27B Transpose round-3（11-02）：redirect 重提 rounds/2/ 只有
+    patch.diff＋edit.json，读数标记件靠迁移顶账（第四案刀）、result 计时件
+    物理缺——``_reset_on_edit_loss`` 把 CG 拨回 CE、CE 判 patch_present 又升
+    CG，1:1 互搏成 op_edit_loss_reset 自旋（1400+ 事件、零 LLM）。当轮
+    result 缺时按迁移判准认前轮：判据不是「盘上有当轮 result」而是「前轮
+    标记件章与当轮编辑指纹逐位一致」——标记件与 result 件是同一次测量的
+    两个落盘面。
+    """
+    run_dir = seed(
+        tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2
+    )
+    _redirect_resubmitted(run_dir)
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_state"] == om.CRITIC_GATE
+    finally:
+        coordinator.close()
+    store = StateStore(run_dir, "tuner-demo")
+    try:
+        assert store.events(event_type="op_edit_loss_reset") == []
+    finally:
+        store.close()
+
+
+def test_a_migrated_after_result_unparks_the_delta_dispatch(tmp_path):
+    """同场景 CG 段：``op_after_result`` 取迁移轮路径——派 op.delta_report 而非死停泊。
+
+    只修 loss_reset 会变死停泊：CG 段 critic 派发门读 freeze 的
+    ``op_after_result``（当轮物理缺）走「两份 result 还没齐：等，不造」return
+    []——没有产出方会补它（run_test 的状态门只放 CANDIDATE_EDIT）。迁移取
+    前轮 result 路径落键，派发门自动通（门代码不动）。键控跟着实测文件走：
+    after_result 指向迁移轮路径＝同一份实测不重出对比；同轮重测落新文件换
+    路径、freeze 即改键。
+    """
+    run_dir = seed(
+        tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2
+    )
+    carried = _redirect_resubmitted(run_dir)
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        context = _planning_context(coordinator)
+        assert context.inputs["op_after_result"] == str(carried)
+        tasks = handlers.plan_tasks(context)
+        assert [task.kind for task in tasks] == ["op.delta_report"]
+        assert tasks[0].params["after_result"] == str(carried)
+    finally:
+        coordinator.close()
+
+
+def test_a_wholesale_round_loss_still_dials_back_under_redirect(tmp_path):
+    """守卫：redirect 在案也不豁真残局——前轮标记件读不到即迁移不成立，照旧拨回。
+
+    ``rounds/`` 整棵归档/误删（崩溃残留的另一半）：迁移检索空手而归，
+    ``round_result_present`` 判 False、``_reset_on_edit_loss`` 照旧把 CG 拨回
+    CE——迁移只补 redirect 重提的「缺」，不豁残局的「丢」。
+    """
+    run_dir = seed(
+        tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2
+    )
+    _redirect_resubmitted(run_dir)
+    shutil.rmtree(run_dir / "round-1" / "tuning" / OP / "rounds")
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_state"] == om.CANDIDATE_EDIT
+    finally:
+        coordinator.close()
+    store = StateStore(run_dir, "tuner-demo")
+    try:
+        resets = [e["payload"] for e in store.events(event_type="op_edit_loss_reset")]
+    finally:
+        store.close()
+    assert resets == [
+        {"from": om.CRITIC_GATE, "to": om.CANDIDATE_EDIT, "edit_round": 2}
+    ]
+
+
+def test_a_non_redirect_verdict_does_not_carry_the_result(tmp_path):
+    """守卫：critic 判的不是 redirect 就没有迁移——result 半边照旧按未测拨回。
+
+    判准与豁免面同源：重复门的 redirect 豁免认前轮章放行重提，非 redirect 的
+    同 diff 重提本就被它拦在提交门前；万一走到 CG，result 族不认前轮读数
+    ——loss_reset 照旧拨回重走（``op_after_result`` 不落）。
+    """
+    run_dir = seed(
+        tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2
+    )
+    _redirect_resubmitted(run_dir)
+    _write(
+        run_dir / "round-1" / "tuning" / OP / "critic.json",
+        {"verdict": "approve", "rationale": "ok", "edit_round": 1},
+    )
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_state"] == om.CANDIDATE_EDIT
+        assert "op_after_result" not in facts
+    finally:
+        coordinator.close()
+
+
+def test_a_changed_diff_resubmit_gets_no_result_migration(tmp_path):
+    """守卫：redirect 后改了 diff 重提——前轮无同指纹章，result 族照旧按未测拨回。
+
+    迁移不弱化指纹纪律：采信的章印与提交指纹逐位比对，改过的 diff 在前轮
+    没有可顶账的实测。提交门（proposal.py 读数半边）照旧拒收指路重测；万一
+    走到 CG，loss_reset 也照旧拨回——两族判准同源（``_redirect_carry_round``），
+    不各写各的。
+    """
+    run_dir = seed(
+        tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2
+    )
+    _redirect_resubmitted(run_dir)
+    (run_dir / "round-1" / "tuning" / OP / "rounds" / "2" / "patch.diff").write_text(
+        "diff --git a/y b/y\n", encoding="utf-8"
+    )
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_state"] == om.CANDIDATE_EDIT
+        assert "op_after_result" not in facts
+    finally:
+        coordinator.close()
+
+
+def test_a_current_round_result_beats_the_carried_one(tmp_path):
+    """守卫：当轮自己的 result 在场时零迁移——轮目录自己的优先。
+
+    redirect 重提后又在当轮重测（run_test 落新文件）：freeze 取当轮路径、
+    键控跟着新文件换——迁移只补「缺」，不顶「在场」（与
+    ``_redirect_carried_record``「迁移只补缺、不豁错」同款纪律）。
+    """
+    run_dir = seed(
+        tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH, edit_round=2
+    )
+    _redirect_resubmitted(run_dir)
+    round2 = run_dir / "round-1" / "tuning" / OP / "rounds" / "2"
+    fresh = round2 / "round2_event_20261021T030000Z.json"
+    _write(fresh, {"op": OP, "variant": "round2", "kernel_avg_us": 29.8})
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_state"] == om.CRITIC_GATE
+        assert facts["op_after_result"] == str(fresh)
+    finally:
+        coordinator.close()
 
 
 def test_residual_dial_backs_do_not_reopen_a_closed_candidate(tmp_path):

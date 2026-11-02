@@ -714,7 +714,10 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         # （OT-8），comparison.md 是它的契约输入。对比键控在它量的那两份
         # result 上：``after_result`` 路径内嵌编辑轮次与时间戳，翻轮或同轮重测
         # 都会换文件，旧记录对不上即重出。多轮编辑是 MAX_EDIT_ROUNDS=8 的
-        # 主路径——不键控的话第二轮起机器会拿着第一轮的 comparison 直接判
+        # 主路径——不键控的话第二轮起机器会拿着第一轮的 comparison 直接判。
+        # 迁移口径（11-02 result 族一体）下 ``after_result`` 可指向 redirect 前
+        # 轮的路径：路径内嵌的是**迁移轮**号与时间戳，键控跟着实测文件走——
+        # 同一轮重测落新文件即换路径改键，该论证在迁移下仍真
         baseline_result = context.inputs.get("op_baseline_result")
         after_result = context.inputs.get("op_after_result")
         delta_done = context.done_with(
