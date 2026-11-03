@@ -632,6 +632,8 @@ TUNING_KNOBS = {
     "baseline_throughput",  # 基线吞吐显式覆盖；缺省时从基线汇总读
     "golden_consistency",  # 底座一致率显式覆盖
     "candidates_remaining",  # 剩余候选数显式覆盖；缺省时取自候选池
+    "e2e_mfu",  # 算子级 MFU 链开关（缺口 C）；缺省开，关＝回缺行旧观不挡其余链
+    "mfu_timeout_sec",  # 算子 MFU 聚合的任务级超时
     # stop_conditions 随 op.stop_eval 派发退役（④）移出：停止判定归 agent 自判，
     # 采信开关不再由 handlers 物化进 stop_config.json——清单留着就是过期名录
 }

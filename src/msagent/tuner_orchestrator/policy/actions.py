@@ -230,18 +230,30 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     _m(
         "profile.collect",
         proposable=False,
-        phases=(pm.PROFILE,),
+        phases=(pm.PROFILE, pm.E2E_VALIDATE),
         runtime_min=10.0,
-        description="压力供载 → 开采集 → 稳态窗口 → 停采集 → 归档各 rank 原始目录",
+        description="压力供载 → 开采集 → 稳态窗口 → 停采集 → 归档各 rank 原始目录"
+        "（archive_scope 区分 G 侧归因采集与 Q 轮复验采集）",
         side_effects=("profiling",),
         resources=("service", "npu"),
     ),
     _m(
         "profile.parse",
         proposable=False,
-        phases=(pm.PROFILE,),
+        phases=(pm.PROFILE, pm.E2E_VALIDATE),
         runtime_min=25.0,
         description="逐 rank 离线解析生成 ASCEND_PROFILER_OUTPUT 交付件",
+    ),
+    _m(
+        "profile.op_mfu",
+        proposable=False,
+        phases=(pm.E2E_VALIDATE,),
+        runtime_min=3.0,
+        description=(
+            "算子级 MFU 解析（Step 4.3）：msprof-analyze operator_mfu 逐源解析，"
+            "按 selected 候选聚合中位——零样本（采集侧未开 FLOPs 打点）时成功零"
+            "产物，不挡折算报告"
+        ),
     ),
     _m(
         "profile.validate",

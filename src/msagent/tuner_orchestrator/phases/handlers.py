@@ -843,20 +843,48 @@ def _result_has_timing(path: Any) -> bool:
     return isinstance(data, dict) and data.get("kernel_avg_us") is not None
 
 
+def _selected_op(run_dir: Any, round_no: int) -> str:
+    """入：``run_dir`` run 根目录、``round_no`` 轮号。出：本轮 hotspots.json 的
+    selected 候选算子名；无 selected 候选时为空串。
+
+    折算参数推算与算子级 MFU 链派发（缺口 C）共用同一取数——两处各读一份
+    会在候选口径上漂移（推算说算子是 A、MFU 过滤按 B，报告里两行数字说的
+    就不是同一个算子）。
+    """
+    hotspots = (
+        _json_or_none(Path(run_dir) / f"round-{round_no}" / "hotspots.json") or {}
+    )
+    selected = next(
+        (
+            c
+            for c in (hotspots.get("candidates") or [])
+            if isinstance(c, dict) and c.get("status") == "selected"
+        ),
+        None,
+    )
+    return str((selected or {}).get("op") or "")
+
+
 def _derive_projection_params(run_dir: Any, round_no: int) -> dict[str, Any] | None:
-    """入：``run_dir`` run 根目录、``round_no`` 轮号。出：推算兜底的折算五参；
-    必需五参任一不齐＝None——不带残缺半套出去，半套参数派出的报告比没有
-    报告更误导。
+    """入：``run_dir`` run 根目录、``round_no`` 轮号。出：推算兜底的折算五参＋
+    可选 MFU 两参；必需五参任一不齐＝None——不带残缺半套出去，半套参数派出的
+    报告比没有报告更误导。
 
     五参全是盘上事实（结构口刀，11-02 拍板 A）：
 
     - ``op``＝本轮 hotspots.json 的 selected 候选（与协调器 ``_op_facts``
-      同一取数）；
+      同一取数，``_selected_op`` 共享）；
     - 算子级两件＝freeze 键 ``op_baseline_result`` / ``op_after_result`` 现值
       ——经 ``om.freeze_op_inputs`` 现算（OT 冻结的同一取数口，含 redirect
       迁移轮路径；勿重读 events.jsonl，判读注记四）。``edit_round`` 取
       state/op-r{N}.json（协调器 ``_read_op_state`` 同一文件、同一缺省）；
     - E2E 两件＝两侧范围的中位轮归一化件（``_e2e_perf_median_file``）。
+
+    可选两件（缺口 C）＝round-N/e2e/ 下的算子级 MFU 聚合产物（``profile.op_mfu``
+    两侧落账）：在场才带上——不在场走脚本自己的缺行降级（报告模板里 MFU 行
+    判 dict 非空），不带占位值把「没量」伪装成「量了没值」。缺席属常态而非
+    错误：``e2e_mfu`` 被关、零样本（采集侧未开 FLOPs 打点）、无 selected 候选
+    都会走到这里。
 
     run_dir 先 resolve：freeze 存的是 run 相对路径（真机以 CWD 相对路径起
     run 的形态，27B [3504] 实锤），推算产出须是绝对路径——消费脚本按编排
@@ -866,16 +894,7 @@ def _derive_projection_params(run_dir: Any, round_no: int) -> dict[str, Any] | N
 
     base = Path(run_dir).resolve()
     round_dir = base / f"round-{round_no}"
-    hotspots = _json_or_none(round_dir / "hotspots.json") or {}
-    selected = next(
-        (
-            c
-            for c in (hotspots.get("candidates") or [])
-            if isinstance(c, dict) and c.get("status") == "selected"
-        ),
-        None,
-    )
-    op = str((selected or {}).get("op") or "")
+    op = _selected_op(base, round_no)
     if not op:
         return None
     state = _json_or_none(base / "state" / f"op-r{round_no}.json") or {}
@@ -900,13 +919,18 @@ def _derive_projection_params(run_dir: Any, round_no: int) -> dict[str, Any] | N
         and e2e_optimized is not None
     ):
         return None
-    return {
+    derived: dict[str, Any] = {
         "op": op,
         "operator_baseline": str(Path(operator_baseline).resolve()),
         "operator_optimized": str(Path(operator_optimized).resolve()),
         "e2e_perf_baseline": str(e2e_baseline.resolve()),
         "e2e_perf_optimized": str(e2e_optimized.resolve()),
     }
+    for key in ("op_mfu_baseline", "op_mfu_optimized"):
+        mfu_path = round_dir / "e2e" / f"{key}.json"
+        if mfu_path.is_file():
+            derived[key] = str(mfu_path.resolve())
+    return derived
 
 
 def effective_projection_params(
@@ -930,7 +954,7 @@ def effective_projection_params(
 
 
 def _e2e_validate(context: PlanContext) -> list[Task]:
-    """E2E_VALIDATE：同口径复测 → 汇总 → 精度比对 → 折算报告 → 轮次摘要。
+    """E2E_VALIDATE：同口径复测 → 汇总 → 精度比对 → 算子级 MFU 链 → 折算报告 → 轮次摘要。
 
     轮次摘要必须最后组装：它要汇总前面全部结果，且它就是判定阶段的唯一输入。
 
@@ -996,6 +1020,13 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
                 },
             )
         ]
+
+    # 算子级 MFU 链（缺口 C）：候选态复采→逐 rank 解析→两侧聚合，产物喂
+    # report.projection 的 --op-mfu 两参——须在折算报告之前走完。空列表＝
+    # 链走完或被关（缺行是 skill 模板自己的可选行形态，不挡其余链）
+    mfu_tasks = _e2e_mfu_tasks(context)
+    if mfu_tasks:
+        return mfu_tasks
 
     if not context.done_by_current_code("report.projection"):
         # 显式段优先、盘上推算兜底（结构口刀）：两消费面共 effective_
@@ -1374,13 +1405,18 @@ def _planned_loads(context: PlanContext) -> list[dict[str, Any]]:
 
 
 def _collected_raw_dirs(context: PlanContext) -> list[str]:
-    """入：``context`` 规划上下文。出：已完成采集的原始数据目录列表。
+    """入：``context`` 规划上下文。出：本阶段本轮已完成采集的原始数据目录列表。
 
     目录名由服务侧落盘时生成，无法预先推算，故从采集任务的结果指标中取回。
+    **按阶段过滤**：profile.collect 自 Q 轮接线（缺口 C）起在 PROFILE 与
+    E2E_VALIDATE 两阶段都会派——G 侧归因采集与 Q 轮复验采集同轮同 kind，
+    不过滤阶段会把两侧的归档目录混进同一份列表。
     """
     dirs: list[str] = []
     for row in context.store.tasks_by_state("succeeded"):
         if row.get("kind") != "profile.collect":
+            continue
+        if row.get("phase") != context.phase:
             continue
         if int(row.get("round_no") or 0) != context.round_no:
             continue
@@ -1388,6 +1424,115 @@ def _collected_raw_dirs(context: PlanContext) -> list[str]:
         if raw_dir:
             dirs.append(str(raw_dir))
     return dirs
+
+
+def _e2e_mfu_tasks(context: PlanContext) -> list[Task]:
+    """入：``context`` 规划上下文。出：算子级 MFU 链（缺口 C——
+    vllm-operator-e2e-test Step 4.3 接线）的下一件任务；链走完或被关时为空。
+
+    skill Step 4 的序列本含「采集 profiling」与「算子级 MFU 解析」，机器接管
+    后这段整链缺席——e2e_projection_report.py 的 --op-mfu 两参从不被喂，终报
+    静默缺 MFU 行（27B 终报实锤）。本链按 Step 4.3 原文补齐派发：
+
+    - **前侧**＝G 侧归因采集的原始数据（轮首、优化前服务态——REDEPLOY 之前
+      采的那份，round-N/profiling/ 下现成，按盘上目录取）；
+    - **后侧**＝候选态复采（REDEPLOY 之后、本链新采，归档 round-N/e2e/
+      profiling/——collect 的 ``archive_scope`` 参化正是为不覆盖 G 侧目录）；
+    - 两侧同计划：e2e-perf-benchmark §3——同一闭环两侧窗口时长/pressure-time/
+      负载形状/warmup 必须完全一致，复用本轮 plan.json 即同源；
+    - 聚合产物 round-N/e2e/op_mfu_{baseline,optimized}.json，经
+      ``_derive_projection_params`` 喂给报告的 --op-mfu 两参。
+
+    ``e2e_mfu`` 缺省开、可关（skill 红线「成本控制」：Q 轮复采＋逐 rank 解析
+    每轮多几十分钟）。关、无 selected 候选、或采集计划不可读＝本链直接空——
+    MFU 行在 skill 模板里本就是可选行，缺行降级不挡其余链；零样本（采集侧
+    未开 FLOPs 打点）由执行器走成功零产物，同样不挡报告。
+    """
+    if not context.params.get("e2e_mfu", True):
+        return []
+    run_dir = context.store.run_dir
+    op = _selected_op(run_dir, context.round_no)
+    if not op:
+        return []
+
+    loads = _planned_loads(context)
+    collected = context.count("profile.collect")
+    if collected < len(loads):
+        # 采集打在推理服务上：与 G 侧同款服务前置（[1407] 的坑在 Q 轮同样
+        # 成立——服务不在时直派采集不会报「服务未运行」，只会连败熔断收场）。
+        # 重启单独成 tick；额度耗尽不新造门禁，照旧派采集交熔断收口
+        restart = _ensure_service(context)
+        if restart is not None:
+            return [restart]
+        return [
+            context.task(
+                "profile.collect",
+                {
+                    "resolved": context.resolved,
+                    "round_no": context.round_no,
+                    "port": context.resolved.get("port"),
+                    "load": loads[collected],
+                    "ramp_up_sec": context.params.get("ramp_up_sec", 20),
+                    "archive_scope": "e2e",
+                },
+                resources=["service", "npu"],
+                side_effects=["profiling"],
+            )
+        ]
+
+    parsed = context.count("profile.parse")
+    raw_dirs = _collected_raw_dirs(context)
+    if parsed < len(raw_dirs):
+        return [
+            context.task(
+                "profile.parse",
+                {
+                    "raw_dir": raw_dirs[parsed],
+                    "python": context.params.get("torch_npu_python"),
+                },
+                timeout_sec=int(context.params.get("parse_timeout_sec", 3600)),
+            )
+        ]
+
+    e2e_dir = run_dir / f"round-{context.round_no}" / "e2e"
+    # 前侧目录按盘上事实取而非按 plan 取名：计划缺席或负载名与目录名有出入时，
+    # 以盘上原文为准。本轮的 raw 不会被 cleanup 删——它只删 keep 轮数之前的旧轮
+    baseline_dirs = sorted(
+        str(p)
+        for p in (run_dir / f"round-{context.round_no}" / "profiling").glob("*/raw")
+        if p.is_dir()
+    )
+    if baseline_dirs and not context.done_with("profile.op_mfu", {"side": "baseline"}):
+        return [
+            context.task(
+                "profile.op_mfu",
+                {
+                    "side": "baseline",
+                    "op": op,
+                    "round_no": context.round_no,
+                    "raw_dirs": baseline_dirs,
+                    "output": str(e2e_dir / "op_mfu_baseline.json"),
+                    "python": context.params.get("torch_npu_python"),
+                },
+                timeout_sec=int(context.params.get("mfu_timeout_sec", 1800)),
+            )
+        ]
+    if raw_dirs and not context.done_with("profile.op_mfu", {"side": "optimized"}):
+        return [
+            context.task(
+                "profile.op_mfu",
+                {
+                    "side": "optimized",
+                    "op": op,
+                    "round_no": context.round_no,
+                    "raw_dirs": raw_dirs,
+                    "output": str(e2e_dir / "op_mfu_optimized.json"),
+                    "python": context.params.get("torch_npu_python"),
+                },
+                timeout_sec=int(context.params.get("mfu_timeout_sec", 1800)),
+            )
+        ]
+    return []
 
 
 _HANDLERS = {

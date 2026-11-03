@@ -320,7 +320,9 @@ def projection(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     入：``context.task.params`` 需含 ``op``（算子名）、``operator_baseline`` 与
     ``operator_optimized``（算子级结果）、``e2e_perf_baseline`` 与
     ``e2e_perf_optimized``（整网性能结果）；支持 ``unit_accuracy``、
-    ``e2e_accuracy``、``ttft_limit_ms``、``noise_band_pct``、``round_no``。
+    ``e2e_accuracy``、``ttft_limit_ms``、``noise_band_pct``、``round_no``、
+    ``op_mfu_baseline`` 与 ``op_mfu_optimized``（算子级 MFU 聚合件，缺口 C——
+    在场才喂，脚本按自身缺行降级）。
     出：成功时产物为 ``round-N/projection_report.md``——该文件存在是进入判定阶段的
     门禁条件之一。
     """
@@ -362,6 +364,8 @@ def projection(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         ("e2e_accuracy", "--e2e-accuracy"),
         ("ttft_limit_ms", "--ttft-limit-ms"),
         ("noise_band_pct", "--noise-band-pct"),
+        ("op_mfu_baseline", "--op-mfu-baseline"),
+        ("op_mfu_optimized", "--op-mfu-optimized"),
     ):
         if params.get(key) is not None:
             args += [flag, str(params[key])]

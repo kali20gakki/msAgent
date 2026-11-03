@@ -1,12 +1,18 @@
-"""性能数据采集的执行器（PROFILE 阶段）。
+"""性能数据采集的执行器（PROFILE 阶段；collect/parse 兼供 E2E_VALIDATE）。
 
-五个动作：
+六个动作：
 
 - ``profile.plan`` 按已解析配置与基线吞吐计算采集计划：负载形状、采集窗口与请求数。
 - ``profile.collect`` 执行一次采集。压测负载持续运行期间，经服务的采集起止端点
-  划定窗口，落盘 CANN 原始数据。
+  划定窗口，落盘 CANN 原始数据。归档位置按 ``archive_scope`` 分流：``attribution``
+  （缺省）落 ``round-N/profiling/``（G 侧归因采集）；``e2e`` 落
+  ``round-N/e2e/profiling/``（Q 轮复验采集——vllm-operator-e2e-test Step 4.2 的
+  「后」侧数据，与 G 侧同轮同负载名不同目录，混放会让 Q 轮归档覆盖 G 侧已解析
+  的原始数据）。
 - ``profile.parse`` 离线解析原始数据，生成交付件。服务进程内无法解析，必须另起
   进程；数据量大时耗时可达数十分钟。
+- ``profile.op_mfu`` 从已解析的采集交付件解析目标算子 MFU（Step 4.3——复用
+  ``op-mfu-profiler`` 的解析逻辑，即 ``msprof-analyze -m operator_mfu``）。
 - ``profile.validate`` 校验三个交付件存在且非空。
 - ``profile.cleanup`` 清理若干轮之前的原始数据，仅删原始数据目录，不动归一化产物。
 
@@ -18,6 +24,8 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
+import statistics
 import time
 from pathlib import Path
 from typing import Any
@@ -34,7 +42,7 @@ from msagent.tuner_orchestrator.executors.base import (
 )
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
-__all__ = ["cleanup", "collect", "parse", "plan", "register", "validate"]
+__all__ = ["cleanup", "collect", "op_mfu", "parse", "plan", "register", "validate"]
 
 E2E_SKILL = "vllm-operator-e2e-test"
 # 交付件，缺一不可：缺了归因阶段无从读取热点。
@@ -234,7 +242,9 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     入：``context.task.params`` 需含 ``load``（计划中的一项负载）与 ``port``；
     支持 ``ramp_up_sec``（等待并发达峰的时长）、``profiler_dir``（服务侧原始数据
-    落盘目录，缺省时从已解析配置取）、``round_no``。
+    落盘目录，缺省时从已解析配置取）、``round_no``、``archive_scope``
+    （``attribution``（缺省）＝G 侧归因采集，落 ``round-N/profiling/``；``e2e``＝
+    Q 轮复验采集，落 ``round-N/e2e/profiling/``）。
     出：成功时指标含原始数据目录与实际窗口时长；采集端点返回非 2xx、或窗口结束后
     未出现原始数据目录时判失败。
 
@@ -259,9 +269,13 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     resolved = params.get("resolved") or _load_resolved(deps) or {}
     round_no = int(params.get("round_no", context.task.round_no))
     load_name = str(load.get("name") or "load")
-    # 归档目录：阶段门禁扫 round-N/profiling/<负载>/ 下的交付件，故原始数据最终须
-    # 落在此处
-    archive_dir = deps.run_dir / f"round-{round_no}" / "profiling" / load_name / "raw"
+    # 归档目录按用途分流：G 侧（attribution）阶段门禁扫 round-N/profiling/<负载>/
+    # 下的交付件，故原始数据最终须落在此处；Q 轮（e2e）走 round-N/e2e/profiling/，
+    # 与 G 侧同轮同负载名不同目录——collect 归档对同名目标先 rmtree 再 move，
+    # 两种用途不分开会让 Q 轮归档把 G 侧已解析的原始数据整目录覆盖掉
+    archive_scope = str(params.get("archive_scope") or "attribution")
+    scope_dir = "e2e/profiling" if archive_scope == "e2e" else "profiling"
+    archive_dir = deps.run_dir / f"round-{round_no}" / scope_dir / load_name / "raw"
 
     # 服务侧的实际落盘目录。该路径在服务启动时随 --profiler-config 固定，且对整个
     # run 只有一处——轮号与负载名在启动时都还未知，故不可能是 per-load 路径。采集
@@ -507,6 +521,188 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "raw_size_mb": {name: round(mb, 1) for name, mb in sizes_mb.items()},
             "timeout_sec": round(timeout_sec, 1),
         },
+    )
+
+
+def op_mfu(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """解析目标算子 MFU（vllm-operator-e2e-test Step 4.3——复用 op-mfu-profiler 的解析逻辑）。
+
+    入：``context.task.params`` 需含 ``raw_dirs``（采集归档目录列表，其下各
+    ``*_ascend_pt`` 已由 ``profile.parse`` 离线解析出 ``ASCEND_PROFILER_OUTPUT``）
+    与 ``op``（目标算子名，归因交接的 selected 候选）；支持 ``python``（带 torch_npu
+    的解释器，msprof-analyze 与之同环境）、``output``（聚合 JSON 落点）、``side``
+    （仅记入指标，区分 baseline/optimized 两侧的派发）、``timeout_sec``。
+    出：成功且匹配到样本时产物为单份聚合 JSON——``mfu`` 键即
+    ``e2e_projection_report.py --op-mfu-*`` 的消费键；**零样本时同样成功但零产物**：
+    MFU 是可选证据（skill Step 5 的 ``--op-mfu-*`` 本就是可选参），采集侧未开
+    FLOPs 打点（服务侧 ``--profiler-config`` 渲染面不含 with_flops/mstx）或导出
+    未含 Db 时 ``OperatorMFU`` 天然为空，这不是本任务的失败，不得挡折算报告；
+    样本数与各源原因记进 metrics，让「量不到」在任务库里可见而非静默。
+
+    逐源跑 ``msprof-analyze --agent -m operator_mfu``（op-mfu-profiler 分析段的
+    机器面），``-d`` 传归档目录——与其 ``on_trace_ready`` 语义一致（ascend_pt 的
+    父目录，op-mfu-profiler 标注的最高频误用点就是传成 ascend_pt 本身）；随后读
+    各源 ``cluster_analysis.db`` 的 ``OperatorMFU`` 表，按 ``op_name`` 子串匹配
+    （大小写不敏感）目标算子，全源合并取中位——与吞吐多轮取中位同族口径。
+    """
+    params: dict[str, Any] = context.task.params
+    raw_dirs = params.get("raw_dirs")
+    if not isinstance(raw_dirs, list) or not raw_dirs:
+        return failed(
+            "缺少原始数据目录列表（raw_dirs）"
+            "——派发参数里带上归档目录列表（采集与解析完成后）后重提",
+            ERROR_CONTRACT,
+        )
+    op = str(params.get("op") or "")
+    if not op:
+        return failed(
+            "缺少目标算子名（op）——MFU 按 selected 候选过滤，不知道算子名"
+            "无从过滤（派发参数带上 hotspots 的 selected 候选名）后重提",
+            ERROR_CONTRACT,
+        )
+    round_no = int(params.get("round_no", context.task.round_no))
+    output = Path(
+        params.get("output")
+        or deps.run_dir / f"round-{round_no}" / "e2e" / "op_mfu.json"
+    )
+
+    # 幂等：产物已在且可读出 mfu 键，重试不再重跑解析（msprof-analyze 幂等但
+    # 多源逐个跑仍有分钟级开销；产物在＝上次已成功）
+    if output.is_file():
+        existing = _json_or_none_local(output)
+        if isinstance(existing, dict) and "mfu" in existing:
+            return succeeded(
+                metrics={
+                    "op": op,
+                    "side": params.get("side"),
+                    "samples": existing.get("samples"),
+                    "mfu": existing.get("mfu"),
+                    "skipped_existing": str(output),
+                }
+            )
+
+    started_at = time.monotonic()
+    interpreter = params.get("python") or _preflight_torch_npu_python(deps)
+    analyze_cmd = _msprof_analyze_command(interpreter)
+    timeout_sec = float(params.get("timeout_sec", 1800))
+
+    per_source: list[dict[str, Any]] = []
+    values: list[float] = []
+    for raw in raw_dirs:
+        raw_path = Path(str(raw))
+        if not raw_path.is_dir():
+            return failed(
+                f"原始数据目录不存在：{raw_path}"
+                "——先核对路径是否写对，或先跑采集与解析后重提",
+                ERROR_CONTRACT,
+            )
+        # 前置自扫 db：服务侧 profiler 导出未含 Db 时 msprof-analyze 无从解析
+        # （报错判失败会挡折算报告），先跳过该源并把原因记进 per_source
+        dbs = sorted(
+            raw_path.glob(
+                "*_ascend_pt/ASCEND_PROFILER_OUTPUT/ascend_pytorch_profiler*.db"
+            )
+        )
+        if not dbs:
+            per_source.append(
+                {
+                    "source": raw_path.name,
+                    "samples": 0,
+                    "note": "ASCEND_PROFILER_OUTPUT 无 ascend_pytorch_profiler db"
+                    "（服务侧 profiler 导出未含 Db 的形态）",
+                }
+            )
+            continue
+        analysis_dir = raw_path / "mfu_analysis"
+        db = analysis_dir / "cluster_analysis_output" / "cluster_analysis.db"
+        if not db.is_file():
+            returncode, _, stderr = deps.scripts._executor(  # noqa: SLF001 - 工具链 CLI 非 skill 脚本
+                analyze_cmd
+                + [
+                    "--agent",
+                    "-m",
+                    "operator_mfu",
+                    "-d",
+                    str(raw_path),
+                    "-o",
+                    str(analysis_dir),
+                ],
+                cwd=None,
+                env=None,
+                timeout=timeout_sec,
+            )
+            if returncode != 0:
+                tail = (stderr or "").strip()[-400:]
+                return failed(
+                    f"算子 MFU 解析失败（{raw_path.name}）：{tail}"
+                    "——先按 op-mfu-profiler 的「常见问题」核对 msprof-analyze 与"
+                    " torch_npu 环境，再重试",
+                    ERROR_SCRIPT,
+                )
+        rows = _operator_mfu_rows(db)
+        matched = [
+            row
+            for row in rows
+            if op.lower() in str(row.get("op_name") or "").lower()
+        ]
+        source_values = [
+            float(row["mfu"])
+            for row in matched
+            if isinstance(row.get("mfu"), (int, float))
+            and not isinstance(row.get("mfu"), bool)
+        ]
+        values.extend(source_values)
+        per_source.append(
+            {
+                "source": raw_path.name,
+                "samples": len(source_values),
+                **({"mfu": round(statistics.median(source_values), 4)}
+                   if source_values else {}),
+                **({"note": "OperatorMFU 无匹配行（采集侧未开 FLOPs 打点的典型形态"
+                            "——见 op-mfu-profiler 第 4 步前置确认）"}
+                   if not matched else {}),
+            }
+        )
+
+    if not values:
+        # 零样本：成功零产物。落 JSON 反而会让 e2e_projection_report.py 的
+        # ``if mfu_b or mfu_o``（判 dict 非空）渲染出「None → None (N/A)」行——
+        # 量不到就整行缺席，诊断留 metrics
+        return succeeded(
+            metrics={
+                "op": op,
+                "side": params.get("side"),
+                "samples": 0,
+                "per_source": per_source,
+                "elapsed_sec": round(time.monotonic() - started_at, 1),
+            }
+        )
+
+    median = round(statistics.median(values), 4)
+    payload = {
+        "op": op,
+        "mfu": median,
+        "samples": len(values),
+        "per_source": per_source,
+        # 口径留痕：读的人要知道这个数是哪个工具哪条链路算出来的
+        "source": "msprof-analyze operator_mfu（OperatorMFU 表按 op_name 子串匹配，全源合并取中位）",
+    }
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    rel = output.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "op_mfu")],
+        metrics={
+            "op": op,
+            "side": params.get("side"),
+            "mfu": median,
+            "samples": len(values),
+            "per_source": per_source,
+            "elapsed_sec": round(time.monotonic() - started_at, 1),
+        },
+        evidence=[{"path": rel, "fields": ["mfu", "samples", "per_source"]}],
     )
 
 
@@ -832,6 +1028,49 @@ def _find_profiler_output(root: Path) -> Path | None:
     return found[0] if found else None
 
 
+def _operator_mfu_rows(db: Path) -> list[dict[str, Any]]:
+    """入：``db`` msprof-analyze 产出的 ``cluster_analysis.db``。出：``OperatorMFU``
+    表的行列表（字典形态）；库或表不可读时为空列表——不可读与空表同走「零样本」
+    降级路径，不把工具形态差异变成任务失败。
+    """
+    try:
+        # as_uri 给 file:///D:/… 规范形态：直接拼 str(db) 在 Windows 上是反斜杠
+        # 路径，URI 解析不可靠（只读打开防解析过程写库）
+        conn = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+    except sqlite3.Error:
+        return []
+    try:
+        cursor = conn.execute("SELECT * FROM OperatorMFU")
+        columns = [description[0] for description in cursor.description]
+        return [dict(zip(columns, row)) for row in cursor.fetchall()]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+def _msprof_analyze_command(interpreter: str | None) -> list[str]:
+    """入：``interpreter`` 带 torch_npu 的解释器。出：msprof-analyze 的命令前缀。
+
+    msprof-analyze 与 torch_npu 装在同一环境（op-mfu-profiler 前置即此假设），故
+    优先取该解释器同目录下的 CLI——与 :func:`torch_npu_candidates` 的"可执行文件
+    同目录必有配套解释器"同一手法，反向用之；取不到时回退 PATH 裸命令名。
+    """
+    if interpreter:
+        sibling = Path(interpreter).parent / "msprof-analyze"
+        if sibling.exists():
+            return [str(sibling)]
+    return ["msprof-analyze"]
+
+
+def _json_or_none_local(path: Path) -> Any:
+    """入：``path`` JSON 文件。出：解析结果；不可读或损坏时为 None。"""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def _nonempty(path: Path) -> bool:
     """入：``path`` 文件路径。出：文件是否存在且非空。"""
     try:
@@ -867,5 +1106,6 @@ def register(registry: Any, deps: ExecutorDeps) -> None:
     registry.register("profile.plan", lambda ctx: plan(ctx, deps))
     registry.register("profile.collect", lambda ctx: collect(ctx, deps))
     registry.register("profile.parse", lambda ctx: parse(ctx, deps))
+    registry.register("profile.op_mfu", lambda ctx: op_mfu(ctx, deps))
     registry.register("profile.validate", lambda ctx: validate(ctx, deps))
     registry.register("profile.cleanup", lambda ctx: cleanup(ctx, deps))

@@ -994,6 +994,276 @@ def test_profile_cleanup_keeps_recent_rounds_and_deliverables(tmp_path):
     ).is_file(), "交付件是归因结论的证据，不得随原始数据一并删除"
 
 
+# ---------------------------------------------------------------- 算子级 MFU
+
+
+def scripts_ran_direct(deps: ExecutorDeps) -> list[list[str]]:
+    """出：假脚本执行器记录的非 skill 命令（``<direct>`` 行）。"""
+    return [args for name, args in deps.scripts.calls if name == "<direct>"]  # type: ignore[attr-defined]
+
+
+def _write_operator_mfu_db(db: Path, rows: list[tuple[Any, ...]]) -> None:
+    """入：``db`` cluster_analysis.db 落点、``rows`` OperatorMFU 表行。
+    出：无（建库建表写行——msprof-analyze 的产出形态，字段取其真表列集）。
+    """
+    import sqlite3
+
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute(
+            "CREATE TABLE OperatorMFU (rank_id INT, op_name TEXT, kernel_name TEXT,"
+            " kernel_duration INT, mfu REAL, actual_tflops REAL,"
+            " chip_peak_tflops REAL, flops REAL, input_shapes TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO OperatorMFU VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _seed_mfu_raw(
+    raw: Path, rows: list[tuple[Any, ...]], *, with_profiler_db: bool = True
+) -> Path:
+    """入：``raw`` 采集归档目录、``rows`` 解析产出的 MFU 行、``with_profiler_db``
+    是否落服务侧导出 db（False＝复刻导出未含 Db 的形态）。出：``raw`` 本身。
+
+    db 已在的形态＝msprof-analyze 之前跑过（幂等复用）；不在的形态由用例里的
+    ``<direct>`` 假行为现场产出。
+    """
+    raw.mkdir(parents=True, exist_ok=True)
+    if with_profiler_db:
+        output = raw / "rank0_20261103_ascend_pt" / "ASCEND_PROFILER_OUTPUT"
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "ascend_pytorch_profiler_1.db").write_bytes(b"")
+    if rows:
+        _write_operator_mfu_db(
+            raw / "mfu_analysis" / "cluster_analysis_output" / "cluster_analysis.db",
+            rows,
+        )
+    return raw
+
+
+def test_op_mfu_aggregates_median_over_sources(tmp_path):
+    """两侧聚合：全源合并取中位、按算子名子串过滤——已有解析产物时不重跑工具。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path)
+    left = _seed_mfu_raw(
+        tmp_path / "left",
+        [
+            (0, "MatMulV2#401", "k1", 100, 0.30, 1.0, 320.0, 1e9, "[]"),
+            (0, "MatMulV2#402", "k2", 100, 0.50, 1.0, 320.0, 1e9, "[]"),
+            (0, "Transpose#1", "k3", 100, 0.99, 1.0, 320.0, 1e9, "[]"),
+        ],
+    )
+    right = _seed_mfu_raw(
+        tmp_path / "right",
+        [(0, "matmulv2#403", "k4", 100, 0.20, 1.0, 320.0, 1e9, "[]")],
+    )
+    output = deps.run_dir / "round-1" / "e2e" / "op_mfu_baseline.json"
+
+    result = profiling.op_mfu(
+        make_context(
+            "profile.op_mfu",
+            {
+                "raw_dirs": [str(left), str(right)],
+                "op": "MatMulV2",
+                "side": "baseline",
+                "output": str(output),
+            },
+        ),
+        deps,
+    )
+    assert result.ok, result.error
+    # [0.30, 0.50, 0.20] 的中位是 0.30；Transpose 行不匹配；匹配大小写不敏感
+    assert result.metrics["mfu"] == 0.30
+    assert result.metrics["samples"] == 3
+    assert result.metrics["side"] == "baseline"
+    assert len(result.metrics["per_source"]) == 2
+    assert result.artifacts and result.artifacts[0]["path"].endswith(
+        "op_mfu_baseline.json"
+    )
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["mfu"] == 0.30 and payload["op"] == "MatMulV2"
+    # 解析产物已在 → 不重跑 msprof-analyze（重跑是分钟级开销）
+    assert scripts_ran_direct(deps) == []
+
+
+def test_op_mfu_runs_msprof_analyze_when_db_absent(tmp_path):
+    """解析产物不在时逐源跑 msprof-analyze——``-d`` 传归档目录（ascend_pt 父目录）。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    raw = _seed_mfu_raw(tmp_path / "fresh", [], with_profiler_db=True)
+    commands: list[list[str]] = []
+
+    def _fake_analyze(command: list[str], _path: Any) -> tuple[int, str, str]:
+        commands.append(list(command))
+        assert "-d" in command and "-o" in command
+        index = command.index("-d")
+        assert command[index + 1] == str(raw), "-d 须是归档目录而非 ascend_pt 本身"
+        # 产出 msprof-analyze 的分析库形态
+        _write_operator_mfu_db(
+            raw / "mfu_analysis" / "cluster_analysis_output" / "cluster_analysis.db",
+            [(0, "MatMulV2#401", "k1", 100, 0.40, 1.0, 320.0, 1e9, "[]")],
+        )
+        return 0, "", ""
+
+    deps = make_deps(tmp_path, FakeScripts({"<direct>": _fake_analyze}))
+    result = profiling.op_mfu(
+        make_context("profile.op_mfu", {"raw_dirs": [str(raw)], "op": "MatMulV2"}),
+        deps,
+    )
+    assert result.ok, result.error
+    assert result.metrics["mfu"] == 0.40
+    assert commands and commands[0][:3] == ["msprof-analyze", "--agent", "-m"]
+
+
+def test_op_mfu_zero_samples_succeeds_without_artifact(tmp_path):
+    """零样本＝成功零产物：不落 JSON 才能让报告脚本走缺行降级，不挡折算报告。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path)
+    # 表在而无匹配行＝采集侧未开 FLOPs 打点的典型形态
+    raw = _seed_mfu_raw(tmp_path / "empty", [(0, "Transpose#1", "k", 100, 0.99, 1.0, 320.0, 1e9, "[]")])
+    output = deps.run_dir / "round-1" / "e2e" / "op_mfu_optimized.json"
+
+    result = profiling.op_mfu(
+        make_context(
+            "profile.op_mfu",
+            {"raw_dirs": [str(raw)], "op": "MatMulV2", "output": str(output)},
+        ),
+        deps,
+    )
+    assert result.ok, result.error
+    assert result.metrics["samples"] == 0
+    assert not result.artifacts, "零样本不得落产物——缺行比「None → None (N/A)」诚实"
+    assert not output.exists()
+    assert "无匹配行" in str(result.metrics["per_source"])
+
+
+def test_op_mfu_skips_sources_without_profiler_db(tmp_path):
+    """导出未含 Db 的源跳过并记因，其余源照常聚合——一源缺件不判全链失败。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path)
+    good = _seed_mfu_raw(
+        tmp_path / "good", [(0, "MatMulV2#401", "k1", 100, 0.35, 1.0, 320.0, 1e9, "[]")]
+    )
+    bad = _seed_mfu_raw(tmp_path / "bad", [], with_profiler_db=False)
+
+    result = profiling.op_mfu(
+        make_context(
+            "profile.op_mfu", {"raw_dirs": [str(good), str(bad)], "op": "MatMulV2"}
+        ),
+        deps,
+    )
+    assert result.ok, result.error
+    assert result.metrics["samples"] == 1 and result.metrics["mfu"] == 0.35
+    notes = [s for s in result.metrics["per_source"] if s["source"] == "bad"]
+    assert notes and "db" in notes[0]["note"]
+
+
+def test_op_mfu_idempotent_skip_when_output_exists(tmp_path):
+    """聚合产物在场且带 mfu 键时直接复用——不重跑任何源（含不校验源目录）。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path)
+    output = deps.run_dir / "round-1" / "e2e" / "op_mfu_baseline.json"
+    write_json(output, {"op": "MatMulV2", "mfu": 0.42, "samples": 5})
+
+    result = profiling.op_mfu(
+        make_context(
+            "profile.op_mfu",
+            {"raw_dirs": [str(tmp_path / "nope")], "op": "MatMulV2",
+             "output": str(output)},
+        ),
+        deps,
+    )
+    assert result.ok, result.error
+    assert result.metrics["skipped_existing"] == str(output)
+    assert result.metrics["mfu"] == 0.42
+    assert scripts_ran_direct(deps) == []
+
+
+def test_op_mfu_requires_dirs_and_op(tmp_path):
+    """契约门：缺 raw_dirs / 缺 op / 目录不在盘上，均按 contract 失败并指路。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path)
+    missing_dirs = profiling.op_mfu(
+        make_context("profile.op_mfu", {"op": "MatMulV2"}), deps
+    )
+    assert missing_dirs.status == "failed"
+    assert missing_dirs.error_class == "contract_violation"
+    assert "raw_dirs" in (missing_dirs.error or "")
+
+    missing_op = profiling.op_mfu(
+        make_context("profile.op_mfu", {"raw_dirs": [str(tmp_path)]}), deps
+    )
+    assert missing_op.status == "failed"
+    assert "算子名" in (missing_op.error or "")
+
+    absent = profiling.op_mfu(
+        make_context(
+            "profile.op_mfu", {"raw_dirs": [str(tmp_path / "nope")], "op": "M"}
+        ),
+        deps,
+    )
+    assert absent.status == "failed"
+    assert "不存在" in (absent.error or "")
+
+
+def test_profile_collect_archive_scope_e2e_keeps_g_side_intact(tmp_path):
+    """Q 轮采集（archive_scope=e2e）归档到 round-N/e2e/profiling/，不碰 G 侧目录。
+
+    collect 归档对同名目标先 rmtree 再 move——两种用途不分流时，Q 轮归档会把
+    G 侧已解析的原始数据整目录覆盖掉（缺口 C 接线时防的正是这一坑）。
+    """
+    from msagent.tuner_orchestrator.executors import profiling
+
+    profiler_dir = tmp_path / "prof"
+    profiler_dir.mkdir()
+
+    def _post(url: str, timeout: float) -> int:
+        if url.endswith("/stop_profile"):
+            (profiler_dir / "run_rank0_ascend_pt").mkdir(exist_ok=True)
+        return 200
+
+    deps = make_deps(tmp_path, FakeScripts(), http_post=_post)
+    g_side = deps.run_dir / "round-1" / "profiling" / "decode_128" / "raw"
+    g_side.mkdir(parents=True)
+    (g_side / "rank0_g_ascend_pt").mkdir()
+
+    result = profiling.collect(
+        make_context(
+            "profile.collect",
+            {
+                "resolved": RESOLVED,
+                "port": 8000,
+                "profiler_dir": str(profiler_dir),
+                "ramp_up_sec": 0,
+                "archive_scope": "e2e",
+                "load": {
+                    "name": "decode_128",
+                    "input_len": 128,
+                    "output_len": 128,
+                    "window_seconds": 0,
+                    "pressure_time": 1,
+                },
+            },
+        ),
+        deps,
+    )
+    assert result.ok, result.error
+    q_side = deps.run_dir / "round-1" / "e2e" / "profiling" / "decode_128" / "raw"
+    assert result.metrics["raw_dir"] == str(q_side)
+    assert (q_side / "run_rank0_ascend_pt").is_dir()
+    assert (g_side / "rank0_g_ascend_pt").is_dir(), "G 侧已解析数据必须原样保留"
+
+
 # ---------------------------------------------------------------- decide
 
 

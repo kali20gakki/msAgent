@@ -3060,6 +3060,273 @@ def test_e2e_validate_skips_golden_compare_without_baseline_golden(tmp_path):
     assert planned == ["report.round_summary"]
 
 
+# ----------------------------- E2E_VALIDATE 的算子级 MFU 链（缺口 C 接线）
+
+
+def _seed_mfu_facts(run_dir: Path, round_no: int = 1, loads: int = 2) -> None:
+    """入：``run_dir`` run 目录、``round_no`` 轮号、``loads`` 计划负载数。
+    出：无（落 MFU 链的启动事实——hotspots 选中态、采集计划、G 侧原始数据目录）。
+
+    G 侧 raw 目录留空壳：派发只核目录在场（解析产物由执行器面用例钉）。
+    """
+    round_dir = run_dir / f"round-{round_no}"
+    plan = {
+        "loads": [
+            {"name": name, "input_len": in_len, "output_len": 128, "window_seconds": 1}
+            for name, in_len in (
+                ("decode_128", 128),
+                ("prefill_2048", 2048),
+            )[:loads]
+        ]
+    }
+    profiling_dir = round_dir / "profiling"
+    profiling_dir.mkdir(parents=True, exist_ok=True)
+    (profiling_dir / "plan.json").write_text(
+        json.dumps(plan, ensure_ascii=False), encoding="utf-8"
+    )
+    for load in plan["loads"]:
+        (profiling_dir / str(load["name"]) / "raw").mkdir(parents=True, exist_ok=True)
+    (round_dir / "hotspots.json").write_text(
+        json.dumps({"candidates": [{"op": "MatMulV2", "status": "selected"}]}),
+        encoding="utf-8",
+    )
+
+
+def _record_succeeded(
+    store: Any, task_id: str, kind: str, phase: str, round_no: int, params: dict
+) -> None:
+    """入：任务五要素。出：无（落一条带参数的成功行——``done_with`` 按参比对）。"""
+    store.insert_task(
+        {
+            "task_id": task_id,
+            "kind": kind,
+            "phase": phase,
+            "round_no": round_no,
+            "params": params,
+            "state": "queued",
+            "idempotency_key": task_id,
+        }
+    )
+    store.update_task(task_id, state="succeeded")
+
+
+def test_e2e_mfu_waits_for_golden_then_collects_candidate_side(tmp_path):
+    """MFU 链排在精度比对之后、折算报告之前；Q 轮采集带 ``archive_scope=e2e``。
+
+    采集打在推理服务上且要占 NPU——资源声明与 G 侧采集同款（派发层的字面量
+    由目录契约测试静态钉住，此处钉运行时值）。
+    """
+    done = [
+        ("env.snapshot", 1),
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+    ]
+    context = make_plan_context(tmp_path, pm.E2E_VALIDATE, done=done)
+    _seed_mfu_facts(context.store.run_dir)
+    _write_golden_index(context.store.run_dir, "baseline")
+    # 精度比对未完成时 MFU 不插队——链的入口在 golden 之后
+    planned = kinds_of(handlers.plan_tasks(context))
+    assert planned == ["report.golden_compare"]
+
+    store = context.store
+    _record_succeeded(
+        store, "r001-gc", "report.golden_compare", pm.E2E_VALIDATE, 1, {}
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "profile.collect"
+    assert task.params["archive_scope"] == "e2e"
+    assert task.params["load"]["name"] == "decode_128"
+    assert task.params["round_no"] == 1
+    assert task.requires_resources == ["service", "npu"]
+
+
+def test_e2e_mfu_chain_walks_collect_parse_then_both_sides(tmp_path):
+    """链序＝Q 轮采集 → 逐目录解析 → 前侧聚合 → 后侧聚合 → 折算报告。
+
+    前侧吃 G 侧归因采集的现成目录（优化前服务态），后侧吃 Q 轮复采目录
+    （候选态）——两侧产物落 round-N/e2e/ 喂 ``--op-mfu`` 两参。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    _seed_mfu_facts(run_dir, loads=1)
+    q_raw = run_dir / "round-1" / "e2e" / "profiling" / "decode_128" / "raw"
+    g_raw = run_dir / "round-1" / "profiling" / "decode_128" / "raw"
+    done = [
+        ("env.snapshot", 1),
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+        ("profile.collect", 1),
+        ("profile.parse", 1),
+    ]
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        done=done,
+        metrics={"profile.collect": {"raw_dir": str(q_raw)}},
+    )
+    store = context.store
+
+    task = handlers.plan_tasks(context)[0]
+    assert task.kind == "profile.op_mfu"
+    assert task.params["side"] == "baseline"
+    assert task.params["op"] == "MatMulV2"
+    assert task.params["raw_dirs"] == [str(g_raw)], "前侧＝G 侧归因采集的目录"
+    assert Path(task.params["output"]).as_posix().endswith(
+        "round-1/e2e/op_mfu_baseline.json"
+    )
+
+    # 前侧做完（带参成功行）→ 后侧；后侧吃 Q 轮采集目录
+    _record_succeeded(
+        store,
+        "r001-mfub",
+        "profile.op_mfu",
+        pm.E2E_VALIDATE,
+        1,
+        {"side": "baseline"},
+    )
+    task = handlers.plan_tasks(context)[0]
+    assert task.kind == "profile.op_mfu"
+    assert task.params["side"] == "optimized"
+    assert task.params["raw_dirs"] == [str(q_raw)], "后侧＝Q 轮复采的目录"
+    assert Path(task.params["output"]).as_posix().endswith(
+        "round-1/e2e/op_mfu_optimized.json"
+    )
+
+    # 两侧都做完 → 链空，让位折算报告（本夹具无五参事实 → 落到轮次摘要）
+    _record_succeeded(
+        store,
+        "r001-mfuo",
+        "profile.op_mfu",
+        pm.E2E_VALIDATE,
+        1,
+        {"side": "optimized"},
+    )
+    planned = kinds_of(handlers.plan_tasks(context))
+    context.store.close()
+    assert planned == ["report.round_summary"]
+
+
+def test_e2e_mfu_counts_only_e2e_phase_collections(tmp_path):
+    """G 侧采集行（PROFILE 阶段）不顶 Q 轮的进度门，也不混进 Q 侧目录列表。
+
+    两阶段同轮同 kind：计数与 ``raw_dir`` 回取都按阶段过滤，否则 Q 轮会拿
+    G 侧的目录当自己的复采结果去聚合——前后侧就成了一份数据比自身。
+    每段换新 context：``done_counts`` 在 context 上有缓存，同 context 追加行
+    不会反映到计数。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    _seed_mfu_facts(run_dir, loads=1)
+    q_raw = run_dir / "round-1" / "e2e" / "profiling" / "decode_128" / "raw"
+    base_done = [
+        ("env.snapshot", 1),
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+    ]
+
+    # 段一：只有 G 侧行（PROFILE 阶段、同一轮）在库——Q 轮进度门不动
+    context = make_plan_context(tmp_path, pm.E2E_VALIDATE, done=base_done)
+    store = context.store
+    _record_succeeded(store, "r001-gc1", "profile.collect", pm.PROFILE, 1, {})
+    store.record_task_metrics("r001-gc1", {"raw_dir": str(run_dir / "nope")})
+    _record_succeeded(store, "r001-gp1", "profile.parse", pm.PROFILE, 1, {})
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "profile.collect", "G 侧的采集行不顶 Q 轮进度门"
+
+    # 段二：Q 轮自己的采集/解析/前侧聚合落账——后侧只认 Q 轮目录
+    context = make_plan_context(tmp_path, pm.E2E_VALIDATE, done=base_done)
+    store = context.store
+    _record_succeeded(store, "r001-qc1", "profile.collect", pm.E2E_VALIDATE, 1, {})
+    store.record_task_metrics("r001-qc1", {"raw_dir": str(q_raw)})
+    _record_succeeded(store, "r001-qp1", "profile.parse", pm.E2E_VALIDATE, 1, {})
+    _record_succeeded(
+        store, "r001-mfub", "profile.op_mfu", pm.E2E_VALIDATE, 1, {"side": "baseline"}
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "profile.op_mfu"
+    assert task.params["side"] == "optimized"
+    assert task.params["raw_dirs"] == [str(q_raw)], "只含 Q 轮自己采的目录"
+
+
+def test_e2e_mfu_chain_gated_off_by_param(tmp_path):
+    """``e2e_mfu`` 关＝整链不派（成本红线出口），直落既有链路。"""
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        done=[
+            ("env.snapshot", 1),
+            ("bench.perf", handlers.PERF_ROUNDS),
+            ("bench.aggregate", 1),
+        ],
+        params={"e2e_mfu": False},
+    )
+    _seed_mfu_facts(context.store.run_dir)
+    planned = kinds_of(handlers.plan_tasks(context))
+    context.store.close()
+    assert planned == ["report.round_summary"]
+
+
+def test_e2e_mfu_skipped_without_selected_candidate(tmp_path):
+    """无 selected 候选＝无目标算子可过滤，链不派——缺行降级不挡其余链。"""
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        done=[
+            ("env.snapshot", 1),
+            ("bench.perf", handlers.PERF_ROUNDS),
+            ("bench.aggregate", 1),
+        ],
+    )
+    _seed_mfu_facts(context.store.run_dir)
+    (context.store.run_dir / "round-1" / "hotspots.json").unlink()
+    planned = kinds_of(handlers.plan_tasks(context))
+    context.store.close()
+    assert planned == ["report.round_summary"]
+
+
+def test_projection_params_carry_optional_mfu_artifacts(tmp_path):
+    """折算推算带可选 MFU 两件：在场才带（绝对路径），不在场不带占位值。
+
+    可选件缺席不触发「半套＝None」——那是必需五参的语义；MFU 行缺席走
+    报告脚本自己的缺行降级。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    _seed_projection_facts(
+        run_dir,
+        1,
+        op="matmul",
+        baseline_us=100.0,
+        optimized_us=80.0,
+        baseline_board="baseline_board_20261102T080814Z.json",
+        optimized_board="round1_board_20261102T082143Z.json",
+        baseline_rounds=[10.0, 20.0, 30.0],
+        optimized_rounds=[21.0, 22.0, 23.0],
+    )
+    context = make_plan_context(
+        tmp_path, pm.E2E_VALIDATE, round_no=1, done=_E2E_DONE
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "report.projection"
+    assert "op_mfu_baseline" not in task.params
+    assert "op_mfu_optimized" not in task.params
+
+    for name in ("op_mfu_baseline.json", "op_mfu_optimized.json"):
+        mfu = run_dir / "round-1" / "e2e" / name
+        mfu.parent.mkdir(parents=True, exist_ok=True)
+        mfu.write_text(json.dumps({"op": "matmul", "mfu": 0.4, "samples": 2}), encoding="utf-8")
+    context = make_plan_context(
+        tmp_path, pm.E2E_VALIDATE, round_no=1, done=_E2E_DONE
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "report.projection"
+    assert task.params["op_mfu_baseline"].endswith("op_mfu_baseline.json")
+    assert Path(task.params["op_mfu_baseline"]).is_absolute()
+    assert task.params["op_mfu_optimized"].endswith("op_mfu_optimized.json")
+
+
 def test_round_summary_takes_precision_from_the_compare_task(tmp_path):
     """精度结论取自精度比对任务的指标，不取自 run 级参数。
 
