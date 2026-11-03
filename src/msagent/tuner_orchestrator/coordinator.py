@@ -83,10 +83,18 @@ MAX_QUEUED_PER_KIND = 2
 # (阶段, 轮)，重走发生在停泊轮号上本就看不见别的轮的行；但 make_idempotency_key
 # 只哈希 kind+params，三轮 perf/快照/汇总/摘要的参数与初测逐位相同，不翻态就会被
 # 原样复用，重测等于没发生。service.start 不在其中：side_effects 任务派发层不复
-# 用，启动额度按 count_since_code 记账本就该延续；bench.golden 亦不在（精度底座
-# 不随宿主负载漂移，重测处方明令排除）。
+# 用，启动额度按 count_since_code 记账本就该延续。bench.golden 原以「精度底座不
+# 随宿主负载漂移」豁免（刀6），刀7 起基线侧判据件随作废集退役，该豁免的前提
+# 「件在场」被抽掉——件与行必须同去：行幸存则顶住幂等复用、golden 永不真跑，
+# 判据门（e2e/accuracy glob）永不开（同码 retest 死锁，17 裁定 A）。
 RETEST_BASELINE_KINDS = frozenset(
-    {"bench.perf", "env.snapshot", "bench.aggregate", "report.baseline_summary"}
+    {
+        "bench.perf",
+        "bench.golden",
+        "env.snapshot",
+        "bench.aggregate",
+        "report.baseline_summary",
+    }
 )
 # 复测侧取**停泊轮**——规划面与复用面都要：旧成功行既顶住 E2E 的派发门（perf 计
 # 数、快照 done、四件 done_by_current_code），也在参数相同时被幂等复用。
@@ -1987,7 +1995,8 @@ class Coordinator:
 
         入：``authority`` 发起者标识（记入事件账）。出：结果字典——拒绝时
         ``{"ok": False, "reason", "hint"}``；执行时 ``{"ok": True, "round_no",
-        "invalidated", "baseline_count", "round_count", "retired", "routed_to"}``。
+        "invalidated", "baseline_count", "round_count", "retired",
+        "baseline_retired", "routed_to"}``。
 
         【病根】判定层的处方承诺「理好现场后重测同一改动」，但测量层纯任务史
         键控：bench.perf 按 (阶段, 轮, repeat) 计数、汇总与摘要按 done_by_current_code
@@ -1996,6 +2005,13 @@ class Coordinator:
         BLOCKED_ENV 停泊没有机器原生的出路。此前的解法是人工手术（0.5B seq 4448
         / 27B seq 1101 两例 manual_surgery 落账）。本方法把那套手术代码化：作废
         两侧的测量与判定记录，路由回 BASELINE 让机器重走同一改动。
+
+        【刀7·判据件层】任务史作废只打 DB 层，BASELINE 判据面三件族纯盘上
+        glob（baseline.json 在场 / e2e/perf 计数 / e2e/accuracy any）不消费
+        invalidated 态——旧件直接放行，BASELINE 零测量连穿四站（刀6 真机首跑
+        实证，「重测」一个语义三层记账的第二层）。基线侧判据件随作废集一并退
+        役（``_retire_baseline_artifacts``），三门全关，重走才真测量；bench.golden
+        行随之入作废集——件退役抽掉刀6 豁免的前提，件与行必须同去。
 
         【ops 前置·声明不执行】回退补丁不在本方法内，且是**两段时序**：retest
         前物理树须已回退本轮改动（否则 BASELINE 量的是补丁态代码）；基线测毕、
@@ -2034,6 +2050,7 @@ class Coordinator:
         round_no = state.round_no
         invalidated_rows = self._retest_invalidation_set(round_no)
         retired = self._retire_redeploy_result(round_no)
+        baseline_retired = self._retire_baseline_artifacts()
         for row in invalidated_rows:
             self.store.update_task(row["task_id"], state=RETEST_INVALIDATED_STATE)
         # 事件账与 manual_surgery 的人工落账同位：谁在何时作废了什么、退役了
@@ -2054,6 +2071,7 @@ class Coordinator:
                     for row in invalidated_rows
                 ],
                 "retired": retired,
+                "baseline_retired": baseline_retired,
                 "ops_precondition": (
                     "回退补丁属 ops 前置，控制面只声明不执行：retest 前物理树须已"
                     "回退本轮改动（否则 BASELINE 量的是补丁态代码）；基线测毕、"
@@ -2086,6 +2104,7 @@ class Coordinator:
             "baseline_count": len(baseline_rows),
             "round_count": len(invalidated_rows) - len(baseline_rows),
             "retired": retired,
+            "baseline_retired": baseline_retired,
             "routed_to": pm.BASELINE,
         }
 
@@ -2096,8 +2115,10 @@ class Coordinator:
         两把尺，OT 前推过门靠的就是这些行还在（op_machine 的 OT-1 读的就是它
         们的产物）；profile.* 行不在内（清理/计划/采集按轮键控，重走时旧轮记
         录放行）；历史轮的 E2E 行不在内（轮号不同即不同参数域，既不顶停泊轮
-        的门也不参与复用，evaluate 收全轮账还要读它们）；service.start 与
-        bench.golden 的豁免理由见常量处。
+        的门也不参与复用，evaluate 收全轮账还要读它们）；service.start 的豁免
+        与基线侧 bench.golden 入集的理由见常量处；round 侧 bench.golden 不在
+        六 kind 内——其盘上件不退役（round 侧件面新鲜度由 producer 门管），
+        行在即键控跳过，件行同在自洽。
         """
         rows: list[dict[str, Any]] = []
         for row in self.store.tasks_by_state("succeeded"):
@@ -2138,6 +2159,46 @@ class Coordinator:
             dest = dest_dir / f"round-{round_no:03d}-redeploy_result.{seq}.json"
         src.replace(dest)
         return [rel]
+
+    def _retire_baseline_artifacts(self) -> list[str]:
+        """入：无（基线侧全 run 单份、不分轮）。出：退役文件的相对路径列表。
+
+        判据面三件族纯盘上 glob、不消费任务行的 invalidated 态（刀6 真机首跑
+        实证：只作废行，10-31 旧件直接放行，BASELINE 零测量连穿四站）——基线侧
+        判据件须随作废集一并退役：baseline.json 本体、e2e/perf/*.json（三轮压测）、
+        e2e/accuracy/*.json（golden 件）。退役白名单恰取三个门面：服面件
+        （serve.pid / service_lease.json）与 preflight_report.json 非测量件不动
+        （服在跑非测量，生命周期走既有 service.start/释放面）；perf_summary.json
+        是组装产物非门面，行作废重派后自覆写；raw/ 子目录同非门面留原位（glob
+        只取顶层 *.json）。退役到 state/retest-retired/baseline/ 保相对结构，
+        同名冲突走 first-free-seq（刀6 先例），留证不销毁。
+        """
+        baseline_dir = self.run_dir / "baseline"
+        if not baseline_dir.is_dir():
+            return []
+        sources: list[Path] = []
+        baseline_json = baseline_dir / "baseline.json"
+        if baseline_json.exists():
+            sources.append(baseline_json)
+        for gate_dir in (
+            baseline_dir / "e2e" / "perf",
+            baseline_dir / "e2e" / "accuracy",
+        ):
+            if gate_dir.is_dir():
+                sources.extend(sorted(gate_dir.glob("*.json")))
+        retired_dir = self.run_dir / "state" / "retest-retired" / "baseline"
+        retired: list[str] = []
+        for src in sources:
+            dest = retired_dir / src.relative_to(baseline_dir)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            seq = 0
+            candidate = dest
+            while candidate.exists():
+                seq += 1
+                candidate = dest.with_name(f"{dest.stem}.{seq}{dest.suffix}")
+            src.replace(candidate)
+            retired.append(src.relative_to(self.run_dir).as_posix())
+        return retired
 
     def accept_artifacts(self, rel_paths: list[str]) -> list[dict[str, Any]]:
         """人工复核后接受产物的当前内容：按现状重登记摘要并记事件。

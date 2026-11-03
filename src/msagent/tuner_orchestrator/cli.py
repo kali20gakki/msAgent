@@ -1086,6 +1086,12 @@ def _retest(args: argparse.Namespace) -> int:
         )
         for rel in report["retired"]:
             console.print(f"  退役产物：{rel} → state/retest-retired/")
+        if report["baseline_retired"]:
+            console.print(
+                f"已退役基线侧判据件 {len(report['baseline_retired'])} 件"
+                "（baseline.json / e2e/perf / e2e/accuracy 门面）"
+                " → state/retest-retired/baseline/"
+            )
         console.print(
             f"已路由回 {report['routed_to']}"
             f"（第 {report['round_no']} 轮起重走同一改动）"

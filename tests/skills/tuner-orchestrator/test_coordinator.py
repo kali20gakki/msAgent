@@ -31,6 +31,7 @@ from msagent.tuner_orchestrator.executors.script import ScriptResult
 from msagent.tuner_orchestrator.phases import handlers
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases import op_machine as om
+from msagent.tuner_orchestrator.phases import predicates
 from msagent.tuner_orchestrator.resources.service import ServiceHandle
 from msagent.tuner_orchestrator.state.store import StateStore
 
@@ -4630,16 +4631,56 @@ def _seed_retest_scene(coordinator: Coordinator, *, round_no: int = 3) -> dict[s
         ),
         encoding="utf-8",
     )
+    # 盘面：基线侧门面三件族（BL 判据面纯盘上 glob，基线三轮逐值照录真机——
+    # 污染窗形态离散 14 倍）＋服面/预检件（不动面①）＋非门面件
+    # （perf_summary/raw）——刀7 退役白名单恰取三个门面，其余必须原位
+    baseline_dir = coordinator.run_dir / "baseline"
+    (baseline_dir / "e2e" / "perf").mkdir(parents=True, exist_ok=True)
+    for i, throughput in enumerate((4.7117, 32.8856, 68.1096), start=1):
+        (baseline_dir / "e2e" / "perf" / f"r{i}.json").write_text(
+            json.dumps({"output_throughput": throughput}), encoding="utf-8"
+        )
+    (baseline_dir / "e2e" / "perf" / "raw").mkdir(exist_ok=True)
+    (baseline_dir / "e2e" / "perf" / "raw" / "step-1.jsonl").write_text(
+        "{}\n", encoding="utf-8"
+    )
+    (baseline_dir / "e2e" / "accuracy").mkdir(parents=True, exist_ok=True)
+    (baseline_dir / "e2e" / "accuracy" / "golden.json").write_text(
+        json.dumps({"consistency": 1.0, "files": ["pred-001.json"]}),
+        encoding="utf-8",
+    )
+    (baseline_dir / "e2e" / "accuracy" / "raw").mkdir(exist_ok=True)
+    (baseline_dir / "e2e" / "accuracy" / "raw" / "pred-001.json").write_text(
+        "[]", encoding="utf-8"
+    )
+    (baseline_dir / "e2e" / "perf_summary.json").write_text(
+        json.dumps({"throughput_median": 32.8856}), encoding="utf-8"
+    )
+    (baseline_dir / "baseline.json").write_text(
+        json.dumps(
+            {"throughput_median": 32.8856, "measured_at": "2026-10-31T09:07:31Z"}
+        ),
+        encoding="utf-8",
+    )
+    (baseline_dir / "serve.pid").write_text("204101\n", encoding="utf-8")
+    (baseline_dir / "service_lease.json").write_text(
+        json.dumps({"pid": 204101, "port": 8000}), encoding="utf-8"
+    )
+    (baseline_dir / "preflight_report.json").write_text(
+        json.dumps({"model_path_exists": True}), encoding="utf-8"
+    )
     _park_blocked_env(coordinator, round_no=round_no)
     return seeded
 
 
 # 作废面的期望清单（钉 2/钉 7 共用）：(kind, phase, round) 的多重集
 _RETEST_EXPECT_INVALIDATED: list[tuple[str, str, int]] = [
-    # 基线侧全轮（复用面不分轮）
+    # 基线侧全轮（复用面不分轮）；bench.golden 刀7 入集——判据件退役抽掉
+    # 刀6 豁免的前提「件在场」，件与行必须同去（17 裁定 A）
     ("bench.perf", pm.BASELINE, 1),
     ("bench.perf", pm.BASELINE, 1),
     ("bench.perf", pm.BASELINE, 1),
+    ("bench.golden", pm.BASELINE, 1),
     ("env.snapshot", pm.BASELINE, 1),
     ("bench.aggregate", pm.BASELINE, 1),
     ("report.baseline_summary", pm.BASELINE, 1),
@@ -4659,7 +4700,6 @@ _RETEST_EXPECT_INVALIDATED: list[tuple[str, str, int]] = [
 # 设计内存活面（钉 2/钉 7 共用）：这些行必须仍是 succeeded
 _RETEST_EXPECT_SURVIVORS = (
     "start",
-    "golden",
     "r2perf0",
     "r2perf1",
     "r2perf2",
@@ -4670,6 +4710,8 @@ _RETEST_EXPECT_SURVIVORS = (
     "opbase",
     "oprun",
     "opedit",
+    # round 侧 bench.golden：盘上件不退役（producer 门管），行在即键控
+    # 跳过——件行同在自洽
     "r3golden",
 )
 
@@ -4715,25 +4757,26 @@ def test_retest_refuses_non_parked_wrong_reason_and_live_process(tmp_path, monke
 
 
 def test_retest_invalidates_both_sides_and_spares_the_exemptions(tmp_path):
-    """钉 2（作废集两侧同窗＋豁免面）：基线侧全轮×停泊轮侧全链作废恰 16 行；
-    service.start / bench.golden / op.* / profile.* / 历史轮 / bench.golden 轮侧
-    全部存活；作废后复用查询（find_task_by_idempotency）与规划门双双查不到。
+    """钉 2（作废集两侧同窗＋豁免面）：基线侧全轮×停泊轮侧全链作废恰 17 行；
+    service.start / op.* / profile.* / 历史轮 / round 侧 bench.golden 全部存活；
+    作废后复用查询（find_task_by_idempotency）与规划门双双查不到。
 
-    甲案 7 组是起点，本刀按键控逐行核验后补齐四类：基线侧 aggregate /
-    baseline_summary（done_by_current_code 不因换码失效，旧摘要顶门＝量具年龄
-    门再拦）与轮侧 aggregate / golden_compare / projection / round_summary
-    （同款键控）。豁免件各有各的理由，见 _seed_retest_scene 的行内注释。
+    甲案 7 组是起点，刀6 按键控逐行核验后补齐四类（基线侧 aggregate /
+    baseline_summary 与轮侧 aggregate / golden_compare / projection /
+    round_summary）；刀7 基线侧 bench.golden 入集——判据件退役抽掉豁免前提
+    「件在场」，件与行必须同去（17 裁定 A）。豁免件各有各的理由，见
+    _seed_retest_scene 的行内注释。
     """
     coordinator = make_coordinator(tmp_path)
     try:
         seeded = _seed_retest_scene(coordinator)
         invalidated_ids = set(coordinator.retest()["invalidated"])
 
-        # 作废面恰 16 行，(kind, phase, round) 多重集逐位对上
+        # 作废面恰 17 行，(kind, phase, round) 多重集逐位对上
         rows = [
             (coordinator.store.get_task(tid) or {}) for tid in invalidated_ids
         ]
-        assert len(rows) == 16
+        assert len(rows) == 17
         assert sorted((r["kind"], r["phase"], int(r["round_no"])) for r in rows) == (
             sorted(_RETEST_EXPECT_INVALIDATED)
         )
@@ -4741,15 +4784,20 @@ def test_retest_invalidates_both_sides_and_spares_the_exemptions(tmp_path):
             assert row["state"] == "invalidated"
 
         # 存活面逐个点名：op.baseline（算子级基线＝另一把尺）、profile.*（前推
-        # 过门）、历史轮 r2（evaluate 的全轮账）、两侧 bench.golden（精度底座）、
-        # service.start（启动额度按当前代码记账）
+        # 过门）、历史轮 r2（evaluate 的全轮账）、round 侧 bench.golden（件行
+        # 同在自洽）、service.start（启动额度按当前代码记账）
         for key in _RETEST_EXPECT_SURVIVORS:
             row = coordinator.store.get_task(seeded[key])
             assert row is not None and row["state"] == "succeeded", key
 
-        # 复用面已断：作废前这条查询能顶回旧行（参数哈希不分轮），作废后查不到
+        # 复用面已断：作废前这些查询能顶回旧行（参数哈希不分轮），作废后查不到
+        # ——golden 同款死证是刀7 主路径的钉点（件退役后行必须不再可复用）
         assert (
             coordinator.store.find_task_by_idempotency("bench.perf:retest-seed-4")
+            is None
+        )
+        assert (
+            coordinator.store.find_task_by_idempotency("bench.golden:retest-seed-2")
             is None
         )
         # 规划门已断：停泊轮的 E2E 第一步重新可派（作废前 six 键控全顶住）
@@ -4768,8 +4816,9 @@ def test_retest_invalidates_both_sides_and_spares_the_exemptions(tmp_path):
 
 def test_retest_records_the_audit_event_on_both_channels(tmp_path):
     """钉 3（事件账）：run_retest 事件落 SQLite 与 events.jsonl 双通道，载有
-    authority、作废集审计面（task_id/kind/phase/round_no 逐行）、退役清单与
-    ops 前置声明——事后对账查得到谁在何时作废了什么，不靠倒推。"""
+    authority、作废集审计面（task_id/kind/phase/round_no 逐行）、两侧退役清单
+    （重贴产物＋基线侧判据件）与 ops 前置声明——事后对账查得到谁在何时作废了
+    什么，不靠倒推。"""
     coordinator = make_coordinator(tmp_path)
     try:
         _seed_retest_scene(coordinator)
@@ -4792,6 +4841,13 @@ def test_retest_records_the_audit_event_on_both_channels(tmp_path):
             "round_no",
         }
         assert payload["retired"] == ["round-3/redeploy_result.json"]
+        assert payload["baseline_retired"] == [
+            "baseline/baseline.json",
+            "baseline/e2e/perf/r1.json",
+            "baseline/e2e/perf/r2.json",
+            "baseline/e2e/perf/r3.json",
+            "baseline/e2e/accuracy/golden.json",
+        ]
         assert "回退" in payload["ops_precondition"]
         assert "REDEPLOY" in payload["ops_precondition"]
 
@@ -4805,7 +4861,8 @@ def test_retest_records_the_audit_event_on_both_channels(tmp_path):
         retest_lines = [e for e in lines if e.get("type") == "run_retest"]
         assert len(retest_lines) == 1
         assert retest_lines[0]["payload"]["authority"] == "17"
-        assert len(retest_lines[0]["payload"]["invalidated"]) == 16
+        assert len(retest_lines[0]["payload"]["invalidated"]) == 17
+        assert len(retest_lines[0]["payload"]["baseline_retired"]) == 5
         # 事件里的 task_id 与实际作废的行逐位对上
         invalidated_on_disk = {
             row["task_id"] for row in coordinator.store.tasks_by_state("invalidated")
@@ -4873,7 +4930,7 @@ def test_retest_twice_refuses_the_second_time(tmp_path):
         # 账面零动：事件仍一次、退役件仍一份、作废行不增
         assert len(coordinator.store.events(event_type="run_retest")) == 1
         assert sorted(p.name for p in retired.iterdir()) == before
-        assert len(coordinator.store.tasks_by_state("invalidated")) == 16
+        assert len(coordinator.store.tasks_by_state("invalidated")) == 17
     finally:
         coordinator.close()
 
@@ -4910,37 +4967,24 @@ def test_retest_closes_the_decide_reflux_gap(tmp_path):
 def test_retest_replicates_the_27b_round3_park(tmp_path):
     """钉 7（27B 现场复刻·resume25 停泊形态全链）：基线三轮 4.7117/32.8856/
     68.1096 的污染基线×round-3 侧 70.2911 不可比读数×producer 戳 9c4a85fcc0be
-    7759（真机取证件逐位）——retest 后作废恰 16 行、重贴产物退役留证、四个
-    重走面的规划器全部重新开派（BASELINE 起服 / REDEPLOY 重贴 / E2E 快照 /
-    DECIDE 重判），豁免件原样。
+    7759（真机取证件逐位）——retest 后作废恰 17 行、重贴产物与基线侧判据件
+    退役留证、四个重走面的规划器全部重新开派（BASELINE 起服 / REDEPLOY 重贴
+    / E2E 快照 / DECIDE 重判），豁免件原样、服面件原位。
 
     这是「两侧同窗重测」的机器面：BASELINE 量的回基线码（ops 先回退）、
     REDEPLOY 重贴（ops 补丁回树后执行器重编＋重启）、E2E 与 evaluate 全部
-    重跑重判——处方承诺的重测自此有机制承载。"""
+    重跑重判——处方承诺的重测自此有机制承载。刀7 起 DB 层作废传导到盘上
+    门面（三层记账第二层），基线真重测而非旧件放行连穿。"""
     coordinator = make_coordinator(tmp_path)
     try:
         seeded = _seed_retest_scene(coordinator)
-        # 基线三轮逐值照录真机（污染窗形态：离散 14 倍）
-        baseline_dir = coordinator.run_dir / "baseline"
-        baseline_dir.mkdir(exist_ok=True)
-        for i, throughput in enumerate((4.7117, 32.8856, 68.1096), start=1):
-            (baseline_dir / "e2e" / "perf").mkdir(parents=True, exist_ok=True)
-            (baseline_dir / "e2e" / "perf" / f"r{i}.json").write_text(
-                json.dumps({"output_throughput": throughput}), encoding="utf-8"
-            )
-        (baseline_dir / "baseline.json").write_text(
-            json.dumps(
-                {"throughput_median": 32.8856, "measured_at": "2026-10-31T09:07:31Z"}
-            ),
-            encoding="utf-8",
-        )
 
         report = coordinator.retest()
 
-        # 作废账：恰 16 行、基线 6＋停泊轮 10、逐位对上期望清单
+        # 作废账：恰 17 行、基线 7＋停泊轮 10、逐位对上期望清单
         assert report["ok"] is True
-        assert (report["baseline_count"], report["round_count"]) == (6, 10)
-        assert len(report["invalidated"]) == 16
+        assert (report["baseline_count"], report["round_count"]) == (7, 10)
+        assert len(report["invalidated"]) == 17
         for key in _RETEST_EXPECT_SURVIVORS:
             row = coordinator.store.get_task(seeded[key])
             assert row is not None and row["state"] == "succeeded", key
@@ -4948,11 +4992,40 @@ def test_retest_replicates_the_27b_round3_park(tmp_path):
         # 重贴产物退役留证：原位不在、留证件内容逐字保留
         assert not (coordinator.run_dir / "round-3" / "redeploy_result.json").exists()
         retired = coordinator.run_dir / "state" / "retest-retired"
-        retired_files = sorted(p.name for p in retired.iterdir())
-        assert retired_files == ["round-003-redeploy_result.1.json"]
+        retired_entries = sorted(p.name for p in retired.iterdir())
+        assert retired_entries == ["baseline", "round-003-redeploy_result.1.json"]
         assert json.loads(
             (retired / "round-003-redeploy_result.1.json").read_text(encoding="utf-8")
         ) == {"applied": True, "producer": "executor"}
+
+        # 基线侧判据件退役留证：三门面原位不在、retired/baseline/ 保相对结构
+        # 且逐字保全（基线三轮逐值＝真机污染窗形态）
+        baseline_dir = coordinator.run_dir / "baseline"
+        assert not (baseline_dir / "baseline.json").exists()
+        assert not any((baseline_dir / "e2e" / "perf").glob("*.json"))
+        assert not any((baseline_dir / "e2e" / "accuracy").glob("*.json"))
+        retired_base = retired / "baseline"
+        assert json.loads(
+            (retired_base / "baseline.json").read_text(encoding="utf-8")
+        ) == {"throughput_median": 32.8856, "measured_at": "2026-10-31T09:07:31Z"}
+        for i, throughput in enumerate((4.7117, 32.8856, 68.1096), start=1):
+            assert json.loads(
+                (retired_base / "e2e" / "perf" / f"r{i}.json").read_text(
+                    encoding="utf-8"
+                )
+            ) == {"output_throughput": throughput}
+        assert json.loads(
+            (retired_base / "e2e" / "accuracy" / "golden.json").read_text(
+                encoding="utf-8"
+            )
+        ) == {"consistency": 1.0, "files": ["pred-001.json"]}
+
+        # 不动面：服面件与预检件原位原内容（服在跑非测量，生命周期走既有面）
+        assert (baseline_dir / "serve.pid").read_text(encoding="utf-8") == "204101\n"
+        assert json.loads(
+            (baseline_dir / "service_lease.json").read_text(encoding="utf-8")
+        ) == {"pid": 204101, "port": 8000}
+        assert (baseline_dir / "preflight_report.json").exists()
 
         # 盘面不动：轮摘要与判定件留给重走覆写（retest 不抢写产物）
         assert (coordinator.run_dir / "round-3" / "round-3.json").exists()
@@ -4979,7 +5052,7 @@ def test_retest_replicates_the_27b_round3_park(tmp_path):
         # DECIDE：evaluate 行作废 → 重判可派（新发现二闭合的重走面）
         assert plan(pm.DECIDE, {}) == ["decide.evaluate"]
 
-        # 基线侧重测的复用面也断了：三轮 perf 的旧成功行不再可复用
+        # 基线侧重测的复用面也断了：三轮 perf 与 golden 的旧成功行不再可复用
         for i in range(3):
             assert (
                 coordinator.store.find_task_by_idempotency(
@@ -4987,5 +5060,170 @@ def test_retest_replicates_the_27b_round3_park(tmp_path):
                 )
                 is None
             )
+        assert (
+            coordinator.store.find_task_by_idempotency("bench.golden:retest-seed-2")
+            is None
+        )
+    finally:
+        coordinator.close()
+
+
+def test_retest_retires_baseline_gate_faces_and_spares_the_rest(tmp_path):
+    """钉 8（判据件退役面·刀7 核心）：门面三件族原位不在、
+    state/retest-retired/baseline/ 保相对结构且内容逐字保全；判据门全关
+    （freeze_predicate_inputs 亲证 baseline_present=False / perf_rounds=0 /
+    golden_present=False——刀6 真机「10-31 旧件放行零测量连穿」的反面钉死）；
+    服面件（serve.pid / service_lease.json）、预检件、perf_summary.json 与
+    raw/ 子目录（内含 .json 亦非门面——glob 只取顶层）原位不动。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        _seed_retest_scene(coordinator)
+        report = coordinator.retest()
+
+        # 退役清单恰五件、序＝门面（baseline.json）→perf（排序）→accuracy
+        assert report["baseline_retired"] == [
+            "baseline/baseline.json",
+            "baseline/e2e/perf/r1.json",
+            "baseline/e2e/perf/r2.json",
+            "baseline/e2e/perf/r3.json",
+            "baseline/e2e/accuracy/golden.json",
+        ]
+        for rel in report["baseline_retired"]:
+            assert not (coordinator.run_dir / rel).exists(), rel
+
+        # 留证面：retired/baseline/ 保相对结构、内容逐字
+        retired = coordinator.run_dir / "state" / "retest-retired" / "baseline"
+        assert json.loads((retired / "baseline.json").read_text(encoding="utf-8")) == {
+            "throughput_median": 32.8856,
+            "measured_at": "2026-10-31T09:07:31Z",
+        }
+        for i, throughput in enumerate((4.7117, 32.8856, 68.1096), start=1):
+            assert json.loads(
+                (retired / "e2e" / "perf" / f"r{i}.json").read_text(encoding="utf-8")
+            ) == {"output_throughput": throughput}
+        assert json.loads(
+            (retired / "e2e" / "accuracy" / "golden.json").read_text(encoding="utf-8")
+        ) == {"consistency": 1.0, "files": ["pred-001.json"]}
+
+        # 判据门全关：三件族不在场＝三个 glob 门零命中
+        inputs = predicates.freeze_predicate_inputs(
+            coordinator.run_dir, pm.BASELINE, 3
+        )
+        assert inputs["baseline_present"] is False
+        assert inputs["baseline_perf_rounds"] == 0
+        assert inputs["baseline_golden_present"] is False
+
+        # 不动面：服面件、预检件、组装产物、raw/（含 .json！非门面）原位原内容
+        baseline_dir = coordinator.run_dir / "baseline"
+        assert (baseline_dir / "serve.pid").read_text(encoding="utf-8") == "204101\n"
+        assert json.loads(
+            (baseline_dir / "service_lease.json").read_text(encoding="utf-8")
+        ) == {"pid": 204101, "port": 8000}
+        assert json.loads(
+            (baseline_dir / "preflight_report.json").read_text(encoding="utf-8")
+        ) == {"model_path_exists": True}
+        assert json.loads(
+            (baseline_dir / "e2e" / "perf_summary.json").read_text(encoding="utf-8")
+        ) == {"throughput_median": 32.8856}
+        assert (baseline_dir / "e2e" / "perf" / "raw" / "step-1.jsonl").exists()
+        assert (baseline_dir / "e2e" / "accuracy" / "raw" / "pred-001.json").exists()
+    finally:
+        coordinator.close()
+
+
+def test_retest_rewalks_golden_without_code_change(tmp_path):
+    """钉 9（同码主路径·17 裁定③）：golden 行作废→重派真跑→件再生→门开，
+    全程无换码巧合兜底。同码形态＝旧 golden 行本就是「当前代码下的成功」
+    （finished 在 code 分界之后，code_boundary 无从救场）——行在则派发层
+    幂等复用拦住重跑（死锁半边先证）、行作废则复用查询查无此行（复用死）；
+    规划面在起服落账后第一派恰是 golden（门面件已退役，门关着等它）；
+    模拟执行器再生产出后三门俱开。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        _seed_retest_scene(coordinator)
+        # 死锁半边：作废前这条查询顶得回旧行（参数哈希不分轮）——若不作废，
+        # 重派会被它拦成「复用不执行」，accuracy 件零再生、门永不开
+        assert (
+            coordinator.store.find_task_by_idempotency("bench.golden:retest-seed-2")
+            is not None
+        )
+        # 起服首 tick 已落账（reuse_running 起服的 round-3 行），下一 tick
+        # 的规划面才会走到 golden
+        _seed_retest_row(coordinator.store, "service.start", pm.BASELINE, 3, seq=99)
+
+        coordinator.retest()
+
+        # 复用死：作废后同一查询查无此行——同码下也拦不住重跑了
+        assert (
+            coordinator.store.find_task_by_idempotency("bench.golden:retest-seed-2")
+            is None
+        )
+        # 规划必派：服务存活态下 BASELINE 的下一件恰是 golden
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.BASELINE,
+            round_no=3,
+            inputs={"service_healthy": True, "serve_pid_present": True},
+            resolved=RESOLVED,
+            params={"custom_dataset_path": str(tmp_path / "golden.jsonl")},
+        )
+        assert kinds_of(handlers.plan_tasks(context)) == ["bench.golden"]
+
+        # 件再生→门开（模拟执行器产出——重走由 resume 驱动的机器面终点）
+        baseline_dir = coordinator.run_dir / "baseline"
+        (baseline_dir / "e2e" / "accuracy").mkdir(parents=True, exist_ok=True)
+        (baseline_dir / "e2e" / "accuracy" / "golden.json").write_text(
+            json.dumps({"consistency": 1.0}), encoding="utf-8"
+        )
+        (baseline_dir / "e2e" / "perf").mkdir(parents=True, exist_ok=True)
+        for i in range(1, 4):
+            (baseline_dir / "e2e" / "perf" / f"r{i}.json").write_text(
+                json.dumps({"output_throughput": 68.0}), encoding="utf-8"
+            )
+        (baseline_dir / "baseline.json").write_text(
+            json.dumps(
+                {"throughput_median": 68.0, "measured_at": "2026-11-03T12:00:00Z"}
+            ),
+            encoding="utf-8",
+        )
+        inputs = predicates.freeze_predicate_inputs(
+            coordinator.run_dir, pm.BASELINE, 3
+        )
+        assert inputs["baseline_present"] is True
+        assert inputs["baseline_perf_rounds"] == 3
+        assert inputs["baseline_golden_present"] is True
+    finally:
+        coordinator.close()
+
+
+def test_baseline_retirement_name_conflicts_take_first_free_seq(tmp_path):
+    """钉 10（幂等冲突面）：跨次 retest 的同名退役件走 first-free-seq（刀6
+    先例）——旧退役件保全在 r1.json、新退役件另起 r1.1.json，两代内容并存
+    可回溯，不覆盖不销毁。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        _seed_retest_scene(coordinator)
+        coordinator.retest()
+
+        # 重走产出新 r1（真机形态：净窗重测的新读数），再次退役（新停泊后的
+        # 新 retest 的退役面）
+        perf = coordinator.run_dir / "baseline" / "e2e" / "perf"
+        perf.mkdir(parents=True, exist_ok=True)
+        (perf / "r1.json").write_text(
+            json.dumps({"output_throughput": 68.1096}), encoding="utf-8"
+        )
+        retired = coordinator._retire_baseline_artifacts()  # noqa: SLF001
+        assert retired == ["baseline/e2e/perf/r1.json"]
+
+        base = (
+            coordinator.run_dir / "state" / "retest-retired" / "baseline" / "e2e" / "perf"
+        )
+        # 两代并存：旧（污染窗 r1）与新（净窗重测 r1）各自保全
+        assert json.loads((base / "r1.json").read_text(encoding="utf-8")) == {
+            "output_throughput": 4.7117
+        }
+        assert json.loads((base / "r1.1.json").read_text(encoding="utf-8")) == {
+            "output_throughput": 68.1096
+        }
     finally:
         coordinator.close()

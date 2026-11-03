@@ -541,6 +541,12 @@ def seed_parked_run(tmp_path: Path, *, round_no: int = 3, reason: str = "BLOCKED
         ),
         encoding="utf-8",
     )
+    # 基线侧门面件（刀7 退役面的 CLI 打印依据）
+    (run_dir / "baseline" / "e2e" / "perf").mkdir(parents=True, exist_ok=True)
+    (run_dir / "baseline" / "e2e" / "perf" / "r1.json").write_text(
+        "{}", encoding="utf-8"
+    )
+    (run_dir / "baseline" / "baseline.json").write_text("{}", encoding="utf-8")
     return run_dir
 
 
@@ -553,6 +559,9 @@ def test_retest_routes_a_blocked_env_park_to_baseline(tmp_path, capsys):
     assert pm.BASELINE in out
     assert "tuner resume" in out
     assert "ops 前置" in out
+    # 刀7 面：基线侧判据件退役行（门面三件族 → state/retest-retired/baseline/）
+    assert "基线侧判据件" in out
+    assert "state/retest-retired/baseline" in out
 
     # 幂等双跑：路由后阶段已是 BASELINE，第二次拒绝并指路
     assert dispatch(["tuner", "retest", str(run_dir)]) == 1
