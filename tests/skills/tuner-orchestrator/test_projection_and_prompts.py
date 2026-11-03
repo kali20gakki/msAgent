@@ -940,9 +940,12 @@ def test_prompt_names_the_required_skill(tmp_path):
     """必读 skill 的入口要给出——微流程在 skill 里，漏了入口等于没有流程。"""
     attribution = _handoff(tmp_path / "a", pm.ATTRIBUTION)
     assert 'get_skill(name="hotspot-op-attribution")' in attribution
-    assert "双来源能力映射是硬要求" in attribution
+    assert "三来源能力映射是硬要求" in attribution
     tuning = _handoff(tmp_path / "b", pm.OPERATOR_TUNING)
     assert 'get_skill(name="ops-performance-tuning")' in tuning
+    # Tuner 自有机制两 skill（三来源第二来源）：指针与入口一并钉住
+    assert 'get_skill(name="glue-waste-elimination")' in tuning
+    assert 'get_skill(name="triton-pattern-cards")' in tuning
     redeploy = _handoff(tmp_path / "c", pm.REDEPLOY)
     assert 'get_skill(name="ascend-op-rebuild")' in redeploy
 
@@ -954,6 +957,9 @@ def test_role_prompt_files_name_their_skill():
     operator = (base / "prompts" / "roles" / "operator.md").read_text(encoding="utf-8")
     assert "hotspot-op-attribution" in analyst
     assert "ops-performance-tuning" in operator and "ascend-op-rebuild" in operator
+    # 三来源第二来源的两个机制 skill 也要在 operator 角色说明里（与
+    # SKILL_BY_PHASE 的指针一致性由 test_artifact_contracts 那条全量核对）
+    assert "glue-waste-elimination" in operator and "triton-pattern-cards" in operator
 
 
 def test_operator_role_file_teaches_the_probe_not_abstinence():

@@ -29,6 +29,10 @@ skills:
   patterns:
     - profiler:*
     - tuner:hotspot-op-attribution
+    # 三来源能力映射（hotspot-op-attribution §2.2）要让本角色 get_skill 读到
+    # Tuner 自有机制 skill——catalog 按本表过滤，不加行就是 not found
+    - tuner:glue-waste-elimination
+    - tuner:triton-pattern-cards
     - basic:*
     - default:*
   use_catalog: false

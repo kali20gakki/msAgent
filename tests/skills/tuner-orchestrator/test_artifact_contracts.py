@@ -736,10 +736,11 @@ def test_skill_entries_agree_across_prompt_and_role_docs():
 
 
 def test_attribution_dual_source_rule_is_stated_where_it_is_executed():
-    """双来源能力映射这条硬规则，在执行它的那几处都要出现。
+    """三来源能力映射这条硬规则，在执行它的那几处都要出现。
 
     漏了会把只有 cannbot 覆盖的候选误判成不可优化。它此前只写在 Tuner.md 与
     hotspot-op-attribution 里，而 analyst 角色说明一个字都没提——真机验证时查出来的。
+    刀 B 起 Operator + Tuner 自有机制 + cannbot 三来源（analyst.md 第 3 条）。
     """
     from msagent.tuner_orchestrator.agents.prompts import SKILL_BY_PHASE
     from msagent.tuner_orchestrator.phases import model as pm

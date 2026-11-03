@@ -38,11 +38,17 @@ ROLE_BY_PHASE: dict[str, str] = {
 }
 
 # 阶段 → 必读的 skill。**微流程在 skill 里，不在提示词里**——两份流程必然漂移，
-# 而漂移的那份一定是没人维护的那份。漏掉 skill 入口是实质缺口：G 阶段的双来源能力
+# 而漂移的那份一定是没人维护的那份。漏掉 skill 入口是实质缺口：G 阶段的三来源能力
 # 映射是硬要求，漏了会把只有 cannbot 覆盖的候选误判成"不可优化"。
 SKILL_BY_PHASE: dict[str, tuple[str, ...]] = {
     pm.ATTRIBUTION: ("hotspot-op-attribution",),
-    pm.OPERATOR_TUNING: ("ops-performance-tuning",),
+    pm.OPERATOR_TUNING: (
+        "ops-performance-tuning",
+        # Tuner 自有机制（三来源能力映射第二来源；归因交接命中 tuner:* 时
+        # 按对应 skill 细化机制选择——搬运浪费路由 / Triton pattern 下钻）
+        "glue-waste-elimination",
+        "triton-pattern-cards",
+    ),
     pm.REDEPLOY: ("ascend-op-rebuild", "vllm-operator-e2e-test"),
 }
 
@@ -259,8 +265,9 @@ def _section_skills(proj: StateProjection) -> list[str]:
         )
     if proj.phase == pm.ATTRIBUTION:
         lines.append(
-            "  其中**归因前的双来源能力映射是硬要求**（Operator skills + cannbot MCP，"
-            "任一覆盖即准入）——漏了会把只有 cannbot 覆盖的候选误判成不可优化。"
+            "  其中**归因前的三来源能力映射是硬要求**（Operator skills + Tuner 自有机制"
+            " skill + cannbot MCP，任一覆盖即准入）——漏了会把只有 cannbot 或只有 Tuner "
+            "自有机制覆盖的候选误判成不可优化。"
         )
     lines.append("")
     return lines

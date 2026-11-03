@@ -94,8 +94,6 @@ description: 技能的详细描述，说明它做什么，以及什么时候使�
 | `mssanitizer-basic-usage` | Ascend 算子内存、竞争、初始化、同步异常检测、分析和修复，支持各种昇腾官方算子库和自定义算子 | `检测这个算子是否存在异常` |
 | `msdebug-basic-usage` | Ascend 算子调试和 coredump 解析 | `调试这个算子，分析 coredump` |
 | `mstx-report-soft-sync` | 分析算子中自实现的软同步语义（核间 barrier/set-wait、卡间 barrier/signal），接入 mssanitizer Sanitizer 接口上报，避免 racecheck 对软同步误报 | `识别这个算子的软同步并接入 mstx 上报` |
-| `operator-accuracy-suite-generator` | 为大算子生成多 shape/dtype 组合的精度测试套，落盘粒度拉齐 compare-result-analyzer | `给这个大算子生成多 shape/dtype 的组合精度测试` |
-| `operator-performance-suite-generator` | 为大算子生成覆盖 compute/memory/latency 三区域的性能测试套，含 Roofline bound 分类 | `给这个大算子生成覆盖三区域的性能测试网格` |
 
 ### 2.5 Tuner Skills
 
@@ -103,6 +101,12 @@ description: 技能的详细描述，说明它做什么，以及什么时候使�
 | --- | --- | --- |
 | `vllm-operator-e2e-test` | 算子集成 vLLM 后端到 E2E 端到端验证（AISBench 精度底座法 + perf 稳态口径 + pressure 压力负载），含重部署 + 投影报告 | `算子精度验证通过了，帮我做 vLLM E2E 端到端测试` |
 | `ascend-op-rebuild` | 改动后的 AscendC 算子重编译、安装与生效验证（vllm-ascend csrc / CANN ops-* 双链路），含源码获取、单算子增量编译、隔离安装、三层验证与回退 | `算子改完了，怎么重编译让它在 vLLM 里生效` |
+| `tuner-workflow-controller` | Tuner 多轮循环控制契约：产物目录（`tuner-<模型>-<ts>/baseline/` + `round-N/`，产物即状态）、每轮回退/保留纪律、跨轮生效态锚定与断点续跑；判定脚本 `tuner_workflow_eval.py` 按产物输出 verdict（continue/rollback/stop）。主要由 Tuner 编排自动调用，断点续跑与人工复核时可手动加载 | `帮我检查这个调优任务目录的循环状态，判定该继续、回退还是停止` |
+| `hotspot-op-attribution` | 热点算子归因与调优准入：优化能力映射（Operator skills + Tuner 自有机制 + cannbot MCP 三来源，任一覆盖即准入）、七类 kernel 源码定位、实际调用 shape/dtype 交接、不可调候选识别告知。主要由 Tuner 编排 G 阶段自动调用 | `帮我归因这批热点算子：哪些可进入调优、源码在哪、用什么 shape 建基线` |
+| `operator-performance-suite-generator` | 为大算子生成覆盖 compute/memory/latency 三区域的性能测试套，含 Roofline bound 分类（Tuner H 阶段补充工具） | `给这个大算子生成覆盖三区域的性能测试网格` |
+| `operator-accuracy-suite-generator` | 为大算子生成多 shape/dtype 组合的精度测试套，落盘粒度拉齐 compare-result-analyzer（Tuner L 阶段补充工具） | `给这个大算子生成多 shape/dtype 的组合精度测试` |
+| `glue-waste-elimination` | 消除搬运浪费/胶水开销类算子热点：静态输入物化提升（缓存化）+ 小算子链融合双机制，含机制路由表与统一验证门禁 | `帮我消除这个高频 Transpose/胶水算子链的冗余搬运` |
+| `triton-pattern-cards` | Triton 算子优化 pattern 卡片库（41 pattern + 15 扩展 + 4 症状卡）：症状索引 → pattern 索引 → 卡片的机制选择细化路由，不替代 Bound 判定。Tuner I–L 机制选择时自动消费，也可独立用于 Triton 算子调优参考 | `帮我按症状证据细化这个 Triton 算子的优化方向` |
 
 ### 2.6 文档审查 Skills
 

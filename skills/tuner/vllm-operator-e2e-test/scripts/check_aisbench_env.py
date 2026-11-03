@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""检查 AISBench 运行环境（python 版本 / 包 / CLI / 探活）。
+"""检查 AISBench 运行环境（python 版本 / 包 / 运行时依赖 / CLI / 探活）。
 
 D/E/Q 阶段任何 AISBench 调用前必须先过本检查。检查链与环境纪律和
 skills/benchmark/run-aisbench-evaluation/SKILL.md 保持一致：
@@ -21,6 +21,9 @@ skills/benchmark/run-aisbench-evaluation/SKILL.md 保持一致：
 输出: stdout 一份 JSON（ok / 各检查项 / problems / install_hint）。
 全部通过退出码 0，否则 1。agent 按退出码与 problems 决定：向用户索要
 环境激活命令，或请求授权后按 install_hint 安装，再复检。
+
+已知冲突的根因与修复矩阵见 references/aisbench-env-setup.md（实战沉淀：
+pyarrow>=21 × numpy<2 ABI 冲突、uv venv 无 pip 误报、PATH 未激活等）。
 """
 
 from __future__ import annotations
@@ -36,6 +39,29 @@ import sys
 SUPPORTED_PYTHON = ("3.10", "3.11", "3.12")
 PACKAGE_NAME = "ais-bench-benchmark"
 
+# 包探测：经解释器自身的 importlib.metadata 判断，不依赖 pip——
+# uv 创建的 venv 默认无 pip，`python -m pip list` 会直接失败，把"已安装"
+# 误报为"未安装"（实战案例：m3-env，2026-10）。
+PACKAGE_PROBE = (
+    "import importlib.metadata as md\n"
+    f"print('PKG_OK ' + md.version('{PACKAGE_NAME}'))"
+)
+
+# 运行时依赖探针：`import ais_bench` 顶层与 `ais_bench -h` 都不会触发
+# pyarrow/pandas 的加载，numpy × pyarrow 的 ABI 冲突只有真正跑基准时才崩
+# （实战案例：pandas 3.x 依赖链拉入 pyarrow>=21 要求 numpy>=2，与
+# triton-ascend 3.2.x 硬钉的 numpy 1.26.4 冲突，import pyarrow 直接
+# ImportError）。本探针显式走完整依赖链，把该类冲突拦在预检阶段。
+RUNTIME_PROBE = (
+    "import importlib.metadata as md\n"
+    "import numpy, pandas, pyarrow, ais_bench\n"
+    "print('RUNTIME_OK numpy=%s pyarrow=%s pandas=%s ais_bench=%s' % ("
+    "numpy.__version__, pyarrow.__version__, pandas.__version__, "
+    f"md.version('{PACKAGE_NAME}')))"
+)
+
+ENV_SETUP_REF = "references/aisbench-env-setup.md"
+
 INSTALL_HINT = [
     "# 方式一：PyPI 安装（基本功能）",
     "pip3 install ais_bench_benchmark",
@@ -47,6 +73,9 @@ INSTALL_HINT = [
     "pip3 install -e . --use-pep517",
     "pip3 install -r requirements/api.txt -r requirements/extra.txt",
     "",
+    "# 已知依赖冲突（pyarrow>=21 要 numpy>=2 / uv venv 无 pip / PATH 未激活）",
+    f"# 的修复矩阵见 skills/tuner/vllm-operator-e2e-test/{ENV_SETUP_REF}",
+    "",
     "# 纪律：未经用户明确授权不得执行安装；不自动激活/切换他人的 Python 环境。",
 ]
 
@@ -54,7 +83,7 @@ INSTALL_HINT = [
 def run(cmd: list[str], env_cmd: str | None = None) -> tuple[int, str]:
     """执行命令；有 env_cmd 时在 login shell 中先激活再执行（conda 需要 profile）。
 
-    解释器/命令不存在等 OSError 统一转为 (127, '[exec-error] ...')，
+    解释器/命令不存在等 OSError 统一转换为 (127, '[exec-error] ...')，
     保持 stdout 恒为可解析 JSON 的契约。"""
     if env_cmd:
         shell_line = f"{env_cmd} && " + " ".join(shlex.quote(c) for c in cmd)
@@ -68,10 +97,6 @@ def run(cmd: list[str], env_cmd: str | None = None) -> tuple[int, str]:
     return proc.returncode, (proc.stdout + proc.stderr).strip()
 
 
-def normalize_dist_name(name: str) -> str:
-    return name.strip().lower().replace("_", "-")
-
-
 def under_prefix(path: str, prefix: str) -> bool:
     """判断 path 是否位于 prefix 目录之下（commonpath 语义）。
 
@@ -82,6 +107,52 @@ def under_prefix(path: str, prefix: str) -> bool:
         return os.path.commonpath([abs_prefix, os.path.abspath(path)]) == abs_prefix
     except ValueError:
         return False
+
+
+def parse_runtime_versions(out: str) -> dict[str, str]:
+    """从 RUNTIME_PROBE 输出解析版本字典。
+
+    形如 "RUNTIME_OK numpy=1.26.4 pyarrow=20.0.0 pandas=3.0.6 ais_bench=..."；
+    无 RUNTIME_OK 行（探针失败/输出被污染）返回空字典。
+    """
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith("RUNTIME_OK"):
+            continue
+        versions: dict[str, str] = {}
+        for token in line.split()[1:]:
+            key, sep, value = token.partition("=")
+            if sep and key and value:
+                versions[key] = value
+        return versions
+    return {}
+
+
+def detect_version_conflicts(versions: dict[str, str]) -> list[str]:
+    """已知依赖冲突规则（返回问题列表，空列表 = 无冲突）。
+
+    规则 1（实战沉淀，2026-10 MiniMax-M2.7 Tuner 闭环）：numpy<2 且
+    pyarrow>=21 → pyarrow 21+ 要求 numpy>=2，import pyarrow 运行时崩溃。
+    numpy<2 通常是被 triton-ascend 3.2.x 硬钉（NPU 推理栈依赖），**不要升级
+    numpy**，降 pyarrow 即可：pip install 'pyarrow<21'（实测 pyarrow 20.0.0
+    与 pandas 3.0.6 + numpy 1.26.4 共存，AISBench 3.1 全功能可用）。
+    """
+    problems: list[str] = []
+    numpy_major = _major(versions.get("numpy", ""))
+    pyarrow_major = _major(versions.get("pyarrow", ""))
+    if numpy_major is not None and pyarrow_major is not None:
+        if numpy_major < 2 and pyarrow_major >= 21:
+            problems.append(
+                f"依赖冲突：pyarrow {versions['pyarrow']} 要求 numpy>=2，但当前 numpy "
+                f"{versions['numpy']}（通常被 triton-ascend 硬钉，禁止升级 numpy）。"
+                "修复：pip install 'pyarrow<21'（实测 pyarrow 20.0.0 + pandas 3.0.6 + "
+                f"numpy 1.26.4 共存）；根因与完整矩阵见 {ENV_SETUP_REF}")
+    return problems
+
+
+def _major(version: str) -> int | None:
+    match = re.match(r"(\d+)\.", version.strip())
+    return int(match.group(1)) if match else None
 
 
 def resolve_python(env_cmd: str | None) -> tuple[str, list[str]]:
@@ -138,7 +209,11 @@ def main() -> int:
         "python_version": None,
         "version_supported": False,
         "package_installed": False,
+        "package_version": None,
+        "runtime_import_ok": False,
+        "versions": {},
         "ais_bench_path": None,
+        "ais_bench_path_fallback": None,
         "same_env": False,
         "cli_ok": False,
         "problems": [],
@@ -160,24 +235,55 @@ def main() -> int:
             problems.append(
                 f"python {result['python_version']} 不在支持范围 {SUPPORTED_PYTHON}（AISBench 不支持 3.9- 及 3.13+）")
 
-    # 2) 包安装：pip list 中须有 ais-bench-benchmark（pip 显示名会规范化）
-    code, out = run([args.python, "-m", "pip", "list"], args.env_cmd)
-    installed = code == 0 and any(
-        normalize_dist_name(line.split()[0]) == PACKAGE_NAME
-        for line in out.splitlines() if line.strip())
-    result["package_installed"] = installed
-    if not installed:
-        problems.append(f"当前环境未安装 {PACKAGE_NAME}（用 python -m pip 检查的是解释器对应环境）")
+    # 2) 解释器 prefix（后续包/CLI 归属与 PATH 回退探测都要用）
+    prefix = ""
+    code, out = run([args.python, "-c", "import sys; print(sys.prefix)"], args.env_cmd)
+    if code == 0 and out.strip():
+        prefix = out.strip().splitlines()[-1]
 
-    # 3) ais_bench 命令存在，且与被检查 python 同环境
+    # 3) 包安装：经解释器自身的 importlib.metadata 探测（uv venv 无 pip 也不误报）
+    code, out = run([args.python, "-c", PACKAGE_PROBE], args.env_cmd)
+    if code == 0 and "PKG_OK" in out:
+        result["package_installed"] = True
+        result["package_version"] = out.strip().splitlines()[-1].split("PKG_OK ", 1)[-1].strip() or None
+    elif code != 0 and "PackageNotFoundError" in out:
+        problems.append(f"当前环境未安装 {PACKAGE_NAME}（importlib.metadata 于解释器对应环境探测）")
+    elif code != 0:
+        problems.append(f"包探测失败（exit {code}）：{out[:200]}")
+
+    # 4) 运行时依赖探针：完整 import 链（numpy/pandas/pyarrow/ais_bench）
+    #    ——拦下 "-h 探活通过但真跑基准才崩" 的依赖 ABI 冲突
+    if result["package_installed"]:
+        code, out = run([args.python, "-c", RUNTIME_PROBE], args.env_cmd)
+        versions = parse_runtime_versions(out)
+        result["versions"] = versions
+        if code == 0 and versions:
+            result["runtime_import_ok"] = True
+            for conflict in detect_version_conflicts(versions):
+                problems.append(conflict)
+        else:
+            problems.append(
+                f"运行时依赖导入失败（顶层 import / -h 探活测不到该层）：{out[:300]}；"
+                f"常见根因与修复见 {ENV_SETUP_REF}")
+
+    # 5) ais_bench 命令存在，且与被检查 python 同环境
     code, out = run(["bash", "-c", "command -v ais_bench"], args.env_cmd)
     ais_bench_path = out.strip().splitlines()[-1] if code == 0 and out.strip() else None
     result["ais_bench_path"] = ais_bench_path
     if not ais_bench_path:
-        problems.append("找不到 ais_bench 可执行命令（PATH 中不存在）")
+        # PATH 回退探测：CLI 装在解释器 prefix/bin 但未激活环境（PATH 缺失）
+        if prefix:
+            fallback = os.path.join(prefix, "bin", "ais_bench")
+            if os.path.exists(fallback):
+                result["ais_bench_path_fallback"] = fallback
+                problems.append(
+                    f"ais_bench 安装于 {fallback} 但不在 PATH——先激活环境"
+                    f"（source {prefix}/bin/activate）或用 --env-cmd 提供激活命令后复检")
+            else:
+                problems.append("找不到 ais_bench 可执行命令（PATH 与解释器 bin 目录均不存在）")
+        else:
+            problems.append("找不到 ais_bench 可执行命令（PATH 中不存在，且无法探测解释器 prefix）")
     else:
-        code, out = run([args.python, "-c", "import sys; print(sys.prefix)"], args.env_cmd)
-        prefix = out.strip().splitlines()[-1] if code == 0 and out.strip() else ""
         if prefix and under_prefix(ais_bench_path, prefix):
             result["same_env"] = True
         else:
@@ -185,7 +291,7 @@ def main() -> int:
                 f"ais_bench ({ais_bench_path}) 与 python ({prefix or '未知'}) 不在同一环境；"
                 "请提供该 AISBench 安装环境的激活命令（--env-cmd）")
 
-    # 4) CLI 探活：ais_bench -h 能正常加载（用已定位的绝对路径，避免 PATH 再漂移）
+    # 6) CLI 探活：ais_bench -h 能正常加载（用已定位的绝对路径，避免 PATH 再漂移）
     if ais_bench_path and result["same_env"]:
         code, out = run([ais_bench_path, "-h"], args.env_cmd)
         result["cli_ok"] = code == 0

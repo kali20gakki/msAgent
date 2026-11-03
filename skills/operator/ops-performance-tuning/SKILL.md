@@ -194,7 +194,6 @@ python3 <skill_dir>/scripts/bound_analyzer.py \
 | 多步融合 Vector、MemBase 已尽、VF 样例 | [RegBase / SIMD VF](references/optimize/optimize-ascendc-regbase-vf.md) |
 | CATLASS / Triton / TileLang | [CATLASS](references/optimize/optimize-catlass.md) / [Triton](references/optimize/optimize-triton.md) / [TileLang](references/optimize/optimize-tilelang.md) |
 | PyPTO / SHMEM | [PyPTO](references/optimize/optimize-pypto.md) / [SHMEM](references/optimize/optimize-shmem.md) |
-| **Triton 算子（细化路由）** | 先按症状证据读 [症状索引](references/optimize/triton-patterns/symptom_index.md)（high-scalar-overhead / high-transfer-pressure / poor-locality / weak-pipeline-overlap 四卡，含反例），再按卡内候选方向读 [pattern 索引](references/optimize/triton-patterns/pattern_index.md) 与 41 张 pattern 卡 + [patterns-extended 增量卡](references/optimize/triton-patterns/patterns-extended/)（FA/MLA/CV 融合、Cube/MTE3 解耦等）——详见 optimize-triton.md §4.5/§4.5.1 |
 | **Ascend C 算子（深化路由）** | ① 确定算子族后加载 [ascendc-best-practices](references/optimize/ascendc-best-practices/SKILL.md) 对应族的 guide.md（matmul/mc2/sort/reduce/elementwise/broadcast/conversion/simt + 尾块/DataCopy/UB 常驻/核数裁剪）；② 流水分析/Bound 深挖时读 [ascendc-perf-flow 4 步框架](references/optimize/ascendc-perf-flow/PERF-FLOW.md)（Tiling 建模→卡间→核间→单核流水）。索引见 [optimize-index.md 深化知识库节](references/optimize/optimize-index.md) |
 
 再从 [案例路由](references/case-routing.md) 选择最多三个同 DSL、同数据流、同 SoC 能力且同 Bound 的案例。公开数字只作为来源事实。候选项必须写明对应证据、修改位置、预期指标、架构限制、精度风险、验证命令和回滚条件。

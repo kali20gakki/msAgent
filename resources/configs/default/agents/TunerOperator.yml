@@ -25,9 +25,22 @@ tools:
   output_max_tokens: 10000
 skills:
   patterns:
-    - operator:*
+    # Operator 侧为显式只读消费清单（不加 operator:* 通配，避免 Operator 侧
+    # 演进隐式改变本角色能力面）；扩消费面时在此登记并同步角色说明
+    # （prompts/roles/operator.md）。
+    - operator:ops-performance-tuning
+    - operator:msot-msopprof-operator-profiler
+    - operator:mssanitizer-basic-usage
+    - operator:msdebug-basic-usage
+    - operator:mstx-report-soft-sync
     - tuner:ascend-op-rebuild
     - tuner:vllm-operator-e2e-test
+    # Tuner 自有机制（三来源能力映射的第二来源，hotspot-op-attribution §2.2）：
+    # 两机制 skill + 两套件生成器（原 operator 类目迁入，能力面保持不缩）
+    - tuner:glue-waste-elimination
+    - tuner:triton-pattern-cards
+    - tuner:operator-accuracy-suite-generator
+    - tuner:operator-performance-suite-generator
     - basic:*
     - default:*
   use_catalog: false

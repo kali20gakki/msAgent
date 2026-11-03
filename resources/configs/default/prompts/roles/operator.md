@@ -25,6 +25,9 @@
 ## 必读 skill
 
 - `get_skill(name="ops-performance-tuning")`，严格按其 Step 0–8 执行（调优阶段）
+- `get_skill(name="glue-waste-elimination")` 与 `get_skill(name="triton-pattern-cards")`
+  （调优阶段的机制来源：归因交接的 capability 命中 `tuner:*` 时，按对应 skill 细化
+  机制选择——搬运浪费双机制路由 / Triton 症状索引 → pattern 卡下钻，不替代 Bound 判定）
 - `get_skill(name="ascend-op-rebuild")` 与 `get_skill(name="vllm-operator-e2e-test")`
   的 Step 1（回灌阶段，按算子来源选路径）
 

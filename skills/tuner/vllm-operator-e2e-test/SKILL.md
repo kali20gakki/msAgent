@@ -60,7 +60,8 @@ python3 <skill_dir>/scripts/resolve_e2e_config.py --config e2e_config.yaml
   `loads`（负载形状列表，默认 decode 128/128 + prefill 2048/512，各自独立采集窗口）
 - **`aisbench:` AISBench 基准配置（golden 精度 / perf 性能 / pressure 负载，喂给
   gen_aisbench_cmd.py）**：`env_cmd`（AISBench 环境激活命令，AISBench 要求 Python 3.10–3.12
-  独立 conda 环境；先用 scripts/check_aisbench_env.py 复核）、`work_dir`（输出根目录，每轮
+  环境；先用 scripts/check_aisbench_env.py 复核——含运行时依赖探针，已知冲突的根因与
+  修复矩阵见 [references/aisbench-env-setup.md](references/aisbench-env-setup.md)）、`work_dir`（输出根目录，每轮
   运行建时间戳子目录）、`golden_dataset`（golden prompts qa jsonl，不配置则精度验证退回
   loss 级对比）、`perf` 口径默认值（num_prompts / input_len / output_len / batch_size /
   request_rate / seed / temperature——即闭环口径锁定字段：D 基线与 Q 复验前后两轮必须
@@ -213,7 +214,7 @@ loss 序列，要求：
 |---|---|
 | Triton JIT 207000 / `Custom hand fail` | 停止；读 `compile-triton.md §2.7` 排障，多为版本配套问题，不在此调优 |
 | 单算子级精度未对齐 | 停止；回 ops-performance-tuning 修 kernel |
-| AISBench 环境检查不过（python 版本/包/CLI） | 按 `check_aisbench_env.py` 的 problems 与 install_hint 处理：向用户索要环境激活命令，或经授权后安装再复检；不得自动激活他人环境 |
+| AISBench 环境检查不过（python 版本/包/CLI/运行时依赖） | 按 `check_aisbench_env.py` 的 problems 与 install_hint 处理：向用户索要环境激活命令，或经授权后安装再复检；不得自动激活他人环境。常见冲突（pyarrow≥21 × numpy<2 ABI、uv venv 无 pip 误报、PATH 未激活）的修复矩阵见 [references/aisbench-env-setup.md](references/aisbench-env-setup.md)——多为可修复项，勿急于回退基准工具；确需回退 vllm bench serve 时遵守其中的回退纪律（bench_lock 记录 + 全流程统一 + 口径声明） |
 | AISBench 运行失败（任务名/参数/服务不通） | 读 `<时间戳目录>/logs/` 定位；仅命令语法或任务名错误允许一次纠正性重试（参考 run-aisbench-evaluation 的重试纪律），服务不通/数据缺失不得自动重试 |
 | stable_stage 未达稳态（stable 段为空或 E2EL > Benchmark Duration/3） | 该轮数字弃用；加大 num_prompts/batch_size 或改用 pressure 模式复跑 |
 | E2E 精度回归 | 回滚 kernel 源码，复跑确认回到基线，记录回归现象 |
