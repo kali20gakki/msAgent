@@ -1,0 +1,1049 @@
+"""预量重建环（刀8）：测量前把当前编辑树编译成算子包——读数才是新栈的。
+
+病灶（27B run 档）：agent 改的是 CANN ops-nn 的 op_host 路由谓词（C++），而测量
+执行器面没有任何编译步骤——16-19s 的读数盖的是装机那份预编译遗留件，perf-0047
+的 -0.034% 幻影由此而来。Python 改动新进程即生效，C++/kernel 改动必须编译成算子
+包、隔离安装、测量子进程加载新二进制——skill 时代有这条链（ascend-op-rebuild 的
+「每轮 diff 之后重编译」），编排迁移只接了 REDEPLOY 的账，没接测量的账。本模块
+把链补在测量之前。
+
+目标不变式：凡 op.accuracy / op.perf 的读数，按构造测的是「当前编辑树编译出的
+算子」；纯 Python 编辑例外（新进程即生效，无需编译）。
+
+**挂点在函数边界，不在参数里猜。** 两个测量执行器里各调一次 :func:`ensure_rebuilt`
+（指纹之后、测量子进程之前）；baseline 不挂（基线测的就是装机原栈）。要不要重建由
+diff 触面文件集判：全 .py 跳过、有非 .py 触面才进重建路径——「改了什么文件」是
+diff 的事实，从参数形态推断会错。
+
+**命令矩阵与 REDEPLOY 面共用本模块这一份实现**（禁止第二份拷贝：拼装逻辑写两遍
+就会漂成"plan 里说的和执行的不是一件事"）。两条链：
+
+- vllm-ascend csrc（:func:`build_aclnn_argv`，增量约 40s）：产物自动装进包内
+  ``vllm_ascend/_cann_ops_custom/vendors/``，editable 安装下测量子进程直接
+  import 新算子、运行时自 prepend OPP 路径——**无需环境注入**；
+- CANN ops-* / 独立 AscendC（:func:`build_ops_pkg_argv`，首次约 12min、增量约
+  2min）：.run 包隔离安装（``--install-path`` 到轮产物目录），测量子进程经
+  ``ASCEND_CUSTOM_OPP_PATH`` / ``LD_LIBRARY_PATH`` 前置注入加载。裸 env 前缀
+  只对 vllm v1 多进程服务的 worker 不可靠（spawn 竞态，须 sitecustomize），测量
+  子进程是直接 exec——plain env 即达（skill 档 cann-ops.md 的分工）。两类在
+  REDEPLOY 面只 dry-run（弄脏全局的代价大于收益），在预量重建面自动执行：
+  27B 病灶正是 ops-* 仓，而隔离安装把生效范围收敛到测量进程本身，风险分配的前提
+  已经不同。
+
+**stamp 幂等。** 同指纹且产物在→跳过（EV-1 重派、同轮双通道复测，零重复编译）；
+指纹变→必重编；产物丢失→重编。stamp 落 ``rounds/<i>/rebuild_stamp.json``，过程
+账落同目录 ``rebuild.log``（命令＋输出尾＋产物时间戳＋安装路径）。注入环境每次按
+安装目录现算，不落盘缓存——周围环境变了还拿旧拼接，会把别人的路径顶掉。
+
+**fail-loud，不静默降级。** 编译失败／认不出编辑树形态→任务失败（build_failed
+族），拒文带编译日志尾与「修你的编辑再触发测量」的出路；测量预算不烧（run_test
+只数实际执行的测量——重建失败没测到数，``failure_stage=rebuild`` 不计数）。
+REJECT 判读「涉 kernel/binary 须确认进栈才可归因」的例外自本刀起退役：进栈由
+构造保证，不再靠判读侧人工确认。
+
+**Step 2 增量：单算子级参考对齐门（:func:`ensure_aligned`）。** kernel/C++ 轮在
+重建成功后、测量子进程前另过数值门——与重建同一任务行、两本账。按 scope 冻结
+的 ``shapes_topn`` 跑两腿：reference 腿用语义参考实现（torch/torch_npu 原生
+等价 API，SKILL.md Step 2 口径——**不是原栈**：csrc 链按构造复现不出原栈，编译
+产物装进包内即覆盖，语义参考才是可复现的对齐锚），candidate 腿调编译进栈后的
+NPU kernel。判据照 skill 原文：Cosine Similarity > 0.999 **或** MAE < dtype
+容差（:data:`_DTYPE_TOLERANCE`，出典 compare-result-analyzer 的
+``_verify_core``）。两腿契约经环境变量传（``ALIGN_LEG``/``ALIGN_OUTPUT``/
+``ALIGN_SHAPES``/``ALIGN_SEED``——同 seed 同 shape 才可比）；candidate 腿注入
+重建环境、reference 腿不注入（语义参考不依赖被测栈）。对齐不过是 fail-loud 的
+先导门：accuracy_mismatch 族（``failure_stage=alignment`` 同样不烧测量预算），
+拒文带最差 shape 的读数与「修编辑重测」的出路。结论落
+``rounds/<i>/alignment.json``（带指纹，幂等：同指纹已有结论不重跑两腿）；两腿
+原始产物 ``alignment_ref.json``/``alignment_cand.json`` 落同目录备查。纯 .py 轮
+与无编辑轮照旧跳过；baseline 不挂门（门量的是候选对语义参考的偏差，基线无编辑
+可指）。作弊边界照录：align_command 与 benchmark_command 同一信任模型（提案给、
+控制面执行、产物可对账），机器不设反作弊——兜底靠审计链，不靠猜疑。
+
+边界（照录）：编辑树与轮 patch 的一致性沿用既有时效绑定口径——重建与盖章同源
+（同一份指纹、同一棵树），指纹口径固有的盲区（干净树测量的 None 章、提交后同轮
+再改码的窗口）原样继承，不在本刀面；服务重启不在本刀面（那是 REDEPLOY 的账）；
+基线侧不注入——两侧仅差新算子产物，口径可控。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from msagent.tuner_orchestrator.executors.base import (
+    ERROR_ACCURACY,
+    ERROR_BUILD,
+    ERROR_CONTRACT,
+    ExecutorDeps,
+)
+
+__all__ = [
+    "ALIGN_LEG_ENV",
+    "ALIGN_OUTPUT_ENV",
+    "ALIGN_SEED",
+    "ALIGN_SEED_ENV",
+    "ALIGN_SHAPES_ENV",
+    "ALIGN_TIMEOUT_SEC",
+    "AUTO_CLASSES",
+    "BUILD_TIMEOUT_SEC",
+    "CLASS_CANN_BUILTIN",
+    "CLASS_PYTHON_LAYER",
+    "CLASS_STANDALONE_ASCENDC",
+    "CLASS_TRITON_KERNEL",
+    "CLASS_VLLM_ASCEND_CSRC",
+    "INSTALL_TIMEOUT_SEC",
+    "MANUAL_CLASSES",
+    "SOC_FAMILY",
+    "EditFacts",
+    "RebuildOutcome",
+    "build_aclnn_argv",
+    "build_ops_pkg_argv",
+    "classify_tree_form",
+    "edit_facts",
+    "ensure_aligned",
+    "ensure_rebuilt",
+    "fresh_files",
+    "jit_clean_argv",
+]
+
+# 五类来源（自 redeploy 抽出的单一矩阵——REDEPLOY 与预量重建两张脸共用）。
+CLASS_PYTHON_LAYER = "python_layer"  # vllm / vllm-ascend 的 .py 改动：重启即生效
+CLASS_TRITON_KERNEL = "triton_kernel"  # vllm-ascend Triton kernel：清 JIT 缓存 + 重启
+CLASS_VLLM_ASCEND_CSRC = "vllm_ascend_csrc"  # vllm-ascend csrc/（AscendC）：增量重编
+CLASS_STANDALONE_ASCENDC = "standalone_ascendc"  # 独立 AscendC 工程（仓外）：打包安装
+CLASS_CANN_BUILTIN = "cann_builtin"  # CANN 内置算子（ops-*）：最重路径
+
+# 自动执行的类（REDEPLOY 面的口径：manual 两类只 dry-run——见模块 docstring，预量
+# 重建面对这两类同样自动执行，隔离安装收敛了风险）
+AUTO_CLASSES = frozenset(
+    {CLASS_PYTHON_LAYER, CLASS_TRITON_KERNEL, CLASS_VLLM_ASCEND_CSRC}
+)
+MANUAL_CLASSES = frozenset({CLASS_STANDALONE_ASCENDC, CLASS_CANN_BUILTIN})
+
+# 芯片代际（e2e_config 的 soc）→ 编译架构（build_aclnn.sh / build.sh 的 --soc）。
+# **同一块芯片各仓叫法不同**：配置里是代际（a2/a3），编译脚本要家族级名
+# （ascend910b）。拿错的表现不是报错，是工具按默认代际编译出一份装不上的包。
+# 未知代际不猜，列出已知映射交人工（与 redeploy 同款纪律）。
+SOC_FAMILY: dict[str, str] = {
+    "a2": "ascend910b",
+    "a3": "ascend910_93",
+    "310p": "ascend310p",
+}
+
+# 重建与安装各自的超时：编译链自带（不挤占测量的 1800s——派发层对任务的超时是
+# 事后判，总口径须把这段算进去，见 run_test._build_task）
+BUILD_TIMEOUT_SEC = 1800.0
+INSTALL_TIMEOUT_SEC = 300.0
+
+# fresh_files 的扫描护栏：site-packages 一类根目录可能非常大，超限即停（该层
+# 验证会如实判失败，而不是无限扫下去）
+MAX_SCAN_ENTRIES = 20000
+
+# 隔离安装目录名（轮产物目录下；回退＝删目录，不碰全局 opp/vendors）
+_OPP_INSTALL_DIR = "rebuild-opp"
+
+# 对齐腿各自的超时：shape_topn 是 top 几个 shape 的点测，900s 足够宽。与
+# BUILD_TIMEOUT_SEC 同一族纪律——任务总超时须把它算进去（accuracy 9000 /
+# perf 7200，见 run_test._build_task）
+ALIGN_TIMEOUT_SEC = 900.0
+
+# 两腿同 seed：随机张量的生成起点一致才可比（skill golden 流「固定 seed」同款
+# 纪律）。取常量而非随指纹变——重跑同一轮不因 seed 漂移两腿各自对不上
+ALIGN_SEED = 20261103
+
+# 对齐腿契约的环境变量（命令本体经 scope 冻结的 align_command 传入，参数走
+# 环境不走命令行——shape 清单是嵌套 JSON，拼进命令行是引号地狱）
+ALIGN_LEG_ENV = "ALIGN_LEG"  # reference | candidate：腿身份
+ALIGN_OUTPUT_ENV = "ALIGN_OUTPUT"  # 本腿落盘 JSON 的路径
+ALIGN_SHAPES_ENV = "ALIGN_SHAPES"  # scope 冻结的 shapes_topn（JSON 原样）
+ALIGN_SEED_ENV = "ALIGN_SEED"  # 随机张量 seed（两腿同值）
+
+# 判据容差按输出 dtype 取（atol 供 MAE 判据）。出典（atol 列逐值同源）：
+# skills/accuracy/compare-result-analyzer/scripts/_verify_core.py:574-579 的
+# _DTYPE_TOLERANCE（原文 (atol, rtol) 成对——rtol 服侍 allclose 式判读，本门
+# 的 Cosine/MAE 两元判据只消费 atol，故只取该列）；operator-accuracy-suite-
+# generator 的 FALLBACK_DTYPE_TOLERANCE 同值同构。skill 判据原文（SKILL.md:126
+# / e2e-accuracy-verify.md:29）：Cosine Similarity > 0.999 或 MAE < 1e-4——
+# 「1e-4」即 float32 行的 atol，dtype 自适应即按本表取
+_DTYPE_TOLERANCE: dict[str, float] = {
+    "torch.float64": 1e-9,
+    "torch.float32": 1e-4,
+    "torch.float16": 1e-3,
+    "torch.bfloat16": 5e-3,
+}
+
+# 腿没报 dtype（或报了表外串）时的容差回落：skill 原文的字面值 1e-4
+# （generator 的 FALLBACK 同值）
+_DEFAULT_ALIGN_ATOL = 1e-4
+
+
+# ------------------------------------------------------------ 命令矩阵
+
+
+def build_aclnn_argv(repo: str, arch: str) -> list[str]:
+    """csrc 增量重编的命令行（cwd 为 vllm-ascend 仓根；产物自动装进包内）。"""
+    return ["bash", f"{repo}/csrc/build_aclnn.sh", repo, arch]
+
+
+def build_ops_pkg_argv(op: str, arch: str) -> list[str]:
+    """ops-* / 独立工程出单算子 .run 包的命令行（cwd 为仓根）。"""
+    return ["bash", "build.sh", "--pkg", f"--soc={arch}", f"--ops={op}"]
+
+
+def jit_clean_argv() -> list[str]:
+    """清 Triton-Ascend JIT 缓存的命令行（REDEPLOY 面 triton 类使用）。
+
+    预量重建面不触发它：triton kernel 是 .py 触面，按触面判据走 python_only
+    跳过——矩阵里保留这条命令是抽取保真（单一实现，两张脸各取所需）。
+    """
+    return [
+        "python3",
+        "<skill>/vllm-operator-e2e-test/scripts/check_triton_cache.py",
+        "--clean",
+        "--yes",
+    ]
+
+
+def classify_tree_form(tree: Path | str) -> tuple[str, Path]:
+    """入：``tree`` 编辑树路径。出：``(编译链路类别, 命中的仓根)``；认不出类别为空串。
+
+    判据是 git 与目录形态的事实，不是路径约定（与 redeploy 判独立工程的
+    ``_is_standalone_project`` 同一条纪律）：根下有 ``csrc/build_aclnn.sh`` 即
+    vllm-ascend 形态；有 ``build.sh`` 且含 ``op_host/`` 即算子包形态（``ops-``
+    前缀分内置/独立——两条的命令矩阵同型，差别只在仓的形态）。向上找的过程里
+    撞到 ``.git`` 或 ``csrc/`` 即止：那是另一种形态的仓根，再往上就出工程了。
+    """
+    root = Path(tree)
+    while root != root.parent:
+        if (root / "csrc" / "build_aclnn.sh").is_file():
+            return CLASS_VLLM_ASCEND_CSRC, root
+        if (root / "build.sh").is_file() and (root / "op_host").is_dir():
+            if root.name.startswith("ops-"):
+                return CLASS_CANN_BUILTIN, root
+            return CLASS_STANDALONE_ASCENDC, root
+        if (root / ".git").exists() or (root / "csrc").is_dir():
+            return "", Path(tree)
+        root = root.parent
+    return "", Path(tree)
+
+
+def fresh_files(roots: list[Path], name_part: str, since_ts: float) -> list[Path]:
+    """在若干根目录下找 mtime 不早于 ``since_ts`` 且路径含 ``name_part`` 的文件。
+
+    入：``roots`` 待扫根目录（不存在的跳过）、``name_part`` 路径须包含的算子名、
+    ``since_ts`` 时间下限（编译起点时刻）。出：命中的文件列表。
+
+    扫描带护栏上限：site-packages 一类根目录可能非常大，超限即停——该层验证
+    会如实判空（观测不到即不通过），而不是无限扫下去。
+    """
+    found: list[Path] = []
+    scanned = 0
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in root.rglob("*"):
+            scanned += 1
+            if scanned > MAX_SCAN_ENTRIES:
+                return found
+            try:
+                if path.is_file() and path.stat().st_mtime >= since_ts:
+                    if name_part in str(path):
+                        found.append(path)
+            except OSError:
+                continue
+    return found
+
+
+# ------------------------------------------------------------ 编辑事实
+
+
+@dataclass
+class EditFacts:
+    """一次测量要归属的那份编辑的事实。
+
+    ``fingerprint`` 与测量执行器盖章用同一个值（同源同算法，见 :func:`edit_facts`）；
+    ``tree`` 为编辑落点（轮记录的 tree 或工作树选树的结果）；``touched`` 为触面
+    文件（diff 头的 b/ 侧＋未入 diff 的新增文件）——重建与否按它判；``source``
+    记录事实来自轮产物（round）还是工作树现抄（worktree）。
+    """
+
+    fingerprint: str | None = None
+    tree: str = ""
+    touched: list[str] = field(default_factory=list)
+    source: str = ""
+
+
+# git 统一 diff 的文件头（b/ 侧即修改/新增/重命名后磁盘上的路径；删除文件的
+# b/ 侧与 a/ 同路径）
+_DIFF_HEADER_RE = re.compile(r"^diff --git a/(.+) b/(.+)$")
+
+
+def _diff_touched(diff_text: str) -> list[str]:
+    """入：``diff_text`` 统一 diff 全文。出：触面文件清单（按文件头逐个取）。"""
+    files: list[str] = []
+    for line in diff_text.splitlines():
+        if not line.startswith("diff --git "):
+            continue
+        body = line[len("diff --git ") :]
+        if body.startswith('"'):
+            # 路径带空格等特殊字符时 git 给整段加引号（C 方言）：取最后一段引
+            # 号内的 b/ 侧
+            quoted = re.findall(r'"([^"]*)"', body)
+            if quoted:
+                name = quoted[-1]
+                files.append(name[2:] if name.startswith("b/") else name)
+                continue
+        match = _DIFF_HEADER_RE.match(line)
+        if match:
+            files.append(match.group(2))
+    return files
+
+
+def _json_or(path: Path) -> Any:
+    """入：``path`` JSON 文件。出：解析结果；不可读或非 JSON 时为 None。"""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def edit_facts(deps: ExecutorDeps, round_dir: Path | str) -> EditFacts:
+    """出：本次测量要归属的编辑事实（指纹与执行器盖章同源同值）。
+
+    双源与 perf/accuracy 盖章的回落同一顺序：先读轮产物（提交后的机器通道：
+    ``patch.diff``＋``edit.json``），patch 缺席再从工作树现抄（run_test 的会话内
+    通道：选树→生 diff）——两处的指纹值按构造相等（``om.edit_fingerprint`` 同入
+    同算法），盖章与重建判定不会各说各话。
+    """
+    base = Path(round_dir)
+    try:
+        diff = (base / "patch.diff").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        diff = None
+    if diff is not None:
+        from msagent.tuner_orchestrator.phases import op_machine as om
+
+        edit = _json_or(base / "edit.json")
+        edit = edit if isinstance(edit, dict) else {}
+        untracked = [str(name) for name in edit.get("untracked_not_in_diff") or []]
+        return EditFacts(
+            fingerprint=om.edit_fingerprint(diff, untracked),
+            tree=str(edit.get("tree") or ""),
+            touched=_diff_touched(diff) + untracked,
+            source="round",
+        )
+    from msagent.tuner_orchestrator.executors import patch as pt
+
+    tree, _note = pt.resolve_edit_tree(deps)
+    if not tree:
+        return EditFacts(source="worktree")
+    generated = pt.generate_diff(deps, tree)
+    if not generated.ok:
+        return EditFacts(source="worktree")
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    return EditFacts(
+        fingerprint=om.edit_fingerprint(generated.diff, generated.untracked),
+        tree=tree,
+        touched=_diff_touched(generated.diff) + list(generated.untracked or []),
+        source="worktree",
+    )
+
+
+# ------------------------------------------------------------ 重建环
+
+
+@dataclass
+class RebuildOutcome:
+    """一次预量重建的结果（测量执行器把它并进任务结果）。
+
+    ``ok`` 为假时 ``error``/``error_class`` 是拒文（带编译日志尾与出路），
+    ``metrics`` 带 ``measured=False``＋``failure_stage=rebuild``（run_test 据此
+    不烧测量预算）；为真时 ``env`` 是测量子进程要前置注入的环境变量（ops 链；
+    csrc/跳过为 None——产物装在包内，运行时自 prepend），``metrics`` 带
+    rebuilt / rebuild_class / install_path / rebuild_skip_reason。
+    """
+
+    ok: bool
+    error: str = ""
+    error_class: str = ERROR_BUILD
+    env: dict[str, str] | None = None
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+
+def _fail(
+    error: str, *, error_class: str = ERROR_BUILD, **metrics: Any
+) -> RebuildOutcome:
+    """出：失败结果（统一带 measured=False＋failure_stage=rebuild 供预算判据收窄）。"""
+    return RebuildOutcome(
+        ok=False,
+        error=error,
+        error_class=error_class,
+        metrics={"measured": False, "failure_stage": "rebuild", **metrics},
+    )
+
+
+def _append_log(path: Path, text: str) -> None:
+    """追加一段过程账到 ``rebuild.log``（目录不存在则建）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def _log_command(
+    path: Path, argv: list[str], result: Any, *, stage: str
+) -> None:
+    """把一条编译/安装命令连同输出尾记进过程账。"""
+    tail = (result.stderr or result.stdout or "").strip()[-2000:]
+    _append_log(
+        path,
+        f"[{stage}] $ {' '.join(str(item) for item in argv)}\n"
+        f"[exit {result.returncode}]\n{tail}\n\n",
+    )
+
+
+def _vendor_dirs(install_path: str | Path | None) -> list[Path]:
+    """入：隔离安装目录。出：其下 ``vendors/<vendor>_<lib>`` 目录清单。"""
+    if not install_path:
+        return []
+    vendors = Path(install_path) / "vendors"
+    if not vendors.is_dir():
+        return []
+    return [path for path in sorted(vendors.iterdir()) if path.is_dir()]
+
+
+def _opp_env(install_path: str | Path | None) -> dict[str, str] | None:
+    """入：隔离安装目录（现装或 stamp 记录的）。出：测量子进程的前置注入环境。
+
+    ``ASCEND_CUSTOM_OPP_PATH`` 前置（自定义算子包优先级高于内置，同名 OpType
+    可覆盖）＋ ``LD_LIBRARY_PATH`` 前置（单算子 aclnn 还需 op_api 动态库路径）
+    ——与 skill 档 cann-ops.md 的注入同款。与既有值的拼接每次现算：注入值落在
+    stamp 里缓存，周围环境变了会把别人的路径顶掉。无 vendors 目录（csrc 链/
+    未安装）为 None。
+    """
+    dirs = _vendor_dirs(install_path)
+    if not dirs:
+        return None
+    opp = ":".join(str(item) for item in dirs)
+    existing_opp = os.environ.get("ASCEND_CUSTOM_OPP_PATH") or ""
+    lib = ":".join(str(item / "op_api" / "lib") for item in dirs)
+    existing_lib = os.environ.get("LD_LIBRARY_PATH") or ""
+    return {
+        "ASCEND_CUSTOM_OPP_PATH": f"{opp}:{existing_opp}" if existing_opp else opp,
+        "LD_LIBRARY_PATH": f"{lib}:{existing_lib}" if existing_lib else lib,
+    }
+
+
+def _fresh_run_file(tree: Path, since_ts: float) -> Path | None:
+    """出：``build_out`` 下 mtime 不早于 ``since_ts`` 的最新 .run 产物；无则 None。"""
+    build_out = tree / "build_out"
+    if not build_out.is_dir():
+        return None
+    newest: tuple[Path, float] | None = None
+    for path in build_out.glob("*.run"):
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if mtime >= since_ts and (newest is None or mtime > newest[1]):
+            newest = (path, mtime)
+    return newest[0] if newest else None
+
+
+def ensure_rebuilt(
+    deps: ExecutorDeps,
+    round_dir: Path | str,
+    *,
+    facts: EditFacts,
+    op: str,
+    soc: str = "",
+) -> RebuildOutcome:
+    """把 ``facts`` 指认的编辑编译进栈，出测量可用的注入环境与记账。
+
+    入：``deps``、``round_dir`` 轮产物目录（stamp/日志/隔离安装的落点）、
+    ``facts`` 编辑事实（:func:`edit_facts`）、``op`` 算子名（csrc 新鲜度扫描与
+    ``--ops`` 目标）、``soc`` 芯片代际（缺省回落配置解析的 resolved）。出：
+    :class:`RebuildOutcome`。
+
+    判定顺序即拒收顺序：无可归属编辑→跳过（与盖章的 None 同一语义：无从归属按
+    未测处理，测量照跑——基线/无编辑轮的读数仍有意义）；全 .py 触面→跳过
+    （python_only：新进程即生效）；其余认不出树形态→拒（读数不能按新栈归属，
+    拒文指路）。同指纹且产物在→跳过重建（stamp 幂等）。
+    """
+    base = Path(round_dir)
+    if facts.fingerprint is None:
+        return RebuildOutcome(
+            ok=True,
+            metrics={"rebuilt": False, "rebuild_skip_reason": "no_edit"},
+        )
+    if not facts.touched:
+        return _fail(
+            f"轮产物 patch.diff 有指纹而触面解析为空（{base / 'patch.diff'} 无"
+            " diff --git 文件头）——重建与否判不了，读数不能按新栈归属。核对轮"
+            "产物的 patch 形态后重派",
+            error_class=ERROR_CONTRACT,
+        )
+    if all(name.endswith(".py") for name in facts.touched):
+        return RebuildOutcome(
+            ok=True,
+            metrics={"rebuilt": False, "rebuild_skip_reason": "python_only"},
+        )
+    non_py = [name for name in facts.touched if not name.endswith(".py")]
+    diagnostics = {"rebuild_touched_non_py": non_py[:5]}
+    tree = Path(facts.tree) if facts.tree else None
+    if tree is None or not tree.is_dir():
+        return _fail(
+            f"编辑触面含非 .py 文件（{'、'.join(non_py[:5])}），须先编译进栈才能"
+            "测量，而编辑树定位不到（轮产物 edit.json 缺 tree 键、或该目录不在）"
+            "——读数不能按新栈归属。核对编辑落点后重提",
+            error_class=ERROR_CONTRACT,
+            **diagnostics,
+        )
+    cls, root = classify_tree_form(tree)
+    if not cls:
+        return _fail(
+            f"编辑树 {tree} 认不出编译形态（根下既无 csrc/build_aclnn.sh、也无 "
+            f"build.sh＋op_host）——非 .py 触面（{'、'.join(non_py[:5])}）无从"
+            "编译，读数不能按新栈归属。把改动落进可编译的工程（vllm-ascend "
+            "csrc / ops-* / 独立 AscendC）再触发测量",
+            error_class=ERROR_CONTRACT,
+            rebuild_class="",
+            **diagnostics,
+        )
+
+    soc = str(soc or "").strip()
+    if not soc:
+        resolved = _json_or(deps.run_dir / "baseline" / "resolved.json")
+        soc = str((resolved or {}).get("soc") or "").strip() if resolved else ""
+    arch = SOC_FAMILY.get(soc, "")
+    if not arch:
+        known = "、".join(f"{key}→{value}" for key, value in SOC_FAMILY.items())
+        return _fail(
+            f"芯片代际 {soc!r} 换算不出编译架构（已知映射：{known}）——同一块"
+            "芯片各仓叫法不同，拿错会静默按默认代际编译出装不上的包，不猜。请在"
+            " e2e_config.yaml 写明 soc（按已知映射）后重跑",
+            error_class=ERROR_CONTRACT,
+            rebuild_class=cls,
+        )
+
+    log_path = base / "rebuild.log"
+    stamp_path = base / "rebuild_stamp.json"
+    stamp = _json_or(stamp_path)
+    if (
+        isinstance(stamp, dict)
+        and stamp.get("fingerprint") == facts.fingerprint
+        and stamp.get("class") == cls
+        and all(Path(item).exists() for item in stamp.get("artifacts") or [])
+    ):
+        # 同指纹且产物在：跳过重建（EV-1 重派/同轮双通道复测零重复编译）。注入
+        # 环境按安装目录现取——stamp 只记路径不记环境值
+        install_path = stamp.get("install_path")
+        metrics: dict[str, Any] = {
+            "rebuilt": False,
+            "rebuild_skip_reason": "fresh_stamp",
+            "rebuild_class": cls,
+        }
+        if install_path:
+            metrics["install_path"] = str(install_path)
+        _append_log(log_path, f"[skip] 指纹一致且产物在，跳过重建（class={cls}）\n\n")
+        return RebuildOutcome(ok=True, env=_opp_env(install_path), metrics=metrics)
+
+    base.mkdir(parents=True, exist_ok=True)
+    started = time.time()
+    if cls == CLASS_VLLM_ASCEND_CSRC:
+        argv = build_aclnn_argv(str(root), arch)
+        build = deps.scripts.run_command(
+            argv, cwd=root, timeout_sec=BUILD_TIMEOUT_SEC
+        )
+        _log_command(log_path, argv, build, stage="build_aclnn")
+        if not build.ok:
+            return _fail(
+                f"csrc 增量重编失败：{build.error_summary()}——读数不能按新栈"
+                f"归属。修你的编辑（按上方日志尾，完整日志 {base / 'rebuild.log'}）"
+                "再触发测量；环境缺件则交人工",
+                rebuild_class=cls,
+                rebuild_failed_stage="build_aclnn",
+            )
+        roots = [
+            root / "csrc",
+            root / "build",
+            root / "vllm_ascend" / "_cann_ops_custom",
+        ]
+        fresh = fresh_files(roots, op, started)
+        if not fresh:
+            return _fail(
+                f"csrc 重编退出码 0 但产物不新鲜（扫描 {'、'.join(str(item) for item in roots)} "
+                f"中 mtime≥编译起点且路径含 {op!r} 的文件为零个）——编译判了无"
+                f"改动，读数还是旧栈的。确认改动真的落在 {root}（增量编译只认"
+                "源码树里的改动；非代码文件的非 .py 触面也会走到这里）",
+                rebuild_class=cls,
+                rebuild_failed_stage="verify_artifacts",
+            )
+        artifacts = fresh[:20]
+        install_path: str | None = None
+        env = None
+    else:  # cann_builtin / standalone_ascendc：同一条 build.sh --pkg 链
+        argv = build_ops_pkg_argv(op, arch)
+        build = deps.scripts.run_command(
+            argv, cwd=root, timeout_sec=BUILD_TIMEOUT_SEC
+        )
+        _log_command(log_path, argv, build, stage="build_ops_pkg")
+        if not build.ok:
+            return _fail(
+                f"算子包编译失败：{build.error_summary()}——读数不能按新栈归属。"
+                f"修你的编辑（按上方日志尾，完整日志 {base / 'rebuild.log'}）再"
+                "触发测量；环境缺件则交人工",
+                rebuild_class=cls,
+                rebuild_failed_stage="build_ops_pkg",
+            )
+        run_file = _fresh_run_file(root, started)
+        if run_file is None:
+            return _fail(
+                f"build.sh 退出码 0 但 {root / 'build_out'} 无新 .run 产物——"
+                "产物在、新鲜度不在，读数不能按新栈归属。核对 build_out 与编译"
+                "日志后重派",
+                rebuild_class=cls,
+                rebuild_failed_stage="verify_artifacts",
+            )
+        # 隔离安装目录是上一个指纹的产物：重装前清掉（.run 包不支持卸载，而本
+        # 目录是本 run 自建的，删了只影响旧指纹的复用——那正是要废弃的）
+        install_dir = base / _OPP_INSTALL_DIR
+        if install_dir.exists():
+            shutil.rmtree(install_dir, ignore_errors=True)
+        install_argv = ["bash", str(run_file), f"--install-path={install_dir}"]
+        install = deps.scripts.run_command(
+            install_argv, cwd=root, timeout_sec=INSTALL_TIMEOUT_SEC
+        )
+        _log_command(log_path, install_argv, install, stage="install_pkg")
+        if not install.ok:
+            return _fail(
+                f"算子包隔离安装失败：{install.error_summary()}——读数不能按新栈"
+                f"归属。完整日志 {base / 'rebuild.log'}；重装前先核对"
+                f" {install_dir} 的现场",
+                rebuild_class=cls,
+                rebuild_failed_stage="install_pkg",
+            )
+        vendors = _vendor_dirs(install_dir)
+        if not vendors:
+            return _fail(
+                f"安装完成但 {install_dir} 下无 vendors/<vendor>_<lib> 目录——"
+                "注入无从指起，读数不能按新栈归属。核对 .run 包的安装布局后重派",
+                rebuild_class=cls,
+                rebuild_failed_stage="verify_install",
+            )
+        env = _opp_env(install_dir)
+        install_path = str(install_dir)
+        artifacts = vendors
+
+    stamp_payload = {
+        "fingerprint": facts.fingerprint,
+        "class": cls,
+        "op": op,
+        "install_path": install_path,
+        "artifacts": [str(item) for item in artifacts],
+        "built_at": time.time(),
+        "source": facts.source,
+    }
+    stamp_path.write_text(
+        json.dumps(stamp_payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    lines = ["[done] 产物："]
+    for item in artifacts[:20]:
+        try:
+            lines.append(f"  {item}（mtime {time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(item.stat().st_mtime))}）")
+        except OSError:
+            lines.append(f"  {item}（mtime 取不到）")
+    if install_path:
+        lines.append(f"安装：{install_path}")
+    _append_log(log_path, "\n".join(lines) + "\n\n")
+    metrics = {"rebuilt": True, "rebuild_class": cls}
+    if install_path:
+        metrics["install_path"] = install_path
+    return RebuildOutcome(ok=True, env=env, metrics=metrics)
+
+
+# ------------------------------------------------------------ 参考对齐门
+
+
+def _alignment_fail(
+    error: str, *, error_class: str = ERROR_ACCURACY, **metrics: Any
+) -> RebuildOutcome:
+    """出：对齐门的失败结果（统一带 measured=False＋failure_stage=alignment）。"""
+    return RebuildOutcome(
+        ok=False,
+        error=error,
+        error_class=error_class,
+        metrics={"measured": False, "failure_stage": "alignment", **metrics},
+    )
+
+
+def _flatten(values: Any) -> list[float]:
+    """腿产物里的输出张量（嵌套 JSON 数组/标量）→ 平铺的 float 列表。"""
+    if isinstance(values, bool) or values is None:
+        return []
+    if isinstance(values, (int, float)):
+        return [float(values)]
+    if isinstance(values, list):
+        flat: list[float] = []
+        for item in values:
+            flat.extend(_flatten(item))
+        return flat
+    return []
+
+
+def _compare_output(ref: Any, cand: Any, dtype: str) -> dict[str, Any]:
+    """一对输出张量的对齐读数：cosine／MAE／NaN/Inf 位型，容差按 dtype 取。
+
+    判据照 skill 原文：``cosine > 0.999 或 mae < atol(dtype)``——**或**不是
+    「且」（SKILL.md:126）：幅值大的输出 MAE 天然松、cosine 补形状一致性，
+    两条路各救一半的合法数值噪声。NaN/Inf 位型是独立先决：两边非有限位的
+    **位置**须逐位一致（都干净、或脏在同一处），有限位上才算 cosine/MAE——
+    一边 NaN 一边不是，数值比较没有意义。
+    """
+    ref_flat = _flatten(ref)
+    cand_flat = _flatten(cand)
+    atol = _DTYPE_TOLERANCE.get(str(dtype or ""))
+    if atol is None:
+        atol = _DEFAULT_ALIGN_ATOL
+    report: dict[str, Any] = {"atol": atol}
+    if len(ref_flat) != len(cand_flat):
+        report.update(
+            passed=False,
+            reason="output_arity",
+            ref_n=len(ref_flat),
+            cand_n=len(cand_flat),
+        )
+        return report
+    ref_bad = {i for i, v in enumerate(ref_flat) if not math.isfinite(v)}
+    cand_bad = {i for i, v in enumerate(cand_flat) if not math.isfinite(v)}
+    report["nan_inf_match"] = ref_bad == cand_bad
+    report["nonfinite"] = len(ref_bad)
+    finite = [
+        i for i in range(len(ref_flat)) if i not in ref_bad and i not in cand_bad
+    ]
+    report["finite_n"] = len(finite)
+    cosine: float | None = None
+    mae: float | None = None
+    if finite:
+        dot = sum(ref_flat[i] * cand_flat[i] for i in finite)
+        norm_ref = math.sqrt(sum(ref_flat[i] ** 2 for i in finite))
+        norm_cand = math.sqrt(sum(cand_flat[i] ** 2 for i in finite))
+        if norm_ref > 0.0 and norm_cand > 0.0:
+            cosine = dot / (norm_ref * norm_cand)
+        mae = sum(abs(ref_flat[i] - cand_flat[i]) for i in finite) / len(finite)
+    report["cosine"] = cosine
+    report["mae"] = mae
+    report["passed"] = report["nan_inf_match"] and (
+        (cosine is not None and cosine > 0.999) or (mae is not None and mae < atol)
+    )
+    return report
+
+
+def _run_align_leg(
+    deps: ExecutorDeps,
+    argv: list[str],
+    *,
+    leg: str,
+    output_path: Path,
+    shapes_json: str,
+    base_env: dict[str, str] | None,
+    cwd: str | None,
+    log_path: Path,
+) -> tuple[Any, str, str]:
+    """跑一条对齐腿并回读其 ``ALIGN_OUTPUT`` JSON。
+
+    出：``(产物, 失败摘要, 失败类)``——产物为解析后的 JSON（腿没落盘或落了
+    非 JSON 时为 None）；失败类 ``command``（退出码非 0／超时——量具或环境面）
+    或 ``output``（退出码 0 但没守 ALIGN_OUTPUT 契约）。过程账进 rebuild.log。
+    """
+    env = dict(base_env) if base_env else dict(os.environ)
+    env.update(
+        {
+            ALIGN_LEG_ENV: leg,
+            ALIGN_OUTPUT_ENV: str(output_path),
+            ALIGN_SHAPES_ENV: shapes_json,
+            ALIGN_SEED_ENV: str(ALIGN_SEED),
+        }
+    )
+    result = deps.scripts.run_command(
+        argv, cwd=cwd, env=env, timeout_sec=ALIGN_TIMEOUT_SEC
+    )
+    _log_command(log_path, argv, result, stage=f"align_{leg}")
+    if not result.ok:
+        return None, result.error_summary(), "command"
+    doc = _json_or(output_path)
+    if not isinstance(doc, dict):
+        tail = (result.stderr or result.stdout or "").strip()[-400:]
+        return (
+            None,
+            f"退出码 0 但 {output_path.name} 缺席或不是 JSON 对象"
+            + (f"（输出尾：{tail}）" if tail else ""),
+            "output",
+        )
+    return doc, "", ""
+
+
+def ensure_aligned(
+    deps: ExecutorDeps,
+    round_dir: Path | str,
+    *,
+    facts: EditFacts,
+    op: str,
+    scope: dict[str, Any] | None,
+    ref_env: dict[str, str] | None,
+    cand_env: dict[str, str] | None,
+    cwd: str | None = None,
+) -> RebuildOutcome:
+    """kernel/C++ 轮测量前的数值门：候选栈对语义参考实现逐 shape 对齐。
+
+    入：``deps``、``round_dir`` 轮产物目录（腿产物/结论的落点）、``facts``
+    编辑事实（与 :func:`ensure_rebuilt` 同一份——跳过判定同构）、``op`` 算子名、
+    ``scope`` 基线冻下的口径（取 ``shapes_topn`` 与 ``align_command``）、
+    ``ref_env``/``cand_env`` 两腿的基础环境（测量执行器用 ``_device_env`` 构好
+    传入：reference 腿不注入重建环境、candidate 腿注入）、``cwd`` 腿的工作目录。
+    出：:class:`RebuildOutcome`。
+
+    **挂点在 ensure_rebuilt 成功之后、测量子进程之前**（调用方顺序即任务行顺
+    序：重建→对齐→测量）。跳过判定与重建同构：无可归属编辑、纯 .py 触面照旧
+    跳过（数值验证走既有 op.accuracy 路径）。同指纹且 alignment.json 在→跳过
+    两腿（幂等：EV-1 重派不重跑数值）。scope 缺席／shape 空／无 align_command
+    →fail-loud 拒收指路（先跑基线／重提 op.plan 补口径）。
+
+    腿产物契约（align_command 须遵守，经环境变量告知）：读 ``ALIGN_LEG`` 知腿
+    身份、按 ``ALIGN_SHAPES``（scope 的 shapes_topn 原样）逐 shape 生成同 seed
+    （``ALIGN_SEED``）的随机输入、把各 shape 的输出张量以
+    ``{"results": [{"shape": …, "dtype": …, "outputs": [嵌套数值数组]}]}``
+    写到 ``ALIGN_OUTPUT``。reference 腿用 torch/torch_npu 原生等价实现算参考值，
+    candidate 腿调被测 kernel。
+    """
+    base = Path(round_dir)
+    if facts.fingerprint is None:
+        return RebuildOutcome(
+            ok=True, metrics={"aligned": False, "alignment_skip_reason": "no_edit"}
+        )
+    if all(name.endswith(".py") for name in facts.touched):
+        return RebuildOutcome(
+            ok=True,
+            metrics={"aligned": False, "alignment_skip_reason": "python_only"},
+        )
+    record_path = base / "alignment.json"
+    record = _json_or(record_path)
+    if isinstance(record, dict) and record.get("fingerprint") == facts.fingerprint:
+        # 同指纹已有结论：不重跑两腿（alignment.json 只在通过时落盘，在即结论）
+        _append_log(
+            base / "rebuild.log", "[skip] 对齐结论在（指纹一致），跳过两腿\n\n"
+        )
+        return RebuildOutcome(
+            ok=True,
+            metrics={"aligned": True, "alignment_skip_reason": "fresh_alignment"},
+        )
+    if scope is None:
+        return _alignment_fail(
+            f"对齐门要 scope 冻结的 shapes_topn 与 align_command，而 scope.json 读不到"
+            f"（{base.parent.parent / 'scope.json'}）——先跑 op.baseline 把口径冻进"
+            " scope 后重派",
+            error_class=ERROR_CONTRACT,
+        )
+    shapes = scope.get("shapes_topn")
+    if not isinstance(shapes, list) or not shapes:
+        return _alignment_fail(
+            "scope 冻结的 shapes_topn 缺席或为空——对齐没有可比的 shape 面（门的"
+            " shape 与归因同源：无 shape 即无对齐，不设默认/烟测 shape 顶账）。重跑"
+            " op.baseline 把归因实际调用的 shape 冻进 scope 后重派",
+            error_class=ERROR_CONTRACT,
+        )
+    command = scope.get("align_command")
+    if command is None or command == "" or command == []:
+        return _alignment_fail(
+            "kernel/C++ 触面的测量须过参考对齐门，而 scope.json 无 align_command"
+            "——数值门没有命令可跑。重提 op.plan 补上 align_command（两腿契约：读"
+            " ALIGN_LEG/ALIGN_OUTPUT/ALIGN_SHAPES/ALIGN_SEED 环境变量；reference 腿"
+            " 用 torch/torch_npu 原生等价实现，candidate 腿调被测 kernel；把各 shape"
+            " 的输出张量以 JSON 写到 ALIGN_OUTPUT）——控制面会拨回重测基线把新口径"
+            " 冻进 scope",
+            error_class=ERROR_CONTRACT,
+        )
+    if isinstance(command, str):
+        argv = ["bash", "-c", command]
+    elif isinstance(command, list) and command:
+        argv = [str(item) for item in command]
+    else:
+        return _alignment_fail(
+            f"scope 冻结的 align_command 形态认不出（{command!r}）——须为命令行字符"
+            "串或字符串列表。重提 op.plan 修正后重派",
+            error_class=ERROR_CONTRACT,
+        )
+
+    base.mkdir(parents=True, exist_ok=True)
+    shapes_json = json.dumps(shapes, ensure_ascii=False)
+    ref_path = base / "alignment_ref.json"
+    cand_path = base / "alignment_cand.json"
+    for stale in (ref_path, cand_path):
+        # 旧指纹的腿产物按新指纹作废：不清会让「腿没写输出」的拒收漏判——腿读不
+        # 到输出会自建，但旧文件在就把上一轮的数当本轮的比了
+        if stale.exists():
+            stale.unlink()
+    log_path = base / "rebuild.log"
+    for leg, output_path, base_env in (
+        ("reference", ref_path, ref_env),
+        ("candidate", cand_path, cand_env),
+    ):
+        doc, error, kind = _run_align_leg(
+            deps,
+            argv,
+            leg=leg,
+            output_path=output_path,
+            shapes_json=shapes_json,
+            base_env=base_env,
+            cwd=cwd,
+            log_path=log_path,
+        )
+        if doc is None:
+            # 腿崩＝量具/环境面（与基准命令跑不动同族，归连败账）；没守输出契约
+            # ＝提案的 harness 没实现两腿接口——两条的修法不同，分开报
+            return _alignment_fail(
+                f"参考对齐 {leg} 腿没跑成：{error}——读数没有数值门背书，不能按"
+                f"新栈归属。完整过程账 {log_path}；修 align_command（或其调用的"
+                " harness/环境）后重测",
+                error_class=ERROR_BUILD if kind == "command" else ERROR_CONTRACT,
+                alignment_failed_stage=f"{leg}_leg",
+            )
+        if leg == "reference":
+            ref_doc: Any = doc
+        else:
+            cand_doc: Any = doc
+
+    ref_results = ref_doc.get("results")
+    cand_results = cand_doc.get("results")
+    for name, results in (("reference", ref_results), ("candidate", cand_results)):
+        if not isinstance(results, list) or not results:
+            return _alignment_fail(
+                f"{name} 腿产物的 results 缺席或为空（ALIGN_OUTPUT 契约要每 shape "
+                "一行：shape/dtype/outputs）——数值门读不到可比的输出。修 "
+                "align_command 的落盘形态后重测",
+                error_class=ERROR_CONTRACT,
+                alignment_failed_stage=f"{name}_leg",
+            )
+    if len(ref_results) != len(cand_results):
+        return _alignment_fail(
+            f"两腿的 results 行数不一致（reference {len(ref_results)} 行、"
+            f"candidate {len(cand_results)} 行）——同 ALIGN_SHAPES 同 seed 跑出来"
+            "的行数必一致，不一致说明 harness 没按契约迭代 shape 清单。修 "
+            "align_command 后重测",
+            error_class=ERROR_CONTRACT,
+            alignment_failed_stage="compare",
+        )
+
+    shape_reports: list[dict[str, Any]] = []
+    for index, (ref_row, cand_row) in enumerate(zip(ref_results, cand_results)):
+        ref_row = ref_row if isinstance(ref_row, dict) else {}
+        cand_row = cand_row if isinstance(cand_row, dict) else {}
+        shape = str(ref_row.get("shape") or cand_row.get("shape") or f"#{index}")
+        if str(ref_row.get("shape")) != str(cand_row.get("shape")):
+            return _alignment_fail(
+                f"两腿第 {index} 行的 shape 不一致（reference 报 {ref_row.get('shape')!r}、"
+                f"candidate 报 {cand_row.get('shape')!r}）——同 ALIGN_SHAPES 跑出来"
+                "的 shape 清单必一致。修 align_command 后重测",
+                error_class=ERROR_CONTRACT,
+                alignment_failed_stage="compare",
+            )
+        ref_outputs = ref_row.get("outputs")
+        cand_outputs = cand_row.get("outputs")
+        if not isinstance(ref_outputs, list) or not isinstance(cand_outputs, list):
+            return _alignment_fail(
+                f"shape {shape} 的腿产物缺 outputs 数组（ALIGN_OUTPUT 契约）——"
+                "数值门读不到可比的输出。修 align_command 的落盘形态后重测",
+                error_class=ERROR_CONTRACT,
+                alignment_failed_stage="compare",
+            )
+        dtype = str(ref_row.get("dtype") or "")
+        if len(ref_outputs) != len(cand_outputs):
+            shape_reports.append(
+                {
+                    "shape": shape,
+                    "dtype": dtype,
+                    "passed": False,
+                    "reason": "output_arity",
+                    "ref_outputs": len(ref_outputs),
+                    "cand_outputs": len(cand_outputs),
+                }
+            )
+            continue
+        outputs = [
+            _compare_output(ref_out, cand_out, dtype)
+            for ref_out, cand_out in zip(ref_outputs, cand_outputs)
+        ]
+        shape_reports.append(
+            {
+                "shape": shape,
+                "dtype": dtype,
+                "outputs": outputs,
+                "passed": all(row["passed"] for row in outputs),
+            }
+        )
+
+    failures = [row for row in shape_reports if not row["passed"]]
+    if failures:
+        worst = failures[0]
+        if worst.get("reason") == "output_arity":
+            detail = (
+                f"输出个数不一致（reference {worst['ref_outputs']} 个、candidate "
+                f"{worst['cand_outputs']} 个）"
+            )
+        else:
+            bad = next(
+                (row for row in worst["outputs"] if not row["passed"]), None
+            )
+            detail = "判据（cosine > 0.999 或 MAE < dtype 容差）未过"
+            if bad is not None:
+                if bad.get("reason") == "output_arity":
+                    detail = "输出元素数不一致"
+                else:
+                    parts = []
+                    if bad.get("cosine") is not None:
+                        parts.append(f"cosine={bad['cosine']:.6g}")
+                    if bad.get("mae") is not None:
+                        parts.append(f"mae={bad['mae']:.6g}")
+                    if parts:
+                        detail = (
+                            "、".join(parts) + f"（容差 atol={bad['atol']:.6g}）"
+                        )
+                    if not bad.get("nan_inf_match", True):
+                        detail += "；且 NaN/Inf 位型不一致"
+        return _alignment_fail(
+            f"参考对齐未过（首个不过的 shape {worst['shape']}：{detail}）——候选栈"
+            "对该 shape 的输出偏离语义参考实现超出判据。两腿完整产物在 "
+            f"{ref_path.name} / {cand_path.name}，对读后修编辑再触发测量；判据口径"
+            "见 SKILL.md Step 2（Cosine Similarity > 0.999 或 MAE < dtype 容差）",
+            alignment_shapes=len(shape_reports),
+            alignment_failed_stage="compare",
+        )
+
+    record_payload = {
+        "fingerprint": facts.fingerprint,
+        "op": op,
+        "seed": ALIGN_SEED,
+        "command": command if isinstance(command, str) else list(command),
+        "shapes": shapes,
+        "results": shape_reports,
+        "passed": True,
+    }
+    record_path.write_text(
+        json.dumps(record_payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    _append_log(
+        log_path, f"[done] 对齐通过（{len(shape_reports)} shape）\n\n"
+    )
+    return RebuildOutcome(
+        ok=True,
+        metrics={"aligned": True, "alignment_shapes": len(shape_reports)},
+    )

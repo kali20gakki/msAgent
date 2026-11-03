@@ -195,11 +195,15 @@ _PLAN_SOURCED_KINDS = ("op.baseline", "op.msopprof", "op.accuracy", "op.perf")
 # 算收益。换其中任何一项，已建基线对后续每一步都是错的量尺。timing_direction 两侧
 # 都按缺省 lower 对齐再比：基线落盘时写过显式值，plan 没提等于提了 lower——不能
 # 因为"一边显式一边缺省"就永远过期。
+# align_command（刀8 Step 2）同属口径：kernel/C++ 轮的对齐结论按它给的两腿算，
+# 换了它，旧 scope 冻的对齐门对后续每轮都是错的量尺——严格比对（无缺省值：
+# plan 侧删掉它即视为换口径，拨回重测基线重冻）。
 _BASELINE_CALIBER_KEYS = (
     "benchmark_command",
     "timing_regex",
     "timing_json_field",
     "timing_direction",
+    "align_command",
 )
 
 

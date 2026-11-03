@@ -203,12 +203,18 @@ def _work_dir(deps: ExecutorDeps, params: dict[str, Any]) -> str | None:
 
 
 def _measure(
-    deps: ExecutorDeps, params: dict[str, Any], *, log_path: Path
+    deps: ExecutorDeps,
+    params: dict[str, Any],
+    *,
+    log_path: Path,
+    env_extra: dict[str, str] | None = None,
 ) -> tuple[float | None, str]:
     """跑一次工程自带的基准命令并读出耗时。
 
     入：``deps``、``params``（需含 ``benchmark_command`` 与 ``timing_regex`` 或
-    ``timing_json_field``；支持 ``cwd``、``timeout_sec``）、``log_path`` 日志落点。
+    ``timing_json_field``；支持 ``cwd``、``timeout_sec``）、``log_path`` 日志落点、
+    ``env_extra`` 追加注入的环境变量（预量重建环给测量子进程前置的算子包路径，
+    见 :func:`_device_env` 的合并语义；基线与无重建测量不传）。
     出：``(耗时微秒, 说明)``；读不到时耗时为 None。
 
     **为什么测量这一步要有命令而不是调 skill 脚本**：``result_saver.py`` 的文档第一行
@@ -267,7 +273,7 @@ def _measure(
     returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 工程自带命令
         argv,
         cwd=params.get("cwd"),
-        env=_device_env(params),
+        env=_device_env(params, env_extra),
         timeout=int(params.get("timeout_sec", 1800)),
     )
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -422,8 +428,11 @@ def _record_result(
 NPU_VISIBLE_ENV = "ASCEND_RT_VISIBLE_DEVICES"
 
 
-def _device_env(params: dict[str, Any]) -> dict[str, str] | None:
-    """入：``params`` 动作参数（取 ``npu_devices``）。出：完整的环境变量表；无则 None。
+def _device_env(
+    params: dict[str, Any], env_extra: dict[str, str] | None = None
+) -> dict[str, str] | None:
+    """入：``params`` 动作参数（取 ``npu_devices``）、``env_extra`` 追加注入的变量。
+    出：完整的环境变量表；无则 None。
 
     **这一条关系到别人的卡。** 共享机上同时跑着别的 run 与别人的任务，而本模块此前
     三处执行外部命令都传 ``env=None`` ——继承父环境，于是一条贪婪抓卡的 benchmark
@@ -437,15 +446,27 @@ def _device_env(params: dict[str, Any]) -> dict[str, str] | None:
     "替换"，两处各看各的都对，合起来是错的**——这就是"契约写了要什么、没写怎么给"
     在环境变量上的形状。返回 None 时不变：继承父环境。
 
+    ``env_extra`` 是预量重建环（刀8）的注入面：隔离安装的算子包路径
+    （``ASCEND_CUSTOM_OPP_PATH`` / ``LD_LIBRARY_PATH`` 前置）只该作用于测量子进程。
+    语义上它是与可见卡同层的控制面注入——但**可见卡的教训在这里反向重演**：既然
+    ``env=`` 是整体替换，"无卡分配就返回 None（继承）"与"有注入就该带上完整环境"
+    不能再各走各的——带注入而无卡分配时必须构出完整表，否则注入会随 None 被静默
+    丢弃，测量读的还是旧栈。两个入参都缺席才返回 None。
+
     部署侧在启动壳里手工导出过这个变量兜住；那是对的应急手段，但不该是长期依赖——
     壳里导的值与控制面知道的值是两个事实源，而不一致时没人会发现。
     """
     devices = str(params.get("npu_devices") or "").strip()
-    if not devices:
+    if not devices and not env_extra:
         return None
     import os
 
-    return {**os.environ, NPU_VISIBLE_ENV: devices}
+    table = dict(os.environ)
+    if devices:
+        table[NPU_VISIBLE_ENV] = devices
+    for key, value in (env_extra or {}).items():
+        table[key] = value
+    return table
 
 
 # 字符串命令里钉可见卡的形态：``VAR=value`` 赋值（前缀、``export`` 后、``&&`` 之后
@@ -635,6 +656,10 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         # （timing_delta）、停止准则（goal.direction）与对比报告全按它定符号。
         # 缺省 lower——耗时类是常态；词表外的值上面已拦
         "timing_direction": direction or "lower",
+        # 参考对齐命令（刀8 Step 2）：kernel/C++ 轮测量前数值门的口径，与基准
+        # 命令同一条纪律——由提案给、随基线冻进 scope、复测与两腿都读回这一份。
+        # 换它＝换口径（协调器的基线口径过期检查含此键，自动拨回重测基线）
+        "align_command": params.get("align_command"),
         "cwd": params.get("cwd"),
         "mode": params.get("mode") or "board",
         "source_path": params.get("source_path"),
@@ -1171,6 +1196,18 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     diff 换机制）。任务失败只指"测试没跑成"：给了 ``accuracy_regex`` 而退出码 0
     却无读数（真机 27B：服务未起时 aisbench 外壳照样退出码 0——假 pass 落过
     events 档案）在此拦下，不落精度结论。
+
+    **非 .py 触面先过预量重建环（刀8，rebuild.ensure_rebuilt）**：C++/kernel
+    编辑须编译成算子包、隔离安装、测量子进程加载新二进制，读数才算新栈的（27B
+    病灶：改动在 ops-nn，读数盖的却是装机那份预编译件）。编译失败＝任务失败
+    （build_failed 族，拒文带日志尾与出路），测量预算不烧；纯 .py 编辑照旧不
+    编译（新进程即生效）。
+
+    **重建成功后另过参考对齐门（刀8 Step 2，rebuild.ensure_aligned）**：按
+    scope 冻结的 shapes_topn 跑 reference（torch/torch_npu 原生等价实现）与
+    candidate（编译进栈后的 kernel）两腿，Cosine > 0.999 或 MAE < dtype 容差
+    判过。对齐未过＝accuracy_mismatch 族任务失败（不烧测量预算），拒文带最差
+    shape 读数与修编辑的出路；纯 .py / 无编辑轮与重建同构跳过。
     """
     params: dict[str, Any] = context.task.params
     base = _tuning_dir(deps, params)
@@ -1189,14 +1226,15 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     round_dir = base / "rounds" / str(params.get("edit_round", 1))
     round_dir.mkdir(parents=True, exist_ok=True)
-    # 抄当前编辑的指纹（真机 #1）：同轮内再次落盘编辑后，这份精度结论属于哪次
-    # 编辑就说不清了——组装与门禁按指纹对账，对不上的结论不顶门
-    measured_diff_sha256 = om.round_edit_fingerprint(round_dir)
-    if measured_diff_sha256 is None:
-        # 提交前的会话内测量（run_test，P2.7）：patch 尚未落盘，从工作树现抄
-        from msagent.tuner_orchestrator.executors import patch as pt
+    # 抄当前编辑的事实（真机 #1）：同轮内再次落盘编辑后，这份精度结论属于哪次
+    # 编辑就说不清了——组装与门禁按指纹对账，对不上的结论不顶门。事实与预量
+    # 重建环（刀8）同源取值：rebuild.edit_facts 与此处盖章原是同一双源回落
+    # （轮产物优先、patch 缺席从工作树现抄），合到一处取值，盖章与"要不要重
+    # 编译"不会各说各话
+    from msagent.tuner_orchestrator.executors import rebuild as rb
 
-        measured_diff_sha256 = pt.worktree_fingerprint(deps)
+    facts = rb.edit_facts(deps, round_dir)
+    measured_diff_sha256 = facts.fingerprint
     if isinstance(command, str):
         # 提案的天然形态是一条 shell 命令行（含 env 前缀与 &&，须过 shell 解释）。
         # 此前把整串当 argv[0]——真机 op.accuracy 三连败熔断：
@@ -1220,10 +1258,39 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         params = {**params, "cwd": _work_dir(deps, params)}
     except ValueError as exc:
         return failed(str(exc) + "——按报错修正后重提", ERROR_CONTRACT)
+    # 预量重建环（刀8）：非 .py 触面（C++/kernel）先把当前编辑树编译进栈，读数
+    # 才算新栈的——27B 病灶即在此（agent 改 ops-nn 的 op_host 路由谓词，测量盖
+    # 的却是装机那份预编译件）。放在一切便宜拒收之后、测量子进程之前：纯 .py
+    # 触面按构造跳过（新进程即生效），同指纹且产物在也跳过（stamp 幂等）
+    rebuild = rb.ensure_rebuilt(
+        deps,
+        round_dir,
+        facts=facts,
+        op=str(params.get("op") or ""),
+        soc=str(params.get("soc") or ""),
+    )
+    if not rebuild.ok:
+        return failed(rebuild.error, rebuild.error_class, metrics=rebuild.metrics)
+    # 参考对齐门（刀8 Step 2）：重建成功后、测量子进程前——kernel/C++ 轮的读数
+    # 先过「候选栈 vs 语义参考实现」的数值门。reference 腿不注入（语义参考不
+    # 依赖被测栈）、candidate 腿注入重建环境（对齐的就是刚编译进栈的那份）；
+    # 跳过判定与重建同构（纯 .py / no_edit），同指纹有结论不重跑两腿（幂等）
+    align = rb.ensure_aligned(
+        deps,
+        round_dir,
+        facts=facts,
+        op=str(params.get("op") or ""),
+        scope=_read_json(base / "scope.json"),
+        ref_env=_device_env(params),
+        cand_env=_device_env(params, rebuild.env),
+        cwd=params.get("cwd"),
+    )
+    if not align.ok:
+        return failed(align.error, align.error_class, metrics=align.metrics)
     returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 工程自带命令
         argv,
         cwd=params.get("cwd"),
-        env=_device_env(params),
+        env=_device_env(params, rebuild.env),
         timeout=int(params.get("timeout_sec", 3600)),
     )
 
@@ -1319,6 +1386,8 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "accuracy_pass": payload["pass"],
             "exit_code": returncode,
             "verdict_basis": verdict_basis,
+            **rebuild.metrics,
+            **align.metrics,
         },
         evidence=[
             {
@@ -1343,6 +1412,15 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     **口径必须与基线一致**（同计时方法、同 warmup/repeat）：口径不同的两个数相减
     得到的不是收益。故参数从 ``scope.json`` 读回而非由调用方另给。
+
+    **非 .py 触面先过预量重建环（刀8，rebuild.ensure_rebuilt）**：与 accuracy
+    同款——C++/kernel 编辑先编译进栈再测（隔离安装的算子包路径经 ``env_extra``
+    只注入测量子进程；csrc 链产物装在包内、运行时自 prepend，不注入）；纯 .py
+    编辑照旧不编译，基线不挂环（基线测的就是装机原栈）。
+
+    **重建成功后另过参考对齐门（刀8 Step 2，rebuild.ensure_aligned）**：与
+    accuracy 同款——两腿数值门在测量前把关，未过＝accuracy_mismatch 族任务
+    失败（不烧测量预算）；纯 .py / 无编辑轮同构跳过。
     """
     params: dict[str, Any] = context.task.params
     base = _tuning_dir(deps, params)
@@ -1362,15 +1440,14 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     timing = scope.get("timing") or {}
     edit_round = str(params.get("edit_round", 1))
     output_dir = base / "rounds" / edit_round
-    # 抄当前编辑的指纹（真机 #1）：测量开始前先记"测的是哪份编辑"——同轮内
+    # 抄当前编辑的事实（真机 #1）：测量开始前先记"测的是哪份编辑"——同轮内
     # 再次落盘后，这份读数属于哪次编辑就说不清了；组装与门禁按指纹对账，
-    # 对不上不顶门
-    measured_diff_sha256 = om.round_edit_fingerprint(output_dir)
-    if measured_diff_sha256 is None:
-        # 提交前的会话内测量（run_test，P2.7）：patch 尚未落盘，从工作树现抄
-        from msagent.tuner_orchestrator.executors import patch as pt
+    # 对不上不顶门。事实与预量重建环（刀8）同源取值（rebuild.edit_facts 与此处
+    # 盖章原是同一双源回落），盖章与"要不要重编译"不会各说各话
+    from msagent.tuner_orchestrator.executors import rebuild as rb
 
-        measured_diff_sha256 = pt.worktree_fingerprint(deps)
+    facts = rb.edit_facts(deps, output_dir)
+    measured_diff_sha256 = facts.fingerprint
 
     # **口径从 scope 读回，包括"用哪条命令测的"。** 计时方法、warmup/repeat 一致还
     # 不够：换一条基准命令测出来的两个数同样不可比，而那种不可比不会报错。故基准
@@ -1382,8 +1459,40 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "timing_json_field": scope.get("timing_json_field"),
         "cwd": scope.get("cwd") or params.get("cwd"),
     }
+    # 预量重建环（刀8）：非 .py 触面（C++/kernel）先把当前编辑树编译进栈，读数
+    # 才算新栈的——27B 病灶即在此（agent 改 ops-nn 的 op_host 路由谓词，16-19s
+    # 的读数盖的是装机那份预编译件）。放在测量之前、_measure 的便宜拒收拿不到
+    # 的信息（触面/编辑树）在此判；纯 .py 触面按构造跳过，同指纹且产物在也跳过
+    # （stamp 幂等，EV-1 重派零重复编译）。注入经 env_extra 只进测量子进程
+    rebuild = rb.ensure_rebuilt(
+        deps,
+        output_dir,
+        facts=facts,
+        op=str(params.get("op") or ""),
+        soc=str(scope.get("soc") or params.get("soc") or ""),
+    )
+    if not rebuild.ok:
+        return failed(rebuild.error, rebuild.error_class, metrics=rebuild.metrics)
+    # 参考对齐门（刀8 Step 2）：重建成功后、测量之前——与 accuracy 同一任务行
+    # 顺序（重建→对齐→测量）。两腿的环境由 ``_device_env`` 构好传入：reference
+    # 不注入、candidate 注入重建环境（cand 腿与测量子进程看同一份栈）
+    align = rb.ensure_aligned(
+        deps,
+        output_dir,
+        facts=facts,
+        op=str(params.get("op") or ""),
+        scope=scope,
+        ref_env=_device_env(params),
+        cand_env=_device_env(params, rebuild.env),
+        cwd=measured_params.get("cwd"),
+    )
+    if not align.ok:
+        return failed(align.error, align.error_class, metrics=align.metrics)
     kernel_avg_us, note = _measure(
-        deps, measured_params, log_path=output_dir / "perf_bench.log"
+        deps,
+        measured_params,
+        log_path=output_dir / "perf_bench.log",
+        env_extra=rebuild.env,
     )
     if kernel_avg_us is None:
         # 工作目录类失败直出（同 baseline：指路在 note 原文里，读法尾巴是错向）
@@ -1457,6 +1566,8 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "speedup_pct": timings["speedup_pct"],
             "baseline_us": timings["baseline_us"],
             "after_us": timings["after_us"],
+            **rebuild.metrics,
+            **align.metrics,
         },
     )
 

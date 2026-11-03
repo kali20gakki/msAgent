@@ -679,7 +679,10 @@ def test_fresh_files_scan_is_bounded(tmp_path, monkeypatch):
     root.mkdir()
     for i in range(5):
         (root / f"f{i}.cce").write_text("x", encoding="utf-8")
-    monkeypatch.setattr(rd, "_MAX_SCAN_ENTRIES", 2)
+    # 护栏常量随实现搬到 rebuild 模块（刀8：矩阵单一实现），补丁跟着打新家
+    from msagent.tuner_orchestrator.executors import rebuild as rb
+
+    monkeypatch.setattr(rb, "MAX_SCAN_ENTRIES", 2)
     found = rd._fresh_files([root], "f", 0)
     assert len(found) <= 2
 

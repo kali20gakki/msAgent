@@ -684,6 +684,10 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                     # 基准命令与耗时读法由提案给（harness 是项目特有的），执行权在
                     # 控制面。result_saver 只记录不测量，故这几项缺了就建不了基线
                     "benchmark_command": plan.get("benchmark_command"),
+                    # 对齐命令（刀8 Step 2）：随基准口径一并派给基线任务、冻进
+                    # scope——kernel/C++ 轮的对齐门从 scope 读回这一份（换它＝
+                    # 换口径，协调器的基线口径过期检查含此键）
+                    "align_command": plan.get("align_command"),
                     # 量具身份章（#51）：冻结侧同一份（``om.bench_failure_state``
                     # 算出、经 ``_OP_PLANNER_KEYS`` 白名单到派发层）——失败行按
                     # 它归连败账，修量具文件或换 plan 即换章清账。执行器不消费

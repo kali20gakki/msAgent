@@ -40,6 +40,7 @@ from msagent.tuner_orchestrator.executors.base import (
     ERROR_CONTRACT,
     ExecutorDeps,
     artifact,
+    failed,
     succeeded,
 )
 from msagent.tuner_orchestrator.phases import model as pm
@@ -585,6 +586,63 @@ def test_a_measurement_without_its_artifact_fails_the_task(env):
     assert answer["used"] == 1  # 烧了：这次真的执行了，只是执行器撒了谎
 
 
+def test_a_rebuild_failure_does_not_burn_the_budget(env):
+    """刀8：预量重建环的编译失败不烧测量预算——只数实际执行的测量。
+
+    27B 病灶的量具修好后，编译失败是"编辑轮的事"（修码重编），不是"测量烧了
+    一发"：任务 metrics 带 failure_stage=rebuild 即不计数。判据若不收窄，一次
+    编译失败就吞掉一发预算，而那次连测量子进程都没起。
+    """
+
+    def broken_build(context: Any) -> Any:
+        return failed(
+            "算子包编译失败：cc1: error: unrecognized option——修你的编辑再触发测量",
+            "build_failed",
+            metrics={"measured": False, "failure_stage": "rebuild"},
+        )
+
+    env.dispatcher.registry.register("op.accuracy", broken_build)
+    trigger = _trigger(env, budget=1)
+    answer = trigger("accuracy")
+    assert answer["ok"] is False and answer["status"] == "failed"
+    assert answer["used"] == 0  # 没测到数：预算不烧
+    assert "编译" in (answer["hint"] or "")
+    # 修好编辑后重测（失败记录不复用）——同一发预算还在，花在真测量上
+    _register_measurement(env)
+    retry = trigger("accuracy")
+    assert retry["ok"] and retry["used"] == 1
+
+
+def test_an_alignment_failure_does_not_burn_the_budget(env):
+    """刀8 Step 2：参考对齐未过同样不烧测量预算——数值门没过就没测到数。
+
+    与编译失败同一条纪律（failure_stage=alignment）：烧的应是编辑轮（修数值
+    再测），不是测量预算。判据不收窄的话，一次对齐失败吞掉一发预算，而那次
+    连测量子进程都没起。
+    """
+
+    def misaligned(context: Any) -> Any:
+        return failed(
+            "参考对齐未过（首个不过的 shape 8,157：cosine=0.993988、"
+            "mae=0.25（容差 atol=0.001））——候选栈对该 shape 的输出偏离语义"
+            "参考实现超出判据。对读 alignment_ref.json / alignment_cand.json 后"
+            "修编辑再触发测量",
+            "accuracy_mismatch",
+            metrics={"measured": False, "failure_stage": "alignment"},
+        )
+
+    env.dispatcher.registry.register("op.accuracy", misaligned)
+    trigger = _trigger(env, budget=1)
+    answer = trigger("accuracy")
+    assert answer["ok"] is False and answer["status"] == "failed"
+    assert answer["used"] == 0  # 门没过：预算不烧
+    assert "对齐" in (answer["hint"] or "")
+    # 修好编辑后重测（失败记录不复用）——同一发预算还在，花在真测量上
+    _register_measurement(env)
+    retry = trigger("accuracy")
+    assert retry["ok"] and retry["used"] == 1
+
+
 @needs_git
 def test_a_changed_tree_gets_a_fresh_measurement_not_a_phantom_ok(tmp_path, repo):
     """幂等键带工作树指纹：同树复用、换树必重跑。
@@ -689,7 +747,10 @@ def test_a_committed_round_still_stamps_the_round_fingerprint(tmp_path, repo):
     # 已提交的一轮：patch 与 edit 记录都在（章取这份）
     round_dir = deps.run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
     committed_diff = "diff --git a/kernel.py b/kernel.py\n--- a/kernel.py\n+++ b/kernel.py\n@@ -1 +1 @@\n-def f():\n-    return 1\n+def f():\n+    return 99\n"
-    _write(round_dir / "patch.diff", committed_diff)
+    # patch.diff 裸文本落盘（_write 会把字符串 JSON 化——真机 op.edit 落的是裸
+    # diff，刀8 的触面解析按 diff --git 文件头逐行认，JSON 串会被判触面为空）
+    round_dir.mkdir(parents=True, exist_ok=True)
+    (round_dir / "patch.diff").write_text(committed_diff, encoding="utf-8")
     _write(round_dir / "edit.json", {"tree": str(repo), "variable": "tile_size"})
     # 工作树另有改动（与提交的 patch 不同）——若回落被误触发，两个指纹会相等
     (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")

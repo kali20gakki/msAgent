@@ -712,7 +712,9 @@ def test_perf_stamps_the_edit_it_measures(tmp_path):
     )
     rd = base / "rounds" / "2"
     rd.mkdir(parents=True)
-    (rd / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    # 触面 x.py（纯 .py）：刀8 预量重建环对非 .py 触面会先编译进栈——本测试
+    # 钉的是盖章归属，用 .py 触面走免编译路径即可
+    (rd / "patch.diff").write_text("diff --git a/x.py b/x.py\n", encoding="utf-8")
     (rd / "edit.json").write_text(
         json.dumps({"variable": "v1", "untracked_not_in_diff": []}),
         encoding="utf-8",
@@ -782,7 +784,9 @@ def test_accuracy_stamps_the_edit_it_measures(tmp_path):
     run_dir = tmp_path / "tuner-demo"
     rd = run_dir / "round-1" / "tuning" / "demo" / "rounds" / "1"
     rd.mkdir(parents=True)
-    (rd / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
+    # 触面 x.py（纯 .py）：刀8 预量重建环对非 .py 触面会先编译进栈——本测试
+    # 钉的是盖章归属，用 .py 触面走免编译路径即可
+    (rd / "patch.diff").write_text("diff --git a/x.py b/x.py\n", encoding="utf-8")
     (rd / "edit.json").write_text(
         json.dumps({"variable": "v1", "untracked_not_in_diff": []}),
         encoding="utf-8",

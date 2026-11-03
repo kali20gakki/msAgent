@@ -459,8 +459,9 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     ``accuracy_command``（工程自带的精度测试命令）、``accuracy_covers``（该命令
     覆盖被改实现的依据）、``accuracy_regex``（精度读法）、
     ``accuracy_suite_error_codes``（套件自爆退出码，#50——见校验段）、
-    ``soc``/``soc_basis``（芯片代际及其依据，配置没配时
-    由提案补上）、``mechanism``、``cases``、``round_no``。
+    ``align_command``（参考对齐两腿命令，刀8 Step 2——kernel/C++ 轮的测量
+    前数值门，纯 .py 轮不消费）、``soc``/``soc_basis``（芯片代际及其依据，
+    配置没配时由提案补上）、``mechanism``、``cases``、``round_no``。
     出：产物为 ``round-N/tuning/<op>/plan.json``；带 shape 修正时一并写回
     ``round-N/hotspots.json``。
 
@@ -517,6 +518,32 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             '["bench/allreduce_bench.py"]；绝对路径原样使用，相对路径相对 '
             "run 目录解析）。声明后修脚本即换量具身份、连败账自动清；空清单"
             "视同未声明——把 benchmark_files 改成字符串路径清单后重提",
+            ERROR_CONTRACT,
+        )
+    # 对齐命令（刀8 Step 2）：kernel/C++ 轮测量前数值门的两腿命令。与基准命令
+    # 同一条纪律——形态在此拦、卡号不得复述（两腿由控制面注入同一张卡）。不设
+    # 为必填：纯 .py 轮不消费它，缺了只拦 kernel 类轮的测量（执行器 fail-loud
+    # 指路重提）
+    align_command = params.get("align_command")
+    if align_command is not None and not (
+        isinstance(align_command, str)
+        and align_command.strip()
+        or isinstance(align_command, list)
+        and align_command
+        and all(isinstance(p, str) and p.strip() for p in align_command)
+    ):
+        return failed(
+            "align_command 须为非空命令行字符串或非空字符串列表（对齐两腿的命令"
+            "本体；腿身份/输出路径/shape 清单/seed 经 ALIGN_LEG/ALIGN_OUTPUT/"
+            "ALIGN_SHAPES/ALIGN_SEED 环境变量传入，不拼命令行）——把 align_command"
+            " 改成可用形态后重提",
+            ERROR_CONTRACT,
+        )
+    pin = _card_pin_sighting(align_command)
+    if pin:
+        return failed(
+            f"align_command 复述了卡号（{pin}）——提案不得复述卡号，卡由控制面按 "
+            "run 配置注入（对齐两腿与基准命令同一条纪律）。去掉该前缀后重提",
             ERROR_CONTRACT,
         )
     # 采集参数的形态在此拦下，判定与执行器同一份（msopprof_argv）：列表是现成
@@ -798,6 +825,10 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         # 量具文件（#51）：量具身份键的一部分（``om.bench_failure_state`` 的
         # 文件指纹读它），类型已在校验段拦下
         "benchmark_files": params.get("benchmark_files"),
+        # 对齐命令（刀8 Step 2）：kernel/C++ 轮数值门的口径，随基线冻进 scope
+        # （op.baseline 派发参数从 plan 取它）。payload 白名单漏键＝「提了、
+        # 落盘即丢」，soc/soc_basis 真机先例（26/50 轮全烧）同款防线
+        "align_command": params.get("align_command"),
         # 芯片代际与依据：配置（e2e_config.yaml 的 soc）缺时由提案补上，词表与依据
         # 上面已拦。op.baseline 的派发参数从 plan 取它（resolved 或 plan 双源）——
         # 此前 payload 白名单漏了这两个键，agent 提了、落盘即丢，双源皆空被拒又调

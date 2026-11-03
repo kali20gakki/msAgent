@@ -53,6 +53,27 @@ from msagent.tuner_orchestrator.executors.base import (
 )
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
+# 五类来源、自动/manual 分档、soc→arch 映射与命令矩阵自刀8起抽到 rebuild 模块
+# ——预量重建环（测量前编译进栈）与本模块（REDEPLOY 回灌）是同一张矩阵的两张
+# 脸，实现只留一份。此处 re-export 保住既有 ``rd.CLASS_*`` 等引用面（测试与
+# rollback 按此名取）。
+from msagent.tuner_orchestrator.executors.rebuild import (
+    AUTO_CLASSES,
+    CLASS_CANN_BUILTIN,
+    CLASS_PYTHON_LAYER,
+    CLASS_STANDALONE_ASCENDC,
+    CLASS_TRITON_KERNEL,
+    CLASS_VLLM_ASCEND_CSRC,
+    MANUAL_CLASSES,
+    SOC_FAMILY,
+)
+from msagent.tuner_orchestrator.executors.rebuild import (
+    build_aclnn_argv,
+    build_ops_pkg_argv,
+    fresh_files as _fresh_files,
+    jit_clean_argv,
+)
+
 __all__ = [
     "AUTO_CLASSES",
     "CLASS_CANN_BUILTIN",
@@ -68,28 +89,8 @@ __all__ = [
     "smoke_check",
 ]
 
-# 五类回灌来源（与落地计划"五类回灌来源的验证分档"一一对应）。
-CLASS_PYTHON_LAYER = "python_layer"  # vllm / vllm-ascend 的 .py 改动：重启即生效
-CLASS_TRITON_KERNEL = "triton_kernel"  # vllm-ascend Triton kernel：清 JIT 缓存 + 重启
-CLASS_VLLM_ASCEND_CSRC = "vllm_ascend_csrc"  # vllm-ascend csrc/（AscendC）：增量重编
-CLASS_STANDALONE_ASCENDC = "standalone_ascendc"  # 独立 AscendC 工程（仓外）：打包安装
-CLASS_CANN_BUILTIN = "cann_builtin"  # CANN 内置算子（ops-*）：最重路径
-
-# 自动执行的类。manual 两类只 dry-run（见模块 docstring 第五条）。
-AUTO_CLASSES = frozenset(
-    {CLASS_PYTHON_LAYER, CLASS_TRITON_KERNEL, CLASS_VLLM_ASCEND_CSRC}
-)
-MANUAL_CLASSES = frozenset({CLASS_STANDALONE_ASCENDC, CLASS_CANN_BUILTIN})
-
-# 芯片代际（e2e_config 的 soc）→ 编译架构（build_aclnn.sh / build.sh 的 --soc）。
-# **同一块芯片各仓叫法不同**：配置里是代际（a2/a3），编译脚本要家族级名
-# （ascend910b）。拿错的表现不是报错，是工具按默认代际编译出一份装不上的包。
-# 未知代际不猜，列出已知映射交人工。
-_SOC_FAMILY: dict[str, str] = {
-    "a2": "ascend910b",
-    "a3": "ascend910_93",
-    "310p": "ascend310p",
-}
+# 五类回灌来源与 soc→arch 映射的定义在 rebuild 模块（见上方 import 处的说明）；
+# 分档语义不变：自动执行的类里 manual 两类只 dry-run（见模块 docstring 第五条）。
 
 # serve.log 里 JIT 回退的错误标记（三层验证的第三层查的就是它们）。重启后的
 # 首轮请求出现任意一个，都说明新算子没被加载、回退到了 JIT 兜底——改动没生效。
@@ -100,10 +101,6 @@ _HEALTH_TIMEOUT_SEC = 900.0
 
 # 冒烟请求的上限：清缓存后的首轮请求会触发 JIT 编译，比常规请求慢得多
 _SMOKE_TIMEOUT_SEC = 300.0
-
-# _fresh_files 的扫描护栏：site-packages 一类根目录可能非常大，超限即停
-# （该层验证会如实记 False，而不是无限扫下去）
-_MAX_SCAN_ENTRIES = 20000
 
 
 def classify(source: Any, dsl: Any) -> tuple[str, str]:
@@ -202,12 +199,7 @@ def plan_steps(
         steps.append(
             {
                 "step": "clean_jit_cache",
-                "argv": [
-                    "python3",
-                    "<skill>/vllm-operator-e2e-test/scripts/check_triton_cache.py",
-                    "--clean",
-                    "--yes",
-                ],
+                "argv": jit_clean_argv(),
                 "note": "清 Triton-Ascend JIT 缓存——不清则旧 CCE 二进制污染重编译、"
                 "改动不生效且不报错（--yes 跳过交互确认，脚本自身可非交互运行）",
             }
@@ -223,7 +215,7 @@ def plan_steps(
         steps.append(
             {
                 "step": "build_aclnn",
-                "argv": ["bash", f"{repo}/csrc/build_aclnn.sh", repo, arch],
+                "argv": build_aclnn_argv(repo, arch),
                 "note": "csrc 增量重编（首选，快；完整重建 pip install -e . 兜底）——"
                 "产物落在 Python 包内",
             }
@@ -250,7 +242,7 @@ def plan_steps(
         steps.append(
             {
                 "step": "build_ops_pkg",
-                "argv": ["bash", "build.sh", "--pkg", f"--soc={arch}", f"--ops={op}"],
+                "argv": build_ops_pkg_argv(op, arch),
                 "note": "单算子编译出 CANN 自定义算子 .run 包（cwd 为 ops-* 仓根）",
             }
         )
@@ -320,31 +312,8 @@ def _is_standalone_project(path: str) -> bool:
     return False
 
 
-def _fresh_files(roots: list[Path], name_part: str, since_ts: float) -> list[Path]:
-    """在若干根目录下找 mtime 不早于 ``since_ts`` 且路径含 ``name_part`` 的文件。
-
-    入：``roots`` 待扫根目录（不存在的跳过）、``name_part`` 路径须包含的算子名、
-    ``since_ts`` 时间下限（回灌开始时刻）。出：命中的文件列表。
-
-    扫描带护栏上限：site-packages 一类根目录可能非常大，超限即停——该层验证
-    会如实记 False（观测不到即不通过），而不是无限扫下去。
-    """
-    found: list[Path] = []
-    scanned = 0
-    for root in roots:
-        if not root.is_dir():
-            continue
-        for path in root.rglob("*"):
-            scanned += 1
-            if scanned > _MAX_SCAN_ENTRIES:
-                return found
-            try:
-                if path.is_file() and path.stat().st_mtime >= since_ts:
-                    if name_part in str(path):
-                        found.append(path)
-            except OSError:
-                continue
-    return found
+# _fresh_files 自刀8起搬到 rebuild.fresh_files（预量重建环与回灌共用），上面
+# import 时已别名回 ``_fresh_files`` 保住既有引用面
 
 
 def _triton_cache_dirs() -> list[Path]:
@@ -618,14 +587,14 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
 
     soc = str(params.get("soc") or resolved.get("soc") or "").strip()
-    arch = _SOC_FAMILY.get(soc, "")
+    arch = SOC_FAMILY.get(soc, "")
     needs_arch = cls in (
         CLASS_VLLM_ASCEND_CSRC,
         CLASS_STANDALONE_ASCENDC,
         CLASS_CANN_BUILTIN,
     )
     if needs_arch and not arch:
-        known = "、".join(f"{k}→{v}" for k, v in _SOC_FAMILY.items())
+        known = "、".join(f"{k}→{v}" for k, v in SOC_FAMILY.items())
         return failed(
             f"芯片代际 {soc!r} 换算不出编译架构（已知映射：{known}）——同一块芯片"
             "各仓叫法不同，拿错会静默按默认代际编译，不猜。请在 e2e_config.yaml "
@@ -703,10 +672,11 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                          "steps": [item["step"] for item in steps]},
             )
 
-    # 步骤 2（csrc）：增量重编
+    # 步骤 2（csrc）：增量重编（命令矩阵出自 rebuild.build_aclnn_argv，与预量
+    # 重建环同一份实现）
     if cls == CLASS_VLLM_ASCEND_CSRC:
         build = deps.scripts.run_command(
-            ["bash", f"{repo}/csrc/build_aclnn.sh", repo, arch],
+            build_aclnn_argv(repo, arch),
             cwd=Path(repo),
             timeout_sec=1800,
         )

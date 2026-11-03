@@ -442,6 +442,27 @@ def _section_pending(proj: StateProjection) -> list[str]:
             "exhausted 每条 {mechanism, evidence} 字典——证据内嵌字符串不算、"
             "机器按结构判），不收口提交门不放行。",
             "",
+            "改 C++/kernel 时（vllm-ascend csrc、CANN ops-* 仓、独立 AscendC 工程），"
+            "测量前控制面自动走**预量重建环**：把当前编辑树编译成算子包、隔离安装、"
+            "测量进程加载新二进制——读数按构造就是新栈的，你不用（也不能）自己确认"
+            "改动进没进栈。同指纹重测直接复用产物，零重复编译；首次编译 ops-* 全量"
+            "约 12 分钟属正常。编译失败＝该次测量失败，拒文带编译日志尾——修编辑再"
+            "触发；这类失败不占 `run_test` 次数（预算只数实际执行的测量）。",
+            "",
+            "纯 .py 改动照旧不编译——新进程即生效；要不要编译由 diff 触面文件集自动"
+            "判定，你无需声明。",
+            "",
+            "kernel/C++ 轮测量前还过**参考对齐门**（重建成功后自动跑，与测量同一任务"
+            "行）：按基线冻的 top shape 跑两腿——reference 腿用 torch/torch_npu 原生"
+            "等价实现算参考值，candidate 腿调你改的 kernel——控制面按 Cosine > 0.999"
+            " 或 MAE < dtype 容差判定。**op.plan 里要给 `align_command`**：一条两腿"
+            "通吃的命令，腿身份（ALIGN_LEG）、输出落点（ALIGN_OUTPUT）、shape 清单"
+            "（ALIGN_SHAPES）、随机 seed（ALIGN_SEED）都从环境变量读，把各 shape 的"
+            "输出张量以 JSON 写到 ALIGN_OUTPUT——命令里不写死任何一腿。对齐未过＝"
+            "该次测量失败（accuracy_mismatch 族，拒文带最差 shape 读数），修编辑再"
+            "触发，不占 `run_test` 次数；同指纹复测不重跑两腿。纯 .py 改动不涉此门"
+            "（数值验证走既有精度测试）。",
+            "",
             "机制要看调用方时用 `caller_scan` 反查（`run_tool(tool_name="
             "\"caller_scan\")`——查谁在调这个算子、哪一行；term 可换更具体的符号"
             "沿包装链上溯，清单用 get_artifact 读）。清单落盘、可作证据引用："

@@ -46,6 +46,10 @@ ERROR_ENVIRONMENT = "environment"
 # （当前候选连续两次即 REJECT_ENV_OR_BUILD 换次候选），而 environment 是现场
 # 问题（脏树/资源占用），交人工才能解
 ERROR_BUILD = "build_failed"
+# 参考对齐未过（刀8 Step 2）：候选栈的输出偏离语义参考实现超出判据——编辑的
+# 数值毛病，修编辑重测才救得了，换候选/换环境都不对症。不在可重试集里（与
+# script_failed/precision 同属业务结论类）
+ERROR_ACCURACY = "accuracy_mismatch"
 
 
 @dataclass
