@@ -149,6 +149,11 @@ loss 序列，要求：
 - `loss diff ≤ 1%`（参考 `ascend-fusion-op-replace/verification_workflow.md`）。
 - 早期迭代明显发散则提前结束并判定回归。
 
+> **已知边界（编排器接管面，降级标注非实现）**：本范式是 skill 手册层的退路，
+> 未机器化——编排器（tuner_orchestrator）里无 golden 时精度比对**整体跳过**
+> （两侧对称理由），没有 loss 级对比的执行器派发。无 golden 的 run 在编排器
+> 无人值守链上精度面裸奔属已知边界；要走本范式须人工按本节执行。
+
 **校验链审计**（强制，参考 ops-performance-tuning SKILL.md）：跑通 ≠ 校验有效。须确认 golden 生成链真实可用、比对方式是位级还是数值转换、掩码/跳过分支是否真执行。FA 类算子尤其要检查 NaN/Inf 位型是否被"全一致即 pass"掩盖。
 
 ### Step 4：E2E 性能验证

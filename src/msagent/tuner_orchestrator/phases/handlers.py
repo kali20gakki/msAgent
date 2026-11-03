@@ -992,6 +992,10 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
 
     # 精度比对：基线侧有 golden 清单才做（无 golden 数据集时基线侧也没跑，
     # 两侧对称）。本轮侧的清单由 bench.golden 落在同构位置。
+    # **已知边界（盘点缺口 D，降级标注非实现）**：无 golden 时精度比对整体跳过
+    # ——skill 的 loss 级退路（loss diff≤1%＋温度 0 稳定性）未机器化，本段没有
+    # 任何兜底实现，无 golden 的 run 在此精度面整体裸奔。这是已知边界而非静默
+    # 缺陷；loss 级范式若要机器化是将来独立的活（skill 文本对应段有同款标注）。
     baseline_index = _golden_index("baseline")
     if (run_dir / baseline_index).is_file() and not context.done_by_current_code(
         "report.golden_compare"
