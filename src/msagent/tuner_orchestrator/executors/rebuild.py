@@ -314,13 +314,28 @@ def _json_or(path: Path) -> Any:
         return None
 
 
-def edit_facts(deps: ExecutorDeps, round_dir: Path | str) -> EditFacts:
+def edit_facts(
+    deps: ExecutorDeps, round_dir: Path | str, *, claimed: str | None = None
+) -> EditFacts:
     """出：本次测量要归属的编辑事实（指纹与执行器盖章同源同值）。
 
     双源与 perf/accuracy 盖章的回落同一顺序：先读轮产物（提交后的机器通道：
     ``patch.diff``＋``edit.json``），patch 缺席再从工作树现抄（run_test 的会话内
     通道：选树→生 diff）——两处的指纹值按构造相等（``om.edit_fingerprint`` 同入
     同算法），盖章与重建判定不会各说各话。
+
+    ``claimed`` 是提案声称的工作目录（上游为 ``plan.json`` 的 ``work_dir``，调用
+    方从 params 的 ``cwd`` 原样透传；锚定由 :func:`patch._anchor_work_dir` 单点
+    负责）。**它是会话内通道能否看见第三棵树的全部前提**：``cann_auto_clone``
+    预授权的克隆仓路径只有 agent 知道（控制面代码与 resolved 都不含它），而对
+    CANN 内置算子，resolved 两棵树在结构上必然干净——不把 claimed 传下去，
+    :func:`patch.resolve_edit_tree` 在「提案没带 work_dir」处就断了第三棵树的
+    采信路，选出的是干净主树、diff 为空。后果两面（27B 两个 run 同点卡死实
+    证）：提交侧 op.edit 永判 contract_violation「缺同指纹精度记录」——它走轮
+    产物源、是带 claimed 核验的，看得见真改动，于是两条通道对同一棵树一个可见
+    一个不可见，契约与能力面互锁；更危险的一面是本模块按 ``touched`` 空走
+    ``no_edit`` 跳过重建而测量照跑，**旧栈读数被当新栈归属**，正是预量重建环
+    要防的那件事。两条通道须同口径。
     """
     base = Path(round_dir)
     try:
@@ -341,7 +356,7 @@ def edit_facts(deps: ExecutorDeps, round_dir: Path | str) -> EditFacts:
         )
     from msagent.tuner_orchestrator.executors import patch as pt
 
-    tree, _note = pt.resolve_edit_tree(deps)
+    tree, _note = pt.resolve_edit_tree(deps, claimed=claimed)
     if not tree:
         return EditFacts(source="worktree")
     generated = pt.generate_diff(deps, tree)
@@ -484,10 +499,17 @@ def ensure_rebuilt(
             metrics={"rebuilt": False, "rebuild_skip_reason": "no_edit"},
         )
     if not facts.touched:
+        # 触面来源分两条通道，文案须说对是哪一条：worktree 源（run_test 会话内）
+        # 也套用「轮产物 patch.diff」的措辞＝对世界说假话，排障只能靠猜（与
+        # patch.py 的 0032 教训同族——那次失败文案只说「磁盘上没有任何改动」）
+        where = (
+            f"轮产物 patch.diff（{base / 'patch.diff'}）"
+            if facts.source == "round"
+            else f"工作树现抄的 diff（选中的树：{facts.tree or '一棵都没选出'}）"
+        )
         return _fail(
-            f"轮产物 patch.diff 有指纹而触面解析为空（{base / 'patch.diff'} 无"
-            " diff --git 文件头）——重建与否判不了，读数不能按新栈归属。核对轮"
-            "产物的 patch 形态后重派",
+            f"{where} 有指纹而触面解析为空（无 diff --git 文件头）——重建与否判"
+            "不了，读数不能按新栈归属。核对编辑落点与 patch 形态后重派",
             error_class=ERROR_CONTRACT,
         )
     if all(name.endswith(".py") for name in facts.touched):

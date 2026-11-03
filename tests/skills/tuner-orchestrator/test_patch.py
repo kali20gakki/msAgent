@@ -1441,3 +1441,109 @@ def test_edit_gate_refuses_a_hand_written_backup_verdict_without_a_basis(
     assert result.error_class == ERROR_CONTRACT
     assert "basis" in (result.error or "")
     assert "backup" in (result.error or "")
+
+
+# ------------------------------------ 测量通道的选树交接（刀8：claimed 透传）
+
+
+def _measure_round_dir(deps: ExecutorDeps) -> Path:
+    """出：测量侧取事实用的轮产物目录（无 patch.diff＝会话内通道的形态）。"""
+    round_dir = Path(deps.run_dir) / "round-1" / "tuning" / "demo_op" / "rounds" / "1"
+    round_dir.mkdir(parents=True, exist_ok=True)
+    return round_dir
+
+
+def test_measure_channel_collects_facts_from_the_claimed_clone_tree(
+    deps, repo, clone_tree
+):
+    """run_test 会话内通道也看得见第三棵树：claimed 透传到选树（27B 两 run 卡死面）。
+
+    ``edit_facts`` 是测量侧的事实单点（op.accuracy/op.perf 盖章与预量重建环共用
+    它）。此前它调选树**不带 claimed**——对 CANN 内置算子，resolved 两棵树在结构
+    上必然干净（被改文件根本不在工程仓里），于是选出干净主树、diff 为空：盖章盖
+    不出真指纹（提交门按指纹对账，op.edit 永判「缺同指纹精度记录」），而重建环按
+    触面空跳过、测量照跑＝**旧栈读数被当新栈归属**。提交通道（``_edit``）一直是
+    带 claimed 核验的——同一棵树在两条通道上一个可见一个不可见，正是「先测后提」
+    契约与能力面互锁的病灶。
+
+    **本族用例此前为空不是偶然**：``_stamp_readings`` 这类脚手架替会话"手喂"了
+    正确的树（``generate_diff(deps, clone_tree)``），于是"测量侧自己找不着树"
+    这件事从没被问过——假件替被测方走完了它走不通的那一步。
+    """
+    from msagent.tuner_orchestrator.executors import rebuild as rb
+    from msagent.tuner_orchestrator.phases import op_machine as om
+
+    _resolved(deps, repo)  # 不配上游；主树干净
+    (clone_tree / "matmul.cpp").write_text("// MatMulNd: route V3\n", encoding="utf-8")
+
+    facts = rb.edit_facts(deps, _measure_round_dir(deps), claimed=str(clone_tree))
+
+    assert facts.source == "worktree"
+    assert Path(facts.tree).resolve() == clone_tree.resolve()
+    assert facts.touched == ["matmul.cpp"]  # 非 .py 触面＝重建环的触发面
+    # 与提交通道同指纹：提交门按它对账，两条通道同口径才闭环
+    generated = pt.generate_diff(deps, clone_tree)
+    assert facts.fingerprint == om.edit_fingerprint(
+        generated.diff, generated.untracked
+    )
+
+
+def test_measure_channel_anchors_a_relative_claimed_dir_to_the_run_dir(
+    deps, repo, clone_tree
+):
+    """相对形态的 work_dir 照样认（锚 run 目录——115 serial 8 同一条归一纪律）。
+
+    会话按自己的视角给相对路径是合法形态，路径锚定是控制面的职责。
+    """
+    from msagent.tuner_orchestrator.executors import rebuild as rb
+
+    _resolved(deps, repo)
+    (clone_tree / "matmul.cpp").write_text("// MatMulNd: route V3\n", encoding="utf-8")
+
+    facts = rb.edit_facts(deps, _measure_round_dir(deps), claimed="cann-src/ops-nn")
+
+    assert Path(facts.tree).resolve() == clone_tree.resolve()
+    assert facts.touched == ["matmul.cpp"]
+
+
+def test_measure_channel_without_a_claimed_dir_has_nothing_to_attribute(
+    deps, repo, clone_tree
+):
+    """缺 work_dir 时测量侧对克隆树失明——病灶钉在"没传"这一个点上。
+
+    参数承重的反证：同样的现场，不传 claimed 就只剩 resolved 两树，事实取不到
+    （无可归属改动），重建与盖章都无从归属。这一支也是 27B 真机形态的复现。
+    """
+    from msagent.tuner_orchestrator.executors import rebuild as rb
+
+    _resolved(deps, repo)
+    (clone_tree / "matmul.cpp").write_text("// MatMulNd: route V3\n", encoding="utf-8")
+
+    facts = rb.edit_facts(deps, _measure_round_dir(deps))
+
+    assert not facts.touched
+    assert Path(facts.tree or deps.run_dir).resolve() != clone_tree.resolve()
+    # 走的是两支里危险的那支：干净树上 generate_diff 判 ok=False → 指纹缺席 →
+    # 重建环按 no_edit **跳过而测量照跑**（不是契约拒）。于是盖章盖 None，
+    # 提交门按「缺读数半边」拒收——真机 27B 两 run 的现象逐字由此而来
+    assert facts.fingerprint is None
+
+
+def test_measure_channel_prefers_resolved_trees_over_the_claimed_tree(
+    deps, repo, clone_tree
+):
+    """主树有改动时仍优先主树：claimed 的优先级钉在 resolved 之后（防回归）。
+
+    控制面手上已有的事实先于提案的声称——第三棵树是例外（控制面没有的事实），
+    不是新口径。
+    """
+    from msagent.tuner_orchestrator.executors import rebuild as rb
+
+    _resolved(deps, repo)
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    (clone_tree / "matmul.cpp").write_text("// MatMulNd: route V3\n", encoding="utf-8")
+
+    facts = rb.edit_facts(deps, _measure_round_dir(deps), claimed=str(clone_tree))
+
+    assert Path(facts.tree).resolve() == repo.resolve()
+    assert facts.touched == ["kernel.py"]

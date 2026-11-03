@@ -866,3 +866,24 @@ def test_device_env_merges_injections_with_the_full_table():
     env = op_exec._device_env({"npu_devices": "0"})
     assert env["ASCEND_RT_VISIBLE_DEVICES"] == "0"
     assert "ASCEND_CUSTOM_OPP_PATH" not in env
+
+
+def test_empty_touched_refusal_names_the_channel_it_came_from(tmp_path):
+    """触面为空的拒文须说对事实来自哪条通道（0032 同族：别对世界说假话）。
+
+    worktree 源（run_test 会话内现抄）此前也套用「轮产物 patch.diff」的措辞——
+    那句话指着一个根本不存在的文件，排障的人只能靠猜。两条通道的拒文各说各话
+    是合理的，说错对方的事实不是。
+    """
+    deps = make_deps(tmp_path)
+    facts = rb.EditFacts(
+        fingerprint="abc123", tree=str(tmp_path), touched=[], source="worktree"
+    )
+
+    outcome = rb.ensure_rebuilt(deps, tmp_path / "rounds" / "1", facts=facts, op=OP)
+
+    assert not outcome.ok
+    assert outcome.error_class == ERROR_CONTRACT
+    assert "工作树现抄" in outcome.error
+    assert "patch.diff" not in outcome.error  # 不指一个不存在的文件
+    assert outcome.metrics["failure_stage"] == "rebuild"

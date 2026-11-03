@@ -1230,10 +1230,14 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 编辑就说不清了——组装与门禁按指纹对账，对不上的结论不顶门。事实与预量
     # 重建环（刀8）同源取值：rebuild.edit_facts 与此处盖章原是同一双源回落
     # （轮产物优先、patch 缺席从工作树现抄），合到一处取值，盖章与"要不要重
-    # 编译"不会各说各话
+    # 编译"不会各说各话。**claimed 必须透传**：对 CANN 内置算子，真改动落在
+    # agent 自主克隆的第三棵树上，不带 work_dir 的选树只认 resolved 两棵（结构
+    # 上必然干净）——测量侧盖不出真指纹，而提交侧（op.edit）带 claimed 看得见，
+    # 两条通道对同一棵树一个可见一个不可见＝「先测后提」契约锁死（27B 两 run
+    # 同点卡死实证，见 rebuild.edit_facts 的 claimed 一节）
     from msagent.tuner_orchestrator.executors import rebuild as rb
 
-    facts = rb.edit_facts(deps, round_dir)
+    facts = rb.edit_facts(deps, round_dir, claimed=params.get("cwd"))
     measured_diff_sha256 = facts.fingerprint
     if isinstance(command, str):
         # 提案的天然形态是一条 shell 命令行（含 env 前缀与 &&，须过 shell 解释）。
@@ -1443,10 +1447,11 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 抄当前编辑的事实（真机 #1）：测量开始前先记"测的是哪份编辑"——同轮内
     # 再次落盘后，这份读数属于哪次编辑就说不清了；组装与门禁按指纹对账，
     # 对不上不顶门。事实与预量重建环（刀8）同源取值（rebuild.edit_facts 与此处
-    # 盖章原是同一双源回落），盖章与"要不要重编译"不会各说各话
+    # 盖章原是同一双源回落），盖章与"要不要重编译"不会各说各话。claimed 透传
+    # 与精度侧同口径（第三棵树＝agent 自主克隆仓，不传则测量侧永远看不见）
     from msagent.tuner_orchestrator.executors import rebuild as rb
 
-    facts = rb.edit_facts(deps, output_dir)
+    facts = rb.edit_facts(deps, output_dir, claimed=params.get("cwd"))
     measured_diff_sha256 = facts.fingerprint
 
     # **口径从 scope 读回，包括"用哪条命令测的"。** 计时方法、warmup/repeat 一致还
