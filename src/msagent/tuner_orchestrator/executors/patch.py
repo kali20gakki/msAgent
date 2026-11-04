@@ -46,6 +46,7 @@ __all__ = [
     "TreeStatus",
     "apply_patch",
     "classify_tree",
+    "discover_edit_trees",
     "generate_diff",
     "resolve_tree",
     "revert_round",
@@ -234,8 +235,56 @@ def _claimed_edit_tree(deps: ExecutorDeps, claimed: str | None) -> tuple[str | N
     return str(resolved), ""
 
 
+# run 目录内的编辑树发现：往下三层够用——克隆落位的既有形态是
+# ``<run>/cann-src/<repo>``（深度 2）。代码里此前没有任何落位约定（只有
+# ``_anchor_work_dir`` 的 docstring 提过一次），所以发现按位置枚举而不认路径名
+_DISCOVER_MAX_DEPTH = 3
+
+
+def discover_edit_trees(deps: ExecutorDeps) -> list[str]:
+    """出：run 目录内「是 git 仓且有已跟踪改动」的树（绝对路径、去重有序）。
+
+    第三棵树此前只有 ``claimed`` 一条采信路，而**声称它的通道不止一个、含义也
+    不是一个**：op.edit 的 ``work_dir`` 是提案自带的编辑树（``proposal`` 侧），
+    run_test 触发传下来的 ``cwd`` 来自 ``plan.json`` 的 ``work_dir``＝**量具的
+    工作目录**（``tasks/run_test`` 侧）。27B 形态下两者结构上就是两样东西——
+    bench 脚本在 ``/vllm-workspace/vllm-ascend`` 下跑，编辑落在
+    ``<run>/cann-src/ops-nn`` 的克隆仓里。于是测量通道永远拿不到编辑树，而它
+    恰是「先测后提」契约要对账的那一棵：两条通道对同一棵树一个可见一个不可
+    见，契约与能力面互锁（真机 27B 两个 run 卡死同一点）。
+
+    **发现不是猜**：判据与 :func:`_claimed_edit_tree` 同口径（在 run 目录内＋
+    存在＋是 git 仓＋有已跟踪改动），只把「路径只有 agent 知道」这个前提换成
+    「位置在 run 目录内可枚举」。歧义由调用方处置——控制面不替人猜是哪一棵。
+
+    走到仓就不再往里钻（仓内子目录属同一棵树）；是不是仓先看目录里有没有
+    ``.git``（目录或副本的 .git 文件），只对命中的花一次 git 调用——run 目录下
+    的产物目录成百上千，逐个问 git 的代价不该由测量路径付。
+    """
+    run_root = Path(deps.run_dir).resolve()
+    found: list[str] = []
+    stack: list[tuple[Path, int]] = [(run_root, 0)]
+    while stack:
+        path, depth = stack.pop()
+        if depth >= _DISCOVER_MAX_DEPTH:
+            continue
+        try:
+            entries = sorted(item for item in path.iterdir() if item.is_dir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name == ".git":
+                continue
+            if (entry / ".git").exists():
+                if _tree_has_tracked_changes(deps, str(entry)):
+                    found.append(str(entry.resolve()))
+                continue
+            stack.append((entry, depth + 1))
+    return sorted(dict.fromkeys(found))
+
+
 def resolve_edit_tree(
-    deps: ExecutorDeps, *, claimed: str | None = None
+    deps: ExecutorDeps, *, claimed: str | None = None, discover: bool = False
 ) -> tuple[str, str]:
     """op.edit 的选树：主树优先，**按哪棵树上有改动**回退上游仓，再核验声称树。
 
@@ -255,6 +304,11 @@ def resolve_edit_tree(
     - 主树干净、上游树有改动 → 上游树，说明记下落点在上游；
     - resolved 两树都干净、声称树核验过（:func:`_claimed_edit_tree`）→ 声称树，
       说明记下落点在 agent 自主克隆仓；
+    - resolved 两树都干净、声称缺位或未过核验、``discover`` 为真且 run 目录内
+      **唯一**一棵带改动的仓（:func:`discover_edit_trees`）→ 该仓；多棵则不选，
+      候选进说明。``discover`` 只给没有声称通道的调用方（测量侧拿到的 cwd 是
+      量具工作目录、不是编辑树）——op.edit 有声称通道，它缺 work_dir 的拒收是
+      教学门，不能用发现把它抹掉；
     - 都干净 → 主树——"干净即失败"的措辞以主树为准；
     - 主树缺失、上游树在 → 上游树；两棵都没有 → 失败，沿用
       :func:`resolve_tree` 的原因。
@@ -298,6 +352,31 @@ def resolve_edit_tree(
                 f"克隆的仓 {claimed_tree}（cann_auto_clone 预授权面，已核验在 run "
                 "目录内且为带改动的 git 仓）"
             )
+        else:
+            # **按位置发现只给没有声称通道的调用方**（``discover=True``，当前仅
+            # 测量侧 ``rebuild.edit_facts``）：op.edit 有声称通道，它缺 work_dir
+            # 时的拒收是**教学门**——拒文点名没带 work_dir、教怎么填（0032 的
+            # 教训），控制面替它把树找出来等于把那道门删了（「控制面替人猜等于
+            # 删掉门禁」）。测量侧没有这条通道：run_test 触发拿到的 cwd 是量具
+            # 工作目录、不是编辑树，于是只能按位置找。唯一一棵带改动的仓即采信
+            # （判据同口径）；多棵则不选，候选进 note 由调用方报出来——归属不了
+            # 就不猜，猜错＝读数按错的编辑归属，那是无声的错
+            discovered = discover_edit_trees(deps) if discover else []
+            if len(discovered) == 1:
+                selected = discovered[0]
+                claim_reason = ""
+                note = (
+                    f"resolved 两树（{main or '主树缺失'}"
+                    f"{'、' + fallback if fallback else ''}）干净，按位置发现 run "
+                    f"目录内唯一带改动的仓 {selected}（判据同第三棵树：在 run 目录"
+                    "内、是 git 仓、有已跟踪改动）"
+                )
+            elif len(discovered) > 1:
+                note = (note + "；" if note else "") + (
+                    "run 目录内有多棵带改动的仓（"
+                    + "、".join(discovered[:5])
+                    + "）——归属不了就不猜，编辑树须由提案的 work_dir 点明"
+                )
     if claimed:
         # 一致性比对同一把锚（相对路径先锚 run 目录）：比对的两侧若一边按
         # cwd 解析、一边是选树的绝对路径，相对形态会永远判不一致

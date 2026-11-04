@@ -887,3 +887,27 @@ def test_empty_touched_refusal_names_the_channel_it_came_from(tmp_path):
     assert "工作树现抄" in outcome.error
     assert "patch.diff" not in outcome.error  # 不指一个不存在的文件
     assert outcome.metrics["failure_stage"] == "rebuild"
+
+
+def test_unattributed_dirty_repos_are_refused_not_silently_skipped(tmp_path):
+    """看得见改动却归属不了＝拒收，不能并进 no_edit（27B 病灶的无声那一面）。
+
+    "真的没编辑"与"有编辑但不知是哪一棵"处置相反：前者测量照跑（基线轮的读数
+    仍有意义），后者照跑就是把未重建的旧栈读数记在新编辑账上，而且不报错——
+    正是预量重建环要防的那件事。拒文须把候选说清楚，排障才有下一步。
+    """
+    deps = make_deps(tmp_path)
+    facts = rb.EditFacts(
+        source="worktree",
+        unattributed=[str(tmp_path / "cann-src" / "ops-nn"), str(tmp_path / "other")],
+    )
+
+    outcome = rb.ensure_rebuilt(deps, tmp_path / "rounds" / "1", facts=facts, op=OP)
+
+    assert not outcome.ok
+    assert outcome.error_class == ERROR_CONTRACT
+    assert "ops-nn" in outcome.error
+    assert "other" in outcome.error
+    assert "不猜" in outcome.error
+    assert outcome.metrics["failure_stage"] == "rebuild"
+    assert outcome.metrics["measured"] is False

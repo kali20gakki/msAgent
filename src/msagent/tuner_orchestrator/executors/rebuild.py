@@ -271,13 +271,16 @@ class EditFacts:
     ``fingerprint`` 与测量执行器盖章用同一个值（同源同算法，见 :func:`edit_facts`）；
     ``tree`` 为编辑落点（轮记录的 tree 或工作树选树的结果）；``touched`` 为触面
     文件（diff 头的 b/ 侧＋未入 diff 的新增文件）——重建与否按它判；``source``
-    记录事实来自轮产物（round）还是工作树现抄（worktree）。
+    记录事实来自轮产物（round）还是工作树现抄（worktree）；``unattributed`` 为
+    **看得见却归属不了的带改动的仓**（run 目录内有多棵，选树按"不猜"弃选）——
+    它非空时重建环拒收而不是按"无编辑"跳过：真有编辑而测量照跑，盖的是旧栈。
     """
 
     fingerprint: str | None = None
     tree: str = ""
     touched: list[str] = field(default_factory=list)
     source: str = ""
+    unattributed: list[str] = field(default_factory=list)
 
 
 # git 统一 diff 的文件头（b/ 侧即修改/新增/重命名后磁盘上的路径；删除文件的
@@ -314,9 +317,7 @@ def _json_or(path: Path) -> Any:
         return None
 
 
-def edit_facts(
-    deps: ExecutorDeps, round_dir: Path | str, *, claimed: str | None = None
-) -> EditFacts:
+def edit_facts(deps: ExecutorDeps, round_dir: Path | str) -> EditFacts:
     """出：本次测量要归属的编辑事实（指纹与执行器盖章同源同值）。
 
     双源与 perf/accuracy 盖章的回落同一顺序：先读轮产物（提交后的机器通道：
@@ -324,18 +325,19 @@ def edit_facts(
     通道：选树→生 diff）——两处的指纹值按构造相等（``om.edit_fingerprint`` 同入
     同算法），盖章与重建判定不会各说各话。
 
-    ``claimed`` 是提案声称的工作目录（上游为 ``plan.json`` 的 ``work_dir``，调用
-    方从 params 的 ``cwd`` 原样透传；锚定由 :func:`patch._anchor_work_dir` 单点
-    负责）。**它是会话内通道能否看见第三棵树的全部前提**：``cann_auto_clone``
-    预授权的克隆仓路径只有 agent 知道（控制面代码与 resolved 都不含它），而对
-    CANN 内置算子，resolved 两棵树在结构上必然干净——不把 claimed 传下去，
-    :func:`patch.resolve_edit_tree` 在「提案没带 work_dir」处就断了第三棵树的
-    采信路，选出的是干净主树、diff 为空。后果两面（27B 两个 run 同点卡死实
-    证）：提交侧 op.edit 永判 contract_violation「缺同指纹精度记录」——它走轮
-    产物源、是带 claimed 核验的，看得见真改动，于是两条通道对同一棵树一个可见
-    一个不可见，契约与能力面互锁；更危险的一面是本模块按 ``touched`` 空走
-    ``no_edit`` 跳过重建而测量照跑，**旧栈读数被当新栈归属**，正是预量重建环
-    要防的那件事。两条通道须同口径。
+    **测量通道没有可声称的编辑树可带**，所以这里不传 ``claimed``：声称这个值的
+    两条通道含义不同——op.edit 的 ``work_dir`` 是提案自带的编辑树，run_test 触发
+    拿到的 ``cwd`` 来自 ``plan.json`` 的 ``work_dir``＝量具的工作目录。27B 形态
+    下两者结构上就是两样东西（bench 在工程仓下跑、编辑在 ``<run>/cann-src`` 的
+    克隆仓里），把 cwd 当声称的编辑树核验必败，且失败文案会说一句假话。编辑树
+    由 :func:`patch.discover_edit_trees` 按位置发现（判据与第三棵树同口径）。
+
+    这一步错了的后果两面（真机 27B 两个 run 卡死同一点）：提交侧 op.edit 永判
+    contract_violation「缺同指纹精度记录」（它带 claimed 核验、看得见真改动，
+    于是两条通道对同一棵树一个可见一个不可见，契约与能力面互锁）；更危险的
+    一面是本模块按 ``touched`` 空走 ``no_edit`` 跳过重建而测量照跑，**旧栈读数
+    被当新栈归属**。故取不到事实时把「看得见却归属不了的仓」一并带出
+    （``unattributed``）——有改动而归属不了时重建环拒收，不走静默跳过。
     """
     base = Path(round_dir)
     try:
@@ -356,12 +358,14 @@ def edit_facts(
         )
     from msagent.tuner_orchestrator.executors import patch as pt
 
-    tree, _note = pt.resolve_edit_tree(deps, claimed=claimed)
+    tree, _note = pt.resolve_edit_tree(deps, discover=True)
     if not tree:
-        return EditFacts(source="worktree")
+        return EditFacts(source="worktree", unattributed=pt.discover_edit_trees(deps))
     generated = pt.generate_diff(deps, tree)
     if not generated.ok:
-        return EditFacts(source="worktree")
+        # 选中的树上没有可取的 diff：真的没编辑，还是有编辑而选树弃选了（run
+        # 目录内多棵带改动的仓，"不猜"）——两者在这里长得一样，必须分开
+        return EditFacts(source="worktree", unattributed=pt.discover_edit_trees(deps))
     from msagent.tuner_orchestrator.phases import op_machine as om
 
     return EditFacts(
@@ -493,6 +497,19 @@ def ensure_rebuilt(
     拒文指路）。同指纹且产物在→跳过重建（stamp 幂等）。
     """
     base = Path(round_dir)
+    if facts.unattributed:
+        # 看得见改动却归属不了：选树按"不猜"弃选（run 目录内多棵带改动的仓）。
+        # 这一支不能并进 no_edit——"真的没编辑"与"有编辑但不知是哪一棵"的处置
+        # 相反：前者测量照跑（基线/无编辑轮的读数仍有意义），后者照跑就是把旧
+        # 栈读数记在新编辑账上，**而且无声**。宁可拒收并把候选说清楚
+        return _fail(
+            "run 目录内有带改动的 git 仓（"
+            + "、".join(facts.unattributed[:5])
+            + "），但归属不到本次测量——控制面不猜是哪一棵。读数若照跑，盖的是"
+            "未重建的旧栈而账记在新编辑上。由提案点明编辑树（op.edit 的 "
+            "work_dir）后重派；run 目录内只有一棵带改动的仓时控制面自己认得出",
+            error_class=ERROR_CONTRACT,
+        )
     if facts.fingerprint is None:
         return RebuildOutcome(
             ok=True,
