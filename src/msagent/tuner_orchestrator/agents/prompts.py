@@ -312,7 +312,28 @@ def _section_deliverable(proj: StateProjection) -> list[str]:
             )
         lines.append("")
     elif proj.product_present:
-        lines += ["该产物已存在且校验通过——若无需修改，直接执行下方 resume 即可。", ""]
+        if (
+            proj.phase == pm.ATTRIBUTION
+            and proj.selected is None
+            and proj.non_operator is not True
+        ):
+            # 真机 1.95 r2 定谳（d73700e 装机后）：判死候选被结转标 exhausted 后，
+            # 池子 schema 合法但无 selected——此行若照旧说「校验通过、直接
+            # resume」，每个重新调起的会话都据此判「件已齐」零提案收工
+            # （serial 2/3 连续 24/14 turns 零动作，烧完自动调起额度）。
+            # schema 合法 ≠ 阶段完成：AT-3 缺口必须对着 agent 说破。
+            lines += [
+                "该产物已存在且校验通过，但**池中尚无 selected 候选**——这正是你"
+                "被调起的原因：从已定位的 pending 里 select 一个（或按结转段的"
+                "复活条款重选），把池里 status=selected 落定后重新落盘 resume。"
+                "**文件原样放着 resume 不会放行**——控制面在等 selected。",
+                "",
+            ]
+        else:
+            lines += [
+                "该产物已存在且校验通过——若无需修改，直接执行下方 resume 即可。",
+                "",
+            ]
 
     lines += [
         "落盘后执行（控制面读到合规产物即自行继续，不需要另发通知）：",

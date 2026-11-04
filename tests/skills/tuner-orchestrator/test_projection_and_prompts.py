@@ -514,6 +514,105 @@ def test_missing_selected_is_reported_in_tuning_phase(tmp_path):
     assert any("选中候选" in item for item in proj.missing_facts)
 
 
+def test_missing_selected_is_reported_in_attribution_too(tmp_path):
+    """归因阶段同样要说（真机 1.95 r2 实锤）。
+
+    判死候选被结转标 exhausted 后，池子 schema 合法但无 selected——「缺失事实」
+    若不说破，fresh 会话读不出「还差一个 selected」，连判「件已齐」零提案，
+    烧掉两个自动调起额度（serial 2/3：24/14 turns 零动作）。
+    """
+    hotspots = {
+        "round": 2,
+        "non_operator": False,
+        "candidates": [
+            {
+                "op": "demo_op",
+                "source": "vllm-ascend",
+                "status": "exhausted",
+                "score_pct": 13.3,
+                "rejected_in_round": 1,
+                "reject_reason": "reject_declared_negative",
+            }
+        ],
+    }
+    run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots, round_no=2)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    assert proj.selected is None
+    assert any("选中候选" in item for item in proj.missing_facts)
+
+
+def test_non_operator_pool_is_not_missing_a_selection(tmp_path):
+    """non_operator=true 的池子合法无 selected——那不是缺件，不得误报。"""
+    hotspots = {
+        "round": 1,
+        "non_operator": True,
+        "candidates": [
+            {"op": "demo_op", "source": "vllm", "status": "pending", "score_pct": 9.9}
+        ],
+    }
+    run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.non_operator is True
+    assert not any("选中候选" in item for item in proj.missing_facts)
+    # 交接提示词面同样放行：非算子瓶颈的合法产物走「直接 resume」原句
+    text = render_handoff(proj)
+    assert "直接执行下方 resume 即可" in text
+
+
+def test_attribution_prompt_says_a_valid_pool_still_needs_a_selection(tmp_path):
+    """schema 合法 ≠ 阶段完成（真机 1.95 r2 实锤）。
+
+    无 selected 的归因池若照旧教 agent「直接 resume 即可」，它就照做收工零提案
+    ——交付一节必须把 AT-3 缺口说破，并指明该干什么（select 一个 pending 或
+    按复活条款重选）。
+    """
+    hotspots = {
+        "round": 2,
+        "non_operator": False,
+        "candidates": [
+            {
+                "op": "demo_op",
+                "source": "vllm-ascend",
+                "status": "exhausted",
+                "score_pct": 13.3,
+                "rejected_in_round": 1,
+                "reject_reason": "reject_declared_negative",
+            },
+            {
+                "op": "other_op",
+                "source": "vllm-ascend",
+                "status": "pending",
+                "score_pct": 9.1,
+                "source_path": "/src/other.py",
+                "shapes_topn": [["4,64", "int32"]],
+            },
+        ],
+    }
+    run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots, round_no=2)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    # auto 会话面（render_role）：缺失事实直达事实节——serial 4 读得到「还差
+    # 一个 selected」这一现在时真相，不再被上一场的收尾说明带偏
+    role_text = render_role(proj, "analyst")
+    assert "本轮选中候选" in role_text
+    # 交接面（render_handoff）：不得再教「直接 resume 即可」
+    text = render_handoff(proj)
+    assert "尚无 selected 候选" in text
+    assert "控制面在等 selected" in text
+    assert "直接执行下方 resume 即可" not in text
+
+
+def test_attribution_prompt_with_a_selection_keeps_the_passing_line(tmp_path):
+    """有 selected 的合法池照旧——反向对照，防把正常重入也拦下。"""
+    hotspots = {"round": 2, "non_operator": False, "candidates": [SELECTED]}
+    run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots, round_no=2)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    text = render_handoff(proj)
+    assert "直接执行下方 resume 即可" in text
+    assert "尚无 selected 候选" not in text
+    role_text = render_role(proj, "analyst")
+    assert "本轮选中候选" not in role_text
+
+
 def test_projection_collects_round_history(tmp_path):
     """历史各轮的收益与裁决被投进来，且按轮号升序。"""
     rounds = {
