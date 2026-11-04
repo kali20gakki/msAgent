@@ -57,6 +57,25 @@ DELIVERABLES = ("trace_view.json", "op_statistic.csv", "kernel_details.csv")
 TIMELINE_ONLY_DELIVERABLES = ("trace_view.json", "api_statistic.csv", "task_time.csv")
 # 判定 prefill 型的输入输出长度比阈值（经验值）
 PREFILL_RATIO = 4.0
+# 分析面交付件全集——skill 线等价视野。上方两个必需集只管采集校验（缺一拦）；
+# 本清单管「有什么可读」的呈报面：skill 工作流直接读 raw 目录、什么在场读什么，
+# 编排线的归因 analyst 只看得见提示词渲染面——两线视野必须一致，否则 27B 教训
+# 重演：communication 件不在必需集＝不在渲染面，agent 守「op_statistic 为唯一
+# 依据」窄口径时通信热点整族缺席（op_statistic 只含 AI_Core 算子、天然零通信行，
+# 通信耗时的数据源在 kernel_details 的 COMMUNICATION 类行与 communication 件里）。
+# present-if-present：清单外的落盘伴件（analyse.done、*.db）是解析痕迹不是分析
+# 输入，不在此列。
+ANALYTICAL_DELIVERABLES = (
+    "trace_view.json",
+    "op_statistic.csv",
+    "kernel_details.csv",
+    "operator_details.csv",
+    "communication.json",
+    "communication_matrix.json",
+    "step_trace_time.csv",
+    "api_statistic.csv",
+    "task_time.csv",
+)
 
 
 def required_deliverables(

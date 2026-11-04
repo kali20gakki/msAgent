@@ -57,7 +57,9 @@ SKILL_BY_PHASE: dict[str, tuple[str, ...]] = {
 TASK_BY_PHASE: dict[str, str] = {
     pm.ATTRIBUTION: (
         "读本轮整网采集的交付件，判断瓶颈在哪、是否可落地为算子问题、本轮选哪个候选，"
-        "然后把候选池落盘"
+        "然后把候选池落盘。排行合并全部在场数据源：op_statistic 只含 AI_Core 算子、"
+        "零通信行，通信耗时从 kernel_details 的 COMMUNICATION 类行与 communication "
+        "件读（各负载在场文件见事实清单），通信热点与算子候选同池，不得单源排行"
     ),
     pm.OPERATOR_TUNING: (
         "对选中的那一个算子做调优：定 Bound、选机制、单变量迭代，到停止准则为止，"
@@ -81,7 +83,10 @@ ROLE_TASK_BY_PHASE: dict[str, str] = {
     pm.ATTRIBUTION: (
         "读本轮整网采集的交付件，判断瓶颈在哪、是否可落地为算子问题、本轮选哪个候选，"
         "然后**经 emit_intent 提案**把结论交给控制面落盘（候选池由 attribution.analyze "
-        "写，定位与选中由后两个动作补）"
+        "写，定位与选中由后两个动作补）。排行合并全部在场数据源：op_statistic 只含 "
+        "AI_Core 算子、零通信行，通信耗时从 kernel_details 的 COMMUNICATION 类行与 "
+        "communication 件读（各负载在场文件见事实清单），通信热点与算子候选同池，"
+        "不得单源排行"
     ),
     pm.OPERATOR_TUNING: (
         "对选中的那一个算子做调优：定 Bound、选机制、单变量改-测迭代，到停止准则为止。"
@@ -609,18 +614,26 @@ def _section_facts(proj: StateProjection) -> list[str]:
         for load in proj.loads:
             if load.has_operator_stats:
                 note = (
-                    "有算子级统计（op_statistic / kernel_details），按它排算子耗时占比"
+                    "有算子级统计。**多源排行口径**：op_statistic 只含 AI_Core 算子、"
+                    "零通信行；kernel_details 是全量 kernel 明细，Core Type="
+                    "COMMUNICATION 的行就是通信 kernel；communication.json / "
+                    "communication_matrix.json（若在）是通信耗时数据源；"
+                    "step_trace_time.csv（若在）给 Computing/Communication/Free 三桶"
+                    "——通信热点与算子候选同池，不得以 op_statistic 单源排行"
                 )
             elif load.ok:
                 note = (
                     "交付件齐备但**只有时间线级产物**——该负载按输入输出长度判为 "
-                    "prefill 型，算子级统计不在其必需集内，别在这里找占比"
+                    "prefill 型，算子级统计不在其必需集内，别在这里找算子占比；"
+                    "时间线（trace_view）仍可用于整体时间分布与通信屏障定性"
                 )
             else:
                 note = f"交付件不全，缺 {'、'.join(load.missing) or '未记录'}"
             lines.append(f"  - `{load.name}`：{note}")
             for output in load.output_dirs:
                 lines.append(f"      交付件：`{output}/`")
+            if load.analysis_files:
+                lines.append(f"      在场分析件：{'、'.join(load.analysis_files)}")
         if proj.profile_window_seconds is not None:
             lines.append(f"  - 采集窗口：{proj.profile_window_seconds} 秒")
 

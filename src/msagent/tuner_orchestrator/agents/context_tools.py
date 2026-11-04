@@ -60,6 +60,7 @@ def get_state(
             {
                 "name": load.name,
                 "has_operator_stats": load.has_operator_stats,
+                "analysis_files": list(load.analysis_files),
                 "missing": list(load.missing),
             }
             for load in proj.loads

@@ -66,6 +66,20 @@ class LoadFact:
             name in ("op_statistic.csv", "kernel_details.csv") for name in self.present
         )
 
+    @property
+    def analysis_files(self) -> tuple[str, ...]:
+        """出：在场分析件，按 ``ANALYTICAL_DELIVERABLES`` 的 canon 序。
+
+        skill 工作流直接读 raw 目录、什么在场读什么；编排线的 analyst 只看得见
+        提示词渲染面——本属性把「有什么可读」原样投出去，两线视野对齐。canon
+        外的落盘伴件（analyse.done、*.db）不投：那是解析痕迹不是分析输入。
+        """
+        from msagent.tuner_orchestrator.executors.profiling import (
+            ANALYTICAL_DELIVERABLES,
+        )
+
+        return tuple(name for name in ANALYTICAL_DELIVERABLES if name in self.present)
+
 
 @dataclass
 class RoundFact:

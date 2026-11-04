@@ -60,7 +60,7 @@ keywords: [hotspot, attribution, admission, 归因, 准入, operator, cannbot, c
 | 输入 | 来源 | 缺失时处理 |
 |---|---|---|
 | 候选清单 `round-N/hotspots.json` | F0 落盘（字段契约见下"落盘字段契约"，候选 status=pending） | **先回 F 补齐落盘再归因**——禁止只凭对话记忆开始归因 |
-| profiling 三件套 | E 阶段 `round-N/profiling/`：`op_statistic.csv` + `kernel_details.csv` + `api_statistic.csv` | 缺件回 E 补采/补解析 |
+| profiling 分析件 | E 阶段 `round-N/profiling/`：`op_statistic.csv`（AI_Core 算子聚合，**零通信行**）+ `kernel_details.csv`（全量 kernel 明细，含 Core Type=COMMUNICATION 的通信 kernel）+ `api_statistic.csv`；`operator_details.csv` / `communication.json` / `communication_matrix.json` / `step_trace_time.csv` 在场时同为分析输入（通信耗时与 Computing/Communication/Free 三桶的数据源） | 缺件回 E 补采/补解析 |
 | vllm-ascend 源码树 | `pip show vllm_ascend` 的 Editable project location | 询问用户 |
 | vllm 上游源码树 | `pip show vllm` 的位置（含 `model_executor/models/` 模型实现层） | 询问用户 |
 | CANN ops-* / torch_npu / 模型仓及第三方库源码 | A 阶段输入、用户对话，或 TOP1 选中时按第 3 步询问获取 | 无则按第 3 步准入规则处理 |

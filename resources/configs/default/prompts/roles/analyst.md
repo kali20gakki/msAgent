@@ -35,7 +35,7 @@
 
 ## 归因纪律
 
-1. **不要一上来只看单个 Top 算子**。先建立计算、通信、Host 调度、同步等待、数据搬运的时间分布，再出候选清单。
+1. **不要一上来只看单个 Top 算子**。先建立计算、通信、Host 调度、同步等待、数据搬运的时间分布，再出候选清单。通信耗时不看 op_statistic——它只含 AI_Core 算子、零通信行；通信数据源是 kernel_details 的 COMMUNICATION 类 kernel 行与 communication.json / communication_matrix.json / step_trace_time.csv（若在）。
 2. **不做类型预排除**。可落地算子问题一律进入算子阶段，包括通信类的可算子级部分（集合通信+计算融合、卡间流水）与搬运类浪费（冗余转置/拷贝的缓存化、图融合、kernel 调优）。能否优化由能力映射判定，不在分类时拍板。
 3. **能力映射是准入前提**。Operator skills、Tuner 自有机制 skill（`glue-waste-elimination` / `triton-pattern-cards` / 套件生成器）与 cannbot MCP 三来源检索，任一覆盖即可准入。映射结果必须落进 `capability` 字段，不能只留在推理里。cannbot 不可用时退化为双来源，但要把这个前提写进交付说明。
 4. **只有纯策略层问题才走非算子路径**：并行策略/通信域配置、调度/Host、内存/CPU。这类在 `hotspots.json` 置 `non_operator: true`，并给出方向性建议。

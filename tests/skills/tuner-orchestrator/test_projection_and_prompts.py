@@ -635,7 +635,7 @@ def test_handoff_prompt_warns_which_load_lacks_operator_stats(tmp_path):
     )
     text = _handoff(tmp_path, pm.ATTRIBUTION, manifest=manifest)
     assert "只有时间线级产物" in text
-    assert "别在这里找占比" in text
+    assert "别在这里找算子占比" in text
 
 
 def test_handoff_prompt_shows_schema_errors_and_says_not_to_redo(tmp_path):
@@ -808,6 +808,117 @@ def test_load_fact_has_operator_stats_is_pure():
         name="decode", ok=False, parsed=False, present=("kernel_details.csv",)
     )
     assert with_stats.has_operator_stats is True
+
+
+def test_load_fact_analysis_files_follow_canon_and_skip_byproducts():
+    """在场分析件按 canon 序投出；解析伴件（analyse.done、*.db）不投。
+
+    skill 线直接读 raw 目录、什么在场读什么；编排线 analyst 只看得见渲染面——
+    ``analysis_files`` 是两线视野对齐的载体，伴件混进去会引导 agent 去啃原始 db。
+    """
+    from msagent.tuner_orchestrator.executors.profiling import ANALYTICAL_DELIVERABLES
+
+    # 必需集必须是 canon 的子集——canon 缺了必需件就不是「视野对齐」是「放水」
+    required = {
+        "trace_view.json",
+        "op_statistic.csv",
+        "kernel_details.csv",
+        "api_statistic.csv",
+        "task_time.csv",
+    }
+    assert required <= set(ANALYTICAL_DELIVERABLES)
+    # 通信数据源三件必须在 canon 里——27B 教训的正面修复对象
+    assert "communication.json" in ANALYTICAL_DELIVERABLES
+    assert "communication_matrix.json" in ANALYTICAL_DELIVERABLES
+    assert "step_trace_time.csv" in ANALYTICAL_DELIVERABLES
+
+    # present 取 1.95 真机 decode 窗 raw 目录实录（含伴件）
+    load = LoadFact(
+        name="decode_128",
+        ok=True,
+        parsed=True,
+        present=(
+            "analyse.done",
+            "analysis.db",
+            "api_statistic.csv",
+            "ascend_pytorch_profiler_0.db",
+            "communication.json",
+            "communication_matrix.json",
+            "kernel_details.csv",
+            "operator_details.csv",
+            "op_statistic.csv",
+            "step_trace_time.csv",
+            "task_time.csv",
+            "trace_view.json",
+        ),
+    )
+    assert load.analysis_files == (
+        "trace_view.json",
+        "op_statistic.csv",
+        "kernel_details.csv",
+        "operator_details.csv",
+        "communication.json",
+        "communication_matrix.json",
+        "step_trace_time.csv",
+        "api_statistic.csv",
+        "task_time.csv",
+    )
+
+
+def test_attribution_prompt_pins_multi_source_ranking_and_lists_files(tmp_path):
+    """归因提示词钉死多源排行口径，并投出各负载的在场分析件清单。
+
+    27B 真机教训：机器渲染面只提 op_statistic/kernel_details（「按它排算子耗时
+    占比」）时，agent 守「op_statistic 为唯一依据」窄口径，通信热点整族缺席
+    （top-12 门槛仅 1.07%，decode 窗 hcom 实传约 3.3% 本可排次席）。修后面必须
+    同时带三样：多源口径注记、通信数据源语义、在场文件清单。
+    """
+    manifest = manifest_with(
+        {
+            "decode_128": {
+                "ok": True,
+                "parsed": True,
+                "missing": [],
+                "present": [
+                    "communication.json",
+                    "communication_matrix.json",
+                    "kernel_details.csv",
+                    "op_statistic.csv",
+                    "step_trace_time.csv",
+                    "trace_view.json",
+                ],
+            },
+            "prefill_2048": {
+                "ok": True,
+                "parsed": True,
+                "missing": [],
+                "present": ["trace_view.json", "api_statistic.csv", "task_time.csv"],
+            },
+        }
+    )
+    run_dir = make_run(tmp_path, baseline=BASELINE, manifest=manifest)
+    text = render_role(project(run_dir, phase=pm.ATTRIBUTION, round_no=1), "analyst")
+
+    # 多源口径注记与通信数据源语义进渲染面
+    assert "零通信行" in text
+    assert "COMMUNICATION" in text
+    assert "不得以 op_statistic 单源排行" in text
+    # 在场分析件清单投出：communication 件必须可见（此前不在渲染面＝27B 缺席根因）
+    assert "在场分析件" in text
+    assert "communication.json" in text
+    # prefill 型注记保留原判据，并补时间线可定性一条
+    assert "别在这里找算子占比" in text
+
+    # 任务句（交接/提案两形态）同带口径 pin——机器面与任务面一条纪律
+    from msagent.tuner_orchestrator.agents.prompts import (
+        ROLE_TASK_BY_PHASE,
+        TASK_BY_PHASE,
+    )
+
+    assert "零通信行" in TASK_BY_PHASE[pm.ATTRIBUTION]
+    assert "不得单源排行" in TASK_BY_PHASE[pm.ATTRIBUTION]
+    assert "零通信行" in ROLE_TASK_BY_PHASE[pm.ATTRIBUTION]
+    assert "不得单源排行" in ROLE_TASK_BY_PHASE[pm.ATTRIBUTION]
 
 
 # ------------------------------------------- 真机反馈补齐的五类事实
