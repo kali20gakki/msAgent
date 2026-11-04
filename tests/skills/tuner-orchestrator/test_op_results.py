@@ -713,6 +713,27 @@ def test_plan_accepts_a_wellformed_accuracy_regex(tmp_path):
     assert payload["accuracy_regex"] == "acc_avg.*=\\s*([0-9.]+)"
 
 
+def test_plan_refuses_an_overescaped_accuracy_regex(tmp_path):
+    """真机 27B run A 定谳形态：plan 把正则多包了一层转义——提交时即拒。
+
+    写成 "accuracy":\\\\s*"pass"（反斜杠双写）：编译完全合法、编译预检
+    拦不住；运行时它要求输出中真有字面反斜杠，JSON 精度行永远没有，于是
+    exit 0 三连 contract_violation 熔断（run A 的 op.accuracy-0023/0024/
+    0025 三行 params 逐字同参、DB 直读定谳）。读数正则里「字面反斜杠后跟
+    s/d/w/b/n」没有合法用例——宁可拦紧（误拦的代价是改写一轮重提），把
+    「跑三次才死」提前到「提交时就死」。
+    """
+    result, _ = plan_task(
+        tmp_path,
+        accuracy_command=["aisbench", "--port", "8003"],
+        accuracy_covers="aisbench 全集打在推理服务上，覆盖被改算子的调用路径",
+        accuracy_regex='"accuracy":\\\\s*"pass"',
+    )
+    assert result.ok is False
+    assert "多包了一层转义" in (result.error or "")
+    assert "单层转义" in (result.error or "")
+
+
 def test_plan_refuses_suite_error_codes_without_an_accuracy_command(tmp_path):
     """孤立的 accuracy_suite_error_codes 拒收——错误码语义挂在精度命令的套件上。
 
@@ -2058,6 +2079,106 @@ def test_accuracy_with_regex_fails_when_the_reading_is_absent(tmp_path):
     assert not (run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "accuracy.json").exists()
 
 
+def test_accuracy_regex_miss_persists_evidence_and_hints_the_overescape(tmp_path):
+    """真机 27B run A 形态直测：判据写错（过转义永不命中）时证据与出路齐给。
+
+    run A 的 op.accuracy 三死全在「exit 0＋regex 未命中」——失败行只有一句
+    死文案：输出长什么样、正则被解析成什么，一概没留，agent 诊断不出
+    「过转义」也改不了参数。现在失败行 metrics 带输出尾与判据原文、留档
+    rounds/<i>/accuracy.invalid.json（与成功侧 accuracy.json 同目录对照）、
+    拒文回显正则＋明示过转义疑点＋指「改参经 op.plan 重提即起新任务」的路
+    （幂等键含参数指纹：参数变即新键新任务，本行失败不拦路）。
+    """
+    import json as _json
+
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import (
+        ERROR_CONTRACT,
+        ExecutorDeps,
+    )
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    bad_regex = '"accuracy":\\\\s*"pass"'
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=RegexBenchScripts('ACC_JSON {"accuracy": "pass"}\n'),
+        http_post=lambda url, timeout: 200,
+    )
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "command": ["aisbench", "--port", "8003"],
+            "accuracy_regex": bad_regex,
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert result.error_class == ERROR_CONTRACT
+    # 证据三件套进失败行 metrics（dispatcher 持久化非空 metrics）
+    assert result.metrics["accuracy_invalid_reason"] == "exit0_regex_miss"
+    assert result.metrics["accuracy_regex"] == bad_regex
+    assert '{"accuracy": "pass"}' in result.metrics["stdout_tail"]
+    rel = result.metrics["evidence_path"]
+    assert rel.endswith("accuracy.invalid.json")
+    # 档案件在盘、与成功侧 accuracy.json 同目录可对照
+    payload = _json.loads((run_dir / rel).read_text(encoding="utf-8"))
+    assert payload["reason"] == "exit0_regex_miss"
+    assert payload["stdout_tail"]
+    assert payload["accuracy_regex"] == bad_regex
+    # 拒文：回显判据原文＋过转义明示＋改参重提出路＋留档路径
+    assert repr(bad_regex) in (result.error or "")
+    assert "多包了一层转义" in (result.error or "")
+    assert "op.plan 重提" in (result.error or "")
+    assert rel in (result.error or "")
+    # 不落精度结论的纪律不变：pass 字段没资格写
+    assert not (run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "accuracy.json").exists()
+
+
+def test_accuracy_regex_miss_persists_evidence_without_the_overescape_hint(tmp_path):
+    """判据没过转义、单纯没命中（读数确实没打出来）——证据照留、疑点不说。
+
+    过转义明示只在签名在场时给，不冤枉写法；其余证据与出路同款。
+    """
+    from msagent.tuner_orchestrator.executors import operator as op_exec
+    from msagent.tuner_orchestrator.executors.base import (
+        ERROR_CONTRACT,
+        ExecutorDeps,
+    )
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    deps = ExecutorDeps(
+        run_dir=run_dir,
+        scripts=RegexBenchScripts("connection refused on :8003\n"),
+        http_post=lambda url, timeout: 200,
+    )
+    task = Task(
+        task_id="t",
+        kind="op.accuracy",
+        params={
+            "op": OP,
+            "round_no": 1,
+            "edit_round": 1,
+            "command": ["aisbench", "--port", "8003"],
+            "accuracy_regex": "acc_avg.*=\\s*([0-9.]+)",
+        },
+    )
+    result = op_exec.accuracy(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok is False
+    assert result.error_class == ERROR_CONTRACT
+    assert result.metrics["accuracy_invalid_reason"] == "exit0_regex_miss"
+    assert result.metrics["evidence_path"].endswith("accuracy.invalid.json")
+    assert "多包了一层转义" not in (result.error or "")
+    assert "op.plan 重提" in (result.error or "")
+
+
 def test_accuracy_with_regex_passes_when_the_reading_matches(tmp_path):
     """退出码 0 且读数命中 → pass，产物记双重判据口径。"""
     import json as _json
@@ -2179,6 +2300,11 @@ def test_accuracy_fail_signature_beats_the_green_verdict(tmp_path):
     assert result.ok is False
     assert result.error_class == ERROR_CONTRACT
     assert "失败签名" in (result.error or "")
+    # 失败行同样留证据（run A 教训：死文案排障只能靠猜）——输出尾与判据
+    # 原文进 metrics 与 rounds/<i>/accuracy.invalid.json，路径进拒文
+    assert result.metrics["accuracy_invalid_reason"] == "fail_signature"
+    assert result.metrics["evidence_path"].endswith("accuracy.invalid.json")
+    assert result.metrics["evidence_path"] in (result.error or "")
     # 不落精度结论：测都没测成，一份 pass 字段都没资格写
     assert not (run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "accuracy.json").exists()
 
@@ -2310,6 +2436,10 @@ def test_a_declared_suite_error_code_is_an_unmeasured_run_not_a_verdict(tmp_path
     assert result.error_class == ERROR_ENVIRONMENT
     assert "套件自身错误" in (result.error or "")
     assert "重派" in (result.error or "")  # 说破修套件后的出路
+    # 失败行同样留证据：输出尾与判据原文进 metrics 与留档件，路径进拒文
+    assert result.metrics["accuracy_invalid_reason"] == "suite_self_error"
+    assert result.metrics["evidence_path"].endswith("accuracy.invalid.json")
+    assert result.metrics["evidence_path"] in (result.error or "")
     # 不落精度结论：测都没测成，一份 pass 字段都没资格写
     assert not (
         run_dir / "round-1" / "tuning" / OP / "rounds" / "1" / "accuracy.json"
