@@ -911,3 +911,46 @@ def test_unattributed_dirty_repos_are_refused_not_silently_skipped(tmp_path):
     assert "不猜" in outcome.error
     assert outcome.metrics["failure_stage"] == "rebuild"
     assert outcome.metrics["measured"] is False
+
+
+def test_layered_operator_repo_is_recognised_as_a_package_form(tmp_path):
+    """算子按类目分层的仓也判得出形态（真机 cann-ops-nn 直测）。
+
+    旧判据要求 op_host 就在仓根下。真机 ops-nn 的布局是 matmul/<op>/op_host——
+    根下只有类目目录与 build.sh，于是形态判不出来，重建环在「认不出编译形态」
+    处拒收一棵标准算子仓。限深扫目录（不认类目名：类目是约定、op_host 是结构
+    事实）。
+    """
+    root = tmp_path / "ops-nn"
+    (root / "matmul" / "mat_mul_v3" / "op_host").mkdir(parents=True)
+    (root / "activation" / "gelu" / "op_kernel").mkdir(parents=True)
+    (root / "build.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+
+    cls, hit = rb.classify_tree_form(root)
+
+    assert cls == rb.CLASS_CANN_BUILTIN
+    assert hit == root
+
+
+def test_a_repo_without_any_op_host_is_still_unrecognised(tmp_path):
+    """没有 op_host 的仓仍判不出形态：放宽的是深度，不是判据本身。"""
+    root = tmp_path / "ops-nn"
+    (root / "matmul" / "mat_mul_v3" / "src").mkdir(parents=True)
+    (root / "build.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    (root / ".git").mkdir()
+
+    cls, _hit = rb.classify_tree_form(root)
+
+    assert cls == ""
+
+
+def test_op_host_deeper_than_the_bound_is_not_searched(tmp_path):
+    """超出限深的 op_host 不算命中：扫描有界，判不出就如实判不出。"""
+    root = tmp_path / "ops-nn"
+    (root / "a" / "b" / "c" / "op_host").mkdir(parents=True)
+    (root / "build.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+    (root / ".git").mkdir()
+
+    cls, _hit = rb.classify_tree_form(root)
+
+    assert cls == ""

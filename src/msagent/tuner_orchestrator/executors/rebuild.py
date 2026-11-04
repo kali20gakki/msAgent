@@ -146,6 +146,11 @@ INSTALL_TIMEOUT_SEC = 300.0
 # 验证会如实判失败，而不是无限扫下去）
 MAX_SCAN_ENTRIES = 20000
 
+# 判算子工程形态时找 op_host/ 的限深与目录数上限（真机 cann-ops-nn 把算子按
+# 类目分层：matmul/<op>/op_host 在第三级，根下只有类目目录）
+OP_HOST_MAX_DEPTH = 3
+OP_HOST_MAX_DIRS = 4000
+
 # 隔离安装目录名（轮产物目录下；回退＝删目录，不碰全局 opp/vendors）
 _OPP_INSTALL_DIR = "rebuild-opp"
 
@@ -211,20 +216,57 @@ def jit_clean_argv() -> list[str]:
     ]
 
 
+def _has_op_host(root: Path) -> bool:
+    """出：仓内（限深）有没有 ``op_host/`` 目录——算子工程的结构事实。
+
+    旧判据要求 ``op_host`` 就在仓根下。真机 27B 直测推翻了这个布局假设：
+    ``cann-ops-nn`` 把算子按类目分层（``matmul/<op>/op_host``、``loss/<op>/
+    op_host``），**根下只有类目目录与 build.sh**——于是形态判不出来，重建环在
+    「编辑树认不出编译形态」处拒收，而那棵树明明是个标准算子仓。
+
+    限深扫目录而不是认类目名（matmul/、loss/…）：类目名是约定，``op_host``
+    是算子工程的结构事实——与 :func:`classify_tree_form` 「判事实不判路径约定」
+    同一条纪律。撞到即止，并设目录数上限：大仓的全量 rglob 不该由判形态这一步付。
+    """
+    frontier = [root]
+    scanned = 0
+    for _depth in range(OP_HOST_MAX_DEPTH):
+        nxt: list[Path] = []
+        for path in frontier:
+            try:
+                entries = [item for item in path.iterdir() if item.is_dir()]
+            except OSError:
+                continue
+            for entry in entries:
+                scanned += 1
+                if scanned > OP_HOST_MAX_DIRS:
+                    return False
+                if entry.name == "op_host":
+                    return True
+                if entry.name.startswith("."):
+                    continue
+                nxt.append(entry)
+        frontier = nxt
+        if not frontier:
+            break
+    return False
+
+
 def classify_tree_form(tree: Path | str) -> tuple[str, Path]:
     """入：``tree`` 编辑树路径。出：``(编译链路类别, 命中的仓根)``；认不出类别为空串。
 
     判据是 git 与目录形态的事实，不是路径约定（与 redeploy 判独立工程的
     ``_is_standalone_project`` 同一条纪律）：根下有 ``csrc/build_aclnn.sh`` 即
-    vllm-ascend 形态；有 ``build.sh`` 且含 ``op_host/`` 即算子包形态（``ops-``
-    前缀分内置/独立——两条的命令矩阵同型，差别只在仓的形态）。向上找的过程里
-    撞到 ``.git`` 或 ``csrc/`` 即止：那是另一种形态的仓根，再往上就出工程了。
+    vllm-ascend 形态；有 ``build.sh`` 且仓内（限深，见 :func:`_has_op_host`）
+    有 ``op_host/`` 即算子包形态（``ops-`` 前缀分内置/独立——两条的命令矩阵同
+    型，差别只在仓的形态）。向上找的过程里撞到 ``.git`` 或 ``csrc/`` 即止：那是
+    另一种形态的仓根，再往上就出工程了。
     """
     root = Path(tree)
     while root != root.parent:
         if (root / "csrc" / "build_aclnn.sh").is_file():
             return CLASS_VLLM_ASCEND_CSRC, root
-        if (root / "build.sh").is_file() and (root / "op_host").is_dir():
+        if (root / "build.sh").is_file() and _has_op_host(root):
             if root.name.startswith("ops-"):
                 return CLASS_CANN_BUILTIN, root
             return CLASS_STANDALONE_ASCENDC, root
