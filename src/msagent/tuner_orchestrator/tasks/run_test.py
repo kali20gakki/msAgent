@@ -22,9 +22,10 @@
   agent 转述就是自证，要用 ``get_artifact`` 读产物。
 - **预算**：单会话调用次数上限（``budget``，与 max_turns 同层的护栏）。只数实际
   执行的测量：词表/状态/服务起不来与租约被占（blocked）的不计——那些没跑；
-  预量重建环里编译失败（``failure_stage=rebuild``，刀8）与参考对齐未过
-  （``failure_stage=alignment``，刀8 Step 2）同样不计——门没过就没测到数，
-  烧的应是编辑轮不是测量预算。
+  预量重建环里编译失败（``failure_stage=rebuild``，刀8）、参考对齐未过
+  （``failure_stage=alignment``，刀8 Step 2）与生效探针判负
+  （``failure_stage=effectiveness``，生效门批件）同样不计——门没过就没测到
+  数，烧的应是编辑轮不是测量预算。
 - **租约**：经 Dispatcher 的既有机制 acquire/release（任务从动作目录带 ``npu``）。
 - **时效绑定**不在本模块：执行器在测量开始前抄工作树指纹盖章（见
   ``executors/patch.py`` 的 ``worktree_fingerprint``），提交时由 op.edit 执行器
@@ -231,13 +232,15 @@ class RunTestTrigger:
         )
         result = self._dispatcher.execute(task)
         # 预算只数实际执行的测量（刀8收窄）：预量重建环里编译失败（failure_stage=
-        # rebuild）与参考对齐未过（failure_stage=alignment，刀8 Step 2）都没测到
-        # 数——前者烧的应是编辑轮（修码重编），后者烧的应是编辑轮（修数值再测），
-        # 都不是测量预算。blocked（没跑）与本判据并列，同一条纪律
+        # rebuild）、参考对齐未过（failure_stage=alignment，刀8 Step 2）与生效
+        # 探针判负（failure_stage=effectiveness，生效门批件）都没测到数——门没过
+        # 就没测到数，烧的应是编辑轮（修码/修环境/改申报）不是测量预算。blocked
+        # （没跑）与本判据并列，同一条纪律
         premeasure_failed = (
             result.status != "blocked"
             and not result.ok
-            and (result.metrics or {}).get("failure_stage") in {"rebuild", "alignment"}
+            and (result.metrics or {}).get("failure_stage")
+            in {"rebuild", "alignment", "effectiveness"}
         )
         if result.status != "blocked" and not premeasure_failed:
             self._used += 1
@@ -249,8 +252,9 @@ class RunTestTrigger:
             )
         elif premeasure_failed:
             hint = (
-                "编译或参考对齐没过（预量重建环）——读 error 里的日志尾/最差 shape"
-                " 读数修编辑后再测；这次不占测量次数（预算只数实际执行的测量）"
+                "编译、参考对齐或生效探针没过（预量重建环）——读 error 里的日志尾/"
+                "最差 shape 读数/期望件与加载账摘录修编辑后再测；这次不占测量次数"
+                "（预算只数实际执行的测量）"
             )
         elif result.ok and result.metrics.get("reused_from"):
             hint = (

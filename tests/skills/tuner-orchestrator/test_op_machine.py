@@ -84,6 +84,8 @@ def test_every_decision_target_is_a_legal_transition():
         (om.OP_BASELINE, {"msopprof_present": True, "profile_has_pipe_csv": False}),
         (om.CANDIDATE_EDIT, {"patch_present": True}),
         (om.CANDIDATE_EDIT, {"edit_round": om.MAX_EDIT_ROUNDS + 1}),
+        # 生效门批件：判负在案直出 env_or_build 拒——迁移合法
+        (om.CANDIDATE_EDIT, {"patch_present": True, "effectiveness_failed": True}),
         # 诚实负结果申报：机制清单收口（exhausted 带证据、remaining 空）才判弃
         (
             om.CANDIDATE_EDIT,
@@ -433,6 +435,141 @@ def test_declared_negative_requires_mechanism_closure():
     )
     assert decision is not None and decision.target == om.REJECT
     assert decision.reason == om.OpReason.REJECT_DECLARED_NEGATIVE
+
+
+# ------------------------------------------------------- 生效门（生效门批件）
+
+
+def test_effectiveness_failure_rejects_env_or_build_with_detail():
+    """生效门批件：判负在案＝编辑没进被测栈——直出 REJECT_ENV_OR_BUILD
+    （env_or_build 可复活），detail 带判负行的拒文（期望件＋加载账摘录）。
+
+    M1 病灶的子状态面：vendor 同名份顶账、主派件没换，读数盖旧栈——这种
+    编辑进审查，正负号判在错误的地基上。判据全机器事实（metrics_json 的
+    failure_stage 落库标记），零申报面。
+    """
+    decision = decide(
+        om.CANDIDATE_EDIT,
+        patch_present=True,
+        effectiveness_failed=True,
+        effectiveness_detail="生效门判负：期望件 op_api/lib/libopapi_nn.so 未在"
+        "加载账命中——实际加载账（前 1 条）：/x/opp/vendors/libopapi_nn.so",
+    )
+    assert decision is not None and decision.target == om.REJECT
+    assert decision.reason == om.OpReason.REJECT_ENV_OR_BUILD
+    assert "生效门判负" in decision.detail
+    assert "libopapi_nn.so" in decision.detail  # 复活材料随 detail 透传
+
+
+def test_declared_negative_takes_precedence_over_effectiveness_failure():
+    """门序：⑥e 申报先于生效门——「编辑无法生效＋机制穷尽」的诚实判弃是
+    ⑥e 的正形（run #2 先例），不吃提交门硬拒收。"""
+    decision = decide(
+        om.CANDIDATE_EDIT,
+        op_negative_result=True,
+        op_plan={
+            "exhausted_mechanisms": [
+                {"mechanism": "改内核路由", "evidence": "注入面判死"}
+            ]
+        },
+        effectiveness_failed=True,
+    )
+    assert decision is not None and decision.target == om.REJECT
+    assert decision.reason == om.OpReason.REJECT_DECLARED_NEGATIVE
+
+
+def test_effectiveness_failure_blocks_patch_from_reaching_critic():
+    """门序：生效门先于进审查——patch 到达 OT-8 而测量地基是旧栈＝正负号判
+    错地基。轮次耗尽（预算终局）先于生效门：候选已死，拒因取更准的那个。"""
+    blocked = decide(
+        om.CANDIDATE_EDIT,
+        patch_present=True,
+        effectiveness_failed=True,
+        effectiveness_detail="…",
+    )
+    assert blocked is not None and blocked.target == om.REJECT
+    assert blocked.reason == om.OpReason.REJECT_ENV_OR_BUILD
+    exhausted = decide(
+        om.CANDIDATE_EDIT,
+        edit_round=om.MAX_EDIT_ROUNDS + 1,
+        effectiveness_failed=True,
+    )
+    assert exhausted is not None and exhausted.target == om.REJECT
+    assert exhausted.reason == om.OpReason.REJECT_EXHAUSTED
+
+
+def _measure_row(
+    kind: str, status: str, ts: str, *, op: str = "Demo", metrics: Any = None
+) -> dict[str, Any]:
+    """出：生效门取数笔消费的任务行形态（params/metrics 都是 JSON 串）。"""
+    return {
+        "kind": kind,
+        "status": status,
+        "round_no": 1,
+        "params_json": json.dumps({"op": op}),
+        "metrics_json": json.dumps(metrics or {}),
+        "error": "生效门判负：期望件 X 未在加载账命中\n实际加载账（前 1 条）：/x/y.so",
+        "finished_at": ts,
+    }
+
+
+def test_effectiveness_failure_account_clears_on_later_success():
+    """清账语义：同 kind 后续成功行即清——修环境重测过的编辑不背旧账；
+    精度/性能两腿各清各的（精度过了、性能判负，编辑仍不进审查）。"""
+    fail_acc = _measure_row(
+        "op.accuracy", "failed", "10:00", metrics={"failure_stage": "effectiveness"}
+    )
+    ok_acc = _measure_row("op.accuracy", "succeeded", "11:00")
+    fail_perf = _measure_row(
+        "op.perf", "failed", "12:00", metrics={"failure_stage": "effectiveness"}
+    )
+    detail = om.effectiveness_failure(
+        [fail_acc, fail_perf], [ok_acc], "Demo", round_no=1
+    )
+    # detail＝error_tail（末行＝加载账行，复活材料）
+    assert detail is not None and "/x/y.so" in detail  # 性能腿的账还在
+    ok_perf = _measure_row("op.perf", "succeeded", "13:00")
+    assert (
+        om.effectiveness_failure(
+            [fail_acc, fail_perf], [ok_acc, ok_perf], "Demo", round_no=1
+        )
+        is None
+    )
+
+
+def test_effectiveness_failure_scopes_round_op_and_stage():
+    """取数域：跨轮不追、跨候选不追、非生效门的测量失败（rebuild 阶段等）
+    不入账——量具自己的病归窗面管，判负候选不是它们的出口。"""
+    other_round = _measure_row(
+        "op.perf", "failed", "12:00", metrics={"failure_stage": "effectiveness"}
+    )
+    other_round["round_no"] = 2
+    other_op = _measure_row(
+        "op.perf",
+        "failed",
+        "12:00",
+        op="Other",
+        metrics={"failure_stage": "effectiveness"},
+    )
+    rebuild_stage = _measure_row(
+        "op.perf", "failed", "12:00", metrics={"failure_stage": "rebuild"}
+    )
+    no_metrics = _measure_row("op.perf", "failed", "12:00", metrics={})
+    assert om.effectiveness_failure([other_round], [], "Demo", round_no=1) is None
+    assert om.effectiveness_failure([other_op], [], "Demo", round_no=1) is None
+    assert om.effectiveness_failure([rebuild_stage], [], "Demo", round_no=1) is None
+    assert om.effectiveness_failure([no_metrics], [], "Demo", round_no=1) is None
+    # 非生效门失败发生在后不清账：最新生效门陈述仍是在案的机器事实
+    eff = _measure_row(
+        "op.perf", "failed", "10:00", metrics={"failure_stage": "effectiveness"}
+    )
+    later_rebuild = _measure_row(
+        "op.perf", "failed", "11:00", metrics={"failure_stage": "rebuild"}
+    )
+    assert (
+        om.effectiveness_failure([eff, later_rebuild], [], "Demo", round_no=1)
+        is not None
+    )
 
 
 def test_critic_absent_verdict_blocks_rather_than_passes():

@@ -59,6 +59,20 @@ NPU kernel。判据照 skill 原文：Cosine Similarity > 0.999 **或** MAE < dt
 可指）。作弊边界照录：align_command 与 benchmark_command 同一信任模型（提案给、
 控制面执行、产物可对账），机器不设反作弊——兜底靠审计链，不靠猜疑。
 
+**Step 3 增量：生效门（:func:`ensure_effective`，11-04 批）。** 重建环解决「编没
+编」，生效门解决「编了之后测量进程加载的是不是它」——M1 病灶（27B 复选弧）：改
+common 内核代码编出 libopapi_nn.so，vendor 份经 ASCEND_CUSTOM_OPP_PATH 预载命中
+了名字，而 op_api 主派件没换，读数盖旧栈。探针＝cand 对齐腿带 LD_DEBUG=files 先行
+一跑（**一腿两判**：加载账核生效、腿产物供对齐门按指纹＋腿契约复用，零额外测量），
+加载账（stderr 的 file= 行）核对 scope 冻结的 effectiveness 声明（{artifact, check}，
+op.plan 给、随基线冻进 scope，换它＝换口径）。词表 basename／path_suffix 两式
+（path_suffix 按路径部件收尾，钉得住「新装那一份」）；any-hit 假绿在词表层面不存在
+（只认申报件自身的 file 行）；csrc/cann_builtin 两类缺声明 fail-loud（必填集）。判负
+＝env_or_build 族（``failure_stage=effectiveness``，预算不烧；协调器消费面直出
+REJECT_ENV_OR_BUILD，拒文带期望件与加载账摘录）；探针腿自身没跑成按 alignment 阶段
+报（量具面病，不烧候选）。结论落 ``effectiveness.json``（幂等键＝指纹＋声明＋腿契约，
+旧绿不吃）。
+
 边界（照录）：编辑树与轮 patch 的一致性沿用既有时效绑定口径——重建与盖章同源
 （同一份指纹、同一棵树），指纹口径固有的盲区（干净树测量的 None 章、提交后同轮
 再改码的窗口）原样继承，不在本刀面；服务重启不在本刀面（那是 REDEPLOY 的账）；
@@ -98,7 +112,12 @@ __all__ = [
     "CLASS_STANDALONE_ASCENDC",
     "CLASS_TRITON_KERNEL",
     "CLASS_VLLM_ASCEND_CSRC",
+    "EFFECTIVENESS_CHECKS",
+    "EFFECTIVENESS_REQUIRED_CLASSES",
+    "EFFECTIVENESS_STAGE",
     "INSTALL_TIMEOUT_SEC",
+    "LD_DEBUG_ENV",
+    "LD_DEBUG_VALUE",
     "MANUAL_CLASSES",
     "SOC_FAMILY",
     "EditFacts",
@@ -108,6 +127,7 @@ __all__ = [
     "classify_tree_form",
     "edit_facts",
     "ensure_aligned",
+    "ensure_effective",
     "ensure_rebuilt",
     "fresh_files",
     "jit_clean_argv",
@@ -169,6 +189,28 @@ ALIGN_LEG_ENV = "ALIGN_LEG"  # reference | candidate：腿身份
 ALIGN_OUTPUT_ENV = "ALIGN_OUTPUT"  # 本腿落盘 JSON 的路径
 ALIGN_SHAPES_ENV = "ALIGN_SHAPES"  # scope 冻结的 shapes_topn（JSON 原样）
 ALIGN_SEED_ENV = "ALIGN_SEED"  # 随机张量 seed（两腿同值）
+
+# 生效门（11-04 批）：编辑产物在测量进程加载账的命中核验。判据经 scope 冻结的
+# ``effectiveness`` 声明（{artifact, check}，op.plan 给、随基线冻进 scope）；
+# 探针＝cand 对齐腿带 LD_DEBUG=files 先行一跑——腿照跑、产物照落（对齐门按
+# 指纹＋腿契约复用），加载账从 stderr 的 ``file=`` 行取。M1 病灶（27B 复选弧）：
+# 改 common 内核代码编出 libopapi_nn.so，vendor 份经 ASCEND_CUSTOM_OPP_PATH
+# 预载命中了名字，而 op_api 主派件根本没换——读数盖旧栈。只认申报件自身的
+# file 行、申报形态由 plan 教学面引导 path_suffix（隔离安装根确定，后缀能钉住
+# 「新装那份」），any-hit 假绿在词表层面不存在
+LD_DEBUG_ENV = "LD_DEBUG"
+LD_DEBUG_VALUE = "files"
+EFFECTIVENESS_STAGE = "effectiveness"
+EFFECTIVENESS_DOC = "effectiveness.json"
+EFFECTIVENESS_CHECKS = ("basename", "path_suffix")
+# 这两类编译链的产物走系统加载器（csrc 装包内、ops-* 隔离安装后注入），静默
+# 不加载的盲区就在它们身上——effectiveness 缺席＝fail-loud 拒收（提案面判不了
+# 编辑树的编译形态，形态判定在树上，故必填性在此拦，与 align_command 的必填性
+# 同一条「执行器 fail-loud 指路重提」先例）。triton（JIT 装载）/独立 AscendC
+# 不在必填集：声明了照跑探针，没声明不拦
+EFFECTIVENESS_REQUIRED_CLASSES = frozenset(
+    {CLASS_VLLM_ASCEND_CSRC, CLASS_CANN_BUILTIN}
+)
 
 # 判据容差按输出 dtype 取（atol 供 MAE 判据）。出典（atol 列逐值同源）：
 # skills/accuracy/compare-result-analyzer/scripts/_verify_core.py:574-579 的
@@ -525,18 +567,23 @@ def ensure_rebuilt(
     facts: EditFacts,
     op: str,
     soc: str = "",
+    compile_target: str = "",
 ) -> RebuildOutcome:
     """把 ``facts`` 指认的编辑编译进栈，出测量可用的注入环境与记账。
 
     入：``deps``、``round_dir`` 轮产物目录（stamp/日志/隔离安装的落点）、
     ``facts`` 编辑事实（:func:`edit_facts`）、``op`` 算子名（csrc 新鲜度扫描与
-    ``--ops`` 目标）、``soc`` 芯片代际（缺省回落配置解析的 resolved）。出：
-    :class:`RebuildOutcome`。
+    ``--ops`` 目标）、``soc`` 芯片代际（缺省回落配置解析的 resolved）、
+    ``compile_target`` 编译目标（scope 冻结的声明，生效门批件——编辑落 common
+    代码而热点算子名换算不出编译目标时由 op.plan 显式给；缺省回落 ``op``，
+    csrc 新鲜度扫描与 ``--ops`` 实参都按编译目标走：产物名含的是编译目标的名）。
+    出：:class:`RebuildOutcome`。
 
     判定顺序即拒收顺序：无可归属编辑→跳过（与盖章的 None 同一语义：无从归属按
     未测处理，测量照跑——基线/无编辑轮的读数仍有意义）；全 .py 触面→跳过
     （python_only：新进程即生效）；其余认不出树形态→拒（读数不能按新栈归属，
-    拒文指路）。同指纹且产物在→跳过重建（stamp 幂等）。
+    拒文指路）。同指纹且产物在→跳过重建（stamp 幂等；编译目标也入键——同一份
+    编辑换了编译目标，旧目标的产物不算数）。
     """
     base = Path(round_dir)
     if facts.unattributed:
@@ -617,10 +664,12 @@ def ensure_rebuilt(
     log_path = base / "rebuild.log"
     stamp_path = base / "rebuild_stamp.json"
     stamp = _json_or(stamp_path)
+    target = str(compile_target or "").strip() or op
     if (
         isinstance(stamp, dict)
         and stamp.get("fingerprint") == facts.fingerprint
         and stamp.get("class") == cls
+        and stamp.get("compile_target") == target
         and all(Path(item).exists() for item in stamp.get("artifacts") or [])
     ):
         # 同指纹且产物在：跳过重建（EV-1 重派/同轮双通道复测零重复编译）。注入
@@ -657,11 +706,11 @@ def ensure_rebuilt(
             root / "build",
             root / "vllm_ascend" / "_cann_ops_custom",
         ]
-        fresh = fresh_files(roots, op, started)
+        fresh = fresh_files(roots, target, started)
         if not fresh:
             return _fail(
                 f"csrc 重编退出码 0 但产物不新鲜（扫描 {'、'.join(str(item) for item in roots)} "
-                f"中 mtime≥编译起点且路径含 {op!r} 的文件为零个）——编译判了无"
+                f"中 mtime≥编译起点且路径含 {target!r} 的文件为零个）——编译判了无"
                 f"改动，读数还是旧栈的。确认改动真的落在 {root}（增量编译只认"
                 "源码树里的改动；非代码文件的非 .py 触面也会走到这里）",
                 rebuild_class=cls,
@@ -671,7 +720,7 @@ def ensure_rebuilt(
         install_path: str | None = None
         env = None
     else:  # cann_builtin / standalone_ascendc：同一条 build.sh --pkg 链
-        argv = build_ops_pkg_argv(op, arch)
+        argv = build_ops_pkg_argv(target, arch)
         build = deps.scripts.run_command(
             argv, cwd=root, timeout_sec=BUILD_TIMEOUT_SEC
         )
@@ -727,6 +776,7 @@ def ensure_rebuilt(
         "fingerprint": facts.fingerprint,
         "class": cls,
         "op": op,
+        "compile_target": target,
         "install_path": install_path,
         "artifacts": [str(item) for item in artifacts],
         "built_at": time.time(),
@@ -763,6 +813,24 @@ def _alignment_fail(
         error=error,
         error_class=error_class,
         metrics={"measured": False, "failure_stage": "alignment", **metrics},
+    )
+
+
+def _effectiveness_fail(
+    error: str, *, error_class: str = ERROR_BUILD, **metrics: Any
+) -> RebuildOutcome:
+    """出：生效门的失败结果（统一带 measured=False＋failure_stage=effectiveness）。
+
+    预算面与 rebuild/alignment 同族（run_test 不烧测量预算——门没过就没测到数）；
+    路由面按 env_or_build 处置（协调器消费面直出 REJECT_ENV_OR_BUILD）。判负
+    （账里没命中申报件）走 ERROR_BUILD（环境/编译族、可复活）；声明形态/顺序
+    断裂走 ERROR_CONTRACT（修法在提案侧）。
+    """
+    return RebuildOutcome(
+        ok=False,
+        error=error,
+        error_class=error_class,
+        metrics={"measured": False, "failure_stage": EFFECTIVENESS_STAGE, **metrics},
     )
 
 
@@ -838,12 +906,15 @@ def _run_align_leg(
     base_env: dict[str, str] | None,
     cwd: str | None,
     log_path: Path,
-) -> tuple[Any, str, str]:
+    stage: str | None = None,
+) -> tuple[Any, str, str, str]:
     """跑一条对齐腿并回读其 ``ALIGN_OUTPUT`` JSON。
 
-    出：``(产物, 失败摘要, 失败类)``——产物为解析后的 JSON（腿没落盘或落了
-    非 JSON 时为 None）；失败类 ``command``（退出码非 0／超时——量具或环境面）
-    或 ``output``（退出码 0 但没守 ALIGN_OUTPUT 契约）。过程账进 rebuild.log。
+    出：``(产物, 失败摘要, 失败类, stderr)``——产物为解析后的 JSON（腿没落盘或
+    落了非 JSON 时为 None）；失败类 ``command``（退出码非 0／超时——量具或环境
+    面）或 ``output``（退出码 0 但没守 ALIGN_OUTPUT 契约）。stderr 原样带回——
+    生效探针的加载账（LD_DEBUG=files 的 ``file=`` 行）就在里面，量具腿用不上但
+    不取白不取。过程账进 rebuild.log（``stage`` 缺省按腿名，探针腿自报家门）。
     """
     env = dict(base_env) if base_env else dict(os.environ)
     env.update(
@@ -857,9 +928,9 @@ def _run_align_leg(
     result = deps.scripts.run_command(
         argv, cwd=cwd, env=env, timeout_sec=ALIGN_TIMEOUT_SEC
     )
-    _log_command(log_path, argv, result, stage=f"align_{leg}")
+    _log_command(log_path, argv, result, stage=stage or f"align_{leg}")
     if not result.ok:
-        return None, result.error_summary(), "command"
+        return None, result.error_summary(), "command", result.stderr or ""
     doc = _json_or(output_path)
     if not isinstance(doc, dict):
         tail = (result.stderr or result.stdout or "").strip()[-400:]
@@ -868,8 +939,9 @@ def _run_align_leg(
             f"退出码 0 但 {output_path.name} 缺席或不是 JSON 对象"
             + (f"（输出尾：{tail}）" if tail else ""),
             "output",
+            result.stderr or "",
         )
-    return doc, "", ""
+    return doc, "", "", result.stderr or ""
 
 
 def ensure_aligned(
@@ -967,17 +1039,61 @@ def ensure_aligned(
     shapes_json = json.dumps(shapes, ensure_ascii=False)
     ref_path = base / "alignment_ref.json"
     cand_path = base / "alignment_cand.json"
-    for stale in (ref_path, cand_path):
+    # 生效门联动（生效门刀）：scope 声明了 effectiveness 而结论件缺席/失配——
+    # 执行顺序断了（探针须先于对齐门跑且判过命中），fail-loud 走 effectiveness
+    # 阶段（路由面按 env_or_build 处置），不得当作没声明静默跑两腿：那会让
+    # 「声明了要核生效」的轮次退化回无门形态。失配同理——换过 artifact、check
+    # 或 shapes/命令的旧绿不吃（幂等键含声明与腿契约，见 :func:`ensure_effective`）
+    reuse_cand = False
+    declared = scope.get("effectiveness")
+    if declared is not None:
+        eff_doc = _json_or(base / EFFECTIVENESS_DOC)
+        contract = {"shapes": shapes, "seed": ALIGN_SEED, "command": argv}
+        if not isinstance(eff_doc, dict):
+            return _effectiveness_fail(
+                "scope 冻结的 effectiveness 生效判据没有结论件（effectiveness.json"
+                " 不在）——生效探针须先于对齐门跑且判过命中才有腿产物可复用，执行"
+                "顺序断了不猜。重派本任务，生效探针随测量执行器自动先行",
+                error_class=ERROR_CONTRACT,
+            )
+        if (
+            eff_doc.get("fingerprint") != facts.fingerprint
+            or eff_doc.get("artifact") != declared.get("artifact")
+            or eff_doc.get("check") != declared.get("check")
+            or eff_doc.get("contract") != contract
+        ):
+            return _effectiveness_fail(
+                "effectiveness.json 与当前声明/腿契约不一致（换过 artifact、check"
+                " 或 shapes/命令）——旧绿不吃：生效结论跟声明与腿契约走，重派本"
+                "任务让探针按新口径重跑",
+                error_class=ERROR_CONTRACT,
+            )
+        reuse_cand = True
+    for stale in (ref_path, *(() if reuse_cand else (cand_path,))):
         # 旧指纹的腿产物按新指纹作废：不清会让「腿没写输出」的拒收漏判——腿读不
-        # 到输出会自建，但旧文件在就把上一轮的数当本轮的比了
+        # 到输出会自建，但旧文件在就把上一轮的数当本轮的比了。candidate 腿在复用
+        # 时不清：那份就是生效探针刚跑出来的，清了复用就空转
         if stale.exists():
             stale.unlink()
     log_path = base / "rebuild.log"
+    ref_doc: Any = None
+    cand_doc: Any = None
     for leg, output_path, base_env in (
         ("reference", ref_path, ref_env),
         ("candidate", cand_path, cand_env),
     ):
-        doc, error, kind = _run_align_leg(
+        if leg == "candidate" and reuse_cand:
+            cached = _json_or(cand_path)
+            if isinstance(cached, dict):
+                cand_doc = cached
+                _append_log(
+                    log_path,
+                    "[skip] candidate 腿复用生效探针产物（指纹＋腿契约一致）\n\n",
+                )
+                continue
+            # 探针产物被外力清了：补跑该腿——生效结论仍在（判过命中），数值门
+            # 只是要一份可比输出
+        doc, error, kind, _ledger = _run_align_leg(
             deps,
             argv,
             leg=leg,
@@ -998,9 +1114,9 @@ def ensure_aligned(
                 alignment_failed_stage=f"{leg}_leg",
             )
         if leg == "reference":
-            ref_doc: Any = doc
+            ref_doc = doc
         else:
-            cand_doc: Any = doc
+            cand_doc = doc
 
     ref_results = ref_doc.get("results")
     cand_results = cand_doc.get("results")
@@ -1116,6 +1232,7 @@ def ensure_aligned(
         "shapes": shapes,
         "results": shape_reports,
         "passed": True,
+        "cand_leg_reused": reuse_cand,
     }
     record_path.write_text(
         json.dumps(record_payload, indent=2, ensure_ascii=False) + "\n",
@@ -1124,7 +1241,273 @@ def ensure_aligned(
     _append_log(
         log_path, f"[done] 对齐通过（{len(shape_reports)} shape）\n\n"
     )
+    metrics: dict[str, Any] = {
+        "aligned": True,
+        "alignment_shapes": len(shape_reports),
+    }
+    if reuse_cand:
+        metrics["cand_leg_reused"] = True
+    return RebuildOutcome(ok=True, metrics=metrics)
+
+
+# ------------------------------------------------------------ 生效门
+
+
+_LEDGER_LINE_RE = re.compile(r"^\s*file=(\S+)")
+
+
+def _load_ledger(stderr: str | None) -> list[str]:
+    """入：腿进程 stderr（带 LD_DEBUG=files）。出：加载账——``file=`` 行的路径
+    清单（去重保序）。动态加载器把每个解析过的共享件都打一行 ``file=``，这就是
+    「测量进程真的加载了什么」的机器事实；加载账只认它，不猜不补。
+    """
+    paths: list[str] = []
+    for line in (stderr or "").splitlines():
+        match = _LEDGER_LINE_RE.match(line)
+        if match and match.group(1) not in paths:
+            paths.append(match.group(1))
+    return paths
+
+
+def _ledger_hit(paths: list[str], artifact: str, check: str) -> str | None:
+    """入：加载账、申报件、匹配规则。出：命中的账内路径；未中 None。
+
+    词表（``EFFECTIVENESS_CHECKS``）：``basename``＝账内行文件名全等（松——
+    同名件在哪个路径都算）；``path_suffix``＝账内路径以申报后缀**按路径部件**
+    收尾（严——``/x/mylib.so`` 顶不了 ``/x/lib.so`` 的后缀；隔离安装根确定时
+    它能钉住「新装那一份」）。any-hit 假绿在词表层面不存在：只认申报件自身的
+    file 行，账里加载了别的件命中不了申报件（M1 病灶：vendor 同名份预载命中
+    名字而主派件没换——申报 path_suffix 钉主派件即判负）。
+    """
+    if check == "basename":
+        for path in paths:
+            if os.path.basename(path) == artifact:
+                return path
+        return None
+    for path in paths:
+        if path == artifact or path.endswith("/" + artifact):
+            return path
+    return None
+
+
+def ensure_effective(
+    deps: ExecutorDeps,
+    round_dir: Path | str,
+    *,
+    facts: EditFacts,
+    op: str,
+    scope: dict[str, Any] | None,
+    cand_env: dict[str, str] | None,
+    cwd: str | None = None,
+) -> RebuildOutcome:
+    """生效门：测量前核验编辑产物真的被测量进程加载——编译成功不等于生效。
+
+    病灶（27B 复选弧 M1）：改 common 内核代码编出 libopapi_nn.so，vendor 份经
+    ASCEND_CUSTOM_OPP_PATH 预载命中了名字，而 op_api 主派件根本没换——重建环
+    全绿、读数盖旧栈。本门把「生效」从树归属章（那是「哪棵树编的」）推进到
+    加载账事实（这是「测量进程加载了什么」）：探针＝cand 对齐腿带 LD_DEBUG=files
+    先行一跑，加载账（stderr 的 ``file=`` 行）核对 scope 冻结的
+    ``effectiveness`` 声明（{artifact, check}，op.plan 给、随基线冻进 scope）。
+
+    挂点在 :func:`ensure_rebuilt` 成功之后、:func:`ensure_aligned` 之前（两个
+    测量执行器各调一次）。跳过判定与重建同构：无可归属编辑、纯 .py 触面照旧
+    跳过；scope 未声明 effectiveness 时仅 csrc/cann_builtin 两类 fail-loud
+    （必填集 ``EFFECTIVENESS_REQUIRED_CLASSES``——提案面判不了编辑树的编译
+    形态，形态判定在树上，必填性在此拦，与 align_command 的必填性同一条执行器
+    fail-loud 先例），其余类跳过不拦（声明了才探）。shapes/align_command 缺席
+    时让位（对齐门紧随其后会对同一缺口给出更具体的拒文，不重复第二份）。
+
+    出：命中→结论落 ``effectiveness.json``（幂等键＝指纹＋声明＋腿契约——换过
+    artifact/check/shapes/命令的旧绿不吃）、cand 腿产物留盘供对齐门复用（对齐门
+    只补 reference 腿，一腿两判零额外测量）；未命中→拒收（拒文带期望件与实际
+    加载账摘录＝复活素材）、结论件与探针腿产物一并清掉（失败无绿可复用）；
+    探针腿自身没跑成（崩/没守输出契约）→ 按 alignment 阶段失败——那是量具面
+    的病，修好重测即可，**不**烧候选（候选烧在「腿跑成了而账里没有申报件」）。
+
+    perf 基准腿永不带 LD_DEBUG（量具不失真）：探针环境只进这一条 cand 腿，
+    测量子进程与基准测量照旧。
+    """
+    base = Path(round_dir)
+    if facts.fingerprint is None:
+        return RebuildOutcome(
+            ok=True,
+            metrics={
+                "effective": False,
+                "effectiveness_skip_reason": "no_edit",
+            },
+        )
+    if all(name.endswith(".py") for name in facts.touched):
+        return RebuildOutcome(
+            ok=True,
+            metrics={
+                "effective": False,
+                "effectiveness_skip_reason": "python_only",
+            },
+        )
+    tree = Path(facts.tree) if facts.tree else None
+    if tree is not None and tree.is_dir():
+        cls, _root = classify_tree_form(tree)
+    else:
+        cls = ""
+    declared = scope.get("effectiveness") if isinstance(scope, dict) else None
+    shapes = scope.get("shapes_topn") if isinstance(scope, dict) else None
+    command = scope.get("align_command") if isinstance(scope, dict) else None
+    # 腿就绪判据（与 ensure_aligned 的 fail-loud 条件同源）：shapes/命令齐才有
+    # 可跑的探针腿。没就绪时让位——对齐门紧随其后会对同一缺口给出更具体的拒文
+    # （先跑基线/重提 op.plan），不在此重复第二份
+    leg_ready = bool(shapes) and isinstance(shapes, list) and (
+        command is not None
+        and command != ""
+        and command != []
+        and (not isinstance(command, list) or bool(command))
+    )
+    if declared is None:
+        if leg_ready and cls in EFFECTIVENESS_REQUIRED_CLASSES:
+            return _effectiveness_fail(
+                f"编辑树编译链（{cls}）的产物走系统加载器，编译成功不等于生效，"
+                "而 op.plan 未声明生效判据（effectiveness）——静默放行就是把"
+                "「装没装进去」当「生效了」（M1 病灶：vendor 同名份预载命中名字，"
+                "主派件没换，读数盖旧栈）。重提 op.plan 补 "
+                "effectiveness={artifact: 期望命中加载账的件, check: "
+                "basename|path_suffix}（csrc／ops-* 隔离安装根确定，建议 "
+                "path_suffix 钉住安装根下的那份，别让同名 vendor 份顶账）后重派"
+                "（基线按新口径重冻 scope）",
+                error_class=ERROR_CONTRACT,
+            )
+        return RebuildOutcome(
+            ok=True,
+            metrics={
+                "effective": False,
+                "effectiveness_skip_reason": (
+                    "no_align_leg" if not leg_ready else "not_declared"
+                ),
+            },
+        )
+    artifact = declared.get("artifact") if isinstance(declared, dict) else None
+    check = declared.get("check") if isinstance(declared, dict) else None
+    if (
+        not isinstance(artifact, str)
+        or not artifact.strip()
+        or artifact != artifact.strip()
+        or check not in EFFECTIVENESS_CHECKS
+    ):
+        return _effectiveness_fail(
+            f"scope 冻结的 effectiveness 形态不合法（{declared!r}）——须为 "
+            "{artifact: 非空件名（不带首尾空白）, check: basename|path_suffix}。"
+            "重提 op.plan 修正后重派（基线按新口径重冻 scope）",
+            error_class=ERROR_CONTRACT,
+        )
+    if not leg_ready:
+        # 声明在而腿没就绪：探针无从跑起，让位给对齐门的拒文（shapes/命令的
+        # 修法指路在那一侧），声明本身已过形态关、不是本门的病灶
+        return RebuildOutcome(
+            ok=True,
+            metrics={
+                "effective": False,
+                "effectiveness_skip_reason": "no_align_leg",
+            },
+        )
+    if isinstance(command, str):
+        argv = ["bash", "-c", command]
+    elif isinstance(command, list) and command:
+        argv = [str(item) for item in command]
+    else:
+        return RebuildOutcome(
+            ok=True,
+            metrics={
+                "effective": False,
+                "effectiveness_skip_reason": "no_align_leg",
+            },
+        )
+
+    shapes_json = json.dumps(shapes, ensure_ascii=False)
+    contract = {"shapes": shapes, "seed": ALIGN_SEED, "command": argv}
+    doc_path = base / EFFECTIVENESS_DOC
+    record = _json_or(doc_path)
+    if (
+        isinstance(record, dict)
+        and record.get("fingerprint") == facts.fingerprint
+        and record.get("artifact") == artifact
+        and record.get("check") == check
+        and record.get("contract") == contract
+    ):
+        _append_log(
+            base / "rebuild.log",
+            "[skip] 生效结论在（指纹＋声明＋腿契约一致），跳过探针\n\n",
+        )
+        return RebuildOutcome(
+            ok=True,
+            metrics={"effective": True, "effectiveness_skip_reason": "fresh"},
+        )
+
+    base.mkdir(parents=True, exist_ok=True)
+    log_path = base / "rebuild.log"
+    output_path = base / "alignment_cand.json"
+    probe_env = dict(cand_env) if cand_env else dict(os.environ)
+    probe_env[LD_DEBUG_ENV] = LD_DEBUG_VALUE
+    leg_doc, error, kind, ledger_text = _run_align_leg(
+        deps,
+        argv,
+        leg="candidate",
+        output_path=output_path,
+        shapes_json=shapes_json,
+        base_env=probe_env,
+        cwd=cwd,
+        log_path=log_path,
+        stage="effective_probe",
+    )
+    if leg_doc is None:
+        # 探针腿没跑成＝量具/harness 面（与对齐腿崩同族）——修好重测即可，不是
+        # 生效判决：按 alignment 阶段报，不烧候选
+        return _alignment_fail(
+            f"生效探针（candidate 腿）没跑成：{error}——生效门没判、读数没有数值"
+            f"门背书。完整过程账 {log_path}；修 align_command（或其调用的 "
+            "harness/环境）后重测",
+            error_class=ERROR_BUILD if kind == "command" else ERROR_CONTRACT,
+            alignment_failed_stage="effective_probe",
+        )
+    ledger = _load_ledger(ledger_text)
+    hit = _ledger_hit(ledger, artifact, check)
+    if hit is None:
+        # 判负：结论件与探针腿产物一并清——失败无绿可复用（对齐门的复用判据要
+        # 结论件在场，路由面也会在本任务失败处截住，这里清是留干净现场）
+        for stale in (doc_path, output_path):
+            if stale.exists():
+                stale.unlink()
+        shown = ledger[:8]
+        ledger_note = (
+            "；".join(shown) if shown else "（账为空——LD_DEBUG 没打出 file= 行）"
+        )
+        return _effectiveness_fail(
+            f"生效门判负：编辑声明的生效件 {artifact!r}（check={check}）未在测量"
+            "进程加载账命中——编译成功不等于生效，此刻测到的读数盖的是旧栈。实际"
+            f"加载账（前 {len(shown)} 条）：{ledger_note}。核对三处后带新证据重提"
+            "（env_or_build 拒因可复活）：①申报件与 check 是否钉对了那份（vendor "
+            "同名份会顶账，用 path_suffix 钉安装根下的主派件）；②产物真装进测量"
+            "进程可见的路径没有（ASCEND_CUSTOM_OPP_PATH／隔离安装根／csrc 包内 "
+            "vendors）；③编辑是否真落在会编进该件的源码上（改了没人编进去的文件"
+            "＝编译成功也不生效）",
+            expected_artifact=artifact,
+            check=check,
+            ledger=ledger[:20],
+        )
+    record_payload = {
+        "fingerprint": facts.fingerprint,
+        "op": op,
+        "artifact": artifact,
+        "check": check,
+        "contract": contract,
+        "hit": hit,
+        "ledger": ledger[:50],
+        "passed": True,
+        "at": time.time(),
+    }
+    doc_path.write_text(
+        json.dumps(record_payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    _append_log(log_path, f"[done] 生效门命中：{hit}\n\n")
     return RebuildOutcome(
         ok=True,
-        metrics={"aligned": True, "alignment_shapes": len(shape_reports)},
+        metrics={"effective": True, "matched_artifact": hit},
     )

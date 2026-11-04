@@ -2125,6 +2125,127 @@ def test_closure_withhold_keys_pass_whitelist_into_freeze(tmp_path):
         coordinator.close()
 
 
+def _seed_effectiveness_row(
+    coordinator: Coordinator,
+    task_id: str,
+    *,
+    state: str = "failed",
+    kind: str = "op.perf",
+    op: str = "demo_op",
+    finished_at: str | None = None,
+) -> None:
+    """落一笔生效门判负形态的任务行（rebuild 判负的落库形态：metrics 带
+    failure_stage=effectiveness、error_class=build_failed、拒文带期望件与
+    加载账摘录）。"""
+    coordinator.store.insert_task(
+        {
+            "task_id": task_id,
+            "kind": kind,
+            "phase": pm.OPERATOR_TUNING,
+            "round_no": 1,
+            "params": {"op": op, "edit_round": 1},
+            "state": "queued",
+            "idempotency_key": task_id,
+        }
+    )
+    fields: dict[str, Any] = {
+        "state": state,
+        "error": (
+            "生效门判负：编辑声明的生效件 'op_api/lib/libopapi_nn.so'（check="
+            "path_suffix）未在测量进程加载账命中——实际加载账（前 1 条）："
+            "/x/opp/vendors/custom_nn_demo/libopapi_nn.so"
+        ),
+    }
+    if state == "failed":
+        fields["error_class"] = "build_failed"
+    if finished_at is not None:
+        fields["finished_at"] = finished_at
+    coordinator.store.update_task(task_id, **fields)
+    if state == "failed":
+        coordinator.store.record_task_metrics(
+            task_id, {"measured": False, "failure_stage": "effectiveness"}
+        )
+
+
+def test_effectiveness_facts_pass_into_op_facts_and_clear_on_success(tmp_path):
+    """生效门批件接线钉：判负任务行 → _op_facts 落 effectiveness_failed/
+    detail——子状态机 _candidate_edit 据它直出 REJECT_ENV_OR_BUILD（不经白
+    名单：_advance_op_state 吃 _op_facts 原样输出）。同 kind 后续成功行清账
+    ——修环境重测过的编辑不背旧账，没病不占冻结面。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        _seed_effectiveness_row(coordinator, "eff-fail")
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["effectiveness_failed"] is True
+        assert "libopapi_nn.so" in facts["effectiveness_detail"]
+        # 同 kind 重测成功＝账清（显式给后到的完成时刻，排序确定性）
+        coordinator.store.insert_task(
+            {
+                "task_id": "eff-ok",
+                "kind": "op.perf",
+                "phase": pm.OPERATOR_TUNING,
+                "round_no": 1,
+                "params": {"op": "demo_op", "edit_round": 1},
+                "state": "queued",
+                "idempotency_key": "eff-ok",
+            }
+        )
+        coordinator.store.update_task(
+            "eff-ok", state="succeeded", finished_at="2099-01-01T00:00:00"
+        )
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert "effectiveness_failed" not in facts
+        assert "effectiveness_detail" not in facts
+    finally:
+        coordinator.close()
+
+
+def test_carried_reject_detail_prefers_effectiveness_reject_text(tmp_path):
+    """结转注记的生效门优先面：判负拒文（期望件＋加载账摘录＝复活材料全文）
+    优先于基准尾行——下一轮归因会话看到的「它为什么躺这儿」先是生效门材料，
+    基准侧尾行作后备（没有判负行时行为不变）。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
+        # 收口侧守卫（11-04 批）：烧路径须给全「已测已审」机器事实
+        _write_critic(coordinator.run_dir, verdict="reject")
+        _write_perf_stamp(coordinator.run_dir)
+        _seed_effectiveness_row(coordinator, "eff-fail")
+        # 基线失败行也在（bench detail 有料）——优先级面要拒文压过尾行
+        coordinator.store.insert_task(
+            {
+                "task_id": "bench-fail",
+                "kind": "op.baseline",
+                "phase": pm.OPERATOR_TUNING,
+                "round_no": 1,
+                "params": {"op": "demo_op"},
+                "state": "queued",
+                "idempotency_key": "bench-fail",
+            }
+        )
+        coordinator.store.update_task(
+            "bench-fail",
+            state="failed",
+            error="基准命令四连败：ERROR02007 段错误——修量具或环境",
+            error_class="build_failed",
+        )
+        coordinator.tick()
+        assert coordinator.machine.round_no == 2
+        carried = json.loads(
+            (coordinator.run_dir / "round-2" / "hotspots.json").read_text("utf-8")
+        )
+        [rejected] = [c for c in carried["candidates"] if c["op"] == "demo_op"]
+        assert "生效门判负" in rejected["reject_detail"]
+        assert "libopapi_nn.so" in rejected["reject_detail"]
+        assert "ERROR02007" not in rejected["reject_detail"]
+    finally:
+        coordinator.close()
+
+
 def test_operator_tuning_zero_gain_goes_to_next_candidate(tmp_path):
     """正负号路由（10-30 复装）：零收益收口不再进 REDEPLOY——skill L0「净
     收益 ≤ 0 本轮不合入、记 aborted(candidate)、转次候选、不进入 E2E 复测」。

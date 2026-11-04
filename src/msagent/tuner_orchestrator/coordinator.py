@@ -210,12 +210,18 @@ _PLAN_SOURCED_KINDS = ("op.baseline", "op.msopprof", "op.accuracy", "op.perf")
 # align_command（刀8 Step 2）同属口径：kernel/C++ 轮的对齐结论按它给的两腿算，
 # 换了它，旧 scope 冻的对齐门对后续每轮都是错的量尺——严格比对（无缺省值：
 # plan 侧删掉它即视为换口径，拨回重测基线重冻）。
+# compile_target/effectiveness（生效门批件）同属口径：前者定编译目标（产物名
+# 随它走），后者定生效门的申报面（探针按它核加载账）——换任一个，旧 scope 冻
+# 的重建/生效结论对后续每轮都是错量尺，同款严格比对（双方都没声明＝None 对
+# None 不算换；一方声明而 scope 缺＝换，拨回重测基线重冻）。
 _BASELINE_CALIBER_KEYS = (
     "benchmark_command",
     "timing_regex",
     "timing_json_field",
     "timing_direction",
     "align_command",
+    "compile_target",
+    "effectiveness",
 )
 
 
@@ -715,8 +721,13 @@ class Coordinator:
                 # 失败尾行随候选入档（#51）：真机 AT round-3 实测——kDouble 的
                 # 标签就躺在 AT 读过的池条目里、分析照套软闸收工、零语义追究
                 # （证据不在渲染面＝不存在）。env_or_build 弃掉的候选，把
-                # 基准跑不动的末行带给下一轮的归因会话，复活判断才有据可依
-                detail = self._bench_reject_detail(from_round, str(item.get("op") or ""))
+                # 基准跑不动的末行带给下一轮的归因会话，复活判断才有据可依。
+                # 生效门批件：判负拒文优先于基准尾行——它带期望件与实际加载
+                # 账摘录（env_or_build 复活材料全文），比基准侧末行更能回答
+                # 「它为什么躺这儿」
+                detail = self._effectiveness_reject_detail(
+                    from_round, str(item.get("op") or "")
+                ) or self._bench_reject_detail(from_round, str(item.get("op") or ""))
                 if detail:
                     item["reject_detail"] = detail
                 if under_threshold:
@@ -2482,6 +2493,25 @@ class Coordinator:
         facts["op_unresolved_contracts"] = tuple(
             om.unresolved_contract_kinds(self.store, pm.OPERATOR_TUNING, round_no)
         )
+        # 生效门批件（11-04 批）：本候选本轮最新未清的生效门判负
+        # （``om.effectiveness_failure`` 取数，判据与清账规则见其自身）。
+        # 消费方＝子状态机 ``_candidate_edit``（判负在案直出 REJECT_ENV_OR_
+        # BUILD，防旧栈读数进审查）——不经白名单：``_advance_op_state`` 吃的
+        # 是本函数原样输出，白名单只闸谓词侧的阶段冻结。只在判负在案时落键，
+        # 没病不占冻结面
+        eff_detail = (
+            om.effectiveness_failure(
+                self.store.tasks_by_state("failed"),
+                self.store.tasks_by_state("succeeded"),
+                op,
+                round_no=round_no,
+            )
+            if op
+            else None
+        )
+        if eff_detail:
+            facts["effectiveness_failed"] = True
+            facts["effectiveness_detail"] = eff_detail
         # 审计留痕（``op_prof_broken`` 同款）：收口判卷带着欠账/无章读数/未受审
         # 的任何一条＝轮次将被扣押面拦下——离线复算分得清「轮次没走完」与
         # 「收口被扣」。触发面＝谓词扣压的真实发生面：子状态机终态**或**收口
@@ -3038,6 +3068,47 @@ class Coordinator:
             return ""
         rows.sort(key=lambda r: str(r.get("finished_at") or r.get("created_at") or ""))
         return " / ".join(om.error_tail(r.get("error")) for r in rows[-3:])
+
+    def _effectiveness_reject_detail(self, round_no: int, op: str) -> str:
+        """入：``round_no`` 拒绝迁移所在的轮、``op`` 被弃候选算子名。
+        出：该轮该候选最新一笔生效门判负的拒文（截 400 字；空串＝无）。
+
+        生效门批件（结转注记用，``_carry_candidates_forward`` 调）：rebuild
+        生效探针判负的拒文带期望件、实际加载账摘录与三条核对出路——env_or_
+        build 复活材料随候选全文入档，下一轮归因会话不必考古任务表。取最新
+        一笔（行序按完成时间，与 ``_bench_reject_detail`` 同一条「以盘面末笔
+        为准」纪律：不看身份章、不重算指纹）：判负后修环境重测成功即账清，
+        候选不会以 env_or_build 拒因躺进池子，本取数笔自然用不上。截 400 字
+        与 ``_origin_failures`` 的失败提案节同长——可执行指引段必须完整在内。
+        """
+        import json
+
+        from msagent.tuner_orchestrator.phases import op_machine as om
+        from msagent.tuner_orchestrator.tasks.model import Task
+
+        rows = []
+        for row in self.store.tasks_by_state("failed"):
+            if row.get("phase") != pm.OPERATOR_TUNING:
+                continue
+            if int(row.get("round_no") or 0) != round_no:
+                continue
+            if row.get("kind") not in ("op.accuracy", "op.perf"):
+                continue
+            if str(Task.from_row(row).params.get("op") or "") != op:
+                continue
+            try:
+                metrics = json.loads(row.get("metrics_json") or "{}")
+            except ValueError:
+                metrics = {}
+            if not isinstance(metrics, dict):
+                metrics = {}
+            if metrics.get("failure_stage") != om.EFFECTIVENESS_STAGE:
+                continue
+            rows.append(row)
+        if not rows:
+            return ""
+        rows.sort(key=lambda r: str(r.get("finished_at") or r.get("created_at") or ""))
+        return str(rows[-1].get("error") or "")[:400]
 
     def _under_threshold_facts(self, round_no: int, op: str) -> dict[str, Any]:
         """入：``round_no`` 拒绝迁移所在的轮、``op`` 被弃候选算子名。

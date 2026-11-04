@@ -460,7 +460,10 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     覆盖被改实现的依据）、``accuracy_regex``（精度读法）、
     ``accuracy_suite_error_codes``（套件自爆退出码，#50——见校验段）、
     ``align_command``（参考对齐两腿命令，刀8 Step 2——kernel/C++ 轮的测量
-    前数值门，纯 .py 轮不消费）、``soc``/``soc_basis``（芯片代际及其依据，
+    前数值门，纯 .py 轮不消费）、``compile_target``（编译目标算子名，生效门
+    批件——build.sh --ops 的实参，缺省回落热点算子名）、``effectiveness``
+    （生效判据 {artifact, check}——csrc/cann_builtin 轮必填，探针核测量进程
+    加载账）、``soc``/``soc_basis``（芯片代际及其依据，
     配置没配时由提案补上）、``mechanism``、``cases``、``round_no``。
     出：产物为 ``round-N/tuning/<op>/plan.json``；带 shape 修正时一并写回
     ``round-N/hotspots.json``。
@@ -546,6 +549,42 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "run 配置注入（对齐两腿与基准命令同一条纪律）。去掉该前缀后重提",
             ERROR_CONTRACT,
         )
+    # 生效门两字段（11-04 批）：compile_target＝编译目标算子名（build.sh --ops 的
+    # 实参——编辑落 common 代码而热点算子名换算不出编译目标时显式申报；缺省回落
+    # 热点算子名，故不设必填）；effectiveness＝生效判据，探针按它核测量进程加载
+    # 账。形态在此拦；必填性（csrc/cann_builtin）在执行器面 fail-loud——提案面
+    # 判不了编辑树的编译形态，形态判定在树上（与 align_command 的必填性同款）
+    compile_target = params.get("compile_target")
+    if compile_target is not None and (
+        not isinstance(compile_target, str) or not compile_target.strip()
+    ):
+        return failed(
+            "compile_target 须为非空字符串（build.sh --ops 的编译目标算子名，"
+            "如编辑落在 matmul 公共代码而热点算子是 MatMulV2 时报 "
+            "mat_mul_v3）——改成可用形态后重提；不声明则按热点算子名编译",
+            ERROR_CONTRACT,
+        )
+    effectiveness = params.get("effectiveness")
+    if effectiveness is not None:
+        # 局部名避开模块级 artifact()（声明件工厂）——本函数尾段要用它
+        eff_artifact = (
+            effectiveness.get("artifact") if isinstance(effectiveness, dict) else None
+        )
+        eff_check = effectiveness.get("check") if isinstance(effectiveness, dict) else None
+        if (
+            not isinstance(eff_artifact, str)
+            or not eff_artifact.strip()
+            or eff_artifact != eff_artifact.strip()
+            or eff_check not in ("basename", "path_suffix")
+        ):
+            return failed(
+                "effectiveness 须为 {artifact: 期望命中测量进程加载账的件名"
+                "（不带首尾空白）, check: basename|path_suffix}（生效门判据——"
+                "csrc/cann_builtin 轮必填；check 建议用 path_suffix：隔离安装根"
+                "确定，后缀能钉住「新装那一份」，避免同名 vendor 份顶账——"
+                "M1 病灶即 vendor 份命中名字而主派件没换）——改成可用形态后重提",
+                ERROR_CONTRACT,
+            )
     # 采集参数的形态在此拦下，判定与执行器同一份（msopprof_argv）：列表是现成
     # argv；字典只认 command——真机两轮提案的自然产出都是"说明键 + 一条整串
     # 命令行"，唯一可执行的是那条命令。分开写两份判定会漂成"提案收下了、
@@ -829,6 +868,10 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         # （op.baseline 派发参数从 plan 取它）。payload 白名单漏键＝「提了、
         # 落盘即丢」，soc/soc_basis 真机先例（26/50 轮全烧）同款防线
         "align_command": params.get("align_command"),
+        # 生效门两键（11-04 批）：生效判据与编译目标，随基线冻进 scope（op.baseline
+        # 派发参数从 plan 取它们）——白名单漏键同款防线
+        "compile_target": params.get("compile_target"),
+        "effectiveness": params.get("effectiveness"),
         # 芯片代际与依据：配置（e2e_config.yaml 的 soc）缺时由提案补上，词表与依据
         # 上面已拦。op.baseline 的派发参数从 plan 取它（resolved 或 plan 双源）——
         # 此前 payload 白名单漏了这两个键，agent 提了、落盘即丢，双源皆空被拒又调

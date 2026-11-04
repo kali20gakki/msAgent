@@ -18,7 +18,12 @@ AscendC 工程按树形态细分；
 两腿数值门——reference 腿（语义参考）不注入、candidate 腿注入重建环境，判据
 Cosine > 0.999 或 MAE < dtype 容差；未过＝accuracy_mismatch 族（预算判据在
 test_run_test），同指纹有结论不重跑两腿（幂等），scope 缺 shapes_topn/
-align_command 拒收指路。
+align_command 拒收指路；
+七、**生效门（生效门批件）**：探针＝candidate 对齐腿带 LD_DEBUG=files 先行
+一跑，加载账（stderr ``file=`` 行）核对 scope 冻的 effectiveness 申报——命中
+落结论件、cand 腿产物交对齐门复用（一腿两判）；未命中＝env_or_build 族
+（failure_stage=effectiveness，可复活）；csrc/cann_builtin 未声明 fail-loud；
+探针腿崩＝alignment 族（量具面病，不烧候选）；LD_DEBUG 只进探针腿。
 
 编译链全假件（build.sh／.run 安装器／build_aclnn.sh 按命令形态应答并铺产物），
 Windows 可跑——真机编译行为属装机验收面，不在单测面。
@@ -45,6 +50,13 @@ from test_executors import FakeScripts, make_context, make_deps
 
 OP = "Demo"
 
+# 生效门默认申报（生效门批件）：kernel 类测试 scope 的缺省声明——BuildScripts
+# 的默认加载账带同名件（探针命中），判负/词表用例自带覆盖。只读，勿原地改
+_DEFAULT_EFFECTIVENESS: dict[str, str] = {
+    "artifact": "libdemo_op.so",
+    "check": "basename",
+}
+
 
 def _stamp_future(path: Path) -> None:
     """给假件产物盖未来时间戳——新鲜度判据是 mtime≥编译起点，Windows 定时器
@@ -70,6 +82,10 @@ class BuildScripts(FakeScripts):
     （不匹配用例），``align_exit``/``align_write``/``align_raw``/``align_docs``
     模拟腿崩/没落盘/非 JSON/自定义产物四种契约破坏。腿的 env 逐次记进
     ``align_calls``——两腿注入差异的断言靠它。
+
+    生效探针（生效门批件）：env 带 ``LD_DEBUG`` 的腿是探针——stderr 回带
+    ``file=`` 加载账（LD_DEBUG=files 的真实输出形态）。默认账带默认申报件
+    （探针命中），``eff_ledger`` 覆盖（vendor 顶账判负等用例）。
     """
 
     def __init__(
@@ -82,6 +98,7 @@ class BuildScripts(FakeScripts):
         align_write: bool = True,
         align_raw: str | None = None,
         align_docs: dict[str, Any] | None = None,
+        eff_ledger: list[str] | None = None,
     ) -> None:
         super().__init__(behaviors or {})
         self.build_ok = build_ok
@@ -90,6 +107,7 @@ class BuildScripts(FakeScripts):
         self.align_write = align_write
         self.align_raw = align_raw
         self.align_docs = align_docs or {}
+        self.eff_ledger = eff_ledger
         self.envs: list[dict[str, str] | None] = []
         self.build_calls: list[list[str]] = []
         self.install_calls: list[list[str]] = []
@@ -133,7 +151,16 @@ class BuildScripts(FakeScripts):
                 Path(str(env[rb.ALIGN_OUTPUT_ENV])).write_text(
                     payload, encoding="utf-8"
                 )
-            return 0, "aligned", ""
+            stderr = ""
+            if rb.LD_DEBUG_ENV in env:
+                paths = self.eff_ledger
+                if paths is None:
+                    paths = [
+                        "/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/"
+                        "custom_nn_demo/op_api/lib/libdemo_op.so"
+                    ]
+                stderr = "\n".join(f"file={p}" for p in paths)
+            return 0, "aligned", stderr
         if command[:2] == ["bash", "build.sh"]:
             self.build_calls.append(command)
             if not self.build_ok:
@@ -270,10 +297,13 @@ def _seed_scope(
     *,
     tree: Path,
     align_command: Any = ("python", "align.py"),
+    effectiveness: Any = _DEFAULT_EFFECTIVENESS,
 ) -> Path:
     """摆基线冻下的 scope.json（对齐门读 shapes_topn 与 align_command 两键）。
 
     ``align_command=None`` 时该键不落盘——「scope 在而无对齐命令」的拒收面用。
+    ``effectiveness`` 默认带申报（kernel 类必填，生效门批件）——传 None 得
+    「未声明」形态（必填 fail-loud／非必填跳过用）。
     """
     base = run_dir / "round-1" / "tuning" / OP
     base.mkdir(parents=True, exist_ok=True)
@@ -287,6 +317,8 @@ def _seed_scope(
     }
     if align_command is not None:
         scope["align_command"] = list(align_command)
+    if effectiveness is not None:
+        scope["effectiveness"] = dict(effectiveness)
     (base / "scope.json").write_text(json.dumps(scope), encoding="utf-8")
     return base
 
@@ -364,13 +396,18 @@ def test_ops_edit_is_rebuilt_and_injected_into_the_measurement(tmp_path):
     assert len(deps.scripts.install_calls) == 1
     assert deps.scripts.install_calls[0][0] == "bash"
     assert deps.scripts.install_calls[0][-1].endswith(f"--install-path={rd / 'rebuild-opp'}")
-    # 对齐两腿（Step 2）：reference 不注入、candidate 注入——cand 腿与测量子进程
-    # 看同一份栈；同 seed 同 shapes 才可比
+    # 对齐两腿（Step 2）＋生效探针先行（生效门批件）：探针＝candidate 腿带
+    # LD_DEBUG 先跑一跑出加载账，对齐门复用其产物——align_calls 序＝
+    # [探针(candidate), reference]；reference 不注入、candidate 注入——cand 腿
+    # 与测量子进程看同一份栈；同 seed 同 shapes 才可比
     assert [c[rb.ALIGN_LEG_ENV] for c in deps.scripts.align_calls] == [
-        "reference",
         "candidate",
+        "reference",
     ]
-    ref_env, cand_env = deps.scripts.align_calls
+    probe_env, ref_env = deps.scripts.align_calls
+    cand_env = probe_env
+    assert probe_env[rb.LD_DEBUG_ENV] == "files"  # 探针自带加载账抓取
+    assert rb.LD_DEBUG_ENV not in ref_env  # 语义参考不带探针
     assert ref_env[rb.ALIGN_OUTPUT_ENV].endswith("alignment_ref.json")
     assert cand_env[rb.ALIGN_OUTPUT_ENV].endswith("alignment_cand.json")
     assert "ASCEND_CUSTOM_OPP_PATH" not in ref_env  # 语义参考不依赖被测栈
@@ -417,11 +454,12 @@ def test_csrc_edit_is_rebuilt_without_injection(tmp_path):
     assert len(deps.scripts.build_calls) == 1
     assert deps.scripts.build_calls[0][1].endswith("csrc/build_aclnn.sh")
     # csrc 的两腿都不注入：产物装包内、运行时自 prepend，cand 腿与测量子进程
-    # 看到的已经是同一份栈
+    # 看到的已经是同一份栈；探针先行（生效门批件）
     assert len(deps.scripts.align_calls) == 2
     assert all(
         "ASCEND_CUSTOM_OPP_PATH" not in c for c in deps.scripts.align_calls
     )
+    assert deps.scripts.align_calls[0][rb.LD_DEBUG_ENV] == "files"  # 探针腿
     assert result.metrics["aligned"] is True
     measure_env = deps.scripts.envs[-1]
     assert measure_env is not None
@@ -489,6 +527,7 @@ def test_a_fresh_stamp_short_circuits_the_second_channel(tmp_path):
                 "cwd": str(tree),
                 "shapes_topn": [["8,157", "int64"]],
                 "align_command": ["python", "align.py"],
+                "effectiveness": dict(_DEFAULT_EFFECTIVENESS),
             }
         ),
         encoding="utf-8",
@@ -732,7 +771,8 @@ def test_scope_without_align_command_fails_loud(tmp_path):
 
 def test_an_alignment_leg_crash_is_build_family(tmp_path):
     """腿崩（退出码非 0）＝量具/环境面：build_failed 族（与基准命令跑不动同族，
-    归连败账），拒文指路修 align_command 或环境。"""
+    归连败账），拒文指路修 align_command 或环境。生效门批件下先跑的探针腿崩
+    也同族同报——量具面的病不烧候选，stage 自报 effective_probe。"""
     tree = _ops_tree(tmp_path)
     deps = make_deps(tmp_path, BuildScripts(align_exit=3))
     _seed_resolved(deps.run_dir, root=tree)
@@ -742,18 +782,20 @@ def test_an_alignment_leg_crash_is_build_family(tmp_path):
     result = _run_accuracy(deps, tree=tree)
 
     assert result.status == "failed" and result.error_class == ERROR_BUILD
-    assert "参考对齐 reference 腿没跑成" in result.error
+    assert "生效探针" in result.error
+    assert "candidate 腿" in result.error
     assert "align harness crashed" in result.error  # 腿的日志尾进了拒文
     assert result.metrics == {
         "measured": False,
         "failure_stage": "alignment",
-        "alignment_failed_stage": "reference_leg",
+        "alignment_failed_stage": "effective_probe",
     }
 
 
 def test_an_alignment_leg_that_ignores_the_output_contract_fails_loud(tmp_path):
     """腿退出码 0 但没落 ALIGN_OUTPUT：没守两腿契约＝contract_violation（提案的
-    harness 没实现接口，修法在提案侧，与腿崩分开报）。"""
+    harness 没实现接口，修法在提案侧，与腿崩分开报）。生效门批件下先跑的探针
+    腿同样受契约约束——探针腿没落盘即在此被拦。"""
     tree = _ops_tree(tmp_path)
     deps = make_deps(tmp_path, BuildScripts(align_write=False))
     _seed_resolved(deps.run_dir, root=tree)
@@ -764,7 +806,7 @@ def test_an_alignment_leg_that_ignores_the_output_contract_fails_loud(tmp_path):
 
     assert result.status == "failed" and result.error_class == ERROR_CONTRACT
     assert "缺席或不是 JSON 对象" in result.error
-    assert result.metrics["alignment_failed_stage"] == "reference_leg"
+    assert result.metrics["alignment_failed_stage"] == "effective_probe"
 
 
 def test_leg_reports_that_disagree_on_shape_count_is_a_contract_failure(tmp_path):
@@ -954,3 +996,299 @@ def test_op_host_deeper_than_the_bound_is_not_searched(tmp_path):
     cls, _hit = rb.classify_tree_form(root)
 
     assert cls == ""
+
+
+# ------------------------------------------------------------ 生效门（生效门批件）
+
+
+def test_effectiveness_probe_hits_and_candidate_leg_is_reused(tmp_path):
+    """探针命中全链：LD_DEBUG 只进探针腿、结论件带声明与腿契约、对齐门复用
+    cand 腿产物零重复跑、测量子进程不带 LD_DEBUG（量具不失真）。"""
+    tree = _ops_tree(tmp_path)
+    deps = make_deps(tmp_path, BuildScripts())
+    _seed_resolved(deps.run_dir, root=tree)
+    _seed_scope(deps.run_dir, tree=tree)
+    rd = _seed_round(deps.run_dir, tree=tree)
+
+    result = _run_accuracy(deps, tree=tree)
+
+    assert result.ok, result.error
+    assert result.metrics["effective"] is True
+    assert result.metrics["matched_artifact"].endswith("libdemo_op.so")
+    # 结论件：幂等键三件套＋命中路径＋加载账摘录（存路径不是行）
+    doc = json.loads((rd / "effectiveness.json").read_text(encoding="utf-8"))
+    assert doc["fingerprint"] == om.round_edit_fingerprint(rd)
+    assert doc["artifact"] == "libdemo_op.so" and doc["check"] == "basename"
+    assert doc["passed"] is True and doc["op"] == OP
+    assert doc["hit"].endswith("libdemo_op.so")
+    assert doc["ledger"] and doc["ledger"][0].endswith("libdemo_op.so")
+    # 对齐门复用探针产物：cand 腿没重跑（两腿序＝[探针, reference]）
+    record = json.loads((rd / "alignment.json").read_text(encoding="utf-8"))
+    assert record["cand_leg_reused"] is True
+    # LD_DEBUG 只进探针：reference 腿与测量子进程都没有
+    probe_env, ref_env = deps.scripts.align_calls
+    assert probe_env[rb.LD_DEBUG_ENV] == "files"
+    assert rb.LD_DEBUG_ENV not in ref_env
+    measure_env = deps.scripts.envs[-1]
+    assert measure_env is not None and rb.LD_DEBUG_ENV not in measure_env
+    # 过程账自报家门
+    log = (rd / "rebuild.log").read_text(encoding="utf-8")
+    assert "effective_probe" in log and "生效门命中" in log
+
+
+def test_effectiveness_miss_is_env_or_build_with_revival_material(tmp_path):
+    """M1 病灶回归：vendor 同名份顶账、主派件没换——path_suffix 申报判负。
+    拒文带期望件＋实际加载账摘录＋三条核对出路（env_or_build 可复活）；结论件
+    与探针产物清场（失败无绿可复用）、测量子进程没起。"""
+    tree = _ops_tree(tmp_path)
+    vendor_only = [
+        "/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/"
+        "custom_nn_demo/libopapi_nn.so"
+    ]
+    deps = make_deps(tmp_path, BuildScripts(eff_ledger=vendor_only))
+    _seed_resolved(deps.run_dir, root=tree)
+    _seed_scope(
+        deps.run_dir,
+        tree=tree,
+        effectiveness={
+            "artifact": "op_api/lib/libopapi_nn.so",
+            "check": "path_suffix",
+        },
+    )
+    rd = _seed_round(deps.run_dir, tree=tree)
+
+    result = _run_accuracy(deps, tree=tree)
+
+    assert result.status == "failed" and result.error_class == ERROR_BUILD
+    assert "生效门判负" in result.error
+    assert "op_api/lib/libopapi_nn.so" in result.error  # 期望件在
+    assert "opp/vendors" in result.error  # 实际加载账摘录在
+    assert "path_suffix" in result.error and "vendor" in result.error  # 出路在
+    metrics = result.metrics
+    assert metrics["measured"] is False
+    assert metrics["failure_stage"] == "effectiveness"
+    assert metrics["expected_artifact"] == "op_api/lib/libopapi_nn.so"
+    assert metrics["check"] == "path_suffix"
+    assert metrics["ledger"] == vendor_only
+    # 失败无绿可复用：结论件与探针腿产物清场；测量没起（envs=build+install+探针）
+    assert not (rd / "effectiveness.json").exists()
+    assert not (rd / "alignment_cand.json").exists()
+    assert not (rd / "alignment.json").exists()
+    assert len(deps.scripts.envs) == 3
+
+
+def test_basename_declaration_hits_the_vendor_path_it_names(tmp_path):
+    """basename 是松词表：申报了它，vendor 同名份命中也算数——判什么由申报
+    决定，机器不替 agent 加严（要钉死安装根用 path_suffix，教学与动作描述
+    都指了路）。"""
+    tree = _ops_tree(tmp_path)
+    deps = make_deps(
+        tmp_path,
+        BuildScripts(
+            eff_ledger=[
+                "/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/"
+                "custom_nn_demo/libopapi_nn.so"
+            ]
+        ),
+    )
+    _seed_resolved(deps.run_dir, root=tree)
+    _seed_scope(
+        deps.run_dir,
+        tree=tree,
+        effectiveness={"artifact": "libopapi_nn.so", "check": "basename"},
+    )
+    _seed_round(deps.run_dir, tree=tree)
+
+    result = _run_accuracy(deps, tree=tree)
+
+    assert result.ok, result.error
+    assert result.metrics["effective"] is True
+    assert result.metrics["matched_artifact"].endswith("libopapi_nn.so")
+
+
+def test_effectiveness_is_idempotent_within_fingerprint_and_declaration(tmp_path):
+    """同指纹＋同声明＋同腿契约：探针不重跑（fresh），对齐门 cand 腿照旧
+    复用——与编译 stamp/对齐幂等同一族。"""
+    tree = _ops_tree(tmp_path)
+    scripts = BuildScripts(behaviors={"result_saver.py": _fake_result_saver})
+    deps = make_deps(tmp_path, scripts)
+    _seed_resolved(deps.run_dir, root=tree)
+    rd = _seed_round(deps.run_dir, tree=tree)
+    base = rd.parent.parent
+    # perf 的口径与基线读数（收益计算读回 result 件）；effectiveness 随 scope 冻
+    (base / "scope.json").write_text(
+        json.dumps(
+            {
+                "timing": {"method": "npu_event", "warmup": 7, "repeat": 70},
+                "soc": "a2",
+                "mode": "board",
+                "benchmark_command": ["python", "bench.py"],
+                "timing_regex": r"kernel_avg_us=([0-9.]+)",
+                "cwd": str(tree),
+                "shapes_topn": [["8,157", "int64"]],
+                "align_command": ["python", "align.py"],
+                "effectiveness": dict(_DEFAULT_EFFECTIVENESS),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (base / "baseline").mkdir(parents=True, exist_ok=True)
+    (base / "baseline" / "baseline_event_20261021T010000Z.json").write_text(
+        json.dumps({"op": OP, "variant": "baseline", "kernel_avg_us": 100.0}),
+        encoding="utf-8",
+    )
+
+    first = _run_accuracy(deps, tree=tree)
+    assert first.ok, first.error
+    assert first.metrics["effective"] is True
+    probe_runs = len(scripts.align_calls)
+
+    second = op_exec.perf(
+        make_context(
+            "op.perf",
+            {"op": OP, "round_no": 1, "edit_round": 1, "cwd": str(tree)},
+        ),
+        deps,
+    )
+    assert second.ok, second.error
+    assert second.metrics["effective"] is True
+    assert second.metrics["effectiveness_skip_reason"] == "fresh"
+    assert len(scripts.align_calls) == probe_runs  # 探针没重跑
+    log = (rd / "rebuild.log").read_text(encoding="utf-8")
+    assert "生效结论在" in log  # 幂等跳过有账
+
+
+def test_effectiveness_reprobes_when_declaration_changes(tmp_path):
+    """幂等键含声明：换 artifact——旧绿不吃，探针按新申报重跑（对齐门失配
+    守卫的双保险面：旧结论对不上的声明不能蹭旧绿）。"""
+    tree = _ops_tree(tmp_path)
+    deps = make_deps(
+        tmp_path,
+        BuildScripts(
+            eff_ledger=[
+                "/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/"
+                "custom_nn_demo/op_api/lib/libdemo_op.so",
+                "/srv/rebuild-opp/vendors/custom_nn_demo/op_api/lib/libother_op.so",
+            ]
+        ),
+    )
+    _seed_resolved(deps.run_dir, root=tree)
+    _seed_scope(deps.run_dir, tree=tree)
+    _seed_round(deps.run_dir, tree=tree)
+
+    first = _run_accuracy(deps, tree=tree)
+    assert first.ok and first.metrics["effective"] is True
+    assert first.metrics["matched_artifact"].endswith("libdemo_op.so")
+
+    _seed_scope(
+        deps.run_dir,
+        tree=tree,
+        effectiveness={"artifact": "libother_op.so", "check": "basename"},
+    )
+    second = _run_accuracy(deps, tree=tree)
+    assert second.ok, second.error
+    assert second.metrics["effective"] is True
+    assert second.metrics["matched_artifact"].endswith("libother_op.so")
+    assert "effectiveness_skip_reason" not in second.metrics  # 探针重跑了
+    assert len(deps.scripts.align_calls) == 3  # [探针+ref] + 新探针
+
+
+def test_kernel_class_without_declaration_fails_loud(tmp_path):
+    """cann_builtin 必填：腿就绪而未声明 effectiveness——契约错拦在探针前，
+    拒文带 M1 病灶与申报教学；编译已跑（形态判定在树上、必填性在生效门），
+    探针没起。"""
+    tree = _ops_tree(tmp_path)
+    deps = make_deps(tmp_path, BuildScripts())
+    _seed_resolved(deps.run_dir, root=tree)
+    _seed_scope(deps.run_dir, tree=tree, effectiveness=None)
+    _seed_round(deps.run_dir, tree=tree)
+
+    result = _run_accuracy(deps, tree=tree)
+
+    assert result.status == "failed" and result.error_class == ERROR_CONTRACT
+    assert "未声明生效判据" in result.error
+    assert "M1 病灶" in result.error
+    assert "basename|path_suffix" in result.error
+    assert result.metrics["failure_stage"] == "effectiveness"
+    assert result.metrics["measured"] is False
+    assert len(deps.scripts.build_calls) == 1  # 编译先跑（顺序：重建→生效门）
+    assert deps.scripts.align_calls == []  # 探针没起
+
+
+def test_non_kernel_class_without_declaration_skips(tmp_path):
+    """standalone 类不在必填集：未声明＝跳过不拦（声明了才探）。"""
+    tree = _ops_tree(tmp_path, name="ascendc-demo")
+    deps = make_deps(tmp_path, BuildScripts())
+    _seed_resolved(deps.run_dir, root=tree)
+    _seed_scope(deps.run_dir, tree=tree, effectiveness=None)
+    _seed_round(deps.run_dir, tree=tree, touched="op_host/demo_tiling.cc")
+
+    result = _run_accuracy(deps, tree=tree)
+
+    assert result.ok, result.error
+    assert result.metrics["effective"] is False
+    assert result.metrics["effectiveness_skip_reason"] == "not_declared"
+
+
+def test_ensure_aligned_guard_rejects_when_effectiveness_doc_missing(tmp_path):
+    """守卫面：scope 声明了 effectiveness 而结论件不在——对齐门直接拒
+    （effectiveness 阶段、契约族），不得当作没声明静默跑两腿（那会让「声明了
+    要核生效」的轮次退化回无门形态）。"""
+    tree = _ops_tree(tmp_path)
+    deps = make_deps(tmp_path, BuildScripts())
+    _seed_resolved(deps.run_dir, root=tree)
+    _seed_scope(deps.run_dir, tree=tree)
+    rd = _seed_round(deps.run_dir, tree=tree)
+    scope_path = deps.run_dir / "round-1" / "tuning" / OP / "scope.json"
+    scope = json.loads(scope_path.read_text(encoding="utf-8"))
+    facts = rb.edit_facts(deps, rd)
+    assert facts.fingerprint is not None
+
+    outcome = rb.ensure_aligned(
+        deps,
+        rd,
+        facts=facts,
+        op=OP,
+        scope=scope,
+        ref_env={},
+        cand_env={},
+        cwd=str(tree),
+    )
+
+    assert outcome.ok is False
+    assert outcome.error_class == ERROR_CONTRACT
+    assert outcome.metrics["failure_stage"] == "effectiveness"
+    assert "effectiveness.json" in outcome.error
+    assert "重派本任务" in outcome.error
+
+
+def test_ledger_parsing_and_hit_wordlist_semantics():
+    """加载账解析与词表单测：``file=`` 行取路径、去重保序；basename＝文件名
+    全等；path_suffix＝按路径部件收尾（整路径相等也命中，部件断裂不命中）。"""
+    stderr = "\n".join(
+        [
+            "      file=/a/libx.so [0]; generating link map",
+            "file=/b/liby.so",
+            "not a ledger line",
+            "file=/a/libx.so",
+        ]
+    )
+    assert rb._load_ledger(stderr) == ["/a/libx.so", "/b/liby.so"]
+    assert rb._load_ledger("") == []
+    assert rb._load_ledger(None) == []
+
+    paths = [
+        "/usr/local/opp/vendors/demo/libopapi_nn.so",
+        "/srv/rebuild-opp/vendors/custom_nn_demo/op_api/lib/libopapi_nn.so",
+    ]
+    assert rb._ledger_hit(paths, "libopapi_nn.so", "basename") == paths[0]
+    assert (
+        rb._ledger_hit(paths, "op_api/lib/libopapi_nn.so", "path_suffix")
+        == paths[1]
+    )
+    # 整路径相等也命中；部件断裂（/endors 顶 /vendors）不命中
+    assert rb._ledger_hit([paths[1]], paths[1], "path_suffix") == paths[1]
+    assert (
+        rb._ledger_hit(paths, "endors/demo/libopapi_nn.so", "path_suffix") is None
+    )
+    assert rb._ledger_hit(paths, "libmissing.so", "basename") is None

@@ -151,6 +151,12 @@ PROF_FAILURES_TO_WINDOW = 2
 # 函数层，导入执行器会成环；列值是落库契约，两侧必须同值
 PROF_ERROR_CLASS = "script_failed"
 
+# 任务 ``metrics_json`` 里生效门判负的失败阶段标记（生效门批件，11-04 批；
+# rebuild.py ``EFFECTIVENESS_STAGE`` 落、本层 ``effectiveness_failure`` 读）。
+# 复写而不导入的理由同 ``BENCH_ERROR_CLASS``：om 是纯函数层，导入执行器会成
+# 环；值是落库契约，两侧必须同值
+EFFECTIVENESS_STAGE = "effectiveness"
+
 
 def state_digest(state: Any) -> str:
     """入：``state`` 停止准则的迭代状态。出：其内容摘要（键排序后序列化取 sha256）。
@@ -1212,6 +1218,14 @@ def _candidate_edit(inputs: dict[str, Any]) -> OpDecision | None:
     负结果申报出口（⑥e）：机制清单收口后 agent 把 converged=false 的结论写进
     tuning_result.json＝申报「无可保留收益」。收口不过则停在会话（pending 面
     据同一 ``mechanism_closure`` 说清缺口）——申报不吃提交门的硬拒收。
+
+    生效门批件（11-04 批）：``effectiveness_failed`` 在场＝本轮最新测量故事
+    里有未清的生效门判负（rebuild 生效探针在 candidate 腿加载账里没命中申报
+    产物）——编辑没进被测栈，审查的正负号会判在旧栈读数上（M1 病灶：vendor
+    OPP 顶账、量具读的是基线）。环境/构建族失败（env_or_build 有复活通道）。
+    门序钉死：排在 ⑥e 申报**之后**（「编辑无法生效＋机制穷尽」的诚实判弃是
+    ⑥e 的正形，run #2 先例，不吃提交门硬拒收）、进审查**之前**（patch 到达
+    OT-8 而测量地基是旧栈＝正负号判错地基）。
     """
     gates = {
         "patch": bool(inputs.get("patch_present")),
@@ -1236,6 +1250,17 @@ def _candidate_edit(inputs: dict[str, Any]) -> OpDecision | None:
             gates,
             inputs,
             f"已迭代 {MAX_EDIT_ROUNDS} 轮仍未收敛，交次候选",
+        )
+    if inputs.get("effectiveness_failed"):
+        return _decision(
+            REJECT,
+            OpReason.REJECT_ENV_OR_BUILD,
+            gates,
+            inputs,
+            "生效门判负：申报的生效产物没出现在 candidate 腿加载账——编辑没进"
+            "被测栈，审查会判在旧栈读数上。环境或构建族失败（可复活）：按下列"
+            "拒文核对期望件与实际加载账，修环境或改申报后重测重提。 "
+            + str(inputs.get("effectiveness_detail") or ""),
         )
     if gates["patch"]:
         return _decision(CRITIC_GATE, OpReason.PATCH_READY, gates, inputs)
@@ -2174,6 +2199,65 @@ def error_tail(error: Any) -> str:
     lines = [ln.strip() for ln in str(error).splitlines() if ln.strip()]
     tail = lines[-1] if lines else "（失败行未带错误文本）"
     return tail if len(tail) <= 200 else tail[:197] + "…"
+
+
+def effectiveness_failure(
+    failed_rows: Any, ok_rows: Any, op: str, *, round_no: int
+) -> str | None:
+    """出：本候选本轮最新未清的生效门判负 detail（无则 None；生效门批件，协调器 ``_op_facts`` 调）。
+
+    入：``failed_rows`` / ``ok_rows`` 任务表失败/成功行（``store.tasks_by_state``
+    的原始返回）、``op`` 当前候选算子名、``round_no`` 轮号。判据全机器事实：
+    测量 kind（op.accuracy / op.perf）的失败行 ``metrics_json`` 带
+    ``failure_stage == EFFECTIVENESS_STAGE``（rebuild 生效门判负的落库标记）
+    ＝机器说过「这份编辑没进被测栈」；同 kind 之后有成功行＝账清了（agent
+    修环境或改申报后重测重提）。清账按 kind 计（精度/性能两腿各清各的）：
+    精度腿生效、性能腿判负，编辑仍不该进审查——性能读数是旧栈的。
+
+    行序按完成时间（与 ``bench_failure_state`` 的尾行排序同一口径），跨编辑
+    不追旧账：同轮内后续测量成功即清。指纹级的精确对账归收口侧
+    （``closure_withholds`` 的 C 面），这里只看「最新测量故事干不干净」。
+    非生效门的测量失败行（rebuild/alignment 阶段）不入账——那是量具自己的
+    病（``bench_failure_state``/窗面管），判负候选不是它们的出口。
+
+    返回值取判负行的 ``error_tail``（rebuild 拒文带期望件与实际加载账摘录，
+    即复活材料）——``_candidate_edit`` 据此直出 REJECT_ENV_OR_BUILD。
+    """
+    import json
+
+    latest: dict[str, tuple[str, str, dict[str, Any]]] = {}
+    for rows, side in ((failed_rows, "fail"), (ok_rows, "ok")):
+        for row in rows or []:
+            if int(row.get("round_no") or 0) != round_no:
+                continue
+            kind = str(row.get("kind") or "")
+            if kind not in ("op.accuracy", "op.perf"):
+                continue
+            try:
+                params = json.loads(row.get("params_json") or "{}")
+            except ValueError:
+                continue
+            if not isinstance(params, dict) or str(params.get("op") or "") != op:
+                continue
+            if side == "fail":
+                try:
+                    metrics = json.loads(row.get("metrics_json") or "{}")
+                except ValueError:
+                    metrics = {}
+                if not isinstance(metrics, dict):
+                    metrics = {}
+                if metrics.get("failure_stage") != EFFECTIVENESS_STAGE:
+                    continue
+            ts = str(row.get("finished_at") or row.get("created_at") or "")
+            prev = latest.get(kind)
+            if prev is None or ts >= prev[0]:
+                latest[kind] = (ts, side, row)
+    stale = sorted(
+        (ts, row) for ts, side, row in latest.values() if side == "fail"
+    )
+    if not stale:
+        return None
+    return error_tail(stale[-1][1].get("error"))
 
 
 def _bench_tool_fingerprint(plan: dict[str, Any], base_dir: Any) -> str:

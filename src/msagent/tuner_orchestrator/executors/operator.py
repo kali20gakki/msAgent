@@ -660,6 +660,13 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         # 命令同一条纪律——由提案给、随基线冻进 scope、复测与两腿都读回这一份。
         # 换它＝换口径（协调器的基线口径过期检查含此键，自动拨回重测基线）
         "align_command": params.get("align_command"),
+        # 生效门两键（11-04 批）：生效判据（{artifact, check}——探针核对测量进程
+        # 加载账的申报面）与编译目标（build.sh --ops 的实参，编辑落 common 代码而
+        # 热点算子名换算不出编译目标时显式申报，缺省回落热点算子名）。与对齐命令
+        # 同一条纪律：随基线冻进 scope、复测读回这一份、换它＝换口径（过期检查含
+        # 两键）
+        "compile_target": params.get("compile_target"),
+        "effectiveness": params.get("effectiveness"),
         "cwd": params.get("cwd"),
         "mode": params.get("mode") or "board",
         "source_path": params.get("source_path"),
@@ -1280,15 +1287,32 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 才算新栈的——27B 病灶即在此（agent 改 ops-nn 的 op_host 路由谓词，测量盖
     # 的却是装机那份预编译件）。放在一切便宜拒收之后、测量子进程之前：纯 .py
     # 触面按构造跳过（新进程即生效），同指纹且产物在也跳过（stamp 幂等）
+    scope = _read_json(base / "scope.json")
     rebuild = rb.ensure_rebuilt(
         deps,
         round_dir,
         facts=facts,
         op=str(params.get("op") or ""),
         soc=str(params.get("soc") or ""),
+        compile_target=str((scope or {}).get("compile_target") or ""),
     )
     if not rebuild.ok:
         return failed(rebuild.error, rebuild.error_class, metrics=rebuild.metrics)
+    # 生效门（11-04 批）：重建成功后、对齐门前——编译成功不等于生效，探针（cand
+    # 对齐腿带 LD_DEBUG=files）核测量进程加载账命中 scope 冻结的生效件；判负按
+    # env_or_build 处置（直出 REJECT_ENV_OR_BUILD）。一腿两判：腿产物留盘，对齐
+    # 门按指纹＋腿契约复用，零额外测量
+    effective = rb.ensure_effective(
+        deps,
+        round_dir,
+        facts=facts,
+        op=str(params.get("op") or ""),
+        scope=scope,
+        cand_env=_device_env(params, rebuild.env),
+        cwd=params.get("cwd"),
+    )
+    if not effective.ok:
+        return failed(effective.error, effective.error_class, metrics=effective.metrics)
     # 参考对齐门（刀8 Step 2）：重建成功后、测量子进程前——kernel/C++ 轮的读数
     # 先过「候选栈 vs 语义参考实现」的数值门。reference 腿不注入（语义参考不
     # 依赖被测栈）、candidate 腿注入重建环境（对齐的就是刚编译进栈的那份）；
@@ -1298,7 +1322,7 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         round_dir,
         facts=facts,
         op=str(params.get("op") or ""),
-        scope=_read_json(base / "scope.json"),
+        scope=scope,
         ref_env=_device_env(params),
         cand_env=_device_env(params, rebuild.env),
         cwd=params.get("cwd"),
@@ -1405,6 +1429,7 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "exit_code": returncode,
             "verdict_basis": verdict_basis,
             **rebuild.metrics,
+            **effective.metrics,
             **align.metrics,
         },
         evidence=[
@@ -1489,9 +1514,23 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         facts=facts,
         op=str(params.get("op") or ""),
         soc=str(scope.get("soc") or params.get("soc") or ""),
+        compile_target=str(scope.get("compile_target") or ""),
     )
     if not rebuild.ok:
         return failed(rebuild.error, rebuild.error_class, metrics=rebuild.metrics)
+    # 生效门（11-04 批）：与 accuracy 同一任务行顺序（重建→生效→对齐→测量）。
+    # 探针环境只进这一条 cand 腿（LD_DEBUG 不进测量子进程与基准腿——量具不失真）
+    effective = rb.ensure_effective(
+        deps,
+        output_dir,
+        facts=facts,
+        op=str(params.get("op") or ""),
+        scope=scope,
+        cand_env=_device_env(params, rebuild.env),
+        cwd=measured_params.get("cwd"),
+    )
+    if not effective.ok:
+        return failed(effective.error, effective.error_class, metrics=effective.metrics)
     # 参考对齐门（刀8 Step 2）：重建成功后、测量之前——与 accuracy 同一任务行
     # 顺序（重建→对齐→测量）。两腿的环境由 ``_device_env`` 构好传入：reference
     # 不注入、candidate 注入重建环境（cand 腿与测量子进程看同一份栈）
@@ -1586,6 +1625,7 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "baseline_us": timings["baseline_us"],
             "after_us": timings["after_us"],
             **rebuild.metrics,
+            **effective.metrics,
             **align.metrics,
         },
     )

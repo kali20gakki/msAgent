@@ -643,6 +643,46 @@ def test_an_alignment_failure_does_not_burn_the_budget(env):
     assert retry["ok"] and retry["used"] == 1
 
 
+def test_an_effectiveness_failure_does_not_burn_the_budget(env):
+    """生效门批件：生效探针判负同样不烧测量预算——编辑没进被测栈，那次连
+    旧栈读数都不该落账。
+
+    与编译/对齐同一条纪律（failure_stage=effectiveness）：环境/构建族的病
+    （env_or_build，可复活）烧的应是编辑轮，不是测量预算。拒文带期望件与
+    实际加载账摘录（复活材料），hint 同步指路。
+    """
+
+    def ineffective(context: Any) -> Any:
+        return failed(
+            "生效门判负：编辑声明的生效件 'op_api/lib/libopapi_nn.so'（check="
+            "path_suffix）未在测量进程加载账命中——编译成功不等于生效，此刻测到"
+            "的读数盖的是旧栈。实际加载账（前 1 条）：/usr/local/.../opp/vendors/"
+            "custom_nn_demo/libopapi_nn.so。核对三处后带新证据重提（env_or_build "
+            "拒因可复活）",
+            "build_failed",
+            metrics={
+                "measured": False,
+                "failure_stage": "effectiveness",
+                "expected_artifact": "op_api/lib/libopapi_nn.so",
+                "check": "path_suffix",
+                "ledger": [
+                    "/usr/local/.../opp/vendors/custom_nn_demo/libopapi_nn.so"
+                ],
+            },
+        )
+
+    env.dispatcher.registry.register("op.accuracy", ineffective)
+    trigger = _trigger(env, budget=1)
+    answer = trigger("accuracy")
+    assert answer["ok"] is False and answer["status"] == "failed"
+    assert answer["used"] == 0  # 门没过：预算不烧
+    assert "生效探针" in (answer["hint"] or "")
+    # 修环境/改申报后重测（失败记录不复用）——同一发预算还在，花在真测量上
+    _register_measurement(env)
+    retry = trigger("accuracy")
+    assert retry["ok"] and retry["used"] == 1
+
+
 @needs_git
 def test_a_changed_tree_gets_a_fresh_measurement_not_a_phantom_ok(tmp_path, repo):
     """幂等键带工作树指纹：同树复用、换树必重跑。

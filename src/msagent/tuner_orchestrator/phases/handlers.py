@@ -690,6 +690,11 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                     # scope——kernel/C++ 轮的对齐门从 scope 读回这一份（换它＝
                     # 换口径，协调器的基线口径过期检查含此键）
                     "align_command": plan.get("align_command"),
+                    # 生效门两键（11-04 批）：生效判据与编译目标，随口径冻进
+                    # scope——探针与重建环从 scope 读回（换它们＝换口径，过期
+                    # 检查含两键）
+                    "compile_target": plan.get("compile_target"),
+                    "effectiveness": plan.get("effectiveness"),
                     # 量具身份章（#51）：冻结侧同一份（``om.bench_failure_state``
                     # 算出、经 ``_OP_PLANNER_KEYS`` 白名单到派发层）——失败行按
                     # 它归连败账，修量具文件或换 plan 即换章清账。执行器不消费

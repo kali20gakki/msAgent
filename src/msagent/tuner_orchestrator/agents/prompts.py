@@ -470,6 +470,18 @@ def _section_pending(proj: StateProjection) -> list[str]:
             "触发，不占 `run_test` 次数；同指纹复测不重跑两腿。纯 .py 改动不涉此门"
             "（数值验证走既有精度测试）。",
             "",
+            "kernel/C++ 轮还过**生效门**（重建成功后自动跑，与对齐同段）：op.plan 里"
+            "要给 `effectiveness` 申报 `{artifact, check}`——artifact＝编辑生效后"
+            "测量进程应加载的那个产物文件名（cann_builtin 例自建件 libopapi_nn.so；"
+            "csrc 例编辑产出的扩展模块 .so），check 在 `basename`（加载账文件名全等）"
+            "与 `path_suffix`（路径以后缀结尾）二选一。控制面重建后用 LD_DEBUG 抓 "
+            "candidate 腿真实加载账按申报核对：没命中＝该次测量失败（环境或构建族，"
+            "可复活），拒文带期望件与实际加载账前几条——同名 vendor 件顶账（量具读"
+            "的是旧栈）正是这门门要拦的形态，两可时选 path_suffix 钉死路径；不占 "
+            "`run_test` 次数。必填工程形态没申报＝重建直接判契约错并教学。纯 .py 改动"
+            "不涉此门；多目标工程（如 ops-nn）另给 `compile_target` 指定编译目标，"
+            "产物名随它走。",
+            "",
             "机制要看调用方时用 `caller_scan` 反查（`run_tool(tool_name="
             "\"caller_scan\")`——查谁在调这个算子、哪一行；term 可换更具体的符号"
             "沿包装链上溯，清单用 get_artifact 读）。清单落盘、可作证据引用："
@@ -685,7 +697,10 @@ def _section_facts(proj: StateProjection) -> list[str]:
                 "——两类拒因例外可复活：环境或量具（env_or_build）——量具修好"
                 "（脚本改对、环境恢复）本身就是新证据，可直接 select 复活该候选，"
                 "并把修好的脚本路径写进新 op.plan 的 benchmark_files 让控制面看见"
-                "量具身份变化（弃掉时带的失败尾行就是病灶）；杠下"
+                "量具身份变化（弃掉时带的失败尾行就是病灶）；生效门判负同族——"
+                "条目 reject_detail 带期望产物与实际加载账摘录，环境修复或改申报"
+                "（换 path_suffix 钉死路径形态）本身就是新证据，select 复活重测；"
+                "杠下"
                 "（under_threshold）——条目里带着实测读数与 patch 定位，基线重建"
                 "（同壳基线偏差大）、占比变化 >2pp、出现新 shape 或换量具都算"
                 "新证据，可直接 select 复活重测；无新证据勿重选杠下候选——"
