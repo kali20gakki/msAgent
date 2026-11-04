@@ -1336,6 +1336,39 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         timeout=int(params.get("timeout_sec", 3600)),
     )
 
+    # 「测试没跑成」的证据留存（真机 27B run A：op.accuracy 三死全在 exit 0，
+    # 失败行只有一句死文案——判据错没错、输出长什么样，什么都没留下，agent
+    # 诊断不出、事后取证靠猜）。输出尾（两流各 4000，与成功侧 accuracy.json
+    # 同界）、判据原文一并落 rounds/<i>/accuracy.invalid.json（与成功侧同目录
+    # 可对照）；metrics 进失败行（dispatcher 持久化非空 metrics），路径进拒文
+    # ——下面三个「不落精度结论」分支共用
+    def _invalid_evidence(reason: str) -> tuple[dict[str, Any], str]:
+        payload = {
+            "reason": reason,
+            "exit_code": returncode,
+            "measured_diff_sha256": measured_diff_sha256,
+            "command": [str(item) for item in argv],
+            "accuracy_regex": params.get("accuracy_regex"),
+            "stdout_tail": (out or "")[-4000:],
+            "stderr_tail": (err or "")[-4000:],
+        }
+        path = round_dir / "accuracy.invalid.json"
+        path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        rel = path.relative_to(deps.run_dir).as_posix()
+        return (
+            {
+                "accuracy_invalid_reason": reason,
+                "accuracy_regex": payload["accuracy_regex"],
+                "stdout_tail": payload["stdout_tail"],
+                "stderr_tail": payload["stderr_tail"],
+                "evidence_path": rel,
+            },
+            rel,
+        )
+
     # 失败签名一票否决（真机 27B 第二次假 pass：warmup 全灭时外壳退出码 0、
     # 收尾总结行照打——accuracy_regex 命中了那条两态都打的标记，双判据被击穿；
     # 同一次输出里 AISBenchRuntimeError 与 ERR99999 齐飞）。命中即"测试没跑成"：
@@ -1350,12 +1383,15 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         None,
     )
     if fail_hit is not None:
+        metrics, rel = _invalid_evidence("fail_signature")
         return failed(
             f"精度命令输出含失败签名（{fail_hit}）——测试没有跑成，不得记"
             "精度结论。真机 27B 形态：推理服务未起/运行时异常时 aisbench 外壳"
             "照样退出码 0，退出码与 accuracy_regex 都是外壳的口径。先核对服务"
-            "（curl /v1/models），再重派",
+            f"（curl /v1/models），再重派。两流输出尾与判据原文已留档 {rel}"
+            "（失败行 metrics 同带）",
             ERROR_CONTRACT,
+            metrics=metrics,
         )
 
     # 精度读法（真机 27B：serve 未起、:8003 拒连，aisbench 外壳照样退出码 0——
@@ -1380,12 +1416,30 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
         verdict_basis = "exit_code+accuracy_regex"
         if returncode == 0 and matched is None:
+            metrics, rel = _invalid_evidence("exit0_regex_miss")
+            echo = f"accuracy_regex={accuracy_regex!r}"
+            # 过转义签名（真机 27B run A 定谳：plan 写成 "accuracy":\\s*"pass"
+            # ——反斜杠双写在正则里要求输出中真有字面反斜杠，JSON 精度行永远
+            # 没有；而它编译完全合法、op.plan 的编译预检拦不住，三死全在这）
+            overescaped = re.search(r"\\\\([sdwbnSDWBN])", str(accuracy_regex))
+            hint = (
+                f"另：{echo} 反斜杠双写（\\\\{overescaped.group(1)} 形态）——疑似"
+                "多包了一层转义：这个形态要求输出里真有字面反斜杠，精度输出"
+                "（JSON 行）里不会有——把正则改单层转义后经 op.plan 重提"
+                if overescaped is not None
+                else ""
+            )
             return failed(
                 "精度命令退出码 0 但输出中未见精度读数（accuracy_regex 未命中）"
                 "——测试没有跑成，不得记精度结论。真机 27B 形态：推理服务未起时"
                 "外壳照样退出码 0（假 pass 已落过档案）。先核对服务在不在、精度命令"
-                "打的输出形态是否与 accuracy_regex 相符",
+                f"打的输出形态是否与 {echo} 相符；确认是判据写错后，改 "
+                "accuracy_regex（或精度命令）经 op.plan 重提即起新任务——幂等键"
+                "含参数指纹，参数变即新键新任务，本行失败不拦路（同参重派只是"
+                f"重烧）。两流输出尾与判据原文已留档 {rel}（失败行 metrics 同带）"
+                + hint,
                 ERROR_CONTRACT,
+                metrics=metrics,
             )
         passed = returncode == 0 and matched is not None
     else:
@@ -1401,13 +1455,15 @@ def accuracy(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 判任务失败而非落 false，测量烧的预算由既有失败计数兜住（连败即 blocked）
     suite_codes = params.get("accuracy_suite_error_codes")
     if suite_codes and returncode in suite_codes:
+        metrics, rel = _invalid_evidence("suite_self_error")
         return failed(
             f"精度命令退出码 {returncode}，plan 声明它是套件自身错误的码"
             f"（accuracy_suite_error_codes={list(suite_codes)}）——测试没跑成，"
             "不落精度结论：套件自爆是测量无效，不是「未通过」，照 ACCURACY_FAIL_"
             "RETRY 走会烧 edit_round 逼换机制而机制从未被测过。修套件后 resume——"
-            "重派由「未测到」分支自动发生",
+            f"重派由「未测到」分支自动发生。输出尾已留档 {rel}（失败行 metrics 同带）",
             ERROR_ENVIRONMENT,
+            metrics=metrics,
         )
     payload = {
         "pass": passed,

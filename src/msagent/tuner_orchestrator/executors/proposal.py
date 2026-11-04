@@ -661,6 +661,21 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 "测量时才会炸，损失一轮调起——把 accuracy_regex 改成可用正则后重提",
                 ERROR_CONTRACT,
             )
+        # 过转义签名门（真机 27B run A 定谳：plan 写成 "accuracy":\\s*"pass"
+        # ——反斜杠双写在正则里要求输出中真有字面反斜杠，JSON 精度行永远没有，
+        # exit 0 三连 contract_violation 熔断；而它编译完全合法，上面这道编译
+        # 预检拦不住）。字面反斜杠后跟 s/d/w/b/n 类字母在读数正则里没有合法
+        # 用例——宁可拦紧：误拦的代价是改写后一轮重提（反馈环兜着），漏放的
+        # 代价是「跑三次才死」。把死点从运行期提到提交期
+        if re.search(r"\\\\[sdwbnSDWBN]", str(accuracy_regex)):
+            return failed(
+                f"accuracy_regex={accuracy_regex!r} 反斜杠双写（如 \\\\s 形态）"
+                "——疑似多包了一层转义：这个形态要求输出里真有字面反斜杠，精度"
+                "输出（JSON 行）里不会有，运行时会变成「exit 0 但正则永不命中」"
+                "的契约违例连死（真机 27B 三连熔断实录）。把正则改单层转义"
+                "（\\s 而非 \\\\s）后重提",
+                ERROR_CONTRACT,
+            )
     # 套件自爆退出码（#50，真机 1.95 r27）：apply_penalties 套件首跑第一用例
     # 自爆 exit 3，执行器只认「非 0 即未通过」，把套件自身的崩溃记成
     # accuracy_pass=false 照走 ACCURACY_FAIL_RETRY——烧 edit_round、逼换机制，
