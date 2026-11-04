@@ -99,6 +99,7 @@ launch 发车 → ATTRIBUTION 热点归因（候选排序）→ 选型（用户�
 
 | commit | 刀 | 状态 |
 |---|---|---|
+| b29ea90 | 反馈通道三件套（op.accuracy 三失败分支留证：accuracy.invalid.json＋metrics 带判据原文与双流尾＋路径进拒文；regex 未中带过转义签名 hint 与「改参经 op.plan 重提即新任务」指路／accuracy_regex 过转义提交门：`\\[sdwbnSDWBN]` 形态拒提，把「跑三次才死」提到提交期／actions.py 单层转义教学），经 5ed5893 merge --no-ff 并入主树 | **17 验收通过**（六面照录；merge-tree 零冲突预判与 auto-merge 实况一致；op 级新 run 的 accuracy_regex 过转义高危面由提交门正面覆盖） |
 | b34f948 | 生效门：op.edit 后先验编辑进栈（ensure_effective：LD_DEBUG=files 加载账、按申报 {artifact,check} 核、**any-hit 禁止**、未命中 ERROR_BUILD 拒文带账） | **A 级验收通过**（真机首验排 post-run 窗） |
 | ec263e5 | 收口侧守卫：判卷先核账，账不齐扣压轮次不烧候选 | 验收通过（装机排 post-run 窗） |
 | a6779df | op.plan 的 msopprof --output 提取优先读结构化键 | 真机兑现 |
