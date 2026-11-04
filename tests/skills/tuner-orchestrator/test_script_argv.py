@@ -20,8 +20,10 @@ argv **真的去调那个脚本**。查的是"真实脚本接不接受这条真�
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import patch
@@ -447,6 +449,67 @@ def test_msopprof_refuses_a_dict_without_a_command(tmp_path):
     assert recorder.calls == [], "拒收发生在执行前，不该有任何命令被拼出"
 
 
+def test_pin_msopprof_output_rewrites_every_declared_form(tmp_path):
+    """落点改写覆盖全部申报形态——与 msopprof_output_target 同一覆盖面。
+
+    漏一种形态就是又一处口径漂：提取门认的形态改写面够不着，数据照落申报处、
+    验收目录空（1.95 0037/0045/0052 三连败熔断的病灶）。列表两式、bash 串里
+    的 =/空格分隔/单双引号各验一遍；同一串里出现多次也全数改写。
+    """
+    target = tmp_path / "acceptance"
+    cases = [
+        (["msprof", "op", "--output=/declared", "--kernel-name", OP],
+         ["msprof", "op", f"--output={target}", "--kernel-name", OP]),
+        (["msprof", "op", "--output", "/declared root"],
+         ["msprof", "op", "--output", str(target)]),
+        (["bash", "-c", "msprof op --output=/declared && echo ok"],
+         ["bash", "-c", f"msprof op --output={target} && echo ok"]),
+        (["bash", "-c", "msprof op --output '/declared' ; tail -3 log"],
+         ["bash", "-c", f"msprof op --output={target} ; tail -3 log"]),
+        (["bash", "-c", 'msprof op --output "/declared" | xargs ls'],
+         ["bash", "-c", f"msprof op --output={target} | xargs ls"]),
+        (["bash", "-c", "msprof --output=/a op --output=/b"],
+         ["bash", "-c", f"msprof --output={target} op --output={target}"]),
+    ]
+    for argv, expected in cases:
+        original = list(argv)
+        assert op_exec.pin_msopprof_output(argv, target) == expected
+        assert argv == original, "原 argv 不动——重写产新列表"
+
+
+def test_pin_msopprof_output_leaves_commands_without_a_landing_spot_alone(tmp_path):
+    """没有 --output 的命令不注入落点——backup 通道（服务 HTTP 端点采集）的
+    command 不是 msprof CLI，凭空塞 --output 会改语义。空 argv 原样返回。"""
+    target = tmp_path / "acceptance"
+    argv = ["bash", "-c", "python profiler_endpoint.py --op " + OP]
+    out = op_exec.pin_msopprof_output(argv, target)
+    assert out == argv
+    assert out is not argv, "仍产新列表——调用方可放心持有原 argv"
+    assert op_exec.pin_msopprof_output([], target) == []
+
+
+def test_msopprof_pins_output_to_the_acceptance_dir_at_execution_time(tmp_path):
+    """--output 在执行瞬间钉到本次验收目录——1.95 三连败熔断的病灶切除。
+
+    验收目录按次隔离是执行器跑时 ``strftime`` 的秒级时间戳子目录（⑥c），提案
+    面不可能预知；msprof 又会在 ``--output`` 下自建 ``OPPROF_*`` 子层——
+    0037/0045/0052 三轮提案无论把 --output 指到 msopprof 根还是自命名目录，
+    落点都与验收约定差着层，三连败熔断。pin 后落点与验收同源（同一事实的
+    两面）：申报值退化为提案面自洽校验，「数据实际落哪」由执行器单方定；
+    msprof 自建的 OPPROF 子层由验收 rglob 递归覆盖。
+    """
+    declared = tmp_path / "msopprof_matmulv2_r1"
+    command = f"msprof op --kernel-name={OP} --output={declared}"
+    result, recorder = _msopprof_run(tmp_path, args={"command": command}, with_csv=True)
+    assert result.ok, result.error
+    acceptance = (
+        tmp_path / "tuner-probe" / "round-1" / "tuning" / OP / "msopprof" / _BATCH
+    )
+    assert recorder.calls == [
+        ("bash", ["-c", f"msprof op --kernel-name={OP} --output={acceptance}"])
+    ], "命令里的 --output 已钉到本次验收目录，申报值不再承载落点"
+
+
 def test_msopprof_refuses_shapes_neither_list_nor_command_dict(tmp_path):
     """列表与 command 字典之外的形态拒收，文案说清两种可接受的形态。"""
     result, recorder = _msopprof_run(
@@ -505,27 +568,52 @@ def test_empty_acceptance_renders_the_msprof_output_tail(tmp_path):
 
 
 def test_empty_acceptance_reports_where_the_collection_actually_landed(tmp_path):
-    """验收目录空时，拒文指出采集的实际落点——27B 三烧 255s 才查到的路径错位。
+    """验收目录空时，拒文指出采集的实际落点——只认本次新落的 CSV。
 
-    真机形态：msprof 退出码 0、四件 CSV 落在 plan 自选的目录，验收目录空——验收
-    目录钉在代码里却没写进任何 agent 可见面，agent 无从得知（锅在声明方）。拒文
-    把"落到了哪"说出来，agent 下一轮提案就不用再猜；plan 落盘门已在源头拦新
-    提案，此处兜的是存量盘。
+    1.95 0052 的拒文把申报目录里的历史 CSV 算成本次落点，指着旧账教 agent 修
+    一个已经不存在的问题，修复方向带偏两轮。mtime 过滤后只有本次执行开始后
+    新落的 CSV 才算「落到了哪」的证据。此分支兜的是 pin 改写面够不着的形态：
+    落点经结构化键申报、command 里没有 --output 可钉——拒文指路翻
+    msopprof.log 核对实际命令行，不再教「经 op.plan 把 --output 指过去」（那
+    条路在三连败里已被证伪）。
     """
     stray_root = tmp_path / "msopprof_matmulv2_r1"
     (stray_root / "OPPROF_x").mkdir(parents=True)
-    (stray_root / "OPPROF_x" / "PipeUtilization.csv").write_text(
-        "aiv_mte3_ratio\n0.82\n", encoding="utf-8"
-    )
+    stray_csv = stray_root / "OPPROF_x" / "PipeUtilization.csv"
+    stray_csv.write_text("aiv_mte3_ratio\n0.82\n", encoding="utf-8")
+    future = time.time() + 60
+    os.utime(stray_csv, (future, future))
     result, _ = _msopprof_run(
         tmp_path,
-        args=["--kernel-name", OP, "--output", str(stray_root)],
+        args={"--output": str(stray_root), "command": f"msprof op --kernel-name={OP}"},
         with_csv=False,
     )
     assert result.ok is False
-    assert "msopprof_matmulv2_r1" in (result.error or "")
-    assert "1 份 CSV" in (result.error or "")
-    assert "op.plan" in (result.error or "")
+    error = result.error or ""
+    assert "msopprof_matmulv2_r1" in error, "落点仍要说出来——agent 下一轮不用再猜"
+    assert "1 份 CSV" in error
+    assert "没钉上" in error, "指路＝改写面缺口，而非再走一轮 op.plan"
+
+
+def test_stray_landing_report_counts_only_csvs_from_this_run(tmp_path):
+    """申报落点上的历史 CSV 不触发「落到了哪」——那是指着旧账教 agent 修
+    已经不存在的问题（0052 拒文带偏两轮的形态）。旧账在盘时落空诊断改指
+    本次采集日志。"""
+    stray_root = tmp_path / "msopprof_matmulv2_r1"
+    (stray_root / "OPPROF_x").mkdir(parents=True)
+    stale_csv = stray_root / "OPPROF_x" / "PipeUtilization.csv"
+    stale_csv.write_text("aiv_mte3_ratio\n0.82\n", encoding="utf-8")
+    past = time.time() - 3600
+    os.utime(stale_csv, (past, past))
+    result, _ = _msopprof_run(
+        tmp_path,
+        args={"--output": str(stray_root), "command": f"msprof op --kernel-name={OP}"},
+        with_csv=False,
+    )
+    assert result.ok is False
+    error = result.error or ""
+    assert "采集其实落到了" not in error, "上一轮的交付件不算本次落点"
+    assert "核对本次采集日志" in error
 
 
 def test_empty_acceptance_without_output_names_the_acceptance_dir(tmp_path):

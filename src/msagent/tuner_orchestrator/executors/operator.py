@@ -809,6 +809,48 @@ def msopprof_argv(args: Any, mode: str = "device") -> tuple[list[str], str]:
     )
 
 
+def pin_msopprof_output(argv: list[str], output_dir: Path) -> list[str]:
+    """把采集命令里的 ``--output`` 钉到本次验收目录，返回重写后的 argv。
+
+    病灶（1.95 真机 0037/0045/0052 三连败熔断）：验收目录按次隔离是执行器跑时
+    ``strftime`` 生成的 ``msopprof/<时间戳>/``（⑥c），提案面不可能预知秒级
+    时间戳，msprof 又会在 ``--output`` 下自建 ``OPPROF_*`` 子层——提案无论把
+    ``--output`` 写成什么，要么指不进本次验收目录、要么差一层。验收
+    ``rglob("*.csv")`` 递归能容下 OPPROF 子层，容不下「落到了验收目录之外」。
+    采集参数的其余选择权仍在提案（指标、shape、replay 模式），只有**落点**
+    这一项由执行器单方面定——它与验收目录是同一事实的两面，本就该同源：
+    提案申报的 ``--output`` 语义退化为「申报它知道数据该归哪一族」（落盘门
+    仍按此校验提案面自洽），实际落点以执行器为准。
+
+    入：``argv`` msopprof_argv 产出（bash -c 串形态或 msprof 直跑列表形态）、
+    ``output_dir`` 本次验收目录。出：重写后的新列表，原 argv 不动。
+    """
+    if not argv:
+        return list(argv)
+    target = str(output_dir)
+    out = list(argv)
+    # 列表项形态：--output=VAL 或 --output VAL 两式
+    for index, item in enumerate(out):
+        if item.startswith("--output="):
+            out[index] = f"--output={target}"
+        elif item == "--output" and index + 1 < len(out):
+            out[index + 1] = target
+    # bash -c 串形态：值可能带引号或裸写，与 msopprof_output_target 的提取
+    # 正则同一覆盖面（= 分隔/空格分隔/单双引号），否则「门里认的形态执行器
+    # 改不动」——又一处口径漂
+    pattern = r"--output(?:=|\s+)(?:\"([^\"]*)\"|'([^']*)'|([^\s&;\"']+))"
+    replacement = f"--output={target}"
+
+    def _sub(match: "re.Match[str]") -> str:
+        return replacement
+
+    for index, item in enumerate(out):
+        if isinstance(item, str) and "--output" in item:
+            out[index] = re.sub(pattern, _sub, item)
+    return out
+
+
+
 def msopprof_output_target(args: Any) -> Path | None:
     """入：提案给的采集参数（列表或含 ``command`` 的字典）。出：``--output`` 的值。
 
@@ -917,6 +959,12 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     output_dir = base / "msopprof" / time.strftime("%Y%m%d-%H%M%S")
     output_dir.mkdir(parents=True, exist_ok=True)
     log_rel = output_dir.relative_to(deps.run_dir).as_posix()
+    # 落点与验收同源（1.95 三连败病灶）：--output 在执行瞬间钉到本次验收目录
+    # ——时间戳提案面不可预知，申报值只留作提案面自洽校验，不再承载
+    # 「数据实际落哪」。msprof 在 --output 下自建的 OPPROF_* 子层由验收
+    # rglob 递归覆盖
+    argv = pin_msopprof_output(argv, output_dir)
+    started = time.time()
 
     try:
         # 相对 work_dir 按 run 目录归一（``_work_dir`` 的教训记录）
@@ -957,15 +1005,26 @@ def msopprof(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
         stray_target = msopprof_output_target(extra)
         if stray_target is not None:
+            # 只认本次执行开始后新落的 CSV：stray 目录常是 msopprof/ 根，
+            # 旧轮次的历史 CSV 都躺在那里——不过滤时"落到了哪"的诊断会把
+            # 上一轮的交付件算成这一轮的，指着历史账教 agent 修一个已经
+            # 不存在的问题（1.95 0052 的拒文就是这么把修复方向带偏的）
             stray = (
-                sorted(stray_target.rglob("*.csv")) if stray_target.is_dir() else []
+                sorted(
+                    path
+                    for path in stray_target.rglob("*.csv")
+                    if path.stat().st_mtime >= started
+                )
+                if stray_target.is_dir()
+                else []
             )
             if stray:
                 detail += (
-                    f"采集其实落到了 {stray_target}（{len(stray)} 份 CSV）——"
-                    f"--output 与验收约定不一致，验收只认 {output_dir}。经 "
-                    "op.plan 重提把 --output 指到该目录的绝对路径（msprof 的"
-                    "运行目录是工程仓，相对路径会解析错位）"
+                    f"采集其实落到了 {stray_target}（本次新落 {len(stray)} 份 "
+                    f"CSV）——--output 与验收约定不一致，验收只认 {output_dir}。"
+                    "落点改写应在执行瞬间把 --output 钉到验收目录，没钉上＝改写"
+                    "面漏了这条命令形态；翻 msopprof.log 的命令行核对实际"
+                    "--output 值"
                 )
             else:
                 detail += (
