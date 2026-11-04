@@ -744,6 +744,33 @@ def _section_facts(proj: StateProjection) -> list[str]:
                 f"`round-{proj.round_no}/hotspots.json` 后直接 select。"
             )
 
+    # AT-4 判死信息必须进初始视野（2026-11 真机 1.95 r3 三波实锤）：拒文教育
+    # 只在撞门后出现一次，而池条目里的 selection_rationale 是历史记录——
+    # 三个 fresh 会话先后以「占比仍最高」复活已判死候选，各白烧一场调起额度。
+    # 门禁的拒文只做事后教育，初始视野必须先把禁令摆出来；判据与门禁同源
+    # （projection 复用 readmission_ban_reason），提示词不会比门宽、也不会比门严。
+    if proj.readmission_banned:
+        lines.append(
+            "- **本 run 已判死的候选（AT-4 准入禁令）**："
+            + "、".join(
+                f"`{item.get('op')}`"
+                + (
+                    f"（第 {item.get('round')} 轮被拒：{item.get('reason')}）"
+                    if item.get("round") is not None
+                    else f"（被拒：{item.get('reason')}）"
+                )
+                for item in proj.readmission_banned
+            )
+        )
+        lines.append(
+            "  - 这些候选**本 run 内不得再 select**——拒因不在豁免列表"
+            "（env_or_build / below_threshold），无论池面占比多高、无论自认"
+            "找到了什么新证据，select 都会在选型门上被拒、白烧一场调起额度；"
+            "池条目里的 selection_rationale、reject_detail 是**历史记录**，"
+            "不构成复活依据。要翻案只能开新 run——选型时直接跳过它们，把额度"
+            "花在其余候选上"
+        )
+
     if proj.effective:
         source = proj.effective.get("source") or {}
         lines.append(

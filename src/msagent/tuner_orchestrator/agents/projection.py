@@ -129,6 +129,13 @@ class StateProjection:
     candidates_total: int = 0
     selected: dict[str, Any] | None = None
     non_operator: bool | None = None
+    # AT-4 准入禁令的判死清单（2026-11 真机 1.95 r3 三波实锤：判死信息此前
+    # 不在 agent 初始视野——拒文教育只在撞门后出现一次，池条目里的
+    # selection_rationale 又是历史记录，三个 fresh 会话先后以「占比仍最高」
+    # 为据复活已判死候选，各白烧一场调起额度）。取数复用门禁的
+    # ``readmission_ban_reason``（单源）：拒因不在豁免列表（env_or_build /
+    # below_threshold）即禁，本 run 内 select 会被门拒。空档案留空。
+    readmission_banned: tuple[dict[str, Any], ...] = ()
     rounds: tuple[RoundFact, ...] = ()
     effective: dict[str, Any] | None = None
     denials: tuple[dict[str, Any], ...] = ()
@@ -278,6 +285,22 @@ def project(
             ),
             None,
         )
+
+    # AT-4 判死档案（state/rejected_ops.json，由结转单点累积）。逐 op 过门禁
+    # 的 ``readmission_ban_reason`` 取禁令——投影若自己照 reason 再判一遍，
+    # 豁免口径改天一改，「提示词说可复活、门禁说已判死」就各判各的（本仓
+    # 单源纪律：门禁读什么、投影读什么，必须是同一个函数）。
+    from msagent.tuner_orchestrator.phases.predicates import readmission_ban_reason
+
+    banned: list[dict[str, Any]] = []
+    archive = _json(run_dir / "state" / "rejected_ops.json") or {}
+    for op, entry in archive.items():
+        if not isinstance(entry, dict):
+            continue
+        reason = readmission_ban_reason(run_dir, op)
+        if reason is not None:
+            banned.append({"op": op, "round": entry.get("round"), "reason": reason})
+    proj.readmission_banned = tuple(banned)
 
     proj.rounds = _rounds(run_dir, round_no)
     proj.effective = _json(run_dir / "state" / "effective_state.json")

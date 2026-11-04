@@ -355,6 +355,90 @@ def test_carried_under_threshold_renders_reading_and_revival_guide(tmp_path):
     assert "可直接 select 复活重测" in text
 
 
+def test_rejected_archive_bans_only_non_exempt_candidates(tmp_path):
+    """AT-4 判死档案进投影：非豁免拒因逐 op 带轮号与拒因，豁免两类不入。
+
+    真机 1.95 r3 三波复活实锤：判死信息不在初始视野，池条目的
+    selection_rationale 是历史记录——agent 以「占比仍最高」为据复活已判死
+    候选，select 撞门白烧一场调起额度。投影把禁令清单摆进事实节，取数
+    复用门禁的 readmission_ban_reason——口径与门禁永不分叉。
+    """
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    _write(
+        run_dir / "state" / "rejected_ops.json",
+        {
+            "MatMulV2": {"round": 1, "reason": "reject_declared_negative"},
+            "demo_op": {"round": 1, "reason": "reject_env_or_build"},
+            "bar_op": {"round": 2, "reason": "reject_below_threshold"},
+        },
+    )
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    # 豁免两类（env_or_build / below_threshold）可复活，不进禁令清单
+    assert [item["op"] for item in proj.readmission_banned] == ["MatMulV2"]
+    assert proj.readmission_banned[0]["round"] == 1
+    assert proj.readmission_banned[0]["reason"] == "reject_declared_negative"
+
+
+def test_ban_rendering_is_silent_without_a_non_exempt_archive(tmp_path):
+    """档案缺或全豁免时投影留空、渲染面零噪声——禁令条不出场。
+
+    复用「缺失事实要说破、多余事实不出声」的本文件纪律：没有判死候选时
+    提示词多一段禁令说明只会稀释真正要看的东西。
+    """
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.readmission_banned == ()
+    assert "已判死" not in render_role(proj, "analyst")
+    _write(
+        run_dir / "state" / "rejected_ops.json",
+        {"demo_op": {"round": 1, "reason": "reject_env_or_build"}},
+    )
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    assert proj.readmission_banned == ()
+    assert "已判死" not in render_role(proj, "analyst")
+
+
+def test_banned_candidates_render_as_a_hard_no_on_both_faces(tmp_path):
+    """禁令清单在 role 与 handoff 两个渲染面都说破硬禁——新证据救不回。
+
+    两个面共用事实节：b 路径人工交接与 auto 会话拿到同一份禁令，谁都不
+    会在撞门后才第一次听说判死；「历史记录不构成复活依据」直接中和
+    池条目里陈旧 selection_rationale 的误导面（三波复活都是拿它当证据）。
+    """
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    _write(
+        run_dir / "state" / "rejected_ops.json",
+        {"MatMulV2": {"round": 1, "reason": "reject_declared_negative"}},
+    )
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    for text in (render_role(proj, "analyst"), render_handoff(proj)):
+        assert "`MatMulV2`（第 1 轮被拒：reject_declared_negative）" in text
+        # 硬禁说破：豁免外拒因不认新证据，历史 rationale 不构成复活依据
+        assert "本 run 内不得再 select" in text
+        assert "历史记录" in text
+        assert "翻案只能开新 run" in text
+
+
+def test_bans_render_even_with_a_selected_candidate(tmp_path):
+    """有 selected 时结转池整节不渲染，禁令清单仍须在场。
+
+    reject 后的换选型发生在还有 selected 残留的语境里——operator 拿
+    「下一候选选谁」的取舍同样要撞 AT-4 门，不能只在撞门后的拒文里
+    第一次听说。
+    """
+    hotspots = {"round": 2, "non_operator": False, "candidates": [SELECTED]}
+    run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots, round_no=2)
+    _write(
+        run_dir / "state" / "rejected_ops.json",
+        {"MatMulV2": {"round": 1, "reason": "reject_declared_negative"}},
+    )
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=2)
+    assert proj.selected is not None
+    text = render_role(proj, "operator")
+    assert "`MatMulV2`（第 1 轮被拒：reject_declared_negative）" in text
+    assert "本 run 内不得再 select" in text
+
+
 def test_pending_proposal_renders_the_gauge_window():
     """量具自爆窗的等待项（#51）：说破「自爆非判决」、带失败末行与修法。
 
