@@ -1752,6 +1752,71 @@ def test_select_rejects_a_source_outside_the_vocabulary(tmp_path):
         assert "单值" in (refused.error or "") or "词表" in (refused.error or "")
 
 
+def test_select_refuses_an_op_banned_by_the_readmission_archive(tmp_path):
+    """AT-4 准入禁令的提案期镜像：判死算子写不进 selected。
+
+    真机 1.95 ATTRIBUTION round-2 实锤：agent 重选了上一轮 reject_declared_negative
+    判死的算子，select 写盘成功、任务 succeeded，随后被 phase 门拦下转
+    next_candidate 自环——自环不写盘面、agent 已收工，状态机 1.1s/tick 空转
+    数百下。写盘前拦下把整轮级空转换成会话内可自纠的失败（文案带拒因与换选
+    指路）；豁免口径与 freeze 走同一个单源函数。
+    """
+    from msagent.tuner_orchestrator.executors import proposal
+
+    run_dir, deps = attribution_run(tmp_path)
+    assert run_proposal(
+        proposal.analyze,
+        run_dir,
+        deps,
+        {
+            "scope": "x",
+            "non_operator": False,
+            "candidates": [{"op": OP, "source": "vllm-ascend", "score_pct": 13.3}],
+        },
+    ).ok
+    (run_dir / "state" / "rejected_ops.json").write_text(
+        json.dumps({OP: {"round": 1, "reason": "reject_declared_negative"}}),
+        encoding="utf-8",
+    )
+    refused = run_proposal(proposal.select, run_dir, deps, {"op": OP, "dsl": "triton"})
+    assert refused.ok is False
+    assert "AT-4" in (refused.error or "")
+    assert "reject_declared_negative" in (refused.error or "")
+    assert "换选" in (refused.error or "")
+    # 写不进去比写进去再报错强：池子没有 selected 条目，仍是干净的 pending
+    pool = json.loads(
+        (run_dir / "round-1" / "hotspots.json").read_text(encoding="utf-8")
+    )
+    assert pool["candidates"][0]["status"] == "pending"
+
+
+def test_select_allows_reselecting_an_exempted_rejection(tmp_path):
+    """豁免拒因可复活：below_threshold 是「测过不达杠」非判死，重选放行——
+    禁令口径与 freeze 单源（同一函数），两处永不漂移。"""
+    from msagent.tuner_orchestrator.executors import proposal
+
+    run_dir, deps = attribution_run(tmp_path)
+    assert run_proposal(
+        proposal.analyze,
+        run_dir,
+        deps,
+        {
+            "scope": "x",
+            "non_operator": False,
+            "candidates": [{"op": OP, "source": "vllm-ascend", "score_pct": 13.3}],
+        },
+    ).ok
+    (run_dir / "state" / "rejected_ops.json").write_text(
+        json.dumps({OP: {"round": 1, "reason": "reject_below_threshold"}}),
+        encoding="utf-8",
+    )
+    assert run_proposal(proposal.select, run_dir, deps, {"op": OP, "dsl": "triton"}).ok
+    pool = json.loads(
+        (run_dir / "round-1" / "hotspots.json").read_text(encoding="utf-8")
+    )
+    assert pool["candidates"][0]["status"] == "selected"
+
+
 def test_scope_is_written_only_after_a_successful_measurement(tmp_path):
     """测量失败时不留 scope.json。
 

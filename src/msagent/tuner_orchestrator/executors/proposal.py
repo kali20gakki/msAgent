@@ -36,6 +36,7 @@ from msagent.tuner_orchestrator.executors.operator import (
     msopprof_argv,
     msopprof_output_target,
 )
+from msagent.tuner_orchestrator.phases.predicates import readmission_ban_reason
 from msagent.tuner_orchestrator.state import schema
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
@@ -405,6 +406,24 @@ def select(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(
             _no_candidate_detail(candidates, op)
             + "——先跑建池动作把该候选写进候选池，再重提",
+            ERROR_CONTRACT,
+        )
+
+    # **AT-4 准入禁令的提案期镜像（真机 1.95 ATTRIBUTION round-2 实锤）。**
+    # 上一轮正式判死的算子被重选为 selected：select 写盘成功、任务 succeeded，
+    # 随后被 phase 门拦下转 next_candidate 自环——自环唯一的盘面效果是追加
+    # 历史条目，而 agent 已收工、无人换选，状态机 1.1s/tick 空转数百下
+    # （pingpong 熔断对自环豁免、idle 视迁移为进展、max-ticks 拦在千位）。
+    # 在写盘前拦下，与 source 单值门同一条道理：写盘后再由交接门拒，一轮
+    # 已经烧完。拒因与豁免读 freeze 同一个单源函数（env_or_build /
+    # below_threshold 可复活，其余判死不进本轮 selected）。
+    ban_reason = readmission_ban_reason(deps.run_dir, op)
+    if ban_reason:
+        return failed(
+            f"候选 {op} 被 AT-4 准入禁令拦下（拒因 {ban_reason}，档案 "
+            "state/rejected_ops.json）——上一轮正式判死的算子本轮不得再选；"
+            "env_or_build / below_threshold 拒因可复活、此拒因不在豁免列。"
+            "从池里换选其他 pending 候选后重提",
             ERROR_CONTRACT,
         )
 

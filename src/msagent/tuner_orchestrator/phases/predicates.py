@@ -46,7 +46,42 @@ from msagent.tuner_orchestrator.state import codeid
 from msagent.tuner_orchestrator.state import schema
 from msagent.tuner_orchestrator.state.bench_lock import build_bench_lock
 
-__all__ = ["decide_next_phase", "freeze_predicate_inputs"]
+__all__ = [
+    "decide_next_phase",
+    "freeze_predicate_inputs",
+    "readmission_ban_reason",
+]
+
+# AT-4 准入禁令的两类豁免拒因（10-30 晚拍板③的读面）：env_or_build 拒的是
+# 现场（环境/工程），修好后该候选该能复活（#51 的 reject_detail 尾行是
+# 复活判断素材）；below_threshold 是 2a 杠下不丢档——「测过不达杠」非
+# 判死，可能是基线失真的误杀（1.95 serial 28 同款），读数与 patch 随档案
+# reject_facts 留，基线重建/占比变化/新 shape 即新证据。**单源定义**：
+# freeze 面（批量算 banned 列表）与 attribution.select 任务（提案期拦
+# 禁选算子）都消费它，两处口径永不漂移。
+READMISSION_EXEMPT_REASONS: tuple[str, ...] = (
+    ExitReason.REJECT_ENV_OR_BUILD,
+    ExitReason.REJECT_BELOW_THRESHOLD,
+)
+
+
+def readmission_ban_reason(run_dir: Path, op: str) -> str | None:
+    """入：``run_dir`` 与算子名。出：AT-4 准入禁令对该算子生效的拒因；无禁
+    为 ``None``（不在 run 级档案、或拒因在豁免列）。
+
+    拒证读 ``state/rejected_ops.json`` 累积档案——池条目的拒因会被 agent
+    重新归因的整池重写覆盖、历史轮留档又是拒绝前的 selected 形态，都拿不
+    到跨轮拒证，故档案由结转单点累积（_carry_candidates_forward 唯一写、
+    本函数唯一读）。
+    """
+    archive = _json_or_none(run_dir / "state" / "rejected_ops.json") or {}
+    entry = archive.get(op)
+    if not isinstance(entry, dict):
+        return None
+    reason = str(entry.get("reason") or "")
+    if reason and reason not in READMISSION_EXEMPT_REASONS:
+        return reason
+    return None
 
 # 采集窗口硬校验（现网口径）
 PROFILE_WINDOW_MIN_S = 30
@@ -268,29 +303,14 @@ def freeze_predicate_inputs(
             # 作为下一轮 selected。拒证读 run 级累积档案 state/rejected_ops.json
             # ——池条目的拒因会被 agent 重新归因的整池重写覆盖、历史轮留档又是
             # 拒绝前的 selected 形态，都拿不到跨轮拒证，故档案由结转单点累积
-            # （_carry_candidates_forward 唯一写、本处唯一读）。例外两类拒因
-            # 可复活：env_or_build（拒因在案机器可判：现场修好后这类候选该能
-            # 复活，#51 的 reject_detail 尾行正是复活判断素材）与
-            # below_threshold（2a 杠下不丢档：杠下＝「测过不达杠」非判死，可能
-            # 是基线失真的误杀——1.95 serial 28 同款；读数与 patch 定位随档案
-            # reject_facts 留，基线重建/占比变化/新 shape 即新证据，复活归归因
-            # 会话判断。读面豁免对旧档案追溯生效：升级前烧掉的杠下候选自动解锁）。
+            # （_carry_candidates_forward 唯一写、readmission_ban_reason 唯一
+            # 读——本处与 attribution.select 提案门共用它，豁免口径单源）。
+            # 豁免两类拒因可复活（口径见 READMISSION_EXEMPT_REASONS 注记）。
             # 弧内 attempt 在 op_machine 层自环、不经 AT 门，天然不在禁令面内
-            archive = _json_or_none(run_dir / "state" / "rejected_ops.json") or {}
-            rejected_reason = {
-                str(op): str((entry or {}).get("reason") or "")
-                for op, entry in archive.items()
-                if isinstance(entry, dict)
-            }
             banned = [
                 op
                 for op in inputs["candidates_selected"]
-                if rejected_reason.get(op)
-                and rejected_reason[op]
-                not in (
-                    ExitReason.REJECT_ENV_OR_BUILD,
-                    ExitReason.REJECT_BELOW_THRESHOLD,
-                )
+                if readmission_ban_reason(run_dir, op)
             ]
             inputs["readmission_banned"] = banned
             inputs["readmission_ok"] = not (

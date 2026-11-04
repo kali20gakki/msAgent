@@ -3957,6 +3957,109 @@ def test_runner_failure_falls_back_to_handoff(tmp_path):
         coordinator.close()
 
 
+# ------------------------------------------- 自环重入防转（1.95 r2 空转实锤）
+#
+# 真机形态：agent 收工后把上一轮判死的算子留在 selected 位，AT-4 门每 tick
+# 拦下转 next_candidate 自环——自环不写任何盘面产物，冻结重出同一份输入、再出
+# 同一条决策，1.1s/tick 数百连转零任务（pingpong 熔断对自环豁免、idle 视迁移
+# 为进展、max-ticks 拦在千位之后）。护网语义：首次自环照常 apply 落历史（审计
+# 有痕），第二次同形态重入＝盘面未变＝转起会话换产物；起不了或换不动＝停交接
+# 点，决策明细（禁令名单）并入交接提示。
+
+
+def _at4_self_loop_overrides() -> dict:
+    """出：把 ATTRIBUTION 冻结输入钉成「AT-4 禁令自环」形态的最小覆盖集。
+
+    AT-1/2/3/5/6/7 全真、AT-4 假 → decide 走 next_candidate 自环分支。
+    """
+    return {
+        "hotspots_present": True,
+        "hotspots_schema_ok": True,
+        "non_operator_bottleneck": False,
+        "candidates_selected": ["demo_op"],
+        "readmission_banned": ["demo_op"],
+        "readmission_ok": False,
+        "readmission_ban_enabled": True,
+        "selected_has_source_path": True,
+        "selected_shapes_count": 1,
+        "selected_source": "vllm-ascend",
+        "selected_needs_external_source": False,
+        "candidates_pending": 3,
+    }
+
+
+def test_repeated_self_loop_parks_at_handoff_instead_of_spinning(tmp_path):
+    """未开自动调起时：自环重入不再 apply、停交接点——决策明细并入提示。"""
+    coordinator = make_coordinator(
+        tmp_path, params={"predicate_overrides": _at4_self_loop_overrides()}
+    )
+    coordinator.machine.state.phase = pm.ATTRIBUTION
+    try:
+        first = coordinator.tick()
+        # 首次自环照常执行：阶段留在原位、历史落一条（审计有痕）
+        assert first.phase == pm.ATTRIBUTION
+        second = coordinator.tick()
+        assert second.stop_reason == "handoff"
+        assert "准入禁令" in (second.detail or "")
+        # 只此一条自环历史：第二次重入没有再 apply（空转被掐断在第二步）
+        loops = [
+            e
+            for e in coordinator.machine.state.history
+            if e["from"] == pm.ATTRIBUTION and e["to"] == pm.ATTRIBUTION
+        ]
+        assert len(loops) == 1
+    finally:
+        coordinator.close()
+
+
+def test_repeated_self_loop_asks_the_agent_to_reselect_and_advances(tmp_path):
+    """开了自动调起时：重入唤起会话换产物——select 落新 selected 后判进算子调优。
+
+    全真文件链（非 override 钉值）：禁令档案拦 demo_op、池里 other_op 可换选，
+    FakeRunner 经通道提案 attribution.select(other_op)——通道任务在调起内同步
+    执行（_dispatch_agent_tasks），落盘后重冻读到新 selected，AT-4 解除。
+    """
+    from test_predicates import _write_rejected_archive, _write_selected_pool
+
+    runner = FakeRunner(
+        submissions=[
+            (
+                "PROPOSE_ACTION",
+                {
+                    "action_name": "attribution.select",
+                    "args": {"op": "other_op", "dsl": "triton"},
+                },
+                ["score_pct", "shapes_topn", "capability"],
+            )
+        ]
+    )
+    coordinator = agent_coordinator(tmp_path, runner)
+    _write_selected_pool(coordinator.run_dir)
+    _write_rejected_archive(
+        coordinator.run_dir,
+        {"demo_op": {"round": 1, "reason": "reject_declared_negative"}},
+    )
+    try:
+        first = coordinator.tick()
+        assert first.phase == pm.ATTRIBUTION  # 首次自环：apply 落账
+        second = coordinator.tick()
+        assert len(runner.requests) == 1  # 重入唤起了会话（不是直接 apply）
+        # TickOutcome.phase 是 tick 起点快照（_apply_decision 只写 transition
+        # /progressed 不回写 phase），迁移面看 transition 串
+        assert second.transition == f"{pm.ATTRIBUTION} → {pm.OPERATOR_TUNING}"
+        assert second.progressed is True  # 换选后判进算子调优
+        # 池面真换了：other_op 是唯一 selected
+        pool = json.loads(
+            (coordinator.run_dir / "round-1" / "hotspots.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        selected = [c["op"] for c in pool["candidates"] if c["status"] == "selected"]
+        assert selected == ["other_op"]
+    finally:
+        coordinator.close()
+
+
 # --------------------------------- 会话窗口的越轨写入恢复（#31 四件套之三）
 
 # 本节用的已登记产物。放 round-1/attribution/ 下，与交接阶段的真实产物同构。

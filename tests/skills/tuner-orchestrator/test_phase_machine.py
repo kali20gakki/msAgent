@@ -210,6 +210,55 @@ def test_pingpong_streak_counts_only_the_same_reason():
     assert streak == 1
 
 
+# ------------------------------------------------ 自环重入判据（1.95 r2 空转）
+
+
+def test_self_loop_repeated_requires_a_prior_identical_self_loop():
+    """尾部紧邻同轮号同 reason 的自环才算重入：首次自环（此前是正常迁入）不是。
+
+    真机 1.95 ATTRIBUTION round-2：AT-4 禁令自环每 1.1s/tick 落一条、数百连转
+    零任务。判据只认「未变下的重来」——第一次自环照常 apply 落历史（审计有痕），
+    第二次同形态才转起会话/停交接，而不是每次都拦（跳过不可用候选的合法自环
+    首次落账权由此保住）。
+    """
+    state = PhaseState(phase=pm.ATTRIBUTION, round_no=2)
+    state.history.append(_history_entry(pm.OPERATOR_TUNING, pm.ATTRIBUTION, "reject_declared_negative", 1))
+    machine = PhaseMachine(state)
+    decision = Decision(target=pm.ATTRIBUTION, reason=pm.ExitReason.NEXT_CANDIDATE)
+    assert machine.self_loop_repeated(decision) is False
+    machine.advance(decision)  # 首次自环：apply 落账
+    assert machine.self_loop_repeated(decision) is True  # 未变再来：重入
+
+
+def test_self_loop_repeated_breaks_on_other_reason_or_round():
+    """异 reason 自环或换过轮号都算「中间发生过事」：判据从「未变」退成「像」，不拦。"""
+    state = PhaseState(phase=pm.ATTRIBUTION, round_no=2)
+    machine = PhaseMachine(state)
+    machine.advance(Decision(target=pm.ATTRIBUTION, reason="other_cause"))
+    assert (
+        machine.self_loop_repeated(
+            Decision(target=pm.ATTRIBUTION, reason=pm.ExitReason.NEXT_CANDIDATE)
+        )
+        is False
+    )
+    state2 = PhaseState(phase=pm.ATTRIBUTION, round_no=3)
+    state2.history.append(_history_entry(pm.ATTRIBUTION, pm.ATTRIBUTION, pm.ExitReason.NEXT_CANDIDATE, 2))
+    machine2 = PhaseMachine(state2)
+    assert (
+        machine2.self_loop_repeated(
+            Decision(target=pm.ATTRIBUTION, reason=pm.ExitReason.NEXT_CANDIDATE)
+        )
+        is False
+    )
+
+
+def test_self_loop_repeated_ignores_non_self_loop_decisions():
+    """非自环决策（目标异于当前阶段）一概 False——判据只服务交接路径的自环护网。"""
+    machine = PhaseMachine(PhaseState(phase=pm.ATTRIBUTION, round_no=2))
+    leaving = Decision(target=pm.OPERATOR_TUNING, reason=pm.ExitReason.CANDIDATE_SELECTED)
+    assert machine.self_loop_repeated(leaving) is False
+
+
 def test_stop_reason_mirrors_only_for_stop_class():
     """只有停止类 exit reason 才镜像为 run 级 stop_reason。"""
     machine = PhaseMachine(PhaseState(phase=pm.DECIDE))

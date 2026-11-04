@@ -131,6 +131,31 @@ class PhaseMachine:
             return 0  # 轮号动过 = 结构性进展（换候选即换轮），不是对踢
         return count
 
+    def self_loop_repeated(self, decision: Decision) -> bool:
+        """出：本迁移若执行，是否为「盘面未变的同形态自环重入」——迁移史尾部
+        紧邻一条同轮号、同 reason 的自环（from/to 均为本阶段）。
+
+        自环是设计内行为（ATTRIBUTION 跳过不可用候选等），但 ``advance`` 对
+        自环唯一的盘面效果是追加历史与事件——同形态自环紧邻重现，说明两次判定
+        之间没有任何事物变化，这正是空转判据（真机 1.95 ATTRIBUTION round-2：
+        AT-4 禁令自环 1.1s/tick 连转数百下零任务；pingpong 熔断对自环豁免、
+        idle 视迁移为进展、max-ticks 拦在千位）。换候选的真实推进只会由会话
+        产物落盘带来，它不会自己发生——消费方（协调器交接路径）据此在重入时
+        转起会话或停交接点，而不是继续烧 tick。
+
+        只看尾部一条：自环串里夹进任何别的迁移（BLOCKED 往返、换轮、异 reason
+        自环）即断——它们各意味着中间发生过别的事，判据从「未变」退成「像」。
+        """
+        if decision.target != self.state.phase or not self.state.history:
+            return False
+        entry = self.state.history[-1]
+        return (
+            entry.get("from") == decision.target
+            and entry.get("to") == decision.target
+            and entry.get("reason") == decision.reason
+            and int(entry.get("round_no") or 0) == self.state.round_no
+        )
+
     # ------------------------------------------------------------ 迁移
 
     def barrier(self, target: str, *, reason: str = "") -> bool:

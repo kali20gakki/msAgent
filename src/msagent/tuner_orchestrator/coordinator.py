@@ -485,6 +485,37 @@ class Coordinator:
                         phase, inputs
                     )
                     return outcome
+            # **自环重入防转（真机 1.95 ATTRIBUTION round-2 实锤）。** decision
+            # 非 None 而目标是本阶段（AT-4 禁令转 next_candidate 换候选、候选
+            # 不可用转次）时直接 apply 会空转：自环不写任何盘面产物，下个
+            # tick 冻结出同一份输入、再出同一条决策——1.1s/tick 数百连转零
+            # 任务（pingpong 熔断对自环豁免、idle 视迁移为进展、max-ticks
+            # 拦在千位）。自环的语义是「换产物等会话」，与 decision-None 同
+            # 族：起一次会话让它换（FakeRunner 经通道重选即可脱身）；起不了
+            # （未开/已到上限）或起完仍自环，停交接点——决策明细（禁令名单）
+            # 并入交接提示，下次 resume 再起。
+            if (
+                decision is not None
+                and decision.target == phase
+                and self.machine.self_loop_repeated(decision)
+            ):
+                invoked = self._invoke_agent(outcome, phase, round_no)
+                if invoked:
+                    self._absorb_handoff(phase, round_no)
+                    inputs = self._freeze(phase, round_no)
+                    decision = decide_next_phase(inputs)
+                    if decision is not None and decision.target != phase:
+                        return self._apply_decision(outcome, decision, phase)
+                outcome.stop_reason = "handoff"
+                detail = (
+                    decision.detail + "\n"
+                    if decision is not None and decision.detail
+                    else ""
+                )
+                outcome.detail = (
+                    (outcome.detail or "") + detail + self._handoff_detail(phase, inputs)
+                )
+                return outcome
             return self._apply_decision(outcome, decision, phase)
 
         # 3. 规划并执行。混合通道先推进子状态——"现在该派什么"取决于走到哪一步了，
