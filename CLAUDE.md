@@ -1,0 +1,133 @@
+# CLAUDE.md — msagent tuner 优化流程与修问题操作依据
+
+> 本档由 2026-10~11 调优弧（0.5B / 27B / 30B，含 27B 复选 run#2 与生效门刀全程）实证经验固化，供后续会话跑优化流程、修问题、验证与恢复时作决策依据。结合 git log 与 run_dir 现场使用；与 `~/.claude` 记忆体系互补，本档以自足为先。
+
+## 0. 一分钟定位
+
+- 本仓是昇腾 NPU Agent 工作台；调优编排器在 `src/msagent/tuner_orchestrator/`，CLI 入口 `msagent`（`src/msagent/cli/`）。
+- 优化 run 一律在远端 NPU 机的 docker 容器内跑；本机（Windows）只写码、取证、协调。**取证真源在远端盘上，不在任何会话的转述里**。
+- 现役码面：`tuner-orchestration` 分支；刀面 commit 对号见 §7。其他长命分支：`feat/tuner`（他家线，合并面见 §7 末）、`master`。
+
+## 1. 机器与环境事实
+
+| 机器 | 地址 | 用途 |
+|---|---|---|
+| 115 | `ssh root@115.120.29.0`，docker 容器 `container_xm` | 主 NPU 机：27B/30B 调优 run、skill 线 |
+| 1.95 | `ssh root@1.95.122.2` | 0.5B 链、pyflow 冒烟（run195） |
+
+- run 区：`/data1/xm/orch-smoke/tuner-<Model>-<ts>/`
+- run_dir 结构与含义：
+  - `events/events.jsonl` — 事件流（seq、ts、type、round_no、payload），时间线第一手
+  - `state/coordinator.db` — **SQLite 取证真源**（任务 params/报文/状态，DB 直读优先）
+  - `state/op-rN.json` — 轮状态（op_state、profile_retries、collect_args_signature）；`health.json`、`phase.json`、`rejected_ops.json`、`code_id.json`、`preflight.log`
+  - `baseline/` — 基线量具；`round-N/tuning/<op>/` — 候选工作区（`plan.json`、`baseline.log`、`msopprof/`、`comparison.md`、`rounds/`）
+  - `baseline/env_versions.json` — 软件版本快照（torch_npu/vllm/vllm-ascend/CANN），「环境变可重开」条款的基线证据（d31e589）
+- CANN toolkit 9.1.0：内核系为预编译遗留件、tiling 闭源、ops-nn 全仓无源码（M0 判死依据，见 §6）。
+- `max_rounds` 勘误：launch 未传 flag 时走 CLI 默认 20 而非 1（`cli.py` 默认值处），勿按 flag 名义值报数。
+
+## 2. 优化弧标准链（怎么跑）
+
+```
+launch 发车 → ATTRIBUTION 热点归因（候选排序）→ 选型（用户裁）→ op.plan 过门
+→ op.baseline（量具基线）→ op.msopprof（剖析）→ CANDIDATE_EDIT（编辑）
+→ run_test（先测后提）→ SUBMIT_RESULT → verdict 判卷 → 下一候选/下一轮/收口
+```
+
+判定门与纪律：
+- **op.plan 门**：payload.args 须含 op、msopprof_args、benchmark_command、work_dir（缺一被拒 args_incomplete）。
+- **先测后提契约**：编辑树会话内必须先 run_test 再 SUBMIT_RESULT，否则 op.edit 层 contract_violation（M1 假阴性教训：三方共误把好编辑判进 rejected 桶，见 §6）。
+- **⑥e 申报负 FIRST**：REJECT_DECLARED_NEGATIVE 是正式负结果出口，declared_negative 不在 env_or_build/below_threshold 豁免列表；判死档案 run 级（本 run 内判死不可复活，**新 run 可复选**——零跨 run 黑名单，候选池/判死档案全在 run_dir）。
+- **熔断**：同一动作同轮失败 3 次即 run_stopped blocked（典型：msopprof 三败）。熔断≠终局，处置见 §5。
+- 服务时序：run 起服后 vllm 冷加载约 5 分钟才 healthy；停泊释放端口（8007/8008）后才能复用。
+
+## 3. 量具与判读纪律
+
+- **噪声带先行测定**再判增益（27B E2E 实测 ~1.0-1.3%）。增益在噪声带内＝无增益（27B 终裁案例：基线中位 79.1161 vs 候选 78.3575，-0.96%≈噪声带内判无增益）。
+- **E2E 判读**：同窗、同机、两侧对照；基线中位 vs 候选中位。「基线污染」误读需翻案时重跑干净窗。
+- **op 级判读**：op benchmark 直读对比，不走 E2E。
+- 精度 FAIL 定位观察项，不挡性能 verdict（回退判决下不影响结局）。
+- 量具口径变更（如 msopprof 量具第 4 更）后，基线可比性必须重建后才能跨轮比数。
+
+## 4. 验证 SOP（所有验证面）
+
+**代码面**：
+- 新用例 + 全量回归（当前全量基线 3050 passed）；Windows 预存败**逐名一致＝零新增**才可豁免（storage_layout 5 败系预存）；ruff 预存错不修（bf7f99a 定谳，新码面零差即可）；修 bug 须配双向对照用例（防 expected 构造错误型——修前任何正确实现都 fail 的 bug，修复用例要两个方向都验证）。
+
+**commit 面验收制**（11-02 拍板即时生效）：
+- 落码毕自 commit＋push 报 hash；验证方验 **commit 面**（不验工作区）；报数错位要认账重走。
+
+**刀面分级**：A 级全链验收 / B 级简查，裁量归验证窗（17）。
+
+**装机与真机**：
+- **装→验→起三步分开**——验的是装进去的那份，合并执行曾换来一整轮白跑。
+- **mid-run 勿装机**：run 进行中不动 NPU 机现场；装机排 post-run/停泊窗，可捎带。
+- 装机单 **hash 真源化**（只列本批新刀）；装机后逐名 HIT 核对；Windows 永败项 marker 化由验证窗自落。
+- 真机首验排窗由验证窗排（新码面首验跟在修面之后）。
+- 预授权/无人值守链须用户当面预授，战报后置追认。
+
+## 5. 修问题 SOP（取证→定位→手术→自证→收口）
+
+1. **取证先行，不信报文**（OT-3b 族铁律）：执行器报文有硬编码叙事；失败 stdout 不落档；msprof 退出码 0 对坏参数也退 0。一律 DB 直读 coordinator.db、盘上真相、日志尾取证；报文只当线索不当证据。
+2. **分层定位**：成稿侧（agent 写错，如转义多逃）／通道侧（转义、转运、落层）／验收侧（约定不匹配）——用**同链路成功案例对照**定谳（如 run#1 单反斜杠成功 vs run#2 双反斜杠三死＝成稿侧过转义、通道中性）。
+3. **机制穷尽法**：假设逐一列举、逐个实测证伪留账（PyHccl 直调实测 -25.19% 证伪；四机制穷尽 4:0 定 M1 注入面死）；证据不足判死时列三证据清单。
+4. **最小手术**：改最少的面（单键手术先例：effective 指针原值保留零洗账）；手术范围与 run 现场解耦。
+5. **修复自证**：双向对照验证；改 harness 判定面时先证 bench 计时段未动、基线可比。
+6. **负结果正式收口**：走 ⑥e REJECT_DECLARED_NEGATIVE，占位披露（零候选读数必须在终报披露）；判死结论写清边界（「够得着的仓库内没有」而非绝对死）。
+7. **假阴性排查**：先查契约门误伤（contract_violation 是否三方共误），再查通道（claimed 失明族）。
+
+**熔断/停泊后处置与重跑流程**：
+- blocked 后先取证定根因；修复链跑通后 `resume --unblock`；**数据零重采零重解析可放行**（msopprof 案例：rank1-4 产物已新鲜在手，只补「转运进验收约定层」的末跳）。
+- 换 run 重发模式：判死/量具问题导致整轮不可信时裁停重发新 run（新 run 可复选一切候选）；go 面把新纪律带上（防同坑重踩）。
+- rollback 三连败时改单键手术；「环境变可重开」须比对 env_versions.json 基线证据。
+
+## 6. 坑库（判读依据，遇到先查这里）
+
+| 坑 | 机制 | 判据/修法 |
+|---|---|---|
+| msopprof 落层 | 验收只认**时间戳子目录**；多 rank（通信算子 TP4）产物落 `msopprof/rankN/` 层不认 | 末跳转运进时间戳目录；单 rank 计算算子（mode=device）不触发 |
+| msopprof 在线解析 | torch_npu daemon worker 拒在线解析 | 离线 analyse；4 rank 并行 analyse 可成 |
+| msprof 退出码 | 坏参数也退 0，退出码不可信 | 空交付件按采集失败处理；核对 msopprof.log 命令行与输出尾 |
+| regex 转义多逃 | 成稿侧把 `\s` 写成 `\\s`（repr 双反斜杠），accuracy_regex 匹配不上 ACC_JSON 输出 | plan.json 盘上现值 vs DB 运行时值对照定谳 |
+| M0 死路 | 内核系 9.1.0 预编译遗留件、tiling 闭源、ops-nn 无源码 | 唯一杠杆 M1＝host 层 C++ 路由，须进栈、无重建环不可测 |
+| M1 注入面 | libtorch_npu 按名 dlopen 系统 44MB 自包含 libopapi.so，自建件注不进栈 | 四机制穷尽 4:0；M1 编辑存 `m1-edit-preserved.patch`，「环境变可重开」 |
+| barrier 死锁 | lease 无 TTL 设计缺口 | 0056 手术；勿再撞 |
+| claimed 失明 | 测量通道选树交接 claimed 不透传，第三棵树两通道不同口径 | c5b7416 修复面 |
+| 权限卡（本机） | `&&` 复合命令掉 allowlist→飞书 MCP 权限卡 1800s；绝对路径 python、短路径 Read 同族 | **单条简单命令**＋规范形态；卡死先看飞书待批卡 |
+| 量具污染 | 基线窗混入候选面读数 | 同窗重跑干净基线；两侧同窗同机 |
+
+## 7. 刀面对号（关键 commit，配 git log 决策）
+
+| commit | 刀 | 状态 |
+|---|---|---|
+| b34f948 | 生效门：op.edit 后先验编辑进栈（ensure_effective：LD_DEBUG=files 加载账、按申报 {artifact,check} 核、**any-hit 禁止**、未命中 ERROR_BUILD 拒文带账） | **A 级验收通过**（真机首验排 post-run 窗） |
+| ec263e5 | 收口侧守卫：判卷先核账，账不齐扣压轮次不烧候选 | 验收通过（装机排 post-run 窗） |
+| a6779df | op.plan 的 msopprof --output 提取优先读结构化键 | 真机兑现 |
+| 1c68b7d / a3ba22f | 测量通道按位置发现编辑树（歧义不猜不静默）／算子工程形态判据放宽到仓内限深找 op_host | 已验 |
+| c5b7416 | 测量通道 claimed 透传（装机面 tuner-27b-m1-claimed＝a5f8d3c） | 已验 |
+| 66d332e / 62aa050 | 标注批（cannbot ②级实况＋缺口 D 无 golden 边界）／缺口 C 三层（FLOPs 打点面裁本批不开、挂账真机首验后） | B 级验收通过 |
+| d31e589 | PREFLIGHT 落 env_versions 快照 | 已验 |
+| 20b7403 | A 型刀：重建环（触面判据/双链矩阵共享/stamp 幂等/隔离安装注入）＋Step 2 对齐门（语义参考两腿/ALIGN_* env/alignment.json 指纹幂等）＋口径流 | 复选 run 锁定码面 |
+| bf7f99a | B 级 skill 导入（resources/skills 随包分发、code-id 资源侧可覆盖） | B 级验收通过 |
+
+- 27B 复选 run 历史读数落 20b7403 码面；本仓与 `feat/tuner`（他家线）有主干 74 commit 待合并带（用户已拍板随合并带入、装机窗零 cherry-pick）。
+- 排队未开面：FLOPs 打点面小批（候真机首验后）；B-band 74 合并（候排期）。
+
+## 8. 会话协作纪律（多窗作业）
+
+- 三窗分工：开发窗（写码）/验证窗 17（真机+验收，用户只对接 17）/盯守窗（loop 拍报）；本档所述机器现场归验证窗与执行窗管，开发窗只知会不接手。
+- 定案方案一次性移交开发者、不当传声筒；有结论不回问（短指令按语境直接执行、依据照录可否决）。
+- 会话换代机制：压缩续行换代 name+ref/pipe；旧代窗可活（peer 表 ghost 行、裸旧名发件落死队列）；跨窗发件带现役 ref。
+- 战报纪律：晨检交接单、战报后置追认；离开前当面预授权无人值守链（一次性单链）。
+
+## 9. 快命令参考
+
+```bash
+# 全量回归（Windows 预存败豁免规则见 §4）
+.venv/Scripts/python.exe -m pytest tests/ -q
+
+# 远端只读取证（单条简单命令，勿用 && 复合）
+ssh root@115.120.29.0 'tail -20 /data1/xm/orch-smoke/<run>/events/events.jsonl'
+ssh root@115.120.29.0 'docker exec container_xm <只读命令>'
+
+# 档案检索：17 系流水总档（会话档）正文按编号段检索，本 repo docs/ 不含
+```
