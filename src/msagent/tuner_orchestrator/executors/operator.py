@@ -808,8 +808,22 @@ def msopprof_output_target(args: Any) -> Path | None:
     **只提取不判对错**——对错由两处调用方各定：``op.plan`` 落盘前要求它等于
     验收目录（绝对路径），本执行器在验收落空时拿它做诊断（"采集其实落到了
     哪"）。两处共用一份提取，口径不会漂成"plan 认的路径执行器读不出来"。
+
+    **字典形态优先读结构化键，regex 扫 command 只作兜底。** 真机 27B round-2
+    r002-op.plan-0005（backup 通道、torch_npu profiler 经服务 HTTP 端点采集、
+    非 msprof CLI）：顶层 ``--output``/``output`` 键本身干净，而 ``command``
+    里一句纯装饰性的日志 marker（``MARKER='--output=<path>'; echo ...``，
+    不参与任何真实采集/搬运逻辑）恰好含 ``--output=`` 子串——regex 的裸词
+    分支不排除引号字符，贪婪吃到了那句赋值闭合的单引号，判出一个带尾缀
+    引号、永远对不上验收目录的路径，把本该通过的提案拒了。结构化键没有
+    引号/转义歧义，agent 显式给出时就该直接采信，不必劳烦正则去自由文本里
+    猜；没给结构化键的旧形态（真机两轮提案的自然产出，整串命令行里内嵌
+    ``--output``）才落回 regex 兜底。
     """
     if isinstance(args, dict):
+        structured = args.get("--output") or args.get("output")
+        if isinstance(structured, str) and structured.strip():
+            return Path(structured.strip())
         match = re.search(
             r"--output(?:=|\s+)(?:\"([^\"]+)\"|'([^']+)'|([^\s&;]+))",
             str(args.get("command") or ""),

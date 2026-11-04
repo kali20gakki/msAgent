@@ -1063,6 +1063,53 @@ def test_plan_accepts_the_output_at_the_acceptance_dir(tmp_path):
     assert str(expected) in [str(item) for item in payload["msopprof_args"]]
 
 
+def test_plan_prefers_structured_output_key_over_command_text(tmp_path):
+    """字典形态给了结构化 ``--output``/``output`` 键时直接采信，不扫 command。
+
+    真机 27B round-2 r002-op.plan-0005（backup 通道，torch_npu profiler 经服务
+    HTTP 端点采集、非 msprof CLI）：顶层 ``--output`` 键本身干净，而 command
+    里一句纯装饰性的日志 marker（``MARKER='--output=<path>'; echo ...``，不
+    参与任何真实采集/搬运逻辑）恰好含 ``--output=`` 子串，regex 裸词分支贪婪
+    吃进了赋值闭合的单引号，判出一个带尾缀引号、永远对不上验收目录的路径，
+    把本该通过的提案拒了。结构化键优先读，这条提案该直接过。
+    """
+    from msagent.tuner_orchestrator.executors import operator
+
+    expected = tmp_path / "tuner-demo" / "round-1" / "tuning" / OP / "msopprof"
+    marker_command = (
+        f"ACC={expected}; mkdir -p \"$ACC\"; "
+        f"MARKER='--output={expected}'; echo \"collect deliver dir: $MARKER\"; "
+        'cp src.csv "$ACC/"'
+    )
+    # 提取函数本身先核：结构化键命中，不受 command 里那句装饰 marker 影响
+    assert operator.msopprof_output_target(
+        {"--output": str(expected), "command": marker_command}
+    ) == expected
+
+    result, _ = plan_task(
+        tmp_path,
+        msopprof_args={
+            "--output": str(expected),
+            "command": marker_command,
+            "tool": "torch_npu profiler（backup 通道，非 msprof op CLI）",
+        },
+    )
+    assert result.ok, result.error
+
+
+def test_plan_falls_back_to_command_regex_without_structured_key(tmp_path):
+    """没给结构化键时落回 command 里的 --output 子串提取（既有行为不变）。"""
+    from msagent.tuner_orchestrator.executors import operator
+
+    expected = tmp_path / "tuner-demo" / "round-1" / "tuning" / OP / "msopprof"
+    assert (
+        operator.msopprof_output_target(
+            {"command": f"msprof op --output {expected} --kernel-name={OP}"}
+        )
+        == expected
+    )
+
+
 # ------------------------------------------------- bound 纪元（刀三）
 
 
