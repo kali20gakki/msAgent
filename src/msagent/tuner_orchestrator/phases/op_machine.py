@@ -1539,6 +1539,109 @@ def agent_task_failures(
     return rows[-limit:] if len(rows) > limit else list(rows)
 
 
+def unresolved_contract_kinds(store: Any, phase: str, round_no: int) -> list[str]:
+    """出：本轮该阶段的契约欠账 kind 清单（收口侧守卫刀·B 面，11-04 批）。
+
+    入：``store`` 控制态（判据全在事件流）；``phase`` / ``round_no`` 判定域——
+    欠账是轮级事实，跨轮不追（新轮重测即新账）。数据源＝``task_done`` 事件行
+    （成败两态全有，任务表按 state 分查要拼两次序）：``error_class`` 精确匹配
+    ``ERROR_CONTRACT`` 的行＝机器说过「这份交付不合契约」；同 kind 之后有
+    ``succeeded`` 行＝账清了（良性对照＝op.plan 首提形式拒、重提过门——
+    r002 真机形态）。blocked/needs_intervention 不入账：那是要人的墙，不是
+    会话欠的契约。
+
+    真机触发形（27B run #1 四机器事实之一）：op.edit contract_violation
+    （先测后提门拒）→ agent 未走 in-error 恢复即收工 ok:true 262 turns——
+    会话结束时机器拒过的交付仍没被满足，而 agent_finished 在事件流上与干净
+    收工长得一样。本函数是那笔账的冻结面：收口分类（``closure_withholds``）
+    与会话清点（agent_finished 注记）都从这里取数，两个消费方一份事实。
+    """
+    from msagent.tuner_orchestrator.executors.base import ERROR_CONTRACT
+
+    last_fail: dict[str, int] = {}
+    last_ok: dict[str, int] = {}
+    for idx, row in enumerate(store.events(event_type="task_done")):
+        if str(row.get("phase") or "") != phase:
+            continue
+        if int(row.get("round_no") or 0) != int(round_no):
+            continue
+        payload = row.get("payload") or {}
+        kind = str(payload.get("kind") or "")
+        if not kind:
+            continue
+        if str(payload.get("status") or "") == "succeeded":
+            last_ok[kind] = idx
+        elif str(payload.get("error_class") or "") == ERROR_CONTRACT:
+            last_fail[kind] = idx
+    return sorted(
+        kind for kind, idx in last_fail.items() if idx > last_ok.get(kind, -1)
+    )
+
+
+def closure_withholds(inputs: dict[str, Any]) -> list[tuple[str, str]]:
+    """出：收口扣押面（收口侧守卫刀，11-04 批）——烧候选（REJECT_CRITIC /
+    REJECT_NON_POSITIVE）前的机器核账，[(路面, 理由)]，路面 ∈ {"sign", "critic"}。
+
+    三条判据，全机器事实、零申报面：
+    - B（欠账）：``op_unresolved_contracts`` 非空——本轮有 contract_violation
+      失败且其后无同 kind 成功。会话欠着机器说过的账没收，两条路都扣
+      （正负号与审查都以账清为前提）。
+    - C（无章读数）：``perf_measured`` 假——判卷背书读数无同指纹机器 perf 章
+      （freeze 的指纹对账口径：对不上账即视同「该编辑未被测过」）。该编辑从未
+      被机器按新栈测过，正负号与审查判据都没有测量基础，两条路都扣。
+      no_edit 形（指纹 None 恒不匹配）同样扣：无编辑无「本编辑的读数」，
+      负收益的正确出口本就是 ⑥e（predicates :996 注释自证「此分支是机器
+      防线：收口形态写错也不放行」）——扣压比照烧严。
+    - A（未受审）：``critic_verdict`` 与 ``critic_latest_verdict`` **两键合缺**
+      ＝从头到尾没有 critic.json＝审面从未开过。「没被审过」不是「审后
+      否决」，两者对候选的处置相反（前者留 pending、后者烧）——只扣 critic
+      路（OT-6 机器对账不在此面）。判据故意两键合缺而非只认键控版：翻轮后
+      收口形态（r002 serial 6 实锤：critic.json 现行版是旧轮 reject、键控版
+      因 edit_round 对不上而缺席）审面真开过，只认键控版会把「审后否决」
+      误扣成「未受审」——历史版在场＝审过，A 不扣，收口分类归原语义
+      （redirect 保底/E2E 终审）。run #1 正形态是两键全空（declared 申报
+      advise「不构成 reject」而键控审面零开张），申报名不算数。
+
+    消费方三处单源：``predicates._operator_tuning`` 判拒前核账（扣＝返回 None
+    停本阶段，反馈环重调 agent 补账、额度尽停泊报人）、``pending_proposal``
+    终态分支渲染恢复教学、协调器 ``closure_withheld`` 审计留痕。豁免面：
+    REJECT_ENV_OR_BUILD（:945 编译墙有复活通道）与 REJECT_DECLARED_NEGATIVE
+    （:968 ⑥e 判弃）不走此面——判弃纪律自带全套机器事实（converged=false
+    诚实申报），run #2 ⑥e 正是在 op.edit 契约拒未清下合法收口的先例；
+    ``pending_proposal`` 的扣压分支以 ``op_negative_result`` 排除 ⑥e 形。
+    """
+    reasons: list[tuple[str, str]] = []
+    unresolved = [str(k) for k in (inputs.get("op_unresolved_contracts") or ())]
+    if unresolved:
+        text = (
+            "契约未清（B）：" + "、".join(unresolved) + " 的 contract_violation "
+            "失败在本轮没有后续同 kind 成功——机器拒过的交付，会话收工时仍没被满足"
+        )
+        reasons.append(("sign", text))
+        reasons.append(("critic", text))
+    if not inputs.get("perf_measured"):
+        text = (
+            "判卷背书读数无同指纹机器 perf 章（C：perf_measured 假）——该编辑从未"
+            "被机器按新栈测过（freeze 指纹对账口径：对不上账＝未测过），正负号"
+            "与审查判据都没有测量基础"
+        )
+        reasons.append(("sign", text))
+        reasons.append(("critic", text))
+    if not str(inputs.get("critic_verdict") or "") and not str(
+        inputs.get("critic_latest_verdict") or ""
+    ):
+        reasons.append(
+            (
+                "critic",
+                "审面从未开过（A：键控 critic_verdict 与历史版 "
+                "critic_latest_verdict 两键合缺＝没有 critic.json）——"
+                "「没被审过」不是「审后否决」，处置相反（前者留 pending、"
+                "后者烧）；申报面（declared）不算数",
+            )
+        )
+    return reasons
+
+
 def last_edit_refusal(
     store: Any, *, phase: str, round_no: int
 ) -> dict[str, Any] | None:
@@ -1590,6 +1693,42 @@ def pending_proposal(
     # 次 agent，agent 即兴提 op.edit（意图层照收、编辑照落盘），机器停在 REJECT
     # 一步不动，编辑全成孤儿。出口只有阶段层的调优结论（tuning_result）
     if state in (ACCEPT, REJECT):
+        # 收口扣押面（11-04 批）：终态＝机器不再消费提案，但「收口分类」发生在
+        # 阶段层（predicates）——烧候选前先看收口前提清没清。判据单源
+        # ``closure_withholds``（B 欠账/C 无章读数/A 未受审）。非空＝不渲染
+        # 交卷等待文案，改递恢复路径——「没测过/没审过/没收账」的收口不是
+        # 「测过且否决」，候选不会被烧进 rejected 桶（run #1 形：op.edit 契约
+        # 拒未清＋读数无章＋审面缺席、agent 不知情直接交卷，四机器事实零核对
+        # 烧掉 MatMulV2）。**只挂 ACCEPT 路**：REJECT 终态不再消费任何新提案
+        # （本函数上方自证），扣压文案叫它去落章/跑审是它做不到的事——REJECT
+        # 的唯一合法动作是交卷（converged=false 走 ⑥e 判弃出口，谓词层
+        # :968 豁免面不经过扣压），照旧渲染交卷指引。ACCEPT 前提＝OT-8 过＝
+        # A 面天然不触发，实际拦的是 B/C（欠账/无章）在交卷前的清账
+        if state == ACCEPT and not inputs.get("op_negative_result"):
+            withholds = closure_withholds(inputs)
+            if withholds:
+                lines = "\n".join(f"- {reason}" for _, reason in withholds)
+                return PendingProposal(
+                    action="补齐收口前提后交卷（先测后提/审面/清契约欠账）",
+                    missing=(
+                        "同指纹机器读数",
+                        "键控审面（critic.json）",
+                        "未清契约的同 kind 成功重跑",
+                    ),
+                    why=(
+                        "收口被扣（closure withheld）：以下机器事实未清前，控制面"
+                        "不会把本候选的收口判成否决——候选不会被烧进 rejected 桶，"
+                        "轮次留在 OPERATOR_TUNING 等你补账：\n" + lines + "\n"
+                        "恢复路径：在编辑树上会话内 run_tool(run_test, kind="
+                        "\"accuracy\"/\"perf\") 落同指纹读数后重提改动（先测后提"
+                        "契约）；键控 critic 缺席则跑审（critic.json 落本轮 "
+                        "edit_round 键控 verdict）；contract_violation 未清则把"
+                        "对应 kind 的任务跑成功（同 kind 后续成功即清账）。若负"
+                        "收益是真实终局，如实申报 converged=false 走 ⑥e 判弃"
+                        "出口（负结果出口不因欠账被拦）。denied/契约失败未清"
+                        "不得收工"
+                    ),
+                )
         # 字段清单从 handoff 契约单源渲染，不在此手抄（#30：手抄的七字段与 schema
         # 的九字段脱节，真机 a30 一字不差按这份清单交付，被 handoff 拒掉
         # round/op 两个必填——它给出的每个字都照做了，缺的字单上说没有）

@@ -476,6 +476,148 @@ def test_critic_redirect_returns_to_edit_with_the_direction():
     assert "双缓冲" in decision.detail
 
 
+# ------------------------------------- 收口扣押面（11-04 批，run #1 事故刀）
+
+
+class _TaskDoneStore:
+    """unresolved_contract_kinds 的最小行迭代面：只实现它消费的
+    ``events(event_type=...)``——判定纯走事件流（成败两态全有），真 store
+    的双写细节（SQLite/jsonl）不在本测试面。行形态与 dispatcher 落的
+    ``task_done`` 一致：顶层 phase/round_no＋payload kind/status/error_class。"""
+
+    def __init__(self, rows: list[dict[str, Any]]):
+        self._rows = rows
+
+    def events(self, event_type: str = "", **_: Any) -> list[dict[str, Any]]:
+        return [r for r in self._rows if r["type"] == event_type]
+
+
+def _task_done(
+    seq: int,
+    kind: str,
+    *,
+    phase: str = "operator_tuning",
+    round_no: int = 1,
+    status: str = "failed",
+    error_class: str | None = "contract_violation",
+) -> dict[str, Any]:
+    return {
+        "type": "task_done",
+        "seq": seq,
+        "phase": phase,
+        "round_no": round_no,
+        "payload": {"kind": kind, "status": status, "error_class": error_class},
+    }
+
+
+def test_unresolved_contract_kinds_scopes_and_clearing():
+    """B 面·欠账判定：契约拒后同 kind 无后续成功＝欠账；后续成功＝清账。
+
+    判据全机器事实（task_done 事件流）：良性对照＝op.plan 首提形式拒、重提
+    过门（27B r002 真机形态——同 kind 后续成功不欠）；欠账形态＝机器说过
+    「这份交付不合契约」而会话收工时仍没被满足（run #1：op.edit 先测后提
+    拒、agent 未走 in-error 恢复即 ok:true 262 turns 收工）。blocked/
+    needs_intervention 不入账：那是要人的墙，不是会话欠的契约。判定域
+    (phase, round)——跨轮不追，新轮重测即新账。
+    """
+    store = _TaskDoneStore(
+        [
+            _task_done(1, "op.edit"),  # 契约拒（run #1 正形态）
+            _task_done(2, "op.plan"),  # 契约拒
+            _task_done(3, "op.plan", status="succeeded", error_class=None),  # 清账
+            _task_done(4, "op.edit", phase="attribution"),  # 越域不串
+            _task_done(5, "op.baseline", round_no=2),  # 越轮不串
+            _task_done(6, "op.msopprof", error_class="needs_intervention"),  # 要人墙
+        ]
+    )
+    assert om.unresolved_contract_kinds(store, "operator_tuning", 1) == ["op.edit"]
+    # 清账形态：同 kind 契约拒后续又成功＝不欠
+    assert "op.plan" not in om.unresolved_contract_kinds(store, "operator_tuning", 1)
+    # 空现场：无欠账
+    assert om.unresolved_contract_kinds(_TaskDoneStore([]), "operator_tuning", 1) == []
+
+
+def test_closure_withholds_reason_paths():
+    """收口扣押面·判据与路面：三条事实各扣各的路面，非空＝该路面不得烧。
+
+    - B（契约欠账）→ sign/critic 两路：正负号与审查都以账清为前提
+    - C（无章读数）→ sign/critic 两路：该编辑从未被机器测过，判据无测量
+      基础；no_edit 形（指纹 None 恒不匹配）同样扣
+    - A（未受审）→ 仅 critic 路；判据**两键合缺**：历史版在场＝审面真开过
+      （r002 serial 6 翻轮后收口形），只认键控版会把「审后否决」误扣成
+      「未受审」而永卡
+    """
+    # 全清：不扣
+    assert (
+        om.closure_withholds(
+            {"perf_measured": True, "critic_verdict": "reject"}
+        )
+        == []
+    )
+    # B：欠账扣两路
+    reasons = om.closure_withholds(
+        {
+            "op_unresolved_contracts": ("op.edit",),
+            "perf_measured": True,
+            "critic_verdict": "reject",
+        }
+    )
+    assert [path for path, _ in reasons] == ["sign", "critic"]
+    assert "契约未清" in reasons[0][1]
+    # C：无章读数扣两路（critic 在场也不放过：被审的东西必须真的测过）
+    reasons = om.closure_withholds({"critic_verdict": "reject"})
+    assert [path for path, _ in reasons] == ["sign", "critic"]
+    assert "perf 章" in reasons[0][1]
+    # A：审面两键合缺仅扣 critic 路（有章读数、无欠账）
+    reasons = om.closure_withholds({"perf_measured": True})
+    assert [path for path, _ in reasons] == ["critic"]
+    assert "审面从未开过" in reasons[0][1]
+    # A 负例：历史版在场＝审过，不扣（翻轮后收口形不永卡）
+    assert (
+        om.closure_withholds(
+            {"perf_measured": True, "critic_latest_verdict": "reject"}
+        )
+        == []
+    )
+
+
+def test_pending_proposal_accept_withholds_render_recovery():
+    """pending·终态扣压分支：ACCEPT 带欠账时不再渲染等交卷，改递恢复路径。
+
+    run #1 的烧点在谓词（交卷后判 REJECT_CRITIC），本分支把恢复路径提前到
+    交卷前——agent 在交卷前就被递到「先测后提/跑审/清契约」。**只挂 ACCEPT
+    路**：REJECT 终态不再消费任何新提案（扣压文案叫它去落章/跑审是它做不到
+    的事），唯一合法动作是交卷（converged=false 走 ⑥e 判弃出口、谓词层
+    :968 豁免不经过扣压）；⑥e 申报（op_negative_result）的 ACCEPT 形同豁免。
+    """
+    common = {"op_state": om.ACCEPT, "perf_measured": True, "critic_verdict": "approve"}
+    pending = om.pending_proposal(
+        {**common, "op_unresolved_contracts": ("op.edit",)},
+        edit_refusal=None,
+    )
+    assert pending is not None
+    assert "补齐收口前提" in pending.action
+    assert "closure withheld" in pending.why
+    assert "⑥e" in pending.why
+    # REJECT 终态：照旧渲染交卷指引——扣压文案在此是误导
+    pending = om.pending_proposal(
+        {
+            "op_state": om.REJECT,
+            "op_unresolved_contracts": ("op.edit",),
+            "perf_measured": True,
+            "critic_verdict": "reject",
+        },
+        edit_refusal=None,
+    )
+    assert pending is not None and "SUBMIT_RESULT" in pending.action
+    # ⑥e 豁免：ACCEPT＋converged=false 申报＝诚实负结果出口，不扣
+    pending = om.pending_proposal(
+        {**common, "op_negative_result": True},
+        edit_refusal=None,
+    )
+    assert pending is not None and "SUBMIT_RESULT" in pending.action
+
+
 def test_edit_rounds_are_capped():
     """迭代轮数有上限：继续试下去边际收益递减，而每轮都占着卡。"""
     decision = decide(om.CANDIDATE_EDIT, edit_round=om.MAX_EDIT_ROUNDS + 1)

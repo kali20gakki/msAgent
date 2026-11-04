@@ -1604,11 +1604,18 @@ def test_pending_for_a_rejected_candidate_points_to_the_phase_exit():
 
 
 def test_pending_for_an_accepted_candidate_asks_for_the_final_report():
-    """ACCEPT 后等的是回灌判定要的调优结论——终态两头都指向同一份交付。"""
+    """ACCEPT 后等的是回灌判定要的调优结论——终态两头都指向同一份交付。
+
+    收口侧守卫（11-04 批）：现场按真机 ACCEPT 前提给全「已测已审」事实
+    （critic_verdict＝OT-8 已过、perf_measured＝读数有章）——扣压分支拦的
+    是「没测过/没审过/没收账」的欠账形态，全清的正常交卷等待照旧。"""
     from msagent.tuner_orchestrator.phases import handoff
     from msagent.tuner_orchestrator.phases import op_machine as om
 
-    pending = om.pending_proposal({"op_state": om.ACCEPT}, edit_refusal=None)
+    pending = om.pending_proposal(
+        {"op_state": om.ACCEPT, "critic_verdict": "approve", "perf_measured": True},
+        edit_refusal=None,
+    )
     assert pending is not None
     assert "tuning_result" in pending.action
     assert "REDEPLOY" in pending.why

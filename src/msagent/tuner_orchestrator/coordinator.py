@@ -182,6 +182,18 @@ _OP_PLANNER_KEYS: frozenset[str] = frozenset(
         "op_prof_gauge",
         "op_prof_window",
         "op_prof_tails",
+        # 收口扣押面（11-04 批）：三键不进白名单＝扣押门只看得到 None——
+        # B/C/A 全部假判、门体失效，且失效形态是「门恒放行」而非「门恒拦」
+        # （与 :135 基线锚点键同一条死法：冻结侧算得出、派发侧用不上）。
+        # ``op_unresolved_contracts`` 是 ``_op_facts`` 查事件流落的轮级欠账
+        # 清单（``om.unresolved_contract_kinds``）；``perf_measured`` 与
+        # ``op_negative_result`` 是 freeze 侧既有留档键（无前缀＝与
+        # ``critic_verdict`` 同族：freeze 落、无阶段级同名撞车），本批起有
+        # 消费方：predicates 判拒前核账、pending_proposal 扣压文案、
+        # ``closure_withholds``（三处单源）
+        "perf_measured",
+        "op_negative_result",
+        "op_unresolved_contracts",
     }
 )
 
@@ -1321,6 +1333,8 @@ class Coordinator:
         # 实际做了什么"会糊成一条记录
         dispatched = self._dispatch_agent_tasks(channel, outcome)
 
+        from msagent.tuner_orchestrator.phases import op_machine as om
+
         self.store.append_event(
             "agent_finished",
             {
@@ -1340,6 +1354,16 @@ class Coordinator:
                 # 的答案在事件流里，而不在没人看的对话记录里。长度上限来自应答轮数
                 # 上限（MAX_AUTO_APPROVALS 及其按 max_turns 的缩放），故不会失控
                 "auto_approved": [item[:120] for item in result.auto_approved],
+                # 收口扣押面·清点维度（11-04 批）：会话收工时的契约欠账入账——
+                # agent_finished 照实记 ok，但「带着未清 contract_violation 收工」
+                # 这个形态本身要可审计：run #1 的 ok:true turns:262 在事件流上与
+                # 干净收工长得一样（op.edit 先测后提拒、未走 in-error 恢复即收工，
+                # 四机器事实零核对直进 reject_critic）。按 (phase, round) 判定域
+                # 取数，非 OPERATOR_TUNING 会话欠账照样记（欠账是通用形态）；
+                # 解除语义＝同 kind 后续成功（``om.unresolved_contract_kinds`` 单点）
+                "unresolved_contracts": om.unresolved_contract_kinds(
+                    self.store, phase, round_no
+                ),
             },
             phase=phase,
             round_no=round_no,
@@ -2452,6 +2476,50 @@ class Coordinator:
         # 摘要表（摘要表是「已登记不可改」守卫面、非登记事实源），两面认读见
         # _tuning_result_registered 自身
         facts["op_tuning_result_registered"] = self._tuning_result_registered(round_no)
+        # 收口扣押面（11-04 批）：本轮契约欠账清单（``om.unresolved_contract_kinds``
+        # 单点：``closure_withholds`` 判拒核账、pending_proposal 渲染、此处落
+        # 键）。轮级事实经白名单进谓词输入（不进＝门只看得到 None＝恒放行）
+        facts["op_unresolved_contracts"] = tuple(
+            om.unresolved_contract_kinds(self.store, pm.OPERATOR_TUNING, round_no)
+        )
+        # 审计留痕（``op_prof_broken`` 同款）：收口判卷带着欠账/无章读数/未受审
+        # 的任何一条＝轮次将被扣押面拦下——离线复算分得清「轮次没走完」与
+        # 「收口被扣」。触发面＝谓词扣压的真实发生面：子状态机终态**或**收口
+        # 产物已在盘（declared-only 形 op_state 尚在 OP_BASELINE 而谓词已拦，
+        # 只认终态会漏记）。键控签名去重（``_record_plan_refusal`` 同款
+        # reversed scan），签名按三条布尔事实拼——同一轮同一形态只记一次
+        tuning_result_present = isinstance(
+            self._json_or_none(
+                self.run_dir / f"round-{round_no}" / "tuning" / "tuning_result.json"
+            ),
+            dict,
+        )
+        if (
+            str(state.get("op_state")) in (om.ACCEPT, om.REJECT)
+            or tuning_result_present
+        ):
+            withheld = om.closure_withholds(facts)
+            # ⑥e 豁免：converged=false 的判弃申报照走 :968 出口，不落扣押痕
+            if withheld and not facts.get("op_negative_result"):
+                signature = (
+                    f"contracts={len(facts['op_unresolved_contracts'])}"
+                    f":perf={bool(facts.get('perf_measured'))}"
+                    f":critic={bool(str(facts.get('critic_verdict') or ''))}"
+                )
+                key = f"{round_no}:{signature}"
+                for row in reversed(self.store.events(event_type="closure_withheld")):
+                    if str((row.get("payload") or {}).get("key") or "") == key:
+                        break
+                else:
+                    self.store.append_event(
+                        "closure_withheld",
+                        {
+                            "key": key,
+                            "reasons": [f"{path}: {reason}" for path, reason in withheld],
+                        },
+                        phase=pm.OPERATOR_TUNING,
+                        round_no=round_no,
+                    )
         return facts
 
     def _tuning_result_registered(self, round_no: int) -> bool:

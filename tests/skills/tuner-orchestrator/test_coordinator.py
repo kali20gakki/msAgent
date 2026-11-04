@@ -1874,6 +1874,39 @@ def _write_critic(
     return path
 
 
+def _write_perf_stamp(
+    run_dir: Path,
+    round_no: int = 1,
+    *,
+    op: str = "demo_op",
+    edit_round: int = 1,
+    speedup_pct: float = 1.0,
+) -> Path:
+    """入：``run_dir`` run 目录、``round_no`` 轮号、``op`` 算子名、``edit_round``
+    编辑轮、``speedup_pct`` 落章速度。出：写入的 ``perf.json`` 路径。
+
+    收口侧守卫（11-04 批）后，烧候选（REJECT_CRITIC/REJECT_NON_POSITIVE）的
+    判卷路径先过机器核账——``perf_measured``＝判卷背书读数有**同指纹**机器
+    perf 章（freeze 的对账口径：``measured_diff_sha256`` 对上当前编辑指纹）。
+    夹具按真实落盘形态造齐三章：patch.diff（指纹之源）＋edit.json＋perf.json
+    抄同一指纹——真实测量链（run_test 落盘时抄当时指纹）的等价现场。要走到
+    烧路径的收口用例必须带章（「测过且否决」才有资格烧）；无章收口走扣压
+    （closure_withholds 的 C 面）。
+    """
+    round_dir = run_dir / f"round-{round_no}" / "tuning" / op / "rounds" / str(edit_round)
+    round_dir.mkdir(parents=True, exist_ok=True)
+    diff = "--- a/src/demo.py\n+++ b/src/demo.py\n@@\n"
+    (round_dir / "patch.diff").write_text(diff, encoding="utf-8")
+    (round_dir / "edit.json").write_text("{}", encoding="utf-8")
+    fingerprint = om.edit_fingerprint(diff)
+    path = round_dir / "perf.json"
+    path.write_text(
+        json.dumps({"measured_diff_sha256": fingerprint, "speedup_pct": speedup_pct}),
+        encoding="utf-8",
+    )
+    return path
+
+
 def _write_hotspots(
     run_dir: Path, round_no: int = 1, candidates: list[dict[str, Any]] | None = None
 ) -> Path:
@@ -1999,9 +2032,15 @@ def test_operator_tuning_declared_verdict_alone_no_longer_gates(tmp_path):
         _write_hotspots(coordinator.run_dir)
         # tuning_result 缺省自写 critic_verdict="approve"；不摆 critic.json
         _write_tuning_result(coordinator.run_dir)
+        # 收口侧守卫（11-04 批）后的处置变迁：declared-only＝审面从未开过
+        # （键控版与历史版两键合缺）＝未受审——不再照烧转次候选，改扣压留
+        # OPERATOR_TUNING（反馈环重调 agent 把审面真开）；第六案防回归点
+        # 不变：申报永远不顶门，两路都不进 REDEPLOY
         outcome = coordinator.run(max_ticks=2)
-        assert outcome.phase == pm.ATTRIBUTION
+        assert outcome.phase == pm.OPERATOR_TUNING
         assert outcome.stop_reason == "handoff"
+        events = coordinator.store.events(event_type="closure_withheld")
+        assert events, "扣压须留痕：离线复算分得清「轮次没走完」与「收口被扣」"
     finally:
         coordinator.close()
 
@@ -2033,6 +2072,59 @@ def test_operator_tuning_critic_keys_pass_whitelist_into_freeze(tmp_path):
         coordinator.close()
 
 
+def test_closure_withhold_keys_pass_whitelist_into_freeze(tmp_path):
+    """收口扣押面接线钉（11-04 批）：三键经 _OP_PLANNER_KEYS 并进阶段级冻结
+    输入——不进白名单＝谓词只看得到 None＝三门恒放行（冻结侧算得出、派发
+    侧用不上，:135 基线锚点键同一条死法）。``op_unresolved_contracts`` 由
+    _op_facts 查 task_done 事件流落（B 面：契约拒后无同 kind 成功）；带欠
+    账的收口判卷会被扣下——closure_withheld 审计事件同步留痕（键控签名
+    去重，同一轮同形态一次）。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
+        _write_tuning_result(coordinator.run_dir)
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        # 三键都在白名单（缺一＝扣压门读到 None＝恒放行）。perf_measured 是
+        # 条件键：freeze 侧有同章 perf 记录才落（无章＝不设键＝「该编辑
+        # 未被测过」的留档语义），谓词 get 对「不在」与 None 同判
+        assert "perf_measured" not in inputs  # 无章现场不落键
+        assert "op_negative_result" in inputs
+        assert inputs["op_negative_result"] is False
+        assert inputs["op_unresolved_contracts"] == ()
+        # 补同指纹 perf 章 → 条件键落进冻结输入（有章＝True）
+        _write_perf_stamp(coordinator.run_dir)
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        assert inputs["perf_measured"] is True
+        # 本轮落一笔契约拒（其后无同 kind 成功）→ 欠账进冻结输入
+        coordinator.store.append_event(
+            "task_done",
+            {
+                "task_id": "t-1",
+                "kind": "op.edit",
+                "status": "failed",
+                "error_class": "contract_violation",
+            },
+            phase=pm.OPERATOR_TUNING,
+            round_no=1,
+        )
+        inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        assert inputs["op_unresolved_contracts"] == ("op.edit",)
+        # 收口产物在盘＋扣压事实在＝留痕。签名按三条布尔拼：形态变一次记
+        # 一条（无章→有章→欠账＝三条，各自可辨）；**同一形态不重记**
+        coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        events = coordinator.store.events(event_type="closure_withheld")
+        assert len(events) == 3
+        assert "B" in events[-1]["payload"]["reasons"][0]
+        coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
+        assert (
+            len(coordinator.store.events(event_type="closure_withheld")) == 3
+        ), "同轮同形态只记一次（键控签名去重）"
+    finally:
+        coordinator.close()
+
+
 def test_operator_tuning_zero_gain_goes_to_next_candidate(tmp_path):
     """正负号路由（10-30 复装）：零收益收口不再进 REDEPLOY——skill L0「净
     收益 ≤ 0 本轮不合入、记 aborted(candidate)、转次候选、不进入 E2E 复测」。
@@ -2043,7 +2135,11 @@ def test_operator_tuning_zero_gain_goes_to_next_candidate(tmp_path):
     coordinator = make_coordinator(tmp_path)
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _write_hotspots(coordinator.run_dir)
         _write_tuning_result(coordinator.run_dir, op_speedup_pct=0.0)
+        # 收口侧守卫（11-04 批）：烧路径须给全「已测」机器事实（同指纹 perf 章
+        # ——零收益本就是实测数，真机 115 round-4 形）
+        _write_perf_stamp(coordinator.run_dir, speedup_pct=0.0)
         outcome = coordinator.run(max_ticks=2)
         assert outcome.phase == pm.ATTRIBUTION
         assert outcome.stop_reason == "handoff"
@@ -2067,6 +2163,10 @@ def test_ot_reject_opens_new_round_and_carries_candidates(tmp_path):
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
         _write_hotspots(coordinator.run_dir)
         _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
+        # 收口侧守卫（11-04 批）：烧路径须给全「已测已审」机器事实——键控审面
+        # （critic.json；declared 申报不顶 A 面）＋同指纹 perf 章（perf_measured）
+        _write_critic(coordinator.run_dir, verdict="reject")
+        _write_perf_stamp(coordinator.run_dir)
         coordinator.tick()
         assert coordinator.machine.phase == pm.ATTRIBUTION
         assert coordinator.machine.round_no == 2
@@ -2107,6 +2207,10 @@ def test_carried_pool_does_not_reselect_the_rejected_candidate(tmp_path):
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
         _write_hotspots(coordinator.run_dir)
         _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
+        # 收口侧守卫（11-04 批）：烧路径须给全「已测已审」机器事实——键控审面
+        # （critic.json；declared 申报不顶 A 面）＋同指纹 perf 章（perf_measured）
+        _write_critic(coordinator.run_dir, verdict="reject")
+        _write_perf_stamp(coordinator.run_dir)
         coordinator.tick()  # 拒绝 → 换轮结转
         outcome = coordinator.tick()
         assert coordinator.machine.phase == pm.ATTRIBUTION
@@ -2136,6 +2240,10 @@ def test_all_candidates_rejected_lets_attribution_report_exhaustion(tmp_path):
             ],
         )
         _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
+        # 收口侧守卫（11-04 批）：烧路径须给全「已测已审」机器事实——键控审面
+        # （critic.json；declared 申报不顶 A 面）＋同指纹 perf 章（perf_measured）
+        _write_critic(coordinator.run_dir, verdict="reject")
+        _write_perf_stamp(coordinator.run_dir)
         coordinator.tick()  # 拒绝 → 换轮结转（池里只剩 exhausted，pending=0）
         coordinator.tick()  # AT 判耗尽 → DECIDE
         assert coordinator.machine.phase == pm.DECIDE
@@ -2154,6 +2262,9 @@ def test_non_positive_reject_carries_candidates_too(tmp_path):
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
         _write_hotspots(coordinator.run_dir)
         _write_tuning_result(coordinator.run_dir, op_speedup_pct=-1.713)
+        # 收口侧守卫（11-04 批）：烧路径须给全「已测」机器事实（同指纹 perf 章
+        # ——负收益本就是实测数，真机 115 round-4 形）
+        _write_perf_stamp(coordinator.run_dir, speedup_pct=-1.713)
         coordinator.tick()  # 净收益 ≤ 0 → 拒 → 换轮结转
         assert coordinator.machine.phase == pm.ATTRIBUTION
         assert coordinator.machine.round_no == 2
@@ -2289,6 +2400,10 @@ def test_critic_reject_archives_rejected_op(tmp_path):
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
         _write_hotspots(coordinator.run_dir)
         _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
+        # 收口侧守卫（11-04 批）：烧路径须给全「已测已审」机器事实——键控审面
+        # （critic.json；declared 申报不顶 A 面）＋同指纹 perf 章（perf_measured）
+        _write_critic(coordinator.run_dir, verdict="reject")
+        _write_perf_stamp(coordinator.run_dir)
         coordinator.tick()  # 拒 → 换轮结转
         archive = json.loads(
             (coordinator.run_dir / "state" / "rejected_ops.json").read_text(
@@ -2313,6 +2428,10 @@ def test_readmission_ban_redirects_reselected_candidate(tmp_path):
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
         _write_hotspots(coordinator.run_dir)
         _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
+        # 收口侧守卫（11-04 批）：烧路径须给全「已测已审」机器事实——键控审面
+        # （critic.json；declared 申报不顶 A 面）＋同指纹 perf 章（perf_measured）
+        _write_critic(coordinator.run_dir, verdict="reject")
+        _write_perf_stamp(coordinator.run_dir)
         coordinator.tick()  # 拒 → 换轮结转，demo_op 拒证入档
         assert coordinator.machine.phase == pm.ATTRIBUTION
         # agent 重新归因后把刚被拒的 demo_op 又选了回来（整池重写）。结转已把
@@ -2632,6 +2751,10 @@ def test_critic_reject_still_burns_when_below_threshold_exempt(tmp_path):
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
         _write_hotspots(coordinator.run_dir)
         _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
+        # 收口侧守卫（11-04 批）：烧路径须给全「已测已审」机器事实——键控审面
+        # （critic.json；declared 申报不顶 A 面）＋同指纹 perf 章（perf_measured）
+        _write_critic(coordinator.run_dir, verdict="reject")
+        _write_perf_stamp(coordinator.run_dir)
         coordinator.tick()  # critic 拒 → 换轮结转，判死类档案在案
         archive = json.loads(
             (coordinator.run_dir / "state" / "rejected_ops.json").read_text(
@@ -2696,6 +2819,10 @@ def test_decide_freeze_injects_exhausted_entry(tmp_path):
             ],
         )
         _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
+        # 收口侧守卫（11-04 批）：烧路径须给全「已测已审」机器事实——键控审面
+        # （critic.json；declared 申报不顶 A 面）＋同指纹 perf 章（perf_measured）
+        _write_critic(coordinator.run_dir, verdict="reject")
+        _write_perf_stamp(coordinator.run_dir)
         coordinator.tick()  # 拒 → 换轮结转，池里只剩 exhausted（pending=0）
         coordinator.tick()  # AT 判耗尽 → DECIDE
         assert coordinator.machine.phase == pm.DECIDE
@@ -2736,6 +2863,10 @@ def test_exhausted_entry_stops_the_run_cleanly(tmp_path):
             ],
         )
         _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
+        # 收口侧守卫（11-04 批）：烧路径须给全「已测已审」机器事实——键控审面
+        # （critic.json；declared 申报不顶 A 面）＋同指纹 perf 章（perf_measured）
+        _write_critic(coordinator.run_dir, verdict="reject")
+        _write_perf_stamp(coordinator.run_dir)
         coordinator.tick()  # 拒 → 换轮结转，pending=0
         coordinator.tick()  # AT 判耗尽 → DECIDE
         assert coordinator.machine.phase == pm.DECIDE
@@ -2899,6 +3030,13 @@ def test_pingpong_fuse_blocks_the_third_same_form_transition(tmp_path):
                 }
             )
         _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
+        # 收口侧守卫（11-04 批）：烧路径须给全「已测已审」机器事实——键控审面
+        # （critic.json；declared 申报不顶 A 面）＋同指纹 perf 章（perf_measured）。
+        # hotspots 得在场：selected 在案 freeze 的 tuning_dir 才落在 demo_op 子
+        # 目录，章与审面才读得到（真机形本就有 selected）
+        _write_hotspots(coordinator.run_dir)
+        _write_critic(coordinator.run_dir, verdict="reject")
+        _write_perf_stamp(coordinator.run_dir)
         outcome = coordinator.tick()
         assert coordinator.machine.is_blocked
         assert coordinator.machine.state.blocked_reason == "BLOCKED_RECONCILE"
@@ -4106,6 +4244,53 @@ def test_agent_finished_records_the_closing_message(tmp_path):
         events = coordinator.store.events(event_type="agent_finished")
         assert events, "没有调起记录"
         assert events[-1]["payload"]["last_message"] == runner.last_message
+    finally:
+        coordinator.close()
+
+
+def test_agent_finished_records_unresolved_contract_debt(tmp_path):
+    """收口扣押·清点维度（11-04 批）：带未清 contract_violation 收工的形态可审计。
+
+    run #1 的 ok:true turns:262 在事件流上与干净收工长得一样（op.edit 先测后提
+    拒、恢复指令明确可执行，agent 未走 in-error 恢复即收工——四个机器事实零核对
+    直进 reject_critic）。B 面判据源＝task_done 事件流（error_class 精确匹配，
+    blocked/needs_intervention 不入账），按 (phase, round) 判定域取数入账；
+    同 kind 后续成功即清（良性对照＝op.plan 首提形式拒、重提过门）。
+    """
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        # 本会话收工前，该 (phase, round) 域内已有一笔契约拒、其后无同 kind 成功
+        coordinator.store.append_event(
+            "task_done",
+            {
+                "task_id": "t-1",
+                "kind": "op.edit",
+                "status": "failed",
+                "error_class": "contract_violation",
+            },
+            phase=pm.ATTRIBUTION,
+            round_no=1,
+        )
+        coordinator.tick()
+        events = coordinator.store.events(event_type="agent_finished")
+        assert events, "没有调起记录"
+        assert events[-1]["payload"]["unresolved_contracts"] == ["op.edit"]
+        # 越域不串：别的 (phase, round) 的契约拒不入本会话的账
+        coordinator.store.append_event(
+            "task_done",
+            {
+                "task_id": "t-2",
+                "kind": "op.plan",
+                "status": "failed",
+                "error_class": "contract_violation",
+            },
+            phase=pm.ATTRIBUTION,
+            round_no=2,
+        )
+        coordinator.tick()
+        payload = coordinator.store.events(event_type="agent_finished")[-1]["payload"]
+        assert payload["unresolved_contracts"] == ["op.edit"]
     finally:
         coordinator.close()
 

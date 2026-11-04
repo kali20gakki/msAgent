@@ -1062,11 +1062,24 @@ def test_planner_whitelist_is_not_empty_and_is_explicit(tmp_path):
     assert _OP_PLANNER_KEYS
     # critic.json 在场时 freeze_op_inputs 才落条件键 critic_verdict（键控版，
     # op_machine 的 critic 段）——第六案接线（11-02）后该键进白名单，空现场
-    # 跑 native 取不到条件键。edit_round=0 与现场盘上的键控轮对上
+    # 跑 native 取不到条件键。edit_round=0 与现场盘上的键控轮对上。
+    # perf_measured 同族条件键（收口侧守卫 11-04 批进白名单）：同指纹 perf 章
+    # 在场才落——现场造齐三章（patch.diff/edit.json/perf.json 抄同一指纹）
     tuning = tmp_path / "tuning"
     tuning.mkdir(parents=True)
     (tuning / "critic.json").write_text(
         json.dumps({"verdict": "approve", "rationale": "ok", "edit_round": 0}),
+        encoding="utf-8",
+    )
+    stamp_dir = tuning / "rounds" / "0"
+    stamp_dir.mkdir(parents=True)
+    diff = "--- a/src/demo.py\n+++ b/src/demo.py\n@@\n"
+    (stamp_dir / "patch.diff").write_text(diff, encoding="utf-8")
+    (stamp_dir / "edit.json").write_text("{}", encoding="utf-8")
+    (stamp_dir / "perf.json").write_text(
+        json.dumps(
+            {"measured_diff_sha256": om.edit_fingerprint(diff), "speedup_pct": 1.0}
+        ),
         encoding="utf-8",
     )
     native = set(om.freeze_op_inputs(tuning, op_state="", edit_round=0))

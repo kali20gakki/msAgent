@@ -995,6 +995,17 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
     # converged=false（⑥e 出口），此分支是机器防线：收口形态写错也不放行
     speedup = float(inputs.get("op_speedup_pct") or 0.0)
     if speedup <= 0:
+        # 收口扣押·sign 面（11-04 批）：负收益烧候选前先过机器核账
+        # （``om.closure_withholds`` 单源）——判卷背书读数无同指纹 perf 章＝
+        # 该编辑从未被机器测过、正负号没有测量基础；本轮有未清契约欠账＝
+        # 会话欠着机器说过的账没收。任一在场＝不烧：返回 None 停在本阶段
+        # （反馈环重调 agent 补账、额度尽停泊报人），绝不把「没测过/没收账」
+        # 的负申报当「测过且负」烧进 rejected 桶（run #1 正形态：读数
+        # measured_diff_sha256=null＋op.edit 契约拒未清＋ok:true 262 turns
+        # 收工，MatMulV2 被按「测过」语义烧掉逼出整个复选 run）。⑥e 判弃
+        # 出口（:968 段）不走此面——负结果诚实申报自带全套机器事实
+        if any(path == "sign" for path, _ in om.closure_withholds(inputs)):
+            return None
         return _decision(
             ATTRIBUTION,
             ExitReason.REJECT_NON_POSITIVE,
@@ -1045,6 +1056,17 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
                         "恢复达标版送 E2E 复测终审"
                     ),
                 )
+        # 收口扣押·critic 面（11-04 批）：审查否决是唯一的拒，但「拒」的前提
+        # 是审面真的开过、被审的东西真的测过、会话欠的账真的清了
+        # （``om.closure_withholds`` 单源）。run #1 M1 假阴性闭合的四机器事实
+        # 正形态全在此路被烧：op.edit 契约拒未清＋键控 critic 缺席（verdict 空）
+        # ＋读数无章（perf_measured 假）＋OT-8 false——OT-8 的 fail-closed 把
+        # 「从未受审」与「审后否决」混一路 reject_critic（run 级烧候选），
+        # escort 保底只救 redirect＋历史达标、不覆盖本形态。扣＝返回 None 停
+        # 本阶段，候选留 pending；redirect 保底（上方）仍在扣压之前——
+        # 够格的保底先走，本检查只拦「烧」这一步
+        if any(path == "critic" for path, _ in om.closure_withholds(inputs)):
+            return None
         return _decision(
             ATTRIBUTION,
             ExitReason.REJECT_CRITIC,

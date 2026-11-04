@@ -487,13 +487,17 @@ def test_operator_tuning_requires_critic_verdict():
     """OT-8：无 critic 同意不得进 REDEPLOY。
 
     收益给正（10-318 型真收益）：本用例钉的是 critic 路由，正负号路由
-    （10-30 复装）须先放行才轮到 OT-8 说话。
+    （10-30 复装）须先放行才轮到 OT-8 说话。收口侧守卫（11-04 批）后烧路径
+    须给全「已测已审」的机器事实——``perf_measured=True``＝读数有同指纹
+    机器 perf 章（存量真测过形的隐含前提显式化），verdict=None 形拆到
+    ``test_operator_tuning_unreviewed_closure_withholds``（未受审不再照烧）。
     """
     common = dict(
         op_converged=True,
         comparison_present=True,
         op_precision_pass=True,
         op_speedup_pct=10.318,
+        perf_measured=True,
     )
     for verdict, expect in [
         ("approve", pm.REDEPLOY),
@@ -503,13 +507,51 @@ def test_operator_tuning_requires_critic_verdict():
         # 结束了（编辑轮数耗尽等终态）——phase 层按不合入处理
         ("redirect", pm.ATTRIBUTION),
         ("reject", pm.ATTRIBUTION),
-        (None, pm.ATTRIBUTION),
     ]:
         decision = decide_next_phase(
             _inputs(pm.OPERATOR_TUNING, critic_verdict=verdict, **common)
         )
         assert decision is not None, f"verdict={verdict}"
         assert decision.target == expect, f"verdict={verdict}"
+
+
+def test_operator_tuning_unreviewed_closure_withholds():
+    """收口扣押·A 面（11-04 批）：审面从未开过＝未受审，不是「审后否决」——
+    候选不烧、轮次留 OPERATOR_TUNING 等反馈环。
+
+    run #1 四机器事实正形态：op.edit 契约拒未清＋读数无章＋declared 申报
+    advise「不构成 reject」而键控审面零开张——OT-8 的 fail-closed 把「从未
+    受审」混「审后否决」烧了 MatMulV2（此处原断言 None→ATTRIBUTION），
+    逼出整个 27B 复选 run。判据两键合缺（键控版＋历史版）：历史版在场＝
+    审过（A 不扣，见 stale 用例）；declared 申报不算数。
+    """
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_converged=True,
+            comparison_present=True,
+            op_precision_pass=True,
+            op_speedup_pct=10.318,
+            # 有章读数＋契约无欠账——只有审面缺席这一条
+            perf_measured=True,
+        )
+    )
+    assert decision is None
+    # 历史版在场（旧轮审过）＝审面开过：A 不扣，照旧 fail-closed 拒
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_converged=True,
+            comparison_present=True,
+            op_precision_pass=True,
+            op_speedup_pct=10.318,
+            perf_measured=True,
+            critic_latest_verdict="reject",
+        )
+    )
+    assert decision is not None
+    assert decision.target == pm.ATTRIBUTION
+    assert decision.reason == pm.ExitReason.REJECT_CRITIC
 
 
 def test_operator_tuning_accepts_regardless_of_gain():
@@ -543,7 +585,9 @@ def test_operator_tuning_non_positive_gain_never_redeploys():
     真机 115 round-4 缺陷实例的防回归钉：reject_exhausted 收口以
     converged=true 落盘、两门皆真进了 REDEPLOY，违背「停止准则命中不构成
     回灌依据」。负收益终局的正确申报面是 converged=false（⑥e 出口），
-    本分支是收口形态写错时的机器防线。
+    本分支是收口形态写错时的机器防线。收口侧守卫（11-04 批）后烧路径
+    须给全「已测」事实——``perf_measured=True``＝该形真机本就有实测章
+    （delta -0.034 是实测数）。
     """
     for gain in (-5.9, -1.7, 0.0):
         decision = decide_next_phase(
@@ -554,6 +598,7 @@ def test_operator_tuning_non_positive_gain_never_redeploys():
                 op_precision_pass=True,
                 op_speedup_pct=gain,
                 critic_verdict="approve",
+                perf_measured=True,
             )
         )
         assert decision is not None, f"gain={gain}"
@@ -643,7 +688,8 @@ def test_reject_terminal_without_conclusion_keeps_waiting():
 def test_accept_terminal_skips_the_converged_wait():
     """对称夹角（B① 同刀收）：ACCEPT 终态＝判定已过结论门，converged=false 的
     如实申报（「还能再调但按停止准则收工」）不再堵出口——照正负号路由走
-    REDEPLOY；负收益仍被 ≤0 防线拦下转次候选，两门与防线语义不变。"""
+    REDEPLOY；负收益仍被 ≤0 防线拦下转次候选，两门与防线语义不变。
+    收口侧守卫（11-04 批）：烧路径须给全「已测」事实（perf_measured=True）。"""
     decision = decide_next_phase(
         _inputs(
             pm.OPERATOR_TUNING,
@@ -655,6 +701,7 @@ def test_accept_terminal_skips_the_converged_wait():
             critic_verdict="approve",
             comparison_present=True,
             op_precision_pass=True,
+            perf_measured=True,
         )
     )
     assert decision is not None and decision.target == pm.REDEPLOY
@@ -669,6 +716,7 @@ def test_accept_terminal_skips_the_converged_wait():
             critic_verdict="approve",
             comparison_present=True,
             op_precision_pass=True,
+            perf_measured=True,
         )
     )
     assert negative is not None
@@ -1259,12 +1307,15 @@ def test_operator_tuning_critic_reject_has_its_own_reason():
     reject_below_threshold——对账时分不清是收益不够还是审查否决。
 
     收益给正（8.299 型真收益）：钉 critic 路由，正负号路由须先放行。
+    收口侧守卫（11-04 批）：烧路径须给全「已测」事实——该形的 +8.299% 本就
+    是实测数（perf_measured=True）。
     """
     common = dict(
         op_converged=True,
         comparison_present=True,
         op_precision_pass=True,
         op_speedup_pct=8.299,
+        perf_measured=True,
     )
     decision = decide_next_phase(
         _inputs(pm.OPERATOR_TUNING, critic_verdict="reject", **common)
@@ -1340,7 +1391,8 @@ def test_operator_tuning_redirect_with_qualified_round_escorts():
 
 def test_operator_tuning_redirect_without_qualified_round_rejects():
     """① 保底的判据缺一不可：redirect 在场而无达标轮（全在噪声带内/精度没过）
-    ——不保底，照旧转次候选。保底只认「收益真实在过」的形态。"""
+    ——不保底，照旧转次候选。保底只认「收益真实在过」的形态。
+    收口侧守卫（11-04 批）：烧路径须给全「已测」事实（perf_measured=True）。"""
     state = _iteration_state(
         [
             _round_row(1, delta=-1.2, speedup=1.2),
@@ -1356,6 +1408,7 @@ def test_operator_tuning_redirect_without_qualified_round_rejects():
             op_speedup_pct=3.0,
             critic_verdict="redirect",
             op_iteration_state=state,
+            perf_measured=True,
         )
     )
     assert decision is not None
@@ -1372,6 +1425,7 @@ def test_operator_tuning_redirect_without_qualified_round_rejects():
             op_speedup_pct=9.9,
             critic_verdict="redirect",
             op_iteration_state=state,
+            perf_measured=True,
         )
     )
     assert decision is not None
@@ -1380,23 +1434,25 @@ def test_operator_tuning_redirect_without_qualified_round_rejects():
 
 def test_operator_tuning_substantive_reject_does_not_escort():
     """① 保底只认 redirect（中间门）：verdict=reject 是实质否决——曾有达标轮
-    也不保底，重测是否决过的东西是浪费 E2E 预算。"""
+    也不保底，重测是否决过的东西是浪费 E2E 预算。收口侧守卫（11-04 批）后
+    verdict=None（未受审）拆到 A 面用例——实质否决须给全「已测已审」事实
+    （perf_measured=True）。"""
     state = _iteration_state([_round_row(2, delta=-8.5, speedup=8.5)])
-    for verdict in ("reject", None):
-        decision = decide_next_phase(
-            _inputs(
-                pm.OPERATOR_TUNING,
-                op_converged=True,
-                comparison_present=True,
-                op_precision_pass=True,
-                op_speedup_pct=8.5,
-                critic_verdict=verdict,
-                op_iteration_state=state,
-            )
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_converged=True,
+            comparison_present=True,
+            op_precision_pass=True,
+            op_speedup_pct=8.5,
+            critic_verdict="reject",
+            op_iteration_state=state,
+            perf_measured=True,
         )
-        assert decision is not None, f"verdict={verdict}"
-        assert decision.target == pm.ATTRIBUTION, f"verdict={verdict}"
-        assert decision.reason == pm.ExitReason.REJECT_CRITIC, f"verdict={verdict}"
+    )
+    assert decision is not None
+    assert decision.target == pm.ATTRIBUTION
+    assert decision.reason == pm.ExitReason.REJECT_CRITIC
 
 
 def test_operator_tuning_stale_redirect_escorts_via_latest_key():
@@ -1429,42 +1485,46 @@ def test_operator_tuning_stale_redirect_escorts_via_latest_key():
 
 def test_operator_tuning_stale_reject_does_not_escort():
     """D'-扩负例：「历史 redirect」不救济「实质否决」——critic.json 现行版是
-    reject（键控缺席、latest 摆 reject）时不保底，照旧 REJECT_CRITIC；无
-    critic.json（latest=None）同样不保底。"""
+    reject（键控缺席、latest 摆 reject）时不保底，照旧 REJECT_CRITIC。
+    收口侧守卫（11-04 批）A 面判据两键合缺：历史版在场＝审面开过＝审后
+    否决，照烧（perf_measured=True 补全「已测」事实）；无 critic.json
+    （latest 也不在）＝从未受审，拆到 A 面扣压、不再照烧。"""
     state = _iteration_state([_round_row(2, delta=-8.5, speedup=8.5)])
-    for latest in ("reject", None):
-        decision = decide_next_phase(
-            _inputs(
-                pm.OPERATOR_TUNING,
-                op_converged=True,
-                comparison_present=True,
-                op_precision_pass=True,
-                op_speedup_pct=8.5,
-                critic_latest_verdict=latest,
-                op_iteration_state=state,
-            )
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_converged=True,
+            comparison_present=True,
+            op_precision_pass=True,
+            op_speedup_pct=8.5,
+            critic_latest_verdict="reject",
+            op_iteration_state=state,
+            perf_measured=True,
         )
-        assert decision is not None, f"latest={latest}"
-        assert decision.target == pm.ATTRIBUTION, f"latest={latest}"
-        assert decision.reason == pm.ExitReason.REJECT_CRITIC, f"latest={latest}"
+    )
+    assert decision is not None
+    assert decision.target == pm.ATTRIBUTION
+    assert decision.reason == pm.ExitReason.REJECT_CRITIC
 
 
 def test_operator_tuning_declared_verdict_does_not_gate():
     """第六案单元回归：申报值改落 declared_critic_verdict 后不再顶 OT-8——
-    只有 declared approve 而无键控版（机器审查从未 approve）时不放行照拒；
-    键控 approve 在案时照走 ACCEPT，两键并存不冲突（各有唯一写入方）。"""
+    只有 declared approve 而无键控版（机器审查从未 approve）时不放行；键控
+    approve 在案时照走 ACCEPT，两键并存不冲突（各有唯一写入方）。
+    收口侧守卫（11-04 批）后的处置变迁：declared-only＝审面从未开过
+    （两键合缺）＝未受审——不再照烧（原 REJECT_CRITIC），改扣压留 pending、
+    反馈环让审面真开（防回归点不变：申报永远不顶门，两路都不进 REDEPLOY）。"""
     common = dict(
         op_converged=True,
         comparison_present=True,
         op_precision_pass=True,
         op_speedup_pct=8.5,
+        perf_measured=True,
     )
     decision = decide_next_phase(
         _inputs(pm.OPERATOR_TUNING, declared_critic_verdict="approve", **common)
     )
-    assert decision is not None
-    assert decision.target == pm.ATTRIBUTION
-    assert decision.reason == pm.ExitReason.REJECT_CRITIC
+    assert decision is None  # 未受审扣压：不烧、不放行，等审面真开
     decision = decide_next_phase(
         _inputs(
             pm.OPERATOR_TUNING,
@@ -1480,7 +1540,8 @@ def test_operator_tuning_declared_verdict_does_not_gate():
 
 def test_operator_tuning_negative_gain_precedes_escort():
     """① 定案「非负收益」：净 ≤0 的收口不属保底面——正负号路由在前，redirect
-    ＋达标轮也拦不回。115 round-4 缺陷实例的防线不因保底松动。"""
+    ＋达标轮也拦不回。115 round-4 缺陷实例的防线不因保底松动。
+    收口侧守卫（11-04 批）：烧路径须给全「已测」事实（perf_measured=True）。"""
     state = _iteration_state([_round_row(2, delta=-8.5, speedup=8.5)])
     for gain in (-5.9, 0.0):
         decision = decide_next_phase(
@@ -1492,11 +1553,112 @@ def test_operator_tuning_negative_gain_precedes_escort():
                 op_speedup_pct=gain,
                 critic_verdict="redirect",
                 op_iteration_state=state,
+                perf_measured=True,
             )
         )
         assert decision is not None, f"gain={gain}"
         assert decision.target == pm.ATTRIBUTION, f"gain={gain}"
         assert decision.reason == pm.ExitReason.REJECT_NON_POSITIVE, f"gain={gain}"
+
+
+def test_operator_tuning_run1_incident_withholds_the_burn():
+    """收口扣押·run #1 事故正形态钉（27B r1 MatMulV2，11-04 批）：
+
+    op.edit-0027 contract_violation（先测后提拒、恢复指令明确可执行）→agent
+    未走 in-error 恢复即 ok:true 262 turns 收工→读数 measured_diff_sha256=
+    null（无章）→审面零开张（OT-8 false）→declared 申报 advise「不构成
+    reject」——四个机器事实零核对，OT-8 fail-closed 把「从未受审」混「审后
+    否决」按「测过」语义烧进 rejected 桶（run 级死亡、逼出整个复选 run）。
+    三门全开（B 欠账/C 无章/A 未受审）下收口判卷必须扣压：候选留 pending、
+    轮次留 OPERATOR_TUNING 等反馈环补账——对照形：三面全清后同样的 critic
+    缺席才照烧（fail-closed 语义不变，只是「没审过」不再冒充「审后否决」）。
+    """
+    incident = dict(
+        op_converged=True,
+        comparison_present=True,
+        op_precision_pass=True,
+        op_speedup_pct=1.263,  # 正收益——sign 路放行、critic 路收口
+        op_unresolved_contracts=("op.edit",),
+    )
+    decision = decide_next_phase(_inputs(pm.OPERATOR_TUNING, **incident))
+    assert decision is None  # B+C+A 全在：两路都不烧
+    # 逐面拆开也各扣各的：只有 A（审面零开张）
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_converged=True,
+            comparison_present=True,
+            op_precision_pass=True,
+            op_speedup_pct=1.263,
+            perf_measured=True,
+        )
+    )
+    assert decision is None
+    # 只有 C（读数无章）
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_converged=True,
+            comparison_present=True,
+            op_precision_pass=True,
+            op_speedup_pct=1.263,
+            critic_verdict="reject",
+        )
+    )
+    assert decision is None
+
+
+def test_operator_tuning_contract_debt_withholds_sign_burn():
+    """收口扣押·B 面 sign 路：欠账未清的负收益申报不烧。
+
+    「测过且负」才配烧进 rejected 桶；本轮机器拒过的交付还没被满足（先测
+    后提拒而未走恢复即收工）就申报负收益＝收口形态写错，机器防线不改判、
+    改扣压（反馈环重调 agent 清账或如实走 ⑥e）。对照：同形欠账清了照烧
+    （存量 REJECT_NON_POSITIVE 语义不变）。
+    """
+    common = dict(
+        op_converged=True,
+        comparison_present=True,
+        op_precision_pass=True,
+        op_speedup_pct=-1.713,
+        critic_verdict="approve",
+        perf_measured=True,
+    )
+    decision = decide_next_phase(
+        _inputs(
+            pm.OPERATOR_TUNING,
+            op_unresolved_contracts=("op.edit",),
+            **common,
+        )
+    )
+    assert decision is None  # 欠账扣 sign 路
+    decision = decide_next_phase(_inputs(pm.OPERATOR_TUNING, **common))
+    assert decision is not None
+    assert decision.reason == pm.ExitReason.REJECT_NON_POSITIVE
+
+
+def test_operator_tuning_unstamped_negative_withholds():
+    """收口扣押·C 面 sign 路：无章读数的负收益申报不烧。
+
+    判卷背书读数没有同指纹机器 perf 章＝该编辑从未被机器按新栈测过
+    （freeze 指纹对账口径：对不上账＝未测过）——正负号没有测量基础，
+    烧了就是把噪声/幻影读数当实测负收益记进档案（run #1 的读数
+    measured_diff_sha256=null 正是此形）。对照：有章照烧。
+    """
+    common = dict(
+        op_converged=True,
+        comparison_present=True,
+        op_precision_pass=True,
+        op_speedup_pct=-1.713,
+        critic_verdict="approve",
+    )
+    decision = decide_next_phase(_inputs(pm.OPERATOR_TUNING, **common))
+    assert decision is None  # 无章扣 sign 路
+    decision = decide_next_phase(
+        _inputs(pm.OPERATOR_TUNING, perf_measured=True, **common)
+    )
+    assert decision is not None
+    assert decision.reason == pm.ExitReason.REJECT_NON_POSITIVE
 
 
 # ------------------------------------------- ③ 准入禁令的冻结面（10-30 晚拍板）
