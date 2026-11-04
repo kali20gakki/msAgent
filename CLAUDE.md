@@ -99,6 +99,7 @@ launch 发车 → ATTRIBUTION 热点归因（候选排序）→ 选型（用户�
 
 | commit | 刀 | 状态 |
 |---|---|---|
+| 36bd34a | A 线归因视野刀：ANALYTICAL_DELIVERABLES 分析件全集 canon（skill 线等价视野）＋LoadFact.analysis_files 投在场件＋state 通道带清单＋prompts 事实段多源排行口径注记（op_statistic 零通信行／kernel_details COMMUNICATION 行／communication 件语义）＋TASK/ROLE_TASK 钉「不得单源排行」＋analyst.md 纪律1＋SKILL.md 前置输入扩全集。动因：27B 归因通信热点整族缺席（口径漂移四层定谳） | 17 自落（小活规则）、全量 3056 passed/4 预存败零新增；**装机排下个停泊窗**（A 线 live 中）；机器预聚合表与非算子条目结构化＝挂账后备 |
 | b29ea90 | 反馈通道三件套（op.accuracy 三失败分支留证：accuracy.invalid.json＋metrics 带判据原文与双流尾＋路径进拒文；regex 未中带过转义签名 hint 与「改参经 op.plan 重提即新任务」指路／accuracy_regex 过转义提交门：`\\[sdwbnSDWBN]` 形态拒提，把「跑三次才死」提到提交期／actions.py 单层转义教学），经 5ed5893 merge --no-ff 并入主树 | **17 验收通过**（六面照录；merge-tree 零冲突预判与 auto-merge 实况一致；op 级新 run 的 accuracy_regex 过转义高危面由提交门正面覆盖） |
 | b34f948 | 生效门：op.edit 后先验编辑进栈（ensure_effective：LD_DEBUG=files 加载账、按申报 {artifact,check} 核、**any-hit 禁止**、未命中 ERROR_BUILD 拒文带账） | **A 级验收通过**（真机首验排 post-run 窗） |
 | ec263e5 | 收口侧守卫：判卷先核账，账不齐扣压轮次不烧候选 | 验收通过（装机排 post-run 窗） |
