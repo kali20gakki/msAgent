@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -40,12 +41,19 @@ __all__ = [
     "profiler_enabled",
     "register",
     "resolve",
+    "versions",
 ]
 
 E2E_SKILL = "vllm-operator-e2e-test"
+# resolve_cann_version.py 只读本机 CANN 安装信息（不带 --remote，不触发网络与远程
+# 分支匹配——那部分是回灌流程专用，与"这个 run 跑在哪份 CANN 上"无关），复用它
+# 而不重新派生探测逻辑：同一份判据分两处各自实现，迟早会漂移。
+REBUILD_SKILL = "ascend-op-rebuild"
+RESOLVE_CANN_SCRIPT = "resolve_cann_version.py"
 RESOLVED_REL_PATH = "baseline/resolved.json"
 PREFLIGHT_REPORT_REL_PATH = "baseline/preflight_report.json"
 PREFLIGHT_LOG_REL_PATH = "state/preflight.log"
+VERSIONS_REL_PATH = "baseline/env_versions.json"
 # 服务启动参数中启用采集能力的开关。采集窗口的起止请求依赖它，而它只能在启动时
 # 指定——基线与采集复用同一服务实例，启动后无法补加。
 PROFILER_FLAG = "--profiler-config"
@@ -391,9 +399,162 @@ def _read_json(path: Path) -> Any | None:
         return None
 
 
+def versions(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """落一份软件版本快照：torch_npu / vllm / vllm-ascend / CANN / 候选侧 Python。
+
+    入：``context.task.params`` 支持 ``resolved``（已解析配置，缺省时从
+    ``baseline/resolved.json`` 读取）、``torch_npu_python``（显式解释器，缺省时
+    从 ``baseline/preflight_report.json`` 读取 PF-9 已探到的那份，不重新探测）。
+    出：产物为 ``baseline/env_versions.json``；采不到的项落入 ``unknown``，
+    **不判失败**——与 :func:`envsnap.capture` 同一手法，"这次没采到"本身是
+    环境诚实度的一部分。本产物不被任何 PF 门禁消费，缺项不阻塞发车，只阻塞
+    复盘时"结论在哪份环境上得出"这个问题的可答性（真机 27B 教训：toolkit
+    版本、libopapi 构成这类事实此前全靠执行窗临场手探，不在任何 run 产物里）。
+
+    **只读探测，无子进程以外的副作用**：torch_npu/vllm/vllm-ascend 走已探到的
+    解释器 ``import``；vllm-ascend 额外读仓库 HEAD——调优期间该仓源码持续被
+    本 run 编辑，pip 包版本号在那期间通常不变（未重新打包），commit 才是"这次
+    测量读数对应哪份编辑"的真实锚；CANN 走既有 ``resolve_cann_version.py``。
+    """
+    params: dict[str, Any] = context.task.params
+    resolved = params.get("resolved") or _load_resolved(deps)
+    if not isinstance(resolved, dict):
+        resolved = {}
+
+    interpreter = params.get("torch_npu_python") or _preflight_interpreter(deps)
+
+    values: dict[str, Any] = {}
+    unknown: list[str] = []
+
+    if interpreter:
+        values["npu_interpreter"] = interpreter
+        for module, key in (
+            ("torch_npu", "torch_npu_version"),
+            ("vllm", "vllm_version"),
+            ("vllm_ascend", "vllm_ascend_version"),
+        ):
+            version = _probe_module_version(deps, interpreter, module)
+            if version is not None:
+                values[key] = version
+            else:
+                unknown.append(key)
+    else:
+        unknown += [
+            "npu_interpreter",
+            "torch_npu_version",
+            "vllm_version",
+            "vllm_ascend_version",
+        ]
+
+    vllm_ascend_root = resolved.get("vllm_ascend_root")
+    if vllm_ascend_root:
+        commit = _repo_head(deps, vllm_ascend_root)
+        if commit:
+            values["vllm_ascend_commit"] = commit
+        else:
+            unknown.append("vllm_ascend_commit")
+    else:
+        unknown.append("vllm_ascend_commit")
+
+    cann = _probe_cann_version(deps)
+    if cann:
+        for key in ("cann_version", "cann_path", "soc_family"):
+            if cann.get(key):
+                values[key] = cann[key]
+            else:
+                unknown.append(key)
+    else:
+        unknown += ["cann_version", "cann_path", "soc_family"]
+
+    payload = {
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "values": values,
+        "unknown": unknown,
+    }
+    output = deps.run_dir / VERSIONS_REL_PATH
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    rel = output.relative_to(deps.run_dir).as_posix()
+    return succeeded(
+        artifacts=[artifact(rel, "env_versions")],
+        metrics={"sampled": len(values), "unknown": len(unknown)},
+        evidence=[{"path": rel, "fields": ["values"]}],
+    )
+
+
+def _load_preflight_report(deps: ExecutorDeps) -> dict[str, Any] | None:
+    """入：``deps`` 共用依赖。出：``baseline/preflight_report.json`` 的内容；
+    不可读时为 None。"""
+    return _read_json(deps.run_dir / PREFLIGHT_REPORT_REL_PATH)
+
+
+def _preflight_interpreter(deps: ExecutorDeps) -> str | None:
+    """出：预检（PF-9）已探到并落盘的 torch_npu 解释器路径；未探到或报告缺失
+    时为 None。
+
+    **不重新探测**：预检已经做过这件事，重探会多起一次子进程且与预检用的不是
+    同一次判定——与 :func:`envsnap.capture` 复用健康采样读数同一条纪律。
+    """
+    report = _load_preflight_report(deps)
+    if not isinstance(report, dict):
+        return None
+    value = report.get("torch_npu_python")
+    return str(value) if value else None
+
+
+def _probe_module_version(
+    deps: ExecutorDeps, interpreter: str, module: str
+) -> str | None:
+    """入：``interpreter`` 解释器路径、``module`` 模块名。出：该模块的
+    ``__version__``；模块不存在、无该属性或探测失败时为 None。
+    """
+    code = f"import {module} as _m; print(getattr(_m, '__version__', '') or 'unknown')"
+    result = deps.scripts.run_command([interpreter, "-c", code], timeout_sec=60.0)
+    if not result.ok:
+        return None
+    lines = [line for line in (result.stdout or "").splitlines() if line.strip()]
+    return lines[-1].strip() if lines else None
+
+
+def _repo_head(deps: ExecutorDeps, repo: str) -> str | None:
+    """入：``repo`` 代码仓根路径。出：当前 HEAD 短提交号；非 git 仓或探测失败时
+    为 None。
+    """
+    result = deps.scripts.run_command(
+        ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"], timeout_sec=30.0
+    )
+    if not result.ok:
+        return None
+    text = (result.stdout or "").strip()
+    return text or None
+
+
+def _probe_cann_version(deps: ExecutorDeps) -> dict[str, Any] | None:
+    """出：本机 CANN 版本信息（``cann_version``/``cann_path``/``soc_family``）；
+    探测失败（未装 CANN、脚本不存在）时为 None。
+    """
+    result = deps.scripts.run(
+        REBUILD_SKILL,
+        RESOLVE_CANN_SCRIPT,
+        ["--json"],
+        timeout_sec=30.0,
+        log_path=deps.run_dir / PREFLIGHT_LOG_REL_PATH,
+    )
+    if not result.ok:
+        return None
+    try:
+        data = json.loads(result.stdout or "")
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def register(registry: Any, deps: ExecutorDeps) -> None:
     """入：``registry`` 执行器注册表、``deps`` 共用依赖。出：无（登记本模块的动作）。"""
     registry.register("env.resolve", lambda ctx: resolve(ctx, deps))
     registry.register("env.preflight_check", lambda ctx: preflight_check(ctx, deps))
     registry.register("env.check_aisbench", lambda ctx: check_aisbench(ctx, deps))
     registry.register("env.snapshot", lambda ctx: env_snapshot(ctx, deps))
+    registry.register("env.versions", lambda ctx: versions(ctx, deps))

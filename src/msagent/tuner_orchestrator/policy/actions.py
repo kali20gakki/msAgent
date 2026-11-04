@@ -172,6 +172,13 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         description="核对 AISBench 环境链，结果并入预检报告",
     ),
     _m(
+        "env.versions",
+        proposable=False,
+        phases=(pm.PREFLIGHT,),
+        runtime_min=0.5,
+        description="落软件版本快照（torch_npu/vllm/vllm-ascend/CANN），供复盘锚定结论所在的环境",
+    ),
+    _m(
         "env.snapshot",
         proposable=False,
         phases=(pm.BASELINE, pm.E2E_VALIDATE),

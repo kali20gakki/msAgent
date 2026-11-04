@@ -263,10 +263,10 @@ def _init(context: PlanContext) -> list[Task]:
 
 
 def _preflight(context: PlanContext) -> list[Task]:
-    """PREFLIGHT：解析配置 → 核对环境事实 → 检查 AISBench 环境。
+    """PREFLIGHT：解析配置 → 核对环境事实 → 检查 AISBench 环境 → 落版本快照。
 
     解析须先完成——后续两个阶段的全部参数都来自它，环境核对也要用其中的模型路径
-    与端口。
+    与端口。版本快照排最后：复用前两步已探到的 torch_npu 解释器，不重新探测。
     """
     if not context.done("env.resolve"):
         return [
@@ -301,6 +301,8 @@ def _preflight(context: PlanContext) -> list[Task]:
                 {"resolved": context.resolved},
             )
         ]
+    if not context.done("env.versions"):
+        return [context.task("env.versions", {"resolved": context.resolved})]
     return []
 
 

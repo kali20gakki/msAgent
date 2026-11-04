@@ -419,12 +419,18 @@ def test_init_plans_nothing():
 
 
 def test_preflight_resolves_before_checking_env(tmp_path):
-    """按"解析配置 → 核对环境事实 → 检查 AISBench"推进。
+    """按"解析配置 → 核对环境事实 → 检查 AISBench → 落版本快照"推进。
 
     解析须最先完成：后续阶段的全部参数都来自它，环境核对也要用其中的模型路径与端口。
+    版本快照排最后：复用前两步已探到的解释器，不重新探测。
     """
     progress: list[tuple[str, int]] = []
-    for step in ("env.resolve", "env.preflight_check", "env.check_aisbench"):
+    for step in (
+        "env.resolve",
+        "env.preflight_check",
+        "env.check_aisbench",
+        "env.versions",
+    ):
         context = make_plan_context(tmp_path, pm.PREFLIGHT, done=list(progress))
         planned = kinds_of(handlers.plan_tasks(context))
         context.store.close()
@@ -433,7 +439,7 @@ def test_preflight_resolves_before_checking_env(tmp_path):
 
 
 def test_preflight_plans_nothing_when_complete(tmp_path):
-    """三步都完成后不再派任务，交由出口谓词判断能否迁移。"""
+    """四步都完成后不再派任务，交由出口谓词判断能否迁移。"""
     context = make_plan_context(
         tmp_path,
         pm.PREFLIGHT,
@@ -441,6 +447,7 @@ def test_preflight_plans_nothing_when_complete(tmp_path):
             ("env.resolve", 1),
             ("env.preflight_check", 1),
             ("env.check_aisbench", 1),
+            ("env.versions", 1),
         ],
     )
     assert handlers.plan_tasks(context) == []
@@ -1359,8 +1366,8 @@ def test_loop_advances_init_to_baseline(tmp_path):
     try:
         coordinator.tick()  # INIT → PREFLIGHT
         coordinator.tick()  # env.resolve
-        coordinator.tick()  # env.check_aisbench → PREFLIGHT → BASELINE
-        for _ in range(3):
+        coordinator.tick()  # env.preflight_check
+        for _ in range(4):
             if coordinator.machine.phase == pm.BASELINE:
                 break
             coordinator.tick()

@@ -437,6 +437,104 @@ def test_env_check_aisbench_merges_into_shared_report(tmp_path):
     assert report["aisbench_env_ok"] is True
 
 
+def test_env_versions_writes_snapshot_with_explicit_interpreter(tmp_path):
+    """显式传入解释器时直接使用，各模块版本、仓库 HEAD 与 CANN 信息一并落盘。"""
+    from msagent.tuner_orchestrator.executors import env
+
+    def _direct(command, output_path):
+        if command[:2] == ["git", "-C"]:
+            return 0, "abc1234\n", ""
+        code = command[2]
+        if "torch_npu" in code:
+            return 0, "2.1.0\n", ""
+        if "vllm_ascend" in code:
+            return 0, "0.9.0\n", ""
+        if "vllm" in code:
+            return 0, "0.8.0\n", ""
+        return 0, "", ""
+
+    def _cann(args, output_path):
+        payload = {
+            "cann_version": "8.0.0",
+            "cann_path": "/usr/local/Ascend/ascend-toolkit/8.0.0",
+            "soc_family": "ascend910b",
+        }
+        return 0, json.dumps(payload), ""
+
+    deps = make_deps(
+        tmp_path,
+        FakeScripts({"<direct>": _direct, "resolve_cann_version.py": _cann}),
+    )
+    resolved = {**RESOLVED, "vllm_ascend_root": "/work/vllm-ascend"}
+    result = env.versions(
+        make_context(
+            "env.versions",
+            {"resolved": resolved, "torch_npu_python": "/opt/py/bin/python3"},
+        ),
+        deps,
+    )
+
+    assert result.ok
+    assert result.artifacts[0]["path"] == "baseline/env_versions.json"
+    saved = json.loads(
+        (deps.run_dir / "baseline" / "env_versions.json").read_text(encoding="utf-8")
+    )
+    values = saved["values"]
+    assert values["npu_interpreter"] == "/opt/py/bin/python3"
+    assert values["torch_npu_version"] == "2.1.0"
+    assert values["vllm_version"] == "0.8.0"
+    assert values["vllm_ascend_version"] == "0.9.0"
+    assert values["vllm_ascend_commit"] == "abc1234"
+    assert values["cann_version"] == "8.0.0"
+    assert values["soc_family"] == "ascend910b"
+    assert saved["unknown"] == []
+
+
+def test_env_versions_reuses_preflight_interpreter(tmp_path):
+    """未显式传入解释器时，从预检报告里取 PF-9 已探到的那份，不重新探测。"""
+    from msagent.tuner_orchestrator.executors import env
+
+    deps = make_deps(
+        tmp_path, FakeScripts({"<direct>": lambda c, o: (0, "unknown\n", "")})
+    )
+    write_json(
+        deps.run_dir / "baseline" / "preflight_report.json",
+        {"torch_npu_python": "/sys/python3"},
+    )
+    result = env.versions(make_context("env.versions", {}), deps)
+    assert result.ok
+    saved = json.loads(
+        (deps.run_dir / "baseline" / "env_versions.json").read_text(encoding="utf-8")
+    )
+    assert saved["values"]["npu_interpreter"] == "/sys/python3"
+
+
+def test_env_versions_records_unknown_when_nothing_available(tmp_path):
+    """探不到任何解释器或 CANN 信息时不判失败，缺项落入 unknown 而非凑数造值。"""
+    from msagent.tuner_orchestrator.executors import env
+
+    deps = make_deps(
+        tmp_path,
+        FakeScripts({"resolve_cann_version.py": lambda a, o: (1, "", "未找到安装")}),
+    )
+    result = env.versions(make_context("env.versions", {}), deps)
+    assert result.ok
+    saved = json.loads(
+        (deps.run_dir / "baseline" / "env_versions.json").read_text(encoding="utf-8")
+    )
+    assert saved["values"] == {}
+    assert set(saved["unknown"]) == {
+        "npu_interpreter",
+        "torch_npu_version",
+        "vllm_version",
+        "vllm_ascend_version",
+        "vllm_ascend_commit",
+        "cann_version",
+        "cann_path",
+        "soc_family",
+    }
+
+
 # ---------------------------------------------------------------- service
 
 
@@ -2408,6 +2506,7 @@ def test_register_all_covers_every_deterministic_action(tmp_path):
     expected = {
         "env.resolve",
         "env.check_aisbench",
+        "env.versions",
         "service.start",
         "service.stop",
         "bench.golden",

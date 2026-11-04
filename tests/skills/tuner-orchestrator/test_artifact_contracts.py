@@ -212,7 +212,12 @@ def test_frozen_inputs_cover_all_gate_prefixes():
 # 阻塞——应返回 None（停留）或正常迁移。
 
 PHASE_REQUIRED_KINDS = {
-    "PREFLIGHT": ("env.resolve", "env.preflight_check", "env.check_aisbench"),
+    "PREFLIGHT": (
+        "env.resolve",
+        "env.preflight_check",
+        "env.check_aisbench",
+        "env.versions",
+    ),
     "BASELINE": (
         "service.start",
         "bench.perf",
