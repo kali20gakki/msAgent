@@ -100,7 +100,7 @@ launch 发车 → ATTRIBUTION 热点归因（候选排序）→ 选型（用户�
 
 | commit | 刀 | 状态 |
 |---|---|---|
-| cb67879 | 调起额度取消（MAX_AGENT_INVOCATIONS 默认 None、机制保留设整数即恢复）：coordinator 检查点 None 守卫＋prompts 额度节「调起次数不设上限、会话步预算才是真预算」渲染＋机制用例 monkeypatch 钉 3＋None 默认双向对照 3 新例；来历＝10 月编排器 bug 期防「反复提案被拒的 agent 空烧额度」止损护栏，11-05 用户直令一次跑到底、不再靠「烧完转人工」兜底；外层 docs/tuner/tuner_stop_conditions.md 三行同步 | 17 自落、全量 3079/5 预存败零新增（storage_layout 家族逐名一致）、ruff 四文件零差；**装机排下个停泊窗**（1.95 A 线、源码树＋uv tool 双面一并刷＝灭双面坑） |
+| cb67879 | 调起额度取消（MAX_AGENT_INVOCATIONS 默认 None、机制保留设整数即恢复）：coordinator 检查点 None 守卫＋prompts 额度节「调起次数不设上限、会话步预算才是真预算」渲染＋机制用例 monkeypatch 钉 3＋None 默认双向对照 3 新例；来历＝10 月编排器 bug 期防「反复提案被拒的 agent 空烧额度」止损护栏，11-05 用户直令一次跑到底、不再靠「烧完转人工」兜底；外层 docs/tuner/tuner_stop_conditions.md 三行同步 | 17 自落、全量 3079/5 预存败零新增（storage_layout 家族逐名一致）、ruff 四文件零差；**11-05 装机毕（1.95 A 线停泊窗，树 checkout 64a932e＋uv tool --force 重装，双面 HIT 核对过；resume24 误走 uv-tool 面随 resume25 code_change 2b8d→0452537 纠正）** |
 | 1be27b9 | AT-4 判死禁令进 agent 初始视野：StateProjection 增 readmission_banned（project() 逐 op **复用门禁 readmission_ban_reason 单源取禁令**、豁免口径不分叉）＋_section_facts 渲染禁令清单与硬禁规则（豁免外拒因无论占比/新证据 select 必被门拒、池条目 selection_rationale 系历史记录不构成复活依据、翻案只能开新 run；role/handoff 两面共用；有 selected 时结转池节不渲染而禁令清单仍在场）。动因：1.95 r2-r3 三波复活各烧一场调起额度（判死信息不在初始视野＝「证据不在渲染面＝不存在」家族） | 17 自落、全量 3075/4 预存败零新增；**装机毕＋resume22 起跑**（1.95 A 线、code-id 36300583c6ed4a70）；刀真机首验点＝新段 operator 事实节带禁令清单 |
 | d73700e | A 线自环空转双刀：select 提案门核 AT-4 禁令（拒文教育「换候选重新归因」）＋coordinator 自环重入护网。真机 1.95 r2：判死候选结转标 exhausted 后 schema 合法无 selected、analyst 判「件已齐」零提案烧额度 | 17 自落、装机毕（b6f30f47 段）；serial 4/5 教育闭环真机兑现（serial 5 消化三重指路选 MatMulV3 过门） |
 | 88a036e | 归因缺选缺口双面修复：missing_facts 补 ATTRIBUTION（缺 selected 入缺失事实）＋交接面不再教「直接 resume」（说破 AT-3 缺口） | 17 自落、装机毕（code-id 2b8d88f1）；真机兑现（serial 4 推动「不重提→真提案」、r3 教育链三连） |
