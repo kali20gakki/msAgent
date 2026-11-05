@@ -667,8 +667,9 @@ def _discard_created(
 
     谁会 ``add``：harness 自身在主树上不动索引（本模块纪律、``generate_diff``
     只在副本上 ``add -N``），staged 态只能来自 agent 侧的自发行为——矩阵必须
-    盖住它。**名单外的 staged 条目一概不碰**（回退复验按 modified 口径如实
-    报、熔断交人，不宽扫）：只摘名单内的。
+    盖住它。本原语只动名单内的名字；名单外条目的纪律是分层的——``??``
+    bystander 不可归因、一概不碰（宽扫禁区），A 家族由 :func:`revert_tree`
+    的动态扫（:func:`_discard_index_new`）按 git 真态接管。
     """
     ok, out, err = _git(
         deps, root, ["status", "--porcelain", "--untracked-files=all", "--", name]
@@ -687,8 +688,10 @@ def _discard_created(
         except OSError as exc:
             return False, f"删除新建文件 {name} 失败：{exc}"
         return True, "untracked"
-    if code.startswith("A"):
-        # X 列 A＝索引里是新增（含 AM/AD 等 staged-new 变体）
+    if "A" in code:
+        # X 列 A＝索引里是新增（A /AM/AD staged-new 变体）；Y 列 A＝intent-to-add
+        # （git add -N 的占位条目）——两形态同属"索引里有 HEAD 外新条目"，
+        # git rm -f 均能连索引带工作树一并清（四形态实证过）
         ok, _, err = _git(deps, root, ["rm", "-f", "-q", "--", name])
         if not ok:
             return False, f"连索引摘除新建文件 {name} 失败：{err}"
@@ -697,6 +700,52 @@ def _discard_created(
     if not ok:
         return False, f"按 HEAD 恢复 {name} 失败：{err}"
     return True, "restore_head"
+
+
+def _discard_index_new(
+    deps: ExecutorDeps, root: Path | str
+) -> tuple[bool, list[str], str]:
+    """摘除索引里不在 HEAD 的新条目——按 git 真态动态取名单（收获面完备层）。
+
+    存盘名单（``edit.json`` 的 ``untracked_not_in_diff``）只在编辑时文件未被
+    暂存才写得出来：agent 先 ``git add``（或 ``add -N``）再让 ``op.edit`` 取
+    diff，新文件进了索引与 diff、未跟踪名单为空——存盘字段收获不到它（真机
+    1.95 round-4 的形状：两轮 edit.json 均无此键、patch 里却有）。此时 git
+    状态本身就是权威名单：porcelain 两列码里带 ``A``（``A ``／``AM``／
+    ``AD``／`` A``）＝索引有 HEAD 外新条目，逐名 ``git rm -f`` 连索引带工作
+    树摘除（四形态均实证清零）。
+
+    为什么这不是宽扫：A 家族＝对索引动过手术的条目，而主树基线经基线门验过
+    净——回滚时刻树上的任何 A 条目都只能是本调优会话写进去的（可归因），
+    ``checkout -- .`` 本就无差别回退名单外的**已跟踪**改动，本扫把同一条
+    "恢复到基线"的原则补到索引新条目上。不可归因的 ``??`` bystander 一概
+    不碰（留在 leftover 报告里）；M/D/R 等已跟踪态走 ``checkout`` 恢复。
+
+    出：``(是否成功, 摘除名列表, 失败说明)``。
+    """
+    ok, out, err = _git(deps, root, ["status", "--porcelain"])
+    if not ok:
+        return False, [], f"扫描索引新条目失败：{err}"
+    names: list[str] = []
+    for line in out.splitlines():
+        if len(line) < 4:
+            continue
+        code = line[:2]
+        if "A" not in code:
+            continue
+        name = line[3:].strip()
+        if name.startswith('"') and name.endswith('"'):
+            name = name[1:-1]
+        if name and name not in names:
+            names.append(name)
+    removed: list[str] = []
+    for name in names:
+        ok_one, tag = _discard_created(deps, root, name)
+        if not ok_one:
+            return False, removed, tag
+        if tag:
+            removed.append(name)
+    return True, removed, ""
 
 
 def revert_tree(
@@ -717,7 +766,9 @@ def revert_tree(
 
     ==========  ======================================================
     副本        ``git checkout -- .`` + ``git clean -fd``（它可丢弃）
-    主工作树    ``git checkout -- .`` + **按名单逐个删**（禁止宽扫）
+    主工作树    ``git checkout -- .`` + **按名单逐个删 ``??`` 新建**（``??``
+                不可归因、禁宽扫）+ **动态摘除索引新条目**（A 家族：基线
+                净树后索引里冒出的新条目＝本会话所为、可归因）
     ==========  ======================================================
 
     动主工作树还要求 ``declared_root`` 与 git 实际解析出的根一致。挡住的是"路径算错
@@ -776,6 +827,12 @@ def revert_tree(
             removed.append(name)
             if tag == "staged":
                 staged_removed.append(name)
+    # 收获面完备层：存盘名单收获不到的 A 家族条目（agent 先 add 后取 diff 的
+    # 形状）由 git 真态兜底——checkout 对它们无效（从索引落回），不清则复验
+    # 永远判"仍有已跟踪改动未恢复"（真机 1.95 round-4 ROLLBACK 0024）
+    ok_sweep, swept, sweep_err = _discard_index_new(deps, root)
+    if not ok_sweep:
+        return False, sweep_err
     leftover = tree_status(deps, tree).untracked
     detail = f"主工作树已丢弃已跟踪改动，按名单处理 {len(removed)} 个新建文件"
     if staged_removed:
@@ -783,6 +840,12 @@ def revert_tree(
         # 「删了但索引残留」就靠它
         detail += (
             f"（其中 {len(staged_removed)} 个曾被暂存进索引、连索引一并摘除）"
+        )
+    if swept:
+        swept_note = "、".join(swept[:5])
+        detail += (
+            f"；另按 git 真态动态摘除 {len(swept)} 个名单外索引新条目"
+            f"（{swept_note}）"
         )
     if leftover:
         # 不扫掉它们、也不假装干净：剩下的未跟踪文件不属本轮，宽扫会毁掉别人的东西

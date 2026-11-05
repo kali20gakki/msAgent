@@ -144,9 +144,12 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     steps["verify_form"] = "python_layer" if python_form else "compiled"
     # 新建文件名单收获（回退矩阵第三格、真机 1.95 round-4 ROLLBACK 0024 三连
     # 熔断）：REJECT 弧 ``_revert_round_edit`` 撤的同一份账——edit.json 的
-    # ``untracked_not_in_diff``。没有名单时 agent 暂存的新文件会卡在索引里
-    # （``checkout -- .`` 从索引落回、untracked 扫描又看不见它），复验判
-    # "仍有已跟踪改动未恢复"×3 → 熔断；有名单经 revert_tree 连索引一并摘除
+    # ``untracked_not_in_diff``。收获面是两层的：存盘字段是主面（编辑时未暂
+    # 存才写得出来）；agent 先 add 后取 diff 的形状存盘字段收获不到（两轮
+    # edit.json 均无此键），由 revert_tree 内嵌的 git 真态动态扫兜底（A 家
+    # 族条目连索引摘除）——没有这层时索引新文件会卡在索引里（``checkout
+    # -- .`` 从索引落回、untracked 扫描又看不见它），复验判"仍有已跟踪改
+    # 动未恢复"×3 → 熔断
     created_by_tree = _run_created_names(deps)
     details: list[str] = []
     for tree in trees:

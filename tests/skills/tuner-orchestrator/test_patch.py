@@ -248,23 +248,74 @@ def test_revert_tree_discards_staged_new_file_with_its_index_entry(deps, repo):
     assert "连索引" in detail, "staged 摘除数要进说明：排障区分「名单没删掉」与「索引残留」"
 
 
-def test_revert_tree_keeps_staged_file_not_on_the_created_list(deps, repo):
-    """名单外的 staged 新文件一概不碰——禁宽扫的纪律覆盖索引态：名单是唯一
-    的授权面，「看起来像我建的」不算确知。它留在索引里会被回退复验按 modified
-    口径如实报出、熔断交人，而不是被这里悄悄摘掉。
+def test_revert_tree_sweeps_staged_new_files_blind_to_the_created_list(deps, repo):
+    """名单外（存盘字段收获不到）的 staged 新文件由 git 真态动态扫摘除——
+    真机 1.95 round-4 的形状：agent 先 ``git add`` 再让 op.edit 取 diff，
+    新文件进了索引与 diff、``untracked_not_in_diff`` 写不出来，edit.json 无
+    此键＝名单空。若只信名单，A 态条目会永远卡在索引里（``checkout -- .``
+    从索引落回）→复验三连熔断。归因论证：基线门验过树净，索引里冒出的新
+    条目只能来自本会话——与 ``checkout -- .`` 无差别回退名单外已跟踪改动
+    同一条"恢复到基线"原则；不可归因的 ``??`` bystander 才是宽扫禁区。
     """
-    (repo / "theirs.py").write_text("别人暂存的\n", encoding="utf-8")
-    _git(repo, "add", "theirs.py")
+    (repo / "staged_blind.py").write_text("agent 暂存的新建\n", encoding="utf-8")
+    _git(repo, "add", "staged_blind.py")
     ok, detail = pt.revert_tree(
         deps,
         repo,
         scope=pt.SCOPE_DECLARED_MAIN,
         declared_root=repo,
-        created=["mine.py"],
+        created=None,
     )
     assert ok, detail
-    assert (repo / "theirs.py").exists(), "不在名单里的 staged 文件必须留着"
-    assert "A" in _porcelain(repo), "staged 态原样保留（A 码），没有被顺手摘掉"
+    assert not (repo / "staged_blind.py").exists(), (
+        "名单外的 staged 新文件必须被动态扫摘除——它就是本轮编辑本体"
+    )
+    assert _porcelain(repo).strip() == ""
+    assert "动态摘除" in detail and "staged_blind.py" in detail, (
+        "动态摘除名单要进说明——排障要能区分「名单删的」与「真态扫的」"
+    )
+
+
+def test_revert_tree_sweeps_intent_to_add_entry_with_no_list_entry(deps, repo):
+    """intent-to-add（``git add -N``、`` A`` 码）同属索引新条目家族：动态扫
+    摘除后 porcelain 全清——这形态连 ``_discard_created`` 的旧分派都会漏
+    （leading space 使 ``startswith("A")`` 不命中、落到 checkout HEAD 分支
+    报 pathspec 错），四形态实证矩阵里它单独占一格。
+    """
+    (repo / "ita.py").write_text("intent to add\n", encoding="utf-8")
+    _git(repo, "add", "-N", "ita.py")
+    ok, detail = pt.revert_tree(
+        deps,
+        repo,
+        scope=pt.SCOPE_DECLARED_MAIN,
+        declared_root=repo,
+        created=None,
+    )
+    assert ok, detail
+    assert not (repo / "ita.py").exists()
+    assert _porcelain(repo).strip() == ""
+    assert "动态摘除" in detail
+
+
+def test_revert_tree_sweep_spares_untracked_bystanders(deps, repo):
+    """动态扫只摘索引新条目：``??`` bystander 不可归因（树上有手、别人的工
+    作都可能放过未跟踪文件），一概不碰、留在 leftover 报告里——宽扫禁区与
+    A 家族摘除是分层的两条纪律。
+    """
+    (repo / "staged.py").write_text("会话内暂存\n", encoding="utf-8")
+    _git(repo, "add", "staged.py")
+    (repo / "theirs.log").write_text("别人的东西\n", encoding="utf-8")
+    ok, detail = pt.revert_tree(
+        deps,
+        repo,
+        scope=pt.SCOPE_DECLARED_MAIN,
+        declared_root=repo,
+        created=None,
+    )
+    assert ok, detail
+    assert not (repo / "staged.py").exists()
+    assert (repo / "theirs.log").exists(), "?? bystander 必须留着"
+    assert "非本轮所建，未动" in detail, "剩下的未跟踪文件要如实说出来"
 
 
 def test_revert_tree_restores_staged_tracked_file_to_head(deps, repo):
