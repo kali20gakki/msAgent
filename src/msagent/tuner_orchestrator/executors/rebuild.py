@@ -1253,13 +1253,17 @@ def ensure_aligned(
 # ------------------------------------------------------------ 生效门
 
 
-_LEDGER_LINE_RE = re.compile(r"^\s*file=(\S+)")
+_LEDGER_LINE_RE = re.compile(r"^\s*(?:\d+:\s*)?file=(\S+)")
 
 
 def _load_ledger(stderr: str | None) -> list[str]:
     """入：腿进程 stderr（带 LD_DEBUG=files）。出：加载账——``file=`` 行的路径
     清单（去重保序）。动态加载器把每个解析过的共享件都打一行 ``file=``，这就是
     「测量进程真的加载了什么」的机器事实；加载账只认它，不猜不补。
+
+    glibc 实机形态每行带 PID 前缀（``    616461:\\tfile=libx.so [0]; …``，
+    1.95 真机 LD_DEBUG=files 直证）——正则的 ``(?:\\d+:\\s*)?`` 段吃它；无前缀
+    形态（旧夹具/部分平台）照旧命中。
     """
     paths: list[str] = []
     for line in (stderr or "").splitlines():

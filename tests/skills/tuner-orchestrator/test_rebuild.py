@@ -84,8 +84,9 @@ class BuildScripts(FakeScripts):
     ``align_calls``——两腿注入差异的断言靠它。
 
     生效探针（生效门批件）：env 带 ``LD_DEBUG`` 的腿是探针——stderr 回带
-    ``file=`` 加载账（LD_DEBUG=files 的真实输出形态）。默认账带默认申报件
-    （探针命中），``eff_ledger`` 覆盖（vendor 顶账判负等用例）。
+    ``file=`` 加载账（LD_DEBUG=files 的真实输出形态＝glibc 每行带 PID 前缀，
+    真机 1.95 直证；曾以无前缀合成形态喂账致夹具盲区——正则同步翻真）。默认
+    账带默认申报件（探针命中），``eff_ledger`` 覆盖（vendor 顶账判负等用例）。
     """
 
     def __init__(
@@ -159,7 +160,11 @@ class BuildScripts(FakeScripts):
                         "/usr/local/Ascend/ascend-toolkit/latest/opp/vendors/"
                         "custom_nn_demo/op_api/lib/libdemo_op.so"
                     ]
-                stderr = "\n".join(f"file={p}" for p in paths)
+                # glibc 实机形态：每行 PID 前缀（1.95 真机 LD_DEBUG=files 直证）
+                stderr = "\n".join(
+                    f"    4242:\tfile={p} [0];  generating link map"
+                    for p in paths
+                )
             return 0, "aligned", stderr
         if command[:2] == ["bash", "build.sh"]:
             self.build_calls.append(command)
@@ -1292,3 +1297,35 @@ def test_ledger_parsing_and_hit_wordlist_semantics():
         rb._ledger_hit(paths, "endors/demo/libopapi_nn.so", "path_suffix") is None
     )
     assert rb._ledger_hit(paths, "libmissing.so", "basename") is None
+
+
+def test_ledger_parses_glibc_pid_prefixed_lines():
+    """glibc 实机形态双向对照：LD_DEBUG=files 每行带 PID 前缀
+    （``    616461:\\tfile=libx.so [0];  needed by ls [0]``，1.95 真机直证）。
+    旧正则 ``^\\s*file=`` 吃不了前缀→加载账恒空→生效门结构性失明（真机
+    round-5 首个 csrc 轮 0019 判负、ledger=[] 实锤）；本用例钉真形解析，
+    无前缀旧形由上一用例守住（防回归双向都在）。
+    """
+    stderr = "\n".join(
+        [
+            "    616461:\tfile=libselinux.so.1 [0];  needed by ls [0]",
+            "    616461:\tfile=libselinux.so.1 [0];  generating link map",
+            "    616461:\t",
+            "    616461:\tcalling init: /lib/aarch64-linux-gnu/libc.so.6 [0]",
+            "    616461:\tfile=/srv/rebuild-opp/vendors/custom_nn_demo/"
+            "op_api/lib/libopapi_nn.so [0];  generating link map",
+            "    616461:\tcalling fini: /lib/aarch64-linux-gnu/librt.so.1 [0]",
+            "not a ledger line",
+        ]
+    )
+    assert rb._load_ledger(stderr) == [
+        "libselinux.so.1",
+        "/srv/rebuild-opp/vendors/custom_nn_demo/op_api/lib/libopapi_nn.so",
+    ]
+    # 词表照旧工作：path_suffix 钉「新装那一份」
+    hit = rb._ledger_hit(
+        rb._load_ledger(stderr), "op_api/lib/libopapi_nn.so", "path_suffix"
+    )
+    assert hit == (
+        "/srv/rebuild-opp/vendors/custom_nn_demo/op_api/lib/libopapi_nn.so"
+    )
