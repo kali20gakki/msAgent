@@ -200,6 +200,79 @@ def test_run_builds_intent_from_arguments(tmp_path):
     assert params["max_rounds"] == 20
 
 
+def test_run_builds_intent_without_budget_by_default():
+    """--budget-minutes 缺省不设：intent 两层都落 None。
+
+    11-05 用户直令（与 skill 模式同口径：无墙钟截断，显式传值才开预算窗）。
+    resume 侧 None 口径已有 test_resume_without_a_registered_budget_keeps_
+    deadline_none 钉，此处补 run 侧缺省面的对照。
+    """
+    import argparse
+
+    args = argparse.Namespace(
+        model="Qwen3-8B",
+        mode="full_loop",
+        goal=5.0,
+        budget_minutes=None,
+        config="e2e.yaml",
+        dataset=None,
+        npu_devices=None,
+        port=None,
+        max_rounds=20,
+    )
+    params = tuner_cli._build_params(args)
+    assert params["intent"]["budget_minutes"] is None
+    assert params["budget_minutes"] is None
+
+
+def test_run_without_budget_minutes_passes_no_deadline(tmp_path, monkeypatch):
+    """run 子命令不传 --budget-minutes：``coordinator.run`` 收到 ``deadline=None``。
+
+    缺省翻转（480→None）的 run 侧钉子。deadline=None 时调起走裸 await——
+    挂死防护交回 events 盯守/杀进程兜底（skill 模式即此形态）。
+    """
+    captured: dict[str, object] = {}
+
+    def fake_run(self, *, max_ticks=1000, deadline=None):  # noqa: ANN001
+        captured["deadline"] = deadline
+        return RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", "")
+
+    monkeypatch.setattr(Coordinator, "run", fake_run)
+    dispatch(["tuner", "run", "--model", "m", "--run-dir", str(tmp_path / "r")])
+    assert captured.get("deadline") is None
+
+
+def test_run_with_budget_minutes_arms_deadline_window(tmp_path, monkeypatch):
+    """显式传 --budget-minutes 才开窗：deadline＝发车时刻＋预算（双向对照）。"""
+    import time as time_mod
+
+    captured: dict[str, object] = {}
+
+    def fake_run(self, *, max_ticks=1000, deadline=None):  # noqa: ANN001
+        captured["deadline"] = deadline
+        return RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", "")
+
+    monkeypatch.setattr(Coordinator, "run", fake_run)
+    t0 = time_mod.monotonic()
+    dispatch(
+        [
+            "tuner",
+            "run",
+            "--model",
+            "m",
+            "--run-dir",
+            str(tmp_path / "r2"),
+            "--budget-minutes",
+            "60",
+        ]
+    )
+    t1 = time_mod.monotonic()
+    deadline = captured.get("deadline")
+    assert deadline is not None
+    # 60 分钟的单进程会话窗：起点取算 deadline 那一刻的 monotonic
+    assert t0 + 60 * 60 <= deadline <= t1 + 60 * 60
+
+
 def test_default_run_dir_sanitizes_model_name():
     """模型名中的路径分隔符等字符须被替换，避免生成嵌套或非法目录名。"""
     path = tuner_cli.default_run_dir("Qwen3/8B:awq")

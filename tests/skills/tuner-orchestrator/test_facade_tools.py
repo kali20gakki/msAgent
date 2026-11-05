@@ -182,6 +182,20 @@ async def test_tuner_run_assembles_the_cli_flags(tmp_path: Path, captured: _Capt
 
 
 @pytest.mark.asyncio
+async def test_tuner_run_omits_budget_flag_when_unset(tmp_path: Path, captured: _Captured):
+    """budget_minutes 缺省不设：argv 不带 --budget-minutes（与 CLI 缺省同口径）。
+
+    11-05 用户直令：skill 模式无墙钟截断，编排器默认同口径——显式传值的
+    组装对照钉在 test_tuner_run_assembles_the_cli_flags（60 → "60.0"）。
+    """
+    await tuner_run.ainvoke(
+        {"action": "run", "model": "Qwen3-8B", "run_dir": str(tmp_path / "r")}
+    )
+    argv = captured.calls[0][0]
+    assert "--budget-minutes" not in argv
+
+
+@pytest.mark.asyncio
 async def test_tuner_run_resume_assembles_resume_flags(tmp_path: Path, captured: _Captured):
     """resume 旗标：run_dir 位置参数 + 可选 --unblock/--auto-agent/审批策略。"""
     await tuner_run.ainvoke(

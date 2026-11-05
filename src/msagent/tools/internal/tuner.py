@@ -77,7 +77,13 @@ class _TunerRunArgs(BaseModel):
         default="full_loop", description="意图模式：完整循环 / 仅分析 / 仅算子优化"
     )
     goal_pct: float = Field(default=5.0, description="目标收益百分比")
-    budget_minutes: float = Field(default=480.0, description="时间预算（分钟）")
+    budget_minutes: float | None = Field(
+        default=None,
+        description=(
+            "时间预算（分钟）；缺省不设（与 CLI --budget-minutes 同口径，"
+            "显式传值才开预算窗）"
+        ),
+    )
     max_rounds: int = Field(default=20, description="轮次上限")
     dataset: str | None = Field(
         default=None, description="golden 问答数据集路径（精度底座；缺省用配置内默认）"
@@ -162,11 +168,11 @@ async def tuner_run(**kwargs: Any) -> dict[str, Any]:
             args.mode,
             "--goal",
             str(args.goal_pct),
-            "--budget-minutes",
-            str(args.budget_minutes),
             "--max-rounds",
             str(args.max_rounds),
         ]
+        if args.budget_minutes is not None:
+            argv += ["--budget-minutes", str(args.budget_minutes)]
         if args.dataset:
             argv += ["--dataset", args.dataset]
         if args.npu_devices:

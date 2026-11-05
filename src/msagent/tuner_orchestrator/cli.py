@@ -87,7 +87,13 @@ def add_tuner_parser(subparsers: Any) -> None:
     )
     run_parser.add_argument("--goal", type=float, default=5.0, help="目标收益百分比")
     run_parser.add_argument(
-        "--budget-minutes", type=float, default=480.0, help="时间预算（分钟）"
+        "--budget-minutes",
+        type=float,
+        default=None,
+        help=(
+            "时间预算（分钟）；缺省不设（与 skill 模式同口径：无墙钟截断，"
+            "显式传值才开预算窗，resume 按 runs 表登记值重臂）"
+        ),
     )
     run_parser.add_argument("--max-rounds", type=int, default=20, help="轮次上限")
     run_parser.add_argument(
@@ -375,10 +381,19 @@ def _run(args: argparse.Namespace) -> int:
         if args.dry_run:
             return _dry_run(coordinator)
         console.print(f"run 目录：{run_dir}")
-        console.print(
-            f"意图：{args.mode}，目标 +{args.goal}%，预算 {args.budget_minutes} 分钟"
+        budget_text = (
+            f"{args.budget_minutes:g} 分钟" if args.budget_minutes is not None else "不设"
         )
-        deadline = time.monotonic() + args.budget_minutes * 60
+        console.print(f"意图：{args.mode}，目标 +{args.goal}%，预算 {budget_text}")
+        # 缺省不设预算（11-05 用户直令，与 skill 模式同口径：无墙钟截断）。
+        # deadline=None 时调起走裸 await——挂死防护回归 events 盯守/杀进程兜底
+        # （runner.py 挂死实录）；真要长跑无人值守，显式传值开窗或另配请求级
+        # 看门狗（skill 线启示①，挂账候选）。
+        deadline = (
+            time.monotonic() + args.budget_minutes * 60
+            if args.budget_minutes is not None
+            else None
+        )
         outcome = coordinator.run(max_ticks=args.max_ticks, deadline=deadline)
         _report_outcome(outcome, run_dir)
         # paused 与 closed/handoff 同组：它是预期操作的结果，不是失败
