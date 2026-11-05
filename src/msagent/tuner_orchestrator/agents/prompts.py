@@ -368,15 +368,27 @@ def _section_continuation(proj: StateProjection) -> list[str]:
 
     from msagent.tuner_orchestrator.coordinator import MAX_AGENT_INVOCATIONS
 
+    # invocations_used 读的是事件流，而协调器在起会话**之前**就把本次的
+    # agent_invoked 落了盘（先 append_event、后 runner(request)）——会话内的
+    # 渲染读到的 used 已含本次。旧公式 used+1/left-1 假定"不含本次"，等于把
+    # 本次双计一发（真机 1.95 r3 实锤：serial 5 事件面 attempt=2、烧完仍剩
+    # 一发，提示词却渲染"第 3 次、还剩 0、这是最后一次"，逼它提前走最后一发
+    # 的保守策略；真最后一发更会渲染出上限 3 下的"第 4 次"）。对齐后渲染的
+    # 序数＝事件里的 attempt（协调器写的就是 used+1），同一个数一个答案。
     left = max(MAX_AGENT_INVOCATIONS - proj.invocations_used, 0)
+    quota = (
+        f"这是本阶段本轮的第 {proj.invocations_used} 次调起，"
+        f"调起完本次还剩 {left} 次。"
+        if proj.invocations_used
+        else f"本阶段本轮的调起额度尚未消耗，共 {left} 次。"
+    )
     lines = [
         "## 上次调起你做到哪（会话不延续，只有这一段）",
         "",
-        f"这是本阶段本轮的第 {proj.invocations_used + 1} 次调起，"
-        f"调起完本次还剩 {max(left - 1, 0)} 次。",
+        quota,
         "",
     ]
-    if left <= 1:
+    if left <= 0:
         lines += [
             "**这是最后一次。** 本次结束后不再自动调起，流程退回人工接管。"
             "所以不要再做准备工作——用手上已有的事实提出一条能用的提案，"

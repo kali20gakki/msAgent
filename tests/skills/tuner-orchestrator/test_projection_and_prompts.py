@@ -2010,19 +2010,30 @@ def test_update_note_is_the_handoff_not_the_afterthought(tmp_path):
 
 
 def test_prompt_states_the_remaining_invocation_budget(tmp_path):
-    """剩余调起次数要给出——它是决策相关的，不说它就只能按"时间无限"安排。"""
+    """剩余调起次数要给出——它是决策相关的，不说它就只能按"时间无限"安排。
+
+    序数按"事件面已含本次"算：协调器在起会话**之前**就把本次的 agent_invoked
+    落盘，会话内的渲染读到的 used 恰是本次的序数。真机 1.95 r3 实锤：serial 5
+    事件面 attempt=2、烧完仍剩一发，旧公式 used+1 却渲染"第 3 次、还剩 0"。
+    """
     run_dir = _seed_operator_run(tmp_path)
     store = _with_invocations(run_dir, ["第一次"])
     try:
         proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
         text = render_role(proj, "operator")
-        assert "第 2 次调起" in text
+        assert "第 1 次调起" in text
+        assert "还剩 2 次" in text
     finally:
         store.close()
 
 
-def test_last_invocation_is_told_to_stop_preparing(tmp_path):
-    """只剩一次时明确要求别再做准备——宁可参数保守也要有提案。"""
+def test_second_invocation_is_not_told_it_is_the_last(tmp_path):
+    """烧到倒数第二发时不得渲染"最后一次"——旧公式双计把它提前了一发。
+
+    真机后果（1.95 r3）：serial 5 事件面 attempt=2、额度还剩一发，却被告知
+    "这是最后一次、不要再做准备工作"，于是放弃排查走保守硬提——它本来
+    还有一发可以用来验证修复。
+    """
     from msagent.tuner_orchestrator.coordinator import MAX_AGENT_INVOCATIONS
 
     run_dir = _seed_operator_run(tmp_path)
@@ -2032,8 +2043,42 @@ def test_last_invocation_is_told_to_stop_preparing(tmp_path):
     try:
         proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
         text = render_role(proj, "operator")
+        assert "这是最后一次" not in text
+        assert "第 2 次调起" in text
+        assert "还剩 1 次" in text
+    finally:
+        store.close()
+
+
+def test_last_invocation_is_told_to_stop_preparing(tmp_path):
+    """真最后一发（used=上限）明确要求别再做准备——宁可参数保守也要有提案。"""
+    from msagent.tuner_orchestrator.coordinator import MAX_AGENT_INVOCATIONS
+
+    run_dir = _seed_operator_run(tmp_path)
+    store = _with_invocations(
+        run_dir, [f"第 {i + 1} 次" for i in range(MAX_AGENT_INVOCATIONS)]
+    )
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        text = render_role(proj, "operator")
         assert "这是最后一次" in text
+        assert "还剩 0 次" in text
         assert "不要再做准备工作" in text
+    finally:
+        store.close()
+
+
+def test_fresh_round_face_states_budget_not_started(tmp_path):
+    """used=0 的交接面（b 路径人工/结转产物在场而本段未烧额度）不得渲染"第 0 次"。"""
+    run_dir = _seed_operator_run(tmp_path)
+    store = _with_invocations(run_dir, ["第一次"])
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        proj.invocations_used = 0
+        proj.restored_artifacts = ("plan.json",)
+        text = render_role(proj, "operator")
+        assert "尚未消耗" in text
+        assert "第 0 次" not in text
     finally:
         store.close()
 
