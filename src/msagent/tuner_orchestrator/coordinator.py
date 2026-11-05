@@ -233,10 +233,12 @@ def _baseline_caliber_stale(plan: dict[str, Any], scope: dict[str, Any]) -> bool
             return True
     return False
 
-# 同一阶段同一轮内允许调起 agent 的次数。**这是本控制面唯一会烧 token 的动作**，
-# 没有上限时一个反复提案被拒的 agent 能把预算耗光而毫无进展（软拒绝不计入失败，
-# 故失败计数那条护栏管不住它）。到达上限即退回人工接管。
-MAX_AGENT_INVOCATIONS = 3
+# 同一阶段同一轮内允许调起 agent 的次数上限，None＝不设上限（**默认**）。
+# 这个数当年（10 月）防的是编排器 bug 期一个反复提案被拒的 agent 把预算耗光
+# 而毫无进展（软拒绝不计入失败，失败计数护栏管不住它）。11-05 用户直令取消
+# 额度——编排器 bug 已收敛，续跑不再靠「烧完转人工」兜底，一次跑到底。
+# 机制保留：设为正整数即恢复上限（用例仍钉「阶段×轮、按代码版本分段」语义）。
+MAX_AGENT_INVOCATIONS: int | None = None
 
 # agent 结束语入账时保留的字符数。取尾部而非头部：收手的理由在最后一段，不在开头。
 AGENT_MESSAGE_CHARS = 2000
@@ -1196,7 +1198,8 @@ class Coordinator:
         ``resume`` 才会再起——而不是在一次 run 里连起到上限。理由是这是唯一会烧 token
         的动作：连起三次最坏情况是无人看着烧掉三轮，而每次 resume 之间有人看一眼交接
         提示（里面带着上一轮的被拒理由）。:data:`MAX_AGENT_INVOCATIONS` 因此是**跨
-        resume 的累计上限**，防的是反复 resume 而每次都产不出合规产物。
+        resume 的累计上限**，防的是反复 resume 而每次都产不出合规产物——默认 None
+        （11-05 用户直令不设上限，编排器一次跑到底），设正整数即恢复此护栏。
         """
         if not self.params.get("auto_agent"):
             return False
@@ -1212,7 +1215,8 @@ class Coordinator:
             return False
 
         used = self._agent_invocations(phase, round_no)
-        if used >= MAX_AGENT_INVOCATIONS:
+        # None＝不设上限（11-05 用户直令：编排器一次跑到底，不再「烧完转人工」）。
+        if MAX_AGENT_INVOCATIONS is not None and used >= MAX_AGENT_INVOCATIONS:
             # 追加而非赋值：本 tick 开头的校准处置也写在 detail 里，赋值会把它静默
             # 丢掉——"算出了诊断又扔掉"正是交接边界丢弃 27 条校验错误的同一类错误
             outcome.detail = (outcome.detail or "") + (

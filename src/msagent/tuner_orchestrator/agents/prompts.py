@@ -356,7 +356,9 @@ def _section_continuation(proj: StateProjection) -> list[str]:
     这句话，只能从头再来——**而从头再来会再花 66 步**。
 
     剩余调起次数一并给出。它是决策相关的：还剩两次可以先做准备，只剩一次就该先提一条
-    能用的提案。不告诉它，它就只能按"时间无限"来安排。
+    能用的提案。不告诉它，它就只能按"时间无限"来安排。默认不设上限（11-05 用户直令，
+    编排器一次跑到底），此时渲染的决策相关信息换成「每次调起的会话步预算」——次数
+    无限但会话不延续，agent_max_turns 才是真预算。
 
     ``MAX_AGENT_INVOCATIONS`` 用函数内 import 取：``coordinator`` 导入本模块（经
     ``registry``），模块级导入会成环。
@@ -375,20 +377,32 @@ def _section_continuation(proj: StateProjection) -> list[str]:
     # 一发，提示词却渲染"第 3 次、还剩 0、这是最后一次"，逼它提前走最后一发
     # 的保守策略；真最后一发更会渲染出上限 3 下的"第 4 次"）。对齐后渲染的
     # 序数＝事件里的 attempt（协调器写的就是 used+1），同一个数一个答案。
-    left = max(MAX_AGENT_INVOCATIONS - proj.invocations_used, 0)
-    quota = (
-        f"这是本阶段本轮的第 {proj.invocations_used} 次调起，"
-        f"调起完本次还剩 {left} 次。"
-        if proj.invocations_used
-        else f"本阶段本轮的调起额度尚未消耗，共 {left} 次。"
-    )
+    if MAX_AGENT_INVOCATIONS is None:
+        left = None
+        session_note = (
+            "调起次数不再设上限，但会话不延续——每次调起的步预算（agent_max_turns）"
+            "才是真预算，没做完的活下次只能靠这一节接续。"
+        )
+        quota = (
+            f"这是本阶段本轮的第 {proj.invocations_used} 次调起。{session_note}"
+            if proj.invocations_used
+            else f"本阶段本轮的调起次数不设上限。{session_note}"
+        )
+    else:
+        left = max(MAX_AGENT_INVOCATIONS - proj.invocations_used, 0)
+        quota = (
+            f"这是本阶段本轮的第 {proj.invocations_used} 次调起，"
+            f"调起完本次还剩 {left} 次。"
+            if proj.invocations_used
+            else f"本阶段本轮的调起额度尚未消耗，共 {left} 次。"
+        )
     lines = [
         "## 上次调起你做到哪（会话不延续，只有这一段）",
         "",
         quota,
         "",
     ]
-    if left <= 0:
+    if left is not None and left <= 0:
         lines += [
             "**这是最后一次。** 本次结束后不再自动调起，流程退回人工接管。"
             "所以不要再做准备工作——用手上已有的事实提出一条能用的提案，"

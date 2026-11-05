@@ -2009,13 +2009,18 @@ def test_update_note_is_the_handoff_not_the_afterthought(tmp_path):
         store.close()
 
 
-def test_prompt_states_the_remaining_invocation_budget(tmp_path):
+def test_prompt_states_the_remaining_invocation_budget(tmp_path, monkeypatch):
     """剩余调起次数要给出——它是决策相关的，不说它就只能按"时间无限"安排。
 
     序数按"事件面已含本次"算：协调器在起会话**之前**就把本次的 agent_invoked
     落盘，会话内的渲染读到的 used 恰是本次的序数。真机 1.95 r3 实锤：serial 5
     事件面 attempt=2、烧完仍剩一发，旧公式 used+1 却渲染"第 3 次、还剩 0"。
+    默认不设上限（11-05 用户直令一次跑到底），本用例设回 3 钉「还剩 N 次」机制；
+    None 口径由 test_uncapped_default_renders_session_budget_not_invocations 钉。
     """
+    monkeypatch.setattr(
+        "msagent.tuner_orchestrator.coordinator.MAX_AGENT_INVOCATIONS", 3
+    )
     run_dir = _seed_operator_run(tmp_path)
     store = _with_invocations(run_dir, ["第一次"])
     try:
@@ -2027,18 +2032,19 @@ def test_prompt_states_the_remaining_invocation_budget(tmp_path):
         store.close()
 
 
-def test_second_invocation_is_not_told_it_is_the_last(tmp_path):
+def test_second_invocation_is_not_told_it_is_the_last(tmp_path, monkeypatch):
     """烧到倒数第二发时不得渲染"最后一次"——旧公式双计把它提前了一发。
 
     真机后果（1.95 r3）：serial 5 事件面 attempt=2、额度还剩一发，却被告知
     "这是最后一次、不要再做准备工作"，于是放弃排查走保守硬提——它本来
-    还有一发可以用来验证修复。
+    还有一发可以用来验证修复。默认不设上限（11-05 用户直令），本用例设回 3。
     """
-    from msagent.tuner_orchestrator.coordinator import MAX_AGENT_INVOCATIONS
-
+    monkeypatch.setattr(
+        "msagent.tuner_orchestrator.coordinator.MAX_AGENT_INVOCATIONS", 3
+    )
     run_dir = _seed_operator_run(tmp_path)
     store = _with_invocations(
-        run_dir, [f"第 {i + 1} 次" for i in range(MAX_AGENT_INVOCATIONS - 1)]
+        run_dir, [f"第 {i + 1} 次" for i in range(3 - 1)]
     )
     try:
         proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
@@ -2050,13 +2056,17 @@ def test_second_invocation_is_not_told_it_is_the_last(tmp_path):
         store.close()
 
 
-def test_last_invocation_is_told_to_stop_preparing(tmp_path):
-    """真最后一发（used=上限）明确要求别再做准备——宁可参数保守也要有提案。"""
-    from msagent.tuner_orchestrator.coordinator import MAX_AGENT_INVOCATIONS
+def test_last_invocation_is_told_to_stop_preparing(tmp_path, monkeypatch):
+    """真最后一发（used=上限）明确要求别再做准备——宁可参数保守也要有提案。
 
+    默认不设上限（11-05 用户直令一次跑到底），本用例设回 3 钉「最后一次」分支。
+    """
+    monkeypatch.setattr(
+        "msagent.tuner_orchestrator.coordinator.MAX_AGENT_INVOCATIONS", 3
+    )
     run_dir = _seed_operator_run(tmp_path)
     store = _with_invocations(
-        run_dir, [f"第 {i + 1} 次" for i in range(MAX_AGENT_INVOCATIONS)]
+        run_dir, [f"第 {i + 1} 次" for i in range(3)]
     )
     try:
         proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
@@ -2068,8 +2078,14 @@ def test_last_invocation_is_told_to_stop_preparing(tmp_path):
         store.close()
 
 
-def test_fresh_round_face_states_budget_not_started(tmp_path):
-    """used=0 的交接面（b 路径人工/结转产物在场而本段未烧额度）不得渲染"第 0 次"。"""
+def test_fresh_round_face_states_budget_not_started(tmp_path, monkeypatch):
+    """used=0 的交接面（b 路径人工/结转产物在场而本段未烧额度）不得渲染"第 0 次"。
+
+    默认不设上限（11-05 用户直令），本用例设回 3 钉「尚未消耗」口径。
+    """
+    monkeypatch.setattr(
+        "msagent.tuner_orchestrator.coordinator.MAX_AGENT_INVOCATIONS", 3
+    )
     run_dir = _seed_operator_run(tmp_path)
     store = _with_invocations(run_dir, ["第一次"])
     try:
@@ -2078,6 +2094,42 @@ def test_fresh_round_face_states_budget_not_started(tmp_path):
         proj.restored_artifacts = ("plan.json",)
         text = render_role(proj, "operator")
         assert "尚未消耗" in text
+        assert "第 0 次" not in text
+    finally:
+        store.close()
+
+
+def test_uncapped_default_renders_session_budget_not_invocations(tmp_path):
+    """默认不设上限时，决策相关信息换成会话步预算——不再渲染"还剩 N 次/最后一次"。
+
+    11-05 用户直令取消调起额度（编排器一次跑到底）。次数无限但会话不延续，
+    agent 的真预算变成每次调起的步限（agent_max_turns）——不把这个说清，它
+    就只能按"时间无限"安排，与当年不告诉它剩余次数是同一种盲。
+    """
+    run_dir = _seed_operator_run(tmp_path)
+    store = _with_invocations(run_dir, ["第一次"])
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        text = render_role(proj, "operator")
+        assert "不再设上限" in text
+        assert "会话不延续" in text
+        assert "agent_max_turns" in text
+        assert "还剩" not in text
+        assert "这是最后一次" not in text
+    finally:
+        store.close()
+
+
+def test_uncapped_default_used_zero_does_not_render_ordinal(tmp_path):
+    """None 下 used=0 的交接面渲染"不设上限"口径，不渲染"第 0 次"。"""
+    run_dir = _seed_operator_run(tmp_path)
+    store = _with_invocations(run_dir, ["第一次"])
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        proj.invocations_used = 0
+        proj.restored_artifacts = ("plan.json",)
+        text = render_role(proj, "operator")
+        assert "不设上限" in text
         assert "第 0 次" not in text
     finally:
         store.close()

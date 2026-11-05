@@ -19,7 +19,6 @@ from typing import Any
 import pytest
 
 from msagent.tuner_orchestrator.coordinator import (
-    MAX_AGENT_INVOCATIONS,
     MAX_IDLE_TICKS,
     MAX_KIND_FAILURES,
     Coordinator,
@@ -3922,22 +3921,50 @@ def test_one_invocation_per_run(tmp_path):
         coordinator.close()
 
 
-def test_agent_invocations_are_capped_across_resumes(tmp_path):
+def test_agent_invocations_are_capped_across_resumes(tmp_path, monkeypatch):
     """跨 resume 的累计调起次数有上限，到顶不再自动调起。
 
     **软拒绝不计入失败**，故失败计数那条护栏管不住一个反复提案被拒的 agent——
     反复 resume 而每次都产不出合规产物时，就靠这条上限止损。
+    默认 None 不设上限（11-05 用户直令一次跑到底），本用例设回 3 钉机制；
+    默认行为由 test_agent_invocations_uncapped_by_default 双向对照。
     """
+    monkeypatch.setattr(
+        "msagent.tuner_orchestrator.coordinator.MAX_AGENT_INVOCATIONS", 3
+    )
     runner = FakeRunner(
         submissions=[("PROPOSE_ACTION", {"action_name": "bench.perf"}, [])]
     )
     coordinator = agent_coordinator(tmp_path, runner)
     try:
-        for _ in range(MAX_AGENT_INVOCATIONS + 2):  # 模拟多次 resume
+        for _ in range(3 + 2):  # 模拟多次 resume
             coordinator.tick()
         invoked = coordinator.store.events(event_type="agent_invoked")
-        assert len(invoked) == MAX_AGENT_INVOCATIONS
+        assert len(invoked) == 3
         assert "不再自动调起" in coordinator.tick().detail
+    finally:
+        coordinator.close()
+
+
+def test_agent_invocations_uncapped_by_default(tmp_path):
+    """默认 MAX_AGENT_INVOCATIONS=None：调起不设次数上限，一次跑到底。
+
+    11-05 用户直令：额度护栏当年防编排器 bug 期空烧额度，bug 收敛后取消。
+    与 capped 用例同一场景对照：None 下烧过旧上限（3 发）后第 4、5 次仍照常起，
+    且不因次数退回人工。
+    """
+    from msagent.tuner_orchestrator import coordinator as coordinator_mod
+
+    assert coordinator_mod.MAX_AGENT_INVOCATIONS is None, "默认必须是不设上限"
+    runner = FakeRunner(
+        submissions=[("PROPOSE_ACTION", {"action_name": "bench.perf"}, [])]
+    )
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        for _ in range(5):
+            outcome = coordinator.tick()
+            assert "不再自动调起" not in (outcome.detail or "")
+        assert len(coordinator.store.events(event_type="agent_invoked")) == 5
     finally:
         coordinator.close()
 
@@ -4284,12 +4311,15 @@ def test_agent_detail_does_not_clobber_the_reconcile_message(tmp_path):
         coordinator.close()
 
 
-def test_cap_message_keeps_the_reconcile_message(tmp_path):
-    """到达调起上限时同样追加，不冲掉前面的说明。"""
+def test_cap_message_keeps_the_reconcile_message(tmp_path, monkeypatch):
+    """到达调起上限时同样追加，不冲掉前面的说明（默认不设上限，本用例设回 3）。"""
+    monkeypatch.setattr(
+        "msagent.tuner_orchestrator.coordinator.MAX_AGENT_INVOCATIONS", 3
+    )
     runner = FakeRunner()
     coordinator = agent_coordinator(tmp_path, runner)
     try:
-        for _ in range(MAX_AGENT_INVOCATIONS):
+        for _ in range(3):
             coordinator.tick()
         outcome = TickOutcome(phase=pm.ATTRIBUTION, round_no=1)
         outcome.detail = "校准处置 1 个过期租约释放"
@@ -4300,36 +4330,43 @@ def test_cap_message_keeps_the_reconcile_message(tmp_path):
         coordinator.close()
 
 
-def test_cap_message_names_the_count(tmp_path):
+def test_cap_message_names_the_count(tmp_path, monkeypatch):
     """上限文案要说清"已调起几次"，不能只剩"次仍未产出"。
 
     部署侧 grep 时看到的行首像被截掉一截，实测是 grep 的问题而非文案缺字；此用例把
-    完整形态钉住，以后真缺字会变红。
+    完整形态钉住，以后真缺字会变红。默认不设上限（11-05 用户直令），本用例设回 3。
     """
+    monkeypatch.setattr(
+        "msagent.tuner_orchestrator.coordinator.MAX_AGENT_INVOCATIONS", 3
+    )
     runner = FakeRunner()
     coordinator = agent_coordinator(tmp_path, runner)
     try:
-        for _ in range(MAX_AGENT_INVOCATIONS):
+        for _ in range(3):
             coordinator.tick()
         detail = coordinator.tick().detail
-        assert f"已调起 agent {MAX_AGENT_INVOCATIONS} 次仍未产出合规产物" in detail
+        assert "已调起 agent 3 次仍未产出合规产物" in detail
         assert detail.lstrip().startswith(pm.ATTRIBUTION)
     finally:
         coordinator.close()
 
 
-def test_the_cap_counts_per_phase_and_round(tmp_path):
-    """上限按「阶段×轮」计数：换轮或换阶段都重新起算（MAX_AGENT_INVOCATIONS=3）。
+def test_the_cap_counts_per_phase_and_round(tmp_path, monkeypatch):
+    """上限按「阶段×轮」计数：换轮或换阶段都重新起算（本用例设回 3）。
 
     防的是"同一阶段同一轮里反复 resume 烧 token 而无进展"；轮次推进或阶段
     迁移本身就是进展——进展了就不该被旧账挡住。计数的过滤面与失败计数同形
-    （phase+round_no 双键），旧轮的调起不顶新轮的账。
+    （phase+round_no 双键），旧轮的调起不顶新轮的账。默认不设上限（11-05
+    用户直令一次跑到底），机制保留供设回。
     """
+    monkeypatch.setattr(
+        "msagent.tuner_orchestrator.coordinator.MAX_AGENT_INVOCATIONS", 3
+    )
     runner = FakeRunner()
     coordinator = agent_coordinator(tmp_path, runner)
     try:
         # 同阶段同轮：烧满三发
-        for _ in range(MAX_AGENT_INVOCATIONS):
+        for _ in range(3):
             assert coordinator._invoke_agent(  # noqa: SLF001
                 TickOutcome(phase=pm.ATTRIBUTION, round_no=1), pm.ATTRIBUTION, 1
             )
@@ -4555,19 +4592,21 @@ def test_auto_agent_without_a_runner_says_so(tmp_path):
         coordinator.close()
 
 
-def test_invocation_cap_explains_itself_and_points_at_the_prompt(tmp_path):
+def test_invocation_cap_explains_itself_and_points_at_the_prompt(tmp_path, monkeypatch):
     """到达调起上限时说清是上限、说清计数会按代码版本重算、给出自己驱动的办法。
 
     真机验出不说的后果：三次调起分别撞在三个已修掉的缺陷上，修完之后上限已满，
     而 resume 打出的只是一份人工交接契约——**那道闸恰好挡住了唯一能证明修对了的
-    那次运行，且挡的时候不说是因为上限**。
+    那次运行，且挡的时候不说是因为上限**。默认不设上限（11-05 用户直令），本用例
+    设回 3 钉机制语义。
     """
-    from msagent.tuner_orchestrator.coordinator import MAX_AGENT_INVOCATIONS
-
+    monkeypatch.setattr(
+        "msagent.tuner_orchestrator.coordinator.MAX_AGENT_INVOCATIONS", 3
+    )
     runner = FakeRunner()
     coordinator = agent_coordinator(tmp_path, runner)
     try:
-        for _ in range(MAX_AGENT_INVOCATIONS):
+        for _ in range(3):
             coordinator.store.append_event(
                 "agent_invoked",
                 {"role": "analyst"},
@@ -4576,7 +4615,7 @@ def test_invocation_cap_explains_itself_and_points_at_the_prompt(tmp_path):
             )
         outcome = coordinator.run(max_ticks=2)
         assert outcome.stop_reason == "handoff"
-        assert f"{MAX_AGENT_INVOCATIONS} 次" in outcome.detail
+        assert "3 次" in outcome.detail
         assert "按代码版本分段" in outcome.detail
         assert "handoff-prompt" in outcome.detail
         assert runner.requests == [], "到达上限后不该再起"
@@ -4584,19 +4623,20 @@ def test_invocation_cap_explains_itself_and_points_at_the_prompt(tmp_path):
         coordinator.close()
 
 
-def test_invocation_cap_is_scoped_to_the_code_version(tmp_path):
+def test_invocation_cap_is_scoped_to_the_code_version(tmp_path, monkeypatch):
     """换过代码后旧的调起不计入上限——否则修了缺陷也跑不起来。
 
     这与失败计数是同一条分界语义：上限要防的是"同一份代码反复调起而毫无进展"，
-    不是"代码改过之后仍按旧账计数"。
+    不是"代码改过之后仍按旧账计数"。默认不设上限（11-05 用户直令），本用例设回 3。
     """
-    from msagent.tuner_orchestrator.coordinator import MAX_AGENT_INVOCATIONS
-
+    monkeypatch.setattr(
+        "msagent.tuner_orchestrator.coordinator.MAX_AGENT_INVOCATIONS", 3
+    )
     runner = FakeRunner()
     coordinator = agent_coordinator(tmp_path, runner)
     try:
         # 分界点之前的调起：直接写一条早于本进程身份分界点的事件
-        for _ in range(MAX_AGENT_INVOCATIONS + 2):
+        for _ in range(3 + 2):
             coordinator.store._conn.execute(
                 "INSERT INTO events (run_id, ts, type, phase, round_no, payload_json)"
                 " VALUES (?,?,?,?,?,?)",
