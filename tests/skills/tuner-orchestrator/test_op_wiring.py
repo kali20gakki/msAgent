@@ -2050,6 +2050,14 @@ class FakeGitScripts(FakeScripts):
             if "rev-parse" in args:
                 return 0, f"{self.tree}/.git\n", ""
             if "status" in args:
+                # 按名问询（-- <name>）＝回退第三格判定的输入：磁盘上实存的
+                # 名字按未跟踪回放（?? <name>），与真 git 对未跟踪文件的行为
+                # 一致；整树问询回放 porcelain 预设
+                if "--" in args:
+                    name = args[args.index("--") + 1]
+                    if name and (self.tree / name).is_file():
+                        return 0, f"?? {name}\n", ""
+                    return 0, "", ""
                 return 0, self.porcelain, ""
             if args[:1] == ["apply"]:
                 if "--check" in args:

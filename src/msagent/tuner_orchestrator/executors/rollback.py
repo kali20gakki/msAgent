@@ -74,8 +74,10 @@ _VERIFY_MODES = ("full", "minimal")
 
 # 回退形态判定的编译产物后缀口径：已跟踪改动里出现任一即编译形态。与 redeploy
 # ``CLASS_PYTHON_LAYER`` 注释（「纯 .py 改动无编译产物，重启即生效」）同一事实
-# 的反面；.yaml/.toml 一类配置与 .py 同侧——重启即生效、在 maps 里同样无证据面
-_COMPILED_SUFFIXES = (".so", ".o", ".a", ".dylib", ".dll", ".pyd")
+# 的反面；.yaml/.toml 一类配置与 .py 同侧——重启即生效、在 maps 里同样无证据面。
+# 11-05 起形态口径单源化在 patch.COMPILED_SUFFIXES（redeploy 的形态分派同读它，
+# 两处必须同判据；本模块不得被 redeploy import，故常量住在 patch）
+_COMPILED_SUFFIXES = pt.COMPILED_SUFFIXES
 
 
 def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
@@ -140,10 +142,19 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 照跑照记但不参与三态合成（处置见 _verify_effective）
     python_form = not _tree_has_compiled_changes(deps, trees)
     steps["verify_form"] = "python_layer" if python_form else "compiled"
+    # 新建文件名单收获（回退矩阵第三格、真机 1.95 round-4 ROLLBACK 0024 三连
+    # 熔断）：REJECT 弧 ``_revert_round_edit`` 撤的同一份账——edit.json 的
+    # ``untracked_not_in_diff``。没有名单时 agent 暂存的新文件会卡在索引里
+    # （``checkout -- .`` 从索引落回、untracked 扫描又看不见它），复验判
+    # "仍有已跟踪改动未恢复"×3 → 熔断；有名单经 revert_tree 连索引一并摘除
+    created_by_tree = _run_created_names(deps)
     details: list[str] = []
     for tree in trees:
         restored, detail = _restore_tree(
-            deps, tree, target if tree == commit_tree else None
+            deps,
+            tree,
+            target if tree == commit_tree else None,
+            created=created_by_tree.get(str(Path(tree).resolve())),
         )
         details.append(f"{tree}：{detail}")
         if not restored:
@@ -382,19 +393,53 @@ def _tree_has_compiled_changes(deps: ExecutorDeps, trees: list[str]) -> bool:
     return False
 
 
+def _run_created_names(deps: ExecutorDeps) -> dict[str, list[str]]:
+    """出：各工作树的新建文件名单（树根→名单），全 run 各轮聚合。
+
+    源＝``round-*/tuning/*/rounds/*/edit.json`` 的 ``tree`` 与
+    ``untracked_not_in_diff`` 两键——``op.edit`` 落盘的账（主树不动索引是
+    patch 模块的纪律，新建文件只在那里被记账；REJECT 弧聚合 1..edit_round
+    各轮的同一份账再撤）。ROLLBACK 面前没有 edit_round 概念，全 run 所有轮
+    一并聚合去重：早前轮建的新文件只拿最后一轮名单会漏（REJECT 侧同一条
+    学费）。坏档跳过不炸：名单缺了的树按无名单处置，复验门兜底。
+    """
+    out: dict[str, list[str]] = {}
+    for edit_path in sorted(
+        Path(deps.run_dir).glob("round-*/tuning/*/rounds/*/edit.json")
+    ):
+        try:
+            data = json.loads(edit_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        tree = str(data.get("tree") or "")
+        if not tree:
+            continue
+        key = str(Path(tree).resolve())
+        bucket = out.setdefault(key, [])
+        for name in data.get("untracked_not_in_diff") or []:
+            text = str(name)
+            if text and text not in bucket:
+                bucket.append(text)
+    return out
+
+
 def _restore_tree(
-    deps: ExecutorDeps, tree: str, target: str | None
+    deps: ExecutorDeps, tree: str, target: str | None, *, created: list[str] | None = None
 ) -> tuple[bool, str]:
     """清一棵工作树，必要时防御性切回目标提交。
 
     入：``deps``、``tree`` 工作树、``target`` 目标提交（仅账本树携带，其余树为
-    None——它们的恢复就是丢弃工作树改动，HEAD 本就不曾动过）。出：``(是否成功,
+    None——它们的恢复就是丢弃工作树改动，HEAD 本就不曾动过）、``created`` 本
+    run 记过账的新建文件名单（收获自各轮 edit.json，见 :func:`_run_created_names`
+    ——REJECT 弧 ``_revert_round_edit`` 撤的同一份账）。出：``(是否成功,
     说明)``。``git checkout -- .`` 会丢弃该目录下全部未提交改动，而路径来自上游
-    的事实；``revert_tree`` 的主树通道（分类护栏 + 声明根核对 + 未跟踪残留如实报）
-    已经挡住"作用在了另一份东西上"，这里不另拼一套。
+    的事实；``revert_tree`` 的主树通道（分类护栏 + 声明根核对 + 未跟踪残留如实报
+    ＋按名单的索引感知删除）已经挡住"作用在了另一份东西上"，这里不另拼一套。
     """
     ok, detail = pt.revert_tree(
-        deps, tree, scope=pt.SCOPE_DECLARED_MAIN, declared_root=tree
+        deps, tree, scope=pt.SCOPE_DECLARED_MAIN, declared_root=tree, created=created
     )
     if not ok:
         return False, detail

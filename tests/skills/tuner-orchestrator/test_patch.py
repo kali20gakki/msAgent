@@ -210,6 +210,109 @@ def test_revert_main_only_deletes_files_it_was_told_it_created(deps, repo):
     assert "未动" in detail, "剩下的未跟踪文件要如实说出来，不能假装干净"
 
 
+def _porcelain(cwd: Path) -> str:
+    """入：``cwd`` git 仓。出：``git status --porcelain`` 原文（验索引态用）。"""
+    done = subprocess.run(
+        ["git", "-C", str(cwd), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return done.stdout
+
+
+# ------------------------------------------- 撤销（第三格：staged 态，11-05 刀）
+
+
+def test_revert_tree_discards_staged_new_file_with_its_index_entry(deps, repo):
+    """名单里的新文件被 agent ``git add`` 进索引（``A`` 态）＝回退矩阵第三格
+    （真机 1.95 round-4 ROLLBACK 0024 三连熔断）：``checkout -- .`` 恢复的是
+    索引版、文件就是索引内容本身→原样落回；按名单只 ``unlink`` 又留 ``AD``
+    残页（仍计入 modified）→复验永远判"仍有已跟踪改动未恢复"。须连索引一并
+    摘除——删完 porcelain 全清才算真恢复。
+    """
+    (repo / "mine.py").write_text("本轮新建\n", encoding="utf-8")
+    _git(repo, "add", "mine.py")
+    ok, detail = pt.revert_tree(
+        deps,
+        repo,
+        scope=pt.SCOPE_DECLARED_MAIN,
+        declared_root=repo,
+        created=["mine.py"],
+    )
+    assert ok, detail
+    assert not (repo / "mine.py").exists()
+    assert _porcelain(repo).strip() == "", (
+        "索引残页（AD 态）仍计入 modified——复验会判未恢复，这就是三连熔断的形状"
+    )
+    assert "连索引" in detail, "staged 摘除数要进说明：排障区分「名单没删掉」与「索引残留」"
+
+
+def test_revert_tree_keeps_staged_file_not_on_the_created_list(deps, repo):
+    """名单外的 staged 新文件一概不碰——禁宽扫的纪律覆盖索引态：名单是唯一
+    的授权面，「看起来像我建的」不算确知。它留在索引里会被回退复验按 modified
+    口径如实报出、熔断交人，而不是被这里悄悄摘掉。
+    """
+    (repo / "theirs.py").write_text("别人暂存的\n", encoding="utf-8")
+    _git(repo, "add", "theirs.py")
+    ok, detail = pt.revert_tree(
+        deps,
+        repo,
+        scope=pt.SCOPE_DECLARED_MAIN,
+        declared_root=repo,
+        created=["mine.py"],
+    )
+    assert ok, detail
+    assert (repo / "theirs.py").exists(), "不在名单里的 staged 文件必须留着"
+    assert "A" in _porcelain(repo), "staged 态原样保留（A 码），没有被顺手摘掉"
+
+
+def test_revert_tree_restores_staged_tracked_file_to_head(deps, repo):
+    """名单里的名字带 HEAD 跟踪史（agent 暂存了对已跟踪文件的改动，``M`` 态）：
+    按 ``checkout HEAD --`` 恢复提交基态——删掉一个 HEAD 认识的文件才是毁树。
+    """
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    _git(repo, "add", "kernel.py")
+    ok, detail = pt.revert_tree(
+        deps,
+        repo,
+        scope=pt.SCOPE_DECLARED_MAIN,
+        declared_root=repo,
+        created=["kernel.py"],
+    )
+    assert ok, detail
+    assert (repo / "kernel.py").read_text(encoding="utf-8") == "def f():\n    return 1\n"
+    assert _porcelain(repo).strip() == ""
+
+
+def test_revert_round_discards_staged_new_file_beyond_the_patch(deps, repo):
+    """revert_round 的名单段同款索引感知：反向应用只撤该轮 patch 的已跟踪
+    改动，名单里的 staged 新文件（不在 diff 里的那部分）连索引一并摘除。
+    """
+    (repo / "kernel.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    diff = subprocess.run(
+        ["git", "-C", str(repo), "diff"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    (repo / "extra.py").write_text("本轮新建\n", encoding="utf-8")
+    _git(repo, "add", "extra.py")
+    ok, detail = pt.revert_round(
+        deps,
+        repo,
+        diff,
+        run_dir=deps.run_dir,
+        created=["extra.py"],
+        scope=pt.SCOPE_DECLARED_MAIN,
+        declared_root=repo,
+    )
+    assert ok, detail
+    assert (repo / "kernel.py").read_text(encoding="utf-8") == "def f():\n    return 1\n"
+    assert not (repo / "extra.py").exists()
+    assert _porcelain(repo).strip() == ""
+
+
 def test_revert_linked_worktree_sweeps_clean(deps, repo, tmp_path):
     """副本上允许 ``git clean -fd``——它本来就是可丢弃的，且不需要显式声明。"""
     copy = tmp_path / "copy"

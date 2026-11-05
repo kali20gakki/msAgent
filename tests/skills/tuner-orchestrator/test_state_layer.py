@@ -779,6 +779,64 @@ def test_redeploy_result_python_layer_dispatch_still_requires_both_keys():
     assert any(e.field == "effective_verified" for e in errors)
 
 
+def test_redeploy_result_verify_form_dispatches_for_triton_python_carrier():
+    """11-05 形态/类别解耦刀（真机 1.95 round-4 REDEPLOY 熔断）：.py 载体的
+    triton kernel 与 python_layer 同属 python 形态——``verify_form`` 给出即按
+    形态分派合成键集，maps 层照记 False 但不参与合取；类别字段是 triton_kernel
+    也不拦（形态字段优先，写读同判据、单源移到形态字段）。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_redeploy_result(
+        _redeploy_payload(
+            redeploy_class="triton_kernel",
+            verify_form="python_layer",
+            verification={
+                "binary_mtime_ok": True,
+                "maps_path_ok": False,
+                "no_jit_fallback": True,
+            },
+        ),
+        path="round-3/redeploy_result.json",
+        round_no=3,
+    )
+    assert errors == []
+
+
+def test_redeploy_result_compiled_form_overrides_python_layer_class():
+    """形态优先于类别：``verify_form=compiled`` 时即便 ``redeploy_class`` 是
+    python_layer 也按三键合取——maps=False 的产物被拒（该形态下有编译载体、
+    maps 是有效证据层，两键过门不能再自称生效）。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_redeploy_result(
+        _redeploy_payload(
+            redeploy_class="python_layer",
+            verify_form="compiled",
+            verification={
+                "binary_mtime_ok": True,
+                "maps_path_ok": False,
+                "no_jit_fallback": True,
+            },
+        ),
+        path="round-3/redeploy_result.json",
+        round_no=3,
+    )
+    assert any(e.field == "effective_verified" for e in errors)
+
+
+def test_redeploy_result_rejects_verify_form_outside_vocab():
+    """``verify_form`` 是封闭词表（python_layer/compiled）：写错值当场报字段
+    错，而不是静默按缺省分派——拼错的形态字段会把 maps 面悄悄摘掉或放水。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_redeploy_result(
+        _redeploy_payload(verify_form="python-layr"),
+        path="round-3/redeploy_result.json",
+        round_no=3,
+    )
+    assert any(e.field == "verify_form" for e in errors)
+
+
 def test_redeploy_result_requires_rollback_path():
     """回退路径必填：回灌前就须备好回退手段，否则负收益轮回不到上一生效态。"""
     from msagent.tuner_orchestrator.state import schema

@@ -654,6 +654,25 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                      "steps": [item["step"] for item in steps]},
         )
 
+    # 生效证据面按**形态**分派、部署步序仍按**类别**走（11-05 刀：形态与类别
+    # 解耦）。真机 1.95 round-4 REDEPLOY 熔断的判读根因：triton kernel 的载体
+    # 是 .py——旧判据只认类别，CLASS_TRITON_KERNEL 恒跑三键合取，而 maps 与
+    # JIT 缓存扫描对 .py 载体结构性测不到（maps 对纯 .py True/False 都不构成
+    # 证据＝17 裁 c1 同一条根；缓存路径按 kernel 函数名落盘、扫描按算子名
+    # 过滤，冒烟单请求也不保证触到该 kernel）——结构性零证据被合取成"未生效"。
+    # 判据＝类别声明 × 树面事实：python_layer 类别即声明 .py 载体（c1 裁定
+    # 原样保留）；triton 的类别声明不含载体形态，按已跟踪改动有无编译产物
+    # 后缀判（与 rollback 形态判定同一份 COMPILED_SUFFIXES 口径——回退面、
+    # 回灌面同判据）；csrc 的载体即编译产物，恒编译形态。带编译载体则三层
+    # 照旧——分派不是放水，有 .so 就有 maps 证据面
+    compiled_present = any(
+        Path(name).suffix.lower() in pt.COMPILED_SUFFIXES for name in status.modified
+    )
+    python_form = cls == CLASS_PYTHON_LAYER or (
+        cls == CLASS_TRITON_KERNEL and not compiled_present
+    )
+    verify_form = "python_layer" if python_form else "compiled"
+
     # 步骤 2（triton）：清 JIT 缓存
     if cls == CLASS_TRITON_KERNEL:
         result = deps.scripts.run(
@@ -746,18 +765,26 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     notes.append(smoke_note)
 
     # 第一层 binary_mtime_ok：生效载体新鲜。逐类各有一条独立证据：triton 查
-    # JIT 缓存新条目；csrc 查仓内构建目录与包内 op_impl 的新文件；python 无
-    # 编译产物，以"服务进程是回灌之后新起的"为证。
+    # JIT 缓存新条目；csrc 查仓内构建目录与包内 op_impl 的新文件；python 形态
+    # 无编译产物，以"服务进程是回灌之后新起的"为证。
     binaries: list[dict[str, Any]] = []
     pkg_dir = _vllm_ascend_pkg_dir(deps, resolved)
-    if cls == CLASS_PYTHON_LAYER:
+    if python_form:
         verification["binary_mtime_ok"] = bool(handle.pid) and (
             old_pid is None or handle.pid != old_pid
         )
-        notes.append(
-            "python 层无编译产物：以服务进程为回灌后新起为该层证据"
-            f"（old_pid={old_pid} → new_pid={handle.pid}）"
-        )
+        if cls == CLASS_TRITON_KERNEL:
+            notes.append(
+                "triton 改动为 .py 载体（python 形态）：以服务进程为回灌后新起为"
+                f"该层证据（old_pid={old_pid} → new_pid={handle.pid}）；JIT 缓存新"
+                "条目扫描对该形态不适用——缓存路径按 kernel 函数名落盘、扫描按算"
+                "子名过滤，冒烟单请求也不保证触到该 kernel，结构性扫不到＝零证据"
+            )
+        else:
+            notes.append(
+                "python 层无编译产物：以服务进程为回灌后新起为该层证据"
+                f"（old_pid={old_pid} → new_pid={handle.pid}）"
+            )
     else:
         if cls == CLASS_TRITON_KERNEL:
             roots = _triton_cache_dirs()
@@ -783,19 +810,20 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             binaries.append(entry)
 
     # 第二层 maps_path_ok：/proc/<pid>/maps 指向本 run 的实现（包目录或源码仓）。
-    # python_layer 例外（27B r002 redeploy-0025 实锤、17 裁 c1）：纯 .py 不经
-    # mmap，「新 .py 生效」这个事实在 maps 里没有证据面——期望片段给出后 maps
-    # 可读而片段结构性永不出现，fail＝「结构性测不到」混进「测到没有」
-    # （maps_layer 的 unavailable 只覆盖 maps 读不到/期望空两种）。该形态生效
-    # 机制全在重启里（classify 注释自证），重启被 binary 层证实、响应被冒烟
-    # （第三层载体）证实——maps 层对它 True/False 都不构成证据＝结构性噪声层。
-    # 载荷照记 False（三键必落布尔契约不动、审计面可见），note 写明「不适用」
-    # 非未通过，合成键集在下方按类别分派时摘除它——与 binary 层 :783-790 的
-    # python 形态适配同一条纪律：按形态换证据面，不是少验
-    if cls == CLASS_PYTHON_LAYER:
+    # python 形态例外（27B r002 redeploy-0025 实锤、17 裁 c1；11-05 起
+    # triton 的 .py 载体同入）：纯 .py 不经 mmap，「新 .py 生效」这个事实在
+    # maps 里没有证据面——期望片段给出后 maps 可读而片段结构性永不出现，
+    # fail＝「结构性测不到」混进「测到没有」（maps_layer 的 unavailable 只
+    # 覆盖 maps 读不到/期望空两种）。该形态生效机制全在重启里（classify 注释
+    # 自证），重启被 binary 层证实、响应被冒烟（第三层载体）证实——maps 层对
+    # 它 True/False 都不构成证据＝结构性噪声层。载荷照记 False（三键必落布尔
+    # 契约不动、审计面可见），note 写明「不适用」非未通过，合成键集在下方
+    # 按形态分派时摘除它——与 binary 层的 python 形态适配同一条纪律：按形态
+    # 换证据面，不是少验
+    if python_form:
         verification["maps_path_ok"] = False
         notes.append(
-            "python 层无 maps 证据面：纯 .py 不经 mmap，该层对本形态不适用"
+            "python 形态无 maps 证据面：纯 .py 载体不经 mmap，该层对本形态不适用"
             f"（pkg_dir={pkg_dir or '未解析'}，repo={repo}）——生效证据＝"
             "binary 层进程新起＋冒烟响应"
         )
@@ -805,13 +833,14 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
         notes.append(f"maps 检查（期望含 {pkg_dir or repo}）：{maps_note}")
 
-    # 合成键集按类别分派：python_layer 的生效证据链＝binary（进程新起）＋
-    # 冒烟（无回退），maps 面不参与合取；其余类别三键照旧。schema 的
-    # effective_verified 自洽校验按产物内 redeploy_class 同款分派（手写产物
-    # 缺该键保守退回三键合取）——写侧与校验侧同判据，单源在类别字段
+    # 合成键集按形态分派：python 形态的生效证据链＝binary（进程新起）＋冒烟
+    # （无回退），maps 面不参与合取；编译形态三键照旧。schema 的
+    # effective_verified 自洽校验按产物内 verify_form 同款分派（手写产物缺该键
+    # 时按 redeploy_class、再缺保守退回三键合取）——写侧与校验侧同判据，
+    # 单源在形态字段
     verify_keys = (
         ("binary_mtime_ok", "no_jit_fallback")
-        if cls == CLASS_PYTHON_LAYER
+        if python_form
         else ("binary_mtime_ok", "maps_path_ok", "no_jit_fallback")
     )
     effective_verified = all(
@@ -837,6 +866,7 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "verification": verification,
         "producer": "executor",
         "redeploy_class": cls,
+        "verify_form": verify_form,
         "repo": repo,
         "commit": observed.get("commit"),
         "diff_sha256": observed.get("diff_sha256"),
@@ -881,6 +911,7 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         ],
         metrics={
             "redeploy_class": cls,
+            "verify_form": verify_form,
             "effective_verified": effective_verified,
             **verification,
         },

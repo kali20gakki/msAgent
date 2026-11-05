@@ -98,6 +98,13 @@ PYTHON_LAYER_VERIFY_KEYS = (
     "no_jit_fallback",
 )
 
+# 生效证据面**形态**词表（11-05 回退/redeploy 修刀：形态与类别解耦）：
+# ``python_layer``＝纯 .py 载体（python_layer 类、与 .py 载体的 triton kernel
+# ——maps 层结构性测不到，两键合取）；``compiled``＝编译载体（三键照旧）。
+# 执行器写侧 payload 必落 ``verify_form``；校验读序＝verify_form →
+# ``redeploy_class``（17 裁 c1 既有面、手写产物兼容）→ 双缺保守三键
+VERIFY_FORM_VALUES = ("python_layer", "compiled")
+
 
 def _check_vocab_field(
     value: Any,
@@ -724,17 +731,31 @@ def validate_redeploy_result(
             _check_bool(
                 verification, key, path=path, prefix="verification.", errors=errors
             )
-        # 自洽校验的键集按产物内类别分派（17 裁 c1 修正）：python_layer 的
-        # maps 层是结构性噪声（载荷如实 False），合取只看另两键——否则该形态
-        # 两键过门 effective_verified=True 必被这里的单向校验当场拒掉
-        # （「自述生效验证通过，但 verification 的 ['maps_path_ok'] 未通过」）。
-        # 类别字段优先读产物内 ``redeploy_class``（执行器写侧 payload 必落）；
-        # 手写产物缺该键时保守退回三键合取＝手写面行为零变化
-        verify_keys = (
-            PYTHON_LAYER_VERIFY_KEYS
-            if str(data.get("redeploy_class") or "").strip()
+        # 自洽校验的键集按产物内**形态**分派（17 裁 c1 的类别分派推广：
+        # python_layer 类与 .py 载体的 triton kernel 同属 python 形态——maps
+        # 层是结构性噪声、载荷如实 False，合取只看另两键，否则该形态两键
+        # 过门 effective_verified=True 必被这里的单向校验当场拒掉）。读序：
+        # ``verify_form``（11-05 起执行器写侧必落；给出即优先，类别与形态
+        # 不一致时以形态为准）→ 缺该键按 ``redeploy_class``（c1 既有面、
+        # 手写产物兼容）→ 双缺保守退回三键合取＝手写面行为零变化
+        form_raw = data.get("verify_form")
+        if form_raw is not None and str(form_raw).strip() not in VERIFY_FORM_VALUES:
+            errors.append(
+                FieldError(
+                    path,
+                    "verify_form",
+                    f"值 {form_raw!r} 不在词表 {list(VERIFY_FORM_VALUES)} 内",
+                )
+            )
+        form = str(form_raw or "").strip()
+        python_shape = (
+            form == PYTHON_LAYER_REDEPLOY_CLASS
+            if form
+            else str(data.get("redeploy_class") or "").strip()
             == PYTHON_LAYER_REDEPLOY_CLASS
-            else REDEPLOY_VERIFICATION_KEYS
+        )
+        verify_keys = (
+            PYTHON_LAYER_VERIFY_KEYS if python_shape else REDEPLOY_VERIFICATION_KEYS
         )
         all_ok = all(verification.get(key) is True for key in verify_keys)
         if data.get("effective_verified") is True and not all_ok:

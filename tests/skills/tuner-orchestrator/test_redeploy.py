@@ -511,6 +511,7 @@ def test_python_layer_end_to_end_writes_verified_result(tmp_path, repo):
     )
     assert payload["applied"] is True
     assert payload["redeploy_class"] == rd.CLASS_PYTHON_LAYER
+    assert payload["verify_form"] == "python_layer"
     assert payload["effective_verified"] is True
     assert payload["verification"] == {
         "binary_mtime_ok": True,
@@ -631,6 +632,70 @@ def test_triton_auto_path_passes_cache_clean_command(tmp_path, repo, monkeypatch
     assert any(
         "check_triton_cache.py" in " ".join(cmd) and "--clean" in cmd for cmd in records
     )
+
+
+def test_triton_python_form_dispatches_verification_like_python_layer(tmp_path, repo):
+    """triton kernel 的载体是 .py（真机 1.95 round-4 REDEPLOY 三连熔断的判读
+    根因，11-05 形态/类别解耦刀）：**部署步序仍按类别走**（清 JIT 缓存照做——
+    旧缓存会挡重新编译），**生效证据面按形态走**——maps 对纯 .py True/False
+    都不构成证据（17 裁 c1 同一条根）、JIT 缓存扫描按算子名过滤而缓存路径按
+    kernel 函数名落盘，结构上都测不到；与 python_layer 同款两键合取，
+    effective_verified 可为真，产物过同一把 schema 尺（尺按 verify_form 分派）。
+    """
+    deps, service = _auto_deps(tmp_path, repo)
+    write_fixtures(deps.run_dir, repo, source="vllm-ascend", dsl="triton")
+    result = run_execute(deps)
+    assert result.ok, result.error
+    assert service.start_count == 1
+    payload = json.loads(
+        (deps.run_dir / "round-1" / "redeploy_result.json").read_text(encoding="utf-8")
+    )
+    assert payload["redeploy_class"] == rd.CLASS_TRITON_KERNEL
+    assert payload["verify_form"] == "python_layer"
+    assert payload["effective_verified"] is True
+    assert payload["verification"] == {
+        "binary_mtime_ok": True,
+        "maps_path_ok": False,
+        "no_jit_fallback": True,
+    }
+    assert result.metrics["verify_form"] == "python_layer"
+    log = (deps.run_dir / "round-1" / "redeploy.log").read_text(encoding="utf-8")
+    assert "check_triton_cache.py" in log, "部署步序仍按类别：清 JIT 缓存照做"
+    assert "JIT 缓存新条目扫描对该形态不适用" in log, (
+        "不适用要写明原因，不能混进「测到没有」"
+    )
+    from msagent.tuner_orchestrator.state.schema import validate_redeploy_result
+
+    errors, _ = validate_redeploy_result(
+        payload, path="round-1/redeploy_result.json", round_no=1
+    )
+    assert errors == []
+
+
+def test_triton_compiled_form_keeps_three_layer_evidence(tmp_path, repo, monkeypatch):
+    """triton 形态树改动带编译产物（.py 之外还改了 .so）：形态判 compiled、
+    证据面仍是三层——maps 与 JIT 缓存新条目扫描照旧参与合取。分派不是放水：
+    有编译载体就有 maps 证据面。
+    """
+    (repo / "kernel.so").write_bytes(b"\x00\x01")
+    _git(repo, "add", "kernel.so")
+    _git(repo, "commit", "-qm", "so base", "--", "kernel.so")
+    (repo / "kernel.so").write_bytes(b"\x00\x02")
+    monkeypatch.setattr(rd, "_maps_contains", lambda pid, subs: (True, "fake maps"))
+    monkeypatch.setattr(
+        rd, "_fresh_files", lambda roots, op, ts: [Path("/cache/demo_kernel.cce")]
+    )
+    deps, _ = _auto_deps(tmp_path, repo)
+    write_fixtures(deps.run_dir, repo, source="vllm-ascend", dsl="triton")
+    result = run_execute(deps)
+    assert result.ok, result.error
+    payload = json.loads(
+        (deps.run_dir / "round-1" / "redeploy_result.json").read_text(encoding="utf-8")
+    )
+    assert payload["redeploy_class"] == rd.CLASS_TRITON_KERNEL
+    assert payload["verify_form"] == "compiled"
+    assert payload["verification"]["maps_path_ok"] is True
+    assert payload["effective_verified"] is True
 
 
 # ---------------------------------------------------------------- 观测小件

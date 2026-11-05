@@ -407,3 +407,61 @@ def test_rollback_verifies_without_an_injected_probe(tmp_path):
     # 门禁的两个输入此前无产出方，ROLLBACK 因此走不出去；现在由执行器如实给出
     assert result.metrics["rollback_executed"] is True
     assert "rollback_verified" in result.metrics
+
+
+def test_rollback_discards_staged_new_files_via_the_created_ledger(tmp_path):
+    """回退矩阵第三格（真机 1.95 round-4 ROLLBACK 0024 三连熔断、qwen 取证）：
+    agent 把新建文件 ``git add`` 进索引——``checkout -- .`` 会从索引把它落回
+    来、untracked 扫描又看不见，复验三连判"仍有已跟踪改动未恢复"→熔断。修法
+    ＝rollback 从各轮 edit.json 收获新建名单（REJECT 弧 ``_revert_round_edit``
+    撤的同一份账）交给 ``revert_tree`` 连索引一并摘除。
+    """
+    from msagent.tuner_orchestrator.executors import rollback
+    from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+    from msagent.tuner_orchestrator.tasks.model import RunnerContext, Task
+
+    repo = git_repo(tmp_path)
+    if repo is None:
+        return
+    commit = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    ).stdout.strip()
+    run_dir, _ = run_dir_with_state(tmp_path, repo=str(repo), commit=commit)
+
+    # agent 在主树上新建并暂存（A 态）——edit.json 记的账就是名单源
+    (repo / "gdn_rearrange.py").write_text("new\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "gdn_rearrange.py"],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    edit_dir = run_dir / "round-1" / "tuning" / "gdn" / "rounds" / "1"
+    edit_dir.mkdir(parents=True)
+    (edit_dir / "edit.json").write_text(
+        json.dumps({"tree": str(repo), "untracked_not_in_diff": ["gdn_rearrange.py"]}),
+        encoding="utf-8",
+    )
+
+    task = Task(
+        task_id="rb2",
+        kind="rollback.execute",
+        params={"repo_dir": str(repo), "restart_service": False},
+    )
+    deps = ExecutorDeps(run_dir=run_dir, http_post=lambda url, timeout: 200)
+    result = rollback.execute(RunnerContext(task=task, run_dir=run_dir), deps)
+    assert result.ok, result.error
+    assert result.metrics["rollback_verified"] is True
+    assert not (repo / "gdn_rearrange.py").exists()
+    porcelain = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    ).stdout
+    assert porcelain.strip() == "", (
+        f"索引残页会让复验永远判未恢复（三连熔断的形状）：{porcelain!r}"
+    )
