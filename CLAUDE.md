@@ -51,7 +51,7 @@ launch 发车 → ATTRIBUTION 热点归因（候选排序）→ 选型（用户�
 ## 4. 验证 SOP（所有验证面）
 
 **代码面**：
-- 新用例 + 全量回归（当前全量基线 3050 passed）；Windows 预存败**逐名一致＝零新增**才可豁免（storage_layout 5 败系预存）；ruff 预存错不修（bf7f99a 定谳，新码面零差即可）；修 bug 须配双向对照用例（防 expected 构造错误型——修前任何正确实现都 fail 的 bug，修复用例要两个方向都验证）。
+- 新用例 + 全量回归（当前全量基线 3084 passed，口径 `--ignore=tests/whl_validator`——该目录采集错系环境预存、validator_core 不在 venv，stash 实证与码面无关）；Windows 预存败**逐名一致＝零新增**才可豁免（storage_layout 家族系预存、历史 4↔5 摆动）；ruff 预存错不修（bf7f99a 定谳，新码面零差即可）；修 bug 须配双向对照用例（防 expected 构造错误型——修前任何正确实现都 fail 的 bug，修复用例要两个方向都验证）。
 
 **commit 面验收制**（11-02 拍板即时生效）：
 - 落码毕自 commit＋push 报 hash；验证方验 **commit 面**（不验工作区）；报数错位要认账重走。
@@ -100,6 +100,7 @@ launch 发车 → ATTRIBUTION 热点归因（候选排序）→ 选型（用户�
 
 | commit | 刀 | 状态 |
 |---|---|---|
+| 746c713 | 预算缺省不设（`--budget-minutes` 默认 480→None）：cli 旗标/handler 打印与 deadline 计算加 None 守卫＋facade 词表同口径（argv 按需追加，与 dataset 同型）＋docs/tuner/tuner_stop_conditions.md 两行同步＋用例 4 新（intent 两层 None／dispatch 无预算→deadline=None／显式 60→会话窗区间／facade 缺省不带旗标）。来历＝11-05 用户直令「skill 模式没有我们也不该有、至少默认不该有」（skill 线 yk run 17h57m 无墙钟截断实证）；**存量 run 存储预算不受影响**（resume 按登记值重臂、本 run 120min 系 launch 显式传值）；缺省关时挂死回归「零事件零日志」形态，兜底＝events 盯守/杀进程（请求级看门狗＝skill 线启示①挂账候选） | 自落、全量 3084/4 storage_layout 预存败零新增（族内历史 4↔5 摆动；whl_validator 采集错经 stash 实证系树面预存、全量口径 --ignore=tests/whl_validator）、ruff 四文件零差；**装机排下个停泊窗**（mid-run 勿装机，A 线 live） |
 | cb67879 | 调起额度取消（MAX_AGENT_INVOCATIONS 默认 None、机制保留设整数即恢复）：coordinator 检查点 None 守卫＋prompts 额度节「调起次数不设上限、会话步预算才是真预算」渲染＋机制用例 monkeypatch 钉 3＋None 默认双向对照 3 新例；来历＝10 月编排器 bug 期防「反复提案被拒的 agent 空烧额度」止损护栏，11-05 用户直令一次跑到底、不再靠「烧完转人工」兜底；外层 docs/tuner/tuner_stop_conditions.md 三行同步 | 17 自落、全量 3079/5 预存败零新增（storage_layout 家族逐名一致）、ruff 四文件零差；**11-05 装机毕（1.95 A 线停泊窗，树 checkout 64a932e＋uv tool --force 重装，双面 HIT 核对过；resume24 误走 uv-tool 面随 resume25 code_change 2b8d→0452537 纠正）** |
 | 1be27b9 | AT-4 判死禁令进 agent 初始视野：StateProjection 增 readmission_banned（project() 逐 op **复用门禁 readmission_ban_reason 单源取禁令**、豁免口径不分叉）＋_section_facts 渲染禁令清单与硬禁规则（豁免外拒因无论占比/新证据 select 必被门拒、池条目 selection_rationale 系历史记录不构成复活依据、翻案只能开新 run；role/handoff 两面共用；有 selected 时结转池节不渲染而禁令清单仍在场）。动因：1.95 r2-r3 三波复活各烧一场调起额度（判死信息不在初始视野＝「证据不在渲染面＝不存在」家族） | 17 自落、全量 3075/4 预存败零新增；**装机毕＋resume22 起跑**（1.95 A 线、code-id 36300583c6ed4a70）；刀真机首验点＝新段 operator 事实节带禁令清单 |
 | d73700e | A 线自环空转双刀：select 提案门核 AT-4 禁令（拒文教育「换候选重新归因」）＋coordinator 自环重入护网。真机 1.95 r2：判死候选结转标 exhausted 后 schema 合法无 selected、analyst 判「件已齐」零提案烧额度 | 17 自落、装机毕（b6f30f47 段）；serial 4/5 教育闭环真机兑现（serial 5 消化三重指路选 MatMulV3 过门） |
