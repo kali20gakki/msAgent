@@ -6,6 +6,10 @@
 agent 用本脚本解析，免去每轮对话重复输入。
 
 优先级：对话中用户明确给出的值 > e2e_config.yaml > 本脚本默认值。
+冒烟口径照妖镜：max_rounds < 3 / no_gain_rounds < 2 / perf_rounds < 3 /
+num_prompts < 64 / window_seconds < 30 会告警（stderr + resolved JSON 的
+warnings 字段）——0.5B 冒烟配置被逐字复制到正式 run 的血统（1.95/115 实锤：
+max_rounds: 1 值熄火、run 在首个 E2E 判定轮即收口）靠这面镜子在源头照出。
 
 配置段：
   顶层字段     模型路径/卡号/端口/serve 参数（B–C 阶段消费）
@@ -150,6 +154,16 @@ DEFAULT_PROFILING_ARGS = {
 
 FREE_CARD_THRESHOLD_MB = 8192  # HBM 占用低于此值视为空闲卡
 
+# 告警双通道（11-06 刀）：stderr（人在终端能看见）之外，落进 resolved JSON 的
+# warnings 字段——编排器模式下本脚本由 env.resolve 机器派发，stderr 无人读，
+# 告警必须随产物落盘才能被复盘面看到。main() 入口清空（幂等，重复调用不累积）。
+WARNINGS: list[str] = []
+
+
+def _warn(msg: str) -> None:
+    WARNINGS.append(msg)
+    print(f"[WARN] {msg}", file=sys.stderr)
+
 
 def _merge_section(raw: dict, key: str, defaults: dict) -> tuple[dict, str]:
     """合并嵌套配置段：yaml 覆盖默认值，返回 (merged, source)。"""
@@ -169,6 +183,18 @@ def _validate_tuning(tuning: dict) -> None:
     if tuning["max_rounds"] < 1:
         print("[ERROR] tuning.max_rounds 必须 ≥ 1", file=sys.stderr)
         sys.exit(1)
+    # 冒烟口径照妖镜（11-06 刀）：0.5B 冒烟的 max_rounds: 1 被逐字复制进 27B/30B
+    # 正式配置（1.95/115 两机七份 yaml 实锤），run 在首个 E2E 判定轮即 stop_max_rounds
+    # 收口、机制未穷尽即关账。只照不拦：冒烟本身是合法用途，拦了连冒烟都跑不了
+    if tuning["max_rounds"] < 3:
+        _warn(f"tuning.max_rounds={tuning['max_rounds']} < 3：冒烟口径——E2E 判定轮"
+              f"1-2 轮即触发 stop_max_rounds 收口，多机制候选未穷尽即关账。"
+              f"正式 run 推荐 ≥3（脚本默认 10）；编排器 launch 的 --max-rounds 显式值"
+              f"优先于本段（三层解析），冒烟值要两处一起清")
+    if tuning["no_gain_rounds"] < 2:
+        _warn(f"tuning.no_gain_rounds={tuning['no_gain_rounds']} < 2：单轮无增益即触发"
+              f"stop_no_gain 收口——量具噪声带内的真收益没有翻本轮。"
+              f"正式 run 推荐 ≥2（脚本默认 3）")
     if tuning["no_gain_pct"] <= 0:
         print("[ERROR] tuning.no_gain_pct 必须 > 0", file=sys.stderr)
         sys.exit(1)
@@ -227,12 +253,11 @@ def _validate_bench(bench: dict) -> None:
         print("[ERROR] bench.num_prompts / bench.perf_rounds 必须 ≥ 1", file=sys.stderr)
         sys.exit(1)
     if bench["perf_rounds"] < 3:
-        print(f"[WARN] bench.perf_rounds={bench['perf_rounds']} < 3："
-              f"中位数口径要求 ≥3 轮，Q 阶段对比噪声控制会变弱", file=sys.stderr)
+        _warn(f"bench.perf_rounds={bench['perf_rounds']} < 3："
+              f"中位数口径要求 ≥3 轮，Q 阶段对比噪声控制会变弱")
     if bench["num_prompts"] < 64:
-        print(f"[WARN] bench.num_prompts={bench['num_prompts']} < 64："
-              f"golden 一致率置信区间过宽（n=32 时约 ±14pp），精度判定可靠性下降",
-              file=sys.stderr)
+        _warn(f"bench.num_prompts={bench['num_prompts']} < 64："
+              f"golden 一致率置信区间过宽（n=32 时约 ±14pp），精度判定可靠性下降")
 
 
 def _validate_profiling(profiling: dict) -> None:
@@ -242,7 +267,7 @@ def _validate_profiling(profiling: dict) -> None:
               f"e2e-perf-benchmark.md §3.1）", file=sys.stderr)
         sys.exit(1)
     if w < 30:
-        print(f"[WARN] profiling.window_seconds={w} < 30：样本可能不足，推荐 30–120", file=sys.stderr)
+        _warn(f"profiling.window_seconds={w} < 30：样本可能不足，推荐 30–120")
     loads = profiling.get("loads") or []
     if not loads or not isinstance(loads, list):
         print("[ERROR] profiling.loads 必须是非空列表（至少覆盖 decode 型与 prefill 型）",
@@ -336,6 +361,7 @@ def main() -> int:
     parser.add_argument("--output", default=None, help="resolved JSON 落盘路径（默认只打 stdout）")
     args = parser.parse_args()
 
+    WARNINGS.clear()  # 模块级收集器幂等（重复调用/测试同进程多跑不累积）
     raw = load_yaml(Path(args.config))
     source = {k: ("file" if k in raw else "default") for k in DEFAULTS}
 
@@ -437,6 +463,10 @@ def main() -> int:
                          "tuning": tuning_src,
                          "bench": bench_src,
                          "profiling": profiling_src},
+        # 冒烟口径/弱口径告警（11-06 刀）：stderr 之外的机器可见面——编排器
+        # env.resolve 机器派发时无人盯终端，告警必须随产物落盘。空清单＝已检查、
+        # 无告警（与「旧 resolver 无此字段」可区分）
+        "warnings": list(WARNINGS),
     }
 
     text = json.dumps(resolved, indent=2, ensure_ascii=False)

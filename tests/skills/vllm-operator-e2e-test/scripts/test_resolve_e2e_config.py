@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""resolve_e2e_config.py 冒烟口径照妖镜测试（11-06 刀）。
+
+钉的案子：0.5B 冒烟的 max_rounds: 1 / no_gain_rounds: 1 被逐字复制进 27B/30B
+正式配置（1.95/115 两机七份 yaml 实锤），run 在首个 E2E 判定轮即 stop_max_rounds
+收口、机制未穷尽即关账——而旧告警只打 stderr，编排器 env.resolve 机器派发时
+无人读，冒烟值静默生效。修法＝告警进 resolved JSON 的 warnings 字段。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(
+    0,
+    str(
+        Path(__file__).resolve().parents[4]
+        / "skills"
+        / "tuner"
+        / "vllm-operator-e2e-test"
+        / "scripts"
+    ),
+)
+
+from resolve_e2e_config import main  # noqa: E402
+
+
+def _run_resolve(monkeypatch, tmp_path: Path, tuning_yaml: str) -> dict:
+    """跑脚本主入口，出 resolved JSON 内容（warnings 字段是断言对象）。"""
+    model = tmp_path / "model"
+    model.mkdir(exist_ok=True)
+    cfg = tmp_path / "e2e_config.yaml"
+    cfg.write_text(
+        f"model_path: {model}\nnpu_devices: \"0,1\"\nport: 8123\n{tuning_yaml}",
+        encoding="utf-8",
+    )
+    out = tmp_path / "resolved.json"
+    monkeypatch.setattr(
+        sys, "argv",
+        ["resolve_e2e_config.py", "--config", str(cfg), "--output", str(out)],
+    )
+    assert main() == 0
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+def test_smoke_tuning_caliber_lands_in_warnings(monkeypatch, tmp_path):
+    """1.95/115 实锤形态（max_rounds: 1 / no_gain_rounds: 1）→ 两条告警进 warnings。
+
+    修前告警只打 stderr：编排器机器派发无人读，冒烟值静默生效到收口。"""
+    resolved = _run_resolve(
+        monkeypatch, tmp_path,
+        "tuning:\n  max_rounds: 1\n  no_gain_rounds: 1\n",
+    )
+    warnings = resolved["warnings"]
+    assert any("tuning.max_rounds=1 < 3" in w for w in warnings), warnings
+    assert any("tuning.no_gain_rounds=1 < 2" in w for w in warnings), warnings
+    # 告警里带修法指向（三层解析提醒：编排器 launch 旗标要一起清）
+    assert any("--max-rounds" in w for w in warnings), warnings
+
+
+def test_production_caliber_warns_nothing_and_idempotent(monkeypatch, tmp_path):
+    """正式口径 → warnings 为空清单（键在场，与「旧 resolver 无此字段」可区分）；
+    同进程先跑一次冒烟再跑正式，收集器不累积（main 入口清空的钉子）。"""
+    smoke = _run_resolve(
+        monkeypatch, tmp_path,
+        "tuning:\n  max_rounds: 1\n  no_gain_rounds: 1\n",
+    )
+    assert smoke["warnings"], "冒烟形态应有告警（前置）"
+    production = _run_resolve(
+        monkeypatch, tmp_path,
+        "tuning:\n  max_rounds: 20\n  no_gain_rounds: 3\n",
+    )
+    assert production["warnings"] == []
+
+
+def test_existing_stderr_warns_now_collected(monkeypatch, tmp_path):
+    """旧告警（bench/perfiling 族）经 _warn 改造后同样落 warnings——不丢失。"""
+    resolved = _run_resolve(
+        monkeypatch, tmp_path,
+        "bench:\n  perf_rounds: 2\n  num_prompts: 32\n"
+        "profiling:\n  window_seconds: 10\n",
+    )
+    warnings = resolved["warnings"]
+    assert any("bench.perf_rounds=2 < 3" in w for w in warnings), warnings
+    assert any("bench.num_prompts=32 < 64" in w for w in warnings), warnings
+    assert any("profiling.window_seconds=10 < 30" in w for w in warnings), warnings
+
+
+def test_defaults_are_production_caliber(monkeypatch, tmp_path):
+    """不配 tuning 段（全默认 10/3）→ 无冒烟告警：默认值本身是正式口径。"""
+    resolved = _run_resolve(monkeypatch, tmp_path, "")
+    assert resolved["tuning"]["max_rounds"] == 10
+    assert resolved["tuning"]["no_gain_rounds"] == 3
+    assert resolved["warnings"] == []
