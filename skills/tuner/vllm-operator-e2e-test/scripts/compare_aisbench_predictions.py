@@ -85,10 +85,18 @@ def _parse_records(path: Path) -> object:
     return records
 
 
-def load_predictions(path: Path) -> list[str]:
-    """加载一份 predictions，鲁棒提取逐请求输出文本列表。
+def load_predictions(path: Path) -> list[str | None]:
+    """加载一份 predictions，鲁棒提取逐请求输出文本列表（**位置保全**）。
 
-    入：``path`` predictions 文件（.json 或 .jsonl）。出：按请求顺序排列的输出文本。
+    入：``path`` predictions 文件（.json 或 .jsonl）。出：按请求顺序排列的
+    输出文本；**不可提取的记录占位 None 而非丢弃**。
+
+    逐请求配对依赖两侧位置对齐，单侧静默丢一条＝后续整段左移错位：一个
+    数据问题（该帧没有可比对的产出）被放大成一串假 mismatch＋末帧
+    ``<missing>``（1.95 27B round-6 实锤：baseline 帧空串被当不可提取丢弃，
+    8 帧级错位假象，账面一致率 37.5% 而逐位真值 81.25%）。空串是真实的
+    生成结果（服务对该 prompt 零产出），原样保留参与比对；键缺席/值非串
+    才是「记录在、产出不可提取」＝None 占位，展示面由 pair_match 分家标记。
     """
     obj = _parse_records(path)
 
@@ -98,16 +106,14 @@ def load_predictions(path: Path) -> list[str]:
         if isinstance(rec, dict):
             for key in PREDICTION_KEYS:
                 v = rec.get(key)
-                if isinstance(v, str) and v:
+                if isinstance(v, str):
                     return v
         return None
 
-    preds: list[str] = []
+    preds: list[str | None] = []
     if isinstance(obj, list):
         for rec in obj:
-            v = from_record(rec)
-            if v is not None:
-                preds.append(v)
+            preds.append(from_record(rec))
     elif isinstance(obj, dict):
         if obj and all(isinstance(v, str) for v in obj.values()):
             # dict[str, str]：按 key 排序保证确定性
@@ -115,10 +121,7 @@ def load_predictions(path: Path) -> list[str]:
         else:
             for rec in obj.values():
                 if isinstance(rec, list):
-                    for item in rec:
-                        v = from_record(item)
-                        if v is not None:
-                            preds.append(v)
+                    preds.extend(from_record(item) for item in rec)
     if not preds:
         raise ValueError(
             f"无法从 {path} 提取 prediction（既非记录列表也非字符串字典）；"
@@ -126,21 +129,48 @@ def load_predictions(path: Path) -> list[str]:
     return preds
 
 
-def pair_match(a: list[str], b: list[str]) -> dict:
-    """逐请求字面一致率（strip 后全等）；长度不等按长侧计、缺额计不一致。"""
+# 越界哨兵：列表没这条记录（对齐面缺额）。与 None（记录在、产出不可提取）
+# 是两种不同的缺——前者比都没得比，后者是数据面旗，报告里分家展示。
+_ABSENT = object()
+
+
+def _display(raw: object) -> str:
+    """入：该帧原值（str / None 不可提取 / ``_ABSENT`` 越界）。出：mismatch
+    明细的展示文本。空串显示 ``<empty>``——真实生成结果（零产出），与键缺席
+    （``<unextractable>``）、越界（``<missing>``）三态分家，读报告的人才能
+    分清「数据有问题」还是「真的回归了」。
+    """
+    if raw is _ABSENT:
+        return "<missing>"
+    if raw is None:
+        return "<unextractable>"
+    if raw == "":
+        return "<empty>"
+    return str(raw)[:160]
+
+
+def pair_match(a: list[str | None], b: list[str | None]) -> dict:
+    """逐请求字面一致率（strip 后全等）；长度不等按长侧计、缺额计不一致。
+
+    None 占位（记录在、产出不可提取）与越界缺额都计不一致，但与空串的
+    处置不同：双侧同为空串＝字面一致（两轮都零产出，一致就是一致）；
+    空串对非空＝真生成差（一侧零产出另一侧有产出），如实计数。
+    """
     total = max(len(a), len(b))
     matched = 0
     mismatches: list[dict] = []
     for i in range(total):
-        va = a[i].strip() if i < len(a) else None
-        vb = b[i].strip() if i < len(b) else None
+        ra = a[i] if i < len(a) else _ABSENT
+        rb = b[i] if i < len(b) else _ABSENT
+        va = ra.strip() if isinstance(ra, str) else None
+        vb = rb.strip() if isinstance(rb, str) else None
         if va is not None and vb is not None and va == vb:
             matched += 1
         else:
             mismatches.append({
                 "index": i,
-                "baseline": (va or "<missing>")[:160],
-                "other": (vb or "<missing>")[:160],
+                "baseline": _display(ra),
+                "other": _display(rb),
             })
     return {
         "total": total,
@@ -180,6 +210,21 @@ def main() -> int:
         "optimized_files": args.optimized or [],
         "total": len(baselines[0]),
     }
+
+    # 不可提取占位计数（数据面旗，装载层点名）：此前静默丢弃既制造配对错位，
+    # 又让「该侧有帧没有可比对产出」在报告里完全不可见——底座法下若各轮
+    # baseline 同位同丢，连底座互比都测不出这个洞。
+    unextractable: dict[str, int] = {}
+    for idx, preds in enumerate(baselines):
+        n = sum(1 for v in preds if v is None)
+        if n:
+            unextractable[f"baseline_r{idx + 1}"] = n
+    for idx, preds in enumerate(optimized):
+        n = sum(1 for v in preds if v is None)
+        if n:
+            unextractable[f"optimized_r{idx + 1}"] = n
+    if unextractable:
+        report["unextractable_counts"] = unextractable
 
     # baseline 轮间互比 = 底座分布
     pairwise_baseline = []
