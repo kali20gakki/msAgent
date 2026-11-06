@@ -972,11 +972,12 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
         )
     # 判弃即收口（B①，本批）：子状态机终态（ACCEPT/REJECT 无出边、新提案不再
     # 消费——op_machine「终态优先于一切」）之后，converged=false 的「仍在迭代」
-    # 是伪状态：迭代客观已无法继续，而 ⑥e 教面恰恰要求负收益终局如实申报 false。
-    # 同一个布尔曾有两张消费面、语义相反：⑥e freeze 把 converged=false 定义为
-    # 负结果申报（子机器据此判弃），本出口却把它读成仍在迭代——27B round-1
-    # 停泊实锤（判弃后相位永不出、三发调起烧满退人工）。调优结论在盘且 schema
-    # 全过时收口不再等 converged=true：
+    # 是伪状态：迭代客观已无法继续，而 ⑥e 教面要求负收益终局以 declared_negative
+    # =true 如实申报（11-06 分家后 converged 纯工作态，不再顶替申报）。
+    # 同一个布尔曾有两张消费面、语义相反：⑥e freeze 旧版把 converged=false
+    # 定义为负结果申报（子机器据此判弃），本出口却把它读成仍在迭代——27B
+    # round-1 停泊实锤（判弃后相位永不出、三发调起烧满退人工）。调优结论在盘
+    # 且 schema 全过时收口不再等 converged=true：
     #   REJECT 终态＝判弃（⑥e 申报或轮次耗尽）——一律转次候选，速度为正也不
     #     回灌：「停止准则命中不构成回灌依据」，115 round-4 以 converged=true
     #     两门皆真混进 REDEPLOY 的形状在此面一并收口
@@ -993,7 +994,8 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
             inputs,
             detail="本候选已被判弃（子状态机 REJECT 终态、新提案不再消费）——"
             "判弃即收口：记 aborted(candidate) 不合入不回灌，转次候选；"
-            "converged 如实申报即可，不再要求 true",
+            "converged 如实申报工作态即可（负结果申报另走 declared_negative），"
+            "不再要求 true",
         )
     _accepted_concluded = (
         str(inputs.get("op_state") or "") == om.ACCEPT and _concluded
@@ -1012,7 +1014,8 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
     # OT-6/OT-8 即便全过也不得路由 REDEPLOY（真机 115 round-4 缺陷实例：
     # reject_exhausted 收口以 converged=true 落盘、两门皆真进了 REDEPLOY，
     # 违背「停止准则命中不构成回灌依据」）。负收益终局的正确申报面是
-    # converged=false（⑥e 出口），此分支是机器防线：收口形态写错也不放行
+    # declared_negative=true（⑥e 出口，11-06 分家），此分支是机器防线：
+    # 终稿忘写申报（converged=true 而净≤0）也不放行
     speedup = float(inputs.get("op_speedup_pct") or 0.0)
     if speedup <= 0:
         # 收口扣押·sign 面（11-04 批）：负收益烧候选前先过机器核账
@@ -1033,7 +1036,7 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
             inputs,
             detail=(
                 f"净收益 {speedup}% ≤ 0：不合入不回灌，记 aborted(candidate) "
-                "转次候选（负收益终局应以 converged=false 申报）"
+                "转次候选（负收益终局应以 declared_negative=true 申报）"
             ),
         )
     if all(gates.values()):

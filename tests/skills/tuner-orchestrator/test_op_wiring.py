@@ -52,6 +52,7 @@ TUNING_RESULT = {
     "converged": True,
     "build_failed": False,
     "precision_pass": True,
+    "declared_negative": False,
     "op_speedup_pct": 9.0,
     "gain_threshold_pct": 0.0,
     "critic_verdict": "approve",
@@ -862,7 +863,7 @@ def test_in_progress_tuning_result_does_not_stop_planning(tmp_path):
     # 口径重置后 agent 据实交的中间态结论：产物合规、但子状态机没收敛
     _write(
         run_dir / "round-1" / "tuning" / "tuning_result.json",
-        {**TUNING_RESULT, "converged": False},
+        {**TUNING_RESULT, "converged": False, "declared_negative": False},
     )
     (run_dir / "round-1" / "tuning" / OP / "comparison.md").write_text(
         "# delta\n", encoding="utf-8"
@@ -910,7 +911,7 @@ def test_unregistered_tuning_result_reads_as_absent_serial5(tmp_path):
     # serial 5：写盘即收工，intents 里没有 SUBMIT_RESULT——事件流零登记
     _write(
         run_dir / "round-1" / "tuning" / "tuning_result.json",
-        {**TUNING_RESULT, "converged": False},
+        {**TUNING_RESULT, "converged": False, "declared_negative": False},
     )
     (run_dir / "round-1" / "tuning" / OP / "comparison.md").write_text(
         "# delta\n", encoding="utf-8"
@@ -943,7 +944,7 @@ def test_unregistered_negative_result_does_not_close_round(tmp_path):
     run_dir = seed(tmp_path, op_state=om.REJECT)
     _write(
         run_dir / "round-1" / "tuning" / "tuning_result.json",
-        {**TUNING_RESULT, "converged": False, "op_speedup_pct": -0.034},
+        {**TUNING_RESULT, "declared_negative": True, "op_speedup_pct": -0.034},
     )
     (run_dir / "round-1" / "tuning" / OP / "comparison.md").write_text(
         "# delta\n", encoding="utf-8"
@@ -3009,6 +3010,7 @@ def test_the_taught_product_escape_exits_the_window(tmp_path):
             {
                 **TUNING_RESULT,
                 "converged": False,
+                "declared_negative": False,
                 "build_failed": True,
                 "precision_pass": False,
                 "op_speedup_pct": 0.0,
@@ -3070,6 +3072,7 @@ def test_env_or_build_rejection_carries_the_failure_tail_to_the_next_round(tmp_p
             {
                 **TUNING_RESULT,
                 "converged": False,
+                "declared_negative": False,
                 "build_failed": True,
                 "precision_pass": False,
                 "op_speedup_pct": 0.0,

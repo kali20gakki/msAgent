@@ -555,12 +555,16 @@ def validate_tuning_result(
 
     这份产物承载 OT-6~OT-8 三组门禁的全部输入。要求**逐项显式给出**而非从
     ``comparison.md`` 里猜：收益与精度结论是裁决的直接依据，从人读报告里正则抽取
-    等于把裁决建立在措辞上。``converged`` 为假表示子状态机仍在迭代（机制清单
-    收口而无收益可保留的诚实负结果也写假——⑥e 负结果申报出口，非「未完成」），
-    控制面据此继续等待而非判失败——"尚未完成"与"完成后不合格"必须可区分；
-    为真只用于**正收益**收口：净收益 ≤ 0 的收口写真会被 phase 谓词的正负号路由
-    拦下转次候选（skill L0：净≤0 不合入不回灌；10-30 复装，115 round-4 缺陷
-    实例）。
+    等于把裁决建立在措辞上。``converged`` 与 ``declared_negative`` 是两个正交
+    字段、各说各的（11-06 用户裁定「还在不在干活」与「是否申报负结果」不能用
+    一个布尔承载）：``converged`` 纯工作态——true＝终稿交卷（编辑弧完成，结局
+    正负另由读数/申报面定）、false＝仍在迭代的中间态，控制面据此继续等待而非
+    判失败；负结果申报走 ``declared_negative``——true＝主动申报「机制清单已
+    收口而无收益可保留」（⑥e 负结果申报出口的唯一触发），未申报写 false。
+    旧契约曾让 converged=false 身兼两义（「仍在迭代」＋「诚实负结果」），两
+    个方向各咬过一次真机：写 true 被 ⑥e 前身当「正收益收口」锁派发（四面死
+    环）、redirect 环里诚实写 false 被 ⑥e 当申报、烧掉 1.95 round-5 +6.164%
+    达标候选——故分家后两个字段不得再互相顶替。
     """
     errors: list[FieldError] = []
     warnings: list[str] = []
@@ -599,6 +603,47 @@ def validate_tuning_result(
 
     for key in ("converged", "build_failed", "precision_pass"):
         _check_bool(data, key, path=path, prefix="", errors=errors)
+
+    # 负结果申报字段（11-06 分家刀）：缺失/类型错误须带教学——它是 ⑥e 出口的
+    # 唯一触发，会话不知道「何时写 true」就会把它永远写 false、真负结果收不了
+    # 口（r1-r3 形态全靠它）；旧形态产物（只有 converged）撞缺失错误即可从
+    # 文案推出完整改法，不靠猜
+    declared = data.get("declared_negative")
+    if "declared_negative" not in data:
+        errors.append(
+            FieldError(
+                path,
+                "declared_negative",
+                "缺失（必填布尔）——负结果申报字段（与工作态 converged 分家）："
+                "机制清单收口且无收益可保留的终局写 true（须同时 converged="
+                "true），其余形态（中间态、正收益收口、build_failed）一律写 "
+                "false",
+            )
+        )
+    elif not isinstance(declared, bool):
+        errors.append(
+            FieldError(
+                path,
+                "declared_negative",
+                f"类型应为布尔，实际为 {type(declared).__name__}",
+            )
+        )
+
+    # 申报与工作态的相干性（分家后的钉）：申报负结果（declared_negative=true）
+    # 是终局动作，与「仍在迭代」（converged=false）互斥——同真同假各自合法
+    # （申报负的终稿、不申报的中间态），唯有「还在干活却申报终局」是自相矛盾，
+    # 当场拒收让反馈环教会话改成两字段各归其位的形态
+    if data.get("declared_negative") is True and data.get("converged") is False:
+        errors.append(
+            FieldError(
+                path,
+                "declared_negative",
+                "申报负结果（declared_negative=true）是终局动作，须同时 "
+                "converged=true（终稿交卷）——「仍在迭代」与「申报终局负结果」"
+                "互斥。改法：负结果终稿写 converged=true＋declared_negative="
+                "true；还在迭代就写 converged=false＋declared_negative=false",
+            )
+        )
 
     for key in ("op_speedup_pct", "gain_threshold_pct"):
         _check_number(data, key, path=path, prefix="", errors=errors)

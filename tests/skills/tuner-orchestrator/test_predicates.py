@@ -1232,6 +1232,7 @@ def test_operator_tuning_retires_the_threshold_keys(tmp_path):
         "converged": True,
         "build_failed": False,
         "precision_pass": True,
+        "declared_negative": False,
         "op_speedup_pct": 9.457,
         "gain_threshold_pct": 5.0,  # 九字段契约照收（档案对账用），判定不吃它
         "critic_verdict": "approve",
@@ -1279,6 +1280,7 @@ def test_operator_tuning_ignores_a_missing_threshold_config(tmp_path):
         "converged": True,
         "build_failed": False,
         "precision_pass": True,
+        "declared_negative": False,
         "op_speedup_pct": 9.457,
         "gain_threshold_pct": 5.0,
         "critic_verdict": "approve",

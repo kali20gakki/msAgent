@@ -1925,6 +1925,7 @@ def _write_tuning_result(
         "converged": True,
         "build_failed": False,
         "precision_pass": True,
+        "declared_negative": False,
         "op_speedup_pct": 12.0,
         "gain_threshold_pct": threshold_pct,
         "critic_verdict": "approve",
@@ -2500,9 +2501,11 @@ def test_declared_negative_close_carries_candidates_too(tmp_path):
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
         _write_hotspots(coordinator.run_dir)
-        # ⑥e 如实申报：converged=false、负收益——子状态机已判弃（REJECT 终态）
+        # ⑥e 如实申报：declared_negative=true、负收益、终稿 converged=true
+        # （11-06 分家：申报与工作态两个字段各归其位）——子状态机已判弃
+        # （REJECT 终态）
         _write_tuning_result(
-            coordinator.run_dir, converged=False, op_speedup_pct=-0.034
+            coordinator.run_dir, declared_negative=True, op_speedup_pct=-0.034
         )
         state_dir = coordinator.run_dir / "state"
         state_dir.mkdir(parents=True, exist_ok=True)
@@ -2521,7 +2524,7 @@ def test_declared_negative_close_carries_candidates_too(tmp_path):
                 "intent_id": "i-r001-0001",
                 "artifact_type": "tuning_result",
                 "path": "round-1/tuning/tuning_result.json",
-                "summary": "负收益如实申报（converged=false）",
+                "summary": "负收益如实申报（declared_negative=true）",
             },
             phase=pm.OPERATOR_TUNING,
             round_no=1,

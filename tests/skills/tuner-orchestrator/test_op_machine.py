@@ -478,6 +478,56 @@ def test_declared_negative_takes_precedence_over_effectiveness_failure():
     assert decision.reason == om.OpReason.REJECT_DECLARED_NEGATIVE
 
 
+def test_negative_declaration_reads_the_explicit_field_not_converged(tmp_path):
+    """钉（字段分家，1.95 round-5 误杀的冻结面复刻）：⑥e 只认
+    declared_negative 的显式申报，不再从 converged=false 推断——「还在不在
+    干活」与「是否申报负结果」是两个概念，旧契约一个布尔承载两义、两个
+    方向各咬一次真机（写 true 锁派发成四面死环；redirect 环里诚实写
+    false 被当申报，烧掉 +6.164% 达标候选）。converged=false 而申报键缺席
+    ＝中间态交卷，op_negative_result 必须为 False。
+    """
+    base = tmp_path / "tuning" / "demo_op"
+    base.mkdir(parents=True)
+    result_path = base.parent / "tuning_result.json"
+
+    # round-5 现场形：redirect 环内诚实的工作态交卷（converged=false、无申报）
+    result_path.write_text(
+        json.dumps({"converged": False, "op": "demo_op"}), encoding="utf-8"
+    )
+    inputs = om.freeze_op_inputs(base, op_state=om.CANDIDATE_EDIT, edit_round=2)
+    assert inputs["op_negative_result"] is False  # 修前＝True（被当申报烧掉）
+
+    # 显式申报在场：申报键才落真
+    result_path.write_text(
+        json.dumps(
+            {"converged": True, "declared_negative": True, "op": "demo_op"}
+        ),
+        encoding="utf-8",
+    )
+    inputs = om.freeze_op_inputs(base, op_state=om.CANDIDATE_EDIT, edit_round=2)
+    assert inputs["op_negative_result"] is True
+
+
+def test_qualified_candidate_with_closed_list_is_not_burned_by_work_state():
+    """钉（round-5 误杀的判定面复刻）：机制清单收口＋达标 patch 在场，只要
+    没有显式申报（op_negative_result 缺席），⑥e 不烧——patch 直达审查。
+    三因合谋的旧形态（converged=false＋清单默认收口＋快照里 +6.164% 全在
+    场门不看）在分家后结构性不可能再触发负结果出口。
+    """
+    decision = decide(
+        om.CANDIDATE_EDIT,
+        patch_present=True,
+        op_plan={
+            "exhausted_mechanisms": [
+                {"mechanism": "流水重排", "evidence": "实测 +6.164% 后仍 redirect"}
+            ]
+        },
+        edit_round=2,
+    )
+    assert decision is not None and decision.target == om.CRITIC_GATE
+    assert decision.reason == om.OpReason.PATCH_READY
+
+
 def test_effectiveness_failure_blocks_patch_from_reaching_critic():
     """门序：生效门先于进审查——patch 到达 OT-8 而测量地基是旧栈＝正负号判
     错地基。轮次耗尽（预算终局）先于生效门：候选已死，拒因取更准的那个。"""

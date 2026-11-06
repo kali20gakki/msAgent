@@ -70,6 +70,7 @@ TUNING_RESULT = {
     "converged": True,
     "build_failed": False,
     "precision_pass": True,
+    "declared_negative": False,
     "op_speedup_pct": 12.5,
     "gain_threshold_pct": 5.0,
     "critic_verdict": "approve",

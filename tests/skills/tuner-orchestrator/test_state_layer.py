@@ -582,6 +582,7 @@ def _tuning_payload(**overrides):
         "converged": True,
         "build_failed": False,
         "precision_pass": True,
+        "declared_negative": False,
         "op_speedup_pct": 8.5,
         "gain_threshold_pct": 0.0,
         "critic_verdict": "approve",
@@ -656,6 +657,54 @@ def test_tuning_result_skips_gain_checks_when_build_failed():
         round_no=3,
     )
     assert errors == []
+
+
+def test_tuning_result_requires_declared_negative_field():
+    """负结果申报字段必填（11-06 分家刀）：缺失的报错须带教学——何时写
+    true、其余一律 false。会话（含旧形态产物）撞缺失错误即可从文案推出
+    完整改法，自纠不靠猜。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    payload = _tuning_payload()
+    payload.pop("declared_negative")
+    errors, _ = schema.validate_tuning_result(
+        payload, path="round-3/tuning/tuning_result.json", round_no=3
+    )
+    named = [e for e in errors if e.field == "declared_negative"]
+    assert named and "机制清单收口" in str(named[0])
+
+
+def test_tuning_result_rejects_declaring_negative_while_still_iterating():
+    """相干性钉（分家刀）：申报负结果是终局动作，与「仍在迭代」
+    （converged=false）互斥——「还在干活却申报终局」当场拒收，报错给出
+    两字段各归其位的改法。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_tuning_result(
+        _tuning_payload(converged=False, declared_negative=True),
+        path="round-3/tuning/tuning_result.json",
+        round_no=3,
+    )
+    named = [e for e in errors if e.field == "declared_negative"]
+    assert named and "互斥" in str(named[0])
+
+
+def test_tuning_result_accepts_both_split_forms():
+    """分家后的两张合法形态：中间态（converged=false＋不申报——控制面
+    继续等）与负结果终稿（converged=true＋declared_negative=true——⑥e
+    据以判弃）。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    for payload in (
+        _tuning_payload(
+            converged=False, declared_negative=False, critic_verdict="redirect"
+        ),
+        _tuning_payload(converged=True, declared_negative=True, op_speedup_pct=-0.034),
+    ):
+        errors, _ = schema.validate_tuning_result(
+            payload, path="round-3/tuning/tuning_result.json", round_no=3
+        )
+        assert errors == []
 
 
 def test_handoff_result_round_must_match_directory():

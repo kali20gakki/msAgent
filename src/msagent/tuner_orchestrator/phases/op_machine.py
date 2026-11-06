@@ -359,16 +359,19 @@ def freeze_op_inputs(
         critic.get("verdict") if critic is not None else None
     )
 
-    # 负结果申报出口（⑥e）：agent 把 converged=false 的调优结论写进
-    # tuning_result.json＝申报「机制清单已收口而无收益可保留」。机器只认
-    # converged 这个布尔（九字段全schema 由阶段层出口校验，此处不重复判）。
+    # 负结果申报出口（⑥e）：agent 在 tuning_result.json 写 declared_negative=
+    # true＝显式申报「机制清单已收口而无收益可保留」。申报是独立于工作态的
+    # 主动动作——converged 只表「还在不在迭代」，一字两义曾两个方向各咬一次
+    # 真机（写 true 锁派发成四面死环；redirect 环里诚实写 false 被本出口当
+    # 申报、烧掉 1.95 round-5 +6.164% 达标候选——11-06 用户裁定分家），⑥e
+    # 自此不读 converged（十字段全 schema 由阶段层出口校验，此处不重复判）。
     # 此处保持文件面不设登记维度（A 案只动阶段级 present）：负结果申报是候选
     # 级事实，直写未登记形态由阶段级收口门（_concluded 含登记维度）挡在出口
     # 前——两面判据不对称是分工不是遗漏
     tuning_result = _json(base.parent / "tuning_result.json")
     inputs["op_negative_result"] = bool(
         isinstance(tuning_result, dict)
-        and tuning_result.get("converged") is False
+        and tuning_result.get("declared_negative") is True
     )
 
     inputs.update(extra or {})
@@ -1215,8 +1218,9 @@ def _candidate_edit(inputs: dict[str, Any]) -> OpDecision | None:
     按轮登记；``patch_present`` 在场＝接纳在案，无中间态直达审查。机器不复
     查提交物——判定单点在提交门，这里只看「接纳的产物在不在」。
 
-    负结果申报出口（⑥e）：机制清单收口后 agent 把 converged=false 的结论写进
-    tuning_result.json＝申报「无可保留收益」。收口不过则停在会话（pending 面
+    负结果申报出口（⑥e）：agent 把 declared_negative=true 写进
+    tuning_result.json＝显式申报「无可保留收益」（converged 只表工作态、不再
+    顶替申报——11-06 分家）。收口不过则停在会话（pending 面
     据同一 ``mechanism_closure`` 说清缺口）——申报不吃提交门的硬拒收。
 
     生效门批件（11-04 批）：``effectiveness_failed`` 在场＝本轮最新测量故事
@@ -1631,7 +1635,7 @@ def closure_withholds(inputs: dict[str, Any]) -> list[tuple[str, str]]:
     停本阶段，反馈环重调 agent 补账、额度尽停泊报人）、``pending_proposal``
     终态分支渲染恢复教学、协调器 ``closure_withheld`` 审计留痕。豁免面：
     REJECT_ENV_OR_BUILD（:945 编译墙有复活通道）与 REJECT_DECLARED_NEGATIVE
-    （:968 ⑥e 判弃）不走此面——判弃纪律自带全套机器事实（converged=false
+    （:968 ⑥e 判弃）不走此面——判弃纪律自带全套机器事实（declared_negative
     诚实申报），run #2 ⑥e 正是在 op.edit 契约拒未清下合法收口的先例；
     ``pending_proposal`` 的扣压分支以 ``op_negative_result`` 排除 ⑥e 形。
     """
@@ -1726,7 +1730,7 @@ def pending_proposal(
         # 拒未清＋读数无章＋审面缺席、agent 不知情直接交卷，四机器事实零核对
         # 烧掉 MatMulV2）。**只挂 ACCEPT 路**：REJECT 终态不再消费任何新提案
         # （本函数上方自证），扣压文案叫它去落章/跑审是它做不到的事——REJECT
-        # 的唯一合法动作是交卷（converged=false 走 ⑥e 判弃出口，谓词层
+        # 的唯一合法动作是交卷（declared_negative=true 走 ⑥e 判弃出口，谓词层
         # :968 豁免面不经过扣压），照旧渲染交卷指引。ACCEPT 前提＝OT-8 过＝
         # A 面天然不触发，实际拦的是 B/C（欠账/无章）在交卷前的清账
         if state == ACCEPT and not inputs.get("op_negative_result"):
@@ -1749,7 +1753,8 @@ def pending_proposal(
                         "契约）；键控 critic 缺席则跑审（critic.json 落本轮 "
                         "edit_round 键控 verdict）；contract_violation 未清则把"
                         "对应 kind 的任务跑成功（同 kind 后续成功即清账）。若负"
-                        "收益是真实终局，如实申报 converged=false 走 ⑥e 判弃"
+                        "收益是真实终局，如实申报 declared_negative=true（converged"
+                        " 照终稿写 true——申报与工作态是两个字段）走 ⑥e 判弃"
                         "出口（负结果出口不因欠账被拦）。denied/契约失败未清"
                         "不得收工"
                     ),
@@ -1768,9 +1773,10 @@ def pending_proposal(
                 "round-<轮号>/tuning/tuning_result.json（execute 落盘），必填字段"
                 "（与 handoff 契约同源，一项都不能少）：\n" + fields + "\n"
                 "候选连基线都没建起来则 build_failed=true，comparison 仍须给非空串"
-                "——schema 零错才放行出口。converged 如实申报即可（判弃即收口："
-                "负收益终局照 ⑥e 写 false），控制面不再要求 converged=true——写完 "
-                "SUBMIT_RESULT 登记（artifact_type=tuning_result）。写盘≠交卷："
+                "——schema 零错才放行出口。converged 如实申报（终稿交卷写 true，"
+                "它只表工作态）；负结果终局另写 declared_negative=true 照 ⑥e 判弃"
+                "收口——写完 SUBMIT_RESULT 登记（artifact_type=tuning_result）。"
+                "写盘≠交卷："
                 "控制面只认登记面，直写盘不登记＝机器视角「仍在迭代」（serial 5 "
                 "实锤）。控制面据此转次候选（ATTRIBUTION）——下一个候选从新基线"
                 "重来，与本候选的编辑轮次无关"
@@ -1790,6 +1796,7 @@ def pending_proposal(
                 "round",
                 "op",
                 "converged",
+                "declared_negative",
                 "critic_verdict",
                 "op_speedup_pct",
                 "comparison",
@@ -1842,7 +1849,7 @@ def pending_proposal(
                     "加 benchmark_files 声明或任何内容变化后重提——与 plan 拒收"
                     "同一条内容键纪律，原样重提同一份 plan 不清账。确认量具修不"
                     "好、要跳过本候选换次候选的：把 tuning_result.json"
-                    "（build_failed=true，九字段按 handoff 契约）写进 "
+                    "（build_failed=true，十字段按 handoff 契约）写进 "
                     "round-<轮号>/tuning/ 后 SUBMIT_RESULT 登记，控制面据此转"
                     "次候选"
                 ),
@@ -1896,7 +1903,7 @@ def pending_proposal(
                         " op.plan（msopprof_args 任意内容变化即可）——控制面只认"
                         " plan 变化换身份，改文件不重提则窗不解。确认修不好、要"
                         "跳过本候选换次候选的：把 tuning_result.json"
-                        "（build_failed=true，九字段按 handoff 契约）写进 "
+                        "（build_failed=true，十字段按 handoff 契约）写进 "
                         "round-<轮号>/tuning/ 后 SUBMIT_RESULT 登记，控制面据此转"
                         "次候选"
                     ),
@@ -1978,8 +1985,9 @@ def pending_proposal(
                 "（写入非优化改动的文件会混进 diff 与回退范围）→ `run_test` 测"
                 "（先 accuracy 后 perf，读数落盘后用 get_artifact 读）→ 自判："
                 "有收益空间就加改再测，无收益就回退换机制。机制穷尽且无收益可保留"
-                "的诚实负结果，写 tuning_result.json（converged=false，九字段按"
-                " handoff 契约）后以 intent_type=SUBMIT_RESULT 登记收口申报"
+                "的诚实负结果，写 tuning_result.json（declared_negative=true、"
+                "converged=true 终稿，十字段按 handoff 契约）后以 intent_type="
+                "SUBMIT_RESULT 登记收口申报"
                 "（独立意图类型，不是动作名），不吃硬拒收。\n"
                 "op.edit 即提交：控制面从工作树收 diff（先测后提——提交物须自带"
                 "与本次改动同指纹的精度 pass 记录与 perf 读数，缺半边拒收并指路"

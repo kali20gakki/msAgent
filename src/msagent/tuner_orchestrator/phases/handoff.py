@@ -73,11 +73,15 @@ HANDOFF_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     ),
     pm.OPERATOR_TUNING: (
         # 缩进行是形态总述不是字段（router 逐行取首词拼必填清单，缩进行跳过）
-        "  下面九个字段全部写在根对象上（顶层平铺），不得嵌套分组——",
+        "  下面十个字段全部写在根对象上（顶层平铺），不得嵌套分组——",
         "  写成 operator:{name} 或 precision:{final_state} 会被 schema 拒收",
         "round              整数，须等于所在目录的轮号",
         "op                 本轮调优的算子名",
-        "converged          布尔，子状态机是否已结束迭代（未完就写 false）",
+        "converged          布尔，纯工作态：终稿交卷写 true、迭代中写 false",
+        "  （与负结果申报分家，各说各的——结局正负不由它承载）",
+        "declared_negative  布尔，负结果申报：机制清单收口且无收益可保留的终局",
+        "  写 true（须同时 converged=true）；中间态/正收益收口/build_failed 一律",
+        "  写 false——⑥e 只认这个字段",
         "build_failed       布尔，编译或工程正确性全集是否失败",
         "precision_pass     布尔，精度是否通过",
         "op_speedup_pct     数值，算子级净收益",

@@ -142,8 +142,9 @@ class ExitReason:
     # 净收益 ≤ 0 收口的正负号路由（10-30 复装，skill L0 不变式：净≤0 不合入
     # 不回灌、转次候选）。不是 OT-7 还魂——10-29 裁撤的是收益**大小区间**门槛，
     # 此处只判正负号；与 op_machine 的 OpReason.REJECT_DECLARED_NEGATIVE 不同
-    # 层：那个是 agent 诚实申报负结果（converged=false）的出口，这个是收口形态
-    # 写错（converged=true 而净≤0）时的机器防线，处置同为转次候选
+    # 层：那个是 agent 诚实申报负结果（declared_negative=true，11-06 分家后
+    # ⑥e 唯一触发）的出口，这个是收口形态写错（终稿忘写申报、converged=true
+    # 而净≤0）时的机器防线，处置同为转次候选
     REJECT_NON_POSITIVE = "reject_non_positive"
     # 判弃即收口（B①，本批）：子状态机 REJECT 终态（⑥e 如实申报负收益或轮次
     # 耗尽判弃候选）×调优结论 schema 全过 → 相位不再等 converged=true，转次

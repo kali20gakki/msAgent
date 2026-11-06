@@ -108,8 +108,9 @@ ROLE_TASK_BY_PHASE: dict[str, str] = {
         "基准跑的是同一棵树同一口径）。基线与采集由控制面按机器段两锚点推进、对比"
         "在审查前生成；停止判定归你自判——机制穷尽而无收益可保留时，经 op.plan 把"
         "机制清单收口（remaining 清空或 exhausted 每条 {mechanism, evidence} "
-        "字典——证据内嵌字符串不算、机器按结构判）后写 converged=false "
-        "申报诚实负结果。你的活是经 emit_intent 提案（先 op.plan 给出基准命令与"
+        "字典——证据内嵌字符串不算、机器按结构判）后写 declared_negative=true "
+        "申报诚实负结果（converged 另表工作态：终稿写 true、迭代中写 false——"
+        "两个字段各说各的）。你的活是经 emit_intent 提案（先 op.plan 给出基准命令与"
         "采集参数），以及在需要判断的地方给出带证据的结论"
     ),
     pm.REDEPLOY: (
@@ -1041,18 +1042,19 @@ def _section_constraints(proj: StateProjection) -> list[str]:
         ]
     if proj.phase == pm.OPERATOR_TUNING:
         common += [
-            # converged=false 的两副面孔：迭代未完时照写（控制面据此继续等你，
-            # 不判你失败）；机制穷尽的诚实负结果申报也写它——但须先经 op.plan 把
-            # 机制清单收口（remaining 清空或 exhausted 每条 {mechanism, evidence}
-            # 字典——机器按结构判、不读内嵌文字），否则机器停在原地说缺口、申报
-            # 不出。true 只留给正收益收口：净 ≤0 的收口写真会被机器的正负号路由
-            # 拦下转次候选（115 缺陷实例）
-            "迭代未完就把 `converged` 写 `false`——控制面据此继续等你，而不是判你"
-            "失败；机制穷尽而无收益可保留时也写 `false`＝诚实负结果申报，但先经 "
-            "op.plan 把机制清单收口（remaining 清空或 exhausted 每条 "
-            "{mechanism, evidence} 字典——证据内嵌字符串不算、机器按结构判）"
-            "再写。只有正收益收口才写 `true`——净收益 ≤0 的收口写 `true` 会被机器"
-            "的正负号路由拦下转次候选（不合入不回灌）。",
+            # converged／declared_negative 字段分家（11-06 用户裁定）：「还在不在
+            # 干活」与「是否申报负结果」是两个概念、不能共用一个布尔。旧契约让
+            # converged=false 身兼两义，两个方向各咬一次真机：写 true 被 ⑥e 前身
+            # 当「正收益收口」锁派发（四面死环）；redirect 环里诚实写 false 被
+            # ⑥e 当申报、烧掉 1.95 round-5 +6.164% 达标候选
+            "`converged` 只表工作态：迭代未完写 `false`（控制面据此继续等你，"
+            "不判你失败），终稿交卷写 `true`（结局正负另定）。负结果申报走独立"
+            "字段 `declared_negative`：机制穷尽而无收益可保留时写 `true`，其余"
+            "形态一律写 `false`——⑥e 只认它、不读 converged。申报前先经 op.plan "
+            "把机制清单收口（remaining 清空或 exhausted 每条 {mechanism, evidence} "
+            "字典——证据内嵌字符串不算、机器按结构判），否则机器停在原地说缺口、"
+            "申报不出。负收益终稿若忘写申报（converged=true 而净 ≤0），会被机器"
+            "的正负号路由拦下转次候选（不合入不回灌，115 缺陷实例）。",
             # #56 补：这句原来只写「不要自己跑＋需要结果用 REQUEST」——serial 26
             # 的会话正是照它得出「查 op_metrics 就够、不用 run_test」，红线节与
             # 改-测循环节（唯一明指 run_test 的那节）自相矛盾。现在与新教导面同

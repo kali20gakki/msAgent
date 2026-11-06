@@ -1699,7 +1699,7 @@ class Coordinator:
         errors = list(inputs.get(error_key) or []) if error_key else []
 
         # 混合通道阶段的等待物由子状态机说了算（真机 1.95 serial 21 停泊记
-        # #48）：下面的 phase 层契约（tuning_result 九字段）只在子机器走到
+        # #48）：下面的 phase 层契约（tuning_result 十字段）只在子机器走到
         # ACCEPT/REJECT 时才是真实等待；中途停泊（如提交门缺半边读数卡在
         # CANDIDATE_EDIT）时它把现场指向一个要靠测量才能填的产物，而测量恰被
         # 这次停泊拦住。``om.pending_proposal`` 是规划器与提示词的共同事实源
@@ -2564,7 +2564,7 @@ class Coordinator:
             or tuning_result_present
         ):
             withheld = om.closure_withholds(facts)
-            # ⑥e 豁免：converged=false 的判弃申报照走 :968 出口，不落扣押痕
+            # ⑥e 豁免：declared_negative=true 的判弃申报照走 :968 出口，不落扣押痕
             if withheld and not facts.get("op_negative_result"):
                 signature = (
                     f"contracts={len(facts['op_unresolved_contracts'])}"

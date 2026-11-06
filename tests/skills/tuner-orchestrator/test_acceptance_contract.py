@@ -188,6 +188,7 @@ def test_schema_refusals_name_the_field():
         "converged": True,
         "build_failed": False,
         "precision_pass": True,
+        "declared_negative": False,
         "op_speedup_pct": 8.5,
         "gain_threshold_pct": 0.0,
         "critic_verdict": "approve",
@@ -209,6 +210,7 @@ def test_schema_refusals_name_the_field():
     cases: list[tuple[str, str, dict[str, object], dict[str, object]]] = [
         # (校验函数, 抽掉的字段, 最小合规基座, 额外 kwargs)
         ("validate_tuning_result", "critic_verdict", tuning, {"round_no": 3}),
+        ("validate_tuning_result", "declared_negative", tuning, {"round_no": 3}),
         ("validate_redeploy_result", "round", redeploy, {"round_no": 3}),
         ("validate_baseline", "throughput_median", {"throughput_median": 1.0}, {}),
         ("validate_hotspots", "candidates", {"round": 1, "candidates": []}, {}),
