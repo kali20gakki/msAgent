@@ -127,7 +127,7 @@ AI 把回传产物落在 run 目录里，执行 `msagent tuner resume <run 目�
 ```
 `user_goal` 各字段 = A 阶段用户指标 / e2e_config.yaml `tuning` 段（优先级：对话显式 > yaml > 默认），
 由 agent 在 D 阶段落盘，R 阶段判定脚本读取：`throughput_pct`（null → 默认 5%）、`max_rounds`
-（null → 默认 10）、`no_gain_rounds`（null → 默认 3）、`no_gain_pct`（null → 默认 2%）。
+（null → 不设上限〔90f10ca skill 对齐〕）、`no_gain_rounds`（null → 默认 3）、`no_gain_pct`（null → 默认 2%）。
 `op_gain_threshold_pct` 为 L0→O 回灌门槛（默认 0：算子净收益 >0% 即回灌，正向收益不设
 噪声带下限），判定脚本不消费，agent 在 L0 执行。
 
@@ -271,12 +271,13 @@ python3 <skill_dir>/scripts/tuner_workflow_eval.py --root <产物根目录> \
 
 - **循环参数三层来源（优先级从高到低）**：CLI 显式参数 > `baseline.json` 的 `user_goal`
   （控制面在 BASELINE 阶段按「对话显式 > e2e_config.yaml `tuning` 段 > 默认值」落盘）>
-  内置默认（goal 5% / max_rounds 10 / no_gain_pct 2% / no_gain_rounds 3）。**常规调用不传
+  内置默认（goal 5% / max_rounds 不设〔90f10ca 与 skill 模式停止条件对齐，上限须显式配置
+  才生效〕/ no_gain_pct 2% / no_gain_rounds 3）。**常规调用不传
   循环参数**，让脚本从 baseline.json 读取；CLI 参数仅供人工补跑时覆盖。
 - **verdict 语义**：`stop_goal_reached`（生效态累计 > 目标，默认 5%）/ `stop_no_gain`（连续
   `no_gain_rounds` 轮增量 ≤ `no_gain_pct`%，默认 3 轮 ≤2%，回退轮也计入）/
   `stop_exhausted`（最新轮 candidates_remaining=0）/
-  `stop_max_rounds`（完成轮数 ≥ 上限，默认 10）/ `continue` /
+  `stop_max_rounds`（完成轮数 ≥ 上限——缺省不设，仅显式配置了上限才会出现）/ `continue` /
   `rollback_then_continue` / `rollback_then_stop` / `blocked`（产物缺失，先补再判）
 - **回退触发**（round_directive=rollback）：增量收益 <0% **或** 精度回归 **或** 服务不稳
   ——三条任一，不只看吞吐

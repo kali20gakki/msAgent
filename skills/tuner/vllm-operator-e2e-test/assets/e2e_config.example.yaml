@@ -79,9 +79,10 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 # tuning:
 #   用户预期吞吐提升%；null=默认 5%（R 阶段 stop_goal_reached 判定线）
 #   goal_throughput_pct: 35
-#   E2E 循环轮数上限（R 阶段 stop_max_rounds 判定线），默认 10。<3 会落 warnings
-#   告警——那是 0.5B 冒烟口径（max_rounds: 1 被逐字复制进正式配置的实锤血统），
-#   冒烟可用、正式 run 勿带
+#   E2E 循环轮数上限（R 阶段 stop_max_rounds 判定线），缺省不设（90f10ca 与 skill
+#   模式停止条件对齐——靠 goal/候选耗尽/连续无收益判定停止，不硬编码轮数）。
+#   冒烟想快速收口可显式配小值（<3 落 warnings 告警，提醒别把冒烟口径带进正式 run），
+#   正式 run 不配此键＝不设上限
 #   max_rounds: 5
 #   连续 N 轮增量收益 ≤ no_gain_pct% → 停止（stop_no_gain），默认 3。<2 同上告警
 #   （单轮无增益即收口，噪声带内真收益没有翻本轮）
