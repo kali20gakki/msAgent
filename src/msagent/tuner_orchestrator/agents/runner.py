@@ -560,8 +560,8 @@ def build_critic(*, working_dir: Path) -> Any:
 
     入：``working_dir`` 配置与 skill 的解析根目录。
 
-    签名为 ``(证据路径列表, 超时秒) -> {verdict, rationale, timed_out}``，与
-    ``executors/operator.py::critic`` 期望的一致。
+    签名为 ``(证据路径列表, 超时秒或 None) -> {verdict, rationale, timed_out}``，与
+    ``executors/operator.py::critic`` 期望的一致（``None``＝不设超时，候裁⑤）。
 
     **此前这个注入点全仓没有产出方**：审查执行器拿不到审查者时落 ``reject``
     （无人审查时默认不合入，这条是对的），于是 OT-8 永远不通过，**算子调优阶段
@@ -571,7 +571,7 @@ def build_critic(*, working_dir: Path) -> Any:
     推理，也不能去翻别的材料为某个结论找支持。独立性由构造保证，不靠提示词请它自觉。
     """
 
-    def _review(evidence: list[str], timeout_sec: float) -> dict[str, Any]:
+    def _review(evidence: list[str], timeout_sec: float | None) -> dict[str, Any]:
         try:
             return asyncio.run(
                 _run_critic(evidence, timeout_sec, working_dir=working_dir)
@@ -587,11 +587,12 @@ def build_critic(*, working_dir: Path) -> Any:
 
 
 async def _run_critic(
-    evidence: list[str], timeout_sec: float, *, working_dir: Path
+    evidence: list[str], timeout_sec: float | None, *, working_dir: Path
 ) -> dict[str, Any]:
     """跑一次审查并解析结论。
 
-    入：``evidence`` 证据文件路径、``timeout_sec`` 超时、``working_dir`` 解析根。
+    入：``evidence`` 证据文件路径、``timeout_sec`` 超时（``None``＝不设，
+    ``wait_for`` 不限时——候裁⑤缺省即此）、``working_dir`` 解析根。
     出：``{verdict, rationale, timed_out}``。
     """
     graph, cleanup = await _create_graph("TunerCritic", working_dir)

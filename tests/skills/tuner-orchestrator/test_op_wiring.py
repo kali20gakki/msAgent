@@ -2679,8 +2679,9 @@ def test_plan_codes_override_the_config_fallback(tmp_path):
 def test_the_delta_report_is_rekeyed_when_the_measured_result_changes(tmp_path):
     """复测换了结果文件（翻轮或同轮重测），旧对比报告记录对不上即重出。
 
-    多轮编辑是 MAX_EDIT_ROUNDS=8 的主路径：第二轮起若旧记录仍顶门，机器会拿
-    第一轮的 comparison 判第二轮的收益。
+    多轮编辑是 MAX_EDIT_ROUNDS 的主路径（帽缺省不设、显式设整数才兜，11-07
+    候裁②）：第二轮起若旧记录仍顶门，机器会拿第一轮的 comparison 判第二轮的
+    收益。
     """
     run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH)
     _review_ready(run_dir)

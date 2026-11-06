@@ -126,8 +126,9 @@ DEFAULT_TUNING_ARGS = {
     "health_timeout_sec": None,       # ② 服务就绪等待窗口（秒）。None=自校准（成功 service.start
                                      # 实测耗时×2，下限 900 上限 3600）；给数即固定窗口。
                                      # 27B 冷加载实测 931s 超 900 缺省——大模型给显式值或靠自校准
-    "baseline_max_age_hours": 48,     # ④ 基线新鲜度门（小时）：基线测得比这旧，本轮判不可比。
-                                     # null=关门（夜班长跑可自主决定）；缺省 48
+    "baseline_max_age_hours": None,   # ④ 基线新鲜度门（小时）：基线测得比这旧，本轮判不可比。
+                                     # 缺省 None=关门（11-07 候裁③「和skill保持一致」：skill 线
+                                     # 无新鲜度概念，一个 run 一个基线到底）；显式正数才开门
     "env_tolerances": {},             # ④ 环境容差覆盖（key→允许差值），只认容差表已有键
                                      # （npu_temp_max_c/host_loadavg_1m/npu_hbm_used_mb/
                                      # service_rss_mb）；值非数值的条目忽略并记进产物 unknown

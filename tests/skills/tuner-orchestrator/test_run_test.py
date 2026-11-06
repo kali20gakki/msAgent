@@ -151,7 +151,9 @@ def env(tmp_path: Path):
         instance.store.close()
 
 
-def _trigger(env: _Env, *, budget: int = DEFAULT_RUN_TEST_BUDGET) -> RunTestTrigger:
+def _trigger(
+    env: _Env, *, budget: int | None = DEFAULT_RUN_TEST_BUDGET
+) -> RunTestTrigger:
     """出：绑定到该环境的触发器（预算随实例走）。"""
     return RunTestTrigger(
         deps=env.deps,
@@ -483,6 +485,18 @@ def test_the_budget_cap_refuses_further_calls(env):
     assert second["status"] == "refused"
     assert "上限" in second["error"]
     assert second["used"] == 1 and len(calls) == 1
+
+
+def test_default_budget_is_uncapped(env):
+    """缺省不设（11-07 候裁①「和skill保持一致」：skill 线会话内自由跑测、
+    无次数帽）——不给 budget 时多少次都不因预算拒；旧缺省 12 的帽改为显式
+    opt-in（CLI ``--agent-run-test-budget`` 或 run 级参数给整数）。"""
+    _register_measurement(env)
+    trigger = _trigger(env)
+    for _ in range(13):  # 越过旧缺省 12 的线，证明帽已不在缺省里
+        answer = trigger("accuracy")
+        assert answer["ok"], answer
+    assert answer["used"] == 13 and answer["budget"] is None
 
 
 def test_blocked_leases_do_not_spend_the_budget(env):

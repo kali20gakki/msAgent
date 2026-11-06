@@ -730,8 +730,9 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         # 退役——停止判定归 agent 自判）：critic 审的是 diff 与读数的对账
         # （OT-8），comparison.md 是它的契约输入。对比键控在它量的那两份
         # result 上：``after_result`` 路径内嵌编辑轮次与时间戳，翻轮或同轮重测
-        # 都会换文件，旧记录对不上即重出。多轮编辑是 MAX_EDIT_ROUNDS=8 的
-        # 主路径——不键控的话第二轮起机器会拿着第一轮的 comparison 直接判。
+        # 都会换文件，旧记录对不上即重出。多轮编辑是 MAX_EDIT_ROUNDS 的
+        # 主路径（帽缺省不设、设整数才兜）——不键控的话第二轮起机器会拿着
+        # 第一轮的 comparison 直接判。
         # 迁移口径（11-02 result 族一体）下 ``after_result`` 可指向 redirect 前
         # 轮的路径：路径内嵌的是**迁移轮**号与时间戳，键控跟着实测文件走——
         # 同一轮重测落新文件即换路径改键，该论证在迁移下仍真
@@ -1158,21 +1159,21 @@ def _comparability(context: PlanContext) -> envsnap.EnvComparison:
 
 
 def _baseline_max_age_hours(context: PlanContext) -> float | None:
-    """出：基线新鲜度门的小时上限；``None``＝显式关（④）。
+    """出：基线新鲜度门的小时上限；``None``＝关（④）。
 
-    取值自 ``resolved["tuning"]["baseline_max_age_hours"]``，缺省 48——长于共享
-    集群的一个稳定窗，短到不至于把换了一批负载的现场还当同一个现场。显式
-    ``null`` 关门（真机夜班长跑可自主决定）；配置笔误（非正数/非数值）回落
-    缺省——关门必须显式，笔误不配上"悄悄不比新鲜度"。
+    取值自 ``resolved["tuning"]["baseline_max_age_hours"]``。缺省不设（11-07 候裁③
+    裁定「和skill保持一致」：skill 线无新鲜度概念——一个 run 一个基线到底，对账件
+    docs/tuner/orchestrator_vs_skill_audit.md §3.3）；开门须显式正数（量级——长于
+    共享集群的一个稳定窗——由配置方自定）。配置笔误（非正数/非数值）同判关门：
+    开门必须显式，笔误不配上"悄悄开门"；笔误在 resolver 源头已被 exit 1 拦下，
+    此处兜底与缺省同值。
     """
-    raw = ((context.resolved or {}).get("tuning") or {}).get(
-        "baseline_max_age_hours", 48
-    )
+    raw = ((context.resolved or {}).get("tuning") or {}).get("baseline_max_age_hours")
     if raw is None:
         return None
     if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
         return float(raw)
-    return 48.0
+    return None
 
 
 def _baseline_measured_at(run_dir: Path) -> str | None:

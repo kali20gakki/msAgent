@@ -20,8 +20,9 @@
 - **产物直落盘**：执行器照旧把结论写 ``tuning/<op>/rounds/<i>/`` 下的产物；本通道
   返回给 agent 的只有"跑完了 + 产物路径 + 失败说明"，**数字一律不回传**——数字经
   agent 转述就是自证，要用 ``get_artifact`` 读产物。
-- **预算**：单会话调用次数上限（``budget``，与 max_turns 同层的护栏）。只数实际
-  执行的测量：词表/状态/服务起不来与租约被占（blocked）的不计——那些没跑；
+- **预算**：单会话调用次数上限（``budget``，与 max_turns 同层的护栏；缺省
+  不设、显式给值才生效——11-07 与 skill 对齐，见常量注）。只数实际执行
+  的测量：词表/状态/服务起不来与租约被占（blocked）的不计——那些没跑；
   预量重建环里编译失败（``failure_stage=rebuild``，刀8）、参考对齐未过
   （``failure_stage=alignment``，刀8 Step 2）与生效探针判负
   （``failure_stage=effectiveness``，生效门批件）同样不计——门没过就没测到
@@ -54,10 +55,12 @@ if TYPE_CHECKING:
 
 __all__ = ["DEFAULT_RUN_TEST_BUDGET", "KIND_BY_TEST", "RunTestTrigger"]
 
-# 会话内测量次数上限的缺省。量级对标旧路径：MAX_EDIT_ROUNDS 轮 × 每轮精度/性能
-# 各一次的形态，压进一次会话后再留组合探索的余量。命令行可覆盖
-# （``--agent-run-test-budget``）。
-DEFAULT_RUN_TEST_BUDGET = 12
+# 会话内测量次数上限的缺省。None＝不设（11-07 候裁①裁定「和skill保持一致」：
+# skill 线 agent 在会话内自由跑测、无次数帽——对账件 docs/tuner/
+# orchestrator_vs_skill_audit.md §3.1 定谳此为编排器自加）。护栏改为显式
+# opt-in：命令行（``--agent-run-test-budget``）或 run 级参数给整数才设上限，
+# 机制本身保留。
+DEFAULT_RUN_TEST_BUDGET: int | None = None
 
 # run_test 的 kind 字面量 → 动作目录里的动作名。词表封闭：测量的两类之外不接受
 # （e2e 复测、采集不在"会话内触发"的设计范围——前者不由提议方触发，后者参数
@@ -89,7 +92,7 @@ class RunTestTrigger:
         run_dir: Path | str,
         phase: str,
         round_no: int,
-        budget: int = DEFAULT_RUN_TEST_BUDGET,
+        budget: int | None = DEFAULT_RUN_TEST_BUDGET,
     ) -> None:
         self._deps = deps
         self._store = store
@@ -97,7 +100,7 @@ class RunTestTrigger:
         self._run_dir = Path(run_dir)
         self._phase = phase
         self._round_no = round_no
-        self._budget = int(budget)
+        self._budget = None if budget is None else int(budget)
         self._used = 0
         # 代起机会整会话一次：起不来的失败是环境问题，重按扳机换不来不同的
         # 结果，只会多一条同样的失败任务行
@@ -154,7 +157,7 @@ class RunTestTrigger:
                 kind=kind,
             )
 
-        if self._used >= self._budget:
+        if self._budget is not None and self._used >= self._budget:
             return self._refusal(
                 f"本会话 run_test 已用 {self._used} 次（上限 {self._budget}）",
                 "测量预算耗尽——基于已有实测结论提交 op.edit",

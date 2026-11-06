@@ -102,8 +102,10 @@ OP_TRANSITIONS: dict[str, frozenset[str]] = {
 }
 
 # 单个候选内允许的 patch 轮数。超出即按"机制耗尽"收，交次候选——继续试下去的
-# 边际收益递减，而每一轮都占着卡。
-MAX_EDIT_ROUNDS = 8
+# 边际收益递减，而每一轮都占着卡。缺省 None＝不设（11-07 候裁②裁定「和skill
+# 保持一致」：skill 线 Step 7 无数值帽，停止只靠 stop_eval 四条件——对账件
+# docs/tuner/orchestrator_vs_skill_audit.md §3.2）；设整数即恢复上限（机制保留）。
+MAX_EDIT_ROUNDS: int | None = None
 
 # 采集失败后的重采次数。重采两次仍拿不到交付件，问题不在偶发因素。
 MAX_PROFILE_RETRIES = 2
@@ -994,6 +996,7 @@ def iteration_state(
         "rounds": rounds,
         # 剩余/已证伪的机制由提案在 plan.json 里声明；没声明时两者皆空，而空的
         # "已证伪"会使"候选耗尽"那条规则不触发——迭代上限由 MAX_EDIT_ROUNDS 兜
+        # （缺省不设：见常量注，11-07 与 skill 对齐；设整数才有兜底）
         "candidates": {
             "remaining": plan.get("remaining_mechanisms") or [],
             "exhausted": plan.get("exhausted_mechanisms") or [],
@@ -1247,7 +1250,7 @@ def _candidate_edit(inputs: dict[str, Any]) -> OpDecision | None:
                 "记 aborted(candidate)、转次候选",
             )
         return None  # 申报在而清单未收口：停泊面说缺口，会话补收口
-    if int(inputs.get("edit_round") or 0) > MAX_EDIT_ROUNDS:
+    if MAX_EDIT_ROUNDS is not None and int(inputs.get("edit_round") or 0) > MAX_EDIT_ROUNDS:
         return _decision(
             REJECT,
             OpReason.REJECT_EXHAUSTED,

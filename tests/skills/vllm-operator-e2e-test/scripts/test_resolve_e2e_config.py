@@ -90,14 +90,27 @@ def test_existing_stderr_warns_now_collected(monkeypatch, tmp_path):
 
 def test_defaults_are_production_caliber(monkeypatch, tmp_path):
     """不配 tuning 段 → max_rounds 缺省 None（11-06 skill 对齐：不设上限）、
-    no_gain_rounds 默认 3，无冒烟告警——None 不触发照妖镜（告警只照显式小值）。
+    no_gain_rounds 默认 3、baseline_max_age_hours 缺省 None（11-07 候裁③与
+    skill 对齐：无新鲜度概念），无冒烟告警——None 不触发照妖镜（告警只照
+    显式小值）。
 
-    修前默认 10：yaml 缺键时 resolver 静默注上限，D 阶段落 user_goal 后判定
-    面就有了编排器自己加的轮数帽——11-06 用户直令「不要擅自加这种 max-rounds」。
+    修前默认 10（max_rounds）/ 48（baseline_max_age_hours）：yaml 缺键时
+    resolver 静默注值，D 阶段落 user_goal 后判定面就有了编排器自己加的帽——
+    11-06 用户直令「不要擅自加这种 max-rounds」、11-07 候裁③同款清案。
     """
     resolved = _run_resolve(monkeypatch, tmp_path, "")
     assert resolved["tuning"]["max_rounds"] is None
     assert resolved["tuning"]["no_gain_rounds"] == 3
+    assert resolved["tuning"]["baseline_max_age_hours"] is None
+    assert resolved["warnings"] == []
+
+
+def test_baseline_max_age_explicit_value_passes_through(monkeypatch, tmp_path):
+    """显式正数原样透传并过校验——年龄门缺省关、要开门靠配置（11-07 候裁③）。"""
+    resolved = _run_resolve(
+        monkeypatch, tmp_path, "tuning:\n  baseline_max_age_hours: 24\n"
+    )
+    assert resolved["tuning"]["baseline_max_age_hours"] == 24
     assert resolved["warnings"] == []
 
 

@@ -92,8 +92,12 @@ _CALLER_SCAN_MAX_LINE_CHARS = 400
 # 产不出这个词，「补齐后重审」的承诺机制上不可达（真机 1.95 round 2 误杀）
 CRITIC_VERDICTS = CRITIC_VERDICT_VALUES
 
-# 审查调用的默认超时。超时按 reject——拿不到审查结论时默认不合入。
-CRITIC_TIMEOUT_SEC = 300.0
+# 审查调用的默认超时。None＝不设（11-07 候裁⑤裁定「和skill保持一致」：skill 线
+# 评审在 agent 会话内完成、无机器超时——对账件 docs/tuner/orchestrator_vs_skill_audit.md
+# §3.5；且超时烧候选与收口守卫「账不齐不烧候选」哲学相逆）。任务参数显式
+# ``timeout_sec``（或本常量设回秒数）即恢复：显式要了超时才按超时办——超时按
+# reject 并标 ``timed_out`` 留痕的语义不变。
+CRITIC_TIMEOUT_SEC: float | None = None
 
 # ``result_saver.py`` 的 ``--mode`` 词表。**它不是计时方法**：计时方法是
 # ``--timing-method``（event / sim / msprof / …），而 mode 说的是跑在板上还是仿真。
@@ -1979,10 +1983,10 @@ def critic(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "timed_out": False,
         }
     else:
+        raw_timeout = params.get("timeout_sec", CRITIC_TIMEOUT_SEC)
+        timeout_sec = None if raw_timeout is None else float(raw_timeout)
         try:
-            answer = reviewer(
-                evidence, float(params.get("timeout_sec", CRITIC_TIMEOUT_SEC))
-            )
+            answer = reviewer(evidence, timeout_sec)
         except TimeoutError:
             answer = {
                 "verdict": "reject",

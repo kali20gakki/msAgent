@@ -272,12 +272,17 @@ def test_snapshot_scope_is_per_round(tmp_path):
 
 
 def test_old_baseline_age_gates_comparability(tmp_path):
-    """④ 基线新鲜度：基线测得太久（缺省 48h 上限）本轮判不可比——快照比对说
-    "环境没怎么变"的前提是"比的是不久前的基线"，现场早换了批次时这份比对
-    支撑不了"可比"这个结论。"""
+    """④ 基线新鲜度：开门（显式 48h 上限）后基线测得太久本轮判不可比——快照
+    比对说"环境没怎么变"的前提是"比的是不久前的基线"，现场早换了批次时这份
+    比对支撑不了"可比"这个结论。年龄门缺省不设（11-07 候裁③与 skill 对齐），
+    须 resolved 显式给值。"""
     from datetime import datetime, timedelta, timezone
 
-    run_dir, store, context = plan_context(tmp_path, bench_lock_match=True)
+    run_dir, store, context = plan_context(
+        tmp_path,
+        resolved={"tuning": {"baseline_max_age_hours": 48}},
+        bench_lock_match=True,
+    )
     write_snapshots(run_dir, snap(npu_temp_max_c=45.0), snap(npu_temp_max_c=46.0))
     stale = (datetime.now(timezone.utc) - timedelta(hours=100)).isoformat()
     (run_dir / "baseline" / "baseline.json").write_text(
@@ -313,10 +318,14 @@ def test_fresh_baseline_stays_comparable(tmp_path):
 
 def test_age_gate_reads_snapshot_captured_at_as_fallback(tmp_path):
     """旧 run 的 baseline.json 无 measured_at 时读快照 captured_at 兜底；量不到
-    测量时间则不拦——不用猜的时间拦人。"""
+    测量时间则不拦——不用猜的时间拦人。年龄门须显式开（缺省不设，候裁③）。"""
     from datetime import datetime, timedelta, timezone
 
-    run_dir, store, context = plan_context(tmp_path, bench_lock_match=True)
+    run_dir, store, context = plan_context(
+        tmp_path,
+        resolved={"tuning": {"baseline_max_age_hours": 48}},
+        bench_lock_match=True,
+    )
     stale = (datetime.now(timezone.utc) - timedelta(hours=100)).isoformat()
     # 快照带 captured_at（capture() 本就落它），baseline.json 不带 measured_at
     write_snapshots(
@@ -332,7 +341,9 @@ def test_age_gate_reads_snapshot_captured_at_as_fallback(tmp_path):
 
 def test_age_gate_null_config_disables(tmp_path):
     """tuning.baseline_max_age_hours=null 显式关门（夜班长跑可自主决定）；
-    配了笔误值回落缺省 48——关门必须显式，笔误不配上"悄悄不比新鲜度"。"""
+    配了笔误值同判关门——开门必须显式，笔误不配上"悄悄开门"；笔误在
+    resolver 源头已被 exit 1 拦下，此处兜底与缺省同值（11-07 候裁③后缺省
+    即关门，缺省面见 test_age_gate_defaults_to_off）。"""
     from datetime import datetime, timedelta, timezone
 
     stale = (datetime.now(timezone.utc) - timedelta(hours=100)).isoformat()
@@ -349,6 +360,29 @@ def test_age_gate_null_config_disables(tmp_path):
     task = handlers.plan_tasks(context)[0]
     store.close()
     assert task.params["comparable"] is True
+
+
+def test_age_gate_defaults_to_off(tmp_path):
+    """缺省不设（11-07 候裁③「和skill保持一致」：skill 线无新鲜度概念——
+    一个 run 一个基线到底）：resolved 不带该键时陈旧基线不单独触发不可比，
+    开门须显式正数。对账件 docs/tuner/orchestrator_vs_skill_audit.md §3.3。"""
+    from datetime import datetime, timedelta, timezone
+
+    run_dir, store, context = plan_context(
+        tmp_path,
+        resolved={"tuning": {"no_gain_rounds": 3}},  # tuning 段在场、年龄门键缺席
+        bench_lock_match=True,
+    )
+    write_snapshots(run_dir, snap(npu_temp_max_c=45.0), snap(npu_temp_max_c=46.0))
+    stale = (datetime.now(timezone.utc) - timedelta(hours=100)).isoformat()
+    (run_dir / "baseline" / "baseline.json").write_text(
+        json.dumps({"throughput_median": 100.0, "measured_at": stale}),
+        encoding="utf-8",
+    )
+    task = handlers.plan_tasks(context)[0]
+    store.close()
+    assert task.params["comparable"] is True
+    assert not task.params["comparable_reasons"]
 
 
 def test_env_tolerance_override_widens_the_band(tmp_path):

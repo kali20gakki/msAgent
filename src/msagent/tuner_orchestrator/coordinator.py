@@ -1863,20 +1863,21 @@ class Coordinator:
         spec = reg.role_spec(role)
         return int(getattr(spec, "max_turns", 120) or 120)
 
-    def _agent_run_test_budget(self) -> int:
-        """出：单会话 run_test 次数上限（P2.7）。
+    def _agent_run_test_budget(self) -> int | None:
+        """出：单会话 run_test 次数上限（P2.7）；``None``＝不设。
 
         与 max_turns 同层的护栏：那层防"步数失控"，这层防"测量烧卡"。缺省取
-        ``tasks/run_test.py`` 的 DEFAULT_RUN_TEST_BUDGET，run 级参数
-        ``agent_run_test_budget``（``--agent-run-test-budget``）可覆盖。预算随
-        RunTestTrigger 实例走——每次调起一个新实例，跨调起不累计。
+        ``tasks/run_test.py`` 的 DEFAULT_RUN_TEST_BUDGET——11-07 起缺省 None＝
+        不设（候裁①「和skill保持一致」：skill 线无此帽），run 级参数
+        ``agent_run_test_budget``（``--agent-run-test-budget``）显式给值才设上限。
+        预算随 RunTestTrigger 实例走——每次调起一个新实例，跨调起不累计。
         """
         override = self.params.get("agent_run_test_budget")
         if override:
             return int(override)
         from msagent.tuner_orchestrator.tasks.run_test import DEFAULT_RUN_TEST_BUDGET
 
-        return int(DEFAULT_RUN_TEST_BUDGET)
+        return DEFAULT_RUN_TEST_BUDGET
 
     def _effective_undecidable(self) -> str:
         """出：生效态无法判定时的说明；可判定时为空串。

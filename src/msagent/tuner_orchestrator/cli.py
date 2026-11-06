@@ -130,7 +130,8 @@ def add_tuner_parser(subparsers: Any) -> None:
         "--agent-run-test-budget",
         type=int,
         default=None,
-        help="单会话 run_test 测量次数上限（P2.7；缺省 12，只对 operator 生效）",
+        help="单会话 run_test 测量次数上限（P2.7；缺省不设，"
+        "显式传值才启用，只对 operator 生效）",
     )
     run_parser.add_argument(
         "--agent-approval",
@@ -185,7 +186,8 @@ def add_tuner_parser(subparsers: Any) -> None:
         "--agent-run-test-budget",
         type=int,
         default=None,
-        help="单会话 run_test 测量次数上限（P2.7；缺省 12，只对 operator 生效）",
+        help="单会话 run_test 测量次数上限（P2.7；缺省不设，"
+        "显式传值才启用，只对 operator 生效）",
     )
     resume_parser.add_argument(
         "--agent-approval",
@@ -483,8 +485,9 @@ def _agent_params(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
     turns = getattr(args, "agent_max_turns", None)
     if turns:
         params["agent_max_turns"] = int(turns)
-    # run_test 测量预算（P2.7）：与步数上限同层的护栏、同款一次性语义——缺省 12
-    # （tasks/run_test.py），此处覆盖；预算随触发器实例走，跨调起不累计
+    # run_test 测量预算（P2.7）：与步数上限同层的护栏、同款一次性语义——缺省
+    # 不设（tasks/run_test.py，11-07 与 skill 对齐），此处显式给值才设帽；
+    # 预算随触发器实例走，跨调起不累计
     budget = getattr(args, "agent_run_test_budget", None)
     if budget:
         params["agent_run_test_budget"] = int(budget)

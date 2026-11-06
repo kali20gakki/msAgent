@@ -43,11 +43,14 @@ def test_transition_table_covers_every_state():
     assert om.OP_TRANSITIONS[om.REJECT] == frozenset()
 
 
-def test_every_decision_target_is_a_legal_transition():
+def test_every_decision_target_is_a_legal_transition(monkeypatch):
     """判定给出的每个目标都必须在迁移表内——表是唯一权威。
 
     四段收敛后判定入口只剩三态：基线段（含采集锚点）、编辑段、结论门禁。
+    轮数上限缺省不设（11-07 候裁②）：样本表里「超帽走 REJECT」的用例须显式
+    装回帽再采样。
     """
+    monkeypatch.setattr(om, "MAX_EDIT_ROUNDS", 8)
     samples = [
         (om.OP_BASELINE, {"build_failed": True}),
         # 四门齐（scope+基线读数+采集件+契约 CSV）才进编辑段
@@ -528,7 +531,7 @@ def test_qualified_candidate_with_closed_list_is_not_burned_by_work_state():
     assert decision.reason == om.OpReason.PATCH_READY
 
 
-def test_effectiveness_failure_blocks_patch_from_reaching_critic():
+def test_effectiveness_failure_blocks_patch_from_reaching_critic(monkeypatch):
     """门序：生效门先于进审查——patch 到达 OT-8 而测量地基是旧栈＝正负号判
     错地基。轮次耗尽（预算终局）先于生效门：候选已死，拒因取更准的那个。"""
     blocked = decide(
@@ -539,6 +542,8 @@ def test_effectiveness_failure_blocks_patch_from_reaching_critic():
     )
     assert blocked is not None and blocked.target == om.REJECT
     assert blocked.reason == om.OpReason.REJECT_ENV_OR_BUILD
+    # 轮数上限缺省不设（11-07 候裁②）：本用例钉门序，须显式装回帽
+    monkeypatch.setattr(om, "MAX_EDIT_ROUNDS", 8)
     exhausted = decide(
         om.CANDIDATE_EDIT,
         edit_round=om.MAX_EDIT_ROUNDS + 1,
@@ -805,11 +810,21 @@ def test_pending_proposal_accept_withholds_render_recovery():
     assert pending is not None and "SUBMIT_RESULT" in pending.action
 
 
-def test_edit_rounds_are_capped():
-    """迭代轮数有上限：继续试下去边际收益递减，而每轮都占着卡。"""
-    decision = decide(om.CANDIDATE_EDIT, edit_round=om.MAX_EDIT_ROUNDS + 1)
+def test_edit_rounds_are_capped(monkeypatch):
+    """迭代轮数上限是显式机制：设了整数，超出即按"机制耗尽"收——继续试下去
+    边际收益递减，而每轮都占着卡。"""
+    monkeypatch.setattr(om, "MAX_EDIT_ROUNDS", 2)
+    decision = decide(om.CANDIDATE_EDIT, edit_round=3)
     assert decision is not None and decision.target == om.REJECT
     assert decision.reason == om.OpReason.REJECT_EXHAUSTED
+
+
+def test_edit_rounds_default_to_uncapped():
+    """缺省不设（11-07 候裁②「和skill保持一致」：skill 线 Step 7 无数值帽，
+    停止只靠 stop_eval 四条件）——不设帽时轮次再深也不因轮数判弃，判定面
+    对深迭代如实返回"未完成"而非耗尽。"""
+    assert om.MAX_EDIT_ROUNDS is None
+    assert decide(om.CANDIDATE_EDIT, edit_round=99) is None
 
 
 # ------------------------------------------------------------- 冻结输入
@@ -1168,6 +1183,29 @@ def test_critic_timeout_is_recorded_as_reject(tmp_path):
         )
     )
     assert payload["verdict"] == "reject" and payload["timed_out"] is True
+
+
+def test_critic_timeout_default_none_and_explicit_passthrough(tmp_path):
+    """审查超时缺省不设（11-07 候裁⑤「和skill保持一致」：skill 线评审在
+    agent 会话内完成、无机器超时）；显式 ``timeout_sec`` 原样到审查者——
+    双向对照：缺省 None／显式数值。"""
+
+    seen: list[float | None] = []
+
+    def recorder(evidence, timeout):
+        seen.append(timeout)
+        return {"verdict": "approve", "rationale": "ok"}
+
+    for params in ({}, {"timeout_sec": 99}):
+        result, _ = run_action(
+            op_exec.critic,
+            tmp_path,
+            {"op": "demo", "round_no": 1, **params},
+            scripts=FakeScripts(),
+            critic=recorder,
+        )
+        assert result.ok and result.metrics["critic_verdict"] == "approve"
+    assert seen == [None, 99.0]
 
 
 def test_critic_out_of_vocabulary_verdict_becomes_reject(tmp_path):
