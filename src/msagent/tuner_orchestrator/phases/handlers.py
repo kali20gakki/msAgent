@@ -852,24 +852,40 @@ def _result_has_timing(path: Any) -> bool:
 
 def _selected_op(run_dir: Any, round_no: int) -> str:
     """入：``run_dir`` run 根目录、``round_no`` 轮号。出：本轮 hotspots.json 的
-    selected 候选算子名；无 selected 候选时为空串。
+    selected 候选算子名；selected 缺席而保底回桌已把候选改写成护送态
+    （qualified_pending_review）时跟到护送候选；两者皆无时为空串。
 
     折算参数推算与算子级 MFU 链派发（缺口 C）共用同一取数——两处各读一份
     会在候选口径上漂移（推算说算子是 A、MFU 过滤按 B，报告里两行数字说的
     就不是同一个算子）。
+
+    护送态跟随（结构口续刀，1.95 27B round-6 实锤）：保底回桌的现场处置
+    （``Coordinator._escort_qualified_candidate``）把 selected 改写成
+    qualified_pending_review——防的是 ATTRIBUTION 把送审候选当活候选再调
+    一轮；但「本轮调优的算子」这一口径要跟着候选走完 E2E 终审，只认
+    selected 的读取面让护送流永远凑不齐折算五参（EV-4 双缺席 BLOCKED：
+    +50.6% 候选送审、三轮复测与精度比对全走完、报告卡死）。两态并存取
+    selected——活选先于送审的确定性次序，不按池内先后。协调器 ``_op_facts``
+    仍只认 selected 是**有意的口径分野**：那侧喂子状态机迭代控制（护送后
+    本轮已无活选，空串才是对的），本侧喂终审报告取数（候选是谁就报谁）；
+    ATTRIBUTION 重选池的非活判定（predicates 侧把护送态计入不可选）是
+    第三套读取面，各守各的口径。
     """
     hotspots = (
         _json_or_none(Path(run_dir) / f"round-{round_no}" / "hotspots.json") or {}
     )
-    selected = next(
-        (
-            c
-            for c in (hotspots.get("candidates") or [])
-            if isinstance(c, dict) and c.get("status") == "selected"
-        ),
-        None,
-    )
-    return str((selected or {}).get("op") or "")
+    for status in ("selected", "qualified_pending_review"):
+        selected = next(
+            (
+                c
+                for c in (hotspots.get("candidates") or [])
+                if isinstance(c, dict) and c.get("status") == status
+            ),
+            None,
+        )
+        if selected is not None:
+            return str(selected.get("op") or "")
+    return ""
 
 
 def _derive_projection_params(run_dir: Any, round_no: int) -> dict[str, Any] | None:
@@ -879,8 +895,9 @@ def _derive_projection_params(run_dir: Any, round_no: int) -> dict[str, Any] | N
 
     五参全是盘上事实（结构口刀，11-02 拍板 A）：
 
-    - ``op``＝本轮 hotspots.json 的 selected 候选（与协调器 ``_op_facts``
-      同一取数，``_selected_op`` 共享）；
+    - ``op``＝本轮 hotspots.json 的 selected 候选，selected 缺席时跟到
+      护送态候选（``_selected_op`` 共享取数；保底回桌改写状态后终审报告
+      仍须认得本轮算子）；
     - 算子级两件＝freeze 键 ``op_baseline_result`` / ``op_after_result`` 现值
       ——经 ``om.freeze_op_inputs`` 现算（OT 冻结的同一取数口，含 redirect
       迁移轮路径；勿重读 events.jsonl，判读注记四）。``edit_round`` 取

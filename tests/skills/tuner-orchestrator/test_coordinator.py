@@ -840,13 +840,15 @@ def _seed_projection_facts(
     optimized_board: str,
     baseline_rounds: list[float],
     optimized_rounds: list[float],
+    candidates: list[dict] | None = None,
 ) -> None:
-    """入：推算兜底所需的盘上事实——hotspots 选中态、state 游标、算子级两件
+    """入：推算兜底所需的盘上事实——hotspots 候选池、state 游标、算子级两件
     计时件、两侧 E2E 每轮一件归一化件。出：无（全落 ``run_dir`` 下）。
 
     ``baseline_board``/``optimized_board`` 是文件名（带时间戳，钉 4 复刻真机
     件名形态用）；归一化件带 ``mean_ttft_ms`` 是键全形态——中位选件只核吞吐
-    键，TTFT 在场只是让件更接近真机。
+    键，TTFT 在场只是让件更接近真机。``candidates`` 缺省＝selected 单候选；
+    传入＝整池覆写（钉 5 复刻保底回桌改写后的护送态池形态用）。
     """
     round_dir = run_dir / f"round-{round_no}"
     tuning = round_dir / "tuning" / op
@@ -859,8 +861,11 @@ def _seed_projection_facts(
     (edit_dir / optimized_board).write_text(
         json.dumps({"kernel_avg_us": optimized_us}), encoding="utf-8"
     )
+    pool = candidates if candidates is not None else [
+        {"op": op, "status": "selected"}
+    ]
     (round_dir / "hotspots.json").write_text(
-        json.dumps({"candidates": [{"op": op, "status": "selected"}]}),
+        json.dumps({"candidates": pool}),
         encoding="utf-8",
     )
     (run_dir / "state").mkdir(exist_ok=True)
@@ -1057,6 +1062,92 @@ def test_e2e_projection_derivation_replicates_27b_round3(tmp_path):
     assert Path(task.params["e2e_perf_baseline"]).name == "r2.json"
     assert Path(task.params["e2e_perf_optimized"]).name == "r2.json"
     assert (run_dir / "baseline" / "e2e" / "perf" / "r2.json").exists()
+
+
+def test_e2e_projection_derivation_follows_escorted_candidate(tmp_path):
+    """钉 5（护送态跟随，1.95 27B round-6 现场复刻、取证件逐值复刻）：
+    保底回桌的现场处置把 selected 改写成 qualified_pending_review（防
+    ATTRIBUTION 把送审候选当活候选再调）后，「本轮算子」口径要跟着候选
+    走完 E2E 终审——只认 selected 的推算面让护送流永远凑不齐折算五参，
+    EV-4 双缺席 BLOCKED（+50.6% 候选送审、三轮复测与精度比对全走完、
+    报告卡死）。夹具复刻现场池形态：护送候选带 qualified_round/
+    qualified_speedup_pct 登记键、board 件名与两侧三轮读数取真机值。
+    两面一起断：派发面 report.projection 五参照常装配、冻结面 present 真。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    _seed_projection_facts(
+        run_dir,
+        6,
+        op="ConcatD",
+        baseline_us=137770.8,
+        optimized_us=68068.5,
+        baseline_board="baseline_board_20261106T044734Z.json",
+        optimized_board="round1_board_20261106T050038Z.json",
+        baseline_rounds=[69.8322, 77.5733, 70.123],
+        optimized_rounds=[69.6188, 71.0087, 69.7162],
+        candidates=[
+            {
+                "op": "ConcatD",
+                "status": "qualified_pending_review",
+                "qualified_round": 6,
+                "qualified_speedup_pct": 50.593,
+            }
+        ],
+    )
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        round_no=6,
+        done=_E2E_DONE,
+        params={"candidates_remaining": 0},
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "report.projection"
+    assert task.params["op"] == "ConcatD"
+    # 算子级两件＝freeze 键现值（round-6 现场的两份 board 件名）
+    assert Path(task.params["operator_baseline"]).is_absolute()
+    assert Path(task.params["operator_baseline"]).as_posix().endswith(
+        "tuning/ConcatD/baseline/baseline_board_20261106T044734Z.json"
+    )
+    assert Path(task.params["operator_optimized"]).as_posix().endswith(
+        "tuning/ConcatD/rounds/1/round1_board_20261106T050038Z.json"
+    )
+    # 两侧三轮中位都落 r3（基线 70.123、优化 69.7162——现场读数）
+    assert Path(task.params["e2e_perf_baseline"]).name == "r3.json"
+    assert Path(task.params["e2e_perf_optimized"]).name == "r3.json"
+
+    coordinator = make_coordinator(tmp_path)
+    try:
+        frozen = coordinator._freeze(pm.E2E_VALIDATE, 6)
+        assert frozen["projection_params_present"] is True
+    finally:
+        coordinator.close()
+
+
+def test_selected_op_prefers_active_selection_over_escorted(tmp_path):
+    """钉 5b（次序钉）：护送态与 selected 并存（理论上换轮重选后的形态）取
+    selected——活选先于送审、按状态不按池内先后（护送候选刻意放池首，
+    按先后取会取错）。直接钉读取面。"""
+    run_dir = tmp_path / "tuner-demo"
+    round_dir = run_dir / "round-1"
+    round_dir.mkdir(parents=True)
+    (round_dir / "hotspots.json").write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {
+                        "op": "escorted_op",
+                        "status": "qualified_pending_review",
+                        "qualified_round": 1,
+                    },
+                    {"op": "active_op", "status": "selected"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert handlers._selected_op(run_dir, 1) == "active_op"
 
 
 def _seed_ev_green_round(
