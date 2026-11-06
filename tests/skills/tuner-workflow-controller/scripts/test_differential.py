@@ -120,6 +120,18 @@ GOLDEN_CASES = _golden_cases()
 def _normalize(payload: dict) -> dict:
     """抹掉与判定无关的差异（告警列表为新实现新增的附加信息）。"""
     cleaned = {k: v for k, v in payload.items() if k != "warnings"}
+    # max_rounds 缺省分歧＝11-06 用户直令（skill 模式停止条件对齐、不擅自加轮数
+    # 上限）：新实现三层缺省 None（不设上限），冻结旧实现仍是 10——这是**有意**
+    # 分歧（与 warnings 同类的附加面），不参与逐字段比对；显式配了上限的样本
+    # 两侧行为一致，仍受比对保护。
+    derived = cleaned.get("derived_state")
+    if isinstance(derived, dict) and "max_rounds" in derived:
+        cleaned = {
+            **cleaned,
+            "derived_state": {
+                k: v for k, v in derived.items() if k != "max_rounds"
+            },
+        }
     return cleaned
 
 

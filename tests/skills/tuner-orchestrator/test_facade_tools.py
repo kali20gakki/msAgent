@@ -187,12 +187,15 @@ async def test_tuner_run_omits_budget_flag_when_unset(tmp_path: Path, captured: 
 
     11-05 用户直令：skill 模式无墙钟截断，编排器默认同口径——显式传值的
     组装对照钉在 test_tuner_run_assembles_the_cli_flags（60 → "60.0"）。
+    11-06 同型追加：max_rounds 缺省不设（skill 停止条件对齐——不硬编码轮数），
+    argv 也不带 --max-rounds；显式传值对照钉在同上（9 → "9"）。
     """
     await tuner_run.ainvoke(
         {"action": "run", "model": "Qwen3-8B", "run_dir": str(tmp_path / "r")}
     )
     argv = captured.calls[0][0]
     assert "--budget-minutes" not in argv
+    assert "--max-rounds" not in argv
 
 
 @pytest.mark.asyncio

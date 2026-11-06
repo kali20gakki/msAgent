@@ -42,15 +42,30 @@ def test_bug1_legacy_misjudges_after_round_10(make_run):
 def test_bug1_fixed_sorts_by_number(make_run):
     """新实现：按轮号数字排序，round-12 被正确识别为最新轮并判回退。
 
-    12 轮已超过默认 max_rounds=10，故停止类 verdict 带 rollback 前缀——
-    正是"先回退再停"的语义。
+    显式 max_rounds=10、12 轮超限，故停止类 verdict 带 rollback 前缀——
+    正是"先回退再停"的语义（上限缺省已不设——11-06 skill 对齐，见
+    test_bug1_default_cap_is_gone 对默认面的对照钉）。
     """
     root = make_run(_twelve_rounds_last_negative())
-    verdict = decision.evaluate_from_root(root, {})
+    verdict = decision.evaluate_from_root(root, {"max_rounds": 10})
     assert verdict.round_directive is not None
     assert verdict.round_directive["directive"] == "rollback"
     assert verdict.action == "rollback_then_stop_max_rounds"
     assert verdict.derived_state["rounds_completed"] == 12
+
+
+def test_bug1_default_cap_is_gone(make_run):
+    """12 轮、三层均未配置上限 → 缺省不设轮数上限（11-06 用户直令 skill 对齐）。
+
+    skill 线 stop_condition_eval 默认 max_rounds=None（不限制，仅靠条件判定）；
+    编排器同口径——旧默认 10 会在第 10 轮静默收口（冒烟配置血统案的放大器），
+    1.95 27B run 即被显式 max_rounds=1 在 round-6 判停。修后：12 轮无上限
+    配置 → 不触发 stop_max_rounds，负收益轮照常 rollback_then_continue。
+    """
+    root = make_run(_twelve_rounds_last_negative())
+    verdict = decision.evaluate_from_root(root, {})
+    assert verdict.action == "rollback_then_continue"
+    assert verdict.derived_state["max_rounds"] is None
 
 
 def test_bug1_fixed_continues_within_round_limit(make_run):

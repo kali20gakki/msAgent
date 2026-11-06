@@ -89,8 +89,27 @@ def test_existing_stderr_warns_now_collected(monkeypatch, tmp_path):
 
 
 def test_defaults_are_production_caliber(monkeypatch, tmp_path):
-    """不配 tuning 段（全默认 10/3）→ 无冒烟告警：默认值本身是正式口径。"""
+    """不配 tuning 段 → max_rounds 缺省 None（11-06 skill 对齐：不设上限）、
+    no_gain_rounds 默认 3，无冒烟告警——None 不触发照妖镜（告警只照显式小值）。
+
+    修前默认 10：yaml 缺键时 resolver 静默注上限，D 阶段落 user_goal 后判定
+    面就有了编排器自己加的轮数帽——11-06 用户直令「不要擅自加这种 max-rounds」。
+    """
     resolved = _run_resolve(monkeypatch, tmp_path, "")
-    assert resolved["tuning"]["max_rounds"] == 10
+    assert resolved["tuning"]["max_rounds"] is None
     assert resolved["tuning"]["no_gain_rounds"] == 3
+    assert resolved["warnings"] == []
+
+
+def test_explicit_null_max_rounds_passes_validation(monkeypatch, tmp_path):
+    """tuning 段显式 max_rounds: null → 不限制且过校验（None 守卫钉）。
+
+    修前 None < 1 会 TypeError 崩（校验按数值写死）；与 skill 线
+    stop_condition_eval 的 null=不限制同口径。
+    """
+    resolved = _run_resolve(
+        monkeypatch, tmp_path,
+        "tuning:\n  max_rounds: null\n  no_gain_rounds: 2\n",
+    )
+    assert resolved["tuning"]["max_rounds"] is None
     assert resolved["warnings"] == []

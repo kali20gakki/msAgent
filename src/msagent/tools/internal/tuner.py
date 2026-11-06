@@ -84,7 +84,13 @@ class _TunerRunArgs(BaseModel):
             "显式传值才开预算窗）"
         ),
     )
-    max_rounds: int = Field(default=20, description="轮次上限")
+    max_rounds: int | None = Field(
+        default=None,
+        description=(
+            "轮次上限；缺省不设（与 CLI --max-rounds 同口径：skill 模式停止条件"
+            "对齐，不硬编码轮数，显式传值才开上限窗）"
+        ),
+    )
     dataset: str | None = Field(
         default=None, description="golden 问答数据集路径（精度底座；缺省用配置内默认）"
     )
@@ -168,9 +174,9 @@ async def tuner_run(**kwargs: Any) -> dict[str, Any]:
             args.mode,
             "--goal",
             str(args.goal_pct),
-            "--max-rounds",
-            str(args.max_rounds),
         ]
+        if args.max_rounds is not None:
+            argv += ["--max-rounds", str(args.max_rounds)]
         if args.budget_minutes is not None:
             argv += ["--budget-minutes", str(args.budget_minutes)]
         if args.dataset:

@@ -12,7 +12,8 @@
   1. CLI 显式参数（人工补跑判定时覆盖用）
   2. baseline.json 的 user_goal（agent 在 D 阶段按「对话显式输入 > e2e_config.yaml
      tuning 段 > 默认值」落盘）
-  3. 内置默认：goal 5%、max_rounds 10、no_gain_pct 2%、no_gain_rounds 3
+  3. 内置默认：goal 5%、max_rounds None（不设上限——11-06 与 skill 模式停止
+     条件对齐）、no_gain_pct 2%、no_gain_rounds 3
 
 输入（产物根目录）：
   baseline/baseline.json          基线摘要（含口径锁定与用户指标）
@@ -51,7 +52,8 @@ def main() -> int:
         "--max-rounds",
         type=int,
         default=None,
-        help="轮数上限（默认读 baseline.json user_goal.max_rounds，再默认 10；"
+        help="轮数上限（读 baseline.json user_goal.max_rounds；三层均缺省＝不设上限"
+        "——11-06 与 skill 模式停止条件对齐，不硬编码轮数；"
         "e2e_config.yaml tuning.max_rounds 可配置）",
     )
     parser.add_argument(

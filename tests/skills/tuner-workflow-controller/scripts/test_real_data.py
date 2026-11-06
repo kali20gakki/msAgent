@@ -13,7 +13,8 @@
 * r1 的 -4.29% 落在噪声带内，但现网口径（增量 <0 即回退）仍判回退——噪声裁决
   依赖上游置 ``comparable=false``，不在本层。
 
-前三个用例做新旧差分（必须完全一致，证明库化未改变真实场景下的行为）；
+前三个用例做新旧差分（经 _normalize 抹平有意分歧面后完全一致，证明库化未改变
+真实场景下的行为——max_rounds 缺省分歧系 11-06 skill 对齐刀，见 _normalize 注）；
 后两个用例覆盖历史产物常见的字段漏填，属预期分歧（P0 的修复点）。
 """
 
@@ -25,6 +26,24 @@ from typing import Any
 
 import pytest
 from conftest import run_legacy, run_shell
+
+
+def _normalize(payload: dict) -> dict:
+    """抹掉有意分歧面（与 test_differential._normalize 同口径）。
+
+    max_rounds 缺省分歧＝11-06 用户直令（skill 模式停止条件对齐、不擅自加
+    轮数上限）：新实现三层缺省 None（不设上限），冻结旧实现仍是 10——有意
+    分歧，不参与逐字段比对；显式配了上限的样本两侧行为一致，仍受比对保护。
+    warnings 为新实现附加面，同样不参与比对（本组样本两侧均无告警）。
+    """
+    cleaned = {k: v for k, v in payload.items() if k != "warnings"}
+    derived = cleaned.get("derived_state")
+    if isinstance(derived, dict) and "max_rounds" in derived:
+        cleaned = {
+            **cleaned,
+            "derived_state": {k: v for k, v in derived.items() if k != "max_rounds"},
+        }
+    return cleaned
 
 REAL_DATA = json.loads(
     (Path(__file__).parent / "fixtures" / "real" / "qwen3_8_27b_decode.json").read_text(
@@ -110,7 +129,7 @@ def test_real_data_matches_legacy(
     rc_new, out_new = run_shell(root)
 
     assert rc_old == rc_new, f"{case}: 退出码不一致"
-    assert out_old == out_new, f"{case}: verdict 字段不一致"
+    assert _normalize(out_old) == _normalize(out_new), f"{case}: verdict 字段不一致"
     assert out_new["action"] == expect_action
     assert out_new["round_directive"]["directive"] == expect_directive
 

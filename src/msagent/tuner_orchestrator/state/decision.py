@@ -46,7 +46,11 @@ __all__ = [
 
 ROUND_RE = re.compile(r"^round-(\d+)$")
 
-DEFAULT_MAX_ROUNDS = 10
+# 轮数上限缺省不设（11-06 用户直令与 skill 模式对齐）：skill 线 stop_condition_eval
+# 默认 max_rounds=None（「null=不限制，仅靠条件判定」）——停止判定只认
+# goal/候选耗尽/连续无收益这些条件，不硬编码轮数。上限须显式配置才生效
+# （CLI --max-rounds / e2e_config.yaml tuning 段 / baseline user_goal 三层任一）。
+DEFAULT_MAX_ROUNDS: int | None = None
 DEFAULT_GOAL_PCT = 5.0
 DEFAULT_NO_GAIN_PCT = 2.0
 DEFAULT_NO_GAIN_ROUNDS = 3  # 连续 3 轮无正收益即停止
@@ -105,7 +109,8 @@ class RoundData:
 class LoopParams:
     """循环参数（三层解析后的结果）。"""
 
-    max_rounds: int
+    # None＝不设轮数上限（11-06 skill 对齐口径；见 DEFAULT_MAX_ROUNDS 注）
+    max_rounds: int | None
     goal_pct: float
     no_gain_pct: float
     no_gain_rounds: int
@@ -264,7 +269,7 @@ def collect(
     # 【缺陷①修复】按轮号数字排序，而非目录名字符串。
     # 字符串序下 round-10/11/12 会排在 round-2 之前，而下游的 done[-1]（最新轮）、
     # reversed(done)（无进展计数）、_last_effective（生效态推导）全部依赖顺序，
-    # 默认 max_rounds=10 跑满即触发误判。
+    # 旧默认 max_rounds=10 时代跑满即触发误判（现缺省不设上限，排序正确性不变）。
     rounds.sort(key=lambda item: item.round_no)
 
     # 【第六刀消费面】消费侧出处核：可读轮的 producer 戳 vs 当前进程代码身份。
@@ -301,7 +306,8 @@ def _resolve_loop_params(inputs: EvalInputs) -> LoopParams:
     * 第一层 CLI：仅人工补跑判定时使用（agent 常规调用不传循环参数）。
     * 第二层 user_goal：agent 在 D 阶段按「对话显式 > e2e_config.yaml tuning 段 >
       默认值」落盘，因此本层已承载 yaml 配置。
-    * 第三层内置默认：goal 5% / max_rounds 10 / no_gain_pct 2% / no_gain_rounds 3。
+    * 第三层内置默认：goal 5% / max_rounds None（不设，11-06 skill 对齐）/ no_gain_pct
+      2% / no_gain_rounds 3。
 
     ``None`` 视为"未提供"而继续下探——不能用 falsy 判断，否则 0 值配置会被跳过。
     """
@@ -324,8 +330,12 @@ def _resolve_loop_params(inputs: EvalInputs) -> LoopParams:
     if policy not in NEEDS_REVIEW_POLICIES:
         policy = "rollback"
 
+    # max_rounds 的 None 是「不设」而非「未提供」——三层都空时保持 None（不设上限），
+    # 有值才 int 化；与 skill 线 stop_condition_eval 默认口径一致
+    max_rounds_raw = pick("max_rounds", "max_rounds", DEFAULT_MAX_ROUNDS)
+
     return LoopParams(
-        max_rounds=int(pick("max_rounds", "max_rounds", DEFAULT_MAX_ROUNDS)),
+        max_rounds=None if max_rounds_raw is None else int(max_rounds_raw),
         goal_pct=float(pick("goal_throughput_pct", "throughput_pct", DEFAULT_GOAL_PCT)),
         no_gain_pct=float(pick("no_gain_pct", "no_gain_pct", DEFAULT_NO_GAIN_PCT)),
         no_gain_rounds=int(
@@ -772,8 +782,11 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             prefix + "stop_exhausted", "最新轮归因后无可落地候选（候选池耗尽）"
         )
 
-    # ④ 轮数上限：兜底防预算失控。按**已完成轮数**（done）计，不含 aborted 轮。
-    if len(done) >= params.max_rounds:
+    # ④ 轮数上限：仅显式配置才生效（缺省不设——11-06 用户直令与 skill 模式
+    # 停止条件对齐：skill 线 stop_condition_eval 默认 max_rounds=None 不限制，
+    # 判定只认条件不硬编码轮数；编排器同口径，此条只拦「显式配了上限」的 run）。
+    # 按**已完成轮数**（done）计，不含 aborted 轮。
+    if params.max_rounds is not None and len(done) >= params.max_rounds:
         return finish(
             prefix + "stop_max_rounds",
             f"已完成 {len(done)} 轮 ≥ max_rounds={params.max_rounds}"

@@ -95,7 +95,15 @@ def add_tuner_parser(subparsers: Any) -> None:
             "显式传值才开预算窗，resume 按 runs 表登记值重臂）"
         ),
     )
-    run_parser.add_argument("--max-rounds", type=int, default=20, help="轮次上限")
+    run_parser.add_argument(
+        "--max-rounds",
+        type=int,
+        default=None,
+        help=(
+            "轮次上限；缺省不设（与 skill 模式停止条件同口径：不硬编码轮数，"
+            "靠 goal/候选耗尽/连续无收益判定停止，显式传值才开上限窗）"
+        ),
+    )
     run_parser.add_argument(
         "--dataset", default=None, help="golden 问答数据集路径（精度底座）"
     )

@@ -104,7 +104,9 @@ DEFAULT_SERVE_ARGS = {
 # agent 在 D 阶段把本段值写入 baseline.json 的 user_goal，对话显式输入优先）
 DEFAULT_TUNING_ARGS = {
     "goal_throughput_pct": None,    # 用户预期吞吐提升%；None=默认 5%
-    "max_rounds": 10,               # E2E 循环轮数上限
+    "max_rounds": None,             # E2E 循环轮数上限；None=不限制（11-06 与 skill 模式
+                                     # stop_condition_eval 同口径：停止只认条件不硬编码
+                                     # 轮数；上限须在 tuning 段显式给值才设）
     "no_gain_rounds": 3,            # 连续 N 轮增量收益 ≤ no_gain_pct% → 停止
     "no_gain_pct": 2.0,             # 增量收益低于该 % 视为无进展
     "op_gain_threshold_pct": 0.0,   # 算子级收益回灌门槛（%）：净收益 > 该值才回灌模型复测；
@@ -180,16 +182,17 @@ def _validate_tuning(tuning: dict) -> None:
     if tuning["no_gain_rounds"] < 1:
         print("[ERROR] tuning.no_gain_rounds 必须 ≥ 1", file=sys.stderr)
         sys.exit(1)
-    if tuning["max_rounds"] < 1:
-        print("[ERROR] tuning.max_rounds 必须 ≥ 1", file=sys.stderr)
+    if tuning["max_rounds"] is not None and tuning["max_rounds"] < 1:
+        print("[ERROR] tuning.max_rounds 必须 ≥ 1（null=不限制）", file=sys.stderr)
         sys.exit(1)
     # 冒烟口径照妖镜（11-06 刀）：0.5B 冒烟的 max_rounds: 1 被逐字复制进 27B/30B
     # 正式配置（1.95/115 两机七份 yaml 实锤），run 在首个 E2E 判定轮即 stop_max_rounds
-    # 收口、机制未穷尽即关账。只照不拦：冒烟本身是合法用途，拦了连冒烟都跑不了
-    if tuning["max_rounds"] < 3:
+    # 收口、机制未穷尽即关账。只照不拦：冒烟本身是合法用途，拦了连冒烟都跑不了。
+    # 缺省已改 None（不限制）——告警只对「显式配了小值」的形态有意义
+    if tuning["max_rounds"] is not None and tuning["max_rounds"] < 3:
         _warn(f"tuning.max_rounds={tuning['max_rounds']} < 3：冒烟口径——E2E 判定轮"
               f"1-2 轮即触发 stop_max_rounds 收口，多机制候选未穷尽即关账。"
-              f"正式 run 推荐 ≥3（脚本默认 10）；编排器 launch 的 --max-rounds 显式值"
+              f"正式 run 推荐 ≥3（缺省已不设上限）；编排器 launch 的 --max-rounds 显式值"
               f"优先于本段（三层解析），冒烟值要两处一起清")
     if tuning["no_gain_rounds"] < 2:
         _warn(f"tuning.no_gain_rounds={tuning['no_gain_rounds']} < 2：单轮无增益即触发"

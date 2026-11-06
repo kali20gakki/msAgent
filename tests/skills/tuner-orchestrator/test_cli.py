@@ -218,11 +218,48 @@ def test_run_builds_intent_without_budget_by_default():
         dataset=None,
         npu_devices=None,
         port=None,
-        max_rounds=20,
+        max_rounds=None,
     )
     params = tuner_cli._build_params(args)
     assert params["intent"]["budget_minutes"] is None
     assert params["budget_minutes"] is None
+
+
+def test_run_builds_intent_without_max_rounds_by_default():
+    """--max-rounds 缺省不设：intent 两层都落 None。
+
+    11-06 用户直令（与 skill 模式停止条件同口径：stop_condition_eval 默认
+    max_rounds=None 不限制，判定只认条件不硬编码轮数；显式传值才开上限窗）。
+    修前默认 20——「擅自加」的轮数帽，1.95 27B run 即被 launch 显式 max_rounds=1
+    在 round-6 判停。与预算缺省钉同型对照。
+    """
+    import argparse
+
+    args = argparse.Namespace(
+        model="Qwen3-8B",
+        mode="full_loop",
+        goal=5.0,
+        budget_minutes=None,
+        config="e2e.yaml",
+        dataset=None,
+        npu_devices=None,
+        port=None,
+        max_rounds=None,
+    )
+    params = tuner_cli._build_params(args)
+    assert params["intent"]["max_rounds"] is None
+    assert params["max_rounds"] is None
+
+
+def test_run_parser_max_rounds_flag_defaults_to_none():
+    """解析面钉：--max-rounds 旗标本身缺省 None（修前 20）。"""
+    import argparse
+
+    top = argparse.ArgumentParser()
+    sub = top.add_subparsers(dest="cmd")
+    tuner_cli.add_tuner_parser(sub)
+    args = top.parse_args(["tuner", "run", "--model", "demo-model"])
+    assert args.max_rounds is None
 
 
 def test_run_without_budget_minutes_passes_no_deadline(tmp_path, monkeypatch):

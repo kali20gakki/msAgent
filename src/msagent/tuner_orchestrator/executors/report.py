@@ -456,6 +456,9 @@ def write_final_report(
         # 判定结论：判定文件缺席时如实说明而非猜——close_non_operator 一类的
         # 收口本就不经判定入口，缺文件是正常形态
         if verdict is not None:
+            # max_rounds=None＝不设上限（11-06 skill 对齐口径）——如实渲染「不设」
+            max_rounds = derived.get("max_rounds")
+            max_rounds_text = "不设" if max_rounds is None else str(max_rounds)
             lines += [
                 "",
                 f"## 判定结论（state/verdict-{based_on_round}.json）",
@@ -464,7 +467,7 @@ def write_final_report(
                 f"- 判定理由：{verdict.get('reason', '')}",
                 f"- 用户目标：{_pct(derived.get('user_goal_pct'))}",
                 f"- 已完成轮数：{derived.get('rounds_completed', '—')}"
-                f" / max_rounds={derived.get('max_rounds', '—')}",
+                f" / max_rounds={max_rounds_text}",
                 f"- 当前生效轮：{effective_text}",
                 f"- 连续无进展轮：{derived.get('consecutive_no_gain', '—')}",
             ]
