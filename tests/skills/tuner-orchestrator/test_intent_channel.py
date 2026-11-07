@@ -672,7 +672,10 @@ def test_channel_answer_carries_rule_and_observation_when_denied(run):
 
 
 def test_channel_tells_the_agent_not_to_run_it_itself(run):
-    """接纳后的答复要说明"执行归控制面"——否则 AI 可能自己再跑一遍。"""
+    """接纳后的答复要说明"执行归控制面"与**派发时机**——否则 AI 可能自己再跑一遍，
+    或误以为会话内等得到派发而原地死等（真机 30B round-2：op.plan 接纳后 65 分钟
+    无派发，operator 被 ESCALATE 逼出）。
+    """
     run_dir, store = run
     channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
     answer = channel.emit(
@@ -690,6 +693,8 @@ def test_channel_tells_the_agent_not_to_run_it_itself(run):
         ["profile_manifest"],
     )
     assert answer["accepted"] and "不要自己跑" in answer["detail"]
+    assert "会话结束后" in answer["detail"]
+    assert "不要原地等" in answer["detail"]
 
 
 def test_channel_intent_ids_are_unique_within_a_round(run):

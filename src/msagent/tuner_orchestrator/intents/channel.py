@@ -292,7 +292,10 @@ def _as_dict(result: ir.RouteResult) -> dict[str, Any]:
         answer["task_id"] = result.task.task_id
         answer["kind"] = result.task.kind
         answer["detail"] = (
-            f"已接纳，排入 {result.task.kind}；执行与结果由控制面负责，不要自己跑一遍"
+            f"已接纳，排入 {result.task.kind}；任务在你本次会话结束后由派发层"
+            "统一执行——会话内不派发，不要原地等执行结果（真机上 operator 曾"
+            "为此死等 65 分钟后被迫 ESCALATE）。执行与结果由控制面负责，"
+            "不要自己跑一遍"
         )
         return answer
     if result.payload is not None:

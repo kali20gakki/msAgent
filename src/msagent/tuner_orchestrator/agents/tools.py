@@ -73,6 +73,9 @@ def _emit_intent_description() -> str:
     return (
         "向控制面提交一条 intent。**这是你唯一的写入路径**：动作提案、产物提交、"
         "数据索取都经它。提交先过门禁，不合规时返回 rule 与可操作的 hint，不会执行。\n"
+        "被接纳的提案转成任务、**在你当前会话结束后**由派发层统一执行——会话内"
+        "不会派发也不会出现执行产物，提交完继续本会话剩余工作或收工即可，"
+        "**不要原地等待执行结果**。\n"
         f"intent_type 取值：{' / '.join(im.INTENT_TYPES)}。\n"
         f"payload 必填字段：{required}。\n"
         f"REQUEST 的 kind 取值：{' / '.join(im.REQUEST_KINDS)}。\n"
