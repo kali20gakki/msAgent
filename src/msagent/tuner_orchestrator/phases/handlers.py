@@ -412,9 +412,10 @@ def _baseline(context: PlanContext) -> list[Task]:
         # 底座一致率取自底座互比任务的指标（判定字段须有产出方，不从 run 级参数
         # 兜底）；互比不在场（单份 golden／无 golden）时按 1.0 记——单份无从
         # 不自洽，BL-4 门要的是非空值，此处给的是退化而非实测。
-        golden_consistency = context.metric("report.golden_compare", "baseline_floor")
-        if golden_consistency is None:
-            golden_consistency = 1.0
+        # 指标是判读端百分比口径（98.5 类），字段是 skill 线分数口径（0.97/1.0、
+        # yk 真机满分＝1.0）——读处边界换算 /100；退化值 1.0 分数标本就对。
+        golden_floor = context.metric("report.golden_compare", "baseline_floor")
+        golden_consistency = 1.0 if golden_floor is None else float(golden_floor) / 100.0
         return [
             context.task(
                 "report.baseline_summary",

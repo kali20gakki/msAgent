@@ -358,8 +358,9 @@ def test_baseline_completes_and_advances_to_profile(tmp_path):
         )
         assert summary["throughput_median"] > 0
         assert summary["bench_lock"], "度量口径须在基线阶段完整锁定"
-        # 底座一致率取自底座互比任务指标（假件写下沿 1.0）——不再是无产出方
-        # 的空转缺省
+        # 底座一致率全链真跑：假件落真形态逐对明细（全 100.0）→ 执行器聚合下沿
+        # 100.0 → 规划层 /100 边界换算 → 1.0（skill 线分数口径满分）——不再是
+        # 无产出方的空转缺省
         assert summary["golden_baseline_consistency"] == 1.0
     finally:
         coordinator.close()

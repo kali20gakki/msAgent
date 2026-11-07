@@ -56,9 +56,9 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """组装基线摘要。
 
     入：``context.task.params`` 支持 ``resolved``（已解析配置，缺省时从
-    ``baseline/resolved.json`` 读取）与 ``golden_consistency``（底座一致率；由
-    规划层自底座互比任务的 ``baseline_floor`` 指标取值，单份/无 golden 时为
-    退化值 1.0——非实测）。
+    ``baseline/resolved.json`` 读取）与 ``golden_consistency``（底座一致率，
+    skill 线分数口径；由规划层自底座互比任务的 ``baseline_floor`` 指标经
+    /100 边界换算取值，单份/无 golden 时为退化值 1.0——非实测）。
     出：成功时产物为 ``baseline/baseline.json``，含吞吐中位数、度量口径锁定、
     底座一致率与 ``measured_at``（基线测于何时，取环境快照的 captured_at——
     基线新鲜度门 ④ 的读时来源）；缺性能汇总或口径参数不全时判失败。
@@ -146,9 +146,10 @@ def golden_compare(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     出：成功时产物轮侧为 ``round-N/e2e/accuracy/golden_compare.json``；基线侧
     （scope=baseline，仅建底座）为 ``baseline/e2e/accuracy/golden_base_compare.json``
     ——与 skill 线底座件同名同位，不挤占轮侧判定语义。指标含是否通过与不一致
-    条数；底座法时另含 ``baseline_floor``（逐对最低一致率，基线摘要的
-    golden_baseline_consistency 取此值）。精度不通过**不判任务失败**——这是有效
-    的业务结论，须落盘供判定阶段读取；任务失败仅指比对本身没跑成。
+    条数；底座法时另含 ``baseline_floor``（逐对最低一致率，百分比口径；基线
+    摘要的 golden_baseline_consistency 经 /100 边界换算取此值）。精度不通过
+    **不判任务失败**——这是有效的业务结论，须落盘供判定阶段读取；任务失败仅指
+    比对本身没跑成。
     """
     params: dict[str, Any] = context.task.params
     round_no = int(params.get("round_no", context.task.round_no))

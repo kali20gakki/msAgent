@@ -274,13 +274,31 @@ def aisbench_behaviors(throughput: float = 180.0) -> dict[str, Any]:
         return 0, "Normalized perf result saved", ""
 
     def _compare(args, output_path):
-        # 底座互比（floor-only，无 optimized——基线侧派发形态）：判读端写下沿
-        # 与逐对明细；有 optimized 的轮侧调用走同一假件，产出足以让执行器
-        # 读回 dict 即可（精度值不在本假件的断言面）
+        # 判读端「仅建底座」真形态（floor-only）：只落 baseline_pairwise＋最差
+        # 计数＋note，不写 baseline_floor/passed——下沿由执行器就地聚合（min 逐对
+        # 一致率），聚合分支在 coordinator 层真跑而非靠假件直落数字。带
+        # --optimized 的轮侧调用走同一假件：passed 缺席折叠 False 与旧假件一致
+        # （精度值不在本假件的断言面）。
+        baseline_count = args.count("--baseline")
+        pairs = [
+            {
+                "pair": f"baseline_r{i}_vs_r{j}",
+                "match_rate": 100.0,
+                "mismatch_count": 0,
+            }
+            for i, j in itertools.combinations(range(1, baseline_count + 1), 2)
+        ]
         target = Path(output_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(
-            json.dumps({"baseline_floor": 1.0, "pairwise_baseline": []}),
+            json.dumps(
+                {
+                    "note": "仅建底座（无 optimized）；Q 阶段复验时再带 --optimized 对比",
+                    "baseline_pairwise": pairs,
+                    "mismatch_count": 0,
+                    "total": 16,
+                }
+            ),
             encoding="utf-8",
         )
         return 0, "", ""
@@ -614,7 +632,8 @@ def test_baseline_floor_compare_dispatches_with_full_baseline_set(tmp_path):
 
 def test_baseline_summary_reads_floor_metric_not_default(tmp_path):
     """基线摘要的底座一致率取自底座互比指标（下沿实测）——空转数字（无任何
-    轮数支撑的缺省 1.0）自此有产出方，前序结论一律取自任务指标。"""
+    轮数支撑的缺省 1.0）自此有产出方，前序结论一律取自任务指标。指标是判读端
+    百分比口径，字段是 skill 线分数口径——读处 /100 边界换算（98.5→0.985）。"""
     context = make_plan_context(
         tmp_path,
         pm.BASELINE,
@@ -632,7 +651,7 @@ def test_baseline_summary_reads_floor_metric_not_default(tmp_path):
     task = handlers.plan_tasks(context)[0]
     context.store.close()
     assert task.kind == "report.baseline_summary"
-    assert task.params["golden_consistency"] == 98.5
+    assert task.params["golden_consistency"] == 0.985
 
 
 def test_baseline_summary_degrades_to_one_when_floor_absent(tmp_path):
