@@ -19,6 +19,7 @@ from msagent.tuner_orchestrator.executors import (
     decide,
     env,
     keep,
+    lab,
     operator,
     profiling,
     proposal,
@@ -45,6 +46,7 @@ _MODULES = (
     rollback,
     report,
     redeploy,
+    lab,
 )
 
 

@@ -65,6 +65,32 @@ keywords: [hotspot, attribution, admission, 归因, 准入, operator, cannbot, c
 | vllm 上游源码树 | `pip show vllm` 的位置（含 `model_executor/models/` 模型实现层） | 询问用户 |
 | CANN ops-* / torch_npu / 模型仓及第三方库源码 | A 阶段输入、用户对话，或 TOP1 选中时按第 3 步询问获取 | 无则按第 3 步准入规则处理 |
 
+## 分析实验沙箱（编排器会话专用）
+
+**适用面**：本节只对编排器 ATTRIBUTION 会话（analyst 角色）有效——那里有 `analysis_run`
+通道。skill 线的 G 阶段交互会话没有该通道，分析计算直接在会话里做。
+
+编排器会话里 `analysis_run` 起 CPU 沙箱跑自己写的分析脚本：**读侧开放整个 run 目录**
+（E 阶段全部交付件按相对路径自由读入），写侧只在沙箱，无 NPU（`torch_npu` 初始化即败
+是设计形态）。典型用途：
+
+- **敏感性验算**：换聚合口径（按 total time / 按出现次数 × 均值 / 只看计算桶）重排
+  TopN，看候选顺位稳不稳——顺位敏感本身就是要写进交付说明的发现。
+- **占比重算**：op_statistic（零通信行）与 kernel_details 的 COMMUNICATION 行合并
+  重算计算/通信/搬运时间分布，核对第 2 步的分布结论。
+- **手搓解析 roofline**（kernel 类候选的 Bound 预判）：
+  - FLOPs/bytes 从**真实调用 shape/dtype 推**（第 4 步交接的那些值）；per-family
+    公式（GEMM `2·M·N·K`、reduction 逐元素访存 `~N` 等）是**待验启发式**——与
+    msopprof 实测 bound 判读冲突时以实测为准；
+  - 峰值算力/带宽的**取数规则**：优先官方 SoC 规格（产品文档）；交互会话或验证窗
+    可跑 `msnpureport` 读实测（注明频率态）。**没有可靠来源就不臆造数值**——把
+    公式、shape、假设写全交出去，峰值参数留给有来源的一侧补；
+  - 结论标注「解析推演」，入池 `score_pct` 仍须引自控制面采集件。
+
+**主权纪律**（与角色说明同一条）：沙箱产物是辅助证据——沙箱结论与排行冲突时写
+key_findings 或 ESCALATE，不得静默改序；测量与 NPU 实验不经沙箱，也不要用沙箱
+复刻测量（复刻口径与基线不可比）。
+
 ## 第 1 步：候选清单核验
 
 打开 `round-N/hotspots.json` 核对（F0 未按 schema 落盘则先引导 F 补齐）。归因过程中为每个

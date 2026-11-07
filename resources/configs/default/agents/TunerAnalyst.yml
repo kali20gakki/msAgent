@@ -13,9 +13,12 @@ subagents: []
 recursion_limit: 200
 tools:
   patterns:
-    # run_tool 是按次注入工具目录的入口：emit_intent 与三个只读工具经
-    # AgentContext.tool_catalog 提供，agent 用 run_tool 调它们。
-    # 不开 impl:deepagents:* —— 归因是只读工作，不需要文件写入与 shell。
+    # run_tool 是按次注入工具目录的入口：emit_intent、三个只读工具与分析
+    # 实验沙箱 analysis_run 经 AgentContext.tool_catalog 提供，agent 用
+    # run_tool 调它们。
+    # 不开 impl:deepagents:* —— 分析计算的放宽在 analysis_run（CPU 沙箱、
+    # 机器执行、留痕），不在通用文件写入与 shell：直接开那组等于把写入
+    # 边界交还给提示词自觉，而沙箱把它收在机器侧。
     - impl:deepagents:fetch_tools
     - impl:deepagents:get_tool
     - impl:deepagents:run_tool

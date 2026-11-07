@@ -50,13 +50,14 @@ def run(tmp_path: Path):
 
 def build_catalog(
     run_dir, store, role, *, phase=pm.ATTRIBUTION, round_no=1, tester=None,
-    bound=None, caller=None
+    bound=None, caller=None, lab=None
 ):
     """出：``(工具目录, 通道)``。目录按角色构造，通道绑定到给定位置。"""
     channel = ich.IntentChannel(run_dir, store, phase=phase, round_no=round_no)
     return (
         build_tool_catalog(
-            role, channel=channel, tester=tester, bound=bound, caller=caller
+            role, channel=channel, tester=tester, bound=bound, caller=caller,
+            lab=lab
         ),
         channel,
     )
@@ -163,6 +164,37 @@ class _StubCaller:
         }
 
 
+class _StubLab:
+    """假分析实验沙箱（analyst 放宽刀）：记收到的调用、按预设应答。
+
+    分工同上——接线在本文件验，契约校验/预算/幂等与守护在
+    ``test_lab_tools.py`` 验（那里的 Dispatcher 与执行器都是真的）。
+    """
+
+    def __init__(self, answer=None):
+        self.calls: list[tuple[dict, str, int | None]] = []
+        self.answer = answer
+
+    def run(self, files, entry, timeout_sec=None):
+        self.calls.append((dict(files), entry, timeout_sec))
+        return self.answer if self.answer is not None else {
+            "ok": True,
+            "status": "succeeded",
+            "tool": "analysis_run",
+            "task_id": "t1",
+            "artifacts": ["analysis-lab/t1/lab_result.json"],
+            "error": None,
+            "hint": "（用例预设）",
+            "used": 1,
+            "budget": 20,
+            "exit_code": 0,
+            "timed_out": False,
+            "duration_sec": 0.1,
+            "stdout_tail": "（用例预设）",
+            "stderr_tail": "",
+        }
+
+
 # ------------------------------------------------------- 目录按角色构造
 
 
@@ -219,14 +251,23 @@ def test_verdict_pattern_still_rejects_prose():
 
 
 def test_loop_roles_get_one_write_path_and_three_read_paths(run):
-    """循环内角色拿到一条写路径与三条读路径；operator 另有触发路径。
+    """循环内角色拿到一条写路径与三条读路径；触发类通道按角色各自挂。
 
     run_test / bound 工具 / caller_scan 是同一类通道（触发，不是写入）：
-    只有 operator 的目录里多这三个——执行权全在代码侧。
+    只有 operator 的目录里多这三个；analysis_run（分析实验沙箱）只有 analyst
+    的目录里多这一个——执行权全在代码侧。
     """
     run_dir, store = run
     catalog, _ = build_catalog(run_dir, store, "analyst")
     assert sorted(t.name for t in catalog) == [
+        "emit_intent",
+        "get_artifact",
+        "get_state",
+        "why_denied",
+    ]
+    catalog, _ = build_catalog(run_dir, store, "analyst", lab=_StubLab())
+    assert sorted(t.name for t in catalog) == [
+        "analysis_run",
         "emit_intent",
         "get_artifact",
         "get_state",
@@ -238,6 +279,7 @@ def test_loop_roles_get_one_write_path_and_three_read_paths(run):
         tester=_StubTester(),
         bound=_StubBound(),
         caller=_StubCaller(),
+        lab=_StubLab(),
     )
     assert sorted(t.name for t in catalog) == [
         "bound_analyze",
@@ -262,7 +304,7 @@ def test_catalog_matches_what_the_role_declares(run):
     """构造出的工具集合必须与角色描述声明的交集完全一致。
 
     构造出未声明的、或声明了构造不出的，都说明两处已漂移。tester / bound /
-    caller 传桩：声明了触发工具的角色（operator）在绑定齐备时应构造出它们
+    caller / lab 传桩：声明了触发工具的角色在绑定齐备时应构造出它们
     ——契约按"绑定齐"的那一侧验，缺绑定的一侧由下面专门的用例钉住。
     """
     run_dir, store = run
@@ -275,6 +317,7 @@ def test_catalog_matches_what_the_role_declares(run):
             tester=_StubTester(),
             bound=_StubBound(),
             caller=_StubCaller(),
+            lab=_StubLab(),
         )
         built = {t.name for t in catalog}
         assert built <= set(spec.tools), f"{role} 构造出了未声明的工具"
@@ -555,6 +598,86 @@ def test_caller_scan_description_spells_out_the_contract(run):
     assert "run_test" in description  # 反查是发现工具不是测量，验证走 run_test
 
 
+# --------------------------------- analysis_run 工具（analyst 放宽刀的工具面）
+
+
+def test_analysis_run_stays_absent_without_a_lab_bound(run):
+    """lab 通道未绑定即缺席：声明了 analysis_run 的角色（analyst）也拿不到它。
+
+    与 tester / bound / caller 同一条纪律——绑定未齐即不可达，缺席不报错、
+    其余四个工具照常在场。"""
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "analyst")
+    assert tool_named(catalog, "analysis_run") is None
+    assert sorted(t.name for t in catalog) == [
+        "emit_intent",
+        "get_artifact",
+        "get_state",
+        "why_denied",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_analysis_run_tool_forwards_to_the_bound_lab(run):
+    """经工具调用的实验原样到达绑定通道：files/entry/timeout_sec 透传（含
+    缺省 300）、应答原样返回——工具只是通道的外壳，契约门/预算/幂等与守护
+    都在通道那一侧（``test_lab_tools.py``）。"""
+    run_dir, store = run
+    answer = {
+        "ok": False,
+        "status": "refused",
+        "tool": "analysis_run",
+        "task_id": "",
+        "artifacts": [],
+        "error": "（用例预设的拒绝）",
+        "hint": "x",
+        "used": 0,
+        "budget": 20,
+    }
+    lab = _StubLab(answer=answer)
+    catalog, _ = build_catalog(run_dir, store, "analyst", lab=lab)
+    tool = tool_named(catalog, "analysis_run")
+    got_default = await tool.ainvoke({"files": {"a.py": "print(1)"}, "entry": "a.py"})
+    assert lab.calls == [({"a.py": "print(1)"}, "a.py", 300)]
+    assert got_default == answer
+    got_explicit = await tool.ainvoke(
+        {"files": {"a.py": "print(1)"}, "entry": "a.py", "timeout_sec": 900}
+    )
+    assert lab.calls[-1] == ({"a.py": "print(1)"}, "a.py", 900)
+    assert got_explicit == answer
+
+
+def test_analysis_run_description_spells_out_the_contract(run):
+    """analysis_run 的工具说明就地展开契约：帽子、沙箱事实（无卡/读写边界）、
+    预览回传、幂等与上限、主权纪律——说明里少写一条，会话里就凭直觉越一条。"""
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "analyst", lab=_StubLab())
+    description = tool_named(catalog, "analysis_run").description
+    assert "256KB" in description  # 单件帽子
+    assert "900" in description  # 超时上限
+    assert "无 NPU" in description  # torch_npu 即败是设计形态，提前说
+    assert "lab_result.json" in description  # 全量输出的落点与读法
+    assert "幂等" in description  # 同内容复用，改一字才是新实验
+    assert "次数上限" in description  # 预算是护栏
+    assert "score_pct" in description  # 主权纪律：排行数字仍引自控制面采集件
+
+
+def test_operator_never_gets_the_lab_channel(run):
+    """operator 不挂 analysis_run：它本就有全量 shell，再给一条受限沙箱通道
+    只会教它绕远路——沙箱是 analyst（无 shell）专属的「自己动手算」入口。
+    即使协调器误把 lab 通道递给 operator，目录层也不放行。"""
+    run_dir, store = run
+    catalog, _ = build_catalog(
+        run_dir, store,
+        "operator",
+        tester=_StubTester(),
+        bound=_StubBound(),
+        caller=_StubCaller(),
+        lab=_StubLab(),
+    )
+    assert tool_named(catalog, "analysis_run") is None
+
+
 # --------------------------------- 调起的前置条件（真实调用本机验不了）
 
 
@@ -609,7 +732,9 @@ def test_role_configs_are_not_user_selectable():
 
 
 def test_analyst_config_does_not_grant_write_tools():
-    """归因是只读工作：不开 ``impl:deepagents:*``，免得拿到文件写入与 shell。
+    """归因的写入只走受控通道：不开 ``impl:deepagents:*``，免得拿到通用文件
+    写入与 shell。分析计算的放宽在 ``analysis_run``（CPU 沙箱、机器执行、
+    留痕可审计），不在通用 shell——开那组等于把写入边界交还提示词自觉。
 
     operator 需要写 worktree 与编译，故它开全量——写入范围由租约约束而非工具面。
     """

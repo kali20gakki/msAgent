@@ -433,6 +433,24 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         runtime_min=5.0,
         description="同步调用独立审查，落 verdict（无结论按 reject，默认不合入）",
     ),
+    # ---- ATTRIBUTION 的会话内分析沙箱：分析计算放开、测量不放开 ----
+    # 与 operator 的 forbidden 句「测量经 run_test 触发、禁 shell 自跑」同一条
+    # 度量主权线的另一侧：沙箱只算已采数据（CPU、无卡），不起负载不采数。
+    _m(
+        "analysis.run",
+        proposable=False,
+        phases=(pm.ATTRIBUTION,),
+        runtime_min=1.0,
+        description=(
+            "会话内分析实验沙箱（analyst 专用）：agent 提供脚本文件集与入口，"
+            "执行器落 run 目录旁的 analysis-lab/<task_id>/ 并在该目录内跑"
+            "（cwd 焊死）。读侧开放整个 run 目录——已采交付件自由验算、手搓解析"
+            " roofline；写侧只在沙箱。env 清空 ASCEND_RT_VISIBLE_DEVICES（无卡，"
+            "torch_npu 初始化即失败——CPU 分析环境的设计形态）。脚本非零退出与"
+            "超时算服务成功（退出码与输出进 metrics 供迭代）；改写已登记产物或"
+            "弄脏工程树即任务失败（毕即查守护）。同输入幂等复用，改一个字即新跑"
+        ),
+    ),
     # ---- 可提案动作：集中在真有多个合法下一步的两个阶段 ----
     _m(
         "attribution.analyze",

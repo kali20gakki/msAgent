@@ -46,9 +46,10 @@ __all__ = ["CATALOG_TOOL_NAMES", "build_tool_catalog"]
 
 # 本目录可能提供的工具名。与 RoleSpec.tools 的取值域一致——角色描述里写了哪些，
 # 这里就能构造出哪些；写了构造不出的名字会在装配时被发现（有用例钉住）。
-# run_test 与 bound_analyze/bound_verdict（⑥a）、caller_scan（⑥d）例外地需要
-# 第三种绑定（``tester`` / ``bound`` / ``caller``，同步触发通道）：未绑定时它们
-# 不出现在目录里，这不是与 RoleSpec 漂移——绑定未齐即不可达，同样有用例钉住。
+# run_test 与 bound_analyze/bound_verdict（⑥a）、caller_scan（⑥d）、
+# analysis_run（analyst 放宽刀）例外地需要第三种绑定（``tester`` / ``bound`` /
+# ``caller`` / ``lab``，同步触发通道）：未绑定时它们不出现在目录里，这不是与
+# RoleSpec 漂移——绑定未齐即不可达，同样有用例钉住。
 CATALOG_TOOL_NAMES: tuple[str, ...] = (
     "emit_intent",
     "get_state",
@@ -58,6 +59,7 @@ CATALOG_TOOL_NAMES: tuple[str, ...] = (
     "bound_analyze",
     "bound_verdict",
     "caller_scan",
+    "analysis_run",
 )
 
 
@@ -242,6 +244,40 @@ class _CallerScanArgs(BaseModel):
     )
 
 
+def _analysis_run_description() -> str:
+    """出：``analysis_run`` 的工具说明（analyst 放宽刀，契约就地展开）。"""
+    return (
+        "在 CPU 沙箱里跑一段你自己写的分析脚本（analyst 放宽刀：分析计算放开、"
+        "测量不放开）。files 给文件名→内容（最多 32 件、单件 256KB、总量 2MB），"
+        "entry 指定入口文件名，timeout_sec 缺省 300、上限 900。\n"
+        "**沙箱事实**：cwd 焊死在 run 目录旁的实验目录里（run 目录在 `../..`，"
+        "已采交付件按相对路径自由读入验算）；写侧只在沙箱目录内——写沙箱外"
+        "（工程树、已登记产物）任务即失败；**无 NPU**（env 清空可见卡，torch_npu "
+        "初始化即败——CPU 分析环境的设计形态，别在脚本里 import 它）；依赖优先"
+        "标准库。\n"
+        "返回带 exit_code/stderr_tail 等 4KB 预览——沙箱输出是你的推演不是控制面"
+        "测量，直接回传（防自证纪律不适用）；全量输出与每个脚本的 sha256 落 "
+        "lab_result.json，get_artifact 可读。\n"
+        "幂等：同 files+entry+timeout 复用旧结果，改一个字才是新实验；本会话有"
+        "次数上限（缺省 20）。\n"
+        "**主权纪律**：沙箱产物是辅助证据（定向假设、敏感性验算、解析 roofline）"
+        "——入池排名的 score_pct 仍须引自控制面采集件；结论与排行冲突时写 "
+        "key_findings 或 ESCALATE，不得静默改序。"
+    )
+
+
+class _AnalysisRunArgs(BaseModel):
+    """``analysis_run`` 的参数表。"""
+
+    files: dict[str, str] = Field(
+        description="文件名→内容（相对名，可含子目录）；entry 须是其中之一"
+    )
+    entry: str = Field(description="入口脚本文件名（机器以 python 跑它）")
+    timeout_sec: int = Field(
+        default=300, description="执行超时秒数，缺省 300、上限 900"
+    )
+
+
 def build_tool_catalog(
     role: str,
     *,
@@ -249,12 +285,14 @@ def build_tool_catalog(
     tester: Any | None = None,
     bound: Any | None = None,
     caller: Any | None = None,
+    lab: Any | None = None,
 ) -> list[BaseTool]:
     """按角色构造本次调起可用的控制面工具。
 
     入：``role`` 角色名、``channel`` 已绑定到当前 run 与流程位置的写入通道、
     ``tester`` 同步触发通道（``tasks/run_test.py`` 的 :class:`RunTestTrigger`，
-    按次构造）、``bound`` bound 工具通道、``caller`` 调用方反查通道（⑥d）。
+    按次构造）、``bound`` bound 工具通道、``caller`` 调用方反查通道（⑥d）、
+    ``lab`` 分析实验沙箱（``tasks/lab_tools.py`` 的 :class:`LabTools`，按次构造）。
     出：``list[BaseTool]``；角色描述里没声明的工具不会出现在其中。
 
     **返回空列表是合法结果**（critic 即如此），不是构造失败——独立性要求它无工具。
@@ -432,6 +470,25 @@ def build_tool_catalog(
                 name="caller_scan",
                 description=_caller_scan_description(),
                 args_schema=_CallerScanArgs,
+            )
+        )
+
+    if "analysis_run" in allowed and lab is not None:
+
+        async def _analysis_run(
+            files: dict[str, str], entry: str, timeout_sec: int = 300
+        ) -> dict[str, Any]:
+            # 同步触发同款（tasks/lab_tools.py）：CPU 分析脚本以秒到分钟计，
+            # 阻塞在事件循环里直到实验完成。形参名与 args_schema 字段一致，
+            # 与外层通道参数名（``lab``）不同名，无需取别名
+            return lab.run(files, entry, timeout_sec)
+
+        tools.append(
+            StructuredTool.from_function(
+                coroutine=_analysis_run,
+                name="analysis_run",
+                description=_analysis_run_description(),
+                args_schema=_AnalysisRunArgs,
             )
         )
 

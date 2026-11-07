@@ -59,6 +59,14 @@ TRIGGER_TOOLS: tuple[str, ...] = (
     "caller_scan",
 )
 
+# 分析实验沙箱（analyst 放宽刀，第五条触发通道）。同 thin-trigger 形态：agent
+# 提供脚本、机器执行、幂等与门禁复用 Dispatcher。**不并进 TRIGGER_TOOLS**：
+# 那个元组装给 operator——operator 本就有全量 shell，再给一条受限沙箱通道只
+# 会教它绕远路；analysis_run 是 analyst 专属（analyst 无 shell，沙箱是它唯一
+# 的「自己动手算」入口）。入口在 ``tasks/lab_tools.py``，与 run_test/bound/
+# caller 同一条「不开放成通用跑任务」纪律。
+LAB_TOOLS: tuple[str, ...] = ("analysis_run",)
+
 
 @dataclass(frozen=True)
 class RoleSpec:
@@ -104,10 +112,17 @@ _ROLES: tuple[RoleSpec, ...] = (
         name="analyst",
         phases=(pm.ATTRIBUTION,),
         description="归因域：瓶颈在哪、是否可落地为算子问题、本轮选哪个候选",
-        tools=CONTEXT_TOOLS + WRITE_TOOLS,
+        tools=CONTEXT_TOOLS + WRITE_TOOLS + LAB_TOOLS,
         skills=("profiler:*", "tuner:hotspot-op-attribution"),
         prompt_sources=("prompts/roles/analyst.md",),
-        forbidden=("写文件", "发起采集", "跑 benchmark"),
+        # 放宽刀后的边界重述（11-08「要放宽」）：分析计算放开（沙箱 CPU 脚本），
+        # 测量不放开（起负载/采数/跑基准/NPU 仍只在控制面）。三条各管一件事：
+        # 写入位置、度量主权、结论口径
+        forbidden=(
+            "在沙箱外写文件（分析实验经 analysis_run，产物落 analysis-lab/）",
+            "发起采集、起负载、跑 NPU（测量不经沙箱——env 无卡，torch_npu 即败）",
+            "把沙箱数字当测量结论（入池排名的 score_pct 仍须引自控制面采集件）",
+        ),
     ),
     RoleSpec(
         name="operator",
@@ -206,6 +221,9 @@ class AgentRequest:
     # 调用方反查通道（⑥d）：``tasks/caller_tools.py`` 的 CallerTools，按次构造。
     # None 时 caller_scan 不进目录——同一条「声明才构造、绑定未齐即不可达」纪律
     caller: Any = None
+    # 分析实验沙箱（analyst 放宽刀）：``tasks/lab_tools.py`` 的 LabTools，按次
+    # 构造（预算随实例）。None 时 analysis_run 不进目录——同一条纪律
+    lab: Any = None
     # 本阶段本轮的第几次调起（从 1 起）。**它进会话标识，故每次调起都是新会话。**
     # 真机验出的后果：标识只按 phase/round 取时，三次调起共用一个会话，第三次恢复的
     # 是第二次的历史——而那段历史里全是"工具不存在"的既有事实。于是修好之后在原地

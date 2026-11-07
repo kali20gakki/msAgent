@@ -1257,6 +1257,7 @@ class Coordinator:
         from msagent.tuner_orchestrator.intents.channel import IntentChannel
         from msagent.tuner_orchestrator.tasks.bound_tools import BoundTools
         from msagent.tuner_orchestrator.tasks.caller_tools import CallerTools
+        from msagent.tuner_orchestrator.tasks.lab_tools import LabTools
         from msagent.tuner_orchestrator.tasks.run_test import RunTestTrigger
 
         role = reg.role_for_phase(phase)
@@ -1320,6 +1321,21 @@ class Coordinator:
             if spec is not None and "caller_scan" in spec.tools
             else None
         )
+        # 分析实验沙箱（analyst 放宽刀，11-08 用户拍板「要放宽」）：分析计算
+        # 放开、测量不放开——声明了 analysis_run 的角色才构造，同一条「声明才
+        # 构造」纪律；一次调起一个新实例，实验预算随实例走（缺省 20）
+        lab = (
+            LabTools(
+                deps=self.deps,
+                store=self.store,
+                dispatcher=self.dispatcher,
+                run_dir=self.run_dir,
+                phase=phase,
+                round_no=round_no,
+            )
+            if spec is not None and "analysis_run" in spec.tools
+            else None
+        )
         request = reg.AgentRequest(
             role=role,
             phase=phase,
@@ -1331,6 +1347,7 @@ class Coordinator:
             tester=tester,
             bound=bound,
             caller=caller,
+            lab=lab,
             deadline=self._agent_deadline(),
             # 步数上限按角色取（见 RoleSpec.max_turns），可由 --agent-max-turns 覆盖。
             # 真机验出 40 对归因不够：节奏正常但耗尽时还没走到写产物那一步。

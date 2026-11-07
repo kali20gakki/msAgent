@@ -86,7 +86,9 @@ ROLE_TASK_BY_PHASE: dict[str, str] = {
         "写，定位与选中由后两个动作补）。排行合并全部在场数据源：op_statistic 只含 "
         "AI_Core 算子、零通信行，通信耗时从 kernel_details 的 COMMUNICATION 类行与 "
         "communication 件读（各负载在场文件见事实清单），通信热点与算子候选同池，"
-        "不得单源排行"
+        "不得单源排行。分析计算可在会话内做：`analysis_run` 起 CPU 沙箱跑你自己的"
+        "脚本（读已采交付件自由验算、手搓解析 roofline）——沙箱无 NPU、产物是辅助"
+        "证据，排行数字仍须引自控制面采集件"
     ),
     pm.OPERATOR_TUNING: (
         "对选中的那一个算子做调优：定 Bound、选机制、单变量改-测迭代，到停止准则为止。"
@@ -1065,6 +1067,13 @@ def _section_constraints(proj: StateProjection) -> list[str]:
             "一轮只标记一个 `selected`，校验会拦住多于一个。",
             "不做类型预排除：通信类的可算子级部分与搬运类浪费同样进入调优，"
             "能否优化由能力映射判定。",
+            # 放宽刀（11-08）后的度量主权红线：分析计算放开（analysis_run 沙箱）、
+            # 测量不放开。排行数字若引自 agent 自算推演，候选排序就建立在不可对账
+            # 的口径上——与 op.* 度量动作 internal-only 是同一条主权线的归因段形态
+            "沙箱实验（`analysis_run`）是辅助证据：敏感性验算、解析 roofline、定向"
+            "假设都欢迎，但入池排名的 `score_pct` 仍须引自控制面采集件；沙箱结论与"
+            "排行冲突时写 key_findings 或 ESCALATE，不得静默改序。测量与 NPU 实验"
+            "不经沙箱（env 无卡），也不要用沙箱复刻测量。",
         ]
     if proj.phase == pm.OPERATOR_TUNING:
         common += [
