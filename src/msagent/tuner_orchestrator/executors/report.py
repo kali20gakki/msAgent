@@ -463,6 +463,141 @@ def projection(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
 # ---------------------------------------------------------------- 终报（收口内联）
 
+# 基线段延迟行的汇总键（刀⑤）：与 bench._LATENCY_KEYS 的产出形（``f"{label}_median_ms"``）
+# 一致——此处只读不产，不 import 私有名；键形漂移由用例钉住（test_executors
+# 对 benchmark._LATENCY_KEYS 逐键对账）。
+_LATENCY_SUMMARY_KEYS = ("ttft_median_ms", "tpot_median_ms", "itl_median_ms")
+_LATENCY_LABELS = {
+    "ttft_median_ms": "TTFT",
+    "tpot_median_ms": "TPOT",
+    "itl_median_ms": "ITL",
+}
+
+# 限制与 caveat 段的基线注记位（刀② (f) 落档、刀⑤ 接读）：键名与
+# baseline.json 常驻键一致，标签是给终报读者看的落点说明。
+_BASELINE_NOTE_FIELDS = (
+    ("perf_outlier_note", "离群轮处置"),
+    ("json_layout_bridge", "布局口径桥"),
+    ("ttft_gate_note", "延迟锚降级"),
+)
+
+
+def _baseline_metric_lines(baseline: dict[str, Any]) -> list[str]:
+    """入：``baseline`` 基线摘要对象。出：基线段的多指标行（延迟中位＋稳健带）。
+
+    刀② (f) 把延迟聚合与稳健带随 baseline.json 落档时说过「终报可按无注记
+    占位」——本函数就是那个读方。延迟块缺席或逐键为空＝「未量到」如实写：
+    终报是收口快照，这面量没量本身就是读者要知道的事实，不猜值也不缺行。
+    """
+    latency = baseline.get("latency")
+    latency = latency if isinstance(latency, dict) else {}
+    cells: list[str] = []
+    measured = False
+    for key in _LATENCY_SUMMARY_KEYS:
+        value = latency.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            cells.append(f"{_LATENCY_LABELS[key]} {float(value):g} ms")
+            measured = True
+        else:
+            cells.append(f"{_LATENCY_LABELS[key]} 未量到")
+    lines = [
+        "- 延迟中位："
+        + (
+            " / ".join(cells)
+            if measured
+            else "未量到（基线汇总无延迟聚合——旧代码产物或缺键）"
+        )
+    ]
+    band = baseline.get("noise_band_pct")
+    lines.append(
+        f"- 稳健噪声带：±{float(band):g}%（IQR/MAD 宽者）"
+        if isinstance(band, (int, float)) and not isinstance(band, bool)
+        else "- 稳健噪声带：未量到（基线汇总无稳健带——旧代码产物）"
+    )
+    return lines
+
+
+def _non_operator_lines(hotspots: list[tuple[int, dict[str, Any]]]) -> list[str]:
+    """入：``hotspots`` 各轮候选池（轮号升序）。出：N 路径告知段。
+
+    归因声明 ``non_operator`` 的发现（通信占比高、并行策略层瓶颈一类）超出
+    算子轮射程——run 收口不是发现沉没，终报显式交棒给策略层。无发现也明写
+    「无非算子发现记录」：段落缺席与「查过、没有」在读者眼里是两回事。
+    现阶段照实汇编现有键（布尔声明）；C1/C2 的 disposition 字段进场后升级为
+    含未选候选的策略层去向建议。
+    """
+    lines = ["", "## 未纳入算子路径的发现（各轮 hotspots.json 汇编）", ""]
+    found = [number for number, data in hotspots if data.get("non_operator")]
+    if not hotspots:
+        lines.append("无非算子发现记录（无归因产物——run 未产出 hotspots.json）。")
+    elif not found:
+        lines.append("无非算子发现记录（各轮归因均未声明 non_operator）。")
+    else:
+        for number in found:
+            lines.append(
+                f"- round-{number}：归因声明瓶颈非算子类"
+                "（超出算子调优射程，移交策略层/部署层处置）"
+            )
+    return lines
+
+
+def _caveat_lines(
+    baseline: dict[str, Any] | None,
+    hotspots: list[tuple[int, dict[str, Any]]],
+) -> list[str]:
+    """入：``baseline`` 基线摘要（可 None）、``hotspots`` 各轮候选池。
+    出：限制与 caveat 段。
+
+    现阶段两路供给、全取盘上产物：基线三注记位（刀② (f)：离群轮处置／布局
+    口径桥／延迟锚降级理由——落了档而无人读的口径级偏差）＋各轮 hotspots
+    注记段（刀③ 刀D：采集 rank 截断等机器面事实，schema 注释明言「给后续
+    轮次与终报读」——本段就是那个读者）。轮摘要 method_note/caveats（C1
+    字号面）进场后在此接通。全无时明写「无注记」——占位语义：段在、话没有。
+    """
+    entries: list[str] = []
+    if baseline is not None:
+        for key, label in _BASELINE_NOTE_FIELDS:
+            note = baseline.get(key)
+            if isinstance(note, str) and note.strip():
+                entries.append(f"- 基线·{label}：{note}")
+    for number, data in hotspots:
+        notes = data.get("notes")
+        if not isinstance(notes, list):
+            continue
+        for note in notes:
+            if isinstance(note, str) and note.strip():
+                entries.append(f"- round-{number}·采集注记：{note}")
+    lines = ["", "## 限制与 caveat", ""]
+    if not entries:
+        lines.append("无注记。")
+        return lines
+    lines.extend(entries)
+    return lines
+
+
+def _final_report_hotspots(run_dir: Path) -> list[tuple[int, dict[str, Any]]]:
+    """入：``run_dir`` run 根目录。出：按轮号升序的 ``(轮号, 候选池)`` 列表。
+
+    与 :func:`_final_report_rounds` 同判据（只认 ``round-<数字>/`` 下的约定
+    件），但以 ``hotspots.json`` 为存在判据——close_non_operator 一类的收口
+    形态有归因产物而无轮摘要，N 路径告知不能跟着轮摘要走。损坏件按在场
+    处理（条目保留、数据空：fail-soft 同终报本体，异常盘面交给判定阶段报，
+    快照不是校验器）。
+    """
+    entries: list[tuple[int, Path]] = []
+    for entry in run_dir.glob("round-*"):
+        if not entry.is_dir() or not (entry / "hotspots.json").is_file():
+            continue
+        try:
+            entries.append((int(entry.name.removeprefix("round-")), entry))
+        except ValueError:
+            continue
+    entries.sort(key=lambda item: item[0])
+    return [
+        (number, _read_json_dict(entry / "hotspots.json") or {})
+        for number, entry in entries
+    ]
+
 
 def write_final_report(
     run_dir: Path, *, stop_reason: str, based_on_round: int
@@ -474,8 +609,13 @@ def write_final_report(
     机器轮号）。出：``(是否成功落盘, 失败说明)``。**不抛异常**——终报缺失不该
     让 run 收不了口，失败说明交调用方记入 tick 的 detail 留痕。
 
-    纯计算零 LLM 零会话，数据一律取盘上产物：baseline.json 出基线读数，
-    round-N/round-N.json 出各轮裁决与读数，state/verdict-N.json 出判定推导态。
+    纯计算零 LLM 零会话，数据一律取盘上产物：baseline.json 出基线读数
+    （含刀② (f) 落档的延迟中位与稳健带——基线段多指标行），
+    round-N/round-N.json 出各轮裁决与读数，state/verdict-N.json 出判定推导态，
+    round-N/hotspots.json 出非算子发现声明与采集注记（刀⑤ 新三段：N 路径
+    告知／基线多指标／限制与 caveat）。frontmatter 三键与旧五段契约钉死
+    不回归——新段只增不改。
+
     frontmatter 三键照旧契约，但由收口代码拼装而非任何撰写方填——``stop_reason``
     与 ``based_on_round`` 是判定的结论，交撰写方填会让它有机会写成另一个数；
     ``cumulative_gain_pct`` 取判定 derived_state 的累计收益，判定文件缺席（非判定
@@ -561,10 +701,12 @@ def write_final_report(
                 f"（{baseline.get('metric', 'output_throughput')}）",
                 f"- 测量时间：{baseline.get('measured_at') or '未知'}",
             ]
+            lines += _baseline_metric_lines(baseline)
         else:
             lines += ["", "## 基线", "", "baseline/baseline.json 不在盘上。"]
 
         rounds = _final_report_rounds(run_dir)
+        hotspots = _final_report_hotspots(run_dir)
         lines += [
             "",
             "## 各轮读数（round-N/round-N.json）",
@@ -586,6 +728,12 @@ def write_final_report(
         if not rounds:
             lines.append("（无 round-N/round-N.json——零 E2E 轮形态）")
 
+        # 刀⑤ 三段之二：N 路径告知（汇编 hotspots 的 non_operator 声明）与
+        # 限制与 caveat（基线注记位＋采集注记）。数据源全在盘上，段常驻
+        # 不静默缺——「查过、没有」与「没这回事」在读者眼里是两回事。
+        lines += _non_operator_lines(hotspots)
+        lines += _caveat_lines(baseline, hotspots)
+
         lines += ["", "## 产物索引", ""]
         if baseline is not None:
             lines.append("- baseline/baseline.json")
@@ -595,6 +743,8 @@ def write_final_report(
             lines.append(f"- round-{number}/round-{number}.json")
             if (run_dir / f"round-{number}" / "projection_report.md").is_file():
                 lines.append(f"- round-{number}/projection_report.md")
+        for number, _data in hotspots:
+            lines.append(f"- round-{number}/hotspots.json")
 
         path = run_dir / "final_report.md"
         path.parent.mkdir(parents=True, exist_ok=True)

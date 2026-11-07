@@ -3056,6 +3056,238 @@ def test_baseline_summary_plumbs_latency_and_notes(tmp_path):
         assert payload2[key] is None, f"{key} 键常驻、旧面产物写 null"
 
 
+# ------------------------------------------------------- 终报三段（刀⑤ 关联项4）
+
+
+def _final_report_fixture(
+    tmp_path: Path,
+    *,
+    baseline: dict[str, Any] | None = None,
+    verdict: dict[str, Any] | None = None,
+    rounds: tuple[tuple[int, dict[str, Any]], ...] = (),
+    hotspots: tuple[tuple[int, dict[str, Any]], ...] = (),
+) -> str:
+    """落一份终报盘面夹具并生成终报，返回正文。
+
+    只写约定件本体（终报按文件名取数，不跑产出链）；rounds 写轮摘要、
+    hotspots 写候选池——两者按各自的存在判据独立扫描（close_non_operator
+    形态有归因产物而无轮摘要）。
+    """
+    from msagent.tuner_orchestrator.executors import report
+
+    run_dir = tmp_path / "run"
+    if baseline is not None:
+        write_json(run_dir / "baseline" / "baseline.json", baseline)
+    if verdict is not None:
+        write_json(run_dir / "state" / "verdict-1.json", verdict)
+    for number, data in rounds:
+        write_json(run_dir / f"round-{number}" / f"round-{number}.json", data)
+    for number, data in hotspots:
+        write_json(run_dir / f"round-{number}" / "hotspots.json", data)
+    ok, error = report.write_final_report(
+        run_dir, stop_reason="stop_max_rounds", based_on_round=1
+    )
+    assert ok, error
+    return (run_dir / "final_report.md").read_text(encoding="utf-8")
+
+
+def test_final_report_renders_non_operator_findings(tmp_path):
+    """【刀⑤】N 路径告知段：声明 non_operator 的轮逐轮交棒给策略层，
+    未声明的轮不误伤；候选池进产物索引（读者循索引能翻到声明原文）。"""
+    text = _final_report_fixture(
+        tmp_path,
+        hotspots=(
+            # close_non_operator 形态：空候选＋non_operator 声明
+            (1, {"round": 1, "non_operator": True, "candidates": []}),
+            # 常规归因轮：有候选、未声明
+            (
+                2,
+                {
+                    "round": 2,
+                    "non_operator": False,
+                    "candidates": [{"op": "MatMulV2", "status": "pending"}],
+                },
+            ),
+        ),
+    )
+    assert "## 未纳入算子路径的发现" in text
+    assert "round-1：归因声明瓶颈非算子类" in text
+    assert "无非算子发现记录" not in text
+    # round-2 未声明：不出现在发现清单里，但候选池本体进产物索引
+    assert "round-2：归因声明" not in text
+    assert "- round-1/hotspots.json" in text
+    assert "- round-2/hotspots.json" in text
+
+
+def test_final_report_non_operator_section_present_when_nothing_found(tmp_path):
+    """【刀⑤】无发现不静默缺段：有归因产物但均未声明→「均未声明」口径；
+    零归因产物→「无归因产物」口径（两种「没有」不是一回事）；损坏件不炸
+    （按在场未声明处理、进产物索引——与轮摘要同纪律：行保留、数据空，
+    异常盘面交给判定阶段报，终报是快照不是校验器）。"""
+    # 有归因产物、均未声明
+    text = _final_report_fixture(
+        tmp_path,
+        hotspots=((1, {"round": 1, "non_operator": False, "candidates": []}),),
+    )
+    assert "## 未纳入算子路径的发现" in text
+    assert "无非算子发现记录（各轮归因均未声明 non_operator）" in text
+
+    # 零归因产物（run 未进归因段）：空盘面也出段
+    run_dir = tmp_path / "bare"
+    run_dir.mkdir()
+    from msagent.tuner_orchestrator.executors import report
+
+    ok, error = report.write_final_report(
+        run_dir, stop_reason="stop_max_rounds", based_on_round=1
+    )
+    assert ok, error
+    text = (run_dir / "final_report.md").read_text(encoding="utf-8")
+    assert "无非算子发现记录（无归因产物——run 未产出 hotspots.json）" in text
+
+    # 损坏件：不炸、按在场未声明走、本体进产物索引
+    (run_dir / "round-9" / "hotspots.json").parent.mkdir(parents=True)
+    (run_dir / "round-9" / "hotspots.json").write_text("{bad json", encoding="utf-8")
+    ok, error = report.write_final_report(
+        run_dir, stop_reason="stop_max_rounds", based_on_round=1
+    )
+    assert ok, error
+    text = (run_dir / "final_report.md").read_text(encoding="utf-8")
+    assert "无非算子发现记录（各轮归因均未声明 non_operator）" in text
+    assert "- round-9/hotspots.json" in text
+
+
+def test_final_report_baseline_section_carries_latency_and_band(tmp_path):
+    """【刀⑤】基线段多指标行：刀② (f) 落档的延迟中位（真产键形 *_median_ms）
+    与稳健带随基线段渲染；逐键缺席如实「未量到」，旧面产物行在场不缺。"""
+    full = {
+        "throughput_median": 100.0,
+        "metric": "output_throughput",
+        "measured_at": "2026-11-07T02:30:00",
+        "latency": {
+            "ttft_median_ms": 311.3,
+            "tpot_median_ms": 16.9,
+            "itl_median_ms": 13.9,
+        },
+        "noise_band_pct": 8.51,
+    }
+    text = _final_report_fixture(tmp_path, baseline=full)
+    assert "TTFT 311.3 ms / TPOT 16.9 ms / ITL 13.9 ms" in text
+    assert "±8.51%（IQR/MAD 宽者）" in text
+
+    # 部分量到：缺键指标如实「未量到」，量到的照报
+    partial = dict(full, latency={"ttft_median_ms": 311.3})
+    text = _final_report_fixture(tmp_path / "partial", baseline=partial)
+    assert "TTFT 311.3 ms / TPOT 未量到 / ITL 未量到" in text
+
+    # 旧面产物（刀② (f) 之前的 baseline.json）：行在场、值如实缺席
+    legacy = {
+        "throughput_median": 100.0,
+        "metric": "output_throughput",
+    }
+    text = _final_report_fixture(tmp_path / "legacy", baseline=legacy)
+    assert "延迟中位：未量到（基线汇总无延迟聚合——旧代码产物或缺键）" in text
+    assert "稳健噪声带：未量到" in text
+
+
+def test_final_report_caveat_section_compiles_notes(tmp_path):
+    """【刀⑤】限制与 caveat 段：基线三注记位（刀② (f)）＋各轮采集注记
+    （刀③ 刀D——schema 注释明言「给后续轮次与终报读」）两路汇编；
+    全无时「无注记」占位、段不缺。"""
+    baseline = {
+        "throughput_median": 100.0,
+        "metric": "output_throughput",
+        "perf_outlier_note": "r3 吞吐 166.54 在 1.5×IQR 栅外",
+        "json_layout_bridge": None,
+        "ttft_gate_note": None,
+    }
+    hotspots = (
+        (
+            1,
+            {
+                "round": 1,
+                "non_operator": False,
+                "candidates": [],
+                "notes": ["decode_128 rank2/rank3 采集截断（计数 139/517），已摘出归因输入"],
+            },
+        ),
+    )
+    text = _final_report_fixture(
+        tmp_path, baseline=baseline, hotspots=hotspots
+    )
+    assert "## 限制与 caveat" in text
+    assert "- 基线·离群轮处置：r3 吞吐 166.54 在 1.5×IQR 栅外" in text
+    assert "- round-1·采集注记：decode_128 rank2/rank3 采集截断" in text
+    assert "无注记。" not in text
+    # null 注记位不渲染成噪声行
+    assert "布局口径桥" not in text
+    assert "延迟锚降级" not in text
+
+    # 全无（旧面 baseline＋无注记 hotspots）→ 占位语义：段在、话没有
+    text = _final_report_fixture(
+        tmp_path / "quiet",
+        baseline={"throughput_median": 100.0, "metric": "output_throughput"},
+        hotspots=((1, {"round": 1, "non_operator": False, "candidates": []}),),
+    )
+    assert "## 限制与 caveat" in text
+    assert "无注记。" in text
+
+
+def test_final_report_contract_frontmatter_and_section_order(tmp_path):
+    """【刀⑤ 契约钉】frontmatter 三键与旧五段不回归：满盘面下段序＝
+    判定结论 → 基线 → 各轮读数 → N 路径告知 → 限制与 caveat → 产物索引，
+    frontmatter 恰三键（新段只增不改，收口契约的消费者不换口径）。"""
+    text = _final_report_fixture(
+        tmp_path,
+        verdict={
+            "action": "rollback_then_stop",
+            "reason": "stop_max_rounds",
+            "derived_state": {
+                "cumulative_gain_vs_baseline_pct": 1.0,
+                "rounds_completed": 1,
+                "max_rounds": None,
+            },
+        },
+        baseline={
+            "throughput_median": 100.0,
+            "metric": "output_throughput",
+            "latency": {"ttft_median_ms": 311.3},
+        },
+        rounds=((1, {"round": 1, "status": "done", "action": "keep", "e2e": {}}),),
+        hotspots=((1, {"round": 1, "non_operator": False, "candidates": []}),),
+    )
+    # frontmatter 恰三键、顺序与旧契约一致
+    lines = text.splitlines()
+    assert lines[0] == "---"
+    end = lines.index("---", 1)
+    frontmatter = [line for line in lines[1:end] if line]
+    assert frontmatter == [
+        "stop_reason: stop_max_rounds",
+        "based_on_round: 1",
+        "cumulative_gain_pct: 1.0",
+    ]
+    # 旧五段全在、新两段插在轮读数与产物索引之间
+    order = [
+        "## 判定结论",
+        "## 基线",
+        "## 各轮读数",
+        "## 未纳入算子路径的发现",
+        "## 限制与 caveat",
+        "## 产物索引",
+    ]
+    positions = [text.index(header) for header in order]
+    assert positions == sorted(positions), "段序偏离收口契约"
+
+
+def test_final_report_latency_keys_match_bench_producer():
+    """【刀⑤ 防漂移】终报读的延迟汇总键与 bench 聚合真产键逐键对账——
+    report 侧只读不产、不 import 私有名，键形漂移由本钉拦住（漂了会静默
+    渲染成全「未量到」，不炸不报，最阴）。"""
+    from msagent.tuner_orchestrator.executors import benchmark, report
+
+    produced = {f"{label}_median_ms" for label, _key in benchmark._LATENCY_KEYS}
+    assert set(report._LATENCY_SUMMARY_KEYS) == produced
+
+
 def test_golden_compare_keeps_failing_precision_as_success(tmp_path):
     """精度不通过是有效业务结论，须落盘供判定读取，不按任务失败处理。"""
     from msagent.tuner_orchestrator.executors import report
