@@ -62,6 +62,9 @@ def get_state(
                 "has_operator_stats": load.has_operator_stats,
                 "analysis_files": list(load.analysis_files),
                 "missing": list(load.missing),
+                # 刀③ 刀D：截断 rank 摘出归因输入——get_state 与提示词同一投影，
+                # 会话中途拉状态也必须看得见这个面（否则两处事实不一致）
+                "truncated_ranks": list(load.truncated_ranks),
             }
             for load in proj.loads
         ],

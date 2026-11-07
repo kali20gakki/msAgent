@@ -46,6 +46,11 @@ class LoadFact:
     missing: tuple[str, ...] = ()
     present: tuple[str, ...] = ()
     output_dirs: tuple[str, ...] = ()
+    # 刀③ 刀D：采集截断的 rank（manifest rank_completeness.truncated 名单）。
+    # 截断 rank 已摘出归因输入——output_dirs 不再渲染它们；注记随 facts 投出，
+    # 提示词据此告知 AI「跨 rank 计数分叉＝截断假象」，并把事实记进 hotspots.notes。
+    truncated_ranks: tuple[str, ...] = ()
+    rank_note: str | None = None
 
     @property
     def has_operator_stats(self) -> bool:
@@ -495,6 +500,17 @@ def _loads(manifest: dict[str, Any], round_dir: Path) -> tuple[LoadFact, ...]:
     for name, info in sorted(raw.items()):
         if not isinstance(info, dict):
             continue
+        completeness = info.get("rank_completeness")
+        truncated: tuple[str, ...] = ()
+        rank_note: str | None = None
+        if isinstance(completeness, dict):
+            truncated = tuple(
+                str(r)
+                for r in (completeness.get("truncated") or [])
+                if isinstance(r, str)
+            )
+            note_value = completeness.get("note")
+            rank_note = note_value if isinstance(note_value, str) else None
         facts.append(
             LoadFact(
                 name=str(name),
@@ -511,15 +527,26 @@ def _loads(manifest: dict[str, Any], round_dir: Path) -> tuple[LoadFact, ...]:
                         or []
                     )
                 ),
-                output_dirs=_output_dirs(round_dir, str(name)),
+                # 截断 rank 摘出归因输入（刀③ 刀D）：名单来自 manifest（采集校验的
+                # 判定），不在这里重算——投影与校验各判一套必漂移
+                output_dirs=_output_dirs(round_dir, str(name), excluded=truncated),
+                truncated_ranks=truncated,
+                rank_note=rank_note,
             )
         )
     return tuple(facts)
 
 
-def _output_dirs(round_dir: Path, load_name: str) -> tuple[str, ...]:
-    """入：``round_dir`` 本轮目录、``load_name`` 负载名。
+def _output_dirs(
+    round_dir: Path, load_name: str, *, excluded: tuple[str, ...] = ()
+) -> tuple[str, ...]:
+    """入：``round_dir`` 本轮目录、``load_name`` 负载名、``excluded`` 摘出的
+    rank 目录名（采集截断名单）。
     出：该负载各 rank 的 ``ASCEND_PROFILER_OUTPUT`` 相对路径（相对 run 目录）。
+
+    ``excluded`` 里的 rank 不渲染——它们是采集校验判定的截断 rank（TP 锁步下
+    计数分叉＝截断假象），进归因视野只会把假象当发现（30B round-1 实锤）。
+    数据不删：盘上仍在，manifest 的 rank_completeness 留着判定依据。
     """
     raw = round_dir / "profiling" / load_name / "raw"
     if not raw.is_dir():
@@ -527,6 +554,8 @@ def _output_dirs(round_dir: Path, load_name: str) -> tuple[str, ...]:
     found: list[str] = []
     try:
         for rank_dir in sorted(raw.iterdir()):
+            if rank_dir.name in excluded:
+                continue
             output = rank_dir / "ASCEND_PROFILER_OUTPUT"
             if output.is_dir():
                 found.append(output.relative_to(round_dir.parent).as_posix())

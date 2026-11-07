@@ -70,6 +70,9 @@ HANDOFF_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
         "selected 候选另须 source_path 非空、shapes_topn 非空，",
         "且一轮只允许一个 selected，其 source/dsl 须为单值",
         "（双源候选在 attribution.select 提案时以 args 的 source 定夺单值）",
+        "  notes 可选（非必填）：字符串数组注记段——采集 rank 截断等机器面事实",
+        "  随产物落档（截断 rank 已摘出归因输入，注记写明谁被摘、依据是什么），",
+        "  供后续轮次与终报追溯；写的话须是非空字符串数组",
     ),
     pm.OPERATOR_TUNING: (
         # 缩进行是形态总述不是字段（router 逐行取首词拼必填清单，缩进行跳过）

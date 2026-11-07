@@ -1417,6 +1417,182 @@ def test_profile_validate_treats_empty_file_as_missing(tmp_path):
     assert result.status == "failed"
 
 
+def _rank_output(
+    deps: ExecutorDeps, rank: str, *, load: str = "decode"
+) -> Path:
+    """建一个 rank 的 ``ASCEND_PROFILER_OUTPUT`` 目录并返回其路径。
+
+    目录名带 PID 与时间戳（与真机形态一致），排序后 rank0 最先——交付件校验
+    （``_find_profiler_output`` 取首个）落在它头上。
+    """
+    output = (
+        deps.run_dir
+        / "round-1"
+        / "profiling"
+        / load
+        / "raw"
+        / rank
+        / "ASCEND_PROFILER_OUTPUT"
+    )
+    output.mkdir(parents=True, exist_ok=True)
+    return output
+
+
+def _count_csv(path: Path, rows: int) -> None:
+    """写一份表头加 ``rows`` 行数据的 CSV——跨 rank 核验只看行数，不看列语义。"""
+    path.write_text(
+        "header\n" + "".join("row\n" for _ in range(rows)), encoding="utf-8"
+    )
+
+
+def _read_manifest(deps: ExecutorDeps) -> dict:
+    """读 profile.validate 落盘的采集清单。"""
+    return json.loads(
+        (deps.run_dir / "round-1" / "profile_manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+
+def test_profile_validate_marks_truncated_ranks_from_count_divergence(tmp_path):
+    """【刀③ 刀D】跨 rank 计数分叉记 truncated 落 manifest。
+
+    真机锚＝30B decode_128 四 rank 前向计数 517/512/139/139，而 TP allreduce
+    锁步下前向数分叉物理上不可能——分叉即采集截断假象（30B round-1 曾被当成
+    「rank 前向差异」写进归因发现）。截断**不判失败**：齐整 rank 数据自足
+    （主结论由 rank0/rank1 撑起），拦停整轮反而葬送可用数据。
+    """
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path)
+    counts = [517, 512, 139, 139]
+    for index, rows in enumerate(counts):
+        output = _rank_output(deps, f"rank{index}_16047_20261019_ascend_pt")
+        _count_csv(output / "kernel_details.csv", rows)
+    # rank0 的输出承担交付件校验：kernel_details 兼作计数件，另两件补齐
+    output0 = _rank_output(deps, "rank0_16047_20261019_ascend_pt")
+    for name in ("trace_view.json", "op_statistic.csv"):
+        (output0 / name).write_text("data", encoding="utf-8")
+
+    result = profiling.validate(make_context("profile.validate", {"round_no": 1}), deps)
+    assert result.ok, result.error
+    block = _read_manifest(deps)["loads"]["decode"]["rank_completeness"]
+    assert block["basis"] == "kernel_details.csv:rows"
+    assert block["truncated"] == [
+        "rank2_16047_20261019_ascend_pt",
+        "rank3_16047_20261019_ascend_pt",
+    ]
+    assert "截断" in (block["note"] or "")
+    # 信号全量落档：截断 rank 的数据不删，判定依据（谁是多少、比的什么）可审计
+    assert block["signals"]["rank0_16047_20261019_ascend_pt"] == 517
+    assert block["signals"]["rank3_16047_20261019_ascend_pt"] == 139
+
+
+def test_profile_validate_clean_ranks_are_not_marked(tmp_path):
+    """双向对照：计数齐整（组内落差远小于阈值）零截断零注记——门只拦真分叉。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path)
+    for index, rows in enumerate([517, 512, 505, 498]):
+        output = _rank_output(deps, f"rank{index}_16047_20261019_ascend_pt")
+        _count_csv(output / "kernel_details.csv", rows)
+    output0 = _rank_output(deps, "rank0_16047_20261019_ascend_pt")
+    for name in ("trace_view.json", "op_statistic.csv"):
+        (output0 / name).write_text("data", encoding="utf-8")
+
+    result = profiling.validate(make_context("profile.validate", {"round_no": 1}), deps)
+    assert result.ok, result.error
+    block = _read_manifest(deps)["loads"]["decode"]["rank_completeness"]
+    assert block["truncated"] == []
+    assert block["note"] is None
+
+
+def test_profile_validate_falls_back_to_volume_when_counts_missing(tmp_path):
+    """计数件不全（任一 rank 缺件）时全组退产物体积比。
+
+    比较基准必须组内统一——拿一家的行数比另一家的字节没有意义；真机锚的
+    体积信号同样分叉（2841/2566/1139/1140MB）。
+    """
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path)
+    # rank0 有 kernel_details（交付件校验需要），其余 rank 无任何计数件
+    output0 = _rank_output(deps, "rank0_16047_20261019_ascend_pt")
+    _count_csv(output0 / "kernel_details.csv", 517)
+    for name in ("trace_view.json", "op_statistic.csv"):
+        (output0 / name).write_text("data", encoding="utf-8")
+    pads = {0: 150 * 1024, 1: 140 * 1024, 2: 1024, 3: 1024}
+    for index in (1, 2, 3):
+        _rank_output(deps, f"rank{index}_16047_20261019_ascend_pt")
+    for index, size in pads.items():
+        rank_dir = (
+            deps.run_dir
+            / "round-1"
+            / "profiling"
+            / "decode"
+            / "raw"
+            / f"rank{index}_16047_20261019_ascend_pt"
+        )
+        (rank_dir / "pad.bin").write_bytes(b"x" * size)
+
+    result = profiling.validate(make_context("profile.validate", {"round_no": 1}), deps)
+    assert result.ok, result.error
+    block = _read_manifest(deps)["loads"]["decode"]["rank_completeness"]
+    assert block["basis"] == "rank_volume_bytes"
+    assert block["truncated"] == [
+        "rank2_16047_20261019_ascend_pt",
+        "rank3_16047_20261019_ascend_pt",
+    ]
+
+
+def test_profile_validate_single_rank_has_no_completeness_block(tmp_path):
+    """单 rank 无组可比时不落完备性块——量不到的判断不做（宁缺勿造）。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path)
+    output = _rank_output(deps, "rank0_16047_20261019_ascend_pt")
+    for name in profiling.DELIVERABLES:
+        (output / name).write_text("data", encoding="utf-8")
+    result = profiling.validate(make_context("profile.validate", {"round_no": 1}), deps)
+    assert result.ok, result.error
+    assert "rank_completeness" not in _read_manifest(deps)["loads"]["decode"]
+
+
+def test_profile_validate_truncation_ratio_param_is_guarded(tmp_path):
+    """阈值参数可调且受护栏：合法值生效、非法值回落缺省而非报错。
+
+    校验动作不该被一个坏参数拦停；合法收紧/放宽则把门移动（0.2 下 139/517≈0.27
+    不再落网＝分界确实由参数驱动，不是硬编码名单）。
+    """
+    from msagent.tuner_orchestrator.executors import profiling
+
+    deps = make_deps(tmp_path)
+    for index, rows in enumerate([517, 512, 139, 139]):
+        output = _rank_output(deps, f"rank{index}_16047_20261019_ascend_pt")
+        _count_csv(output / "kernel_details.csv", rows)
+    output0 = _rank_output(deps, "rank0_16047_20261019_ascend_pt")
+    for name in ("trace_view.json", "op_statistic.csv"):
+        (output0 / name).write_text("data", encoding="utf-8")
+
+    loose = profiling.validate(
+        make_context("profile.validate", {"round_no": 1, "truncation_ratio": 0.2}),
+        deps,
+    )
+    assert loose.ok, loose.error
+    block = _read_manifest(deps)["loads"]["decode"]["rank_completeness"]
+    assert block["truncated"] == []
+
+    bogus = profiling.validate(
+        make_context("profile.validate", {"round_no": 1, "truncation_ratio": 1.5}),
+        deps,
+    )
+    assert bogus.ok, bogus.error
+    assert _read_manifest(deps)["loads"]["decode"]["rank_completeness"]["truncated"] == [
+        "rank2_16047_20261019_ascend_pt",
+        "rank3_16047_20261019_ascend_pt",
+    ]
+
+
 def test_profile_cleanup_keeps_recent_rounds_and_deliverables(tmp_path):
     """清理只删较早轮次的原始数据目录，保留近期轮次与全部交付件。"""
     from msagent.tuner_orchestrator.executors import profiling

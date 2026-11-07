@@ -13,7 +13,8 @@
   进程；数据量大时耗时可达数十分钟。
 - ``profile.op_mfu`` 从已解析的采集交付件解析目标算子 MFU（Step 4.3——复用
   ``op-mfu-profiler`` 的解析逻辑，即 ``msprof-analyze -m operator_mfu``）。
-- ``profile.validate`` 校验三个交付件存在且非空。
+- ``profile.validate`` 校验三个交付件存在且非空，并做 TP 组跨 rank 完备性核验
+  （刀③ 刀D：计数/体积信号分叉的 rank 记 truncated，摘出归因输入）。
 - ``profile.cleanup`` 清理若干轮之前的原始数据，仅删原始数据目录，不动归一化产物。
 
 采集窗口必须落在稳态负载段内：首批请求触发即时编译与缓存预热，耗时异常，故起始
@@ -76,6 +77,22 @@ ANALYTICAL_DELIVERABLES = (
     "api_statistic.csv",
     "task_time.csv",
 )
+
+# 跨 rank 完备性核验的计数件优先序（刀③ 刀D）。kernel 明细行数对采集截断最
+# 敏感：真机锚＝30B decode_128 四 rank 前向计数 517/512/139/139，而 TP allreduce
+# 锁步物理上不允许前向数分叉——分叉即截断假象（rank2/3 原始体积也恰减半：
+# 2841/2566/1139/1140MB，vs prefill_2048 四 rank 2.4-2.7GB 齐整）。该假象曾进
+# 30B round-1 归因叙述被当「rank 前向差异」发现，机器面此前只验「产物在场」
+# （且只看第一个 rank 的交付件），不验跨 rank 一致性。
+RANK_COUNT_FILES = (
+    "kernel_details.csv",
+    "op_statistic.csv",
+    "api_statistic.csv",
+    "task_time.csv",
+)
+# 判截断的信号比：信号低于组内最大者该比例的 rank 记 truncated。真机锚上截断
+# rank 计数比 ~0.27、体积比 ~0.40，齐整 rank ≥0.89——0.5 居中分界，两侧都有余量。
+TRUNCATED_SIGNAL_RATIO = 0.5
 
 
 def required_deliverables(
@@ -726,10 +743,14 @@ def op_mfu(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
 
 def validate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
-    """校验采集交付件。
+    """校验采集交付件与跨 rank 完备性。
 
-    入：``context.task.params`` 需含 ``round_no``；支持 ``load``（只校验指定负载）。
-    出：成功时指标列出各负载的交付件完整情况；任一负载缺件时判失败并指明缺失项。
+    入：``context.task.params`` 需含 ``round_no``；支持 ``load``（只校验指定负载）、
+    ``truncation_ratio``（判截断的信号比，缺省 :data:`TRUNCATED_SIGNAL_RATIO`）。
+    出：成功时指标列出各负载的交付件完整情况与 rank 完备性块；任一负载缺件时判
+    失败并指明缺失项。**截断不判失败**——截断 rank 摘出归因输入即可，齐整 rank
+    的数据自足（30B 实锤：主结论由 rank0/rank1 撑起，不受截断影响），拦停整轮
+    反而把可用数据一起葬送。
 
     本动作同样用于校验外部提供的现成采集结果——此时跳过基线与采集，直接进入归因。
     """
@@ -746,6 +767,13 @@ def validate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
     else:
         targets = [p for p in sorted(profiling_dir.iterdir()) if p.is_dir()]
+
+    try:
+        ratio = float(params.get("truncation_ratio", TRUNCATED_SIGNAL_RATIO))
+    except (TypeError, ValueError):
+        ratio = TRUNCATED_SIGNAL_RATIO
+    if not 0.0 < ratio < 1.0:
+        ratio = TRUNCATED_SIGNAL_RATIO
 
     report: dict[str, Any] = {}
     missing: list[str] = []
@@ -776,6 +804,10 @@ def validate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "parsed": parsed_ok,
             "present": sorted(p.name for p in output_dir.iterdir() if p.is_file()),
         }
+        # 刀③ 刀D：TP 组跨 rank 完备性（截断假象前置拦截，见 _rank_completeness）
+        completeness = _rank_completeness(target, ratio)
+        if completeness is not None:
+            report[target.name]["rank_completeness"] = completeness
         if absent:
             if parsed_ok:
                 # 提示要分型：decode 型缺算子级统计可能是执行记录不足；而被判为
@@ -916,6 +948,88 @@ def cleanup(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
 
 # ---------------------------------------------------------------- 内部
+
+
+def _rank_completeness(load_dir: Path, ratio: float) -> dict[str, Any] | None:
+    """入：``load_dir`` 负载目录（其下 ``raw/`` 里是各 rank 的 ``*_ascend_pt``）、
+    ``ratio`` 判截断的信号比。出：rank 完备性块；rank 少于两个或量不出信号时 None。
+
+    TP 组跨 rank 一致性核验（刀③ 刀D）。信号取法：
+
+    - **计数优先**：``RANK_COUNT_FILES`` 序首个**全组齐备可读**的件，信号＝数据
+      行数（不含表头）。行数对截断最敏感且免读文件内容。
+    - **体积兜底**：任一 rank 计数件缺失/不可读即全组退产物体积比（rank 目录
+      字节数）——比较基准必须组内统一，拿一家的行数比另一家的字节没有意义。
+
+    信号低于组内最大者 ``ratio`` 倍的 rank 记 ``truncated``。截断 rank 的数据
+    **不删**（复盘证据留盘上），只在归因输入面摘出（projection 按本块的
+    ``truncated`` 名单过滤渲染）；齐整 rank 数据自足，拦停整轮反而葬送可用数据。
+    """
+    raw = load_dir / "raw"
+    if not raw.is_dir():
+        return None
+    ranks = _ascend_pt_dirs(raw)
+    if len(ranks) < 2:
+        return None
+
+    outputs = {rank.name: rank / "ASCEND_PROFILER_OUTPUT" for rank in ranks}
+    for name in RANK_COUNT_FILES:
+        counts = {
+            rank_name: _csv_row_count(output / name)
+            for rank_name, output in outputs.items()
+        }
+        if all(count is not None for count in counts.values()):
+            return _completeness_block(f"{name}:rows", counts, ratio)
+    volumes = {rank.name: _dir_size(rank) for rank in ranks}
+    return _completeness_block("rank_volume_bytes", volumes, ratio)
+
+
+def _completeness_block(
+    basis: str, signals: dict[str, int], ratio: float
+) -> dict[str, Any]:
+    """入：``basis`` 信号口径名、``signals`` rank 名 -> 信号值、``ratio`` 判截断比。
+    出：manifest 落档用的 rank 完备性块。
+
+    截断判定与注记在此成形。注记只在真有截断时出生（差分纪律：新增字段只在
+    有新事实时出现）；信号全量落档供复盘——截断 rank 的数据不删，判定依据
+    （谁是多少、比的什么）必须可审计。
+    """
+    ordered = {name: signals[name] for name in sorted(signals)}
+    maximum = max(ordered.values())
+    truncated = [
+        name for name, value in ordered.items() if value < ratio * maximum
+    ]
+    note = None
+    if truncated:
+        detail = "、".join(f"{name}={value:g}" for name, value in ordered.items())
+        note = (
+            f"跨 rank 信号分叉（{basis}：{detail}）——低于最大者 {ratio:g} 倍的 "
+            f"{len(truncated)} 个 rank 记 truncated：TP allreduce 锁步下跨 rank "
+            "前向数分叉物理上不可能，分叉即采集截断假象而非真实现象；截断 rank "
+            "已摘出归因输入，其数据不得作为热点排行或计数叙述的依据"
+        )
+    return {
+        "basis": basis,
+        "signals": ordered,
+        "truncated": truncated,
+        "note": note,
+    }
+
+
+def _csv_row_count(path: Path) -> int | None:
+    """入：``path`` CSV 文件。出：数据行数（不含表头）；不可读或无表头时为 None。
+
+    只数行不解析内容——计数只作跨 rank 一致性信号，行数的语义（哪列是什么）
+    与本用途无关。无表头（空/损坏件）返回 None：残件顶不出信号，交由体积兜底。
+    """
+    try:
+        with path.open("r", encoding="utf-8", errors="replace", newline="") as stream:
+            header = stream.readline()
+            if not header.strip():
+                return None
+            return sum(1 for _ in stream)
+    except OSError:
+        return None
 
 
 def _load_resolved(deps: ExecutorDeps) -> dict[str, Any] | None:

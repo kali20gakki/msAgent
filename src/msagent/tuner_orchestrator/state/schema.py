@@ -419,6 +419,23 @@ def validate_hotspots(
 
     _check_round_field(data, path=path, round_no=round_no, errors=errors)
 
+    # 可选注记段（刀③ 刀D）：字符串数组，承载机器面事实的转录（如采集 rank 截断
+    # ——截断 rank 已摘出归因输入，注记说明依据）。缺席不误（旧 run 兼容）；在场
+    # 但形态不对要拦：注记是给后续轮次与终报读的，脏形态＝读的人拿到噪声。
+    notes = data.get("notes")
+    if notes is not None:
+        if not isinstance(notes, list) or not all(
+            isinstance(item, str) and item.strip() for item in notes
+        ):
+            errors.append(
+                FieldError(
+                    path,
+                    "notes",
+                    "可选注记段：须为非空字符串数组（如采集 rank 截断事实），"
+                    "不要写成对象或单条字符串",
+                )
+            )
+
     candidates = data.get("candidates")
     if "candidates" not in data:
         errors.append(FieldError(path, "candidates", "缺失（必填，候选池唯一载体）"))

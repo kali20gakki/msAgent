@@ -1878,6 +1878,39 @@ def test_under_threshold_status_is_in_the_vocabulary():
     assert any("不在词表" in str(e) for e in bogus)
 
 
+def test_hotspots_notes_are_optional_but_typed():
+    """【刀③ 刀D】notes 可选注记段：缺席不误（旧 run 兼容）、在场形态不对要拦。
+
+    注记承载机器面事实的转录（如采集 rank 截断——谁被摘、依据是什么），是给
+    后续轮次与终报读的；脏形态＝读的人拿到噪声。
+    """
+    from msagent.tuner_orchestrator.state import schema
+
+    def errors_of(payload):
+        errors, _ = schema.validate_hotspots(payload, path="round-1/hotspots.json")
+        return [str(e) for e in errors]
+
+    # 合法：非空字符串数组
+    assert (
+        errors_of(
+            {
+                "round": 1,
+                "candidates": [_candidate()],
+                "notes": ["采集截断：rank2/rank3 已摘出归因输入（计数分叉＝截断假象）"],
+            }
+        )
+        == []
+    )
+    # 缺席＝旧 run 兼容，不误
+    assert errors_of({"round": 1, "candidates": [_candidate()]}) == []
+    # 脏形态拦下：单条字符串、对象、数组里混非串或空串
+    for bogus in ("截断注记", {"note": "x"}, ["ok", 3], [""]):
+        messages = errors_of(
+            {"round": 1, "candidates": [_candidate()], "notes": bogus}
+        )
+        assert any("注记段" in m for m in messages), messages
+
+
 def test_handoff_surfaces_schema_errors(tmp_path):
     """交接点的产物不合规时，校验错误须出现在提示文案与事件流里。
 

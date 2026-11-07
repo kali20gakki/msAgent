@@ -683,6 +683,18 @@ def _section_facts(proj: StateProjection) -> list[str]:
             else:
                 note = f"交付件不全，缺 {'、'.join(load.missing) or '未记录'}"
             lines.append(f"  - `{load.name}`：{note}")
+            if load.truncated_ranks:
+                # 刀③ 刀D：截断 rank 已摘出归因输入（上面的交付件清单里没有它们）。
+                # 这段必须投给 AI：30B round-1 的实锤正是「截断 rank 的计数分叉被
+                # 当成 rank 前向差异写进归因发现」——机器面拦在渲染侧，数据不删。
+                lines.append(
+                    f"      ⚠ **采集截断**：{', '.join(load.truncated_ranks)} 已摘出"
+                    "归因输入（TP allreduce 锁步下跨 rank 前向数分叉物理上不可能，"
+                    "分叉即截断假象而非真实现象）——不要据被摘 rank 的数据排行或"
+                    "计数下结论，该负载结论以在场 rank 为准；并把截断事实记进"
+                    " hotspots.json 的 notes 段（字符串数组）随产物落档，供后续轮次"
+                    "与终报追溯"
+                )
             for output in load.output_dirs:
                 lines.append(f"      交付件：`{output}/`")
             if load.analysis_files:

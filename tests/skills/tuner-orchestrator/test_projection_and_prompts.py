@@ -1141,6 +1141,103 @@ def test_projection_gives_physical_paths_of_deliverables(tmp_path):
     assert "ASCEND_PROFILER_OUTPUT" in render_handoff(proj)
 
 
+def test_truncated_ranks_are_dropped_from_attribution_input(tmp_path):
+    """【刀③ 刀D】截断 rank 摘出归因输入：output_dirs 不渲染、截断事实进提示词。
+
+    名单来自 manifest（采集校验的判定），投影不重算——两处各判一套必漂移。
+    数据不删：盘上仍在，manifest 的 rank_completeness 留判定依据。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    ranks = [
+        "rank0_16047_20261019082550393_ascend_pt",
+        "rank1_16048_20261019082550393_ascend_pt",
+        "rank2_16049_20261019082550393_ascend_pt",
+    ]
+    for rank in ranks:
+        (
+            run_dir
+            / "round-1"
+            / "profiling"
+            / "decode_128"
+            / "raw"
+            / rank
+            / "ASCEND_PROFILER_OUTPUT"
+        ).mkdir(parents=True)
+    manifest = manifest_with(
+        {
+            "decode_128": {
+                "ok": True,
+                "parsed": True,
+                "missing": [],
+                "present": [
+                    "trace_view.json",
+                    "op_statistic.csv",
+                    "kernel_details.csv",
+                ],
+                "rank_completeness": {
+                    "basis": "kernel_details.csv:rows",
+                    "signals": {ranks[0]: 517, ranks[1]: 512, ranks[2]: 139},
+                    "truncated": [ranks[2]],
+                    "note": "跨 rank 信号分叉——rank2 记 truncated",
+                },
+            }
+        }
+    )
+    make_run(tmp_path, baseline=BASELINE, manifest=manifest)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    load = proj.loads[0]
+    assert load.truncated_ranks == (ranks[2],)
+    assert load.rank_note
+    # 摘出＝归因输入面不再给出被摘 rank 的交付件路径
+    assert load.output_dirs == (
+        f"round-1/profiling/decode_128/raw/{ranks[0]}/ASCEND_PROFILER_OUTPUT",
+        f"round-1/profiling/decode_128/raw/{ranks[1]}/ASCEND_PROFILER_OUTPUT",
+    )
+    text = render_role(proj, "analyst")
+    assert "采集截断" in text
+    assert ranks[2] in text
+    # 提示词要 AI 把截断事实转录进 hotspots.json 的 notes 段（机器不代写产物）
+    assert "notes" in text
+
+
+def test_clean_manifest_renders_all_ranks_without_truncation_warning(tmp_path):
+    """双向对照：无截断块的清单照旧渲染全部 rank，提示词无截断告警——
+    门只对真截断出生，齐整数据不被搅扰。"""
+    run_dir = tmp_path / "tuner-demo"
+    ranks = [
+        "rank0_16047_20261019082550393_ascend_pt",
+        "rank1_16048_20261019082550393_ascend_pt",
+        "rank2_16049_20261019082550393_ascend_pt",
+    ]
+    for rank in ranks:
+        (
+            run_dir
+            / "round-1"
+            / "profiling"
+            / "decode_128"
+            / "raw"
+            / rank
+            / "ASCEND_PROFILER_OUTPUT"
+        ).mkdir(parents=True)
+    manifest = manifest_with(
+        {
+            "decode_128": {
+                "ok": True,
+                "parsed": True,
+                "missing": [],
+                "present": ["op_statistic.csv", "kernel_details.csv"],
+            }
+        }
+    )
+    make_run(tmp_path, baseline=BASELINE, manifest=manifest)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    load = proj.loads[0]
+    assert load.truncated_ranks == ()
+    assert load.rank_note is None
+    assert len(load.output_dirs) == 3
+    assert "采集截断" not in render_role(proj, "analyst")
+
+
 def test_projection_reads_service_lease(tmp_path):
     """服务现场进投影——调优与回灌会真的碰服务。"""
     run_dir = make_run(tmp_path, baseline=BASELINE)
