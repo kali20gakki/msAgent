@@ -4,9 +4,10 @@
 
 - ``bench.golden`` 以 golden 模式跑一次问答数据集，产出逐请求预测结果，供精度比对。
 - ``bench.perf`` 以 perf 模式跑一次性能测试，并调用 ``parse_aisbench_result.py``
-  把 AISBench 原始产物归一化为单轮结果 JSON。
-- ``bench.aggregate`` 读取同一范围下的多轮单轮结果，取吞吐中位数，写出该范围的
-  度量汇总。
+  把 AISBench 原始产物归一化为单轮结果 JSON（随测盖服务会话戳）。
+- ``bench.aggregate`` 读取同一范围下的多轮单轮结果，取吞吐中位数与稳健噪声带
+  （弃 warmup 首轮、IQR/MAD 定带、离群轮注记、延迟中位聚合、重启检测），写出
+  该范围的度量汇总。
 
 单轮 perf 结果落在 ``<范围>/e2e/perf/`` 下，阶段门禁据该目录的文件数判断轮次是否
 足够（硬要求 3 轮，中位数方有意义），故每次 ``bench.perf`` 只跑一轮，由协调器重复
@@ -20,6 +21,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import statistics
 import sys
 from pathlib import Path
 from statistics import median
@@ -46,6 +49,19 @@ THROUGHPUT_KEY = "output_throughput"
 # 稳态样本数下限。低于此值时中位数由个别请求主导（N=2 时任一异常请求即偏移 50%），
 # 不足以作为收益判定的基准。此为保守下限而非统计推导值，可按负载特征调整。
 MIN_STABLE_SAMPLES = 10
+
+# 弃 warmup 首轮的轮件数门槛：达到才弃（弃后仍 >=3 轮入统计），少于则全量入统计
+WARMUP_DROP_MIN_ROUNDS = 4
+
+# 归一化 MAD 的常量（正态假设下 MAD*1.4826 ≈ 标准差）；IQR/MAD 定带共用
+MAD_SCALE = 1.4826
+
+# 聚合的延迟指标：轮件键 -> 汇总键（跨轮取中位，刀② (f) 多指标聚合）
+_LATENCY_KEYS = (
+    ("ttft", "median_ttft_ms"),
+    ("tpot", "median_tpot_ms"),
+    ("itl", "median_itl_ms"),
+)
 
 
 def scope_dir(run_dir: Path, params: dict[str, Any]) -> Path:
@@ -268,8 +284,12 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     入：``context.task.params`` 支持 ``scope``、``repeat``（本轮序号，决定产物文件
     名）与各项基准参数。
-    出：成功时产物为 ``<范围>/e2e/perf/r{序号}.json``，指标含该轮吞吐；
-    归一化结果缺少吞吐字段时判失败——没有吞吐的性能产物无法参与中位数计算。
+    出：成功时产物为 ``<范围>/e2e/perf/r{序号}.json``，指标含该轮吞吐；归一化结果
+    缺少吞吐字段时判失败——没有吞吐的性能产物无法参与中位数计算。
+
+    轮件随测随盖 ``serving_session`` 戳（服务租约的 ``pid``＋``started_at``，刀②
+    (c)）：汇总面据它检测「测量中途换过服务」的会话混杂，判定面据它区分同窗配对
+    与跨窗解读。租约不在或形态不全时写 null——量不到不冒充。
     """
     params: dict[str, Any] = context.task.params
     base = scope_dir(deps.run_dir, params)
@@ -277,6 +297,9 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     # 在压测前取负载快照：压测自身会抬高负载，事后取到的是被自己影响后的值
     load_snapshot = host_load()
+    # 服务会话戳与负载快照同期取（刀② (c)）：它是「这份读数由哪一次服务启动产出」
+    # 的身份——同一范围的轮出现两种戳＝测量中途换过服务＝读数被会话混杂污染
+    session = _serving_session(deps)
     produced, error = _run_aisbench("perf", context, deps, work_dir, [])
     if error is not None:
         return error
@@ -296,8 +319,12 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(f"性能结果归一化失败：{parsed.error_summary()}", ERROR_SCRIPT)
 
     normalized = parsed.output
-    if isinstance(normalized, dict) and load_snapshot is not None:
-        normalized["host_load"] = load_snapshot
+    if isinstance(normalized, dict):
+        # 会话戳始终落键（量不到写 null）：形态稳定优先——「没量到」与「没这回事」
+        # 在下游是两种语义，缺键会被当成后者
+        normalized["serving_session"] = session
+        if load_snapshot is not None:
+            normalized["host_load"] = load_snapshot
         output_path.write_text(
             json.dumps(normalized, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
@@ -344,55 +371,87 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
 
 def aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
-    """汇总同一范围的多轮性能结果。
+    """汇总同一范围的多轮性能结果（稳健统计，刀② 关联项 1(b)/(c)/(f)）。
 
-    入：``context.task.params`` 支持 ``scope`` 与 ``min_rounds``（最少轮次，默认 3）。
-    出：成功时产物为 ``<范围>/e2e/perf_summary.json``，含吞吐中位数、各轮吞吐与
-    离散度；轮次不足或存在缺吞吐的轮次时判失败。
+    入：``context.task.params`` 支持 ``scope`` 与 ``min_rounds``（最少轮件数，
+    默认 3，在弃 warmup 之前按**轮件数**把关）。
+    出：成功时产物为 ``<范围>/e2e/perf_summary.json``，含吞吐中位数、各轮吞吐、
+    极差离散度（旧口径，兼容保留）、稳健噪声带与延迟中位聚合；轮次不足或存在缺
+    吞吐的轮次时判失败。
 
-    离散度（极差相对中位数的百分比）一并记录：实测跨轮噪声可达 7% 以上，判定阈值
-    的可信度取决于它。
+    统计面三件事：
+
+    - **弃 warmup 首轮**：轮件 >=4 时 ``r1`` 不入统计（服务启动后的首轮带冷加载
+      偏置），弃轮与吞吐随 ``warmup_dropped`` 落档；少于 4 轮（旧 run／复测追加
+      形态）全量入统计并注记。弃的是 r1 本尊——复测追加形态（r1 已退役、目录从
+      r4 起）没有「首轮」可言，不弃任何轮。
+    - **IQR/MAD 定带**：``noise_band_pct`` 取 ``iqr_pct`` 与归一化 ``mad_pct`` 的
+      宽者。小 N 下两者各有失效方向：MAD 可退化为 0（多数轮同值＋一个离群轮），
+      IQR 被离群轮抬宽——取宽者＝朝保守侧失效。判定面 (d) 的 keep 门读它：带内
+      增益判不了收益，宁可多回退一个候选，不可把噪声当收益保留。
+    - **离群轮注记**：1.5×IQR 栅外的轮记进 ``outlier_rounds``——中位数本身稳健，
+      不删该轮，但判读面必须看得见它（skill 线「离群轮处置记录」同位面）。
+
+    会话面 (c)：各轮 ``serving_session`` 戳聚成 ``serving_sessions``；同范围出现
+    两种戳＝``restart_detected``（测量中途换过服务，中位数混了两次启动的读数）。
+    戳不全（旧代码产物）时为 null——量不到不判。延迟面 (f)：``median_ttft_ms``/
+    ``median_tpot_ms``/``median_itl_ms`` 跨轮取中位进 ``latency``；键缺席记 null
+    ＋ ``ttft_gate_note``（延迟锚不可用的降级理由）。三注记位（离群处置/布局
+    口径桥/延迟锚降级）常驻键、无事写 null，终报按「无注记」占位。
     """
     params: dict[str, Any] = context.task.params
     base = scope_dir(deps.run_dir, params)
     perf_dir = base / "e2e" / "perf"
     min_rounds = int(params.get("min_rounds", 3))
 
-    files = sorted(perf_dir.glob("*.json")) if perf_dir.is_dir() else []
-    if len(files) < min_rounds:
+    try:
+        rounds = _load_rounds(perf_dir)
+    except _ContractError as exc:
+        # 指引统一在拒绝边界给一次（raise 侧只述事实）——文案对齐 operator.py
+        # 同型 str(exc) 追加式
+        return failed(str(exc) + "——按报错处置该轮后重提本汇总", ERROR_CONTRACT)
+    if len(rounds) < min_rounds:
         return failed(
-            f"{perf_dir} 下仅 {len(files)} 轮结果，少于要求的 {min_rounds} 轮"
+            f"{perf_dir} 下仅 {len(rounds)} 轮结果，少于要求的 {min_rounds} 轮"
             f"——先跑满 {min_rounds} 轮 perf 再重提本汇总",
             ERROR_CONTRACT,
         )
 
-    throughputs: list[float] = []
-    round_loads: list[float] = []
-    for path in files:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            return failed(
-                f"{path.name} 不可读：{exc}"
-                "——先核对该轮结果文件是否损坏，必要时重跑该轮",
-                ERROR_CONTRACT,
-            )
-        value = data.get(THROUGHPUT_KEY) if isinstance(data, dict) else None
-        if not isinstance(value, (int, float)) or isinstance(value, bool):
-            return failed(
-                f"{path.name} 缺少数值型 {THROUGHPUT_KEY}"
-                "——重跑该轮使产出完整读数后再提汇总",
-                ERROR_CONTRACT,
-            )
-        throughputs.append(float(value))
-        load = data.get("host_load") if isinstance(data, dict) else None
-        if isinstance(load, dict) and load.get("loadavg_1m") is not None:
-            round_loads.append(float(load["loadavg_1m"]))
+    # 弃 warmup 首轮（仅当 r1 在场且弃后仍有足量轮）
+    warmup = None
+    kept = rounds
+    if rounds[0]["round"] == 1 and len(rounds) >= WARMUP_DROP_MIN_ROUNDS:
+        warmup = rounds[0]
+        kept = rounds[1:]
+
+    throughputs = [item["throughput"] for item in kept]
+    round_loads = [item["load"] for item in kept if item["load"] is not None]
 
     center = median(throughputs)
     spread_pct = (
         (max(throughputs) - min(throughputs)) / center * 100.0 if center else 0.0
     )
+
+    band, iqr_pct, mad_pct, outlier_rounds = _robust_band(kept, center)
+
+    latency, latency_missing = _latency_summary(kept)
+    sessions, stamps_missing = _session_summary(kept)
+    if stamps_missing or not sessions:
+        restart_detected = None
+    else:
+        restart_detected = len(sessions) > 1
+
+    notes = _summary_notes(
+        kept, warmup, outlier_rounds, restart_detected, latency_missing
+    )
+
+    warmup_record = None
+    if warmup is not None:
+        warmup_record = {
+            "round": warmup["round"],
+            "throughput": warmup["throughput"],
+            "source": warmup["path"].relative_to(deps.run_dir).as_posix(),
+        }
 
     summary_path = base / "e2e" / "perf_summary.json"
     summary_path.parent.mkdir(parents=True, exist_ok=True)
@@ -404,10 +463,25 @@ def aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 "rounds": len(throughputs),
                 "spread_pct": round(spread_pct, 2),
                 "metric": THROUGHPUT_KEY,
+                # 稳健噪声带：判定面 (d) 的 keep 门读它。None＝轮件不足两只或
+                # 中位非正，带量不出（判定面退回旧口径，不拿猜的带拦人）
+                "noise_band_pct": band,
+                "iqr_pct": iqr_pct,
+                "mad_pct": mad_pct,
+                "warmup_dropped": warmup_record,
+                "outlier_rounds": outlier_rounds,
+                "latency": latency,
+                "serving_sessions": sessions,
+                "restart_detected": restart_detected,
+                "perf_outlier_note": notes["perf_outlier_note"],
+                "json_layout_bridge": notes["json_layout_bridge"],
+                "ttft_gate_note": notes["ttft_gate_note"],
                 # 各轮的整机负载。离散度偏大时，它是判断"是否环境所致"的第一手
                 # 依据——同一口径在负载悬殊的时段测出的吞吐本不可直接相比。
                 "host_loadavg_rounds": round_loads or None,
-                "sources": [p.relative_to(deps.run_dir).as_posix() for p in files],
+                "sources": [
+                    item["path"].relative_to(deps.run_dir).as_posix() for item in kept
+                ],
             },
             indent=2,
             ensure_ascii=False,
@@ -423,9 +497,21 @@ def aggregate(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "throughput_median": center,
             "rounds": len(throughputs),
             "spread_pct": round(spread_pct, 2),
+            "noise_band_pct": band,
+            "restart_detected": restart_detected,
             "host_loadavg_rounds": round_loads or None,
         },
-        evidence=[{"path": rel, "fields": ["throughput_median", "throughput_rounds"]}],
+        evidence=[
+            {
+                "path": rel,
+                "fields": [
+                    "throughput_median",
+                    "throughput_rounds",
+                    "noise_band_pct",
+                    "restart_detected",
+                ],
+            }
+        ],
     )
 
 
@@ -449,6 +535,246 @@ def host_load() -> dict[str, Any] | None:
         "loadavg_15m": round(fifteen, 2),
         "cpu_count": os.cpu_count(),
     }
+
+
+# ---------------------------------------------------------------- 统计内件
+
+
+class _ContractError(Exception):
+    """轮件不满足聚合契约（不可读/缺吞吐）——转 ERROR_CONTRACT 任务失败。"""
+
+
+def _load_rounds(perf_dir: Path) -> list[dict[str, Any]]:
+    """入：``perf_dir`` 单轮件目录。出：按轮号升序的轮记录列表。
+
+    只认 ``r{数字}.json`` 且**按数值排**：旧实现的 ``sorted(glob)`` 是字典序，
+    ``r10`` 会排在 ``r2`` 前（轮号过十时中位数取错轮）；杂名件（非轮产物）也
+    不该混进统计。轮记录带吞吐、负载与原始件引用；任一轮缺数值型吞吐即抛
+    ``_ContractError``，由调用方转任务失败。
+    """
+    entries: list[tuple[int, Path]] = []
+    if perf_dir.is_dir():
+        for path in perf_dir.glob("*.json"):
+            match = re.fullmatch(r"r(\d+)\.json", path.name)
+            if match:
+                entries.append((int(match.group(1)), path))
+    entries.sort()
+
+    rounds: list[dict[str, Any]] = []
+    for number, path in entries:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise _ContractError(f"{path.name} 不可读：{exc}") from exc
+        value = data.get(THROUGHPUT_KEY) if isinstance(data, dict) else None
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            raise _ContractError(f"{path.name} 缺少数值型 {THROUGHPUT_KEY}")
+        load = data.get("host_load") if isinstance(data, dict) else None
+        loadavg = (
+            float(load["loadavg_1m"])
+            if isinstance(load, dict) and load.get("loadavg_1m") is not None
+            else None
+        )
+        rounds.append(
+            {
+                "round": number,
+                "path": path,
+                "data": data if isinstance(data, dict) else {},
+                "throughput": float(value),
+                "load": loadavg,
+            }
+        )
+    return rounds
+
+
+def _robust_band(
+    kept: list[dict[str, Any]], center: float
+) -> tuple[float | None, float | None, float | None, list[dict[str, Any]]]:
+    """入：``kept`` 入统计的轮记录、``center`` 吞吐中位数。
+    出：``(noise_band_pct, iqr_pct, mad_pct, outlier_rounds)``。
+
+    IQR 与归一化 MAD 的宽者为带（保守侧失效，见 aggregate 文档）；1.5×IQR 栅外
+    的轮记为离群轮（注记不删除）。轮数不足两只或中位非正时三值为 None——带
+    量不出，不硬算。
+    """
+    values = [item["throughput"] for item in kept]
+    if len(values) < 2 or center <= 0:
+        return None, None, None, []
+    quartiles = statistics.quantiles(values, n=4, method="inclusive")
+    q1, q3 = quartiles[0], quartiles[2]
+    iqr = q3 - q1
+    iqr_pct = iqr / center * 100.0
+    deviations = sorted(abs(v - center) for v in values)
+    mad = median(deviations)
+    mad_pct = MAD_SCALE * mad / center * 100.0
+    band = round(max(iqr_pct, mad_pct), 2)
+    lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+    outliers = [
+        {"round": item["round"], "throughput": item["throughput"]}
+        for item in kept
+        if item["throughput"] < lo or item["throughput"] > hi
+    ]
+    return band, round(iqr_pct, 2), round(mad_pct, 2), outliers
+
+
+def _latency_summary(
+    kept: list[dict[str, Any]],
+) -> tuple[dict[str, Any], int]:
+    """入：``kept`` 入统计的轮记录。出：``(latency 块, 延迟键不全的轮数)``。
+
+    各延迟指标在**有该键的轮**上取中位（缺键轮不顶 0 进中位）；全部轮缺键时该
+    指标记 null。延迟键不全（三键有缺）的轮数供 ``ttft_gate_note`` 报降级理由
+    ——部分缺键同样是降级：该轮对缺的指标没有发言权。
+    """
+    latency: dict[str, Any] = {}
+    for label, key in _LATENCY_KEYS:
+        values = [
+            float(item["data"][key])
+            for item in kept
+            if isinstance(item["data"].get(key), (int, float))
+            and not isinstance(item["data"].get(key), bool)
+        ]
+        latency[f"{label}_median_ms"] = (
+            round(median(values), 2) if values else None
+        )
+    missing = sum(1 for item in kept if not _latency_complete(item["data"]))
+    return latency, missing
+
+
+def _latency_complete(data: dict[str, Any]) -> bool:
+    """出：该轮件的三个延迟中位键是否齐备且数值型。"""
+    return all(
+        isinstance(data.get(key), (int, float)) and not isinstance(data.get(key), bool)
+        for _, key in _LATENCY_KEYS
+    )
+
+
+def _session_summary(
+    kept: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], bool]:
+    """入：``kept`` 入统计的轮记录。出：``(去重会话列表, 戳缺失标志)``。
+
+    会话身份＝轮件 ``serving_session`` 的 ``(pid, started_at)`` 二元组；任一轮
+    无戳（或戳形态不全）即 ``stamps_missing``——此时重启检测量不到，由调用方
+    记 null。列表按身份排序，确定性落档。
+    """
+    idents: set[tuple[Any, Any]] = set()
+    stamps_missing = False
+    for item in kept:
+        stamp = item["data"].get("serving_session")
+        if isinstance(stamp, dict):
+            ident = (stamp.get("pid"), stamp.get("started_at"))
+            if ident[0] is None or ident[1] is None:
+                stamps_missing = True
+            else:
+                idents.add(ident)
+        else:
+            stamps_missing = True
+    # 排序键走字符串化：手写轮件的 pid/started_at 类型不受控，裸元组排序会在
+    # int/str 混型上抛 TypeError
+    ordered = sorted(idents, key=lambda t: (str(t[1]), str(t[0])))
+    sessions = [{"pid": pid, "started_at": started} for pid, started in ordered]
+    return sessions, stamps_missing
+
+
+def _summary_notes(
+    kept: list[dict[str, Any]],
+    warmup: dict[str, Any] | None,
+    outlier_rounds: list[dict[str, Any]],
+    restart_detected: bool | None,
+    latency_missing: int,
+) -> dict[str, str | None]:
+    """入：聚合面已算出的各事实。出：三个判读注记位（无事为 None）。
+
+    - ``perf_outlier_note``：离群轮与 warmup 弃轮的处置记录（判读面要看「统计里
+      哪些轮被特殊处置过」）。
+    - ``json_layout_bridge``：轮件布局异质（同一批混有新旧形态产物——换码续测形
+      态），缺哪面点名哪面；全同构时为 None。
+    - ``ttft_gate_note``：延迟锚不可用的降级理由（有轮缺 ``median_*_ms`` 键）。
+    """
+    parts: list[str] = []
+    if warmup is not None:
+        parts.append(
+            f"r{warmup['round']} 弃为 warmup 首轮"
+            f"（吞吐 {warmup['throughput']:g}，不入统计）"
+        )
+    elif len(kept) < WARMUP_DROP_MIN_ROUNDS:
+        parts.append(
+            f"轮次不足（{len(kept)}<{WARMUP_DROP_MIN_ROUNDS}）未弃 warmup 首轮"
+        )
+    for item in outlier_rounds:
+        parts.append(
+            f"r{item['round']} 吞吐 {item['throughput']:g} 在 1.5×IQR 栅外"
+            "（离群轮，入中位数但已注记）"
+        )
+    perf_outlier_note = "；".join(parts) or None
+
+    # 布局异质：任一面（负载戳/延迟键/会话戳）在同批轮间「有/无」不齐
+    layout_missing: dict[str, list[int]] = {}
+    for face, probe in (
+        ("host_load", lambda data: isinstance(data.get("host_load"), dict)),
+        ("median_*_ms 延迟键", _latency_complete),
+        (
+            "serving_session 戳",
+            lambda data: isinstance(data.get("serving_session"), dict),
+        ),
+    ):
+        absent = [item["round"] for item in kept if not probe(item["data"])]
+        if absent and len(absent) < len(kept):  # 部分缺＝异质；全缺＝同构缺
+            layout_missing[face] = absent
+    if layout_missing:
+        detail = "、".join(
+            f"r{','.join(str(r) for r in rounds_of)}缺{face}"
+            for face, rounds_of in layout_missing.items()
+        )
+        json_layout_bridge = (
+            f"轮件布局异质（{detail}）——同批混有新旧形态产物"
+            "（换码续测形态），缺面按降级聚合"
+        )
+    else:
+        json_layout_bridge = None
+
+    if latency_missing:
+        ttft_gate_note = (
+            f"{latency_missing}/{len(kept)} 轮延迟键不全"
+            "（median_ttft_ms/median_tpot_ms/median_itl_ms 有缺）——缺键轮"
+            "不进该指标中位，延迟锚按降级聚合"
+        )
+    else:
+        ttft_gate_note = None
+
+    return {
+        "perf_outlier_note": perf_outlier_note,
+        "json_layout_bridge": json_layout_bridge,
+        "ttft_gate_note": ttft_gate_note,
+    }
+
+
+def _serving_session(deps: ExecutorDeps) -> dict[str, Any] | None:
+    """入：``deps`` 共用依赖。出：度量时刻的服务会话身份；量不到为 None。
+
+    会话身份取 ``baseline/service_lease.json`` 的 ``pid``＋``started_at``——
+    服务（重）启动会重写这份登记，两项合起来唯一指认「哪一次启动」。同窗配对
+    （(c)）的会话方差扣除与重启污染检测都靠它。取不到或形态不全（缺任一项）
+    返回 None：残缺戳冒充身份会让两次启动被认成同窗。
+    """
+    lease_path = deps.run_dir / "baseline" / "service_lease.json"
+    try:
+        data = json.loads(lease_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    pid = data.get("pid")
+    started = data.get("started_at")
+    if (
+        isinstance(pid, int)
+        and not isinstance(pid, bool)
+        and isinstance(started, str)
+        and started
+    ):
+        return {"pid": pid, "started_at": started}
+    return None
 
 
 def _service_unreachable(

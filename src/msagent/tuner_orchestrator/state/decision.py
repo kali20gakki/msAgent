@@ -17,6 +17,12 @@
 
 另提供两个开关，默认关闭以保持与原实现逐字段一致：``keep_threshold_mode``
 （固定阈值 / 随轮次衰减）、``needs_review_policy``（口径不可比时回退还是保留）。
+
+keep 门（刀② 关联项 1(d) 判决规则机器化）：轮摘要 ``e2e.noise_band_pct`` 在场时，
+**gain > 带宽才 ACCEPT**——带内（含持平）增益按 §3 纪律「增益在噪声带内＝无增益」
+处置为回退；带缺席（旧代码产物）退回旧口径（增量 >= 0 即保留），不拿猜的带拦人。
+带来自量具面（bench.aggregate 的 IQR/MAD 稳健定带），不由参数注入——度量主权在
+盘上产物。
 """
 
 from __future__ import annotations
@@ -394,6 +400,22 @@ def _threshold_for(params: LoopParams, round_no: int) -> float:
     return params.no_gain_pct
 
 
+def _band_withholds(e2e: dict) -> bool:
+    """入：一轮的 ``e2e`` 块。出：该轮读数是否被实测噪声带拦下（带内＝无增益）。
+
+    （d）门「gain > 带宽才 ACCEPT」的判定面：带缺席（旧代码产物）恒 False——
+    带量不到不拦人，判定退回旧口径（增量 >= 0 即保留）。增益键缺席也不拦
+    （schema 必填，缺席＝畸形轮，交给 schema 面报，不在判定面猜）。
+    """
+    band = e2e.get("noise_band_pct")
+    if isinstance(band, bool) or not isinstance(band, (int, float)):
+        return False
+    gain = e2e.get("gain_vs_last_effective_pct")
+    if isinstance(gain, bool) or not isinstance(gain, (int, float)):
+        return False
+    return gain <= band
+
+
 def _blocked(reason: str, inputs: EvalInputs, **state: Any) -> Verdict:
     """构造 blocked verdict（退出码 2，供自动化流程停下）。
 
@@ -570,8 +592,13 @@ def evaluate(inputs: EvalInputs) -> Verdict:
     # （latest_gain 不计入）与无进展面（不可比轮既不计入也不中断），累计/达标面
     # 漏网——与 e5edb50"负收益轮不进 REDEPLOY"同一条不变式：**被判定不作数的
     # 读数，不得成为任何收口判定的输入**。
-    fallback_latest_incomparable = eff is None and not latest.e2e.get(
-        "comparable", True
+    fallback_latest_incomparable = eff is None and (
+        not latest.e2e.get("comparable", True)
+        # 带内轮（(d) 门拦下待回退）同处置：读数不足以证实收益，不得经「零 keep
+        # 轮退化读 latest」通道喂进达标面——否则带内正增益会以 stop_goal_reached
+        # 收口，恰是「未证实的增益关停 run」（r40 同族不变式：被判定不作数的
+        # 读数，不得成为任何收口判定的输入）
+        or _band_withholds(latest.e2e)
     )
     cumulative_gain = (
         None
@@ -610,11 +637,15 @@ def evaluate(inputs: EvalInputs) -> Verdict:
     latest_gain = latest_e2e.get("gain_vs_last_effective_pct", 0)
     # comparable 缺省为 True：现网产物无此字段，不能因缺省而全判不可比
     comparable = latest_e2e.get("comparable", True)
+    # 实测噪声带（刀② (d)）：轮摘要 e2e.noise_band_pct——两侧 perf 稳健带的宽者。
+    # 缺席＝旧代码产物，按「带量不到」走旧口径（增量 >= 0 即保留），不拿猜的带拦人。
+    noise_band = latest_e2e.get("noise_band_pct")
+    if isinstance(noise_band, bool) or not isinstance(noise_band, (int, float)):
+        noise_band = None
 
     # ======================== 本轮处置：三值判定 ========================
 
-    # 回退条件（三者任一）。沿用现网口径：**增量 < 0 即回退**，不引入噪声带——
-    # 噪声裁决在 comparable 一侧（口径不符/噪声过大时上游置 comparable=false）。
+    # 回退条件（三者任一）。负增益照旧回退；带内正增益的回退门在路由段（(d)）。
     # precision_pass 与 service_stable 的缺省值为 False：schema 已强制必填，
     # 此处取 False 是防御性兜底（宁可回退，不替数据做乐观假设）。
     need_rollback = (
@@ -649,6 +680,16 @@ def evaluate(inputs: EvalInputs) -> Verdict:
             # 回退目标是上一生效态而非 baseline——多轮累积的收益不能因一轮失败清零
             directive = "rollback"
             note = "回退到上一生效态（非 baseline）；round-N 产物保留，action 字段回填后重跑判定"
+        elif _band_withholds(latest_e2e):
+            # （d）判决规则机器化：gain > 带宽才 ACCEPT。带内（含持平）＝增益未获
+            # 证实——§3 纪律「增益在噪声带内＝无增益」：不把未经证实的读数转正成
+            # 生效态，回退转下一候选；该轮照常走无进展计数。
+            directive = "rollback"
+            note = (
+                f"增量 {latest_gain:.2f}% 不越实测噪声带 "
+                f"{float(noise_band):.2f}%（带内＝无增益）：读数不足以证实"
+                "改动有效，回退到上一生效态"
+            )
         else:
             directive = "keep"
             note = "改动保留并作为下一轮的生效态"
@@ -684,6 +725,13 @@ def evaluate(inputs: EvalInputs) -> Verdict:
         reasons = latest_e2e.get("comparable_reasons")
         if reasons:
             state["comparable_reasons"] = list(reasons)
+    # 量具面（刀② (c)/(d)）：带与同窗标记只在实际参与判读时出现——缺席＝旧口径
+    # 跑出来的 verdict 与现网逐字段一致（差分纪律：新增字段只在有新事实时出生）
+    if noise_band is not None:
+        state["noise_band_pct"] = noise_band
+    basis = latest_e2e.get("comparison_basis")
+    if isinstance(basis, str) and basis:
+        state["comparison_basis"] = basis
     if incomparable_streak:
         state["consecutive_incomparable"] = incomparable_streak
     if inputs.corrupt_rounds:

@@ -208,6 +208,51 @@ def test_round_summary_marks_incomparable_on_environment_drift(tmp_path):
     assert any("温度" in r for r in task.params["comparable_reasons"])
 
 
+def test_restart_contamination_gates_comparability(tmp_path):
+    """【刀② (c)】测量中途服务重启（各轮会话戳不一致）判不可比：中位数混了
+    两次启动的读数，同窗判读的前提已破——检测到重启即拒判并说破，而不是
+    拿混杂读数照常比数。
+
+    双向对照：两侧 restart_detected=false（或键缺席＝旧产物量不到）时照常可比，
+    重启门只在真检出混杂时拦。
+    """
+    run_dir, store, context = plan_context(tmp_path, bench_lock_match=True)
+    write_snapshots(run_dir, snap(npu_temp_max_c=45.0), snap(npu_temp_max_c=46.0))
+
+    def _perf(scope, restart):
+        path = run_dir / scope / "e2e" / "perf_summary.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"throughput_median": 100.0}
+        if restart is not None:
+            payload["restart_detected"] = restart
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    # 本轮测量中途重启 → 不可比，理由点名会话混杂
+    _perf("baseline", False)
+    _perf("round-1", True)
+    task = handlers.plan_tasks(context)[0]
+    store.close()
+    assert task.params["comparable"] is False
+    assert any("重启" in r for r in task.params["comparable_reasons"])
+    assert any("会话" in r for r in task.params["comparable_reasons"])
+
+    # 双向对照：两侧无重启 → 照常可比（不因新增检测面误伤干净读数）
+    run_dir2, store2, context2 = plan_context(
+        tmp_path / "clean", bench_lock_match=True
+    )
+    write_snapshots(run_dir2, snap(npu_temp_max_c=45.0), snap(npu_temp_max_c=46.0))
+    for scope in ("baseline", "round-1"):
+        path = run_dir2 / scope / "e2e" / "perf_summary.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"throughput_median": 100.0, "restart_detected": False}),
+            encoding="utf-8",
+        )
+    task2 = handlers.plan_tasks(context2)[0]
+    store2.close()
+    assert task2.params["comparable"] is True
+
+
 def test_bench_lock_mismatch_still_marks_incomparable(tmp_path):
     """压测参数不一致仍判不可比——环境判定是新增的一项，不是替换。"""
     run_dir, store, context = plan_context(tmp_path, bench_lock_match=False)
@@ -639,6 +684,88 @@ def test_historical_incomparable_round_is_not_rejudged():
     assert verdict.action == "continue", verdict.reason
     assert verdict.round_directive is not None
     assert verdict.round_directive["directive"] == "keep"
+
+
+# ------------------------------------------- 刀② (d)：噪声带 keep 门
+
+
+def band_round(round_no: int, gain: float, band: float, basis: str | None = None):
+    """出：带实测噪声带（与可选同窗标记）的一轮判定输入。"""
+    data = round_data(round_no, gain)
+    data["e2e"]["noise_band_pct"] = band
+    if basis is not None:
+        data["e2e"]["comparison_basis"] = basis
+    return data
+
+
+def test_band_withholds_rolls_back_with_note():
+    """【刀② (d)】带内增益（gain ≤ 带宽）不转正成生效态：回退转下一候选，
+    指令注记点名两侧数字；带与同窗标记落进 derived_state（判定面可审计）。"""
+    verdict = evaluate([band_round(1, 1.0, 2.0, basis="cross_session")])
+    assert verdict.action == "rollback_then_continue", verdict.reason
+    assert verdict.round_directive["directive"] == "rollback"
+    assert "带内＝无增益" in verdict.round_directive["note"]
+    assert "1.00%" in verdict.round_directive["note"]
+    assert "2.00%" in verdict.round_directive["note"]
+    assert verdict.derived_state["noise_band_pct"] == 2.0
+    assert verdict.derived_state["comparison_basis"] == "cross_session"
+
+
+def test_gain_beyond_band_keeps():
+    """双向对照：增益越带（gain > 带宽）照常保留——门只拦「未获证实」的增益，
+    不是新增的减速带。"""
+    verdict = evaluate([band_round(1, 3.0, 2.0)])
+    assert verdict.action == "continue", verdict.reason
+    assert verdict.round_directive["directive"] == "keep"
+    assert verdict.derived_state["noise_band_pct"] == 2.0
+
+
+def test_legacy_no_band_keeps_at_zero_gain():
+    """带缺席（旧代码产物）走旧口径：增益 ≥ 0 即保留，不拿猜的带拦人——
+    旧 run 的 verdict 不因本刀变脸。"""
+    verdict = evaluate([round_data(1, 0.0)])
+    assert verdict.action == "continue", verdict.reason
+    assert verdict.round_directive["directive"] == "keep"
+    assert "noise_band_pct" not in verdict.derived_state
+
+
+def test_band_withheld_round_cannot_close_on_goal():
+    """【刀② (d)·r40 同族】带内正增益不得经「零 keep 轮退化读 latest」通道喂进
+    达标面——增量在带内＝收益未获证实，累计口径（vs baseline）纵然过线也拿它
+    stop_goal_reached 收口＝让未证实的增益关停 run。带内轮同不可比轮处置：
+    不进累计面，回退转下一候选。
+
+    双向对照：同读数无带（旧口径）时照旧按累计口径达标收口——门只对
+    「带在场且拦下」的轮改判，不动旧面语义。
+    """
+
+    def split_round(increment: float, cumulative: float, band: float | None):
+        data = round_data(1, increment)
+        data["e2e"]["gain_vs_baseline_pct"] = cumulative
+        if band is not None:
+            data["e2e"]["noise_band_pct"] = band
+        return data
+
+    # 增量 1.0% 在带内（带 2.0%）→ 累计 11.1% 不进达标面：读数未获证实
+    verdict = evaluate(
+        [split_round(1.0, 11.1, 2.0)], goal_throughput_pct=5.0
+    )
+    assert verdict.action == "rollback_then_continue", verdict.reason
+    assert "stop_goal_reached" not in verdict.action
+    assert verdict.round_directive["directive"] == "rollback"
+    assert verdict.derived_state["cumulative_gain_vs_baseline_pct"] is None
+
+    # 双向对照：同读数无带（旧口径）→ 累计口径照旧达标收口
+    legacy = evaluate([split_round(1.0, 11.1, None)], goal_throughput_pct=5.0)
+    assert legacy.action.endswith("stop_goal_reached"), legacy.reason
+
+
+def test_band_withheld_counts_toward_no_gain():
+    """带内轮照常走无进展计数——回退本身就是"这一轮没带来已证实进展"的证据
+    （与回退轮同语义），连续带内该换方向时 stop_no_gain 照常触发。"""
+    verdict = evaluate([band_round(i, 1.0, 2.0) for i in (1, 2, 3)])
+    assert verdict.action == "rollback_then_stop_no_gain", verdict.reason
+    assert verdict.derived_state["consecutive_no_gain"] == 3
 
 
 # ------------------------------------------------- 【第六刀】producer 戳的产出与消费

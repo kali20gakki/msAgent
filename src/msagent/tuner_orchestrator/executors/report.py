@@ -60,8 +60,9 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     skill 线分数口径；由规划层自底座互比任务的 ``baseline_floor`` 指标经
     /100 边界换算取值，单份/无 golden 时为退化值 1.0——非实测）。
     出：成功时产物为 ``baseline/baseline.json``，含吞吐中位数、度量口径锁定、
-    底座一致率与 ``measured_at``（基线测于何时，取环境快照的 captured_at——
-    基线新鲜度门 ④ 的读时来源）；缺性能汇总或口径参数不全时判失败。
+    底座一致率、延迟中位聚合（TTFT/TPOT/ITL，刀② (f)）与 ``measured_at``（基线
+    测于何时，取环境快照的 captured_at——基线新鲜度门 ④ 的读时来源）；缺性能
+    汇总或口径参数不全时判失败。
 
     该文件是后续所有轮次的参照：收益相对它计算，口径与它比对。故口径锁定必须在
     此刻完整落盘——事后无法复原当时用的是哪组基准参数。
@@ -76,6 +77,10 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "——先跑满基线 perf 轮并汇总，再重提本任务",
             ERROR_CONTRACT,
         )
+    # 全量读汇总（吞吐之外的延迟聚合与注记位，刀② (f)）
+    perf = (
+        _read_json_dict(baseline_dir / "e2e" / "perf_summary.json") or {}
+    )
 
     resolved = params.get("resolved") or _load_resolved(deps)
     if not isinstance(resolved, dict):
@@ -105,6 +110,16 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "bench_lock": bench_lock,
         "golden_baseline_consistency": params.get("golden_consistency"),
         "metric": "output_throughput",
+        # 多指标聚合面（刀② (f)）：TTFT/TPOT/ITL 中位（跨轮取中位）随基线摘要
+        # 落档——后续轮次与终报的延迟面参照；稳健带一并带出（判读注记的口径面）。
+        # 三注记位常驻键、无事写 null（离群轮处置 / 布局口径桥 / 延迟锚降级理由）
+        # ——「没量到」与「无话要说」都是 null，但键在场＝终报可按「无注记」占位。
+        # 汇总无此键（旧代码产物）时同样写 null：位常在，值可缺。
+        "latency": perf.get("latency"),
+        "noise_band_pct": perf.get("noise_band_pct"),
+        "perf_outlier_note": perf.get("perf_outlier_note"),
+        "json_layout_bridge": perf.get("json_layout_bridge"),
+        "ttft_gate_note": perf.get("ttft_gate_note"),
         # 基线测于何时（④ 基线新鲜度）。取基线环境快照的 captured_at——那是
         # 与这组吞吐数字同一场测量的时间，比文件 mtime 可靠（mv/cp 会改 mtime）。
         # 快照缺失（老 run / 未采）时为 None：年龄门读到 None 按"量不到"放行，
@@ -243,6 +258,11 @@ def round_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     ``action`` 固定写入 null：本轮尚未裁决，裁决由判定阶段写回。剩余候选数必填，
     漏填会使"候选耗尽"的停止条件永不触发，循环空转至轮数上限。
+
+    量具面两键（刀② (c)/(d)）从两侧 perf 汇总读入 ``e2e``：``noise_band_pct``
+    （两侧稳健带宽者——判定面 keep 门「gain > 带才 ACCEPT」）与
+    ``comparison_basis``（同服同窗/跨窗——会话方差是否已扣的解读 caveat）。
+    两侧汇总量不出时两键缺席：判定面按旧口径走，不硬造。
     """
     params: dict[str, Any] = context.task.params
     round_no = int(params.get("round_no", context.task.round_no))
@@ -309,6 +329,22 @@ def round_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "comparable": bool(params.get("comparable", True)),
         },
     }
+    # 量具面（刀② (c)/(d)）——都从两侧 perf 汇总读事实，不从参数取（判定字段须有
+    # 产出方）。缺席＝旧代码产物，按「量不到」走旧口径，不硬造：
+    # - noise_band_pct：两侧稳健带的宽者，(d) 的 keep 门（gain > 带才 ACCEPT）；
+    # - comparison_basis：两侧服务会话戳比对——same_serving_session＝同服同窗
+    #   （会话态方差天然扣除，读数可直接比）；cross_session＝各自成窗（解读须带
+    #   caveat，判定面记进 derived_state）。
+    baseline_perf = (
+        _read_json_dict(deps.run_dir / "baseline" / "e2e" / "perf_summary.json") or {}
+    )
+    round_perf = _read_json_dict(round_dir / "e2e" / "perf_summary.json") or {}
+    noise_band = _combined_noise_band(baseline_perf, round_perf)
+    comparison_basis = _comparison_basis(baseline_perf, round_perf)
+    if noise_band is not None:
+        payload["e2e"]["noise_band_pct"] = noise_band
+    if comparison_basis is not None:
+        payload["e2e"]["comparison_basis"] = comparison_basis
     # 不可比的原因与"未比较的项"随产物保留。原因决定处置方式（参数不符要改回去重测、
     # 环境漂移要等现场恢复），而 `comparable=false` 本身给不出这个区分。
     # unknown 单列是为了让"没真查"可见——缺快照时不判不可比，但不能让"可比"看起来
@@ -341,6 +377,8 @@ def round_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "throughput_median": current,
             "gain_vs_baseline_pct": payload["e2e"]["gain_vs_baseline_pct"],
             "gain_vs_last_effective_pct": payload["e2e"]["gain_vs_last_effective_pct"],
+            "noise_band_pct": noise_band,
+            "comparison_basis": comparison_basis,
             "warnings": warnings,
         },
         evidence=[{"path": rel, "fields": ["e2e"]}],
@@ -603,6 +641,56 @@ def _throughput_median(path: Path) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
     return None
+
+
+def _combined_noise_band(
+    baseline_perf: dict[str, Any], round_perf: dict[str, Any]
+) -> float | None:
+    """入：基线与本轮的 perf 汇总。出：两侧稳健噪声带的宽者；任一侧量不出为 None。
+
+    比较的两侧各带一份测量噪声，判读带须盖住两边——取宽者是保守侧（带内增益
+    本就判不了收益）。任一侧 ``noise_band_pct`` 缺席（旧代码产物）即整体缺席：
+    半边带拦不住跨窗解读，不硬造。
+    """
+    values: list[float] = []
+    for summary in (baseline_perf, round_perf):
+        value = summary.get("noise_band_pct")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            values.append(float(value))
+    if len(values) < 2:
+        return None
+    return round(max(values), 2)
+
+
+def _comparison_basis(
+    baseline_perf: dict[str, Any], round_perf: dict[str, Any]
+) -> str | None:
+    """入：基线与本轮的 perf 汇总。出：``same_serving_session`` / ``cross_session``。
+
+    同服同窗（两侧服务会话戳全同）＝会话态方差天然扣除，增益读数可直接判；
+    跨窗（任一侧换过会话）＝读数间夹着会话间方差，解读须带 caveat（判定面记
+    进 derived_state）。任一侧无戳（旧代码产物）＝量不到，返回 None——同窗与否
+    不猜。单侧内 restart_detected 的会话混杂由 comparability 面拦（判不可比），
+    不在本键的语义里。
+    """
+    session_sets: list[set[tuple[Any, Any]]] = []
+    for summary in (baseline_perf, round_perf):
+        entries = summary.get("serving_sessions")
+        if not isinstance(entries, list) or not entries:
+            return None
+        idents = {
+            (entry.get("pid"), entry.get("started_at"))
+            for entry in entries
+            if isinstance(entry, dict)
+        }
+        if not idents:
+            return None
+        session_sets.append(idents)
+    return (
+        "same_serving_session"
+        if session_sets[0] == session_sets[1]
+        else "cross_session"
+    )
 
 
 def _read_json_dict(path: Path) -> dict[str, Any] | None:

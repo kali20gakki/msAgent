@@ -50,8 +50,12 @@ HANDOFF_PHASES: frozenset[str] = frozenset({pm.ATTRIBUTION, pm.REDEPLOY})
 # 混合通道阶段：既规划确定性任务，也在判断类子状态调起会话。
 MIXED_PHASES: frozenset[str] = frozenset({pm.OPERATOR_TUNING})
 
-# 性能测试的轮数。中位数需要至少三个样本，少于此判定不可信
-PERF_ROUNDS = 3
+# 性能测试的轮数（刀② 关联项 1(b)）：5 轮——首轮弃为 warmup、4 轮入统计。
+# 中位数与 IQR/MAD 带都至少要三个样本，极小 N 下 MAD 会退化（多数轮同值时为 0）、
+# IQR 被单个离群轮抬宽；5 轮是「5-7 轮取中位」的下沿（轮件不足 4 只时汇总面
+# 不弃首轮、全量入统计，旧 run 续走不受影响）。golden 仍 3 轮——精度底座与
+# 吞吐统计是两把尺，轮数不同型（底座法两两互比 3 份即饱和）。
+PERF_ROUNDS = 5
 
 # golden（精度底座）的采样轮数。判读端的底座法要 >=2 份基线 golden 两两互比建
 # 底座分布（下沿取逐对最低一致率），三份与 skill 线同型。此前基线侧只单发一份、
@@ -1259,6 +1263,23 @@ def _comparability(context: PlanContext) -> envsnap.EnvComparison:
                     f"{max_age_hours:g}h 上限）——现场早已不是基线时的现场，"
                     "重测基线后再比",
                 )
+    # 重启污染检测（刀② (c)）：任一侧 perf 汇总记 restart_detected=true（各轮
+    # 服务会话戳不一致＝测量中途换过服务）＝中位数混了两次启动的读数，会话态
+    # 方差口径整体失效——判不可比并指明须重测。None（轮件无戳的旧产物）不拦：
+    # 量不到不判。
+    for label, summary_path in (
+        ("基线", run_dir / "baseline" / "e2e" / "perf_summary.json"),
+        (
+            "本轮",
+            run_dir / f"round-{context.round_no}" / "e2e" / "perf_summary.json",
+        ),
+    ):
+        if (_json_or_none(summary_path) or {}).get("restart_detected") is True:
+            result.comparable = False
+            result.reasons.append(
+                f"{label}侧测量中途服务重启（各轮会话戳不一致，中位数混了"
+                "两次启动的读数）——读数被会话混杂污染，重测后再比"
+            )
     return result
 
 

@@ -485,12 +485,12 @@ def test_preflight_plans_nothing_when_complete(tmp_path):
 
 
 def test_baseline_follows_fixed_order(tmp_path):
-    """基线阶段按"起服务 → golden×3 → 三轮 perf → 汇总 → 底座互比 → 摘要"
+    """基线阶段按"起服务 → golden×3 → 五轮 perf → 汇总 → 底座互比 → 摘要"
     推进，每 tick 一步。
 
     golden 三份逐 tick 各派一轮（关联项 3）：序号接续、产物互不覆盖；三份齐后
     在汇总与摘要之间派底座互比——判据组装面，与轮侧 compare 排在 aggregate
-    之后同构。
+    之后同构。perf 五轮（刀② b：首轮弃 warmup、四轮入统计）。
     """
     progress: list[tuple[str, int]] = []
     run_dir = tmp_path / "tuner-demo"
@@ -502,9 +502,7 @@ def test_baseline_follows_fixed_order(tmp_path):
         "bench.golden",
         # 环境快照紧贴第一轮 perf 之前：它与复测侧同一位置，两份才是同一种测量
         "env.snapshot",
-        "bench.perf",
-        "bench.perf",
-        "bench.perf",
+        *["bench.perf"] * handlers.PERF_ROUNDS,
         "bench.aggregate",
         "report.golden_compare",
         "report.baseline_summary",

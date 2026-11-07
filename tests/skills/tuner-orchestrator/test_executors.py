@@ -888,6 +888,317 @@ def test_bench_aggregate_rejects_corrupt_round(tmp_path):
     assert result.status == "failed" and "不可读" in (result.error or "")
 
 
+# ------------------------------------------- 刀②：量具稳健统计（关联项 1）
+
+
+def test_bench_perf_stamps_serving_session_from_lease(tmp_path):
+    """轮件盖服务会话戳（刀② (c)）：取租约的 pid＋started_at；租约不在或形态
+    不全（缺 started_at）写 null——残缺戳冒充身份会把两次启动认成同窗。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    # 形态齐全的租约 → 戳带 pid＋started_at
+    (tmp_path / "full").mkdir()
+    deps = make_deps(tmp_path / "full", FakeScripts(_perf_behavior(180.0)))
+    baseline = deps.run_dir / "baseline"
+    baseline.mkdir(parents=True, exist_ok=True)
+    write_json(
+        baseline / "service_lease.json",
+        {
+            "pid": 4321,
+            "pgid": 4321,
+            "port": 8000,
+            "started_at": "2026-11-07T05:00:00",
+            "stop_command": "kill -- -4321",
+        },
+    )
+    result = benchmark.perf(
+        make_context("bench.perf", {"resolved": RESOLVED, "repeat": 1}), deps
+    )
+    assert result.ok
+    stamped = json.loads(
+        (baseline / "e2e" / "perf" / "r1.json").read_text(encoding="utf-8")
+    )
+    assert stamped["serving_session"] == {
+        "pid": 4321,
+        "started_at": "2026-11-07T05:00:00",
+    }
+
+    # 形态不全（缺 started_at——测试假件的真形态）→ null，不拿残缺戳冒充
+    (tmp_path / "partial").mkdir()
+    deps2 = make_deps(tmp_path / "partial", FakeScripts(_perf_behavior(180.0)))
+    baseline2 = deps2.run_dir / "baseline"
+    baseline2.mkdir(parents=True, exist_ok=True)
+    write_json(baseline2 / "service_lease.json", {"pid": 4321, "port": 8000})
+    result2 = benchmark.perf(
+        make_context("bench.perf", {"resolved": RESOLVED, "repeat": 1}), deps2
+    )
+    assert result2.ok
+    partial = json.loads(
+        (baseline2 / "e2e" / "perf" / "r1.json").read_text(encoding="utf-8")
+    )
+    assert partial["serving_session"] is None
+
+
+def test_bench_aggregate_drops_warmup_and_computes_robust_band(tmp_path):
+    """五轮时 r1 弃为 warmup、四轮入统计；IQR/MAD 定带取宽者（刀② (b)）。
+
+    双向对照：三轮（旧 run／量不足形态）不弃首轮、全量入统计——弃 warmup 的
+    门槛是「弃后仍有足量轮」，不能把旧面三轮数据的统计口径 silently 改掉。
+    """
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    deps = make_deps(tmp_path)
+    perf_dir = deps.run_dir / "baseline" / "e2e" / "perf"
+    for index, value in enumerate(
+        [100.0, 101.0, 102.0, 103.0, 104.0], start=1
+    ):
+        write_json(perf_dir / f"r{index}.json", {"output_throughput": value})
+    result = benchmark.aggregate(
+        make_context("bench.aggregate", {"scope": "baseline"}), deps
+    )
+    assert result.ok
+    summary = json.loads(
+        (deps.run_dir / "baseline" / "e2e" / "perf_summary.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    # r1 弃为 warmup：统计四轮、弃轮带吞吐与来源落档
+    assert summary["throughput_rounds"] == [101.0, 102.0, 103.0, 104.0]
+    assert summary["rounds"] == 4
+    assert summary["warmup_dropped"]["round"] == 1
+    assert summary["warmup_dropped"]["throughput"] == 100.0
+    assert summary["sources"] == [
+        f"baseline/e2e/perf/r{i}.json" for i in (2, 3, 4, 5)
+    ]
+    # IQR=1.5（101.75~103.25）、归一化 MAD=1.4826*1.0——带取宽者 1.46%
+    assert summary["iqr_pct"] == pytest.approx(1.46, abs=0.01)
+    assert summary["mad_pct"] == pytest.approx(1.45, abs=0.01)
+    assert summary["noise_band_pct"] == pytest.approx(1.46, abs=0.01)
+    assert result.metrics["noise_band_pct"] == pytest.approx(1.46, abs=0.01)
+    assert summary["restart_detected"] is None  # 无会话戳＝量不到，不判
+    assert summary["outlier_rounds"] == []
+
+    # 对照侧：三轮不弃（门槛 4 只起弃），统计口径与旧面一致
+    (tmp_path / "legacy").mkdir()
+    deps2 = make_deps(tmp_path / "legacy")
+    for index, value in enumerate([170.0, 180.0, 175.0], start=1):
+        write_json(
+            deps2.run_dir / "baseline" / "e2e" / "perf" / f"r{index}.json",
+            {"output_throughput": value},
+        )
+    result2 = benchmark.aggregate(
+        make_context("bench.aggregate", {"scope": "baseline"}), deps2
+    )
+    assert result2.ok
+    summary2 = json.loads(
+        (deps2.run_dir / "baseline" / "e2e" / "perf_summary.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert summary2["rounds"] == 3
+    assert summary2["warmup_dropped"] is None
+    assert summary2["throughput_median"] == 175.0
+    assert "未弃 warmup" in (summary2["perf_outlier_note"] or "")
+
+
+def test_bench_aggregate_flags_outlier_round_with_note(tmp_path):
+    """1.5×IQR 栅外的轮记进 outlier_rounds 并写处置注记——中位数不删它，
+    但判读面必须看得见（skill 线「离群轮处置记录」同位面）。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    deps = make_deps(tmp_path)
+    perf_dir = deps.run_dir / "baseline" / "e2e" / "perf"
+    # 五轮（r1 弃 warmup）：统计轮 [100.5, 101.0, 101.5, 130.0]——前三抱团、
+    # 末轮 +28% 离群（115 真机 r3 +8.5% 离群形态的放大版）
+    for index, value in enumerate(
+        [100.0, 100.5, 101.0, 101.5, 130.0], start=1
+    ):
+        write_json(perf_dir / f"r{index}.json", {"output_throughput": value})
+    result = benchmark.aggregate(
+        make_context("bench.aggregate", {"scope": "baseline"}), deps
+    )
+    assert result.ok
+    summary = json.loads(
+        (deps.run_dir / "baseline" / "e2e" / "perf_summary.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert [item["round"] for item in summary["outlier_rounds"]] == [5]
+    assert summary["perf_outlier_note"] and "r5" in summary["perf_outlier_note"]
+    assert "栅外" in summary["perf_outlier_note"]
+    # 极差口径保留（旧消费方 compat）：离群在场时它如实偏大
+    assert summary["spread_pct"] > 20.0
+
+
+def test_bench_aggregate_latency_medians_with_real_round_shape(tmp_path):
+    """延迟中位聚合（刀② (f)）：轮件真形态键（115 实测：median_ttft_ms 等）
+    跨轮取中位；缺键轮不顶 0 进中位、记降级注记。
+
+    双向对照：全部轮带键 → 三中位齐、注记为 null；部分轮缺键 → 该面记注记。
+    """
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    deps = make_deps(tmp_path)
+    perf_dir = deps.run_dir / "baseline" / "e2e" / "perf"
+    rounds_payload = [
+        # r1: 115 真机 baseline r1 的延迟面实测值
+        {
+            "output_throughput": 154.2515,
+            "median_ttft_ms": 311.3,
+            "median_tpot_ms": 16.9,
+            "median_itl_ms": 13.7,
+        },
+        {
+            "output_throughput": 153.4154,
+            "median_ttft_ms": 310.0,
+            "median_tpot_ms": 17.1,
+            "median_itl_ms": 14.1,
+        },
+        {
+            "output_throughput": 166.5397,
+            "median_ttft_ms": 312.0,
+            "median_tpot_ms": 16.8,
+            "median_itl_ms": 13.9,
+        },
+    ]
+    for index, payload in enumerate(rounds_payload, start=1):
+        write_json(perf_dir / f"r{index}.json", payload)
+    result = benchmark.aggregate(
+        make_context("bench.aggregate", {"scope": "baseline"}), deps
+    )
+    assert result.ok
+    summary = json.loads(
+        (deps.run_dir / "baseline" / "e2e" / "perf_summary.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert summary["latency"] == {
+        "ttft_median_ms": 311.3,
+        "tpot_median_ms": 16.9,
+        "itl_median_ms": 13.9,
+    }
+    assert summary["ttft_gate_note"] is None
+
+    # 对照侧：一轮缺延迟键 → 缺键轮不进该指标中位、降级注记与布局桥点名
+    (tmp_path / "mixed").mkdir()
+    deps2 = make_deps(tmp_path / "mixed")
+    perf_dir2 = deps2.run_dir / "baseline" / "e2e" / "perf"
+    for index, payload in enumerate(rounds_payload, start=1):
+        write_json(perf_dir2 / f"r{index}.json", dict(payload))
+    # r4 无任何延迟键（旧解析器产物形态）；四轮在场 → r1 弃为 warmup，
+    # 统计轮＝r2/r3/r4
+    write_json(perf_dir2 / "r4.json", {"output_throughput": 155.0})
+    result2 = benchmark.aggregate(
+        make_context("bench.aggregate", {"scope": "baseline"}), deps2
+    )
+    assert result2.ok
+    summary2 = json.loads(
+        (deps2.run_dir / "baseline" / "e2e" / "perf_summary.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    # ttft 在 r2/r3 上取中位（310.0/312.0 → 311.0），r4 缺键不顶 0 进中位
+    assert summary2["latency"]["ttft_median_ms"] == 311.0
+    assert summary2["ttft_gate_note"] and "1/3" in summary2["ttft_gate_note"]
+    # 布局异质（r4 缺延迟键面）→ 口径桥注记点名
+    assert summary2["json_layout_bridge"] and "r4" in summary2["json_layout_bridge"]
+
+
+def test_bench_aggregate_detects_mid_measurement_restart(tmp_path):
+    """重启污染检测（刀② (c)）：同范围轮件出现两种会话戳＝测量中途换过服务，
+    restart_detected=true；全同戳＝false；无戳（旧产物）＝null 量不到不判。
+
+    混戳形态（部分轮有戳）同样 null：戳不全时「无重启」证不出来，不猜。
+    """
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    session_a = {"pid": 100, "started_at": "2026-11-07T05:00:00"}
+    session_b = {"pid": 200, "started_at": "2026-11-07T07:30:00"}
+
+    def _scene(tmp: Path, stamps: list) -> dict:
+        tmp.mkdir(parents=True, exist_ok=True)
+        deps = make_deps(tmp)
+        perf_dir = deps.run_dir / "baseline" / "e2e" / "perf"
+        for index, (stamp, throughput) in enumerate(stamps, start=1):
+            write_json(
+                perf_dir / f"r{index}.json",
+                {"output_throughput": throughput, "serving_session": stamp},
+            )
+        result = benchmark.aggregate(
+            make_context("bench.aggregate", {"scope": "baseline"}), deps
+        )
+        assert result.ok
+        return json.loads(
+            (deps.run_dir / "baseline" / "e2e" / "perf_summary.json").read_text(
+                encoding="utf-8"
+            )
+        )
+
+    # 两种戳 → 污染
+    summary = _scene(
+        tmp_path / "restart",
+        [
+            (session_a, 100.0),
+            (session_a, 101.0),
+            (session_b, 100.5),
+            (session_a, 100.2),
+        ],
+    )
+    assert summary["restart_detected"] is True
+    assert {s["pid"] for s in summary["serving_sessions"]} == {100, 200}
+
+    # 全同戳 → 干净
+    clean = _scene(
+        tmp_path / "clean",
+        [(session_a, 100.0), (session_a, 101.0), (session_a, 100.5)],
+    )
+    assert clean["restart_detected"] is False
+    assert clean["serving_sessions"] == [session_a]
+
+    # 无戳（旧代码产物） → 量不到
+    legacy = _scene(
+        tmp_path / "legacy",
+        [(None, 100.0), (None, 101.0), (None, 100.5)],
+    )
+    assert legacy["restart_detected"] is None
+    assert legacy["serving_sessions"] == []
+
+    # 混戳（一轮无戳） → 同样量不到
+    mixed = _scene(
+        tmp_path / "mixed",
+        [(session_a, 100.0), (None, 101.0), (session_a, 100.5)],
+    )
+    assert mixed["restart_detected"] is None
+    assert mixed["json_layout_bridge"] and "serving_session" in mixed["json_layout_bridge"]
+
+
+def test_bench_aggregate_sorts_rounds_numerically(tmp_path):
+    """轮件按轮号数值排序：r10 在 r2 之后（旧实现的字典序会把 r10 排到 r2 前，
+    轮号过十时中位数取错轮）；非 r{N} 形态的杂名件不混进统计。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    deps = make_deps(tmp_path)
+    perf_dir = deps.run_dir / "baseline" / "e2e" / "perf"
+    values = {1: 100.0, 2: 101.0, 10: 102.0}
+    for number, value in values.items():
+        write_json(perf_dir / f"r{number}.json", {"output_throughput": value})
+    write_json(perf_dir / "stray.json", {"output_throughput": 999.0})
+    result = benchmark.aggregate(
+        make_context("bench.aggregate", {"scope": "baseline"}), deps
+    )
+    assert result.ok
+    summary = json.loads(
+        (deps.run_dir / "baseline" / "e2e" / "perf_summary.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert summary["sources"] == [
+        f"baseline/e2e/perf/r{i}.json" for i in (1, 2, 10)
+    ]
+    assert summary["throughput_median"] == 101.0
+    assert 999.0 not in summary["throughput_rounds"]
+
+
 # ---------------------------------------------------------------- profiling
 
 
@@ -2425,6 +2736,148 @@ def test_round_summary_requires_perf_summary(tmp_path):
         make_deps(tmp_path),
     )
     assert result.status == "failed" and "perf_summary.json" in (result.error or "")
+
+
+def test_round_summary_combines_band_and_comparison_basis(tmp_path):
+    """【刀② (c)/(d)】轮摘要带出量具面两键：噪声带取两侧宽者（保守侧——比较的
+    两侧各带一份测量噪声，判读带须盖住两边）；配对基准按两侧服务会话戳判
+    同服同窗／跨窗。旧代码产物（无带／无戳）两键缺席——量不到不硬造，判定面
+    走旧口径。"""
+    from msagent.tuner_orchestrator.executors import report
+
+    session = {"pid": 100, "started_at": "2026-11-07T05:00:00"}
+
+    def _summary(value, band, sessions):
+        payload = {"throughput_median": value}
+        if band is not None:
+            payload["noise_band_pct"] = band
+        if sessions is not None:
+            payload["serving_sessions"] = sessions
+        return payload
+
+    def _run(baseline_perf, round_perf, subdir):
+        (tmp_path / subdir).mkdir()
+        deps = make_deps(tmp_path / subdir)
+        write_json(deps.run_dir / "baseline" / "e2e" / "perf_summary.json", baseline_perf)
+        write_json(deps.run_dir / "round-1" / "e2e" / "perf_summary.json", round_perf)
+        result = report.round_summary(
+            make_context(
+                "report.round_summary", {"round_no": 1, "candidates_remaining": 0}
+            ),
+            deps,
+        )
+        assert result.ok
+        payload = json.loads(
+            (deps.run_dir / "round-1" / "round-1.json").read_text(encoding="utf-8")
+        )
+        return payload, result
+
+    # 同服同窗＋两侧带宽不同 → 取宽者；基准＝same_serving_session
+    payload, result = _run(
+        _summary(100.0, 1.2, [session]),
+        _summary(103.0, 2.4, [session]),
+        "same",
+    )
+    assert payload["e2e"]["noise_band_pct"] == 2.4
+    assert payload["e2e"]["comparison_basis"] == "same_serving_session"
+    assert result.metrics["noise_band_pct"] == 2.4
+    assert result.metrics["comparison_basis"] == "same_serving_session"
+
+    # 跨窗（本轮换了服务会话）→ cross_session：读数间夹着会话间方差，
+    # 判定面须带 caveat（记进 derived_state），但不拦轮（跨窗是今日常态）
+    payload, _ = _run(
+        _summary(100.0, 1.2, [session]),
+        _summary(
+            103.0,
+            1.2,
+            [{"pid": 200, "started_at": "2026-11-07T07:00:00"}],
+        ),
+        "cross",
+    )
+    assert payload["e2e"]["comparison_basis"] == "cross_session"
+
+    # 旧代码产物（一侧无带／无戳）→ 两键缺席，不硬造半边带
+    payload, _ = _run(
+        {"throughput_median": 100.0},
+        _summary(103.0, 2.4, [session]),
+        "legacy",
+    )
+    assert "noise_band_pct" not in payload["e2e"]
+    assert "comparison_basis" not in payload["e2e"]
+
+
+def test_baseline_summary_plumbs_latency_and_notes(tmp_path):
+    """【刀② (f)】基线摘要带出延迟中位聚合（TTFT/TPOT/ITL）与三注记位
+    （离群轮处置／布局口径桥／延迟锚降级理由）——键常驻、无事或旧面产物写
+    null：终报可按「无注记」占位，不把缺键当「没这回事」。"""
+    from msagent.tuner_orchestrator.executors import report
+
+    resolved = {
+        "model_name": "demo",
+        "model_path": "/m",
+        "aisbench_args": {
+            "model_name": "demo",
+            "model_path": "/m",
+            "perf": {
+                "input_len": 128,
+                "output_len": 128,
+                "num_prompts": 64,
+                "batch_size": 16,
+                "request_rate": 1,
+                "temperature": 0,
+                "seed": 0,
+            },
+        },
+    }
+
+    # 新面汇总：延迟聚合＋带＋注记全在场 → 全数落档
+    deps = make_deps(tmp_path)
+    write_json(
+        deps.run_dir / "baseline" / "e2e" / "perf_summary.json",
+        {
+            "throughput_median": 100.0,
+            "latency": {"ttft": 311.3, "tpot": 16.9, "itl": 13.9},
+            "noise_band_pct": 8.51,
+            "perf_outlier_note": "r3 吞吐 166.54 在 1.5×IQR 栅外",
+            "json_layout_bridge": None,
+            "ttft_gate_note": None,
+        },
+    )
+    result = report.baseline_summary(
+        make_context("report.baseline_summary", {"resolved": resolved}), deps
+    )
+    assert result.ok
+    payload = json.loads(
+        (deps.run_dir / "baseline" / "baseline.json").read_text(encoding="utf-8")
+    )
+    assert payload["latency"] == {"ttft": 311.3, "tpot": 16.9, "itl": 13.9}
+    assert payload["noise_band_pct"] == 8.51
+    assert "栅外" in payload["perf_outlier_note"]
+    assert payload["json_layout_bridge"] is None
+    assert payload["ttft_gate_note"] is None
+
+    # 旧面汇总（只有吞吐）→ 五键全 null（位常在，值可缺）
+    (tmp_path / "legacy").mkdir()
+    deps2 = make_deps(tmp_path / "legacy")
+    write_json(
+        deps2.run_dir / "baseline" / "e2e" / "perf_summary.json",
+        {"throughput_median": 100.0},
+    )
+    result2 = report.baseline_summary(
+        make_context("report.baseline_summary", {"resolved": resolved}), deps2
+    )
+    assert result2.ok
+    payload2 = json.loads(
+        (deps2.run_dir / "baseline" / "baseline.json").read_text(encoding="utf-8")
+    )
+    for key in (
+        "latency",
+        "noise_band_pct",
+        "perf_outlier_note",
+        "json_layout_bridge",
+        "ttft_gate_note",
+    ):
+        assert payload2[key] is None, f"{key} 键常驻、旧面产物写 null"
 
 
 def test_golden_compare_keeps_failing_precision_as_success(tmp_path):

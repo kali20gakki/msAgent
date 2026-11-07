@@ -322,7 +322,7 @@ def test_baseline_completes_and_advances_to_profile(tmp_path):
     """基线阶段整段跑完后迁往采集阶段。
 
     修复前此路径不可达：服务起好的那个 tick 阶段即被判死。本用例锁定完整序列
-    （起服务 → golden×3 → 快照 → 三轮 perf → 汇总 → 底座互比 → 摘要）与随后的
+    （起服务 → golden×3 → 快照 → 五轮 perf → 汇总 → 底座互比 → 摘要）与随后的
     迁移。golden 三轮是判读端底座法的输入（关联项 3）：清单逐轮落
     golden.r{N}.json 互不覆盖，采满后派底座互比（仅建底座），下沿喂基线摘要的
     golden_baseline_consistency。
@@ -348,7 +348,7 @@ def test_baseline_completes_and_advances_to_profile(tmp_path):
             "report.baseline_summary",
         ):
             assert expected in kinds, f"{expected} 应已执行，实际：{kinds}"
-        assert kinds.count("bench.perf") == 3, "perf 须跑满三轮"
+        assert kinds.count("bench.perf") == 5, "perf 须跑满五轮（刀② b：弃 warmup 后四轮入统计）"
         assert kinds.count("bench.golden") == 3, "golden 须采满三轮（底座法输入）"
 
         summary = json.loads(
