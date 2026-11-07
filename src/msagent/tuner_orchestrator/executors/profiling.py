@@ -10,7 +10,8 @@
   「后」侧数据，与 G 侧同轮同负载名不同目录，混放会让 Q 轮归档覆盖 G 侧已解析
   的原始数据）。
 - ``profile.parse`` 离线解析原始数据，生成交付件。服务进程内无法解析，必须另起
-  进程；数据量大时耗时可达数十分钟。
+  进程；数据量大时耗时可达数十分钟。解析完成即为每个 rank 落一份 per-op×shape
+  预聚合摘要表（刀④ 刀E：MB 级 shape 明细的超限直读面）。
 - ``profile.op_mfu`` 从已解析的采集交付件解析目标算子 MFU（Step 4.3——复用
   ``op-mfu-profiler`` 的解析逻辑，即 ``msprof-analyze -m operator_mfu``）。
 - ``profile.validate`` 校验三个交付件存在且非空，并做 TP 组跨 rank 完备性核验
@@ -23,6 +24,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import shutil
 import sqlite3
@@ -76,6 +79,10 @@ ANALYTICAL_DELIVERABLES = (
     "step_trace_time.csv",
     "api_statistic.csv",
     "task_time.csv",
+    # 刀④ 刀E：机器预聚合的 per-op×shape 摘要表（解析期伴生，见
+    # OP_SHAPE_SUMMARY_NAME）。入 canon＝入双通道可见面（提示词在场分析件＋
+    # get_state）——写盘了而 AI 不知道它存在，等于没写（c5b7416 教训）。
+    "op_shape_topn.csv",
 )
 
 # 跨 rank 完备性核验的计数件优先序（刀③ 刀D）。kernel 明细行数对采集截断最
@@ -93,6 +100,18 @@ RANK_COUNT_FILES = (
 # 判截断的信号比：信号低于组内最大者该比例的 rank 记 truncated。真机锚上截断
 # rank 计数比 ~0.27、体积比 ~0.40，齐整 rank ≥0.89——0.5 居中分界，两侧都有余量。
 TRUNCATED_SIGNAL_RATIO = 0.5
+
+# 刀④ 刀E（产物通道减面）三常量。动因＝30B analyst 末会话撞 14.3MB
+# operator_details.csv 超读取上限（agents/context_tools.py 的
+# MAX_ARTIFACT_BYTES=256KB），拒文建议「改用更有针对性的请求」是死路——
+# analyst 无 shell 无分析脚本通道，get_artifact 此前只有 rel_path 一个参数。
+# 摘要表＝shape 级明细的**直读面**：按 (Name, Input Shapes) 聚合计数与
+# Device Total Duration、按总耗时降序取 topN，<100KB 落在交付件旁边。
+OP_SHAPE_SUMMARY_NAME = "op_shape_topn.csv"
+OP_SHAPE_TOPN = 500
+# 摘要表字节预算（工单红线「<100KB」）。行数帽之外再加字节帽：长 shape 串下
+# 500 行可超 100KB，超预算即停在行边界——摘要表自己先超限就是把死路换个名字。
+OP_SHAPE_SUMMARY_BUDGET = 100 * 1024
 
 
 def required_deliverables(
@@ -480,12 +499,16 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     ]
     skipped = [t.name for t in targets if t.name not in {p.name for p in pending}]
     if not pending:
+        # 全部 rank 已解析（重试/续跑形态）。摘要表同样在此生成：本刀之前解析的
+        # rank 此刻补上（幂等，已生成即跳过）——不补的话旧 rank 的 analyst
+        # 还是只有死路一条。
         return succeeded(
             metrics={
                 "output_dir": str(_find_profiler_output(raw_path) or raw_path),
                 "deliverables": 0,
                 "ranks": len(targets),
                 "skipped_completed": skipped,
+                "op_shape_summaries": _write_op_shape_summaries(targets),
                 "elapsed_sec": round(time.monotonic() - started_at, 1),
             },
         )
@@ -529,6 +552,9 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
+    # 刀④ 刀E：解析完成即落预聚合摘要（每个 rank 一份；幂等，已生成即跳过）
+    op_shape_summaries = _write_op_shape_summaries(targets)
+
     # raw_path 形如 <load>/raw；外部传入单份 ascend_pt 时取其祖先链上的负载名
     load_name = (
         raw_path.parent.parent.name if raw_path.name == "raw" else raw_path.parent.name
@@ -553,6 +579,7 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             # 耗时与数据量一并记录：超时策略的参数据此校准，真模型的量级与小模型
             # 相差两个数量级，只有积累实测值才能验证线性外推是否成立
             "skipped_completed": skipped,
+            "op_shape_summaries": op_shape_summaries,
             "elapsed_sec": round(time.monotonic() - started_at, 1),
             "raw_size_mb": {name: round(mb, 1) for name, mb in sizes_mb.items()},
             "timeout_sec": round(timeout_sec, 1),
@@ -1030,6 +1057,117 @@ def _csv_row_count(path: Path) -> int | None:
             return sum(1 for _ in stream)
     except OSError:
         return None
+
+
+def _write_op_shape_summaries(targets: list[Path]) -> list[str]:
+    """入：``targets`` 各 rank 的 ascend_pt 目录列表。出：新生成摘要表的 rank 名。
+
+    逐 rank 生成（刀④ 刀E）：每个 rank 的输出目录一份摘要表——归因输入按 rank
+    渲染（刀③ 截断摘出也在 rank 粒度），摘要与它 summarise 的明细同目录 colocate。
+    """
+    written: list[str] = []
+    for target in targets:
+        if _write_op_shape_summary(target / "ASCEND_PROFILER_OUTPUT"):
+            written.append(target.name)
+    return written
+
+
+def _write_op_shape_summary(output_dir: Path) -> bool:
+    """入：``output_dir`` 某 rank 的 ASCEND_PROFILER_OUTPUT。出：是否新生成了摘要表。
+
+    读 ``operator_details.csv``（per-op×shape 明细，30B 实测 14.3MB），按
+    (Name, Input Shapes) 聚合计数与 Device Total Duration，按总耗时降序取
+    topN 写 :data:`OP_SHAPE_SUMMARY_NAME`（行数帽＋字节帽双约束）。
+
+    幂等：非空摘要在场即跳过（重试不重算）；原料缺席（本刀之前的解析、或
+    该工具链形态不产此件）静默跳过——此时 get_artifact 切片参数仍是通用兜底，
+    解析动作不因摘要不可产而失败。列头按名匹配（「Device Total Duration」前缀
+    锚定真机 30B 实测列名），列不在场同样静默跳过——不同 toolkit 版本列集有漂移。
+    """
+    summary = output_dir / OP_SHAPE_SUMMARY_NAME
+    source = output_dir / "operator_details.csv"
+    if not output_dir.is_dir() or _nonempty(summary) or not _nonempty(source):
+        return False
+
+    try:
+        with source.open(
+            "r", encoding="utf-8", errors="replace", newline=""
+        ) as stream:
+            reader = csv.DictReader(stream)
+            names = reader.fieldnames or []
+            if "Name" not in names:
+                return False
+            duration_key = next(
+                (key for key in names if key and "Device Total Duration" in key),
+                None,
+            )
+            if duration_key is None:
+                # 耗时列不在场：按计数排的摘要会有误导性的 Share=0 与任意序
+                # ——不产比产错好，切片参数仍是兜底
+                return False
+            # (Name, Input Shapes) -> [调用次数, 总耗时]
+            groups: dict[tuple[str, str], list[float]] = {}
+            for row in reader:
+                key = (
+                    (row.get("Name") or "").strip(),
+                    (row.get("Input Shapes") or "").strip(),
+                )
+                duration = _duration_value(row.get(duration_key))
+                bucket = groups.setdefault(key, [0.0, 0.0])
+                bucket[0] += 1
+                bucket[1] += duration
+    except (OSError, csv.Error):
+        return False
+
+    total = sum(value[1] for value in groups.values())
+    ordered = sorted(groups.items(), key=lambda item: item[1][1], reverse=True)
+    lines = [
+        _csv_row(
+            "Name",
+            "Input Shapes",
+            "Count",
+            "Device Total Duration(us)",
+            "Share(%)",
+            "Avg Duration(us)",
+        )
+    ]
+    used = len(lines[0].encode("utf-8")) + 1
+    for (name, shapes), (count, duration) in ordered[:OP_SHAPE_TOPN]:
+        share = duration / total * 100 if total > 0 else 0.0
+        average = duration / count if count else 0.0
+        line = _csv_row(
+            name, shapes, int(count), f"{duration:g}", f"{share:.3f}", f"{average:g}"
+        )
+        cost = len(line.encode("utf-8")) + 1
+        if used + cost > OP_SHAPE_SUMMARY_BUDGET:
+            break
+        lines.append(line)
+        used += cost
+    try:
+        # newline="" 关掉 Windows 换行翻译：\n→\r\n 会让实际字节超出已计的预算
+        summary.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="")
+    except OSError:
+        return False
+    return True
+
+
+def _csv_row(*cells: object) -> str:
+    """入：``cells`` 单元格值。出：一行 CSV 文本（不含换行）。
+
+    经 csv 模块序列化——shape 串含逗号/引号时必须带引号转义，裸拼接会把一行
+    拆成错列，读摘要的工具（与 AI）都会拿错 shape。
+    """
+    buffer = io.StringIO()
+    csv.writer(buffer).writerow(cells)
+    return buffer.getvalue().rstrip("\r\n")
+
+
+def _duration_value(raw: Any) -> float:
+    """入：``raw`` 耗时列的单元格值。出：浮点耗时；空/坏值按 0（残行不弃整表）。"""
+    try:
+        return float(str(raw).strip() or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _load_resolved(deps: ExecutorDeps) -> dict[str, Any] | None:

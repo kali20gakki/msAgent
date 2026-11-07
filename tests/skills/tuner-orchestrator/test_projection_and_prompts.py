@@ -1238,6 +1238,63 @@ def test_clean_manifest_renders_all_ranks_without_truncation_warning(tmp_path):
     assert "采集截断" not in render_role(proj, "analyst")
 
 
+def test_op_shape_summary_is_visible_in_analysis_files_and_prompt(tmp_path):
+    """【刀④ 刀E】预聚合摘要进双通道可见面：canon 收录（analysis_files 投出）
+    ＋提示词直读指引——写盘了而 AI 不知道它存在等于没写（c5b7416 教训）；
+    不在场的负载不渲染指引（present-if-present，旧 run 兼容）。"""
+    from msagent.tuner_orchestrator.executors.profiling import (
+        ANALYTICAL_DELIVERABLES,
+    )
+
+    assert "op_shape_topn.csv" in ANALYTICAL_DELIVERABLES
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "round-1" / "profiling" / "decode_128" / "raw").mkdir(parents=True)
+    make_run(
+        tmp_path,
+        baseline=BASELINE,
+        manifest=manifest_with(
+            {
+                "decode_128": {
+                    "ok": True,
+                    "parsed": True,
+                    "missing": [],
+                    "present": [
+                        "trace_view.json",
+                        "op_statistic.csv",
+                        "kernel_details.csv",
+                        "operator_details.csv",
+                        "op_shape_topn.csv",
+                    ],
+                }
+            }
+        ),
+    )
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert "op_shape_topn.csv" in proj.loads[0].analysis_files
+    text = render_role(proj, "analyst")
+    assert "预聚合摘要" in text
+    assert "op_shape_topn.csv" in text
+
+    # 双向对照：本刀之前解析的负载（无摘要件）不渲染指引
+    make_run(
+        tmp_path,
+        baseline=BASELINE,
+        manifest=manifest_with(
+            {
+                "decode_128": {
+                    "ok": True,
+                    "parsed": True,
+                    "missing": [],
+                    "present": ["op_statistic.csv", "kernel_details.csv"],
+                }
+            }
+        ),
+    )
+    old_proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert "op_shape_topn.csv" not in old_proj.loads[0].analysis_files
+    assert "预聚合摘要" not in render_role(old_proj, "analyst")
+
+
 def test_projection_reads_service_lease(tmp_path):
     """服务现场进投影——调优与回灌会真的碰服务。"""
     run_dir = make_run(tmp_path, baseline=BASELINE)

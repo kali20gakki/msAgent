@@ -31,7 +31,9 @@ __all__ = [
 ]
 
 # 单次读取产物的字节上限。采集交付件可达数百 MB，整份喂进上下文既装不下也无意义；
-# 超限时给出大小与路径，由 AI 改用更有针对性的请求（或由分析脚本处理）。
+# 超限时给出大小与指路（刀④ 刀E 后指路是实的：offset/limit/contains 切片，MB 级
+# shape 明细走解析期伴生的 op_shape_topn.csv 预聚合摘要）。**上限本身不抬**——
+# 256KB 是上下文护栏，14.3MB ≈ 3.6M token 塞进上下文无意义，缺的是减面层。
 MAX_ARTIFACT_BYTES = 256 * 1024
 
 
@@ -86,15 +88,27 @@ def get_state(
     }
 
 
-def get_artifact(run_dir: Path, rel_path: str) -> dict[str, Any]:
+def get_artifact(
+    run_dir: Path,
+    rel_path: str,
+    *,
+    offset: int = 0,
+    limit: int | None = None,
+    contains: str | None = None,
+) -> dict[str, Any]:
     """出：产物内容（供 ``REQUEST {kind: "artifact"}`` 答复）。
 
-    入：``run_dir`` run 目录、``rel_path`` run 目录内的**相对**路径。
+    入：``run_dir`` run 目录、``rel_path`` run 目录内的**相对**路径；刀④ 刀E
+    增切片参数——``offset``（0 起的行号偏移）、``limit``（返回行数上限）、
+    ``contains``（只保留含该子串的行，先过滤后开窗）。三者全缺省时行为与旧
+    契约完全一致（JSON 解析返回、文本整份返回）。
 
     返回结构始终含 ``ok``：失败时 ``error`` 说明原因而非抛异常——读不到某份产物是
     常态（它可能还没产出），而抛异常会让整条只读通道崩掉。
 
     JSON 文件直接解析后返回；其余按文本返回并受 :data:`MAX_ARTIFACT_BYTES` 限制。
+    切片模式下护栏约束的是**读出量**：窗口拼接超限即停在行边界并标记
+    ``truncated_by_size``（翻页用 ``offset`` 前移即可，不必收窄重提）。
     """
     problem = _reject_path(rel_path)
     if problem:
@@ -108,6 +122,12 @@ def get_artifact(run_dir: Path, rel_path: str) -> dict[str, Any]:
     except OSError as exc:
         return {"ok": False, "path": rel_path, "error": f"无法访问：{exc}"}
 
+    if offset or limit is not None or contains is not None:
+        bad = _validate_slice_params(offset, limit, contains)
+        if bad:
+            return {"ok": False, "path": rel_path, "error": bad}
+        return _slice_artifact(target, rel_path, size, offset, limit, contains)
+
     if size > MAX_ARTIFACT_BYTES:
         return {
             "ok": False,
@@ -115,7 +135,9 @@ def get_artifact(run_dir: Path, rel_path: str) -> dict[str, Any]:
             "size_bytes": size,
             "error": (
                 f"产物 {size} 字节，超过单次读取上限 {MAX_ARTIFACT_BYTES}——"
-                "改用更有针对性的请求，或交由分析脚本处理"
+                "整份读不了；带 offset/limit（行窗）或 contains（子串过滤）切片"
+                "重提，MB 级 shape 明细优先读伴生的 op_shape_topn.csv 预聚合摘要"
+                "（在场分析件清单里可见）"
             ),
         }
 
@@ -231,7 +253,17 @@ class ContextReader:
                 store=self.store,
             )
         if kind == "artifact":
-            return get_artifact(self.run_dir, str(payload.get("path") or ""))
+            # 切片参数（刀④ 刀E）随 payload 透传：REQUEST 的门禁只校验 kind
+            # 词表，参数域在 get_artifact 单源校验——门禁与读通道各管一层。
+            # None＝未给（缺省语义），其余原样透传交校验
+            payload_offset = payload.get("offset")
+            return get_artifact(
+                self.run_dir,
+                str(payload.get("path") or ""),
+                offset=0 if payload_offset is None else payload_offset,
+                limit=payload.get("limit"),
+                contains=payload.get("contains"),
+            )
         if kind == "why_denied":
             return {
                 "denials": why_denied(
@@ -277,6 +309,93 @@ class ContextReader:
 
 
 # ---------------------------------------------------------------- 内部
+
+
+def _validate_slice_params(offset: Any, limit: Any, contains: Any) -> str:
+    """入：``offset``/``limit``/``contains`` 三个切片参数原值。出：拒绝理由；合法时空串。
+
+    参数来自 REQUEST payload（自由 JSON），形态须在此收口——错形态给可指路的
+    拒文而不是抛异常（抛异常会让整条只读通道崩掉）。bool 是 int 的子类，显式
+    排除：JSON 里 true/false 顶行号是写错了地方，不是 1/0。
+    """
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        return "offset 须为非负整数（0 起的行号偏移）——写错形态了，改对后重提"
+    if limit is not None and (
+        isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+    ):
+        return "limit 须为正整数（返回行数上限）——写错形态了，改对后重提"
+    if contains is not None and (not isinstance(contains, str) or not contains):
+        return "contains 须为非空字符串（只保留含该子串的行）——写错形态了，改对后重提"
+    return ""
+
+
+def _slice_artifact(
+    target: Path,
+    rel_path: str,
+    size: int,
+    offset: int,
+    limit: int | None,
+    contains: str | None,
+) -> dict[str, Any]:
+    """入：``target`` 产物文件、``rel_path`` 相对路径、``size`` 字节数、切片参数。
+    出：行窗切片结果。
+
+    先 ``contains`` 过滤再开窗（``offset``/``limit`` 作用于过滤后的行序）——
+    「给我含 MatMul 的行、第 51 到 100 条」是这个语义的自然读法。``total_lines``
+    按同一口径计数（无过滤＝全文件行数，有过滤＝命中行数），翻页据此知道还有多少。
+
+    护栏约束读出量而非输入文件：窗口拼接超 :data:`MAX_ARTIFACT_BYTES` 即停在行
+    边界并标记 ``truncated_by_size``——拒绝式护栏在切片模式下只会多烧一轮往返，
+    行边界截断＋翻页指引把同一约束变成可用的分页契约。单行即超限（minified 大
+    JSON 一类）才拒绝：那种行切不动，指路 contains/预聚合面。
+    """
+    try:
+        text = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return {
+            "ok": False,
+            "path": rel_path,
+            "size_bytes": size,
+            "error": f"无法以 UTF-8 读取（可能是二进制交付件）：{exc}",
+        }
+    lines = text.splitlines()
+    matched = (
+        [line for line in lines if contains in line] if contains else lines
+    )
+    total = len(matched)
+    window = matched[offset:] if limit is None else matched[offset : offset + limit]
+    pieces: list[str] = []
+    used = 0
+    truncated_by_size = False
+    for line in window:
+        cost = len(line.encode("utf-8")) + 1
+        if used + cost > MAX_ARTIFACT_BYTES:
+            truncated_by_size = True
+            break
+        pieces.append(line)
+        used += cost
+    if truncated_by_size and not pieces:
+        return {
+            "ok": False,
+            "path": rel_path,
+            "size_bytes": size,
+            "error": (
+                "首行即超过单次读取上限——行切不动（minified 大 JSON 一类）；"
+                "换 contains 子串过滤，或读伴生的 op_shape_topn.csv 预聚合摘要"
+            ),
+        }
+    return {
+        "ok": True,
+        "path": rel_path,
+        "size_bytes": size,
+        "offset": offset,
+        "limit": limit,
+        "contains": contains,
+        "total_lines": total,
+        "returned_lines": len(pieces),
+        "truncated_by_size": truncated_by_size,
+        "text": "\n".join(pieces),
+    }
 
 
 def _reject_path(rel_path: str) -> str:

@@ -112,6 +112,18 @@ class _GetArtifactArgs(BaseModel):
     """``get_artifact`` 的参数表。"""
 
     path: str = Field(description="相对 run 目录的产物路径；不接受绝对路径或 ..")
+    offset: int | None = Field(
+        default=None,
+        description="行窗起点（0 起的行号偏移）；不给则从行首开始",
+    )
+    limit: int | None = Field(
+        default=None,
+        description="行窗长度（返回行数上限）；与 offset 配合翻页读大件",
+    )
+    contains: str | None = Field(
+        default=None,
+        description="子串过滤：只返回含该子串的行（先过滤后开窗）",
+    )
 
 
 class _WhyDeniedArgs(BaseModel):
@@ -296,8 +308,21 @@ def build_tool_catalog(
 
     if "get_artifact" in allowed:
 
-        async def _get_artifact(path: str) -> dict[str, Any]:
-            return reader("artifact", {"path": path})
+        async def _get_artifact(
+            path: str,
+            offset: int | None = None,
+            limit: int | None = None,
+            contains: str | None = None,
+        ) -> dict[str, Any]:
+            return reader(
+                "artifact",
+                {
+                    "path": path,
+                    "offset": offset,
+                    "limit": limit,
+                    "contains": contains,
+                },
+            )
 
         tools.append(
             StructuredTool.from_function(
@@ -306,7 +331,15 @@ def build_tool_catalog(
                 description=(
                     "读 run 目录内的一份产物。path 须是**相对 run 目录**的路径，"
                     "不接受绝对路径、不含 `..`。JSON 会被解析后返回；过大的交付件会"
-                    "返回大小与建议而不是内容。"
+                    "返回大小与建议而不是内容。\n"
+                    "大件切片（offset/limit/contains 三个参数都可选）：offset 是"
+                    " 0 起的行号偏移、limit 是返回行数上限（两者配合翻页），contains"
+                    " 只保留含该子串的行（先过滤后开窗）——返回里带 total_lines/"
+                    "returned_lines/truncated_by_size，翻页用 offset 前移；切片"
+                    "读出量仍受单次上限约束，超限停在行边界而不是拒绝。\n"
+                    "MB 级 shape 明细（operator_details 等）优先读解析期伴生的"
+                    " op_shape_topn.csv 预聚合摘要（<100KB，在场分析件清单里可见），"
+                    "要更细再切片。"
                 ),
                 args_schema=_GetArtifactArgs,
             )

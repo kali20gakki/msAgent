@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import sys
 from pathlib import Path
@@ -1376,6 +1377,199 @@ def test_parse_all_completed_short_circuits(tmp_path):
     result = profiling.parse(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
     assert result.ok
     assert result.metrics["skipped_completed"] == ["rank0_1_1_ascend_pt"]
+
+
+# ---------------- 刀④ 刀E：解析期机器预聚合（超限件的直读面）
+
+
+# 30B 真机 operator_details.csv 列头实录（115 夹具 round-1/decode_128 rank0）
+OPERATOR_DETAILS_HEADER = (
+    "Name,Input Shapes,Call Stack,Host Self Duration(us),"
+    "Host Total Duration(us),Device Self Duration(us),"
+    "Device Total Duration(us),Device Self Duration With AICore(us),"
+    "Device Total Duration With AICore(us)"
+)
+
+
+def test_parse_writes_op_shape_summary_per_rank(tmp_path):
+    """【刀④ 刀E】解析期为每 rank 落 per-op×shape 预聚合摘要。
+
+    动因＝30B analyst 末会话撞 14.3MB operator_details.csv 超 256KB 读取上限，
+    拒文的「改用更有针对性的请求」是死路。聚合口径：(Name, Input Shapes) 组内
+    计数与 Device Total Duration 求和、按总耗时降序；含逗号的 shape 经 CSV
+    引号转义往返不破列。
+    """
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    raw = run_dir / "round-1" / "profiling" / "decode_128" / "raw"
+    raw.mkdir(parents=True)
+    rows = [
+        # 同 (op, shape) 两行——聚合求和；shape 含逗号与分号（真机形态）
+        'GroupedMatmul,"8,16;8,4096",,1.0,2.0,0,100.5,0,100.5',
+        'GroupedMatmul,"8,16;8,4096",,1.0,2.0,0,50.5,0,50.5',
+        "aten::slice,,,30.43,53.65,0,0,0,0",
+        'FlashAttentionScore,"2,128;2,128",,5.0,6.0,0,80.0,0,80.0',
+    ]
+    detail = OPERATOR_DETAILS_HEADER + "\n" + "\n".join(rows) + "\n"
+    for rank in (0, 1):
+        out = raw / f"rank{rank}_1_2_ascend_pt" / "ASCEND_PROFILER_OUTPUT"
+        out.mkdir(parents=True)
+        (out / "operator_details.csv").write_text(detail, encoding="utf-8")
+        for name in profiling.DELIVERABLES:
+            (out / name).write_text("data", encoding="utf-8")
+
+    class Scripts(FakeScripts):
+        def _executor(self, command, *, cwd, env, timeout):
+            return 0, "", ""
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=Scripts())
+    task = Task(task_id="t1", kind="profile.parse", params={"raw_dir": str(raw)})
+    result = profiling.parse(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+
+    assert result.ok, result.error
+    assert result.metrics["op_shape_summaries"] == [
+        "rank0_1_2_ascend_pt",
+        "rank1_1_2_ascend_pt",
+    ]
+    for rank in (0, 1):
+        summary = (
+            raw
+            / f"rank{rank}_1_2_ascend_pt"
+            / "ASCEND_PROFILER_OUTPUT"
+            / profiling.OP_SHAPE_SUMMARY_NAME
+        )
+        assert summary.is_file(), f"rank{rank} 缺预聚合摘要"
+        with summary.open("r", encoding="utf-8", newline="") as stream:
+            table = list(csv.reader(stream))
+    assert table[0] == [
+        "Name",
+        "Input Shapes",
+        "Count",
+        "Device Total Duration(us)",
+        "Share(%)",
+        "Avg Duration(us)",
+    ]
+    # 总耗时降序：GroupedMatmul(151) > FlashAttentionScore(80) > aten::slice(0)
+    assert [row[0] for row in table[1:]] == [
+        "GroupedMatmul",
+        "FlashAttentionScore",
+        "aten::slice",
+    ]
+    grouped = table[1]
+    assert grouped[1] == "8,16;8,4096"  # 含逗号 shape 引号转义往返
+    assert grouped[2] == "2"
+    assert float(grouped[3]) == 151.0
+    assert float(grouped[4]) == 65.368  # 151/231——组耗时占全表明细的比例
+    assert float(grouped[5]) == 75.5
+    assert float(table[2][3]) == 80.0
+
+
+def test_parse_summary_backfills_completed_ranks_and_is_idempotent(tmp_path):
+    """全跳过路径（重试/续跑）同样补摘要：本刀之前解析的 rank 此刻补上
+    （不补的话旧 rank 的 analyst 还是死路）；非空摘要在场即跳过——幂等，
+    重试不重算不覆盖。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    raw = run_dir / "round-1" / "profiling" / "decode" / "raw"
+    raw.mkdir(parents=True)
+    out = raw / "rank0_1_1_ascend_pt" / "ASCEND_PROFILER_OUTPUT"
+    out.mkdir(parents=True)
+    (out / "analyse.done").write_text("ok", encoding="utf-8")
+    for name in profiling.DELIVERABLES:
+        (out / name).write_text("data", encoding="utf-8")
+    (out / "operator_details.csv").write_text(
+        OPERATOR_DETAILS_HEADER + "\naten::slice,,,1,1,0,9.5,0,9.5\n",
+        encoding="utf-8",
+    )
+
+    class Scripts(FakeScripts):
+        def _executor(self, command, *, cwd, env, timeout):
+            raise AssertionError("全部已完成时不应再调解析")
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=Scripts())
+    task = Task(task_id="t1", kind="profile.parse", params={"raw_dir": str(raw)})
+    result = profiling.parse(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+    assert result.ok
+    summary = out / profiling.OP_SHAPE_SUMMARY_NAME
+    assert summary.is_file()  # 全跳过路径补上了摘要
+    assert result.metrics["op_shape_summaries"] == ["rank0_1_1_ascend_pt"]
+
+    # 幂等：非空摘要在场即跳过，不覆盖（覆盖＝重算浪费＋可能撕裂翻页中的一致性）
+    tampered = "Name,Input Shapes,Count,Device Total Duration(us),Share(%),Avg Duration(us)\n"
+    summary.write_text(tampered, encoding="utf-8")
+    again = profiling.parse(
+        RunnerContext(task=task, run_dir=run_dir, extra={}), deps
+    )
+    assert again.ok
+    assert again.metrics["op_shape_summaries"] == []
+    assert summary.read_text(encoding="utf-8") == tampered
+
+
+def test_parse_without_operator_details_has_no_summary(tmp_path):
+    """原料缺席（旧解析/该工具链形态不产 operator_details）不产摘要也不失败
+    ——get_artifact 切片参数仍是通用兜底，解析动作不因摘要不可产而失败。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    raw = run_dir / "round-1" / "profiling" / "decode" / "raw"
+    raw.mkdir(parents=True)
+    for rank in (0, 1):
+        out = raw / f"rank{rank}_1_2_ascend_pt" / "ASCEND_PROFILER_OUTPUT"
+        out.mkdir(parents=True)
+        for name in profiling.DELIVERABLES:
+            (out / name).write_text("data", encoding="utf-8")
+
+    class Scripts(FakeScripts):
+        def _executor(self, command, *, cwd, env, timeout):
+            return 0, "", ""
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=Scripts())
+    task = Task(task_id="t1", kind="profile.parse", params={"raw_dir": str(raw)})
+    result = profiling.parse(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+    assert result.ok, result.error
+    assert result.metrics["op_shape_summaries"] == []
+    assert not (
+        raw / "rank0_1_2_ascend_pt" / "ASCEND_PROFILER_OUTPUT" / profiling.OP_SHAPE_SUMMARY_NAME
+    ).exists()
+
+
+def test_parse_summary_respects_byte_budget(tmp_path):
+    """摘要表自身受 100KB 预算约束（工单红线「<100KB」）：行数帽之外字节帽
+    先到即停在行边界——摘要表自己先超限等于把死路换个名字。"""
+    from msagent.tuner_orchestrator.executors import profiling
+
+    run_dir = tmp_path / "tuner-demo"
+    raw = run_dir / "round-1" / "profiling" / "decode" / "raw"
+    raw.mkdir(parents=True)
+    out = raw / "rank0_1_1_ascend_pt" / "ASCEND_PROFILER_OUTPUT"
+    out.mkdir(parents=True)
+    # 400 组 × 长算子名（~270B/行）＝ ~110KB > 100KB 预算，且 400 < TOPN=500
+    # ——先撞字节帽，恰好钉住「预算在行数帽之前生效」
+    rows = [
+        f"op_{i}_{'n' * 250},shape,1.0,2.0,0,{i + 1}.0,0,{i + 1}.0"
+        for i in range(400)
+    ]
+    (out / "operator_details.csv").write_text(
+        OPERATOR_DETAILS_HEADER + "\n" + "\n".join(rows) + "\n", encoding="utf-8"
+    )
+    for name in profiling.DELIVERABLES:
+        (out / name).write_text("data", encoding="utf-8")
+
+    class Scripts(FakeScripts):
+        def _executor(self, command, *, cwd, env, timeout):
+            return 0, "", ""
+
+    deps = ExecutorDeps(run_dir=run_dir, scripts=Scripts())
+    task = Task(task_id="t1", kind="profile.parse", params={"raw_dir": str(raw)})
+    result = profiling.parse(RunnerContext(task=task, run_dir=run_dir, extra={}), deps)
+    assert result.ok, result.error
+    summary = out / profiling.OP_SHAPE_SUMMARY_NAME
+    assert summary.stat().st_size <= profiling.OP_SHAPE_SUMMARY_BUDGET
+    with summary.open("r", encoding="utf-8", newline="") as stream:
+        data_rows = len(list(csv.reader(stream))) - 1
+    assert 300 < data_rows < 400, data_rows  # 字节帽先到：少于组数、多于零
 
 
 # ============ 第 15 轮（新机 1.95.122.2，8×910B4）：三个真机缺陷 ============

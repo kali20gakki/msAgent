@@ -943,6 +943,129 @@ def test_get_artifact_reports_broken_json_with_a_preview(run):
     assert "text" in answer
 
 
+# ---------------- 刀④ 刀E：get_artifact 切片参数（超限件的活路）
+
+
+def test_get_artifact_slices_line_windows(run):
+    """offset/limit 开行窗翻页：大 CSV 不再整份读不了。
+
+    30B 实锤：14.3MB operator_details.csv 撞 256KB 上限，旧拒文建议「改用更有
+    针对性的请求」是死路（无 shell、无分析脚本通道）。切片读出量仍受护栏约束。
+    """
+    run_dir, store = run
+    lines = [f"op_{i},shape_{i},{i}.5" for i in range(100)]
+    (run_dir / "round-1" / "big.csv").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8"
+    )
+    answer = ct.get_artifact(run_dir, "round-1/big.csv", offset=10, limit=5)
+    assert answer["ok"], answer.get("error")
+    assert answer["total_lines"] == 100
+    assert answer["returned_lines"] == 5
+    assert answer["text"].splitlines() == lines[10:15]
+    assert answer["truncated_by_size"] is False
+    # 翻页：offset 越过文件尾如实返回空窗，不是错误也不是全文
+    tail = ct.get_artifact(run_dir, "round-1/big.csv", offset=100, limit=5)
+    assert tail["ok"] and tail["returned_lines"] == 0 and tail["text"] == ""
+    # 只给 offset 不给 limit＝从该行读到文件尾
+    rest = ct.get_artifact(run_dir, "round-1/big.csv", offset=98)
+    assert rest["returned_lines"] == 2
+
+
+def test_get_artifact_filters_by_substring_before_windowing(run):
+    """contains 先过滤、offset/limit 后开窗——「含 MatMul 的行第 51-100 条」
+    是这个语义的自然读法；total_lines 按过滤后口径计数。"""
+    run_dir, store = run
+    lines = [f"row_{i},MatMulV2,{i}" if i % 2 == 0 else f"row_{i},other,{i}" for i in range(50)]
+    (run_dir / "round-1" / "mix.csv").write_text("\n".join(lines), encoding="utf-8")
+    answer = ct.get_artifact(
+        run_dir, "round-1/mix.csv", contains="MatMulV2", offset=10, limit=5
+    )
+    assert answer["ok"], answer.get("error")
+    assert answer["total_lines"] == 25  # 过滤后口径
+    matched = [line for line in lines if "MatMulV2" in line]
+    assert answer["text"].splitlines() == matched[10:15]
+
+
+def test_get_artifact_slice_output_honors_size_cap(run):
+    """切片读出量仍受 256KB 护栏约束（红线：不抬 MAX_ARTIFACT_BYTES）。
+
+    窗口拼接超限停在行边界并标记 truncated_by_size（翻页可用，不必收窄重提）；
+    单行即超限才拒绝——那种行切不动。
+    """
+    run_dir, store = run
+    # 600 行 × 每行 ~600B ≈ 360KB：limit 全开必超护栏
+    (run_dir / "round-1" / "huge.csv").write_text(
+        "\n".join(f"op_{i}," + "x" * 590 for i in range(600)), encoding="utf-8"
+    )
+    answer = ct.get_artifact(run_dir, "round-1/huge.csv", offset=0, limit=600)
+    assert answer["ok"], answer.get("error")
+    assert answer["truncated_by_size"] is True
+    assert answer["returned_lines"] < 600
+    assert len(answer["text"].encode("utf-8")) <= ct.MAX_ARTIFACT_BYTES
+    # 截断后可从 returned_lines 处续页
+    nxt = ct.get_artifact(
+        run_dir, "round-1/huge.csv", offset=answer["returned_lines"], limit=600
+    )
+    assert nxt["ok"] and nxt["returned_lines"] > 0
+
+    # 单行超限（minified 大 JSON 形态）：行切不动，拒绝并指路
+    (run_dir / "round-1" / "oneline.json").write_text(
+        "{" + "x" * (ct.MAX_ARTIFACT_BYTES + 10) + "}", encoding="utf-8"
+    )
+    denied = ct.get_artifact(run_dir, "round-1/oneline.json", limit=1)
+    assert denied["ok"] is False and "切不动" in denied["error"]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"offset": -1},
+        {"offset": "0"},
+        {"offset": True},
+        {"limit": 0},
+        {"limit": 2.5},
+        {"contains": ""},
+        {"contains": 7},
+    ],
+)
+def test_get_artifact_rejects_malformed_slice_params(run, kwargs):
+    """切片参数形态不对给可指路拒文，不抛异常——只读通道不能被坏参数弄崩。"""
+    run_dir, store = run
+    (run_dir / "round-1" / "a.csv").write_text("h\nd\n", encoding="utf-8")
+    answer = ct.get_artifact(run_dir, "round-1/a.csv", **kwargs)
+    assert answer["ok"] is False and answer["error"]
+    assert any(
+        word in answer["error"] for word in ("offset", "limit", "contains")
+    ), answer["error"]
+
+
+def test_get_artifact_oversized_hint_points_to_slicing(run):
+    """整份超限的拒文要指到实路（切片参数/预聚合摘要）——旧文案「改用更有
+    针对性的请求」正是 30B 死路的原文。"""
+    run_dir, store = run
+    big = run_dir / "round-1" / "big2.csv"
+    big.write_text("x" * (ct.MAX_ARTIFACT_BYTES + 1), encoding="utf-8")
+    answer = ct.get_artifact(run_dir, "round-1/big2.csv")
+    assert answer["ok"] is False and "超过单次读取上限" in answer["error"]
+    assert "切片" in answer["error"] and "op_shape_topn.csv" in answer["error"]
+
+
+def test_context_reader_passes_slice_params(run):
+    """REQUEST 通道的切片参数经 ContextReader 透传到 get_artifact——门禁只校验
+    kind 词表，参数域在读通道单源校验，透传断在这里＝工具白升级。"""
+    run_dir, store = run
+    (run_dir / "round-1" / "rows.csv").write_text(
+        "a\nb\nc\nd\n", encoding="utf-8"
+    )
+    reader = ct.ContextReader(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    answer = reader(
+        "artifact",
+        {"path": "round-1/rows.csv", "offset": 1, "limit": 2, "contains": None},
+    )
+    assert answer["ok"], answer.get("error")
+    assert answer["text"].splitlines() == ["b", "c"]
+
+
 def test_why_denied_can_filter_by_action(run):
     """被拒历史可按动作过滤：区分"改了还撞"与"换个动作又撞同一条"。"""
     run_dir, store = run

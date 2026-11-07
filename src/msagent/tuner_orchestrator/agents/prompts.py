@@ -699,6 +699,15 @@ def _section_facts(proj: StateProjection) -> list[str]:
                 lines.append(f"      交付件：`{output}/`")
             if load.analysis_files:
                 lines.append(f"      在场分析件：{'、'.join(load.analysis_files)}")
+                # 刀④ 刀E：摘要表直读面指引。清单里露名字不够——AI 不知道它是
+                # 什么就不会用它，超限死路（30B 实锤）原样重演。
+                if "op_shape_topn.csv" in load.analysis_files:
+                    lines.append(
+                        "      预聚合摘要：op_shape_topn.csv＝per-op×shape 总耗时"
+                        " topN（<100KB）——MB 级 shape 明细（operator_details 等）"
+                        "整份读不了时先读它；要更细再用 get_artifact 切片"
+                        "（offset/limit/contains）"
+                    )
         if proj.profile_window_seconds is not None:
             lines.append(f"  - 采集窗口：{proj.profile_window_seconds} 秒")
 
