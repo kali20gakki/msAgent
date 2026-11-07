@@ -188,12 +188,15 @@ def golden(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """以 golden 模式跑一次问答数据集。
 
     入：``context.task.params`` 需含 ``custom_dataset_path``（问答 jsonl），
-    支持 ``scope``（``baseline`` 或轮号）与 ``resolved``。
-    出：成功时产物为 ``<范围>/e2e/accuracy/golden.json``，内容为本次预测文件清单；
-    指标含预测文件数。
+    支持 ``scope``（``baseline`` 或轮号）、``repeat``（本次采样序号，决定产物
+    文件名，缺省 1）与 ``resolved``。
+    出：成功时产物为 ``<范围>/e2e/accuracy/golden.r{序号}.json``，内容为本次
+    预测文件清单；指标含预测文件数。
 
     预测结果是多个文件构成的目录，无法整体登记哈希，故写出清单文件作为该动作的
-    产物，精度比对再按清单读取明细。
+    产物，精度比对再按清单读取明细。序号化落点（关联项 3）：固定路径覆盖写会使
+    多轮采样互冲——第 N 份覆盖第 N-1 份，基线只剩一份清单，判读端「多基线两两
+    互比建底座」的分支成死代码，底座一致率只能拿缺省值充数。
     """
     params: dict[str, Any] = context.task.params
     dataset = params.get("custom_dataset_path")
@@ -235,7 +238,8 @@ def golden(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
-    index_path = base / "e2e" / "accuracy" / "golden.json"
+    repeat = int(params.get("repeat", 1))
+    index_path = base / "e2e" / "accuracy" / f"golden.r{repeat}.json"
     index_path.parent.mkdir(parents=True, exist_ok=True)
     index_path.write_text(
         json.dumps(

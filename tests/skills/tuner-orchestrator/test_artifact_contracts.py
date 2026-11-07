@@ -635,7 +635,6 @@ TUNING_KNOBS = {
     "projection",  # 折算报告的显式段（人工口径优先）；缺席时盘上推算兜底（结构口刀）
     "repo_dir",  # 回退用代码仓路径
     "baseline_throughput",  # 基线吞吐显式覆盖；缺省时从基线汇总读
-    "golden_consistency",  # 底座一致率显式覆盖
     "candidates_remaining",  # 剩余候选数显式覆盖；缺省时取自候选池
     "e2e_mfu",  # 算子级 MFU 链开关（缺口 C）；缺省开，关＝回缺行旧观不挡其余链
     "mfu_timeout_sec",  # 算子 MFU 聚合的任务级超时

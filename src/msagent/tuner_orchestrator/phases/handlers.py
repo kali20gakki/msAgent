@@ -20,11 +20,10 @@ P1 范围内只规划八个确定性阶段。归因与算子调优中的判断�
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
-
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.state import envsnap
@@ -53,6 +52,12 @@ MIXED_PHASES: frozenset[str] = frozenset({pm.OPERATOR_TUNING})
 
 # 性能测试的轮数。中位数需要至少三个样本，少于此判定不可信
 PERF_ROUNDS = 3
+
+# golden（精度底座）的采样轮数。判读端的底座法要 >=2 份基线 golden 两两互比建
+# 底座分布（下沿取逐对最低一致率），三份与 skill 线同型。此前基线侧只单发一份、
+# 产物又落固定路径 golden.json——判读端的多基线分支成死代码，底座一致率只能拿
+# 无任何轮数支撑的缺省 1.0 充数（关联项 3）。
+GOLDEN_ROUNDS = 3
 
 # 单阶段单轮内允许的服务启动次数。服务被外部停掉或异常退出时需重启，但反复
 # 重启仍不存活说明环境有问题，应交由 BL-1 门禁判阻塞而非无限重启。
@@ -340,19 +345,27 @@ def _baseline(context: PlanContext) -> list[Task]:
         return []
 
     bench_params = {"resolved": resolved, "scope": "baseline"}
-    if not context.done("bench.golden"):
-        dataset = context.params.get("custom_dataset_path")
-        if dataset:
+    dataset = context.params.get("custom_dataset_path")
+    if dataset:
+        # golden 逐 tick 各派一轮（关联项 3）：三份基线采样是判读端底座法的输入，
+        # 少于两份时「两两互比建底座」无从谈起。序号接着已完成的轮次，产物互不
+        # 覆盖——单发时代的固定路径覆盖写正是底座法静默死的病灶。
+        golden_done = context.count("bench.golden")
+        if golden_done < GOLDEN_ROUNDS:
             return [
                 context.task(
                     "bench.golden",
-                    {**bench_params, "custom_dataset_path": dataset},
+                    {
+                        **bench_params,
+                        "custom_dataset_path": dataset,
+                        "repeat": golden_done + 1,
+                    },
                     resources=["service"],
                 )
             ]
-        # 走到此处说明未提供问答数据集。正常流程不会出现——PF-8 在预检阶段即已
-        # 拦住，故此处不再派 golden 而继续推进 perf；若最终仍缺精度底座，BL-2 会在
-        # 基线摘要组装完成后指出。
+    # 未提供问答数据集。正常流程不会出现——PF-8 在预检阶段即已拦住，故此处不
+    # 派 golden 而继续推进 perf；若最终仍缺精度底座，BL-2 会在基线摘要组装完成
+    # 后指出。
 
     # 环境快照紧贴第一轮 perf 之前，与复测侧同一位置——**两份快照必须是同一种
     # 测量**：若基线侧采在起服务之前，服务常驻内存那一项基线侧恒为"未采到"而复测侧
@@ -374,13 +387,40 @@ def _baseline(context: PlanContext) -> list[Task]:
     # 代码变）
     if not context.done_by_current_code("bench.aggregate"):
         return [context.task("bench.aggregate", {"scope": "baseline"})]
+    # 底座互比（关联项 3）：>=2 份基线 golden 交判读端两两互比，下沿（逐对最低
+    # 一致率）作为 golden_baseline_consistency 的实测值——BL-4 门要的非空值
+    # 自此有产出方，不再是无轮数支撑的缺省 1.0。不带 optimized（基线侧没有可
+    # 比的候选），判读端自动走「仅建底座」分支；单份或无 golden 时不派——一份
+    # 无从互比，摘要面走退化值。
+    baseline_goldens = _golden_indexes(context.store.run_dir, "baseline")
+    if (
+        len(baseline_goldens) >= 2
+        and not context.done_by_current_code("report.golden_compare")
+    ):
+        return [
+            context.task(
+                "report.golden_compare",
+                {
+                    "scope": "baseline",
+                    "baseline": [
+                        str(context.store.run_dir / rel) for rel in baseline_goldens
+                    ],
+                },
+            )
+        ]
     if not context.done_by_current_code("report.baseline_summary"):
+        # 底座一致率取自底座互比任务的指标（判定字段须有产出方，不从 run 级参数
+        # 兜底）；互比不在场（单份 golden／无 golden）时按 1.0 记——单份无从
+        # 不自洽，BL-4 门要的是非空值，此处给的是退化而非实测。
+        golden_consistency = context.metric("report.golden_compare", "baseline_floor")
+        if golden_consistency is None:
+            golden_consistency = 1.0
         return [
             context.task(
                 "report.baseline_summary",
                 {
                     "resolved": resolved,
-                    "golden_consistency": context.params.get("golden_consistency", 1.0),
+                    "golden_consistency": golden_consistency,
                 },
             )
         ]
@@ -770,15 +810,37 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
     return []
 
 
-def _golden_index(scope: str) -> str:
-    """入：``scope`` 范围目录名（``baseline`` 或 ``round-N``）。
-    出：该范围下 golden 清单的相对路径。
+def _golden_round_no(name: str) -> int:
+    """入：``golden.r{N}.json`` 形态的清单文件名。出：序号 N（解析失败垫大值排尾）。"""
+    try:
+        return int(name.removeprefix("golden.r").removesuffix(".json"))
+    except ValueError:
+        return 1 << 30
 
-    路径由 ``bench.golden`` 固定落在 ``<范围>/e2e/accuracy/golden.json``，故可直接
-    推算——此前它从 run 级参数读（``golden_baseline_index``），而那个参数没有产出方，
-    于是整个精度比对分支**永远不会被规划**，连带使 EV-2 恒假、E2E_VALIDATE 过不去。
+
+def _golden_indexes(run_dir: Path, scope: str) -> list[str]:
+    """入：``run_dir`` run 根目录、``scope`` 范围目录名（``baseline`` 或 ``round-N``）。
+    出：该范围下全部 golden 清单的相对路径，按采样序排列；无清单时为空列表。
+
+    清单由 ``bench.golden`` 落在 ``<范围>/e2e/accuracy/golden.r{序号}.json``
+    （repeat 化，关联项 3）；单发时代的固定名 ``golden.json`` 仍在兼容位——
+    repeat 化之前的旧 run 目录靠它可续走（排在采样序最前：它本来就是第 1 轮）。
+    比对与门禁一律从盘上清单推算：run 级参数 ``golden_baseline_index`` 无产出方，
+    曾使整个精度比对分支永不被规划（EV-2 恒假）。
     """
-    return f"{scope}/e2e/accuracy/golden.json"
+    acc = run_dir / scope / "e2e" / "accuracy"
+    if not acc.is_dir():
+        return []
+    names: list[str] = []
+    if (acc / "golden.json").is_file():
+        names.append("golden.json")
+    names.extend(
+        sorted(
+            (item.name for item in acc.glob("golden.r*.json") if item.is_file()),
+            key=_golden_round_no,
+        )
+    )
+    return [f"{scope}/e2e/accuracy/{name}" for name in names]
 
 
 # 折算报告 E2E 侧的吞吐键族：与消费脚本 e2e_projection_report.py 的 safe_get
@@ -1021,34 +1083,75 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
     # ——skill 的 loss 级退路（loss diff≤1%＋温度 0 稳定性）未机器化，本段没有
     # 任何兜底实现，无 golden 的 run 在此精度面整体裸奔。这是已知边界而非静默
     # 缺陷；loss 级范式若要机器化是将来独立的活（skill 文本对应段有同款标注）。
-    baseline_index = _golden_index("baseline")
-    if (run_dir / baseline_index).is_file() and not context.done_by_current_code(
-        "report.golden_compare"
-    ):
+    baseline_goldens = _golden_indexes(run_dir, "baseline")
+    if baseline_goldens:
+        baseline_abs = [str(run_dir / rel) for rel in baseline_goldens]
+        floor_mode = len(baseline_goldens) >= 2
         dataset = context.params.get("custom_dataset_path")
-        if dataset and not context.done("bench.golden"):
+        round_scope = f"round-{context.round_no}"
+        golden_done = context.count("bench.golden")
+        if dataset and golden_done < 1:
             return [
                 context.task(
                     "bench.golden",
-                    {**bench_params, "custom_dataset_path": dataset},
+                    {
+                        **bench_params,
+                        "custom_dataset_path": dataset,
+                        "repeat": golden_done + 1,
+                    },
                     resources=["service"],
                 )
             ]
-        round_index = _golden_index(f"round-{context.round_no}")
-        return [
-            context.task(
+        # 低于底座的自动复测（关联项 3 处置 (a)，已呈用户可否决）：底座模式下判负
+        # 且本轮只有一份采样时，再采一份——两份 optimized 在判读端配对全集取
+        # 中位数，仍低于底座才判否。单基线（单配对模式）不触发：没有底座可低于，
+        # 判定语义照旧。恰复测一次：golden_done==1 把门焊死。
+        round_goldens = _golden_indexes(run_dir, round_scope)
+        if (
+            dataset
+            and floor_mode
+            and golden_done == 1
+            and round_goldens
+            and context.done_with(
                 "report.golden_compare",
                 {
-                    "round_no": context.round_no,
-                    "baseline": str(run_dir / baseline_index),
-                    "optimized": (
-                        str(run_dir / round_index)
-                        if (run_dir / round_index).is_file()
-                        else None
-                    ),
+                    "baseline": baseline_abs,
+                    "optimized": [str(run_dir / rel) for rel in round_goldens],
                 },
             )
-        ]
+            and context.metric("report.golden_compare", "precision_pass") is False
+        ):
+            return [
+                context.task(
+                    "bench.golden",
+                    {
+                        **bench_params,
+                        "custom_dataset_path": dataset,
+                        "repeat": 2,
+                    },
+                    resources=["service"],
+                )
+            ]
+        # 成功记录按当前比对集键控（done_with）：复测后采样集从一份变两份，旧比对
+        # 行顶不住新集的派发门——精度结论必须属于当前这份产物集。
+        optimized = [str(run_dir / rel) for rel in round_goldens] or None
+        if not (
+            context.done_by_current_code("report.golden_compare")
+            and context.done_with(
+                "report.golden_compare",
+                {"baseline": baseline_abs, "optimized": optimized},
+            )
+        ):
+            return [
+                context.task(
+                    "report.golden_compare",
+                    {
+                        "round_no": context.round_no,
+                        "baseline": baseline_abs,
+                        "optimized": optimized,
+                    },
+                )
+            ]
 
     # 算子级 MFU 链（缺口 C）：候选态复采→逐 rank 解析→两侧聚合，产物喂
     # report.projection 的 --op-mfu 两参——须在折算报告之前走完。空列表＝

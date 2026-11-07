@@ -94,6 +94,10 @@ RETEST_BASELINE_KINDS = frozenset(
         "env.snapshot",
         "bench.aggregate",
         "report.baseline_summary",
+        # 基线侧底座互比（golden×3，关联项 3）：件落 baseline/e2e/accuracy/
+        # 随作废集 glob 退役——行不入集即刀7「件行同去」死锁形态复生：行幸存
+        # 顶住幂等复用、互比永不重跑，BL-4 读到的还是退役前的旧下沿。
+        "report.golden_compare",
     }
 )
 # 复测侧取**停泊轮**——规划面与复用面都要：旧成功行既顶住 E2E 的派发门（perf 计
@@ -2241,7 +2245,9 @@ class Coordinator:
         判据面三件族纯盘上 glob、不消费任务行的 invalidated 态（刀6 真机首跑
         实证：只作废行，10-31 旧件直接放行，BASELINE 零测量连穿四站）——基线侧
         判据件须随作废集一并退役：baseline.json 本体、e2e/perf/*.json（三轮压测）、
-        e2e/accuracy/*.json（golden 件）。退役白名单恰取三个门面：服面件
+        e2e/accuracy/*.json（golden 件——golden×3 的 r{N} 多份清单与底座互比件
+        golden_base_compare.json 同在 glob 内，件行同去由 RETEST_BASELINE_KINDS
+        的 report.golden_compare 承载）。退役白名单恰取三个门面：服面件
         （serve.pid / service_lease.json）与 preflight_report.json 非测量件不动
         （服在跑非测量，生命周期走既有 service.start/释放面）；perf_summary.json
         是组装产物非门面，行作废重派后自覆写；raw/ 子目录同非门面留原位（glob

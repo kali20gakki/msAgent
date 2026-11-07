@@ -755,7 +755,11 @@ def test_bench_perf_uses_round_scope(tmp_path):
 
 
 def test_bench_golden_writes_prediction_index(tmp_path):
-    """预测结果是多个文件，无法整体登记哈希，故写出清单文件作为产物。"""
+    """预测结果是多个文件，无法整体登记哈希，故写出清单文件作为产物。
+
+    清单按采样序号落 ``golden.r{N}.json``（关联项 3）：固定名覆盖写会使多轮
+    采样互冲——第 N 份吃掉第 N-1 份，判读端底座法的多基线份无从谈起。
+    """
     from msagent.tuner_orchestrator.executors import benchmark
 
     def _gen(args, output_path):
@@ -774,14 +778,54 @@ def test_bench_golden_writes_prediction_index(tmp_path):
         deps,
     )
     assert result.ok
-    assert result.artifacts[0]["path"] == "baseline/e2e/accuracy/golden.json"
+    assert result.artifacts[0]["path"] == "baseline/e2e/accuracy/golden.r1.json"
     assert result.metrics["prediction_files"] == 2
     index = json.loads(
-        (deps.run_dir / "baseline" / "e2e" / "accuracy" / "golden.json").read_text(
+        (deps.run_dir / "baseline" / "e2e" / "accuracy" / "golden.r1.json").read_text(
             encoding="utf-8"
         )
     )
     assert len(index["predictions"]) == 2
+
+
+def test_bench_golden_repeat_rounds_keep_both_indices(tmp_path):
+    """第 2 轮采样落 golden.r2.json，第 1 轮的清单不被覆盖——底座法靠两份并存。
+
+    固定名覆盖写形态下第 2 轮会吃掉第 1 份：基线侧永远只剩一份清单，判读端
+    「多基线两两互比建底座」的分支成死代码，底座一致率只能拿无轮数支撑的
+    缺省值充数。
+    """
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    calls = {"n": 0}
+
+    def _gen(args, output_path):
+        calls["n"] += 1
+        work_dir = Path(args[args.index("--work-dir") + 1])
+        pred = work_dir / f"20261014_12000{calls['n']}" / "predictions" / "demo"
+        pred.mkdir(parents=True, exist_ok=True)
+        (pred / "0.json").write_text("{}", encoding="utf-8")
+        return 0, "", ""
+
+    deps = make_deps(tmp_path, FakeScripts({"gen_aisbench_cmd.py": _gen}))
+    for repeat in (1, 2):
+        result = benchmark.golden(
+            make_context(
+                "bench.golden",
+                {
+                    "resolved": RESOLVED,
+                    "custom_dataset_path": "qa.jsonl",
+                    "repeat": repeat,
+                },
+            ),
+            deps,
+        )
+        assert result.ok, f"第 {repeat} 轮采样应成功"
+    acc = deps.run_dir / "baseline" / "e2e" / "accuracy"
+    first = json.loads((acc / "golden.r1.json").read_text(encoding="utf-8"))
+    second = json.loads((acc / "golden.r2.json").read_text(encoding="utf-8"))
+    # 两份清单各自指向各自的采样目录——第 2 轮没有吃掉第 1 轮
+    assert first["run_dir"] != second["run_dir"]
 
 
 def test_bench_golden_requires_dataset(tmp_path):
@@ -2465,6 +2509,121 @@ def test_golden_compare_expands_prediction_index(tmp_path):
     )
     args = scripts.calls[0][1]
     assert args.count("--baseline") == 2
+
+
+def test_golden_compare_baseline_scope_builds_floor(tmp_path):
+    """基线侧底座互比（scope=baseline）：产物落 golden_base_compare.json，清单
+    列表逐份展开喂判读端，下沿＝逐对一致率最低值——「仅建底座」分支不写
+    baseline_floor，聚合面在执行器（判读端零改动红线）。基线侧没有判定语义，
+    不落 precision_pass。"""
+    from msagent.tuner_orchestrator.executors import report
+
+    deps = make_deps(tmp_path)
+    acc = deps.run_dir / "baseline" / "e2e" / "accuracy"
+    for repeat in (1, 2, 3):
+        write_json(
+            acc / f"golden.r{repeat}.json",
+            {"predictions": [f"/p/r{repeat}.json"]},
+        )
+
+    def _compare(args, output_path):
+        # 判读端「仅建底座」形态：只落 pairwise＋最差计数，不写 passed/下沿
+        write_json(
+            Path(output_path),
+            {
+                "note": "仅建底座（无 optimized）；Q 阶段复验时再带 --optimized 对比",
+                "baseline_pairwise": [
+                    {
+                        "pair": "baseline_r1_vs_r2",
+                        "match_rate": 100.0,
+                        "mismatch_count": 0,
+                    },
+                    {
+                        "pair": "baseline_r1_vs_r3",
+                        "match_rate": 98.5,
+                        "mismatch_count": 2,
+                    },
+                    {
+                        "pair": "baseline_r2_vs_r3",
+                        "match_rate": 99.25,
+                        "mismatch_count": 1,
+                    },
+                ],
+                "mismatch_count": 2,
+                "total": 16,
+            },
+        )
+        return 0, "", ""
+
+    scripts = FakeScripts({"compare_aisbench_predictions.py": _compare})
+    deps = ExecutorDeps(run_dir=deps.run_dir, scripts=scripts)
+    result = report.golden_compare(
+        make_context(
+            "report.golden_compare",
+            {
+                "scope": "baseline",
+                "baseline": [
+                    str(acc / f"golden.r{n}.json") for n in (1, 2, 3)
+                ],
+            },
+        ),
+        deps,
+    )
+    assert result.ok
+    assert (
+        result.artifacts[0]["path"]
+        == "baseline/e2e/accuracy/golden_base_compare.json"
+    )
+    # 三份清单各展开一份预测 → 判读端收三份 --baseline（底座法入口）
+    args = scripts.calls[0][1]
+    assert args.count("--baseline") == 3
+    assert "--optimized" not in args
+    # 下沿＝逐对最低一致率；基线侧没有判定语义，不落 precision_pass
+    assert result.metrics["baseline_floor"] == 98.5
+    assert result.metrics["mismatch_count"] == 2
+    assert "precision_pass" not in result.metrics
+
+
+def test_golden_compare_round_mode_prefers_script_floor(tmp_path):
+    """轮侧 floor 模式判读端直写 baseline_floor——执行器如实透传，不重算。"""
+    from msagent.tuner_orchestrator.executors import report
+
+    def _compare(args, output_path):
+        write_json(
+            Path(output_path),
+            {
+                "passed": True,
+                "match_rate": 99.75,
+                "baseline_floor": 97.5,
+                "baseline_pairwise": [
+                    {
+                        "pair": "baseline_r1_vs_r2",
+                        "match_rate": 100.0,
+                        "mismatch_count": 0,
+                    }
+                ],
+                "mismatch_count": 0,
+            },
+        )
+        return 0, "", ""
+
+    deps = make_deps(
+        tmp_path, FakeScripts({"compare_aisbench_predictions.py": _compare})
+    )
+    result = report.golden_compare(
+        make_context(
+            "report.golden_compare",
+            {
+                "round_no": 1,
+                "baseline": ["/p/0.json", "/p/1.json"],
+                "optimized": ["/p/r1.json"],
+            },
+        ),
+        deps,
+    )
+    assert result.ok
+    assert result.metrics["baseline_floor"] == 97.5
+    assert result.metrics["precision_pass"] is True
 
 
 def test_projection_requires_all_inputs(tmp_path):

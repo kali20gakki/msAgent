@@ -322,13 +322,16 @@ def test_baseline_completes_and_advances_to_profile(tmp_path):
     """基线阶段整段跑完后迁往采集阶段。
 
     修复前此路径不可达：服务起好的那个 tick 阶段即被判死。本用例锁定完整序列
-    （起服务 → golden → 三轮 perf → 汇总 → 摘要）与随后的迁移。
+    （起服务 → golden×3 → 快照 → 三轮 perf → 汇总 → 底座互比 → 摘要）与随后的
+    迁移。golden 三轮是判读端底座法的输入（关联项 3）：清单逐轮落
+    golden.r{N}.json 互不覆盖，采满后派底座互比（仅建底座），下沿喂基线摘要的
+    golden_baseline_consistency。
     """
     coordinator = make_coordinator(
         tmp_path, scripts=FakeScripts(aisbench_behaviors()), params={"ramp_up_sec": 0}
     )
     try:
-        for _ in range(14):
+        for _ in range(20):
             if coordinator.machine.phase == pm.PROFILE:
                 break
             if coordinator.tick().stop_reason:
@@ -341,10 +344,12 @@ def test_baseline_completes_and_advances_to_profile(tmp_path):
             "service.start",
             "bench.golden",
             "bench.aggregate",
+            "report.golden_compare",
             "report.baseline_summary",
         ):
             assert expected in kinds, f"{expected} 应已执行，实际：{kinds}"
         assert kinds.count("bench.perf") == 3, "perf 须跑满三轮"
+        assert kinds.count("bench.golden") == 3, "golden 须采满三轮（底座法输入）"
 
         summary = json.loads(
             (coordinator.run_dir / "baseline" / "baseline.json").read_text(
@@ -353,6 +358,9 @@ def test_baseline_completes_and_advances_to_profile(tmp_path):
         )
         assert summary["throughput_median"] > 0
         assert summary["bench_lock"], "度量口径须在基线阶段完整锁定"
+        # 底座一致率取自底座互比任务指标（假件写下沿 1.0）——不再是无产出方
+        # 的空转缺省
+        assert summary["golden_baseline_consistency"] == 1.0
     finally:
         coordinator.close()
 
@@ -429,7 +437,7 @@ def test_golden_collects_jsonl_predictions(tmp_path):
     assert result.ok, result.error
     assert result.metrics["prediction_files"] == 1
     index = json.loads(
-        (run_dir / "baseline" / "e2e" / "accuracy" / "golden.json").read_text(
+        (run_dir / "baseline" / "e2e" / "accuracy" / "golden.r1.json").read_text(
             encoding="utf-8"
         )
     )

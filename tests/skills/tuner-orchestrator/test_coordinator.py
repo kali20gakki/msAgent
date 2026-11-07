@@ -273,10 +273,23 @@ def aisbench_behaviors(throughput: float = 180.0) -> dict[str, Any]:
         target.write_text(json.dumps(payload), encoding="utf-8")
         return 0, "Normalized perf result saved", ""
 
+    def _compare(args, output_path):
+        # 底座互比（floor-only，无 optimized——基线侧派发形态）：判读端写下沿
+        # 与逐对明细；有 optimized 的轮侧调用走同一假件，产出足以让执行器
+        # 读回 dict 即可（精度值不在本假件的断言面）
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps({"baseline_floor": 1.0, "pairwise_baseline": []}),
+            encoding="utf-8",
+        )
+        return 0, "", ""
+
     return {
         "resolve_e2e_config.py": resolve_behavior(),
         "gen_aisbench_cmd.py": _gen,
         "parse_aisbench_result.py": _parse,
+        "compare_aisbench_predictions.py": _compare,
     }
 
 
@@ -454,10 +467,20 @@ def test_preflight_plans_nothing_when_complete(tmp_path):
 
 
 def test_baseline_follows_fixed_order(tmp_path):
-    """基线阶段按"起服务 → golden → 三轮 perf → 汇总 → 摘要"推进，每 tick 一步。"""
+    """基线阶段按"起服务 → golden×3 → 三轮 perf → 汇总 → 底座互比 → 摘要"
+    推进，每 tick 一步。
+
+    golden 三份逐 tick 各派一轮（关联项 3）：序号接续、产物互不覆盖；三份齐后
+    在汇总与摘要之间派底座互比——判据组装面，与轮侧 compare 排在 aggregate
+    之后同构。
+    """
     progress: list[tuple[str, int]] = []
+    run_dir = tmp_path / "tuner-demo"
+    golden_rounds = 0
     expected = [
         "service.start",
+        "bench.golden",
+        "bench.golden",
         "bench.golden",
         # 环境快照紧贴第一轮 perf 之前：它与复测侧同一位置，两份才是同一种测量
         "env.snapshot",
@@ -465,6 +488,7 @@ def test_baseline_follows_fixed_order(tmp_path):
         "bench.perf",
         "bench.perf",
         "bench.aggregate",
+        "report.golden_compare",
         "report.baseline_summary",
     ]
     for step in expected:
@@ -478,6 +502,10 @@ def test_baseline_follows_fixed_order(tmp_path):
         context.store.close()
         assert planned == [step], f"进度 {progress} 下应派 {step}，实际 {planned}"
         _bump(progress, step)
+        if step == "bench.golden":
+            # 模拟执行器落件：底座互比的派发由盘上清单驱动（产物即状态）
+            golden_rounds += 1
+            _write_golden_index(run_dir, "baseline", repeat=golden_rounds)
 
     context = make_plan_context(
         tmp_path, pm.BASELINE, done=list(progress), params={"custom_dataset_path": "q"}
@@ -536,6 +564,95 @@ def test_baseline_skips_golden_without_dataset(tmp_path):
     )
     assert kinds_of(handlers.plan_tasks(context)) == ["bench.perf"]
     context.store.close()
+
+
+def test_baseline_golden_repeat_index_follows_progress(tmp_path):
+    """每轮 golden 的序号接着已完成的轮次，清单互不覆盖——与 perf 同型。
+
+    固定名覆盖写形态下三轮互冲只剩末轮，判读端底座法的多基线分支成死代码。
+    """
+    context = make_plan_context(
+        tmp_path,
+        pm.BASELINE,
+        done=[("service.start", 1), ("bench.golden", 2)],
+        params={"custom_dataset_path": "qa.jsonl"},
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "bench.golden" and task.params["repeat"] == 3
+
+
+def test_baseline_floor_compare_dispatches_with_full_baseline_set(tmp_path):
+    """golden 采满后派底座互比：带全量基线清单、不带 optimized（仅建底座）。
+
+    此前派发只带单份基线，判读端多 --baseline 的底座分支成死代码，底座一致率
+    只能拿无轮数支撑的缺省 1.0 充数（关联项 3 的核心病灶）。
+    """
+    context = make_plan_context(
+        tmp_path,
+        pm.BASELINE,
+        done=[
+            ("service.start", 1),
+            ("bench.golden", handlers.GOLDEN_ROUNDS),
+            ("env.snapshot", 1),
+            ("bench.perf", handlers.PERF_ROUNDS),
+            ("bench.aggregate", 1),
+        ],
+        params={"custom_dataset_path": "qa.jsonl"},
+    )
+    run_dir = context.store.run_dir
+    for repeat in (1, 2, 3):
+        _write_golden_index(run_dir, "baseline", repeat=repeat)
+    tasks = handlers.plan_tasks(context)
+    context.store.close()
+    assert kinds_of(tasks) == ["report.golden_compare"]
+    task = tasks[0]
+    assert task.params["scope"] == "baseline"
+    assert task.params["baseline"] == _golden_index_paths(run_dir, "baseline", 3)
+    assert "optimized" not in task.params
+
+
+def test_baseline_summary_reads_floor_metric_not_default(tmp_path):
+    """基线摘要的底座一致率取自底座互比指标（下沿实测）——空转数字（无任何
+    轮数支撑的缺省 1.0）自此有产出方，前序结论一律取自任务指标。"""
+    context = make_plan_context(
+        tmp_path,
+        pm.BASELINE,
+        done=[
+            ("service.start", 1),
+            ("bench.golden", handlers.GOLDEN_ROUNDS),
+            ("report.golden_compare", 1),
+            ("env.snapshot", 1),
+            ("bench.perf", handlers.PERF_ROUNDS),
+            ("bench.aggregate", 1),
+        ],
+        params={"custom_dataset_path": "qa.jsonl"},
+        metrics={"report.golden_compare": {"baseline_floor": 98.5, "mismatch_count": 2}},
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "report.baseline_summary"
+    assert task.params["golden_consistency"] == 98.5
+
+
+def test_baseline_summary_degrades_to_one_when_floor_absent(tmp_path):
+    """互比不在场（单份 golden／无数据集）时按退化值 1.0 记——单份无从互比，
+    BL-4 门要的是非空值；退化值非实测，与有轮数支撑的下沿分家。"""
+    context = make_plan_context(
+        tmp_path,
+        pm.BASELINE,
+        done=[
+            ("service.start", 1),
+            ("env.snapshot", 1),
+            ("bench.perf", handlers.PERF_ROUNDS),
+            ("bench.aggregate", 1),
+        ],
+    )
+    _write_golden_index(context.store.run_dir, "baseline")
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "report.baseline_summary"
+    assert task.params["golden_consistency"] == 1.0
 
 
 def test_baseline_service_task_declares_resources(tmp_path):
@@ -3354,9 +3471,16 @@ def test_handoff_required_fields_cover_every_handoff_phase(tmp_path):
 # ------------------------------------------- E2E_VALIDATE 的判定字段来源
 
 
-def _write_golden_index(run_dir: Path, scope: str) -> None:
-    """出：无（在给定范围下落一份 golden 清单，形态与 bench.golden 一致）。"""
-    path = run_dir / scope / "e2e" / "accuracy" / "golden.json"
+def _write_golden_index(
+    run_dir: Path, scope: str, *, repeat: int | None = None
+) -> None:
+    """出：无（在给定范围下落一份 golden 清单，形态与 bench.golden 一致）。
+
+    ``repeat=None`` 落单发时代固定名 ``golden.json``（旧 run 兼容位）；否则落
+    ``golden.r{repeat}.json``（golden×3 的序号化落点，关联项 3）。
+    """
+    name = "golden.json" if repeat is None else f"golden.r{repeat}.json"
+    path = run_dir / scope / "e2e" / "accuracy" / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps({"mode": "golden", "predictions": ["p0.jsonl"]}, ensure_ascii=False),
@@ -3416,6 +3540,179 @@ def test_e2e_validate_skips_golden_compare_without_baseline_golden(tmp_path):
     planned = kinds_of(handlers.plan_tasks(context))
     context.store.close()
     assert "report.golden_compare" not in planned
+    assert planned == ["report.round_summary"]
+
+
+def _golden_index_paths(run_dir: Path, scope: str, count: int) -> list[str]:
+    """出：给定范围下前 ``count`` 份序号化清单的绝对路径（派发参数形态）。"""
+    return [
+        str(run_dir / scope / "e2e" / "accuracy" / f"golden.r{n}.json")
+        for n in range(1, count + 1)
+    ]
+
+
+def test_e2e_validate_retests_once_below_floor(tmp_path):
+    """底座法判负且本轮只有一份采样时，自动加采样复测一次（处置 (a)，已呈
+    用户可否决）——不得据单次判否：再采一份，两份 optimized 配对全集中位数
+    再定论。"""
+    done = [
+        ("env.snapshot", 1),
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+        ("bench.golden", 1),
+    ]
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        done=done,
+        params={"custom_dataset_path": "/data/golden.jsonl"},
+    )
+    run_dir = context.store.run_dir
+    for repeat in (1, 2, 3):
+        _write_golden_index(run_dir, "baseline", repeat=repeat)
+    _write_golden_index(run_dir, "round-1", repeat=1)
+    store = context.store
+    _record_succeeded(
+        store,
+        "r001-gc",
+        "report.golden_compare",
+        pm.E2E_VALIDATE,
+        1,
+        {
+            "round_no": 1,
+            "baseline": _golden_index_paths(run_dir, "baseline", 3),
+            "optimized": _golden_index_paths(run_dir, "round-1", 1),
+        },
+    )
+    store.record_task_metrics(
+        "r001-gc", {"precision_pass": False, "mismatch_count": 3}
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "bench.golden"
+    assert task.params["repeat"] == 2
+
+
+def test_e2e_validate_retest_compare_carries_both_samples(tmp_path):
+    """复测采样落盘后，比对按新清单集重派：两份 optimized 一起进判读端（配对
+    全集中位数），旧比对行（单份集）顶不住新集的派发门。"""
+    done = [
+        ("env.snapshot", 1),
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+        ("bench.golden", 2),
+    ]
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        done=done,
+        params={"custom_dataset_path": "/data/golden.jsonl"},
+    )
+    run_dir = context.store.run_dir
+    for repeat in (1, 2, 3):
+        _write_golden_index(run_dir, "baseline", repeat=repeat)
+    for repeat in (1, 2):
+        _write_golden_index(run_dir, "round-1", repeat=repeat)
+    _record_succeeded(
+        context.store,
+        "r001-gc",
+        "report.golden_compare",
+        pm.E2E_VALIDATE,
+        1,
+        {
+            "round_no": 1,
+            "baseline": _golden_index_paths(run_dir, "baseline", 3),
+            "optimized": _golden_index_paths(run_dir, "round-1", 1),
+        },
+    )
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "report.golden_compare"
+    assert task.params["baseline"] == _golden_index_paths(run_dir, "baseline", 3)
+    assert task.params["optimized"] == _golden_index_paths(run_dir, "round-1", 2)
+
+
+def test_e2e_validate_retest_limited_to_one_resample(tmp_path):
+    """复测恰一次：两份采样在账后再低于底座也不加采——仍低于才判否。此时
+    推进轮次摘要（正断言防「零派发」蒙混），精度结论如实带 False。"""
+    done = [
+        ("env.snapshot", 1),
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+        ("bench.golden", 2),
+    ]
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        done=done,
+        params={"custom_dataset_path": "/data/golden.jsonl"},
+    )
+    run_dir = context.store.run_dir
+    for repeat in (1, 2, 3):
+        _write_golden_index(run_dir, "baseline", repeat=repeat)
+    for repeat in (1, 2):
+        _write_golden_index(run_dir, "round-1", repeat=repeat)
+    store = context.store
+    _record_succeeded(
+        store,
+        "r001-gc",
+        "report.golden_compare",
+        pm.E2E_VALIDATE,
+        1,
+        {
+            "round_no": 1,
+            "baseline": _golden_index_paths(run_dir, "baseline", 3),
+            "optimized": _golden_index_paths(run_dir, "round-1", 2),
+        },
+    )
+    store.record_task_metrics(
+        "r001-gc", {"precision_pass": False, "mismatch_count": 3}
+    )
+    planned = kinds_of(handlers.plan_tasks(context))
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert "bench.golden" not in planned
+    assert planned == ["report.round_summary"]
+    assert task.params["precision_pass"] is False
+
+
+def test_e2e_validate_no_retest_in_single_pair_mode(tmp_path):
+    """单基线（单配对模式）不触发复测：没有底座可低于，判定语义照旧——复测
+    路由只属于底座法。旧 run 单发 golden.json 目录兼容不炸。"""
+    done = [
+        ("env.snapshot", 1),
+        ("bench.perf", handlers.PERF_ROUNDS),
+        ("bench.aggregate", 1),
+        ("bench.golden", 1),
+    ]
+    context = make_plan_context(
+        tmp_path,
+        pm.E2E_VALIDATE,
+        done=done,
+        params={"custom_dataset_path": "/data/golden.jsonl"},
+    )
+    run_dir = context.store.run_dir
+    _write_golden_index(run_dir, "baseline")
+    _write_golden_index(run_dir, "round-1")
+    store = context.store
+    _record_succeeded(
+        store,
+        "r001-gc",
+        "report.golden_compare",
+        pm.E2E_VALIDATE,
+        1,
+        {
+            "round_no": 1,
+            "baseline": [str(run_dir / "baseline" / "e2e" / "accuracy" / "golden.json")],
+            "optimized": [str(run_dir / "round-1" / "e2e" / "accuracy" / "golden.json")],
+        },
+    )
+    store.record_task_metrics(
+        "r001-gc", {"precision_pass": False, "mismatch_count": 1}
+    )
+    planned = kinds_of(handlers.plan_tasks(context))
+    context.store.close()
+    assert "bench.golden" not in planned
     assert planned == ["report.round_summary"]
 
 
@@ -3489,7 +3786,16 @@ def test_e2e_mfu_waits_for_golden_then_collects_candidate_side(tmp_path):
 
     store = context.store
     _record_succeeded(
-        store, "r001-gc", "report.golden_compare", pm.E2E_VALIDATE, 1, {}
+        store,
+        "r001-gc",
+        "report.golden_compare",
+        pm.E2E_VALIDATE,
+        1,
+        {
+            "round_no": 1,
+            "baseline": [str(store.run_dir / "baseline/e2e/accuracy/golden.json")],
+            "optimized": None,
+        },
     )
     task = handlers.plan_tasks(context)[0]
     context.store.close()
@@ -5685,6 +5991,55 @@ def test_retest_records_the_audit_event_on_both_channels(tmp_path):
             row["task_id"] for row in coordinator.store.tasks_by_state("invalidated")
         }
         assert {item["task_id"] for item in payload["invalidated"]} == invalidated_on_disk
+    finally:
+        coordinator.close()
+
+
+def test_retest_invalidates_baseline_floor_compare_row(tmp_path):
+    """关联项 3：基线侧底座互比行随作废集同去——判据件 golden_base_compare.json
+    随 accuracy glob 退役，行不入集即刀7「件行同去」死锁形态复生：行幸存顶住
+    done_by_current_code 派发门，互比永不真跑，BL-4 读到的还是退役前的旧下沿。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        _seed_retest_scene(coordinator)
+        store = coordinator.store
+        store.insert_task(
+            {
+                "task_id": "r001-bfloor",
+                "kind": "report.golden_compare",
+                "phase": pm.BASELINE,
+                "round_no": 1,
+                "params": {
+                    "scope": "baseline",
+                    "baseline": [
+                        str(
+                            coordinator.run_dir
+                            / "baseline"
+                            / "e2e"
+                            / "accuracy"
+                            / "golden.json"
+                        )
+                    ],
+                },
+                "state": "queued",
+                "idempotency_key": "r001-bfloor",
+            }
+        )
+        store.update_task("r001-bfloor", state="succeeded")
+        compare_file = (
+            coordinator.run_dir
+            / "baseline"
+            / "e2e"
+            / "accuracy"
+            / "golden_base_compare.json"
+        )
+        compare_file.write_text(
+            json.dumps({"baseline_pairwise": []}), encoding="utf-8"
+        )
+        report = coordinator.retest()
+        assert report["ok"] is True
+        assert "r001-bfloor" in report["invalidated"]
+        assert not compare_file.exists(), "判据件应随作废集退役（留证不销毁）"
     finally:
         coordinator.close()
 

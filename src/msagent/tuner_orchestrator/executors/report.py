@@ -56,7 +56,9 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """组装基线摘要。
 
     入：``context.task.params`` 支持 ``resolved``（已解析配置，缺省时从
-    ``baseline/resolved.json`` 读取）与 ``golden_consistency``（底座一致率）。
+    ``baseline/resolved.json`` 读取）与 ``golden_consistency``（底座一致率；由
+    规划层自底座互比任务的 ``baseline_floor`` 指标取值，单份/无 golden 时为
+    退化值 1.0——非实测）。
     出：成功时产物为 ``baseline/baseline.json``，含吞吐中位数、度量口径锁定、
     底座一致率与 ``measured_at``（基线测于何时，取环境快照的 captured_at——
     基线新鲜度门 ④ 的读时来源）；缺性能汇总或口径参数不全时判失败。
@@ -137,14 +139,20 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 def golden_compare(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """比对基线与优化后的预测结果。
 
-    入：``context.task.params`` 需含 ``baseline``（基线预测文件列表或清单路径）与
-    ``optimized``（优化后预测，缺省时只校验基线自洽）；支持 ``round_no``。
-    出：成功时产物为 ``round-N/e2e/accuracy/golden_compare.json``，指标含是否通过
-    与不一致条数。精度不通过**不判任务失败**——这是有效的业务结论，须落盘供判定
-    阶段读取；任务失败仅指比对本身没跑成。
+    入：``context.task.params`` 需含 ``baseline``（基线预测文件列表或清单路径，
+    多份时判读端自动进底座法：两两互比建底座、optimized 对全集中位数）与
+    ``optimized``（优化后预测，缺省时只建基线底座）；支持 ``round_no`` 与
+    ``scope``（``baseline`` 或 ``round-N``，缺省按轮号推）。
+    出：成功时产物轮侧为 ``round-N/e2e/accuracy/golden_compare.json``；基线侧
+    （scope=baseline，仅建底座）为 ``baseline/e2e/accuracy/golden_base_compare.json``
+    ——与 skill 线底座件同名同位，不挤占轮侧判定语义。指标含是否通过与不一致
+    条数；底座法时另含 ``baseline_floor``（逐对最低一致率，基线摘要的
+    golden_baseline_consistency 取此值）。精度不通过**不判任务失败**——这是有效
+    的业务结论，须落盘供判定阶段读取；任务失败仅指比对本身没跑成。
     """
     params: dict[str, Any] = context.task.params
     round_no = int(params.get("round_no", context.task.round_no))
+    scope = str(params.get("scope") or f"round-{round_no}")
     baselines = _prediction_files(params.get("baseline"))
     if not baselines:
         return failed(
@@ -153,9 +161,11 @@ def golden_compare(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
-    output_path = (
-        deps.run_dir / f"round-{round_no}" / "e2e" / "accuracy" / "golden_compare.json"
+    accuracy_dir = deps.run_dir / scope / "e2e" / "accuracy"
+    filename = (
+        "golden_base_compare.json" if scope == "baseline" else "golden_compare.json"
     )
+    output_path = accuracy_dir / filename
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     args: list[str] = []
@@ -173,11 +183,7 @@ def golden_compare(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         args,
         output_path=output_path,
         timeout_sec=params.get("timeout_sec", 600),
-        log_path=deps.run_dir
-        / f"round-{round_no}"
-        / "e2e"
-        / "accuracy"
-        / "compare.log",
+        log_path=accuracy_dir / "compare.log",
     )
     compared = result.output
     if not isinstance(compared, dict):
@@ -186,15 +192,41 @@ def golden_compare(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     rel = output_path.relative_to(deps.run_dir).as_posix()
     # 只读脚本实产键（115修 C）：此前首选的 ``pass`` 键从无产出方，单配对模式
     # 脚本又不写 ``passed``——一律折叠成 False，一轮字面全对也被记成精度回归
-    # （115 E2E 停泊链的一环）。缺 ``passed``＝灰带判不了，按缺省 False 走保守侧
-    passed = bool(compared.get("passed", False))
+    # （115 E2E 停泊链的一环）。缺 ``passed``＝灰带判不了，按缺省 False 走保守侧。
+    # 判定语义只在轮侧存在：基线侧是「仅建底座」（无 optimized），判读端不写
+    # passed——照旧折叠会把「没判」记成「判负」，DB 直读取证面会被带偏
+    metrics: dict[str, Any] = {"mismatch_count": compared.get("mismatch_count")}
+    if scope != "baseline":
+        metrics["precision_pass"] = bool(compared.get("passed", False))
+    # 底座下沿（关联项 3）：判读端 optimized 模式直写 ``baseline_floor``；基线侧
+    # 「仅建底座」分支只落 ``baseline_pairwise``——下沿＝逐对一致率的最低值，
+    # 由执行器就地聚合（判读端零改动红线下，聚合面在本侧）。单配对模式脚本
+    # 也不写该键，指标面保持缺省不落（取数方按「量不到」走退化值，不拿 None
+    # 冒充实测）。
+    floor = compared.get("baseline_floor")
+    if floor is None:
+        pairwise = compared.get("baseline_pairwise")
+        if isinstance(pairwise, list):
+            rates = [
+                item["match_rate"]
+                for item in pairwise
+                if isinstance(item, dict)
+                and isinstance(item.get("match_rate"), (int, float))
+                and not isinstance(item.get("match_rate"), bool)
+            ]
+            if rates:
+                floor = min(float(rate) for rate in rates)
+    if floor is not None:
+        metrics["baseline_floor"] = floor
     return succeeded(
         artifacts=[artifact(rel, "golden_compare")],
-        metrics={
-            "precision_pass": passed,
-            "mismatch_count": compared.get("mismatch_count"),
-        },
-        evidence=[{"path": rel, "fields": ["passed", "match_rate", "mismatch_count"]}],
+        metrics=metrics,
+        evidence=[
+            {
+                "path": rel,
+                "fields": ["passed", "match_rate", "mismatch_count", "baseline_floor"],
+            }
+        ],
     )
 
 
@@ -537,11 +569,16 @@ def write_final_report(
 
 
 def _prediction_files(value: Any) -> list[str]:
-    """入：``value`` 预测文件列表、单个路径，或 golden 清单文件的路径。
+    """入：``value`` 预测文件列表、单个路径，或 golden 清单文件的路径；列表项
+    同样可以是清单——底座法把多份基线 golden 以清单列表传入，每份都要按清单
+    展开成预测文件，否则清单文件本体会被当预测文件喂给判读端。
     出：预测文件路径列表；无法解析时为空列表。
     """
     if isinstance(value, list):
-        return [str(v) for v in value]
+        files: list[str] = []
+        for item in value:
+            files.extend(_prediction_files(item))
+        return files
     if not value:
         return []
     path = Path(str(value))
