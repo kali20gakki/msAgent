@@ -3119,6 +3119,50 @@ def test_final_report_renders_non_operator_findings(tmp_path):
     assert "- round-2/hotspots.json" in text
 
 
+def test_final_report_names_absorbed_selected_in_non_operator_round(tmp_path):
+    """【11-08 验证窗裁小刀】close_non_operator 吸收轮点名已选型未做候选：
+    run A round-4 真机样本（select-0011 CausalConv1d 1.41% 刚 succeeded 即
+    close、定性＝analyze 宣告优先＝正形）——选型资产不沉默沉在 hotspots.json，
+    「新 run 可复选」去向进终报；pending 条目不点名、非 non_operator 轮的
+    selected 不掺和（正常弧各段有自己的账）。"""
+    text = _final_report_fixture(
+        tmp_path,
+        hotspots=(
+            (
+                4,
+                {
+                    "round": 4,
+                    "non_operator": True,
+                    "candidates": [
+                        {
+                            "op": "CausalConv1d",
+                            "status": "selected",
+                            "score_pct": 1.41,
+                        },
+                        {"op": "MatMulV3", "status": "pending"},
+                        {"op": "UnscoredOp", "status": "selected"},
+                    ],
+                },
+            ),
+            (
+                2,
+                {
+                    "round": 2,
+                    "non_operator": False,
+                    "candidates": [{"op": "ConcatD", "status": "selected"}],
+                },
+            ),
+        ),
+    )
+    assert "另有已选型未做候选 CausalConv1d（score_pct 1.41）" in text
+    assert "被本轮 close 吸收" in text
+    assert "（未判死，新 run 可复选）" in text
+    assert "另有已选型未做候选 UnscoredOp" in text  # 无分数照点名
+    assert "另有已选型未做候选 MatMulV3" not in text  # pending 不点名
+    assert "另有已选型未做候选 ConcatD" not in text  # 非吸收轮不掺和
+    assert "round-4：归因声明瓶颈非算子类" in text  # 宣告行原样在前
+
+
 def test_final_report_non_operator_section_present_when_nothing_found(tmp_path):
     """【刀⑤】无发现不静默缺段：有归因产物但均未声明→「均未声明」口径；
     零归因产物→「无归因产物」口径（两种「没有」不是一回事）；损坏件不炸

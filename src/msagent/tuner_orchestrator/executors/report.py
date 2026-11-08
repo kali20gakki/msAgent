@@ -525,6 +525,15 @@ def _non_operator_lines(hotspots: list[tuple[int, dict[str, Any]]]) -> list[str]
     「无非算子发现记录」：段落缺席与「查过、没有」在读者眼里是两回事。
     现阶段照实汇编现有键（布尔声明）；C1/C2 的 disposition 字段进场后升级为
     含未选候选的策略层去向建议。
+
+    【被吸收 selected 点名（11-08 验证窗裁小刀、run A round-4 真机样本）】
+    close_non_operator 吸收的轮里可能有 status=selected 的条目——会话流水线
+    遗留派发的选型（run A 实锤：select-0011 CausalConv1d 1.41% 刚 succeeded、
+    analyze 宣告 non_operator 即 close；定性＝宣告优先＝设计正形，但选型资产
+    不该沉默沉在 hotspots.json 里）。该轮逐条点名：close 吸收不是判死（本 run
+    未进 rejected 桶）、新 run 可复选——读终报者据此决定要不要把这块资产带进
+    下一局。分数照录、噪声带判读归读者（run A 样本 1.41% 落噪声带内＝即便
+    延迟一轮也读不出真增益，「延迟一轮」价值不存在系验证窗 DB 直读定谳）。
     """
     lines = ["", "## 未纳入算子路径的发现（各轮 hotspots.json 汇编）", ""]
     found = [number for number, data in hotspots if data.get("non_operator")]
@@ -533,11 +542,23 @@ def _non_operator_lines(hotspots: list[tuple[int, dict[str, Any]]]) -> list[str]
     elif not found:
         lines.append("无非算子发现记录（各轮归因均未声明 non_operator）。")
     else:
-        for number in found:
+        for number, data in hotspots:
+            if not data.get("non_operator"):
+                continue
             lines.append(
                 f"- round-{number}：归因声明瓶颈非算子类"
                 "（超出算子调优射程，移交策略层/部署层处置）"
             )
+            for item in data.get("candidates") or []:
+                if not isinstance(item, dict) or item.get("status") != "selected":
+                    continue
+                op = str(item.get("op") or "?")
+                score = item.get("score_pct")
+                shown = f"{op}（score_pct {score}）" if score is not None else op
+                lines.append(
+                    f"  - 另有已选型未做候选 {shown}：被本轮 close 吸收"
+                    "（未判死，新 run 可复选）"
+                )
     return lines
 
 
