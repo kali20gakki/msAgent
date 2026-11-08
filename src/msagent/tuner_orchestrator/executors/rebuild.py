@@ -354,7 +354,10 @@ class EditFacts:
 
     ``fingerprint`` 与测量执行器盖章用同一个值（同源同算法，见 :func:`edit_facts`）；
     ``tree`` 为编辑落点（轮记录的 tree 或工作树选树的结果）；``touched`` 为触面
-    文件（diff 头的 b/ 侧＋未入 diff 的新增文件）——重建与否按它判；``source``
+    文件（diff 头的 b/ 侧＋未入 diff 的新增文件）——重建与否按它判；``created``
+    为其中的新建文件子集（轮通道与 edit.json 的 ``untracked_not_in_diff`` 同源、
+    工作树通道与 generate_diff 的 untracked 同源；stamp 随账落这个拆分，退役
+    清理按名单删新建件）；``source``
     记录事实来自轮产物（round）还是工作树现抄（worktree）；``unattributed`` 为
     **看得见却归属不了的带改动的仓**（run 目录内有多棵，选树按"不猜"弃选）——
     它非空时重建环拒收而不是按"无编辑"跳过：真有编辑而测量照跑，盖的是旧栈。
@@ -363,6 +366,7 @@ class EditFacts:
     fingerprint: str | None = None
     tree: str = ""
     touched: list[str] = field(default_factory=list)
+    created: list[str] = field(default_factory=list)
     source: str = ""
     unattributed: list[str] = field(default_factory=list)
 
@@ -438,6 +442,7 @@ def edit_facts(deps: ExecutorDeps, round_dir: Path | str) -> EditFacts:
             fingerprint=om.edit_fingerprint(diff, untracked),
             tree=str(edit.get("tree") or ""),
             touched=_diff_touched(diff) + untracked,
+            created=untracked,
             source="round",
         )
     from msagent.tuner_orchestrator.executors import patch as pt
@@ -456,6 +461,7 @@ def edit_facts(deps: ExecutorDeps, round_dir: Path | str) -> EditFacts:
         fingerprint=om.edit_fingerprint(generated.diff, generated.untracked),
         tree=tree,
         touched=_diff_touched(generated.diff) + list(generated.untracked or []),
+        created=list(generated.untracked or []),
         source="worktree",
     )
 
@@ -716,7 +722,11 @@ def ensure_rebuilt(
                 rebuild_class=cls,
                 rebuild_failed_stage="verify_artifacts",
             )
-        artifacts = fresh[:20]
+        # 账本全量（账本完整性刀）：fresh[:20] 截断曾让 retire --purge 只收前
+        # 20 项、整包产物残余留场靠人工（170606 真机读数：20 项照删、数百文件
+        # 残余）。stamp 是账、rebuild.log 的产物行是日志——日志另有 20 条上限
+        # （可读性），两回事
+        artifacts = fresh
         install_path: str | None = None
         env = None
     else:  # cann_builtin / standalone_ascendc：同一条 build.sh --pkg 链
@@ -781,13 +791,21 @@ def ensure_rebuilt(
         "artifacts": [str(item) for item in artifacts],
         "built_at": time.time(),
         "source": facts.source,
+        # 编辑账（账本完整性刀）：提交前死/退役的 run 没有 patch.diff/
+        # edit.json（工作树现抄通道不落轮产物），这三键是它唯一的树账——
+        # retire 据此收走编辑遗留（170606 形状）。touched 含新建件（与
+        # facts 同构），created 是其中的新建子集（退役删件按名单）。老
+        # stamp 无这三键，消费侧按缺席降级、不猜
+        "tree": facts.tree,
+        "touched": list(facts.touched),
+        "created": list(facts.created),
     }
     stamp_path.write_text(
         json.dumps(stamp_payload, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
     lines = ["[done] 产物："]
-    for item in artifacts[:20]:
+    for item in artifacts[:20]:  # 日志只示前 20 条（可读性）；账本在 stamp 记全量
         try:
             lines.append(f"  {item}（mtime {time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(item.stat().st_mtime))}）")
         except OSError:

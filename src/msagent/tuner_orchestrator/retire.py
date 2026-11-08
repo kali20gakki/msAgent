@@ -55,8 +55,10 @@ class _TreeAccount:
     """一棵树上本 run 记过账的改动（``retire_run`` 的扫描中间产物）。
 
     ``recorded`` 为已跟踪改动面的仓库相对路径集（patch 头 ``b/`` 侧 ∪ 未入
-    diff 名单）；``created`` 为新建文件名单（``revert_tree`` 据它逐个删，与
-    live 回退同一条「?? 不可归因、按名单」纪律）；``artifacts`` 为 csrc 链
+    diff 名单 ∪ stamp 自记的 ``touched``）；``created`` 为新建文件名单（轮
+    产物的 ``untracked_not_in_diff`` ∪ stamp 自记的 ``created``；
+    ``revert_tree`` 据它逐个删，与 live 回退同一条「?? 不可归因、按名单」
+    纪律）；``artifacts`` 为 csrc 链
     stamp 记的包内产物（绝对路径 → 该 run 最近一次构建它的 ``built_at``）。
     """
 
@@ -93,15 +95,31 @@ def _claim_stamp(
     run_scoped: list[dict[str, Any]],
     stray: list[str],
 ) -> None:
-    """把一份 ``rebuild_stamp.json`` 记的产物归进账。入参皆就地更新。
+    """把一份 ``rebuild_stamp.json`` 记的产物与编辑账归进账。入参皆就地更新。
 
-    csrc 链产物落包内树（``install_path`` 为空）——归属按轮记录的树优先，
-    轮没记树的（run_test 会话内通道，编辑未提交就停了）按可编辑树前缀配，
-    都配不上进 ``stray`` 只报告不删。其余链路的产物装在 run 目录内的隔离
-    安装目录，随档留底、不占树、不删。
+    stamp 落盘时自带编辑账（``tree``/``touched``/``created``，账本完整性刀）：
+    提交前死/退役的 run 没有 patch.diff/edit.json（工作树现抄通道不落轮产物），
+    这三键是它唯一的树账——170606 形状（csrc 编辑遗留堵下一个 run 的净树门）
+    由此从「守卫必跳、人工兜底」变回「按账收走」。先于链路分支记入，两类链路
+    的编辑都落源码树。老 stamp 无这三键：此源为空，树账仍只从轮产物来，行为
+    与本刀之前一致。
+
+    csrc 链产物落包内树（``install_path`` 为空）——归属按 stamp 自记的树
+    优先（＞``edit_facts`` 解析出的 ``tree_hint``，两者在场时同值），都没记
+    的（老 stamp 无 tree 且轮目录无 patch.diff）按可编辑树前缀配，都配不上
+    进 ``stray`` 只报告不删。其余链路的产物装在 run 目录内的隔离安装目录，
+    随档留底、不占树、不删。
     """
     cls = str(stamp.get("class") or "")
     artifacts = [str(item) for item in stamp.get("artifacts") or []]
+    tree = str(stamp.get("tree") or "") or tree_hint
+    if tree:
+        touched = [str(name) for name in stamp.get("touched") or []]
+        created = [str(name) for name in stamp.get("created") or []]
+        if touched or created:
+            acc = accounts.setdefault(tree, _TreeAccount())
+            acc.recorded.update(touched)
+            acc.created.update(created)
     if cls != rb.CLASS_VLLM_ASCEND_CSRC:
         if stamp.get("install_path"):
             run_scoped.append(
@@ -115,7 +133,7 @@ def _claim_stamp(
         return
     built_at = float(stamp.get("built_at") or 0.0)
     for path in artifacts:
-        host = tree_hint or next((root for root in roots if _is_under(path, root)), "")
+        host = tree or next((root for root in roots if _is_under(path, root)), "")
         if not host:
             # 归属不明＝删了没有账可对（不知是谁的产物），只报告不删、也不进
             # claims（否则 --purge 会绕过「只报告」的承诺）
@@ -133,9 +151,12 @@ def _scan(
 
     出：``(按树的账, csrc 产物全局清点(绝对路径→最近 built_at), 隔离安装 stamp
     报数, 归属不了的产物/stamp 点名)``。只认轮产物（``round-*/tuning/*/rounds/*/
-    ``）——退役清理面对的是已落档的账；工作树现抄通道没记过账的编辑，机器无从
-    与别人的现场区分，不猜、不碰（它若留了 stamp，产物面仍按 stamp 收）。
-    ``patch.diff`` 在场才进树账：它是「这轮确实记过账」的凭证，缺席即无账可退。
+    ``）——退役清理面对的是已落档的账。树账两源：轮产物 ``patch.diff``
+    （提交通道的凭证，在场才解析 ``edit_facts``）＋ stamp 自记的
+    ``tree``/``touched``/``created``（账本完整性刀——工作树现抄通道虽不落轮
+    产物，重建过就有 stamp、编辑账随 stamp 持久；提交前死/退役的 run 由此
+    也有账可退，170606 形状）。老 stamp 无这三键则第二源为空，行为与刀前
+    一致。两源对同一棵树都记账时同轮覆盖合并（set 并集，不冲突）。
     """
     accounts: dict[str, _TreeAccount] = {}
     claims: dict[str, float] = {}

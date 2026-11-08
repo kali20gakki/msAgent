@@ -111,8 +111,15 @@ def _seed_stamp(
     artifacts: list[Path],
     built_at: float,
     install_path: str | None = None,
+    tree: Path | None = None,
+    touched: list[str] | None = None,
+    created: list[str] | None = None,
 ) -> None:
-    """落一份 rebuild_stamp（产物面的账）。"""
+    """落一份 rebuild_stamp（产物面的账＋可选的编辑账三键）。
+
+    ``tree``/``touched``/``created``＝账本完整性刀后 stamp 自带的编辑账：
+    工作树现抄通道（无 patch.diff/edit.json 落轮产物）的 run 只有这个树账。
+    """
     payload = {
         "fingerprint": "fp",
         "class": cls,
@@ -122,6 +129,12 @@ def _seed_stamp(
         "artifacts": [str(item) for item in artifacts],
         "built_at": built_at,
     }
+    if tree is not None:
+        payload["tree"] = str(tree)
+    if touched is not None:
+        payload["touched"] = list(touched)
+    if created is not None:
+        payload["created"] = list(created)
     (Path(rounds_dir) / "rebuild_stamp.json").write_text(
         json.dumps(payload, ensure_ascii=False), encoding="utf-8"
     )
@@ -217,6 +230,62 @@ def test_retire_without_any_records_is_an_honest_noop(run_dir):
         assert report["artifacts"] == []
         assert report["stray"] == []
         assert len(_events(run_dir, "run_retired")) == 1
+    finally:
+        store.close()
+
+
+def test_retire_stamp_carried_edit_account_reverts_pre_submit_edits(repo, run_dir):
+    """170606 形状（账本完整性刀的靶场）：工作树现抄通道的编辑没落轮产物
+    （无 patch.diff/edit.json——编辑未提交 run 就死/退役了），但重建过、stamp
+    在——stamp 自带的编辑账（tree/touched/created）让退役清理仍按账收走，
+    不再是「守卫必跳、人工兜底」。守卫照常拦账外改动；新建件按 created 名单
+    删；touched 记的是与 facts 同构的合并面（含新建件），如实照录。"""
+    rounds = run_dir / "round-1" / "tuning" / "OPX" / "rounds" / "1"
+    rounds.mkdir(parents=True)
+    artifact = repo / "build" / "gen_demo.so"
+    artifact.parent.mkdir(exist_ok=True)
+    artifact.write_text("x", encoding="utf-8")
+    os.utime(artifact, (1000.0, 1000.0))
+    _seed_stamp(
+        rounds,
+        cls=CLASS_VLLM_ASCEND_CSRC,
+        artifacts=[artifact],
+        built_at=5000.0,
+        tree=repo,
+        touched=["csrc/kernel.h", "gen_new.py"],
+        created=["gen_new.py"],
+    )
+    (repo / "csrc" / "kernel.h").write_text("int patched = 2;\n", encoding="utf-8")
+    (repo / "gen_new.py").write_text("n = 1\n", encoding="utf-8")
+    (repo / "foreign.py").write_text("f = 1\n", encoding="utf-8")
+
+    store = StateStore(run_dir, run_dir.name)
+    try:
+        first = retire_run(store, run_dir, deps=ExecutorDeps(run_dir=run_dir))
+        # 守卫照常：账外已跟踪改动在场即跳过整树、逐条点名（有 stamp 树账
+        # 不等于可以带着别人的现场整树洗）
+        assert len(first["trees"]) == 1
+        row = first["trees"][0]
+        assert row["action"] == "skipped_foreign"
+        assert row["foreign"] == ["foreign.py"]
+        assert (
+            (repo / "csrc" / "kernel.h").read_text(encoding="utf-8")
+            == "int patched = 2;\n"
+        )
+
+        # 账外撤走后重跑：stamp 的编辑账生效——编辑复原、新建件按名单删、
+        # 产物按 mtime 分界 purge
+        _git(repo, "checkout", "--", "foreign.py")
+        second = retire_run(
+            store, run_dir, purge=True, deps=ExecutorDeps(run_dir=run_dir)
+        )
+        assert second["trees"][0]["action"] == "reverted"
+        assert (
+            (repo / "csrc" / "kernel.h").read_text(encoding="utf-8") == "int base = 1;\n"
+        )
+        assert not (repo / "gen_new.py").exists()
+        assert not artifact.exists()
+        assert pt.tree_status(ExecutorDeps(run_dir=run_dir), repo).modified == []
     finally:
         store.close()
 

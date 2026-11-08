@@ -100,6 +100,7 @@ class BuildScripts(FakeScripts):
         align_raw: str | None = None,
         align_docs: dict[str, Any] | None = None,
         eff_ledger: list[str] | None = None,
+        csrc_products: int = 1,
     ) -> None:
         super().__init__(behaviors or {})
         self.build_ok = build_ok
@@ -109,6 +110,7 @@ class BuildScripts(FakeScripts):
         self.align_raw = align_raw
         self.align_docs = align_docs or {}
         self.eff_ledger = eff_ledger
+        self.csrc_products = csrc_products
         self.envs: list[dict[str, str] | None] = []
         self.build_calls: list[list[str]] = []
         self.install_calls: list[list[str]] = []
@@ -189,18 +191,23 @@ class BuildScripts(FakeScripts):
             self.build_calls.append(command)
             if not self.build_ok:
                 return 2, "", "make: *** [kernel] Error 1"
-            fresh = (
+            base = (
                 Path(cwd)
                 / "vllm_ascend"
                 / "_cann_ops_custom"
                 / "vendors"
                 / "custom_transformer"
                 / OP
-                / f"kernel_{OP}.so"
             )
-            fresh.parent.mkdir(parents=True, exist_ok=True)
-            fresh.write_text("so", encoding="utf-8")
-            _stamp_future(fresh)
+            base.mkdir(parents=True, exist_ok=True)
+            # csrc_products＞1 时多铺几件（路径都含算子名）：钉「stamp 记全量
+            # 产物」的账本完整性面——fresh[:20] 截断年代 25 件只记账 20 件
+            products = [base / f"kernel_{OP}.so"] + [
+                base / f"gen_extra_{i}.o" for i in range(self.csrc_products - 1)
+            ]
+            for fresh in products:
+                fresh.write_text("so", encoding="utf-8")
+                _stamp_future(fresh)
             return 0, "built", ""
         if command[0] == "git":
             return self._fake_git(command)
@@ -470,6 +477,59 @@ def test_csrc_edit_is_rebuilt_without_injection(tmp_path):
     assert measure_env is not None
     assert "ASCEND_CUSTOM_OPP_PATH" not in measure_env  # 包内产物不注入
     assert measure_env["ASCEND_RT_VISIBLE_DEVICES"] == "0"
+
+
+def test_stamp_ledgers_every_artifact_and_carries_the_edit_account(tmp_path):
+    """stamp 是账不是日志（账本完整性刀）。产物面：记全量——``fresh[:20]``
+    截断年代 25 件只记账 20 件，retire ``--purge`` 按 stamp 收账收不干净
+    （170606 真机读数：20 项照删、数百文件残余靠人工 rm）。编辑面：
+    ``tree``/``touched``/``created`` 三键随 stamp 持久——提交前死/退役的
+    run 没有 patch.diff/edit.json，这三键是它唯一的树账。rebuild.log 的
+    产物行另持 20 条上限（可读性），账与日志两回事。
+    """
+    tree = _csrc_tree(tmp_path)
+    deps = make_deps(tmp_path, BuildScripts(csrc_products=25))
+    _seed_resolved(deps.run_dir, root=tree)
+    _seed_scope(deps.run_dir, tree=tree)
+    rd = _seed_round(deps.run_dir, tree=tree, touched="csrc/kernel_demo.cc")
+
+    result = _run_accuracy(deps, tree=tree)
+
+    assert result.ok, result.error
+    stamp = json.loads((rd / "rebuild_stamp.json").read_text(encoding="utf-8"))
+    assert len(stamp["artifacts"]) == 25  # 全量记账：截断年代这里只有 20
+    assert stamp["tree"] == str(tree)
+    assert stamp["touched"] == ["csrc/kernel_demo.cc"]
+    assert stamp["created"] == []  # round 通道：untracked_not_in_diff 空单
+
+
+def test_stamp_carries_created_files_for_the_worktree_channel(tmp_path):
+    """工作树现抄通道（run_test 会话内、编辑未提交）的编辑账也随 stamp 持久：
+    ``touched`` 是合并面（含新建件）、``created`` 是其中的新建子集——retire
+    据此放行已跟踪改动、按名单删新建件。该通道没有 edit.json，stamp 三键是
+    它唯一的树账（170606 形状：csrc 编辑遗留堵下一个 run 的净树门）。
+    """
+    tree = _csrc_tree(tmp_path)
+    deps = make_deps(tmp_path, BuildScripts())
+    _seed_resolved(deps.run_dir, root=tree)
+    facts = rb.EditFacts(
+        fingerprint="fp-ledger",
+        tree=str(tree),
+        touched=["csrc/kernel_demo.cc", "csrc/new_gen.py"],
+        created=["csrc/new_gen.py"],
+        source="worktree",
+    )
+    rd = deps.run_dir / "round-1" / "tuning" / OP / "rounds" / "1"
+    rd.mkdir(parents=True)
+
+    outcome = rb.ensure_rebuilt(deps, rd, facts=facts, op=OP)
+
+    assert outcome.ok, outcome.error
+    stamp = json.loads((rd / "rebuild_stamp.json").read_text(encoding="utf-8"))
+    assert stamp["source"] == "worktree"
+    assert stamp["tree"] == str(tree)
+    assert stamp["touched"] == ["csrc/kernel_demo.cc", "csrc/new_gen.py"]
+    assert stamp["created"] == ["csrc/new_gen.py"]
 
 
 def test_standalone_project_is_classified_by_tree_form(tmp_path):
