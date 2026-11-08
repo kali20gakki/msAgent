@@ -698,6 +698,115 @@ def test_triton_compiled_form_keeps_three_layer_evidence(tmp_path, repo, monkeyp
     assert payload["effective_verified"] is True
 
 
+def test_csrc_python_form_dispatches_verification_like_python_layer(tmp_path, repo):
+    """csrc 类别×纯 .py 载体（真机 1.95 round-3 ConcatD 实锤、11-08 刀）：
+    声明 dsl=ascendc 不锁载体——**部署步序仍按类别走**（build_aclnn 照做），
+    **生效证据面按形态走**（两键合取、maps 层结构性不适用），声明不一致进
+    note 交回执勘误。产物过同一把 schema 尺（尺按 verify_form 分派）。
+    """
+    deps, service = _auto_deps(tmp_path, repo)
+    write_fixtures(deps.run_dir, repo, source="vllm-ascend", dsl="ascendc")
+    result = run_execute(deps)
+    assert result.ok, result.error
+    assert service.start_count == 1
+    payload = json.loads(
+        (deps.run_dir / "round-1" / "redeploy_result.json").read_text(encoding="utf-8")
+    )
+    assert payload["redeploy_class"] == rd.CLASS_VLLM_ASCEND_CSRC
+    assert payload["verify_form"] == "python_layer"
+    assert payload["effective_verified"] is True
+    assert payload["verification"] == {
+        "binary_mtime_ok": True,
+        "maps_path_ok": False,
+        "no_jit_fallback": True,
+    }
+    assert result.metrics["verify_form"] == "python_layer"
+    log = (deps.run_dir / "round-1" / "redeploy.log").read_text(encoding="utf-8")
+    assert "声明 dsl=ascendc 与实际 .py 载体不一致" in log, (
+        "声明与载体不一致要写明并指回执勘误，不能静默按声明验"
+    )
+    assert "后重启服务（实际改动纯 .py 无编译产物" in payload["rollback_path"], (
+        "回退路径文案随形态走：纯 .py 载体不该指人去重编"
+    )
+    from msagent.tuner_orchestrator.state.schema import validate_redeploy_result
+
+    errors, _ = validate_redeploy_result(
+        payload, path="round-1/redeploy_result.json", round_no=1
+    )
+    assert errors == []
+
+
+def test_csrc_compiled_form_keeps_three_layer_evidence(tmp_path, repo, monkeypatch):
+    """csrc 树改动带真载体（csrc/ 域 .cc 源码，混 .py 改动同判）：形态判
+    compiled、证据面仍是三层——maps 与仓内构建扫描照旧参与合取。分派不是
+    放水：真 csrc 编辑的主路径不受本刀影响。
+    """
+    (repo / "csrc").mkdir()
+    (repo / "csrc" / "op_host.cc").write_text(
+        "int run() { return 1; }\n", encoding="utf-8"
+    )
+    _git(repo, "add", "csrc/op_host.cc")
+    _git(repo, "commit", "-qm", "cc base", "--", "csrc/op_host.cc")
+    (repo / "csrc" / "op_host.cc").write_text(
+        "int run() { return 2; }\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(rd, "_maps_contains", lambda pid, subs: (True, "fake maps"))
+    monkeypatch.setattr(
+        rd, "_fresh_files", lambda roots, op, ts: [Path("/repo/build/demo_kernel.so")]
+    )
+    deps, _ = _auto_deps(tmp_path, repo)
+    write_fixtures(deps.run_dir, repo, source="vllm-ascend", dsl="ascendc")
+    result = run_execute(deps)
+    assert result.ok, result.error
+    payload = json.loads(
+        (deps.run_dir / "round-1" / "redeploy_result.json").read_text(encoding="utf-8")
+    )
+    assert payload["redeploy_class"] == rd.CLASS_VLLM_ASCEND_CSRC
+    assert payload["verify_form"] == "compiled"
+    assert payload["verification"]["maps_path_ok"] is True
+    assert payload["effective_verified"] is True
+
+
+def test_csrc_python_form_ignores_untracked_build_junk(tmp_path, repo):
+    """untracked 的 .so 多为本地构建残渣（build/ 未被 .gitignore 时 git
+    status 会列出）——不作 csrc 载体：纯 .py 编辑被残渣翻回 compiled 形态
+    就复发了 ConcatD 病形，且与 rollback 面（只扫已跟踪改动）同 diff 异判。
+    """
+    (repo / "build").mkdir()
+    (repo / "build" / "demo_kernel.so").write_bytes(b"\x00\x01")
+    deps, _ = _auto_deps(tmp_path, repo)
+    write_fixtures(deps.run_dir, repo, source="vllm-ascend", dsl="ascendc")
+    result = run_execute(deps)
+    assert result.ok, result.error
+    payload = json.loads(
+        (deps.run_dir / "round-1" / "redeploy_result.json").read_text(encoding="utf-8")
+    )
+    assert payload["verify_form"] == "python_layer"
+
+
+def test_csrc_compiled_form_counts_untracked_new_source(tmp_path, repo, monkeypatch):
+    """agent 新建的 csrc 源文件（untracked）是真载体——编译步会把它编进
+    去，compiled 形态的三层证据面都要在（untracked 不全是残渣，源码面要认）。
+    """
+    (repo / "csrc").mkdir()
+    (repo / "csrc" / "new_kernel.cc").write_text(
+        "int k() { return 1; }\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(rd, "_maps_contains", lambda pid, subs: (True, "fake maps"))
+    monkeypatch.setattr(
+        rd, "_fresh_files", lambda roots, op, ts: [Path("/repo/build/demo_kernel.so")]
+    )
+    deps, _ = _auto_deps(tmp_path, repo)
+    write_fixtures(deps.run_dir, repo, source="vllm-ascend", dsl="ascendc")
+    result = run_execute(deps)
+    assert result.ok, result.error
+    payload = json.loads(
+        (deps.run_dir / "round-1" / "redeploy_result.json").read_text(encoding="utf-8")
+    )
+    assert payload["verify_form"] == "compiled"
+    assert payload["effective_verified"] is True
+
+
 # ---------------------------------------------------------------- 观测小件
 
 

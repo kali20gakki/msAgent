@@ -851,6 +851,29 @@ def test_redeploy_result_verify_form_dispatches_for_triton_python_carrier():
     assert errors == []
 
 
+def test_redeploy_result_verify_form_dispatches_for_csrc_python_carrier():
+    """csrc 类别×python 形态（真机 1.95 round-3 ConcatD 实锤、11-08 刀）：
+    ``verify_form=python_layer`` 给出即按形态分派合成键集——maps 照记 False
+    不参与合取，类别字段是 vllm_ascend_csrc 也不拦（形态优先，写读同判据、
+    单源在形态字段）。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    errors, _ = schema.validate_redeploy_result(
+        _redeploy_payload(
+            redeploy_class="vllm_ascend_csrc",
+            verify_form="python_layer",
+            verification={
+                "binary_mtime_ok": True,
+                "maps_path_ok": False,
+                "no_jit_fallback": True,
+            },
+        ),
+        path="round-3/redeploy_result.json",
+        round_no=3,
+    )
+    assert errors == []
+
+
 def test_redeploy_result_compiled_form_overrides_python_layer_class():
     """形态优先于类别：``verify_form=compiled`` 时即便 ``redeploy_class`` 是
     python_layer 也按三键合取——maps=False 的产物被拒（该形态下有编译载体、

@@ -102,6 +102,28 @@ _HEALTH_TIMEOUT_SEC = 900.0
 # 冒烟请求的上限：清缓存后的首轮请求会触发 JIT 编译，比常规请求慢得多
 _SMOKE_TIMEOUT_SEC = 300.0
 
+# csrc 链源码后缀（AscendC/C++ 域）——形态分派 csrc 支的载体事实的源码面。
+# 编译产物面不在此列（判据与理由见 _csrc_carrier docstring）
+_CSRC_SOURCE_SUFFIXES = (".cc", ".cpp", ".cxx", ".c", ".h", ".hpp", ".cu", ".cuh")
+
+
+def _csrc_carrier(name: str) -> bool:
+    """出：改动名是否落在 csrc 链的源码面（csrc/ 路径域或 C++ 源后缀）。
+
+    编译产物后缀（.so/.o…）不在此判：untracked 的产物多为本地构建残渣
+    （build/ 未被 .gitignore 时 git status 会列出），当载体会把纯 .py 编辑
+    误判回 compiled 形态、与 rollback 面（只扫已跟踪改动）同 diff 异判；
+    已跟踪改动里的产物后缀在 execute 里就地并入（那才是 diff 真带编译
+    产物——triton 提交缓存件同款形态）。
+    """
+    norm = str(name).replace("\\", "/")
+    suffix = Path(norm).suffix.lower()
+    return (
+        norm.startswith("csrc/")
+        or "/csrc/" in norm
+        or suffix in _CSRC_SOURCE_SUFFIXES
+    )
+
 
 def classify(source: Any, dsl: Any) -> tuple[str, str]:
     """按 selected 候选的 source/dsl 定回灌类别。
@@ -112,7 +134,9 @@ def classify(source: Any, dsl: Any) -> tuple[str, str]:
     两字段语义不同，矩阵按各自己的语义排：
 
     * ``dsl`` 是**改面工具链承诺**（proposal 选中执行器的字段语义：选中即承诺
-      用哪条工具链改，编译与回灌路径都据它走），决定回灌走哪条链路；
+      用哪条工具链改，编译与回灌路径都据它走），决定回灌走哪条链路——部署步
+      序按它走、验证形态不按它走（真机 ConcatD 实锤：声明 ascendc×实际纯 .py
+      改动，证据面按树面载体分派，见 execute 的 python_form 与 _csrc_carrier）；
     * ``source`` 是**算子定义所在**（归因事实），决定编译目标与授权面，但不
       锁死改面方言——CANN 算子库里的算子同样可以有 torch/triton 层的改法
       （真机 1.95 round-6 Cast 工件即 source=cann×dsl=torch 且带 source_path：
@@ -663,13 +687,29 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 判据＝类别声明 × 树面事实：python_layer 类别即声明 .py 载体（c1 裁定
     # 原样保留）；triton 的类别声明不含载体形态，按已跟踪改动有无编译产物
     # 后缀判（与 rollback 形态判定同一份 COMPILED_SUFFIXES 口径——回退面、
-    # 回灌面同判据）；csrc 的载体即编译产物，恒编译形态。带编译载体则三层
-    # 照旧——分派不是放水，有 .so 就有 maps 证据面
+    # 回灌面同判据）。csrc 支 11-05 时按「声明即载体」假设恒走 compiled——
+    # 真机 1.95 round-3 ConcatD 证伪（声明 dsl=ascendc、实际改动纯 .py：
+    # gdn.py＋patch_qwen3_5.py）：同一棵树同一个 diff，rollback 面按树事实判
+    # python 形态、本面按声明判 compiled——binary 层扫不到新产物＋maps 层结构
+    # 性测不到，45.6% op 级正增益候选被结构性零证据合取成"未生效"、整轮烧掉。
+    # 修正＝csrc 支同样按树面载体事实判（csrc/ 路径域∪C++ 源后缀∪已跟踪改动
+    # 的编译产物，见 _csrc_carrier），声明与载体不一致按载体走、声明面进 note
+    # 交回执勘误（27B round-6 Cast 的 source×dsl 交叉合法同一条事实优先哲学）。
+    # 带编译载体则三层照旧——分派不是放水，有 .so 就有 maps 证据面
     compiled_present = any(
         Path(name).suffix.lower() in pt.COMPILED_SUFFIXES for name in status.modified
     )
-    python_form = cls == CLASS_PYTHON_LAYER or (
-        cls == CLASS_TRITON_KERNEL and not compiled_present
+    csrc_carrier_present = (
+        any(
+            Path(name).suffix.lower() in pt.COMPILED_SUFFIXES or _csrc_carrier(name)
+            for name in status.modified
+        )
+        or any(_csrc_carrier(name) for name in status.untracked)
+    )
+    python_form = (
+        cls == CLASS_PYTHON_LAYER
+        or (cls == CLASS_TRITON_KERNEL and not compiled_present)
+        or (cls == CLASS_VLLM_ASCEND_CSRC and not csrc_carrier_present)
     )
     verify_form = "python_layer" if python_form else "compiled"
 
@@ -780,6 +820,14 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 "条目扫描对该形态不适用——缓存路径按 kernel 函数名落盘、扫描按算"
                 "子名过滤，冒烟单请求也不保证触到该 kernel，结构性扫不到＝零证据"
             )
+        elif cls == CLASS_VLLM_ASCEND_CSRC:
+            notes.append(
+                "csrc 类别但树面改动无 csrc 载体（纯 .py，python 形态）：以服务"
+                f"进程为回灌后新起为该层证据（old_pid={old_pid} → new_pid="
+                f"{handle.pid}）；提案声明 dsl=ascendc 与实际 .py 载体不一致——"
+                "本次按载体形态验证（不猜声明），声明面请在收口回执里勘误；编译"
+                "步照类别保留（增量判无改动即快速通过，不构成负担）"
+            )
         else:
             notes.append(
                 "python 层无编译产物：以服务进程为回灌后新起为该层证据"
@@ -857,6 +905,13 @@ def execute(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         CLASS_TRITON_KERNEL: f"git -C {repo} checkout -- . 后重启服务（首轮重新 JIT 编译）",
         CLASS_VLLM_ASCEND_CSRC: f"git -C {repo} checkout -- . 后重编（csrc/build_aclnn.sh）并重启服务",
     }.get(cls, "见 ascend-op-rebuild 关键纪律（隔离安装删目录 / 全局安装恢复备份）")
+    if cls == CLASS_VLLM_ASCEND_CSRC and python_form:
+        # 声明 csrc 而载体纯 .py：回退不需要重编（rollback 面按树事实判、与
+        # 本面同判据）——文案随形态走，别把人指去不必要的重编
+        rollback_path = (
+            f"git -C {repo} checkout -- . 后重启服务（实际改动纯 .py 无编译产物、"
+            "无需重编；声明 dsl=ascendc 与载体不一致，回执请勘误声明面）"
+        )
     payload = {
         "round": round_no,
         "applied": True,
