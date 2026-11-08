@@ -1692,6 +1692,39 @@ def test_loop_blocks_after_repeated_failures(tmp_path):
         coordinator.close()
 
 
+def test_unblocked_retry_gets_a_fresh_failure_account(tmp_path):
+    """解除后的重试拿新账：不被跨解除的旧失败当场再熔断（真机 r11 形，11-08 件1）。
+
+    旧计数跨 --unblock 累计：熔断（3 败）→ 解除 → 重试一败即第 4 败当场再熔断，
+    零 agent 会话——量具修复环（#51/#53 窗的停派递修法）结构性轮不到开。新账
+    下重试要再烧满 ``MAX_KIND_FAILURES`` 才回阻塞，修复环有机会在两连败时接管。
+    """
+    coordinator = make_coordinator(tmp_path, service=FakeService(healthy=False))
+    try:
+        first = coordinator.run(max_ticks=20)
+        assert first.stop_reason == "blocked"
+
+        def _service_failures() -> int:
+            return len(
+                [
+                    row
+                    for row in coordinator.store.tasks_by_state("failed")
+                    if row["kind"] == "service.start"
+                ]
+            )
+
+        assert _service_failures() == MAX_KIND_FAILURES
+        coordinator.unblock(detail="命令行解除")
+        second = coordinator.run(max_ticks=20)
+        assert second.stop_reason == "blocked", "病因未除（服务仍坏）最终仍须回人工"
+        assert _service_failures() == 2 * MAX_KIND_FAILURES, (
+            "解除后的重试按新账烧满才会再熔断，而不是一败即续旧账再熔断"
+        )
+        assert coordinator.store.events(event_type="run_unblocked")
+    finally:
+        coordinator.close()
+
+
 def test_loop_stalls_when_no_task_and_no_exit(tmp_path):
     """既无任务可派、出口条件也不满足时判停滞，而非无声空转耗尽预算。"""
     coordinator = make_coordinator(tmp_path, params={"intent": {"mode": "full_loop"}})
@@ -4816,7 +4849,7 @@ def _seed_failed(store: Any, kind: str, phase: str, stamps: list[str]) -> None:
         store._conn.execute(
             "INSERT INTO tasks (task_id, run_id, phase, round_no, kind, state,"
             " created_at, finished_at) VALUES (?,?,?,?,?,'failed',?,?)",
-            (f"seed-{kind}-{index}", store.run_id, phase, 1, kind, stamp, stamp),
+            (f"seed-{kind}-{index}-{stamp}", store.run_id, phase, 1, kind, stamp, stamp),
         )
     store._conn.commit()
 
@@ -4903,6 +4936,116 @@ def test_code_change_is_recorded_as_an_event(tmp_path):
         payload = events[0]["payload"]
         assert payload["code_id"] != "unknown"
         assert payload["failures_counted_since"]
+    finally:
+        coordinator.close()
+
+
+# ------------------------------------------------- 失败计数按解除阻塞分段
+
+
+def _seed_unblocked(store: Any, ts: str) -> None:
+    """入：``store`` 控制态、``ts`` 解除时刻。出：无（直插 ``run_unblocked`` 事件行）。
+
+    绕过 ``coordinator.unblock`` 直插：这里要造的是**解除时点之后的账**，分界
+    语义只关心事件 ts，不必先搭一个阻塞现场。
+    """
+    store._conn.execute(
+        "INSERT INTO events (run_id, ts, type, phase, round_no, payload_json)"
+        " VALUES (?,?,?,?,1,'{}')",
+        (store.run_id, ts, "run_unblocked", ""),
+    )
+    store._conn.commit()
+
+
+def test_old_failures_are_not_counted_after_unblock(tmp_path):
+    """解除阻塞即失败账分界点：之前的旧失败不压在重试头上。
+
+    真机 r11 实锤（11-08 件1）：DT_DOUBLE 量具病熔断（计数 3）后 --unblock
+    恢复，原样重试一次即第 4 败当场再熔断、零 agent 会话——量具修复环
+    （#51/#53 窗的停派递修法）被旧计数结构性挡在门外。解除后计数重起，
+    重试的失败才进新账。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        _seed_failed(
+            coordinator.store,
+            "op.baseline",
+            pm.OPERATOR_TUNING,
+            ["2099-01-01T00:00:00+00:00", "2099-01-02T00:00:00+00:00"],
+        )
+        assert (
+            coordinator._repeated_failures(pm.OPERATOR_TUNING, 1, "op.baseline") == 2
+        ), "分界点尚未存在时照常计数"
+        _seed_unblocked(coordinator.store, "2099-06-01T00:00:00+00:00")
+        counted = coordinator._repeated_failures(pm.OPERATOR_TUNING, 1, "op.baseline")
+        assert counted == 0, "解除时刻之前的失败应被赦免"
+        _seed_failed(
+            coordinator.store,
+            "op.baseline",
+            pm.OPERATOR_TUNING,
+            ["2099-07-01T00:00:00+00:00"],
+        )
+        counted = coordinator._repeated_failures(pm.OPERATOR_TUNING, 1, "op.baseline")
+        assert counted == 1, "解除之后的失败照常进新账——兜底不被掏空"
+    finally:
+        coordinator.close()
+
+
+def test_unblock_boundary_yields_to_a_later_code_boundary(tmp_path):
+    """两条分界取较晚者：解除之后又换了代码，代码分界接管起算。
+
+    解除断点不该把边界**回退**到更早——代码分界赦免的旧账不能被一个更早的
+    解除时刻重新拉回计数。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        # 解除时刻（2020）早于本进程的代码分界（构造时落下的 now）：边界应仍由
+        # 代码分界说了算
+        _seed_unblocked(coordinator.store, "2020-01-01T00:00:00+00:00")
+        _seed_failed(
+            coordinator.store,
+            "op.baseline",
+            pm.OPERATOR_TUNING,
+            ["2020-06-01T00:00:00+00:00"],
+        )
+        counted = coordinator._repeated_failures(pm.OPERATOR_TUNING, 1, "op.baseline")
+        assert counted == 0, "更晚的代码分界继续赦免旧账，解除断点不回退边界"
+    finally:
+        coordinator.close()
+
+
+def test_unblock_records_the_boundary_event(tmp_path):
+    """真解除落 ``run_unblocked`` 事件——分界点的审计锚，排障时答「何时解的」。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.advance(
+            pm.Decision(
+                target=pm.BLOCKED,
+                reason="blocked_test",
+                blocked_reason="BLOCKED_RECONCILE",
+                detail="测试阻塞",
+            )
+        )
+        assert coordinator.machine.is_blocked
+        coordinator.unblock(detail="命令行解除")
+        events = coordinator.store.events(event_type="run_unblocked")
+        assert len(events) == 1
+        assert events[0]["payload"]["detail"] == "命令行解除"
+        assert events[0]["ts"], "分界点靠事件 ts 起算，空 ts 等于没有分界"
+    finally:
+        coordinator.close()
+
+
+def test_unblock_without_a_real_block_writes_no_boundary(tmp_path):
+    """非阻塞态的 unblock 是幂等空操作——不落分界点。
+
+    否则任何一次顺手调用都能把失败账清零，熔断护栏形同虚设。
+    """
+    coordinator = make_coordinator(tmp_path)
+    try:
+        assert not coordinator.machine.is_blocked
+        coordinator.unblock(detail="空操作")
+        assert coordinator.store.events(event_type="run_unblocked") == []
     finally:
         coordinator.close()
 

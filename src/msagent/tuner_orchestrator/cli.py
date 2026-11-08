@@ -159,7 +159,11 @@ def add_tuner_parser(subparsers: Any) -> None:
     resume_parser.add_argument(
         "--unblock",
         action="store_true",
-        help="解除阻塞态后继续（仅在已排除阻塞原因后使用）",
+        help=(
+            "解除阻塞态后继续（仅在已排除阻塞原因后使用）。解除即失败账分界点："
+            "熔断计数自此重起——人工断言条件已变，旧失败不压新条件头上；量具类"
+            "失败重试中同量具两连败会先停派并把修法递给 agent 会话"
+        ),
     )
     resume_parser.add_argument(
         "--accept-artifact",
@@ -986,7 +990,10 @@ def _resume(args: argparse.Namespace) -> int:
     入：``args`` resume 子命令参数。出：退出码。
 
     恢复前由协调器的校准环节清理残留（死任务、过期租约、孤儿服务）。``--unblock``
-    用于已排除阻塞原因后解除阻塞态，回到被阻塞的阶段继续，而非从头开始。
+    用于已排除阻塞原因后解除阻塞态，回到被阻塞的阶段继续，而非从头开始。解除
+    同时是失败账分界点（``run_unblocked`` 事件）：熔断计数自解除时刻重起——
+    旧失败不压在人工断言已变的新条件头上；同量具两连败会先开窗停派、把修法
+    递给 agent 会话，修不好烧满新账才再熔断。
     """
     run_dir = Path(args.run_dir)
     store = _open_store(run_dir)
@@ -1027,6 +1034,16 @@ def _resume(args: argparse.Namespace) -> int:
             # 粘性实证：115 的 resume 脚本恰好焊死了 --unblock 才没停摆）
             coordinator.unblock(detail="命令行解除")
             console.print_warning(f"已解除阻塞，回到 {coordinator.machine.phase}")
+        elif args.unblock and (coordinator.store.get_run() or {}).get("stop_reason") == "blocked":
+            # 熔断类停止（kind 失败上限，_dispatch_planned 的 stop 路径）不进
+            # 机器 BLOCKED，只记 run 级 stop_reason——此前 --unblock 在这层被
+            # 整体忽略（旗标只在 machine.is_blocked 分支里被读）。真机 r11 实锤
+            # 即此形：resume --unblock 发车，失败计数却跨解除累计 3→4，首个
+            # 重试当场再熔断。--unblock 在这层同样是「人工断言已排除」，走同一
+            # 个 coordinator.unblock：清 run 停止原因＋落 run_unblocked 分界点
+            # （失败账自此刻重起，见 _repeated_failures）
+            coordinator.unblock(detail="命令行解除")
+            console.print_warning("已按解除续跑：失败计数自此刻重起")
         console.print(
             f"从 {coordinator.machine.phase}（第 {coordinator.machine.round_no} 轮）继续"
         )

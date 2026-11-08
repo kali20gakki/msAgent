@@ -1060,6 +1060,12 @@ class Coordinator:
 
         **只数当前这份代码产生的失败**：代码换过时分界点之前的失败不计入（见
         :meth:`_observe_code_identity`）。没有分界点时数全部——这是降级方向。
+
+        **只数最近一次解除阻塞之后的失败**（11-08 件1）：``--unblock`` 是人工
+        断言「阻塞条件已变」，与代码分界同一条纪律——旧失败不该压在重试头上。
+        真机 r11 实锤：计数跨 unblock 累计 3→4，解除后第一次重试当场再熔断、
+        零 agent 会话，量具修复环（#51/#53 窗）结构性轮不到开。两条分界取
+        较晚者（``_failure_account_since``）。
         """
         from msagent.tuner_orchestrator.state import codeid
 
@@ -1070,7 +1076,37 @@ class Coordinator:
             and int(row.get("round_no") or 0) == round_no
             and row.get("kind") == kind
         ]
-        return len(codeid.rows_since(rows, str(self._code.get("since") or "")))
+        return len(codeid.rows_since(rows, self._failure_account_since()))
+
+    def _failure_account_since(self) -> str:
+        """出：失败计数起算时刻——代码分界与最近一次 ``run_unblocked`` 的较晚者。
+
+        解除断点读事件 ts。它与任务行 ``finished_at`` 出自同一进程 lineage 的
+        UTC ISO 时钟，没有 codeid 注释里那种跨进程对时问题；解析不了的断点
+        不认——宁多算不赦免，与 ``codeid.rows_since`` 的严侧同向。
+        """
+        from datetime import datetime
+
+        boundary = str(self._code.get("since") or "")
+        for row in self.store.events(event_type="run_unblocked"):
+            ts = str(row.get("ts") or "")
+            if not ts:
+                continue
+            try:
+                later = datetime.fromisoformat(ts)
+            except ValueError:
+                continue
+            if not boundary:
+                boundary = ts
+                continue
+            try:
+                current = datetime.fromisoformat(boundary)
+            except ValueError:
+                boundary = ts
+                continue
+            if later > current:
+                boundary = ts
+        return boundary
 
     def _op_can_advance(self, round_no: int) -> bool:
         """入：``round_no`` 轮号。出：算子子状态机此刻还能不能迁移。
@@ -1609,7 +1645,9 @@ class Coordinator:
                     outcome.stop_reason = "blocked"
                     outcome.detail = (
                         f"{task.kind} 在 {context.phase} 第 {context.round_no} 轮"
-                        f"已失败 {repeated} 次：{result.error}"
+                        f"已失败 {repeated} 次：{result.error}。人工排除原因后"
+                        " resume --unblock 续跑——失败计数自解除时刻重起，同量具"
+                        "再两连败会先停派并把修法递给 agent 会话，不再当场再熔断"
                     )
                     self._record_stop("blocked", outcome.detail)
                     return "yield"
@@ -2081,9 +2119,33 @@ class Coordinator:
         BLOCKED 的那一刻：每次 resume 读到的都是那个 BLOCKED，都得再
         --unblock；哪次忘了带就停摆。此处还原后立即落盘，block 的 entry
         留在 history 里作审计尾迹。
+
+        【失败账分界点（11-08 件1）】真解除同时落 ``run_unblocked`` 事件，
+        其 ts 是 ``_repeated_failures`` 的第二条起算线（与 codeid 分界同一条
+        纪律：人工断言阻塞条件已变，旧失败不压新条件头上）。真机 r11 实锤：
+        熔断计数跨 unblock 累计 3→4，解除后的第一次重试当场再熔断、零 agent
+        会话——量具修复环（#51/#53 窗的停派递修法）被旧计数结构性挡在门外。
+        解除后计数重起：同量具两连败先开窗交 agent 修，修不好烧满新账再熔断，
+        兜底不丢。「真解除」认两层：机器层 BLOCKED（迁移类阻塞），或 run 级
+        ``stop_reason=="blocked"``（熔断类停止——kind 失败上限不进机器
+        BLOCKED，只记 run 停止原因，``_dispatch_planned`` 的熔断路径即此形）。
+        两层都没有时是幂等空操作，不落分界点——否则一次顺手调用就能清空失败账。
         """
+        was_blocked = self.machine.is_blocked
+        run_was_stopped = (self.store.get_run() or {}).get("stop_reason") == "blocked"
         self.machine.unblock(detail=detail)
         self.store.update_run(stop_reason=None)
+        if was_blocked or run_was_stopped:
+            self.store.append_event(
+                "run_unblocked",
+                {
+                    "detail": detail,
+                    "phase": self.machine.phase,
+                    "round_no": self.machine.round_no,
+                },
+                phase=self.machine.phase,
+                round_no=self.machine.round_no,
+            )
         self._persist_phase_state()  # noqa: SLF001 - 本方法就是它的公开薄壳
 
     def retest(self, *, authority: str = "user") -> dict[str, Any]:
