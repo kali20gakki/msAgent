@@ -3528,7 +3528,7 @@ class Coordinator:
 
     def _record_stop(self, reason: str, detail: str = "") -> None:
         """入：``reason`` 停止原因、``detail`` 说明。出：无（写入事件与 run 状态，
-        并按需回收服务）。"""
+        并按需回收服务；``closed`` 终态再自动退役清理）。"""
         self.store.append_event(
             "run_stopped",
             {"reason": reason, "detail": detail},
@@ -3537,6 +3537,39 @@ class Coordinator:
         )
         self.store.update_run(stop_reason=reason)
         self._release_service(reason)
+        if reason == "closed":
+            self._auto_retire_on_close()
+
+    def _auto_retire_on_close(self) -> None:
+        """收口终态自动收走自己的东西（retire 自动化面、170606 事故根治步）。
+
+        退役 run 的账内改动跨 run 遗留共享树，此前的闭环依赖人记得跑
+        ``retire``——人工兜底里的「残余＝run 产物」误判曾 rm -rf 整目录
+        删掉出厂标配（115 run B 三连崩的根因）。账本完整性刀让机器清得
+        干净，本钩子让「清」这个动作不再等人：``closed`` 当刻自动按账
+        回退树面＋盘点产物（**不带 purge**：产物删除留显式——mtime 严侧
+        分界防得住「被后续构建覆盖」、防不住「被别的 run 复用」，那层
+        留人裁）。``blocked``/``budget_exhausted``/``paused``/``stalled``
+        停泊不触发（resume 还要续跑，清了就把停泊 run 的工作毁了）。
+        fail-soft：清理异常不拦收口——收口是判定结论，清理是善后；失败
+        落 ``auto_retire_failed`` 事件留痕，人工补跑 ``retire`` 即可。
+        """
+        try:
+            from msagent.tuner_orchestrator import retire as retire_mod
+
+            retire_mod.retire_run(
+                self.store,
+                self.run_dir,
+                purge=False,
+                deps=ExecutorDeps(run_dir=self.run_dir),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.store.append_event(
+                "auto_retire_failed",
+                {"error": str(exc)},
+                phase=self.machine.phase,
+                round_no=self.machine.round_no,
+            )
 
     def _release_service(self, reason: str) -> None:
         """入：``reason`` 停止原因。出：无（停止服务并释放租约）。

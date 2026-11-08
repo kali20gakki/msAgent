@@ -347,6 +347,15 @@ def add_tuner_parser(subparsers: Any) -> None:
         help="连包内构建产物一并删除（缺省只盘点报告；csrc 链 stamp 记的产物按"
         " mtime 分界，已被后续构建覆盖的不动）",
     )
+    retire_parser.add_argument(
+        "--provenance-root",
+        action="append",
+        default=None,
+        metavar="DIR",
+        help="同构产物目录的对照路径（可多次）：账外文件在该目录下同名在位＝"
+        "出厂标配嫌疑、报告点名勿删（别的机器/容器/安装面的同名产物目录；"
+        "170606 事故实录：rm -rf 整目录删掉的正是这类件）",
+    )
 
 
 async def handle_tuner_command(args: argparse.Namespace) -> int:
@@ -836,7 +845,12 @@ def _retire(args: argparse.Namespace) -> int:
                 f" run——先停再清：msagent tuner stop {run_dir}"
             )
             return 1
-        report = retire_mod.retire_run(store, run_dir, purge=args.purge)
+        report = retire_mod.retire_run(
+            store,
+            run_dir,
+            purge=args.purge,
+            provenance_roots=args.provenance_root,
+        )
         _print_retire_report(report)
         trees_ok = all(
             row["action"] in ("reverted", "clean") for row in report["trees"]
@@ -901,6 +915,30 @@ def _print_retire_report(report: dict[str, Any]) -> None:
             console.print(f"  归属不明、只报告：{item}")
     else:
         console.print("产物面：无可清项（没有 stamp 记账）")
+    for row in report.get("beyond_account") or []:
+        console.print(
+            f"产物目录账外面（{row['dir']}，共 {len(row['beyond_account'])} 件"
+            "——机器不删，删除前先验出生）："
+        )
+        shown = 0
+        for path, verdict in row["provenance"].items():
+            if shown >= 20:
+                console.print(
+                    f"      ……等 {len(row['beyond_account']) - shown} 件"
+                )
+                break
+            shown += 1
+            rel = str(Path(path).relative_to(row["dir"]))
+            if verdict["status"] == "standard_suspect":
+                console.print(
+                    f"      {rel}：对照在位（{'、'.join(verdict['hits'])}）＝"
+                    "出厂标配嫌疑、勿删"
+                )
+            else:
+                console.print(
+                    f"      {rel}：来历不明（未配对照根或对照无此件）——"
+                    "删前人工定谳（整目录 rm -rf 禁用：170606 事故曾以此断标配）"
+                )
     console.print(f"run_retired 事件已落（seq {report['event_seq']}）。")
 
 

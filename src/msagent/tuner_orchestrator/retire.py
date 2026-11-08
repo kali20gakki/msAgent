@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -284,19 +285,73 @@ def _retire_artifacts(
     return rows
 
 
+def _beyond_account(
+    claims: dict[str, float], *, provenance_roots: list[str], roots: list[str]
+) -> list[dict[str, Any]]:
+    """盘点 csrc 产物共同目录里**账外**的文件，并按对照根判出厂嫌疑。
+
+    170606 事故的可见性面：stamp 只记编译目标命名的产物件，同目录下的
+    出厂标配（libcust_opapi.so 等）不在任何账里——机器此前对它们只字
+    不提，人工兜底「残余＝run 产物」的误判由此而生（rm -rf 整目录断
+    标配、run B 三连崩）。本盘点把「账外还有东西」亮出来，并给机器可
+    判的 provenance 结论：``provenance_roots`` 是**同构产物目录**的对照
+    路径（别的机器/容器/安装面的同名目录），账外件在对照根下同名在位
+    ＝出厂标配嫌疑（删前须验出生）；未配或未命中＝来历不明，删前人工
+    定谳。机器不删任何账外件——「只报告」纪律的延伸，不是放权。
+
+    盘点边界（诚实照录）：共同目录须落在可编辑树内（``roots``——跨树产物
+    没有「旁边的标配」可言，共同根也可能高悬到整盘大扫）；单笔产物的
+    共同目录退化为文件本身、不盘点（退父目录会扫出不可界的浅根）；多
+    产物跨子目录的共同根（170606 形）才是靶面。
+    """
+    if not claims:
+        return []
+    try:
+        common = os.path.commonpath(sorted(claims))
+    except ValueError:
+        return []
+    if not any(_is_under(common, tree) for tree in roots):
+        return []
+    root = Path(common)
+    if not root.is_dir():
+        return []
+    accounted = set(claims)
+    present = {str(item) for item in root.rglob("*") if item.is_file()}
+    extra = sorted(present - accounted)
+    if not extra:
+        return []
+    provenance: dict[str, dict[str, Any]] = {}
+    for path in extra:
+        rel = Path(path).relative_to(root)
+        hits = [
+            str(candidate)
+            for candidate in provenance_roots
+            if (Path(candidate) / rel).is_file()
+        ]
+        provenance[path] = (
+            {"status": "standard_suspect", "hits": hits}
+            if hits
+            else {"status": "unknown", "hits": []}
+        )
+    return [{"dir": common, "beyond_account": extra, "provenance": provenance}]
+
+
 def retire_run(
     store: Any,
     run_dir: Path | str,
     *,
     purge: bool = False,
     deps: ExecutorDeps | None = None,
+    provenance_roots: list[str] | None = None,
 ) -> dict[str, Any]:
     """退役清理一个 run：按它自己记的账收走树上的改动与包内构建产物。
 
     入：``store`` 该 run 的控制态（``run_retired`` 事件的落点）、``run_dir``
     run 目录、``purge`` 连构建产物一并删除（缺省只盘点）、``deps`` 执行器依赖
-    （缺省按 run 目录新建；测试可注入）。出：报告（``trees``/``artifacts``/
-    ``run_scoped``/``stray``/``event_seq``），CLI 据此打印。
+    （缺省按 run 目录新建；测试可注入）、``provenance_roots`` 同构产物目录的
+    对照路径列表（账外件的出厂嫌疑判定，见 :func:`_beyond_account`）。
+    出：报告（``trees``/``artifacts``/``run_scoped``/``stray``/
+    ``beyond_account``/``event_seq``），CLI 据此打印。
 
     **幂等**：树已净报 ``clean``、产物已不在报 ``gone``，不翻任何账；每次
     执行各落一条 ``run_retired`` 事件（阶段与轮号取控制态的冻结面——退役
@@ -309,6 +364,11 @@ def retire_run(
         _retire_tree(deps, tree, acc) for tree, acc in sorted(accounts.items())
     ]
     artifacts = _retire_artifacts(claims, purge=purge)
+    beyond = _beyond_account(
+        claims,
+        provenance_roots=list(provenance_roots or []),
+        roots=pt.editable_trees(deps),
+    )
     run = store.get_run() or {}
     round_no = run.get("round_no")
     payload = {
@@ -326,6 +386,23 @@ def retire_run(
             "run_scoped": len(run_scoped),
         },
         "stray": stray,
+        "beyond_account": [
+            {
+                "dir": row["dir"],
+                "count": len(row["beyond_account"]),
+                "standard_suspect": sorted(
+                    path
+                    for path, verdict in row["provenance"].items()
+                    if verdict["status"] == "standard_suspect"
+                ),
+                "unknown": sorted(
+                    path
+                    for path, verdict in row["provenance"].items()
+                    if verdict["status"] == "unknown"
+                ),
+            }
+            for row in beyond
+        ],
     }
     seq = store.append_event(
         "run_retired",
@@ -339,5 +416,6 @@ def retire_run(
         "artifacts": artifacts,
         "run_scoped": run_scoped,
         "stray": stray,
+        "beyond_account": beyond,
         "event_seq": seq,
     }

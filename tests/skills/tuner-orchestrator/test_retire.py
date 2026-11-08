@@ -290,6 +290,92 @@ def test_retire_stamp_carried_edit_account_reverts_pre_submit_edits(repo, run_di
         store.close()
 
 
+def test_retire_reports_beyond_account_files_with_provenance(repo, run_dir, tmp_path):
+    """170606 事故的可见性面：产物共同目录里**账外**的文件由机器点名＋对照
+    判定。stamp 只记编译目标命名的产物件，同目录下的出厂标配不在任何账里
+    ——机器此前对它们只字不提，人工兜底「残余＝run 产物」的误判由此而生。
+    对照根（别的机器/容器/安装面的同构产物目录）下同名在位＝出厂标配嫌疑
+    勿删；未命中＝来历不明删前定谳。机器不删任何账外件（只报告纪律延伸）。"""
+    rounds = _seed_round(run_dir, "OPX", 1, tree=repo, diff_paths=["csrc/kernel.h"])
+    (run_dir / "baseline").mkdir()
+    (run_dir / "baseline" / "resolved.json").write_text(
+        json.dumps({"vllm_ascend_root": str(repo)}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    product_dir = (
+        repo / "vllm_ascend" / "_cann_ops_custom" / "vendors" / "custom_transformer"
+    )
+    mine = product_dir / "OPX" / "kernel_OPX.so"  # 账内：stamp 记账产物
+    gen = product_dir / "gen" / "gen_OPX.o"  # 账内：跨子目录 → 共同根＝product_dir
+    factory = product_dir / "op_api" / "lib" / "libcust_opapi.so"  # 账外：出厂标配
+    leftover = product_dir / "gen_leftover.o"  # 账外：编译中间件（无对照）
+    for path in (mine, gen, factory, leftover):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x", encoding="utf-8")
+    _seed_stamp(
+        rounds, cls=CLASS_VLLM_ASCEND_CSRC, artifacts=[mine, gen], built_at=5000.0
+    )
+    mirror = tmp_path / "mirror" / "custom_transformer"  # 对照根＝别机同构目录
+    (mirror / "op_api" / "lib").mkdir(parents=True)
+    (mirror / "op_api" / "lib" / "libcust_opapi.so").write_text("y", encoding="utf-8")
+
+    store = StateStore(run_dir, run_dir.name)
+    try:
+        report = retire_run(
+            store,
+            run_dir,
+            deps=ExecutorDeps(run_dir=run_dir),
+            provenance_roots=[str(mirror)],
+        )
+        rows = report["beyond_account"]
+        assert len(rows) == 1
+        assert rows[0]["dir"] == str(product_dir)
+        assert set(rows[0]["beyond_account"]) == {str(factory), str(leftover)}
+        verdict = rows[0]["provenance"][str(factory)]
+        assert verdict["status"] == "standard_suspect"
+        assert verdict["hits"] == [str(mirror)]
+        assert rows[0]["provenance"][str(leftover)]["status"] == "unknown"
+        # 账外件一个不删——只报告纪律（purge=False 更不该碰它们）
+        assert factory.is_file() and leftover.is_file()
+        # 事件面带分类计数＋嫌疑件点名（审计可读，不带全清单）
+        event = _events(run_dir, "run_retired")[-1]["payload"]
+        assert event["beyond_account"][0]["count"] == 2
+        assert event["beyond_account"][0]["standard_suspect"] == [str(factory)]
+        assert event["beyond_account"][0]["unknown"] == [str(leftover)]
+    finally:
+        store.close()
+
+
+def test_retire_beyond_account_is_silent_without_claims_or_extras(repo, run_dir):
+    """账外面缺省静音：无 stamp 记账（claims 空）或产物目录里全是账内件时
+    不产 beyond_account 行——报告不为「什么都没有」制造噪音。"""
+    rounds = _seed_round(run_dir, "OPX", 1, tree=repo, diff_paths=["csrc/kernel.h"])
+    (run_dir / "baseline").mkdir()
+    (run_dir / "baseline" / "resolved.json").write_text(
+        json.dumps({"vllm_ascend_root": str(repo)}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    store = StateStore(run_dir, run_dir.name)
+    try:
+        # 无 stamp：claims 空 → 无盘点行
+        report = retire_run(store, run_dir, deps=ExecutorDeps(run_dir=run_dir))
+        assert report["beyond_account"] == []
+
+        # 有 stamp、共同目录里只有账内件 → 无盘点行（扫了、extra 空）
+        mine = repo / "build" / "kernel_OPX.so"
+        aux = repo / "build" / "kernel_OPX_aux.so"
+        mine.parent.mkdir(parents=True)
+        mine.write_text("x", encoding="utf-8")
+        aux.write_text("x", encoding="utf-8")
+        _seed_stamp(
+            rounds, cls=CLASS_VLLM_ASCEND_CSRC, artifacts=[mine, aux], built_at=5000.0
+        )
+        report = retire_run(store, run_dir, deps=ExecutorDeps(run_dir=run_dir))
+        assert report["beyond_account"] == []
+    finally:
+        store.close()
+
+
 # ---------------------------------------------------------------- 产物面
 
 

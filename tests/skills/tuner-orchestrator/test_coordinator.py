@@ -3429,6 +3429,73 @@ def test_stop_max_rounds_close_writes_final_report_and_stops_service(tmp_path):
         coordinator.close()
 
 
+def test_stop_close_auto_retires_the_run(tmp_path):
+    """closed 终态当刻自动退役清理（retire 自动化面、170606 事故根治步）。
+
+    跨 run 遗留的温床正是「收了口、忘了清」——170606 退役 run 的 csrc 编辑
+    与产物跨 run 躺在共享树上，直到堵死下一个 run 的净树门才被发现；而
+    人工清理时的「残余＝run 产物」误判又 rm -rf 断了出厂标配（run B 三连
+    崩）。本钩子让「清」不再等人：closed 当刻自动按账盘点（不带 purge
+    ——产物删除留显式）。本次 run 无账可清＝noop 清，run_retired 事件
+    即自动触发的证据；停泊面不触发见 blocked 用例、失败不拦收口见
+    fail-soft 用例。
+    """
+    coordinator = make_coordinator(tmp_path, params={"max_rounds": 1})
+    try:
+        _seed_decide_on_one_done_round(coordinator)
+        for _ in range(3):
+            if coordinator.machine.phase == pm.CLOSE:
+                break
+            coordinator.tick()
+        assert coordinator.machine.phase == pm.CLOSE
+        retired = coordinator.store.events(event_type="run_retired")
+        assert retired, "closed 当刻自动落 run_retired（无账＝noop 清也要留证）"
+        assert retired[-1]["payload"]["purged"] is False, "自动面不带 purge"
+        assert not coordinator.store.events(event_type="auto_retire_failed")
+    finally:
+        coordinator.close()
+
+
+def test_record_stop_blocked_does_not_retire(tmp_path):
+    """停泊面不触发自动退役：``blocked``（resume 还要续跑）只落 run_stopped
+    ——清了就把停泊 run 的工作毁了；``closed`` 是唯一触发词。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator._record_stop("blocked", "circuit_breaker")
+        stopped = coordinator.store.events(event_type="run_stopped")
+        assert stopped and stopped[-1]["payload"]["reason"] == "blocked"
+        assert not coordinator.store.events(event_type="run_retired")
+        assert not coordinator.store.events(event_type="auto_retire_failed")
+    finally:
+        coordinator.close()
+
+
+def test_stop_close_retire_failure_is_soft(tmp_path, monkeypatch):
+    """清理异常不拦收口（fail-soft）：收口是判定结论、清理是善后——retire
+    抛异常时 closed 照走，失败落 auto_retire_failed 事件留痕，人工补跑
+    ``msagent tuner retire`` 即可。"""
+    from msagent.tuner_orchestrator import retire as retire_mod
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("注入的退役失败")
+
+    monkeypatch.setattr(retire_mod, "retire_run", _boom)
+    coordinator = make_coordinator(tmp_path, params={"max_rounds": 1})
+    try:
+        _seed_decide_on_one_done_round(coordinator)
+        for _ in range(3):
+            if coordinator.machine.phase == pm.CLOSE:
+                break
+            coordinator.tick()
+        assert coordinator.machine.phase == pm.CLOSE
+        assert coordinator.store.get_run()["stop_reason"] == "closed"
+        failed = coordinator.store.events(event_type="auto_retire_failed")
+        assert failed and "注入的退役失败" in failed[-1]["payload"]["error"]
+        assert not coordinator.store.events(event_type="run_retired")
+    finally:
+        coordinator.close()
+
+
 def test_close_survives_final_report_failure(tmp_path, monkeypatch):
     """终报生成失败不拦收口（fail-soft）：照常 closed，失败记入 detail 留痕。
 
