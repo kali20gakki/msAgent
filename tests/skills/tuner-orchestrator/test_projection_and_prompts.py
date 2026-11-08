@@ -472,6 +472,95 @@ def test_pending_proposal_renders_the_gauge_window():
     assert "build_failed" in pending.why
 
 
+def test_pending_proposal_renders_the_gate_window():
+    """净树门拒收窗的等待项（#57）：说破「拒收非判决、树不净重派无用」。
+
+    规划器停派与提示词文案同一函数——窗开时两边都在等回退，等的东西必须
+    长一个样；缺 benchmark_command 的缺参分支不得抢先（门没过根本没测到
+    量具，窗是更具体的等待，先说窗）。
+    """
+    pending = om.pending_proposal(
+        {
+            "op_state": om.OP_BASELINE,
+            "op_plan": {
+                "benchmark_command": ["python", "bench.py"],
+                "timing_regex": r"kernel_avg_us=([0-9.]+)",
+            },
+            "op_gate_window": True,
+            "op_gate_trees": "/va（1 个已跟踪改动：vllm_ascend/utils.py）",
+            "op_gate_tails": (
+                "基线要求未改动的实现，而工作树 /va 上还有 1 个已跟踪改动",
+            ),
+        },
+        edit_refusal=None,
+    )
+    assert pending is not None
+    assert pending.action == "回退工作树上的已跟踪改动（净树门拒收）"
+    assert pending.missing == ("净树",)
+    assert "净树门" in pending.why
+    assert "edited vs edited" in pending.why
+    assert "vllm_ascend/utils.py" in pending.why
+    assert "git checkout --" in pending.why
+    # 解锁的产出方是树面本身：修完不用再提任何提案，控制面自动重派复测
+    assert "自动重派" in pending.why
+    # 投影侧不实盘（有章即渲染）的预教：树已净则无需动作——短窗期多渲染
+    # 一句「等回退」无害的关键就在这句
+    assert "已经干净" in pending.why
+
+
+def test_projection_renders_the_gate_window_wait_from_the_stamp(tmp_path):
+    """投影侧从失败行的章读出净树门窗（#57）——有章即渲染、不实盘。
+
+    「回退」这件事的等待项若只在协调器侧可见，agent 会话收到的还是「在等
+    op.plan」：两边互指成环（#51 当年的原始缺口同形）。本用例经真投影链
+    （``_pending`` → ``om.gate_failure_state`` → ``pending_proposal``）钉
+    键的接线；无章的旧行（装刀前拒收）不渲染。
+    """
+    from msagent.tuner_orchestrator.state.store import StateStore
+
+    plan = {"benchmark_command": ["python", "bench.py"], "timing_regex": "x=1"}
+    run_dir = _seed_operator_run(tmp_path, op_state=om.OP_BASELINE, plan=plan)
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="demo")
+    try:
+        _seed_failed_proposal(
+            store,
+            kind="op.baseline",
+            error="基线要求未改动的实现，而工作树 /va 上还有 1 个已跟踪改动",
+            error_class="environment",
+            origin="coordinator",
+            metrics={
+                "dirty_tree": "/va",
+                "dirty_modified": ["vllm_ascend/utils.py"],
+            },
+        )
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        text = render_role(proj, "operator")
+        assert "净树门" in text
+        assert "回退" in text
+        assert "vllm_ascend/utils.py" in text
+    finally:
+        store.close()
+
+    # 无章的旧行（装刀前的 environment 拒收）不入账：等待项回到缺参常态
+    run_dir = _seed_operator_run(tmp_path / "neg", op_state=om.OP_BASELINE, plan=plan)
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="demo")
+    try:
+        _seed_failed_proposal(
+            store,
+            kind="op.baseline",
+            error="基线要求未改动的实现，而工作树上有已跟踪改动",
+            error_class="environment",
+            origin="coordinator",
+        )
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        text = render_role(proj, "operator")
+        assert "净树门" not in text
+    finally:
+        store.close()
+
+
 def test_projection_surfaces_schema_errors_of_existing_product(tmp_path):
     """产物已落回但不合规时，投影带上具体字段错误。
 
@@ -2331,13 +2420,21 @@ def test_harness_scripts_belong_in_the_run_dir(tmp_path):
 # ------------------------------------------------- 被接纳但执行失败
 
 
-def _seed_failed_proposal(store, *, kind: str, error: str, error_class: str, origin="agent"):
-    """入：``store`` 控制态、``kind``/``error``/``error_class``/``origin``。
+def _seed_failed_proposal(
+    store, *, kind: str, error: str, error_class: str, origin="agent", metrics=None
+):
+    """入：``store`` 控制态、``kind``/``error``/``error_class``/``origin``、
+    ``metrics`` 结构化诊断章（可缺）。
     出：无（直接写一条失败任务行）。
+
+    ``metrics`` 落 ``metrics_json`` 列——净树门拒收章（#57）走这里：
+    ``dirty_tree``/``dirty_modified``，投影 ``_pending`` 的
+    ``om.gate_failure_state`` 读它开窗。
     """
     store._conn.execute(
         "INSERT INTO tasks (task_id, run_id, phase, round_no, kind, state, error,"
-        " error_class, origin, created_at) VALUES (?,?,?,?,?,'failed',?,?,?,?)",
+        " error_class, origin, created_at, metrics_json)"
+        " VALUES (?,?,?,?,?,'failed',?,?,?,?,?)",
         (
             f"t-{kind}-{origin}-{error_class}",
             store.run_id,
@@ -2348,6 +2445,7 @@ def _seed_failed_proposal(store, *, kind: str, error: str, error_class: str, ori
             error_class,
             origin,
             "2026-10-22T08:00:00+00:00",
+            json.dumps(metrics, ensure_ascii=False) if metrics else None,
         ),
     )
     store._conn.commit()

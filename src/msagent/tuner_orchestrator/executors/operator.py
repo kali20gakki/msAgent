@@ -701,6 +701,16 @@ def baseline(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 "口径拨回时控制面会按 patch 记录自动回退；走到这一步说明回退"
                 "没做成或现场另有来历，须先查清再继续",
                 ERROR_ENVIRONMENT,
+                metrics={
+                    # 净树门拒收章（#57，11-08 115 run B 实锤）：environment 类前置
+                    # 门拒绝此前不进任何窗（bench 窗只数 build 类）——三连拒直落
+                    # 熔断，--unblock 只清计数、门条件是树面事实必然再熔断，agent
+                    # 环结构性不可达。章随失败行落 metrics，停派窗（
+                    # om.gate_failure_state）按键比对「现场一字未变」开窗、树净
+                    # 即窗关自动重派——回退这件事终于有人能做了
+                    "dirty_tree": str(tree),
+                    "dirty_modified": sorted(status.modified),
+                },
             )
 
     # **先测量，后落 scope。** scope 记的是"这次测量用的口径"，而失败的测量没有口径

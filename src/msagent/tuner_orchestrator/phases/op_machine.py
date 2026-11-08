@@ -44,6 +44,8 @@ __all__ = [
     "active_plan_refusal",
     "bench_failure_state",
     "error_tail",
+    "gate_failure_state",
+    "GATE_ERROR_CLASS",
     "BENCH_FAILURES_TO_WINDOW",
     "BENCH_FAILURES_TO_REJECT",
     "decide_next_op_state",
@@ -158,6 +160,11 @@ PROF_ERROR_CLASS = "script_failed"
 # 复写而不导入的理由同 ``BENCH_ERROR_CLASS``：om 是纯函数层，导入执行器会成
 # 环；值是落库契约，两侧必须同值
 EFFECTIVENESS_STAGE = "effectiveness"
+
+# 任务表 ``error_class`` 列里净树门拒收的值（执行器 ``executors/base.py`` 的
+# ``ERROR_ENVIRONMENT``）。复写而不导入的理由同 ``BENCH_ERROR_CLASS``：om 是
+# 纯函数层，导入执行器会成环；列值是落库契约，两侧必须同值
+GATE_ERROR_CLASS = "environment"
 
 
 def state_digest(state: Any) -> str:
@@ -1828,6 +1835,37 @@ def pending_proposal(
         )
 
     if state == OP_BASELINE:
+        # 净树门拒收窗（#57，真机 115 run B 实锤）：environment 类前置门拒绝
+        # 此前不进任何窗（bench 窗只数 build 类）——三连拒直落熔断，
+        # ``--unblock`` 只清计数不清门条件（门条件是树面事实），agent 环结构
+        # 性不可达，「回退」这件事无人能做。窗键＝现场（协调器实盘比对拒收章），
+        # 排在量具窗之前：门没过根本没测到量具。树净即窗关、下一 tick 自动重派
+        # 基线——修树者不必再提任何提案，这与量具窗「修文件换身份清账」的解锁
+        # 面不同：这里解锁的产出方是树面本身
+        if inputs.get("op_gate_window"):
+            site = str(inputs.get("op_gate_trees") or "（现场章缺席）")
+            tails = tuple(inputs.get("op_gate_tails") or ())
+            shown = "\n".join(f"    {t}" for t in tails) or "    （失败行未带错误文本）"
+            return PendingProposal(
+                action="回退工作树上的已跟踪改动（净树门拒收）",
+                missing=("净树",),
+                why=(
+                    "基线的净树门拒收过本轮：基线量的是未改动的实现，树上有已"
+                    "跟踪改动时量出来的是 edited vs edited，delta≈0 的假 no-gain"
+                    "会把每个优化都判成无收益——拒收是确定性的，树不净重派多少"
+                    "次都一样，故控制面停派等你回退。现场："
+                    f"{site}\n最近失败的末行：\n{shown}\n"
+                    "修法：把工作树恢复到 HEAD——git checkout -- <文件> 恢复单"
+                    "文件、git checkout -- . 恢复整树已跟踪改动。来历不明的改动"
+                    "先查清再动：跨 run 遗留去对应 run 目录的 patch 记录与"
+                    " rebuild stamp 对账，分不清的 ESCALATE 报人处置，别盲删"
+                    "别人的现场。回退完不用再提任何提案——下一 tick 控制面自动"
+                    "重派基线，净树门过了就续走；若你查看时树已经干净，同样无需"
+                    "动作，等复测落定即可。另注意：控制面没能自动回退这件事本身"
+                    "是个信号——机器回退只撤自己记过账的改动，窗还开着说明改动"
+                    "在本 run 的记录之外"
+                ),
+            )
         # 量具自爆窗口（#51，真机 115 r30 实锤）：agent 写的基准脚本一行
         # kDouble bug 两连败，烧掉 11.5% 头号候选——可基线跑在拨回后的干净
         # 参考树上，对候选机制证据量为零：量具自爆被记成了候选判决。两连败
@@ -2201,6 +2239,80 @@ def prof_failure_state(
         "gauge": gauge,
         "strikes": strikes,
         "window": strikes >= PROF_FAILURES_TO_WINDOW,
+        "tails": tails,
+    }
+
+
+def gate_failure_state(rows: Any, *, round_no: int) -> dict[str, Any] | None:
+    """净树门拒收的账与现场章（#57；协调器 ``_op_facts`` 与投影 ``_pending`` 调）。
+
+    入：``rows`` 失败任务行（``store.tasks_by_state("failed")`` 的原始返回）、
+    ``round_no`` 轮号。出：``{"strikes": n, "tree": str, "modified": (…),
+    "site": str, "tails": (…)}``；本轮无净树门拒收行时为 None。
+
+    数的是本轮 ``op.baseline`` 失败行中 ``error_class`` 为 environment 类且
+    ``metrics_json`` 带 ``dirty_tree`` 章的行（基线执行器量前验树拒收时随失败
+    落账——真机 11-08 115 run B 实锤：170606 退役 run 的 csrc 编辑遗留跨 run
+    堵门，environment 类门拒绝进不了 bench 窗〔它只数 build 类〕、不进采集窗、
+    不召唤任何修复环，三连拒直落熔断；``--unblock`` 只清失败计数，门条件是
+    树面事实、必然再熔断——「回退」这件事在 agent 环结构性不可达）。
+
+    窗的键是**现场**而非败次：净树门拒绝是确定性失败——树不净，重派多少次
+    都一样——故**一败即具备停派条件**（bench/prof 窗两败才开，因为那两族的
+    失败还可能有偶发成分；这里没有）。``tree``＋``modified`` 记最近一笔拒收
+    章描述的现场（最近行的章说了算，与 ``_unblock_stale_ids`` 的「最近快照
+    盖住更早」同纪律）：协调器冻结侧实盘重算当前清单与章比对，一字未变才窗
+    开——同一份失败必然复现；树净或另有其变即窗关，复测自证，再拒则落新章、
+    窗按新章重开，自洽无死锁。只数本轮的（与 bench/prof 同纪律）：跨轮的旧
+    拒收不顶本轮的门。
+
+    投影侧（``_pending``）不实盘——它没有执行器依赖，窗键按「有章即渲染」；
+    树净后、复测落定前的短窗内可能多渲染一句「等回退」，等待项文案预教了
+    「树已净则无需动作」，实测无害。**两处调用方必须共用本函数**（协调器
+    冻结事实、投影渲染在等什么，各写一份会漂成「规划器停派而提示词说等新
+    提案」——那种不一致不报错）。
+    """
+    import json
+
+    strikes = 0
+    matched: list[dict] = []
+    latest: dict[str, Any] | None = None
+    for row in rows or []:
+        if int(row.get("round_no") or 0) != round_no:
+            continue
+        if row.get("kind") != "op.baseline":
+            continue
+        if row.get("error_class") != GATE_ERROR_CLASS:
+            continue
+        try:
+            metrics = json.loads(row.get("metrics_json") or "{}")
+        except ValueError:
+            continue
+        if not isinstance(metrics, dict):
+            continue
+        tree = metrics.get("dirty_tree")
+        if not tree:
+            continue
+        strikes += 1
+        matched.append(row)
+        latest = {
+            "tree": str(tree),
+            "modified": tuple(str(n) for n in metrics.get("dirty_modified") or []),
+        }
+    if latest is None:
+        return None
+    shown = "、".join(list(latest["modified"])[:5])
+    suffix = " 等" if len(latest["modified"]) > 5 else ""
+    matched.sort(key=lambda r: str(r.get("finished_at") or r.get("created_at") or ""))
+    tails = tuple(error_tail(r.get("error")) for r in matched[-2:] if r.get("error"))
+    return {
+        "strikes": strikes,
+        "tree": latest["tree"],
+        "modified": latest["modified"],
+        "site": (
+            f"{latest['tree']}（{len(latest['modified'])} 个已跟踪改动："
+            f"{shown}{suffix}）"
+        ),
         "tails": tails,
     }
 

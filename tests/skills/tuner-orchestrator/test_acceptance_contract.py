@@ -80,6 +80,7 @@ SINGLE_SOURCE_NAMES: dict[str, str] = {
     "active_plan_refusal": "phases/op_machine.py",
     "bench_failure_state": "phases/op_machine.py",
     "prof_failure_state": "phases/op_machine.py",
+    "gate_failure_state": "phases/op_machine.py",
     "CRITIC_VERDICT_VALUES": "state/schema.py",
 }
 

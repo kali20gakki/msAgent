@@ -25,7 +25,13 @@ from typing import Any
 import pytest
 
 from msagent.tuner_orchestrator.coordinator import _OP_PLANNER_KEYS, Coordinator
-from msagent.tuner_orchestrator.executors.base import ERROR_BUILD, ERROR_SCRIPT, ExecutorDeps
+from msagent.tuner_orchestrator.executors import patch as pt
+from msagent.tuner_orchestrator.executors.base import (
+    ERROR_BUILD,
+    ERROR_ENVIRONMENT,
+    ERROR_SCRIPT,
+    ExecutorDeps,
+)
 from msagent.tuner_orchestrator.phases import handlers
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases import op_machine as om
@@ -775,12 +781,20 @@ def _seed_succeeded(store: StateStore, kind: str, params: dict) -> str:
 
 
 def _seed_failed(
-    store: StateStore, kind: str, params: dict, error_class: str, error: str | None = None
+    store: StateStore,
+    kind: str,
+    params: dict,
+    error_class: str,
+    error: str | None = None,
+    metrics: dict | None = None,
 ) -> str:
-    """入：任务类型、派发参数、失败类别、失败文本（可缺）。出：task_id（已置 failed 的任务行）。
+    """入：任务类型、派发参数、失败类别、失败文本（可缺）、metrics 章（可缺）。
+    出：task_id（已置 failed 的任务行）。
 
     失败行带 ``error_class``（任务表列）——量具连败计数读的就是它，不翻事件流；
     ``error`` 是任务表 ``error`` 列——量具自爆窗的尾行渲染读它（#51）。
+    ``metrics`` 落 ``metrics_json`` 列（净树门拒收章 #57 走这里：``dirty_tree``/
+    ``dirty_modified``，``om.gate_failure_state`` 读它）。
     """
     task_id = f"r001-{kind}-{len(store.tasks_by_round(1)) + 1:04d}"
     store.insert_task(
@@ -795,6 +809,8 @@ def _seed_failed(
         }
     )
     store.update_task(task_id, state="failed", error_class=error_class, error=error)
+    if metrics:
+        store.record_task_metrics(task_id, metrics)
     return task_id
 
 
@@ -3090,6 +3106,181 @@ def test_env_or_build_rejection_carries_the_failure_tail_to_the_next_round(tmp_p
         assert rejected["status"] == "exhausted"
         assert rejected["reject_reason"] == "reject_env_or_build"
         assert "ERR02007 kDouble not supported" in rejected["reject_detail"]
+    finally:
+        coordinator.close()
+
+
+# ------------------------------------------------- 净树门拒收窗（#57）
+
+
+class _GateFace:
+    """``pt.tree_status`` 的假面（净树门实盘复核用例）。
+
+    ``modified_by_tree`` 逐树给出已跟踪改动清单；树不在清单里＝状态探不出
+    （not_git）。假面只盖 git 采集这一层——``editable_trees`` 走真码
+    （resolved.json 的 ``vllm_ascend_root``），git 的真行为归 test_patch.py
+    的真仓用例。改清单即改「此刻的树」：清空＝agent 回退完，换文件＝另一处
+    改动顶上来，删键＝状态探不出。
+    """
+
+    def __init__(self) -> None:
+        self.modified_by_tree: dict[str, list[str]] = {}
+
+    def __call__(self, deps: Any, tree: Any) -> Any:
+        key = str(tree)
+        if key not in self.modified_by_tree:
+            return pt.TreeStatus(kind=pt.TREE_NOT_GIT, detail="（测试假面：未覆盖的树）")
+        return pt.TreeStatus(
+            kind=pt.TREE_MAIN, root=key, modified=sorted(self.modified_by_tree[key])
+        )
+
+
+def _gate_run(
+    tmp_path: Path, monkeypatch: Any, *, modified: list[str]
+) -> tuple[Path, Coordinator, Path, _GateFace]:
+    """出：摆好净树门用例盘面的 ``(run_dir, coordinator, tree, face)``。
+
+    真机 11-08 115 run B 实锤的形态：跨 run 的 csrc 编辑遗留把工作树弄脏，
+    ``op.baseline`` 量前验树拒收（environment 类），落一行带章的失败行。
+    resolved 里配主树使 ``editable_trees`` 真码可发现；``pt.tree_status`` 换假面。
+    """
+    tree = tmp_path / "vllm-ascend"
+    tree.mkdir()
+    run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
+    _write(
+        run_dir / "baseline" / "resolved.json",
+        {"tuning": {"op_gain_threshold_pct": 5.0}, "vllm_ascend_root": str(tree)},
+    )
+    face = _GateFace()
+    face.modified_by_tree[str(tree)] = list(modified)
+    monkeypatch.setattr(pt, "tree_status", face)
+    return run_dir, coordinator_for(run_dir), tree, face
+
+
+def test_gate_refusal_opens_the_window_on_first_strike_and_holds_dispatch(
+    tmp_path, monkeypatch
+):
+    """environment 类门拒绝一败即开窗停派等回退——此前它进不了任何窗（#57）。
+
+    真机 115 run B 实锤：170606 退役 run 的 csrc 编辑遗留跨 run 堵门，三连拒
+    直落熔断——bench 窗只数 build 类，environment 类的拒收哪都去不了，
+    ``--unblock`` 只清计数、门条件是树面事实必然再熔断，「回退」这件事在
+    agent 环结构性不可达。窗的键是现场而非败次：确定性失败一败即具备停派
+    条件（bench/prof 两败才开，因为那两族的失败还可能有偶发成分）。
+    """
+    mods = ["vllm_ascend/utils.py"]
+    _run_dir, coordinator, tree, _face = _gate_run(
+        tmp_path, monkeypatch, modified=mods
+    )
+    try:
+        _seed_failed(
+            coordinator.store,
+            "op.baseline",
+            {"op": OP, "round_no": 1},
+            ERROR_ENVIRONMENT,
+            error="基线要求未改动的实现，而工作树上有 1 个已跟踪改动。",
+            metrics={"dirty_tree": str(tree), "dirty_modified": list(mods)},
+        )
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_gate_window"] is True
+        assert "vllm_ascend/utils.py" in facts["op_gate_trees"]
+        # 停留 OP_BASELINE：窗是停派不是弃候选
+        assert om.decide_next_op_state(facts) is None
+        # 派发层同源停派：pending_proposal 开窗分支挡住基线任务并说破修法
+        context = _planning_context(coordinator)
+        assert handlers.plan_tasks(context) == []
+        pending = om.pending_proposal(context.inputs, edit_refusal=None)
+        assert pending is not None
+        assert pending.action == "回退工作树上的已跟踪改动（净树门拒收）"
+        assert "净树门" in pending.why
+        assert "edited vs edited" in pending.why
+        assert "基线要求未改动" in pending.why  # 失败尾行进渲染
+        # 审计留名（键控去重）：实盘复核的结论是当场事实，只有事件留得下
+        events = coordinator.store.events(event_type="op_gate_refused")
+        assert len(events) == 1
+        assert events[0]["payload"]["tree"] == str(tree)
+        assert events[0]["payload"]["modified"] == list(mods)
+        coordinator._op_facts(1)  # noqa: SLF001
+        assert len(coordinator.store.events(event_type="op_gate_refused")) == 1
+    finally:
+        coordinator.close()
+
+
+def test_gate_window_follows_the_live_tree_and_reopens_on_a_new_refusal(
+    tmp_path, monkeypatch
+):
+    """窗随实盘走：树净或清单有变即窗关、复测自证；再拒落新章、窗按新章重开。
+
+    窗关不需要任何人提任何提案——修树者把树收拾干净，下一 tick 控制面自动
+    重派基线复测自证；复测再拒则落新章、窗按新章重开，自洽无死锁。
+    """
+    mods = ["vllm_ascend/utils.py"]
+    _run_dir, coordinator, tree, face = _gate_run(
+        tmp_path, monkeypatch, modified=mods
+    )
+    try:
+        _seed_failed(
+            coordinator.store,
+            "op.baseline",
+            {"op": OP, "round_no": 1},
+            ERROR_ENVIRONMENT,
+            error="基线要求未改动的实现，而工作树上有 1 个已跟踪改动。",
+            metrics={"dirty_tree": str(tree), "dirty_modified": list(mods)},
+        )
+        assert coordinator._op_facts(1)["op_gate_window"] is True  # noqa: SLF001
+        # agent 回退（树净）：窗关、基线照派——修树者不必再提任何提案
+        face.modified_by_tree[str(tree)] = []
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_gate_window"] is False
+        context = _planning_context(coordinator)
+        assert [t.kind for t in handlers.plan_tasks(context)] == ["op.baseline"]
+        # 清单有变（另一处改动顶上来）：旧章不顶新现场——窗关复测，拒了再落新章
+        face.modified_by_tree[str(tree)] = ["csrc/op_host/x.cc"]
+        assert coordinator._op_facts(1)["op_gate_window"] is False  # noqa: SLF001
+        # 复测再拒（新现场的新章）：窗按新章重开——同一族失败不再无人接手
+        _seed_failed(
+            coordinator.store,
+            "op.baseline",
+            {"op": OP, "round_no": 1},
+            ERROR_ENVIRONMENT,
+            error="基线要求未改动的实现，而工作树上有 1 个已跟踪改动。",
+            metrics={"dirty_tree": str(tree), "dirty_modified": ["csrc/op_host/x.cc"]},
+        )
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_gate_window"] is True
+        assert "csrc/op_host/x.cc" in facts["op_gate_trees"]
+        assert len(coordinator.store.events(event_type="op_gate_refused")) == 2
+        # 状态探不出＝窗关复测自证——与净树门执行器「探出不拦」同降级纪律
+        del face.modified_by_tree[str(tree)]
+        assert coordinator._op_facts(1)["op_gate_window"] is False  # noqa: SLF001
+    finally:
+        coordinator.close()
+
+
+def test_pre_knife_environment_failures_do_not_open_the_window(tmp_path, monkeypatch):
+    """装刀前的 environment 失败行无章不入账——装机后干净起账（与量具窗同纪律）。
+
+    真机 run B 的三连拒正是无章形态（拒收只留文案）：新代码按新账重走，复测
+    再拒才落章开窗。
+    """
+    _run_dir, coordinator, _tree, _face = _gate_run(
+        tmp_path, monkeypatch, modified=["vllm_ascend/utils.py"]
+    )
+    try:
+        for _ in range(3):
+            # 无 metrics 章＝装刀前的旧行
+            _seed_failed(
+                coordinator.store,
+                "op.baseline",
+                {"op": OP, "round_no": 1},
+                ERROR_ENVIRONMENT,
+                error="基线要求未改动的实现，而工作树上有 1 个已跟踪改动。",
+            )
+        facts = coordinator._op_facts(1)  # noqa: SLF001
+        assert facts["op_gate_window"] is False
+        # 起跑不受旧账牵连：基线照派（再拒时新码落章，窗按新账开）
+        context = _planning_context(coordinator)
+        assert [t.kind for t in handlers.plan_tasks(context)] == ["op.baseline"]
     finally:
         coordinator.close()
 

@@ -186,6 +186,14 @@ _OP_PLANNER_KEYS: frozenset[str] = frozenset(
         "op_prof_gauge",
         "op_prof_window",
         "op_prof_tails",
+        # 净树门拒收窗口（#57，11-08 115 run B 实锤）：environment 类前置门拒绝
+        # 此前不进任何窗——三连拒直落熔断、--unblock 只清计数不清门条件，agent
+        # 环结构性不可达。``op_gate_window`` 给 pending_proposal 的开窗分支停派
+        # 并渲染修法；``op_gate_trees``/``op_gate_tails`` 是现场与失败尾行。白
+        # 名单纪律同上：不进白名单派发侧读到的就是 None
+        "op_gate_window",
+        "op_gate_trees",
+        "op_gate_tails",
         # 收口扣押面（11-04 批）：三键不进白名单＝扣押门只看得到 None——
         # B/C/A 全部假判、门体失效，且失效形态是「门恒放行」而非「门恒拦」
         # （与 :135 基线锚点键同一条死法：冻结侧算得出、派发侧用不上）。
@@ -2596,6 +2604,44 @@ class Coordinator:
                     round_no=round_no,
                 )
 
+        # 净树门拒收的现场章（#57，11-08 115 run B 实锤）：environment 类门拒绝
+        # 此前不进任何窗（bench 窗只数 build 类）——三连拒直落熔断，agent 环
+        # 结构性不可达（病灶与实锤详见 ``om.gate_failure_state``）。一败即具备
+        # 停派条件（确定性失败无偶发成分，与 bench/prof 的两败开窗语义差在此），
+        # 但窗开还要实盘复核：章里的清单与当前树一字未变才继续停派；树净或另有
+        # 其变即窗关，下一 tick 自动重派基线复测自证，再拒落新章、窗按新章重开，
+        # 自洽无死锁
+        gate = om.gate_failure_state(
+            self.store.tasks_by_state("failed"), round_no=round_no
+        )
+        if gate is not None and not self._gate_still_refusing(gate):
+            gate = None
+        if gate is not None:
+            # 审计留名（``op_bench_broken`` 同款、键控去重）：离线复算 op_decision
+            # 时分得清「窗开着停派等回退」与「候选从未被派发过」——实盘复核的
+            # 结论（树此刻仍与章一致）是当场事实，任务行留不下它，只有事件留得下
+            gate_key = (
+                f"{round_no}:{gate['tree']}:{len(gate['modified'])}:{gate['strikes']}"
+            )
+            gate_logged = {
+                str((row.get("payload") or {}).get("key") or "")
+                for row in self.store.events(event_type="op_gate_refused")
+            }
+            if gate_key not in gate_logged:
+                self.store.append_event(
+                    "op_gate_refused",
+                    {
+                        "key": gate_key,
+                        "op": op,
+                        "tree": gate["tree"],
+                        "modified": list(gate["modified"]),
+                        "strikes": gate["strikes"],
+                        "tails": list(gate["tails"]),
+                    },
+                    phase=pm.OPERATOR_TUNING,
+                    round_no=round_no,
+                )
+
         facts: dict[str, Any] = om.freeze_op_inputs(
             tuning_dir,
             op_state=str(state.get("op_state")),
@@ -2619,6 +2665,14 @@ class Coordinator:
                 "op_prof_gauge": prof["gauge"] if prof else None,
                 "op_prof_window": bool(prof and prof["window"]),
                 "op_prof_tails": tuple(prof["tails"]) if prof else (),
+                # 净树门拒收窗（#57）：实盘复核后的 ``gate`` 决定窗开与否，
+                # ``pending_proposal`` 开窗渲染从冻结输入取——与 bench/prof 两个
+                # 窗同一条纪律：派发层盖章、开窗渲染、白名单三处同一出处。
+                # ``op_gate_trees`` 是渲染好的现场行（树＋改动数＋前 5 个文件名），
+                # ``op_gate_tails`` 是最近失败的末行
+                "op_gate_window": bool(gate),
+                "op_gate_trees": gate["site"] if gate else "",
+                "op_gate_tails": tuple(gate["tails"]) if gate else (),
                 # 用户显式收益目标（--goal → intent.goal.target_gain_pct → run 级
                 # 参数，run/resume 两条构造路径都带）：停止准则的达标线随它走，
                 # 不再恒按噪声带（真机账 #4）。非正数在 iteration_state 里按
@@ -2735,6 +2789,36 @@ class Coordinator:
                         round_no=round_no,
                     )
         return facts
+
+    def _gate_still_refusing(self, gate: dict[str, Any]) -> bool:
+        """净树门拒收章的实盘复核（``_op_facts`` 调；章来自 ``om.gate_failure_state``）。
+
+        章记的是拒收**发生时**的现场；窗开与否按**此刻**的树说——章里的清单与
+        实盘 ``tree_status`` 一字未变才认定「同一份失败必然复现」，继续停派。
+        树已净、清单有变、章中的树不在可编辑清单里、状态探不出，都返回
+        False＝窗关：下一 tick 自动重派基线复测自证，再拒落新章、窗按新章
+        重开，自洽无死锁。复核失败一律不抛——探不出时窗关（派回去复测）与
+        净树门执行器「探不出不拦」是同一条降级纪律：量不出的东西既不派任务
+        也不拦任务，永远留给复测去说话。
+        """
+        from msagent.tuner_orchestrator.executors import patch as pt
+
+        tree = str(gate.get("tree") or "")
+        if not tree:
+            return False
+        try:
+            trees = {str(item) for item in pt.editable_trees(self.deps)}
+        except Exception:
+            return False
+        if tree not in trees:
+            return False
+        try:
+            status = pt.tree_status(self.deps, tree)
+        except Exception:
+            return False
+        if not status.is_git:
+            return False
+        return tuple(status.modified) == tuple(gate.get("modified") or ())
 
     def _tuning_result_registered(self, round_no: int) -> bool:
         """出：该轮 tuning_result.json 是否经登记（事件流查询、A 案）。

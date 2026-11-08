@@ -3080,6 +3080,13 @@ def test_a_baseline_refuses_to_measure_a_dirty_tree(tmp_path):
     assert result.error_class == "environment"
     assert "已跟踪改动" in (result.error or "")
     assert scripts.argv == [], "脏树上不得开跑基准命令"
+    # 拒收章（#57）：environment 类门拒绝此前只留文案，进不了任何窗——agent 环
+    # 结构性不可达。章随失败行落 metrics，``om.gate_failure_state`` 读它开窗
+    assert result.metrics["dirty_tree"] == str(tmp_path / "repo")
+    assert result.metrics["dirty_modified"] == [
+        "vllm_ascend/core.py",
+        "vllm_ascend/ops/x.py",
+    ]
 
 
 def test_a_baseline_refuses_when_only_the_upstream_tree_is_dirty(tmp_path):
@@ -3097,6 +3104,9 @@ def test_a_baseline_refuses_when_only_the_upstream_tree_is_dirty(tmp_path):
     assert "已跟踪改动" in (result.error or "")
     assert "block_table" in (result.error or "")
     assert scripts.argv == [], "上游树脏时同样不得开跑基准命令"
+    # 章记的是拒收发生时验脏的那棵树（#57）——窗的实盘复核以此对树比对
+    assert result.metrics["dirty_tree"] == str(tmp_path / "upstream")
+    assert result.metrics["dirty_modified"] == ["vllm/v1/worker/block_table.py"]
 
 
 def test_a_baseline_measures_when_both_trees_are_clean(tmp_path):

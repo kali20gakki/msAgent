@@ -381,6 +381,7 @@ def _pending(
     refusal = None
     bench = None
     prof = None
+    gate = None
     edit_refusal: dict[str, Any] | None = None
     if store is not None:
         # plan 被执行器拒收的事实与协调器同一份算法（``om.active_plan_refusal``）：
@@ -417,6 +418,15 @@ def _pending(
             edit_refusal = om.last_edit_refusal(
                 store, phase=proj.phase, round_no=round_no
             )
+        # 净树门拒收窗（#57）同一条纪律：``om.gate_failure_state`` 共用——
+        # 协调器侧实盘复核后停派，这里不实盘（投影没有执行器依赖），有章
+        # 即渲染；树已净、复测落定前的短窗内多渲染一句「等回退」，等待项
+        # 文案预教了「树已净则无需动作」，无害。不设 op 守卫与协调器同形：
+        # 拒收章属于轮内现场，不随选中的算子走
+        gate = om.gate_failure_state(
+            store.tasks_by_state("failed"),
+            round_no=round_no,
+        )
 
     # 错通道形态的两项与冻结同一取数口（``om.profile_form_facts``，plan.json
     # mtime 纪元键控）：规划器经白名单别名读冻结值，这里读盘上现场——同一份
@@ -444,6 +454,12 @@ def _pending(
             "op_bench_tails": tuple(bench["tails"]) if bench else (),
             "op_prof_window": bool(prof and prof["window"]),
             "op_prof_tails": tuple(prof["tails"]) if prof else (),
+            # 净树门拒收窗（#57）：一败即窗（确定性失败），有章即开——与协调器
+            # extra 三键同键名同语义，pending_proposal 的渲染分支从这两处取
+            # 的是同一份事实
+            "op_gate_window": bool(gate),
+            "op_gate_trees": gate["site"] if gate else "",
+            "op_gate_tails": tuple(gate["tails"]) if gate else (),
         },
         # 拒收感知（#56）：op.edit 的指纹校验在会话结束后才跑，被拒会话读不到自己
         # 的拒绝，下段会话的「控制面此刻在等什么」若无条件说等 op.edit，它会照做
