@@ -1066,6 +1066,14 @@ class Coordinator:
         真机 r11 实锤：计数跨 unblock 累计 3→4，解除后第一次重试当场再熔断、
         零 agent 会话，量具修复环（#51/#53 窗）结构性轮不到开。两条分界取
         较晚者（``_failure_account_since``）。
+
+        **点名快照优先于时刻**（件1 时钟粒度补刀）：``run_unblocked`` 事件随带
+        解除时刻已在账的失败行 id 快照（见 :meth:`unblock`），此处按行身份排除
+        ——确定的旧账排确定的名。时刻判法（``>=`` 严侧）在时钟粒度内会 tie，
+        本机实测 ``datetime.now`` 量化步长毫秒级，tie 时把确定的旧账数进新账、
+        修复窗被同一毫秒内的旧账吃掉；按行身份判不受时钟粒度影响。事件无
+        快照键（b592e2e 时代老事件）或格式坏时 ``_unblock_stale_ids`` 返 None，
+        回退纯时刻判法——宁多算不赦免的严侧兜底不翻版。
         """
         from msagent.tuner_orchestrator.state import codeid
 
@@ -1076,7 +1084,28 @@ class Coordinator:
             and int(row.get("round_no") or 0) == round_no
             and row.get("kind") == kind
         ]
+        stale = self._unblock_stale_ids()
+        if stale:
+            rows = [row for row in rows if row.get("task_id") not in stale]
         return len(codeid.rows_since(rows, self._failure_account_since()))
+
+    def _unblock_stale_ids(self) -> set[str] | None:
+        """出：最近一次 ``run_unblocked`` 点名的旧失败行 id 集；无键/格式坏＝None。
+
+        解除分界的第一判据：按行身份判「解除前已在账」——确定事实，不受
+        时钟粒度影响（时刻判法退居兜底与老事件回退面，见
+        :meth:`_failure_account_since`）。最近一次事件的键说了算：失败行是
+        终态行，最近快照仍含全部历史残留，更早的解除被更近的盖住；键不在
+        （b592e2e 时代老事件）或格式坏＝None，消费方回退时刻判法＝严侧
+        兜底，不翻版不炸老 run。
+        """
+        stale: Any = None
+        for row in self.store.events(event_type="run_unblocked"):
+            payload = row.get("payload") or {}
+            stale = payload.get("stale_task_ids")
+        if not isinstance(stale, list):
+            return None
+        return {str(item) for item in stale}
 
     def _failure_account_since(self) -> str:
         """出：失败计数起算时刻——代码分界与最近一次 ``run_unblocked`` 的较晚者。
@@ -1084,6 +1113,13 @@ class Coordinator:
         解除断点读事件 ts。它与任务行 ``finished_at`` 出自同一进程 lineage 的
         UTC ISO 时钟，没有 codeid 注释里那种跨进程对时问题；解析不了的断点
         不认——宁多算不赦免，与 ``codeid.rows_since`` 的严侧同向。
+
+        【件1 时钟粒度补刀后定位】本时刻判法对 unblock 分界退居兜底与老事件
+        回退面：新面 ``run_unblocked`` 事件的**点名快照**（``stale_task_ids``）
+        才是解除分界的第一判据——时刻在时钟粒度内会 tie（本机量化步长毫秒级），
+        tie 时严侧 ``>=`` 把确定在解除前的旧账数进新账；快照键缺（老事件）时
+        本判法即全权接管，行为与 b592e2e 原面零回退。代码分界不涉 unblock，
+        仍由本判法独立承担。
         """
         from datetime import datetime
 
@@ -2144,6 +2180,15 @@ class Coordinator:
         ``stop_reason=="blocked"``（熔断类停止——kind 失败上限不进机器
         BLOCKED，只记 run 停止原因，``_dispatch_planned`` 的熔断路径即此形）。
         两层都没有时是幂等空操作，不落分界点——否则一次顺手调用就能清空失败账。
+
+        【点名快照（件1 时钟粒度补刀）】时刻判法在时钟粒度内会 tie——本机
+        Windows 实测 ``datetime.now`` 量化步长毫秒级（300000 次紧循环读只有
+        ~300 个不同值），解除前最后一笔失败的 ``finished_at`` 与本事件 ts 落进
+        同一时钟步时等值，``rows_since`` 的严侧 ``>=`` 把确定在解除前的旧账
+        数进新账，修复窗被同一毫秒内的旧账吃掉（test_unblocked_retry 闪败
+        两枪同根）。故真解除同时在事件里落**点名快照** ``stale_task_ids``
+        ＝解除时刻已在账的失败行 id 全集，``_repeated_failures`` 按行身份
+        排除——确定事实不受时钟粒度影响；老事件无键回退时刻判法零回退。
         """
         was_blocked = self.machine.is_blocked
         run_was_stopped = (self.store.get_run() or {}).get("stop_reason") == "blocked"
@@ -2156,6 +2201,10 @@ class Coordinator:
                     "detail": detail,
                     "phase": self.machine.phase,
                     "round_no": self.machine.round_no,
+                    "stale_task_ids": [
+                        row.get("task_id") or ""
+                        for row in self.store.tasks_by_state("failed")
+                    ],
                 },
                 phase=self.machine.phase,
                 round_no=self.machine.round_no,

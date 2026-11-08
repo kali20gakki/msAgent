@@ -1725,6 +1725,87 @@ def test_unblocked_retry_gets_a_fresh_failure_account(tmp_path):
         coordinator.close()
 
 
+def test_unblocked_boundary_tie_does_not_resurrect_old_account(tmp_path, monkeypatch):
+    """解除分界与旧账 finished_at 等值（同一时钟步）不得把旧账数进新账。
+
+    件1 时钟粒度补刀的确定性复现：本机 ``datetime.now`` 量化粗（300000 次紧
+    循环读只有 ~300 个不同值，步长毫秒级），解除前最后一笔失败的 finished_at
+    与 run_unblocked 事件 ts 落进同一时钟步时等值——时刻判法的严侧 ``>=`` 会把
+    确定在解除前的旧账数进新账，修复窗被同一毫秒内的旧账吃掉
+    （test_unblocked_retry_gets_a_fresh_failure_account 闪败两枪同根）。
+    此处把 tie 注入成确定事实：unblock 时把事件 ts 钉在段1 末笔失败的
+    finished_at 上，点名快照按行身份排除旧账，不看时刻。
+    """
+    from msagent.tuner_orchestrator.state import store as store_module
+
+    coordinator = make_coordinator(tmp_path, service=FakeService(healthy=False))
+    try:
+        first = coordinator.run(max_ticks=20)
+        assert first.stop_reason == "blocked"
+        failures = coordinator.store.tasks_by_state("failed")
+        assert len(failures) == MAX_KIND_FAILURES
+        last_finished = failures[-1]["finished_at"]
+        assert last_finished
+
+        monkeypatch.setattr(store_module, "_now", lambda: last_finished)
+        coordinator.unblock(detail="时钟 tie 注入")
+        monkeypatch.undo()
+        events = coordinator.store.events(event_type="run_unblocked")
+        assert events and events[-1]["ts"] == last_finished, "tie 注入须先自证成立"
+
+        second = coordinator.run(max_ticks=20)
+        assert second.stop_reason == "blocked", "病因未除（服务仍坏）最终仍须回人工"
+        total = len(
+            [
+                row
+                for row in coordinator.store.tasks_by_state("failed")
+                if row["kind"] == "service.start"
+            ]
+        )
+        assert total == 2 * MAX_KIND_FAILURES, (
+            "分界点与旧账 finished_at 等值时，点名快照须按行身份排除旧账"
+        )
+    finally:
+        coordinator.close()
+
+
+def test_unblocked_event_snapshots_stale_failure_ids(tmp_path):
+    """run_unblocked 落点名快照：解除时刻已在账的失败行 id 全集进事件 payload。"""
+    coordinator = make_coordinator(tmp_path, service=FakeService(healthy=False))
+    try:
+        first = coordinator.run(max_ticks=20)
+        assert first.stop_reason == "blocked"
+        before = {
+            row["task_id"] for row in coordinator.store.tasks_by_state("failed")
+        }
+        assert before, "熔断后失败行必须在账"
+        coordinator.unblock(detail="快照钉")
+        events = coordinator.store.events(event_type="run_unblocked")
+        assert events, "真解除必须落 run_unblocked 事件"
+        stale = events[-1]["payload"].get("stale_task_ids")
+        assert stale is not None, "新面事件必须带点名快照键"
+        assert set(stale) == before, "快照须是解除时刻失败行 id 的全集"
+    finally:
+        coordinator.close()
+
+
+def test_stale_ids_fall_back_to_timestamp_boundary_for_legacy_events(tmp_path):
+    """b592e2e 时代老事件（无点名快照键）回退时刻判法：不翻版不炸老 run。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.store.append_event(
+            "run_unblocked",
+            {"detail": "老面事件", "phase": "OPERATOR_TUNING", "round_no": 1},
+            phase="OPERATOR_TUNING",
+            round_no=1,
+        )
+        assert (
+            coordinator._unblock_stale_ids() is None  # noqa: SLF001
+        ), "老事件无键＝None＝消费方回退时刻判法"
+    finally:
+        coordinator.close()
+
+
 def test_loop_stalls_when_no_task_and_no_exit(tmp_path):
     """既无任务可派、出口条件也不满足时判停滞，而非无声空转耗尽预算。"""
     coordinator = make_coordinator(tmp_path, params={"intent": {"mode": "full_loop"}})
