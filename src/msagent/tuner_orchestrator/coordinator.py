@@ -1489,7 +1489,14 @@ class Coordinator:
         """
         count = 0
         for task in channel.take_pending():
-            self.dispatcher.submit(task)
+            if not self.dispatcher.submit(task):
+                # 同 id 重放被 append-only 拒收（11-08 件2）：不执行、不入
+                # outcome.tasks——重放的处置已在 task_submit_refused 事件里留痕
+                outcome.detail = (outcome.detail or "") + (
+                    f"{task.kind} 任务 {task.task_id} 与已有任务行撞号，未重放执行"
+                    "（审计见 task_submit_refused 事件）。\n"
+                )
+                continue
             result = self.dispatcher.execute(task)
             outcome.tasks.append(task.task_id)
             count += 1
@@ -1623,7 +1630,14 @@ class Coordinator:
                 outcome.detail = f"{task.kind} 已在排队中，本 tick 不重复规划"
                 return "yield"
 
-            self.dispatcher.submit(task)
+            if not self.dispatcher.submit(task):
+                # 机器规划走预留计数器取号，撞号＝控制面内部异常而非业务形态；
+                # 跳过执行并把异常说出来，不让它在静默里变成「规划了但没派」
+                outcome.detail = (outcome.detail or "") + (
+                    f"{task.kind} 任务 {task.task_id} 撞已存在任务行，本 tick 跳过"
+                    "（审计见 task_submit_refused 事件）。\n"
+                )
+                continue
             result = self.dispatcher.execute(task, extra={"inputs": context.inputs})
             outcome.tasks.append(task.task_id)
             outcome.progressed = True

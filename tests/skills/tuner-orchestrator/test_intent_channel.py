@@ -1101,3 +1101,28 @@ def test_reader_routes_named_kinds_to_their_artifacts(run):
     )
     reader = ct.ContextReader(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
     assert reader("baseline", {})["ok"] is True
+
+
+def test_two_proposals_before_dispatch_get_distinct_task_ids(run):
+    """同一会话缓冲期内两条同 kind 提案：task_id 不同（11-08 件2 回归）。
+
+    真机 r2 撞号形态：序号在 route 期分配、任务行到 drain 期（会话收工后
+    take_pending）才落库，中间隔着 pending 缓冲——按 ``tasks_by_round`` 行数
+    推算使缓冲里的任务隐形，同批第二条同 kind 意图拿到同一个序号＝同一个
+    task_id，INSERT OR REPLACE 把先落库那条的终态洗掉（op.plan-0036 被同号
+    重放带旧判据静默覆盖回旧版）。预留计数器接管取号后，缓冲期内每条提案
+    各占一个号。
+    """
+    run_dir, store = run
+    payload = fill_args("op.plan", {"action_name": "op.plan"})
+    evidence = list(ac.action("op.plan").evidence_required)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.OPERATOR_TUNING, round_no=2)
+    first = channel.emit(im.PROPOSE_ACTION, payload, evidence)
+    second = channel.emit(im.PROPOSE_ACTION, payload, evidence)
+    assert first["accepted"] is True and second["accepted"] is True
+    assert first["task_id"] != second["task_id"]
+    # drain：两条都过 append-only 登记（不再互相顶号）
+    pending = channel.take_pending()
+    assert [t.task_id for t in pending] == [first["task_id"], second["task_id"]]
+    for task in pending:
+        assert store.insert_task(task.to_dict()) is True

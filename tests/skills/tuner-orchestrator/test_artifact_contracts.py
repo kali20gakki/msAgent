@@ -322,6 +322,7 @@ def plan_sequence(phase: str, kinds: tuple[str, ...]) -> list[str]:
         def __init__(self) -> None:
             self.done: list[str] = []
             self.run_dir = Path(".")
+            self._next_seq = 0
 
         def tasks_by_state(self, state: str) -> list[dict]:
             if state != "succeeded":
@@ -330,6 +331,11 @@ def plan_sequence(phase: str, kinds: tuple[str, ...]) -> list[str]:
 
         def tasks_by_round(self, round_no: int) -> list[dict]:
             return []
+
+        def next_task_seq(self, round_no: int) -> int:
+            # 预留计数器的假件（11-08 件2）：单调即可，这里不验唯一性
+            self._next_seq += 1
+            return self._next_seq
 
         def task_metric(self, task_id: str, key: str):
             return None

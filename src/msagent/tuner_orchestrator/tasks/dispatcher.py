@@ -25,6 +25,8 @@ Coordinator 在启动时注册；合成测试中可注册假执行器，无需�
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -51,6 +53,20 @@ DEFAULT_TIMEOUT_SEC = 1800
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _params_fingerprint(params: dict | None) -> str | None:
+    """入：``params`` 任务参数。出：16 位 sha256 指纹（不可序列化返回 None）。
+
+    只给 ``task_submit_refused`` 事件用——重放侧的参数不必整段入账（旧的在
+    已有任务行里，整段照抄两份是账面噪声），一个可与既有行 params_json 对
+    比的指纹够定位差异。
+    """
+    try:
+        canonical = json.dumps(params or {}, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
 class ExecutorRegistry:
@@ -108,18 +124,50 @@ class Dispatcher:
 
     # ------------------------------------------------------------ 派发
 
-    def submit(self, task: Task) -> None:
+    def submit(self, task: Task) -> bool:
         """登记一个待执行任务。
 
-        入：``task`` 任务对象。出：无（写入 tasks 表，状态为 queued）。
+        入：``task`` 任务对象。出：是否登记成功（``task_id`` 已存在时拒收，
+        返回 False 且**不覆盖、不执行**——调用方须检查返回值，False 时不得
+        再调 :meth:`execute`）。
+
+        任务行 append-only（11-08 件2）：真机 r2 的 op.plan-0036 于 13:00
+        succeeded 落终稿，13:09 同 task id 重放、params 带旧判据，INSERT OR
+        REPLACE 把终态行洗掉后重执行——判据面静默回退到旧版，attempt-9 才
+        自诊出来、plan-0038 重修解冻。重放从此在这里被拒收留痕：同内容重放
+        有幂等复用盖着（execute 第 1 步，succeeded 才匹配），能走到同 id
+        重提的都是换参数的越轨形态——拒收并把两侧 params 指纹入账，供审计
+        比对差异。
         """
-        self.store.insert_task(task.to_dict())
+        if not self.store.insert_task(task.to_dict()):
+            existing = self.store.get_task(task.task_id)
+            self.store.append_event(
+                "task_submit_refused",
+                {
+                    "task_id": task.task_id,
+                    "kind": task.kind,
+                    "origin": task.origin,
+                    "reason": "duplicate_task_id",
+                    "existing_state": (existing or {}).get("state"),
+                    "existing_params": (existing or {}).get("params_json"),
+                    "incoming_params": _params_fingerprint(task.params),
+                    "hint": (
+                        "任务行 append-only，同 id 不重放不覆盖。同内容重放由幂等"
+                        "复用盖着（不需要同 id 重提）；修订提案走新意图（新 id 自动"
+                        "分配）"
+                    ),
+                },
+                phase=task.phase,
+                round_no=task.round_no,
+            )
+            return False
         self.store.append_event(
             "task_submitted",
             {"task_id": task.task_id, "kind": task.kind, "origin": task.origin},
             phase=task.phase,
             round_no=task.round_no,
         )
+        return True
 
     def execute(self, task: Task, *, extra: dict[str, Any] | None = None) -> TaskResult:
         """执行单个任务（含幂等检查、租约、超时、结果提交）。

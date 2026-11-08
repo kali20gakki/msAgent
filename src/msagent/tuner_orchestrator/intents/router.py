@@ -431,5 +431,10 @@ def _record_denials(
 
 
 def _next_seq(store: StateStore, round_no: int) -> int:
-    """入：``store`` 控制态、``round_no`` 轮号。出：本轮内下一个任务序号。"""
-    return len(store.tasks_by_round(round_no)) + 1
+    """入：``store`` 控制态、``round_no`` 轮号。出：本轮内下一个任务序号。
+
+    走预留计数器（``store.next_task_seq``）：分配点在 route 期而任务行到
+    drain 期才落库，按行数推算会让 pending 缓冲里的任务隐形、同批同 kind
+    意图撞号（11-08 件2，真机 op.plan-0036 被 INSERT OR REPLACE 洗终态）。
+    """
+    return store.next_task_seq(round_no)

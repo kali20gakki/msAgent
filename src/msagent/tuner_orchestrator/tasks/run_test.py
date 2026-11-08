@@ -45,13 +45,17 @@ from typing import TYPE_CHECKING, Any
 
 from msagent.tuner_orchestrator.phases import op_machine as om
 from msagent.tuner_orchestrator.policy import actions as ac
-from msagent.tuner_orchestrator.tasks.model import Task, make_idempotency_key, make_task_id
+from msagent.tuner_orchestrator.tasks.model import (
+    Task,
+    TaskResult,
+    make_idempotency_key,
+    make_task_id,
+)
 
 if TYPE_CHECKING:
     from msagent.tuner_orchestrator.executors.base import ExecutorDeps
     from msagent.tuner_orchestrator.state.store import StateStore
     from msagent.tuner_orchestrator.tasks.dispatcher import Dispatcher
-    from msagent.tuner_orchestrator.tasks.model import TaskResult
 
 __all__ = ["DEFAULT_RUN_TEST_BUDGET", "KIND_BY_TEST", "RunTestTrigger"]
 
@@ -215,7 +219,16 @@ class RunTestTrigger:
                 )
 
         task = self._build_task(action, facts)
-        self._dispatcher.submit(task)
+        if not self._dispatcher.submit(task):
+            # 同 id 重放被 append-only 拒收（11-08 件2）：不执行不烧预算，
+            # 拒收痕在 task_submit_refused 事件里
+            return self._refusal(
+                f"测量任务 {task.task_id} 与已有任务行撞号，未执行——这是控制面"
+                "内部异常，不是你的调用有问题",
+                "原样重试一次；再撞就把 task_submit_refused 事件号报给人工",
+                reason="duplicate_task_id",
+                kind=kind,
+            )
         # 审计键与 intent_* 分开：这不是提案，是触发。used 记本次调用的序号
         # （blocked 不计数，故可能与返回值差一——事件记"第几次按了扳机"，
         # 返回值记"烧了几发"）
@@ -415,7 +428,7 @@ class RunTestTrigger:
         fingerprint = pt.worktree_fingerprint(self._deps)
         return Task(
             task_id=make_task_id(
-                self._round_no, action, len(self._store.tasks_by_round(self._round_no)) + 1
+                self._round_no, action, self._store.next_task_seq(self._round_no)
             ),
             kind=action,
             phase=self._phase,
@@ -456,7 +469,7 @@ class RunTestTrigger:
             task_id=make_task_id(
                 self._round_no,
                 "service.start",
-                len(self._store.tasks_by_round(self._round_no)) + 1,
+                self._store.next_task_seq(self._round_no),
             ),
             kind="service.start",
             phase=self._phase,
@@ -470,7 +483,15 @@ class RunTestTrigger:
             timeout_sec=0,
             origin="coordinator",
         )
-        self._dispatcher.submit(task)
+        if not self._dispatcher.submit(task):
+            # 同 id 重放被 append-only 拒收（11-08 件2）：代起按未成功处置，
+            # 不执行（拒收痕在 task_submit_refused 事件里）
+            return TaskResult(
+                status="failed",
+                error=f"service.start 任务 {task.task_id} 与已有任务行撞号，未执行"
+                "（控制面内部异常，见 task_submit_refused 事件）",
+                error_class="duplicate_task_id",
+            )
         self._store.append_event(
             "run_test_service_start",
             {"kind": "perf", "action": "service.start", "task_id": task.task_id},

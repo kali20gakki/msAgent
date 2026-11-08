@@ -173,7 +173,7 @@ class CallerTools:
             task_id=make_task_id(
                 self._round_no,
                 action,
-                len(self._store.tasks_by_round(self._round_no)) + 1,
+                self._store.next_task_seq(self._round_no),
             ),
             kind=action,
             phase=self._phase,
@@ -187,7 +187,15 @@ class CallerTools:
             timeout_sec=0,
             origin="coordinator",
         )
-        self._dispatcher.submit(task)
+        if not self._dispatcher.submit(task):
+            # 同 id 重放被 append-only 拒收（11-08 件2）：不执行不烧预算，
+            # 拒收痕在 task_submit_refused 事件里
+            return self._refusal(
+                f"反查任务 {task.task_id} 与已有任务行撞号，未执行——这是控制面"
+                "内部异常，不是你的调用有问题",
+                "原样重试一次；再撞就把 task_submit_refused 事件号报给人工",
+                reason="duplicate_task_id",
+            )
         # 审计键与 intent_* 分开（#55 同款纪律）：工具层被拒的调用也要有机器侧
         # 痕迹——「证据不在渲染面＝不存在」
         self._store.append_event(

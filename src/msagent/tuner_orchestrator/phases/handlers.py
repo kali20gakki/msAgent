@@ -186,8 +186,12 @@ class PlanContext:
         return False
 
     def next_seq(self) -> int:
-        """出：本轮内下一个任务的序号（用于生成任务标识）。"""
-        return len(self.store.tasks_by_round(self.round_no)) + 1
+        """出：本轮内下一个任务的序号（用于生成任务标识）。
+
+        走预留计数器（``store.next_task_seq``）而非按 ``tasks_by_round`` 行数
+        推算：通道 pending 缓冲里的任务行还没落库，按行数算会撞号（11-08 件2）。
+        """
+        return self.store.next_task_seq(self.round_no)
 
     def metrics_all(self, kind: str) -> list[dict[str, Any]]:
         """入：``kind`` 任务类型。出：本阶段本轮内该类型各次成功执行的指标列表。

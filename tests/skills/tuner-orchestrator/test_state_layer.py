@@ -1026,3 +1026,92 @@ def test_journal_mode_persists_across_connections(tmp_path):
     finally:
         conn.close()
     assert str(mode).lower() == "wal"
+
+
+# ------------------------------------------- 任务行 append-only 与序号预留（11-08 件2）
+
+
+def test_insert_task_refuses_to_overwrite_an_existing_id(store):
+    """同 task_id 二次插入被拒（返回 False），先落库那行原样不动。
+
+    旧实现 INSERT OR REPLACE：真机 r2 的 op.plan-0036 于 13:00 succeeded 落
+    终稿（libcust_opapi.so 判据面），13:09 同号重放带旧判据把 params/终态/
+    finished_at 整行洗掉——判据面静默回退且无痕，attempt-9 才自诊出来。终态
+    行从此只增不改，重放的处置权交 Dispatcher.submit 的拒收事件。
+    """
+    inserted = store.insert_task(
+        {
+            "task_id": "r001-op.plan-0036",
+            "kind": "op.plan",
+            "params": {"criterion": "libcust_opapi.so"},
+        }
+    )
+    assert inserted is True
+    store.update_task(
+        "r001-op.plan-0036", state="succeeded", finished_at="2026-11-08T13:00:00+00:00"
+    )
+    replayed = store.insert_task(
+        {
+            "task_id": "r001-op.plan-0036",
+            "kind": "op.plan",
+            "params": {"criterion": "libopapi_nn.so"},
+        }
+    )
+    assert replayed is False
+    row = store.get_task("r001-op.plan-0036")
+    assert json.loads(row["params_json"])["criterion"] == "libcust_opapi.so"
+    assert row["state"] == "succeeded"
+    assert row["finished_at"] == "2026-11-08T13:00:00+00:00"
+
+
+def test_next_task_seq_reserves_without_rows(store):
+    """序号预留式递增：任务行不来也不回退（pending 缓冲期取号不撞车）。
+
+    序号在 route 期分配、任务行到 drain 期才落库，中间隔着通道 pending
+    缓冲——旧实现按行数推算，缓冲里的任务隐形，同批第二条同 kind 意图拿到
+    同一个号＝同一个 task_id。
+    """
+    assert store.next_task_seq(1) == 1
+    assert store.next_task_seq(1) == 2
+    assert store.next_task_seq(1) == 3
+    # 行一条没落，第四个号继续前进——洞无害（任务被拒收或提案作废），
+    # 唯一性才是要守的
+    assert store.next_task_seq(1) == 4
+    # 轮别隔离
+    assert store.next_task_seq(2) == 1
+
+
+def test_next_task_seq_backfills_from_legacy_rows(store):
+    """老库补种：既有任务行的 id 尾段反解最大序号，新号从其后起。
+
+    老库（本刀前）没有 task_seq 表；首次取号若从 1 起会回撞已有行——严侧
+    宁可跳号。非标准 id（手工播种）解析失败即跳过。
+    """
+    for seq in (1, 2, 7):
+        assert (
+            store.insert_task({"task_id": f"r001-op.plan-{seq:04d}", "kind": "op.plan"})
+            is True
+        )
+    assert store.next_task_seq(1) == 8
+    assert store.next_task_seq(1) == 9
+
+
+def test_next_task_seq_survives_reopen(tmp_path):
+    """预留计数器持久化：重开库（resume 重启形态）后不重发已用号。
+
+    计数器若只在内存里，coordinator 重启即归零——按行数推算的老问题以
+    「重启后回撞缓冲期已用号」的形态还魂。
+    """
+    run_dir = tmp_path / "run"
+    first = StateStore(run_dir, "r1")
+    try:
+        first.create_run(model="demo")
+        assert first.next_task_seq(1) == 1
+        assert first.next_task_seq(1) == 2
+    finally:
+        first.close()
+    second = StateStore(run_dir, "r1")
+    try:
+        assert second.next_task_seq(1) == 3
+    finally:
+        second.close()

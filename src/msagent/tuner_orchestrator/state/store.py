@@ -129,6 +129,18 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_type ON events(run_id, type);
 
+-- 任务序号预留计数器（11-08 件2）。序号在 route 期分配、任务行到 drain 期才
+-- 落库，中间隔着通道的 pending 缓冲——按行数推算下一个序号会撞号，两条同
+-- kind 意图拿到同一个 task_id 后 INSERT OR REPLACE 把先落库那条的终态洗掉
+-- （真机 r2 op.plan-0036：13:00 succeeded 落终稿、13:09 同号重放带旧判据
+-- 静默覆盖回旧版，attempt-9 才自诊出来）。计数器在分配时即持久化：跨
+-- pending、跨进程、跨 resume 重启都不回退。老库不开销面——建表走
+-- CREATE TABLE IF NOT EXISTS，首次取号时从既有任务行反解最大序号补种。
+CREATE TABLE IF NOT EXISTS task_seq (
+    round_no          INTEGER PRIMARY KEY,
+    next_seq          INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS schema_version (
     version           INTEGER NOT NULL
 );
@@ -296,13 +308,18 @@ class StateStore:
 
     # ------------------------------------------------------------ tasks
 
-    def insert_task(self, task: dict) -> None:
+    def insert_task(self, task: dict) -> bool:
         """入：``task`` 任务字典，必填 ``task_id`` / ``kind``；可选 ``phase``、
         ``round_no``、``params``（执行参数，序列化入库）、``state``（默认 queued）、
         ``idempotency_key``（幂等键，复用已成功结果用）、``origin``
         （coordinator=直派 / agent=AI 提案，字面常量在
         ``intents.router.AGENT_ORIGIN``）、``origin_intent_id``（提案溯源）。
-        出：无（同 task_id 重复调用会覆盖）。
+        出：是否真的插入（``task_id`` 已存在返回 False，**不覆盖**）。
+
+        任务行 append-only（11-08 件2）：旧实现 INSERT OR REPLACE，同 id 重提
+        把先落库那条的 params/终态/finished_at 整行洗掉——真机 r2 的 op.plan-
+        0036 被同号重放带旧判据覆盖，审计与效果双双回退且无痕。终态行从此
+        只增不改，重放的处置权交调用方（见 Dispatcher.submit 的拒收事件）。
         """
         columns = (
             "task_id",
@@ -332,11 +349,73 @@ class StateStore:
             "origin_intent_id": task.get("origin_intent_id"),
             "created_at": _now(),
         }
-        self._conn.execute(
-            f"INSERT OR REPLACE INTO tasks({','.join(columns)})"
-            f" VALUES ({','.join('?' * len(columns))})",
-            tuple(payload[c] for c in columns),
-        )
+        try:
+            self._conn.execute(
+                f"INSERT INTO tasks({','.join(columns)})"
+                f" VALUES ({','.join('?' * len(columns))})",
+                tuple(payload[c] for c in columns),
+            )
+        except sqlite3.IntegrityError:
+            return False
+        return True
+
+    def next_task_seq(self, round_no: int) -> int:
+        """入：``round_no`` 轮号。出：本轮下一个任务序号（**预留式**：调用即占用，
+        任务行可以晚到）。
+
+        序号分配点在 route 期（task_id 要当场回给提案方），而任务行到 drain 期
+        才落库，中间隔着通道 pending 缓冲——旧实现按 ``tasks_by_round`` 行数推算，
+        缓冲里的任务不可见，同批第二条同 kind 意图拿到同一个序号＝同一个
+        task_id。本计数器把「已分配」与「已落库」解耦：分配时即持久化，行不来
+        序号也不回退（可能留洞——任务被拒收或提案作废，洞无害，唯一性才是
+        要守的）。跨进程由 BEGIN IMMEDIATE 的写锁串行化。
+
+        老库兼容：该轮第一次取号时从既有任务行的 id 尾段反解最大序号补种，
+        新一轮从 1 起。
+        """
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            cursor = self._conn.execute(
+                "UPDATE task_seq SET next_seq = next_seq + 1 WHERE round_no = ?",
+                (round_no,),
+            )
+            if cursor.rowcount:
+                row = self._conn.execute(
+                    "SELECT next_seq FROM task_seq WHERE round_no = ?", (round_no,)
+                ).fetchone()
+                value = int(row["next_seq"]) - 1
+            else:
+                value = self._max_task_seq(round_no) + 1
+                self._conn.execute(
+                    "INSERT INTO task_seq(round_no, next_seq) VALUES(?, ?)",
+                    (round_no, value + 1),
+                )
+            self._conn.execute("COMMIT")
+            return value
+        except sqlite3.DatabaseError:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def _max_task_seq(self, round_no: int) -> int:
+        """入：``round_no`` 轮号。出：该轮既有任务行 id 里的最大序号（无行/不可
+        解析为 0）。
+
+        只服务 :meth:`next_task_seq` 的老库补种。id 形如 ``r003-op.plan-0036``，
+        取最后一个 ``-`` 之后的数字段；手工播种的非标准 id 解析失败即跳过
+        （严侧：宁可从更大的序号起，不可回撞已有行）。
+        """
+        rows = self._conn.execute(
+            "SELECT task_id FROM tasks WHERE run_id = ? AND round_no = ?",
+            (self.run_id, round_no),
+        ).fetchall()
+        best = 0
+        for row in rows:
+            tail = str(row["task_id"]).rsplit("-", 1)[-1]
+            try:
+                best = max(best, int(tail))
+            except ValueError:
+                continue
+        return best
 
     def update_task(self, task_id: str, **fields: Any) -> None:
         """入：``task_id``、``**fields`` 要更新的 tasks 表列（如
@@ -381,7 +460,9 @@ class StateStore:
     def tasks_by_round(self, round_no: int) -> list[dict]:
         """入：``round_no`` 轮号。出：该轮的全部任务（含各状态），按创建时间排列。
 
-        任务规划据此生成本轮内的序号，使任务标识按字典序即为派发顺序。
+        **不要**据此推算下一个任务序号（旧做法 ``len(...)+1``）——序号在 route
+        期分配、行到 drain 期才落库，按行数算会撞号，取号一律走
+        :meth:`next_task_seq`。
         """
         rows = self._conn.execute(
             "SELECT * FROM tasks WHERE run_id = ? AND round_no = ? ORDER BY created_at",

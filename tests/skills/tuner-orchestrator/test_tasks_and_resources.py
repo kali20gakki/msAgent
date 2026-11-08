@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import sys
@@ -668,3 +669,81 @@ def test_signal_group_tolerates_dead_process():
     from msagent.tuner_orchestrator.resources.service import _signal_group
 
     _signal_group(999999, signal.SIGTERM)  # 不抛即通过
+
+
+# --------------------------------- 任务行 append-only 与重放拒收（11-08 件2）
+
+
+def test_submit_refuses_replay_and_never_reexecutes(dispatcher, store):
+    """同 task_id 重放：submit 拒收留痕，不覆盖、不执行。
+
+    真机 r2 实锤：op.plan-0036 于 13:00 succeeded 落终稿，13:09 同号重放带
+    旧判据——INSERT OR REPLACE 洗终态＋重执行，判据面静默回退到旧版，
+    attempt-9 才自诊出来。append-only 后重放在 submit 就被弹回：
+    ``task_submit_refused`` 事件带两侧参数指纹供审计比对，执行器零调用，
+    原行原样。
+    """
+    calls: list[str] = []
+
+    def _executor(context):
+        calls.append(context.task.task_id)
+        return {"status": "succeeded"}
+
+    dispatcher.registry.register("op.plan", _executor)
+    task = Task(
+        task_id="r001-op.plan-0036",
+        kind="op.plan",
+        params={"criterion": "libcust_opapi.so"},
+    )
+    assert dispatcher.submit(task) is True
+    assert dispatcher.execute(task).ok
+    assert calls == ["r001-op.plan-0036"]
+
+    replay = Task(
+        task_id="r001-op.plan-0036",
+        kind="op.plan",
+        params={"criterion": "libopapi_nn.so"},
+    )
+    assert dispatcher.submit(replay) is False
+    # 执行器没被第二次调到；原行参数与终态未被洗
+    assert calls == ["r001-op.plan-0036"]
+    row = store.get_task("r001-op.plan-0036")
+    assert row["state"] == "succeeded"
+    assert json.loads(row["params_json"])["criterion"] == "libcust_opapi.so"
+
+    refused = store.events(event_type="task_submit_refused")
+    assert len(refused) == 1
+    payload = refused[0]["payload"]
+    assert payload["reason"] == "duplicate_task_id"
+    assert payload["existing_state"] == "succeeded"
+    # 旧侧整段、新侧指纹——审计能定位「谁带着哪版参数来重放」
+    assert "libcust_opapi.so" in str(payload["existing_params"])
+    assert payload["incoming_params"]
+
+
+def test_dispatched_tasks_get_distinct_ids_across_the_pending_gap(dispatcher, store):
+    """同一通道缓冲期内两条同 kind 任务：id 不同、都登记、都执行。
+
+    这是撞号根因的正面回归：序号在 route 期分配、行到 drain 期才落库，
+    预留计数器把「已分配」与「已落库」解耦后，pending 里第二条不再隐形。
+    """
+    calls: list[str] = []
+
+    def _executor(context):
+        calls.append(context.task.task_id)
+        return {"status": "succeeded"}
+
+    dispatcher.registry.register("op.plan", _executor)
+    pending = [
+        Task(
+            task_id=make_task_id(1, "op.plan", store.next_task_seq(1)),
+            kind="op.plan",
+            params={"criterion": f"lib-{index}"},
+        )
+        for index in range(2)
+    ]
+    assert pending[0].task_id != pending[1].task_id
+    for task in pending:
+        assert dispatcher.submit(task) is True
+        assert dispatcher.execute(task).ok
+    assert sorted(calls) == sorted([t.task_id for t in pending])
