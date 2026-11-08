@@ -481,6 +481,23 @@ def _section_pending(proj: StateProjection) -> list[str]:
         "取事实（`REQUEST`）是手段不是目的。确实缺判断依据时先取，取完就提。",
         "",
     ]
+    if proj.pending_action == "op.plan" and proj.plan_present:
+        # 修订纪律（11-08 件3）。真机 r2 三连形态：agent 手拼字段集修订 op.plan
+        # ——0034 丢了 align_command（到门才发现）、0036 带旧判据静默覆盖回旧版
+        # （attempt-9 自诊＋plan-0038 重修才解冻）。修订的正确形态只有一种：
+        # 整面复用盘上已接纳的 plan.json，改你要改的，提。
+        lines += [
+            "### 修订 op.plan＝整面复用盘上那份，不要手拼",
+            "",
+            "盘上已有该算子**已接纳**的 plan.json——控制面在等的是**修订**不是首提。"
+            "正确做法：直接读盘上 "
+            f"`{proj.run_dir}/round-{proj.round_no}/tuning/` 下该算子的 plan.json，"
+            "**整面复用它的全部字段**，只改你要改的那几处再提。手拼字段集＝丢键"
+            "（真机 r2：0034 连 `align_command` 都丢、0036 手拼带旧判据把判据面"
+            "静默覆盖回旧版，各烧一整轮才自诊出来）。emit 回执的预检 warning 会"
+            "点名你丢了哪些键——当场补齐重提，不要收工。",
+            "",
+        ]
     if proj.pending_action == "op.edit":
         # 改-测循环的明路（P2.7）。只在等 op.edit 时渲染——该等待只发生在
         # OPERATOR_TUNING 的 operator 会话里，角色面天然正确，不用再传角色参数。

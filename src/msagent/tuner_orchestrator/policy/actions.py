@@ -574,7 +574,11 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
             "**bound 分析判得候选已接近硬件上限时**，可在 hardware_limit_evidence "
             "里给出证据陈述（引 msopprof 读数与出处，非空字符串）——停止准则会"
             "记录它；默认仅记录不据此终止，是否采信由 run 级 stop_conditions 配置"
-            "决定"
+            "决定。**修订（盘上已有本算子的 plan.json）＝整面复用改参**：直接读"
+            "盘上那份，保留它的全部字段、只改你要改的，再提。手拼字段集＝丢键"
+            "（真机 r2：0034 连 align_command 都丢、0036 手拼带旧判据把判据面"
+            "静默覆盖回旧版，各烧一整轮）；emit 回执的预检 warning 会点名丢掉的"
+            "键，当场补齐重提"
         ),
         evidence=("shapes_topn",),
         # 采集参数、基准命令与精度命令都由本动作落盘，供确定性任务取用。

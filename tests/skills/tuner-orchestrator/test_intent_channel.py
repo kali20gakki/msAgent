@@ -1126,3 +1126,73 @@ def test_two_proposals_before_dispatch_get_distinct_task_ids(run):
     assert [t.task_id for t in pending] == [first["task_id"], second["task_id"]]
     for task in pending:
         assert store.insert_task(task.to_dict()) is True
+
+
+# ----------------- op.plan 修订预检（11-08 件3）
+
+
+def _write_plan(run_dir: Path, op: str, plan: dict) -> None:
+    """按执行器落盘位置写一份已接纳 plan.json（round-2 修订现场用）。"""
+    path = run_dir / "round-2" / "tuning" / op / "plan.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+
+
+def test_op_plan_revision_precheck_names_dropped_keys(run):
+    """修订丢键当场点名：盘上 plan.json 有而提案没给的键进 warning。
+
+    真机 r2：0034 手拼修订连 align_command 都丢——到测量门才被发现，一整轮
+    白烧。预检挪到 emit 回执：agent 同会话即可补齐重提。盘上值为 None 的键
+    不是损失，不点名。
+    """
+    run_dir, store = run
+    _write_plan(
+        run_dir,
+        "demo_op",
+        {
+            "op": "demo_op",
+            "benchmark_command": ["python", "bench.py"],
+            "align_command": "python align.py",
+            "timing_regex": r"kernel_avg_us=([0-9.]+)",
+            "accuracy_regex": None,
+        },
+    )
+    payload = fill_args("op.plan", {"action_name": "op.plan"})
+    payload["args"]["work_dir"] = str(run_dir)  # 现存目录，排除 work_dir 告警
+    evidence = list(ac.action("op.plan").evidence_required)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.OPERATOR_TUNING, round_no=2)
+    answer = channel.emit(im.PROPOSE_ACTION, payload, evidence)
+    assert answer["accepted"] is True
+    warning = answer.get("warning") or ""
+    assert "align_command" in warning
+    assert "整面复用" in warning
+    # 盘上值为 None 的键（accuracy_regex）不算丢
+    assert "accuracy_regex" not in warning.replace("accuracy_regex 给了", "")
+
+
+def test_op_plan_first_proposal_gets_no_revision_warning(run):
+    """首提（盘上没有 plan.json）不带修订预检——没有对照面就不告警。"""
+    run_dir, store = run
+    payload = fill_args("op.plan", {"action_name": "op.plan"})
+    payload["args"]["work_dir"] = str(run_dir)
+    evidence = list(ac.action("op.plan").evidence_required)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.OPERATOR_TUNING, round_no=2)
+    answer = channel.emit(im.PROPOSE_ACTION, payload, evidence)
+    assert answer["accepted"] is True
+    assert "整面复用" not in (answer.get("warning") or "")
+
+
+def test_op_plan_precheck_flags_unpaired_regex_and_missing_work_dir(run):
+    """成对键与 work_dir 现存两条轻核对：accuracy_regex 无 command、目录
+    不现存，各给一句可操作的告警。"""
+    run_dir, store = run
+    payload = fill_args("op.plan", {"action_name": "op.plan"})
+    payload["args"]["accuracy_regex"] = r"\"accuracy\":\s*\"pass\""
+    payload["args"]["work_dir"] = str(run_dir / "no-such-dir")
+    evidence = list(ac.action("op.plan").evidence_required)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.OPERATOR_TUNING, round_no=2)
+    answer = channel.emit(im.PROPOSE_ACTION, payload, evidence)
+    assert answer["accepted"] is True
+    warning = answer.get("warning") or ""
+    assert "accuracy_command" in warning
+    assert "no-such-dir" in warning

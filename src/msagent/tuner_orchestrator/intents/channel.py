@@ -157,6 +157,17 @@ class IntentChannel:
                     + "；".join(errors[:3])
                     + (f" 等 {len(errors) - 3} 项" if len(errors) > 3 else "")
                 )
+        # op.plan 修订预检（11-08 件3）：与 SUBMIT_RESULT 预检同一条纪律——接纳
+        # 归门禁，这里只把「手拼字段集丢键」当场说破。真机 r2 三连形态：0034 手拼
+        # 丢了 align_command（连门都到不了才被发现）、0036 手拼带旧判据静默覆盖
+        # 回旧版——修订的正确形态是整面复用盘上已接纳的 plan.json 改参
+        if result.accepted and str(intent_type) == im.PROPOSE_ACTION:
+            revision_gaps = self._plan_revision_gaps(intent.payload)
+            if revision_gaps:
+                prefix = answer.get("warning") or ""
+                answer["warning"] = (
+                    (prefix + " " if prefix else "") + revision_gaps
+                )
         return answer
 
     def _op_state(self) -> str | None:
@@ -205,6 +216,77 @@ class IntentChannel:
             return [f"{rel} 不是合法 JSON：{exc}"]
         errors, _ = schema.validate_tuning_result(data, path=rel, round_no=self.round_no)
         return [str(e) for e in errors] or None
+
+    def _plan_revision_gaps(self, payload: dict[str, Any]) -> str | None:
+        """出：``op.plan`` 修订形态的缺键/失配告警；非 op.plan、非修订或无缺口
+        返回 None。
+
+        三道轻量核对（11-08 件3，真机 r2 三连形态的当面拦截）：
+
+        1. **修订对照**——盘上已有该算子的 plan.json（已接纳）而本次提案没给
+           其中的键：修订＝**整面复用盘上那份改参**，手拼字段集丢键＝「提了、
+           落盘即丢」（0034 连 align_command 都丢）。只对盘上有值的键报警：
+           盘上本就是 None 的键不是损失。
+        2. **成对键**——``accuracy_regex`` 给了而 ``accuracy_command`` 没给：
+           正则没有可命中的输出源，精度读数判定永不成立。
+        3. **work_dir 现存**——量具三处（基准/采集/精度）都在它下面跑，不现存
+           即三处同死。
+
+        与收口校验的分工：这里是**告警不拦截**（warning 正交于接纳），把门禁
+        要到执行期才说的话提前到回执里——agent 同会话即可改了重提。
+        """
+        if str(payload.get("action_name") or "") != "op.plan":
+            return None
+        args = payload.get("args")
+        if not isinstance(args, dict):
+            return None
+        op = str(args.get("op") or "")
+        if not op:
+            return None
+        gaps: list[str] = []
+        if args.get("accuracy_regex") and not args.get("accuracy_command"):
+            gaps.append(
+                "accuracy_regex 给了而 accuracy_command 没给——正则没有可命中的"
+                "输出源，精度读数判定永不成立；两者成对给"
+            )
+        work_dir = str(args.get("work_dir") or "")
+        if work_dir and not Path(work_dir).is_dir():
+            gaps.append(
+                f"work_dir {work_dir} 不是现存目录——基准/采集/精度三处命令都在"
+                "它下面跑，会死在同一个 FileNotFoundError 上"
+            )
+        try:
+            plan = json.loads(
+                (
+                    self.run_dir
+                    / f"round-{self.round_no}"
+                    / "tuning"
+                    / op
+                    / "plan.json"
+                ).read_text(encoding="utf-8")
+            )
+        except (OSError, json.JSONDecodeError):
+            plan = None
+        if isinstance(plan, dict):
+            # 机器自生键不指望提案方复述；盘上值为 None 的键不是损失
+            machine_keys = {"prof_epoch", "prof_fingerprint"}
+            dropped = sorted(
+                key
+                for key in plan
+                if key not in machine_keys
+                and key not in args
+                and plan.get(key) is not None
+            )
+            if dropped:
+                gaps.append(
+                    "盘上已接纳的 plan.json 里有而本次提案没给的键："
+                    + "、".join(dropped)
+                    + "——修订＝整面复用盘上那份改参再改你要改的，不要手拼"
+                    "字段集（手拼丢键＝提了、落盘即丢）"
+                )
+        if not gaps:
+            return None
+        return "预检：" + "；".join(gaps) + "。当场补齐重提，不要收工"
 
     def _product_schema_errors(self, artifact_type: str) -> list[str] | None:
         """出：本阶段回传产物按收口校验器预检的错误清单；合规或文件不在为 None。

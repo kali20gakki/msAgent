@@ -155,6 +155,10 @@ class StateProjection:
     pending_action: str = ""
     pending_missing: tuple[str, ...] = ()
     pending_why: str = ""
+    # 盘上是否已有该算子已接纳的 plan.json（11-08 件3）。有它而控制面又在等
+    # op.plan＝**修订**而非首提——教育面据此渲染「整面复用改参、禁手拼字段集」
+    # （真机 r2：0034 手拼丢 align_command、0036 手拼带旧判据静默覆盖回旧版）
+    plan_present: bool = False
     # 上一次调起的收尾说明，以及这是第几次调起。
     #
     # **跨调起的接续只能走这条路。** 设计刻意不复用会话（调起序号进 thread_id），
@@ -372,6 +376,7 @@ def _pending(
     op = str((proj.selected or {}).get("op") or "")
     plan_path = run_dir / f"round-{round_no}" / "tuning" / op / "plan.json"
     plan = _json(plan_path) if op else None
+    proj.plan_present = isinstance(plan, dict)
 
     refusal = None
     bench = None

@@ -1948,6 +1948,7 @@ def _section_pending_text_for(op_state: str) -> str:
         pending_missing=pending.missing if pending else (),
         pending_why=pending.why if pending else "",
         op_state=op_state,
+        plan_present=False,  # 假投影跟随真接口字段（修订教育板判据面）
     )
     return "\n".join(ap._section_pending(proj))
 
@@ -2616,3 +2617,54 @@ def test_role_prompt_omits_revert_guidance_without_a_worse_round(tmp_path):
     )
     assert "已试过的编辑与实测结果" in text
     assert "自动回退" not in text
+
+
+# ----------------- op.plan 修订教育（11-08 件3：整面复用，禁手拼字段集）
+
+
+def test_projection_flags_whether_a_plan_is_on_disk(tmp_path):
+    """投影带出 plan_present：盘上该算子有 plan.json 即真、没有即假。
+
+    教育面据此区分「首提」与「修订」——修订才渲染整面复用纪律。
+    """
+    run_dir = make_run(
+        tmp_path,
+        baseline=BASELINE,
+        hotspots={"round": 1, "non_operator": False, "candidates": [SELECTED]},
+    )
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1)
+    assert proj.plan_present is False
+    _write_nested(
+        run_dir / "round-1" / "tuning" / SELECTED["op"] / "plan.json",
+        {"op": SELECTED["op"], "benchmark_command": ["python", "bench.py"]},
+    )
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1)
+    assert proj.plan_present is True
+
+
+def test_op_plan_revision_education_renders_only_for_revisions(tmp_path):
+    """等 op.plan 且盘上已有 plan.json（修订形态）→ 渲染「整面复用」教育板；
+    首提（盘上没有 plan.json）不渲染。
+
+    真机 r2 三连形态的对面拦截：0034 手拼丢 align_command、0036 手拼带旧判据
+    静默覆盖回旧版——修订的正确形态只有一种：整面复用盘上那份改参。
+    """
+    run_dir = make_run(
+        tmp_path,
+        baseline=BASELINE,
+        hotspots={"round": 1, "non_operator": False, "candidates": [SELECTED]},
+    )
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1)
+    proj.pending_action = "op.plan"
+    proj.plan_present = False
+    assert "修订 op.plan＝整面复用盘上那份" not in render_role(proj, "operator")
+    _write_nested(
+        run_dir / "round-1" / "tuning" / SELECTED["op"] / "plan.json",
+        {"op": SELECTED["op"], "benchmark_command": ["python", "bench.py"]},
+    )
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1)
+    proj.pending_action = "op.plan"
+    assert proj.plan_present is True
+    text = render_role(proj, "operator")
+    assert "修订 op.plan＝整面复用盘上那份" in text
+    assert "手拼" in text
