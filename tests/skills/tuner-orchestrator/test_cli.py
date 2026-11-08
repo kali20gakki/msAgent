@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -100,6 +101,13 @@ def test_parser_registers_all_actions():
 
     retest_args = parser.parse_args(["tuner", "retest", "/tmp/r"])
     assert (retest_args.tuner_action, retest_args.run_dir) == ("retest", "/tmp/r")
+
+    retire_args = parser.parse_args(["tuner", "retire", "/tmp/r", "--purge"])
+    assert (retire_args.tuner_action, retire_args.run_dir, retire_args.purge) == (
+        "retire",
+        "/tmp/r",
+        True,
+    )
 
     replay_args = parser.parse_args(["tuner", "replay", "/tmp/r"])
     assert replay_args.tuner_action == "replay"
@@ -364,6 +372,36 @@ def test_status_rejects_dir_without_control_db(tmp_path, capsys):
     plain.mkdir()
     assert dispatch(["tuner", "status", str(plain)]) == 1
     assert "控制态" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- retire
+
+
+def test_retire_refuses_a_live_run(tmp_path, capsys):
+    """退役清理拒活 run：进程还在跑说明还没退役，整树洗会与活进程互踩——
+    先 stop 再清。判活走 run.pid（同 pause/stop 的口径）。"""
+    run_dir = seed_run(tmp_path)
+    (run_dir / "run.pid").write_text(str(os.getpid()), encoding="utf-8")
+    assert dispatch(["tuner", "retire", str(run_dir)]) == 1
+    out = capsys.readouterr().out
+    assert "还在跑" in out
+    assert "先停再清" in out
+
+
+def test_retire_reports_an_empty_retired_run(tmp_path, capsys):
+    """已停且无账的 run：树面/产物面报无可清项，事件落账、退出码 0。"""
+    run_dir = seed_run(tmp_path)
+    assert dispatch(["tuner", "retire", str(run_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "无可清项" in out
+    assert "run_retired 事件已落" in out
+    store = StateStore(run_dir, run_dir.name)
+    try:
+        rows = store.events(event_type="run_retired")
+    finally:
+        store.close()
+    assert len(rows) == 1
+    assert rows[0]["payload"]["trees"] == []
 
 
 # ---------------------------------------------------------------- resume

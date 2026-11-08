@@ -12,6 +12,8 @@
 - ``report`` 打印 run 已产出的人读报告（终报优先，否则最新一轮的投射报告）。
 - ``pause`` 协作式停泊：控制文件 + tick 边界生效（tick 可长，等不及用 ``stop``）；
   ``stop`` 硬停机闸：立即终止 run 进程，善后交给下次 resume 的校准环节。
+- ``retire`` 退役清理：run 停下之后，按它自己记的账收走树上的改动与包内构建
+  产物（账外一律不动、只报告；产物面缺省只盘点，``--purge`` 才删）。
 
 命令本身不含判定或编排逻辑，只负责参数解析、构造协调器与结果呈现。循环为同步
 实现（sqlite、子进程、HTTP 调用皆同步），在异步的命令行入口中经线程执行，避免
@@ -29,6 +31,7 @@ from typing import Any, Iterator
 
 from msagent.cli.theme import console
 from msagent.tuner_orchestrator import process
+from msagent.tuner_orchestrator import retire as retire_mod
 from msagent.tuner_orchestrator.agents.projection import project
 from msagent.tuner_orchestrator.agents import registry as reg
 from msagent.tuner_orchestrator.phases import handoff
@@ -333,6 +336,18 @@ def add_tuner_parser(subparsers: Any) -> None:
         "Windows 对非子进程没有温和信号，直接终止",
     )
 
+    retire_parser = actions.add_parser(
+        "retire",
+        help="退役清理：按 run 记的账收走树改动与包内构建产物（账外不动、只报告）",
+    )
+    retire_parser.add_argument("run_dir", help="run 目录")
+    retire_parser.add_argument(
+        "--purge",
+        action="store_true",
+        help="连包内构建产物一并删除（缺省只盘点报告；csrc 链 stamp 记的产物按"
+        " mtime 分界，已被后续构建覆盖的不动）",
+    )
+
 
 async def handle_tuner_command(args: argparse.Namespace) -> int:
     """分派 ``tuner`` 的子动作。
@@ -364,9 +379,11 @@ async def handle_tuner_command(args: argparse.Namespace) -> int:
         return _pause(args)
     if action == "stop":
         return _stop(args)
+    if action == "retire":
+        return await asyncio.to_thread(_retire, args)
     console.print_error(
         "请指定子命令：run / status / events / resume / retest / replay /"
-        " handoff-prompt / code-id / approve / report / pause / stop"
+        " handoff-prompt / code-id / approve / report / pause / stop / retire"
     )
     return 2
 
@@ -786,6 +803,105 @@ def _read_run(run_dir: Path) -> dict[str, Any] | None:
         return run
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------- retire
+
+
+def _retire(args: argparse.Namespace) -> int:
+    """退役清理：按 run 记过的账收走树上的改动与包内构建产物。
+
+    入：``args`` retire 子命令参数。出：退出码（树面全部收口且产物面无
+    未竟动作为 0；有账外跳过、回退未成或删失败为 1——那是需要人裁决的
+    现场，报 0 会把「没清干净」混进「清完了」）。
+
+    面向的是**已停**的 run（进程还活着先 stop）：退役 run 的账内改动（csrc
+    编辑、包内重编产物）会跨 run 遗留在共享树上，把下一个 run 堵死在净树
+    门外（#57 真机实锤）。机器只撤销 run 自己记过账的改动，账外一律不动、
+    只报告；产物面缺省只盘点，``--purge`` 才删。
+    """
+    run_dir = Path(args.run_dir)
+    store = _open_store(run_dir)
+    if store is None:
+        return 1
+    try:
+        run = store.get_run()
+        if run is None:
+            console.print_error(f"{run_dir} 下没有 run 记录，无法退役清理")
+            return 1
+        if process.run_process_alive(run_dir):
+            reason = run.get("stop_reason") or "无停止记录（还在跑）"
+            console.print_error(
+                f"run 进程还在跑（停止原因：{reason}）。退役清理面对的是已停的"
+                f" run——先停再清：msagent tuner stop {run_dir}"
+            )
+            return 1
+        report = retire_mod.retire_run(store, run_dir, purge=args.purge)
+        _print_retire_report(report)
+        trees_ok = all(
+            row["action"] in ("reverted", "clean") for row in report["trees"]
+        )
+        artifacts_ok = not any(
+            row["verdict"] in ("unreadable", "delete_failed")
+            for row in report["artifacts"]
+        )
+        return 0 if trees_ok and artifacts_ok else 1
+    finally:
+        store.close()
+
+
+def _print_retire_report(report: dict[str, Any]) -> None:
+    """入：``retire_run`` 的报告。出：无（逐面打印；账外与归属不明逐条点名）。"""
+    labels = {
+        "reverted": "已按记录回退",
+        "clean": "树上已净",
+        "skipped_foreign": "跳过——账外已跟踪改动在场",
+        "skipped": "跳过——探不出可机器撤销的树",
+        "failed": "回退未成",
+    }
+    console.print("树面：")
+    if not report["trees"]:
+        console.print("  无可清项（本 run 没在任何树上记过账）")
+    for row in report["trees"]:
+        line = f"  - {row['tree']}：{labels[row['action']]}"
+        if row.get("detail"):
+            line += f"（{row['detail']}）"
+        console.print(line)
+        for name in row.get("foreign") or []:
+            console.print(f"      账外未动：{name}")
+    rows = report["artifacts"]
+    if rows or report["run_scoped"] or report["stray"]:
+        console.print("产物面（csrc 链包内构建产物按 stamp 记账）：")
+        purged = [r["path"] for r in rows if r["verdict"] == "purged"]
+        candidates = [r["path"] for r in rows if r["verdict"] == "candidate"]
+        spared = [r["path"] for r in rows if r["verdict"] == "spared"]
+        gone = [r["path"] for r in rows if r["verdict"] == "gone"]
+        broken = [r for r in rows if r["verdict"] in ("unreadable", "delete_failed")]
+        if purged:
+            console.print(f"  已删除 {len(purged)} 项：{'、'.join(purged)}")
+        if candidates:
+            console.print(
+                f"  可清理 {len(candidates)} 项（加 --purge 删除）："
+                f"{'、'.join(candidates)}"
+            )
+        if spared:
+            console.print(
+                f"  已被后续构建覆盖、未动 {len(spared)} 项：{'、'.join(spared)}"
+            )
+        if gone:
+            console.print(f"  已不在 {len(gone)} 项")
+        for row in broken:
+            console.print(f"  {row['verdict']}：{row['path']}（{row['detail']}）")
+        if report["run_scoped"]:
+            console.print(
+                f"  隔离安装 stamp {len(report['run_scoped'])} 个"
+                "（产物随 run 目录留档，不占树、不删）"
+            )
+        for item in report["stray"]:
+            console.print(f"  归属不明、只报告：{item}")
+    else:
+        console.print("产物面：无可清项（没有 stamp 记账）")
+    console.print(f"run_retired 事件已落（seq {report['event_seq']}）。")
 
 
 # ---------------------------------------------------------------- events
