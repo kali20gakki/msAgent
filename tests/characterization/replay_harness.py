@@ -293,7 +293,6 @@ def structural_invariants(
     for prev, curr in zip(history, history[1:]):
         prev_round = prev.get("round_no")
         curr_round = curr.get("round_no")
-        edge = (prev.get("to"), curr.get("from"))
         if (
             isinstance(prev_round, int)
             and isinstance(curr_round, int)
@@ -343,10 +342,22 @@ def structural_invariants(
     )
 
     # 5. ⑥e 申报一致性：每个 reject_declared_negative 的 op_decision 轮，
-    #    盘上 tuning_result.json 必须声明 declared_negative=true（⑥e 唯一
-    #    触发面，op_machine.py:381 的事实源）。取数走 glob：登记路径是标准形
-    #    ``round-N/tuning/tuning_result.json``，真实盘面可在 tuning/ 根或
-    #    算子子目录（登记的尾对齐面 vs 落盘布局是两件事）
+    #    盘上 tuning_result.json 必须带**当时的申报面**——准绳是「机器当时
+    #    能不能从产物派生出这个出口」，按产物形态分流（era 分层：966d29b
+    #    字段分家刀前后两代机器的申报面各判各的）：
+    #    - ``declared_negative`` 键在场＝分家刀后产物（schema 必填键）：严格
+    #      判 True——⑥e 唯一触发面，freeze 的 op_negative_result 派生自它
+    #      （op_machine 的 ``tuning_result.get("declared_negative") is True``）。
+    #    - 键缺席＝分家刀前产物（那代 schema 无此键）：申报面＝
+    #      ``converged is False``（分家刀 diff 实锤的旧派生线
+    #      ``tuning_result.get("converged") is False``——旧契约里诚实的
+    #      converged=false 即申报负终局，一字两义正是刀的案由）。
+    #      converged=true 的旧代产物派生不出 ⑥e，判弃即红——分流按申报面、
+    #      不按 fixture 名单豁免；历史误杀定性（orch r5 +6.164%）在
+    #      966d29b 机制测试与 golden 复算行里，不在此重审。
+    #    取数走 glob：登记路径是标准形 ``round-N/tuning/tuning_result.json``，
+    #    真实盘面可在 tuning/ 根或算子子目录（登记的尾对齐面 vs 落盘布局
+    #    是两件事）
     declared_rounds = [
         (item.get("round_no"), item.get("seq"))
         for item in events
@@ -369,12 +380,20 @@ def structural_invariants(
         except (OSError, json.JSONDecodeError):
             mismatched.append((round_no, "unreadable"))
             continue
-        if result.get("declared_negative") is not True:
-            mismatched.append((round_no, "declared_negative not true"))
+        if not isinstance(result, dict):
+            mismatched.append((round_no, "not an object"))
+            continue
+        if "declared_negative" in result:
+            backed = result.get("declared_negative") is True
+        else:
+            backed = result.get("converged") is False
+        if not backed:
+            mismatched.append((round_no, "declaration absent"))
     check(
         "declared_negative_backed_by_artifact",
         (
-            "⑥e 判弃的轮，盘上 tuning_result.json 均声明 declared_negative=true"
+            "⑥e 判弃的轮，盘上 tuning_result.json 均带当时申报面"
+            "（新形态 declared_negative=true / 旧形态 converged=false）"
             f"（不符 {mismatched[:3]}）"
         ),
         not mismatched,

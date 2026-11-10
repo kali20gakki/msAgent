@@ -1,0 +1,381 @@
+{
+  "fixture": "run-a-27b-20261107111345",
+  "truncated_tail": false,
+  "phase_replay": [
+    {
+      "seq": 2,
+      "from": "INIT",
+      "to": "PREFLIGHT",
+      "reason": "intent_ready",
+      "replay": {
+        "to": "PREFLIGHT",
+        "reason": "intent_ready"
+      }
+    },
+    {
+      "seq": 9,
+      "from": "PREFLIGHT",
+      "to": "BASELINE",
+      "reason": "env_ready",
+      "replay": {
+        "to": "BASELINE",
+        "reason": "env_ready"
+      }
+    },
+    {
+      "seq": 36,
+      "from": "BASELINE",
+      "to": "PROFILE",
+      "reason": "baseline_ready",
+      "replay": {
+        "to": "PROFILE",
+        "reason": "baseline_ready"
+      }
+    },
+    {
+      "seq": 39,
+      "from": "PROFILE",
+      "to": "PROFILE",
+      "reason": "recollect",
+      "replay": {
+        "to": "PROFILE",
+        "reason": "recollect"
+      }
+    },
+    {
+      "seq": 42,
+      "from": "PROFILE",
+      "to": "PROFILE",
+      "reason": "recollect",
+      "replay": {
+        "to": "PROFILE",
+        "reason": "recollect"
+      }
+    },
+    {
+      "seq": 45,
+      "from": "PROFILE",
+      "to": "PROFILE",
+      "reason": "recollect",
+      "replay": {
+        "to": "PROFILE",
+        "reason": "recollect"
+      }
+    },
+    {
+      "seq": 48,
+      "from": "PROFILE",
+      "to": "PROFILE",
+      "reason": "recollect",
+      "replay": {
+        "to": "PROFILE",
+        "reason": "recollect"
+      }
+    },
+    {
+      "seq": 51,
+      "from": "PROFILE",
+      "to": "PROFILE",
+      "reason": "recollect",
+      "replay": {
+        "to": "PROFILE",
+        "reason": "recollect"
+      }
+    },
+    {
+      "seq": 56,
+      "from": "PROFILE",
+      "to": "ATTRIBUTION",
+      "reason": "profile_ready",
+      "replay": {
+        "to": "ATTRIBUTION",
+        "reason": "profile_ready"
+      }
+    },
+    {
+      "seq": 73,
+      "from": "ATTRIBUTION",
+      "to": "OPERATOR_TUNING",
+      "reason": "candidate_selected",
+      "replay": {
+        "to": "OPERATOR_TUNING",
+        "reason": "candidate_selected"
+      }
+    },
+    {
+      "seq": 183,
+      "from": "OPERATOR_TUNING",
+      "to": "ATTRIBUTION",
+      "reason": "reject_declared_negative",
+      "replay": {
+        "to": "ATTRIBUTION",
+        "reason": "reject_declared_negative"
+      }
+    },
+    {
+      "seq": 205,
+      "from": "ATTRIBUTION",
+      "to": "OPERATOR_TUNING",
+      "reason": "candidate_selected",
+      "replay": {
+        "to": "OPERATOR_TUNING",
+        "reason": "candidate_selected"
+      }
+    },
+    {
+      "seq": 274,
+      "from": "OPERATOR_TUNING",
+      "to": "ATTRIBUTION",
+      "reason": "reject_declared_negative",
+      "replay": {
+        "to": "ATTRIBUTION",
+        "reason": "reject_declared_negative"
+      }
+    },
+    {
+      "seq": 298,
+      "from": "ATTRIBUTION",
+      "to": "OPERATOR_TUNING",
+      "reason": "candidate_selected",
+      "replay": {
+        "to": "OPERATOR_TUNING",
+        "reason": "candidate_selected"
+      }
+    },
+    {
+      "seq": 393,
+      "from": "OPERATOR_TUNING",
+      "to": "REDEPLOY",
+      "reason": "accept",
+      "replay": {
+        "to": "REDEPLOY",
+        "reason": "accept"
+      }
+    },
+    {
+      "seq": 396,
+      "from": "REDEPLOY",
+      "to": "ROLLBACK",
+      "reason": "verify_failed",
+      "replay": {
+        "to": "ROLLBACK",
+        "reason": "verify_failed"
+      }
+    },
+    {
+      "seq": 399,
+      "from": "ROLLBACK",
+      "to": "DECIDE",
+      "reason": "rolled_back",
+      "replay": {
+        "to": "DECIDE",
+        "reason": "rolled_back"
+      }
+    },
+    {
+      "seq": 402,
+      "from": "DECIDE",
+      "to": "PROFILE",
+      "reason": "keep_continue",
+      "replay": {
+        "to": "PROFILE",
+        "reason": "keep_continue"
+      }
+    },
+    {
+      "seq": 405,
+      "from": "PROFILE",
+      "to": "PROFILE",
+      "reason": "recollect",
+      "replay": {
+        "to": "PROFILE",
+        "reason": "recollect"
+      }
+    },
+    {
+      "seq": 408,
+      "from": "PROFILE",
+      "to": "PROFILE",
+      "reason": "recollect",
+      "replay": {
+        "to": "PROFILE",
+        "reason": "recollect"
+      }
+    },
+    {
+      "seq": 411,
+      "from": "PROFILE",
+      "to": "PROFILE",
+      "reason": "recollect",
+      "replay": {
+        "to": "PROFILE",
+        "reason": "recollect"
+      }
+    },
+    {
+      "seq": 414,
+      "from": "PROFILE",
+      "to": "PROFILE",
+      "reason": "recollect",
+      "replay": {
+        "to": "PROFILE",
+        "reason": "recollect"
+      }
+    },
+    {
+      "seq": 417,
+      "from": "PROFILE",
+      "to": "PROFILE",
+      "reason": "recollect",
+      "replay": {
+        "to": "PROFILE",
+        "reason": "recollect"
+      }
+    },
+    {
+      "seq": 422,
+      "from": "PROFILE",
+      "to": "ATTRIBUTION",
+      "reason": "profile_ready",
+      "replay": {
+        "to": "ATTRIBUTION",
+        "reason": "profile_ready"
+      }
+    },
+    {
+      "seq": 463,
+      "from": "ATTRIBUTION",
+      "to": "CLOSE",
+      "reason": "close_non_operator",
+      "replay": {
+        "to": "CLOSE",
+        "reason": "close_non_operator"
+      }
+    }
+  ],
+  "op_replay": [
+    {
+      "seq": 108,
+      "from": "OP_BASELINE",
+      "to": "CANDIDATE_EDIT",
+      "reason": "op_baseline_ready",
+      "replay": {
+        "to": "CANDIDATE_EDIT",
+        "reason": "op_baseline_ready"
+      }
+    },
+    {
+      "seq": 146,
+      "from": "OP_BASELINE",
+      "to": "CANDIDATE_EDIT",
+      "reason": "op_baseline_ready",
+      "replay": {
+        "to": "CANDIDATE_EDIT",
+        "reason": "op_baseline_ready"
+      }
+    },
+    {
+      "seq": 160,
+      "from": "OP_BASELINE",
+      "to": "CANDIDATE_EDIT",
+      "reason": "op_baseline_ready",
+      "replay": {
+        "to": "CANDIDATE_EDIT",
+        "reason": "op_baseline_ready"
+      }
+    },
+    {
+      "seq": 182,
+      "from": "CANDIDATE_EDIT",
+      "to": "REJECT",
+      "reason": "reject_declared_negative",
+      "replay": {
+        "to": "REJECT",
+        "reason": "reject_declared_negative"
+      }
+    },
+    {
+      "seq": 254,
+      "from": "OP_BASELINE",
+      "to": "CANDIDATE_EDIT",
+      "reason": "op_baseline_ready",
+      "replay": {
+        "to": "CANDIDATE_EDIT",
+        "reason": "op_baseline_ready"
+      }
+    },
+    {
+      "seq": 273,
+      "from": "CANDIDATE_EDIT",
+      "to": "REJECT",
+      "reason": "reject_declared_negative",
+      "replay": {
+        "to": "REJECT",
+        "reason": "reject_declared_negative"
+      }
+    },
+    {
+      "seq": 328,
+      "from": "OP_BASELINE",
+      "to": "CANDIDATE_EDIT",
+      "reason": "op_baseline_ready",
+      "replay": {
+        "to": "CANDIDATE_EDIT",
+        "reason": "op_baseline_ready"
+      }
+    },
+    {
+      "seq": 357,
+      "from": "CANDIDATE_EDIT",
+      "to": "CRITIC_GATE",
+      "reason": "patch_ready",
+      "replay": {
+        "to": "CRITIC_GATE",
+        "reason": "patch_ready"
+      }
+    },
+    {
+      "seq": 362,
+      "from": "CRITIC_GATE",
+      "to": "CANDIDATE_EDIT",
+      "reason": "critic_redirect",
+      "replay": {
+        "to": "CANDIDATE_EDIT",
+        "reason": "critic_redirect"
+      }
+    },
+    {
+      "seq": 378,
+      "from": "CANDIDATE_EDIT",
+      "to": "CRITIC_GATE",
+      "reason": "patch_ready",
+      "replay": {
+        "to": "CRITIC_GATE",
+        "reason": "patch_ready"
+      }
+    },
+    {
+      "seq": 381,
+      "from": "CRITIC_GATE",
+      "to": "ACCEPT",
+      "reason": "critic_approved",
+      "replay": {
+        "to": "ACCEPT",
+        "reason": "critic_approved"
+      }
+    }
+  ],
+  "terminal": {
+    "phase": "CLOSE",
+    "round_no": 4,
+    "stop_reason": "close_non_operator",
+    "history_len": 25,
+    "history_tail": {
+      "from": "ATTRIBUTION",
+      "to": "CLOSE",
+      "reason": "close_non_operator",
+      "round_no": 4
+    },
+    "final_report_present": true
+  }
+}

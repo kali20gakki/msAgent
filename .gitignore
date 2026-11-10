@@ -81,3 +81,8 @@ AGENT.md
 
 # 本地暂存的 commit 消息草稿（历史误进版本库，17 裁 untrack）
 .git-commit-msg.txt
+
+# characterization 语料库：冻结快照原样入库——rescue 全部误伤模式
+# （*.so / artifacts/ / *.log / lib/ / build/ 等在本仓根是构建垃圾，在语料
+#  里是 run 档原物；置于文件末行保证 last-match-wins 对目录与文件都生效）
+!tests/characterization/fixtures/**

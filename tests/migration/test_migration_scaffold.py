@@ -21,7 +21,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -88,15 +90,50 @@ def test_probe_never_writes(tmp_path):
 # ---------------------------------------------------------------- 走链面
 
 
-def _snapshot(run_dir: Path) -> dict[str, bytes]:
-    """盘面快照：相对路径 → 内容（零写副作用的断言面，走链前后对比）。"""
+def _lp(path: Path | str) -> str:
+    """长路径前缀面（Windows）：``\\\\?\\`` 前缀对任意绝对路径合法、root 无条件
+    加、派生路径随 join 保有。语料深树（msopprof/rebuild-opp 成员名实测到
+    232 字符）不加前缀时 shutil.copytree/os.scandir 在 MAX_PATH 外当场
+    WinError 206。非 Windows 原样返回。"""
+    text = str(path)
+    if os.name != "nt":
+        return text
+    if not text.startswith("\\\\?\\"):
+        return "\\\\?\\" + os.path.abspath(text)
+    return text
+
+
+def _snapshot(run_dir: Path) -> dict[str, tuple[int, str]]:
+    """盘面快照：相对路径 → (大小, sha256)（零写副作用的断言面，走链前后
+    对比）。真语料级适配（S0-1 入库后）两件：
+
+    - **哈希代驻留**：语料 GB 级、文件数万级，内容驻内存的双快照会把测试
+      进程撑爆；sha256 保住「一个字节」语义，RAM 归 O(文件数)。
+    - **长路径 walk**：``rglob`` 在 MAX_PATH 外的深树上不可用——walk 一律走
+      :func:`_lp` 前缀，相对键在 walk 中自持（os.path.relpath 对 ``\\\\?\\``
+      前缀路径不可靠）。
+    """
     if not run_dir.exists():
         return {}
-    return {
-        str(p.relative_to(run_dir)).replace("\\", "/"): p.read_bytes()
-        for p in sorted(run_dir.rglob("*"))
-        if p.is_file()
-    }
+    out: dict[str, tuple[int, str]] = {}
+    stack: list[tuple[Path, str]] = [(run_dir, "")]
+    while stack:
+        current, prefix = stack.pop()
+        with os.scandir(_lp(current)) as entries:
+            for entry in entries:
+                rel = f"{prefix}{entry.name}"
+                child = current / entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((child, rel + "/"))
+                elif entry.is_file(follow_symlinks=False):
+                    digest = hashlib.sha256()
+                    size = 0
+                    with open(_lp(child), "rb") as handle:
+                        for chunk in iter(lambda: handle.read(1 << 20), b""):
+                            digest.update(chunk)
+                            size += len(chunk)
+                    out[rel] = (size, digest.hexdigest())
+    return out
 
 
 def test_identity_chain_writes_nothing(tmp_path):
@@ -249,12 +286,21 @@ def test_identity_migration_leaves_corpus_untouched(
 
     在**拷贝**上跑（语料库只读纪律——未来迁移落位后本用例长成「迁移→断言
     游标/轮次/history/产物指针不变式」，写面只许发生在拷贝上）。
+
+    真语料级适配（S0-1 入库后）：copytree 走 :func:`_lp` 长路径前缀（语料
+    深树成员名到 232 字符、超 MAX_PATH 处裸 copytree 当场 WinError 206）；
+    拷贝树测试自清（finally、ignore_errors——MAX_PATH 外 pytest 自身删不动
+    语料级拷贝，不自清 tmp 垃圾按会话累积；失败态由语料的确定性重跑复现，
+    不靠残树取证）。快照的哈希/长路径面见 :func:`_snapshot`。
     """
     work = tmp_path / fixture_dir.name
-    shutil.copytree(fixture_dir, work)
-    before = _snapshot(work)
-    result = migration.migrate_run_dir(work)
-    after = _snapshot(work)
-    assert result == 0, "S0 恒等链：语料应为 v0 盘"
-    assert after == before, "恒等链不得改写语料盘面一个字节"
-    assert migration.read_format_version(work) == 0
+    try:
+        shutil.copytree(_lp(fixture_dir), _lp(work))
+        before = _snapshot(work)
+        result = migration.migrate_run_dir(work)
+        after = _snapshot(work)
+        assert result == 0, "S0 恒等链：语料应为 v0 盘"
+        assert after == before, "恒等链不得改写语料盘面一个字节"
+        assert migration.read_format_version(work) == 0
+    finally:
+        shutil.rmtree(_lp(work), ignore_errors=True)

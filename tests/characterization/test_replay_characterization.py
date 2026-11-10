@@ -199,3 +199,66 @@ def test_golden_structural_invariants_held(fixture_dir):
         row for row in structural_invariants(fixture_dir, events) if not row["ok"]
     ]
     assert violations == []
+
+
+# ---------------------------------------------------------------- ⑥e era 单钉
+
+
+def _mini_6e_events() -> list[dict]:
+    """最小 ⑥e 事件流：单条 op_decision 判弃（orch round-1 的最小形）。"""
+    return [
+        {
+            "seq": 1,
+            "type": "op_decision",
+            "round_no": 1,
+            "payload": {
+                "from": om.CANDIDATE_EDIT,
+                "to": om.REJECT,
+                "reason": om.OpReason.REJECT_DECLARED_NEGATIVE,
+            },
+        }
+    ]
+
+
+def _write_round1_result(run_dir: Path, payload: dict) -> None:
+    tuning = run_dir / "round-1" / "tuning"
+    tuning.mkdir(parents=True)
+    (tuning / "tuning_result.json").write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+    )
+
+
+def _invariant_row(run_dir: Path, name: str) -> dict:
+    rows = structural_invariants(run_dir, _mini_6e_events())
+    return next(row for row in rows if row["name"] == name)
+
+
+@pytest.mark.parametrize(
+    ("result_payload", "expected_ok"),
+    [
+        # 新形态（966d29b 分家刀后，schema 必填键）：只认 true——run A
+        # round-1/2 的 ⑥e 即此形
+        pytest.param(
+            {"declared_negative": True, "converged": True}, True, id="new-declared"
+        ),
+        pytest.param(
+            {"declared_negative": False, "converged": True},
+            False,
+            id="new-false-red",
+        ),
+        # 旧形态（键缺席＝分家刀前产物）：申报面＝converged is False
+        # （旧派生线「converged is False 即申报」）——orch r1/r2/r3/r5 的
+        # ⑥e 即此形（r5 的「诚实 false 被当申报」误杀由分家刀定谳，不在此重审）
+        pytest.param({"converged": False}, True, id="old-converged-false"),
+        # 旧代产物 converged=true 派生不出 ⑥e——判弃即红（不按代豁免、按申报面）
+        pytest.param({"converged": True}, False, id="old-converged-true-red"),
+    ],
+)
+def test_6e_backing_era_rule(tmp_path, result_payload, expected_ok):
+    """⑥e 申报一致性不变式的 era 分层单钉（不依赖语料）：两代申报面各判
+    各的——新形态只认 declared_negative=true，旧形态（键缺席＝966d29b 分家
+    刀前产物）只认 converged=false；任何一代的「无申报判弃」都红。钉死
+    分层规则本身，防未来重构把旧形态豁免悄悄放宽成按代豁免。"""
+    _write_round1_result(tmp_path, result_payload)
+    row = _invariant_row(tmp_path, "declared_negative_backed_by_artifact")
+    assert row["ok"] is expected_ok, row["detail"]
