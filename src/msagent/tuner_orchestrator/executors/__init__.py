@@ -16,6 +16,7 @@ from typing import Any
 
 from msagent.tuner_orchestrator.executors import (
     benchmark,
+    code_search,
     decide,
     env,
     keep,
@@ -47,6 +48,7 @@ _MODULES = (
     report,
     redeploy,
     lab,
+    code_search,
 )
 
 

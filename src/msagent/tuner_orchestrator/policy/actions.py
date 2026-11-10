@@ -19,6 +19,11 @@
 
 第三条不需要手工豁免清单：规则本身是结构性的。这是批次 7 的教训——豁免清单只要
 允许写模糊理由，检查就会被理由绕过。
+
+**「域×类」维度（v7 S1-2）**：每条动作另带 ``action_class``（exploration /
+promotion / archival）与 ``domain``（v1 全量 kernel）两列。它是 §9 候裁③
+「审批点按行动类分级」的目录依据——分类先落列，准入判仍走 ``proposable_in_phase``
+（新维度只加列不改判，老读者零感）。
 """
 
 from __future__ import annotations
@@ -29,6 +34,9 @@ from msagent.tuner_orchestrator.phases import model as pm
 
 __all__ = [
     "ACTION_CATALOGUE",
+    "ACTION_CLASS_NAMES",
+    "DEFAULT_ACTION_DOMAIN",
+    "DOMAIN_NAMES",
     "PROPOSABLE_ACTIONS",
     "RESOURCE_NAMES",
     "SIDE_EFFECT_NAMES",
@@ -51,6 +59,18 @@ SIDE_EFFECT_NAMES = (
     "workspace_write",  # 写代码工作树
     "state_write",  # 写控制面的账（裁决、生效态）
 )
+
+# 域词表（v7 S1-2「域×类」维度的域侧）：动作作用的目标面。v1 全量动作都在
+# kernel 域；后续域（服务拓扑、通信编排等）扩这张表，不造自由字符串。
+DOMAIN_NAMES = ("kernel",)
+
+# 缺省域：动作条目不写 domain 即落 kernel（v1 的事实形态）。
+DEFAULT_ACTION_DOMAIN = "kernel"
+
+# 行动类词表（v7 S1-2）：exploration＝探查（不触碰正面资产面）、promotion＝晋级
+#（把候选推进生效/转正）、archival＝归档/清理。审批点按行动类分级（§9 候裁③）
+# 以它为目录依据；白名单键控仍用 proposable_in_phase——分类只加列不改判。
+ACTION_CLASS_NAMES = ("exploration", "promotion", "archival")
 
 
 @dataclass(frozen=True)
@@ -89,6 +109,12 @@ class ActionMetadata:
     phase_scope: tuple[str, ...]
     typical_runtime_min: float
     description: str
+    # 行动分类（v7 S1-2）：必填无缺省——每个动作显式落类，分类是 §9 候裁③
+    # 「审批点按行动类」的目录依据。exploration＝探查 / promotion＝晋级 /
+    # archival＝归档，取值在构造期对 ACTION_CLASS_NAMES 校验。
+    action_class: str
+    # 作用域（v7 S1-2）：v1 全量缺省 kernel，取值在构造期对 DOMAIN_NAMES 校验。
+    domain: str = DEFAULT_ACTION_DOMAIN
     side_effects: tuple[str, ...] = ()
     requires_resources: tuple[str, ...] = ()
     evidence_required: tuple[str, ...] = field(default_factory=tuple)
@@ -111,6 +137,8 @@ def _m(
     phases: tuple[str, ...],
     runtime_min: float,
     description: str,
+    klass: str,
+    domain: str | None = None,
     side_effects: tuple[str, ...] = (),
     resources: tuple[str, ...] = (),
     evidence: tuple[str, ...] = (),
@@ -121,8 +149,18 @@ def _m(
 
     入：见 :class:`ActionMetadata` 各字段。出：:class:`ActionMetadata`。
     词表在构造时就查，而不是等契约测试跑——写错资源名的后果是租约不互斥，
-    那是运行期的数据竞争，越早拦住越好。
+    那是运行期的数据竞争，越早拦住越好。``klass``/``domain`` 同纪律（S1-2）：
+    行动类必填、域缺省 kernel，两者都对各自词表校验。
     """
+    if klass not in ACTION_CLASS_NAMES:
+        raise ValueError(
+            f"{name}: 行动类 {klass!r} 不在词表 {ACTION_CLASS_NAMES} 内"
+        )
+    resolved_domain = DEFAULT_ACTION_DOMAIN if domain is None else domain
+    if resolved_domain not in DOMAIN_NAMES:
+        raise ValueError(
+            f"{name}: 域 {resolved_domain!r} 不在词表 {DOMAIN_NAMES} 内"
+        )
     for item in resources:
         if item not in RESOURCE_NAMES:
             raise ValueError(f"{name}: 资源名 {item!r} 不在词表 {RESOURCE_NAMES} 内")
@@ -138,6 +176,8 @@ def _m(
         phase_scope=phases,
         typical_runtime_min=runtime_min,
         description=description,
+        action_class=klass,
+        domain=resolved_domain,
         side_effects=side_effects,
         requires_resources=resources,
         evidence_required=evidence,
@@ -152,6 +192,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     # ---- PREFLIGHT：环境解析与预检，确定性 ----
     _m(
         "env.resolve",
+        klass="exploration",
         proposable=False,
         phases=(pm.PREFLIGHT,),
         runtime_min=0.5,
@@ -159,6 +200,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "env.preflight_check",
+        klass="exploration",
         proposable=False,
         phases=(pm.PREFLIGHT,),
         runtime_min=1.0,
@@ -166,6 +208,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "env.check_aisbench",
+        klass="exploration",
         proposable=False,
         phases=(pm.PREFLIGHT,),
         runtime_min=1.0,
@@ -173,6 +216,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "env.versions",
+        klass="exploration",
         proposable=False,
         phases=(pm.PREFLIGHT,),
         runtime_min=0.5,
@@ -180,6 +224,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "env.snapshot",
+        klass="exploration",
         proposable=False,
         phases=(pm.BASELINE, pm.E2E_VALIDATE),
         runtime_min=0.1,
@@ -188,6 +233,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     # ---- BASELINE / REDEPLOY / CLOSE：服务生命周期 ----
     _m(
         "service.start",
+        klass="exploration",
         proposable=False,
         phases=(pm.BASELINE, pm.REDEPLOY),
         runtime_min=8.0,
@@ -197,6 +243,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "service.stop",
+        klass="exploration",
         proposable=False,
         phases=(pm.BASELINE, pm.REDEPLOY, pm.CLOSE),
         runtime_min=1.0,
@@ -206,6 +253,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     # ---- 度量主权：基准与采集一律 internal-only ----
     _m(
         "bench.golden",
+        klass="exploration",
         proposable=False,
         phases=(pm.BASELINE, pm.E2E_VALIDATE),
         runtime_min=15.0,
@@ -214,6 +262,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "bench.perf",
+        klass="exploration",
         proposable=False,
         phases=(pm.BASELINE, pm.E2E_VALIDATE),
         runtime_min=12.0,
@@ -222,6 +271,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "bench.aggregate",
+        klass="exploration",
         proposable=False,
         phases=(pm.BASELINE, pm.E2E_VALIDATE),
         runtime_min=0.5,
@@ -229,6 +279,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "profile.plan",
+        klass="exploration",
         proposable=False,
         phases=(pm.PROFILE,),
         runtime_min=0.5,
@@ -236,6 +287,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "profile.collect",
+        klass="exploration",
         proposable=False,
         phases=(pm.PROFILE, pm.E2E_VALIDATE),
         runtime_min=10.0,
@@ -246,6 +298,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "profile.parse",
+        klass="exploration",
         proposable=False,
         phases=(pm.PROFILE, pm.E2E_VALIDATE),
         runtime_min=25.0,
@@ -253,6 +306,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "profile.op_mfu",
+        klass="exploration",
         proposable=False,
         phases=(pm.E2E_VALIDATE,),
         runtime_min=3.0,
@@ -264,6 +318,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "profile.validate",
+        klass="exploration",
         proposable=False,
         phases=(pm.PROFILE,),
         runtime_min=1.0,
@@ -271,6 +326,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "profile.cleanup",
+        klass="archival",
         proposable=False,
         phases=(pm.PROFILE,),
         runtime_min=1.0,
@@ -279,6 +335,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     # ---- 汇总与报告 ----
     _m(
         "report.baseline_summary",
+        klass="exploration",
         proposable=False,
         phases=(pm.BASELINE,),
         runtime_min=0.5,
@@ -286,6 +343,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "report.golden_compare",
+        klass="exploration",
         proposable=False,
         phases=(pm.BASELINE, pm.E2E_VALIDATE),
         runtime_min=2.0,
@@ -293,6 +351,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "report.round_summary",
+        klass="exploration",
         proposable=False,
         phases=(pm.E2E_VALIDATE,),
         runtime_min=0.5,
@@ -300,6 +359,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "report.projection",
+        klass="exploration",
         proposable=False,
         phases=(pm.E2E_VALIDATE,),
         runtime_min=2.0,
@@ -308,6 +368,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     # ---- 裁决与回退：状态写入，不可提案 ----
     _m(
         "decide.evaluate",
+        klass="promotion",
         proposable=False,
         phases=(pm.DECIDE,),
         runtime_min=0.5,
@@ -316,6 +377,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "keep.execute",
+        klass="promotion",
         proposable=False,
         phases=(pm.DECIDE,),
         runtime_min=0.5,
@@ -329,6 +391,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "rollback.execute",
+        klass="archival",
         proposable=False,
         phases=(pm.ROLLBACK,),
         runtime_min=10.0,
@@ -338,6 +401,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "redeploy.execute",
+        klass="promotion",
         proposable=False,
         phases=(pm.REDEPLOY,),
         runtime_min=15.0,
@@ -355,6 +419,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     # 精度或性能——那两个数字一旦可由提议方产出，三道门禁就全是自证。
     _m(
         "op.baseline",
+        klass="exploration",
         proposable=False,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=20.0,
@@ -363,6 +428,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "op.msopprof",
+        klass="exploration",
         proposable=False,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=8.0,
@@ -374,6 +440,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "op.bound_analyze",
+        klass="exploration",
         proposable=False,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=2.0,
@@ -381,6 +448,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "op.caller_scan",
+        klass="exploration",
         proposable=False,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=1.0,
@@ -393,6 +461,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "op.accuracy",
+        klass="exploration",
         proposable=False,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=10.0,
@@ -401,6 +470,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "op.perf",
+        klass="exploration",
         proposable=False,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=10.0,
@@ -409,6 +479,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "op.delta_report",
+        klass="exploration",
         proposable=False,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=2.0,
@@ -418,6 +489,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "op.stop_eval",
+        klass="exploration",
         proposable=False,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=1.0,
@@ -428,6 +500,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "op.critic",
+        klass="exploration",
         proposable=False,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=5.0,
@@ -438,6 +511,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     # 度量主权线的另一侧：沙箱只算已采数据（CPU、无卡），不起负载不采数。
     _m(
         "analysis.run",
+        klass="exploration",
         proposable=False,
         phases=(pm.ATTRIBUTION,),
         runtime_min=1.0,
@@ -451,9 +525,23 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
             "弄脏工程树即任务失败（毕即查守护）。同输入幂等复用，改一个字即新跑"
         ),
     ),
+    _m(
+        "analysis.code_search",
+        klass="exploration",
+        proposable=False,
+        phases=(pm.ATTRIBUTION,),
+        runtime_min=0.5,
+        description=(
+            "会话内只读源码检索（analyst 专用，S1-9）：按子串在指定工程树集合里"
+            "找引用，逐条给文件、行号与命中行预览；命中清单落 run 目录内 "
+            "code-search/<task_id>.json（经 get_artifact 读，不整页回传）。"
+            "同一搜索词＋树集幂等复用；零命中也算成功——「树里没有」本身是证据"
+        ),
+    ),
     # ---- 可提案动作：集中在真有多个合法下一步的两个阶段 ----
     _m(
         "attribution.analyze",
+        klass="exploration",
         proposable=True,
         phases=(pm.ATTRIBUTION,),
         runtime_min=6.0,
@@ -471,6 +559,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "attribution.locate",
+        klass="exploration",
         proposable=True,
         phases=(pm.ATTRIBUTION,),
         runtime_min=8.0,
@@ -484,6 +573,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "attribution.select",
+        klass="promotion",
         proposable=True,
         phases=(pm.ATTRIBUTION,),
         runtime_min=2.0,
@@ -504,6 +594,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "op.plan",
+        klass="exploration",
         proposable=True,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=5.0,
@@ -591,6 +682,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "op.bound_verdict",
+        klass="exploration",
         proposable=True,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=5.0,
@@ -601,6 +693,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     _m(
         "op.edit",
+        klass="promotion",
         proposable=True,
         phases=(pm.OPERATOR_TUNING,),
         runtime_min=15.0,

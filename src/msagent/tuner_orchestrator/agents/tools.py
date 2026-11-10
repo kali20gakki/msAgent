@@ -49,7 +49,10 @@ __all__ = ["CATALOG_TOOL_NAMES", "build_tool_catalog"]
 # run_test 与 bound_analyze/bound_verdict（⑥a）、caller_scan（⑥d）、
 # analysis_run（analyst 放宽刀）例外地需要第三种绑定（``tester`` / ``bound`` /
 # ``caller`` / ``lab``，同步触发通道）：未绑定时它们不出现在目录里，这不是与
-# RoleSpec 漂移——绑定未齐即不可达，同样有用例钉住。
+# RoleSpec 漂移——绑定未齐即不可达，同样有用例钉住。code_search（刀B S1-9）
+# 同款绑定（``search``，``tasks/code_search_tools.py``）：S1 只声明取值域——
+# RoleSpec 未声明、接线层未构造＝dormant（生产零感），绑定窗随 analyst 面接线
+# 另定。
 CATALOG_TOOL_NAMES: tuple[str, ...] = (
     "emit_intent",
     "get_state",
@@ -60,6 +63,7 @@ CATALOG_TOOL_NAMES: tuple[str, ...] = (
     "bound_verdict",
     "caller_scan",
     "analysis_run",
+    "code_search",
 )
 
 
@@ -278,6 +282,36 @@ class _AnalysisRunArgs(BaseModel):
     )
 
 
+def _code_search_description() -> str:
+    """出：``code_search`` 的工具说明（刀B S1-9，契约就地展开——真机 27 条
+    字段名错误的教训：契约写在真正需要它的位置）。"""
+    return (
+        "在工程树里做一次只读源码检索（刀B：analyst 源码检索面）——按**子串**找"
+        "引用，逐条给文件、行号与命中行。\n"
+        "**pattern 是字面量子串、不是正则**：给符号名/短句（算子名、函数名、宏、"
+        "报错里的关键字），别给 pattern 语法——正则元字符按字面匹配。"
+        "``path_glob`` 可选（fnmatch 形、按各树内相对路径，如 ``*.cc``），用于"
+        "把范围收窄到某类文件。\n"
+        "检索哪几棵树由控制面绑定（接线层定的工程树集），你只给搜索词。同一 "
+        "pattern＋glob＋树集幂等复用旧清单，改一个字才是新检索；**零命中也算成功"
+        "——「树里没有」本身是证据**；本会话有次数上限（缺省 12）。\n"
+        "返回带 matches 计数与前几条预览；全量清单落 run 目录内 "
+        "code-search/<task_id>.json，用 get_artifact 读。命中清单是判读线索不是"
+        "结论：入池排名的 score_pct 仍须引自控制面采集件（沙箱/检索产物同一条"
+        "主权纪律）。"
+    )
+
+
+class _CodeSearchArgs(BaseModel):
+    """``code_search`` 的参数表。"""
+
+    pattern: str = Field(description="搜索子串（字面量，不是正则）")
+    path_glob: str | None = Field(
+        default=None,
+        description="可选路径过滤（fnmatch 形，按树内相对路径，如 ``*.cc``）",
+    )
+
+
 def build_tool_catalog(
     role: str,
     *,
@@ -286,13 +320,17 @@ def build_tool_catalog(
     bound: Any | None = None,
     caller: Any | None = None,
     lab: Any | None = None,
+    search: Any | None = None,
 ) -> list[BaseTool]:
     """按角色构造本次调起可用的控制面工具。
 
     入：``role`` 角色名、``channel`` 已绑定到当前 run 与流程位置的写入通道、
     ``tester`` 同步触发通道（``tasks/run_test.py`` 的 :class:`RunTestTrigger`，
     按次构造）、``bound`` bound 工具通道、``caller`` 调用方反查通道（⑥d）、
-    ``lab`` 分析实验沙箱（``tasks/lab_tools.py`` 的 :class:`LabTools`，按次构造）。
+    ``lab`` 分析实验沙箱（``tasks/lab_tools.py`` 的 :class:`LabTools`，按次
+    构造）、``search`` 只读源码检索（``tasks/code_search_tools.py`` 的
+    :class:`CodeSearchTools`，按次构造；刀B S1-9——S1 未接线，RoleSpec 亦未
+    声明＝dormant）。
     出：``list[BaseTool]``；角色描述里没声明的工具不会出现在其中。
 
     **返回空列表是合法结果**（critic 即如此），不是构造失败——独立性要求它无工具。
@@ -489,6 +527,25 @@ def build_tool_catalog(
                 name="analysis_run",
                 description=_analysis_run_description(),
                 args_schema=_AnalysisRunArgs,
+            )
+        )
+
+    if "code_search" in allowed and search is not None:
+
+        async def _code_search(
+            pattern: str, path_glob: str | None = None
+        ) -> dict[str, Any]:
+            # 同步触发同款（tasks/code_search_tools.py）：子串检索以秒计，
+            # 阻塞在事件循环里直到清单落盘。形参名与 args_schema 字段一致，
+            # 与外层通道参数名（``search``）不同名，无需取别名
+            return search.search(pattern, path_glob)
+
+        tools.append(
+            StructuredTool.from_function(
+                coroutine=_code_search,
+                name="code_search",
+                description=_code_search_description(),
+                args_schema=_CodeSearchArgs,
             )
         )
 

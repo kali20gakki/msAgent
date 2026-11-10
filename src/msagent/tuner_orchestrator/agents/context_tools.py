@@ -85,6 +85,10 @@ def get_state(
         "effective": proj.effective,
         "pending_approvals": list(proj.pending_approvals),
         "missing_facts": proj.missing_facts,
+        # v7 S1-1：schema＋序列化先落（接线在 S2d）。恒空的缺省也照序列化——
+        # 序列化面先稳定，接线窗只填数据不改契约。
+        "inbox_unread": list(proj.inbox_unread),
+        "dynamic_tasks": list(proj.dynamic_tasks),
     }
 
 

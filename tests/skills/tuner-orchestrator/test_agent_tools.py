@@ -50,14 +50,14 @@ def run(tmp_path: Path):
 
 def build_catalog(
     run_dir, store, role, *, phase=pm.ATTRIBUTION, round_no=1, tester=None,
-    bound=None, caller=None, lab=None
+    bound=None, caller=None, lab=None, search=None
 ):
     """出：``(工具目录, 通道)``。目录按角色构造，通道绑定到给定位置。"""
     channel = ich.IntentChannel(run_dir, store, phase=phase, round_no=round_no)
     return (
         build_tool_catalog(
             role, channel=channel, tester=tester, bound=bound, caller=caller,
-            lab=lab
+            lab=lab, search=search
         ),
         channel,
     )
@@ -195,6 +195,32 @@ class _StubLab:
         }
 
 
+class _StubSearch:
+    """假只读源码检索通道（刀B S1-9）：记收到的调用、按预设应答。
+
+    分工同上——接线在本文件验，阶段/契约/预算三门与派发链在
+    ``test_code_search_tools.py`` 验（那里的 Dispatcher 与执行器都是真的）。
+    """
+
+    def __init__(self, answer=None):
+        self.calls: list[tuple[str, str | None]] = []
+        self.answer = answer
+
+    def search(self, pattern, path_glob=None):
+        self.calls.append((pattern, path_glob))
+        return self.answer if self.answer is not None else {
+            "ok": True,
+            "status": "succeeded",
+            "tool": "code_search",
+            "task_id": "t1",
+            "artifacts": ["code-search/t1.json"],
+            "error": None,
+            "hint": "（用例预设）",
+            "used": 1,
+            "budget": 12,
+        }
+
+
 # ------------------------------------------------------- 目录按角色构造
 
 
@@ -304,8 +330,10 @@ def test_catalog_matches_what_the_role_declares(run):
     """构造出的工具集合必须与角色描述声明的交集完全一致。
 
     构造出未声明的、或声明了构造不出的，都说明两处已漂移。tester / bound /
-    caller / lab 传桩：声明了触发工具的角色在绑定齐备时应构造出它们
+    caller / lab / search 传桩：声明了触发工具的角色在绑定齐备时应构造出它们
     ——契约按"绑定齐"的那一侧验，缺绑定的一侧由下面专门的用例钉住。
+    S1 的 code_search 无角色声明（dormant），全桩绑定下也不出现——恰是要验的
+    那一侧。
     """
     run_dir, store = run
     for role in ("analyst", "operator", "critic"):
@@ -318,6 +346,7 @@ def test_catalog_matches_what_the_role_declares(run):
             bound=_StubBound(),
             caller=_StubCaller(),
             lab=_StubLab(),
+            search=_StubSearch(),
         )
         built = {t.name for t in catalog}
         assert built <= set(spec.tools), f"{role} 构造出了未声明的工具"
@@ -676,6 +705,95 @@ def test_operator_never_gets_the_lab_channel(run):
         lab=_StubLab(),
     )
     assert tool_named(catalog, "analysis_run") is None
+
+
+# ------------------------------------ code_search 工具（刀B S1-9 的目录面）
+
+
+def test_code_search_stays_absent_while_the_role_does_not_declare_it(run):
+    """S1 dormant 契约：无 RoleSpec 声明时，即使协调器误把 search 通道递进来，
+    目录层也不放行——声明与绑定双齐才可达（tester/bound/caller/lab 同一条
+    纪律的第四例）。RoleSpec 接线窗随 analyst 面另定（S3d）。"""
+    run_dir, store = run
+    catalog, _ = build_catalog(run_dir, store, "analyst", search=_StubSearch())
+    assert tool_named(catalog, "code_search") is None
+    assert sorted(t.name for t in catalog) == [
+        "emit_intent",
+        "get_artifact",
+        "get_state",
+        "why_denied",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_code_search_tool_forwards_to_the_bound_channel(run, monkeypatch):
+    """声明与绑定双齐时（接线窗 S3d 的形态）：pattern/path_glob 原样透传、
+    应答原样返回——工具只是通道的外壳，阶段/契约/预算门与幂等在通道那一侧
+    （``test_code_search_tools.py``）。S1 无角色声明 code_search，故用假
+    spec 钉住这条接线：块若在接线窗落地时写错形参名，不该等到真机才发现。"""
+    from dataclasses import replace
+
+    run_dir, store = run
+    real = reg.role_spec("analyst")
+    assert real is not None
+
+    def _declared(name):
+        spec = reg.AGENT_ROLES.get(name)
+        if spec is None or name != "analyst":
+            return spec
+        return replace(spec, tools=spec.tools + ("code_search",))
+
+    monkeypatch.setattr(reg, "role_spec", _declared)
+    answer = {
+        "ok": False,
+        "status": "refused",
+        "tool": "code_search",
+        "task_id": "",
+        "artifacts": [],
+        "error": "（用例预设的拒绝）",
+        "hint": "x",
+        "used": 0,
+        "budget": 12,
+    }
+    search = _StubSearch(answer=answer)
+    catalog, _ = build_catalog(run_dir, store, "analyst", search=search)
+    tool = tool_named(catalog, "code_search")
+    assert tool is not None
+    got_default = await tool.ainvoke({"pattern": "GroupedMatmul"})
+    assert search.calls == [("GroupedMatmul", None)]
+    assert got_default == answer
+    got_glob = await tool.ainvoke({"pattern": "GroupedMatmul", "path_glob": "*.cc"})
+    assert search.calls[-1] == ("GroupedMatmul", "*.cc")
+    assert got_glob == answer
+
+
+def test_code_search_description_spells_out_the_contract(run, monkeypatch):
+    """code_search 的工具说明就地展开契约：子串不是正则（regex 转义坑家族）、
+    path_glob 收窄、树集控制面绑定、幂等与零命中语义、上限与产物读法——
+    说明里少写一条，会话里就凭直觉越一条。"""
+    from dataclasses import replace
+
+    run_dir, store = run
+    real = reg.role_spec("analyst")
+    assert real is not None
+
+    def _declared(name):
+        spec = reg.AGENT_ROLES.get(name)
+        if spec is None or name != "analyst":
+            return spec
+        return replace(spec, tools=spec.tools + ("code_search",))
+
+    monkeypatch.setattr(reg, "role_spec", _declared)
+    catalog, _ = build_catalog(run_dir, store, "analyst", search=_StubSearch())
+    description = tool_named(catalog, "code_search").description
+    assert "不是正则" in description  # 子串语义：正则元字符按字面匹配
+    assert "path_glob" in description  # 收窄范围的正路
+    assert "控制面绑定" in description  # 树集不归 agent 选
+    assert "零命中也算成功" in description  # 「树里没有」本身是证据
+    assert "幂等复用" in description  # 同 pattern＋树集复用，改一个字才是新检索
+    assert "次数上限" in description  # 预算是护栏
+    assert "get_artifact" in description  # 全量清单经产物读，不整页回传
+    assert "score_pct" in description  # 主权纪律：检索命中不是入池分数
 
 
 # --------------------------------- 调起的前置条件（真实调用本机验不了）

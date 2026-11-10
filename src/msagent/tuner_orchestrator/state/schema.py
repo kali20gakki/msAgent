@@ -27,13 +27,17 @@ __all__ = [
     "CANDIDATE_SOURCE_VALUES",
     "CANDIDATE_STATUS_VALUES",
     "CRITIC_VERDICT_VALUES",
+    "HOTSPOTS_NEUTRAL_FIELDS",
+    "HOTSPOTS_NEUTRAL_MODE_VALUES",
     "REDEPLOY_VERIFICATION_KEYS",
     "ROUND_ACTION_VALUES",
     "ROUND_STATUS_VALUES",
     "FieldError",
     "normalize_candidates_remaining",
+    "validate_attribution_plan",
     "validate_baseline",
     "validate_hotspots",
+    "validate_hotspots_neutral",
     "validate_redeploy_result",
     "validate_round",
     "validate_tuning_result",
@@ -104,6 +108,27 @@ PYTHON_LAYER_VERIFY_KEYS = (
 # 执行器写侧 payload 必落 ``verify_form``；校验读序＝verify_form →
 # ``redeploy_class``（17 裁 c1 既有面、手写产物兼容）→ 双缺保守三键
 VERIFY_FORM_VALUES = ("python_layer", "compiled")
+
+# ---------------------------------------------------------------------------
+# v7 S1-6：域中立 hotspots.json（E′）与 attribution_plan.json（G）的 schema。
+#
+# 设计档 §5.2 的 E′/G 劈开：老 hotspots.json 是 KERNEL 域逐轮产物（候选/
+# 判死/选型一体，校验器 validate_hotspots 原样保留、S3b 起双写不碰它）；
+# 多域时代同一份证据要喂 framework/serving/quant 各域——「共享先验不共享
+# 判断权」，故证据本体升一层成**域中立**文件（脊柱持有，三保证：存在性/
+# 新鲜度/schema 稳定），各域自己的判断（计划）落 attribution_plan.json。
+# 两个新 schema 因此**顶层词表封闭**（加顶层键＝契约变更，须过 schema 评审）
+# ——与老 hotspots 的开放顶层（兼容纪律）刻意不同：脊柱持有的共享证据面
+# 姿态要稳，消费方（各域 agent）才能放心依赖。
+#
+# 两档从 day-one 合法（§5.2）：``lightweight``＝轻量归因（无重剖析）、
+# ``full``＝完整剖析形态——档位进 schema 词表而非布尔，后续加档=加词。
+HOTSPOTS_NEUTRAL_MODE_VALUES = ("lightweight", "full")
+
+# 域中立 hotspots.json 的顶层词表（封闭）：stack_fingerprint（指纹幂等门的
+# 数据面：同指纹不重跑、栈变必重跑）、mode（两档）、top_n（带证据引用的
+# Top-N 热点清单）、notes（注记，可选——刀③ 刀D 的注记纪律随域中立面保留）
+HOTSPOTS_NEUTRAL_FIELDS = ("stack_fingerprint", "mode", "top_n", "notes")
 
 
 def _check_vocab_field(
@@ -842,3 +867,280 @@ def validate_redeploy_result(
         warnings.append(f"{path}: 未记录 commit——生效态对账将无法发现代码被外部改动")
 
     return errors, warnings
+
+
+# ============================================================ v7 S1-6 新面
+
+
+def validate_hotspots_neutral(data: Any, *, path: str) -> list[FieldError]:
+    """校验域中立版 hotspots.json（v7 S1-6，设计档 §5.2 E′）。
+
+    入：``data`` 解析后的 JSON 对象、``path`` 错误定位用的相对路径。
+    出：字段错误列表（空列表＝合法）。
+
+    与老 :func:`validate_hotspots` 的分野（双写期两文件并存、互不替代）：
+
+    * 老文件＝KERNEL 域逐轮产物（candidates/selected 判死选型一体）——
+      校验器原样保留、S3b 起新文件双写不碰它；
+    * 本文件＝**域中立共享证据**（脊柱持有三保证：存在性/新鲜度/schema
+      稳定），多域（framework/serving/quant）共享同一份证据本体；
+    * 「共享先验不共享判断权」：判断权落各域的 attribution_plan.json
+      （:func:`validate_attribution_plan`），本文件不承载候选/选型语义。
+
+    schema 面：顶层词表**封闭**（HOTSPOTS_NEUTRAL_FIELDS——加顶层键＝契约
+    变更，须过 schema 评审）；条目内未知键容忍（域细节在条目内生长不掀翻
+    共享证据面）；``top_n`` 条目必带 ``evidence`` 非空列表（证据引用——
+    热点排序可溯，判读权在各域、证据面在本文件）。零命中也合法：
+    ``top_n`` 可为空列表（真没有热点是合法结果，不是缺证据——老文件靠
+    candidates 池表达，本文件靠空列表表达）。
+    """
+    errors: list[FieldError] = []
+    if not isinstance(data, dict):
+        return [
+            FieldError(path, "<root>", f"应为 JSON 对象，实际为 {type(data).__name__}")
+        ]
+
+    unknown = [key for key in data if key not in HOTSPOTS_NEUTRAL_FIELDS]
+    for key in unknown:
+        errors.append(
+            FieldError(
+                path,
+                key,
+                "不在域中立 hotspots 顶层词表内（加顶层键＝契约变更，先过 schema 评审）",
+            )
+        )
+
+    # stack_fingerprint：非空对象（指纹幂等门的数据面——空对象＝没有指纹，
+    # 「栈变必重跑」无从判）
+    fingerprint = data.get("stack_fingerprint")
+    if not isinstance(fingerprint, dict) or not fingerprint:
+        errors.append(
+            FieldError(
+                path,
+                "stack_fingerprint",
+                "应为非空对象（栈指纹——指纹幂等门的数据面，空对象＝栈变无从判）",
+            )
+        )
+
+    # mode：两档词表（lightweight/full，§5.2 day-one 两档合法）
+    mode = data.get("mode")
+    if not isinstance(mode, str) or mode not in HOTSPOTS_NEUTRAL_MODE_VALUES:
+        errors.append(
+            FieldError(
+                path,
+                "mode",
+                f"值 {mode!r} 不在两档词表 {list(HOTSPOTS_NEUTRAL_MODE_VALUES)} 内",
+            )
+        )
+
+    # top_n：列表（可为空＝真没热点）；条目必带 name/score_pct/evidence
+    if "top_n" not in data:
+        errors.append(FieldError(path, "top_n", "缺失（必填——零命中也给空列表）"))
+    elif not isinstance(data["top_n"], list):
+        errors.append(
+            FieldError(
+                path, "top_n", f"类型应为列表，实际为 {type(data['top_n']).__name__}"
+            )
+        )
+    else:
+        for idx, entry in enumerate(data["top_n"]):
+            _check_hotspot_entry(entry, idx, path=path, errors=errors)
+
+    # notes：可选；给了就得是字符串列表（注记纪律与老文件同形）
+    if "notes" in data and (
+        not isinstance(data["notes"], list)
+        or any(not isinstance(n, str) for n in data["notes"])
+    ):
+        errors.append(
+            FieldError(path, "notes", "应为字符串列表（注记——条条可读可对账）")
+        )
+
+    return errors
+
+
+def _check_hotspot_entry(
+    entry: Any, idx: int, *, path: str, errors: list[FieldError]
+) -> None:
+    """校验 top_n 单条热点（域中立面：name/score_pct/evidence 三必填）。
+
+    条目内未知键容忍——各域自己的结构化细节（shape 面、通信面……）长在
+    条目里，不掀翻共享证据的顶层。``evidence`` 非空列表是本文件的脊：热点
+    排序**可溯**（判读权在各域、证据面在脊柱）；``dsl`` 若给则过既有
+    CANDIDATE_DSL_VALUES 词表（域中立但 dsl 语义跨域一致）。
+    """
+    label = f"top_n[{idx}]"
+    if not isinstance(entry, dict):
+        errors.append(
+            FieldError(path, label, f"应为对象，实际为 {type(entry).__name__}")
+        )
+        return
+
+    name = entry.get("name")
+    if isinstance(name, bool) or not isinstance(name, str) or not name.strip():
+        errors.append(
+            FieldError(
+                path,
+                f"{label}.name",
+                f"应为非空字符串（热点标识），实际为 {name!r}",
+            )
+        )
+
+    score = entry.get("score_pct")
+    if isinstance(score, bool) or not isinstance(score, _NUMBER):
+        errors.append(
+            FieldError(
+                path,
+                f"{label}.score_pct",
+                f"应为数值（占比百分比），实际为 {score!r}",
+            )
+        )
+
+    evidence = entry.get("evidence")
+    if (
+        not isinstance(evidence, list)
+        or not evidence
+        or any(
+            isinstance(e, bool) or not isinstance(e, str) or not e.strip()
+            for e in evidence
+        )
+    ):
+        errors.append(
+            FieldError(
+                path,
+                f"{label}.evidence",
+                "应为非空字符串列表（证据引用——判读权在各域、证据面在脊柱，"
+                "热点排序必须可溯）",
+            )
+        )
+
+    if "dsl" in entry:
+        dsl = entry["dsl"]
+        if not isinstance(dsl, str) or dsl not in CANDIDATE_DSL_VALUES:
+            errors.append(
+                FieldError(
+                    path,
+                    f"{label}.dsl",
+                    f"值 {dsl!r} 不在词表 {list(CANDIDATE_DSL_VALUES)} 内",
+                )
+            )
+
+
+def validate_attribution_plan(data: Any, *, path: str) -> list[FieldError]:
+    """校验 attribution_plan.json（v7 S1-6，设计档 §5.2 G 步产物）。
+
+    入：``data`` 解析后的 JSON 对象、``path`` 错误定位用的相对路径。
+    出：字段错误列表（空列表＝合法）。
+
+    **各域相位的判断面**（与 E′ 的分野：「共享先验不共享判断权」——本文件
+    承载的就是判断权）：同一份域中立证据（E′），各域派生自己的计划。四个
+    面（S1-6 任务行原文：候选/判读理由/预计杠杆/依赖事实）全部顶层必填：
+
+    * ``stack_fingerprint`` — 非空对象：从哪份证据派生的对账面（E′ 的指纹
+      同款）——栈变了计划就该重派生；
+    * ``candidates`` — 列表（可为空＝「无可落候选」是合法结论，与 E′ 零命中
+      同姿态）；每条必带非空 ``op``（候选算子/配置面标识）；
+    * ``rationale`` — 非空字符串：整份计划的判读理由（为什么是这些候选、
+      瓶颈形态是什么——判断不给理由等于没判断）；
+    * ``expected_leverage_pct`` — 数值：整份计划的预计杠杆（DECIDE 侧的
+      预期分母，无预期即无可对账）；
+    * ``facts`` — 非空字符串列表：依赖事实（计划站在哪些证据事实上——
+      与 E′ 条目级 evidence 呼应，这里给计划级）。
+
+    顶层词表封闭（加键＝契约变更，须过 schema 评审）；条目内未知键容忍。
+    """
+    errors: list[FieldError] = []
+    if not isinstance(data, dict):
+        return [
+            FieldError(path, "<root>", f"应为 JSON 对象，实际为 {type(data).__name__}")
+        ]
+
+    known = ("stack_fingerprint", "candidates", "rationale", "expected_leverage_pct", "facts")
+    unknown = [key for key in data if key not in known]
+    for key in unknown:
+        errors.append(
+            FieldError(
+                path,
+                key,
+                "不在 attribution_plan 顶层词表内（加顶层键＝契约变更，先过 schema 评审）",
+            )
+        )
+
+    fingerprint = data.get("stack_fingerprint")
+    if not isinstance(fingerprint, dict) or not fingerprint:
+        errors.append(
+            FieldError(
+                path,
+                "stack_fingerprint",
+                "应为非空对象（E′ 同款栈指纹——计划从哪份证据派生，栈变即重派生）",
+            )
+        )
+
+    if "candidates" not in data:
+        errors.append(FieldError(path, "candidates", "缺失（必填——无可落也给空列表）"))
+    elif not isinstance(data["candidates"], list):
+        errors.append(
+            FieldError(
+                path,
+                "candidates",
+                f"类型应为列表，实际为 {type(data['candidates']).__name__}",
+            )
+        )
+    else:
+        for idx, entry in enumerate(data["candidates"]):
+            label = f"candidates[{idx}]"
+            if not isinstance(entry, dict):
+                errors.append(
+                    FieldError(
+                        path, label, f"应为对象，实际为 {type(entry).__name__}"
+                    )
+                )
+                continue
+            op = entry.get("op")
+            if isinstance(op, bool) or not isinstance(op, str) or not op.strip():
+                errors.append(
+                    FieldError(
+                        path,
+                        f"{label}.op",
+                        f"应为非空字符串（候选标识——算子/配置面），实际为 {op!r}",
+                    )
+                )
+
+    rationale = data.get("rationale")
+    if isinstance(rationale, bool) or not isinstance(rationale, str) or not rationale.strip():
+        errors.append(
+            FieldError(
+                path,
+                "rationale",
+                f"应为非空字符串（判读理由——判断不给理由等于没判断），实际为 {rationale!r}",
+            )
+        )
+
+    leverage = data.get("expected_leverage_pct")
+    if isinstance(leverage, bool) or not isinstance(leverage, _NUMBER):
+        errors.append(
+            FieldError(
+                path,
+                "expected_leverage_pct",
+                f"应为数值（预计杠杆——DECIDE 侧的预期分母），实际为 {leverage!r}",
+            )
+        )
+
+    facts = data.get("facts")
+    if (
+        not isinstance(facts, list)
+        or not facts
+        or any(
+            isinstance(f, bool) or not isinstance(f, str) or not f.strip()
+            for f in facts
+        )
+    ):
+        errors.append(
+            FieldError(
+                path,
+                "facts",
+                "应为非空字符串列表（依赖事实——计划站在哪些证据事实上，与 E′ 条目级"
+                " evidence 呼应）",
+            )
+        )
+
+    return errors

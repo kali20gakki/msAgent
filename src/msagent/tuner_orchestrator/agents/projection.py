@@ -183,6 +183,15 @@ class StateProjection:
     # 变慢 6.4%，于是原样重提了同一份改动。从 ``om.iteration_state`` 同源取数：
     # 提示词里各轮的数字与停止准则判据用的是同一份组装，不是两套口径。
     op_iteration: dict[str, Any] = field(default_factory=dict)
+    # 跨会话信箱的未读条目（v7 S1-1：schema＋序列化先落，**接线在 S2d**——届时
+    # 统一信箱的未读面在此渲染，本阶段恒空不是「没有信」而是「还没接线」）。
+    # 条目键集随接线窗冻结，此处先占 schema 位：投影是唯一开卷文档，字段缺席
+    # 到接线日才补，就得同时改 schema、序列化与提示词三处。
+    inbox_unread: tuple[dict[str, Any], ...] = ()
+    # 控制面动态任务的在飞清单（v7 S1-1：schema＋序列化先落，**接线在 S2d**）。
+    # 与任务行（相位产物的派发账）不同源：动态任务＝修复环/检索这类事件驱动的
+    # 后台任务。本阶段恒空；条目键集随接线窗冻结。
+    dynamic_tasks: tuple[dict[str, Any], ...] = ()
 
     @property
     def missing_facts(self) -> list[str]:

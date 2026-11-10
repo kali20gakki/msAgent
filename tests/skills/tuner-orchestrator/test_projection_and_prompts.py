@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from msagent.tuner_orchestrator.agents import context_tools as ct
 from msagent.tuner_orchestrator.agents.projection import LoadFact, project
 from msagent.tuner_orchestrator.agents.prompts import (
     ROLE_BY_PHASE,
@@ -143,6 +144,20 @@ def test_projection_reads_baseline_and_intent(tmp_path):
     assert proj.golden_consistency == 0.97
     assert proj.bench_lock["batch_size"] == 16
     assert proj.goal["target_gain_pct"] == 5.0
+
+
+def test_projection_carries_the_unwired_s2d_fields_by_default(tmp_path):
+    """v7 S1-1 schema 先落：信箱未读与动态任务清单两字段在投影与 ``get_state``
+    序列化面都在场（缺省恒空）。接线窗（S2d 调起契约正式化）只填数据不改契约
+    ——投影是唯一开卷文档，schema 若到接线日才补，就要同时动 schema、序列化与
+    提示词三处；现在先钉「缺省在场」这一半。"""
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.inbox_unread == ()
+    assert proj.dynamic_tasks == ()
+    state = ct.get_state(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert state["inbox_unread"] == []
+    assert state["dynamic_tasks"] == []
 
 
 def test_operator_stats_judged_by_present_not_missing(tmp_path):

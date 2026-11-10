@@ -21,6 +21,10 @@
 
 **critic 不走 intent 通道**：其 verdict 是 CRITIC_GATE 同步调用的返回值。走通道
 意味着 operator 可能通过伪造 intent 自我批准，而同步调用的排他性由构造保证。
+
+**策略类意图（v7 S1-3）**：``POLICY_INTENT_TYPES``（domain_switch / early_close /
+candidate_switch）是 §7 相位调起制的 day-one schema，v1 无发射者——刻意**不进**
+``INTENT_TYPES``（进则门禁接纳、通道教词表，休眠即失效），激活时再挪入。
 """
 
 from __future__ import annotations
@@ -32,11 +36,16 @@ from typing import Any
 __all__ = [
     "ARTIFACT_TYPES",
     "ESCALATE_HINTS",
+    "HANDOFF_NOTE_FIELDS",
     "INTENT_TYPES",
+    "OPEN_PROJECTION_FIELDS",
     "PAYLOAD_REQUIRED",
+    "POLICY_INTENT_TYPES",
     "REQUEST_KINDS",
     "Intent",
     "missing_payload_fields",
+    "validate_handoff_note",
+    "validate_open_projection",
 ]
 
 # ---------------------------------------------------------------- 词表
@@ -99,6 +108,41 @@ ESCALATE_HINTS: tuple[str, ...] = (
     "next_candidate",  # 本候选不可行，建议换下一个
     "need_approval",  # 需要人工审批（如全局安装）
     "need_input",  # 缺必要输入，需向用户索取
+)
+
+# 策略类意图词表（v7 S1-3，§7 相位调起制）：day-one schema、v1 无发射者——
+# 刻意**不进 INTENT_TYPES**（进则门禁按 unknown_intent_type 拒的这条防线失守、
+# channel 的 enum 会渲染它、工具描述会教它，休眠即失效）。与 v1 近似物的映射
+# 成文（激活时据此对齐语义）：
+#   domain_switch     —— v1 无近似物（S4a-7 激活：跨域重定目标）
+#   early_close       ≈ ESCALATE 的 skip_to_close（§4.5 终局四因的机器化表达）
+#   candidate_switch  ≈ ESCALATE 的 next_candidate
+POLICY_INTENT_TYPES: tuple[str, ...] = (
+    "domain_switch",
+    "early_close",
+    "candidate_switch",
+)
+
+# 开卷投影必见字段集（v7 S1-4，§9「会话边界结构化交接」）：会话调起时的投影必须
+# 带全五字段，缺一＝交接面失明（相位·任务摘要·已有尝试·失败证据·inbox 未读）。
+# v1 校验器休眠（接线在后续阶段），schema 先落——字段集是契约，接线是时序。
+OPEN_PROJECTION_FIELDS: tuple[str, ...] = (
+    "phase",
+    "task_summary",
+    "attempts",
+    "failure_evidence",
+    "inbox_unread",
+)
+
+# 收尾结构化回账字段集（v7 S1-4）：UPDATE_NOTE 的 handoff_memory 从纯文本升级为
+# 结构化五字段——「收尾结论结构化回账，对话不留唯一副本」。旧形态（纯字符串）
+# 仍是合法提交，不强制翻版；PAYLOAD_REQUIRED 的 ("handoff_memory",) 不动。
+HANDOFF_NOTE_FIELDS: tuple[str, ...] = (
+    "phase",
+    "task_summary",
+    "attempts",
+    "failure_evidence",
+    "conclusion",
 )
 
 
@@ -195,3 +239,52 @@ def missing_payload_fields(intent: Intent) -> list[str]:
         if value is None or (isinstance(value, (str, list, dict)) and not value):
             missing.append(key)
     return missing
+
+
+def validate_open_projection(data: Any) -> list[str]:
+    """入：``data`` 待校验的开卷投影。出：缺失字段名列表（空＝合规）。
+
+    休眠校验器（v7 S1-4）：接线前无人调用，schema 与判据先落。判空口径与
+    :func:`missing_payload_fields` 同一纪律——``0`` 与 ``False`` 算有值。
+    """
+    if not isinstance(data, dict):
+        return list(OPEN_PROJECTION_FIELDS)
+    missing: list[str] = []
+    for key in OPEN_PROJECTION_FIELDS:
+        if key not in data:
+            missing.append(key)
+            continue
+        value = data[key]
+        if value is None or (isinstance(value, (str, list, dict)) and not value):
+            missing.append(key)
+    return missing
+
+
+def validate_handoff_note(payload: dict[str, Any]) -> list[str]:
+    """入：``payload`` 一条 UPDATE_NOTE 的 payload。出：不合规项描述列表
+    （空＝合规）。
+
+    ``payload["handoff_memory"]`` 为纯字符串＝旧形态合法（schema 落地不强制
+    翻版）；为 dict＝新形态，走封闭词表：五字段必填（``0``/``False`` 算有值）、
+    未知顶层键拒绝。封闭词表纪律的范本是 critic 回执解析
+    （``agents/runner.py`` 的 ``_parse_verdict``：格式不对按格式错收，不猜）——
+    回账面若宽松接纳自由键，它就退化成第二份无人对账的自由文本。
+    """
+    memory = payload.get("handoff_memory")
+    if memory is None or isinstance(memory, str):
+        # 缺 handoff_memory 本身由 missing_payload_fields 判；字符串＝旧形态合法
+        return []
+    if not isinstance(memory, dict):
+        return ["handoff_memory: 须为字符串（旧形态）或五字段对象（新形态）"]
+    problems: list[str] = []
+    for key in HANDOFF_NOTE_FIELDS:
+        if key not in memory:
+            problems.append(f"handoff_memory 缺 {key}")
+            continue
+        value = memory[key]
+        if value is None or (isinstance(value, (str, list, dict)) and not value):
+            problems.append(f"handoff_memory.{key} 值为空")
+    unknown = sorted(key for key in memory if key not in HANDOFF_NOTE_FIELDS)
+    for key in unknown:
+        problems.append(f"handoff_memory 含未知键 {key}")
+    return problems

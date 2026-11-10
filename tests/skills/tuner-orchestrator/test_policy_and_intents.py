@@ -781,6 +781,7 @@ def test_catalogue_rejects_unknown_resource_at_construction():
             phases=(pm.BASELINE,),
             runtime_min=1.0,
             description="d",
+            klass="exploration",
             resources=("gpu",),
         )
 
@@ -794,6 +795,7 @@ def test_catalogue_rejects_unknown_phase_at_construction():
             phases=("TUNING",),
             runtime_min=1.0,
             description="d",
+            klass="exploration",
         )
 
 
