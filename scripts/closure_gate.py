@@ -9,7 +9,9 @@
 
 - 门 ① 全量回归：``pytest tests --ignore=tests/whl_validator``。族外零新增＝
   失败集合必须落在**已知预存失败集**内（tests/ut/core/test_storage_layout.py
-  的 4 恒败＋1 摆动，11-11 S0 收口期全量跑＋单文件跑双源逐名定谳）。
+  的 4 恒败＋1 摆动，11-11 S0 收口期全量跑＋单文件跑双源逐名定谳）。唯一
+  例外＝语料在场性 canary 的**自拆式豁免**：库内确无 active 语料时豁免其红
+  （那是门②的管辖面）；语料入库后豁免自动失效，canary 再红＝真事故。
 - 门 ② characterization：``pytest tests/characterization``。**语料在场性是
   门的一部分**——登记表 active 语料为 0 时红（空语料的绿毫无意义），语料
   入库（S0-1）后此门才可能绿。
@@ -82,15 +84,49 @@ def _run_pytest(args: list[str]) -> tuple[int, list[str]]:
     return proc.returncode, failures
 
 
+# 门①的设计期红钉豁免（**自拆式**）：语料在场性 canary 在 S0-1 语料入库前必红
+# ——空语料的 characterization 绿毫无意义（门②的管辖面），但不该连带门①（回归
+# 信号）一起红。豁免**仅在语料库确无 active 语料时成立**（读登记面事实，不猜）；
+# 语料入库后豁免自动失效，canary 再红＝真事故（登记表坏了/语料被误删）。
+_CORPUS_CANARY = (
+    "tests/characterization/test_replay_characterization.py"
+    "::test_corpus_registry_has_active_fixture"
+)
+
+
+def _corpus_canary_exempt() -> bool:
+    """出：canary 当前是否可豁免（＝登记面确无 active 语料）。
+
+    登记面读不了（import 失败/异常）一律**不豁免**——豁免面宁可少不可多。
+    """
+    charz_dir = REPO_ROOT / "tests" / "characterization"
+    sys.path.insert(0, str(charz_dir))
+    try:
+        import corpus_registry  # noqa: PLC0415
+    except Exception:
+        return False
+    finally:
+        sys.path.remove(str(charz_dir))
+    try:
+        return not corpus_registry.active_fixtures()
+    except Exception:
+        return False
+
+
 def _gate_full_regression() -> tuple[bool, str]:
     code, failures = _run_pytest(["tests", "--ignore=tests/whl_validator"])
     if code == 0:
         return True, "全量回归零失败（预存失败集顺手清了，报告里提一笔）"
     unexpected = [f for f in failures if f not in KNOWN_PRESET_FAILURES]
+    canary_note = ""
+    if _CORPUS_CANARY in unexpected and _corpus_canary_exempt():
+        unexpected = [f for f in unexpected if f != _CORPUS_CANARY]
+        canary_note = "；含语料在场性 canary 红钉（S0-1 未毕的设计态豁免，语料入库自动失效）"
     if not unexpected:
         return (
             True,
-            f"全量回归失败 {len(failures)} 项，全部属预存失败集（族外零新增）",
+            f"全量回归失败 {len(failures)} 项，全部属预存失败集（族外零新增）"
+            + canary_note,
         )
     return (
         False,
