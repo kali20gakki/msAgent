@@ -1688,6 +1688,15 @@ def test_loop_blocks_after_repeated_failures(tmp_path):
             if row["kind"] == "service.start"
         ]
         assert len(failures) == MAX_KIND_FAILURES
+        # 文案契约钉（S2 验收面发现）：停泊文案须携带真实失败文本。隐式拼接
+        # 多段里丢 f 前缀会把 ``{result.error}`` 按字面渲染进停泊文案——
+        # blocked 是 005059 停泊 run 的下一步要走的面，字面占位会把处置
+        # 指引进静默里丢失。
+        last_error = failures[-1]["error"]
+        assert last_error and last_error in outcome.detail, (
+            "熔断文案须携带触发它的真实失败文本"
+        )
+        assert "{result.error}" not in outcome.detail
     finally:
         coordinator.close()
 

@@ -1703,7 +1703,7 @@ class Coordinator:
                     outcome.detail = (
                         f"{task.kind} 在 {context.phase} 第 {context.round_no} 轮"
                         f"已失败 {repeated} 次（L4 熔断账，崩溃残留与停派窗族"
-                        "已摘出）：{result.error}。人工排除原因后"
+                        f"已摘出）：{result.error}。人工排除原因后"
                         " resume --unblock 续跑——失败计数自解除时刻重起，同量具"
                         "再两连败会先停派并把修法递给 agent 会话，不再当场再熔断"
                     )
