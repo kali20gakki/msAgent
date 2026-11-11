@@ -2,18 +2,19 @@
 
 `Tuner` 是面向 Ascend NPU **整网性能问题闭环**的长程调优系统：对模型执行「采集 profiling 数据 → 定位热点算子 → 算子调优 → 回灌模型 → 再采集新的 profiling 数据 → 定位下一个热点算子 → …」的**多轮迭代优化**，以整网优化目标为牵引，每阶段产物落盘交接，直至累计整网收益达到预期指标（多轮累积口径，不要求单轮达标）或候选耗尽。
 
-系统分四层，各司其职：
+系统分三层，各司其职：
 
 | 层 | 承担 |
 |---|---|
-| **Tuner agent（前台）** | 收意图、报状态、转审批——只有 `tuner_run / tuner_status / tuner_approve` 三个受限工具 |
-| **`msagent tuner` 控制面（Python）** | 流程推进与全部确定性步骤：环境预检、服务拉起、基线测量、整网采集、同口径复验、收益裁决、回退与停止判定（可中断恢复、每步可审计、判定可重放） |
-| **TunerAnalyst / TunerOperator / TunerCritic（循环内角色）** | 三类需要判断的事：热点归因（ATTRIBUTION）、算子调优与回灌（OPERATOR_TUNING / REDEPLOY）、合入门禁（CRITIC_GATE），由控制面在对应阶段调起 |
-| **领域 skills / MCP** | 挂在各角色上（analyst←profiler skills+msprof-mcp；operator←operator skills+cannbot-skills），前台不碰 |
+| **`msagent tuner` 控制面（Python 脊柱）** | 流程推进与全部确定性步骤：环境预检、服务拉起、基线测量、整网采集、同口径复验、收益裁决、回退与停止判定（可中断恢复、每步可审计、判定可重放） |
+| **角色会话（analyst / operator / critic，claude 底座）** | 三类需要判断的事：热点归因（ATTRIBUTION）、算子调优与回灌（OPERATOR_TUNING / REDEPLOY）、合入门禁（CRITIC_GATE），由控制面在对应阶段调起 claude 会话（角色配置三件套由 `session_config` 单点拼装），经脊柱 MCP server 按角色过滤拿工具 |
+| **领域 skills / MCP** | 挂在各角色会话上（analyst←profiler skills+msprof-mcp；operator←operator skills+cannbot-skills），人面不碰 |
 
-## Agent 定位
+人面入口是**监控壳 `/tuner`**（编排器起跑时自动物化进 run 目录 `.claude/skills/`，在与 run 同机的 Claude 会话里以 `/tuner [任务说明]` 调起）与 `msagent tuner` CLI：起跑、状态查询、审批转达、收工报告——只监控不控制，控制流 100% 在脊柱 Python，LLM 不进控制链路。旧 Tuner 前台 agent（`msagent --agent Tuner` 与 `tuner_run` / `tuner_status` / `tuner_approve` 三工具）已退役，人面职能并入监控壳。
 
-- **Tuner agent 是前台入口**：起 run（detached 子进程，立即返回）、查状态、答审批。不起服务、不跑基准、不改代码、不碰领域工具——用户要求直接做这些事时，前台说明它由控制面执行并给出对应操作
+## 定位
+
+- **人面＝监控壳 `/tuner`＋脊柱 CLI**：起 run（detached 子进程，立即返回）、查状态、审批转达、收工报告。不代行角色会话内的工作、不改控制态、不动工作树——超出四职能的要求（改配置、动产物、装机）一律呈报
 - **流程推进由控制面负责，判断交给角色**：控制面推进到归因、算子调优、回灌三个阶段的入口即停泊交接，角色把结论写成约定产物后 `tuner resume` 续跑，产物字段不合规时 `resume` 直接列出问题字段
 - 不是 Profiler / Operator 两个能力的并列入口，而是以整网目标为牵引的编排：口径锁定、门禁判定与产物交接由控制面强制
 - 只宣称实测收益：E2E 复测对比 ±5% 噪声带内不判优劣、≥3 轮取中位，精度回归一票否决；算子优化准入与回灌不受噪声带约束（预估收益 >0% 即优化，算子净收益 >0% 即回灌）
@@ -26,17 +27,17 @@
 | 已锁定某个算子，只想做该算子的调优 | `Operator` |
 | 从模型整体性能出发，要"优化→合入→复测验证"完整闭环与整网收益 | `Tuner` |
 
-TunerAnalyst / TunerOperator / TunerCritic 是循环内角色，由控制面在 run 中按阶段调起，不作为用户发起任务的入口。
+analyst / operator / critic 是循环内角色，由控制面在 run 中按阶段调起 claude 会话，不作为用户发起任务的入口。
 
 ## 已接入能力
 
-- `vllm-operator-e2e-test`：vLLM-Ascend 服务拉起（e2e_config.yaml 解析 + 自动选卡）、AISBench E2E 基准（golden 精度底座法 / perf 稳态口径含 TTFT/TPOT/ITL / pressure 压力负载）、HTTP API profiler 定量窗口采集与离线解析、按算子来源回灌（Python 层 / Triton / AscendC / CANN 源码）、四级证据投射报告——执行链由控制面 executor 调用，方法论与 references 由 TunerOperator 读取
-- `ops-performance-tuning`（TunerOperator）：算子调优主流程（环境对齐 → 编译+进入精度门禁 → 不可变基线 → msOpProf → Bound → 机制选择 → 单变量迭代 → delta_report），H–L0 阶段严格遵循
-- `cannbot-skills MCP`（TunerOperator / TunerAnalyst）：算子优化能力第二来源——`cannbot_search` / `cannbot_read_skill` / `cannbot_read_file` 按需检索 cannbot ops 类目优化 skill（随 cannbot 仓库演进，以检索结果为准）；归因准入前与 Operator skills 做双来源能力映射，任一覆盖即可进入调优
-- `hotspot-op-attribution`（TunerAnalyst）：热点归因与调优准入的微流程
-- `operator-performance-suite-generator` / `operator-accuracy-suite-generator`（TunerOperator）：补充工具（多 shape 性能地图 / 组合精度套含异常位型）
-- Profiler 侧全部 skills（TunerAnalyst）：瓶颈分类、通信/调度/计算分析、集群快慢卡等
-- `run-aisbench-evaluation`（benchmark 类）：AISBench 环境/CLI 疑难排障参考，不挂在任何 agent 上（验收基准执行归控制面），排障时人工查阅
+- `vllm-operator-e2e-test`：vLLM-Ascend 服务拉起（e2e_config.yaml 解析 + 自动选卡）、AISBench E2E 基准（golden 精度底座法 / perf 稳态口径含 TTFT/TPOT/ITL / pressure 压力负载）、HTTP API profiler 定量窗口采集与离线解析、按算子来源回灌（Python 层 / Triton / AscendC / CANN 源码）、四级证据投射报告——执行链由控制面 executor 调用，方法论与 references 由 operator 会话读取
+- `ops-performance-tuning`（operator）：算子调优主流程（环境对齐 → 编译+进入精度门禁 → 不可变基线 → msOpProf → Bound → 机制选择 → 单变量迭代 → delta_report），H–L0 阶段严格遵循
+- `cannbot-skills MCP`（operator / analyst）：算子优化能力第二来源——`cannbot_search` / `cannbot_read_skill` / `cannbot_read_file` 按需检索 cannbot ops 类目优化 skill（随 cannbot 仓库演进，以检索结果为准）；归因准入前与 Operator skills 做双来源能力映射，任一覆盖即可进入调优
+- `hotspot-op-attribution`（analyst）：热点归因与调优准入的微流程
+- `operator-performance-suite-generator` / `operator-accuracy-suite-generator`（operator）：补充工具（多 shape 性能地图 / 组合精度套含异常位型）
+- Profiler 侧全部 skills（analyst）：瓶颈分类、通信/调度/计算分析、集群快慢卡等
+- `run-aisbench-evaluation`（benchmark 类）：AISBench 环境/CLI 疑难排障参考，不挂在任何角色上（验收基准执行归控制面），排障时人工查阅
 
 ## 核心能力
 
@@ -78,31 +79,28 @@ msagent tuner approve <run 目录> <审批id> approved  # 答待决审批（deni
 
 控制面跑到归因、算子调优、回灌三个阶段的入口会停泊交接：
 
-- **自动**：起 run / resume 时带 `--auto-agent`，控制面直接调起对应角色会话（无人值守口径，`--agent-approval` 控制图内审批策略）
-- **人工**：缺省停泊待人——`msagent tuner handoff-prompt <run 目录>` 生成该阶段的接管提示词，起对应角色会话（如 `msagent --agent TunerOperator`）执行，完成后 `tuner resume` 续跑
+- **自动**：起 run / resume 时带 `--auto-agent`，控制面直接调起对应角色的 claude 会话（无人值守口径，`--agent-approval` 控制图内审批策略）
+- **人工**：缺省停泊待人——`msagent tuner handoff-prompt <run 目录>` 打印当前阶段的交接提示词与产物路径，把结论写成约定产物后 `tuner resume` 续跑；产物字段不合规时 `resume` 会直接列出是哪几个字段的问题
 
-产物字段不合规时 `resume` 会直接列出是哪几个字段的问题。
+运维要点：
 
-### 二、交互模式（首次使用 / 需要对话补全信息）
-
-```bash
-# Tuner agent 是前台：纯对话即可，缺失信息它会逐项询问，然后用 tuner_run 起跑
-msagent --agent Tuner
-# 输入示例：帮我对Qwen3.5-35B-A3B做端到端优化，模型路径 /root/project/models/...
-
-# one-shot：任务描述自带必需信息（模型名与配置路径）时可用
-setsid nohup msagent -a Tuner -am aggressive --trace-jsonl trace.jsonl \
-  --working-dir /data1/workdir "任务描述..." > run.log 2>&1 < /dev/null &
-```
-
-- `tuner_run` 起 run 后**立即返回**（run 目录、pid、日志路径）——run 跑在独立子进程里，**会话退出 run 不死**；进度随时问前台（它调 `tuner_status` 汇报），或读 run 目录下 `logs/run.log`
-- 缺失必需信息时前台不会替你猜（目标/预算/轮次缺省值会用默认并声明）：one-shot 任务描述里写全，或用交互模式补全
-- 可选在**工作目录**放置 `e2e_config.yaml`（`npu_devices: auto` 自动选空闲卡，`aisbench` 段配置 AISBench 环境与基准口径），省去多轮问答并支撑断点续跑；不放置则纯对话补全
+- 可选在**工作目录**放置 `e2e_config.yaml`（`npu_devices: auto` 自动选空闲卡，`aisbench` 段配置 AISBench 环境与基准口径），省去多轮问答并支撑断点续跑
 - 服务级基准使用 AISBench（需 Python 3.10–3.12 独立环境，`aisbench.env_cmd` 提供激活命令；未安装时控制面出示指引、经授权后安装）。该环境的 `pyarrow` 须钉在 `17.0.0`——26 版要求 NumPy ≥ 2.0，与锁定的 1.26.4 冲突
 - AISBench 所在解释器**由控制面自动探测**（优先 `ais_bench` 可执行文件的同目录解释器），探测过程记在 `baseline/preflight_report.json` 的 `aisbench_probed`。自动探测选错时在 `e2e_config.yaml` 的 `aisbench.python` 里显式指定，**不要靠调整 PATH 来影响它**
 - 会话中断（如 LLM 网关故障）后：`msagent tuner status <run 目录>` 即恢复上下文，`resume` 从中断处继续，无需重做基线
 - 产物目录（自动创建于工作目录）：`tuner-<模型名>-<时间戳>/`，内含 `state/`、`events/`、`baseline/`、`round-N/`（完整闭环含 profiling 数据约 30–50 GB，工作目录请放大盘）
 - `state/coordinator.db` 以 WAL 模式打开，故 `status` / `handoff-prompt` 等只读命令**可以在 run 执行期间敲**，不会被挡住。run 执行期间 `state/` 下会多出 `coordinator.db-wal` 与 `-shm`，进程正常退出时 sqlite 会 checkpoint 并删除它们；**若在没有 run 在跑时仍看到这两个文件，说明上一次是异常退出**（被 kill 或崩溃），那本身是个有用的信号
+
+### 二、监控壳 `/tuner`（run 同机的 Claude 会话）
+
+编排器起跑 / resume 时自动把 `tuner` skill 物化进 run 目录的 `.claude/skills/`，与 run 同机（或可 ssh 到 run 机）的 Claude 会话即可以 `/tuner [任务说明]` 调起。四职能：
+
+- **起跑**：`msagent tuner code-id` 核对装机面后，把任务说明翻译成 `msagent tuner run ... --auto-agent` 的 detached 起跑命令（ssh/容器两形态，进程活得过 ssh 会话退出），呈人面确认后执行
+- **状态查询**：`status` / `events --since` 游标续看 / SQLite 直读 `state/coordinator.db` 取证；停泊形态（blocked / paused / budget_exhausted）判读并呈报
+- **审批转达**：`status` 出现待决审批时取详情**原样呈给人面**，人给出决定后经 `msagent tuner approve <run 目录> <审批id> approved|denied` 回填——只转达不代决
+- **收工报告**：`report` 终报优先，呈报终态、增益结论与退役清理指路
+
+红线：不进控制路径、报文不信盘上取证、mid-run 勿装机、装→验→起三步分开。
 
 ## 需要准备的信息
 
@@ -133,7 +131,7 @@ setsid nohup msagent -a Tuner -am aggressive --trace-jsonl trace.jsonl \
 - 瓶颈属纯策略层通信（并行策略/通信域配置）、调度/Host 类（双优化能力来源均不覆盖）时不强行优化，转出方向建议——这类问题请结合 Profiler 的 `ascend-schedule-analysis` / `ascend-communication-analysis` 专项处理；通信类可算子级部分（集合通信+计算融合、卡间流水）与搬运类浪费（冗余转置/拷贝）属算子优化范畴，走能力映射正常进入调优
 - CANN 内置算子（如 GroupedMatmul）需配套 CANN/cann-ops 源码仓方可准入（最重回灌路径，含编译安装）：用户未提供时可经审批自动克隆与 CANN 版本配套的 ops-* 分支（见 `ascend-op-rebuild` skill），仍不可得则跳过该候选
 - 对 vllm-ascend 工程的源码修改均先回显 diff 并完整落盘 `round-N/redeploy.log`（含回退路径）后直接回灌，可随时按 `redeploy_result.json` 的 `rollback_path` 回滚
-- 建议长任务跑在 detached（前台 `tuner_run` 或 CLI 直起都是 detached 子进程，会话退出不中断）；全程 2–4 小时（profiling 离线解析与权重加载为物理耗时大头）
+- 建议长任务跑在 detached（`/tuner` 起跑与 CLI 直起都是 detached 子进程，会话退出不中断）；全程 2–4 小时（profiling 离线解析与权重加载为物理耗时大头）
 - 阻塞态需人工处置：先看 `msagent tuner status` 的失败任务与 `events/events.jsonl`，排除原因后再 `resume --unblock`——未排除原因就解除，同一问题会再撞一次
 - 联调期间不要执行 `uv tool install --reinstall`：它会在运行中的 agent 脚下换掉虚拟环境。更新控制面须在 run 已结束之后
-- 角色会话（`--auto-agent` 的自动调起或人工接管 TunerOperator / TunerAnalyst）要用 `msprof-mcp` / `cannbot-skills-mcp`：起 run / 起角色会话的环境须把 uv tool 的 bin 目录前置进 PATH（`/root/.local/share/uv/tools/mindstudio-agent/bin`）——那两个 server 只装在那里；纯控制面运行不需要它们
+- 角色会话（`--auto-agent` 的自动调起或人工接管）要用 `msprof-mcp` / `cannbot-skills-mcp` 两个外部 MCP 服：起 run / 起角色会话的环境须把 uv tool 的 bin 目录前置进 PATH（`/root/.local/share/uv/tools/mindstudio-agent/bin`）——那两个 server 只装在那里；纯控制面运行不需要它们

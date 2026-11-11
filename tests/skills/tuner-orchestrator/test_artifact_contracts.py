@@ -729,8 +729,9 @@ def test_tuning_knobs_are_still_read():
 # 必读 skill 的入口现在声明在两个地方：提示词装配（SKILL_BY_PHASE）与角色说明
 # （prompts/roles/*.md）。两处是刻意的冗余——AI 从哪条路进来都能看到——但冗余
 # 不加检查就是漂移源。此前还有第三处：旧 Tuner.md（双轨期兜底路径的输入）；
-# 工具瘦身下线旧面时它随 Tuner.md 一并退役——前台（TunerController.md）没有
-# skill 面，老入口消失，一致性检查从三处收敛到两处。
+# 工具瘦身下线旧面时它随 Tuner.md 一并退役——老入口消失，一致性检查从三处
+# 收敛到两处（TunerController.md 本身也随 SB1-5 facade 退役一并删除，人面
+# 入口现为监控壳 skill /tuner）。
 #
 # 这一条把"记得同步"变成"不同步就红"。
 

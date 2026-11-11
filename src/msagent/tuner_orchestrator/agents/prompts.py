@@ -317,7 +317,8 @@ def _section_skills(proj: StateProjection, segment: str | None = None) -> list[s
         lines = ["## skill 参考（G 段微流程，本段不按它执行）", ""]
         for name in names:
             lines.append(
-                f'- `get_skill(name="{name}")`——读它了解 G 段会怎么消费你的证据'
+                f'- skill「{name}」（已物化挂载，`.claude/skills/{name}/SKILL.md`，'
+                "经 Skill 工具调起或直接 Read）——读它了解 G 段会怎么消费你的证据"
                 "（能力映射、源码定位、shape 交接需要什么），蒸馏时把证据面备全；"
                 "它的排序、准入与选型步骤归 G 段，本段不执行"
             )
@@ -325,7 +326,10 @@ def _section_skills(proj: StateProjection, segment: str | None = None) -> list[s
         return lines
     lines = ["## 先读这些 skill（微流程在那里，本文件不复述）", ""]
     for name in names:
-        lines.append(f'- `get_skill(name="{name}")`，按其微流程严格执行')
+        lines.append(
+            f'- 先读 skill「{name}」（已物化挂载，`.claude/skills/{name}/SKILL.md`，'
+            "经 Skill 工具调起或直接 Read），按其微流程严格执行"
+        )
     if proj.phase in _PROPOSAL_PHASES:
         lines.append(
             "  **按它的方法论判断，但不要代替控制面执行它的步骤**：微流程里那些"
@@ -513,8 +517,7 @@ def _section_continuation(proj: StateProjection) -> list[str]:
         "（本次做到哪）、attempts（试过哪些路）、failure_evidence（失败的证据"
         "与读数）、conclusion（给下一轮的建议）。这一节就是你上次写的摘要被"
         "装配出来的样子：写全了，下次调起从你停下的地方接着做。缺字段或带"
-        "未知键会被提交门拒收并逐项点名（格式不对按格式错收，不猜）；纯字符"
-        "串＝旧形态仍合法。",
+        "未知键会被提交门拒收并逐项点名（格式不对按格式错收，不猜）。",
         "",
     ]
     return lines
@@ -581,8 +584,8 @@ def _section_pending(proj: StateProjection) -> list[str]:
             "### 改-测循环：提交前把组合试出来",
             "",
             "等 `op.edit` 期间你不必干等：**改动直接写在工程仓里**，每步用 `run_test` "
-            "触发一次控制面测量（`run_tool(tool_name=\"run_test\", "
-            "tool_args={\"kind\": \"accuracy\"})`，kind 取 accuracy 或 perf）——测量由"
+            "触发一次控制面测量（`run_test(kind=\"accuracy\")`，kind 取 accuracy 或 "
+            "perf）——测量由"
             "控制面执行，口径与基线一致，结论直接落产物，不经你转述。典型循环："
             "改 A → `run_test(kind=\"accuracy\")` 挂了 → 加 B → 还挂 → 加 C → 过了 → "
             "`run_test(kind=\"perf\")` 有收益 → `emit_intent(op.edit, "
@@ -629,8 +632,8 @@ def _section_pending(proj: StateProjection) -> list[str]:
             "不涉此门；多目标工程（如 ops-nn）另给 `compile_target` 指定编译目标，"
             "产物名随它走。",
             "",
-            "机制要看调用方时用 `caller_scan` 反查（`run_tool(tool_name="
-            "\"caller_scan\")`——查谁在调这个算子、哪一行；term 可换更具体的符号"
+            "机制要看调用方时用 `caller_scan` 反查（直接调 `caller_scan`——"
+            "查谁在调这个算子、哪一行；term 可换更具体的符号"
             "沿包装链上溯，清单用 get_artifact 读）。清单落盘、可作证据引用："
             "shell 自查的读数进不了证据链，落盘的这份才算数。",
             "",
@@ -730,22 +733,22 @@ def _section_proposable(proj: StateProjection) -> list[str]:
         "",
         "### 怎么调（照抄这个形式）",
         "",
-        "`emit_intent` 等工具**不是直接调用的**，要经 `run_tool` 转发：",
+        "工具经脊柱 MCP server 挂进你的会话，**直接按名调用**（没有转发层）：",
         "",
         "```",
-        'run_tool(tool_name="emit_intent", tool_args={',
-        '    "intent_type": "PROPOSE_ACTION",',
-        '    "payload": {"action_name": "<动作>", "args": {...}},',
-        '    "evidence": ["<产物字段名>", ...],',
-        "})",
+        'emit_intent(',
+        '    intent_type="PROPOSE_ACTION",',
+        '    payload={"action_name": "<动作>", "args": {...}},',
+        '    evidence=["<产物字段名>", ...],',
+        ")",
         "```",
         "",
-        '`REQUEST` 同理：`tool_args={"intent_type": "REQUEST", '
+        '`REQUEST` 同理：`emit_intent(intent_type="REQUEST", '
         '"payload": {"kind": "state"}}`。只读的 `get_state` / `get_artifact` / '
-        "`why_denied` 也都经 `run_tool`。",
+        "`why_denied` 同样直接按名调。",
         "",
-        "**不用先探工具签名**：上面这个形式就是它的全部参数。真机上一次调起里 "
-        "`get_tool` 被调了 61 次、提案 0 次——它在反复确认怎么调，而不是在干活。",
+        "**不用先探工具签名**：上面这个形式就是它的全部参数。旧底座真机一次调起里 "
+        "探工具的调用被发了 61 次、提案 0 次——它在反复确认怎么调，而不是在干活。",
         "",
         '提案的形状是 `{"action_name": "<动作>", "args": {...}}`：**动作参数放在 '
         "`args` 子字典里**，与 `evidence` 分开。两者回答不同的问题——evidence 是"
@@ -1261,7 +1264,7 @@ def _section_constraints(proj: StateProjection) -> list[str]:
             # 的会话正是照它得出「查 op_metrics 就够、不用 run_test」，红线节与
             # 改-测循环节（唯一明指 run_test 的那节）自相矛盾。现在与新教导面同
             # 口径：执行权在控制面、触发权在会话，禁的只是 shell 自跑
-            "精度与性能测量由协调器执行；改-测循环里经 `run_tool` 触发 `run_test`"
+            "精度与性能测量由协调器执行；改-测循环里直接调 `run_test` 触发"
             "（读数即回），历史读数用 "
             '`REQUEST {kind: "op_metrics"}`。'
             "不要 shell 自跑——自跑的数字与基线不同口径，不可比也不可采信。",

@@ -34,6 +34,7 @@ from msagent.tuner_orchestrator import process
 from msagent.tuner_orchestrator import retire as retire_mod
 from msagent.tuner_orchestrator.agents.projection import project
 from msagent.tuner_orchestrator.agents import registry as reg
+from msagent.tuner_orchestrator.agents import session_config as sc
 from msagent.tuner_orchestrator.phases import handoff
 from msagent.tuner_orchestrator.agents.prompts import render_handoff, render_role
 from msagent.tuner_orchestrator.coordinator import Coordinator, RunOutcome
@@ -262,7 +263,7 @@ def add_tuner_parser(subparsers: Any) -> None:
     )
 
     approve_parser = actions.add_parser(
-        "approve", help="Decide a pending approval (human twin of the facade tool)"
+        "approve", help="对待决审批落人面决定（/tuner 审批转达的回填入口）"
     )
     approve_parser.add_argument("run_dir", help="run 目录")
     approve_parser.add_argument("approval_id", help="审批标识（status 的待决清单可见）")
@@ -414,6 +415,9 @@ def _run(args: argparse.Namespace) -> int:
         )
         return 1
     run_dir.mkdir(parents=True, exist_ok=True)
+    # 监控壳 skill 装进 run 目录（SB1-4）：人面 Claude 会话（cwd＝run 目录）
+    # 即见 /tuner；幂等 fail-soft，缺席不拦起跑
+    sc.materialize_monitor_skill(run_dir)
 
     params = {**_build_params(args), **_agent_params(args, run_dir)}
     coordinator = Coordinator(run_dir, run_dir.name, params=params)
@@ -504,7 +508,10 @@ def _agent_params(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
 
     params: dict[str, Any] = {
         "auto_agent": True,
-        "agent_runner": build_runner(working_dir=run_dir.parent),
+        # claude 底座（SB1-3）：会话配置三件套从 AgentRequest 自带信息解析
+        # （角色说明/工具配给看角色名、skill 物化看 run 目录），runner 不再
+        # 收装配根；critic 的一次性会话仍需落点，给装配根。
+        "agent_runner": build_runner(),
         # 独立审查者。**与自动调起同一个开关**：两者都要起会话、都要花预算，而
         # 没有审查者时审查门禁按 reject 拦住（无人审查时默认不合入），故不开自动
         # 调起时算子调优阶段本来就停在人工接管，不会凭空少一道门禁。
@@ -532,8 +539,9 @@ def _agent_params(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
 def default_run_dir(model: str) -> Path:
     """入：``model`` 模型名。出：``tuner-<模型>-<时间戳>`` 形式的 run 目录路径。
 
-    CLI 与 facade 工具 ``tuner_run`` 共用（facade 生成目录后经 ``--run-dir``
-    显式传给子进程，否则它不知道子进程会落在哪）。
+    detached 起跑方（CLI 直起或 /tuner 监控壳的 nohup 配方——两者都是这条
+    CLI）生成目录后经 ``--run-dir`` 显式传给子进程，否则它不知道子进程会落
+    在哪。facade 工具 ``tuner_run`` 曾共用此契约，随 SB1-5 退役。
     """
     safe = "".join(c if c.isalnum() or c in "-_." else "-" for c in model)
     return Path.cwd() / f"{RUN_DIR_PREFIX}-{safe}-{time.strftime('%Y%m%d%H%M%S')}"
@@ -642,9 +650,10 @@ def _status(args: argparse.Namespace) -> int:
 def status_payload(store: StateStore) -> dict[str, Any] | None:
     """入：已打开的 ``store``。出：状态摘要字典；无 run 记录返回 None。
 
-    CLI 的 ``status`` 与 facade 工具 ``tuner_status`` 共用这份投影——同一
-    个"run 现在怎么样"两个出口各写一份迟早漂移，漂移的那份一定是没人
-    维护的那份（facade 在此之上加进程活度与审批明细等自己的视图键）。
+    CLI 的 ``status`` 是这份投影的人读出口（监控壳 /tuner 的状态查询职能
+    教的也是它；深挖取证另有 DB 直读）。曾与 facade 工具 ``tuner_status``
+    共用——"run 现在怎么样"两个出口各写一份迟早漂移，facade 随 SB1-5 退役
+    后单出口。
     """
     run = store.get_run()
     if run is None:
@@ -705,7 +714,11 @@ def _print_status(payload: dict[str, Any], store: StateStore) -> None:
 
 
 def _approve(args: argparse.Namespace) -> int:
-    """对待决审批作出决定（facade ``tuner_approve`` 的人侧孪生）。
+    """对待决审批作出决定。
+
+    人面审批的回填入口：监控壳 /tuner 把 pending_approvals 原样呈给人，
+    人给出决定后经本命令落账。曾是 facade ``tuner_approve`` 的人侧孪生
+    （facade 随 SB1-5 退役）。
 
     入：``args`` approve 子命令参数。出：退出码（不在待决清单返回 1）。
     """
@@ -1160,6 +1173,8 @@ def _resume(args: argparse.Namespace) -> int:
         return 1
     params = {**_params_from_run(run), **_agent_params(args, run_dir)}
     store.close()
+    # 老目录补装/内容刷新（幂等）：run 目录里的人面会话要能 /tuner
+    sc.materialize_monitor_skill(run_dir)
 
     coordinator = Coordinator(run_dir, run["run_id"], params=params)
     try:
@@ -1204,12 +1219,11 @@ def _resume(args: argparse.Namespace) -> int:
         # 预算窗与 run 对称（真机 27B 两连死实证）：resume 此前调 run() 不带
         # deadline——预算只在 run 子命令接了线（_run 里 monotonic()+budget*60），
         # resume 起的车一毫秒预算都没有。两层后果：tick 循环不查预算只是慢；
-        # 而 agent 调起读 _run_deadline=None 时走裸 await（runner.py 的
-        # _ainvoke_within_deadline），单个请求挂死在 await 上即永久挂死——零事件、
-        # 零日志、无 traceback，杀进程是唯一出路。预算值取 runs 表登记的
-        # budget_minutes（_params_from_run 已带回 params）：单进程会话窗语义与
-        # run 一致；存量 run 没登记过预算时不凭空造（deadline=None 维持旧行为
-        # ——没说过预算的 run 不替它定）
+        # 而 agent 调起 deadline=None 时子进程不限时（runner.py 的 _run_claude），
+        # claude 挂死即永久挂死——零事件、零日志、无 traceback，杀进程是唯一
+        # 出路。预算值取 runs 表登记的 budget_minutes（_params_from_run 已带回
+        # params）：单进程会话窗语义与 run 一致；存量 run 没登记过预算时不凭空
+        # 造（deadline=None 维持旧行为——没说过预算的 run 不替它定）
         budget = params.get("budget_minutes")
         deadline = (
             time.monotonic() + float(budget) * 60 if budget is not None else None

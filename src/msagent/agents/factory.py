@@ -54,7 +54,6 @@ from msagent.tools.catalog import (
 )
 from msagent.tools.factory import ToolFactory
 from msagent.tools.internal.memory import is_default_memory_content, read_memory_file
-from msagent.tools.internal.tuner import TUNER_FACADE_TOOLS, TUNER_FACADE_TOOL_NAMES
 from msagent.tools.web_search import web_search
 from msagent.utils.deepagents_compat import patch_deepagents_windows_absolute_paths
 
@@ -418,10 +417,6 @@ class AgentFactory:
             fetch_skills,
             get_skill,
             web_search,
-            # Tuner facade 三受限工具（工具瘦身）：默认对所有 agent 可见，
-            # 但只有 patterns 放行 `impl:tuner:*` 的 agent（收窄后的 Tuner）
-            # 真正拿得到——工具面由各 agent 配置决定，这里只是注册面
-            *TUNER_FACADE_TOOLS,
         ]
         mcp_tools: list[BaseTool] = []
         mcp_module_map: dict[str, str] = {}
@@ -917,10 +912,9 @@ class AgentFactory:
 
     @staticmethod
     def _runtime_modules_for_tool(tool_name: str) -> set[str]:
-        # Tuner facade 工具归 tuner 模块——`impl:tuner:*` 精确圈住它们，
-        # 也避免收窄后的 Tuner 用 `impl:deepagents:*` 误纳文件写入等内建
-        if tool_name in TUNER_FACADE_TOOL_NAMES:
-            return {"tuner"}
+        # 内建运行时工具一律归 deepagents 模块——`impl:deepagents:*` 的
+        # 放行面由此圈定。Tuner facade 三件曾独占 impl:tuner:* 模块，随
+        # facade 退役（SB1-5 摘注册）成为历史；未来新增内建模块在此登记归属。
         return {"deepagents"}
 
     @staticmethod

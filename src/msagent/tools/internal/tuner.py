@@ -16,29 +16,28 @@
 # See the Mulan PSL v2 for more details.
 # -------------------------------------------------------------------------
 
-"""Tuner facade 的三个受限工具（工具瘦身的设计件，框架设计文档 747）。
+"""**退役档（SB1-5 摘注册留档）**：Tuner facade 的三个受限工具。
 
-旧 Tuner 拿着全家桶（deepagents:* + msprof-mcp + cannbot-skills + tavily）
-自己干所有领域工作；收窄后的 facade 只开车：起 run、看状态、答审批。领域
-工具面在各角色配置（TunerAnalyst/TunerOperator）里，由控制面按角色调起
-会话时接入——设计表把"碰领域工具"列进 facade 的禁止项。
+工具瘦身设计件（框架设计文档 747）的完整留档。注册面已于 SB1-5 全数
+摘除：``agents/factory`` 不再导入本模块（注册与 ``impl:tuner:*`` 模块
+映射同批拆除）、registry 的 facade 角色已删、Tuner.yml 与
+TunerController.md 已物理删除——**本模块现役零导入者**。人面职能并入
+监控壳 skill ``/tuner``（skills/monitor/tuner/：起跑/查状态/审批转达/
+收工报告），脊柱 CLI（cli.py 12 子命令）保留为内部机制面。
 
-**tuner_run 为什么必须是 detached**：一轮调优是小时级的事，同步执行会把
-agent 会话整个挂死在协调器循环上。故 run/resume 一律经
-:mod:`msagent.tuner_orchestrator.process` 转投子进程：工具立刻返回
-``run_dir`` 与 pid，进度靠 ``tuner_status`` 轮询（或看 run 目录日志）。
+留档而非删除的理由：三件工具物化了当年的真机教训——工具说明就地展开
+契约、与角色说明同源不分叉（真机 27 条字段名错误换来的纪律）、pydantic
+字段定名 ``config_path``（字段叫 ``config`` 会被 langchain 工具调用机制
+当 RunnableConfig 吞掉，入参静默落默认值——实测）、对 orchestrator 的
+import 一律惰性（factory 曾在模块级引用本模块，不把两万行调优编排链
+拖进每个普通会话的导入路径）。
 
-**对 orchestrator 的 import 一律惰性**（函数体内）：本模块被
-``agents/factory`` 在模块级引用，而 factory 服务所有 agent——不把两万行的
-调优编排链拖进每一个普通会话的导入路径。
-
-工具说明就地展开契约（封闭词表、参数口径），与 TunerController.md（瘦身后
-facade 的角色说明）同源——agent 读到的说明与收到的提示词不分叉，这是真机那
-27 条字段名错误换来的纪律。
-
-**参数名避开 ``config``**：pydantic 字段叫 ``config`` 会被 langchain 工具
-调用机制当作 RunnableConfig 吞掉（实测：入参被静默丢弃、落到默认值），
-故此字段叫 ``config_path``，CLI 旗标仍是 ``--config``。
+**tuner_run 为什么必须是 detached**（语义原文照录）：一轮调优是小时级
+的事，同步执行会把会话整个挂死在协调器循环上。run/resume 一律经
+:mod:`msagent.tuner_orchestrator.process` 转投子进程：立刻返回
+``run_dir`` 与 pid，进度靠 ``tuner_status`` 轮询。process.py 是活面
+（CLI pause/stop 在用）；``spawn_detached`` 现役无调用者，候未来 CLI
+``--detach`` 形态收编。审批回填的人侧孪生＝``msagent tuner approve``。
 """
 
 from __future__ import annotations

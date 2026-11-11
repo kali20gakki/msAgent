@@ -1,36 +1,33 @@
-"""把写入通道与只读通道包成按次绑定的工具目录。
+"""把写入通道与只读通道包成按次绑定的工具面。
 
-agent 经 ``run_tool(tool_name=..., tool_args=...)`` 调用这些工具，而 ``run_tool``
-按名字在**运行时目录**里找——目录由 :mod:`..agents.runner` 在每次调起前后绑定与还原，
-故"写入通道必须绑定到某个 run 与某个流程位置"由构造保证，不靠提示词请它自觉。
+claude 底座下（SB1-1/2）工具经 :mod:`~msagent.tuner_orchestrator.agents.spine_mcp`
+挂成**会话专属 MCP server**、agent 按名直调——本模块只产**工具规格**
+（:func:`session_tools` 按角色声明×绑定在场性裁决可见性），
+"写入通道必须绑定到某个 run 与某个流程位置"由构造保证，不靠提示词请它自觉。
+``build_tool_catalog`` 保留旧底座（msagent ``run_tool`` 目录）的装配面，两面的
+契约等价由 ``test_served_face_equals_the_langchain_face`` 钉住。
 
-**目录从哪里取，是真机验出来的，不是推出来的。** 原本这里写的是"``run_tool`` 从
-``runtime.context.tool_catalog`` 取，而 context 是 ``ainvoke`` 的入参"。那句话错了：
-``runtime`` 要被注入，形参必须标注成 ``ToolRuntime``；而 ``tools/catalog/tools.py``
-里三个入口的形参是 ``runtime: Any = None``，**永远拿不到注入**，于是一律回落到
-``initializer.cached_tools_in_catalog``。命令行侧察觉不到，因为它往 context 里塞的
-正是那个回落值——两条路恰好同值，于是没人发现 context 这条从来没生效。真机第一次
-调起的表现是 ``get_tool('emit_intent')`` 返回 ``not found`` 外加一份 24 个工具的清单，
-里面 MCP 工具全在、控制面注入的四个全不在。接入点因此改成那个真正被读的目录。
+**旧底座的接入史照录**（为什么目录那条路不回头）：目录接入点是真机验出来的
+不是推出来的——``runtime`` 注入从未生效（形参 ``Any`` 标注永远拿不到），
+``get_tool('emit_intent')`` 真机返回 ``not found`` 外加一份控制面工具全不在场
+的清单，接入点因此改成 ``initializer.cached_tools_in_catalog`` 那个真正被读的
+目录。SB1-1 起换成进程内 MCP server（Hyperloom 同构：Claude 会话只认经 MCP
+注册的工具），规格面零改、发现机制换血。
 
-**不改 AgentFactory，也不起独立 MCP 进程。** Hyperloom 把 ``emit_intent`` 做成进程内
-MCP server，是因为 Claude Agent SDK 只接受经 MCP 注册的工具；msagent 的 ``run_tool``
-本身就是按名字取用的通用入口，只要名字在它读的那份目录里即可。
+**权限面不由这份工具面决定。** 角色真正的权限面在 claude 会话配置
+（:mod:`~msagent.tuner_orchestrator.agents.session_config` 的内置工具配给）里，
+不在这里；此处只保证**写入路径只有一条**：``emit_intent`` 是工具面里唯一能改
+状态的东西。
 
-**权限面不由这份目录决定。** 目录是 ``run_tool`` 的查找表，而绑定时是**并入**既有目录
-（MCP 与内置工具仍在）——analyst 做归因要用 msprof 那组 MCP 工具，抹掉它们会让它干不了
-活。角色真正的权限面在 agent 配置（``TunerAnalyst.yml`` 等）里，不在这里；此处只保证
-**写入路径只有一条**：``emit_intent`` 是目录里唯一能改状态的东西。
-
-每个工具都给显式 ``args_schema``：模型看到的参数表因此不含 ``runtime`` 这种内部形参，
-而 ``run_tool`` 多传的 ``runtime`` 会被 schema 校验滤掉（已验证），两边都不别扭。
+每个工具都给显式 ``args_schema``：模型看到的参数表因此不含内部形参。
 
 工具说明里就地展开契约（必填字段、封闭词表、约定落点），与交接提示词里的那份同源。
-这样 agent 读 ``get_tool`` 拿到的说明与它收到的提示词不会分叉。
+这样 agent 读到的工具说明与它收到的提示词不会分叉。
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
@@ -42,7 +39,7 @@ from msagent.tuner_orchestrator.intents import model as im
 if TYPE_CHECKING:
     from langchain_core.tools import BaseTool
 
-__all__ = ["CATALOG_TOOL_NAMES", "build_tool_catalog"]
+__all__ = ["CATALOG_TOOL_NAMES", "SessionTool", "build_tool_catalog", "session_tools"]
 
 # 本目录可能提供的工具名。与 RoleSpec.tools 的取值域一致——角色描述里写了哪些，
 # 这里就能构造出哪些；写了构造不出的名字会在装配时被发现（有用例钉住）。
@@ -315,7 +312,24 @@ class _CodeSearchArgs(BaseModel):
     )
 
 
-def build_tool_catalog(
+@dataclass(frozen=True)
+class SessionTool:
+    """会话工具骨架：名、契约文、底层可调用、参数表——两个渲染面共用的单源。
+
+    langchain 目录（:func:`build_tool_catalog`，旧底座）与脊柱 MCP server
+    （:mod:`.spine_mcp`，claude 底座）从同一份骨架渲染各自的传输形态；工具的
+    可见性、契约文、参数表、转发语义只在这一处定义。两渲染面各写一份＝两个
+    事实源，那正是本 dataclass 要消灭的东西——SB1-1 的「工具清单与权限语义
+    零改」据此成立：换底座只换传输形态，不换契约。
+    """
+
+    name: str
+    description: str
+    fn: Any  # async 可调用；签名与 args_model 字段一致（FastMCP 据签名校验实参）
+    args_model: type[BaseModel] | None
+
+
+def session_tools(
     role: str,
     *,
     channel: ich.IntentChannel,
@@ -324,30 +338,28 @@ def build_tool_catalog(
     caller: Any | None = None,
     lab: Any | None = None,
     search: Any | None = None,
-) -> list[BaseTool]:
-    """按角色构造本次调起可用的控制面工具。
+) -> list[SessionTool]:
+    """按角色与绑定在场性给出会话工具集——**唯一可见性源**。
 
     入：``role`` 角色名、``channel`` 已绑定到当前 run 与流程位置的写入通道、
     ``tester`` 同步触发通道（``tasks/run_test.py`` 的 :class:`RunTestTrigger`，
     按次构造）、``bound`` bound 工具通道、``caller`` 调用方反查通道（⑥d）、
     ``lab`` 分析实验沙箱（``tasks/lab_tools.py`` 的 :class:`LabTools`，按次
-    构造）、``search`` 只读源码检索（``tasks/code_search_tools.py`` 的
-    :class:`CodeSearchTools`，按次构造；刀B S1-9——S1 未接线，RoleSpec 亦未
-    声明＝dormant）。
-    出：``list[BaseTool]``；角色描述里没声明的工具不会出现在其中。
+    构造）、``search`` 只读源码检索（``tasks/code_search_tools.py``，刀B
+    S1-9——未接线＝dormant）。
+    出：会话工具骨架列表。角色描述里没声明的工具不在其中；声明了但绑定未齐
+    的也不在——**绑定未齐即不可达**，这不是与 RoleSpec 漂移，同样有用例钉住。
 
-    **返回空列表是合法结果**（critic 即如此），不是构造失败——独立性要求它无工具。
-    ``tester`` 未绑定时 run_test 不出现：它的执行权在控制面，绑定未齐即不可达
-    ——与"位置由控制面绑定"是同一条纪律的另一种形态。
+    **返回空列表是合法结果**（critic 即如此），不是构造失败——独立性要求它
+    无工具。``run_test`` 的执行权在控制面，绑定未齐即不可达——与"位置由
+    控制面绑定"是同一条纪律的另一种形态。
     """
-    from langchain_core.tools import StructuredTool
-
     spec = reg.role_spec(role)
     if spec is None:
         return []
     allowed = set(spec.tools)
     reader = channel.reader
-    tools: list[BaseTool] = []
+    out: list[SessionTool] = []
 
     if "emit_intent" in allowed:
 
@@ -358,12 +370,12 @@ def build_tool_catalog(
         ) -> dict[str, Any]:
             return channel.emit(intent_type, payload, evidence)
 
-        tools.append(
-            StructuredTool.from_function(
-                coroutine=_emit,
+        out.append(
+            SessionTool(
                 name="emit_intent",
                 description=_emit_intent_description(),
-                args_schema=_EmitIntentArgs,
+                fn=_emit,
+                args_model=_EmitIntentArgs,
             )
         )
 
@@ -372,16 +384,16 @@ def build_tool_catalog(
         async def _get_state() -> dict[str, Any]:
             return reader("state", {})
 
-        tools.append(
-            StructuredTool.from_function(
-                coroutine=_get_state,
+        out.append(
+            SessionTool(
                 name="get_state",
                 description=(
                     "读当前状态投影：阶段、轮号、目标、度量口径、基线吞吐、各采集负载"
                     "有无算子级统计、选中候选、历史各轮裁决、缺失的事实清单。"
                     "**一律拉取，不靠对话记忆**——长上下文里数字必然漂移，而产物是唯一事实。"
                 ),
-                args_schema=_GetStateArgs,
+                fn=_get_state,
+                args_model=_GetStateArgs,
             )
         )
 
@@ -403,9 +415,8 @@ def build_tool_catalog(
                 },
             )
 
-        tools.append(
-            StructuredTool.from_function(
-                coroutine=_get_artifact,
+        out.append(
+            SessionTool(
                 name="get_artifact",
                 description=(
                     "读 run 目录内的一份产物。path 须是**相对 run 目录**的路径，"
@@ -420,7 +431,8 @@ def build_tool_catalog(
                     " op_shape_topn.csv 预聚合摘要（<100KB，在场分析件清单里可见），"
                     "要更细再切片。"
                 ),
-                args_schema=_GetArtifactArgs,
+                fn=_get_artifact,
+                args_model=_GetArtifactArgs,
             )
         )
 
@@ -429,15 +441,15 @@ def build_tool_catalog(
         async def _why_denied(action_name: str | None = None) -> dict[str, Any]:
             return reader("why_denied", {"action_name": action_name})
 
-        tools.append(
-            StructuredTool.from_function(
-                coroutine=_why_denied,
+        out.append(
+            SessionTool(
                 name="why_denied",
                 description=(
                     "读自己此前被拒的提案（rule + hint）。给 action_name 可只看某个"
                     "动作的。**连续撞同一条 rule 说明没在读 hint**。"
                 ),
-                args_schema=_WhyDeniedArgs,
+                fn=_why_denied,
+                args_model=_WhyDeniedArgs,
             )
         )
 
@@ -448,12 +460,12 @@ def build_tool_catalog(
             # ——这正是"同步触发"的设计（见 tasks/run_test.py 模块头）
             return tester(kind)
 
-        tools.append(
-            StructuredTool.from_function(
-                coroutine=_run_test,
+        out.append(
+            SessionTool(
                 name="run_test",
                 description=_run_test_description(),
-                args_schema=_RunTestArgs,
+                fn=_run_test,
+                args_model=_RunTestArgs,
             )
         )
 
@@ -464,18 +476,21 @@ def build_tool_catalog(
             # 阻塞在事件循环里直到执行完成
             return bound.analyze()
 
-        tools.append(
-            StructuredTool.from_function(
-                coroutine=_bound_analyze,
+        out.append(
+            SessionTool(
                 name="bound_analyze",
                 description=_bound_analyze_description(),
-                args_schema=_BoundAnalyzeArgs,
+                fn=_bound_analyze,
+                args_model=_BoundAnalyzeArgs,
             )
         )
 
     if "bound_verdict" in allowed and bound is not None:
-        # 形参名与 args_schema 字段一致（agent 传参按字段名）；它遮蔽外层的
-        # 通道参数名，通道对象先取别名再进闭包
+        # 形参名与 args_schema 字段一致（agent 传参按字段名）；两个判读通道字段
+        # （channel/basis）直传 underlying verdict——此前闭包漏收这两参，会话面
+        # 走 backup 通道即 TypeError：schema 承诺了而闭包不认，属「文档面与
+        # 执行面分叉」（辩点 4 的 backup 判读路经会话工具结构性不可达），
+        # 随 SB1-1 单源化一并修，双向对照钉测试。外层通道对象取别名再进闭包
         bound_channel = bound
 
         async def _bound_verdict(
@@ -483,17 +498,24 @@ def build_tool_catalog(
             evidence: str,
             confidence: float,
             counter_evidence: str | None = None,
+            channel: str = "msopprof",
+            basis: str | None = None,
         ) -> dict[str, Any]:
             return bound_channel.verdict(
-                bound, evidence, confidence, counter_evidence
+                bound,
+                evidence,
+                confidence,
+                counter_evidence,
+                channel=channel,
+                basis=basis,
             )
 
-        tools.append(
-            StructuredTool.from_function(
-                coroutine=_bound_verdict,
+        out.append(
+            SessionTool(
                 name="bound_verdict",
                 description=_bound_verdict_description(),
-                args_schema=_BoundVerdictArgs,
+                fn=_bound_verdict,
+                args_model=_BoundVerdictArgs,
             )
         )
 
@@ -505,12 +527,12 @@ def build_tool_catalog(
             # 参数名（``caller``）不同名，无需取别名
             return caller.scan(term)
 
-        tools.append(
-            StructuredTool.from_function(
-                coroutine=_caller_scan,
+        out.append(
+            SessionTool(
                 name="caller_scan",
                 description=_caller_scan_description(),
-                args_schema=_CallerScanArgs,
+                fn=_caller_scan,
+                args_model=_CallerScanArgs,
             )
         )
 
@@ -524,12 +546,12 @@ def build_tool_catalog(
             # 与外层通道参数名（``lab``）不同名，无需取别名
             return lab.run(files, entry, timeout_sec)
 
-        tools.append(
-            StructuredTool.from_function(
-                coroutine=_analysis_run,
+        out.append(
+            SessionTool(
                 name="analysis_run",
                 description=_analysis_run_description(),
-                args_schema=_AnalysisRunArgs,
+                fn=_analysis_run,
+                args_model=_AnalysisRunArgs,
             )
         )
 
@@ -543,13 +565,54 @@ def build_tool_catalog(
             # 与外层通道参数名（``search``）不同名，无需取别名
             return search.search(pattern, path_glob)
 
-        tools.append(
-            StructuredTool.from_function(
-                coroutine=_code_search,
+        out.append(
+            SessionTool(
                 name="code_search",
                 description=_code_search_description(),
-                args_schema=_CodeSearchArgs,
+                fn=_code_search,
+                args_model=_CodeSearchArgs,
             )
         )
 
-    return tools
+    return out
+
+
+def build_tool_catalog(
+    role: str,
+    *,
+    channel: ich.IntentChannel,
+    tester: Any | None = None,
+    bound: Any | None = None,
+    caller: Any | None = None,
+    lab: Any | None = None,
+    search: Any | None = None,
+) -> list[BaseTool]:
+    """按角色构造本次调起可用的控制面工具（langchain 渲染面，契约零改）。
+
+    入参与 :func:`session_tools` 同义（见彼处）。出：``list[BaseTool]``。
+    可见性、契约文、参数表、转发语义全部来自 :func:`session_tools` 单源，
+    本函数只做 ``StructuredTool`` 渲染——旧底座（msagent agent framework 的
+    ``run_tool`` 目录）与新底座（claude 会话经 :mod:`.spine_mcp`）看的是
+    同一份契约。
+
+    **返回空列表是合法结果**（critic 即如此），不是构造失败。
+    """
+    from langchain_core.tools import StructuredTool
+
+    return [
+        StructuredTool.from_function(
+            coroutine=spec.fn,
+            name=spec.name,
+            description=spec.description,
+            args_schema=spec.args_model,
+        )
+        for spec in session_tools(
+            role,
+            channel=channel,
+            tester=tester,
+            bound=bound,
+            caller=caller,
+            lab=lab,
+            search=search,
+        )
+    ]

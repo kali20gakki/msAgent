@@ -1,15 +1,17 @@
-"""按次绑定的工具目录与角色调起测试（P2 批次 4b）。
+"""按次绑定的工具面与角色调起测试（P2 批次 4b；SB1 起随底座换血更新）。
 
-覆盖 `agents/tools.py`（把写入通道与只读通道包成 ``list[BaseTool]``）与
-`agents/runner.py` 里可测的那部分（角色↔配置的对应关系）。
+覆盖 `agents/tools.py`（工具规格——SB1-1 起经脊柱 MCP server 按名直调，
+``build_tool_catalog`` 保留旧目录装配面作契约对照）与 `agents/runner.py`/
+`agents/session_config.py` 里可测的那部分（角色↔会话配置的对应关系）。
 
-**为什么工具目录能这样做**：``run_tool`` 从 ``runtime.context.tool_catalog`` 取目录，
-而 context 是 ``ainvoke`` 的入参——故目录天然按次绑定，正好匹配"写入通道必须绑定到
-某个 run 与某个流程位置"。这条路不改 ``AgentFactory``、不起独立进程。
+**为什么工具面能这样做**：工具按角色声明×绑定在场性构造（``session_tools``），
+绑定即「写入通道必须绑定到某个 run 与某个流程位置」——由构造保证，不靠
+提示词请它自觉。
 
-`runner.py` 对 bootstrap 栈的实际调用**本机验不了**（没有 LLM 网关），故此处只钉住
-它的前置条件：每个会被调起的角色都有配置文件、配置指向正确的角色说明、配置放行了
-``run_tool``。这三条错了都会在真跑时才暴露，而表现都是"agent 什么都没提"。
+`runner.py` 对 claude CLI 的实际调用**本机验不了**（没有 claude 可执行面），
+故此处钉的是脊柱侧的调起契约与 claude 侧的会话配置三件套（角色说明/
+skill 物化/工具配给——在 ``test_session_config.py``）；旗标面留给 SB1-6
+装机实测。
 """
 
 from __future__ import annotations
@@ -20,14 +22,12 @@ import pytest
 import yaml
 
 from msagent.tuner_orchestrator.agents import registry as reg
-from msagent.tuner_orchestrator.agents.runner import ROLE_AGENT_NAMES
 from msagent.tuner_orchestrator.agents.tools import (
     CATALOG_TOOL_NAMES,
     build_tool_catalog,
 )
 from msagent.tuner_orchestrator.intents import channel as ich
 from msagent.tuner_orchestrator.intents import model as im
-from msagent.tuner_orchestrator.phases import handlers
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.state.store import StateStore
 
@@ -66,13 +66,6 @@ def build_catalog(
 def tool_named(catalog, name):
     """出：目录里名为 ``name`` 的工具；无则 None。"""
     return next((t for t in catalog if t.name == name), None)
-
-
-def agent_config(agent_name):
-    """出：该 agent 配置的解析结果。"""
-    return yaml.safe_load(
-        (CONFIG_ROOT / "agents" / f"{agent_name}.yml").read_text(encoding="utf-8")
-    )
 
 
 class _StubTester:
@@ -131,11 +124,24 @@ class _StubBound:
     def analyze(self):
         return self._record("analyze", (), {})
 
-    def verdict(self, bound, evidence, confidence, counter_evidence=None):
+    def verdict(
+        self,
+        bound,
+        evidence,
+        confidence,
+        counter_evidence=None,
+        channel="msopprof",
+        basis=None,
+    ):
+        # 签名镜像 BoundTools.verdict（含 channel/basis 两判读通道字段）
         return self._record(
             "verdict",
             (bound, evidence, confidence),
-            {"counter_evidence": counter_evidence},
+            {
+                "counter_evidence": counter_evidence,
+                "channel": channel,
+                "basis": basis,
+            },
         )
 
 
@@ -572,6 +578,76 @@ def test_run_test_description_spells_out_the_contract(run):
     assert "测完别再改码" in description  # 时效绑定的纪律提前说
 
 
+# ---------------------------- bound_verdict 工具（判读通道字段的会话面接线）
+#
+# 辩点 4 拍板的 backup 判读路（channel="backup"＋basis 必填）此前经会话工具
+# 结构性不可达：args_schema 承诺了 channel/basis 两字段、agent 按字段名传参，
+# 而闭包签名漏收这两参——传即 TypeError（"unexpected keyword argument
+# 'channel'"）。属「文档面与执行面分叉」：schema 说有、闭包说没有。SB1-1
+# 单源化时一并修，双向对照钉住——顺向验新能力（backup 路可达），逆向验
+# 主判读路（缺省 msopprof）行为分毫不动。
+
+
+@pytest.mark.asyncio
+async def test_bound_verdict_tool_forwards_the_judgment_channel(run):
+    """顺向：经工具传 channel/basis，两字段原样到达底层 verdict——backup
+    判读路经会话工具可达（修前传即 TypeError，辩点 4 的弹性判读结构性死路）。"""
+    run_dir, store = run
+    answer = {
+        "ok": True,
+        "status": "succeeded",
+        "tool": "verdict",
+        "task_id": "t1",
+        "artifacts": ["round-1/tuning/demo_op/bound.json"],
+        "error": None,
+        "hint": "（用例预设）",
+        "used": 1,
+        "budget": 3,
+    }
+    bound = _StubBound(answer=answer)
+    catalog, _ = build_catalog(run_dir, store, "operator", tester=_StubTester(), bound=bound)
+    got = await tool_named(catalog, "bound_verdict").ainvoke(
+        {
+            "bound": "带宽受限",
+            "evidence": "PipeUtilization aiv 85%",
+            "confidence": 0.8,
+            "channel": "backup",
+            "basis": "roofline 手算：bytes/peak 对照",
+        }
+    )
+    assert got == answer
+    name, args, kwargs = bound.calls[-1]
+    assert name == "verdict"
+    assert args == ("带宽受限", "PipeUtilization aiv 85%", 0.8)
+    assert kwargs["counter_evidence"] is None
+    assert kwargs["channel"] == "backup"
+    assert kwargs["basis"] == "roofline 手算：bytes/peak 对照"
+
+
+@pytest.mark.asyncio
+async def test_bound_verdict_defaults_stay_the_primary_channel(run):
+    """逆向：不传 channel/basis 时缺省原样到达底层 verdict——主判读路
+    （msopprof 初筛）行为与修前分毫不动，弹性路不殃及缺省路。"""
+    run_dir, store = run
+    bound = _StubBound()
+    catalog, _ = build_catalog(run_dir, store, "operator", tester=_StubTester(), bound=bound)
+    got = await tool_named(catalog, "bound_verdict").ainvoke(
+        {
+            "bound": "带宽受限",
+            "evidence": "PipeUtilization aiv 85%",
+            "confidence": 0.8,
+            "counter_evidence": "aic 利用率 3%（弱）",
+        }
+    )
+    assert got["ok"] is True
+    name, args, kwargs = bound.calls[-1]
+    assert name == "verdict"
+    assert args == ("带宽受限", "PipeUtilization aiv 85%", 0.8)
+    assert kwargs["counter_evidence"] == "aic 利用率 3%（弱）"
+    assert kwargs["channel"] == "msopprof"
+    assert kwargs["basis"] is None
+
+
 def test_caller_scan_stays_absent_without_a_channel_bound(run):
     """caller 通道未绑定即缺席：声明了 caller_scan 的角色也拿不到它（⑥d）。
 
@@ -799,121 +875,7 @@ def test_code_search_description_spells_out_the_contract(run, monkeypatch):
     assert "score_pct" in description  # 主权纪律：检索命中不是入池分数
 
 
-# --------------------------------- 调起的前置条件（真实调用本机验不了）
-
-
-def test_every_handoff_role_has_an_agent_config():
-    """每个承接交接阶段的角色都要有 agent 配置名。
-
-    缺一个的话，那个阶段开了自动调起也起不来——而那时才发现就太晚了。
-    """
-    for phase in handlers.HANDOFF_PHASES:
-        role = reg.role_for_phase(phase)
-        assert role in ROLE_AGENT_NAMES, f"{phase} 的角色 {role} 没有配置名"
-
-
-def test_role_agent_config_files_exist():
-    """配置文件必须真实存在，否则建图时才报错。"""
-    for role, agent_name in ROLE_AGENT_NAMES.items():
-        path = CONFIG_ROOT / "agents" / f"{agent_name}.yml"
-        assert path.is_file(), f"{role} 的配置 {agent_name}.yml 不存在"
-
-
-def test_role_configs_point_at_their_own_role_prompt():
-    """配置的 prompt 必须指向该角色自己的说明文件。
-
-    指错了会让 analyst 读到 operator 的纪律，而那不会报错。
-    """
-    for role, agent_name in ROLE_AGENT_NAMES.items():
-        spec = reg.role_spec(role)
-        assert spec is not None
-        sources = list(agent_config(agent_name).get("prompt") or [])
-        assert spec.prompt_sources[0] in sources, f"{agent_name} 未指向该角色的说明"
-
-
-def test_role_configs_expose_run_tool():
-    """配置必须放行 ``run_tool``——它是按次注入工具目录的唯一入口。
-
-    不放行的话 ``emit_intent`` 虽在目录里却调不到，而表现是"agent 什么都没提"，
-    与"它不想提"无从区分。
-    """
-    for agent_name in ROLE_AGENT_NAMES.values():
-        patterns = list(
-            (agent_config(agent_name).get("tools") or {}).get("patterns") or []
-        )
-        assert any(
-            p in ("impl:deepagents:*", "impl:deepagents:run_tool") for p in patterns
-        ), f"{agent_name} 没放行 run_tool：{patterns}"
-
-
-def test_role_configs_are_not_user_selectable():
-    """循环内角色不作为用户可选的顶层 agent（``default: false``）。"""
-    for agent_name in ROLE_AGENT_NAMES.values():
-        assert agent_config(agent_name).get("default") is False
-
-
-def test_analyst_config_does_not_grant_write_tools():
-    """归因的写入只走受控通道：不开 ``impl:deepagents:*``，免得拿到通用文件
-    写入与 shell。分析计算的放宽在 ``analysis_run``（CPU 沙箱、机器执行、
-    留痕可审计），不在通用 shell——开那组等于把写入边界交还提示词自觉。
-
-    operator 需要写 worktree 与编译，故它开全量——写入范围由租约约束而非工具面。
-    """
-    patterns = list(
-        (agent_config("TunerAnalyst").get("tools") or {}).get("patterns") or []
-    )
-    assert "impl:deepagents:*" not in patterns
-    assert "impl:deepagents:run_tool" in patterns
-
-
-# ------------------------------- runner 的绑定路径（经假后端真跑一遍）
-
-
-@pytest.mark.asyncio
-async def test_runner_binding_path_works_against_the_fake_backend(run, monkeypatch):
-    """经 ``MSAGENT_FAKE_BACKEND`` 真跑一遍绑定路径。
-
-    这条用例把 4b 的未验证面缩到只剩"真实 LLM 会不会照提示词调工具"：建图的调用
-    形态、``AgentContext`` 的字段齐备性、``ainvoke`` 的入参与返回结构，都由它覆盖。
-    没有它，这几处只能靠读代码推断——而推断错了要等真机才发现。
-    """
-    from msagent.tuner_orchestrator.agents.runner import run_agent
-
-    monkeypatch.setenv("MSAGENT_FAKE_BACKEND", "1")
-    run_dir, store = run
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
-    request = reg.AgentRequest(
-        role="analyst",
-        phase=pm.ATTRIBUTION,
-        round_no=1,
-        prompt="（用例提示词）",
-        run_dir=run_dir,
-        channel=channel,
-        reader=channel.reader,
-    )
-    outcome = await run_agent(request, working_dir=run_dir.parent)
-    assert outcome.ok, outcome.error
-    assert outcome.turns >= 1
-
-
-@pytest.mark.asyncio
-async def test_runner_rejects_a_role_without_a_config(run):
-    """没有配置名的角色直接返回失败，不去建图。"""
-    from msagent.tuner_orchestrator.agents.runner import run_agent
-
-    run_dir, store = run
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
-    request = reg.AgentRequest(
-        role="critic",  # 审查是同步调用，不经 runner 调起
-        phase=pm.ATTRIBUTION,
-        round_no=1,
-        prompt="x",
-        run_dir=run_dir,
-        channel=channel,
-        reader=channel.reader,
-    )
-    outcome = await run_agent(request, working_dir=run_dir.parent)
-    assert outcome.ok is False and "没有对应的 agent 配置" in outcome.error
+# --------------------------------- 调起门（真实调用本机验不了）
 
 
 def test_build_runner_never_raises(run):
@@ -922,7 +884,7 @@ def test_build_runner_never_raises(run):
 
     run_dir, store = run
     channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
-    runner = build_runner(working_dir=run_dir.parent)
+    runner = build_runner()
     # 角色名不存在 + 通道正常：应返回 ok=False 而非抛
     outcome = runner(
         reg.AgentRequest(
@@ -967,160 +929,6 @@ def test_intent_counts_come_from_the_event_stream(run):
     assert delta == {"intents": 2, "accepted": 1, "denied": 1}
 
 
-# ------------------------- 工具可达性：经 msagent 真实的 run_tool 这条路
-#
-# 这一组是真机那次空转换来的。原本这里只验了"目录按角色构造对不对"，而 agent 实际
-# 拿到工具走的是另一条路：它调 `get_tool`/`run_tool`，那两个入口按名字在自己读的那份
-# 目录里找。目录构造得再对，只要没进那份目录，agent 就一个都调不到——真机表现是
-# `get_tool('emit_intent')` 返回 not found 外加一份 24 个工具的清单（MCP 全在、控制面
-# 四个全不在），40 步全耗在反复重试上，一条 intent 都没提。
-#
-# 故这几条用例一律经 `msagent.tools.catalog.tools` 的真实入口断言，不手搭查找逻辑：
-# 手搭等于再造一个不保真的夹具，而那正是上次漏掉的东西。
-
-
-@pytest.mark.asyncio
-async def test_control_plane_tools_are_reachable_through_the_real_run_tool(run):
-    """绑定后，``get_tool`` 找得到 ``emit_intent``，``run_tool`` 调得通。
-
-    **这是真机断掉的那一跳。** 断言经真实入口，且 ``runtime`` 传 None——真机就是
-    None（注入要求形参标注 ``ToolRuntime``，而那三个入口写的是 ``Any = None``）。
-    """
-    import json as _json
-
-    from msagent.tools.catalog.tools import get_tool, run_tool
-    from msagent.tuner_orchestrator.agents import runner as rn
-
-    run_dir, store = run
-    catalog, channel = build_catalog(run_dir, store, "analyst")
-
-    with rn._catalog_binding(catalog):  # noqa: SLF001
-        schema = _json.loads(
-            await get_tool.ainvoke({"tool_name": "emit_intent", "runtime": None})
-        )
-        assert schema.get("name") == "emit_intent", schema
-        answer = await run_tool.ainvoke(
-            {
-                "tool_name": "emit_intent",
-                "tool_args": {
-                    "intent_type": im.PROPOSE_ACTION,
-                    "payload": {
-                        "action_name": "attribution.analyze",
-                        "args": {
-                            "scope": "rank0 decode",
-                            "candidates": [
-                                {
-                                    "op": "demo_op",
-                                    "source": "vllm-ascend",
-                                    "score_pct": 13.3,
-                                }
-                            ],
-                            "non_operator": False,
-                            "rationale": "瓶颈在算子面，demo 候选占首",
-                            "expected_leverage_pct": 5.0,
-                            "facts": ["op_shape_topn.csv 排行"],
-                        },
-                    },
-                    "evidence": ["profile_manifest"],
-                },
-                "runtime": None,
-            }
-        )
-    assert answer["accepted"] and answer["kind"] == "attribution.analyze"
-    assert len(channel.pending) == 1
-
-
-@pytest.mark.asyncio
-async def test_unbound_control_plane_tools_are_not_reachable(run):
-    """不绑定时 ``get_tool`` 找不到——这条钉住上面那条不是恒真。
-
-    没有它，第一条用例在"绑定其实没生效"时也会通过（若目录恰好从别处可达）。
-    """
-    import json as _json
-
-    from msagent.tools.catalog.tools import get_tool
-
-    answer = _json.loads(
-        await get_tool.ainvoke({"tool_name": "emit_intent", "runtime": None})
-    )
-    assert "not found" in answer.get("error", ""), answer
-
-
-@pytest.mark.asyncio
-async def test_binding_keeps_the_existing_catalog_reachable(run):
-    """绑定是并入而非替换：MCP 与内置工具仍须可达。
-
-    analyst 做归因要用 msprof 那组 MCP 工具，抹掉它们会让它干不了活——而表现不是
-    报错，是它绕路去猜。
-    """
-    from msagent.cli.bootstrap.initializer import initializer
-    from msagent.tools.catalog.tools import fetch_tools
-    from msagent.tuner_orchestrator.agents import runner as rn
-
-    run_dir, store = run
-    catalog, _ = build_catalog(run_dir, store, "analyst")
-    sentinel = tool_named(catalog, "get_state")  # 借个真工具冒充既有目录项
-    sentinel.name = "msprof-mcp_pretend"
-
-    before = list(initializer.cached_tools_in_catalog)
-    initializer.cached_tools_in_catalog = [sentinel]
-    try:
-        with rn._catalog_binding(catalog):  # noqa: SLF001
-            names = (
-                await fetch_tools.ainvoke({"pattern": ".*", "runtime": None})
-            ).splitlines()
-        assert "msprof-mcp_pretend" in names
-        assert "emit_intent" in names
-    finally:
-        initializer.cached_tools_in_catalog = before
-
-
-def test_binding_is_restored_even_when_the_invocation_raises(run):
-    """绑定在异常路径上也要还原。
-
-    ``initializer`` 是进程级单例：不还原会让下一次调起继续看到上一次的通道，而那条
-    通道绑的是上一个阶段与轮号——提交会落到错误的位置上，且不会报错。
-    """
-    from msagent.cli.bootstrap.initializer import initializer
-    from msagent.tuner_orchestrator.agents import runner as rn
-
-    run_dir, store = run
-    catalog, _ = build_catalog(run_dir, store, "analyst")
-    before = list(initializer.cached_tools_in_catalog)
-    with pytest.raises(RuntimeError):
-        with rn._catalog_binding(catalog):  # noqa: SLF001
-            assert len(initializer.cached_tools_in_catalog) == len(before) + len(
-                catalog
-            )
-            raise RuntimeError("boom")
-    assert initializer.cached_tools_in_catalog == before
-
-
-def test_control_plane_tool_shadows_a_same_named_one(run):
-    """同名时以控制面的为准——写入路径不该被同名工具遮蔽。"""
-    from msagent.cli.bootstrap.initializer import initializer
-    from msagent.tuner_orchestrator.agents import runner as rn
-
-    run_dir, store = run
-    catalog, _ = build_catalog(run_dir, store, "analyst")
-    impostor = tool_named(build_catalog(run_dir, store, "operator")[0], "get_state")
-    impostor.name = "emit_intent"
-
-    before = list(initializer.cached_tools_in_catalog)
-    initializer.cached_tools_in_catalog = [impostor]
-    try:
-        with rn._catalog_binding(catalog):  # noqa: SLF001
-            bound = [
-                t
-                for t in initializer.cached_tools_in_catalog
-                if getattr(t, "name", "") == "emit_intent"
-            ]
-            assert len(bound) == 1
-            assert bound[0] is tool_named(catalog, "emit_intent")
-    finally:
-        initializer.cached_tools_in_catalog = before
-
-
 def test_emit_intent_schema_hides_internal_params(run):
     """模型看到的参数表只有契约字段，没有内部形参。
 
@@ -1133,122 +941,6 @@ def test_emit_intent_schema_hides_internal_params(run):
         "properties"
     ]
     assert sorted(props) == ["evidence", "intent_type", "payload"]
-
-
-@pytest.mark.asyncio
-async def test_run_tool_passing_runtime_does_not_break_the_tools(run):
-    """``run_tool`` 多传 ``runtime`` 时每个控制面工具都照常工作。
-
-    逐个过一遍而不是只过 ``emit_intent``：schema 写错的是哪个工具，表现都一样
-    （agent 调一次失败一次），而只验一个查不出另外三个。
-    """
-    from msagent.tools.catalog.tools import run_tool
-    from msagent.tuner_orchestrator.agents import runner as rn
-
-    run_dir, store = run
-    catalog, _ = build_catalog(run_dir, store, "analyst")
-    args = {
-        "get_state": {},
-        "get_artifact": {"path": "round-1/nope.json"},
-        "why_denied": {},
-    }
-    with rn._catalog_binding(catalog):  # noqa: SLF001
-        for name, tool_args in args.items():
-            answer = await run_tool.ainvoke(
-                {"tool_name": name, "tool_args": tool_args, "runtime": None}
-            )
-            assert isinstance(answer, dict), f"{name} 返回了 {answer!r}"
-            assert "error" not in answer or "not found" not in str(answer["error"]), (
-                f"{name} 没进目录"
-            )
-
-
-@pytest.mark.asyncio
-async def test_failed_invocation_reports_unknown_turns(run, monkeypatch):
-    """异常退出时 ``turns`` 留空而非记 0。
-
-    真机第一次就撞上了这个歧义：40 步图执行后撞递归上限，报成 ``turns: 0``，读的人
-    无法区分"一步没跑"与"跑满上限被截断"。两者的处置完全不同——前者查装配，后者查
-    提示词与工具可达性。
-    """
-    from msagent.tuner_orchestrator.agents import runner as rn
-
-    run_dir, store = run
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
-
-    class _Boom:
-        async def ainvoke(self, *args, **kwargs):
-            raise RuntimeError("Recursion limit of 40 reached")
-
-    async def _fake_graph(agent_name, working_dir):
-        async def _cleanup() -> None:
-            return None
-
-        return _Boom(), _cleanup
-
-    monkeypatch.setattr(rn, "_create_graph", _fake_graph)
-    request = reg.AgentRequest(
-        role="analyst",
-        phase=pm.ATTRIBUTION,
-        round_no=1,
-        prompt="x",
-        run_dir=run_dir,
-        channel=channel,
-        reader=channel.reader,
-    )
-    outcome = await rn.run_agent(request, working_dir=run_dir.parent)
-    assert outcome.ok is False
-    assert outcome.turns is None, "异常路径上不该报一个测不到的步数"
-    assert "Recursion limit" in outcome.error
-
-
-# ------------------------- 会话标识：每次调起都是新会话
-
-
-@pytest.mark.asyncio
-async def test_each_invocation_gets_a_fresh_thread(run, monkeypatch):
-    """同一阶段同一轮的两次调起必须用不同的会话标识。
-
-    真机验出的后果：标识只按 phase/round 取时，三次调起共用一个 checkpoint 线程，
-    第三次恢复的是第二次的历史——而那段历史里全是"工具不存在"的既有事实。于是修好
-    之后在原地复验，拿到的仍是失败的表象，**且看起来像"修了还是不行"**。
-
-    不复用会话也与本设计一致：事实一律从状态投影拉取、被拒原因从事件流拉取，两者都
-    不依赖对话记忆，故跨调起的历史只带来污染与 token 开销。
-    """
-    from msagent.tuner_orchestrator.agents import runner as rn
-
-    run_dir, store = run
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
-    seen: list[str] = []
-
-    class _Graph:
-        async def ainvoke(self, payload, config, context=None):
-            seen.append(config["configurable"]["thread_id"])
-            return {"messages": []}
-
-    async def _fake_graph(agent_name, working_dir):
-        async def _cleanup() -> None:
-            return None
-
-        return _Graph(), _cleanup
-
-    monkeypatch.setattr(rn, "_create_graph", _fake_graph)
-    for attempt in (1, 2, 3):
-        await rn.run_agent(
-            reg.AgentRequest(
-                role="analyst",
-                phase=pm.ATTRIBUTION,
-                round_no=1,
-                prompt="x",
-                run_dir=run_dir,
-                channel=channel,
-                reader=channel.reader,
-                attempt=attempt,
-            ),
-            working_dir=run_dir.parent,
-        )
-    assert len(set(seen)) == 3, f"同一位置的三次调起共用了会话：{seen}"
 
 
 def test_coordinator_passes_the_invocation_ordinal():
@@ -1467,362 +1159,6 @@ def test_every_agent_config_references_resolvable_names():
             if isinstance(name, str) and name not in available["subagents"]:
                 problems.append(f"{path.name}: subagent {name!r} 解析不出")
     assert not problems, "\n".join(problems)
-
-
-def test_tuner_roles_do_not_persist_sessions_across_invocations():
-    """循环内角色不得把会话落盘到跨调起共用的位置。
-
-    critic 用 ``memory``：审查是一次性判断，落盘会让它看到上一轮的推理，而那恰好
-    破坏独立性。analyst/operator 用 ``sqlite`` 没问题——它们的会话隔离靠**标识带
-    调起序号**（真机验过 `ATTRIBUTION-r1-a1` 与旧的被污染会话并存且互不可见）。
-    """
-    assert agent_config("TunerCritic")["checkpointer"] == "memory"
-    for name in ("TunerAnalyst", "TunerOperator"):
-        assert agent_config(name)["checkpointer"] in {"memory", "sqlite"}
-
-
-def test_agent_context_working_dir_is_the_run_dir(tmp_path):
-    """AgentContext 的工作目录必须是 run 目录，不是配置解析根。
-
-    两个旋钮曾是同一个值而服务不同角色：解析根（run 目录父目录）是 e2e_config.yaml
-    与 .msagent 所在处、建图从那里解析配置；run 目录才是 agent 的工作目录——提示词
-    明确说"你上次的文件仍在 run 目录（就是你的工作目录）"。共用一个值时后者是假的：
-    agent 的 shell cwd 落在 runs 根上。真机上一次调起把三步全花在从 / 开始找目录上。
-    """
-    from pathlib import Path
-
-    from msagent.tuner_orchestrator.agents import registry as reg
-    from msagent.tuner_orchestrator.agents.runner import _build_context
-
-    request = reg.AgentRequest(
-        role="operator",
-        phase="OPERATOR_TUNING",
-        round_no=1,
-        prompt="",
-        run_dir=tmp_path / "runs" / "tuner-demo",
-        channel=None,
-        reader=None,
-    )
-    context = _build_context(request, tmp_path / "runs", catalog=[])
-    assert Path(context.working_dir) == (tmp_path / "runs" / "tuner-demo").resolve()
-
-
-# ------------------------- 审批中断的自动应答（真机：execute 从没被执行过）
-#
-# HITL 中间件在 execute 类工具前挂起等审批，而 auto-agent 无人值守——真机验出的
-# 后果：agent 从没能执行过任何命令（连统计 shape 分布都做不了），会话以 Interrupt
-# 挂起结束，而 agent_finished 报的是 ok=true、error=""。挂起被当成成功，是最隐蔽
-# 的不诚实。这组用例钉住：应答协议（与交互 CLI 的 InterruptHandler 同构，不另造
-# 一套）、否决名单优先于策略、策略分支（approve/reject/error）、轮数上限（随
-# max_turns 缩放）、否决重复快杀。
-
-
-class _FakeInterrupt:
-    """冒充 langgraph 的 Interrupt：下游只读 id 与 value 两个属性。"""
-
-    def __init__(self, interrupt_id, value):
-        self.id = interrupt_id
-        self.value = value
-
-
-def _approval_result(*actions, interrupt_id="i-1"):
-    """出：一条带审批中断的 ainvoke 返回。``actions`` 为 (工具名, 命令) 序列。"""
-    value = {
-        "action_requests": [
-            {"name": name, "args": {"command": command}} for name, command in actions
-        ]
-    }
-    return {"__interrupt__": (_FakeInterrupt(interrupt_id, value),), "messages": []}
-
-
-class _ScriptedGraph:
-    """按脚本演的假图：主调用依次返回脚本结果，resume 调用返回干净结果。
-
-    ``always_interrupt`` 为真时连 resume 也返回脚本里最后那条中断——轮数上限的
-    用例要它一直挂起，模拟 agent 循环触发审批。
-    """
-
-    def __init__(self, results, *, always_interrupt=False):
-        self.results = list(results)
-        self.always_interrupt = always_interrupt
-        self.resumes: list = []
-        # 主调用会把脚本逐条 pop 空，而轮数上限的用例要 resume 永远返回同一条
-        # 中断——构造时先留一份，别到已空的脚本里去取
-        self.repeat = self.results[-1] if always_interrupt else None
-
-    async def ainvoke(self, payload, config, context=None):
-        from langgraph.types import Command
-
-        if isinstance(payload, Command):
-            self.resumes.append(payload.resume)
-            if self.always_interrupt:
-                return self.repeat
-            return {"messages": [{"role": "ai", "content": "做完了"}]}
-        return self.results.pop(0) if self.results else {"messages": []}
-
-
-class _ChainedApprovalGraph:
-    """连续多轮审批中断后收尾的假图：主调用与 resume 都出中断，耗尽后回干净结果。
-
-    重探索会话的形状——真机 115 的 operator 编辑轮就是这样撞上定值 50 的：每翻一段
-    源码/每跑一次探测脚本都是一条 execute，几十轮应答是正常工作量。
-    """
-
-    def __init__(self, rounds):
-        self.remaining = rounds
-        self.resumes: list = []
-
-    async def ainvoke(self, payload, config, context=None):
-        from langgraph.types import Command
-
-        if isinstance(payload, Command):
-            self.resumes.append(payload.resume)
-        if self.remaining > 0:
-            self.remaining -= 1
-            return _approval_result(
-                ("execute", f"grep -rn tiling /cann-src/{self.remaining}")
-            )
-        return {"messages": [{"role": "ai", "content": "改完了"}]}
-
-
-async def _run_with_graph(run, monkeypatch, graph, **overrides):
-    """出：用假图跑一次 ``run_agent`` 的结果。``overrides`` 透传 AgentRequest 字段。"""
-    from msagent.tuner_orchestrator.agents import runner as rn
-
-    run_dir, store = run
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
-
-    async def _fake_graph(agent_name, working_dir):
-        async def _cleanup() -> None:
-            return None
-
-        return graph, _cleanup
-
-    monkeypatch.setattr(rn, "_create_graph", _fake_graph)
-    request = reg.AgentRequest(
-        role="analyst",
-        phase=pm.ATTRIBUTION,
-        round_no=1,
-        prompt="x",
-        run_dir=run_dir,
-        channel=channel,
-        reader=channel.reader,
-        **overrides,
-    )
-    return await rn.run_agent(request, working_dir=run_dir.parent)
-
-
-@pytest.mark.asyncio
-async def test_approval_interrupt_is_auto_answered(run, monkeypatch):
-    """审批中断被自动放行：agent 不再挂在等一个不会来的人。
-
-    单条中断回灌决策本体（不是按 id 包一层）——与交互 CLI 的应答协议同构。
-    """
-    graph = _ScriptedGraph([_approval_result(("execute", "python stat.py"))])
-    outcome = await _run_with_graph(run, monkeypatch, graph)
-    assert outcome.ok, outcome.error
-    assert outcome.auto_approved == ["python stat.py"]
-    assert graph.resumes == [{"decisions": [{"type": "approve"}]}]
-
-
-@pytest.mark.asyncio
-async def test_irreversible_commands_are_denied_even_under_approve(run, monkeypatch):
-    """否决名单优先于策略：``rm -rf`` 即使策略是 approve 也不放行。
-
-    策略放行的是"探索"，名单拦的是"不可逆"——auto 的含义是无人值守，不是无人负责。
-    """
-    graph = _ScriptedGraph(
-        [_approval_result(("execute", "rm -rf /data/runs"), ("execute", "python stat.py"))]
-    )
-    outcome = await _run_with_graph(run, monkeypatch, graph)
-    assert outcome.ok, outcome.error
-    # 被拒的不进放行账；同批里可逆的照常放行
-    assert outcome.auto_approved == ["python stat.py"]
-    decisions = graph.resumes[0]["decisions"]
-    assert decisions[0]["type"] == "reject" and "不可逆" in decisions[0]["message"]
-    assert decisions[1]["type"] == "approve"
-
-
-@pytest.mark.asyncio
-async def test_policy_error_leaves_the_interrupt_unanswered(run, monkeypatch):
-    """策略为 error：不自动应答，调起按失败处理，待审批动作写进错误说明。"""
-    graph = _ScriptedGraph([_approval_result(("execute", "python stat.py"))])
-    outcome = await _run_with_graph(run, monkeypatch, graph, approval_policy="error")
-    assert outcome.ok is False
-    assert "不自动应答" in outcome.error and "python stat.py" in outcome.error
-    assert outcome.turns is None
-    assert outcome.auto_approved == []
-    assert graph.resumes == []
-
-
-@pytest.mark.asyncio
-async def test_policy_reject_answers_every_request_with_reject(run, monkeypatch):
-    """策略为 reject：一律回拒、一条不放行，但会话照常应答后走完（不是挂起）。"""
-    graph = _ScriptedGraph([_approval_result(("execute", "python stat.py"))])
-    outcome = await _run_with_graph(run, monkeypatch, graph, approval_policy="reject")
-    assert outcome.ok, outcome.error
-    assert outcome.auto_approved == []
-    assert graph.resumes == [
-        {"decisions": [{"type": "reject", "message": "非交互审批策略为 reject。"}]}
-    ]
-
-
-@pytest.mark.asyncio
-async def test_non_approval_interrupts_are_reported_not_answered(run, monkeypatch):
-    """非审批类中断（向人提问）不由本机制代答：如实报未决，交人工。
-
-    自动应答只该覆盖审批这一种已知协议；替人回答开放性提问是另一种越权。
-    """
-    graph = _ScriptedGraph(
-        [
-            {
-                "__interrupt__": (
-                    _FakeInterrupt("q-1", {"question": "用哪个负载做基准？"}),
-                ),
-                "messages": [],
-            }
-        ]
-    )
-    outcome = await _run_with_graph(run, monkeypatch, graph)
-    assert outcome.ok is False
-    assert "非审批类中断" in outcome.error
-    assert graph.resumes == []
-
-
-@pytest.mark.asyncio
-async def test_endless_approval_loops_hit_the_round_cap(run, monkeypatch):
-    """循环触发审批的调起被轮数上限拦下，而不是永远空转。
-
-    上限按应答轮计且随 max_turns 缩放（115 实锤：定值 50 把正常重探索会话拦腰
-    斩断，故有效上限 = max(下限, 2×max_turns)）——本例把两个旋钮都拧小，钉住
-    "应答满上限轮数之后才收手"的行为。被拒后立刻重试的循环不产生放行，但同样
-    在烧步数。
-    """
-    from msagent.tuner_orchestrator.agents import runner as rn
-
-    monkeypatch.setattr(rn, "MAX_AUTO_APPROVALS", 2)
-    graph = _ScriptedGraph(
-        [_approval_result(("execute", "python stat.py"))], always_interrupt=True
-    )
-    outcome = await _run_with_graph(run, monkeypatch, graph, max_turns=1)
-    assert outcome.ok is False
-    assert "循环触发审批" in outcome.error
-    # 应答满上限轮数之后才收手，而不是第一轮就放弃
-    assert len(graph.resumes) == 2
-
-
-@pytest.mark.asyncio
-async def test_a_heavy_exploration_session_passes_the_old_flat_cap(run, monkeypatch):
-    """重探索会话越过定值 50 轮照常收尾（115 实锤的量纲错配反例）。
-
-    operator 编辑轮翻源码、写探测脚本，50+ 应答轮是正常工作量；上限按预算缩放
-    （120 步角色 → 240 轮）后，这类会话不再被拦腰斩断，attempt 账不烧在工具墙上。
-    """
-    graph = _ChainedApprovalGraph(60)
-    outcome = await _run_with_graph(run, monkeypatch, graph)
-    assert outcome.ok, outcome.error
-    assert len(outcome.auto_approved) == 60
-    assert len(graph.resumes) == 60
-
-
-@pytest.mark.asyncio
-async def test_a_denied_command_retried_verbatim_is_named_and_stopped(run, monkeypatch):
-    """否决后原样重试的循环被点名快杀，而不是烧满总界才收手。
-
-    总界升到预算级之后，"被拒后立刻重试"型空转必须另设快门：同一批被否决命令
-    连续三轮一字不改，说明否决回执已被无视两轮，再答只是烧预算——错误文案带上
-    命令本身，人工一眼看到它在循环什么。
-    """
-    from msagent.tuner_orchestrator.agents import runner as rn
-
-    graph = _ScriptedGraph(
-        [_approval_result(("execute", "rm -rf /data/runs"))], always_interrupt=True
-    )
-    outcome = await _run_with_graph(run, monkeypatch, graph)
-    assert outcome.ok is False
-    assert "原样重试" in outcome.error
-    assert "rm -rf /data/runs" in outcome.error
-    # 第 3 轮点破即收手：只付过 2 轮 resume，不再白付第 3 轮的图执行
-    assert len(graph.resumes) == rn.DENIED_REPEAT_STRIKES - 1
-    assert outcome.auto_approved == []
-
-
-@pytest.mark.asyncio
-async def test_multiple_interrupts_answer_by_id(run, monkeypatch):
-    """同一轮多个审批中断按中断 id 映射应答——与交互 CLI 的多中断协议同构。"""
-    result = {
-        "__interrupt__": (
-            _FakeInterrupt(
-                "i-1",
-                {"action_requests": [{"name": "execute", "args": {"command": "a.py"}}]},
-            ),
-            _FakeInterrupt(
-                "i-2",
-                {"action_requests": [{"name": "execute", "args": {"command": "b.py"}}]},
-            ),
-        ),
-        "messages": [],
-    }
-    graph = _ScriptedGraph([result])
-    outcome = await _run_with_graph(run, monkeypatch, graph)
-    assert outcome.ok, outcome.error
-    assert outcome.auto_approved == ["a.py", "b.py"]
-    assert graph.resumes == [
-        {
-            "i-1": {"decisions": [{"type": "approve"}]},
-            "i-2": {"decisions": [{"type": "approve"}]},
-        }
-    ]
-
-
-@pytest.mark.asyncio
-async def test_partial_approvals_survive_a_crash_midway(run, monkeypatch):
-    """应答中途崩掉时，已放行的命令不随异常丢失——它们真实执行过。
-
-    真机撞过递归上限；若放行账在那时清零，"谁批准了这条 execute"就无从回答。
-    """
-
-    class _CrashOnSecondResume:
-        def __init__(self):
-            self.resumes = 0
-
-        async def ainvoke(self, payload, config, context=None):
-            from langgraph.types import Command
-
-            if isinstance(payload, Command):
-                self.resumes += 1
-                if self.resumes >= 2:
-                    raise RuntimeError("Recursion limit reached")
-                return _approval_result(("execute", "second.py"))
-            return _approval_result(("execute", "first.py"))
-
-    outcome = await _run_with_graph(run, monkeypatch, _CrashOnSecondResume())
-    assert outcome.ok is False
-    assert "Recursion limit" in outcome.error
-    # first.py 已批准且执行过；second.py 已批准（决策送达前崩掉，执行与否另论）。
-    # 两条都是控制面放行过的——审计面一条都不能少
-    assert outcome.auto_approved == ["first.py", "second.py"]
-
-
-def test_the_deny_list_covers_only_irreversible_operations():
-    """名单只拦不可逆操作；可逆的探索命令不在名单上，那是策略的事。"""
-    from msagent.tuner_orchestrator.agents import runner as rn
-
-    denied = (
-        "rm -rf /data",
-        "rm -fr /data",
-        "mkfs /dev/sda",
-        "git push origin main",
-        "pkill -f vllm",
-        "shutdown now",
-    )
-    for command in denied:
-        assert rn._is_denied("execute", command), command
-    reversible = ("rm old.log", "ls -la", "python stat.py", "git status")
-    for command in reversible:
-        assert not rn._is_denied("execute", command), command
-    # 名单只对 execute 类生效：同样的文本出现在别的工具里不管
-    assert not rn._is_denied("write_file", "rm -rf /data")
 
 
 def test_agent_approval_flows_from_the_cli():

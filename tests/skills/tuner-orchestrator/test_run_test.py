@@ -1094,7 +1094,7 @@ def test_the_edit_test_loop_section_renders_only_while_awaiting_op_edit():
 
     text = _section_pending_text_for(om.CANDIDATE_EDIT)
     assert "改-测循环" in text
-    assert 'tool_name="run_test"' in text  # 写明怎么调（真机第三撞的教训）
+    assert 'run_test(kind="accuracy")' in text  # 写明怎么调（真机第三撞的教训）
     assert "先 accuracy 后 perf" in text  # 精度先行
     assert "测完别再改码" in text  # 时效绑定的纪律提前说
     for other in (om.OP_BASELINE, om.CRITIC_GATE, om.REJECT):

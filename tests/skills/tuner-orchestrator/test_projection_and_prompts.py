@@ -1653,17 +1653,23 @@ def test_complete_bench_lock_is_not_flagged(tmp_path):
 
 
 def test_prompt_names_the_required_skill(tmp_path):
-    """必读 skill 的入口要给出——微流程在 skill 里，漏了入口等于没有流程。"""
+    """必读 skill 的入口要给出——微流程在 skill 里，漏了入口等于没有流程。
+
+    claude 底座（SB1-3）的入口形态＝**名字＋物化路径**：skill 已物化进会话
+    工作目录的 ``.claude/skills/``，教路径是给 Read 直读兜底——skill 机制在
+    headless 会话的装载行为不成为单点依赖。
+    """
     attribution = _handoff(tmp_path / "a", pm.ATTRIBUTION)
-    assert 'get_skill(name="hotspot-op-attribution")' in attribution
+    assert "先读 skill「hotspot-op-attribution」" in attribution
+    assert ".claude/skills/hotspot-op-attribution/SKILL.md" in attribution
     assert "三来源能力映射是硬要求" in attribution
     tuning = _handoff(tmp_path / "b", pm.OPERATOR_TUNING)
-    assert 'get_skill(name="ops-performance-tuning")' in tuning
+    assert "先读 skill「ops-performance-tuning」" in tuning
     # Tuner 自有机制两 skill（三来源第二来源）：指针与入口一并钉住
-    assert 'get_skill(name="glue-waste-elimination")' in tuning
-    assert 'get_skill(name="triton-pattern-cards")' in tuning
+    assert "先读 skill「glue-waste-elimination」" in tuning
+    assert "先读 skill「triton-pattern-cards」" in tuning
     redeploy = _handoff(tmp_path / "c", pm.REDEPLOY)
-    assert 'get_skill(name="ascend-op-rebuild")' in redeploy
+    assert "先读 skill「ascend-op-rebuild」" in redeploy
 
 
 def test_role_prompt_files_name_their_skill():
@@ -1776,7 +1782,8 @@ def test_proposal_prompt_does_not_tell_it_to_hand_write_the_product(tmp_path):
         assert "测量由控制面执行" in text
         # 红线节的测量句同口径（#56 补）：教触发形态，不再只说「不要自己跑＋
         # REQUEST」——serial 26 的会话正是读那条线得出「查 op_metrics 就够」
-        assert "触发 `run_test`" in text
+        # （SB1-3 起句式＝claude 底座直接调）
+        assert "直接调 `run_test` 触发" in text
         assert "不要自己跑；" not in text
     finally:
         store.close()
@@ -1845,11 +1852,16 @@ def test_proposal_prompt_states_how_to_call_the_write_tool(tmp_path):
             text = render_role(
                 project(run_dir, phase=phase, round_no=1, store=store), role
             )
-            assert "run_tool" in text, f"{phase}：没写明经 run_tool 转发"
-            assert "tool_name" in text and "tool_args" in text, (
-                f"{phase}：没给出 run_tool 的参数名"
+            # claude 底座（SB1-3）：工具经脊柱 MCP server 直挂会话，「怎么调」
+            # ＝可照抄的直接调用形式。旧底座的转发层（run_tool）已亡——名字
+            # 再被教等于让 agent 去找一个不存在的工具，正是 61 次探工具的形状
+            assert "直接按名调用" in text, f"{phase}：没写明直接按名调用"
+            assert "run_tool" not in text, f"{phase}：旧转发层的名字还在被教"
+            assert 'intent_type="PROPOSE_ACTION"' in text, (
+                f"{phase}：没给出可照抄的 emit_intent 调用形式"
             )
-            assert "intent_type" in text, f"{phase}：没给出 intent_type 这一层"
+            assert '"action_name"' in text, f"{phase}：没给出 payload 的动作键"
+            assert "evidence" in text, f"{phase}：没给出 evidence 这一层"
     finally:
         store.close()
 

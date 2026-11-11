@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from msagent.tuner_orchestrator.agents.runner import claude_executable
 from msagent.tuner_orchestrator.executors.base import (
     ERROR_CONTRACT,
     ERROR_ENVIRONMENT,
@@ -395,7 +396,7 @@ def _read_json(path: Path) -> Any | None:
 
 
 def versions(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
-    """落一份软件版本快照：torch_npu / vllm / vllm-ascend / CANN / 候选侧 Python。
+    """落一份软件版本快照：torch_npu / vllm / vllm-ascend / CANN / 候选侧 Python / claude CLI。
 
     入：``context.task.params`` 支持 ``resolved``（已解析配置，缺省时从
     ``baseline/resolved.json`` 读取）、``torch_npu_python``（显式解释器，缺省时
@@ -409,7 +410,10 @@ def versions(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     **只读探测，无子进程以外的副作用**：torch_npu/vllm/vllm-ascend 走已探到的
     解释器 ``import``；vllm-ascend 额外读仓库 HEAD——调优期间该仓源码持续被
     本 run 编辑，pip 包版本号在那期间通常不变（未重新打包），commit 才是"这次
-    测量读数对应哪份编辑"的真实锚；CANN 走既有 ``resolve_cann_version.py``。
+    测量读数对应哪份编辑"的真实锚；CANN 走既有 ``resolve_cann_version.py``；
+    claude CLI（SB1-6：调起底座）与 runner 共用同一份可执行文件解析（
+    :func:`~msagent.tuner_orchestrator.agents.runner.claude_executable`），
+    ``--version`` 只读探测。
     """
     params: dict[str, Any] = context.task.params
     resolved = params.get("resolved") or _load_resolved(deps)
@@ -460,6 +464,16 @@ def versions(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 unknown.append(key)
     else:
         unknown += ["cann_version", "cann_path", "soc_family"]
+
+    # claude CLI（SB1-6，d31e589 条款行使）：调起底座版本进快照——「这次
+    # 调优在哪份 claude 上跑」与「在哪份 CANN 上跑」同一可答性等级。未装机
+    # ＝unknown 不判失败：底座未装机的 run 本就起不了角色会话，快照只负责
+    # 如实记录现场。
+    claude = _probe_claude_version(deps)
+    if claude:
+        values["claude_version"] = claude
+    else:
+        unknown.append("claude_version")
 
     payload = {
         "captured_at": datetime.now(timezone.utc).isoformat(),
@@ -544,6 +558,23 @@ def _probe_cann_version(deps: ExecutorDeps) -> dict[str, Any] | None:
     except (json.JSONDecodeError, TypeError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _probe_claude_version(deps: ExecutorDeps) -> str | None:
+    """出：claude CLI 的 ``--version`` 输出；未安装或不可执行时为 None。
+
+    可执行文件解析与 runner 单源共用（快照必须记**实际会话跑的那份
+    claude**）；探测失败不判失败、落 ``unknown``，与 torch_npu/vllm 探针
+    同一手法。
+    """
+    exe = claude_executable()
+    if not exe:
+        return None
+    result = deps.scripts.run_command([exe, "--version"], timeout_sec=30.0)
+    if not result.ok:
+        return None
+    text = (result.stdout or "").strip()
+    return text or None
 
 
 def register(registry: Any, deps: ExecutorDeps) -> None:

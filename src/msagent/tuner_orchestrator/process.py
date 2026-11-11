@@ -1,10 +1,12 @@
 """Detached run 的 spawn 与 attach（P4 前半件，被工具瘦身为前置）。
 
 ``msagent tuner run`` 把协调器循环挂在 CLI 进程上同步驱动——run 的生命期绑在
-启动它的进程上，会话断开 run 即死。``tuner_run`` facade 工具不能把 agent
-会话挂死在小时级的循环上，故起 run 一律转投 detached 子进程：spawn 后立刻
-返回，进度经控制态（``tuner status``）与 run 目录日志可查，续跑同样 spawn
-``resume``。
+启动它的进程上，会话断开 run 即死。detached 起跑把 run 转投子进程：spawn 后
+立刻返回，进度经控制态（``tuner status``）与 run 目录日志可查，续跑同样 spawn
+``resume``。唯一调用方曾是 facade 工具 ``tuner_run``（起 run 一律 detached，
+不把 agent 会话挂死在小时级循环上），facade 随 SB1-5 退役后 ``spawn_detached``
+现役无调用方——候未来 CLI ``--detach`` 形态收编；本模块的活面是探活、暂停
+请求与停机闸（CLI pause/stop 与协调器在用）。
 
 **子进程自举**：``python -m msagent.cli.bootstrap.app``——用当前解释器跑
 同一个 CLI 入口（模块带 ``__main__`` 守卫），不依赖 PATH 上的 console
@@ -83,7 +85,8 @@ def spawn_detached(argv: Sequence[str], *, run_dir: Path) -> SpawnInfo:
     出：``SpawnInfo``（进程已起、元数据已落盘）。
 
     只负责"起进程、留账"，不解读子命令语义——参数组装是调用方的事
-    （facade 工具与 CLI 各有各的口径），这里拿到的 argv 原样落盘供复盘。
+    （facade 工具曾是调用方、有自己的口径，随 SB1-5 退役；CLI 直起不经
+    本函数），这里拿到的 argv 原样落盘供复盘。
     """
     log_path = run_dir / RUN_LOG_NAME
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -200,9 +203,10 @@ def request_pause(run_dir: Path, pid: int) -> Path:
 def terminate_run(run_dir: Path, *, grace_seconds: float = 10.0) -> bool:
     """请求持有进程停止：先温和后强杀，返回停止时是否已确认死。
 
-    facade 三工具不含停机（设计表：facade 只有 run/status/approve），这是
-    给人与后续 CLI ``stop`` 子命令用的紧急闸——detached 进程没有可继承的
-    终端，Ctrl-C 到不了它，没有这条路就只剩 kill -9。
+    这是给人与 CLI ``stop`` 子命令用的紧急闸——detached 进程没有可继承的
+    终端，Ctrl-C 到不了它，没有这条路就只剩 kill -9（历史注：工具瘦身设计
+    表上 facade 只有 run/status/approve 三件、不含停机，故停机闸只落在
+    CLI 面；facade 已随 SB1-5 退役）。
 
     POSIX 走 SIGTERM（协调器的正常停止路径）再宽限、SIGKILL 兜底；
     Windows 对非子进程没有温和信号，直接 ``TerminateProcess``——平台

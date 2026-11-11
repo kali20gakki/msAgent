@@ -73,7 +73,9 @@ class RoleSpec:
     """一个角色的装配描述。
 
     ``tools`` 是**工具名**而非工具对象：本模块不构造工具，只声明该角色够得着哪些。
-    ``skills`` 为允许读取的 skill 模式，与 agent 配置里的 skills patterns 同义。
+    ``skills`` 为该角色可见的 skill 模式清单（``category:name``，``*`` 通配）——
+    SB1-3 起它是**单一事实源**：session_config 按它物化 skill 进会话目录，
+    角色 yml 的 skills patterns 已随 yml 退役迁入此处。
     ``prompt_sources`` 为角色说明的相对路径，装配时与按阶段渲染的提示词拼接。
     """
 
@@ -113,7 +115,17 @@ _ROLES: tuple[RoleSpec, ...] = (
         phases=(pm.ATTRIBUTION,),
         description="归因域：瓶颈在哪、是否可落地为算子问题、本轮选哪个候选",
         tools=CONTEXT_TOOLS + WRITE_TOOLS + LAB_TOOLS,
-        skills=("profiler:*", "tuner:hotspot-op-attribution"),
+        # TunerAnalyst.yml skills patterns 的迁移面（SB1-3，含漂移修正：旧
+        # registry 只有前两条，yml 里另给的三来源映射 skill 从未进 registry
+        # ——两处各执一份时 yml 是生效面，现在只剩这一份，按 yml 收编）
+        skills=(
+            "profiler:*",
+            "tuner:hotspot-op-attribution",
+            "tuner:glue-waste-elimination",
+            "tuner:triton-pattern-cards",
+            "basic:*",
+            "default:*",
+        ),
         prompt_sources=("prompts/roles/analyst.md",),
         # 放宽刀后的边界重述（11-08「要放宽」）：分析计算放开（沙箱 CPU 脚本），
         # 测量不放开（起负载/采数/跑基准/NPU 仍只在控制面）。三条各管一件事：
@@ -129,10 +141,23 @@ _ROLES: tuple[RoleSpec, ...] = (
         phases=(pm.OPERATOR_TUNING, pm.REDEPLOY),
         description="算子域：瓶颈机制是什么、怎么改、改到什么程度收手、走哪条回灌路径",
         tools=CONTEXT_TOOLS + WRITE_TOOLS + TRIGGER_TOOLS,
+        # TunerOperator.yml skills patterns 的迁移面（SB1-3，含漂移修正：旧
+        # registry 的 operator:* 通配在 yml 里被刻意收窄为显式清单「避免
+        # Operator 侧演进隐式改变本角色能力面」——收编按显式清单，通配撤）
         skills=(
-            "operator:*",
+            "operator:ops-performance-tuning",
+            "operator:msot-msopprof-operator-profiler",
+            "operator:mssanitizer-basic-usage",
+            "operator:msdebug-basic-usage",
+            "operator:mstx-report-soft-sync",
             "tuner:ascend-op-rebuild",
             "tuner:vllm-operator-e2e-test",
+            "tuner:glue-waste-elimination",
+            "tuner:triton-pattern-cards",
+            "tuner:operator-accuracy-suite-generator",
+            "tuner:operator-performance-suite-generator",
+            "basic:*",
+            "default:*",
         ),
         prompt_sources=("prompts/roles/operator.md",),
         # 第三条原为"worktree 租约外写文件"——那个 worktree 从来没有被创建过（批次 4
@@ -156,17 +181,11 @@ _ROLES: tuple[RoleSpec, ...] = (
         uses_intent_channel=False,
         forbidden=("任何副作用", "读取证据以外的东西"),
     ),
-    RoleSpec(
-        name="facade",
-        phases=(),  # 不在循环内
-        description="前台入口：收意图、报状态、转审批",
-        # 三个受限工具已在 tools/internal/tuner.py 落地（工具瘦身 Phase A），
-        # Tuner.yml 的 patterns 也已收窄为 impl:tuner:* 放行它们（Phase B 下线面）
-        tools=("tuner_run", "tuner_status", "tuner_approve"),
-        prompt_sources=("prompts/agents/TunerController.md",),
-        uses_intent_channel=False,
-        forbidden=("推进流程", "碰领域工具", "起服务", "改代码"),
-    ),
+    # 前台入口角色 facade（收意图/报状态/转审批）已随 SB1-5 退役：人面职能
+    # 并入监控壳 skill ``/tuner``（skills/monitor/tuner/，起跑/查状态/审批
+    # 转达/收工报告），脊柱 CLI（cli.py）保留为内部机制面。三件工具
+    # （tuner_run/tuner_status/tuner_approve）同批摘注册，模块体
+    # tools/internal/tuner.py 留档（零导入者）。
 )
 
 AGENT_ROLES: dict[str, RoleSpec] = {spec.name: spec for spec in _ROLES}
@@ -267,6 +286,11 @@ class AgentOutcome:
     # 控制面替 agent 放行过的 execute 命令（审批自动应答的审计面）。无人值守时
     # "谁批准了这条命令"的答案在这里，而不在没人看的对话记录里。
     auto_approved: list[str] = field(default_factory=list)
+    # 收尾结构化回账（SB1-2 接线 S1-4）：会话收尾时给的 ``{"handoff_memory": ...}``
+    # 五字段对象（或旧形态字符串），经 UPDATE_NOTE 门禁的同一份校验器采纳
+    # （agents/runner.py 的 ``_closing_note``）。提不出／不合 schema 为 None——
+    # 回账是增益不是门，会话结论不因它翻盘。
+    closing_note: Any = None
 
 
 class AgentRunner(Protocol):

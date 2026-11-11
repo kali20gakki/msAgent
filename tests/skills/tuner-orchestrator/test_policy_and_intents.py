@@ -950,11 +950,13 @@ def test_every_role_points_at_its_prompt():
             assert (base / rel).is_file(), f"{name} 指向的 {rel} 不存在"
 
 
-def test_facade_has_no_domain_tools():
-    """前台只有三个受限工具，不碰领域工具——它不在循环内。"""
+def test_facade_role_is_retired():
+    """facade 前台角色已随 SB1-5 退役：registry 里不再有它。
+
+    人面职能并入监控壳 skill ``/tuner``，脊柱 CLI 保留为内部机制面。谁想
+    复活这个角色（或半途留一个引用它的旧测试）先在这里红。
+    """
     from msagent.tuner_orchestrator.agents import registry as reg
 
-    spec = reg.role_spec("facade")
-    assert spec is not None
-    assert set(spec.tools) == {"tuner_run", "tuner_status", "tuner_approve"}
-    assert spec.phases == ()
+    assert "facade" not in reg.AGENT_ROLES
+    assert reg.role_spec("facade") is None

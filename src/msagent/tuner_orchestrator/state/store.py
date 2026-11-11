@@ -173,8 +173,15 @@ class StateStore:
         self.events_path = self.run_dir / "events" / "events.jsonl"
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.events_path.parent.mkdir(parents=True, exist_ok=True)
+        # check_same_thread=False：同一连接跨线程用（脊柱线程开库、MCP 会话
+        # 线程派发工具调用时读写）。Python 3.11 的 sqlite3.threadsafety=3
+        # （serialized，驱动层自带锁），跨线程共享连接安全；WAL+busy_timeout
+        # 已按多进程姿态配置（见 _configure_concurrency）。
         self._conn = sqlite3.connect(
-            self.db_path, isolation_level=None, timeout=BUSY_TIMEOUT_SEC
+            self.db_path,
+            isolation_level=None,
+            timeout=BUSY_TIMEOUT_SEC,
+            check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
         self._configure_concurrency()

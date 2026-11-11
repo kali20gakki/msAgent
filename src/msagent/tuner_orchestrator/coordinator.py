@@ -1564,9 +1564,13 @@ class Coordinator:
                 # 账上只有"ok: true, intents: 1"，看不出它在想什么
                 "last_message": (result.last_message or "")[-AGENT_MESSAGE_CHARS:],
                 # 控制面放行过的命令逐条截断入账：无人值守时"谁批准了这条 execute"
-                # 的答案在事件流里，而不在没人看的对话记录里。长度上限来自应答轮数
-                # 上限（MAX_AUTO_APPROVALS 及其按 max_turns 的缩放），故不会失控
+                # 的答案在事件流里，而不在没人看的对话记录里。claude 底座下审批
+                # 应答面退役（SB1-2），本键恒为空列表——键保留为 seam 契约稳定
                 "auto_approved": [item[:120] for item in result.auto_approved],
+                # 收尾结构化回账（SB1-2 接线 S1-4）：会话收尾给的
+                # ``{"handoff_memory": ...}`` 五字段（不合 schema 时为 null）。
+                # 值经 json.loads 得来，天然可序列化
+                "closing_note": result.closing_note,
                 # 收口扣押面·清点维度（11-04 批）：会话收工时的契约欠账入账——
                 # agent_finished 照实记 ok，但「带着未清 contract_violation 收工」
                 # 这个形态本身要可审计：run #1 的 ok:true turns:262 在事件流上与

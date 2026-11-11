@@ -116,6 +116,12 @@ description: 技能的详细描述，说明它做什么，以及什么时候使�
 | `gitcode-code-reviewer` | 审查 GitCode PR | `review 这个 PR 并指出问题` |
 | `github-raw-fetch` | 拉取 GitHub 文件或 docs | `把这个 GitHub 文档页转成可读内容` |
 
+### 2.7 Monitor Skills（人面监控壳）
+
+| Skill | 作用 | 示例 prompt |
+| --- | --- | --- |
+| `tuner` | tuner 调优 run 的人面监控壳（驱动形态 A：脊柱自驱跑到底，本 skill 不进控制链路）：起跑（detached 起脊柱进程，ssh/容器两形态）、状态查询（status＋events＋DB 直读）、审批转达（pending_approvals 呈人面、approve 回填）、收工报告（report＋终态判读）。编排器起跑时自动物化进 run 目录的 `.claude/skills/`，与 run 同机的 Claude 会话即可以 `/tuner` 调起 | `/tuner 起跑 Qwen3-30B-A3B，目标 +5%，跑完给我终报` |
+
 ## 3. Skill 使用
 
 当用户在对话中输入任务时，Agent 会根据 prompt 的意图自动匹配并触发相应 skill。

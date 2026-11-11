@@ -52,11 +52,11 @@
 - **证据逐条可溯**：`top_n` 每条的 `evidence` 写清「哪个负载·rank·哪份账本·占比多少」——判读者（G 段，可能是另一个会话）拿着引用能走回原料复核。
 - **披露不缺席**：`notes` 写清读了哪些件、分母口径、哪些形态没读到。缺席的先验是黑箱；「没读到」与「读到而没有」是两个事实，都要说。
 - **不越判断权**：不排序选型、不赋 dsl、不下「选哪个」。排序与工具链判断归 G——你把可判读的事实摆全，判断自然立得住。
-- **可用工具**：`mcp:msprof-mcp` 读采集件、`analysis_run` 沙箱跑自己的解析脚本（CPU、读侧开放 run 目录）、`profiler:*` skill 有 msprof 交付件的解析方法。
+- **可用工具**：msprof-mcp（外部 MCP 工具面）读采集件、`analysis_run` 沙箱跑自己的解析脚本（CPU、读侧开放 run 目录）、profiler 类 skill 有 msprof 交付件的解析方法。
 
 ## 必读 skill
 
-`get_skill(name="hotspot-op-attribution")`，**严格按其微流程执行**。归因的细节在那里，
+skill 已物化挂载到本会话工作目录的 `.claude/skills/` 下（经 Skill 工具调起，或直接按路径 Read）：`hotspot-op-attribution`，**严格按其微流程执行**。归因的细节在那里，
 本文件只给纪律与边界——两份流程必然漂移，而漂移的那份一定是没人维护的那份。
 
 ## 归因纪律

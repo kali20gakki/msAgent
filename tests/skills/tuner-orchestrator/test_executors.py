@@ -437,11 +437,18 @@ def test_env_check_aisbench_merges_into_shared_report(tmp_path):
     assert report["aisbench_env_ok"] is True
 
 
-def test_env_versions_writes_snapshot_with_explicit_interpreter(tmp_path):
-    """显式传入解释器时直接使用，各模块版本、仓库 HEAD 与 CANN 信息一并落盘。"""
+def test_env_versions_writes_snapshot_with_explicit_interpreter(tmp_path, monkeypatch):
+    """显式传入解释器时直接使用，各模块版本、仓库 HEAD 与 CANN 信息一并落盘。
+
+    claude CLI 版本随快照记录（SB1-6 条款行使）：``TUNER_CLAUDE_EXE`` 是装机面
+    给非缺省路径留的口子——探针必须记配置的那份 claude，解析序经真函数而非
+    直接桩函数，与 runner 调起共用单源。
+    """
     from msagent.tuner_orchestrator.executors import env
 
     def _direct(command, output_path):
+        if command[1:] == ["--version"]:
+            return 0, "1.0.66 (Claude Code)\n", ""
         if command[:2] == ["git", "-C"]:
             return 0, "abc1234\n", ""
         code = command[2]
@@ -465,6 +472,7 @@ def test_env_versions_writes_snapshot_with_explicit_interpreter(tmp_path):
         tmp_path,
         FakeScripts({"<direct>": _direct, "resolve_cann_version.py": _cann}),
     )
+    monkeypatch.setenv("TUNER_CLAUDE_EXE", "C:/claude-bin/claude.cmd")
     resolved = {**RESOLVED, "vllm_ascend_root": "/work/vllm-ascend"}
     result = env.versions(
         make_context(
@@ -487,6 +495,7 @@ def test_env_versions_writes_snapshot_with_explicit_interpreter(tmp_path):
     assert values["vllm_ascend_commit"] == "abc1234"
     assert values["cann_version"] == "8.0.0"
     assert values["soc_family"] == "ascend910b"
+    assert values["claude_version"] == "1.0.66 (Claude Code)"
     assert saved["unknown"] == []
 
 
@@ -532,7 +541,33 @@ def test_env_versions_records_unknown_when_nothing_available(tmp_path):
         "cann_version",
         "cann_path",
         "soc_family",
+        "claude_version",
     }
+
+
+def test_env_versions_records_claude_unknown_when_not_installed(tmp_path, monkeypatch):
+    """claude CLI 未装机时缺项落 unknown——底座缺位不是快照的失败面。
+
+    与显式解释器用例构成双向对照（SB1-6）：在场则记录版本，缺位则落
+    unknown 且不判失败——底座未装机的 run 本就起不了角色会话，快照只
+    负责如实记录现场。探针不得在无可执行文件时发起任何 ``--version``
+    探测命令。
+    """
+    from msagent.tuner_orchestrator.executors import env
+
+    monkeypatch.setattr(env, "claude_executable", lambda: None)
+    deps = make_deps(
+        tmp_path,
+        FakeScripts({"resolve_cann_version.py": lambda a, o: (1, "", "未找到安装")}),
+    )
+    result = env.versions(make_context("env.versions", {}), deps)
+    assert result.ok
+    saved = json.loads(
+        (deps.run_dir / "baseline" / "env_versions.json").read_text(encoding="utf-8")
+    )
+    assert "claude_version" in saved["unknown"]
+    assert "claude_version" not in saved["values"]
+    assert not any(args[1:] == ["--version"] for _, args in deps.scripts.calls)
 
 
 # ---------------------------------------------------------------- service
