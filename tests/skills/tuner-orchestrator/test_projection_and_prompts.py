@@ -2269,6 +2269,103 @@ def test_update_note_is_the_handoff_not_the_afterthought(tmp_path):
         store.close()
 
 
+def test_structured_handoff_memory_renders_by_field_into_last_note(tmp_path):
+    """结构化回账（v7 S2d）：五字段对象逐字段渲染进 last_note，不被糊成文本。
+
+    读侧不猜不拒（拒收在提交门）：投影拿到 dict 时按 ``HANDOFF_NOTE_FIELDS``
+    固定序成行——下一轮会话按字段读到「做到哪／试过什么／下一步」，而不是
+    一份没法对账的自由文本。结构化摘要仍优先于 agent_finished 的顺带收尾语
+    （与旧形态同一条优先级）。
+    """
+    run_dir = _seed_operator_run(tmp_path)
+    store = _with_invocations(run_dir, ["已提 op.edit，等控制面跑对比。"])
+    store.append_event(
+        "intent_update_note",
+        {
+            "handoff_memory": {
+                "phase": "OPERATOR_TUNING",
+                "task_summary": "ConcatD 定 bound=MTE7，初筛两轮",
+                "attempts": 2,
+                "failure_evidence": "attempt-1 basis 缺被 bound_verdict 拒",
+                "conclusion": "下一轮直接提 op.plan",
+            }
+        },
+        phase=pm.OPERATOR_TUNING,
+        round_no=1,
+    )
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        assert "task_summary: ConcatD 定 bound=MTE7，初筛两轮" in proj.last_note
+        assert "attempts: 2" in proj.last_note
+        assert "conclusion: 下一轮直接提 op.plan" in proj.last_note
+        text = render_role(proj, "operator")
+        # 渲染出的字段行进提示词，且结构化写法被教出来（S1-4 接线面）
+        assert "下一轮直接提 op.plan" in text
+        assert "五字段对象" in text
+    finally:
+        store.close()
+
+
+def test_the_inbox_reads_the_three_dispatch_windows(tmp_path):
+    """信箱未读面（v7 S2d 接线）：停派窗开即有信，键集冻结、一行一窗。
+
+    经真投影链（``_pending`` → ``om.gate_failure_state``）钉生产者接线——
+    净树窗一败即开（确定性失败），是最易播种的一窗；bench／prof 两分支与它
+    同一取数口同一形状（窗键＝``window`` 布尔）。动态任务在此刻诚实为空：
+    键集已冻结、生产者留待 S5d 修复环任务化接源——空清单本身是接线状态的
+    一部分，不是「忘了写」。
+    """
+    from msagent.tuner_orchestrator.agents import projection as pp
+
+    plan = {"benchmark_command": ["python", "bench.py"], "timing_regex": "x=1"}
+    run_dir = _seed_operator_run(tmp_path, op_state=om.OP_BASELINE, plan=plan)
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="demo")
+    try:
+        _seed_failed_proposal(
+            store,
+            kind="op.baseline",
+            error="基线要求未改动的实现，而工作树 /va 上还有 1 个已跟踪改动",
+            error_class="environment",
+            origin="coordinator",
+            metrics={
+                "dirty_tree": "/va",
+                "dirty_modified": ["vllm_ascend/utils.py"],
+            },
+        )
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        assert len(proj.inbox_unread) == 1
+        entry = proj.inbox_unread[0]
+        assert tuple(sorted(entry)) == tuple(sorted(pp.INBOX_ENTRY_FIELDS))
+        assert entry["kind"] == "gate_refused"
+        assert "净树门拒收" in entry["summary"]
+        assert entry["tails"]  # 失败末行在场——信要带现场，不只带结论
+        # 动态任务：键集冻结、生产者留空（S2d 时点无事件驱动后台任务源）
+        assert proj.dynamic_tasks == ()
+        assert pp.DYNAMIC_TASK_FIELDS == ("kind", "summary", "since")
+        # 提示词侧：信箱一节渲染（结构面），与等什么一节（叙事面）同时在场的分工
+        text = render_role(proj, "operator")
+        assert "未读信箱" in text
+        assert "gate_refused" in text
+        assert "窗未关时重派同类任务只会再吃一次拒收" in text
+    finally:
+        store.close()
+
+
+def test_the_inbox_stays_empty_when_no_window_is_open(tmp_path):
+    """无窗即无信：信箱不渲染占位噪声，投影字段如实为空。"""
+    run_dir = _seed_operator_run(tmp_path)
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="demo")
+    try:
+        proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
+        assert proj.inbox_unread == ()
+        text = render_role(proj, "operator")
+        assert "未读信箱" not in text
+    finally:
+        store.close()
+
+
 def test_prompt_states_the_remaining_invocation_budget(tmp_path, monkeypatch):
     """剩余调起次数要给出——它是决策相关的，不说它就只能按"时间无限"安排。
 

@@ -803,6 +803,68 @@ def test_channel_denies_and_warns_through_the_wiring(run):
     assert "已登记产物不可改写" in noted["warning"]
 
 
+def test_structured_handoff_note_is_accepted_and_recorded_as_dict(run):
+    """结构化回账（v7 S2d）：五字段对象被接纳，事件里 handoff_memory 保持 dict。
+
+    「收尾结论结构化回账，对话不留唯一副本」——结构化形态要能原样落进
+    ``intent_update_note`` 事件（下一轮装配的读侧从事件取数），中间任何一层
+    把它 ``str()`` 了，读者拿到的就是一份没法按字段取的糊文本。
+    """
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.OPERATOR_TUNING, round_no=1)
+    memory = {
+        "phase": "OPERATOR_TUNING",
+        "task_summary": "ConcatD 初筛完成，定 bound=MTE7",
+        "attempts": 2,
+        "failure_evidence": "attempt-1 判读 basis 缺被 bound_verdict 拒",
+        "conclusion": "下一轮直接提 op.plan，msopprof_args 沿用 r2 配方",
+    }
+    answer = channel.emit(im.UPDATE_NOTE, {"handoff_memory": memory})
+    assert answer["accepted"] is True, answer
+    events = store.events(event_type="intent_update_note")
+    assert events, "记类意图要落 intent_update_note 事件"
+    assert events[-1]["payload"]["handoff_memory"] == memory
+
+
+def test_structured_handoff_note_rejects_loose_forms(run):
+    """封闭词表（v7 S2d 接线 S1-4 校验器）：格式不对按格式错收，不猜。
+
+    宽松接纳自由键，回账面就退化成第二份无人对账的自由文本（S1-4 判据注释
+    原话）。双向对照：缺字段／未知键／非字符串非字典各拒一次，五字段齐则过，
+    旧形态纯字符串仍合法——schema 落地不强制翻版。
+    """
+    run_dir, store = run
+    channel = ich.IntentChannel(run_dir, store, phase=pm.OPERATOR_TUNING, round_no=1)
+    full = {
+        "phase": "OPERATOR_TUNING",
+        "task_summary": "做到哪",
+        "attempts": 1,
+        "failure_evidence": "无",
+        "conclusion": "继续",
+    }
+    legacy = channel.emit(im.UPDATE_NOTE, {"handoff_memory": "纯文本摘要仍合法"})
+    assert legacy["accepted"] is True
+
+    stripped = {k: v for k, v in full.items() if k != "failure_evidence"}
+    missing = channel.emit(im.UPDATE_NOTE, {"handoff_memory": stripped})
+    assert missing["accepted"] is False
+    assert "malformed_handoff_note" in missing["rules"]
+    assert "failure_evidence" in missing["denials"][0]["hint"]
+
+    padded = {**full, "extra": "自由键不受纳"}
+    unknown = channel.emit(im.UPDATE_NOTE, {"handoff_memory": padded})
+    assert unknown["accepted"] is False
+    assert "malformed_handoff_note" in unknown["rules"]
+    assert "extra" in unknown["denials"][0]["hint"]
+
+    bad = channel.emit(im.UPDATE_NOTE, {"handoff_memory": ["列表不是回账形态"]})
+    assert bad["accepted"] is False
+    assert "malformed_handoff_note" in bad["rules"]
+
+    ok = channel.emit(im.UPDATE_NOTE, {"handoff_memory": full})
+    assert ok["accepted"] is True
+
+
 def test_agent_can_self_correct_via_the_backup(run):
     """拒词指的路要走得通：agent 把登记副本拷回原位后，同一条提交即被接纳。
 

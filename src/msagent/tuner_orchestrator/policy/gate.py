@@ -180,6 +180,17 @@ def _check_admission(intent: im.Intent) -> list[PolicyDenial]:
     if missing:
         return denials  # 字段都没齐，动作名很可能也没有，不必继续
 
+    # 回账结构化（v7 S2d 接线 S1-4 校验器）：UPDATE_NOTE 的 handoff_memory 为
+    # dict 时走封闭词表——五字段必填、未知顶层键拒绝（``im.validate_handoff_note``
+    # 单点判据）。宽松接纳自由键，回账面就退化成第二份无人对账的自由文本；
+    # 纯字符串＝旧形态照旧合法（schema 落地不强制翻版）
+    if intent.intent_type == im.UPDATE_NOTE:
+        for problem in im.validate_handoff_note(intent.payload):
+            denials.append(
+                PolicyDenial("malformed_handoff_note", problem, "handoff_memory")
+            )
+        return denials
+
     if intent.intent_type != im.PROPOSE_ACTION:
         return denials
 

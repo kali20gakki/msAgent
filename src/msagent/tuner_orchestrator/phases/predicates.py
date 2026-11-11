@@ -512,6 +512,29 @@ def freeze_predicate_inputs(
     match, mismatched = _bench_lock_diff(baseline, round_json)
     inputs["bench_lock_match"] = match
     inputs["bench_lock_mismatches"] = mismatched
+
+    # --- 五查（世界重推导，S2a）---
+    # state/world_checks.json 由协调器在每 tick 头部落盘（state.checks.
+    # run_world_checks——采集一个 tick 一次），此处只读产物落扁平键，判定才可
+    # 离线重放。老 run 无此件＝以下键全部缺席（C4 additive）：新门 inert，
+    # 行为与装前一致。查1（service_healthy）与查4（effective_undecidable）
+    # 的判定面维持原键，不在此重复落。
+    world = _json_or_none(run_dir / "state" / "world_checks.json")
+    inputs["world_checks_present"] = world is not None
+    if world:
+        cards = world.get("cards") or {}
+        inputs["cards_available"] = cards.get("available")
+        inputs["cards_probe_reason"] = cards.get("reason")
+        inputs["card_count"] = cards.get("count")
+        port = world.get("port") or {}
+        inputs["port_bindable"] = port.get("bindable")
+        inputs["port_held_by_other"] = bool(port.get("held_by_other"))
+        inflight = world.get("inflight") or {}
+        inputs["inflight_dead"] = inflight.get("dead_failed") or []
+        budget = world.get("budget") or {}
+        inputs["budget_deadline_set"] = bool(budget.get("deadline_set"))
+        inputs["budget_exhausted"] = bool(budget.get("exhausted"))
+        inputs["budget_remaining_sec"] = budget.get("remaining_sec")
     return _finish_freeze(inputs, extra)
 
 
@@ -1337,6 +1360,12 @@ def decide_next_phase(inputs: dict[str, Any]) -> Decision | None:
     **环境硬阻塞同理，紧随其后。** 磁盘写不下去、器件自报不健康、温度超硬上限这三类
     之下，再测也测不出可用的数字。它与软档（温度进降频区等）分开：软档说的是"这次
     数字不该用来下结论"，归批次 2 的可比性判定，不在此处拦。
+
+    **端口被他人占用同族（五查·查3，S2a）。** 起服是基线与复测的必经路，端口被
+    别的进程绑住时再跑也只是失败循环烧熔断——立即停泊（BLOCKED_ENV，可解除）
+    比烧完三连失败更早给出人可处置的信号。判定读的是采集侧落下的
+    ``port_held_by_other`` 旗标（pid 活性是 IO，归 state.checks 采集），
+    老事件无此键＝门 inert。
     """
     tampered = inputs.get("artifact_tamper")
     if tampered:
@@ -1354,6 +1383,20 @@ def decide_next_phase(inputs: dict[str, Any]) -> Decision | None:
         if len(blocking) > len(shown):
             detail += f"（另有 {len(blocking) - len(shown)} 条）"
         return _blocked("BLOCKED_ENV", inputs, {}, detail)
+    held = inputs.get("port_held_by_other")
+    if held:
+        # 查3（S2a）：绑定失败且本 run 持有者不活＝他人占。继续跑也只是把
+        # service.start 推进熔断——停车把「等外部释放」显式化。旗标来自采集侧
+        # （state.checks 每 tick 落 world_checks.json，freeze 读产物转扁平键），
+        # 这里不碰 socket。
+        return _blocked(
+            "BLOCKED_ENV",
+            inputs,
+            {},
+            f"端口 {inputs.get('resolved_port')} 被其他进程占用（五查·查3："
+            "绑定失败且本 run 服务未持有），起服必失败。处置：排查占用方"
+            "（兄弟 run／外部服务／残留进程）并释放端口，然后 resume --unblock 解除",
+        )
     undecidable = inputs.get("effective_undecidable")
     if undecidable:
         # 代码态**未知**（patch 半应用）而非错——此时任何度量都不可信，而不可信的

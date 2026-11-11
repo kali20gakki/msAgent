@@ -35,6 +35,16 @@ MAX_CANDIDATES = 12
 MAX_ROUNDS = 10
 MAX_DENIALS = 5
 
+# 信箱未读条目键集（v7 S2d 冻结）：kind（窗族名，封闭词表 bench_broken／
+# prof_broken／gate_refused）、op（相关算子，可空串）、summary（一句话说在等
+# 什么）、tails（失败末行，元组）。S5d 收编统一信箱实体后只换生产者不换键。
+INBOX_ENTRY_FIELDS: tuple[str, ...] = ("kind", "op", "summary", "tails")
+# 动态任务条目键集（v7 S2d 冻结）：kind（任务族名）、summary（一句话说明）、
+# since（起始事件 ts）。S2d 时点控制面尚无事件驱动的后台任务源（修复环现形态
+# 即停派窗、检索是会话内同步工具），生产者诚实留空；S5d 修复环任务化后接源，
+# 只填值不改键。
+DYNAMIC_TASK_FIELDS: tuple[str, ...] = ("kind", "summary", "since")
+
 
 @dataclass
 class LoadFact:
@@ -183,14 +193,16 @@ class StateProjection:
     # 变慢 6.4%，于是原样重提了同一份改动。从 ``om.iteration_state`` 同源取数：
     # 提示词里各轮的数字与停止准则判据用的是同一份组装，不是两套口径。
     op_iteration: dict[str, Any] = field(default_factory=dict)
-    # 跨会话信箱的未读条目（v7 S1-1：schema＋序列化先落，**接线在 S2d**——届时
-    # 统一信箱的未读面在此渲染，本阶段恒空不是「没有信」而是「还没接线」）。
-    # 条目键集随接线窗冻结，此处先占 schema 位：投影是唯一开卷文档，字段缺席
-    # 到接线日才补，就得同时改 schema、序列化与提示词三处。
+    # 跨会话信箱的未读条目（v7 S1-1 schema；**S2d 已接线**）：三停派窗
+    # （#51 量具／#53 采集／#57 净树门）的现形态即信箱的三段阶梯——窗开即有
+    # 信，键集 ``INBOX_ENTRY_FIELDS``。S5d 收编统一信箱实体后本字段改指实体，
+    # 只换生产者不换键集。
     inbox_unread: tuple[dict[str, Any], ...] = ()
-    # 控制面动态任务的在飞清单（v7 S1-1：schema＋序列化先落，**接线在 S2d**）。
+    # 控制面动态任务的在飞清单（v7 S1-1 schema；S2d 接线＝键集冻结）。
     # 与任务行（相位产物的派发账）不同源：动态任务＝修复环/检索这类事件驱动的
-    # 后台任务。本阶段恒空；条目键集随接线窗冻结。
+    # 后台任务。S2d 时点控制面尚无此类任务源（修复环现形态即上面的停派窗、
+    # 检索是会话内同步工具），生产者诚实留空；键集 ``DYNAMIC_TASK_FIELDS``
+    # 已冻结，S5d 修复环任务化后在此接源，只填值不改键。
     dynamic_tasks: tuple[dict[str, Any], ...] = ()
 
     @property
@@ -436,6 +448,42 @@ def _pending(
             store.tasks_by_state("failed"),
             round_no=round_no,
         )
+        # 信箱未读面（v7 S2d 接线）：三个停派窗就是 denial-inbox 的现形态——
+        # 窗开即有信。与 pending 段的分工：pending 是「下一提案怎么写」的叙事
+        # 面，这里是「邮箱里躺着什么」的结构面（一窗一行，键集
+        # ``INBOX_ENTRY_FIELDS``），修法细节仍在 pending。S5d 收编统一信箱实体
+        # 后，这里只换生产者不换键集
+        mail: list[dict[str, Any]] = []
+        if bench and bench["window"]:
+            mail.append(
+                {
+                    "kind": "bench_broken",
+                    "op": op,
+                    "summary": f"基准量具连败 {bench['strikes']} 次，停派等修量具",
+                    "tails": tuple(bench["tails"]),
+                }
+            )
+        if prof and prof["window"]:
+            mail.append(
+                {
+                    "kind": "prof_broken",
+                    "op": op,
+                    "summary": f"采集连败 {prof['strikes']} 次，停派等修 msopprof_args",
+                    "tails": tuple(prof["tails"]),
+                }
+            )
+        if gate:
+            mail.append(
+                {
+                    "kind": "gate_refused",
+                    "op": op,
+                    "summary": (
+                        f"净树门拒收（现场未净：{gate['site']}），停派等回退"
+                    ),
+                    "tails": tuple(gate["tails"]),
+                }
+            )
+        proj.inbox_unread = tuple(mail)
 
     # 错通道形态的两项与冻结同一取数口（``om.profile_form_facts``，plan.json
     # mtime 纪元键控）：规划器经白名单别名读冻结值，这里读盘上现场——同一份
@@ -792,17 +840,20 @@ def _from_store(proj: StateProjection, store: StateStore) -> None:
         if note.strip():
             proj.last_note = note.strip()
         break
-    # UPDATE_NOTE 是 agent 刻意写的交接摘要（``intent_update_note`` 事件，文本在
-    # ``handoff_memory``）。router 应承过"交接摘要已记录，下一轮装配时带上"，但此前
-    # 没有任何代码读这类事件——摘要写了即沉底，真机 a16 想给下一轮留口径引导时踩的
-    # 就是这条断路。有刻意摘要时它优先于 agent_finished 的顺带收尾语：多花一步写下
-    # 的就是要被下一轮看到的，不能被最后一句"已完成"盖掉。
+    # UPDATE_NOTE 是 agent 刻意写的交接摘要（``intent_update_note`` 事件，内容在
+    # ``handoff_memory``：旧形态纯文本／v7 S2d 起五字段结构化对象，渲染见
+    # ``_render_handoff_memory``）。router 应承过"交接摘要已记录，下一轮装配时
+    # 带上"，但此前没有任何代码读这类事件——摘要写了即沉底，真机 a16 想给下一轮
+    # 留口径引导时踩的就是这条断路。有刻意摘要时它优先于 agent_finished 的顺带
+    # 收尾语：多花一步写下的就是要被下一轮看到的，不能被最后一句"已完成"盖掉。
     for row in reversed(store.events(event_type="intent_update_note")):
         if row.get("phase") != proj.phase:
             continue
         if int(row.get("round_no") or 0) != proj.round_no:
             continue
-        note = str((row.get("payload") or {}).get("handoff_memory") or "")
+        note = _render_handoff_memory(
+            (row.get("payload") or {}).get("handoff_memory")
+        )
         if note.strip():
             proj.last_note = note.strip()
         break
@@ -817,3 +868,25 @@ def _from_store(proj: StateProjection, store: StateStore) -> None:
             and (row.get("payload") or {}).get("path")
         )
     )
+
+
+def _render_handoff_memory(memory: object) -> str:
+    """入：``handoff_memory`` 原值——纯字符串（旧形态）或五字段对象（v7 S2d
+    结构化回账）。出：渲染进 ``last_note`` 的文本。
+
+    结构化形态按 ``im.HANDOFF_NOTE_FIELDS`` 固定序逐字段渲染；缺位如实标注
+    「未填」而不是跳过——这份摘要写给下一轮会话，缺哪块信息比整齐更重要
+    （提交门拦缺字段，能走到这里的缺口只来自门禁覆盖不到的旧档，照实呈现）。
+    读侧不猜不拒：非字符串非字典的形态按 ``str()`` 呈现原样，拒收在提交门
+    （``policy.gate`` 的 ``malformed_handoff_note``）。
+    """
+    if isinstance(memory, dict):
+        from msagent.tuner_orchestrator.intents import model as im
+
+        lines = []
+        for key in im.HANDOFF_NOTE_FIELDS:
+            value = memory.get(key)
+            rendered = "（未填）" if value in (None, "") else str(value)
+            lines.append(f"{key}: {rendered}")
+        return "\n".join(lines)
+    return str(memory or "")

@@ -48,7 +48,9 @@ EMIT_INTENT_SCHEMA: dict[str, Any] = {
                 "SUBMIT_RESULT 提交阶段产物；"
                 "REQUEST 索取只读数据（度量类动作不可提案，但可用它取结果）；"
                 "ESCALATE 建议跳阶段或加预算；"
-                "UPDATE_NOTE 交接摘要；ABORT 放弃本阶段"
+                "UPDATE_NOTE 结构化交接摘要（handoff_memory＝五字段对象：phase、"
+                "task_summary、attempts、failure_evidence、conclusion；纯字符串＝"
+                "旧形态仍合法）；ABORT 放弃本阶段"
             ),
         },
         "payload": {

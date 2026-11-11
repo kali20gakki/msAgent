@@ -226,6 +226,38 @@ def test_proposable_actions_have_a_role_that_covers_their_phase():
         )
 
 
+def test_proposable_whitelist_is_a_table_on_the_twelve_phase_axis():
+    """AT 族白名单收口成表（v7 S2c）：12 相位轴上的完整映射逐格钉死。
+
+    现存三钉各管一面（恰六个／角色承接／度量不可提案）；本钉管**逐格映射**——
+    哪个阶段开哪些提案。S4a（轴包装）与 S4c（契约门白名单键控迁移）改
+    phase_scope 或换轴时，本表就是迁移清单：改完跑它，红格即漏改格；它不红
+    而目录面变了＝有格被无声关上或打开，那正是要人看见的事。
+    """
+    table = {
+        pm.INIT: (),
+        pm.PREFLIGHT: (),
+        pm.BASELINE: (),
+        pm.PROFILE: (),
+        pm.ATTRIBUTION: (
+            "attribution.analyze",
+            "attribution.locate",
+            "attribution.select",
+        ),
+        pm.OPERATOR_TUNING: ("op.bound_verdict", "op.edit", "op.plan"),
+        pm.REDEPLOY: (),
+        pm.E2E_VALIDATE: (),
+        pm.DECIDE: (),
+        pm.ROLLBACK: (),
+        pm.CLOSE: (),
+        pm.BLOCKED: (),
+    }
+    assert set(table) == set(pm.PHASES), "表与 PHASES 词表失同步——轴迁移第一步"
+    for phase, expected in table.items():
+        actual = tuple(sorted(m.name for m in ac.proposable_in_phase(phase)))
+        assert actual == expected, f"{phase}：目录面 {actual} ≠ 钉面 {expected}"
+
+
 @pytest.mark.parametrize(
     "name",
     [

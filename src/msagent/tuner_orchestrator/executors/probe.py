@@ -22,7 +22,8 @@ additive 新键进 ``freeze_predicate_inputs`` 快照（谓词冻结规范 C4）
   probe 不另抄（两份表格解析器＝列数漂移时一面修了一面没修）；
 * 端口面镜像 :func:`executors.env._port_available` 的**实际绑定判据**（绑
   定失败是确定的，进程表不一定可见）——S1 阶段按「老路径零 diff」不回改
-  env.py，两份并存到 S2a 接线刀收编为单源。
+  env.py，两份并存到 S2a 接线刀收编为单源。**S2a 已收编**：判据体在本模块，
+  env._port_available 委托过来（预检 PF-5 与五查查3 同一份判据）。
 """
 
 from __future__ import annotations
@@ -161,6 +162,9 @@ def _run_command(argv: list[str]) -> tuple[int, str, str]:
     与 :func:`state.health._run_command` 同一形态（只读查询命令、超时按失败
     处理由调用方记「未探到」）——不 import 复用是刻意的：health 的该函数是
     模块私有下划线面，probe 保持自己的私有同名件，S2a 收编时一并归位。
+    **S2a 核后暂缓归位**：两份的错误契约不同（health 超时→124/「超时」，
+    此处超时/异常→1/异常名），归一必改一侧的失败面——那属诊断面批，不进
+    S2 行为等价批；两处各自钉有测试，漂移有哨兵。
     """
     import subprocess
 

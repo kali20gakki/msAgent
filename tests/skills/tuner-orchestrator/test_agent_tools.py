@@ -1246,13 +1246,23 @@ def test_coordinator_passes_the_invocation_ordinal():
     """协调器必须把调起序号传下去——否则上面那条在真实链路上不成立。
 
     这是"可达性"那类检查：构造正确不等于被正确调用，而两者都错时表现一样。
+    v7 S2d 起装配在 SessionProposer（契约实现），链路分两段：协调器把
+    ``_invocation_serial`` 装进 InvocationSpec、契约实现把 ``spec.attempt``
+    装进 AgentRequest——两段各钉一半，断在哪一段都能定位。
     """
     import inspect
 
     from msagent.tuner_orchestrator import coordinator as co
+    from msagent.tuner_orchestrator.agents import proposer as pr
 
-    source = inspect.getsource(co.Coordinator._invoke_agent)  # noqa: SLF001
-    assert "attempt=" in source, "协调器没有把调起序号传给 AgentRequest"
+    spine = inspect.getsource(co.Coordinator._invoke_agent)  # noqa: SLF001
+    assert "InvocationSpec(" in spine, "协调器没有把调起序号装进调起边界"
+    assert "self._invocation_serial" in spine, "会话序号没有走 _invocation_serial"
+
+    session = inspect.getsource(pr.SessionProposer.propose)
+    assert "attempt=spec.attempt" in session, (
+        "契约实现没有把边界里的序号传给 AgentRequest"
+    )
 
 
 # ------------------------- 计数口径（真机验出的不吻合）

@@ -92,7 +92,10 @@ def _emit_intent_description() -> str:
         "同名字段是动作自己的参数，两者不是一回事）。\n"
         "阶段与轮号由控制面绑定，不要在 payload 里自报——自报无效。\n"
         "已登记产物不可改写：勘误/补充走 UPDATE_NOTE，不要直接改其他产物文件——"
-        "控制面留有登记副本，越轨改动会被恢复。"
+        "控制面留有登记副本，越轨改动会被恢复。\n"
+        "UPDATE_NOTE 的 handoff_memory 用五字段对象（phase、task_summary、"
+        "attempts、failure_evidence、conclusion）——缺字段或带未知键会被门禁"
+        "拒收并逐项点名；纯字符串＝旧形态仍合法。"
     )
 
 

@@ -46,6 +46,8 @@ __all__ = [
     "error_tail",
     "gate_failure_state",
     "GATE_ERROR_CLASS",
+    "BENCH_ERROR_CLASS",
+    "PROF_ERROR_CLASS",
     "BENCH_FAILURES_TO_WINDOW",
     "BENCH_FAILURES_TO_REJECT",
     "decide_next_op_state",

@@ -32,6 +32,7 @@ from msagent.tuner_orchestrator.executors.base import (
     succeeded,
     torch_npu_candidates,
 )
+from msagent.tuner_orchestrator.executors.probe import port_bind_available
 from msagent.tuner_orchestrator.state import envsnap, health
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
 
@@ -227,18 +228,12 @@ def _port_available(port: int) -> bool:
 
     以实际绑定判断而非查进程表：端口可能被本机其他用户的进程占用，进程表不一定
     可见，而绑定失败是确定的。
-    """
-    if port <= 0:
-        return False
-    import socket
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            probe.bind(("127.0.0.1", port))
-        except OSError:
-            return False
-    return True
+    S2a 收编（S1 档承诺的「两份并存到接线刀归一」）：判定体单源在
+    :func:`executors.probe.port_bind_available`，此处仅委托——预检（PF-5）与
+    五查（查3）用同一份判据，两份并存才会漂。
+    """
+    return port_bind_available(port)
 
 
 def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:

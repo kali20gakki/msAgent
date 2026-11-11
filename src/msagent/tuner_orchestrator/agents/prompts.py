@@ -183,6 +183,7 @@ def render_role(proj: StateProjection, role: str) -> str:
     lines += _section_skills(proj)
     lines += _section_continuation(proj)
     lines += _section_pending(proj)
+    lines += _section_mail(proj)
     lines += _section_proposable(proj)
     lines += _section_facts(proj)
     lines += _section_edit_history(proj)
@@ -443,6 +444,20 @@ def _section_continuation(proj: StateProjection) -> list[str]:
             "提案让执行器重写并重登记。",
             "",
         ]
+    # 结构化回账（v7 S2d，S1-4 schema 接线）：教在接续节——这一节渲染的
+    # last_note 正是 UPDATE_NOTE 的下游，教了写法才教得清「写全了下次从哪
+    # 接着做」。五字段判据单点在 ``im.HANDOFF_NOTE_FIELDS``／提交门
+    # ``malformed_handoff_note``，这里不重复清单维护
+    lines += [
+        "收工前经 `emit_intent(UPDATE_NOTE, …)` 留结构化交接摘要——"
+        "`handoff_memory` 用五字段对象：phase（所在相位）、task_summary"
+        "（本次做到哪）、attempts（试过哪些路）、failure_evidence（失败的证据"
+        "与读数）、conclusion（给下一轮的建议）。这一节就是你上次写的摘要被"
+        "装配出来的样子：写全了，下次调起从你停下的地方接着做。缺字段或带"
+        "未知键会被提交门拒收并逐项点名（格式不对按格式错收，不猜）；纯字符"
+        "串＝旧形态仍合法。",
+        "",
+    ]
     return lines
 
 
@@ -561,6 +576,46 @@ def _section_pending(proj: StateProjection) -> list[str]:
             "shell 自查的读数进不了证据链，落盘的这份才算数。",
             "",
         ]
+    return lines
+
+
+def _section_mail(proj: StateProjection) -> list[str]:
+    """入：``proj`` 投影。出：未读信箱与动态任务一节（v7 S2d 接线）。
+
+    信箱＝三停派窗的结构面（窗开即有信）：与「控制面此刻在等什么」的分工是
+    结构面／叙事面——这里一行一窗说「邮箱里躺着什么」，修法与解锁路径仍在
+    等什么一节。动态任务＝事件驱动后台活的在飞清单（键集已冻结，S5d 接源前
+    恒空——空即不渲染，不留「动态任务：无」这种占位噪声）。
+    """
+    lines: list[str] = []
+    if proj.inbox_unread:
+        lines += [
+            "## 未读信箱（停派在等的事，窗关之前持续在场）",
+            "",
+        ]
+        for entry in proj.inbox_unread:
+            op = str(entry.get("op") or "")
+            lines.append(
+                f"- [{entry.get('kind')}] {entry.get('summary')}"
+                + (f"（算子：{op}）" if op else "")
+            )
+        lines += [
+            "",
+            "修法与解锁路径见下面「控制面此刻在等什么」一节；窗未关时重派同类"
+            "任务只会再吃一次拒收，先把信处理掉。",
+            "",
+        ]
+    if proj.dynamic_tasks:
+        lines += [
+            "## 动态任务（事件驱动的后台活）",
+            "",
+        ]
+        for entry in proj.dynamic_tasks:
+            lines.append(
+                f"- [{entry.get('kind')}] {entry.get('summary')}"
+                f"（起于 {entry.get('since')}）"
+            )
+        lines.append("")
     return lines
 
 

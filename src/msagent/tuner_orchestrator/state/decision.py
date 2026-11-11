@@ -877,3 +877,63 @@ def evaluate_from_root(
     人工补跑不传＝判据走产物侧旧语义）。出：:class:`Verdict`。
     """
     return evaluate(collect(root, cli_params, exhausted_entry=exhausted_entry))
+
+
+# ------------------------------------------------------- objective 快速通道（v7 S2e）
+
+
+def declared_goal_pct(baseline: dict | None) -> float | None:
+    """入：``baseline.json`` 的解析结果（可为 ``None``）。出：run 自己声明的
+    目标收益（%）；未声明 → ``None``。
+
+    只认 ``user_goal`` 段的 ``goal_throughput_pct`` / ``throughput_pct`` 两键
+    （与 :func:`_resolve_loop_params` 同键序）。CLI 层是人工补跑判定的入口，
+    不构成 run 的声明。类型不符（布尔、非数值字符串）按未声明处理——快速
+    通道 fail-closed，坏配置的处置归判卷面的 schema 校验，不在此重复报错。
+    """
+    user_goal = (baseline or {}).get("user_goal") or {}
+    if not isinstance(user_goal, dict):
+        return None
+    value = user_goal.get("goal_throughput_pct")
+    if value is None:
+        value = user_goal.get("throughput_pct")
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def objective_attained(root: Path) -> Verdict | None:
+    """objective 快速通道（v7 S2e）：tick 级纯函数判 user_goal 达标。
+
+    入：``root`` run 目录。出：达标时返回判卷同源的 :class:`Verdict`；
+    未声明／未达标／现场失证／最新轮待决 → ``None``。
+
+    纪律：
+
+    * **未声明＝零行为差异**——``user_goal`` 无目标键时只读一次
+      ``baseline.json`` 即返回，不做轮扫描（现网 run 均未声明，此面 dormant，
+      开发计划 S2e 行的门控条款即此）。
+    * **判据单源**——达标判定走 DECIDE 判卷同一条 :func:`evaluate`，全部
+      fail-closed 前置（最新轮损坏／口径不可比／带内／旧码产出轮）原样生效；
+      ``rollback_then_stop_goal_reached`` 不算达标——生效态达标但本轮待回退
+      时，回退语义归轮边界路由，快速通道不抢。
+    * **待决轮不算数**——``round_directive`` 非 ``None``（最新轮 ``action``
+      仍为 null、处置未落账）时不达标：终局落账前等 keep／rollback 处置完成
+      是 DECIDE 面 DE-4 已钉的不变式（「账面 keep 而树还挂着未提交改动的
+      形态不放进终局」），快速通道同守。副作用是老拓扑内本门的活窗被
+      DECIDE 每轮判卷挤压（达标轮在 DECIDE 就地收口）——真机兑现面在
+      S4 轴后的 reloop 边界；本阶段交付机制、词表（``target_reached``）与
+      测试面。
+    """
+    baseline, _ = _load_json(root / "baseline" / "baseline.json")
+    if declared_goal_pct(baseline) is None:
+        return None
+    verdict = evaluate_from_root(root)
+    if verdict.action != "stop_goal_reached":
+        return None
+    if verdict.round_directive is not None:
+        return None
+    return verdict

@@ -1,0 +1,224 @@
+"""五查（世界重推导，v7 S2a）：每 tick 头部把世界重查一遍，落 state/world_checks.json。
+
+设计律＝**采集一个 tick 一次，判定按需读产物**（与 state/health.json、
+state/effective_reconcile.json 同一条纪律）：IO 归采集侧，decide_next_phase
+保持纯函数、判定可离线重放。本模块只写快照、不做迁移；唯一的判定消费是
+查3 的「端口被他人占」——经 freeze 落 ``port_held_by_other``，由
+decide_next_phase 预相位段读出 BLOCKED_ENV（可解除停车：误判代价＝人工
+解锁，非 run 死亡）。
+
+五项内容与既有判定面的关系（不重复造键，查1/查4 的判定面维持原键）：
+
+1. **服务进程** —— baseline/serve.pid 的 pid 与活性。判定面已有
+   ``service_healthy``（协调器注入），本查只入快照供排障。
+2. **DB 在飞** —— 校准刚判过的僵死在飞任务（``ReconcileReport.failed_tasks``）。
+   判定者是 Reconciler（``_fail_dead_tasks`` 每 tick 收尸），本查只转记可见性。
+3. **卡与端口** —— 卡面复用 :func:`executors.probe.probe_cards`（S1-8 刀A，
+   解析单源 :func:`state.health.parse_npu_smi`）；端口面复用
+   :func:`executors.probe.port_bind_available`（S2a 起 env._port_available
+   委托同一份＝单源）。``held_by_other`` 在**采集侧**判定：绑定失败 × 本 run
+   持有者不活——pid 活性是 IO，判定须读旗标而非现查。持有者判活用 **pid
+   活性**而非 service_healthy：vllm 冷加载约 5 分钟，这段里端口已被我们自己
+   的进程绑住而健康检查尚未通过，按健康判会把冷启动误判成「被他人占」而
+   误停车。operator_only 模式不起服，端口面整面不探（连绑定探测都不做）。
+4. **树账** —— state/effective_reconcile.json 的 status（可见性）。判定面已有
+   ``effective_undecidable``，本查不重复落判定键。
+5. **预算** —— run 截止时刻的对账事实（deadline_set/exhausted/remaining_sec）。
+   **停机语义留在 run() 顶既有的 budget_exhausted**（行为等价门：本模块不另开
+   第二停机路径——run() 每 tick 前已查过，tick 内再加一道只是重复记账）。
+
+fail-soft：每查独立守卫，任一查抛异常只记该查的 ``error``，整份报告永远
+可写可读；快照写盘失败＝本 tick 无快照＝freeze 键缺席＝门 inert。两处
+fail-open 是刻意的（探针故障≠世界故障，故不拦）：
+
+* 卡面探不到（npu-smi 不在 PATH／执行异常／解析不出器件）＝ ``available=False``
+  ＋reason，**不拦判定**——与 health_unknown 同纪律（开发机无 npu-smi）；
+* 服务面自身失明（查1 抛异常）时端口门**不点火**：无法排除「端口是我们
+  自己的进程绑住的」，据此刻意停车会把探针故障伪装成世界故障。
+
+C4（additive 演进，谓词冻结规范 §4）：老 run 无此件＝freeze 不落新键＝新门
+inert，行为与装前一致；replay 读的是事件里记录的 predicate_inputs，更不受
+影响。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from msagent.tuner_orchestrator.executors.probe import port_bind_available, probe_cards
+from msagent.tuner_orchestrator.state.artifacts import atomic_write_json
+from msagent.tuner_orchestrator.state.reconcile import (
+    EFFECTIVE_RECONCILE_REL_PATH,
+    ReconcileReport,
+    _pid_alive,
+)
+
+__all__ = ["WORLD_CHECKS_REL_PATH", "run_world_checks"]
+
+# 五查快照的落点（覆盖写：每 tick 一份最新世界；历史趋势不是五查的判定面）
+WORLD_CHECKS_REL_PATH = "state/world_checks.json"
+
+# 不起服的模式（S2a 判定面读法与 coordinator._freeze 的 intent_mode 同源同缺省）
+_NON_SERVING_MODES = frozenset({"operator_only"})
+
+
+def _now_iso() -> str:
+    """出：当前 UTC 时刻（ISO 形态——全仓账本时间戳同一形态）。"""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    """出：路径上的 JSON 对象；缺席／坏格式／非对象时为 None（不猜）。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _guard(check: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """单查守卫：这一查抛了只记 ``error``，不拖垮其余查与整份报告。
+
+    与 Reconciler 的逐规则守卫同款：五查彼此独立，一条失明不该让另外四条
+    也看不见（那会把探针故障放大成「世界整体不可知」）。
+    """
+    try:
+        return check()
+    except Exception as exc:  # noqa: BLE001 - 探针故障≠世界故障，见模块 docstring
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def _check_service(
+    run_dir: Path, pid_alive: Callable[[int], bool]
+) -> dict[str, Any]:
+    """查1：本 run 服务进程的 pid 与活性（判定面＝既有 service_healthy，此处只入快照）。"""
+    try:
+        pid = int((run_dir / "baseline" / "serve.pid").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        pid = None  # 无 PID 文件／读不了＝无持有者（不是「死了」）
+    return {"pid": pid, "alive": None if pid is None else bool(pid_alive(pid))}
+
+
+def _check_inflight(reconcile_report: ReconcileReport | None) -> dict[str, Any]:
+    """查2：校准刚判过的僵死在飞任务（判定者＝Reconciler，此处只转记可见性）。"""
+    dead = list(getattr(reconcile_report, "failed_tasks", None) or [])
+    return {"dead_failed": dead}
+
+
+def _check_cards(runner: Any) -> dict[str, Any]:
+    """查3 卡面：复用刀A probe_cards（fail-soft 全枚举在彼处已钉）。"""
+    return dict(probe_cards(runner=runner))
+
+
+def _check_port(
+    run_dir: Path, *, service_expected: bool, holder_alive: bool | None
+) -> dict[str, Any]:
+    """查3 端口面：绑定失败 × 本 run 持有者不活 ＝ 他人占。
+
+    ``holder_alive`` 为 None 表示无 serve.pid（服务从未起／已释放）——无人
+    持有而被绑失败，照样是他人占（yk 撞车主场景）。服务面失明时调用方传
+    True（无法排除自持＝不点火，fail-open）。
+    """
+    face: dict[str, Any] = {
+        "port": None,
+        "service_expected": service_expected,
+        "probed": False,
+        "bindable": None,
+        "held_by_other": False,
+        "error": None,
+    }
+    try:
+        port_no = int((_read_json(run_dir / "baseline" / "resolved.json") or {}).get("port"))
+    except (TypeError, ValueError):
+        return face  # 解析不出端口号：不探（probed=False），不猜
+    face["port"] = port_no
+    if not service_expected:
+        return face
+    face["probed"] = True
+    try:
+        face["bindable"] = bool(port_bind_available(port_no))
+    except Exception as exc:  # noqa: BLE001 - 探不到≠被占（fail-open）
+        face["error"] = f"{type(exc).__name__}: {exc}"
+        return face
+    if face["bindable"] is False:
+        face["held_by_other"] = holder_alive is not True
+    return face
+
+
+def _check_tree(run_dir: Path) -> dict[str, Any]:
+    """查4：生效态对账结论的可见性（判定面＝既有 effective_undecidable）。"""
+    data = _read_json(run_dir / EFFECTIVE_RECONCILE_REL_PATH)
+    return {"effective_status": None if data is None else data.get("status")}
+
+
+def _check_budget(deadline: float | None, now: float) -> dict[str, Any]:
+    """查5：预算对账事实。停机语义在 run() 顶（见模块 docstring），此处只记账。"""
+    return {
+        "deadline_set": deadline is not None,
+        "exhausted": deadline is not None and now > deadline,
+        "remaining_sec": None
+        if deadline is None
+        else round(max(0.0, deadline - now), 3),
+    }
+
+
+def run_world_checks(
+    run_dir: Path,
+    *,
+    intent_mode: str = "full_loop",
+    reconcile_report: ReconcileReport | None = None,
+    deadline: float | None = None,
+    runner: Any = None,
+    monotonic: Callable[[], float] | None = None,
+    pid_alive: Callable[[int], bool] | None = None,
+) -> dict[str, Any]:
+    """跑一遍五查并覆盖写 ``state/world_checks.json``。出：本次快照。
+
+    入：``run_dir`` run 目录；``intent_mode`` 意图模式（operator_only 不起服、
+    端口面不探）；``reconcile_report`` 本 tick 的校准报告（查2 的事实源）；
+    ``deadline`` run 截止时刻（``time.monotonic`` 基准，查5 的事实源）。
+
+    ``runner``／``monotonic``／``pid_alive`` 未注入即真实现（npu-smi 子进程、
+    单调钟、进程活性探测）——与 Reconciler 同款的测试注入面，不是生产开关：
+    生产路径永远走缺省真实现。
+    """
+    pid_alive = pid_alive or _pid_alive
+    now = (monotonic or time.monotonic)()
+    service_expected = intent_mode not in _NON_SERVING_MODES
+
+    service = _guard(lambda: _check_service(run_dir, pid_alive))
+    if "error" in service:
+        # 服务面失明（探针故障≠世界故障）：按「无法排除是我们持有」处理，
+        # 端口门不点火——fail-open 与「探不到卡不拦」同一口径
+        holder_alive: bool | None = True
+    else:
+        holder_alive = service.get("alive")
+
+    report: dict[str, Any] = {
+        "checked_at": _now_iso(),
+        "intent_mode": intent_mode,
+        "service": service,
+        "inflight": _guard(lambda: _check_inflight(reconcile_report)),
+        "cards": _guard(lambda: _check_cards(runner)),
+        "port": _guard(
+            lambda: _check_port(
+                run_dir,
+                service_expected=service_expected,
+                holder_alive=holder_alive,
+            )
+        ),
+        "tree": _guard(lambda: _check_tree(run_dir)),
+        "budget": _guard(lambda: _check_budget(deadline, now)),
+    }
+    try:
+        path = run_dir / WORLD_CHECKS_REL_PATH
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(path, report)
+    except OSError:
+        # fail-open：写不下去＝本 tick 无快照＝freeze 键缺席＝门 inert
+        pass
+    return report

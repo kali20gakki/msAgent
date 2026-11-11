@@ -82,23 +82,29 @@ PHASE_LETTERS: dict[str, str] = {
 
 # ---------------------------------------------------------------- 迁移表
 
+# v7 S2e（objective 快速通道）：除 DECIDE 外的流程阶段均可直进 CLOSE——判据
+# 不在表上，在 tick 头的纯函数（``decision.objective_attained``：user_goal 已
+# 声明×生效态累计达标×最新轮已落账）。DECIDE 不走此门：轮边界判卷自有权
+# （stop_goal_reached 词汇与判定面绑定）；BLOCKED 也不走（停车态归 resume
+# 机制，解除回流程相位后本门自会接管）。表边只管「合法」：未声明 user_goal
+# 的 run 判据恒不成立，这些边零流量。
 TRANSITIONS: dict[str, frozenset[str]] = {
-    INIT: frozenset({PREFLIGHT, BLOCKED}),
+    INIT: frozenset({PREFLIGHT, CLOSE, BLOCKED}),
     # 旁路：用户已有 ascend_pt 交付件时直接进归因（无基线与同口径复验能力）
-    PREFLIGHT: frozenset({BASELINE, ATTRIBUTION, BLOCKED}),
+    PREFLIGHT: frozenset({BASELINE, ATTRIBUTION, CLOSE, BLOCKED}),
     # 自环：卡被抢占时换卡重拉
-    BASELINE: frozenset({PROFILE, BASELINE, BLOCKED}),
+    BASELINE: frozenset({PROFILE, BASELINE, CLOSE, BLOCKED}),
     # 自环：交付件缺失时同口径重采
-    PROFILE: frozenset({ATTRIBUTION, PROFILE, BLOCKED}),
+    PROFILE: frozenset({ATTRIBUTION, PROFILE, CLOSE, BLOCKED}),
     # 自环：候选 blocked 转次候选；CLOSE：非算子瓶颈；DECIDE：候选池耗尽
     ATTRIBUTION: frozenset({OPERATOR_TUNING, ATTRIBUTION, DECIDE, CLOSE, BLOCKED}),
     # 回 ATTRIBUTION：未达回灌门槛换候选（不经 E2E）
-    OPERATOR_TUNING: frozenset({REDEPLOY, ATTRIBUTION, BLOCKED}),
-    REDEPLOY: frozenset({E2E_VALIDATE, ROLLBACK, BLOCKED}),
-    E2E_VALIDATE: frozenset({DECIDE, BLOCKED}),
+    OPERATOR_TUNING: frozenset({REDEPLOY, ATTRIBUTION, CLOSE, BLOCKED}),
+    REDEPLOY: frozenset({E2E_VALIDATE, ROLLBACK, CLOSE, BLOCKED}),
+    E2E_VALIDATE: frozenset({DECIDE, CLOSE, BLOCKED}),
     # 回 PROFILE：verdict=continue 开下一轮（热点分布已变，重新采集）
     DECIDE: frozenset({PROFILE, ROLLBACK, CLOSE, BLOCKED}),
-    ROLLBACK: frozenset({DECIDE, BLOCKED}),
+    ROLLBACK: frozenset({DECIDE, CLOSE, BLOCKED}),
     CLOSE: frozenset(),  # 终态
     # 解除后回到被阻塞阶段——目标由 blocked_from 决定，故允许回到任意流程阶段
     BLOCKED: frozenset(set(PHASES) - {BLOCKED}),
@@ -173,6 +179,12 @@ class ExitReason:
     ROLLBACK_FAILED = "rollback_failed"
     # 终止类（镜像为 stop_reason）
     STOP_GOAL_REACHED = "stop_goal_reached"
+    # objective 快速通道（v7 S2e）：tick 级纯函数判 user_goal 达标→中间相位
+    # 直进 CLOSE。与 STOP_GOAL_REACHED 同义不同路——那个词绑定 DECIDE 判卷面
+    # （轮边界判定），这个词绑定快速通道面（tick 头直切）；分开的价值在真机
+    # 可观测：收口 reason 落哪个词，即走的是哪条路。终局四因（设计档 §4.5）
+    # 的达标词，S4 轴包装后成为 CLOSE 的正式判读词表
+    TARGET_REACHED = "target_reached"
     STOP_NO_GAIN = "stop_no_gain"
     STOP_EXHAUSTED = "stop_exhausted"
     STOP_MAX_ROUNDS = "stop_max_rounds"
@@ -185,6 +197,7 @@ class ExitReason:
 STOP_REASONS: frozenset[str] = frozenset(
     {
         ExitReason.STOP_GOAL_REACHED,
+        ExitReason.TARGET_REACHED,
         ExitReason.STOP_NO_GAIN,
         ExitReason.STOP_EXHAUSTED,
         ExitReason.STOP_MAX_ROUNDS,
@@ -196,7 +209,9 @@ STOP_REASONS: frozenset[str] = frozenset(
 )
 
 # 成功 / 正常终止 / 中止 / 失败——供报表与 outcome 判定
-SUCCESS_STOP_REASONS: frozenset[str] = frozenset({ExitReason.STOP_GOAL_REACHED})
+SUCCESS_STOP_REASONS: frozenset[str] = frozenset(
+    {ExitReason.STOP_GOAL_REACHED, ExitReason.TARGET_REACHED}
+)
 NORMAL_STOP_REASONS: frozenset[str] = frozenset(
     {
         ExitReason.STOP_NO_GAIN,

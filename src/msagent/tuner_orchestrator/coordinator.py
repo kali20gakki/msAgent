@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from msagent.tuner_orchestrator import process
+from msagent.tuner_orchestrator import ladder, process
 from msagent.tuner_orchestrator.executors import register_all
 from msagent.tuner_orchestrator.executors import report as report_exec
 from msagent.tuner_orchestrator.executors.base import ExecutorDeps
@@ -45,6 +45,7 @@ from msagent.tuner_orchestrator.state.artifacts import (
     ArtifactStore,
     sha256_of,
 )
+from msagent.tuner_orchestrator.state.checks import run_world_checks
 from msagent.tuner_orchestrator.state.reconcile import Reconciler
 from msagent.tuner_orchestrator.state.store import StateStore
 from msagent.tuner_orchestrator.tasks.dispatcher import Dispatcher, ExecutorRegistry
@@ -57,6 +58,8 @@ MAX_IDLE_TICKS = 3
 
 # 同一动作在同一阶段同一轮内允许的失败次数。派发层已对基础设施类失败重试过，仍
 # 反复失败说明问题不在偶发因素；规划器每 tick 会重派同一步，若不设限会一直空转。
+# v7 S2b 起「失败次数」指 L4 熔断账：L1–L3 经 ladder.breaker_rows 摘出（L2 崩溃
+# 残留连簇摘首笔、L3 停派窗族整族）——判据单源见 ladder.py。
 MAX_KIND_FAILURES = 3
 
 # 基准连败的窗与弃阈值移居子状态机（``om.BENCH_FAILURES_TO_WINDOW`` /
@@ -459,7 +462,55 @@ class Coordinator:
         if report.acted:
             outcome.detail = f"校准处置 {report.summary()}"
 
-        # 2. 交接阶段：先吸收回传产物，再按出口谓词判定。
+        # 2. 五查（世界重推导，每 tick 一次）：服务进程／DB 在飞／卡与端口／
+        #    树账／预算。结果落 state/world_checks.json（覆盖写），冻结面读它
+        #    落 additive 键——采集一个 tick 一次、判定按需读产物，与 health.json
+        #    同纪律。查3「端口被他人占」在 decide_next_phase 预相位门消费
+        #    （BLOCKED_ENV，可解除停车）；查5 预算的停机语义留在 run() 顶既有
+        #    budget_exhausted（行为等价门：不另开第二停机路径）。operator_only
+        #    不起服，端口面整面不探。
+        run_world_checks(
+            self.run_dir,
+            intent_mode=self.params.get("intent_mode", "full_loop"),
+            reconcile_report=report,
+            deadline=getattr(self, "_run_deadline", None),
+        )
+
+        # 2½. objective 快速通道（v7 S2e）：user_goal 已声明的 run 每 tick 用
+        #     纯函数判生效态累计达标（判据与 DECIDE 判卷同源，见
+        #     decision.objective_attained 的纪律注）——达标即从任意中间相位
+        #     直进收口：剩余优化段跳过（排队任务在收口栅栏里取消）、在飞
+        #     任务跑完落账后才关账。未声明＝零行为差异（整个检查退化为一次
+        #     baseline.json 读）。DECIDE 不走此门（轮边界判卷自有权，
+        #     stop_goal_reached 词汇与判定面绑定）；BLOCKED 不走（停车态归
+        #     resume 机制，解除回流程相位后本门自会接管）。
+        if phase not in (pm.CLOSE, pm.BLOCKED, pm.DECIDE):
+            from msagent.tuner_orchestrator.state import decision as sd
+
+            verdict = sd.objective_attained(self.run_dir)
+            if verdict is not None:
+                if self.dispatcher.running_count() > 0:
+                    # 在飞未清：本 tick 只持有（不派新活、不迁移），等在飞
+                    # 跑完落账——下一 tick 重判后进收口。栅栏语义与正常迁移
+                    # 推迟同族，只是不叠 phase_barrier_hold 事件流
+                    outcome.detail = (
+                        "objective 快速通道：目标已达标，等在飞任务跑完落账后"
+                        f"收口（{verdict.reason}）"
+                    )
+                    return outcome
+                fast = pm.Decision(
+                    target=pm.CLOSE,
+                    reason=pm.ExitReason.TARGET_REACHED,
+                    detail=verdict.reason,
+                    predicate_inputs={
+                        "fast_lane": "objective_attained",
+                        "verdict_action": verdict.action,
+                        "derived_state": verdict.derived_state,
+                    },
+                )
+                return self._apply_decision(outcome, fast, phase)
+
+        # 3. 交接阶段：先吸收回传产物，再按出口谓词判定。
         # AI 会话把产物落回同一目录后，出口谓词即可放行——无需额外的"我做完了"信号。
         # 开了自动调起时，这里会先起一次 agent；它仍经同一条 intent 通道写入，
         # 产物与判定路径与人工接管完全一致。
@@ -532,7 +583,7 @@ class Coordinator:
                 return outcome
             return self._apply_decision(outcome, decision, phase)
 
-        # 3. 规划并执行。混合通道先推进子状态——"现在该派什么"取决于走到哪一步了，
+        # 4. 规划并执行。混合通道先推进子状态——"现在该派什么"取决于走到哪一步了，
         # 故顺序是：冻结 → 推进子状态 → 用新子状态重新冻结 → 规划。
         inputs = self._freeze(phase, round_no)
         if phase in handlers.MIXED_PHASES:
@@ -542,11 +593,11 @@ class Coordinator:
         if self._dispatch_planned(outcome, context) == "yield":
             return outcome
 
-        # 4. 任务执行后重新冻结：产物已变，判定须基于最新事实
+        # 5. 任务执行后重新冻结：产物已变，判定须基于最新事实
         if outcome.tasks:
             inputs = self._freeze(phase, round_no)
 
-        # 5. 判定与迁移
+        # 6. 判定与迁移
         decision = decide_next_phase(inputs)
         if decision is None:
             # 混合通道阶段派不出任务、门禁又不放行，意味着**它在等一个判断**——
@@ -1082,6 +1133,13 @@ class Coordinator:
         修复窗被同一毫秒内的旧账吃掉；按行身份判不受时钟粒度影响。事件无
         快照键（b592e2e 时代老事件）或格式坏时 ``_unblock_stale_ids`` 返 None，
         回退纯时刻判法——宁多算不赦免的严侧兜底不翻版。
+
+        **熔断只对 L4 累计**（v7 S2b 异常梯）：账面边界过滤后幸存的行再过
+        :func:`ladder.breaker_rows`——L2（``dead_holder`` 崩溃残留）连簇摘首笔
+        （清理重建的重试凭据）、L3（停派窗族）整族摘出。梯级判据与账面规则
+        单源在 :mod:`msagent.tuner_orchestrator.ladder`。返回值因此是 **L4
+        熔断账**，不是该键失败行的原始条数——离线对账时以事件计数为准、
+        DB 行数对梯面解释。
         """
         from msagent.tuner_orchestrator.state import codeid
 
@@ -1095,7 +1153,8 @@ class Coordinator:
         stale = self._unblock_stale_ids()
         if stale:
             rows = [row for row in rows if row.get("task_id") not in stale]
-        return len(codeid.rows_since(rows, self._failure_account_since()))
+        survived = codeid.rows_since(rows, self._failure_account_since())
+        return len(ladder.breaker_rows(survived))
 
     def _unblock_stale_ids(self) -> set[str] | None:
         """出：最近一次 ``run_unblocked`` 点名的旧失败行 id 集；无键/格式坏＝None。
@@ -1284,6 +1343,12 @@ class Coordinator:
         提示（里面带着上一轮的被拒理由）。:data:`MAX_AGENT_INVOCATIONS` 因此是**跨
         resume 的累计上限**，防的是反复 resume 而每次都产不出合规产物——默认 None
         （11-05 用户直令不设上限，编排器一次跑到底），设正整数即恢复此护栏。
+
+        **会话本体经契约调起**（v7 S2d）：装配在
+        :class:`~msagent.tuner_orchestrator.agents.proposer.SessionProposer`
+        （``propose(projection, spec) → Proposal``，两角色同一契约），本方法保留
+        门禁与记账——开关、额度、事件、越轨恢复与派发。调起点升正式相位位留
+        S4b-7。
         """
         if not self.params.get("auto_agent"):
             return False
@@ -1331,14 +1396,9 @@ class Coordinator:
             )
             return False
 
+        from msagent.tuner_orchestrator.agents import proposer as pr
         from msagent.tuner_orchestrator.agents import registry as reg
         from msagent.tuner_orchestrator.agents.projection import project
-        from msagent.tuner_orchestrator.agents.prompts import render_role
-        from msagent.tuner_orchestrator.intents.channel import IntentChannel
-        from msagent.tuner_orchestrator.tasks.bound_tools import BoundTools
-        from msagent.tuner_orchestrator.tasks.caller_tools import CallerTools
-        from msagent.tuner_orchestrator.tasks.lab_tools import LabTools
-        from msagent.tuner_orchestrator.tasks.run_test import RunTestTrigger
 
         role = reg.role_for_phase(phase)
         if role is None:
@@ -1351,93 +1411,18 @@ class Coordinator:
         projection = project(
             self.run_dir, phase=phase, round_no=round_no, store=self.store
         )
-        channel = IntentChannel(
-            self.run_dir, self.store, phase=phase, round_no=round_no,
-            artifacts=self.artifacts,
-        )
-        # 同步触发通道（P2.7）：声明了 run_test 的角色才构造——测量任务经同一条
-        # Dispatcher 派发，触发器只补"会话内按一下扳机"这一段。每次调起一个新
-        # 实例（预算随实例走）
-        spec = reg.role_spec(role)
-        tester = (
-            RunTestTrigger(
-                deps=self.deps,
-                store=self.store,
-                dispatcher=self.dispatcher,
-                run_dir=self.run_dir,
-                phase=phase,
-                round_no=round_no,
-                budget=self._agent_run_test_budget(),
-            )
-            if spec is not None and "run_test" in spec.tools
-            else None
-        )
-        # bound 工具通道（⑥a，10-29 用户：分析判读＝会话工具）：声明了
-        # bound_analyze 的角色才构造——与 tester 同一条「声明才构造」纪律；
-        # 一次调起一个新实例，初筛预算随实例走
-        bound = (
-            BoundTools(
-                deps=self.deps,
-                store=self.store,
-                dispatcher=self.dispatcher,
-                run_dir=self.run_dir,
-                phase=phase,
-                round_no=round_no,
-            )
-            if spec is not None and "bound_analyze" in spec.tools
-            else None
-        )
-        # 调用方反查通道（⑥d，10-29 用户裁「给通道」）：机制②的可见域缺口
-        # 补口——声明了 caller_scan 的角色才构造，同一条「声明才构造」纪律
-        caller = (
-            CallerTools(
-                deps=self.deps,
-                store=self.store,
-                dispatcher=self.dispatcher,
-                run_dir=self.run_dir,
-                phase=phase,
-                round_no=round_no,
-            )
-            if spec is not None and "caller_scan" in spec.tools
-            else None
-        )
-        # 分析实验沙箱（analyst 放宽刀，11-08 用户拍板「要放宽」）：分析计算
-        # 放开、测量不放开——声明了 analysis_run 的角色才构造，同一条「声明才
-        # 构造」纪律；一次调起一个新实例，实验预算随实例走（缺省 20）
-        lab = (
-            LabTools(
-                deps=self.deps,
-                store=self.store,
-                dispatcher=self.dispatcher,
-                run_dir=self.run_dir,
-                phase=phase,
-                round_no=round_no,
-            )
-            if spec is not None and "analysis_run" in spec.tools
-            else None
-        )
-        request = reg.AgentRequest(
-            role=role,
-            phase=phase,
-            round_no=round_no,
-            prompt=render_role(projection, role),
-            run_dir=self.run_dir,
-            channel=channel,
-            reader=channel.reader,
-            tester=tester,
-            bound=bound,
-            caller=caller,
-            lab=lab,
+        # 调起边界（v7 S2d 契约的脊柱侧半张）：墙钟、步预算、审批策略与会话
+        # 序号——这些由控制面单方决定，不由代理自定（见 InvocationSpec）。
+        # **会话序号与额度序号是两个数**：额度按代码版本分段（重装后重新起算），
+        # 会话标识则必须永不回头——用分段的那个数会让新版的第一调起撞上旧版
+        # attempt:1 的线程，恢复出一段跨版本的历史。真机验出：换了代码后的
+        # 调起带着前一天的脚本知识开场，而按设计每次调起都该是新会话
+        spec = pr.InvocationSpec(
+            attempt=self._invocation_serial(phase, round_no),
             deadline=self._agent_deadline(),
             # 步数上限按角色取（见 RoleSpec.max_turns），可由 --agent-max-turns 覆盖。
             # 真机验出 40 对归因不够：节奏正常但耗尽时还没走到写产物那一步。
             max_turns=self._agent_max_turns(role),
-            # 调起序号进会话标识：同一位置的第二次调起不恢复第一次的历史。
-            # **会话序号与额度序号是两个数**：额度按代码版本分段（重装后重新起算），
-            # 会话标识则必须永不回头——用分段的那个数会让新版的第一调起撞上旧版
-            # attempt:1 的线程，恢复出一段跨版本的历史。真机验出：换了代码后的
-            # 调起带着前一天的脚本知识开场，而按设计每次调起都该是新会话
-            attempt=self._invocation_serial(phase, round_no),
             # 非交互审批策略由命令行传入（--agent-approval），缺省 approve：
             # auto-agent 无人值守，默认等不来人（见 AgentRequest.approval_policy）
             approval_policy=str(self.params.get("agent_approval") or "approve"),
@@ -1449,7 +1434,7 @@ class Coordinator:
                 # 事件里两个数都记：额度序号给提示词渲染（"第 N 次"），会话序号
                 # 给排查（对得上 checkpointer 里的线程名）
                 "attempt": used + 1,
-                "invocation_serial": request.attempt,
+                "invocation_serial": spec.attempt,
             },
             phase=phase,
             round_no=round_no,
@@ -1462,10 +1447,24 @@ class Coordinator:
         # 冻结门都按当前轮圈定——跨轮的那份只有这里查（每会话两次，撑得起全量）
         dirty_before = self._dirty_registered_artifacts()
 
-        try:
-            result = runner(request)
-        except Exception as exc:  # runner 契约要求不抛，但不能指望它守约
-            result = reg.AgentOutcome(ok=False, error=f"{type(exc).__name__}: {exc}")
+        # 会话本体经契约调起（v7 S2d）：通道、工具面与 AgentRequest 的装配在
+        # SessionProposer（两角色硬编码改契约实现），门与账留在这里。每次调起
+        # 一个新实例——触发器与沙箱的预算随实例走（与原实现同纪律）
+        proposer = pr.SessionProposer(
+            role=role,
+            phase=phase,
+            round_no=round_no,
+            run_dir=self.run_dir,
+            store=self.store,
+            deps=self.deps,
+            dispatcher=self.dispatcher,
+            artifacts=self.artifacts,
+            runner=runner,
+            run_test_budget=self._agent_run_test_budget(),
+        )
+        proposal = proposer.propose(projection, spec)
+        result = proposal.outcome
+        channel = proposal.channel
 
         # 会话结束清点：隔离改动版、恢复登记版。放在派发之前——通道接纳的任务
         # 若要合法重写某产物，执行器会走 register 重登记，锚与副本一起刷新，
@@ -1703,7 +1702,8 @@ class Coordinator:
                     outcome.stop_reason = "blocked"
                     outcome.detail = (
                         f"{task.kind} 在 {context.phase} 第 {context.round_no} 轮"
-                        f"已失败 {repeated} 次：{result.error}。人工排除原因后"
+                        f"已失败 {repeated} 次（L4 熔断账，崩溃残留与停派窗族"
+                        "已摘出）：{result.error}。人工排除原因后"
                         " resume --unblock 续跑——失败计数自解除时刻重起，同量具"
                         "再两连败会先停派并把修法递给 agent 会话，不再当场再熔断"
                     )

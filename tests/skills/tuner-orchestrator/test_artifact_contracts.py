@@ -559,6 +559,21 @@ DIAGNOSTIC_ONLY = {
     "tools_missing",
     "torch_npu_python",
     "effective_round",
+    # 五查（世界重推导，S2a）的现场快照。判定面只读 port_held_by_other
+    # （decide_next_phase 预相位门→BLOCKED_ENV），其余是排障可见性：区别
+    # 「没探到」与「探到被占」（cards_probe_reason）、僵死在飞名单、预算
+    # 余量。产出方＝state.checks.run_world_checks 每 tick 头部落
+    # state/world_checks.json，freeze 读产物落键；老 run 无该件＝键缺席
+    # （C4：新门 inert，行为与装前一致）
+    "world_checks_present",
+    "cards_available",
+    "cards_probe_reason",
+    "card_count",
+    "port_bindable",
+    "inflight_dead",
+    "budget_deadline_set",
+    "budget_exhausted",
+    "budget_remaining_sec",
     # 候选池与轮次的统计量：事件流里用于回看当时的候选分布与裁决
     "candidates_total",
     "candidates_blocked_or_exhausted",

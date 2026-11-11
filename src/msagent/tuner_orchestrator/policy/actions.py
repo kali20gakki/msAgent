@@ -732,6 +732,12 @@ ACTION_CATALOGUE: dict[str, ActionMetadata] = {item.name: item for item in _ENTR
 # 恰好是真有多个合法下一步的阶段。其余阶段的动作全部由协调器直派。终报不走提案：
 # 收口当刻由协调器内联确定性生成（方案 A）；旧 report.final 条目 phases=(CLOSE,)
 # 而无任何角色承接 CLOSE，是无人能提案的活死条目（0.5B 收口后终报从未生成），已退役。
+#
+# v7 S2c 成表注记：这张白名单在当前 12 相位轴上的**完整逐格映射**钉在
+# ``test_proposable_whitelist_is_a_table_on_the_twelve_phase_axis``
+# （tests/skills/tuner-orchestrator/test_policy_and_intents.py）。S4a（轴包装）
+# 与 S4c（白名单键控迁移）动的是各条目的 phase_scope／轴词表，那张表即迁移
+# 清单：改完跑它，红格即漏改格。
 PROPOSABLE_ACTIONS: frozenset[str] = frozenset(
     name for name, meta in ACTION_CATALOGUE.items() if meta.proposable
 )
