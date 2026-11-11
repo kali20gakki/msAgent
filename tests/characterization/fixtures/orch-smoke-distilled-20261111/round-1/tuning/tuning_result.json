@@ -1,0 +1,39 @@
+{
+  "op": "MatMulV2",
+  "round": 1,
+  "converged": false,
+  "build_failed": false,
+  "precision_pass": false,
+  "op_speedup_pct": 0.0,
+  "gain_threshold_pct": 5.0,
+  "critic_verdict": "advise",
+  "comparison": "round-1/tuning/MatMulV2/comparison.md",
+  "edit_round": 1,
+  "iteration_state": "measurement_blocked_at_effectiveness_gate",
+  "blocker": "候选侧测量尚未发生：生效门以 scope 冻结旧判据（op_api/lib/libopapi_nn.so）判负 4 次（r001-op.accuracy-0046..0049），其中 0049 实录加载账 0 条——本机 glibc 的 LD_DEBUG 行带 PID: 前缀，控制面生效门正则 ^\\s*file= 恒解析为空账。两项阻塞修复已完成并本地复验：①LegacyCommonMgr dlopen libophost_comm_legacy.so 失败 → rounds/1/opp/built-in/op_impl/ai_core/tbe/op_host/lib/linux/aarch64/ 下 symlink 指向 toolkit 同名件；②matmul_align.py re-exec 挂 LD_DEBUG_OUTPUT、退出前把加载器自己打的 file= 行去前缀重放 stderr（账仍是动态加载器机器事实，只换投递口）——按控制面同款正则+命中逻辑本地复验：账 278 条，新申报唯一命中 vendor 主派件，旧申报不命中。",
+  "effectiveness_fix": "生效判据申报由 op_api/lib/libopapi_nn.so 修正为 op_api/lib/libcust_opapi.so（path_suffix）：隔离安装 vendor 三件实名为 libcust_opsproto_rt2.0/libcust_opmaster_rt2.0/libcust_opapi（加载账实证全部从 rebuild-opp/vendors/custom_nn 加载），内置栈同名件为 libopapi_nn.so 且 file= 行为裸 soname、走 /usr/local/Ascend/cann-9.1.0/lib64——件名与路径双重不顶账。修正已两次接纳（i-r001-0005/i-r001-0006），任务行在本调起结束时由控制面派发，届时 plan.json 重写、口径按新判据重冻。",
+  "edit_summary": "M1 单变量：matmul/common/op_host/op_api/matmul_util.cpp 单文件 +10/-1，CheckAscendCScenario 新增 decodeSmallMNdNdBf16 路由（BF16×BF16、!transposeX1&&transposeX2、FORMAT_ND、mDim<=256、kDim>=1536、nDim>=1536 → MatMulV3 单遍权重流式）。机制依据 bound 判定 MTE2 BOUND（confidence 0.9，gate_up mte2_ratio 0.985 vs aic_mac 0.319）。重建 exit 0（--ops=mat_mul_v3），隔离安装 rounds/1/rebuild-opp，stamp 0a213be4...（class=standalone_ascendc），同指纹重测跳过重建。",
+  "baseline_ref": {
+    "e2e_throughput_median": 70.123,
+    "e2e_noise_pct": 11.04,
+    "op_median_us": 110.832,
+    "op_noise_band_pct": 5.0,
+    "target_median_us": 105.29,
+    "timing_direction": "lower",
+    "bench_lock": "input_len=128/output_len=32/num_prompts=48/batch_size=4/metric=output_throughput"
+  },
+  "mechanisms_remaining": [
+    "M2: gdn_qkvz 动态 tiling/标量开销削减",
+    "M3: gdn_beta_gate 极小 N=24 特例（收益绝对值小）",
+    "M1 复测：本轮编辑已上树，待生效门放行后精度+性能实测归因"
+  ],
+  "mechanisms_record_only": [
+    "M4: vllm 侧调用融合（跨仓改动，超出本轮单仓 patch 范围）"
+  ],
+  "next_steps": [
+    "run_test(kind=accuracy)：期望重建跳过→生效探针（新账命中 libcust_opapi.so）→对齐双腿→精度套件（cos_sim>=0.999 且 rel_p999<0.05 且 rel_max<0.15；error code 2=套件自爆）",
+    "run_test(kind=perf)：per-shape 看 gate_up/down_proj/o_proj/gdn_qkvz 应变化、gdn_beta_gate 持平；判定基准 median_us 110.832µs，达标 <=105.29µs（±5.0% 带内不可归因）",
+    "有收益→op.plan 收口机制清单→op.edit（args: op/edit_round/diff/variable，evidence 引 bound_verdict 与读数产物）；无收益或精度 fail→回退换机制或收口申报"
+  ],
+  "verdict_note": "advise=未到合入判定点：三道门禁均未走到裁决（精度/性能零实测，生效门阻塞已修复待复测）；非 approve（无实测背书）、非 reject（编译过、修复完备、单变量改动就绪）。converged=false=迭代未完，控制面继续等待而非判失败。"
+}

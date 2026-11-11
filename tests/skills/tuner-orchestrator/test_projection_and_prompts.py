@@ -1045,6 +1045,60 @@ def test_role_prompt_renders_proposable_actions(tmp_path):
     assert "REQUEST" in text  # 但要告诉它怎么取度量结果
 
 
+def test_eprime_segment_renders_the_distillation_face(tmp_path):
+    """E′ 段（segment="eprime"）的任务句与 skill 节换副面孔（v7 S3d）。
+
+    任务句蒸**证据**（结构判读蒸馏→``attribution.distill``），skill 节从
+    「按其微流程严格执行」翻成「G 段微流程参考、本段不执行」——同一角色
+    两段各自看到自己的活，谁也不会顺手把对面那份干了。
+    """
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    text = render_role(proj, "analyst", segment="eprime")
+    assert "结构判读蒸馏" in text
+    assert "attribution.distill" in text
+    assert "你的活是蒸馏不是判断" in text
+    assert "skill 参考（G 段微流程，本段不按它执行）" in text
+    assert "本段不执行" in text
+    # G 段的执行指令不进 E′ 段——微流程是 G 的判断面，不是 E′ 的执行清单
+    assert "按其微流程严格执行" not in text
+    assert "能力映射是硬要求" not in text
+
+
+def test_g_segment_prompt_face_is_unchanged_by_segmentation(tmp_path):
+    """缺省段（None）＝G 段：判断句与 skill 执行指令原样——分段不回染既有面。
+
+    ``attribution.distill`` 会出现在 G 段的可提案动作表里（相位动作表两段
+    共用）——已照录的容忍面：任务句导向已把两段分开，动作本身过 schema 门、
+    可审计；S4b-7 相位迁移时自然收口。
+    """
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    text = render_role(proj, "analyst")
+    # E′ 任务句不进 G 段——「轻量程序档已跑过」是 E′ 句独有片段；「结构判读
+    # 蒸馏」字样会经动作表里的 distill 描述出现（相位动作表两段共用，合法）
+    assert "轻量程序档已跑过" not in text
+    assert "判断瓶颈在哪" in text, "G 段判断句照旧开场"
+    assert "attribution.select" in text, "G 段判断面原样"
+    assert "按其微流程严格执行" in text
+    assert "能力映射是硬要求" in text
+
+
+def test_eprime_segment_falls_back_to_g_sentence_off_table(tmp_path):
+    """段键拼错的防御面：eprime 段打在没上 E′ 表的相位上，任务句回 G 句
+    而不是空任务或崩溃——回退不吞错，值得一眼看出（v1 只有 ATTRIBUTION
+    有 E′ 段）。"""
+    run_dir = make_run(
+        tmp_path,
+        baseline=BASELINE,
+        hotspots={"round": 1, "non_operator": False, "candidates": [SELECTED]},
+    )
+    proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1)
+    text = render_role(proj, "operator", segment="eprime")
+    assert "结构判读蒸馏" not in text, "E′ 句不上表即不渲染"
+    assert "对选中的那一个算子做调优" in text, "回退到 G 段任务句"
+
+
 def test_role_prompt_renders_denial_history(tmp_path):
     """被拒历史进角色提示词，供自纠。"""
     run_dir = make_run(tmp_path, baseline=BASELINE)
@@ -1207,6 +1261,115 @@ def test_attribution_prompt_pins_multi_source_ranking_and_lists_files(tmp_path):
     assert "不得单源排行" in TASK_BY_PHASE[pm.ATTRIBUTION]
     assert "零通信行" in ROLE_TASK_BY_PHASE[pm.ATTRIBUTION]
     assert "不得单源排行" in ROLE_TASK_BY_PHASE[pm.ATTRIBUTION]
+
+
+# ------------------------------------------- S3c E′ 共享先验进 G 的视野
+
+
+def _seed_neutral(run_dir: Path) -> None:
+    """经 :func:`distill.write_neutral` 落一份过门的中性文件——合成件不绕
+    写侧词表门（与真机脊柱同一落盘路径）。"""
+    from msagent.tuner_orchestrator.executors import distill
+
+    distill.write_neutral(
+        run_dir,
+        1,
+        {
+            "mode": "lightweight",
+            "top_n": [
+                {
+                    "name": "GroupedMatmul",
+                    "score_pct": 40.0,
+                    "evidence": [
+                        "decode_128·rank0_1_ascend_pt: AI_Core 占比 40.00%"
+                        "（op_shape_topn.csv 跨 shape 聚合：总耗时 400.0ms、"
+                        "调用 1000 次）"
+                    ],
+                },
+                {
+                    "name": "hcom_all_reduce_and_all_gather",
+                    "score_pct": 20.0,
+                    "evidence": [
+                        "decode_128·rank0_1_ascend_pt: 通信占比 20.00%"
+                        "（kernel_details.csv 通信行聚合：busy 1000.0ms）"
+                    ],
+                },
+            ],
+            "notes": ["披露一：方法面"],
+        },
+    )
+
+
+def test_neutral_prior_is_projected_and_rendered_for_attribution(tmp_path):
+    """S3c：E′ 共享先验进投影与交接/提案两形态提示词——先验读数、逐面证据
+    行、方法披露全渲染；「不是选型结论」的框与读数同场（共享先验不共享
+    判断权——框丢了，先验就会被当成答案）。"""
+    manifest = manifest_with(
+        {
+            "decode_128": {
+                "ok": True,
+                "parsed": True,
+                "missing": [],
+                "present": ["op_statistic.csv", "kernel_details.csv"],
+            }
+        }
+    )
+    run_dir = make_run(tmp_path, baseline=BASELINE, manifest=manifest)
+    _seed_neutral(run_dir)
+
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.hotspots_prior is not None
+    assert proj.hotspots_prior["mode"] == "lightweight"
+    assert proj.hotspots_prior["top_n"][0]["name"] == "GroupedMatmul"
+
+    for rendered in (
+        render_handoff(proj),
+        render_role(proj, "analyst"),
+    ):
+        assert "E′ 共享先验" in rendered
+        assert "不是选型结论" in rendered
+        assert "GroupedMatmul" in rendered
+        assert "hcom_all_reduce_and_all_gather" in rendered
+        # 证据行带来源（负载·rank 与账本文件）——判读者据此可回查原料
+        assert "op_shape_topn.csv" in rendered
+        assert "披露一：方法面" in rendered
+
+
+def test_neutral_prior_and_candidates_flow_coexist(tmp_path):
+    """双写期一致性：老 candidates 形态 ``hotspots.json`` 与新中性文件并存，
+    分源分义——selected/candidates 投影与渲染不受先验在场影响（既有消费者
+    零改动）。"""
+    run_dir = make_run(
+        tmp_path,
+        baseline=BASELINE,
+        hotspots={"candidates": [SELECTED]},
+    )
+    _seed_neutral(run_dir)
+
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.candidates_total == 1
+    assert proj.selected is not None and proj.selected["op"] == SELECTED["op"]
+    assert proj.hotspots_prior is not None
+
+    text = render_handoff(proj)
+    assert "本轮选中的算子" in text
+    assert "E′ 共享先验" in text, "selected 在场不挤掉先验节"
+
+
+def test_neutral_prior_absence_is_explicit_for_attribution_only(tmp_path):
+    """缺席说缺席（「显式列出而非省略」）：无中性文件的 run，归因提示词带
+    显式缺席行——AI 才知道先验本该在场、该回到原料自判；非归因相不渲染
+    该节（先验是归因相的共享证据）。"""
+    run_dir = make_run(tmp_path, baseline=BASELINE)
+
+    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    assert proj.hotspots_prior is None
+    text = render_handoff(proj)
+    assert "E′ 共享先验" in text
+    assert "无中性热点先验" in text
+
+    other = project(run_dir, phase=pm.REDEPLOY, round_no=1)
+    assert "E′ 共享先验" not in render_handoff(other)
 
 
 # ------------------------------------------- 真机反馈补齐的五类事实

@@ -1073,6 +1073,19 @@ def test_gate_requirements_cover_what_executors_refuse():
         "scope": "rank0 decode",
         "candidates": [{"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}],
         "non_operator": False,
+        # G 步判断记录三面（v7 S3c，attribution.analyze 必填）
+        "rationale": "瓶颈在算子面，demo 候选占首",
+        "expected_leverage_pct": 5.0,
+        "facts": ["op_shape_topn.csv 排行"],
+        # E′ 全量档蒸馏交付（v7 S3d，attribution.distill 必填）
+        "top_n": [
+            {
+                "name": "demo_op",
+                "score_pct": 13.3,
+                "evidence": ["decode_128·rank0_1_ascend_pt: op_shape_topn.csv 13.3%"],
+            }
+        ],
+        "notes": ["方法：合池 op_shape_topn.csv 与 kernel_details.csv"],
         "op": "demo_op",
         "dsl": "triton",
         "source_path": "/src/demo.py",

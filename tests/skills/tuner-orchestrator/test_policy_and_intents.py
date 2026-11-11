@@ -190,15 +190,18 @@ def test_catalogue_phase_scope_covers_where_handlers_plan_it():
     assert "def _baseline" in source  # 结构假设：规划器为模块级私有函数
 
 
-def test_proposable_actions_are_exactly_six():
-    """可提案动作恰好 6 个，且集中在真有多个合法下一步的阶段。
+def test_proposable_actions_are_exactly_seven():
+    """可提案动作恰好 7 个，且集中在真有多个合法下一步的阶段。
 
     数量本身是设计约束：可提案面越大，AI 能改动的东西越多，而度量主权要求基准、
     采集、精度、裁决一律不可提案。此用例在有人把度量类动作改成可提案时失败。
     终报不走提案（收口当刻由协调器内联确定性生成，方案 A）：report.final 退役后
     CLOSE 阶段无可提案动作，CLOSE 从阶段集合里消失。
+    v7 S3d 增第 7 个：``attribution.distill``（E′ 全量档蒸馏——相位动作表
+    两段共用，档别与指纹由控制面组）。
     """
-    assert len(ac.PROPOSABLE_ACTIONS) == 6, sorted(ac.PROPOSABLE_ACTIONS)
+    assert len(ac.PROPOSABLE_ACTIONS) == 7, sorted(ac.PROPOSABLE_ACTIONS)
+    assert "attribution.distill" in ac.PROPOSABLE_ACTIONS
     phases = {
         phase
         for name in ac.PROPOSABLE_ACTIONS
@@ -241,6 +244,7 @@ def test_proposable_whitelist_is_a_table_on_the_twelve_phase_axis():
         pm.PROFILE: (),
         pm.ATTRIBUTION: (
             "attribution.analyze",
+            "attribution.distill",
             "attribution.locate",
             "attribution.select",
         ),

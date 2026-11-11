@@ -23,7 +23,7 @@ from typing import Any
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases.model import Decision, PhaseState
 
-__all__ = ["IllegalTransition", "PhaseMachine"]
+__all__ = ["IllegalTransition", "PhaseMachine", "hangs_pre_round_shift", "rolls_round"]
 
 
 class IllegalTransition(RuntimeError):
@@ -35,6 +35,48 @@ class IllegalTransition(RuntimeError):
         )
         self.source = source
         self.target = target
+
+
+def rolls_round(source: str, target: str) -> bool:
+    """入：``source`` 迁移源阶段、``target`` 目标阶段。出：该迁移边是否递增轮号。
+
+    判据与 :meth:`PhaseMachine.advance` 的两处递增（DECIDE → PROFILE 宏循环
+    边界、OPERATOR_TUNING 拒绝回流换候选）**同表同源**：advance 改递增判据时
+    本谓词必须同改——它是「换轮事实」的单源投影，hook 挂点面另有
+    :func:`hangs_pre_round_shift`（两支谓词各守各的单一事实，见其 docstring）。
+    """
+    return (source == pm.DECIDE and target == pm.PROFILE) or (
+        source == pm.OPERATOR_TUNING and target == pm.ATTRIBUTION
+    )
+
+
+def hangs_pre_round_shift(source: str, target: str) -> bool:
+    """入：``source`` 迁移源阶段、``target`` 目标阶段。出：本迁移边是否挂
+    「轮转移前」维持 hook（v7 S3e；钉位 ①(c)：hook＝**事件锚定**、非 tick
+    槽位——DECIDE 判卷完成时 continue 与终局**两态皆挂**，加 OPERATOR_TUNING
+    拒绝回流换候选边）。
+
+    谓词＝出 DECIDE 的全部非 BLOCKED 边（continue＝→PROFILE、终局＝→ROLLBACK
+    /→CLOSE）∪ :func:`rolls_round`（换轮边族——DECIDE→PROFILE 与两支谓词都
+    命中，OT→ATTRIBUTION 经 rolls_round 带入）。三面唯一覆盖者（钉位原文）：
+    E2E 复采材料（Q 轮落 ``round-N/e2e/profiling/``，与 G 侧不同位、次轮
+    ATTRIBUTION tick 头读的是新轮目录）／REJECT 与 ROLLBACK 轮的 OT op-bench
+    材料（无 keep 则 post_keep 不点火）／终局轮末批材料（次轮 profile_tail
+    不存在）。BLOCKED 不挂：停车态归 resume 机制，解除回流程相位后本 hook
+    自会接管——挂了只会在 resume 时白蒸一次再被指纹门重用。
+
+    与 :func:`rolls_round` 的分野：那支是 advance 递增判据的同表投影（换轮
+    **事实**面），本支是 hook 挂点面——终局边不递增轮号但同样挂 hook（终局
+    轮的末批材料没有下一个 tick 头接手），故两支不合并、各自跟随自己的判据。
+
+    已知边界照录：objective 快速通道（S2e）从任意非 DECIDE 中间相位直进 CLOSE
+    （coordinator._tick 的 TARGET_REACHED 分支）不走本 hook——该通道须显式
+    user_goal 才活（缺省 dormant），且其判卷不在 DECIDE 边上；真机如遇
+    goal 声明 run 的直进收口末批材料搁浅，拓宽点在此。
+    """
+    return rolls_round(source, target) or (
+        source == pm.DECIDE and target != pm.BLOCKED
+    )
 
 
 def _now() -> str:
@@ -189,7 +231,8 @@ class PhaseMachine:
         predicate_inputs / blocked_reason）。出：无——就地更新阶段游标与历史，
         写 ``phase_decision`` 事件；目标非法抛 :class:`IllegalTransition`。
         副作用：DECIDE → PROFILE 与 OPERATOR_TUNING 拒绝回流 ATTRIBUTION 递增
-        轮号；进 BLOCKED 记来源阶段；停止类 reason 进 CLOSE 时镜像为
+        轮号（两条换轮边判据的单源投影见模块级 :func:`rolls_round`）；进
+        BLOCKED 记来源阶段；停止类 reason 进 CLOSE 时镜像为
         ``stop_reason``。
         """
         source = self.state.phase

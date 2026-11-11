@@ -52,6 +52,9 @@ SAMPLE_ARGS: dict[str, object] = {
     "scope": "rank0 decode",
     "candidates": [{"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}],
     "non_operator": False,
+    "rationale": "瓶颈在算子面，demo 候选占首",
+    "expected_leverage_pct": 5.0,
+    "facts": ["op_shape_topn.csv 排行"],
     "op": "demo_op",
     "dsl": "triton",
     "source_path": "/src/demo.py",
@@ -60,6 +63,14 @@ SAMPLE_ARGS: dict[str, object] = {
     "msopprof_args": ["--kernel-name", "demo_op"],
     "benchmark_command": ["python", "bench.py"],
     "work_dir": "/work/vllm-ascend",
+    "top_n": [
+        {
+            "name": "GroupedMatmul",
+            "score_pct": 40.0,
+            "evidence": ["decode_128·rank0: 通信占比 40.00%"],
+        }
+    ],
+    "notes": ["方法：合池 op_shape_topn.csv 与 kernel_details.csv"],
     "timing_regex": r"kernel_avg_us=([0-9.]+)",
     "bound": "MTE3",
     "evidence": ["aiv_mte3_ratio"],
@@ -652,6 +663,9 @@ def test_channel_holds_tasks_until_taken(run):
                     {"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}
                 ],
                 "non_operator": False,
+                "rationale": "瓶颈在算子面，demo 候选占首",
+                "expected_leverage_pct": 5.0,
+                "facts": ["op_shape_topn.csv 排行"],
             },
         },
         ["profile_manifest"],
@@ -688,6 +702,9 @@ def test_channel_tells_the_agent_not_to_run_it_itself(run):
                     {"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}
                 ],
                 "non_operator": False,
+                "rationale": "瓶颈在算子面，demo 候选占首",
+                "expected_leverage_pct": 5.0,
+                "facts": ["op_shape_topn.csv 排行"],
             },
         },
         ["profile_manifest"],

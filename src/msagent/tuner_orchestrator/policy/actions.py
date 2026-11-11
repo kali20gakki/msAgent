@@ -540,22 +540,63 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
     ),
     # ---- 可提案动作：集中在真有多个合法下一步的两个阶段 ----
     _m(
+        "attribution.distill",
+        klass="exploration",
+        proposable=True,
+        phases=(pm.ATTRIBUTION,),
+        runtime_min=4.0,
+        description=(
+            "E′ 全量档蒸馏（v7 S3d）：把本轮 profile 原料的结构判读蒸馏成域中立"
+            "热点中性文件 hotspots_neutral.json——top_n 每条 name／score_pct／"
+            "evidence（证据引用＝非空字符串列表：哪个负载·rank·哪份账本·占比"
+            "多少），零命中也给空列表（那是合法结论）。notes＝方法与边界披露"
+            "（读了哪些件、分母口径、哪些形态没读到）。"
+            "本动作产**共享先验不产判断**：不排序选型、不赋 dsl、不下「选哪个」"
+            "——排序与工具链判断归 G（attribution.analyze）。mode 与栈指纹由"
+            "控制面组（档别与「站在哪个栈上」是控制面的记账，不收自报）。"
+            "轻量程序档解析不出算子级摘要时脊柱会起本段会话；同 schema 双向"
+            "兜底——全量档失败退轻量档产出，相位不因此阻塞"
+        ),
+        # profile_manifest：蒸馏站在哪次采集上是先验的成立前提（截断名单与
+        # 窗口都在它里）——形式校验查引没引，不查引得对不对
+        evidence=("profile_manifest",),
+        # top_n/notes 是中性文件的两面：读数＋披露。notes 显式必填（schema 里
+        # 它可选——机器写的轻量档永远自带方法披露，LLM 档不能比程序档更黑箱）
+        args=("top_n", "notes"),
+    ),
+    _m(
         "attribution.analyze",
         klass="exploration",
         proposable=True,
         phases=(pm.ATTRIBUTION,),
         runtime_min=6.0,
         description=(
-            "落候选池（本阶段的交付物）并留一份分析范围的审计记录。"
+            "落候选池（本阶段的交付物）并留一份判断记录 attribution_plan.json"
+            "（v7 S3c G 步产物、S1-6 schema：判读理由／预计杠杆／依赖事实——"
+            "栈指纹由控制面组、候选由池镜像，判断面归你）。"
             "候选每项需 op / source / score_pct；status 由控制面置 pending。"
             "瓶颈非算子类时给空 candidates 并置 non_operator=true。"
+            "rationale＝为什么是这些候选、瓶颈形态是什么（判断不给理由等于"
+            "没判断）；expected_leverage_pct＝整份计划的预计杠杆%（无可对账"
+            "预期时给 0）；facts＝计划站在哪些证据事实上（与「E′ 共享先验」"
+            "对账的依据，逐条给）。"
             "源码定位与 shape 由后续 attribution.locate 补，选中由 attribution.select 标"
         ),
         evidence=("profile_manifest",),
         # **候选池是本动作的交付物**：locate/select 都是往里写回，没有建池的那一步
         # ATTRIBUTION 从干净起点走不通（真机验出）。non_operator 由 AT-2 消费，
         # 瓶颈非算子时据它路由到收尾，故必须显式给而不是默认为假。
-        args=("scope", "candidates", "non_operator"),
+        # rationale/expected_leverage_pct/facts（S3c）＝判断记录的三面，缺一
+        # 则 attribution_plan.json 过不了 S1-6 schema——「判断不给理由等于没判断」
+        # 是 schema 作者定的契约，此处只是把缺参挡在提案期（执行器仍按 schema 复验）。
+        args=(
+            "scope",
+            "candidates",
+            "non_operator",
+            "rationale",
+            "expected_leverage_pct",
+            "facts",
+        ),
     ),
     _m(
         "attribution.locate",

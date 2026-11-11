@@ -61,6 +61,9 @@ def test_propose_assembles_the_session_from_the_projection_and_spec(tmp_path):
                         {"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}
                     ],
                     "non_operator": False,
+                    "rationale": "瓶颈在算子面，demo 候选占首",
+                    "expected_leverage_pct": 5.0,
+                    "facts": ["op_shape_topn.csv 排行"],
                 },
             },
             list(ac.action("attribution.analyze").evidence_required),

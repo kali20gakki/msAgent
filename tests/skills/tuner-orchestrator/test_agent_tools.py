@@ -402,6 +402,9 @@ async def test_emit_intent_tool_accepts_a_valid_proposal(run):
                         {"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}
                     ],
                     "non_operator": False,
+                    "rationale": "瓶颈在算子面，demo 候选占首",
+                    "expected_leverage_pct": 5.0,
+                    "facts": ["op_shape_topn.csv 排行"],
                 },
             },
             "evidence": ["profile_manifest"],
@@ -953,6 +956,9 @@ def test_intent_counts_come_from_the_event_stream(run):
                     {"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}
                 ],
                 "non_operator": False,
+                "rationale": "瓶颈在算子面，demo 候选占首",
+                "expected_leverage_pct": 5.0,
+                "facts": ["op_shape_topn.csv 排行"],
             },
         },
         ["profile_manifest"],
@@ -1010,6 +1016,9 @@ async def test_control_plane_tools_are_reachable_through_the_real_run_tool(run):
                                 }
                             ],
                             "non_operator": False,
+                            "rationale": "瓶颈在算子面，demo 候选占首",
+                            "expected_leverage_pct": 5.0,
+                            "facts": ["op_shape_topn.csv 排行"],
                         },
                     },
                     "evidence": ["profile_manifest"],
@@ -1295,6 +1304,9 @@ def test_denied_is_counted_from_denial_events(run):
                     {"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}
                 ],
                 "non_operator": False,
+                "rationale": "瓶颈在算子面，demo 候选占首",
+                "expected_leverage_pct": 5.0,
+                "facts": ["op_shape_topn.csv 排行"],
             },
         },
     )  # 证据不齐
@@ -1308,6 +1320,9 @@ def test_denied_is_counted_from_denial_events(run):
                     {"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}
                 ],
                 "non_operator": False,
+                "rationale": "瓶颈在算子面，demo 候选占首",
+                "expected_leverage_pct": 5.0,
+                "facts": ["op_shape_topn.csv 排行"],
             },
         },
         ["profile_manifest"],

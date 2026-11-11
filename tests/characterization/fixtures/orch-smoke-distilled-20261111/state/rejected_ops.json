@@ -1,0 +1,22 @@
+{
+  "MatMulV2": {
+    "round": 1,
+    "reason": "reject_declared_negative"
+  },
+  "MatMulV3": {
+    "round": 2,
+    "reason": "reject_declared_negative"
+  },
+  "hcom_allReduce": {
+    "round": 3,
+    "reason": "reject_declared_negative"
+  },
+  "RecurrentGatedDeltaRule": {
+    "round": 5,
+    "reason": "reject_declared_negative"
+  },
+  "ConcatD": {
+    "round": 6,
+    "reason": "reject_e2e_final"
+  }
+}

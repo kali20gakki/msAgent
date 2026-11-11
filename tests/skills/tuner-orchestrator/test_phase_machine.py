@@ -12,7 +12,11 @@ from __future__ import annotations
 import pytest
 
 from msagent.tuner_orchestrator.phases import model as pm
-from msagent.tuner_orchestrator.phases.machine import IllegalTransition, PhaseMachine
+from msagent.tuner_orchestrator.phases.machine import (
+    IllegalTransition,
+    PhaseMachine,
+    hangs_pre_round_shift,
+)
 from msagent.tuner_orchestrator.phases.model import Decision, PhaseState
 
 # ---------------------------------------------------------------- 迁移表
@@ -63,6 +67,24 @@ def test_advance_rejects_illegal_transitions(source, target):
         with pytest.raises(IllegalTransition):
             machine.advance(decision)
         assert machine.phase == source, "非法迁移不得改变阶段"
+
+
+def test_pre_round_shift_hook_predicate_matches_the_ruling():
+    """S3e 钉位 ①(c)（事件锚定、非 tick 槽位）：「轮转移前」hook 挂在
+    DECIDE 判卷完成时（continue 与终局**两态皆挂**＝出 DECIDE 的全部非
+    BLOCKED 边）＋OT 拒绝回流换候选边；其余边一律不挂——含 OT→REDEPLOY
+    保底回桌阴性对照与全部 BLOCKED 停车边（停车态归 resume）。对全迁移表
+    穷举＝谓词判据漂移即翻红（表动用例自动跟随）。"""
+    for source, targets in sorted(pm.TRANSITIONS.items()):
+        for target in targets:
+            expected = (
+                source == pm.DECIDE and target != pm.BLOCKED
+            ) or (source == pm.OPERATOR_TUNING and target == pm.ATTRIBUTION)
+            got = hangs_pre_round_shift(source, target)
+            assert got is expected, (
+                f"{source} → {target} 期望挂点={expected}、实际 {got}"
+                "（钉位 ①(c)：DECIDE 非 BLOCKED 全出边＋OT 拒绝回流）"
+            )
 
 
 # ---------------------------------------------------------------- 关键迁移语义

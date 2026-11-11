@@ -1,22 +1,27 @@
-"""读时迁移链基架的自身测试（v7 S0-4，开发计划 §4.2 家法逐条）。
+"""读时迁移链的测试（v7 S0-4 基架 + S3f 首个真实迁移，开发计划 §4.2 家法逐条）。
 
 分层：
 
 - **probe 面**（``read_format_version``）：无戳＝0 / 有戳读数 / 坏戳响亮 /
   布尔版本溜不进整数检查；
-- **走链面**（``migrate_run_dir``）：家法 ② 记账三件套（备份/新戳/事件）；
-  家法 ④ 拒新读先判后走（一次都不动）；幂等（先备后改 + transform 幂等约束
-  的断点续跑语义）；链缺口拒绝；**v0 存量盘零写副作用**（走链前后盘面逐
-  字节不变——「每阶段不影响生产」的机器面承诺）；
-- **store 挂载面**：``StateStore.format_version`` 属性落位（probe-only，
-  S0 唯一生产触碰）；
-- **语料面**（家法 ③ 的 S0 现状＝恒等链）：每个 active 语料走链＝零改动。
-  真实迁移落位后，这里长出「迁移 → 断言游标/轮次/history/产物指针不变式」
-  的逐迁移用例（v1 双层 phase.json、v2 op_state 词表……届时逐件登记）。
+- **走链面·骨架**（``migrate_run_dir``，假链）：家法 ② 记账三件套（备份/
+  新戳/事件）；家法 ④ 拒新读先判后走（一次都不动）；幂等（先备后改 +
+  transform 幂等约束的断点续跑语义）；链缺口拒绝；**已到位盘零写副作用**
+  （重开 N 次也不落一个字节——宪法 #6「不影响生产」的机器面）；
+- **走链面·真实链**（S3f，``hotspots-shared-location``）：最高轮件搬 run 级
+  共享位、旧轮原样留档、在场守卫（共享位有件绝不覆盖）、空盘只落戳、
+  幂等重走零写；契约钉（迁移触碰面/目标位 ↔ executors.distill 字面量）；
+- **store 挂载面**（S3f 起装载点即走链）：开库即迁移＋迁移事件落本 run
+  事件流；再开零动作；更新盘在装载面熔断（NewerFormatError 向上传播）；
+- **语料面**（家法 ③）：每个 active 语料走真实链——**证据面逐字节不变**，
+  唯一新面＝版本戳＋（旧位有中性件的蒸馏件）v0 搬移面（最高轮搬共享位＋
+  先备后改，对照物 sha256 逐字节等同）；旧位无中性件的全保真档＝搬移面
+  空转。后续迁移落位时逐件登记各自的「不变式」用例（v1 双层 phase.json、
+  v2 op_state 词表……）。
 
-走链用例用假链（monkeypatch ``MIGRATIONS`` / ``FORMAT_VERSION``）：真实
-迁移一个还没有，但走链骨架的记账纪律必须现在就钉死——首个迁移落位时它
-不再改骨架、只登记新行。
+走链骨架用例用假链（monkeypatch ``MIGRATIONS`` / ``FORMAT_VERSION``）：骨架的
+记账纪律不依赖链上有几行——首个迁移落位（S3f）后假链用例原样守骨架，真实
+迁移的语义由真实链用例自己钉。
 """
 
 from __future__ import annotations
@@ -136,13 +141,14 @@ def _snapshot(run_dir: Path) -> dict[str, tuple[int, str]]:
     return out
 
 
-def test_identity_chain_writes_nothing(tmp_path):
-    """v0 盘 × 空链＝零写副作用（宪法 #6「不影响生产」的机器面）。"""
-    _stamp(tmp_path, 0, "pre-epoch")
+def test_current_version_disk_is_never_rewritten(tmp_path):
+    """已到位的盘（戳＝FORMAT_VERSION）再走链＝零写副作用（真实链面，宪法
+    #6「不影响生产」的机器面）：迁移后的 run 重开 N 次也不落一个字节。"""
+    _stamp(tmp_path, migration.FORMAT_VERSION, "current")
     (tmp_path / "round-1").mkdir()
     (tmp_path / "round-1" / "hotspots.json").write_text("{}", encoding="utf-8")
     before = _snapshot(tmp_path)
-    assert migration.migrate_run_dir(tmp_path) == 0
+    assert migration.migrate_run_dir(tmp_path) == migration.FORMAT_VERSION
     assert _snapshot(tmp_path) == before
 
 
@@ -242,30 +248,167 @@ def test_chain_untouched_files_not_backed_up(tmp_path, monkeypatch):
     assert backed == {"v0-only/touched.txt"}
 
 
-# ------------------------------------------------------- store 挂载面（probe）
+# ------------------------------------------------- 走链面·真实链（S3f v0→1）
 
 
-def test_store_mounts_probe_attribute(tmp_path):
-    """S0 唯一生产触碰：开库后挂 ``format_version``（无戳存量 run＝0）。
-    既有 store 行为零改——其余全部面由全量回归的 3245 用例守着。"""
-    store = StateStore(tmp_path / "run", "probe-mount")
-    try:
-        assert store.format_version == 0
-    finally:
-        store.close()
+def _legacy_neutral(run_dir: Path, round_no: int, op: str) -> None:
+    """出：run_dir 上摆一份 v0 形态的轮私有中性文件（S3b 落盘位）。内容过
+    词表门——迁移搬的是证据件，搬完还要能被读侧认。"""
+    from msagent.tuner_orchestrator.executors import distill
+
+    target = run_dir / f"round-{round_no}" / distill.NEUTRAL_NAME
+    target.parent.mkdir(parents=True, exist_ok=True)
+    composed = {
+        "mode": "lightweight",
+        "top_n": [{"name": op, "score_pct": 40.0, "evidence": ["hotspots.json"]}],
+        "notes": [],
+        "stack_fingerprint": {"round_no": round_no},
+    }
+    target.write_text(json.dumps(composed, ensure_ascii=False), encoding="utf-8")
 
 
-def test_store_probe_reads_stamped_run(tmp_path):
-    """有戳的盘开库读到戳版本（为 S3+ 走链入口预留的事实面）。"""
+def test_v0_walk_moves_the_highest_round_to_the_shared_seat(tmp_path):
+    """S3f 变换主面：最高轮件搬 run 级共享位（共享位持有一份现行先验）、
+    旧轮件原样留档（旧轮证据不因迁移消失）、先备后改（三个旧位件全有对照
+    物）、事件记账 from/to/搬运明细。"""
+    _legacy_neutral(tmp_path, 1, "RoundOneOp")
+    _legacy_neutral(tmp_path, 3, "RoundThreeOp")
+    _legacy_neutral(tmp_path, 2, "RoundTwoOp")
+    events: list[tuple[str, dict]] = []
+    result = migration.migrate_run_dir(
+        tmp_path, on_event=lambda t, p: events.append((t, p))
+    )
+
+    assert result == migration.FORMAT_VERSION
+    shared = tmp_path / "hotspots_neutral.json"
+    assert shared.is_file(), "共享位就绪（目标位＝executors.distill 的共享位常量）"
+    stored = json.loads(shared.read_text(encoding="utf-8"))
+    assert stored["top_n"][0]["name"] == "RoundThreeOp", "最高轮件＝现行先验"
+    assert (tmp_path / "round-1" / "hotspots_neutral.json").is_file(), "旧轮留档"
+    assert (tmp_path / "round-2" / "hotspots_neutral.json").is_file(), "旧轮留档"
+    assert not (tmp_path / "round-3" / "hotspots_neutral.json").exists(), "只搬最高轮"
+    # 备份：触碰面全量先备后改（搬移是 move，原件对照物只在备份里）
+    backup = tmp_path / "state" / "migration_backup" / "v0-hotspots-shared-location"
+    for rel in (
+        "round-1/hotspots_neutral.json",
+        "round-2/hotspots_neutral.json",
+        "round-3/hotspots_neutral.json",
+    ):
+        assert (backup / rel).is_file(), f"先备后改：{rel}"
+    # 记账：事件带 from/to/名字/备份位置/搬运明细
+    assert [t for t, _ in events] == [migration.MIGRATION_EVENT]
+    payload = events[0][1]
+    assert payload["from_version"] == 0
+    assert payload["to_version"] == 1
+    assert payload["name"] == "hotspots-shared-location"
+    assert payload["backup"] == "state/migration_backup/v0-hotspots-shared-location"
+    assert payload["moved"] == {
+        "from": "round-3/hotspots_neutral.json",
+        "to": "hotspots_neutral.json",
+        "round": 3,
+    }
+
+
+def test_v0_walk_with_shared_present_moves_nothing(tmp_path):
+    """在场守卫：run 级已有件（已迁移过／新代码已直写共享位）绝不搬绝不
+    覆盖——迁移不裁「哪份先验作数」，在场证据优先（幂等的另一半）。"""
+    _legacy_neutral(tmp_path, 2, "LegacyOp")
+    shared = tmp_path / "hotspots_neutral.json"
+    shared.write_text(
+        json.dumps({"mode": "full", "top_n": [], "notes": []}), encoding="utf-8"
+    )
+    before_shared = shared.read_bytes()
+    before_legacy = (tmp_path / "round-2" / "hotspots_neutral.json").read_bytes()
+
+    events: list[tuple[str, dict]] = []
+    assert migration.migrate_run_dir(
+        tmp_path, on_event=lambda t, p: events.append((t, p))
+    ) == migration.FORMAT_VERSION
+
+    assert shared.read_bytes() == before_shared, "在场证据不被迁移覆盖"
+    assert (
+        tmp_path / "round-2" / "hotspots_neutral.json"
+    ).read_bytes() == before_legacy, "旧位件原样留档"
+    assert events[0][1]["moved"] is None
+    assert events[0][1]["shared_present"] is True
+
+
+def test_v0_walk_on_empty_disk_stamps_only(tmp_path):
+    """空盘（无任何旧位件）＝合法输入：只落戳不搬件——迁移纪元里新建的 run
+    首开即走此分支（新代码直写共享位，旧位天生为空）。"""
+    events: list[tuple[str, dict]] = []
+    assert migration.migrate_run_dir(
+        tmp_path, on_event=lambda t, p: events.append((t, p))
+    ) == migration.FORMAT_VERSION
+    assert migration.read_format_version(tmp_path) == migration.FORMAT_VERSION
+    assert not (tmp_path / "hotspots_neutral.json").exists()
+    assert events[0][1]["moved"] is None
+    assert events[0][1]["shared_present"] is False
+
+
+def test_migrated_disk_rerun_writes_nothing(tmp_path):
+    """断点续跑安全（真实链幂等面）：走完链的盘再走＝零写副作用——中途断在
+    「已搬未落戳」的 run 重跑不重复搬（在场守卫）也不重复记账（已到位零动作）。"""
+    _legacy_neutral(tmp_path, 1, "Op")
+    assert migration.migrate_run_dir(tmp_path) == migration.FORMAT_VERSION
+    before = _snapshot(tmp_path)
+    assert migration.migrate_run_dir(tmp_path) == migration.FORMAT_VERSION
+    assert _snapshot(tmp_path) == before
+
+
+def test_migration_is_pinned_to_the_distill_contract():
+    """契约钉：迁移触碰面＝E′ 中性件的旧位 glob、目标位＝共享位常量——迁移
+    搬的正是 executors.distill 落的那个件。state 层不 import executors（层次
+    单向），两处字面量靠本钉锁一致；链上登记第二个迁移时本钉改拆包。"""
+    from msagent.tuner_orchestrator.executors import distill
+
+    (entry,) = migration.MIGRATIONS
+    assert entry.version == 0
+    assert entry.name == "hotspots-shared-location"
+    assert entry.touches == (f"round-*/{distill.NEUTRAL_NAME}",)
+    assert migration._NEUTRAL_SHARED_NAME == distill.NEUTRAL_NAME  # noqa: SLF001
+    assert migration._NEUTRAL_SHARED_NAME == distill.neutral_rel()
+
+
+# ------------------------------------------------- store 挂载面（S3f 装载点）
+
+
+def test_store_open_walks_the_chain_and_accounts(tmp_path):
+    """S3f 装载点（S0 注记的升级位）：开库即走链——无戳存量盘升到当前版，
+    迁移事件落进本 run 事件流（from/to/搬运明细）；再开零动作（已到位盘
+    不重复记账——事件数稳定为 1）。"""
     run_dir = tmp_path / "run"
-    store = StateStore(run_dir, "probe-stamped")
-    store.close()
-    _stamp(run_dir, 7, "future-shape")
-    store = StateStore(run_dir, "probe-stamped")
+    _legacy_neutral(run_dir, 1, "LegacyOp")
+    store = StateStore(run_dir, "walk-mount")
     try:
-        assert store.format_version == 7
+        assert store.format_version == migration.FORMAT_VERSION
+        assert (run_dir / "hotspots_neutral.json").is_file(), "装载即迁移：共享位就绪"
+        records = store.events(event_type=migration.MIGRATION_EVENT)
+        assert len(records) == 1
+        payload = records[0]["payload"]
+        assert payload["from_version"] == 0
+        assert payload["to_version"] == migration.FORMAT_VERSION
+        assert payload["name"] == "hotspots-shared-location"
+        assert payload["moved"]["from"] == "round-1/hotspots_neutral.json"
     finally:
         store.close()
+    store = StateStore(run_dir, "walk-mount")
+    try:
+        assert store.format_version == migration.FORMAT_VERSION
+        assert len(store.events(event_type=migration.MIGRATION_EVENT)) == 1
+    finally:
+        store.close()
+
+
+def test_store_open_refuses_newer_format_loudly(tmp_path):
+    """家法 ④ 装载面：开库＝全装载面（coordinator/CLI/MCP）的 chokepoint，
+    更新盘在此熔断——NewerFormatError 向上传播（本构建拒解读，无静默降级）。"""
+    run_dir = tmp_path / "run"
+    store = StateStore(run_dir, "first-open")
+    store.close()
+    _stamp(run_dir, migration.FORMAT_VERSION + 1, "from-the-future")
+    with pytest.raises(migration.NewerFormatError):
+        StateStore(run_dir, "refuse-newer")
 
 
 # ---------------------------------------------------------------- 语料面
@@ -279,13 +422,26 @@ def test_corpus_registry_consistent():
 @pytest.mark.parametrize(
     "fixture_dir", active_fixtures(), ids=[p.name for p in active_fixtures()]
 )
-def test_identity_migration_leaves_corpus_untouched(
+def test_real_chain_walks_the_corpus_evidence_intact(
     tmp_path, fixture_dir
 ):
-    """家法 ③ S0 面：每个语料走恒等链＝**零改动**。
+    """家法 ③（S3f 起钉真实链）：每个语料走 v0→1——**证据面逐字节不变**，
+    唯一合法新面＝版本戳＋v0 搬移面（旧位有轮私有中性件才有：最高轮搬
+    run 级共享位＋先备后改；两向都是「对照物」不是改写——共享位件与备份
+    件 sha256 都与走链前原件逐字节等同）。形态只认盘面事实推导（11-11
+    测试方案 v2：蒸馏件入仓、合成靶件让搬移面首次在语料级可验），不做
+    fixture 名字特判——名字约定属登记面，不进契约面：
 
-    在**拷贝**上跑（语料库只读纪律——未来迁移落位后本用例长成「迁移→断言
-    游标/轮次/history/产物指针不变式」，写面只许发生在拷贝上）。
+    * **空转形**（全保真档均系迁移纪元前的 v0 盘、旧位无中性件）：搬移
+      面空转＝S3f 迁移的设计常项，delta 只有版本戳；游标/轮次/history/
+      产物面全在快照里照读（on_event 不传＝事件流零触碰，迁移不洗账）。
+    * **搬移形**（orch-smoke 蒸馏件的 round-6 合成中性件）：delta 封闭
+      集合＝版本戳＋旧位删件＋备份对照物＋共享位新件；事件流/state/⑥e 轮
+      tuning_result 等其余证据面一个字节不改。
+
+    在**拷贝**上跑（语料库只读纪律——写面只许发生在拷贝上）。后续迁移
+    （v1 双层 phase.json、v2 op_state 词表……）落位时，各自的「改造什么/
+    保什么」不变式在此逐件登记。
 
     真语料级适配（S0-1 入库后）：copytree 走 :func:`_lp` 长路径前缀（语料
     深树成员名到 232 字符、超 MAX_PATH 处裸 copytree 当场 WinError 206）；
@@ -299,8 +455,66 @@ def test_identity_migration_leaves_corpus_untouched(
         before = _snapshot(work)
         result = migration.migrate_run_dir(work)
         after = _snapshot(work)
-        assert result == 0, "S0 恒等链：语料应为 v0 盘"
-        assert after == before, "恒等链不得改写语料盘面一个字节"
-        assert migration.read_format_version(work) == 0
+        assert result == migration.FORMAT_VERSION, "语料＝v0 存量盘，走链升到当前版"
+        delta = {
+            key
+            for key in set(before) | set(after)
+            if before.get(key) != after.get(key)
+        }
+        shared_rel = "hotspots_neutral.json"
+        assert shared_rel not in before, (
+            "语料预设：run 级共享位无件（在场守卫形态另由单测钉，语料面"
+            "只验无冲突形态）"
+        )
+        # 空转形/搬移形共用的盘面事实：旧位轮私有中性件（迁移纪元前的
+        # 真机档没有；蒸馏件带合成靶件）
+        legacy_rels = sorted(
+            rel
+            for rel in before
+            if rel.startswith("round-")
+            and rel.endswith("/hotspots_neutral.json")
+        )
+        move = migration.MIGRATIONS[0]
+        stamp_key = str(STAMP).replace("\\", "/")
+        expected = {stamp_key}
+        for rel in legacy_rels:
+            expected |= {
+                rel,
+                shared_rel,
+                f"{migration.backup_rel_dir(move).as_posix()}/{rel}",
+            }
+        assert delta == expected, (
+            "新面封闭集合：版本戳＋（旧位有中性件时）搬移三面——旧位件"
+            "删除、备份对照物、共享位新件；其余证据面一个字节不改"
+        )
+        backup_root = work / "state" / "migration_backup"
+        if not legacy_rels:
+            assert not (
+                work / shared_rel
+            ).exists(), "空转形成立（语料旧位无中性件）且走链未搬任何件"
+            assert not backup_root.exists(), "触碰面空转：备份目录不落"
+        else:
+            highest = max(
+                legacy_rels,
+                key=lambda rel: int(rel.split("/", 1)[0].removeprefix("round-")),
+            )
+            assert after[shared_rel] == before[highest], (
+                "最高轮件＝现行先验（move 语义：共享位与原件逐字节等同）"
+            )
+            backup_dir = work / migration.backup_rel_dir(move)
+            for rel in legacy_rels:
+                backup_file = backup_dir / rel
+                assert backup_file.is_file(), f"先备后改：{rel}"
+                backup_key = (
+                    str(backup_file.relative_to(work)).replace("\\", "/")
+                )
+                assert after[backup_key] == before[rel], (
+                    f"备份对照物 sha256 逐字节等同走链前原件：{rel}"
+                )
+                if rel == highest:
+                    assert rel not in after, "最高轮搬走＝move 不留副本"
+                else:
+                    assert after[rel] == before[rel], "非最高轮旧位件原样留档"
+        assert migration.read_format_version(work) == migration.FORMAT_VERSION
     finally:
         shutil.rmtree(_lp(work), ignore_errors=True)

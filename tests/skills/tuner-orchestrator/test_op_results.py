@@ -1447,6 +1447,16 @@ def run_proposal(func, run_dir, deps, params):
     return func(RunnerContext(task=task, run_dir=run_dir), deps)
 
 
+# G 步判断记录三面（v7 S3c）：analyze 契约的必填判断字段——缺一整提案拒收
+# （判断不给理由等于没判断）。本节归因用例验的是池子写读，不是判断面本身，
+# 合并一份共享值即可。
+JUDGMENT = {
+    "rationale": "瓶颈在算子面，demo 候选占首",
+    "expected_leverage_pct": 5.0,
+    "facts": ["op_shape_topn.csv 排行"],
+}
+
+
 def test_analyze_creates_the_candidate_pool_from_nothing(tmp_path):
     """``analyze`` 要能从零建出候选池——此前它只写审计用的 plan，池子没有产出方。
 
@@ -1461,6 +1471,7 @@ def test_analyze_creates_the_candidate_pool_from_nothing(tmp_path):
         run_dir,
         deps,
         {
+            **JUDGMENT,
             "scope": "rank0 decode",
             "non_operator": False,
             "candidates": [
@@ -1494,6 +1505,7 @@ def test_three_steps_compose_into_a_gate_passing_pool(tmp_path):
         run_dir,
         deps,
         {
+            **JUDGMENT,
             "scope": "rank0 decode",
             "non_operator": False,
             "candidates": [{"op": OP, "source": "vllm-ascend", "score_pct": 13.3}],
@@ -1531,6 +1543,7 @@ def test_analyze_merge_does_not_clobber_later_steps(tmp_path):
 
     run_dir, deps = attribution_run(tmp_path)
     base = {
+        **JUDGMENT,
         "scope": "rank0 decode",
         "non_operator": False,
         "candidates": [{"op": OP, "source": "vllm-ascend", "score_pct": 13.3}],
@@ -1579,7 +1592,7 @@ def test_non_operator_bottleneck_needs_no_candidates(tmp_path):
         proposal.analyze,
         run_dir,
         deps,
-        {"scope": "通信", "candidates": [], "non_operator": True},
+        {**JUDGMENT, "scope": "通信", "candidates": [], "non_operator": True},
     )
     assert result.ok, result.error
     pool = json.loads(
@@ -1643,6 +1656,7 @@ def test_select_records_the_toolchain(tmp_path):
         run_dir,
         deps,
         {
+            **JUDGMENT,
             "scope": "x",
             "non_operator": False,
             "candidates": [{"op": OP, "source": "vllm-ascend", "score_pct": 13.3}],
@@ -1668,6 +1682,7 @@ def _dual_source_pool(run_dir, deps):
         run_dir,
         deps,
         {
+            **JUDGMENT,
             "scope": "x",
             "non_operator": False,
             "candidates": [
@@ -1769,6 +1784,7 @@ def test_select_refuses_an_op_banned_by_the_readmission_archive(tmp_path):
         run_dir,
         deps,
         {
+            **JUDGMENT,
             "scope": "x",
             "non_operator": False,
             "candidates": [{"op": OP, "source": "vllm-ascend", "score_pct": 13.3}],
@@ -1801,6 +1817,7 @@ def test_select_allows_reselecting_an_exempted_rejection(tmp_path):
         run_dir,
         deps,
         {
+            **JUDGMENT,
             "scope": "x",
             "non_operator": False,
             "candidates": [{"op": OP, "source": "vllm-ascend", "score_pct": 13.3}],
@@ -3264,6 +3281,7 @@ def test_locate_requires_the_source_of_the_shapes(tmp_path):
         run_dir,
         deps,
         {
+            **JUDGMENT,
             "scope": "x",
             "non_operator": False,
             "candidates": [{"op": OP, "source": "vllm-ascend", "score_pct": 13.3}],

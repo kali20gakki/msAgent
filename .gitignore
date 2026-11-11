@@ -82,7 +82,13 @@ AGENT.md
 # 本地暂存的 commit 消息草稿（历史误进版本库，17 裁 untrack）
 .git-commit-msg.txt
 
-# characterization 语料库：冻结快照原样入库——rescue 全部误伤模式
-# （*.so / artifacts/ / *.log / lib/ / build/ 等在本仓根是构建垃圾，在语料
-#  里是 run 档原物；置于文件末行保证 last-match-wins 对目录与文件都生效）
-!tests/characterization/fixtures/**
+# characterization 语料库：两层纪律（测试用例方案 v2，2026-11-11）——
+# 全保真 GB 级真机快照不再入仓（用户直令「不允许推 GB 级测试用例文件」；
+# local-only 层仅持档机器在盘、缺席软跳），只有蒸馏薄切面
+# （*-distilled-* 目录）与 README 登记面随仓走。先禁后放两步：目录被
+# 排除后其内容不可再救（negation 对目录停走），故先放行 distilled 目录
+# 本体，再 rescue 其内容（*.log 等全局模式在蒸馏面若合法携带仍不误伤）。
+tests/characterization/fixtures/*
+!tests/characterization/fixtures/README.md
+!tests/characterization/fixtures/*-distilled-*/
+!tests/characterization/fixtures/*-distilled-*/**

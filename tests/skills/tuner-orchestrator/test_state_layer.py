@@ -26,6 +26,7 @@ from msagent.tuner_orchestrator.state.effective import (
     compare,
     fingerprint_dict,
 )
+from msagent.tuner_orchestrator.state import migration
 from msagent.tuner_orchestrator.state.reconcile import Reconciler
 from msagent.tuner_orchestrator.state.store import SCHEMA_VERSION, StateStore
 
@@ -39,6 +40,9 @@ def store(tmp_path: Path):
     """
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir()
+    # S3f：预走迁移链（on_event=None＝fixture 面，落戳不落事件）——本套件钉
+    # 事件机制本身，开库零事件保持原语义；「无戳首开走链」另钉专例。
+    migration.migrate_run_dir(run_dir)
     instance = StateStore(run_dir, "tuner-demo")
     instance.create_run(model="demo", intent={"mode": "full_loop"}, budget_minutes=480)
     yield instance
@@ -129,6 +133,29 @@ def test_events_filter_and_cursor(store):
     assert len(store.events(event_type="task_done")) == 2
     first = store.events(limit=1)[0]
     assert len(store.events(since_seq=first["seq"])) == 4
+
+
+def test_fresh_open_walks_migration_chain_once(tmp_path):
+    """S3f：无戳 run 目录首开走链——恰一笔 ``run_format_migrated``（空盘＝只落
+    戳不搬件），戳落盘；重开零动作（家法 ① 幂等：已到位的 run 重开 N 次零写
+    副作用）。store fixture 预走链规避此路径，此处是它的正面钉。"""
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    first = StateStore(run_dir, "tuner-demo")
+    rows = first.events()
+    assert [r["type"] for r in rows] == [migration.MIGRATION_EVENT]
+    payload = rows[0]["payload"]
+    assert payload["from_version"] == 0
+    assert payload["to_version"] == migration.FORMAT_VERSION
+    assert payload["name"] == migration.MIGRATIONS[0].name
+    assert payload["moved"] is None  # 空盘：搬件面无事发生，只落戳记账
+    assert (run_dir / "state" / "format_version.json").is_file()
+    first.close()
+
+    second = StateStore(run_dir, "tuner-demo")
+    assert second.events() == rows  # 重开不再走链、不落第二笔
+    assert second.format_version == migration.FORMAT_VERSION
+    second.close()
 
 
 def test_approval_flow(store):

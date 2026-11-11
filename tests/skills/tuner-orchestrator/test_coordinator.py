@@ -4458,6 +4458,617 @@ def test_agent_gets_the_role_prompt_for_the_phase(tmp_path):
         coordinator.close()
 
 
+# ------------------------------------- E′ 共享先验的 tick 头维持（v7 S3c）
+
+
+def _seed_profile_material(coordinator) -> None:
+    """出：协调器 run 的 round-1 摆一份可蒸馏的采集原料（最简真机形态）。"""
+    output = (
+        coordinator.run_dir
+        / "round-1"
+        / "profiling"
+        / "decode_128"
+        / "raw"
+        / "rank0_1_ascend_pt"
+        / "ASCEND_PROFILER_OUTPUT"
+    )
+    output.mkdir(parents=True)
+    (output / "op_shape_topn.csv").write_text(
+        "Name,Input Shapes,Count,Device Total Duration(us),Share(%),"
+        "Avg Duration(us)\n"
+        "GroupedMatmul,2x4096,1000,400000,40.000,400\n",
+        encoding="utf-8",
+    )
+
+
+def test_attribution_tick_maintains_the_neutral_prior(tmp_path):
+    """S3c：ATTRIBUTION tick 头维持 E′ 中性文件——先于 absorb/decide/调起，
+    首 tick 落件＋记账（rel/mode/top_n 数），G 会话的提示词带先验节；
+    同指纹后续 tick 零重蒸、不刷事件流（幂等 tick 不刷账）。"""
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        _seed_profile_material(coordinator)
+        coordinator.tick()
+
+        neutral = coordinator.run_dir / "hotspots_neutral.json"
+        assert neutral.is_file(), "tick 头落件——G 会话调起前先验已在盘"
+        events = coordinator.store.events(event_type="hotspots_neutral_distilled")
+        assert len(events) == 1
+        assert events[0]["payload"]["mode"] == "lightweight"
+        assert events[0]["payload"]["top_n"] == 1
+        assert events[0]["payload"]["rel"] == "hotspots_neutral.json", "S3f 共享位"
+        assert events[0]["payload"]["site"] == "profile_tail", "S3e 座名记账"
+
+        # G 会话提示词带先验节：读数与「不是选型结论」的框同场
+        assert runner.requests
+        prompt = runner.requests[0].prompt
+        assert "E′ 共享先验" in prompt
+        assert "GroupedMatmul" in prompt
+
+        # 幂等：同指纹第二 tick 不重蒸、不刷事件流
+        coordinator.tick()
+        assert len(coordinator.store.events(event_type="hotspots_neutral_distilled")) == 1
+    finally:
+        coordinator.close()
+
+
+def test_attribution_tick_without_material_stays_inert(tmp_path):
+    """降级契约（C4 同精神）：无采集材料的 run，E′ 维持动作零产物零事件、
+    ATTRIBUTION 交接行为与此前完全一致——缺席行仍进提示词（说缺席不静默）。"""
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        outcome = coordinator.tick()
+        assert outcome.stop_reason == "handoff"
+        assert not (coordinator.run_dir / "hotspots_neutral.json").exists()
+        assert not coordinator.store.events(event_type="hotspots_neutral_distilled")
+        assert "E′ 共享先验" in runner.requests[0].prompt
+        assert "无中性热点先验" in runner.requests[0].prompt
+    finally:
+        coordinator.close()
+
+
+def test_neutral_prior_failure_does_not_block_attribution(tmp_path, monkeypatch):
+    """fail-soft（auto_retire_failed 同款纪律）：E′ 维持动作抛异常只落
+    ``hotspots_neutral_failed`` 事件交人工，不拦 ATTRIBUTION 判定——先验是
+    共享先验不是前置门，G 步照走原料。"""
+    from msagent.tuner_orchestrator.executors import distill
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("词表门拒了蒸馏产物")
+
+    monkeypatch.setattr(distill, "refresh_neutral_detailed", _boom)
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        outcome = coordinator.tick()
+        assert outcome.stop_reason == "handoff", "维持失败不拦相位"
+        failed = coordinator.store.events(event_type="hotspots_neutral_failed")
+        assert len(failed) == 1
+        assert "词表门" in failed[0]["payload"]["error"]
+        assert failed[0]["payload"]["site"] == "profile_tail", "失败账也带座名"
+        assert not coordinator.store.events(event_type="hotspots_neutral_distilled")
+    finally:
+        coordinator.close()
+
+
+# ----------------------------------- S3d 入场谓词升全量档（E′ 端到端）
+
+
+def _seed_timeline_only_material(coordinator) -> None:
+    """出：round-1 摆一份轻量档解析不出的原料（时间线级形态：rank 目录
+    在场、无算子级 CSV）——distill_light 产 mode=lightweight 且 top_n 空，
+    入场谓词据此升全量档。"""
+    output = (
+        coordinator.run_dir
+        / "round-1"
+        / "profiling"
+        / "decode_128"
+        / "raw"
+        / "rank0_1_ascend_pt"
+        / "ASCEND_PROFILER_OUTPUT"
+    )
+    output.mkdir(parents=True)
+
+
+class EprimeDistillRunner(FakeRunner):
+    """首次调起（E′ 段）经通道提案蒸馏，后续调起（G 段）零提交。
+
+    FakeRunner 对每次调起重放同一份 submissions——升档场景里同一提案会被
+    G 段再放一遍（第二次执行同一蒸馏），账面就分不清哪段烧的。剧本按调起
+    序给，段与账才对得上。
+    """
+
+    def __call__(self, request):
+        from msagent.tuner_orchestrator.agents import registry as reg
+
+        if self.requests:
+            # 第二发起＝G 段：零提交（本用例只验 E′ 段的产出链）
+            self.requests.append(request)
+            return reg.AgentOutcome(
+                ok=True, turns=1, intents=0, accepted=0, denied=0, error="", last_message=""
+            )
+        answer = request.channel.emit(
+            "PROPOSE_ACTION",
+            {
+                "action_name": "attribution.distill",
+                "args": {
+                    "top_n": [
+                        {
+                            "name": "GroupedMatmul",
+                            "score_pct": 39.42,
+                            "evidence": [
+                                "decode_128·rank0_1_ascend_pt: "
+                                "trace_view.json 时间线聚合 39.42%"
+                            ],
+                        }
+                    ],
+                    "notes": [
+                        "方法：时间线级判读 trace_view.json，跨负载聚合",
+                        "分母＝整步墙钟；无算子级 CSV 的形态没读到",
+                    ],
+                },
+            },
+            ["profile_manifest"],
+        )
+        self.requests.append(request)
+        return reg.AgentOutcome(
+            ok=True,
+            turns=1,
+            intents=1,
+            accepted=1 if answer["accepted"] else 0,
+            denied=0 if answer["accepted"] else 1,
+            error="",
+            last_message="",
+        )
+
+
+def test_light_empty_escalates_to_the_eprime_consultation(tmp_path):
+    """S3d 入场谓词＋E′ 端到端（S3 收口门④）：轻量档解析不出算子级摘要
+    （mode=lightweight 且 top_n 空）→ 脊柱起 E′ 段 analyst 会话 → 经通道
+    提案 ``attribution.distill`` → 派发执行落盘 mode=full 中性文件（过
+    S1-6 词表门）→ 同 tick G 段在同一份先验上判读。"""
+    from msagent.tuner_orchestrator.state import schema
+
+    runner = EprimeDistillRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        _seed_timeline_only_material(coordinator)
+        coordinator.tick()
+
+        # 事件面：两段各一发、段键分家（E′ 先于 G——先验先于判断）
+        invoked = coordinator.store.events(event_type="agent_invoked")
+        assert [event["payload"]["segment"] for event in invoked] == [
+            "eprime",
+            "plan",
+        ]
+        assert invoked[0]["payload"]["role"] == "analyst", "E′ 段同角色"
+
+        # E′ 段提示词是蒸馏面：任务句蒸证据、经 attribution.distill 落盘
+        eprime_prompt = runner.requests[0].prompt
+        assert "结构判读蒸馏" in eprime_prompt
+        assert "attribution.distill" in eprime_prompt
+        assert "skill 参考（G 段微流程，本段不按它执行）" in eprime_prompt
+
+        # 提案被接纳并派发执行：中性文件翻 mode=full、过词表门（共享位）
+        neutral = coordinator.run_dir / "hotspots_neutral.json"
+        assert neutral.is_file()
+        stored = json.loads(neutral.read_text(encoding="utf-8"))
+        assert stored["mode"] == "full"
+        assert stored["top_n"][0]["name"] == "GroupedMatmul"
+        assert schema.validate_hotspots_neutral(
+            stored, path="hotspots_neutral.json"
+        ) == []
+        rows = coordinator.store.tasks_by_round(1)
+        assert any(row["kind"] == "attribution.distill" for row in rows)
+
+        # 记账：轻量档蒸馏事件在场（top_n 0——升档的事实基础）
+        distilled = coordinator.store.events(event_type="hotspots_neutral_distilled")
+        assert distilled and distilled[0]["payload"]["top_n"] == 0
+
+        # G 段提示词带同一份先验：读数在场、判断在其上
+        g_prompt = runner.requests[1].prompt
+        assert "E′ 共享先验" in g_prompt
+        assert "GroupedMatmul" in g_prompt
+        assert "轻量程序档已跑过" not in g_prompt, "G 段是判断句不是蒸馏句"
+    finally:
+        coordinator.close()
+
+
+def test_parseable_material_skips_the_eprime_session(tmp_path):
+    """轻量档解析得出算子级摘要（top_n 非空）→ 不升全量档：程序档够用
+    就不烧 analyst 那一发。"""
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        _seed_profile_material(coordinator)
+        coordinator.tick()
+        invoked = coordinator.store.events(event_type="agent_invoked")
+        assert [event["payload"]["segment"] for event in invoked] == ["plan"]
+    finally:
+        coordinator.close()
+
+
+def test_full_tier_prior_needs_no_reconsultation(tmp_path):
+    """新鲜 mode=full 先验 → 谓词不再起 E′：指纹幂等跨两档——同一栈上
+    全量档已给过意见就不再重咨询（reuse 不记账）。"""
+    from msagent.tuner_orchestrator.executors import distill
+
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        _seed_profile_material(coordinator)
+        distill.write_neutral(
+            coordinator.run_dir,
+            1,
+            {
+                "mode": "full",
+                "top_n": [
+                    {
+                        "name": "GroupedMatmul",
+                        "score_pct": 40.0,
+                        "evidence": [
+                            "decode_128·rank0_1_ascend_pt: op_shape_topn.csv 40%"
+                        ],
+                    }
+                ],
+                "notes": ["方法：时间线级判读"],
+            },
+        )
+        coordinator.tick()
+        invoked = coordinator.store.events(event_type="agent_invoked")
+        assert [event["payload"]["segment"] for event in invoked] == ["plan"]
+        assert coordinator.store.events(event_type="hotspots_neutral_distilled") == []
+        assert "GroupedMatmul" in runner.requests[0].prompt, "G 在全量档先验上判读"
+    finally:
+        coordinator.close()
+
+
+def test_failed_consultation_retries_next_resume(tmp_path):
+    """E′ 会话没产出去（零 intent）→ 轻量档空产物维持在场、下一 resume
+    谓词再起 E′——与 G 会话的重试节奏同拍（resume 之间有人看交接面）。"""
+    from msagent.tuner_orchestrator.executors import distill
+
+    runner = FakeRunner()  # 零提交：两段都空手
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        _seed_timeline_only_material(coordinator)
+        coordinator.tick()
+        coordinator.tick()
+        invoked = coordinator.store.events(event_type="agent_invoked")
+        assert [event["payload"]["segment"] for event in invoked] == [
+            "eprime",
+            "plan",
+            "eprime",
+            "plan",
+        ]
+        # 全量档从未落件：轻量档空产物是唯一在场证据（在场与可读分家）
+        stored = distill.read_neutral(coordinator.run_dir, 1)
+        assert stored is not None
+        assert stored["mode"] == "lightweight"
+        assert stored["top_n"] == []
+    finally:
+        coordinator.close()
+
+
+# ----------------- S3e 挂点 lattice：KEEP 后／轮转移前（第 2/3 处接线）
+
+
+def _seed_keep_verdict(coordinator) -> None:
+    """出：DECIDE 判 keep 的盘面——``state/verdict-1.json`` 裁 keep，且
+    decide.evaluate 已由当前代码完成（store 成功行）。_decide 由此派
+    keep.execute（派发条件 test_keep.py 已钉；此处钉的是 tick 内的挂点）。"""
+    state = coordinator.run_dir / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "verdict-1.json").write_text(
+        json.dumps(
+            {"action": "keep", "round_directive": {"directive": "keep"}}
+        ),
+        encoding="utf-8",
+    )
+    coordinator.store.insert_task(
+        {
+            "task_id": "decide-eval-done",
+            "kind": "decide.evaluate",
+            "phase": pm.DECIDE,
+            "round_no": 1,
+            "state": "succeeded",
+            "idempotency_key": "decide-eval-done",
+        }
+    )
+
+
+def test_post_keep_hook_maintains_the_neutral_prior(tmp_path):
+    """S3e 挂点第 2 处（post_keep）：keep 物化当 tick 刷新中性先验——事件带
+    site=post_keep／phase=DECIDE。挂点语义＝「keep 刚物化」而非「每个 DECIDE
+    tick」：keep 已物化后的纯判定 tick（零派活）hook 不重入，同指纹零重蒸
+    账不重落。keep 的 git 机械不在此验（test_keep.py 自有全链的面）——本钉
+    锚挂点接线，keep.execute 按假的成功收口。"""
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        coordinator.machine.state.phase = pm.DECIDE
+        _seed_profile_material(coordinator)
+        _seed_keep_verdict(coordinator)
+        coordinator.registry.register(
+            "keep.execute", lambda ctx: {"status": "succeeded"}
+        )
+
+        outcome = coordinator.tick()
+        assert outcome.tasks, "keep.execute 本 tick 派发执行"
+        distilled = coordinator.store.events(event_type="hotspots_neutral_distilled")
+        assert distilled, "树转正＝材料边界，挂点刷了中性先验"
+        assert distilled[-1]["payload"]["site"] == "post_keep"
+        assert distilled[-1]["phase"] == pm.DECIDE
+
+        # 「keep 刚物化」不是「每个 DECIDE tick」：判定面无活可派
+        #（decide.evaluate／keep.execute 都已由当前代码完成）→ hook 不重入；
+        # 指纹门幂等，账面不重落
+        coordinator.tick()
+        assert len(coordinator.store.events(event_type="hotspots_neutral_distilled")) == 1
+    finally:
+        coordinator.close()
+
+
+def test_post_keep_hook_never_escalates(tmp_path):
+    """升档权只在 ATTRIBUTION 座：post_keep 刷出轻量零摘要（mode=lightweight
+    且 top_n 空——S3d 里同形态在 ATTRIBUTION 座会起 E′ 会话）也零调起——边界
+    座只刷先验，升档由下一个 E′ 座接手，analyst 会话不进程序相位。"""
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        coordinator.machine.state.phase = pm.DECIDE
+        _seed_timeline_only_material(coordinator)
+        _seed_keep_verdict(coordinator)
+        coordinator.registry.register(
+            "keep.execute", lambda ctx: {"status": "succeeded"}
+        )
+        coordinator.tick()
+        distilled = coordinator.store.events(event_type="hotspots_neutral_distilled")
+        assert distilled and distilled[-1]["payload"]["top_n"] == 0
+        assert distilled[-1]["payload"]["site"] == "post_keep"
+        assert runner.requests == [], "零摘要也不起 E′——边界座无升档权"
+    finally:
+        coordinator.close()
+
+
+def test_post_keep_hook_stays_inert_until_keep_materializes(tmp_path):
+    """挂点判据的另一半：keep.execute 没落成功行（树没转正）的 DECIDE tick
+    派了活也不蒸——材料边界没到，维持动作不被派活噪声触发。"""
+    runner = FakeRunner()
+    coordinator = agent_coordinator(tmp_path, runner)
+    try:
+        coordinator.machine.state.phase = pm.DECIDE
+        _seed_profile_material(coordinator)
+        _seed_keep_verdict(coordinator)
+        coordinator.registry.register(
+            "keep.execute", lambda ctx: {"status": "failed", "error": "树未转正"}
+        )
+        outcome = coordinator.tick()
+        assert outcome.tasks, "派发了、但 keep 没物化"
+        assert not coordinator.store.events(event_type="hotspots_neutral_distilled")
+    finally:
+        coordinator.close()
+
+
+def test_pre_round_shift_hook_maintains_the_old_round_prior(tmp_path):
+    """S3e 挂点第 3 处（pre_round_shift）：换轮边推进前维持**旧轮**先验——事件
+    site=pre_round_shift、rel 落旧轮位置，迁移照走、轮号翻页。换候选边
+    （OT→ATTRIBUTION）的新轮不走 PROFILE，共享先验是它唯一的结构先验来源。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _seed_profile_material(coordinator)
+        coordinator.artifacts.write_json(
+            "round-1/hotspots.json",
+            _hotspots_with_selected(),
+            type_="hotspots",
+            round_no=1,
+        )
+        outcome = coordinator._apply_decision(  # noqa: SLF001
+            TickOutcome(phase=pm.OPERATOR_TUNING, round_no=1),
+            pm.Decision(
+                target=pm.ATTRIBUTION,
+                reason=pm.ExitReason.REJECT_BELOW_THRESHOLD,
+            ),
+            pm.OPERATOR_TUNING,
+        )
+        assert outcome.transition == f"{pm.OPERATOR_TUNING} → {pm.ATTRIBUTION}"
+        assert coordinator.machine.round_no == 2, "换轮边：轮号已翻页"
+        distilled = coordinator.store.events(event_type="hotspots_neutral_distilled")
+        assert distilled, "推进前刷了中性先验"
+        assert distilled[-1]["payload"]["site"] == "pre_round_shift"
+        assert distilled[-1]["payload"]["rel"] == "hotspots_neutral.json", "S3f 共享位"
+        assert distilled[-1]["phase"] == pm.OPERATOR_TUNING
+    finally:
+        coordinator.close()
+
+
+def test_round_shift_writes_both_ledgers_consistently(tmp_path):
+    """S3 收口门「双写一致性」钉：同一次换轮迁移两条账本并行落、分名并存
+    互不替代（S1-6 分野）——候选账本 carry 进新轮轮私有位（round-2/
+    hotspots.json，既有消费者零改动）、中性先验进 run 级共享位
+    （hotspots_neutral.json，蒸自**旧轮**材料）；旧轮两件原样留档。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _seed_profile_material(coordinator)
+        coordinator.artifacts.write_json(
+            "round-1/hotspots.json",
+            _hotspots_with_selected("GroupedMatmul"),
+            type_="hotspots",
+            round_no=1,
+        )
+        before_old = (
+            coordinator.run_dir / "round-1" / "hotspots.json"
+        ).read_bytes()
+        outcome = coordinator._apply_decision(  # noqa: SLF001
+            TickOutcome(phase=pm.OPERATOR_TUNING, round_no=1),
+            pm.Decision(
+                target=pm.ATTRIBUTION,
+                reason=pm.ExitReason.REJECT_BELOW_THRESHOLD,
+            ),
+            pm.OPERATOR_TUNING,
+        )
+        assert outcome.transition
+        assert coordinator.machine.round_no == 2
+        # 账本面：carry 进新轮轮私有位（杠下拒＝under_threshold 非判死、
+        # pending 原样照搬——既有消费者零改动）
+        new_ledger = json.loads(
+            (coordinator.run_dir / "round-2" / "hotspots.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        by_op = {item["op"]: item for item in new_ledger["candidates"]}
+        assert by_op["GroupedMatmul"]["status"] == "under_threshold"
+        assert by_op["other.op"]["status"] == "pending"
+        assert (
+            coordinator.run_dir / "round-1" / "hotspots.json"
+        ).read_bytes() == before_old, "旧轮账本原样留档"
+        # 先验面：run 级共享位在场、蒸自旧轮（指纹记旧轮）、不占轮私有名
+        neutral = coordinator.run_dir / "hotspots_neutral.json"
+        assert neutral.is_file(), "共享位与轮私有账本分名并存"
+        stored = json.loads(neutral.read_text(encoding="utf-8"))
+        assert stored["stack_fingerprint"]["round_no"] == 1, "先验蒸自旧轮材料"
+        assert not (
+            coordinator.run_dir / "round-2" / "hotspots_neutral.json"
+        ).exists(), "写侧只写共享位，不落轮私有旧位"
+    finally:
+        coordinator.close()
+
+
+def test_non_rolling_edges_do_not_maintain(tmp_path):
+    """第 3 处的判据＝换轮边（machine.rolls_round 单源）：非换轮迁移不刷——
+    轮号不动的边界没有「新轮无先验」问题。OT→REDEPLOY 的保底回桌迁移不碰
+    判据材料（predicate_inputs 缺席＝迁移照走、处置只记账），正适合当阴性
+    对照：同一相位、同样材料在场，只是边不换轮。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        _seed_profile_material(coordinator)
+        outcome = coordinator._apply_decision(  # noqa: SLF001
+            TickOutcome(phase=pm.OPERATOR_TUNING, round_no=1),
+            pm.Decision(
+                target=pm.REDEPLOY,
+                reason=pm.ExitReason.ESCORT_FINAL_REVIEW,
+            ),
+            pm.OPERATOR_TUNING,
+        )
+        assert outcome.transition, "非换轮迁移照走"
+        assert coordinator.machine.round_no == 1, "轮号不动"
+        assert not coordinator.store.events(event_type="hotspots_neutral_distilled")
+    finally:
+        coordinator.close()
+
+
+def test_decide_continue_edge_maintains_before_the_shift(tmp_path):
+    """S3e 钉位 ①(c) 拓宽面 1/3：DECIDE 判卷 continue（→PROFILE、宏循环
+    边）挂轮转移前 hook——挂点在 advance 之前＝事件账取旧轮、材料基线旧轮、
+    迁移后轮号翻页。此前该边经 rolls_round 已挂，本钉守拓宽后的行为不回退
+    （谓词改道单源 hangs_pre_round_shift）。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.DECIDE
+        _seed_profile_material(coordinator)
+        outcome = coordinator._apply_decision(  # noqa: SLF001
+            TickOutcome(phase=pm.DECIDE, round_no=1),
+            pm.Decision(target=pm.PROFILE, reason=pm.ExitReason.KEEP_CONTINUE),
+            pm.DECIDE,
+        )
+        assert outcome.transition == f"{pm.DECIDE} → {pm.PROFILE}"
+        assert coordinator.machine.round_no == 2, "continue 边：宏循环翻页"
+        distilled = coordinator.store.events(event_type="hotspots_neutral_distilled")
+        assert distilled, "判卷完成推进前刷了中性先验"
+        assert distilled[-1]["payload"]["site"] == "pre_round_shift"
+        assert distilled[-1]["payload"]["rel"] == "hotspots_neutral.json", "S3f 共享位"
+        assert distilled[-1]["phase"] == pm.DECIDE
+        assert distilled[-1]["round_no"] == 1, "材料基线取旧轮（转移前语义）"
+    finally:
+        coordinator.close()
+
+
+def test_decide_rollback_edge_maintains_without_rolling(tmp_path):
+    """S3e 钉位 ①(c) 拓宽面 2/3：DECIDE 判卷判回退（→ROLLBACK）挂 hook——
+    ROLLBACK 轮的 OT op-bench 材料是三面唯一覆盖者之一（无 keep 则 post_keep
+    不点火、回退轮之后才轮到 ROLLBACK→DECIDE 重判）。回退边不翻轮号，「旧轮」
+    语义天然成立；无 qualified_snapshot.json 即非 ESCORT 轮，护送终审处置
+    （_finalize_escort_rejection）不该被触发。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.DECIDE
+        _seed_profile_material(coordinator)
+        outcome = coordinator._apply_decision(  # noqa: SLF001
+            TickOutcome(phase=pm.DECIDE, round_no=1),
+            pm.Decision(
+                target=pm.ROLLBACK, reason=pm.ExitReason.ROLLBACK_CONTINUE
+            ),
+            pm.DECIDE,
+        )
+        assert outcome.transition == f"{pm.DECIDE} → {pm.ROLLBACK}"
+        assert coordinator.machine.round_no == 1, "回退边不翻页"
+        distilled = coordinator.store.events(event_type="hotspots_neutral_distilled")
+        assert distilled, "回退边推进前刷了中性先验"
+        assert distilled[-1]["payload"]["site"] == "pre_round_shift"
+        assert distilled[-1]["phase"] == pm.DECIDE
+    finally:
+        coordinator.close()
+
+
+def test_decide_close_edge_maintains_the_final_round(tmp_path):
+    """S3e 钉位 ①(c) 拓宽面 3/3：DECIDE 判卷终局（→CLOSE）挂 hook——终局轮
+    末批材料没有下一个 profile_tail 接手，不在此刷就永久搁浅（本挂点是其
+    唯一覆盖者）。挂点在 advance 与收口动作（终报/停服/auto retire）之前，
+    维持失败不拦收口（fail-soft 已保）。收口照走＝stop_reason=closed。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.DECIDE
+        _seed_profile_material(coordinator)
+        outcome = coordinator._apply_decision(  # noqa: SLF001
+            TickOutcome(phase=pm.DECIDE, round_no=1),
+            pm.Decision(
+                target=pm.CLOSE, reason=pm.ExitReason.STOP_MAX_ROUNDS
+            ),
+            pm.DECIDE,
+        )
+        assert outcome.stop_reason == "closed", "维持不拦收口"
+        assert coordinator.machine.is_terminal
+        assert coordinator.machine.round_no == 1, "终局边不翻页"
+        distilled = coordinator.store.events(event_type="hotspots_neutral_distilled")
+        assert distilled, "终局轮末批材料推进前刷了中性先验"
+        assert distilled[-1]["payload"]["site"] == "pre_round_shift"
+        assert distilled[-1]["phase"] == pm.DECIDE
+        assert distilled[-1]["round_no"] == 1, "终局轮＝最后一个旧轮"
+    finally:
+        coordinator.close()
+
+
+def test_decide_blocked_edge_does_not_maintain(tmp_path):
+    """拓宽的另一半阴性对照：DECIDE→BLOCKED 不挂——停车态归 resume 机制，
+    解除回流程相位后 hook 自会接管，挂了只会在 resume 时白蒸一次再被指纹门
+    重用（钉位原文照录）。停车照走＝stop_reason=blocked。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator.machine.state.phase = pm.DECIDE
+        _seed_profile_material(coordinator)
+        outcome = coordinator._apply_decision(  # noqa: SLF001
+            TickOutcome(phase=pm.DECIDE, round_no=1),
+            pm.Decision(
+                target=pm.BLOCKED,
+                reason="needs_review",
+                blocked_reason="BLOCKED_RECONCILE",
+            ),
+            pm.DECIDE,
+        )
+        assert outcome.stop_reason == "blocked", "停车照走"
+        assert coordinator.machine.is_blocked
+        assert not coordinator.store.events(event_type="hotspots_neutral_distilled"), (
+            "BLOCKED 出边不挂 hook——resume 解除后由流程相位挂点接管"
+        )
+    finally:
+        coordinator.close()
+
+
 def test_agent_proposals_go_through_the_gate(tmp_path):
     """提案经门禁：不可提案的动作被软拒绝，不会变成任务。
 
@@ -4494,6 +5105,9 @@ def test_accepted_proposal_is_dispatched_like_any_other_task(tmp_path):
                             }
                         ],
                         "non_operator": False,
+                        "rationale": "瓶颈在算子面，demo 候选占首",
+                        "expected_leverage_pct": 5.0,
+                        "facts": ["op_shape_topn.csv 排行"],
                     },
                 },
                 ["profile_manifest"],
@@ -4855,6 +5469,9 @@ def test_agent_run_is_recorded_for_audit(tmp_path):
                             }
                         ],
                         "non_operator": False,
+                        "rationale": "瓶颈在算子面，demo 候选占首",
+                        "expected_leverage_pct": 5.0,
+                        "facts": ["op_shape_topn.csv 排行"],
                     },
                 },
                 ["profile_manifest"],

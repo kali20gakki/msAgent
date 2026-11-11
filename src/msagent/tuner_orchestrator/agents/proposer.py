@@ -110,6 +110,7 @@ class SessionProposer:
         artifacts: Any | None,
         runner: "AgentRunner",
         run_test_budget: int | None = None,
+        task_segment: str | None = None,
     ) -> None:
         self._role = role
         self._phase = phase
@@ -121,6 +122,10 @@ class SessionProposer:
         self._artifacts = artifacts
         self._runner = runner
         self._run_test_budget = run_test_budget
+        # 调起段（v7 S3d）：同相位同角色、段不同任务句——"eprime"＝E′ 蒸馏段
+        # （产共享先验）、None＝G 段（产判断）。门与账不分段（都在脊柱），
+        # 分的只是提示词的任务面
+        self._task_segment = task_segment
 
     def propose(
         self, projection: "StateProjection", spec: InvocationSpec
@@ -215,7 +220,7 @@ class SessionProposer:
             role=self._role,
             phase=self._phase,
             round_no=self._round_no,
-            prompt=render_role(projection, self._role),
+            prompt=render_role(projection, self._role, segment=self._task_segment),
             run_dir=self._run_dir,
             channel=channel,
             reader=channel.reader,

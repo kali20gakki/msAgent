@@ -3654,6 +3654,147 @@ def test_rollback_clears_the_half_applied_marker(tmp_path):
     ), "恢复成功后标记必须清除"
 
 
+# ----------------------------- ATTRIBUTION 提案执行器（v7 S3c G 步判断记录）
+
+_JUDGMENT_ARGS = {
+    "scope": "rank0 decode",
+    "rationale": "瓶颈在算子面，GroupedMatmul 占首、通信次之",
+    "expected_leverage_pct": 5.0,
+    "facts": ["op_shape_topn.csv: GroupedMatmul 40%", "kernel_details.csv: hcom 20%"],
+}
+
+
+def _analyze_args(**overrides):
+    """出：一份带判断三面的最小合法 analyze 参数（覆盖项就地替换）。"""
+    args = {
+        "candidates": [{"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}],
+        "non_operator": False,
+        **_JUDGMENT_ARGS,
+    }
+    args.update(overrides)
+    return args
+
+
+def test_analyze_writes_the_g_plan_record(tmp_path):
+    """S3c：analyze 落池同时落 G 步判断记录 attribution_plan.json——过 S1-6
+    schema、栈指纹由 distill 单源组、候选由池镜像、老 scope/drill_down 折进
+    facts 首部（审计信息不丢档）。"""
+    from msagent.tuner_orchestrator.executors import distill, proposal
+    from msagent.tuner_orchestrator.state import schema
+
+    deps = make_deps(tmp_path)
+    result = proposal.analyze(
+        make_context("attribution.analyze", _analyze_args(drill_down="rank0")),
+        deps,
+    )
+    assert result.ok, result.error
+
+    plan = json.loads(
+        (deps.run_dir / "round-1" / "attribution_plan.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert schema.validate_attribution_plan(
+        plan, path="round-1/attribution_plan.json"
+    ) == []
+    # 栈指纹＝distill 单源（「栈变了计划就该重派生」的对账面）
+    assert plan["stack_fingerprint"] == distill.stack_fingerprint(deps.run_dir, 1)
+    # 候选镜像自池
+    assert plan["candidates"] == [
+        {"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}
+    ]
+    # 判断三面来自提案
+    assert plan["rationale"] == _JUDGMENT_ARGS["rationale"]
+    assert plan["expected_leverage_pct"] == 5.0
+    assert plan["facts"][0] == "scope: rank0 decode"
+    assert plan["facts"][1] == "drill_down: rank0"
+    assert plan["facts"][2:] == _JUDGMENT_ARGS["facts"]
+    # 池照落（双写一致性：老 candidates 形态与判断记录并存）
+    pool = json.loads(
+        (deps.run_dir / "round-1" / "hotspots.json").read_text(encoding="utf-8")
+    )
+    assert pool["candidates"][0]["op"] == "demo_op"
+
+
+def test_analyze_without_judgment_fields_writes_nothing(tmp_path):
+    """判断面缺件＝整提案拒收（池也不写）——「判断不给理由等于没判断」是
+    S1-6 schema 的契约；拒文点名判断记录与三面字段，照着改即可重提。"""
+    from msagent.tuner_orchestrator.executors import proposal
+
+    deps = make_deps(tmp_path)
+    result = proposal.analyze(
+        make_context(
+            "attribution.analyze",
+            {
+                "candidates": [
+                    {"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}
+                ],
+                "non_operator": False,
+            },
+        ),
+        deps,
+    )
+    assert result.status == "failed"
+    assert "判断记录" in (result.error or "")
+    assert "rationale" in (result.error or "")
+    assert not (deps.run_dir / "round-1" / "attribution_plan.json").exists()
+    assert not (deps.run_dir / "round-1" / "hotspots.json").exists()
+
+
+def test_analyze_plan_follows_pool_merges(tmp_path):
+    """合并而非覆盖的老纪律不破：重复提案按算子名合并（status／定位不被
+    洗掉），判断记录随后写的那份为准（last-write-wins）。"""
+    from msagent.tuner_orchestrator.executors import proposal
+    from msagent.tuner_orchestrator.state import schema
+
+    deps = make_deps(tmp_path)
+    assert proposal.analyze(
+        make_context("attribution.analyze", _analyze_args()), deps
+    ).ok
+    # 模拟 locate/select 已写回：status 与定位在池里（selected 须带 shape 清单
+    # 才过 validate_hotspots——这是池自己的契约，不是本测试的裁量）
+    pool_path = deps.run_dir / "round-1" / "hotspots.json"
+    pool = json.loads(pool_path.read_text(encoding="utf-8"))
+    pool["candidates"][0]["status"] = "selected"
+    pool["candidates"][0]["source_path"] = "/somewhere/demo.py"
+    pool["candidates"][0]["shapes_topn"] = ["2x4096"]
+    pool_path.write_text(json.dumps(pool, ensure_ascii=False), encoding="utf-8")
+
+    result = proposal.analyze(
+        make_context(
+            "attribution.analyze",
+            _analyze_args(
+                candidates=[
+                    {"op": "demo_op", "source": "vllm", "score_pct": 9.9},
+                    {"op": "second_op", "source": "cann", "score_pct": 2.0},
+                ],
+                rationale="更新后的判读：通信面升席",
+                expected_leverage_pct=3.0,
+            ),
+        ),
+        deps,
+    )
+    assert result.ok, result.error
+
+    pool = json.loads(pool_path.read_text(encoding="utf-8"))
+    by_op = {c["op"]: c for c in pool["candidates"]}
+    assert by_op["demo_op"]["status"] == "selected", "重复提案不洗定位与选中"
+    assert by_op["demo_op"]["source_path"] == "/somewhere/demo.py"
+    assert by_op["demo_op"]["score_pct"] == 9.9, "占比与来源更新"
+    assert "second_op" in by_op
+
+    plan = json.loads(
+        (deps.run_dir / "round-1" / "attribution_plan.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert schema.validate_attribution_plan(
+        plan, path="round-1/attribution_plan.json"
+    ) == []
+    assert plan["rationale"] == "更新后的判读：通信面升席"
+    assert {c["op"] for c in plan["candidates"]} == {"demo_op", "second_op"}
+
+
 # ------------------------------------------------- shape/dtype 修正通道
 
 

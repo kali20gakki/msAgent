@@ -28,12 +28,17 @@ from pathlib import Path
 from typing import Any
 
 from msagent.tuner_orchestrator import ladder, process
+from msagent.tuner_orchestrator.executors import distill
 from msagent.tuner_orchestrator.executors import register_all
 from msagent.tuner_orchestrator.executors import report as report_exec
 from msagent.tuner_orchestrator.executors.base import ExecutorDeps
 from msagent.tuner_orchestrator.phases import handlers, handoff
 from msagent.tuner_orchestrator.phases import model as pm
-from msagent.tuner_orchestrator.phases.machine import IllegalTransition, PhaseMachine
+from msagent.tuner_orchestrator.phases.machine import (
+    IllegalTransition,
+    PhaseMachine,
+    hangs_pre_round_shift,
+)
 from msagent.tuner_orchestrator.phases.predicates import (
     decide_next_phase,
     freeze_predicate_inputs,
@@ -518,6 +523,18 @@ class Coordinator:
         # （五类来源三类自动执行、两类 dry-run 后交人工），派无可派才起 agent/
         # 交接。ATTRIBUTION 无执行器动作，行为与原先完全一致。
         if phase in handlers.HANDOFF_PHASES:
+            # E′ 先于 G（S3c 轻量档＋S3d 入场谓词升全量档；S3e 挂点 lattice
+            # 第 1 处＝「PROFILE 尾」的 pre-S4 座——G 座在 ATTRIBUTION，材料
+            # 消费前的维持即挂在这，S4b-2 G 移 KERNEL 头后随 G 座迁移）：tick
+            # 头上维持一次热点中性文件——指纹门幂等（同指纹零重蒸），轻量档
+            # 解析不出算子级摘要时升全量档（analyst 咨询），G 会话与人工交接
+            # 自此在同一份共享先验上判读。其余三处挂点见
+            # _maintain_neutral_prior docstring（KEEP 后/轮转移前/周期起步
+            # dormant）。fail-soft：E′ 是先验不是判定的前置门，维持失败不拦相位。
+            if phase == pm.ATTRIBUTION:
+                self._maintain_neutral_prior(
+                    outcome, round_no, site="profile_tail"
+                )
             self._absorb_handoff(phase, round_no)
             inputs = self._freeze(phase, round_no)
             decision = decide_next_phase(inputs)
@@ -592,6 +609,23 @@ class Coordinator:
         context = self._plan_context(phase, round_no, inputs)
         if self._dispatch_planned(outcome, context) == "yield":
             return outcome
+
+        # 4½. KEEP 后 hook（v7 S3e 挂点 lattice 第 2 处）：keep 物化把树转正——
+        #     材料边界后置一次中性先验维持。挂点语义＝「keep 刚物化」而非「每个
+        #     DECIDE tick」：本 tick 没派活（outcome.tasks 空＝纯判定 tick）或
+        #     store 尚无本轮成功的 keep.execute 行时不蒸；升档权不在此处
+        if (
+            phase == pm.DECIDE
+            and outcome.tasks
+            and self._keep_materialized(round_no)
+        ):
+            self._maintain_neutral_prior(
+                outcome,
+                round_no,
+                phase=pm.DECIDE,
+                escalate=False,
+                site="post_keep",
+            )
 
         # 5. 任务执行后重新冻结：产物已变，判定须基于最新事实
         if outcome.tasks:
@@ -669,6 +703,24 @@ class Coordinator:
             outcome.detail = "迁移栅栏推迟：仍有任务在执行"
             return outcome
         source_round = self.machine.round_no
+        # 轮转移前 hook（v7 S3e 挂点 lattice 第 3 处）：DECIDE 判卷完成时
+        #（continue 与终局两态皆挂）与 OT 拒绝回流边，推进前维持一次热点中性
+        # 先验——挂点在 advance 之前＝材料基线取**旧轮**（「转移前」语义）。
+        # 钉位 ①(c) 三面唯一覆盖者：E2E 复采材料（Q 轮落 round-N/e2e/
+        # profiling/、次轮 tick 头读新轮目录）／REJECT 与 ROLLBACK 轮的 OT
+        # op-bench 材料（无 keep 则 post_keep 不点火）／终局轮末批材料（次轮
+        # profile_tail 不存在）。判据单源 machine.hangs_pre_round_shift（事件
+        # 锚定、非 tick 槽位）；指纹门保幂等：材料/栈未变即 reuse 零开销零
+        # 事件，终局边与后续边重复挂无害。升档权（E′ 会话）不在此处——
+        # analyst 座在 ATTRIBUTION
+        if hangs_pre_round_shift(phase, decision.target):
+            self._maintain_neutral_prior(
+                outcome,
+                source_round,
+                phase=phase,
+                escalate=False,
+                site="pre_round_shift",
+            )
         try:
             self.machine.advance(decision)
         except IllegalTransition as exc:
@@ -1321,10 +1373,18 @@ class Coordinator:
         except OSError:
             pass  # 落盘失败不中断循环；恢复时回落到初始子状态
 
-    def _invoke_agent(self, outcome: TickOutcome, phase: str, round_no: int) -> bool:
+    def _invoke_agent(
+        self,
+        outcome: TickOutcome,
+        phase: str,
+        round_no: int,
+        segment: str = "plan",
+    ) -> bool:
         """在交接阶段起一次 agent。
 
-        入：``outcome`` 本 tick 结果、``phase`` 交接阶段、``round_no`` 轮号。
+        入：``outcome`` 本 tick 结果、``phase`` 交接阶段、``round_no`` 轮号、
+        ``segment`` 调起段（``"plan"``＝G 段、``"eprime"``＝E′ 蒸馏段，v7 S3d——
+        同相位同角色、段不同任务句：E′ 段蒸共享先验、G 段产判断）。
         出：是否真的调起过（False 表示未开启、无 runner、已达上限或起不来）。
 
         **默认不开。** 需同时给出 ``auto_agent=True`` 与 ``agent_runner``——两个条件
@@ -1342,7 +1402,8 @@ class Coordinator:
         的动作：连起三次最坏情况是无人看着烧掉三轮，而每次 resume 之间有人看一眼交接
         提示（里面带着上一轮的被拒理由）。:data:`MAX_AGENT_INVOCATIONS` 因此是**跨
         resume 的累计上限**，防的是反复 resume 而每次都产不出合规产物——默认 None
-        （11-05 用户直令不设上限，编排器一次跑到底），设正整数即恢复此护栏。
+        （11-05 用户直令不设上限，编排器一次跑到底），设正整数即恢复此护栏。两段共用
+        这个额度与序号（都烧 token、都要唯一会话标识），事件里带段键可对账。
 
         **会话本体经契约调起**（v7 S2d）：装配在
         :class:`~msagent.tuner_orchestrator.agents.proposer.SessionProposer`
@@ -1431,6 +1492,8 @@ class Coordinator:
             "agent_invoked",
             {
                 "role": role,
+                # 调起段（S3d）：E′ 蒸馏段与 G 段同角色同相位，账面靠段键分家
+                "segment": segment,
                 # 事件里两个数都记：额度序号给提示词渲染（"第 N 次"），会话序号
                 # 给排查（对得上 checkpointer 里的线程名）
                 "attempt": used + 1,
@@ -1461,6 +1524,7 @@ class Coordinator:
             artifacts=self.artifacts,
             runner=runner,
             run_test_budget=self._agent_run_test_budget(),
+            task_segment=("eprime" if segment == "eprime" else None),
         )
         proposal = proposer.propose(projection, spec)
         result = proposal.outcome
@@ -1485,6 +1549,9 @@ class Coordinator:
             "agent_finished",
             {
                 "role": role,
+                # 调起段（S3d）：与 agent_invoked 同键——对账时「哪段烧的、哪段
+                # 产的」一眼可分
+                "segment": segment,
                 "ok": result.ok,
                 "turns": result.turns,
                 "intents": result.intents,
@@ -1712,6 +1779,126 @@ class Coordinator:
         if not ran_any:
             return "none"
         return "ran" if any_ok else "failed"
+
+    def _maintain_neutral_prior(
+        self,
+        outcome: TickOutcome,
+        round_no: int,
+        *,
+        phase: str = pm.ATTRIBUTION,
+        escalate: bool = True,
+        site: str = "profile_tail",
+    ) -> None:
+        """E′ 维持动作（S3c 轻量档＋S3d 入场谓词升全量档；S3e 挂点 lattice 化）。
+
+        入：``outcome`` 本 tick 结果（全量档调起失败要写 detail）、``round_no``
+        轮号、``phase`` 挂点相位（进事件账——维持发生在哪个相位是审计事实）、
+        ``escalate`` 是否保留升档权（E′ 全量档会话）、``site`` 挂点名（进
+        事件 payload——第 2/3 处在 DECIDE 相位重合〔post_keep 与
+        pre_round_shift 的 DECIDE→PROFILE 边都记 phase=DECIDE〕，单靠相位
+        分不开哪处刷的，判读面按 site 对账）。出：无。
+
+        **挂点 lattice 四处**（v7 S3e；第 1 处 S3c/S3d 已落，2/3 处本阶段接线，
+        四处共用本方法＝机制面的「多相位合法」）：
+
+        1. ATTRIBUTION tick 头（``site="profile_tail"``、``escalate=True``）——
+           pre-S4b-2 的 G 座在 ATTRIBUTION，这里同时是「PROFILE 尾」的 pre-S4
+           座：E′ 先于 G 消费；
+        2. KEEP 后（``site="post_keep"``；tick 分支 4 派发后——keep 物化把树
+           转正＝材料边界，本 tick 派过活且 store 已有本轮成功的 keep.execute
+           行才蒸）；
+        3. 轮转移前（``site="pre_round_shift"``；:meth:`_apply_decision`
+           推进前维持、材料基线取**旧轮**；判据单源
+           :func:`machine.hangs_pre_round_shift`＝DECIDE 判卷完成时 continue
+           与终局两态皆挂＋OT 拒绝回流边，S3e 钉位 ①(c) 事件锚定）；
+        4. 周期起步（``site="cycle_start"``）＝**dormant**（S6 宏周期落地时
+           接线——本阶段无代码，挂点在此备案防丢）。
+
+        2/3 处 ``escalate=False``：无 analyst 座的相位起 E′ 会话只会吃「没有
+        登记承接角色」的拒——升档权只在 ATTRIBUTION 站点行使，流程回到
+        ATTRIBUTION tick 头时自然补升，不与 S3d 入场谓词节奏冲突。
+
+        **半替换原则**（S3e）：轻量档只读上游采集件、永不采集（测量主权在
+        G 侧采集面）——「上游 trace 在→跳采集自建 Top-N」由 S3a 的只读实现
+        即满足；材料在场而程序档解析不出算子级摘要才升全量档（LLM 咨询）。
+        动作面 phase_scope 的全域开放（宪法「PRELUDE＋所有域相位合法」）归
+        轴阶段迁移（12 轴白名单表测试即迁移清单），内容阶段不撞轴阶段。
+
+        轻量档先行：:func:`distill.refresh_neutral_detailed`
+        走指纹门三态——同指纹零开销重用、栈变／换采集重蒸重写、材料不在场
+        不写不删。**只在重蒸时记账**（``hotspots_neutral_distilled`` 事件带
+        rel/mode/top_n 数）：幂等 tick 不刷事件流。
+
+        入场谓词选档（S3d，"结构判读需要时"的机器判据）：材料在场而轻量档
+        解析不出算子级摘要（top_n 空、mode 仍 lightweight）→ 起一次 **E′ 段
+        analyst 会话**（全量档＝LLM 咨询，经同一条调起门与 intent 通道，
+        任务句走 E′ 段专属句）。谓词只认 mode 不认 reuse/distilled：全量档
+        已给过意见（mode=full、同指纹）就不再重咨询——「同指纹不重跑」对两
+        档一体成立；全量档失败（没写出来）则轻量空摘要仍在、下次 resume 再
+        试，与 G 会话的重试节奏同拍。
+
+        fail-soft（auto_retire_failed 同款纪律）：E′ 是共享先验不是判定的
+        前置门——轻量档抛异常（如词表门拒了蒸馏产物＝蒸馏自身 bug）只落
+        ``hotspots_neutral_failed`` 事件交人工；全量档调起失败由调起层退回
+        detail。两者都不拦判定——G 步照走原料，与「轻量档失败可降级、降级
+        不阻塞相位」的两档契约同精神。
+        """
+        try:
+            _, action, payload = distill.refresh_neutral_detailed(
+                self.run_dir, round_no
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.store.append_event(
+                "hotspots_neutral_failed",
+                {"round_no": round_no, "site": site, "error": str(exc)},
+                phase=phase,
+                round_no=round_no,
+            )
+            return
+        if action == "distilled" and payload is not None:
+            self.store.append_event(
+                "hotspots_neutral_distilled",
+                {
+                    "rel": distill.neutral_rel(),
+                    "mode": payload.get("mode"),
+                    "top_n": len(payload.get("top_n") or []),
+                    "site": site,
+                },
+                phase=phase,
+                round_no=round_no,
+            )
+        if payload is None:
+            # "absent"＝材料不在场：没有可判读的原料，全量档也无从咨询（LLM
+            # 读不到不存在的件），维持缺席即降级——G 步照走原料
+            return
+        # 入场谓词（S3d）：在场先验仍是轻量档零摘要（mode=lightweight 且
+        # top_n 空）→ 尚无全量档意见，升全量档（analyst 咨询）。产物与轻量
+        # 档同 schema 同落点，写出来即本 tick 的共享先验。escalate=False 的
+        # 挂点（KEEP 后/轮转移前）不走此门——升档权只在 analyst 座所在相位
+        if (
+            escalate
+            and payload.get("mode") == "lightweight"
+            and not (payload.get("top_n") or [])
+        ):
+            self._invoke_agent(outcome, pm.ATTRIBUTION, round_no, segment="eprime")
+
+    def _keep_materialized(self, round_no: int) -> bool:
+        """入：``round_no`` 轮号。出：本轮 keep.execute 是否已有成功行。
+
+        「树已转正」的 store 事实（KEEP 后 hook 的挂点判据）——不问哪个代码
+        面干的（``done_by_current_code`` 的换码重派纪律是**判定/规划**侧的；
+        树转正是客观现场，旧代码物化的 keep 同样是物化）。与 handlers._decide
+        的 keep 派发条件同键（kind/phase/round_no），两侧键面分家：那边管
+        「要不要派」，这边管「派完了吗」。
+        """
+        for row in self.store.tasks_by_state("succeeded"):
+            if (
+                row.get("kind") == "keep.execute"
+                and row.get("phase") == pm.DECIDE
+                and int(row.get("round_no") or 0) == round_no
+            ):
+                return True
+        return False
 
     def _absorb_handoff(self, phase: str, round_no: int) -> None:
         """把交接阶段回传的产物吸收为控制面状态。

@@ -1,0 +1,36 @@
+{
+  "state_id": "effective-r006-keep",
+  "round_no": 6,
+  "action": "keep",
+  "source": {
+    "repo": "/vllm-workspace/vllm-ascend",
+    "commit": "c21cfc80d2b172b04390efa273a6d3eb3141af09",
+    "diff_sha256": "39dfcccc5fca6d7241bc3ec95936d49ca7e2bd1152941c2c3331fdd296c904a5"
+  },
+  "service": {
+    "pid": 639879,
+    "port": 8007,
+    "launch_sha256": ""
+  },
+  "binary": [],
+  "measurement": {
+    "bench_lock_sha256": "7c4f4a57d69ec659ad8893523a416f771631bf95b39cf6264a1ced86d83a6db3",
+    "bench_lock": {
+      "model_name": "Qwen3.8-27B",
+      "model_path": "/data1/models/Qwen3.8-27B",
+      "input_len": 128,
+      "output_len": 32,
+      "num_prompts": 48,
+      "batch_size": 4,
+      "request_rate": 0,
+      "temperature": 0,
+      "seed": 0,
+      "metric": "output_throughput"
+    }
+  },
+  "evidence": [
+    "round-6/redeploy_result.json",
+    "round-6/redeploy.log"
+  ],
+  "created_at": "2026-11-06T05:28:16.564626+00:00"
+}

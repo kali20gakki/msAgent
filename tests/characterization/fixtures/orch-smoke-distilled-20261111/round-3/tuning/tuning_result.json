@@ -1,0 +1,27 @@
+{
+  "op": "hcom_allReduce",
+  "round": 3,
+  "converged": false,
+  "build_failed": false,
+  "op_speedup_pct": 0.0,
+  "gain_threshold_pct": 5.0,
+  "critic_verdict": "reject",
+  "precision_pass": true,
+  "comparison": "round-3/tuning/hcom_allReduce/comparison.md",
+  "exhausted_mechanisms": [
+    {
+      "mechanism": "M-MC2 mm+allReduce 通算融合（消除独立 hcom_allReduce kernel，Operator SHMEM·MC² 能力族）",
+      "evidence": "结构性收口（bound_verdict task r003-op.bound_verdict-0019，channel=backup，confidence 0.78 + 栈面调查）：①融合收益在冻结口径上不可测——冻结微基准=纯 all_reduce（harness/allreduce_bench.py 仅 dist.all_reduce，无 mm 操作数），MC2 融合算子对象为 [mm;allReduce] 对、收益=消独立 kernel 与一次全量往返，纯 all_reduce 读数对其结构性盲（带 dummy-mm 调用引入额外计算时间→假负）；测其收益需口径重构为 pair 基准（换 benchmark_command→基线重测+口径重置）。②融合栈存在但本机不可从 torch eager 调用：opp device kernel（opp/built-in/op_impl/ai_core/tbe/kernel/ascend910b/ops_transformer/matmul_all_reduce 与 matmul_reduce_scatter）与 aclnnMatmulAllReduce 符号（libopapi 64 处）在位，es_MatmulAllReduce 图包装与 libes_transformer.so 在位、ge.es 可导入——但 torch_npu Python 层无绑定（dir 扫描仅 reduce_scatter_tensor_uneven）、ge.es 仅图构建 API 无 eager 执行入口、MC2 通信域初始化要求未经验证。③编辑树无落点：run 内树=cann-ops-nn（scope 冻结源）全仓 grep 无融合算子与 allReduce 路径代码；生产 caller vllm-ascend 在 /vllm-workspace（run 目录外，CANN 克隆规则要求 run 内树）。④预算：max_rounds=1 内完成口径重构+caller 接入+MC2 4rank 联调+精度/回灌不可行。前向路径（供下轮候选周期）：pair 口径重构 + vllm-ascend RowParallelLinear 接入 aclnnMatmulAllReduce。"
+    },
+    {
+      "mechanism": "M-pipe 卡间分块流水重叠压 exposed 通信",
+      "evidence": "结构性收口：分块流水收益=通信与计算重叠，冻结微基准为背靠背纯集合通信（组内 G=10 次 dist.all_reduce、无计算体可重叠），分块只会增加 launch 次数与同步点——decode 主形态 1.84MB 每调用 243.15µs 中协议时延+host 同步主导（bound_verdict 证据③④），分块净负；E2E 中 exposed 通信压缩属 caller/调度层改动（vllm-ascend，run 目录外），与 M-MC2 同树问题；实现改动也不在任何 run 内仓的 allReduce 路径上（测量路径不含 ops-nn 代码，bound_verdict 证据⑤）。"
+    },
+    {
+      "mechanism": "M-hccl-params HCCL 域/算法/缓冲参数",
+      "evidence": "env 级参数（HCCL_ALGO/HCCL_BUFFSIZE 等）经 wrapper 环境注入=改量具（benchmark_command 字面不变而测量装置变）——非工程仓单变量编辑，plan-0016 已预分类 record-only；应用级 communication_statistic 仅聚合计数（20261104-234439/20261105-003423：rank0 hcom_allReduce_ 70 次 min 190.3µs/avg 962.8µs，含插桩膨胀），无逐 size busbw 数据支持具体参数结论；HCCL 本体（libccl）闭源。"
+    }
+  ],
+  "remaining_mechanisms": [],
+  "notes": "诚实负结果申报（无编辑轮，run_test 零消耗）。事实链：①锚定采集成功——r003-op.msopprof-0017（msopprof/20261105-004854，408 CSV）PipeUtilization*.csv 由 Add/ZerosLike 锚定算子真实产出、OT-3b 过，hcom_allReduce 行=0 如 plan-0016 预声明（HCCL AIV 解码元数据 hccl_aiv_*_op.json 全机缺失为确定性硬事实）；②bound_analyze 初筛 LATENCY/SYNC 方向 816 行全部来自锚定算子，不适用目标；③bound_verdict 已落盘（channel=backup，basis 五项：锚定采集/应用级 communication_statistic/round-1 E2E 聚合 n=17497 avg 126.37µs wait_avg 3.20µs/skill 通信判读框架/栈面调查），判读=小消息协议时延主导+host 同步开销，测量路径 torch.distributed.all_reduce→torch_npu→libccl（闭源）不含任何 run 内仓代码——工程仓单变量编辑面=空集，故本轮无编辑、无测量（跑预定的带内读数属浪费 run_test 预算）。precision_pass=true 依据：本轮无编辑、无新调用路径，基线精度记录（baseline/baseline_board_20261104T234437Z.json precision=pass）持续有效。op_speedup_pct=0.0 依据：无编辑即无算子级读数变化可归因，非实测收益。口径四件与 plan-0016 逐字同，基线 243.15µs 与噪声带 ±5.0% 全程有效，未重测、未回退、服务未动。反证如实记录：MC2 融合栈 device kernel 与 aclnnMatmulAllReduce 符号在本机存在——收口依据是帧不匹配/树无落点/预算，而非栈缺失；前向路径已写入 exhausted_mechanisms[0]（新 run：pair 口径重构 + vllm-ascend RowParallelLinear 接入 aclnnMatmulAllReduce）。MatMulV2/MatMulV3 AT-4 禁令维持。"
+}

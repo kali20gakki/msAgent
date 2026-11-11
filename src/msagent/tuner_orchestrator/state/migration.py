@@ -21,14 +21,15 @@
    静默降级解读（旧代码读新盘＝用旧眼光解释新事实，比拒绝危险得多）。戳损坏
    （非 JSON / 缺整数 ``version`` 键）同样响亮：:class:`FormatStampError`。
 
-S0 现状：**链为空、FORMAT_VERSION=0**——本模块是纯基架（probe + 走链骨架 +
-自测），对任何现有 run 目录零读写副作用。首个真实迁移（S3f：hotspots 三职
-分家为共享位）落位时在此登记，FORMAT_VERSION 升 1。
+S0 建基架、**S3f 落首个真实迁移**（热点中性文件升 run 级共享位，开发计划
+§S3f＋§4.2 迁移链版本表 v0）：FORMAT_VERSION 升 1，链上有一行。此后新迁移
+照此登记（版本连续、家法四条不变）。
 """
 
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -49,7 +50,7 @@ __all__ = [
 
 # 当前盘面格式版本。**唯一升版方**：往 MIGRATIONS 登记新迁移并同步改此数
 # （版本数 = 迁移链长度；链上的迁移 version 从 0 起连续编号）。
-FORMAT_VERSION = 0
+FORMAT_VERSION = 1
 
 MIGRATION_EVENT = "run_format_migrated"
 
@@ -93,17 +94,62 @@ class FormatMigration:
     transform: Callable[[Path], dict[str, Any]]
 
 
-# 迁移链。S0：空。首个登记位（S3f）示例：
+# v0→1 触碰面与目标位（与 executors.distill 的 NEUTRAL_NAME/NEUTRAL_REL 同名
+# 同值——两处字面量由 tests/migration/ 的契约钉对账：迁移搬的正是 E′ 落的那个
+# 件；state 层不 import executors（层次单向），靠钉测试锁一致性）。
+_LEGACY_NEUTRAL_GLOB = "round-*/hotspots_neutral.json"
+_NEUTRAL_SHARED_NAME = "hotspots_neutral.json"
+
+
+def _migrate_hotspots_shared(run_dir: Path) -> dict[str, Any]:
+    """v0→1 变换（S3f）：热点中性文件从轮私有位（``round-N/hotspots_
+    neutral.json``）升 run 级共享位（``hotspots_neutral.json``）——§5.2
+    「位置」行：共享证据位脊柱持有、跨轮共享（换候选边的新轮不走 PROFILE，
+    共享先验是它唯一的结构先验来源）。
+
+    搬移规则：只搬**最高轮**的在盘件（共享位持有一份现行先验；旧轮件原样
+    留档＝旧轮证据不因迁移消失，与候选结转的「旧轮原样留档」同纪律）；
+    run 级已有件在场则**不搬**（幂等守卫：已迁移过／新代码已直写共享位，
+    绝不覆盖在场的证据）。搬移＝移动而非拷贝——备份面已按 ``touches``
+    先备后改，原件对照物在 ``state/migration_backup/v0-hotspots-shared-
+    location/``。空盘（无任何旧位件）＝合法输入：只落戳不搬件。
+    """
+    target = run_dir / _NEUTRAL_SHARED_NAME
+    if target.is_file():
+        return {"moved": None, "shared_present": True}
+    rounds: list[tuple[int, Path]] = []
+    for path in run_dir.glob(_LEGACY_NEUTRAL_GLOB):
+        match = re.fullmatch(r"round-(\d+)", path.parent.name)
+        if match and path.is_file():
+            rounds.append((int(match.group(1)), path))
+    if not rounds:
+        return {"moved": None, "shared_present": False}
+    highest, source = max(rounds, key=lambda item: item[0])
+    shutil.move(str(source), str(target))
+    return {
+        "moved": {
+            "from": source.relative_to(run_dir).as_posix(),
+            "to": _NEUTRAL_SHARED_NAME,
+            "round": highest,
+        },
+        "shared_present": False,
+    }
+
+
+# 迁移链（S0 空链 → S3f 首行）。此后新迁移在尾追加登记，版本连续：
 #   MIGRATIONS = (
-#       FormatMigration(
-#           version=0,
-#           name="hotspots-shared-location",
-#           touches=("round-*/hotspots.json",),
-#           transform=_migrate_hotspots_shared,
-#       ),
+#       FormatMigration(version=0, ..., transform=_migrate_hotspots_shared),
+#       FormatMigration(version=1, name="<下一刀>", touches=(...), transform=...),
 #   )
-# 同时 FORMAT_VERSION 升 1。
-MIGRATIONS: tuple[FormatMigration, ...] = ()
+#   并 FORMAT_VERSION 升 2。
+MIGRATIONS: tuple[FormatMigration, ...] = (
+    FormatMigration(
+        version=0,
+        name="hotspots-shared-location",
+        touches=(_LEGACY_NEUTRAL_GLOB,),
+        transform=_migrate_hotspots_shared,
+    ),
+)
 
 
 def read_format_version(run_dir: Path) -> int:

@@ -1,0 +1,12 @@
+{
+  "stack_fingerprint": {
+    "code_id": "distilled-fixture-synthetic-prior",
+    "round_no": 6,
+    "bases": {}
+  },
+  "mode": "lightweight",
+  "top_n": [],
+  "notes": [
+    "蒸馏件合成先验：迁移链 v0→v1 搬移面的语料级靶件（源档年代早于 S3f、无真实中性件）；非真实归因产出，不得当证据引用。构建面见 _provenance/distill.json"
+  ]
+}

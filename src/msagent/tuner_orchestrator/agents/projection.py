@@ -204,6 +204,12 @@ class StateProjection:
     # 检索是会话内同步工具），生产者诚实留空；键集 ``DYNAMIC_TASK_FIELDS``
     # 已冻结，S5d 修复环任务化后在此接源，只填值不改键。
     dynamic_tasks: tuple[dict[str, Any], ...] = ()
+    # E′ 共享先验（v7 S3c）：脊柱持有的热点中性文件内容（读自
+    # ``round-N/hotspots_neutral.json``，读侧同过词表门——坏件按无先验处理，
+    # 不装作新鲜证据）。与 ``candidates``（老 candidates 形态 ``hotspots.json``，
+    # G 步的产物）分源分义：先验是**程序面读数**，排序与工具链判断仍在 G。
+    # 缺席时为 None；「该不该有」的判断不在投影——材料在不在场由 loads 说。
+    hotspots_prior: dict[str, Any] | None = None
 
     @property
     def missing_facts(self) -> list[str]:
@@ -298,6 +304,13 @@ def project(
     if manifest:
         proj.profile_window_seconds = manifest.get("window_seconds")
         proj.loads = _loads(manifest, round_dir)
+
+    # E′ 共享先验（S3c）：中性文件 IO 单源在 distill（读侧过词表门）。
+    # 本地导入循 ``readmission_ban_reason``／``CALIBER_KEYS`` 前例——投影按需
+    # 取执行器层的单源读取面，不在模块顶上拉依赖。
+    from msagent.tuner_orchestrator.executors import distill
+
+    proj.hotspots_prior = distill.read_neutral(run_dir, round_no)
 
     hotspots = _json(round_dir / "hotspots.json")
     if hotspots:

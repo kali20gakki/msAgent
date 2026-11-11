@@ -1,0 +1,13 @@
+{
+  "mode": "full_loop",
+  "goal": {
+    "target_gain_pct": 5.0
+  },
+  "budget_minutes": 120.0,
+  "user_goal": "吞吐提升 5.0%",
+  "config": "e2e_config_27b.yaml",
+  "custom_dataset_path": "golden.jsonl",
+  "npu_devices": null,
+  "port": null,
+  "max_rounds": 1
+}

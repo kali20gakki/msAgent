@@ -23,6 +23,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from msagent.tuner_orchestrator.executors import distill
 from msagent.tuner_orchestrator.executors.base import (
     ERROR_CONTRACT,
     ERROR_ENVIRONMENT,
@@ -165,13 +166,14 @@ def _card_pin_sighting(command: Any) -> str:
 
 
 def analyze(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
-    """把归因结论落成候选池，并留一份分析范围的审计记录。
+    """把归因结论落成候选池，并落 G 步判断记录（v7 S3c）。
 
-    入：``context.task.params`` 需含 ``scope``（分析哪些分布）与 ``candidates``
-    （候选清单，每项需 ``op`` / ``source`` / ``score_pct``）；支持 ``non_operator``
-    （瓶颈是否非算子类）、``drill_down``、``rationale``、``round_no``。
+    入：``context.task.params`` 需含 ``scope``（分析哪些分布）、``candidates``
+    （候选清单，每项需 ``op`` / ``source`` / ``score_pct``）、``non_operator``
+    （瓶颈是否非算子类）、``rationale``（判读理由）、``expected_leverage_pct``
+    （预计杠杆%）、``facts``（依赖事实）；支持 ``drill_down``、``round_no``。
     出：产物为 ``round-N/hotspots.json``（候选池）与 ``round-N/attribution_plan.json``
-    （审计）。
+    （G 步判断记录，S1-6 schema）。
 
     **候选池此前没有产出方，这是真机第一次走到执行器层查出来的。** 三个提案动作里
     ``locate`` 与 ``select`` 都是**写回**候选池（前者补源码定位与 shape，后者标选中），
@@ -188,6 +190,14 @@ def analyze(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     **合并而非覆盖。** 同一轮内重复提案时按算子名合并：更新占比与来源，但不动
     ``source_path`` / ``shapes_topn`` / ``status``——否则一次重复提案会把 ``locate``
     与 ``select`` 已经做的工作清掉，而清掉不报错。
+
+    **判断记录（S3c）**：attribution_plan.json 从"分析范围审计件"升格为 G 步判断
+    记录——栈指纹由控制面组（:func:`distill.stack_fingerprint` 单源，「栈变了计划
+    就该重派生」的对账面）、候选由池镜像（op/source/score_pct），判断面三要素
+    （rationale／expected_leverage_pct／facts）由提案方给。两份产物同提案原子落盘：
+    判断面缺件则整提案拒收（池也不写）——「判断不给理由等于没判断」是 S1-6
+    schema 的契约，不是本执行器的自由裁量。老 ``scope``/``drill_down`` 不丢档：
+    逐条折进 ``facts`` 首部（它们本就是依赖事实）。
     """
     params: dict[str, Any] = context.task.params
     raw = params.get("candidates")
@@ -251,20 +261,54 @@ def analyze(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             + "——按所列字段修正提案后重提",
             ERROR_CONTRACT,
         )
-    _write(path, merged)
 
+    # G 步判断记录（S3c）：先组、先验——判断面缺件整提案拒收，池与计划同生共死
     plan_path = _round_dir(deps, params) / "attribution_plan.json"
-    _write(
-        plan_path,
-        {
-            "scope": params.get("scope"),
-            "drill_down": params.get("drill_down"),
-            "rationale": params.get("rationale"),
-            # 审计用：事后复盘"这一轮为什么往这个方向看"。它不被门禁消费，
-            # 而候选池才是交付物——两份产物各记一件事，不重复记候选
-            "candidate_count": len(pool),
-        },
+    facts: list[str] = []
+    if params.get("scope"):
+        facts.append(f"scope: {params['scope']}")
+    if params.get("drill_down"):
+        facts.append(f"drill_down: {params['drill_down']}")
+    given_facts = params.get("facts")
+    if isinstance(given_facts, list):
+        facts.extend(
+            str(item) for item in given_facts if str(item).strip()
+        )
+    plan = {
+        "stack_fingerprint": distill.stack_fingerprint(deps.run_dir, round_no),
+        "candidates": [
+            {
+                "op": item.get("op"),
+                "source": item.get("source"),
+                "score_pct": item.get("score_pct"),
+            }
+            for item in pool
+            if isinstance(item, dict) and item.get("op")
+        ],
+        "rationale": params.get("rationale"),
+        "expected_leverage_pct": params.get("expected_leverage_pct"),
+        "facts": facts,
+    }
+    plan_errors = schema.validate_attribution_plan(
+        plan, path=f"round-{round_no}/attribution_plan.json"
     )
+    if plan_errors:
+        shown = [str(e) for e in plan_errors[:8]]
+        more = (
+            f"（另有 {len(plan_errors) - len(shown)} 项）"
+            if len(plan_errors) > len(shown)
+            else ""
+        )
+        return failed(
+            "判断记录（attribution_plan.json）字段校验未通过，未落盘："
+            + "；".join(shown) + more
+            + "——rationale／expected_leverage_pct／facts 是 G 步判断的三面"
+            "（判读理由／预计杠杆／依赖事实），补齐后重提",
+            ERROR_CONTRACT,
+        )
+
+    _write(path, merged)
+    _write(plan_path, plan)
     rel = path.relative_to(deps.run_dir).as_posix()
     return succeeded(
         artifacts=[

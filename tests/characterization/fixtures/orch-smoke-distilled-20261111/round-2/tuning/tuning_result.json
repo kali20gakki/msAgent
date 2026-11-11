@@ -1,0 +1,31 @@
+{
+  "op": "MatMulV3",
+  "round": 2,
+  "converged": false,
+  "build_failed": false,
+  "op_speedup_pct": -0.049,
+  "gain_threshold_pct": 5.0,
+  "critic_verdict": "reject",
+  "precision_pass": true,
+  "comparison": "round-2/tuning/MatMulV3/comparison.md",
+  "exhausted_mechanisms": [
+    {
+      "mechanism": "M-A1-l1-prefetch-depth（matmul_v3_tiling_helper.cpp CalL1TilingDefault maxStepK issue-queue 上限 8→32）",
+      "evidence": "实测证伪：run_test r002-op.accuracy-0010 精度 pass 5/5（cos_sim>=1.0004, rel_p999≈0.0038, ACC_JSON accuracy=pass）、r002-op.perf-0011 after_us=586.982 vs baseline_us=587.268（speedup_pct=0.049, in_noise=true, 噪声带±5%），同指纹 measured_diff_sha256=ea0b2754b8ae5cf2f3372acf0d1734e1b7d46903da8b91e05aac8c7ae483e987；机制解释：L1 容量护栏（(aL1Size+bL1Size)*DB_SIZE>totalL1Size 即 break）先于 issue-queue 人为上限触发，tiling 决策未变；已回滚（cann-ops-nn 树恢复 a452f1cf，git diff=0）"
+    },
+    {
+      "mechanism": "M-A2-base-block-search-params（GetRebalanceBlock baseM/baseN 搜索上界 256 放宽、dbL0C 双缓冲、iterateOrder 等其余 tiling 旋钮）",
+      "evidence": "证据性排除：五形态有效算力 216/208/209/205/193 TFLOPS（60-67.5% of 320 理论）紧密聚簇 ≤7.5%——M=1261 域为系统性稳态效率而非形态特异可调缺陷；msopprof OPPROF_20261104215902 读数 cube_ratio 0.739-0.827 与 serving 口径 mac 0.613-0.834 交叉印证；GetRebalanceBlock 为 cubeBoundParam+balanceRate 多变量联合搜索器，单变量硬改与搜索模型冲突先例即 M-A1；每轮验证成本=ops-nn 全量编译 ~12min，本轮预算（max_rounds=1）内不可穷举，kernel 级重构（L0C base 块重选等）超出单变量预算"
+    },
+    {
+      "mechanism": "M-B-tilingkey-kernel-path（TilingKey/内核模板改道：splitk / l1_full_load / 其他模型）",
+      "evidence": "采集证实五形态 99 launch 全部走单一 ND 通用模板（kernel 名 MatMulV3_ND_ND_ND_ND_BF16_BF16_BF16_BF16_high_performance_65536，ASW BASE，Block Dim=20 全开）——大 M prefill 域 ASW 即正解路径；splitk/multi_core_splitk 面向小 M/核间 K 切分域（round-1 已实测判负回滚的 decode 域 M1 同族），l1_full_load 面向 K 全载小矩阵域，均不适用 M=1261 大 M ND 域；无改道空间"
+    },
+    {
+      "mechanism": "M-C-weight-nz-preconvert（vllm-ascend 侧权重 NZ 预转换削减 MTE2 权重流）——record-only",
+      "evidence": "跨仓改动（vllm-ascend 模型加载期），本轮 work_dir=cann-ops-nn 不覆盖该仓，goal.max_rounds=1 预算外；收益面评估：五形态权重流 B 合计 [8704,5120]+[5120,4352]+[4096,5120]+[3584,5120]+[1536,5120] 每 step ~197MB/rank，MTE2 0.81-0.90 高忙为唯一可能受益面，但 ND→NZ 转换收益需整仓加载链验证，留回灌轮评估（不作为本轮结论依据）"
+    }
+  ],
+  "remaining_mechanisms": [],
+  "notes": "改-测循环证据完整：精度 pass 与 perf 读数同指纹落盘（rounds/1/accuracy.json + rounds/1/perf.json，task r002-op.accuracy-0010 / r002-op.perf-0011）；无效改动已回滚干净（树 a452f1cf，git diff=0），非优化文件零触碰；harness 与对齐脚本在 run 目录（round-2/tuning/MatMulV3/）未混入工程仓；建议后续轮：若回灌开启且 M-C 预授权，从权重 NZ 预转换切入重估 MTE2 面收益"
+}

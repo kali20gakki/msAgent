@@ -180,12 +180,18 @@ class StateStore:
         self._configure_concurrency()
         self._conn.executescript(_DDL)
         self._ensure_version()
-        # 读时迁移链的 probe 点（v7 S0 基架，migration.py 模块注记）：读盘面
-        # 格式版本戳、只读不写——无戳＝v0（迁移纪元前的存量 run，零行为差异）。
+        # 读时迁移链的走链入口（v7 S0 基架注记的升级位，S3f 首个真实迁移落位）：
         # 凡读 run 必先开库，故这里是全装载面（coordinator / CLI / MCP）的
-        # chokepoint；首个真实迁移落位后，装载面在打开库之后按戳走链
-        # （migration.migrate_run_dir），本行随之升级为走链入口。
-        self.format_version = migration.read_format_version(self.run_dir)
+        # chokepoint——打开库之后按戳走链（先备后改→变换→新戳→记账，见
+        # migration.migrate_run_dir）。迁移事件经 append_event 落进本 run 的
+        # 事件流（from/to/备份位置/改造事实）；拒新读响亮（NewerFormatError /
+        # FormatStampError 在装载面向上传播＝本构建拒解读，无静默降级）。
+        # 无戳＝v0（迁移纪元前的存量 run）——走链升到当前版；已到位＝零写
+        # 副作（重开 N 次也不落一个字节）。
+        self.format_version = migration.migrate_run_dir(
+            self.run_dir,
+            on_event=self.append_event,
+        )
 
     def _configure_concurrency(self) -> None:
         """开 WAL 与忙等，使控制态可被多个进程同时打开。

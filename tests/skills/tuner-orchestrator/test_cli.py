@@ -26,6 +26,7 @@ from msagent.tuner_orchestrator import cli as tuner_cli
 from msagent.tuner_orchestrator.coordinator import Coordinator, RunOutcome
 from msagent.tuner_orchestrator.executors.base import ExecutorDeps
 from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.state import migration
 from msagent.tuner_orchestrator.state.store import StateStore
 
 from test_coordinator import (
@@ -52,6 +53,9 @@ def seed_run(tmp_path: Path, *, phase: str = pm.INIT, round_no: int = 1) -> Path
     """
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir(exist_ok=True)
+    # S3f：预走迁移链（fixture 面，落戳不落事件）——seed_run 之后的用例以
+    # 「事件流＝本用例自己 seed 的内容」为前提，开库不得掺迁移事件。
+    migration.migrate_run_dir(run_dir)
     store = StateStore(run_dir, run_dir.name)
     store.create_run(model="Qwen3-8B", intent=INTENT, budget_minutes=480.0)
     store.update_run(current_phase=phase, round_no=round_no)

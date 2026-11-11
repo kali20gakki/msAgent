@@ -28,7 +28,12 @@ from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases import op_machine as om
 from msagent.tuner_orchestrator.policy import actions as ac
 
-__all__ = ["ROLE_BY_PHASE", "render_handoff", "render_role"]
+__all__ = [
+    "EPRIME_TASK_BY_PHASE",
+    "ROLE_BY_PHASE",
+    "render_handoff",
+    "render_role",
+]
 
 # 阶段 → 承接它的角色。角色与阶段 1:1，故越权必表现为越阶段（见设计 §6）。
 ROLE_BY_PHASE: dict[str, str] = {
@@ -57,9 +62,12 @@ SKILL_BY_PHASE: dict[str, tuple[str, ...]] = {
 TASK_BY_PHASE: dict[str, str] = {
     pm.ATTRIBUTION: (
         "读本轮整网采集的交付件，判断瓶颈在哪、是否可落地为算子问题、本轮选哪个候选，"
-        "然后把候选池落盘。排行合并全部在场数据源：op_statistic 只含 AI_Core 算子、"
-        "零通信行，通信耗时从 kernel_details 的 COMMUNICATION 类行与 communication "
-        "件读（各负载在场文件见事实清单），通信热点与算子候选同池，不得单源排行"
+        "然后把候选池落盘。事实清单「E′ 共享先验」一节是脊柱预蒸馏的中性热点"
+        "Top-N——程序面读数与方法披露，不是选型结论：排序、dsl 归属与工具链判断"
+        "归你，把它当对账基准而非答案（与你从原料读出的排行对不上要查原因）。"
+        "排行合并全部在场数据源：op_statistic 只含 AI_Core 算子、零通信行，"
+        "通信耗时从 kernel_details 的 COMMUNICATION 类行与 communication 件读"
+        "（各负载在场文件见事实清单），通信热点与算子候选同池，不得单源排行"
     ),
     pm.OPERATOR_TUNING: (
         "对选中的那一个算子做调优：定 Bound、选机制、单变量迭代，到停止准则为止，"
@@ -83,12 +91,15 @@ ROLE_TASK_BY_PHASE: dict[str, str] = {
     pm.ATTRIBUTION: (
         "读本轮整网采集的交付件，判断瓶颈在哪、是否可落地为算子问题、本轮选哪个候选，"
         "然后**经 emit_intent 提案**把结论交给控制面落盘（候选池由 attribution.analyze "
-        "写，定位与选中由后两个动作补）。排行合并全部在场数据源：op_statistic 只含 "
-        "AI_Core 算子、零通信行，通信耗时从 kernel_details 的 COMMUNICATION 类行与 "
-        "communication 件读（各负载在场文件见事实清单），通信热点与算子候选同池，"
-        "不得单源排行。分析计算可在会话内做：`analysis_run` 起 CPU 沙箱跑你自己的"
-        "脚本（读已采交付件自由验算、手搓解析 roofline）——沙箱无 NPU、产物是辅助"
-        "证据，排行数字仍须引自控制面采集件"
+        "写，定位与选中由后两个动作补）。事实清单「E′ 共享先验」一节是脊柱预蒸馏的"
+        "中性热点 Top-N——程序面读数与方法披露，不是选型结论：排序、dsl 归属与"
+        "工具链判断归你，把它当对账基准而非答案（与你从原料读出的排行对不上要查"
+        "原因）。排行合并全部在场数据源：op_statistic 只含 AI_Core 算子、零通信行，"
+        "通信耗时从 kernel_details 的 COMMUNICATION 类行与 communication 件读"
+        "（各负载在场文件见事实清单），通信热点与算子候选同池，不得单源排行。"
+        "分析计算可在会话内做：`analysis_run` 起 CPU 沙箱跑你自己的脚本（读已采"
+        "交付件自由验算、手搓解析 roofline）——沙箱无 NPU、产物是辅助证据，"
+        "排行数字仍须引自控制面采集件"
     ),
     pm.OPERATOR_TUNING: (
         "对选中的那一个算子做调优：定 Bound、选机制、单变量改-测迭代，到停止准则为止。"
@@ -119,6 +130,26 @@ ROLE_TASK_BY_PHASE: dict[str, str] = {
     pm.REDEPLOY: (
         "按算子来源选回灌路径，改动前回显 diff 并落盘，回灌后做三层生效确认，"
         "然后**经 emit_intent 提案**把回灌结论交给控制面"
+    ),
+}
+
+
+# E′ 段的任务句（v7 S3d，**分段的第二句**）：同一 ATTRIBUTION 相位、同一 analyst
+# 角色，调起段不同则任务不同——E′ 段蒸**证据**（结构判读蒸馏产中性文件），G 段
+# （ROLE_TASK_BY_PHASE）产**判断**（读共享先验产 attribution_plan）。「共享先验
+# 不共享判断权」的提示词面：两段各自看到自己的活，谁也不会顺手把对面那份干了。
+# v1 只有 ATTRIBUTION 有 E′ 段；S4b-7 迁 PRELUDE 尾时本表随调起卡升相位键。
+EPRIME_TASK_BY_PHASE: dict[str, str] = {
+    pm.ATTRIBUTION: (
+        "读本轮整网采集的 profile 原始件，做**结构判读蒸馏**：把热点 Top-N 与"
+        "方法披露蒸馏成**域中立**的共享证据，**经 emit_intent 提案**"
+        "（`attribution.distill` 落盘中性文件）。你的活是蒸馏不是判断："
+        "不排序选型、不赋 dsl、不下「选哪个」的结论——排序与工具链判断归"
+        " G 步。top_n 每条带证据引用（哪个负载·rank·哪份账本·占比多少），"
+        "notes 写清方法与边界（读了哪些件、分母口径、哪些形态没读到）。"
+        "轻量程序档已跑过、解析不出算子级摘要（事实清单「E′ 共享先验」一节"
+        "的披露是它留下的），需要你的结构判读：多源合并、跨负载聚合、"
+        "时间线级/预聚合形态的结构提取"
     ),
 }
 
@@ -164,23 +195,35 @@ def render_handoff(proj: StateProjection) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def render_role(proj: StateProjection, role: str) -> str:
+def render_role(proj: StateProjection, role: str, segment: str | None = None) -> str:
     """装配循环内角色的 phase-scoped 提示词。
 
-    入：``proj`` 状态投影、``role`` 角色名。出：提示词全文。
+    入：``proj`` 状态投影、``role`` 角色名、``segment`` 调起段（None＝G 段、
+    ``"eprime"``＝E′ 蒸馏段，v7 S3d——同相位同角色、段不同任务句不同）。
+    出：提示词全文。
 
     与 :func:`render_handoff` 的差别只在**写入方式**：循环内角色经 ``emit_intent``
     提交，故此处渲染可提案动作与被拒历史，而不是"把产物落盘后执行 resume"。
-    事实部分完全共用，避免人看到的契约与 agent 收到的契约分叉。
+    事实部分完全共用，避免人看到的契约与 agent 收到的契约分叉——E′ 段与 G 段
+    的分野只在任务句（先验面 vs 判断面），事实清单两段看同一份。
     """
+    # 分段任务句（S3d）：E′ 段有专属句；段没登记或相位没上表时回 G 句——
+    # 回退不吞错：E′ 段照 G 句干活会产判断，那是「先验混入判断权」的漂移面，
+    # 值得一眼看出（v1 只有 ATTRIBUTION 有 E′ 句，此处防御的是段键拼错）
+    sentence: str | None = None
+    if segment == "eprime":
+        sentence = EPRIME_TASK_BY_PHASE.get(proj.phase)
+    if sentence is None:
+        sentence = ROLE_TASK_BY_PHASE.get(
+            proj.phase, TASK_BY_PHASE.get(proj.phase, "按本阶段职责推进")
+        )
     lines = [
         f"# 当前阶段：{proj.phase}（第 {proj.round_no} 轮）",
         "",
-        f"你是 **{role}**。"
-        f"{ROLE_TASK_BY_PHASE.get(proj.phase, TASK_BY_PHASE.get(proj.phase, '按本阶段职责推进'))}。",
+        f"你是 **{role}**。{sentence}。",
         "",
     ]
-    lines += _section_skills(proj)
+    lines += _section_skills(proj, segment)
     lines += _section_continuation(proj)
     lines += _section_pending(proj)
     lines += _section_mail(proj)
@@ -255,15 +298,31 @@ def _next_handoff(phase: str) -> str | None:
 _PROPOSAL_PHASES = frozenset(ROLE_TASK_BY_PHASE)
 
 
-def _section_skills(proj: StateProjection) -> list[str]:
-    """入：``proj`` 投影。出：必读 skill 一节。
+def _section_skills(proj: StateProjection, segment: str | None = None) -> list[str]:
+    """入：``proj`` 投影、``segment`` 调起段（None＝G 段、``"eprime"``＝E′
+    蒸馏段）。出：必读 skill 一节。
 
     微流程不在提示词里复述——两份流程必然漂移。但入口必须给出，否则 AI 不知道有
     这份流程存在。
+
+    E′ 段（S3d）**不按 G 段微流程执行**：skill 摆出来当「G 会拿什么判」的对照
+    面——蒸馏的证据面照着 G 的消费需求长（能力映射/定位/shape 交接要什么
+    字段），判断面一步不碰。「按更具体的那条指令做了」的真机教训正反两用：
+    任务句说清是哪副面孔，skill 节就不再发另一副的执行清单给它。
     """
     names = SKILL_BY_PHASE.get(proj.phase)
     if not names:
         return []
+    if segment == "eprime":
+        lines = ["## skill 参考（G 段微流程，本段不按它执行）", ""]
+        for name in names:
+            lines.append(
+                f'- `get_skill(name="{name}")`——读它了解 G 段会怎么消费你的证据'
+                "（能力映射、源码定位、shape 交接需要什么），蒸馏时把证据面备全；"
+                "它的排序、准入与选型步骤归 G 段，本段不执行"
+            )
+        lines.append("")
+        return lines
     lines = ["## 先读这些 skill（微流程在那里，本文件不复述）", ""]
     for name in names:
         lines.append(f'- `get_skill(name="{name}")`，按其微流程严格执行')
@@ -784,6 +843,42 @@ def _section_facts(proj: StateProjection) -> list[str]:
                     )
         if proj.profile_window_seconds is not None:
             lines.append(f"  - 采集窗口：{proj.profile_window_seconds} 秒")
+
+    # E′ 共享先验（S3c）：脊柱预蒸馏的中性热点 Top-N，只在归因相投给 G。
+    # 渲染纪律＝先说清「先验与判断权」的框（共享先验不共享判断权），再给读数
+    # 与披露；**缺席也要说缺席**——提示词里少一段，AI 不知道那段本该存在，
+    # 会把「无先验」误读成「无热点」。
+    if proj.phase in (pm.ATTRIBUTION,):
+        prior = proj.hotspots_prior
+        if prior is None:
+            lines.append(
+                "- E′ 共享先验：本轮无中性热点先验（采集材料不在场，或在盘件未过"
+                "读侧词表门）——照常从交付件原料判读"
+            )
+        else:
+            lines.append(
+                "- **E′ 共享先验**（脊柱预蒸馏的中性热点 Top-N：程序面读数＋方法"
+                "披露，**不是选型结论**——排序、dsl 归属与工具链判断归你）："
+            )
+            entries = [
+                item
+                for item in (prior.get("top_n") or [])
+                if isinstance(item, dict) and item.get("name")
+            ]
+            if entries:
+                for item in entries:
+                    lines.append(
+                        f"  - `{item.get('name')}`：占比 {item.get('score_pct')}%"
+                    )
+                    for ev in item.get("evidence") or []:
+                        lines.append(f"      - 证据：{ev}")
+            else:
+                lines.append(
+                    "  - top_n 为空（材料在场但无可解析算子级摘要，或缺料面见"
+                    "下方披露）"
+                )
+            for note in prior.get("notes") or []:
+                lines.append(f"  - 披露：{note}")
 
     if proj.selected is not None:
         lines += ["- **本轮选中的算子**："]
