@@ -24,6 +24,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from msagent.tuner_orchestrator.phases import domain_machine as dm
 from msagent.tuner_orchestrator.phases import op_machine as om
 from msagent.tuner_orchestrator.phases.model import (
     ATTRIBUTION,
@@ -32,6 +33,8 @@ from msagent.tuner_orchestrator.phases.model import (
     BLOCKED_REASONS,
     CLOSE,
     DECIDE,
+    DOMAIN_QUANT,
+    DOMAIN_SERVING,
     E2E_VALIDATE,
     INIT,
     OPERATOR_TUNING,
@@ -913,8 +916,18 @@ def _attribution(inputs: dict[str, Any]) -> Decision | None:
     if not gates["AT-1"]:
         return None  # 归因仍在进行
 
-    # 非算子瓶颈 → 输出优化路径建议后结束（原 N 路径）
+    # 非算子瓶颈 → 输出优化路径建议后结束（原 N 路径）；注册域未走完时先
+    # 改道域弧（SB2 域接手①：非算子瓶颈正是域插件的主场——通信/调度/服务
+    # 配置类优化在 ATTRIBUTION 侧只能给建议，域弧能真测真采纳）
     if inputs.get("non_operator_bottleneck"):
+        handoff = _domain_handoff(
+            inputs,
+            gates,
+            site="瓶颈非算子类：输出通信/调度/Host/内存优化路径建议，"
+            "不做源码修改",
+        )
+        if handoff is not None:
+            return handoff
         return _decision(
             CLOSE,
             ExitReason.CLOSE_NON_OPERATOR,
@@ -1287,6 +1300,19 @@ def _decide(inputs: dict[str, Any]) -> Decision | None:
         return None
     if verdict.startswith("stop_") or verdict.startswith("rollback_then_stop"):
         reason = verdict.replace("rollback_then_", "")
+        # 域接手（SB2 域接手②）只认**软收口类**：候选耗尽/无增益是「kernel 弧
+        # 走到头了」的判断，宏周期链还有域弧可走时就该续走；硬门（预算尽/
+        # 轮数上限/目标达标）不接手——**预算门高于任何建议**，达标是事实不是
+        # 建议，轮帽是用户拍过的上限。三者在域控制面（control_decision）有
+        # 各自的同款门，那里才是它们的裁判席
+        if reason in (ExitReason.STOP_EXHAUSTED, ExitReason.STOP_NO_GAIN):
+            handoff = _domain_handoff(
+                inputs,
+                gates,
+                site=f"kernel 弧 {reason} 收口",
+            )
+            if handoff is not None:
+                return handoff
         return _decision(CLOSE, reason, gates, inputs)
     # continue / rollback_then_continue → 下一轮重新采集
     return _decision(
@@ -1330,6 +1356,76 @@ def _rollback(inputs: dict[str, Any]) -> Decision | None:
     return None
 
 
+def _domain_handoff(
+    inputs: dict[str, Any], gates: dict[str, bool], *, site: str
+) -> Decision | None:
+    """域接手判定（ATTRIBUTION 非算子瓶颈 / DECIDE 软收口类共用的改路由面）。
+
+    入：``inputs`` 冻结输入（须含注册面三键——``domain_registry_active``/
+    ``domain_registry_errors``/``domain_next_phase``，由协调器在 ATTRIBUTION/
+    DECIDE 的 freeze 里注入）、``gates`` 调用方的门禁结果（进结论保审计完整）、
+    ``site`` 接手点的语义描述（进 detail——两个调用方各自的收口语境）。
+    出：改道决策（DOMAIN_HANDOFF/BLOCKED_DOMAIN_REGISTRY）；``None``＝无域
+    可接或不接手（调用方按原路径收口）。
+
+    三键语义：注册件缺席＝三键全缺＝老 run 退化形（不接手，行为零变化）；
+    注册件在场且合法＝``domain_registry_active`` 真、``domain_next_phase``
+    为第一未访域相位（本宏周期内）；注册件在场但不合法＝errors 非空＝
+    **具名停车**（fail-closed：接入意图在场而接入不了，静默忽略比停车贵）。
+    """
+    errors = inputs.get("domain_registry_errors")
+    if isinstance(errors, list) and errors:
+        return _blocked(
+            "BLOCKED_DOMAIN_REGISTRY",
+            inputs,
+            gates,
+            _with_field_errors(
+                f"{site}——本可改道域弧，但域插件注册表不合法", inputs,
+                "domain_registry_errors",
+            ),
+        )
+    next_phase = inputs.get("domain_next_phase")
+    if not inputs.get("domain_registry_active"):
+        return None
+    if isinstance(next_phase, str) and next_phase:
+        return _decision(
+            next_phase,
+            ExitReason.DOMAIN_HANDOFF,
+            gates,
+            inputs,
+            detail=(
+                f"{site}；注册域未走完（本宏周期）——改道 {next_phase} 走域弧"
+                "（黑盒插件逐提案真测真采纳），kernel 弧的收口建议随交卸存档"
+            ),
+        )
+    return None
+
+
+def _domain_phase(inputs: dict[str, Any]) -> Decision | None:
+    """DOMAIN_SERVING / DOMAIN_QUANT：子状态到 CONTROL 才有相位出口。
+
+    子状态未到 DOMAIN_CONTROL 时恒 ``None``（域轮还在推进——「现在该派什么」
+    由子状态机的派发表回答，相位层不越权）；到 CONTROL 即调
+    :func:`domain_machine.control_decision`（四动**脊柱自判**＋三闸——
+    五裁①，判序与语义见其自身 docstring）。注册面在此复验：进了域相位而
+    注册件不在场/不合法，都是结构性异常（进域的路由本要求注册面活着），
+    fail-closed 停车。
+    """
+    if not inputs.get("domain_registry_active") or inputs.get(
+        "domain_registry_errors"
+    ):
+        errors = inputs.get("domain_registry_errors")
+        detail = "域相位内注册面失活（注册件被移走或损坏）"
+        if isinstance(errors, list) and errors:
+            detail = _with_field_errors(
+                "域相位内注册件不合法", inputs, "domain_registry_errors"
+            )
+        return _blocked("BLOCKED_DOMAIN_REGISTRY", inputs, {}, detail)
+    if inputs.get("domain_state") != dm.DOMAIN_CONTROL:
+        return None  # 域轮推进中：子状态机管「走到哪」，派发表管「派什么」
+    return dm.control_decision(inputs)
+
+
 _HANDLERS = {
     INIT: _init,
     PREFLIGHT: _preflight,
@@ -1341,6 +1437,8 @@ _HANDLERS = {
     E2E_VALIDATE: _e2e_validate,
     DECIDE: _decide,
     ROLLBACK: _rollback,
+    DOMAIN_SERVING: _domain_phase,
+    DOMAIN_QUANT: _domain_phase,
 }
 
 

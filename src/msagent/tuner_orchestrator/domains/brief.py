@@ -1,0 +1,501 @@
+"""handoff_brief 生成器（SB2-2：1111/1112 契约 §1——v1.2 装配面）。
+
+**定位**：把脊柱自有的事实装配成域代理的委任状。生成器的全部纪律都是
+「**单源抄送**」——口径漂移是归因四层缺陷的根，从源头杜绝：
+
+* workload／起服面／量具实参数 ← ``baseline/resolved.json``（env.resolve 的
+  冻结产物，launch 起服走的就是它——brief 与真起服同源才不会指错路）；
+* 框架版本四键 ← ``baseline/env_versions.json``（d31e589 快照族；盘上键名
+  ``vllm-ascend``/``CANN`` 归一成 schema 的 ``vllm_ascend``/``cann``）；
+* 基线读数/噪声带 ← 调起方传入（量具实测面，不在此重算）；
+* 生效面（flags/env/编辑栈）← 调起方传入或从 serve_command 解析。
+
+**v1.2 增量**（1112 档①③④＋五裁③）：
+
+* **launch 段**（①）：``baseline_reference.launch``＝{argv, env, recipe_ref,
+  multi_node}——argv 直抄 serve_command（完整可复现起服面，不再只给指针）；
+  multi_node 单机恒 None（**多机机器面按单机全弧先行分期**，开放点 10）。
+* **多机 schema、单机发射**（④）：hardware 翻 ``nodes[]``（单机＝恰一项、
+  interconnect 缺席——无单源不臆造）；grant 翻 ``nodes[]``＋service_ports
+  逐节点；``workload.anchor_point``＝"{host}:cards-{…}" 单机坐标。
+* **shared_evidence 收口**（五裁③）：``{"prior_artifacts": [...]}``——上一轮
+  subagent 输出的产物路径（首轮空数组）；脊柱自家 hotspots **不进先验段**，
+  由调起方以 ``read_only_paths`` 注入白名单（先验与脊柱产物分家）。
+* **prior_state＝指针**：上一轮 result.json 路径（或 null）——五裁①后插件
+  自管记忆，脊柱只转写指针。
+
+**起服完整性契约**（§1 十段语义 4）：``launch_recipe``/``recipe_ref`` 指向
+resolved.json 冻结件，且该件**必须**进 ``process.read_only_paths``——指针
+不进白名单＝死链，本生成器把两件事绑在同一处落（装配期保证，不靠调用方
+自觉）。
+
+**输入侧清零**（S1-5「未验证参考不进 brief」纪律的承接面）：先验只收
+调起方点名的 ``prior_artifacts``——生成器不自己去翻 run 目录猜「什么算
+先验」，未验证的参考根本没有进 brief 的通道。
+
+**确定性**：``brief_id`` 由 (slot, macro_cycle, round) 决定——同轮重生成
+（崩溃恢复重发车）不换对账键，result 对账跨重试稳定。
+
+**失败形态**：装配期 fail-closed——单源缺关键面（版本四键不全、卡号坐标
+解析不出、起服 argv 不成形）直接 :class:`ValueError`，不生成半份 brief
+（校验器会拒的件，生成器就不该吐出来）。
+
+产物形态由 :func:`~msagent.tuner_orchestrator.domains.handoff.validate_domain_brief`
+钉死；本模块只装配不落盘（写盘归 spawn 执行器——生成与交付分离，测试面
+零盘面副作用）。
+"""
+
+from __future__ import annotations
+
+import socket
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from msagent.tuner_orchestrator.phases import model as pm
+
+__all__ = [
+    "DEFAULT_MAXIMIZE_AXIS",
+    "DomainBriefSources",
+    "LeaseGrant",
+    "build_domain_brief",
+    "domain_round_dir",
+    "serving_flags_from_command",
+]
+
+# 优化轴缺省（本脊柱 E2E 判定轴——aisbench 吞吐；显式传入可覆盖）
+DEFAULT_MAXIMIZE_AXIS = "throughput_qps"
+
+# env_versions.json 盘上键名 → brief schema 键名的归一表（单源抄送不改源、
+# 只在抄送口换名——两套键名各自服务各自的消费面）
+_VERSION_KEY_ALIASES = {
+    "vllm": "vllm",
+    "vllm-ascend": "vllm_ascend",
+    "vllm_ascend": "vllm_ascend",
+    "torch_npu": "torch_npu",
+    "CANN": "cann",
+    "cann": "cann",
+}
+
+# 租借段的三枚文字钉（契约 §1 第 7 段——全权授予/收回条款/数值位阶；
+# 固定契约语言，不随 run 漂移）
+_OWNERSHIP_TERMS = (
+    "租借期内卡/端口/服务全权（起停自由；脊柱自家 serve 已于发车前让渡停机，"
+    "卡面独占）"
+)
+_RELEASE_TERMS = "到期或交卷即收回；脊柱收回后验占用清零"
+_SELF_TEST_TERMS = (
+    "租借内允许自测；数值只作 internal_validation（声明），终审归脊柱 pair"
+)
+
+# 计分法文字钉（CLAUDE.md §2/§3 判定纪律——同窗同机、中位、golden 必过）
+_SCORING = "same-window same-machine pair, median of 3, candidate vs baseline"
+
+# serve_command 旗标名 → identity.model 键（dtype/quantization 单源抄送面）
+_FLAG_TO_MODEL_KEYS = {
+    "dtype": "dtype",
+    "quantization": "quantization",
+}
+# serve_command 旗标名 → identity.model.parallelism 键
+_FLAG_TO_PARALLELISM_KEYS = {
+    "tensor-parallel-size": "tp",
+    "pipeline-parallel-size": "pp",
+    "expert-parallel-size": "ep",
+}
+
+
+@dataclass(frozen=True)
+class LeaseGrant:
+    """租借型授权面（提议型不构造本件——grant 段为 null）。
+
+    v1.2④：``host`` 入件（单机＝与 identity 同宿主；多机分期后逐节点扩展）。
+    """
+
+    cards: tuple[int, ...]
+    service_ports: tuple[int, ...]
+    lease_window_s: int
+    host: str = ""  # 空＝装配时取本机宿主名
+
+
+@dataclass(frozen=True)
+class DomainBriefSources:
+    """brief 生成的全部输入（调起方＝规划器/谓词层组装，生成器只装配）。
+
+    必填核心＝身份与度量的单源（resolved/env_versions/npu_type/基线读数/
+    噪声带）；先验面缺省空（**输入侧清零**：没点名就不进 brief）；
+    ``effective_*`` 缺省从 resolved 推（flags 从 serve_command 解析、env
+    直抄）——调起方有更准的生效面（如上轮 KEEP 后的配置）就显式传入。
+
+    v1.2 形态：``prior_artifacts``＝上一轮 subagent 输出的产物路径（五裁③，
+    进 shared_evidence＋read_only）；``prior_state``＝上一轮 result.json
+    路径串（指针非内容）；``read_only_extras``＝脊柱自家产物的只读白名单
+    注入口（hotspots/resolved 等进此不进先验段）。
+    """
+
+    run_dir: Path
+    slot: str  # 注册清单键（serving/quant）
+    macro_cycle: int
+    round_no: int
+    resolved: dict[str, Any]  # baseline/resolved.json
+    env_versions: dict[str, Any]  # baseline/env_versions.json
+    npu_type: str  # 卡型（如 Ascend910B4）——hardware.nodes[].npu 的单源
+    baseline_metrics: dict[str, float]  # 轴→读数（同窗同机实测）
+    noise_band_pct: float
+    deadline_wall_clock_s: int
+    max_turns: int
+    code_id: str  # caller 审计面（observe 的码面指纹）
+    # ── 可选先验面（缺省零——未点名不进 brief）──
+    maximize: str = DEFAULT_MAXIMIZE_AXIS
+    user_goal: tuple[str, str, float] | None = None  # (metric, op, value)
+    prior_artifacts: tuple[str, ...] = ()  # 上一轮 subagent 产物路径（五裁③）
+    effective_serving_flags: dict[str, Any] | None = None
+    effective_env: dict[str, Any] | None = None
+    code_edits: tuple[dict[str, Any], ...] = ()
+    prior_state: str | None = None  # 上一轮 result.json 路径（指针）
+    read_only_extras: tuple[str, ...] = ()  # 脊柱自家产物（hotspots 等）
+    host: str = ""  # 宿主名（空＝装配时取 socket.gethostname()）
+    dataset_ref: str | None = None  # 负载数据集指针（有则进 workload）
+    forbidden_changes: tuple[str, ...] = ("tp_degree",)
+    no_regression_axes: tuple[str, ...] = ()
+    golden_check: bool = True
+    warmup_runs: int = 1
+    measure_runs: int = 3
+    baseline_artifacts_dir: str | None = None
+    memory_gb_per_card: float | None = None
+    container_image: str | None = None
+    container_name: str | None = None
+    grant: LeaseGrant | None = None  # 非 None＝租借型
+
+
+def domain_round_dir(run_dir: Path, slot: str, macro_cycle: int, round_no: int) -> Path:
+    """出：本域轮的隔离工作区（一切写入面的根；绝对路径——插件进程视角）。"""
+    return Path(run_dir) / "domains" / slot / f"c{macro_cycle}-r{round_no}"
+
+
+def serving_flags_from_command(serve_command: Any) -> dict[str, Any]:
+    """从 serve_command argv 解析 serving flags 面（``--key value``／裸开关）。
+
+    入：``serve_command``（resolved 的完整 argv）。出：旗标字典（值做
+    int/float/bool 类型还原，还原不了的留字符串）。entrypoint 与位置参数
+    （``vllm serve <model>``）跳过；单横线短旗不在 vllm 面、不认。
+    """
+    if not isinstance(serve_command, list):
+        return {}
+    args = [str(a) for a in serve_command]
+    flags: dict[str, Any] = {}
+    i = 0
+    while i < len(args) and not args[i].startswith("--"):
+        i += 1  # 跳过 entrypoint 与位置参数（模型路径等）
+    while i < len(args):
+        token = args[i]
+        if not token.startswith("--"):
+            i += 1
+            continue
+        key = token.lstrip("-")
+        if i + 1 < len(args) and not args[i + 1].startswith("--"):
+            flags[key] = _coerce_flag_value(args[i + 1])
+            i += 2
+        else:
+            flags[key] = True
+            i += 1
+    return flags
+
+
+def _coerce_flag_value(raw: str) -> Any:
+    """旗标值的 JSON 友好还原（int→float→bool→str；失败留原串）。"""
+    try:
+        return int(raw)
+    except ValueError:
+        pass
+    try:
+        return float(raw)
+    except ValueError:
+        pass
+    if raw.lower() in ("true", "false"):
+        return raw.lower() == "true"
+    return raw
+
+
+def _cards_from_resolved(resolved: dict[str, Any]) -> tuple[int, ...]:
+    """npu_devices 单源解析成卡号元组（"0,1"／[0,1] 两形态；空/坏＝装配期炸）。"""
+    raw = resolved.get("npu_devices")
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+    elif isinstance(raw, (list, tuple)):
+        parts = [str(p).strip() for p in raw]
+    else:
+        parts = []
+    try:
+        cards = tuple(int(p) for p in parts)
+    except ValueError as exc:
+        raise ValueError(
+            f"npu_devices 解析不出卡号坐标（{raw!r}）——brief 的硬件面不能装糊涂"
+        ) from exc
+    if not cards:
+        raise ValueError("npu_devices 为空——不知道在哪干，brief 不生成")
+    return cards
+
+
+def _argv_from_resolved(resolved: dict[str, Any]) -> list[str]:
+    """serve_command 单源抄送成 launch.argv（v1.2①——完整可复现起服面）。
+
+    非列表/空列表＝装配期炸：launch 段的存在意义就是让插件不必猜怎么起服，
+    指针之外给实物；起服面不成形，brief 不生成。
+    """
+    serve_command = resolved.get("serve_command")
+    if not isinstance(serve_command, list) or not serve_command:
+        raise ValueError(
+            f"resolved.serve_command 不成形（{serve_command!r}）——launch.argv "
+            "单源不齐，brief 不生成"
+        )
+    return [str(a) for a in serve_command]
+
+
+def _versions_from_snapshot(env_versions: dict[str, Any]) -> dict[str, str]:
+    """env_versions.json 盘面 → 版本四键（缺一键＝装配期炸，不生成半份 brief）。"""
+    normalized = {
+        _VERSION_KEY_ALIASES[key]: value
+        for key, value in env_versions.items()
+        if key in _VERSION_KEY_ALIASES
+    }
+    missing = [k for k in ("vllm", "vllm_ascend", "torch_npu", "cann") if not normalized.get(k)]
+    if missing:
+        raise ValueError(
+            f"env_versions 快照缺版本键：{'、'.join(missing)}"
+            "——identity 的版本面单源不齐，brief 不生成（先补快照）"
+        )
+    return {
+        key: str(normalized[key])
+        for key in ("vllm", "vllm_ascend", "torch_npu", "cann")
+    }
+
+
+def _model_name_from_resolved(resolved: dict[str, Any]) -> str:
+    name = resolved.get("served_model_name") or resolved.get("model_path")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("resolved 缺 served_model_name/model_path——模型身份不齐")
+    return name.strip()
+
+
+def _anchor_point(host: str, cards: tuple[int, ...]) -> str:
+    """单机坐标（v1.2④）："{host}:cards-4-7"（连续段）／"{host}:cards-4,6"（离散）。"""
+    if all(cards[i] + 1 == cards[i + 1] for i in range(len(cards) - 1)):
+        if len(cards) == 1:
+            span = str(cards[0])
+        else:
+            span = f"{cards[0]}-{cards[-1]}"
+    else:
+        span = ",".join(str(c) for c in cards)
+    return f"{host}:cards-{span}"
+
+
+def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
+    """装配一份 handoff_brief（§1 十段 v1.2——纯函数，零盘面副作用）。
+
+    入：``sources`` 单源事实。出：brief dict（保证过
+    :func:`~msagent.tuner_orchestrator.domains.handoff.validate_domain_brief`；
+    单源缺关键面时 :class:`ValueError` 装配期炸——校验器会拒的件，生成器
+    就不该吐出来）。
+    """
+    resolved = sources.resolved
+    run_dir = Path(sources.run_dir)
+    slot = sources.slot
+    if slot not in pm.DOMAIN_PHASE_NAMES:
+        raise ValueError(
+            f"slot {slot!r} 不在域相位词表内（{list(pm.DOMAIN_PHASE_NAMES)}）"
+        )
+
+    cards = _cards_from_resolved(resolved)
+    versions = _versions_from_snapshot(sources.env_versions)
+    argv = _argv_from_resolved(resolved)
+    model_path = resolved.get("model_path")
+    if not isinstance(model_path, str) or not model_path.strip():
+        raise ValueError("resolved 缺 model_path——模型身份不齐")
+
+    host = sources.host or socket.gethostname()
+    workspace = domain_round_dir(run_dir, slot, sources.macro_cycle, sources.round_no)
+    resolved_path = run_dir / "baseline" / "resolved.json"
+    baseline_dir = sources.baseline_artifacts_dir or str(run_dir / "baseline")
+
+    serving_flags = (
+        sources.effective_serving_flags
+        if sources.effective_serving_flags is not None
+        else serving_flags_from_command(resolved.get("serve_command"))
+    )
+    effective_env = (
+        sources.effective_env
+        if sources.effective_env is not None
+        else dict(resolved.get("env") or {})
+    )
+
+    perf = dict((resolved.get("aisbench_args") or {}).get("perf") or {})
+    bench_protocol = {"tool": "aisbench", **perf}
+
+    # identity.model 的可推导增面：dtype/quantization/并行度从 serve_command
+    # 旗标单源抄送（解析不出的键缺席——不臆造）
+    model_section: dict[str, Any] = {
+        "name": _model_name_from_resolved(resolved),
+        "path": model_path,
+    }
+    for flag_key, model_key in _FLAG_TO_MODEL_KEYS.items():
+        value = serving_flags.get(flag_key)
+        if isinstance(value, str) and value.strip():
+            model_section[model_key] = value.strip()
+    parallelism = {
+        model_key: serving_flags[flag_key]
+        for flag_key, model_key in _FLAG_TO_PARALLELISM_KEYS.items()
+        if isinstance(serving_flags.get(flag_key), int)
+        and not isinstance(serving_flags.get(flag_key), bool)
+    }
+    if parallelism:
+        model_section["parallelism"] = dict(parallelism)
+
+    # 判式：显式目标在场用显式目标；否则「打过基线读数」——增量目标语义
+    # （target_gain_pct）由调起方折算成轴判式后传入，生成器不猜。
+    if sources.user_goal is not None:
+        metric, op, value = sources.user_goal
+        judge = {"metric": metric, "op": op, "value": value}
+        user_goal: dict[str, Any] = {
+            "metric": metric,
+            "op": op,
+            "value": value,
+            "declared": True,
+        }
+    else:
+        judge = {
+            "metric": sources.maximize,
+            "op": ">",
+            "value": float(sources.baseline_metrics.get(sources.maximize, 0.0)),
+        }
+        user_goal = {"declared": False}
+
+    # v1.2④：租借凭证翻 nodes[]＋service_ports 逐节点（单机＝恰一项）
+    grant_section: dict[str, Any] | None = None
+    if sources.grant is not None:
+        grant_host = sources.grant.host or host
+        grant_section = {
+            "nodes": [{"host": grant_host, "cards": list(sources.grant.cards)}],
+            "service_ports": {grant_host: list(sources.grant.service_ports)},
+            "lease_window_s": sources.grant.lease_window_s,
+            "ownership": _OWNERSHIP_TERMS,
+            "release_terms": _RELEASE_TERMS,
+            "self_test": _SELF_TEST_TERMS,
+        }
+
+    # v1.2④：hardware 翻 nodes[]（单机＝恰一项；interconnect 无单源不臆造、
+    # 缺席——多机机器面按单机全弧先行分期，开放点 10）
+    hardware_node: dict[str, Any] = {
+        "host": host,
+        "role": "head",
+        "npu": sources.npu_type,
+        "cards": list(cards),
+    }
+    if sources.memory_gb_per_card is not None:
+        hardware_node["memory_gb_per_card"] = sources.memory_gb_per_card
+    container = {
+        key: value
+        for key, value in (
+            ("image", sources.container_image),
+            ("name", sources.container_name),
+        )
+        if value
+    }
+    if container:
+        hardware_node["container"] = container
+    hardware: dict[str, Any] = {
+        "topology": "single_node",
+        "nodes": [hardware_node],
+    }
+
+    workload: dict[str, Any] = {
+        "isl": int(perf.get("input_len", 0)),
+        "osl": int(perf.get("output_len", 0)),
+        "conc": int(perf.get("batch_size", 0)),
+        "anchor_point": _anchor_point(host, cards),
+    }
+    if sources.dataset_ref:
+        workload["dataset_ref"] = sources.dataset_ref
+
+    # 读侧白名单：起服完整性契约——recipe 指针必须在场（绑死，不靠调用方
+    # 自觉）；先验产物路径（插件要读的上一轮输出）与脊柱自家产物
+    # （hotspots 等——read_only_extras 注入口）随行；去重保序。
+    read_only: list[str] = []
+    for candidate in (
+        str(resolved_path),
+        baseline_dir,
+        *sources.prior_artifacts,
+        *sources.read_only_extras,
+    ):
+        if candidate and candidate not in read_only:
+            read_only.append(candidate)
+
+    return {
+        "schema_version": "1.2",
+        "brief_id": f"brief-{slot}-c{sources.macro_cycle}-r{sources.round_no}",
+        "run_id": run_dir.name,
+        "domain": slot,
+        "slot": pm.domain_phase_name(slot),
+        "cycle": {"macro_cycle": sources.macro_cycle, "round": sources.round_no},
+        "caller": f"spine:tuner_orchestrator@{sources.code_id}",
+        "identity": {
+            "model": model_section,
+            "framework": {
+                "name": "vllm-ascend",
+                "versions": versions,
+            },
+            "hardware": hardware,
+        },
+        "objective": {
+            "user_goal": user_goal,
+            "maximize": sources.maximize,
+            "constraints": {
+                "golden_pass_required": sources.golden_check,
+                "no_regression_axes": list(sources.no_regression_axes),
+                "forbidden_changes": list(sources.forbidden_changes),
+            },
+        },
+        "workload": workload,
+        "baseline_reference": {
+            "effective_config": {
+                "serving_flags": dict(serving_flags),
+                "env": effective_env,
+                "launch_recipe": str(resolved_path),
+                "code_edits": [dict(e) for e in sources.code_edits],
+            },
+            # v1.2①：launch＝完整可复现起服面（argv 直抄 serve_command——
+            # 指针之外给实物；multi_node 单机恒 None）
+            "launch": {
+                "argv": argv,
+                "env": dict(effective_env),
+                "recipe_ref": str(resolved_path),
+                "multi_node": None,
+            },
+            "metrics": dict(sources.baseline_metrics),
+            "noise_band_pct": float(sources.noise_band_pct),
+            "artifacts_dir": baseline_dir,
+        },
+        "measurement_protocol": {
+            "judge": judge,
+            "scoring": _SCORING,
+            "warmup_runs": sources.warmup_runs,
+            "measure_runs": sources.measure_runs,
+            "golden_check": sources.golden_check,
+            "bench_protocol": bench_protocol,
+        },
+        "resource_grant": grant_section,
+        # 五裁③：上一轮 subagent 输出的产物路径（首轮＝空数组）；脊柱自家
+        # hotspots 走 read_only_paths 不进此段
+        "shared_evidence": {
+            "prior_artifacts": [str(p) for p in sources.prior_artifacts],
+        },
+        "process": {
+            "workspace_dir": str(workspace),
+            "scratch_dir": str(workspace / "scratch"),
+            "evidence_dir": str(workspace / "evidence"),
+            "result_path": str(workspace / "result.json"),
+            "read_only_paths": read_only,
+            "deadline_wall_clock_s": sources.deadline_wall_clock_s,
+            "budget": {"max_turns": sources.max_turns},
+            "prior_state": sources.prior_state,
+        },
+    }

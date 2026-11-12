@@ -1,30 +1,50 @@
-"""域槽位包（v7 S1-5：day-one schema，本轮不接域——零执行体）。
+"""域槽位包（SB2 域对外接口 v1：契约面三件——注册清单/brief/result）。
 
-多域调优的委托面先冻结契约、后接执行：调起侧（脊柱）与接收侧（域 agent）
-共享的委托封套 schema 在 :mod:`.handoff`，五个字段组各答一个问题（在哪干／
-拿什么负载说话／从哪起步／有没有同构参考／按什么口径判好坏——设计档 §8）。
+多域调优的委托面按 1111 契约冻结（GEAK 黑盒：brief 入/result 出、零内部
+工具面、不介入内部流程）：
 
-槽位名（S4a-7 接线窗启用，此处只声明词表）：
+* :mod:`.registry` — run 侧 ``domain_plugins.json`` 装载校验（注册面：
+  哪个槽位有谁、怎么调、什么形态；缺席＝零注册＝老 run 退化形）；
+* :mod:`.handoff` — handoff_brief.json 的 schema 校验（§1 十段词表门，
+  S1-5 五组骨架按契约落点演进）；
+* :mod:`.result` — domain_result.json 的 schema 校验（§2 九段＋§3 控制面
+  一致性硬规则）。
 
-* ``framework`` — 框架补丁域（vllm-ascend 侧的框架级改动）
-* ``serving`` — 服役配置域（flags/env/起服配方）
+brief_id 对账与 identity_echo 比对（需要 brief 在手）归验账器（SB2-3 后续件），
+不在本包的纯 schema 层。
+
+槽位词表（注册面键控位）：
+
+* ``framework`` — 框架补丁域（v1 链位未开——注册它会被具名拒绝，开链位须
+  用户点名）
+* ``serving`` — 服役配置域（v1 参考插件即此槽）
 * ``quant`` — 量化域
 
-**v1 单域运行**（kernel 域即现役算子调优弧）不经本包——本包是「域接入」的
-接口位（开发计划 §7.4 照录：域接入候令另排段，S1-5 schema＋S4a-7 槽位即其
-接口）。SWEEP 槽位不在本包（设计档 §4.4 留存规格，回归三触发后插回）。
+SWEEP 槽位不在本包（裁 A＝先不建；设计档 §4.4 留存规格）。
 """
 
 from msagent.tuner_orchestrator.domains.handoff import (
-    DOMAIN_HANDOFF_GROUPS,
-    validate_domain_handoff,
+    BRIEF_SCHEMA_VERSION,
+    BRIEF_TOP_LEVEL,
+    validate_domain_brief,
+)
+from msagent.tuner_orchestrator.domains.result import (
+    RESULT_SCHEMA_VERSION,
+    RESULT_TOP_LEVEL,
+    STATUS_VALUES,
+    validate_domain_result,
 )
 
 __all__ = [
-    "DOMAIN_HANDOFF_GROUPS",
+    "BRIEF_SCHEMA_VERSION",
+    "BRIEF_TOP_LEVEL",
     "DOMAIN_SLOT_NAMES",
-    "validate_domain_handoff",
+    "RESULT_SCHEMA_VERSION",
+    "RESULT_TOP_LEVEL",
+    "STATUS_VALUES",
+    "validate_domain_brief",
+    "validate_domain_result",
 ]
 
-# 域槽位词表：S4a-7 接线窗的键控位（现零执行体——声明先于使用，接口才不漂移）
+# 域槽位词表：注册清单/相位机/brief 三面的公共键控位（声明先于使用，接口才不漂移）
 DOMAIN_SLOT_NAMES = ("framework", "serving", "quant")

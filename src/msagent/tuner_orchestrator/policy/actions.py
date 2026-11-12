@@ -58,6 +58,11 @@ SIDE_EFFECT_NAMES = (
     "profiling",  # 打开采集开关，产生大量落盘
     "workspace_write",  # 写代码工作树
     "state_write",  # 写控制面的账（裁决、生效态）
+    # 域代理轮的进程面（SB2）：spawn 起外部插件进程（占租借卡/端口/显存）、
+    # collect 会收队收割——两向都改变机器占用面，且 collect 的幂等键不随轮询
+    # 变而结论随时间变，复用＝拿首次轮询钉死后续（执行器模块 docstring 钉的
+    # 派发纪律在此落成目录面）
+    "domain_lease",
 )
 
 # 域词表（v7 S1-2「域×类」维度的域侧）：动作作用的目标面。v1 全量动作都在
@@ -235,7 +240,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         "service.start",
         klass="exploration",
         proposable=False,
-        phases=(pm.BASELINE, pm.REDEPLOY),
+        phases=(pm.BASELINE, pm.REDEPLOY, pm.DOMAIN_SERVING, pm.DOMAIN_QUANT),
         runtime_min=8.0,
         description="后台拉起 vLLM 服务并轮询就绪；落 PID 与服务登记",
         side_effects=("service_lifecycle",),
@@ -245,7 +250,13 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         "service.stop",
         klass="exploration",
         proposable=False,
-        phases=(pm.BASELINE, pm.REDEPLOY, pm.CLOSE),
+        phases=(
+            pm.BASELINE,
+            pm.REDEPLOY,
+            pm.CLOSE,
+            pm.DOMAIN_SERVING,
+            pm.DOMAIN_QUANT,
+        ),
         runtime_min=1.0,
         description="按自身 serve.pid 的进程组停服务（防自杀纪律代码化）",
         side_effects=("service_lifecycle",),
@@ -255,7 +266,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         "bench.golden",
         klass="exploration",
         proposable=False,
-        phases=(pm.BASELINE, pm.E2E_VALIDATE),
+        phases=(pm.BASELINE, pm.E2E_VALIDATE, pm.DOMAIN_SERVING, pm.DOMAIN_QUANT),
         runtime_min=15.0,
         description="golden 精度基准（固定 seed、温度 0、并发 1，逐请求落盘）",
         resources=("service",),
@@ -264,7 +275,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         "bench.perf",
         klass="exploration",
         proposable=False,
-        phases=(pm.BASELINE, pm.E2E_VALIDATE),
+        phases=(pm.BASELINE, pm.E2E_VALIDATE, pm.DOMAIN_SERVING, pm.DOMAIN_QUANT),
         runtime_min=12.0,
         description="perf 性能基准（stable_stage 稳态口径，多轮取中位）",
         resources=("service",),
@@ -273,7 +284,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         "bench.aggregate",
         klass="exploration",
         proposable=False,
-        phases=(pm.BASELINE, pm.E2E_VALIDATE),
+        phases=(pm.BASELINE, pm.E2E_VALIDATE, pm.DOMAIN_SERVING, pm.DOMAIN_QUANT),
         runtime_min=0.5,
         description="把多轮 perf 结果归一化并取中位数",
     ),
@@ -345,7 +356,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         "report.golden_compare",
         klass="exploration",
         proposable=False,
-        phases=(pm.BASELINE, pm.E2E_VALIDATE),
+        phases=(pm.BASELINE, pm.E2E_VALIDATE, pm.DOMAIN_SERVING, pm.DOMAIN_QUANT),
         runtime_min=2.0,
         description="逐请求比对前后预测，给出一致率与是否落入底座",
     ),
@@ -764,6 +775,41 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         evidence=("bound_verdict",),
         # 改动必须落成不可变记录；单变量那一项另记，便于事后核"这一轮改了什么"
         args=("op", "edit_round", "diff", "variable"),
+    ),
+    # ---- 域代理轮（SB2-3）：内部直派，黑盒只钉 I/O＋状态切换 ----
+    # 分工钉死：让渡/收回序列（§3.2）与四动映射是机器层（子状态机＋协调器）的
+    # 编排面，执行器只提供 spawn/collect 原语——描述里说清这道分界，读目录者
+    # 不至于把 lease 序列的账记到执行器头上。collect 的 klass 落 promotion：
+    # 收账验账把域轮推进 CONTROL，是轮次状态的前进面（审批分级按行动类只及
+    # 提案面，internal-only 条目的 klass 是信息列）。
+    _m(
+        "domain.spawn",
+        klass="exploration",
+        proposable=False,
+        phases=(pm.DOMAIN_SERVING, pm.DOMAIN_QUANT),
+        runtime_min=1.0,
+        description=(
+            "发车域代理轮：三闸（崩溃恢复优先/租借卡忙拒发/预算门）→ brief 落盘"
+            "（单点写盘）→ 脱管起插件进程（env 注入自停预算/收割标记/归因标记/"
+            "租借设备面）→ spawn.json 记账（跨重启挂钩）。§3.2 让渡序列（停自家"
+            " serve→排干验零→世界态域租借中）由机器层在派发前编排完毕"
+        ),
+        side_effects=("domain_lease",),
+        resources=("npu", "port"),
+    ),
+    _m(
+        "domain.collect",
+        klass="promotion",
+        proposable=False,
+        phases=(pm.DOMAIN_SERVING, pm.DOMAIN_QUANT),
+        runtime_min=1.0,
+        description=(
+            "收账域代理轮：有界轮询（tick 有界才能响应 pause/stop）→ 终态三分"
+            "（交卷验账进场/无卷退出带 stdout 尾/租约到期走 TERM→宽限→KILL 收队"
+            "梯）→ REAP 按标记收割遗留。仍在跑＝still_running 交还机器层下 tick"
+            " 再派；§3.2 收回序列（排干复原起服）由机器层接续编排"
+        ),
+        side_effects=("domain_lease",),
     ),
 )
 

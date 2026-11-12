@@ -23,6 +23,10 @@ from typing import Any
 
 __all__ = [
     "BLOCKED_REASONS",
+    "DOMAIN_PHASE_NAMES",
+    "DOMAIN_PHASES",
+    "DOMAIN_QUANT",
+    "DOMAIN_SERVING",
     "PHASES",
     "PHASE_LETTERS",
     "STOP_REASONS",
@@ -30,6 +34,9 @@ __all__ = [
     "Decision",
     "ExitReason",
     "PhaseState",
+    "domain_phase_name",
+    "domain_slot_of",
+    "is_domain_phase",
     "is_legal_transition",
     "is_stop_reason",
 ]
@@ -46,6 +53,12 @@ REDEPLOY = "REDEPLOY"
 E2E_VALIDATE = "E2E_VALIDATE"
 DECIDE = "DECIDE"
 ROLLBACK = "ROLLBACK"
+# 域相位（SB2 域相位化三裁①：每个外部接入 agent＝顶层相位机的独立成员）。
+# KERNEL 保持内部形态（三裁③裁 B：现役 INIT→…→DECIDE 弧即 KERNEL＋PRELUDE
+# 的内部脊柱弧，不槽位化、零改动）；外部插件只增新相位。SWEEP 不建（裁 A）。
+# 无插件注册＝这些相位零流量＝老 run 逐字节同行为（退化形 PRELUDE→KERNEL）。
+DOMAIN_SERVING = "DOMAIN_SERVING"
+DOMAIN_QUANT = "DOMAIN_QUANT"
 CLOSE = "CLOSE"
 BLOCKED = "BLOCKED"
 
@@ -60,11 +73,47 @@ PHASES: tuple[str, ...] = (
     E2E_VALIDATE,
     DECIDE,
     ROLLBACK,
+    DOMAIN_SERVING,
+    DOMAIN_QUANT,
     CLOSE,
     BLOCKED,
 )
 
-# 与旧 Tuner.md（已下线）字母阶段的对应（事件与报告中并列展示，便于对照旧流程）
+# v1 链位开放的槽位→相位映射（用户三裁②链「PRELUDE→KERNEL/SERVING/QUANT」
+# 按序缺省调）。framework 槽位在域槽位词表内、链位未开（注册它会被注册件
+# 校验具名拒绝）；开链位须用户点名。注册清单装载面（domains.registry）按
+# 本映射解析链序——两处词表由契约测试对账。
+DOMAIN_PHASE_NAMES: dict[str, str] = {
+    "serving": DOMAIN_SERVING,
+    "quant": DOMAIN_QUANT,
+}
+DOMAIN_PHASES: tuple[str, ...] = tuple(DOMAIN_PHASE_NAMES.values())
+
+
+def domain_phase_name(slot: str) -> str:
+    """入：``slot`` 域槽位名（注册件键）。出：该域的顶层相位名。
+
+    未开放链位的槽位抛 :class:`KeyError`——调用方（注册件校验）先行把关，
+    这里不做静默降级（静默＝操作者以为接上了、机器永不调它）。
+    """
+    return DOMAIN_PHASE_NAMES[slot]
+
+
+def domain_slot_of(phase: str) -> str | None:
+    """入：``phase`` 相位名。出：域槽位名（非域相位为 ``None``）。"""
+    for slot, name in DOMAIN_PHASE_NAMES.items():
+        if phase == name:
+            return slot
+    return None
+
+
+def is_domain_phase(phase: str) -> bool:
+    """入：``phase`` 相位名。出：是否为域相位（外部域代理的调起相位）。"""
+    return phase in DOMAIN_PHASES
+
+
+# 与旧 Tuner.md（已下线）字母阶段的对应（事件与报告中并列展示，便于对照旧流程）；
+# 域相位无旧字母对应（新轴），用 DS/DQ 标记以便事件流一眼可辨
 PHASE_LETTERS: dict[str, str] = {
     INIT: "A",
     PREFLIGHT: "B",
@@ -76,6 +125,8 @@ PHASE_LETTERS: dict[str, str] = {
     E2E_VALIDATE: "Q/Q0",
     DECIDE: "R",
     ROLLBACK: "O 回滚",
+    DOMAIN_SERVING: "DS",
+    DOMAIN_QUANT: "DQ",
     CLOSE: "Z/Y",
     BLOCKED: "-",
 }
@@ -96,15 +147,27 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     BASELINE: frozenset({PROFILE, BASELINE, CLOSE, BLOCKED}),
     # 自环：交付件缺失时同口径重采
     PROFILE: frozenset({ATTRIBUTION, PROFILE, CLOSE, BLOCKED}),
-    # 自环：候选 blocked 转次候选；CLOSE：非算子瓶颈；DECIDE：候选池耗尽
-    ATTRIBUTION: frozenset({OPERATOR_TUNING, ATTRIBUTION, DECIDE, CLOSE, BLOCKED}),
+    # 自环：候选 blocked 转次候选；CLOSE：非算子瓶颈；DECIDE：候选池耗尽；
+    # DOMAIN_*：非算子瓶颈且有域注册在场（域接手谓词改路由，表边只管合法）
+    ATTRIBUTION: frozenset(
+        {OPERATOR_TUNING, ATTRIBUTION, DECIDE, DOMAIN_SERVING, DOMAIN_QUANT, CLOSE, BLOCKED}
+    ),
     # 回 ATTRIBUTION：未达回灌门槛换候选（不经 E2E）
     OPERATOR_TUNING: frozenset({REDEPLOY, ATTRIBUTION, CLOSE, BLOCKED}),
     REDEPLOY: frozenset({E2E_VALIDATE, ROLLBACK, CLOSE, BLOCKED}),
     E2E_VALIDATE: frozenset({DECIDE, CLOSE, BLOCKED}),
-    # 回 PROFILE：verdict=continue 开下一轮（热点分布已变，重新采集）
-    DECIDE: frozenset({PROFILE, ROLLBACK, CLOSE, BLOCKED}),
+    # 回 PROFILE：verdict=continue 开下一轮（热点分布已变，重新采集）；
+    # DOMAIN_*：kernel 弧收口类 close（候选耗尽/无增益）且有域注册在场——
+    # 宏周期链续走下一相位（域接手谓词改路由；目标达标/预算尽/轮数上限
+    # 三类硬门 close 不接手——预算门高于任何建议）
+    DECIDE: frozenset({PROFILE, ROLLBACK, DOMAIN_SERVING, DOMAIN_QUANT, CLOSE, BLOCKED}),
     ROLLBACK: frozenset({DECIDE, CLOSE, BLOCKED}),
+    # 域相位：switch_domain→链内下一域（链序 serving→quant，前向不回跳）；
+    # reloop_self→PROFILE＝宏周期 reloop（macro_cycle+1、周期起步重归因）；
+    # CLOSE＝accept_exit（终审过 pair＋golden＋达标）或域链尽三闸关门
+    DOMAIN_SERVING: frozenset({DOMAIN_QUANT, PROFILE, CLOSE, BLOCKED}),
+    # 链末域：reloop 回 kernel 或收口
+    DOMAIN_QUANT: frozenset({PROFILE, CLOSE, BLOCKED}),
     CLOSE: frozenset(),  # 终态
     # 解除后回到被阻塞阶段——目标由 blocked_from 决定，故允许回到任意流程阶段
     BLOCKED: frozenset(set(PHASES) - {BLOCKED}),
@@ -169,6 +232,17 @@ class ExitReason:
     # 正式毙，落 rejected_ops 档案（AT-4 禁令据此禁复活）。不进 carry 触发
     # 元组：候选早已移出活池（qualified_pending_review），结转没有对象
     REJECT_E2E_FINAL = "reject_e2e_final"
+    # 域相位（SB2 契约 §3 控制面四动的相位级落点）：
+    # kernel 弧收口类 close（候选耗尽/无增益/非算子瓶颈）且注册域未走完 →
+    # 宏周期链续走第一未访域相位（domain_handoff）
+    DOMAIN_HANDOFF = "domain_handoff"
+    # 域轮毕、链内还有下一域 → switch_domain（前向不回跳，链序 serving→quant）
+    SWITCH_DOMAIN = "switch_domain"
+    # 域链毕、三闸开着（预算够/衰减门槛值/轮数未顶）→ reloop_self＝宏周期
+    # reloop（macro_cycle+1、回 PROFILE 周期起步重归因、prior_state 带回）
+    RELOOP_SELF = "reloop_self"
+    # （accept_exit 不立新词：Best 过 pair＋golden＋达标 → CLOSE，reason 骑
+    # TARGET_REACHED 既有词——达标词汇与判定面绑定，不因域相位分叉）
     # REDEPLOY / E2E / DECIDE / ROLLBACK
     EFFECTIVE_VERIFIED = "effective_verified"
     VERIFY_FAILED = "verify_failed"
@@ -246,6 +320,9 @@ BLOCKED_REASONS: frozenset[str] = frozenset(
         "BLOCKED_ROUND_ARTIFACT",
         "BLOCKED_ROLLBACK_FAILED",
         "BLOCKED_RECONCILE",
+        # 注册件在场但不合法（SB2-1 fail-closed 不静默降级）：具名停车、
+        # 改好注册件 resume --unblock 解除——静默降级＝把接入意图悄悄扔掉
+        "BLOCKED_DOMAIN_REGISTRY",
     }
 )
 
@@ -298,6 +375,10 @@ class PhaseState:
     blocked_reason: str | None = None
     blocked_detail: dict[str, Any] = field(default_factory=dict)
     stop_reason: str | None = None
+    # 宏周期号（SB2 域相位化）：PRELUDE→KERNEL→域链（serving→quant）走完算
+    # 一个宏周期；reloop_self 时 +1、回 PROFILE 周期起步重归因。老 run 无此
+    # 字段＝0，零行为变化（无域注册时永不递增）。
+    macro_cycle: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """入：无。出：可序列化字典（落盘为 ``state/phase.json``）。"""
@@ -310,6 +391,7 @@ class PhaseState:
             "blocked_reason": self.blocked_reason,
             "blocked_detail": self.blocked_detail,
             "stop_reason": self.stop_reason,
+            "macro_cycle": self.macro_cycle,
         }
 
     @classmethod
@@ -326,4 +408,5 @@ class PhaseState:
             blocked_reason=data.get("blocked_reason"),
             blocked_detail=dict(data.get("blocked_detail", {})),
             stop_reason=data.get("stop_reason"),
+            macro_cycle=int(data.get("macro_cycle", 0) or 0),
         )

@@ -22,16 +22,22 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from msagent.tuner_orchestrator import ladder, process
+from msagent.tuner_orchestrator.domains.result import (
+    load_iteration_log,
+    load_result_proposals,
+)
 from msagent.tuner_orchestrator.executors import distill
 from msagent.tuner_orchestrator.executors import register_all
 from msagent.tuner_orchestrator.executors import report as report_exec
 from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+from msagent.tuner_orchestrator.phases import domain_machine as dm
 from msagent.tuner_orchestrator.phases import handlers, handoff
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases.machine import (
@@ -606,6 +612,14 @@ class Coordinator:
         if phase in handlers.MIXED_PHASES:
             self._advance_op_state(round_no, self._op_facts(round_no))
             inputs = self._freeze(phase, round_no)
+        elif pm.is_domain_phase(phase):
+            # 域相位同款两段式，外加一步「起笔」：freeze 的 domain_state 直读
+            # state/domain-r{N}.json，文件缺席＝domain_state None＝decide 恒
+            # 停留＝相位永远起不来——故每 tick 先幂等补写初始子状态，再推进
+            # 一格、用新子状态重新冻结后规划
+            self._ensure_domain_state(round_no, phase)
+            self._advance_domain_state(round_no, phase)
+            inputs = self._freeze(phase, round_no)
         context = self._plan_context(phase, round_no, inputs)
         if self._dispatch_planned(outcome, context) == "yield":
             return outcome
@@ -666,6 +680,15 @@ class Coordinator:
                     )
                     return outcome
                 return self._apply_decision(outcome, decision, phase)
+            if (
+                pm.is_domain_phase(phase)
+                and not outcome.tasks
+                and self._domain_can_advance(round_no, phase)
+            ):
+                # #49 同族（域对应物）：files 类跳支、判定记账类迁移规划器
+                # 合法空手——子状态机还有格子可走，停泊即进程退出、下一 tick
+                # 永远不来。放行续走；推不动又派不出才落到 idle 账（stalled）
+                return outcome
             return self._handle_idle(outcome)
         return self._apply_decision(outcome, decision, phase)
 
@@ -1372,6 +1395,638 @@ class Coordinator:
             atomic_write_json(self.run_dir / "state" / f"op-r{round_no}.json", state)
         except OSError:
             pass  # 落盘失败不中断循环；恢复时回落到初始子状态
+
+    # ------------------------------------------- 域子状态机（SB2 ⑧：op 版镜像）
+
+    def _domain_registry(self) -> tuple[Any, list[Any]]:
+        """出：``(注册面, 错误清单)``——load_domain_plugins 直读。
+
+        每调用重读不缓存：注册件是操作者面，改盘即改行为，脊柱不该把它冻进
+        内存（spawn 侧与谓词侧读同一份事实的纪律在此兑现）。
+        """
+        from msagent.tuner_orchestrator.domains import registry as dreg
+
+        return dreg.load_domain_plugins(self.run_dir)
+
+    def _domain_routing_keys(self) -> dict[str, Any] | None:
+        """出：ATTRIBUTION/DECIDE 的域接手路由三键；注册件缺席＝None（不注入）。
+
+        在场不合法＝errors 非空＋active 假——谓词侧 BLOCKED_DOMAIN_REGISTRY
+        停车（fail-closed：接入意图在场而接入不了，静默忽略比停车贵）。
+        """
+        registry, errors = self._domain_registry()
+        if registry is None and not errors:
+            return None
+        return {
+            "domain_registry_active": registry is not None and registry.is_active,
+            "domain_registry_errors": [str(e) for e in errors],
+            "domain_next_phase": self._domain_next_phase(registry),
+        }
+
+    def _domain_next_phase(self, registry: Any) -> str | None:
+        """出：本宏周期链序内第一个未访域的相位名；全访毕/无注册＝None。"""
+        if registry is None or not registry.is_active:
+            return None
+        visited = self._domain_visited_slots()
+        for slot in registry.slots_in_order():
+            if slot not in visited:
+                return pm.domain_phase_name(slot)
+        return None
+
+    def _domain_visited_slots(self) -> set[str]:
+        """出：本宏周期内已访域槽位（迁移历史倒查）。
+
+        反向走 history：遇「域相位 → PROFILE」即宏周期边界（reloop 边），更早
+        的访位属上一周期；其余「X → 域相位」的边收集其槽位。BLOCKED 回流不改
+        写访位（unblock 回来还是本周期）。history 随 state/phase.json 全量
+        落盘，resume 后照常成立（decide_entry_exhausted 同款纪律）。
+        """
+        visited: set[str] = set()
+        for entry in reversed(self.machine.state.history):
+            source = str(entry.get("from") or "")
+            target = entry.get("to")
+            if pm.is_domain_phase(source) and target == pm.PROFILE:
+                break
+            if isinstance(target, str) and pm.is_domain_phase(target):
+                slot = pm.domain_slot_of(target)
+                if slot:
+                    visited.add(slot)
+        return visited
+
+    def _domain_task_rows(self, round_no: int) -> list[dict[str, Any]]:
+        """出：本轮任务行归一化（dm.freeze_domain_inputs 的行契约：
+        kind/state/params/metrics——tasks 表的 params_json/metrics_json
+        解析成 dict 后传入，非裸 SQL 行）。"""
+        from msagent.tuner_orchestrator.tasks.model import Task
+
+        rows: list[dict[str, Any]] = []
+        for row in self.store.tasks_by_round(round_no):
+            try:
+                params = Task.from_row(row).params
+            except (KeyError, ValueError):
+                # 坏行按空参处理：equals 行键过滤不认它＝「未做」侧，重派
+                params = {}
+            rows.append(
+                {
+                    "kind": row.get("kind"),
+                    "state": row.get("state"),
+                    "params": params,
+                    "metrics": self.store.task_metrics(row["task_id"]),
+                }
+            )
+        return rows
+
+    def _remaining_budget_s(self) -> float | None:
+        """出：预算墙剩余秒；本 run 不设预算＝None。"""
+        deadline = getattr(self, "_run_deadline", None)
+        if deadline is None:
+            return None
+        return max(0.0, deadline - time.monotonic())
+
+    def _domain_disposable_budget_s(self) -> float | None:
+        """出：可支配余量（墙钟剩余−收尾窗−终审测量价）；无预算＝None。
+
+        域面全部闸门（发车闸/reloop 预算门/轮租约上帽）吃这个口径；保留项
+        常量单源在 dm（CLOSING_RESERVE_SEC/MEASUREMENT_ROUND_SEC）。
+        """
+        remaining = self._remaining_budget_s()
+        if remaining is None:
+            return None
+        return remaining - (dm.CLOSING_RESERVE_SEC + dm.MEASUREMENT_ROUND_SEC)
+
+    def _goal_reached(self) -> bool:
+        """出：user_goal 生效态累计是否已达标（objective 快通道同源判据——
+        tick 头 2½ 的域内对应面，CONTROL 判序第一位）。"""
+        from msagent.tuner_orchestrator.state import decision as sd
+
+        return sd.objective_attained(self.run_dir) is not None
+
+    def _world_checks_snapshot(self) -> dict[str, Any] | None:
+        """出：tick 头落盘的五查快照（读产物——采集一个 tick 一次的纪律）。"""
+        try:
+            data = json.loads(
+                (self.run_dir / "state" / "world_checks.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _macro_cycle_gain_pct(self) -> float | None:
+        """出：本宏周期内已 KEEP 提案的最大实测增量（%）；无 keep＝None。
+
+        周期号取机器态（domain→PROFILE reloop 时 +1，域轮进行中＝当前周期）；
+        逐域轮读 domains/<slot>/c{M}-r*/domain_verdict.json 的 verdict_rows。
+        reloop 衰减门消费——增益 None＝整周期零测量＝关门（无证据不续走）。
+        """
+        domains_dir = self.run_dir / "domains"
+        if not domains_dir.is_dir():
+            return None
+        cycle = int(getattr(self.machine.state, "macro_cycle", 0) or 0)
+        best: float | None = None
+        for verdict_path in domains_dir.glob(f"*/c{cycle}-r*/domain_verdict.json"):
+            try:
+                data = json.loads(verdict_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            for row in data.get("verdict_rows") or []:
+                if not isinstance(row, dict) or row.get("outcome") != "keep":
+                    continue
+                gain = row.get("measured_delta_pct")
+                if isinstance(gain, (int, float)) and (
+                    best is None or float(gain) > best
+                ):
+                    best = float(gain)
+        return best
+
+    def _domain_workspace(
+        self, state: dict[str, Any], round_no: int
+    ) -> Path | None:
+        """出：该域轮的工作区；slot 缺席＝None（路径单源＝brief.domain_round_dir）。"""
+        slot = str(state.get("slot") or "")
+        if not slot:
+            return None
+        from msagent.tuner_orchestrator.domains import brief as dbrief
+
+        return dbrief.domain_round_dir(
+            self.run_dir, slot, int(state.get("macro_cycle") or 0), round_no
+        )
+
+    def _read_domain_result(
+        self, state: dict[str, Any], round_no: int
+    ) -> dict[str, Any] | None:
+        """出：工作区 result.json（隔离/缺件/坏件＝None——收账与提案体共用读点）。"""
+        workspace = self._domain_workspace(state, round_no)
+        if workspace is None:
+            return None
+        try:
+            data = json.loads((workspace / "result.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _domain_proposal_by_id(
+        self, proposal_id: str, state: dict[str, Any], round_no: int
+    ) -> dict[str, Any] | None:
+        """出：**路径制装载**出的该 id 提案体（缺席＝None）。
+
+        v1.2 路径制（五裁②）：提案体在产物件里、result.json 只带路径；
+        装载/校验/跨件唯一性与 :func:`...domains.result.load_result_proposals`
+        单源（坏支拒收在此同样生效——拒收支不该被 apply）。
+        """
+        result = self._read_domain_result(state, round_no)
+        if not isinstance(result, dict):
+            return None
+        workspace = self._domain_workspace(state, round_no)
+        if workspace is None:
+            return None
+        good, _rejected = load_result_proposals(workspace, result)
+        for proposal in good:
+            if str(proposal.get("id") or "") == proposal_id:
+                return proposal
+        return None
+
+    def _domain_apply_unsupported(
+        self, state: dict[str, Any], round_no: int
+    ) -> bool:
+        """出：APPLY 态当前支是否落不了派生 resolved（判据面）。
+
+        与派发面共 dm.apply_proposal_to_resolved 纯函数单源——「一个字段两套
+        契约」的第四案教训在此同样适用；提案体缺（result 隔离）＝落不了面。
+        """
+        proposal_ids = list(state.get("proposal_ids") or [])
+        cursor = int(state.get("proposal_cursor") or 0)
+        if cursor >= len(proposal_ids):
+            return False
+        proposal = self._domain_proposal_by_id(
+            str(proposal_ids[cursor]), state, round_no
+        )
+        if proposal is None:
+            return True
+        return dm.apply_proposal_to_resolved(self._load_resolved(), proposal) is None
+
+    def _domain_runtime_extras(self, phase: str, round_no: int) -> dict[str, Any]:
+        """出：域 freeze 的运行期注入项（产物推导不出的面——_freeze 域对应物）。"""
+        registry, errors = self._domain_registry()
+        state = self._read_domain_state(round_no)
+        slot = str(state.get("slot") or "")
+        entry = registry.entry_for(slot) if registry is not None and slot else None
+        if entry is not None:
+            min_window = int(entry.min_run_window_s)
+        else:
+            from msagent.tuner_orchestrator.domains.registry import (
+                DEFAULT_MIN_RUN_WINDOW_S,
+            )
+
+            min_window = DEFAULT_MIN_RUN_WINDOW_S
+        # 通用预门四键（decide_next_phase 头部门对域相位同样生效）
+        tampered, unverified = self._verify_round_artifacts(round_no)
+        world = self._world_checks_snapshot()
+        extras: dict[str, Any] = {
+            "artifact_tamper": tampered,
+            "artifacts_unverified": unverified,
+            "env_blocking": self._env_blocking(),
+            "effective_undecidable": self._effective_undecidable(),
+            "port_held_by_other": bool(((world or {}).get("port") or {}).get(
+                "held_by_other"
+            )),
+            # 注册面（域相位内复验：进域后注册件被移走/损坏＝结构性异常停车）
+            "domain_registry_active": registry is not None and registry.is_active,
+            "domain_registry_errors": [str(e) for e in errors],
+            "next_domain_phase": self._domain_next_phase(registry),
+            # 预算账本（remaining_budget_s＝可支配口径，域面闸门全吃它）
+            "remaining_budget_s": self._domain_disposable_budget_s(),
+            "min_run_window_s": min_window,
+            "goal_reached": self._goal_reached(),
+            "cycle_gain_pct": self._macro_cycle_gain_pct(),
+            "max_rounds": self.params.get("max_rounds"),
+            # v1 恒开：收口由衰减门/预算门/轮帽承载（result 的待扫面申报已
+            # 随五裁① 出 v1，status_detail 自由文本不进判据——SB2 边界记档）
+            "search_space_remaining": True,
+            # golden_required 的 dataset 半边（协议半边在 brief；freeze 合取）
+            "custom_dataset_path": self.params.get("custom_dataset_path"),
+        }
+        domain_state = str(state.get("domain_state") or "")
+        if domain_state == dm.DOMAIN_APPLY:
+            extras["apply_unsupported"] = self._domain_apply_unsupported(
+                state, round_no
+            )
+        elif domain_state == dm.DOMAIN_ADJUDICATE:
+            # 复原门只在全支毕有语义（中途支 best_keeper 与 last_started 错位
+            # 是常态——decide 侧同样只在收口分支消费此键）
+            proposal_ids = list(state.get("proposal_ids") or [])
+            cursor = int(state.get("proposal_cursor") or 0)
+            last_started = state.get("last_started_proposal_id")
+            extras["restore_needed"] = bool(
+                last_started
+                and cursor + 1 >= len(proposal_ids)
+                and dm.best_keeper_id(list(state.get("verdict_rows") or []))
+                != last_started
+            )
+        return extras
+
+    def _domain_freeze(self, phase: str, round_no: int) -> dict[str, Any]:
+        """出：域相位的判定输入（dm.freeze_domain_inputs 的协调器组装面）。"""
+        return dm.freeze_domain_inputs(
+            self.run_dir,
+            phase=phase,
+            round_no=round_no,
+            task_rows=self._domain_task_rows(round_no),
+            extra=self._domain_runtime_extras(phase, round_no),
+        )
+
+    def _read_domain_state(self, round_no: int) -> dict[str, Any]:
+        """入：轮号。出：该轮域子状态；无文件/坏件＝{}（freeze 走「未起笔」分支，
+        _ensure_domain_state 负责起笔）。"""
+        try:
+            data = json.loads(
+                dm.domain_state_path(self.run_dir, round_no).read_text(
+                    encoding="utf-8"
+                )
+            )
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        return data if isinstance(data, dict) else {}
+
+    def _write_domain_state(self, round_no: int, state: dict[str, Any]) -> None:
+        """入：轮号、域子状态。出：无（原子写；失败不中断循环——恢复时按盘上
+        旧态重走，未完成分支由 decide 的「停留」兜住，不双写不跳格）。"""
+        from msagent.tuner_orchestrator.state.artifacts import atomic_write_json
+
+        try:
+            atomic_write_json(dm.domain_state_path(self.run_dir, round_no), state)
+        except OSError:
+            pass
+
+    def _ensure_domain_state(self, round_no: int, phase: str) -> None:
+        """落域轮初始子状态（幂等——文件在场即跳过）。
+
+        初值面：注册条目形态决定起点（leased→YIELD 让渡起步、propositional→
+        SPAWN 直接发车）、spawn_attempts=1。注册面失活/条目缺场不落笔——
+        谓词侧 BLOCKED_DOMAIN_REGISTRY 停车接管（起笔不该抢停车的戏）。
+        """
+        if dm.domain_state_path(self.run_dir, round_no).is_file():
+            return
+        registry, errors = self._domain_registry()
+        if errors or registry is None or not registry.is_active:
+            return
+        slot = pm.domain_slot_of(phase)
+        entry = registry.entry_for(slot) if slot else None
+        if entry is None:
+            return
+        self._write_domain_state(
+            round_no,
+            {
+                "domain_state": dm.initial_domain_state(entry.form),
+                "slot": slot,
+                "macro_cycle": int(
+                    getattr(self.machine.state, "macro_cycle", 0) or 0
+                ),
+                "form": entry.form,
+                "spawn_attempts": 1,
+                "proposal_ids": [],
+                "proposal_kinds": {},
+                "proposal_cursor": 0,
+                "verdict_rows": [],
+            },
+        )
+
+    def _advance_domain_state(self, round_no: int, phase: str) -> None:
+        """推进域轮子状态机（op 版镜像：decide → 合法性 → 变更 → 落盘 → 事件）。
+
+        每次迁移落 ``domain_decision`` 事件（payload 含冻结输入与判定产物
+        detail）——与 op_decision 同纪律，任何一格可离线复算「为什么走了
+        这条边」。一次 tick 只迁一格（#49 同款节奏：派发面见新子状态后
+        重新规划）。
+        """
+        inputs = self._freeze(phase, round_no)
+        decision = dm.decide_next_domain_state(inputs)
+        if decision is None:
+            return
+        current = str(inputs.get("domain_state") or "")
+        if not dm.is_legal_domain_transition(current, decision.target):
+            self.store.append_event(
+                "domain_illegal_transition",
+                {"from": current, "to": decision.target, "reason": decision.reason},
+                phase=phase,
+                round_no=round_no,
+            )
+            return
+        state = self._read_domain_state(round_no)
+        payload = decision.as_event_payload(current)
+        self._mutate_domain_state(state, decision, round_no, inputs, payload)
+        self._write_domain_state(round_no, state)
+        self.store.append_event(
+            "domain_decision", payload, phase=phase, round_no=round_no
+        )
+
+    def _mutate_domain_state(
+        self,
+        state: dict[str, Any],
+        decision: Any,
+        round_no: int,
+        inputs: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> None:
+        """按迁移原因改子状态（与 dm.DomainReason 词表一一对应）。
+
+        迁移本体落 ``domain_state``＝目标格（缺了它＝事件说走了、盘上原地
+        踏步，每 tick 重判同一格）。交账类（RESULT_*／ROUND_FAILED）收账
+        result.json；重试类翻尝试号（freeze 的行键面随之切档——旧尝试的
+        spawn/collect 行整体不可见）；跳支/判定类动游标与判定账（**跳支也要
+        记账**：ADJUDICATE 的 ``rows_done >= cursor+1`` 不变式靠 skip 行撑住，
+        不记会死锁在「判定行未落」）；→CONTROL 落域轮判定件。
+        终局类原因（RESULT_*／ROUND_FAILED／YIELD_FAILED／SPAWN_BUSY_REFUSED）
+        落 ``round_outcome``——五裁①：脊柱自有账户，由迁移原因单源映射
+        （:data:`dm.ROUND_OUTCOME_BY_REASON`），不来自插件申报。
+        BUDGET_GATE_REFUSED 不落 round_outcome：预算门在 CONTROL 出口自有
+        裁席，outcome 无消费者。
+        """
+        reason = decision.reason
+        state["domain_state"] = decision.target
+        outcome = dm.ROUND_OUTCOME_BY_REASON.get(reason)
+        if outcome is not None:
+            state["round_outcome"] = outcome
+        if reason in (
+            dm.DomainReason.RESULT_DELIVERED,
+            dm.DomainReason.RESULT_NO_PROPOSALS,
+            dm.DomainReason.RESULT_EXHAUSTED,
+            dm.DomainReason.RESULT_NEEDS_INPUT,
+            dm.DomainReason.ROUND_FAILED,
+        ):
+            absorbed = self._absorb_domain_result(state, round_no, inputs)
+            if absorbed:
+                payload["result_absorbed"] = absorbed
+        elif reason == dm.DomainReason.RESULT_REJECTED_RETRY:
+            state["spawn_attempts"] = max(1, int(state.get("spawn_attempts") or 1)) + 1
+        elif reason == dm.DomainReason.PROPOSAL_APPLIED:
+            state["last_started_proposal_id"] = decision.detail.get("proposal_id")
+        elif reason == dm.DomainReason.PROPOSAL_SKIPPED:
+            state["proposal_cursor"] = int(state.get("proposal_cursor") or 0) + 1
+            kind = str(decision.detail.get("kind") or "")
+            state.setdefault("verdict_rows", []).append(
+                {
+                    "proposal_id": decision.detail.get("proposal_id"),
+                    "outcome": "skip",
+                    "reason": (
+                        "files_kind_unsupported_v1"
+                        if kind == "files"
+                        else "apply_unsupported_v1"
+                    ),
+                }
+            )
+        elif reason == dm.DomainReason.MEASUREMENT_DONE:
+            row = decision.detail.get("verdict_row")
+            if isinstance(row, dict):
+                state.setdefault("verdict_rows", []).append(row)
+        elif reason == dm.DomainReason.VERDICT_RECORDED:
+            state["proposal_cursor"] = int(state.get("proposal_cursor") or 0) + 1
+        if decision.target == dm.DOMAIN_CONTROL:
+            self._write_domain_verdict(state, decision, round_no)
+
+    def _absorb_domain_result(
+        self, state: dict[str, Any], round_no: int, inputs: dict[str, Any]
+    ) -> list[str]:
+        """交账面收账：result.json 的申报面抄进子状态文件（freeze 的单源）。
+
+        v1.2 抄写面（五裁①③）：status→result_status、status_detail（在场才
+        抄）、proposals **路径制装载**→proposal_ids/proposal_kinds（priority
+        稳定序）＋proposals_rejected（坏一支拒一支不拦整轮——五裁②，拒收
+        逐支记路径与错误）。result.json 隔离/缺件＝按冻结输入的 collect 指标
+        兜底（best-effort，只兜 result_status——路径制下提案体在产物件里，
+        隔离件兜不了内容，两源都无只留 round_outcome）。
+        出＝抄了哪些面（审计进事件 payload）。
+        """
+        absorbed: list[str] = []
+        result = self._read_domain_result(state, round_no)
+        good: list[dict[str, Any]] = []
+        if result is not None:
+            state["result_status"] = result.get("status")
+            detail = result.get("status_detail")
+            if detail is not None:
+                state["status_detail"] = detail
+            workspace = self._domain_workspace(state, round_no)
+            if workspace is not None:
+                good, rejected = load_result_proposals(workspace, result)
+                if rejected:
+                    state["proposals_rejected"] = rejected
+                    absorbed.append("proposals_rejected")
+            absorbed.append("result_json")
+        else:
+            # 兜底：collect 指标带回的申报面（冻结输入已合并 metrics 补位）
+            state["result_status"] = inputs.get("result_status")
+            absorbed.append("collect_metrics_fallback")
+        if good:
+            # priority 稳定序（契约 §3 ⑤）：装载层按 result 原序归还，次序
+            # 单源在 dm.ordered_proposals——吸收面在这里排掉（A8 对齐刀
+            # 抓出的缺口：此前原序入账、下游按账面序 apply）
+            ranked = dm.ordered_proposals(good)
+            state["proposal_ids"] = [str(p.get("id") or "") for p in ranked]
+            state["proposal_kinds"] = {
+                str(p.get("id") or ""): p.get("kind") for p in ranked
+            }
+            absorbed.append("proposals")
+        return absorbed
+
+    def _write_domain_verdict(
+        self, state: dict[str, Any], decision: Any, round_no: int
+    ) -> None:
+        """落域轮判定件 domains/<slot>/c{M}-r{N}/domain_verdict.json（v1.2 双锚）。
+
+        双锚两列（v1.2③——**两列都只由脊柱 pair 实测更新**）：
+
+        * ``round_delta_pct`` — 本轮水位 vs 上一域轮水位（无上一域轮＝对
+          session 基线——首轮即对基线）；
+        * ``cumulative_vs_session_baseline_pct`` — 本轮水位 vs session 基线。
+
+        水位＝采纳 keeper 的 ``measured_median``（无采纳＝沿用上一水位——
+        拒收不洗账；连上一水位也无＝session 基线）；``watermark_median``
+        落件供下一域轮续锚。三列对照（诊断面）：``iteration_claims``（Σ迭代
+        自报，容错解析——坏件记 error 不拦终审）×``claimed_summary``（result
+        回账自报）×实测 round_delta——对账漂移点名。
+        消费方：_macro_cycle_gain_pct（衰减门输入——keep 行 ``measured_delta_pct``
+        旧形保留）、终报、人工复盘。采纳面优先取判定产物（ADJUDICATE 收口
+        分支带 adopted_proposal_id），其余 CONTROL 入口按判定账现算
+        （best_keeper_id 单源）。
+        """
+        workspace = self._domain_workspace(state, round_no)
+        if workspace is None:
+            return
+        adopted = decision.detail.get("adopted_proposal_id")
+        if not adopted:
+            adopted = dm.best_keeper_id(list(state.get("verdict_rows") or []))
+        session_baseline = self._domain_session_baseline()
+        prev_watermark = self._domain_prior_watermark(round_no)
+        watermark = self._domain_round_watermark(round_no, adopted)
+        if watermark is None:
+            watermark = prev_watermark
+        if watermark is None:
+            watermark = session_baseline
+        round_delta = dm.delta_pct(
+            watermark, prev_watermark if prev_watermark is not None else session_baseline
+        )
+        cumulative = dm.delta_pct(watermark, session_baseline)
+        claims: dict[str, Any] = {}
+        result = self._read_domain_result(state, round_no)
+        if isinstance(result, dict):
+            log = load_iteration_log(workspace, result)
+            if log.get("rounds") or log.get("error"):
+                claims["iteration_claims"] = log
+            summary = result.get("claimed_summary")
+            if isinstance(summary, dict):
+                claims["claimed_summary"] = {
+                    "best_proposal_id": summary.get("best_proposal_id"),
+                    "claimed_e2e_delta_pct": summary.get("claimed_e2e_delta_pct"),
+                    "claimed_vs": summary.get("claimed_vs"),
+                    "best_round": summary.get("best_round"),
+                }
+        from msagent.tuner_orchestrator.state.artifacts import atomic_write_json
+
+        try:
+            atomic_write_json(
+                workspace / "domain_verdict.json",
+                {
+                    "slot": state.get("slot"),
+                    "macro_cycle": int(state.get("macro_cycle") or 0),
+                    "round_no": int(round_no),
+                    "round_outcome": state.get("round_outcome"),
+                    "adopted_proposal_id": adopted,
+                    "verdict_rows": list(state.get("verdict_rows") or []),
+                    "result_status": state.get("result_status"),
+                    "status_detail": state.get("status_detail"),
+                    "proposals_rejected": list(
+                        state.get("proposals_rejected") or []
+                    ),
+                    # v1.2 双锚（水位＋两列——脊柱 pair 实测单源）
+                    "watermark_median": watermark,
+                    "session_baseline_median": session_baseline,
+                    "round_delta_pct": round_delta,
+                    "cumulative_vs_session_baseline_pct": cumulative,
+                    # 三列对照的 claimed 半边（诊断面——缺席＝记档不炸判定件）
+                    **claims,
+                },
+            )
+        except OSError:
+            pass  # 判定账本体在 state 文件与事件流，此件缺不拦迁移
+
+    def _domain_session_baseline(self) -> float | None:
+        """session 基线＝baseline/e2e/perf_summary.json 的 throughput_median
+        （读不到＝None——双锚 cumulative 列与首轮锚缺席，量不出不冒充）。"""
+        try:
+            data = json.loads(
+                (self.run_dir / "baseline" / "e2e" / "perf_summary.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        value = data.get("throughput_median")
+        return float(value) if isinstance(value, (int, float)) else None
+
+    def _domain_prior_watermark(self, round_no: int) -> float | None:
+        """上一域轮水位：domains/*/c*-r*/domain_verdict.json 里 round_no 小于
+        本轮的最大轮的 ``watermark_median``（跨域续水位——域间进步可累计；
+        域轮占独立顶层轮号，轮号全局单调可作序）。读不到＝None（首域轮）。"""
+        domains_dir = self.run_dir / "domains"
+        if not domains_dir.is_dir():
+            return None
+        best: tuple[int, float] | None = None
+        for verdict_path in domains_dir.glob("*/c*-r*/domain_verdict.json"):
+            match = re.search(r"-r(\d+)$", verdict_path.parent.name)
+            if match is None:
+                continue
+            prior_round = int(match.group(1))
+            if prior_round >= int(round_no):
+                continue
+            try:
+                data = json.loads(verdict_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            value = data.get("watermark_median")
+            if not isinstance(value, (int, float)):
+                continue
+            if best is None or prior_round > best[0]:
+                best = (prior_round, float(value))
+        return best[1] if best is not None else None
+
+    def _domain_round_watermark(
+        self, round_no: int, adopted: str | None
+    ) -> float | None:
+        """本轮水位＝采纳 keeper 的 measured_median（round-N/<tag>/e2e/
+        perf_summary.json，tag＝提案 id——与 freeze 测量件同路径单源）。
+        无采纳/读不到＝None（调用方沿用上一水位——拒收不洗账）。"""
+        if not adopted:
+            return None
+        try:
+            data = json.loads(
+                (
+                    self.run_dir
+                    / f"round-{int(round_no)}"
+                    / str(adopted)
+                    / "e2e"
+                    / "perf_summary.json"
+                ).read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        value = data.get("throughput_median")
+        return float(value) if isinstance(value, (int, float)) else None
+
+    def _domain_can_advance(self, round_no: int, phase: str) -> bool:
+        """出：域子状态机是否还有格子可走（#49 的域对应物——files 跳支链、
+        判定记账类迁移的 tick 规划器合法空手，停泊即进程退出）。"""
+        return (
+            dm.decide_next_domain_state(self._freeze(phase, round_no)) is not None
+        )
 
     def _invoke_agent(
         self,
@@ -2107,6 +2762,11 @@ class Coordinator:
         缺这项区分会造成死锁：产物由某任务写出，而缺该产物的门禁在该任务被调度前
         就判了终态阻塞。
         """
+        if pm.is_domain_phase(phase):
+            # 域相位不走通用键湖：判定输入是域子状态机自己的扁平事实
+            # （dm.freeze_domain_inputs——单 IO 点）。通用预门四键（篡改/环境/
+            # 端口/生效不可判）由 _domain_runtime_extras 并入，门照常在场。
+            return self._domain_freeze(phase, round_no)
         manager = self.deps.service_manager()
         tampered, unverified = self._verify_round_artifacts(round_no)
         extra: dict[str, Any] = {
@@ -2138,6 +2798,14 @@ class Coordinator:
             # 「弃选链干涸」与「产物缺失」。弃选轮不落 round-N.json，产物侧无从
             # 推导——只能从机器迁移历史倒查注入
             extra["exhausted_entry"] = self.machine.decide_entry_exhausted()
+        if phase in (pm.ATTRIBUTION, pm.DECIDE):
+            # 域接手路由三键（SB2 ⑧）：注册件**在场**（合法或不合法）才注入——
+            # 缺席＝三键全缺＝老 run 退化形（_domain_handoff 按无域不接手，
+            # 行为与装前零差异）。在场不合法＝errors 非空＝fail-closed 停车
+            # （接入意图在场而接入不了，静默忽略比停车贵）
+            routing = self._domain_routing_keys()
+            if routing is not None:
+                extra.update(routing)
         if phase in handlers.MIXED_PHASES:
             # **只并入规划器要用的那几项，不并子状态机的门禁字段。**
             # 两者对同一个判断（如 comparison_present）各有一份来源：阶段级 OT 门禁

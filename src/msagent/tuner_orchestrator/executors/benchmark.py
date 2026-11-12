@@ -66,13 +66,22 @@ _LATENCY_KEYS = (
 
 def scope_dir(run_dir: Path, params: dict[str, Any]) -> Path:
     """入：``run_dir`` run 根目录、``params`` 任务参数（``scope`` 为 ``baseline``
-    或轮号）。
-    出：该范围的产物目录。基线存于 ``baseline/``，各轮存于 ``round-N/``。
+    或轮号；域弧逐支测量另带 ``measure_tag``——同一轮内多提案各自的测量子目录，
+    tag＝提案 id）。
+    出：该范围的产物目录。基线存于 ``baseline/``，各轮存于 ``round-N/``；带
+    ``measure_tag`` 时为 ``round-N/<tag>/``（域弧提案逐支测量：一轮多提案
+    共享轮号、测量件各自隔离——perf/golden/aggregate 同 scope＋tag 取件
+    不互串；``report.golden_compare`` 走 ``run_dir / scope`` 直拼路径，喂
+    ``scope="round-N/<tag>"`` 即同位，无本刀面）。
     """
     scope = params.get("scope", "baseline")
     if scope == "baseline":
         return run_dir / "baseline"
-    return run_dir / f"round-{int(scope)}"
+    base = run_dir / f"round-{int(scope)}"
+    tag = params.get("measure_tag")
+    if tag:
+        return base / str(tag)
+    return base
 
 
 def _aisbench_args(

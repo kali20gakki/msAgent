@@ -16,6 +16,7 @@ from msagent.tuner_orchestrator.phases.machine import (
     IllegalTransition,
     PhaseMachine,
     hangs_pre_round_shift,
+    rolls_round,
 )
 from msagent.tuner_orchestrator.phases.model import Decision, PhaseState
 
@@ -77,13 +78,17 @@ def test_pre_round_shift_hook_predicate_matches_the_ruling():
     穷举＝谓词判据漂移即翻红（表动用例自动跟随）。"""
     for source, targets in sorted(pm.TRANSITIONS.items()):
         for target in targets:
-            expected = (
-                source == pm.DECIDE and target != pm.BLOCKED
-            ) or (source == pm.OPERATOR_TUNING and target == pm.ATTRIBUTION)
+            # SB2 域相位扩员后的裁定面：挂点＝出 DECIDE 的全部非 BLOCKED 边 ∪
+            # rolls_round 换轮边族（kernel→DOMAIN 进域/DOMAIN→DOMAIN 换域/
+            # DOMAIN→PROFILE 宏 reloop 随「域调起一次计一轮」并入换轮族——
+            # 进域前维持一次热点中性先验恰是 brief.shared_evidence 的取材面）
+            expected = (source == pm.DECIDE and target != pm.BLOCKED) or rolls_round(
+                source, target
+            )
             got = hangs_pre_round_shift(source, target)
             assert got is expected, (
                 f"{source} → {target} 期望挂点={expected}、实际 {got}"
-                "（钉位 ①(c)：DECIDE 非 BLOCKED 全出边＋OT 拒绝回流）"
+                "（钉位 ①(c)：DECIDE 非 BLOCKED 全出边∪换轮边族）"
             )
 
 

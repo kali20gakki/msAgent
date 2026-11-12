@@ -21,10 +21,12 @@ P1 范围内只规划八个确定性阶段。归因与算子调优中的判断�
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from msagent.tuner_orchestrator.phases import domain_machine as dm
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.state import envsnap
 from msagent.tuner_orchestrator.tasks.model import Task, make_task_id
@@ -1693,6 +1695,489 @@ def _e2e_mfu_tasks(context: PlanContext) -> list[Task]:
     return []
 
 
+# ---------------------------------------------------------------- 域相位（SB2 ⑧）
+
+
+def _domain_phase(context: PlanContext) -> list[Task]:
+    """DOMAIN_SERVING / DOMAIN_QUANT：按域子状态派确定性任务。
+
+    分工与 op 线同构：本函数只回答「派什么」，子状态走到哪由
+    ``domain_machine`` 判定（协调器每 tick 先推一格再重新冻结——见
+    ``Coordinator._advance_domain_state``）。CONTROL 不派（相位出口谓词的
+    戏）；判定停摆的格子（files 跳支、apply_unsupported）也不派——跳支迁移
+    是判定层的账，派发面不抢戏。
+
+    v1 边界（随 SB2 呈报）：files 类提案不落实现（重建环接线前逐支记账
+    跳过）；域测量链无 env.snapshot 配对面（域弧口径锁在 brief 的
+    measurement_protocol——复测与基线同协议即同口径）。
+    """
+    inputs = context.inputs
+    state = str(inputs.get("domain_state") or "")
+    if state == dm.DOMAIN_YIELD:
+        # 让渡（leased 序列第一步）：确认停毕才发车——service_stopped 由
+        # 判定层读 stop 行迁移 SPAWN，这里只管把停服任务派出去
+        if not context.done("service.stop"):
+            return [
+                context.task(
+                    "service.stop",
+                    {"timeout_sec": context.params.get("stop_timeout_sec", 30)},
+                    side_effects=["service_lifecycle"],
+                )
+            ]
+        return []
+    if state == dm.DOMAIN_SPAWN:
+        return _domain_spawn(context)
+    if state == dm.DOMAIN_COLLECT:
+        attempt = int(inputs.get("spawn_attempts") or 1)
+        # 收账毕的迁移在判定层；still_running＝有界轮询到点交还、下 tick 再
+        # 派一次（done_with 只认成功行——still_running 也是成功行，故须以
+        # collect_outcome 区分「收完了」与「还在跑」）
+        if (
+            context.done_with("domain.collect", {"spawn_attempt": attempt})
+            and inputs.get("collect_outcome") != "still_running"
+        ):
+            return []
+        return [
+            context.task(
+                "domain.collect",
+                {
+                    "slot": inputs.get("slot"),
+                    "macro_cycle": int(inputs.get("macro_cycle") or 0),
+                    "round_no": context.round_no,
+                    "registry_form": inputs.get("form"),
+                    "spawn_attempt": attempt,
+                },
+                side_effects=["domain_lease"],
+            )
+        ]
+    if state == dm.DOMAIN_APPLY:
+        return _domain_apply(context)
+    if state == dm.DOMAIN_MEASURE:
+        return _domain_measure(context)
+    if state == dm.DOMAIN_ADJUDICATE:
+        return _domain_restore(context)
+    return []
+
+
+def _domain_spawn(context: PlanContext) -> list[Task]:
+    """SPAWN：装配 handoff_brief＋租约窗，派 domain.spawn（尝试号键控）。
+
+    本尝试号已有成功行即不派（收账归 COLLECT）；失败行不挡重派——熔断器
+    （同动作同轮三败）是失败的重出口。装配 fail-closed：单源缺关键面时
+    **派一个必被验账器拒的任务**而非抛异常——planner 异常会炸 tick
+    （``plan_tasks`` 裸调无兜底），装配错误随任务行落账、熔断三轮带因
+    停车，比进程崩溃与静默 stalled 都诚实。
+    """
+    inputs = context.inputs
+    attempt = int(inputs.get("spawn_attempts") or 1)
+    if context.done_with("domain.spawn", {"spawn_attempt": attempt}):
+        return []
+    from msagent.tuner_orchestrator.domains import registry as dreg
+
+    run_dir = context.store.run_dir
+    slot = str(inputs.get("slot") or "")
+    registry, errors = dreg.load_domain_plugins(run_dir)
+    if errors or registry is None or not registry.is_active:
+        return []  # 注册面失活＝相位层 BLOCKED 停车（谓词域对应物）接管
+    entry = registry.entry_for(slot) if slot else None
+    if entry is None:
+        return []
+    lease_window_s = dm.lease_window_for(
+        inputs.get("remaining_budget_s"), entry.lease_window_s_default
+    )
+    params: dict[str, Any] = {
+        "slot": slot,
+        "macro_cycle": int(inputs.get("macro_cycle") or 0),
+        "round_no": context.round_no,
+        "form": entry.form,
+        "invocation": list(entry.invocation),
+        "lease_window_s": lease_window_s,
+        "min_run_window_s": int(entry.min_run_window_s),
+        "spawn_attempt": attempt,
+    }
+    try:
+        brief = _domain_brief(context, entry, lease_window_s)
+        params["brief"] = brief
+        if entry.form == "leased":
+            # grant_cards 是执行器租借闸/设备注入面的参数侧；卡号坐标从装配
+            # 好的 brief 取（v1.2 翻 nodes[]：resource_grant.nodes[0].cards
+            # 与 hardware.nodes[0].cards 同源——生成器内部单源解析，派发面
+            # 不第二次解析）
+            grant = brief.get("resource_grant") or {}
+            nodes = grant.get("nodes") or []
+            params["grant_cards"] = list(nodes[0]["cards"]) if nodes else []
+    except ValueError as exc:
+        params["brief"] = {"assembly_error": str(exc)}
+    return [
+        context.task(
+            "domain.spawn",
+            params,
+            resources=["npu", "port"],
+            side_effects=["domain_lease"],
+        )
+    ]
+
+
+def _domain_brief(
+    context: PlanContext, entry: Any, lease_window_s: int
+) -> dict[str, Any]:
+    """装配 handoff_brief（SB2-2 生成器的调起面——单源抄送，装配期 fail-closed）。
+
+    基线读数/噪声带缺＝ValueError（判定参照系不能装糊涂）；env_versions 缺
+    键、npu_devices 解析不出由生成器同款炸（校验器会拒的件，生成器不吐）。
+
+    v1.2 源面（五裁③＋1112①④）：prior_artifacts＝上一域轮 result.json 的
+    proposals 产物路径（跨域续链——链上一域的输出物即「上一轮 subagent
+    输出」，首轮为空）；脊柱自家热点件走 read_only_extras（读侧白名单，
+    不进 shared_evidence）；prior_state＝上一域轮 result.json 指针；
+    dataset_ref＝负载数据集指针（custom_dataset_path 有则透传）。
+    """
+    from msagent.tuner_orchestrator.domains import brief as dbrief
+    from msagent.tuner_orchestrator.state.decision import declared_goal_pct
+
+    inputs = context.inputs
+    run_dir = context.store.run_dir
+    resolved = context.resolved
+    perf = _json_or_none(run_dir / "baseline" / "e2e" / "perf_summary.json") or {}
+    baseline_median = perf.get("throughput_median")
+    noise_band = perf.get("noise_band_pct")
+    if not isinstance(baseline_median, (int, float)) or isinstance(
+        baseline_median, bool
+    ):
+        raise ValueError(
+            "baseline/e2e/perf_summary.json 缺 throughput_median——基线读数"
+            "不齐，brief 的判定参照系不能装糊涂"
+        )
+    if not isinstance(noise_band, (int, float)) or isinstance(noise_band, bool):
+        raise ValueError(
+            "baseline/e2e/perf_summary.json 缺 noise_band_pct——噪声带不齐，"
+            "brief 的判定门槛不能装糊涂"
+        )
+    # 卡型：健康快照最新值（采集一个 tick 一次的纪律——读产物不现采）
+    devices: list[Any] = []
+    health = _json_or_none(run_dir / "state" / "health.json") or {}
+    latest = health.get("latest")
+    if isinstance(latest, dict):
+        values = latest.get("values")
+        if isinstance(values, dict) and isinstance(values.get("npu_devices"), list):
+            devices = values["npu_devices"]
+    npu_type = "unknown"
+    if devices and isinstance(devices[0], dict) and devices[0].get("name"):
+        npu_type = str(devices[0]["name"])
+    # run 级增量目标折算成轴判式（生成器不猜——折算面在调起方，此即调起方；
+    # 未声明＝None＝brief 判式回落「打过基线读数」）
+    goal_pct = declared_goal_pct(
+        _json_or_none(run_dir / "baseline" / "baseline.json")
+    )
+    user_goal = None
+    if goal_pct is not None:
+        user_goal = (
+            dbrief.DEFAULT_MAXIMIZE_AXIS,
+            ">",
+            float(baseline_median) * (1.0 + goal_pct / 100.0),
+        )
+    # 五裁③：上一域轮产物面（跨域续链——prior_artifacts 进 shared_evidence、
+    # prior_state 进 process 段；首轮为空/None）
+    prior_artifacts, prior_state = _domain_prior_round_artifacts(
+        run_dir, context.round_no
+    )
+    # 脊柱自家热点件（attribution.distill 的域中立产物）进读侧白名单——
+    # 无则不臆造（E′ 未跑过的 run 里没有它，是合法形态）
+    read_only_extras: list[str] = []
+    neutral = _latest_round_file(run_dir, "hotspots_neutral.json")
+    if neutral is not None:
+        read_only_extras.append(str(neutral))
+    dataset_ref = context.params.get("custom_dataset_path")
+    if not isinstance(dataset_ref, str) or not dataset_ref.strip():
+        dataset_ref = None
+    grant = None
+    if entry.form == "leased":
+        port = resolved.get("port")
+        try:
+            service_ports = (int(port),) if port else ()
+        except (TypeError, ValueError):
+            service_ports = ()
+        # 卡号解析单源：生成器内部的解析器直用（再写一份必然漂移——
+        # 「一个字段两套契约」的老病）
+        grant = dbrief.LeaseGrant(
+            cards=dbrief._cards_from_resolved(resolved),
+            service_ports=service_ports,
+            lease_window_s=int(lease_window_s),
+        )
+    return dbrief.build_domain_brief(
+        dbrief.DomainBriefSources(
+            run_dir=run_dir,
+            slot=str(inputs.get("slot") or ""),
+            macro_cycle=int(inputs.get("macro_cycle") or 0),
+            round_no=context.round_no,
+            resolved=resolved,
+            env_versions=(
+                _json_or_none(run_dir / "baseline" / "env_versions.json") or {}
+            ),
+            npu_type=npu_type,
+            baseline_metrics={
+                dbrief.DEFAULT_MAXIMIZE_AXIS: float(baseline_median)
+            },
+            noise_band_pct=float(noise_band),
+            deadline_wall_clock_s=int(lease_window_s),
+            max_turns=int(context.params.get("agent_max_turns") or 120),
+            code_id=str(
+                (
+                    _json_or_none(run_dir / "state" / "code_id.json") or {}
+                ).get("code_id")
+                or ""
+            ),
+            user_goal=user_goal,
+            prior_artifacts=prior_artifacts,
+            read_only_extras=tuple(read_only_extras),
+            prior_state=prior_state,
+            dataset_ref=dataset_ref,
+            grant=grant,
+        )
+    )
+
+
+def _domain_prior_round_artifacts(
+    run_dir: Path, round_no: int
+) -> tuple[tuple[str, ...], str | None]:
+    """上一域轮的产物面（五裁③——shared_evidence 的装配源）。
+
+    出：(prior_artifacts, prior_state)。prior_artifacts＝上一域轮
+    result.json ``proposals`` 路径里**盘上在场**的产物件（路径制同容器
+    坐标系解析——相对路径锚该轮工作区）；prior_state＝该 result.json 的
+    路径（指针非内容）。上一域轮＝domains/*/c*-r*/ 里轮号小于本轮、带
+    result.json 的最大轮（跨域续链：链上一域即「上一轮」）。无更早域轮
+    ＝((), None)（首轮合法形态）。
+    """
+    domains_dir = run_dir / "domains"
+    if not domains_dir.is_dir():
+        return (), None
+    best_dir: Path | None = None
+    best_round = -1
+    for workspace in domains_dir.glob("*/c*-r*"):
+        match = re.search(r"-r(\d+)$", workspace.name)
+        if match is None or not workspace.is_dir():
+            continue
+        prior_round = int(match.group(1))
+        if prior_round >= int(round_no) or prior_round <= best_round:
+            continue
+        if not (workspace / "result.json").is_file():
+            continue
+        best_dir, best_round = workspace, prior_round
+    if best_dir is None:
+        return (), None
+    result = _json_or_none(best_dir / "result.json")
+    artifacts: list[str] = []
+    if isinstance(result, dict) and isinstance(result.get("proposals"), list):
+        for entry in result["proposals"]:
+            if not isinstance(entry, str) or not entry.strip():
+                continue
+            path = Path(entry)
+            if not path.is_absolute():
+                path = best_dir / path
+            if path.is_file():
+                artifacts.append(str(path))
+    return tuple(artifacts), str(best_dir / "result.json")
+
+
+def _latest_round_file(run_dir: Path, name: str) -> Path | None:
+    """run 目录里轮键控产物的最新一份（round-N/<name> 取 N 最大者在场者；
+    无＝None——读产物不现采，缺席是合法形态不臆造）。"""
+    best: Path | None = None
+    best_round = -1
+    for candidate in run_dir.glob(f"round-*/{name}"):
+        match = re.fullmatch(r"round-(\d+)", candidate.parent.name)
+        if match is None or not candidate.is_file():
+            continue
+        round_no = int(match.group(1))
+        if round_no > best_round:
+            best, best_round = candidate, round_no
+    return best
+
+
+def _domain_proposal(
+    context: PlanContext, proposal_id: str
+) -> dict[str, Any] | None:
+    """出：本域轮 result.json **路径制装载**出的该 id 提案体。
+
+    v1.2 路径制（五裁②）：提案体在产物件里、result.json 只带路径；装载/
+    校验/跨件唯一性与 :func:`...domains.result.load_result_proposals` 单源
+    （坏支拒收在此同样生效——拒收支不该被 apply）。缺席/坏件/拒收支＝None。
+    """
+    from msagent.tuner_orchestrator.domains import brief as dbrief
+    from msagent.tuner_orchestrator.domains.result import load_result_proposals
+
+    inputs = context.inputs
+    slot = str(inputs.get("slot") or "")
+    if not slot:
+        return None
+    workspace = dbrief.domain_round_dir(
+        context.store.run_dir,
+        slot,
+        int(inputs.get("macro_cycle") or 0),
+        context.round_no,
+    )
+    result = _json_or_none(workspace / "result.json")
+    if not isinstance(result, dict):
+        return None
+    good, _rejected = load_result_proposals(workspace, result)
+    for proposal in good:
+        if str(proposal.get("id") or "") == str(proposal_id):
+            return proposal
+    return None
+
+
+def _domain_apply(context: PlanContext) -> list[Task]:
+    """APPLY：当前支提案落进派生 resolved、真起服。
+
+    ``reuse_running=False``——在跑的服带的是上一支/基线的配置，查活复用
+    会把旧配置测成本支读数（service 执行器 False 分支＝先停后起）。
+    """
+    inputs = context.inputs
+    tag = str(inputs.get("current_proposal_id") or "")
+    kind = str((inputs.get("proposal_kinds") or {}).get(tag) or "")
+    if not tag or kind == "files" or inputs.get("apply_unsupported"):
+        return []
+    if context.done_with(
+        "service.start", {dm.APPLY_MARKER: True, "domain_proposal_id": tag}
+    ):
+        return []  # 本支起服在途/已确认——迁移归判定层
+    proposal = _domain_proposal(context, tag)
+    if proposal is None:
+        return []
+    derived = dm.apply_proposal_to_resolved(context.resolved, proposal)
+    if derived is None:
+        return []
+    return [
+        context.task(
+            "service.start",
+            {
+                "resolved": derived,
+                "reuse_running": False,
+                "health_timeout_sec": _health_timeout(context),
+                dm.APPLY_MARKER: True,
+                "domain_proposal_id": tag,
+            },
+            resources=["service", "port"],
+            side_effects=["service_lifecycle"],
+        )
+    ]
+
+
+def _domain_measure(context: PlanContext) -> list[Task]:
+    """MEASURE：当前支的同口径测量链（perf×N → aggregate → golden → compare）。
+
+    与 :func:`_e2e_validate` 同链同纪律，两处分野：**计数键＝当前支 tag 的
+    盘面件**（一轮多支共享轮号，``context.count`` 会串支——判齐面 freeze
+    已按 ``round-N/<tag>/e2e/`` 数好，此处照读）；无 env.snapshot／MFU／
+    折算／轮摘要（域弧口径锁在 brief 协议、判定归 domain_machine 自己的
+    判定账）。
+    """
+    inputs = context.inputs
+    tag = str(inputs.get("current_proposal_id") or "")
+    if not tag:
+        return []
+    run_dir = context.store.run_dir
+    bench_params = {
+        "resolved": context.resolved,
+        "scope": context.round_no,
+        "measure_tag": tag,
+    }
+    target = int(inputs.get("measure_rounds_target") or 0)
+    perf_done = int(inputs.get("perf_rounds_done") or 0)
+    if perf_done < target:
+        return [
+            context.task(
+                "bench.perf",
+                {**bench_params, "repeat": perf_done + 1},
+                resources=["service"],
+            )
+        ]
+    if not context.done_with(
+        "bench.aggregate", {"scope": context.round_no, "measure_tag": tag}
+    ):
+        return [
+            context.task(
+                "bench.aggregate",
+                {"scope": context.round_no, "measure_tag": tag},
+            )
+        ]
+    if inputs.get("golden_required"):
+        dataset = context.params.get("custom_dataset_path")
+        golden_done = int(inputs.get("golden_rounds_done") or 0)
+        if dataset and golden_done < dm.DOMAIN_GOLDEN_ROUNDS:
+            return [
+                context.task(
+                    "bench.golden",
+                    {
+                        **bench_params,
+                        "custom_dataset_path": dataset,
+                        "repeat": golden_done + 1,
+                    },
+                    resources=["service"],
+                )
+            ]
+        # 比对无条件派（基线侧 golden 缺席时由执行器响亮报「缺少基线预测
+        # 文件」走熔断——比静默卡在 golden 门上诚实）
+        round_scope = f"round-{context.round_no}/{tag}"
+        if not context.done_with("report.golden_compare", {"scope": round_scope}):
+            return [
+                context.task(
+                    "report.golden_compare",
+                    {
+                        "round_no": context.round_no,
+                        "scope": round_scope,
+                        "baseline": [
+                            str(run_dir / rel)
+                            for rel in _golden_indexes(run_dir, "baseline")
+                        ],
+                        "optimized": [
+                            str(run_dir / rel)
+                            for rel in _golden_indexes(run_dir, round_scope)
+                        ]
+                        or None,
+                    },
+                )
+            ]
+    return []
+
+
+def _domain_restore(context: PlanContext) -> list[Task]:
+    """ADJUDICATE：全支毕而 serve 停在非采纳面时，复原到采纳面（无采纳＝基线）。
+
+    复原是相位出口的前置（restore_needed 由判定层在收口分支算好）——
+    不复原就收口，下一个相位/宏周期起跑量的是上一支的配置。
+    """
+    inputs = context.inputs
+    if not inputs.get("restore_needed"):
+        return []
+    if context.done_with("service.start", {dm.RESTORE_MARKER: True}):
+        return []
+    resolved = context.resolved
+    adopted = dm.best_keeper_id(list(inputs.get("verdict_rows") or []))
+    if adopted:
+        proposal = _domain_proposal(context, adopted)
+        if proposal is not None:
+            derived = dm.apply_proposal_to_resolved(resolved, proposal)
+            if derived is not None:
+                resolved = derived
+        # 采纳支落不了派生面（理论不可达——测过的支都起过服）：回落基线，
+        # 判定件里的 adopted 面仍在，人工可核对
+    return [
+        context.task(
+            "service.start",
+            {
+                "resolved": resolved,
+                "reuse_running": False,
+                "health_timeout_sec": _health_timeout(context),
+                dm.RESTORE_MARKER: True,
+            },
+            resources=["service", "port"],
+            side_effects=["service_lifecycle"],
+        )
+    ]
+
+
 _HANDLERS = {
     pm.INIT: _init,
     pm.PREFLIGHT: _preflight,
@@ -1704,4 +2189,6 @@ _HANDLERS = {
     pm.ROLLBACK: _rollback,
     pm.REDEPLOY: _redeploy,
     pm.CLOSE: _close,
+    pm.DOMAIN_SERVING: _domain_phase,
+    pm.DOMAIN_QUANT: _domain_phase,
 }

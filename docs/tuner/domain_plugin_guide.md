@@ -1,0 +1,243 @@
+# 域插件接入指南（SB2-6 · 域对外接口 v1）
+
+> 规范单源＝`docs/方案设计/tuner-域代理黑盒契约-schema-1112.md`（契约档
+> v1.2）；本档是它的**接入实操面**——外部域插件作者从注册到交卷的完整
+> 路径。**多 agent 定位（契约裁⑩）**：本规约面向未来接入的**所有**
+> agent——SERVING/QUANT/HYPERPARAM 域 agent 与 kernel agent 共用同一份
+> brief/result schema、同一验账流程、同一工程纪律；KERNEL 槽位特化面
+> （全闭环单元/E′ 内化/config_snapshot 交付/重测窗后置面）见
+> `tuner-KERNEL槽位化方案设计-1112.md` §4，与本档正交。码面对号
+> （截至 SB2 收口）：
+>
+> * `src/msagent/tuner_orchestrator/domains/`：`registry.py`（注册装载）／
+>   `brief.py`（输入装配）／`handoff.py`（输入校验）／`result.py`＋
+>   `verify.py`（输出 schema＋验账）
+> * `src/msagent/tuner_orchestrator/executors/domain.py`：spawn（调起）／
+>   collect（收账）
+> * 活样例：`domains/serving_config_stub.py`（参考插件——真实全链，
+>   确定性内容）；测试面
+>   `tests/skills/tuner-orchestrator/test_domain_reference_plugin.py`（全链
+>   一弧）与 `test_domain_untrusted_discipline.py`（三重防线八钉）。
+>
+> 本档描述的每条纪律都有机器钉——指南与码面分叉时，以测试与码面为准。
+
+## 0. 心智模型：你是黑盒，脊柱是唯一的账本方
+
+编排器（脊柱）把一个调优域槽位的本轮工作**外包**给你（GEAK 黑盒）：
+给你一份输入文件（handoff brief），你跑完，交一份输出文件（result）。
+三条防线定义了这个黑盒的边界——**接入即受这三条约束**：
+
+1. **零内部工具面**：脊柱的内部接口（MCP、agent 工具、intent/emit 通道、
+   凭证）对域会话**结构性不可达**——env 注入差集封闭（§2）、调起 argv
+   ＝注册件原样（§1）、brief 键面无内部接口名。不要试图找它们：找不到
+   是设计，不是疏漏。
+2. **Exploration-only 缺省**：外部插件默认只有「探索＋提案」权，没有
+   晋升/审批/归档权。这些动作不是你能**申报**的——result/proposal 词表
+   里没有承载它们的键（§3.3、§4.3），加键是契约变更不是配置面（§1.2）。
+3. **测量只在脊柱**：你交的是**声明**（claims／expected_effect），权威
+   E2E 读数永远由脊柱在同窗同机 pair 上实测。自带 `measurements` 会被
+   拒收；工作区里的「测量件」永不入账。
+
+一句话：**你负责找方向，脊柱负责判真伪。**
+
+## 1. 注册：`domain_plugins.json`
+
+run 目录根放一份 `domain_plugins.json`，每个域槽位一条目：
+
+```json
+{
+  "serving": {
+    "entry": "serving-config-stub",
+    "invocation": [
+      "/opt/venv/bin/python", "-m",
+      "msagent.tuner_orchestrator.domains.serving_config_stub",
+      "--brief", "{brief}"
+    ],
+    "form": "propositional",
+    "lease_window_s_default": 3600,
+    "min_run_window_s": 1200
+  }
+}
+```
+
+* **键词表封闭**（fail-closed）：条目只认
+  `entry／invocation／form／lease_window_s_default／min_run_window_s`
+  五键，表外加键＝契约变更，装载期具名拒收（`_ENTRY_KEYS`）。
+  **没有任何能表达授权的键**——审批/晋升不在配置面。
+* `entry`：插件标识（审计与账本用，脊柱不解释它）。
+* `invocation`：argv 模板，**必含 `{brief}` 占位**（spawn 替换成本次
+  brief 的落盘绝对路径；缺席装载期拒）。
+* `form`：`propositional`（提议型——不租卡不起服，只交增量提案）／
+  `leased`（租借型——§5）。**分型只影响 `resource_grant` 段**，其余
+  契约两型全同。
+* `lease_window_s_default`（≥1）／`min_run_window_s`（≥600，发车闸
+  全局下限）：预算账本缺省输入，不给取模块缺省。
+* **槽位词表**：`framework／serving／quant`。**链位现开
+  `serving→quant`**——`framework` 是「词表在、链位未开」的形态：注册
+  它会被具名拒绝（「v1 链位未开放…开此槽位链位须用户点名」）而非
+  静默忽略。装载校验 fail-closed：清单里任何一条目坏，整份注册
+  `None` 降级（run 走无域路径），**不会**静默跳过坏条目用剩下的。
+
+### 1.1 HYPERPARAM 槽位注册样例（链位开放候令）
+
+契约档 §0.2 的域序定位：HYPERPARAM 是「数值面」槽位（serving 结构面 →
+quant 精度面 → **hyperparam 数值面**），注册形与 serving 同构：
+
+```json
+{
+  "hyperparam": {
+    "entry": "my-hp-agent",
+    "invocation": ["/opt/venv/bin/python", "-m", "my_hp_agent",
+                   "--brief", "{brief}"],
+    "form": "propositional"
+  }
+}
+```
+
+**现状注记**：槽位集开放排 S4a-7（开发计划：外层槽位集＝
+{SERVING, QUANT, HYPERPARAM, SWEEP 占位}）——未开前注册它会在装载期
+被具名拒（不在槽位词表内）。上表即开放后的注册形；驱动机制（域相位
+链）已全在，开链位是纯机械面，无需改你的插件。
+
+## 2. 输入：`handoff_brief.json`
+
+spawn 把 brief 落盘到你本轮工作区
+`<run_dir>/domains/<slot>/c<cycle>-r<round>/handoff_brief.json`，
+并把**你的进程 cwd 设为该工作区**。只经 `{brief}` 给你路径——不要
+假设别的取道。
+
+结构（装配器 `build_domain_brief`，`schema_version` 恒 `"1.2"`）：
+
+| 段 | 内容 |
+|---|---|
+| `identity` | 模型（name/path/dtype/quantization/parallelism——旗标单源抄送）／框架（name/versions）／硬件（**v1.2④ `nodes[]` 拓扑**，单机＝恰一项；缺席键不臆造） |
+| `objective` | `user_goal`（显式目标或 `{"declared": false}`）／`maximize` 主轴／`constraints`（golden 门槛、无回退轴、禁改面） |
+| `workload` | 负载形态（isl/osl/conc/anchor_point） |
+| `baseline_reference` | `effective_config`（serving_flags/env/launch_recipe/code_edits）＋ **v1.2① `launch`**（完整可复现起服面：argv/env/recipe_ref/multi_node）＋ `metrics` ＋ `noise_band_pct` ＋ `artifacts_dir` |
+| `measurement_protocol` | judge 判式／scoring 文字钉（same-window same-machine pair, median of 3, candidate vs baseline）／warmup_runs/measure_runs／golden_check／bench_protocol |
+| `resource_grant` | **分型面**：propositional＝`null`；leased＝§5 租借面 |
+| `shared_evidence` | **v1.2③ `prior_artifacts`**：上一轮产物路径数组（首轮空）。只引**真读过**的（§4.2） |
+| `process` | `workspace_dir`／`scratch_dir`／`evidence_dir`／`result_path`（你交卷的唯一路径）／`read_only_paths`（读侧白名单：resolved/baseline/prior/spine 自家产物）／`deadline_wall_clock_s`／`budget.max_turns`／`prior_state` |
+
+**读侧纪律（fail-closed）**：brief 读不出/关键面缺失＝stderr 报因、
+退出码 2、**不写 result**。半份回账比没有回账危险——collect 侧按
+「无卷退出」处置，不会把坏卷错记成失败轮。不要猜、不要补缺键。
+
+## 3. 环境契约：恰好五键
+
+你的进程 env＝底表整表（编排器不删你继承的 PATH 等）＋注入差集，差集
+封闭为五键（`spawn_env_table`）：
+
+| 键 | 语义 |
+|---|---|
+| `NPU_VISIBLE_DEVICES`／`ASCEND_RT_VISIBLE_DEVICES` | 租借卡面（**leased 型才注入**；propositional 不租卡故不注入） |
+| `TUNER_DOMAIN_E2E_TIMEOUT_S` | **内层自停预算**（秒）。真插件**必须读它**：到期前把自己的 result flush 出来。之后还有 180s 宽限——那是给 collect 让位的，**不是你的余量** |
+| `TUNER_DOMAIN_REAP_MARK` | 收割标记：脊柱超窗后用它核账/清残。别依赖自己被温柔等待 |
+| `TUNER_COMPONENT` | 归因标记：黑盒内 LLM 花费按它归因到域轮。诚实申报你的轮次（§4.2） |
+
+## 4. 输出：`result.json` ＋ `proposals/`
+
+### 4.1 交付纪律
+
+* **原子落盘**：临时件＋rename（`os.replace`）——读到的必是完整件。
+  半写卷会被 spawn 闸①隔离重发，原子写从源头杜绝「读到半份」。
+* **路径制**：提案逐支先落 `proposals/<id>.json`，result 的
+  `proposals` 字段只放**相对路径**数组（相对 `workspace_dir`）；
+  result 最后交。
+* **priority 序即回账序**：小者先测（脊柱按此序吸收进测量队列）。
+
+### 4.2 诚实面（参考插件的示范价值）
+
+* `internal_validation.self_tested=False`——没自测就不冒充自测过
+  （`protocol`/`observed` 相应置 null）；
+* `claimed_summary` 全 null（无内部迭代时）——claims 列归脊柱实测，
+  **双锚记账**：claims 与 measurements 两列分记，声明永不冒充判定。
+  有内部迭代的代理才填 `iteration_log`（路径）与
+  `claimed_summary.best_round`（**v1.2②**）；
+* `provenance` 如实申报：`agent.runtime`（"python-stub"/"llm-agent"…）、
+  `turns_used`（LLM 轮数）、`timing.wall_clock_s`（**整秒口径**——
+  预算账本扣账依据）、`budget_exhausted`；
+* `expected_effect` 是**声明位**：有启发式数值就给，`confidence`
+  如实标（确定性启发式＝low）。
+
+### 4.3 词表门（拒收即验账）
+
+* **result 顶层九键**：`schema_version/brief_id/status/status_detail/
+  identity_echo/proposals/iteration_log/claimed_summary/provenance`，
+  表外键具名拒。**控制面（control/state_summary/requests 等）与审批面
+  （approved/promotion/archival）没有键位**——四动由脊柱自判（五裁①）。
+  自带 `measurements` 同样拒收（测量主权在脊柱）。
+* **status 五态**：`completed/partial/exhausted/failed/needs_input`。
+  合法负路径：`exhausted`＝确定性扫描面穷尽，**不得携带提案**，
+  `status_detail` 点名穷尽面。
+* **提案四型**：`config_snapshot/serving_flags/env/files`；提案键全
+  closed，`approved/adopted/outcome/measured_delta_pct` 一律拒
+  （自晋升与自测读数无键位）。
+* `identity_echo` 从 brief.identity 抄送（值比对挂 v2——五裁⑤），但
+  回声键不齐＝brief 不成形，fail-closed。
+
+## 5. 分型：propositional 与 leased
+
+**分型只差 `resource_grant` 段**。leased 型拿到租借面（v1.2④）：
+
+```json
+{
+  "nodes": [{"host": "npu115", "cards": [4, 5]}],
+  "service_ports": {"npu115": [8008, 8009]},
+  "lease_window_s": 3600,
+  "ownership": "租借期内卡/端口/服务全权…",
+  "release_terms": "到期或交卷即收回；脊柱收回后验占用清零",
+  "self_test": "租借内允许自测；数值只作 internal_validation（声明），终审归脊柱 pair"
+}
+```
+
+* 租借三契约：期内**全权**（起停自由；脊柱自家 serve 已让渡停机）；到期
+  **收回**；自测**只算声明**（internal_validation），终审归脊柱 pair。
+* **leased 快照纪律（开放点五）**：leased 型的 `proposals` 必须是**恰
+  一支可装载的 `config_snapshot`**——快照不拆支。propositional 型才交
+  多支增量提案。
+* 交卷即视为释放：到 `result_path` 写完整卷就结束，不要留占用。
+* **分型景观（KERNEL 槽位化档裁⑫）**：目标态＝**全槽位租借型**——
+  SERVING/QUANT/HYPERPARAM 域真 agent 与 kernel agent 各自自带实验闭环；
+  提议型＝过渡/测试形态（SB2 参考插件与现役 KERNEL impl A 是仅有的
+  两个提议型实现）。切换经注册面（届时按契约变更流程入键）、脊柱
+  码面零改——你的插件按本档契约写好，从提议型测试载体切到租借型
+  真 agent 时 I/O 面不变。
+
+## 6. 多机接入注意事项（v1.2④）
+
+* **v1 机器面按单机全弧先行分期**（契约档开放点 10）：`identity.hardware`
+  的 `topology` 恒 `"single_node"`、`nodes` 恒恰一项、
+  `baseline_reference.launch.multi_node` 恒 `null`；`interconnect`
+  无单源、缺席不臆造。多机插件作者**按单机全弧开发**，键面结构已为
+  `nodes[]` 备好——多机机器面开放时输入结构不翻版。
+* 节点键控以 `host` 为准：`nodes[i].host`／`service_ports` 的 host 键、
+  `identity_echo.nodes[i].host` 三处必须对得上——回声逐节点抄送，
+  不臆造拓扑。
+* `NPU_VISIBLE_DEVICES` 是**本机视角**的卡面：租借多节点时每节点进程
+  各拿各的卡面，不要假设跨节点可见性。
+* 多机（跨节点）凭证不落盘、不进 brief、不进 env——黑盒内一切凭证
+  走运行时凭据链（脊外侧），插件侧不存在可持有凭证的键位。
+
+## 7. 调试：常见拒收形态对照
+
+| 形态 | 机制 | 处置 |
+|---|---|---|
+| 「不在 result 顶层词表内」 | 你加了 v1 词表外的顶层键 | 删键；确需→契约变更流程（契约档），不是多写一个键的事 |
+| 「不在条目词表内（注册清单不挂 mapper…）」 | `domain_plugins.json` 条目加键 | 同上——表外键具名拒，**fail-closed 整份降级**，别指望静默跳过 |
+| exhausted 携带提案被拒 | 「exhausted 不得携带提案」交付纪律 | 穷尽就空手交卷＋`status_detail` 点名穷尽面 |
+| 交卷后再被重发 | 半写卷被 spawn 闸①隔离重发 | 原子写（§4.1）根治；确认无 `.partial-*` 残件 |
+| 无卷退出（stdout 尾回传） | 退出码 2＝brief 不可用、未写 result | 读工作区 `spawn.stderr.log` 报因；brief 关键面缺失时别猜别补 |
+| 坏一支拒一支、整轮照走 | collect 对提案逐支验账 | 坏支会被点名（`proposals_rejected`），好支照收——别因怕坏支而少交 |
+
+## 8. 活样例与机器钉
+
+* **参考插件**：`msagent.tuner_orchestrator.domains.serving_config_stub`
+  ——确定性参数扫描桩，注册真装载、调起真子进程、回账真验账，只有
+  插件内容是确定性的。它的 docstring 即一份「拿到 brief 之后怎么交一份
+  过验账的 result」的范文。
+* **全链一弧测试**：`test_domain_reference_plugin.py`
+  `::test_full_chain_registered_stub_through_a_real_process`——从注册
+  到脊柱吸收的完整弧，拿它当集成环境的样读。
+* **三重防线八钉**：`test_domain_untrusted_discipline.py`——§0 三条
+  防线的机器形态。改脊柱域面时它先红；接插件时它是你要遵守的边界。

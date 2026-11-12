@@ -40,14 +40,30 @@ class IllegalTransition(RuntimeError):
 def rolls_round(source: str, target: str) -> bool:
     """入：``source`` 迁移源阶段、``target`` 目标阶段。出：该迁移边是否递增轮号。
 
-    判据与 :meth:`PhaseMachine.advance` 的两处递增（DECIDE → PROFILE 宏循环
-    边界、OPERATOR_TUNING 拒绝回流换候选）**同表同源**：advance 改递增判据时
-    本谓词必须同改——它是「换轮事实」的单源投影，hook 挂点面另有
+    判据与 :meth:`PhaseMachine.advance` 的递增边（DECIDE → PROFILE 宏循环
+    边界、OPERATOR_TUNING 拒绝回流换候选、域相位族三边）**同表同源**：advance
+    改递增判据时本谓词必须同改——它是「换轮事实」的单源投影，hook 挂点面另有
     :func:`hangs_pre_round_shift`（两支谓词各守各的单一事实，见其 docstring）。
+
+    域相位族三边（SB2 契约「域调起一次计一轮」）：kernel→DOMAIN 进域＝该域
+    调起占一轮；DOMAIN→DOMAIN 换域＝下一域调起占一轮；DOMAIN→PROFILE＝宏
+    reloop 回 kernel 起步轮。max_rounds 防循环门因此自然罩住域链（任一关门
+    即收口，预算门同律）。
     """
-    return (source == pm.DECIDE and target == pm.PROFILE) or (
-        source == pm.OPERATOR_TUNING and target == pm.ATTRIBUTION
-    )
+    if source == pm.BLOCKED:
+        return False  # 解除回原阶段＝原轮待决任务，不换轮（BLOCKED→X 全族同律）
+    if source == pm.DECIDE and target == pm.PROFILE:
+        return True
+    if source == pm.OPERATOR_TUNING and target == pm.ATTRIBUTION:
+        return True
+    # 域相位族：进域（kernel 侧两出处）/换域（前向）/reloop 回 kernel
+    if pm.is_domain_phase(target):
+        return True
+    if pm.is_domain_phase(source) and target == pm.PROFILE:
+        return True
+    if pm.is_domain_phase(source) and pm.is_domain_phase(target):
+        return True
+    return False
 
 
 def hangs_pre_round_shift(source: str, target: str) -> bool:
@@ -266,16 +282,24 @@ class PhaseMachine:
             self.state.blocked_reason = None
             self.state.blocked_detail = {}
 
-        # 开新一轮：DECIDE → PROFILE 是宏循环边界
-        if source == pm.DECIDE and target == pm.PROFILE:
+        # 开新一轮：换轮判据单源投影 :func:`rolls_round`（本方法改判据时两处
+        # 必须同改的风险，由「advance 直接调用投影」根治）。轮是隔离边界——
+        # tuning_result、op-rN、completed_kinds、调起预算全按轮键控：
+        # * DECIDE → PROFILE＝kernel 宏循环边界（verdict=continue 开下一轮）；
+        # * OPERATOR_TUNING 拒绝回流＝换候选即换轮（#32 真机 286 次对踢的脊柱；
+        #   _advance_op_state 的弃候选清场注释早在 #28d 就写下这个意图）；
+        # * 域相位族三边＝「域调起一次计一轮」（SB2 契约）：进域/换域各占一轮
+        #   （max_rounds 防循环门由此自然罩住域链）、reloop 回 kernel＝新周期
+        #   起步轮。
+        if rolls_round(source, target):
             self.state.round_no += 1
-        # 换候选即换轮（#32）：OT 拒绝回流时同样递增。两处递增共用"轮是隔离边界"
-        # 这一定义——tuning_result、op-rN、completed_kinds、调起预算全按轮键控，
-        # 换候选不换轮则旧候选的结论原样顶着新候选的门（真机 286 次对踢的脊柱）。
-        # _advance_op_state 的弃候选清场注释（"下一个候选是新的轮号与新的产物
-        # 目录"）早在 #28d 就写下了这个意图，这里兑现它
-        if source == pm.OPERATOR_TUNING and target == pm.ATTRIBUTION:
-            self.state.round_no += 1
+
+        # 宏周期 reloop（SB2 域相位化）：域链末相位 → PROFILE＝宏周期边界。
+        # 走完 PRELUDE→KERNEL→域链算一个宏周期，reloop 时 +1、周期起步重归因
+        # （PROFILE 重新采集——「新周期不重打上周期测过的瓶颈」）。老 run／
+        # 无域 run 永不走此边（域相位零流量），macro_cycle 恒 0。
+        if pm.is_domain_phase(source) and target == pm.PROFILE:
+            self.state.macro_cycle += 1
 
         # 只有停止类 exit reason 才镜像为 run 级 stop_reason——避免"算子阶段
         # 提前退出"被误写成"整个任务失败"

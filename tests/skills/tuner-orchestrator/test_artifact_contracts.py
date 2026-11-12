@@ -98,6 +98,19 @@ COORDINATOR_INJECTED = {
     # handlers._e2e_validate 的派发条件单源。EV-4 谓词据它分「双缺席＝BLOCKED
     # 报人」与「参数在场而报告不在＝任务失败环」两态
     "projection_params_present",
+    # 域路由三键（SB2 域相位化）：coordinator._domain_routing_keys（注册件
+    # 直读、在场不合法＝errors 非空＋active 假）经 _freeze 注入非域相位
+    # （ATTRIBUTION/DECIDE 的域接手面）；注册件缺席＝None 整组不注入（老
+    # run 退化形）。谓词侧消费：DOMAIN_HANDOFF 改道与 BLOCKED_DOMAIN_REGISTRY
+    # 具名停车
+    "domain_registry_active",
+    "domain_registry_errors",
+    "domain_next_phase",
+    # 域子状态（SB2 ⑧）：域相位不走通用键湖——coordinator._freeze 对域相位
+    # 分派 dm.freeze_domain_inputs（单 IO 点），domain_state 从
+    # state/domain-r{N}.json 读出。谓词侧消费：子状态未到 CONTROL 恒 None
+    # （「派什么」归子状态机派发表、相位层不越权）
+    "domain_state",
 }
 
 

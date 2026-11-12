@@ -789,6 +789,41 @@ def test_bench_perf_uses_round_scope(tmp_path):
     assert result.artifacts[0]["path"] == "round-3/e2e/perf/r1.json"
 
 
+def test_bench_perf_measure_tag_subdir(tmp_path):
+    """带 measure_tag 时产物落入 round-N/<tag>/（域弧逐支测量：一轮多提案
+    的测量件互不串——同轮多 tag 各自隔离，无 tag 零变化〔上例〕）。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    deps = make_deps(tmp_path, FakeScripts(_perf_behavior(100.0)))
+    result = benchmark.perf(
+        make_context(
+            "bench.perf",
+            {"resolved": RESOLVED, "scope": 5, "repeat": 2, "measure_tag": "prop-001"},
+        ),
+        deps,
+    )
+    assert result.artifacts[0]["path"] == "round-5/prop-001/e2e/perf/r2.json"
+
+
+def test_bench_aggregate_measure_tag_subdir(tmp_path):
+    """aggregate 同 scope＋tag 取件：perf_summary 落 round-N/<tag>/e2e/，
+    与同轮其他提案的汇总件互不覆盖。"""
+    from msagent.tuner_orchestrator.executors import benchmark
+
+    deps = make_deps(tmp_path)
+    base = deps.run_dir / "round-5" / "prop-001" / "e2e" / "perf"
+    base.mkdir(parents=True)
+    for i in (1, 2, 3):
+        write_json(base / f"r{i}.json", {"output_throughput": 100.0 + i})
+    result = benchmark.aggregate(
+        make_context("bench.aggregate", {"scope": 5, "measure_tag": "prop-001"}),
+        deps,
+    )
+    assert result.ok
+    assert result.artifacts[0]["path"] == "round-5/prop-001/e2e/perf_summary.json"
+    assert result.metrics["throughput_median"] == 102.0  # 101/102/103 的中位
+
+
 def test_bench_golden_writes_prediction_index(tmp_path):
     """预测结果是多个文件，无法整体登记哈希，故写出清单文件作为产物。
 

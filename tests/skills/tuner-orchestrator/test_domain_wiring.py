@@ -1,0 +1,1435 @@
+"""域相位接入协调器的接线测试（SB2 ⑧ 收官件）。
+
+⑦ 落 domain_machine、⑤ 落 brief/verify，注册/模型/结果件前此已毕——模块
+各自绿不代表脊柱会用它们。本文件钉「接上之后」的那条链：
+
+* **路由与起笔**——ATTRIBUTION/DECIDE 冻结注入注册面三键、注册件缺席零
+  注入（老 run 退化形）；域轮初始子状态按形态落笔（leased→YIELD、
+  propositional→SPAWN），注册面失活不起笔（停车的戏不抢）；
+* **迁移与记账**——经真实冻结路径推一格（非手搭 inputs，夹具不保真那一
+  类），每类迁移原因的状态变更/事件/判定件落盘正确：交账按 priority 稳定
+  序收 proposals、跳支记账不静默丢、判定行随迁移算好、CONTROL 落域轮
+  判定件（采纳面 detail 优先、best_keeper 兜底）；
+* **派发面**——每个子状态派对应任务：让渡停服、发车带 brief（装配
+  fail-closed＝派必败任务而非炸 tick）、收账有界轮询、apply 真起服＋标记
+  键控、同口径测量链按支 tag 的盘面件计数（一轮多支不串账）、复原起服；
+  CONTROL 与判定停摆格零派发；
+* **相位出口**——非算子瓶颈改道域弧（DOMAIN_HANDOFF）、注册件坏具名
+  停车（BLOCKED_DOMAIN_REGISTRY）、CONTROL 才有出口（四动映射接线）。
+
+不重复 ⑦ 已钉的纯函数面（adjudicate/control_decision/reloop 闸）——这里
+只测「协调器把它们串对了」。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from msagent.tuner_orchestrator.coordinator import Coordinator
+from msagent.tuner_orchestrator.executors.base import ExecutorDeps
+from msagent.tuner_orchestrator.phases import domain_machine as dm
+from msagent.tuner_orchestrator.phases import handlers
+from msagent.tuner_orchestrator.phases import model as pm
+from msagent.tuner_orchestrator.phases.predicates import decide_next_phase
+from msagent.tuner_orchestrator.state.store import StateStore
+
+from test_coordinator import FakeService
+
+# ------------------------------------------------- 夹具常量（真机盘面形态）
+
+# 两槽注册件：serving 提议型 + quant 租借型（链序 serving→quant，三裁②）
+PLUGINS_TWO = {
+    "serving": {
+        "entry": "serving-probe",
+        "invocation": ["python", "-m", "serving_probe", "--brief", "{brief}"],
+        "form": "propositional",
+    },
+    "quant": {
+        "entry": "quant-probe",
+        "invocation": ["python", "-m", "quant_probe", "--brief", "{brief}"],
+        "form": "leased",
+    },
+}
+
+PLUGINS_LEASED_ONLY = {"serving": dict(PLUGINS_TWO["serving"], form="leased")}
+
+RESOLVED = {
+    "serve_command": [
+        "vllm",
+        "serve",
+        "/data/models/Qwen3-30B-A3B",
+        "--port",
+        "8008",
+        "--max-num-batched-tokens",
+        "8192",
+        "--enable-prefix-caching",
+        "--tensor-parallel-size",
+        "4",
+    ],
+    "port": 8008,
+    "npu_devices": "4,5,6,7",
+    "model_path": "/data/models/Qwen3-30B-A3B",
+    "served_model_name": "Qwen3-30B-A3B",
+    "env": {"VLLM_USE_V1": "1"},
+    "aisbench_args": {"perf": {"num_prompts": 512}},
+}
+
+ENV_VERSIONS_DISK = {
+    "torch_npu": "2.5.1",
+    "vllm": "0.10.1",
+    "vllm-ascend": "0.10.1rc1",
+    "CANN": "8.2.RC1",
+}
+
+HEALTH = {
+    "latest": {
+        "values": {
+            "npu_devices": [
+                {"id": 4, "name": "910B4", "health": "OK", "power_w": 96.0,
+                 "temp_c": 42.0},
+            ]
+        }
+    }
+}
+
+
+def _brief(**protocol_overrides) -> dict[str, Any]:
+    """出：工作区 handoff_brief.json 的判定参照面（freeze 的协议半边）。
+
+    缺省 target＝1 warmup＋2 measure＝3 轮、golden 不要求、judge 轴
+    throughput_qps、基线 4000——与测量链用例的盘面件配套。
+    """
+    protocol = {
+        "judge": {"metric": "throughput_qps", "op": ">", "value": 4000.0},
+        "warmup_runs": 1,
+        "measure_runs": 2,
+        "golden_check": False,
+    }
+    protocol.update(protocol_overrides)
+    return {
+        "measurement_protocol": protocol,
+        "baseline_reference": {"metrics": {"throughput_qps": 4000.0}},
+    }
+
+
+def _proposal_artifact(
+    proposal_id: str, *, kind: str, priority: int, change: dict[str, Any]
+) -> dict[str, Any]:
+    """出：一支契约 §2.1 形态的合法提案产物件（wiring 家族通用底样）。"""
+    return {
+        "id": proposal_id,
+        "priority": priority,
+        "title": f"{proposal_id}（wiring 夹具提案）",
+        "kind": kind,
+        "change": change,
+        "rationale": "接线夹具手拼底样（非插件产出，只为喂饱路径制装载）",
+        "evidence_refs": [],
+        "expected_effect": {
+            "metric": "throughput_qps",
+            "delta_pct": 3.0,
+            "confidence": "medium",
+            "conditions": "夹具",
+        },
+        "internal_validation": {
+            "self_tested": False,
+            "protocol": None,
+            "observed": None,
+        },
+        "reversible": True,
+        "artifacts": [],
+    }
+
+
+def _result(run_dir: Path) -> dict[str, Any]:
+    """出：工作区 result.json＋两支提案产物件（路径制——五裁②）。
+
+    p-flags（serving_flags、priority 1）先测、p-files（files、priority 5）
+    次之；产物件按契约 §2.1 全形落盘，result.json 只带相对路径（装载/
+    校验/priority 稳定序归 load_result_proposals＋ordered_proposals——
+    result 里故意乱序摆，盘上乱序正是排序面的靶子）。调用即落盘
+    （含 result.json 本体）。
+    """
+    workspace = _workspace(run_dir)
+    _write(
+        workspace / "proposals" / "p-files.json",
+        _proposal_artifact(
+            "p-files",
+            kind="files",
+            priority=5,
+            change={
+                "serving_flags": {},
+                "env": {},
+                "files": [
+                    {
+                        "path": "x.py",
+                        "sha256": hashlib.sha256(b"# x").hexdigest(),
+                        "content": "# x",
+                    }
+                ],
+            },
+        ),
+    )
+    _write(
+        workspace / "proposals" / "p-flags.json",
+        _proposal_artifact(
+            "p-flags",
+            kind="serving_flags",
+            priority=1,
+            change={
+                "serving_flags": {"max-num-batched-tokens": "16384"},
+                "env": {},
+                "files": [],
+            },
+        ),
+    )
+    result = {
+        "schema_version": "1.2",
+        "status": "completed",
+        "proposals": ["proposals/p-files.json", "proposals/p-flags.json"],
+    }
+    _write(workspace / "result.json", result)
+    return result
+
+
+KEEP_ROW = {
+    "proposal_id": "p-flags",
+    "kind": "serving_flags",
+    "claimed_delta_pct": 6.0,
+    "measured_delta_pct": 5.0,
+    "noise_band_pct": 0.8,
+    "golden_pass": None,
+    "outcome": "keep",
+    "reason": "keep",
+    "gates": {"gain_above_band": True, "no_regression": True},
+}
+
+
+def _state(**overrides) -> dict[str, Any]:
+    """出：state/domain-r1.json 的底样（SPAWN/serving/propositional 起笔形）。"""
+    base = {
+        "domain_state": dm.DOMAIN_SPAWN,
+        "slot": "serving",
+        "macro_cycle": 0,
+        "form": "propositional",
+        "spawn_attempts": 1,
+        "proposal_ids": [],
+        "proposal_kinds": {},
+        "proposal_cursor": 0,
+        "verdict_rows": [],
+    }
+    base.update(overrides)
+    return base
+
+
+def _write(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def seed_run(
+    tmp_path: Path,
+    *,
+    plugins: dict[str, Any] | None = None,
+    state: dict[str, Any] | None = None,
+    resolved: bool = False,
+    hotspots: dict[str, Any] | None = None,
+) -> Path:
+    """出：预置好盘面的 run 目录（注册件/子状态/resolved/热点按需摆）。"""
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True, exist_ok=True)
+    if plugins is not None:
+        _write(run_dir / "domain_plugins.json", plugins)
+    if state is not None:
+        _write(dm.domain_state_path(run_dir, 1), state)
+    if resolved:
+        _write(run_dir / "baseline" / "resolved.json", RESOLVED)
+    if hotspots is not None:
+        _write(run_dir / "round-1" / "hotspots.json", hotspots)
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo")
+    store.close()
+    return run_dir
+
+
+def coordinator_for(
+    run_dir: Path, *, extra_params: dict[str, Any] | None = None
+) -> Coordinator:
+    """出：接好假依赖的协调器（域相位冻结不触服务面，FakeService 仅占位）。"""
+    service = FakeService(run_dir=run_dir)
+    service.running = False
+    return Coordinator(
+        run_dir,
+        "tuner-demo",
+        params={"intent": {"mode": "full_loop"}, **(extra_params or {})},
+        deps=ExecutorDeps(
+            run_dir=run_dir,
+            http_post=lambda url, timeout: 200,
+            services=service,
+        ),
+    )
+
+
+def _planning_context(
+    coordinator: Coordinator, *, phase: str = pm.DOMAIN_SERVING
+) -> handlers.PlanContext:
+    """出：经真实冻结与协调器同款构造的规划上下文（产物入账后须重建）。"""
+    inputs = coordinator._freeze(phase, 1)  # noqa: SLF001
+    return coordinator._plan_context(phase, 1, inputs)  # noqa: SLF001
+
+
+def _seed_task(
+    coordinator: Coordinator,
+    kind: str,
+    params: dict[str, Any],
+    *,
+    task_state: str = "succeeded",
+    metrics: dict[str, Any] | None = None,
+) -> str:
+    """入：任务类型/参数/终态/metrics 章。出：task_id（已置终态的任务行）。"""
+    store = coordinator.store
+    task_id = f"r001-{kind}-{len(store.tasks_by_round(1)) + 1:04d}"
+    store.insert_task(
+        {
+            "task_id": task_id,
+            "kind": kind,
+            "phase": pm.DOMAIN_SERVING,
+            "round_no": 1,
+            "state": "queued",
+            "idempotency_key": task_id,
+            "params": params,
+        }
+    )
+    if task_state == "succeeded":
+        store.update_task(
+            task_id, state="succeeded", finished_at="2020-01-01T00:00:00+00:00"
+        )
+    else:
+        store.update_task(task_id, state=task_state)
+    if metrics:
+        store.record_task_metrics(task_id, metrics)
+    return task_id
+
+
+def _read_state(run_dir: Path) -> dict[str, Any]:
+    return json.loads(
+        dm.domain_state_path(run_dir, 1).read_text(encoding="utf-8")
+    )
+
+
+def _workspace(run_dir: Path, *, slot: str = "serving") -> Path:
+    ws = run_dir / "domains" / slot / "c0-r1"
+    ws.mkdir(parents=True, exist_ok=True)
+    return ws
+
+
+def _spawn_ready(run_dir: Path) -> None:
+    """摆齐 brief 装配面（基线读数/噪声带/版本/卡型/码面）——SPAWN 派发的地基。"""
+    _write(
+        run_dir / "baseline" / "e2e" / "perf_summary.json",
+        {"throughput_median": 4000.0, "noise_band_pct": 0.8},
+    )
+    _write(run_dir / "baseline" / "env_versions.json", ENV_VERSIONS_DISK)
+    _write(run_dir / "state" / "health.json", HEALTH)
+    _write(run_dir / "state" / "code_id.json", {"code_id": "cafe42"})
+
+
+# ------------------------------------------------- 注册面路由三键
+
+
+def test_routing_keys_absent_registry_is_none(tmp_path):
+    """注册件缺席＝None（三键全缺）——老 run 退化形，freeze 不注入。"""
+    run_dir = seed_run(tmp_path)
+    coordinator = coordinator_for(run_dir)
+    try:
+        assert coordinator._domain_routing_keys() is None  # noqa: SLF001
+    finally:
+        coordinator.close()
+
+
+def test_routing_keys_name_the_first_unvisited_domain(tmp_path):
+    """链序缺省调（三裁②）：首未访域=serving；serving 已访→指向 quant。"""
+    run_dir = seed_run(tmp_path, plugins=PLUGINS_TWO)
+    coordinator = coordinator_for(run_dir)
+    try:
+        keys = coordinator._domain_routing_keys()  # noqa: SLF001
+        assert keys == {
+            "domain_registry_active": True,
+            "domain_registry_errors": [],
+            "domain_next_phase": pm.DOMAIN_SERVING,
+        }
+        coordinator.machine.state.history.append(
+            {"from": pm.DECIDE, "to": pm.DOMAIN_SERVING}
+        )
+        assert (
+            coordinator._domain_routing_keys()["domain_next_phase"]  # noqa: SLF001
+            == pm.DOMAIN_QUANT
+        )
+        # 两域皆访（同周期内前向不回跳）＝本宏周期域链走完
+        coordinator.machine.state.history.append(
+            {"from": pm.DOMAIN_SERVING, "to": pm.DOMAIN_QUANT}
+        )
+        assert (
+            coordinator._domain_routing_keys()["domain_next_phase"] is None  # noqa: SLF001
+        )
+    finally:
+        coordinator.close()
+
+
+def test_visited_slots_stop_at_the_macro_cycle_boundary(tmp_path):
+    """宏周期边界＝「域相位→PROFILE」的 reloop 边——上一周期的访位不顶账。"""
+    run_dir = seed_run(tmp_path, plugins=PLUGINS_TWO)
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator.machine.state.history.extend(
+            [
+                {"from": pm.DECIDE, "to": pm.DOMAIN_QUANT},
+                {"from": pm.DOMAIN_QUANT, "to": pm.PROFILE},
+                {"from": pm.PROFILE, "to": pm.DOMAIN_SERVING},
+            ]
+        )
+        # 上一周期的 quant 不算本周期访位：下一个该走的仍是 quant
+        assert coordinator._domain_visited_slots() == {"serving"}  # noqa: SLF001
+        assert (
+            coordinator._domain_routing_keys()["domain_next_phase"]  # noqa: SLF001
+            == pm.DOMAIN_QUANT
+        )
+    finally:
+        coordinator.close()
+
+
+def test_broken_registry_is_reported_not_silenced(tmp_path):
+    """注册件在场但不合法＝active 假＋errors 具名——fail-closed，不静默降级。"""
+    run_dir = seed_run(tmp_path)
+    (run_dir / "domain_plugins.json").write_text("{ not json", encoding="utf-8")
+    coordinator = coordinator_for(run_dir)
+    try:
+        keys = coordinator._domain_routing_keys()  # noqa: SLF001
+        assert keys is not None
+        assert keys["domain_registry_active"] is False
+        assert keys["domain_registry_errors"]
+    finally:
+        coordinator.close()
+
+
+# ------------------------------------------------- 起笔（初始子状态）
+
+
+def test_ensure_state_starts_leased_at_yield(tmp_path):
+    """租借型从让渡起步（§3.2 发车序列：先停自家 serve 再发车）。"""
+    run_dir = seed_run(tmp_path, plugins=PLUGINS_LEASED_ONLY)
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._ensure_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        state = _read_state(run_dir)
+        assert state["domain_state"] == dm.DOMAIN_YIELD
+        assert state["slot"] == "serving"
+        assert state["form"] == "leased"
+        assert state["spawn_attempts"] == 1
+    finally:
+        coordinator.close()
+
+
+def test_ensure_state_starts_propositional_at_spawn(tmp_path):
+    """提议型无让渡面（脊柱照常自持 serve），直接发车。"""
+    run_dir = seed_run(
+        tmp_path, plugins=PLUGINS_TWO, state=_state(form="propositional")
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._ensure_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        state = _read_state(run_dir)
+        assert state["domain_state"] == dm.DOMAIN_SPAWN
+    finally:
+        coordinator.close()
+
+
+def test_ensure_state_is_idempotent(tmp_path):
+    """文件在场即跳过——推进到一半的域轮不被起笔覆盖。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(domain_state=dm.DOMAIN_COLLECT, spawn_attempts=2),
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._ensure_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        state = _read_state(run_dir)
+        assert state["domain_state"] == dm.DOMAIN_COLLECT
+        assert state["spawn_attempts"] == 2
+    finally:
+        coordinator.close()
+
+
+def test_ensure_state_writes_nothing_without_a_registry(tmp_path):
+    """无注册件不起笔——谓词侧 BLOCKED 不在（老 run 形），文件缺席＝freeze
+    走「未起笔」分支，行为与装前零差异。"""
+    run_dir = seed_run(tmp_path)
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._ensure_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        assert not dm.domain_state_path(run_dir, 1).is_file()
+    finally:
+        coordinator.close()
+
+
+def test_ensure_state_writes_nothing_on_a_broken_registry(tmp_path):
+    """注册件坏＝起笔不该抢停车的戏（BLOCKED_DOMAIN_REGISTRY 接管）。"""
+    run_dir = seed_run(tmp_path, plugins=PLUGINS_TWO)
+    (run_dir / "domain_plugins.json").write_text("{ not json", encoding="utf-8")
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._ensure_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        assert not dm.domain_state_path(run_dir, 1).is_file()
+    finally:
+        coordinator.close()
+
+
+def test_ensure_state_writes_nothing_for_an_unregistered_slot(tmp_path):
+    """相位槽位未注册（只注册了 quant 却走到 serving 相位）＝结构性异常，
+    不落笔——同「起笔不抢停车」纪律。"""
+    run_dir = seed_run(tmp_path, plugins={"quant": PLUGINS_TWO["quant"]})
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._ensure_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        assert not dm.domain_state_path(run_dir, 1).is_file()
+    finally:
+        coordinator.close()
+
+
+# ------------------------------------------------- 迁移与记账（真实冻结路径）
+
+
+def test_yield_advances_to_spawn_once_stopped(tmp_path):
+    """让渡毕（stop 行成功）→ SPAWN；迁移落 domain_decision 事件可离线复算。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_LEASED_ONLY,
+        state=_state(domain_state=dm.DOMAIN_YIELD, form="leased"),
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_task(coordinator, "service.stop", {"timeout_sec": 30})
+        coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        assert _read_state(run_dir)["domain_state"] == dm.DOMAIN_SPAWN
+        events = coordinator.store.events(event_type="domain_decision")
+        assert events
+        payload = events[-1]["payload"]
+        assert payload["from"] == dm.DOMAIN_YIELD
+        assert payload["to"] == dm.DOMAIN_SPAWN
+        assert payload["reason"] == dm.DomainReason.YIELD_DONE
+        assert "domain_inputs" in payload
+    finally:
+        coordinator.close()
+
+
+def test_yield_without_a_confirmed_stop_stays(tmp_path):
+    """停服未确认＝停留（None 迁移），不落事件——「在途」与「毕」可区分。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_LEASED_ONLY,
+        state=_state(domain_state=dm.DOMAIN_YIELD, form="leased"),
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        assert _read_state(run_dir)["domain_state"] == dm.DOMAIN_YIELD
+        assert coordinator.store.events(event_type="domain_decision") == []
+    finally:
+        coordinator.close()
+
+
+def test_collect_delivered_absorbs_proposals_in_priority_order(tmp_path):
+    """交账收 proposals：priority 稳定序进 proposal_ids/kinds，申报面抄进
+    子状态文件（freeze 的单源），round_outcome=delivered 进审计。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(domain_state=dm.DOMAIN_COLLECT),
+    )
+    _result(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_task(
+            coordinator,
+            "domain.collect",
+            {"slot": "serving", "spawn_attempt": 1},
+            metrics={"status": "completed", "proposals": 2},
+        )
+        coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        state = _read_state(run_dir)
+        assert state["domain_state"] == dm.DOMAIN_APPLY
+        # priority 1 的 p-flags 先测、5 的 p-files 次之（盘上乱序不影响）
+        assert state["proposal_ids"] == ["p-flags", "p-files"]
+        assert state["proposal_kinds"] == {
+            "p-flags": "serving_flags",
+            "p-files": "files",
+        }
+        assert state["result_status"] == "completed"
+        # 五裁①：控制面建议不进脊柱账户——recommendation 键整个不在
+        assert "recommendation" not in state
+        assert state["round_outcome"] == "delivered"
+        payload = coordinator.store.events(event_type="domain_decision")[-1][
+            "payload"
+        ]
+        assert payload["reason"] == dm.DomainReason.RESULT_DELIVERED
+        assert payload["result_absorbed"] == ["result_json", "proposals"]
+    finally:
+        coordinator.close()
+
+
+def test_collect_expired_retries_once_bumping_the_attempt(tmp_path):
+    """租约到期＝进程纪律内重试一次：spawn_attempts 翻号（freeze 的行键面
+    随之切档——旧尝试的 collect 行整体不可见，回弹坑由行键过滤堵住）。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(domain_state=dm.DOMAIN_COLLECT),
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_task(
+            coordinator,
+            "domain.collect",
+            {"slot": "serving", "spawn_attempt": 1},
+            task_state="failed",
+            metrics={"lease_expired": True},
+        )
+        coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        state = _read_state(run_dir)
+        assert state["domain_state"] == dm.DOMAIN_SPAWN
+        assert state["spawn_attempts"] == 2
+        assert "round_outcome" not in state
+        payload = coordinator.store.events(event_type="domain_decision")[-1][
+            "payload"
+        ]
+        assert payload["reason"] == dm.DomainReason.RESULT_REJECTED_RETRY
+    finally:
+        coordinator.close()
+
+
+def test_round_failed_after_the_retry_budget_is_spent(tmp_path):
+    """重试尽＝域轮负（⑥e 域对应物）：CONTROL＋round_outcome=failed＋判定件
+    落盘；result.json 隔离时按 collect 指标兜底收账（best-effort 两源）。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(domain_state=dm.DOMAIN_COLLECT, spawn_attempts=2),
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_task(
+            coordinator,
+            "domain.collect",
+            {"slot": "serving", "spawn_attempt": 2},
+            task_state="failed",
+            metrics={"lease_expired": True},
+        )
+        coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        state = _read_state(run_dir)
+        assert state["domain_state"] == dm.DOMAIN_CONTROL
+        assert state["round_outcome"] == "failed"
+        payload = coordinator.store.events(event_type="domain_decision")[-1][
+            "payload"
+        ]
+        assert payload["reason"] == dm.DomainReason.ROUND_FAILED
+        assert payload["result_absorbed"] == ["collect_metrics_fallback"]
+        verdict = json.loads(
+            (_workspace(run_dir) / "domain_verdict.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert verdict["round_no"] == 1
+        assert verdict["adopted_proposal_id"] is None  # 无 keeper＝无采纳
+        assert verdict["verdict_rows"] == []
+    finally:
+        coordinator.close()
+
+
+def test_files_proposal_is_skipped_with_an_audit_row(tmp_path):
+    """files 类跳支（v1 边界）：APPLY 自环、游标前移、**跳支也记账**——
+    ADJUDICATE 的 rows_done 不变式靠 skip 行撑住，不记会死锁在
+    「判定行未落」。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(
+            domain_state=dm.DOMAIN_APPLY,
+            proposal_ids=["p-files", "p-flags"],
+            proposal_kinds={"p-files": "files", "p-flags": "serving_flags"},
+        ),
+    )
+    _result(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        state = _read_state(run_dir)
+        assert state["domain_state"] == dm.DOMAIN_APPLY  # 自环
+        assert state["proposal_cursor"] == 1
+        assert state["verdict_rows"] == [
+            {
+                "proposal_id": "p-files",
+                "outcome": "skip",
+                "reason": "files_kind_unsupported_v1",
+            }
+        ]
+        payload = coordinator.store.events(event_type="domain_decision")[-1][
+            "payload"
+        ]
+        assert payload["reason"] == dm.DomainReason.PROPOSAL_SKIPPED
+        assert payload["detail"] == {"proposal_id": "p-files", "kind": "files"}
+    finally:
+        coordinator.close()
+
+
+def test_apply_unsupported_branch_is_skipped_then_closes_the_round(tmp_path):
+    """落不了派生面的支（旗标面非空而 serve_command 缺位）同样逐支记账跳过
+    （reason=apply_unsupported_v1）；全支毕从 APPLY 收口 CONTROL、判定件
+    从判定账现算采纳面（无 keeper＝None）。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(
+            domain_state=dm.DOMAIN_APPLY,
+            proposal_ids=["p-flags"],
+            proposal_kinds={"p-flags": "serving_flags"},
+        ),
+    )
+    _result(run_dir)
+    # 不摆 baseline/resolved.json：resolved 空 → 旗标提案落不了派生面
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        state = _read_state(run_dir)
+        assert state["domain_state"] == dm.DOMAIN_APPLY
+        assert state["verdict_rows"][0]["reason"] == "apply_unsupported_v1"
+        # 第二格：全支毕 → ROUND_CONTROLLED → CONTROL＋判定件
+        coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        state = _read_state(run_dir)
+        assert state["domain_state"] == dm.DOMAIN_CONTROL
+        verdict = json.loads(
+            (_workspace(run_dir) / "domain_verdict.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert verdict["adopted_proposal_id"] is None
+        assert [row["reason"] for row in verdict["verdict_rows"]] == [
+            "apply_unsupported_v1"
+        ]
+    finally:
+        coordinator.close()
+
+
+def test_proposal_applied_reaches_measure(tmp_path):
+    """本支起服确认（标记键控的 service.start 成功行）→ MEASURE，
+    last_started_proposal_id 记账（复原门的输入）。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(
+            domain_state=dm.DOMAIN_APPLY,
+            proposal_ids=["p-flags"],
+            proposal_kinds={"p-flags": "serving_flags"},
+        ),
+        resolved=True,
+    )
+    _result(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_task(
+            coordinator,
+            "service.start",
+            {dm.APPLY_MARKER: True, "domain_proposal_id": "p-flags"},
+        )
+        coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        state = _read_state(run_dir)
+        assert state["domain_state"] == dm.DOMAIN_MEASURE
+        assert state["last_started_proposal_id"] == "p-flags"
+        payload = coordinator.store.events(event_type="domain_decision")[-1][
+            "payload"
+        ]
+        assert payload["reason"] == dm.DomainReason.PROPOSAL_APPLIED
+        assert payload["detail"] == {"proposal_id": "p-flags"}
+    finally:
+        coordinator.close()
+
+
+def test_measurement_done_records_the_verdict_row(tmp_path):
+    """测齐（perf×N＋aggregate）→ 判定随迁移算好进 verdict_rows（KEEP 门：
+    增量 5% > 带宽 0.8%），门禁进事件 gate_results 可离线复算。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(
+            domain_state=dm.DOMAIN_MEASURE,
+            proposal_ids=["p-flags"],
+            proposal_kinds={"p-flags": "serving_flags"},
+        ),
+    )
+    _write(_workspace(run_dir) / "handoff_brief.json", _brief())
+    measure = run_dir / "round-1" / "p-flags" / "e2e"
+    for round_no in (1, 2, 3):
+        _write(measure / "perf" / f"r{round_no}.json", {"x": round_no})
+    _write(
+        measure / "perf_summary.json",
+        {"throughput_median": 4200.0, "noise_band_pct": 0.8, "latency": {}},
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        state = _read_state(run_dir)
+        assert state["domain_state"] == dm.DOMAIN_ADJUDICATE
+        row = state["verdict_rows"][0]
+        assert row["proposal_id"] == "p-flags"
+        assert row["outcome"] == "keep"
+        assert row["measured_delta_pct"] == pytest.approx(5.0)
+        payload = coordinator.store.events(event_type="domain_decision")[-1][
+            "payload"
+        ]
+        assert payload["reason"] == dm.DomainReason.MEASUREMENT_DONE
+        assert payload["gate_results"] == {
+            "measure_perf_rounds": True,
+            "measure_aggregate": True,
+            "measure_golden": True,
+        }
+    finally:
+        coordinator.close()
+
+
+def test_verdict_recorded_returns_to_apply_for_the_next_proposal(tmp_path):
+    """单支判定毕而还有下一支 → 游标前移回 APPLY（ADJUDICATE→APPLY 边）。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(
+            domain_state=dm.DOMAIN_ADJUDICATE,
+            proposal_ids=["p-flags", "p-files"],
+            proposal_kinds={"p-flags": "serving_flags", "p-files": "files"},
+            verdict_rows=[dict(KEEP_ROW)],
+        ),
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        state = _read_state(run_dir)
+        assert state["domain_state"] == dm.DOMAIN_APPLY
+        assert state["proposal_cursor"] == 1
+        payload = coordinator.store.events(event_type="domain_decision")[-1][
+            "payload"
+        ]
+        assert payload["reason"] == dm.DomainReason.VERDICT_RECORDED
+    finally:
+        coordinator.close()
+
+
+def test_control_lands_the_domain_verdict_file(tmp_path):
+    """全支毕收口 CONTROL：判定件落工作区（采纳面取判定产物 detail）、
+    消费方＝宏周期衰减门/终报/人工复盘。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(
+            domain_state=dm.DOMAIN_ADJUDICATE,
+            proposal_ids=["p-flags"],
+            proposal_kinds={"p-flags": "serving_flags"},
+            verdict_rows=[dict(KEEP_ROW)],
+            last_started_proposal_id="p-flags",
+        ),
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+        assert _read_state(run_dir)["domain_state"] == dm.DOMAIN_CONTROL
+        verdict = json.loads(
+            (_workspace(run_dir) / "domain_verdict.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert verdict["slot"] == "serving"
+        assert verdict["macro_cycle"] == 0
+        assert verdict["round_no"] == 1
+        assert verdict["adopted_proposal_id"] == "p-flags"
+        assert verdict["verdict_rows"] == [KEEP_ROW]
+        payload = coordinator.store.events(event_type="domain_decision")[-1][
+            "payload"
+        ]
+        assert payload["reason"] == dm.DomainReason.ROUND_CONTROLLED
+        assert payload["detail"]["adopted_proposal_id"] == "p-flags"
+    finally:
+        coordinator.close()
+
+
+# ------------------------------------------------- 派发面（每子状态派什么）
+
+
+def test_yield_plans_the_stop(tmp_path):
+    """YIELD：确认停毕才发车——先把停服任务派出去。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_LEASED_ONLY,
+        state=_state(domain_state=dm.DOMAIN_YIELD, form="leased"),
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        assert [task.kind for task in tasks] == ["service.stop"]
+        assert tasks[0].params == {"timeout_sec": 30}
+    finally:
+        coordinator.close()
+
+
+def test_yield_waits_once_stopped(tmp_path):
+    """停服成功行在场＝YIELD 零派发（迁移归判定层）。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_LEASED_ONLY,
+        state=_state(domain_state=dm.DOMAIN_YIELD, form="leased"),
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_task(coordinator, "service.stop", {"timeout_sec": 30})
+        assert handlers.plan_tasks(_planning_context(coordinator)) == []
+    finally:
+        coordinator.close()
+
+
+def test_spawn_dispatches_the_brief(tmp_path):
+    """SPAWN：装配 handoff_brief 派 domain.spawn——参数面带注册条目的
+    invocation/租约窗/最小可跑窗/尝试号，brief 是装配好的完整件。"""
+    run_dir = seed_run(
+        tmp_path, plugins=PLUGINS_TWO, state=_state(), resolved=True
+    )
+    _spawn_ready(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        assert [task.kind for task in tasks] == ["domain.spawn"]
+        params = tasks[0].params
+        assert params["slot"] == "serving"
+        assert params["form"] == "propositional"
+        assert params["invocation"] == PLUGINS_TWO["serving"]["invocation"]
+        assert params["lease_window_s"] == 14400  # 无预算面＝按上限整租
+        assert params["min_run_window_s"] == 3600
+        assert params["spawn_attempt"] == 1
+        assert params["brief"]["brief_id"] == "brief-serving-c0-r1"
+        assert "assembly_error" not in params["brief"]
+        assert "grant_cards" not in params  # 提议型无租借面
+    finally:
+        coordinator.close()
+
+
+def test_leased_spawn_carries_the_card_grant(tmp_path):
+    """租借型：卡号坐标从装配好的 brief 取（hardware.cards 与
+    resource_grant 同源——派发面不第二次解析）。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_LEASED_ONLY,
+        state=_state(form="leased"),
+        resolved=True,
+    )
+    _spawn_ready(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        assert [task.kind for task in tasks] == ["domain.spawn"]
+        params = tasks[0].params
+        assert params["grant_cards"] == [4, 5, 6, 7]
+        # v1.2④ 多机拓扑 schema：卡面在 nodes[0]（host＝装配机缺省名，不钉值）
+        nodes = params["brief"]["resource_grant"]["nodes"]
+        assert len(nodes) == 1
+        assert isinstance(nodes[0]["host"], str) and nodes[0]["host"]
+        assert nodes[0]["cards"] == [4, 5, 6, 7]
+    finally:
+        coordinator.close()
+
+
+def test_spawn_assembly_failure_is_a_doomed_task_not_a_crash(tmp_path):
+    """装配 fail-closed：基线读数缺＝brief 带 assembly_error 照派——planner
+    异常会炸 tick（plan_tasks 裸调无兜底），装配错误随任务行落账、熔断
+    三轮带因停车，比进程崩溃诚实。"""
+    run_dir = seed_run(
+        tmp_path, plugins=PLUGINS_TWO, state=_state(), resolved=True
+    )
+    # 不摆 baseline/e2e/perf_summary.json：装配缺判定参照系
+    coordinator = coordinator_for(run_dir)
+    try:
+        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        assert [task.kind for task in tasks] == ["domain.spawn"]
+        brief = tasks[0].params["brief"]
+        assert brief.keys() == {"assembly_error"}
+        assert "throughput_median" in brief["assembly_error"]
+    finally:
+        coordinator.close()
+
+
+def test_spawn_is_attempt_keyed(tmp_path):
+    """发车按尝试号键控：本尝试号的成功行在场＝零派发（收账归 COLLECT）；
+    旧尝试号的行不挡重发（行键过滤＝freeze 同一份纪律）。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(spawn_attempts=2),
+        resolved=True,
+    )
+    _spawn_ready(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_task(
+            coordinator,
+            "domain.spawn",
+            {"slot": "serving", "spawn_attempt": 1},
+            metrics={"pid": 424242},
+        )
+        assert [task.kind for task in handlers.plan_tasks(_planning_context(coordinator))] == [
+            "domain.spawn"
+        ]
+        _seed_task(
+            coordinator,
+            "domain.spawn",
+            {"slot": "serving", "spawn_attempt": 2},
+            metrics={"pid": 424243},
+        )
+        assert handlers.plan_tasks(_planning_context(coordinator)) == []
+    finally:
+        coordinator.close()
+
+
+def test_collect_repolls_while_still_running(tmp_path):
+    """collect 交还 still_running＝有界轮询：下 tick 再派一次（done_with 只认
+    成功行，靠 collect_outcome 区分「收完了」与「还在跑」）。"""
+    run_dir = seed_run(
+        tmp_path, plugins=PLUGINS_TWO, state=_state(domain_state=dm.DOMAIN_COLLECT)
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_task(
+            coordinator,
+            "domain.collect",
+            {"slot": "serving", "spawn_attempt": 1},
+            metrics={"still_running": True},
+        )
+        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        assert [task.kind for task in tasks] == ["domain.collect"]
+        assert tasks[0].params["spawn_attempt"] == 1
+        assert tasks[0].params["registry_form"] == "propositional"
+    finally:
+        coordinator.close()
+
+
+def test_collect_parks_after_a_delivered_result(tmp_path):
+    """收账毕（delivered）＝COLLECT 零派发——迁移归判定层。"""
+    run_dir = seed_run(
+        tmp_path, plugins=PLUGINS_TWO, state=_state(domain_state=dm.DOMAIN_COLLECT)
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_task(
+            coordinator,
+            "domain.collect",
+            {"slot": "serving", "spawn_attempt": 1},
+            metrics={"status": "completed", "proposals": 2},
+        )
+        assert handlers.plan_tasks(_planning_context(coordinator)) == []
+    finally:
+        coordinator.close()
+
+
+def test_apply_starts_the_service_with_the_derived_config(tmp_path):
+    """APPLY：当前支提案落进派生 resolved、真起服——reuse_running=False
+    （在跑的服带的是上一支/基线的配置，查活复用会把旧配置测成本支读数）。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(
+            domain_state=dm.DOMAIN_APPLY,
+            proposal_ids=["p-flags"],
+            proposal_kinds={"p-flags": "serving_flags"},
+        ),
+        resolved=True,
+    )
+    _result(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        assert [task.kind for task in tasks] == ["service.start"]
+        params = tasks[0].params
+        assert params[dm.APPLY_MARKER] is True
+        assert params["domain_proposal_id"] == "p-flags"
+        assert params["reuse_running"] is False
+        assert "health_timeout_sec" in params
+        command = params["resolved"]["serve_command"]
+        assert "16384" in command  # 旗标在位替换
+        assert "8192" not in command
+        assert params["resolved"]["env"] == {"VLLM_USE_V1": "1"}  # 其余键携带
+    finally:
+        coordinator.close()
+
+
+def test_apply_waits_for_its_own_start(tmp_path):
+    """本支起服在途/已确认＝零派发——迁移归判定层（标记＋提案 id 双键控，
+    上一支的起服成功不算这一支的）。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(
+            domain_state=dm.DOMAIN_APPLY,
+            proposal_ids=["p-flags"],
+            proposal_kinds={"p-flags": "serving_flags"},
+        ),
+        resolved=True,
+    )
+    _result(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        _seed_task(
+            coordinator,
+            "service.start",
+            {dm.APPLY_MARKER: True, "domain_proposal_id": "p-flags"},
+        )
+        assert handlers.plan_tasks(_planning_context(coordinator)) == []
+    finally:
+        coordinator.close()
+
+
+def test_apply_skips_files_and_unsupported_branches(tmp_path):
+    """files 类与落不了派生面的支＝APPLY 零派发（跳支迁移是判定层的账，
+    派发面不抢戏）。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(
+            domain_state=dm.DOMAIN_APPLY,
+            proposal_ids=["p-files"],
+            proposal_kinds={"p-files": "files"},
+        ),
+        resolved=True,
+    )
+    _result(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        assert handlers.plan_tasks(_planning_context(coordinator)) == []
+        # 提案体缺（result.json 隔离——子状态有 id、工作区无提案）同形零派发
+        (_workspace(run_dir) / "result.json").unlink()
+        _write(
+            dm.domain_state_path(run_dir, 1),
+            _state(
+                domain_state=dm.DOMAIN_APPLY,
+                proposal_ids=["p-flags"],
+                proposal_kinds={"p-flags": "serving_flags"},
+            ),
+        )
+        assert handlers.plan_tasks(_planning_context(coordinator)) == []
+    finally:
+        coordinator.close()
+
+
+def test_measure_counts_rounds_from_the_proposal_scope(tmp_path):
+    """MEASURE 计数键＝当前支 tag 的盘面件（round-N/<tag>/e2e/——一轮多支
+    共享轮号，context.count 会串支，此处照读 freeze 数好的账）。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(
+            domain_state=dm.DOMAIN_MEASURE,
+            proposal_ids=["p-flags"],
+            proposal_kinds={"p-flags": "serving_flags"},
+        ),
+        resolved=True,
+    )
+    _write(_workspace(run_dir) / "handoff_brief.json", _brief())
+    measure = run_dir / "round-1" / "p-flags" / "e2e"
+    coordinator = coordinator_for(run_dir)
+    try:
+        # 0/3 轮 → 首轮 perf（repeat=1、tag 键控、resolved 同口径）
+        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        assert [task.kind for task in tasks] == ["bench.perf"]
+        assert tasks[0].params["repeat"] == 1
+        assert tasks[0].params["measure_tag"] == "p-flags"
+        assert tasks[0].params["scope"] == 1
+        assert tasks[0].params["resolved"] == RESOLVED
+        # 2/3 轮 → 第三轮 perf
+        for round_no in (1, 2):
+            _write(measure / "perf" / f"r{round_no}.json", {"x": round_no})
+        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        assert [task.kind for task in tasks] == ["bench.perf"]
+        assert tasks[0].params["repeat"] == 3
+        # 3/3 轮＋无汇总 → aggregate
+        _write(measure / "perf" / "r3.json", {"x": 3})
+        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        assert [task.kind for task in tasks] == ["bench.aggregate"]
+        assert tasks[0].params == {"scope": 1, "measure_tag": "p-flags"}
+        # 汇总落盘＋golden 不要求 → 测量链收尾（判定归判定层）
+        _write(
+            measure / "perf_summary.json",
+            {"throughput_median": 4200.0, "noise_band_pct": 0.8, "latency": {}},
+        )
+        _seed_task(
+            coordinator, "bench.aggregate", {"scope": 1, "measure_tag": "p-flags"}
+        )
+        assert handlers.plan_tasks(_planning_context(coordinator)) == []
+    finally:
+        coordinator.close()
+
+
+def test_measure_runs_the_golden_chain_when_required(tmp_path):
+    """golden 链（golden_required＝brief 协议 ∧ run 级 dataset）：perf 齐＋
+    aggregate 齐 → bench.golden（DOMAIN_GOLDEN_ROUNDS=1）；golden 采样落盘 →
+    report.golden_compare（scope 按支 tag、基线清单从盘上推算）。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(
+            domain_state=dm.DOMAIN_MEASURE,
+            proposal_ids=["p-flags"],
+            proposal_kinds={"p-flags": "serving_flags"},
+        ),
+        resolved=True,
+    )
+    _write(_workspace(run_dir) / "handoff_brief.json", _brief(golden_check=True))
+    measure = run_dir / "round-1" / "p-flags" / "e2e"
+    for round_no in (1, 2, 3):
+        _write(measure / "perf" / f"r{round_no}.json", {"x": round_no})
+    _write(
+        measure / "perf_summary.json",
+        {"throughput_median": 4200.0, "noise_band_pct": 0.8, "latency": {}},
+    )
+    _write(run_dir / "baseline" / "e2e" / "accuracy" / "golden.json", {})
+    coordinator = coordinator_for(
+        run_dir, extra_params={"custom_dataset_path": "/data/golden.json"}
+    )
+    try:
+        _seed_task(
+            coordinator, "bench.aggregate", {"scope": 1, "measure_tag": "p-flags"}
+        )
+        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        assert [task.kind for task in tasks] == ["bench.golden"]
+        assert tasks[0].params["custom_dataset_path"] == "/data/golden.json"
+        assert tasks[0].params["repeat"] == 1
+        # golden 采样落盘 → 比对（基线/优化侧清单都从盘上推算）
+        _write(measure / "accuracy" / "golden.r1.json", {})
+        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        assert [task.kind for task in tasks] == ["report.golden_compare"]
+        params = tasks[0].params
+        assert params["scope"] == "round-1/p-flags"
+        assert params["baseline"] == [
+            str(run_dir / "baseline" / "e2e" / "accuracy" / "golden.json")
+        ]
+        assert params["optimized"] == [
+            str(run_dir / "round-1" / "p-flags" / "e2e" / "accuracy"
+                / "golden.r1.json")
+        ]
+    finally:
+        coordinator.close()
+
+
+def test_adjudicate_restores_the_adopted_configuration(tmp_path):
+    """ADJUDICATE 复原门：serve 停在非采纳面（最后一支≠best keeper）→ 起
+    服回采纳支的派生 resolved（RESTORE_MARKER 键控、不复用旧服）——不复原
+    就收口，下一相位起跑量的是上一支的配置。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(
+            domain_state=dm.DOMAIN_ADJUDICATE,
+            proposal_ids=["p-flags", "p-env"],
+            proposal_kinds={"p-flags": "serving_flags", "p-env": "serving_flags"},
+            proposal_cursor=1,
+            verdict_rows=[
+                dict(KEEP_ROW),
+                {
+                    "proposal_id": "p-env",
+                    "kind": "serving_flags",
+                    "measured_delta_pct": -1.0,
+                    "outcome": "reject",
+                    "reason": "within_noise_band",
+                },
+            ],
+            last_started_proposal_id="p-env",
+        ),
+        resolved=True,
+    )
+    workspace = _workspace(run_dir)
+    _write(
+        workspace / "proposals" / "p-flags.json",
+        _proposal_artifact(
+            "p-flags",
+            kind="serving_flags",
+            priority=1,
+            change={
+                "serving_flags": {"max-num-batched-tokens": "16384"},
+                "env": {},
+                "files": [],
+            },
+        ),
+    )
+    _write(
+        workspace / "proposals" / "p-env.json",
+        _proposal_artifact(
+            "p-env",
+            kind="serving_flags",
+            priority=2,
+            change={
+                "serving_flags": {"enable-prefix-caching": False},
+                "env": {},
+                "files": [],
+            },
+        ),
+    )
+    _write(
+        workspace / "result.json",
+        {
+            "schema_version": "1.2",
+            "status": "completed",
+            "proposals": ["proposals/p-flags.json", "proposals/p-env.json"],
+        },
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        assert [task.kind for task in tasks] == ["service.start"]
+        params = tasks[0].params
+        assert params[dm.RESTORE_MARKER] is True
+        assert params["reuse_running"] is False
+        assert "16384" in params["resolved"]["serve_command"]  # 采纳支的配置
+        # 复原确认后零派发（相位出口归谓词）
+        _seed_task(coordinator, "service.start", {dm.RESTORE_MARKER: True})
+        assert handlers.plan_tasks(_planning_context(coordinator)) == []
+    finally:
+        coordinator.close()
+
+
+def test_control_and_unknown_states_plan_nothing(tmp_path):
+    """CONTROL（与未知形态）零派发——相位出口是谓词的戏。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(domain_state=dm.DOMAIN_CONTROL),
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        assert handlers.plan_tasks(_planning_context(coordinator)) == []
+    finally:
+        coordinator.close()
+
+
+# ------------------------------------------------- 相位出口（谓词接线）
+
+
+def test_attribution_redirects_non_operator_bottlenecks_to_the_domain_arc(
+    tmp_path,
+):
+    """非算子瓶颈正是域插件的主场：注册域未走完时改道域弧（黑盒插件逐提案
+    真测真采纳），kernel 弧的收口建议随交卸存档。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        hotspots={"round": 1, "non_operator": True, "candidates": []},
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.ATTRIBUTION, 1)  # noqa: SLF001
+        assert inputs["domain_registry_active"] is True
+        assert inputs["domain_next_phase"] == pm.DOMAIN_SERVING
+        decision = decide_next_phase(inputs)
+        assert decision is not None
+        assert decision.target == pm.DOMAIN_SERVING
+        assert decision.reason == pm.ExitReason.DOMAIN_HANDOFF
+    finally:
+        coordinator.close()
+
+
+def test_attribution_without_a_registry_keeps_the_legacy_close(tmp_path):
+    """注册件缺席＝三键全缺＝老 run 退化形：非算子瓶颈照旧 CLOSE_NON_OPERATOR
+    （行为与装前零差异）。"""
+    run_dir = seed_run(
+        tmp_path,
+        hotspots={"round": 1, "non_operator": True, "candidates": []},
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.ATTRIBUTION, 1)  # noqa: SLF001
+        assert "domain_registry_active" not in inputs
+        decision = decide_next_phase(inputs)
+        assert decision is not None
+        assert decision.target == pm.CLOSE
+        assert decision.reason == pm.ExitReason.CLOSE_NON_OPERATOR
+    finally:
+        coordinator.close()
+
+
+def test_a_broken_registry_parks_the_handoff_by_name(tmp_path):
+    """注册件在场但不合法＝具名停车（fail-closed）：接入意图在场而接入不了，
+    静默忽略比停车贵。"""
+    run_dir = seed_run(
+        tmp_path,
+        hotspots={"round": 1, "non_operator": True, "candidates": []},
+    )
+    (run_dir / "domain_plugins.json").write_text("{ not json", encoding="utf-8")
+    coordinator = coordinator_for(run_dir)
+    try:
+        inputs = coordinator._freeze(pm.ATTRIBUTION, 1)  # noqa: SLF001
+        decision = decide_next_phase(inputs)
+        assert decision is not None
+        assert decision.target == pm.BLOCKED
+        assert decision.blocked_reason == "BLOCKED_DOMAIN_REGISTRY"
+    finally:
+        coordinator.close()
+
+
+def test_domain_phase_exits_only_from_control(tmp_path):
+    """子状态未到 CONTROL 恒 None（域轮推进中——「派什么」归子状态机的派
+    发表，相位层不越权）；到 CONTROL 才走四动映射（switch_domain＝链内
+    下一域前向不回跳）。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(
+            domain_state=dm.DOMAIN_MEASURE,
+            proposal_ids=["p-flags"],
+            proposal_kinds={"p-flags": "serving_flags"},
+        ),
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        assert decide_next_phase(coordinator._freeze(pm.DOMAIN_SERVING, 1)) is None  # noqa: SLF001
+        # CONTROL＋链推进终局（round_outcome=delivered）＋链内还有下一域
+        # → DOMAIN_QUANT（四动脊柱自判：五裁①，迁移原因单源映射 outcome）
+        coordinator.machine.state.history.append(
+            {"from": pm.DECIDE, "to": pm.DOMAIN_SERVING}
+        )
+        _write(
+            dm.domain_state_path(run_dir, 1),
+            _state(
+                domain_state=dm.DOMAIN_CONTROL,
+                round_outcome="delivered",
+            ),
+        )
+        decision = decide_next_phase(coordinator._freeze(pm.DOMAIN_SERVING, 1))  # noqa: SLF001
+        assert decision is not None
+        assert decision.target == pm.DOMAIN_QUANT
+        assert decision.reason == pm.ExitReason.SWITCH_DOMAIN
+    finally:
+        coordinator.close()
+
+
+def test_domain_phase_parks_when_the_registry_dies_mid_round(tmp_path):
+    """进域后注册件被移走/损坏＝结构性异常停车（进域的路由本要求注册面活着
+    ——「改盘即改行为」的 fail-closed 对应面）。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(domain_state=dm.DOMAIN_CONTROL),
+    )
+    (run_dir / "domain_plugins.json").unlink()
+    coordinator = coordinator_for(run_dir)
+    try:
+        decision = decide_next_phase(coordinator._freeze(pm.DOMAIN_SERVING, 1))  # noqa: SLF001
+        assert decision is not None
+        assert decision.target == pm.BLOCKED
+        assert decision.blocked_reason == "BLOCKED_DOMAIN_REGISTRY"
+    finally:
+        coordinator.close()

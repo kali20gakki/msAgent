@@ -1,0 +1,951 @@
+"""域代理的调起与回收执行器（SB2-3：契约 §3.1 调用与回收工程纪律）。
+
+**定位**：``domain.spawn``／``domain.collect`` 两个确定性动作——域轮的进程面。
+brief 的装配（:mod:`~msagent.tuner_orchestrator.domains.brief`）与回账验账
+（:mod:`~msagent.tuner_orchestrator.domains.verify`）是纯函数面；本模块把它们
+接到真实进程上：
+
+* **spawn**（发车）：三闸 → brief 落盘（生成器纯装配、本执行器单点写盘——
+  生成与交付分离）→ argv 占位替换 → env 注入（自停预算/收割标记/归因标记/
+  租借设备面）→ 脱管子进程（新进程组、stdio 落工作区文件）→ spawn.json
+  记账（跨重启的挂钩）。
+* **collect**（收账）：读盘上事实（brief/spawn.json/result.json）→ 有界轮询
+  → 终态三分（交卷验证收账／无卷退出／租约到期走杀梯）→ REAP 收割遗留。
+
+**三层超时梯**（§3.1-1，GEAK 实码对齐）：
+
+1. **内层＝env 自停预算**：``TUNER_DOMAIN_E2E_TIMEOUT_S``＝租约−
+   :data:`FLUSH_GRACE_S`（180s flush 让位，GEAK ``GEAK_E2E_TIMEOUT_S`` 同款
+   形态）——插件自己看着钟、到期前把 result.json flush 出来；
+2. **外层＝租约墙钟**：spawn 记账 ``deadline_epoch``＝发车时刻＋租约；collect
+   每次进场核对，过期即收队（轮询不是陪跑，tick 有界才能响应 pause/stop）；
+3. **收队梯＝TERM 进程组 → 宽限 → KILL 进程组**（:data:`KILL_GRACE_S`，
+   与 runner 的 ``CLEANUP_TIMEOUT_SEC`` 同值同义——「结论先行，宽限只影响
+   陪等多久」）。子进程 ``start_new_session=True`` 起新进程组，POSIX 按
+   ``killpg`` 整组收；Windows 无组信号，``taskkill /T`` 树杀（平台不对称
+   如实记录，:mod:`..process` 同款立场）。
+
+stdio 落 **工作区文件**不落管道（契约原文「临时文件」的要点是不落管道——
+被杀进程握着管道会把 wait 拖住；落工作区比落临时目录多一层排障证据，
+同一目的的加强而非偏离）。
+
+**发车前三闸**（§3.1-2）：
+
+* ①崩溃恢复优先——盘上已有 result.json（上次被杀遗留）**不盲目重跑**：
+  spawn 直接返回 ``already_finished``，收账归 collect（验账过不过另判）；
+* ②卡忙检查——租借型按 grant 卡集探 HBM 占用（判据与 skill 线自动选卡
+  同源：占用超 :data:`FREE_CARD_THRESHOLD_MB`＝忙），忙＝``gpus_busy_at_handoff``
+  跳过域轮；探不出（npu-smi 缺席/格式不认）＝警告后继续（GEAK 态度，
+  §3.2-2「无法确认占用＝unverified 警告后继续」）；
+* ③预算门——租约小于域类型最小可跑窗＝不发车保收尾窗（可支配余量的
+  裁定归机器层，此处按传入值复核下限）。
+
+**僵尸收割**（§3.1-3）：spawn 打 REAP 标记（uuid env），collect 终态返回时
+按标记收割——插件 daemonize 出自己进程组的子孙（「however it detached」）
+靠 /proc 环境面扫描收；Windows 无 /proc，树杀盖直系、脱管孙进程收不到
+（照录局限；部署目标是 Linux 容器）。
+
+**LLM 归因注入**（§3.1-4）：``TUNER_COMPONENT``＝``domain:<slot>:cM-rN``
+——全链唯一注入点，黑盒内 claude CLI 的花费按此归因到域轮。
+
+**§3.2 租借序列的分工**：让渡（停自家 serve→排干验零→世界态→spawn）与
+收回（REAP→排干→复原→起服终审）是**机器层**（子状态机）编排的动作链，
+本模块只提供 spawn/collect 原语与忙卡探针——服务停起走既有
+:mod:`~msagent.tuner_orchestrator.resources.service` 面，不在此重造。
+
+**派发纪律**：``domain.spawn``／``domain.collect`` 都声明 ``side_effects``
+（spawn 起进程、collect 会收队收割——幂等复用对它们不成立；collect 的
+幂等键不随轮询变化而结论随时间变，复用＝拿首次轮询的 ``still_running``
+钉死后续所有轮询）。机器层派发时必须带上，本模块的文档与子状态机
+（⑦）的派发面同一条纪律。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Sequence
+
+from msagent.tuner_orchestrator.domains.brief import domain_round_dir
+from msagent.tuner_orchestrator.domains.handoff import validate_domain_brief
+from msagent.tuner_orchestrator.domains.registry import (
+    BRIEF_PLACEHOLDER,
+    DEFAULT_MIN_RUN_WINDOW_S,
+)
+from msagent.tuner_orchestrator.domains.result import load_result_proposals
+from msagent.tuner_orchestrator.domains.verify import verify_domain_result
+from msagent.tuner_orchestrator.executors.base import (
+    ERROR_CONTRACT,
+    ERROR_SCRIPT,
+    ExecutorDeps,
+    artifact,
+    failed,
+    succeeded,
+)
+from msagent.tuner_orchestrator.state.health import parse_npu_smi
+from msagent.tuner_orchestrator.state.reconcile import _pid_alive
+from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
+
+__all__ = [
+    "ENV_COMPONENT",
+    "ENV_REAP_MARK",
+    "ENV_SELF_STOP_S",
+    "FLUSH_GRACE_S",
+    "FREE_CARD_THRESHOLD_MB",
+    "KILL_GRACE_S",
+    "POLL_INTERVAL_S",
+    "DEFAULT_COLLECT_MAX_WAIT_S",
+    "busy_cards_from_smi",
+    "check_cards_busy",
+    "collect",
+    "reap_by_mark",
+    "register",
+    "resolve_invocation",
+    "spawn",
+    "spawn_env_table",
+]
+
+# ── 三层超时梯参数 ──
+# 内层自停预算的 flush 让位（GEAK E2E_TIMEOUT_S＝外层减 180s 同款）：插件在
+# 外层收队前有这一段把自己 的 result.json 写完
+FLUSH_GRACE_S = 180
+# TERM→KILL 的宽限（runner.CLEANUP_TIMEOUT_SEC 同值同义：正常收尾亚秒级，
+# 60s 是给挂死现场的；结论在宽限起点已成立，宽限只影响陪等多久）
+KILL_GRACE_S = 60.0
+# collect 轮询步长：睡与查交替，tick 有界（max_wait 封顶）才能响应 pause/stop
+POLL_INTERVAL_S = 5.0
+# collect 单次任务的有界等待缺省：一个 tick 里陪插件一小段，跑不完就交还
+# 机器层下 tick 再派（新任务新取号，append-only 任务行不翻旧账）
+DEFAULT_COLLECT_MAX_WAIT_S = 60.0
+
+# ── env 注入键（spawn 注入面，collect/机器层按名消费）──
+# 内层自停预算（秒）：插件自见租约、到期前 flush result.json
+ENV_SELF_STOP_S = "TUNER_DOMAIN_E2E_TIMEOUT_S"
+# 僵尸收割标记（uuid）：collect 终态按它扫 /proc 收割脱管进程
+ENV_REAP_MARK = "TUNER_DOMAIN_REAP_MARK"
+# LLM 归因标记（§3.1-4 全链唯一注入点）：值＝domain:<slot>:cM-rN
+ENV_COMPONENT = "TUNER_COMPONENT"
+
+# 空闲卡判据（MB）：占用超过它＝忙。与 skill 线自动选卡同源同值
+# （resolve_e2e_config.detect_free_cards 的 FREE_CARD_THRESHOLD_MB——审计档
+# 「空闲卡判据 HBM ≤8192MB＋npu-smi 探测」）；解析面复用 state.health 的
+# parse_npu_smi（同一份 npu-smi 表格解析器，不另立第二份）
+FREE_CARD_THRESHOLD_MB = 8192
+
+# 工作区文件名（brief.result_path/result 自带约定，此处只补 spawn 侧两件）
+BRIEF_FILE_NAME = "handoff_brief.json"
+SPAWN_FILE_NAME = "spawn.json"
+STDOUT_LOG_NAME = "spawn.stdout.log"
+STDERR_LOG_NAME = "spawn.stderr.log"
+
+# npu-smi 探测超时（health._NPU_SMI_TIMEOUT_SEC 同值）
+_NPU_SMI_TIMEOUT_SEC = 20
+
+
+def register(registry: Any, deps: ExecutorDeps) -> None:
+    """入：``registry`` 执行器注册表、``deps`` 共用依赖。出：无（登记本模块的动作）。"""
+    registry.register("domain.spawn", lambda ctx: spawn(ctx, deps))
+    registry.register("domain.collect", lambda ctx: collect(ctx, deps))
+
+
+# ---------------------------------------------------------------- 纯函数面
+
+
+def resolve_invocation(invocation: Sequence[str], brief_path: Path) -> list[str]:
+    """把 argv 模板的 ``{brief}`` 占位替换成 brief 落盘路径。
+
+    入：``invocation`` 注册件的 argv 模板、``brief_path`` 本次落盘的绝对路径。
+    出：可执行 argv。占位不在场（注册件装载时已拒、此处兜底）抛
+    :class:`ValueError`——插件收不到委任状＝调起即白跑，装配期拦。
+    """
+    argv = [str(a) for a in invocation]
+    if not any(BRIEF_PLACEHOLDER in a for a in argv):
+        raise ValueError(
+            f"invocation 缺少 {BRIEF_PLACEHOLDER} 占位——brief 是唯一交付物，"
+            "插件收不到委任状＝调起即白跑（注册件装载时已拦，此处兜底）"
+        )
+    return [a.replace(BRIEF_PLACEHOLDER, str(brief_path)) for a in argv]
+
+
+def spawn_env_table(
+    *,
+    self_stop_s: int | None,
+    reap_mark: str,
+    component: str,
+    cards: Sequence[int] | None = None,
+    base: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """装配 spawn 的完整环境表。
+
+    入：``self_stop_s`` 内层自停预算（None/≤0＝不注入，只靠外层梯）、
+    ``reap_mark`` 收割标记、``component`` 归因标记、``cards`` 租借卡集
+    （提议型 None＝不钉设备面）、``base`` 底表（缺省继承当前进程环境）。
+    出：完整环境表。
+
+    **返回完整表而非增量**（operator._device_env 的教训：``env=`` 是整体
+    替换——只回增量会让插件在只剩几个变量的空环境里跑，没有 PATH 没有
+    LD_LIBRARY_PATH）。
+
+    设备面双键（开放点七：脊柱预设设备 env、插件免自查）：
+    ``NPU_VISIBLE_DEVICES``＋``ASCEND_RT_VISIBLE_DEVICES``＝grant 卡集。
+    """
+    table = dict(os.environ if base is None else base)
+    if cards:
+        pin = ",".join(str(c) for c in cards)
+        table["NPU_VISIBLE_DEVICES"] = pin
+        table["ASCEND_RT_VISIBLE_DEVICES"] = pin
+    if self_stop_s is not None and self_stop_s > 0:
+        table[ENV_SELF_STOP_S] = str(int(self_stop_s))
+    table[ENV_REAP_MARK] = reap_mark
+    table[ENV_COMPONENT] = component
+    return table
+
+
+def busy_cards_from_smi(
+    smi_text: str, cards: Sequence[int], *, threshold_mb: int = FREE_CARD_THRESHOLD_MB
+) -> dict[int, bool | None]:
+    """按 ``npu-smi info`` 表格判一组卡的忙闲。
+
+    入：``smi_text`` 命令输出、``cards`` 待判卡集、``threshold_mb`` 空闲判据。
+    出：卡号→忙闲。True＝忙（HBM 占用超阈）；False＝闲；None＝**探不出**
+    （卡不在解析结果里、或该卡无 HBM 读数）——探不出不是闲，调用方按
+    unverified 处置（警告后继续，GEAK 态度）。
+
+    解析面复用 :func:`..state.health.parse_npu_smi`（列数随 CANN 版本增减、
+    只锚定前几列的同一份解析器——npu-smi 解析在这个仓里只此一家）。
+    """
+    devices = parse_npu_smi(smi_text)
+    by_id = {int(d["id"]): d for d in devices if isinstance(d.get("id"), int)}
+    verdict: dict[int, bool | None] = {}
+    for card in cards:
+        device = by_id.get(int(card))
+        used = device.get("hbm_used_mb") if device else None
+        if not isinstance(used, int):
+            verdict[int(card)] = None  # 探不出：不猜
+        else:
+            verdict[int(card)] = used > threshold_mb
+    return verdict
+
+
+def check_cards_busy(
+    deps: ExecutorDeps, cards: Sequence[int]
+) -> tuple[dict[int, bool | None], str | None]:
+    """跑一次 ``npu-smi info`` 判卡忙闲（spawn 三闸②的执行面）。
+
+    入：``deps``、``cards`` 租借卡集。出：``(判定表, 探测异常说明)``——
+    异常说明非空＝整次探测没跑成（npu-smi 缺席/非零退出），判定表全 None。
+    """
+    if not cards:
+        return {}, None
+    returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 只读探测
+        ["npu-smi", "info"], cwd=None, env=None, timeout=_NPU_SMI_TIMEOUT_SEC
+    )
+    if returncode != 0:
+        return (
+            {int(c): None for c in cards},
+            f"npu-smi 返回 {returncode}：{(err or out or '')[-200:]}",
+        )
+    return busy_cards_from_smi(out, cards), None
+
+
+def _proc_environ(pid: int) -> dict[str, str] | None:
+    """读一个进程的环境面（POSIX /proc；读不到返回 None）。"""
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    table: dict[str, str] = {}
+    for entry in raw.split(b"\0"):
+        if b"=" not in entry:
+            continue
+        key, _, value = entry.partition(b"=")
+        try:
+            table[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001 - 单条坏不挡整表
+            continue
+    return table
+
+
+def _reap_candidate_pids() -> list[int]:
+    """列出 /proc 里除自身外的候选 pid（POSIX；Windows/读不到＝空表）。"""
+    if os.name == "nt":
+        return []
+    try:
+        return sorted(
+            int(p.name)
+            for p in Path("/proc").iterdir()
+            if p.name.isdigit() and int(p.name) != os.getpid()
+        )
+    except OSError:
+        return []
+
+
+def _reap_kill(pid: int) -> bool:
+    """收割一刀（SIGKILL）。出：收割成功或早已死（True）；收不动（False）。"""
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True  # 已经不在了——遗留面已清
+    except OSError:
+        return False  # 收割是尽力而为：单个收不动不挡其余
+
+
+def reap_by_mark(mark: str) -> list[int]:
+    """按 REAP 标记收割遗留进程，出：收割到的 pid 列表。
+
+    spawn 打标（:data:`ENV_REAP_MARK`），collect 终态调用——插件 daemonize
+    出自己进程组的子孙（「however it detached」）在这里收。直子与同组进程
+    已被组信号/树杀盖住，本函数收的是**脱管的**：按 /proc 环境面扫标记。
+
+    收割用 SIGKILL：走到这里的进程已经过了 TERM 宽限（或其先祖已被收队），
+    是确认的遗留。Windows 无 /proc——返回空表（树杀盖直系、脱管孙进程
+    收不到，照录局限；部署目标是 Linux 容器）。
+    """
+    if not mark:
+        return []
+    reaped: list[int] = []
+    for pid in _reap_candidate_pids():
+        environ = _proc_environ(pid)
+        if environ is None or environ.get(ENV_REAP_MARK) != mark:
+            continue
+        if _reap_kill(pid):
+            reaped.append(pid)
+    return reaped
+
+
+def read_spawn_record(workspace: Path) -> dict[str, Any] | None:
+    """读 spawn.json 记账；缺失/坏 JSON 返回 None（调用方按「无 spawn」处置）。"""
+    try:
+        data = json.loads(
+            (workspace / SPAWN_FILE_NAME).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _gate_crash_recovery(
+    brief: dict[str, Any], result_path: Path, *, registry_form: str | None
+) -> tuple[str, list[str], Path | None]:
+    """闸①的判卷面：盘上卷过验账才算「已交卷」。
+
+    入：``brief`` 本次调起的委任状、``result_path`` 盘上卷、``registry_form``
+    注册分型（验账④一致性用）。出：``(verdict, errors, quarantined_path)``——
+
+    * ``accepted``：过验账（崩恢复的真交卷——收账归 collect）；
+    * ``quarantined``：不过（半写卷/垃圾输出/验账拒）——坏卷隔离改名
+      ``result.json.rejected-{ts}`` 留证、发新车（重试环解封：插件真重跑）；
+      ``quarantined_path``＝改名后的证据件路径（审计面跟指标走得到证据）；
+    * ``quarantine_failed``：隔离动作本身失败（改名不成）——证据不能覆盖、
+      重跑不能带坏卷，契约拒交机器层/人工处置。
+    """
+    errors: list[str]
+    try:
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        result = None
+        errors = ["result.json 读不出/不是合法 JSON（半写卷或垃圾输出）"]
+    if result is not None and not isinstance(result, dict):
+        errors = [f"result.json 不是 JSON 对象（{type(result).__name__}）"]
+        result = None
+    if result is not None:
+        errors = [
+            f"{e.field}: {e.message}"
+            for e in verify_domain_result(brief, result, registry_form=registry_form)
+        ]
+    if not errors:
+        return "accepted", [], None
+    quarantined = result_path.with_name(
+        f"{result_path.name}.rejected-{int(time.time())}"
+    )
+    try:
+        result_path.rename(quarantined)
+    except OSError:
+        return "quarantine_failed", errors, None
+    return "quarantined", errors, quarantined
+
+
+# ---------------------------------------------------------------- 进程面 seam
+
+
+def _launch(
+    argv: list[str],
+    *,
+    env: dict[str, str],
+    cwd: Path,
+    stdout_path: Path,
+    stderr_path: Path,
+) -> int:
+    """起脱管子进程，出：pid。测试面注入的 seam（真面走 Popen）。
+
+    平台形态与 :func:`..process.spawn_detached` 同款：POSIX
+    ``start_new_session=True`` 起新进程组（pid＝pgid，收队按 ``killpg``）；
+    Windows ``DETACHED_PROCESS``＋``CREATE_NEW_PROCESS_GROUP``。stdio 落
+    工作区文件不落管道（被杀进程握着管道会把 wait 拖住）。
+    """
+    with stdout_path.open("a", encoding="utf-8") as out, stderr_path.open(
+        "a", encoding="utf-8"
+    ) as err:
+        if os.name == "nt":
+            proc = subprocess.Popen(  # noqa: S603 - argv 经注册件＋占位替换 seam
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                cwd=str(cwd),
+                env=env,
+                creationflags=(
+                    subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                ),
+            )
+        else:
+            proc = subprocess.Popen(  # noqa: S603 - 同上
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                cwd=str(cwd),
+                env=env,
+                start_new_session=True,
+            )
+    return proc.pid
+
+
+def _signal_group(pid: int, sig: int) -> None:
+    """给进程组发信号（POSIX）；找不到组＝已死，静默。"""
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _taskkill_tree(pid: int) -> None:
+    """Windows 树杀（无组信号——平台不对称如实记录，process.py 同款立场）。"""
+    subprocess.run(  # noqa: S603, S607 - 平台收停原语，PID 来自自有记账
+        ["taskkill", "/PID", str(pid), "/T", "/F"],
+        capture_output=True,
+        check=False,
+    )
+
+
+def _terminate_spawned(pid: int) -> None:
+    """收队梯第一刀：TERM 进程组（Windows 树杀——该平台没有温和形态）。"""
+    if os.name == "nt":
+        _taskkill_tree(pid)
+    else:
+        _signal_group(pid, signal.SIGTERM)
+
+
+def _final_kill_spawned(pid: int) -> None:
+    """收队梯第二刀：KILL 进程组（Windows 树杀幂等）。"""
+    if os.name == "nt":
+        _taskkill_tree(pid)
+    else:
+        _signal_group(pid, signal.SIGKILL)
+
+
+# ---------------------------------------------------------------- spawn
+
+
+def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """发车一个域轮插件进程（``domain.spawn``）。
+
+    入：``context.task.params`` 需含 ``slot``／``macro_cycle``／``round_no``／
+    ``brief``（生成器产物 dict）／``invocation``（注册件 argv 模板）／
+    ``form``／``lease_window_s``；支持 ``grant_cards``（租借型卡集）、
+    ``min_run_window_s``（域类型最小可跑窗，缺省用注册件模块常量）、
+    ``entry``（插件标识，记账审计面）。
+    出：成功时产物为 ``domains/<slot>/cM-rN/handoff_brief.json`` 与
+    ``spawn.json``（记账），metrics 带 pid／收割标记／租约。
+
+    **三闸**（§3.1-2）：①盘上已有 result.json＝不重跑（崩溃恢复优先，
+    收账归 collect）；②租借卡忙＝``gpus_busy_at_handoff`` 跳过；③租约小于
+    最小可跑窗＝不发车。**§3.2 让渡序列**（停自家 serve→排干验零→世界态）
+    是机器层在派发本任务**之前**编排好的前置链——走到这里时卡面按机器层
+    的序列已经让渡完毕，本执行器的②闸是兜底复核（§3.2-2 的两个「占用
+    清零检查」一头在机器层、一头在此）。
+    """
+    params: dict[str, Any] = context.task.params
+    brief = params.get("brief")
+    if not isinstance(brief, dict):
+        return failed(
+            "缺少 brief（生成器产物）——spawn 只发车装配好的委任状，"
+            "不接受半成品；核对生成面（build_domain_brief）补齐后重提",
+            ERROR_CONTRACT,
+        )
+    errors = validate_domain_brief(brief, path="handoff_brief.json")
+    if errors:
+        return failed(
+            "brief 不过词表门（生成面 bug——校验器会拒的件就不该派到 spawn；"
+            "核对生成面的单源输入后重提）："
+            + "；".join(f"{e.field}: {e.message}" for e in errors[:6]),
+            ERROR_CONTRACT,
+            metrics={"validation_errors": [f"{e.field}: {e.message}" for e in errors]},
+        )
+
+    slot = str(params.get("slot") or brief.get("domain") or "")
+    macro_cycle = int(params.get("macro_cycle", 0))
+    round_no = int(params.get("round_no", 0))
+    form = str(params.get("form") or "")
+    invocation = params.get("invocation")
+    lease_window_s = params.get("lease_window_s")
+
+    if not isinstance(invocation, (list, tuple)) or not invocation:
+        return failed(
+            "缺少 invocation（注册件 argv 模板）——没有调起命令；"
+            "核对域注册件后重派",
+            ERROR_CONTRACT,
+        )
+    if lease_window_s is None:
+        return failed(
+            "缺少 lease_window_s（轮租约＝外层超时梯的墙钟）；"
+            "机器层带上轮租约后重派",
+            ERROR_CONTRACT,
+        )
+    lease_window_s = int(lease_window_s)
+
+    grant_cards = params.get("grant_cards") or []
+    grant_cards = [int(c) for c in grant_cards]
+    # 分型一致性（注册面已在 verify 钉过，spawn 侧再核自己的输入）：租借型
+    # 必须带卡（设备 env 无从钉＝租借边界的机器面落空）；提议型不得带
+    # （没租就不该有租借凭证）
+    if form == "leased" and not grant_cards:
+        return failed(
+            "租借型 spawn 缺 grant_cards——设备面 env（开放点七）无从钉，"
+            "租借边界的机器面落空；核对 §3.2 让渡序列带上卡集后重派",
+            ERROR_CONTRACT,
+        )
+    if form != "leased" and grant_cards:
+        return failed(
+            f"form={form!r} 不携带 grant_cards——没租就没有租借凭证（设备面 "
+            "env 只钉给租借型）；核对分型后重派",
+            ERROR_CONTRACT,
+        )
+
+    process = brief.get("process") or {}
+    workspace_str = str(process.get("workspace_dir") or "")
+    result_str = str(process.get("result_path") or "")
+    if not workspace_str or not result_str:
+        return failed(
+            "brief.process 缺 workspace_dir/result_path——工作区布局是发车前提；"
+            "核对生成面 process 段后重派",
+            ERROR_CONTRACT,
+        )
+    workspace = Path(workspace_str)
+    result_path = Path(result_str)
+    workspace.mkdir(parents=True, exist_ok=True)
+    brief_path = workspace / BRIEF_FILE_NAME
+
+    # ── 三闸①：崩溃恢复优先（§3.1-2）——盘上已有回账件不盲目重跑。
+    # 卷要在场**且过验账**才算「已交卷」：半写的卷（被杀在 flush 中途）或
+    # 验账不过的卷若被 already_finished 短路，会卡死重试环（retry spawn→
+    # 闸①见卷→collect 验账拒→retry……插件从未真重跑）——坏卷隔离改名
+    # 留证、发新车；隔离动作本身失败才契约拒（证据不能覆盖、重跑不能带坏卷）
+    quarantine_metrics: dict[str, Any] | None = None
+    if result_path.is_file():
+        verdict, gate_errors, quarantined_path = _gate_crash_recovery(
+            brief, result_path, registry_form=form or None
+        )
+        if verdict == "accepted":
+            return succeeded(
+                metrics={
+                    "already_finished": True,
+                    "result_path": str(result_path),
+                    "gate": "crash_recovery",
+                }
+            )
+        if verdict == "quarantine_failed":
+            return failed(
+                f"盘上 result.json 验账不过且隔离失败（{result_path}）——"
+                "证据不能覆盖、重跑不能带坏卷；人工处置该件后重派",
+                ERROR_SCRIPT,
+                metrics={
+                    "quarantine_failed": True,
+                    "result_path": str(result_path),
+                    "quarantine_reasons": gate_errors[:6],
+                },
+            )
+        quarantine_metrics = {
+            # 记改名后的证据件路径（原路径 rename 后已不存在——审计面
+            # 跟指标走要能走到证据）
+            "quarantined_result": str(quarantined_path or result_path),
+            "quarantine_reasons": gate_errors[:6],
+        }
+
+    # ── 三闸②：卡忙检查（租借型；探不出＝警告后继续，GEAK 态度）
+    busy_note = ""
+    if grant_cards:
+        verdict, probe_error = check_cards_busy(deps, grant_cards)
+        if probe_error is not None:
+            busy_note = f"卡忙探针没跑成（{probe_error}）——unverified，警告后继续"
+        busy = [card for card, is_busy in verdict.items() if is_busy]
+        if busy:
+            return failed(
+                f"租借卡忙（{busy}，HBM 占用超 {FREE_CARD_THRESHOLD_MB}MB）"
+                "——gpus_busy_at_handoff：卡面未清零不交割，域轮跳过"
+                "（§3.2 让渡序列的机器面没走完或外部占用）",
+                "gpus_busy_at_handoff",
+                metrics={
+                    "gpus_busy_at_handoff": busy,
+                    "hbm_verdict": {str(k): v for k, v in verdict.items()},
+                },
+            )
+        unverified = [c for c, v in verdict.items() if v is None]
+        if unverified and not busy_note:
+            busy_note = f"卡 {unverified} 探不出忙闲（unverified）——警告后继续"
+
+    # ── 三闸③：预算门（机器层裁过可支配余量，此处复核下限）
+    min_run_window_s = int(
+        params.get("min_run_window_s") or DEFAULT_MIN_RUN_WINDOW_S
+    )
+    if lease_window_s < min_run_window_s:
+        return failed(
+            f"轮租约 {lease_window_s}s < 最小可跑窗 {min_run_window_s}s"
+            "——不发车保收尾窗（终报生成＋最终 pair 的预算先行扣除）",
+            "budget_gate_refused",
+            metrics={
+                "budget_gate_refused": True,
+                "lease_window_s": lease_window_s,
+                "min_run_window_s": min_run_window_s,
+            },
+        )
+
+    # ── brief 落盘（单点写盘：生成器纯装配、本执行器交付）
+    brief_path.write_text(
+        json.dumps(brief, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    for sub in ("scratch", "evidence"):
+        (workspace / sub).mkdir(parents=True, exist_ok=True)
+
+    try:
+        argv = resolve_invocation(invocation, brief_path)
+    except ValueError as exc:
+        return failed(str(exc) + "——核对注册件 invocation", ERROR_CONTRACT)
+
+    reap_mark = uuid.uuid4().hex
+    component = f"domain:{slot}:c{macro_cycle}-r{round_no}"
+    self_stop_s = lease_window_s - FLUSH_GRACE_S
+    env = spawn_env_table(
+        self_stop_s=self_stop_s,
+        reap_mark=reap_mark,
+        component=component,
+        cards=grant_cards or None,
+    )
+
+    started_epoch = time.time()
+    deadline_epoch = started_epoch + lease_window_s
+    try:
+        pid = _launch(
+            argv,
+            env=env,
+            cwd=workspace,
+            stdout_path=workspace / STDOUT_LOG_NAME,
+            stderr_path=workspace / STDERR_LOG_NAME,
+        )
+    except OSError as exc:
+        return failed(
+            f"插件进程起不来（{type(exc).__name__}: {exc}）——argv 首项 "
+            f"{argv[0]!r}（核对注册件 invocation 的可执行面）",
+            ERROR_SCRIPT,
+        )
+
+    record = {
+        "pid": pid,
+        "argv": argv,
+        "slot": slot,
+        "form": form,
+        "entry": str(params.get("entry") or ""),
+        "reap_mark": reap_mark,
+        "component": component,
+        "started_epoch": started_epoch,
+        "deadline_epoch": deadline_epoch,
+        "lease_window_s": lease_window_s,
+        "self_stop_s": self_stop_s if self_stop_s > 0 else None,
+        "brief_path": str(brief_path),
+        "result_path": str(result_path),
+        "stdout_log": str(workspace / STDOUT_LOG_NAME),
+        "stderr_log": str(workspace / STDERR_LOG_NAME),
+    }
+    (workspace / SPAWN_FILE_NAME).write_text(
+        json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    rel_brief = _rel(deps, brief_path)
+    rel_spawn = _rel(deps, workspace / SPAWN_FILE_NAME)
+    metrics: dict[str, Any] = {
+        "pid": pid,
+        "reap_mark": reap_mark,
+        "lease_window_s": lease_window_s,
+        "deadline_epoch": deadline_epoch,
+        "self_stop_s": record["self_stop_s"],
+        "component": component,
+    }
+    if busy_note:
+        metrics["busy_probe_note"] = busy_note
+    if quarantine_metrics:
+        metrics.update(quarantine_metrics)
+    return succeeded(
+        artifacts=[artifact(rel_brief, "domain_brief"), artifact(rel_spawn, "domain_spawn")],
+        metrics=metrics,
+    )
+
+
+def _rel(deps: ExecutorDeps, path: Path) -> str:
+    """产物声明用 run 目录相对路径；越界（绝对挂载形态）退绝对路径。"""
+    try:
+        return path.relative_to(deps.run_dir).as_posix()
+    except ValueError:
+        return str(path)
+
+
+# ---------------------------------------------------------------- collect
+
+
+def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """收账一个域轮（``domain.collect``）。
+
+    入：``context.task.params`` 需含 ``slot``／``macro_cycle``／``round_no``；
+    支持 ``registry_form``（注册清单分型，验账④用）、``max_wait_s``（单次
+    有界等待，缺省 :data:`DEFAULT_COLLECT_MAX_WAIT_S`）。
+    出：终态三分——
+
+    * **交卷**（result.json 在场）：JSON 解析 → ``verify_domain_result``
+      （v1 轻校验面——schema 委托＋分型纪律，五裁⑤）→ 过＝succeeded
+      （metrics 带 status/proposals〔好支数〕/proposals_rejected〔坏支
+      拒收账〕供子状态机收账）；不过＝契约失败（验账错误逐条点名，
+      metrics 带全量 ``validation_errors``）。
+    * **无卷退出**（进程死且无 result）：失败（插件崩了/被杀没写卷），
+      metrics 带 stdout 尾——排障不用猜。
+    * **租约到期**（进程活且过 deadline）：收队梯（TERM 组→宽限→KILL 组）
+      →失败（租约是结论不是抖动，非 retryable）。
+    * **仍在跑**（活着、没卷、没到期、max_wait 尽）：succeeded 带
+      ``still_running``——机器层停 COLLECT 位下 tick 再派。
+
+    所有终态路径都 **REAP 收割**（§3.1-3）：插件交卷后 daemonize 出去的
+    子孙（vllm serve 常态）按标记收——返回时世界干净是收回序列（§3.2）
+    的机器面前提。
+
+    **崩恢复形态**：spine 死过重启也不怕——事实全在盘上（brief/spawn.json/
+    result.json），进程判活走 pid（:func:`..state.reconcile._pid_alive`），
+    租约走记账的 ``deadline_epoch``（墙钟不随重启漂）。
+    """
+    params: dict[str, Any] = context.task.params
+    slot = str(params.get("slot") or "")
+    macro_cycle = int(params.get("macro_cycle", 0))
+    round_no = int(params.get("round_no", 0))
+    registry_form = params.get("registry_form")
+    max_wait_s = float(params.get("max_wait_s") or DEFAULT_COLLECT_MAX_WAIT_S)
+
+    if not slot:
+        return failed(
+            "缺少 slot——收账要知道收到哪个域轮；派发参数带上 slot 后重派",
+            ERROR_CONTRACT,
+        )
+    workspace = domain_round_dir(Path(deps.run_dir), slot, macro_cycle, round_no)
+
+    brief_path = workspace / BRIEF_FILE_NAME
+    try:
+        brief = json.loads(brief_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return failed(
+            f"handoff_brief.json 读不出（{type(exc).__name__}: {exc}）——"
+            "收账以盘上 brief 为对账基准，没有它验不了账；"
+            "先跑 spawn 铺盘，再重派 collect",
+            ERROR_CONTRACT,
+        )
+    if not isinstance(brief, dict):
+        return failed(
+            "handoff_brief.json 不是 JSON 对象——对账基准坏；"
+            "核对盘上 spawn 产物后重派",
+            ERROR_CONTRACT,
+        )
+
+    record = read_spawn_record(workspace)
+    if record is None:
+        return failed(
+            f"spawn.json 记账缺失/坏（{workspace / SPAWN_FILE_NAME}）——"
+            "没有 pid 与租约就无从判活与收队；先跑 spawn 铺盘，再重派 collect",
+            ERROR_CONTRACT,
+        )
+    pid = record.get("pid")
+    if not isinstance(pid, int):
+        return failed(
+            "spawn.json 缺 pid——记账不完整；核对 spawn.json 记账后重派",
+            ERROR_CONTRACT,
+        )
+    result_path = Path(str(record.get("result_path") or ""))
+    if not str(result_path):
+        return failed(
+            "spawn.json 缺 result_path——回账落点不明；核对记账后重派",
+            ERROR_CONTRACT,
+        )
+    raw_deadline = record.get("deadline_epoch")
+    if not isinstance(raw_deadline, (int, float)) or float(raw_deadline) <= 0.0:
+        # 收队决定吃这个值：坏记账就杀活进程＝拿脏数据当租约。契约拒、
+        # 交机器层裁（修记账或人工处置），不猜
+        return failed(
+            "spawn.json 缺/坏 deadline_epoch——租约墙钟不明就不能收队"
+            "（杀活进程的决定不吃坏记账）；核对/修好记账后重派，不代填不猜",
+            ERROR_CONTRACT,
+        )
+    deadline_epoch = float(raw_deadline)
+
+    # ── 有界轮询：卷、进程、租约三信号任一到位即出循环
+    deadline_wait = time.monotonic() + max(0.0, max_wait_s)
+    while True:
+        has_result = result_path.is_file()
+        alive = _pid_alive(pid)
+        expired = time.time() >= deadline_epoch
+        if has_result or not alive or expired:
+            break
+        if time.monotonic() >= deadline_wait:
+            break
+        time.sleep(min(POLL_INTERVAL_S, max(0.1, deadline_wait - time.monotonic())))
+
+    # ── 终态三分
+    if result_path.is_file():
+        return _collect_result(
+            brief,
+            result_path,
+            pid=pid,
+            registry_form=registry_form,
+            record=record,
+            deps=deps,
+        )
+
+    if not _pid_alive(pid):
+        # 无卷退出：REAP 照做（死主进程也可能留着 daemonize 的子孙）
+        reaped = reap_by_mark(str(record.get("reap_mark") or ""))
+        return failed(
+            f"插件进程退出但未交回账件（pid={pid}，{result_path} 不在场）——"
+            "崩溃或被外部收割，域轮无产物。stdout 尾见 metrics"
+            "（完整日志在 spawn.stdout.log）",
+            ERROR_SCRIPT,
+            metrics={
+                "exit_without_result": True,
+                "pid": pid,
+                "reaped_pids": reaped,
+                "stdout_tail": _tail(Path(str(record.get("stdout_log") or ""))),
+            },
+        )
+
+    if time.time() >= deadline_epoch:
+        # 租约到期：收队梯（外层超时梯的执行面）
+        _terminate_spawned(pid)
+        grace_deadline = time.monotonic() + KILL_GRACE_S
+        while _pid_alive(pid) and time.monotonic() < grace_deadline:
+            time.sleep(0.5)
+        if _pid_alive(pid):
+            _final_kill_spawned(pid)
+        reaped = reap_by_mark(str(record.get("reap_mark") or ""))
+        return failed(
+            f"域轮租约到期插件未交卷（pid={pid}，租约 "
+            f"{record.get('lease_window_s')}s）——已按三层超时梯收队"
+            "（TERM 组→宽限→KILL 组）并 REAP 收割遗留；内层自停预算"
+            f"（{ENV_SELF_STOP_S}={record.get('self_stop_s')}）未能让它自己停"
+            "——插件不自见租约或挂死",
+            ERROR_SCRIPT,
+            metrics={
+                "lease_expired": True,
+                "pid": pid,
+                "reaped_pids": reaped,
+                "lease_window_s": record.get("lease_window_s"),
+            },
+        )
+
+    # 仍在跑：有界等待尽，交还机器层（下 tick 再派——幂等复用对此任务
+    # 不成立，见模块 docstring 的派发纪律）
+    return succeeded(
+        metrics={
+            "still_running": True,
+            "pid": pid,
+            "result_path": str(result_path),
+            "lease_remaining_s": max(0.0, deadline_epoch - time.time()),
+        }
+    )
+
+
+def _collect_result(
+    brief: dict[str, Any],
+    result_path: Path,
+    *,
+    pid: int,
+    registry_form: str | None,
+    record: dict[str, Any],
+    deps: ExecutorDeps,
+) -> TaskResult:
+    """交卷路径：验账（§3 ①-④）→ REAP → 成败归一。"""
+    try:
+        raw = result_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return failed(
+            f"result.json 读不出（{type(exc).__name__}: {exc}）", ERROR_SCRIPT
+        )
+    try:
+        result = json.loads(raw)
+    except ValueError as exc:
+        return failed(
+            f"result.json 不是合法 JSON（{exc}）——半写的卷（插件被杀在 flush "
+            "中途）或垃圾输出；机器层裁重跑或换轮",
+            ERROR_SCRIPT,
+            metrics={"result_unparseable": True, "tail": raw[-400:]},
+        )
+    if not isinstance(result, dict):
+        return failed(
+            f"result.json 不是 JSON 对象（{type(result).__name__}）",
+            ERROR_SCRIPT,
+            metrics={"result_unparseable": True},
+        )
+
+    errors = verify_domain_result(brief, result, registry_form=registry_form)
+    reaped = reap_by_mark(str(record.get("reap_mark") or ""))
+    if errors:
+        return failed(
+            "回账件验账不过（§3 ①-④，整份拒收——半可信的回账比没有回账危险）；"
+            "域代理按 validation_errors 逐条修齐后重提："
+            + "；".join(f"{e.field}: {e.message}" for e in errors[:6]),
+            ERROR_CONTRACT,
+            metrics={
+                "validation_errors": [f"{e.field}: {e.message}" for e in errors],
+                "reaped_pids": reaped,
+                "pid": pid,
+            },
+        )
+
+    claimed = result.get("claimed_summary") or {}
+    # 五裁② 路径制装载：proposals 是产物件路径——好支计数与坏支拒收账
+    # 经装载器单源取（verify 只报整份级 fatal，逐支拒收在这里记 metrics，
+    # 坏一支拒一支不拦整轮）
+    workspace = Path(
+        str(((brief.get("process") or {}).get("workspace_dir")) or "")
+    )
+    good, rejected = load_result_proposals(workspace, result)
+    run_rel = _rel(deps, result_path)
+    return succeeded(
+        artifacts=[artifact(run_rel, "domain_result")],
+        metrics={
+            "status": result.get("status"),
+            "proposals": len(good),
+            "proposals_rejected": rejected,
+            "best_proposal_id": claimed.get("best_proposal_id"),
+            "claimed_e2e_delta_pct": claimed.get("claimed_e2e_delta_pct"),
+            "reaped_pids": reaped,
+            "pid": pid,
+        },
+        evidence=[
+            {"path": run_rel, "fields": ["status", "proposals"]}
+        ],
+    )
+
+
+def _tail(path: Path, limit: int = 2000) -> str:
+    """读日志尾（排障面；读不到回空串——诊断失败不挡结论）。"""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[-limit:]
+    except OSError:
+        return ""
