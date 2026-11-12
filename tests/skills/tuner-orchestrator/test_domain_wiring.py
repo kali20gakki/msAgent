@@ -1433,3 +1433,62 @@ def test_domain_phase_parks_when_the_registry_dies_mid_round(tmp_path):
         assert decision.blocked_reason == "BLOCKED_DOMAIN_REGISTRY"
     finally:
         coordinator.close()
+
+
+def test_prior_private_state_blind_forward_is_same_slot_latest_and_unchecked(
+    tmp_path,
+):
+    """同域上轮 private_state 盲转针（§2 段语义 4——SB2-2）。
+
+    钉五面：同域只认自己（跨域私载不递入——单消费者铁律）；最新同域轮
+    胜出（一跳语义）；相对指针锚上轮工作区、绝对指针原样直通（锚定责任
+    在脊柱侧）；**不查在场**（盲转——载荷本体故意不摆，坏路径＝无续跑
+    记忆不拦终审）；历史件非串指针容错读＝None（形状把关在 verify 当轮
+    做，老轮次 schema 无此键是合法形态）。
+    """
+    run_dir = tmp_path / "tuner-demo"
+    serving_r0 = run_dir / "domains" / "serving" / "c0-r0"
+    serving_r1 = run_dir / "domains" / "serving" / "c0-r1"
+    serving_r2 = run_dir / "domains" / "serving" / "c1-r2"
+    quant_r2 = run_dir / "domains" / "quant" / "c1-r2"
+    _write(serving_r0 / "result.json", {"private_state": 7})  # 非串＝容错 None
+    _write(
+        serving_r1 / "result.json",
+        {"private_state": "evidence/_state.json"},
+    )
+    absolute_pointer = str(tmp_path / "elsewhere" / "_state.json")
+    _write(serving_r2 / "result.json", {"private_state": absolute_pointer})
+    _write(
+        quant_r2 / "result.json",
+        {"private_state": "evidence/quant-state.json"},
+    )
+
+    # 最新同域轮胜出：serving r2 带绝对指针→原样直通（不重锚）
+    assert (
+        handlers._domain_prior_private_state(run_dir, "serving", 3)  # noqa: SLF001
+        == absolute_pointer
+    )
+    # 一跳回看：serving r1 相对指针→锚该轮工作区；载荷本体不在场也照递
+    # （盲转——契约只钉指针形，不查文件在不在）
+    assert (
+        handlers._domain_prior_private_state(run_dir, "serving", 2)  # noqa: SLF001
+        == str(serving_r1 / "evidence" / "_state.json")
+    )
+    # 再往前只有非串指针的历史轮＝None（容错读；不向更早轮回捞）
+    assert (
+        handlers._domain_prior_private_state(run_dir, "serving", 1) is None  # noqa: SLF001
+    )
+    # 单消费者铁律：quant 只认 quant 自己的 r2，serving 的私载不跨域递入
+    assert (
+        handlers._domain_prior_private_state(run_dir, "quant", 3)  # noqa: SLF001
+        == str(quant_r2 / "evidence" / "quant-state.json")
+    )
+    # 空槽名/无域目录/无私载键＝None（缺省合法形态）
+    assert handlers._domain_prior_private_state(run_dir, "", 3) is None  # noqa: SLF001
+    assert (
+        handlers._domain_prior_private_state(run_dir, "hyperparam", 3) is None  # noqa: SLF001
+    )
+    _write(run_dir / "domains" / "serving" / "c9-r9" / "result.json", {})
+    assert (
+        handlers._domain_prior_private_state(run_dir, "serving", 10) is None  # noqa: SLF001
+    )

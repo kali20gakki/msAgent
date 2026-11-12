@@ -497,7 +497,7 @@ def test_canonical_result_round_trips_the_contract():
 
 
 def test_result_top_level_vocabulary_is_closed():
-    """顶层词表封闭（§4）：九键之外加键＝契约变更。"""
+    """顶层词表封闭（§4）：十键之外加键＝契约变更。"""
     result = _result()
     result["internal_notes"] = {"x": 1}
     errors = validate_domain_result(result, path=RESULT_PATH)
@@ -516,10 +516,11 @@ def test_control_faces_are_out_of_the_vocabulary():
 
 
 def test_result_required_keys_are_named_when_missing():
-    """必填键缺席逐键点名（status_detail/iteration_log 容缺席——前者人可读
-    补充、后者无内部迭代账的代理没有这个概念）。"""
+    """必填键缺席逐键点名（status_detail/iteration_log/private_state 容缺席
+    ——依次：人可读补充／无内部迭代账的代理没有这个概念／无私载的代理
+    没有自寄信）。"""
     for key in RESULT_TOP_LEVEL:
-        if key in ("status_detail", "iteration_log"):
+        if key in ("status_detail", "iteration_log", "private_state"):
             continue
         result = _result()
         del result[key]

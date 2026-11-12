@@ -206,6 +206,32 @@ def test_prior_artifacts_flow_into_shared_evidence_and_read_only():
     )
 
 
+def test_prior_private_state_blind_forwards_into_read_only_only():
+    """§2 段语义 4（SB2-2）：同域上轮 private_state 盲转——唯一落点＝
+    read_only_paths（不解析、不校验、不进任何门；不设专属键位、不进
+    shared_evidence——盲转通道不得变成域间暗道）；缺省＝缺席（无私载的
+    代理合法形态）。"""
+    pointer = (
+        "/data1/xm/orch-smoke/tuner-Qwen3-30B-A3B-20261109005059"
+        "/domains/serving/c0-r1/evidence/_state.json"
+    )
+    brief = build_domain_brief(_sources(prior_private_state=pointer))
+    assert pointer in brief["process"]["read_only_paths"]
+    # 盲转边界：不产生任何其他键位（单消费者＝读侧白名单）
+    assert "prior_private_state" not in brief["process"]
+    assert brief["shared_evidence"] == {"prior_artifacts": []}
+    # 去重面：与 read_only_extras 撞名不重复进
+    dedup = build_domain_brief(
+        _sources(prior_private_state=pointer, read_only_extras=(pointer,))
+    )
+    assert dedup["process"]["read_only_paths"].count(pointer) == 1
+    # 缺省缺席
+    plain = build_domain_brief(_sources())
+    assert not any(
+        "_state.json" in p for p in plain["process"]["read_only_paths"]
+    )
+
+
 def test_input_side_zeroing_leaves_evidence_faces_empty():
     """输入侧清零（S1-5「未验证参考不进 brief」的承接面）：先验没点名就不进
     brief——生成器不自己翻 run 目录猜「什么算先验」（v1.2：shared_evidence
@@ -531,3 +557,39 @@ def test_registry_form_must_agree_with_the_grant_section(tmp_path):
     )
 
     assert verify_domain_result(brief, result, registry_form="propositional") == []
+
+
+def test_private_state_pointer_shape_is_pinned_but_payload_stays_blind(tmp_path):
+    """§2 段语义 4（SB2-2）：result.private_state＝载荷指针——契约只钉
+    「null 或相对工作区的非空路径串」（缺席/null/相对＝合法；非串/绝对
+    路径＝schema 错点名拒），载荷本体脊柱不解析不校验（盲转面在 handlers：
+    坏路径＝无续跑记忆、代理自负其咎、不拦终审——故 verify 不查在场）。"""
+    brief = _brief_on_disk(tmp_path)
+    result = _result_from_brief(brief)
+    assert "private_state" not in result  # 缺席合法（无私载）
+    assert verify_domain_result(brief, result) == []
+
+    result["private_state"] = None  # null 显式＝同样合法
+    assert verify_domain_result(brief, result) == []
+
+    result["private_state"] = "evidence/_state.json"  # 相对指针＝合法
+    assert verify_domain_result(brief, result) == []
+    # 载荷本体故意不落盘——verify 不查在场（盲；坏路径不拦终审）
+
+    result["private_state"] = {"path": "evidence/_state.json"}  # 非串
+    errors = verify_domain_result(brief, result)
+    assert any(
+        e.field == "private_state" and "载荷指针" in e.message for e in errors
+    )
+
+    result["private_state"] = "/abs/_state.json"  # POSIX 绝对形
+    errors = verify_domain_result(brief, result)
+    assert any(
+        e.field == "private_state" and "相对工作区" in e.message for e in errors
+    )
+
+    result["private_state"] = "C:/state.json"  # Windows 盘符形
+    errors = verify_domain_result(brief, result)
+    assert any(
+        e.field == "private_state" and "相对工作区" in e.message for e in errors
+    )

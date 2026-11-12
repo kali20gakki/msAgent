@@ -129,7 +129,9 @@ class DomainBriefSources:
     v1.2 形态：``prior_artifacts``＝上一轮 subagent 输出的产物路径（五裁③，
     进 shared_evidence＋read_only）；``prior_state``＝上一轮 result.json
     路径串（指针非内容）；``read_only_extras``＝脊柱自家产物的只读白名单
-    注入口（hotspots/resolved 等进此不进先验段）。
+    注入口（hotspots/resolved 等进此不进先验段）；``prior_private_state``
+    ＝同域上轮 result.private_state 指针（§2 段语义 4——盲转，只进
+    read_only_paths、不解析不校验不进任何门）。
     """
 
     run_dir: Path
@@ -152,6 +154,7 @@ class DomainBriefSources:
     effective_env: dict[str, Any] | None = None
     code_edits: tuple[dict[str, Any], ...] = ()
     prior_state: str | None = None  # 上一轮 result.json 路径（指针）
+    prior_private_state: str | None = None  # 同域上轮 private_state（盲转）
     read_only_extras: tuple[str, ...] = ()  # 脊柱自家产物（hotspots 等）
     host: str = ""  # 宿主名（空＝装配时取 socket.gethostname()）
     dataset_ref: str | None = None  # 负载数据集指针（有则进 workload）
@@ -428,6 +431,11 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     ):
         if candidate and candidate not in read_only:
             read_only.append(candidate)
+    # §2 段语义 4：同域上轮 private_state 盲转——唯一脊柱动作＝原样挂入
+    # 下一轮读侧白名单（不解析、不校验、不进任何门；锚定责任在调起方，
+    # 装配侧只直通；缺席＝无私载、合法）。
+    if sources.prior_private_state and sources.prior_private_state not in read_only:
+        read_only.append(sources.prior_private_state)
 
     return {
         "schema_version": "1.2",

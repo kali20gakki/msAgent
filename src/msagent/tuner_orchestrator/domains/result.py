@@ -113,6 +113,10 @@ _TIMING_KEYS = frozenset({"started", "ended", "wall_clock_s", "turns_used"})
 # files[].sha256：十六进制 64 位（§4——防篡改门家族）
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
+# private_state 绝对路径形（§2 段语义 4——POSIX / 前缀与 Windows 盘符两类；
+# pathlib.is_absolute 在 Windows 上不认 POSIX 绝对形，故用词形判）
+_ABS_POINTER_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/])")
+
 # 必填的顶层键（status_detail 人可读补充、iteration_log 无内部迭代账的
 # 代理可缺席、private_state 无私载的代理可缺席——三键容缺席）
 _RESULT_REQUIRED = tuple(
@@ -194,6 +198,31 @@ def validate_domain_result(data: Any, *, path: str) -> list[FieldError]:
                 f"实际为 {data['iteration_log']!r}",
             )
         )
+    if "private_state" in data and data["private_state"] is not None:
+        # §2 段语义 4：契约只钉「null 或相对工作区的非空路径串」——载荷
+        # 本体（内容/格式/大小）全归代理、脊柱不解析不校验（盲转面）；
+        # 坏路径＝无续跑记忆、代理自负其咎、不拦终审，故这里不查在场。
+        pointer = data["private_state"]
+        if not _is_str(pointer):
+            errors.append(
+                FieldError(
+                    path,
+                    "private_state",
+                    f"应为 null 或非空字符串（载荷指针，相对工作区——"
+                    f"v1.2 §2 段语义 4），实际为 {pointer!r}",
+                )
+            )
+        elif _ABS_POINTER_RE.match(pointer):
+            # 跨平台绝对形（POSIX / 前缀与 Windows 盘符）——锚定责任在
+            # 脊柱侧（handlers 按上轮工作区锚定），代理侧声明即拒
+            errors.append(
+                FieldError(
+                    path,
+                    "private_state",
+                    f"应为相对工作区路径（锚定在脊柱侧完成——v1.2 §2 段语义 4），"
+                    f"实际为绝对路径 {pointer!r}",
+                )
+            )
     _check_identity_echo(data["identity_echo"], path=path, errors=errors)
     _check_claimed_summary(data["claimed_summary"], path=path, errors=errors)
     _check_provenance(data["provenance"], path=path, errors=errors)

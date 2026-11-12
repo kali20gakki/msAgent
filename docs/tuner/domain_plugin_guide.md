@@ -2,7 +2,10 @@
 
 > 规范单源＝`docs/方案设计/tuner-域代理黑盒契约-schema-1112.md`（契约档
 > v1.2）；本档是它的**接入实操面**——外部域插件作者从注册到交卷的完整
-> 路径。**多 agent 定位（契约裁⑩）**：本规约面向未来接入的**所有**
+> 路径。字段级接口参照（逐键型/必填/词表/样例）见姊妹篇
+> `domain_agent_io_contract.md`（接口文档）；两档分工＝本档讲「怎么接」、
+> 那份讲「长什么样」。
+> **多 agent 定位（契约裁⑩）**：本规约面向未来接入的**所有**
 > agent——SERVING/QUANT/HYPERPARAM 域 agent 与 kernel agent 共用同一份
 > brief/result schema、同一验账流程、同一工程纪律；KERNEL 槽位特化面
 > （全闭环单元/E′ 内化/config_snapshot 交付/重测窗后置面）见
@@ -162,11 +165,20 @@ spawn 把 brief 落盘到你本轮工作区
 
 ### 4.3 词表门（拒收即验账）
 
-* **result 顶层九键**：`schema_version/brief_id/status/status_detail/
-  identity_echo/proposals/iteration_log/claimed_summary/provenance`，
-  表外键具名拒。**控制面（control/state_summary/requests 等）与审批面
-  （approved/promotion/archival）没有键位**——四动由脊柱自判（五裁①）。
-  自带 `measurements` 同样拒收（测量主权在脊柱）。
+* **result 顶层十键**：`schema_version/brief_id/status/status_detail/
+  identity_echo/proposals/iteration_log/private_state/claimed_summary/
+  provenance`，表外键具名拒。**控制面（control/state_summary/requests 等）
+  与审批面（approved/promotion/archival）没有键位**——四动由脊柱自判
+  （五裁①）。自带 `measurements` 同样拒收（测量主权在脊柱）。
+* **private_state＝自寄信盲转槽（§2 段语义 4）**：域私有载荷的指针
+  （null 或**相对工作区**的非空路径串——绝对路径拒）；载荷本体
+  （内容/格式/大小）全归你，脊柱不解析不校验。唯一脊柱动作＝同域
+  reloop 时原样挂进下一轮 brief 的 `read_only_paths`——**单消费者铁律**：
+  只同域下一轮读，盲转通道不是域间暗道（跨域共享走 shared_evidence）。
+  缺失/坏路径＝无续跑记忆、代理自负其咎、不拦终审。**记忆面三通道**：
+  `prior_state`（上一轮 result 路径——读上轮全卷）、
+  `shared_evidence.prior_artifacts`（脊柱策展的跨域产物）、
+  `private_state`（自寄信盲转——只有你自己读得懂的那份）。
 * **status 五态**：`completed/partial/exhausted/failed/needs_input`。
   合法负路径：`exhausted`＝确定性扫描面穷尽，**不得携带提案**，
   `status_detail` 点名穷尽面。
