@@ -230,7 +230,8 @@ def test_proposable_actions_have_a_role_that_covers_their_phase():
 
 
 def test_proposable_whitelist_is_a_table_on_the_fourteen_phase_axis():
-    """AT 族白名单收口成表（v7 S2c）：14 相位轴上的完整映射逐格钉死。
+    """AT 族白名单收口成表（v7 S2c）：相位轴上的完整映射逐格钉死
+    （S4a-7 起轴＝15 相位）。
 
     现存三钉各管一面（恰六个／角色承接／度量不可提案）；本钉管**逐格映射**——
     哪个阶段开哪些提案。S4a（轴包装）与 S4c（契约门白名单键控迁移）改
@@ -240,6 +241,8 @@ def test_proposable_whitelist_is_a_table_on_the_fourteen_phase_axis():
     SB2 域相位扩员（域相位化三裁①）：DOMAIN_SERVING/QUANT 两格**零提案**——
     黑盒只钉 I/O＋状态切换（三裁③），域内工作是外部插件的事、脊柱侧无
     proposable 动作；脊柱侧的 domain.spawn/collect 系内部执行面不进提案目录。
+    S4a-7 增 DOMAIN_HYPERPARAM 格同判零提案（HYPERPARAM 链位开放、驱动机制
+    SB2 已全 slot 无关——1112 档 §8.2）。
     """
     table = {
         pm.INIT: (),
@@ -259,6 +262,7 @@ def test_proposable_whitelist_is_a_table_on_the_fourteen_phase_axis():
         pm.ROLLBACK: (),
         pm.DOMAIN_SERVING: (),
         pm.DOMAIN_QUANT: (),
+        pm.DOMAIN_HYPERPARAM: (),
         pm.CLOSE: (),
         pm.BLOCKED: (),
     }

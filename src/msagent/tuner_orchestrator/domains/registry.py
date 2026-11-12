@@ -9,8 +9,8 @@
 **不受信纪律**（SB2-5 三重防线的第一道）：注册件是外部输入——
 
 * 域名键控在封闭槽位词表内（:data:`DOMAIN_SLOT_NAMES`），表外键一律拒；
-  v1 链位只开 serving/quant（用户三裁链「PRELUDE→KERNEL/SERVING/QUANT」，
-  framework 槽位词表在、链位未开——注册它会被点名拒绝而非静默忽略）；
+  链位开 serving/quant/hyperparam（v1.2 §0.2 域序，HYPERPARAM 随 S4a-7 开放），
+  framework 槽位词表在、链位未开——注册它会被点名拒绝而非静默忽略；
 * 条目内未知键一律拒（词表门同族：顶层加键是契约变更，不是配置自由）；
 * ``invocation`` 必须含 ``{brief}`` 占位——brief 是唯一交付物，没占位＝
   插件收不到委任状，调起即白跑（fail-closed 在装配期拒，不留到运行期炸）。
@@ -55,10 +55,11 @@ BRIEF_PLACEHOLDER = "{brief}"
 # 形态词表（契约 §0.1 分型开关）
 DOMAIN_FORMS = ("propositional", "leased")
 
-# v1 链位开放的槽位（用户三裁链「PRELUDE→KERNEL/SERVING/QUANT」按序缺省调）。
+# 链位开放的槽位（用户三裁链按序缺省调；HYPERPARAM 随 S4a-7 开放——1112 档
+# §8.2，v1.2 §0.2 域序 SERVING→QUANT→HYPERPARAM→KERNEL 末槽位）。
 # framework 槽位在 DOMAIN_SLOT_NAMES 词表内、链位未开——注册它会被具名拒绝，
-# 开链位须用户点名（接入指南照录）。
-SLOT_CHAIN_ORDER = ("serving", "quant")
+# 开链位须用户点名（接入指南照录）。SWEEP 占位不建（裁 A）。
+SLOT_CHAIN_ORDER = ("serving", "quant", "hyperparam")
 
 # 域类型缺省租约上限（契约 §3 预算账本第 3 层「域类型上限」；秒）
 DEFAULT_LEASE_WINDOW_S = 14400
@@ -189,18 +190,19 @@ def _validate_entry(
             FieldError(
                 where,
                 str(slot),
-                "不在域槽位词表内（framework/serving/quant 之外加槽位是契约变更）",
+                "不在域槽位词表内（framework/serving/quant/hyperparam 之外"
+                "加槽位是契约变更）",
             )
         )
         return
     if slot not in SLOT_CHAIN_ORDER:
-        # 词表在、链位未开（v1 链＝serving→quant，用户三裁链按序缺省调）。
+        # 词表在、链位未开（链＝serving→quant→hyperparam，S4a-7 起）。
         # 具名拒绝而非静默忽略：静默＝操作者以为接上了、机器永不调它。
         errors.append(
             FieldError(
                 where,
                 slot,
-                "v1 链位未开放（链序＝serving→quant；开此槽位链位须用户点名）",
+                "链位未开放（链序＝serving→quant→hyperparam；开此槽位链位须用户点名）",
             )
         )
         return

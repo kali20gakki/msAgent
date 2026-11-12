@@ -972,6 +972,57 @@ def test_iteration_log_bad_file_does_not_block(tmp_path):
 
 
 def test_the_slot_vocabulary_stays_declared():
-    """槽位词表声明先于使用（注册/相位/brief 三面公共键控位）：三名在场——
-    词表不在场，接线窗就得现造名字，接口即漂移。"""
-    assert DOMAIN_SLOT_NAMES == ("framework", "serving", "quant")
+    """槽位词表声明先于使用（注册/相位/brief 三面公共键控位）：四名在场——
+    词表不在场，接线窗就得现造名字，接口即漂移。hyperparam 随 S4a-7 入表
+    （链位同步开放，1112 档 §8.2；framework 在表内、链位仍具名拒绝）。"""
+    assert DOMAIN_SLOT_NAMES == ("framework", "serving", "quant", "hyperparam")
+
+
+def test_chain_order_and_phase_names_are_pinned_together():
+    """契约钉（model.py「两处词表由契约测试对账」注记的兑现面）：注册面
+    链序（domains.registry）↔ 相位名映射（phases.model）同源对账——链序
+    槽位逐一有相位名且可逆、序＝v1.2 §0.2 域序 serving→quant→hyperparam；
+    framework 在槽位词表内、链序外。两处词表分居两包，靠本钉锁一致。"""
+    from msagent.tuner_orchestrator.domains.registry import SLOT_CHAIN_ORDER
+
+    assert SLOT_CHAIN_ORDER == tuple(pm.DOMAIN_PHASE_NAMES)
+    for slot in SLOT_CHAIN_ORDER:
+        assert pm.domain_phase_name(slot) == pm.DOMAIN_PHASE_NAMES[slot]
+        assert pm.domain_slot_of(pm.DOMAIN_PHASE_NAMES[slot]) == slot
+    assert set(DOMAIN_SLOT_NAMES) - set(SLOT_CHAIN_ORDER) == {"framework"}
+    for name in pm.DOMAIN_PHASES:
+        assert name in pm.PHASES, f"域相位 {name} 不在相位词表"
+        assert pm.inner_of(name) is None, f"域相位 {name} 应外层直驻"
+
+
+def test_registry_accepts_hyperparam_and_orders_the_chain(tmp_path):
+    """S4a-7 注册面：hyperparam 槽位注册被接纳、链序缺省调按
+    serving→quant→hyperparam（未注册的链位跳过——「按序缺省调」三裁②）。"""
+    from msagent.tuner_orchestrator.domains.registry import (
+        load_domain_plugins,
+        registry_path,
+    )
+
+    registry_path(tmp_path).write_text(
+        json.dumps(
+            {
+                "serving": {
+                    "entry": "s-agent",
+                    "invocation": ["s", "--brief", "{brief}"],
+                    "form": "propositional",
+                },
+                "hyperparam": {
+                    "entry": "hp-agent",
+                    "invocation": ["hp", "--brief", "{brief}"],
+                    "form": "propositional",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    registry, errors = load_domain_plugins(tmp_path)
+    assert errors == []
+    assert registry is not None
+    assert registry.slots_in_order() == ("serving", "hyperparam")
+    assert registry.entry_for("hyperparam") is not None
+    assert registry.entry_for("quant") is None, "未注册链位跳过、非错误"

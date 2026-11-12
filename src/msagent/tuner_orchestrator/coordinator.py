@@ -495,7 +495,12 @@ class Coordinator:
         #     baseline.json 读）。DECIDE 不走此门（轮边界判卷自有权，
         #     stop_goal_reached 词汇与判定面绑定）；BLOCKED 不走（停车态归
         #     resume 机制，解除回流程相位后本门自会接管）。
-        if phase not in (pm.CLOSE, pm.BLOCKED, pm.DECIDE):
+        # S4a-8 散读收口：CLOSE/BLOCKED 只作外层相位存在（outer_only）、
+        # DECIDE 只作 KERNEL 内层存在（inner）——本判与旧三名词合取逐值
+        # 等价，走存取器读，S4b 换词表只动 model.py 一处。
+        if pm.outer_of(phase) not in (pm.CLOSE, pm.BLOCKED) and pm.inner_of(
+            phase
+        ) != pm.DECIDE:
             from msagent.tuner_orchestrator.state import decision as sd
 
             verdict = sd.objective_attained(self.run_dir)
@@ -3111,7 +3116,9 @@ class Coordinator:
         次合法停泊时允许一次新的 retest（那时的作废集按新停泊轮重算）。
         """
         state = self.machine.state
-        if state.phase != pm.BLOCKED:
+        # S4a-8 散读收口：BLOCKED 只作外层相位存在（outer_only），外层判与
+        # 全名判逐值等价——走存取器读，S4b 换词表只动 model.py 一处。
+        if state.outer != pm.BLOCKED:
             return {
                 "ok": False,
                 "reason": f"retest 只在 BLOCKED 停泊态可用，当前阶段是 {state.phase}",

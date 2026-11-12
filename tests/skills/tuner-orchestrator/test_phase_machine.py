@@ -394,6 +394,140 @@ def test_phase_state_roundtrip():
     assert restored.history == state.history
 
 
+# ------------------------------------------------ S4a 双层编码（1112 档 §5-§7）
+
+
+def test_dual_layer_vocabulary_partitions_every_phase():
+    """S4a-1 词表完备互斥：每个相位恰一层分解——PRELUDE/KERNEL 内层相位
+    （全名＝内层名）、域相位与 CLOSE/BLOCKED 外层直驻（无内层）。三桶并集
+    ＝PHASES 且互不相交，漏一个相位 advance 的判定面就会 KeyError。"""
+    prelude = set(pm.PRELUDE_INNERS)
+    kernel = set(pm.KERNEL_INNERS)
+    outer_only = set(pm.OUTER_ONLY_PHASES)
+    assert not (prelude & kernel) and not (prelude & outer_only) and not (
+        kernel & outer_only
+    ), "三桶互斥"
+    assert prelude | kernel | outer_only == set(pm.PHASES), "三桶并集＝全词表"
+    for phase in pm.PHASES:
+        outer, inner = pm.outer_of(phase), pm.inner_of(phase)
+        assert outer in pm.OUTER_PHASES, f"{phase} 外层不在外层词表"
+        if inner is None:
+            assert phase in outer_only and phase == outer, f"{phase} 应外层直驻"
+        else:
+            assert phase == inner, f"{phase} 全名应＝内层名（外层 {outer}）"
+            assert outer in (pm.PRELUDE, pm.KERNEL), f"{phase} 外层非法：{outer}"
+
+
+def test_outer_transitions_match_an_independent_projection():
+    """S4a-3 外层导出表＝TRANSITIONS 在 (outer, inner) 投影下的聚合并——
+    与逐边独立重算逐值对照（防投影实现漂移；聚合写法是必须的：同名外层
+    多个源须并集而非互相覆盖）。"""
+    expected: dict[str, set[str]] = {}
+    for source, targets in pm.TRANSITIONS.items():
+        bucket = expected.setdefault(pm.outer_of(source), set())
+        bucket.update(pm.outer_of(target) for target in targets)
+    assert set(pm.OUTER_TRANSITIONS) == set(expected)
+    for outer, targets in expected.items():
+        assert pm.OUTER_TRANSITIONS[outer] == frozenset(targets), outer
+
+
+def test_cross_outer_edges_are_pinned_with_round_semantics():
+    """S4a-3 注记的机器钉（1112 档 §6 表行）：跨 PRELUDE↔KERNEL 的边恰四条、
+    域相位回 PRELUDE 恰三边——逐条对上换轮语义。S4b「回边=reloop 统一收口、
+    终形外层表无回 PRELUDE 边」动表前，本钉先锁住现状清单（动了没改钉＝
+    钉红，提醒同步语义决策）。"""
+    edges = {
+        (source, target)
+        for source, targets in pm.TRANSITIONS.items()
+        for target in targets
+    }
+
+    prelude_to_kernel = {
+        e for e in edges if pm.outer_of(e[0]) == pm.PRELUDE and pm.outer_of(e[1]) == pm.KERNEL
+    }
+    assert prelude_to_kernel == {
+        (pm.ATTRIBUTION, pm.OPERATOR_TUNING),
+        (pm.ATTRIBUTION, pm.DECIDE),
+    }, "PRELUDE→KERNEL 前进边恰两条（选型/池尽），不换轮"
+    for edge in prelude_to_kernel:
+        assert not rolls_round(*edge), f"{edge} 前进边不该换轮"
+
+    kernel_to_prelude = {
+        e for e in edges if pm.outer_of(e[0]) == pm.KERNEL and pm.outer_of(e[1]) == pm.PRELUDE
+    }
+    assert kernel_to_prelude == {
+        (pm.DECIDE, pm.PROFILE),
+        (pm.OPERATOR_TUNING, pm.ATTRIBUTION),
+    }, "KERNEL→PRELUDE 回边恰两条（keep_continue/换候选），都换轮"
+    for edge in kernel_to_prelude:
+        assert rolls_round(*edge), f"{edge} 回边应换轮（S4b 回边=reloop 收口靶面）"
+
+    domain_to_prelude = {
+        e
+        for e in edges
+        if pm.is_domain_phase(e[0]) and pm.outer_of(e[1]) == pm.PRELUDE
+    }
+    assert domain_to_prelude == {
+        (pm.DOMAIN_SERVING, pm.PROFILE),
+        (pm.DOMAIN_QUANT, pm.PROFILE),
+        (pm.DOMAIN_HYPERPARAM, pm.PROFILE),
+    }, "域相位回 PRELUDE 恰三边（宏周期 reloop）"
+    for edge in domain_to_prelude:
+        assert rolls_round(*edge), f"{edge} 宏周期 reloop 应换轮"
+
+
+def test_advance_records_dual_layer_keys_in_history_and_event():
+    """S4a-5 三面同约定：history 条目与 phase_decision 事件都带**迁入相位**
+    的 (outer, inner) 分解——与 PhaseState 快照 to_dict 的双键同一约定
+    （from 侧分解可经词表纯查表导出，不另存）；machine.outer/inner 存取器
+    与 state 同源。"""
+    events: list[tuple[str, dict]] = []
+    machine = PhaseMachine(
+        PhaseState(phase=pm.ATTRIBUTION),
+        on_event=lambda t, p: events.append((t, p)),
+    )
+    machine.advance(
+        Decision(target=pm.OPERATOR_TUNING, reason=pm.ExitReason.CANDIDATE_SELECTED)
+    )
+    entry = machine.state.history[-1]
+    assert entry["outer"] == pm.KERNEL
+    assert entry["inner"] == pm.OPERATOR_TUNING
+    assert entry["to"] == pm.OPERATOR_TUNING, "双键是 to 侧分解、旧键不动"
+    kind, payload = events[0]
+    assert kind == "phase_decision"
+    assert payload["outer"] == pm.KERNEL
+    assert payload["inner"] == pm.OPERATOR_TUNING
+    assert payload["to"] == pm.OPERATOR_TUNING
+    assert machine.outer == pm.KERNEL
+    assert machine.inner == pm.OPERATOR_TUNING
+
+
+def test_phase_state_roundtrip_carries_dual_keys():
+    """S4a-2/5：快照双键随 roundtrip 完整还原（outer/inner 是 phase 的派生
+    兼容读写面，落在快照里＝S4b 外层谓词的读面、旧读方按旧键照用）。"""
+    state = PhaseState(phase=pm.DOMAIN_QUANT, round_no=2)
+    assert state.outer == pm.DOMAIN_QUANT
+    assert state.inner is None, "域相位外层直驻、无内层"
+    data = state.to_dict()
+    assert data["outer"] == pm.DOMAIN_QUANT
+    assert data["inner"] is None
+    restored = PhaseState.from_dict(data)
+    assert restored.phase == pm.DOMAIN_QUANT
+    assert restored.outer == pm.DOMAIN_QUANT
+    assert restored.inner is None
+
+
+def test_from_dict_rebuilds_phase_from_dual_keys():
+    """前向兼容面：``phase`` 键缺席时按 inner/outer 直读重建全名（写侧恒写
+    phase，本分支是 belts-and-braces——内层名优先、外层直驻相位走 outer）。"""
+    inner_bearing = {"outer": pm.KERNEL, "inner": pm.OPERATOR_TUNING, "round_no": 2}
+    assert PhaseState.from_dict(inner_bearing).phase == pm.OPERATOR_TUNING
+    outer_only = {"outer": pm.DOMAIN_SERVING, "inner": None}
+    assert PhaseState.from_dict(outer_only).phase == pm.DOMAIN_SERVING
+    empty = {}
+    assert PhaseState.from_dict(empty).phase == pm.INIT, "全缺席＝INIT 缺省"
+
+
 # ------------------------------------------------ 池耗尽入口事实（10-30 拍板）
 #
 # 「候选池耗尽＝整体停」的运行期事实：本次居留在 DECIDE 的入口是否为

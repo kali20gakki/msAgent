@@ -22,7 +22,8 @@
    （非 JSON / 缺整数 ``version`` 键）同样响亮：:class:`FormatStampError`。
 
 S0 建基架、**S3f 落首个真实迁移**（热点中性文件升 run 级共享位，开发计划
-§S3f＋§4.2 迁移链版本表 v0）：FORMAT_VERSION 升 1，链上有一行。此后新迁移
+§S3f＋§4.2 迁移链版本表 v0）：FORMAT_VERSION 升 1。**S4a-5 落第二个**
+（phase.json 单层→双层补键，1112 档 §7）：FORMAT_VERSION 升 2。此后新迁移
 照此登记（版本连续、家法四条不变）。
 """
 
@@ -35,6 +36,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+from msagent.tuner_orchestrator.state.artifacts import atomic_write_json
 
 __all__ = [
     "FORMAT_VERSION",
@@ -50,7 +53,7 @@ __all__ = [
 
 # 当前盘面格式版本。**唯一升版方**：往 MIGRATIONS 登记新迁移并同步改此数
 # （版本数 = 迁移链长度；链上的迁移 version 从 0 起连续编号）。
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 MIGRATION_EVENT = "run_format_migrated"
 
@@ -136,18 +139,167 @@ def _migrate_hotspots_shared(run_dir: Path) -> dict[str, Any]:
     }
 
 
-# 迁移链（S0 空链 → S3f 首行）。此后新迁移在尾追加登记，版本连续：
+# v1→2 触碰面与冻结词表（S4a-5）。词表是 **v1 纪元冻结字面量**，刻意不
+# import phases.model 的活表：S4b 起内层词表要换名（E′/F..R），v1 戳的 run
+# 永远按 v1 语义迁移——活表跟着新刀走会把这些 run 迁错。冻结表与 v1 纪元
+# 活表的一致性由 tests/migration/ 的契约钉锁（与 hotspots NEUTRAL 同款纪律：
+# state 层不 import phases，层次单向，靠钉测试锁一致性）。DOMAIN_HYPERPARAM
+# 不在表内：它与本迁移同刀出生，v1 戳的盘面上不可能出现它。
+_PHASE_JSON_REL = Path("state") / "phase.json"
+_PHASE_LAYERS_V1: dict[str, tuple[str, str | None]] = {
+    # PRELUDE 内层（五相）
+    "INIT": ("PRELUDE", "INIT"),
+    "PREFLIGHT": ("PRELUDE", "PREFLIGHT"),
+    "BASELINE": ("PRELUDE", "BASELINE"),
+    "PROFILE": ("PRELUDE", "PROFILE"),
+    "ATTRIBUTION": ("PRELUDE", "ATTRIBUTION"),
+    # KERNEL 内层（五相）
+    "OPERATOR_TUNING": ("KERNEL", "OPERATOR_TUNING"),
+    "REDEPLOY": ("KERNEL", "REDEPLOY"),
+    "E2E_VALIDATE": ("KERNEL", "E2E_VALIDATE"),
+    "DECIDE": ("KERNEL", "DECIDE"),
+    "ROLLBACK": ("KERNEL", "ROLLBACK"),
+    # 外层直驻（无内层）
+    "DOMAIN_SERVING": ("DOMAIN_SERVING", None),
+    "DOMAIN_QUANT": ("DOMAIN_QUANT", None),
+    "CLOSE": ("CLOSE", None),
+    "BLOCKED": ("BLOCKED", None),
+}
+
+
+def _key_history_entry(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """给单条迁移历史注入双键（``to`` 侧分解）。
+
+    出：``None``＝该条不动（``to`` 缺席或不在 v1 词表＝存档容忍，不熔断整个
+    迁移；顶层游标才是控制面事实，历史条目是档案）；否则为带 ``outer``/
+    ``inner`` 的**新**条目——原键全保留、双键落在 ``to_letter`` 后与
+    advance 写侧同形。
+    """
+    if "outer" in entry:  # 幂等：已注入（断点续跑第二遍）不再动
+        return None
+    target = entry.get("to")
+    layers = _PHASE_LAYERS_V1.get(target) if isinstance(target, str) else None
+    if layers is None:
+        return None
+    keyed: dict[str, Any] = {}
+    injected = False
+    for key, value in entry.items():
+        keyed[key] = value
+        if key == "to_letter":
+            keyed["outer"] = layers[0]
+            keyed["inner"] = layers[1]
+            injected = True
+    if not injected:  # 条目无 to_letter（更老的面）：双键落条目尾
+        keyed["outer"] = layers[0]
+        keyed["inner"] = layers[1]
+    return keyed
+
+
+def _migrate_phase_dual_layer(run_dir: Path) -> dict[str, Any]:
+    """v1→2 变换（S4a-5，1112 档 §7）：``state/phase.json`` 单层→双层补键。
+
+    顶层 ``phase`` 全名旁补 ``outer``/``inner``（**迁入相位的分层分解**——与
+    写侧 :meth:`PhaseState.to_dict` 同款双键、旧键全保留，读方旧代码照用）；
+    ``history`` 逐条按 ``to`` 侧补同款双键。
+
+    失败面响亮（家法 ④ 同族）：phase.json 非法 JSON／非对象／顶层 ``phase``
+    缺席或不在 v1 词表 → :class:`FormatStampError`——戳不前进、原件完好
+    （备份在 transform 之前已按 ``touches`` 先备后改）。``phase.json`` 缺席
+    ＝合法输入（首持久化前崩掉的 run）：只落戳不动件。history 条目 ``to``
+    缺席或表外＝存档容忍：该条不注入、计入 ``history_unkeyed``。
+    """
+    path = run_dir / _PHASE_JSON_REL
+    if not path.is_file():
+        return {"phase_json": False}
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise FormatStampError(f"phase.json 不可读：{path}（{exc}）") from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise FormatStampError(f"phase.json 非 JSON：{path}（{exc}）") from exc
+    if not isinstance(data, dict):
+        raise FormatStampError(
+            f"phase.json 非对象：{path}（实际为 {type(data).__name__}）"
+        )
+
+    if "outer" in data:
+        # 幂等守卫：顶层已带双键（上一遍改完、戳没来得及落的断点续跑）
+        # ——零动作，不覆盖任何在场键。
+        return {"phase_json": True, "already_dual": True}
+
+    phase = data.get("phase")
+    layers = _PHASE_LAYERS_V1.get(phase) if isinstance(phase, str) else None
+    if layers is None:
+        raise FormatStampError(
+            f"phase.json 顶层 phase 不在 v1 词表：{path}（当前值 {phase!r}）"
+        )
+
+    # 顶层补双键：phase/outer/inner 打头、余键原序保留——与写侧 to_dict 的
+    # 键序同形（fixture 差分可逐字节对照）。
+    keyed_top: dict[str, Any] = {
+        "phase": phase,
+        "outer": layers[0],
+        "inner": layers[1],
+    }
+    keyed_top.update(
+        {key: value for key, value in data.items() if key not in keyed_top}
+    )
+
+    history = data.get("history")
+    if isinstance(history, list):
+        keyed_history: list[Any] = []
+        keyed_n = unkeyed_n = 0
+        for entry in history:
+            replacement = (
+                _key_history_entry(entry) if isinstance(entry, dict) else None
+            )
+            if replacement is not None:
+                keyed_history.append(replacement)
+                keyed_n += 1
+            else:
+                keyed_history.append(entry)
+                if isinstance(entry, dict) and "outer" in entry:
+                    keyed_n += 1  # 已注入（幂等二遍）计 keyed
+                else:
+                    unkeyed_n += 1
+        keyed_top["history"] = keyed_history
+    else:
+        keyed_n = unkeyed_n = 0  # history 缺席/异形：不为本迁移添键
+
+    atomic_write_json(path, keyed_top)
+    return {
+        "phase_json": True,
+        "already_dual": False,
+        "phase": phase,
+        "outer": layers[0],
+        "history_entries": len(history) if isinstance(history, list) else 0,
+        "history_keyed": keyed_n,
+        "history_unkeyed": unkeyed_n,
+    }
+
+
+# 迁移链（S0 空链 → S3f 首行 → S4a-5 第二行）。此后新迁移在尾追加登记，
+# 版本连续：
 #   MIGRATIONS = (
 #       FormatMigration(version=0, ..., transform=_migrate_hotspots_shared),
-#       FormatMigration(version=1, name="<下一刀>", touches=(...), transform=...),
+#       FormatMigration(version=1, ..., transform=_migrate_phase_dual_layer),
+#       FormatMigration(version=2, name="<下一刀>", touches=(...), transform=...),
 #   )
-#   并 FORMAT_VERSION 升 2。
+#   并 FORMAT_VERSION 升 3。
 MIGRATIONS: tuple[FormatMigration, ...] = (
     FormatMigration(
         version=0,
         name="hotspots-shared-location",
         touches=(_LEGACY_NEUTRAL_GLOB,),
         transform=_migrate_hotspots_shared,
+    ),
+    FormatMigration(
+        version=1,
+        name="phase-dual-layer",
+        touches=("state/phase.json",),
+        transform=_migrate_phase_dual_layer,
     ),
 )
 

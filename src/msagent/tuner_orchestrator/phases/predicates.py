@@ -33,6 +33,7 @@ from msagent.tuner_orchestrator.phases.model import (
     BLOCKED_REASONS,
     CLOSE,
     DECIDE,
+    DOMAIN_HYPERPARAM,
     DOMAIN_QUANT,
     DOMAIN_SERVING,
     E2E_VALIDATE,
@@ -44,6 +45,8 @@ from msagent.tuner_orchestrator.phases.model import (
     ROLLBACK,
     Decision,
     ExitReason,
+    inner_of,
+    outer_of,
 )
 from msagent.tuner_orchestrator.state import codeid
 from msagent.tuner_orchestrator.state import schema
@@ -133,6 +136,11 @@ def freeze_predicate_inputs(
 
     inputs: dict[str, Any] = {
         "phase": phase,
+        # S4a-8 分层键（与 "phase"/"round_no" 同属游标身份面、随事件存档）：
+        # 外层谓词（S4b 决策节点／KernelSlot）读它们；S4a 期无判定消费＝
+        # 离线重放与人工排障的分层可见性
+        "outer": outer_of(phase),
+        "inner": inner_of(phase),
         "round_no": round_no,
         "run_dir_exists": run_dir.is_dir(),
     }
@@ -1402,7 +1410,8 @@ def _domain_handoff(
 
 
 def _domain_phase(inputs: dict[str, Any]) -> Decision | None:
-    """DOMAIN_SERVING / DOMAIN_QUANT：子状态到 CONTROL 才有相位出口。
+    """域相位族（DOMAIN_SERVING / DOMAIN_QUANT / DOMAIN_HYPERPARAM）：子状态
+    到 CONTROL 才有相位出口。
 
     子状态未到 DOMAIN_CONTROL 时恒 ``None``（域轮还在推进——「现在该派什么」
     由子状态机的派发表回答，相位层不越权）；到 CONTROL 即调
@@ -1439,6 +1448,7 @@ _HANDLERS = {
     ROLLBACK: _rollback,
     DOMAIN_SERVING: _domain_phase,
     DOMAIN_QUANT: _domain_phase,
+    DOMAIN_HYPERPARAM: _domain_phase,
 }
 
 

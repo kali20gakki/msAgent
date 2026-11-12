@@ -386,7 +386,12 @@ def test_freeze_counts_only_spine_measure_dirs_never_plugin_workspace(
     plugin_side.write_text(
         json.dumps({"throughput_qps": 99999.0}), encoding="utf-8"
     )
-    inputs = dm.freeze_domain_inputs(run_dir, phase=dm.DOMAIN_MEASURE, round_no=1)
+    # phase 位按契约喂脊柱相位（DOMAIN_SERVING）——判定面读的是 state 文件
+    # 里的 domain_state（DOMAIN_MEASURE），phase 只进游标身份键（S4a-8 起
+    # 经 pm.outer_of 投影、子态名不在相位词表会 KeyError fail-loud）
+    inputs = dm.freeze_domain_inputs(
+        run_dir, phase="DOMAIN_SERVING", round_no=1
+    )
     assert inputs.get("perf_rounds_done") == 0
 
     # 正腿：同一支计数器认脊柱侧目录
@@ -394,6 +399,6 @@ def test_freeze_counts_only_spine_measure_dirs_never_plugin_workspace(
     spine_side.parent.mkdir(parents=True)
     spine_side.write_text("{}", encoding="utf-8")
     refrozen = dm.freeze_domain_inputs(
-        run_dir, phase=dm.DOMAIN_MEASURE, round_no=1
+        run_dir, phase="DOMAIN_SERVING", round_no=1
     )
     assert refrozen["perf_rounds_done"] == 1

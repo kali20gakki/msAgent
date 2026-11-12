@@ -1699,7 +1699,8 @@ def _e2e_mfu_tasks(context: PlanContext) -> list[Task]:
 
 
 def _domain_phase(context: PlanContext) -> list[Task]:
-    """DOMAIN_SERVING / DOMAIN_QUANT：按域子状态派确定性任务。
+    """域相位族（DOMAIN_SERVING / DOMAIN_QUANT / DOMAIN_HYPERPARAM）：按域子
+    状态派确定性任务。
 
     分工与 op 线同构：本函数只回答「派什么」，子状态走到哪由
     ``domain_machine`` 判定（协调器每 tick 先推一格再重新冻结——见
@@ -2243,4 +2244,5 @@ _HANDLERS = {
     pm.CLOSE: _close,
     pm.DOMAIN_SERVING: _domain_phase,
     pm.DOMAIN_QUANT: _domain_phase,
+    pm.DOMAIN_HYPERPARAM: _domain_phase,
 }

@@ -1159,6 +1159,11 @@ def freeze_domain_inputs(
 
     inputs: dict[str, Any] = {
         "phase": phase,
+        # S4a-8 分层键（与 "phase"/"round_no" 同属游标身份面、随 domain_decision
+        # 事件存档）——通用键湖 freeze_predicate_inputs 同款约定；域相位恒
+        # 外层直驻（inner=None），S4b 外层谓词统一读面
+        "outer": pm.outer_of(phase),
+        "inner": pm.inner_of(phase),
         "round_no": int(round_no),
         "domain_state": state.get("domain_state"),
         "slot": state.get("slot"),

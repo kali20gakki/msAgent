@@ -46,5 +46,6 @@ __all__ = [
     "validate_domain_result",
 ]
 
-# 域槽位词表：注册清单/相位机/brief 三面的公共键控位（声明先于使用，接口才不漂移）
-DOMAIN_SLOT_NAMES = ("framework", "serving", "quant")
+# 域槽位词表：注册清单/相位机/brief 三面的公共键控位（声明先于使用，接口才不漂移）。
+# hyperparam 随 S4a-7 开放（1112 档 §8.2、v1.2 §0.2 域序）。
+DOMAIN_SLOT_NAMES = ("framework", "serving", "quant", "hyperparam")

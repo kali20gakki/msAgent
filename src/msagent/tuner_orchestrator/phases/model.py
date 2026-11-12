@@ -23,12 +23,20 @@ from typing import Any
 
 __all__ = [
     "BLOCKED_REASONS",
+    "DOMAIN_HYPERPARAM",
     "DOMAIN_PHASE_NAMES",
     "DOMAIN_PHASES",
     "DOMAIN_QUANT",
     "DOMAIN_SERVING",
+    "KERNEL",
+    "KERNEL_INNERS",
+    "OUTER_ONLY_PHASES",
+    "OUTER_PHASES",
+    "OUTER_TRANSITIONS",
     "PHASES",
     "PHASE_LETTERS",
+    "PRELUDE",
+    "PRELUDE_INNERS",
     "STOP_REASONS",
     "TRANSITIONS",
     "Decision",
@@ -36,9 +44,11 @@ __all__ = [
     "PhaseState",
     "domain_phase_name",
     "domain_slot_of",
+    "inner_of",
     "is_domain_phase",
     "is_legal_transition",
     "is_stop_reason",
+    "outer_of",
 ]
 
 # ---------------------------------------------------------------- 阶段常量
@@ -59,6 +69,10 @@ ROLLBACK = "ROLLBACK"
 # 无插件注册＝这些相位零流量＝老 run 逐字节同行为（退化形 PRELUDE→KERNEL）。
 DOMAIN_SERVING = "DOMAIN_SERVING"
 DOMAIN_QUANT = "DOMAIN_QUANT"
+# HYPERPARAM 链位开放（S4a-7，1112 档 §8.2 修订 v8 原案：槽位集含 HYPERPARAM、
+# v1.2 §0.2 域序 SERVING→QUANT→HYPERPARAM→KERNEL 末槽位）。驱动机制（域相位
+# 链）SB2 已全 slot 无关，开链位是纯机械面——零执行体（无注册件＝零流量）。
+DOMAIN_HYPERPARAM = "DOMAIN_HYPERPARAM"
 CLOSE = "CLOSE"
 BLOCKED = "BLOCKED"
 
@@ -75,17 +89,19 @@ PHASES: tuple[str, ...] = (
     ROLLBACK,
     DOMAIN_SERVING,
     DOMAIN_QUANT,
+    DOMAIN_HYPERPARAM,
     CLOSE,
     BLOCKED,
 )
 
 # v1 链位开放的槽位→相位映射（用户三裁②链「PRELUDE→KERNEL/SERVING/QUANT」
-# 按序缺省调）。framework 槽位在域槽位词表内、链位未开（注册它会被注册件
-# 校验具名拒绝）；开链位须用户点名。注册清单装载面（domains.registry）按
-# 本映射解析链序——两处词表由契约测试对账。
+# 按序缺省调；HYPERPARAM 随 S4a-7 开放）。framework 槽位在域槽位词表内、
+# 链位未开（注册它会被注册件校验具名拒绝）；开链位须用户点名。注册清单
+# 装载面（domains.registry）按本映射解析链序——两处词表由契约测试对账。
 DOMAIN_PHASE_NAMES: dict[str, str] = {
     "serving": DOMAIN_SERVING,
     "quant": DOMAIN_QUANT,
+    "hyperparam": DOMAIN_HYPERPARAM,
 }
 DOMAIN_PHASES: tuple[str, ...] = tuple(DOMAIN_PHASE_NAMES.values())
 
@@ -112,6 +128,59 @@ def is_domain_phase(phase: str) -> bool:
     return phase in DOMAIN_PHASES
 
 
+# ---------------------------------------------------------------- 双层词表（S4a-1）
+
+# 外层（KERNEL 槽位化方案 1112 档 §3/§6，开发计划 v8 S4a「轴包装」）：旧 12
+# 相位原样降内层、**语义零改**——本块只加「包装」不加判定，advance 仍按全名
+# 查 TRANSITIONS。外层四成员（PRELUDE/KERNEL/CLOSE/BLOCKED）＋域槽位相位
+# （外层直驻、无内层）；SWEEP **占位不建**（裁 A：v1.2 §0.2 序的末相位出口
+# 位，外层表不设边、零执行体——建它须用户点名）。
+PRELUDE = "PRELUDE"
+KERNEL = "KERNEL"
+
+# PRELUDE 内层（S4a 形：ATTRIBUTION 暂驻 PRELUDE——S4b-2 拆 F/G 时 G 迁 KERNEL
+# 头、E′ 重测形态入 KERNEL，届时本表跟漂而语义由 S4b 验收钉住）
+PRELUDE_INNERS: tuple[str, ...] = (INIT, PREFLIGHT, BASELINE, PROFILE, ATTRIBUTION)
+# KERNEL 内层（OT/RD/EV/DE/RB——S4b-1 字母化为 E′/F..R 时本表跟漂）
+KERNEL_INNERS: tuple[str, ...] = (OPERATOR_TUNING, REDEPLOY, E2E_VALIDATE, DECIDE, ROLLBACK)
+# 外层直驻相位：域相位（一个槽位＝一个外层成员，11-11 域相位化三裁①）＋
+# CLOSE（终态）＋BLOCKED（停车态）——无内层可言
+OUTER_ONLY_PHASES: tuple[str, ...] = (
+    DOMAIN_SERVING,
+    DOMAIN_QUANT,
+    DOMAIN_HYPERPARAM,
+    CLOSE,
+    BLOCKED,
+)
+OUTER_PHASES: tuple[str, ...] = (PRELUDE, KERNEL, *OUTER_ONLY_PHASES)
+
+# 相位→分层分解（纯查表、盘面可判定）。S4a-5 迁移 v1 在 state/migration.py
+# **冻结一份同款映射**——迁移是盘面历史的改写器，S4b 换内层词表后本活表
+# 跟漂、迁移表不动（v1 戳的 run 永远按 v1 语义升格）；两处由 tests/migration
+# 契约钉对账（hotspots 同纪律）。
+_PHASE_LAYERS: dict[str, tuple[str, str | None]] = {
+    **{name: (PRELUDE, name) for name in PRELUDE_INNERS},
+    **{name: (KERNEL, name) for name in KERNEL_INNERS},
+    **{name: (name, None) for name in OUTER_ONLY_PHASES},
+}
+
+
+def outer_of(phase: str) -> str:
+    """入：``phase`` 相位名（全名）。出：其外层（PRELUDE／KERNEL／域相位／
+    CLOSE／BLOCKED）——词表外名字 :class:`KeyError`（fail-loud，与
+    :func:`domain_phase_name` 同纪律：静默降级＝操作者以为接上了）。
+
+    S4a-2 的读面单源：``PhaseState.outer``、事件双键、freeze 分层键全走本表。
+    """
+    return _PHASE_LAYERS[phase][0]
+
+
+def inner_of(phase: str) -> str | None:
+    """入：``phase`` 相位名（全名）。出：其内层（内层承载相位＝全名即内层
+    名；外层直驻相位为 ``None``）。"""
+    return _PHASE_LAYERS[phase][1]
+
+
 # 与旧 Tuner.md（已下线）字母阶段的对应（事件与报告中并列展示，便于对照旧流程）；
 # 域相位无旧字母对应（新轴），用 DS/DQ 标记以便事件流一眼可辨
 PHASE_LETTERS: dict[str, str] = {
@@ -127,6 +196,7 @@ PHASE_LETTERS: dict[str, str] = {
     ROLLBACK: "O 回滚",
     DOMAIN_SERVING: "DS",
     DOMAIN_QUANT: "DQ",
+    DOMAIN_HYPERPARAM: "DH",
     CLOSE: "Z/Y",
     BLOCKED: "-",
 }
@@ -150,7 +220,16 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     # 自环：候选 blocked 转次候选；CLOSE：非算子瓶颈；DECIDE：候选池耗尽；
     # DOMAIN_*：非算子瓶颈且有域注册在场（域接手谓词改路由，表边只管合法）
     ATTRIBUTION: frozenset(
-        {OPERATOR_TUNING, ATTRIBUTION, DECIDE, DOMAIN_SERVING, DOMAIN_QUANT, CLOSE, BLOCKED}
+        {
+            OPERATOR_TUNING,
+            ATTRIBUTION,
+            DECIDE,
+            DOMAIN_SERVING,
+            DOMAIN_QUANT,
+            DOMAIN_HYPERPARAM,
+            CLOSE,
+            BLOCKED,
+        }
     ),
     # 回 ATTRIBUTION：未达回灌门槛换候选（不经 E2E）
     OPERATOR_TUNING: frozenset({REDEPLOY, ATTRIBUTION, CLOSE, BLOCKED}),
@@ -160,14 +239,18 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     # DOMAIN_*：kernel 弧收口类 close（候选耗尽/无增益）且有域注册在场——
     # 宏周期链续走下一相位（域接手谓词改路由；目标达标/预算尽/轮数上限
     # 三类硬门 close 不接手——预算门高于任何建议）
-    DECIDE: frozenset({PROFILE, ROLLBACK, DOMAIN_SERVING, DOMAIN_QUANT, CLOSE, BLOCKED}),
+    DECIDE: frozenset(
+        {PROFILE, ROLLBACK, DOMAIN_SERVING, DOMAIN_QUANT, DOMAIN_HYPERPARAM, CLOSE, BLOCKED}
+    ),
     ROLLBACK: frozenset({DECIDE, CLOSE, BLOCKED}),
-    # 域相位：switch_domain→链内下一域（链序 serving→quant，前向不回跳）；
-    # reloop_self→PROFILE＝宏周期 reloop（macro_cycle+1、周期起步重归因）；
-    # CLOSE＝accept_exit（终审过 pair＋golden＋达标）或域链尽三闸关门
-    DOMAIN_SERVING: frozenset({DOMAIN_QUANT, PROFILE, CLOSE, BLOCKED}),
+    # 域相位：switch_domain→链内下一域（链序 serving→quant→hyperparam，前向
+    # 不回跳）；reloop_self→PROFILE＝宏周期 reloop（macro_cycle+1、周期起步
+    # 重归因）；CLOSE＝accept_exit（终审过 pair＋golden＋达标）或域链尽三闸关门
+    DOMAIN_SERVING: frozenset({DOMAIN_QUANT, DOMAIN_HYPERPARAM, PROFILE, CLOSE, BLOCKED}),
+    # 链中域：链内还有下一域（hyperparam 未注册时域机不会选它，表边只管合法）
+    DOMAIN_QUANT: frozenset({DOMAIN_HYPERPARAM, PROFILE, CLOSE, BLOCKED}),
     # 链末域：reloop 回 kernel 或收口
-    DOMAIN_QUANT: frozenset({PROFILE, CLOSE, BLOCKED}),
+    DOMAIN_HYPERPARAM: frozenset({PROFILE, CLOSE, BLOCKED}),
     CLOSE: frozenset(),  # 终态
     # 解除后回到被阻塞阶段——目标由 blocked_from 决定，故允许回到任意流程阶段
     BLOCKED: frozenset(set(PHASES) - {BLOCKED}),
@@ -179,6 +262,36 @@ def is_legal_transition(source: str, target: str) -> bool:
     表内（表是唯一权威，表外一律非法）。
     """
     return target in TRANSITIONS.get(source, frozenset())
+
+
+def _project_transitions() -> dict[str, frozenset[str]]:
+    """出：TRANSITIONS 在 (outer, inner) 投影下的外层边表（聚合同外层源）。"""
+    projected: dict[str, set[str]] = {}
+    for source, targets in TRANSITIONS.items():
+        bucket = projected.setdefault(outer_of(source), set())
+        bucket.update(outer_of(target) for target in targets)
+    return {outer: frozenset(targets) for outer, targets in projected.items()}
+
+
+# 外层转移表（S4a-3）：旧 TRANSITIONS 在 (outer, inner) 投影下的**导出表**——
+# 逐边把 source/target 投影到外层后聚合。合法性权威仍是上面的 TRANSITIONS
+# （advance 按全名查表、判定零改）；本表是外层视角的声明面，S4b 的外层机
+# （决策节点／KernelSlot）从这里读边。由代码导出＝「导出表」性质结构性成立
+# （tests 另以独立重算钉对账）。
+#
+# 跨外层边逐条保留旧 reason 与轮号语义（machine.rolls_round 两处递增——
+# DECIDE→PROFILE 换轮、OPERATOR_TUNING→ATTRIBUTION 换候选换轮——逐边标注
+# 照旧，跨外层边清单由 tests 钉死）：
+#
+# * PRELUDE→KERNEL 前进：ATTRIBUTION→OPERATOR_TUNING（candidate_selected）／
+#   ATTRIBUTION→DECIDE（candidates_exhausted）——均不换轮；
+# * KERNEL→PRELUDE 回边：DECIDE→PROFILE（keep_continue，+1 轮）／
+#   OPERATOR_TUNING→ATTRIBUTION（换候选，+1 轮）——「回边=reloop」统一收口
+#   **留 S4b**（本阶段不归一，两条边各是各的）；S4b 终形外层表**无回
+#   PRELUDE 边**（1112 档 §6：两回边内化为 KERNEL 内层边——§8.2 注记在此落）；
+# * 域相位→PRELUDE：reloop_self（宏周期 +1、域链毕三闸开）；
+# * 任意→CLOSE／任意→BLOCKED：收口／停车。
+OUTER_TRANSITIONS: dict[str, frozenset[str]] = _project_transitions()
 
 
 # ---------------------------------------------------------------- reason 词汇
@@ -347,10 +460,16 @@ class Decision:
     def as_event_payload(self, source: str) -> dict[str, Any]:
         """入：``source`` 迁移前的阶段。出：``phase_decision`` 事件的 payload
         （含 ``predicate_inputs``——这是 ``tuner replay`` 离线复算的来源）。
+
+        S4a-6 双键：``outer``/``inner`` 描述**迁入后**的相位（与
+        :class:`PhaseState` 快照、history 条目三面同约定）；旧 ``from``/``to``
+        保留，旧事件条目不重写、读方按缺席兼容。
         """
         payload: dict[str, Any] = {
             "from": source,
             "to": self.target,
+            "outer": outer_of(self.target),
+            "inner": inner_of(self.target),
             "reason": self.reason,
             "gate_results": self.gate_results,
             "predicate_inputs": self.predicate_inputs,
@@ -380,10 +499,29 @@ class PhaseState:
     # 字段＝0，零行为变化（无域注册时永不递增）。
     macro_cycle: int = 0
 
+    # ------------------------------------------------------------ S4a-2 双字段
+
+    @property
+    def outer(self) -> str:
+        """出：当前相位的外层（``phase`` 全名仍是唯一存储位，本属性与
+        :attr:`inner` 是其分层投影——派生兼容读写，判定面读分层走这里）。"""
+        return _PHASE_LAYERS[self.phase][0]
+
+    @property
+    def inner(self) -> str | None:
+        """出：当前相位的内层（外层直驻相位为 ``None``）。"""
+        return _PHASE_LAYERS[self.phase][1]
+
     def to_dict(self) -> dict[str, Any]:
-        """入：无。出：可序列化字典（落盘为 ``state/phase.json``）。"""
+        """入：无。出：可序列化字典（落盘为 ``state/phase.json``）。
+
+        S4a-5 双层：``outer``/``inner`` 与旧 ``phase`` 并存（旧键保留——读方
+        旧代码照用，迁移 v1 给存量 run 补齐同款双键）。
+        """
         return {
             "phase": self.phase,
+            "outer": self.outer,
+            "inner": self.inner,
             "round_no": self.round_no,
             "entered_at": self.entered_at,
             "history": self.history,
@@ -398,9 +536,15 @@ class PhaseState:
     def from_dict(cls, data: dict[str, Any]) -> PhaseState:
         """入：``data`` :meth:`to_dict` 的产物（字段缺失时取默认）。
         出：:class:`PhaseState` 实例——恢复时据此重建阶段游标。
+
+        ``phase`` 缺席时按双键直读重建（全名＝内层名或外层名——写侧恒写
+        ``phase``，本分支是 belts-and-braces 的前向兼容面）。
         """
+        phase = data.get("phase")
+        if not isinstance(phase, str) or not phase:
+            phase = data.get("inner") or data.get("outer") or INIT
         return cls(
-            phase=data.get("phase", INIT),
+            phase=phase,
             round_no=int(data.get("round_no", 1)),
             entered_at=data.get("entered_at", ""),
             history=list(data.get("history", [])),

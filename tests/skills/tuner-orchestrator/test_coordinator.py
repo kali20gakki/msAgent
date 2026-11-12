@@ -2420,6 +2420,27 @@ def test_operator_tuning_critic_keys_pass_whitelist_into_freeze(tmp_path):
         coordinator.close()
 
 
+def test_freeze_carries_dual_layer_cursor_identity(tmp_path):
+    """S4a-8 分层键进冻结输入：``outer``/``inner`` 与 ``phase``/``round_no``
+    同属游标身份面——重放可见性（S4a 期无判定消费；S4b 外层谓词读它们，
+    届时词表换名只动 model.py 一处的代价在此预付）。四形态各咬一口：
+    PRELUDE 内层/KERNEL 内层/域外层直驻/BLOCKED。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        for phase in (
+            pm.PROFILE,
+            pm.OPERATOR_TUNING,
+            pm.DOMAIN_HYPERPARAM,
+            pm.BLOCKED,
+        ):
+            inputs = coordinator._freeze(phase, 1)  # noqa: SLF001
+            assert inputs["phase"] == phase
+            assert inputs["outer"] == pm.outer_of(phase), phase
+            assert inputs["inner"] == pm.inner_of(phase), phase
+    finally:
+        coordinator.close()
+
+
 def test_closure_withhold_keys_pass_whitelist_into_freeze(tmp_path):
     """收口扣押面接线钉（11-04 批）：三键经 _OP_PLANNER_KEYS 并进阶段级冻结
     输入——不进白名单＝谓词只看得到 None＝三门恒放行（冻结侧算得出、派发

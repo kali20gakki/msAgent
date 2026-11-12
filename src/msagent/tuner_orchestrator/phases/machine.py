@@ -135,6 +135,16 @@ class PhaseMachine:
         return self.state.phase
 
     @property
+    def outer(self) -> str:
+        """出：当前相位的外层（S4a-4 存取器——分层读面收口，判定逻辑零改）。"""
+        return self.state.outer
+
+    @property
+    def inner(self) -> str | None:
+        """出：当前相位的内层（外层直驻相位为 ``None``）。"""
+        return self.state.inner
+
+    @property
     def round_no(self) -> int:
         """出：当前轮号（DECIDE → PROFILE、OPERATOR_TUNING 拒绝回流时递增）。"""
         return self.state.round_no
@@ -262,6 +272,10 @@ class PhaseMachine:
             "from_letter": pm.PHASE_LETTERS.get(source, "-"),
             "to": target,
             "to_letter": pm.PHASE_LETTERS.get(target, "-"),
+            # S4a-5 双键：迁入相位的分层分解（与 phase.json 快照、事件 payload
+            # 三面同约定）；老条目无此二键——读方按缺席容忍，迁移 v1 补齐存量
+            "outer": pm.outer_of(target),
+            "inner": pm.inner_of(target),
             "reason": decision.reason,
             "round_no": self.state.round_no,
             "entered_at": entered_at,
@@ -339,8 +353,12 @@ class PhaseMachine:
 
         history 随 state/phase.json 全量落盘，resume 后查询照常成立。
         当前相位非 DECIDE 时恒 False。
+
+        S4a-4：成员判据走内层存取器（``DECIDE`` 只作 KERNEL 内层存在——
+        :func:`inner_of` 对全名自反、外层直驻相位为 None，内层判与全名判
+        逐值等价，判定语义零改）。
         """
-        if self.state.phase != pm.DECIDE:
+        if self.state.inner != pm.DECIDE:
             return False
         for entry in reversed(self.state.history):
             if entry.get("to") != pm.DECIDE:
