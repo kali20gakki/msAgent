@@ -1,0 +1,238 @@
+"""Claude Agent SDK adapter with explicit tool boundaries and native sessions."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable
+from contextlib import aclosing
+from dataclasses import asdict
+
+from jsonschema import Draft202012Validator
+
+from .command import command_context, registered_command_error
+from .mcp import native_server, validate_mcp
+from .models import BUILTIN_TOOLS, AgentCall
+from .skills import materialize_skills
+from .trace import InvocationTrace
+
+# 只固定传输外壳；领域对象编码在 data_json，领域 schema 由控制面校验。
+RESULT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "text": {"type": "string"},
+        "data_json": {
+            "type": ["string", "null"],
+            "description": "JSON-encoded domain result object, or null when no structured result is needed",
+        },
+    },
+    "required": ["text", "data_json"],
+    "additionalProperties": False,
+}
+
+
+class ClaudeFailure(Exception):
+    def __init__(self, code: str, message: str, status: str = "failed"):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+
+class ClaudeInvocation:
+    """Keep mutable transport/session state local to a single invocation."""
+
+    def __init__(self, call: AgentCall, trace: InvocationTrace, delegate: Callable[[dict], Awaitable[dict]] | None):
+        self.call = call
+        self.trace = trace
+        self.delegate = delegate
+        self.session_id: str | None = None
+        self.usage: dict = {}
+        self.text = ""
+        self.structured = None
+        self.permission_needed = False
+
+    async def execute(self, gate) -> tuple[str, dict | None]:
+        import claude_agent_sdk as cc
+
+        # 先验证外部能力、物化所选 Skill，再启动模型，避免会话中途才发现缺配置。
+        denied_mcp = await validate_mcp(self.call.mcp_servers, self.call.tool_policy.mcp)
+        plugins, skills = materialize_skills(self.call.skills, self.trace.path)
+        options = self._options(cc, plugins, skills, gate, denied_mcp)
+        # 超时或取消也关闭原生异步流，让后端有机会回收会话进程与连接。
+        async with aclosing(cc.query(prompt=self._prompt(), options=options)) as messages:
+            async for message in messages:
+                self._consume(cc, message)
+        if self.permission_needed:
+            raise ClaudeFailure("approval_required", "A tool required approval", "needs_approval")
+        if self.structured is None:
+            raise ClaudeFailure("missing_result", "Claude did not return the required structured result")
+        Draft202012Validator(RESULT_SCHEMA).validate(self.structured)
+        # 此处只保证领域数据是对象/空值，不读取 domain_result.json 或判定业务成功。
+        data_json = self.structured.get("data_json")
+        data = json.loads(data_json) if data_json is not None else None
+        if data is not None and not isinstance(data, dict):
+            raise ClaudeFailure("invalid_output", "Domain result must be a JSON object or null")
+        self.text = self.structured["text"]
+        return self.text, data
+
+    def _prompt(self) -> str:
+        # 无人值守是行为约定；权限回调只管工具审批，不能替用户回答业务选择题。
+        instructions = (
+            "\n\nExecution contract: You are running unattended. Complete the assigned role task within its "
+            "authorization and return the required output. Do not wait for human confirmation or enter plan mode. "
+            "Choose ordinary implementation details yourself. If blocked, explain the reason in the result. "
+            "Return text and data_json using the structured output contract. data_json is a JSON-encoded domain "
+            "result object (including its own status when applicable), or null. Tool results are evidence; "
+            "do not claim a tool succeeded when it returned an error."
+        )
+        if self.delegate:
+            instructions += "\nAvailable delegated roles: " + json.dumps(
+                {name: child.description for name, child in self.call.subagents.items()}, ensure_ascii=False
+            )
+        return self.call.prompt + instructions
+
+    def _options(self, cc, plugins, skills, gate, denied_mcp=()):
+        native = []
+        for name in self.call.tool_policy.builtin:
+            if name not in BUILTIN_TOOLS:
+                raise ValueError(f"Unsupported builtin tool ID: {name}")
+            native.extend(BUILTIN_TOOLS[name])
+        if skills:
+            native.append("Skill")
+        mcp_servers = {server.id: native_server(server) for server in self.call.mcp_servers}
+        application = self._application_tools(cc, gate)
+        if application:
+            # 应用 handler 在宿主进程内执行，经 SDK MCP server 暴露给 CC。
+            mcp_servers["application"] = cc.create_sdk_mcp_server(
+                name="application", version="1.0.0", tools=application
+            )
+        allowed = [*native, *("mcp__" + name.replace("/", "__", 1) for name in self.call.tool_policy.mcp)]
+        allowed.extend(f"mcp__application__{tool.name}" for tool in application)
+        self._allowed = set(allowed)
+        options = {
+            "cwd": str(self.call.workspace),
+            "model": self.call.backend.model,
+            "system_prompt": self.call.system_prompt,
+            "tools": native,
+            # 不走原生自动 allow 快捷路径，统一交 hook/权限回调处理本次策略。
+            "allowed_tools": [],
+            "disallowed_tools": ["Agent", "Task", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode", *denied_mcp],
+            "mcp_servers": mcp_servers,
+            "strict_mcp_config": True,  # 只连接本次显式配置的 MCP 服务。
+            "plugins": plugins,
+            "skills": skills,
+            "setting_sources": [],  # 避免混入项目/用户设置来源的额外配置。
+            "permission_mode": "default",
+            "can_use_tool": self._permission(cc),
+            "hooks": {"PreToolUse": [cc.HookMatcher(hooks=[self._tool_hook])]},
+            "output_format": {"type": "json_schema", "schema": RESULT_SCHEMA},
+            "stderr": lambda line: self.trace.event("stderr", line),
+        }
+        if self.call.resume is not None:
+            options["resume"] = self.call.resume
+        return cc.ClaudeAgentOptions(**options)
+
+    def _application_tools(self, cc, gate):
+        tools = []
+        for name in self.call.tool_policy.application:
+            registered = self.call.tool_registry.get(name)
+
+            # 默认参数捕获本轮名称，避免循环闭包最终全部调用最后一个工具。
+            async def handle(arguments, tool_name=name):
+                try:
+                    self.trace.event("application_tool", {"name": tool_name, "input": arguments})
+                    # 命令日志按 invocation 隔离；上下文不作为模型可填参数暴露。
+                    with command_context(self.trace.path / "commands", self.trace.redact):
+                        result = await self.call.tool_registry.invoke(tool_name, arguments)
+                    self.trace.event("application_result", {"name": tool_name, "result": result})
+                    response = {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+                    if registered_command_error(result):
+                        response["isError"] = True
+                    return response
+                except asyncio.CancelledError:
+                    # 取消必须继续传播，不能被包装成模型可忽略的普通工具错误。
+                    raise
+                except Exception as exc:  # noqa: BLE001 -- application handlers are an external plugin boundary.
+                    self.trace.event("tool_error", {"name": tool_name, "error": str(exc)})
+                    return {"isError": True, "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}]}
+
+            tools.append(cc.tool(name, registered.description, registered.input_schema)(handle))
+        if self.delegate is not None:
+            schema = {
+                "type": "object",
+                "properties": {
+                    "role_id": {"type": "string", "enum": list(self.call.subagents)},
+                    "prompt": {"type": "string"},
+                },
+                "required": ["role_id", "prompt"],
+                "additionalProperties": False,
+            }
+
+            async def delegate(arguments):
+                async with gate.released():
+                    result = await self.delegate(arguments)
+                return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+
+            tools.append(cc.tool("delegate", "Run an allowed sub-role and wait for its result", schema)(delegate))
+        return tools
+
+    async def _tool_hook(self, input_data, tool_use_id, context):
+        name = input_data.get("tool_name", "")
+        arguments = input_data.get("tool_input", {})
+        self.trace.event("tool_request", {"name": name, "input": arguments})
+        # StructuredOutput 是输出原语，单独允许；不因此开放额外业务工具。
+        if name in {"StructuredOutput", "mcp__structured_output__StructuredOutput"}:
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
+        if name not in self._allowed:
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": "Tool is outside this role's tool policy",
+                }
+            }
+        if self.call.approval_policy == "approve":
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
+        # reject/error 仅在原生操作需要权限回调时生效，默认只读操作可能无需回调。
+        return {"continue_": True}
+
+    def _permission(self, cc):
+        async def decide(name, arguments, context):
+            if name not in self._allowed:
+                return cc.PermissionResultDeny(message="Tool is outside this role's tool policy")
+            if self.call.approval_policy == "approve":
+                return cc.PermissionResultAllow(updated_input=arguments)
+            if self.call.approval_policy == "error":
+                # 保留原因；即使原生结果只报通用失败，SDK 仍能归一为 needs_approval。
+                self.permission_needed = True
+                return cc.PermissionResultDeny(
+                    message="Permission required; unattended invocation cannot prompt", interrupt=True
+                )
+            return cc.PermissionResultDeny(message="Permission denied by invocation approval policy")
+
+        return decide
+
+    def _consume(self, cc, message):
+        self.trace.event(type(message).__name__, asdict(message))
+        session = getattr(message, "session_id", None)
+        if isinstance(message, cc.SystemMessage):
+            session = message.data.get("session_id", session)
+        if session:
+            if self.call.resume and session != self.call.resume:
+                raise ClaudeFailure(
+                    "resume_session_mismatch", "Runtime returned a different session instead of resuming"
+                )
+            self.session_id = session
+            # 尽早写恢复标识，执行后半段超时也能保留已建立的 session。
+            self.trace.write("session.json", {"backend_session_id": session, "backend": asdict(self.call.backend)})
+        if isinstance(message, cc.ResultMessage):
+            # 取最终汇总用量，不逐消息累加，避免对原生已汇总数据重复计数。
+            self.usage = dict(message.usage or {})
+            if message.total_cost_usd is not None:
+                self.usage["total_cost_usd"] = message.total_cost_usd
+            self.text = message.result or self.text
+            self.structured = getattr(message, "structured_output", None)
+            if message.is_error or message.subtype != "success":
+                if self.permission_needed:
+                    raise ClaudeFailure("approval_required", "A tool required approval", "needs_approval")
+                raise ClaudeFailure(message.subtype, message.result or "Claude execution did not succeed")
