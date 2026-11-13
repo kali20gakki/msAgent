@@ -46,7 +46,7 @@ __all__ = ["CATALOG_TOOL_NAMES", "SessionTool", "build_tool_catalog", "session_t
 # run_test 与 bound_analyze/bound_verdict（⑥a）、caller_scan（⑥d）、
 # analysis_run（analyst 放宽刀）例外地需要第三种绑定（``tester`` / ``bound`` /
 # ``caller`` / ``lab``，同步触发通道）：未绑定时它们不出现在目录里，这不是与
-# RoleSpec 漂移——绑定未齐即不可达，同样有用例钉住。code_search（刀B S1-9）
+# RoleSpec 漂移——绑定未齐即不可达，同样有用例钉住。code_search
 # 同款绑定（``search``，``tasks/code_search_tools.py``）：S1 只声明取值域——
 # RoleSpec 未声明、接线层未构造＝dormant（生产零感），绑定窗随 analyst 面接线
 # 另定。
@@ -283,10 +283,10 @@ class _AnalysisRunArgs(BaseModel):
 
 
 def _code_search_description() -> str:
-    """出：``code_search`` 的工具说明（刀B S1-9，契约就地展开——真机 27 条
-    字段名错误的教训：契约写在真正需要它的位置）。"""
+    """出：``code_search`` 的工具说明（契约就地展开——字段名错误的教训：
+    契约写在真正需要它的位置）。"""
     return (
-        "在工程树里做一次只读源码检索（刀B：analyst 源码检索面）——按**子串**找"
+        "在工程树里做一次只读源码检索（analyst 源码检索面）——按**子串**找"
         "引用，逐条给文件、行号与命中行。\n"
         "**pattern 是字面量子串、不是正则**：给符号名/短句（算子名、函数名、宏、"
         "报错里的关键字），别给 pattern 语法——正则元字符按字面匹配。"
@@ -345,8 +345,8 @@ def session_tools(
     ``tester`` 同步触发通道（``tasks/run_test.py`` 的 :class:`RunTestTrigger`，
     按次构造）、``bound`` bound 工具通道、``caller`` 调用方反查通道（⑥d）、
     ``lab`` 分析实验沙箱（``tasks/lab_tools.py`` 的 :class:`LabTools`，按次
-    构造）、``search`` 只读源码检索（``tasks/code_search_tools.py``，刀B
-    S1-9——未接线＝dormant）。
+    构造）、``search`` 只读源码检索（``tasks/code_search_tools.py``
+    ——未接线＝dormant）。
     出：会话工具骨架列表。角色描述里没声明的工具不在其中；声明了但绑定未齐
     的也不在——**绑定未齐即不可达**，这不是与 RoleSpec 漂移，同样有用例钉住。
 

@@ -201,7 +201,7 @@ class _StubLab:
 
 
 class _StubSearch:
-    """假只读源码检索通道（刀B S1-9）：记收到的调用、按预设应答。
+    """假只读源码检索通道：记收到的调用、按预设应答。
 
     分工同上——接线在本文件验，阶段/契约/预算三门与派发链在
     ``test_code_search_tools.py`` 验（那里的 Dispatcher 与执行器都是真的）。
@@ -783,7 +783,7 @@ def test_operator_never_gets_the_lab_channel(run):
     assert tool_named(catalog, "analysis_run") is None
 
 
-# ------------------------------------ code_search 工具（刀B S1-9 的目录面）
+# ------------------------------------ code_search 工具（目录面）
 
 
 def test_code_search_stays_absent_while_the_role_does_not_declare_it(run):

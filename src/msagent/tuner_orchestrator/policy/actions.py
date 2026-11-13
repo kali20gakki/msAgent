@@ -545,7 +545,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         phases=(pm.F_DISTILL, pm.G_PLAN,),
         runtime_min=0.5,
         description=(
-            "会话内只读源码检索（analyst 专用，S1-9）：按子串在指定工程树集合里"
+            "会话内只读源码检索（analyst 专用）：按子串在指定工程树集合里"
             "找引用，逐条给文件、行号与命中行预览；命中清单落 run 目录内 "
             "code-search/<task_id>.json（经 get_artifact 读，不整页回传）。"
             "同一搜索词＋树集幂等复用；零命中也算成功——「树里没有」本身是证据"

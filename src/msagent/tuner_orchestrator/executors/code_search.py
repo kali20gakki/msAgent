@@ -1,4 +1,4 @@
-"""analysis.code_search 执行器：只读源码检索（刀B，S1-9）。
+"""analysis.code_search 执行器：只读源码检索。
 
 契约（与 ``tasks/code_search_tools.py`` 共用一份入参校验——两套标准必漂移，
 漂移的那套会被当成权威）：

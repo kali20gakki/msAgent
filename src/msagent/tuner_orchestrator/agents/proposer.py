@@ -214,7 +214,7 @@ class SessionProposer:
             if role_spec is not None and "analysis_run" in role_spec.tools
             else None
         )
-        # code_search（刀B S1-9）此处不构造：绑定窗随 analyst 面接线另定，
+        # code_search 此处不构造：绑定窗随 analyst 面接线另定，
         # 未接线的工具面不出现（RoleSpec 未声明＝dormant）
         request = reg.AgentRequest(
             role=self._role,

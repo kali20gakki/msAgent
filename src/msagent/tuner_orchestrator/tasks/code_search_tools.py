@@ -1,4 +1,4 @@
-"""analysis.code_search：归因会话内的只读源码检索通道（刀B，S1-9）。
+"""analysis.code_search：归因会话内的只读源码检索通道。
 
 设计定位——analyst 的五件工具（get_state/get_artifact/why_denied/emit_intent/
 analysis_run）里没有代码检索面：归因要答「热点算子的实现在哪、谁在用这个
