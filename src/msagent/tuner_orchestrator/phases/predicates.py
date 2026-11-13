@@ -138,9 +138,8 @@ def freeze_predicate_inputs(
 
     inputs: dict[str, Any] = {
         "phase": phase,
-        # S4a-8 分层键（与 "phase"/"round_no" 同属游标身份面、随事件存档）：
-        # 外层谓词（S4b 决策节点／KernelSlot）读它们；S4a 期无判定消费＝
-        # 离线重放与人工排障的分层可见性
+        # 分层键（与 "phase"/"round_no" 同属游标身份面、随事件存档）：
+        # 外层谓词（决策节点／KernelSlot）读它们；离线重放与人工排障的分层可见性也靠它
         "outer": outer_of(phase),
         "inner": inner_of(phase),
         "round_no": round_no,
@@ -515,7 +514,7 @@ def freeze_predicate_inputs(
     # 写出，每个全新轮的首个摘要规划 tick 它必然不存在，而摘要落盘的锁正是从这份
     # resolved 构造的（state.bench_lock 同源），故此刻比出的结论与落盘后比同值。
     # 没有这一步时轮文件缺席 → 比对返回 None（尚不可判）→ 下游把 None 塌成
-    # False，EV-1 幽灵烙进每个新轮的 comparable=false（1.95 r36~r38 实测：旧摘要
+    # False，EV-1 幽灵烙进每个新轮的 comparable=false（旧摘要
     # 换新码重产后 EV-1 理由消失＝幽灵性质坐实）。resolved 也缺席才留 None——
     # 那才是真的"没比过"，由消费面按 unknown 记录，不判不可比。
     if not isinstance(round_json, dict) and isinstance(resolved, dict):
@@ -526,7 +525,7 @@ def freeze_predicate_inputs(
     inputs["bench_lock_match"] = match
     inputs["bench_lock_mismatches"] = mismatched
 
-    # --- 五查（世界重推导，S2a）---
+    # --- 五查（世界重推导）---
     # state/world_checks.json 由协调器在每 tick 头部落盘（state.checks.
     # run_world_checks——采集一个 tick 一次），此处只读产物落扁平键，判定才可
     # 离线重放。老 run 无此件＝以下键全部缺席（C4 additive）：新门 inert，
@@ -918,7 +917,7 @@ def phase_work_pending(inputs: dict[str, Any], required_kinds: tuple[str, ...]) 
 
     供各阶段区分"该步尚未执行"与"执行过但产物缺失"。前者应停留等下一 tick，
     后者才是故障——缺这个区分会造成死锁：产物由某任务写出，而缺该产物的门禁在
-    该任务被调度前就判了终态阻塞（真机实测 PROFILE 即如此）。
+    该任务被调度前就判了终态阻塞。
     """
     done = set(inputs.get("completed_kinds") or [])
     return any(kind not in done for kind in required_kinds)
@@ -1054,16 +1053,16 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
             inputs,
             detail="编译或工程正确性全集失败，转次候选",
         )
-    # 判弃即收口（B①，本批）：子状态机终态（ACCEPT/REJECT 无出边、新提案不再
+    # 判弃即收口：子状态机终态（ACCEPT/REJECT 无出边、新提案不再
     # 消费——op_machine「终态优先于一切」）之后，converged=false 的「仍在迭代」
     # 是伪状态：迭代客观已无法继续，而 ⑥e 教面要求负收益终局以 declared_negative
-    # =true 如实申报（11-06 分家后 converged 纯工作态，不再顶替申报）。
+    # =true 如实申报（converged 纯工作态，不再顶替申报）。
     # 同一个布尔曾有两张消费面、语义相反：⑥e freeze 旧版把 converged=false
     # 定义为负结果申报（子机器据此判弃），本出口却把它读成仍在迭代——27B
     # round-1 停泊实锤（判弃后相位永不出、三发调起烧满退人工）。调优结论在盘
     # 且 schema 全过时收口不再等 converged=true：
     #   REJECT 终态＝判弃（⑥e 申报或轮次耗尽）——一律转次候选，速度为正也不
-    #     回灌：「停止准则命中不构成回灌依据」，115 round-4 以 converged=true
+    #     回灌：「停止准则命中不构成回灌依据」，converged=true
     #     两门皆真混进 REDEPLOY 的形状在此面一并收口
     #   ACCEPT 终态＝判定已过结论门——converged 检查让位于下方正负号路由
     #     （≤0 防线与两门照旧），converged=false 的如实申报不再堵出口
@@ -1092,24 +1091,24 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
     # tuning_result 拦下——它钉的正是这条反馈通路
     if not _accepted_concluded and not inputs.get("op_converged"):
         return None  # 子状态机仍在迭代
-    # 正负号路由（skill L0 不变式，10-30 用户拍板复装）：净收益 ≤ 0 的收口
-    # 不合入、不回灌——转次候选。10-29 裁撤的 OT-7 是收益**大小区间**门槛
+    # 正负号路由（skill L0 不变式）：净收益 ≤ 0 的收口
+    # 不合入、不回灌——转次候选。已裁撤的 OT-7 是收益**大小区间**门槛
     # （值不值得保留 agent 自判），正负号是出口路由、不在裁撤面内；净 ≤ 0 时
-    # OT-6/OT-8 即便全过也不得路由 REDEPLOY（真机 115 round-4 缺陷实例：
+    # OT-6/OT-8 即便全过也不得路由 REDEPLOY（反例：旧代码曾
     # reject_exhausted 收口以 converged=true 落盘、两门皆真进了 REDEPLOY，
     # 违背「停止准则命中不构成回灌依据」）。负收益终局的正确申报面是
-    # declared_negative=true（⑥e 出口，11-06 分家），此分支是机器防线：
+    # declared_negative=true（⑥e 出口），此分支是机器防线：
     # 终稿忘写申报（converged=true 而净≤0）也不放行
     speedup = float(inputs.get("op_speedup_pct") or 0.0)
     if speedup <= 0:
-        # 收口扣押·sign 面（11-04 批）：负收益烧候选前先过机器核账
+        # 收口扣押·sign 面：负收益烧候选前先过机器核账
         # （``om.closure_withholds`` 单源）——判卷背书读数无同指纹 perf 章＝
         # 该编辑从未被机器测过、正负号没有测量基础；本轮有未清契约欠账＝
         # 会话欠着机器说过的账没收。任一在场＝不烧：返回 None 停在本阶段
         # （反馈环重调 agent 补账、额度尽停泊报人），绝不把「没测过/没收账」
-        # 的负申报当「测过且负」烧进 rejected 桶（run #1 正形态：读数
-        # measured_diff_sha256=null＋op.edit 契约拒未清＋ok:true 262 turns
-        # 收工，MatMulV2 被按「测过」语义烧掉逼出整个复选 run）。⑥e 判弃
+        # 的负申报当「测过且负」烧进 rejected 桶（反例形态：读数
+        # measured_diff_sha256=null＋op.edit 契约拒未清＋ok:true 会话收工，
+        # 候选被按「测过」语义误烧）。⑥e 判弃
         # 出口（:968 段）不走此面——负结果诚实申报自带全套机器事实
         if any(path == "sign" for path, _ in om.closure_withholds(inputs)):
             return None
@@ -1126,23 +1125,23 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
     if all(gates.values()):
         return _decision(REDEPLOY, ExitReason.ACCEPT, gates, inputs)
     if not gates["OT-8"]:
-        # critic 否决是唯一的拒（真机 1.95 round 2：+8.299% 唯一过线真收益被
-        # critic 拒，档案里却记 reject_below_threshold——对账时分不清是收益不够
-        # 还是审查否决，两种拒的处置完全不同）
+        # critic 否决是唯一的拒（反例：唯一过线的真收益被 critic 拒，档案里
+        # 却记 reject_below_threshold——对账时分不清是收益不够还是审查否决，
+        # 两种拒的处置完全不同）
         verdict = str(inputs.get("critic_verdict") or "")
-        # ① 保底回桌（10-30 拍板）：redirect＝中间门非终审——critic 打回重审
+        # 保底回桌：redirect＝中间门非终审——critic 打回重审
         # （补证回炉），不是实质否决。redirect 链走到头（子状态机到终态仍没过
         # OT-8）而历史轮有实测达标记录的候选不烧：恢复达标版送 E2E 复测终审。
         # verdict=reject/超时是实质否决、不保底照旧转次候选——保底只认「证据还
         # 没凑齐但收益真实在过」的形态，否决过的重测是浪费 E2E 预算。净收益
         # 检查在本分支之前（定案「非负收益」）：净≤0 的收口不属保底面。
-        # 触发面两路（17 裁 D'-扩，11-02）：键控版 redirect＝同窗形态（critic
-        # 刚打回、edit_round 未翻即收口）；翻轮后收口形态（27B r002 serial 6
-        # 实锤：critic.json 现行版是旧轮 redirect、edit_round 键控缺席）下键控
+        # 触发面两路：键控版 redirect＝同窗形态（critic
+        # 刚打回、edit_round 未翻即收口）；翻轮后收口形态（critic.json 现行版是
+        # 旧轮 redirect、edit_round 键控缺席的反例形态）下键控
         # 版不在键——保底若只认键控版就把「redirect 链走到头＋历史达标」弃了，
         # 寄生在门的输入键上是窄实现。扩面吃非键控历史事实键 critic_latest_verdict
         # （critic.json 现行版 verdict、freeze_op_inputs 始终落、经白名单并入）：
-        # 保底初衷本就是历史累计语义、「redirect 历史在案跨轮有效」与 10-29
+        # 保底初衷本就是历史累计语义、「redirect 历史在案跨轮有效」与
         # 豁免门认旧章同一家族判例。门不扩——OT-8 仍只认键控版（现轮独立
         # 审查）；扩面下游由 E2E 终审背书/证伪兜底。现行版 reject 不保底：
         # 「历史 redirect」不救济「实质否决」
@@ -1163,10 +1162,10 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
                         "恢复达标版送 E2E 复测终审"
                     ),
                 )
-        # 收口扣押·critic 面（11-04 批）：审查否决是唯一的拒，但「拒」的前提
+        # 收口扣押·critic 面：审查否决是唯一的拒，但「拒」的前提
         # 是审面真的开过、被审的东西真的测过、会话欠的账真的清了
-        # （``om.closure_withholds`` 单源）。run #1 M1 假阴性闭合的四机器事实
-        # 正形态全在此路被烧：op.edit 契约拒未清＋键控 critic 缺席（verdict 空）
+        # （``om.closure_withholds`` 单源）。假阴性闭合的四机器事实正形态
+        # 全在此路被烧：op.edit 契约拒未清＋键控 critic 缺席（verdict 空）
         # ＋读数无章（perf_measured 假）＋OT-8 false——OT-8 的 fail-closed 把
         # 「从未受审」与「审后否决」混一路 reject_critic（run 级烧候选），
         # escort 保底只救 redirect＋历史达标、不覆盖本形态。扣＝返回 None 停
@@ -1207,7 +1206,7 @@ def _redeploy(inputs: dict[str, Any]) -> Decision | None:
             detail="三层生效验证未通过，回退到上一生效态",
         )
     if not gates["RD-4"] and all(v for k, v in gates.items() if k != "RD-4"):
-        # RD-4 断供分两态说破（10-31 1.95 r33~r35 实锤）：AI 会话手工路径起服
+        # RD-4 断供分两态说破：AI 会话手工路径起服
         # 不回写登记，is_running 恒假使本门停在 None——反复调会话它也补不了登记面，
         # 循环了三批才定位到。停泊报人一次说破，不再烧 HANDOFF 循环。
         # 只在「余门全真、独缺服务健康」的饥饿形态出手：余门有假＝回灌还没
@@ -1284,13 +1283,13 @@ def _e2e_validate(inputs: dict[str, Any]) -> Decision | None:
         and not inputs.get("projection_params_present")
         # round-N.json 在场＝phase 其余步已全部跑完（轮摘要排在折算之后），
         # 只差折算这一步——此前不拦：门禁不得抢在产出任务有机会被调度之前
-        # 判终态（第二维契约）。115 的实际形状也正是走完十二 tick 后停在这
+        # 判终态（第二维契约）——走完若干 tick 后停在这
         and inputs.get("round_json_present")
     ):
-        # 115修 A → 结构口刀（11-02 拍板 A）：折算参数**双缺席**——run 级
+        # 结构口修正：折算参数**双缺席**——run 级
         # projection 段不在、盘上推算也不齐（op、freeze 两键、两侧 E2E 中位轮
         # 件，必需五参任一缺）——handler 无从派发 report.projection，谓词恒
-        # None，阶段空转到停泊（115 E2E 十二 tick 停泊实锤）。与「参数在场而
+        # None，阶段空转到停泊。与「参数在场而
         # 报告不在」分开：后者是任务失败环，既有重试/失败上限接手；参数双缺席
         # 是配置缺口，机器无从自愈。显式段补齐或盘上件补齐任一即出环（推算
         # 兜底自动装配），不再是「只在 intent_json 补段」的单出口
@@ -1456,7 +1455,7 @@ def _domain_phase(inputs: dict[str, Any]) -> Decision | None:
     子状态未到 DOMAIN_CONTROL 时恒 ``None``（域轮还在推进——「现在该派什么」
     由子状态机的派发表回答，相位层不越权）；到 CONTROL 即调
     :func:`domain_machine.control_decision`（四动**脊柱自判**＋三闸——
-    五裁①，判序与语义见其自身 docstring）。注册面在此复验：进了域相位而
+    判序与语义见其自身 docstring）。注册面在此复验：进了域相位而
     注册件不在场/不合法，都是结构性异常（进域的路由本要求注册面活着），
     fail-closed 停车。
     """
@@ -1511,7 +1510,7 @@ def decide_next_phase(inputs: dict[str, Any]) -> Decision | None:
     之下，再测也测不出可用的数字。它与软档（温度进降频区等）分开：软档说的是"这次
     数字不该用来下结论"，归批次 2 的可比性判定，不在此处拦。
 
-    **端口被他人占用同族（五查·查3，S2a）。** 起服是基线与复测的必经路，端口被
+    **端口被他人占用同族（五查·查3）。** 起服是基线与复测的必经路，端口被
     别的进程绑住时再跑也只是失败循环烧熔断——立即停泊（BLOCKED_ENV，可解除）
     比烧完三连失败更早给出人可处置的信号。判定读的是采集侧落下的
     ``port_held_by_other`` 旗标（pid 活性是 IO，归 state.checks 采集），
@@ -1535,7 +1534,7 @@ def decide_next_phase(inputs: dict[str, Any]) -> Decision | None:
         return _blocked("BLOCKED_ENV", inputs, {}, detail)
     held = inputs.get("port_held_by_other")
     if held:
-        # 查3（S2a）：绑定失败且本 run 持有者不活＝他人占。继续跑也只是把
+        # 查3：绑定失败且本 run 持有者不活＝他人占。继续跑也只是把
         # service.start 推进熔断——停车把「等外部释放」显式化。旗标来自采集侧
         # （state.checks 每 tick 落 world_checks.json，freeze 读产物转扁平键），
         # 这里不碰 socket。
