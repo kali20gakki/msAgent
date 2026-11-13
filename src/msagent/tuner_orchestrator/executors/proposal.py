@@ -75,7 +75,7 @@ def _measured_duplicate(
     出：撞车时为该轮记录（轮号 + ``perf.json`` 的读数，给失败消息引用）；无撞车
     为 None。
 
-    比对对象是 perf 落盘的**编辑指纹**而非盘上的 patch（真机 #1）：同轮多次落盘
+    比对对象是 perf 落盘的**编辑指纹**而非盘上的 patch：同轮多次落盘
     时 patch 会被后来者覆盖，而 perf 的章记的是"测量那一刻盘上那份编辑"——
     拿提议指纹对 perf 章才是"这份 diff 被量过没有"的直接证据。章失配（测的是
     同轮更早的另一份编辑）或无章（升级前的旧产物）即拦截不成立：没量过的重跑
@@ -111,7 +111,7 @@ def _no_candidate_detail(candidates: list, op: str) -> str:
     """入：``candidates`` 候选列表、``op`` 要找的算子名。出：找不到时的说明。
 
     **报错要指向真正该改的东西。** 原先一律报"候选池里没有算子 X"，而那句话把矛头
-    指向提案方（你报了个不存在的算子）；真机上的实际情况是候选池自己用的是 ``name``
+    指向提案方（你报了个不存在的算子）；实际情况是候选池自己用的是 ``name``
     键而不是 ``op``——**提案给的名字是对的，是候选池的形态不对**。指错方向的代价是
     让人去查提案，而问题在产物里。
 
@@ -410,7 +410,7 @@ def select(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
-    # **双源候选的定夺通道（真机 27B round-2 两连拒）。** 候选池允许未选中候选带
+    # **双源候选的定夺通道。** 候选池允许未选中候选带
     # 来源列表（同一热点在 vllm-ascend 与 cann 两侧都有可改处），而交接门要求
     # 选中候选的 source 须单值——回灌要确定改哪个代码仓。当时 agent 已把单值
     # source 放进提案参数（coordinator.db 的 params_json 可证），而本动作不消费
@@ -488,7 +488,7 @@ def select(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             demoted.append(item.get("op"))
     target["status"] = "selected"
     # **选中即承诺用哪条工具链。** schema 只要求"选中候选的 dsl 须单值"而不要求它
-    # 存在，于是真机上选中的那条 dsl 是 None——校验过了、AT 门禁也不查，但它一路
+    # 存在，于是选中的那条 dsl 可以是 None——校验过了、AT 门禁也不查，但它一路
     # 流到 scope.json、折算报告与机制选择里都是空的。谁也不报错，只是后面每一步
     # 都少一个它本该知道的事实。
     target["dsl"] = params["dsl"]
@@ -516,10 +516,10 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     入：``context.task.params`` 需含 ``op``；支持 ``msopprof_args``（采集参数）、
     ``accuracy_command``（工程自带的精度测试命令）、``accuracy_covers``（该命令
     覆盖被改实现的依据）、``accuracy_regex``（精度读法）、
-    ``accuracy_suite_error_codes``（套件自爆退出码，#50——见校验段）、
-    ``align_command``（参考对齐两腿命令，刀8 Step 2——kernel/C++ 轮的测量
+    ``accuracy_suite_error_codes``（套件自爆退出码——见校验段）、
+    ``align_command``（参考对齐两腿命令——kernel/C++ 轮的测量
     前数值门，纯 .py 轮不消费）、``compile_target``（编译目标算子名，生效门
-    批件——build.sh --ops 的实参，缺省回落热点算子名）、``effectiveness``
+    ——build.sh --ops 的实参，缺省回落热点算子名）、``effectiveness``
     （生效判据 {artifact, check}——csrc/cann_builtin 轮必填，探针核测量进程
     加载账）、``soc``/``soc_basis``（芯片代际及其依据，
     配置没配时由提案补上）、``mechanism``、``cases``、``round_no``。
@@ -530,7 +530,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     的精度命令都从这里取。设计里说"采集参数可由 agent 提案，执行权在代码"——参数经
     此落盘，执行仍归协调器，两者由此分开。
 
-    **给了精度命令就必须说明它覆盖被改的那段实现。** 真机上部署侧确认候选算子有工程
+    **给了精度命令就必须说明它覆盖被改的那段实现。** 部署侧确认候选算子有工程
     自带的精度测试，而那个测试 import 的是 ``worker.v2.sample.penalties`` 里的符号，
     候选的源码路径却是 ``ops/triton/bincount.py`` 的另一个符号——**两者是否同一实现
     没人确认过**。若不是，测试照样全绿，而改动根本没被测到：这是"绿的测试什么都没
@@ -553,7 +553,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "——补上后重提",
             ERROR_CONTRACT,
         )
-    # 提交门卡号契约（0029 真机先例：门放行、执行器才拦——一次拒收＝run-block
+    # 提交门卡号契约（先例：门放行、执行器才拦——一次拒收＝run-block
     # 加 resume 一圈；门查在 op 会话内即拒即改）。提案永远不该带卡号：控制面按
     # run 配置注入，复述任何值（哪怕是本 run 的卡）都拆掉了注入这道防线
     pin = _card_pin_sighting(params.get("benchmark_command"))
@@ -564,7 +564,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "那份计时数也不可信（别人的负载在同一张卡上）。去掉该前缀后重提",
             ERROR_CONTRACT,
         )
-    # 量具文件声明（#51，真机 115 r30 实锤）：基准命令调用的脚本路径清单。
+    # 量具文件声明：基准命令调用的脚本路径清单。
     # 声明了它，控制面才把文件内容计入量具身份——脚本修对即换身份、连败账
     # 自动清，不必重提 op.plan；不声明则脚本修复不清账（身份不变），须改
     # 命令重提。相对路径相对 run 目录解析（绝对路径原样）——派发与对账两侧
@@ -581,7 +581,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "视同未声明——把 benchmark_files 改成字符串路径清单后重提",
             ERROR_CONTRACT,
         )
-    # 对齐命令（刀8 Step 2）：kernel/C++ 轮测量前数值门的两腿命令。与基准命令
+    # 对齐命令：kernel/C++ 轮测量前数值门的两腿命令。与基准命令
     # 同一条纪律——形态在此拦、卡号不得复述（两腿由控制面注入同一张卡）。不设
     # 为必填：纯 .py 轮不消费它，缺了只拦 kernel 类轮的测量（执行器 fail-loud
     # 指路重提）
@@ -644,9 +644,9 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 ERROR_CONTRACT,
             )
     # 采集参数的形态在此拦下，判定与执行器同一份（msopprof_argv）：列表是现成
-    # argv；字典只认 command——真机两轮提案的自然产出都是"说明键 + 一条整串
+    # argv；字典只认 command——提案的自然产出常是"说明键 + 一条整串
     # 命令行"，唯一可执行的是那条命令。分开写两份判定会漂成"提案收下了、
-    # 执行器跑不了"，而这种不一致不报错，只在真机上多花一轮调起才撞上
+    # 执行器跑不了"，而这种不一致不报错，要多花一轮调起才撞上
     collect_args = params.get("msopprof_args")
     if collect_args is not None:
         _argv, form_error = msopprof_argv(collect_args)
@@ -666,7 +666,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             )
         # 采集件的落点是控制面的验收目录（manifest 登记与下游 bound 分析都从
         # tuning/<op>/msopprof/ 读），而这条约定此前没在任何 agent 可见面声明过
-        # ——真机 27B 的 plan 把 --output 指到 tuning 根的自命名目录：msprof 采集
+        # ——plan 曾把 --output 指到 tuning 根的自命名目录：msprof 采集
         # 成功、四件 CSV 完好，验收目录空，三次同败熔断（每次约 255s）。在此钉成
         # 门：--output 必须给、且必须是验收目录的绝对路径；执行器侧同款提取
         # （msopprof_output_target）做落空诊断，兜存量盘与不经提案的写盘路径
@@ -686,7 +686,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             return failed(
                 f"msopprof_args 的 --output 指到 {collect_output}，而采集件由控制面"
                 f"在 {expected_output} 验收（清单登记与下游分析都从那里读）——"
-                "msprof 采集成功了验收也是空的（真机 27B 三次同败于此）。重提时"
+                "msprof 采集成功了验收也是空的（三次同败于此）。重提时"
                 "--output 给该目录的绝对路径；相对路径不收——msprof 的运行目录是"
                 "工程仓，相对落点必错位",
                 ERROR_CONTRACT,
@@ -698,7 +698,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "它会照样全绿而改动未被覆盖。请给出从测试入口到被改符号的调用链",
             ERROR_CONTRACT,
         )
-    # 精度读法与耗时读法同一条纪律：退出码是外壳的，不是结论的（真机 27B：
+    # 精度读法与耗时读法同一条纪律：退出码是外壳的，不是结论的（
     # serve 未起、:8003 拒连，aisbench 外壳照样退出码 0——"pass": true 假阳性
     # 落进 events 档案）。给了 accuracy_regex 的精度命令按"退出码 0 且输出
     # 命中读数"双重判据收账；孤立的 regex（没有精度命令）编译了也没处用
@@ -719,7 +719,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 "测量时才会炸，损失一轮调起——把 accuracy_regex 改成可用正则后重提",
                 ERROR_CONTRACT,
             )
-        # 过转义签名门（真机 27B run A 定谳：plan 写成 "accuracy":\\s*"pass"
+        # 过转义签名门（定谳案例：plan 写成 "accuracy":\\s*"pass"
         # ——反斜杠双写在正则里要求输出中真有字面反斜杠，JSON 精度行永远没有，
         # exit 0 三连 contract_violation 熔断；而它编译完全合法，上面这道编译
         # 预检拦不住）。字面反斜杠后跟 s/d/w/b/n 类字母在读数正则里没有合法
@@ -730,11 +730,11 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 f"accuracy_regex={accuracy_regex!r} 反斜杠双写（如 \\\\s 形态）"
                 "——疑似多包了一层转义：这个形态要求输出里真有字面反斜杠，精度"
                 "输出（JSON 行）里不会有，运行时会变成「exit 0 但正则永不命中」"
-                "的契约违例连死（真机 27B 三连熔断实录）。把正则改单层转义"
+                "的契约违例连死（三连熔断实录）。把正则改单层转义"
                 "（\\s 而非 \\\\s）后重提",
                 ERROR_CONTRACT,
             )
-    # 套件自爆退出码（#50，真机 1.95 r27）：apply_penalties 套件首跑第一用例
+    # 套件自爆退出码：apply_penalties 套件首跑第一用例
     # 自爆 exit 3，执行器只认「非 0 即未通过」，把套件自身的崩溃记成
     # accuracy_pass=false 照走 ACCURACY_FAIL_RETRY——烧 edit_round、逼换机制，
     # 而机制从未被测过（九用例 0 跑成）。退出码语义是**套件自己定的**（该套件
@@ -770,7 +770,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "颠倒——把 timing_direction 改成 lower 或 higher 后重提",
             ERROR_CONTRACT,
         )
-    # 反向防线（真机 115 r6 实证）：读数字段名本身是耗时语义（kernel_avg_us、
+    # 反向防线：读数字段名本身是耗时语义（kernel_avg_us、
     # latency_ms、duration_ns……）却声明 higher——劣化会被折算成正收益过门。
     # 词表取子串：单位词（us/ms/ns/micro/milli/nano）与耗时词（latency/
     # duration/elapsed/time）。误伤方向只是多一轮重提（反馈环兜着），漏放
@@ -827,7 +827,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 ERROR_CONTRACT,
             )
 
-    # 提交门 work_dir 契约（27B 真机 0032-0038 五连败实证：plan 的 work_dir 指了
+    # 提交门 work_dir 契约（五连败实证：plan 的 work_dir 指了
     # 「克隆将来才会建的落点」，门放行、执行器/子进程才炸——FileNotFoundError 落
     # 派发层 crash 兜转，三条路全死〔不走 op_plan_refused、进不了量具连败账、
     # kind 桶烧三笔熔断〕，resume 只重演同参秒败）。基准/采集/精度三处消费都拿
@@ -915,12 +915,12 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         # 容差只能来自工程现有测试：此处只记命令，不替它构造
         "accuracy_command": params.get("accuracy_command"),
         # 精度读法（与 timing_regex 同位）：精度结论按「退出码 0 且输出命中读数」
-        # 双重判据收账——退出码是外壳的不是结论的（真机 27B 服务未起假 pass）
+        # 双重判据收账——退出码是外壳的不是结论的（服务未起假 pass 形态）
         "accuracy_regex": params.get("accuracy_regex"),
         # 该命令为何能覆盖被改实现（调用链/import 链）。缺它则上面已判失败
         "accuracy_covers": params.get("accuracy_covers"),
-        # 套件自爆退出码（#50）：这些码表示套件自身错误＝测量无效，执行器与
-        # 判定层同源消费（见上面校验段的真机现场）
+        # 套件自爆退出码：这些码表示套件自身错误＝测量无效，执行器与
+        # 判定层同源消费（见上面校验段）
         "accuracy_suite_error_codes": suite_codes,
         # 基准命令与耗时读法：result_saver 只记录不测量，故耗时须由工程自带
         # benchmark 或设备上的计时 harness 测出，而那条命令是项目特有的。
@@ -934,12 +934,12 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "timing_direction": timing_direction,
         "timing_method": params.get("timing_method"),
         "mode": params.get("mode"),
-        # 量具文件（#51）：量具身份键的一部分（``om.bench_failure_state`` 的
+        # 量具文件：量具身份键的一部分（``om.bench_failure_state`` 的
         # 文件指纹读它），类型已在校验段拦下
         "benchmark_files": params.get("benchmark_files"),
-        # 对齐命令（刀8 Step 2）：kernel/C++ 轮数值门的口径，随基线冻进 scope
+        # 对齐命令：kernel/C++ 轮数值门的口径，随基线冻进 scope
         # （op.baseline 派发参数从 plan 取它）。payload 白名单漏键＝「提了、
-        # 落盘即丢」，soc/soc_basis 真机先例（26/50 轮全烧）同款防线
+        # 落盘即丢」同款防线
         "align_command": params.get("align_command"),
         # 生效门两键（11-04 批）：生效判据与编译目标，随基线冻进 scope（op.baseline
         # 派发参数从 plan 取它们）——白名单漏键同款防线
@@ -948,7 +948,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         # 芯片代际与依据：配置（e2e_config.yaml 的 soc）缺时由提案补上，词表与依据
         # 上面已拦。op.baseline 的派发参数从 plan 取它（resolved 或 plan 双源）——
         # 此前 payload 白名单漏了这两个键，agent 提了、落盘即丢，双源皆空被拒又调
-        # agent 重提（再丢）：真机 27B 的三个 attempt 会话（26/50 轮）全烧在这个
+        # agent 重提（再丢）：三个 attempt 会话全烧在这个
         # 环上
         "soc": soc,
         "soc_basis": params.get("soc_basis"),
@@ -1001,7 +1001,7 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     declared = [artifact(rel, "op_plan")]
     if hotspots_rel:
         # 改了候选池就必须连同声明：任务声明即摘要重登记，漏了它登记会停留在
-        # 旧摘要上，派发后门禁拿旧摘要对新内容，把一次有据修正判成篡改（真机
+        # 旧摘要上，派发后门禁拿旧摘要对新内容，把一次有据修正判成篡改（曾
         # round-1 就此阻塞过）。locate 与 select 写回候选池时都带这条声明
         declared.append(artifact(hotspots_rel, "hotspots"))
     return succeeded(
@@ -1026,7 +1026,7 @@ def bound_verdict(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     支持 ``counter_evidence``、``channel``、``basis``、``round_no``。
     ``channel`` 是判读通道（词表 ``msopprof``|``backup``，缺省 ``msopprof``
     ＝旧盘兼容）：``backup`` 给 msopprof CLI 覆盖不了的算子留弹性判读路
-    （辩点 4 拍板：放宽弹性＋保留可审计），此时 ``basis``（判读引用的交付件
+    （放宽弹性＋保留可审计），此时 ``basis``（判读引用的交付件
     或 diagnose-* 文档）必填——通道选择与判读依据落盘可回放，审计不丢。
     出：产物为 ``round-N/tuning/<op>/bound.json``——OT-4 的输入。
 
@@ -1051,7 +1051,7 @@ def bound_verdict(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
-    # 判读通道核（辩点 4 拍板：放宽弹性＋保留可审计）：msopprof 是缺省正路
+    # 判读通道核（放宽弹性＋保留可审计）：msopprof 是缺省正路
     # （bound_analyze 初筛），backup 给 CLI 覆盖不了的算子留弹性路——但通道
     # 选择与判读依据必须落盘可回放。backup 而无 basis ＝只借了弹性没留审计
     # 面，拒收并指路；basis 不做路径存在性核验（diagnose-* 文档在 skill 包内，
@@ -1084,7 +1084,7 @@ def bound_verdict(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     from msagent.tuner_orchestrator.phases import op_machine as om
 
     base_dir = _round_dir(deps, params) / "tuning" / op
-    # 盖当前采集纪元戳（⑥b，10-29 用户）：提交门核「verdict 纪元＝当前采集
+    # 盖当前采集纪元戳：提交门核「verdict 纪元＝当前采集
     # 纪元」，换了采集基准（刀三：程序性重提不推进纪元）后旧 verdict 按失配
     # 拒收——presence-gated 静默沿用路径在提交侧封口。口径与判定侧陈旧键控
     # 同一单点（``plan_epoch``）
@@ -1110,7 +1110,7 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     ``work_dir``（只用于核对）、``diff``（只用于核对）、``edit_round``、``round_no``。
     出：产物为 ``round-N/tuning/<op>/rounds/<i>/patch.diff``。
 
-    **op.edit 即提交**（①②，10-29 拍板）：会话主循环内改-测循环（改工程树 →
+    **op.edit 即提交**：会话主循环内改-测循环（改工程树 →
     run_test 测 → 自判）不落此门；走到这里的就是把本轮改动交上去判收——四检查
     全过＝接纳（候选登记、无中间态直达审查），任何一项不过＝拒收并指路。本函数
     是接纳判定的**唯一判定点**：机器判定节（``_candidate_edit``）不复核提交物，
@@ -1122,11 +1122,11 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     1. **工作树由控制面定**，不取提案给的路径：主树取 ``resolved`` 的
        ``vllm_ascend_root``；主树干净而配置的上游仓（``vllm_root``）有改动时选
        上游树——算子 kernel 真身可在上游 vllm 仓，编辑落上游时主树结构上不可能
-       出现该改动，单树口径会把真编辑判成"工作树没有任何改动"（真机 r25 验出）。
+       出现该改动，单树口径会把真编辑判成"工作树没有任何改动"。
        resolved 两树都干净时，提案给的 ``work_dir`` 若核验为 run 目录内带改动
        的 git 仓则采信为第三棵树（``cann_auto_clone`` 预授权的算子源仓——对 CANN
        内置算子，工程仓根本不含被改文件，控制面又不知道 agent 把它克隆到了哪；
-       真机 27B：真实编辑 +11/-2 落在克隆仓，收账面只认两棵树，真改动被判空
+       真实编辑 +11/-2 落在克隆仓，收账面只认两棵树，真改动被判空
        diff）。提案路径与选中的树不一致只记录、不判失败——真改在别处的话各棵
        树必然干净，第 3 条会以更准确的措辞拦住，而为一个非必填项判失败只是
        扣分。
@@ -1135,7 +1135,7 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
        因为后面每一步都会信它。
     3. **工作树干净即失败**。"说改了而磁盘上没改"必须报出来，否则会落下一份空 diff，
        而它看起来与"改了但 diff 没取到"完全一样。失败文案只对**选中的树**说「没有」，
-       并带选树说明、声称树未采信原因与出路（真机 115 0032：真改动在 agent 自主
+       并带选树说明、声称树未采信原因与出路（真改动在 agent 自主
        克隆仓、work_dir 缺失，假话文案＋note 丢弃让下段会话与排障都只能靠猜）。
     4. **落盘位置由控制面定**（轮号与迭代轮次都取 ``state/op-r{N}.json`` 与任务
        自带的轮号，不取意图体参数），且**与已实测过的前轮 diff 相同即拒**——
@@ -1168,7 +1168,7 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     generated = pt.generate_diff(deps, tree, claimed=params.get("diff"))
     if not generated.ok:
-        # 真机 115 0032：改动真实落盘在 agent 自主克隆仓、声称 diff 与磁盘逐字合，
+        # 改动真实落盘在 agent 自主克隆仓、声称 diff 与磁盘逐字合，
         # 但第三树通道没接住（work_dir 缺失/未过核验），拒绝文案照字面读＝「磁盘
         # 上没有任何改动」＝假话，且选树 note 在失败路径上整段丢弃（metrics_json
         # 为空）。修两面：说真话＋给出路（work_dir 填克隆仓路径重提即接通第三
@@ -1193,8 +1193,8 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             metrics=diagnostics,
         )
 
-    # 落盘位置由控制面定（真机 #28b）：continue 之后控制面已把 edit_round 递增，
-    # 而意图体里带的还是它提案当时以为的旧值——真机上 agent 带着 edit_round:1 重提，
+    # 落盘位置由控制面定：continue 之后控制面已把 edit_round 递增，
+    # 而意图体里带的还是它提案当时以为的旧值——agent 带着 edit_round:1 重提，
     # 产物把 rounds/1/patch.diff 覆盖了。``state/op-r{N}.json`` 由协调器单写、是
     # 子状态的唯一事实源；读不到（如手工恢复的残盘）回落意图值并在 metrics 注明
     # 来源，判定复盘时才看得出这份产物挂在哪个口径上。轮号同理取任务自带的
@@ -1209,9 +1209,9 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         edit_round_source = "intent"
     tuning_base = deps.run_dir / f"round-{round_no}" / "tuning" / op
 
-    # 同款改动拦截（真机 #28c）：plan 拒收有 plan_sha256 键控，edit 这边此前没有。
+    # 同款改动拦截：plan 拒收有 plan_sha256 键控，edit 这边此前没有。
     # 只拦"同一口径纪元内、且这份 diff 被实测过"——比对对象是 perf 落盘的编辑
-    # 指纹而非盘上 patch（真机 #1：同轮多次落盘会覆盖 patch，章才是"量过谁"
+    # 指纹而非盘上 patch（同轮多次落盘会覆盖 patch，章才是"量过谁"
     # 的直接证据），重跑一遍不会有新信息；章失配（测的是同轮更早的另一份编辑）
     # 或无章（没测过/升级前旧产物）时重试是合法的补测。归档的 ``rounds-*``
     # 天然不在比对范围内：跨口径纪元重试同款改动是正当的——旧量尺量错了，
@@ -1221,7 +1221,7 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     )
     duplicate_exempted = None
     if duplicate is not None:
-        # redirect 回炉豁免（1.95 serial 4 实锤）：critic 判 redirect（证据不足、
+        # redirect 回炉豁免：critic 判 redirect（证据不足、
         # 回来补证重审）时，同 diff 重提正是 redirect 的处方——重复门拦的本是
         # 「无指示的原样重提」（同改动再跑无新信息），不该把回炉也拦死：两条
         # 机器声音相抵时，会话听哪条都走不通，处方被门吃掉会让 redirect 场景
@@ -1254,7 +1254,7 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 编辑一致——测的是 A、提交的是 A′，数字与改动的对应关系就被静默偷换了。
     # 会话内 run_test 的读数盖的是测量时刻的工作树指纹（operator.py 的盖章
     # 回落）；本次提交的 patch 与测量时同树即同 diff、同指纹。**此门只拦失配**：
-    # 缺失不再放行（②翻面，10-29 拍板——「缺半边交机器补测」的双轨兜底随九态
+    # 缺失不再放行（「缺半边交机器补测」的双轨兜底随九态
     # 撤而退役），由下方读数半边检查拒收并指路 run_test 先测后提。指纹为 None
     # 的产物（无可归因改动时测的）在此不拦——读数半边按未测处理。
     # **在写 patch.diff 之前**：拒了的提交不该改动轮目录现场
@@ -1271,7 +1271,7 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     ]
     if stale:
         # 教导缺口两连拒实锤（1.95 r003 op.edit-0045/0046）：两代会话都读懂了
-        # 拒绝、都没执行「先重测」——serial 24 的「重提合法」论证恰说中病灶：
+        # 拒绝、都没执行「先重测」——「重提合法」论证恰说中病灶：
         # 它预期无 perf 记录会按「缺半边」交机器补测，而门对测过别的树的旧读数
         # 走的是拒；会话的心智模型停在旧顺序循环（「控制面将从树收 diff、复起
         # 服务并执行 perf」）。改-测循环一节与 skill 明路教的调用形态漏读，拒绝
@@ -1290,14 +1290,14 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
-    # bound 纪元核（⑥b，10-29 用户）：本候选已有 Bound 判读时，其纪元须等于
+    # bound 纪元核：本候选已有 Bound 判读时，其纪元须等于
     # 当前采集纪元（``plan_epoch`` 同一单点）——**换了采集基准**（采集参数或
     # 工程树，``collect_args_signature``）重提 op.plan 后旧判读不再顶新账，
     # 失配拒收指路重跑；程序性重提不推进纪元（刀三），不会误作废判读。
     # **只核「在场而陈旧」**：判读不在场归 OT-4 位置的判定（BOUND_ANALYSIS
     # 停留等判读），不在此越权；旧盘上的 bound.json 不带 prof_epoch 键也不核
     # （判定侧的键控已兜住它们）。
-    # 另核 backup 通道的依据面（辩点 4 拍板：放宽弹性＋保留可审计）：backup
+    # 另核 backup 通道的依据面（放宽弹性＋保留可审计）：backup
     # 判读必须有 basis。执行器侧已拦「backup 而无 basis」，这里是手写盘兜底
     # ——绕过 op.bound_verdict 直写 bound.json 借弹性时，审计面不能跟着丢。
     bound_record = _read_json(tuning_base / "bound.json")
@@ -1327,7 +1327,7 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 ERROR_CONTRACT,
             )
 
-    # —— 提交门四检查（①②④，10-29 拍板）：契约解析与指纹门在上方已过
+    # —— 提交门四检查：契约解析与指纹门在上方已过
     # （generate_diff/重复门/时效绑定/⑥b 纪元核），这里是读数半边（OT-6 精度
     # pass 树绑定＋perf 在场）与机制清单收口。四检查全过＝接纳：候选登记、轮次
     # 推进、无中间态直达 CRITIC_GATE——本函数是接纳判定的**唯一判定点**，机器
@@ -1336,7 +1336,7 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # /``om.mechanism_closure``），同轮的拒绝行与 op_decision 事件快照才对得
     # 上账
     #
-    # 读数半边认 redirect 迁移（第四案一致化刀，11-02 真机 27B r002 op.edit-0016
+    # 读数半边认 redirect 迁移（
     # 实锤）：critic redirect 拨回开新轮后当轮目录没有实测记录是常态——处方只
     # 要求补口径材料重审（critic 处方原文明写「补齐即可重审，候选不烧」），不
     # 要求重测；读数半边若只认当轮章，与上方重复门的 redirect 豁免对同一编辑
@@ -1353,7 +1353,7 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     )
     if reading in ("absent", "suite_error"):
         reason = (
-            "本轮改动的精度记录撞了套件自爆退出码（measurement 无效，#50）"
+            "本轮改动的精度记录撞了套件自爆退出码（measurement 无效）"
             if reading == "suite_error"
             else "本轮改动还没有同指纹的精度记录"
         )
@@ -1399,7 +1399,7 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
-    # 审查补充材料声明（B'，第五案：27B r002 redirect #2 实锤「写×读不相交」
+    # 审查补充材料声明（「写×读不相交」
     # ——agent 把应答材料旁挂在 tuning/<op>/ 下、在 edit.json 自由文本里写「供
     # 重审直接取用」，而 critic 证据面只组装结构件，应答永远到不了审查者）。
     # 本键是结构化通道：声明＝相对 run 目录的路径清单，提交门校验实存后落
@@ -1449,7 +1449,7 @@ def edit(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if params.get("variable"):
         edit_record["variable"] = params["variable"]
     if materials:
-        # 审查补充材料声明（B'）：控制面校验实存过的相对路径清单照原样入档，
+        # 审查补充材料声明：控制面校验实存过的相对路径清单照原样入档，
         # critic 证据组装认它（operator.critic 的双声明面之一）
         edit_record["materials"] = materials
     if generated.untracked:
