@@ -905,9 +905,62 @@ def _e_prime_reprofile(inputs: dict[str, Any]) -> Decision | None:
 
     重测判据与首采同一套门（同口径才可比）；是否重测由本相位自决——
     前序改动在场或 keep 落地后热点已变时重采，画像仍新鲜时门直接放行。
+
+    KERNEL impl=agent 占位本相位全程驻留（entry/drive/exit 三件边界面——
+    见 :mod:`~msagent.tuner_orchestrator.domains.kernel_slot`），判定改读
+    :func:`_kernel_agent_decide`（外部 kernel agent 的 result 驱动，而非
+    画像交付件）。
     """
+    if inputs.get("kernel_impl_agent"):
+        return _kernel_agent_decide(inputs)
     return _profile_decide(
         inputs, phase=E_PRIME_REPROFILE, ready_target=F_DISTILL
+    )
+
+
+def _kernel_agent_decide(inputs: dict[str, Any]) -> Decision | None:
+    """KERNEL impl=agent：外部 kernel agent 恰一次 result 驱动出口（KA-1~KA-2）。
+
+    契约单元内环自维护 Best（1112 设计档 §3.2）——脊柱不 redeploy/rollback，
+    终态生效面＝单元交回时的现状；本判定只在 close／换下一槧位（域接手）／
+    reloop 三者间路由，复用 :func:`_domain_handoff` 的域接手判据（与
+    DECIDE 的 stop_* 分支同一条路）。
+    """
+    result = inputs.get("kernel_agent_result")
+    gates = {"KA-1": isinstance(result, dict)}
+    if not isinstance(result, dict):
+        return None  # 尚未交卷：规划器继续派 spawn/collect
+    status = str(result.get("status") or "")
+    proposals = result.get("proposals")
+    gates["KA-2"] = isinstance(proposals, list) and bool(proposals)
+    if gates["KA-2"]:
+        return _decision(
+            E_PRIME_REPROFILE,
+            ExitReason.KEEP_CONTINUE,
+            gates,
+            inputs,
+            detail=(
+                f"KERNEL agent 交卷 status={status} 带提案——下一轮重入"
+                "（热点分布已变，agent 单元内部自决是否重画像）"
+            ),
+        )
+    handoff = _domain_handoff(
+        inputs, gates, site=f"KERNEL agent 交卷 status={status}、空提案"
+    )
+    if handoff is not None:
+        return handoff
+    if status == "exhausted":
+        reason = ExitReason.STOP_EXHAUSTED
+    elif status == "partial":
+        reason = ExitReason.STOP_BUDGET
+    else:
+        reason = ExitReason.CLOSE_WITH_ERROR
+    return _decision(
+        CLOSE,
+        reason,
+        gates,
+        inputs,
+        detail=str(result.get("status_detail") or f"KERNEL agent status={status}"),
     )
 
 

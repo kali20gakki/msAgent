@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from msagent.tuner_orchestrator.domains import DOMAIN_SLOT_NAMES
+from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.state.schema import FieldError
 
 __all__ = [
@@ -41,6 +42,7 @@ __all__ = [
     "DEFAULT_LEASE_WINDOW_S",
     "DEFAULT_MIN_RUN_WINDOW_S",
     "DOMAIN_FORMS",
+    "IMPL_VALUES",
     "DomainEntry",
     "DomainRegistry",
     "MIN_RUN_WINDOW_FLOOR_S",
@@ -58,8 +60,16 @@ DOMAIN_FORMS = ("propositional", "leased")
 # 链位开放的槽位（用户三裁链按序缺省调；HYPERPARAM 随 S4a-7 开放——1112 档
 # §8.2，v1.2 §0.2 域序 SERVING→QUANT→HYPERPARAM→KERNEL 末槽位）。
 # framework 槽位在 DOMAIN_SLOT_NAMES 词表内、链位未开——注册它会被具名拒绝，
-# 开链位须用户点名（接入指南照录）。SWEEP 占位不建（裁 A）。
+# 开链位须用户点名（接入指南照录）。SWEEP 占位不建（裁 A）。KERNEL 不是域链
+# 成员（它是入口/出口点、不随链位开关走），不在本元组内，恒可注册。
 SLOT_CHAIN_ORDER = ("serving", "quant", "hyperparam")
+
+# 实现切换开关词表（KERNEL 槧位化方案裁⑤）：internal＝impl A（相位机内置
+# 候选弧循环驱动，零外部进程）／agent＝impl B（spawn 外部 kernel agent 进程，
+# 走与域相同的 handoff 契约）。缺省 internal——存量注册件不带此键即原样是
+# impl A，加键不是破坏性变更。
+IMPL_VALUES = ("internal", "agent")
+DEFAULT_IMPL = "internal"
 
 # 域类型缺省租约上限（契约 §3 预算账本第 3 层「域类型上限」；秒）
 DEFAULT_LEASE_WINDOW_S = 14400
@@ -70,7 +80,14 @@ MIN_RUN_WINDOW_FLOOR_S = 600
 
 # 条目词表（fail-closed）：表外键＝契约变更，须过 schema 评审
 _ENTRY_KEYS = frozenset(
-    {"entry", "invocation", "form", "lease_window_s_default", "min_run_window_s"}
+    {
+        "entry",
+        "invocation",
+        "form",
+        "lease_window_s_default",
+        "min_run_window_s",
+        "impl",
+    }
 )
 _ENTRY_REQUIRED = ("entry", "invocation", "form")
 _ENTRY_OPTIONAL_NUM = {
@@ -89,6 +106,8 @@ class DomainEntry:
     ``form``：``propositional``／``leased``（分型开关，决定 resource_grant）。
     ``lease_window_s_default``／``min_run_window_s``：域类型缺省（预算账本
     第 3/4 层输入；缺省取模块常量）。
+    ``impl``：``internal``（缺省）／``agent``——仅 KERNEL 槧位消费（域槽位
+    恒走外部进程、无「内置」形态，该键在域条目上在场也合法但不被读取）。
     """
 
     slot: str
@@ -97,6 +116,7 @@ class DomainEntry:
     form: str
     lease_window_s_default: int = DEFAULT_LEASE_WINDOW_S
     min_run_window_s: int = DEFAULT_MIN_RUN_WINDOW_S
+    impl: str = DEFAULT_IMPL
 
 
 @dataclass(frozen=True)
@@ -195,8 +215,9 @@ def _validate_entry(
             )
         )
         return
-    if slot not in SLOT_CHAIN_ORDER:
+    if slot not in SLOT_CHAIN_ORDER and slot != pm.KERNEL_SLOT_KEY:
         # 词表在、链位未开（链＝serving→quant→hyperparam，S4a-7 起）。
+        # kernel 不是链成员（入口/出口点，不随链位开关走）——恒可注册，不走此闸。
         # 具名拒绝而非静默忽略：静默＝操作者以为接上了、机器永不调它。
         errors.append(
             FieldError(
@@ -223,7 +244,7 @@ def _validate_entry(
                 where,
                 f"{slot}.{key}",
                 "不在条目词表内（注册清单不挂 mapper：entry/invocation/form/"
-                "lease_window_s_default/min_run_window_s 之外加键是契约变更）",
+                "lease_window_s_default/min_run_window_s/impl 之外加键是契约变更）",
             )
         )
 
@@ -276,6 +297,16 @@ def _validate_entry(
             )
         )
 
+    impl = payload.get("impl", DEFAULT_IMPL)
+    if impl not in IMPL_VALUES:
+        errors.append(
+            FieldError(
+                where,
+                f"{slot}.impl",
+                f"应为封闭词表 {list(IMPL_VALUES)} 之一（实现切换开关），实际为 {impl!r}",
+            )
+        )
+
     optional: dict[str, int] = {}
     for key, (low, _high) in _ENTRY_OPTIONAL_NUM.items():
         if key not in payload:
@@ -306,4 +337,5 @@ def _validate_entry(
             min_run_window_s=optional.get(
                 "min_run_window_s", DEFAULT_MIN_RUN_WINDOW_S
             ),
+            impl=impl,
         )

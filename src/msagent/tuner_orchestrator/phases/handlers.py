@@ -262,6 +262,10 @@ def plan_tasks(context: PlanContext) -> list[Task]:
     入：``context`` 规划上下文。
     出：待派发的任务列表；空列表表示本阶段无可派之事，交由出口谓词判断去留。
     """
+    if context.phase == pm.E_PRIME_REPROFILE and context.inputs.get(
+        "kernel_impl_agent"
+    ):
+        return _kernel_agent_plan(context)
     handler = _HANDLERS.get(context.phase)
     if handler is None:
         return []
@@ -1694,6 +1698,75 @@ def _e2e_mfu_tasks(context: PlanContext) -> list[Task]:
             )
         ]
     return []
+
+
+# ---------------------------------------------------------------- KERNEL impl=agent
+
+
+def _kernel_agent_plan(context: PlanContext) -> list[Task]:
+    """KERNEL impl=agent：E_PRIME_REPROFILE 驻留态下派 ``domain.spawn``／
+    ``domain.collect``（``slot=kernel``，复用域执行器——两者域无关）。
+
+    恰一发车一收账，无提案迭代（``domain_machine`` 的多提案循环对 KERNEL
+    不适用：契约恰一支 Best 提案，产出直喂 ``_kernel_agent_decide``，
+    1112 设计档 §3.2「候选级 keep/rollback 全在单元内」）。
+    """
+    inputs = context.inputs
+    if inputs.get("kernel_agent_result") is not None:
+        return []  # 交卷毕——出口判定节点消化，规划器无可派
+    from msagent.tuner_orchestrator.domains import registry as dreg
+
+    run_dir = context.store.run_dir
+    registry, errors = dreg.load_domain_plugins(run_dir)
+    if errors or registry is None:
+        return []  # 注册面失活——相位层 BLOCKED 停车（域接手谓词对应物）接管
+    entry = registry.entry_for(pm.KERNEL_SLOT_KEY)
+    if entry is None:
+        return []
+    attempt = 1
+    if context.done_with("domain.spawn", {"spawn_attempt": attempt}):
+        return [
+            context.task(
+                "domain.collect",
+                {
+                    "slot": pm.KERNEL_SLOT_KEY,
+                    "macro_cycle": int(inputs.get("kernel_agent_macro_cycle") or 0),
+                    "round_no": int(inputs.get("kernel_agent_invocation_no") or 0),
+                    "registry_form": entry.form,
+                    "spawn_attempt": attempt,
+                },
+                side_effects=["domain_lease"],
+            )
+        ]
+    brief = inputs.get("kernel_agent_brief")
+    if not isinstance(brief, dict):
+        return []
+    lease_window_s = dm.lease_window_for(
+        inputs.get("remaining_budget_s"), entry.lease_window_s_default
+    )
+    params: dict[str, Any] = {
+        "slot": pm.KERNEL_SLOT_KEY,
+        "macro_cycle": int(inputs.get("kernel_agent_macro_cycle") or 0),
+        "round_no": int(inputs.get("kernel_agent_invocation_no") or 0),
+        "form": entry.form,
+        "invocation": list(entry.invocation),
+        "lease_window_s": lease_window_s,
+        "min_run_window_s": int(entry.min_run_window_s),
+        "spawn_attempt": attempt,
+        "brief": brief,
+    }
+    if entry.form == "leased":
+        grant = brief.get("resource_grant") or {}
+        nodes = grant.get("nodes") or []
+        params["grant_cards"] = list(nodes[0]["cards"]) if nodes else []
+    return [
+        context.task(
+            "domain.spawn",
+            params,
+            resources=["npu", "port"],
+            side_effects=["domain_lease"],
+        )
+    ]
 
 
 # ---------------------------------------------------------------- 域相位

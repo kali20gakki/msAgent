@@ -244,8 +244,23 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     # 入口重测（首入时画像刚完成、门直接放行）
     PROFILE: frozenset({E_PRIME_REPROFILE, PROFILE, CLOSE, BLOCKED}),
     # E′ 重测：入口（前序域/上轮改动在场）＋候选循环（keep 落地热点即变）
-    # 两触发；是否/何时重测＝本阶段谓词自决。自环：交付件缺失时同口径重采
-    E_PRIME_REPROFILE: frozenset({F_DISTILL, E_PRIME_REPROFILE, CLOSE, BLOCKED}),
+    # 两触发；是否/何时重测＝本阶段谓词自决。自环：交付件缺失时同口径重采。
+    # impl=agent 占位本相位全程驻留（entry/drive/exit 三件边界面）——外部
+    # kernel agent 的恰一次 result 直接判出 close／域接手／reloop，不经
+    # F_DISTILL..DECIDE 内层链（单元内环自维护 Best，脊柱不 redeploy/
+    # rollback）；impl A 的判定函数从不产出这三个目标，表位仅对 impl=agent
+    # 的决策节点开放。
+    E_PRIME_REPROFILE: frozenset(
+        {
+            F_DISTILL,
+            E_PRIME_REPROFILE,
+            DOMAIN_SERVING,
+            DOMAIN_QUANT,
+            DOMAIN_HYPERPARAM,
+            CLOSE,
+            BLOCKED,
+        }
+    ),
     # F 蒸馏：热点蒸馏为域中立共享先验（tick 头维持钩执行，轻量/全量两档），
     # 出口不设门
     F_DISTILL: frozenset({G_PLAN, CLOSE, BLOCKED}),

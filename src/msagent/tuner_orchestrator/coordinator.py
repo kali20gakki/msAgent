@@ -746,7 +746,13 @@ class Coordinator:
         status_detail）。出：无。落盘＋``kernel_result_materialized`` 事件；
         物化失败＝事件里如实记（出口已定，不为接口件翻案——诊断面事件
         呈报，外层谓词的在场判据随后续件接读盘面事实）。
+
+        **impl=agent 跳过**：kernel_result.json 已由外部 agent 自己交卷
+        物化（本钩是 impl A 专属的 adapter——内部终态→契约 result；impl B
+        没有「内部终态」可映射，代写即覆写外部agent 的真卷）。
         """
+        if self._kernel_impl_is_agent():
+            return
         from msagent.tuner_orchestrator.domains import kernel_slot
 
         try:
@@ -1502,6 +1508,15 @@ class Coordinator:
         from msagent.tuner_orchestrator.domains import registry as dreg
 
         return dreg.load_domain_plugins(self.run_dir)
+
+    def _kernel_impl_is_agent(self) -> bool:
+        """出：KERNEL 槧位注册件是否选了 impl=agent（缺注册件/不合法/缺省
+        internal 皆为 False——impl A 的 tick 循环零触碰是缺省态）。"""
+        registry, errors = self._domain_registry()
+        if registry is None or errors:
+            return False
+        entry = registry.entry_for(pm.KERNEL_SLOT_KEY)
+        return entry is not None and entry.impl == "agent"
 
     def _domain_routing_keys(self) -> dict[str, Any] | None:
         """出：G_PLAN/DECIDE 的域接手路由三键；注册件缺席＝None（不注入）。
@@ -3020,6 +3035,31 @@ class Coordinator:
             routing = self._domain_routing_keys()
             if routing is not None:
                 extra.update(routing)
+        if phase == pm.E_PRIME_REPROFILE:
+            # KERNEL impl=agent 占位本相位全程驻留（entry/drive/exit 三件
+            # 边界面）——外部 kernel agent 的 result 驱动判定，而非画像
+            # 交付件；impl A（缺省）零额外注入，_e_prime_reprofile 走原判定。
+            is_agent = self._kernel_impl_is_agent()
+            extra["kernel_impl_agent"] = is_agent
+            if is_agent:
+                from msagent.tuner_orchestrator.domains import brief as dbrief
+                from msagent.tuner_orchestrator.domains import kernel_slot
+
+                invocation_no = self._slot_invocation_count(pm.KERNEL_SLOT_KEY)
+                workspace = dbrief.kernel_round_dir(
+                    self.run_dir, self.machine.state.macro_cycle, invocation_no
+                )
+                extra["kernel_agent_macro_cycle"] = self.machine.state.macro_cycle
+                extra["kernel_agent_invocation_no"] = invocation_no
+                extra["kernel_agent_brief"] = self._json_or_none(
+                    workspace / "kernel_brief.json"
+                )
+                extra["kernel_agent_result"] = self._json_or_none(
+                    workspace / kernel_slot.KERNEL_RESULT_NAME
+                )
+                routing = self._domain_routing_keys()
+                if routing is not None:
+                    extra.update(routing)
         if phase in handlers.MIXED_PHASES:
             # **只并入规划器要用的那几项，不并子状态机的门禁字段。**
             # 两者对同一个判断（如 comparison_present）各有一份来源：阶段级 OT 门禁

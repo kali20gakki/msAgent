@@ -111,6 +111,14 @@ COORDINATOR_INJECTED = {
     # state/domain-r{N}.json 读出。谓词侧消费：子状态未到 CONTROL 恒 None
     # （「派什么」归子状态机派发表、相位层不越权）
     "domain_state",
+    # KERNEL impl=agent（P0）：coordinator._freeze 对 E_PRIME_REPROFILE 注入
+    # ——kernel_impl_agent 读注册件 impl 键（Coordinator._kernel_impl_is_agent）；
+    # kernel_agent_result 读本次调用工作区的 kernel_result.json（外部 agent
+    # 的恰一次交卷，None＝尚未交卷）。谓词侧消费：_e_prime_reprofile 按
+    # kernel_impl_agent 分派 _kernel_agent_decide，后者读 kernel_agent_result
+    # 判 close／域接手／reloop
+    "kernel_impl_agent",
+    "kernel_agent_result",
 }
 
 

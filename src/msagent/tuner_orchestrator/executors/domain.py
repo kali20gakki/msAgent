@@ -1,6 +1,9 @@
 """域代理的调起与回收执行器（SB2-3：契约 §3.1 调用与回收工程纪律）。
 
 **定位**：``domain.spawn``／``domain.collect`` 两个确定性动作——域轮的进程面。
+两动作的派发面域无关（卡在 ``slot`` 参数上，KERNEL 槧位 impl=agent 形态
+原样复用同一对执行器，差异仅 collect 的工作区解析按 slot 分叉——详见
+``collect`` 内分支）。
 brief 的装配（:mod:`~msagent.tuner_orchestrator.domains.brief`）与回账验账
 （:mod:`~msagent.tuner_orchestrator.domains.verify`）是纯函数面；本模块把它们
 接到真实进程上：
@@ -71,7 +74,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Sequence
 
-from msagent.tuner_orchestrator.domains.brief import domain_round_dir
+from msagent.tuner_orchestrator.domains.brief import domain_round_dir, kernel_round_dir
 from msagent.tuner_orchestrator.domains.handoff import validate_domain_brief
 from msagent.tuner_orchestrator.domains.registry import (
     BRIEF_PLACEHOLDER,
@@ -87,6 +90,7 @@ from msagent.tuner_orchestrator.executors.base import (
     failed,
     succeeded,
 )
+from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.state.health import parse_npu_smi
 from msagent.tuner_orchestrator.state.reconcile import _pid_alive
 from msagent.tuner_orchestrator.tasks.model import RunnerContext, TaskResult
@@ -752,7 +756,11 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "缺少 slot——收账要知道收到哪个域轮；派发参数带上 slot 后重派",
             ERROR_CONTRACT,
         )
-    workspace = domain_round_dir(Path(deps.run_dir), slot, macro_cycle, round_no)
+    workspace = (
+        kernel_round_dir(Path(deps.run_dir), macro_cycle, round_no)
+        if slot == pm.KERNEL_SLOT_KEY
+        else domain_round_dir(Path(deps.run_dir), slot, macro_cycle, round_no)
+    )
 
     brief_path = workspace / BRIEF_FILE_NAME
     try:

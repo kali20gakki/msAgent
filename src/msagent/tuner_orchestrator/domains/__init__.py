@@ -47,5 +47,7 @@ __all__ = [
 ]
 
 # 域槽位词表：注册清单/相位机/brief 三面的公共键控位（声明先于使用，接口才不漂移）。
-# hyperparam 随 S4a-7 开放（1112 档 §8.2、v1.2 §0.2 域序）。
-DOMAIN_SLOT_NAMES = ("framework", "serving", "quant", "hyperparam")
+# hyperparam 随 S4a-7 开放（1112 档 §8.2、v1.2 §0.2 域序）。kernel 不是域链
+# 成员（不随 serving→quant→hyperparam 链位开关走），词表内但在
+# registry._validate_entry 另开独立校验分支。
+DOMAIN_SLOT_NAMES = ("framework", "serving", "quant", "hyperparam", "kernel")
