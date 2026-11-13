@@ -1427,9 +1427,9 @@ def test_hardware_limit_evidence_reaches_the_stop_criterion_state(tmp_path):
 def attribution_run(tmp_path: Path):
     """出：``(run_dir, deps)``——干净起点，没有 hotspots.json。
 
-    **干净起点才是真实流程的起点**：第一轮进 ATTRIBUTION 时候选池当然不存在。
-    真机前四次尝试都没验到这一步，第四次还因为投了一份残缺产物把"候选池不可读"
-    这条路径绕过去了——夹具不保真不只浪费一次调起，它还能掩盖缺陷一整轮。
+    **干净起点才是真实流程的起点**：第一轮进 G_PLAN 时候选池当然不存在——
+    夹具若预摆产物，「候选池不可读」这条路径就被绕过去了。夹具不保真不只
+    浪费一次调起，它还能掩盖缺陷一整轮。
     """
     from msagent.tuner_orchestrator.executors.base import ExecutorDeps
 
@@ -1460,8 +1460,8 @@ JUDGMENT = {
 def test_analyze_creates_the_candidate_pool_from_nothing(tmp_path):
     """``analyze`` 要能从零建出候选池——此前它只写审计用的 plan，池子没有产出方。
 
-    真机表现：``analyze`` 成功，而 ``locate``/``select`` 双双报"候选池不可读"，
-    ATTRIBUTION 在真实起点上走不通。
+    ``analyze`` 成功而 ``locate``/``select`` 双双报"候选池不可读"，
+    G_PLAN 在真实起点上就走不通。
     """
     from msagent.tuner_orchestrator.executors import proposal
 
@@ -1526,7 +1526,7 @@ def test_three_steps_compose_into_a_gate_passing_pool(tmp_path):
     # 选中要带 dsl：选中即承诺用哪条工具链
     assert run_proposal(proposal.select, run_dir, deps, {"op": OP, "dsl": "triton"}).ok
 
-    inputs = freeze_predicate_inputs(run_dir, pm.ATTRIBUTION, 1)
+    inputs = freeze_predicate_inputs(run_dir, pm.G_PLAN, 1)
     assert inputs["hotspots_present"] and inputs["hotspots_schema_ok"]
     assert inputs["candidates_selected"]
     assert inputs["selected_has_source_path"]
@@ -1770,11 +1770,11 @@ def test_select_rejects_a_source_outside_the_vocabulary(tmp_path):
 def test_select_refuses_an_op_banned_by_the_readmission_archive(tmp_path):
     """AT-4 准入禁令的提案期镜像：判死算子写不进 selected。
 
-    真机 1.95 ATTRIBUTION round-2 实锤：agent 重选了上一轮 reject_declared_negative
-    判死的算子，select 写盘成功、任务 succeeded，随后被 phase 门拦下转
-    next_candidate 自环——自环不写盘面、agent 已收工，状态机 1.1s/tick 空转
-    数百下。写盘前拦下把整轮级空转换成会话内可自纠的失败（文案带拒因与换选
-    指路）；豁免口径与 freeze 走同一个单源函数。
+    agent 重选上一轮 reject_declared_negative 判死的算子时，select 写盘成功、
+    任务 succeeded，随后被 phase 门拦下转 next_candidate 自环——自环不写盘面、
+    agent 已收工，状态机 1.1s/tick 空转数百下。写盘前拦下把整轮级空转换成
+    会话内可自纠的失败（文案带拒因与换选指路）；豁免口径与 freeze 走同一个
+    单源函数。
     """
     from msagent.tuner_orchestrator.executors import proposal
 

@@ -102,10 +102,21 @@ class FakeScripts:
         output_path: Path | None = None,
         **kw: Any,
     ) -> ScriptResult:
-        """出：:class:`ScriptResult`；未预设行为的脚本按成功且无产物处理。"""
+        """出：:class:`ScriptResult`；未预设行为的脚本按成功且无产物处理。
+
+        例外：``check_aisbench_env.py`` 的成功面默认带 package_version——
+        真脚本总在 stdout 打 JSON 报告（含装机包版本），量具口径冻结件
+        ``bench_spec.json`` 从报告取版本钉 ``tool_version``，空 stdout 的
+        「成功」在这只脚本上不是忠实形态。
+        """
         self.calls.append(script)
         handler = self.behaviors.get(script)
         if handler is None:
+            if script == "check_aisbench_env.py":
+                report = json.dumps(
+                    {"package_version": "3.1.20260630", "problems": []}
+                )
+                return ScriptResult(0, report, "", 0.0)
             return ScriptResult(0, "", "", 0.0)
         code, out, err = handler(list(args), output_path)
         output = None
@@ -1199,13 +1210,11 @@ def test_e2e_projection_derivation_replicates_27b_round3(tmp_path):
 
 
 def test_e2e_projection_derivation_follows_escorted_candidate(tmp_path):
-    """钉 5（护送态跟随，1.95 27B round-6 现场复刻、取证件逐值复刻）：
-    保底回桌的现场处置把 selected 改写成 qualified_pending_review（防
-    ATTRIBUTION 把送审候选当活候选再调）后，「本轮算子」口径要跟着候选
-    走完 E2E 终审——只认 selected 的推算面让护送流永远凑不齐折算五参，
-    EV-4 双缺席 BLOCKED（+50.6% 候选送审、三轮复测与精度比对全走完、
-    报告卡死）。夹具复刻现场池形态：护送候选带 qualified_round/
-    qualified_speedup_pct 登记键、board 件名与两侧三轮读数取真机值。
+    """护送态跟随：保底回桌的现场处置把 selected 改写成
+    qualified_pending_review（防 G 派生把送审候选当活候选再调）后，
+    「本轮算子」口径要跟着候选走完 E2E 终审——只认 selected 的推算面
+    让护送流永远凑不齐折算五参，EV-4 双缺席 BLOCKED、报告卡死。夹具摆
+    护送池形态：护送候选带 qualified_round/qualified_speedup_pct 登记键。
     两面一起断：派发面 report.projection 五参照常装配、冻结面 present 真。
     """
     run_dir = tmp_path / "tuner-demo"
@@ -1515,11 +1524,11 @@ def test_close_stops_service(tmp_path):
 def test_handoff_phases_do_not_race_the_human_path(tmp_path):
     """交接阶段不得与人工路径抢跑。
 
-    ATTRIBUTION 仍无规划器（判断全由 AI 会话承担）；REDEPLOY 批次 5 起有了
+    G 派生无规划器（判断全由 AI 会话承担）；REDEPLOY 批次 5 起有了
     执行器通道，但**人工已回灌的产物优先**——产物在时规划为空，交 RD 门禁判定，
     执行器不得覆盖（双产出方的先后规则在规划层的第一道体现）。
     """
-    context = make_plan_context(tmp_path, pm.ATTRIBUTION)
+    context = make_plan_context(tmp_path, pm.G_PLAN)
     assert handlers.plan_tasks(context) == []
     context.store.close()
 
@@ -1663,13 +1672,13 @@ def test_operator_only_mode_does_not_require_profiler(tmp_path):
 
 
 def test_loop_stops_at_handoff_phase(tmp_path):
-    """推进到归因阶段入口即暂停：该阶段由 AI 会话承担，产物落回后再续跑。"""
+    """推进到 G 派生入口即暂停：该阶段由 AI 会话承担，产物落回后再续跑。"""
     coordinator = make_coordinator(tmp_path)
     try:
-        coordinator.machine.state.phase = pm.ATTRIBUTION
+        coordinator.machine.state.phase = pm.G_PLAN
         outcome = coordinator.run(max_ticks=2)
         assert outcome.stop_reason == "handoff"
-        assert outcome.handoff_phase == pm.ATTRIBUTION
+        assert outcome.handoff_phase == pm.G_PLAN
         assert "resume" in outcome.detail
     finally:
         coordinator.close()
@@ -2616,37 +2625,36 @@ def test_carried_reject_detail_prefers_effectiveness_reject_text(tmp_path):
 
 
 def test_operator_tuning_zero_gain_goes_to_next_candidate(tmp_path):
-    """正负号路由（10-30 复装）：零收益收口不再进 REDEPLOY——skill L0「净
-    收益 ≤ 0 本轮不合入、记 aborted(candidate)、转次候选、不进入 E2E 复测」。
+    """正负号路由：零收益收口不再进 REDEPLOY——「净收益 ≤ 0 本轮不合入、
+    记 aborted(candidate)、转次候选、不进入 E2E 复测」。
 
-    10-29 撤的 OT-7 是大小区间门槛，零/负收益收口此前跟着一起漏进了
-    REDEPLOY（真机 115 round-4 缺陷实例）。
+    零/负收益收口不走大小区间门槛的豁免路，与 REJECT 同构转次候选。
     """
     coordinator = make_coordinator(tmp_path)
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
         _write_hotspots(coordinator.run_dir)
         _write_tuning_result(coordinator.run_dir, op_speedup_pct=0.0)
-        # 收口侧守卫（11-04 批）：烧路径须给全「已测」机器事实（同指纹 perf 章
-        # ——零收益本就是实测数，真机 115 round-4 形）
+        # 收口侧守卫：烧路径须给全「已测」机器事实（同指纹 perf 章
+        # ——零收益本就是实测数）
         _write_perf_stamp(coordinator.run_dir, speedup_pct=0.0)
-        outcome = coordinator.run(max_ticks=2)
-        assert outcome.phase == pm.ATTRIBUTION
+        outcome = coordinator.run(max_ticks=3)
+        assert outcome.phase == pm.G_PLAN
         assert outcome.stop_reason == "handoff"
     finally:
         coordinator.close()
 
 
-# ------------------------------------------- 换候选即换轮与对踢熔断（#32）
+# ------------------------------------------- 换候选即换轮与对踢熔断
 
 
 def test_ot_reject_opens_new_round_and_carries_candidates(tmp_path):
-    """真机 #32 的形状：拒绝回流时换轮，并把候选账本结转进新轮。
+    """拒绝回流时换轮，并把候选账本结转进新轮。
 
-    修前轮号不动，旧 tuning_result 顶着 OT 的门、selected 顶着 AT 的门，
-    两个阶段每 tick 互踢一次（真机 286 次、零任务执行）。修后同一次迁移
-    递增轮号并结转候选池：选中者标 exhausted 附拒因，pending 原样照搬
-    （locate 补过的定位结论一并带过去，次候选不必重定位），旧轮留档不动。
+    旧 tuning_result 顶着 OT 的门、selected 顶着归因的门时，两个阶段
+    每 tick 互踢一次、零任务执行；同一次迁移递增轮号并结转候选池：
+    选中者标 exhausted 附拒因，pending 原样照搬（locate 补过的定位结论
+    一并带过去，次候选不必重定位），旧轮留档不动。
     """
     coordinator = make_coordinator(tmp_path)
     try:
@@ -2658,7 +2666,7 @@ def test_ot_reject_opens_new_round_and_carries_candidates(tmp_path):
         _write_critic(coordinator.run_dir, verdict="reject")
         _write_perf_stamp(coordinator.run_dir)
         coordinator.tick()
-        assert coordinator.machine.phase == pm.ATTRIBUTION
+        assert coordinator.machine.phase == pm.F_DISTILL
         assert coordinator.machine.round_no == 2
         # 结转后的新轮候选池：选中者已标 exhausted 并附"哪轮、为何"
         carried = json.loads(
@@ -2689,28 +2697,29 @@ def test_ot_reject_opens_new_round_and_carries_candidates(tmp_path):
 def test_carried_pool_does_not_reselect_the_rejected_candidate(tmp_path):
     """换轮后的下一 tick 不再立即 candidate_selected——乒乓的另一半也拆掉。
 
-    修前 AT 读到的还是旧轮的池（selected 还顶着 AT-3），门禁全绿立刻回流
-    OT；修后新轮的池里没有 selected，AT 判"仍在归因"停在交接点等会话。
+    新轮的池里没有 selected，G 派生判「仍在归因」停在交接点等会话，
+    而不是读旧轮的池门禁全绿立刻回流 OT。
     """
     coordinator = make_coordinator(tmp_path)
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
         _write_hotspots(coordinator.run_dir)
         _write_tuning_result(coordinator.run_dir, critic_verdict="reject")
-        # 收口侧守卫（11-04 批）：烧路径须给全「已测已审」机器事实——键控审面
+        # 收口侧守卫：烧路径须给全「已测已审」机器事实——键控审面
         # （critic.json；declared 申报不顶 A 面）＋同指纹 perf 章（perf_measured）
         _write_critic(coordinator.run_dir, verdict="reject")
         _write_perf_stamp(coordinator.run_dir)
         coordinator.tick()  # 拒绝 → 换轮结转
-        outcome = coordinator.tick()
-        assert coordinator.machine.phase == pm.ATTRIBUTION
+        coordinator.tick()  # F 蒸馏过站转 G 派生
+        outcome = coordinator.tick()  # G 判「仍在归因」停交接等会话
+        assert coordinator.machine.phase == pm.G_PLAN
         assert coordinator.machine.round_no == 2
         assert outcome.stop_reason == "handoff"
     finally:
         coordinator.close()
 
 
-def test_all_candidates_rejected_lets_attribution_report_exhaustion(tmp_path):
+def test_all_candidates_rejected_lets_g_plan_report_exhaustion(tmp_path):
     """结转后 pending=0：CANDIDATES_EXHAUSTED 直接交 DECIDE，不起会话等选。"""
     coordinator = make_coordinator(tmp_path)
     try:
@@ -2735,7 +2744,8 @@ def test_all_candidates_rejected_lets_attribution_report_exhaustion(tmp_path):
         _write_critic(coordinator.run_dir, verdict="reject")
         _write_perf_stamp(coordinator.run_dir)
         coordinator.tick()  # 拒绝 → 换轮结转（池里只剩 exhausted，pending=0）
-        coordinator.tick()  # AT 判耗尽 → DECIDE
+        coordinator.tick()  # F 蒸馏过站转 G 派生
+        coordinator.tick()  # G 判耗尽 → DECIDE
         assert coordinator.machine.phase == pm.DECIDE
         entry = coordinator.machine.state.history[-1]
         assert entry["reason"] == pm.ExitReason.CANDIDATES_EXHAUSTED
@@ -2744,7 +2754,7 @@ def test_all_candidates_rejected_lets_attribution_report_exhaustion(tmp_path):
 
 
 def test_non_positive_reject_carries_candidates_too(tmp_path):
-    """正负号路由（10-30 复装）的拒也结转候选账本：REJECT_NON_POSITIVE 不在
+    """正负号路由的拒也结转候选账本：REJECT_NON_POSITIVE 不在
     触发元组的话，拒后账本不落新轮，下轮 agent 从头归因可能重选刚被拒的
     候选、再测一轮负收益。"""
     coordinator = make_coordinator(tmp_path)
@@ -2752,11 +2762,11 @@ def test_non_positive_reject_carries_candidates_too(tmp_path):
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
         _write_hotspots(coordinator.run_dir)
         _write_tuning_result(coordinator.run_dir, op_speedup_pct=-1.713)
-        # 收口侧守卫（11-04 批）：烧路径须给全「已测」机器事实（同指纹 perf 章
-        # ——负收益本就是实测数，真机 115 round-4 形）
+        # 收口侧守卫：烧路径须给全「已测」机器事实（同指纹 perf 章
+        # ——负收益本就是实测数）
         _write_perf_stamp(coordinator.run_dir, speedup_pct=-1.713)
         coordinator.tick()  # 净收益 ≤ 0 → 拒 → 换轮结转
-        assert coordinator.machine.phase == pm.ATTRIBUTION
+        assert coordinator.machine.phase == pm.F_DISTILL
         assert coordinator.machine.round_no == 2
         carried = json.loads(
             (coordinator.run_dir / "round-2" / "hotspots.json").read_text("utf-8")
@@ -2772,16 +2782,15 @@ def test_non_positive_reject_carries_candidates_too(tmp_path):
 
 
 def test_declared_negative_close_carries_candidates_too(tmp_path):
-    """判弃即收口（B①）的拒也结转候选账本：REJECT_DECLARED_NEGATIVE 不在
+    """判弃即收口的拒也结转候选账本：REJECT_DECLARED_NEGATIVE 不在
     触发元组的话，⑥e 如实申报负收益被判弃的候选不落新轮，下轮 agent 从头
-    归因可能重选刚判弃的候选、再测一轮负收益（27B round-1 停泊案的同族）。"""
+    归因可能重选刚判弃的候选、再测一轮负收益。"""
     coordinator = make_coordinator(tmp_path)
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
         _write_hotspots(coordinator.run_dir)
         # ⑥e 如实申报：declared_negative=true、负收益、终稿 converged=true
-        # （11-06 分家：申报与工作态两个字段各归其位）——子状态机已判弃
-        # （REJECT 终态）
+        # （申报与工作态两个字段各归其位）——子状态机已判弃（REJECT 终态）
         _write_tuning_result(
             coordinator.run_dir, declared_negative=True, op_speedup_pct=-0.034
         )
@@ -2793,9 +2802,8 @@ def test_declared_negative_close_carries_candidates_too(tmp_path):
             ),
             encoding="utf-8",
         )
-        # 合规交卷已过登记（serial 6 自纠后的形态）：SUBMIT_RESULT 申报落事件
-        # 流——A 案后 present＝写盘∧登记，⑥e 收口的 _concluded 含登记维度，
-        # 直写未登记＝仍在迭代不收口（对照面＝op_wiring 的 serial 5 用例）
+        # 合规交卷已过登记：SUBMIT_RESULT 申报落事件流——present＝写盘∧登记，
+        # ⑥e 收口的 _concluded 含登记维度，直写未登记＝仍在迭代不收口
         coordinator.store.append_event(
             "intent_product_submitted",
             {
@@ -2808,7 +2816,7 @@ def test_declared_negative_close_carries_candidates_too(tmp_path):
             round_no=1,
         )
         coordinator.tick()  # 判弃即收口 → 拒 → 换轮结转
-        assert coordinator.machine.phase == pm.ATTRIBUTION
+        assert coordinator.machine.phase == pm.F_DISTILL
         assert coordinator.machine.round_no == 2
         carried = json.loads(
             (coordinator.run_dir / "round-2" / "hotspots.json").read_text("utf-8")
@@ -2909,11 +2917,11 @@ def test_critic_reject_archives_rejected_op(tmp_path):
 
 def test_readmission_ban_redirects_reselected_candidate(tmp_path):
     """禁令全链：critic 拒后 agent 把刚被拒的候选重新选成 selected →
-    freeze 从拒证档案算出 AT-4 不过 → 归因阶段自环换候选（交接带命中名单），
+    freeze 从拒证档案算出 AT-4 不过 → G 派生自环换候选（交接带命中名单），
     不进算子调优——非干涸邻轮重选不再烧一轮。
 
     池里 demo_op 明明标着 exhausted，agent 整池重写时把它捞回来——单靠
-    池条目状态拦不住「重写覆盖」（真机重提名同款），故禁令判据在档案不在池。
+    池条目状态拦不住「重写覆盖」，故禁令判据在档案不在池。
     """
     coordinator = make_coordinator(tmp_path)
     try:
@@ -2925,7 +2933,7 @@ def test_readmission_ban_redirects_reselected_candidate(tmp_path):
         _write_critic(coordinator.run_dir, verdict="reject")
         _write_perf_stamp(coordinator.run_dir)
         coordinator.tick()  # 拒 → 换轮结转，demo_op 拒证入档
-        assert coordinator.machine.phase == pm.ATTRIBUTION
+        assert coordinator.machine.phase == pm.F_DISTILL
         # agent 重新归因后把刚被拒的 demo_op 又选了回来（整池重写）。结转已把
         # round-2/hotspots.json 登记进产物账，合规重写须走登记面（SUBMIT_RESULT
         # 提交即刷新摘要）——盘上直写不刷登记正是 #31 越轨改写门的靶面
@@ -2957,15 +2965,16 @@ def test_readmission_ban_redirects_reselected_candidate(tmp_path):
             type_="hotspots",
             round_no=2,
         )
+        coordinator.tick()  # F 蒸馏过站转 G 派生
         outcome = coordinator.tick()
-        # 禁令命中 → ATTRIBUTION 自环换候选，停回交接等新选择
-        assert coordinator.machine.phase == pm.ATTRIBUTION
+        # 禁令命中 → G 派生自环换候选，停回交接等新选择
+        assert coordinator.machine.phase == pm.G_PLAN
         assert coordinator.machine.round_no == 2
-        assert outcome.transition == "ATTRIBUTION → ATTRIBUTION"
+        assert outcome.transition == "G_PLAN → G_PLAN"
         entry = coordinator.machine.state.history[-1]
         assert entry["reason"] == pm.ExitReason.NEXT_CANDIDATE
         frozen = coordinator._freeze(
-            pm.ATTRIBUTION, coordinator.machine.round_no
+            pm.G_PLAN, coordinator.machine.round_no
         )
         assert frozen["readmission_banned"] == ["demo_op"]
         assert frozen["readmission_ok"] is False
@@ -3019,22 +3028,23 @@ def test_readmission_env_or_build_rejection_can_be_reselected(tmp_path):
             type_="hotspots",
             round_no=2,
         )
-        outcome = coordinator.tick()
+        coordinator.tick()  # F 蒸馏过站转 G 派生
+        outcome = coordinator.tick()  # 豁免拒因：重选放行 → 算子调优
         assert coordinator.machine.phase == pm.OPERATOR_TUNING
         assert coordinator.machine.round_no == 2
-        assert outcome.transition == "ATTRIBUTION → OPERATOR_TUNING"
+        assert outcome.transition == "G_PLAN → OPERATOR_TUNING"
     finally:
         coordinator.close()
 
 
-# ------------------------------------- 2a 杠下不丢档（10-30 拍板）
+# ------------------------------------- 2a 杠下不丢档
 
 
 def _below_threshold_decision() -> pm.Decision:
-    """出：会话按 skill L0 申报的杠下拒形态判定——predicates 不产此 reason，
-    它是 OT 会话「收益不达杠」的申报出口（1.95 serial 28 同款）。"""
+    """出：会话申报的杠下拒形态判定——predicates 不产此 reason，
+    它是 OT 会话「收益不达杠」的申报出口。"""
     return pm.Decision(
-        target=pm.ATTRIBUTION,
+        target=pm.F_DISTILL,
         reason=pm.ExitReason.REJECT_BELOW_THRESHOLD,
         detail="实测收益低于门槛，转次候选",
     )
@@ -3184,7 +3194,7 @@ def test_below_threshold_archive_keeps_reading_facts(tmp_path):
 def test_below_threshold_reject_can_be_reselected(tmp_path):
     """杠下复活全链：AT-4 读面豁免 below_threshold——重选不判
     NEXT_CANDIDATE，照常进算子调优（与 env_or_build 例外同格；critic/
-    non_positive 判死类仍禁，见 ③ 的禁令用例）。"""
+    non_positive 判死类仍禁，见禁令用例）。"""
     coordinator = make_coordinator(tmp_path)
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
@@ -3195,9 +3205,9 @@ def test_below_threshold_reject_can_be_reselected(tmp_path):
             _below_threshold_decision(),
             pm.OPERATOR_TUNING,
         )
-        assert coordinator.machine.phase == pm.ATTRIBUTION
-        # 基线漂移定谳后的正当复活：agent 重新归因把刚杠下的 demo_op 又选了
-        # 回来（整池重写走登记面，同 ③ 的重选用例）
+        assert coordinator.machine.phase == pm.F_DISTILL
+        # 基线漂移后的正当复活：agent 重新归因把刚杠下的 demo_op 又选了
+        # 回来（整池重写走登记面）
         coordinator.artifacts.write_json(
             "round-2/hotspots.json",
             {
@@ -3226,18 +3236,18 @@ def test_below_threshold_reject_can_be_reselected(tmp_path):
             type_="hotspots",
             round_no=2,
         )
-        outcome = coordinator.tick()
+        coordinator.tick()  # F 蒸馏过站转 G 派生
+        outcome = coordinator.tick()  # 豁免拒因：重选放行 → 算子调优
         assert coordinator.machine.phase == pm.OPERATOR_TUNING
         assert coordinator.machine.round_no == 2
-        assert outcome.transition == "ATTRIBUTION → OPERATOR_TUNING"
+        assert outcome.transition == "G_PLAN → OPERATOR_TUNING"
     finally:
         coordinator.close()
 
 
 def test_critic_reject_still_burns_when_below_threshold_exempt(tmp_path):
     """豁免面不外溢：同池里杠下候选降级可复活，critic 否决的照旧 exhausted
-    ＋禁令——两类拒因的处置分开（1.95 round 2 的 +8.299% 真收益被 critic
-    烧掉是判死类，禁令面正是 ③ 为它立的）。"""
+    ＋禁令——两类拒因的处置分开。"""
     coordinator = make_coordinator(tmp_path)
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
@@ -3282,17 +3292,17 @@ def test_critic_reject_still_burns_when_below_threshold_exempt(tmp_path):
             type_="hotspots",
             round_no=2,
         )
-        outcome = coordinator.tick()
-        assert coordinator.machine.phase == pm.ATTRIBUTION
-        assert outcome.transition == "ATTRIBUTION → ATTRIBUTION"
+        coordinator.tick()  # F 蒸馏过站转 G 派生
+        outcome = coordinator.tick()  # critic 判死不在豁免面：禁令照判
+        assert coordinator.machine.phase == pm.G_PLAN
+        assert outcome.transition == "G_PLAN → G_PLAN"
     finally:
         coordinator.close()
 
 
 def test_decide_freeze_injects_exhausted_entry(tmp_path):
     """池耗尽入口从机器迁移历史注入 DECIDE 冻结面：弃选链不落 round-N.json，
-    判定库无法从产物推导——运行期事实只能走 freeze 通道（10-30 拍板
-    「候选池耗尽＝整体停」）。"""
+    判定库无法从产物推导——运行期事实只能走 freeze 通道（候选池耗尽＝整体停）。"""
     coordinator = make_coordinator(tmp_path)
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
@@ -3316,7 +3326,8 @@ def test_decide_freeze_injects_exhausted_entry(tmp_path):
         _write_critic(coordinator.run_dir, verdict="reject")
         _write_perf_stamp(coordinator.run_dir)
         coordinator.tick()  # 拒 → 换轮结转，池里只剩 exhausted（pending=0）
-        coordinator.tick()  # AT 判耗尽 → DECIDE
+        coordinator.tick()  # F 蒸馏过站转 G 派生
+        coordinator.tick()  # G 判耗尽 → DECIDE
         assert coordinator.machine.phase == pm.DECIDE
         frozen = coordinator._freeze(pm.DECIDE, coordinator.machine.round_no)
         assert frozen["exhausted_entry"] is True
@@ -3331,11 +3342,11 @@ def test_decide_freeze_injects_exhausted_entry(tmp_path):
 
 
 def test_exhausted_entry_stops_the_run_cleanly(tmp_path):
-    """池干 → DECIDE 判 stop_exhausted → CLOSE 正常收工（10-30 拍板）。
+    """池干 → DECIDE 判 stop_exhausted → CLOSE 正常收工。
 
-    全弃选扫描＝零 E2E 轮＝零 round-N.json：修前 done 空只能 blocked 误报
-    「无任何已完成复测的轮」，run 停在待修盘面上；修后整体停、stop_reason
-    落档，外层重新起 run。
+    全弃选扫描＝零 E2E 轮＝零 round-N.json：若无耗尽入口，done 空只能
+    blocked 误报「无任何已完成复测的轮」；整体停、stop_reason 落档，
+    外层重新起 run。
     """
     coordinator = make_coordinator(tmp_path)
     try:
@@ -3360,7 +3371,8 @@ def test_exhausted_entry_stops_the_run_cleanly(tmp_path):
         _write_critic(coordinator.run_dir, verdict="reject")
         _write_perf_stamp(coordinator.run_dir)
         coordinator.tick()  # 拒 → 换轮结转，pending=0
-        coordinator.tick()  # AT 判耗尽 → DECIDE
+        coordinator.tick()  # F 蒸馏过站转 G 派生
+        coordinator.tick()  # G 判耗尽 → DECIDE
         assert coordinator.machine.phase == pm.DECIDE
         # 判定库要对比锚点：干涸停也走基线完整性检查
         (coordinator.run_dir / "baseline").mkdir(exist_ok=True)
@@ -3561,11 +3573,12 @@ def test_close_survives_final_report_failure(tmp_path, monkeypatch):
 
 
 def test_pingpong_fuse_blocks_the_third_same_form_transition(tmp_path):
-    """对踢熔断（#32 兜底）：同形态且轮号未动的第 3 次迁移拦下交人工。
+    """对踢熔断：同形态且轮号未动的第 3 次迁移拦下交人工。
 
-    构造的是修前的死旋现场（286 次来回里轮号从未动过）：历史尾部已有两次
-    OT→AT(reject)，本次第 3 次——两边的门禁各自成立却互相触发，机器无法
-    自行脱身，转 BLOCKED 人工对账，而不是烧到 tick 上限。
+    历史尾部已有两次 OT↔F 蒸馏的同形态来回（轮号从未动过），本次第 3 次
+    ——两边的门禁各自成立却互相触发，机器无法自行脱身，转 BLOCKED 人工
+    对账，而不是烧到 tick 上限。迁移史为机制测试合成的两相交替，本用例
+    只测计数判据不测边合法性。
     """
     coordinator = make_coordinator(tmp_path)
     try:
@@ -3575,14 +3588,14 @@ def test_pingpong_fuse_blocks_the_third_same_form_transition(tmp_path):
             state.history.append(
                 {
                     "from": pm.OPERATOR_TUNING,
-                    "to": pm.ATTRIBUTION,
+                    "to": pm.F_DISTILL,
                     "reason": "reject_critic",
                     "round_no": 1,
                 }
             )
             state.history.append(
                 {
-                    "from": pm.ATTRIBUTION,
+                    "from": pm.F_DISTILL,
                     "to": pm.OPERATOR_TUNING,
                     "reason": "candidate_selected",
                     "round_no": 1,
@@ -3613,7 +3626,7 @@ def test_handoff_reports_schema_errors_of_tuning_result(tmp_path):
     coordinator = make_coordinator(tmp_path)
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
-        # 字段名写错（真机实测的同一类错误）：op 写成 name
+        # 字段名写错的常见形态：op 写成 name
         _write_tuning_result(coordinator.run_dir)
         path = coordinator.run_dir / "round-1" / "tuning" / "tuning_result.json"
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -4397,10 +4410,11 @@ class FakeRunner:
 
 
 def agent_coordinator(tmp_path, runner, *, auto: bool = True, **extra):
-    """出：开了（或没开）自动调起的协调器，停在 ATTRIBUTION。"""
+    """出：开了（或没开）自动调起的协调器，停在 G 派生（判断座；测 F 蒸馏
+    tick 头的用例自行置位 F_DISTILL）。"""
     params = {"auto_agent": auto, "agent_runner": runner, **extra}
     coordinator = make_coordinator(tmp_path, params=params)
-    coordinator.machine.state.phase = pm.ATTRIBUTION
+    coordinator.machine.state.phase = pm.G_PLAN
     return coordinator
 
 
@@ -4422,7 +4436,7 @@ def test_auto_agent_needs_both_switch_and_runner(tmp_path):
     这样"忘了关开关"和"忘了注入 runner"都不会意外起会话。
     """
     coordinator = make_coordinator(tmp_path, params={"auto_agent": True})
-    coordinator.machine.state.phase = pm.ATTRIBUTION
+    coordinator.machine.state.phase = pm.G_PLAN
     try:
         assert coordinator.run(max_ticks=2).stop_reason == "handoff"
     finally:
@@ -4430,14 +4444,13 @@ def test_auto_agent_needs_both_switch_and_runner(tmp_path):
 
 
 def test_manual_redeploy_does_not_wake_the_agent(tmp_path):
-    """manual/dry-run 回灌不调会话——交接给 AI 的活它没有工具干（115 [805] 实锤）。
+    """manual/dry-run 回灌不调会话——交接给 AI 的活它没有工具干。
 
     cann_builtin 等来源的回灌是六步人工活（编译、装包、重启、三验全是 shell
     物理活）；执行器已判 dry_run/manual_required（不写 redeploy_result.json，
     metrics 里记 ``dry_run``），而 AI 会话的工具面没有 shell/装包/服务通道——
     产物三验（全真才 effective_verified=true）超出口头推理可得，调起只会空转
-    到步限（真机 serial 1：200 步零 intent 爆 GraphRecursionError，8 分钟
-    白烧）。manual 语义的「人工」指真人：闸拦下调起，直接停泊人工接管。
+    到步限。manual 语义的「人工」指真人：闸拦下调起，直接停泊人工接管。
     """
     runner = FakeRunner()
     coordinator = agent_coordinator(tmp_path, runner)
@@ -4473,17 +4486,17 @@ def test_agent_gets_the_role_prompt_for_the_phase(tmp_path):
         coordinator.tick()
         assert runner.requests
         request = runner.requests[0]
-        assert request.role == "analyst" and request.phase == pm.ATTRIBUTION
-        assert "ATTRIBUTION" in request.prompt
+        assert request.role == "analyst" and request.phase == pm.G_PLAN
+        assert "G_PLAN" in request.prompt
     finally:
         coordinator.close()
 
 
-# ------------------------------------- E′ 共享先验的 tick 头维持（v7 S3c）
+# ------------------------------------- E′ 共享先验的 tick 头维持
 
 
 def _seed_profile_material(coordinator) -> None:
-    """出：协调器 run 的 round-1 摆一份可蒸馏的采集原料（最简真机形态）。"""
+    """出：协调器 run 的 round-1 摆一份可蒸馏的采集原料（最简形态）。"""
     output = (
         coordinator.run_dir
         / "round-1"
@@ -4502,15 +4515,17 @@ def _seed_profile_material(coordinator) -> None:
     )
 
 
-def test_attribution_tick_maintains_the_neutral_prior(tmp_path):
-    """S3c：ATTRIBUTION tick 头维持 E′ 中性文件——先于 absorb/decide/调起，
-    首 tick 落件＋记账（rel/mode/top_n 数），G 会话的提示词带先验节；
-    同指纹后续 tick 零重蒸、不刷事件流（幂等 tick 不刷账）。"""
+def test_f_distill_tick_maintains_the_neutral_prior(tmp_path):
+    """F 蒸馏 tick 头维持 E′ 中性文件——先于 absorb/decide/过站，首 tick
+    落件＋记账（rel/mode/top_n 数），G 会话的提示词带先验节；同指纹
+    重入零重蒸、不刷事件流（幂等 tick 不刷账）。"""
     runner = FakeRunner()
     coordinator = agent_coordinator(tmp_path, runner)
     try:
         _seed_profile_material(coordinator)
-        coordinator.tick()
+        coordinator.machine.state.phase = pm.F_DISTILL
+        coordinator.tick()  # F tick 头维持中性文件，过站转 G 派生
+        coordinator.tick()  # G 派生停交接、调起会话
 
         neutral = coordinator.run_dir / "hotspots_neutral.json"
         assert neutral.is_file(), "tick 头落件——G 会话调起前先验已在盘"
@@ -4518,8 +4533,8 @@ def test_attribution_tick_maintains_the_neutral_prior(tmp_path):
         assert len(events) == 1
         assert events[0]["payload"]["mode"] == "lightweight"
         assert events[0]["payload"]["top_n"] == 1
-        assert events[0]["payload"]["rel"] == "hotspots_neutral.json", "S3f 共享位"
-        assert events[0]["payload"]["site"] == "profile_tail", "S3e 座名记账"
+        assert events[0]["payload"]["rel"] == "hotspots_neutral.json", "共享位"
+        assert events[0]["payload"]["site"] == "profile_tail", "座名记账"
 
         # G 会话提示词带先验节：读数与「不是选型结论」的框同场
         assert runner.requests
@@ -4527,20 +4542,23 @@ def test_attribution_tick_maintains_the_neutral_prior(tmp_path):
         assert "E′ 共享先验" in prompt
         assert "GroupedMatmul" in prompt
 
-        # 幂等：同指纹第二 tick 不重蒸、不刷事件流
+        # 幂等：回 F 座同指纹重入不重蒸、不刷事件流
+        coordinator.machine.state.phase = pm.F_DISTILL
         coordinator.tick()
         assert len(coordinator.store.events(event_type="hotspots_neutral_distilled")) == 1
     finally:
         coordinator.close()
 
 
-def test_attribution_tick_without_material_stays_inert(tmp_path):
-    """降级契约（C4 同精神）：无采集材料的 run，E′ 维持动作零产物零事件、
-    ATTRIBUTION 交接行为与此前完全一致——缺席行仍进提示词（说缺席不静默）。"""
+def test_f_distill_tick_without_material_stays_inert(tmp_path):
+    """降级契约：无采集材料的 run，E′ 维持动作零产物零事件、G 派生交接
+    行为照常——缺席行仍进提示词（说缺席不静默）。"""
     runner = FakeRunner()
     coordinator = agent_coordinator(tmp_path, runner)
     try:
-        outcome = coordinator.tick()
+        coordinator.machine.state.phase = pm.F_DISTILL
+        coordinator.tick()  # 无材料：维持动作零产物零事件，过站转 G 派生
+        outcome = coordinator.tick()  # G 派生停交接、调起会话
         assert outcome.stop_reason == "handoff"
         assert not (coordinator.run_dir / "hotspots_neutral.json").exists()
         assert not coordinator.store.events(event_type="hotspots_neutral_distilled")
@@ -4550,10 +4568,10 @@ def test_attribution_tick_without_material_stays_inert(tmp_path):
         coordinator.close()
 
 
-def test_neutral_prior_failure_does_not_block_attribution(tmp_path, monkeypatch):
-    """fail-soft（auto_retire_failed 同款纪律）：E′ 维持动作抛异常只落
-    ``hotspots_neutral_failed`` 事件交人工，不拦 ATTRIBUTION 判定——先验是
-    共享先验不是前置门，G 步照走原料。"""
+def test_neutral_prior_failure_does_not_block_the_transition(tmp_path, monkeypatch):
+    """fail-soft：E′ 维持动作抛异常只落 ``hotspots_neutral_failed`` 事件交
+    人工，不拦 F 蒸馏过站与 G 派生交接——先验是共享先验不是前置门，G 步
+    照走原料。"""
     from msagent.tuner_orchestrator.executors import distill
 
     def _boom(*args, **kwargs):
@@ -4563,7 +4581,9 @@ def test_neutral_prior_failure_does_not_block_attribution(tmp_path, monkeypatch)
     runner = FakeRunner()
     coordinator = agent_coordinator(tmp_path, runner)
     try:
-        outcome = coordinator.tick()
+        coordinator.machine.state.phase = pm.F_DISTILL
+        coordinator.tick()  # 维持失败：落失败事件，过站照走
+        outcome = coordinator.tick()  # G 派生停交接、调起会话
         assert outcome.stop_reason == "handoff", "维持失败不拦相位"
         failed = coordinator.store.events(event_type="hotspots_neutral_failed")
         assert len(failed) == 1
@@ -4574,7 +4594,7 @@ def test_neutral_prior_failure_does_not_block_attribution(tmp_path, monkeypatch)
         coordinator.close()
 
 
-# ----------------------------------- S3d 入场谓词升全量档（E′ 端到端）
+# ----------------------------------- 入场谓词升全量档（E′ 端到端）
 
 
 def _seed_timeline_only_material(coordinator) -> None:
@@ -4646,17 +4666,19 @@ class EprimeDistillRunner(FakeRunner):
 
 
 def test_light_empty_escalates_to_the_eprime_consultation(tmp_path):
-    """S3d 入场谓词＋E′ 端到端（S3 收口门④）：轻量档解析不出算子级摘要
-    （mode=lightweight 且 top_n 空）→ 脊柱起 E′ 段 analyst 会话 → 经通道
-    提案 ``attribution.distill`` → 派发执行落盘 mode=full 中性文件（过
-    S1-6 词表门）→ 同 tick G 段在同一份先验上判读。"""
+    """入场谓词＋E′ 端到端：轻量档解析不出算子级摘要
+    （mode=lightweight 且 top_n 空）→ F tick 头起 E′ 段 analyst 会话 →
+    经通道提案 ``attribution.distill`` → 派发执行落盘 mode=full 中性文件
+    （过词表门）→ 过站后 G 段在同一份先验上判读。"""
     from msagent.tuner_orchestrator.state import schema
 
     runner = EprimeDistillRunner()
     coordinator = agent_coordinator(tmp_path, runner)
     try:
         _seed_timeline_only_material(coordinator)
-        coordinator.tick()
+        coordinator.machine.state.phase = pm.F_DISTILL
+        coordinator.tick()  # F tick 头维持：轻量零摘要起 E′ 段，过站转 G 派生
+        coordinator.tick()  # G 段停交接、在同一份先验上判读
 
         # 事件面：两段各一发、段键分家（E′ 先于 G——先验先于判断）
         invoked = coordinator.store.events(event_type="agent_invoked")
@@ -4704,7 +4726,9 @@ def test_parseable_material_skips_the_eprime_session(tmp_path):
     coordinator = agent_coordinator(tmp_path, runner)
     try:
         _seed_profile_material(coordinator)
-        coordinator.tick()
+        coordinator.machine.state.phase = pm.F_DISTILL
+        coordinator.tick()  # F tick 头维持：轻量档解析得出摘要，零升档零 E′
+        coordinator.tick()  # G 派生停交接、调起会话
         invoked = coordinator.store.events(event_type="agent_invoked")
         assert [event["payload"]["segment"] for event in invoked] == ["plan"]
     finally:
@@ -4737,7 +4761,9 @@ def test_full_tier_prior_needs_no_reconsultation(tmp_path):
                 "notes": ["方法：时间线级判读"],
             },
         )
-        coordinator.tick()
+        coordinator.machine.state.phase = pm.F_DISTILL
+        coordinator.tick()  # F tick 头维持：全量档先验指纹命中＝reuse，零重蒸零 E′
+        coordinator.tick()  # G 派生停交接、调起会话
         invoked = coordinator.store.events(event_type="agent_invoked")
         assert [event["payload"]["segment"] for event in invoked] == ["plan"]
         assert coordinator.store.events(event_type="hotspots_neutral_distilled") == []
@@ -4755,6 +4781,10 @@ def test_failed_consultation_retries_next_resume(tmp_path):
     coordinator = agent_coordinator(tmp_path, runner)
     try:
         _seed_timeline_only_material(coordinator)
+        coordinator.machine.state.phase = pm.F_DISTILL
+        coordinator.tick()  # F tick 头维持：轻量零摘要起 E′（空手），过站转 G
+        coordinator.tick()  # G 派生停交接、调起会话（空手）
+        coordinator.machine.state.phase = pm.F_DISTILL  # 会话零产出：再走一轮
         coordinator.tick()
         coordinator.tick()
         invoked = coordinator.store.events(event_type="agent_invoked")
@@ -4773,7 +4803,7 @@ def test_failed_consultation_retries_next_resume(tmp_path):
         coordinator.close()
 
 
-# ----------------- S3e 挂点 lattice：KEEP 后／轮转移前（第 2/3 处接线）
+# ----------------- 挂点：KEEP 后／轮转移前
 
 
 def _seed_keep_verdict(coordinator) -> None:
@@ -4801,7 +4831,7 @@ def _seed_keep_verdict(coordinator) -> None:
 
 
 def test_post_keep_hook_maintains_the_neutral_prior(tmp_path):
-    """S3e 挂点第 2 处（post_keep）：keep 物化当 tick 刷新中性先验——事件带
+    """post_keep 挂点：keep 物化当 tick 刷新中性先验——事件带
     site=post_keep／phase=DECIDE。挂点语义＝「keep 刚物化」而非「每个 DECIDE
     tick」：keep 已物化后的纯判定 tick（零派活）hook 不重入，同指纹零重蒸
     账不重落。keep 的 git 机械不在此验（test_keep.py 自有全链的面）——本钉
@@ -4833,8 +4863,8 @@ def test_post_keep_hook_maintains_the_neutral_prior(tmp_path):
 
 
 def test_post_keep_hook_never_escalates(tmp_path):
-    """升档权只在 ATTRIBUTION 座：post_keep 刷出轻量零摘要（mode=lightweight
-    且 top_n 空——S3d 里同形态在 ATTRIBUTION 座会起 E′ 会话）也零调起——边界
+    """升档权只在 F 蒸馏座：post_keep 刷出轻量零摘要（mode=lightweight
+    且 top_n 空——同形态在 F 蒸馏座会起 E′ 会话）也零调起——边界
     座只刷先验，升档由下一个 E′ 座接手，analyst 会话不进程序相位。"""
     runner = FakeRunner()
     coordinator = agent_coordinator(tmp_path, runner)
@@ -4874,9 +4904,10 @@ def test_post_keep_hook_stays_inert_until_keep_materializes(tmp_path):
 
 
 def test_pre_round_shift_hook_maintains_the_old_round_prior(tmp_path):
-    """S3e 挂点第 3 处（pre_round_shift）：换轮边推进前维持**旧轮**先验——事件
+    """pre_round_shift 挂点：换轮边推进前维持**旧轮**先验——事件
     site=pre_round_shift、rel 落旧轮位置，迁移照走、轮号翻页。换候选边
-    （OT→ATTRIBUTION）的新轮不走 PROFILE，共享先验是它唯一的结构先验来源。"""
+    （OT→F 蒸馏）的新轮不走 E′ 重测与 PROFILE，共享先验是它唯一的结构先验
+    来源。"""
     coordinator = make_coordinator(tmp_path)
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
@@ -4890,27 +4921,27 @@ def test_pre_round_shift_hook_maintains_the_old_round_prior(tmp_path):
         outcome = coordinator._apply_decision(  # noqa: SLF001
             TickOutcome(phase=pm.OPERATOR_TUNING, round_no=1),
             pm.Decision(
-                target=pm.ATTRIBUTION,
+                target=pm.F_DISTILL,
                 reason=pm.ExitReason.REJECT_BELOW_THRESHOLD,
             ),
             pm.OPERATOR_TUNING,
         )
-        assert outcome.transition == f"{pm.OPERATOR_TUNING} → {pm.ATTRIBUTION}"
+        assert outcome.transition == f"{pm.OPERATOR_TUNING} → {pm.F_DISTILL}"
         assert coordinator.machine.round_no == 2, "换轮边：轮号已翻页"
         distilled = coordinator.store.events(event_type="hotspots_neutral_distilled")
         assert distilled, "推进前刷了中性先验"
         assert distilled[-1]["payload"]["site"] == "pre_round_shift"
-        assert distilled[-1]["payload"]["rel"] == "hotspots_neutral.json", "S3f 共享位"
+        assert distilled[-1]["payload"]["rel"] == "hotspots_neutral.json", "共享位"
         assert distilled[-1]["phase"] == pm.OPERATOR_TUNING
     finally:
         coordinator.close()
 
 
 def test_round_shift_writes_both_ledgers_consistently(tmp_path):
-    """S3 收口门「双写一致性」钉：同一次换轮迁移两条账本并行落、分名并存
-    互不替代（S1-6 分野）——候选账本 carry 进新轮轮私有位（round-2/
-    hotspots.json，既有消费者零改动）、中性先验进 run 级共享位
-    （hotspots_neutral.json，蒸自**旧轮**材料）；旧轮两件原样留档。"""
+    """同一次换轮迁移两条账本并行落、分名并存互不替代——候选账本 carry
+    进新轮轮私有位（round-2/hotspots.json，既有消费者零改动）、中性先验进
+    run 级共享位（hotspots_neutral.json，蒸自**旧轮**材料）；旧轮两件原样
+    留档。"""
     coordinator = make_coordinator(tmp_path)
     try:
         coordinator.machine.state.phase = pm.OPERATOR_TUNING
@@ -4927,7 +4958,7 @@ def test_round_shift_writes_both_ledgers_consistently(tmp_path):
         outcome = coordinator._apply_decision(  # noqa: SLF001
             TickOutcome(phase=pm.OPERATOR_TUNING, round_no=1),
             pm.Decision(
-                target=pm.ATTRIBUTION,
+                target=pm.F_DISTILL,
                 reason=pm.ExitReason.REJECT_BELOW_THRESHOLD,
             ),
             pm.OPERATOR_TUNING,
@@ -4984,25 +5015,26 @@ def test_non_rolling_edges_do_not_maintain(tmp_path):
 
 
 def test_decide_continue_edge_maintains_before_the_shift(tmp_path):
-    """S3e 钉位 ①(c) 拓宽面 1/3：DECIDE 判卷 continue（→PROFILE、宏循环
-    边）挂轮转移前 hook——挂点在 advance 之前＝事件账取旧轮、材料基线旧轮、
-    迁移后轮号翻页。此前该边经 rolls_round 已挂，本钉守拓宽后的行为不回退
-    （谓词改道单源 hangs_pre_round_shift）。"""
+    """DECIDE 判卷 continue（→E′ 重测、宏循环边）挂轮转移前 hook——挂点在
+    advance 之前＝事件账取旧轮、材料基线旧轮、迁移后轮号翻页。本钉守该
+    行为不回退（谓词改道单源 hangs_pre_round_shift）。"""
     coordinator = make_coordinator(tmp_path)
     try:
         coordinator.machine.state.phase = pm.DECIDE
         _seed_profile_material(coordinator)
         outcome = coordinator._apply_decision(  # noqa: SLF001
             TickOutcome(phase=pm.DECIDE, round_no=1),
-            pm.Decision(target=pm.PROFILE, reason=pm.ExitReason.KEEP_CONTINUE),
+            pm.Decision(
+                target=pm.E_PRIME_REPROFILE, reason=pm.ExitReason.KEEP_CONTINUE
+            ),
             pm.DECIDE,
         )
-        assert outcome.transition == f"{pm.DECIDE} → {pm.PROFILE}"
+        assert outcome.transition == f"{pm.DECIDE} → {pm.E_PRIME_REPROFILE}"
         assert coordinator.machine.round_no == 2, "continue 边：宏循环翻页"
         distilled = coordinator.store.events(event_type="hotspots_neutral_distilled")
         assert distilled, "判卷完成推进前刷了中性先验"
         assert distilled[-1]["payload"]["site"] == "pre_round_shift"
-        assert distilled[-1]["payload"]["rel"] == "hotspots_neutral.json", "S3f 共享位"
+        assert distilled[-1]["payload"]["rel"] == "hotspots_neutral.json", "共享位"
         assert distilled[-1]["phase"] == pm.DECIDE
         assert distilled[-1]["round_no"] == 1, "材料基线取旧轮（转移前语义）"
     finally:
@@ -5010,7 +5042,7 @@ def test_decide_continue_edge_maintains_before_the_shift(tmp_path):
 
 
 def test_decide_rollback_edge_maintains_without_rolling(tmp_path):
-    """S3e 钉位 ①(c) 拓宽面 2/3：DECIDE 判卷判回退（→ROLLBACK）挂 hook——
+    """DECIDE 判卷判回退（→ROLLBACK）挂 hook——
     ROLLBACK 轮的 OT op-bench 材料是三面唯一覆盖者之一（无 keep 则 post_keep
     不点火、回退轮之后才轮到 ROLLBACK→DECIDE 重判）。回退边不翻轮号，「旧轮」
     语义天然成立；无 qualified_snapshot.json 即非 ESCORT 轮，护送终审处置
@@ -5037,7 +5069,7 @@ def test_decide_rollback_edge_maintains_without_rolling(tmp_path):
 
 
 def test_decide_close_edge_maintains_the_final_round(tmp_path):
-    """S3e 钉位 ①(c) 拓宽面 3/3：DECIDE 判卷终局（→CLOSE）挂 hook——终局轮
+    """DECIDE 判卷终局（→CLOSE）挂 hook——终局轮
     末批材料没有下一个 profile_tail 接手，不在此刷就永久搁浅（本挂点是其
     唯一覆盖者）。挂点在 advance 与收口动作（终报/停服/auto retire）之前，
     维持失败不拦收口（fail-soft 已保）。收口照走＝stop_reason=closed。"""
@@ -5237,7 +5269,7 @@ def test_runner_failure_falls_back_to_handoff(tmp_path):
 
 
 def _at4_self_loop_overrides() -> dict:
-    """出：把 ATTRIBUTION 冻结输入钉成「AT-4 禁令自环」形态的最小覆盖集。
+    """出：把 G 派生冻结输入钉成「AT-4 禁令自环」形态的最小覆盖集。
 
     AT-1/2/3/5/6/7 全真、AT-4 假 → decide 走 next_candidate 自环分支。
     """
@@ -5262,11 +5294,11 @@ def test_repeated_self_loop_parks_at_handoff_instead_of_spinning(tmp_path):
     coordinator = make_coordinator(
         tmp_path, params={"predicate_overrides": _at4_self_loop_overrides()}
     )
-    coordinator.machine.state.phase = pm.ATTRIBUTION
+    coordinator.machine.state.phase = pm.G_PLAN
     try:
         first = coordinator.tick()
         # 首次自环照常执行：阶段留在原位、历史落一条（审计有痕）
-        assert first.phase == pm.ATTRIBUTION
+        assert first.phase == pm.G_PLAN
         second = coordinator.tick()
         assert second.stop_reason == "handoff"
         assert "准入禁令" in (second.detail or "")
@@ -5274,7 +5306,7 @@ def test_repeated_self_loop_parks_at_handoff_instead_of_spinning(tmp_path):
         loops = [
             e
             for e in coordinator.machine.state.history
-            if e["from"] == pm.ATTRIBUTION and e["to"] == pm.ATTRIBUTION
+            if e["from"] == pm.G_PLAN and e["to"] == pm.G_PLAN
         ]
         assert len(loops) == 1
     finally:
@@ -5310,12 +5342,12 @@ def test_repeated_self_loop_asks_the_agent_to_reselect_and_advances(tmp_path):
     )
     try:
         first = coordinator.tick()
-        assert first.phase == pm.ATTRIBUTION  # 首次自环：apply 落账
+        assert first.phase == pm.G_PLAN  # 首次自环：apply 落账
         second = coordinator.tick()
         assert len(runner.requests) == 1  # 重入唤起了会话（不是直接 apply）
         # TickOutcome.phase 是 tick 起点快照（_apply_decision 只写 transition
         # /progressed 不回写 phase），迁移面看 transition 串
-        assert second.transition == f"{pm.ATTRIBUTION} → {pm.OPERATOR_TUNING}"
+        assert second.transition == f"{pm.G_PLAN} → {pm.OPERATOR_TUNING}"
         assert second.progressed is True  # 换选后判进算子调优
         # 池面真换了：other_op 是唯一 selected
         pool = json.loads(
@@ -5329,7 +5361,7 @@ def test_repeated_self_loop_asks_the_agent_to_reselect_and_advances(tmp_path):
         coordinator.close()
 
 
-# --------------------------------- 会话窗口的越轨写入恢复（#31 四件套之三）
+# --------------------------------- 会话窗口的越轨写入恢复
 
 # 本节用的已登记产物。放 round-1/attribution/ 下，与交接阶段的真实产物同构。
 DIRTY_REL = "round-1/attribution/comparison.md"
@@ -5547,9 +5579,9 @@ def test_agent_detail_does_not_clobber_the_reconcile_message(tmp_path):
     runner = FakeRunner(ok=False)
     coordinator = agent_coordinator(tmp_path, runner)
     try:
-        outcome = TickOutcome(phase=pm.ATTRIBUTION, round_no=1)
+        outcome = TickOutcome(phase=pm.G_PLAN, round_no=1)
         outcome.detail = "校准处置 1 个孤儿服务回收"
-        coordinator._invoke_agent(outcome, pm.ATTRIBUTION, 1)  # noqa: SLF001
+        coordinator._invoke_agent(outcome, pm.G_PLAN, 1)  # noqa: SLF001
         assert "校准处置" in outcome.detail
         assert "调起失败" in outcome.detail
     finally:
@@ -5566,9 +5598,9 @@ def test_cap_message_keeps_the_reconcile_message(tmp_path, monkeypatch):
     try:
         for _ in range(3):
             coordinator.tick()
-        outcome = TickOutcome(phase=pm.ATTRIBUTION, round_no=1)
+        outcome = TickOutcome(phase=pm.G_PLAN, round_no=1)
         outcome.detail = "校准处置 1 个过期租约释放"
-        coordinator._invoke_agent(outcome, pm.ATTRIBUTION, 1)  # noqa: SLF001
+        coordinator._invoke_agent(outcome, pm.G_PLAN, 1)  # noqa: SLF001
         assert "校准处置" in outcome.detail
         assert "不再自动调起" in outcome.detail
     finally:
@@ -5579,7 +5611,7 @@ def test_cap_message_names_the_count(tmp_path, monkeypatch):
     """上限文案要说清"已调起几次"，不能只剩"次仍未产出"。
 
     部署侧 grep 时看到的行首像被截掉一截，实测是 grep 的问题而非文案缺字；此用例把
-    完整形态钉住，以后真缺字会变红。默认不设上限（11-05 用户直令），本用例设回 3。
+    完整形态钉住，以后真缺字会变红。默认不设上限，本用例设回 3。
     """
     monkeypatch.setattr(
         "msagent.tuner_orchestrator.coordinator.MAX_AGENT_INVOCATIONS", 3
@@ -5591,7 +5623,7 @@ def test_cap_message_names_the_count(tmp_path, monkeypatch):
             coordinator.tick()
         detail = coordinator.tick().detail
         assert "已调起 agent 3 次仍未产出合规产物" in detail
-        assert detail.lstrip().startswith(pm.ATTRIBUTION)
+        assert detail.lstrip().startswith(pm.G_PLAN)
     finally:
         coordinator.close()
 
@@ -5601,8 +5633,8 @@ def test_the_cap_counts_per_phase_and_round(tmp_path, monkeypatch):
 
     防的是"同一阶段同一轮里反复 resume 烧 token 而无进展"；轮次推进或阶段
     迁移本身就是进展——进展了就不该被旧账挡住。计数的过滤面与失败计数同形
-    （phase+round_no 双键），旧轮的调起不顶新轮的账。默认不设上限（11-05
-    用户直令一次跑到底），机制保留供设回。
+    （phase+round_no 双键），旧轮的调起不顶新轮的账。默认不设上限，
+    机制保留供设回。
     """
     monkeypatch.setattr(
         "msagent.tuner_orchestrator.coordinator.MAX_AGENT_INVOCATIONS", 3
@@ -5613,14 +5645,14 @@ def test_the_cap_counts_per_phase_and_round(tmp_path, monkeypatch):
         # 同阶段同轮：烧满三发
         for _ in range(3):
             assert coordinator._invoke_agent(  # noqa: SLF001
-                TickOutcome(phase=pm.ATTRIBUTION, round_no=1), pm.ATTRIBUTION, 1
+                TickOutcome(phase=pm.G_PLAN, round_no=1), pm.G_PLAN, 1
             )
         assert not coordinator._invoke_agent(  # noqa: SLF001
-            TickOutcome(phase=pm.ATTRIBUTION, round_no=1), pm.ATTRIBUTION, 1
+            TickOutcome(phase=pm.G_PLAN, round_no=1), pm.G_PLAN, 1
         )
         # 换轮：新轮新账，照常起
         assert coordinator._invoke_agent(  # noqa: SLF001
-            TickOutcome(phase=pm.ATTRIBUTION, round_no=2), pm.ATTRIBUTION, 2
+            TickOutcome(phase=pm.G_PLAN, round_no=2), pm.G_PLAN, 2
         )
         # 换阶段：同样重新计数
         assert coordinator._invoke_agent(  # noqa: SLF001
@@ -5848,9 +5880,9 @@ def test_unblock_without_a_real_block_writes_no_boundary(tmp_path):
 def test_agent_finished_records_the_closing_message(tmp_path):
     """agent 的结束语要落进 ``agent_finished`` 事件。
 
-    不记它的代价真机付过：operator 跑了 11 步、提了 1 条 REQUEST、`ok: true`、
-    无 error 就收手，而"它为什么认为自己做完了"在全部产物里无从回答——消息列表
-    此前只被用来数长度。计数说得出做了多少，说不出它在想什么，而早停是个想法问题。
+    收工面（`ok: true`、无 error）与干净收工在事件流上长得一样，"它为什么
+    认为自己做完了"只能从结束语回答——消息列表不能只被用来数长度。计数
+    说得出做了多少，说不出它在想什么，而早停是个想法问题。
     """
     runner = FakeRunner()
     runner.last_message = "我已取得状态，没有需要我做的事。"
@@ -5865,13 +5897,13 @@ def test_agent_finished_records_the_closing_message(tmp_path):
 
 
 def test_agent_finished_records_unresolved_contract_debt(tmp_path):
-    """收口扣押·清点维度（11-04 批）：带未清 contract_violation 收工的形态可审计。
+    """收口扣押·清点维度：带未清 contract_violation 收工的形态可审计。
 
-    run #1 的 ok:true turns:262 在事件流上与干净收工长得一样（op.edit 先测后提
-    拒、恢复指令明确可执行，agent 未走 in-error 恢复即收工——四个机器事实零核对
-    直进 reject_critic）。B 面判据源＝task_done 事件流（error_class 精确匹配，
-    blocked/needs_intervention 不入账），按 (phase, round) 判定域取数入账；
-    同 kind 后续成功即清（良性对照＝op.plan 首提形式拒、重提过门）。
+    ok:true 收工在事件流上与干净收工长得一样（先测后提被拒、恢复指令明确
+    可执行，agent 未走 in-error 恢复即收工——机器事实零核对直进 reject）。
+    判据源＝task_done 事件流（error_class 精确匹配，blocked/needs_intervention
+    不入账），按 (phase, round) 判定域取数入账；同 kind 后续成功即清
+    （良性对照＝op.plan 首提形式拒、重提过门）。
     """
     runner = FakeRunner()
     coordinator = agent_coordinator(tmp_path, runner)
@@ -5885,7 +5917,7 @@ def test_agent_finished_records_unresolved_contract_debt(tmp_path):
                 "status": "failed",
                 "error_class": "contract_violation",
             },
-            phase=pm.ATTRIBUTION,
+            phase=pm.G_PLAN,
             round_no=1,
         )
         coordinator.tick()
@@ -5901,7 +5933,7 @@ def test_agent_finished_records_unresolved_contract_debt(tmp_path):
                 "status": "failed",
                 "error_class": "contract_violation",
             },
-            phase=pm.ATTRIBUTION,
+            phase=pm.G_PLAN,
             round_no=2,
         )
         coordinator.tick()
@@ -5938,7 +5970,7 @@ def test_auto_agent_without_a_runner_says_so(tmp_path):
     最难发现的那一类缺陷**。
     """
     coordinator = make_coordinator(tmp_path, params={"auto_agent": True})
-    coordinator.machine.state.phase = pm.ATTRIBUTION
+    coordinator.machine.state.phase = pm.G_PLAN
     try:
         outcome = coordinator.run(max_ticks=2)
         assert outcome.stop_reason == "handoff"
@@ -5950,10 +5982,9 @@ def test_auto_agent_without_a_runner_says_so(tmp_path):
 def test_invocation_cap_explains_itself_and_points_at_the_prompt(tmp_path, monkeypatch):
     """到达调起上限时说清是上限、说清计数会按代码版本重算、给出自己驱动的办法。
 
-    真机验出不说的后果：三次调起分别撞在三个已修掉的缺陷上，修完之后上限已满，
-    而 resume 打出的只是一份人工交接契约——**那道闸恰好挡住了唯一能证明修对了的
-    那次运行，且挡的时候不说是因为上限**。默认不设上限（11-05 用户直令），本用例
-    设回 3 钉机制语义。
+    不说的后果：修完缺陷之后上限已满，resume 打出的只是一份人工交接契约——
+    **那道闸恰好挡住了唯一能证明修对了的那次运行，且挡的时候不说是因为上限**。
+    默认不设上限，本用例设回 3 钉机制语义。
     """
     monkeypatch.setattr(
         "msagent.tuner_orchestrator.coordinator.MAX_AGENT_INVOCATIONS", 3
@@ -5965,7 +5996,7 @@ def test_invocation_cap_explains_itself_and_points_at_the_prompt(tmp_path, monke
             coordinator.store.append_event(
                 "agent_invoked",
                 {"role": "analyst"},
-                phase=pm.ATTRIBUTION,
+                phase=pm.G_PLAN,
                 round_no=1,
             )
         outcome = coordinator.run(max_ticks=2)
@@ -5982,7 +6013,7 @@ def test_invocation_cap_is_scoped_to_the_code_version(tmp_path, monkeypatch):
     """换过代码后旧的调起不计入上限——否则修了缺陷也跑不起来。
 
     这与失败计数是同一条分界语义：上限要防的是"同一份代码反复调起而毫无进展"，
-    不是"代码改过之后仍按旧账计数"。默认不设上限（11-05 用户直令），本用例设回 3。
+    不是"代码改过之后仍按旧账计数"。默认不设上限，本用例设回 3。
     """
     monkeypatch.setattr(
         "msagent.tuner_orchestrator.coordinator.MAX_AGENT_INVOCATIONS", 3
@@ -5999,13 +6030,13 @@ def test_invocation_cap_is_scoped_to_the_code_version(tmp_path, monkeypatch):
                     coordinator.run_id,
                     "2026-10-22T04:16:35+00:00",
                     "agent_invoked",
-                    pm.ATTRIBUTION,
+                    pm.G_PLAN,
                     1,
                     "{}",
                 ),
             )
         coordinator.store._conn.commit()
-        assert coordinator._agent_invocations(pm.ATTRIBUTION, 1) == 0
+        assert coordinator._agent_invocations(pm.G_PLAN, 1) == 0
         coordinator.tick()
         assert runner.requests, "旧账被赦免后应当真的起得来"
     finally:
@@ -6015,8 +6046,8 @@ def test_invocation_cap_is_scoped_to_the_code_version(tmp_path, monkeypatch):
 def test_prompt_and_coordinator_agree_on_the_invocation_count(tmp_path):
     """**同一个数只能有一个答案。**
 
-    真机验出的后果：协调器按代码版本分段算出 `attempt: 1`，而提示词渲染"第 5 次、
-    还剩 0 次"（数的是全部历史）——于是 agent 收到"这是最后一次、不要再做准备工作"，
+    协调器按代码版本分段算出 `attempt: 1`，而提示词若按全部历史渲染就会给出
+    "第 5 次、还剩 0 次"——于是 agent 收到"这是最后一次、不要再做准备工作"，
     而它实际还有两次额度。这个数会直接改变它的行为（放弃准备去硬提一条提案），
     所以不是显示问题。
 
@@ -6037,7 +6068,7 @@ def test_prompt_and_coordinator_agree_on_the_invocation_count(tmp_path):
                     coordinator.run_id,
                     "2026-10-22T04:16:35+00:00",
                     "agent_invoked",
-                    pm.ATTRIBUTION,
+                    pm.G_PLAN,
                     1,
                     "{}",
                 ),
@@ -6046,12 +6077,12 @@ def test_prompt_and_coordinator_agree_on_the_invocation_count(tmp_path):
 
         projected = project(
             coordinator.run_dir,
-            phase=pm.ATTRIBUTION,
+            phase=pm.G_PLAN,
             round_no=1,
             store=coordinator.store,
         )
         assert projected.invocations_used == coordinator._agent_invocations(
-            pm.ATTRIBUTION, 1
+            pm.G_PLAN, 1
         )
         assert projected.invocations_used == 0
     finally:
@@ -6076,7 +6107,7 @@ def test_the_previous_note_survives_a_code_change(tmp_path):
                 coordinator.run_id,
                 "2026-10-22T04:16:35+00:00",
                 "agent_finished",
-                pm.ATTRIBUTION,
+                pm.G_PLAN,
                 1,
                 json.dumps({"last_message": "驱动脚本已落盘，下次自验后提案"}),
             ),
@@ -6084,7 +6115,7 @@ def test_the_previous_note_survives_a_code_change(tmp_path):
         coordinator.store._conn.commit()
         projected = project(
             coordinator.run_dir,
-            phase=pm.ATTRIBUTION,
+            phase=pm.G_PLAN,
             round_no=1,
             store=coordinator.store,
         )
@@ -6097,9 +6128,9 @@ def test_the_previous_note_survives_a_code_change(tmp_path):
 def test_session_ids_never_reuse_after_a_code_change(tmp_path):
     """**会话序号不随额度重置**——否则新版的第一调起恢复旧版的会话。
 
-    真机验出的形状：额度按代码版本分段（重装后重新起算），而会话标识用的是同一个
-    attempt 数——于是新代码的 attempt:1 撞上旧代码 attempt:1 的线程，调起带着前一天
-    的历史开场，而按设计每次调起都该是新会话（"工具不存在"那类陈旧事实正是要从
+    额度按代码版本分段（重装后重新起算），而会话标识用的是同一个 attempt 数
+    ——于是新代码的 attempt:1 撞上旧代码 attempt:1 的线程，调起带着前一天的
+    历史开场，而按设计每次调起都该是新会话（"工具不存在"那类陈旧事实正是要从
     跨调起历史里隔离掉的东西）。
     """
     runner = FakeRunner()
@@ -6120,14 +6151,14 @@ def test_session_ids_never_reuse_after_a_code_change(tmp_path):
                     coordinator.run_id,
                     "2026-10-22T04:16:35+00:00",
                     "agent_invoked",
-                    pm.ATTRIBUTION,
+                    pm.G_PLAN,
                     1,
                     "{}",
                 ),
             )
         coordinator.store._conn.commit()
-        assert coordinator._agent_invocations(pm.ATTRIBUTION, 1) == 2, "额度按分界点算"
-        serial = coordinator._invocation_serial(pm.ATTRIBUTION, 1)
+        assert coordinator._agent_invocations(pm.G_PLAN, 1) == 2, "额度按分界点算"
+        serial = coordinator._invocation_serial(pm.G_PLAN, 1)
         assert serial == 6, "会话序号数全部历史：两次真实调起 + 三条旧账 + 1"
     finally:
         coordinator.close()
@@ -6603,16 +6634,17 @@ def _park_blocked_env(
 ) -> None:
     """把协调器停进停泊态并落盘（判定层 BLOCKED 的机器面原样走）。
 
-    轮号直接置位——真实来路是两轮 DECIDE→PROFILE 的递增，与本刀断言面无关；
-    阶段链走真实迁移表，blocked_from 由此落在 DECIDE，与真机 [5578]
-    （comparable 门拦→needs_review→BLOCKED_ENV）同源。
+    轮号直接置位——真实来路是逐轮递增，与本处断言面无关；
+    阶段链走真实迁移表，blocked_from 由此落在 DECIDE。
     """
     coordinator.machine.state.round_no = round_no
     for target in (
         pm.PREFLIGHT,
         pm.BASELINE,
         pm.PROFILE,
-        pm.ATTRIBUTION,
+        pm.E_PRIME_REPROFILE,
+        pm.F_DISTILL,
+        pm.G_PLAN,
         pm.OPERATOR_TUNING,
         pm.REDEPLOY,
         pm.E2E_VALIDATE,

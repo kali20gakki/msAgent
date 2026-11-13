@@ -257,7 +257,7 @@ def _known_trees(run_dir: Path, deps: ExecutorDeps, lab_root: Path) -> list[Path
 
     resolved 树（``vllm_ascend_root`` / ``vllm_root``，经 ``editable_trees``——
     与 op.baseline 净树门同一条树口径）PREFLIGHT 起就在场：analyst 沙箱跑在
-    ATTRIBUTION、那时还没有任何 plan.json，只看 plan.json 会让守护在它最该
+    归因相位、那时还没有任何 plan.json，只看 plan.json 会让守护在它最该
     值班的时段空转。排除包含沙箱根的树（work_dir 极少指向 run 目录本身，
     但指向了会把 analysis-lab 的新目录当成脏树——误报）。
     """

@@ -751,8 +751,8 @@ def test_refuses_without_a_round_number(deps, repo):
 def test_decide_waits_for_materialization_on_both_exits():
     """物化未毕不迁移——continue 与 stop_* 两条出口都要等。
 
-    门面就是 27B 实害的镜像：账面已 keep（甚至已到终局）而树还挂着未提交改动
-    的形态，不放进下一轮也不放进 CLOSE。
+    账面已 keep（甚至已到终局）而树还挂着未提交改动的形态，不放进下一轮
+    也不放进 CLOSE。
     """
     waiting = {
         "phase": pm.DECIDE,
@@ -765,8 +765,8 @@ def test_decide_waits_for_materialization_on_both_exits():
     stopping = dict(waiting, verdict_action="stop_goal_reached")
     assert decide_next_phase(stopping) is None
 
-    # 物化毕：门只管「等不等」，路由照旧——continue 走下一轮、stop 走终局
-    assert decide_next_phase(dict(waiting, keep_materialized=True)).target == pm.PROFILE
+    # 物化毕：门只管「等不等」，路由照旧——continue 走下一轮（重测边）、stop 走终局
+    assert decide_next_phase(dict(waiting, keep_materialized=True)).target == pm.E_PRIME_REPROFILE
     assert decide_next_phase(dict(stopping, keep_materialized=True)).target == pm.CLOSE
 
 

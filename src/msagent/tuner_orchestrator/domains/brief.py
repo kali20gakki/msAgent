@@ -29,6 +29,13 @@ resolved.json 冻结件，且该件**必须**进 ``process.read_only_paths``—�
 不进白名单＝死链，本生成器把两件事绑在同一处落（装配期保证，不靠调用方
 自觉）。
 
+**v1.3 增量**（bench_protocol 改形）：量具口径外挂 run 级
+``bench_spec.json``——冻结件在场时 ``bench_protocol`` 只带
+tool/tool_version/spec_file{path, sha256} 引用，spec 同步进读侧白名单，
+并与 workload 的负载形状做同源对账（两处同出 e2e_config，不一致＝冻结件
+过期，装配期拒绝）；冻结件缺席＝内联形（存量 run resume 按现行 resolved
+面走，不回改不补冻）。
+
 **输入侧清零**（S1-5「未验证参考不进 brief」纪律的承接面）：先验只收
 调起方点名的 ``prior_artifacts``——生成器不自己去翻 run 目录猜「什么算
 先验」，未验证的参考根本没有进 brief 的通道。
@@ -47,11 +54,13 @@ resolved.json 冻结件，且该件**必须**进 ``process.read_only_paths``—�
 
 from __future__ import annotations
 
+import json
 import socket
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from msagent.tuner_orchestrator.domains import bench_spec
 from msagent.tuner_orchestrator.phases import model as pm
 
 __all__ = [
@@ -332,7 +341,14 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     )
 
     perf = dict((resolved.get("aisbench_args") or {}).get("perf") or {})
-    bench_protocol = {"tool": "aisbench", **perf}
+    # bench_protocol 两形：spec 冻结件在场＝引用形（量具口径单源外挂，各域
+    # 同引同 hash）；缺席＝内联形（spec 冻结面之前的存量 run resume——按
+    # 现行 resolved 面走，不回改不补冻）
+    spec_path = run_dir / bench_spec.SPEC_REL
+    if spec_path.is_file():
+        bench_protocol = bench_spec.spec_reference(spec_path)
+    else:
+        bench_protocol = {"tool": "aisbench", **perf}
 
     # identity.model 的可推导增面：dtype/quantization/并行度从 serve_command
     # 旗标单源抄送（解析不出的键缺席——不臆造）
@@ -419,6 +435,36 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     if sources.dataset_ref:
         workload["dataset_ref"] = sources.dataset_ref
 
+    # workload↔spec 同源对账：两处同出 e2e_config（workload 抄 resolved 的
+    # 现行键、spec 是冻结件的上游名翻译），不一致＝spec 是过期冻结件——
+    # 装配期拒绝，不带一口径两说法的 brief 出去
+    if spec_path.is_file():
+        try:
+            frozen_spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                f"bench_spec.json 不可读（{spec_path}）：{exc}"
+                "——引用面须可对账，先修复或重冻 spec"
+            ) from exc
+        frozen_perf = frozen_spec.get("perf") if isinstance(frozen_spec, dict) else {}
+        drifted = [
+            f"{key}: spec={frozen_perf.get(key)!r} vs resolved={workload[short]!r}"
+            for key, short in (
+                ("input_tokens", "isl"),
+                ("output_tokens", "osl"),
+                ("concurrency", "conc"),
+            )
+            if not isinstance(frozen_perf, dict)
+            or frozen_perf.get(key) != workload[short]
+        ]
+        if drifted:
+            raise ValueError(
+                "bench_spec.json 与当前 resolved 的负载形状不一致（"
+                + "；".join(drifted)
+                + "）——spec 是过期冻结件：e2e_config 变更后须重发车重冻，"
+                "不得带双源漂移的量具口径进 brief"
+            )
+
     # 读侧白名单：起服完整性契约——recipe 指针必须在场（绑死，不靠调用方
     # 自觉）；先验产物路径（插件要读的上一轮输出）与脊柱自家产物
     # （hotspots 等——read_only_extras 注入口）随行；去重保序。
@@ -436,9 +482,13 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     # 装配侧只直通；缺席＝无私载、合法）。
     if sources.prior_private_state and sources.prior_private_state not in read_only:
         read_only.append(sources.prior_private_state)
+    # 量具口径冻结件进读侧白名单——引用形 bench_protocol 的指针配套（指针
+    # 不进白名单＝死链，与 recipe 同一条装配期纪律）
+    if spec_path.is_file() and str(spec_path) not in read_only:
+        read_only.append(str(spec_path))
 
     return {
-        "schema_version": "1.2",
+        "schema_version": "1.3",
         "brief_id": f"brief-{slot}-c{sources.macro_cycle}-r{sources.round_no}",
         "run_id": run_dir.name,
         "domain": slot,

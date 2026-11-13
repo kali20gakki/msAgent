@@ -136,26 +136,32 @@ def test_events_filter_and_cursor(store):
 
 
 def test_fresh_open_walks_migration_chain_once(tmp_path):
-    """S3f/S4a-5：无戳 run 目录首开走链——链上每道迁移各落一笔
-    ``run_format_migrated``（空盘＝只落戳不搬件），戳落盘；重开零动作（家法 ①
-    幂等：已到位的 run 重开 N 次零写副作用）。store fixture 预走链规避此路径，
-    此处是它的正面钉。S4a-5 起链长 2（v1=phase.json 补双层键），事件笔数随链
-    走、末笔 to_version 落 FORMAT_VERSION。"""
+    """无戳 run 目录首开走链——链上每道迁移各落一笔 ``run_format_migrated``
+    （空盘＝只落戳不搬件），戳落盘；重开零动作（家法 ① 幂等：已到位的 run
+    重开 N 次零写副作用）。store fixture 预走链规避此路径，此处是它的正面
+    钉。事件笔数随链走（链长＝迁移数）、末笔 to_version 落 FORMAT_VERSION。"""
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir()
     first = StateStore(run_dir, "tuner-demo")
     rows = first.events()
-    assert [r["type"] for r in rows] == [migration.MIGRATION_EVENT] * 2
+    assert [r["type"] for r in rows] == [migration.MIGRATION_EVENT] * len(
+        migration.MIGRATIONS
+    )
     payload = rows[0]["payload"]
     assert payload["from_version"] == 0
     assert payload["to_version"] == 1
     assert payload["name"] == migration.MIGRATIONS[0].name
     assert payload["moved"] is None  # 空盘：搬件面无事发生，只落戳记账
-    second_migration = rows[1]["payload"]  # S4a-5 第二道：phase.json 补双层键
+    second_migration = rows[1]["payload"]  # 第二道：phase.json 补双层键
     assert second_migration["from_version"] == 1
-    assert second_migration["to_version"] == migration.FORMAT_VERSION
+    assert second_migration["to_version"] == 2
     assert second_migration["name"] == "phase-dual-layer"
     assert second_migration["phase_json"] is False  # 空盘：phase.json 无事可补
+    third_migration = rows[2]["payload"]  # 第三道：phase.json 换词
+    assert third_migration["from_version"] == 2
+    assert third_migration["to_version"] == migration.FORMAT_VERSION
+    assert third_migration["name"] == "phase-word-rekey"
+    assert third_migration["phase_json"] is False
     assert (run_dir / "state" / "format_version.json").is_file()
     first.close()
 

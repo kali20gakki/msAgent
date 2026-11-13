@@ -1,6 +1,6 @@
-"""按次绑定的工具面与角色调起测试（P2 批次 4b；SB1 起随底座换血更新）。
+"""按次绑定的工具面与角色调起测试。
 
-覆盖 `agents/tools.py`（工具规格——SB1-1 起经脊柱 MCP server 按名直调，
+覆盖 `agents/tools.py`（工具规格——经脊柱 MCP server 按名直调，
 ``build_tool_catalog`` 保留旧目录装配面作契约对照）与 `agents/runner.py`/
 `agents/session_config.py` 里可测的那部分（角色↔会话配置的对应关系）。
 
@@ -10,8 +10,7 @@
 
 `runner.py` 对 claude CLI 的实际调用**本机验不了**（没有 claude 可执行面），
 故此处钉的是脊柱侧的调起契约与 claude 侧的会话配置三件套（角色说明/
-skill 物化/工具配给——在 ``test_session_config.py``）；旗标面留给 SB1-6
-装机实测。
+skill 物化/工具配给——在 ``test_session_config.py``）；旗标面留给装机实测。
 """
 
 from __future__ import annotations
@@ -49,7 +48,7 @@ def run(tmp_path: Path):
 
 
 def build_catalog(
-    run_dir, store, role, *, phase=pm.ATTRIBUTION, round_no=1, tester=None,
+    run_dir, store, role, *, phase=pm.G_PLAN, round_no=1, tester=None,
     bound=None, caller=None, lab=None, search=None
 ):
     """出：``(工具目录, 通道)``。目录按角色构造，通道绑定到给定位置。"""
@@ -246,11 +245,9 @@ def test_critic_gets_an_empty_catalog(run):
 def test_verdict_pattern_accepts_all_four_values():
     """解析锚认全四值词表——redirect 从这里到达 op_machine 的回炉分支。
 
-    真机 1.95 round 2：词表五处手抄四处缺 redirect（schema 三值、runner 三值、
-    handoff 三值、critic.md 三值，唯 executors 四值），op_machine 的 redirect
-    分支（回炉补证不烧候选）在全链产不出这个词，「补齐后重审」机制上不可达，
-    +8.299% 唯一过线真收益被终审烧掉。现在 schema 是唯一源，runner 与执行器
-    都从它取。
+    词表若在多处手抄，漏抄一处的形态是：op_machine 的 redirect 分支（回炉补证
+    不烧候选）在全链产不出这个词，「补齐后重审」机制上不可达。schema 是唯一
+    源，runner 与执行器都从它取。
     """
     from msagent.tuner_orchestrator.agents import runner
     from msagent.tuner_orchestrator.executors import operator as op_exec
@@ -380,7 +377,7 @@ async def test_emit_intent_tool_goes_through_the_gate(run):
 async def test_emit_intent_tool_ignores_self_reported_phase(run):
     """payload 里自报阶段无效：位置由通道绑定，不由提交内容给定。"""
     run_dir, store = run
-    catalog, _ = build_catalog(run_dir, store, "operator", phase=pm.ATTRIBUTION)
+    catalog, _ = build_catalog(run_dir, store, "operator", phase=pm.G_PLAN)
     answer = await tool_named(catalog, "emit_intent").ainvoke(
         {
             "intent_type": im.PROPOSE_ACTION,
@@ -426,7 +423,7 @@ async def test_get_state_tool_returns_the_projection(run):
     run_dir, store = run
     catalog, _ = build_catalog(run_dir, store, "analyst")
     state = await tool_named(catalog, "get_state").ainvoke({})
-    assert state["phase"] == pm.ATTRIBUTION and "missing_facts" in state
+    assert state["phase"] == pm.G_PLAN and "missing_facts" in state
 
 
 @pytest.mark.asyncio
@@ -457,11 +454,11 @@ async def test_why_denied_tool_reads_back_the_denials(run):
 
 @pytest.mark.asyncio
 async def test_why_denied_also_answers_task_layer_rejections(run):
-    """task 层拒收也在被拒历史里——只答 policy 层是查询面盲区（#56）。
+    """task 层拒收也在被拒历史里——只答 policy 层是查询面盲区。
 
-    serial 26 实锤：op.edit 的指纹校验在会话结束后的派发层才跑，拒收落在任务表
-    而非 policy_denial 事件。会话查本口得「无新拒绝」，据此误诊「上一笔已接纳、
-    库重建丢了它」，零 run_test 原样重提再吃同一个拒。task 层行带
+    op.edit 的指纹校验在会话结束后的派发层才跑，拒收落在任务表而非
+    policy_denial 事件。会话查本口若得「无新拒绝」，提交方会误诊「上一笔已
+    接纳、库重建丢了它」，零 run_test 原样重提再吃同一个拒。task 层行带
     ``source: "task"``、拒绝文本就在行里，``action_name`` 过滤对两层同样生效。
     """
     run_dir, store = run
@@ -469,7 +466,7 @@ async def test_why_denied_also_answers_task_layer_rejections(run):
         {
             "task_id": "r001-op.edit-0048",
             "kind": "op.edit",
-            "phase": pm.ATTRIBUTION,
+            "phase": pm.G_PLAN,
             "round_no": 1,
             "origin": "agent",
             "origin_intent_id": "i-r001-0048",
@@ -507,8 +504,8 @@ def test_emit_intent_description_spells_out_the_contract(run):
     assert "action_name" in description
     assert "自报" in description  # 明说自报阶段无效
     # 明说 evidence 的位置：三层同名（intent.evidence / payload.evidence /
-    # payload.args.evidence）里中间那个是不存在的槽，真机上 agent 把引用列表
-    # 塞进去后被"缺 evidence"的 hint 引去 REQUEST 产物，拐进反向工程
+    # payload.args.evidence）里中间那个是不存在的槽，塞进去会被"缺 evidence"
+    # 的 hint 引去 REQUEST 产物，拐进反向工程
     assert "tool_args 顶层" in description
     assert "payload 里没有 evidence" in description
     for name in im.INTENT_TYPES:
@@ -580,18 +577,18 @@ def test_run_test_description_spells_out_the_contract(run):
 
 # ---------------------------- bound_verdict 工具（判读通道字段的会话面接线）
 #
-# 辩点 4 拍板的 backup 判读路（channel="backup"＋basis 必填）此前经会话工具
-# 结构性不可达：args_schema 承诺了 channel/basis 两字段、agent 按字段名传参，
-# 而闭包签名漏收这两参——传即 TypeError（"unexpected keyword argument
-# 'channel'"）。属「文档面与执行面分叉」：schema 说有、闭包说没有。SB1-1
-# 单源化时一并修，双向对照钉住——顺向验新能力（backup 路可达），逆向验
-# 主判读路（缺省 msopprof）行为分毫不动。
+# backup 判读路（channel="backup"＋basis 必填）经会话工具可达：args_schema
+# 承诺 channel/basis 两字段，闭包签名须收下这两参——否则传即 TypeError
+# （"unexpected keyword argument 'channel'"）。schema 与闭包两份声明须
+# 同源，双向对照钉住——顺向验 backup 路可达，逆向验主判读路（缺省
+# msopprof）行为分毫不动。
 
 
 @pytest.mark.asyncio
 async def test_bound_verdict_tool_forwards_the_judgment_channel(run):
     """顺向：经工具传 channel/basis，两字段原样到达底层 verdict——backup
-    判读路经会话工具可达（修前传即 TypeError，辩点 4 的弹性判读结构性死路）。"""
+    判读路经会话工具可达（schema 有而闭包不收时传即 TypeError，该路结构性
+    死路）。"""
     run_dir, store = run
     answer = {
         "ok": True,
@@ -693,8 +690,8 @@ async def test_caller_scan_tool_forwards_the_term(run):
 
 def test_caller_scan_description_spells_out_the_contract(run):
     """caller_scan 的工具说明就地展开契约：清单经 get_artifact 读、term 是
-    问题焦点、幂等与上限提前说——机制②的会话若读不到这些，撞的还是
-    policy_denial（清点 #8 的缺口形态）。"""
+    问题焦点、幂等与上限提前说——会话若读不到这些，撞的还是 policy_denial
+    （说明缺席＝字段照抄照撞的缺口形态）。"""
     run_dir, store = run
     catalog, _ = build_catalog(run_dir, store, "operator", caller=_StubCaller())
     description = tool_named(catalog, "caller_scan").description
@@ -806,10 +803,10 @@ def test_code_search_stays_absent_while_the_role_does_not_declare_it(run):
 
 @pytest.mark.asyncio
 async def test_code_search_tool_forwards_to_the_bound_channel(run, monkeypatch):
-    """声明与绑定双齐时（接线窗 S3d 的形态）：pattern/path_glob 原样透传、
-    应答原样返回——工具只是通道的外壳，阶段/契约/预算门与幂等在通道那一侧
-    （``test_code_search_tools.py``）。S1 无角色声明 code_search，故用假
-    spec 钉住这条接线：块若在接线窗落地时写错形参名，不该等到真机才发现。"""
+    """声明与绑定双齐时：pattern/path_glob 原样透传、应答原样返回——工具只是
+    通道的外壳，阶段/契约/预算门与幂等在通道那一侧（``test_code_search_tools.py``）。
+    现无角色声明 code_search，故用假 spec 钉住这条接线：形参名写错时在装配期
+    就该红，不该留到装机期。"""
     from dataclasses import replace
 
     run_dir, store = run
@@ -883,13 +880,13 @@ def test_build_runner_never_raises(run):
     from msagent.tuner_orchestrator.agents.runner import build_runner
 
     run_dir, store = run
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.G_PLAN, round_no=1)
     runner = build_runner()
     # 角色名不存在 + 通道正常：应返回 ok=False 而非抛
     outcome = runner(
         reg.AgentRequest(
             role="nope",
-            phase=pm.ATTRIBUTION,
+            phase=pm.G_PLAN,
             round_no=1,
             prompt="x",
             run_dir=run_dir,
@@ -905,7 +902,7 @@ def test_intent_counts_come_from_the_event_stream(run):
     from msagent.tuner_orchestrator.agents import runner as rn
 
     run_dir, store = run
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.G_PLAN, round_no=1)
     before = rn._channel_counts(channel)  # noqa: SLF001
     channel.emit(im.PROPOSE_ACTION, {"action_name": "bench.perf"})
     channel.emit(
@@ -947,9 +944,9 @@ def test_coordinator_passes_the_invocation_ordinal():
     """协调器必须把调起序号传下去——否则上面那条在真实链路上不成立。
 
     这是"可达性"那类检查：构造正确不等于被正确调用，而两者都错时表现一样。
-    v7 S2d 起装配在 SessionProposer（契约实现），链路分两段：协调器把
-    ``_invocation_serial`` 装进 InvocationSpec、契约实现把 ``spec.attempt``
-    装进 AgentRequest——两段各钉一半，断在哪一段都能定位。
+    链路分两段：协调器把 ``_invocation_serial`` 装进 InvocationSpec、契约实现
+    （SessionProposer）把 ``spec.attempt`` 装进 AgentRequest——两段各钉一半，
+    断在哪一段都能定位。
     """
     import inspect
 
@@ -966,23 +963,23 @@ def test_coordinator_passes_the_invocation_ordinal():
     )
 
 
-# ------------------------- 计数口径（真机验出的不吻合）
+# ------------------------- 计数口径
 
 
 def test_denied_is_counted_from_denial_events(run):
     """被拒数从 ``policy_denial`` 事件数，不用"提交 - 接纳"算。
 
-    真机一次调起 5 条 intent（3 条 REQUEST + 2 条提案，1 条提案被接纳），原实现报
-    ``denied: 4``，而事件流里只有 1 条 ``policy_denial``——``REQUEST`` 是只读取事实的
-    正常路径，本就没有"接纳/拒绝"之分，被全算成了拒绝。测试会话核出了这处不吻合。
+    ``REQUEST`` 是只读取事实的正常路径，本就没有"接纳/拒绝"之分——用差值算
+    会把 REQUEST 全算成拒绝：一次调起 5 条 intent（3 条 REQUEST + 2 条提案、
+    1 条被拒）会报 ``denied: 4``，而事件流里只有 1 条 ``policy_denial``。
 
-    这是我自己立的规矩（"从事件流数，不信自述"）在同一个函数里破了一半：提交与接纳
-    从事件数，被拒却是算出来的。
+    "从事件流数，不信自述"须在同一函数里贯彻到底：提交与接纳从事件数，被拒
+    也不能例外地算出来。
     """
     from msagent.tuner_orchestrator.agents import runner as rn
 
     run_dir, store = run
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.G_PLAN, round_no=1)
     before = rn._channel_counts(channel)  # noqa: SLF001
     channel.emit(im.REQUEST, {"kind": "artifact", "path": "round-1/hotspots.json"})
     channel.emit(im.REQUEST, {"kind": "state"})
@@ -1033,7 +1030,7 @@ def test_one_intent_breaking_two_rules_counts_once(run):
     from msagent.tuner_orchestrator.agents import runner as rn
 
     run_dir, store = run
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.G_PLAN, round_no=1)
     before = rn._channel_counts(channel)  # noqa: SLF001
     # 绝对路径 + 词表外的产物类型：两条规则，一条提交
     answer = channel.emit(
@@ -1050,9 +1047,8 @@ def test_one_intent_breaking_two_rules_counts_once(run):
 def test_roles_declare_their_own_turn_budget():
     """步数上限按角色声明，而不是一个全局常数。
 
-    真机验出 40 对归因不够：agent 节奏正常（取事实 → 提案被拒 → 读 hint 改对 →
-    再取事实），但 40 步耗尽时还没走到写产物那一步。一次归因要读 manifest、读
-    profiling 交付件、排占比、定候选、再落盘，而每次工具调用占两步。
+    一次归因要读 manifest、读 profiling 交付件、排占比、定候选、再落盘，每次
+    工具调用占两步——步数预算须够走到落盘那一步。
     """
     for role in ("analyst", "operator"):
         spec = reg.role_spec(role)
@@ -1096,14 +1092,14 @@ def test_coordinator_passes_the_role_turn_budget(tmp_path, monkeypatch):
     }
     coordinator = make(base)
     try:
-        coordinator._invoke_agent(_outcome(), pm.ATTRIBUTION, 1)  # noqa: SLF001
+        coordinator._invoke_agent(_outcome(), pm.G_PLAN, 1)  # noqa: SLF001
     finally:
         coordinator.close()
     assert seen and seen[0] == reg.role_spec("analyst").max_turns
 
     coordinator = make({**base, "agent_max_turns": 7})
     try:
-        coordinator._invoke_agent(_outcome(), pm.ATTRIBUTION, 1)  # noqa: SLF001
+        coordinator._invoke_agent(_outcome(), pm.G_PLAN, 1)  # noqa: SLF001
     finally:
         coordinator.close()
     assert seen[-1] == 7, "run 级覆盖没生效"
@@ -1113,10 +1109,10 @@ def _outcome():
     """出：一个空的 tick 结果（``_invoke_agent`` 要往里写说明）。"""
     from msagent.tuner_orchestrator.coordinator import TickOutcome
 
-    return TickOutcome(phase=pm.ATTRIBUTION, round_no=1)
+    return TickOutcome(phase=pm.G_PLAN, round_no=1)
 
 
-# ------------------------- 配置文件的可解析性（真机回归换来的）
+# ------------------------- 配置文件的可解析性
 
 
 def config_names(subdir: str) -> set[str]:
@@ -1130,15 +1126,13 @@ def config_names(subdir: str) -> set[str]:
 def test_every_agent_config_references_resolvable_names():
     """每份 agent 配置里按名引用的 llm / checkpointer / subagent 都必须解析得出。
 
-    **真机回归换来的。** 我给 TunerCritic 写了 ``checkpointer: none``（本意是"不要
-    会话历史"），而可解析的名字只有 ``memory`` / ``sqlite``。后果不是"critic 用不了"
-    ——**批量加载器一次校验整个目录，于是一份坏配置让目录里每个 agent 都建不了图**：
-    真机上 analyst 的调起直接报 ``Checkpointer 'none' not found``，一条 intent 都没提，
-    而本该在那次验到的 args 校验又没验到。
+    写了 ``checkpointer: none`` 这类不可解析名字的后果不是"该 agent 用不了"
+    ——**批量加载器一次校验整个目录，一份坏配置让目录里每个 agent 都建不了图**：
+    调起直接报 ``Checkpointer 'none' not found``，一条 intent 都没提，而本该
+    在那次验到的 args 校验又没验到。
 
-    这条正是"有没有一条断言会因为这个改动失效而变红"该拦住的：此前没有任何用例走到
-    配置解析这一步（真实解析要起网关，故被整体桩掉）。本用例只核**名字解析得出**，
-    不建图、不连网关——足以拦住这一类，而且零成本。
+    配置解析此前没有任何用例走到（真实解析要起网关，故被整体桩掉）。本用例只核
+    **名字解析得出**，不建图、不连网关——足以拦住这一类，而且零成本。
     """
     available = {
         "llm": config_names("llms") | {"default"},
@@ -1225,14 +1219,14 @@ def test_coordinator_passes_the_approval_policy_and_logs_what_it_approved(tmp_pa
     }
     coordinator = make(base)
     try:
-        assert coordinator._invoke_agent(_outcome(), pm.ATTRIBUTION, 1)
+        assert coordinator._invoke_agent(_outcome(), pm.G_PLAN, 1)
     finally:
         coordinator.close()
     assert seen[0] == "approve", "缺省策略必须是 approve——auto-agent 等不来人"
 
     coordinator = make({**base, "agent_approval": "error"})
     try:
-        assert coordinator._invoke_agent(_outcome(), pm.ATTRIBUTION, 1)
+        assert coordinator._invoke_agent(_outcome(), pm.G_PLAN, 1)
     finally:
         coordinator.close()
     assert seen[-1] == "error"

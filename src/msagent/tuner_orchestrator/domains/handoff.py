@@ -46,7 +46,7 @@ __all__ = [
 ]
 
 # 契约版本词表门：本脊柱只认这一版（更版＝契约变更，须过 schema 评审）
-BRIEF_SCHEMA_VERSION = "1.2"
+BRIEF_SCHEMA_VERSION = "1.3"
 
 # 顶层词表（§1 全量）：元信息七键＋八段。封闭——表外键拒收。
 BRIEF_TOP_LEVEL = (
@@ -801,6 +801,38 @@ def _check_baseline_reference(
 
 # -------------------------------------------------------- measurement_protocol
 
+_BENCH_PROTOCOL_REF_KEYS = frozenset({"tool", "tool_version", "spec_file"})
+_SPEC_FILE_KEYS = frozenset({"path", "sha256"})
+
+
+def _check_bench_protocol(value: Any, *, errors: list[FieldError]) -> None:
+    """bench_protocol 两形：引用形（量具口径外挂 run 级 spec）或内联形（存量 run）。
+
+    引用形＝``{tool, tool_version, spec_file{path, sha256}}`` 封闭键——spec
+    冻结件不在 brief 里、只带指针与内容指纹；内联形＝带非空 ``tool`` 的量具
+    参数字典（值映射面有意开放，照录于此）。
+    """
+    where = "measurement_protocol.bench_protocol"
+    if not isinstance(value, dict):
+        _err(errors, where, "bench_protocol", "类型应为对象（量具口径）")
+        return
+    if "spec_file" not in value:
+        _check_str_at(value, "tool", where=where, errors=errors)
+        return
+    _reject_unknown(value, _BENCH_PROTOCOL_REF_KEYS, where=where, errors=errors)
+    _require(value, ("tool", "tool_version", "spec_file"), where=where, errors=errors)
+    _check_str_at(value, "tool", where=where, errors=errors)
+    _check_str_at(value, "tool_version", where=where, errors=errors)
+    spec_file = value.get("spec_file")
+    file_where = f"{where}.spec_file"
+    if not isinstance(spec_file, dict):
+        _err(errors, where, "spec_file", "类型应为对象（{path, sha256}）")
+        return
+    _reject_unknown(spec_file, _SPEC_FILE_KEYS, where=file_where, errors=errors)
+    _require(spec_file, ("path", "sha256"), where=file_where, errors=errors)
+    _check_str_at(spec_file, "path", where=file_where, errors=errors)
+    _check_str_at(spec_file, "sha256", where=file_where, errors=errors)
+
 
 def _check_measurement_protocol(
     group: Any, *, path: str, errors: list[FieldError]
@@ -847,7 +879,7 @@ def _check_measurement_protocol(
     _check_bool_at(
         group, "golden_check", where="measurement_protocol", errors=errors
     )
-    _check_dict_at(group, "bench_protocol", where="measurement_protocol", errors=errors)
+    _check_bench_protocol(group.get("bench_protocol"), errors=errors)
     _check_str_at(
         group, "note", where="measurement_protocol", errors=errors, required=False
     )

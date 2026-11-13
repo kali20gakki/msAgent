@@ -1789,8 +1789,8 @@ def pending_proposal(
                 "它只表工作态）；负结果终局另写 declared_negative=true 照 ⑥e 判弃"
                 "收口——写完 SUBMIT_RESULT 登记（artifact_type=tuning_result）。"
                 "写盘≠交卷："
-                "控制面只认登记面，直写盘不登记＝机器视角「仍在迭代」（serial 5 "
-                "实锤）。控制面据此转次候选（ATTRIBUTION）——下一个候选从新基线"
+                "控制面只认登记面，直写盘不登记＝机器视角「仍在迭代」。"
+                "控制面据此转次候选——下一个候选从新基线"
                 "重来，与本候选的编辑轮次无关"
             )
         else:

@@ -475,7 +475,7 @@ def test_cancel_queued_respects_allowed_kinds(dispatcher, store):
     for task_id, kind in (("t1", "profile.collect"), ("t2", "attribution.analyze")):
         dispatcher.submit(Task(task_id=task_id, kind=kind))
     cancelled = dispatcher.cancel_queued(
-        "phase_transition:PROFILE->ATTRIBUTION", frozenset({"attribution.analyze"})
+        "phase_transition:F_DISTILL->G_PLAN", frozenset({"attribution.analyze"})
     )
     assert cancelled == 1
     assert store.get_task("t1")["state"] == "cancelled"

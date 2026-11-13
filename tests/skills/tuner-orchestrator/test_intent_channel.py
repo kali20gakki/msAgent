@@ -9,7 +9,7 @@
 * **提案不能自定资源**——资源与副作用一律取自动作目录，否则 AI 声明"我不需要卡"
   就绕开了租约互斥。
 * **回路闭合**——被拒 → 写 `policy_denial` 事件 → 状态投影读走 → 装进下一轮提示词。
-  这条回路断在任何一环，AI 都无从自纠；真机丢弃 27 条校验错误就是断在第一环。
+  这条回路断在任何一环，AI 都无从自纠；反馈被丢弃正是断在第一环的形态。
 """
 
 from __future__ import annotations
@@ -46,8 +46,7 @@ def run(tmp_path: Path):
 
 
 # 各必填参数的示例值。**从动作目录补 args 而不是在每个用例里手写**：手写的那份会在
-# 新增必填项时悄悄过期，而真机已经验过"门禁不查 args"的后果——三条提案门禁全收、
-# 执行器全拒、agent 侧 denied 为 0。
+# 新增必填项时悄悄过期——门禁查的与执行器要的就此分叉，门禁放行而执行器拒收。
 SAMPLE_ARGS: dict[str, object] = {
     "scope": "rank0 decode",
     "candidates": [{"op": "demo_op", "source": "vllm-ascend", "score_pct": 13.3}],
@@ -85,8 +84,8 @@ SAMPLE_ARGS: dict[str, object] = {
 def fill_args(action_name: str, payload: dict) -> dict:
     """出：补齐该动作必填参数后的 payload（已给的不覆盖）。
 
-    参数填进 ``args`` 子字典——**路由就是从那里取的**，而门禁也查那里。顶层填等于
-    没填：这正是真机上"门禁放行而执行器拒收"的成因之一。
+    参数填进 ``args`` 子字典——**路由就是从那里取的**，而门禁也查那里。顶层填
+    等于没填——门禁放行而执行器拒收的成因之一。
     """
     meta = ac.action(action_name)
     if meta is None:
@@ -101,7 +100,7 @@ def fill_args(action_name: str, payload: dict) -> dict:
     return payload
 
 
-def make_intent(intent_type: str, phase: str = pm.ATTRIBUTION, **payload):
+def make_intent(intent_type: str, phase: str = pm.G_PLAN, **payload):
     """出：一条 intent；提案类自动按动作声明补齐 evidence 与必填参数。"""
     evidence: list[str] = []
     if intent_type == im.PROPOSE_ACTION:
@@ -136,12 +135,11 @@ def test_proposal_becomes_a_task_with_agent_origin(run):
 
 
 def test_proposals_are_refused_once_the_candidate_is_closed(run):
-    """REJECT/ACCEPT 后新提案被拒——落盘即孤儿（真机 #29）。
+    """REJECT/ACCEPT 后新提案被拒——落盘即孤儿。
 
     子状态机的终态无出边，机器对这个候选的新提案一概不消费。不拒的话 agent
-    会照提：真机两轮 resume 各提一个 op.edit，意图层照收、编辑照落盘（还把树
-    弄脏），机器停在 REJECT 一步不动，每次 resume 白烧一次调起。拒词必须把
-    出口说死——tuning_result 是唯一去处。
+    会照提：意图层照收、编辑照落盘（还把树弄脏），机器停在 REJECT 一步不动，
+    每次 resume 白烧一次调起。拒词必须把出口说死——tuning_result 是唯一去处。
     """
     from msagent.tuner_orchestrator.phases import op_machine as om
 
@@ -165,7 +163,7 @@ def test_proposals_are_refused_once_the_candidate_is_closed(run):
 
 
 def test_proposals_are_frozen_while_the_product_is_rejected(run):
-    """回传产物被 schema 拒收期间提案通道冻结（真机 1.95 attempt 2）。
+    """回传产物被 schema 拒收期间提案通道冻结。
 
     agent 拿着拒因自由发挥：调调用链取证+提交 op.plan——新口径触发 caliber
     reset，已接纳的 edit 被回退，全程没碰 tuning_result.json。使命传导不能
@@ -229,7 +227,7 @@ def test_channel_freezes_proposals_until_the_product_is_fixed(run):
     tuning_dir.mkdir(parents=True, exist_ok=True)
     product = tuning_dir / "tuning_result.json"
     # 非算子调优阶段不启用本门（其他阶段同型场景待实证再推）
-    other = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    other = ich.IntentChannel(run_dir, store, phase=pm.G_PLAN, round_no=1)
     product.write_text("{bad json", encoding="utf-8")
     assert other._rejected_product_errors() is None
 
@@ -285,12 +283,11 @@ def test_channel_freezes_proposals_until_the_product_is_fixed(run):
 
 
 def test_submit_receipt_warns_of_schema_errors_on_the_spot(run):
-    """登记回执当场预检：收口校验会说的话先说一遍（真机 1.95 三连拒）。
+    """登记回执当场预检：收口校验会说的话先说一遍。
 
-    三个 attempt 全是「收工了才知道错」——登记回执只说已登记，schema 错误要等
-    收工后的 handoff 才暴露，反馈环慢一整轮（每慢一轮烧一次调起）。预检把
-    错误清单装进 warning（正交于接纳——放行权仍在阶段谓词），agent 同会话
-    改文件重提即可闭环。
+    「收工了才知道错」的形态——登记回执只说已登记，schema 错误要等收工后的
+    handoff 才暴露，反馈环慢一整轮（每慢一轮烧一次调起）。预检把错误清单装进
+    warning（正交于接纳——放行权仍在阶段谓词），agent 同会话改文件重提即可闭环。
     """
     run_dir, store = run
     tuning_dir = run_dir / "round-1" / "tuning"
@@ -303,7 +300,7 @@ def test_submit_receipt_warns_of_schema_errors_on_the_spot(run):
         "artifact_type": "tuning_result",
         "path": "round-1/tuning/tuning_result.json",
     }
-    # 嵌套形态（1.95 attempt 1/3 同款）：登记成功，但回执当场说破会拒收
+    # 嵌套形态：登记成功，但回执当场说破会拒收
     product.write_text(
         json.dumps({"round": 1, "operator": {"name": "demo_op"}}),
         encoding="utf-8",
@@ -347,14 +344,12 @@ def test_submit_receipt_warns_of_schema_errors_on_the_spot(run):
 
 
 def test_a_closed_state_refuses_before_the_action_catalog_does(run):
-    """收口态的提案先撞子状态门，不撞目录门（#30）。
+    """收口态的提案先撞子状态门，不撞目录门。
 
-    真机 a30 按提示词把 SUBMIT_RESULT 当动作名提案，目录拒词回它"本阶段可提案：
-    op.bound_verdict / op.edit / op.plan"——把刚被预告"提了也会被拒收"的动作又
-    推销回给它，白撞一次。目录清单是阶段口径、没有收口概念，而收口态里任何
+    目录拒词会把"本阶段可提案"的动作清单推销回给刚被预告"提了也会被拒收"的
+    提交方，白撞一次。目录清单是阶段口径、没有收口概念，而收口态里任何
     PROPOSE_ACTION 的答案只有一个，故这道门放在准入层之前。拒词里的字段名与
-    handoff 契约逐名同步——a30 一字不差按旧清单交付、被 handoff 拒掉
-    round/op 两必填，是同一轮真机账。
+    handoff 契约逐名同步——收口态的交付面就是 handoff 要的那几个字段。
     """
     from msagent.tuner_orchestrator.phases import handoff
     from msagent.tuner_orchestrator.phases import op_machine as om
@@ -405,7 +400,7 @@ def test_the_channel_sees_a_mid_session_reject(run):
     """会话中段发生的收口要立即拦住后续提案——构造时缓存会漏掉这个窗口。
 
     一次调起里子状态会随意图执行推进；op_state 若在构造 IntentChannel 时读一次，
-    会话中段的 REJECT 对后续 emit 不可见，编辑又落一轮孤儿（#29 的窗口期）。
+    会话中段的 REJECT 对后续 emit 不可见，编辑又落一轮孤儿。
     """
     from msagent.tuner_orchestrator.phases import op_machine as om
 
@@ -473,7 +468,7 @@ def test_proposal_args_become_task_params(run):
 
 
 def test_control_plane_binds_round_no_into_task_params(run):
-    """轮号由控制面绑定进任务参数，自报无效（#32）。
+    """轮号由控制面绑定进任务参数，自报无效。
 
     执行器按 ``params["round_no"]`` 定产物目录（``_round_dir`` 缺省 1——不带
     就写错轮），而 agent 提案天然不带它。绑定值覆盖自报值，与"阶段轮号不由
@@ -483,7 +478,7 @@ def test_control_plane_binds_round_no_into_task_params(run):
     result = ir.route(
         make_intent(
             im.PROPOSE_ACTION,
-            phase=pm.ATTRIBUTION,
+            phase=pm.G_PLAN,
             action_name="attribution.analyze",
             args={"round_no": 99},  # 自报一个错误轮号：绑定值必须覆盖它
         ),
@@ -495,7 +490,7 @@ def test_control_plane_binds_round_no_into_task_params(run):
 
 
 def test_idempotency_key_differs_across_rounds(run):
-    """同参数提案跨轮不同键：旧轮的成功记录不再顶新轮的派发门（#27 家族）。
+    """同参数提案跨轮不同键：旧轮的成功记录不再顶新轮的派发门。
 
     幂等键由 (kind, params) 派生而本不含轮——轮号注入参数后天然含轮，这是
     同一个改动的第二重收益。
@@ -506,7 +501,7 @@ def test_idempotency_key_differs_across_rounds(run):
         result = ir.route(
             make_intent(
                 im.PROPOSE_ACTION,
-                phase=pm.ATTRIBUTION,
+                phase=pm.G_PLAN,
                 action_name="attribution.analyze",
             ),
             store=store,
@@ -538,10 +533,10 @@ def test_submit_result_is_recorded_not_validated(run):
 def test_request_never_creates_a_task(run):
     """只读请求不产生任务——它是读通道，不该成为换名发起执行的旁路。"""
     run_dir, store = run
-    reader = ct.ContextReader(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    reader = ct.ContextReader(run_dir, store, phase=pm.G_PLAN, round_no=1)
     result = ir.route(make_intent(im.REQUEST, kind="state"), store=store, reader=reader)
     assert result.accepted and result.task is None
-    assert result.payload is not None and result.payload["phase"] == pm.ATTRIBUTION
+    assert result.payload is not None and result.payload["phase"] == pm.G_PLAN
 
 
 def test_escalate_does_not_change_phase(run):
@@ -596,11 +591,11 @@ def test_denial_writes_one_event_per_rule(run):
 def test_denial_feeds_back_into_the_next_prompt(run):
     """被拒 → 事件 → 投影 → 下一轮提示词，这条回路要闭合。
 
-    断在任何一环 AI 都无从自纠；真机丢弃 27 条校验错误就是断在第一环。
+    断在任何一环 AI 都无从自纠；反馈被丢弃正是断在第一环的形态。
     """
     run_dir, store = run
     ir.route(make_intent(im.PROPOSE_ACTION, action_name="bench.perf"), store=store)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1, store=store)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1, store=store)
     assert proj.denials
     text = render_role(proj, "analyst")
     assert "coordinator_managed_action" in text
@@ -636,7 +631,7 @@ def test_channel_binds_phase_from_control_plane_not_payload(run):
     scope 检查——那道检查也就形同虚设。
     """
     run_dir, store = run
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.G_PLAN, round_no=1)
     answer = channel.emit(
         im.PROPOSE_ACTION,
         {"action_name": "op.edit", "phase": pm.OPERATOR_TUNING},
@@ -652,7 +647,7 @@ def test_channel_holds_tasks_until_taken(run):
     通道自己派发会把"AI 想做什么"与"系统实际做了什么"糊成一条记录。
     """
     run_dir, store = run
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.G_PLAN, round_no=1)
     channel.emit(
         im.PROPOSE_ACTION,
         {
@@ -679,7 +674,7 @@ def test_channel_holds_tasks_until_taken(run):
 def test_channel_answer_carries_rule_and_observation_when_denied(run):
     """被拒答复同时给 rules 与 observation——前者供识别重复撞门，后者供自纠。"""
     run_dir, store = run
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.G_PLAN, round_no=1)
     answer = channel.emit(im.PROPOSE_ACTION, {"action_name": "decide.evaluate"})
     assert answer["accepted"] is False
     assert answer["rules"] and "hint" in answer["observation"]
@@ -687,11 +682,10 @@ def test_channel_answer_carries_rule_and_observation_when_denied(run):
 
 def test_channel_tells_the_agent_not_to_run_it_itself(run):
     """接纳后的答复要说明"执行归控制面"与**派发时机**——否则 AI 可能自己再跑一遍，
-    或误以为会话内等得到派发而原地死等（真机 30B round-2：op.plan 接纳后 65 分钟
-    无派发，operator 被 ESCALATE 逼出）。
+    或误以为会话内等得到派发而原地死等。
     """
     run_dir, store = run
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.G_PLAN, round_no=1)
     answer = channel.emit(
         im.PROPOSE_ACTION,
         {
@@ -717,7 +711,7 @@ def test_channel_tells_the_agent_not_to_run_it_itself(run):
 def test_channel_intent_ids_are_unique_within_a_round(run):
     """同一通道内 intent 标识递增，便于把被拒与后续自纠对应起来。"""
     run_dir, store = run
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.G_PLAN, round_no=1)
     ids = {channel.emit(im.ABORT, {"reason": f"r{i}"})["intent_id"] for i in range(3)}
     assert len(ids) == 3
 
@@ -729,14 +723,14 @@ def test_emit_intent_schema_spells_out_the_vocabularies(run):
     assert "action_name" in schema["parameters"]["payload"]["description"]
 
 
-# --------------------------------------------- 已登记产物守卫（#31 四件套之二）
+# --------------------------------------------- 已登记产物守卫
 
-# 守卫用的已登记产物路径（与真机 #31 的 comparison.md 同构）
+# 守卫用的已登记产物路径
 _GUARD_REL = "round-1/tuning/comparison.md"
 
 
 def _dirty_artifact(run):
-    """出：``(artifacts, 相对路径)``——登记一份产物并越轨改动它（模拟 a31''）。"""
+    """出：``(artifacts, 相对路径)``——登记一份产物并越轨改动它。"""
     run_dir, store = run
     artifacts = ArtifactStore(run_dir, store)
     artifacts.write_text(_GUARD_REL, "原始对照", round_no=1)
@@ -747,8 +741,8 @@ def _dirty_artifact(run):
 def test_write_intents_are_denied_while_a_registered_artifact_is_dirty(run):
     """越轨改动未清理时，提案与产物提交被拒——此刻 agent 还握着笔，能照 hint 自纠。
 
-    真机 #31 的教训是反馈到得太晚：写入全程无拦，会话已结束门禁才拦下，agent
-    带着错误认知退场。拒词必须指路（登记副本在哪、勘误走哪），不只是说不行。
+    反馈到得太晚的形态是：写入全程无拦，会话已结束门禁才拦下，agent 带着错误
+    认知退场。拒词必须指路（登记副本在哪、勘误走哪），不只是说不行。
     """
     run_dir, store = run
     artifacts, _ = _dirty_artifact(run)
@@ -844,11 +838,11 @@ def test_structured_handoff_note_is_accepted_and_recorded_as_dict(run):
 
 
 def test_structured_handoff_note_rejects_loose_forms(run):
-    """封闭词表（v7 S2d 接线 S1-4 校验器）：格式不对按格式错收，不猜。
+    """封闭词表：格式不对按格式错收，不猜。
 
-    宽松接纳自由键，回账面就退化成第二份无人对账的自由文本（S1-4 判据注释
-    原话）。双向对照：缺字段／未知键／非字符串非字典各拒一次，五字段齐则过，
-    旧形态纯字符串仍合法——schema 落地不强制翻版。
+    宽松接纳自由键，回账面就退化成第二份无人对账的自由文本。双向对照：缺字段／
+    未知键／非字符串非字典各拒一次，五字段齐则过，旧形态纯字符串仍合法——
+    schema 落地不强制翻版。
     """
     run_dir, store = run
     channel = ich.IntentChannel(run_dir, store, phase=pm.OPERATOR_TUNING, round_no=1)
@@ -961,7 +955,7 @@ def test_get_state_shares_the_projection_with_the_prompt(run):
         json.dumps({"throughput_median": 180.0, "bench_lock": {"batch_size": 16}}),
         encoding="utf-8",
     )
-    state = ct.get_state(run_dir, phase=pm.ATTRIBUTION, round_no=1, store=store)
+    state = ct.get_state(run_dir, phase=pm.G_PLAN, round_no=1, store=store)
     assert state["baseline_throughput"] == 180.0
     assert state["bench_lock"]["batch_size"] == 16
     assert "missing_facts" in state
@@ -1136,7 +1130,7 @@ def test_context_reader_passes_slice_params(run):
     (run_dir / "round-1" / "rows.csv").write_text(
         "a\nb\nc\nd\n", encoding="utf-8"
     )
-    reader = ct.ContextReader(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    reader = ct.ContextReader(run_dir, store, phase=pm.G_PLAN, round_no=1)
     answer = reader(
         "artifact",
         {"path": "round-1/rows.csv", "offset": 1, "limit": 2, "contains": None},
@@ -1166,7 +1160,7 @@ def test_op_metrics_distinguishes_not_run_from_empty(run):
 def test_reader_reports_unimplemented_kinds_honestly(run):
     """词表内但尚未接入的类别如实说明，不静默返回空。"""
     run_dir, store = run
-    reader = ct.ContextReader(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    reader = ct.ContextReader(run_dir, store, phase=pm.G_PLAN, round_no=1)
     answer = reader("totally_new", {})
     assert answer["ok"] is False and "尚未接入" in answer["error"]
 
@@ -1178,19 +1172,18 @@ def test_reader_routes_named_kinds_to_their_artifacts(run):
     (run_dir / "baseline" / "baseline.json").write_text(
         json.dumps({"throughput_median": 1.0}), encoding="utf-8"
     )
-    reader = ct.ContextReader(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    reader = ct.ContextReader(run_dir, store, phase=pm.G_PLAN, round_no=1)
     assert reader("baseline", {})["ok"] is True
 
 
 def test_two_proposals_before_dispatch_get_distinct_task_ids(run):
-    """同一会话缓冲期内两条同 kind 提案：task_id 不同（11-08 件2 回归）。
+    """同一会话缓冲期内两条同 kind 提案：task_id 不同。
 
-    真机 r2 撞号形态：序号在 route 期分配、任务行到 drain 期（会话收工后
+    撞号形态：序号在 route 期分配、任务行到 drain 期（会话收工后
     take_pending）才落库，中间隔着 pending 缓冲——按 ``tasks_by_round`` 行数
     推算使缓冲里的任务隐形，同批第二条同 kind 意图拿到同一个序号＝同一个
-    task_id，INSERT OR REPLACE 把先落库那条的终态洗掉（op.plan-0036 被同号
-    重放带旧判据静默覆盖回旧版）。预留计数器接管取号后，缓冲期内每条提案
-    各占一个号。
+    task_id，INSERT OR REPLACE 把先落库那条的终态洗掉。预留计数器接管取号后，
+    缓冲期内每条提案各占一个号。
     """
     run_dir, store = run
     payload = fill_args("op.plan", {"action_name": "op.plan"})
@@ -1207,7 +1200,7 @@ def test_two_proposals_before_dispatch_get_distinct_task_ids(run):
         assert store.insert_task(task.to_dict()) is True
 
 
-# ----------------- op.plan 修订预检（11-08 件3）
+# ----------------- op.plan 修订预检
 
 
 def _write_plan(run_dir: Path, op: str, plan: dict) -> None:
@@ -1220,9 +1213,8 @@ def _write_plan(run_dir: Path, op: str, plan: dict) -> None:
 def test_op_plan_revision_precheck_names_dropped_keys(run):
     """修订丢键当场点名：盘上 plan.json 有而提案没给的键进 warning。
 
-    真机 r2：0034 手拼修订连 align_command 都丢——到测量门才被发现，一整轮
-    白烧。预检挪到 emit 回执：agent 同会话即可补齐重提。盘上值为 None 的键
-    不是损失，不点名。
+    手拼修订丢键要到测量门才暴露，一整轮白烧。预检挪到 emit 回执：agent
+    同会话即可补齐重提。盘上值为 None 的键不是损失，不点名。
     """
     run_dir, store = run
     _write_plan(

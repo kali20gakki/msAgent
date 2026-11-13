@@ -7,8 +7,7 @@ agent 视图）、契约测试用它核对每个交接阶段都声明了产物�
 那条依赖在协调器开始调起 AI 会话之后必成环。
 
 **必填字段清单与 ``state/schema.py`` 的校验规则同源，改校验须同改此处。** 两处不一致
-时，报给 AI 会话的契约就是错的，而它只会按这里写——真机首轮 27 条字段名错误的根因
-就是契约与实际要求不在一处。
+时，报给 AI 会话的契约就是错的，而它只会按这里写。
 """
 
 from __future__ import annotations
@@ -33,10 +32,26 @@ __all__ = [
 # 此前只活在谓词层的冻结函数里（predicates 逐段手写调用），agent 视图要复现就得
 # 再抄一份分发表。两份表必漂移，而漂移的那份一定是没人维护的那份，故校验器进
 # 契约表本身：改校验规则时，路径、错误键、校验器在同一行上一起改。
+# F 蒸馏的等待物＝热点中性文件（run 级共享位，机器 tick 头蒸馏产出）；错误键为
+# None——冻结输入不校验它，机器出口也不设门（维持失败降级、G 照走原料），
+# 该行只服务交接提示与 agent 视图的「本阶段产物是什么」。
+def _validate_neutral(
+    data: Any, *, path: str, round_no: int  # noqa: ARG001
+) -> tuple[list, list]:
+    """中性文件的契约表形态包装：schema 校验器无告警面，补空告警列表对齐。"""
+    return schema.validate_hotspots_neutral(data, path=path), []
+
+
 HANDOFF_PRODUCTS: dict[
     str, tuple[str, str | None, Callable[..., tuple[list, list]]]
 ] = {
-    pm.ATTRIBUTION: (
+    pm.F_DISTILL: (
+        "hotspots_neutral.json",
+        None,
+        _validate_neutral,
+    ),
+    # G 派生的等待物＝候选档：建池与选中都写它，机器门 AT-1..AT-7 读它
+    pm.G_PLAN: (
         "round-{round}/hotspots.json",
         "hotspots_schema_errors",
         schema.validate_hotspots,
@@ -53,27 +68,47 @@ HANDOFF_PRODUCTS: dict[
     ),
 }
 
+# F 蒸馏（热点中性文件）的必填字段——与 state/schema.py 的
+# validate_hotspots_neutral 同源，改校验须同改此处。
+_NEUTRAL_FIELDS: tuple[str, ...] = (
+    "stack_fingerprint 非空对象（栈指纹——同指纹不重蒸、栈变必重蒸的判据面；",
+    "  轻量档与全量档都由控制面组，会话侧不要自造）",
+    "mode            lightweight | full（两档词表）",
+    "top_n           列表，零命中也给空列表；每项含：",
+    "  name          非空字符串（热点标识）",
+    "  score_pct     数值，占比百分比",
+    "  evidence      非空字符串列表（证据引用：哪个负载·rank·哪份账本·占比多少——",
+    "  热点排序可溯）",
+    "  dsl           可选；给则须在 ascendc | triton | torch 词表内",
+    "notes           可选；给了须为字符串列表（方法与边界披露：读了哪些件、",
+    "  分母口径、哪些形态没读到）",
+)
+
+# G 派生（候选档 hotspots.json）的必填字段清单。
+_HOTSPOTS_FIELDS: tuple[str, ...] = (
+    "round          整数，须等于所在目录的轮号（不是 round_no）",
+    "non_operator   布尔，是否为纯策略层瓶颈",
+    "candidates[]   候选数组，每项含：",
+    "  op           算子名（不是 name）",
+    "  source       vllm-ascend | vllm | cann",
+    "  dsl          ascendc | triton | torch",
+    "  status       selected | pending | exhausted | blocked",
+    "  score_pct    数值，耗时占比（必填，排序与天花板预估的基数）",
+    "selected 候选另须 source_path 非空、shapes_topn 非空，",
+    "且一轮只允许一个 selected，其 source/dsl 须为单值",
+    "（双源候选在 attribution.select 提案时以 args 的 source 定夺单值）",
+    "  notes 可选（非必填）：字符串数组注记段——采集 rank 截断等机器面事实",
+    "  随产物落档（截断 rank 已摘出归因输入，注记写明谁被摘、依据是什么），",
+    "  供后续轮次与终报追溯；写的话须是非空字符串数组",
+)
+
 # 交接阶段 → 回传产物的必填字段清单（随交接提示一并输出，每项一行）。
 # 与 state/schema.py 的校验规则同源，改校验须同改此处——两处不一致时，报给
 # AI 会话的契约就是错的，而它只会按这里写。
 # 逐行而非一整段：终端里几百字一行要靠自动折行读，而字段名正是要看清的东西。
 HANDOFF_REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
-    pm.ATTRIBUTION: (
-        "round          整数，须等于所在目录的轮号（不是 round_no）",
-        "non_operator   布尔，是否为纯策略层瓶颈",
-        "candidates[]   候选数组，每项含：",
-        "  op           算子名（不是 name）",
-        "  source       vllm-ascend | vllm | cann",
-        "  dsl          ascendc | triton | torch",
-        "  status       selected | pending | exhausted | blocked",
-        "  score_pct    数值，耗时占比（必填，排序与天花板预估的基数）",
-        "selected 候选另须 source_path 非空、shapes_topn 非空，",
-        "且一轮只允许一个 selected，其 source/dsl 须为单值",
-        "（双源候选在 attribution.select 提案时以 args 的 source 定夺单值）",
-        "  notes 可选（非必填）：字符串数组注记段——采集 rank 截断等机器面事实",
-        "  随产物落档（截断 rank 已摘出归因输入，注记写明谁被摘、依据是什么），",
-        "  供后续轮次与终报追溯；写的话须是非空字符串数组",
-    ),
+    pm.F_DISTILL: _NEUTRAL_FIELDS,
+    pm.G_PLAN: _HOTSPOTS_FIELDS,
     pm.OPERATOR_TUNING: (
         # 缩进行是形态总述不是字段（router 逐行取首词拼必填清单，缩进行跳过）
         "  下面十个字段全部写在根对象上（顶层平铺），不得嵌套分组——",

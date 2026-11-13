@@ -1,4 +1,4 @@
-# 域代理 I/O 规约（接口文档）· v1.2
+# 域代理 I/O 规约（接口文档）· v1.3
 
 > **面向对象**：接入 tuner_orchestrator 域槽位的代理作者（serving/quant，
 > 及后续 HYPERPARAM/KERNEL 等槽位开放后的接入方）。
@@ -112,7 +112,18 @@
 | `.scoring` | str | 文字钉：same-window same-machine pair、median of 3、candidate vs baseline |
 | `.warmup_runs`/`.measure_runs` | int | 预热/测量轮数 |
 | `.golden_check` | bool | 精度比对在不在 |
-| `.bench_protocol` | obj | `{tool: "aisbench", …perf 参数}` |
+| `.bench_protocol` | obj | 量具口径引用（两形，见下） |
+
+**`bench_protocol` 两形（v1.3）**：新 run＝**引用形**
+`{tool: "aisbench", tool_version, spec_file: {path, sha256}}`——量具口径
+（打多少、怎么打）全量外挂 run 级 **`bench_spec.json`**：PREFLIGHT 冻结
+（e2e_config → 上游名翻译＋请求总数缺省规则）、各域 brief 同引同 hash、
+经 `process.read_only_paths` 只读。键名对齐上游（`formal_requests`/
+`input_tokens`/`output_tokens`/`concurrency`/`shared_prefix_ratio`…）；
+spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝基线重建＋brief
+重发。存量 run resume（无冻结件）＝内联形 `{tool: "aisbench", …perf 参数}`，
+按现行 resolved 面走，不回改不补冻。spec 文件的字段全量见
+《tuner-基准口径spec文件方案-1112》（parent-level 设计档）§2。
 
 ### 1.7 `resource_grant`——分型面
 
@@ -138,7 +149,7 @@
 | `workspace_dir` | str | 你的隔离工作区（一切写入面的根） |
 | `scratch_dir`／`evidence_dir` | str | 草稿/证据子目录（约定，不设门） |
 | `result_path` | str | **交卷唯一路径**（workspace/result.json） |
-| `read_only_paths` | [str] | 读侧白名单（resolved/baseline/prior_artifacts/脊柱热点件/**上轮 private_state 盲转指针**） |
+| `read_only_paths` | [str] | 读侧白名单（resolved/baseline/prior_artifacts/脊柱热点件/**bench_spec.json 量具口径冻结件**/**上轮 private_state 盲转指针**） |
 | `deadline_wall_clock_s` | int | 墙钟预算 |
 | `budget.max_turns` | int | 会话步预算 |
 | `prior_state` | str?null | 上一域轮 result.json 路径（指针非内容） |
@@ -327,7 +338,8 @@ test_domain_brief_and_verify.py`（装配对账用例即活文档）。
 
 ## 7. 版本与变更
 
-- 现行 `schema_version`＝**1.2**（brief 与 result 同版同律）。
+- 现行 `schema_version`：**brief＝1.3**（v1.3 增量＝`bench_protocol` 改引用形）、
+  **result＝1.2**（本轮无增量）——两面各自更版，不再同版同律。
 - **加键/改语义＝契约变更**：先过 schema 评审（上游契约档更版），
   再动 `brief.py`/`result.py` 与本档——同 commit 落，不留漂移窗口。
 - 词表封闭是分层的：顶层键、段结构键、枚举值（status/kind/confidence）

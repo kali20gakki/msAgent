@@ -358,10 +358,10 @@ def test_held_port_blocks_with_env_reason_and_remedy():
 
 
 @pytest.mark.parametrize(
-    "phase", [pm.PREFLIGHT, pm.BASELINE, pm.E2E_VALIDATE, pm.ATTRIBUTION]
+    "phase", [pm.PREFLIGHT, pm.BASELINE, pm.E2E_VALIDATE, pm.G_PLAN]
 )
 def test_held_port_blocks_across_phases(phase):
-    """门在预相位段＝全相位统一（开发计划「一律 BLOCKED」原文；相位清单才会漂）。
+    """门在预相位段＝全相位统一（一律 BLOCKED；相位清单才会漂）。
     不因「当前阶段暂时用不着端口」放行——端口不会自己空出来，早停泊早给人信号。"""
     decision = predicates.decide_next_phase(
         _gate_inputs(phase=phase, port_held_by_other=True)

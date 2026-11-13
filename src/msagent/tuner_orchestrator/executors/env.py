@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from msagent.tuner_orchestrator.agents.runner import claude_executable
+from msagent.tuner_orchestrator.domains import bench_spec
 from msagent.tuner_orchestrator.executors.base import (
     ERROR_CONTRACT,
     ERROR_ENVIRONMENT,
@@ -307,9 +308,41 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 "detail": result.error_summary(),
             },
         )
+    # 量具口径冻结（环境核对通过＝版本可钉）：resolved → 上游名翻译 →
+    # run 根落 bench_spec.json。brief 的 bench_protocol 引用它，各域同引
+    # 同 hash。版本取自检查报告的 package_version（脚本探测的装机包版本），
+    # 报告不给版本＝任务失败（fail-closed：spec 钉不住版本就不冻）。
+    tool_version: str | None = None
+    if result.stdout:
+        try:
+            report = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            report = None
+        if isinstance(report, dict):
+            probed_version = report.get("package_version")
+            if isinstance(probed_version, str) and probed_version.strip():
+                tool_version = probed_version.strip()
+    if tool_version is None:
+        return failed(
+            "基准口径 spec 冻结失败：检查报告未给出 ais-bench-benchmark 的"
+            " package_version——spec 的 tool_version 无从钉住，量具口径不能冻结",
+            ERROR_ENVIRONMENT,
+        )
+    try:
+        spec_path = bench_spec.freeze(resolved, deps.run_dir, tool_version)
+    except ValueError as exc:
+        return failed(f"基准口径 spec 冻结失败：{exc}", ERROR_ENVIRONMENT)
     return succeeded(
-        artifacts=[artifact(PREFLIGHT_REPORT_REL_PATH, "preflight_report")],
-        metrics={"aisbench_env_ok": True, "aisbench_python": chosen},
+        artifacts=[
+            artifact(PREFLIGHT_REPORT_REL_PATH, "preflight_report"),
+            artifact(bench_spec.SPEC_REL.as_posix(), "bench_spec"),
+        ],
+        metrics={
+            "aisbench_env_ok": True,
+            "aisbench_python": chosen,
+            "bench_spec_version": tool_version,
+            "bench_spec_path": spec_path.name,
+        },
     )
 
 

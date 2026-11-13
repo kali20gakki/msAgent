@@ -1,19 +1,19 @@
-"""伪件全弧冒烟（v7 S0-3，开发计划 §4.1 收口门 ③）。
+"""伪件全弧冒烟。
 
 与既有单点测试的分工：既有用例各守一条边（⑥e 收口、结转、RB 门……），本文件
 把**多条边接成整弧**——用同一个协调器、同一条事件流连续 tick 推过多轮，守
-「弧接得上」这件事本身。重构（S2/S4）重排阶段轴时，单边用例可以逐条照着新轴
-改，**弧断了只有这里红**——这正是安全网要的信号。
+「弧接得上」这件事本身。重排阶段轴时，单边用例可以逐条照着新轴改，**弧断了
+只有这里红**——这正是安全网要的信号。
 
-三条弧（真机各有过一次的实弧形态）：
+三条弧：
 
 1. **⑥e 判弃→换候选→新轮调优**：op 机 CANDIDATE_EDIT 真实走 REJECT（两级
-   判定都自落事件）→ 相位收口 → ATTRIBUTION round-2 结转 → 分析师选次候选
-   → OPERATOR_TUNING round-2（27B round-1 GroupedMatmul 判弃弧的伪件版）。
+   判定都自落事件）→ 相位收口 → G 派生 round-2 结转 → 分析师选次候选
+   → OPERATOR_TUNING round-2。
 2. **AT-4 准入禁令防僵尸复活**：判弃过的算子被重选 → 相位自环 next_candidate
-   换候选、不进 OT（27B 复选弧「新 run 可复选、run 内不可复活」的机器面）。
-3. **rollback_then_stop 收口**：verdict 判 rollback → ROLLBACK 复验过 →
-   DECIDE 路由 → CLOSE 落 stop_reason（27B run A 终局的伪件版）。
+   换候选、不进 OT（「新 run 可复选、run 内不可复活」的机器面）。
+3. **rollback_then_continue 开下一宏周期**：verdict 判 rollback → DECIDE 先遣
+   ROLLBACK → 回退复验过 → DECIDE 重判路由 E′ 开下一轮（keep_continue 宏周期边）。
 
 夹具全部沿用 ``test_coordinator`` 的既有形态（``_write_hotspots`` /
 ``_write_tuning_result`` / make_coordinator）——**不在冒烟里发明第二种夹具
@@ -48,7 +48,7 @@ def _json(path: Path, payload) -> None:
 
 
 def _register_tuning_result(coordinator, round_no: int = 1) -> None:
-    """合规交卷的登记面（serial 6 形态）：⑥e 收口的 _concluded 含登记维度，
+    """合规交卷的登记面：⑥e 收口的 _concluded 含登记维度，
     直写未登记＝仍在迭代不收口。"""
     coordinator.store.append_event(
         "intent_product_submitted",
@@ -114,7 +114,7 @@ def _select_next_candidate(coordinator, round_no: int = 2) -> None:
     （selected 的 schema 面与 _write_hotspots 缺省 selected 同形）。
 
     走 ``coordinator.artifacts.write_json``（写＋登记原子面，结转/分析师通道
-    同款）：结转把 round-N hotspots 登记进产物账后，裸改文件会撞 #31 防篡改
+    同款）：结转把 round-N hotspots 登记进产物账后，裸改文件会撞防篡改
     门（BLOCKED_ROUND_ARTIFACT）——重交必须同路登记。"""
     coordinator.artifacts.write_json(
         f"round-{round_no}/hotspots.json",
@@ -170,9 +170,10 @@ def test_arc_declared_negative_reject_switches_candidate_and_round(tmp_path):
     coordinator = make_coordinator(tmp_path)
     try:
         _seed_declared_negative_session(coordinator, op_state=om.CANDIDATE_EDIT)
-        # —— 弧第一段：OT 内 op 机判弃 → 相位收口 → ATTRIBUTION round-2
-        visited = _drive(coordinator, pm.ATTRIBUTION)
-        assert coordinator.machine.phase == pm.ATTRIBUTION, visited
+        # —— 弧第一段：OT 内 op 机判弃 → 相位收口换轮 → F 蒸馏过站 → G 派生
+        # round-2 结转
+        visited = _drive(coordinator, pm.G_PLAN)
+        assert coordinator.machine.phase == pm.G_PLAN, visited
         assert coordinator.machine.round_no == 2
 
         events = coordinator.store.events()
@@ -207,7 +208,7 @@ def test_arc_declared_negative_reject_switches_candidate_and_round(tmp_path):
         _select_next_candidate(coordinator, round_no=2)
         visited = _drive(coordinator, pm.OPERATOR_TUNING)
         assert coordinator.machine.phase == pm.OPERATOR_TUNING, visited
-        # 换候选即换轮：OT→AT 才增轮，AT→OT 不增——round-2 保持
+        # 换候选即换轮：OT→F 才增轮，G→OT 不增——round-2 保持
         assert coordinator.machine.round_no == 2
         # 新候选起步＝op 机回 OP_BASELINE（op-rN.json 首次推进才落盘，冻结面读）
         fresh_inputs = coordinator._freeze(  # noqa: SLF001
@@ -234,8 +235,8 @@ def test_arc_readmission_ban_keeps_rejected_candidate_out(tmp_path):
     coordinator = make_coordinator(tmp_path)
     try:
         _seed_declared_negative_session(coordinator, op_state=om.REJECT)
-        _drive(coordinator, pm.ATTRIBUTION)
-        assert coordinator.machine.phase == pm.ATTRIBUTION
+        _drive(coordinator, pm.G_PLAN)
+        assert coordinator.machine.phase == pm.G_PLAN
         assert coordinator.machine.round_no == 2
 
         # 分析师把刚判弃的 demo_op 又选了回去（僵尸复活企图）——同走登记面
@@ -270,10 +271,10 @@ def test_arc_readmission_ban_keeps_rejected_candidate_out(tmp_path):
         )
         coordinator.tick()
 
-        # 禁令命中：相位停在 ATTRIBUTION（自环），决策 next_candidate 且文案点名
-        assert coordinator.machine.phase == pm.ATTRIBUTION
+        # 禁令命中：相位停在 G 派生（自环），决策 next_candidate 且文案点名
+        assert coordinator.machine.phase == pm.G_PLAN
         entry = coordinator.machine.state.history[-1]
-        assert entry["to"] == pm.ATTRIBUTION
+        assert entry["to"] == pm.G_PLAN
         assert entry["reason"] == pm.ExitReason.NEXT_CANDIDATE
         decision_events = [
             e
@@ -282,7 +283,7 @@ def test_arc_readmission_ban_keeps_rejected_candidate_out(tmp_path):
         ]
         assert "demo_op" in decision_events[-1]["payload"]["detail"]
         assert "准入禁令" in decision_events[-1]["payload"]["detail"]
-        # 轮不动：换候选重归因不换轮（OT→AT 才是换轮边）
+        # 轮不动：换候选重归因不换轮（OT→F 才是换轮边）
         assert coordinator.machine.round_no == 2
     finally:
         coordinator.close()
@@ -329,11 +330,10 @@ def _seed_round_summary(coordinator, round_no: int, *, gain_pct: float) -> None:
 
 
 def test_arc_rollback_then_continue_opens_next_macro_round(tmp_path):
-    """回退继续宏周期弧（run A 负收益轮的形态面）：E2E 负收益 → evaluate 真
-    判 rollback_then_continue → DECIDE 先遣 ROLLBACK → 回退复验过 → DECIDE
-    重判（同一轮数据、但 rollback_done 已置）→ 路由 PROFILE 开下一轮——
-    **DECIDE→PROFILE＝两条增轮边之一**（machine.py:227-235），换轮语义在这条
-    弧上钉死（S4a 逐边保留的目标语义）。
+    """回退继续宏周期弧：E2E 负收益 → evaluate 真判 rollback_then_continue →
+    DECIDE 先遣 ROLLBACK → 回退复验过 → DECIDE 重判（同一轮数据、但
+    rollback_done 已置）→ 路由 E′ 开下一轮——**DECIDE→E′＝kernel 宏循环
+    边界**，换轮语义在这条弧上钉死。
 
     预置 verdict 走不通（evaluate 声明 ``state_write`` 副作用＝永不幂等复用，
     每个 DECIDE tick 都重判重写）——本弧让判定库从合法盘面真算，顺带把
@@ -366,11 +366,11 @@ def test_arc_rollback_then_continue_opens_next_macro_round(tmp_path):
             == pm.ExitReason.ROLLED_BACK
         )
 
-        # —— 弧第三段：DECIDE 重判（rollback_done 已置＝不再对踢）→ PROFILE
-        # 开下一轮（keep_continue 宏周期边，round 1→2）
-        visited = _drive(coordinator, pm.PROFILE)
-        assert coordinator.machine.phase == pm.PROFILE, visited
-        assert coordinator.machine.round_no == 2, "DECIDE→PROFILE 应增轮"
+        # —— 弧第三段：DECIDE 重判（rollback_done 已置＝不再对踢）→ E′ 开下一轮
+        # （keep_continue 宏周期边界边，round 1→2）
+        visited = _drive(coordinator, pm.E_PRIME_REPROFILE)
+        assert coordinator.machine.phase == pm.E_PRIME_REPROFILE, visited
+        assert coordinator.machine.round_no == 2, "DECIDE→E′ 应增轮"
         reasons = [
             entry["reason"] for entry in coordinator.machine.state.history
         ]

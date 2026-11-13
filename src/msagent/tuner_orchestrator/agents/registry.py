@@ -74,8 +74,7 @@ class RoleSpec:
 
     ``tools`` 是**工具名**而非工具对象：本模块不构造工具，只声明该角色够得着哪些。
     ``skills`` 为该角色可见的 skill 模式清单（``category:name``，``*`` 通配）——
-    SB1-3 起它是**单一事实源**：session_config 按它物化 skill 进会话目录，
-    角色 yml 的 skills patterns 已随 yml 退役迁入此处。
+    它是**单一事实源**：session_config 按它物化 skill 进会话目录。
     ``prompt_sources`` 为角色说明的相对路径，装配时与按阶段渲染的提示词拼接。
     """
 
@@ -89,10 +88,9 @@ class RoleSpec:
     uses_intent_channel: bool = True
     forbidden: tuple[str, ...] = field(default_factory=tuple)
     # 单次调起的图执行步数上限。**按角色给，因为一次调起要做的事量差一个量级。**
-    # 真机验出 40 对归因不够：agent 节奏正常（取事实 → 提案被拒 → 读 hint 改对 →
-    # 再取事实），但 40 步耗尽时还没走到写产物那一步。一次归因要读 manifest、读
-    # profiling 交付件、排占比、定候选、再落盘，而每次工具调用要占两步。
-    # 整体超支由调起次数上限（``MAX_AGENT_INVOCATIONS``）那层兜，不靠把这个数压小。
+    # 一次归因要读 manifest、读 profiling 交付件、排占比、定候选、再落盘，每次
+    # 工具调用占两步——步数预算须够走到落盘那一步。整体超支由调起次数上限
+    # （``MAX_AGENT_INVOCATIONS``）那层兜，不靠把这个数压小。
     max_turns: int = 120
 
     def proposable_actions(self) -> tuple[str, ...]:
@@ -112,12 +110,11 @@ class RoleSpec:
 _ROLES: tuple[RoleSpec, ...] = (
     RoleSpec(
         name="analyst",
-        phases=(pm.ATTRIBUTION,),
+        phases=(pm.F_DISTILL, pm.G_PLAN),
         description="归因域：瓶颈在哪、是否可落地为算子问题、本轮选哪个候选",
         tools=CONTEXT_TOOLS + WRITE_TOOLS + LAB_TOOLS,
-        # TunerAnalyst.yml skills patterns 的迁移面（SB1-3，含漂移修正：旧
-        # registry 只有前两条，yml 里另给的三来源映射 skill 从未进 registry
-        # ——两处各执一份时 yml 是生效面，现在只剩这一份，按 yml 收编）
+        # skills 清单是唯一生效面（角色 yml 的 patterns 已退役）：
+        # 三来源映射 skill 必须在列，缺了会把只有该来源覆盖的候选误判成不可优化
         skills=(
             "profiler:*",
             "tuner:hotspot-op-attribution",

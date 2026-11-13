@@ -1,11 +1,11 @@
-"""analysis_run 触发通道的测试（analyst 放宽刀：分析实验沙箱）。
+"""analysis_run 触发通道的测试（分析实验沙箱）。
 
 覆盖 ``tasks/lab_tools.py``（触发器：契约校验/预算门 + 派发全链 + 幂等按输入
 内容换账）与 ``executors/lab.py``（沙箱执行器：落盘与执行、env 洗刷、脚本
 失败＝服务成功、毕即查双守护〔已登记产物 sha 与已知工程树 porcelain〕、保留
 清理），以及动作目录与角色装配映射。
 
-设计背景（11-08 用户拍板「要放宽」）：分析计算放开（CPU 沙箱、读侧开放
+设计背景：分析计算放开（CPU 沙箱、读侧开放
 run 目录）×测量不放开（env 无卡、测量仍只在控制面）。本文件钉三面——沙箱
 真的能算（读得着交付件、产物与留档都在）、门真的把得住（契约/预算/幂等）、
 主权纪律真的在应答里（成功 hint 提醒 score_pct 仍引自控制面采集件）。
@@ -162,7 +162,7 @@ def _build_env(run_dir: Path, deps: ExecutorDeps) -> _Env:
 
 @pytest.fixture
 def env(tmp_path: Path):
-    """出：派发链与读侧事实全真的沙箱环境（analyst 在 ATTRIBUTION 调起）。"""
+    """出：派发链与读侧事实全真的沙箱环境（analyst 在 G_PLAN 调起）。"""
     run_dir = tmp_path / "tuner-demo"
     (run_dir / "state").mkdir(parents=True)
     (run_dir / "round-1").mkdir(parents=True)
@@ -182,14 +182,14 @@ def _tools(env: _Env, *, budget: int = LAB_RUN_BUDGET) -> LabTools:
         store=env.store,
         dispatcher=env.dispatcher,
         run_dir=env.run_dir,
-        phase=pm.ATTRIBUTION,
+        phase=pm.G_PLAN,
         round_no=1,
         budget=budget,
     )
 
 
 def _refusals(env: _Env, *, reason: str) -> list[dict]:
-    """出：事件流里该原因的 analysis_run_refused 记录（#55：拒绝也留痕）。"""
+    """出：事件流里该原因的 analysis_run_refused 记录（拒绝也留痕）。"""
     rows = env.store.events(event_type="analysis_run_refused")
     return [
         row["payload"]
@@ -532,12 +532,12 @@ def test_a_timed_out_run_answers_with_the_timeout_hint(env):
 
 def test_analysis_run_maps_onto_the_action_catalogue():
     """通道不造新账：``analysis.run`` 在动作目录里 internal-only、只在
-    ATTRIBUTION——agent 无权提案它（提案它等于自己给自己派实验）；零资源
+    归因相位——agent 无权提案它（提案它等于自己给自己派实验）；零资源
     零副作用＝可幂等复用（同输入必同输出的纯计算）。"""
     meta = ac.action("analysis.run")
     assert meta is not None
     assert meta.proposable is False, "沙箱不可提案——触发权归会话，登记归目录"
-    assert pm.ATTRIBUTION in meta.phase_scope
+    assert set(meta.phase_scope) == {pm.F_DISTILL, pm.G_PLAN}
     assert not meta.requires_resources, "CPU 沙箱不占卡不占租约"
     assert not meta.side_effects, "声明副作用会被派发层踢出幂等复用"
 

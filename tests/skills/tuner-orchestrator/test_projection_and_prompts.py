@@ -139,7 +139,7 @@ def manifest_with(loads: dict[str, dict], window: int = 60) -> dict:
 def test_projection_reads_baseline_and_intent(tmp_path):
     """基线口径与意图被投进来——它们是后续一切比对的参照。"""
     run_dir = make_run(tmp_path, baseline=BASELINE)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert proj.baseline_throughput == 182.4
     assert proj.golden_consistency == 0.97
     assert proj.bench_lock["batch_size"] == 16
@@ -152,10 +152,10 @@ def test_projection_carries_the_unwired_s2d_fields_by_default(tmp_path):
     ——投影是唯一开卷文档，schema 若到接线日才补，就要同时动 schema、序列化与
     提示词三处；现在先钉「缺省在场」这一半。"""
     run_dir = make_run(tmp_path, baseline=BASELINE)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert proj.inbox_unread == ()
     assert proj.dynamic_tasks == ()
-    state = ct.get_state(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    state = ct.get_state(run_dir, phase=pm.G_PLAN, round_no=1)
     assert state["inbox_unread"] == []
     assert state["dynamic_tasks"] == []
 
@@ -188,7 +188,7 @@ def test_operator_stats_judged_by_present_not_missing(tmp_path):
         }
     )
     run_dir = make_run(tmp_path, baseline=BASELINE, manifest=manifest)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     by_name = {load.name: load for load in proj.loads}
     assert by_name["decode_128"].has_operator_stats is True
     assert by_name["prefill_2048"].has_operator_stats is False
@@ -207,7 +207,7 @@ def test_operator_stats_falls_back_to_deliverables_by_load(tmp_path):
     manifest = manifest_with(loads)
     manifest["deliverables_by_load"] = {"decode_128": ["op_statistic.csv"]}
     run_dir = make_run(tmp_path, baseline=BASELINE, manifest=manifest)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert proj.loads[0].has_operator_stats is True
 
 
@@ -239,7 +239,7 @@ def test_projection_lists_candidate_pool_when_nothing_selected(tmp_path):
         ],
     }
     run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert proj.selected is None
     assert proj.candidates_total == 20
     # 提示词不是档案：超出上限的给条数，细节由 AI 按需拉取
@@ -279,7 +279,7 @@ def test_carried_pool_renders_reject_provenance_and_ready_pendings(tmp_path):
         ],
     }
     run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots, round_no=2)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=2)
     assert proj.candidates[0]["rejected_in_round"] == 1
     assert proj.candidates[0]["reject_reason"] == "reject_below_threshold"
     assert proj.candidates[1]["located"] is True
@@ -318,7 +318,7 @@ def test_carried_env_or_build_rejection_renders_the_failure_tail(tmp_path):
         ],
     }
     run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots, round_no=2)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=2)
     text = render_role(proj, "analyst")
     assert "第 1 轮调优后被拒：reject_env_or_build" in text
     assert "失败尾行：RuntimeError: ERR02007 kDouble not supported" in text
@@ -358,7 +358,7 @@ def test_carried_under_threshold_renders_reading_and_revival_guide(tmp_path):
         ],
     }
     run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots, round_no=2)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=2)
     assert proj.candidates[0]["reject_facts"]["speedup_pct"] == 10.318
     text = render_role(proj, "analyst")
     assert "under_threshold" in text
@@ -388,7 +388,7 @@ def test_rejected_archive_bans_only_non_exempt_candidates(tmp_path):
             "bar_op": {"round": 2, "reason": "reject_below_threshold"},
         },
     )
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=2)
     # 豁免两类（env_or_build / below_threshold）可复活，不进禁令清单
     assert [item["op"] for item in proj.readmission_banned] == ["MatMulV2"]
     assert proj.readmission_banned[0]["round"] == 1
@@ -402,14 +402,14 @@ def test_ban_rendering_is_silent_without_a_non_exempt_archive(tmp_path):
     提示词多一段禁令说明只会稀释真正要看的东西。
     """
     run_dir = make_run(tmp_path, baseline=BASELINE)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert proj.readmission_banned == ()
     assert "已判死" not in render_role(proj, "analyst")
     _write(
         run_dir / "state" / "rejected_ops.json",
         {"demo_op": {"round": 1, "reason": "reject_env_or_build"}},
     )
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=2)
     assert proj.readmission_banned == ()
     assert "已判死" not in render_role(proj, "analyst")
 
@@ -426,7 +426,7 @@ def test_banned_candidates_render_as_a_hard_no_on_both_faces(tmp_path):
         run_dir / "state" / "rejected_ops.json",
         {"MatMulV2": {"round": 1, "reason": "reject_declared_negative"}},
     )
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=2)
     for text in (render_role(proj, "analyst"), render_handoff(proj)):
         assert "`MatMulV2`（第 1 轮被拒：reject_declared_negative）" in text
         # 硬禁说破：豁免外拒因不认新证据，历史 rationale 不构成复活依据
@@ -583,7 +583,7 @@ def test_projection_surfaces_schema_errors_of_existing_product(tmp_path):
     """
     hotspots = {"candidates": [{"name": "wrong_field"}]}  # 缺 round、op 写成 name
     run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert proj.product_present is True
     assert proj.schema_errors
     assert any("round" in e for e in proj.schema_errors)
@@ -676,7 +676,7 @@ def test_a_corrupt_hotspots_file_is_not_declared_passing(tmp_path):
     """hotspots 撞的是同一个洞：解析不了时此前也照"校验通过"陈述。"""
     run_dir = make_run(tmp_path, baseline=BASELINE)
     (run_dir / "round-1" / "hotspots.json").write_text("{ 坏的", encoding="utf-8")
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert proj.product_present is True
     assert any("无法读取或解析" in e for e in proj.schema_errors)
     text = render_handoff(proj)
@@ -689,7 +689,7 @@ def test_missing_facts_are_listed_explicitly(tmp_path):
     提示词里少一段，AI 不会知道那段本该存在；写上"本轮尚无采集清单"它才知道该先取。
     """
     run_dir = make_run(tmp_path)  # 既无基线也无采集清单
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     missing = proj.missing_facts
     assert any("基线吞吐" in item for item in missing)
     assert any("度量口径" in item for item in missing)
@@ -703,7 +703,7 @@ def test_missing_selected_is_reported_in_tuning_phase(tmp_path):
     assert any("选中候选" in item for item in proj.missing_facts)
 
 
-def test_missing_selected_is_reported_in_attribution_too(tmp_path):
+def test_missing_selected_is_reported_in_g_plan_too(tmp_path):
     """归因阶段同样要说（真机 1.95 r2 实锤）。
 
     判死候选被结转标 exhausted 后，池子 schema 合法但无 selected——「缺失事实」
@@ -725,7 +725,7 @@ def test_missing_selected_is_reported_in_attribution_too(tmp_path):
         ],
     }
     run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots, round_no=2)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=2)
     assert proj.selected is None
     assert any("选中候选" in item for item in proj.missing_facts)
 
@@ -740,7 +740,7 @@ def test_non_operator_pool_is_not_missing_a_selection(tmp_path):
         ],
     }
     run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert proj.non_operator is True
     assert not any("选中候选" in item for item in proj.missing_facts)
     # 交接提示词面同样放行：非算子瓶颈的合法产物走「直接 resume」原句
@@ -748,7 +748,7 @@ def test_non_operator_pool_is_not_missing_a_selection(tmp_path):
     assert "直接执行下方 resume 即可" in text
 
 
-def test_attribution_prompt_says_a_valid_pool_still_needs_a_selection(tmp_path):
+def test_g_plan_prompt_says_a_valid_pool_still_needs_a_selection(tmp_path):
     """schema 合法 ≠ 阶段完成（真机 1.95 r2 实锤）。
 
     无 selected 的归因池若照旧教 agent「直接 resume 即可」，它就照做收工零提案
@@ -778,7 +778,7 @@ def test_attribution_prompt_says_a_valid_pool_still_needs_a_selection(tmp_path):
         ],
     }
     run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots, round_no=2)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=2)
     # auto 会话面（render_role）：缺失事实直达事实节——serial 4 读得到「还差
     # 一个 selected」这一现在时真相，不再被上一场的收尾说明带偏
     role_text = render_role(proj, "analyst")
@@ -790,11 +790,11 @@ def test_attribution_prompt_says_a_valid_pool_still_needs_a_selection(tmp_path):
     assert "直接执行下方 resume 即可" not in text
 
 
-def test_attribution_prompt_with_a_selection_keeps_the_passing_line(tmp_path):
+def test_g_plan_prompt_with_a_selection_keeps_the_passing_line(tmp_path):
     """有 selected 的合法池照旧——反向对照，防把正常重入也拦下。"""
     hotspots = {"round": 2, "non_operator": False, "candidates": [SELECTED]}
     run_dir = make_run(tmp_path, baseline=BASELINE, hotspots=hotspots, round_no=2)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=2)
     text = render_handoff(proj)
     assert "直接执行下方 resume 即可" in text
     assert "尚无 selected 候选" not in text
@@ -821,7 +821,7 @@ def test_projection_collects_round_history(tmp_path):
         },
     }
     run_dir = make_run(tmp_path, baseline=BASELINE, rounds=rounds, round_no=2)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=2)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=2)
     assert [r.round_no for r in proj.rounds] == [1, 2]
     assert proj.rounds[1].action == "rollback"
     assert proj.rounds[1].gain_vs_last_effective_pct == -2.0
@@ -835,7 +835,7 @@ def test_projection_tolerates_corrupt_products(tmp_path):
     run_dir = make_run(tmp_path)
     (run_dir / "baseline").mkdir(parents=True, exist_ok=True)
     (run_dir / "baseline" / "baseline.json").write_text("{ 坏的", encoding="utf-8")
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert proj.baseline_throughput is None
 
 
@@ -846,7 +846,7 @@ def test_projection_reads_store_facts(tmp_path):
     store.create_run(model="Qwen2.5-Coder-0.5B")
     store.request_approval("ap-1", "CANN_CLONE", {"repo": "cann-ops"})
     try:
-        proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1, store=store)
+        proj = project(run_dir, phase=pm.G_PLAN, round_no=1, store=store)
     finally:
         store.close()
     assert proj.model == "Qwen2.5-Coder-0.5B"
@@ -867,7 +867,7 @@ def test_projection_reads_denial_history(tmp_path):
         },
     )
     try:
-        proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1, store=store)
+        proj = project(run_dir, phase=pm.G_PLAN, round_no=1, store=store)
     finally:
         store.close()
     assert proj.denials and proj.denials[-1]["rule"] == "coordinator_managed_action"
@@ -898,7 +898,7 @@ def test_handoff_prompt_states_product_fields_and_next_command(tmp_path):
 
 def test_handoff_prompt_names_the_role_and_its_file(tmp_path):
     """指明角色并指向角色说明——纪律在那边，本提示词只给本轮事实。"""
-    text = _handoff(tmp_path, pm.ATTRIBUTION)
+    text = _handoff(tmp_path, pm.G_PLAN)
     assert "analyst" in text
     assert "roles/analyst.md" in text
 
@@ -921,7 +921,7 @@ def test_handoff_prompt_warns_which_load_lacks_operator_stats(tmp_path):
             },
         }
     )
-    text = _handoff(tmp_path, pm.ATTRIBUTION, manifest=manifest)
+    text = _handoff(tmp_path, pm.G_PLAN, manifest=manifest)
     assert "只有时间线级产物" in text
     assert "别在这里找算子占比" in text
 
@@ -931,7 +931,7 @@ def test_handoff_prompt_shows_schema_errors_and_says_not_to_redo(tmp_path):
 
     照字段改正与重做一遍分析，代价差一个数量级。
     """
-    text = _handoff(tmp_path, pm.ATTRIBUTION, hotspots={"candidates": [{"name": "x"}]})
+    text = _handoff(tmp_path, pm.G_PLAN, hotspots={"candidates": [{"name": "x"}]})
     assert "校验未通过" in text
     assert "不必重做分析" in text
 
@@ -939,7 +939,7 @@ def test_handoff_prompt_shows_schema_errors_and_says_not_to_redo(tmp_path):
 def test_handoff_prompt_truncates_long_error_lists(tmp_path):
     """错误条数多时截断并指向事件流，不把命令行冲掉。"""
     candidates = [{"name": f"op{i}"} for i in range(20)]
-    text = _handoff(tmp_path, pm.ATTRIBUTION, hotspots={"candidates": candidates})
+    text = _handoff(tmp_path, pm.G_PLAN, hotspots={"candidates": candidates})
     assert "另有" in text and "events/events.jsonl" in text
 
 
@@ -985,7 +985,7 @@ def test_handoff_prompt_declares_a_valid_tuning_result_passing(tmp_path):
 def test_handoff_prompt_lists_missing_facts(tmp_path):
     """缺失的事实在提示词里被明说是"确实没有"，而非留白。"""
     run_dir = make_run(tmp_path)
-    text = render_handoff(project(run_dir, phase=pm.ATTRIBUTION, round_no=1))
+    text = render_handoff(project(run_dir, phase=pm.G_PLAN, round_no=1))
     assert "确实没有" in text
     assert "不是漏写" in text
 
@@ -1038,7 +1038,7 @@ def test_role_prompt_renders_proposable_actions(tmp_path):
     只渲染当前够得着的——提示词里出现一个不可提案的动作，它就会去提然后被拒。
     """
     run_dir = make_run(tmp_path, baseline=BASELINE)
-    text = render_role(project(run_dir, phase=pm.ATTRIBUTION, round_no=1), "analyst")
+    text = render_role(project(run_dir, phase=pm.G_PLAN, round_no=1), "analyst")
     assert "attribution.select" in text
     assert "score_pct" in text  # 证据要求
     assert "bench.perf" not in text  # 不可提案的不渲染
@@ -1046,14 +1046,14 @@ def test_role_prompt_renders_proposable_actions(tmp_path):
 
 
 def test_eprime_segment_renders_the_distillation_face(tmp_path):
-    """E′ 段（segment="eprime"）的任务句与 skill 节换副面孔（v7 S3d）。
+    """E′ 段（segment="eprime"）的任务句与 skill 节换副面孔。
 
     任务句蒸**证据**（结构判读蒸馏→``attribution.distill``），skill 节从
     「按其微流程严格执行」翻成「G 段微流程参考、本段不执行」——同一角色
     两段各自看到自己的活，谁也不会顺手把对面那份干了。
     """
     run_dir = make_run(tmp_path, baseline=BASELINE)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.F_DISTILL, round_no=1)
     text = render_role(proj, "analyst", segment="eprime")
     assert "结构判读蒸馏" in text
     assert "attribution.distill" in text
@@ -1070,10 +1070,10 @@ def test_g_segment_prompt_face_is_unchanged_by_segmentation(tmp_path):
 
     ``attribution.distill`` 会出现在 G 段的可提案动作表里（相位动作表两段
     共用）——已照录的容忍面：任务句导向已把两段分开，动作本身过 schema 门、
-    可审计；S4b-7 相位迁移时自然收口。
+    可审计。
     """
     run_dir = make_run(tmp_path, baseline=BASELINE)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     text = render_role(proj, "analyst")
     # E′ 任务句不进 G 段——「轻量程序档已跑过」是 E′ 句独有片段；「结构判读
     # 蒸馏」字样会经动作表里的 distill 描述出现（相位动作表两段共用，合法）
@@ -1085,9 +1085,9 @@ def test_g_segment_prompt_face_is_unchanged_by_segmentation(tmp_path):
 
 
 def test_eprime_segment_falls_back_to_g_sentence_off_table(tmp_path):
-    """段键拼错的防御面：eprime 段打在没上 E′ 表的相位上，任务句回 G 句
-    而不是空任务或崩溃——回退不吞错，值得一眼看出（v1 只有 ATTRIBUTION
-    有 E′ 段）。"""
+    """段键拼错的防御面：eprime 段打在没上 E′ 表的相位上，任务句回该相位
+    自己的提案句而不是空任务或崩溃——回退不吞错，值得一眼看出（只有
+    F 蒸馏相位有 E′ 段）。"""
     run_dir = make_run(
         tmp_path,
         baseline=BASELINE,
@@ -1110,7 +1110,7 @@ def test_role_prompt_renders_denial_history(tmp_path):
     )
     try:
         text = render_role(
-            project(run_dir, phase=pm.ATTRIBUTION, round_no=1, store=store), "analyst"
+            project(run_dir, phase=pm.G_PLAN, round_no=1, store=store), "analyst"
         )
     finally:
         store.close()
@@ -1207,7 +1207,7 @@ def test_load_fact_analysis_files_follow_canon_and_skip_byproducts():
     )
 
 
-def test_attribution_prompt_pins_multi_source_ranking_and_lists_files(tmp_path):
+def test_g_plan_prompt_pins_multi_source_ranking_and_lists_files(tmp_path):
     """归因提示词钉死多源排行口径，并投出各负载的在场分析件清单。
 
     27B 真机教训：机器渲染面只提 op_statistic/kernel_details（「按它排算子耗时
@@ -1239,7 +1239,7 @@ def test_attribution_prompt_pins_multi_source_ranking_and_lists_files(tmp_path):
         }
     )
     run_dir = make_run(tmp_path, baseline=BASELINE, manifest=manifest)
-    text = render_role(project(run_dir, phase=pm.ATTRIBUTION, round_no=1), "analyst")
+    text = render_role(project(run_dir, phase=pm.G_PLAN, round_no=1), "analyst")
 
     # 多源口径注记与通信数据源语义进渲染面
     assert "零通信行" in text
@@ -1257,10 +1257,10 @@ def test_attribution_prompt_pins_multi_source_ranking_and_lists_files(tmp_path):
         TASK_BY_PHASE,
     )
 
-    assert "零通信行" in TASK_BY_PHASE[pm.ATTRIBUTION]
-    assert "不得单源排行" in TASK_BY_PHASE[pm.ATTRIBUTION]
-    assert "零通信行" in ROLE_TASK_BY_PHASE[pm.ATTRIBUTION]
-    assert "不得单源排行" in ROLE_TASK_BY_PHASE[pm.ATTRIBUTION]
+    assert "零通信行" in TASK_BY_PHASE[pm.G_PLAN]
+    assert "不得单源排行" in TASK_BY_PHASE[pm.G_PLAN]
+    assert "零通信行" in ROLE_TASK_BY_PHASE[pm.G_PLAN]
+    assert "不得单源排行" in ROLE_TASK_BY_PHASE[pm.G_PLAN]
 
 
 # ------------------------------------------- S3c E′ 共享先验进 G 的视野
@@ -1300,7 +1300,7 @@ def _seed_neutral(run_dir: Path) -> None:
     )
 
 
-def test_neutral_prior_is_projected_and_rendered_for_attribution(tmp_path):
+def test_neutral_prior_is_projected_and_rendered_for_g_plan(tmp_path):
     """S3c：E′ 共享先验进投影与交接/提案两形态提示词——先验读数、逐面证据
     行、方法披露全渲染；「不是选型结论」的框与读数同场（共享先验不共享
     判断权——框丢了，先验就会被当成答案）。"""
@@ -1317,7 +1317,7 @@ def test_neutral_prior_is_projected_and_rendered_for_attribution(tmp_path):
     run_dir = make_run(tmp_path, baseline=BASELINE, manifest=manifest)
     _seed_neutral(run_dir)
 
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert proj.hotspots_prior is not None
     assert proj.hotspots_prior["mode"] == "lightweight"
     assert proj.hotspots_prior["top_n"][0]["name"] == "GroupedMatmul"
@@ -1346,7 +1346,7 @@ def test_neutral_prior_and_candidates_flow_coexist(tmp_path):
     )
     _seed_neutral(run_dir)
 
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert proj.candidates_total == 1
     assert proj.selected is not None and proj.selected["op"] == SELECTED["op"]
     assert proj.hotspots_prior is not None
@@ -1356,13 +1356,13 @@ def test_neutral_prior_and_candidates_flow_coexist(tmp_path):
     assert "E′ 共享先验" in text, "selected 在场不挤掉先验节"
 
 
-def test_neutral_prior_absence_is_explicit_for_attribution_only(tmp_path):
+def test_neutral_prior_absence_is_explicit_for_g_plan_only(tmp_path):
     """缺席说缺席（「显式列出而非省略」）：无中性文件的 run，归因提示词带
     显式缺席行——AI 才知道先验本该在场、该回到原料自判；非归因相不渲染
     该节（先验是归因相的共享证据）。"""
     run_dir = make_run(tmp_path, baseline=BASELINE)
 
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert proj.hotspots_prior is None
     text = render_handoff(proj)
     assert "E′ 共享先验" in text
@@ -1402,13 +1402,13 @@ def test_projection_gives_physical_paths_of_deliverables(tmp_path):
             }
         ),
     )
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert proj.loads[0].output_dirs
     assert "rank0_16047" in proj.loads[0].output_dirs[0]
     assert "ASCEND_PROFILER_OUTPUT" in render_handoff(proj)
 
 
-def test_truncated_ranks_are_dropped_from_attribution_input(tmp_path):
+def test_truncated_ranks_are_dropped_from_g_plan_input(tmp_path):
     """【刀③ 刀D】截断 rank 摘出归因输入：output_dirs 不渲染、截断事实进提示词。
 
     名单来自 manifest（采集校验的判定），投影不重算——两处各判一套必漂移。
@@ -1451,7 +1451,7 @@ def test_truncated_ranks_are_dropped_from_attribution_input(tmp_path):
         }
     )
     make_run(tmp_path, baseline=BASELINE, manifest=manifest)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     load = proj.loads[0]
     assert load.truncated_ranks == (ranks[2],)
     assert load.rank_note
@@ -1497,7 +1497,7 @@ def test_clean_manifest_renders_all_ranks_without_truncation_warning(tmp_path):
         }
     )
     make_run(tmp_path, baseline=BASELINE, manifest=manifest)
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     load = proj.loads[0]
     assert load.truncated_ranks == ()
     assert load.rank_note is None
@@ -1536,7 +1536,7 @@ def test_op_shape_summary_is_visible_in_analysis_files_and_prompt(tmp_path):
             }
         ),
     )
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert "op_shape_topn.csv" in proj.loads[0].analysis_files
     text = render_role(proj, "analyst")
     assert "预聚合摘要" in text
@@ -1557,7 +1557,7 @@ def test_op_shape_summary_is_visible_in_analysis_files_and_prompt(tmp_path):
             }
         ),
     )
-    old_proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    old_proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert "op_shape_topn.csv" not in old_proj.loads[0].analysis_files
     assert "预聚合摘要" not in render_role(old_proj, "analyst")
 
@@ -1612,7 +1612,7 @@ def test_projection_reads_cann_preauthorization(tmp_path):
         run_dir / "baseline" / "resolved.json",
         {"tuning": {"cann_auto_clone": False}},
     )
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert proj.cann_auto_clone is False
     text = render_handoff(proj)
     assert "未预授权" in text and "cann_auto_clone" in text
@@ -1628,7 +1628,7 @@ def test_preauthorization_absent_is_not_rendered_as_false(tmp_path):
     """配置里没有该字段时不渲染——"没配"与"配成 false"是两件事。"""
     run_dir = make_run(tmp_path, baseline=BASELINE)
     _write(run_dir / "baseline" / "resolved.json", {"tuning": {}})
-    proj = project(run_dir, phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(run_dir, phase=pm.G_PLAN, round_no=1)
     assert proj.cann_auto_clone is None
     assert "cann_auto_clone" not in render_handoff(proj)
 
@@ -1641,14 +1641,14 @@ def test_incomplete_bench_lock_is_flagged(tmp_path):
     """
     partial = {**BASELINE, "bench_lock": {"model_name": "demo", "model_path": "/m"}}
     run_dir = make_run(tmp_path, baseline=partial)
-    text = render_handoff(project(run_dir, phase=pm.ATTRIBUTION, round_no=1))
+    text = render_handoff(project(run_dir, phase=pm.G_PLAN, round_no=1))
     assert "只锁了这些" in text and "batch_size" in text
     assert "已锁定，不得改动" not in text
 
 
 def test_complete_bench_lock_is_not_flagged(tmp_path):
     """口径齐备时照常写"已锁定"，不加无谓的警告。"""
-    text = _handoff(tmp_path, pm.ATTRIBUTION)
+    text = _handoff(tmp_path, pm.G_PLAN)
     assert "已锁定，不得改动" in text and "只锁了这些" not in text
 
 
@@ -1659,7 +1659,7 @@ def test_prompt_names_the_required_skill(tmp_path):
     工作目录的 ``.claude/skills/``，教路径是给 Read 直读兜底——skill 机制在
     headless 会话的装载行为不成为单点依赖。
     """
-    attribution = _handoff(tmp_path / "a", pm.ATTRIBUTION)
+    attribution = _handoff(tmp_path / "a", pm.G_PLAN)
     assert "先读 skill「hotspot-op-attribution」" in attribution
     assert ".claude/skills/hotspot-op-attribution/SKILL.md" in attribution
     assert "三来源能力映射是硬要求" in attribution
@@ -1706,11 +1706,11 @@ def test_operator_role_file_teaches_the_probe_not_abstinence():
 def test_next_handoff_phase_is_computed_from_the_transition_table(tmp_path):
     """ "下一个要接管的阶段"按迁移表算，不是静态列举三个。
 
-    答案取决于当前位置：PROFILE 之后直接是 ATTRIBUTION，E2E_VALIDATE 之后要先过
-    DECIDE 才回到 ATTRIBUTION。
+    答案取决于当前位置：PROFILE 之后要先过 E′ 重测与 F 蒸馏才到 G 派生，
+    E2E_VALIDATE 之后要先过 DECIDE 才回到 E′——两处第一站都是 F 蒸馏。
     """
-    assert "ATTRIBUTION" in _handoff(tmp_path / "a", pm.PROFILE)
-    assert "ATTRIBUTION" in _handoff(tmp_path / "b", pm.E2E_VALIDATE)
+    assert "F_DISTILL" in _handoff(tmp_path / "a", pm.PROFILE)
+    assert "F_DISTILL" in _handoff(tmp_path / "b", pm.E2E_VALIDATE)
 
 
 def test_close_phase_says_no_handoff_ahead(tmp_path):
@@ -1737,7 +1737,7 @@ def test_prompt_lists_every_required_arg_including_either_or(tmp_path):
     store.create_run(model="demo")
     try:
         for phase, role in (
-            (pm.ATTRIBUTION, "analyst"),
+            (pm.G_PLAN, "analyst"),
             (pm.OPERATOR_TUNING, "operator"),
         ):
             proj = project(run_dir, phase=phase, round_no=1, store=store)
@@ -1846,7 +1846,7 @@ def test_proposal_prompt_states_how_to_call_the_write_tool(tmp_path):
     store.create_run(model="demo")
     try:
         for phase, role in (
-            (pm.ATTRIBUTION, "analyst"),
+            (pm.G_PLAN, "analyst"),
             (pm.OPERATOR_TUNING, "operator"),
         ):
             text = render_role(
@@ -2039,7 +2039,7 @@ def test_agent_task_failures_is_the_one_intake_for_all_three_consumers(tmp_path)
             store, phase=pm.OPERATOR_TUNING, round_no=1
         )] == ["r001-op.edit-0045", "r001-op.plan-0009"]
         # phase / 全量不过滤（why_denied 走的形态）
-        assert om.agent_task_failures(store, phase=pm.ATTRIBUTION) == []
+        assert om.agent_task_failures(store, phase=pm.G_PLAN) == []
         assert len(om.agent_task_failures(store)) == 3
         # limit=1 取本轮末笔；跨轮不携带：上轮的拒收不说给下轮的新现场
         last = om.last_edit_refusal(store, phase=pm.OPERATOR_TUNING, round_no=1)
@@ -2242,7 +2242,7 @@ def test_pending_section_says_a_request_alone_is_not_progress(tmp_path):
 
 def test_pending_section_absent_outside_operator_tuning(tmp_path):
     """归因阶段不渲染这一节：那条待提案判断是算子子状态机的，不是通用的。"""
-    proj = project(_seed_operator_run(tmp_path), phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(_seed_operator_run(tmp_path), phase=pm.G_PLAN, round_no=1)
     assert proj.pending_action == ""
     assert "控制面此刻在等什么" not in render_role(proj, "analyst")
 
@@ -2313,7 +2313,7 @@ def test_pending_for_a_rejected_candidate_points_to_the_phase_exit():
     assert "SUBMIT_RESULT" in pending.action and "tuning_result" in pending.action
     assert "tuning_result.json" in pending.why
     assert "build_failed=true" in pending.why
-    assert "ATTRIBUTION" in pending.why
+    assert "次候选" in pending.why
     # 字段清单与 handoff 契约逐行同步（#30）：手抄清单漏了 round/op，真机 a30
     # 一字不差按单交付、被 handoff 拒掉两个必填——agent 给出的每个字都照做了，
     # 缺的字单上说没有
@@ -2673,7 +2673,7 @@ def test_continuation_only_reads_this_phase_and_round(tmp_path):
     无关的上下文不是中性的：它会被当成指示。
     """
     run_dir = _seed_operator_run(tmp_path)
-    store = _with_invocations(run_dir, ["归因阶段的话"], phase=pm.ATTRIBUTION)
+    store = _with_invocations(run_dir, ["归因阶段的话"], phase=pm.G_PLAN)
     try:
         proj = project(run_dir, phase=pm.OPERATOR_TUNING, round_no=1, store=store)
         assert proj.last_note == ""
@@ -2928,7 +2928,7 @@ def test_projection_carries_the_iteration_history(tmp_path):
 
 def test_other_phases_carry_no_iteration_history(tmp_path):
     """非算子调优阶段不组装迭代历史——那节的数字只对当前候选有意义。"""
-    proj = project(_tuning_run(tmp_path), phase=pm.ATTRIBUTION, round_no=1)
+    proj = project(_tuning_run(tmp_path), phase=pm.G_PLAN, round_no=1)
     assert proj.op_iteration == {}
 
 

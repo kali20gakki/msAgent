@@ -1,47 +1,47 @@
-"""E′ 轻量档（S3a/S3b）：profile 原料 → 热点中性文件（纯程序 Top-N＋预聚合＋栈指纹）。
+"""E′ 轻量档：profile 原料 → 热点中性文件（纯程序 Top-N＋预聚合＋栈指纹）。
 
-开发计划 §S3：ATTRIBUTION 相内两步化——E′ 步读 profile 原料产**域中立**的
-hotspots 中性文件（脊柱持有、多相位共享），G 步读它产各域自有的
-attribution_plan（判断权在各域）。本模块是 E′ 的**轻量档**：纯程序、零调起；
-全量档（analyst 咨询，S3d）以同一 schema 接入——两档同 schema（``mode``
-词表 ``lightweight``/``full``），轻量档失败可降级继续、降级不阻塞相位。
-全量档执行器 :func:`distill_full` 也在本模块——写侧单源 :func:`write_neutral`
-不变，变的只是调用方（analyst 会话经 ``attribution.distill`` 提案进来）。
+归因两步化的证据步：E′ 步读 profile 原料产**域中立**的 hotspots 中性文件
+（脊柱持有、多相位共享），G 步读它产各域自有的 attribution_plan（判断权
+在各域）。本模块是 E′ 的**轻量档**：纯程序、零调起；全量档（analyst 咨询）
+以同一 schema 接入——两档同 schema（``mode`` 词表 ``lightweight``/``full``），
+轻量档失败可降级继续、降级不阻塞相位。全量档执行器 :func:`distill_full`
+也在本模块——写侧单源 :func:`write_neutral` 不变，变的只是调用方
+（analyst 会话经 ``attribution.distill`` 提案进来）。
 
 原料与多源纪律（热点排行不得单源）：
-- **位置多源**（S3e 钉位 ①(c)「多源同池须两处都读」）：G 侧归因采集落
-  ``round-N/profiling/``（collect ``archive_scope=attribution``）、Q 轮复验
-  采集落 ``round-N/e2e/profiling/``（``archive_scope=e2e``——collect 的
-  scope 分流正是为不覆盖 G 侧目录，E′ 读侧照抄同一分流）；两处都读、
-  合池成账，换任一处采集都变指纹。e2e 侧无独立 manifest（validate 只扫
-  G 侧 ``profiling/``）：截断过滤不适用、rank 选择退化为排序首个，落披露
+- **位置多源**：G 侧归因采集落 ``round-N/profiling/``（collect
+  ``archive_scope=attribution``）、Q 轮复验采集落
+  ``round-N/e2e/profiling/``（``archive_scope=e2e``——collect 的 scope
+  分流正是为不覆盖 G 侧目录，E′ 读侧照抄同一分流）；两处都读、合池成账，
+  换任一处采集都变指纹。e2e 侧无独立 manifest（validate 只扫 G 侧
+  ``profiling/``）：截断过滤不适用、rank 选择退化为排序首个，落披露
   不静默；
-- AI_Core 面读 ``op_shape_topn.csv``——刀④ 预聚合摘要（per-rank colocate、
+- AI_Core 面读 ``op_shape_topn.csv``——预聚合摘要（per-rank colocate、
   ``Share(%)`` 分母＝operator_details 全表，免读 14MB 明细），按 Name 跨
-  shape 二次聚合；hcom 名的行路由通信面记账、不进算子面（防同算子双面重复
-  记账）；
-- 通信面扫 ``kernel_details.csv`` 的通信行（判据与 analyst 第一手脚本同源：
-  名含 hcom／Type 含 COMMUNICATION／Accelerator Core 含 HCCL），分母＝同
-  文件 kernel busy（与 op_statistic「Ratio 分母＝设备 busy」同口径家族）；
+  shape 二次聚合；hcom 名的行路由通信面记账、不进算子面（防同算子双面
+  重复记账）；
+- 通信面扫 ``kernel_details.csv`` 的通信行（判据与 analyst 第一手脚本
+  同源：名含 hcom／Type 含 COMMUNICATION／Accelerator Core 含 HCCL），
+  分母＝同文件 kernel busy（与 op_statistic「Ratio 分母＝设备 busy」
+  同口径家族）；
 - rank 选择遵循 manifest 截断判定（``profile_manifest.json`` 各负载
-  ``rank_completeness.truncated``，刀③ 刀D 口径）：截断 rank 不得作为排行
-  依据，判定单源在 manifest、此处不重算；取排序后首个非截断 rank（e2e
-  侧同负载名不受 G 侧截断名单波及——那是另一次采集的判定，跨采集不适用）。
+  ``rank_completeness.truncated``）：截断 rank 不得作为排行依据，判定
+  单源在 manifest、此处不重算；取排序后首个非截断 rank（e2e 侧同负载名
+  不受 G 侧截断名单波及——那是另一次采集的判定，跨采集不适用）。
 
-判断权边界（「共享先验不共享判断权」）：本档只产 name／score_pct／evidence，
-不赋 dsl、不下选型结论——那是 G 步的判断面。分母口径、截断处置、已知边界
-全部进 notes 交判读者。
+判断权边界（「共享先验不共享判断权」）：本档只产 name／score_pct／
+evidence，不赋 dsl、不下选型结论——那是 G 步的判断面。分母口径、截断
+处置、已知边界全部进 notes 交判读者。
 
-落盘（S3b＝轮私有 ``round-N/`` 下；**S3f 起＝run 级共享位** ``hotspots_
-neutral.json``——§5.2「位置」行：脊柱持有、跨轮共享，换候选边的新轮不走
-PROFILE、共享先验是它唯一的结构先验来源）——与老 ``round-N/hotspots.json``
-（candidates 形态、既有消费者零改动）**分名并存**，互不替代（S1-6 分野）。
-轮私有旧位置由盘面迁移链接走（migration v0→1 ``hotspots-shared-location``，
-StateStore 装载点先备后改：最高轮件搬共享位、旧轮件原样留档）；读侧另带
-v0 回退（:func:`read_neutral` 兼容旧轮私有位置——不经装载面的直接读也能
-找到证据）。**不进 ``ARTIFACT_TYPES``**：该表是 agent 可提交产物的登记面，
-E′ 产物是脊柱持有的机器产物（谁产谁所有，§5.2），写侧只有本模块的
-:func:`write_neutral`。
+落盘＝**run 级共享位** ``hotspots_neutral.json``（脊柱持有、跨轮共享，
+换候选边的新轮不走 PROFILE、共享先验是它唯一的结构先验来源）——与老
+``round-N/hotspots.json``（candidates 形态、既有消费者零改动）**分名
+并存**，互不替代。轮私有旧位置由盘面迁移链接走（migration
+``hotspots-shared-location``，StateStore 装载点先备后改：最高轮件搬
+共享位、旧轮件原样留档）；读侧另带旧位置回退（:func:`read_neutral`
+兼容旧轮私有位置——不经装载面的直接读也能找到证据）。**不进
+``ARTIFACT_TYPES``**：该表是 agent 可提交产物的登记面，E′ 产物是脊柱
+持有的机器产物（谁产谁所有），写侧只有本模块的 :func:`write_neutral`。
 
 指纹门（同指纹不重跑、栈变必重跑）：:func:`stack_fingerprint`＝代码身份
 （:func:`codeid.compute`，进程内贴近 import 时刻的那份）＋采集身份（manifest
@@ -72,7 +72,7 @@ from .profiling import (
 #: 给 G 步留足视野，真正的候选排序与工具链判断在 G。
 LIGHT_TOP_N = 20
 
-#: 采集位置多源表（S3e 钉位 ①(c)）：``archive_scope`` → 轮内归档目录。与
+#: 采集位置多源表：``archive_scope`` → 轮内归档目录。与
 #: collect 写侧的 scope 分流（profiling.py ``scope_dir``）同词表同语义——
 #: 写侧 ``e2e`` 落 ``round-N/e2e/profiling/`` 正是为不覆盖 G 侧目录，读侧
 #: 照抄同一分流两处都读。加 scope＝写侧先加，此处跟随（顺序稳定＝指纹稳定）。
@@ -81,22 +81,21 @@ _SOURCE_DIRS: tuple[tuple[str, str], ...] = (
     ("e2e", "e2e/profiling"),
 )
 
-#: E′ 中性文件名。S3b 落轮私有位 ``round-N/`` 下，S3f 起升 **run 级共享位**
-#: （:func:`neutral_rel`）——名不变、只挪位置；轮私有旧位置由盘面迁移链接走
-#: （migration v0→1），读侧 :func:`read_neutral` 另带 v0 回退。与老
-#: ``round-N/hotspots.json``（candidates 形态）分名并存、互不替代（S1-6 分野）。
+#: E′ 中性文件名，落 **run 级共享位**（:func:`neutral_rel`）。轮私有旧位置
+#: 由盘面迁移链接走，读侧 :func:`read_neutral` 另带旧位回退。与老
+#: ``round-N/hotspots.json``（candidates 形态）分名并存、互不替代。
 NEUTRAL_NAME = "hotspots_neutral.json"
 
 #: 通信面权威账本（msprof 产物，per-rank；prefill 型负载只有时间线级件）。
 KERNEL_DETAILS_NAME = "kernel_details.csv"
 
-#: op_shape_topn.csv 的分享列与计数列（刀④ 写入面定形的列名）。
+#: op_shape_topn.csv 的分享列与计数列（预聚合写入面定形的列名）。
 _SUMMARY_SHARE_KEY = "Share(%)"
 _SUMMARY_COUNT_KEY = "Count"
 
 #: 方法披露（固定面，始终在场——判读者据此核对分母与已知边界）。
 _METHOD_NOTES = (
-    "AI_Core 面：读各负载排序后首个非截断 rank 的 op_shape_topn.csv（刀④ 预聚合"
+    "AI_Core 面：读各负载排序后首个非截断 rank 的 op_shape_topn.csv（预聚合"
     "摘要，Share(%) 分母＝operator_details 全表），按 Name 跨 shape 二次聚合。",
     "通信面：扫同一 rank 的 kernel_details.csv（名含 hcom／Type 含 COMMUNICATION／"
     "Accelerator Core 含 HCCL），分母＝同文件 kernel busy；op_shape_topn 里 hcom "
@@ -115,9 +114,9 @@ def distill_light(run_dir: Path, round_no: int) -> dict[str, Any] | None:
     材料不可解析时仍返回载荷——``top_n`` 为空、缺失面逐项进 ``notes``
     （在场与可读是两个事实，都须对判读者说清）。
 
-    多源同池（S3e 钉位 ①(c)）：G 侧 ``round-N/profiling/`` 与 Q 轮
+    多源同池：G 侧 ``round-N/profiling/`` 与 Q 轮
     ``round-N/e2e/profiling/`` 两处都读、合池取最高面——Q 轮 E2E 复采
-    材料是轮转移前 hook 的三面之一（次轮 ATTRIBUTION tick 头读的是新轮
+    材料是轮转移前 hook 的三面之一（次轮 tick 头读的是新轮
     目录，不读旧轮的 e2e 位）。evidence 与逐负载披露带 ``scope:`` 前缀：
     两处同轮同负载名，前缀是溯源面——判读者据此分得清哪份读数来自哪次
     采集。e2e 侧截断过滤不适用（无独立 manifest）。
@@ -208,7 +207,7 @@ def _truncated_by_load(run_dir: Path, round_no: int) -> tuple[dict[str, list[str
     """入：``run_dir`` run 根目录、``round_no`` 轮号。
 
     出：(负载名 → 截断 rank 名单, manifest 是否在场)。manifest 不可读时
-    ({}, False)——截断判定单源在 manifest（刀③ 刀D 已判过的事实），此处
+    ({}, False)——截断判定单源在 manifest，此处
     只读不重算；缺席即不过滤，交由调用方落披露。
     """
     data, present = _manifest(run_dir, round_no)
@@ -300,7 +299,7 @@ def _summary_faces(output_dir: Path) -> tuple[list[dict[str, Any]], str | None]:
     if not _nonempty(path):
         return [], (
             "无 op_shape_topn.csv：该 rank 无算子级预聚合摘要"
-            "（prefill 型负载，或解析发生在刀④ 之前的形态）"
+            "（prefill 型负载，或预聚合摘要尚未生成的形态）"
         )
     rows: list[dict[str, str]] = []
     try:
@@ -316,7 +315,7 @@ def _summary_faces(output_dir: Path) -> tuple[list[dict[str, Any]], str | None]:
                 None,
             )
             if duration_key is None:
-                # 与刀④ 写入面同判据：没有耗时列的分享是误导性账目，不产比产错好
+                # 与预聚合写入面同判据：没有耗时列的分享是误导性账目，不产比产错好
                 return [], "op_shape_topn.csv 缺 Device Total Duration 列，算子面跳过"
             share_key = _SUMMARY_SHARE_KEY if _SUMMARY_SHARE_KEY in names else None
             rows.extend(reader)
@@ -328,7 +327,7 @@ def _summary_faces(output_dir: Path) -> tuple[list[dict[str, Any]], str | None]:
         shares = [_float_or_none(row.get(share_key)) for row in rows]
     if shares is None or any(value is None for value in shares):
         # 重算口径：全行总耗时为分母（含 hcom 行——分母是设备耗时全集，不是
-        # 摘出后的子集），与刀④ 的 Share 分母同精神
+        # 摘出后的子集），与预聚合 Share 分母同口径精神
         total = sum(_duration_value(row.get(duration_key)) for row in rows)
         shares = [
             (
@@ -450,18 +449,18 @@ def _float_or_none(raw: Any) -> float | None:
         return None
 
 
-# ==================================================== S3b 落盘与指纹门
+# ==================================================== 落盘与指纹门
 
 
 def neutral_rel() -> str:
-    """出：中性文件相对 run 目录的 POSIX 路径（S3f 起＝run 级共享位）。"""
+    """出：中性文件相对 run 目录的 POSIX 路径（run 级共享位）。"""
     return NEUTRAL_NAME
 
 
 def _legacy_neutral_rel(round_no: int) -> str:
-    """入：``round_no`` 轮号。出：S3b 期的轮私有旧位置（v0 读时兼容的回退面）。
+    """入：``round_no`` 轮号。出：轮私有旧位置（旧布局读时兼容的回退面）。
 
-    共享位由盘面迁移链接走（migration v0→1 搬最高轮件）；本函数只服务读侧
+    共享位由盘面迁移链接走（migration 搬最高轮件）；本函数只服务读侧
     回退——不经装载面（StateStore 走链）直接调本模块的场（离线工具、测试、
     迁移被跳过的应急读）也能找到旧位证据。
     """
@@ -497,7 +496,7 @@ def stack_fingerprint(run_dir: Path, round_no: int) -> dict[str, Any]:
       排行依据同基：attribution 侧按 manifest 截断名单过滤、e2e 侧无独立
       manifest 不过滤；rank 目录名内嵌 pid＋时间戳，换任一处采集必变——
       Q 轮 E2E 复采落 ``e2e/profiling/``，不入指纹则复采不触发重蒸＝
-      S3e 钉位 ①(c) 第一面搁浅）；
+      多源同池的指纹门失效）；
     - ``round_no``。
     """
     data, manifest_present = _manifest(run_dir, round_no)
@@ -544,7 +543,7 @@ def write_neutral(run_dir: Path, round_no: int, payload: dict[str, Any]) -> Path
     封闭、dsl 过 ``CANDIDATE_DSL_VALUES``、evidence 非空）——写侧拒绝
     （:class:`ValueError` 带逐条错误），不靠读侧自觉。原子落盘
     （:func:`atomic_write_json`，与 codeid 同款）；位置＝run 级共享位
-    （S3f，:func:`neutral_rel`）——**写侧只写共享位**，不回写旧位。
+    （:func:`neutral_rel`）——**写侧只写共享位**，不回写旧位。
     """
     composed = dict(payload)
     composed["stack_fingerprint"] = stack_fingerprint(run_dir, round_no)
@@ -565,8 +564,8 @@ def read_neutral(run_dir: Path, round_no: int) -> dict[str, Any] | None:
     """入：``run_dir`` run 根目录、``round_no`` 轮号。出：中性文件内容；
     不在／坏 JSON／过不了词表门时为 None（视为无证据，交重蒸）。
 
-    位置序：run 级共享位（S3f 正位）优先，缺席则回退轮私有旧位
-    （:func:`_legacy_neutral_rel`，迁移纪元前的 v0 存量 run——「读时兼容
+    位置序：run 级共享位（正位）优先，缺席则回退轮私有旧位
+    （:func:`_legacy_neutral_rel`，迁移前的存量 run——「读时兼容
     旧轮私有位置」；写侧不回写旧位，回退只是读容忍）。共享位持有的是
     **现行先验**：内容里 ``stack_fingerprint.round_no`` 标明它蒸自哪一轮，
     换轮后的新鲜度对账在 :func:`neutral_is_fresh`／指纹门，不在读侧。
@@ -597,8 +596,8 @@ def refresh_neutral_detailed(
     run_dir: Path, round_no: int
 ) -> tuple[Path | None, str, dict[str, Any] | None]:
     """入：``run_dir`` run 根目录、``round_no`` 轮号。出：``(路径, 动作,
-    载荷)`` 三元组——E′ 轻量档**维持动作**的完整面（S3c 起协调器 ATTRIBUTION
-    tick 头、S3e 各 hook 的调用点）。
+    载荷)`` 三元组——E′ 轻量档**维持动作**的完整面（协调器在 F 蒸馏 tick 头
+    与各轮转移 hook 调用）。
 
     ``动作`` 三态（指纹门）：
 
@@ -631,11 +630,11 @@ def refresh_neutral(run_dir: Path, round_no: int) -> Path | None:
     return refresh_neutral_detailed(run_dir, round_no)[0]
 
 
-# ==================================================== S3d 全量档（analyst 咨询）
+# ==================================================== 全量档（analyst 咨询）
 
 
 def distill_full(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
-    """E′ 全量档执行器（S3d）：把 analyst 会话的结构判读提案落成中性文件。
+    """E′ 全量档执行器：把 analyst 会话的结构判读提案落成中性文件。
 
     与轻量档的关系（两档同 schema）：载荷同为 ``mode``/``top_n``/``notes``；
     ``mode`` 由本执行器定 ``"full"``——档别是控制面的记账，不是提案方可

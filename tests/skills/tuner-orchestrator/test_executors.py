@@ -69,11 +69,22 @@ class FakeScripts:
         output_path: Path | None = None,
         **kwargs: Any,
     ) -> ScriptResult:
-        """出：:class:`ScriptResult`。未预设行为的脚本按成功且无产物处理。"""
+        """出：:class:`ScriptResult`。未预设行为的脚本按成功且无产物处理。
+
+        例外：``check_aisbench_env.py`` 的成功面默认带 package_version——
+        真脚本总在 stdout 打 JSON 报告（含装机包版本），量具口径冻结件
+        ``bench_spec.json`` 从报告取版本钉 ``tool_version``，空 stdout 的
+        「成功」在这只脚本上不是忠实形态。
+        """
         args = list(args)
         self.calls.append((script, args))
         handler = self.behaviors.get(script)
         if handler is None:
+            if script == "check_aisbench_env.py":
+                report = json.dumps(
+                    {"package_version": "3.1.20260630", "problems": []}
+                )
+                return ScriptResult(0, report, "", 0.0, output=None)
             return ScriptResult(0, "", "", 0.0, output=None)
         returncode, stdout, stderr = handler(args, output_path)
         output = None

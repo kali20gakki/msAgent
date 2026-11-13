@@ -7,11 +7,11 @@
 任务在运行则返回 False，迁移推迟到下一个 tick 重试（不阻塞等待）。这保证新阶段
 在资源静默的状态下开始——例如进入算子调优前服务已停、显存已释放。
 
-``advance()`` 的四项副作用：从 DECIDE 迁往 PROFILE 时递增轮号（宏循环边界）；
-从 OPERATOR_TUNING 拒绝回流 ATTRIBUTION 时同样递增（**换候选即换轮**——调优
-产物、任务账与调起预算全按轮隔离，不换轮则旧候选的 tuning_result 与 selected
-原样顶着两边的门，真机 #32 的 286 次对踢正是这么来的）；进入 BLOCKED 时记录
-来源阶段；停止类退出原因进入 CLOSE 时写入 run 级停止原因。
+``advance()`` 的四项副作用：从 DECIDE 迁往 E_PRIME_REPROFILE 时递增轮号（宏
+循环边界）；从 OPERATOR_TUNING 拒绝回流 F_DISTILL 时同样递增（**换候选即换
+轮**——调优产物、任务账与调起预算全按轮隔离，不换轮则旧候选的 tuning_result
+与 selected 原样顶着两边的门）；进入 BLOCKED 时记录来源阶段；停止类退出原因
+进入 CLOSE 时写入 run 级停止原因。
 """
 
 from __future__ import annotations
@@ -40,26 +40,27 @@ class IllegalTransition(RuntimeError):
 def rolls_round(source: str, target: str) -> bool:
     """入：``source`` 迁移源阶段、``target`` 目标阶段。出：该迁移边是否递增轮号。
 
-    判据与 :meth:`PhaseMachine.advance` 的递增边（DECIDE → PROFILE 宏循环
-    边界、OPERATOR_TUNING 拒绝回流换候选、域相位族三边）**同表同源**：advance
-    改递增判据时本谓词必须同改——它是「换轮事实」的单源投影，hook 挂点面另有
-    :func:`hangs_pre_round_shift`（两支谓词各守各的单一事实，见其 docstring）。
+    判据与 :meth:`PhaseMachine.advance` 的递增边（DECIDE → E_PRIME_REPROFILE
+    宏循环边界、OPERATOR_TUNING 拒绝回流换候选、域相位族三边）**同表同源**：
+    advance 改递增判据时本谓词必须同改——它是「换轮事实」的单源投影，hook
+    挂点面另有 :func:`hangs_pre_round_shift`（两支谓词各守各的单一事实，见
+    其 docstring）。
 
-    域相位族三边（SB2 契约「域调起一次计一轮」）：kernel→DOMAIN 进域＝该域
-    调起占一轮；DOMAIN→DOMAIN 换域＝下一域调起占一轮；DOMAIN→PROFILE＝宏
-    reloop 回 kernel 起步轮。max_rounds 防循环门因此自然罩住域链（任一关门
-    即收口，预算门同律）。
+    域相位族三边（域调起一次计一轮）：kernel→DOMAIN 进域＝该域调起占一轮；
+    DOMAIN→DOMAIN 换域＝下一域调起占一轮；DOMAIN→E′＝宏 reloop 回 kernel
+    起步轮（域改动在场、E′ 入口重画像）。max_rounds 防循环门因此自然罩住
+    域链（任一关门即收口，预算门同律）。
     """
     if source == pm.BLOCKED:
         return False  # 解除回原阶段＝原轮待决任务，不换轮（BLOCKED→X 全族同律）
-    if source == pm.DECIDE and target == pm.PROFILE:
+    if source == pm.DECIDE and target == pm.E_PRIME_REPROFILE:
         return True
-    if source == pm.OPERATOR_TUNING and target == pm.ATTRIBUTION:
+    if source == pm.OPERATOR_TUNING and target == pm.F_DISTILL:
         return True
     # 域相位族：进域（kernel 侧两出处）/换域（前向）/reloop 回 kernel
     if pm.is_domain_phase(target):
         return True
-    if pm.is_domain_phase(source) and target == pm.PROFILE:
+    if pm.is_domain_phase(source) and target == pm.E_PRIME_REPROFILE:
         return True
     if pm.is_domain_phase(source) and pm.is_domain_phase(target):
         return True
@@ -72,11 +73,11 @@ def hangs_pre_round_shift(source: str, target: str) -> bool:
     槽位——DECIDE 判卷完成时 continue 与终局**两态皆挂**，加 OPERATOR_TUNING
     拒绝回流换候选边）。
 
-    谓词＝出 DECIDE 的全部非 BLOCKED 边（continue＝→PROFILE、终局＝→ROLLBACK
-    /→CLOSE）∪ :func:`rolls_round`（换轮边族——DECIDE→PROFILE 与两支谓词都
-    命中，OT→ATTRIBUTION 经 rolls_round 带入）。三面唯一覆盖者（钉位原文）：
-    E2E 复采材料（Q 轮落 ``round-N/e2e/profiling/``，与 G 侧不同位、次轮
-    ATTRIBUTION tick 头读的是新轮目录）／REJECT 与 ROLLBACK 轮的 OT op-bench
+    谓词＝出 DECIDE 的全部非 BLOCKED 边（continue＝→E_PRIME_REPROFILE、终局＝
+    →ROLLBACK/→CLOSE）∪ :func:`rolls_round`（换轮边族——DECIDE→E′ 与两支
+    谓词都命中，OT→F_DISTILL 经 rolls_round 带入）。三面唯一覆盖者：E2E
+    复采材料（Q 轮落 ``round-N/e2e/profiling/``，与 G 侧不同位、次轮
+    F_DISTILL tick 头读的是新轮目录）／REJECT 与 ROLLBACK 轮的 OT op-bench
     材料（无 keep 则 post_keep 不点火）／终局轮末批材料（次轮 profile_tail
     不存在）。BLOCKED 不挂：停车态归 resume 机制，解除回流程相位后本 hook
     自会接管——挂了只会在 resume 时白蒸一次再被指纹门重用。
@@ -146,7 +147,7 @@ class PhaseMachine:
 
     @property
     def round_no(self) -> int:
-        """出：当前轮号（DECIDE → PROFILE、OPERATOR_TUNING 拒绝回流时递增）。"""
+        """出：当前轮号（DECIDE → E_PRIME_REPROFILE、OPERATOR_TUNING 拒绝回流时递增）。"""
         return self.state.round_no
 
     @property
@@ -169,14 +170,14 @@ class PhaseMachine:
         入：``decision`` 待执行的迁移。出：计数——"同一形态"指 ``(from, to,
         reason)`` 逐项相同；只在**尾部交替串**里数（从最新一条往回，只认在这对
         阶段之间来回的迁移，遇到别的迁移即断）。三种不算：自环（同阶段的合法
-        重入，如 ATTRIBUTION 跳过不可用候选——重复是设计内行为）；轮号动过
+        重入，如 G_PLAN 跳过不可用候选——重复是设计内行为）；轮号动过
         （换轮即结构性进展，多次换候选各有各的轮，不是对踢）；串已断（中间夹过
         别的迁移，更早的同形态不算连续）。
 
-        消费方是协调器的对踢熔断（#32 兜底）：真机的 OT↔ATTRIBUTION 286 次来回
-        里，每 tick 迁移一次、零任务执行，而 phase_decision 算进展、idle 永不
-        触发、max-ticks 1000 拦在很后面。熔断不该拦的东西由本方法的三种豁免
-        保证，而不该放的东西由"同形态 + 轮号未动"钉死。
+        消费方是协调器的对踢熔断：对踢串里每 tick 迁移一次、零任务执行，而
+        phase_decision 算进展、idle 永不触发、max-ticks 拦在很后面。熔断不该
+        拦的东西由本方法的三种豁免保证，而不该放的东西由"同形态 + 轮号未动"
+        钉死。
         """
         source = self.state.phase
         target = decision.target
@@ -203,13 +204,13 @@ class PhaseMachine:
         """出：本迁移若执行，是否为「盘面未变的同形态自环重入」——迁移史尾部
         紧邻一条同轮号、同 reason 的自环（from/to 均为本阶段）。
 
-        自环是设计内行为（ATTRIBUTION 跳过不可用候选等），但 ``advance`` 对
+        自环是设计内行为（G_PLAN 跳过不可用候选等），但 ``advance`` 对
         自环唯一的盘面效果是追加历史与事件——同形态自环紧邻重现，说明两次判定
-        之间没有任何事物变化，这正是空转判据（真机 1.95 ATTRIBUTION round-2：
-        AT-4 禁令自环 1.1s/tick 连转数百下零任务；pingpong 熔断对自环豁免、
-        idle 视迁移为进展、max-ticks 拦在千位）。换候选的真实推进只会由会话
-        产物落盘带来，它不会自己发生——消费方（协调器交接路径）据此在重入时
-        转起会话或停交接点，而不是继续烧 tick。
+        之间没有任何事物变化，这正是空转判据（同轮自环可每 tick 连转数百下
+        零任务；pingpong 熔断对自环豁免、idle 视迁移为进展、max-ticks 拦在
+        千位）。换候选的真实推进只会由会话产物落盘带来，它不会自己发生——
+        消费方（协调器交接路径）据此在重入时转起会话或停交接点，而不是继续
+        烧 tick。
 
         只看尾部一条：自环串里夹进任何别的迁移（BLOCKED 往返、换轮、异 reason
         自环）即断——它们各意味着中间发生过别的事，判据从「未变」退成「像」。
@@ -256,8 +257,9 @@ class PhaseMachine:
         入：``decision`` 出口判定结果（target / reason / gate_results /
         predicate_inputs / blocked_reason）。出：无——就地更新阶段游标与历史，
         写 ``phase_decision`` 事件；目标非法抛 :class:`IllegalTransition`。
-        副作用：DECIDE → PROFILE 与 OPERATOR_TUNING 拒绝回流 ATTRIBUTION 递增
-        轮号（两条换轮边判据的单源投影见模块级 :func:`rolls_round`）；进
+        副作用：DECIDE → E_PRIME_REPROFILE 与 OPERATOR_TUNING 拒绝回流
+        F_DISTILL 递增轮号（两条换轮边判据的单源投影见模块级
+        :func:`rolls_round`）；进
         BLOCKED 记来源阶段；停止类 reason 进 CLOSE 时镜像为
         ``stop_reason``。
         """
@@ -299,20 +301,19 @@ class PhaseMachine:
         # 开新一轮：换轮判据单源投影 :func:`rolls_round`（本方法改判据时两处
         # 必须同改的风险，由「advance 直接调用投影」根治）。轮是隔离边界——
         # tuning_result、op-rN、completed_kinds、调起预算全按轮键控：
-        # * DECIDE → PROFILE＝kernel 宏循环边界（verdict=continue 开下一轮）；
-        # * OPERATOR_TUNING 拒绝回流＝换候选即换轮（#32 真机 286 次对踢的脊柱；
-        #   _advance_op_state 的弃候选清场注释早在 #28d 就写下这个意图）；
-        # * 域相位族三边＝「域调起一次计一轮」（SB2 契约）：进域/换域各占一轮
-        #   （max_rounds 防循环门由此自然罩住域链）、reloop 回 kernel＝新周期
-        #   起步轮。
+        # * DECIDE → E_PRIME_REPROFILE＝kernel 宏循环边界（verdict=continue
+        #   开下一候选弧，E′ 重测入口）；
+        # * OPERATOR_TUNING 拒绝回流 F_DISTILL＝换候选即换轮（弃候选清场，
+        #   旧候选的产物与账不顶新候选的门）；
+        # * 域相位族三边＝域调起一次计一轮：进域/换域各占一轮（max_rounds
+        #   防循环门由此自然罩住域链）、reloop 回 kernel＝新周期起步轮。
         if rolls_round(source, target):
             self.state.round_no += 1
 
-        # 宏周期 reloop（SB2 域相位化）：域链末相位 → PROFILE＝宏周期边界。
-        # 走完 PRELUDE→KERNEL→域链算一个宏周期，reloop 时 +1、周期起步重归因
-        # （PROFILE 重新采集——「新周期不重打上周期测过的瓶颈」）。老 run／
-        # 无域 run 永不走此边（域相位零流量），macro_cycle 恒 0。
-        if pm.is_domain_phase(source) and target == pm.PROFILE:
+        # 宏周期 reloop：域链末相位 → E_PRIME_REPROFILE＝宏周期边界。走完
+        # PRELUDE→KERNEL→域链算一个宏周期，reloop 时 +1、周期起步重归因
+        # （E′ 入口重测）。无域 run 不走此边（域相位零流量），macro_cycle 恒 0。
+        if pm.is_domain_phase(source) and target == pm.E_PRIME_REPROFILE:
             self.state.macro_cycle += 1
 
         # 只有停止类 exit reason 才镜像为 run 级 stop_reason——避免"算子阶段
@@ -340,7 +341,7 @@ class PhaseMachine:
         self.advance(decision)
 
     def decide_entry_exhausted(self) -> bool:
-        """本次居留在 DECIDE 的入口是否为候选池耗尽（ATTRIBUTION 的拒尽迁入）。
+        """本次居留在 DECIDE 的入口是否为候选池耗尽（G_PLAN 的拒尽迁入）。
 
         供 freeze 注入 ``exhausted_entry`` 运行期事实（10-30 拍板「候选池耗尽＝
         整体停」）。倒查迁移历史找**本次居留段的入口迁移**（迁入 DECIDE 的那条），

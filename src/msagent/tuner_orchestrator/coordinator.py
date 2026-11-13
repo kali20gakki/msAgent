@@ -532,17 +532,13 @@ class Coordinator:
         # 产物与判定路径与人工接管完全一致。
         # 批次 5 起 REDEPLOY 多了一条执行器通道：谓词给不出结论时先派自动回灌
         # （五类来源三类自动执行、两类 dry-run 后交人工），派无可派才起 agent/
-        # 交接。ATTRIBUTION 无执行器动作，行为与原先完全一致。
+        # 交接。F_DISTILL / G_PLAN 无执行器动作，纯交接路径。
         if phase in handlers.HANDOFF_PHASES:
-            # E′ 先于 G（S3c 轻量档＋S3d 入场谓词升全量档；S3e 挂点 lattice
-            # 第 1 处＝「PROFILE 尾」的 pre-S4 座——G 座在 ATTRIBUTION，材料
-            # 消费前的维持即挂在这，S4b-2 G 移 KERNEL 头后随 G 座迁移）：tick
-            # 头上维持一次热点中性文件——指纹门幂等（同指纹零重蒸），轻量档
-            # 解析不出算子级摘要时升全量档（analyst 咨询），G 会话与人工交接
-            # 自此在同一份共享先验上判读。其余三处挂点见
-            # _maintain_neutral_prior docstring（KEEP 后/轮转移前/周期起步
-            # dormant）。fail-soft：E′ 是先验不是判定的前置门，维持失败不拦相位。
-            if phase == pm.ATTRIBUTION:
+            # F 蒸馏 tick 头：维持一次热点中性文件（共享先验）。指纹门幂等
+            # （同指纹零重蒸）；轻量档解析不出算子级摘要时升全量档（analyst
+            # 咨询）。fail-soft：先验不是判定的前置门，维持失败不拦相位。
+            # 其余挂点见 _maintain_neutral_prior docstring。
+            if phase == pm.F_DISTILL:
                 self._maintain_neutral_prior(
                     outcome, round_no, site="profile_tail"
                 )
@@ -578,15 +574,14 @@ class Coordinator:
                         phase, inputs
                     )
                     return outcome
-            # **自环重入防转（真机 1.95 ATTRIBUTION round-2 实锤）。** decision
-            # 非 None 而目标是本阶段（AT-4 禁令转 next_candidate 换候选、候选
-            # 不可用转次）时直接 apply 会空转：自环不写任何盘面产物，下个
-            # tick 冻结出同一份输入、再出同一条决策——1.1s/tick 数百连转零
-            # 任务（pingpong 熔断对自环豁免、idle 视迁移为进展、max-ticks
-            # 拦在千位）。自环的语义是「换产物等会话」，与 decision-None 同
-            # 族：起一次会话让它换（FakeRunner 经通道重选即可脱身）；起不了
-            # （未开/已到上限）或起完仍自环，停交接点——决策明细（禁令名单）
-            # 并入交接提示，下次 resume 再起。
+            # **自环重入防转。** decision 非 None 而目标是本阶段（禁令转
+            # next_candidate 换候选、候选不可用转次）时直接 apply 会空转：
+            # 自环不写任何盘面产物，下个 tick 冻结出同一份输入、再出同一条
+            # 决策——连转零任务（pingpong 熔断对自环豁免、idle 视迁移为进展、
+            # max-ticks 拦在很后面）。自环的语义是「换产物等会话」，与
+            # decision-None 同族：起一次会话让它换；起不了（未开/已到上限）
+            # 或起完仍自环，停交接点——决策明细（禁令名单）并入交接提示，
+            # 下次 resume 再起。
             if (
                 decision is not None
                 and decision.target == phase
@@ -709,8 +704,8 @@ class Coordinator:
         阻塞处理而非抛出，使循环不因单步错误中断。
         """
         self._idle_ticks = 0
-        # 对踢熔断（#32 兜底）：同形态迁移在对踢串里已是第 PINGPONG_LIMIT 次，
-        # 不再执行，改判 BLOCKED 交人工。真机的 286 次来回零任务执行，每 tick
+        # 对踢熔断：同形态迁移在对踢串里已是第 PINGPONG_LIMIT 次，
+        # 不再执行，改判 BLOCKED 交人工。对踢串里零任务执行、每 tick
         # 一次迁移即算进展——idle 拦不住它，只有这里拦得住
         if decision.target != pm.BLOCKED and self.machine.pingpong_streak(
             decision
@@ -731,16 +726,12 @@ class Coordinator:
             outcome.detail = "迁移栅栏推迟：仍有任务在执行"
             return outcome
         source_round = self.machine.round_no
-        # 轮转移前 hook（v7 S3e 挂点 lattice 第 3 处）：DECIDE 判卷完成时
-        #（continue 与终局两态皆挂）与 OT 拒绝回流边，推进前维持一次热点中性
-        # 先验——挂点在 advance 之前＝材料基线取**旧轮**（「转移前」语义）。
-        # 钉位 ①(c) 三面唯一覆盖者：E2E 复采材料（Q 轮落 round-N/e2e/
-        # profiling/、次轮 tick 头读新轮目录）／REJECT 与 ROLLBACK 轮的 OT
-        # op-bench 材料（无 keep 则 post_keep 不点火）／终局轮末批材料（次轮
-        # profile_tail 不存在）。判据单源 machine.hangs_pre_round_shift（事件
-        # 锚定、非 tick 槽位）；指纹门保幂等：材料/栈未变即 reuse 零开销零
-        # 事件，终局边与后续边重复挂无害。升档权（E′ 会话）不在此处——
-        # analyst 座在 ATTRIBUTION
+        # 轮转移前 hook：DECIDE 判卷完成时（continue 与终局两态皆挂）与 OT
+        # 拒绝回流边，推进前维持一次热点中性先验——挂点在 advance 之前＝
+        # 材料基线取**旧轮**（「转移前」语义）。判据单源
+        # machine.hangs_pre_round_shift（事件锚定、非 tick 槽位）；指纹门保
+        # 幂等：材料/栈未变即 reuse 零开销零事件，终局边与后续边重复挂无害。
+        # 升档权不在此处——analyst 会话归 F_DISTILL 座
         if hangs_pre_round_shift(phase, decision.target):
             self._maintain_neutral_prior(
                 outcome,
@@ -757,29 +748,22 @@ class Coordinator:
             self._record_stop("blocked", outcome.detail)
             return outcome
 
-        # 换候选即换轮的伴生副作用（#32）：拒绝回流时结转候选账本——新轮读到
+        # 换候选即换轮的伴生副作用：拒绝回流时结转候选账本——新轮读到
         # 自己的 hotspots（选中者已标 exhausted、pending 照搬、定位结论保留），
         # AT-1 真 / AT-3 假，起会话选次候选即可；候选全拒则 pending=0 直接走
         # CANDIDATES_EXHAUSTED，不起会话。不结转的话新轮没有候选池，agent 只能
-        # 从头归因——而它读得到旧轮的池，重选刚被拒的候选也不无可能
+        # 从头归因——而它读得到旧轮的池，重选刚被拒的候选也不无可能。
+        # 五种拒因同烧一个候选：below_threshold / env_or_build / critic /
+        # non_positive / declared_negative
         if (
             phase == pm.OPERATOR_TUNING
-            and decision.target == pm.ATTRIBUTION
+            and decision.target == pm.F_DISTILL
             and decision.reason
             in (
                 pm.ExitReason.REJECT_BELOW_THRESHOLD,
                 pm.ExitReason.REJECT_ENV_OR_BUILD,
-                # critic 否决同烧候选（真机 1.95 round 2：+8.299% 真收益被
-                # 否决后随轮转出池，永久不可再选——不结转则下轮 agent 从头
-                # 归因可能重提名同候选，再否决再提名，轮烧在循环上）
                 pm.ExitReason.REJECT_CRITIC,
-                # 正负号路由（e5edb50）拒掉的负收益候选同属"烧掉一个"：不结转
-                # 则拒后账本不落新轮，agent 重选刚被拒的候选再测一轮负收益——
-                # 装机后一直没跑过该分支，本批补齐
                 pm.ExitReason.REJECT_NON_POSITIVE,
-                # 判弃即收口（B①）拒掉的候选同入档：⑥e 如实申报负收益被判弃的
-                # 候选结转带 reject_reason=reject_declared_negative——不结转则
-                # 同上，下轮从头归因可能重选刚判弃的候选再测一轮负收益
                 pm.ExitReason.REJECT_DECLARED_NEGATIVE,
             )
         ):
@@ -960,7 +944,7 @@ class Coordinator:
                 "under_threshold": demoted,
                 "pending": pending,
             },
-            phase=pm.ATTRIBUTION,
+            phase=pm.F_DISTILL,
             round_no=to_round,
         )
 
@@ -1008,7 +992,7 @@ class Coordinator:
         )
         # 候选标「曾达标待裁」：同轮改写 hotspots 走登记面（write_json 更新
         # 完整性账并留前版备份），下轮 agent 与判定库读到的池才与迁移一致——
-        # 不改的话池里还是 selected，ATTRIBUTION 侧会当成活候选再调一轮
+        # 不改的话池里还是 selected，G_PLAN 侧会当成活候选再调一轮
         rel = f"round-{round_no}/hotspots.json"
         hotspots = self._json_or_none(self.run_dir / rel) or {}
         for item in hotspots.get("candidates") or []:
@@ -1414,7 +1398,7 @@ class Coordinator:
         return dreg.load_domain_plugins(self.run_dir)
 
     def _domain_routing_keys(self) -> dict[str, Any] | None:
-        """出：ATTRIBUTION/DECIDE 的域接手路由三键；注册件缺席＝None（不注入）。
+        """出：G_PLAN/DECIDE 的域接手路由三键；注册件缺席＝None（不注入）。
 
         在场不合法＝errors 非空＋active 假——谓词侧 BLOCKED_DOMAIN_REGISTRY
         停车（fail-closed：接入意图在场而接入不了，静默忽略比停车贵）。
@@ -1441,16 +1425,16 @@ class Coordinator:
     def _domain_visited_slots(self) -> set[str]:
         """出：本宏周期内已访域槽位（迁移历史倒查）。
 
-        反向走 history：遇「域相位 → PROFILE」即宏周期边界（reloop 边），更早
-        的访位属上一周期；其余「X → 域相位」的边收集其槽位。BLOCKED 回流不改
-        写访位（unblock 回来还是本周期）。history 随 state/phase.json 全量
-        落盘，resume 后照常成立（decide_entry_exhausted 同款纪律）。
+        反向走 history：遇「域相位 → E_PRIME_REPROFILE」即宏周期边界（reloop
+        边），更早的访位属上一周期；其余「X → 域相位」的边收集其槽位。BLOCKED
+        回流不改写访位（unblock 回来还是本周期）。history 随 state/phase.json
+        全量落盘，resume 后照常成立。
         """
         visited: set[str] = set()
         for entry in reversed(self.machine.state.history):
             source = str(entry.get("from") or "")
             target = entry.get("to")
-            if pm.is_domain_phase(source) and target == pm.PROFILE:
+            if pm.is_domain_phase(source) and target == pm.E_PRIME_REPROFILE:
                 break
             if isinstance(target, str) and pm.is_domain_phase(target):
                 slot = pm.domain_slot_of(target)
@@ -2449,63 +2433,51 @@ class Coordinator:
         outcome: TickOutcome,
         round_no: int,
         *,
-        phase: str = pm.ATTRIBUTION,
+        phase: str = pm.F_DISTILL,
         escalate: bool = True,
         site: str = "profile_tail",
     ) -> None:
-        """E′ 维持动作（S3c 轻量档＋S3d 入场谓词升全量档；S3e 挂点 lattice 化）。
+        """热点中性先验的维持动作（轻量档程序蒸馏＋升全量档咨询）。
 
         入：``outcome`` 本 tick 结果（全量档调起失败要写 detail）、``round_no``
         轮号、``phase`` 挂点相位（进事件账——维持发生在哪个相位是审计事实）、
-        ``escalate`` 是否保留升档权（E′ 全量档会话）、``site`` 挂点名（进
-        事件 payload——第 2/3 处在 DECIDE 相位重合〔post_keep 与
-        pre_round_shift 的 DECIDE→PROFILE 边都记 phase=DECIDE〕，单靠相位
-        分不开哪处刷的，判读面按 site 对账）。出：无。
+        ``escalate`` 是否保留升档权、``site`` 挂点名（进事件 payload——
+        post_keep 与 pre_round_shift 两处在 DECIDE 相位重合，单靠相位分不开
+        哪处刷的，判读面按 site 对账）。出：无。
 
-        **挂点 lattice 四处**（v7 S3e；第 1 处 S3c/S3d 已落，2/3 处本阶段接线，
-        四处共用本方法＝机制面的「多相位合法」）：
+        挂点四处，共用本方法：
 
-        1. ATTRIBUTION tick 头（``site="profile_tail"``、``escalate=True``）——
-           pre-S4b-2 的 G 座在 ATTRIBUTION，这里同时是「PROFILE 尾」的 pre-S4
-           座：E′ 先于 G 消费；
-        2. KEEP 后（``site="post_keep"``；tick 分支 4 派发后——keep 物化把树
-           转正＝材料边界，本 tick 派过活且 store 已有本轮成功的 keep.execute
-           行才蒸）；
+        1. F_DISTILL tick 头（``site="profile_tail"``、``escalate=True``）——
+           蒸馏先于 G 派生消费；
+        2. KEEP 后（``site="post_keep"``；keep 物化把树转正＝材料边界，本
+           tick 派过活且 store 已有本轮成功的 keep.execute 行才蒸）；
         3. 轮转移前（``site="pre_round_shift"``；:meth:`_apply_decision`
            推进前维持、材料基线取**旧轮**；判据单源
            :func:`machine.hangs_pre_round_shift`＝DECIDE 判卷完成时 continue
-           与终局两态皆挂＋OT 拒绝回流边，S3e 钉位 ①(c) 事件锚定）；
-        4. 周期起步（``site="cycle_start"``）＝**dormant**（S6 宏周期落地时
-           接线——本阶段无代码，挂点在此备案防丢）。
+           与终局两态皆挂＋OT 拒绝回流边）；
+        4. 周期起步（``site="cycle_start"``）＝预留（宏周期落地时接线）。
 
-        2/3 处 ``escalate=False``：无 analyst 座的相位起 E′ 会话只会吃「没有
-        登记承接角色」的拒——升档权只在 ATTRIBUTION 站点行使，流程回到
-        ATTRIBUTION tick 头时自然补升，不与 S3d 入场谓词节奏冲突。
+        2/3 处 ``escalate=False``：无 analyst 座的相位起蒸馏会话只会吃「没有
+        登记承接角色」的拒——升档权只在 F_DISTILL 站点行使，流程回到
+        F_DISTILL tick 头时自然补升。
 
-        **半替换原则**（S3e）：轻量档只读上游采集件、永不采集（测量主权在
-        G 侧采集面）——「上游 trace 在→跳采集自建 Top-N」由 S3a 的只读实现
-        即满足；材料在场而程序档解析不出算子级摘要才升全量档（LLM 咨询）。
-        动作面 phase_scope 的全域开放（宪法「PRELUDE＋所有域相位合法」）归
-        轴阶段迁移（12 轴白名单表测试即迁移清单），内容阶段不撞轴阶段。
+        半替换原则：轻量档只读上游采集件、永不采集（测量主权在采集面）；
+        材料在场而程序档解析不出算子级摘要才升全量档（LLM 咨询）。
 
         轻量档先行：:func:`distill.refresh_neutral_detailed`
         走指纹门三态——同指纹零开销重用、栈变／换采集重蒸重写、材料不在场
         不写不删。**只在重蒸时记账**（``hotspots_neutral_distilled`` 事件带
         rel/mode/top_n 数）：幂等 tick 不刷事件流。
 
-        入场谓词选档（S3d，"结构判读需要时"的机器判据）：材料在场而轻量档
-        解析不出算子级摘要（top_n 空、mode 仍 lightweight）→ 起一次 **E′ 段
-        analyst 会话**（全量档＝LLM 咨询，经同一条调起门与 intent 通道，
-        任务句走 E′ 段专属句）。谓词只认 mode 不认 reuse/distilled：全量档
-        已给过意见（mode=full、同指纹）就不再重咨询——「同指纹不重跑」对两
-        档一体成立；全量档失败（没写出来）则轻量空摘要仍在、下次 resume 再
-        试，与 G 会话的重试节奏同拍。
+        升档判据：在场先验仍是轻量档零摘要（mode=lightweight 且 top_n 空）
+        → 尚无全量档意见，升全量档。判据只认 mode 不认 reuse/distilled：
+        全量档已给过意见（mode=full、同指纹）就不再重咨询——「同指纹不重跑」
+        对两档一体成立；全量档失败（没写出来）则轻量空摘要仍在，下次 resume
+        再试。
 
-        fail-soft（auto_retire_failed 同款纪律）：E′ 是共享先验不是判定的
-        前置门——轻量档抛异常（如词表门拒了蒸馏产物＝蒸馏自身 bug）只落
-        ``hotspots_neutral_failed`` 事件交人工；全量档调起失败由调起层退回
-        detail。两者都不拦判定——G 步照走原料，与「轻量档失败可降级、降级
-        不阻塞相位」的两档契约同精神。
+        fail-soft：先验不是判定的前置门——轻量档抛异常（如词表门拒了蒸馏
+        产物）只落 ``hotspots_neutral_failed`` 事件交人工；全量档调起失败由
+        调起层退回 detail。两者都不拦判定——G 派生照走原料。
         """
         try:
             _, action, payload = distill.refresh_neutral_detailed(
@@ -2544,7 +2516,7 @@ class Coordinator:
             and payload.get("mode") == "lightweight"
             and not (payload.get("top_n") or [])
         ):
-            self._invoke_agent(outcome, pm.ATTRIBUTION, round_no, segment="eprime")
+            self._invoke_agent(outcome, pm.F_DISTILL, round_no, segment="eprime")
 
     def _keep_materialized(self, round_no: int) -> bool:
         """入：``round_no`` 轮号。出：本轮 keep.execute 是否已有成功行。
@@ -2803,11 +2775,11 @@ class Coordinator:
             # 「弃选链干涸」与「产物缺失」。弃选轮不落 round-N.json，产物侧无从
             # 推导——只能从机器迁移历史倒查注入
             extra["exhausted_entry"] = self.machine.decide_entry_exhausted()
-        if phase in (pm.ATTRIBUTION, pm.DECIDE):
-            # 域接手路由三键（SB2 ⑧）：注册件**在场**（合法或不合法）才注入——
-            # 缺席＝三键全缺＝老 run 退化形（_domain_handoff 按无域不接手，
-            # 行为与装前零差异）。在场不合法＝errors 非空＝fail-closed 停车
-            # （接入意图在场而接入不了，静默忽略比停车贵）
+        if phase in (pm.G_PLAN, pm.DECIDE):
+            # 域接手路由三键：注册件**在场**（合法或不合法）才注入——缺席＝
+            # 三键全缺＝老 run 退化形（_domain_handoff 按无域不接手）。在场
+            # 不合法＝errors 非空＝fail-closed 停车（接入意图在场而接入不了，
+            # 静默忽略比停车贵）
             routing = self._domain_routing_keys()
             if routing is not None:
                 extra.update(routing)

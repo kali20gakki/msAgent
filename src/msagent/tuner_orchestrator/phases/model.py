@@ -57,7 +57,11 @@ INIT = "INIT"
 PREFLIGHT = "PREFLIGHT"
 BASELINE = "BASELINE"
 PROFILE = "PROFILE"
-ATTRIBUTION = "ATTRIBUTION"
+# KERNEL 内层字母轴头三相位：E′ profile 重测 / F 蒸馏 / G 计划派生。
+# 旧盘面相位名的读时迁移见 state/migration.py。
+E_PRIME_REPROFILE = "E_PRIME_REPROFILE"  # E′ profile 重测（入口＋候选循环两触发）
+F_DISTILL = "F_DISTILL"  # F 蒸馏：热点蒸馏为域中立共享先验（hotspots_neutral.json 两档）
+G_PLAN = "G_PLAN"  # G 计划派生：从候选档选定调优计划（attribution_plan.json）
 OPERATOR_TUNING = "OPERATOR_TUNING"
 REDEPLOY = "REDEPLOY"
 E2E_VALIDATE = "E2E_VALIDATE"
@@ -81,7 +85,9 @@ PHASES: tuple[str, ...] = (
     PREFLIGHT,
     BASELINE,
     PROFILE,
-    ATTRIBUTION,
+    E_PRIME_REPROFILE,
+    F_DISTILL,
+    G_PLAN,
     OPERATOR_TUNING,
     REDEPLOY,
     E2E_VALIDATE,
@@ -138,11 +144,20 @@ def is_domain_phase(phase: str) -> bool:
 PRELUDE = "PRELUDE"
 KERNEL = "KERNEL"
 
-# PRELUDE 内层（S4a 形：ATTRIBUTION 暂驻 PRELUDE——S4b-2 拆 F/G 时 G 迁 KERNEL
-# 头、E′ 重测形态入 KERNEL，届时本表跟漂而语义由 S4b 验收钉住）
-PRELUDE_INNERS: tuple[str, ...] = (INIT, PREFLIGHT, BASELINE, PROFILE, ATTRIBUTION)
-# KERNEL 内层（OT/RD/EV/DE/RB——S4b-1 字母化为 E′/F..R 时本表跟漂）
-KERNEL_INNERS: tuple[str, ...] = (OPERATOR_TUNING, REDEPLOY, E2E_VALIDATE, DECIDE, ROLLBACK)
+# PRELUDE 内层（run 级一次：INIT/PREFLIGHT/BASELINE/PROFILE；出口＝profile 完成、
+# 原始画像产物在场；此后不再回 PRELUDE）
+PRELUDE_INNERS: tuple[str, ...] = (INIT, PREFLIGHT, BASELINE, PROFILE)
+# KERNEL 内层（E′ 重测→F 蒸馏→G 派生→OT→RD→EV→DECIDE/RB 候选闭环）
+KERNEL_INNERS: tuple[str, ...] = (
+    E_PRIME_REPROFILE,
+    F_DISTILL,
+    G_PLAN,
+    OPERATOR_TUNING,
+    REDEPLOY,
+    E2E_VALIDATE,
+    DECIDE,
+    ROLLBACK,
+)
 # 外层直驻相位：域相位（一个槽位＝一个外层成员，11-11 域相位化三裁①）＋
 # CLOSE（终态）＋BLOCKED（停车态）——无内层可言
 OUTER_ONLY_PHASES: tuple[str, ...] = (
@@ -188,7 +203,10 @@ PHASE_LETTERS: dict[str, str] = {
     PREFLIGHT: "B",
     BASELINE: "C+D",
     PROFILE: "E",
-    ATTRIBUTION: "F/F0+G",
+    # E′/F/G：KERNEL 内层字母轴（E′ 重测／F 蒸馏／G 派生）
+    E_PRIME_REPROFILE: "E′",
+    F_DISTILL: "F",
+    G_PLAN: "G",
     OPERATOR_TUNING: "H/I-L/L0",
     REDEPLOY: "O",
     E2E_VALIDATE: "Q/Q0",
@@ -211,18 +229,27 @@ PHASE_LETTERS: dict[str, str] = {
 # 的 run 判据恒不成立，这些边零流量。
 TRANSITIONS: dict[str, frozenset[str]] = {
     INIT: frozenset({PREFLIGHT, CLOSE, BLOCKED}),
-    # 旁路：用户已有 ascend_pt 交付件时直接进归因（无基线与同口径复验能力）
-    PREFLIGHT: frozenset({BASELINE, ATTRIBUTION, CLOSE, BLOCKED}),
+    # 旁路：用户已有 ascend_pt 交付件时直接进 KERNEL 蒸馏步（无基线与同口径
+    # 复验能力）
+    PREFLIGHT: frozenset({BASELINE, F_DISTILL, CLOSE, BLOCKED}),
     # 自环：卡被抢占时换卡重拉
     BASELINE: frozenset({PROFILE, BASELINE, CLOSE, BLOCKED}),
-    # 自环：交付件缺失时同口径重采
-    PROFILE: frozenset({ATTRIBUTION, PROFILE, CLOSE, BLOCKED}),
-    # 自环：候选 blocked 转次候选；CLOSE：非算子瓶颈；DECIDE：候选池耗尽；
-    # DOMAIN_*：非算子瓶颈且有域注册在场（域接手谓词改路由，表边只管合法）
-    ATTRIBUTION: frozenset(
+    # 自环：交付件缺失时同口径重采。profile 完成＝PRELUDE 出口→KERNEL E′
+    # 入口重测（首入时画像刚完成、门直接放行）
+    PROFILE: frozenset({E_PRIME_REPROFILE, PROFILE, CLOSE, BLOCKED}),
+    # E′ 重测：入口（前序域/上轮改动在场）＋候选循环（keep 落地热点即变）
+    # 两触发；是否/何时重测＝本阶段谓词自决。自环：交付件缺失时同口径重采
+    E_PRIME_REPROFILE: frozenset({F_DISTILL, E_PRIME_REPROFILE, CLOSE, BLOCKED}),
+    # F 蒸馏：热点蒸馏为域中立共享先验（tick 头维持钩执行，轻量/全量两档），
+    # 出口不设门
+    F_DISTILL: frozenset({G_PLAN, CLOSE, BLOCKED}),
+    # G 计划派生：自环＝候选 blocked 转次候选；CLOSE＝非算子瓶颈；DECIDE＝
+    # 候选池耗尽；DOMAIN_*＝非算子瓶颈且有域注册在场（域接手谓词改路由，
+    # 表边只管合法）
+    G_PLAN: frozenset(
         {
             OPERATOR_TUNING,
-            ATTRIBUTION,
+            G_PLAN,
             DECIDE,
             DOMAIN_SERVING,
             DOMAIN_QUANT,
@@ -231,26 +258,26 @@ TRANSITIONS: dict[str, frozenset[str]] = {
             BLOCKED,
         }
     ),
-    # 回 ATTRIBUTION：未达回灌门槛换候选（不经 E2E）
-    OPERATOR_TUNING: frozenset({REDEPLOY, ATTRIBUTION, CLOSE, BLOCKED}),
+    # 回 F：未达回灌门槛换候选（不经 E2E）
+    OPERATOR_TUNING: frozenset({REDEPLOY, F_DISTILL, CLOSE, BLOCKED}),
     REDEPLOY: frozenset({E2E_VALIDATE, ROLLBACK, CLOSE, BLOCKED}),
     E2E_VALIDATE: frozenset({DECIDE, CLOSE, BLOCKED}),
-    # 回 PROFILE：verdict=continue 开下一轮（热点分布已变，重新采集）；
+    # 回 E′：verdict=continue 开下一候选弧（热点分布已变，重测后重新归因）；
     # DOMAIN_*：kernel 弧收口类 close（候选耗尽/无增益）且有域注册在场——
-    # 宏周期链续走下一相位（域接手谓词改路由；目标达标/预算尽/轮数上限
-    # 三类硬门 close 不接手——预算门高于任何建议）
+    # 宏周期链续走下一相位（目标达标/预算尽/轮数上限三类硬门 close 不接手，
+    # 预算门高于任何建议）
     DECIDE: frozenset(
-        {PROFILE, ROLLBACK, DOMAIN_SERVING, DOMAIN_QUANT, DOMAIN_HYPERPARAM, CLOSE, BLOCKED}
+        {E_PRIME_REPROFILE, ROLLBACK, DOMAIN_SERVING, DOMAIN_QUANT, DOMAIN_HYPERPARAM, CLOSE, BLOCKED}
     ),
     ROLLBACK: frozenset({DECIDE, CLOSE, BLOCKED}),
     # 域相位：switch_domain→链内下一域（链序 serving→quant→hyperparam，前向
-    # 不回跳）；reloop_self→PROFILE＝宏周期 reloop（macro_cycle+1、周期起步
-    # 重归因）；CLOSE＝accept_exit（终审过 pair＋golden＋达标）或域链尽三闸关门
-    DOMAIN_SERVING: frozenset({DOMAIN_QUANT, DOMAIN_HYPERPARAM, PROFILE, CLOSE, BLOCKED}),
+    # 不回跳）；reloop_self→E′＝宏周期回边（macro_cycle+1，域改动在场、
+    # 入口重画像）；CLOSE＝accept_exit 或域链尽三闸关门
+    DOMAIN_SERVING: frozenset({DOMAIN_QUANT, DOMAIN_HYPERPARAM, E_PRIME_REPROFILE, CLOSE, BLOCKED}),
     # 链中域：链内还有下一域（hyperparam 未注册时域机不会选它，表边只管合法）
-    DOMAIN_QUANT: frozenset({DOMAIN_HYPERPARAM, PROFILE, CLOSE, BLOCKED}),
-    # 链末域：reloop 回 kernel 或收口
-    DOMAIN_HYPERPARAM: frozenset({PROFILE, CLOSE, BLOCKED}),
+    DOMAIN_QUANT: frozenset({DOMAIN_HYPERPARAM, E_PRIME_REPROFILE, CLOSE, BLOCKED}),
+    # 链末域：reloop 回 kernel 重画像或收口
+    DOMAIN_HYPERPARAM: frozenset({E_PRIME_REPROFILE, CLOSE, BLOCKED}),
     CLOSE: frozenset(),  # 终态
     # 解除后回到被阻塞阶段——目标由 blocked_from 决定，故允许回到任意流程阶段
     BLOCKED: frozenset(set(PHASES) - {BLOCKED}),
@@ -273,24 +300,19 @@ def _project_transitions() -> dict[str, frozenset[str]]:
     return {outer: frozenset(targets) for outer, targets in projected.items()}
 
 
-# 外层转移表（S4a-3）：旧 TRANSITIONS 在 (outer, inner) 投影下的**导出表**——
-# 逐边把 source/target 投影到外层后聚合。合法性权威仍是上面的 TRANSITIONS
-# （advance 按全名查表、判定零改）；本表是外层视角的声明面，S4b 的外层机
-# （决策节点／KernelSlot）从这里读边。由代码导出＝「导出表」性质结构性成立
-# （tests 另以独立重算钉对账）。
+# 外层转移表：TRANSITIONS 在 (outer, inner) 投影下的**导出表**——逐边把
+# source/target 投影到外层后聚合。合法性权威仍是上面的 TRANSITIONS（advance
+# 按全名查表）；本表是外层视角的声明面，外层机（决策节点／KernelSlot）从
+# 这里读边。由代码导出＝导出表性质结构性成立（tests 另以独立重算钉对账）。
 #
-# 跨外层边逐条保留旧 reason 与轮号语义（machine.rolls_round 两处递增——
-# DECIDE→PROFILE 换轮、OPERATOR_TUNING→ATTRIBUTION 换候选换轮——逐边标注
-# 照旧，跨外层边清单由 tests 钉死）：
-#
-# * PRELUDE→KERNEL 前进：ATTRIBUTION→OPERATOR_TUNING（candidate_selected）／
-#   ATTRIBUTION→DECIDE（candidates_exhausted）——均不换轮；
-# * KERNEL→PRELUDE 回边：DECIDE→PROFILE（keep_continue，+1 轮）／
-#   OPERATOR_TUNING→ATTRIBUTION（换候选，+1 轮）——「回边=reloop」统一收口
-#   **留 S4b**（本阶段不归一，两条边各是各的）；S4b 终形外层表**无回
-#   PRELUDE 边**（1112 档 §6：两回边内化为 KERNEL 内层边——§8.2 注记在此落）；
-# * 域相位→PRELUDE：reloop_self（宏周期 +1、域链毕三闸开）；
-# * 任意→CLOSE／任意→BLOCKED：收口／停车。
+# 跨外层边清单：
+# * PRELUDE→KERNEL 前进：PROFILE→E_PRIME_REPROFILE（profile_ready）／
+#   PREFLIGHT→F_DISTILL（ascend_pt 旁路）——均不换轮；
+# * KERNEL 内层换轮边（不跨外层）：DECIDE→E_PRIME_REPROFILE（keep_continue，
+#   候选弧 +1）／OPERATOR_TUNING→F_DISTILL（换候选，候选弧 +1）；
+# * 域相位→KERNEL：reloop_self（宏周期 +1、入口重画像）＋G_PLAN/DECIDE→
+#   DOMAIN_*（域接手，前进）；
+# * 任意→CLOSE／任意→BLOCKED：收口／停车。无回 PRELUDE 边。
 OUTER_TRANSITIONS: dict[str, frozenset[str]] = _project_transitions()
 
 
@@ -309,7 +331,9 @@ class ExitReason:
     PREEMPTED_RETRY = "preempted_retry"
     PROFILE_READY = "profile_ready"
     RECOLLECT = "recollect"
-    # ATTRIBUTION
+    # F_DISTILL（蒸馏出口）
+    DISTILLED = "distilled"
+    # G_PLAN（计划派生出口）
     CANDIDATE_SELECTED = "candidate_selected"
     NEXT_CANDIDATE = "next_candidate"
     NON_OPERATOR = "non_operator"
@@ -352,7 +376,7 @@ class ExitReason:
     # 域轮毕、链内还有下一域 → switch_domain（前向不回跳，链序 serving→quant）
     SWITCH_DOMAIN = "switch_domain"
     # 域链毕、三闸开着（预算够/衰减门槛值/轮数未顶）→ reloop_self＝宏周期
-    # reloop（macro_cycle+1、回 PROFILE 周期起步重归因、prior_state 带回）
+    # reloop（macro_cycle+1、回 E′ 入口重画像、prior_state 带回）
     RELOOP_SELF = "reloop_self"
     # （accept_exit 不立新词：Best 过 pair＋golden＋达标 → CLOSE，reason 骑
     # TARGET_REACHED 既有词——达标词汇与判定面绑定，不因域相位分叉）

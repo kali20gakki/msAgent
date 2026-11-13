@@ -27,7 +27,6 @@ from typing import Any
 from msagent.tuner_orchestrator.phases import domain_machine as dm
 from msagent.tuner_orchestrator.phases import op_machine as om
 from msagent.tuner_orchestrator.phases.model import (
-    ATTRIBUTION,
     BASELINE,
     BLOCKED,
     BLOCKED_REASONS,
@@ -37,6 +36,9 @@ from msagent.tuner_orchestrator.phases.model import (
     DOMAIN_QUANT,
     DOMAIN_SERVING,
     E2E_VALIDATE,
+    E_PRIME_REPROFILE,
+    F_DISTILL,
+    G_PLAN,
     INIT,
     OPERATOR_TUNING,
     PREFLIGHT,
@@ -58,10 +60,10 @@ __all__ = [
     "readmission_ban_reason",
 ]
 
-# AT-4 准入禁令的两类豁免拒因（10-30 晚拍板③的读面）：env_or_build 拒的是
-# 现场（环境/工程），修好后该候选该能复活（#51 的 reject_detail 尾行是
+# AT-4 准入禁令的两类豁免拒因：env_or_build 拒的是
+# 现场（环境/工程），修好后该候选该能复活（reject_detail 尾行是
 # 复活判断素材）；below_threshold 是 2a 杠下不丢档——「测过不达杠」非
-# 判死，可能是基线失真的误杀（1.95 serial 28 同款），读数与 patch 随档案
+# 判死，可能是基线失真的误杀，读数与 patch 随档案
 # reject_facts 留，基线重建/占比变化/新 shape 即新证据。**单源定义**：
 # freeze 面（批量算 banned 列表）与 attribution.select 任务（提案期拦
 # 禁选算子）都消费它，两处口径永不漂移。
@@ -167,15 +169,15 @@ def freeze_predicate_inputs(
         inputs["profiler_enabled"] = isinstance(command, list) and any(
             str(item) == "--profiler-config" for item in command
         )
-        # ③ 准入禁令的 config 冻结点（10-30 晚拍板）：flag 落 e2e_config.yaml 的
+        # ③ 准入禁令的 config 冻结点：flag 落 e2e_config.yaml 的
         # tuning 节、随 resolved.json 冻结落盘，本函数是唯一读点（单 flag 单
         # owner）——谓词层不读 config，只消费冻结输入；缺省开，调试期在 config
         # 关掉即放行
         inputs["readmission_ban_enabled"] = bool(
             (resolved.get("tuning") or {}).get("candidate_readmission_ban", True)
         )
-        # ② grant 停点（10-30 晚拍板）的 config 冻结读点，同款单读点纪律。缺省
-        # 只在源头 resolve_e2e_config（② 拍板翻 True）——此处不补缺省：旧
+        # ② grant 停点的 config 冻结读点，同款单读点纪律。缺省
+        # 只在源头 resolve_e2e_config——此处不补缺省：旧
         # resolved.json 字段缺失＝未预授权（与 skill 判定面「字段缺失走第 3 条」
         # 同口径），「新默认只对装后新 run 生效」＝缺省只在 config 源头实现
         inputs["cann_auto_clone"] = bool(
@@ -227,7 +229,7 @@ def freeze_predicate_inputs(
     profiling_dir = round_dir / "profiling"
     loads: dict[str, bool] = {}
     if profiling_dir.is_dir():
-        # 交付件要求按负载类型区分：prefill 型不产算子级统计（真机实测窗口
+        # 交付件要求按负载类型区分：prefill 型不产算子级统计（实测窗口
         # 70s 与 200s 均如此，非数据量不足），只要求时间线级产物。类型依据取自
         # 采集计划里的输入输出长度，而非目录名——后者由用户自由命名。
         from msagent.tuner_orchestrator.executors.profiling import (
@@ -255,7 +257,7 @@ def freeze_predicate_inputs(
         inputs["profile_window_seconds"] = manifest.get("window_seconds")
         inputs["profile_code_state_matches"] = manifest.get("code_state_matches")
 
-    # --- ATTRIBUTION ---
+    # --- hotspots（归因候选档：G 派生建池与选中，机器门 AT-1..AT-7 读它）---
     hotspots = _json_or_none(round_dir / "hotspots.json")
     inputs["hotspots_present"] = hotspots is not None
     if hotspots is not None:
@@ -310,7 +312,7 @@ def freeze_predicate_inputs(
         # 判定），不是旧轮 grant 被本处读到
         inputs["cann_clone_grant"] = hotspots.get("cann_clone_grant")
         if inputs["candidates_selected"]:
-            # ③ 准入禁令（10-30 晚拍板）：正式阶段上一轮 rejected 的算子不得
+            # ③ 准入禁令：正式阶段上一轮 rejected 的算子不得
             # 作为下一轮 selected。拒证读 run 级累积档案 state/rejected_ops.json
             # ——池条目的拒因会被 agent 重新归因的整池重写覆盖、历史轮留档又是
             # 拒绝前的 selected 形态，都拿不到跨轮拒证，故档案由结转单点累积
@@ -337,13 +339,13 @@ def freeze_predicate_inputs(
     inputs["redeploy_log_present"] = _nonempty(round_dir / "redeploy.log")
 
     tuning_result = _json_or_none(tuning_dir / "tuning_result.json")
-    # 写通道守卫（A 案、serial 5 实锤、17 裁）：present＝「调优结论已提交」，
-    # 交卷＝写盘＋登记。serial 5 直写盘当交卷（last_message「结论落盘」、
+    # 写通道守卫：present＝「调优结论已提交」，交卷＝写盘＋登记。直写盘
+    # 当交卷（last_message「结论落盘」、
     # intents 无 SUBMIT_RESULT）＝本守卫要挡的形态。登记维度＝协调器注入的
     # ``op_tuning_result_registered``（predicates 纯函数无 store；事件流两面认读
     # 见 coordinator._tuning_result_registered——SUBMIT_RESULT 申报 ∪ 人工
     # 接受）。未登记在盘＝present False→「仍在迭代」→:429 反馈环调起教
-    # SUBMIT_RESULT（serial 6 自愈实证的闭环形态），不 BLOCKED 不死锁。
+    # SUBMIT_RESULT（教完登记自愈），不 BLOCKED 不死锁。
     # 文件面分支（:309- 以下 schema 预检与申报键落档）不设登记维度：
     # channel 预检/收口校验的语义是「你写的这份对不对」，读盘即正确
     inputs["tuning_result_present"] = tuning_result is not None and bool(
@@ -361,9 +363,9 @@ def freeze_predicate_inputs(
             inputs["op_converged"] = bool(tuning_result.get("converged"))
             inputs["op_build_failed"] = bool(tuning_result.get("build_failed"))
             inputs["op_precision_pass"] = bool(tuning_result.get("precision_pass"))
-            # 第六案（真机 27B r002 serial 6，11-02）：agent 在 tuning_result 里
+            # agent 在 tuning_result 里
             # 自写 critic_verdict="approve" 单方面顶过 OT-8——该门自建成起读的
-            # 就是这里的申报值（P1「两阶段由 AI 会话执行、结论经交接回传产物进
+            # 就是这里的申报值（「两阶段由 AI 会话执行、结论经交接回传产物进
             # 判定」的遗存），critic.json 键控版从未接到阶段级门上（不在
             # _OP_PLANNER_KEYS 白名单；present 别名在、verdict 不在＝漏接线，
             # 非有意断开）。17 裁「判据面归一、档案面保留」：判定键
@@ -372,11 +374,11 @@ def freeze_predicate_inputs(
             # 申报 vs 机器审」两面如实可对。schema 仍照收 critic_verdict 字段
             # （产物九字段契约不动、留档面保留），只是不再顶门
             inputs["declared_critic_verdict"] = tuning_result.get("critic_verdict")
-            # OT-7 净收益门已裁撤（10-29 用户：值不值得保留由 agent 在停止准则里
+            # OT-7 净收益门已裁撤（值不值得保留由 agent 在停止准则里
             # 自判，机器不复核收益**大小区间**）：门槛三键（op_gain_threshold_pct/
             # op_gain_threshold_missing/op_gain_above_threshold）整键退役、判定
             # 不再因配置缺失 BLOCKED。op_speedup_pct 记入 predicate_inputs 落档
-            # （审计事实）且供正负号路由判 ≤0（10-30 复装，skill L0：净≤0 不合入
+            # （审计事实）且供正负号路由判 ≤0（skill L0：净≤0 不合入
             # 不回灌——大小区间仍不复核）；产物九字段契约里的 gain_threshold_pct
             # 照收（档案对账用），判定不吃它
             inputs["op_speedup_pct"] = float(
@@ -508,7 +510,7 @@ def freeze_predicate_inputs(
     # 数字不可比，收益无从计算。这是整个判定可比性的根基，故在此逐字段比对而非
     # 依赖外部注入——此前该输入无产出方，EV-1 恒假。
     #
-    # 轮侧锁的取值（刀③）：先读已落盘的 round-N.json（重放/复算时的既成事实）；
+    # 轮侧锁的取值：先读已落盘的 round-N.json（重放/复算时的既成事实）；
     # 轮文件缺席时**从同一份 resolved 现算**——round-N.json 由 report.round_summary
     # 写出，每个全新轮的首个摘要规划 tick 它必然不存在，而摘要落盘的锁正是从这份
     # resolved 构造的（state.bench_lock 同源），故此刻比出的结论与落盘后比同值。
@@ -670,11 +672,11 @@ def _init(inputs: dict[str, Any]) -> Decision | None:
 
 
 def _preflight(inputs: dict[str, Any]) -> Decision | None:
-    """PREFLIGHT → BASELINE / ATTRIBUTION（旁路）：PF-1~PF-5 或 PF-V1。"""
+    """PREFLIGHT → BASELINE / F_DISTILL（旁路）：PF-1~PF-5 或 PF-V1。"""
     # 旁路：用户提供现成 ascend_pt 交付件
     if inputs.get("external_deliverable_validated"):
         return _decision(
-            ATTRIBUTION,
+            F_DISTILL,
             ExitReason.EXTERNAL_DELIVERABLE_OK,
             {"PF-V1": True},
             inputs,
@@ -824,8 +826,15 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
     )
 
 
-def _profile(inputs: dict[str, Any]) -> Decision | None:
-    """PROFILE → ATTRIBUTION：PR-1~PR-5；交付件缺失时自环重采。"""
+def _profile_decide(
+    inputs: dict[str, Any], *, phase: str, ready_target: str
+) -> Decision | None:
+    """画像采集收口判定（PR-1~PR-5；交付件缺失时自环重采）。
+
+    ``phase``＝当前相位（自环重采的目标）、``ready_target``＝采集完成后的
+    迁移目标。两个调用形态共用本判定：PRELUDE 首采（PROFILE→E′，进 KERNEL
+    后由 E′ 入口重测判放行）与 KERNEL 重测（E′→F）。
+    """
     window = inputs.get("profile_window_seconds")
     window_ok = (
         window is not None
@@ -848,10 +857,10 @@ def _profile(inputs: dict[str, Any]) -> Decision | None:
             f"采集窗口 {window}s 超过硬上限 {PROFILE_WINDOW_HARD_CAP_S}s",
         )
     if all(gates.values()):
-        return _decision(ATTRIBUTION, ExitReason.PROFILE_READY, gates, inputs)
+        return _decision(ready_target, ExitReason.PROFILE_READY, gates, inputs)
     if not gates["PR-2"] or not gates["PR-3"]:
         if int(inputs.get("profile_retry_count") or 0) < MAX_RETRY:
-            return _decision(PROFILE, ExitReason.RECOLLECT, gates, inputs)
+            return _decision(phase, ExitReason.RECOLLECT, gates, inputs)
         return _blocked("BLOCKED_PROFILE", inputs, gates, "同口径重采次数已达上限")
     failed = [k for k, v in gates.items() if not v]
     # 清单缺失与代码态不匹配要分开说：前者是采集收口未完成（validate 尚未写出
@@ -883,6 +892,26 @@ def _profile(inputs: dict[str, Any]) -> Decision | None:
     )
 
 
+def _profile(inputs: dict[str, Any]) -> Decision | None:
+    """PROFILE → E_PRIME_REPROFILE：PR-1~PR-5；交付件缺失时自环重采。
+
+    首采完成即 PRELUDE 出口；KERNEL 入口的 E′ 会再过一遍同样的门——
+    画像刚完成且代码态未变时门直接放行（不重复采集）。
+    """
+    return _profile_decide(inputs, phase=PROFILE, ready_target=E_PRIME_REPROFILE)
+
+
+def _e_prime_reprofile(inputs: dict[str, Any]) -> Decision | None:
+    """E_PRIME_REPROFILE → F_DISTILL：PR-1~PR-5；交付件缺失时自环重采。
+
+    重测判据与首采同一套门（同口径才可比）；是否重测由本相位自决——
+    前序改动在场或 keep 落地后热点已变时重采，画像仍新鲜时门直接放行。
+    """
+    return _profile_decide(
+        inputs, phase=E_PRIME_REPROFILE, ready_target=F_DISTILL
+    )
+
+
 def phase_work_pending(inputs: dict[str, Any], required_kinds: tuple[str, ...]) -> bool:
     """入：``inputs`` 冻结输入、``required_kinds`` 本阶段必经的任务类型。
     出：是否仍有必经任务未执行。
@@ -895,9 +924,20 @@ def phase_work_pending(inputs: dict[str, Any], required_kinds: tuple[str, ...]) 
     return any(kind not in done for kind in required_kinds)
 
 
-def _attribution(inputs: dict[str, Any]) -> Decision | None:
-    """ATTRIBUTION → OPERATOR_TUNING / CLOSE / DECIDE：AT-1~AT-7。"""
-    # ② grant 停点（10-30 晚拍板）的判定原料：待取源码的 CANN 候选认双信号
+def _f_distill(inputs: dict[str, Any]) -> Decision | None:
+    """F_DISTILL → G_PLAN：蒸馏在 tick 头完成，出口不设门。
+
+    热点蒸馏由本相位 tick 头的维持钩执行（轻量程序档；材料在场而解析不出
+    算子级摘要时升全量档＝交 analyst 会话），重蒸、同指纹复用、材料缺席
+    三态都是合法收口。共享先验是 G 派生的辅助证据而非前置门：维持失败
+    降级不拦出口（G 照走原料），故本谓词无门、恒转 G。
+    """
+    return _decision(G_PLAN, ExitReason.DISTILLED, {}, inputs)
+
+
+def _g_plan(inputs: dict[str, Any]) -> Decision | None:
+    """G_PLAN → OPERATOR_TUNING / CLOSE / DECIDE / DOMAIN_*：AT-1~AT-7。"""
+    # ② grant 停点的判定原料：待取源码的 CANN 候选认双信号
     # ——needs_external_source 软标记（skill 第 3 步排序时标）或 source=cann
     # 词表值，任一即认（会话漏写标记不丢停点）；两源任一即预授权：冻结面
     # tuning.cann_auto_clone，或本轮 hotspots.json 已落盘的 cann_clone_grant
@@ -925,8 +965,8 @@ def _attribution(inputs: dict[str, Any]) -> Decision | None:
         return None  # 归因仍在进行
 
     # 非算子瓶颈 → 输出优化路径建议后结束（原 N 路径）；注册域未走完时先
-    # 改道域弧（SB2 域接手①：非算子瓶颈正是域插件的主场——通信/调度/服务
-    # 配置类优化在 ATTRIBUTION 侧只能给建议，域弧能真测真采纳）
+    # 改道域弧（非算子瓶颈正是域插件的主场——通信/调度/服务配置类优化在
+    # 归因侧只能给建议，域弧能真测真采纳）
     if inputs.get("non_operator_bottleneck"):
         handoff = _domain_handoff(
             inputs,
@@ -948,12 +988,12 @@ def _attribution(inputs: dict[str, Any]) -> Decision | None:
         "candidates_selected"
     ):
         return _decision(DECIDE, ExitReason.CANDIDATES_EXHAUSTED, gates, inputs)
-    # 准入禁令命中（10-30 晚拍板③）：rejected 算子被重选为 selected——转次
+    # 准入禁令命中：rejected 算子被重选为 selected——转次
     # 候选（本阶段自环），交接文本带命中名单，agent 换选择；env_or_build
     # 拒因在 freeze 侧已剔除。放在 all(gates) 前：禁了的候选不该再看源码面
     if gates["AT-3"] and not gates["AT-4"]:
         return _decision(
-            ATTRIBUTION,
+            G_PLAN,
             ExitReason.NEXT_CANDIDATE,
             gates,
             inputs,
@@ -963,8 +1003,8 @@ def _attribution(inputs: dict[str, Any]) -> Decision | None:
             ),
         )
     # 授权缺口停泊（② grant 停点）：机器面替代会话自觉——不拦则缺授权的
-    # CANN 候选会落进下面「候选不可用」分支被静默跳过烧掉（115 resume #6 撞
-    # cann_clone_grant 墙的正是此形态）。CANN 克隆授权＝全流程唯一确认点
+    # CANN 候选会落进下面「候选不可用」分支被静默跳过烧掉（缺授权撞
+    # cann_clone_grant 墙即此形态）。CANN 克隆授权＝全流程唯一确认点
     # （窄义）：只对当前 selected（TOP1）问、只问授权这一件事、无重试
     if gates["AT-3"] and not gates["AT-7"]:
         return _blocked(
@@ -989,16 +1029,16 @@ def _attribution(inputs: dict[str, Any]) -> Decision | None:
     if gates["AT-3"] and not (gates["AT-5"] and gates["AT-6"]):
         if cann_pending:
             return None
-        return _decision(ATTRIBUTION, ExitReason.NEXT_CANDIDATE, gates, inputs)
+        return _decision(G_PLAN, ExitReason.NEXT_CANDIDATE, gates, inputs)
     return None
 
 
 def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
-    """OPERATOR_TUNING → REDEPLOY / ATTRIBUTION：正负号路由、OT-6、OT-8。
+    """OPERATOR_TUNING → REDEPLOY / F_DISTILL：正负号路由、OT-6、OT-8。
 
-    OT-7 净收益门已裁撤（10-29 用户：值不值得保留由 agent 自判——它看得见自己
+    OT-7 净收益门已裁撤（值不值得保留由 agent 自判——它看得见自己
     的读数、目标与噪声带；收益申报与读数对不上的夹带归 OT-8 对账兜底）；大小区间
-    不复核，净收益 ≤ 0 的收口仍不合入不回灌（skill L0 硬规则，10-30 复装正负号
+    不复核，净收益 ≤ 0 的收口仍不合入不回灌（skill L0 硬规则，正负号
     路由）。
     """
     gates = {
@@ -1008,7 +1048,7 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
     }
     if inputs.get("op_build_failed"):
         return _decision(
-            ATTRIBUTION,
+            F_DISTILL,
             ExitReason.REJECT_ENV_OR_BUILD,
             gates,
             inputs,
@@ -1032,7 +1072,7 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
     )
     if str(inputs.get("op_state") or "") == om.REJECT and _concluded:
         return _decision(
-            ATTRIBUTION,
+            F_DISTILL,
             ExitReason.REJECT_DECLARED_NEGATIVE,
             gates,
             inputs,
@@ -1074,7 +1114,7 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
         if any(path == "sign" for path, _ in om.closure_withholds(inputs)):
             return None
         return _decision(
-            ATTRIBUTION,
+            F_DISTILL,
             ExitReason.REJECT_NON_POSITIVE,
             gates,
             inputs,
@@ -1135,7 +1175,7 @@ def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
         if any(path == "critic" for path, _ in om.closure_withholds(inputs)):
             return None
         return _decision(
-            ATTRIBUTION,
+            F_DISTILL,
             ExitReason.REJECT_CRITIC,
             gates,
             inputs,
@@ -1269,7 +1309,7 @@ def _e2e_validate(inputs: dict[str, Any]) -> Decision | None:
 
 
 def _decide(inputs: dict[str, Any]) -> Decision | None:
-    """DECIDE → PROFILE / ROLLBACK / CLOSE：DE-1~DE-4。
+    """DECIDE → E_PRIME_REPROFILE / ROLLBACK / CLOSE：DE-1~DE-4。
 
     verdict 由 ``decision.evaluate`` 计算（judge executor 注入），本谓词只做路由。
     """
@@ -1324,11 +1364,11 @@ def _decide(inputs: dict[str, Any]) -> Decision | None:
         return _decision(CLOSE, reason, gates, inputs)
     # continue / rollback_then_continue → 下一轮重新采集
     return _decision(
-        PROFILE,
+        E_PRIME_REPROFILE,
         ExitReason.KEEP_CONTINUE,
         gates,
         inputs,
-        detail="verdict=continue：下一轮基于当前生效态重新采集（热点分布已变）",
+        detail="verdict=continue：下一轮基于当前生效态重测画像（热点分布已变）",
     )
 
 
@@ -1367,10 +1407,10 @@ def _rollback(inputs: dict[str, Any]) -> Decision | None:
 def _domain_handoff(
     inputs: dict[str, Any], gates: dict[str, bool], *, site: str
 ) -> Decision | None:
-    """域接手判定（ATTRIBUTION 非算子瓶颈 / DECIDE 软收口类共用的改路由面）。
+    """域接手判定（G_PLAN 非算子瓶颈 / DECIDE 软收口类共用的改路由面）。
 
     入：``inputs`` 冻结输入（须含注册面三键——``domain_registry_active``/
-    ``domain_registry_errors``/``domain_next_phase``，由协调器在 ATTRIBUTION/
+    ``domain_registry_errors``/``domain_next_phase``，由协调器在 G_PLAN/
     DECIDE 的 freeze 里注入）、``gates`` 调用方的门禁结果（进结论保审计完整）、
     ``site`` 接手点的语义描述（进 detail——两个调用方各自的收口语境）。
     出：改道决策（DOMAIN_HANDOFF/BLOCKED_DOMAIN_REGISTRY）；``None``＝无域
@@ -1440,7 +1480,9 @@ _HANDLERS = {
     PREFLIGHT: _preflight,
     BASELINE: _baseline,
     PROFILE: _profile,
-    ATTRIBUTION: _attribution,
+    E_PRIME_REPROFILE: _e_prime_reprofile,
+    F_DISTILL: _f_distill,
+    G_PLAN: _g_plan,
     OPERATOR_TUNING: _operator_tuning,
     REDEPLOY: _redeploy,
     E2E_VALIDATE: _e2e_validate,

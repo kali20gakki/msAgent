@@ -1,9 +1,9 @@
-"""域相位接入协调器的接线测试（SB2 ⑧ 收官件）。
+"""域相位接入协调器的接线测试。
 
-⑦ 落 domain_machine、⑤ 落 brief/verify，注册/模型/结果件前此已毕——模块
-各自绿不代表脊柱会用它们。本文件钉「接上之后」的那条链：
+domain_machine 与 brief/verify 各自模块绿不代表脊柱会用它们。本文件钉
+「接上之后」的那条链：
 
-* **路由与起笔**——ATTRIBUTION/DECIDE 冻结注入注册面三键、注册件缺席零
+* **路由与起笔**——G_PLAN/DECIDE 冻结注入注册面三键、注册件缺席零
   注入（老 run 退化形）；域轮初始子状态按形态落笔（leased→YIELD、
   propositional→SPAWN），注册面失活不起笔（停车的戏不抢）；
 * **迁移与记账**——经真实冻结路径推一格（非手搭 inputs，夹具不保真那一
@@ -17,8 +17,8 @@
 * **相位出口**——非算子瓶颈改道域弧（DOMAIN_HANDOFF）、注册件坏具名
   停车（BLOCKED_DOMAIN_REGISTRY）、CONTROL 才有出口（四动映射接线）。
 
-不重复 ⑦ 已钉的纯函数面（adjudicate/control_decision/reloop 闸）——这里
-只测「协调器把它们串对了」。
+不重复 domain_machine 已钉的纯函数面（adjudicate/control_decision/reloop 闸）——
+这里只测「协调器把它们串对了」。
 """
 
 from __future__ import annotations
@@ -40,9 +40,9 @@ from msagent.tuner_orchestrator.state.store import StateStore
 
 from test_coordinator import FakeService
 
-# ------------------------------------------------- 夹具常量（真机盘面形态）
+# ------------------------------------------------- 夹具常量（盘面形态）
 
-# 两槽注册件：serving 提议型 + quant 租借型（链序 serving→quant，三裁②）
+# 两槽注册件：serving 提议型 + quant 租借型（链序 serving→quant）
 PLUGINS_TWO = {
     "serving": {
         "entry": "serving-probe",
@@ -188,7 +188,7 @@ def _result(run_dir: Path) -> dict[str, Any]:
         ),
     )
     result = {
-        "schema_version": "1.2",
+        "schema_version": "1.3",
         "status": "completed",
         "proposals": ["proposals/p-files.json", "proposals/p-flags.json"],
     }
@@ -381,15 +381,15 @@ def test_routing_keys_name_the_first_unvisited_domain(tmp_path):
 
 
 def test_visited_slots_stop_at_the_macro_cycle_boundary(tmp_path):
-    """宏周期边界＝「域相位→PROFILE」的 reloop 边——上一周期的访位不顶账。"""
+    """宏周期边界＝「域相位→E′」的 reloop 边——上一周期的访位不顶账。"""
     run_dir = seed_run(tmp_path, plugins=PLUGINS_TWO)
     coordinator = coordinator_for(run_dir)
     try:
         coordinator.machine.state.history.extend(
             [
                 {"from": pm.DECIDE, "to": pm.DOMAIN_QUANT},
-                {"from": pm.DOMAIN_QUANT, "to": pm.PROFILE},
-                {"from": pm.PROFILE, "to": pm.DOMAIN_SERVING},
+                {"from": pm.DOMAIN_QUANT, "to": pm.E_PRIME_REPROFILE},
+                {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING},
             ]
         )
         # 上一周期的 quant 不算本周期访位：下一个该走的仍是 quant
@@ -1282,7 +1282,7 @@ def test_adjudicate_restores_the_adopted_configuration(tmp_path):
     _write(
         workspace / "result.json",
         {
-            "schema_version": "1.2",
+            "schema_version": "1.3",
             "status": "completed",
             "proposals": ["proposals/p-flags.json", "proposals/p-env.json"],
         },
@@ -1319,7 +1319,7 @@ def test_control_and_unknown_states_plan_nothing(tmp_path):
 # ------------------------------------------------- 相位出口（谓词接线）
 
 
-def test_attribution_redirects_non_operator_bottlenecks_to_the_domain_arc(
+def test_g_plan_redirects_non_operator_bottlenecks_to_the_domain_arc(
     tmp_path,
 ):
     """非算子瓶颈正是域插件的主场：注册域未走完时改道域弧（黑盒插件逐提案
@@ -1331,7 +1331,7 @@ def test_attribution_redirects_non_operator_bottlenecks_to_the_domain_arc(
     )
     coordinator = coordinator_for(run_dir)
     try:
-        inputs = coordinator._freeze(pm.ATTRIBUTION, 1)  # noqa: SLF001
+        inputs = coordinator._freeze(pm.G_PLAN, 1)  # noqa: SLF001
         assert inputs["domain_registry_active"] is True
         assert inputs["domain_next_phase"] == pm.DOMAIN_SERVING
         decision = decide_next_phase(inputs)
@@ -1342,7 +1342,7 @@ def test_attribution_redirects_non_operator_bottlenecks_to_the_domain_arc(
         coordinator.close()
 
 
-def test_attribution_without_a_registry_keeps_the_legacy_close(tmp_path):
+def test_g_plan_without_a_registry_keeps_the_legacy_close(tmp_path):
     """注册件缺席＝三键全缺＝老 run 退化形：非算子瓶颈照旧 CLOSE_NON_OPERATOR
     （行为与装前零差异）。"""
     run_dir = seed_run(
@@ -1351,7 +1351,7 @@ def test_attribution_without_a_registry_keeps_the_legacy_close(tmp_path):
     )
     coordinator = coordinator_for(run_dir)
     try:
-        inputs = coordinator._freeze(pm.ATTRIBUTION, 1)  # noqa: SLF001
+        inputs = coordinator._freeze(pm.G_PLAN, 1)  # noqa: SLF001
         assert "domain_registry_active" not in inputs
         decision = decide_next_phase(inputs)
         assert decision is not None
@@ -1371,7 +1371,7 @@ def test_a_broken_registry_parks_the_handoff_by_name(tmp_path):
     (run_dir / "domain_plugins.json").write_text("{ not json", encoding="utf-8")
     coordinator = coordinator_for(run_dir)
     try:
-        inputs = coordinator._freeze(pm.ATTRIBUTION, 1)  # noqa: SLF001
+        inputs = coordinator._freeze(pm.G_PLAN, 1)  # noqa: SLF001
         decision = decide_next_phase(inputs)
         assert decision is not None
         assert decision.target == pm.BLOCKED

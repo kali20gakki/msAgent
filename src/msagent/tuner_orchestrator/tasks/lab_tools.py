@@ -134,8 +134,8 @@ class LabTools:
 
     构造后即可调用：``tools.run(files, entry, timeout_sec)``。每次 agent 调起
     一个新实例——预算随实例走（与 RunTestTrigger / BoundTools 同一条纪律）。
-    不做 op 子状态门：ATTRIBUTION 无子状态机，工具只在 analyst 调起时构造，
-    位置由构造绑定。
+    不做 op 子状态门：analyst 承接的相位（F 蒸馏/G 派生）无子状态机，工具只在
+    analyst 调起时构造，位置由构造绑定。
     """
 
     def __init__(

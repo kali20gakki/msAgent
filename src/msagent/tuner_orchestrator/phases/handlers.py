@@ -47,12 +47,14 @@ __all__ = [
 # **OPERATOR_TUNING 不在此列**：它是混合通道——确定性动作（采集、精度、性能、
 # 停止准则、审查）由协调器按子状态机直派，判断类动作（机制选择、Bound 判定、
 # 写 patch）由 AI 提案。两者在同一阶段内交替，故它既要规划任务、也要调起会话。
-HANDOFF_PHASES: frozenset[str] = frozenset({pm.ATTRIBUTION, pm.REDEPLOY})
+HANDOFF_PHASES: frozenset[str] = frozenset(
+    {pm.F_DISTILL, pm.G_PLAN, pm.REDEPLOY}
+)
 
 # 混合通道阶段：既规划确定性任务，也在判断类子状态调起会话。
 MIXED_PHASES: frozenset[str] = frozenset({pm.OPERATOR_TUNING})
 
-# 性能测试的轮数（刀② 关联项 1(b)）：5 轮——首轮弃为 warmup、4 轮入统计。
+# 性能测试的轮数：5 轮——首轮弃为 warmup、4 轮入统计。
 # 中位数与 IQR/MAD 带都至少要三个样本，极小 N 下 MAD 会退化（多数轮同值时为 0）、
 # IQR 被单个离群轮抬宽；5 轮是「5-7 轮取中位」的下沿（轮件不足 4 只时汇总面
 # 不弃首轮、全量入统计，旧 run 续走不受影响）。golden 仍 3 轮——精度底座与
@@ -62,7 +64,7 @@ PERF_ROUNDS = 5
 # golden（精度底座）的采样轮数。判读端的底座法要 >=2 份基线 golden 两两互比建
 # 底座分布（下沿取逐对最低一致率），三份与 skill 线同型。此前基线侧只单发一份、
 # 产物又落固定路径 golden.json——判读端的多基线分支成死代码，底座一致率只能拿
-# 无任何轮数支撑的缺省 1.0 充数（关联项 3）。
+# 无任何轮数支撑的缺省 1.0 充数。
 GOLDEN_ROUNDS = 3
 
 # 单阶段单轮内允许的服务启动次数。服务被外部停掉或异常退出时需重启，但反复
@@ -131,7 +133,7 @@ class PlanContext:
 
         与 :meth:`count` 的差别在**谁的账**：``count`` 数本阶段本轮的成功总数，
         服务幂等停派（复用也算数——那件工作确实做过了，重做只是浪费）；本方法
-        只数**这份代码判定的成功**，服务重试门与次数上限。真机验出混用的后果：
+        只数**这份代码判定的成功**，服务重试门与次数上限。混用的后果：
         旧代码把"msprof 退 0 无 CSV"记成功又被幂等复用三次，四条成功行顶住
         重试门（上限 2）——门永远关死，重采预算再怎么加都轮不到派发。旧代码
         判下的成功对新代码不是事实，正如旧代码的失败不压新代码的计数
@@ -151,12 +153,12 @@ class PlanContext:
     def done_by_current_code(self, kind: str) -> bool:
         """入：``kind`` 任务类型。出：**这份代码**是否已成功过该类型。
 
-        【第六刀产出面】``done`` 的账本语义是"这件事做过了"，本方法是"当前代码
+        ``done`` 的账本语义是"这件事做过了"，本方法是"当前代码
         认可这件事做过"。控制面代码升级后，旧代码的成功行不再顶住派发门——
         判据换了语义（如 ④ 的可比性、⑥ 的收敛批）或修了把"空转"记成功的缺陷
-        时，重派让新代码把那件事按新语义再做/再判一遍（115 手术「作废 done
-        记录」的代码化：机器已过该阶段的罕见形态走手术册，在跑的 run 靠重派
-        自愈）。与派发层幂等复用面（dispatcher 的 code-aware 复用）互补：那边
+        时，重派让新代码把那件事按新语义再做/再判一遍（机器已过该阶段的
+        罕见形态无法靠重派自愈，须人工作废旧成功记录）。与派发层幂等复用面
+        （dispatcher 的 code-aware 复用）互补：那边
         管"同一份代码不重复做"，这边管"换了代码的旧成功不顶门"。无分界点时
         全算——降级方向与 :meth:`count_since_code` 一致。
         """
@@ -168,7 +170,7 @@ class PlanContext:
 
         ``done`` 只知道"成功过"，不知道成功时量的是哪一份产物。口径拨回归档了
         旧 rounds/、编辑翻了轮、同轮重测换了结果文件——旧成功记录就成了顶住
-        派发门的空账（真机即如此卡死：op.accuracy 的成功记录还在，产物已随
+        派发门的空账（曾如此卡死：op.accuracy 的成功记录还在，产物已随
         rounds/ 挪进归档目录，机器停在 OP_ACCURACY 空转）。此方法按派发时落库
         的参数比对，与 ``op_baseline_stale``、拒收的 plan_sha256 同一键控思想：
         **解除只认"量的是当前这一份"**。
@@ -191,7 +193,7 @@ class PlanContext:
         """出：本轮内下一个任务的序号（用于生成任务标识）。
 
         走预留计数器（``store.next_task_seq``）而非按 ``tasks_by_round`` 行数
-        推算：通道 pending 缓冲里的任务行还没落库，按行数算会撞号（11-08 件2）。
+        推算：通道 pending 缓冲里的任务行还没落库，按行数算会撞号。
         """
         return self.store.next_task_seq(self.round_no)
 
@@ -392,12 +394,12 @@ def _baseline(context: PlanContext) -> list[Task]:
                 resources=["service"],
             )
         ]
-    # 【第六刀】汇总与摘要按 done_by_current_code 判：它们是判据的组装面，
+    # 汇总与摘要按 done_by_current_code 判：它们是判据的组装面，
     # 换代码＝换判据语义（perf 的执行面则照旧 done——测量的"做过"不随控制面
     # 代码变）
     if not context.done_by_current_code("bench.aggregate"):
         return [context.task("bench.aggregate", {"scope": "baseline"})]
-    # 底座互比（关联项 3）：>=2 份基线 golden 交判读端两两互比，下沿（逐对最低
+    # 底座互比：>=2 份基线 golden 交判读端两两互比，下沿（逐对最低
     # 一致率）作为 golden_baseline_consistency 的实测值——BL-4 门要的非空值
     # 自此有产出方，不再是无轮数支撑的缺省 1.0。不带 optimized（基线侧没有可
     # 比的候选），判读端自动走「仅建底座」分支；单份或无 golden 时不派——一份
@@ -423,7 +425,7 @@ def _baseline(context: PlanContext) -> list[Task]:
         # 兜底）；互比不在场（单份 golden／无 golden）时按 1.0 记——单份无从
         # 不自洽，BL-4 门要的是非空值，此处给的是退化而非实测。
         # 指标是判读端百分比口径（98.5 类），字段是 skill 线分数口径（0.97/1.0、
-        # yk 真机满分＝1.0）——读处边界换算 /100；退化值 1.0 分数标本就对。
+        # yk 面满分＝1.0）——读处边界换算 /100；退化值 1.0 分数标本就对。
         golden_floor = context.metric("report.golden_compare", "baseline_floor")
         golden_consistency = 1.0 if golden_floor is None else float(golden_floor) / 100.0
         return [
@@ -439,15 +441,17 @@ def _baseline(context: PlanContext) -> list[Task]:
 
 
 def _profile(context: PlanContext) -> list[Task]:
-    """PROFILE：清理旧数据 → 计划 → 逐负载采集与解析 → 校验。
+    """PROFILE / E_PRIME_REPROFILE：清理旧数据 → 计划 → 逐负载采集与解析 →
+    校验（首采与 KERNEL 内重测共用同一执行链；重测由该相位谓词按新鲜度
+    决定是否真的重采）。
 
     采集与解析按负载逐个推进：两者都是长耗时动作，且解析须在采集之后，合在一个
     tick 内会使失败难以定位。
 
     **清理排在最前而非最后**：它删的是若干轮之前的原始数据，放在队首或队尾语义
     相同；但放队尾永远等不到自己的 tick——校验执行完的那个 tick 门禁即全通、阶段
-    当即迁走。真机实测清理从未执行过，而单卡原始数据可达数 GB，十轮就会占满磁盘。
-    放在采集前还有个附带好处：腾出空间再采，而不是采完才发现没地方放。
+    当即迁走。且单卡原始数据可达数 GB，十轮就会占满磁盘。放在采集前还有个附带
+    好处：腾出空间再采，而不是采完才发现没地方放。
     """
     if not context.done("profile.cleanup"):
         return [
@@ -531,7 +535,7 @@ def _ensure_service(context: PlanContext) -> Task | None:
     判阻塞——反复起不活说明环境已不适合继续，无限重试只是换个姿势重复失败。
 
     配方参数经 :func:`executors.service.ensure_start_request` 与 run_test 触发器
-    的 perf 代起共用（#55）：reuse 语义、就绪等待、解析来源这条「怎么起」只写
+    的 perf 代起共用：reuse 语义、就绪等待、解析来源这条「怎么起」只写
     一份，两处同源。资源与副作用照旧以字面量声明——目录才是它们的事实源，
     一致性由目录契约测试静态钉住（``handler_declarations`` 抓的就是这里的
     字面量），不塞进共享函数里躲开钉子。
@@ -559,7 +563,7 @@ def _ensure_service(context: PlanContext) -> Task | None:
 
 
 def _health_timeout(context: PlanContext) -> float:
-    """出：服务就绪等待窗口（秒）。② 拍板——窗口按体量可配＋自校准。
+    """出：服务就绪等待窗口（秒）。窗口按体量可配＋自校准。
 
     优先级：run 级参数 ``health_timeout_sec``（既有路径，保留）> 配置
     ``resolved["tuning"]["health_timeout_sec"]``（数即返回；``None``/缺省走
@@ -568,7 +572,7 @@ def _health_timeout(context: PlanContext) -> float:
     自校准＝成功的 ``service.start`` 行里最长一次的执行耗时（任务内含
     ``wait_healthy``，执行时长≈就绪等待）×2——×2 是给重启后的首请求与冷缓存
     留量；下限 900（缺省不因一次快启动而缩水）、上限 3600（护栏：观测异常如
-    时钟漂移不该把窗口推到小时级）。真机教训：27B 冷加载实测 931s，超缺省
+    时钟漂移不该把窗口推到小时级）。27B 级冷加载实测 931s，超缺省
     900s——大模型起不活不是环境坏了，是窗口没按体量给。
 
     读**任务史**而非本 tick 现测：窗口要在起服**之前**就知道，唯一可用的先验
@@ -625,8 +629,8 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
     # 门禁据此判定收口——这条让混合通道与人工交接向下兼容：停在本阶段等人工
     # 接管的既有 run，拉到新代码后行为不变。schema 拒收 → 同样零派发：agent
     # 产物错误的正确出口是 handoff 反馈环自纠，不掺新任务进来混跑。
-    # **converged=false 的中间态结论 → 照常按子状态派发**：真机 1.95 实测
-    # （serial 19 合格交卷反成死锁源）——此前 present 即零派发，与出口谓词
+    # **converged=false 的中间态结论 → 照常按子状态派发**（合格交卷反成
+    # 死锁源的形态）——此前 present 即零派发，与出口谓词
     # （converged=false 判"仍在迭代"不放行）两头夹死：零任务+不迁移，每 tick
     # 只能空调起 agent，口径重置后的流水（基线→采集→……）永远走不动。
     # 据实写 converged=false 是正确交卷，堵死它的不是它自己，是这里
@@ -663,7 +667,7 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         # （归档或误删）而 scope 还在且口径一致时，前两道门都放行——机器停在
         # OP_BASELINE 空等一个永远不会来的迁移，而谁都不报错。
         # **基准命令未提案时不派基线**，与采集同一条规则：参数由提案给的动作，
-        # 参数没到就不该派——派了也只是把同一个必然失败重复到失败上限。真机实锤：
+        # 参数没到就不该派——派了也只是把同一个必然失败重复到失败上限：
         # 进 OPERATOR_TUNING 后 op.baseline 连失败 4 次然后阻塞，而那 4 次全都
         # 不可能成功——agent 根本还没被调起提 op.plan。
         #
@@ -671,7 +675,7 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         # 同一个函数**。此前这里拦住了而提示词没说在等什么，于是 agent 取了一遍
         # state 就收手——两边各自等对方，而谁都不报错。edit_refusal 是门判断用不
         # 上的事实（有拒收也照样要调 agent），但必填键保证没人能漏传——漏传＝
-        # 提示词侧退回无条件「等 op.edit」（#56，serial 26 的环点）
+        # 提示词侧退回无条件「等 op.edit」（死环点）
         if (
             om.pending_proposal(
                 context.inputs,
@@ -706,7 +710,7 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                         **base,
                         "args": plan["msopprof_args"],
                         "mode": plan.get("mode"),
-                        # 采集身份章（#53）：冻结侧同一份（``om.prof_failure_state``
+                        # 采集身份章：冻结侧同一份（``om.prof_failure_state``
                         # 算出、经 ``_OP_PLANNER_KEYS`` 白名单到派发层）——失败行按
                         # 它归连败账，改 msopprof_args 重提即换章清账。执行器不消费
                         # 它，纯审计键
@@ -737,16 +741,16 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
                     # 基准命令与耗时读法由提案给（harness 是项目特有的），执行权在
                     # 控制面。result_saver 只记录不测量，故这几项缺了就建不了基线
                     "benchmark_command": plan.get("benchmark_command"),
-                    # 对齐命令（刀8 Step 2）：随基准口径一并派给基线任务、冻进
+                    # 对齐命令：随基准口径一并派给基线任务、冻进
                     # scope——kernel/C++ 轮的对齐门从 scope 读回这一份（换它＝
                     # 换口径，协调器的基线口径过期检查含此键）
                     "align_command": plan.get("align_command"),
-                    # 生效门两键（11-04 批）：生效判据与编译目标，随口径冻进
+                    # 生效门两键：生效判据与编译目标，随口径冻进
                     # scope——探针与重建环从 scope 读回（换它们＝换口径，过期
                     # 检查含两键）
                     "compile_target": plan.get("compile_target"),
                     "effectiveness": plan.get("effectiveness"),
-                    # 量具身份章（#51）：冻结侧同一份（``om.bench_failure_state``
+                    # 量具身份章：冻结侧同一份（``om.bench_failure_state``
                     # 算出、经 ``_OP_PLANNER_KEYS`` 白名单到派发层）——失败行按
                     # 它归连败账，修量具文件或换 plan 即换章清账。执行器不消费
                     # 它，纯审计键
@@ -784,7 +788,7 @@ def _operator_tuning(context: PlanContext) -> list[Task]:
         # 都会换文件，旧记录对不上即重出。多轮编辑是 MAX_EDIT_ROUNDS 的
         # 主路径（帽缺省不设、设整数才兜）——不键控的话第二轮起机器会拿着
         # 第一轮的 comparison 直接判。
-        # 迁移口径（11-02 result 族一体）下 ``after_result`` 可指向 redirect 前
+        # 迁移口径下 ``after_result`` 可指向 redirect 前
         # 轮的路径：路径内嵌的是**迁移轮**号与时间戳，键控跟着实测文件走——
         # 同一轮重测落新文件即换路径改键，该论证在迁移下仍真
         baseline_result = context.inputs.get("op_baseline_result")
@@ -933,17 +937,14 @@ def _selected_op(run_dir: Any, round_no: int) -> str:
     会在候选口径上漂移（推算说算子是 A、MFU 过滤按 B，报告里两行数字说的
     就不是同一个算子）。
 
-    护送态跟随（结构口续刀，1.95 27B round-6 实锤）：保底回桌的现场处置
-    （``Coordinator._escort_qualified_candidate``）把 selected 改写成
-    qualified_pending_review——防的是 ATTRIBUTION 把送审候选当活候选再调
-    一轮；但「本轮调优的算子」这一口径要跟着候选走完 E2E 终审，只认
-    selected 的读取面让护送流永远凑不齐折算五参（EV-4 双缺席 BLOCKED：
-    +50.6% 候选送审、三轮复测与精度比对全走完、报告卡死）。两态并存取
-    selected——活选先于送审的确定性次序，不按池内先后。协调器 ``_op_facts``
-    仍只认 selected 是**有意的口径分野**：那侧喂子状态机迭代控制（护送后
-    本轮已无活选，空串才是对的），本侧喂终审报告取数（候选是谁就报谁）；
-    ATTRIBUTION 重选池的非活判定（predicates 侧把护送态计入不可选）是
-    第三套读取面，各守各的口径。
+    护送态跟随：保底回桌把 selected 改写成 qualified_pending_review（防
+    归因把送审候选当活候选再调一轮），但「本轮调优的算子」这一口径要跟着
+    候选走完 E2E 终审——只认 selected 的读取面凑不齐护送流的折算五参。
+    两态并存取 selected（活选先于送审的确定性次序，不按池内先后）。
+    协调器 ``_op_facts`` 仍只认 selected 是**有意的口径分野**：那侧喂
+    子状态机迭代控制（护送后本轮已无活选，空串才是对的），本侧喂终审
+    报告取数（候选是谁就报谁）；G_PLAN 重选池的非活判定（predicates
+    侧把护送态计入不可选）是第三套读取面，各守各的口径。
     """
     hotspots = (
         _json_or_none(Path(run_dir) / f"round-{round_no}" / "hotspots.json") or {}
@@ -967,7 +968,7 @@ def _derive_projection_params(run_dir: Any, round_no: int) -> dict[str, Any] | N
     可选 MFU 两参；必需五参任一不齐＝None——不带残缺半套出去，半套参数派出的
     报告比没有报告更误导。
 
-    五参全是盘上事实（结构口刀，11-02 拍板 A）：
+    五参全是盘上事实：
 
     - ``op``＝本轮 hotspots.json 的 selected 候选，selected 缺席时跟到
       护送态候选（``_selected_op`` 共享取数；保底回桌改写状态后终审报告
@@ -978,14 +979,14 @@ def _derive_projection_params(run_dir: Any, round_no: int) -> dict[str, Any] | N
       state/op-r{N}.json（协调器 ``_read_op_state`` 同一文件、同一缺省）；
     - E2E 两件＝两侧范围的中位轮归一化件（``_e2e_perf_median_file``）。
 
-    可选两件（缺口 C）＝round-N/e2e/ 下的算子级 MFU 聚合产物（``profile.op_mfu``
+    可选两件＝round-N/e2e/ 下的算子级 MFU 聚合产物（``profile.op_mfu``
     两侧落账）：在场才带上——不在场走脚本自己的缺行降级（报告模板里 MFU 行
     判 dict 非空），不带占位值把「没量」伪装成「量了没值」。缺席属常态而非
     错误：``e2e_mfu`` 被关、零样本（采集侧未开 FLOPs 打点）、无 selected 候选
     都会走到这里。
 
-    run_dir 先 resolve：freeze 存的是 run 相对路径（真机以 CWD 相对路径起
-    run 的形态，27B [3504] 实锤），推算产出须是绝对路径——消费脚本按编排
+    run_dir 先 resolve：freeze 存的是 run 相对路径（以 CWD 相对路径起 run
+    的形态），推算产出须是绝对路径——消费脚本按编排
     进程 CWD 解析，相对路径在哪个目录起就解析到哪。
     """
     from msagent.tuner_orchestrator.phases import op_machine as om
@@ -1040,8 +1041,8 @@ def effective_projection_params(
     盘上事实推算兜底（``_derive_projection_params``）；两者皆无＝None。
 
     判据面（``projection_params_present``）与派发面（report.projection 的
-    任务参数）共本函数单源——「一个字段两套契约」第四案教训：两处各写一份
-    推算会漂成「判据说参数在、派发面派不出」，而不一致不报错。显式段不做
+    任务参数）共本函数单源——一个字段两套契约即两处各写一份推算，会漂成
+    「判据说参数在、派发面派不出」而不一致不报错。显式段不做
     键校验：缺键走执行器契约门（ERROR_CONTRACT 失败环），那是「参数在场而
     报告不在」的既有两态语义，不得并进「参数缺失」态。
     """
@@ -1164,7 +1165,7 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
                 )
             ]
 
-    # 算子级 MFU 链（缺口 C）：候选态复采→逐 rank 解析→两侧聚合，产物喂
+    # 算子级 MFU 链：候选态复采→逐 rank 解析→两侧聚合，产物喂
     # report.projection 的 --op-mfu 两参——须在折算报告之前走完。空列表＝
     # 链走完或被关（缺行是 skill 模板自己的可选行形态，不挡其余链）
     mfu_tasks = _e2e_mfu_tasks(context)
@@ -1172,7 +1173,7 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
         return mfu_tasks
 
     if not context.done_by_current_code("report.projection"):
-        # 显式段优先、盘上推算兜底（结构口刀）：两消费面共 effective_
+        # 显式段优先、盘上推算兜底：两消费面共 effective_
         # projection_params 单源，判据面的 projection_params_present 与此处
         # 派出的任务参数不可能各说各话
         projection_params = effective_projection_params(
@@ -1185,7 +1186,7 @@ def _e2e_validate(context: PlanContext) -> list[Task]:
                     {"round_no": context.round_no, **projection_params},
                 )
             ]
-        # 双缺席（115修 A → 结构口刀）：显式段不在、盘上推算也不齐（必需五参
+        # 双缺席：显式段不在、盘上推算也不齐（必需五参
         # 任一缺）——本步无从派发，EV-4 谓词据 projection_params_present 转
         # BLOCKED_PROJECTION_PARAMS_MISSING 报人而非静默空转到停泊
 
@@ -1245,9 +1246,9 @@ def _comparability(context: PlanContext) -> envsnap.EnvComparison:
         result.comparable = False
         result.reasons.insert(0, "压测参数与基线锁定值不一致（EV-1）")
     elif match is None:
-        # None＝尚不可判，不是比输了（刀③）：freeze 侧在轮文件与 resolved 双缺席
+        # None＝尚不可判，不是比输了：freeze 侧在轮文件与 resolved 双缺席
         # 时才留 None。此前 not bool(None) 把"还没法判"塌成"判了不可比"，EV-1
-        # 幽灵由此而来——1.95 r36~r38 每个新轮的 round-N.json 都带着这条假 EV-1。
+        # 幽灵由此而来——每个新轮的 round-N.json 都可能带着这条假 EV-1。
         # 不判不可比，但按"未校验必须可见"的纪律记进 unknown：不让"可比"看起来
         # 像校验过的结论，也不给口径漂移留静默通道。
         result.unknown.append("压测参数口径未比对（基线锁或本轮锁不可得）")
@@ -1269,7 +1270,7 @@ def _comparability(context: PlanContext) -> envsnap.EnvComparison:
                     f"{max_age_hours:g}h 上限）——现场早已不是基线时的现场，"
                     "重测基线后再比",
                 )
-    # 重启污染检测（刀② (c)）：任一侧 perf 汇总记 restart_detected=true（各轮
+    # 重启污染检测：任一侧 perf 汇总记 restart_detected=true（各轮
     # 服务会话戳不一致＝测量中途换过服务）＝中位数混了两次启动的读数，会话态
     # 方差口径整体失效——判不可比并指明须重测。None（轮件无戳的旧产物）不拦：
     # 量不到不判。
@@ -1292,8 +1293,8 @@ def _comparability(context: PlanContext) -> envsnap.EnvComparison:
 def _baseline_max_age_hours(context: PlanContext) -> float | None:
     """出：基线新鲜度门的小时上限；``None``＝关（④）。
 
-    取值自 ``resolved["tuning"]["baseline_max_age_hours"]``。缺省不设（11-07 候裁③
-    裁定「和skill保持一致」：skill 线无新鲜度概念——一个 run 一个基线到底，对账件
+    取值自 ``resolved["tuning"]["baseline_max_age_hours"]``。缺省不设（与 skill
+    线一致——一个 run 一个基线到底，对账件
     docs/tuner/orchestrator_vs_skill_audit.md §3.3）；开门须显式正数（量级——长于
     共享集群的一个稳定窗——由配置方自定）。配置笔误（非正数/非数值）同判关门：
     开门必须显式，笔误不配上"悄悄开门"；笔误在 resolver 源头已被 exit 1 拦下，
@@ -1386,16 +1387,16 @@ def _service_stable(context: PlanContext) -> bool:
 def _decide(context: PlanContext) -> list[Task]:
     """DECIDE：执行判定。
 
-    同一份代码下一轮只需一次；**换了控制面代码则重派**（【第六刀】done_by_
-    current_code）——判据随代码变（④ 的可比性路由、⑥ 的收敛批），旧代码判下的
-    结论对新代码不是事实。115 手术「作废 done 记录」的代码化：装机后 resume，
-    新判定代码重判 round-N.json 走新路由，机器已过 DECIDE 的罕见形态走手术册。
+    同一份代码下一轮只需一次；**换了控制面代码则重派**（done_by_current_code）
+    ——判据随代码变（④ 的可比性路由、⑥ 的收敛批），旧代码判下的结论对新代码
+    不是事实：装机后 resume，新判定代码重判 round-N.json 走新路由；机器已过
+    DECIDE 的罕见形态无法靠重派自愈，须人工作废旧成功记录。
 
     **声明 ``state_write`` 副作用，使其不参与幂等复用。** 判定虽是对产物的纯计算，
     但幂等键只覆盖动作参数，不覆盖它读的那些磁盘产物——而 ``ROLLBACK → DECIDE``
     是合法迁移，同一轮里第二次判定的参数与第一次完全相同。若允许复用，第二次会
-    拿回上一次那条"回退"结论，再次路由到 ROLLBACK，在两阶段间来回弹。这与真机
-    第 17 轮"复用了一个并不存在的运行中服务"是同一类：**幂等的前提是输入全在键
+    拿回上一次那条"回退"结论，再次路由到 ROLLBACK，在两阶段间来回弹。这与
+    "复用了一个并不存在的运行中服务"是同一类：**幂等的前提是输入全在键
     里，读磁盘的动作不满足这个前提**。
     """
     if not context.done_by_current_code("decide.evaluate"):
@@ -1406,7 +1407,7 @@ def _decide(context: PlanContext) -> list[Task]:
                     "round_no": context.round_no,
                     "max_rounds": context.params.get("max_rounds"),
                     "target_gain_pct": context.params.get("target_gain_pct"),
-                    # 池耗尽入口事实（10-30 拍板「候选池耗尽＝整体停」）：freeze
+                    # 池耗尽入口事实（候选池耗尽＝整体停）：freeze
                     # 从机器迁移历史注入、执行器透传判定库；不落产物、不进口径
                     # 参数——人工补跑路径不经过这里＝缺省 False＝差分回归不动
                     "exhausted_entry": bool(context.inputs.get("exhausted_entry")),
@@ -1449,7 +1450,7 @@ def _rollback(context: PlanContext) -> list[Task]:
     # 执行器以 succeeded 收口、复验门转 BLOCKED——阻塞解除（--unblock）后由
     # 这里重派一次复验，是受控动作而非自动重试（自动重试会按确定性失败烧重启，
     # 每次都白白重启一回服务）。历史成功但无 state/rollback-N.json 的旧 run
-    # （本刀之前落盘的）同样重派：复验门的输入由此补上（115 的 resume 正路）
+    # （早期版本落盘的）同样重派：复验门的输入由此补上
     if context.done("rollback.execute") and context.inputs.get("rollback_verified"):
         return []
     return [
@@ -1695,7 +1696,7 @@ def _e2e_mfu_tasks(context: PlanContext) -> list[Task]:
     return []
 
 
-# ---------------------------------------------------------------- 域相位（SB2 ⑧）
+# ---------------------------------------------------------------- 域相位
 
 
 def _domain_phase(context: PlanContext) -> list[Task]:
@@ -1708,7 +1709,7 @@ def _domain_phase(context: PlanContext) -> list[Task]:
     戏）；判定停摆的格子（files 跳支、apply_unsupported）也不派——跳支迁移
     是判定层的账，派发面不抢戏。
 
-    v1 边界（随 SB2 呈报）：files 类提案不落实现（重建环接线前逐支记账
+    v1 边界：files 类提案不落实现（重建环接线前逐支记账
     跳过）；域测量链无 env.snapshot 配对面（域弧口径锁在 brief 的
     measurement_protocol——复测与基线同协议即同口径）。
     """
@@ -1822,12 +1823,12 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
 def _domain_brief(
     context: PlanContext, entry: Any, lease_window_s: int
 ) -> dict[str, Any]:
-    """装配 handoff_brief（SB2-2 生成器的调起面——单源抄送，装配期 fail-closed）。
+    """装配 handoff_brief（brief 生成器的调起面——单源抄送，装配期 fail-closed）。
 
     基线读数/噪声带缺＝ValueError（判定参照系不能装糊涂）；env_versions 缺
     键、npu_devices 解析不出由生成器同款炸（校验器会拒的件，生成器不吐）。
 
-    v1.2 源面（五裁③＋1112①④）：prior_artifacts＝上一域轮 result.json 的
+    源面（契约 v1.2）：prior_artifacts＝上一域轮 result.json 的
     proposals 产物路径（跨域续链——链上一域的输出物即「上一轮 subagent
     输出」，首轮为空）；脊柱自家热点件走 read_only_extras（读侧白名单，
     不进 shared_evidence）；prior_state＝上一域轮 result.json 指针；
@@ -1877,12 +1878,12 @@ def _domain_brief(
             ">",
             float(baseline_median) * (1.0 + goal_pct / 100.0),
         )
-    # 五裁③：上一域轮产物面（跨域续链——prior_artifacts 进 shared_evidence、
+    # 上一域轮产物面（跨域续链——prior_artifacts 进 shared_evidence、
     # prior_state 进 process 段；首轮为空/None）
     prior_artifacts, prior_state = _domain_prior_round_artifacts(
         run_dir, context.round_no
     )
-    # §2 段语义 4（SB2-2）：同域上轮 private_state 盲转（同域单消费者——
+    # 契约 §2 段语义 4：同域上轮 private_state 盲转（同域单消费者——
     # 跨域私载不经此递入）
     prior_private_state = _domain_prior_private_state(
         run_dir, str(inputs.get("slot") or ""), context.round_no
@@ -1947,7 +1948,7 @@ def _domain_brief(
 def _domain_prior_round_artifacts(
     run_dir: Path, round_no: int
 ) -> tuple[tuple[str, ...], str | None]:
-    """上一域轮的产物面（五裁③——shared_evidence 的装配源）。
+    """上一域轮的产物面（shared_evidence 的装配源）。
 
     出：(prior_artifacts, prior_state)。prior_artifacts＝上一域轮
     result.json ``proposals`` 路径里**盘上在场**的产物件（路径制同容器
@@ -1990,7 +1991,7 @@ def _domain_prior_round_artifacts(
 def _domain_prior_private_state(
     run_dir: Path, slot: str, round_no: int
 ) -> str | None:
-    """同域上轮 ``result.private_state`` 的盲转指针（§2 段语义 4——SB2-2）。
+    """同域上轮 ``result.private_state`` 的盲转指针（契约 §2 段语义 4）。
 
     单消费者铁律：只读 ``domains/<slot>/`` 自己的轮次（同域 reloop 才有
     续跑记忆；跨域私载不经此递入——跨域共享走 shared_evidence）。取同域
@@ -2053,7 +2054,7 @@ def _domain_proposal(
 ) -> dict[str, Any] | None:
     """出：本域轮 result.json **路径制装载**出的该 id 提案体。
 
-    v1.2 路径制（五裁②）：提案体在产物件里、result.json 只带路径；装载/
+    v1.2 路径制：提案体在产物件里、result.json 只带路径；装载/
     校验/跨件唯一性与 :func:`...domains.result.load_result_proposals` 单源
     （坏支拒收在此同样生效——拒收支不该被 apply）。缺席/坏件/拒收支＝None。
     """
@@ -2236,6 +2237,7 @@ _HANDLERS = {
     pm.PREFLIGHT: _preflight,
     pm.BASELINE: _baseline,
     pm.PROFILE: _profile,
+    pm.E_PRIME_REPROFILE: _profile,
     pm.OPERATOR_TUNING: _operator_tuning,
     pm.E2E_VALIDATE: _e2e_validate,
     pm.DECIDE: _decide,

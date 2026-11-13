@@ -109,7 +109,7 @@ spawn 把 brief 落盘到你本轮工作区
 并把**你的进程 cwd 设为该工作区**。只经 `{brief}` 给你路径——不要
 假设别的取道。
 
-结构（装配器 `build_domain_brief`，`schema_version` 恒 `"1.2"`）：
+结构（装配器 `build_domain_brief`，`schema_version` 恒 `"1.3"`）：
 
 | 段 | 内容 |
 |---|---|
@@ -117,7 +117,7 @@ spawn 把 brief 落盘到你本轮工作区
 | `objective` | `user_goal`（显式目标或 `{"declared": false}`）／`maximize` 主轴／`constraints`（golden 门槛、无回退轴、禁改面） |
 | `workload` | 负载形态（isl/osl/conc/anchor_point） |
 | `baseline_reference` | `effective_config`（serving_flags/env/launch_recipe/code_edits）＋ **v1.2① `launch`**（完整可复现起服面：argv/env/recipe_ref/multi_node）＋ `metrics` ＋ `noise_band_pct` ＋ `artifacts_dir` |
-| `measurement_protocol` | judge 判式／scoring 文字钉（same-window same-machine pair, median of 3, candidate vs baseline）／warmup_runs/measure_runs／golden_check／bench_protocol |
+| `measurement_protocol` | judge 判式／scoring 文字钉（same-window same-machine pair, median of 3, candidate vs baseline）／warmup_runs/measure_runs／golden_check／bench_protocol（**v1.3 引用形**：`{tool, tool_version, spec_file{path, sha256}}`——量具口径全量在 run 级 `bench_spec.json`，各域同引同 hash、经 read_only_paths 只读、全段锁定；自测复现读它，旋钮是服务参数不是量具参数） |
 | `resource_grant` | **分型面**：propositional＝`null`；leased＝§5 租借面 |
 | `shared_evidence` | **v1.2③ `prior_artifacts`**：上一轮产物路径数组（首轮空）。只引**真读过**的（§4.2） |
 | `process` | `workspace_dir`／`scratch_dir`／`evidence_dir`／`result_path`（你交卷的唯一路径）／`read_only_paths`（读侧白名单：resolved/baseline/prior/spine 自家产物）／`deadline_wall_clock_s`／`budget.max_turns`／`prior_state` |

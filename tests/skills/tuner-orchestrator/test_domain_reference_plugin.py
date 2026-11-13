@@ -235,7 +235,7 @@ def test_stub_fails_closed_on_a_broken_brief(tmp_path):
     """fail-closed：brief 读不出/关键面缺失＝退出码 2＋不写 result——
     半份回账比没有回账危险（spawn/collect 侧按无卷退出处置）。"""
     broken = tmp_path / "broken.json"
-    broken.write_text('{"schema_version": "1.2"}', encoding="utf-8")
+    broken.write_text('{"schema_version": "1.3"}', encoding="utf-8")
     assert stub.main(["--brief", str(broken)]) == 2
 
     garbage = tmp_path / "garbage.json"

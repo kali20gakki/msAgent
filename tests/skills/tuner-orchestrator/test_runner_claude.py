@@ -1,10 +1,10 @@
-"""runner 的 claude 底座测试面（SB1-2：调起契约、信封归一、预算纪律、收尾回账）。
+"""runner 的 claude 底座测试面（调起契约、信封归一、预算纪律、收尾回账）。
 
 假 claude 策略：``claude_executable`` 是唯一装机 seam（公共名单源——env.py 的
 版本快照探针同走这里），测试面注入一个假可执行
 文件（python 脚本＋Windows 的 .cmd／POSIX 的 .sh 包装）——它吃 argv 与 stdin、
 按脚本打印信封，不依赖真实 claude 与网关。真 claude 的旗标行为（``--max-turns``
-真截断、``--mcp-config`` 真连入、凭证面）属 SB1-6 装机面实测；本文件钉的是
+真截断、``--mcp-config`` 真连入、凭证面）属装机面实测；本文件钉的是
 脊柱这一侧的契约：
 
 1. **argv 装配**：``-p``、``--output-format json``、``--max-turns``、
@@ -21,7 +21,7 @@
 5. **端到端全链**：假 claude 以真 MCP 客户端连上脊柱的真 server 调真工具——
    工具调用经伺服线程落真 StateStore，计数从真事件流回 AgentOutcome
    （analyst 弧：emit_intent 落真事件流；operator 弧：run_test 触发到代码侧
-   的测量桩——SB1 收口门「两角色端到端」的机器面都在此）。
+   的测量桩——「两角色端到端」的机器面都在此）。
 """
 
 from __future__ import annotations
@@ -134,10 +134,10 @@ def _read(rec_dir: Path, tag: str) -> dict:
 
 def _request(run_dir, store, **overrides) -> reg.AgentRequest:
     """出：一个绑定真通道的 analyst 调起输入；``overrides`` 透传 AgentRequest。"""
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.G_PLAN, round_no=1)
     fields = {
         "role": "analyst",
-        "phase": pm.ATTRIBUTION,
+        "phase": pm.G_PLAN,
         "round_no": 1,
         "prompt": "（用例提示词）",
         "run_dir": run_dir,
@@ -398,7 +398,7 @@ def test_no_timeout_runs_to_completion(run, tmp_path, monkeypatch):
 # ---------------------------------------------------------------- 收尾回账
 
 _NOTE = {
-    "phase": "ATTRIBUTION",
+    "phase": "G_PLAN",
     "task_summary": "完成 rank0 decode 归因，选定 demo_op",
     "attempts": ["读 manifest", "排占比"],
     "failure_evidence": "（无失败）",
@@ -483,8 +483,8 @@ def test_end_to_end_fake_claude_drives_the_real_spine_tools(
 ):
     """端到端全链：假 claude 以真 MCP 客户端连脊柱真 server、调真工具——
     get_state 读到真投影、emit_intent 落真事件流，计数经 ``_channel_counts``
-    从事件流回到 AgentOutcome。SB1 收口门「claude 会话 analyst 端到端」的
-    机器面在此；真 claude 的连入属 SB1-6 装机面实测。
+    从事件流回到 AgentOutcome。「claude 会话 analyst 端到端」的机器面在此；
+    真 claude 的连入属装机面实测。
     """
     _install_fake_claude(
         monkeypatch, tmp_path,
@@ -528,7 +528,7 @@ envelope("全链收尾", num_turns=2)
     assert outcome.turns == 2
     rec = _read(rec_dir, "loop")
     # 工具侧：会话真连上了本会话专属 server，读到真投影、真门禁回执
-    assert rec["phase"] == pm.ATTRIBUTION
+    assert rec["phase"] == pm.G_PLAN
     assert rec["accepted"] is False
     assert "coordinator_managed_action" in rec["rules"]
     # 计数侧：intent 与被拒从真事件流数出来（不信 claude 自述）
@@ -556,10 +556,10 @@ class _StubTester:
 def test_end_to_end_operator_session_triggers_run_test_over_the_spine(
     run, tmp_path, monkeypatch, rec_dir
 ):
-    """operator 端到端伪件弧（SB1 收口门另一半）：假 claude 以真 MCP 客户端
-    连脊柱、以 operator 会话触发 run_test——测量执行在代码侧（tester 桩），
-    应答经 MCP 回到会话。触发权在会话、执行权与口径在控制面的接线在此钉；
-    真测量面与真 claude 连入属 SB1-6 装机面实测。
+    """operator 端到端伪件弧：假 claude 以真 MCP 客户端连脊柱、以 operator
+    会话触发 run_test——测量执行在代码侧（tester 桩），应答经 MCP 回到会话。
+    触发权在会话、执行权与口径在控制面的接线在此钉；真测量面与真 claude 连入
+    属装机面实测。
     """
     tester = _StubTester()
     _install_fake_claude(

@@ -1,8 +1,8 @@
-"""E′ 两档用例（S3a 轻量档 distill_light / S3d 全量档 distill_full）。
+"""F 蒸馏两档用例（轻量档 distill_light / 全量档 distill_full）。
 
-开发计划 §S3：ATTRIBUTION 相内两步化的 E′ 步。轻量档（S3a）＝纯程序档，
+域中立先验（hotspots_neutral.json）的两条产出路径：轻量档＝纯程序档，
 读 profile 原料（op_shape_topn.csv 预聚合摘要＋kernel_details.csv 通信行）
-产域中立 Top-N；全量档（S3d）＝analyst 咨询档，同一 schema 经
+产域中立 Top-N；全量档＝analyst 咨询档，同一 schema 经
 ``attribution.distill`` 提案落盘。
 契约面：多源排行（算子面＋通信面同池）、截断 rank 摘出（判据单源在
 manifest）、hcom 行路由通信面不双记、判断权留 G（不赋 dsl）、在场与可读
@@ -57,8 +57,8 @@ def _seed_rank(
     scope: str = "attribution",
 ) -> Path:
     """出：该 rank 的 ASCEND_PROFILER_OUTPUT 路径。rank 目录名带 _ascend_pt
-    尾缀（真机形态 ``rank{N}_{pid}_{ts}_ascend_pt`` 的最简合成）。``scope``
-    选采集位置（S3e 钉位 ①(c) 多源）：``attribution``＝G 侧
+    尾缀（``rank{N}_{pid}_{ts}_ascend_pt`` 形态的最简合成）。``scope``
+    选采集位置（多源）：``attribution``＝G 侧
     ``round-1/profiling/``、``e2e``＝Q 轮复采 ``round-1/e2e/profiling/``。"""
     rel = "profiling" if scope == "attribution" else "e2e/profiling"
     output = (
@@ -74,7 +74,7 @@ def _seed_rank(
 
 
 def _seed_manifest(run_dir: Path, truncated_by_load: dict[str, list[str]]) -> None:
-    """真机 manifest 面的最简合成：loads.{load}.rank_completeness.truncated。"""
+    """manifest 面的最简合成：loads.{load}.rank_completeness.truncated。"""
     loads = {
         load: {"ok": True, "rank_completeness": {"truncated": names}}
         for load, names in truncated_by_load.items()
@@ -175,14 +175,14 @@ def test_hcom_rows_in_summary_route_to_the_comm_pool(tmp_path):
     payload = distill_light(tmp_path, 1)
     assert payload is not None
     comm = {entry["name"]: entry for entry in payload["top_n"]}["hcom_all_reduce"]
-    # evidence 带 scope 前缀（``scope:负载·rank``，S3e 钉位 ①(c) 溯源面）——label
+    # evidence 带 scope 前缀（``scope:负载·rank``，溯源面）——label
     # 内无「冒号＋空格」，按首个 ``": "`` 分段即得记账类型
     kinds = [line.split(": ", 1)[1].strip() for line in comm["evidence"]]
     assert all(line.startswith("通信") for line in kinds), "两源都按通信面记账"
 
 
 def test_truncated_ranks_are_excluded(tmp_path):
-    """manifest 判截断的 rank 不得作为排行依据（刀③ 刀D 口径，判据单源在
+    """manifest 判截断的 rank 不得作为排行依据（判据单源在
     manifest）；截断处置进 notes。"""
     _seed_rank(
         tmp_path,
@@ -351,9 +351,9 @@ def test_cross_load_merge_takes_the_dominant_face(tmp_path):
     assert any("prefill_2048" in line for line in entry["evidence"])
 
 
-# ------------------------------------------------ S3e 钉位 ①(c)：多源同池
+# ------------------------------------------------ 多源同池
 # 「多源同池须两处都读」——G 侧归因采集落 round-N/profiling/、Q 轮复验采集落
-# round-N/e2e/profiling/（collect 的 scope 分流），E′ 读侧两处都读合池。e2e 侧
+# round-N/e2e/profiling/（collect 的 scope 分流），蒸馏读侧两处都读合池。e2e 侧
 # 无独立 manifest（validate 只扫 G 侧）：截断过滤不适用、rank 选择退化为排序
 # 首个，落披露不静默。
 
@@ -392,7 +392,7 @@ def test_e2e_recollected_material_joins_the_pool(tmp_path):
 
 
 def test_e2e_recollection_invalidates_the_fingerprint(tmp_path):
-    """复采入指纹才触发重蒸（钉位 ①(c) 第一面的机械面）：Q 轮 E2E 复采落
+    """复采入指纹才触发重蒸：Q 轮 E2E 复采落
     ``e2e/profiling/``，不入指纹则复采不触发重蒸＝复采材料永久搁浅。栈变必
     重跑——重蒸把复采读数带进先验。"""
     _seed_rank(
@@ -474,12 +474,12 @@ def test_e2e_only_material_still_distills(tmp_path):
     assert path.is_file()
 
 
-# ------------------------------------------------------------ S3b 落盘与指纹门
+# ------------------------------------------------------------ 落盘与指纹门
 
 
 def test_write_neutral_composes_fingerprint_and_passes_the_gate(tmp_path):
-    """落盘＝组入栈指纹＋过 S1-6 词表门；位置＝run 级共享位
-    hotspots_neutral.json（S3f 起，与老 candidates 文件分名并存、互不替代；
+    """落盘＝组入栈指纹＋过词表门；位置＝run 级共享位
+    hotspots_neutral.json（与老 candidates 文件分名并存、互不替代；
     **写侧不回写轮私有旧位**）。"""
     _seed_rank(
         tmp_path,
@@ -500,7 +500,7 @@ def test_write_neutral_composes_fingerprint_and_passes_the_gate(tmp_path):
     assert fingerprint["bases"] == {
         "attribution": {"decode_128": ["rank0_1_ascend_pt"]},
         "e2e": {},
-    }, "多源嵌套（S3e 钉位 ①(c)）：两处位置各列排行基名单"
+    }, "多源嵌套：两处位置各列排行基名单"
     assert fingerprint["manifest"] is False, "无 manifest 诚实记录（缺席不冒充在场）"
     assert schema.validate_hotspots_neutral(stored, path="check") == []
     assert not (tmp_path / "round-1" / "hotspots.json").exists(), (
@@ -579,7 +579,7 @@ def test_code_change_invalidates_freshness(tmp_path, monkeypatch):
 
 
 def test_write_neutral_refuses_illegal_top_level_fields(tmp_path):
-    """词表门在写侧：顶层词表封闭（S1-6），非法顶层键拒绝落盘。"""
+    """词表门在写侧：顶层词表封闭，非法顶层键拒绝落盘。"""
     payload = {
         "mode": "lightweight",
         "top_n": [],
@@ -609,7 +609,7 @@ def test_write_neutral_refuses_dsl_outside_the_vocabulary(tmp_path):
 
 def test_read_neutral_treats_corrupt_files_as_absent(tmp_path):
     """读侧同样过门：坏 JSON／schema 违规件不装作新鲜证据（视为无证据交
-    重蒸）。共享位（S3f 正位）与轮私有旧位（v0 回退面）各测一遍——两个
+    重蒸）。共享位（正位）与轮私有旧位（v0 回退面）各测一遍——两个
     读位同一道门。"""
     shared = tmp_path / "hotspots_neutral.json"
     shared.write_text("{ not json", encoding="utf-8")
@@ -642,7 +642,7 @@ def test_refresh_neutral_without_material_leaves_no_file(tmp_path):
 
 
 def test_shared_position_reads_the_legacy_fallback(tmp_path):
-    """v0 读时兼容（S3f）：共享位缺席而轮私有旧位在场（迁移纪元前的存量
+    """v0 读时兼容：共享位缺席而轮私有旧位在场（迁移纪元前的存量
     run、或未经装载面走链的直接读），读侧照常拿到证据；新鲜度对账照指纹走，
     位置无关。"""
     _seed_rank(
@@ -698,9 +698,9 @@ def test_shared_position_wins_over_the_legacy_copy(tmp_path):
 
 
 def test_shared_prior_carries_across_the_round_shift(tmp_path):
-    """跨轮共享（S3f 的存在理由）：换轮后新轮无采集（换候选边不走 PROFILE），
+    """跨轮共享：换轮后新轮无采集（换候选边不走 PROFILE），
     维持动作判 absent **不删不写**——旧轮的共享先验原样留在共享位，新轮的
-    G 步照读它（共享先验是新轮唯一的结构先验来源，§5.2 乱序兜底）。"""
+    G 步照读它（共享先验是新轮唯一的结构先验来源）。"""
     _seed_rank(
         tmp_path,
         "decode_128",
@@ -723,11 +723,11 @@ def test_shared_prior_carries_across_the_round_shift(tmp_path):
     assert distill.neutral_is_fresh(tmp_path, 2) is False
 
 
-# --------------------------------------------------- S3c 维持动作三态（协调器记账面）
+# --------------------------------------------------- 维持动作三态（协调器记账面）
 
 
 def test_refresh_neutral_detailed_reports_the_action(tmp_path):
-    """S3c：``refresh_neutral_detailed`` 三态——协调器（与 S3e 各 hook）只在
+    """``refresh_neutral_detailed`` 三态——协调器各 hook 只在
     ``"distilled"`` 上记账，幂等 tick 不刷事件流。``refresh_neutral`` 是它的
     薄壳（路径形态），行为面由既有指纹门用例覆盖。"""
     _seed_rank(
@@ -752,7 +752,7 @@ def test_refresh_neutral_detailed_reports_the_action(tmp_path):
     assert payload2 is not None
     assert payload2["top_n"][0]["name"] == "MatMul"
 
-    # 无材料的轮：absent——路径与载荷均 None、不写不删。共享位件（S3f 起 run
+    # 无材料的轮：absent——路径与载荷均 None、不写不删。共享位件（run
     # 级）是 round-1 蒸馏的合法在场物，absent 的不变量是「不碰它」而非「不在
     # 场」；旧轮私有位同样不得被写入。
     shared_before = (tmp_path / "hotspots_neutral.json").read_bytes()
@@ -766,7 +766,7 @@ def test_refresh_neutral_detailed_reports_the_action(tmp_path):
     assert distill.refresh_neutral(tmp_path, 1) == path
 
 
-# ------------------------------------------------ S3d 全量档执行器（analyst 咨询）
+# ------------------------------------------------ 全量档执行器（analyst 咨询）
 
 
 def _full_deps(tmp_path: Path) -> tuple[ExecutorDeps, Path]:

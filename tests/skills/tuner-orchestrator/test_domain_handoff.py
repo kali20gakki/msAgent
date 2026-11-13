@@ -57,7 +57,7 @@ def _brief() -> dict:
     指针（str|null）。v1 参考插件与真机首验都以它为往返基准。
     """
     return {
-        "schema_version": "1.2",
+        "schema_version": "1.3",
         "brief_id": "brief-000042",
         "run_id": "tuner-Qwen3-30B-A3B-20261109005059",
         "domain": "serving",

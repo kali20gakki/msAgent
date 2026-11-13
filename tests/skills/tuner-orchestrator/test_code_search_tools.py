@@ -1,10 +1,10 @@
-"""code_search 触发通道的测试（刀B S1-9：analyst 只读源码检索面）。
+"""code_search 触发通道的测试（analyst 只读源码检索面）。
 
-覆盖 `tasks/code_search_tools.py`（触发器：ATTRIBUTION 阶段门 + 契约门 +
+覆盖 `tasks/code_search_tools.py`（触发器：归因相位阶段门 + 契约门 +
 预算门 + 派发全链 + 幂等按 pattern+glob+树集）与 `executors/code_search.py`
 （子串执行器：字面子串、黑名单目录、截断护栏、多树合并、缺席点名、全缺
-environment），以及动作目录映射与 S1 dormant 契约（接线窗在 analyst 面重排
-时——本文件按「通道已可构造」钉行为，RoleSpec 面在 test_agent_tools.py）。
+environment），以及动作目录映射与 dormant 契约（本文件按「通道已可构造」
+钉行为，RoleSpec 面在 test_agent_tools.py）。
 
 与 caller_scan 的语义分界在本文件正面钉住：反查是**标识符边界**（`Greater`
 不得命中 `GreaterOrEqual`），检索是**字面子串**（`GroupedMatmul` 命中
@@ -121,7 +121,7 @@ def _build_env(run_dir: Path, deps: ExecutorDeps, tree: Path) -> _Env:
 @pytest.fixture
 def env(tmp_path: Path):
     """出：树、派发链全真的检索环境（无算子事实可摆——通道不读算子状态，
-    位置由构造绑定：阶段＝ATTRIBUTION、树集＝roots）。"""
+    位置由构造绑定：阶段＝G_PLAN、树集＝roots）。"""
     tree = _src_tree(tmp_path)
     run_dir = tmp_path / "tuner-demo"
     (run_dir / "state").mkdir(parents=True)
@@ -137,7 +137,7 @@ def env(tmp_path: Path):
 def _tools(
     env: _Env,
     *,
-    phase: str = pm.ATTRIBUTION,
+    phase: str = pm.G_PLAN,
     budget: int = CODE_SEARCH_BUDGET,
     roots: tuple[Path, ...] | None = None,
 ) -> CodeSearchTools:
@@ -155,7 +155,7 @@ def _tools(
 
 
 def _refusals(env: _Env, *, reason: str) -> list[dict]:
-    """出：事件流里该原因的 code_search_refused 记录（#55：拒绝也留痕）。"""
+    """出：事件流里该原因的 code_search_refused 记录（拒绝也留痕）。"""
     rows = env.store.events(event_type="code_search_refused")
     return [
         row["payload"]
@@ -389,12 +389,12 @@ def test_the_full_chain_lands_the_roster_and_answers_with_previews(env):
 
 
 def test_the_phase_gate_refuses_outside_attribution(env):
-    """阶段门：ATTRIBUTION（归因的探索面）之外拒收，拒绝也落
+    """阶段门：归因相位（F 蒸馏/G 派生——归因的探索面）之外拒收，拒绝也落
     ``code_search_refused``——「证据不在渲染面＝不存在」。"""
     answer = _tools(env, phase=pm.OPERATOR_TUNING).search(TERM)
     assert answer["ok"] is False
     assert answer["status"] == "refused"
-    assert "ATTRIBUTION" in answer["error"]
+    assert "F_DISTILL/G_PLAN" in answer["error"]
     assert _refusals(env, reason="phase")
     assert answer["used"] == 0
     assert set(answer) == ANSWER_KEYS
@@ -486,7 +486,7 @@ def test_a_zero_hit_search_answers_successfully(env):
 
 
 def test_a_duplicate_submit_refuses_without_burning_budget(env, monkeypatch):
-    """任务行撞号（11-08 件2 的 append-only 拒收面）：不执行不烧预算，如实
+    """任务行撞号（append-only 拒收面）：不执行不烧预算，如实
     回「控制面内部异常」并留 refused 痕。"""
     monkeypatch.setattr(env.dispatcher, "submit", lambda task: False)
     answer = _tools(env).search(TERM)
@@ -513,10 +513,10 @@ def test_a_self_failure_answers_instead_of_raising(env, monkeypatch):
 
 def test_code_search_maps_onto_the_action_catalogue():
     """通道不造新账：``analysis.code_search`` 在动作目录里 internal-only、只在
-    ATTRIBUTION——agent 无权提案它，检索是会话内工具不是可提案动作。"""
+    归因相位——agent 无权提案它，检索是会话内工具不是可提案动作。"""
     meta = ac.action("analysis.code_search")
     assert meta is not None
     assert meta.proposable is False, "检索不可提案——执行权在会话内触发器"
-    assert pm.ATTRIBUTION in meta.phase_scope
+    assert set(meta.phase_scope) == {pm.F_DISTILL, pm.G_PLAN}
     assert not meta.requires_resources, "子串检索不要租约，别占卡"
     assert meta.action_class == "exploration"

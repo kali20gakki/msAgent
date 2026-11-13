@@ -144,7 +144,7 @@ def test_preflight_bypass_with_external_deliverable():
         _inputs(pm.PREFLIGHT, external_deliverable_validated=True)
     )
     assert decision is not None
-    assert decision.target == pm.ATTRIBUTION
+    assert decision.target == pm.F_DISTILL
     assert decision.gate_results == {"PF-V1": True}
     assert "无基线与同口径复验" in decision.detail
 
@@ -260,11 +260,11 @@ def test_profile_code_state_must_match():
     assert "PR-5" in decision.detail
 
 
-def test_attribution_non_operator_goes_to_close():
-    """F0 分流：非算子瓶颈输出建议后结束（原 N 路径）。"""
+def test_g_plan_non_operator_goes_to_close():
+    """非算子瓶颈输出建议后结束。"""
     decision = decide_next_phase(
         _inputs(
-            pm.ATTRIBUTION,
+            pm.G_PLAN,
             hotspots_present=True,
             hotspots_schema_ok=True,
             non_operator_bottleneck=True,
@@ -275,11 +275,11 @@ def test_attribution_non_operator_goes_to_close():
     assert decision.reason == pm.ExitReason.CLOSE_NON_OPERATOR
 
 
-def test_attribution_exhausted_goes_to_decide():
+def test_g_plan_exhausted_goes_to_decide():
     """候选池耗尽 → DECIDE 走 stop_exhausted。"""
     decision = decide_next_phase(
         _inputs(
-            pm.ATTRIBUTION,
+            pm.G_PLAN,
             hotspots_present=True,
             hotspots_schema_ok=True,
             non_operator_bottleneck=False,
@@ -292,12 +292,12 @@ def test_attribution_exhausted_goes_to_decide():
     assert decision.reason == pm.ExitReason.CANDIDATES_EXHAUSTED
 
 
-def test_attribution_full_pass_enters_operator_tuning():
+def test_g_plan_full_pass_enters_operator_tuning():
     """归因门禁全部通过（热点产物合规、瓶颈在算子、候选已选出、二次入选校验通过、
     源码可得、形状齐备）时迁往算子调优阶段。"""
     decision = decide_next_phase(
         _inputs(
-            pm.ATTRIBUTION,
+            pm.G_PLAN,
             hotspots_present=True,
             hotspots_schema_ok=True,
             non_operator_bottleneck=False,
@@ -313,11 +313,11 @@ def test_attribution_full_pass_enters_operator_tuning():
     assert all(decision.gate_results.values())
 
 
-def test_attribution_next_candidate_when_source_unavailable():
+def test_g_plan_next_candidate_when_source_unavailable():
     """源码不可得 → 转次候选（本阶段自环）。"""
     decision = decide_next_phase(
         _inputs(
-            pm.ATTRIBUTION,
+            pm.G_PLAN,
             hotspots_present=True,
             hotspots_schema_ok=True,
             non_operator_bottleneck=False,
@@ -328,12 +328,12 @@ def test_attribution_next_candidate_when_source_unavailable():
         )
     )
     assert decision is not None
-    assert decision.target == pm.ATTRIBUTION
+    assert decision.target == pm.G_PLAN
     assert decision.reason == pm.ExitReason.NEXT_CANDIDATE
 
 
-def test_attribution_readmission_ban_redirects_to_next_candidate():
-    """③ 准入禁令（10-30 晚拍板）：上一轮 rejected 的算子被重选为 selected →
+def test_g_plan_readmission_ban_redirects_to_next_candidate():
+    """③ 准入禁令：上一轮 rejected 的算子被重选为 selected →
     AT-4 不过，本阶段自环换候选，交接文本带命中名单。
 
     禁令拦在 all(gates) 前：禁了的候选不该再看源码面（AT-5/AT-6 都给过了
@@ -341,7 +341,7 @@ def test_attribution_readmission_ban_redirects_to_next_candidate():
     """
     decision = decide_next_phase(
         _inputs(
-            pm.ATTRIBUTION,
+            pm.G_PLAN,
             hotspots_present=True,
             hotspots_schema_ok=True,
             non_operator_bottleneck=False,
@@ -354,18 +354,18 @@ def test_attribution_readmission_ban_redirects_to_next_candidate():
         )
     )
     assert decision is not None
-    assert decision.target == pm.ATTRIBUTION
+    assert decision.target == pm.G_PLAN
     assert decision.reason == pm.ExitReason.NEXT_CANDIDATE
     assert "demo_op" in decision.detail
     assert "准入禁令" in decision.detail
 
 
-def test_attribution_readmission_ban_off_in_debug_allows_selection():
+def test_g_plan_readmission_ban_off_in_debug_allows_selection():
     """禁令是 config 冻结点上的开关（默认开）：调试期置关后，重选不再被拦，
     照常进算子调优——开关终值由 freeze 算好（readmission_ok=True）。"""
     decision = decide_next_phase(
         _inputs(
-            pm.ATTRIBUTION,
+            pm.G_PLAN,
             hotspots_present=True,
             hotspots_schema_ok=True,
             non_operator_bottleneck=False,
@@ -382,14 +382,14 @@ def test_attribution_readmission_ban_off_in_debug_allows_selection():
     assert decision.gate_results["AT-4"] is True
 
 
-def test_attribution_grant_stop_blocks_unauthorized_cann_top1():
-    """② grant 停点（10-30 晚拍板）：TOP1 是待取源码的 CANN 内置候选
+def test_g_plan_grant_stop_blocks_unauthorized_cann_top1():
+    """② grant 停点：TOP1 是待取源码的 CANN 内置候选
     （needs_external_source 标记、无 source_path）而预授权关、无 cann_clone_grant
-    授权记录 → 机器 BLOCKED 停泊报人，不当不可用候选静默跳过（115 resume #6
-    撞 cann_clone_grant 墙的正是此形态——此前只有会话自觉，机器面缺席）。"""
+    授权记录 → 机器 BLOCKED 停泊报人，不当不可用候选静默跳过——此前只有会话
+    自觉，机器面缺席。"""
     decision = decide_next_phase(
         _inputs(
-            pm.ATTRIBUTION,
+            pm.G_PLAN,
             hotspots_present=True,
             hotspots_schema_ok=True,
             non_operator_bottleneck=False,
@@ -415,13 +415,13 @@ def test_attribution_grant_stop_blocks_unauthorized_cann_top1():
     assert "已询问，用户拒绝/克隆失败" in detail
 
 
-def test_attribution_grant_stop_catches_cann_source_without_marker():
+def test_g_plan_grant_stop_catches_cann_source_without_marker():
     """双信号判定：会话漏写 needs_external_source 软标记不丢停点——
     source=cann 词表值（schema 对 selected 必填）同样命中。真机撞墙弧
     的现场不保证带软标记，机器面靠必填词表值兜住。"""
     decision = decide_next_phase(
         _inputs(
-            pm.ATTRIBUTION,
+            pm.G_PLAN,
             hotspots_present=True,
             hotspots_schema_ok=True,
             non_operator_bottleneck=False,
@@ -439,13 +439,13 @@ def test_attribution_grant_stop_catches_cann_source_without_marker():
     assert decision.blocked_reason == "BLOCKED_CANN_GRANT_MISSING"
 
 
-def test_attribution_grant_relief_after_human_grant_stays_in_progress():
+def test_g_plan_grant_relief_after_human_grant_stays_in_progress():
     """真人回灌授权记录后不再停泊：授权在手、源码获取在途（source_path 未
     落）＝归因仍在进行，返回 None——不把授权已解决的候选当不可用跳掉，机器
-    等会话克隆落盘（115 回灌后 resume 的正确形态）。"""
+    等会话克隆落盘。"""
     decision = decide_next_phase(
         _inputs(
-            pm.ATTRIBUTION,
+            pm.G_PLAN,
             hotspots_present=True,
             hotspots_schema_ok=True,
             non_operator_bottleneck=False,
@@ -462,12 +462,12 @@ def test_attribution_grant_relief_after_human_grant_stays_in_progress():
     assert decision is None
 
 
-def test_attribution_preauth_on_leaves_cann_in_flight():
+def test_g_plan_preauth_on_leaves_cann_in_flight():
     """预授权开（② 默认翻 True 后的默认形态）：CANN 候选源码获取在途不停
     泊——会话按时序分支②直接克隆，机器等 source_path 落盘。"""
     decision = decide_next_phase(
         _inputs(
-            pm.ATTRIBUTION,
+            pm.G_PLAN,
             hotspots_present=True,
             hotspots_schema_ok=True,
             non_operator_bottleneck=False,
@@ -505,8 +505,8 @@ def test_operator_tuning_requires_critic_verdict():
         # redirect 有专门的回炉通道（op 层 CRITIC_GATE 回 CANDIDATE_EDIT），
         # 但**它不是放行词**：收口产物里仍写着 redirect，意味着回炉后子状态机
         # 结束了（编辑轮数耗尽等终态）——phase 层按不合入处理
-        ("redirect", pm.ATTRIBUTION),
-        ("reject", pm.ATTRIBUTION),
+        ("redirect", pm.F_DISTILL),
+        ("reject", pm.F_DISTILL),
     ]:
         decision = decide_next_phase(
             _inputs(pm.OPERATOR_TUNING, critic_verdict=verdict, **common)
@@ -516,13 +516,12 @@ def test_operator_tuning_requires_critic_verdict():
 
 
 def test_operator_tuning_unreviewed_closure_withholds():
-    """收口扣押·A 面（11-04 批）：审面从未开过＝未受审，不是「审后否决」——
+    """收口扣押·A 面：审面从未开过＝未受审，不是「审后否决」——
     候选不烧、轮次留 OPERATOR_TUNING 等反馈环。
 
-    run #1 四机器事实正形态：op.edit 契约拒未清＋读数无章＋declared 申报
+    正形态：op.edit 契约拒未清＋读数无章＋declared 申报
     advise「不构成 reject」而键控审面零开张——OT-8 的 fail-closed 把「从未
-    受审」混「审后否决」烧了 MatMulV2（此处原断言 None→ATTRIBUTION），
-    逼出整个 27B 复选 run。判据两键合缺（键控版＋历史版）：历史版在场＝
+    受审」混「审后否决」烧了合格候选。判据两键合缺（键控版＋历史版）：历史版在场＝
     审过（A 不扣，见 stale 用例）；declared 申报不算数。
     """
     decision = decide_next_phase(
@@ -550,7 +549,7 @@ def test_operator_tuning_unreviewed_closure_withholds():
         )
     )
     assert decision is not None
-    assert decision.target == pm.ATTRIBUTION
+    assert decision.target == pm.F_DISTILL
     assert decision.reason == pm.ExitReason.REJECT_CRITIC
 
 
@@ -602,7 +601,7 @@ def test_operator_tuning_non_positive_gain_never_redeploys():
             )
         )
         assert decision is not None, f"gain={gain}"
-        assert decision.target == pm.ATTRIBUTION, f"gain={gain}"
+        assert decision.target == pm.F_DISTILL, f"gain={gain}"
         assert decision.reason == pm.ExitReason.REJECT_NON_POSITIVE, f"gain={gain}"
 
 
@@ -634,7 +633,7 @@ def test_reject_terminal_declared_negative_closes_the_round():
         )
     )
     assert decision is not None
-    assert decision.target == pm.ATTRIBUTION
+    assert decision.target == pm.F_DISTILL
     assert decision.reason == pm.ExitReason.REJECT_DECLARED_NEGATIVE
 
 
@@ -656,7 +655,7 @@ def test_reject_terminal_never_redeploys_even_with_positive_speedup():
         )
     )
     assert decision is not None
-    assert decision.target == pm.ATTRIBUTION
+    assert decision.target == pm.F_DISTILL
     assert decision.reason == pm.ExitReason.REJECT_DECLARED_NEGATIVE
 
 
@@ -720,7 +719,7 @@ def test_accept_terminal_skips_the_converged_wait():
         )
     )
     assert negative is not None
-    assert negative.target == pm.ATTRIBUTION
+    assert negative.target == pm.F_DISTILL
     assert negative.reason == pm.ExitReason.REJECT_NON_POSITIVE
 
 
@@ -875,7 +874,7 @@ def test_decide_routes_by_verdict():
             keep_materialized=True,
         )
     )
-    assert cont is not None and cont.target == pm.PROFILE
+    assert cont is not None and cont.target == pm.E_PRIME_REPROFILE
 
     stop = decide_next_phase(
         _inputs(
@@ -906,7 +905,7 @@ def test_decide_routes_by_verdict():
             rollback_done=True,
         )
     )
-    assert rb_done is not None and rb_done.target == pm.PROFILE
+    assert rb_done is not None and rb_done.target == pm.E_PRIME_REPROFILE
 
 
 def test_decide_strips_rollback_prefix_for_stop_reason():
@@ -1323,7 +1322,7 @@ def test_operator_tuning_critic_reject_has_its_own_reason():
         _inputs(pm.OPERATOR_TUNING, critic_verdict="reject", **common)
     )
     assert decision is not None
-    assert decision.target == pm.ATTRIBUTION
+    assert decision.target == pm.F_DISTILL
     assert decision.reason == pm.ExitReason.REJECT_CRITIC
     # redirect 不在 OT-8 的放行词表里，但它有专门的回炉通道（op 层
     # CRITIC_REDIRECT），phase 层按不合入处理、理由与 reject 分开可辨
@@ -1414,7 +1413,7 @@ def test_operator_tuning_redirect_without_qualified_round_rejects():
         )
     )
     assert decision is not None
-    assert decision.target == pm.ATTRIBUTION
+    assert decision.target == pm.F_DISTILL
     assert decision.reason == pm.ExitReason.REJECT_CRITIC
     # 精度三种不入账（None）的轮同样不构成达标——幻影达标轮进不来保底
     state = _iteration_state([_round_row(1, precision=None, delta=-9.9, speedup=9.9)])
@@ -1453,7 +1452,7 @@ def test_operator_tuning_substantive_reject_does_not_escort():
         )
     )
     assert decision is not None
-    assert decision.target == pm.ATTRIBUTION
+    assert decision.target == pm.F_DISTILL
     assert decision.reason == pm.ExitReason.REJECT_CRITIC
 
 
@@ -1505,7 +1504,7 @@ def test_operator_tuning_stale_reject_does_not_escort():
         )
     )
     assert decision is not None
-    assert decision.target == pm.ATTRIBUTION
+    assert decision.target == pm.F_DISTILL
     assert decision.reason == pm.ExitReason.REJECT_CRITIC
 
 
@@ -1559,7 +1558,7 @@ def test_operator_tuning_negative_gain_precedes_escort():
             )
         )
         assert decision is not None, f"gain={gain}"
-        assert decision.target == pm.ATTRIBUTION, f"gain={gain}"
+        assert decision.target == pm.F_DISTILL, f"gain={gain}"
         assert decision.reason == pm.ExitReason.REJECT_NON_POSITIVE, f"gain={gain}"
 
 
@@ -1742,7 +1741,7 @@ def test_freeze_flags_readmission_from_rejected_archive(tmp_path):
             "other_op": {"round": 1, "reason": "reject_critic"},
         },
     )
-    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    inputs = freeze_predicate_inputs(run, pm.G_PLAN, 1)
     # other_op 拒证在案但本轮是 pending：禁令只拦被重新选中的
     assert inputs["readmission_banned"] == ["demo_op"]
     assert inputs["readmission_ok"] is False
@@ -1757,7 +1756,7 @@ def test_freeze_readmission_env_or_build_exception(tmp_path):
     _write_rejected_archive(
         run, {"demo_op": {"round": 1, "reason": "reject_env_or_build"}}
     )
-    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    inputs = freeze_predicate_inputs(run, pm.G_PLAN, 1)
     assert inputs["readmission_banned"] == []
     assert inputs["readmission_ok"] is True
 
@@ -1790,7 +1789,7 @@ def test_freeze_readmission_below_threshold_exception(tmp_path):
             "other_op": {"round": 1, "reason": "reject_critic"},
         },
     )
-    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    inputs = freeze_predicate_inputs(run, pm.G_PLAN, 1)
     assert inputs["readmission_banned"] == []
     assert inputs["readmission_ok"] is True
 
@@ -1836,7 +1835,7 @@ def test_freeze_reads_cann_grant_faces(tmp_path):
     )
     grant = {"granted": True, "time": "2026-10-30", "note": "用户原话摘要"}
     _write_cann_selected_pool(run, grant=grant)
-    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    inputs = freeze_predicate_inputs(run, pm.G_PLAN, 1)
     assert inputs["hotspots_schema_ok"] is True
     assert inputs["cann_auto_clone"] is False
     assert inputs["selected_needs_external_source"] is True
@@ -1857,7 +1856,7 @@ def test_freeze_absent_cann_auto_clone_means_not_preauthorized(tmp_path):
         json.dumps({"tuning": {}}), encoding="utf-8"
     )
     _write_cann_selected_pool(run)
-    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    inputs = freeze_predicate_inputs(run, pm.G_PLAN, 1)
     assert inputs["cann_auto_clone"] is False
 
 
@@ -1872,7 +1871,7 @@ def test_freeze_cann_auto_clone_true_when_frozen(tmp_path):
         json.dumps({"tuning": {"cann_auto_clone": True}}), encoding="utf-8"
     )
     _write_cann_selected_pool(run)
-    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    inputs = freeze_predicate_inputs(run, pm.G_PLAN, 1)
     assert inputs["cann_auto_clone"] is True
 
 
@@ -1912,13 +1911,13 @@ def test_freeze_counts_under_threshold_as_not_live(tmp_path):
         ),
         encoding="utf-8",
     )
-    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    inputs = freeze_predicate_inputs(run, pm.G_PLAN, 1)
     assert inputs["candidates_pending"] == 0
     assert inputs["candidates_blocked_or_exhausted"] == 2
     # 池全降级＝无活候选：耗尽路由照走（键在 pending/selected）
     decision = decide_next_phase(
         _inputs(
-            pm.ATTRIBUTION,
+            pm.G_PLAN,
             hotspots_present=True,
             hotspots_schema_ok=True,
             non_operator_bottleneck=False,
@@ -1935,7 +1934,7 @@ def test_freeze_readmission_without_archive(tmp_path):
     """无拒证档案（首归因轮的常态）→ 不设禁令，照常放行。"""
     run = tmp_path / "tuner-demo"
     _write_selected_pool(run)
-    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    inputs = freeze_predicate_inputs(run, pm.G_PLAN, 1)
     assert inputs["readmission_banned"] == []
     assert inputs["readmission_ok"] is True
 
@@ -1958,7 +1957,7 @@ def test_freeze_readmission_ban_flag_reads_resolved_tuning(tmp_path):
     _write_rejected_archive(
         run, {"demo_op": {"round": 1, "reason": "reject_critic"}}
     )
-    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    inputs = freeze_predicate_inputs(run, pm.G_PLAN, 1)
     assert inputs["readmission_ban_enabled"] is False
     assert inputs["readmission_banned"] == ["demo_op"]
     assert inputs["readmission_ok"] is True
@@ -1979,6 +1978,6 @@ def test_freeze_readmission_ban_defaults_on_without_flag(tmp_path):
     _write_rejected_archive(
         run, {"demo_op": {"round": 1, "reason": "reject_critic"}}
     )
-    inputs = freeze_predicate_inputs(run, pm.ATTRIBUTION, 1)
+    inputs = freeze_predicate_inputs(run, pm.G_PLAN, 1)
     assert inputs["readmission_ban_enabled"] is True
     assert inputs["readmission_ok"] is False

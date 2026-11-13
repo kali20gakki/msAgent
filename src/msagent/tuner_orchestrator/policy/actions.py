@@ -293,7 +293,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         "profile.plan",
         klass="exploration",
         proposable=False,
-        phases=(pm.PROFILE,),
+        phases=(pm.PROFILE, pm.E_PRIME_REPROFILE),
         runtime_min=0.5,
         description="按负载形状规划采集窗口与请求长度",
     ),
@@ -301,7 +301,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         "profile.collect",
         klass="exploration",
         proposable=False,
-        phases=(pm.PROFILE, pm.E2E_VALIDATE),
+        phases=(pm.PROFILE, pm.E_PRIME_REPROFILE, pm.E2E_VALIDATE),
         runtime_min=10.0,
         description="压力供载 → 开采集 → 稳态窗口 → 停采集 → 归档各 rank 原始目录"
         "（archive_scope 区分 G 侧归因采集与 Q 轮复验采集）",
@@ -312,7 +312,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         "profile.parse",
         klass="exploration",
         proposable=False,
-        phases=(pm.PROFILE, pm.E2E_VALIDATE),
+        phases=(pm.PROFILE, pm.E_PRIME_REPROFILE, pm.E2E_VALIDATE),
         runtime_min=25.0,
         description="逐 rank 离线解析生成 ASCEND_PROFILER_OUTPUT 交付件",
     ),
@@ -332,7 +332,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         "profile.validate",
         klass="exploration",
         proposable=False,
-        phases=(pm.PROFILE,),
+        phases=(pm.PROFILE, pm.E_PRIME_REPROFILE),
         runtime_min=1.0,
         description="校验交付件齐备并写采集清单",
     ),
@@ -340,7 +340,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         "profile.cleanup",
         klass="archival",
         proposable=False,
-        phases=(pm.PROFILE,),
+        phases=(pm.PROFILE, pm.E_PRIME_REPROFILE),
         runtime_min=1.0,
         description="清理更早轮次的采集原始数据，保留摘要指针",
     ),
@@ -518,14 +518,15 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         runtime_min=5.0,
         description="同步调用独立审查，落 verdict（无结论按 reject，默认不合入）",
     ),
-    # ---- ATTRIBUTION 的会话内分析沙箱：分析计算放开、测量不放开 ----
+    # ---- 归因两相位（F 蒸馏 / G 派生）的会话内分析沙箱：分析计算放开、
+    # 测量不放开 ----
     # 与 operator 的 forbidden 句「测量经 run_test 触发、禁 shell 自跑」同一条
     # 度量主权线的另一侧：沙箱只算已采数据（CPU、无卡），不起负载不采数。
     _m(
         "analysis.run",
         klass="exploration",
         proposable=False,
-        phases=(pm.ATTRIBUTION,),
+        phases=(pm.F_DISTILL, pm.G_PLAN,),
         runtime_min=1.0,
         description=(
             "会话内分析实验沙箱（analyst 专用）：agent 提供脚本文件集与入口，"
@@ -541,7 +542,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         "analysis.code_search",
         klass="exploration",
         proposable=False,
-        phases=(pm.ATTRIBUTION,),
+        phases=(pm.F_DISTILL, pm.G_PLAN,),
         runtime_min=0.5,
         description=(
             "会话内只读源码检索（analyst 专用，S1-9）：按子串在指定工程树集合里"
@@ -550,12 +551,12 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
             "同一搜索词＋树集幂等复用；零命中也算成功——「树里没有」本身是证据"
         ),
     ),
-    # ---- 可提案动作：集中在真有多个合法下一步的两个阶段 ----
+    # ---- 可提案动作：集中在真有多个合法下一步的阶段 ----
     _m(
         "attribution.distill",
         klass="exploration",
         proposable=True,
-        phases=(pm.ATTRIBUTION,),
+        phases=(pm.F_DISTILL,),
         runtime_min=4.0,
         description=(
             "E′ 全量档蒸馏（v7 S3d）：把本轮 profile 原料的结构判读蒸馏成域中立"
@@ -580,11 +581,11 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         "attribution.analyze",
         klass="exploration",
         proposable=True,
-        phases=(pm.ATTRIBUTION,),
+        phases=(pm.G_PLAN,),
         runtime_min=6.0,
         description=(
             "落候选池（本阶段的交付物）并留一份判断记录 attribution_plan.json"
-            "（v7 S3c G 步产物、S1-6 schema：判读理由／预计杠杆／依赖事实——"
+            "（G 派生的判断记录、schema 校验面：判读理由／预计杠杆／依赖事实——"
             "栈指纹由控制面组、候选由池镜像，判断面归你）。"
             "候选每项需 op / source / score_pct；status 由控制面置 pending。"
             "瓶颈非算子类时给空 candidates 并置 non_operator=true。"
@@ -595,12 +596,12 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
             "源码定位与 shape 由后续 attribution.locate 补，选中由 attribution.select 标"
         ),
         evidence=("profile_manifest",),
-        # **候选池是本动作的交付物**：locate/select 都是往里写回，没有建池的那一步
-        # ATTRIBUTION 从干净起点走不通（真机验出）。non_operator 由 AT-2 消费，
+        # **候选池是本动作的交付物**：locate/select 都是往里写回，没有建池
+        # 的那一步，G 派生从干净起点走不通。non_operator 由 AT-2 消费，
         # 瓶颈非算子时据它路由到收尾，故必须显式给而不是默认为假。
-        # rationale/expected_leverage_pct/facts（S3c）＝判断记录的三面，缺一
-        # 则 attribution_plan.json 过不了 S1-6 schema——「判断不给理由等于没判断」
-        # 是 schema 作者定的契约，此处只是把缺参挡在提案期（执行器仍按 schema 复验）。
+        # rationale/expected_leverage_pct/facts＝判断记录的三面，缺一
+        # 则 attribution_plan.json 过不了 schema——「判断不给理由等于没判断」
+        # 是 schema 定的契约，此处只是把缺参挡在提案期（执行器仍按 schema 复验）。
         args=(
             "scope",
             "candidates",
@@ -614,7 +615,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         "attribution.locate",
         klass="exploration",
         proposable=True,
-        phases=(pm.ATTRIBUTION,),
+        phases=(pm.G_PLAN,),
         runtime_min=8.0,
         description="定位候选算子源码并交接实际调用 shape/dtype",
         evidence=("kernel_details", "source_path"),
@@ -628,7 +629,7 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
         "attribution.select",
         klass="promotion",
         proposable=True,
-        phases=(pm.ATTRIBUTION,),
+        phases=(pm.G_PLAN,),
         runtime_min=2.0,
         description=(
             "提案本轮 TOP1 候选（形式校验由代码做，一轮只允许一个）。"
@@ -816,16 +817,14 @@ _ENTRIES: tuple[ActionMetadata, ...] = (
 
 ACTION_CATALOGUE: dict[str, ActionMetadata] = {item.name: item for item in _ENTRIES}
 
-# 可提案动作集合。**只有 6 个，且集中在 ATTRIBUTION / OPERATOR_TUNING**——
-# 恰好是真有多个合法下一步的阶段。其余阶段的动作全部由协调器直派。终报不走提案：
-# 收口当刻由协调器内联确定性生成（方案 A）；旧 report.final 条目 phases=(CLOSE,)
-# 而无任何角色承接 CLOSE，是无人能提案的活死条目（0.5B 收口后终报从未生成），已退役。
+# 可提案动作集合。**只有 6 个，且集中在归因（F_DISTILL / G_PLAN）与
+# OPERATOR_TUNING**——恰好是真有多个合法下一步的阶段。其余阶段的动作全部
+# 由协调器直派。终报不走提案：收口当刻由协调器内联确定性生成。
 #
-# v7 S2c 成表注记：这张白名单在当前 12 相位轴上的**完整逐格映射**钉在
+# 这张白名单在相位轴上的**完整逐格映射**钉在
 # ``test_proposable_whitelist_is_a_table_on_the_twelve_phase_axis``
-# （tests/skills/tuner-orchestrator/test_policy_and_intents.py）。S4a（轴包装）
-# 与 S4c（白名单键控迁移）动的是各条目的 phase_scope／轴词表，那张表即迁移
-# 清单：改完跑它，红格即漏改格。
+# （tests/skills/tuner-orchestrator/test_policy_and_intents.py）——各条目的
+# phase_scope 改动后跑它，红格即漏改格。
 PROPOSABLE_ACTIONS: frozenset[str] = frozenset(
     name for name, meta in ACTION_CATALOGUE.items() if meta.proposable
 )

@@ -117,11 +117,11 @@ def test_parser_registers_all_actions():
     assert replay_args.tuner_action == "replay"
 
     prompt_args = parser.parse_args(
-        ["tuner", "handoff-prompt", "/tmp/r", "--phase", "ATTRIBUTION", "--round", "3"]
+        ["tuner", "handoff-prompt", "/tmp/r", "--phase", "G_PLAN", "--round", "3"]
     )
     assert (prompt_args.tuner_action, prompt_args.phase, prompt_args.round_no) == (
         "handoff-prompt",
-        "ATTRIBUTION",
+        "G_PLAN",
         3,
     )
 
@@ -881,7 +881,7 @@ def test_handoff_phase_advances_once_artifacts_appear(tmp_path):
         deps=deps,
     )
     try:
-        coordinator.machine.state.phase = pm.ATTRIBUTION
+        coordinator.machine.state.phase = pm.G_PLAN
         # 产物尚未落回：停在交接点
         assert coordinator.tick().stop_reason == "handoff"
 
@@ -1012,20 +1012,20 @@ def test_handoff_prompt_prints_contract_for_current_phase(tmp_path, capsys):
 
     使用者不必自己记在哪一步——阶段与轮号都从库里读。
     """
-    run_dir = seed_run(tmp_path, phase=pm.ATTRIBUTION, round_no=2)
+    run_dir = seed_run(tmp_path, phase=pm.G_PLAN, round_no=2)
     assert dispatch(["tuner", "handoff-prompt", str(run_dir)]) == 0
     out = capsys.readouterr().out
-    assert "ATTRIBUTION 交接任务（第 2 轮）" in out
+    assert "G_PLAN 交接任务（第 2 轮）" in out
     assert "round-2/hotspots.json" in out
     assert "msagent tuner resume" in out
 
 
 def test_handoff_prompt_output_is_plain_text(tmp_path, capsys):
     """原文输出，不经富文本渲染——这段要被整体复制粘贴，装饰会污染它。"""
-    run_dir = seed_run(tmp_path, phase=pm.ATTRIBUTION)
+    run_dir = seed_run(tmp_path, phase=pm.G_PLAN)
     dispatch(["tuner", "handoff-prompt", str(run_dir)])
     out = capsys.readouterr().out
-    assert out.startswith("# ATTRIBUTION")
+    assert out.startswith("# G_PLAN")
 
 
 def test_handoff_prompt_accepts_phase_and_round_overrides(tmp_path, capsys):
@@ -1044,8 +1044,8 @@ def test_handoff_prompt_accepts_phase_and_round_overrides(tmp_path, capsys):
     )
     out = capsys.readouterr().out
     # 混合通道阶段打的是提案式提示词（AI 真会看到的那份），而不是交接契约——
-    # 两者不同源会误导诊断：真机上部署侧照这个命令的输出判断"agent 收到的是老式
-    # 交接契约"，而真实调起走的是另一条路径。
+    # 两者不同源会误导诊断：照这个命令的输出判断"agent 收到的是老式交接契约"，
+    # 而真实调起走的是另一条路径。
     assert "OPERATOR_TUNING（第 4 轮）" in out
     # 人工接管仍是合法路径，故产物落点要一并给出
     assert "round-4/tuning/tuning_result.json" in out
@@ -1071,10 +1071,10 @@ def test_handoff_prompt_writes_to_file(tmp_path, capsys):
 
 def test_handoff_prompt_json_shows_the_projection(tmp_path, capsys):
     """``--json`` 输出投影本身，用于排查"提示词不对"是渲染还是取错了事实。"""
-    run_dir = seed_run(tmp_path, phase=pm.ATTRIBUTION)
+    run_dir = seed_run(tmp_path, phase=pm.G_PLAN)
     assert dispatch(["tuner", "handoff-prompt", str(run_dir), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["phase"] == pm.ATTRIBUTION
+    assert payload["phase"] == pm.G_PLAN
     assert "missing_facts" in payload
 
 
@@ -1087,7 +1087,7 @@ def test_handoff_prompt_rejects_dir_without_control_db(tmp_path, capsys):
 
 def test_handoff_prompt_does_not_mutate_state(tmp_path):
     """只生成文本：阶段、轮号、任务与事件数一个都不该变。"""
-    run_dir = seed_run(tmp_path, phase=pm.ATTRIBUTION, round_no=2)
+    run_dir = seed_run(tmp_path, phase=pm.G_PLAN, round_no=2)
     store = StateStore(run_dir, run_dir.name)
     before = (
         dict(store.get_run()),
@@ -1177,7 +1177,7 @@ def test_resume_without_the_flag_does_not_inherit_auto_agent(tmp_path, capsys):
 
     刻意如此：开关是每次调用的选择，不是 run 的属性。
     """
-    run_dir = seed_run(tmp_path, phase=pm.ATTRIBUTION)
+    run_dir = seed_run(tmp_path, phase=pm.G_PLAN)
     store = StateStore(run_dir, run_dir.name)
     intent_json = store.get_run().get("intent_json") or ""
     store.close()
@@ -1201,7 +1201,7 @@ def test_code_id_prints_the_installed_identity(capsys):
 def test_code_id_expect_passes_on_present_text(capsys):
     """断言命中装好的源码时退出码 0。
 
-    用例里拿的就是那段真机被绕过的防护——它必须能被这条命令确认在位。
+    断言面照的就是会被装错面绕过的防护——它必须能被这条命令确认在位。
     """
     code = dispatch(
         ["tuner", "code-id", "--expect", 'if not plan.get("benchmark_command")']

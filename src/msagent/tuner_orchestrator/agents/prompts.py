@@ -37,7 +37,8 @@ __all__ = [
 
 # 阶段 → 承接它的角色。角色与阶段 1:1，故越权必表现为越阶段（见设计 §6）。
 ROLE_BY_PHASE: dict[str, str] = {
-    pm.ATTRIBUTION: "analyst",
+    pm.F_DISTILL: "analyst",
+    pm.G_PLAN: "analyst",
     pm.OPERATOR_TUNING: "operator",
     pm.REDEPLOY: "operator",
 }
@@ -46,7 +47,8 @@ ROLE_BY_PHASE: dict[str, str] = {
 # 而漂移的那份一定是没人维护的那份。漏掉 skill 入口是实质缺口：G 阶段的三来源能力
 # 映射是硬要求，漏了会把只有 cannbot 覆盖的候选误判成"不可优化"。
 SKILL_BY_PHASE: dict[str, tuple[str, ...]] = {
-    pm.ATTRIBUTION: ("hotspot-op-attribution",),
+    pm.F_DISTILL: ("hotspot-op-attribution",),
+    pm.G_PLAN: ("hotspot-op-attribution",),
     pm.OPERATOR_TUNING: (
         "ops-performance-tuning",
         # Tuner 自有机制（三来源能力映射第二来源；归因交接命中 tuner:* 时
@@ -60,7 +62,13 @@ SKILL_BY_PHASE: dict[str, tuple[str, ...]] = {
 # 各交接阶段的一句话任务描述。放在提示词开头——AI 先要知道"要我干什么"，
 # 再看"有哪些事实"。
 TASK_BY_PHASE: dict[str, str] = {
-    pm.ATTRIBUTION: (
+    pm.F_DISTILL: (
+        "读本轮整网采集的 profile 原始件，做结构判读蒸馏：把热点 Top-N 与"
+        "方法披露蒸馏成域中立的共享先验，然后把共享先验落盘。你的活是蒸馏"
+        "不是判断：不排序选型、不赋 dsl、不下「选哪个」的结论——排序、"
+        "dsl 归属与工具链判断归下一阶段"
+    ),
+    pm.G_PLAN: (
         "读本轮整网采集的交付件，判断瓶颈在哪、是否可落地为算子问题、本轮选哪个候选，"
         "然后把候选池落盘。事实清单「E′ 共享先验」一节是脊柱预蒸馏的中性热点"
         "Top-N——程序面读数与方法披露，不是选型结论：排序、dsl 归属与工具链判断"
@@ -87,8 +95,24 @@ TASK_BY_PHASE: dict[str, str] = {
 # 结论落盘"，它跑了 62 步、**0 提案**——按更具体的那条指令做了。它不是不会提，是
 # 被告知了另一件事。（analyst 没出问题是巧合：归因那句"把候选池落盘"恰好与
 # attribution.analyze 的职责一致。）
+# F 蒸馏的提案任务句：analyst 在此只提案 `attribution.distill`（落盘中性文件），
+# 不产判断。同一句话也是 E′ 分段的任务句（EPRIME_TASK_BY_PHASE）——
+# 两个消费点读同一份文字。
+_DISTILL_PROPOSAL_TASK = (
+    "读本轮整网采集的 profile 原始件，做**结构判读蒸馏**：把热点 Top-N 与"
+    "方法披露蒸馏成**域中立**的共享证据，**经 emit_intent 提案**"
+    "（`attribution.distill` 落盘中性文件）。你的活是蒸馏不是判断："
+    "不排序选型、不赋 dsl、不下「选哪个」的结论——排序与工具链判断归"
+    " G 步。top_n 每条带证据引用（哪个负载·rank·哪份账本·占比多少），"
+    "notes 写清方法与边界（读了哪些件、分母口径、哪些形态没读到）。"
+    "轻量程序档已跑过、解析不出算子级摘要（事实清单「E′ 共享先验」一节"
+    "的披露是它留下的），需要你的结构判读：多源合并、跨负载聚合、"
+    "时间线级/预聚合形态的结构提取"
+)
+
 ROLE_TASK_BY_PHASE: dict[str, str] = {
-    pm.ATTRIBUTION: (
+    pm.F_DISTILL: _DISTILL_PROPOSAL_TASK,
+    pm.G_PLAN: (
         "读本轮整网采集的交付件，判断瓶颈在哪、是否可落地为算子问题、本轮选哪个候选，"
         "然后**经 emit_intent 提案**把结论交给控制面落盘（候选池由 attribution.analyze "
         "写，定位与选中由后两个动作补）。事实清单「E′ 共享先验」一节是脊柱预蒸馏的"
@@ -134,23 +158,12 @@ ROLE_TASK_BY_PHASE: dict[str, str] = {
 }
 
 
-# E′ 段的任务句（v7 S3d，**分段的第二句**）：同一 ATTRIBUTION 相位、同一 analyst
-# 角色，调起段不同则任务不同——E′ 段蒸**证据**（结构判读蒸馏产中性文件），G 段
-# （ROLE_TASK_BY_PHASE）产**判断**（读共享先验产 attribution_plan）。「共享先验
-# 不共享判断权」的提示词面：两段各自看到自己的活，谁也不会顺手把对面那份干了。
-# v1 只有 ATTRIBUTION 有 E′ 段；S4b-7 迁 PRELUDE 尾时本表随调起卡升相位键。
+# 分段的第二句：F 蒸馏相位的任务句（调起带 segment="eprime" 时读这里）。
+# 同一相位的缺省段任务句在 ROLE_TASK_BY_PHASE 的 F_DISTILL 行——两处必须是
+# 同一份文字（蒸馏面只有一种活法）。G 派生相位无分段句：判断面只在
+# ROLE_TASK_BY_PHASE。
 EPRIME_TASK_BY_PHASE: dict[str, str] = {
-    pm.ATTRIBUTION: (
-        "读本轮整网采集的 profile 原始件，做**结构判读蒸馏**：把热点 Top-N 与"
-        "方法披露蒸馏成**域中立**的共享证据，**经 emit_intent 提案**"
-        "（`attribution.distill` 落盘中性文件）。你的活是蒸馏不是判断："
-        "不排序选型、不赋 dsl、不下「选哪个」的结论——排序与工具链判断归"
-        " G 步。top_n 每条带证据引用（哪个负载·rank·哪份账本·占比多少），"
-        "notes 写清方法与边界（读了哪些件、分母口径、哪些形态没读到）。"
-        "轻量程序档已跑过、解析不出算子级摘要（事实清单「E′ 共享先验」一节"
-        "的披露是它留下的），需要你的结构判读：多源合并、跨负载聚合、"
-        "时间线级/预聚合形态的结构提取"
-    ),
+    pm.F_DISTILL: _DISTILL_PROPOSAL_TASK,
 }
 
 
@@ -207,9 +220,9 @@ def render_role(proj: StateProjection, role: str, segment: str | None = None) ->
     事实部分完全共用，避免人看到的契约与 agent 收到的契约分叉——E′ 段与 G 段
     的分野只在任务句（先验面 vs 判断面），事实清单两段看同一份。
     """
-    # 分段任务句（S3d）：E′ 段有专属句；段没登记或相位没上表时回 G 句——
-    # 回退不吞错：E′ 段照 G 句干活会产判断，那是「先验混入判断权」的漂移面，
-    # 值得一眼看出（v1 只有 ATTRIBUTION 有 E′ 句，此处防御的是段键拼错）
+    # 分段任务句：eprime 段有专属句（挂在 F 蒸馏相位）；段没登记或相位没
+    # 上表时回提案句——回退不吞错：eprime 段若照提案句干活会产判断，那是
+    # 「先验混入判断权」的漂移面，值得一眼看出（此处防御的是段键拼错）
     sentence: str | None = None
     if segment == "eprime":
         sentence = EPRIME_TASK_BY_PHASE.get(proj.phase)
@@ -272,9 +285,9 @@ def _render_not_a_handoff(proj: StateProjection) -> str:
 def _next_handoff(phase: str) -> str | None:
     """入：``phase`` 当前阶段。出：沿迁移表最先到达的交接阶段；到不了则为 None。
 
-    按迁移表做宽度优先，而不是静态列举那三个交接阶段——使用者问的是"下一个是哪个"，
-    而答案取决于当前位置：PROFILE 之后直接是 ATTRIBUTION，E2E_VALIDATE 之后要先过
-    DECIDE 才回到 ATTRIBUTION，CLOSE 之后哪儿也到不了。
+    按迁移表做宽度优先，而不是静态列举那几个交接阶段——使用者问的是"下一个是哪个"，
+    而答案取决于当前位置：PROFILE 之后要先过 E′ 重测与 F 蒸馏才到 G 派生，
+    E2E_VALIDATE 之后要先过 DECIDE 才回到 E′，CLOSE 之后哪儿也到不了。
     """
     from collections import deque
 
@@ -336,7 +349,7 @@ def _section_skills(proj: StateProjection, segment: str | None = None) -> list[s
             "「跑一次基准」「采一次 profiling」「跑精度套」由控制面做，你经提案把"
             "参数与判断给出去。自己跑的数字与基线不同口径，不可比也不可采信。"
         )
-    if proj.phase == pm.ATTRIBUTION:
+    if proj.phase == pm.G_PLAN:
         lines.append(
             "  其中**归因前的三来源能力映射是硬要求**（Operator skills + Tuner 自有机制"
             " skill + cannbot MCP，任一覆盖即准入）——漏了会把只有 cannbot 或只有 Tuner "
@@ -381,15 +394,14 @@ def _section_deliverable(proj: StateProjection) -> list[str]:
         lines.append("")
     elif proj.product_present:
         if (
-            proj.phase == pm.ATTRIBUTION
+            proj.phase == pm.G_PLAN
             and proj.selected is None
             and proj.non_operator is not True
         ):
-            # 真机 1.95 r2 定谳（d73700e 装机后）：判死候选被结转标 exhausted 后，
-            # 池子 schema 合法但无 selected——此行若照旧说「校验通过、直接
-            # resume」，每个重新调起的会话都据此判「件已齐」零提案收工
-            # （serial 2/3 连续 24/14 turns 零动作，烧完自动调起额度）。
-            # schema 合法 ≠ 阶段完成：AT-3 缺口必须对着 agent 说破。
+            # 判死候选被结转标 exhausted 后，池子 schema 合法但无 selected——
+            # 此行若照旧说「校验通过、直接 resume」，每个重新调起的会话都据
+            # 此判「件已齐」零提案收工。schema 合法 ≠ 阶段完成：AT-3 缺口
+            # 必须对着 agent 说破。
             lines += [
                 "该产物已存在且校验通过，但**池中尚无 selected 候选**——这正是你"
                 "被调起的原因：从已定位的 pending 里 select 一个（或按结转段的"
@@ -847,11 +859,12 @@ def _section_facts(proj: StateProjection) -> list[str]:
         if proj.profile_window_seconds is not None:
             lines.append(f"  - 采集窗口：{proj.profile_window_seconds} 秒")
 
-    # E′ 共享先验（S3c）：脊柱预蒸馏的中性热点 Top-N，只在归因相投给 G。
-    # 渲染纪律＝先说清「先验与判断权」的框（共享先验不共享判断权），再给读数
-    # 与披露；**缺席也要说缺席**——提示词里少一段，AI 不知道那段本该存在，
-    # 会把「无先验」误读成「无热点」。
-    if proj.phase in (pm.ATTRIBUTION,):
+    # E′ 共享先验：脊柱预蒸馏的中性热点 Top-N。F 蒸馏与 G 派生两相位都渲染——
+    # F 蒸馏的全量升席以轻量档披露为起点（任务句引用的「披露是它留下的」即此节），
+    # G 派生拿它当对账基准。渲染纪律＝先说清「先验与判断权」的框（共享先验
+    # 不共享判断权），再给读数与披露；**缺席也要说缺席**——提示词里少一段，
+    # AI 不知道那段本该存在，会把「无先验」误读成「无热点」。
+    if proj.phase in (pm.F_DISTILL, pm.G_PLAN):
         prior = proj.hotspots_prior
         if prior is None:
             lines.append(
@@ -859,9 +872,12 @@ def _section_facts(proj: StateProjection) -> list[str]:
                 "读侧词表门）——照常从交付件原料判读"
             )
         else:
+            judgment_owner = (
+                "你" if proj.phase == pm.G_PLAN else "G 派生阶段（不在本阶段）"
+            )
             lines.append(
                 "- **E′ 共享先验**（脊柱预蒸馏的中性热点 Top-N：程序面读数＋方法"
-                "披露，**不是选型结论**——排序、dsl 归属与工具链判断归你）："
+                f"披露，**不是选型结论**——排序、dsl 归属与工具链判断归{judgment_owner}）："
             )
             entries = [
                 item
@@ -1232,18 +1248,25 @@ def _section_constraints(proj: StateProjection) -> list[str]:
         "不手工执行已被接管的步骤（起服务、跑基准、采集、复测、改裁决字段）——"
         "手工代劳会使控制态与磁盘产物不一致，而这种不一致当时不报错，下一轮对账才暴露。",
     ]
-    if proj.phase == pm.ATTRIBUTION:
+    if proj.phase == pm.G_PLAN:
         common += [
             "一轮只标记一个 `selected`，校验会拦住多于一个。",
             "不做类型预排除：通信类的可算子级部分与搬运类浪费同样进入调优，"
             "能否优化由能力映射判定。",
-            # 放宽刀（11-08）后的度量主权红线：分析计算放开（analysis_run 沙箱）、
-            # 测量不放开。排行数字若引自 agent 自算推演，候选排序就建立在不可对账
-            # 的口径上——与 op.* 度量动作 internal-only 是同一条主权线的归因段形态
+            # 度量主权红线：分析计算放开（analysis_run 沙箱）、测量不放开。
+            # 排行数字若引自 agent 自算推演，候选排序就建立在不可对账的口径
+            # 上——与 op.* 度量动作 internal-only 是同一条主权线的归因段形态
             "沙箱实验（`analysis_run`）是辅助证据：敏感性验算、解析 roofline、定向"
             "假设都欢迎，但入池排名的 `score_pct` 仍须引自控制面采集件；沙箱结论与"
             "排行冲突时写 key_findings 或 ESCALATE，不得静默改序。测量与 NPU 实验"
             "不经沙箱（env 无卡），也不要用沙箱复刻测量。",
+        ]
+    if proj.phase == pm.F_DISTILL:
+        common += [
+            "蒸馏产物是域中立证据：不排序选型、不赋 dsl、不下「选哪个」的结论"
+            "——排序与工具链判断归 G 派生阶段。",
+            "`hotspots_neutral.json` 由控制面归档为共享先验；提案走 "
+            "`attribution.distill`，不写其他产物。",
         ]
     if proj.phase == pm.OPERATOR_TUNING:
         common += [

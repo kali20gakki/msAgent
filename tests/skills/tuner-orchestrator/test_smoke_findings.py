@@ -2108,13 +2108,13 @@ def test_hotspots_notes_are_optional_but_typed():
 def test_handoff_surfaces_schema_errors(tmp_path):
     """交接点的产物不合规时，校验错误须出现在提示文案与事件流里。
 
-    真机实测：27 条校验错误算出后被丢弃——命令行只说"仍在等你"，事件流
+    27 条校验错误算出后被丢弃——命令行只说"仍在等你"，事件流
     grep 不到任何记录。AI 会话写了一份差几个字段的产物，无从知道差在哪。
     """
     coordinator = make_coordinator(tmp_path)
     try:
-        coordinator.machine.state.phase = pm.ATTRIBUTION
-        # 落回一份字段名写错的热点产物（真机形态：用 name/round_no 而非 op/round）
+        coordinator.machine.state.phase = pm.G_PLAN
+        # 落回一份字段名写错的热点产物（用 name/round_no 而非 op/round）
         round_dir = coordinator.run_dir / "round-1"
         round_dir.mkdir(parents=True, exist_ok=True)
         (round_dir / "hotspots.json").write_text(
@@ -2152,7 +2152,7 @@ def test_handoff_without_product_says_what_is_expected(tmp_path):
     """产物尚未落回时给出期望路径，而非只说"由 AI 会话接管"。"""
     coordinator = make_coordinator(tmp_path)
     try:
-        coordinator.machine.state.phase = pm.ATTRIBUTION
+        coordinator.machine.state.phase = pm.G_PLAN
         outcome = coordinator.tick()
         assert outcome.stop_reason == "handoff"
         assert "hotspots.json" in outcome.detail, "须指明期望产物"

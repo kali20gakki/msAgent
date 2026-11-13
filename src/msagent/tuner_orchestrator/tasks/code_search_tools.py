@@ -116,12 +116,12 @@ def validate_code_search_inputs(
 
 
 class CodeSearchTools:
-    """``analysis.code_search`` 的会话内触发器（刀B）。
+    """``analysis.code_search`` 的会话内触发器。
 
     构造后即可调用：``tools.search("flash_attn")``。每次 agent 调起一个新实例
     ——预算随实例走（族规）。**roots 在构造时由接线层显式给定**（哪几棵树可见
-    是接线策略）；阶段门在 ATTRIBUTION（归因的探索面——与 caller_scan 绑
-    CANDIDATE_EDIT 同形：检索只在它服务的那段流程里可用）。
+    是接线策略）；阶段门在 analyst 承接的两个相位（归因的探索面——与
+    caller_scan 绑 CANDIDATE_EDIT 同形：检索只在它服务的那段流程里可用）。
     """
 
     def __init__(
@@ -167,12 +167,12 @@ class CodeSearchTools:
     # ------------------------------------------------------------ 内部
 
     def _phase_gate(self) -> dict[str, Any] | None:
-        """阶段门：只在 ATTRIBUTION 可用。别处触发把「源码检索」与流程位置搅
-        在一起，拒（run_test/caller_scan 的门同形）。"""
-        if self._phase == pm.ATTRIBUTION:
+        """阶段门：只在 analyst 承接的归因相位（F 蒸馏/G 派生）可用。别处触发把
+        「源码检索」与流程位置搅在一起，拒（run_test/caller_scan 的门同形）。"""
+        if self._phase in (pm.F_DISTILL, pm.G_PLAN):
             return None
         return self._refusal(
-            "code_search 只在归因会话（ATTRIBUTION）里可用，"
+            "code_search 只在归因会话（F_DISTILL/G_PLAN）里可用，"
             f"当前是 {self._phase or '未记录'}",
             "本阶段不做源码检索——按「控制面此刻在等什么」一节行动",
             reason="phase",

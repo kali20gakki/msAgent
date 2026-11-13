@@ -98,9 +98,9 @@ COORDINATOR_INJECTED = {
     # handlers._e2e_validate 的派发条件单源。EV-4 谓词据它分「双缺席＝BLOCKED
     # 报人」与「参数在场而报告不在＝任务失败环」两态
     "projection_params_present",
-    # 域路由三键（SB2 域相位化）：coordinator._domain_routing_keys（注册件
+    # 域路由三键：coordinator._domain_routing_keys（注册件
     # 直读、在场不合法＝errors 非空＋active 假）经 _freeze 注入非域相位
-    # （ATTRIBUTION/DECIDE 的域接手面）；注册件缺席＝None 整组不注入（老
+    # （G_PLAN/DECIDE 的域接手面）；注册件缺席＝None 整组不注入（老
     # run 退化形）。谓词侧消费：DOMAIN_HANDOFF 改道与 BLOCKED_DOMAIN_REGISTRY
     # 具名停车
     "domain_registry_active",
@@ -192,8 +192,8 @@ def test_gate_read_artifacts_have_writers(artifact_path):
 def test_profile_manifest_is_written_by_validate():
     """采集口径清单由 profile.validate 写出。
 
-    PR-1/PR-4/PR-5 全部取自该文件，缺产出方会使 PROFILE → ATTRIBUTION 不可达
-    （真机第 15 轮即如此：15 个任务全成功而阶段判阻塞）。
+    PR-1/PR-4/PR-5 全部取自该文件，缺产出方会使 PROFILE → E′ 不可达
+    （15 个任务全成功而阶段判阻塞的现场形态）。
     """
     source = inspect.getsource(profiling.validate)
     assert "profile_manifest.json" in source
@@ -779,15 +779,15 @@ def test_skill_entries_agree_across_prompt_and_role_docs():
 def test_attribution_dual_source_rule_is_stated_where_it_is_executed():
     """三来源能力映射这条硬规则，在执行它的那几处都要出现。
 
-    漏了会把只有 cannbot 覆盖的候选误判成不可优化。它此前只写在 Tuner.md 与
-    hotspot-op-attribution 里，而 analyst 角色说明一个字都没提——真机验证时查出来的。
-    刀 B 起 Operator + Tuner 自有机制 + cannbot 三来源（analyst.md 第 3 条）。
+    漏了会把只有 cannbot 覆盖的候选误判成不可优化。三来源＝Operator 与
+    Tuner 自有机制＋cannbot（analyst.md 第 3 条）；规则在 skill 与角色说明
+    里都要在场。
     """
     from msagent.tuner_orchestrator.agents.prompts import SKILL_BY_PHASE
     from msagent.tuner_orchestrator.phases import model as pm
 
     assert "cannbot" in role_prompt_text("analyst")
-    assert "hotspot-op-attribution" in SKILL_BY_PHASE[pm.ATTRIBUTION]
+    assert "hotspot-op-attribution" in SKILL_BY_PHASE[pm.G_PLAN]
 
 
 def test_handoff_products_appear_in_the_role_prompts():

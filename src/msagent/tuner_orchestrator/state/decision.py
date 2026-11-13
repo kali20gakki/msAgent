@@ -141,8 +141,8 @@ class EvalInputs:
     schema_errors: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     baseline_missing: bool = False
-    # 池耗尽入口事实（10-30 拍板「候选池耗尽＝整体停」）：本次 DECIDE 是否经
-    # ATTRIBUTION 的 CANDIDATES_EXHAUSTED 迁入。运行期事实，由编排层 freeze 从
+    # 池耗尽入口事实（「候选池耗尽＝整体停」口径）：本次 DECIDE 是否经
+    # G 派生的 CANDIDATES_EXHAUSTED 迁入。运行期事实，由编排层 freeze 从
     # 机器迁移历史注入（随 state/phase.json 持久、resume 后仍在）；弃选链不落
     # round-N.json，产物侧无从推导。人工补跑判定不传＝False＝判据照旧走产物
     exhausted_entry: bool = False

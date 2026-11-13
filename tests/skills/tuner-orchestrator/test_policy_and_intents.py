@@ -195,10 +195,9 @@ def test_proposable_actions_are_exactly_seven():
 
     数量本身是设计约束：可提案面越大，AI 能改动的东西越多，而度量主权要求基准、
     采集、精度、裁决一律不可提案。此用例在有人把度量类动作改成可提案时失败。
-    终报不走提案（收口当刻由协调器内联确定性生成，方案 A）：report.final 退役后
-    CLOSE 阶段无可提案动作，CLOSE 从阶段集合里消失。
-    v7 S3d 增第 7 个：``attribution.distill``（E′ 全量档蒸馏——相位动作表
-    两段共用，档别与指纹由控制面组）。
+    终报不走提案（收口当刻由协调器内联生成）：report.final 退役后 CLOSE 阶段
+    无可提案动作，CLOSE 从阶段集合里消失。
+    第 7 个是 ``attribution.distill``（E′ 全量档蒸馏——档别与栈指纹由控制面组）。
     """
     assert len(ac.PROPOSABLE_ACTIONS) == 7, sorted(ac.PROPOSABLE_ACTIONS)
     assert "attribution.distill" in ac.PROPOSABLE_ACTIONS
@@ -207,7 +206,7 @@ def test_proposable_actions_are_exactly_seven():
         for name in ac.PROPOSABLE_ACTIONS
         for phase in ac.ACTION_CATALOGUE[name].phase_scope
     }
-    assert phases == {pm.ATTRIBUTION, pm.OPERATOR_TUNING}, sorted(phases)
+    assert phases == {pm.F_DISTILL, pm.G_PLAN, pm.OPERATOR_TUNING}, sorted(phases)
 
 
 def test_proposable_actions_have_a_role_that_covers_their_phase():
@@ -229,29 +228,26 @@ def test_proposable_actions_have_a_role_that_covers_their_phase():
         )
 
 
-def test_proposable_whitelist_is_a_table_on_the_fourteen_phase_axis():
-    """AT 族白名单收口成表（v7 S2c）：相位轴上的完整映射逐格钉死
-    （S4a-7 起轴＝15 相位）。
+def test_proposable_whitelist_is_a_table_on_the_phase_axis():
+    """AT 族白名单逐格钉死：相位轴上每个阶段开放哪些提案的完整映射。
 
-    现存三钉各管一面（恰六个／角色承接／度量不可提案）；本钉管**逐格映射**——
-    哪个阶段开哪些提案。S4a（轴包装）与 S4c（契约门白名单键控迁移）改
-    phase_scope 或换轴时，本表就是迁移清单：改完跑它，红格即漏改格；它不红
-    而目录面变了＝有格被无声关上或打开，那正是要人看见的事。
+    现存三钉各管一面（恰七个／角色承接／度量不可提案）；本钉管**逐格映射**——
+    哪个阶段开哪些提案。改 phase_scope 或换轴时，本表就是迁移清单：改完跑它，
+    红格即漏改格；它不红而目录面变了＝有格被无声关上或打开，那正是要人看见的事。
 
-    SB2 域相位扩员（域相位化三裁①）：DOMAIN_SERVING/QUANT 两格**零提案**——
-    黑盒只钉 I/O＋状态切换（三裁③），域内工作是外部插件的事、脊柱侧无
-    proposable 动作；脊柱侧的 domain.spawn/collect 系内部执行面不进提案目录。
-    S4a-7 增 DOMAIN_HYPERPARAM 格同判零提案（HYPERPARAM 链位开放、驱动机制
-    SB2 已全 slot 无关——1112 档 §8.2）。
+    域相位（DOMAIN_SERVING/QUANT/HYPERPARAM）一律零提案——黑盒只钉
+    I/O＋状态切换，域内工作是外部插件的事、脊柱侧无 proposable 动作；
+    脊柱侧的 domain.spawn/collect 系内部执行面不进提案目录。
     """
     table = {
         pm.INIT: (),
         pm.PREFLIGHT: (),
         pm.BASELINE: (),
         pm.PROFILE: (),
-        pm.ATTRIBUTION: (
+        pm.E_PRIME_REPROFILE: (),
+        pm.F_DISTILL: ("attribution.distill",),
+        pm.G_PLAN: (
             "attribution.analyze",
-            "attribution.distill",
             "attribution.locate",
             "attribution.select",
         ),
@@ -298,7 +294,7 @@ def test_actions_declaring_side_effects_are_not_silently_reusable():
     """声明了副作用的动作不得被当作可幂等复用的纯计算。
 
     与派发层的幂等例外同源：复用会断言那个副作用仍然存在，而服务可能已被停掉、
-    代码可能已被回退（真机实测：resume 后"复用"了一个并不存在的运行中服务）。
+    代码可能已被回退——复用一个并不存在的服务正是这种形态。
     """
     from msagent.tuner_orchestrator.tasks.dispatcher import Dispatcher
 
@@ -327,7 +323,7 @@ def test_missing_payload_fields_keeps_zero_and_false():
     intent = im.Intent(
         intent_id="i1",
         intent_type=im.ESCALATE,
-        phase=pm.ATTRIBUTION,
+        phase=pm.G_PLAN,
         payload={"hint": "skip_to_close", "reason": 0},
     )
     assert im.missing_payload_fields(intent) == []
@@ -338,7 +334,7 @@ def test_missing_payload_fields_reports_empty_string():
     intent = im.Intent(
         intent_id="i1",
         intent_type=im.ABORT,
-        phase=pm.ATTRIBUTION,
+        phase=pm.G_PLAN,
         payload={"reason": ""},
     )
     assert im.missing_payload_fields(intent) == ["reason"]
@@ -377,7 +373,7 @@ def test_fingerprint_ignores_evidence_order():
     base = {
         "intent_id": "i1",
         "intent_type": im.PROPOSE_ACTION,
-        "phase": pm.ATTRIBUTION,
+        "phase": pm.G_PLAN,
         "payload": {"action_name": "attribution.select", "args": {"op": "demo_op"}},
     }
     one = im.Intent(**base, evidence=["score_pct", "shapes_topn"])  # type: ignore[arg-type]
@@ -449,13 +445,13 @@ def _propose(action_name: str, phase: str, **extra) -> im.Intent:
 
 def test_valid_proposal_passes():
     """字段齐备、动作可提案、阶段吻合、证据齐全的提案应放行。"""
-    decision = gate.validate_intent(_propose("attribution.select", pm.ATTRIBUTION))
+    decision = gate.validate_intent(_propose("attribution.select", pm.G_PLAN))
     assert decision.allowed and not decision.denials
 
 
 def test_unknown_intent_type_is_denied_with_vocabulary():
     """未知 intent 类型须把可用词表列出来。"""
-    intent = im.Intent(intent_id="i1", intent_type="DO_IT", phase=pm.ATTRIBUTION)
+    intent = im.Intent(intent_id="i1", intent_type="DO_IT", phase=pm.G_PLAN)
     decision = gate.validate_intent(intent)
     assert decision.rules == ("unknown_intent_type",)
     assert im.PROPOSE_ACTION in decision.denials[0].hint
@@ -477,7 +473,7 @@ def test_action_outside_phase_scope_lists_what_is_proposable_now():
 
     只说此路不通，AI 下一轮往往换个同样不可提案的动作再撞一次。
     """
-    decision = gate.validate_intent(_propose("op.edit", pm.ATTRIBUTION))
+    decision = gate.validate_intent(_propose("op.edit", pm.G_PLAN))
     assert decision.rules == ("action_not_in_phase",)
     hint = decision.denials[0].hint
     assert "attribution.select" in hint
@@ -510,7 +506,7 @@ def test_missing_payload_field_is_denied_before_action_checks():
     字段都没齐，动作名很可能也没有；同时报两类会把自纠方向引偏。
     """
     intent = im.Intent(
-        intent_id="i1", intent_type=im.PROPOSE_ACTION, phase=pm.ATTRIBUTION
+        intent_id="i1", intent_type=im.PROPOSE_ACTION, phase=pm.G_PLAN
     )
     decision = gate.validate_intent(intent)
     assert decision.rules == ("payload_incomplete",)
@@ -529,7 +525,7 @@ def test_no_proposable_action_phase_says_so():
 def test_incomplete_evidence_is_denied_with_the_missing_fields():
     """证据不齐须点名缺哪几项，并给出取得它们的办法。"""
     decision = gate.validate_intent(
-        _propose("attribution.select", pm.ATTRIBUTION, evidence=["score_pct"])
+        _propose("attribution.select", pm.G_PLAN, evidence=["score_pct"])
     )
     assert "evidence_incomplete" in decision.rules
     hint = next(d.hint for d in decision.denials if d.rule == "evidence_incomplete")
@@ -543,7 +539,7 @@ def test_incomplete_evidence_hint_says_where_evidence_lives():
     ——取回来也没用，因为问题不在产物在位置。
     """
     decision = gate.validate_intent(
-        _propose("attribution.select", pm.ATTRIBUTION, evidence=["score_pct"])
+        _propose("attribution.select", pm.G_PLAN, evidence=["score_pct"])
     )
     hint = next(d.hint for d in decision.denials if d.rule == "evidence_incomplete")
     assert "tool_args 顶层" in hint
@@ -552,11 +548,11 @@ def test_incomplete_evidence_hint_says_where_evidence_lives():
 def test_evidence_stashed_in_the_payload_is_named_not_just_missed():
     """引用列表塞进 payload 而顶层空着：点名"挪位置"，排在"缺项"之前。
 
-    真机 a13 的死法：bound_verdict 的引用列表放进 payload.evidence——三层同名
-    （intent.evidence 是门禁查的引用列表 / payload.evidence 是不存在的槽 /
-    payload.args.evidence 是动作自己的参数）里放进了中间那个。门禁只看到顶层
-    缺项，hint 说"用 REQUEST 取对应产物"，agent 顺着去取产物、没用，拐进框架
-    反向工程被审批护栏击杀。死在离答案一步之遥：它自己的探针已证明顶层存活。
+    ``evidence`` 三层同名（intent.evidence 是门禁查的引用列表 /
+    payload.evidence 是不存在的槽 / payload.args.evidence 是动作自己的参数）。
+    塞进中间那层时门禁只看到顶层缺项，hint 又只说"用 REQUEST 取对应产物"——
+    提交方顺着 hint 取回产物也没用，因为问题不在缺产物在放错位置。点名位置
+    才能把纠错方向引对。
     """
     intent = _propose(
         "op.bound_verdict",
@@ -593,7 +589,7 @@ def test_absolute_path_is_denied():
     intent = im.Intent(
         intent_id="i1",
         intent_type=im.SUBMIT_RESULT,
-        phase=pm.ATTRIBUTION,
+        phase=pm.G_PLAN,
         payload={"artifact_type": "hotspots", "path": "/data1/xm/hotspots.json"},
     )
     decision = gate.validate_intent(intent)
@@ -605,7 +601,7 @@ def test_windows_drive_path_is_denied():
     intent = im.Intent(
         intent_id="i1",
         intent_type=im.SUBMIT_RESULT,
-        phase=pm.ATTRIBUTION,
+        phase=pm.G_PLAN,
         payload={"artifact_type": "hotspots", "path": "D:/tmp/hotspots.json"},
     )
     decision = gate.validate_intent(intent)
@@ -617,7 +613,7 @@ def test_path_traversal_is_denied():
     intent = im.Intent(
         intent_id="i1",
         intent_type=im.SUBMIT_RESULT,
-        phase=pm.ATTRIBUTION,
+        phase=pm.G_PLAN,
         round_no=1,
         payload={"artifact_type": "hotspots", "path": "../../etc/hotspots.json"},
     )
@@ -630,7 +626,7 @@ def test_backslash_traversal_is_denied():
     intent = im.Intent(
         intent_id="i1",
         intent_type=im.SUBMIT_RESULT,
-        phase=pm.ATTRIBUTION,
+        phase=pm.G_PLAN,
         payload={"artifact_type": "hotspots", "path": "round-1\\..\\..\\x.json"},
     )
     decision = gate.validate_intent(intent)
@@ -642,7 +638,7 @@ def test_unknown_artifact_type_lists_the_vocabulary():
     intent = im.Intent(
         intent_id="i1",
         intent_type=im.SUBMIT_RESULT,
-        phase=pm.ATTRIBUTION,
+        phase=pm.G_PLAN,
         payload={"artifact_type": "notes", "path": "round-1/notes.json"},
     )
     decision = gate.validate_intent(intent)
@@ -659,7 +655,7 @@ def test_artifact_path_must_match_the_agreed_location():
     intent = im.Intent(
         intent_id="i1",
         intent_type=im.SUBMIT_RESULT,
-        phase=pm.ATTRIBUTION,
+        phase=pm.G_PLAN,
         round_no=2,
         payload={"artifact_type": "hotspots", "path": "round-2/my_hotspots.json"},
     )
@@ -691,7 +687,7 @@ def test_unknown_escalate_hint_is_denied():
     intent = im.Intent(
         intent_id="i1",
         intent_type=im.ESCALATE,
-        phase=pm.ATTRIBUTION,
+        phase=pm.G_PLAN,
         payload={"hint": "just_finish", "reason": "慢"},
     )
     decision = gate.validate_intent(intent)
@@ -703,7 +699,7 @@ def test_unknown_request_kind_is_denied():
     intent = im.Intent(
         intent_id="i1",
         intent_type=im.REQUEST,
-        phase=pm.ATTRIBUTION,
+        phase=pm.G_PLAN,
         payload={"kind": "run_benchmark"},
     )
     decision = gate.validate_intent(intent)
@@ -715,7 +711,7 @@ def test_legal_request_passes():
     intent = im.Intent(
         intent_id="i1",
         intent_type=im.REQUEST,
-        phase=pm.ATTRIBUTION,
+        phase=pm.G_PLAN,
         payload={"kind": "state"},
     )
     assert gate.validate_intent(intent).allowed
@@ -732,7 +728,7 @@ def test_all_violations_are_reported_at_once():
     intent = im.Intent(
         intent_id="i1",
         intent_type=im.SUBMIT_RESULT,
-        phase=pm.ATTRIBUTION,
+        phase=pm.G_PLAN,
         payload={"artifact_type": "hotspots", "path": "/abs/../x.json"},
     )
     decision = gate.validate_intent(intent)
@@ -768,7 +764,7 @@ def test_gate_never_raises_on_arbitrary_payloads():
             intent = im.Intent(
                 intent_id="i",
                 intent_type=intent_type,
-                phase=pm.ATTRIBUTION,
+                phase=pm.G_PLAN,
                 payload=dict(payload),
             )
             gate.validate_intent(intent)  # 不抛即通过
@@ -779,19 +775,19 @@ def test_rule_names_are_closed_vocabularies():
     known = set(gate.ADMISSION_RULES) | set(gate.PRODUCT_RULES)
     samples = [
         _propose("bench.perf", pm.BASELINE),
-        _propose("op.edit", pm.ATTRIBUTION),
-        _propose("attribution.select", pm.ATTRIBUTION, evidence=[]),
-        im.Intent(intent_id="i", intent_type="X", phase=pm.ATTRIBUTION),
+        _propose("op.edit", pm.G_PLAN),
+        _propose("attribution.select", pm.G_PLAN, evidence=[]),
+        im.Intent(intent_id="i", intent_type="X", phase=pm.G_PLAN),
         im.Intent(
             intent_id="i",
             intent_type=im.SUBMIT_RESULT,
-            phase=pm.ATTRIBUTION,
+            phase=pm.G_PLAN,
             payload={"artifact_type": "zzz", "path": "a.json"},
         ),
         im.Intent(
             intent_id="i",
             intent_type=im.ESCALATE,
-            phase=pm.ATTRIBUTION,
+            phase=pm.G_PLAN,
             payload={"hint": "zzz", "reason": "r"},
         ),
     ]
@@ -872,7 +868,7 @@ def test_proposable_actions_declare_evidence_requirements():
     assert not bare, f"可提案动作 {bare} 未声明 evidence_required"
 
 
-# ---------------------------------------- 角色装配（P2 批次 4a）
+# ---------------------------------------- 角色装配
 
 
 def test_critic_has_no_tools():
@@ -919,7 +915,11 @@ def test_role_proposable_actions_come_from_the_catalogue():
 
     analyst = reg.role_spec("analyst")
     assert analyst is not None
-    expected = {m.name for m in ac.proposable_in_phase(pm.ATTRIBUTION)}
+    expected = {
+        m.name
+        for phase in analyst.phases
+        for m in ac.proposable_in_phase(phase)
+    }
     assert set(analyst.proposable_actions()) == expected
     # 度量类不在其中
     assert "bench.perf" not in analyst.proposable_actions()
@@ -961,7 +961,7 @@ def test_every_role_points_at_its_prompt():
 
 
 def test_facade_role_is_retired():
-    """facade 前台角色已随 SB1-5 退役：registry 里不再有它。
+    """facade 前台角色已退役：registry 里不再有它。
 
     人面职能并入监控壳 skill ``/tuner``，脊柱 CLI 保留为内部机制面。谁想
     复活这个角色（或半途留一个引用它的旧测试）先在这里红。

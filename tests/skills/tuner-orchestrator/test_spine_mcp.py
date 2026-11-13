@@ -1,10 +1,10 @@
-"""SB1-1 脊柱 MCP server 的测试面（claude 底座的工具渲染＋HTTP 暴露）。
+"""脊柱 MCP server 的测试面（claude 底座的工具渲染＋HTTP 暴露）。
 
 覆盖四层：
 
 1. **单源契约**：MCP 面与 langchain 面从同一 :func:`session_tools` 骨架渲染
    ——工具名、契约文、参数表逐字相等（``==``，不是"两边差不多"）。两个
-   渲染面各自维护一份清单＝两个事实源，那正是 SB1-1 要消灭的东西。
+   渲染面各自维护一份清单＝两个事实源，单源化消灭的正是它。
 2. **真实 HTTP 往返**：streamable HTTP 客户端连上**会话专属**的 server，
    ``list_tools`` / ``call_tool`` 走全链——工具调用从 uvicorn 伺服线程
    到达控制面，与 claude 会话同一形态。
@@ -17,7 +17,7 @@
    响亮（RuntimeError，不给假端点）。
 
 本机验不了的面照录：claude CLI 侧的连入与凭证（``--mcp-config`` 的最终
-消费方）属 SB1-6 装机面实测——本文件验证的是脊柱这一侧的端点契约。
+消费方）属装机面实测——本文件验证的是脊柱这一侧的端点契约。
 """
 
 from __future__ import annotations
@@ -161,7 +161,7 @@ def _bindings(matrix: str):
 
 def _langchain_face(role: str, run_dir, store, matrix: str):
     """旧底座渲染面：``(name, description, args_model)`` 三元组列表。"""
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.G_PLAN, round_no=1)
     return [
         (t.name, t.description, t.args_schema)
         for t in build_tool_catalog(role, channel=channel, **_bindings(matrix))
@@ -170,14 +170,14 @@ def _langchain_face(role: str, run_dir, store, matrix: str):
 
 def _session_face(role: str, run_dir, store, matrix: str):
     """单源骨架面：与上同形（langchain 的 args_schema 就是骨架的 args_model）。"""
-    channel = ich.IntentChannel(run_dir, store, phase=pm.ATTRIBUTION, round_no=1)
+    channel = ich.IntentChannel(run_dir, store, phase=pm.G_PLAN, round_no=1)
     return [
         (s.name, s.description, s.args_model)
         for s in session_tools(role, channel=channel, **_bindings(matrix))
     ]
 
 
-def _channel(run_dir, store, phase=pm.ATTRIBUTION):
+def _channel(run_dir, store, phase=pm.G_PLAN):
     return ich.IntentChannel(run_dir, store, phase=phase, round_no=1)
 
 
@@ -360,7 +360,7 @@ async def test_cross_thread_store_read_write_over_http(spine, run):
             await session.initialize()
 
             state = _payload(await session.call_tool("get_state", {}))
-            assert state["phase"] == pm.ATTRIBUTION
+            assert state["phase"] == pm.G_PLAN
             assert "missing_facts" in state
 
             denial = _payload(await session.call_tool(
@@ -401,8 +401,8 @@ def test_config_file_shape(spine, run):
 
 
 def test_extra_servers_merge_into_the_config_and_spine_wins_names(spine, run):
-    """SB1-3 外部服并进：extra_servers 原样进 --mcp-config（脊柱 server 照常
-    在场）；与脊柱撞名时脊柱优先——脊柱是工具门的持有者，名字被盖等于丢门。"""
+    """外部服并进：extra_servers 原样进 --mcp-config（脊柱 server 照常在场）；
+    与脊柱撞名时脊柱优先——脊柱是工具门的持有者，名字被盖等于丢门。"""
     run_dir, store = run
     handle = spine.open_session(
         "analyst",

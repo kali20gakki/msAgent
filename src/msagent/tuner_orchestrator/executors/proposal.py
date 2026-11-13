@@ -162,27 +162,23 @@ def _card_pin_sighting(command: Any) -> str:
     return ""
 
 
-# ---------------------------------------------------------------- ATTRIBUTION
+# ---------------------------------------------------------------- G 派生（归因提案）
 
 
 def analyze(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
-    """把归因结论落成候选池，并落 G 步判断记录（v7 S3c）。
+    """把归因结论落成候选池，并落 G 步判断记录。
 
     入：``context.task.params`` 需含 ``scope``（分析哪些分布）、``candidates``
     （候选清单，每项需 ``op`` / ``source`` / ``score_pct``）、``non_operator``
     （瓶颈是否非算子类）、``rationale``（判读理由）、``expected_leverage_pct``
     （预计杠杆%）、``facts``（依赖事实）；支持 ``drill_down``、``round_no``。
     出：产物为 ``round-N/hotspots.json``（候选池）与 ``round-N/attribution_plan.json``
-    （G 步判断记录，S1-6 schema）。
+    （G 步判断记录，schema 校验）。
 
-    **候选池此前没有产出方，这是真机第一次走到执行器层查出来的。** 三个提案动作里
-    ``locate`` 与 ``select`` 都是**写回**候选池（前者补源码定位与 shape，后者标选中），
-    而没有任何动作创建它——于是从干净起点进 ATTRIBUTION 时两者都报"候选池不可读"，
-    而那正是真实流程的起点（第一轮进来时它当然不存在）。
-
-    前四次真机尝试都没暴露它：前三次没走到执行器层，第四次投了一份残缺产物——
-    **候选池存在（虽然键名不对），于是"不可读"这条路径被夹具绕过去了**。夹具不保真
-    不只是浪费一次调起，它还能掩盖缺陷。
+    **候选池由本动作创建**：``locate`` 与 ``select`` 都是**写回**候选池
+    （前者补源码定位与 shape，后者标选中），而没有建池动作时，从干净起点
+    进 G 派生两者只会报"候选池不可读"——而干净起点正是真实流程的起点
+    （第一轮进来时池子不存在）。
 
     职责分三步递进，与候选池的契约对齐（``source_path``/``shapes_topn`` 只对选中
     候选必填）：本动作建池（全 pending）→ ``locate`` 补定位 → ``select`` 标选中。
@@ -191,11 +187,11 @@ def analyze(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     ``source_path`` / ``shapes_topn`` / ``status``——否则一次重复提案会把 ``locate``
     与 ``select`` 已经做的工作清掉，而清掉不报错。
 
-    **判断记录（S3c）**：attribution_plan.json 从"分析范围审计件"升格为 G 步判断
-    记录——栈指纹由控制面组（:func:`distill.stack_fingerprint` 单源，「栈变了计划
-    就该重派生」的对账面）、候选由池镜像（op/source/score_pct），判断面三要素
+    **判断记录**：attribution_plan.json 是 G 步判断记录——栈指纹由控制面组
+    （:func:`distill.stack_fingerprint` 单源，「栈变了计划就该重派生」的对账面）、
+    候选由池镜像（op/source/score_pct），判断面三要素
     （rationale／expected_leverage_pct／facts）由提案方给。两份产物同提案原子落盘：
-    判断面缺件则整提案拒收（池也不写）——「判断不给理由等于没判断」是 S1-6
+    判断面缺件则整提案拒收（池也不写）——「判断不给理由等于没判断」是
     schema 的契约，不是本执行器的自由裁量。老 ``scope``/``drill_down`` 不丢档：
     逐条折进 ``facts`` 首部（它们本就是依赖事实）。
     """
@@ -262,7 +258,7 @@ def analyze(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
-    # G 步判断记录（S3c）：先组、先验——判断面缺件整提案拒收，池与计划同生共死
+    # G 步判断记录：先组、先验——判断面缺件整提案拒收，池与计划同生共死
     plan_path = _round_dir(deps, params) / "attribution_plan.json"
     facts: list[str] = []
     if params.get("scope"):
@@ -453,14 +449,14 @@ def select(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
-    # **AT-4 准入禁令的提案期镜像（真机 1.95 ATTRIBUTION round-2 实锤）。**
-    # 上一轮正式判死的算子被重选为 selected：select 写盘成功、任务 succeeded，
-    # 随后被 phase 门拦下转 next_candidate 自环——自环唯一的盘面效果是追加
-    # 历史条目，而 agent 已收工、无人换选，状态机 1.1s/tick 空转数百下
-    # （pingpong 熔断对自环豁免、idle 视迁移为进展、max-ticks 拦在千位）。
-    # 在写盘前拦下，与 source 单值门同一条道理：写盘后再由交接门拒，一轮
-    # 已经烧完。拒因与豁免读 freeze 同一个单源函数（env_or_build /
-    # below_threshold 可复活，其余判死不进本轮 selected）。
+    # **AT-4 准入禁令的提案期镜像。**上一轮正式判死的算子被重选为 selected：
+    # select 写盘成功、任务 succeeded，随后被 phase 门拦下转 next_candidate
+    # 自环——自环唯一的盘面效果是追加历史条目，而 agent 已收工、无人换选，
+    # 状态机可 1.1s/tick 空转数百下（pingpong 熔断对自环豁免、idle 视迁移
+    # 为进展、max-ticks 拦在千位）。在写盘前拦下，与 source 单值门同一条
+    # 道理：写盘后再由交接门拒，一轮已经烧完。拒因与豁免读 freeze 同一个
+    # 单源函数（env_or_build / below_threshold 可复活，其余判死不进本轮
+    # selected）。
     ban_reason = readmission_ban_reason(deps.run_dir, op)
     if ban_reason:
         return failed(
@@ -471,9 +467,8 @@ def select(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
-    # 定夺缺口在写盘前拦下：写盘后再由交接门拒，一轮已经烧完（attempt-1 的
-    # 真实形态：select 成功、selected 候选带着来源列表落盘，两发 attempt 之一
-    # 就死在这）。
+    # 定夺缺口在写盘前拦下：写盘后再由交接门拒，一轮已经烧完（不拦时的
+    # 形态：select 成功、selected 候选带着来源列表落盘，死在之后的交接门）。
     current = target.get("source")
     if source is None and not (
         isinstance(current, str) and current in schema.CANDIDATE_SOURCE_VALUES
@@ -872,11 +867,11 @@ def plan(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
     # **shape/dtype 修正通道。** 候选池里记录的 shapes_topn 是归因时落下的，而它可能
-    # 错——真机验出过：记录写着 bfloat16，而那个算子是整数计数（token id 与计数），
+    # 错——如记录写着 bfloat16，而那个算子是整数计数（token id 与计数），
     # 实际 dtype 是 int64。错的记录会被规划器原样塞进 op.baseline 的参数、冻进
     # scope.json，于是"基准实际用的 shape"与"记录锁定的 shape"不一致，正是不可比
-    # 对账的入口。修正走本动作而不是 attribution.locate：locate 的阶段 scope 只有
-    # ATTRIBUTION，而需要修正的时刻在调优中段；且"采集用例"本就是本动作的职责域。
+    # 对账的入口。修正走本动作而不是 attribution.locate：locate 的阶段 scope 只在
+    # 归因相位，而需要修正的时刻在调优中段；且"采集用例"本就是本动作的职责域。
     if params.get("shapes_topn") and not params.get("shapes_source"):
         return failed(
             "给了修正的 shape/dtype 清单但没说来源（shapes_source）——"

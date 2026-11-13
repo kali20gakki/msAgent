@@ -1,7 +1,6 @@
-"""调起契约（v7 S2d）：``propose(projection, spec) → Proposal``。
+"""调起契约：``propose(projection, spec) → Proposal``。
 
-开发计划 S2d 行文「两角色硬编码改契约实现」的验收面：analyst／operator 的
-会话装配从 ``Coordinator._invoke_agent`` 提出为
+analyst／operator 的会话装配从 ``Coordinator._invoke_agent`` 提出为
 :class:`~msagent.tuner_orchestrator.agents.proposer.SessionProposer`，脊柱保留
 门禁与记账。本文件钉三件事——
 
@@ -73,7 +72,7 @@ def test_propose_assembles_the_session_from_the_projection_and_spec(tmp_path):
 
     proposer = pr.SessionProposer(
         role="analyst",
-        phase=pm.ATTRIBUTION,
+        phase=pm.G_PLAN,
         round_no=1,
         run_dir=run_dir,
         store=store,
@@ -82,7 +81,7 @@ def test_propose_assembles_the_session_from_the_projection_and_spec(tmp_path):
         artifacts=None,
         runner=fake_runner,
     )
-    projection = project(run_dir, phase=pm.ATTRIBUTION, round_no=1, store=store)
+    projection = project(run_dir, phase=pm.G_PLAN, round_no=1, store=store)
     proposal = proposer.propose(projection, _spec(attempt=7))
 
     request = captured["request"]
@@ -92,7 +91,7 @@ def test_propose_assembles_the_session_from_the_projection_and_spec(tmp_path):
     assert request.deadline is None
     assert request.approval_policy == "approve"
     # 提示词渲染自投影（拉取式开卷）：会话不自带记忆，看到的一切来自这一份投影
-    assert "当前阶段：ATTRIBUTION" in request.prompt
+    assert "当前阶段：G_PLAN" in request.prompt
     # 工具面按 RoleSpec 声明装配：analyst 带分析沙箱、不带 run_test 触发器
     assert request.lab is not None
     assert request.tester is None
@@ -112,7 +111,7 @@ def test_both_roles_satisfy_the_same_contract(tmp_path):
         return reg.AgentOutcome(ok=True, turns=1)
 
     for role, phase in (
-        ("analyst", pm.ATTRIBUTION),
+        ("analyst", pm.G_PLAN),
         ("operator", pm.OPERATOR_TUNING),
     ):
         proposer = pr.SessionProposer(
@@ -150,7 +149,7 @@ def test_a_raising_runner_is_wrapped_into_a_failed_outcome(tmp_path):
 
     proposer = pr.SessionProposer(
         role="analyst",
-        phase=pm.ATTRIBUTION,
+        phase=pm.G_PLAN,
         round_no=1,
         run_dir=run_dir,
         store=store,
@@ -159,7 +158,7 @@ def test_a_raising_runner_is_wrapped_into_a_failed_outcome(tmp_path):
         artifacts=None,
         runner=bad_runner,
     )
-    projection = project(run_dir, phase=pm.ATTRIBUTION, round_no=1, store=store)
+    projection = project(run_dir, phase=pm.G_PLAN, round_no=1, store=store)
     proposal = proposer.propose(projection, _spec())
     assert proposal.outcome.ok is False
     assert "RuntimeError" in (proposal.outcome.error or "")

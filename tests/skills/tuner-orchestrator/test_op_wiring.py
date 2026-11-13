@@ -99,7 +99,7 @@ def seed(
     if tuning_result:
         _write(run_dir / "round-1" / "tuning" / "tuning_result.json", TUNING_RESULT)
         (tuning / "comparison.md").write_text("# delta\n", encoding="utf-8")
-    # 键控审查版（第六案 11-02 接线后 OT-8 判据只认它）：critic 执行器真实
+    # 键控审查版（OT-8 判据只认它）：critic 执行器真实
     # 落盘形态＝verdict/rationale 全文＋edit_round 键控；要走 REDEPLOY 的用例
     # 须摆本件（tuning_result 自写的 critic_verdict 只落 declared 键留档）
     if critic_verdict is not None:
@@ -113,9 +113,9 @@ def seed(
     baseline = run_dir / "baseline"
     baseline.mkdir(parents=True, exist_ok=True)
     (baseline / "serve.pid").write_text(str(os.getpid()), encoding="utf-8")
-    # 真机 resolved.json 的形态（用户在 e2e_config.yaml tuning 段配置、resolver
-    # 透传落盘）。OT-7 净收益门已裁撤（10-29 用户），该键已无判定方——照旧落盘
-    # 贴近真机形态，需要的用例可自行删掉它
+    # resolved.json 的形态（用户在 e2e_config.yaml tuning 段配置、resolver
+    # 透传落盘）。OT-7 净收益门已裁撤，该键已无判定方——照旧落盘贴近
+    # 真实形态，需要的用例可自行删掉它
     _write(
         baseline / "resolved.json",
         {"tuning": {"op_gain_threshold_pct": 5.0}},
@@ -206,8 +206,9 @@ def test_operator_tuning_is_mixed_not_handoff():
 
 
 def test_other_handoff_phases_stay_handoff():
-    """归因与回灌仍是纯交接——它们的产出就是产物本身，没有确定性子步骤要派。"""
-    assert pm.ATTRIBUTION in handlers.HANDOFF_PHASES
+    """蒸馏/派生与回灌仍是纯交接——它们的产出就是产物本身，没有确定性子步骤要派。"""
+    assert pm.F_DISTILL in handlers.HANDOFF_PHASES
+    assert pm.G_PLAN in handlers.HANDOFF_PHASES
     assert pm.REDEPLOY in handlers.HANDOFF_PHASES
 
 
@@ -224,7 +225,7 @@ PLAN_WITH_BENCH = {
 def test_baseline_waits_for_the_proposed_benchmark_command(tmp_path):
     """基准命令未提案时不派基线。
 
-    与采集、精度那两步同一条规则。真机验过漏掉它的后果：进 OPERATOR_TUNING 后
+    与采集、精度那两步同一条规则。漏掉它的后果：进 OPERATOR_TUNING 后
     op.baseline 连失败 4 次然后阻塞，而那 4 次**全都不可能成功**——agent 还没被
     调起提 op.plan，参数永远不会到。派一个必然失败的任务只是把它重复到失败上限。
     """
@@ -295,7 +296,7 @@ def test_collection_is_planned_once_args_are_proposed(tmp_path):
 
 
 def test_wrong_channel_collection_parks_instead_of_redispatching(tmp_path):
-    """错通道交付件停采不重派（真机 115 round 2 的现场，115 刀）。
+    """错通道交付件停采不重派。
 
     采集执行过、交付件在而缺 PipeUtilization*.csv（torch profiler 的默认
     五件套形态）：同一份 msopprof_args 再采还是同一套缺，重派只会把
@@ -344,7 +345,7 @@ def test_wrong_channel_collection_parks_instead_of_redispatching(tmp_path):
 
 
 def test_stale_collection_after_a_new_plan_redispatches(tmp_path):
-    """重提 plan 后旧交付件按纪元失效，重采照派（115 刀的回收半场）。
+    """重提 plan 后旧交付件按纪元失效，重采照派。
 
     agent 修通道重提 op.plan：新 plan.json 落地即改纪元，旧五件套不再顶
     present——子机器转入重采自环（OP_BASELINE→OP_BASELINE，RECOLLECT 记
@@ -390,7 +391,7 @@ def test_stale_collection_after_a_new_plan_redispatches(tmp_path):
 
 
 def test_operator_tuning_handoff_detail_names_the_real_wait(tmp_path):
-    """混合通道停泊文案渲染子机器此刻的等待项（#48，真机 1.95 serial 21）。
+    """混合通道停泊文案渲染子机器此刻的等待项。
 
     phase 层契约（tuning_result 九字段）只在子机器走到 ACCEPT/REJECT 时才是
     真实等待；中途停泊时渲染它，等于把现场指向一个要靠测量才能填的产物——
@@ -447,7 +448,7 @@ def test_operator_tuning_handoff_detail_keeps_the_terminal_contract(tmp_path):
         coordinator.close()
 
 
-# ------------------------------------------------- 停泊与推进的次序（#49）
+# ------------------------------------------------- 停泊与推进的次序
 
 
 class _PlanRunner:
@@ -456,8 +457,8 @@ class _PlanRunner:
     只在第一次调起时提案（并同步落配套的 PipeUtilization csv）：第二次调起
     是「走到真需要判断的等待位」的证据，它什么也不交——正好钉「无产物则
     诚实停泊」的下半场。四段收敛后 BOUND_ANALYSIS 撤走、bound 判读走会话
-    工具（⑥a），机器段等的第一条提案就是 op.plan——serial 21 现场
-    （bound_verdict）的新等价。
+    工具（⑥a），机器段等的第一条提案就是 op.plan（bound_verdict 等待位
+    的等价盘面）。
     """
 
     def __init__(self, run_dir: Path) -> None:
@@ -524,19 +525,18 @@ def _op_state_of(run_dir: Path) -> str:
 
 
 def test_post_agent_products_keep_the_run_alive_instead_of_parking(tmp_path):
-    """会话产物落盘的同 tick 不停泊（#49，真机 1.95 serial 21）。
+    """会话产物落盘的同 tick 不停泊。
 
-    serial 21 现场：agent 经通道提交提案，写盘任务在会话返回前已同步执行完；
-    tick 尾段只重判 phase 层——它按设计返回 None（子机器在迭代期）——于是
-    停泊退出，新落盘的产物永远没人再读。真机 r26/r27 用逐发 resume 换来了
-    推进（每发推一格再 park），证明产物无损、缺的只是停泊前没人再问一句
-    子机器。修法：MIXED 停泊门在调起前后各设一道闸——子机器还能走就放行
-    下一 tick，走到真需要判断的等待位再调起或停泊。
+    agent 经通道提交提案，写盘任务在会话返回前已同步执行完；tick 尾段只重判
+    phase 层——它按设计返回 None（子机器在迭代期）——于是停泊退出，新落盘
+    的产物没人再读，须逐发 resume 才能推进（每发推一格再 park）：产物无损、
+    缺的只是停泊前没人再问一句子机器。修法：MIXED 停泊门在调起前后各设一道
+    闸——子机器还能走就放行下一 tick，走到真需要判断的等待位再调起或停泊。
     """
     import os as _os
     import time as _time
 
-    # 错通道停留形态（真机 115 round 2 的等价现场）：msopprof 执行过、默认
+    # 错通道停留形态：msopprof 执行过、默认
     # 五件套在（有 csv 且新鲜），却没出 PipeUtilization*.csv——OT-3 真而
     # OT-3b 缺，decide 停留 None，等修正采集参数的新 plan。基线两锚点摆好。
     run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
@@ -559,7 +559,7 @@ def test_post_agent_products_keep_the_run_alive_instead_of_parking(tmp_path):
         # 不放行 → 调起。会话经通道重提 op.plan 并落 PipeUtilization csv
         # （写盘在会话返回前同步完）→ 重冻后四门全过（BASELINE_READY 可迁）
         # → 闸 2 放行不停泊。缺闸 2 时这里即停成 handoff：产物落了盘，要等
-        # 下一次 resume 才有人读——serial 21 的测量零派发即此形
+        # 下一次 resume 才有人读——缺闸 2 时测量即停死在零派发
         outcome = coordinator.tick()
         assert outcome.stop_reason is None
         assert (run_dir / "round-1" / "tuning" / OP / "plan.json").is_file()
@@ -573,12 +573,12 @@ def test_post_agent_products_keep_the_run_alive_instead_of_parking(tmp_path):
 
 
 def test_a_walking_machine_does_not_wake_the_agent(tmp_path):
-    """子机器还能走时调起分支不起会话（#49 的前半道闸）。
+    """子机器还能走时调起分支不起会话（停泊门的前半道闸）。
 
     采集交付件过期（重提 plan 改了纪元）而重采预算未用尽的盘面：子机器有
     RECOLLECT 自环可走、派发门被重试账顶住零派发——旧闸会在这种「无可派
     任务」的 tick 立刻调起一次会话，而子机器自己下一 tick 就能自环重派，
-    那一发纯属白烧（真机 r26 即此形：走一格就 park，额度却被 cap 记着）。
+    那一发纯属白烧（走一格就 park，额度却被 cap 记着）。
     闸在前：能走先走，走不动了再喊人。
     """
     import os as _os
@@ -619,7 +619,7 @@ def test_a_walking_machine_does_not_wake_the_agent(tmp_path):
 def test_baseline_ensures_the_service_before_dispatch(tmp_path):
     """服务不在时先派重启，不派必败的基准任务。
 
-    真机验出的形状：serve 两天前已 EngineDeadError 崩掉且无监听，而 op.baseline
+    现场形状：serve 两天前已 EngineDeadError 崩掉且无监听，而 op.baseline
     的基准命令打在它的端口上——没有这一步，解除阻塞后的第一个任务就是必败，
     且失败文案里看不出真因（正是 BASELINE 注释说的那件事在 OT 重演）。
     """
@@ -705,7 +705,7 @@ def _review_ready(run_dir: Path) -> None:
 
     不摆的话两份 result 缺失，规划器无从出对比报告——旧代码在这里落穿到
     停止准则（没对比也判停），那是把"量测还没齐"藏进了停止判定里。
-    真机 #1 起实测须带章（patch+edit 定指纹）：无章的读数按"未测到"处理，
+    实测须带章（patch+edit 定指纹）：无章的读数按"未测到"处理，
     "同轮重测换了结果文件"也就不再改变迭代状态——digest 键控测试靠它。
     """
     _baseline_done(run_dir)
@@ -722,11 +722,11 @@ def _review_ready(run_dir: Path) -> None:
 
 
 def _redirect_resubmitted(run_dir: Path) -> Path:
-    """摆 redirect 拨回后原样重提的盘面（result 族一体刀的真机形状）。
+    """摆 redirect 拨回后原样重提的盘面（result 族一体的形状）。
 
     前轮完整实测（标记件 perf.json＋result 计时件同落），redirect 开的新轮
-    同指纹重提、只落 patch.diff＋edit.json——读数半边靠标记件迁移顶账（第四
-    案刀），result 计时件物理在前轮。出：前轮 result 文件路径（迁移应指向它）。
+    同指纹重提、只落 patch.diff＋edit.json——读数半边靠标记件迁移顶账，
+    result 计时件物理在前轮。出：前轮 result 文件路径（迁移应指向它）。
     """
     _baseline_done(run_dir)
     tuning = run_dir / "round-1" / "tuning" / OP
@@ -746,8 +746,8 @@ def _redirect_resubmitted(run_dir: Path) -> Path:
     carried = round1 / "round1_event_20261021T020000Z.json"
     _write(carried, {"op": OP, "variant": "round1", "kernel_avg_us": 30.1})
     # redirect 开的新轮：同 diff 原样重提，读数留在前轮（处方不要求重测）。
-    # edit.json 带 ``duplicate_exempted`` 豁免章——重复门放行重提时落（刀3
-    # 迁移判准的锚）：静态历史事实，复审覆写 critic.json 抹不掉它
+    # edit.json 带 ``duplicate_exempted`` 豁免章——重复门放行重提时落
+    # （迁移判准的锚）：静态历史事实，复审覆写 critic.json 抹不掉它
     round2 = tuning / "rounds" / "2"
     round2.mkdir(parents=True, exist_ok=True)
     (round2 / "patch.diff").write_text("diff --git a/x b/x\n", encoding="utf-8")
@@ -792,8 +792,8 @@ def _seed_failed(
     出：task_id（已置 failed 的任务行）。
 
     失败行带 ``error_class``（任务表列）——量具连败计数读的就是它，不翻事件流；
-    ``error`` 是任务表 ``error`` 列——量具自爆窗的尾行渲染读它（#51）。
-    ``metrics`` 落 ``metrics_json`` 列（净树门拒收章 #57 走这里：``dirty_tree``/
+    ``error`` 是任务表 ``error`` 列——量具自爆窗的尾行渲染读它。
+    ``metrics`` 落 ``metrics_json`` 列（净树门拒收章走这里：``dirty_tree``/
     ``dirty_modified``，``om.gate_failure_state`` 读它）。
     """
     task_id = f"r001-{kind}-{len(store.tasks_by_round(1)) + 1:04d}"
@@ -849,7 +849,7 @@ def test_existing_tuning_result_suppresses_all_planning(tmp_path):
 def test_valid_tuning_result_still_advances_the_phase(tmp_path):
     """人工给的合规回传产物仍能让阶段放行——阶段级契约未变。
 
-    OT-7 净收益门已裁撤（10-29 用户）：门槛三键不再产出，配置在不在都不再
+    OT-7 净收益门已裁撤：门槛三键不再产出，配置在不在都不再
     拦收口（此前「只有门槛读不到时才拦」的收紧刀随门退役）。
     """
     run_dir = seed(tmp_path, tuning_result=True)
@@ -868,9 +868,9 @@ def test_valid_tuning_result_still_advances_the_phase(tmp_path):
 
 
 def test_in_progress_tuning_result_does_not_stop_planning(tmp_path):
-    """converged=false 的中间态收口产物不拦派发——解两头的死锁（真机 #46）。
+    """converged=false 的中间态收口产物不拦派发——解两头的死锁。
 
-    serial 19 合格交卷（converged=false 据实）反成死锁源：派发门 present 即
+    合格交卷（converged=false 据实）反成死锁源：派发门 present 即
     零派发，出口谓词见 converged=false 判"仍在迭代"不放行——两头夹死，每
     tick 只能空调起 agent，口径重置后的流水（基线→采集→…）永远走不动。
     """
@@ -886,8 +886,8 @@ def test_in_progress_tuning_result_does_not_stop_planning(tmp_path):
     )
     coordinator = coordinator_for(run_dir)
     try:
-        # 合规交卷已过登记（serial 6 自纠后的形态：SUBMIT_RESULT 申报落事件流）
-        # ——A 案后 present＝写盘∧登记，纯直写未登记的 serial 5 形态另有用例钉
+        # 合规交卷已过登记（SUBMIT_RESULT 申报落事件流）——present＝写盘∧
+        # 登记，纯直写未登记的形态另有用例钉
         coordinator.store.append_event(
             "intent_product_submitted",
             {
@@ -918,13 +918,12 @@ def test_in_progress_tuning_result_does_not_stop_planning(tmp_path):
 
 
 def test_unregistered_tuning_result_reads_as_absent_serial5(tmp_path):
-    """直写盘未登记＝serial 5 实锤形态（A 案的靶面）：present False→机器视角
-    「仍在迭代」，与产物不在盘同形——流水照派（口径重置后基线是第一步）、
-    不 BLOCKED 不死锁；反馈环稍后自会召 agent 补登记（serial 6 自愈实证的
-    闭环形态）。已登记对照面＝正上方的 in_progress 用例。"""
+    """直写盘未登记：present False→机器视角「仍在迭代」，与产物不在盘同形
+    ——流水照派（口径重置后基线是第一步）、不 BLOCKED 不死锁；反馈环稍后
+    自会召 agent 补登记。已登记对照面＝正上方的 in_progress 用例。"""
     run_dir = seed(tmp_path, op_state=om.OP_BASELINE, plan=PLAN_WITH_BENCH)
     _write_scope(run_dir)
-    # serial 5：写盘即收工，intents 里没有 SUBMIT_RESULT——事件流零登记
+    # 写盘即收工，intents 里没有 SUBMIT_RESULT——事件流零登记
     _write(
         run_dir / "round-1" / "tuning" / "tuning_result.json",
         {**TUNING_RESULT, "converged": False, "declared_negative": False},
@@ -953,7 +952,7 @@ def test_unregistered_tuning_result_reads_as_absent_serial5(tmp_path):
 
 def test_unregistered_negative_result_does_not_close_round(tmp_path):
     """收口侧的登记维度（⑥e 收口 _concluded 的另一半）：REJECT 终态×负收益
-    如实申报，但产物未经登记（serial 5 直写盘形态）→ 判弃不收口，轮不换——
+    如实申报，但产物未经登记（直写盘形态）→ 判弃不收口，轮不换——
     「交卷＝写盘＋登记」，直写盘的结论进不了收口门。已登记对照面＝
     test_coordinator 的 test_declared_negative_close_carries_candidates_too
     （补登记后同形态即收口结转）。"""
@@ -970,15 +969,15 @@ def test_unregistered_negative_result_does_not_close_round(tmp_path):
         inputs = coordinator._freeze(pm.OPERATOR_TUNING, 1)  # noqa: SLF001
         assert inputs["tuning_result_present"] is False
         assert inputs["op_state"] == om.REJECT
-        # 无登记维度时这里会走 REJECT_DECLARED_NEGATIVE 收口换轮——A 案后
-        # 直写盘被挡在收口门外（反馈环教登记，serial 6 闭环）
+        # 无登记维度时这里会走 REJECT_DECLARED_NEGATIVE 收口换轮——
+        # 直写盘被挡在收口门外（反馈环教登记自纠）
         assert decide_next_phase(inputs) is None
     finally:
         coordinator.close()
 
 
 def test_schema_rejected_tuning_result_still_suppresses_planning(tmp_path):
-    """schema 拒收的产物仍零派发——三连拒的正交设计不动（真机 1.95 attempt 1-3）。
+    """schema 拒收的产物仍零派发——三连拒的正交设计不动。
 
     产物错误的正确出口是 handoff 反馈环自纠重写；掺新任务进来混跑，会把
     「等 agent 改产物」变成「等一个没人要的新测量」。
@@ -995,7 +994,7 @@ def test_schema_rejected_tuning_result_still_suppresses_planning(tmp_path):
     try:
         # 三连拒是「提交了但写得不对」的反馈环形态——产物已过登记（SUBMIT_RESULT
         # 申报落事件流），schema 错误由反馈环教 agent 改。未登记的直写盘另有
-        # serial 5 用例钉（present False、不抑制）
+        # 用例钉（present False、不抑制）
         coordinator.store.append_event(
             "intent_product_submitted",
             {
@@ -1025,7 +1024,7 @@ def test_schema_rejected_tuning_result_still_suppresses_planning(tmp_path):
 
 
 def test_missing_threshold_config_no_longer_blocks(tmp_path):
-    """OT-7 撤门（10-29 用户）：门槛配置缺失不再 BLOCKED——门没了，配置在
+    """OT-7 撤门：门槛配置缺失不再 BLOCKED——门没了，配置在
     不在都不影响收口判定。
 
     此前 resolved.json 缺失时 BLOCKED_MISSING_INPUT 报缺（不兜 0 的收紧刀）；
@@ -1078,9 +1077,9 @@ def test_planner_whitelist_is_not_empty_and_is_explicit(tmp_path):
     """
     assert _OP_PLANNER_KEYS
     # critic.json 在场时 freeze_op_inputs 才落条件键 critic_verdict（键控版，
-    # op_machine 的 critic 段）——第六案接线（11-02）后该键进白名单，空现场
+    # op_machine 的 critic 段）——该键进白名单，空现场
     # 跑 native 取不到条件键。edit_round=0 与现场盘上的键控轮对上。
-    # perf_measured 同族条件键（收口侧守卫 11-04 批进白名单）：同指纹 perf 章
+    # perf_measured 同族条件键：同指纹 perf 章
     # 在场才落——现场造齐三章（patch.diff/edit.json/perf.json 抄同一指纹）
     tuning = tmp_path / "tuning"
     tuning.mkdir(parents=True)
@@ -1190,7 +1189,7 @@ def test_substate_advance_writes_an_event(tmp_path):
 def test_new_collect_args_reset_the_retry_budget(tmp_path):
     """新一份采集参数落地即重置重采计数——旧参数烧掉的预算不顶死新参数的。
 
-    真机死法：拒字典形态的那版代码使 agent 重提期间重采计数照样自增（假成功
+    死法：拒字典形态的那版代码使 agent 重提期间重采计数照样自增（假成功
     行在 completed 里，机器按"采集失败"处理），新计划到手时预算已烧光，采集
     一次都没派出去整候选就被拒。
     """
@@ -1226,7 +1225,7 @@ def test_new_collect_args_reset_the_retry_budget(tmp_path):
 def test_msopprof_gate_ignores_stale_success_rows_from_old_code(tmp_path):
     """假成功 + 复用的存量行（全部旧代码判的）不顶死新代码的重试门。
 
-    真机上正是这四行把门关死的：count=4 对上限 2，重采预算怎么加都轮不到
+    正是这四行把门关死的：count=4 对上限 2，重采预算怎么加都轮不到
     派发。修复后门只数当前代码分界点之后的成功。四段收敛后基线与采集同段
     （OP_BASELINE），基线盘面在即门可达。
     """
@@ -1269,12 +1268,12 @@ def test_msopprof_gate_ignores_stale_success_rows_from_old_code(tmp_path):
         coordinator.close()
 
 
-# ------------------------------------------------- 显式收益目标进停止判据（#4）
+# ------------------------------------------------- 显式收益目标进停止判据
 
 
 def test_op_facts_carry_the_run_goal_into_the_stop_state(tmp_path):
     """run 级 target_gain_pct（--goal）经冻结进 op_iteration_state——停止准则
-    的达标线随用户目标走，不再恒按噪声带（真机账 #4）。
+    的达标线随用户目标走，不再恒按噪声带。
 
     消费方是随包分发的 stop_condition_eval.py：goal_pct 非 None 时达标线取
     abs(goal_pct) 而非噪声带。缺省 --goal 5.0 与噪声带同值，数值上不动现状；
@@ -1352,7 +1351,7 @@ def _write_scope(run_dir: Path, **caliber) -> None:
 def test_a_changed_caliber_reopens_the_baseline(tmp_path):
     """提案换了基准口径即拨回 OP_BASELINE 重测——旧基线是错的量尺。
 
-    真机翻的车：基线冻的是 E2E 吞吐（越大越好），收益却按耗时判，符号整个颠倒，
+    反例：基线冻的是 E2E 吞吐（越大越好），收益却按耗时判，符号整个颠倒，
     +8.1% 的噪声带被当成了收益空间。``done("op.baseline")`` 只知道"成功过"，
     不知道那份成功量的是什么口径；口径记录在 scope.json，拿它对 plan 即可。
     """
@@ -1503,7 +1502,7 @@ def test_a_stale_baseline_is_remeasured_even_after_a_success(tmp_path):
 def test_a_missing_scope_with_a_plan_reopens_the_baseline(tmp_path):
     """有提案口径而无 scope 同样判过期——半写清障后的恢复路径。
 
-    真机 op.baseline-0056 半写（新口径 scope 先落、result_saver 失败）之后，恢复
+    op.baseline 半写（新口径 scope 先落、result_saver 失败）之后，恢复
     手术把那份 scope 归了档：plan 在而 scope 不在。此前的 ``scope is not None``
     守卫把这种状态当"无从比较"放过——stale 不置位，已进 OP_PROFILE 的机器拨
     不回来，带着旧口径的基线读数继续走（E2E 读数当 µs 比，对比出假收益）。
@@ -1529,7 +1528,7 @@ def test_a_missing_scope_with_a_plan_reopens_the_baseline(tmp_path):
 def test_a_caliber_reset_leaves_an_audit_event(tmp_path):
     """口径拨回经事件落盘——迁移表里的边有 op_decision，这条外来失效边也该有名字。
 
-    真机 f3ed33d 恢复时 OP_PROFILE→OP_BASELINE 静默发生（只改状态文件），审计
+    状态恢复时 OP_PROFILE→OP_BASELINE 曾静默发生（只改状态文件），审计
     只能靠对照 op-r1.json 的写入时间线倒推。
     """
     run_dir = seed(tmp_path, op_state=om.CANDIDATE_EDIT, plan=PLAN_WITH_BENCH)
@@ -1651,7 +1650,7 @@ def test_baseline_dispatch_carries_the_timing_direction(tmp_path):
 def test_baseline_dispatch_takes_the_planned_soc_when_config_has_none(tmp_path):
     """配置没配 soc 时派发参数取 plan 落盘的值——双源的 plan 一侧真的通。
 
-    真机 27B：提案带了 soc 而 plan 落库剥掉它，resolved 与 plan 双源皆空，
+    提案带了 soc 而 plan 落库剥掉它，resolved 与 plan 双源皆空，
     op.baseline 拒收又调 agent 重提（再剥），三个 attempt 会话空转。配置侧
     优先一并在本测试钉住——提案只是配置缺时的兜底，不是另一票。
     """
@@ -1928,7 +1927,7 @@ def _refuse_the_plan(
 def test_a_refused_plan_stops_redispatching_the_baseline(tmp_path):
     """plan 被执行器拒收时停派——重派只会重复同一个失败。
 
-    真机形状：卡钉门拦下基准任务，四连败熔断，每次 --unblock 再烧一次失败，
+    现场形状：卡钉门拦下基准任务，四连败熔断，每次 --unblock 再烧一次失败，
     而 agent 侧 denied: 0——执行器拒收走任务失败行，唯一的反馈通道
     （failed_proposals）又只收提案路由出来的任务。停派后混合通道把"派不出
     任务"当"在等一个判断"调起 agent，拒收原因经"在等什么"到它手上。
@@ -2091,9 +2090,9 @@ class FakeGitScripts(FakeScripts):
 def test_a_caliber_reset_reverts_the_edit_and_archives_rounds(tmp_path):
     """拨回先回退编辑现场再归档旧轮次——两颗都会把新基线判成假 no-gain 的雷。
 
-    ①树=M 时重测基线量的是 edited vs edited，delta≈0（真机 a15 的教训，当时靠
-    人工手术回退）；②旧 rounds/1/patch.diff 会在 CANDIDATE_EDIT 被不等新提案
-    直接消费，而树已回退、patch 实际未应用。回退按 op.edit 落盘的记录来：
+    ①树=M 时重测基线量的是 edited vs edited，delta≈0；②旧 rounds/1/patch.diff
+    会在 CANDIDATE_EDIT 被不等新提案直接消费，而树已回退、patch 实际未应用。
+    回退按 op.edit 落盘的记录来：
     已跟踪改动过 checkout，新建文件按名单逐个删。
     """
     tree = tmp_path / "vllm-ascend"
@@ -2165,7 +2164,7 @@ def test_a_reset_without_a_pending_edit_touches_nothing(tmp_path):
 
 
 def test_a_reject_decision_reverts_the_candidate_edit(tmp_path):
-    """REJECT 弃候选前先把编辑现场收拾干净（真机 #28d 同源）。
+    """REJECT 弃候选前先把编辑现场收拾干净。
 
     审查结论 reject 只改子状态走向，此前**没人执行"rollback"**：REJECT 转次
     候选后树还挂着本候选的改动，下一个候选的基线量的是脏树，会被"基线必须量
@@ -2462,7 +2461,7 @@ def test_a_failed_reverse_apply_keeps_the_inflight_marker(tmp_path):
 
 # ------------------------------------------------- 完成记录的纪元键控
 #
-# b24d4d3 真机卡死的根因：完成记录（任务表 succeeded 行）与产物脱钩。口径拨回
+# 根因：完成记录（任务表 succeeded 行）与产物脱钩。口径拨回
 # 把旧 rounds/ 归档后，成功记录还在、产物已挪走。四段收敛（①①④）后测量收进
 # 会话 run_test，机器不再派 op.accuracy/op.perf——记录背书不顶门的语义由
 # freeze 层的指纹对账（accuracy_reading_state/perf_measured_for）与提交门
@@ -2473,8 +2472,8 @@ def test_a_failed_reverse_apply_keeps_the_inflight_marker(tmp_path):
 def test_a_stale_stamp_reopens_the_measurement_gate(tmp_path):
     """同轮再次落盘编辑后，旧实测的章对不上——读数键缺席＝未测过，须重测。
 
-    真机 #1（r22 round 2）：实测发生在 a26、冻结时盘上是 a29，旧代码把 a26 的
-    数安在 a29 头上。指纹对账后这种盘面不再算"测过了"——会话内重测自愈，新
+    实测落在旧章、冻结时盘上已换新章：旧代码把旧章的数安在新章头上。指纹
+    对账后这种盘面不再算"测过了"——会话内重测自愈，新
     读数盖上新章才把门关上（消费方：``_candidate_edit`` 的 OT-6 树绑定与提交门
     四检查，同取数口 ``accuracy_reading_state``）。
     """
@@ -2506,14 +2505,14 @@ def test_a_stale_stamp_reopens_the_measurement_gate(tmp_path):
 
 
 def test_a_redirect_carries_the_prior_rounds_readings_into_the_freeze(tmp_path):
-    """redirect 开新轮后，前轮同指纹读数迁移顶 freeze 的账（第四案刀）。
+    """redirect 开新轮后，前轮同指纹读数迁移顶 freeze 的账。
 
-    真机 27B r002（11-02 op.edit-0016）：redirect 拨回开新轮、处方只要求补
+    redirect 拨回开新轮、处方只要求补
     口径材料重审，轮目录翻页后读数半边只认当轮章＝同一份实测判成「没测过」，
     3-strike 烧尽退回人工。迁移落共享取数口（``accuracy_reading_state``/
     ``perf_record_for``），freeze 与提交门构造性同判；速度数字跟着记录走
     （迁移场景当轮目录没有 perf.json，逐键另读会把数字读丢）。判准锚当轮
-    edit.json 的 ``duplicate_exempted`` 豁免章（刀3）：章是重复门放行时落的
+    edit.json 的 ``duplicate_exempted`` 豁免章：章是重复门放行时落的
     历史事实，复审覆写 critic.json（approve/advise）也抹不掉它；重提未经
     豁免放行（章缺席）＝没有迁移，读数键缺席＝当轮真没测过。
     """
@@ -2561,9 +2560,9 @@ def test_a_redirect_carries_the_prior_rounds_readings_into_the_freeze(tmp_path):
 
 
 def test_a_suite_error_record_is_marked_invalid_not_failed(tmp_path):
-    """撞声明码的在盘旧记录判无效——不落 accuracy_pass，落 suite_error 标记（#50）。
+    """撞声明码的在盘旧记录判无效——不落 accuracy_pass，落 suite_error 标记。
 
-    真机 1.95 r27 的解锁弧：旧口径把套件自爆（exit 3）记成
+    解锁弧：旧口径把套件自爆（exit 3）记成
     ``accuracy_pass=false`` 的业务结论，烧掉一轮 edit_round、逼换机制，
     而九用例零跑成、机制从未被测过。plan 补声明
     ``accuracy_suite_error_codes=[3]`` 后，同一份在盘记录按「测量无效」
@@ -2695,8 +2694,8 @@ def test_plan_codes_override_the_config_fallback(tmp_path):
 def test_the_delta_report_is_rekeyed_when_the_measured_result_changes(tmp_path):
     """复测换了结果文件（翻轮或同轮重测），旧对比报告记录对不上即重出。
 
-    多轮编辑是 MAX_EDIT_ROUNDS 的主路径（帽缺省不设、显式设整数才兜，11-07
-    候裁②）：第二轮起若旧记录仍顶门，机器会拿第一轮的 comparison 判第二轮的
+    多轮编辑是 MAX_EDIT_ROUNDS 的主路径（帽缺省不设、显式设整数才兜）：
+    第二轮起若旧记录仍顶门，机器会拿第一轮的 comparison 判第二轮的
     收益。
     """
     run_dir = seed(tmp_path, op_state=om.CRITIC_GATE, plan=PLAN_WITH_BENCH)
@@ -2808,10 +2807,10 @@ def test_a_critic_record_without_its_artifact_does_not_hold_the_gate(tmp_path):
 
 
 def test_two_gauge_failures_open_a_window_instead_of_burning_the_candidate(tmp_path):
-    """同一量具身份两连败开窗停派——量具自爆不记成候选判决（#51）。
+    """同一量具身份两连败开窗停派——量具自爆不记成候选判决。
 
-    真机 115 r30 实锤：agent 写的基准脚本一行 kDouble bug 两连败，烧掉
-    11.5% 头号候选；可基线跑在拨回后的干净参考树上，对候选机制证据量为零。
+    agent 写的基准脚本一行 kDouble bug 两连败即烧掉
+    头号候选；而基线跑在拨回后的干净参考树上，对候选机制证据量为零。
     现在两连败先开窗：停派等修量具（``pending_proposal`` 同源渲染尾行与
     修法），候选不烧、轮次不动；审计事件 ``op_bench_broken`` 按身份×败次
     去重留名。
@@ -2933,7 +2932,7 @@ def test_four_same_gauge_failures_reject_and_a_new_plan_clears_the_account(tmp_p
 def test_a_gauge_file_fix_clears_the_window_without_re_proposing(tmp_path):
     """声明了 benchmark_files 时修脚本即换身份——不用重提 op.plan，下一 tick 自动重派。
 
-    这是量具文件声明的核心价值（真机 kDouble 现场）：修复发生在脚本文件里，
+    这是量具文件声明的核心价值：修复发生在脚本文件里，
     命令与 plan 都不用动；指纹一变窗即自动解除，重派的任务带着新身份章。
     """
     plan = {**PLAN_WITH_BENCH, "benchmark_files": ["gauge.py"]}
@@ -2996,7 +2995,7 @@ def test_pre_knife_failure_rows_do_not_match_any_gauge(tmp_path):
 
 
 def test_the_taught_product_escape_exits_the_window(tmp_path):
-    """窗开着的量具坏死候选走教的产物门换次候选（#51）。
+    """窗开着的量具坏死候选走教的产物门换次候选。
 
     窗停派后计数器按构造到不了 4，量具真修不好时不能让候选在窗里永远等——
     开窗文案教的出口是 tuning_result（build_failed=true，阶段谓词在
@@ -3035,7 +3034,7 @@ def test_the_taught_product_escape_exits_the_window(tmp_path):
             },
         )
         coordinator.tick()
-        assert coordinator.machine.phase == pm.ATTRIBUTION
+        assert coordinator.machine.phase == pm.F_DISTILL
         assert coordinator.machine.round_no == 2
         carried = json.loads(
             (run_dir / "round-2" / "hotspots.json").read_text(encoding="utf-8")
@@ -3048,11 +3047,10 @@ def test_the_taught_product_escape_exits_the_window(tmp_path):
 
 
 def test_env_or_build_rejection_carries_the_failure_tail_to_the_next_round(tmp_path):
-    """env_or_build 弃掉的候选把基准失败末行随池结转（#51）。
+    """env_or_build 弃掉的候选把基准失败末行随池结转。
 
-    真机 AT round-3 实测：kDouble 标签就躺在归因会话读过的池条目里，分析
-    照套软闸收工、零语义追究——证据不在渲染面＝不存在。结转条目带上
-    ``reject_detail``（末行），下一轮归因会话的复活判断才有据可依。
+    结转条目带上 ``reject_detail``（末行）——失败原因若不随池进入下一轮的
+    渲染面，复活判断就无据可依。
 
     全弧两跳：机器侧 REJECT 是「写产物」的交接信号（pending 终态分支→
     SUBMIT_RESULT 指引），阶段出口认产物门（``op_build_failed``）——tuning_
@@ -3097,7 +3095,7 @@ def test_env_or_build_rejection_carries_the_failure_tail_to_the_next_round(tmp_p
             },
         )
         coordinator.tick()
-        assert coordinator.machine.phase == pm.ATTRIBUTION
+        assert coordinator.machine.phase == pm.F_DISTILL
         assert coordinator.machine.round_no == 2
         carried = json.loads(
             (run_dir / "round-2" / "hotspots.json").read_text(encoding="utf-8")
@@ -3110,7 +3108,7 @@ def test_env_or_build_rejection_carries_the_failure_tail_to_the_next_round(tmp_p
         coordinator.close()
 
 
-# ------------------------------------------------- 净树门拒收窗（#57）
+# ------------------------------------------------- 净树门拒收窗
 
 
 class _GateFace:
@@ -3140,7 +3138,7 @@ def _gate_run(
 ) -> tuple[Path, Coordinator, Path, _GateFace]:
     """出：摆好净树门用例盘面的 ``(run_dir, coordinator, tree, face)``。
 
-    真机 11-08 115 run B 实锤的形态：跨 run 的 csrc 编辑遗留把工作树弄脏，
+    现场形态：跨 run 的 csrc 编辑遗留把工作树弄脏，
     ``op.baseline`` 量前验树拒收（environment 类），落一行带章的失败行。
     resolved 里配主树使 ``editable_trees`` 真码可发现；``pt.tree_status`` 换假面。
     """
@@ -3160,9 +3158,9 @@ def _gate_run(
 def test_gate_refusal_opens_the_window_on_first_strike_and_holds_dispatch(
     tmp_path, monkeypatch
 ):
-    """environment 类门拒绝一败即开窗停派等回退——此前它进不了任何窗（#57）。
+    """environment 类门拒绝一败即开窗停派等回退——此前它进不了任何窗。
 
-    真机 115 run B 实锤：170606 退役 run 的 csrc 编辑遗留跨 run 堵门，三连拒
+    退役 run 的 csrc 编辑遗留跨 run 堵门，三连拒
     直落熔断——bench 窗只数 build 类，environment 类的拒收哪都去不了，
     ``--unblock`` 只清计数、门条件是树面事实必然再熔断，「回退」这件事在
     agent 环结构性不可达。窗的键是现场而非败次：确定性失败一败即具备停派
@@ -3260,7 +3258,7 @@ def test_gate_window_follows_the_live_tree_and_reopens_on_a_new_refusal(
 def test_pre_knife_environment_failures_do_not_open_the_window(tmp_path, monkeypatch):
     """装刀前的 environment 失败行无章不入账——装机后干净起账（与量具窗同纪律）。
 
-    真机 run B 的三连拒正是无章形态（拒收只留文案）：新代码按新账重走，复测
+    三连拒正是无章形态（拒收只留文案）：新代码按新账重走，复测
     再拒才落章开窗。
     """
     _run_dir, coordinator, _tree, _face = _gate_run(
@@ -3285,14 +3283,14 @@ def test_pre_knife_environment_failures_do_not_open_the_window(tmp_path, monkeyp
         coordinator.close()
 
 
-# ------------------------------------------------- 采集通道自爆窗（#53）
+# ------------------------------------------------- 采集通道自爆窗
 
 
 def test_two_prof_failures_open_a_window_instead_of_blind_redispatch(tmp_path):
-    """同一采集身份两连败开窗停派——r004 证伪的盲重派路径不再烧到 kind 熔断。
+    """同一采集身份两连败开窗停派——盲重派路径不再烧到 kind 熔断。
 
-    真机 r003/r004 实锤：msopprof 空交付件（EE1003 卡号越界，msprof 吞子进程
-    崩溃照退 0）三连败 kind 熔断，全 tick 零 agent 事件——#52 把尾行埋进渲染
+    msopprof 空交付件（EE1003 卡号越界，msprof 吞子进程
+    崩溃照退 0）三连败 kind 熔断，全 tick 零 agent 事件——尾行埋进渲染
     面却无消费者。现在同 plan 两连败先开窗：停派（``pending_proposal`` 同源
     渲染尾行与修法），RECOLLECT 自环不再烧重采预算；审计事件
     ``op_prof_broken`` 按身份×败次去重留名。
@@ -3346,10 +3344,10 @@ def test_two_prof_failures_open_a_window_instead_of_blind_redispatch(tmp_path):
 
 
 def test_prof_window_parks_even_when_msopprof_never_succeeded(tmp_path):
-    """r004 精确形态：零成功记录的空交付件连败同样开窗停泊（#53）。
+    """零成功记录的空交付件连败同样开窗停泊。
 
     completed_kinds 只数成功行，从未采成的现场 decide 停在「尚未采集」——
-    r004 的盲重派正是从这里出发的（pending 旧版无窗渲染，派发门放行）。
+    盲重派正是从这里出发的（pending 旧版无窗渲染，派发门放行）。
     窗键控在冻结侧，与 completed_kinds 无关：零成功两连败一样窗开、一样
     停派、等待项一样递到 agent 面前。
     """
@@ -3412,10 +3410,10 @@ def test_a_single_prof_failure_still_gets_one_recollect(tmp_path):
 
 
 def test_a_re_proposed_plan_clears_the_prof_account_and_redispatches_stamped(tmp_path):
-    """重提 plan（内容一变）即换采集身份：窗关、账清、重派带新章（#53）。
+    """重提 plan（内容一变）即换采集身份：窗关、账清、重派带新章。
 
     身份是 plan 全文摘要单键（msopprof_args 全在 plan 里，无独立量具文件
-    要指纹）：r005 手改实证——命令串删一个卡号前缀即新纪元。修好的新 plan
+    要指纹）：命令串删一个卡号前缀即新纪元。修好的新 plan
     落地后窗自动解除，重派的任务带新身份章起账。
     """
     run_dir = seed(
@@ -3530,10 +3528,10 @@ def test_a_lost_baseline_reading_dials_back_to_remeasure_without_touching_the_ed
 
 
 def test_a_drifted_remeasure_archives_rounds_and_reverts_the_edit(tmp_path):
-    """2b 基线漂移防御（10-30 晚拍板）：同口径重采对不上 ±5% → 拨回重验。
+    """2b 基线漂移防御：同口径重采对不上 ±5% → 拨回重验。
 
     ``_reset_on_baseline_loss`` 的「只重测、轮次不动」让旧轮 delta 静默换分母
-    ——跨态除法（1.95 r004：重采 729.288 vs 消费过的 630.674，+15.6% 分母
+    ——跨态除法（重采 729.288 vs 消费过的 630.674，+15.6% 分母
     虚高，+21.555% 的账悬空）。漂移拨回沿用口径拨回的破坏性处置＝重验制：
     回退编辑、归档旧轮、edit_round 归 1——旧读数不对新尺入账，agent 在新尺
     下重走编辑轮；跨态除法结构上无从发生（归档后旧 after_us 不在场）。
@@ -3750,10 +3748,10 @@ def test_a_lost_round_measurement_dials_back_to_a_new_edit(tmp_path):
 
 
 def test_a_redirect_resubmit_does_not_oscillate_back_to_edit(tmp_path):
-    """redirect 后原样重提进 CG：读数经迁移判「在」——loss_reset 不拨回（result 族一体刀）。
+    """redirect 后原样重提进 CG：读数经迁移判「在」——loss_reset 不拨回（result 族一体）。
 
-    真机 27B Transpose round-3（11-02）：redirect 重提 rounds/2/ 只有
-    patch.diff＋edit.json，读数标记件靠迁移顶账（第四案刀）、result 计时件
+    redirect 重提 rounds/2/ 只有
+    patch.diff＋edit.json，读数标记件靠迁移顶账、result 计时件
     物理缺——``_reset_on_edit_loss`` 把 CG 拨回 CE、CE 判 patch_present 又升
     CG，1:1 互搏成 op_edit_loss_reset 自旋（1400+ 事件、零 LLM）。当轮
     result 缺时按迁移判准认前轮：判据不是「盘上有当轮 result」而是「前轮
@@ -3780,9 +3778,9 @@ def test_a_redirect_resubmit_does_not_oscillate_back_to_edit(tmp_path):
 
 @pytest.mark.parametrize("verdict", ["approve", "advise"])
 def test_a_review_overwrite_does_not_erase_the_carry(tmp_path, verdict):
-    """刀3 镜像复现钉：复审覆写 critic.json 抹不掉迁移凭证——两种放行形态都钉。
+    """镜像复现钉：复审覆写 critic.json 抹不掉迁移凭证——两种放行形态都钉。
 
-    真机 27B Transpose round-3 resume22（11-02 停报原样）：redirect 重提
+    redirect 重提
     rounds/2/ 落 patch.diff＋edit.json（豁免章在），复审跑完落盘 verdict 被
     覆写成 approve／advise（四值枚举设计内，advise＝实质放行）——旧锚读
     critic.json 现行 verdict，判准证据被这一步合法抹掉：
@@ -3880,7 +3878,7 @@ def test_a_wholesale_round_loss_still_dials_back_under_redirect(tmp_path):
 def test_a_resubmission_without_the_exemption_stamp_does_not_carry(tmp_path):
     """守卫：当轮 edit.json 无豁免章就没有迁移——章＝门放行过的凭证。
 
-    刀3 换锚的判准面：豁免章由重复门放行 redirect 重提时落，章缺席＝提交门
+    换锚的判准面：豁免章由重复门放行 redirect 重提时落，章缺席＝提交门
     没放行过这次重提（非 redirect 的同 diff 重提被它拦在提交前；这里如实摆
     出章缺席的旁路盘面——归档残留/人工摆盘）。旧锚看 critic.json 现行
     verdict，redirect 在案即认；新锚看章，没放行就没章、没章就没迁移

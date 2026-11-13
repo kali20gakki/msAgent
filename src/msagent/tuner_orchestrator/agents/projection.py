@@ -222,15 +222,14 @@ class StateProjection:
             absent.append("基线吞吐（baseline/baseline.json 尚未组装）")
         if not self.bench_lock:
             absent.append("度量口径锁定（baseline.json 的 bench_lock）")
-        if self.phase in (pm.ATTRIBUTION,) and not self.loads:
+        if self.phase in (pm.F_DISTILL, pm.G_PLAN) and not self.loads:
             absent.append("本轮采集清单（round-N/profile_manifest.json）")
-        # ATTRIBUTION 同列（真机 1.95 r2 实锤）：结转池 schema 合法但无
+        # G 派生同列（结转池实锤的防的形态）：结转池 schema 合法但无
         # selected 时，归因会话从「缺失事实」里读不出「还差一个 selected」，
-        # 两个 fresh 会话连判「件已齐」零提案烧掉自动调起额度。non_operator
-        # =true 的池子合法无 selected——那时阶段走非算子路径，缺的不是
-        # selected，不列。
+        # 连判「件已齐」零提案烧掉自动调起额度。non_operator=true 的池子
+        # 合法无 selected——那时阶段走非算子路径，缺的不是 selected，不列。
         if (
-            self.phase in (pm.ATTRIBUTION, pm.OPERATOR_TUNING, pm.REDEPLOY)
+            self.phase in (pm.G_PLAN, pm.OPERATOR_TUNING, pm.REDEPLOY)
             and self.selected is None
             and self.non_operator is not True
         ):
