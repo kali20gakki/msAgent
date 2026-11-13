@@ -548,3 +548,45 @@ def test_kernel_exit_hook_materializes_on_kernel_departure(tmp_path: Path):
         assert coordinator.store.events(event_type="kernel_result_materialized") == []
     finally:
         coordinator.close()
+
+
+# ------------------------------------------------ b10：一份契约的往返证明
+
+
+def test_kernel_result_round_trips_the_domain_result_validator(tmp_path: Path):
+    """多 agent 一份契约（不变式：槽位族共用 schema）——impl A 物化的
+    kernel result 过域侧验账器词表门（schema 面＋分型纪律：KERNEL＝
+    提议型 grant null，回账不带拆支面）。"""
+    from msagent.tuner_orchestrator.domains.verify import verify_domain_result
+
+    run_dir = _seed_kernel_invocation(
+        tmp_path,
+        verdicts=[
+            {
+                "reason": "r1",
+                "round_directive": {"directive": "keep"},
+                "derived_state": {"cumulative_gain_vs_baseline_pct": 3.0},
+            }
+        ],
+        best={
+            "effective_round": 1,
+            "cumulative_gain_vs_baseline_pct": 3.0,
+            "evidence": ["round-1/redeploy_result.json"],
+        },
+    )
+    result_path = kernel_slot.materialize_kernel_result(
+        run_dir=run_dir,
+        macro_cycle=0,
+        slot_round=1,
+        exit_reason="stop_goal_reached",
+        exit_detail="达标收口",
+        code_id="x",
+    )
+    brief = json.loads(
+        (kernel_round_dir(run_dir, 0, 1) / "kernel_brief.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    errors = verify_domain_result(brief, result)
+    assert errors == [], [f"{e.path}.{e.field}: {e.message}" for e in errors]

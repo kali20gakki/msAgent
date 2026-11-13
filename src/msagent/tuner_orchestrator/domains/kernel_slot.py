@@ -363,6 +363,14 @@ def materialize_kernel_result(
         if isinstance(identity.get("framework"), dict)
         else {}
     )
+    # 回声节点＝回声词表形（host/cards——brief 硬件节点的派生键不随声走）
+    echo_nodes = [
+        {"host": node.get("host"), "cards": list(node.get("cards") or [])}
+        for node in (hardware.get("nodes") or [])
+        if isinstance(node, dict)
+    ]
+    ended_at = datetime.now(timezone.utc)
+    started_at = datetime.fromtimestamp(brief_path.stat().st_mtime, tz=timezone.utc)
     result = {
         "schema_version": "1.3",
         "brief_id": brief.get("brief_id"),
@@ -372,7 +380,7 @@ def materialize_kernel_result(
             "model_name": model.get("name"),
             "framework_name": framework.get("name"),
             "framework_version": (framework.get("versions") or {}).get("vllm_ascend"),
-            "nodes": list(hardware.get("nodes") or []),
+            "nodes": echo_nodes,
         },
         "proposals": proposals,
         "iteration_log": "evidence/iteration_log.json",
@@ -384,7 +392,14 @@ def materialize_kernel_result(
                 "version": str(code_id or ""),
                 "runtime": "internal-impl-a",
             },
-            "timing": {"ended": datetime.now(timezone.utc).isoformat()},
+            # 实现A 进程内无会话轮次——turns_used 恒 0（预算面归 tick 循环）；
+            # wall_clock 以本次调用的 brief 物化时刻为窗起
+            "timing": {
+                "started": started_at.isoformat(),
+                "ended": ended_at.isoformat(),
+                "wall_clock_s": max(0, int((ended_at - started_at).total_seconds())),
+                "turns_used": 0,
+            },
             "budget_exhausted": exit_reason == "stop_budget",
         },
     }
