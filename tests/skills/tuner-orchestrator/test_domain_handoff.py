@@ -61,7 +61,6 @@ def _brief() -> dict:
         "brief_id": "brief-000042",
         "run_id": "tuner-Qwen3-30B-A3B-20261109005059",
         "domain": "serving",
-        "slot": pm.DOMAIN_SERVING,
         "cycle": {"macro_cycle": 0, "round": 3},
         "caller": "spine:tuner_orchestrator@ecf43482",
         "identity": {
@@ -219,15 +218,16 @@ def test_wrong_schema_version_is_named_as_a_vocabulary_miss():
     assert "schema_version" in _fields(errors)
 
 
-def test_slot_must_be_a_top_level_domain_phase():
-    """slot＝顶层相位机成员（域相位化三裁①）：相位词表外（如裸槽名 "serving"）
-    拒收——注册键与相位名两口径分离（domain=注册键、slot=相位名）。"""
+def test_domain_must_be_in_the_slot_vocabulary():
+    """domain＝槧位词表（域注册键或 ``"kernel"``——域/KERNEL 共用本 schema，
+    合并自原 slot 字段的闭合词表校验；分型只在 resource_grant，不在此
+    判）：词表外名字拒收。"""
     brief = _brief()
-    brief["slot"] = "serving"  # 注册键冒充相位名
+    brief["domain"] = "not-a-real-slot"
     errors = validate_domain_brief(brief, path=BRIEF_PATH)
-    assert "slot" in _fields(errors)
+    assert "domain" in _fields(errors)
 
-    brief["slot"] = pm.DOMAIN_QUANT  # 词表内另一员同样合法
+    brief["domain"] = "quant"  # 词表内另一员同样合法
     assert validate_domain_brief(brief, path=BRIEF_PATH) == []
 
 

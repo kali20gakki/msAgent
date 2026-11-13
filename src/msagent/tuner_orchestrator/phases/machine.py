@@ -314,6 +314,11 @@ class PhaseMachine:
             # 槽位轮（外层轮号＝槽位调用数）与 round_no 同拍记（本迁移发生在
             # 哪个槽位轮）；老条目无此键——读方按缺席容忍
             "slot_round": self.state.slot_round,
+            # 宏周期号——捕的是本迁移发生**那一刻**的值（本方法内宏周期
+            # 的递增判据在本行之后才跑，故这里取到的是「这次迁移属于哪个
+            # 宏周期」而非迁移之后的新值）；供按槧位名回溯其历史产物目录
+            # 坐标（domain_round_dir/kernel_round_dir 的 macro_cycle 分量）
+            "macro_cycle": self.state.macro_cycle,
             "entered_at": entered_at,
             "gate_results": decision.gate_results,
         }

@@ -1435,60 +1435,144 @@ def test_domain_phase_parks_when_the_registry_dies_mid_round(tmp_path):
         coordinator.close()
 
 
-def test_prior_private_state_blind_forward_is_same_slot_latest_and_unchecked(
-    tmp_path,
-):
-    """同域上轮 private_state 盲转针（§2 段语义 4——SB2-2）。
-
-    钉五面：同域只认自己（跨域私载不递入——单消费者铁律）；最新同域轮
-    胜出（一跳语义）；相对指针锚上轮工作区、绝对指针原样直通（锚定责任
-    在脊柱侧）；**不查在场**（盲转——载荷本体故意不摆，坏路径＝无续跑
-    记忆不拦终审）；历史件非串指针容错读＝None（形状把关在 verify 当轮
-    做，老轮次 schema 无此键是合法形态）。
+def _push_entry(coordinator: Coordinator, to: str, *, macro_cycle: int = 0) -> None:
+    """入：目标相位名、该条迁移所属宏周期。出：无——向 history 直接追加一条
+    「跨外层进某槧位」记录（绕过 advance 的合法性校验，纯粹摆史表给
+    history 回溯函数读；本文件钉的是回溯逻辑本身，不是迁移表合法性）。
     """
-    run_dir = tmp_path / "tuner-demo"
-    serving_r0 = run_dir / "domains" / "serving" / "c0-r0"
-    serving_r1 = run_dir / "domains" / "serving" / "c0-r1"
-    serving_r2 = run_dir / "domains" / "serving" / "c1-r2"
-    quant_r2 = run_dir / "domains" / "quant" / "c1-r2"
-    _write(serving_r0 / "result.json", {"private_state": 7})  # 非串＝容错 None
-    _write(
-        serving_r1 / "result.json",
-        {"private_state": "evidence/_state.json"},
-    )
-    absolute_pointer = str(tmp_path / "elsewhere" / "_state.json")
-    _write(serving_r2 / "result.json", {"private_state": absolute_pointer})
-    _write(
-        quant_r2 / "result.json",
-        {"private_state": "evidence/quant-state.json"},
+    coordinator.machine.state.history.append(
+        {"from": "G_PLAN", "to": to, "macro_cycle": macro_cycle}
     )
 
-    # 最新同域轮胜出：serving r2 带绝对指针→原样直通（不重锚）
-    assert (
-        handlers._domain_prior_private_state(run_dir, "serving", 3)  # noqa: SLF001
-        == absolute_pointer
+
+def test_own_prior_result_is_same_slot_latest_and_unchecked(tmp_path):
+    """``Coordinator._own_prior_result`` 回溯单源（history 替代按轮号跨树
+    比较）：五面——同槧位只认自己（跨槧位不递入——单消费者铁律）；最新
+    同槧位调用胜出（一跳语义，不向更早调用回捞）；相对指针锚该次调用的
+    工作区、绝对指针原样直通（锚定责任在 handlers 侧）；无私载/非串指针
+    /无更早调用＝None（容错读，合法形态）。
+    """
+    from msagent.tuner_orchestrator.domains.brief import domain_round_dir
+
+    run_dir = tmp_path / "tuner-demo"
+    coordinator = coordinator_for(run_dir)
+    try:
+        serving_c0_r1 = domain_round_dir(run_dir, "serving", 0, 1)
+        serving_c1_r2 = domain_round_dir(run_dir, "serving", 1, 2)
+        quant_c1_r1 = domain_round_dir(run_dir, "quant", 1, 1)
+        absolute_pointer = str(tmp_path / "elsewhere" / "_state.json")
+        _write(serving_c0_r1 / "result.json", {"private_state": "evidence/_state.json"})
+        _write(serving_c1_r2 / "result.json", {"private_state": absolute_pointer})
+        _write(quant_c1_r1 / "result.json", {"private_state": "evidence/quant-state.json"})
+
+        # 调起序列：serving 第 1 次（c0-r1）→ serving 第 2 次（c1-r2，reloop
+        # 重入，各槧位名独立计数——quant 的调起不影响 serving 的计数）→
+        # quant 第 1 次（c1-r1）→「本次」即将发生的第 3 次 serving 调用
+        _push_entry(coordinator, pm.DOMAIN_SERVING, macro_cycle=0)
+        _push_entry(coordinator, pm.DOMAIN_SERVING, macro_cycle=1)
+        _push_entry(coordinator, pm.DOMAIN_QUANT, macro_cycle=1)
+        _push_entry(coordinator, pm.DOMAIN_SERVING, macro_cycle=1)  # 「本次」
+
+        # 最新同槧位调用胜出：serving 的上一次是 c1-r2（绝对指针原样直通）
+        own = coordinator._own_prior_result("serving")  # noqa: SLF001
+        assert own is not None
+        workspace, result = own
+        assert workspace == str(serving_c1_r2)
+        assert result["private_state"] == absolute_pointer
+
+        # 单消费者铁律：quant 只认 quant 自己的最近一次（第 1 次，c1-r1），
+        # 不越界读 serving；quant 的独立计数不受 serving 调起次数干扰
+        own_quant = coordinator._own_prior_result("quant")  # noqa: SLF001
+        assert own_quant is not None
+        assert own_quant[0] == str(quant_c1_r1)
+
+        # 无更早调用＝None（hyperparam 从未被调起过）
+        assert coordinator._own_prior_result("hyperparam") is None  # noqa: SLF001
+        # 截掉 history 只留 serving 自己最早那条——没有「更早的一次」可回看
+        coordinator.machine.state.history = coordinator.machine.state.history[:1]
+        assert coordinator._own_prior_result("serving") is None  # noqa: SLF001
+    finally:
+        coordinator.close()
+
+
+def test_anchor_prior_private_state_covers_all_five_forms(tmp_path):
+    """``handlers._anchor_prior_private_state``：相对指针锚该次调用的工作区，
+    绝对指针原样直通，非串指针/缺席键/无上一次调用＝None（容错读，不拦
+    终审）。
+    """
+    from msagent.tuner_orchestrator.domains.brief import domain_round_dir
+
+    run_dir = tmp_path / "tuner-demo"
+    prior_workspace = domain_round_dir(run_dir, "serving", 0, 1)
+    absolute_pointer = str(tmp_path / "elsewhere" / "_state.json")
+
+    cases = [
+        (
+            {"private_state": "evidence/_state.json"},
+            str(prior_workspace),
+            str(prior_workspace / "evidence" / "_state.json"),
+        ),
+        ({"private_state": absolute_pointer}, str(prior_workspace), absolute_pointer),
+        ({"private_state": 7}, str(prior_workspace), None),  # 非串指针
+        ({}, str(prior_workspace), None),  # 缺私载键
+        (None, None, None),  # 无上一次调用
+    ]
+    for prior_own, workspace, expected in cases:
+        assert (
+            handlers._anchor_prior_private_state(prior_own, workspace)  # noqa: SLF001
+            == expected
+        ), (prior_own, workspace, expected)
+
+
+def test_first_domain_after_kernel_reads_the_kernel_best_proposal(tmp_path):
+    """b11 的靶面：KERNEL 退出到首个域槧位时，域读得到 KERNEL 刚产出的
+    Best 提案——跨槧位类型续链（KERNEL 与域各自独立计数，不再按轮号跨树
+    比较）单源于 ``Coordinator._prior_slot_artifacts``。
+    """
+    from msagent.tuner_orchestrator.domains import kernel_slot as kslot
+    from msagent.tuner_orchestrator.domains.brief import kernel_round_dir
+
+    run_dir = tmp_path / "tuner-demo"
+    workspace = kernel_round_dir(run_dir, 0, 1)
+    workspace.mkdir(parents=True)
+    (workspace / "kernel_brief.json").write_text(
+        json.dumps({"brief_id": "brief-kernel-c0-r1"}), encoding="utf-8"
     )
-    # 一跳回看：serving r1 相对指针→锚该轮工作区；载荷本体不在场也照递
-    # （盲转——契约只钉指针形，不查文件在不在）
-    assert (
-        handlers._domain_prior_private_state(run_dir, "serving", 2)  # noqa: SLF001
-        == str(serving_r1 / "evidence" / "_state.json")
+    proposals_dir = workspace / "proposals"
+    proposals_dir.mkdir()
+    (proposals_dir / "kernel-best-config-snapshot.json").write_text(
+        json.dumps({"id": "kernel-best-config-snapshot", "kind": "config_snapshot"}),
+        encoding="utf-8",
     )
-    # 再往前只有非串指针的历史轮＝None（容错读；不向更早轮回捞）
-    assert (
-        handlers._domain_prior_private_state(run_dir, "serving", 1) is None  # noqa: SLF001
+    (workspace / kslot.KERNEL_RESULT_NAME).write_text(
+        json.dumps(
+            {"proposals": ["proposals/kernel-best-config-snapshot.json"]}
+        ),
+        encoding="utf-8",
     )
-    # 单消费者铁律：quant 只认 quant 自己的 r2，serving 的私载不跨域递入
-    assert (
-        handlers._domain_prior_private_state(run_dir, "quant", 3)  # noqa: SLF001
-        == str(quant_r2 / "evidence" / "quant-state.json")
-    )
-    # 空槽名/无域目录/无私载键＝None（缺省合法形态）
-    assert handlers._domain_prior_private_state(run_dir, "", 3) is None  # noqa: SLF001
-    assert (
-        handlers._domain_prior_private_state(run_dir, "hyperparam", 3) is None  # noqa: SLF001
-    )
-    _write(run_dir / "domains" / "serving" / "c9-r9" / "result.json", {})
-    assert (
-        handlers._domain_prior_private_state(run_dir, "serving", 10) is None  # noqa: SLF001
-    )
+
+    coordinator = coordinator_for(run_dir)
+    try:
+        # KERNEL 第 1 次调用（唯一的「跨外层进 KERNEL」记录）→「本次」即将
+        # 发生的 serving 首入
+        _push_entry(coordinator, pm.E_PRIME_REPROFILE, macro_cycle=0)
+        coordinator.machine.state.history[-1]["from"] = pm.PROFILE  # 真实首入边
+        _push_entry(coordinator, pm.DOMAIN_SERVING, macro_cycle=0)  # 「本次」
+
+        artifacts, result_path = coordinator._prior_slot_artifacts("serving")  # noqa: SLF001
+        assert result_path == str(workspace / kslot.KERNEL_RESULT_NAME)
+        assert artifacts == (
+            str(proposals_dir / "kernel-best-config-snapshot.json"),
+        )
+
+        _write(
+            dm.domain_state_path(run_dir, 1),
+            _state(slot="serving", macro_cycle=0),
+        )
+        extras = coordinator._domain_runtime_extras(pm.DOMAIN_SERVING, 1)  # noqa: SLF001
+        assert extras["prior_slot_result_path"] == result_path
+        assert extras["prior_slot_artifacts"] == list(artifacts)
+        assert extras["slot_invocation_no"] == 1  # serving 自己的第 1 次
+    finally:
+        coordinator.close()
+

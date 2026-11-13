@@ -29,6 +29,7 @@ __all__ = [
     "DOMAIN_QUANT",
     "DOMAIN_SERVING",
     "KERNEL",
+    "KERNEL_SLOT_KEY",
     "KERNEL_INNERS",
     "OUTER_ONLY_PHASES",
     "OUTER_PHASES",
@@ -110,6 +111,11 @@ DOMAIN_PHASE_NAMES: dict[str, str] = {
     "hyperparam": DOMAIN_HYPERPARAM,
 }
 DOMAIN_PHASES: tuple[str, ...] = tuple(DOMAIN_PHASE_NAMES.values())
+
+# KERNEL 槽位的注册键风格名字（与域槽位的 "serving"/"quant"/"hyperparam"
+# 同一词表层级——契约 brief 的 ``domain`` 字段填的是这个，不是相位名
+# ``KERNEL``）。
+KERNEL_SLOT_KEY = "kernel"
 
 
 def domain_phase_name(slot: str) -> str:

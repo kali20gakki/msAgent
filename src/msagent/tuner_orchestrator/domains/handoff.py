@@ -60,7 +60,6 @@ BRIEF_TOP_LEVEL = (
     "brief_id",
     "run_id",
     "domain",
-    "slot",
     "cycle",
     "caller",
     # ── 八段 ──
@@ -344,10 +343,12 @@ def _check_cards(value: Any, *, where: str, errors: list[FieldError]) -> None:
 
 
 def _check_meta(data: dict, *, path: str, errors: list[FieldError]) -> None:
-    """元信息七键：对账与路由面。schema_version 只认本版词表。
+    """元信息六键：对账与路由面。schema_version 只认本版词表。
 
-    ``domain``＝注册清单键（词表校验归注册/验账层——它持有注册面上下文）；
-    ``slot``＝顶层相位机成员（相位词表在此钉——纯词面，无需注册上下文）。
+    ``domain``＝槧位名（注册清单键或 ``"kernel"``——域/KERNEL 共用本
+    schema，分型只在 ``resource_grant``）：字符串面在此钉死为「至少是个
+    可能合法的槧位名」（闭合词表，context-free）；是否**真的注册了**是
+    注册/验账层才知道的事（持有注册面上下文），不在此重复判。
     """
     if data["schema_version"] != BRIEF_SCHEMA_VERSION:
         _err(
@@ -359,14 +360,13 @@ def _check_meta(data: dict, *, path: str, errors: list[FieldError]) -> None:
         )
     for key in ("brief_id", "run_id", "domain", "caller"):
         _check_str_at(data, key, where=path, errors=errors)
-    # slot＝顶层相位机成员：域相位族＋KERNEL（槽位化边界——KERNEL 槽位与
-    # 域槽位共用本 schema）
-    if data["slot"] not in (*pm.DOMAIN_PHASES, pm.KERNEL):
+    valid_domains = (*pm.DOMAIN_PHASE_NAMES, pm.KERNEL_SLOT_KEY)
+    if _is_str(data.get("domain")) and data["domain"] not in valid_domains:
         _err(
             errors,
             path,
-            "slot",
-            f"不在相位词表内（顶层相位机成员：{[*pm.DOMAIN_PHASES, pm.KERNEL]}）",
+            "domain",
+            f"不在槧位词表内（域注册键或 \"kernel\"：{list(valid_domains)}）",
         )
     if "entry" in data and data["entry"] not in _ENTRY_VALUES:
         _err(

@@ -197,9 +197,8 @@ def test_brief_keys_carry_no_internal_spine_face(tmp_path: Path) -> None:
     brief = build_domain_brief(
         _sources(tmp_path, RESOLVED_BOTH_AXES, prior_artifacts=(str(prior),))
     )
-    # 对照腿：真件非空壳（装配成形才谈得上「扫了什么」）；slot 面＝
-    # domain_phase_name 产出的相位名（DOMAIN_SERVING）
-    assert brief["slot"] == "DOMAIN_SERVING"
+    # 对照腿：真件非空壳（装配成形才谈得上「扫了什么」）
+    assert brief["domain"] == "serving"
     assert brief["baseline_reference"]["launch"]["argv"]
 
     leaked = [key for key in _walk_keys(brief) if _DENY_KEY_RE.search(key)]

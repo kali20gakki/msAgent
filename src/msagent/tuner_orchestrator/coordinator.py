@@ -706,13 +706,14 @@ class Coordinator:
         from msagent.tuner_orchestrator.domains import kernel_slot
 
         entry = "first" if pm.outer_of(source) == pm.PRELUDE else "reloop"
+        invocation_no = self._slot_invocation_count("kernel")
         try:
             path = kernel_slot.materialize_kernel_brief(
                 run_dir=self.run_dir,
                 resolved=self._load_resolved() or {},
                 params=self.params,
                 macro_cycle=self.machine.state.macro_cycle,
-                slot_round=self.machine.state.slot_round,
+                invocation_no=invocation_no,
                 entry=entry,
                 code_id=str(self._code.get("code_id") or ""),
             )
@@ -732,7 +733,7 @@ class Coordinator:
                 "path": path.relative_to(self.run_dir).as_posix(),
                 "entry": entry,
                 "macro_cycle": self.machine.state.macro_cycle,
-                "slot_round": self.machine.state.slot_round,
+                "invocation_no": invocation_no,
             },
             phase=self.machine.phase,
             round_no=self.machine.round_no,
@@ -752,7 +753,7 @@ class Coordinator:
             path = kernel_slot.materialize_kernel_result(
                 run_dir=self.run_dir,
                 macro_cycle=self.machine.state.macro_cycle,
-                slot_round=self.machine.state.slot_round,
+                invocation_no=self._slot_invocation_count("kernel"),
                 exit_reason=decision.reason,
                 exit_detail=str(decision.detail or ""),
                 code_id=str(self._code.get("code_id") or ""),
@@ -774,7 +775,7 @@ class Coordinator:
                 ),
                 "exit_reason": decision.reason,
                 "macro_cycle": self.machine.state.macro_cycle,
-                "slot_round": self.machine.state.slot_round,
+                "invocation_no": self._slot_invocation_count("kernel"),
             },
             phase=self.machine.phase,
             round_no=self.machine.round_no,
@@ -1547,6 +1548,125 @@ class Coordinator:
                     visited.add(slot)
         return visited
 
+    def _entry_slot_name(self, entry: dict[str, Any]) -> str | None:
+        """入：一条迁移历史条目。出：若该条目是「跨外层进某槧位」事件，
+        出其槧位名（域注册键或 ``"kernel"``）；KERNEL 内部边/非进槧位边
+        （如进 CLOSE/BLOCKED）＝None。
+
+        KERNEL 内部边（E′→F→G→OT→……）的 ``to`` 的外层也是 KERNEL，但
+        ``from`` 的外层同样是 KERNEL——只有「from 的外层≠KERNEL 且 to 的
+        外层＝KERNEL」才是真正的一次 KERNEL 调起，不能只看 ``to``。
+        """
+        target = entry.get("to")
+        if not isinstance(target, str):
+            return None
+        if pm.is_domain_phase(target):
+            return pm.domain_slot_of(target)
+        source = str(entry.get("from") or "")
+        if pm.outer_of(target) == pm.KERNEL and pm.outer_of(source) != pm.KERNEL:
+            return "kernel"
+        return None
+
+    def _slot_invocation_count(self, slot: str) -> int:
+        """出：``slot``（域注册键或 ``"kernel"``）迄今被跨外层调起的次数——
+        history 全量扫、每条「跨外层进该槧位」的边计一次。**各槧位名各自
+        独立计数**（quant 的第 3 次与 serving 的第 3 次互不相关）——brief
+        的 ``cycle.round`` 与工作区命名（``domain_round_dir``/
+        ``kernel_round_dir``）的轮号分量单源于此。
+        """
+        return sum(
+            1
+            for entry in self.machine.state.history
+            if self._entry_slot_name(entry) == slot
+        )
+
+    def _prior_slot_artifacts(
+        self, current_slot: str
+    ) -> tuple[tuple[str, ...], str | None]:
+        """出：续链上一槧位（KERNEL 或某域）的 ``(proposals 在场件, result
+        路径)``——跨槧位类型统一续链（替代按轮号跨树比较，轮号在槧位独立
+        计数后不再跨树可比）。
+
+        迁移历史倒查（不止本宏周期——重入形态下 shared_evidence 本就要带
+        上遍前序槧位产物，见契约 §3.1/§4）：跳过本条目自身（history 末条
+        ＝本次刚发生的进槧位边）与同槧位名的历史条目（找的是「上一个
+        **不同**槧位」），命中后用该条目记的 ``macro_cycle`` 与该槧位名
+        在该条目位置为止的累计调起次数，重建其工作区路径读 result。
+        """
+        history = self.machine.state.history
+        for index in range(len(history) - 2, -1, -1):
+            slot_name = self._entry_slot_name(history[index])
+            if slot_name is None or slot_name == current_slot:
+                continue
+            macro_cycle = int(history[index].get("macro_cycle") or 0)
+            invocation_no = sum(
+                1
+                for earlier in history[: index + 1]
+                if self._entry_slot_name(earlier) == slot_name
+            )
+            return self._slot_result_artifacts(slot_name, macro_cycle, invocation_no)
+        return (), None
+
+    def _slot_result_artifacts(
+        self, slot_name: str, macro_cycle: int, invocation_no: int
+    ) -> tuple[tuple[str, ...], str | None]:
+        """出：某槧位某次调起的 ``(proposals 在场件, result 路径)``；result
+        不在盘＝``((), None)``（半途/未竟调起，合法形态）。"""
+        from msagent.tuner_orchestrator.domains import brief as dbrief
+        from msagent.tuner_orchestrator.domains import kernel_slot
+
+        if slot_name == "kernel":
+            workspace = dbrief.kernel_round_dir(
+                self.run_dir, macro_cycle, invocation_no
+            )
+            result_path = workspace / kernel_slot.KERNEL_RESULT_NAME
+        else:
+            workspace = dbrief.domain_round_dir(
+                self.run_dir, slot_name, macro_cycle, invocation_no
+            )
+            result_path = workspace / "result.json"
+        if not result_path.is_file():
+            return (), None
+        result = self._json_or_none(result_path)
+        artifacts: list[str] = []
+        if isinstance(result, dict) and isinstance(result.get("proposals"), list):
+            for rel in result["proposals"]:
+                if not isinstance(rel, str) or not rel.strip():
+                    continue
+                path = Path(rel)
+                if not path.is_absolute():
+                    path = workspace / path
+                if path.is_file():
+                    artifacts.append(str(path))
+        return tuple(artifacts), str(result_path)
+
+    def _own_prior_result(self, slot: str) -> tuple[str, dict[str, Any]] | None:
+        """出：``slot``（域注册键或 ``"kernel"``）**自己**上一次调用（同槧位
+        名、更早的历史条目）的 ``(工作区路径, result 内容)``——reloop 重入
+        形态的私载续跑读源（契约 §2 段语义 4：同域单消费者）。更早调用
+        不存在／result 不在盘＝None（首入合法形态）。
+        """
+        history = self.machine.state.history
+        for index in range(len(history) - 2, -1, -1):
+            if self._entry_slot_name(history[index]) != slot:
+                continue
+            macro_cycle = int(history[index].get("macro_cycle") or 0)
+            invocation_no = sum(
+                1
+                for earlier in history[: index + 1]
+                if self._entry_slot_name(earlier) == slot
+            )
+            _, result_path = self._slot_result_artifacts(
+                slot, macro_cycle, invocation_no
+            )
+            if result_path is None:
+                return None
+            result = self._json_or_none(Path(result_path))
+            if not isinstance(result, dict):
+                return None
+            return str(Path(result_path).parent), result
+        return None
+
     def _domain_task_rows(self, round_no: int) -> list[dict[str, Any]]:
         """出：本轮任务行归一化（dm.freeze_domain_inputs 的行契约：
         kind/state/params/metrics——tasks 表的 params_json/metrics_json
@@ -1743,6 +1863,18 @@ class Coordinator:
             # golden_required 的 dataset 半边（协议半边在 brief；freeze 合取）
             "custom_dataset_path": self.params.get("custom_dataset_path"),
         }
+        if slot:
+            # 槧位名独立计数（brief.cycle.round／工作区命名单源）与跨槧位
+            # 续链（替代按轮号跨树比较——轮号独立计数后不再跨树可比）；
+            # 两者单源于迁移历史，brief 装配面（handlers._domain_brief）
+            # 读这里，不再自行按 round_no 推算
+            extras["slot_invocation_no"] = self._slot_invocation_count(slot)
+            prior_artifacts, prior_result_path = self._prior_slot_artifacts(slot)
+            extras["prior_slot_artifacts"] = list(prior_artifacts)
+            extras["prior_slot_result_path"] = prior_result_path
+            own_prior = self._own_prior_result(slot)
+            extras["prior_own_workspace"] = own_prior[0] if own_prior else None
+            extras["prior_own_result"] = own_prior[1] if own_prior else None
         domain_state = str(state.get("domain_state") or "")
         if domain_state == dm.DOMAIN_APPLY:
             extras["apply_unsupported"] = self._domain_apply_unsupported(

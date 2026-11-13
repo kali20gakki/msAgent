@@ -1820,6 +1820,26 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
     ]
 
 
+def _anchor_prior_private_state(
+    prior_own: Any, prior_own_workspace: Any
+) -> str | None:
+    """入：``prior_own_result``（本槧位上一次调用的 result 内容或 None）、
+    ``prior_own_workspace``（该次调用的工作区路径字符串或 None）。出：
+    anchored private_state 指针——相对路径锚该工作区、绝对路径原样直通；
+    无私载/非串指针/无上一次调用＝None（契约 §2 段语义 4：盲转不校验
+    载荷在不在场，只钉指针形）。
+    """
+    if not isinstance(prior_own, dict) or not isinstance(prior_own_workspace, str):
+        return None
+    pointer = prior_own.get("private_state")
+    if not isinstance(pointer, str) or not pointer.strip():
+        return None
+    candidate = Path(pointer)
+    if not candidate.is_absolute():
+        candidate = Path(prior_own_workspace) / candidate
+    return str(candidate)
+
+
 def _domain_brief(
     context: PlanContext, entry: Any, lease_window_s: int
 ) -> dict[str, Any]:
@@ -1878,15 +1898,18 @@ def _domain_brief(
             ">",
             float(baseline_median) * (1.0 + goal_pct / 100.0),
         )
-    # 上一域轮产物面（跨域续链——prior_artifacts 进 shared_evidence、
-    # prior_state 进 process 段；首轮为空/None）
-    prior_artifacts, prior_state = _domain_prior_round_artifacts(
-        run_dir, context.round_no
-    )
+    # 上一槧位产物面（跨槧位续链——prior_artifacts 进 shared_evidence、
+    # prior_state 进 process 段；首个槧位调起为空/None）：history 回溯单源
+    # 于 coordinator（Coordinator._prior_slot_artifacts），不再按轮号跨树
+    # 比较——各槧位名独立计数后轮号已不跨树可比
+    prior_artifacts = tuple(inputs.get("prior_slot_artifacts") or ())
+    prior_state = inputs.get("prior_slot_result_path")
     # 契约 §2 段语义 4：同域上轮 private_state 盲转（同域单消费者——
-    # 跨域私载不经此递入）
-    prior_private_state = _domain_prior_private_state(
-        run_dir, str(inputs.get("slot") or ""), context.round_no
+    # 跨域私载不经此递入）；上一次本槧位调用的 result 内容单源于
+    # coordinator（Coordinator._own_prior_result）；非空字符串才转发，
+    # 相对路径锚该次调用的工作区（锚定责任在脊柱侧），绝对路径原样直通
+    prior_private_state = _anchor_prior_private_state(
+        inputs.get("prior_own_result"), inputs.get("prior_own_workspace")
     )
     # 脊柱自家热点件（attribution.distill 的域中立产物）进读侧白名单——
     # 无则不臆造（E′ 未跑过的 run 里没有它，是合法形态）
@@ -1916,7 +1939,9 @@ def _domain_brief(
             run_dir=run_dir,
             slot=str(inputs.get("slot") or ""),
             macro_cycle=int(inputs.get("macro_cycle") or 0),
-            round_no=context.round_no,
+            # 这个槧位名自己被调起的第几次（独立计数，单源于 coordinator）
+            # ——不是盘面候选弧轮；与工作区命名/brief.cycle.round 同一个数
+            round_no=int(inputs.get("slot_invocation_no") or 1),
             resolved=resolved,
             env_versions=(
                 _json_or_none(run_dir / "baseline" / "env_versions.json") or {}
@@ -1956,6 +1981,10 @@ def _domain_prior_round_artifacts(
     路径（指针非内容）。上一域轮＝domains/*/c*-r*/ 里轮号小于本轮、带
     result.json 的最大轮（跨域续链：链上一域即「上一轮」）。无更早域轮
     ＝((), None)（首轮合法形态）。
+
+    **已退役**（S4b-11）：轮号独立按槧位名计数后不再跨树可比，续链单源
+    改走 ``Coordinator._prior_slot_artifacts``（history 回溯）；本函数不
+    再有调用方，留作旧实现参照——下批清理时随之删除。
     """
     domains_dir = run_dir / "domains"
     if not domains_dir.is_dir():
@@ -1986,52 +2015,6 @@ def _domain_prior_round_artifacts(
             if path.is_file():
                 artifacts.append(str(path))
     return tuple(artifacts), str(best_dir / "result.json")
-
-
-def _domain_prior_private_state(
-    run_dir: Path, slot: str, round_no: int
-) -> str | None:
-    """同域上轮 ``result.private_state`` 的盲转指针（契约 §2 段语义 4）。
-
-    单消费者铁律：只读 ``domains/<slot>/`` 自己的轮次（同域 reloop 才有
-    续跑记忆；跨域私载不经此递入——跨域共享走 shared_evidence）。取同域
-    轮号小于本轮、带 result.json 的**最大**轮，读其 private_state——
-    一跳语义：上上轮的私载已随上一轮转发过，代理未续写＝其自弃（自负
-    其咎），不向更早轮回捞。非空字符串才转发：相对路径锚该轮工作区
-    （锚定责任在脊柱侧），绝对路径原样直通。**不查在场**（盲转——契约
-    只钉指针形；坏路径＝无续跑记忆、不拦终审）；无私载／历史件非串
-    指针＝None（老轮次 schema 无此键是合法形态；形状把关在
-    :func:`verify_domain_result` 当轮做，这里容错读不校验）。
-    """
-    if not slot:
-        return None
-    slot_dir = run_dir / "domains" / slot
-    if not slot_dir.is_dir():
-        return None
-    best_dir: Path | None = None
-    best_round = -1
-    for workspace in slot_dir.glob("c*-r*"):
-        match = re.search(r"-r(\d+)$", workspace.name)
-        if match is None or not workspace.is_dir():
-            continue
-        prior_round = int(match.group(1))
-        if prior_round >= int(round_no) or prior_round <= best_round:
-            continue
-        if not (workspace / "result.json").is_file():
-            continue
-        best_dir, best_round = workspace, prior_round
-    if best_dir is None:
-        return None
-    result = _json_or_none(best_dir / "result.json")
-    if not isinstance(result, dict):
-        return None
-    pointer = result.get("private_state")
-    if not isinstance(pointer, str) or not pointer.strip():
-        return None
-    path = Path(pointer)
-    if not path.is_absolute():
-        path = best_dir / path
-    return str(path)
 
 
 def _latest_round_file(run_dir: Path, name: str) -> Path | None:

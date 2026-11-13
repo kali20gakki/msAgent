@@ -9,8 +9,10 @@ claimed_summary、identity_echo）。
 brief 复用黑盒契约的十段生成器（KERNEL 特化：``resource_grant`` 恒
 ``null``＝提议型分型——进程内实现不授资源、脊柱量具即其测量面；
 ``slot=KERNEL``；``entry=first|reloop``；工作区＝``kernel/c{cycle}-
-r{slot_round}`` 树）。result 的 iteration_log/claimed_summary 是 claim
-诊断线——永不进任何判定门（三闸/KEEP/REJECT），与契约 §2.2 同律。
+r{invocation_no}`` 树——``invocation_no``＝KERNEL 这个槧位名自己被跨
+外层调起的第几次，与域槧位各自的独立计数同一把尺，彼此不干扰）。result
+的 iteration_log/claimed_summary 是 claim 诊断线——永不进任何判定门
+（三闸/KEEP/REJECT），与契约 §2.2 同律。
 """
 
 from __future__ import annotations
@@ -82,13 +84,14 @@ def materialize_kernel_brief(
     resolved: dict[str, Any],
     params: dict[str, Any],
     macro_cycle: int,
-    slot_round: int,
+    invocation_no: int,
     entry: str,
     code_id: str,
 ) -> Path:
     """入：``run_dir`` run 根、``resolved`` 已解析配置、``params`` run 级参数、
-    ``macro_cycle`` 宏周期号、``slot_round`` 外层槽位轮、``entry`` 调用形态
-    （first/reloop）、``code_id`` 码面指纹。出：kernel brief 落盘路径。
+    ``macro_cycle`` 宏周期号、``invocation_no`` KERNEL 这个槧位名自己被
+    调起的第几次、``entry`` 调用形态（first/reloop）、``code_id`` 码面
+    指纹。出：kernel brief 落盘路径。
 
     装配 fail-closed：基线读数/噪声带/模型身份等单源缺关键面时
     :class:`ValueError`（与域槽位 brief 同款——校验器会拒的件，生成器
@@ -152,7 +155,7 @@ def materialize_kernel_brief(
         run_dir=str(run_dir),
         slot=dbrief.KERNEL_SLOT,
         macro_cycle=int(macro_cycle),
-        round_no=int(slot_round),
+        round_no=int(invocation_no),
         resolved=resolved,
         env_versions=_json_or_none(run_dir / "baseline" / "env_versions.json") or {},
         npu_type=npu_type,
@@ -169,7 +172,7 @@ def materialize_kernel_brief(
         result_name=KERNEL_RESULT_NAME,
     )
     brief = dbrief.build_domain_brief(sources)
-    workspace = dbrief.kernel_round_dir(run_dir, int(macro_cycle), int(slot_round))
+    workspace = dbrief.kernel_round_dir(run_dir, int(macro_cycle), int(invocation_no))
     workspace.mkdir(parents=True, exist_ok=True)
     path = workspace / "kernel_brief.json"
     path.write_text(
@@ -252,14 +255,15 @@ def materialize_kernel_result(
     *,
     run_dir: Path | str,
     macro_cycle: int,
-    slot_round: int,
+    invocation_no: int,
     exit_reason: str,
     exit_detail: str,
     code_id: str,
 ) -> Path:
-    """入：``run_dir`` run 根、``macro_cycle``/``slot_round`` 本次槽位调用的
-    键、``exit_reason``/``exit_detail`` 出槽判定的 reason 与说明、
-    ``code_id`` 码面指纹。出：kernel result 落盘路径。
+    """入：``run_dir`` run 根、``macro_cycle``/``invocation_no`` 本次槽位
+    调用的键（与 :func:`materialize_kernel_brief` 同一次调用须传同值）、
+    ``exit_reason``/``exit_detail`` 出槽判定的 reason 与说明、``code_id``
+    码面指纹。出：kernel result 落盘路径。
 
     adapter 映射（契约 §2 形态）：status 按 reason 分流（五态表见模块
     docstring）；iteration_log＝内部候选弧账本（verdict 链差分，路径制落
@@ -269,7 +273,7 @@ def materialize_kernel_result(
     identity_echo 自本次调用的 kernel brief 回声。
     """
     run_dir = Path(run_dir)
-    workspace = dbrief.kernel_round_dir(run_dir, int(macro_cycle), int(slot_round))
+    workspace = dbrief.kernel_round_dir(run_dir, int(macro_cycle), int(invocation_no))
     status = _STATUS_OF_REASON.get(exit_reason, "failed")
     brief_path = workspace / "kernel_brief.json"
     brief = _json_or_none(brief_path)

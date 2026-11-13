@@ -61,21 +61,21 @@ KERNEL 调优单元是**同一份契约的第一个内部实现**（impl A＝进
 
 ## 1. 输入：`handoff_brief.json`
 
-- **位置**：`<run_dir>/domains/<slot>/c<cycle>-r<round>/handoff_brief.json`
-  （即你的 `process.workspace_dir` 内）；你的进程 **cwd＝该工作区**。
-- **型**：单 JSON 对象；`schema_version` 恒 `"1.2"`。
-- **顶层 15 键全必填**（元信息 7 键＋八大段），表外加键＝契约变更。
+- **位置**：`<run_dir>/domains/<domain>/c<cycle>-r<round>/handoff_brief.json`
+  （KERNEL 槧位为 `<run_dir>/kernel/c<cycle>-r<round>/`；即你的
+  `process.workspace_dir` 内）；你的进程 **cwd＝该工作区**。
+- **型**：单 JSON 对象；`schema_version` 恒 `"1.3"`。
+- **顶层 14 键全必填**（元信息 6 键＋八大段），表外加键＝契约变更。
 
-### 1.1 元信息（7 键）
+### 1.1 元信息（6 键）
 
 | 键 | 型 | 语义 |
 |---|---|---|
-| `schema_version` | `"1.2"` | 版本对账（更版＝契约变更） |
-| `brief_id` | str | `brief-<slot>-c<cycle>-r<round>`——result 对账键；同轮重生成不换（崩溃恢复重发车场景） |
+| `schema_version` | `"1.3"` | 版本对账（更版＝契约变更） |
+| `brief_id` | str | `brief-<domain>-c<cycle>-r<round>`——result 对账键；同轮重生成不换（崩溃恢复重发车场景） |
 | `run_id` | str | run 目录名 |
-| `domain` | str | 槽位注册键（`serving`/`quant`…） |
-| `slot` | str | 相位名（`DOMAIN_SERVING`/`DOMAIN_QUANT`） |
-| `cycle` | obj | `{macro_cycle: int, round: int}`——宏周期锚点＝末相位出口 |
+| `domain` | str | 槧位名（域注册键 `serving`/`quant`/`hyperparam` 或 `"kernel"`——域/KERNEL 共用本 schema，闭合词表校验，分型只在 `resource_grant`） |
+| `cycle` | obj | `{macro_cycle: int, round: int}`——`round`＝该槧位名**自己**被调起的第几次（各槧位名独立计数，不是盘面候选弧轮），`macro_cycle`＝宏周期锚点 |
 | `caller` | str | `spine:tuner_orchestrator@<code_id>`（码面指纹，审计面） |
 
 ### 1.2 `identity`——我是谁
@@ -201,7 +201,7 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 
 | 键 | 必填 | 型 | 语义 |
 |---|---|---|---|
-| `schema_version` | ✓ | `"1.2"` | 版本对账 |
+| `schema_version` | ✓ | `"1.3"` | 版本对账 |
 | `brief_id` | ✓ | str | 抄 brief 的 `brief_id`（**值比对挂 v2**，v1 形状必填） |
 | `status` | ✓ | enum | 五态，见 §3.1 |
 | `status_detail` | — | str? | 人可读补充 |
@@ -299,7 +299,7 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 
 ```json
 {
-  "schema_version": "1.2",
+  "schema_version": "1.3",
   "brief_id": "brief-serving-c0-r3",
   "status": "partial",
   "identity_echo": {
@@ -358,8 +358,9 @@ test_domain_brief_and_verify.py`（装配对账用例即活文档）。
 
 ## 7. 版本与变更
 
-- 现行 `schema_version`：**brief＝1.3**（v1.3 增量＝`bench_protocol` 改引用形）、
-  **result＝1.2**（本轮无增量）——两面各自更版，不再同版同律。
+- 现行 `schema_version`：**brief＝1.3**（v1.3 增量＝`bench_protocol` 改引用形＋
+  KERNEL 槧位接入）、**result＝1.3**（随契约同步抬位，字段零改——KERNEL
+  侧 adapter 已按本 schema 落）。
 - **加键/改语义＝契约变更**：先过 schema 评审（上游契约档更版），
   再动 `brief.py`/`result.py` 与本档——同 commit 落，不留漂移窗口。
 - 词表封闭是分层的：顶层键、段结构键、枚举值（status/kind/confidence）

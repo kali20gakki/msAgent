@@ -187,25 +187,26 @@ class DomainBriefSources:
 
 
 def domain_round_dir(run_dir: Path, slot: str, macro_cycle: int, round_no: int) -> Path:
-    """出：本域轮的隔离工作区（一切写入面的根；绝对路径——插件进程视角）。"""
+    """出：本域轮的隔离工作区（一切写入面的根；绝对路径——插件进程视角）。
+
+    ``round_no``＝``slot`` 这个槧位名**自己**被调起的第几次（各槧位名各自
+    独立计数，不是盘面候选弧轮）——与 brief 的 ``cycle.round`` 同一个数，
+    单源于 ``Coordinator._slot_invocation_count``。
+    """
     return Path(run_dir) / "domains" / slot / f"c{macro_cycle}-r{round_no}"
 
 
-# KERNEL 槽位名（槽位化边界——与域槽位同用本生成器，工作区各自分树）
-KERNEL_SLOT = "kernel"
+# KERNEL 槽位名（槽位化边界——与域槽位同用本生成器，工作区各自分树）；
+# 单源于 phases.model（域/KERNEL 两侧词表同一个常量）
+KERNEL_SLOT = pm.KERNEL_SLOT_KEY
 
 
-def kernel_round_dir(run_dir: Path, macro_cycle: int, slot_round: int) -> Path:
-    """出：KERNEL 槽位本次调用的隔离工作区（``kernel/`` 树，与 ``domains/`` 平级；
-    轮键＝外层槽位轮——槽位调用数，非内部候选弧）。"""
-    return Path(run_dir) / KERNEL_SLOT / f"c{macro_cycle}-r{slot_round}"
+def kernel_round_dir(run_dir: Path, macro_cycle: int, invocation_no: int) -> Path:
+    """出：KERNEL 槽位本次调用的隔离工作区（``kernel/`` 树，与 ``domains/``
+    平级；轮键＝KERNEL 这个槧位名自己被调起的第几次，同一把尺、同
+    ``domain_round_dir`` 的 ``round_no``——非内部候选弧）。"""
+    return Path(run_dir) / KERNEL_SLOT / f"c{macro_cycle}-r{invocation_no}"
 
-
-def _slot_phase(slot: str) -> str:
-    """出：槽位名对应的顶层相位名（KERNEL 槽位＝KERNEL 相位；域槽位查映射）。"""
-    if slot == KERNEL_SLOT:
-        return pm.KERNEL
-    return pm.domain_phase_name(slot)
 
 
 def serving_flags_from_command(serve_command: Any) -> dict[str, Any]:
@@ -523,7 +524,6 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
         "brief_id": f"brief-{slot}-c{sources.macro_cycle}-r{sources.round_no}",
         "run_id": run_dir.name,
         "domain": slot,
-        "slot": _slot_phase(slot),
         "cycle": {"macro_cycle": sources.macro_cycle, "round": sources.round_no},
         "caller": f"spine:tuner_orchestrator@{sources.code_id}",
         "identity": {

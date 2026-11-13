@@ -162,7 +162,7 @@ roles:
 ## 2. 输入：`handoff_brief.json`
 
 spawn 把 brief 落盘到你本轮工作区
-`<run_dir>/domains/<slot>/c<cycle>-r<round>/handoff_brief.json`，
+`<run_dir>/domains/<domain>/c<cycle>-r<round>/handoff_brief.json`，
 并把**你的进程 cwd 设为该工作区**。只经 `{brief}` 给你路径——不要
 假设别的取道。
 

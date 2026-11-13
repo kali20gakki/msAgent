@@ -1,8 +1,9 @@
 """KERNEL 槽位边界（entry 件）的测试：brief 物化、入口语义与 fail-closed。
 
-钉四件事——KERNEL brief 复用十段生成器且过词表门（slot=KERNEL、grant
+钉四件事——KERNEL brief 复用十段生成器且过词表门（domain="kernel"、grant
 恒 null、entry=first|reloop、交卷件名 kernel_result.json）；工作区＝
-kernel/c{cycle}-r{slot_round} 树（外层槽位轮键控，非内部候选弧）；入口
+kernel/c{cycle}-r{invocation_no} 树（KERNEL 这个槧位名自己被调起的第几
+次，与域槧位各自独立计数同一把尺）；入口
 钩只挂跨外层进 KERNEL 的边（内部候选弧边不触发）；装配失败＝具名停车。
 """
 
@@ -66,7 +67,7 @@ _RESOLVED = {
 
 
 def test_kernel_brief_materializes_and_passes_the_validator(tmp_path: Path):
-    """KERNEL brief＝十段生成器 KERNEL 特化形：slot=KERNEL、grant null、
+    """KERNEL brief＝十段生成器 KERNEL 特化形：domain="kernel"、grant null、
     entry 携带、result_path 尾段 kernel_result.json；词表门全过。"""
     run_dir = _seed_run(tmp_path)
     path = kernel_slot.materialize_kernel_brief(
@@ -74,14 +75,13 @@ def test_kernel_brief_materializes_and_passes_the_validator(tmp_path: Path):
         resolved=dict(_RESOLVED),
         params={},
         macro_cycle=0,
-        slot_round=1,
+        invocation_no=1,
         entry="first",
         code_id="ecf43482",
     )
     assert path == kernel_round_dir(run_dir, 0, 1) / "kernel_brief.json"
     brief = json.loads(path.read_text(encoding="utf-8"))
     assert brief["domain"] == "kernel"
-    assert brief["slot"] == "KERNEL"
     assert brief["entry"] == "first"
     assert brief["brief_id"] == "brief-kernel-c0-r1"
     assert brief["cycle"] == {"macro_cycle": 0, "round": 1}
@@ -97,15 +97,16 @@ def test_kernel_brief_materializes_and_passes_the_validator(tmp_path: Path):
     assert validate_domain_brief(brief, path=str(path)) == []
 
 
-def test_kernel_brief_reloop_entry_and_slot_round_key(tmp_path: Path):
-    """重入形态 entry=reloop；工作区轮键＝外层槽位轮（宏周期重入后各计一次）。"""
+def test_kernel_brief_reloop_entry_and_invocation_key(tmp_path: Path):
+    """重入形态 entry=reloop；工作区轮键＝KERNEL 自己的调起次数（宏周期
+    重入后计一次，与 macro_cycle 独立）。"""
     run_dir = _seed_run(tmp_path)
     path = kernel_slot.materialize_kernel_brief(
         run_dir=run_dir,
         resolved=dict(_RESOLVED),
         params={},
         macro_cycle=2,
-        slot_round=5,
+        invocation_no=5,
         entry="reloop",
         code_id="ecf43482",
     )
@@ -127,7 +128,7 @@ def test_kernel_brief_reads_the_prelude_neutral_prior(tmp_path: Path):
         resolved=dict(_RESOLVED),
         params={},
         macro_cycle=0,
-        slot_round=1,
+        invocation_no=1,
         entry="first",
         code_id="x",
     )
@@ -143,7 +144,7 @@ def test_kernel_brief_reads_the_prelude_neutral_prior(tmp_path: Path):
         resolved=dict(_RESOLVED),
         params={},
         macro_cycle=0,
-        slot_round=1,
+        invocation_no=1,
         entry="first",
         code_id="x",
     )
@@ -163,7 +164,7 @@ def test_kernel_brief_fails_closed_without_the_baseline_face(tmp_path: Path):
             resolved=dict(_RESOLVED),
             params={},
             macro_cycle=0,
-            slot_round=1,
+            invocation_no=1,
             entry="first",
             code_id="x",
         )
@@ -178,7 +179,7 @@ def test_kernel_brief_fails_closed_without_the_baseline_face(tmp_path: Path):
             resolved=dict(_RESOLVED),
             params={},
             macro_cycle=0,
-            slot_round=1,
+            invocation_no=1,
             entry="first",
             code_id="x",
         )
@@ -195,7 +196,7 @@ def test_kernel_brief_declared_goal_becomes_the_judge(tmp_path: Path):
         resolved=dict(_RESOLVED),
         params={},
         macro_cycle=0,
-        slot_round=1,
+        invocation_no=1,
         entry="first",
         code_id="x",
     )
@@ -222,7 +223,6 @@ def test_entry_is_optional_for_domain_briefs_and_validated_when_present():
         "brief_id": "b",
         "run_id": "r",
         "domain": "serving",
-        "slot": "DOMAIN_SERVING",
         "cycle": {"macro_cycle": 0, "round": 1},
         "caller": "spine:x",
         "identity": {},
@@ -315,7 +315,7 @@ def test_kernel_entry_hook_materializes_the_brief_on_prelude_exit(tmp_path: Path
         assert brief["entry"] == "first"
         events = coordinator.store.events(event_type="kernel_brief_materialized")
         assert events and events[0]["payload"]["entry"] == "first"
-        assert events[0]["payload"]["slot_round"] == 1
+        assert events[0]["payload"]["invocation_no"] == 1
     finally:
         coordinator.close()
 
@@ -371,7 +371,7 @@ def _seed_kernel_invocation(tmp_path: Path, *, verdicts: list[dict] | None = Non
         resolved=dict(_RESOLVED),
         params={},
         macro_cycle=0,
-        slot_round=1,
+        invocation_no=1,
         entry="first",
         code_id="ecf43482",
     )
@@ -407,7 +407,7 @@ def test_kernel_result_status_routing(tmp_path: Path):
         path = kernel_slot.materialize_kernel_result(
             run_dir=run_dir,
             macro_cycle=0,
-            slot_round=1,
+            invocation_no=1,
             exit_reason=reason,
             exit_detail="",
             code_id="x",
@@ -445,7 +445,7 @@ def test_kernel_result_iteration_log_diffs_the_verdict_chain(tmp_path: Path):
     path = kernel_slot.materialize_kernel_result(
         run_dir=run_dir,
         macro_cycle=0,
-        slot_round=1,
+        invocation_no=1,
         exit_reason="stop_goal_reached",
         exit_detail="",
         code_id="x",
@@ -479,7 +479,7 @@ def test_kernel_result_best_face_and_claimed_summary(tmp_path: Path):
     path = kernel_slot.materialize_kernel_result(
         run_dir=run_dir,
         macro_cycle=0,
-        slot_round=1,
+        invocation_no=1,
         exit_reason="stop_goal_reached",
         exit_detail="达标收口",
         code_id="x",
@@ -502,7 +502,7 @@ def test_kernel_result_best_face_and_claimed_summary(tmp_path: Path):
     path = kernel_slot.materialize_kernel_result(
         run_dir=run_dir,
         macro_cycle=0,
-        slot_round=1,
+        invocation_no=1,
         exit_reason="close_with_error",
         exit_detail="",
         code_id="x",
@@ -525,8 +525,17 @@ def test_kernel_exit_hook_materializes_on_kernel_departure(tmp_path: Path):
             }
         ],
     )
-    coordinator = _coordinator_at(run_dir, pm.DECIDE)
+    coordinator = _coordinator_at(run_dir, pm.PROFILE)
     try:
+        # 先走一次真实的「跨外层进 KERNEL」边，让 history 里有这次调起的
+        # 记录（_slot_invocation_count 单源于 history，不能直接起手就在
+        # KERNEL 内层——那样一次调起都没记，计数会是 0 不是 1）；随后手摆
+        # phase 到 DECIDE，模拟内层机已经自己跑到了终态（内层边不动计数，
+        # 不需要逐条真走）
+        _apply(
+            coordinator, pm.PROFILE, pm.E_PRIME_REPROFILE, pm.ExitReason.PROFILE_READY
+        )
+        coordinator.machine.state.phase = pm.DECIDE
         _apply(coordinator, pm.DECIDE, pm.CLOSE, pm.ExitReason.STOP_GOAL_REACHED)
         assert coordinator.machine.phase == pm.CLOSE
         result_path = kernel_round_dir(run_dir, 0, 1) / "kernel_result.json"
@@ -577,7 +586,7 @@ def test_kernel_result_round_trips_the_domain_result_validator(tmp_path: Path):
     result_path = kernel_slot.materialize_kernel_result(
         run_dir=run_dir,
         macro_cycle=0,
-        slot_round=1,
+        invocation_no=1,
         exit_reason="stop_goal_reached",
         exit_detail="达标收口",
         code_id="x",
