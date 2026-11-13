@@ -919,42 +919,77 @@ def _e_prime_reprofile(inputs: dict[str, Any]) -> Decision | None:
 
 
 def _kernel_agent_decide(inputs: dict[str, Any]) -> Decision | None:
-    """KERNEL impl=agent：外部 kernel agent 恰一次 result 驱动出口（KA-1~KA-2）。
+    """KERNEL impl=agent：外部 kernel agent 恰一次 result 驱动出口（KA-1~KA-4）。
 
     契约单元内环自维护 Best（1112 设计档 §3.2）——脊柱不 redeploy/rollback，
     终态生效面＝单元交回时的现状；本判定只在 close／换下一槧位（域接手）／
-    reloop 三者间路由，复用 :func:`_domain_handoff` 的域接手判据（与
-    DECIDE 的 stop_* 分支同一条路）。
+    reloop（再独立调一次 agent）三者间路由。
+
+    **search_space 判据＝status=="partial"**（agent 自家预算/会话尽、报
+    Best-so-far 且暗示还有料）——"completed"（agent 自己的内环已走完、
+    Best 已定）与 "exhausted"/"failed"/"needs_input" 都不该靠再调一次
+    agent 挖出更多东西，`proposals` 是否非空不作为续走判据（它只决定
+    有没有 Best 可交，不决定值不值得再探）。
+
+    **三闸复用 :func:`domain_machine.reloop_gates`**（1112 档 §7「外闸
+    （槧位级，新设）」——与域相位宏周期 reloop 同一套衰减公式／预算口径／
+    max_rounds，键换成槧位调起数 :data:`kernel_agent_invocation_no`）；
+    判序＝预算门最先（高于任何建议）→ 域接手（:func:`_domain_handoff`，
+    链上有未访域就改道，不等 KERNEL 自己再独立调一次——没有域可去时才轮到
+    reloop）→ 三闸全开即 reloop → 其余按关闸理由收口。
     """
     result = inputs.get("kernel_agent_result")
-    gates = {"KA-1": isinstance(result, dict)}
     if not isinstance(result, dict):
         return None  # 尚未交卷：规划器继续派 spawn/collect
     status = str(result.get("status") or "")
-    proposals = result.get("proposals")
-    gates["KA-2"] = isinstance(proposals, list) and bool(proposals)
-    if gates["KA-2"]:
+    claimed = result.get("claimed_summary")
+    cycle_gain_pct = (
+        claimed.get("claimed_e2e_delta_pct") if isinstance(claimed, dict) else None
+    )
+    invocation_no = int(inputs.get("kernel_agent_invocation_no") or 1)
+    gates = dm.reloop_gates(
+        cycle_gain_pct=cycle_gain_pct,
+        macro_cycle=max(0, invocation_no - 1),
+        remaining_disposable_s=inputs.get("remaining_budget_s"),
+        min_run_window_s=inputs.get("kernel_min_run_window_s"),
+        round_no=invocation_no,
+        max_rounds=inputs.get("kernel_max_rounds"),
+        search_space_remaining=(status == "partial"),
+    )
+    if not gates["budget"]:
+        return _decision(
+            CLOSE,
+            ExitReason.STOP_BUDGET,
+            gates,
+            inputs,
+            detail="可支配余量不足最小可跑窗——收口保终报（预算门高于任何建议）",
+        )
+    handoff = _domain_handoff(
+        inputs, gates, site=f"KERNEL agent 交卷 status={status}"
+    )
+    if handoff is not None:
+        return handoff
+    if all(gates[k] for k in ("decay", "max_rounds", "search_space")):
         return _decision(
             E_PRIME_REPROFILE,
             ExitReason.KEEP_CONTINUE,
             gates,
             inputs,
             detail=(
-                f"KERNEL agent 交卷 status={status} 带提案——下一轮重入"
-                "（热点分布已变，agent 单元内部自决是否重画像）"
+                f"KERNEL agent 交卷 status={status}（预算尽/会话超限、报 "
+                "Best-so-far）——三闸全开，再独立调一次 agent"
             ),
         )
-    handoff = _domain_handoff(
-        inputs, gates, site=f"KERNEL agent 交卷 status={status}、空提案"
-    )
-    if handoff is not None:
-        return handoff
-    if status == "exhausted":
-        reason = ExitReason.STOP_EXHAUSTED
-    elif status == "partial":
-        reason = ExitReason.STOP_BUDGET
+    if not gates["search_space"]:
+        reason = (
+            ExitReason.CLOSE_WITH_ERROR
+            if status == "failed"
+            else ExitReason.STOP_EXHAUSTED
+        )
+    elif not gates["decay"]:
+        reason = ExitReason.STOP_NO_GAIN
     else:
-        reason = ExitReason.CLOSE_WITH_ERROR
+        reason = ExitReason.STOP_MAX_ROUNDS
     return _decision(
         CLOSE,
         reason,

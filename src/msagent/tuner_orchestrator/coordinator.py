@@ -843,10 +843,19 @@ class Coordinator:
 
         # KERNEL 槽位入口（边界面）：跨外层进 KERNEL（PRELUDE 首入／域链
         # reloop 重入）时物化 kernel brief——brief 生成成功即入槽；装配
-        # 失败＝具名停车（不带半份接口进槽，解除后再入槽自会重试装配）
+        # 失败＝具名停车（不带半份接口进槽，解除后再入槽自会重试装配）。
+        # impl=agent 自环再调一次（reason=keep_continue）与跨外层首入/
+        # reloop 同律——都是「新调起」（见 _entry_slot_name 注），brief 也
+        # 要新物化（新 invocation_no、新工作区）；impl A 自己的同对相位
+        # 自环（reason=recollect）不在此列——它没有外部进程，没有 brief
+        # 要重新物化这件事
         if (
             pm.outer_of(phase) != pm.KERNEL
             and pm.outer_of(decision.target) == pm.KERNEL
+        ) or (
+            phase == pm.E_PRIME_REPROFILE
+            and decision.target == pm.E_PRIME_REPROFILE
+            and decision.reason == pm.ExitReason.KEEP_CONTINUE
         ):
             self._materialize_kernel_brief_at_entry(phase)
 
@@ -1571,6 +1580,12 @@ class Coordinator:
         KERNEL 内部边（E′→F→G→OT→……）的 ``to`` 的外层也是 KERNEL，但
         ``from`` 的外层同样是 KERNEL——只有「from 的外层≠KERNEL 且 to 的
         外层＝KERNEL」才是真正的一次 KERNEL 调起，不能只看 ``to``。
+
+        **例外**：E_PRIME_REPROFILE→E_PRIME_REPROFILE 自环，reason＝
+        ``keep_continue``——impl=agent 的决策节点（_kernel_agent_decide）
+        让外部 kernel agent 再独立调一次，这**是**一次新调起（新 brief／
+        新工作区）；impl A 自己的同一对相位自环（reason＝``recollect``，
+        画像不完整重采）不是——两者同一对 (from, to) 只靠 reason 分野。
         """
         target = entry.get("to")
         if not isinstance(target, str):
@@ -1578,6 +1593,12 @@ class Coordinator:
         if pm.is_domain_phase(target):
             return pm.domain_slot_of(target)
         source = str(entry.get("from") or "")
+        if (
+            target == pm.E_PRIME_REPROFILE
+            and source == pm.E_PRIME_REPROFILE
+            and entry.get("reason") == pm.ExitReason.KEEP_CONTINUE
+        ):
+            return "kernel"
         if pm.outer_of(target) == pm.KERNEL and pm.outer_of(source) != pm.KERNEL:
             return "kernel"
         return None
@@ -3057,6 +3078,17 @@ class Coordinator:
                 extra["kernel_agent_result"] = self._json_or_none(
                     workspace / kernel_slot.KERNEL_RESULT_NAME
                 )
+                # 槧位级外闸（P1·1112 档 §7）：墙钟预算门＋衰减门槛的输入面，
+                # reloop 决策节点（_kernel_agent_decide）复用 dm.reloop_gates
+                # 同款三闸。注册件缺席/entry 缺失＝min_run_window_s 缺席
+                # （reloop_gates 对缺省 None 按「门开」降级，与域面同律）。
+                extra["remaining_budget_s"] = self._domain_disposable_budget_s()
+                extra["kernel_max_rounds"] = self.params.get("max_rounds")
+                registry, errors = self._domain_registry()
+                if registry is not None and not errors:
+                    entry = registry.entry_for(pm.KERNEL_SLOT_KEY)
+                    if entry is not None:
+                        extra["kernel_min_run_window_s"] = entry.min_run_window_s
                 routing = self._domain_routing_keys()
                 if routing is not None:
                     extra.update(routing)

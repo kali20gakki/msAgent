@@ -119,6 +119,16 @@ COORDINATOR_INJECTED = {
     # 判 close／域接手／reloop
     "kernel_impl_agent",
     "kernel_agent_result",
+    # 槧位级外闸（P1·1112 档 §7）：同一 E_PRIME_REPROFILE 注入面补三键——
+    # kernel_agent_invocation_no（Coordinator._slot_invocation_count，
+    # 槧位调起数，decay/max_rounds 两闸的键）、remaining_budget_s（复用
+    # Coordinator._domain_disposable_budget_s，与域面同一预算口径）、
+    # kernel_min_run_window_s／kernel_max_rounds（注册件/run 参数直读）。
+    # 谓词侧消费：_kernel_agent_decide 转手 dm.reloop_gates
+    "kernel_agent_invocation_no",
+    "remaining_budget_s",
+    "kernel_min_run_window_s",
+    "kernel_max_rounds",
 }
 
 
