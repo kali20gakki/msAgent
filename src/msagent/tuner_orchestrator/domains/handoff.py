@@ -48,6 +48,11 @@ __all__ = [
 # 契约版本词表门：本脊柱只认这一版（更版＝契约变更，须过 schema 评审）
 BRIEF_SCHEMA_VERSION = "1.3"
 
+# 顶层可选键（槽位化边界）：entry＝槽位调用形态（first/reloop）。域槽位
+# 的重入形态未落齐前缺席合法；KERNEL 槽位自入场即携带。
+_BRIEF_OPTIONAL_KEYS = frozenset({"entry"})
+_ENTRY_VALUES = frozenset({"first", "reloop"})
+
 # 顶层词表（§1 全量）：元信息七键＋八段。封闭——表外键拒收。
 BRIEF_TOP_LEVEL = (
     # ── 元信息：对账与路由 ──
@@ -147,7 +152,9 @@ def validate_domain_brief(data: Any, *, path: str) -> list[FieldError]:
             )
         ]
 
-    for key in [k for k in data if k not in BRIEF_TOP_LEVEL]:
+    for key in [
+        k for k in data if k not in BRIEF_TOP_LEVEL and k not in _BRIEF_OPTIONAL_KEYS
+    ]:
         errors.append(
             FieldError(
                 path,
@@ -352,12 +359,21 @@ def _check_meta(data: dict, *, path: str, errors: list[FieldError]) -> None:
         )
     for key in ("brief_id", "run_id", "domain", "caller"):
         _check_str_at(data, key, where=path, errors=errors)
-    if data["slot"] not in pm.DOMAIN_PHASES:
+    # slot＝顶层相位机成员：域相位族＋KERNEL（槽位化边界——KERNEL 槽位与
+    # 域槽位共用本 schema）
+    if data["slot"] not in (*pm.DOMAIN_PHASES, pm.KERNEL):
         _err(
             errors,
             path,
             "slot",
-            f"不在域相位词表内（顶层相位机成员：{list(pm.DOMAIN_PHASES)}）",
+            f"不在相位词表内（顶层相位机成员：{[*pm.DOMAIN_PHASES, pm.KERNEL]}）",
+        )
+    if "entry" in data and data["entry"] not in _ENTRY_VALUES:
+        _err(
+            errors,
+            path,
+            "entry",
+            f"槽位调用形态词表为 first|reloop，实际为 {data['entry']!r}",
         )
     cycle = data["cycle"]
     if not isinstance(cycle, dict):

@@ -177,11 +177,35 @@ class DomainBriefSources:
     container_image: str | None = None
     container_name: str | None = None
     grant: LeaseGrant | None = None  # 非 None＝租借型
+    # 槽位调用形态（槽位化边界）：first＝首入（PRELUDE 出口进槽）／
+    # reloop＝宏周期重入（域链回边再进槽）。缺席＝尚未声明（域槽位随
+    # 重入形态件补齐；KERNEL 槽位自入场即携带）。
+    entry: str | None = None
+    # 交卷件名（process.result_path 的尾段）：域槽位缺省 result.json；
+    # KERNEL 槽位＝kernel_result.json（边界面出口件名）。
+    result_name: str = "result.json"
 
 
 def domain_round_dir(run_dir: Path, slot: str, macro_cycle: int, round_no: int) -> Path:
     """出：本域轮的隔离工作区（一切写入面的根；绝对路径——插件进程视角）。"""
     return Path(run_dir) / "domains" / slot / f"c{macro_cycle}-r{round_no}"
+
+
+# KERNEL 槽位名（槽位化边界——与域槽位同用本生成器，工作区各自分树）
+KERNEL_SLOT = "kernel"
+
+
+def kernel_round_dir(run_dir: Path, macro_cycle: int, slot_round: int) -> Path:
+    """出：KERNEL 槽位本次调用的隔离工作区（``kernel/`` 树，与 ``domains/`` 平级；
+    轮键＝外层槽位轮——槽位调用数，非内部候选弧）。"""
+    return Path(run_dir) / KERNEL_SLOT / f"c{macro_cycle}-r{slot_round}"
+
+
+def _slot_phase(slot: str) -> str:
+    """出：槽位名对应的顶层相位名（KERNEL 槽位＝KERNEL 相位；域槽位查映射）。"""
+    if slot == KERNEL_SLOT:
+        return pm.KERNEL
+    return pm.domain_phase_name(slot)
 
 
 def serving_flags_from_command(serve_command: Any) -> dict[str, Any]:
@@ -312,9 +336,17 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     resolved = sources.resolved
     run_dir = Path(sources.run_dir)
     slot = sources.slot
-    if slot not in pm.DOMAIN_PHASE_NAMES:
-        raise ValueError(
-            f"slot {slot!r} 不在域相位词表内（{list(pm.DOMAIN_PHASE_NAMES)}）"
+    if slot == KERNEL_SLOT:
+        workspace = kernel_round_dir(
+            run_dir, sources.macro_cycle, sources.round_no
+        )
+    else:
+        if slot not in pm.DOMAIN_PHASE_NAMES:
+            raise ValueError(
+                f"slot {slot!r} 不在域相位词表内（{list(pm.DOMAIN_PHASE_NAMES)}）"
+            )
+        workspace = domain_round_dir(
+            run_dir, slot, sources.macro_cycle, sources.round_no
         )
 
     cards = _cards_from_resolved(resolved)
@@ -325,7 +357,6 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
         raise ValueError("resolved 缺 model_path——模型身份不齐")
 
     host = sources.host or socket.gethostname()
-    workspace = domain_round_dir(run_dir, slot, sources.macro_cycle, sources.round_no)
     resolved_path = run_dir / "baseline" / "resolved.json"
     baseline_dir = sources.baseline_artifacts_dir or str(run_dir / "baseline")
 
@@ -487,12 +518,12 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     if spec_path.is_file() and str(spec_path) not in read_only:
         read_only.append(str(spec_path))
 
-    return {
+    brief = {
         "schema_version": "1.3",
         "brief_id": f"brief-{slot}-c{sources.macro_cycle}-r{sources.round_no}",
         "run_id": run_dir.name,
         "domain": slot,
-        "slot": pm.domain_phase_name(slot),
+        "slot": _slot_phase(slot),
         "cycle": {"macro_cycle": sources.macro_cycle, "round": sources.round_no},
         "caller": f"spine:tuner_orchestrator@{sources.code_id}",
         "identity": {
@@ -550,10 +581,13 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
             "workspace_dir": str(workspace),
             "scratch_dir": str(workspace / "scratch"),
             "evidence_dir": str(workspace / "evidence"),
-            "result_path": str(workspace / "result.json"),
+            "result_path": str(workspace / sources.result_name),
             "read_only_paths": read_only,
             "deadline_wall_clock_s": sources.deadline_wall_clock_s,
             "budget": {"max_turns": sources.max_turns},
             "prior_state": sources.prior_state,
         },
     }
+    if sources.entry is not None:
+        brief["entry"] = sources.entry
+    return brief

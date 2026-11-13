@@ -694,6 +694,50 @@ class Coordinator:
 
     # ------------------------------------------------------------ 内部
 
+    def _materialize_kernel_brief_at_entry(self, source: str) -> None:
+        """KERNEL 槽位入口：物化 kernel brief（脊柱侧边界面的 entry 件）。
+
+        入：``source`` 迁移源阶段（外层≠KERNEL——PRELUDE 首入或域链 reloop）。
+        出：无。装配成功＝落盘＋``kernel_brief_materialized`` 事件；装配失败
+        ＝迁 BLOCKED 具名停车（``BLOCKED_ROUND_ARTIFACT`` 族）——不带半份
+        接口进槽；解除后再入槽时本钩自会重试装配（BLOCKED→KERNEL 也是跨
+        外层入槽边）。
+        """
+        from msagent.tuner_orchestrator.domains import kernel_slot
+
+        entry = "first" if pm.outer_of(source) == pm.PRELUDE else "reloop"
+        try:
+            path = kernel_slot.materialize_kernel_brief(
+                run_dir=self.run_dir,
+                resolved=self._load_resolved() or {},
+                params=self.params,
+                macro_cycle=self.machine.state.macro_cycle,
+                slot_round=self.machine.state.slot_round,
+                entry=entry,
+                code_id=str(self._code.get("code_id") or ""),
+            )
+        except (ValueError, OSError) as exc:
+            self.machine.advance(
+                pm.Decision(
+                    target=pm.BLOCKED,
+                    reason="kernel_brief_failed",
+                    detail=f"KERNEL 槽位入口 brief 装配失败：{exc}",
+                    blocked_reason="BLOCKED_ROUND_ARTIFACT",
+                )
+            )
+            return
+        self.store.append_event(
+            "kernel_brief_materialized",
+            {
+                "path": path.relative_to(self.run_dir).as_posix(),
+                "entry": entry,
+                "macro_cycle": self.machine.state.macro_cycle,
+                "slot_round": self.machine.state.slot_round,
+            },
+            phase=self.machine.phase,
+            round_no=self.machine.round_no,
+        )
+
     def _apply_decision(
         self, outcome: TickOutcome, decision: Any, phase: str
     ) -> TickOutcome:
@@ -747,6 +791,15 @@ class Coordinator:
             outcome.detail = f"非法迁移：{exc}"
             self._record_stop("blocked", outcome.detail)
             return outcome
+
+        # KERNEL 槽位入口（边界面）：跨外层进 KERNEL（PRELUDE 首入／域链
+        # reloop 重入）时物化 kernel brief——brief 生成成功即入槽；装配
+        # 失败＝具名停车（不带半份接口进槽，解除后再入槽自会重试装配）
+        if (
+            pm.outer_of(phase) != pm.KERNEL
+            and pm.outer_of(decision.target) == pm.KERNEL
+        ):
+            self._materialize_kernel_brief_at_entry(phase)
 
         # 换候选即换轮的伴生副作用：拒绝回流时结转候选账本——新轮读到
         # 自己的 hotspots（选中者已标 exhausted、pending 照搬、定位结论保留），
