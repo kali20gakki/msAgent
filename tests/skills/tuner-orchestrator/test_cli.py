@@ -1435,3 +1435,229 @@ def test_report_without_any_reports_is_honest(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "还没有任何报告产物" in out
     assert "round-N/projection_report.md" in out
+
+
+# ---------------------------------------------------------------- detach
+
+
+class _FakeSpawn:
+    """记录 argv 并返回可断言 SpawnInfo 的假 ``spawn_detached``。"""
+
+    def __init__(self):
+        self.calls: list[tuple[list[str], Path]] = []
+
+    def __call__(self, argv, *, run_dir):
+        from msagent.tuner_orchestrator.process import SpawnInfo
+
+        self.calls.append((list(argv), Path(run_dir)))
+        return SpawnInfo(
+            pid=4242,
+            run_dir=Path(run_dir),
+            log_path=Path(run_dir) / "logs" / "run.log",
+            argv=tuple(argv),
+            started_at="2026-11-13T00:00:00+00:00",
+        )
+
+
+def test_run_detach_and_dry_run_are_mutually_exclusive():
+    """--detach 与 --dry-run 互斥＝用法错误 exit 2（预览是前台语义，
+    detach 后日志落文件没人看）。"""
+    parser = create_legacy_parser()
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["tuner", "run", "--model", "x", "--detach", "--dry-run"])
+    assert excinfo.value.code == 2
+
+
+def test_run_detach_spawns_the_foreground_path(tmp_path, capsys, monkeypatch):
+    """detach＝子进程跑现行前台路径：argv 剥 --detach/--runs-root、
+    ``--run-dir`` 注入解析后的绝对路径、其余旗标原样转递；父侧即返回。"""
+    fake = _FakeSpawn()
+    monkeypatch.setattr(tuner_cli.process, "spawn_detached", fake)
+    run_dir = tmp_path / "tuner-demo"
+    rc = dispatch(
+        [
+            "tuner", "run", "--model", "Qwen", "--run-dir", str(run_dir),
+            "--detach", "--goal", "7", "--auto-agent",
+        ]
+    )
+    assert rc == 0
+    (argv, spawned_dir) = fake.calls[0]
+    assert argv[0:4] == ["tuner", "run", "--model", "Qwen"]
+    assert "--detach" not in argv and "--runs-root" not in argv
+    injected = Path(argv[argv.index("--run-dir") + 1])
+    assert injected.is_absolute() and injected == run_dir.resolve()
+    assert "7.0" in argv and "--auto-agent" in argv
+    assert spawned_dir == run_dir
+    # 父侧 fail-fast 面：目录已备、监控壳已物化（幂等装载）
+    assert (run_dir / ".claude" / "skills" / "tuner").is_dir()
+    assert "已转投后台" in capsys.readouterr().out
+
+    # --json 出口：SpawnInfo 形状＋后继指引
+    other = tmp_path / "tuner-second"
+    rc = dispatch(
+        [
+            "tuner", "run", "--model", "Qwen", "--run-dir", str(other),
+            "--detach", "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["spawned"] is True and payload["pid"] == 4242
+    assert payload["run_dir"] == str(other)
+    assert payload["log_path"].endswith("run.log")
+    assert any("status" in step for step in payload["next_steps"])
+
+
+def test_run_runs_root_places_the_run_under_the_given_root(tmp_path, monkeypatch):
+    """--runs-root＝在给定根下生成目录；父侧解析完只给子进程 --run-dir。"""
+    fake = _FakeSpawn()
+    monkeypatch.setattr(tuner_cli.process, "spawn_detached", fake)
+    monkeypatch.chdir(tmp_path)
+    rc = dispatch(
+        [
+            "tuner", "run", "--model", "Qwen",
+            "--runs-root", str(tmp_path / "orch"), "--detach",
+        ]
+    )
+    assert rc == 0
+    (argv, _) = fake.calls[0]
+    injected = Path(argv[argv.index("--run-dir") + 1])
+    assert injected.parent == (tmp_path / "orch").resolve()
+    assert injected.name.startswith("tuner-Qwen-")
+
+
+def test_default_run_dir_stays_cwd_compatible(tmp_path, monkeypatch):
+    """缺省＝cwd（现行行为零改的机器证明）；给 runs_root 才换根。"""
+    monkeypatch.chdir(tmp_path)
+    assert tuner_cli.default_run_dir("Qwen").parent == Path.cwd()
+    assert (
+        tuner_cli.default_run_dir("Qwen", runs_root=tmp_path / "x").parent
+        == tmp_path / "x"
+    )
+
+
+def test_resume_detach_refuses_an_alive_process(tmp_path, capsys, monkeypatch):
+    """双驱动守卫：活进程在场＝拒（两个驱动写同一控制态＝双派发风险）。"""
+    run_dir = seed_run(tmp_path, phase=pm.DECIDE, round_no=4)
+    (run_dir / "run.pid").write_text(str(os.getpid()), encoding="utf-8")
+    fake = _FakeSpawn()
+    monkeypatch.setattr(tuner_cli.process, "spawn_detached", fake)
+    assert dispatch(["tuner", "resume", str(run_dir), "--detach"]) == 1
+    assert fake.calls == []
+    assert "活进程在场" in capsys.readouterr().out
+
+
+def test_resume_detach_spawns_when_no_live_process(tmp_path, capsys, monkeypatch):
+    """无活进程＝放行转投：子 argv 剥 --detach/--json、run_dir 转位置参数、
+    其余旗标原样转递。"""
+    run_dir = seed_run(tmp_path, phase=pm.DECIDE, round_no=4)
+    fake = _FakeSpawn()
+    monkeypatch.setattr(tuner_cli.process, "spawn_detached", fake)
+    rc = dispatch(["tuner", "resume", str(run_dir), "--detach", "--unblock", "--json"])
+    assert rc == 0
+    (argv, _) = fake.calls[0]
+    assert argv[0:2] == ["tuner", "resume"]
+    assert argv[2] == str(run_dir.resolve())
+    assert "--detach" not in argv and "--json" not in argv
+    assert "--unblock" in argv
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["spawned"] is True
+
+
+# ---------------------------------------------------------------- 机器可读面
+
+
+def test_approve_json_shapes(tmp_path, capsys):
+    """approve --json：成功＝{approval_id, decision, remaining}；不在待决
+    清单＝exit 1＋error 键带当前待决。"""
+    run_dir = seed_run(tmp_path)
+    store = StateStore(run_dir, run_dir.name)
+    store.request_approval("appr-1", "sample", {"note": "看一眼"})
+    store.close()
+
+    assert (
+        dispatch(["tuner", "approve", str(run_dir), "appr-2", "approved", "--json"])
+        == 1
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"] and payload["pending"] == ["appr-1"]
+
+    assert (
+        dispatch(["tuner", "approve", str(run_dir), "appr-1", "approved", "--json"])
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "approval_id": "appr-1",
+        "decision": "approved",
+        "remaining": [],
+    }
+
+
+def test_pause_and_stop_json_failure_shapes(tmp_path, capsys):
+    """pause/stop --json 的失败面：{error, stop_reason}——没有活进程时如实说。"""
+    run_dir = seed_run(tmp_path)
+    assert dispatch(["tuner", "pause", str(run_dir), "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "没有在跑的 run 进程"
+    assert "stop_reason" in payload
+    assert dispatch(["tuner", "stop", str(run_dir), "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "没有在跑的 run 进程"
+
+
+def test_retest_json_carries_the_report(tmp_path, capsys):
+    """retest --json：报告 dict 原样（拒收面也是报告——reason/hint 在内）。"""
+    run_dir = seed_run(tmp_path)
+    assert dispatch(["tuner", "retest", str(run_dir), "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["reason"]
+
+
+def test_retire_json_carries_the_report_and_verdicts(tmp_path, capsys):
+    """retire --json：报告 dict 原样＋概览布尔（与退出码判定同源）。"""
+    run_dir = seed_run(tmp_path)
+    assert dispatch(["tuner", "retire", str(run_dir), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["trees"] == []
+    assert payload["trees_ok"] is True
+    assert payload["artifacts_ok"] is True
+
+
+def test_run_json_reports_the_outcome(tmp_path, capsys, monkeypatch):
+    """run --json（前台）：RunOutcome 形状——stop_reason/phase/round/ticks
+    齐备，退出码语义不变（handoff＝0）。"""
+
+    class _ParkedCoordinator:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run(self, *, max_ticks=None, deadline=None):
+            return RunOutcome(
+                phase=pm.G_PLAN,
+                round_no=1,
+                ticks=3,
+                stop_reason="handoff",
+                detail="交接给 AI 会话",
+                handoff_phase=pm.G_PLAN,
+            )
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(tuner_cli, "Coordinator", _ParkedCoordinator)
+    run_dir = tmp_path / "tuner-demo"
+    rc = dispatch(
+        [
+            "tuner", "run", "--model", "Qwen", "--run-dir", str(run_dir),
+            "--json", "--max-ticks", "3",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["stop_reason"] == "handoff"
+    assert payload["phase"] == pm.G_PLAN
+    assert payload["ticks"] == 3
+    assert payload["handoff_phase"] == pm.G_PLAN
+    assert payload["run_dir"] == str(run_dir)
