@@ -10,8 +10,10 @@ from pathlib import Path
 from .artifacts import inspect_output, pack
 from .context import KernelContext
 from .contracts import ContractError
-from .testing import prepare, self_test
 from .delivery import deliver, negative_result
+from .iterations import restore
+from .package import apply_package
+from .testing import prepare, self_test
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -23,6 +25,13 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("validate-input")
     sub.add_parser("validate-output")
     sub.add_parser("render-prompt")
+    p = sub.add_parser("restore")
+    p.add_argument("--context", required=True)
+    p.add_argument("--label")
+    p = sub.add_parser("apply-package")
+    p.add_argument("--package", type=Path, required=True)
+    p.add_argument("--target", type=Path, required=True)
+    p.add_argument("--reverse", action="store_true")
     p = sub.add_parser("prepare")
     p.add_argument("--context", required=True, help="run-root relative prior_artifacts reference")
     p = sub.add_parser("test")
@@ -71,6 +80,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         elif args.command == "prepare":
             output = prepare(context, args.context)
+        elif args.command == "restore":
+            output = restore(context, args.context, args.label)
+        elif args.command == "apply-package":
+            output = apply_package(context.writable(args.package), context.writable(args.target), reverse=args.reverse)
         elif args.command == "test":
             output = self_test(context, args.context, args.label,
                                allow_execution=args.allow_local_execution, host=args.host)

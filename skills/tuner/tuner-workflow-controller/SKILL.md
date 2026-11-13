@@ -23,6 +23,12 @@ keywords: [tuner, workflow, round, rollback, verdict, 产物, 契约, schema, �
 > 字段定义与 `src/msagent/tuner_orchestrator/state/schema.py` 的校验规则同源，
 > 两处必须同改——不一致时校验说的才算，而你会按本文件写，于是两头都对不上。
 
+## 独立 CC Kernel 的使用边界
+
+本技能随 `tuner:*` 装载，但在独立 Kernel 会话中**仅用于理解旧产物**。下文阶段推进、`msagent tuner run/resume/replay`、旧目录/输出 schema、默认目标/阈值、自动安装与历史数据清理均只属于旧 Tuner，不能作为独立会话的执行授权。独立会话不创建 coordinator.db，不触发 resume，不删除调用方历史 profiling；按冻结 brief 和 Kernel 角色契约读写与交付。
+
+`scripts/tuner_workflow_eval.py` 直接导入 `msagent.tuner_orchestrator.state.decision`，**不是可脱离 msagent 的脚本**。独立 Kernel 不执行它，使用自身停止适配器与 `ops-performance-tuning/scripts/stop_condition_eval.py`；后者为独立脚本，但旧默认目标也不覆盖本次预算/目标。旧 Tuner 继续使用原判定器与流程。
+
 ## 目标语义（先读）
 
 Tuner 是长程多轮迭代优化系统：`采集 profiling → 归因热点 → 算子优化 → 回灌复测` 循环推进，

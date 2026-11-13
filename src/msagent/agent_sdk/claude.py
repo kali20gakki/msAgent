@@ -11,6 +11,7 @@ from dataclasses import asdict
 from jsonschema import Draft202012Validator
 
 from .command import command_context, registered_command_error
+from .environment import claude_environment
 from .mcp import native_server, validate_mcp
 from .models import BUILTIN_TOOLS, AgentCall
 from .skills import materialize_skills
@@ -112,6 +113,7 @@ class ClaudeInvocation:
         options = {
             "cwd": str(self.call.workspace),
             "model": self.call.backend.model,
+            "env": claude_environment(self.call.backend.model, self.call.backend.env),
             "system_prompt": self.call.system_prompt,
             "tools": native,
             # 不走原生自动 allow 快捷路径，统一交 hook/权限回调处理本次策略。
@@ -130,6 +132,8 @@ class ClaudeInvocation:
         }
         if self.call.resume is not None:
             options["resume"] = self.call.resume
+        if self.call.max_turns is not None:
+            options["max_turns"] = self.call.max_turns
         return cc.ClaudeAgentOptions(**options)
 
     def _application_tools(self, cc, gate):
@@ -228,6 +232,9 @@ class ClaudeInvocation:
         if isinstance(message, cc.ResultMessage):
             # 取最终汇总用量，不逐消息累加，避免对原生已汇总数据重复计数。
             self.usage = dict(message.usage or {})
+            turns = getattr(message, "num_turns", None)
+            if type(turns) is int and turns >= 0:
+                self.usage["num_turns"] = turns
             if message.total_cost_usd is not None:
                 self.usage["total_cost_usd"] = message.total_cost_usd
             self.text = message.result or self.text

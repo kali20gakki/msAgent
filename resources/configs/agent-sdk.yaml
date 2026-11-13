@@ -1,0 +1,74 @@
+# yaml-language-server: $schema=../../src/msagent/agent_sdk/agent-sdk.schema.json
+# Source profile; pass config_path explicitly. MCP commands must be installed.
+version: 1
+backend: claude
+backends:
+  claude: {}
+skill_roots:
+  operator: ../../skills/operator
+  tuner: ../../skills/tuner
+  accuracy: ../../skills/accuracy
+  profiler: ../../skills/profiler
+  basic: ../../skills/basic
+  benchmark: ../../skills/benchmark
+mcp_servers:
+  msprof-mcp:
+    transport: stdio
+    command: msprof-mcp
+    args: []
+  cannbot-skills:
+    transport: stdio
+    command: cannbot-skills-mcp
+    args: []
+roles:
+  kernel:
+    system_prompt:
+      files:
+      - default/prompts/roles/kernel/agent.md
+    skills:
+    - tuner:*
+    - operator:ops-performance-tuning
+    - operator:msot-msopprof-operator-profiler
+    - operator:mssanitizer-basic-usage
+    - operator:msdebug-basic-usage
+    - operator:mstx-report-soft-sync
+    - accuracy:compare-result-analyzer
+    - profiler:ascend-fusion-op-replace
+    - profiler:op-mfu-profiler
+    - basic:github-raw-fetch
+    - benchmark:run-aisbench-evaluation
+    mcp:
+    - msprof-mcp
+    - cannbot-skills
+    tools:
+      builtin:
+      - read_file
+      - search
+      - write_file
+      - edit_file
+      - shell
+      application: []
+      mcp:
+      - msprof-mcp/get_flow_data
+      - msprof-mcp/find_slices
+      - msprof-mcp/execute_sql_query
+      - msprof-mcp/analyze_overlap
+      - msprof-mcp/analyze_kernel_details
+      - msprof-mcp/get_operator_details
+      - msprof-mcp/analyze_op_statistic
+      - msprof-mcp/get_op_type_details
+      - msprof-mcp/get_csv_info
+      - msprof-mcp/search_csv_by_field
+      - msprof-mcp/get_profiler_config
+      - msprof-mcp/analyze_communication
+      - msprof-mcp/analyze_communication_trace
+      - msprof-mcp/execute_sql
+      - msprof-mcp/execute_sql_to_csv
+      - msprof-mcp/msprof_analyze_advisor
+      - msprof-mcp/create_dispatch_view
+      - cannbot-skills/cannbot_list_skills
+      - cannbot-skills/cannbot_search
+      - cannbot-skills/cannbot_read_skill
+      - cannbot-skills/cannbot_read_file
+    limits: {}
+    subagents: {}

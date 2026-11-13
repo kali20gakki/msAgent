@@ -42,7 +42,7 @@ elif mode=="redact": print(os.environ["PRIVATE_KEY"])
 
 async def run(root, model):
     root.mkdir(parents=True)
-    (root / ".msagent").mkdir()
+    (root / ".tuner").mkdir()
     (root / "fixture.py").write_text(FIXTURE, encoding="utf-8")
     (root / "heartbeat.py").write_text(
         "import pathlib,sys,time\np=pathlib.Path(sys.argv[1])\n"
@@ -58,7 +58,7 @@ async def run(root, model):
             "type": "command",
             "command": sys.executable,
             "args": [str(root / "fixture.py"), name],
-            "cwd": ".",
+            "cwd": "..",
             "env": {"PYTHONIOENCODING": "utf-8"},
             "timeout_sec": 20,
         }
@@ -122,13 +122,11 @@ async def run(root, model):
     }
     document = {
         "version": 1,
-        "root": "..",
-        "backend": "cc",
-        "backends": {"cc": {"adapter": "claude", "model": model}},
+        "backends": {"claude": {"model": model}},
         "application_tools": tools,
         "roles": roles,
     }
-    (root / ".msagent/agent-sdk.yml").write_text(yaml.safe_dump(document), encoding="utf-8")
+    (root / ".tuner" / "agent-sdk.yaml").write_text(yaml.safe_dump(document), encoding="utf-8")
     literal = 'space 中文 ; $(echo NOT_EXECUTED) & | "quoted"'
     async with AgentSDK(project_root=root, max_concurrency=1) as sdk:
         result = await sdk.run_role(

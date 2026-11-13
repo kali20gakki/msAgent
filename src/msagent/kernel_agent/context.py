@@ -6,14 +6,14 @@ import hashlib
 import json
 import os
 import time
-from datetime import datetime, timezone
 from dataclasses import dataclass
+from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .contracts import ContractError, atomic_json, check_brief, read_json, require
 
-LOCAL_PROFILE = "kernel-local-v0.1"
+LOCAL_PROFILE = "kernel-local-v0.2"
 
 
 def contained(root: Path, value: str | Path) -> Path:
@@ -43,7 +43,7 @@ class KernelContext:
     warnings: list[str]
 
     @classmethod
-    def load(cls, brief_path: Path, run_root: Path) -> "KernelContext":
+    def load(cls, brief_path: Path, run_root: Path) -> KernelContext:
         brief = read_json(brief_path)
         warnings = check_brief(brief)
         hardware = brief["identity"]["hardware"]
@@ -122,12 +122,11 @@ class KernelContext:
         source_files = [contained(source, name) for name in files]
         if len(set(source_files)) != len(files):
             raise ContractError("duplicate source file entries")
-        for path in source_files:
-            if not path.is_file():
-                raise ContractError(f"declared source missing: {path}")
         actual = {path.resolve() for path in source.rglob("*") if path.is_file()}
-        if actual != set(source_files):
-            raise ContractError("isolated source files must exactly match the declared files list")
+        if not actual.issubset(set(source_files)):
+            raise ContractError("isolated source contains files outside the declared allowlist")
+        if not actual:
+            raise ContractError("isolated source must contain at least one file")
         plan["_source_path"] = str(source)
         return plan
 
@@ -141,7 +140,7 @@ class KernelContext:
             return state
         now = time.time()
         state = {"brief_sha256": signature, "started_epoch": now,
-                 "started": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                 "started": datetime.fromtimestamp(now, UTC).isoformat(),
                  "brief_id": self.brief["brief_id"], "local_profile": LOCAL_PROFILE}
         if self.brief["resource_grant"] is not None:
             from .contracts import finite_number
@@ -172,7 +171,7 @@ class KernelContext:
 def source_manifest(plan: dict) -> dict[str, str]:
     root = Path(plan["_source_path"])
     return {name: hashlib.sha256(contained(root, name).read_bytes()).hexdigest()
-            for name in plan["files"]}
+            for name in plan["files"] if contained(root, name).is_file()}
 
 
 def plan_signature(plan: dict) -> str:

@@ -28,6 +28,10 @@ class InvocationTrace:
         for server in call.mcp_servers:
             self._secrets.extend((server.headers or {}).values())
             self._secrets.extend((server.env or {}).values())
+        self._secrets.extend(
+            value for key, value in call.backend.env.items()
+            if key not in {"CLAUDE_MODEL", "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"}
+        )
         self.write(
             "input.json",
             {
@@ -42,6 +46,7 @@ class InvocationTrace:
                 "run_dir": str(call.run_dir),
                 "resume": call.resume,
                 "timeout_sec": call.timeout_sec,
+                "max_turns": call.max_turns,
                 "approval_policy": call.approval_policy,
                 "tool_policy": asdict(call.tool_policy),
                 "skills": [asdict(skill) for skill in call.skills],

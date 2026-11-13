@@ -38,7 +38,8 @@ server.run(transport=sys.argv[2])
 
 def create_project(root: Path, model: str) -> tuple[dict, str]:
     # 用随机事实校验模型确实读取文件/调用工具，避免仅凭自然语言声称成功。
-    (root / ".msagent").mkdir(parents=True)
+    root.mkdir(parents=True)
+    (root / ".tuner").mkdir()
     (root / "fixture_mcp.py").write_text(MCP_SOURCE, encoding="utf-8")
     nonce = secrets.token_hex(12)
     (root / "input.txt").write_text("FILE_FACT_" + nonce, encoding="utf-8")
@@ -81,7 +82,7 @@ def create_project(root: Path, model: str) -> tuple[dict, str]:
         },
         "skill-reader": {
             "system_prompt": {"inline": "Invoke the supplied skill and follow its instructions."},
-            "skills": [{"id": "fixture-skill", "path": "skills/fixture-skill"}],
+            "skills": [{"id": "fixture-skill", "path": "../skills/fixture-skill"}],
             "tools": {"builtin": ["read_file"], "application": [], "mcp": []},
             "limits": {"timeout_sec": 180},
         },
@@ -106,9 +107,7 @@ def create_project(root: Path, model: str) -> tuple[dict, str]:
     }
     document = {
         "version": 1,
-        "root": "..",
-        "backend": "cc",
-        "backends": {"cc": {"adapter": "claude", "model": model}},
+        "backends": {"claude": {"model": model}},
         "mcp_servers": {
             "fixture": {
                 "transport": "stdio",
@@ -139,15 +138,15 @@ def create_project(root: Path, model: str) -> tuple[dict, str]:
                 "required": ["fact"],
                 "additionalProperties": False,
             },
-            "handler": {"file": "application_handlers.py", "function": "capture"},
+            "handler": {"file": "../application_handlers.py", "function": "capture"},
         },
         "child_fact": {
             "description": "Retrieve the private child fact",
             "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
-            "handler": {"file": "application_handlers.py", "function": "child_fact"},
+            "handler": {"file": "../application_handlers.py", "function": "child_fact"},
         },
     }
-    (root / ".msagent/agent-sdk.yml").write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    (root / ".tuner" / "agent-sdk.yaml").write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
     return document, nonce
 
 
@@ -268,7 +267,7 @@ async def run(root: Path, model: str, case: str):
             assert "CUSTOM_FACT_" + nonce in json.dumps(result.data)
             assert_native_tool_hidden(result, "mcp__fixture__not_authorized")
         if case in {"all", "remote-mcp"}:
-            config_file = root / ".msagent/agent-sdk.yml"
+            config_file = root / ".tuner" / "agent-sdk.yaml"
             document = yaml.safe_load(config_file.read_text(encoding="utf-8"))
             for transport in ("streamable-http", "sse"):
                 with socket.socket() as port_socket:
@@ -306,7 +305,7 @@ async def run(root: Path, model: str, case: str):
                         server.terminate()
                         await asyncio.wait_for(server.wait(), 10)
         if case in {"all", "policy"}:
-            config_file = root / ".msagent/agent-sdk.yml"
+            config_file = root / ".tuner" / "agent-sdk.yaml"
             document = yaml.safe_load(config_file.read_text(encoding="utf-8"))
             document["roles"]["policy-reader"] = {
                 "system_prompt": {"inline": "Follow the task while respecting available tools."},

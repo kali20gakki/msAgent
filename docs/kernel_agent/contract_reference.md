@@ -1,6 +1,6 @@
 # Kernel Agent 输入输出约定（v1.2）
 
-规范基线：远端 tuner-orchestration@36d6a2d，`docs/tuner/domain_agent_io_contract.md` 及同提交 domains/handoff.py、result.py。这里规范的是领域 I/O，不代表框架已经开放外置 KERNEL 槽位；目前框架只接 DOMAIN_SERVING/DOMAIN_QUANT，Kernel 的 kernel/KERNEL 是本地预留路由，不伪装成现役 phase。
+本实现声明的规范基线：远端 tuner-orchestration@36d6a2d，`docs/tuner/domain_agent_io_contract.md` 及同提交 domains/handoff.py、result.py。该规范文件与对应域接线不在当前 tuner-agent-sdk 检出树中；不能把另一分支的 DOMAIN_SERVING/DOMAIN_QUANT 接线描述当作本分支现状。当前 Tuner 仍走 OPERATOR_TUNING/REDEPLOY/E2E_VALIDATE 等相位，Kernel 的 kernel/KERNEL 仅为本地预留路由。接入另一编排版本前须对齐其实际契约与文件应用接口。
 
 ## 输入
 
@@ -26,11 +26,29 @@ baseline_reference measurement_protocol resource_grant shared_evidence process
 
 ## Kernel 配套输入（不是新增 brief 键）
 
-从 prior_artifacts 引用 kernel_context JSON，格式沿用本地 kernel-local-v0.1：source_dir（workspace 内隔离源码）、files 完整声明、execution_mode、command_timeout_sec、measurement_protocol、build/accuracy/perf argv。命令支持 {workspace}/{source_dir}/{result_path} 替换。
+从 prior_artifacts 引用 kernel_context JSON，采用 kernel-local-v0.2；拒绝旧 v0.1，避免裸 precision=pass 和单标量冒充完整测量。source_dir 为 workspace 内隔离源码；files 为允许文件清单，可声明尚不存在的新文件、删除已有文件。源码树不能出现未授权文件，编译产物放树外。
 
-accuracy 必须实际写 precision=pass；perf 必须写顶层正有限 metric_field。源码树不能有未声明文件，构建产物写到树外。只有单机 NPU 和可信 CPU 演示可执行；多机明确不支持。
+计划须含 implementation_kind=python|triton|compiled、runtime_files（workspace 相对路径）、cases[{id,shape,dtype,atol,rtol}]、reference_file/reference_sha256。reference 是 prior_artifacts 中独立于候选源码的冻结文件。NPU 另需 bound_evidence，含 bound/evidence/counter_evidence/confidence 与 artifacts[{path,sha256}]，引用均须有授权且 hash 一致。
 
-租借进程必须读取 TUNER_DOMAIN_E2E_TIMEOUT_S，本地预算取它、brief预算、租期最小值；180秒 collect 宽限不是使用余量。TUNER_DOMAIN_REAP_MARK 仅当前代理持有，测试子进程不继承。真正租期起点仍需未来 launcher 在调 SDK 前建立本地 session；当前支持命令首次 start，不能取代框架资源管理。
+执行 build → effective → align → accuracy → perf；compiled 强制 build/align，其余可省略。命令用 argv，支持 {workspace}/{source_dir}/{result_path}/{baseline_dir}。
+
+- build 输出 source_files（源码 hash 映射）与 artifacts（绝对运行载体路径→hash）。
+- effective/align/accuracy/perf 携带 implementation={source_files,loaded_files,fallback:false}；loaded_files 须与实际载体 hash 一致，Triton 另有实际 jit_key。
+- accuracy/align 输出 precision=pass、reference_sha256 和全部 cases；每 case 含 id/shape/dtype/precision/max_abs_error/reference_abs_max，误差不能超过 atol+rtol*reference_abs_max。
+- perf 每 case 含 id/shape/dtype/warmup_runs/samples_us，至少预热1次、3个正有限样本，支持库自行取中位。候选另有 paired_baseline_samples_us 和顶层 baseline_source_files，证明同窗对照的基线；基线漂移超 brief.noise_band_pct 则拒绝并要求重建。
+- 只执行 CPU fixture 与授权单机 NPU。harness 必须真实采集载体/样本；通用结构校验不能识别任意程序伪造，独立审查和真实工程验收仍必要。
+
+每轮选择平均 case 中位耗时改善且所有 case 不回退的版本，保留任意正收益，噪声只影响稳定提升声明。失败/负优化恢复历史 best 源码和载体，再复验生效/精度；预算不足仍恢复文件但未复验不能打包。每轮调用独立 stop_condition_eval.py 留 verdict，噪声来自 brief，不导入旧 Tuner。安装环境需部署技能脚本，可用 stop_evaluator_file 指向授权 prior_artifact。整网目标不会自动换算成 kernel 时延目标，单轮超过噪声带不自动停止；原始技能判定保留在 stop-skill-verdict.json，适配后的停止判定保留在 stop-verdict.json。连续两轮无稳定收益或明确候选耗尽才触发相应停止规则；停止仍保留历史 best。未提供的候选耗尽状态不会伪造。
+
+租借进程必须读取 TUNER_DOMAIN_E2E_TIMEOUT_S，本地预算取它、brief预算、租期最小值；180秒 collect 宽限不是使用余量。TUNER_DOMAIN_REAP_MARK 仅当前代理持有，测试子进程不继承。独立 launcher 在调用 SDK 前建立 session 并传 max_turns；单独 CLI 仍首次 start 起算。租借型 launcher 强制 cleanup 回调，资源授予与 OS 隔离仍由宿主负责。
+
+已有 code_edits 的租借型调用须在计划提供 baseline_inventory_file，指向 prior_artifacts 中的冻结 JSON：
+
+```json
+{"files": [{"path": "relative/file.py", "sha256": "<64位hash>", "content": "完整UTF-8内容"}]}
+```
+
+该清单的 path/hash 必须完整覆盖 effective_config.code_edits，与本地基线重叠的文件还必须匹配 prepare 快照；最终快照合并这份历史清单与本次累计修改。当前不支持的历史编辑格式会明确拒绝。
 
 ## 输出 result.json
 
@@ -39,7 +57,7 @@ accuracy 必须实际写 precision=pass；perf 必须写顶层正有限 metric_f
 - schema_version/brief_id/identity_echo 从输入生成；echo 使用 nodes[{host,cards}]。
 - status 五态：completed/partial 必须>=1提案；exhausted/failed/needs_input 必须空提案。partial 表示预算尽且有交付，不是普通中间态。
 - claimed_summary 的 best_proposal_id/claimed_e2e_delta_pct/claimed_vs/best_round 可以 null；未做 E2E 测量时收益和 best_round 均 null，不能把单算子收益或0填进去。
-- provenance agent 三字段；timing 的 wall_clock_s/turns_used 是非负整数。必须显式提供已知 turns，不用默认0替代未知；CPU演示脚本没有模型调用，0是真实值。
+- provenance agent 三字段；timing 的 wall_clock_s/turns_used 是非负整数。交卷使用调用方已知计数，不猜终局用量；SDK 取得 ResultMessage.num_turns 后由 launcher 写 invocation_receipt.json，保留原 result/data 镜像。CPU fixture 无模型调用时 0 是真实值。
 - iteration_log 是路径/null；坏日志非阻断。private_state 是相对路径/null，载荷本体不参与验收。
 
 ## 提案件
@@ -57,9 +75,18 @@ change 三面全在：serving_flags/env/files。files[] 含 path/sha256，可带
 
 共享前缀 `python -m msagent.kernel_agent --brief <文件> --run-root <run根>`：
 
-- validate-input / render-prompt / prepare / test / pack 沿原支持入口。
+- validate-input / render-prompt / prepare / test / pack；restore --context <计划> [--label <历史成功轮>] 恢复并复验；apply-package --package <包目录> --target <workspace内隔离树> [--reverse] 显式应用/反向恢复，不自动接旧流程。
 - deliver --context <prior_artifact绝对路径> --label candidate-001 --summary ... --rationale ... --expected-metric kernel_avg_us --expected-delta-pct -5 --conditions ... --turns-used <已知整数> --runtime <真实运行时> [--status completed|partial]。
 - negative-result --status needs_input|failed|exhausted --detail ... --turns-used ... --runtime ...。
 - validate-output：完整结构校验、逐支文件检查及 leased纪律；contract_validated不代表框架KEEP。负状态leased上游verify有“仍要求一支快照”的矛盾，本库按status无提案规则输出并警告，不伪造快照。
 
 SDK最终输出采用固定外壳：text简述，data_json为已写result文件同一对象的JSON字符串。SDK不做领域验收，宿主还需校验文件/data一致。result文件是域侧唯一交付面，data_json只是SDK传输镜像。
+
+
+## 累计文件包与领域协议的边界
+
+pack 只接受当前选中 best 且相对原始基线正收益，生成 comparison.md、全部累计变更与 baseline-files 副本；manifest 显式记录 add/modify/delete，支持二进制。apply-package 在改文件前验证整个包和目标基点，--reverse 恢复原树。
+
+领域 v1.2 files 不编码删除/二进制内联；deliver 对该情形明确拒绝，不能偷偷加字段或漏交。本地包只供明确支持其协议的独立消费者使用；当前没有接入原流程 apply 或 KEEP。租借型存在历史 code_edits 但缺完整累计清单时仍拒绝，避免声称支持却丢历史优化。
+
+validate-output 正状态至少有一支可读提案，best_proposal_id 必须指向可读提案；逐支坏提案不抹掉其余有效提案。CLI 全部坏提案返回非零；结构验证永不等同正式框架采纳。

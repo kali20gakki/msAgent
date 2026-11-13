@@ -73,6 +73,8 @@ class ToolRegistry:
 class BackendSpec:
     adapter: str
     model: str
+    # Per-call subprocess environment; never mutate the host environment for credentials.
+    env: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)
@@ -134,6 +136,7 @@ class AgentCall:
     subagents: dict[str, SubagentSpec] = field(default_factory=dict)
     timeout_sec: float | None = None
     resume: str | None = None  # 原生 CC session ID；None 表示新建会话。
+    max_turns: int | None = None
 
 
 @dataclass(frozen=True)

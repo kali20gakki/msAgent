@@ -27,8 +27,10 @@ python3 <skill_dir>/scripts/check_aisbench_env.py --env-cmd "conda activate ais_
   `pip install -e . --use-pep517`，服务化压测另装 `requirements/api.txt` +
   `requirements/extra.txt`），**经用户明确授权后才执行安装**，装完复检。
 
-环境/命令疑难排障可 `get_skill(name="run-aisbench-evaluation", category="benchmark")`
-查阅其 CLI 映射表与 URL 规则；**验收基准的执行一律走本 skill 脚本流程**，
+环境/命令疑难排障查阅 `run-aisbench-evaluation` 的 CLI 映射表与 URL 规则：旧 msagent 使用
+`get_skill(name="run-aisbench-evaluation", category="benchmark")`；独立 CC 使用原生
+`Skill(skill="role-skills:run-aisbench-evaluation")` 或 `Read` 已装载插件内的 SKILL.md。
+CC 未注册 `get_skill`，不能直接调用；**验收基准的执行一律走本 skill 脚本流程**，
 不套用其面向用户的分轮确认交互。
 
 ## 1. 压测启动（gen_aisbench_cmd.py 三模式）

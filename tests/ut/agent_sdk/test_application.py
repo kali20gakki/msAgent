@@ -25,8 +25,7 @@ def configuration(tmp_path):
     )
     document = {
         "version": 1,
-        "backend": "cc",
-        "backends": {"cc": {"adapter": "claude", "model": "test"}},
+        "backends": {"claude": {"model": "test"}},
         "application_tools": {
             "increment": {
                 "description": "Add one to the supplied integer",
@@ -36,7 +35,7 @@ def configuration(tmp_path):
                     "required": ["value"],
                     "additionalProperties": False,
                 },
-                "handler": {"file": "handlers.py", "function": "increment"},
+                "handler": {"file": "../handlers.py", "function": "increment"},
             },
         },
         "roles": {
@@ -44,7 +43,7 @@ def configuration(tmp_path):
             "child": {"system_prompt": {"inline": "child"}, "tools": {"application": ["increment"]}},
         },
     }
-    path = tmp_path / ".msagent" / "agent-sdk.yml"
+    path = tmp_path / ".tuner" / "agent-sdk.yaml"
     path.parent.mkdir()
     path.write_text(yaml.safe_dump(document), encoding="utf-8")
     return path, document

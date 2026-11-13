@@ -8,11 +8,10 @@ from __future__ import annotations
 import json
 import math
 import os
-from pathlib import Path
 import signal
 import subprocess
 import time
-
+from pathlib import Path
 
 _TERMINATE_GRACE_SEC = 0.25
 
@@ -136,10 +135,17 @@ def run_command(
                 except subprocess.TimeoutExpired as exc:
                     result["error"] = str(exc)
             result["returncode"] = process.returncode
+            if os.name != "nt" and not result["timed_out"]:
+                # A successful foreground harness must not leave background workers.
+                _terminate_tree(process, log_file)
     except OSError as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
         if process is not None:
             result["returncode"] = process.returncode
+    except BaseException:
+        if process is not None:
+            _terminate_tree(process, log_file)
+        raise
     result["duration_s"] = time.monotonic() - started
     result["ok"] = (
         result["returncode"] == 0

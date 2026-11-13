@@ -85,10 +85,11 @@ class AgentSDK:
         approval_policy: str = "approve",
         timeout_sec: float | None = None,
         resume: str | None = None,
+        max_turns: int | None = None,
     ) -> AgentResult:
         """Reload the project's YAML and bind tools separately on every invocation."""
         # 配置来源与执行 workspace 分离，候选 worktree 无需复制项目注册配置。
-        path = self.config_path or (self.project_root or Path(workspace).resolve()) / ".msagent" / "agent-sdk.yml"
+        path = self.config_path or (self.project_root or Path(workspace).resolve()) / ".tuner" / "agent-sdk.yaml"
         role = AgentConfig.load(path).resolve_role(role_id)
         registries = dict(role_tools or {})
         # 顶层显式绑定优先；复制 mapping，避免改写调用方传入的角色工具表。
@@ -115,6 +116,7 @@ class AgentSDK:
                 approval_policy=approval_policy,
                 timeout_sec=min(budgets) if budgets else None,
                 resume=resume,
+                max_turns=max_turns,
             )
         )
 
@@ -128,10 +130,18 @@ class AgentSDK:
             raise RuntimeError("AgentSDK is closed")
         if call.backend.adapter != "claude":
             raise ValueError("Only the claude backend is implemented")
+        if not isinstance(call.backend.model, str) or not call.backend.model.strip():
+            raise ValueError("A nonempty backend model is required")
+        if not isinstance(call.backend.env, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str) for key, value in call.backend.env.items()
+        ):
+            raise ValueError("Backend env must map strings to strings")
         if call.approval_policy not in {"approve", "reject", "error"}:
             raise ValueError("approval_policy must be approve, reject, or error")
         if call.resume is not None and (not isinstance(call.resume, str) or not call.resume.strip()):
             raise ValueError("resume must be a nonempty session ID or None")
+        if call.max_turns is not None and (type(call.max_turns) is not int or call.max_turns < 1):
+            raise ValueError("max_turns must be a positive integer or None")
         if not call.run_id or not call.invocation_id or not call.role_id:
             raise ValueError("run_id, invocation_id, and role_id are required")
         if call.timeout_sec is not None and (not math.isfinite(call.timeout_sec) or call.timeout_sec <= 0):

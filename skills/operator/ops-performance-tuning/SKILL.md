@@ -14,6 +14,14 @@ description: Compile, profile, diagnose, optimize, and compare Ascend NPU operat
 - 从零开发、CUDA 迁移或接口设计：先完成开发流程，算子可运行后再使用本 Skill。
 - 只要求解释 profiling 指标：只执行相应诊断，不修改源码。
 
+## 运行模式：旧控制面与独立 CC Kernel
+
+- 旧 msagent Tuner 会话使用下文控制面段落及其真实注册工具，原有门禁和执行归属不变。
+- 独立 CC Kernel 没有注册 `run_test`、`emit_intent`、`get_state`、`get_artifact`、`why_denied` 或 `op.*` 动作。`op_machine.py` 的 OT 门禁不会自动随技能迁入；不得模拟调用或启动旧 Coordinator。通过 CC `Read/Glob/Grep` 读取授权证据，以 `Write/Edit` 修改隔离源码，以 `Bash` 执行真实工程命令。
+- 使用 kernel-local-v0.2 支持库时，`python -m msagent.kernel_agent --brief <brief> --run-root <root> test --context <context> --label <label> --allow-local-execution` 负责 build/effective/align/accuracy/perf、best 与失败恢复；NPU 另传匹配授权的 `--host`。无该计划时按授权直接执行工程 harness，不能把本技能脚本输出冒充支持库验收或正式控制面结论。
+- 独立 Kernel 的停止判定与小收益保留以其角色契约为准：支持库内部调用独立停止脚本并保留原始/适配 verdict；没有 kernel 目标时不因首个超噪声收益直接收手。下文旧默认阈值与噪声内回滚规则不覆盖该契约。
+- 结果写冻结 brief 指定的 result 文件并返回 SDK 镜像；`emit_intent(op.edit)` 和旧 tuning_result 不是独立入口的交付面。所有内部读数仍是 claim，正式采纳由宿主决定。
+
 > **在 Tuner 闭环里运行时**（控制面经 OPERATOR_TUNING 阶段驱动）：本 skill 仍是算子
 > 调优**方法**的权威——Bound 怎么读、机制怎么选、同型案例怎么路由、单变量怎么迭代。
 > 但 **Step 编号不是执行顺序的授权：现在该做哪一步由控制面的子状态机决定**，本文件说的

@@ -6,9 +6,17 @@ import hashlib
 import shutil
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-from .context import LOCAL_PROFILE, KernelContext, contained, plan_signature, source_manifest
+from .context import (
+    LOCAL_PROFILE,
+    KernelContext,
+    contained,
+    plan_signature,
+    source_manifest,
+)
 from .contracts import ContractError, atomic_json, finite_number, read_json
 from .domain_contract import validate_proposal, validate_result
+from .iterations import best_label
+from .validation import runtime_manifest
 
 
 def relative_path(root: Path, value: str) -> Path:
@@ -23,6 +31,9 @@ def inspect_output(context: KernelContext, result: dict | None = None) -> dict:
     if result is None:
         result = read_json(context.result_path)
     errors, warnings, proposals = [], [], []
+    if not isinstance(result, dict):
+        return {"structurally_readable": False, "contract_validated": False, "framework_accepted": False,
+                "readable_proposal_count": 0, "errors": ["result must be an object"], "warnings": [], "proposals": []}
     try:
         validate_result(result)
     except ContractError as exc:
@@ -41,19 +52,27 @@ def inspect_output(context: KernelContext, result: dict | None = None) -> dict:
                 validate_proposal(proposal)
                 if proposal["id"] in ids or proposal["priority"] in priorities:
                     raise ContractError("duplicate proposal id or priority")
-                ids.add(proposal["id"])
-                priorities.add(proposal["priority"])
                 for file in proposal["change"]["files"]:
+                    relative_path(context.workspace, file["path"])
                     if "content" in file and hashlib.sha256(file["content"].encode("utf-8")).hexdigest() != file["sha256"]:
                         raise ContractError(f"content sha256 mismatch: {file['path']}")
                 for artifact in proposal["artifacts"]:
                     if not relative_path(context.evidence, artifact).is_file():
                         raise ContractError(f"artifact missing: {artifact}")
+                ids.add(proposal["id"])
+                priorities.add(proposal["priority"])
                 entry.update(readable=True, kind=proposal["kind"])
             except (ContractError, TypeError) as exc:
                 entry["error"] = str(exc)
             proposals.append(entry)
     positive = result.get("status") in {"completed", "partial"}
+    readable_count = sum(p["readable"] for p in proposals)
+    if positive and not readable_count:
+        errors.append("positive delivery requires at least one readable proposal")
+    claimed = result.get("claimed_summary")
+    best = claimed.get("best_proposal_id") if isinstance(claimed, dict) else None
+    if best is not None and best not in ids:
+        errors.append("best_proposal_id does not identify a readable proposal")
     if context.brief["resource_grant"] is not None:
         if positive and (len(proposals) != 1 or not proposals[0]["readable"]
                          or proposals[0].get("kind") != "config_snapshot"):
@@ -76,6 +95,7 @@ def inspect_output(context: KernelContext, result: dict | None = None) -> dict:
         except ContractError as exc:
             warnings.append(f"private_state unavailable (non-blocking): {exc}")
     return {"structurally_readable": not errors, "contract_validated": not errors,
+            "readable_proposal_count": readable_count,
             "framework_accepted": False, "errors": errors, "warnings": warnings,
             "proposals": proposals}
 
@@ -113,21 +133,46 @@ def pack(context: KernelContext, plan_ref: str, label: str, *, summary: str,
         raise ContractError("baseline/candidate measurement protocols differ")
     b = finite_number(baseline.get("kernel_avg_us"), "baseline_us", positive=True)
     c = finite_number(candidate.get("kernel_avg_us"), "candidate_us", positive=True)
+    if c >= b or label != best_label(context):
+        raise ContractError("pack requires the selected best candidate with positive baseline gain")
+    if candidate.get("runtime_files") != runtime_manifest(context, plan):
+        raise ContractError("runtime artifacts changed after measurement; revalidate")
+    if "error" in candidate.get("stop_evaluation", {}):
+        raise ContractError("candidate has no valid stopping evaluation")
+    restoration = context.evidence / "restore.json"
+    if restoration.is_file() and read_json(restoration).get("runtime_revalidation_required"):
+        raise ContractError("restored runtime has not passed revalidation")
     directory = context.writable(context.evidence / "packages" / label)
     if directory.exists():
         raise ContractError("package already exists; choose a new candidate label")
     changes = []
-    for name, sha in candidate["source_files"].items():
+    for name in sorted(set(snapshot["files"]) | set(candidate["source_files"])):
+        sha = candidate["source_files"].get(name)
+        baseline_sha = snapshot["files"].get(name)
         original = context.scratch / "baseline-source/files" / name
-        if hashlib.sha256(original.read_bytes()).hexdigest() != snapshot["files"][name]:
+        if baseline_sha is not None and hashlib.sha256(original.read_bytes()).hexdigest() != baseline_sha:
             raise ContractError("prepared baseline snapshot has been modified")
-        if sha != snapshot["files"][name]:
-            changes.append({"path": name, "sha256": sha, "baseline_sha256": snapshot["files"][name]})
+        if sha != baseline_sha:
+            operation = "delete" if sha is None else "add" if baseline_sha is None else "modify"
+            changes.append({"path": name, "sha256": sha, "baseline_sha256": baseline_sha, "operation": operation})
     if not changes:
         raise ContractError("no declared source changes to package")
+    comparison = context.writable(directory / "comparison.md")
     directory.mkdir(parents=True)
+    rows = ["# Operator comparison", "", "Baseline precision: pass; candidate precision: pass.", "",
+            "| Case | Baseline median us | Candidate median us |", "|---|---:|---:|"]
+    for key, row in baseline["case_performance"].items():
+        rows.append(f"| {key} | {row['median_us']} | {candidate['case_performance'][key]['median_us']} |")
+    comparison.write_text("\n".join(rows) + "\n", encoding="utf-8")
     for change in changes:
         name = change["path"]
+        if change["baseline_sha256"] is not None:
+            original = context.scratch / "baseline-source/files" / name
+            backup = context.writable(directory / "baseline-files" / name)
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(original, backup)
+        if change["operation"] == "delete":
+            continue
         destination = context.writable(directory / "files" / name)
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, destination)
@@ -142,13 +187,19 @@ def pack(context: KernelContext, plan_ref: str, label: str, *, summary: str,
               "measurement_protocol": candidate["measurement_protocol"],
               "evidence": [p.relative_to(context.workspace).as_posix() for p in
                            (context.evidence / "tests/baseline/validation.json",
-                            context.evidence / "tests" / label / "validation.json")]}
+                            context.evidence / "tests" / label / "validation.json", comparison)]}
     atomic_json(context.writable(directory / "package_manifest.json"), report)
     if proposal_template:
         proposal = read_json(relative_path(context.workspace, proposal_template))
         result = read_json(relative_path(context.workspace, result_template))
         validate_proposal(proposal)
         validate_result(result)
+        actual = {(f["path"], f["sha256"]) for f in proposal["change"]["files"]}
+        expected_files = {(f["path"], f["sha256"]) for f in changes}
+        if actual != expected_files:
+            raise ContractError("proposal template does not describe the measured source changes")
+        if proposal["change"]["serving_flags"] or proposal["change"]["env"]:
+            raise ContractError("local source tests do not validate template flag/environment changes")
         proposal_path = context.writable(directory / "proposal.json")
         expected = proposal_path.relative_to(context.workspace).as_posix()
         if result["proposals"] != [expected]:

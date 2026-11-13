@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -13,6 +14,7 @@ from jsonschema import Draft202012Validator
 
 from .application import ApplicationToolSpec
 from .command import parse_command
+from .environment import claude_environment, workspace_environment
 from .models import (
     BUILTIN_TOOLS,
     BackendSpec,
@@ -22,21 +24,26 @@ from .models import (
     ToolPolicy,
     ToolRegistry,
 )
+from .skills import resolve_skill_roots, resolve_skills
+
+CONFIG_SCHEMA = json.loads(Path(__file__).with_name("agent-sdk.schema.json").read_text(encoding="utf-8"))
+_CONFIG_VALIDATOR = Draft202012Validator(CONFIG_SCHEMA)
 
 
-def _expand(value):
+def _expand(value, env=None):
     # 只展开 YAML 值中的显式 ${NAME}，不执行 shell，也不展开提示词文件正文。
     if isinstance(value, dict):
-        return {key: _expand(item) for key, item in value.items()}
+        return {key: _expand(item, env) for key, item in value.items()}
     if isinstance(value, list):
-        return [_expand(item) for item in value]
+        return [_expand(item, env) for item in value]
     if isinstance(value, str):
 
         def substitute(match):
             name = match.group(1)
-            if name not in os.environ:
+            source = os.environ if env is None else env
+            if name not in source:
                 raise ValueError(f"Missing environment variable: {name}")
-            return os.environ[name]
+            return source[name]
 
         return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", substitute, value)
     return value
@@ -107,16 +114,17 @@ class AgentConfig:
     """Read exactly one explicit project config; no parent-directory search."""
 
     def __init__(self, path: Path, document: dict):
-        _keys(
-            document,
-            {"version", "root", "backend", "backends", "roles", "mcp_servers", "application_tools"},
-            "config",
-        )
-        if document.get("version") != 1:
-            raise ValueError("Agent SDK config version must be 1")
-        self.path = path
-        self.root = (path.parent / document.get("root", "..")).resolve()
+        error = next(_CONFIG_VALIDATOR.iter_errors(document), None)
+        if error is not None:
+            location = ".".join(map(str, error.absolute_path)) or "config"
+            label = "Unknown keys" if error.validator == "additionalProperties" else "Invalid configuration"
+            raise ValueError(f"{label} at {location}: {error.message}")
+        self.path = Path(path).resolve()
+        # Installed assets and config travel together; paths never depend on the caller's cwd.
+        self.root = self.path.parent
+        self.environment = workspace_environment(self.path)
         self.document = document
+        self.skill_roots = resolve_skill_roots(_expand(document.get("skill_roots", {}), self.environment), self.root)
         definitions = document.get("application_tools", {})
         if not isinstance(definitions, dict):
             raise TypeError("application_tools must be a mapping")
@@ -140,12 +148,12 @@ class AgentConfig:
             raise ValueError(f"Cyclic subagent roles: {' -> '.join((*_stack, role_id))}")
         if role_id not in self.document.get("roles", {}):
             raise ValueError(f"Unknown role: {role_id}")
-        raw = _expand(self.document["roles"][role_id])
-        _keys(raw, {"backend", "system_prompt", "skills", "mcp", "tools", "limits", "subagents"}, role_id)
-        backend_id = raw.get("backend", self.document.get("backend"))
-        backend = _expand(self.document.get("backends", {}).get(backend_id, {}))
-        _keys(backend, {"adapter", "model"}, "backend")
-        if backend.get("adapter") != "claude" or not backend.get("model"):
+        raw = _expand(self.document["roles"][role_id], self.environment)
+        backend_id = raw.get("backend", self.document.get("backend", "claude"))
+        backend = _expand(self.document.get("backends", {}).get(backend_id, {}), self.environment)
+        source = {**self.environment, **backend.get("env", {})}
+        model = raw.get("model", backend.get("model")) or source.get("CLAUDE_MODEL") or "sonnet"
+        if not isinstance(model, str) or not model.strip():
             raise ValueError(f"Role {role_id} requires a configured claude backend and model")
         prompt = raw.get("system_prompt", {})
         _keys(prompt, {"files", "inline"}, "system_prompt")
@@ -187,9 +195,9 @@ class AgentConfig:
             children[name] = replace(self.resolve_role(name, (*_stack, role_id)), description=description)
         return ResolvedRole(
             role_id,
-            BackendSpec(**backend),
+            BackendSpec(backend_id, model, claude_environment(model, backend.get("env", {}), self.environment)),
             system_prompt,
-            tuple(self._skill(item) for item in raw.get("skills", [])),
+            resolve_skills(raw.get("skills", []), self.root, self.skill_roots),
             servers,
             policy,
             timeout,
@@ -214,7 +222,7 @@ class AgentConfig:
         handler = raw.get("handler", {})
         if isinstance(handler, dict) and handler.get("type") == "command":
             return ApplicationToolSpec(
-                name, description, schema, command_spec=parse_command(handler, schema, self.root)
+                name, description, schema, command_spec=parse_command(handler, schema, self.root, self.environment)
             )
         _keys(handler, {"type", "file", "module", "function"}, f"application_tools.{name}.handler")
         if handler.get("type", "python") != "python":
@@ -235,22 +243,13 @@ class AgentConfig:
             raise ValueError(f"Application tool {name} has an invalid module name")
         return ApplicationToolSpec(name, description, schema, function, file, source if file is None else None)
 
-    def _skill(self, raw: dict) -> SkillSpec:
-        # 此处只解析路径；frontmatter 和配套资源在 invocation 准备阶段处理。
-        _keys(raw, {"id", "path"}, "skill")
-        path = (self.root / raw["path"]).resolve()
-        path = path / "SKILL.md" if path.is_dir() else path
-        if path.name != "SKILL.md" or not path.is_file():
-            raise ValueError(f"Skill must point to SKILL.md: {path}")
-        return SkillSpec(raw["id"], path)
-
     def _server(self, name: str) -> MCPServerSpec:
         # application 留给 SDK 的进程内工具桥，外部服务不能占用这个名称。
         if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", name) or name == "application":
             raise ValueError(f"Invalid or reserved MCP server ID: {name}")
         if name not in self.document.get("mcp_servers", {}):
             raise ValueError(f"Unknown MCP server: {name}")
-        raw = _expand(self.document["mcp_servers"][name])
+        raw = _expand(self.document["mcp_servers"][name], self.environment)
         _keys(raw, {"transport", "command", "args", "cwd", "env", "url", "headers"}, "mcp_server")
         kind = raw.get("transport")
         if kind == "stdio":

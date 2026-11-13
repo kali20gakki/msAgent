@@ -199,7 +199,7 @@ def _invalid_constant(value):
     raise ValueError(f"Invalid JSON constant: {value}")
 
 
-def parse_command(raw: dict, schema: dict, root: Path) -> CommandSpec:
+def parse_command(raw: dict, schema: dict, root: Path, environment=None) -> CommandSpec:
     allowed = {"type", "command", "args", "cwd", "env", "timeout_sec", "output"}
     if raw.keys() - allowed:
         raise ValueError(f"Unknown command handler keys: {sorted(raw.keys() - allowed)}")
@@ -234,9 +234,10 @@ def parse_command(raw: dict, schema: dict, root: Path) -> CommandSpec:
 
     def expand(match):
         name = match[1]
-        if name not in os.environ:
+        source = os.environ if environment is None else environment
+        if name not in source:
             raise ValueError(f"Missing environment variable: {name}")
-        return os.environ[name]
+        return source[name]
 
     env = {key: re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", expand, value) for key, value in env.items()}
     timeout = raw.get("timeout_sec", 300)

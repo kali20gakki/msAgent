@@ -2,15 +2,52 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from pathlib import Path
+import hashlib
 import time
+from datetime import UTC, datetime, timezone
 
 from . import __version__
 from .artifacts import commit_result, identity_echo, pack
 from .context import KernelContext
 from .contracts import ContractError, atomic_json, finite_number, read_json
 from .domain_contract import validate_proposal
+
+
+def baseline_files(context, plan: dict) -> list[dict]:
+    """Recover the complete prior code edit set from an explicit frozen inventory."""
+    edits = context.brief["baseline_reference"]["effective_config"]["code_edits"]
+    if not edits:
+        return []
+    ref = plan.get("baseline_inventory_file")
+    if not ref:
+        raise ContractError("existing code_edits require baseline_inventory_file; refusing to drop history")
+    inventory = read_json(context.evidence_reference(ref))
+    files = inventory.get("files")
+    if not isinstance(files, list):
+        raise ContractError("baseline inventory requires files")
+    declared = {}
+    from .artifacts import relative_path
+    for entry in files:
+        if not isinstance(entry, dict) or set(entry) != {"path", "sha256", "content"}:
+            raise ContractError("baseline inventory files require path/sha256/content")
+        relative_path(context.workspace, entry["path"])
+        if not isinstance(entry["content"], str) or hashlib.sha256(entry["content"].encode()).hexdigest() != entry["sha256"]:
+            raise ContractError("baseline inventory content fingerprint mismatch")
+        if entry["path"] in declared:
+            raise ContractError("duplicate baseline inventory file")
+        declared[entry["path"]] = entry
+    expected = {}
+    for edit in edits:
+        if not isinstance(edit.get("path"), str) or not isinstance(edit.get("sha256"), str):
+            raise ContractError("prior code_edits must identify path/sha256 for complete snapshot delivery")
+        expected[edit["path"]] = edit["sha256"]
+    if {p: f["sha256"] for p, f in declared.items()} != expected:
+        raise ContractError("baseline inventory does not exactly cover prior code_edits")
+    snapshot = read_json(context.scratch / "baseline-source/manifest.json")["files"]
+    for name, entry in declared.items():
+        if name in plan["files"] and snapshot.get(name) != entry["sha256"]:
+            raise ContractError("prepared baseline differs from the cumulative inventory")
+    return files
 
 
 def result_object(context: KernelContext, *, status: str, detail: str,
@@ -33,7 +70,7 @@ def result_object(context: KernelContext, *, status: str, detail: str,
                                 "claimed_e2e_delta_pct": None, "claimed_vs": None, "best_round": None},
             "provenance": {"agent": {"name": "kernel-agent", "version": __version__, "runtime": runtime},
                            "timing": {"started": state["started"],
-                                      "ended": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                                      "ended": datetime.fromtimestamp(now, UTC).isoformat(),
                                       "wall_clock_s": int(elapsed), "turns_used": turns_used},
                            "budget_exhausted": budget_exhausted}}
 
@@ -48,14 +85,22 @@ def deliver(context: KernelContext, plan_ref: str, label: str, *, summary: str,
     plan = context.plan(plan_ref)
     grant = context.brief["resource_grant"]
     effective = context.brief["baseline_reference"]["effective_config"]
-    if grant is not None and effective["code_edits"]:
-        raise ContractError("leased snapshot with existing code_edits requires a complete baseline file inventory; not implemented")
+    prior_files = baseline_files(context, plan) if grant else []
     report = pack(context, plan_ref, label, summary=summary)
     directory = context.evidence / "packages" / label
     files = []
     for file in report["files"]:
-        content = (directory / "files" / file["path"]).read_bytes().decode("utf-8")
+        if file["operation"] == "delete":
+            raise ContractError("v1.2 files does not encode deletion; use the package manifest with an explicit compatible consumer")
+        try:
+            content = (directory / "files" / file["path"]).read_bytes().decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ContractError("v1.2 inline content cannot encode binary files; use the package manifest with an explicit compatible consumer") from exc
         files.append({"path": file["path"], "sha256": file["sha256"], "content": content})
+    if grant:
+        combined = {entry["path"]: entry for entry in prior_files}
+        combined.update({entry["path"]: entry for entry in files})
+        files = list(combined.values())
     claim = report["internal_validation"]
     kind = "config_snapshot" if grant is not None else "files"
     proposal = {"id": label, "priority": 1, "title": summary,

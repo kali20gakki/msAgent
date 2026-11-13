@@ -1,0 +1,150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent SDK role configuration",
+  "description": "Installed as workspace/.tuner/agent-sdk.yaml. All relative resource paths are relative to this YAML file; use ../tuner and ../.claude/skills for workspace assets. Workspace .env supplies provider settings, exported environment takes precedence. Runtime validation also checks references, files and environment variables.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "backends", "roles"],
+  "properties": {
+    "version": {"const": 1, "description": "Configuration format version."},
+    "backend": {"const": "claude", "default": "claude", "description": "Default runtime. Only Claude Code is implemented."},
+    "backends": {
+      "type": "object", "additionalProperties": false, "required": ["claude"],
+      "properties": {
+        "claude": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "model": {"$ref": "#/$defs/text", "description": "Optional default model. Role model overrides this; otherwise use CLAUDE_MODEL from the launch environment or workspace .env, then sonnet. Supports ${NAME}."},
+            "env": {"$ref": "#/$defs/environment", "description": "Claude subprocess environment overrides, e.g. ANTHROPIC_API_KEY and ANTHROPIC_BASE_URL. Prefer ${NAME} references; never changes os.environ. Overrides the launch environment, which overrides workspace .env."}
+          }
+        }
+      }
+    },
+    "roles": {
+      "type": "object", "minProperties": 1,
+      "additionalProperties": {"$ref": "#/$defs/role"}
+    },
+    "skill_roots": {
+      "type": "object",
+      "propertyNames": {"type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"},
+      "additionalProperties": {"$ref": "#/$defs/text"},
+      "description": "所有角色共享的 Skill 分组目录。路径相对 YAML 所在目录，支持 ${NAME}；目录必须存在，不会自动授予角色其中的 Skill。"
+    },
+    "application_tools": {
+      "type": "object", "propertyNames": {"$ref": "#/$defs/applicationName"},
+      "additionalProperties": {"$ref": "#/$defs/applicationTool"}
+    },
+    "mcp_servers": {
+      "type": "object", "propertyNames": {"$ref": "#/$defs/serverName"},
+      "additionalProperties": {"$ref": "#/$defs/mcpServer"}
+    }
+  },
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "names": {"type": "array", "items": {"$ref": "#/$defs/text"}, "uniqueItems": true},
+    "argv": {"type": "array", "items": {"type": "string"}},
+    "environment": {"type": "object", "additionalProperties": {"type": "string"}},
+    "timeout": {"type": "number", "exclusiveMinimum": 0},
+    "applicationName": {"type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$", "not": {"const": "delegate"}},
+    "serverName": {"type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$", "not": {"const": "application"}},
+    "role": {
+      "type": "object", "additionalProperties": false, "required": ["system_prompt"],
+      "properties": {
+        "backend": {"const": "claude"},
+        "model": {"$ref": "#/$defs/text", "description": "Optional role-specific model; overrides backends.claude.model without changing credentials."},
+        "system_prompt": {
+          "type": "object", "additionalProperties": false, "minProperties": 1,
+          "properties": {
+            "files": {"$ref": "#/$defs/names", "description": "Read in order, relative to the config directory. File contents are not environment-expanded."},
+            "inline": {"type": "string", "description": "Appended after prompt files; supports ${NAME}. Combined prompt must be nonempty."}
+          }
+        },
+        "skills": {
+          "type": "array", "items": {"$ref": "#/$defs/skill"},
+          "description": "支持路径简写、group:name、group:* 和显式 id/path 混用。通配符仅发现分组直接子目录中的 SKILL.md，并按目录名排序；相同 ID/文件去重，同 ID 不同文件报错。"
+        },
+        "mcp": {"$ref": "#/$defs/names", "description": "Selected mcp_servers IDs. Connection does not authorize all tools."},
+        "tools": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "builtin": {"type": "array", "uniqueItems": true, "items": {"enum": ["read_file", "search", "write_file", "edit_file", "shell"]}},
+            "application": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/applicationName"}},
+            "mcp": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*/[^/*]+$"}, "description": "Exact server/tool grants; no wildcards."}
+          }
+        },
+        "limits": {
+          "type": "object", "additionalProperties": false,
+          "properties": {"timeout_sec": {"anyOf": [{"$ref": "#/$defs/timeout"}, {"type": "null"}]}}
+        },
+        "subagents": {"type": "object", "additionalProperties": {"$ref": "#/$defs/text"}, "description": "Child role ID to delegation description. Every child must be registered in roles; cycles are rejected."}
+      }
+    },
+    "skill": {
+      "oneOf": [
+        {"$ref": "#/$defs/text", "description": "Skill 目录或 SKILL.md 的路径（相对 YAML，ID 为目录名），或 skill_roots 中的 group:name / group:* 选择器。Windows 绝对路径也按路径处理。"},
+        {
+          "type": "object", "additionalProperties": false, "required": ["id", "path"],
+          "properties": {
+            "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+            "path": {"$ref": "#/$defs/text", "description": "Skill 目录或 SKILL.md，相对 YAML 所在目录。可用显式 ID 解决目录名不合法或同名冲突。"}
+          }
+        }
+      ]
+    },
+    "applicationTool": {
+      "type": "object", "additionalProperties": false, "required": ["description", "input_schema", "handler"],
+      "properties": {
+        "description": {"$ref": "#/$defs/text"},
+        "input_schema": {"type": "object", "required": ["type"], "properties": {"type": {"const": "object"}}, "description": "JSON Schema 2020-12 for tool arguments; checked at registration and invocation."},
+        "handler": {"oneOf": [{"$ref": "#/$defs/pythonHandler"}, {"$ref": "#/$defs/commandHandler"}]}
+      }
+    },
+    "pythonHandler": {
+      "type": "object", "additionalProperties": false, "required": ["function"],
+      "oneOf": [{"required": ["file"]}, {"required": ["module"]}],
+      "properties": {
+        "type": {"const": "python", "default": "python"},
+        "file": {"$ref": "#/$defs/text", "description": "Existing .py file relative to config directory. Mutually exclusive with module."},
+        "module": {"$ref": "#/$defs/text", "description": "Installed Python module import path."},
+        "function": {"$ref": "#/$defs/text", "description": "Async callable accepting a dict and returning a JSON-serializable dict."}
+      }
+    },
+    "commandHandler": {
+      "type": "object", "additionalProperties": false, "required": ["type", "command"],
+      "properties": {
+        "type": {"const": "command"},
+        "command": {"$ref": "#/$defs/text", "description": "Native executable. Bare names use PATH; paths are relative to config directory. No implicit shell."},
+        "args": {"$ref": "#/$defs/argv", "description": "Separate argv items; {property} placeholders reference scalar input_schema properties."},
+        "cwd": {"$ref": "#/$defs/text", "default": ".", "description": "Existing directory relative to config directory, independent of invocation workspace."},
+        "env": {"$ref": "#/$defs/environment", "description": "Command environment overrides; supports ${NAME}."},
+        "timeout_sec": {"$ref": "#/$defs/timeout", "default": 300},
+        "output": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "format": {"enum": ["text", "json"], "default": "text"},
+            "max_output_bytes": {"type": "integer", "minimum": 1, "default": 1048576}
+          }
+        }
+      }
+    },
+    "mcpServer": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["transport", "command"],
+          "properties": {
+            "transport": {"const": "stdio"}, "command": {"$ref": "#/$defs/text"},
+            "args": {"$ref": "#/$defs/argv"}, "cwd": {"$ref": "#/$defs/text"},
+            "env": {"$ref": "#/$defs/environment"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["transport", "url"],
+          "properties": {
+            "transport": {"enum": ["http", "sse"]}, "url": {"$ref": "#/$defs/text"},
+            "headers": {"$ref": "#/$defs/environment"}
+          }
+        }
+      ]
+    }
+  }
+}
