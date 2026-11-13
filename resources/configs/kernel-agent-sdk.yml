@@ -1,0 +1,58 @@
+# Source-checkout deployment profile. Pass this file via AgentSDK(config_path=...).
+# root resolves from resources/configs to the repository root; do not copy this
+# YAML alone into .msagent without adjusting root and shipping the referenced files.
+version: 1
+root: ../..
+backend: cc
+backends:
+  cc:
+    adapter: claude
+    model: "${KERNEL_AGENT_MODEL}"
+mcp_servers: {}
+roles:
+  kernel:
+    system_prompt:
+      files:
+        - resources/configs/default/prompts/roles/kernel/agent.md
+    skills:
+      - id: hotspot-op-attribution
+        path: skills/tuner/hotspot-op-attribution/SKILL.md
+      - id: ops-performance-tuning
+        path: skills/operator/ops-performance-tuning/SKILL.md
+      - id: msot-msopprof-operator-profiler
+        path: skills/operator/msot-msopprof-operator-profiler/SKILL.md
+      - id: mssanitizer-basic-usage
+        path: skills/operator/mssanitizer-basic-usage/SKILL.md
+      - id: msdebug-basic-usage
+        path: skills/operator/msdebug-basic-usage/SKILL.md
+      - id: mstx-report-soft-sync
+        path: skills/operator/mstx-report-soft-sync/SKILL.md
+      - id: ascend-op-rebuild
+        path: skills/tuner/ascend-op-rebuild/SKILL.md
+      - id: vllm-operator-e2e-test
+        path: skills/tuner/vllm-operator-e2e-test/SKILL.md
+      - id: glue-waste-elimination
+        path: skills/tuner/glue-waste-elimination/SKILL.md
+      - id: triton-pattern-cards
+        path: skills/tuner/triton-pattern-cards/SKILL.md
+      - id: operator-accuracy-suite-generator
+        path: skills/tuner/operator-accuracy-suite-generator/SKILL.md
+      - id: operator-performance-suite-generator
+        path: skills/tuner/operator-performance-suite-generator/SKILL.md
+      - id: compare-result-analyzer
+        path: skills/accuracy/compare-result-analyzer/SKILL.md
+      - id: ascend-fusion-op-replace
+        path: skills/profiler/ascend-fusion-op-replace/SKILL.md
+      - id: op-mfu-profiler
+        path: skills/profiler/op-mfu-profiler/SKILL.md
+      - id: tuner-workflow-controller
+        path: skills/tuner/tuner-workflow-controller/SKILL.md
+      - id: github-raw-fetch
+        path: skills/basic/github-raw-fetch/SKILL.md
+    mcp: []
+    tools:
+      builtin: [read_file, search, write_file, edit_file, shell]
+      application: []
+      mcp: []
+    limits: {}
+    subagents: {}
