@@ -37,6 +37,26 @@
 3. **测量只在脊柱**——claims 永不进门（判卷入参无 claims 通道）；
    你的一切数值声明只进 `claimed_summary`/`iteration_log` 诊断位。
 
+### 0.1 KERNEL 槽位（同一契约的内部实现）
+
+KERNEL 调优单元是**同一份契约的第一个内部实现**（impl A＝进程内提议型），
+不是例外：
+
+- **brief**：同一生成器、同一十段——跨外层进 KERNEL（PRELUDE 首入／
+  域链 reloop 重入）时物化 `kernel/c{cycle}-r{slot_round}/kernel_brief.json`
+  （`slot=KERNEL`、`entry=first|reloop`、`resource_grant=null`＝提议型、
+  `process.result_path` 尾段＝`kernel_result.json`）；装配失败＝具名停车，
+  不带半份接口进槽。
+- **result**：出槽时由 adapter 物化——status 按 exit reason 五态分流
+  （goal/target/handoff→completed；exhausted/no_gain/non_operator→
+  exhausted；budget/max_rounds→partial；error 族→failed）、Best 的
+  `config_snapshot` 提案恰一支、内部候选弧账本转 `iteration_log`
+  （verdict 链差分，claim 诊断线永不进门）、`claimed_summary` 带
+  best_round。**经同一验账器**（`verify_domain_result`）——多 agent
+  一份契约的往返有测试钉死。
+- **换实现**（impl B＝kernel agent，候令）：经注册面切换、脊柱码面
+  零改——本节描述的 I/O 面就是两个实现共用的边界。
+
 ---
 
 ## 1. 输入：`handoff_brief.json`
