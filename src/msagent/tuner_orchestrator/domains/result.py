@@ -53,7 +53,7 @@ __all__ = [
 ]
 
 # 契约版本词表门：与 brief 同版同律（更版＝契约变更，须过 schema 评审）
-RESULT_SCHEMA_VERSION = "1.2"
+RESULT_SCHEMA_VERSION = "1.3"
 
 # status 五态（§2 表——脊柱侧分流依据）
 STATUS_VALUES = ("completed", "partial", "exhausted", "failed", "needs_input")

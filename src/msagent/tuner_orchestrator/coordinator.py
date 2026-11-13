@@ -738,6 +738,48 @@ class Coordinator:
             round_no=self.machine.round_no,
         )
 
+    def _materialize_kernel_result_at_exit(self, decision: Any) -> None:
+        """KERNEL 槽位出口：物化 kernel result（adapter——内部终态→契约 result）。
+
+        入：``decision`` 出槽判定（reason 进 status 分流表；detail 进
+        status_detail）。出：无。落盘＋``kernel_result_materialized`` 事件；
+        物化失败＝事件里如实记（出口已定，不为接口件翻案——诊断面事件
+        呈报，外层谓词的在场判据随后续件接读盘面事实）。
+        """
+        from msagent.tuner_orchestrator.domains import kernel_slot
+
+        try:
+            path = kernel_slot.materialize_kernel_result(
+                run_dir=self.run_dir,
+                macro_cycle=self.machine.state.macro_cycle,
+                slot_round=self.machine.state.slot_round,
+                exit_reason=decision.reason,
+                exit_detail=str(decision.detail or ""),
+                code_id=str(self._code.get("code_id") or ""),
+            )
+        except (ValueError, OSError) as exc:
+            self.store.append_event(
+                "kernel_result_failed",
+                {"error": str(exc)},
+                phase=self.machine.phase,
+                round_no=self.machine.round_no,
+            )
+            return
+        self.store.append_event(
+            "kernel_result_materialized",
+            {
+                "path": path.relative_to(self.run_dir).as_posix(),
+                "status": kernel_slot._STATUS_OF_REASON.get(  # noqa: SLF001 - 同模块分流表
+                    decision.reason, "failed"
+                ),
+                "exit_reason": decision.reason,
+                "macro_cycle": self.machine.state.macro_cycle,
+                "slot_round": self.machine.state.slot_round,
+            },
+            phase=self.machine.phase,
+            round_no=self.machine.round_no,
+        )
+
     def _apply_decision(
         self, outcome: TickOutcome, decision: Any, phase: str
     ) -> TickOutcome:
@@ -800,6 +842,16 @@ class Coordinator:
             and pm.outer_of(decision.target) == pm.KERNEL
         ):
             self._materialize_kernel_brief_at_entry(phase)
+
+        # KERNEL 槽位出口（边界面）：跨外层出 KERNEL（收口／域接手）时物化
+        # kernel result——adapter 把内部终态映射到契约 result（status 分流／
+        # Best 的 config_snapshot／内部候选弧账本转 iteration_log）。
+        # iteration_log/claimed_summary 是 claim 诊断线，永不进任何判定门。
+        if (
+            pm.outer_of(phase) == pm.KERNEL
+            and pm.outer_of(decision.target) != pm.KERNEL
+        ):
+            self._materialize_kernel_result_at_exit(decision)
 
         # 换候选即换轮的伴生副作用：拒绝回流时结转候选账本——新轮读到
         # 自己的 hotspots（选中者已标 exhausted、pending 照搬、定位结论保留），

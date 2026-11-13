@@ -433,7 +433,7 @@ def _result() -> dict:
     best_round。
     """
     return {
-        "schema_version": "1.2",
+        "schema_version": "1.3",
         "brief_id": "brief-000042",
         "status": "partial",
         "status_detail": "预算尽：交付 2 提案，搜索空间尚余 3 支未扫",

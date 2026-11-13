@@ -357,3 +357,194 @@ def test_kernel_entry_hook_blocks_named_on_assembly_failure(tmp_path: Path):
         )
     finally:
         coordinator.close()
+
+
+# ---------------------------------------------------------------- exit 件
+
+
+def _seed_kernel_invocation(tmp_path: Path, *, verdicts: list[dict] | None = None,
+                            best: dict | None = None) -> Path:
+    """出：备齐出口件账面的 run（brief 已物化＋verdict 链＋effective-keep）。"""
+    run_dir = _seed_run(tmp_path)
+    kernel_slot.materialize_kernel_brief(
+        run_dir=run_dir,
+        resolved=dict(_RESOLVED),
+        params={},
+        macro_cycle=0,
+        slot_round=1,
+        entry="first",
+        code_id="ecf43482",
+    )
+    for index, verdict in enumerate(verdicts or [], start=1):
+        (run_dir / "state").mkdir(exist_ok=True)
+        (run_dir / "state" / f"verdict-{index}.json").write_text(
+            json.dumps(verdict, ensure_ascii=False), encoding="utf-8"
+        )
+    if best is not None:
+        (run_dir / "state" / "effective-r2-keep.json").write_text(
+            json.dumps(best, ensure_ascii=False), encoding="utf-8"
+        )
+    return run_dir
+
+
+def test_kernel_result_status_routing(tmp_path: Path):
+    """adapter 分流：goal_reached→completed、exhausted 族→exhausted、
+    budget/max_rounds→partial、未知/error→failed。"""
+    run_dir = _seed_kernel_invocation(tmp_path)
+    cases = {
+        "stop_goal_reached": "completed",
+        "target_reached": "completed",
+        "domain_handoff": "completed",
+        "stop_exhausted": "exhausted",
+        "stop_no_gain": "exhausted",
+        "close_non_operator": "exhausted",
+        "stop_budget": "partial",
+        "stop_max_rounds": "partial",
+        "close_with_error": "failed",
+        "mystery_reason": "failed",
+    }
+    for reason, expected in cases.items():
+        path = kernel_slot.materialize_kernel_result(
+            run_dir=run_dir,
+            macro_cycle=0,
+            slot_round=1,
+            exit_reason=reason,
+            exit_detail="",
+            code_id="x",
+        )
+        result = json.loads(path.read_text(encoding="utf-8"))
+        assert result["status"] == expected, reason
+        assert result["schema_version"] == "1.3"
+        assert result["brief_id"] == "brief-kernel-c0-r1"
+        assert result["provenance"]["agent"]["runtime"] == "internal-impl-a"
+
+
+def test_kernel_result_iteration_log_diffs_the_verdict_chain(tmp_path: Path):
+    """iteration_log＝verdict 链差分：每弧一条、kept_internally 按 directive、
+    弧间增量＝累计增益差分、best_round＝最大增量弧。"""
+    run_dir = _seed_kernel_invocation(
+        tmp_path,
+        verdicts=[
+            {
+                "reason": "round-1 正收益",
+                "round_directive": {"directive": "keep", "note": "保留"},
+                "derived_state": {"cumulative_gain_vs_baseline_pct": 2.0},
+            },
+            {
+                "reason": "round-2 更高",
+                "round_directive": {"directive": "keep", "note": "保留"},
+                "derived_state": {"cumulative_gain_vs_baseline_pct": 5.0},
+            },
+            {
+                "reason": "round-3 回退",
+                "round_directive": {"directive": "rollback", "note": "回退"},
+                "derived_state": {"cumulative_gain_vs_baseline_pct": 5.0},
+            },
+        ],
+    )
+    path = kernel_slot.materialize_kernel_result(
+        run_dir=run_dir,
+        macro_cycle=0,
+        slot_round=1,
+        exit_reason="stop_goal_reached",
+        exit_detail="",
+        code_id="x",
+    )
+    result = json.loads(path.read_text(encoding="utf-8"))
+    log_path = path.parent / result["iteration_log"]
+    log = json.loads(log_path.read_text(encoding="utf-8"))
+    assert [e["claimed_e2e_delta_pct"] for e in log["rounds"]] == [2.0, 3.0, 0.0]
+    assert [e["kept_internally"] for e in log["rounds"]] == [True, True, False]
+    assert log["best_round"] == 2
+
+
+def test_kernel_result_best_face_and_claimed_summary(tmp_path: Path):
+    """Best 面（effective-keep）在场且状态非失败：config_snapshot 提案恰一支
+    ＋claimed_summary（best_round＝生效轮、claimed＝累计增益）。"""
+    run_dir = _seed_kernel_invocation(
+        tmp_path,
+        verdicts=[
+            {
+                "reason": "r1",
+                "round_directive": {"directive": "keep"},
+                "derived_state": {"cumulative_gain_vs_baseline_pct": 3.0},
+            }
+        ],
+        best={
+            "effective_round": 2,
+            "cumulative_gain_vs_baseline_pct": 3.0,
+            "evidence": ["round-2/redeploy_result.json"],
+        },
+    )
+    path = kernel_slot.materialize_kernel_result(
+        run_dir=run_dir,
+        macro_cycle=0,
+        slot_round=1,
+        exit_reason="stop_goal_reached",
+        exit_detail="达标收口",
+        code_id="x",
+    )
+    result = json.loads(path.read_text(encoding="utf-8"))
+    assert result["proposals"] == ["proposals/kernel-best-config-snapshot.json"]
+    proposal = json.loads(
+        (path.parent / result["proposals"][0]).read_text(encoding="utf-8")
+    )
+    assert proposal["kind"] == "config_snapshot"
+    assert proposal["change"]["files"] == ["round-2/redeploy_result.json"]
+    assert result["claimed_summary"] == {
+        "best_proposal_id": "kernel-best-config-snapshot",
+        "best_round": 2,
+        "claimed_e2e_delta_pct": 3.0,
+        "claimed_vs": "baseline_reference",
+    }
+    assert result["status_detail"] == "达标收口"
+    # 失败态不带 Best（无提案、无声明汇总）
+    path = kernel_slot.materialize_kernel_result(
+        run_dir=run_dir,
+        macro_cycle=0,
+        slot_round=1,
+        exit_reason="close_with_error",
+        exit_detail="",
+        code_id="x",
+    )
+    result = json.loads(path.read_text(encoding="utf-8"))
+    assert result["proposals"] == [] and result["claimed_summary"] is None
+
+
+def test_kernel_exit_hook_materializes_on_kernel_departure(tmp_path: Path):
+    """KERNEL→CLOSE（跨外层出槽）触发出口物化＋事件；KERNEL 内部边不触发。"""
+    from msagent.tuner_orchestrator.phases import model as pm
+
+    run_dir = _seed_kernel_invocation(
+        tmp_path,
+        verdicts=[
+            {
+                "reason": "r1",
+                "round_directive": {"directive": "keep"},
+                "derived_state": {"cumulative_gain_vs_baseline_pct": 3.0},
+            }
+        ],
+    )
+    coordinator = _coordinator_at(run_dir, pm.DECIDE)
+    try:
+        _apply(coordinator, pm.DECIDE, pm.CLOSE, pm.ExitReason.STOP_GOAL_REACHED)
+        assert coordinator.machine.phase == pm.CLOSE
+        result_path = kernel_round_dir(run_dir, 0, 1) / "kernel_result.json"
+        assert result_path.is_file()
+        events = coordinator.store.events(event_type="kernel_result_materialized")
+        assert events and events[0]["payload"]["status"] == "completed"
+        assert events[0]["payload"]["exit_reason"] == "stop_goal_reached"
+    finally:
+        coordinator.close()
+
+    # KERNEL 内部边（E′→F）不出槽——零物化
+    run_dir2 = _seed_kernel_invocation(tmp_path / "second")
+    coordinator = _coordinator_at(run_dir2, pm.E_PRIME_REPROFILE)
+    try:
+        _apply(coordinator, pm.E_PRIME_REPROFILE, pm.F_DISTILL, pm.ExitReason.DISTILLED)
+        assert not (
+            kernel_round_dir(run_dir2, 0, 1) / "kernel_result.json"
+        ).exists()
+        assert coordinator.store.events(event_type="kernel_result_materialized") == []
+    finally:
+        coordinator.close()

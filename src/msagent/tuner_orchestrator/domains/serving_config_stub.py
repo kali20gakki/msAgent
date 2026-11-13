@@ -347,7 +347,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ended = time.time()
     result: dict[str, Any] = {
-        "schema_version": "1.2",
+        "schema_version": "1.3",
         "brief_id": brief_id,
         "status": "completed" if rel_paths else "exhausted",
         "identity_echo": echo,

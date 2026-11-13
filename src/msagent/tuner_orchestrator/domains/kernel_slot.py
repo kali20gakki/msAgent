@@ -1,20 +1,22 @@
-"""KERNEL 槽位边界（脊柱侧唯一耦合面）的入口件：kernel brief 物化。
+"""KERNEL 槽位边界（脊柱侧唯一耦合面）：kernel brief 与 kernel result 物化。
 
-边界三件中的 entry 在此落：跨外层进 KERNEL（PRELUDE 首入／域链 reloop
-重入）时装配并物化 kernel brief——brief 生成成功即入槽（fail-closed：
-装配失败＝具名停车，不带半份接口进槽）。drive 归实现自决（实现 A＝tick
-循环照旧跑内层机）；exit＝kernel_result 物化（内部终态→契约 result 的
-adapter 映射，随其件落）。
+边界三件：entry＝brief 物化（跨外层进 KERNEL 时装配，fail-closed）；
+drive＝实现自决（实现 A＝tick 循环照旧跑内层机，本模块零触碰）；exit＝
+kernel_result 物化（adapter：内部终态→契约 result——status 五态分流、
+Best 的 config_snapshot 提案、内部候选弧账本转 iteration_log、
+claimed_summary、identity_echo）。
 
 brief 复用黑盒契约的十段生成器（KERNEL 特化：``resource_grant`` 恒
 ``null``＝提议型分型——进程内实现不授资源、脊柱量具即其测量面；
 ``slot=KERNEL``；``entry=first|reloop``；工作区＝``kernel/c{cycle}-
-r{slot_round}`` 树、交卷件名 kernel_result.json）。
+r{slot_round}`` 树）。result 的 iteration_log/claimed_summary 是 claim
+诊断线——永不进任何判定门（三闸/KEEP/REJECT），与契约 §2.2 同律。
 """
 
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,7 @@ from msagent.tuner_orchestrator.state.decision import declared_goal_pct
 __all__ = [
     "KERNEL_RESULT_NAME",
     "materialize_kernel_brief",
+    "materialize_kernel_result",
 ]
 
 KERNEL_RESULT_NAME = "kernel_result.json"
@@ -31,6 +34,24 @@ KERNEL_RESULT_NAME = "kernel_result.json"
 # 无墙钟预算 run 的接口面缺省窗（与域槽位租约缺省同款）；实现 A 进程内
 # 不受此限（预算由 tick 循环另掌），此值供接口对账与实现 B 换入时承接。
 _DEFAULT_WINDOW_S = 14400
+
+# 内部终态（exit reason）→ 契约 result 五态的 adapter 分流：
+# * goal_reached/target_reached＝KEEP 链走完、Best 落账 → completed；
+# * exhausted/no_gain/non_operator＝候选穷尽或无增益可图 → exhausted；
+# * budget/max_rounds＝预算类截断（未穷尽但被截） → partial；
+# * 其余（error 族）→ failed。域接手（domain_handoff）＝本次调用以路由
+#   结论收束 → completed（status_detail 说破让渡）。
+_STATUS_OF_REASON = {
+    "stop_goal_reached": "completed",
+    "target_reached": "completed",
+    "domain_handoff": "completed",
+    "stop_exhausted": "exhausted",
+    "stop_no_gain": "exhausted",
+    "close_non_operator": "exhausted",
+    "stop_budget": "partial",
+    "stop_max_rounds": "partial",
+    "close_with_error": "failed",
+}
 
 
 def _json_or_none(path: Path) -> Any:
@@ -153,5 +174,222 @@ def materialize_kernel_brief(
     path = workspace / "kernel_brief.json"
     path.write_text(
         json.dumps(brief, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return path
+
+
+def _verdict_chain(run_dir: Path) -> list[dict[str, Any]]:
+    """出：按轮号升序的判定账（``state/verdict-N.json`` 在场者）。"""
+    chain: list[tuple[int, dict[str, Any]]] = []
+    for candidate in (run_dir / "state").glob("verdict-*.json"):
+        stem = candidate.stem.rsplit("-", 1)
+        if len(stem) != 2 or not stem[1].isdigit():
+            continue
+        data = _json_or_none(candidate)
+        if isinstance(data, dict):
+            chain.append((int(stem[1]), data))
+    chain.sort(key=lambda item: item[0])
+    return [data for _, data in chain]
+
+
+def _iteration_entries(run_dir: Path) -> list[dict[str, Any]]:
+    """出：内部候选弧账（契约 §2.2 迭代账形态；claim 诊断线，永不进门）。
+
+    每支判定账一条：kept_internally 取 round_directive（keep＝保留、
+    rollback/needs_review＝淘汰或存疑）；弧间增量＝相邻累计增益差分
+    （verdict 的 derived_state.cumulative_gain_vs_baseline_pct 链）。
+    """
+    entries: list[dict[str, Any]] = []
+    previous_cumulative = 0.0
+    for round_no, verdict in enumerate(
+        _verdict_chain(run_dir), start=1
+    ):
+        derived = verdict.get("derived_state")
+        derived = derived if isinstance(derived, dict) else {}
+        cumulative = derived.get("cumulative_gain_vs_baseline_pct")
+        if isinstance(cumulative, (int, float)) and not isinstance(cumulative, bool):
+            delta = float(cumulative) - previous_cumulative
+            previous_cumulative = float(cumulative)
+        else:
+            delta = None
+        directive = verdict.get("round_directive")
+        directive = directive if isinstance(directive, dict) else {}
+        entries.append(
+            {
+                "round": round_no,
+                "title": str(verdict.get("reason") or directive.get("note") or ""),
+                "kind": "config_snapshot",
+                "change_summary": {
+                    "serving_flags": {},
+                    "env": {},
+                    "files": [],
+                },
+                "proposal_id": None,
+                "claimed_e2e_delta_pct": delta,
+                "claimed_vs": "baseline_reference",
+                "kept_internally": directive.get("directive") == "keep",
+            }
+        )
+    return entries
+
+
+def _best_face(run_dir: Path) -> dict[str, Any] | None:
+    """出：Best 面（最新 effective-keep 记录的读数面）；无 keep 记录＝None。"""
+    best: tuple[int, dict[str, Any]] | None = None
+    for candidate in (run_dir / "state").glob("effective-r*-keep.json"):
+        # 文件名形态 effective-r<N>-keep：<N> 为轮号
+        tag = candidate.stem.split("-")[1] if "-" in candidate.stem else ""
+        digits = tag[1:] if tag.startswith("r") else tag
+        if not digits.isdigit():
+            continue
+        data = _json_or_none(candidate)
+        if isinstance(data, dict) and (best is None or int(digits) > best[0]):
+            best = (int(digits), data)
+    return best[1] if best is not None else None
+
+
+def materialize_kernel_result(
+    *,
+    run_dir: Path | str,
+    macro_cycle: int,
+    slot_round: int,
+    exit_reason: str,
+    exit_detail: str,
+    code_id: str,
+) -> Path:
+    """入：``run_dir`` run 根、``macro_cycle``/``slot_round`` 本次槽位调用的
+    键、``exit_reason``/``exit_detail`` 出槽判定的 reason 与说明、
+    ``code_id`` 码面指纹。出：kernel result 落盘路径。
+
+    adapter 映射（契约 §2 形态）：status 按 reason 分流（五态表见模块
+    docstring）；iteration_log＝内部候选弧账本（verdict 链差分，路径制落
+    ``evidence/iteration_log.json``）；Best 面（最新 effective-keep 记录）
+    在场且状态非失败时物化 config_snapshot 提案一支（``proposals/`` 路径
+    制）＋claimed_summary（best_round＝生效轮、claimed 增益＝累计增益）；
+    identity_echo 自本次调用的 kernel brief 回声。
+    """
+    run_dir = Path(run_dir)
+    workspace = dbrief.kernel_round_dir(run_dir, int(macro_cycle), int(slot_round))
+    status = _STATUS_OF_REASON.get(exit_reason, "failed")
+    brief_path = workspace / "kernel_brief.json"
+    brief = _json_or_none(brief_path)
+    brief = brief if isinstance(brief, dict) else {}
+
+    evidence_dir = workspace / "evidence"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    entries = _iteration_entries(run_dir)
+    iteration_path = evidence_dir / "iteration_log.json"
+    best_entry = max(
+        (e for e in entries if e["claimed_e2e_delta_pct"] is not None),
+        key=lambda e: e["claimed_e2e_delta_pct"],
+        default=None,
+    )
+    iteration_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.2",
+                "rounds": entries,
+                "best_round": best_entry["round"] if best_entry else None,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    proposals: list[str] = []
+    claimed_summary: dict[str, Any] | None = None
+    best = _best_face(run_dir)
+    if best is not None and status in ("completed", "partial"):
+        proposals_dir = workspace / "proposals"
+        proposals_dir.mkdir(parents=True, exist_ok=True)
+        proposal_id = "kernel-best-config-snapshot"
+        proposal_rel = f"proposals/{proposal_id}.json"
+        (workspace / proposal_rel).write_text(
+            json.dumps(
+                {
+                    "id": proposal_id,
+                    "priority": 1,
+                    "title": "KERNEL Best 生效面快照（impl A 内部 EV 桥接）",
+                    "kind": "config_snapshot",
+                    "change": {
+                        "serving_flags": dict(
+                            (brief.get("baseline_reference") or {})
+                            .get("effective_config", {})
+                            .get("serving_flags", {})
+                        ),
+                        "env": dict(
+                            (brief.get("baseline_reference") or {})
+                            .get("effective_config", {})
+                            .get("env", {})
+                        ),
+                        "files": list(best.get("evidence") or []),
+                    },
+                    "rationale": "内部候选弧判卷后的生效面（keep 已物化；"
+                    "实测桥接＝同一量具的内部 EV）",
+                    "evidence_refs": list(best.get("evidence") or []),
+                    "expected_effect": None,
+                    "internal_validation": {
+                        "measured_by": "spine-internal-ev",
+                        "cumulative_gain_vs_baseline_pct": best.get(
+                            "cumulative_gain_vs_baseline_pct"
+                        ),
+                    },
+                    "reversible": True,
+                    "artifacts": [],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        proposals.append(proposal_rel)
+        claimed_summary = {
+            "best_proposal_id": proposal_id,
+            "best_round": best.get("effective_round"),
+            "claimed_e2e_delta_pct": best.get("cumulative_gain_vs_baseline_pct"),
+            "claimed_vs": "baseline_reference",
+        }
+
+    identity = brief.get("identity") if isinstance(brief.get("identity"), dict) else {}
+    hardware = (
+        identity.get("hardware") if isinstance(identity.get("hardware"), dict) else {}
+    )
+    model = identity.get("model") if isinstance(identity.get("model"), dict) else {}
+    framework = (
+        identity.get("framework")
+        if isinstance(identity.get("framework"), dict)
+        else {}
+    )
+    result = {
+        "schema_version": "1.3",
+        "brief_id": brief.get("brief_id"),
+        "status": status,
+        "status_detail": exit_detail or exit_reason,
+        "identity_echo": {
+            "model_name": model.get("name"),
+            "framework_name": framework.get("name"),
+            "framework_version": (framework.get("versions") or {}).get("vllm_ascend"),
+            "nodes": list(hardware.get("nodes") or []),
+        },
+        "proposals": proposals,
+        "iteration_log": "evidence/iteration_log.json",
+        "private_state": None,
+        "claimed_summary": claimed_summary,
+        "provenance": {
+            "agent": {
+                "name": "tuner-orchestrator",
+                "version": str(code_id or ""),
+                "runtime": "internal-impl-a",
+            },
+            "timing": {"ended": datetime.now(timezone.utc).isoformat()},
+            "budget_exhausted": exit_reason == "stop_budget",
+        },
+    }
+    path = workspace / KERNEL_RESULT_NAME
+    path.write_text(
+        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     return path

@@ -220,7 +220,7 @@ def _result_from_brief(brief: dict, *, status: str = "partial") -> dict:
     )
     node = identity["hardware"]["nodes"][0]
     return {
-        "schema_version": "1.2",
+        "schema_version": "1.3",
         "brief_id": brief["brief_id"],
         "status": status,
         "identity_echo": {
