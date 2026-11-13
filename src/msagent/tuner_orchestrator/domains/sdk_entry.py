@@ -1,0 +1,254 @@
+"""域插件弹头的 Agent SDK 启动器（argv 模板的换弹目标）。
+
+一次调用全程：读 brief（我方 schema 校验）→ 组装 prompt（brief 全文＋
+指路段，不增删事实）→ 路径围栏（workspace/result_path 须在 run 根内）
+→ 经 :class:`msagent.agent_sdk.sdk.AgentSDK` 调起注册角色 → 对账
+（结构化输出解析对象 vs 盘上 result.json）→ 退出码。
+
+机器面零改：本件是 ``domain_plugins.json`` 的 invocation 指向的一个普通
+python 进程——spawn/collect、租约梯、REAP、崩溃恢复全部照旧；回退＝argv
+指回确定性桩。对账纪律：result.json 是 agent 亲手交的卷，启动器不代写
+不代改——不一致＝域违约、非零退出，交 collect 侧按无卷退出处置。
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from msagent.agent_sdk.sdk import AgentSDK
+from msagent.tuner_orchestrator.domains.handoff import validate_domain_brief
+
+__all__ = [
+    "build_prompt",
+    "main",
+]
+
+ENTRY_NAME = "sdk-entry"
+
+# spawn 注入面（executors/domain.py 的 spawn_env_table）：REAP 标＝本次
+# 发车的收割标记；内层自停预算＝租约减收队余量。
+ENV_REAP_MARK = "TUNER_DOMAIN_REAP_MARK"
+ENV_SELF_STOP_S = "TUNER_DOMAIN_E2E_TIMEOUT_S"
+
+
+class _BadBrief(Exception):
+    """brief 不可用（读不出/关键面缺失/词表不过）——与确定性桩同款 fail-closed 形。"""
+
+
+def _load_brief(brief_path: Path) -> dict[str, Any]:
+    """出：校验过的 brief。读不出、非对象或词表不过＝:class:`_BadBrief`。"""
+    try:
+        brief = json.loads(brief_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise _BadBrief(f"{brief_path} 读不出（{exc}）") from exc
+    if not isinstance(brief, dict):
+        raise _BadBrief("brief 顶层非对象")
+    errors = validate_domain_brief(brief, path=str(brief_path))
+    if errors:
+        detail = "；".join(
+            f"{error.path}.{error.field}：{error.message}" for error in errors[:5]
+        )
+        more = f"（另有 {len(errors) - 5} 处）" if len(errors) > 5 else ""
+        raise _BadBrief(f"schema 校验未过：{detail}{more}")
+    process = brief.get("process")
+    if (
+        not isinstance(process, dict)
+        or not str(process.get("workspace_dir") or "").strip()
+        or not str(process.get("result_path") or "").strip()
+    ):
+        raise _BadBrief("brief.process.workspace_dir/result_path 缺席——工作区布局是交付前提")
+    if not str(brief.get("brief_id") or "").strip():
+        raise _BadBrief("brief.brief_id 缺席——对账键不齐")
+    return brief
+
+
+def _run_root(brief_path: Path, brief: dict[str, Any]) -> Path:
+    """出：run 根——自 brief 落盘位沿目录树上行找 run_id 同名目录。"""
+    run_id = str(brief.get("run_id") or "").strip()
+    if not run_id:
+        raise _BadBrief("brief.run_id 缺席——run 根无从定位")
+    for ancestor in brief_path.resolve().parents:
+        if ancestor.name == run_id:
+            return ancestor
+    raise _BadBrief(
+        f"自 brief 路径上行找不到 run_id 同名目录（{run_id}）——工作区布局约定被破坏"
+    )
+
+
+def _within(root: Path, candidate: Path) -> bool:
+    """出：candidate 解析后是否落在 root 内（含相等）。"""
+    try:
+        Path(candidate).resolve().relative_to(root.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def _self_stop_budget() -> float | None:
+    """出：内层自停预算（秒）；env 缺席/非法/非正＝None（只靠外层收队梯）。"""
+    raw = (os.environ.get(ENV_SELF_STOP_S) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def build_prompt(brief: dict[str, Any]) -> str:
+    """出：调起 prompt＝brief 全文 JSON＋指路段（只指路，不增删事实）。"""
+    process = brief.get("process") or {}
+    read_only = process.get("read_only_paths") or []
+    lines = [
+        "你是本轮的域代理。委任状（handoff_brief）全文如下，全部事实以它为准：",
+        "",
+        "```json",
+        json.dumps(brief, ensure_ascii=False, indent=2),
+        "```",
+        "",
+        "指路（不增删事实）：",
+        f"- 工作目录（workspace）：{process.get('workspace_dir')}",
+        f"- 交卷路径（result_path）：{process.get('result_path')}"
+        "——result.json 写到这里，这是唯一交卷路径",
+        "- 身份回声：result 的 identity_echo 逐键回声 brief.identity 的对应面",
+        f"- 只读面（read_only_paths）：{json.dumps(read_only, ensure_ascii=False)}",
+        "- 域业务态（completed/partial/exhausted/needs_input/failed）写在"
+        " result.status；内部迭代逐条进 iteration_log（路径制）",
+    ]
+    return "\n".join(lines)
+
+
+def _invoke_role(
+    *, config_path: Path, role_id: str, prompt: str, brief: dict[str, Any],
+    run_root: Path, workspace: Path, invocation_id: str,
+    timeout_sec: float | None,
+) -> Any:
+    """出：AgentResult（同步壳包 asyncio——单发进程，无并发语义）。"""
+
+    async def _run() -> Any:
+        async with AgentSDK(config_path=config_path) as sdk:
+            return await sdk.run_role(
+                role_id,
+                prompt=prompt,
+                workspace=workspace,
+                run_dir=run_root,
+                run_id=str(brief["run_id"]),
+                invocation_id=invocation_id,
+                tool_registry=None,
+                subagents={},
+                approval_policy="approve",
+                timeout_sec=timeout_sec,
+            )
+
+    return asyncio.run(_run())
+
+
+def main(argv: list[str] | None = None) -> int:
+    """启动器入口（``python -m … --config <yml> --role <id> <brief>``）。
+
+    出：0＝调起完成且对账过；1＝调起未完成或域违约（不写不删任何卷）；
+    2＝用法/brief 不可用（与确定性桩同款 fail-closed 形）。
+    """
+    parser = argparse.ArgumentParser(
+        prog=ENTRY_NAME,
+        description="域插件 Agent SDK 启动器（argv 模板换弹目标）",
+    )
+    parser.add_argument(
+        "--config", required=True, help="agent-sdk.yml 路径（run 冻结副本）"
+    )
+    parser.add_argument(
+        "--role", required=True, help="YAML 角色 id（与槽位一一对应）"
+    )
+    parser.add_argument(
+        "brief",
+        help="handoff_brief.json 落盘路径（argv 模板 {brief} 替换位）",
+    )
+    args = parser.parse_args(argv)
+
+    brief_path = Path(args.brief)
+    try:
+        brief = _load_brief(brief_path)
+        run_root = _run_root(brief_path, brief)
+    except _BadBrief as exc:
+        print(f"{ENTRY_NAME}: brief 不可用：{exc}", file=sys.stderr)
+        return 2
+
+    workspace = Path(str(brief["process"]["workspace_dir"]))
+    result_path = Path(str(brief["process"]["result_path"]))
+    for label, candidate in (("workspace", workspace), ("result_path", result_path)):
+        if not _within(run_root, candidate):
+            print(
+                f"{ENTRY_NAME}: {label} 指到 run 根之外（{candidate}）"
+                "——注册面或 brief 被污染，拒绝执行",
+                file=sys.stderr,
+            )
+            return 2
+
+    reap_mark = (os.environ.get(ENV_REAP_MARK) or "").strip()
+    if not reap_mark:
+        print(
+            f"{ENTRY_NAME}: 环境缺 {ENV_REAP_MARK}（spawn 注入面）"
+            "——invocation_id 无从构造",
+            file=sys.stderr,
+        )
+        return 2
+    # brief_id 前缀保审计可读；REAP 标保每次发车唯一（同轮重发车不撞
+    # trace 目录）
+    invocation_id = f"{brief['brief_id']}:{reap_mark}"
+
+    result = _invoke_role(
+        config_path=Path(args.config),
+        role_id=args.role,
+        prompt=build_prompt(brief),
+        brief=brief,
+        run_root=run_root,
+        workspace=workspace,
+        invocation_id=invocation_id,
+        timeout_sec=_self_stop_budget(),
+    )
+
+    if result.status != "completed" or result.data is None:
+        summary = json.dumps(
+            {
+                "role": result.role_id,
+                "status": result.status,
+                "error": result.error,
+            },
+            ensure_ascii=False,
+        )
+        print(f"{ENTRY_NAME}: 调起未完成：{summary}", file=sys.stderr)
+        return 1
+
+    if not result_path.is_file():
+        print(
+            f"{ENTRY_NAME}: 调起完成但交卷缺席：{result_path}",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        on_disk = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(
+            f"{ENTRY_NAME}: 交卷不可读（{exc}）：{result_path}",
+            file=sys.stderr,
+        )
+        return 1
+    if on_disk != result.data:
+        print(
+            f"{ENTRY_NAME}: 域违约——结构化声明与盘上交卷不一致（{result_path}）。"
+            "启动器不代写不代改，交 collect 侧按无卷退出处置",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

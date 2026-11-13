@@ -203,6 +203,12 @@ def spawn_env_table(
         table[ENV_SELF_STOP_S] = str(int(self_stop_s))
     table[ENV_REAP_MARK] = reap_mark
     table[ENV_COMPONENT] = component
+    # SDK 弹头（agent_sdk→CC 运行时）与老弧 runner 共用同一份 claude CLI：
+    # 机器用 TUNER_CLAUDE_EXE 钉非缺省路径时同值透传给 CC 运行时的发现面
+    # （显式给过 CLAUDE_CODE_EXECUTABLE 的机器不被覆盖）
+    pinned_cli = table.get("TUNER_CLAUDE_EXE")
+    if pinned_cli:
+        table.setdefault("CLAUDE_CODE_EXECUTABLE", pinned_cli)
     return table
 
 

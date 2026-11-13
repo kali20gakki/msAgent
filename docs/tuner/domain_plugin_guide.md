@@ -102,6 +102,63 @@ quant 精度面 → **hyperparam 数值面**），注册形与 serving 同构：
 `serving→quant→hyperparam` 齐；SWEEP 仍占位不建——11-11 午后裁维持）。
 上表注册形直接装载即可；驱动机制（域相位链）不变，你的插件零改动。
 
+### 1.2 SDK 弹头注册样例（argv 换弹头、机器面零改）
+
+插件体内要用 agent 会话跑的，可把 `invocation` 指向 SDK 启动器
+（`msagent.tuner_orchestrator.domains.sdk_entry`）——spawn/collect、
+租约梯、REAP、崩溃恢复等机器面**一行不动**，回退＝argv 指回确定性桩：
+
+```json
+{
+  "serving": {
+    "entry": "serving-agent",
+    "invocation": [
+      "/opt/venv/bin/python", "-m",
+      "msagent.tuner_orchestrator.domains.sdk_entry",
+      "--config", "/data1/xm/orch-smoke/<run_dir>/.msagent/agent-sdk.yml",
+      "--role", "serving-agent",
+      "{brief}"
+    ],
+    "form": "leased",
+    "lease_window_s_default": 14400,
+    "min_run_window_s": 3600
+  }
+}
+```
+
+* `--config` 指 **run 级冻结副本**（`<run_dir>/.msagent/agent-sdk.yml`，
+  装配期已知绝对路径——SDK 每次调用重读并全量校验所有角色，坏配置在
+  发车闸前死）；`--role` 与槽位一一对应。
+* YAML 骨架按分型两式（工具授权矩阵：提议型无测量设施吃 brief 出提案；
+  租借型租期内自跑实验闭环）：
+
+```yaml
+version: 1
+backend: {adapter: claude, model: sonnet}
+roles:
+  serving-agent:                      # 提议型
+    system_prompt: {inline: "你是 serving 域代理……"}
+    tools: {builtin: [read_file, search, write_file, edit_file]}
+  serving-agent-leased:               # 租借型＝左列 + shell
+    system_prompt: {inline: "你是 serving 域代理（租借期自测）……"}
+    tools: {builtin: [read_file, search, write_file, edit_file, shell]}
+```
+
+* 启动器职责：读 brief（我方 schema 校验）→ prompt＝brief 全文＋指路 →
+  路径围栏（workspace/result_path 须在 run 根内）→ `AgentSDK.run_role`
+  调起 → **对账**（结构化声明 vs 盘上 `result.json`，不一致＝域违约
+  非零退出；启动器不代写不代改）。
+* `invocation_id`＝`brief_id:REAP 标`（启动器从 spawn 注入的
+  `TUNER_DOMAIN_REAP_MARK` 取）——同轮重发车不撞 trace 目录；SDK trace
+  落 `<run_dir>/agent-sdk/invocations/<hash>/`（审计面，collect 永远只看
+  盘上事实）。
+* 会话纪律：每次调用新会话（CC 原生 resume 不接——**产物即状态**，
+  续跑＝新 brief 新调用）；`subagents`/`tool_registry` 不配（v1 单兵）。
+* 轮次帽缺口：SDK 公共参数暂无 `max_turns`（索件中）——过渡期靠时限
+  硬闸兜底（`TUNER_DOMAIN_E2E_TIMEOUT_S`＝租约−收队余量）。
+* CLI 单源：机器用 `TUNER_CLAUDE_EXE` 钉非缺省 claude 时，spawn 会同值
+  透传 `CLAUDE_CODE_EXECUTABLE`（SDK 弹头与老弧跑同一份 CLI）。
+
 ## 2. 输入：`handoff_brief.json`
 
 spawn 把 brief 落盘到你本轮工作区

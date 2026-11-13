@@ -308,6 +308,34 @@ def test_spawn_env_table_is_a_complete_table_not_a_delta():
     assert domain_exec.ENV_SELF_STOP_S not in zero_stop
 
 
+def test_spawn_env_table_passes_the_pinned_cli_through():
+    """TUNER_CLAUDE_EXE 钉非缺省 CLI 时同值透传给 CC 运行时发现面
+    （SDK 弹头与老弧 runner 跑同一份 claude）；显式给过
+    CLAUDE_CODE_EXECUTABLE 的机器不被覆盖；两键都不在＝不臆造。"""
+    base = {"PATH": "/usr/bin", "TUNER_CLAUDE_EXE": "/opt/claude/claude"}
+    table = domain_exec.spawn_env_table(
+        self_stop_s=100, reap_mark="m1", component="c", base=base
+    )
+    assert table["CLAUDE_CODE_EXECUTABLE"] == "/opt/claude/claude"
+
+    explicit = domain_exec.spawn_env_table(
+        self_stop_s=100,
+        reap_mark="m1",
+        component="c",
+        base={
+            "PATH": "/usr/bin",
+            "TUNER_CLAUDE_EXE": "/opt/claude/claude",
+            "CLAUDE_CODE_EXECUTABLE": "/elsewhere/claude",
+        },
+    )
+    assert explicit["CLAUDE_CODE_EXECUTABLE"] == "/elsewhere/claude"
+
+    plain = domain_exec.spawn_env_table(
+        self_stop_s=100, reap_mark="m1", component="c", base={"PATH": "/usr/bin"}
+    )
+    assert "CLAUDE_CODE_EXECUTABLE" not in plain
+
+
 def test_busy_cards_from_smi_three_verdicts():
     """忙闲三判：占用超阈＝忙、阈下＝闲、无读数＝None（探不出不是闲——
     调用方按 unverified 处置）；解析面复用 health.parse_npu_smi 单源。"""
