@@ -583,3 +583,71 @@ def test_exhausted_entry_survives_resume_replay():
     machine = _at_decide_via(pm.ExitReason.CANDIDATES_EXHAUSTED)
     restored = PhaseMachine(PhaseState.from_dict(machine.state.to_dict()))
     assert restored.decide_entry_exhausted() is True
+
+
+# ------------------------------------------------ 外层槽位轮（双轮账本）
+
+
+def test_kernel_internal_arc_edges_do_not_bump_the_slot_round():
+    """KERNEL 内部候选弧边（宏循环/换候选）只开盘面轮，不开外层槽位轮——
+    槽位轮＝槽位调用数，单元内部的候选循环不是槽位调用。"""
+    machine = PhaseMachine(PhaseState(phase=pm.DECIDE, round_no=2, slot_round=1))
+    machine.advance(
+        Decision(target=pm.E_PRIME_REPROFILE, reason=pm.ExitReason.KEEP_CONTINUE)
+    )
+    assert machine.round_no == 3 and machine.state.slot_round == 1
+
+    machine = PhaseMachine(
+        PhaseState(phase=pm.OPERATOR_TUNING, round_no=1, slot_round=1)
+    )
+    machine.advance(
+        Decision(target=pm.F_DISTILL, reason=pm.ExitReason.REJECT_BELOW_THRESHOLD)
+    )
+    assert machine.round_no == 2 and machine.state.slot_round == 1
+
+
+def test_domain_invocations_bump_the_slot_round():
+    """进域/换域/reloop 回 kernel 各计一次槽位调用；盘面轮同步照旧
+    （域调起一次计一轮——盘面产物隔离与槽位轮同 bump）。"""
+    machine = PhaseMachine(PhaseState(phase=pm.G_PLAN, round_no=1, slot_round=1))
+    machine.advance(
+        Decision(target=pm.DOMAIN_SERVING, reason=pm.ExitReason.DOMAIN_HANDOFF)
+    )
+    assert machine.state.slot_round == 2 and machine.round_no == 2
+
+    machine.advance(
+        Decision(target=pm.DOMAIN_QUANT, reason=pm.ExitReason.SWITCH_DOMAIN)
+    )
+    assert machine.state.slot_round == 3
+
+    machine.advance(
+        Decision(target=pm.E_PRIME_REPROFILE, reason=pm.ExitReason.RELOOP_SELF)
+    )
+    assert machine.state.slot_round == 4 and machine.state.macro_cycle == 1
+
+
+def test_phase_state_round_trips_the_slot_round():
+    """phase.json 往返携带槽位轮；老 run 无此字段＝1（零行为变化）。"""
+    import json
+
+    state = PhaseState(phase=pm.G_PLAN, round_no=3, slot_round=4)
+    restored = PhaseState.from_dict(json.loads(json.dumps(state.to_dict())))
+    assert restored.slot_round == 4
+    legacy = PhaseState.from_dict({"phase": pm.G_PLAN, "round_no": 3})
+    assert legacy.slot_round == 1
+
+
+def test_history_and_events_carry_the_slot_round():
+    """迁移历史与 phase_decision 事件都带槽位轮（外层轮号的可观测面），
+    与 round_no 同拍同值——读方按缺席容忍老条目。"""
+    events: list[tuple[str, dict]] = []
+    machine = PhaseMachine(
+        PhaseState(phase=pm.DECIDE, round_no=2, slot_round=3),
+        on_event=lambda kind, payload: events.append((kind, payload)),
+    )
+    machine.advance(
+        Decision(target=pm.E_PRIME_REPROFILE, reason=pm.ExitReason.KEEP_CONTINUE)
+    )
+    (kind, payload) = events[-1]
+    assert kind == "phase_decision" and payload["slot_round"] == 3
+    assert machine.state.history[-1]["slot_round"] == 3

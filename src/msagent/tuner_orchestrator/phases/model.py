@@ -522,6 +522,12 @@ class PhaseState:
     # 一个宏周期；reloop_self 时 +1、回 PROFILE 周期起步重归因。老 run 无此
     # 字段＝0，零行为变化（无域注册时永不递增）。
     macro_cycle: int = 0
+    # 外层槽位轮（KERNEL 槽位化）：外层轮号＝槽位调用数——进域／换域／
+    # reloop 回 kernel 各计一次；KERNEL 内部候选弧边（宏循环与换候选）不计
+    # 外层轮（候选弧账本由 ``round_no`` 承载、驱动 round-N/ 盘面与内闸）。
+    # 首入 KERNEL＝第 1 轮（初值即首次槽位调用）。槽位级外闸读本值；老 run
+    # 无此字段＝1，零行为变化。
+    slot_round: int = 1
 
     # ------------------------------------------------------------ S4a-2 双字段
 
@@ -547,6 +553,7 @@ class PhaseState:
             "outer": self.outer,
             "inner": self.inner,
             "round_no": self.round_no,
+            "slot_round": self.slot_round,
             "entered_at": self.entered_at,
             "history": self.history,
             "blocked_from": self.blocked_from,
@@ -570,6 +577,7 @@ class PhaseState:
         return cls(
             phase=phase,
             round_no=int(data.get("round_no", 1)),
+            slot_round=int(data.get("slot_round", 1) or 1),
             entered_at=data.get("entered_at", ""),
             history=list(data.get("history", [])),
             blocked_from=data.get("blocked_from"),

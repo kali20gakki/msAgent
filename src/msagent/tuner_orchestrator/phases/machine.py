@@ -7,11 +7,16 @@
 任务在运行则返回 False，迁移推迟到下一个 tick 重试（不阻塞等待）。这保证新阶段
 在资源静默的状态下开始——例如进入算子调优前服务已停、显存已释放。
 
-``advance()`` 的四项副作用：从 DECIDE 迁往 E_PRIME_REPROFILE 时递增轮号（宏
+``advance()`` 的副作用：从 DECIDE 迁往 E_PRIME_REPROFILE 时递增轮号（宏
 循环边界）；从 OPERATOR_TUNING 拒绝回流 F_DISTILL 时同样递增（**换候选即换
 轮**——调优产物、任务账与调起预算全按轮隔离，不换轮则旧候选的 tuning_result
 与 selected 原样顶着两边的门）；进入 BLOCKED 时记录来源阶段；停止类退出原因
 进入 CLOSE 时写入 run 级停止原因。
+
+**双轮账本**：``round_no``＝盘面轮号（候选弧＋域调起，驱动 round-N/ 产物与
+候选弧级内闸）；``slot_round``＝外层槽位轮（槽位调用数——进域/换域/reloop
+各计一次，KERNEL 内部候选弧不计；首入 KERNEL＝第 1 轮）。槽位级外闸读
+``slot_round``。
 """
 
 from __future__ import annotations
@@ -23,7 +28,13 @@ from typing import Any
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases.model import Decision, PhaseState
 
-__all__ = ["IllegalTransition", "PhaseMachine", "hangs_pre_round_shift", "rolls_round"]
+__all__ = [
+    "IllegalTransition",
+    "PhaseMachine",
+    "bumps_slot_round",
+    "hangs_pre_round_shift",
+    "rolls_round",
+]
 
 
 class IllegalTransition(RuntimeError):
@@ -67,9 +78,29 @@ def rolls_round(source: str, target: str) -> bool:
     return False
 
 
+def bumps_slot_round(source: str, target: str) -> bool:
+    """入：``source`` 迁移源阶段、``target`` 目标阶段。出：该边是否递增外层槽位轮。
+
+    槽位轮＝槽位调用数：进域（kernel 侧两出处）、换域（前向）、reloop 回
+    kernel（新周期起步）各计一次；KERNEL 内部候选弧边（DECIDE→E′ 宏循环、
+    OT→F 换候选）**不计**外层轮——那是单元内部的候选弧账本（``round_no``
+    承载，驱动 round-N/ 盘面与候选弧级内闸）。首入 KERNEL（PRELUDE→KERNEL）
+    ＝第 1 轮：初值即首次槽位调用，不递增。槽位级外闸（衰减门槛／max_rounds）
+    读本计数；与 :func:`rolls_round` 的分野＝外层轮 vs 盘面轮（域族两边同 bump、
+    候选弧只有盘面轮）。
+    """
+    if source == pm.BLOCKED:
+        return False
+    if pm.is_domain_phase(target):
+        return True
+    if pm.is_domain_phase(source) and target == pm.E_PRIME_REPROFILE:
+        return True
+    return False
+
+
 def hangs_pre_round_shift(source: str, target: str) -> bool:
     """入：``source`` 迁移源阶段、``target`` 目标阶段。出：本迁移边是否挂
-    「轮转移前」维持 hook（v7 S3e；钉位 ①(c)：hook＝**事件锚定**、非 tick
+    「轮转移前」维持 hook（hook＝**事件锚定**、非 tick
     槽位——DECIDE 判卷完成时 continue 与终局**两态皆挂**，加 OPERATOR_TUNING
     拒绝回流换候选边）。
 
@@ -86,9 +117,9 @@ def hangs_pre_round_shift(source: str, target: str) -> bool:
     **事实**面），本支是 hook 挂点面——终局边不递增轮号但同样挂 hook（终局
     轮的末批材料没有下一个 tick 头接手），故两支不合并、各自跟随自己的判据。
 
-    已知边界照录：objective 快速通道（S2e）从任意非 DECIDE 中间相位直进 CLOSE
+    已知边界照录：objective 快速通道从任意非 DECIDE 中间相位直进 CLOSE
     （coordinator._tick 的 TARGET_REACHED 分支）不走本 hook——该通道须显式
-    user_goal 才活（缺省 dormant），且其判卷不在 DECIDE 边上；真机如遇
+    user_goal 才活（缺省 dormant），且其判卷不在 DECIDE 边上；如遇
     goal 声明 run 的直进收口末批材料搁浅，拓宽点在此。
     """
     return rolls_round(source, target) or (
@@ -137,7 +168,7 @@ class PhaseMachine:
 
     @property
     def outer(self) -> str:
-        """出：当前相位的外层（S4a-4 存取器——分层读面收口，判定逻辑零改）。"""
+        """出：当前相位的外层（存取器——分层读面收口，判定逻辑零改）。"""
         return self.state.outer
 
     @property
@@ -274,12 +305,15 @@ class PhaseMachine:
             "from_letter": pm.PHASE_LETTERS.get(source, "-"),
             "to": target,
             "to_letter": pm.PHASE_LETTERS.get(target, "-"),
-            # S4a-5 双键：迁入相位的分层分解（与 phase.json 快照、事件 payload
+            # 双键：迁入相位的分层分解（与 phase.json 快照、事件 payload
             # 三面同约定）；老条目无此二键——读方按缺席容忍，迁移 v1 补齐存量
             "outer": pm.outer_of(target),
             "inner": pm.inner_of(target),
             "reason": decision.reason,
             "round_no": self.state.round_no,
+            # 槽位轮（外层轮号＝槽位调用数）与 round_no 同拍记（本迁移发生在
+            # 哪个槽位轮）；老条目无此键——读方按缺席容忍
+            "slot_round": self.state.slot_round,
             "entered_at": entered_at,
             "gate_results": decision.gate_results,
         }
@@ -310,6 +344,12 @@ class PhaseMachine:
         if rolls_round(source, target):
             self.state.round_no += 1
 
+        # 外层槽位轮（判据单源投影 :func:`bumps_slot_round`）：槽位调用数——
+        # 进域/换域/reloop 各计一次；KERNEL 内部候选弧边不计（单元内部账本
+        # 由 round_no 承载）。槽位级外闸读本计数。
+        if bumps_slot_round(source, target):
+            self.state.slot_round += 1
+
         # 宏周期 reloop：域链末相位 → E_PRIME_REPROFILE＝宏周期边界。走完
         # PRELUDE→KERNEL→域链算一个宏周期，reloop 时 +1、周期起步重归因
         # （E′ 入口重测）。无域 run 不走此边（域相位零流量），macro_cycle 恒 0。
@@ -323,7 +363,10 @@ class PhaseMachine:
 
         self.state.phase = target
         self.state.entered_at = entered_at
-        self._emit("phase_decision", decision.as_event_payload(source))
+        payload = decision.as_event_payload(source)
+        # 槽位轮随事件落盘（外层轮号的可观测面；与 history 条目同拍同值）
+        payload["slot_round"] = entry["slot_round"]
+        self._emit("phase_decision", payload)
 
     def unblock(self, *, detail: str = "") -> None:
         """解除 BLOCKED，回到被阻塞的阶段（不从头开始）。
@@ -343,7 +386,7 @@ class PhaseMachine:
     def decide_entry_exhausted(self) -> bool:
         """本次居留在 DECIDE 的入口是否为候选池耗尽（G_PLAN 的拒尽迁入）。
 
-        供 freeze 注入 ``exhausted_entry`` 运行期事实（10-30 拍板「候选池耗尽＝
+        供 freeze 注入 ``exhausted_entry`` 运行期事实（「候选池耗尽＝
         整体停」）。倒查迁移历史找**本次居留段的入口迁移**（迁入 DECIDE 的那条），
         两条回流不改写入口事实、跳过不认：
 
@@ -355,7 +398,7 @@ class PhaseMachine:
         history 随 state/phase.json 全量落盘，resume 后查询照常成立。
         当前相位非 DECIDE 时恒 False。
 
-        S4a-4：成员判据走内层存取器（``DECIDE`` 只作 KERNEL 内层存在——
+        成员判据走内层存取器（``DECIDE`` 只作 KERNEL 内层存在——
         :func:`inner_of` 对全名自反、外层直驻相位为 None，内层判与全名判
         逐值等价，判定语义零改）。
         """
