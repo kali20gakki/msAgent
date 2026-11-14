@@ -1375,6 +1375,18 @@ def _tail_jsonl(
 # ---------------------------------------------------------------- report
 
 
+def _follow_should_stop_observing(frame: Any, child: Any) -> bool:
+    """出：follow 轮询循环该不该收尾。
+
+    子进程已退场（自起模式）＝收尾；``frame.stopped`` 为真终态（非
+    ``"blocked"``）＝收尾——blocked 是停泊而非终局（``resume --unblock``
+    续跑同一 run），不该让 observe-only 在这里静默退出（B25）。
+    """
+    if child is not None and child.poll() is not None:
+        return True
+    return bool(frame.stopped) and frame.stopped != "blocked"
+
+
 def _follow(args: argparse.Namespace) -> int:
     """live 终端视图：同终端实时渲染 run 进度（相位/baseline 读数/profiling/
     kernel agent 内环工作流/决策路由）。
@@ -1425,9 +1437,7 @@ def _follow(args: argparse.Namespace) -> int:
             while not stopping:
                 frame = monitor.poll()
                 view.update(snapshot_renderable(frame))
-                if child is not None and child.poll() is not None:
-                    break
-                if frame.stopped:
+                if _follow_should_stop_observing(frame, child):
                     break
                 time.sleep(0.5)
             if stopping and child is not None and child.poll() is None:

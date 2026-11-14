@@ -230,6 +230,10 @@ class RunMonitor:
                 self._stopped = str(payload.get("reason") or "closed")
         elif rtype == "run_stopped":
             self._stopped = str(payload.get("reason") or "stopped")
+        elif rtype == "run_unblocked":
+            # blocked 是停泊而非终局（见 cli._follow 的停观判据）——解除后
+            # 清空停机位，续观已重跑的 run
+            self._stopped = ""
         elif rtype == "kernel_brief_materialized":
             # payload.path 是 brief 件路径（…/kernel_brief.json）——工作区取其父
             self._kernel = KernelFlow(

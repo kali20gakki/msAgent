@@ -64,6 +64,31 @@ def test_poll_replays_history_and_tracks_phase(tmp_path: Path) -> None:
     assert len(frame.events) == 3
 
 
+def test_run_unblocked_clears_the_stopped_marker(tmp_path: Path) -> None:
+    """blocked 是停泊而非终局：run_unblocked 到场清空 stopped，续观已重跑的
+    run（B25 真机实锤的另一半——不清空会让 observe-only 续跑后仍显示
+    卡在 blocked）。同一 monitor 实例跨两次 poll，贴着真实 follow 循环的
+    增量读取形态。"""
+    run_dir = tmp_path / "run"
+    _emit(
+        run_dir,
+        [
+            {"type": "run_stopped", "payload": {"reason": "blocked"}},
+        ],
+    )
+    monitor = RunMonitor(run_dir)
+    blocked_frame = monitor.poll()
+    assert blocked_frame.stopped == "blocked"
+
+    _emit(
+        run_dir,
+        [{"type": "run_unblocked", "payload": {}}],
+        start_seq=2,
+    )
+    frame = monitor.poll()
+    assert frame.stopped == ""
+
+
 def test_poll_is_incremental_across_calls(tmp_path: Path) -> None:
     """游标续读：第二次 poll 只吸收新增行（末条是新事件、旧 seq 不重算相位），
     snapshot.events 是「最近 200 条」窗口语义——断言末尾推进与相位不回退。"""

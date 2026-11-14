@@ -1702,3 +1702,38 @@ def test_params_from_run_round_trips_skip_domains_through_the_db(tmp_path) -> No
     new_params = tuner_cli._params_from_run(store.get_run())  # noqa: SLF001
     assert new_params["skip_domains"] == ("serving",)
     store.close()
+
+
+def test_follow_keeps_observing_through_blocked_but_stops_on_real_terminal_reasons() -> None:
+    """blocked 是停泊而非终局：observe-only（``child=None``）遇 blocked 不该
+    收尾；真终态（如 stop_exhausted）才收尾（B25 真机实锤）。自起模式
+    （子进程已退场）任何 stopped 取值都收尾——子进程退场本身就是终局信号，
+    与 stopped 取值无关。"""
+    from msagent.tuner_orchestrator.monitor import ProgressSnapshot
+
+    observing = ProgressSnapshot(run_dir="/tmp/run", stopped="blocked")
+    assert tuner_cli._follow_should_stop_observing(observing, None) is False
+
+    terminal = ProgressSnapshot(run_dir="/tmp/run", stopped="stop_exhausted")
+    assert tuner_cli._follow_should_stop_observing(terminal, None) is True
+
+    running = ProgressSnapshot(run_dir="/tmp/run", stopped="")
+    assert tuner_cli._follow_should_stop_observing(running, None) is False
+
+
+def test_follow_self_launch_stops_when_child_process_exits() -> None:
+    """自起模式：子进程已退场（poll() 非 None）即收尾，不看 stopped 取值
+    （子进程是自起模式唯一的生命周期信号——blocked 本身就会让子进程退场）。"""
+    from msagent.tuner_orchestrator.monitor import ProgressSnapshot
+
+    class _ExitedChild:
+        def poll(self) -> int:
+            return 0
+
+    class _LiveChild:
+        def poll(self) -> None:
+            return None
+
+    frame = ProgressSnapshot(run_dir="/tmp/run", stopped="")
+    assert tuner_cli._follow_should_stop_observing(frame, _ExitedChild()) is True
+    assert tuner_cli._follow_should_stop_observing(frame, _LiveChild()) is False
