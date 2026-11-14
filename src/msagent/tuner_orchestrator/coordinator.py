@@ -702,9 +702,26 @@ class Coordinator:
         ＝迁 BLOCKED 具名停车（``BLOCKED_ROUND_ARTIFACT`` 族）——不带半份
         接口进槽；解除后再入槽时本钩自会重试装配（BLOCKED→KERNEL 也是跨
         外层入槽边）。
+
+        进场即自报实现形态：internal（进程内实现）是冻结维护面——仅老 run
+        resume 兼容与 A↔B 回退保留；新 run 未注册 ``kernel impl=agent``
+        而走到这里，``kernel_impl_notice`` 事件当场可辨（静默走老路径比
+        一次点名贵）。
         """
         from msagent.tuner_orchestrator.domains import kernel_slot
 
+        if not self._kernel_impl_is_agent():
+            self.store.append_event(
+                "kernel_impl_notice",
+                {
+                    "impl": "internal",
+                    "note": "内部 kernel 实现是冻结维护面（仅老 run resume 兼容"
+                    "与 A↔B 回退保留）——新 run 请在 domain_plugins.json 登记"
+                    " kernel impl=agent（接入指南 §1.3）",
+                },
+                phase=self.machine.phase,
+                round_no=self.machine.round_no,
+            )
         entry = "first" if pm.outer_of(source) == pm.PRELUDE else "reloop"
         invocation_no = self._slot_invocation_count("kernel")
         try:
@@ -3078,6 +3095,24 @@ class Coordinator:
                 extra["kernel_agent_result"] = self._json_or_none(
                     workspace / kernel_slot.KERNEL_RESULT_NAME
                 )
+                # 发车尝试号＝1＋本次调用（macro_cycle＋invocation_no 键控）内
+                # 失败的 collect 行数——每次收账失败烧掉当前发车（进程已死没
+                # 交卷、或验账拒），下一拍以新尝试号重发；旧成功行不再顶门。
+                # 与域子状态机 RESULT_REJECTED_RETRY 同语义，KERNEL 无子状态
+                # 机，故在冻结面就地推导（needs_input 停车补料后的恢复路径
+                # 依赖此机制——否则 collect 对死进程三连败直接熔断）
+                failed_collects = sum(
+                    1
+                    for row in self._domain_task_rows(self.machine.round_no)
+                    if row.get("kind") == "domain.collect"
+                    and row.get("state") == "failed"
+                    and (row.get("params") or {}).get("slot") == pm.KERNEL_SLOT_KEY
+                    and int((row.get("params") or {}).get("macro_cycle") or 0)
+                    == self.machine.state.macro_cycle
+                    and int((row.get("params") or {}).get("round_no") or 0)
+                    == invocation_no
+                )
+                extra["kernel_spawn_attempts"] = 1 + failed_collects
                 # 槧位级外闸（P1·1112 档 §7）：墙钟预算门＋衰减门槛的输入面，
                 # reloop 决策节点（_kernel_agent_decide）复用 dm.reloop_gates
                 # 同款三闸。注册件缺席/entry 缺失＝min_run_window_s 缺席

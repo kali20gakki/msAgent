@@ -1723,7 +1723,10 @@ def _kernel_agent_plan(context: PlanContext) -> list[Task]:
     entry = registry.entry_for(pm.KERNEL_SLOT_KEY)
     if entry is None:
         return []
-    attempt = 1
+    # 尝试号单源＝冻结面推导（1＋失败收账数，Coordinator._freeze 的
+    # kernel_spawn_attempts）：每次 collect 失败烧掉当前发车，下一拍换新
+    # 尝试号重发——旧 spawn 成功行不再顶门（否则死进程反复收账直到熔断）
+    attempt = int(inputs.get("kernel_spawn_attempts") or 1)
     if context.done_with("domain.spawn", {"spawn_attempt": attempt}):
         return [
             context.task(

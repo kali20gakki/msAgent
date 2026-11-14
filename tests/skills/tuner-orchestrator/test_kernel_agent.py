@@ -574,3 +574,147 @@ def test_spine_review_approves_a_valid_delivery_and_rejects_a_broken_one(
     rejected = asyncio.run(spine_review(brief, poisoned))
     assert rejected["verdict"] == "reject"
     assert any("approved" in line for line in rejected["errors"])
+
+
+# ---------------------------------------------------------------- 重发与冻结
+
+
+def _seed_kernel_task(
+    coordinator, kind: str, attempt: int, state: str, *, slot: str = "kernel"
+) -> str:
+    """落一行终态已定的任务行（kernel spawn/collect 的行键面）。"""
+    task_id = f"r001-{kind}-{attempt:04d}-{state}"
+    coordinator.store.insert_task(
+        {
+            "task_id": task_id,
+            "kind": kind,
+            "phase": pm.E_PRIME_REPROFILE,
+            "round_no": 1,
+            "state": "queued",
+            "idempotency_key": task_id,
+            "params": {
+                "slot": slot,
+                "macro_cycle": 0,
+                "round_no": 1,
+                "spawn_attempt": attempt,
+            },
+        }
+    )
+    coordinator.store.update_task(
+        task_id,
+        state=state,
+        finished_at="2020-01-01T00:00:00+00:00",
+    )
+    return task_id
+
+
+def test_planner_respawns_with_next_attempt_after_a_failed_collect(
+    tmp_path: Path,
+) -> None:
+    """收账失败烧发车：spawn(1) 成功＋collect(1) 失败（进程死了没交卷）→
+    冻结面推出尝试号 2 → 规划器重发 spawn（不是对死进程反复收账直到
+    熔断）。"""
+    coordinator, run_dir = _enter_kernel_as_agent(tmp_path)
+    try:
+        _seed_kernel_task(coordinator, "domain.spawn", 1, "succeeded")
+        _seed_kernel_task(coordinator, "domain.collect", 1, "failed")
+
+        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        assert inputs["kernel_spawn_attempts"] == 2
+        context = coordinator._plan_context(  # noqa: SLF001
+            pm.E_PRIME_REPROFILE, 1, inputs
+        )
+        tasks = handlers.plan_tasks(context)
+        assert [t.kind for t in tasks] == ["domain.spawn"]
+        assert tasks[0].params["spawn_attempt"] == 2
+    finally:
+        coordinator.close()
+
+
+def test_needs_input_park_then_recovery_respawns_after_result_removal(
+    tmp_path: Path,
+) -> None:
+    """needs_input 恢复全链：交卷→决策停车 BLOCKED；操作者补料＋移走旧卷
+    resume 后，首拍 collect 确认旧进程无可收（失败）→ 尝试号递增 →
+    重发 spawn。没有这步，恢复路径会卡死在对死进程的三连败熔断上。"""
+    from msagent.tuner_orchestrator.phases import predicates
+
+    coordinator, run_dir = _enter_kernel_as_agent(tmp_path)
+    try:
+        workspace = kernel_round_dir(run_dir, 0, 1)
+        result_path = workspace / kernel_slot.KERNEL_RESULT_NAME
+        result_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.3",
+                    "brief_id": "brief-kernel-c0-r1",
+                    "status": "needs_input",
+                    "status_detail": "缺 kernel_context",
+                    "identity_echo": {},
+                    "proposals": [],
+                    "claimed_summary": {},
+                    "provenance": {
+                        "agent": {"name": "a", "version": "0", "runtime": "t"},
+                        "timing": {
+                            "started": "t",
+                            "ended": "t",
+                            "wall_clock_s": 1,
+                            "turns_used": 1,
+                        },
+                        "budget_exhausted": False,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        _seed_kernel_task(coordinator, "domain.spawn", 1, "succeeded")
+        _seed_kernel_task(coordinator, "domain.collect", 1, "succeeded")
+
+        # 交卷在场 → 决策停车（BLOCKED_KERNEL_NEEDS_INPUT）
+        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        decision = predicates.decide_next_phase(
+            {**inputs, "phase": pm.E_PRIME_REPROFILE}
+        )
+        assert decision is not None
+        assert decision.target == pm.BLOCKED
+
+        # 操作者处置：移走旧卷；resume 后首拍 collect 失败（死进程、无卷）
+        result_path.unlink()
+        _seed_kernel_task(coordinator, "domain.collect", 2, "failed")
+
+        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        assert inputs["kernel_agent_result"] is None
+        assert inputs["kernel_spawn_attempts"] == 2
+        context = coordinator._plan_context(  # noqa: SLF001
+            pm.E_PRIME_REPROFILE, 1, inputs
+        )
+        tasks = handlers.plan_tasks(context)
+        assert [t.kind for t in tasks] == ["domain.spawn"]
+        assert tasks[0].params["spawn_attempt"] == 2
+    finally:
+        coordinator.close()
+
+
+def test_frozen_internal_impl_announces_itself_on_kernel_entry(
+    tmp_path: Path,
+) -> None:
+    """冻结政策可观测：internal 路径进场自报 kernel_impl_notice（新 run 误走
+    冻结路径当场可辨）；impl=agent 进场不报。"""
+    run_dir = _seed_run(tmp_path)
+    coordinator = _coordinator_at(run_dir, pm.PROFILE)
+    try:
+        _apply(
+            coordinator, pm.PROFILE, pm.E_PRIME_REPROFILE, pm.ExitReason.PROFILE_READY
+        )
+        events = coordinator.store.events(event_type="kernel_impl_notice")
+        assert events and events[0]["payload"]["impl"] == "internal"
+    finally:
+        coordinator.close()
+
+    coordinator, run_dir = _enter_kernel_as_agent(tmp_path / "agent-leg")
+    try:
+        assert (
+            coordinator.store.events(event_type="kernel_impl_notice") == []
+        )
+    finally:
+        coordinator.close()

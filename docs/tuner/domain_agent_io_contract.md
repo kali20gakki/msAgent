@@ -54,8 +54,10 @@ KERNEL 调优单元是**同一份契约的第一个内部实现**（impl A＝进
   （verdict 链差分，claim 诊断线永不进门）、`claimed_summary` 带
   best_round。**经同一验账器**（`verify_domain_result`）——多 agent
   一份契约的往返有测试钉死。
-- **换实现**（impl B＝kernel agent，候令）：经注册面切换、脊柱码面
-  零改——本节描述的 I/O 面就是两个实现共用的边界。
+- **换实现**（impl B＝kernel agent，已接线）：经注册面切换（`impl=agent`）、
+  脊柱码面零改——本节描述的 I/O 面就是两个实现共用的边界。impl A
+  （internal）为冻结维护面：新 run 一律注册 impl=agent，internal 仅老
+  run resume 兼容与 A↔B 回退保留（进场自报 `kernel_impl_notice` 事件）。
 
 ---
 

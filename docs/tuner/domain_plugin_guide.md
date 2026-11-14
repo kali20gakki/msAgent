@@ -205,6 +205,15 @@ KERNEL 槽位的 `impl=agent` 形态走**同一注册面**（`impl` 键见 §1�
 * v1 边界：`form=propositional`（grant null——租借型让渡/收回/
   baseline_inventory 策展候重测窗同批）；msprof/cannbot 两 MCP 是外部
   服务，装机现场缺了 agent 会如实报错、不阻塞交卷。
+* **impl A（internal）冻结政策**：进程内 kernel 实现不再演进（bug-fix
+  only）——新 run 一律按上表注册 `impl=agent`；`impl=internal` 仅保留给
+  老 run resume 兼容与 A↔B 回退（可插拔验收定义要求两向切换）。进入
+  internal 形态时事件流自报 `kernel_impl_notice`（新 run 误走冻结路径
+  当场可辨）。
+* **needs_input 恢复**：agent 报缺料停车（BLOCKED_KERNEL_NEEDS_INPUT）
+  后，补齐所缺材料（如 `kernel_context/` 策展目录）＋移走/改名该次调用
+  工作区的 `kernel_result.json`，`resume --unblock` 续跑——首拍 collect
+  确认旧进程无可收后自动换发车尝试号重调 agent。
 
 ## 2. 输入：`handoff_brief.json`
 
