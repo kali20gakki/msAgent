@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from rich.console import Console
@@ -28,7 +29,7 @@ def test_frame_without_kernel_renders_header_and_timeline() -> None:
                 "seq": 1,
                 "ts": "2026-11-14T00:00:01Z",
                 "type": "phase_decision",
-                "payload": {"target": "BASELINE", "reason": "env_ready"},
+                "payload": {"to": "BASELINE", "reason": "env_ready"},
             }
         ],
     )
@@ -143,3 +144,77 @@ def test_old_arc_signals_are_dim_tagged(tmp_path: Path) -> None:
     )
     text = _render_text(frame)
     assert "老弧信号" in text
+
+
+def test_timeline_shows_gate_miss_when_no_detail_text() -> None:
+    """recollect 类自环（无 detail 文案）：timeline 补渲 gate_results 里没过
+    的门名——填补"只知道在重采、不知道卡在哪个门"的信息空洞。"""
+    frame = ProgressSnapshot(
+        run_dir="/tmp/run",
+        events=[
+            {
+                "seq": 1,
+                "ts": "2026-11-14T00:00:01Z",
+                "type": "phase_decision",
+                "payload": {
+                    "to": "PROFILE",
+                    "reason": "recollect",
+                    "gate_results": {"PR-1": True, "PR-2": False, "PR-3": False},
+                },
+            }
+        ],
+    )
+    text = _render_text(frame)
+    assert "recollect" in text
+    assert "gate miss: PR-2, PR-3" in text
+
+
+def test_timeline_shows_detail_text_when_present() -> None:
+    """BLOCKED 类决策：detail 人读诊断文案优先于 gate_results 摘要展示
+    （detail 本就是给人看的句子，不需要再摘 gate 名）。"""
+    frame = ProgressSnapshot(
+        run_dir="/tmp/run",
+        events=[
+            {
+                "seq": 1,
+                "ts": "2026-11-14T00:00:01Z",
+                "type": "phase_decision",
+                "payload": {
+                    "to": "BLOCKED",
+                    "reason": "blocked_env",
+                    "gate_results": {"PF-6": False},
+                    "detail": "环境预检未通过：PF-6",
+                },
+            }
+        ],
+    )
+    text = _render_text(frame)
+    assert "环境预检未通过：PF-6" in text
+    assert "gate miss" not in text
+
+
+def test_running_tasks_panel_renders_kind_and_elapsed(tmp_path: Path) -> None:
+    """运行中任务卡：DB 直读的任务行渲染出种类/attempt/耗时——填补长阶段
+    事件流静默窗的可见度缺口。"""
+    from msagent.tuner_orchestrator.monitor import RunningTask
+
+    started = (datetime.now(timezone.utc) - timedelta(minutes=14, seconds=32)).isoformat()
+    frame = ProgressSnapshot(
+        run_dir=str(tmp_path),
+        phase="BASELINE",
+        running_tasks=[
+            RunningTask(
+                task_id="r001-bench.perf-0001",
+                kind="bench.perf",
+                phase="BASELINE",
+                round_no=1,
+                attempt=2,
+                started_at=started,
+            )
+        ],
+    )
+    text = _render_text(frame)
+    assert "running now" in text
+    assert "bench.perf" in text
+    assert "attempt 2" in text
+    assert "14m" in text

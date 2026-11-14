@@ -8,9 +8,11 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 from msagent.tuner_orchestrator.monitor import RunMonitor
+from msagent.tuner_orchestrator.state.store import StateStore
 
 
 def _emit(run_dir: Path, events: list[dict], start_seq: int = 1) -> None:
@@ -45,11 +47,11 @@ def test_poll_replays_history_and_tracks_phase(tmp_path: Path) -> None:
     _emit(
         run_dir,
         [
-            {"type": "phase_decision", "payload": {"target": "PREFLIGHT"}},
-            {"type": "phase_decision", "payload": {"target": "BASELINE"}},
+            {"type": "phase_decision", "payload": {"to": "PREFLIGHT"}},
+            {"type": "phase_decision", "payload": {"to": "BASELINE"}},
             {
                 "type": "phase_decision",
-                "payload": {"target": "CLOSE", "reason": "stop_exhausted"},
+                "payload": {"to": "CLOSE", "reason": "stop_exhausted"},
                 "round_no": 2,
             },
         ],
@@ -66,7 +68,7 @@ def test_poll_is_incremental_across_calls(tmp_path: Path) -> None:
     """游标续读：第二次 poll 只吸收新增行（末条是新事件、旧 seq 不重算相位），
     snapshot.events 是「最近 200 条」窗口语义——断言末尾推进与相位不回退。"""
     run_dir = tmp_path / "run"
-    _emit(run_dir, [{"type": "phase_decision", "payload": {"target": "BASELINE"}}])
+    _emit(run_dir, [{"type": "phase_decision", "payload": {"to": "BASELINE"}}])
     monitor = RunMonitor(run_dir)
     first = monitor.poll()
     assert len(first.events) == 1
@@ -303,3 +305,73 @@ def test_prelude_absent_artifacts_stay_empty(tmp_path: Path) -> None:
     frame = RunMonitor(run_dir).poll()
     assert frame.prelude.baseline_median is None
     assert frame.prelude.hotspots == []
+
+
+def test_running_tasks_reads_the_live_db_row(tmp_path: Path) -> None:
+    """只读 tap coordinator.db：running 态任务行在场即进帧（填补长阶段
+    事件流静默窗——写者连接保持打开，验证 WAL 并发读不冲突）。"""
+    run_dir = tmp_path / "run"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "events").mkdir(parents=True)
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="demo")
+    task_id = "r001-bench.perf-0001"
+    store.insert_task(
+        {
+            "task_id": task_id,
+            "kind": "bench.perf",
+            "phase": "BASELINE",
+            "round_no": 1,
+            "state": "queued",
+            "idempotency_key": task_id,
+            "params": {},
+        }
+    )
+    started = datetime.now(timezone.utc).isoformat()
+    store.update_task(task_id, state="running", started_at=started)
+
+    frame = RunMonitor(run_dir).poll()
+    assert len(frame.running_tasks) == 1
+    row = frame.running_tasks[0]
+    assert row.kind == "bench.perf"
+    assert row.phase == "BASELINE"
+    assert row.round_no == 1
+    assert row.attempt == 1
+    assert row.started_at == started
+    assert any("running: bench.perf" in line for line in frame.key_lines())
+
+
+def test_running_tasks_excludes_non_running_rows(tmp_path: Path) -> None:
+    """负腿：succeeded 行不进 running_tasks（词表只认 state='running'）。"""
+    run_dir = tmp_path / "run"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "events").mkdir(parents=True)
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="demo")
+    task_id = "r001-bench.perf-0001"
+    store.insert_task(
+        {
+            "task_id": task_id,
+            "kind": "bench.perf",
+            "phase": "BASELINE",
+            "round_no": 1,
+            "state": "queued",
+            "idempotency_key": task_id,
+            "params": {},
+        }
+    )
+    store.update_task(task_id, state="succeeded", finished_at=_now_iso())
+
+    frame = RunMonitor(run_dir).poll()
+    assert frame.running_tasks == []
+
+
+def test_running_tasks_absent_db_stays_empty(tmp_path: Path) -> None:
+    """库缺席（PRELUDE 之前，coordinator.db 还没建出来）：降级空列表不炸。"""
+    run_dir = tmp_path / "run"
+    frame = RunMonitor(run_dir).poll()
+    assert frame.running_tasks == []
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()

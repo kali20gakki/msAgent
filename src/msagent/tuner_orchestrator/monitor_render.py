@@ -7,6 +7,7 @@ run 与解析层；换渲染面（纯文本/未来 Claude 插件直接读 snapsh
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 from rich.console import Console, Group
@@ -54,12 +55,16 @@ _HIGHLIGHT_EVENTS = (
 
 
 def snapshot_renderable(frame: ProgressSnapshot) -> Any:
-    """出一帧的 rich 可渲染组合（头部摘要＋PRELUDE 卡＋kernel 面板＋时间线）。"""
+    """出一帧的 rich 可渲染组合（头部摘要＋运行中任务＋PRELUDE 卡＋kernel 面板
+    ＋时间线）。"""
     header = _header(frame)
+    running_panel = _running_tasks_panel(frame)
     prelude_panel = _prelude_panel(frame)
     kernel_panel = _kernel_panel(frame)
     timeline = _timeline(frame)
     parts = [header]
+    if running_panel is not None:
+        parts.append(running_panel)
     if prelude_panel is not None:
         parts.append(prelude_panel)
     if kernel_panel is not None:
@@ -85,6 +90,43 @@ def _header(frame: ProgressSnapshot) -> Any:
         if frame.round_no is not None:
             text.append(f" (round {frame.round_no})", style="dim")
     return text
+
+
+def _elapsed_text(started_at: str | None) -> str:
+    """入：ISO 时间戳字符串（``_now()`` 落盘形，恒带 tz）。出：到现在的
+    人读耗时（解析失败/缺席＝空串，降级不拦渲染）。"""
+    if not started_at:
+        return ""
+    try:
+        started = datetime.fromisoformat(started_at)
+    except ValueError:
+        return ""
+    delta = datetime.now(timezone.utc) - started
+    seconds = max(0, int(delta.total_seconds()))
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h{minutes}m"
+    if minutes:
+        return f"{minutes}m{seconds}s"
+    return f"{seconds}s"
+
+
+def _running_tasks_panel(frame: ProgressSnapshot) -> Any:
+    """运行中任务卡：DB 直读的 ``state='running'`` 任务行——填补长阶段里
+    事件流只记里程碑、中途空窗看不到"现在在跑什么"的缺口。"""
+    tasks = frame.running_tasks
+    if not tasks:
+        return None
+    table = Table.grid(padding=(0, 1))
+    table.add_column(style="dim", justify="right")
+    table.add_column()
+    for task in tasks:
+        elapsed = _elapsed_text(task.started_at)
+        suffix = f" · {elapsed}" if elapsed else ""
+        attempt = f" (attempt {task.attempt})" if task.attempt > 1 else ""
+        table.add_row("running", f"{task.kind}{attempt}{suffix}")
+    return Panel(table, title="running now", border_style="green")
 
 
 def _prelude_panel(frame: ProgressSnapshot) -> Any:
@@ -176,7 +218,7 @@ def _timeline(frame: ProgressSnapshot) -> Any:
         payload = event.get("payload")
         payload = payload if isinstance(payload, dict) else {}
         ts = str(event.get("ts") or "")[11:19]
-        target = payload.get("target")
+        target = payload.get("to")
         style = _PHASE_STYLES.get(str(target or ""), "") if target else ""
         lines.append(f"{ts} ", style="dim")
         if rtype == "phase_decision" and target:
@@ -184,6 +226,20 @@ def _timeline(frame: ProgressSnapshot) -> Any:
             reason = payload.get("reason")
             if reason:
                 lines.append(f" ({reason})", style="dim")
+            detail = payload.get("detail")
+            if detail:
+                lines.append(f"\n      {detail}", style="dim italic")
+            else:
+                gates = payload.get("gate_results")
+                missed = (
+                    [name for name, ok in gates.items() if not ok]
+                    if isinstance(gates, dict)
+                    else []
+                )
+                if missed:
+                    lines.append(
+                        f"\n      gate miss: {', '.join(missed)}", style="dim italic"
+                    )
         elif rtype in ("kernel_brief_materialized", "kernel_result_materialized"):
             lines.append(rtype, style="bold yellow")
             extra = payload.get("invocation_no") or payload.get("status")

@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,11 +29,25 @@ __all__ = [
     "PreludeFacts",
     "ProgressSnapshot",
     "RunMonitor",
+    "RunningTask",
 ]
 
 _KERNEL_RESULT_NAME = "kernel_result.json"
 _EVIDENCE = "evidence"
 _TESTS = "tests"
+
+
+@dataclass
+class RunningTask:
+    """DB tasks 表里当前 ``state='running'`` 的一行（事件流只记里程碑，任务
+    执行态只在 DB 里——长阶段静默窗期间唯一能看到"现在在跑什么"的来源）。"""
+
+    task_id: str = ""
+    kind: str = ""
+    phase: str = ""
+    round_no: int = 0
+    attempt: int = 1
+    started_at: str | None = None
 
 
 @dataclass
@@ -76,6 +91,7 @@ class ProgressSnapshot:
     agent_sessions: list[dict[str, Any]] = field(default_factory=list)
     prelude: PreludeFacts = field(default_factory=PreludeFacts)
     kernel: KernelFlow = field(default_factory=KernelFlow)
+    running_tasks: list[RunningTask] = field(default_factory=list)
     stopped: str = ""
 
     def key_lines(self) -> list[str]:
@@ -83,6 +99,10 @@ class ProgressSnapshot:
         lines = []
         if self.phase:
             lines.append(f"phase: {self.phase} (round {self.round_no})")
+        for task in self.running_tasks:
+            lines.append(
+                f"running: {task.kind} (attempt {task.attempt}) since {task.started_at}"
+            )
         p = self.prelude
         if p.baseline_median is not None:
             band = f" ±{p.noise_band_pct}%" if p.noise_band_pct is not None else ""
@@ -150,6 +170,7 @@ class RunMonitor:
         self._prelude: PreludeFacts = PreludeFacts()
         self._prelude_done = False
         self._latest_round_no: int | None = None
+        self._db_path = self.run_dir / "state" / "coordinator.db"
 
     # ------------------------------------------------------------ 事件层
 
@@ -169,6 +190,7 @@ class RunMonitor:
             ),
             prelude=self._prelude,
             kernel=self._kernel,
+            running_tasks=self._read_running_tasks(),
             stopped=self._stopped,
         )
 
@@ -199,9 +221,12 @@ class RunMonitor:
         rtype = str(record.get("type") or "")
         payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
         if rtype == "phase_decision":
-            self._phase = str(payload.get("target") or record.get("phase") or "")
+            # payload 的迁移目标键是 "to"（model.py::as_event_payload）——
+            # record.get("phase") 本就是 advance() 写状态后才落的新相位，两者
+            # 本应同值，"to" 优先只是贴着权威字段，不改变既有降级行为
+            self._phase = str(payload.get("to") or record.get("phase") or "")
             self._round_no = record.get("round_no")
-            if str(payload.get("target") or "") == "CLOSE":
+            if str(payload.get("to") or "") == "CLOSE":
                 self._stopped = str(payload.get("reason") or "closed")
         elif rtype == "run_stopped":
             self._stopped = str(payload.get("reason") or "stopped")
@@ -404,3 +429,45 @@ class RunMonitor:
                 turns += 1
         self._kernel.turns_seen = turns
         self._kernel.last_tool = last_tool
+
+    # ------------------------------------------------------- 任务层（DB 直读）
+
+    def _read_running_tasks(self) -> list[RunningTask]:
+        """只读 tap ``state/coordinator.db`` 的 tasks 表：当前 ``running`` 态
+        任务行（事件流只记里程碑，任务执行态只在 DB 里——长阶段静默窗期间
+        唯一能看到"现在在跑什么"的来源）。
+
+        开只读连接（``mode=ro``，不走 :class:`StateStore`——那条路会触发读时
+        迁移链写入，违反本模块"零写"纪律）；库缺席/锁等待超时/格式不对＝
+        降级空列表，不拦轮询（与其余产物探测同降级纪律）。
+        """
+        if not self._db_path.is_file():
+            return []
+        try:
+            uri = f"file:{self._db_path.resolve().as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        except sqlite3.Error:
+            return []
+        try:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT task_id, kind, phase, round_no, attempt, started_at "
+                "FROM tasks WHERE run_id = ? AND state = 'running' "
+                "ORDER BY started_at ASC",
+                (self.run_dir.name,),
+            ).fetchall()
+        except sqlite3.Error:
+            return []
+        finally:
+            conn.close()
+        return [
+            RunningTask(
+                task_id=str(row["task_id"] or ""),
+                kind=str(row["kind"] or ""),
+                phase=str(row["phase"] or ""),
+                round_no=int(row["round_no"] or 0),
+                attempt=int(row["attempt"] or 1),
+                started_at=row["started_at"],
+            )
+            for row in rows
+        ]
