@@ -258,18 +258,37 @@ def test_decide_stays_when_not_yet_delivered() -> None:
     assert predicates._kernel_agent_decide(_inputs(None)) is None  # noqa: SLF001
 
 
-def test_decide_reloops_when_partial_with_sufficient_claimed_gain() -> None:
-    """status=partial（agent 自家预算/会话尽、报 Best-so-far）＋claimed 增益
-    过衰减门槛（首轮门槛 1.0%）——三闸全开，再独立调一次 agent。"""
-    result = {
+def test_decide_parks_needs_input_as_blocked() -> None:
+    """needs_input＝缺料没开工，不是终局——BLOCKED 可解除停车（人补料后
+    resume --unblock），停车 detail 带处置指路（含移走旧卷，spawn 闸①
+    见卷在场即不重跑）。"""
+    result = {"status": "needs_input", "proposals": [], "status_detail": "缺 kernel_context"}
+    decision = predicates._kernel_agent_decide(_inputs(result))  # noqa: SLF001
+    assert decision is not None
+    assert decision.target == pm.BLOCKED
+    assert decision.blocked_reason == "BLOCKED_KERNEL_NEEDS_INPUT"
+    assert "kernel_context" in (decision.detail or "")
+    assert "resume --unblock" in (decision.detail or "")
+
+
+def test_decide_is_claim_agnostic_partial_never_reloops_without_measured_input() -> None:
+    """claims 永不进门（§9.1）：衰减闸输入恒 None（实测列唯一写入面＝重测窗，
+    未接前无合法输入即关门）——partial 无论 claimed 增益报多少，判定与
+    不报完全一致（双腿对照），收口 STOP_NO_GAIN（首关闸＝decay）。"""
+    rich = {
         "status": "partial",
         "proposals": ["proposals/kernel-best.json"],
         "claimed_summary": {"claimed_e2e_delta_pct": 5.0},
     }
-    decision = predicates._kernel_agent_decide(_inputs(result))  # noqa: SLF001
-    assert decision is not None
-    assert decision.target == pm.E_PRIME_REPROFILE
-    assert decision.reason == pm.ExitReason.KEEP_CONTINUE
+    bare = {"status": "partial", "proposals": [], "claimed_summary": {}}
+    rich_decision = predicates._kernel_agent_decide(_inputs(rich))  # noqa: SLF001
+    bare_decision = predicates._kernel_agent_decide(_inputs(bare))  # noqa: SLF001
+    for decision in (rich_decision, bare_decision):
+        assert decision is not None
+        assert decision.target == pm.CLOSE
+        assert decision.reason == pm.ExitReason.STOP_NO_GAIN
+    assert rich_decision.reason == bare_decision.reason
+    assert rich_decision.target == bare_decision.target
 
 
 def test_decide_does_not_reloop_on_completed_even_with_a_proposal() -> None:
@@ -330,31 +349,10 @@ def test_decide_closes_exhausted_when_no_domain_is_registered() -> None:
     assert decision.reason == pm.ExitReason.STOP_EXHAUSTED
 
 
-def test_decide_closes_no_gain_when_partial_but_claimed_gain_misses_threshold() -> None:
-    """status=partial 但 claimed 增益不到衰减门槛（首轮 1.0%）——不值得再
-    调一次，收口 STOP_NO_GAIN（不是 budget：agent 自家预算尽≠run 墙钟尽）。"""
-    result = {
-        "status": "partial",
-        "proposals": ["proposals/kernel-best.json"],
-        "claimed_summary": {"claimed_e2e_delta_pct": 0.2},
-    }
-    decision = predicates._kernel_agent_decide(_inputs(result))  # noqa: SLF001
-    assert decision is not None
-    assert decision.target == pm.CLOSE
-    assert decision.reason == pm.ExitReason.STOP_NO_GAIN
-
-
-def test_decide_closes_no_gain_when_partial_without_a_claimed_number() -> None:
-    """无证据（没给 claimed_e2e_delta_pct）＝保守侧关门——不猜增益。"""
-    result = {"status": "partial", "proposals": []}
-    decision = predicates._kernel_agent_decide(_inputs(result))  # noqa: SLF001
-    assert decision is not None
-    assert decision.target == pm.CLOSE
-    assert decision.reason == pm.ExitReason.STOP_NO_GAIN
-
-
 def test_decide_closes_max_rounds_when_the_slot_call_cap_is_hit() -> None:
-    """decay 开（claimed 增益够）但槧位调起数已达上限——STOP_MAX_ROUNDS。"""
+    """槧位调起数达帽＝max_rounds 闸真关（gate_results 里点名），不 reloop；
+    关闸理由取首关闸 decay（无实测输入恒关），max_rounds 的独立理由要等
+    实测列接上才轮得到报。"""
     result = {
         "status": "partial",
         "proposals": ["proposals/kernel-best.json"],
@@ -365,7 +363,9 @@ def test_decide_closes_max_rounds_when_the_slot_call_cap_is_hit() -> None:
     )
     assert decision is not None
     assert decision.target == pm.CLOSE
-    assert decision.reason == pm.ExitReason.STOP_MAX_ROUNDS
+    assert decision.reason == pm.ExitReason.STOP_NO_GAIN
+    assert decision.gate_results["max_rounds"] is False
+    assert decision.gate_results["search_space"] is True
 
 
 def test_decide_closes_budget_when_the_run_wall_clock_is_insufficient() -> None:
@@ -402,12 +402,9 @@ def test_decide_closes_failed_with_error_reason() -> None:
 
 def test_decide_next_phase_dispatches_to_the_kernel_agent_decider() -> None:
     """集成面：decide_next_phase(inputs) 按 phase+kernel_impl_agent 两键
-    路由到 _kernel_agent_decide，不是巧合的手拼结果。"""
-    result = {
-        "status": "partial",
-        "proposals": ["proposals/x.json"],
-        "claimed_summary": {"claimed_e2e_delta_pct": 5.0},
-    }
+    路由到 _kernel_agent_decide，不是巧合的手拼结果。needs_input 形走停车
+    分支（BLOCKED 面）恰好也经同一条路。"""
+    result = {"status": "needs_input", "proposals": [], "status_detail": "缺料"}
     inputs = {
         "phase": pm.E_PRIME_REPROFILE,
         "kernel_impl_agent": True,
@@ -419,8 +416,8 @@ def test_decide_next_phase_dispatches_to_the_kernel_agent_decider() -> None:
     }
     decision = predicates.decide_next_phase(inputs)
     assert decision is not None
-    assert decision.target == pm.E_PRIME_REPROFILE
-    assert decision.reason == pm.ExitReason.KEEP_CONTINUE
+    assert decision.target == pm.BLOCKED
+    assert decision.blocked_reason == "BLOCKED_KERNEL_NEEDS_INPUT"
 
 
 # ---------------------------------------------------------------- 迁移表
