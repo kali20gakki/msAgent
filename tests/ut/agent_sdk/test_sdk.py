@@ -223,6 +223,46 @@ def test_errors_redact_environment_secrets(tmp_path, monkeypatch):
     asyncio.run(scenario())
 
 
+def test_exception_group_message_surfaces_the_real_sub_exception(tmp_path, monkeypatch):
+    """TaskGroup 包装的 ExceptionGroup 不能把真实报错（如 validate_mcp 具名
+    缺失工具的 ValueError）拍扁成一句看不出内容的字符串（B22 真机实锤：
+    msprof-mcp 工具名不对应，根因靠手插 print 才挖出来）。"""
+
+    async def execute(self, gate):
+        try:
+            raise ValueError("MCP server msprof-mcp lacks tools: ['msprof_analyze_advisor']")
+        except ValueError as exc:
+            raise ExceptionGroup("unhandled errors in a TaskGroup", [exc]) from None
+
+    monkeypatch.setattr(ClaudeInvocation, "execute", execute)
+
+    async def scenario():
+        async with AgentSDK() as sdk:
+            result = await sdk.run(make_call(tmp_path))
+        assert result.status == "failed"
+        assert "msprof_analyze_advisor" in result.error["message"]
+        assert "lacks tools" in result.error["message"]
+
+    asyncio.run(scenario())
+
+
+def test_plain_exception_message_is_unchanged(tmp_path, monkeypatch):
+    """负腿：非 ExceptionGroup 的普通异常仍走原有 "Type: message" 格式
+    （本刀只补 ExceptionGroup 分支，不改既有行为）。"""
+
+    async def execute(self, gate):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ClaudeInvocation, "execute", execute)
+
+    async def scenario():
+        async with AgentSDK() as sdk:
+            result = await sdk.run(make_call(tmp_path))
+        assert result.error["message"] == "RuntimeError: boom"
+
+    asyncio.run(scenario())
+
+
 def test_trace_preserves_usage_counts(tmp_path):
     from msagent.agent_sdk.trace import InvocationTrace
 

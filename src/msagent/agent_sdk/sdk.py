@@ -15,6 +15,20 @@ from .models import AgentCall, AgentResult, ToolRegistry
 from .trace import InvocationTrace
 
 
+def _describe_exception(exc: BaseException) -> str:
+    """Flatten ``ExceptionGroup`` sub-exceptions into the message text.
+
+    ``asyncio.TaskGroup``/anyio machinery wraps the real failure (e.g. a
+    ``validate_mcp`` ``ValueError`` naming the missing tool) in an
+    ``ExceptionGroup`` whose own ``str()`` only says "N sub-exceptions" —
+    the actionable message is one level deeper and gets lost without this.
+    """
+    if isinstance(exc, BaseExceptionGroup):
+        inner = "; ".join(_describe_exception(sub) for sub in exc.exceptions)
+        return f"{type(exc).__name__}({inner})"
+    return f"{type(exc).__name__}: {exc}"
+
+
 class ExecutionGate:
     """A parent waiting for a child gives its execution slot back temporarily."""
 
@@ -185,7 +199,7 @@ class AgentSDK:
         except ClaudeFailure as exc:
             status, error = exc.status, {"code": exc.code, "message": str(exc)}
         except Exception as exc:  # noqa: BLE001 -- normalize third-party SDK errors at the public boundary.
-            status, error = "failed", {"code": "backend_error", "message": f"{type(exc).__name__}: {exc}"}
+            status, error = "failed", {"code": "backend_error", "message": _describe_exception(exc)}
         finally:
             gate.release()
             if claimed_session:
