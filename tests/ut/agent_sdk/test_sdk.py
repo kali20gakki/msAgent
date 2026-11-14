@@ -36,13 +36,11 @@ def make_call(tmp_path, **changes):
 
 
 def write_config(tmp_path, roles=None):
-    path = tmp_path / ".msagent" / "agent-sdk.yml"
+    path = tmp_path / ".tuner" / "agent-sdk.yaml"
     path.parent.mkdir(exist_ok=True)
     document = {
         "version": 1,
-        "root": "..",
-        "backend": "cc",
-        "backends": {"cc": {"adapter": "claude", "model": "model"}},
+        "backends": {"claude": {"model": "model"}},
         "roles": roles or {"worker": {"system_prompt": {"inline": "work"}}},
     }
     path.write_text(yaml.safe_dump(document), encoding="utf-8")

@@ -24,9 +24,14 @@ class ResultMessage:
     result: str = "done"
     structured_output: dict | None = None
     total_cost_usd: float | None = 0.01
+    num_turns: int = 3
 
 
 def test_adapter_normalizes_native_stream(tmp_path, monkeypatch):
+    # 宿主机活凭证/活模型名不得渗进断言面：本测试断的是覆盖项同步进
+    # 子进程 env 的形态，启动环境里的同名键先清空
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
     import sys
 
     captured = []
@@ -69,6 +74,7 @@ def test_adapter_normalizes_native_stream(tmp_path, monkeypatch):
         tmp_path / "run",
         "approve",
     )
+    call = replace(call, backend=BackendSpec("claude", "model", {"ANTHROPIC_API_KEY": "explicit-private-key"}), max_turns=7)
 
     async def scenario():
         async with AgentSDK() as sdk:
@@ -76,9 +82,14 @@ def test_adapter_normalizes_native_stream(tmp_path, monkeypatch):
             second = await sdk.run(replace(call, invocation_id="two", resume=first.backend_session_id))
         assert first.status == second.status == "completed"
         assert first.data == {"status": "ok", "answer": 42}
-        assert first.usage == {"input_tokens": 7, "total_cost_usd": 0.01}
+        assert first.usage == {"input_tokens": 7, "total_cost_usd": 0.01, "num_turns": 3}
+        assert captured[0].max_turns == 7
         assert captured[1].resume == "session-1"
         assert captured[0].tools == []
+        assert captured[0].env["ANTHROPIC_API_KEY"] == "explicit-private-key"
+        assert captured[0].env["ANTHROPIC_AUTH_TOKEN"] == "explicit-private-key"
+        assert captured[0].env["ANTHROPIC_MODEL"] == "model"
+        assert "explicit-private-key" not in (first.trace_dir / "input.json").read_text()
         assert "Agent" in captured[0].disallowed_tools
         assert len(closed) == 2
 

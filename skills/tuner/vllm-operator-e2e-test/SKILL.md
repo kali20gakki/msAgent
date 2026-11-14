@@ -4,6 +4,9 @@ description: Integrate an optimized operator (primarily Triton-Ascend) back into
 keywords: [vllm, vllm-ascend, e2e, end-to-end, redeploy, accuracy, throughput, projection, triton, aisbench]
 ---
 
+> **独立 CC Kernel 模式**：技能中的 D/E/Q 等阶段、e2e_config 与旧回传文件属于旧 Tuner 语境；不调用旧控制器推进流程。以冻结 brief 的 launch、measurement_protocol、resource_grant、路径和预算为准，解析脚本的自动选卡/默认命令不能覆盖已授予的卡号、端口与起服条件。通过 `Bash` 执行本技能独立 CLI，跨技能读取使用 `Skill(skill="role-skills:<id>")` / `Read`；脚本成功不等于域 result 或正式 E2E 验收通过。缺少资源、参考或服务面时报告缺口；不得仅因装载技能就自行起服。
+
+
 # vLLM-Ascend 算子端到端验证
 
 把优化后的算子**回灌进 vLLM-Ascend 服务**，在真实推理负载下验证「精度不回归 + 性能有收益」，并产出「算子级 speedup × 服务级吞吐/MFU」投射报告。

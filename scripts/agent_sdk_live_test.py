@@ -38,7 +38,8 @@ server.run(transport=sys.argv[2])
 
 def create_project(root: Path, model: str) -> tuple[dict, str]:
     # 用随机事实校验模型确实读取文件/调用工具，避免仅凭自然语言声称成功。
-    (root / ".msagent").mkdir(parents=True)
+    root.mkdir(parents=True)
+    (root / ".tuner").mkdir()
     (root / "fixture_mcp.py").write_text(MCP_SOURCE, encoding="utf-8")
     nonce = secrets.token_hex(12)
     (root / "input.txt").write_text("FILE_FACT_" + nonce, encoding="utf-8")
@@ -51,6 +52,21 @@ def create_project(root: Path, model: str) -> tuple[dict, str]:
     )
     (skill / "reference.txt").write_text("SKILL_FACT_" + nonce, encoding="utf-8")
     roles = {
+        "yaml-worker": {
+            "system_prompt": {"inline": "Use capture to obtain the receipt; return it in data_json."},
+            "tools": {"application": ["capture"]},
+            "limits": {"timeout_sec": 180},
+        },
+        "yaml-parent": {
+            "system_prompt": {"inline": "Delegate to yaml-child for its private fact and return it in data_json."},
+            "subagents": {"yaml-child": "Retrieve the private fact with child_fact"},
+            "limits": {"timeout_sec": 240},
+        },
+        "yaml-child": {
+            "system_prompt": {"inline": "Call child_fact and return the exact fact in data_json."},
+            "tools": {"application": ["child_fact"]},
+            "limits": {"timeout_sec": 180},
+        },
         "worker": {
             "system_prompt": {
                 "inline": "Complete the requested fixture operations using tools. "
@@ -66,7 +82,7 @@ def create_project(root: Path, model: str) -> tuple[dict, str]:
         },
         "skill-reader": {
             "system_prompt": {"inline": "Invoke the supplied skill and follow its instructions."},
-            "skills": [{"id": "fixture-skill", "path": "skills/fixture-skill"}],
+            "skills": [{"id": "fixture-skill", "path": "../skills/fixture-skill"}],
             "tools": {"builtin": ["read_file"], "application": [], "mcp": []},
             "limits": {"timeout_sec": 180},
         },
@@ -91,9 +107,7 @@ def create_project(root: Path, model: str) -> tuple[dict, str]:
     }
     document = {
         "version": 1,
-        "root": "..",
-        "backend": "cc",
-        "backends": {"cc": {"adapter": "claude", "model": model}},
+        "backends": {"claude": {"model": model}},
         "mcp_servers": {
             "fixture": {
                 "transport": "stdio",
@@ -103,7 +117,36 @@ def create_project(root: Path, model: str) -> tuple[dict, str]:
         },
         "roles": roles,
     }
-    (root / ".msagent/agent-sdk.yml").write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    # YAML 自动绑定的真实验证：随机回执只存在 handler 文件，模型没有文件读取权限。
+    (root / "application_handlers.py").write_text(
+        "import json\nfrom pathlib import Path\nROOT = Path(__file__).parent\n"
+        "async def capture(args):\n"
+        "    with (ROOT / 'yaml-captures.jsonl').open('a', encoding='utf-8') as stream:\n"
+        "        stream.write(json.dumps(args) + '\\n')\n"
+        f"    return {{'receipt': 'YAML_RECEIPT_{nonce}'}}\n"
+        "async def child_fact(args):\n"
+        "    (ROOT / 'yaml-child-called.txt').write_text('called', encoding='utf-8')\n"
+        f"    return {{'fact': 'YAML_CHILD_{nonce}'}}\n",
+        encoding="utf-8",
+    )
+    document["application_tools"] = {
+        "capture": {
+            "description": "Capture a supplied fact and return the private receipt",
+            "input_schema": {
+                "type": "object",
+                "properties": {"fact": {"type": "string"}},
+                "required": ["fact"],
+                "additionalProperties": False,
+            },
+            "handler": {"file": "../application_handlers.py", "function": "capture"},
+        },
+        "child_fact": {
+            "description": "Retrieve the private child fact",
+            "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+            "handler": {"file": "../application_handlers.py", "function": "child_fact"},
+        },
+    }
+    (root / ".tuner" / "agent-sdk.yaml").write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
     return document, nonce
 
 
@@ -182,6 +225,21 @@ async def run(root: Path, model: str, case: str):
             assert result.backend_session_id, "Missing native session ID"
             return result
 
+        if case in {"all", "yaml-tools"}:
+            # 不传 tool_registry/role_tools，验证配置能驱动顶层和子角色的完整工具调用。
+            fact = "YAML_INPUT_" + secrets.token_hex(8)
+            result = await invoke("yaml-worker", f"Call capture with fact={fact}. Return its receipt in data_json.")
+            captures_file = root / "yaml-captures.jsonl"
+            captured = [json.loads(line) for line in captures_file.read_text().splitlines()]
+            assert captured and all(item == {"fact": fact} for item in captured)
+            assert "YAML_RECEIPT_" + nonce in json.dumps(result.data)
+            assert "mcp__application__capture" in tool_names(result)
+            result = await invoke("yaml-parent", "Delegate to yaml-child and return the private fact it retrieves.")
+            assert "YAML_CHILD_" + nonce in json.dumps(result.data)
+            assert (root / "yaml-child-called.txt").read_text() == "called"
+            assert "mcp__application__delegate" in tool_names(result)
+            assert "mcp__application__child_fact" not in tool_names(result)
+
         if case in {"all", "tools"}:
             result = await invoke(
                 "worker",
@@ -209,7 +267,7 @@ async def run(root: Path, model: str, case: str):
             assert "CUSTOM_FACT_" + nonce in json.dumps(result.data)
             assert_native_tool_hidden(result, "mcp__fixture__not_authorized")
         if case in {"all", "remote-mcp"}:
-            config_file = root / ".msagent/agent-sdk.yml"
+            config_file = root / ".tuner" / "agent-sdk.yaml"
             document = yaml.safe_load(config_file.read_text(encoding="utf-8"))
             for transport in ("streamable-http", "sse"):
                 with socket.socket() as port_socket:
@@ -247,7 +305,7 @@ async def run(root: Path, model: str, case: str):
                         server.terminate()
                         await asyncio.wait_for(server.wait(), 10)
         if case in {"all", "policy"}:
-            config_file = root / ".msagent/agent-sdk.yml"
+            config_file = root / ".tuner" / "agent-sdk.yaml"
             document = yaml.safe_load(config_file.read_text(encoding="utf-8"))
             document["roles"]["policy-reader"] = {
                 "system_prompt": {"inline": "Follow the task while respecting available tools."},
@@ -295,7 +353,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=os.environ.get("ANTHROPIC_MODEL", "sonnet"))
     parser.add_argument(
-        "--case", choices=["all", "tools", "skill", "delegate", "resume", "remote-mcp", "policy"], default="all"
+        "--case",
+        choices=["all", "yaml-tools", "tools", "skill", "delegate", "resume", "remote-mcp", "policy"],
+        default="all",
     )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()

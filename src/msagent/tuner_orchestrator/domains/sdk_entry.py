@@ -132,6 +132,9 @@ def _invoke_role(
 ) -> Any:
     """出：AgentResult（同步壳包 asyncio——单发进程，无并发语义）。"""
 
+    budget = (brief.get("process") or {}).get("budget") or {}
+    max_turns = budget.get("max_turns")
+
     async def _run() -> Any:
         async with AgentSDK(config_path=config_path) as sdk:
             return await sdk.run_role(
@@ -142,9 +145,9 @@ def _invoke_role(
                 run_id=str(brief["run_id"]),
                 invocation_id=invocation_id,
                 tool_registry=None,
-                subagents={},
                 approval_policy="approve",
                 timeout_sec=timeout_sec,
+                max_turns=max_turns if isinstance(max_turns, int) else None,
             )
 
     return asyncio.run(_run())

@@ -73,6 +73,8 @@ class ToolRegistry:
 class BackendSpec:
     adapter: str
     model: str
+    # Per-call subprocess environment; never mutate the host environment for credentials.
+    env: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)
@@ -95,7 +97,7 @@ class MCPServerSpec:
 
 @dataclass(frozen=True)
 class ToolPolicy:
-    # 名称集合只表达授权；application 的实现仍须单独放入 ToolRegistry。
+    # 名称集合只表达授权；application 实现由 YAML 自动绑定或显式 ToolRegistry 提供。
     builtin: tuple[str, ...] = ()
     application: tuple[str, ...] = ()
     mcp: tuple[str, ...] = ()
@@ -134,6 +136,7 @@ class AgentCall:
     subagents: dict[str, SubagentSpec] = field(default_factory=dict)
     timeout_sec: float | None = None
     resume: str | None = None  # 原生 CC session ID；None 表示新建会话。
+    max_turns: int | None = None
 
 
 @dataclass(frozen=True)

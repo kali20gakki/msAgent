@@ -1,0 +1,211 @@
+# Agent SDK 角色配置说明
+
+独立的角色 SDK 位于 `msagent.agent_sdk`。它不会启动 Tuner 协调器，现有 Tuner runner 尚未迁移到该 SDK。
+
+## 安装目录与配置约定
+
+源码仓示例集中在 `resources/configs/agent-sdk.yaml`，用 `AgentSDK(config_path=...)` 显式读取；源码仓不创建 `.tuner`。以下 `.tuner` 布局仅适用于用户安装后的工作目录：
+
+```text
+work/tuner-workspace/
+  .env
+  .tuner/
+    agent-sdk.yaml
+    agent-sdk.schema.json
+  tuner/
+    orchestrator/
+    prompts/operator.md
+    tools/operator_tools.py
+  .claude/skills/operator-guide/SKILL.md
+  .agents/skills/operator-guide/SKILL.md
+```
+
+配置字段以统一的 [`agent-sdk.schema.json`](../src/msagent/agent_sdk/agent-sdk.schema.json) 为准，加载器也使用同一份文件校验每个配置。Schema 与[可复制的配置示例](../src/msagent/agent_sdk/agent-sdk.example.yaml) 随 Python 包发布。安装器可将两者复制到 `agent-sdk.yaml` 旁边；示例中的 `yaml-language-server` 注释可在兼容的 YAML 编辑器中启用校验和字段补全。Python、MCP 和 Skill 资源仍由安装器部署。
+
+`run_role()` 每次只读取一个配置文件，按以下优先级确定路径：
+
+1. 显式传入 `AgentSDK(config_path=...)` 的文件。
+2. 指定 `project_root` 时，读取 `<project_root>/.tuner/agent-sdk.yaml`。
+3. 否则读取 `<workspace>/.tuner/agent-sdk.yaml`。
+
+所有相对资源路径都以选中的 YAML 所在目录为基准，与进程当前目录、本次调用的 `workspace` 无关。YAML 不再提供 `root` 字段。显式指定配置时可以使用任意文件名，包括 `.yml`；默认查找只使用 `agent-sdk.yaml`。加载器不会向上搜索目录，也不会自动创建配置文件。
+
+引用 `.tuner` 之外的资源时，使用 `../tuner/prompts/operator.md`、`../tuner/tools/operator_tools.py` 和 `../.claude/skills/operator-guide` 等路径。每个角色只授权同一 Skill 的一份副本；`.agents/skills` 是供另一个入口使用的副本。SDK 不负责安装或同步这些副本。使用 Python module handler 时，对应包必须能够被 Python 导入。
+
+从最初尚未发布的配置迁移时，将 `.msagent/agent-sdk.yml`（或上一版工作目录根部的 `agent-sdk.yaml`）移至 `.tuner/agent-sdk.yaml`，删除 `root`，将后端名称及引用中的 `cc` 改为 `claude`，并删除 `adapter`。移动文件改变其所在目录时，须同步调整资源路径。旧字段会被明确拒绝，不会按新的路径规则静默解释。本次发布前调整仍使用配置版本 `1`。
+
+## 运行时与模型选择
+
+```yaml
+# yaml-language-server: $schema=./agent-sdk.schema.json
+version: 1
+backends:
+  claude: {}
+roles:
+  operator:
+    system_prompt:
+      files: [../tuner/prompts/operator.md]
+    skills:
+      - {id: operator-guide, path: ../.claude/skills/operator-guide}
+    tools:
+      builtin: [read_file, search, write_file, edit_file]
+    limits:
+      timeout_sec: 600
+  reviewer:
+    model: opus
+    system_prompt:
+      inline: 审查任务提供的证据。
+```
+
+`claude` 表示 Claude Code 运行时。旧配置中的 `cc` 是任意配置名称，因此原先需要额外的 `adapter` 字段确定实现；新 YAML 直接使用运行时 ID。目前只实现了 `claude` 后端，仅有一个兼容 OpenAI 协议的端点并不代表该后端可用。
+
+模型选择优先级为：角色 `model`、后端 `model`、解析后环境中的 `CLAUDE_MODEL`，最后为 `sonnet`。模型 ID 或别名必须被实际连接的 Claude 端点支持。顶层或角色上的 `backend` 为可选字段，默认值为 `claude`，目前也只接受该值，可以省略。Python 显式装配接口 `BackendSpec(adapter="claude", model="sonnet", env={...})` 仍保留 `adapter`，用于标识已经装配好的调用所使用的运行时。
+
+## 认证与初始化
+
+构造 `AgentSDK` 时只创建本地并发和生命周期状态，不登录、不连接模型，也不要求传入 API key。实际执行时才创建 `ClaudeAgentOptions(model=..., env=...)` 并调用原生 Claude SDK，由其启动 Claude Code 子进程、发起模型请求。API key 不是构造函数的必填参数。
+
+按照 Hyperloom 的工作目录配置方式，将[环境变量模板](../src/msagent/agent_sdk/agent-sdk.env.example) 安装为 `work/tuner-workspace/.env`，并在本地填写：
+
+```dotenv
+CLAUDE_MODEL=sonnet
+ANTHROPIC_API_KEY='<你的密钥>'
+# 可选：使用兼容 Claude 协议的网关时才填写。
+ANTHROPIC_BASE_URL='https://your-gateway.example'
+```
+
+也可以在 YAML 中显式映射部署环境的变量名称：
+
+```yaml
+backends:
+  claude:
+    model: "${TUNER_MODEL}"
+    env:
+      ANTHROPIC_API_KEY: "${TUNER_API_KEY}"
+      ANTHROPIC_BASE_URL: "${TUNER_BASE_URL}"
+```
+
+配置位于 `.tuner` 中时，加载器读取其上一级工作目录的 `.env`；显式指定的配置位于其他目录时，读取 YAML 旁边的 `.env`。加载器不会继续向上搜索，也不会读取候选工作目录中的 `.env`。已导出的进程环境变量优先于 `.env`，显式后端 `env` 再覆盖两者。加载过程使用独立映射，不修改 `os.environ`。`.env` 支持 dotenv 赋值，以及通过 `${NAME}` 引用前面定义的变量或已导出的环境变量，不会作为 shell 脚本执行。YAML 中引用的 `${NAME}` 必须在加载配置时存在。子角色按相同规则解析自身的后端配置与模型。
+
+与 Hyperloom 的 Claude 环境处理逻辑一致，`ANTHROPIC_API_KEY` 和 `ANTHROPIC_AUTH_TOKEN` 缺少其中一个时，会从另一个补齐。`CLAUDE_CODE_OAUTH_TOKEN` 原样传递，绝不会复制为 API key 或 Auth token。所选模型用于补齐缺失的 `ANTHROPIC_MODEL` 和 `ANTHROPIC_SMALL_FAST_MODEL`；为兼容网关，`CLAUDE_CODE_DISABLE_ADVISOR_TOOL` 默认设为 `1`。自定义请求头可通过 `ANTHROPIC_CUSTOM_HEADERS` 配置。加载器只转发模型服务相关变量和显式后端覆盖项，不会将 `.env` 中无关的秘密全部复制给 Claude。原生 SDK 仍会继承启动进程的环境。
+
+当前已对齐工作目录凭据加载与传递流程，尚未实现 Hyperloom 完整的 setup/preflight 子系统，包括安装交互、服务提供方自动选择、网关模型目录校验、请求归因和旧版 DeepSeek 配置迁移。Tuner 保留自己的默认模型 `sonnet`，没有采用 Hyperloom 的 `claude-opus-5` 默认策略。
+
+即使省略 `backends.claude.env`，工作目录中的模型服务变量仍会传给 Claude，原生 SDK 也会继承启动环境，并可能使用执行子进程的用户已有的原生认证。因此，已有 Claude 认证时可能无需单独提供 API key，实际可用性取决于执行用户、环境、服务提供方和运行时。外层交互会话中的认证不会自动转移到另一台机器、容器或用户。
+
+适配器设置了 `setting_sources=[]` 和 `strict_mcp_config=True`，不会从用户或项目 settings 文件中加载额外的角色工具与项目配置。仅在这些 settings 文件中配置的凭据或端点，应改为通过启动环境或显式后端 `env` 传入。这些选项本身不保证原生认证可用，须在协调器实际执行的环境中验证认证。
+
+后端环境变量值不会出现在 Python 后端对象的默认文本表示中，SDK 的输入、会话和结果快照也会对其脱敏，并将其纳入已知秘密的脱敏集合。这不会修改 Claude 自身的会话记录、外部工具文件或其他位置嵌入的任意秘密。配置中应使用环境变量引用，不要提交真实密钥。
+
+## 角色字段
+
+| 字段 | 含义 |
+| --- | --- |
+| `system_prompt.files` / `inline` | 按顺序读取提示词文件，再追加内联文本；合并后的提示词不能为空。 |
+| `model` | 可选，覆盖默认模型。 |
+| `skills` | 支持 Skill 路径简写、`分组:名称`、`分组:*`，以及原有 `{id, path}`；可混用。 |
+| `mcp` | 从顶层 `mcp_servers` 中选择服务 ID。 |
+| `tools.builtin` | 可选工具为 `read_file`、`search`、`write_file`、`edit_file`、`shell`。 |
+| `tools.application` | 通过 YAML handler 或显式 Python 绑定提供的应用工具。 |
+| `tools.mcp` | 对已选 MCP 服务中的工具按 `server/tool` 精确授权，不支持通配符。 |
+| `limits.timeout_sec` | 正数执行超时，包含并发排队时间。 |
+| `subagents` | 子角色 ID 到委派说明的映射；子角色必须存在，引用图不得有环。 |
+
+顶层 `application_tools` 的每项声明 `description`、对象类型的 `input_schema` 和 `handler`。Python handler 指定 `file` 或 `module`，以及 `function`；函数接收一个 dict，以异步方式返回可 JSON 序列化的 dict。命令 handler 指定 `type: command`、固定的 `command`，以及可选的 `args`、`cwd`、`env`、`timeout_sec` 和 `output`。参数支持标量 `{property}` 替换，不会隐式启动 shell。准确的字段、类型和默认值见 Schema。
+
+顶层 `mcp_servers` 可选择 `transport: stdio`，配置 `command` 以及可选的 `args`、`cwd`、`env`；也可选择 `transport: http|sse`，配置 `url` 和可选的 `headers`。其中 HTTP 指 MCP Streamable HTTP。角色选择服务后会建立连接，工具授权仍须通过 `tools.mcp` 单独声明。运行前检查会验证授权工具是否存在。
+
+角色、后端和 MCP 配置值支持 `${NAME}` 展开。应用工具只在命令 handler 的 `env` 中展开环境变量引用，提示词文件正文不展开。JSON Schema 负责结构校验；加载器还会校验文件路径、引用、引用图环、工具参数 Schema，以及合并后的提示词是否为空。
+
+## Skill 路径简写与公共分组
+
+顶层 `skill_roots` 将分组名称映射到目录，所有角色都可引用。同一目录只需配置一次，不需要在每个角色中重复 `id/path`。例如工作目录包含 `skills/operator/<名称>/SKILL.md`、`skills/tuner/<名称>/SKILL.md` 等目录时，`.tuner/agent-sdk.yaml` 可以写：
+
+```yaml
+version: 1
+backends:
+  claude: {}
+skill_roots:
+  operator: ../skills/operator
+  tuner: ../skills/tuner
+  accuracy: ../skills/accuracy
+  benchmark: ../skills/benchmark
+  basic: ../skills/basic
+  default: ../skills/default
+roles:
+  kernel:
+    system_prompt:
+      files: [../tuner/prompts/kernel/agent.md]
+    skills:
+      - operator:ops-performance-tuning
+      - operator:msot-msopprof-operator-profiler
+      - operator:mssanitizer-basic-usage
+      - operator:msdebug-basic-usage
+      - operator:mstx-report-soft-sync
+      - tuner:*
+      - accuracy:compare-result-analyzer
+      - benchmark:run-aisbench-evaluation
+      - basic:*
+      - default:*
+    tools:
+      builtin: [read_file, search]
+  reviewer:
+    system_prompt:
+      inline: 审查结果和相关证据。
+    skills:
+      - basic:*
+```
+
+示例中的目录和提示词需要先部署。分组名称只是目录别名，不是固定分类，也没有名为 `default` 的特殊默认行为；如果实际没有 `skills/default`，删除对应声明和引用。安装在 `.claude/skills` 中时，将分组路径改为实际位置即可；不要同时发现 `.claude` 和 `.agents` 中的同一组副本。分组路径支持 `${NAME}`，所有相对路径仍以 YAML 所在目录为基准，不随调用的 `workspace` 改变。分组只提供可复用目录，角色必须在自己的 `skills` 中选择才会获得原生 Skill 入口。
+
+四种写法可以混用：
+
+```yaml
+skills:
+  - operator:ops-performance-tuning   # 指定分组中的一个 Skill
+  - tuner:*                         # 发现分组中的全部直接子 Skill
+  - ../skills/basic/github-raw-fetch # 路径简写，也可写到 SKILL.md
+  - id: custom-guide                # 保留旧格式，可显式指定别名
+    path: ../skills/custom/guide/SKILL.md
+```
+
+路径简写的 ID 取自 Skill 目录名，不读取 frontmatter 的 `name`；`operator:ops-performance-tuning` 的 ID 为 `ops-performance-tuning`，原生调用名称仍是 `role-skills:ops-performance-tuning`，不带分组前缀。ID 仅允许小写字母、数字和连字符，且必须以字母或数字开头；不合法的目录名可使用显式 `id/path` 起别名。Windows 盘符绝对路径也按文件路径处理，不会被识别为分组选择器。
+
+展开规则：
+
+- 按角色列表顺序处理，`分组:*` 内部按目录名排序。只匹配该目录下一层包含 `SKILL.md` 的子目录，不递归发现；`references/` 等资料目录不会因没有入口文件而被选中。不支持 `**` 或名称中的局部通配符。
+- 相同 ID 指向同一实际文件时自动去重，保留第一次出现的位置。相同 ID 指向不同文件时报错，不会静默覆盖；可改为显式 `id/path`，分别指定不同 ID。
+- 声明的分组目录必须存在，即使当前没有角色使用它。未知分组、缺失的具体 Skill、通配符零匹配、同名冲突都会在配置加载时明确报错。
+- 每次 `run_role()` 重新加载配置和发现目录。新增 Skill 后，后续调用中的 `分组:*` 会包含它；已经启动的调用保持自己的 Skill 副本。
+
+分组引用最终仍展开为原有 `SkillSpec`，运行时会复制完整 Skill 目录，保留脚本和相对引用资料。Skill 的 frontmatter 校验在调用准备阶段执行。选择 Skill 不会自动授权它需要的 Bash、Read 或 MCP 工具，仍需配置相应工具策略；上述示例仅授予读取和搜索能力。
+
+如果只希望代理按路径读取说明，也可以完全省略 YAML 的 `skills`，在 `agent.md` 中明确文件位置，并授予 `read_file`。这属于普通文件读取，不会自动注册原生 Skill；`skills` 和 `skill_roots` 也不是文件读取的隔离边界。
+
+## 调用已注册角色
+
+```python
+from pathlib import Path
+from msagent.agent_sdk import AgentSDK
+
+async def optimize():
+    installed = Path("/work/tuner-workspace")
+    async with AgentSDK(project_root=installed) as sdk:
+        result = await sdk.run_role(
+            "operator",
+            prompt="根据提供的证据检查选中的算子。",
+            workspace=installed,
+            run_dir=installed / "runs" / "run-1",
+            run_id="run-1",
+        )
+    return result
+```
+
+`workspace` 是 Claude 子进程的工作目录，`run_dir` 用于保存 SDK 跟踪记录，两者均不改变配置资源的路径基准。`run_role()` 每次调用都会重新加载配置。通过 Python 显式装配时，`run(AgentCall)` 不读取 YAML；如需传入环境变量，直接设置 `BackendSpec.env`。
+
+SDK 返回 `status="completed"` 表示执行和输出外壳处理完成。领域 Schema 校验、测量、验收和阶段变更由协调器负责。配置校验和普通单元测试不会发起模型认证请求或 NPU 任务。
+
+
+## 单次模型 turns 限制
+
+`AgentCall.max_turns` 和 `run_role(..., max_turns=N)` 可选，必须为正整数，透传 ClaudeAgentOptions.max_turns。max_calls 限制角色调用次数，两者含义不同。ResultMessage.num_turns 记入 AgentResult.usage["num_turns"]；未拿到终局消息时不伪造计数。此能力仅为独立 SDK 接口，未迁移旧 Tuner runner。

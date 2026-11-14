@@ -1,0 +1,189 @@
+"""Standalone build/test support. Commands run trusted code, not an OS sandbox."""
+
+from __future__ import annotations
+
+import os
+import re
+import time
+from pathlib import Path
+
+from . import validation
+from .context import KernelContext, plan_signature, source_manifest
+from .contracts import ContractError, atomic_json, finite_number, read_json, require
+from .execution import run_command
+from .iterations import restore, select
+from .iterations import snapshot as save_source
+
+
+def prepare(context: KernelContext, plan_ref: str) -> dict:
+    plan = context.plan(plan_ref)
+    validation.validate_plan(context, plan)
+    context.start()
+    root = context.writable(context.scratch / "baseline-source")
+    snapshot = context.writable(root / "manifest.json")
+    if snapshot.exists():
+        raise ContractError("baseline snapshot already exists; use a new workspace to reset")
+    manifest = source_manifest(plan)
+    for name in plan["files"]:
+        if name not in manifest:
+            continue
+        target = context.writable(root / "files" / name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((Path(plan["_source_path"]) / name).read_bytes())
+    state = {"files": manifest, "plan_sha256": plan_signature(plan), "created_epoch": time.time()}
+    atomic_json(snapshot, state)
+    return state
+
+
+def self_test(context: KernelContext, plan_ref: str, label: str, *,
+              allow_execution: bool = False, host: str | None = None) -> dict:
+    if not allow_execution:
+        raise ContractError("execution requires --allow-local-execution; commands are NOT sandboxed")
+    if not re.fullmatch(r"baseline|candidate-[0-9]{3,}", label):
+        raise ContractError("label must be baseline or candidate-NNN")
+    plan = context.plan(plan_ref)
+    validation.validate_plan(context, plan)
+    mode = plan.get("execution_mode")
+    grant = context.brief["resource_grant"]
+    if mode == "cpu_fixture":
+        if grant is not None:
+            raise ContractError("cpu_fixture requires resource_grant=null; no NPU validation is claimed")
+        device_env = {"ASCEND_RT_VISIBLE_DEVICES": "", "CUDA_VISIBLE_DEVICES": ""}
+    elif mode == "single_node_npu":
+        if not grant or len(grant["nodes"]) != 1:
+            raise ContractError("this prototype executes single-node granted jobs only")
+        node = grant["nodes"][0]
+        if host != node["host"]:
+            raise ContractError("--host must match the granted host; caller must run on that actual node")
+        runtime_ids = plan.get("runtime_device_ids", node["cards"])
+        if (not isinstance(runtime_ids, list) or len(runtime_ids) != len(node["cards"])
+                or any(type(i) is not int or i < 0 for i in runtime_ids)
+                or len(runtime_ids) != len(set(runtime_ids))):
+            raise ContractError("runtime_device_ids must map each granted card to a unique nonnegative runtime ID")
+        device_env = {"ASCEND_RT_VISIBLE_DEVICES": ",".join(map(str, runtime_ids)),
+                      "NPU_VISIBLE_DEVICES": ",".join(map(str, node["cards"]))}
+    else:
+        raise ContractError("execution_mode must be cpu_fixture or single_node_npu; multi-node not implemented")
+    context.remaining()
+    snapshot = read_json(context.scratch / "baseline-source" / "manifest.json")
+    if snapshot.get("plan_sha256") != plan_signature(plan):
+        raise ContractError("kernel context changed since prepare; use a new workspace")
+    before = source_manifest(plan)
+    baseline_path = context.evidence / "tests" / "baseline" / "validation.json"
+    if label == "baseline":
+        if before != snapshot["files"]:
+            raise ContractError("baseline source differs from prepared snapshot")
+    else:
+        baseline = read_json(baseline_path)
+        if not baseline.get("ok") or baseline["source_files"] != snapshot["files"]:
+            raise ContractError("candidate testing requires a valid baseline first")
+    directory = context.writable(context.evidence / "tests" / label)
+    if directory.exists():
+        raise ContractError(f"test label already exists; choose a fresh candidate label: {label}")
+    directory.mkdir(parents=True)
+    save_source(context, plan, directory)
+    summary = {"local_profile": plan["local_profile"], "label": label,
+               "brief_id": context.brief["brief_id"], "execution_mode": mode,
+               "source_files": before, "plan_sha256": plan_signature(plan),
+               "measurement_protocol": require(plan, "measurement_protocol", dict),
+               "ok": False, "steps": [], "precision_pass": False}
+    timeout = finite_number(plan.get("command_timeout_sec"), "command_timeout_sec", positive=True)
+    try:
+        for stage in ("build", "effective", "align", "accuracy", "perf"):
+            spec = plan.get(stage)
+            if stage == "build" and spec is None:
+                continue
+            if stage == "align" and plan["implementation_kind"] != "compiled":
+                continue
+            if not isinstance(spec, dict):
+                raise ContractError(f"{stage}: missing command specification")
+            argv = require(spec, "argv", list, f"{stage}.")
+            if not argv or any(not isinstance(a, str) or not a for a in argv):
+                raise ContractError(f"{stage}.argv: expected nonempty string list")
+            result_path = context.writable(directory / f"{stage}.json")
+            substitutions = {"{result_path}": str(result_path),
+                             "{source_dir}": plan["_source_path"],
+                             "{baseline_dir}": str(context.evidence / "tests/baseline"),
+                             "{workspace}": str(context.workspace)}
+            expanded = []
+            for argument in argv:
+                for token, value in substitutions.items():
+                    argument = argument.replace(token, value)
+                expanded.append(argument)
+            child_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **device_env}
+            child_env.pop("TUNER_DOMAIN_REAP_MARK", None)
+            outcome = run_command(expanded, cwd=Path(plan["_source_path"]),
+                                  log_path=context.writable(directory / f"{stage}.log"),
+                                  timeout_sec=min(timeout, context.remaining()), env=child_env)
+            summary["steps"].append({"stage": stage, **outcome})
+            if not outcome["ok"]:
+                summary["error"] = f"{stage} command failed or timed out"
+                break
+            context.remaining()
+            if stage == "build" and plan["implementation_kind"] == "compiled":
+                build = read_json(result_path)
+                if build.get("source_files") != before or build.get("artifacts") != validation.runtime_manifest(context, plan):
+                    raise ContractError("build artifacts are not bound to the current source")
+                if label != "baseline" and before != baseline["source_files"] and build["artifacts"] == baseline["runtime_files"]:
+                    raise ContractError("compiled candidate reused unchanged baseline artifacts; prove a fresh build")
+                summary["build"] = build
+            elif stage == "effective":
+                report = read_json(result_path)
+                summary["implementation"] = validation.implementation(context, plan, report)
+                summary["runtime_files"] = validation.runtime_manifest(context, plan)
+                for index, name in enumerate(plan["runtime_files"]):
+                    (directory / f"runtime-{index}").write_bytes(context.writable(name).read_bytes())
+            elif stage in {"align", "accuracy"}:
+                report = read_json(result_path)
+                summary[stage] = validation.accuracy(context, plan, report)
+                if stage == "align":
+                    continue
+                summary["precision_pass"] = True
+            elif stage == "perf":
+                report = read_json(result_path)
+                summary["case_performance"] = validation.performance(context, plan, report,
+                    baseline=None if label == "baseline" else baseline)
+                summary["kernel_avg_us"] = sum(row["median_us"] for row in summary["case_performance"].values()) / len(summary["case_performance"])
+                summary["ok"] = True
+            if stage != "build" and validation.runtime_manifest(context, plan) != summary["runtime_files"]:
+                raise ContractError("runtime artifacts changed during measurement")
+            if stage != "build" and plan["implementation_kind"] == "compiled" and summary["build"]["artifacts"] != summary["runtime_files"]:
+                raise ContractError("loaded artifacts differ from the current build")
+        if source_manifest(plan) != before:
+            summary["ok"] = False
+            summary["error"] = "source files changed during measurement; results are stale"
+    except (ContractError, ValueError, OSError) as exc:
+        summary["ok"] = False
+        summary["error"] = str(exc)
+    atomic_json(context.writable(directory / "validation.json"), summary)
+    if summary["ok"]:
+        marker = context.evidence / "restore.json"
+        if marker.is_file():
+            atomic_json(marker, {"label": label, "source_files": before, "runtime_revalidation_required": False})
+    if (label == "baseline" and summary["ok"]) or label != "baseline":
+        summary["selection"] = select(context, summary)
+        atomic_json(context.writable(directory / "validation.json"), summary)
+        if label != "baseline" and not summary["selection"]["kept"]:
+            summary["restore"] = restore(context, plan_ref)
+            atomic_json(context.writable(directory / "validation.json"), summary)
+        if label != "baseline":
+            from .stopping import evaluate
+            try:
+                summary["stop_evaluation"] = evaluate(context, plan, summary)
+                summary["selection"]["action"] = summary["stop_evaluation"]["action"]
+            except ContractError as exc:
+                summary["stop_evaluation"] = {"error": str(exc), "action": "stop"}
+                summary["selection"]["action"] = "stop"
+            atomic_json(context.evidence / "selection.json", summary["selection"])
+            atomic_json(context.writable(directory / "validation.json"), summary)
+    local_log_path = context.writable(context.evidence / "local_iteration_log.json")
+    local_log = (read_json(local_log_path) if local_log_path.exists() else
+                 {"local_profile": plan["local_profile"], "official_contract": False, "rounds": []})
+    local_log["rounds"].append({"label": label, "ok": summary["ok"],
+                                "precision_pass": summary["precision_pass"],
+                                "kernel_avg_us": summary.get("kernel_avg_us"),
+                                "source_files": before, "claim_only": True,
+                                "e2e_measured": False,
+                                "validation": str((directory / "validation.json").relative_to(context.workspace))})
+    atomic_json(local_log_path, local_log)
+    return summary

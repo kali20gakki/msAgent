@@ -18,6 +18,16 @@ keywords: [hotspot, attribution, admission, 归因, 准入, operator, cannbot, c
 
 # 热点算子归因与调优准入（Tuner G 阶段）
 
+## 运行环境与技能读取接口
+
+本技能同时供旧 msagent Tuner 和独立 CC Kernel 使用，先根据调用入口区分：
+
+- **旧 Tuner 会话**：使用底座注册的 `get_skill(name=..., category=...)`；阶段、准入与产物校验由原控制面负责。
+- **独立 CC Kernel**：通过原生 `Skill` 调用 `role-skills:<id>`（例如 `role-skills:ops-performance-tuning`），或用 `Read` 读取本次插件内对应 `SKILL.md`。当前没有注册 `get_skill`/`fetch_skills`；不能照搬旧接口。只使用本次显式装载的技能，脚本与参考资料相对各技能目录解析。
+- **cannbot 外部 MCP**：是单独部署的服务，不是 `get_skill` 的一部分。本文的 cannbot 工具简名在当前 CC 配置对应 `mcp__cannbot-skills__cannbot_list_skills` / `mcp__cannbot-skills__cannbot_search` / `mcp__cannbot-skills__cannbot_read_skill` / `mcp__cannbot-skills__cannbot_read_file`；按实际工具 schema 传 `category`/`keyword`/`name`/`path` 等命名参数。缺服务时说明覆盖缺口，不能声称已完成该来源检索。
+
+下面关于 `round-N/hotspots.json`、AT 门禁与 `tuner resume` 的说明仅适用于旧 Tuner。独立 Kernel 从冻结 brief 与授权证据读取热点，归因作为 evidence 保存并按域协议交付；不得为了套用本文旧产物而启动旧控制面，也不能宣称旧门禁已在独立会话生效。
+
 ## 定位与能力边界
 
 消费本轮热点候选清单（`round-N/hotspots.json`），产出可进入算子调优的**单个**算子及其
@@ -41,8 +51,8 @@ keywords: [hotspot, attribution, admission, 归因, 准入, operator, cannbot, c
 
 | 能力来源 | 覆盖范围 | 读取方式 |
 |---|---|---|
-| Operator（msagent skills，Tuner 显式消费清单） | `ops-performance-tuning` 主流程（AscendC / CATLASS / Triton-Ascend / TileLang-Ascend / PyPTO / SHMEM·MC² 通算融合） | `get_skill(name="ops-performance-tuning")` 等 |
-| Tuner 自有机制 skill（tuner 类目） | `glue-waste-elimination`（搬运浪费双机制）、`triton-pattern-cards`（Triton pattern 卡片库）、`operator-performance-suite-generator` / `operator-accuracy-suite-generator` 补充 | `get_skill(name="...")` |
+| Operator（msagent skills，Tuner 显式消费清单） | `ops-performance-tuning` 主流程（AscendC / CATLASS / Triton-Ascend / TileLang-Ascend / PyPTO / SHMEM·MC² 通算融合） | 旧 Tuner：`get_skill(name="ops-performance-tuning")`；CC：`Skill(skill="role-skills:ops-performance-tuning")` |
+| Tuner 自有机制 skill（tuner 类目） | `glue-waste-elimination`（搬运浪费双机制）、`triton-pattern-cards`（Triton pattern 卡片库）、`operator-performance-suite-generator` / `operator-accuracy-suite-generator` 补充 | 按上节运行环境读取同名技能；CC 原生 ID 为 `role-skills:<id>` |
 | cannbot-skills MCP（`mcp:cannbot-skills:*`） | ops 类目全部算子优化 skill（性能优化 / tiling / 流水分析 / 最佳实践 / 精度调试 / MC² 通算融合等）+ graph 类目 `ge-fusion-pass-skill`（GE/CANN 自定义融合 pass，融合消除冗余搬运）；随 cannbot 仓库演进，**以检索结果为准、不硬编码清单** | `cannbot_list_skills(category="ops")` 总览 → `cannbot_search(keyword, category="ops"/"graph")` 检索 → `cannbot_read_skill(name)` 读全文 → `cannbot_read_file(path)` 读参考文件 |
 
 **准入判定只看能力映射，不做发现类型预排除**——Tuner 的核心逻辑是对模型定位出的全部热点，
@@ -118,7 +128,7 @@ key_findings 或 ESCALATE，不得静默改序；测量与 NPU 实验不经沙�
 **归因/准入前必须先确认"这个候选能否被现有优化能力覆盖"**——禁止未经能力映射就直接判定
 候选可优化或不可优化，也禁止按发现类型（通信/搬运）预排除。三来源读取顺序：
 
-1. **Operator 侧**（Tuner 显式消费清单）：`get_skill(name="ops-performance-tuning")` 确认主流程
+1. **Operator 侧**（Tuner 显式消费清单）：按上节接口读取 `ops-performance-tuning` 确认主流程
    DSL 覆盖（AscendC / CATLASS / Triton-Ascend / TileLang-Ascend / PyPTO / SHMEM·MC² 通算融合）。
 2. **Tuner 自有机制 skill**（tuner 类目）：`glue-waste-elimination`（搬运浪费双机制：静态输入
    物化提升 + 小算子链融合）；`triton-pattern-cards`（Triton pattern 卡片库）；
@@ -339,8 +349,8 @@ TOP1 是非 CANN 候选（vllm-ascend/vllm 等有源码）时直接进入 H，**
 ## 规则
 
 - 候选清单未落盘不开始归因（先回 F0 补落盘）。
-- **归因前必须完成优化能力映射（2.2），且不做发现类型预排除**：Operator `get_skill` +
-  Tuner 自有机制 skill `get_skill` + cannbot MCP（`cannbot_search` / `cannbot_read_skill` /
+- **归因前必须完成优化能力映射（2.2），且不做发现类型预排除**：Operator 技能读取 +
+  Tuner 自有机制技能读取（接口按运行环境选择）+ cannbot MCP（`cannbot_search` / `cannbot_read_skill` /
   `cannbot_read_file`）三来源检索，任一覆盖即可进入调优——通信类（通算融合/卡间流水）与
   搬运类浪费同样按此判定；禁止未经映射直接判定候选不可优化，也禁止把映射结果只留在对话中
   不落盘（capability 字段必填）。

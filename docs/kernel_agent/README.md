@@ -1,0 +1,37 @@
+# Kernel Agent 独立支持包
+
+本包仅提供新角色及独立支持，不接入或替换旧 Tuner 流程。
+
+- 源码配置：[resources/configs/agent-sdk.yaml](../../resources/configs/agent-sdk.yaml)，role_id=kernel，显式传 config_path。
+- 系统提示词：resources/configs/default/prompts/roles/kernel/agent.md。
+- `tuner:*` 覆盖全部 tuner 技能；其余按需选择，含 AISBench 引用依赖，当前 18 项。
+- 调用与部署：[yaml_integration.md](yaml_integration.md)。源码仓无 .tuner，用户安装目录保留默认 .tuner 配置约定。
+
+## 独立命令
+
+```bash
+python -m msagent.kernel_agent --brief /runs/run-001/brief.json --run-root /runs/run-001 validate-input
+python -m msagent.kernel_agent --brief /runs/run-001/brief.json --run-root /runs/run-001 render-prompt
+python -m msagent.kernel_agent --brief /runs/run-001/brief.json --run-root /runs/run-001 validate-output
+```
+
+另有 prepare/test/restore/pack/apply-package/deliver/negative-result。都是 shell CLI 子命令，非伪造 SDK 应用工具。独立 Python 调用入口为 launcher.invoke_kernel，要求真实资源 cleanup 与正向交付的独立 review；未挂旧 Coordinator。
+
+## 执行保证与边界
+
+- kernel-local-v0.2 计划要求独立参考、完整 case、误差阈值、载体指纹和实测样本。compiled 强制 build/effective/align；NPU 强制有指纹的 Bound 证据。
+- 保留小幅正收益、拒绝逐 case 回退、失败恢复历史 best；恢复源码和运行载体后复验。打包只接受所选 best，生成 comparison.md。
+- 包支持新增/修改/删除/二进制，并提供显式隔离树的应用/反向恢复。领域 v1.2 不支持的删除/二进制内联不会被偷偷塞入 result；deliver 明确拒绝该情形。
+- validate-output 拒绝正状态全部坏提案，部分坏提案仍逐支处理。
+- SDK.data 与 result 文件一致、实际终局 turns 单独记宿主 receipt；结构通过与内部 claim 不等同正式 Framework KEEP。
+- 当前 harness 执行仅 CPU fixture/单机授权 NPU，不提供 OS 沙箱或真实多机调度。真实构建/测试程序仍须由调用方提供，通用验收代码不能证明任意工程已经支持。
+
+详细字段见 [contract_reference.md](contract_reference.md)，原改造与修复记录见 [refactor_review.md](refactor_review.md)。
+
+```bash
+PYTHONPATH=src python -m unittest discover -s tests/kernel_agent -v
+```
+
+测试不产生模型费用或占用 NPU。
+
+技能接口迁移的逐项排查见 [skill_runtime_audit.md](skill_runtime_audit.md)。
