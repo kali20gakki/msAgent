@@ -339,6 +339,22 @@ def add_tuner_parser(subparsers: Any) -> None:
         "--json", action="store_true", dest="as_json", help="逐行以 JSON 输出"
     )
 
+    follow_parser = actions.add_parser(
+        "follow",
+        help="Live terminal view of a run (baseline/profile/kernel agent progress)",
+    )
+    follow_parser.add_argument("run_dir", help="run 目录")
+    follow_parser.add_argument(
+        "--observe-only",
+        action="store_true",
+        help="纯观察模式：只挂既有 run 渲染，不拉起子进程（Ctrl-C 只退观察）",
+    )
+    follow_parser.add_argument(
+        "run_args",
+        nargs=argparse.REMAINDER,
+        help="（非观察模式）透传给 tuner run 的参数：--model/--config 等",
+    )
+
     report_parser = actions.add_parser(
         "report", help="Show the run's human-readable reports"
     )
@@ -429,6 +445,8 @@ async def handle_tuner_command(args: argparse.Namespace) -> int:
         return _approve(args)
     if action == "events":
         return _events(args)
+    if action == "follow":
+        return _follow(args)
     if action == "report":
         return _report(args)
     if action == "pause":
@@ -1303,6 +1321,79 @@ def _tail_jsonl(
 
 
 # ---------------------------------------------------------------- report
+
+
+def _follow(args: argparse.Namespace) -> int:
+    """live 终端视图：同终端实时渲染 run 进度（相位/baseline 读数/profiling/
+    kernel agent 内环工作流/决策路由）。
+
+    两种模式：``--observe-only``＝纯观察既有 run（Ctrl-C 只退观察、不碰 run）；
+    缺省＝自起模式——经 ``python run.py`` 同解释器拉起 ``tuner run`` 子进程
+    （前台形态），Ctrl-C 转发 SIGTERM 给子进程（run 走停泊语义——前台形态
+    不落 run.pid、stop 动词够不着，信号转发是唯一干净收尾）。
+
+    渲染面细节见 ``monitor_render.py``；解析层（事件尾随/产物探测）见
+    ``monitor.py``——本函数只做进程生命周期与刷新循环。
+    """
+    import signal
+    import subprocess
+    import sys
+
+    from msagent.tuner_orchestrator.monitor import RunMonitor
+    from msagent.tuner_orchestrator.monitor_render import live, snapshot_renderable
+
+    run_dir = Path(args.run_dir)
+    child: subprocess.Popen | None = None
+    if not args.observe_only:
+        script = _launcher_root() / "run.py"
+        argv = (
+            [sys.executable, str(script), "tuner", "run", *args.run_args]
+            if script.is_file()
+            else [sys.executable, "-m", "msagent.cli.bootstrap.app", "tuner", "run", *args.run_args]
+        )
+        child = subprocess.Popen(argv, cwd=_launcher_root())
+
+    monitor = RunMonitor(run_dir)
+    out_console, view = live()
+    stopping = False
+
+    def _forward(_sig, _frame) -> None:  # noqa: ANN001 - 信号处理器签名
+        nonlocal stopping
+        stopping = True
+
+    try:
+        signal.signal(signal.SIGINT, _forward)
+        with view:
+            while not stopping:
+                frame = monitor.poll()
+                view.update(snapshot_renderable(frame))
+                if child is not None and child.poll() is not None:
+                    break
+                if frame.stopped:
+                    break
+                time.sleep(0.5)
+            if stopping and child is not None and child.poll() is None:
+                child.send_signal(signal.SIGTERM)
+                try:
+                    child.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+    except KeyboardInterrupt:
+        if child is not None and child.poll() is None:
+            child.send_signal(signal.SIGTERM)
+            try:
+                child.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                child.kill()
+    finally:
+        if child is not None and child.poll() is None:
+            child.kill()
+    return 0
+
+
+def _launcher_root() -> Path:
+    """出：run.py 薄壳所在的仓根（源码树面）。"""
+    return Path(__file__).resolve().parents[2]
 
 
 def _report(args: argparse.Namespace) -> int:

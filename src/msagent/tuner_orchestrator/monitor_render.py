@@ -1,0 +1,182 @@
+"""ProgressSnapshot 的 rich 终端渲染（预期寿命短的一次性面，不追求优雅）。
+
+与解析层（monitor.py）的交接只有 :class:`ProgressSnapshot`——本模块崩了不影响
+run 与解析层；换渲染面（纯文本/未来 Claude 插件直接读 snapshot）时解析层原样
+保留。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from rich.console import Console, Group
+from rich.live import Live
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+from msagent.tuner_orchestrator.monitor import ProgressSnapshot
+
+__all__ = [
+    "render_frame",
+    "snapshot_renderable",
+]
+
+# 相位在时间线上的高亮色（按相位族着色，读一眼分清大阶段）
+_PHASE_STYLES = {
+    "INIT": "dim",
+    "PREFLIGHT": "cyan",
+    "BASELINE": "cyan",
+    "PROFILE": "cyan",
+    "E_PRIME_REPROFILE": "yellow",
+    "F_DISTILL": "yellow",
+    "G_PLAN": "yellow",
+    "OPERATOR_TUNING": "magenta",
+    "REDEPLOY": "magenta",
+    "E2E_VALIDATE": "magenta",
+    "DECIDE": "magenta",
+    "ROLLBACK": "red",
+    "CLOSE": "green",
+    "BLOCKED": "red",
+}
+
+_HIGHLIGHT_EVENTS = (
+    "phase_decision",
+    "kernel_brief_materialized",
+    "kernel_result_materialized",
+    "kernel_impl_notice",
+    "run_stopped",
+    "run_unblocked",
+    "service_released",
+    "op_baseline_result",
+    "op_decision",
+)
+
+
+def snapshot_renderable(frame: ProgressSnapshot) -> Any:
+    """出一帧的 rich 可渲染组合（头部摘要＋kernel 面板＋事件时间线）。"""
+    header = _header(frame)
+    kernel_panel = _kernel_panel(frame)
+    timeline = _timeline(frame)
+    parts = [header, kernel_panel] if kernel_panel is not None else [header]
+    parts.append(timeline)
+    return Group(*parts)
+
+
+def render_frame(console: Console, frame: ProgressSnapshot) -> None:
+    """单帧渲染（无 Live 循环的场景：一次性打印当前状态）。"""
+    console.print(snapshot_renderable(frame))
+
+
+def _header(frame: ProgressSnapshot) -> Any:
+    text = Text()
+    text.append("tuner run ", style="bold")
+    text.append(frame.run_dir or "-", style="dim")
+    if frame.stopped:
+        text.append(f"  ·  ⏹ {frame.stopped}", style="bold red")
+    elif frame.phase:
+        style = _PHASE_STYLES.get(frame.phase, "white")
+        text.append(f"  ·  {frame.phase}", style=f"bold {style}")
+        if frame.round_no is not None:
+            text.append(f" (round {frame.round_no})", style="dim")
+    return text
+
+
+def _kernel_panel(frame: ProgressSnapshot) -> Any:
+    kernel = frame.kernel
+    if not kernel.workspace:
+        return None
+    table = Table.grid(padding=(0, 1))
+    table.add_column(style="dim", justify="right")
+    table.add_column()
+
+    if not kernel.brief_materialized and not kernel.spawned:
+        table.add_row("state", "waiting for kernel brief")
+    else:
+        state_bits = []
+        if kernel.brief_materialized:
+            state_bits.append("brief ✓")
+        if kernel.spawned:
+            state_bits.append("agent spawned")
+        if kernel.delivered is not None:
+            status = kernel.delivered.get("status")
+            state_bits.append(f"delivered: {status}")
+        table.add_row("state", " · ".join(state_bits) or "starting")
+    if kernel.baseline_us is not None:
+        table.add_row("baseline", f"{kernel.baseline_us} µs (kernel_avg)")
+    for cand in kernel.candidates[-4:]:
+        if cand.get("label") == "baseline":
+            continue
+        mark = "✓" if cand.get("ok") else "✗"
+        precision = "✓" if cand.get("precision_pass") else "✗"
+        avg = cand.get("kernel_avg_us")
+        avg_text = f"{avg} µs" if avg is not None else "?"
+        table.add_row(
+            str(cand.get("label", "?")),
+            f"{mark} ok · precision {precision} · {avg_text}",
+        )
+    if kernel.best_label:
+        no_gain = kernel.consecutive_no_gain
+        no_gain_text = f" · no_gain streak {no_gain}" if no_gain else ""
+        table.add_row("selection", f"best={kernel.best_label}{no_gain_text}")
+    if kernel.stop_action:
+        table.add_row("stop verdict", kernel.stop_action)
+    if kernel.turns_seen is not None:
+        tool = kernel.last_tool or "-"
+        table.add_row("sdk session", f"{kernel.turns_seen} turns · last tool: {tool}")
+    detail = kernel.delivered
+    if isinstance(detail, dict):
+        status_detail = detail.get("status_detail")
+        if status_detail:
+            table.add_row("status_detail", str(status_detail))
+
+    title = (
+        f"KERNEL agent · c{kernel.macro_cycle}-r{kernel.invocation_no}"
+        if kernel.invocation_no
+        else "KERNEL agent"
+    )
+    return Panel(table, title=title, border_style="yellow")
+
+
+def _timeline(frame: ProgressSnapshot) -> Any:
+    lines = Text()
+    shown = [e for e in frame.events if str(e.get("type")) in _HIGHLIGHT_EVENTS]
+    for event in shown[-18:]:
+        rtype = str(event.get("type") or "?")
+        payload = event.get("payload")
+        payload = payload if isinstance(payload, dict) else {}
+        ts = str(event.get("ts") or "")[11:19]
+        target = payload.get("target")
+        style = _PHASE_STYLES.get(str(target or ""), "") if target else ""
+        lines.append(f"{ts} ", style="dim")
+        if rtype == "phase_decision" and target:
+            lines.append(f"{rtype} → {target}", style=style or "white")
+            reason = payload.get("reason")
+            if reason:
+                lines.append(f" ({reason})", style="dim")
+        elif rtype in ("kernel_brief_materialized", "kernel_result_materialized"):
+            lines.append(rtype, style="bold yellow")
+            extra = payload.get("invocation_no") or payload.get("status")
+            if extra is not None:
+                lines.append(f" [{extra}]", style="dim")
+        elif rtype == "kernel_impl_notice":
+            lines.append(rtype, style="bold red")
+            lines.append("  ⚠ 冻结 internal 面——新 run 请注册 kernel impl=agent", style="red")
+        elif rtype == "run_stopped":
+            lines.append(f"{rtype}: {payload.get('reason', '')}", style="bold red")
+        else:
+            lines.append(rtype, style="white")
+            reason = payload.get("reason") or payload.get("result")
+            if reason is not None:
+                lines.append(f" · {reason}", style="dim")
+        lines.append("\n")
+    if not shown:
+        lines.append("(awaiting highlight events…)", style="dim")
+    return Panel(lines, title="timeline", border_style="dim")
+
+
+def live(console: Console | None = None) -> tuple[Console, Any]:
+    """出： ``(console, live)``——调用方在循环里 ``live.update(renderable)``。"""
+    console = console or Console()
+    live = Live(console=console, refresh_per_second=2, screen=False)
+    return console, live

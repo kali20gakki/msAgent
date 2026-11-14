@@ -1,0 +1,331 @@
+"""run 进度的实时观察面（解析/关联层）：事件流尾随 + kernel 内环产物探测。
+
+只读外挂——tail ``events/events.jsonl``（append-only，seq 游标续读）、按事件
+定位 kernel 工作区、探测 agent-sdk 会话 trace 与 kernel agent 内环产物
+（evidence/ 树），产出一个渲染无关的 :class:`ProgressSnapshot`。不写 run 目录
+任何文件、不派任务、不进 agent 内存态（黑盒不可见纪律：只消费 agent 自己
+落盘的对外可见件）。
+
+数据源三层（按存在性自适应、零实现分支）：
+
+* 脊柱事件层（恒在）：相位切换/任务行/决策路由/kernel 边界面事件；
+* SDK 会话 trace 层（kernel_agent_entry 调起恒在）：
+  ``agent-sdk/invocations/<hash>/events.jsonl`` 逐工具调用；
+* 内环产物层（kernel agent 真跑内环时逐件落盘）：
+  ``kernel/c{cycle}-r{invocation}/evidence/`` 的 validation/selection/
+  iteration_log/stop verdict/restore 五段。
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+__all__ = [
+    "KernelFlow",
+    "ProgressSnapshot",
+    "RunMonitor",
+]
+
+_KERNEL_RESULT_NAME = "kernel_result.json"
+_EVIDENCE = "evidence"
+_TESTS = "tests"
+
+
+@dataclass
+class KernelFlow:
+    """kernel agent 内环五段的单帧状态（工作区视角）。"""
+
+    workspace: str = ""
+    invocation_no: int = 0
+    macro_cycle: int = 0
+    brief_materialized: bool = False
+    spawned: bool = False
+    baseline_us: float | None = None
+    candidates: list[dict[str, Any]] = field(default_factory=list)
+    best_label: str = ""
+    consecutive_no_gain: int | None = None
+    stop_action: str = ""
+    restored_label: str = ""
+    turns_seen: int | None = None
+    last_tool: str = ""
+    delivered: dict[str, Any] | None = None
+
+
+@dataclass
+class ProgressSnapshot:
+    """一帧渲染无关的进度状态（渲染层只吃它，不知道文件长什么样）。"""
+
+    run_dir: str = ""
+    phase: str = ""
+    round_no: int | None = None
+    events: list[dict[str, Any]] = field(default_factory=list)
+    agent_sessions: list[dict[str, Any]] = field(default_factory=list)
+    kernel: KernelFlow = field(default_factory=KernelFlow)
+    stopped: str = ""
+
+    def key_lines(self) -> list[str]:
+        """出：人可读的摘要行集（纯文本渲染的最小面，供调试与纯终端）。"""
+        lines = []
+        if self.phase:
+            lines.append(f"phase: {self.phase} (round {self.round_no})")
+        k = self.kernel
+        if k.workspace:
+            flags = []
+            if k.brief_materialized:
+                flags.append("brief✓")
+            if k.spawned:
+                flags.append("spawned")
+            if k.baseline_us is not None:
+                flags.append(f"baseline {k.baseline_us}us")
+            if k.best_label:
+                flags.append(f"best={k.best_label}")
+            if k.stop_action:
+                flags.append(f"stop:{k.stop_action}")
+            if k.delivered is not None:
+                flags.append(f"delivered:{k.delivered.get('status')}")
+            lines.append(f"kernel: c{k.macro_cycle}-r{k.invocation_no} " + " ".join(flags))
+            for cand in k.candidates[-3:]:
+                lines.append(
+                    f"  {cand.get('label', '?')}: ok={cand.get('ok')} "
+                    f"avg_us={cand.get('kernel_avg_us')} precision={cand.get('precision_pass')}"
+                )
+        for session in self.agent_sessions:
+            lines.append(
+                f"agent[{session.get('role', '?')}]: {session.get('state', '?')}"
+                f" turns={session.get('turns')}"
+            )
+        if self.stopped:
+            lines.append(f"STOP: {self.stopped}")
+        return lines
+
+
+def _load_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+class RunMonitor:
+    """一个 run 的只读观察器：增量吃事件、按需探测产物，出 snapshot。
+
+    用法：循环里反复调 :meth:`poll`；每次 poll 只读新增事件行（游标续读）＋
+    重探当前活跃 kernel 工作区（内环产物是小文件，整读无害）。
+    """
+
+    def __init__(self, run_dir: Path) -> None:
+        self.run_dir = Path(run_dir).resolve()
+        self.events_path = self.run_dir / "events" / "events.jsonl"
+        self._seq_cursor = 0
+        self._recent: list[dict[str, Any]] = []
+        self._phase = ""
+        self._round_no: int | None = None
+        self._agent_sessions: dict[str, dict[str, Any]] = {}
+        self._stopped = ""
+        self._kernel: KernelFlow = KernelFlow()
+
+    # ------------------------------------------------------------ 事件层
+
+    def poll(self) -> ProgressSnapshot:
+        """出：当前帧。增量 tail 事件流，然后重探 kernel 内环产物。"""
+        self._drain_events()
+        self._refresh_kernel_flow()
+        return ProgressSnapshot(
+            run_dir=str(self.run_dir),
+            phase=self._phase,
+            round_no=self._round_no,
+            events=list(self._recent),
+            agent_sessions=sorted(
+                self._agent_sessions.values(),
+                key=lambda s: str(s.get("started_seq", "")),
+            ),
+            kernel=self._kernel,
+            stopped=self._stopped,
+        )
+
+    def _drain_events(self) -> None:
+        if not self.events_path.is_file():
+            return
+        fresh: list[dict[str, Any]] = []
+        with self.events_path.open(encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                seq = record.get("seq")
+                if not isinstance(seq, int) or seq <= self._seq_cursor:
+                    continue
+                self._seq_cursor = seq
+                fresh.append(record)
+                self._absorb(record)
+        if fresh:
+            self._recent = (self._recent + fresh)[-200:]
+
+    def _absorb(self, record: dict[str, Any]) -> None:
+        """把一条事件折叠进观察器状态（相位/会话/停机/kernel 触点）。"""
+        rtype = str(record.get("type") or "")
+        payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+        if rtype == "phase_decision":
+            self._phase = str(payload.get("target") or record.get("phase") or "")
+            self._round_no = record.get("round_no")
+            if str(payload.get("target") or "") == "CLOSE":
+                self._stopped = str(payload.get("reason") or "closed")
+        elif rtype == "run_stopped":
+            self._stopped = str(payload.get("reason") or "stopped")
+        elif rtype == "kernel_brief_materialized":
+            # payload.path 是 brief 件路径（…/kernel_brief.json）——工作区取其父
+            self._kernel = KernelFlow(
+                workspace=str(Path(str(payload.get("path") or "")).parent),
+                invocation_no=int(payload.get("invocation_no") or 0),
+                macro_cycle=int(payload.get("macro_cycle") or 0),
+                brief_materialized=True,
+            )
+        elif rtype == "kernel_result_materialized":
+            self._kernel.delivered = dict(payload)
+        elif rtype == "kernel_impl_notice":
+            self._kernel = KernelFlow()
+        elif rtype in ("agent_invoked", "agent_finished"):
+            self._absorb_session(rtype, record, payload)
+
+    def _absorb_session(
+        self, rtype: str, record: dict[str, Any], payload: dict[str, Any]
+    ) -> None:
+        role = str(payload.get("role") or record.get("phase") or "?")
+        key = f"{role}:{payload.get('segment') or payload.get('phase') or ''}"
+        session = self._agent_sessions.setdefault(
+            key, {"role": role, "state": "running", "turns": None}
+        )
+        session["started_seq"] = record.get("seq")
+        if rtype == "agent_finished":
+            session["state"] = "finished"
+            session["turns"] = payload.get("turns")
+        else:
+            session["state"] = "running"
+            session["turns"] = payload.get("turns")
+
+    # ------------------------------------------------- kernel 工作区探测
+
+    def _refresh_kernel_flow(self) -> None:
+        """按当前 kernel 帧定位工作区，重探内环产物与 SDK trace。
+
+        工作区定位单源＝kernel_brief_materialized 事件的 payload.path（相对
+        run 根）——事件缺席（未入 KERNEL）时不动既有帧。
+        """
+        rel = self._kernel.workspace
+        if not rel:
+            return
+        workspace = self.run_dir / rel
+        if not workspace.is_dir():
+            return
+        if not self._kernel.spawned:
+            self._kernel.spawned = (workspace / "spawn.json").is_file()
+        evidence = workspace / _EVIDENCE
+        self._read_kernel_tests(evidence)
+        self._read_kernel_selection(evidence)
+        self._read_kernel_stop(evidence)
+        self._read_kernel_result(workspace)
+        self._read_sdk_trace()
+
+    def _read_kernel_tests(self, evidence: Path) -> None:
+        tests = evidence / _TESTS
+        if not tests.is_dir():
+            return
+        candidates: list[dict[str, Any]] = []
+        baseline_us: float | None = None
+        for label_dir in sorted(tests.iterdir()):
+            if not label_dir.is_dir():
+                continue
+            data = _load_json(label_dir / "validation.json")
+            if not isinstance(data, dict):
+                continue
+            row = {
+                "label": str(data.get("label") or label_dir.name),
+                "ok": bool(data.get("ok")),
+                "kernel_avg_us": data.get("kernel_avg_us"),
+                "precision_pass": bool(data.get("precision_pass")),
+            }
+            if row["label"] == "baseline":
+                baseline_us = data.get("kernel_avg_us")
+            candidates.append(row)
+        self._kernel.candidates = candidates
+        self._kernel.baseline_us = baseline_us
+
+    def _read_kernel_selection(self, evidence: Path) -> None:
+        data = _load_json(evidence / "selection.json")
+        if isinstance(data, dict):
+            self._kernel.best_label = str(data.get("best_label") or "")
+            count = data.get("consecutive_no_gain")
+            self._kernel.consecutive_no_gain = (
+                int(count) if isinstance(count, int) else None
+            )
+
+    def _read_kernel_stop(self, evidence: Path) -> None:
+        data = _load_json(evidence / "restore.json")
+        if isinstance(data, dict):
+            self._kernel.restored_label = str(data.get("label") or "")
+        # stop verdict 逐 candidate 落 stop-verdict.json（evidence/tests/<label>/），
+        # 取最近一份的 action 作为当前停走信号
+        tests = evidence / _TESTS
+        if tests.is_dir():
+            for label_dir in sorted(tests.iterdir(), reverse=True):
+                verdict = _load_json(label_dir / "stop-verdict.json")
+                if isinstance(verdict, dict):
+                    self._kernel.stop_action = str(verdict.get("action") or "")
+                    break
+
+    def _read_kernel_result(self, workspace: Path) -> None:
+        data = _load_json(workspace / _KERNEL_RESULT_NAME)
+        if isinstance(data, dict):
+            self._kernel.delivered = data
+
+    def _read_sdk_trace(self) -> None:
+        """探测本次 kernel 调起的 SDK 会话 trace（存在性自适应，不写分支）。
+
+        ``agent-sdk/invocations/`` 下取 mtime 最新的 invocation 目录，tail 其
+        ``events.jsonl`` 的末尾若干条工具调用。探测不到（调起未起/不走 SDK）＝
+        面板降级为等待态（turns_seen/last_tool 保持缺省）。
+        """
+        invocations = self.run_dir / "agent-sdk" / "invocations"
+        if not invocations.is_dir():
+            return
+        try:
+            latest = max(invocations.iterdir(), key=lambda p: p.stat().st_mtime)
+        except (OSError, ValueError):
+            return
+        events_file = latest / "events.jsonl"
+        if not events_file.is_file():
+            return
+        turns = 0
+        last_tool = ""
+        try:
+            lines = events_file.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return
+        for line in lines[-500:]:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            # trace.event 的落盘形：{time, type, value}——工具调用族
+            # （tool_request/application_tool/tool_error）的名字在 value.name；
+            # 消息族（AssistantMessage/ResultMessage…）按 type 计一轮次
+            kind = str(record.get("type") or "")
+            value = record.get("value")
+            value = value if isinstance(value, dict) else {}
+            if kind in ("tool_request", "application_tool", "tool_error"):
+                name = value.get("name")
+                if isinstance(name, str) and name:
+                    last_tool = name
+            if kind.endswith("Message") or kind in ("tool_request",):
+                turns += 1
+        self._kernel.turns_seen = turns
+        self._kernel.last_tool = last_tool

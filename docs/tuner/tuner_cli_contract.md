@@ -9,7 +9,7 @@
 
 ---
 
-## 1. 词表：13 动词
+## 1. 词表：14 动词
 
 | 动词 | 干什么 | `--json` | 退出码 |
 |---|---|---|---|
@@ -17,6 +17,7 @@
 | `resume` | 续跑/解阻塞/接管交接 | ✓（同上） | 同上 |
 | `status` | 状态快照（含最后事件序号） | ✓ | 0／1（不是 run 目录） |
 | `events` | 事件流（`--since` 游标快照） | ✓（逐行） | 0 |
+| `follow` | 终端实时进度视图（相位/baseline 读数/profiling/kernel agent 内环工作流/决策路由） | —（终端渲染，无 JSON 形） | 0；Ctrl-C＝自起模式转发 SIGTERM（run 走停泊）、观察模式只退观察 |
 | `report` | 人读报告（终报优先） | ✓（路径＋正文） | 0／1（无报告） |
 | `replay` | 历史判定离线重算 | ✓ | 0 |
 | `handoff-prompt` | 当前交接提示词/状态投影 | ✓（投影） | 0 |
@@ -28,6 +29,37 @@
 | `retire` | 退役清理（账内撤销、账外报告） | ✓（报告 dict＋概览布尔） | 0＝树面全收口且产物面无未竟；1＝需人裁决 |
 
 **退出码总纲**：0＝成功／预期停泊；1＝失败或阻塞；2＝用法错误。
+
+### 1.1 follow 用法
+
+```bash
+# 纯观察（挂一个已在跑的 run——demo/盯守主力形态）
+python run.py tuner follow <run_dir> --observe-only
+
+# 自起模式（本工具拉起子进程跑 run，Ctrl-C 转发停泊）
+python run.py tuner follow <run_dir> -- --model X --config e2e_config.yaml --budget-minutes 240
+```
+
+**事件消费词表**（follow 的解析层吃的事件面——也是「哪些事件/字段是进展信号」
+的契约附录，`monitor.py` 消费面与本表逐条对账）：
+
+| 事件类型 | 进展语义 | 关键字段 |
+|---|---|---|
+| `phase_decision` | 相位切换/决策路由（去哪、为什么） | `payload.target`／`payload.reason` |
+| `agent_invoked` / `agent_finished` | 内层 agent 会话起止（老弧三角色粗粒度） | `payload.role`／`payload.turns` |
+| `kernel_brief_materialized` | KERNEL 槽位入口件物化（工作区定位锚） | `payload.path`（brief 件路径，工作区取其父）／`payload.invocation_no`／`payload.entry` |
+| `kernel_result_materialized` | impl A 出口 adapter 物化 | `payload.status` |
+| `kernel_impl_notice` | ⚠ 冻结 internal 面进场（新 run 出现＝配置异常） | `payload.impl` |
+| `run_stopped` / `service_released` | 终态/服务回收 | `payload.reason` |
+| `op_baseline_result` / `op_decision` | 算子弧读数/判定（impl A 内环） | payload 读数字段 |
+
+**kernel agent 内环工作流面**（impl=agent 细粒度，按文件存在性自适应、零实现
+分支）：`<workspace>/evidence/tests/*/validation.json`（baseline/candidate 逐段
+测量：`ok`／`kernel_avg_us`／`precision_pass`）＋`evidence/selection.json`
+（`best_label`／`consecutive_no_gain`）＋`evidence/tests/*/stop-verdict.json`
+（`action`）＋`agent-sdk/invocations/*/events.jsonl`（SDK 会话逐工具：`type`=
+`tool_request` 族、`value.name`=工具名）。全部是 agent 自己落盘的对外可见件，
+follow 不进任何内存态（黑盒不可见纪律）。
 
 ## 2. 机器可读出口（`--json`）
 
