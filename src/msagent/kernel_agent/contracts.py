@@ -1,4 +1,4 @@
-"""Lightweight checks for the available v1.2 draft, not a complete JSON Schema."""
+"""Lightweight checks for the available v1.3 draft, not a complete JSON Schema."""
 
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ def check_brief(data: dict) -> list[str]:
 
     validate_brief(data)
     return [
-        "Contract source: domain_agent_io_contract.md at 36d6a2d (v1.2).",
-        "kernel/KERNEL is an explicitly reserved local route, not an enabled framework phase.",
+        "Contract source: domain_agent_io_contract.md (v1.3, domain/slot merge).",
+        "kernel is the routing key in domain=; slot is gone; entry=first|reloop is optional.",
         "Process paths are run-root relative or absolute; result references are workspace relative.",
     ]

@@ -63,7 +63,7 @@ def result_object(context: KernelContext, *, status: str, detail: str,
     elapsed = now - state["started_epoch"]
     if elapsed < 0:
         raise ContractError("clock moved backwards")
-    return {"schema_version": "1.2", "brief_id": context.brief["brief_id"],
+    return {"schema_version": "1.3", "brief_id": context.brief["brief_id"],
             "status": status, "status_detail": detail, "identity_echo": identity_echo(context),
             "proposals": proposals, "iteration_log": iteration_log, "private_state": None,
             "claimed_summary": {"best_proposal_id": best_proposal_id,
@@ -130,7 +130,7 @@ def deliver(context: KernelContext, plan_ref: str, label: str, *, summary: str,
                        "kept_internally": entry["label"] == label,
                        "validation": entry["validation"], "precision_pass": entry["precision_pass"]})
     log_path = context.writable(context.evidence / "iteration_log.json")
-    atomic_json(log_path, {"schema_version": "1.2", "rounds": rounds, "best_round": None})
+    atomic_json(log_path, {"schema_version": "1.3", "rounds": rounds, "best_round": None})
     result = result_object(context, status=status, detail=summary,
                            proposals=[proposal_path.relative_to(context.workspace).as_posix()],
                            turns_used=turns_used, runtime=runtime, budget_exhausted=status == "partial",

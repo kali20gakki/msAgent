@@ -70,8 +70,8 @@ def create_fixture(root: Path) -> tuple[Path, str]:
     prefix = "domains/kernel/c0-r1"
     resolved = root / "inputs/resolved.json"
     atomic_json(resolved, {"fixture": True})
-    brief = {"schema_version": "1.2", "brief_id": "brief-KERNEL-c0-r1", "run_id": "kernel-cpu-demo",
-             "domain": "kernel", "slot": "KERNEL", "cycle": {"macro_cycle": 0, "round": 1},
+    brief = {"schema_version": "1.3", "brief_id": "brief-KERNEL-c0-r1", "run_id": "kernel-cpu-demo",
+             "domain": "kernel", "entry": "first", "cycle": {"macro_cycle": 0, "round": 1},
              "caller": "spine:tuner_orchestrator@cpu-fixture", "identity": {
                  "model": {"name": "cpu-fixture", "path": str(root / "model")},
                  "framework": {"name": "vllm-ascend", "versions": {

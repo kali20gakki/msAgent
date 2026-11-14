@@ -68,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
         context = KernelContext.load(args.brief, args.run_root)
         code = 0
         if args.command == "validate-input":
-            output = {"ok": True, "contract_version": "1.2", "framework_accepted": False,
+            output = {"ok": True, "contract_version": "1.3", "framework_accepted": False,
                       "warnings": context.warnings, "workspace": str(context.workspace)}
         elif args.command == "render-prompt":
             from importlib.resources import files
@@ -76,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
             print(prompt + "\n\n## 本次输入 JSON\n\n```json\n"
                   + json.dumps(context.brief, ensure_ascii=False, indent=2) + "\n```\n"
                   + f"\n本地启动器解析的 run_root：{context.run_root}\nworkspace：{context.workspace}\n"
-                  + "\nI/O 基于 domain_agent_io_contract.md@36d6a2d；kernel/KERNEL 仅为本地预留路由，尚无现役框架槽位。")
+                  + "\nI/O 基于 domain_agent_io_contract.md v1.3（domain/slot 字段合并形）；domain='kernel' 即路由键。")
             return 0
         elif args.command == "prepare":
             output = prepare(context, args.context)

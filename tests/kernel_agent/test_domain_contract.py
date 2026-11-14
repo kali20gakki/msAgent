@@ -19,8 +19,8 @@ from msagent.kernel_agent.domain_contract import (
 def brief():
     """Build a fresh contract example without external files or fixtures."""
     return {
-        "schema_version": "1.2", "brief_id": "brief-kernel-c0-r1",
-        "run_id": "run-001", "domain": "kernel", "slot": "KERNEL",
+        "schema_version": "1.3", "brief_id": "brief-kernel-c0-r1",
+        "run_id": "run-001", "domain": "kernel",
         "cycle": {"macro_cycle": 0, "round": 1},
         "caller": "spine:tuner_orchestrator@36d6a2d",
         "identity": {
@@ -69,7 +69,7 @@ def grant():
 
 def result():
     return {
-        "schema_version": "1.2", "brief_id": "brief-kernel-c0-r1", "status": "completed",
+        "schema_version": "1.3", "brief_id": "brief-kernel-c0-r1", "status": "completed",
         "identity_echo": {"model_name": "model", "framework_name": "vllm-ascend",
                           "framework_version": "0.10", "nodes": [{"host": "host-a", "cards": [0, 1]}]},
         "proposals": ["proposals/prop-001.json"],
@@ -137,18 +137,28 @@ class DomainContractTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             validate_proposal(data)
 
-    def test_brief_has_exactly_fifteen_required_top_level_keys(self):
-        self.assertEqual(len(brief()), 15)
+    def test_brief_has_exactly_fourteen_required_top_level_keys(self):
+        self.assertEqual(len(brief()), 14)
         self.require_keys(brief, validate_brief, (), " ".join(brief()))
+
+    def test_entry_is_optional_with_closed_vocabulary(self):
+        for value in ("first", "reloop"):
+            data = brief()
+            data["entry"] = value
+            self.assertIsNone(validate_brief(data))
+        self.reject_values(brief, validate_brief, ("entry",), ["third", "", None, [], 1])
 
     def test_explicit_local_routing_does_not_impersonate_active_slot(self):
         self.reject_values(brief, validate_brief, ("domain",), ["serving", "quant", "", None, []])
-        self.reject_values(brief, validate_brief, ("slot",), ["DOMAIN_SERVING", "DOMAIN_QUANT", "", None, []])
+        legacy = brief()
+        legacy["slot"] = "KERNEL"
+        with self.assertRaises(ContractError):
+            validate_brief(legacy)
         data = brief()
-        data.update(domain="serving", slot="DOMAIN_SERVING")
-        self.assertIsNone(validate_brief(data, expected_domain="serving", expected_slot="DOMAIN_SERVING"))
-        data.update(domain="future", slot="FUTURE")
-        self.assertIsNone(validate_brief(data, expected_domain="future", expected_slot="FUTURE"))
+        data["domain"] = "serving"
+        self.assertIsNone(validate_brief(data, expected_domain="serving"))
+        data["domain"] = "future"
+        self.assertIsNone(validate_brief(data, expected_domain="future"))
         with self.assertRaises(ContractError):
             validate_brief(brief(), expected_domain=None)
 

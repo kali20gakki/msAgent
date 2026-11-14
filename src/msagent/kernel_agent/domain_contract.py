@@ -1,10 +1,12 @@
-"""Standalone v1.2 shape validators, aligned with upstream 36d6a2d.
+"""Standalone v1.3 shape validators, aligned with upstream 36d6a2d + the
+domain/slot field merge (routing key is ``domain``; ``slot`` is gone; the
+optional ``entry`` key carries first|reloop invocation semantics).
 
 Structural objects are closed; configuration/metric/protocol value maps are
 open JSON objects. No I/O, tuner imports, identity comparison, artifact loading,
 SHA content verification, or cross-document/leased bundle checks occur here.
-``kernel``/``KERNEL`` are explicit local future-routing defaults, not claims
-that the current orchestrator has registered that domain/phase.
+``kernel`` is an explicit local routing default, not a claim that the current
+orchestrator has registered that domain.
 """
 
 from __future__ import annotations
@@ -154,19 +156,20 @@ def _judge(value, path: str, *, declared: bool = False) -> None:
         _num(value["value"], path + ".value", 0)
 
 
-def validate_brief(data: dict, *, expected_domain='kernel', expected_slot='KERNEL') -> None:
+def validate_brief(data: dict, *, expected_domain='kernel') -> None:
     """Validate one brief; routing expectations are local, not a slot registry."""
     _document(data, "brief")
-    _object(data, "schema_version brief_id run_id domain slot cycle caller identity objective "
+    _object(data, "schema_version brief_id run_id domain cycle caller identity objective "
             "workload baseline_reference measurement_protocol resource_grant shared_evidence process",
-            path="brief")
-    _enum(data["schema_version"], ("1.2",), "schema_version")
-    for key in ("brief_id", "run_id", "domain", "slot", "caller"):
+            "entry", path="brief")
+    _enum(data["schema_version"], ("1.3",), "schema_version")
+    for key in ("brief_id", "run_id", "domain", "caller"):
         _str(data[key], key)
     _str(expected_domain, "expected_domain")
-    _str(expected_slot, "expected_slot")
-    if data["domain"] != expected_domain or data["slot"] != expected_slot:
-        _fail("domain/slot", f"expected {expected_domain}/{expected_slot} local routing")
+    if data["domain"] != expected_domain:
+        _fail("domain", f"expected {expected_domain} local routing")
+    if "entry" in data:
+        _enum(data["entry"], ("first", "reloop"), "entry")
     cycle = _object(data["cycle"], "macro_cycle round", path="cycle")
     _int(cycle["macro_cycle"], "cycle.macro_cycle")
     _int(cycle["round"], "cycle.round", 1)
@@ -279,7 +282,7 @@ def validate_result(data: dict) -> None:
     _document(data, "result")
     _object(data, "schema_version brief_id status identity_echo proposals claimed_summary provenance",
             "status_detail iteration_log private_state", path="result")
-    _enum(data["schema_version"], ("1.2",), "schema_version")
+    _enum(data["schema_version"], ("1.3",), "schema_version")
     _str(data["brief_id"], "brief_id")
     _enum(data["status"], ("completed", "partial", "exhausted", "failed", "needs_input"), "status")
     if "status_detail" in data:
