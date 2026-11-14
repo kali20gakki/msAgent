@@ -104,6 +104,7 @@ __all__ = [
     "KILL_GRACE_S",
     "POLL_INTERVAL_S",
     "DEFAULT_COLLECT_MAX_WAIT_S",
+    "RUN_ROOT_PLACEHOLDER",
     "busy_cards_from_smi",
     "check_cards_busy",
     "collect",
@@ -147,6 +148,10 @@ SPAWN_FILE_NAME = "spawn.json"
 STDOUT_LOG_NAME = "spawn.stdout.log"
 STDERR_LOG_NAME = "spawn.stderr.log"
 
+# run 目录占位符（注册件 argv 模板可选携带）：需要 run 级坐标的插件
+# （如 kernel agent 的 --run-root）由此拿到 run 根；不带则零行为差异
+RUN_ROOT_PLACEHOLDER = "{run_root}"
+
 # npu-smi 探测超时（health._NPU_SMI_TIMEOUT_SEC 同值）
 _NPU_SMI_TIMEOUT_SEC = 20
 
@@ -160,12 +165,16 @@ def register(registry: Any, deps: ExecutorDeps) -> None:
 # ---------------------------------------------------------------- 纯函数面
 
 
-def resolve_invocation(invocation: Sequence[str], brief_path: Path) -> list[str]:
-    """把 argv 模板的 ``{brief}`` 占位替换成 brief 落盘路径。
+def resolve_invocation(
+    invocation: Sequence[str], brief_path: Path, *, run_root: Path | None = None
+) -> list[str]:
+    """把 argv 模板的 ``{brief}``／``{run_root}`` 占位替换成落盘路径。
 
-    入：``invocation`` 注册件的 argv 模板、``brief_path`` 本次落盘的绝对路径。
-    出：可执行 argv。占位不在场（注册件装载时已拒、此处兜底）抛
-    :class:`ValueError`——插件收不到委任状＝调起即白跑，装配期拦。
+    入：``invocation`` 注册件的 argv 模板、``brief_path`` 本次落盘的绝对
+    路径、``run_root`` run 目录绝对路径（模板带 ``{run_root}`` 占位时必给）。
+    出：可执行 argv。``{brief}`` 占位不在场（注册件装载时已拒、此处兜底）抛
+    :class:`ValueError`——插件收不到委任状＝调起即白跑，装配期拦；
+    ``{run_root}`` 占位在场而 ``run_root`` 未给同样抛（缺参＝调起即白跑）。
     """
     argv = [str(a) for a in invocation]
     if not any(BRIEF_PLACEHOLDER in a for a in argv):
@@ -173,6 +182,13 @@ def resolve_invocation(invocation: Sequence[str], brief_path: Path) -> list[str]
             f"invocation 缺少 {BRIEF_PLACEHOLDER} 占位——brief 是唯一交付物，"
             "插件收不到委任状＝调起即白跑（注册件装载时已拦，此处兜底）"
         )
+    if any(RUN_ROOT_PLACEHOLDER in a for a in argv):
+        if run_root is None:
+            raise ValueError(
+                f"invocation 带 {RUN_ROOT_PLACEHOLDER} 占位但没有 run_root 可替换"
+                "——核对派发面后重派"
+            )
+        argv = [a.replace(RUN_ROOT_PLACEHOLDER, str(run_root)) for a in argv]
     return [a.replace(BRIEF_PLACEHOLDER, str(brief_path)) for a in argv]
 
 
@@ -633,7 +649,7 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         (workspace / sub).mkdir(parents=True, exist_ok=True)
 
     try:
-        argv = resolve_invocation(invocation, brief_path)
+        argv = resolve_invocation(invocation, brief_path, run_root=Path(deps.run_dir))
     except ValueError as exc:
         return failed(str(exc) + "——核对注册件 invocation", ERROR_CONTRACT)
 

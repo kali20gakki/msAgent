@@ -143,6 +143,18 @@ def materialize_kernel_brief(
     if neutral is not None:
         read_only_extras.append(str(neutral))
 
+    # 策展目录（run 根/kernel_context/）：测试计划书（kernel_context.json——
+    # 隔离源码树/文件清单/cases/测量命令/独立 reference）与其引用件由操作者
+    # 预先摆入；每文件同时进 shared_evidence.prior_artifacts 与 read_only_paths
+    # （kernel agent 的 context.evidence_reference 两面都查）。目录缺席＝零
+    # 注入＝agent 报 needs_input 停车等补料
+    prior_artifacts: list[str] = []
+    curated = run_dir / "kernel_context"
+    if curated.is_dir():
+        prior_artifacts.extend(
+            str(item) for item in sorted(curated.rglob("*")) if item.is_file()
+        )
+
     budget_minutes = params.get("budget_minutes")
     window_s = (
         int(float(budget_minutes) * 60)
@@ -167,6 +179,7 @@ def materialize_kernel_brief(
         max_turns=int(params.get("agent_max_turns") or 120),
         code_id=str(code_id or ""),
         user_goal=user_goal,
+        prior_artifacts=tuple(prior_artifacts),
         read_only_extras=tuple(read_only_extras),
         entry=entry,
         result_name=KERNEL_RESULT_NAME,

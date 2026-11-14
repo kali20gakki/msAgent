@@ -1741,9 +1741,29 @@ def _kernel_agent_plan(context: PlanContext) -> list[Task]:
     brief = inputs.get("kernel_agent_brief")
     if not isinstance(brief, dict):
         return []
-    lease_window_s = dm.lease_window_for(
-        inputs.get("remaining_budget_s"), entry.lease_window_s_default
-    )
+    # 租约单源＝brief 的 deadline_wall_clock_s（agent 侧自停预算也吃它），
+    # 外加 flush 让位——避免 brief 与注册件缺省两源错位（agent 按前者自停、
+    # collect 按后者收队）；run 级可支配余量在场时按余量收帽
+    from msagent.tuner_orchestrator.executors.domain import FLUSH_GRACE_S
+
+    deadline_s = (brief.get("process") or {}).get("deadline_wall_clock_s")
+    remaining = inputs.get("remaining_budget_s")
+    if (
+        isinstance(deadline_s, int)
+        and not isinstance(deadline_s, bool)
+        and deadline_s > 0
+    ):
+        cap = (
+            min(deadline_s, int(remaining))
+            if isinstance(remaining, (int, float))
+            and not isinstance(remaining, bool)
+            else deadline_s
+        )
+        lease_window_s = int(cap) + FLUSH_GRACE_S
+    else:
+        lease_window_s = dm.lease_window_for(
+            remaining, entry.lease_window_s_default
+        )
     params: dict[str, Any] = {
         "slot": pm.KERNEL_SLOT_KEY,
         "macro_cycle": int(inputs.get("kernel_agent_macro_cycle") or 0),

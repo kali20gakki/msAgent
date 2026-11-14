@@ -275,6 +275,34 @@ def test_resolve_invocation_substitutes_the_placeholder(tmp_path):
         domain_exec.resolve_invocation(["run-plugin"], tmp_path / "b.json")
 
 
+def test_resolve_invocation_substitutes_optional_run_root(tmp_path):
+    """{run_root} 可选占位：在场且给了 run_root＝替换；在场没给＝装配期拦
+    （缺参＝调起即白跑）；缺席＝零行为差异（域插件 argv 不受影响）。"""
+    argv = domain_exec.resolve_invocation(
+        ["kernel-entry", "--brief", "{brief}", "--run-root", "{run_root}"],
+        tmp_path / "b.json",
+        run_root=tmp_path / "run",
+    )
+    assert argv == [
+        "kernel-entry",
+        "--brief",
+        str(tmp_path / "b.json"),
+        "--run-root",
+        str(tmp_path / "run"),
+    ]
+
+    with pytest.raises(ValueError, match="run_root"):
+        domain_exec.resolve_invocation(
+            ["kernel-entry", "--brief", "{brief}", "--run-root", "{run_root}"],
+            tmp_path / "b.json",
+        )
+
+    untouched = domain_exec.resolve_invocation(
+        ["domain-plugin", "--brief", "{brief}"], tmp_path / "b.json"
+    )
+    assert untouched == ["domain-plugin", "--brief", str(tmp_path / "b.json")]
+
+
 def test_spawn_env_table_is_a_complete_table_not_a_delta():
     """env 整表替换语义（operator._device_env 教训）：底表全保留＋注入面齐全；
     设备面双键只钉租借卡集；自停预算非正＝不注入（只靠外层梯）。"""

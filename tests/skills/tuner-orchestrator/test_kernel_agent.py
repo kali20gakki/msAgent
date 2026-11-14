@@ -26,7 +26,7 @@ from msagent.tuner_orchestrator.domains.registry import (
 from msagent.tuner_orchestrator.phases import handlers
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases import predicates
-from test_kernel_slot import _apply, _coordinator_at, _seed_run
+from test_kernel_slot import _RESOLVED, _apply, _coordinator_at, _seed_run
 
 _KERNEL_AGENT_ENTRY = {
     "entry": "kernel-agent-probe",
@@ -140,6 +140,12 @@ def test_planner_spawns_then_collects_then_stops_once_delivered(
         assert [t.kind for t in tasks] == ["domain.spawn"]
         assert tasks[0].params["slot"] == pm.KERNEL_SLOT_KEY
         assert tasks[0].params["brief"]["domain"] == "kernel"
+        # 租约单源＝brief 的 deadline_wall_clock_s＋flush 让位（agent 自停
+        # 预算同源，不与注册件缺省错位）
+        from msagent.tuner_orchestrator.executors.domain import FLUSH_GRACE_S
+
+        deadline = tasks[0].params["brief"]["process"]["deadline_wall_clock_s"]
+        assert tasks[0].params["lease_window_s"] == deadline + FLUSH_GRACE_S
 
         # 落一行发车成功——第二拍该派 domain.collect
         coordinator.store.insert_task(
@@ -494,3 +500,77 @@ def test_exit_hook_still_fires_for_impl_internal(tmp_path: Path) -> None:
         )
     finally:
         coordinator.close()
+
+
+# ---------------------------------------------------------------- 策展与审查
+
+
+def test_kernel_brief_picks_up_the_curated_context_dir(tmp_path: Path) -> None:
+    """策展目录（run 根/kernel_context/）：每文件同时进 shared_evidence.
+    prior_artifacts 与 read_only_paths（kernel agent 的 evidence_reference
+    两面都查）；目录缺席＝零注入（agent 走 needs_input 停车等补料）。"""
+    run_dir = _seed_run(tmp_path)
+    curated = run_dir / "kernel_context"
+    (curated / "plans").mkdir(parents=True)
+    plan_file = curated / "plans" / "kernel_context.json"
+    plan_file.write_text(json.dumps({"local_profile": "kernel-local-v0.2"}), encoding="utf-8")
+    reference = curated / "reference.py"
+    reference.write_text("# reference\n", encoding="utf-8")
+
+    path = kernel_slot.materialize_kernel_brief(
+        run_dir=run_dir,
+        resolved=_RESOLVED,
+        params={},
+        macro_cycle=0,
+        invocation_no=1,
+        entry="first",
+        code_id="test",
+    )
+    brief = json.loads(path.read_text(encoding="utf-8"))
+    expected = {str(plan_file), str(reference)}
+    assert expected <= set(brief["shared_evidence"]["prior_artifacts"])
+    assert expected <= set(brief["process"]["read_only_paths"])
+
+    # 对照腿：目录缺席＝零注入
+    bare_run = _seed_run(tmp_path / "second")
+    bare_path = kernel_slot.materialize_kernel_brief(
+        run_dir=bare_run,
+        resolved=_RESOLVED,
+        params={},
+        macro_cycle=0,
+        invocation_no=1,
+        entry="first",
+        code_id="test",
+    )
+    bare = json.loads(bare_path.read_text(encoding="utf-8"))
+    assert bare["shared_evidence"]["prior_artifacts"] == []
+
+
+def test_spine_review_approves_a_valid_delivery_and_rejects_a_broken_one(
+    tmp_path: Path,
+) -> None:
+    """独立审查回调＝脊柱验账器：参考插件真件过验＝approve；表外键污染＝
+    reject 且逐字段点名（launcher 按非零退出处置）。"""
+    import asyncio
+
+    from msagent.tuner_orchestrator.domains.brief import build_domain_brief
+    from msagent.tuner_orchestrator.domains.kernel_agent_entry import spine_review
+    from test_domain_reference_plugin import (
+        RESOLVED_BOTH_AXES,
+        _load,
+        _run_stub,
+        _sources,
+    )
+
+    brief = build_domain_brief(_sources(tmp_path, RESOLVED_BOTH_AXES))
+    assert _run_stub(tmp_path, brief) == 0
+    result = _load(tmp_path, "result.json")
+
+    approved = asyncio.run(spine_review(brief, result))
+    assert approved["verdict"] == "approve"
+
+    poisoned = dict(result)
+    poisoned["approved"] = True
+    rejected = asyncio.run(spine_review(brief, poisoned))
+    assert rejected["verdict"] == "reject"
+    assert any("approved" in line for line in rejected["errors"])

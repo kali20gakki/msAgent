@@ -69,7 +69,9 @@ run 目录根放一份 `domain_plugins.json`，每个域槽位一条目：
   **没有任何能表达授权的键**——审批/晋升不在配置面。
 * `entry`：插件标识（审计与账本用，脊柱不解释它）。
 * `invocation`：argv 模板，**必含 `{brief}` 占位**（spawn 替换成本次
-  brief 的落盘绝对路径；缺席装载期拒）。
+  brief 的落盘绝对路径；缺席装载期拒）；可选携带 `{run_root}` 占位
+  （替换成 run 目录绝对路径——需要 run 级坐标的插件如 kernel agent
+  弹头用它；不带则零行为差异）。
 * `form`：`propositional`（提议型——不租卡不起服，只交增量提案）／
   `leased`（租借型——§5）。**分型只影响 `resource_grant` 段**，其余
   契约两型全同。
@@ -158,6 +160,51 @@ roles:
   硬闸兜底（`TUNER_DOMAIN_E2E_TIMEOUT_S`＝租约−收队余量）。
 * CLI 单源：机器用 `TUNER_CLAUDE_EXE` 钉非缺省 claude 时，spawn 会同值
   透传 `CLAUDE_CODE_EXECUTABLE`（SDK 弹头与老弧跑同一份 CLI）。
+
+### 1.3 KERNEL 槽位 impl=agent 注册样例（外部 kernel agent 接入）
+
+KERNEL 槽位的 `impl=agent` 形态走**同一注册面**（`impl` 键见 §1；`{run_root}`
+为 argv 可选占位，仅需要 run 级坐标的插件携带）：
+
+```json
+{
+  "kernel": {
+    "entry": "kernel-agent",
+    "impl": "agent",
+    "form": "propositional",
+    "invocation": [
+      "/opt/venv/bin/python", "-m",
+      "msagent.tuner_orchestrator.domains.kernel_agent_entry",
+      "--config", "/data1/xm/msagent/resources/configs/agent-sdk.yaml",
+      "--brief", "{brief}", "--run-root", "{run_root}"
+    ]
+  }
+}
+```
+
+* **弹头分工**：`kernel_agent_entry` 是进程桥——spawn/collect/租约梯/REAP
+  照旧；它把 argv 桥到 `msagent.kernel_agent.launcher.invoke_kernel`
+  （async 库函数），独立审查回调＝脊柱验账器（只看交付证据不看会话）。
+  agent 的全链行为规范见其角色 prompt（`resources/configs/default/prompts/
+  roles/kernel/agent.md`）与支持库 CLI（`python -m msagent.kernel_agent
+  --brief <路径> --run-root <根> <子命令>`）。
+* **租约单源**：spawn 租约＝brief 的 `process.deadline_wall_clock_s`＋
+  flush 让位（agent 自停预算同源，与注册件 `lease_window_s_default`
+  不互抢）。
+* **测试计划书策展（v1 人工）**：agent 消费一份由脊柱侧预先准备的
+  kernel_context（隔离源码树/文件清单/cases/测量命令/独立 reference）。
+  摆放约定＝run 根 `kernel_context/` 目录：其中每份文件由入口物化钩
+  自动进 brief 的 `shared_evidence.prior_artifacts` 与
+  `process.read_only_paths`（agent 侧两道引用检查都过）。**目录缺席＝
+  零注入＝agent 大概率报 needs_input 停车等补料**（BLOCKED 可解除：
+  补料＋移走该次调用的 `kernel_result.json` 后 resume --unblock）。
+* **凭证纪律（装机硬性要求）**：agentcallsdk 的凭证面支持工作目录
+  `.env`——**NPU 机与 run 目录禁写 `.env`**；API key 一律经启动环境
+  变量注入（`ANTHROPIC_API_KEY` 等，导出面优先级高于 .env，不写文件
+  机制照跑）。「key 现抓不落盘不打印」纪律优先于任何便利配置。
+* v1 边界：`form=propositional`（grant null——租借型让渡/收回/
+  baseline_inventory 策展候重测窗同批）；msprof/cannbot 两 MCP 是外部
+  服务，装机现场缺了 agent 会如实报错、不阻塞交卷。
 
 ## 2. 输入：`handoff_brief.json`
 
