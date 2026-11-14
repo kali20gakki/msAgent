@@ -352,7 +352,9 @@ def add_tuner_parser(subparsers: Any) -> None:
     follow_parser.add_argument(
         "run_args",
         nargs=argparse.REMAINDER,
-        help="（非观察模式）透传给 tuner run 的参数：--model/--config 等",
+        help="（非观察模式）透传给 tuner run 的参数：--model/--config 等"
+        "——透传参数须以 -- 分隔（follow <run_dir> -- --model X …），"
+        "否则会被本命令的旗标解析吞占",
     )
 
     report_parser = actions.add_parser(
@@ -1343,8 +1345,14 @@ def _follow(args: argparse.Namespace) -> int:
     from msagent.tuner_orchestrator.monitor_render import live, snapshot_renderable
 
     run_dir = Path(args.run_dir)
+    # REMAINDER 会把 run_dir 之后的旗标全数吞进 run_args（含本命令自己的
+    # --observe-only——写在 run_dir 后即被吞、observe 恒 False），观察态以
+    # run_args 内检为准兜底；透传面以「-- 分隔」为约定（见 follow parser help）
+    observe_only = bool(args.observe_only) or "--observe-only" in (args.run_args or [])
+    if observe_only:
+        args.run_args = []
     child: subprocess.Popen | None = None
-    if not args.observe_only:
+    if not observe_only:
         script = _launcher_root() / "run.py"
         argv = (
             [sys.executable, str(script), "tuner", "run", *args.run_args]
