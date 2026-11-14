@@ -54,11 +54,16 @@ _HIGHLIGHT_EVENTS = (
 
 
 def snapshot_renderable(frame: ProgressSnapshot) -> Any:
-    """出一帧的 rich 可渲染组合（头部摘要＋kernel 面板＋事件时间线）。"""
+    """出一帧的 rich 可渲染组合（头部摘要＋PRELUDE 卡＋kernel 面板＋时间线）。"""
     header = _header(frame)
+    prelude_panel = _prelude_panel(frame)
     kernel_panel = _kernel_panel(frame)
     timeline = _timeline(frame)
-    parts = [header, kernel_panel] if kernel_panel is not None else [header]
+    parts = [header]
+    if prelude_panel is not None:
+        parts.append(prelude_panel)
+    if kernel_panel is not None:
+        parts.append(kernel_panel)
     parts.append(timeline)
     return Group(*parts)
 
@@ -80,6 +85,31 @@ def _header(frame: ProgressSnapshot) -> Any:
         if frame.round_no is not None:
             text.append(f" (round {frame.round_no})", style="dim")
     return text
+
+
+def _prelude_panel(frame: ProgressSnapshot) -> Any:
+    """PRELUDE 交付卡：run 级 baseline 读数＋profiling 热点 Top-N。"""
+    prelude = frame.prelude
+    if prelude.baseline_median is None and not prelude.hotspots:
+        return None
+    table = Table.grid(padding=(0, 1))
+    table.add_column(style="dim", justify="right")
+    table.add_column()
+    if prelude.baseline_median is not None:
+        band = (
+            f" · noise band ±{prelude.noise_band_pct}%"
+            if prelude.noise_band_pct is not None
+            else ""
+        )
+        table.add_row("baseline", f"{prelude.baseline_median} qps{band}")
+    if prelude.hotspots:
+        rows = prelude.hotspots[:5]
+        for index, entry in enumerate(rows, start=1):
+            name = str(entry.get("name") or entry.get("operator") or "?")
+            score = entry.get("score_pct")
+            score_text = f"{score}%" if score is not None else "?"
+            table.add_row(f"hot {index}", f"{name} · {score_text}")
+    return Panel(table, title="PRELUDE · baseline / profile", border_style="cyan")
 
 
 def _kernel_panel(frame: ProgressSnapshot) -> Any:
@@ -164,6 +194,13 @@ def _timeline(frame: ProgressSnapshot) -> Any:
             lines.append("  ⚠ 冻结 internal 面——新 run 请注册 kernel impl=agent", style="red")
         elif rtype == "run_stopped":
             lines.append(f"{rtype}: {payload.get('reason', '')}", style="bold red")
+        elif rtype in ("op_baseline_result", "op_decision"):
+            # 老弧（internal）信号：新形态 run（impl=agent）里永不出现——
+            # 只在观察 internal 老 run 目录时在场，弱化展示不占主形态视觉
+            lines.append(f"{rtype} (老弧信号)", style="dim")
+            reason = payload.get("reason") or payload.get("result")
+            if reason is not None:
+                lines.append(f" · {reason}", style="dim")
         else:
             lines.append(rtype, style="white")
             reason = payload.get("reason") or payload.get("result")

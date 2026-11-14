@@ -267,3 +267,39 @@ def test_bad_lines_and_missing_files_do_not_crash(tmp_path: Path) -> None:
     frame = RunMonitor(run_dir).poll()
     assert frame.kernel.brief_materialized is True
     assert frame.kernel.candidates == []
+
+
+def test_prelude_cards_read_baseline_and_hotspots(tmp_path: Path) -> None:
+    """PRELUDE 两卡：baseline/e2e/perf_summary.json（run 级读数＋噪声带）＋
+    round-N/hotspots_neutral.json（Top-N 热点）——缺席不臆造、在场即进帧。"""
+    run_dir = tmp_path / "run"
+    _write(
+        run_dir / "baseline" / "e2e" / "perf_summary.json",
+        {"throughput_median": 79.12, "noise_band_pct": 1.3},
+    )
+    _write(
+        run_dir / "round-1" / "hotspots_neutral.json",
+        {
+            "hotspots": [
+                {"name": "MatMulV2", "score_pct": 73.67},
+                {"name": "Transpose", "score_pct": 2.55},
+            ]
+        },
+    )
+    frame = RunMonitor(run_dir).poll()
+    assert frame.prelude.baseline_median == 79.12
+    assert frame.prelude.noise_band_pct == 1.3
+    assert frame.prelude.hotspots_round == 1
+    assert frame.prelude.hotspots[0]["name"] == "MatMulV2"
+
+    lines = frame.key_lines()
+    assert any("baseline: 79.12" in line for line in lines)
+    assert any("MatMulV2" in line for line in lines)
+
+
+def test_prelude_absent_artifacts_stay_empty(tmp_path: Path) -> None:
+    """PRELUDE 产物缺席（PRELUDE 还没跑到）：两卡空、帧不炸。"""
+    run_dir = tmp_path / "run"
+    frame = RunMonitor(run_dir).poll()
+    assert frame.prelude.baseline_median is None
+    assert frame.prelude.hotspots == []
