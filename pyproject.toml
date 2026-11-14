@@ -8,6 +8,7 @@ requires-python = ">=3.11"
 dependencies = [
     "aiofiles~=25.1.0",
     "aiosqlite~=0.22.1",
+    "claude-agent-sdk~=0.2.180",
     "deepagents==0.4.8",
     "duckduckgo-search>=8.0.0,<9.0.0",
     "httpx>=0.28.0,<1.0.0",
