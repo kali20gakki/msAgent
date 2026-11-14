@@ -18,12 +18,17 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.state import decision as sd
 
 from test_coordinator import make_coordinator
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _seed_attained_run(run_dir: Path, *, goal: float | None) -> None:
@@ -197,8 +202,14 @@ def test_fast_lane_waits_for_inflight_then_closes_with_the_books_settled(tmp_pat
                     "idempotency_key": task_id,
                 }
             )
-        # 一笔在飞（跑完落账的账面目）、一笔排队（剩余段，收口栅栏取消）
-        coordinator.store.update_task("r001-x-0001", state="running")
+        # 一笔在飞（跑完落账的账面目）、一笔排队（剩余段，收口栅栏取消）。
+        # started_at 按真机通道补（dispatcher 起跑时写）——自跑判死规则按行寿命
+        # 判无租约行，缺起跑时刻的老形态行会被当 TTL 已满收尸（reconciler 新规）
+        coordinator.store.update_task(
+            "r001-x-0001",
+            state="running",
+            started_at=_now_iso(),
+        )
 
         held = coordinator.tick()
 
