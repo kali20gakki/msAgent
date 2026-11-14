@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from msagent.tuner_orchestrator.domains import kernel_slot
 from msagent.tuner_orchestrator.domains.brief import kernel_round_dir
 from msagent.tuner_orchestrator.domains.registry import (
@@ -542,6 +544,36 @@ def test_spine_review_approves_a_valid_delivery_and_rejects_a_broken_one(
     rejected = asyncio.run(spine_review(brief, poisoned))
     assert rejected["verdict"] == "reject"
     assert any("approved" in line for line in rejected["errors"])
+
+
+def test_resolve_config_path_prefers_cli_then_env_then_fails_loud(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--config 路径解析序：CLI 显式值优先；CLI 缺席落 TUNER_KERNEL_AGENT_CONFIG
+    环境变量；两者都缺席 fail-loud（装机口子没接好时不猜路径）。"""
+    from msagent.tuner_orchestrator.domains.kernel_agent_entry import (
+        CONFIG_ENV_VAR,
+        resolve_config_path,
+    )
+
+    monkeypatch.setenv(CONFIG_ENV_VAR, "/env/agent-sdk.yaml")
+    assert resolve_config_path("/cli/agent-sdk.yaml") == "/cli/agent-sdk.yaml"
+
+    assert resolve_config_path(None) == "/env/agent-sdk.yaml"
+
+    monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+    with pytest.raises(RuntimeError, match=CONFIG_ENV_VAR):
+        resolve_config_path(None)
+
+
+def test_builtin_table_kernel_invocation_has_no_absolute_config_path() -> None:
+    """登记表回归钉：kernel 条目的 invocation 不得把 --config 写成机器绝对
+    路径——那个值是装机面环境变量的事实，不是模板字面量（见发现⑥教训：
+    手写 domain_plugins.json 时代的绝对路径形态不得抄回代码内置模板）。"""
+    from msagent.tuner_orchestrator.domains.registry import BUILTIN_AGENTS
+
+    invocation = BUILTIN_AGENTS[pm.KERNEL_SLOT_KEY]["invocation"]
+    assert "--config" not in invocation
 
 
 # ---------------------------------------------------------------- 重发与冻结
