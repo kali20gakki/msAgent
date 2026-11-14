@@ -67,12 +67,18 @@ RESOLVED = {
     },
 }
 
-# 盘上键名形态（vllm-ascend/CANN 带横线与大写）——生成器归一成 schema 键
+# 真实落盘形态（executors/env.py::versions() 的产物）：版本键嵌在 values
+# 子层、带后缀（夹具此前喂顶层无后缀形态掩盖了生产面装配必炸的真 bug，
+# 1114 外部复核定谳；brief.py 的 _versions_from_snapshot 现读侧容两形）。
 ENV_VERSIONS_DISK = {
-    "torch_npu": "2.5.1",
-    "vllm": "0.10.1",
-    "vllm-ascend": "0.10.1rc1",
-    "CANN": "8.2.RC1",
+    "captured_at": "2026-11-14T00:00:00+00:00",
+    "values": {
+        "torch_npu_version": "2.5.1",
+        "vllm_version": "0.10.1",
+        "vllm_ascend_version": "0.10.1rc1",
+        "cann_version": "8.2.RC1",
+    },
+    "unknown": [],
 }
 
 
@@ -317,6 +323,42 @@ def test_generation_fails_closed_on_broken_single_sources():
 
     with pytest.raises(ValueError, match="相位词表"):
         build_domain_brief(_sources(slot="framework"))  # v1 链位未开
+
+
+def test_versions_read_both_the_real_nested_form_and_the_flat_form():
+    """生产雷回归钉（1114 外部复核定谳）：env.versions 执行器真实落盘形态
+    （`{captured_at, values:{...带后缀}, unknown}`）必须装配成功——此前读侧
+    只扫顶层、嵌套 values 子层永远拿不到，版本四键全缺必炸（kernel
+    impl=agent 同函数同文件同病）。顶层扁平形（任何手工摆的老快照）同样
+    要过——双向对照，防止「修一形破另一形」。"""
+    real_disk_shape = {
+        "captured_at": "2026-11-14T00:00:00+00:00",
+        "values": {
+            "torch_npu_version": "2.5.1",
+            "vllm_version": "0.10.1",
+            "vllm_ascend_version": "0.10.1rc1",
+            "cann_version": "8.2.RC1",
+        },
+        "unknown": [],
+    }
+    brief = build_domain_brief(_sources(env_versions=real_disk_shape))
+    assert brief["identity"]["framework"]["versions"] == {
+        "vllm": "0.10.1",
+        "vllm_ascend": "0.10.1rc1",
+        "torch_npu": "2.5.1",
+        "cann": "8.2.RC1",
+    }
+
+    flat_shape = {
+        "torch_npu": "2.5.1",
+        "vllm": "0.10.1",
+        "vllm-ascend": "0.10.1rc1",
+        "CANN": "8.2.RC1",
+    }
+    brief2 = build_domain_brief(_sources(env_versions=flat_shape))
+    assert brief2["identity"]["framework"]["versions"] == brief["identity"][
+        "framework"
+    ]["versions"]
 
 
 def test_serving_flags_parsing_faces():

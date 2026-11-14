@@ -282,26 +282,29 @@ class Reconciler:
     def _fail_dead_tasks(self, report: ReconcileReport) -> None:
         """有 DB 行但进程已死的 running 任务 → 标记失败，释放其租约。
 
-        两类判死依据：
+        判死依据按 ``lease_id`` 形态三分：
 
-        * ``lease_id`` 形如 ``pid:12345``（派发给子进程的任务）——按 PID 存活
-          探测判死；
-        * 无租约行（协调器自跑类任务——进程内执行、无子进程无租约，进程被杀
-          时行停在 running 且无任何可探测句柄）——按行寿命判死：running 姿态
-          超过 :data:`INPROCESS_TASK_TTL_SEC` 仍无终态即判失败。这类任务正常
-          执行都在秒级完成；卡到 TTL 只可能是协调器崩溃重启或 tick 循环断裂
-          （正常 tick 边界的行会被提交路径收口，轮不到 reconciler）。
+        * ``pid:12345`` 形（派发给子进程的任务）——按 PID 存活探测判死；
+        * **其他一切形态**（无租约行＝协调器自跑类任务；``lease-XXXX`` 租约
+          句柄形＝进程内 ResourceManager 的内存租约——协调器死则租约表随
+          进程蒸发，DB 里的句柄行成幽灵、查表也查不到持者）——按行寿命
+          判死：running 超过 :data:`INPROCESS_TASK_TTL_SEC` 仍无终态即判
+          失败。这类任务正常执行都在秒/分钟级；卡到 TTL 只可能是协调器
+          中断遗留（正常 tick 边界的行会被提交路径收口，轮不到 reconciler）。
         """
         for task in self.store.tasks_by_state("running"):
-            pid = task.get("lease_id")
+            lease = task.get("lease_id")
             dead = False
-            if pid and str(pid).startswith("pid:"):
+            reason = ""
+            if lease and str(lease).startswith("pid:"):
                 try:
-                    value = int(str(pid).split(":", 1)[1])
+                    value = int(str(lease).split(":", 1)[1])
                 except ValueError:
                     continue
-                dead = not _pid_alive(value)
-            elif not pid:
+                if not _pid_alive(value):
+                    dead = True
+                    reason = "执行进程已不存在（reconciler 判死）"
+            else:
                 started = task.get("started_at")
                 try:
                     when = (
@@ -319,14 +322,17 @@ class Reconciler:
                     dead = (_now() - when) > timedelta(
                         seconds=INPROCESS_TASK_TTL_SEC
                     )
+                if dead:
+                    reason = (
+                        f"任务 running 超 {INPROCESS_TASK_TTL_SEC}s"
+                        "（协调器进程中断遗留——自跑或租约句柄形；"
+                        "reconciler 判死）"
+                    )
             if dead:
                 self.store.update_task(
                     task["task_id"],
                     state="failed",
-                    error="执行进程已不存在（reconciler 判死）"
-                    if pid
-                    else f"自跑任务 running 超 {INPROCESS_TASK_TTL_SEC}s "
-                    "（协调器进程中断遗留；reconciler 判死）",
+                    error=reason,
                     error_class="dead_holder",
                     finished_at=_now().isoformat(),
                 )

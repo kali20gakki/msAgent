@@ -37,22 +37,20 @@ from __future__ import annotations
 import inspect
 import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
 
 from msagent.tuner_orchestrator.domains.brief import build_domain_brief
-from msagent.tuner_orchestrator.domains.registry import (
-    _ENTRY_KEYS,
-    load_domain_plugins,
-    registry_path,
-)
+from msagent.tuner_orchestrator.domains.registry import BUILTIN_AGENTS
 from msagent.tuner_orchestrator.domains.result import validate_domain_proposal
 from msagent.tuner_orchestrator.domains.verify import verify_domain_result
 from msagent.tuner_orchestrator.executors import domain as domain_exec
 from msagent.tuner_orchestrator.executors.base import ExecutorDeps
 from msagent.tuner_orchestrator.phases import domain_machine as dm
 from msagent.tuner_orchestrator.phases import handlers
+from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.tasks.model import RunnerContext
 
 from test_domain_reference_plugin import (
@@ -161,15 +159,15 @@ def test_spawn_env_injection_is_a_closed_documented_set() -> None:
 def test_spawn_launches_exactly_the_registered_invocation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """argv 侧：真 spawn 的调起面＝注册件原样（除 {brief} 占位替换）——
+    """argv 侧：真 spawn 的调起面＝登记表模板原样（除占位符替换）——
     脊柱不追加内部旗标、不改序、不注入任何「顺便带上」的面。"""
-    run_dir = seed_run(
-        tmp_path, plugins=PLUGINS_PROBE, state=_state(), resolved=True
-    )
+    run_dir = seed_run(tmp_path, state=_state(), resolved=True)
     _spawn_ready(run_dir)
-    coordinator = coordinator_for(run_dir)
+    coordinator = coordinator_for(run_dir, extra_params={"skip_domains": ()})
     try:
-        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        tasks = handlers.plan_tasks(
+            _planning_context(coordinator, phase=pm.DOMAIN_SERVING)
+        )
         assert [task.kind for task in tasks] == ["domain.spawn"]
 
         launch = _FakeLaunch(pid=424242)
@@ -181,9 +179,15 @@ def test_spawn_launches_exactly_the_registered_invocation(
         assert spawn_result.ok, spawn_result.error
         assert len(launch.calls) == 1
         brief_path = _workspace(run_dir) / domain_exec.BRIEF_FILE_NAME
-        # 与 resolve_invocation 同源对账：占位替换外一字不差（黑盒边界）
+        # 与 resolve_invocation 同源对账：占位替换外一字不差（黑盒边界）——
+        # 模板来自登记表（serving 条目），spawn 侧替换 {python}/{brief}
+        from msagent.tuner_orchestrator.domains.registry import builtin_registry
+
+        template = builtin_registry().entry_for("serving").invocation
         assert launch.calls[0]["argv"] == domain_exec.resolve_invocation(
-            PLUGINS_PROBE["serving"]["invocation"], brief_path
+            template,
+            brief_path,
+            python_executable=sys.executable,
         )
     finally:
         coordinator.close()
@@ -275,50 +279,29 @@ def test_proposal_vocabulary_rejects_self_promotion_and_measurement_faces(
     assert "词表" in text
 
 
-def test_registry_entry_vocabulary_is_closed_and_grants_nothing(
-    tmp_path: Path,
-) -> None:
-    """注册面：条目词表封闭、fail-closed 不静默降级；且 v1 词表内没有任何
-    能表达授权的键——晋升/归档不是配置面，是 schema 变更（显式契约面）。"""
-    valid = {
-        "serving": {
-            "entry": "probe-agent",
-            "invocation": ["probe", "--brief", "{brief}"],
-            "form": "propositional",
-            "lease_window_s_default": 3600,
-            # 发车闸下限 MIN_RUN_WINDOW_FLOOR_S=600——可支配余量小于它
-            # 不发车保收尾窗；取个合法值而非下限本身
-            "min_run_window_s": 1200,
-        }
-    }
-    registry_path(tmp_path).write_text(json.dumps(valid), encoding="utf-8")
-    registry, errors = load_domain_plugins(tmp_path)
-    assert errors == []
-    assert registry is not None and registry.slots_in_order() == ("serving",)
+def test_builtin_table_grants_nothing() -> None:
+    """登记面（代码内置时代）：登记表条目键面没有任何能表达授权的键——
+    晋升/归档不是配置面，是 schema 变更（显式契约面）。模板占位符封闭
+    （{brief}/{run_root}/{python} 之外不认）；机器绝对路径不得出现在模板里。"""
+    from msagent.tuner_orchestrator.domains.registry import (
+        _TEMPLATE_PLACEHOLDERS,
+        builtin_registry,
+    )
 
-    poisoned = {
-        "serving": dict(
-            valid["serving"],
-            action_family="promotion",
-            tools=["emit_intent"],
-            mcp_servers=["spine-internal"],
-        )
-    }
-    registry_path(tmp_path).write_text(json.dumps(poisoned), encoding="utf-8")
-    degraded, errors2 = load_domain_plugins(tmp_path)
-    assert degraded is None  # fail-closed：不静默降级为「无域」
-    named = {error.field for error in errors2 if "词表" in error.message}
-    assert {
-        "serving.action_family",
-        "serving.tools",
-        "serving.mcp_servers",
-    } <= named
+    for slot, payload in BUILTIN_AGENTS.items():
+        assert not [key for key in payload if _AUTHORITY_KEY_RE.search(key)], slot
+        for arg in payload["invocation"]:
+            import re as _re
 
-    # v1 词表内无授权键：任何「行动族/工具面/审批」键在装载期即具名拒
-    assert not [key for key in _ENTRY_KEYS if _AUTHORITY_KEY_RE.search(key)]
+            placeholders = set(_re.findall(r"\{[a-z_]+\}", arg))
+            assert placeholders <= _TEMPLATE_PLACEHOLDERS, (slot, arg)
+            # 模板不允许机器绝对路径（方案 §3.1：路径差异交给装机环节）
+            assert not _re.search(r"(?<!\{)/[A-Za-z]", arg), (slot, arg)
 
-
-# ------------------------------------------------- 防线三：测量只在脊柱
+    # 全量装配过开发期断言；登记面恒有 kernel（主流程）与已接入域
+    registry = builtin_registry()
+    assert registry.entry_for("kernel") is not None
+    assert registry.slots_in_order() == ("serving",)
 
 
 def test_adjudication_has_no_claim_channel_and_verdicts_ignore_claims() -> None:

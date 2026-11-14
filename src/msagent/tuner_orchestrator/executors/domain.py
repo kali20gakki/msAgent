@@ -69,6 +69,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -79,6 +80,7 @@ from msagent.tuner_orchestrator.domains.handoff import validate_domain_brief
 from msagent.tuner_orchestrator.domains.registry import (
     BRIEF_PLACEHOLDER,
     DEFAULT_MIN_RUN_WINDOW_S,
+    PYTHON_PLACEHOLDER,
 )
 from msagent.tuner_orchestrator.domains.result import load_result_proposals
 from msagent.tuner_orchestrator.domains.verify import verify_domain_result
@@ -166,21 +168,26 @@ def register(registry: Any, deps: ExecutorDeps) -> None:
 
 
 def resolve_invocation(
-    invocation: Sequence[str], brief_path: Path, *, run_root: Path | None = None
+    invocation: Sequence[str],
+    brief_path: Path,
+    *,
+    run_root: Path | None = None,
+    python_executable: str | None = None,
 ) -> list[str]:
-    """把 argv 模板的 ``{brief}``／``{run_root}`` 占位替换成落盘路径。
+    """把 argv 模板的 ``{brief}``／``{run_root}``／``{python}`` 占位替换掉。
 
-    入：``invocation`` 注册件的 argv 模板、``brief_path`` 本次落盘的绝对
-    路径、``run_root`` run 目录绝对路径（模板带 ``{run_root}`` 占位时必给）。
-    出：可执行 argv。``{brief}`` 占位不在场（注册件装载时已拒、此处兜底）抛
-    :class:`ValueError`——插件收不到委任状＝调起即白跑，装配期拦；
-    ``{run_root}`` 占位在场而 ``run_root`` 未给同样抛（缺参＝调起即白跑）。
+    入：``invocation`` 登记表的 argv 模板、``brief_path`` 本次落盘的绝对
+    路径、``run_root`` run 目录绝对路径（模板带 ``{run_root}`` 占位时必给）、
+    ``python_executable`` 解释器路径（模板带 ``{python}`` 占位时必给——
+    调用方传 ``sys.executable`` 保证 agent 子进程与编排器同 venv 同 import 面）。
+    出：可执行 argv。占位在场而替换值缺席抛 :class:`ValueError`（缺参＝
+    调起即白跑，装配期拦）；``{brief}`` 缺席同样抛（唯一交付物）。
     """
     argv = [str(a) for a in invocation]
     if not any(BRIEF_PLACEHOLDER in a for a in argv):
         raise ValueError(
             f"invocation 缺少 {BRIEF_PLACEHOLDER} 占位——brief 是唯一交付物，"
-            "插件收不到委任状＝调起即白跑（注册件装载时已拦，此处兜底）"
+            "插件收不到委任状＝调起即白跑（登记表装配时已拦，此处兜底）"
         )
     if any(RUN_ROOT_PLACEHOLDER in a for a in argv):
         if run_root is None:
@@ -189,6 +196,13 @@ def resolve_invocation(
                 "——核对派发面后重派"
             )
         argv = [a.replace(RUN_ROOT_PLACEHOLDER, str(run_root)) for a in argv]
+    if any(PYTHON_PLACEHOLDER in a for a in argv):
+        if python_executable is None:
+            raise ValueError(
+                f"invocation 带 {PYTHON_PLACEHOLDER} 占位但没有解释器可替换"
+                "——核对派发面后重派"
+            )
+        argv = [a.replace(PYTHON_PLACEHOLDER, python_executable) for a in argv]
     return [a.replace(BRIEF_PLACEHOLDER, str(brief_path)) for a in argv]
 
 
@@ -649,7 +663,12 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         (workspace / sub).mkdir(parents=True, exist_ok=True)
 
     try:
-        argv = resolve_invocation(invocation, brief_path, run_root=Path(deps.run_dir))
+        argv = resolve_invocation(
+            invocation,
+            brief_path,
+            run_root=Path(deps.run_dir),
+            python_executable=sys.executable,
+        )
     except ValueError as exc:
         return failed(str(exc) + "——核对注册件 invocation", ERROR_CONTRACT)
 

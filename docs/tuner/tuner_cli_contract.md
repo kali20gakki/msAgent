@@ -1,131 +1,131 @@
 # tuner CLI 契约（对外接口档）
 
-> **面向对象**：把 tuner 编排器接进自己工作台的调用方（Claude 插件、
-> 监控壳、脚本）——命令怎么调、输出怎么读、纪律是什么。
-> **定位**：CLI 即契约——动词语义是编排器侧的地盘，本档是两家的边界碑；
-> 契约面（词表／JSON 形状／退出码）变更＝版本化呈调用方，不搞静默漂移。
-> **配套**：`domain_agent_io_contract.md`（域代理 I/O 契约）、
-> `domain_plugin_guide.md`（域插件接入实操）。
+> **给谁看**：要把 tuner 编排器接进自己工具的调用方——Claude 插件、监控
+> 面板、脚本作者。
+> **这份档管什么**：命令怎么调、输出怎么读、有哪些必须遵守的纪律。命令的
+> 含义和参数细节以 `tuner_cli_reference.md`（参考篇）为准；**本篇钉住的是
+> 接口约定本身**——哪些命令存在、JSON 长什么样、退出码什么意思。改任何
+> 一项都要提前通知调用方（见 §7），不能悄悄改。
+> **配套**：`domain_agent_io_contract.md`（域 agent 的输入输出约定）、
+> `domain_plugin_guide.md`（域 agent 接入实操）。
 
 ---
 
-## 1. 词表：14 动词
+## 1. 命令总表（14 个）
 
-| 动词 | 干什么 | `--json` | 退出码 |
+统一形态：`python run.py tuner <动词> …`（装了包的环境 `msagent tuner …` 等价）。
+退出码总纲：**0＝成功或预期停下；1＝失败或阻塞；2＝命令写错**。
+
+| 动词 | 干什么 | 有 `--json` | 退出码细则 |
 |---|---|---|---|
-| `run` | 发新车 | ✓（RunOutcome／SpawnInfo） | 0＝closed·handoff·paused；1＝其余；2＝用法错 |
-| `resume` | 续跑/解阻塞/接管交接 | ✓（同上） | 同上 |
-| `status` | 状态快照（含最后事件序号） | ✓ | 0／1（不是 run 目录） |
-| `events` | 事件流（`--since` 游标快照） | ✓（逐行） | 0 |
-| `follow` | 终端实时进度视图（相位/baseline 读数/profiling/kernel agent 内环工作流/决策路由） | —（终端渲染，无 JSON 形） | 0；Ctrl-C＝自起模式转发 SIGTERM（run 走停泊）、观察模式只退观察 |
-| `report` | 人读报告（终报优先） | ✓（路径＋正文） | 0／1（无报告） |
-| `replay` | 历史判定离线重算 | ✓ | 0 |
-| `handoff-prompt` | 当前交接提示词/状态投影 | ✓（投影） | 0 |
-| `code-id` | 装好的代码身份 | ✓ | 0／1（--expect 未中） |
-| `approve` | 人面审批回填 | ✓ | 0／1（不在待决清单） |
-| `pause` | 优雅停泊（tick 边界生效） | ✓ | 0／1（无活进程） |
-| `stop` | 硬停机闸（立即终止） | ✓ | 0／1（未能确认退出） |
-| `retest` | BLOCKED_ENV 两侧同窗重测 | ✓（报告 dict） | 0／1（拒收） |
-| `retire` | 退役清理（账内撤销、账外报告） | ✓（报告 dict＋概览布尔） | 0＝树面全收口且产物面无未竟；1＝需人裁决 |
+| `run` | 启动新任务 | ✓ | 0＝正常结束／等 AI 接管／人工暂停；1＝失败或阻塞；2＝用法错 |
+| `resume` | 继续跑（恢复／解除阻塞／交接后续跑） | ✓ | 同上 |
+| `status` | 状态快照（含最新事件序号） | ✓ | 0；1＝目录不存在或不是 run 目录 |
+| `events` | 事件流水账（书签式续看） | ✓（逐行） | 0；1＝目录不对 |
+| `follow` | 终端实时进度画面 | 无（纯人看） | 0 |
+| `report` | 看报告（结束总结优先） | ✓ | 0；1＝还没有任何报告 |
+| `replay` | 离线复核历史决策 | ✓ | 0＝全部一致；**1＝有判定不一致** |
+| `handoff-prompt` | 交接提示词／状态投影 | ✓ | 0；1＝没有 run 记录；2＝阶段名写错 |
+| `code-id` | 查实际安装的代码身份 | ✓ | 0；1＝`--expect` 有未命中 |
+| `approve` | 审批回填 | ✓ | 0；1＝审批编号不在待决清单 |
+| `pause` | 优雅暂停 | ✓ | 0；1＝没有活进程 |
+| `stop` | 硬停 | ✓ | 0；1＝没能确认进程已退出 |
+| `retest` | 环境类阻塞的两侧重测 | ✓ | 0；1＝不满足重测条件 |
+| `retire` | 退役清理 | ✓ | 0＝清干净；1＝有需要人裁决的残留；活 run 直接拒 |
 
-**退出码总纲**：0＝成功／预期停泊；1＝失败或阻塞；2＝用法错误。
-
-### 1.1 follow 用法
+## 2. follow（实时进度画面）
 
 ```bash
-# 纯观察（挂一个已在跑的 run——demo/盯守主力形态）
+# 纯观察（挂一个已经在跑的 run——看进度主力形态）
 python run.py tuner follow <run_dir> --observe-only
 
-# 自起模式（本工具拉起子进程跑 run，Ctrl-C 转发停泊）
+# 自起模式（本命令拉起子进程跑 run；Ctrl-C＝把 run 优雅停住）
 python run.py tuner follow <run_dir> -- --model X --config e2e_config.yaml --budget-minutes 240
 ```
 
-**事件消费词表**（follow 的解析层吃的事件面——也是「哪些事件/字段是进展信号」
-的契约附录，`monitor.py` 消费面与本表逐条对账）：
+follow 画面消费的事件（这也是「哪些事件是进展信号」的官方清单——外接监控
+面板照这张表对）：
 
-| 事件类型 | 进展语义 | 关键字段 |
+| 事件类型 | 意思 | 关键字段 |
 |---|---|---|
-| `phase_decision` | 相位切换/决策路由（去哪、为什么） | `payload.target`／`payload.reason` |
-| `agent_invoked` / `agent_finished` | 内层 agent 会话起止（老弧三角色粗粒度） | `payload.role`／`payload.turns` |
-| `kernel_brief_materialized` | KERNEL 槽位入口件物化（工作区定位锚） | `payload.path`（brief 件路径，工作区取其父）／`payload.invocation_no`／`payload.entry` |
-| `kernel_result_materialized` | impl A 出口 adapter 物化 | `payload.status` |
-| `kernel_impl_notice` | ⚠ 冻结 internal 面进场（新 run 出现＝配置异常） | `payload.impl` |
-| `run_stopped` / `service_released` | 终态/服务回收 | `payload.reason` |
-| `op_baseline_result` / `op_decision` | 算子弧读数/判定（impl A 内环） | payload 读数字段 |
+| `phase_decision` | 换阶段了／为什么这么走 | `payload.target`（去哪）、`payload.reason`（为什么） |
+| `agent_invoked` / `agent_finished` | 一次 AI 会话的开始／结束 | `payload.role`、`payload.turns` |
+| `kernel_brief_materialized` | kernel agent 的任务书已生成（工作区定位锚） | `payload.path`（任务书路径，工作区取它的父目录） |
+| `kernel_result_materialized` | kernel 内置实现交卷 | `payload.status` |
+| `kernel_impl_notice` | ⚠ 出现冻结的旧实现（新 run 里见到＝配置异常） | `payload.impl` |
+| `run_stopped` / `service_released` | 结束原因／服务已回收 | `payload.reason` |
+| `op_baseline_result` / `op_decision` | 算子级读数／判定 | 读数字段 |
 
-**kernel agent 内环工作流面**（impl=agent 细粒度，按文件存在性自适应、零实现
-分支）：`<workspace>/evidence/tests/*/validation.json`（baseline/candidate 逐段
-测量：`ok`／`kernel_avg_us`／`precision_pass`）＋`evidence/selection.json`
-（`best_label`／`consecutive_no_gain`）＋`evidence/tests/*/stop-verdict.json`
-（`action`）＋`agent-sdk/invocations/*/events.jsonl`（SDK 会话逐工具：`type`=
-`tool_request` 族、`value.name`=工具名）。全部是 agent 自己落盘的对外可见件，
-follow 不进任何内存态（黑盒不可见纪律）。
+kernel agent 工作面板的数据源（按文件是否存在自适应）：工作区里
+`evidence/tests/*/validation.json`（逐个候选的测量结果）、`evidence/selection.json`
+（选了谁、连续几轮没收益）、`agent-sdk/invocations/*/events.jsonl`（AI 会话
+每次工具调用的记录）。**全部是 agent 自己落盘的文件**——follow 只读不动，
+不碰任何内存状态。
 
-## 2. 机器可读出口（`--json`）
+## 3. JSON 输出形状（写类命令）
 
-一律 `print` 纯 JSON、不经渲染器；写类动词的形状：
+`--json` 输出纯 JSON 文本、没有任何装饰（程序可以直接解析）。
 
-- **run/resume（前台）**：`{run_dir, phase, round_no, ticks, stop_reason,
-  detail, handoff_phase?, blocked_reason?}`（`?`＝在场才带）。
-- **run/resume（`--detach`）**：`{spawned: true, run_dir, pid, log_path,
-  started_at, argv, next_steps[]}`。
-- **approve**：`{approval_id, decision, remaining[]}`；不在待决清单＝
-  `{error, pending[]}`＋exit 1。
-- **pause**：`{requested: true, pid}`／`{error, stop_reason}`。
-- **stop**：`{terminated: bool, pid, grace_seconds}`。
-- **retest/retire**：报告 dict 原样（retest：ok/reason/invalidated/
-  routed_to…；retire 另带 `trees_ok`／`artifacts_ok` 概览布尔，与退出码
-  判定同源）。
+- **run/resume（前台跑完）**：`{run_dir, phase, round_no, ticks, stop_reason, detail}`，
+  交接时多一个 `handoff_phase`，阻塞时多一个 `blocked_reason`；
+- **run/resume（`--detach` 后台起跑）**：`{spawned: true, run_dir, pid, log_path,
+  started_at, argv, next_steps[]}`（进程已起、立即返回）；
+- **approve**：`{approval_id, decision, remaining[]}`；编号不在待决清单时
+  `{error, pending[]}`＋退出码 1；
+- **pause**：成功 `{requested: true, pid}`；失败 `{error, stop_reason}`；
+- **stop**：`{terminated, pid, grace_seconds}`；
+- **retest／retire**：完整报告原样输出（retest：作废了多少条记录、路由到
+  哪个阶段；retire 另带 `trees_ok`／`artifacts_ok` 两个总括布尔，和退出码
+  同源）。
 
-## 3. `--detach`（脱管起跑）
+## 4. `--detach`（转后台）
 
-- 只挂 **run/resume**；与 `--dry-run` 互斥（用法错误 exit 2）。
-- 子进程跑**现行前台路径零改**：同一子命令＋全部旗标（剥 `--detach`）＋
-  `--run-dir <解析后的绝对路径>`；`--runs-root`／`--json` 不进子进程。
-- 父侧起跑前 fail-fast：目录非空拒（run）／**活进程探活拒**（resume——
-  双驱动写同一控制态＝双派发风险）；`run.pid`＋`run.proc.json`＋
-  `logs/run.log` 自动落盘。
-- 平台差异（POSIX `start_new_session`／Windows detached）由起跑器处理。
+- 只对 **run／resume** 有效；和 `--dry-run` 互斥（预览是前台的事）；
+- 命令立即返回，任务转给后台子进程跑（和前台跑的是同一条代码路径）；
+  `run.pid`、`run.proc.json`、`logs/run.log` 自动落盘；
+- 起跑前先检查：run 是「目录已非空」（run）或「还有活进程」（resume）就
+  拒绝——防止两个进程同时驱动一个 run；
+- 后台起来后，进度一律用 `status`／`events` 轮询看。
 
-## 4. 用法钉（插件提示词必须教的纪律）
+## 5. 使用纪律（外接工具必须遵守的六条）
 
-1. **launch/resume 一律 `--detach`**——前台驱动是小时级循环，工具调用会
-   挂到超时；起跑后用 status／events 轮询。
-2. **events 禁 `--follow`**（阻塞流永不自止）——轮询形态＝
-   `--since <last_seq> --limit N`，游标从 status／上一轮 events 的最大
-   seq 取。
-3. **approve 的决定必须由人给出**——工具/命令只是回填入口，不代行审批。
-4. **pause vs stop 不混用**：pause＝tick 边界优雅停泊（tick 可为分钟到
-   小时级）；stop＝硬停机闸（截断在跑任务，善后归下次 resume 校准）。
-5. **装→验→起三步分开**：launch 前先跑
-   `msagent tuner code-id --expect <锚文本>` 验「装进去的是什么」，
-   再发车。
-6. **插件面必须显式给 `--run-dir` 或 `--runs-root` 之一**——会话 cwd 与
-   run 区没有天然绑定（机器不强制，插件侧纪律）。
+1. **启动和续跑一律加 `--detach`**——前台跑是小时级的，工具调用会挂到
+   超时。起跑后用 `status`／`events` 轮询进度；
+2. **`events` 别用 `--follow`**（它永不自动结束，程序会卡死）。程序化看进度
+   的正确姿势：`status` 拿最新序号 → `events --since <序号> --limit N`，
+   下一轮把序号前移；
+3. **`approve` 的同意/拒绝必须由人决定**——命令只是把人的决定写回去的
+   入口，AI 不得代替人做决定；
+4. **`pause` 和 `stop` 别混用**：pause 等当前工作干完再停（可能等几分钟到
+   几小时）；stop 立即杀（善后下次续跑时自动处理）；
+5. **装完代码先验证再启动**：发车前先
+   `python run.py tuner code-id --expect <新代码的标志性文本> --json`，
+   确认装的是你以为的那份；
+6. **外部环境没有「当前目录」概念**——插件/脚本里必须显式给 `--run-dir`
+   或 `--runs-root` 之一，别依赖运行目录碰巧在 run 区。
 
-## 5. 最小联调配方（Bash 全链）
+## 6. 最小联调全链（脚本可直接抄）
 
 ```bash
-# ① 验装（锚文本＝预期码面的标志性字符串）
-msagent tuner code-id --expect "E_PRIME_REPROFILE" --json
+# ① 验装（标志性文本＝预期新版本的代码片段）
+python run.py tuner code-id --expect "E_PRIME_REPROFILE" --json
 
-# ② 脱管发车（run 区根显式给）
-msagent tuner run --model Qwen3-30B-A3B \
+# ② 后台发车（run 区根目录显式给）
+python run.py tuner run --model Qwen3-30B-A3B \
   --runs-root /data1/xm/orch-smoke --detach --json
 
-# ③ 轮询到停泊（seq 游标逐轮前移）
-msagent tuner status <run_dir> --json
-msagent tuner events <run_dir> --since 0 --limit 50 --json
+# ③ 轮询到停（每轮把 --since 的序号前移）
+python run.py tuner status <run_dir> --json
+python run.py tuner events <run_dir> --since 0 --limit 50 --json
 
 # ④ 收卷
-msagent tuner report <run_dir> --json
+python run.py tuner report <run_dir> --json
 ```
 
-## 6. 变更纪律
+## 7. 变更纪律（我们怎么对待这份契约）
 
-- 契约面＝词表／JSON 形状／退出码。改任何一项＝**版本化呈调用方**
-  （本档更版＋变更说明），不搞静默漂移。
-- 加旗标（非契约面的宽松化，如新增可选参数）不构成更版；改语义、
-  改形状、改退出码构成。
-- 上游语义单源在 `cli.py` 与本档——监控壳 skill 的命令教学以本档为准
-  （修订批候排）。
+- 契约面＝**命令清单／JSON 形状／退出码**。改任何一项＝先更版本号、写变更
+  说明通知调用方，再动代码；
+- 只加新的可选参数（不动现有命令的含义和输出）不算破坏性变更；
+- 参考篇（`tuner_cli_reference.md`）与本篇同源：改接口时两份一起改、和代码
+  同一个提交，不留漂移窗口。

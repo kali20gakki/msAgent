@@ -54,6 +54,9 @@ PREFLIGHT_BASE = {
     "intent_mode": "full_loop",
     # PF-9 的输入：各用例若要验别的门禁，这项须预置为通过
     "torch_npu_available": True,
+    # PF-10 的输入：env.versions 链尾任务产物在场（各用例若要验「任务还没
+    # 跑完」的瞬态停留，可覆盖为 False）
+    "versions_snapshot_present": True,
 }
 
 BASELINE_DONE = {

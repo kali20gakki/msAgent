@@ -517,6 +517,37 @@ def _baseline_metric_lines(baseline: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _domain_skip_lines(run_dir: Path) -> list[str]:
+    """终报跳过名单段：读事件流里的 ``domain_agent_skipped``（发车时刻逐名
+    落账）——零事件＝段整体缺席（全跑/老 run，无话不说）。"""
+    skipped: list[str] = []
+    events_path = run_dir / "events" / "events.jsonl"
+    try:
+        with events_path.open(encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if (
+                    isinstance(record, dict)
+                    and record.get("type") == "domain_agent_skipped"
+                ):
+                    slot = str((record.get("payload") or {}).get("slot") or "")
+                    if slot and slot not in skipped:
+                        skipped.append(slot)
+    except OSError:
+        return []
+    if not skipped:
+        return []
+    return [
+        "",
+        "## 域 agent 跳过名单",
+        "",
+        f"- 用户指定跳过：{', '.join(skipped)}",
+    ]
+
+
 def _non_operator_lines(hotspots: list[tuple[int, dict[str, Any]]]) -> list[str]:
     """入：``hotspots`` 各轮候选池（轮号升序）。出：N 路径告知段。
 
@@ -754,6 +785,8 @@ def write_final_report(
         # 不静默缺——「查过、没有」与「没这回事」在读者眼里是两回事。
         lines += _non_operator_lines(hotspots)
         lines += _caveat_lines(baseline, hotspots)
+
+        lines += _domain_skip_lines(run_dir)
 
         lines += ["", "## 产物索引", ""]
         if baseline is not None:

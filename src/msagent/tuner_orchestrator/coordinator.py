@@ -1526,14 +1526,56 @@ class Coordinator:
     # ------------------------------------------- 域子状态机（SB2 ⑧：op 版镜像）
 
     def _domain_registry(self) -> tuple[Any, list[Any]]:
-        """出：``(注册面, 错误清单)``——load_domain_plugins 直读。
+        """出：``(登记表面, 错误清单)``——代码内置登记表直读（错误恒空）。
 
-        每调用重读不缓存：注册件是操作者面，改盘即改行为，脊柱不该把它冻进
-        内存（spawn 侧与谓词侧读同一份事实的纪律在此兑现）。
+        跳过名单＝run 的 intent.skip_domains（launch 时 --skip-domains 核验后
+        入库、resume 自动沿用）。键缺席（老 run）＝None＝全跳过——改造前启动
+        的 run 本来就没有外部 agent 阶段，行为不变。
         """
         from msagent.tuner_orchestrator.domains import registry as dreg
 
-        return dreg.load_domain_plugins(self.run_dir)
+        skip = self._skip_domains()
+        if skip is None:
+            return dreg.DomainRegistry(entries={}), []
+        return dreg.builtin_registry(skip=skip), []
+
+    def _skip_domains(self) -> frozenset[str] | None:
+        """出：本 run 的域 agent 跳过名单；**键缺席（老 run）＝None＝全跳过**
+        ——改造前启动的 run 本来就没有外部 agent 阶段，升级后续跑行为不变；
+        在场（新 run，launch 时经 _expand_intent 恒注入）＝名单集（空集＝全跑）。"""
+        raw = self.params.get("skip_domains")
+        if raw is None:
+            return None
+        if isinstance(raw, (list, tuple)):
+            return frozenset(str(name) for name in raw)
+        return frozenset()
+
+    def _kernel_brief_missing(self) -> bool:
+        """出：本次 KERNEL 调用（macro_cycle×invocation_no 键控）的
+        kernel_brief.json 是否缺席——unblock 补 fire 入口钩的幂等条件。"""
+        if not self._kernel_impl_is_agent():
+            return False
+        from msagent.tuner_orchestrator.domains import brief as dbrief
+
+        invocation_no = self._slot_invocation_count(pm.KERNEL_SLOT_KEY)
+        workspace = dbrief.kernel_round_dir(
+            self.run_dir, self.machine.state.macro_cycle, invocation_no
+        )
+        return not (workspace / "kernel_brief.json").is_file()
+
+    def _emit_domain_skip_event(self) -> None:
+        """跳过有据可查：新 run 发车时刻逐名落 ``domain_agent_skipped`` 事件
+        （名单非空才有事件；reason 恒＝用户指定）。老 run（键缺席）零事件。"""
+        skip = self._skip_domains()
+        if skip is None:
+            return  # 老 run：名单键不在＝无事件（本来就没有外部 agent 阶段）
+        for name in sorted(skip):
+            self.store.append_event(
+                "domain_agent_skipped",
+                {"slot": name, "reason": "user_specified"},
+                phase=pm.INIT,
+                round_no=1,
+            )
 
     def _kernel_impl_is_agent(self) -> bool:
         """出：KERNEL 槧位注册件是否选了 impl=agent（缺注册件/不合法/缺省
@@ -1545,17 +1587,18 @@ class Coordinator:
         return entry is not None and entry.impl == "agent"
 
     def _domain_routing_keys(self) -> dict[str, Any] | None:
-        """出：G_PLAN/DECIDE 的域接手路由三键；注册件缺席＝None（不注入）。
-
-        在场不合法＝errors 非空＋active 假——谓词侧 BLOCKED_DOMAIN_REGISTRY
-        停车（fail-closed：接入意图在场而接入不了，静默忽略比停车贵）。
+        """出：G_PLAN/DECIDE 的域接手路由三键；登记表空（全跳过/老 run）＝
+        None（不注入）。登记表是代码内置面，「不合法」形态在开发期断言已灭，
+        errors 恒空——谓词侧 BLOCKED_DOMAIN_REGISTRY 分支随之退役。
         """
         registry, errors = self._domain_registry()
         if registry is None and not errors:
             return None
+        if not registry.is_active:
+            return None
         return {
-            "domain_registry_active": registry is not None and registry.is_active,
-            "domain_registry_errors": [str(e) for e in errors],
+            "domain_registry_active": True,
+            "domain_registry_errors": [],
             "domain_next_phase": self._domain_next_phase(registry),
         }
 
@@ -1607,9 +1650,17 @@ class Coordinator:
         target = entry.get("to")
         if not isinstance(target, str):
             return None
+        source = str(entry.get("from") or "")
+        if source == pm.BLOCKED:
+            # 解除（unblock）恒回到 blocked_from 记的那个相位（machine.unblock
+            # 的 target 单源），从未代表「跨外层进某槧位」的新调起——它是
+            # 恢复进 BLOCKED 前正在进行的那次调用，不是第二次。不排除会把
+            # BLOCKED→域相位／BLOCKED→KERNEL 内层都误计成新调起（005059
+            # 真机实锤：needs_input 停车解除后 invocation_no 被多算一次，
+            # brief 写进了错的工作区）。
+            return None
         if pm.is_domain_phase(target):
             return pm.domain_slot_of(target)
-        source = str(entry.get("from") or "")
         if (
             target == pm.E_PRIME_REPROFILE
             and source == pm.E_PRIME_REPROFILE
@@ -3397,6 +3448,19 @@ class Coordinator:
                 phase=self.machine.phase,
                 round_no=self.machine.round_no,
             )
+        # 解除后回到 KERNEL 内层相位（如 BLOCKED→E′ 的 needs_input 恢复）＝
+        # 该次 KERNEL 调用的接口件必须在场——入口钩在此补 fire：unblock 是
+        # advance 直调（11-08 粘性地雷修复只补了持久化面），不经过
+        # _apply_decision 的钩段。**停车路径的 from 本身就是 KERNEL 内层**
+        # （needs_input 从 E′ 进 BLOCKED），_apply_decision 的「from outer≠
+        # KERNEL」条件在解除边上语义不适用，这里的判据＝目标在 KERNEL 外层
+        # ＋本次调用的 brief 缺席（在场＝装配已成功过，不覆盖写保 entry
+        # 形态不被 BLOCKED 来源改判 reloop）。
+        if (
+            pm.outer_of(self.machine.phase) == pm.KERNEL
+            and self._kernel_brief_missing()
+        ):
+            self._materialize_kernel_brief_at_entry(pm.BLOCKED)
         self._persist_phase_state()  # noqa: SLF001 - 本方法就是它的公开薄壳
 
     def retest(self, *, authority: str = "user") -> dict[str, Any]:
@@ -4637,6 +4701,7 @@ class Coordinator:
                 budget_minutes=self.params.get("budget_minutes"),
             )
             self._write_intent()
+            self._emit_domain_skip_event()
             return pm.PhaseState(phase=pm.INIT, round_no=1)
 
         snapshot = self._read_phase_snapshot()

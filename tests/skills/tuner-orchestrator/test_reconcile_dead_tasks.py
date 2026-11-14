@@ -109,3 +109,24 @@ def test_pid_lease_row_keeps_its_own_death_rule(tmp_path: Path) -> None:
     reconciler2 = Reconciler(run_dir / "second", dead, enable_health_sampling=False)
     report2 = reconciler2.run()
     assert "r001-profile.parse-0001" in report2.failed_tasks
+
+
+def test_lease_handle_row_is_reaped_by_age(tmp_path: Path) -> None:
+    """第三形态（005059 run 062749 实锤）：lease-XXXX 租约句柄形——进程内
+    ResourceManager 的内存租约随协调器死亡蒸发，DB 行成幽灵（查表查不到持者）。
+    按 TTL 兜底判死；新鲜行不误杀。"""
+    from datetime import datetime, timedelta, timezone as _tz
+
+    run_dir = _run_dir(tmp_path)
+    stale = (
+        datetime.now(_tz.utc) - timedelta(seconds=INPROCESS_TASK_TTL_SEC + 120)
+    ).isoformat()
+    store = _store_with_task(run_dir, lease_id="lease-0002", started_at=stale)
+    report = Reconciler(run_dir, store, enable_health_sampling=False).run()
+    assert "r001-profile.parse-0001" in report.failed_tasks
+
+    fresh_run = _run_dir(tmp_path / "fresh")
+    fresh = datetime.now(_tz.utc).isoformat()
+    fresh_store = _store_with_task(fresh_run, lease_id="lease-0002", started_at=fresh)
+    report2 = Reconciler(fresh_run, fresh_store, enable_health_sampling=False).run()
+    assert report2.failed_tasks == []

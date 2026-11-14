@@ -62,10 +62,14 @@ def _sources(run_dir: Path | str, **overrides: Any) -> DomainBriefSources:
         round_no=3,
         resolved=_resolved(),
         env_versions={
-            "torch_npu": "2.5.1",
-            "vllm": "0.10.1",
-            "vllm-ascend": "0.10.1rc1",
-            "CANN": "8.2.RC1",
+            "captured_at": "2026-11-14T00:00:00+00:00",
+            "values": {
+                "torch_npu_version": "2.5.1",
+                "vllm_version": "0.10.1",
+                "vllm_ascend_version": "0.10.1rc1",
+                "cann_version": "8.2.RC1",
+            },
+            "unknown": [],
         },
         npu_type="Ascend910B4",
         baseline_metrics={"throughput_qps": 4012.3, "ttft_p99_ms": 214.5},

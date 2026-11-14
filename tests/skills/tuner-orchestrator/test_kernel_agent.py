@@ -18,82 +18,49 @@ from pathlib import Path
 from msagent.tuner_orchestrator.domains import kernel_slot
 from msagent.tuner_orchestrator.domains.brief import kernel_round_dir
 from msagent.tuner_orchestrator.domains.registry import (
-    DEFAULT_IMPL,
+    BUILTIN_AGENTS,
     IMPL_VALUES,
-    load_domain_plugins,
-    registry_path,
+    builtin_registry,
 )
 from msagent.tuner_orchestrator.phases import handlers
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases import predicates
 from test_kernel_slot import _RESOLVED, _apply, _coordinator_at, _seed_run
 
-_KERNEL_AGENT_ENTRY = {
-    "entry": "kernel-agent-probe",
-    "invocation": ["probe-runner", "--brief", "{brief}"],
-    "form": "propositional",
-    "impl": "agent",
-}
+
+# ---------------------------------------------------------------- 登记表
 
 
-# ---------------------------------------------------------------- 注册面
-
-
-def test_registry_accepts_kernel_slot_outside_the_chain(tmp_path: Path) -> None:
-    """kernel 槧位注册过词表门但不走链位门（它不是域链成员）。"""
-    registry_path(tmp_path).write_text(
-        json.dumps({"kernel": _KERNEL_AGENT_ENTRY}), encoding="utf-8"
-    )
-    registry, errors = load_domain_plugins(tmp_path)
-    assert errors == []
-    assert registry is not None
+def test_builtin_table_kernel_entry_is_the_agent_impl() -> None:
+    """登记表 kernel 条目＝外部 agent 形态（模板占位符三件齐全、impl=agent）；
+    kernel 不是链成员（链序只含域槧位）。"""
+    registry = builtin_registry()
     entry = registry.entry_for("kernel")
     assert entry is not None
     assert entry.impl == "agent"
-    assert entry.slot not in registry.slots_in_order()  # 链序只含域槧位
+    assert "{python}" in entry.invocation[0]
+    assert any("{brief}" in a for a in entry.invocation)
+    assert any("{run_root}" in a for a in entry.invocation)
+    assert entry.slot not in registry.slots_in_order()
 
 
-def test_registry_impl_defaults_to_internal(tmp_path: Path) -> None:
-    """缺 impl 键＝缺省 internal——老注册件（不带此键）零破坏。"""
-    entry_without_impl = {k: v for k, v in _KERNEL_AGENT_ENTRY.items() if k != "impl"}
-    registry_path(tmp_path).write_text(
-        json.dumps({"kernel": entry_without_impl}), encoding="utf-8"
-    )
-    registry, errors = load_domain_plugins(tmp_path)
-    assert errors == []
-    assert registry is not None
-    entry = registry.entry_for("kernel")
-    assert entry is not None and entry.impl == DEFAULT_IMPL == "internal"
-
-
-def test_registry_rejects_unknown_impl_value(tmp_path: Path) -> None:
-    """impl 词表封闭——表外值具名拒收（fail-closed）。"""
-    bad = dict(_KERNEL_AGENT_ENTRY, impl="leased_runner")
-    registry_path(tmp_path).write_text(
-        json.dumps({"kernel": bad}), encoding="utf-8"
-    )
-    registry, errors = load_domain_plugins(tmp_path)
-    assert registry is None
-    assert any("kernel.impl" in e.field for e in errors)
+def test_builtin_table_skip_list_filters_domains_not_kernel() -> None:
+    """跳过名单：指定域被滤除、kernel 不受影响；全跳＝空登记表。"""
+    registry = builtin_registry(skip={"serving"})
+    assert registry.entry_for("serving") is None
+    assert registry.entry_for("kernel") is not None
     assert list(IMPL_VALUES) == ["internal", "agent"]
+    assert "kernel" in BUILTIN_AGENTS
 
 
 # ---------------------------------------------------------------- 规划面
 
 
 def _enter_kernel_as_agent(tmp_path: Path, *, with_serving: bool = False):
-    """出：停于 E_PRIME_REPROFILE、注册 kernel impl=agent 的协调器
-    （已走一次 PROFILE→E_PRIME_REPROFILE 的真迁移，entry 钩已物化 brief）。"""
+    """出：停于 E_PRIME_REPROFILE 的协调器（登记表 kernel 条目缺省 impl=agent，
+    已走一次 PROFILE→E_PRIME_REPROFILE 的真迁移，entry 钩已物化 brief）。"""
     run_dir = _seed_run(tmp_path)
-    plugins = {"kernel": _KERNEL_AGENT_ENTRY}
-    if with_serving:
-        plugins["serving"] = {
-            "entry": "serving-stub",
-            "invocation": ["probe", "--brief", "{brief}"],
-            "form": "propositional",
-        }
-    registry_path(run_dir).write_text(json.dumps(plugins), encoding="utf-8")
-    coordinator = _coordinator_at(run_dir, pm.PROFILE)
+    coordinator = _coordinator_at(run_dir, pm.PROFILE, params={"skip_domains": ()})
     _apply(coordinator, pm.PROFILE, pm.E_PRIME_REPROFILE, pm.ExitReason.PROFILE_READY)
     assert coordinator.machine.phase == pm.E_PRIME_REPROFILE
     return coordinator, run_dir
@@ -110,9 +77,10 @@ def test_freeze_flags_kernel_impl_agent_and_reads_the_brief(tmp_path: Path) -> N
         coordinator.close()
 
 
-def test_impl_internal_is_the_default_zero_injection(tmp_path: Path) -> None:
-    """未注册 kernel（或注册但 impl=internal）：impl A 的判定不受扰动——
-    kernel_impl_agent=False，决策走原 _profile_decide 路径（画像交付件）。"""
+def test_old_run_without_skip_key_uses_the_internal_face(tmp_path: Path) -> None:
+    """老 run（skip_domains 键缺席＝全跳过）：登记表空、kernel 判 internal——
+    impl A 的判定不受扰动，决策走原 _profile_decide 路径（画像交付件）。
+    方案 §3.3：键缺席当作全部跳过，升级代码后续跑行为与改造前一致。"""
     run_dir = _seed_run(tmp_path)
     coordinator = _coordinator_at(run_dir, pm.PROFILE)
     try:
@@ -715,6 +683,185 @@ def test_frozen_internal_impl_announces_itself_on_kernel_entry(
     try:
         assert (
             coordinator.store.events(event_type="kernel_impl_notice") == []
+        )
+    finally:
+        coordinator.close()
+
+
+def test_env_versions_alias_maps_executor_key_names(tmp_path: Path) -> None:
+    """发现④半 B：env.versions 执行器写盘键名 cann_version 归一进 brief 的
+    schema 键名——机器自写快照（cann_version 形）与人工快照（cann 形）两侧
+    都过四键校验。"""
+    from msagent.tuner_orchestrator.domains import brief as dbrief
+
+    aliases = dbrief._VERSION_KEY_ALIASES  # noqa: SLF001 - 单源对账面
+    assert aliases["cann_version"] == "cann"
+    assert aliases["cann"] == "cann"
+    assert aliases["CANN"] == "cann"
+
+
+def test_preflight_gate_requires_the_versions_snapshot() -> None:
+    """发现④半 A：PF 门纳入 env.versions 完成态（PF-10）——快照缺席时
+    PREFLIGHT 不放行（handler 链尾任务有派发机会），在场才进 BASELINE。"""
+    base = {
+        "phase": "PREFLIGHT",
+        "intent_mode": "full_loop",
+        "profiler_enabled": True,
+        "torch_npu_available": True,
+        "dataset_present": True,
+        "resolved_present": True,
+        "preflight_checked": True,
+        "aisbench_env_ok": True,
+        "model_path_exists": True,
+        "tools_available": True,
+        "port_available": True,
+        "resolved_npu_devices": "4,5,6,7",
+        "resolved_has_serve_command": True,
+        "artifact_tamper": False,
+        "artifacts_unverified": [],
+        "env_blocking": None,
+    }
+    without = dict(base, versions_snapshot_present=False)
+    decision = predicates.decide_next_phase(without)
+    assert decision is None or decision.target != "BASELINE", (
+        "快照缺席＝不进 BASELINE（versions 任务将派发后重判）"
+    )
+
+    with_snapshot = dict(base, versions_snapshot_present=True)
+    decision2 = predicates.decide_next_phase(with_snapshot)
+    assert decision2 is not None
+    assert decision2.target == "BASELINE"
+    assert decision2.gate_results["PF-10"] is True
+
+    bypass = dict(base, versions_snapshot_present=False,
+                  external_deliverable_validated=True)
+    decision3 = predicates.decide_next_phase(bypass)
+    assert decision3 is not None and decision3.target == "F_DISTILL"
+
+
+def test_unblock_into_kernel_rematerializes_the_brief(tmp_path: Path) -> None:
+    """发现⑤：BLOCKED→KERNEL 的解除路径补 fire 入口钩——unblock 是 advance
+    直调（不经过 _apply_decision 的钩段），漏挂则 brief 不重物化、规划器
+    停摆（005059 run 074849 实锤：kernel_brief.json 缺席→3 tick 停滞）。"""
+    coordinator, run_dir = _enter_kernel_as_agent(tmp_path)
+    try:
+        # 交卷→needs_input 停车（BLOCKED）
+        workspace = kernel_round_dir(run_dir, 0, 1)
+        (workspace / kernel_slot.KERNEL_RESULT_NAME).write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.3",
+                    "brief_id": "brief-kernel-c0-r1",
+                    "status": "needs_input",
+                    "status_detail": "缺料",
+                    "identity_echo": {},
+                    "proposals": [],
+                    "claimed_summary": {},
+                    "provenance": {
+                        "agent": {"name": "a", "version": "0", "runtime": "t"},
+                        "timing": {"started": "t", "ended": "t",
+                                    "wall_clock_s": 1, "turns_used": 1},
+                        "budget_exhausted": False,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        _seed_kernel_task(coordinator, "domain.spawn", 1, "succeeded")
+        _seed_kernel_task(coordinator, "domain.collect", 1, "succeeded")
+        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        from msagent.tuner_orchestrator.phases.predicates import decide_next_phase
+
+        decision = decide_next_phase({**inputs, "phase": pm.E_PRIME_REPROFILE})
+        assert decision is not None and decision.target == pm.BLOCKED
+        from msagent.tuner_orchestrator.coordinator import TickOutcome
+
+        coordinator._apply_decision(  # noqa: SLF001 - 停车入 BLOCKED
+            TickOutcome(phase=pm.E_PRIME_REPROFILE, round_no=1),
+            decision,
+            pm.E_PRIME_REPROFILE,
+        )
+        assert coordinator.machine.phase == pm.BLOCKED
+
+        # 处置：移走旧卷→unblock——入口钩须在解除路径上重物化 brief
+        (workspace / kernel_slot.KERNEL_RESULT_NAME).unlink()
+        brief_path = workspace / "kernel_brief.json"
+        brief_path.unlink()
+
+        coordinator.unblock(detail="补料毕")
+
+        assert coordinator.machine.phase == pm.E_PRIME_REPROFILE
+        assert brief_path.is_file(), "解除路径补 fire 入口钩（brief 重物化）"
+        events = coordinator.store.events(event_type="kernel_brief_materialized")
+        # 解除是恢复同一次调用（非新调起）：invocation_no 两条事件都是 1——
+        # BLOCKED→E′ 的解除边本身不计入调起计数（_entry_slot_name 对
+        # source=BLOCKED 恒 None，否则会被误记成第 2 次调起、brief 写进
+        # 错的工作区，这正是本测试要钉死的回归）
+        assert [e["payload"]["invocation_no"] for e in events] == [1, 1]
+    finally:
+        coordinator.close()
+
+
+def test_unblock_not_into_kernel_does_not_materialize(tmp_path: Path) -> None:
+    """对照腿：解除回非 KERNEL 相位（如 OPERATOR_TUNING）不触发 brief 物化
+    ——钩条件＝「跨外层进 KERNEL」，老弧 unblock 零多余动作。"""
+    from msagent.tuner_orchestrator.phases import model as pm2
+
+    run_dir = _seed_run(tmp_path)
+    coordinator = _coordinator_at(
+        run_dir, pm.OPERATOR_TUNING, params={"skip_domains": None}
+    )
+    try:
+        coordinator.machine.advance(
+            __import__(
+                "msagent.tuner_orchestrator.phases.model", fromlist=["Decision"]
+            ).Decision(target=pm2.BLOCKED, reason="test_park")
+        )
+        assert coordinator.machine.phase == pm2.BLOCKED
+        coordinator.unblock(detail="test")
+        assert coordinator.machine.phase == pm2.OPERATOR_TUNING
+        assert (
+            coordinator.store.events(event_type="kernel_brief_materialized") == []
+        )
+    finally:
+        coordinator.close()
+
+
+def test_entry_slot_name_excludes_blocked_source_for_domain_and_kernel(
+    tmp_path: Path,
+) -> None:
+    """_entry_slot_name 对 source=BLOCKED 恒 None（通用修复，不止 kernel）：
+    解除（unblock）恒回到 blocked_from 记的那个相位，从未代表「跨外层进
+    某槧位」的新调起——域相位同样会撞这个坑（BLOCKED→DOMAIN_SERVING 的
+    解除边若被误计，域轮的 invocation_no/工作区路径会跟 kernel 同样错位）。
+    非 BLOCKED 来源的真实跨外层边不受影响（对照腿）。"""
+    run_dir = _seed_run(tmp_path)
+    coordinator = _coordinator_at(run_dir, pm.PROFILE, params={"skip_domains": ()})
+    try:
+        assert (
+            coordinator._entry_slot_name(  # noqa: SLF001
+                {"from": pm.BLOCKED, "to": pm.DOMAIN_SERVING}
+            )
+            is None
+        )
+        assert (
+            coordinator._entry_slot_name(  # noqa: SLF001
+                {"from": pm.BLOCKED, "to": pm.E_PRIME_REPROFILE}
+            )
+            is None
+        )
+        # 对照腿：真实跨外层边（非 BLOCKED 来源）照旧判为新调起
+        assert (
+            coordinator._entry_slot_name(  # noqa: SLF001
+                {"from": pm.G_PLAN, "to": pm.DOMAIN_SERVING}
+            )
+            == "serving"
+        )
+        assert (
+            coordinator._entry_slot_name(  # noqa: SLF001
+                {"from": pm.PROFILE, "to": pm.E_PRIME_REPROFILE}
+            )
+            == "kernel"
         )
     finally:
         coordinator.close()

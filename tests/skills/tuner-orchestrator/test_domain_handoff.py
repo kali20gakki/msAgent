@@ -1002,34 +1002,15 @@ def test_chain_order_and_phase_names_are_pinned_together():
         assert pm.inner_of(name) is None, f"域相位 {name} 应外层直驻"
 
 
-def test_registry_accepts_hyperparam_and_orders_the_chain(tmp_path):
-    """S4a-7 注册面：hyperparam 槽位注册被接纳、链序缺省调按
-    serving→quant→hyperparam（未注册的链位跳过——「按序缺省调」三裁②）。"""
-    from msagent.tuner_orchestrator.domains.registry import (
-        load_domain_plugins,
-        registry_path,
-    )
+def test_registry_orders_the_chain_and_skips_unregistered_slots():
+    """登记表时代：链序缺省调按 serving→quant→hyperparam（未接入的链位跳过
+    ——「按序缺省调」三裁②）。现役登记面＝kernel＋serving；hyperparam/quant
+    接入完成时各加一条 BUILTIN_AGENTS 记录（方案 §3.1）。"""
+    from msagent.tuner_orchestrator.domains.registry import builtin_registry
 
-    registry_path(tmp_path).write_text(
-        json.dumps(
-            {
-                "serving": {
-                    "entry": "s-agent",
-                    "invocation": ["s", "--brief", "{brief}"],
-                    "form": "propositional",
-                },
-                "hyperparam": {
-                    "entry": "hp-agent",
-                    "invocation": ["hp", "--brief", "{brief}"],
-                    "form": "propositional",
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    registry, errors = load_domain_plugins(tmp_path)
-    assert errors == []
-    assert registry is not None
-    assert registry.slots_in_order() == ("serving", "hyperparam")
-    assert registry.entry_for("hyperparam") is not None
-    assert registry.entry_for("quant") is None, "未注册链位跳过、非错误"
+    registry = builtin_registry()
+    assert registry.slots_in_order() == ("serving",)
+    assert registry.entry_for("serving") is not None
+    assert registry.entry_for("quant") is None, "未接入链位跳过、非错误"
+    assert registry.entry_for("hyperparam") is None, "未接入链位跳过、非错误"
+    assert registry.entry_for("kernel") is not None, "kernel 恒在场（主流程）"

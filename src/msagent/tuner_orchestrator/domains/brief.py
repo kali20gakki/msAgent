@@ -76,14 +76,23 @@ __all__ = [
 DEFAULT_MAXIMIZE_AXIS = "throughput_qps"
 
 # env_versions.json 盘上键名 → brief schema 键名的归一表（单源抄送不改源、
-# 只在抄送口换名——两套键名各自服务各自的消费面）
+# 只在抄送口换名——两套键名各自服务各自的消费面）。
+#
+# 两套键名并存：裸形（历史形态／任何旧快照）＋ env.versions 执行器实际
+# 落盘的带后缀形（executors/env.py 的 ``values`` 子层：vllm_version/
+# vllm_ascend_version/torch_npu_version/cann_version——与 schema 键名的
+# 一处历史分叉）。两形都收，老快照与现役执行器写出的快照都过。
 _VERSION_KEY_ALIASES = {
     "vllm": "vllm",
+    "vllm_version": "vllm",
     "vllm-ascend": "vllm_ascend",
     "vllm_ascend": "vllm_ascend",
+    "vllm_ascend_version": "vllm_ascend",
     "torch_npu": "torch_npu",
+    "torch_npu_version": "torch_npu",
     "CANN": "cann",
     "cann": "cann",
+    "cann_version": "cann",
 }
 
 # 租借段的三枚文字钉（契约 §1 第 7 段——全权授予/收回条款/数值位阶；
@@ -289,10 +298,20 @@ def _argv_from_resolved(resolved: dict[str, Any]) -> list[str]:
 
 
 def _versions_from_snapshot(env_versions: dict[str, Any]) -> dict[str, str]:
-    """env_versions.json 盘面 → 版本四键（缺一键＝装配期炸，不生成半份 brief）。"""
+    """env_versions.json 盘面 → 版本四键（缺一键＝装配期炸，不生成半份 brief）。
+
+    真实落盘结构（``executors/env.py::versions()``）＝
+    ``{captured_at, values: {...}, unknown: [...]}``——版本键嵌在 ``values``
+    子层，不在顶层。读侧容两形：子层在场就从子层取，顶层也一并扫（兼容
+    任何手工摆的扁平快照）——两源同键时子层优先（真实执行器写盘面）。
+    """
+    flat = dict(env_versions)
+    nested = env_versions.get("values")
+    if isinstance(nested, dict):
+        flat = {**flat, **nested}
     normalized = {
         _VERSION_KEY_ALIASES[key]: value
-        for key, value in env_versions.items()
+        for key, value in flat.items()
         if key in _VERSION_KEY_ALIASES
     }
     missing = [k for k in ("vllm", "vllm_ascend", "torch_npu", "cann") if not normalized.get(k)]

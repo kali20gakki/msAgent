@@ -31,13 +31,20 @@ def _seed_run(tmp_path: Path) -> Path:
         json.dumps({"throughput_median": 4012.3, "noise_band_pct": 0.76}),
         encoding="utf-8",
     )
+    # 真实落盘形态（executors/env.py::versions() 的产物）：版本键嵌在
+    # values 子层、带后缀——此前喂顶层无后缀形态掩盖了 kernel brief 装配
+    # 必炸的真 bug（1114 外部复核定谳，kernel 同病同函数同文件）
     (run_dir / "baseline" / "env_versions.json").write_text(
         json.dumps(
             {
-                "torch_npu": "2.5.1",
-                "vllm": "0.10.1",
-                "vllm-ascend": "0.10.1rc1",
-                "CANN": "8.2.RC1",
+                "captured_at": "2026-11-14T00:00:00+00:00",
+                "values": {
+                    "torch_npu_version": "2.5.1",
+                    "vllm_version": "0.10.1",
+                    "vllm_ascend_version": "0.10.1rc1",
+                    "cann_version": "8.2.RC1",
+                },
+                "unknown": [],
             }
         ),
         encoding="utf-8",
@@ -271,8 +278,9 @@ def test_kernel_sources_slot_rejected_for_domains():
 # ---------------------------------------------------------------- 入口钩
 
 
-def _coordinator_at(run_dir: Path, phase: str):
-    """出：停于 ``phase`` 的协调器（真 store；resolved 已落盘）。"""
+def _coordinator_at(run_dir: Path, phase: str, *, params: dict | None = None):
+    """出：停于 ``phase`` 的协调器（真 store；resolved 已落盘）。缺省
+    params={}＝老 run 形态（skip_domains 键缺席＝全跳过＝internal 面）。"""
     from msagent.tuner_orchestrator.coordinator import Coordinator
     from msagent.tuner_orchestrator.state.store import StateStore
 
@@ -283,7 +291,7 @@ def _coordinator_at(run_dir: Path, phase: str):
     store.create_run(model="demo")
     store.update_run(current_phase=phase, round_no=1)
     store.close()
-    return Coordinator(run_dir, run_dir.name, params={})
+    return Coordinator(run_dir, run_dir.name, params=params or {})
 
 
 def _apply(coordinator, source: str, target: str, reason: str):

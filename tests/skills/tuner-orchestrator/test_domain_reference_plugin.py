@@ -87,11 +87,18 @@ RESOLVED_NO_AXIS = dict(
     ],
 )
 
+# 真实落盘形态（executors/env.py::versions() 的产物）：版本键嵌在 values
+# 子层、带后缀（夹具此前喂顶层无后缀形态掩盖了生产面装配必炸的真 bug，
+# 1114 外部复核定谳；brief.py 的 _versions_from_snapshot 现读侧容两形）。
 ENV_VERSIONS_DISK = {
-    "torch_npu": "2.5.1",
-    "vllm": "0.10.1",
-    "vllm-ascend": "0.10.1rc1",
-    "CANN": "8.2.RC1",
+    "captured_at": "2026-11-14T00:00:00+00:00",
+    "values": {
+        "torch_npu_version": "2.5.1",
+        "vllm_version": "0.10.1",
+        "vllm_ascend_version": "0.10.1rc1",
+        "cann_version": "8.2.RC1",
+    },
+    "unknown": [],
 }
 
 

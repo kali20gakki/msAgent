@@ -103,6 +103,16 @@ class PlanContext:
         self.code_since = code_since
         self._done: dict[str, int] | None = None
 
+    def store_skip_domains(self) -> frozenset[str] | None:
+        """出：本 run 的域 agent 跳过名单；键缺席（老 run）＝None＝全跳过
+        （行为与改造前一致）；在场＝名单集（空集＝全跑）。"""
+        raw = self.params.get("skip_domains")
+        if raw is None:
+            return None
+        if isinstance(raw, (list, tuple)):
+            return frozenset(str(name) for name in raw)
+        return frozenset()
+
     def done_counts(self) -> dict[str, int]:
         """出：本阶段本轮内各类型已成功的任务数。
 
@@ -1716,11 +1726,9 @@ def _kernel_agent_plan(context: PlanContext) -> list[Task]:
         return []  # 交卷毕——出口判定节点消化，规划器无可派
     from msagent.tuner_orchestrator.domains import registry as dreg
 
-    run_dir = context.store.run_dir
-    registry, errors = dreg.load_domain_plugins(run_dir)
-    if errors or registry is None:
-        return []  # 注册面失活——相位层 BLOCKED 停车（域接手谓词对应物）接管
-    entry = registry.entry_for(pm.KERNEL_SLOT_KEY)
+    skip = context.store_skip_domains()
+    registry = dreg.builtin_registry(skip=skip) if skip is not None else None
+    entry = registry.entry_for(pm.KERNEL_SLOT_KEY) if registry else None
     if entry is None:
         return []
     # 尝试号单源＝冻结面推导（1＋失败收账数，Coordinator._freeze 的
@@ -1872,11 +1880,11 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
         return []
     from msagent.tuner_orchestrator.domains import registry as dreg
 
-    run_dir = context.store.run_dir
     slot = str(inputs.get("slot") or "")
-    registry, errors = dreg.load_domain_plugins(run_dir)
-    if errors or registry is None or not registry.is_active:
-        return []  # 注册面失活＝相位层 BLOCKED 停车（谓词域对应物）接管
+    skip = context.store_skip_domains()
+    registry = dreg.builtin_registry(skip=skip) if skip is not None else None
+    if registry is None or not registry.is_active:
+        return []  # 老 run（键缺席）或登记表空（全跳过）＝域相位不存在
     entry = registry.entry_for(slot) if slot else None
     if entry is None:
         return []

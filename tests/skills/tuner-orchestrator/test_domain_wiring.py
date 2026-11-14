@@ -40,6 +40,14 @@ from msagent.tuner_orchestrator.state.store import StateStore
 
 from test_coordinator import FakeService
 
+
+@pytest.fixture(autouse=True)
+def _clean_builtin_table():
+    """登记表补丁隔离：每个用例毕还原 seed_run 打进 BUILTIN_AGENTS 的条目，
+    防测试条目（quant 等）泄进其他用例的登记面。"""
+    yield
+    _restore_builtin_table()
+
 # ------------------------------------------------- 夹具常量（盘面形态）
 
 # 两槽注册件：serving 提议型 + quant 租借型（链序 serving→quant）
@@ -79,11 +87,18 @@ RESOLVED = {
     "aisbench_args": {"perf": {"num_prompts": 512}},
 }
 
+# 真实落盘形态（executors/env.py::versions() 的产物）：版本键嵌在 values
+# 子层、带后缀（夹具此前喂顶层无后缀形态掩盖了生产面装配必炸的真 bug，
+# 1114 外部复核定谳；brief.py 的 _versions_from_snapshot 现读侧容两形）。
 ENV_VERSIONS_DISK = {
-    "torch_npu": "2.5.1",
-    "vllm": "0.10.1",
-    "vllm-ascend": "0.10.1rc1",
-    "CANN": "8.2.RC1",
+    "captured_at": "2026-11-14T00:00:00+00:00",
+    "values": {
+        "torch_npu_version": "2.5.1",
+        "vllm_version": "0.10.1",
+        "vllm_ascend_version": "0.10.1rc1",
+        "cann_version": "8.2.RC1",
+    },
+    "unknown": [],
 }
 
 HEALTH = {
@@ -231,6 +246,9 @@ def _write(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
 
+_PLUGINS_PATCH: dict[str, dict] = {}
+
+
 def seed_run(
     tmp_path: Path,
     *,
@@ -239,11 +257,22 @@ def seed_run(
     resolved: bool = False,
     hotspots: dict[str, Any] | None = None,
 ) -> Path:
-    """出：预置好盘面的 run 目录（注册件/子状态/resolved/热点按需摆）。"""
+    """出：预置好盘面的 run 目录（登记表条目/子状态/resolved/热点按需摆）。
+
+    登记表时代（方案 1114）：``plugins`` 参数改义＝把该 dict **打进进程内
+    登记表**（BUILTIN_AGENTS 的测试期补丁，条目形不变）而非写盘上文件——
+    本族夹具的语义＝「已接入这些 agent」，与登记表自带的 serving 条目合并；
+    None＝只用登记表自带条目。进程内补丁随模块还原（测试隔离面）。
+    """
+    from msagent.tuner_orchestrator.domains import registry as dreg
+
+    _PLUGINS_PATCH.clear()
+    if plugins is not None:
+        for slot, payload in plugins.items():
+            _PLUGINS_PATCH[str(slot)] = dict(payload)
+            dreg.BUILTIN_AGENTS[str(slot)] = dict(payload)
     run_dir = tmp_path / "tuner-demo"
     (run_dir / "state").mkdir(parents=True, exist_ok=True)
-    if plugins is not None:
-        _write(run_dir / "domain_plugins.json", plugins)
     if state is not None:
         _write(dm.domain_state_path(run_dir, 1), state)
     if resolved:
@@ -256,6 +285,14 @@ def seed_run(
     return run_dir
 
 
+def _restore_builtin_table() -> None:
+    from msagent.tuner_orchestrator.domains import registry as dreg
+
+    for slot in list(_PLUGINS_PATCH):
+        dreg.BUILTIN_AGENTS.pop(slot, None)
+    _PLUGINS_PATCH.clear()
+
+
 def coordinator_for(
     run_dir: Path, *, extra_params: dict[str, Any] | None = None
 ) -> Coordinator:
@@ -265,7 +302,13 @@ def coordinator_for(
     return Coordinator(
         run_dir,
         "tuner-demo",
-        params={"intent": {"mode": "full_loop"}, **(extra_params or {})},
+        params={
+            "intent": {"mode": "full_loop"},
+            # 新 run 标记：跳过名单键在场（空＝全跑）——老 run（键缺席）的
+            # 对照腿自行覆盖该键为 None
+            "skip_domains": (),
+            **(extra_params or {}),
+        },
         deps=ExecutorDeps(
             run_dir=run_dir,
             http_post=lambda url, timeout: 200,
@@ -341,10 +384,11 @@ def _spawn_ready(run_dir: Path) -> None:
 # ------------------------------------------------- 注册面路由三键
 
 
-def test_routing_keys_absent_registry_is_none(tmp_path):
-    """注册件缺席＝None（三键全缺）——老 run 退化形，freeze 不注入。"""
+def test_routing_keys_absent_for_old_runs(tmp_path):
+    """老 run（skip_domains 键缺席＝全跳过）：路由键 None（freeze 不注入）——
+    与改造前「无注册件」行为逐字等价（方案 §3.3 零数据迁移承诺）。"""
     run_dir = seed_run(tmp_path)
-    coordinator = coordinator_for(run_dir)
+    coordinator = coordinator_for(run_dir, extra_params={"skip_domains": None})
     try:
         assert coordinator._domain_routing_keys() is None  # noqa: SLF001
     finally:
@@ -402,16 +446,17 @@ def test_visited_slots_stop_at_the_macro_cycle_boundary(tmp_path):
         coordinator.close()
 
 
-def test_broken_registry_is_reported_not_silenced(tmp_path):
-    """注册件在场但不合法＝active 假＋errors 具名——fail-closed，不静默降级。"""
+def test_leftover_registry_file_is_ignored_not_parsed(tmp_path):
+    """机器上遗留的 domain_plugins.json 不再读取（方案 §3.4：退役不清理）——
+    坏 JSON 文件对行为零影响，登记表时代「配置文件写错」这类运行期故障不存在。"""
     run_dir = seed_run(tmp_path)
     (run_dir / "domain_plugins.json").write_text("{ not json", encoding="utf-8")
     coordinator = coordinator_for(run_dir)
     try:
         keys = coordinator._domain_routing_keys()  # noqa: SLF001
         assert keys is not None
-        assert keys["domain_registry_active"] is False
-        assert keys["domain_registry_errors"]
+        assert keys["domain_registry_active"] is True
+        assert keys["domain_registry_errors"] == []
     finally:
         coordinator.close()
 
@@ -477,11 +522,13 @@ def test_ensure_state_writes_nothing_without_a_registry(tmp_path):
         coordinator.close()
 
 
-def test_ensure_state_writes_nothing_on_a_broken_registry(tmp_path):
-    """注册件坏＝起笔不该抢停车的戏（BLOCKED_DOMAIN_REGISTRY 接管）。"""
-    run_dir = seed_run(tmp_path, plugins=PLUGINS_TWO)
-    (run_dir / "domain_plugins.json").write_text("{ not json", encoding="utf-8")
-    coordinator = coordinator_for(run_dir)
+def test_ensure_state_writes_nothing_for_a_fully_skipped_run(tmp_path):
+    """全跳过（--skip-domains 指定全部域）＝域相位不存在——起笔不落，
+    spawn/谓词全部按无域形态走（行为与「未接入」一致）。"""
+    run_dir = seed_run(tmp_path)
+    coordinator = coordinator_for(
+        run_dir, extra_params={"skip_domains": ("serving",)}
+    )
     try:
         coordinator._ensure_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
         assert not dm.domain_state_path(run_dir, 1).is_file()
@@ -1343,13 +1390,13 @@ def test_g_plan_redirects_non_operator_bottlenecks_to_the_domain_arc(
 
 
 def test_g_plan_without_a_registry_keeps_the_legacy_close(tmp_path):
-    """注册件缺席＝三键全缺＝老 run 退化形：非算子瓶颈照旧 CLOSE_NON_OPERATOR
-    （行为与装前零差异）。"""
+    """老 run（skip_domains 键缺席）＝三键全缺＝退化形：非算子瓶颈照旧
+    CLOSE_NON_OPERATOR（行为与装前零差异——方案 §3.3 兼容承诺）。"""
     run_dir = seed_run(
         tmp_path,
         hotspots={"round": 1, "non_operator": True, "candidates": []},
     )
-    coordinator = coordinator_for(run_dir)
+    coordinator = coordinator_for(run_dir, extra_params={"skip_domains": None})
     try:
         inputs = coordinator._freeze(pm.G_PLAN, 1)  # noqa: SLF001
         assert "domain_registry_active" not in inputs
@@ -1361,21 +1408,22 @@ def test_g_plan_without_a_registry_keeps_the_legacy_close(tmp_path):
         coordinator.close()
 
 
-def test_a_broken_registry_parks_the_handoff_by_name(tmp_path):
-    """注册件在场但不合法＝具名停车（fail-closed）：接入意图在场而接入不了，
-    静默忽略比停车贵。"""
+def test_skip_all_domains_hands_back_the_legacy_close(tmp_path):
+    """全部域被 --skip-domains 跳过＝无域可接手：非算子瓶颈照旧收口（跳过
+    的效果＝没接入；BLOCKED_DOMAIN_REGISTRY 停车面随文件注册退役）。"""
     run_dir = seed_run(
         tmp_path,
         hotspots={"round": 1, "non_operator": True, "candidates": []},
     )
-    (run_dir / "domain_plugins.json").write_text("{ not json", encoding="utf-8")
-    coordinator = coordinator_for(run_dir)
+    coordinator = coordinator_for(
+        run_dir, extra_params={"skip_domains": ("serving",)}
+    )
     try:
         inputs = coordinator._freeze(pm.G_PLAN, 1)  # noqa: SLF001
         decision = decide_next_phase(inputs)
         assert decision is not None
-        assert decision.target == pm.BLOCKED
-        assert decision.blocked_reason == "BLOCKED_DOMAIN_REGISTRY"
+        assert decision.target == pm.CLOSE
+        assert decision.reason == pm.ExitReason.CLOSE_NON_OPERATOR
     finally:
         coordinator.close()
 
@@ -1416,21 +1464,22 @@ def test_domain_phase_exits_only_from_control(tmp_path):
         coordinator.close()
 
 
-def test_domain_phase_parks_when_the_registry_dies_mid_round(tmp_path):
-    """进域后注册件被移走/损坏＝结构性异常停车（进域的路由本要求注册面活着
-    ——「改盘即改行为」的 fail-closed 对应面）。"""
+def test_domain_phase_skipped_slot_has_no_control_exit(tmp_path):
+    """登记表时代：跳过的域槽位没有注册条目＝域相位对它不存在——CONTROL
+    子态的冻结输入照读，但 routing 键不注入、无域可接，谓词按无域形态 None
+    （改盘改行为的运行期面已随文件注册退役，登记表随代码版本走）。"""
     run_dir = seed_run(
         tmp_path,
-        plugins=PLUGINS_TWO,
         state=_state(domain_state=dm.DOMAIN_CONTROL),
     )
-    (run_dir / "domain_plugins.json").unlink()
-    coordinator = coordinator_for(run_dir)
+    coordinator = coordinator_for(
+        run_dir, extra_params={"skip_domains": ("serving",)}
+    )
     try:
         decision = decide_next_phase(coordinator._freeze(pm.DOMAIN_SERVING, 1))  # noqa: SLF001
+        # 无域可接（跳过）＝CONTROL 三闸兜底收口，不停车不接手
         assert decision is not None
-        assert decision.target == pm.BLOCKED
-        assert decision.blocked_reason == "BLOCKED_DOMAIN_REGISTRY"
+        assert decision.target == pm.CLOSE
     finally:
         coordinator.close()
 

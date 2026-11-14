@@ -35,6 +35,7 @@ from msagent.tuner_orchestrator import retire as retire_mod
 from msagent.tuner_orchestrator.agents.projection import project
 from msagent.tuner_orchestrator.agents import registry as reg
 from msagent.tuner_orchestrator.agents import session_config as sc
+from msagent.tuner_orchestrator.domains.registry import BUILTIN_AGENTS
 from msagent.tuner_orchestrator.phases import handoff
 from msagent.tuner_orchestrator.agents.prompts import render_handoff, render_role
 from msagent.tuner_orchestrator.coordinator import Coordinator, RunOutcome
@@ -113,6 +114,14 @@ def add_tuner_parser(subparsers: Any) -> None:
     )
     run_parser.add_argument("--npu-devices", default=None, help="覆盖可见卡号")
     run_parser.add_argument("--port", type=int, default=None, help="覆盖服务端口")
+    run_parser.add_argument(
+        "--skip-domains",
+        default=None,
+        help=(
+            "跳过已接入的域 agent（逗号分隔；缺省全跑；kernel 不可跳过；"
+            "名单随 run 入库、resume 自动沿用）"
+        ),
+    )
     run_parser.add_argument(
         "--max-ticks", type=int, default=1000, help="tick 数上限（防御性）"
     )
@@ -237,6 +246,8 @@ def add_tuner_parser(subparsers: Any) -> None:
     resume_parser.add_argument(
         "--json", action="store_true", dest="as_json", help="以 JSON 输出"
     )
+    # 域 agent 跳过名单不走 resume 旗标：名单随 run 的 intent_json 落库、
+    # resume 自动沿用（改名单＝对运行中 run 的干预，走手工改库流程）
 
     retest_parser = actions.add_parser(
         "retest",
@@ -539,8 +550,36 @@ def _build_params(args: argparse.Namespace) -> dict[str, Any]:
         "npu_devices": args.npu_devices,
         "port": args.port,
         "max_rounds": args.max_rounds,
+        "skip_domains": _parse_skip_domains(getattr(args, "skip_domains", None)),
     }
     return {"model": args.model, "intent": intent, **_expand_intent(intent)}
+
+
+def _parse_skip_domains(raw: str | None) -> tuple[str, ...]:
+    """入：``--skip-domains`` 原始值（逗号分隔；缺省空）。出：核验后的名单元组。
+
+    名字不在已接入登记表内＝用法错误（exit 2）——不带着错误名单跑；
+    kernel 不可跳过（主流程入口/出口点，不是可选阶段）。
+    """
+    if not raw:
+        return ()
+    names = []
+    for token in raw.split(","):
+        name = token.strip()
+        if not name:
+            continue
+        if name not in BUILTIN_AGENTS:
+            raise SystemExit(
+                f"tuner: --skip-domains 名字不在已接入登记表内：{name!r}"
+                f"（已接入：{sorted(BUILTIN_AGENTS)}）"
+            )
+        if name == "kernel":
+            raise SystemExit(
+                "tuner: kernel 不可跳过——它是主流程的入口/出口点，不是可选域"
+            )
+        if name not in names:
+            names.append(name)
+    return tuple(names)
 
 
 def _expand_intent(intent: dict[str, Any]) -> dict[str, Any]:
@@ -564,6 +603,17 @@ def _expand_intent(intent: dict[str, Any]) -> dict[str, Any]:
         # 缺席时推算兜底接手（结构口刀，11-02）；段缺×盘上也缺的双缺席，
         # EV-4 才 BLOCKED 报人
         "projection": intent.get("projection"),
+        # 域 agent 跳过名单（登记表方案 §3.2）：随 intent 落库、resume 自动
+        # 沿用；键缺席（老 run）＝None＝全跳过——coordinator._domain_registry
+        # 按此判。**不可坍缩成空元组**：`None or ()` 会抹掉「键缺席」与
+        # 「键在场但给空名单」两种形态的区分，老 run 会被误判成新 run
+        # 全配（真机实锤：resume --unblock 回 KERNEL 内层相位时误判已接入
+        # kernel agent、入口钩尝试物化 brief 缺材料而二次 BLOCKED）。
+        "skip_domains": (
+            tuple(intent["skip_domains"])
+            if "skip_domains" in intent and intent["skip_domains"] is not None
+            else None
+        ),
     }
 
 

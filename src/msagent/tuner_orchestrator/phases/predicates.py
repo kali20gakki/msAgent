@@ -197,6 +197,12 @@ def freeze_predicate_inputs(
         inputs["torch_npu_available"] = preflight.get("torch_npu_available")
         inputs["torch_npu_python"] = preflight.get("torch_npu_python")
         inputs["torch_npu_probed"] = preflight.get("torch_npu_probed") or []
+    # 软件版本快照（env.versions 的产物）在场与否——PF-10 的读源。快照是
+    # brief 装配的必经单源（版本快照刀 d31e589），缺席时 KERNEL 入口装配
+    # 会具名停车，在 PREFLIGHT 门拦住比事后停便宜
+    inputs["versions_snapshot_present"] = _json_or_none(
+        baseline_dir / "env_versions.json"
+    ) is not None
 
     # 服务登记（BL-5）：进程、端口与卡的占用记录，由 service.start 落盘
     lease = _json_or_none(baseline_dir / "service_lease.json")
@@ -711,11 +717,25 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         # 那一步失败。不采集的 run 不受此约束。
         "PF-9": bool(inputs.get("torch_npu_available"))
         or not _profiling_required(inputs),
+        # PF-10 软件版本快照在场（env.versions 任务产物）。它在 handler 链尾
+        # （preflight_check→check_aisbench→versions）——先前的门不含它，
+        # 转移先于链尾派发＝快照永不生成、KERNEL 入口 brief 装配断线
+        # （005059 三发真机实锤）。旁路（外部交付件）不经基线与 kernel
+        # brief，不受此约束。
+        "PF-10": bool(inputs.get("versions_snapshot_present"))
+        or bool(inputs.get("external_deliverable_validated")),
     }
     if all(gates.values()):
         return _decision(BASELINE, ExitReason.ENV_READY, gates, inputs)
     failed = [k for k, v in gates.items() if not v]
-    if failed == ["PF-9"]:
+    # PF-10（版本快照）是「任务还没跑完」的瞬态信号（env.versions 是
+    # fail-soft 链尾任务，恒 succeeded，缺席只代表还没派发/跑到），不是
+    # 人工能处置的环境问题——从路由判据里剔除，不与真实阻塞原因混进同一条
+    # detail（否则 PF-6/7/8/9 的具名诊断会被"顺带带上的 PF-10"冲成通用文案）。
+    blocking = [k for k in failed if k != "PF-10"]
+    if not blocking:
+        return None  # 只剩 PF-10 未满足：留本阶段等 env.versions 跑完
+    if blocking == ["PF-9"]:
         probed = inputs.get("torch_npu_probed") or []
         return _blocked(
             "BLOCKED_ENV",
@@ -725,7 +745,7 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
             f"已探测：{'、'.join(str(p) for p in probed) or '无候选'}。"
             "请在 e2e_config 以 torch_npu_python 指定（通常即运行 vllm 的那个解释器）",
         )
-    if failed == ["PF-8"]:
+    if blocking == ["PF-8"]:
         return _blocked(
             "BLOCKED_MISSING_INPUT",
             inputs,
@@ -734,7 +754,7 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
             "基线阶段的 BL-2 必然不过，故在此拦住；请以 --dataset 指定问答 jsonl "
             "后重新开始",
         )
-    if failed == ["PF-7"]:
+    if blocking == ["PF-7"]:
         return _blocked(
             "BLOCKED_ENV",
             inputs,
@@ -742,7 +762,7 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
             "PF-7：AISBench 环境不可用，基线与各轮复测都无从进行；"
             "详见 state/preflight.log",
         )
-    if failed == ["PF-6"]:
+    if blocking == ["PF-6"]:
         return _blocked(
             "BLOCKED_ENV",
             inputs,
@@ -752,7 +772,7 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
             "with_profiler_config: true 后重新开始",
         )
     return _blocked(
-        "BLOCKED_ENV", inputs, gates, f"环境预检未通过：{', '.join(failed)}"
+        "BLOCKED_ENV", inputs, gates, f"环境预检未通过：{', '.join(blocking)}"
     )
 
 
@@ -1506,29 +1526,16 @@ def _domain_handoff(
 ) -> Decision | None:
     """域接手判定（G_PLAN 非算子瓶颈 / DECIDE 软收口类共用的改路由面）。
 
-    入：``inputs`` 冻结输入（须含注册面三键——``domain_registry_active``/
-    ``domain_registry_errors``/``domain_next_phase``，由协调器在 G_PLAN/
-    DECIDE 的 freeze 里注入）、``gates`` 调用方的门禁结果（进结论保审计完整）、
-    ``site`` 接手点的语义描述（进 detail——两个调用方各自的收口语境）。
-    出：改道决策（DOMAIN_HANDOFF/BLOCKED_DOMAIN_REGISTRY）；``None``＝无域
-    可接或不接手（调用方按原路径收口）。
+    入：``inputs`` 冻结输入（含路由键——``domain_registry_active``/
+    ``domain_next_phase``，协调器在 G_PLAN/DECIDE 的 freeze 注入；登记表为
+    代码内置面、「注册不合法」形态在开发期断言已灭，``domain_registry_errors``
+    恒空仅保词表兼容）、``gates`` 调用方的门禁结果、``site`` 接手点语义。
+    出：改道决策（DOMAIN_HANDOFF）；``None``＝无域可接（调用方按原路径收口）。
 
-    三键语义：注册件缺席＝三键全缺＝老 run 退化形（不接手，行为零变化）；
-    注册件在场且合法＝``domain_registry_active`` 真、``domain_next_phase``
-    为第一未访域相位（本宏周期内）；注册件在场但不合法＝errors 非空＝
-    **具名停车**（fail-closed：接入意图在场而接入不了，静默忽略比停车贵）。
+    键语义：登记表空（全跳过/老 run）＝键不注入＝不接手，行为零变化；
+    登记表在场＝``domain_registry_active`` 真、``domain_next_phase`` 为本宏
+    周期内第一未访域相位。
     """
-    errors = inputs.get("domain_registry_errors")
-    if isinstance(errors, list) and errors:
-        return _blocked(
-            "BLOCKED_DOMAIN_REGISTRY",
-            inputs,
-            gates,
-            _with_field_errors(
-                f"{site}——本可改道域弧，但域插件注册表不合法", inputs,
-                "domain_registry_errors",
-            ),
-        )
     next_phase = inputs.get("domain_next_phase")
     if not inputs.get("domain_registry_active"):
         return None
@@ -1539,7 +1546,7 @@ def _domain_handoff(
             gates,
             inputs,
             detail=(
-                f"{site}；注册域未走完（本宏周期）——改道 {next_phase} 走域弧"
+                f"{site}；已接入域未走完（本宏周期）——改道 {next_phase} 走域弧"
                 "（黑盒插件逐提案真测真采纳），kernel 弧的收口建议随交卸存档"
             ),
         )
@@ -1553,20 +1560,8 @@ def _domain_phase(inputs: dict[str, Any]) -> Decision | None:
     子状态未到 DOMAIN_CONTROL 时恒 ``None``（域轮还在推进——「现在该派什么」
     由子状态机的派发表回答，相位层不越权）；到 CONTROL 即调
     :func:`domain_machine.control_decision`（四动**脊柱自判**＋三闸——
-    判序与语义见其自身 docstring）。注册面在此复验：进了域相位而
-    注册件不在场/不合法，都是结构性异常（进域的路由本要求注册面活着），
-    fail-closed 停车。
+    判序与语义见其自身 docstring）。
     """
-    if not inputs.get("domain_registry_active") or inputs.get(
-        "domain_registry_errors"
-    ):
-        errors = inputs.get("domain_registry_errors")
-        detail = "域相位内注册面失活（注册件被移走或损坏）"
-        if isinstance(errors, list) and errors:
-            detail = _with_field_errors(
-                "域相位内注册件不合法", inputs, "domain_registry_errors"
-            )
-        return _blocked("BLOCKED_DOMAIN_REGISTRY", inputs, {}, detail)
     if inputs.get("domain_state") != dm.DOMAIN_CONTROL:
         return None  # 域轮推进中：子状态机管「走到哪」，派发表管「派什么」
     return dm.control_decision(inputs)

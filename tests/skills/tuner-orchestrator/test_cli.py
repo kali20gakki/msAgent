@@ -1661,3 +1661,44 @@ def test_run_json_reports_the_outcome(tmp_path, capsys, monkeypatch):
     assert payload["ticks"] == 3
     assert payload["handoff_phase"] == pm.G_PLAN
     assert payload["run_dir"] == str(run_dir)
+
+
+def test_expand_intent_preserves_absent_skip_domains_as_none() -> None:
+    """登记表方案 §3.3 的零数据迁移承诺：老 run（intent_json 里从未写过
+    skip_domains 键）重建 params 时该键必须是 None（全跳过），不能被
+    `None or ()` 坍缩成空元组（空元组＝新 run「显式全配」语义，二者混淆
+    会让每一个老 run 在 resume 时被误判成「已注册 kernel impl=agent 的新
+    run」——真机实锤：unblock 回 KERNEL 内层相位时入口钩误触发，缺材料
+    二次 BLOCKED）。新 run（键在场，哪怕是空元组）原样还原。"""
+    old_run_intent: dict = {"mode": "full_loop", "goal": {"target_gain_pct": 5.0}}
+    expanded = tuner_cli._expand_intent(old_run_intent)  # noqa: SLF001
+    assert expanded["skip_domains"] is None
+
+    new_run_intent = {**old_run_intent, "skip_domains": ()}
+    expanded2 = tuner_cli._expand_intent(new_run_intent)  # noqa: SLF001
+    assert expanded2["skip_domains"] == ()
+
+    new_run_with_names = {**old_run_intent, "skip_domains": ["serving"]}
+    expanded3 = tuner_cli._expand_intent(new_run_with_names)  # noqa: SLF001
+    assert expanded3["skip_domains"] == ("serving",)
+
+
+def test_params_from_run_round_trips_skip_domains_through_the_db(tmp_path) -> None:
+    """集成面：_params_from_run 从 runs 表的 intent_json 原样还原
+    skip_domains——老 run（create_run 时未带该键的 intent）还原出 None，
+    新 run（intent 显式带键）还原出对应名单。"""
+    from msagent.tuner_orchestrator.state.store import StateStore
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    store = StateStore(run_dir, "tuner-demo")
+    store.create_run(model="demo", intent={"mode": "full_loop"})
+    old_params = tuner_cli._params_from_run(store.get_run())  # noqa: SLF001
+    assert old_params["skip_domains"] is None
+
+    store.update_run(
+        intent_json=json.dumps({"mode": "full_loop", "skip_domains": ["serving"]})
+    )
+    new_params = tuner_cli._params_from_run(store.get_run())  # noqa: SLF001
+    assert new_params["skip_domains"] == ("serving",)
+    store.close()

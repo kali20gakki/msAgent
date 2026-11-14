@@ -469,12 +469,15 @@ def test_reconciler_fails_dead_tasks(store):
     assert store.get_task("t1")["error_class"] == "dead_holder"
 
 
-def test_reconciler_keeps_task_without_pid_lease(store):
-    """无 PID 信息的任务不判死——宁可留着，不误杀。"""
+def test_reconciler_reaps_stale_lease_handle_row_by_age(store):
+    """lease-XXXX 句柄形行按寿命判死（第三形态，005059 实锤）：进程内租约
+    随协调器死亡蒸发、DB 行成幽灵——600s TTL 兜底收尸（无 started_at 按
+    TTL 已满处理）。"""
     store.insert_task({"task_id": "t2", "kind": "x"})
     store.update_task("t2", state="running", lease_id="lease-abc")
     Reconciler(store.run_dir, store).run()
-    assert store.get_task("t2")["state"] == "running"
+    assert store.get_task("t2")["state"] == "failed"
+    assert store.get_task("t2")["error_class"] == "dead_holder"
 
 
 def test_reconciler_expires_stale_approvals(store):
