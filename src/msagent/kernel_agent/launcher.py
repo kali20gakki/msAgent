@@ -7,6 +7,7 @@ import json
 from .artifacts import inspect_output
 from .context import KernelContext
 from .contracts import ContractError, atomic_json, read_json
+from .delivery import negative_result
 
 
 async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=None, review=None, sdk=None):
@@ -42,6 +43,33 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
     if read_json(brief_path) != context.brief:
         raise ContractError("frozen brief was changed during invocation")
     if result.status != "completed":
+        if (
+            result.error
+            and result.error.get("code") == "error_max_turns"
+            and not context.result_path.exists()
+        ):
+            # SDK 硬截断在模型自己落卷之前——不落账会被 collect 当成进程崩溃
+            # 处理，3 次就触发熔断且不留任何可读产物（B29 真机实锤：一天烧两
+            # 机合计 5 次，其中一次烧掉 $50.66 API 费用、账面空白）。host 侧
+            # 兜底走契约已有的 exhausted 出口，不是发明新语义。
+            max_turns = context.brief["process"]["budget"]["max_turns"]
+            turns_used = result.usage.get("num_turns")
+            if type(turns_used) is not int or turns_used < 0:
+                turns_used = max_turns
+            exhausted = negative_result(
+                context, status="exhausted",
+                detail=f"轮数耗尽（max_turns={max_turns}）前未交付任何结构化结果——host 侧兜底落账",
+                turns_used=turns_used, runtime="launcher:max_turns_exhausted",
+                budget_exhausted=True,
+            )
+            atomic_json(context.evidence / "invocation_receipt.json", {
+                "invocation_id": result.invocation_id, "turns_used": turns_used,
+                "sdk_status": result.status, "delivery_check": inspect_output(context, exhausted),
+                "reported_turns_used": exhausted["provenance"]["timing"]["turns_used"],
+                "independent_review": None,
+                "framework_accepted": False,
+            })
+            return result
         raise ContractError(f"SDK invocation did not complete: {result.status}; {result.error}")
     if result.data != read_json(context.result_path):
         raise ContractError("SDK data differs from the delivered result file")

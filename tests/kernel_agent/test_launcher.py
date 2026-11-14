@@ -122,3 +122,46 @@ class LauncherTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "cleanup"):
             self.run_launcher(self.sdk())
         self.assertEqual(self.events, [])
+
+    def _max_turns_sdk(self, *, num_turns=7):
+        class MaxTurnsSDK:
+            async def run_role(self, role, **kwargs):
+                return SimpleNamespace(
+                    status="failed", data=None,
+                    error={"code": "error_max_turns", "message": "Claude execution did not succeed"},
+                    usage={"num_turns": num_turns} if num_turns is not None else {},
+                    invocation_id="fixture-max-turns",
+                )
+
+        return MaxTurnsSDK()
+
+    def test_max_turns_exhaustion_writes_an_exhausted_result_instead_of_crashing(self):
+        """B29 真机实锤：max_turns 硬截断不该看起来像进程崩溃——host 侧兜底
+        落一份 status=exhausted 的 result.json，collect 当成功交卷收账，
+        不进熔断计数。"""
+        result = self.run_launcher(self._max_turns_sdk(num_turns=7))
+        self.assertEqual(result.status, "failed")  # SDK 执行态如实保留
+        written = read_json(self.context.result_path)
+        self.assertEqual(written["status"], "exhausted")
+        self.assertEqual(written["provenance"]["timing"]["turns_used"], 7)
+        self.assertTrue(written["provenance"]["budget_exhausted"])
+        receipt = read_json(self.context.evidence / "invocation_receipt.json")
+        self.assertEqual(receipt["turns_used"], 7)
+        self.assertIsNone(receipt["independent_review"])
+
+    def test_max_turns_exhaustion_falls_back_to_budget_when_usage_missing(self):
+        """运行时没给实际轮次时，不猜一个假数——退到预算上限（仍是已知量，
+        不是编造值）。"""
+        result = self.run_launcher(self._max_turns_sdk(num_turns=None))
+        self.assertEqual(result.status, "failed")
+        written = read_json(self.context.result_path)
+        self.assertEqual(written["provenance"]["timing"]["turns_used"], 10)  # 夹具 max_turns=10
+
+    def test_max_turns_exhaustion_does_not_overwrite_an_existing_result(self):
+        """负腿：模型其实已经落过卷（哪怕是别的负结果）——host 不代为覆盖，
+        仍走原有的 "did not complete" 失败路径（宁可失败响亮，不猜哪份数据
+        是对的）。"""
+        negative_result(self.context, status="needs_input", detail="fixture partial",
+                        turns_used=5, runtime="fixture")
+        with self.assertRaisesRegex(ContractError, "did not complete"):
+            self.run_launcher(self._max_turns_sdk(num_turns=10))
