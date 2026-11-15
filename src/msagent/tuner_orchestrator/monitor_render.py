@@ -212,62 +212,96 @@ def _kernel_panel(frame: ProgressSnapshot) -> Any:
     return Panel(table, title=title, border_style="yellow")
 
 
-def _timeline(frame: ProgressSnapshot) -> Any:
-    lines = Text()
-    shown = [e for e in frame.events if str(e.get("type")) in _HIGHLIGHT_EVENTS]
-    for event in shown[-18:]:
-        rtype = str(event.get("type") or "?")
-        payload = event.get("payload")
-        payload = payload if isinstance(payload, dict) else {}
-        ts = str(event.get("ts") or "")[11:19]
-        target = payload.get("to")
-        style = _PHASE_STYLES.get(str(target or ""), "") if target else ""
-        lines.append(f"{ts} ", style="dim")
-        if rtype == "phase_decision" and target:
-            lines.append(f"{rtype} → {target}", style=style or "white")
-            reason = payload.get("reason")
-            if reason:
-                lines.append(f" ({reason})", style="dim")
-            detail = payload.get("detail")
-            if detail:
-                lines.append(f"\n      {detail}", style="dim italic")
-            else:
-                gates = payload.get("gate_results")
-                missed = (
-                    [name for name, ok in gates.items() if not ok]
-                    if isinstance(gates, dict)
-                    else []
-                )
-                if missed:
-                    lines.append(
-                        f"\n      gate miss: {', '.join(missed)}", style="dim italic"
-                    )
-        elif rtype in ("kernel_brief_materialized", "kernel_result_materialized"):
-            lines.append(rtype, style="bold yellow")
-            extra = payload.get("invocation_no") or payload.get("status")
-            if extra is not None:
-                lines.append(f" [{extra}]", style="dim")
-        elif rtype == "kernel_impl_notice":
-            lines.append(rtype, style="bold red")
-            lines.append("  ⚠ 冻结 internal 面——新 run 请注册 kernel impl=agent", style="red")
-        elif rtype == "run_stopped":
-            lines.append(f"{rtype}: {payload.get('reason', '')}", style="bold red")
-        elif rtype in ("op_baseline_result", "op_decision"):
-            # 老弧（internal）信号：新形态 run（impl=agent）里永不出现——
-            # 只在观察 internal 老 run 目录时在场，弱化展示不占主形态视觉
-            lines.append(f"{rtype} (老弧信号)", style="dim")
-            reason = payload.get("reason") or payload.get("result")
-            if reason is not None:
-                lines.append(f" · {reason}", style="dim")
+def _render_event_line(lines: Text, event: dict[str, Any]) -> None:
+    rtype = str(event.get("type") or "?")
+    payload = event.get("payload")
+    payload = payload if isinstance(payload, dict) else {}
+    ts = str(event.get("ts") or "")[11:19]
+    target = payload.get("to")
+    style = _PHASE_STYLES.get(str(target or ""), "") if target else ""
+    lines.append(f"{ts} ", style="dim")
+    if rtype == "phase_decision" and target:
+        lines.append(f"{rtype} → {target}", style=style or "white")
+        reason = payload.get("reason")
+        if reason:
+            lines.append(f" ({reason})", style="dim")
+        detail = payload.get("detail")
+        if detail:
+            lines.append(f"\n      {detail}", style="dim italic")
         else:
-            lines.append(rtype, style="white")
-            reason = payload.get("reason") or payload.get("result")
-            if reason is not None:
-                lines.append(f" · {reason}", style="dim")
-        lines.append("\n")
-    if not shown:
+            gates = payload.get("gate_results")
+            missed = (
+                [name for name, ok in gates.items() if not ok]
+                if isinstance(gates, dict)
+                else []
+            )
+            if missed:
+                lines.append(
+                    f"\n      gate miss: {', '.join(missed)}", style="dim italic"
+                )
+    elif rtype in ("kernel_brief_materialized", "kernel_result_materialized"):
+        lines.append(rtype, style="bold yellow")
+        extra = payload.get("invocation_no") or payload.get("status")
+        if extra is not None:
+            lines.append(f" [{extra}]", style="dim")
+    elif rtype == "kernel_impl_notice":
+        lines.append(rtype, style="bold red")
+        lines.append("  ⚠ 冻结 internal 面——新 run 请注册 kernel impl=agent", style="red")
+    elif rtype == "run_stopped":
+        lines.append(f"{rtype}: {payload.get('reason', '')}", style="bold red")
+    elif rtype in ("op_baseline_result", "op_decision"):
+        # 老弧（internal）信号：新形态 run（impl=agent）里永不出现——
+        # 只在观察 internal 老 run 目录时在场，弱化展示不占主形态视觉
+        lines.append(f"{rtype} (老弧信号)", style="dim")
+        reason = payload.get("reason") or payload.get("result")
+        if reason is not None:
+            lines.append(f" · {reason}", style="dim")
+    else:
+        lines.append(rtype, style="white")
+        reason = payload.get("reason") or payload.get("result")
+        if reason is not None:
+            lines.append(f" · {reason}", style="dim")
+    lines.append("\n")
+
+
+def _render_task_history_line(lines: Text, entry: Any) -> None:
+    """任务级起止没有里程碑事件——这是 running now 消失那一刻唯一能补上
+    "刚跑完的是什么、结果如何"的来源（见 monitor.TaskHistoryEntry）。"""
+    ts = str(entry.finished_at or "")[11:19]
+    lines.append(f"{ts} ", style="dim")
+    ok = entry.state == "succeeded"
+    mark = "✓" if ok else "✗"
+    style = "green" if ok else "bold red"
+    attempt = f" (attempt {entry.attempt})" if entry.attempt > 1 else ""
+    lines.append(f"task {mark} {entry.kind}{attempt}", style=style)
+    if not ok and entry.error:
+        lines.append(f"\n      {_truncated(entry.error)}", style="dim italic")
+    lines.append("\n")
+
+
+def _truncated(text: str, limit: int = 160) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _timeline(frame: ProgressSnapshot) -> Any:
+    entries: list[tuple[str, Any, Any]] = [
+        (str(event.get("ts") or ""), _render_event_line, event)
+        for event in frame.events
+        if str(event.get("type")) in _HIGHLIGHT_EVENTS
+    ]
+    entries.extend(
+        (str(entry.finished_at or ""), _render_task_history_line, entry)
+        for entry in frame.task_history
+    )
+    entries.sort(key=lambda item: item[0])
+    lines = Text()
+    for _, render, payload in entries[-18:]:
+        render(lines, payload)
+    if not entries:
         lines.append("(awaiting highlight events…)", style="dim")
     return Panel(lines, title="timeline", border_style="dim")
+
 
 
 def live(console: Console | None = None) -> tuple[Console, Any]:

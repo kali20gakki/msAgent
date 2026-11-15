@@ -30,6 +30,7 @@ __all__ = [
     "ProgressSnapshot",
     "RunMonitor",
     "RunningTask",
+    "TaskHistoryEntry",
 ]
 
 _KERNEL_RESULT_NAME = "kernel_result.json"
@@ -48,6 +49,28 @@ class RunningTask:
     round_no: int = 0
     attempt: int = 1
     started_at: str | None = None
+
+
+@dataclass
+class TaskHistoryEntry:
+    """DB tasks 表里已终结（``succeeded``/``failed``）的一行。
+
+    事件流不记任务级起止——里程碑事件只在相位切换/决策路由时落，普通任务
+    （service.stop/domain.spawn/bench.perf…）跑完不产生任何里程碑。running
+    now 面板（:class:`RunningTask`）只显示"正在跑"，任务终结的瞬间那一行
+    就从表里消失；不补这层，timeline 里永远看不到"刚才这个任务跑完了、
+    结果怎样"——两个面板合起来仍有一段进度凭空消失的空窗。
+    """
+
+    task_id: str = ""
+    kind: str = ""
+    phase: str = ""
+    round_no: int = 0
+    attempt: int = 1
+    state: str = ""
+    error: str = ""
+    started_at: str | None = None
+    finished_at: str | None = None
 
 
 @dataclass
@@ -93,6 +116,7 @@ class ProgressSnapshot:
     prelude: PreludeFacts = field(default_factory=PreludeFacts)
     kernel: KernelFlow = field(default_factory=KernelFlow)
     running_tasks: list[RunningTask] = field(default_factory=list)
+    task_history: list[TaskHistoryEntry] = field(default_factory=list)
     stopped: str = ""
 
     def key_lines(self) -> list[str]:
@@ -104,6 +128,9 @@ class ProgressSnapshot:
             lines.append(
                 f"running: {task.kind} (attempt {task.attempt}) since {task.started_at}"
             )
+        for entry in self.task_history[-5:]:
+            mark = "ok" if entry.state == "succeeded" else "FAIL"
+            lines.append(f"done[{mark}]: {entry.kind} at {entry.finished_at}")
         p = self.prelude
         if p.baseline_median is not None:
             band = f" ±{p.noise_band_pct}%" if p.noise_band_pct is not None else ""
@@ -245,6 +272,7 @@ class RunMonitor:
             prelude=self._prelude,
             kernel=self._kernel,
             running_tasks=self._read_running_tasks(),
+            task_history=self._read_task_history(),
             stopped=self._stopped,
         )
 
@@ -540,4 +568,45 @@ class RunMonitor:
                 started_at=row["started_at"],
             )
             for row in rows
+        ]
+
+    def _read_task_history(self, limit: int = 30) -> list[TaskHistoryEntry]:
+        """只读 tap ``state/coordinator.db`` 的 tasks 表：近期已终结
+        （``succeeded``/``failed``）任务行——补 :class:`RunningTask` 消失后
+        的空窗（见 :class:`TaskHistoryEntry` docstring）。降级纪律与
+        :meth:`_read_running_tasks` 同款。
+        """
+        if not self._db_path.is_file():
+            return []
+        try:
+            uri = f"file:{self._db_path.resolve().as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        except sqlite3.Error:
+            return []
+        try:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT task_id, kind, phase, round_no, attempt, state, error, "
+                "started_at, finished_at FROM tasks WHERE run_id = ? "
+                "AND state IN ('succeeded', 'failed') AND finished_at IS NOT NULL "
+                "ORDER BY finished_at DESC LIMIT ?",
+                (self.run_dir.name, limit),
+            ).fetchall()
+        except sqlite3.Error:
+            return []
+        finally:
+            conn.close()
+        return [
+            TaskHistoryEntry(
+                task_id=str(row["task_id"] or ""),
+                kind=str(row["kind"] or ""),
+                phase=str(row["phase"] or ""),
+                round_no=int(row["round_no"] or 0),
+                attempt=int(row["attempt"] or 1),
+                state=str(row["state"] or ""),
+                error=str(row["error"] or ""),
+                started_at=row["started_at"],
+                finished_at=row["finished_at"],
+            )
+            for row in reversed(rows)  # DESC 查询结果反转回时间升序
         ]

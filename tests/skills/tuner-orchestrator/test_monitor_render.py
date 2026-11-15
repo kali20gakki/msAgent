@@ -218,3 +218,54 @@ def test_running_tasks_panel_renders_kind_and_elapsed(tmp_path: Path) -> None:
     assert "bench.perf" in text
     assert "attempt 2" in text
     assert "14m" in text
+
+
+def test_timeline_shows_a_finished_task_that_running_now_already_dropped() -> None:
+    """用户真机实锤：running now 绿框能看到进展，task 一终结那一行就消失，
+    timeline 却看不到它——任务级起止没有里程碑事件，task_history 补的就是
+    这段空窗。排序贴时间：事件与任务历史按时间戳合并渲染，不是两段互不
+    相关的列表。"""
+    from msagent.tuner_orchestrator.monitor import TaskHistoryEntry
+
+    frame = ProgressSnapshot(
+        run_dir="/tmp/run",
+        phase="E_PRIME_REPROFILE",
+        events=[
+            {
+                "seq": 1,
+                "ts": "2026-11-15T10:00:00+00:00",
+                "type": "phase_decision",
+                "payload": {"to": "E_PRIME_REPROFILE", "reason": "profile_ready"},
+            }
+        ],
+        task_history=[
+            TaskHistoryEntry(
+                task_id="r001-service.stop-0001",
+                kind="service.stop",
+                phase="E_PRIME_REPROFILE",
+                round_no=1,
+                attempt=1,
+                state="succeeded",
+                finished_at="2026-11-15T10:01:30+00:00",
+            ),
+            TaskHistoryEntry(
+                task_id="r001-domain.spawn-0001",
+                kind="domain.spawn",
+                phase="E_PRIME_REPROFILE",
+                round_no=1,
+                attempt=1,
+                state="failed",
+                error="端口 8008 被其他进程占用",
+                finished_at="2026-11-15T10:02:15+00:00",
+            ),
+        ],
+    )
+    text = _render_text(frame)
+    assert "task ✓ service.stop" in text
+    assert "task ✗ domain.spawn" in text
+    assert "端口 8008 被其他进程占用" in text
+    # 时间线顺序＝合并后按时间戳排（phase_decision 10:00 在最前，
+    # service.stop 10:01 居中，domain.spawn 10:02 在最后）
+    assert text.find("phase_decision") < text.find("service.stop") < text.find(
+        "domain.spawn"
+    )

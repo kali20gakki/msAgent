@@ -473,5 +473,104 @@ def test_running_tasks_absent_db_stays_empty(tmp_path: Path) -> None:
     assert frame.running_tasks == []
 
 
+def test_task_history_reads_recently_finished_rows(tmp_path: Path) -> None:
+    """任务终结没有里程碑事件——running now 消失的那一刻，task_history 是
+    timeline 唯一能补上"刚跑完的是什么、结果如何"的来源（B 真机实锤：
+    用户反馈 running now 能看到进展、timeline 却看不到）。"""
+    run_dir = tmp_path / "run"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "events").mkdir(parents=True)
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="demo")
+    task_id = "r001-service.stop-0001"
+    store.insert_task(
+        {
+            "task_id": task_id,
+            "kind": "service.stop",
+            "phase": "E_PRIME_REPROFILE",
+            "round_no": 1,
+            "state": "queued",
+            "idempotency_key": task_id,
+            "params": {},
+        }
+    )
+    finished = _now_iso()
+    store.update_task(task_id, state="succeeded", finished_at=finished)
+
+    frame = RunMonitor(run_dir).poll()
+    assert len(frame.task_history) == 1
+    entry = frame.task_history[0]
+    assert entry.kind == "service.stop"
+    assert entry.state == "succeeded"
+    assert entry.finished_at == finished
+    assert any("done[ok]: service.stop" in line for line in frame.key_lines())
+
+
+def test_task_history_includes_failed_rows_with_error(tmp_path: Path) -> None:
+    """负腿交付：failed 行也进场、带 error 原文（排障不用猜）。"""
+    run_dir = tmp_path / "run"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "events").mkdir(parents=True)
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="demo")
+    task_id = "r001-domain.spawn-0001"
+    store.insert_task(
+        {
+            "task_id": task_id,
+            "kind": "domain.spawn",
+            "phase": "E_PRIME_REPROFILE",
+            "round_no": 1,
+            "state": "queued",
+            "idempotency_key": task_id,
+            "params": {},
+        }
+    )
+    store.update_task(
+        task_id,
+        state="failed",
+        error="端口 8008 被其他进程占用",
+        finished_at=_now_iso(),
+    )
+
+    frame = RunMonitor(run_dir).poll()
+    assert len(frame.task_history) == 1
+    assert frame.task_history[0].state == "failed"
+    assert frame.task_history[0].error == "端口 8008 被其他进程占用"
+
+
+def test_task_history_excludes_running_rows(tmp_path: Path) -> None:
+    """负腿：running 态不进 task_history（词表只认 succeeded/failed——
+    与 running_tasks 的词表互斥，两边不重叠不漏项）。"""
+    run_dir = tmp_path / "run"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "events").mkdir(parents=True)
+    store = StateStore(run_dir, run_dir.name)
+    store.create_run(model="demo")
+    task_id = "r001-bench.perf-0001"
+    store.insert_task(
+        {
+            "task_id": task_id,
+            "kind": "bench.perf",
+            "phase": "BASELINE",
+            "round_no": 1,
+            "state": "queued",
+            "idempotency_key": task_id,
+            "params": {},
+        }
+    )
+    store.update_task(task_id, state="running", started_at=_now_iso())
+
+    frame = RunMonitor(run_dir).poll()
+    assert frame.task_history == []
+    assert len(frame.running_tasks) == 1
+
+
+def test_task_history_absent_db_stays_empty(tmp_path: Path) -> None:
+    """库缺席：降级空列表不炸（与 running_tasks 同降级纪律）。"""
+    run_dir = tmp_path / "run"
+    frame = RunMonitor(run_dir).poll()
+    assert frame.task_history == []
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
