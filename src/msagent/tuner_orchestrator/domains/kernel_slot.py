@@ -6,8 +6,10 @@ kernel_result 物化（adapter：内部终态→契约 result——status 五态
 Best 的 config_snapshot 提案、内部候选弧账本转 iteration_log、
 claimed_summary、identity_echo）。
 
-brief 复用黑盒契约的十段生成器（KERNEL 特化：``resource_grant`` 恒
-``null``＝提议型分型——进程内实现不授资源、脊柱量具即其测量面；
+brief 复用黑盒契约的十段生成器（KERNEL 特化：``resource_grant`` 分型单源＝
+登记表 ``impl=agent`` 槽位的 ``form``——``propositional`` 时恒 ``null``
+（脊柱量具即其测量面）；``leased`` 时授卡/授服务端口（卡号/端口解析复用
+域槽位同一套单源解析器，不新开契约语义，见 :func:`materialize_kernel_brief`）；
 ``slot=KERNEL``；``entry=first|reloop``；工作区＝``kernel/c{cycle}-
 r{invocation_no}`` 树——``invocation_no``＝KERNEL 这个槧位名自己被跨
 外层调起的第几次，与域槧位各自的独立计数同一把尺，彼此不干扰）。result
@@ -163,6 +165,25 @@ def materialize_kernel_brief(
         else _DEFAULT_WINDOW_S
     )
 
+    # 分型单源＝登记表（KERNEL 槽位化方案裁⑤同一把尺）：leased 时授卡/
+    # 授服务端口——卡号/端口解析复用域槽位同一套单源解析器（生成器内部
+    # 解析器直用，再写一份必然漂移），不是新开一套契约语义
+    from msagent.tuner_orchestrator.domains import registry as dreg
+
+    kernel_entry = dreg.builtin_registry().entry_for(dbrief.KERNEL_SLOT)
+    grant: dbrief.LeaseGrant | None = None
+    if kernel_entry is not None and kernel_entry.form == "leased":
+        port = resolved.get("port")
+        try:
+            service_ports = (int(port),) if port else ()
+        except (TypeError, ValueError):
+            service_ports = ()
+        grant = dbrief.LeaseGrant(
+            cards=dbrief._cards_from_resolved(resolved),
+            service_ports=service_ports,
+            lease_window_s=window_s,
+        )
+
     sources = dbrief.DomainBriefSources(
         run_dir=str(run_dir),
         slot=dbrief.KERNEL_SLOT,
@@ -183,6 +204,7 @@ def materialize_kernel_brief(
         read_only_extras=tuple(read_only_extras),
         entry=entry,
         result_name=KERNEL_RESULT_NAME,
+        grant=grant,
     )
     brief = dbrief.build_domain_brief(sources)
     workspace = dbrief.kernel_round_dir(run_dir, int(macro_cycle), int(invocation_no))
@@ -341,17 +363,27 @@ def materialize_kernel_result(
                             .get("effective_config", {})
                             .get("env", {})
                         ),
-                        "files": list(best.get("evidence") or []),
+                        # evidence 件只是证据引用（路径制、裸路径字符串），不是
+                        # file-change 条目（path+sha256+content 对象形）——两套
+                        # 形状不同，塞进 files[] 会被验账器判类型错；证据面已经
+                        # 走 evidence_refs 单源承载，这里不重复
+                        "files": [],
                     },
                     "rationale": "内部候选弧判卷后的生效面（keep 已物化；"
                     "实测桥接＝同一量具的内部 EV）",
                     "evidence_refs": list(best.get("evidence") or []),
-                    "expected_effect": None,
-                    "internal_validation": {
-                        "measured_by": "spine-internal-ev",
-                        "cumulative_gain_vs_baseline_pct": best.get(
-                            "cumulative_gain_vs_baseline_pct"
+                    "expected_effect": {
+                        "metric": dbrief.DEFAULT_MAXIMIZE_AXIS,
+                        "delta_pct": float(
+                            best.get("cumulative_gain_vs_baseline_pct") or 0.0
                         ),
+                        "confidence": "low",
+                        "conditions": "",
+                    },
+                    "internal_validation": {
+                        "self_tested": True,
+                        "protocol": "spine-internal-ev",
+                        "observed": best.get("cumulative_gain_vs_baseline_pct"),
                     },
                     "reversible": True,
                     "artifacts": [],

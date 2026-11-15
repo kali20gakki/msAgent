@@ -139,7 +139,7 @@ BUILTIN_AGENTS: dict[str, dict] = {
     pm.KERNEL_SLOT_KEY: {
         "entry": "kernel-agent",
         "impl": "agent",
-        "form": "propositional",
+        "form": "leased",
         "invocation": (
             PYTHON_PLACEHOLDER,
             "-m",

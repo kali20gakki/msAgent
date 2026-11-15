@@ -13,17 +13,18 @@ msagent.tuner_orchestrator.domains.kernel_agent_entry --brief {brief}
 
 分工：launcher（:func:`msagent.kernel_agent.launcher.invoke_kernel`）自带
 四重收口校验（brief 冻结未被改／SDK data 与盘上 result 同一对象／契约
-验过／轮次不超帽）与预算起算；本弹头补两件——
+验过／轮次不超帽）与预算起算；本弹头补三件——
 
 * **进程壳**：argv → asyncio.run（launcher 是 async 库函数）；
 * **独立审查回调**：launcher 要求正向交付必须过一道不由模型自证的
   review——本弹头以脊柱验账器（``verify_domain_result``）承担：只看
   交付证据（result/提案装载），不看会话 transcript，与 launcher 的
   「review 只吃 evidence」纪律一致。审查不过＝非零退出、盘上卷交
-  collect 侧按验账拒处置。
-
-v1 边界：``resource_grant=null``（提议型）——cleanup 回调缺席是 launcher
-的合法形态；租借型接线（让渡/收回/baseline_inventory 策展）候重测窗同批。
+  collect 侧按验账拒处置；
+* **租借型收尾回调**：登记表 ``form=leased``（当前登记值）时 brief 带
+  真实 ``resource_grant``，launcher 强制要求非 None 的 cleanup——本弹头
+  以 :func:`kernel_cleanup` 承担（REAP 标记收割，与 collect 终态同一套
+  机制，提议型调起时标记缺席自然空操作）。
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from typing import Any
 __all__ = [
     "CONFIG_ENV_VAR",
     "ENTRY_NAME",
+    "kernel_cleanup",
     "main",
     "resolve_config_path",
     "spine_review",
@@ -66,6 +68,21 @@ async def spine_review(brief: dict[str, Any], result: dict[str, Any]) -> dict[st
             ],
         }
     return {"verdict": "approve", "reviewer": "spine-verify"}
+
+
+async def kernel_cleanup(context: Any) -> None:
+    """租借型收尾：按 REAP 标记收割本次调起期间脱管的进程。
+
+    与 ``domain.collect`` 终态的 REAP 是同一套机制（:func:`reap_by_mark`），
+    这里是子进程退出前的第一道、collect 侧是兜底的第二道——两道幂等不
+    冲突（先收干净，后面再扫到的就是空表）。``TUNER_DOMAIN_REAP_MARK``
+    缺席（提议型调起，没有这个标记）即空操作。
+    """
+    from msagent.tuner_orchestrator.executors.domain import ENV_REAP_MARK, reap_by_mark
+
+    mark = os.environ.get(ENV_REAP_MARK, "")
+    if mark:
+        reap_by_mark(mark)
 
 
 def resolve_config_path(cli_value: str | None) -> str:
@@ -98,6 +115,7 @@ def _invoke(args: argparse.Namespace) -> None:
             config_path=Path(resolve_config_path(args.config)),
             run_dir=Path(args.run_root),
             review=review,
+            cleanup=kernel_cleanup,
         )
     )
     return asyncio_run

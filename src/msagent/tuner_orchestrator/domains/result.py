@@ -673,7 +673,7 @@ def _check_file_entry(entry: Any, *, where: str, errors: list[FieldError]) -> No
     evidence 区，防篡改门同一家族。
     """
     if not isinstance(entry, dict):
-        _err(errors, where, f"类型应为对象，实际为 {type(entry).__name__}")
+        _err(errors, where, "entry", f"类型应为对象，实际为 {type(entry).__name__}")
         return
     _reject_unknown(entry, _FILE_ENTRY_KEYS, where=where, errors=errors)
     _check_str(entry, "path", where=where, errors=errors)

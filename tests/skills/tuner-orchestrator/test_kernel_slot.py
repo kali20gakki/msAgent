@@ -74,8 +74,9 @@ _RESOLVED = {
 
 
 def test_kernel_brief_materializes_and_passes_the_validator(tmp_path: Path):
-    """KERNEL brief＝十段生成器 KERNEL 特化形：domain="kernel"、grant null、
-    entry 携带、result_path 尾段 kernel_result.json；词表门全过。"""
+    """KERNEL brief＝十段生成器 KERNEL 特化形：domain="kernel"、entry 携带、
+    result_path 尾段 kernel_result.json；词表门全过。登记表当前形态＝
+    leased（登记表裁⑤），grant 随之非空、卡号/端口复用 resolved 单源。"""
     run_dir = _seed_run(tmp_path)
     path = kernel_slot.materialize_kernel_brief(
         run_dir=run_dir,
@@ -92,8 +93,11 @@ def test_kernel_brief_materializes_and_passes_the_validator(tmp_path: Path):
     assert brief["entry"] == "first"
     assert brief["brief_id"] == "brief-kernel-c0-r1"
     assert brief["cycle"] == {"macro_cycle": 0, "round": 1}
-    # 提议型分型：进程内实现不授资源
-    assert brief["resource_grant"] is None
+    # 租借型分型（登记表当前默认）：卡号/端口复用 resolved 单源解析器
+    grant = brief["resource_grant"]
+    assert grant is not None
+    assert grant["nodes"][0]["cards"] == [4, 5, 6, 7]
+    assert grant["service_ports"] == {grant["nodes"][0]["host"]: [8008]}
     # 交卷件名＝边界面出口件名
     assert brief["process"]["result_path"].replace("\\", "/").endswith(
         "kernel_result.json"
@@ -102,6 +106,31 @@ def test_kernel_brief_materializes_and_passes_the_validator(tmp_path: Path):
         "kernel/c0-r1"
     )
     assert validate_domain_brief(brief, path=str(path)) == []
+
+
+def test_kernel_brief_is_propositional_when_registry_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """分型单源＝登记表：registry 条目若标 propositional，grant 恒 null
+    （A↔B 回退/历史配方照旧跑得通——分型不是写死的，是读登记表来的）。"""
+    from msagent.tuner_orchestrator.domains import registry as dreg
+    from msagent.tuner_orchestrator.phases import model as pm
+
+    monkeypatch.setitem(
+        dreg.BUILTIN_AGENTS[pm.KERNEL_SLOT_KEY], "form", "propositional"
+    )
+    run_dir = _seed_run(tmp_path)
+    path = kernel_slot.materialize_kernel_brief(
+        run_dir=run_dir,
+        resolved=dict(_RESOLVED),
+        params={},
+        macro_cycle=0,
+        invocation_no=1,
+        entry="first",
+        code_id="ecf43482",
+    )
+    brief = json.loads(path.read_text(encoding="utf-8"))
+    assert brief["resource_grant"] is None
 
 
 def test_kernel_brief_reloop_entry_and_invocation_key(tmp_path: Path):
@@ -498,7 +527,10 @@ def test_kernel_result_best_face_and_claimed_summary(tmp_path: Path):
         (path.parent / result["proposals"][0]).read_text(encoding="utf-8")
     )
     assert proposal["kind"] == "config_snapshot"
-    assert proposal["change"]["files"] == ["round-2/redeploy_result.json"]
+    # evidence 是证据引用（裸路径），不是 file-change 条目（path+sha256 对象
+    # 形）——两套形状不同，files[] 恒空，证据面走 evidence_refs 单源承载
+    assert proposal["change"]["files"] == []
+    assert proposal["evidence_refs"] == ["round-2/redeploy_result.json"]
     assert result["claimed_summary"] == {
         "best_proposal_id": "kernel-best-config-snapshot",
         "best_round": 2,
