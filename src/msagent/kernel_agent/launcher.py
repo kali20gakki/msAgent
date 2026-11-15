@@ -51,7 +51,11 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
             # SDK 硬截断在模型自己落卷之前——不落账会被 collect 当成进程崩溃
             # 处理，3 次就触发熔断且不留任何可读产物（B29 真机实锤：一天烧两
             # 机合计 5 次，其中一次烧掉 $50.66 API 费用、账面空白）。host 侧
-            # 兜底走契约已有的 exhausted 出口，不是发明新语义。
+            # 兜底走契约已有的 exhausted 出口（不能用 partial——schema 要求
+            # proposals 非空才能报 partial，而这里压根没有真实产出；
+            # negative_result() 本身也只收 needs_input/exhausted/failed，
+            # 三者都不是"还有料、retry 有意义"的语义——这是契约词表的缺口，
+            # 不是选错枚举值，候用户裁是否要开一个新状态）。
             max_turns = context.brief["process"]["budget"]["max_turns"]
             turns_used = result.usage.get("num_turns")
             if type(turns_used) is not int or turns_used < 0:
