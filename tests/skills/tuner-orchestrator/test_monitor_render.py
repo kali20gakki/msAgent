@@ -416,3 +416,29 @@ def test_light_frame_is_not_cropped_and_shows_no_false_hint() -> None:
     assert "phase_decision → BASELINE" in text
     assert "更早" not in text
     assert "还有" not in text
+
+
+def test_fitted_frame_leaves_headroom_below_terminal_height() -> None:
+    """压帧必须**严格低于**终端高度，不能压到"正好等于"。
+
+    rich 的 LiveRender 只在严格高于终端高度时才裁
+    （``if height > options.size.height``）——压到正好等于它不裁、整帧写满
+    全屏，此时任何一次光标换行都让终端滚一行，上面的面板被顶出屏幕、只剩
+    最后一段（时间线）留着闪，且**不会有省略号**（rich 认为没超）。真机
+    实锤就是这个形态。
+    """
+    frame = _overloaded_frame()
+    for height in (28, 30, 35, 40, 50, 60):
+        console = Console(
+            width=90,
+            height=height,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system=None,
+            record=True,
+        )
+        console.print(snapshot_renderable(frame, console=console))
+        rendered = len(console.export_text().rstrip("\n").splitlines())
+        assert rendered < height, (
+            f"终端 {height} 行渲染了 {rendered} 行——压到等高会触发 Live 滚动"
+        )

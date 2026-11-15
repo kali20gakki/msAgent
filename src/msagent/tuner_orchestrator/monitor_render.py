@@ -106,7 +106,9 @@ def snapshot_renderable(
         return _compose(frame, _static_budget())
     if console is not None:
         return _fitted(frame, console)
-    return _compose(frame, _initial_budget(frame, int(height or 0)))
+    return _compose(
+        frame, _initial_budget(frame, max(1, int(height or 0) - _LIVE_HEADROOM))
+    )
 
 
 def _static_budget() -> _Budget:
@@ -130,6 +132,16 @@ def _compose(frame: ProgressSnapshot, budget: _Budget) -> Any:
     return Group(*parts)
 
 
+# Live 重绘留白：rich 的 LiveRender 只在"严格高于"终端高度时才裁
+# （live_render.py: ``if height > options.size.height``），所以压到"正好等于
+# 终端高度"它不裁、整帧原样写满全屏——此时任何一次光标换行都让终端滚一行，
+# 上面的面板被顶出屏幕、只剩最后一段（时间线）留着闪（真机实锤：用户看到
+# 时间线跑到顶部占大半屏、上面的状态栏与调用栏全被吞、画面一闪一闪，且
+# 没有省略号——正因为 rich 认为"没超"所以压根没裁）。留两行余量：一行给
+# 换行滚动，一行给终端尺寸探测偏差（非 tty 时 rich 回落默认 25 行）。
+_LIVE_HEADROOM = 2
+
+
 def _measured_height(renderable: Any, console: Console) -> int:
     """出：``renderable`` 在该 console 宽度下的真实行数（含折行与边框）。"""
     try:
@@ -144,7 +156,7 @@ def _measured_height(renderable: Any, console: Console) -> int:
 
 def _fitted(frame: ProgressSnapshot, console: Console) -> Any:
     """按终端高度压帧：估算起步，按让位次序逐档收，每档实测收敛。"""
-    limit = console.height
+    limit = max(1, console.height - _LIVE_HEADROOM)
     budget = _initial_budget(frame, limit)
     renderable = _compose(frame, budget)
     for _ in range(24):
