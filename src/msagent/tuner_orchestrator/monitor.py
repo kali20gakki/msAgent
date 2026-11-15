@@ -180,7 +180,7 @@ def _load_json(path: Path) -> Any:
         return None
 
 
-_ACTIVITY_TEXT_LIMIT = 120
+_ACTIVITY_TEXT_LIMIT = 72
 
 
 def _truncated(text: str, limit: int = _ACTIVITY_TEXT_LIMIT) -> str:
@@ -194,8 +194,15 @@ def _activity_entries(kind: str, value: dict[str, Any]) -> list[tuple[str, str |
 
     消息族（AssistantMessage/UserMessage）的实际操作嵌在 ``value.content``
     列（ToolUseBlock/TextBlock/ToolResultBlock 的 ``asdict()`` 形，按键形
-    识别——原生消息体没有顶层 kind 字段，只能按内容形状猜块类型）；
-    application_tool/tool_request/tool_error 族已经是扁平形，直接取。
+    识别——原生消息体没有顶层 kind 字段，只能按内容形状猜块类型）。
+
+    **工具调用单源＝AssistantMessage 的 ToolUseBlock**：``tool_request`` 是
+    PreToolUse 钩子（``agent_sdk/claude.py::_tool_hook``）对**每个**工具调用
+    都发一条，``application_tool`` 是应用自注册工具的同款旁路——同一次调用
+    于是在 events.jsonl 里出现两到三遍，两边都渲染就是同一行连着铺好几次
+    （真机实锤：用户看到连续两行完全相同）。故这两族只取**结果**侧
+    （``application_result``/``tool_error``——那是 AssistantMessage 里没有的
+    事实），调用侧一律让 ToolUseBlock 单源承担。
     """
     entries: list[tuple[str, str | None]] = []
     if kind == "AssistantMessage":
@@ -217,12 +224,6 @@ def _activity_entries(kind: str, value: dict[str, Any]) -> list[tuple[str, str |
             content = block.get("content")
             preview = _truncated(content) if isinstance(content, str) else ""
             entries.append((f"tool_result {mark} {preview}".rstrip(), None))
-    elif kind in ("application_tool", "tool_request"):
-        name = value.get("name")
-        if isinstance(name, str) and name:
-            args = value.get("input")
-            hint = _truncated(json.dumps(args, ensure_ascii=False)) if isinstance(args, dict) else ""
-            entries.append((f"tool_use {name} {hint}".rstrip(), name))
     elif kind in ("application_result", "tool_error"):
         name = value.get("name")
         label = "tool_error" if kind == "tool_error" else "tool_result ok"
@@ -522,7 +523,10 @@ class RunMonitor:
                 activity.append(described)
                 if tool_name:
                     last_tool = tool_name
-            if kind.endswith("Message") or kind in ("tool_request",):
+            # 轮次只数消息族：tool_request 是 PreToolUse 钩子（每个工具调用
+            # 一条），把它计进轮次＝每次工具调用虚报一轮（同一次调用的
+            # AssistantMessage 已经计过了）
+            if kind.endswith("Message"):
                 turns += 1
         self._kernel.turns_seen = turns
         self._kernel.last_tool = last_tool

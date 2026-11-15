@@ -8,7 +8,7 @@ run 与解析层；换渲染面（纯文本/未来 Claude 插件直接读 snapsh
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 from rich.console import Console, Group
 from rich.live import Live
@@ -54,14 +54,71 @@ _HIGHLIGHT_EVENTS = (
 )
 
 
-def snapshot_renderable(frame: ProgressSnapshot) -> Any:
+class _Budget(NamedTuple):
+    """两段可伸缩面＋两段可压缩清单的行数预算（压帧的唯一旋钮面）。"""
+
+    activity: int
+    timeline_lines: int
+    hotspots: int
+    candidates: int
+
+
+# 静态上限（无高度预算时用）与保底行数（预算再紧也留这么多，宁可让 rich 兜底
+# 裁也不让面板空着——空面板看不出"是没数据还是被裁了"）
+_ACTIVITY_MAX = 8
+_TIMELINE_LINES_MAX = 24
+_HOTSPOTS_MAX = 5
+_CANDIDATES_MAX = 4
+_ACTIVITY_MIN = 2
+_TIMELINE_LINES_MIN = 3
+
+
+# 让位次序（压帧时按此逐档让）：活动feed 最啰嗦先让 → 热点/候选清单是
+# 信息面可压 → 时间线是历史记录面（看「全貌」主要靠它）最后让
+_SHRINK_ORDER = (
+    ("activity", _ACTIVITY_MIN),
+    ("hotspots", 0),
+    ("candidates", 0),
+    ("timeline_lines", _TIMELINE_LINES_MIN),
+)
+
+
+def snapshot_renderable(
+    frame: ProgressSnapshot,
+    *,
+    height: int | None = None,
+    console: Console | None = None,
+) -> Any:
     """出一帧的 rich 可渲染组合（头部摘要＋运行中任务＋PRELUDE 卡＋kernel 面板
-    ＋时间线）。"""
+    ＋时间线）。
+
+    给了 ``console``（或 ``height``）就**把整帧压进终端高度**：按
+    :data:`_SHRINK_ORDER` 逐档让位，每档用 :meth:`Console.render_lines` 实测
+    再收敛——手算 rich 的布局规则不可靠（面板边框、提示行、长行折行都会让
+    估算偏小）。装不下的**显式报条数**，不靠 rich 的
+    ``vertical_overflow="ellipsis"`` 裁成一个省略号：Live 是原地重绘，被裁掉
+    的内容不在 scrollback 里，往上翻也找不回来（真机实锤：90×40 窗口抓屏正好
+    40 行、末行就是 `...`，用户往下滚什么都没有）。
+
+    都不给＝不排预算，按静态上限（测试与一次性打印用）。
+    """
+    if console is None and height is None:
+        return _compose(frame, _static_budget())
+    if console is not None:
+        return _fitted(frame, console)
+    return _compose(frame, _initial_budget(frame, int(height or 0)))
+
+
+def _static_budget() -> _Budget:
+    return _Budget(_ACTIVITY_MAX, _TIMELINE_LINES_MAX, _HOTSPOTS_MAX, _CANDIDATES_MAX)
+
+
+def _compose(frame: ProgressSnapshot, budget: _Budget) -> Any:
     header = _header(frame)
     running_panel = _running_tasks_panel(frame)
-    prelude_panel = _prelude_panel(frame)
-    kernel_panel = _kernel_panel(frame)
-    timeline = _timeline(frame)
+    prelude_panel = _prelude_panel(frame, budget.hotspots)
+    kernel_panel = _kernel_panel(frame, budget.activity, budget.candidates)
+    timeline = _timeline(frame, budget.timeline_lines)
     parts = [header]
     if running_panel is not None:
         parts.append(running_panel)
@@ -73,9 +130,113 @@ def snapshot_renderable(frame: ProgressSnapshot) -> Any:
     return Group(*parts)
 
 
+def _measured_height(renderable: Any, console: Console) -> int:
+    """出：``renderable`` 在该 console 宽度下的真实行数（含折行与边框）。"""
+    try:
+        return len(
+            console.render_lines(
+                renderable, console.options.update(height=None), pad=False
+            )
+        )
+    except Exception:  # noqa: BLE001 - 量不出来就不收（宁可交 rich 兜底裁）
+        return 0
+
+
+def _fitted(frame: ProgressSnapshot, console: Console) -> Any:
+    """按终端高度压帧：估算起步，按让位次序逐档收，每档实测收敛。"""
+    limit = console.height
+    budget = _initial_budget(frame, limit)
+    renderable = _compose(frame, budget)
+    for _ in range(24):
+        over = _measured_height(renderable, console) - limit
+        if over <= 0:
+            return renderable
+        for field, floor in _SHRINK_ORDER:
+            current = getattr(budget, field)
+            if current > floor:
+                budget = budget._replace(
+                    **{field: max(floor, current - over)}
+                )
+                break
+        else:
+            return renderable  # 各档都到保底仍装不下：交 rich 兜底裁
+        renderable = _compose(frame, budget)
+    return renderable
+
+
+def _fixed_height(frame: ProgressSnapshot) -> int:
+    """出：固定段占的行数（不含 kernel 活动feed 与时间线两段可伸缩面）。
+
+    逐段按 :func:`snapshot_renderable` 的真实装配规则数——面板边框各 2 行、
+    grid 每行 1 行。宽度导致的折行不计（估偏小由调用方的安全余量兜）。
+    """
+    total = 1  # 头部摘要
+    if frame.running_tasks:
+        total += 2 + len(frame.running_tasks)
+    prelude = frame.prelude
+    if prelude.baseline_median is not None or prelude.hotspots:
+        total += 2
+        if prelude.baseline_median is not None:
+            total += 1
+        total += len(prelude.hotspots[:_HOTSPOTS_MAX])
+    kernel = frame.kernel
+    if kernel.workspace:
+        total += 2 + 1  # 边框＋state 行
+        if kernel.baseline_us is not None:
+            total += 1
+        total += len(
+            [
+                c
+                for c in kernel.candidates[-_CANDIDATES_MAX:]
+                if c.get("label") != "baseline"
+            ]
+        )
+        if kernel.best_label:
+            total += 1
+        if kernel.stop_action:
+            total += 1
+        if kernel.turns_seen is not None:
+            total += 1
+        detail = kernel.delivered
+        if isinstance(detail, dict) and detail.get("status_detail"):
+            total += 1
+    total += 2  # 时间线边框
+    return total
+
+
+def _initial_budget(frame: ProgressSnapshot, height: int) -> _Budget:
+    """入：``height`` 终端可用行数。出：起步预算（之后由 :func:`_fitted`
+    实测收敛）。
+
+    排序＝固定段 → 活动feed 保底 → 时间线吃剩余（时间线是历史记录面，看
+    「全貌」主要靠它）→ 时间线吃到上限后把余量还给活动feed。清单两段起步
+    按静态上限给，压不下去时由让位次序逐档收。
+    """
+    spare = height - _fixed_height(frame) - 1  # 留 1 行安全余量（折行兜底）
+    has_activity = bool(frame.kernel.workspace and frame.kernel.recent_activity)
+    if spare <= 0:
+        # 固定段本身就装不下：可伸缩两段给保底，清单两段交让位次序收
+        return _Budget(
+            _ACTIVITY_MIN if has_activity else 0,
+            _TIMELINE_LINES_MIN,
+            _HOTSPOTS_MAX,
+            _CANDIDATES_MAX,
+        )
+    activity = min(_ACTIVITY_MIN, spare) if has_activity else 0
+    timeline = min(_TIMELINE_LINES_MAX, spare - activity)
+    if has_activity:
+        activity = min(_ACTIVITY_MAX, activity + max(0, spare - activity - timeline))
+    return _Budget(
+        activity,
+        max(_TIMELINE_LINES_MIN, timeline),
+        _HOTSPOTS_MAX,
+        _CANDIDATES_MAX,
+    )
+
+
 def render_frame(console: Console, frame: ProgressSnapshot) -> None:
     """单帧渲染（无 Live 循环的场景：一次性打印当前状态）。"""
-    console.print(snapshot_renderable(frame))
+    console.print(snapshot_renderable(frame, console=console))
 
 
 def _header(frame: ProgressSnapshot) -> Any:
@@ -129,7 +290,9 @@ def _running_tasks_panel(frame: ProgressSnapshot) -> Any:
     return Panel(table, title="running now", border_style="green")
 
 
-def _prelude_panel(frame: ProgressSnapshot) -> Any:
+def _prelude_panel(
+    frame: ProgressSnapshot, hotspots_budget: int = _HOTSPOTS_MAX
+) -> Any:
     """PRELUDE 交付卡：run 级 baseline 读数＋profiling 热点 Top-N。"""
     prelude = frame.prelude
     if prelude.baseline_median is None and not prelude.hotspots:
@@ -144,17 +307,24 @@ def _prelude_panel(frame: ProgressSnapshot) -> Any:
             else ""
         )
         table.add_row("baseline", f"{prelude.baseline_median} qps{band}")
-    if prelude.hotspots:
-        rows = prelude.hotspots[:5]
+    if prelude.hotspots and hotspots_budget:
+        rows = prelude.hotspots[:hotspots_budget]
         for index, entry in enumerate(rows, start=1):
             name = str(entry.get("name") or entry.get("operator") or "?")
             score = entry.get("score_pct")
             score_text = f"{score}%" if score is not None else "?"
             table.add_row(f"hot {index}", f"{name} · {score_text}")
+        hidden = len(prelude.hotspots) - len(rows)
+        if hidden > 0:
+            table.add_row("", Text(f"（还有 {hidden} 个热点）", style="dim italic"))
     return Panel(table, title="PRELUDE · baseline / profile", border_style="cyan")
 
 
-def _kernel_panel(frame: ProgressSnapshot) -> Any:
+def _kernel_panel(
+    frame: ProgressSnapshot,
+    activity_budget: int = _ACTIVITY_MAX,
+    candidates_budget: int = _CANDIDATES_MAX,
+) -> Any:
     kernel = frame.kernel
     if not kernel.workspace:
         return None
@@ -176,7 +346,7 @@ def _kernel_panel(frame: ProgressSnapshot) -> Any:
         table.add_row("state", " · ".join(state_bits) or "starting")
     if kernel.baseline_us is not None:
         table.add_row("baseline", f"{kernel.baseline_us} µs (kernel_avg)")
-    for cand in kernel.candidates[-4:]:
+    for cand in kernel.candidates[-candidates_budget:] if candidates_budget else []:
         if cand.get("label") == "baseline":
             continue
         mark = "✓" if cand.get("ok") else "✗"
@@ -196,8 +366,11 @@ def _kernel_panel(frame: ProgressSnapshot) -> Any:
     if kernel.turns_seen is not None:
         tool = kernel.last_tool or "-"
         table.add_row("sdk session", f"{kernel.turns_seen} turns · last tool: {tool}")
-    for activity in kernel.recent_activity[-8:]:
+    for activity in kernel.recent_activity[-activity_budget:] if activity_budget else []:
         table.add_row("", Text(f"· {activity}", style="dim"))
+    hidden = max(0, len(kernel.recent_activity) - activity_budget)
+    if hidden:
+        table.add_row("", Text(f"（上面还有 {hidden} 条更早活动）", style="dim italic"))
     detail = kernel.delivered
     if isinstance(detail, dict):
         status_detail = detail.get("status_detail")
@@ -279,24 +452,68 @@ def _render_task_history_line(lines: Text, entry: Any) -> None:
     lines.append("\n")
 
 
-def _truncated(text: str, limit: int = 160) -> str:
+def _truncated(text: str, limit: int = 100) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def _timeline(frame: ProgressSnapshot) -> Any:
-    entries: list[tuple[str, Any, Any]] = [
-        (str(event.get("ts") or ""), _render_event_line, event)
+def _event_line_height(event: dict[str, Any]) -> int:
+    """出：该事件渲染占的行数（带 detail/gate-miss 子行的占 2 行）。"""
+    payload = event.get("payload")
+    payload = payload if isinstance(payload, dict) else {}
+    if str(event.get("type")) == "phase_decision" and payload.get("to"):
+        if payload.get("detail"):
+            return 2
+        gates = payload.get("gate_results")
+        if isinstance(gates, dict) and any(not ok for ok in gates.values()):
+            return 2
+    return 1
+
+
+def _task_line_height(entry: Any) -> int:
+    """出：该任务终结行渲染占的行数（失败带 error 原文的占 2 行）。"""
+    return 2 if (entry.state != "succeeded" and entry.error) else 1
+
+
+def _timeline(frame: ProgressSnapshot, line_budget: int = _TIMELINE_LINES_MAX) -> Any:
+    """时间线：里程碑事件＋任务终结记录按时间戳合并。
+
+    ``line_budget``＝可用行数（非条数——带子行的条目占 2 行）。从最新往回
+    填到预算用尽，略去的**显式报条数**：Live 是原地重绘，被裁掉的内容不在
+    scrollback 里，只给一个省略号等于让人对着翻不动的屏幕猜。
+    """
+    entries: list[tuple[str, Any, Any, int]] = [
+        (str(event.get("ts") or ""), _render_event_line, event, _event_line_height(event))
         for event in frame.events
         if str(event.get("type")) in _HIGHLIGHT_EVENTS
     ]
     entries.extend(
-        (str(entry.finished_at or ""), _render_task_history_line, entry)
+        (
+            str(entry.finished_at or ""),
+            _render_task_history_line,
+            entry,
+            _task_line_height(entry),
+        )
         for entry in frame.task_history
     )
     entries.sort(key=lambda item: item[0])
+
+    chosen: list[tuple[str, Any, Any, int]] = []
+    used = 0
+    # 略去提示自己也占一行，可能要略时先留出来
+    reserve = 1 if entries else 0
+    for item in reversed(entries):
+        if chosen and used + item[3] > max(1, line_budget - reserve):
+            break
+        chosen.append(item)
+        used += item[3]
+    chosen.reverse()
+
     lines = Text()
-    for _, render, payload in entries[-18:]:
+    dropped = len(entries) - len(chosen)
+    if dropped:
+        lines.append(f"（上面还有 {dropped} 条更早记录）\n", style="dim italic")
+    for _, render, payload, _height in chosen:
         render(lines, payload)
     if not entries:
         lines.append("(awaiting highlight events…)", style="dim")

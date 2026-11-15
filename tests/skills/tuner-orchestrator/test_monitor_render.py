@@ -269,3 +269,150 @@ def test_timeline_shows_a_finished_task_that_running_now_already_dropped() -> No
     assert text.find("phase_decision") < text.find("service.stop") < text.find(
         "domain.spawn"
     )
+
+
+def _overloaded_frame() -> ProgressSnapshot:
+    """各面板都塞满的帧（真机 KERNEL 迭代中期的形态）。"""
+    from msagent.tuner_orchestrator.monitor import (
+        PreludeFacts,
+        RunningTask,
+        TaskHistoryEntry,
+    )
+
+    return ProgressSnapshot(
+        run_dir="/data1/xm/orch-smoke/tuner-Qwen2.5-Coder-0.5B-20261115121710",
+        phase="E_PRIME_REPROFILE",
+        round_no=1,
+        running_tasks=[
+            RunningTask(
+                kind="domain.collect",
+                attempt=1,
+                started_at="2026-11-15T10:00:00+00:00",
+            )
+        ],
+        prelude=PreludeFacts(
+            baseline_median=260.5,
+            noise_band_pct=3.33,
+            hotspots=[
+                {"name": f"LongOperatorName{i}", "score_pct": 10.0} for i in range(5)
+            ],
+            hotspots_round=1,
+        ),
+        kernel=KernelFlow(
+            workspace="kernel/c0-r1",
+            invocation_no=1,
+            baseline_us=110.7,
+            candidates=[
+                {
+                    "label": f"candidate-{i}",
+                    "ok": True,
+                    "kernel_avg_us": 90.0,
+                    "precision_pass": True,
+                }
+                for i in range(4)
+            ],
+            best_label="candidate-3",
+            consecutive_no_gain=1,
+            stop_action="continue",
+            turns_seen=42,
+            last_tool="Bash",
+            recent_activity=[
+                f'tool_use Bash {{"command": "a long command number {i} with args"}}'
+                for i in range(20)
+            ],
+            delivered={"status": "partial", "status_detail": "best so far"},
+        ),
+        events=[
+            {
+                "seq": i,
+                "ts": f"2026-11-15T10:{i:02d}:00+00:00",
+                "type": "phase_decision",
+                "payload": {
+                    "to": "PROFILE",
+                    "reason": "recollect",
+                    "gate_results": {"PR-2": False, "PR-3": False},
+                },
+            }
+            for i in range(12)
+        ],
+        task_history=[
+            TaskHistoryEntry(
+                kind=f"task.kind.{i}",
+                state="failed",
+                error="a fairly long failure reason explaining what went wrong",
+                finished_at=f"2026-11-15T11:{i:02d}:00+00:00",
+                attempt=1,
+            )
+            for i in range(8)
+        ],
+    )
+
+
+def test_overloaded_frame_fits_the_terminal_height() -> None:
+    """满载帧压进终端高度——不靠 rich 的 vertical_overflow 裁。
+
+    真机实锤：90×40 窗口抓屏正好 40 行、末行是 `...`，往下滚什么都没有
+    （Live 原地重绘，被裁的内容根本没写出来）。验证窗的真实窗口就是 90×40。
+    """
+    frame = _overloaded_frame()
+    for width, height in ((90, 40), (90, 30), (120, 50), (100, 60)):
+        console = Console(
+            width=width,
+            height=height,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system=None,
+            record=True,
+        )
+        console.print(snapshot_renderable(frame, console=console))
+        rendered = len(console.export_text().rstrip("\n").splitlines())
+        assert rendered <= height, f"{width}x{height} 渲染 {rendered} 行仍溢出"
+
+
+def test_overloaded_frame_keeps_the_timeline_and_reports_what_it_dropped() -> None:
+    """压帧时时间线优先保留（看全貌主要靠它），略去的条数显式可见——
+    只给一个省略号等于让人对着翻不动的屏幕猜还有多少。"""
+    console = Console(
+        width=90,
+        height=40,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system=None,
+        record=True,
+    )
+    console.print(snapshot_renderable(_overloaded_frame(), console=console))
+    text = console.export_text()
+    assert "timeline" in text
+    assert "更早" in text  # 略去提示在场（不是静默裁掉）
+    # 时间线仍有真实条目（没被压成空壳）
+    assert "task" in text or "phase_decision" in text
+
+
+def test_light_frame_is_not_cropped_and_shows_no_false_hint() -> None:
+    """轻载帧不该被过度裁、也不该出现"还有更多"的假提示。"""
+    frame = ProgressSnapshot(
+        run_dir="/tmp/run",
+        phase="BASELINE",
+        round_no=1,
+        events=[
+            {
+                "seq": 1,
+                "ts": "2026-11-15T10:00:00+00:00",
+                "type": "phase_decision",
+                "payload": {"to": "BASELINE", "reason": "env_ready"},
+            }
+        ],
+    )
+    console = Console(
+        width=90,
+        height=40,
+        force_terminal=True,
+        legacy_windows=False,
+        color_system=None,
+        record=True,
+    )
+    console.print(snapshot_renderable(frame, console=console))
+    text = console.export_text()
+    assert "phase_decision → BASELINE" in text
+    assert "更早" not in text
+    assert "还有" not in text

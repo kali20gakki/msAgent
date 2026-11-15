@@ -276,7 +276,12 @@ def test_sdk_trace_tail_yields_turns_and_last_tool(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     frame = RunMonitor(run_dir).poll()
-    assert frame.kernel.turns_seen == 3
+    # 轮次只数消息族：tool_request 是 PreToolUse 钩子（每个工具调用一条），
+    # 把它也计进轮次＝每次工具调用虚报一轮（此前断言 3 就是在钉这个虚报——
+    # 同一次调用的 AssistantMessage 已经计过了）
+    assert frame.kernel.turns_seen == 1
+    # last_tool 仍从 tool_request 的 value.name 取（它是最后动过的工具名，
+    # 与"算不算一轮"是两件事）
     assert frame.kernel.last_tool == "Edit"
 
 
@@ -344,6 +349,61 @@ def test_sdk_trace_expands_tool_use_and_text_blocks_into_activity(
     assert any("running msopprof" in line for line in activity)
     assert any("tool_use Bash" in line and "msopprof" in line for line in activity)
     assert any("tool_result ok" in line and "latency=12.3us" in line for line in activity)
+    assert frame.kernel.last_tool == "Bash"
+
+
+def test_same_tool_call_logged_twice_renders_once(tmp_path: Path) -> None:
+    """同一次工具调用在 events.jsonl 里出现两遍（PreToolUse 钩子发
+    tool_request ＋ AssistantMessage 的 ToolUseBlock），活动feed 只渲染一遍
+    ——真机实锤：验证窗抓屏里连续两行完全相同，是双源重复渲染不是 agent
+    真调了两次。工具调用单源＝ToolUseBlock。"""
+    run_dir = tmp_path / "run"
+    _emit(
+        run_dir,
+        [
+            {
+                "type": "kernel_brief_materialized",
+                "payload": {
+                    "path": "kernel/c0-r1/kernel_brief.json",
+                    "invocation_no": 1,
+                },
+            },
+        ],
+    )
+    (run_dir / "kernel" / "c0-r1").mkdir(parents=True)
+    trace = run_dir / "agent-sdk" / "invocations" / "abc123" / "events.jsonl"
+    trace.parent.mkdir(parents=True)
+    call_input = {"command": "msopprof --op MatMulV2"}
+    trace.write_text(
+        "\n".join(
+            [
+                # 真机顺序：模型先发 AssistantMessage（含 ToolUseBlock），
+                # 工具执行前 PreToolUse 钩子再发一条同内容的 tool_request
+                json.dumps(
+                    {
+                        "type": "AssistantMessage",
+                        "value": {
+                            "content": [
+                                {"id": "t1", "name": "Bash", "input": call_input}
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {"type": "tool_request", "value": {"name": "Bash", "input": call_input}}
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    frame = RunMonitor(run_dir).poll()
+    tool_lines = [
+        line for line in frame.kernel.recent_activity if line.startswith("tool_use ")
+    ]
+    assert len(tool_lines) == 1, tool_lines
+    assert "msopprof --op MatMulV2" in tool_lines[0]
+    # last_tool 仍认得这次调用（两源都带工具名，取名不受单源化影响）
     assert frame.kernel.last_tool == "Bash"
 
 

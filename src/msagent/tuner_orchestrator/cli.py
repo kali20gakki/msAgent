@@ -1436,7 +1436,9 @@ def _follow(args: argparse.Namespace) -> int:
         with view:
             while not stopping:
                 frame = monitor.poll()
-                view.update(snapshot_renderable(frame))
+                view.update(
+                    snapshot_renderable(frame, console=out_console)
+                )
                 if _follow_should_stop_observing(frame, child):
                     break
                 time.sleep(0.5)
