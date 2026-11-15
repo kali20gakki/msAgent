@@ -60,11 +60,14 @@ def test_builtin_table_skip_list_filters_domains_not_kernel() -> None:
 
 def _enter_kernel_as_agent(tmp_path: Path, *, with_serving: bool = False):
     """出：停于 E_PRIME_REPROFILE 的协调器（登记表 kernel 条目缺省 impl=agent，
-    已走一次 PROFILE→E_PRIME_REPROFILE 的真迁移，entry 钩已物化 brief）。"""
+    已走一次 PROFILE→E_PRIME_REPROFILE 的真迁移，entry 钩已物化 brief；
+    让渡（service.stop）已确认——登记表当前默认 leased，spawn 前必过这步，
+    与域链共用同一检查函数 ``_yield_service_task``）。"""
     run_dir = _seed_run(tmp_path)
     coordinator = _coordinator_at(run_dir, pm.PROFILE, params={"skip_domains": ()})
     _apply(coordinator, pm.PROFILE, pm.E_PRIME_REPROFILE, pm.ExitReason.PROFILE_READY)
     assert coordinator.machine.phase == pm.E_PRIME_REPROFILE
+    _seed_kernel_task(coordinator, "service.stop", 1, "succeeded")
     return coordinator, run_dir
 
 
@@ -92,6 +95,28 @@ def test_old_run_without_skip_key_uses_the_internal_face(tmp_path: Path) -> None
         inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
         assert inputs["kernel_impl_agent"] is False
         assert "kernel_agent_brief" not in inputs
+    finally:
+        coordinator.close()
+
+
+def test_planner_yields_the_service_before_spawning_when_leased(
+    tmp_path: Path,
+) -> None:
+    """让渡检查未过（service.stop 尚无成功行）：规划器派 service.stop，不派
+    domain.spawn——与域链共用 ``_yield_service_task``，不是独立复刻一份
+    （此前 KERNEL 独立复刻的简化规划器就漏了这一步，leased 切换后真机会
+    撞服务/卡冲突）。"""
+    run_dir = _seed_run(tmp_path)
+    coordinator = _coordinator_at(run_dir, pm.PROFILE, params={"skip_domains": ()})
+    _apply(coordinator, pm.PROFILE, pm.E_PRIME_REPROFILE, pm.ExitReason.PROFILE_READY)
+    try:
+        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        context = coordinator._plan_context(  # noqa: SLF001
+            pm.E_PRIME_REPROFILE, 1, inputs
+        )
+        tasks = handlers.plan_tasks(context)
+        assert [t.kind for t in tasks] == ["service.stop"]
+        assert tasks[0].params == {"timeout_sec": 30}
     finally:
         coordinator.close()
 

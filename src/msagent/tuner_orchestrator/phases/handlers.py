@@ -199,6 +199,46 @@ class PlanContext:
                 return True
         return False
 
+    def gateway_backoff_remaining_s(self, kind: str) -> float:
+        """入：``kind`` 任务类型。出：还需等待的秒数（0＝可以立即派发）。
+
+        按本阶段本轮该 kind 最近一次失败起、往回数**连续** ``error_class==
+        ERROR_GATEWAY_TRANSIENT`` 的失败簇长度，算递增退避（1→2→4→8 分钟，
+        封顶 8 分钟）——借鉴网络客户端的退避重试，给共享网关自愈窗口
+        （~5 分钟）留够时间，不是放宽真错误的判定：簇被任何非瞬时网关失败
+        打断即清零（真错误仍按原节奏快速触发 L4 熔断，不受本退避影响）。
+        """
+        from msagent.tuner_orchestrator.executors.base import ERROR_GATEWAY_TRANSIENT
+
+        rows = [
+            row
+            for row in self.store.tasks_by_state("failed")
+            if row.get("phase") == self.phase
+            and int(row.get("round_no") or 0) == self.round_no
+            and row.get("kind") == kind
+        ]
+        if not rows:
+            return 0.0
+        rows.sort(key=lambda r: str(r.get("finished_at") or r.get("created_at") or ""))
+        streak = 0
+        for row in reversed(rows):
+            if row.get("error_class") != ERROR_GATEWAY_TRANSIENT:
+                break
+            streak += 1
+        if streak == 0:
+            return 0.0
+        last_finished = rows[-1].get("finished_at") or rows[-1].get("created_at")
+        if not last_finished:
+            return 0.0
+        try:
+            finished_at = datetime.fromisoformat(str(last_finished))
+        except ValueError:
+            return 0.0
+        schedule_s = (60.0, 120.0, 240.0, 480.0)
+        delay_s = schedule_s[min(streak - 1, len(schedule_s) - 1)]
+        elapsed_s = (datetime.now(timezone.utc) - finished_at).total_seconds()
+        return max(0.0, delay_s - elapsed_s)
+
     def next_seq(self) -> int:
         """出：本轮内下一个任务的序号（用于生成任务标识）。
 
@@ -1717,9 +1757,13 @@ def _kernel_agent_plan(context: PlanContext) -> list[Task]:
     """KERNEL impl=agent：E_PRIME_REPROFILE 驻留态下派 ``domain.spawn``／
     ``domain.collect``（``slot=kernel``，复用域执行器——两者域无关）。
 
-    恰一发车一收账，无提案迭代（``domain_machine`` 的多提案循环对 KERNEL
-    不适用：契约恰一支 Best 提案，产出直喂 ``_kernel_agent_decide``，
-    1112 设计档 §3.2「候选级 keep/rollback 全在单元内」）。
+    恰一发车一收账，无提案迭代（``domain_machine`` 的多提案测量/判定循环对
+    KERNEL 不适用：agent 自带真实资源〔leased〕自行测量/自行 keep-rollback，
+    脊柱不 redeploy/复测，只凭恰一支 result 在 close／域接手／reloop 三者间
+    路由——1112 设计档 §3.2「候选级 keep/rollback 全在单元内」）。资源生命
+    周期层（让渡/发车，leased 形态下 ``entry.form == "leased"`` 分支）与域链
+    共用 :func:`_yield_service_task`，不是独立复刻一份——这层和域插件的
+    形态完全一样，只是契约单元的内容不一样。
     """
     inputs = context.inputs
     if inputs.get("kernel_agent_result") is not None:
@@ -1749,6 +1793,13 @@ def _kernel_agent_plan(context: PlanContext) -> list[Task]:
                 side_effects=["domain_lease"],
             )
         ]
+    # 网关瞬时抖动退避（B24）：上一次 collect 判定为共享网关自愈窗口内的
+    # 瞬时信号（见 executors/domain.py::_classify_exit_without_result）时，
+    # 新发车按递增退避等够时间——真错误（非此 error_class）不受影响，仍
+    # 原速进入下面的发车/熔断
+    backoff_s = context.gateway_backoff_remaining_s("domain.collect")
+    if backoff_s > 0:
+        return []
     brief = inputs.get("kernel_agent_brief")
     if not isinstance(brief, dict):
         return []
@@ -1787,6 +1838,12 @@ def _kernel_agent_plan(context: PlanContext) -> list[Task]:
         "brief": brief,
     }
     if entry.form == "leased":
+        # 让渡（leased 序列第一步）：与域链（_domain_phase）共用同一个检查
+        # 函数，不是独立复刻的一份——两边分叉过一次就真的漏过这一步
+        # （leased 切换后真机会撞服务/卡冲突）
+        yield_task = _yield_service_task(context)
+        if yield_task is not None:
+            return [yield_task]
         grant = brief.get("resource_grant") or {}
         nodes = grant.get("nodes") or []
         params["grant_cards"] = list(nodes[0]["cards"]) if nodes else []
@@ -1801,6 +1858,26 @@ def _kernel_agent_plan(context: PlanContext) -> list[Task]:
 
 
 # ---------------------------------------------------------------- 域相位
+
+
+def _yield_service_task(context: PlanContext) -> Task | None:
+    """让渡（leased 序列第一步，§3.2 发车序列）：自家服务可能还占着卡/
+    端口，发车前先确认停毕——出：``service.stop`` 未完成时的任务，已完成
+    则 None（调用方据此判断可以继续往下发车）。
+
+    域链（``_domain_phase``）与 KERNEL（``_kernel_agent_plan``）共用同一个
+    让渡检查——leased 形态下"先停自家服务再发车"是资源生命周期层的通用
+    纪律，不分槽位；此前 KERNEL 走的是另一套简化规划器、独立复刻了一份
+    不带这步的 spawn 逻辑，两份实现分叉出真 bug（leased 切换后真机会撞
+    服务/卡冲突）。
+    """
+    if context.done("service.stop"):
+        return None
+    return context.task(
+        "service.stop",
+        {"timeout_sec": context.params.get("stop_timeout_sec", 30)},
+        side_effects=["service_lifecycle"],
+    )
 
 
 def _domain_phase(context: PlanContext) -> list[Task]:
@@ -1822,15 +1899,8 @@ def _domain_phase(context: PlanContext) -> list[Task]:
     if state == dm.DOMAIN_YIELD:
         # 让渡（leased 序列第一步）：确认停毕才发车——service_stopped 由
         # 判定层读 stop 行迁移 SPAWN，这里只管把停服任务派出去
-        if not context.done("service.stop"):
-            return [
-                context.task(
-                    "service.stop",
-                    {"timeout_sec": context.params.get("stop_timeout_sec", 30)},
-                    side_effects=["service_lifecycle"],
-                )
-            ]
-        return []
+        task = _yield_service_task(context)
+        return [task] if task is not None else []
     if state == dm.DOMAIN_SPAWN:
         return _domain_spawn(context)
     if state == dm.DOMAIN_COLLECT:

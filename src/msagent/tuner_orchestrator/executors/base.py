@@ -37,6 +37,11 @@ __all__ = [
 # 与派发层 RETRYABLE_ERROR_CLASSES 对应：仅以下类别会被重试
 ERROR_TIMEOUT = "timeout"
 ERROR_TRANSIENT_IO = "transient_io"
+# 共享网关自愈窗口期间的瞬时抖动（401/429/503 形）——不进
+# RETRYABLE_ERROR_CLASSES（那套是 tick 内立即二次重试，网关自愈要分钟级
+# 窗口，秒级重试只会在窗口没愈合时白烧）；退避节奏见
+# phases/handlers.py::PlanContext.gateway_backoff_remaining_s
+ERROR_GATEWAY_TRANSIENT = "gateway_transient"
 # 业务类失败，不重试
 ERROR_SCRIPT = "script_failed"
 ERROR_PRECISION = "precision"

@@ -86,6 +86,7 @@ from msagent.tuner_orchestrator.domains.result import load_result_proposals
 from msagent.tuner_orchestrator.domains.verify import verify_domain_result
 from msagent.tuner_orchestrator.executors.base import (
     ERROR_CONTRACT,
+    ERROR_GATEWAY_TRANSIENT,
     ERROR_SCRIPT,
     ExecutorDeps,
     artifact,
@@ -750,6 +751,35 @@ def _rel(deps: ExecutorDeps, path: Path) -> str:
 
 # ---------------------------------------------------------------- collect
 
+# 共享网关自愈窗口期间常见的瞬时信号（401/429/503 形）——curated 小表，不是
+# "任何带数字的报错都算瞬时"：故意窄，宁可漏判（落 ERROR_SCRIPT 走正常的
+# 快速失败路径，不耽误真错误该拦就拦）也不错判（把真错误误判成瞬时、
+# 白白拖慢熔断——B24 真机实锤：共享网关某席位触发限额自动切换，~5 分钟
+# 自愈窗口期间连撞 401 Invalid token，固定 3 次/约 3 分钟的熔断比网关自愈
+# 还快，在它恢复完之前就先拦停了）
+_GATEWAY_TRANSIENT_SIGNATURES = (
+    "401",
+    "429",
+    "503",
+    "invalid token",
+    "rate limit",
+    "rate_limit",
+    "overloaded",
+    "service unavailable",
+    "temporarily unavailable",
+)
+
+
+def _classify_exit_without_result(stderr_tail: str) -> str:
+    """入：``spawn.stderr.log`` 的尾段。出：命中已知瞬时网关信号即
+    :data:`ERROR_GATEWAY_TRANSIENT`（退避节奏见
+    ``phases/handlers.py::PlanContext.gateway_backoff_remaining_s``），
+    其余原样 :data:`ERROR_SCRIPT`（不猜，走既有的快速失败路径）。"""
+    lowered = stderr_tail.lower()
+    if any(signature in lowered for signature in _GATEWAY_TRANSIENT_SIGNATURES):
+        return ERROR_GATEWAY_TRANSIENT
+    return ERROR_SCRIPT
+
 
 def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """收账一个域轮（``domain.collect``）。
@@ -870,16 +900,19 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not _pid_alive(pid):
         # 无卷退出：REAP 照做（死主进程也可能留着 daemonize 的子孙）
         reaped = reap_by_mark(str(record.get("reap_mark") or ""))
+        stderr_tail = _tail(Path(str(record.get("stderr_log") or "")))
+        error_class = _classify_exit_without_result(stderr_tail)
         return failed(
             f"插件进程退出但未交回账件（pid={pid}，{result_path} 不在场）——"
-            "崩溃或被外部收割，域轮无产物。stdout 尾见 metrics"
-            "（完整日志在 spawn.stdout.log）",
-            ERROR_SCRIPT,
+            "崩溃或被外部收割，域轮无产物。stdout/stderr 尾见 metrics"
+            "（完整日志在 spawn.stdout.log/spawn.stderr.log）",
+            error_class,
             metrics={
                 "exit_without_result": True,
                 "pid": pid,
                 "reaped_pids": reaped,
                 "stdout_tail": _tail(Path(str(record.get("stdout_log") or ""))),
+                "stderr_tail": stderr_tail,
             },
         )
 
