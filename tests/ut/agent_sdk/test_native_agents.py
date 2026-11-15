@@ -1,0 +1,254 @@
+"""Native role graph contracts using the installed SDK's real definitions."""
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from types import SimpleNamespace
+
+import claude_agent_sdk as cc
+import pytest
+
+from msagent.agent_sdk import (
+    AgentCall,
+    AgentSDK,
+    BackendSpec,
+    SkillSpec,
+    SubagentSpec,
+    ToolPolicy,
+    ToolRegistry,
+)
+from msagent.agent_sdk.claude import ClaudeInvocation
+from msagent.agent_sdk.native_agents import NativeAgents
+from msagent.agent_sdk.trace import InvocationTrace
+
+
+def setup_graph(tmp_path, *, max_depth=2, remaining=8, independent=False):
+    registry = ToolRegistry()
+
+    async def fixture(arguments):
+        return {"receipt": "child-receipt"}
+
+    registry.register_tool("fixture", "Fixture", {"type": "object", "additionalProperties": False}, fixture)
+    skill = tmp_path / "guide"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("---\nname: guide\ndescription: Test\n---\nInspect evidence.")
+    leaf = SubagentSpec("leaf", "Review", BackendSpec("claude", "model"), "Review.", (), (),
+                        ToolPolicy(), ToolRegistry())
+    child = SubagentSpec(
+        "child", "Analyze", BackendSpec("claude", "other-model", {"ENDPOINT": "other"} if independent else {}),
+        "Analyze and call leaf subagent.", (SkillSpec("guide", skill),), (),
+        ToolPolicy(application=("fixture",)), registry, subagents={"leaf": leaf},
+    )
+    call = AgentCall("main", BackendSpec("claude", "model"), "Call child subagent.", (), (),
+                     ToolPolicy(builtin=("shell",)), ToolRegistry(), "run", "root", "Analyze.",
+                     tmp_path, tmp_path / "run", "approve", subagents={"child": child, "leaf": leaf})
+    root = ClaudeInvocation(call, InvocationTrace(call, None), None)
+    root.execution_limits = max_depth, 1, {"remaining": remaining}
+    root.session_id = "native-session"
+    graph = NativeAgents(root, cc, None)
+    root.native_agents = graph
+    return root, graph
+
+
+def allowed(result):
+    return result["hookSpecificOutput"]["permissionDecision"] == "allow"
+
+
+async def spawn(graph, role="child", *, agent_id="agent-child", parent=None, tool_id="spawn"):
+    request = {"tool_name": "Agent", "tool_input": {"subagent_type": role, "prompt": "work"}}
+    if parent:
+        request["agent_id"] = parent
+    assert allowed(await graph.tool_hook(request, tool_id, None))
+    await graph.start_hook({"agent_type": role, "agent_id": agent_id, "session_id": "native-session"}, None, None)
+    return graph.active[agent_id][0]
+
+
+def test_native_inventory_is_role_specific_and_no_delegate(tmp_path):
+    async def scenario():
+        root, graph = setup_graph(tmp_path)
+        options = await graph.options()
+        assert set(options.agents) == {"child", "leaf"}
+        assert options.agents["child"].model == "other-model"
+        assert options.agents["child"].skills == ["role-skills:guide"]
+        assert "Bash" not in options.agents["child"].tools
+        assert "Agent" not in options.agents["leaf"].tools
+        assert "Agent" in options.agents["child"].tools
+        assert "delegate" not in root._system_prompt([])
+        assert options.env["CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"] == "2"
+        assert not any(name.endswith("__delegate") for state in graph.templates.values() for name in state._allowed)
+
+    asyncio.run(scenario())
+
+
+def test_native_hooks_isolate_tools_skills_graph_and_record_results(tmp_path):
+    async def scenario():
+        root, graph = setup_graph(tmp_path)
+        options = await graph.options()
+        child = await spawn(graph)
+        for name, args in [("Bash", {}), ("Skill", {"skill": "role-skills:unselected"}),
+                           ("Agent", {"subagent_type": "general-purpose"}),
+                           ("Agent", {"subagent_type": "leaf", "resume": "old-agent"}),
+                           ("Agent", {"subagent_type": "leaf", "run_in_background": True})]:
+            assert not allowed(await graph.tool_hook({"agent_id": "agent-child", "tool_name": name,
+                                                       "tool_input": args}, name, None))
+        assert not allowed(await graph.tool_hook({"agent_id": "unknown", "tool_name": "Bash"}, "x", None))
+        runtime_name = f"mcp__{child.application_server}__fixture"
+        assert not allowed(await graph.tool_hook({"tool_name": runtime_name, "tool_input": {}}, "wrong-role", None))
+        decision = await graph.tool_hook({"agent_id": "agent-child", "tool_name": runtime_name,
+                                          "tool_input": {}}, "fixture", None)
+        arguments = decision["hookSpecificOutput"]["updatedInput"]
+        assert graph.application_state(arguments["_sdk_call"], graph.templates["child"]) is child
+        with pytest.raises(ValueError, match="authorized"):
+            graph.application_state(arguments["_sdk_call"], graph.templates["child"])
+        permission = root._permission(cc)
+        denied = await permission("Bash", {}, SimpleNamespace(agent_id="agent-child"))
+        assert isinstance(denied, cc.PermissionResultDeny)
+        leaf = await spawn(graph, "leaf", agent_id="agent-leaf", parent="agent-child", tool_id="nested")
+        assert json.loads((leaf.trace.path / "input.json").read_text())["parent_invocation_id"] == child.call.invocation_id
+        assert not allowed(await graph.tool_hook({"agent_id": "agent-leaf", "tool_name": "Agent",
+                                                  "tool_input": {"subagent_type": "child"}}, "forbidden", None))
+        await graph.stop_hook({"agent_id": "agent-leaf", "last_assistant_message":
+                               'Report:\n```json\n{"approved":true}\n```'}, None, None)
+        result = json.loads((leaf.trace.path / "result.json").read_text())
+        assert result["data"] == {"approved": True}
+        assert result["native_agent_id"] == "agent-leaf"
+        assert graph.permission_state("agent-leaf") is None
+        graph.finish()
+        assert json.loads((child.trace.path / "result.json").read_text())["error"]["code"] == "native_subagent_incomplete"
+        assert options.agents
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("limit", ["budget", "depth"])
+def test_native_spawns_enforce_shared_limits(tmp_path, limit):
+    async def scenario():
+        _, graph = setup_graph(tmp_path, max_depth=1 if limit == "depth" else 2,
+                               remaining=1 if limit == "budget" else 8)
+        await graph.options()
+        await spawn(graph)
+        result = await graph.tool_hook({"agent_id": "agent-child", "tool_name": "Agent",
+                                       "tool_input": {"subagent_type": "leaf"}}, "nested", None)
+        assert not allowed(result)
+        assert limit in result["hookSpecificOutput"]["permissionDecisionReason"]
+
+    asyncio.run(scenario())
+
+
+def test_distinct_backend_env_uses_independent_job(tmp_path):
+    async def scenario():
+        _, graph = setup_graph(tmp_path, independent=True)
+        options = await graph.options()
+        assert "child" not in options.agents
+        assert set(graph.independent_children["main"]) == {"child"}
+        assert "mcp__application__delegate" in graph.root._allowed
+
+    asyncio.run(scenario())
+
+
+def test_native_application_handler_records_child_evidence_and_strips_internal_argument(tmp_path):
+    async def scenario():
+        _, graph = setup_graph(tmp_path)
+        await graph.options()
+        child = await spawn(graph)
+        fake = SimpleNamespace(tool=lambda name, description, schema: lambda handler: SimpleNamespace(handler=handler))
+        tool = graph.templates["child"]._application_tools(fake, None)[0]
+        decision = await graph.tool_hook({"agent_id": "agent-child", "tool_name":
+                                          f"mcp__{child.application_server}__fixture", "tool_input": {}}, "fixture", None)
+        arguments = decision["hookSpecificOutput"]["updatedInput"]
+        result = await tool.handler(arguments)
+        assert json.loads(result["content"][0]["text"]) == {"receipt": "child-receipt"}
+        events = [json.loads(line) for line in (child.trace.path / "events.jsonl").read_text().splitlines()]
+        assert any(event["type"] == "application_result" and event["value"]["result"]["receipt"] == "child-receipt"
+                   for event in events)
+        replay = await tool.handler(arguments)
+        assert replay["isError"]
+
+    asyncio.run(scenario())
+
+
+def test_duplicate_same_role_spawns_require_unambiguous_start(tmp_path):
+    async def scenario():
+        _, graph = setup_graph(tmp_path)
+        await graph.options()
+        request = {"tool_name": "Agent", "tool_input": {"subagent_type": "child"}}
+        assert allowed(await graph.tool_hook(request, "one", None))
+        assert not allowed(await graph.tool_hook(request, "two", None))
+        with pytest.raises(RuntimeError, match="attribute"):
+            await graph.start_hook({"agent_type": "unregistered", "agent_id": "unknown"}, None, None)
+
+    asyncio.run(scenario())
+
+
+def test_independent_bridge_keeps_parent_identity_and_limits(tmp_path):
+    async def scenario():
+        root, graph = setup_graph(tmp_path, independent=True)
+        await graph.options()
+        received = []
+
+        def factory(call, trace, depth):
+            received.append((call, trace, depth))
+
+            async def invoke(arguments):
+                assert arguments == {"role_id": "child", "prompt": "analyze"}
+                return {"status": "completed", "data": {"answer": 42}}
+
+            return invoke
+
+        class Gate:
+            @asynccontextmanager
+            async def released(self):
+                yield
+
+        root.delegate_factory = factory
+        graph.gate = Gate()
+        fake = SimpleNamespace(tool=lambda *args: lambda handler: SimpleNamespace(handler=handler))
+        graph.cc = fake
+        tool = graph._bridge_tool(root)
+        decision = await graph.tool_hook({"tool_name": "mcp__application__delegate", "tool_input": {
+            "role_id": "child", "prompt": "analyze"}}, "delegate", None)
+        result = await tool.handler(decision["hookSpecificOutput"]["updatedInput"])
+        assert json.loads(result["content"][0]["text"])["data"] == {"answer": 42}
+        assert received[0][0].subagents == graph.independent_children["main"]
+        assert received[0][1] is root.trace
+        assert received[0][2] == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("termination", ["cancel", "timeout"])
+def test_native_children_are_finalized_when_parent_stream_is_interrupted(tmp_path, monkeypatch, termination):
+    async def scenario():
+        root, _ = setup_graph(tmp_path)
+        started, closed = asyncio.Event(), asyncio.Event()
+
+        async def query(prompt, options):
+            try:
+                yield cc.SystemMessage("init", {"session_id": "native-session"})
+                pre = options.hooks["PreToolUse"][0].hooks[0]
+                start = options.hooks["SubagentStart"][0].hooks[0]
+                assert allowed(await pre({"tool_name": "Agent", "tool_input": {
+                    "subagent_type": "child", "prompt": "work"}}, "spawn", None))
+                await start({"agent_type": "child", "agent_id": "child-id",
+                             "session_id": "native-session"}, None, None)
+                started.set()
+                await asyncio.sleep(10)
+            finally:
+                closed.set()
+
+        monkeypatch.setattr(cc, "query", query)
+        call = replace(root.call, run_dir=tmp_path / "interruption", timeout_sec=0.2 if termination == "timeout" else 5)
+        async with AgentSDK(max_concurrency=1) as sdk:
+            task = asyncio.create_task(sdk.run(call))
+            await asyncio.wait_for(started.wait(), 2)
+            if termination == "cancel":
+                task.cancel()
+            result = await task
+        assert closed.is_set()
+        assert result.status == ("cancelled" if termination == "cancel" else "timed_out")
+        records = [json.loads(path.read_text()) for path in (call.run_dir / "agent-sdk/invocations").glob("*/result.json")]
+        child = next(record for record in records if record["role_id"] == "child")
+        assert child["error"]["code"] == "native_subagent_incomplete"
+
+    asyncio.run(scenario())

@@ -1,8 +1,8 @@
 """Exercise the real adapter's stream handling with deterministic native messages."""
 
 import asyncio
-from dataclasses import dataclass, replace
 import json
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import pytest
@@ -31,6 +31,7 @@ class ResultMessage:
 @pytest.mark.parametrize("max_depth", [0, 1])
 def test_adapter_supplies_subagent_protocol_for_business_only_prompt(tmp_path, monkeypatch, max_depth):
     import sys
+
     from msagent.agent_sdk import SubagentSpec
 
     captured = []
@@ -38,14 +39,12 @@ def test_adapter_supplies_subagent_protocol_for_business_only_prompt(tmp_path, m
 
     async def query(prompt, options):
         captured.append(options)
-        tools = options.mcp_servers.get("application", {}).get("tools", [])
-        if tools:
-            delegate = next(tool for tool in tools if tool.name == "delegate")
-            assert delegate.schema["properties"]["role_id"]["enum"] == ["reviewer"]
-            response = await delegate.handler({"role_id": "reviewer", "prompt": "复核方案"})
-            child = json.loads(response["content"][0]["text"])
-            assert child["status"] == "completed"
-            assert child["data"] == {"approved": True}
+        assert options.mcp_servers == {}
+        assert list(options.agents) == (["reviewer"] if max_depth else [])
+        if max_depth:
+            assert options.agents["reviewer"].description == "独立复核专家"
+            assert "Agent" in options.tools
+            assert "Agent" not in options.disallowed_tools
         yield ResultMessage(
             session_id=f"session-{len(captured)}",
             structured_output={"text": "done", "data_json": '{"approved":true}'},
@@ -57,6 +56,7 @@ def test_adapter_supplies_subagent_protocol_for_business_only_prompt(tmp_path, m
         SystemMessage=SystemMessage,
         ResultMessage=ResultMessage,
         HookMatcher=lambda **kwargs: kwargs,
+        AgentDefinition=lambda **kwargs: SimpleNamespace(**kwargs),
         tool=lambda name, description, schema: lambda handler: SimpleNamespace(name=name, schema=schema, handler=handler),
         create_sdk_mcp_server=lambda **kwargs: kwargs,
     )
@@ -79,14 +79,13 @@ def test_adapter_supplies_subagent_protocol_for_business_only_prompt(tmp_path, m
         assert "delegate" not in business_prompt
         assert captured[0].system_prompt.startswith(business_prompt)
         if max_depth:
-            assert len(captured) == 2
-            assert "execute mcp__application__delegate" in captured[0].system_prompt
+            assert len(captured) == 1
+            assert "mcp__application__delegate" not in captured[0].system_prompt
             assert '"reviewer": "独立复核专家"' in captured[0].system_prompt
-            assert "No subagent invocation tool" in captured[1].system_prompt
-            assert captured[1].mcp_servers == {}
         else:
             assert len(captured) == 1
-            assert "No subagent invocation tool" in captured[0].system_prompt
+            assert "Registered native subagents" in captured[0].system_prompt
+            assert "Agent" in captured[0].disallowed_tools
             assert captured[0].mcp_servers == {}
 
     asyncio.run(scenario())
@@ -95,6 +94,7 @@ def test_adapter_supplies_subagent_protocol_for_business_only_prompt(tmp_path, m
 @pytest.mark.parametrize("skill_reference", ["role-skills:test-dispatch", "test-dispatch", "read-files", None])
 def test_adapter_supplies_skill_protocol_and_matching_tool_grants(tmp_path, monkeypatch, skill_reference):
     import sys
+
     from msagent.agent_sdk import SkillSpec
 
     source = tmp_path / "test-dispatch"
@@ -187,7 +187,10 @@ def test_adapter_maps_registered_application_names_without_broadening_grants(tmp
             assert '"get_main_fixture": "mcp__application__get_main_fixture"' in options.system_prompt
             assert "other_fixture" not in options.system_prompt
             tool = options.mcp_servers["application"]["tools"][0]
-            result = await tool.handler({})
+            authorized = await hook(
+                {"tool_name": "mcp__application__get_main_fixture", "tool_input": {}}, "execute", None
+            )
+            result = await tool.handler(authorized["hookSpecificOutput"]["updatedInput"])
             assert json.loads(result["content"][0]["text"]) == {"receipt": "fixture-receipt"}
         else:
             assert "SDK application tool invocation protocol" not in options.system_prompt

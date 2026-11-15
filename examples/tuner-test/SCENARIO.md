@@ -1,3 +1,12 @@
+# 当前原生 Agent 版本
+
+本场景现使用 Claude 原生 Agent，默认产生一个共享主会话和四个独立子代理 ID。
+optimizer → reviewer 是真实二级原生调用。子角色 Skill 由 AgentDefinition 原生预加载，
+主角色按需调用 Skill；验收同时检查预加载记录、实际工具回执、父子关系和业务结果镜像。
+后文保留的旧运行记录描述原 SDK delegate 的五会话实现，不代表当前运行语义。
+当前实现和命令以 README.md、run.py 与 docs/agent-sdk.md 为准。
+
+
 # 四角色 SDK 测试：职责、接入和演示
 
 本场景用合成热点优化任务验证 `msagent.agent_sdk`。外层 Claude Code 只负责

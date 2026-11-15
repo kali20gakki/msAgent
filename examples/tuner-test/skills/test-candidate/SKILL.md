@@ -12,5 +12,5 @@ description: 选择正确的合成优化候选方案，并通过二级 SDK 委�
 调用 `test-reviewer` 子 Agent。
 任务中提供 `scope=optimizer`、`run_token`、候选 ID、耗时和计算结果，
 要求复核角色调用自己的复核 skill 并返回自己的回执。等待真实工具返回。
-确认 SDK `status=completed` 且 `data.approved=true` 后，将返回的原始 `data`
+确认子 Agent 成功完成且业务数据 `approved=true` 后，将返回的原始业务数据
 对象作为 `nested_review` 放入最终结构化结果。

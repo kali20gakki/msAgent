@@ -22,9 +22,10 @@ REPO = HERE.parents[1]
 sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(HERE))
 
+from tuner_test_tools import fixture_context
+
 from msagent.agent_sdk import AgentConfig, AgentSDK
 from msagent.agent_sdk.skills import materialize_skills
-from tuner_test_tools import fixture_context
 
 CONFIG = HERE / "agent-sdk.yaml"
 EXPECTED_EDGES = Counter({
@@ -96,7 +97,7 @@ def preflight(*, runtime: bool = False) -> dict:
     if runtime:
         cc = importlib.import_module("claude_agent_sdk")
         fields = inspect.signature(cc.ClaudeAgentOptions).parameters
-        required = {"skills", "plugins", "hooks", "can_use_tool", "output_format", "strict_mcp_config"}
+        required = {"agents", "skills", "plugins", "hooks", "can_use_tool", "output_format", "strict_mcp_config"}
         missing = required - fields.keys()
         if missing:
             raise RuntimeError(f"Claude SDK lacks required options: {sorted(missing)}; upgrade claude-agent-sdk")
@@ -175,7 +176,14 @@ def verify(root: Path, source: dict, receipts: dict) -> dict:
                     for call, _, _ in calls if call["parent_invocation_id"] is not None)
     check("exact delegation graph including optimizer to reviewer", edges == EXPECTED_EDGES)
     sessions = [result.get("backend_session_id") for _, result, _ in calls]
-    check("five distinct native sessions", all(sessions) and len(set(sessions)) == 5)
+    native_ids = [result.get("native_agent_id") for call, result, _ in calls if call["parent_invocation_id"]]
+    native = any(native_ids)
+    if native:
+        check("one shared native session and four unique agents",
+              all(sessions) and len(set(sessions)) == 1 and len(native_ids) == len(set(native_ids)) == 4
+              and all(native_ids))
+    else:
+        check("five distinct independent sessions", all(sessions) and len(set(sessions)) == 5)
     all_receipts = []
     candidate = source["candidates"][0]
     saved = candidate["baseline_us"] - candidate["candidate_us"]
@@ -191,8 +199,10 @@ def verify(root: Path, source: dict, receipts: dict) -> dict:
         data = raw_data if isinstance(raw_data, dict) else {}
         requests = [event["value"] for event in events if event["type"] == "tool_request"]
         used_skills = {request.get("input", {}).get("skill") for request in requests if request.get("name") == "Skill"}
+        used_skills.update(skill for event in events if event["type"] == "skills_loaded"
+                           for skill in event["value"].get("skills", []))
         check(f"{label}: completed", result.get("status") == "completed")
-        check(f"{label}: required native skills invoked",
+        check(f"{label}: required native skills loaded or invoked",
               {f"role-skills:{name}" for name in ROLE_SKILLS.get(role, ())}.issubset(used_skills)
               and role in ROLE_SKILLS)
         raw_receipt = data.get("receipt")
@@ -201,12 +211,15 @@ def verify(root: Path, source: dict, receipts: dict) -> dict:
         # 旧产物使用 get_fixture；仅在该调用记录确实授权旧工具时兼容。
         fixture_tool = "get_fixture" if "get_fixture" in call.get("tool_policy", {}).get("application", []) else ROLE_TOOLS.get(role)
         tool_receipts = {event["value"].get("result", {}).get("receipt") for event in events
-                         if event["type"] == "application_result" and event["value"].get("name") == fixture_tool}
+                         if event["type"] == "application_result" and event["value"].get("name") == fixture_tool
+                         and isinstance(event["value"].get("result"), dict)}
         check(f"{label}: own tool receipt and identity",
               receipt is not None and receipts.get(receipt) == role and receipt in tool_receipts
               and data.get("role_id") == role and data.get("run_token") == source["run_token"])
         if role in {"test-analyst", "test-reviewer"}:
-            check(f"{label}: leaf has no delegation", not any(request.get("name") == "mcp__application__delegate" for request in requests))
+            check(f"{label}: leaf has no delegation", not any(
+                request.get("name") in {"Agent", "Task"} or request.get("name", "").endswith("__delegate")
+                for request in requests))
         if role == "test-analyst":
             check(f"{label}: hotspot", data.get("selected_op") == "transpose_copy" and number(data.get("hotspot_us"), candidate["baseline_us"]))
         if role in {"test-optimizer", "test-reviewer"}:

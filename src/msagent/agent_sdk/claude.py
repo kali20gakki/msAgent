@@ -12,9 +12,9 @@ from jsonschema import Draft202012Validator
 
 from .command import command_context, registered_command_error
 from .environment import claude_environment
-from .mcp import native_server, validate_mcp
+from .mcp import native_server
 from .models import BUILTIN_TOOLS, AgentCall
-from .skills import materialize_skills
+from .native_agents import NativeAgents
 from .trace import InvocationTrace
 
 # 只固定传输外壳；领域对象编码在 data_json，领域 schema 由控制面校验。
@@ -51,19 +51,23 @@ class ClaudeInvocation:
         self.text = ""
         self.structured = None
         self.permission_needed = False
+        self.execution_limits = (0, 1, {"remaining": 0})
+        self.native_agents = None
 
     async def execute(self, gate) -> tuple[str, dict | None]:
         import claude_agent_sdk as cc
 
         # 先验证外部能力、物化所选 Skill，再启动模型，避免会话中途才发现缺配置。
-        denied_mcp = await validate_mcp(self.call.mcp_servers, self.call.tool_policy.mcp)
-        plugins, skills = materialize_skills(self.call.skills, self.trace.path)
-        options = self._options(cc, plugins, skills, gate, denied_mcp)
+        self.native_agents = NativeAgents(self, cc, gate)
+        options = await self.native_agents.options()
         self.trace.write("runtime.json", {"system_prompt": options.system_prompt, "prompt": self._prompt()})
         # 超时或取消也关闭原生异步流，让后端有机会回收会话进程与连接。
-        async with aclosing(cc.query(prompt=self._prompt(), options=options)) as messages:
-            async for message in messages:
-                self._consume(cc, message)
+        try:
+            async with aclosing(cc.query(prompt=self._prompt(), options=options)) as messages:
+                async for message in messages:
+                    self._consume(cc, message)
+        finally:
+            self.native_agents.finish()
         if self.permission_needed:
             raise ClaudeFailure("approval_required", "A tool required approval", "needs_approval")
         if self.structured is None:
@@ -105,7 +109,9 @@ class ClaudeInvocation:
             "the envelope does not replace that artifact. Business instructions need not describe this envelope."
             "\n\n[SDK subagent invocation protocol]\n"
         )
-        if self.delegate is not None:
+        if self.native_agents is not None:
+            instructions += self.native_agents.subagent_prompt(self)
+        elif self.delegate is not None:
             instructions += (
                 "When the role instructions or skills ask you to call, delegate to, or use a subagent, "
                 "execute mcp__application__delegate. This is the runtime implementation of subagent calls. "
@@ -124,7 +130,15 @@ class ClaudeInvocation:
                 "report that subagent invocation is unavailable."
             )
         instructions += "\n\n[SDK skill invocation protocol]\n"
-        if skills:
+        if skills and self.native_agents is not None and self is not self.native_agents.root:
+            instructions += (
+                "The registered skills below are already loaded into this native subagent by the runtime. "
+                "When business instructions ask to use one, follow its loaded instructions and resources; "
+                "a second Skill tool call is not required. Registered names: "
+                + json.dumps({name: f"role-skills:{skill.id}" for skill in self.call.skills
+                              for name in (skill.id, *skill.aliases)}, ensure_ascii=False)
+            )
+        elif skills:
             instructions += (
                 "When instructions ask you to call or use a registered skill, invoke the Skill tool with "
                 "its skill argument set to the registered runtime name below. A short skill ID refers to "
@@ -152,7 +166,8 @@ class ClaudeInvocation:
                 "When instructions refer to an application tool by its registered name, invoke its "
                 "runtime tool using this mapping: "
                 + json.dumps(
-                    {name: f"mcp__application__{name}" for name in self.call.tool_policy.application},
+                    {name: f"mcp__{getattr(self, 'application_server', 'application')}__{name}"
+                     for name in self.call.tool_policy.application},
                     ensure_ascii=False,
                 )
                 + ". Supply arguments according to that tool's input schema. Use an empty object {} only "
@@ -230,24 +245,35 @@ class ClaudeInvocation:
 
             # 默认参数捕获本轮名称，避免循环闭包最终全部调用最后一个工具。
             async def handle(arguments, tool_name=name):
+                state = self
                 try:
-                    self.trace.event("application_tool", {"name": tool_name, "input": arguments})
+                    if self.native_agents is not None:
+                        arguments = dict(arguments)
+                        state = self.native_agents.application_state(arguments.pop("_sdk_call", None), self)
+                    state.trace.event("application_tool", {"name": tool_name, "input": arguments})
                     # 命令日志按 invocation 隔离；上下文不作为模型可填参数暴露。
-                    with command_context(self.trace.path / "commands", self.trace.redact):
-                        result = await self.call.tool_registry.invoke(tool_name, arguments)
-                    self.trace.event("application_result", {"name": tool_name, "result": result})
+                    with command_context(state.trace.path / "commands", state.trace.redact):
+                        result = await state.call.tool_registry.invoke(tool_name, arguments)
+                    state.trace.event("application_result", {"name": tool_name, "result": result})
                     response = {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
                     if registered_command_error(result):
                         response["isError"] = True
+                        response["is_error"] = True
                     return response
                 except asyncio.CancelledError:
                     # 取消必须继续传播，不能被包装成模型可忽略的普通工具错误。
                     raise
                 except Exception as exc:  # noqa: BLE001 -- application handlers are an external plugin boundary.
-                    self.trace.event("tool_error", {"name": tool_name, "error": str(exc)})
-                    return {"isError": True, "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}]}
+                    (state or self).trace.event("tool_error", {"name": tool_name, "error": str(exc)})
+                    return {"isError": True, "is_error": True,
+                            "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}]}
 
-            tools.append(cc.tool(name, registered.description, registered.input_schema)(handle))
+            schema = registered.input_schema
+            if self.native_agents is not None:
+                if "_sdk_call" in schema.get("properties", {}):
+                    raise ValueError("Application tool argument _sdk_call is reserved")
+                schema = {**schema, "properties": {**schema.get("properties", {}), "_sdk_call": {"type": "string"}}}
+            tools.append(cc.tool(name, registered.description, schema)(handle))
         if self.delegate is not None:
             schema = {
                 "type": "object",
@@ -268,6 +294,8 @@ class ClaudeInvocation:
         return tools
 
     async def _tool_hook(self, input_data, tool_use_id, context):
+        if self.native_agents is not None:
+            return await self.native_agents.tool_hook(input_data, tool_use_id, context)
         name = input_data.get("tool_name", "")
         arguments = input_data.get("tool_input", {})
         self.trace.event("tool_request", {"name": name, "input": arguments})
@@ -289,7 +317,10 @@ class ClaudeInvocation:
 
     def _permission(self, cc):
         async def decide(name, arguments, context):
-            if name not in self._allowed:
+            state = self
+            if self.native_agents is not None:
+                state = self.native_agents.permission_state(getattr(context, "agent_id", None))
+            if state is None or name not in state._allowed:
                 return cc.PermissionResultDeny(message="Tool is outside this role's tool policy")
             if self.call.approval_policy == "approve":
                 return cc.PermissionResultAllow(updated_input=arguments)
@@ -317,6 +348,8 @@ class ClaudeInvocation:
             # 尽早写恢复标识，执行后半段超时也能保留已建立的 session。
             self.trace.write("session.json", {"backend_session_id": session, "backend": asdict(self.call.backend)})
         if isinstance(message, cc.ResultMessage):
+            if getattr(message, "parent_tool_use_id", None):
+                return
             # 取最终汇总用量，不逐消息累加，避免对原生已汇总数据重复计数。
             self.usage = dict(message.usage or {})
             turns = getattr(message, "num_turns", None)

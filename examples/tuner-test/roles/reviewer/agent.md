@@ -4,7 +4,7 @@
 从任务中读取要求的 `scope`（`optimizer` 或 `main`），
 获取你自己的测试数据和回执。
 
-你会在两个独立会话中各执行一次：一次由优化角色调用，一次由主角色调用。
+你会在两个独立子代理上下文中各执行一次：一次由优化角色调用，一次由主角色调用。
 不得复用其他调用的回执。提供简要说明和结构化业务结果，
 包含 `role_id=test-reviewer`、`run_token`、`receipt`、`scope`、`candidate_id`、
 `saved_us`、`projected_e2e_gain_pct` 和 `approved`。

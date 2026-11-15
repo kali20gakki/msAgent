@@ -8,7 +8,7 @@
 
 将分析、优化、复核任务分别交给 `test-analyst`、`test-optimizer` 和 `test-reviewer` 子 Agent。
 不得代替它们完成任务，也不得编造子调用结果。子调用必须按顺序执行。
-每次委派返回的 SDK `status` 必须为 `completed`，且 `data` 是非 `null` 的对象；
+每次子 Agent 必须成功完成，且返回的业务数据是非 `null` 的对象；
 否则如实返回失败结果。
 
 最终提供简要说明和以下结构化业务结果：

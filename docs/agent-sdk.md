@@ -238,10 +238,23 @@ subagents:
 工具映射、任务上下文传递及返回状态处理约定。角色名称应与配置 ID 一致，业务仍需说明
 调用时机和子任务。别名自动解析、原有脚本或其他平台工具 API 的直接执行不在此范围内。
 
-当前实现仍是 msagent 自定义委派：适配层自动创建进程内 MCP 的 `delegate` 工具，
-调用 SDK 新建子角色会话，而非 `ClaudeAgentOptions.agents` 原生 subagent。
-无可用委派能力（叶子或达到深度上限）时，注入不可调用子角色的说明；
-实际工具授权及调用预算由代码执行，不仅依赖提示词约束。
+同一 Claude 运行环境中的子角色编译为 `ClaudeAgentOptions.agents` / `AgentDefinition`，
+由原生 `Agent` 拉起，支持嵌套调用。不同角色可以选择不同模型，但共享会话的进程环境。
+子角色配置了不同的后端环境或独立 `timeout_sec` 时，才使用 SDK 的独立任务委派，
+以保留其凭据、端点和独立时限。当前仍只实现 Claude 后端，不表示已支持其他提供方。
+
+原生调用通过 `agent_id` 识别角色，逐次校验工具、Skill、父子授权关系、深度和共享
+`max_calls` 预算；内置通用 Agent、fork、后台调用和原生子代理 resume 均未开放。
+当前 CLI 的 SubagentStart 不保证提供生成工具 ID；同时发起同名角色时，需等待前一次
+启动完成后再发起下一次，以确保父子归属不产生歧义。未知身份会被拒绝使用工具。
+
+原生子角色共享主会话 session ID，另有唯一的 `native_agent_id` 和 invocation trace。
+其最终报告解析为 `text` 和业务 `data`；可以返回 `text/data_json` 对象或纯业务 JSON。
+这不是由 JSON Schema 强制生成的子角色输出，解析失败会记录 `invalid_output`。
+子角色的领域成功与失败仍由父角色或宿主验收。
+
+子角色选择的 Skill 通过 `AgentDefinition.skills` 原生预加载，未必再次产生 Skill 工具调用。
+trace 将 `skills_loaded` 与实际 `Skill` 调用分别记录。主角色继续按需调用原生 Skill。
 
 SDK 不改写接入方的 MD 文件，也不替业务决定何时委派。已有 MD 若硬编码其他平台的
 工具调用语法，仍需评估兼容性；普通“调用 xxx 子 Agent”的职责描述无需改写。
@@ -252,9 +265,9 @@ SDK 不改写接入方的 MD 文件，也不替业务决定何时委派。已有
 
 | 能力 | 业务写法 | Claude 后端运行时 |
 |---|---|---|
-| 子角色 | 调用 `reviewer` 子 Agent | SDK 自动提供 delegate；子 ID 来自父角色的 `subagents` |
-| Skill | 调用 `guide` 或 `group:guide` Skill | `Skill` 工具调用 `role-skills:guide` |
-| 应用工具 | 调用 `inspect_model` 工具 | `mcp__application__inspect_model` |
+| 子角色 | 调用 `reviewer` 子 Agent | 默认原生 `Agent`；需要独立运行环境或时限的角色使用独立任务桥接 |
+| Skill | 调用 `guide` 或 `group:guide` Skill | 原生 Skill 或子角色 Skill 预加载；插件名称仅为内部标识 |
+| 应用工具 | 调用 `inspect_model` 工具 | 原生 MCP 桥接；子角色使用各自的服务器命名空间 |
 | 内置工具 | 调用 `read_file` | `Read`；`search` 按任务选择 `Glob` 或 `Grep` |
 | 外部 MCP | 调用 `knowledge/search` | `mcp__knowledge__search` |
 | 业务输出 | 返回所需业务字段及说明 | SDK 指导模型使用 `text/data_json` 信封，业务 MD 无需描述信封 |
@@ -287,3 +300,12 @@ Schema 不会因名字相同而自动兼容。映射不创建未注册的能力�
 ## 单次模型 turns 限制
 
 `AgentCall.max_turns` 和 `run_role(..., max_turns=N)` 可选，必须为正整数，透传 ClaudeAgentOptions.max_turns。max_calls 限制角色调用次数，两者含义不同。ResultMessage.num_turns 记入 AgentResult.usage["num_turns"]；未拿到终局消息时不伪造计数。此能力仅为独立 SDK 接口，未迁移旧 Tuner runner。
+
+`max_calls` 包括根调用、已授权的原生 Agent 启动请求和独立任务，整棵树共享；原生请求
+在调用前计数，即使运行时随后启动失败也不退还。`max_depth=0` 禁止派生子角色。
+`max_concurrency` 控制 SDK 独立会话数；原生运行时把等待中的父子代理都计入活跃数，
+因此其活跃代理上限设置为 `max(max_concurrency, max_depth)`。这两个计数不能等同。
+整棵原生子树受根调用取消和超时约束；需要单独时限的角色走独立任务。
+
+原生角色需要安装支持 `AgentDefinition.skills/maxTurns`、子代理身份 hook 和嵌套 Agent
+的 Claude SDK/CLI。本次验证使用 Python SDK 0.2.180 和 CLI 2.1.322。

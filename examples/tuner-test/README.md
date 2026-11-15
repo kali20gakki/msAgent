@@ -117,20 +117,22 @@ ANTHROPIC_BASE_URL=https://your-compatible-endpoint
 - `fixture.json`、`receipts.json`：本次合成输入和真实工具回执，模型完成前不写盘。
 - `agent-sdk/invocations/<hash>/`：每次调用的 input/session/result、events.jsonl 和 skill 插件副本。
 
-验收要求五次调用均完成，父子图准确、五个不同的 native session，所有预期的原生
-Skill 调用均出现；每个角色确实调用 YAML 注册的本角色测试数据工具、返回自己的随机回执；正确排除
+验收要求五次调用均完成，父子图准确、一个共享 native session 和四个不同的 native agent ID，
+主角色实际调用 Skill、子角色按 AgentDefinition 原生预加载所选 Skill；每个角色确实调用
+YAML 注册的本角色测试数据工具、返回自己的随机回执；正确排除
 精度失败候选、收益计算正确，并且父输出保留子角色原始 data。
-只读 Skill 文件不算原生 Skill 调用，只有主角色声称“子任务成功”也不算通过。
+只读 Skill 文件不算原生 Skill 调用；预加载记录与实际 Skill 工具调用分别记录。
+只有主角色声称“子任务成功”也不算通过。
 
 Python 会打印开始/工具/结束进度；CC 是否逐条刷新 Bash 输出取决于它的显示方式。
-这不是 CC 原生 Agent/Task 面板。完整消息写在 trace，SDK 本身未改为 UI 桥接。
+内部使用 CC 原生 Agent；外层终端是否显示其子代理面板取决于宿主 UI。完整消息写在 trace。
 
 ## subagent 能否继续调用 subagent
 
-在**本项目的 SDK delegate 机制**中可以：子角色已注册、父角色 subagents 显式授权、
-引用图无环且深度/次数/时间预算允许时，SDK 创建下一层新会话。
+可以：子角色已注册、父角色 subagents 显式授权、引用图无环且深度/次数/时间预算允许时，
+Claude 原生 Agent 在自己的上下文中继续调用下一层 Agent。
 本场景以 optimizer→reviewer 的真实调用记录验证它。
-这不代表 Claude Code 原生 Task/Agent 子代理也支持递归；本 SDK 禁用了原生工具。
+本例深度为 2。原生并发上限至少为 2，因为等待子任务的 optimizer 也计入活跃代理数。
 
 ## 本地验证范围
 
