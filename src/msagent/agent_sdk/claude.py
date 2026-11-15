@@ -59,6 +59,7 @@ class ClaudeInvocation:
         denied_mcp = await validate_mcp(self.call.mcp_servers, self.call.tool_policy.mcp)
         plugins, skills = materialize_skills(self.call.skills, self.trace.path)
         options = self._options(cc, plugins, skills, gate, denied_mcp)
+        self.trace.write("runtime.json", {"system_prompt": options.system_prompt, "prompt": self._prompt()})
         # 超时或取消也关闭原生异步流，让后端有机会回收会话进程与连接。
         async with aclosing(cc.query(prompt=self._prompt(), options=options)) as messages:
             async for message in messages:
@@ -82,15 +83,101 @@ class ClaudeInvocation:
             "\n\nExecution contract: You are running unattended. Complete the assigned role task within its "
             "authorization and return the required output. Do not wait for human confirmation or enter plan mode. "
             "Choose ordinary implementation details yourself. If blocked, explain the reason in the result. "
-            "Return text and data_json using the structured output contract. data_json is a JSON-encoded domain "
-            "result object (including its own status when applicable), or null. Tool results are evidence; "
+            "Tool results are evidence; "
             "do not claim a tool succeeded when it returned an error."
         )
-        if self.delegate:
-            instructions += "\nAvailable delegated roles: " + json.dumps(
-                {name: child.description for name, child in self.call.subagents.items()}, ensure_ascii=False
-            )
         return self.call.prompt + instructions
+
+    def _system_prompt(self, skills: list[str]) -> str:
+        # 业务 MD 使用注册名称；Skill、应用工具和子角色的调用协议由适配层负责。
+        instructions = (
+            "\n\n[SDK runtime adaptation]\n"
+            "The role description and skills define business behavior. The following protocols map "
+            "registered names to this runtime; they do not change the business task or grant extra permissions. "
+            "Use the capability category (skill, subagent, application, builtin or external MCP tool) to "
+            "disambiguate names. If a name is ambiguous, do not guess a different capability.\n"
+            "\n[SDK output protocol]\n"
+            "Preserve the domain output fields and meaning required by the role or skill. Deliver the final "
+            "answer through the configured structured output envelope: text is the human-readable answer; "
+            "data_json is a JSON-encoded domain object (including its domain status if applicable), or null "
+            "if no structured domain object is required. Do not put envelope fields into the domain object. "
+            "If business instructions require writing an artifact, still write it using authorized tools; "
+            "the envelope does not replace that artifact. Business instructions need not describe this envelope."
+            "\n\n[SDK subagent invocation protocol]\n"
+        )
+        if self.delegate is not None:
+            instructions += (
+                "When the role instructions or skills ask you to call, delegate to, or use a subagent, "
+                "execute mcp__application__delegate. This is the runtime implementation of subagent calls. "
+                "Its arguments must contain exactly role_id (the configured child ID) and prompt "
+                "(a string with the task and required evidence). Child sessions do not inherit your message "
+                "history: include all necessary context in prompt. Wait for the tool result; do not simulate "
+                "the child or substitute native Agent/Task tools. The result contains role_id, invocation_id, "
+                "status, text, data and error. Check status before using data; report failures honestly. "
+                "Only these child IDs are authorized: "
+                + json.dumps({name: child.description for name, child in self.call.subagents.items()}, ensure_ascii=False)
+            )
+        else:
+            instructions += (
+                "No subagent invocation tool is available for this invocation. Do not simulate a child call "
+                "or use Agent/Task or shell commands to bypass this boundary. If the task requires a child, "
+                "report that subagent invocation is unavailable."
+            )
+        instructions += "\n\n[SDK skill invocation protocol]\n"
+        if skills:
+            instructions += (
+                "When instructions ask you to call or use a registered skill, invoke the Skill tool with "
+                "its skill argument set to the registered runtime name below. A short skill ID refers to "
+                "the same name with the role-skills: prefix. If the role or skill explicitly permits or "
+                "requires directly reading SKILL.md and its resources, honor that workflow using authorized "
+                "file tools; this name mapping does not require a Skill invocation in that case. "
+                "Distinguish reading skill files from invoking the Skill tool when reporting evidence. "
+                "Follow the skill's instructions "
+                "within this role's tool permissions. Available skill names: "
+                + json.dumps(skills, ensure_ascii=False)
+                + ". Registered skill ID and YAML selector mappings: "
+                + json.dumps(
+                    {name: f"role-skills:{skill.id}" for skill in self.call.skills
+                     for name in (skill.id, *skill.aliases)}, ensure_ascii=False,
+                )
+            )
+        else:
+            instructions += (
+                "No registered skills or Skill tool are available for this invocation. Do not claim a "
+                "skill was invoked when it was not."
+            )
+        if self.call.tool_policy.application:
+            instructions += (
+                "\n\n[SDK application tool invocation protocol]\n"
+                "When instructions refer to an application tool by its registered name, invoke its "
+                "runtime tool using this mapping: "
+                + json.dumps(
+                    {name: f"mcp__application__{name}" for name in self.call.tool_policy.application},
+                    ensure_ascii=False,
+                )
+                + ". Supply arguments according to that tool's input schema. Use an empty object {} only "
+                "when its schema permits it and no arguments are needed. Wait for its actual result; do not simulate execution. "
+                "These mappings do not authorize any other tool."
+            )
+        if self.call.tool_policy.builtin:
+            instructions += (
+                "\n\n[SDK builtin tool invocation protocol]\n"
+                "Use these YAML builtin tool mappings and each runtime tool's actual argument schema: "
+                + json.dumps({name: BUILTIN_TOOLS[name] for name in self.call.tool_policy.builtin}, ensure_ascii=False)
+                + ". For search use Glob to find paths and Grep to find text. A one-to-many mapping "
+                "selects the appropriate operation; it does not mean invoke every tool."
+            )
+        if self.call.tool_policy.mcp:
+            instructions += (
+                "\n\n[SDK external MCP tool invocation protocol]\n"
+                "Use these exact YAML server/tool mappings and the runtime tool's argument schema: "
+                + json.dumps({name: "mcp__" + name.replace("/", "__", 1)
+                              for name in self.call.tool_policy.mcp}, ensure_ascii=False)
+                + ". A bare tool name may refer to an external MCP tool only when it uniquely identifies "
+                "an authorized tool without colliding with another tool. Otherwise use server/tool. "
+                "Connected servers do not grant access to unlisted tools."
+            )
+        return self.call.system_prompt + instructions
 
     def _options(self, cc, plugins, skills, gate, denied_mcp=()):
         native = []
@@ -114,7 +201,7 @@ class ClaudeInvocation:
             "cwd": str(self.call.workspace),
             "model": self.call.backend.model,
             "env": claude_environment(self.call.backend.model, self.call.backend.env),
-            "system_prompt": self.call.system_prompt,
+            "system_prompt": self._system_prompt(skills),
             "tools": native,
             # 不走原生自动 allow 快捷路径，统一交 hook/权限回调处理本次策略。
             "allowed_tools": [],

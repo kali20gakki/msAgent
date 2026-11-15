@@ -113,6 +113,12 @@ backends:
 
 顶层 `application_tools` 的每项声明 `description`、对象类型的 `input_schema` 和 `handler`。Python handler 指定 `file` 或 `module`，以及 `function`；函数接收一个 dict，以异步方式返回可 JSON 序列化的 dict。命令 handler 指定 `type: command`、固定的 `command`，以及可选的 `args`、`cwd`、`env`、`timeout_sec` 和 `output`。参数支持标量 `{property}` 替换，不会隐式启动 shell。准确的字段、类型和默认值见 Schema。
 
+业务 MD 可以直接写“调用 `get_main_fixture` 工具”，使用 YAML 注册名称。
+SDK 在运行时统一注入本角色已授权应用工具的名称映射（如
+`get_main_fixture` → `mcp__application__get_main_fixture`）和遵循输入 Schema 的约定。
+无输入字段时运行时传入 `{}`，无需在业务说明中重复强调。自然语言映射不会扩大工具授权。
+MCP 前缀属于当前后端的运行时名称，仍会出现在 trace 中供核查。
+
 顶层 `mcp_servers` 可选择 `transport: stdio`，配置 `command` 以及可选的 `args`、`cwd`、`env`；也可选择 `transport: http|sse`，配置 `url` 和可选的 `headers`。其中 HTTP 指 MCP Streamable HTTP。角色选择服务后会建立连接，工具授权仍须通过 `tools.mcp` 单独声明。运行前检查会验证授权工具是否存在。
 
 角色、后端和 MCP 配置值支持 `${NAME}` 展开。应用工具只在命令 handler 的 `env` 中展开环境变量引用，提示词文件正文不展开。JSON Schema 负责结构校验；加载器还会校验文件路径、引用、引用图环、工具参数 Schema，以及合并后的提示词是否为空。
@@ -182,6 +188,17 @@ skills:
 
 如果只希望代理按路径读取说明，也可以完全省略 YAML 的 `skills`，在 `agent.md` 中明确文件位置，并授予 `read_file`。这属于普通文件读取，不会自动注册原生 Skill；`skills` 和 `skill_roots` 也不是文件读取的隔离边界。
 
+业务 MD 只需写“调用 `ops-performance-tuning` 这个 Skill”，也兼容完整运行时名称，
+无需重复指定“使用原生 Skill 工具”或
+“不能用 Read 代替”。适配层在运行时系统提示词中统一注入已注册名称、短 ID 映射及
+Skill 工具调用约定。角色或 Skill 明确允许或要求直接读取 `SKILL.md` 和资料时，保留该路径，
+使用已授权的文件工具；读取文件与原生 Skill 调用应分别记录，不能混称。前提是该 Skill 已在角色 YAML 的 `skills` 中选择；自然语言提及
+不会自动授予未配置的 Skill。协议注入是对模型的执行指导，实际调用仍应通过 trace 验证。
+分组选择器本身（例如 `operator:ops-performance-tuning`）也会保留为映射名；
+`operator:*` 为展开出的每个 Skill 保留 `operator:具体名称`。同一 Skill 经多个分组
+选择时合并映射，不重复注册插件。显式 `id/path` 以配置的 ID 为业务名称；
+源文件 frontmatter 的旧 name 不会自动成为别名。
+
 ## 调用已注册角色
 
 ```python
@@ -205,6 +222,67 @@ async def optimize():
 
 SDK 返回 `status="completed"` 表示执行和输出外壳处理完成。领域 Schema 校验、测量、验收和阶段变更由协调器负责。配置校验和普通单元测试不会发起模型认证请求或 NPU 任务。
 
+
+## 子角色调用协议由 SDK 注入
+
+接入方在角色 MD 或 Skill 中只需写业务意图，例如“调用 reviewer 子 Agent 复核方案”。
+在 YAML 的 `roles` 中注册该角色，并在父角色的 `subagents` 中授权：
+
+```yaml
+subagents:
+  reviewer: 独立复核优化方案
+```
+
+接入方不必在 MD 中写 `mcp__application__delegate`、参数格式或禁用原生工具的说明。
+适配层在保留业务系统提示词的基础上，统一追加运行时协议，提供授权子角色 ID、描述、
+工具映射、任务上下文传递及返回状态处理约定。角色名称应与配置 ID 一致，业务仍需说明
+调用时机和子任务。别名自动解析、原有脚本或其他平台工具 API 的直接执行不在此范围内。
+
+当前实现仍是 msagent 自定义委派：适配层自动创建进程内 MCP 的 `delegate` 工具，
+调用 SDK 新建子角色会话，而非 `ClaudeAgentOptions.agents` 原生 subagent。
+无可用委派能力（叶子或达到深度上限）时，注入不可调用子角色的说明；
+实际工具授权及调用预算由代码执行，不仅依赖提示词约束。
+
+SDK 不改写接入方的 MD 文件，也不替业务决定何时委派。已有 MD 若硬编码其他平台的
+工具调用语法，仍需评估兼容性；普通“调用 xxx 子 Agent”的职责描述无需改写。
+
+## 注册名称与后端协议的边界
+
+角色 MD 和 Skill 使用配置中的名字即可，运行时映射由适配层统一注入：
+
+| 能力 | 业务写法 | Claude 后端运行时 |
+|---|---|---|
+| 子角色 | 调用 `reviewer` 子 Agent | SDK 自动提供 delegate；子 ID 来自父角色的 `subagents` |
+| Skill | 调用 `guide` 或 `group:guide` Skill | `Skill` 工具调用 `role-skills:guide` |
+| 应用工具 | 调用 `inspect_model` 工具 | `mcp__application__inspect_model` |
+| 内置工具 | 调用 `read_file` | `Read`；`search` 按任务选择 `Glob` 或 `Grep` |
+| 外部 MCP | 调用 `knowledge/search` | `mcp__knowledge__search` |
+| 业务输出 | 返回所需业务字段及说明 | SDK 指导模型使用 `text/data_json` 信封，业务 MD 无需描述信封 |
+
+外部 MCP 裸工具名仅在已授权工具中唯一且与其他工具无冲突时可用；重名时保留
+`server/tool` 消歧，不猜测业务意图。名称映射只是模型执行指导，并非新的同名原生 API；
+模型最终仍调用运行时工具，权限 hook 对运行时名称继续精确校验。工具参数和业务返回
+Schema 不会因名字相同而自动兼容。映射不创建未注册的能力，也不改变文件系统权限。
+
+每次实际调用新增 `runtime.json`，记录注入后的系统提示词和任务提示词并按 trace 规则脱敏。
+`input.json` 保留原业务系统提示词，便于对比；`events.jsonl` 保留真实工具名称及调用记录。
+
+需要在接入部署阶段处理的边界：
+
+- Skill 注册名来自 YAML 的 ID/选择器或路径目录名，不保证与原 frontmatter name 相同。
+  优先用显式 `id/path` 保留业务原名，而非改写原 MD。
+- Skill 的脚本与相对资料会复制到调用插件目录；硬编码旧机器路径、源目录布局和
+  其他 Skill 的安装路径不能仅靠工具名映射解决。应提供可部署路径或业务工具封装。
+- 已有 `agent.md` 的正文会作为提示词读取；其平台专属 frontmatter（tools、model、
+  permission 等）不会自动成为授权，需在 SDK YAML 中表达。
+- 硬编码其他平台 Task 参数、task_id 续接、get_skill/emit_intent 等业务 API，
+  或人工确认/交互步骤，需要提供等价能力或明确迁移；不能把重命名当成语义兼容。
+- 运行时设置不会自动继承用户/项目的工具、MCP 和权限配置；需通过本次 YAML 明确选择。
+  SDK 仍按无人值守执行，不能保证原交互式工作流原样运行。
+- 输出信封不替代角色要求的交付文件，领域 Schema 和成功验收仍由宿主负责。
+
+因此，已注册名称的普通自然语言调用无需为后端改写 MD；任意其他平台的一整套
+角色包能否直接运行，还取决于依赖、工具契约、路径和交互语义是否已等价接入。
 
 ## 单次模型 turns 限制
 

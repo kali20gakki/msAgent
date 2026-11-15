@@ -149,7 +149,7 @@ YAML 路径相对 `.tuner`：提示词写 `../tuner/integrations/helix/prompts/h
 }
 ```
 
-因此需要将主代理中的“通过 Task 调用某个子代理”改写为对应的 `delegate`。委派提示词必须携带原始问题、工作目录、明确路径、响应语言、已知后端与芯片信息，不能假设子角色自动继承父会话。
+SDK 现已在运行时系统提示词中统一注入子角色调用协议。业务 MD 可写“调用 helix-env-probe 子 Agent”，无需将工具名改成 `delegate` 或复制上述参数格式。若旧 MD 硬编码 OpenCode 的 Task 工具语法或 task_id 操作，仍需评估兼容性。委派任务必须携带原始问题、工作目录、明确路径、响应语言、已知后端与芯片信息，不能假设子角色自动继承父会话。
 
 当前 `delegate` 每次新建子调用，返回 `role_id`、`invocation_id`、`status`、`text`、`data`、`error`，不提供 OpenCode `task_id`。当前实现不能直接执行“续接同一个 `task_id`”这一 Helix 监控协议。
 

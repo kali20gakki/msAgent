@@ -81,6 +81,8 @@ class BackendSpec:
 class SkillSpec:
     id: str
     path: Path
+    # YAML 分组选择器也是业务可引用名；运行时仍只注册一个 canonical ID。
+    aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

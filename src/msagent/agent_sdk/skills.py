@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import yaml
@@ -36,7 +37,7 @@ def resolve_skills(
     """Expand paths/group selectors into the existing invocation Skill contract."""
     selected: dict[str, SkillSpec] = {}
 
-    def add(path: Path, skill_id: str | None = None):
+    def add(path: Path, skill_id: str | None = None, alias: str | None = None):
         path = path.resolve()
         path = path / "SKILL.md" if path.is_dir() else path
         if path.name != "SKILL.md" or not path.is_file():
@@ -54,6 +55,8 @@ def resolve_skills(
             )
         # 显式选择与通配符重叠时仅保留首次出现的位置，不覆盖其他来源的同名 Skill。
         selected.setdefault(skill_id, SkillSpec(skill_id, path))
+        if alias is not None and alias not in selected[skill_id].aliases:
+            selected[skill_id] = replace(selected[skill_id], aliases=(*selected[skill_id].aliases, alias))
 
     for entry in entries:
         if isinstance(entry, dict):
@@ -72,7 +75,7 @@ def resolve_skills(
         if group not in groups:
             raise ValueError(f"Unknown skill group: {group}; declare it in skill_roots")
         if name != "*":
-            add(groups[group] / name, name)
+            add(groups[group] / name, name, entry)
             continue
         # 仅发现直接子目录，避免递归卷入 references、嵌套示例或另一个安装入口的副本。
         paths = sorted(
@@ -86,7 +89,7 @@ def resolve_skills(
         if not paths:
             raise ValueError(f"No skills found for selector {entry}: {groups[group]}")
         for path in paths:
-            add(path, path.name)
+            add(path, path.name, f"{group}:{path.name}")
     return tuple(selected.values())
 
 

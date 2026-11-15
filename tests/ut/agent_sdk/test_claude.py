@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass, replace
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +26,232 @@ class ResultMessage:
     structured_output: dict | None = None
     total_cost_usd: float | None = 0.01
     num_turns: int = 3
+
+
+@pytest.mark.parametrize("max_depth", [0, 1])
+def test_adapter_supplies_subagent_protocol_for_business_only_prompt(tmp_path, monkeypatch, max_depth):
+    import sys
+    from msagent.agent_sdk import SubagentSpec
+
+    captured = []
+    business_prompt = "将方案交给 reviewer 子 Agent 复核。"
+
+    async def query(prompt, options):
+        captured.append(options)
+        tools = options.mcp_servers.get("application", {}).get("tools", [])
+        if tools:
+            delegate = next(tool for tool in tools if tool.name == "delegate")
+            assert delegate.schema["properties"]["role_id"]["enum"] == ["reviewer"]
+            response = await delegate.handler({"role_id": "reviewer", "prompt": "复核方案"})
+            child = json.loads(response["content"][0]["text"])
+            assert child["status"] == "completed"
+            assert child["data"] == {"approved": True}
+        yield ResultMessage(
+            session_id=f"session-{len(captured)}",
+            structured_output={"text": "done", "data_json": '{"approved":true}'},
+        )
+
+    fake = SimpleNamespace(
+        query=query,
+        ClaudeAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs),
+        SystemMessage=SystemMessage,
+        ResultMessage=ResultMessage,
+        HookMatcher=lambda **kwargs: kwargs,
+        tool=lambda name, description, schema: lambda handler: SimpleNamespace(name=name, schema=schema, handler=handler),
+        create_sdk_mcp_server=lambda **kwargs: kwargs,
+    )
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", fake)
+    child = SubagentSpec(
+        "reviewer", "独立复核专家", BackendSpec("claude", "model"), "独立复核方案。",
+        (), (), ToolPolicy(), ToolRegistry(),
+    )
+    call = AgentCall(
+        "main", BackendSpec("claude", "model"), business_prompt, (), (), ToolPolicy(),
+        ToolRegistry(), "run", "main-call", "检查方案。", tmp_path, tmp_path / "run", "approve",
+        subagents={"reviewer": child},
+    )
+
+    async def scenario():
+        async with AgentSDK(max_depth=max_depth, max_concurrency=1) as sdk:
+            result = await sdk.run(call)
+        assert result.status == "completed"
+        assert call.system_prompt == business_prompt
+        assert "delegate" not in business_prompt
+        assert captured[0].system_prompt.startswith(business_prompt)
+        if max_depth:
+            assert len(captured) == 2
+            assert "execute mcp__application__delegate" in captured[0].system_prompt
+            assert '"reviewer": "独立复核专家"' in captured[0].system_prompt
+            assert "No subagent invocation tool" in captured[1].system_prompt
+            assert captured[1].mcp_servers == {}
+        else:
+            assert len(captured) == 1
+            assert "No subagent invocation tool" in captured[0].system_prompt
+            assert captured[0].mcp_servers == {}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("skill_reference", ["role-skills:test-dispatch", "test-dispatch", "read-files", None])
+def test_adapter_supplies_skill_protocol_and_matching_tool_grants(tmp_path, monkeypatch, skill_reference):
+    import sys
+    from msagent.agent_sdk import SkillSpec
+
+    source = tmp_path / "test-dispatch"
+    source.mkdir()
+    source_text = "---\nname: test-dispatch\ndescription: 测试调度 Skill\n---\n组织任务。\n"
+    (source / "SKILL.md").write_text(source_text, encoding="utf-8")
+    business_prompt = f"调用 {skill_reference} 这个 Skill。" if skill_reference else "独立完成任务。"
+    if skill_reference == "read-files":
+        business_prompt = f"直接读取 {source / 'SKILL.md'} 和相对资料使用 test-dispatch 技能。"
+
+    async def query(prompt, options):
+        assert options.system_prompt.startswith(business_prompt)
+        assert "[SDK skill invocation protocol]" in options.system_prompt
+        hook = options.hooks["PreToolUse"][0]["hooks"][0]
+        decision = await hook(
+            {"tool_name": "Skill", "tool_input": {"skill": "role-skills:test-dispatch"}}, "skill-1", None
+        )
+        if skill_reference:
+            assert options.skills == ["role-skills:test-dispatch"]
+            assert "Skill" in options.tools
+            assert "invoke the Skill tool" in options.system_prompt
+            assert "short skill ID" in options.system_prompt
+            assert '"role-skills:test-dispatch"' in options.system_prompt
+            assert '"demo:test-dispatch": "role-skills:test-dispatch"' in options.system_prompt
+            assert decision["hookSpecificOutput"]["permissionDecision"] == "allow"
+            assert "Do not substitute reading SKILL.md" not in options.system_prompt
+            assert "honor that workflow using authorized file tools" in options.system_prompt
+            if skill_reference == "read-files":
+                decision = await hook(
+                    {"tool_name": "Read", "tool_input": {"file_path": str(source / "SKILL.md")}}, "read-1", None
+                )
+                assert decision["hookSpecificOutput"]["permissionDecision"] == "allow"
+        else:
+            assert options.skills == []
+            assert "Skill" not in options.tools
+            assert "No registered skills or Skill tool" in options.system_prompt
+            assert "invoke the Skill tool" not in options.system_prompt
+            assert decision["hookSpecificOutput"]["permissionDecision"] == "deny"
+        yield ResultMessage(structured_output={"text": "done", "data_json": None})
+
+    fake = SimpleNamespace(
+        query=query,
+        ClaudeAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs),
+        SystemMessage=SystemMessage,
+        ResultMessage=ResultMessage,
+        HookMatcher=lambda **kwargs: kwargs,
+    )
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", fake)
+    call = AgentCall(
+        "main", BackendSpec("claude", "model"), business_prompt,
+        (SkillSpec("test-dispatch", source, ("demo:test-dispatch",)),) if skill_reference else (), (),
+        ToolPolicy(builtin=("read_file",) if skill_reference == "read-files" else ()),
+        ToolRegistry(), "run", "main-call", "完成任务。", tmp_path, tmp_path / "run", "approve",
+    )
+
+    async def scenario():
+        async with AgentSDK() as sdk:
+            result = await sdk.run(call)
+        assert result.status == "completed", result.error
+        assert call.system_prompt == business_prompt
+        assert (source / "SKILL.md").read_text(encoding="utf-8") == source_text
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("granted", [False, True])
+def test_adapter_maps_registered_application_names_without_broadening_grants(tmp_path, monkeypatch, granted):
+    import sys
+
+    business_prompt = "调用 get_main_fixture 工具。"
+    calls = []
+    registry = ToolRegistry()
+
+    async def get_fixture(arguments):
+        calls.append(arguments)
+        return {"receipt": "fixture-receipt"}
+
+    registry.register_tool(
+        "get_main_fixture", "获取测试数据", {"type": "object", "properties": {}, "additionalProperties": False},
+        get_fixture,
+    )
+
+    async def query(prompt, options):
+        assert options.system_prompt.startswith(business_prompt)
+        hook = options.hooks["PreToolUse"][0]["hooks"][0]
+        for name, expected in [("get_main_fixture", "allow" if granted else "deny"), ("other_fixture", "deny")]:
+            decision = await hook({"tool_name": f"mcp__application__{name}", "tool_input": {}}, name, None)
+            assert decision["hookSpecificOutput"]["permissionDecision"] == expected
+        if granted:
+            assert '"get_main_fixture": "mcp__application__get_main_fixture"' in options.system_prompt
+            assert "other_fixture" not in options.system_prompt
+            tool = options.mcp_servers["application"]["tools"][0]
+            result = await tool.handler({})
+            assert json.loads(result["content"][0]["text"]) == {"receipt": "fixture-receipt"}
+        else:
+            assert "SDK application tool invocation protocol" not in options.system_prompt
+            assert options.mcp_servers == {}
+        yield ResultMessage(structured_output={"text": "done", "data_json": None})
+
+    fake = SimpleNamespace(
+        query=query, ClaudeAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs),
+        SystemMessage=SystemMessage, ResultMessage=ResultMessage, HookMatcher=lambda **kwargs: kwargs,
+        tool=lambda name, description, schema: lambda handler: SimpleNamespace(name=name, handler=handler),
+        create_sdk_mcp_server=lambda **kwargs: kwargs,
+    )
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", fake)
+    call = AgentCall(
+        "main", BackendSpec("claude", "model"), business_prompt, (), (),
+        ToolPolicy(application=("get_main_fixture",) if granted else ()), registry,
+        "run", "main-call", "完成任务。", tmp_path, tmp_path / "run", "approve",
+    )
+
+    async def scenario():
+        async with AgentSDK() as sdk:
+            result = await sdk.run(call)
+        assert result.status == "completed", result.error
+        assert calls == ([{}] if granted else [])
+        assert call.system_prompt == business_prompt
+
+    asyncio.run(scenario())
+
+
+def test_adapter_maps_builtin_and_external_names_with_output_protocol(tmp_path):
+    from msagent.agent_sdk import MCPServerSpec
+    from msagent.agent_sdk.claude import ClaudeInvocation
+    from msagent.agent_sdk.trace import InvocationTrace
+
+    business = "用 read_file 查看文件，再用 knowledge/search 搜索证据，最后返回包含 verdict 的 JSON。"
+    call = AgentCall(
+        "reviewer", BackendSpec("claude", "model"), business, (),
+        (MCPServerSpec("knowledge", "http", url="https://example.test/mcp"),),
+        ToolPolicy(builtin=("read_file", "search"), mcp=("knowledge/search",)), ToolRegistry(),
+        "run", "call", "复核方案", tmp_path, tmp_path / "run", "approve",
+    )
+    invocation = ClaudeInvocation(call, InvocationTrace(call, None), None)
+    fake = SimpleNamespace(ClaudeAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs), HookMatcher=lambda **kwargs: kwargs)
+    options = invocation._options(fake, [], [], None, ("mcp__knowledge__delete",))
+    assert options.system_prompt.startswith(business)
+    assert '"read_file": ["Read"]' in options.system_prompt
+    assert '"search": ["Glob", "Grep"]' in options.system_prompt
+    assert '"knowledge/search": "mcp__knowledge__search"' in options.system_prompt
+    assert "SDK output protocol" in options.system_prompt
+    assert "data_json is a JSON-encoded domain object" in options.system_prompt
+    assert options.tools == ["Read", "Glob", "Grep"]
+    assert "mcp__knowledge__delete" in options.disallowed_tools
+    assert "mcp__knowledge__delete" not in options.system_prompt
+    assert "Bash" not in options.tools
+
+    async def check_permissions():
+        hook = options.hooks["PreToolUse"][0]["hooks"][0]
+        for name, expected in [("Read", "allow"), ("Grep", "allow"), ("mcp__knowledge__search", "allow"),
+                               ("Bash", "deny"), ("mcp__knowledge__delete", "deny")]:
+            decision = await hook({"tool_name": name, "tool_input": {}}, "call", None)
+            assert decision["hookSpecificOutput"]["permissionDecision"] == expected
+
+    asyncio.run(check_permissions())
+    assert call.system_prompt == business
 
 
 def test_adapter_normalizes_native_stream(tmp_path, monkeypatch):
@@ -90,6 +317,10 @@ def test_adapter_normalizes_native_stream(tmp_path, monkeypatch):
         assert captured[0].env["ANTHROPIC_AUTH_TOKEN"] == "explicit-private-key"
         assert captured[0].env["ANTHROPIC_MODEL"] == "model"
         assert "explicit-private-key" not in (first.trace_dir / "input.json").read_text()
+        runtime = json.loads((first.trace_dir / "runtime.json").read_text(encoding="utf-8"))
+        assert runtime["system_prompt"] == captured[0].system_prompt
+        assert "SDK output protocol" in runtime["system_prompt"]
+        assert "explicit-private-key" not in str(runtime)
         assert "Agent" in captured[0].disallowed_tools
         assert len(closed) == 2
 
