@@ -172,6 +172,7 @@ def run_world_checks(
     intent_mode: str = "full_loop",
     reconcile_report: ReconcileReport | None = None,
     deadline: float | None = None,
+    leased_handoff_active: bool = False,
     runner: Any = None,
     monotonic: Callable[[], float] | None = None,
     pid_alive: Callable[[int], bool] | None = None,
@@ -180,7 +181,13 @@ def run_world_checks(
 
     入：``run_dir`` run 目录；``intent_mode`` 意图模式（operator_only 不起服、
     端口面不探）；``reconcile_report`` 本 tick 的校准报告（查2 的事实源）；
-    ``deadline`` run 截止时刻（``time.monotonic`` 基准，查5 的事实源）。
+    ``deadline`` run 截止时刻（``time.monotonic`` 基准，查5 的事实源）；
+    ``leased_handoff_active`` 当前是否在租借型让渡窗口（KERNEL/域槛位
+    leased 形态发车后——脊柱自己的 serve.pid 按设计已让渡停机，端口可能
+    正被当前租借对象合法占用，端口面整面不探，与 operator_only 同一条
+    "不探"降级，不是新开一套豁免逻辑；真机实锤：KERNEL leased 自测时协调器
+    把"baseline serve_pid 不活+端口绑不上"误判成被外部进程占用，直接
+    BLOCKED_ENV 停车，agent 子进程本身不受影响仍在后台干活）。
 
     ``runner``／``monotonic``／``pid_alive`` 未注入即真实现（npu-smi 子进程、
     单调钟、进程活性探测）——与 Reconciler 同款的测试注入面，不是生产开关：
@@ -188,7 +195,9 @@ def run_world_checks(
     """
     pid_alive = pid_alive or _pid_alive
     now = (monotonic or time.monotonic)()
-    service_expected = intent_mode not in _NON_SERVING_MODES
+    service_expected = (
+        intent_mode not in _NON_SERVING_MODES and not leased_handoff_active
+    )
 
     service = _guard(lambda: _check_service(run_dir, pid_alive))
     if "error" in service:
@@ -201,6 +210,7 @@ def run_world_checks(
     report: dict[str, Any] = {
         "checked_at": _now_iso(),
         "intent_mode": intent_mode,
+        "leased_handoff_active": leased_handoff_active,
         "service": service,
         "inflight": _guard(lambda: _check_inflight(reconcile_report)),
         "cards": _guard(lambda: _check_cards(runner)),

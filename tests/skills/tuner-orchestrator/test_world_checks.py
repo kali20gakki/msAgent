@@ -166,6 +166,30 @@ def test_operator_only_does_not_probe_the_port(tmp_path, monkeypatch, cards_unpr
     assert world["port"]["service_expected"] is False
 
 
+def test_leased_handoff_active_does_not_probe_the_port(
+    tmp_path, monkeypatch, cards_unprobed
+):
+    """KERNEL leased 让渡窗期间同理不探——脊柱自己的 serve.pid 按设计已停，
+    端口可能正被当前租借对象合法占用（真机实锤：两机各复现一次，agent 真在
+    自测，协调器把「baseline serve 不活＋端口绑不上」误判成被外部占用）。"""
+    run = _resolved_run(tmp_path)
+    calls: list[int] = []
+    monkeypatch.setattr(
+        checks, "port_bind_available", lambda port: calls.append(port) or False
+    )
+    world = checks.run_world_checks(
+        run,
+        intent_mode="full_loop",
+        leased_handoff_active=True,
+        monotonic=lambda: 0.0,
+    )
+    assert world["port"]["probed"] is False
+    assert world["port"]["held_by_other"] is False
+    assert calls == []
+    assert world["port"]["service_expected"] is False
+    assert world["leased_handoff_active"] is True
+
+
 def test_port_without_resolved_config_is_not_probed(tmp_path, cards_unprobed):
     """resolved.json 缺席（发车首 tick）＝没有端口号可探：不猜。"""
     world = checks.run_world_checks(
@@ -277,6 +301,7 @@ def test_artifact_written_with_expected_shape(tmp_path, cards_unprobed):
     )
     assert set(data) == {
         "checked_at",
+        "leased_handoff_active",
         "intent_mode",
         "service",
         "inflight",
@@ -402,6 +427,7 @@ def test_tick_head_writes_world_checks(tmp_path):
     )
     assert set(data) == {
         "checked_at",
+        "leased_handoff_active",
         "intent_mode",
         "service",
         "inflight",

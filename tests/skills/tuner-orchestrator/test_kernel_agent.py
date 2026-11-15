@@ -82,6 +82,49 @@ def test_freeze_flags_kernel_impl_agent_and_reads_the_brief(tmp_path: Path) -> N
         coordinator.close()
 
 
+def test_kernel_leased_handoff_active_gates_on_phase_impl_and_form(
+    tmp_path: Path,
+) -> None:
+    """让渡窗判据三件套（outer phase==KERNEL ∧ impl=agent ∧ form=leased）：
+    登记表当前默认 leased，进了 KERNEL 即为 True；离开 KERNEL 或分型不是
+    leased 都该是 False（真机实锤：端口检查误把 leased 自测当外部占用，
+    需要这个判据精确识别"该不该探端口"的窗口）。"""
+    from msagent.tuner_orchestrator.domains import registry as dreg
+
+    coordinator, run_dir = _enter_kernel_as_agent(tmp_path)
+    try:
+        assert coordinator._kernel_leased_handoff_active() is True  # noqa: SLF001
+    finally:
+        coordinator.close()
+
+    # 负腿①：不在 KERNEL 外层相位——即便登记表仍是 leased，判 False
+    other_run_dir = _seed_run(tmp_path / "other")
+    other_coordinator = _coordinator_at(other_run_dir, pm.PROFILE)
+    try:
+        assert other_coordinator.machine.phase == pm.PROFILE
+        assert (
+            other_coordinator._kernel_leased_handoff_active() is False  # noqa: SLF001
+        )
+    finally:
+        other_coordinator.close()
+
+    # 负腿②：登记表分型若是 propositional（A↔B 回退/历史配方），同样判 False
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setitem(
+            dreg.BUILTIN_AGENTS[pm.KERNEL_SLOT_KEY], "form", "propositional"
+        )
+        prop_coordinator, _ = _enter_kernel_as_agent(tmp_path / "prop")
+        try:
+            assert (
+                prop_coordinator._kernel_leased_handoff_active() is False  # noqa: SLF001
+            )
+        finally:
+            prop_coordinator.close()
+    finally:
+        monkeypatch.undo()
+
+
 def test_old_run_without_skip_key_uses_the_internal_face(tmp_path: Path) -> None:
     """老 run（skip_domains 键缺席＝全跳过）：登记表空、kernel 判 internal——
     impl A 的判定不受扰动，决策走原 _profile_decide 路径（画像交付件）。

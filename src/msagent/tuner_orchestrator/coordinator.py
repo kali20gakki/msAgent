@@ -479,12 +479,17 @@ class Coordinator:
         #    同纪律。查3「端口被他人占」在 decide_next_phase 预相位门消费
         #    （BLOCKED_ENV，可解除停车）；查5 预算的停机语义留在 run() 顶既有
         #    budget_exhausted（行为等价门：不另开第二停机路径）。operator_only
-        #    不起服，端口面整面不探。
+        #    不起服，端口面整面不探；KERNEL leased 发车后同理不探——脊柱自己
+        #    的 serve.pid 按设计已让渡停机，端口可能正被当前租借对象合法占用
+        #    （真机实锤：两机各复现一次，agent 真在用 leased 权限自测，协调器
+        #    却把「baseline serve 不活＋端口绑不上」误判成被外部占用，直接
+        #    BLOCKED_ENV 停车——agent 子进程本身不受影响，继续在后台干活）。
         run_world_checks(
             self.run_dir,
             intent_mode=self.params.get("intent_mode", "full_loop"),
             reconcile_report=report,
             deadline=getattr(self, "_run_deadline", None),
+            leased_handoff_active=self._kernel_leased_handoff_active(),
         )
 
         # 2½. objective 快速通道（v7 S2e）：user_goal 已声明的 run 每 tick 用
@@ -1585,6 +1590,21 @@ class Coordinator:
             return False
         entry = registry.entry_for(pm.KERNEL_SLOT_KEY)
         return entry is not None and entry.impl == "agent"
+
+    def _kernel_leased_handoff_active(self) -> bool:
+        """出：当前是否处在 KERNEL leased 让渡窗——外层相位为 KERNEL 且登记表
+        选了 impl=agent＋form=leased（不额外核子状态细分：KERNEL 自身没有
+        域链的 APPLY/MEASURE 步会重新起服，整段 E_PRIME_REPROFILE 期间脊柱
+        都不该有自己的 serve.pid，端口面整段不探才对；impl=internal/
+        propositional 零资源授权，本就不会撞这个坑，判 False 零行为差异）。
+        """
+        if pm.outer_of(self.machine.phase) != pm.KERNEL:
+            return False
+        registry, errors = self._domain_registry()
+        if registry is None or errors:
+            return False
+        entry = registry.entry_for(pm.KERNEL_SLOT_KEY)
+        return entry is not None and entry.impl == "agent" and entry.form == "leased"
 
     def _domain_routing_keys(self) -> dict[str, Any] | None:
         """出：G_PLAN/DECIDE 的域接手路由三键；登记表空（全跳过/老 run）＝
