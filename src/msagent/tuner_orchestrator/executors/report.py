@@ -548,7 +548,98 @@ def _domain_skip_lines(run_dir: Path) -> list[str]:
     ]
 
 
-def _non_operator_lines(hotspots: list[tuple[int, dict[str, Any]]]) -> list[str]:
+def _kernel_deliveries(run_dir: Path) -> list[tuple[str, dict[str, Any]]]:
+    """出：KERNEL agent 各次调用的交卷件（``(工作区名, kernel_result)``，
+    按工作区名升序）。
+
+    工作区＝``kernel/c{宏周期}-r{调用次}``（见
+    :func:`~msagent.tuner_orchestrator.domains.brief.kernel_round_dir`）；
+    以 ``kernel_result.json`` 为存在判据——没交卷的调用不入段。
+    """
+    base = run_dir / "kernel"
+    if not base.is_dir():
+        return []
+    found: list[tuple[str, dict[str, Any]]] = []
+    for entry in sorted(base.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir():
+            continue
+        result = _read_json_dict(entry / "kernel_result.json")
+        if result is not None:
+            found.append((entry.name, result))
+    return found
+
+
+def _kernel_delivery_lines(
+    run_dir: Path, deliveries: list[tuple[str, dict[str, Any]]]
+) -> list[str]:
+    """终报 KERNEL agent 交付段：交卷状态＋提案＋**声明**读数＋产物指路。
+
+    此前终报只认老内置算子流程的三个路径（``state/verdict-N.json``／
+    ``round-N/round-N.json``／``round-N/hotspots.json``），而 impl=agent 的
+    产出全在自己工作区（``kernel/c0-r1/`` 下的 kernel_result.json、
+    evidence/、e2e/）——于是 agent 跑完并交了候选的 run，终报三处全报空、
+    读起来像"什么都没干出来"（真机实锤：盘上有 12 轮 E2E 与完整归因，
+    终报却写"零 E2E 轮形态""无归因产物"）。
+
+    **claimed_summary 一律标注为声明**：它是 agent 自报，不是脊柱判定
+    （契约 §2.2「claims 与 measurements 两列分记，权威 E2E 在脊柱侧账本」）
+    ——故不进 frontmatter 的 ``cumulative_gain_pct``（那个键的语义是脊柱
+    判定的累计收益），只在本段如实标明出处。
+    """
+    if not deliveries:
+        return []
+    lines = ["", "## KERNEL agent 交付（kernel/<工作区>/kernel_result.json）", ""]
+    for workspace, result in deliveries:
+        status = str(result.get("status") or "—")
+        lines.append(f"### {workspace}（status: {status}）")
+        lines.append("")
+        detail = result.get("status_detail")
+        if isinstance(detail, str) and detail.strip():
+            lines.append(f"- 交卷说明：{detail.strip()}")
+        proposals = result.get("proposals")
+        proposals = proposals if isinstance(proposals, list) else []
+        lines.append(f"- 提案数：{len(proposals)}")
+        for ref in proposals:
+            if isinstance(ref, str) and ref.strip():
+                lines.append(f"  - `{workspace}/{ref}`")
+        claimed = result.get("claimed_summary")
+        if isinstance(claimed, dict) and any(
+            value is not None for value in claimed.values()
+        ):
+            delta = claimed.get("claimed_e2e_delta_pct")
+            delta_text = (
+                f"{float(delta):+.2f}%"
+                if isinstance(delta, (int, float)) and not isinstance(delta, bool)
+                else "未声明"
+            )
+            lines.append(
+                "- **agent 声明**（claim，非脊柱判定）："
+                f"best={claimed.get('best_proposal_id') or '—'}"
+                f"，E2E 增量 {delta_text}"
+                f"，参照 {claimed.get('claimed_vs') or '—'}"
+            )
+        # 产物指路：agent 自己落的归因/测量/精度件（存在即点名——读终报的人
+        # 不该为了找成果去翻目录）
+        workspace_dir = run_dir / "kernel" / workspace
+        for rel, label in (
+            ("evidence/prof", "归因产物"),
+            ("e2e/perf", "E2E 测量"),
+            ("e2e/golden/golden_compare.json", "精度比对"),
+            ("evidence/perf_ledger.json", "测量账本"),
+            ("evidence/iteration_log.json", "迭代账"),
+        ):
+            target = workspace_dir / rel
+            if target.exists():
+                lines.append(f"- {label}：`kernel/{workspace}/{rel}`")
+        # 收尾空行：多次调用（c0-r1/c0-r2…）之间要断开，markdown 才不把
+        # 下一个 ### 标题粘在上一段的列表里
+        lines.append("")
+    return lines
+
+
+def _non_operator_lines(
+    hotspots: list[tuple[int, dict[str, Any]]], *, kernel_delivered: bool = False
+) -> list[str]:
     """入：``hotspots`` 各轮候选池（轮号升序）。出：N 路径告知段。
 
     归因声明 ``non_operator`` 的发现（通信占比高、并行策略层瓶颈一类）超出
@@ -569,7 +660,14 @@ def _non_operator_lines(hotspots: list[tuple[int, dict[str, Any]]]) -> list[str]
     lines = ["", "## 未纳入算子路径的发现（各轮 hotspots.json 汇编）", ""]
     found = [number for number, data in hotspots if data.get("non_operator")]
     if not hotspots:
-        lines.append("无非算子发现记录（无归因产物——run 未产出 hotspots.json）。")
+        # impl=agent 的归因产物在 agent 工作区，不落 round-N/hotspots.json——
+        # 照旧说"无归因产物"会与盘上事实矛盾
+        lines.append(
+            "本 run 的归因产物在 KERNEL agent 工作区（见「KERNEL agent 交付」"
+            "段的归因产物指路）——脊柱侧无 round-N/hotspots.json 汇编面。"
+            if kernel_delivered
+            else "无非算子发现记录（无归因产物——run 未产出 hotspots.json）。"
+        )
     elif not found:
         lines.append("无非算子发现记录（各轮归因均未声明 non_operator）。")
     else:
@@ -743,6 +841,16 @@ def write_final_report(
                 "判定入口（如 close_non_operator），累计收益无从取数、frontmatter"
                 "该键留空。",
             ]
+            if _kernel_deliveries(run_dir):
+                # impl=agent 形态：候选级 keep/rollback 全在 agent 单元内，
+                # 脊柱不逐支判定故无 verdict 件；但"无脊柱判定"≠"没有成果"
+                lines.append("")
+                lines.append(
+                    "本 run 走 KERNEL agent 形态：候选级判定在 agent 单元内完成，"
+                    "脊柱侧不产出 verdict 件。交付面见「KERNEL agent 交付」段"
+                    "——该段的读数是 agent **声明**，未经脊柱判定，故不进 "
+                    "frontmatter 的 cumulative_gain_pct。"
+                )
 
         if baseline is not None:
             lines += [
@@ -759,6 +867,7 @@ def write_final_report(
 
         rounds = _final_report_rounds(run_dir)
         hotspots = _final_report_hotspots(run_dir)
+        kernel_deliveries = _kernel_deliveries(run_dir)
         lines += [
             "",
             "## 各轮读数（round-N/round-N.json）",
@@ -778,12 +887,23 @@ def write_final_report(
                 f" {'是' if e2e.get('comparable', True) else '否'} |"
             )
         if not rounds:
-            lines.append("（无 round-N/round-N.json——零 E2E 轮形态）")
+            # 「这里没有」与「这个 run 没测过」是两回事：impl=agent 的测量落在
+            # agent 自己工作区，照旧说"零 E2E 轮形态"就是与盘上事实矛盾
+            lines.append(
+                "（无 round-N/round-N.json——本 run 的 E2E 测量在 KERNEL agent"
+                " 工作区，见「KERNEL agent 交付」段）"
+                if kernel_deliveries
+                else "（无 round-N/round-N.json——零 E2E 轮形态）"
+            )
+
+        lines += _kernel_delivery_lines(run_dir, kernel_deliveries)
 
         # 刀⑤ 三段之二：N 路径告知（汇编 hotspots 的 non_operator 声明）与
         # 限制与 caveat（基线注记位＋采集注记）。数据源全在盘上，段常驻
         # 不静默缺——「查过、没有」与「没这回事」在读者眼里是两回事。
-        lines += _non_operator_lines(hotspots)
+        lines += _non_operator_lines(
+            hotspots, kernel_delivered=bool(kernel_deliveries)
+        )
         lines += _caveat_lines(baseline, hotspots)
 
         lines += _domain_skip_lines(run_dir)
@@ -799,6 +919,8 @@ def write_final_report(
                 lines.append(f"- round-{number}/projection_report.md")
         for number, _data in hotspots:
             lines.append(f"- round-{number}/hotspots.json")
+        for workspace, _result in kernel_deliveries:
+            lines.append(f"- kernel/{workspace}/kernel_result.json")
 
         path = run_dir / "final_report.md"
         path.parent.mkdir(parents=True, exist_ok=True)

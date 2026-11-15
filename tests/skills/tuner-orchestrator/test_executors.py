@@ -3996,3 +3996,93 @@ def test_plan_without_correction_leaves_the_pool_untouched(tmp_path):
     assert pool.read_text(encoding="utf-8") == before
     # 没写回就不声明——声明只跟着实际的写回走
     assert not [a for a in result.artifacts if a["path"].endswith("hotspots.json")]
+
+
+def test_final_report_surfaces_kernel_agent_delivery(tmp_path):
+    """终报必须看得见 KERNEL agent 的交付面。
+
+    真机实锤：agent 零阻塞跑完并交了完整验证过的候选，但终报三处全报空
+    （cumulative_gain_pct 留空、"零 E2E 轮形态"、"无归因产物"）——取数全走
+    老内置算子流程那三个路径（state/verdict-N.json／round-N/round-N.json／
+    round-N/hotspots.json），而 agent 的产出全在自己工作区 kernel/c0-r1/ 下。
+    只看终报会以为这个 run 什么都没干出来。
+    """
+    import json as _json
+
+    from msagent.tuner_orchestrator.executors import report
+
+    run_dir = tmp_path / "tuner-kernel-agent-run"
+    (run_dir / "baseline").mkdir(parents=True)
+    (run_dir / "baseline" / "baseline.json").write_text(
+        _json.dumps({"throughput_median": 278.91, "noise_band_pct": 6.45}),
+        encoding="utf-8",
+    )
+    workspace = run_dir / "kernel" / "c0-r1"
+    (workspace / "evidence" / "prof").mkdir(parents=True)
+    (workspace / "e2e" / "perf").mkdir(parents=True)
+    (workspace / "e2e" / "golden").mkdir(parents=True)
+    (workspace / "e2e" / "golden" / "golden_compare.json").write_text(
+        "{}", encoding="utf-8"
+    )
+    (workspace / "evidence" / "iteration_log.json").write_text("{}", encoding="utf-8")
+    (workspace / "kernel_result.json").write_text(
+        _json.dumps(
+            {
+                "schema_version": "1.3",
+                "status": "completed",
+                "status_detail": "删 penalties 冗余 masked_fill",
+                "proposals": ["proposals/c0r1-001.json"],
+                "claimed_summary": {
+                    "best_proposal_id": "c0r1-001",
+                    "claimed_e2e_delta_pct": 2.61,
+                    "claimed_vs": "baseline_reference",
+                    "best_round": 1,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    ok, error = report.write_final_report(
+        run_dir, stop_reason="closed", based_on_round=1
+    )
+    assert ok, error
+    text = (run_dir / "final_report.md").read_text(encoding="utf-8")
+
+    # 交付段在场，状态/说明/提案/产物指路齐全
+    assert "## KERNEL agent 交付" in text
+    assert "c0-r1（status: completed）" in text
+    assert "删 penalties 冗余 masked_fill" in text
+    assert "`c0-r1/proposals/c0r1-001.json`" in text
+    assert "`kernel/c0-r1/evidence/prof`" in text
+    assert "`kernel/c0-r1/e2e/perf`" in text
+    assert "- kernel/c0-r1/kernel_result.json" in text
+
+    # claimed 一律标注为声明，且**不**进 frontmatter 的 cumulative_gain_pct
+    # （契约 §2.2：claims 与 measurements 两列分记，权威 E2E 在脊柱侧账本）
+    assert "**agent 声明**" in text
+    assert "+2.61%" in text
+    assert "cumulative_gain_pct: \n" in text or "cumulative_gain_pct:\n" in text
+
+    # 两处"什么都没有"的话术不得与盘上事实矛盾
+    assert "零 E2E 轮形态" not in text
+    assert "无非算子发现记录（无归因产物" not in text
+    assert "KERNEL agent 工作区" in text
+
+
+def test_final_report_without_kernel_delivery_keeps_the_old_wording(tmp_path):
+    """负腿：没有 kernel 交付件的 run（老内置流程/空盘面）话术原样不变——
+    新段只增不改，不把"没这回事"改写成"在别处"。"""
+    from msagent.tuner_orchestrator.executors import report
+
+    run_dir = tmp_path / "bare-run"
+    run_dir.mkdir()
+    ok, error = report.write_final_report(
+        run_dir, stop_reason="stop_max_rounds", based_on_round=1
+    )
+    assert ok, error
+    text = (run_dir / "final_report.md").read_text(encoding="utf-8")
+    assert "## KERNEL agent 交付" not in text
+    assert "（无 round-N/round-N.json——零 E2E 轮形态）" in text
+    assert "无非算子发现记录（无归因产物——run 未产出 hotspots.json）" in text
