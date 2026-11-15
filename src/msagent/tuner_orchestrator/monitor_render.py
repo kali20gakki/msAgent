@@ -196,6 +196,8 @@ def _kernel_panel(frame: ProgressSnapshot) -> Any:
     if kernel.turns_seen is not None:
         tool = kernel.last_tool or "-"
         table.add_row("sdk session", f"{kernel.turns_seen} turns · last tool: {tool}")
+    for activity in kernel.recent_activity[-8:]:
+        table.add_row("", Text(f"· {activity}", style="dim"))
     detail = kernel.delivered
     if isinstance(detail, dict):
         status_detail = detail.get("status_detail")

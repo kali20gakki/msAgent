@@ -259,7 +259,15 @@ def test_sdk_trace_tail_yields_turns_and_last_tool(tmp_path: Path) -> None:
     trace.write_text(
         "\n".join(
             [
-                json.dumps({"type": "AssistantMessage", "value": {"text": "hi"}}),
+                # 真实落盘形（claude_agent_sdk.AssistantMessage 的 asdict()）：
+                # 顶层无 text 键，内容在 content 块列——旧夹具喂的顶层 text
+                # 是合成形态，真机永不出现（夹具盲区同族）
+                json.dumps(
+                    {
+                        "type": "AssistantMessage",
+                        "value": {"content": [{"text": "looking at the profile"}]},
+                    }
+                ),
                 json.dumps({"type": "tool_request", "value": {"name": "Bash", "input": {}}}),
                 json.dumps({"type": "tool_request", "value": {"name": "Edit", "input": {}}}),
             ]
@@ -270,6 +278,73 @@ def test_sdk_trace_tail_yields_turns_and_last_tool(tmp_path: Path) -> None:
     frame = RunMonitor(run_dir).poll()
     assert frame.kernel.turns_seen == 3
     assert frame.kernel.last_tool == "Edit"
+
+
+def test_sdk_trace_expands_tool_use_and_text_blocks_into_activity(
+    tmp_path: Path,
+) -> None:
+    """AssistantMessage 的 content 块（ToolUseBlock/TextBlock）逐块展开进
+    recent_activity——这是"agent 内部每一步"真正的落点，不是顶层 text 键
+    （真实 asdict() 形态经 claude_agent_sdk 构造件核对，非手猜）。"""
+    run_dir = tmp_path / "run"
+    _emit(
+        run_dir,
+        [
+            {
+                "type": "kernel_brief_materialized",
+                "payload": {
+                    "path": "kernel/c0-r1/kernel_brief.json",
+                    "invocation_no": 1,
+                },
+            },
+        ],
+    )
+    (run_dir / "kernel" / "c0-r1").mkdir(parents=True)
+    trace = run_dir / "agent-sdk" / "invocations" / "abc123" / "events.jsonl"
+    trace.parent.mkdir(parents=True)
+    trace.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "AssistantMessage",
+                        "value": {
+                            "content": [
+                                {"text": "running msopprof on the candidate"},
+                                {
+                                    "id": "t1",
+                                    "name": "Bash",
+                                    "input": {"command": "msopprof --op MatMulV2"},
+                                },
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "UserMessage",
+                        "value": {
+                            "content": [
+                                {
+                                    "tool_use_id": "t1",
+                                    "content": "latency=12.3us",
+                                    "is_error": False,
+                                }
+                            ]
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    frame = RunMonitor(run_dir).poll()
+    activity = frame.kernel.recent_activity
+    assert any("running msopprof" in line for line in activity)
+    assert any("tool_use Bash" in line and "msopprof" in line for line in activity)
+    assert any("tool_result ok" in line and "latency=12.3us" in line for line in activity)
+    assert frame.kernel.last_tool == "Bash"
 
 
 def test_bad_lines_and_missing_files_do_not_crash(tmp_path: Path) -> None:

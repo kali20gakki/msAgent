@@ -67,6 +67,7 @@ class KernelFlow:
     restored_label: str = ""
     turns_seen: int | None = None
     last_tool: str = ""
+    recent_activity: list[str] = field(default_factory=list)
     delivered: dict[str, Any] | None = None
 
 
@@ -133,6 +134,8 @@ class ProgressSnapshot:
                     f"  {cand.get('label', '?')}: ok={cand.get('ok')} "
                     f"avg_us={cand.get('kernel_avg_us')} precision={cand.get('precision_pass')}"
                 )
+            for activity in k.recent_activity[-5:]:
+                lines.append(f"  · {activity}")
         for session in self.agent_sessions:
             lines.append(
                 f"agent[{session.get('role', '?')}]: {session.get('state', '?')}"
@@ -148,6 +151,57 @@ def _load_json(path: Path) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+_ACTIVITY_TEXT_LIMIT = 120
+
+
+def _truncated(text: str, limit: int = _ACTIVITY_TEXT_LIMIT) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _activity_entries(kind: str, value: dict[str, Any]) -> list[tuple[str, str | None]]:
+    """入：trace 一条记录的 ``type``/``value``。出：``(描述行, 工具名或 None)``
+    列表（零到多条——一条 AssistantMessage 可能同时含文本与多个工具调用）。
+
+    消息族（AssistantMessage/UserMessage）的实际操作嵌在 ``value.content``
+    列（ToolUseBlock/TextBlock/ToolResultBlock 的 ``asdict()`` 形，按键形
+    识别——原生消息体没有顶层 kind 字段，只能按内容形状猜块类型）；
+    application_tool/tool_request/tool_error 族已经是扁平形，直接取。
+    """
+    entries: list[tuple[str, str | None]] = []
+    if kind == "AssistantMessage":
+        for block in value.get("content") or []:
+            if not isinstance(block, dict):
+                continue
+            name = block.get("name")
+            if isinstance(name, str) and name and "input" in block:
+                args = block.get("input")
+                hint = _truncated(json.dumps(args, ensure_ascii=False)) if isinstance(args, dict) else ""
+                entries.append((f"tool_use {name} {hint}".rstrip(), name))
+            elif isinstance(block.get("text"), str) and block["text"].strip():
+                entries.append((f"text: {_truncated(block['text'])}", None))
+    elif kind == "UserMessage":
+        for block in value.get("content") or []:
+            if not isinstance(block, dict) or "tool_use_id" not in block:
+                continue
+            mark = "error" if block.get("is_error") else "ok"
+            content = block.get("content")
+            preview = _truncated(content) if isinstance(content, str) else ""
+            entries.append((f"tool_result {mark} {preview}".rstrip(), None))
+    elif kind in ("application_tool", "tool_request"):
+        name = value.get("name")
+        if isinstance(name, str) and name:
+            args = value.get("input")
+            hint = _truncated(json.dumps(args, ensure_ascii=False)) if isinstance(args, dict) else ""
+            entries.append((f"tool_use {name} {hint}".rstrip(), name))
+    elif kind in ("application_result", "tool_error"):
+        name = value.get("name")
+        label = "tool_error" if kind == "tool_error" else "tool_result ok"
+        detail = _truncated(str(value.get("error") or value.get("result") or ""))
+        entries.append((f"{label} {name or ''} {detail}".strip(), None))
+    return entries
 
 
 class RunMonitor:
@@ -393,8 +447,9 @@ class RunMonitor:
         """探测本次 kernel 调起的 SDK 会话 trace（存在性自适应，不写分支）。
 
         ``agent-sdk/invocations/`` 下取 mtime 最新的 invocation 目录，tail 其
-        ``events.jsonl`` 的末尾若干条工具调用。探测不到（调起未起/不走 SDK）＝
-        面板降级为等待态（turns_seen/last_tool 保持缺省）。
+        ``events.jsonl`` 的末尾若干条、折算成活动行（见 :func:`_activity_lines`）。
+        探测不到（调起未起/不走 SDK）＝面板降级为等待态（turns_seen/
+        last_tool/recent_activity 保持缺省）。
         """
         invocations = self.run_dir / "agent-sdk" / "invocations"
         if not invocations.is_dir():
@@ -408,6 +463,7 @@ class RunMonitor:
             return
         turns = 0
         last_tool = ""
+        activity: list[str] = []
         try:
             lines = events_file.read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -421,7 +477,12 @@ class RunMonitor:
                 continue
             # trace.event 的落盘形：{time, type, value}——工具调用族
             # （tool_request/application_tool/tool_error）的名字在 value.name；
-            # 消息族（AssistantMessage/ResultMessage…）按 type 计一轮次
+            # 消息族（AssistantMessage/UserMessage…）的工具调用/文本/工具回执
+            # 嵌在 value.content 列（ToolUseBlock/TextBlock/ToolResultBlock
+            # 各自 asdict() 形），逐块展开才看得到"agent 内部每一步在做什么"
+            # （此前只数消息条数当轮次、不进 content 一层，等于把实际操作
+            # 全部丢掉只剩一个计数器）；消息族（AssistantMessage/ResultMessage…）
+            # 按 type 计一轮次
             kind = str(record.get("type") or "")
             value = record.get("value")
             value = value if isinstance(value, dict) else {}
@@ -429,10 +490,15 @@ class RunMonitor:
                 name = value.get("name")
                 if isinstance(name, str) and name:
                     last_tool = name
+            for described, tool_name in _activity_entries(kind, value):
+                activity.append(described)
+                if tool_name:
+                    last_tool = tool_name
             if kind.endswith("Message") or kind in ("tool_request",):
                 turns += 1
         self._kernel.turns_seen = turns
         self._kernel.last_tool = last_tool
+        self._kernel.recent_activity = activity[-20:]
 
     # ------------------------------------------------------- 任务层（DB 直读）
 

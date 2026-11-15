@@ -108,6 +108,39 @@ def test_kernel_brief_materializes_and_passes_the_validator(tmp_path: Path):
     assert validate_domain_brief(brief, path=str(path)) == []
 
 
+def test_kernel_brief_max_turns_defaults_to_250_without_an_override(
+    tmp_path: Path,
+) -> None:
+    """``agent_max_turns`` 缺省 250（11-15 用户直令：真机两机多次撞 120
+    上限，深度 profiling→源码调研→融合内核→精度验证这种量级明显偏紧）；
+    显式 run 级参数仍可覆盖。"""
+    run_dir = _seed_run(tmp_path)
+    path = kernel_slot.materialize_kernel_brief(
+        run_dir=run_dir,
+        resolved=dict(_RESOLVED),
+        params={},
+        macro_cycle=0,
+        invocation_no=1,
+        entry="first",
+        code_id="ecf43482",
+    )
+    brief = json.loads(path.read_text(encoding="utf-8"))
+    assert brief["process"]["budget"]["max_turns"] == 250
+
+    overridden = kernel_slot.materialize_kernel_brief(
+        run_dir=run_dir,
+        resolved=dict(_RESOLVED),
+        params={"agent_max_turns": 400},
+        macro_cycle=0,
+        invocation_no=2,
+        entry="reloop",
+        code_id="ecf43482",
+    )
+    assert json.loads(overridden.read_text(encoding="utf-8"))["process"]["budget"][
+        "max_turns"
+    ] == 400
+
+
 def test_kernel_brief_is_propositional_when_registry_says_so(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

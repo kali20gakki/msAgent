@@ -197,7 +197,7 @@ def materialize_kernel_brief(
         },
         noise_band_pct=float(noise_band),
         deadline_wall_clock_s=window_s,
-        max_turns=int(params.get("agent_max_turns") or 120),
+        max_turns=int(params.get("agent_max_turns") or 250),
         code_id=str(code_id or ""),
         user_goal=user_goal,
         prior_artifacts=tuple(prior_artifacts),
