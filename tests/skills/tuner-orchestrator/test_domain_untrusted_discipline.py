@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -124,7 +125,8 @@ def _walk_keys(node: object) -> list[str]:
 
 
 def test_spawn_env_injection_is_a_closed_documented_set() -> None:
-    """env 侧：注入差集恰为文档五键——差集之外零渗入，底表整表保留。"""
+    """env 侧：注入差集恰为文档五键＋父子同码面的 PYTHONPATH——差集之外零
+    渗入，底表整表保留。"""
     base = {"PATH": "/usr/bin", "HOME": "/root", "LD_LIBRARY_PATH": "/opt/cann"}
     table = domain_exec.spawn_env_table(
         self_stop_s=3600,
@@ -140,19 +142,91 @@ def test_spawn_env_injection_is_a_closed_documented_set() -> None:
         "TUNER_DOMAIN_E2E_TIMEOUT_S",
         "TUNER_DOMAIN_REAP_MARK",
         "TUNER_COMPONENT",
+        "PYTHONPATH",
     }
-    # 底表整表保留（env= 是整体替换——operator._device_env 的教训）
+    # 底表整表保留（env= 是整体替换）
     for key, value in base.items():
         assert table[key] == value
     assert table["NPU_VISIBLE_DEVICES"] == "4,5"
 
-    # 提议型（不租卡、无自停预算）：设备面与超时键均不注入
+    # 不租卡、无自停预算时：设备面与超时键均不注入
     bare = domain_exec.spawn_env_table(
         self_stop_s=None, reap_mark="reap-c0r1", component="domain", base=base
     )
     assert "NPU_VISIBLE_DEVICES" not in bare
     assert "ASCEND_RT_VISIBLE_DEVICES" not in bare
     assert "TUNER_DOMAIN_E2E_TIMEOUT_S" not in bare
+
+
+def test_spawn_pins_the_parent_import_root_so_child_runs_the_same_code() -> None:
+    """父子同码面：PYTHONPATH 钉父进程 msagent 包所在根，已有值保序追加、
+    重复不叠加。父进程从源码树起（run.py 的 sys.path.insert）时，子进程
+    不会掉回 site-packages 的旧安装快照。"""
+    import msagent
+
+    root = str(Path(list(msagent.__path__)[0]).resolve().parent)
+    table = domain_exec.spawn_env_table(
+        self_stop_s=None, reap_mark="r", component="domain", base={"PATH": "/usr/bin"}
+    )
+    assert table["PYTHONPATH"].split(os.pathsep)[0] == root
+
+    appended = domain_exec.spawn_env_table(
+        self_stop_s=None,
+        reap_mark="r",
+        component="domain",
+        base={"PYTHONPATH": "/pre/existing"},
+    )
+    assert appended["PYTHONPATH"] == os.pathsep.join([root, "/pre/existing"])
+
+    idempotent = domain_exec.spawn_env_table(
+        self_stop_s=None, reap_mark="r", component="domain", base={"PYTHONPATH": root}
+    )
+    assert idempotent["PYTHONPATH"] == root
+
+
+def test_spawned_child_imports_the_parents_msagent(tmp_path: Path) -> None:
+    """真子进程腿（带诱饵对照）：路径上另有一份同名 msagent 时，被 spawn 的
+    子进程仍 import 到父进程那一份——钉的根**优先于**既有 PYTHONPATH 项，
+    这正是「父＝源码树、子＝site-packages 旧快照」那条漂移的封堵点。
+    cwd 刻意设在仓库外，排除「碰巧在仓库根」的假阳性。
+    """
+    import subprocess
+    import sys
+
+    import msagent
+
+    parent_root = Path(list(msagent.__path__)[0]).resolve()
+
+    # 诱饵：另一份同名包，经既有 PYTHONPATH 进路径（模拟旧安装快照）
+    decoy_root = tmp_path / "decoy-site-packages"
+    (decoy_root / "msagent").mkdir(parents=True)
+    (decoy_root / "msagent" / "__init__.py").write_text("", encoding="utf-8")
+
+    probe = "import msagent,os;print(os.path.dirname(msagent.__file__))"
+    cwd = str(tmp_path)
+
+    # 负向腿：没有钉根（旧行为）＝诱饵赢
+    without_pin = {**os.environ, "PYTHONPATH": str(decoy_root)}
+    unpinned = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, cwd=cwd,
+        env=without_pin,
+    )
+    assert unpinned.returncode == 0, unpinned.stderr
+    assert Path(unpinned.stdout.strip()).resolve() == (decoy_root / "msagent").resolve()
+
+    # 正向腿：spawn 的 env 钉了父进程的根＝父那份赢
+    pinned = domain_exec.spawn_env_table(
+        self_stop_s=None,
+        reap_mark="r",
+        component="domain",
+        base={**os.environ, "PYTHONPATH": str(decoy_root)},
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, cwd=cwd,
+        env=pinned,
+    )
+    assert done.returncode == 0, done.stderr
+    assert Path(done.stdout.strip()).resolve() == parent_root
 
 
 def test_spawn_launches_exactly_the_registered_invocation(

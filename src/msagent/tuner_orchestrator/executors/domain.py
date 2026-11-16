@@ -205,6 +205,20 @@ def resolve_invocation(
     return [a.replace(BRIEF_PLACEHOLDER, str(brief_path)) for a in argv]
 
 
+def _msagent_import_root() -> str:
+    """出：父进程 ``msagent`` 包所在的目录（即把它挂上 sys.path 的那个根）。
+
+    解析不出（包位置异常/命名空间包）＝空串，调用方据此跳过注入——探不出
+    不拦发车（与其他探测面同款降级纪律）。
+    """
+    import msagent
+
+    locations = list(getattr(msagent, "__path__", []) or [])
+    if not locations:
+        return ""
+    return str(Path(locations[0]).resolve().parent)
+
+
 def spawn_env_table(
     *,
     self_stop_s: int | None,
@@ -225,6 +239,14 @@ def spawn_env_table(
 
     设备面双键（脊柱预设设备 env、agent 免自查）：
     ``NPU_VISIBLE_DEVICES``＋``ASCEND_RT_VISIBLE_DEVICES``＝grant 卡集。
+
+    **父子同码面**：agent 子进程按 ``{python} -m msagent...`` 调起，而父进程
+    若是从源码树起（``run.py`` 把 ``<repo>/src`` 塞进 ``sys.path``），那次
+    插入不会传给子进程——子进程按 site-packages 解析 ``msagent``，于是一个
+    run 跑两个码面（父＝树、子＝安装快照），且 ``code-id`` 只报父那一份、
+    查不出来。故这里按**父进程 msagent 包的真实位置**钉 ``PYTHONPATH``
+    （已有值保序追加在后）：父子从此恒同面，装机形态（editable／快照／
+    直接跑树）都不改变这条不变式。
     """
     table = dict(os.environ if base is None else base)
     if cards:
@@ -235,6 +257,13 @@ def spawn_env_table(
         table[ENV_SELF_STOP_S] = str(int(self_stop_s))
     table[ENV_REAP_MARK] = reap_mark
     table[ENV_COMPONENT] = component
+    import_root = _msagent_import_root()
+    if import_root:
+        existing = table.get("PYTHONPATH") or ""
+        parts = [p for p in existing.split(os.pathsep) if p]
+        if import_root not in parts:
+            parts.insert(0, import_root)
+        table["PYTHONPATH"] = os.pathsep.join(parts)
     # SDK 弹头（agent_sdk→CC 运行时）与老弧 runner 共用同一份 claude CLI：
     # 机器用 TUNER_CLAUDE_EXE 钉非缺省路径时同值透传给 CC 运行时的发现面
     # （显式给过 CLAUDE_CODE_EXECUTABLE 的机器不被覆盖）
