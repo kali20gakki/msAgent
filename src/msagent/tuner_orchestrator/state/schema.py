@@ -1,21 +1,16 @@
 """产物文件的字段与类型校验。
 
-覆盖判定逻辑消费的五类产物：``baseline.json``（基线摘要）、``round-N.json``
-（轮次摘要）、``hotspots.json``（候选池），以及两份**交接回传产物**——
-``tuning/tuning_result.json``（算子调优结论）与 ``redeploy_result.json``（回灌结论）。
-字段定义与 ``skills/tuner/tuner-workflow-controller/SKILL.md`` 的契约同步维护。
-
-后两者是 P1 分期接入的要件：调优与回灌仍由 AI 会话执行，而其结论必须以**可校验的
-产物**回传，控制面才能继续判定。缺了它们，OT 与 RD 两组门禁的输入没有产出方，
-交接出去的 run 永远回不来。
+覆盖判定逻辑消费的两类产物：``baseline.json``（基线摘要）与
+``round-N.json``（轮次摘要）。域/kernel agent 的回账件走
+``domains/``（``handoff.py``／``result.py``／``verify.py``），不在本件。
 
 **校验原则**：数据不合法时返回字段级错误（哪个文件、哪个字段、期望什么），由调用方
-转为 blocked 结论；不替缺失的字段推测默认值。P0 阶段的三个缺陷均源于此——
+转为 blocked 结论；不替缺失的字段推测默认值。真机三个缺陷均源于此——
 ``candidates_remaining`` 未列入必填导致"候选耗尽"判定永不触发、``service_stable``
 缺失时被默认为"服务正常"、数值字段写成字符串时比较操作抛异常使脚本崩溃。
 
-**容差**：``candidates_remaining`` 写成数组是现网已有的写法，按长度折算并给出告警，
-不直接判为非法——避免校验收紧后拦住既有可用产物。
+**容差**：``candidates_remaining`` 写成数组是存量 run 已有的写法，按长度折算并给出
+告警，不直接判为非法——避免校验收紧后拦住既有可用产物。
 """
 
 from __future__ import annotations
@@ -23,11 +18,6 @@ from __future__ import annotations
 from typing import Any
 
 __all__ = [
-    "CANDIDATE_DSL_VALUES",
-    "CANDIDATE_SOURCE_VALUES",
-    "CANDIDATE_STATUS_VALUES",
-    "CRITIC_VERDICT_VALUES",
-    "REDEPLOY_VERIFICATION_KEYS",
     "ROUND_ACTION_VALUES",
     "ROUND_STATUS_VALUES",
     "FieldError",
@@ -40,106 +30,6 @@ _NUMBER = (int, float)
 
 ROUND_STATUS_VALUES = ("active", "aborted")
 ROUND_ACTION_VALUES = ("keep", "rollback", "needs_review")
-
-# hotspots.json 的候选词表（与 tuner-workflow-controller/SKILL.md 同步）
-CANDIDATE_SOURCE_VALUES = ("vllm-ascend", "vllm", "cann")
-CANDIDATE_DSL_VALUES = ("ascendc", "triton", "torch")
-# ``qualified_pending_review``（① 保底回桌，10-30 拍板）：redirect 链走到头而
-# 历史轮有实测达标记录的候选——不随池转次候选，标「曾达标待裁」送 E2E 复测
-# 终审。**不进 rejected_ops 档案**：待裁非已拒（AT-4 禁令读档案，混入会让
-# 「判真后继续用同算子」的合法路径被误禁）；判伪才由 DECIDE→ROLLBACK 后处理
-# 正式落档。也不算活候选：耗尽计数（predicates 的 candidates_blocked_or_
-# exhausted）把它计入非活集合——判定库据此分得清「池里还有活候选」与
-# 「候选在终审」
-# ``under_threshold``（2a 杠下不丢档，10-30 拍板）：REJECT_BELOW_THRESHOLD
-# 结转降级态——「测过、收益不达杠」区别于 exhausted 的判死类。读数与 patch
-# 定位随条目留档（``reject_facts``），复活判据归下一轮归因会话（基线重建、
-# 占比变化 >2pp、新 shape 都是新证据）；AT-4 禁令读面豁免此拒因（档案在案
-# 但不禁）。非活候选：耗尽计数把它计入非活集合——池全杠下照样走
-# CANDIDATES_EXHAUSTED，不空转等一个不会回来的 selected
-CANDIDATE_STATUS_VALUES = (
-    "selected",
-    "pending",
-    "exhausted",
-    "blocked",
-    "qualified_pending_review",
-    "under_threshold",
-)
-
-# 独立审查结论词表（OT-8）。P1 期由执行调优的会话按三道门禁自评并显式写出；
-# P2 引入独立 critic 后改由其写入，词表不变。
-# **全链唯一源**：runner 的解析锚与执行器收口都从这里取（真机 1.95 round 2 的
-# +8.299% 唯一过线真收益被烧掉的根因之一就是词表五处手抄四处缺 redirect——
-# op_machine 有 redirect 分支（回炉补证，不烧候选），但审查者产不出这个词，
-# 于是「证据三缺、补齐后重审」只能落成终审 reject）
-CRITIC_VERDICT_VALUES = ("approve", "advise", "redirect", "reject")
-
-# 回灌生效的三层确认（与 ascend-op-rebuild 的验证链一一对应）。要求逐项给出而非
-# 只给一个总结论：``effective_verified`` 是自述，三项才是可审计的依据。
-REDEPLOY_VERIFICATION_KEYS = (
-    "binary_mtime_ok",  # 目标算子二进制 mtime 为刚刚
-    "maps_path_ok",  # /proc/<pid>/maps 中加载路径指向新产物
-    "no_jit_fallback",  # 首轮请求无 JIT 207000 / Custom hand fail
-)
-
-# python_layer 形态的合成键集（27B r002 真机 11-02、17 裁 c1）：纯 .py 不经
-# mmap，maps 层对该形态结构性测不到（.py 生效机制全在重启里、重启被 binary 层
-# 证实、响应被冒烟证实）——载荷照记三键（必落布尔契约不动）、自洽校验只合取
-# 另两键。**与 executors/redeploy.py 的 CLASS_PYTHON_LAYER 同值**：写侧按
-# ``redeploy_class`` 分派合成键集、校验侧读产物内同一字段分派，写读同判据；
-# 手写产物（agent 回传）缺该键时保守退回三键合取＝手写面行为零变化
-PYTHON_LAYER_REDEPLOY_CLASS = "python_layer"
-PYTHON_LAYER_VERIFY_KEYS = (
-    "binary_mtime_ok",
-    "no_jit_fallback",
-)
-
-# 生效证据面**形态**词表（11-05 回退/redeploy 修刀：形态与类别解耦）：
-# ``python_layer``＝纯 .py 载体（python_layer 类、与 .py 载体的 triton kernel
-# ——maps 层结构性测不到，两键合取）；``compiled``＝编译载体（三键照旧）。
-# 执行器写侧 payload 必落 ``verify_form``；校验读序＝verify_form →
-# ``redeploy_class``（17 裁 c1 既有面、手写产物兼容）→ 双缺保守三键
-VERIFY_FORM_VALUES = ("python_layer", "compiled")
-
-def _check_vocab_field(
-    value: Any,
-    vocab: tuple[str, ...],
-    *,
-    path: str,
-    field: str,
-    single_only: bool = False,
-    single_reason: str = "",
-) -> list[FieldError]:
-    """校验词表字段，允许单值或取自词表的列表。
-
-    入：``value`` 字段值、``vocab`` 封闭词表、``path`` 与 ``field`` 错误定位、
-    ``single_only`` 是否只允许单值、``single_reason`` 要求单值的理由。
-    出：错误列表（空列表表示合法）。
-
-    **允许列表**：真实候选确实可能跨来源或跨 DSL（如同一热点在 CANN 与
-    vllm-ascend 两侧都有可改处），描述阶段不该强迫二选一。
-    **选中者必须单值**：回灌要确定改哪个代码仓、编译要确定用哪条工具链，"两个都
-    是"无法执行。故列表只用于未选中候选的描述。
-    """
-    errors: list[FieldError] = []
-    values = value if isinstance(value, list) else [value]
-    if not values:
-        errors.append(FieldError(path, field, "为空列表（至少需一个取自词表的值）"))
-        return errors
-    for item in values:
-        if item not in vocab:
-            errors.append(
-                FieldError(path, field, f"值 {item!r} 不在词表 {list(vocab)} 内")
-            )
-    if single_only and len(values) > 1:
-        errors.append(
-            FieldError(
-                path,
-                field,
-                f"取值为 {values!r}，但{single_reason}",
-            )
-        )
-    return errors
 
 
 class FieldError:

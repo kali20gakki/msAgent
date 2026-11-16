@@ -61,12 +61,12 @@ DELIVERABLES = ("trace_view.json", "op_statistic.csv", "kernel_details.csv")
 TIMELINE_ONLY_DELIVERABLES = ("trace_view.json", "api_statistic.csv", "task_time.csv")
 # 判定 prefill 型的输入输出长度比阈值（经验值）
 PREFILL_RATIO = 4.0
-# 分析面交付件全集——skill 线等价视野。上方两个必需集只管采集校验（缺一拦）；
-# 本清单管「有什么可读」的呈报面：skill 工作流直接读 raw 目录、什么在场读什么，
-# 编排线的归因 analyst 只看得见提示词渲染面——两线视野必须一致，否则 27B 教训
-# 重演：communication 件不在必需集＝不在渲染面，agent 守「op_statistic 为唯一
-# 依据」窄口径时通信热点整族缺席（op_statistic 只含 AI_Core 算子、天然零通信行，
-# 通信耗时的数据源在 kernel_details 的 COMMUNICATION 类行与 communication 件里）。
+# 分析面交付件全集——与 skill 线等价视野。上方两个必需集只管采集校验（缺一拦）；
+# 本清单管「有什么可读」的呈报面：外部 agent 经任务书只读白名单拿到这些件，
+# 清单缺项＝agent 看不见。27B 教训：communication 件不在必需集＝不在交付面，
+# agent 守「op_statistic 为唯一依据」窄口径时通信热点整族缺席（op_statistic
+# 只含 AI_Core 算子、天然零通信行，通信耗时的数据源在 kernel_details 的
+# COMMUNICATION 类行与 communication 件里）。
 # present-if-present：清单外的落盘伴件（analyse.done、*.db）是解析痕迹不是分析
 # 输入，不在此列。
 ANALYTICAL_DELIVERABLES = (
@@ -101,12 +101,10 @@ RANK_COUNT_FILES = (
 # rank 计数比 ~0.27、体积比 ~0.40，齐整 rank ≥0.89——0.5 居中分界，两侧都有余量。
 TRUNCATED_SIGNAL_RATIO = 0.5
 
-# 刀④ 刀E（产物通道减面）三常量。动因＝30B analyst 末会话撞 14.3MB
-# operator_details.csv 超读取上限（agents/context_tools.py 的
-# MAX_ARTIFACT_BYTES=256KB），拒文建议「改用更有针对性的请求」是死路——
-# analyst 无 shell 无分析脚本通道，get_artifact 此前只有 rel_path 一个参数。
-# 摘要表＝shape 级明细的**直读面**：按 (Name, Input Shapes) 聚合计数与
-# Device Total Duration、按总耗时降序取 topN，<100KB 落在交付件旁边。
+# 产物通道减面三常量。动因＝30B 真机末会话撞 14.3MB operator_details.csv
+# 超读取上限，拒文建议「改用更有针对性的请求」是死路——消费方拿不到 shape
+# 级明细的可读入口。摘要表＝shape 级明细的**直读面**：按 (Name, Input Shapes)
+# 聚合计数与 Device Total Duration、按总耗时降序取 topN，<100KB 落在交付件旁边。
 OP_SHAPE_SUMMARY_NAME = "op_shape_topn.csv"
 OP_SHAPE_TOPN = 500
 # 摘要表字节预算（工单红线「<100KB」）。行数帽之外再加字节帽：长 shape 串下
@@ -499,9 +497,8 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     ]
     skipped = [t.name for t in targets if t.name not in {p.name for p in pending}]
     if not pending:
-        # 全部 rank 已解析（重试/续跑形态）。摘要表同样在此生成：本刀之前解析的
-        # rank 此刻补上（幂等，已生成即跳过）——不补的话旧 rank 的 analyst
-        # 还是只有死路一条。
+        # 全部 rank 已解析（重试/续跑形态）。摘要表同样在此生成：早先解析的
+        # rank 此刻补上（幂等，已生成即跳过）——不补的话旧 rank 没有可读入口。
         return succeeded(
             metrics={
                 "output_dir": str(_find_profiler_output(raw_path) or raw_path),

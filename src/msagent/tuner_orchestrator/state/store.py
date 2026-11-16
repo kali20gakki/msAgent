@@ -25,8 +25,8 @@ __all__ = ["SCHEMA_VERSION", "StateStore"]
 
 SCHEMA_VERSION = 2
 
-# 并发访问的忙等时长。控制态现在会被多方同时打开（协调器、只读命令、暴露
-# emit_intent 的 MCP 服务），短暂的写冲突靠忙等化解而不是立刻抛 database is locked。
+# 并发访问的忙等时长。控制态会被多方同时打开（协调器写、只读命令读），
+# 短暂的写冲突靠忙等化解而不是立刻抛 database is locked。
 BUSY_TIMEOUT_SEC = 30.0
 
 _DDL = """
@@ -194,14 +194,14 @@ class StateStore:
 
         入：无。出：无（设置失败不抛——拿不到 WAL 时退回默认模式仍能单进程工作）。
 
-        **为什么需要**：控制态原先假定只有协调器一个使用者。现在至少有三方要开它——
-        协调器（读写）、``tuner status`` / ``handoff-prompt``（只读）、以及把
-        ``emit_intent`` 暴露给 AI 会话的 MCP 服务（写 intent 事件）。默认的 rollback
-        日志模式下，一个写者会把读者一起挡住；而不设 ``busy_timeout`` 时并发访问直接
-        抛 ``database is locked`` 而非等待。
+        **为什么需要**：控制态原先假定只有协调器一个使用者。现在至少有两方要开它——
+        协调器（读写）与 ``tuner status``／``events``／``follow``（只读）。默认的
+        rollback 日志模式下，一个写者会把读者一起挡住；而不设 ``busy_timeout`` 时
+        并发访问直接抛 ``database is locked`` 而非等待。
 
         WAL 允许"一个写者 + 多个读者"并存，忙等让短暂的写冲突自行化解。两者都不能
-        让两个写者同时写——那仍是要靠纪律（协调器在交接期间处于等待态，不写库）。
+        让两个写者同时写——那仍是要靠纪律（一个 run 只由一个驱动进程写库，
+        ``--detach`` 起跑前的探活就是这条纪律的机器面）。
         """
         try:
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -322,8 +322,8 @@ class StateStore:
         """入：``task`` 任务字典，必填 ``task_id`` / ``kind``；可选 ``phase``、
         ``round_no``、``params``（执行参数，序列化入库）、``state``（默认 queued）、
         ``idempotency_key``（幂等键，复用已成功结果用）、``origin``
-        （coordinator=直派 / agent=AI 提案，字面常量在
-        ``intents.router.AGENT_ORIGIN``）、``origin_intent_id``（提案溯源）。
+        （现役恒 coordinator）、``origin_intent_id``（旧提案通道的溯源列，
+        现役代码不写）。
         出：是否真的插入（``task_id`` 已存在返回 False，**不覆盖**）。
 
         任务行 append-only（11-08 件2）：旧实现 INSERT OR REPLACE，同 id 重提

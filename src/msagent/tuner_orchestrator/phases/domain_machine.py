@@ -69,7 +69,7 @@ brief 把 ``expected_effect`` 参照系钉死在 ``baseline_reference``，脊柱
 * 出相位——谓词层见子状态＝DOMAIN_CONTROL 即调 :func:`control_decision`
   （四动**脊柱自判**——五裁①：不消费插件建议，按产物状态/预算门/链位走）。
 
-**纪律**（承 op_machine）：纯函数层不导执行器（成环）；常量复写同值
+**纪律**：纯函数层不导执行器（成环）；常量复写同值
 （``LATENCY_AXES`` 对 benchmark 的延迟键——两侧必须同值，改需同改）；
 「尚未完成」（返回 None 停留）与「完成后不合格」（判负走 CONTROL）必须
 可区分。

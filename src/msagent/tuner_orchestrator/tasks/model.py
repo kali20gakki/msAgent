@@ -1,8 +1,7 @@
 """任务的数据结构与状态机。
 
-一个任务对应一次具体执行：解析环境、起服务、跑一轮 benchmark、应用补丁等。任务由
-Coordinator 规划（确定性阶段）或由 AI 提议经校验后生成（归因与调优阶段），统一经
-Dispatcher 派发给执行器。
+一个任务对应一次具体执行：解析环境、起服务、跑一轮 benchmark、调起外部 agent 等。
+任务全部由 Coordinator 规划，统一经 Dispatcher 派发给执行器。
 
 **状态机**（``TRANSITIONS``）：queued → running → succeeded / failed / cancelled。
 终态不可再变更——这保证已验收的结果不会被后续重试覆盖。
@@ -10,10 +9,9 @@ Dispatcher 派发给执行器。
 **幂等键**（``idempotency_key``）由任务类型与输入指纹组成。重复派发同一键的任务时，
 若已有成功记录则直接复用，不重复执行；这使得中断恢复后可以安全重跑未完成的任务。
 
-**来源**（``origin``）区分任务由谁发起：``coordinator`` 为确定性阶段直接派发，
-``agent`` 为 AI 提议经校验后生成（此时 ``origin_intent_id`` 记录提议来源，供审计
-追溯；字面常量在 ``intents.router.AGENT_ORIGIN``）。度量类任务只能由 coordinator
-发起。
+**来源**（``origin``）：现役派发方只有 ``coordinator``。``origin``／
+``origin_intent_id`` 两列随存量 run 的库形保留（旧实现曾由 AI 提议通道写入
+``agent``），现役代码不产出该值。
 """
 
 from __future__ import annotations

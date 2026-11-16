@@ -59,8 +59,8 @@ ROUND_RE = re.compile(r"^round-(\d+)$")
 DEFAULT_MAX_ROUNDS: int | None = None
 # 分层口径系 skill 线自身形态、非编排器自加（11-07 候裁④裁定「和skill保持一致」
 # ＝分层保留，数值不动）：本层是模型级/E2E 轮级判据（ft tuner_workflow_eval.py
-# 直系继承 3 轮/2%）；op 级判据在 stop_condition_eval.py（2 轮/5%，op_machine 的
-# DEFAULT_NOISE_BAND_PCT 同值）——两脚本在 skill 线本就两口径，对账件 §3.4。
+# 直系继承 3 轮/2%）；op 级判据在 stop_condition_eval.py（2 轮/5%，与本模块
+# DEFAULT_NOISE_BAND_PCT 同值）——两脚本在 skill 线本就两口径。
 DEFAULT_GOAL_PCT = 5.0
 DEFAULT_NO_GAIN_PCT = 2.0
 DEFAULT_NO_GAIN_ROUNDS = 3  # 连续 3 轮无正收益即停止
