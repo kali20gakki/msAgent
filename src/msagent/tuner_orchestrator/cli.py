@@ -125,6 +125,15 @@ def add_tuner_parser(subparsers: Any) -> None:
     run_parser.add_argument(
         "--json", action="store_true", dest="as_json", help="以 JSON 输出"
     )
+    # detach 续体标记：父进程 spawn 子进程时自带，人不用给（给了也只是跳过
+    # 空目录门，不是权限面）。隐藏于 help——它是两段式起跑的内部接线，
+    # 不属对外命令契约
+    run_parser.add_argument(
+        "--detached-child",
+        action="store_true",
+        dest="detached_child",
+        help=argparse.SUPPRESS,
+    )
     run_parser.add_argument(
         "--agent-max-turns",
         type=int,
@@ -337,19 +346,26 @@ def _run(args: argparse.Namespace) -> int:
 
     入：``args`` run 子命令参数。出：退出码。
     循环为同步实现，本函数在线程中执行，故可直接阻塞。
+
+    ``--detach`` 的两段式：父侧验空→建目录→装监控壳→spawn 子进程，子进程带
+    ``--detached-child`` 回到本函数把循环跑完。空目录门只在父侧判——父侧为
+    了起子进程本就要往目录里写东西（监控壳、logs/、run.pid、run.proc.json），
+    子进程再判一次必然看到非空而拒跑（真机 115 实锤：新建 detach run 100%
+    报「目录已非空」，子进程根本进不到协调器）。
     """
     run_dir = _resolve_new_run_dir(args)
-    if run_dir.exists() and any(run_dir.iterdir()):
+    detached_child = getattr(args, "detached_child", False)
+    if not detached_child and run_dir.exists() and any(run_dir.iterdir()):
         console.print_error(
             f"run 目录已非空：{run_dir}\n"
             "若要继续此前的 run 请用 `python run.py tuner resume`，新建请换目录"
         )
         return 1
     run_dir.mkdir(parents=True, exist_ok=True)
-    # 监控壳 skill 装进 run 目录（SB1-4）：人面 Claude 会话（cwd＝run 目录）
-    # 即见 /tuner；幂等 fail-soft，缺席不拦起跑
+    # 监控壳 skill 装进 run 目录：人面 Claude 会话（cwd＝run 目录）即见
+    # /tuner；幂等 fail-soft，缺席不拦起跑
     sc.materialize_monitor_skill(run_dir)
-    # detach：子进程跑现行前台路径零改，父侧起跑后即返回
+    # detach：子进程跑同一条前台路径（只多一个续体标记），父侧起跑后即返回
     if args.detach:
         return _detach(args, run_dir, _run_child_argv(args, run_dir))
 
@@ -489,11 +505,14 @@ def _resolve_new_run_dir(args: argparse.Namespace) -> Path:
 def _run_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
     """出：detach 子进程的 run 子命令 argv（不含程序名前缀）。
 
-    与前台同一子命令与旗标；``--detach`` 剥离，目录以解析后的绝对路径显式
-    传子（``--runs-root`` 不进子进程——目录解析是父侧一次性职责）。
+    与前台同一子命令与旗标；``--detach`` 剥离、换成 ``--detached-child``
+    （父侧已验过空目录并已写入监控壳等件，子侧不得重判空目录门）；目录以
+    解析后的绝对路径显式传子（``--runs-root`` 不进子进程——目录解析是父侧
+    一次性职责）。续体标记随 argv 落进 ``run.proc.json``，取证时一眼可辨。
     """
     argv = [
         "tuner", "run", "--model", args.model, "--run-dir", str(run_dir.resolve()),
+        "--detached-child",
     ]
     for flag, value in (
         ("--config", args.config),

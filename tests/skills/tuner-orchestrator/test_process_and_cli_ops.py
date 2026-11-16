@@ -63,6 +63,88 @@ def test_spawn_runs_real_cli_and_logs_output(tmp_path: Path):
     assert "tuner_orchestrator" in log or "code" in log.lower()
 
 
+def test_detached_new_run_child_really_enters_the_coordinator(tmp_path: Path):
+    """真子进程腿：新建 ``--detach`` run 的子进程必须真进协调器。
+
+    真机 115 实锤的坑：父侧为起子进程先建目录＋装监控壳（目录由此非空），
+    子进程若重判「新建」的空目录门就当场拒跑——新建 detach run 100% 必炸，
+    且父侧已打印「已转投后台 pid=…」，看着像成功。本腿让子进程**真跑**
+    （夹具假替 spawn_detached 看不见这个坑，那正是它长期藏住的原因）：
+    判据＝控制态库落地（证明进了 Coordinator）且日志无「目录已非空」。
+    """
+    run_dir = tmp_path / "tuner-detach-child"
+    run_dir.mkdir()
+    # 复刻父侧动作：装监控壳把目录弄「脏」（这是坑的前提）
+    (run_dir / ".claude" / "skills" / "tuner").mkdir(parents=True)
+    (run_dir / ".claude" / "skills" / "tuner" / "SKILL.md").write_text(
+        "fixture", encoding="utf-8"
+    )
+    log = _spawn_and_wait(
+        [
+            "tuner", "run", "--model", "Qwen-fixture",
+            "--run-dir", str(run_dir.resolve()),
+            "--detached-child", "--max-ticks", "1", "--dry-run",
+        ],
+        run_dir,
+        timeout=90.0,
+    )
+    assert "run 目录已非空" not in log, log[-2000:]
+    assert (run_dir / "state" / "coordinator.db").is_file(), (
+        f"子进程没进协调器（控制态库缺席）；日志尾：{log[-2000:]}"
+    )
+
+
+def test_detached_new_run_without_the_child_flag_still_guards_a_dirty_dir(
+    tmp_path: Path,
+):
+    """负向腿：没有续体标记时空目录门照旧生效——「脏目录当新建跑」仍被拒，
+    修法只给 detach 续体开门，不是把门拆了。
+
+    判据取**控制态库是否落地**而非日志文案：拒文走渲染层，文案与编码随
+    平台漂（Windows 上重定向 stdout 曾把中文拒文整条吞掉、日志零字节），
+    而「有没有进协调器」是平台中立的行为事实。
+    """
+    run_dir = tmp_path / "tuner-dirty"
+    run_dir.mkdir()
+    (run_dir / "leftover.txt").write_text("x", encoding="utf-8")
+    _spawn_and_wait(
+        [
+            "tuner", "run", "--model", "Qwen-fixture",
+            "--run-dir", str(run_dir.resolve()), "--dry-run",
+        ],
+        run_dir,
+        timeout=90.0,
+    )
+    assert not (run_dir / "state" / "coordinator.db").exists(), (
+        "空目录门没拦住：脏目录被当新建 run 跑进了协调器"
+    )
+
+
+def test_detached_child_log_is_never_silently_empty(tmp_path: Path):
+    """日志编码腿：子进程的拒文必须真落进 run.log。
+
+    Windows 实测：stdout 重定向到 UTF-8 日志时，子进程按控制台代码页编码
+    ❌ 与中文会抛编码异常并被渲染层吞掉，run.log 落成零字节——父侧已报
+    「已转投后台」，操作者只剩一个退出码可看。spawn 侧钉 PYTHONIOENCODING
+    即封住这条。
+    """
+    run_dir = tmp_path / "tuner-logenc"
+    run_dir.mkdir()
+    (run_dir / "leftover.txt").write_text("x", encoding="utf-8")
+    log = _spawn_and_wait(
+        [
+            "tuner", "run", "--model", "Qwen-fixture",
+            "--run-dir", str(run_dir.resolve()), "--dry-run",
+        ],
+        run_dir,
+        timeout=90.0,
+    )
+    assert log.strip(), "run.log 零字节——拒文被编码层吞了"
+    # 片段判而非整句判：渲染层按宽度折行（实测会在「run 」与「目录已非空」
+    # 之间插换行），整句断言是在钉渲染宽度而不是钉行为
+    assert "目录已非空" in log, log[-2000:]
+
+
 def test_spawn_records_pid_and_metadata(tmp_path: Path):
     """spawn 落 ``run.pid`` 与 ``run.proc.json``：元数据与返回值一致，复盘有账。"""
     run_dir = tmp_path / "r"

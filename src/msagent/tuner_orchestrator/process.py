@@ -91,6 +91,11 @@ def spawn_detached(argv: Sequence[str], *, run_dir: Path) -> SpawnInfo:
     log_path = run_dir / RUN_LOG_NAME
     log_path.parent.mkdir(parents=True, exist_ok=True)
     full_argv = [sys.executable, "-m", CLI_MODULE, *argv]
+    # 日志是 UTF-8 打开的文件，子进程的 stdout 必须按同一编码写：Windows 上
+    # 缺省按控制台代码页（如 cp936）编码，拒文里的 ❌ 与中文会触发编码异常
+    # 被渲染层吞掉，run.log 落成**零字节**——父侧已打印「已转投后台」，
+    # 操作者看到的是「像成功，但日志空白」。显式钉死而不是靠平台默认。
+    child_env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
     with log_path.open("a", encoding="utf-8") as log:
         if os.name == "nt":
@@ -99,6 +104,7 @@ def spawn_detached(argv: Sequence[str], *, run_dir: Path) -> SpawnInfo:
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
+                env=child_env,
                 creationflags=(
                     subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
                 ),
@@ -109,6 +115,7 @@ def spawn_detached(argv: Sequence[str], *, run_dir: Path) -> SpawnInfo:
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
+                env=child_env,
                 start_new_session=True,
             )
     info = SpawnInfo(
