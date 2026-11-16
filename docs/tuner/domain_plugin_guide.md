@@ -29,7 +29,9 @@
 
 编排器将 `handoff_brief.json` 写进 `<run_dir>/domains/<slot>/c<cycle>-r<调用次数>/`，kernel 写进 `<run_dir>/kernel/c<cycle>-r<调用次数>/kernel_brief.json`。调用次数由**各槽位分别计数**，不是内层候选轮号。子进程工作目录就是该工作区，`{brief}` 被替换为任务书的绝对路径。
 
-只从任务书读取模型、负载、基线、量具口径、租借凭证、允许读取的路径、工作区和交卷路径。量具 spec 是只读的，不要改写；缺失必要输入时明确报错，不要猜值。kernel 的测试材料由 `kernel_context/` 进入任务书；缺材料可交 `needs_input` 并停车，补料后按现役恢复流程处理，不要手动清理老 run。
+只从任务书读取模型、负载、基线、量具口径、租借凭证、允许读取的路径、工作区和交卷路径。量具 spec 是只读的，不要改写；缺失必要输入时明确报错，不要猜值。
+
+kernel 的 `kernel_context/`（run 根下）是**可选的策展设施**，不是每轮必备：目录在场时，其中每个文件进任务书的 `shared_evidence.prior_artifacts` 与 `process.read_only_paths`，agent 可据此使用本地支持库的隔离自测链（`prepare`/`test`/`pack`/`deliver`，其测试计划书的必填面见 `kernel_agent/validation.py`）。目录缺席**不等于**要停车——agent 自证正确性的方式由它自己选（真机已有交卷实例：不带 `kernel_context/`，靠 msprof 微基准＋精度逐位相等交付）。脊柱只认交卷件本身：schema 过、正结果恰一支 `config_snapshot`。只有当 agent 判断自己确实缺料无法开工时才交 `needs_input` 停车，补料后按现役恢复流程处理，不要手动清理老 run。
 
 子进程继承环境，另获租借卡可见性、`TUNER_DOMAIN_E2E_TIMEOUT_S`（自停时间）、`TUNER_DOMAIN_REAP_MARK`（残留进程收割标识）和 `TUNER_COMPONENT`（归因标识）。应在自停时间之前写完结果，不能把收账宽限当成额外运行时间。凭证只经运行环境提供，不写 `.env`，不打印密钥。
 
