@@ -1,16 +1,22 @@
-"""Main CLI application entry point."""
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# -------------------------------------------------------------------------
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This file is part of the MindStudio project.
+#
+# MindStudio is licensed under Mulan PSL v2 that can be found in the
+# LICENSE file in the root directory of this source tree.
+# -------------------------------------------------------------------------
+
+"""Main CLI application entry point (tuner orchestrator only)."""
 
 import asyncio
 import sys
 from pathlib import Path
 
 from msagent.cli.bootstrap.legacy import (
-    DEFAULT_SESSION_COMMAND,
     create_legacy_parser,
-    create_session_parser,
     dispatch_legacy_command,
-    normalize_argv,
-    render_config_help,
     render_root_help,
     render_version_info,
 )
@@ -21,7 +27,7 @@ from msagent.core.storage_layout import StorageLayoutError, validate_and_initial
 
 
 def create_parser():
-    """Create the compatibility CLI parser."""
+    """Create the CLI parser (tuner only)."""
     return create_legacy_parser()
 
 
@@ -31,20 +37,12 @@ async def main() -> int:
     if raw_argv in (["--help"], ["-h"]):
         render_root_help()
         return 0
-    if raw_argv in (["config", "--help"], ["config", "-h"]):
-        render_config_help()
-        return 0
     if raw_argv in (["--version"], ["-V"]):
         render_version_info()
         return 0
 
-    argv = normalize_argv(raw_argv)
-    if argv and argv[0] == DEFAULT_SESSION_COMMAND:
-        parser = create_session_parser()
-        args = parser.parse_args(argv[1:])
-    else:
-        parser = create_parser()
-        args = parser.parse_args(argv)
+    parser = create_parser()
+    args = parser.parse_args(raw_argv)
 
     working_dir = Path(getattr(args, "working_dir", Path.cwd()))
     app_paths = AppPaths.resolve()

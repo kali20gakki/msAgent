@@ -178,10 +178,10 @@ def test_code_id_expect_reaches_the_whole_installed_package():
     探照灯曾只照子包：工具瘦身把 facade 标记放进 ``tools/internal`` 与
     ``agents`` 下，它们假阴性——字符串装进包里、探针报 FAIL，验证方只能
     grep 手工补验（真机首装验出）。此测试拿子包外的真实标记钉住：探针
-    范围与 code_id 身份同覆盖。标记现住在退役档 tools/internal/tuner.py
-    （SB1-5 摘注册留档）——它还在包里，探针必须仍够得着它。
+    范围与 code_id 身份同覆盖。标记现住在 cli/bootstrap/legacy.py 的
+    CODE_ID_CANARY_MARKER（原址退役档 tools/internal 已随工作台删除）。
     """
-    assert dispatch(["tuner", "code-id", "--expect", "TUNER_FACADE_TOOL_NAMES"]) == 0
+    assert dispatch(["tuner", "code-id", "--expect", "CODE_ID_CANARY_MARKER"]) == 0
 
 
 # ---------------------------------------------------------------- CLI pause / stop

@@ -5,23 +5,13 @@ from pathlib import Path
 
 import pytest
 
-from msagent.cli.bootstrap.initializer import initializer
-from msagent.core.paths import AppPaths
-
 
 @pytest.fixture(autouse=True)
 def isolate_msagent_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Prevent unit tests from reading or writing the user's real msAgent home."""
-    test_home = tmp_path / "msagent-home"
-    test_paths = AppPaths.from_home(test_home)
-    previous_paths = initializer.app_paths
-    previous_registries = initializer._registries
+    """Prevent unit tests from reading or writing the user's real msAgent home.
 
-    monkeypatch.setenv("MSAGENT_HOME", str(test_home))
-    initializer.app_paths = test_paths
-    initializer._registries = {}
-    try:
-        yield
-    finally:
-        initializer.app_paths = previous_paths
-        initializer._registries = previous_registries
+    ``AppPaths.resolve()`` reads ``MSAGENT_HOME`` from the environment, so
+    setting the variable redirects every path derived through it.
+    """
+    monkeypatch.setenv("MSAGENT_HOME", str(tmp_path / "msagent-home"))
+    yield
