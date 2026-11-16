@@ -161,7 +161,14 @@ def _brief() -> dict:
             },
             "note": "脊柱测量为唯一判定；代理自测数值仅作参考",
         },
-        "resource_grant": None,
+        "resource_grant": {
+            "nodes": [{"host": "115", "cards": [4, 5, 6, 7]}],
+            "service_ports": {"115": [8008]},
+            "lease_window_s": 14400,
+            "ownership": "租借期内卡/端口/服务全权",
+            "release_terms": "到期或交卷即收回；收回后验占用清零",
+            "self_test": "租借内允许自测；数值只作 internal_validation，终审归脊柱 pair",
+        },
         # 五裁③：封闭键形——上一轮产物路径（首轮＝空数组合法）
         "shared_evidence": {
             "prior_artifacts": [
@@ -322,31 +329,19 @@ def test_effective_config_requires_all_four_faces():
     assert "launch_recipe" in _fields(errors)
 
 
-def test_resource_grant_is_the_form_switch():
-    """分型开关（§0.1）：null＝提议型合法；租借型六键全必填（v1.2④ 翻
-    nodes[]＋service_ports 逐节点映射）；分型外形态（字符串）拒——分型
-    判据是 null 还是不 null。"""
-    assert validate_domain_brief(_brief(), path=BRIEF_PATH) == []  # null 合法
+def test_resource_grant_is_mandatory_and_complete():
+    """租借凭证恒必填（所有 agent 均为租借型）：六键全在场才合法；缺键、
+    null、非对象形态一律拒——任务书没有卡/端口/租期，agent 无从开工。"""
+    assert validate_domain_brief(_brief(), path=BRIEF_PATH) == []
 
-    leased = _brief()
-    leased["resource_grant"] = {
-        "nodes": [{"host": "115", "cards": [4, 5, 6, 7]}],
-        "service_ports": {"115": [8008]},
-        "lease_window_s": 14400,
-        "ownership": "租借期内卡/端口/服务全权",
-        "release_terms": "到期或交卷即收回；收回后验占用清零",
-        "self_test": "租借内允许自测；数值只作 internal_validation，终审归脊柱 pair",
-    }
-    assert validate_domain_brief(leased, path=BRIEF_PATH) == []
+    missing = _brief()
+    missing["resource_grant"] = None
+    errors = validate_domain_brief(missing, path=BRIEF_PATH)
+    assert "resource_grant" in _fields(errors)
+    assert any("必填" in e.message for e in errors if e.field == "resource_grant")
 
     broken = _brief()
-    broken["resource_grant"] = {
-        "nodes": [{"host": "115", "cards": [4, 5, 6, 7]}],
-        "service_ports": {"115": [8008]},
-        "lease_window_s": 14400,
-        "ownership": "全权",
-        "release_terms": "验清零",
-    }
+    del broken["resource_grant"]["self_test"]
     errors = validate_domain_brief(broken, path=BRIEF_PATH)
     assert "self_test" in _fields(errors)
 
@@ -635,6 +630,22 @@ def test_provenance_is_the_audit_face():
     del result["provenance"]["budget_exhausted"]
     errors = validate_domain_result(result, path=RESULT_PATH)
     assert {"wall_clock_s", "budget_exhausted"} <= _fields(errors)
+
+
+def test_flat_provenance_is_rejected():
+    """审计信息须分成 agent 与 timing 两段，平铺字段不能漏过校验。"""
+    result = _result()
+    result["provenance"] = {
+        "runtime": "claude",
+        "wall_clock_s": 10,
+        "turns_used": 2,
+        "budget_exhausted": False,
+    }
+    errors = validate_domain_result(result, path=RESULT_PATH)
+    assert {"runtime", "wall_clock_s", "turns_used", "agent", "timing"} <= _fields(errors)
+
+
+
 
 
 # ------------------------------------------------------- §2.1 提案产物件（单支）

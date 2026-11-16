@@ -148,27 +148,6 @@ def test_facade_config_and_prompts_are_gone():
     assert not (_DEFAULT_CONFIGS / "prompts" / "agents" / "TunerController.md").exists()
 
 
-# ---------------------------------------------------------------- CLI approve
-
-
-def test_cli_approve_decides_pending_approval(tmp_path: Path, capsys):
-    """``tuner approve`` 落决定、报剩余——/tuner 审批转达的人面回填。"""
-    run_dir = seed_run(tmp_path)
-    store = StateStore(run_dir, run_dir.name)
-    store.request_approval("ap-1", "CANN_CLONE", {})
-    store.close()
-
-    assert dispatch(["tuner", "approve", str(run_dir), "ap-1", "approved"]) == 0
-    assert "ap-1 → approved" in capsys.readouterr().out
-
-
-def test_cli_approve_rejects_unknown_id(tmp_path: Path, capsys):
-    """不在待决清单退出码 1，并给出当前待决——诚实回绝，不静默成功。"""
-    run_dir = seed_run(tmp_path)
-    assert dispatch(["tuner", "approve", str(run_dir), "ap-9", "denied"]) == 1
-    assert "不在待决清单" in capsys.readouterr().out
-
-
 # ---------------------------------------------------------------- code-id 探针
 
 

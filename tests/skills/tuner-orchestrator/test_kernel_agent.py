@@ -21,7 +21,6 @@ from msagent.tuner_orchestrator.domains import kernel_slot
 from msagent.tuner_orchestrator.domains.brief import kernel_round_dir
 from msagent.tuner_orchestrator.domains.registry import (
     BUILTIN_AGENTS,
-    IMPL_VALUES,
     builtin_registry,
 )
 from msagent.tuner_orchestrator.phases import handlers
@@ -39,7 +38,6 @@ def test_builtin_table_kernel_entry_is_the_agent_impl() -> None:
     registry = builtin_registry()
     entry = registry.entry_for("kernel")
     assert entry is not None
-    assert entry.impl == "agent"
     assert "{python}" in entry.invocation[0]
     assert any("{brief}" in a for a in entry.invocation)
     assert any("{run_root}" in a for a in entry.invocation)
@@ -51,7 +49,6 @@ def test_builtin_table_skip_list_filters_domains_not_kernel() -> None:
     registry = builtin_registry(skip={"serving"})
     assert registry.entry_for("serving") is None
     assert registry.entry_for("kernel") is not None
-    assert list(IMPL_VALUES) == ["internal", "agent"]
     assert "kernel" in BUILTIN_AGENTS
 
 
@@ -75,7 +72,6 @@ def test_freeze_flags_kernel_impl_agent_and_reads_the_brief(tmp_path: Path) -> N
     coordinator, run_dir = _enter_kernel_as_agent(tmp_path)
     try:
         inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
-        assert inputs["kernel_impl_agent"] is True
         assert inputs["kernel_agent_brief"]["domain"] == "kernel"
         assert inputs["kernel_agent_result"] is None
     finally:
@@ -105,23 +101,6 @@ def test_kernel_leased_handoff_active_gates_on_phase_and_impl(
         )
     finally:
         other_coordinator.close()
-
-
-def test_old_run_without_skip_key_uses_the_internal_face(tmp_path: Path) -> None:
-    """老 run（skip_domains 键缺席＝全跳过）：登记表空、kernel 判 internal——
-    impl A 的判定不受扰动，决策走原 _profile_decide 路径（画像交付件）。
-    方案 §3.3：键缺席当作全部跳过，升级代码后续跑行为与改造前一致。"""
-    run_dir = _seed_run(tmp_path)
-    coordinator = _coordinator_at(run_dir, pm.PROFILE)
-    try:
-        _apply(
-            coordinator, pm.PROFILE, pm.E_PRIME_REPROFILE, pm.ExitReason.PROFILE_READY
-        )
-        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
-        assert inputs["kernel_impl_agent"] is False
-        assert "kernel_agent_brief" not in inputs
-    finally:
-        coordinator.close()
 
 
 def test_planner_yields_the_service_before_spawning_when_leased(
@@ -245,34 +224,11 @@ def test_self_loop_reentry_gets_a_fresh_brief_and_invocation(tmp_path: Path) -> 
         coordinator.close()
 
 
-def test_impl_internal_self_loop_does_not_rematerialize(tmp_path: Path) -> None:
-    """对照腿：impl A 自己的同对相位自环（reason=recollect，画像不完整
-    重采）不是新调起——没有外部进程，不该多物化一份 brief。"""
-    run_dir = _seed_run(tmp_path)
-    coordinator = _coordinator_at(run_dir, pm.PROFILE)
-    try:
-        _apply(
-            coordinator, pm.PROFILE, pm.E_PRIME_REPROFILE, pm.ExitReason.PROFILE_READY
-        )
-        assert coordinator._slot_invocation_count(pm.KERNEL_SLOT_KEY) == 1  # noqa: SLF001
-        _apply(
-            coordinator,
-            pm.E_PRIME_REPROFILE,
-            pm.E_PRIME_REPROFILE,
-            pm.ExitReason.RECOLLECT,
-        )
-        assert coordinator._slot_invocation_count(pm.KERNEL_SLOT_KEY) == 1  # noqa: SLF001
-        assert not (kernel_round_dir(run_dir, 0, 2) / "kernel_brief.json").exists()
-    finally:
-        coordinator.close()
-
-
 # ---------------------------------------------------------------- 决策节点
 
 
 def _inputs(result, **routing) -> dict:
     base = {
-        "kernel_impl_agent": True,
         "kernel_agent_result": result,
         "kernel_agent_invocation_no": 1,
     }
@@ -433,7 +389,6 @@ def test_decide_next_phase_dispatches_to_the_kernel_agent_decider() -> None:
     result = {"status": "needs_input", "proposals": [], "status_detail": "缺料"}
     inputs = {
         "phase": pm.E_PRIME_REPROFILE,
-        "kernel_impl_agent": True,
         "kernel_agent_result": result,
         "kernel_agent_invocation_no": 1,
         "artifact_tamper": False,
@@ -454,7 +409,6 @@ def test_e_prime_reprofile_gained_handoff_and_close_edges() -> None:
     targets = pm.TRANSITIONS[pm.E_PRIME_REPROFILE]
     assert targets == frozenset(
         {
-            pm.F_DISTILL,
             pm.E_PRIME_REPROFILE,
             pm.DOMAIN_SERVING,
             pm.DOMAIN_QUANT,
@@ -495,28 +449,6 @@ def test_exit_hook_skips_materialization_when_impl_is_agent(tmp_path: Path) -> N
         assert on_disk == real_result
         assert (
             coordinator.store.events(event_type="kernel_result_materialized") == []
-        )
-    finally:
-        coordinator.close()
-
-
-def test_exit_hook_still_fires_for_impl_internal(tmp_path: Path) -> None:
-    """对照腿：impl A（无注册/缺省 internal）出口仍由 adapter 物化——
-    让路只对 impl=agent 生效，不是把整个钩子关掉。"""
-    run_dir = _seed_run(tmp_path)
-    coordinator = _coordinator_at(run_dir, pm.PROFILE)
-    try:
-        _apply(
-            coordinator, pm.PROFILE, pm.E_PRIME_REPROFILE, pm.ExitReason.PROFILE_READY
-        )
-        _apply(
-            coordinator,
-            pm.E_PRIME_REPROFILE,
-            pm.CLOSE,
-            pm.ExitReason.STOP_EXHAUSTED,
-        )
-        assert (
-            coordinator.store.events(event_type="kernel_result_materialized") != []
         )
     finally:
         coordinator.close()
@@ -745,31 +677,6 @@ def test_needs_input_park_then_recovery_respawns_after_result_removal(
         coordinator.close()
 
 
-def test_frozen_internal_impl_announces_itself_on_kernel_entry(
-    tmp_path: Path,
-) -> None:
-    """冻结政策可观测：internal 路径进场自报 kernel_impl_notice（新 run 误走
-    冻结路径当场可辨）；impl=agent 进场不报。"""
-    run_dir = _seed_run(tmp_path)
-    coordinator = _coordinator_at(run_dir, pm.PROFILE)
-    try:
-        _apply(
-            coordinator, pm.PROFILE, pm.E_PRIME_REPROFILE, pm.ExitReason.PROFILE_READY
-        )
-        events = coordinator.store.events(event_type="kernel_impl_notice")
-        assert events and events[0]["payload"]["impl"] == "internal"
-    finally:
-        coordinator.close()
-
-    coordinator, run_dir = _enter_kernel_as_agent(tmp_path / "agent-leg")
-    try:
-        assert (
-            coordinator.store.events(event_type="kernel_impl_notice") == []
-        )
-    finally:
-        coordinator.close()
-
-
 def test_env_versions_alias_maps_executor_key_names(tmp_path: Path) -> None:
     """发现④半 B：env.versions 执行器写盘键名 cann_version 归一进 brief 的
     schema 键名——机器自写快照（cann_version 形）与人工快照（cann 形）两侧
@@ -818,7 +725,7 @@ def test_preflight_gate_requires_the_versions_snapshot() -> None:
     bypass = dict(base, versions_snapshot_present=False,
                   external_deliverable_validated=True)
     decision3 = predicates.decide_next_phase(bypass)
-    assert decision3 is not None and decision3.target == "F_DISTILL"
+    assert decision3 is None or decision3.target != pm.E_PRIME_REPROFILE
 
 
 def test_unblock_into_kernel_rematerializes_the_brief(tmp_path: Path) -> None:
@@ -885,26 +792,17 @@ def test_unblock_into_kernel_rematerializes_the_brief(tmp_path: Path) -> None:
 
 
 def test_unblock_not_into_kernel_does_not_materialize(tmp_path: Path) -> None:
-    """对照腿：解除回非 KERNEL 相位（如 OPERATOR_TUNING）不触发 brief 物化
-    ——钩条件＝「跨外层进 KERNEL」，老弧 unblock 零多余动作。"""
-    from msagent.tuner_orchestrator.phases import model as pm2
-
+    """解除回 PRELUDE 阶段不触发 KERNEL brief 物化。"""
     run_dir = _seed_run(tmp_path)
-    coordinator = _coordinator_at(
-        run_dir, pm.OPERATOR_TUNING, params={"skip_domains": None}
-    )
+    coordinator = _coordinator_at(run_dir, pm.PROFILE, params={"skip_domains": ()})
     try:
         coordinator.machine.advance(
-            __import__(
-                "msagent.tuner_orchestrator.phases.model", fromlist=["Decision"]
-            ).Decision(target=pm2.BLOCKED, reason="test_park")
+            pm.Decision(target=pm.BLOCKED, reason="test_park")
         )
-        assert coordinator.machine.phase == pm2.BLOCKED
+        assert coordinator.machine.phase == pm.BLOCKED
         coordinator.unblock(detail="test")
-        assert coordinator.machine.phase == pm2.OPERATOR_TUNING
-        assert (
-            coordinator.store.events(event_type="kernel_brief_materialized") == []
-        )
+        assert coordinator.machine.phase == pm.PROFILE
+        assert coordinator.store.events(event_type="kernel_brief_materialized") == []
     finally:
         coordinator.close()
 
@@ -935,7 +833,7 @@ def test_entry_slot_name_excludes_blocked_source_for_domain_and_kernel(
         # 对照腿：真实跨外层边（非 BLOCKED 来源）照旧判为新调起
         assert (
             coordinator._entry_slot_name(  # noqa: SLF001
-                {"from": pm.G_PLAN, "to": pm.DOMAIN_SERVING}
+                {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING}
             )
             == "serving"
         )

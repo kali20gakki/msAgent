@@ -179,7 +179,6 @@ def test_brief_id_is_deterministic_per_round():
     again = build_domain_brief(
         _sources(
             prior_artifacts=("domains/serving/c0-r1/proposals/prop-001.json",),
-            read_only_extras=("/data1/xm/hotspots_neutral.json",),
         )
     )
     assert first["brief_id"] == again["brief_id"]
@@ -202,15 +201,15 @@ def test_prior_artifacts_flow_into_shared_evidence_and_read_only():
         _sources(
             prior_artifacts=(prior,),
             prior_state="domains/serving/c0-r1/result.json",
-            read_only_extras=("/data1/xm/run-x/round-2/hotspots_neutral.json",),
         )
     )
     assert brief["shared_evidence"] == {"prior_artifacts": [prior]}
     assert brief["process"]["prior_state"] == "domains/serving/c0-r1/result.json"
     assert prior in brief["process"]["read_only_paths"]
-    assert (
-        "/data1/xm/run-x/round-2/hotspots_neutral.json"
-        in brief["process"]["read_only_paths"]
+    # 预蒸馏热点榜单的注入口已退役：白名单里只有 resolved/基线/先验产物/量具
+    # spec，没有脊柱二次加工的中间件
+    assert not any(
+        "hotspots" in path for path in brief["process"]["read_only_paths"]
     )
 
 
@@ -228,9 +227,9 @@ def test_prior_private_state_blind_forwards_into_read_only_only():
     # 盲转边界：不产生任何其他键位（单消费者＝读侧白名单）
     assert "prior_private_state" not in brief["process"]
     assert brief["shared_evidence"] == {"prior_artifacts": []}
-    # 去重面：与 read_only_extras 撞名不重复进
+    # 去重面：与先验产物撞名不重复进
     dedup = build_domain_brief(
-        _sources(prior_private_state=pointer, read_only_extras=(pointer,))
+        _sources(prior_private_state=pointer, prior_artifacts=(pointer,))
     )
     assert dedup["process"]["read_only_paths"].count(pointer) == 1
     # 缺省缺席

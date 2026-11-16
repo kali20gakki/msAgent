@@ -108,17 +108,6 @@ CREATE TABLE IF NOT EXISTS effective_states (
 );
 CREATE INDEX IF NOT EXISTS idx_effective_run ON effective_states(run_id, round_no);
 
-CREATE TABLE IF NOT EXISTS approvals (
-    approval_id       TEXT PRIMARY KEY,
-    run_id            TEXT NOT NULL,
-    kind              TEXT NOT NULL,
-    payload_json      TEXT,
-    requested_at      TEXT NOT NULL,
-    decided_at        TEXT,
-    decision          TEXT,
-    decided_by        TEXT
-);
-
 CREATE TABLE IF NOT EXISTS events (
     seq               INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id            TEXT NOT NULL,
@@ -644,46 +633,6 @@ class StateStore:
             raw = data.pop(f"{key}_json", None)
             data[key] = json.loads(raw) if raw else ({} if key != "binary" else [])
         return data
-
-    # ------------------------------------------------------------ approvals
-
-    def request_approval(self, approval_id: str, kind: str, payload: dict) -> None:
-        """入：``approval_id`` 审批标识、``kind`` 审批类型（CANN_CLONE /
-        GLOBAL_INSTALL）、``payload`` 决策所需信息（如仓库体积、影响范围）。
-        出：无（写入待决审批）。
-        """
-        self._conn.execute(
-            "INSERT OR REPLACE INTO approvals(approval_id, run_id, kind, payload_json,"
-            " requested_at) VALUES (?,?,?,?,?)",
-            (
-                approval_id,
-                self.run_id,
-                kind,
-                json.dumps(payload, ensure_ascii=False),
-                _now(),
-            ),
-        )
-
-    def decide_approval(
-        self, approval_id: str, decision: str, by: str = "user"
-    ) -> None:
-        """入：``approval_id``、``decision`` 决定（approved / denied / timeout）、
-        ``by`` 决定者（user / reconciler）。出：无。
-        """
-        self._conn.execute(
-            "UPDATE approvals SET decided_at = ?, decision = ?, decided_by = ?"
-            " WHERE approval_id = ? AND run_id = ?",
-            (_now(), decision, by, approval_id, self.run_id),
-        )
-
-    def pending_approvals(self) -> list[dict]:
-        """入：无。出：尚未决定的审批列表，按请求时间排列。"""
-        rows = self._conn.execute(
-            "SELECT * FROM approvals WHERE run_id = ? AND decided_at IS NULL"
-            " ORDER BY requested_at",
-            (self.run_id,),
-        ).fetchall()
-        return [dict(r) for r in rows]
 
     # ------------------------------------------------------------ events
 

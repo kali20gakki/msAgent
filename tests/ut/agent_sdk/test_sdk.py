@@ -10,7 +10,23 @@ import yaml
 
 from msagent.agent_sdk import AgentCall, AgentConfig, AgentSDK, BackendSpec, ToolPolicy, ToolRegistry
 from msagent.agent_sdk.claude import ClaudeInvocation
+from msagent.agent_sdk.mcp import native_server
+from msagent.agent_sdk.models import MCPServerSpec
 from msagent.agent_sdk.skills import materialize_skills
+
+
+def test_packaged_cannbot_mcp_uses_the_current_python_interpreter():
+    import sys
+
+    server = MCPServerSpec(
+        id="cannbot-skills", transport="stdio", command="python",
+        args=("-m", "msagent.cannbot_mcp"),
+    )
+    config = native_server(server)
+    assert config["command"] == sys.executable
+    assert config["args"] == ["-m", "msagent.cannbot_mcp"]
+    other = MCPServerSpec(id="other", transport="stdio", command="python", args=("-m", "other.module"))
+    assert native_server(other)["command"] == "python"
 
 
 def make_call(tmp_path, **changes):

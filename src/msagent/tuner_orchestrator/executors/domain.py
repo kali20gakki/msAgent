@@ -1,9 +1,7 @@
 """域代理的调起与回收执行器（SB2-3：契约 §3.1 调用与回收工程纪律）。
 
 **定位**：``domain.spawn``／``domain.collect`` 两个确定性动作——域轮的进程面。
-两动作的派发面域无关（卡在 ``slot`` 参数上，KERNEL 槧位 impl=agent 形态
-原样复用同一对执行器，差异仅 collect 的工作区解析按 slot 分叉——详见
-``collect`` 内分支）。
+两个动作按 ``slot`` 派发，KERNEL 与其他域共用同一进程和收账机制。
 brief 的装配（:mod:`~msagent.tuner_orchestrator.domains.brief`）与回账验账
 （:mod:`~msagent.tuner_orchestrator.domains.verify`）是纯函数面；本模块把它们
 接到真实进程上：
@@ -219,14 +217,13 @@ def spawn_env_table(
 
     入：``self_stop_s`` 内层自停预算（None/≤0＝不注入，只靠外层梯）、
     ``reap_mark`` 收割标记、``component`` 归因标记、``cards`` 租借卡集
-    （提议型 None＝不钉设备面）、``base`` 底表（缺省继承当前进程环境）。
+    （解析不出卡面＝None，不钉设备面）、``base`` 底表（缺省继承当前进程环境）。
     出：完整环境表。
 
-    **返回完整表而非增量**（operator._device_env 的教训：``env=`` 是整体
-    替换——只回增量会让插件在只剩几个变量的空环境里跑，没有 PATH 没有
-    LD_LIBRARY_PATH）。
+    **返回完整表而非增量**：``env=`` 是整体替换——只回增量会让 agent 在只剩
+    几个变量的空环境里跑，没有 PATH 没有 LD_LIBRARY_PATH。
 
-    设备面双键（开放点七：脊柱预设设备 env、插件免自查）：
+    设备面双键（脊柱预设设备 env、agent 免自查）：
     ``NPU_VISIBLE_DEVICES``＋``ASCEND_RT_VISIBLE_DEVICES``＝grant 卡集。
     """
     table = dict(os.environ if base is None else base)

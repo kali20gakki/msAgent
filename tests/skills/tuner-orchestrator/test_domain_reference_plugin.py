@@ -332,7 +332,6 @@ def test_full_chain_registered_stub_through_a_real_process(tmp_path):
                         "slot": "serving",
                         "macro_cycle": 0,
                         "round_no": 1,
-                        "registry_form": "propositional",
                         "max_wait_s": 0.0,
                     },
                 ),

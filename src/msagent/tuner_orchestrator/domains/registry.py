@@ -10,18 +10,17 @@ agent 标识（审计面）、argv 模板、预算缺省。启动命令模板只
 **要不要跑某个 agent**：启动参数 ``--skip-domains`` 指定（缺省全跑、
 kernel 不可跳过）；名单随 run 入库、resume 自动沿用（见 cli/coordinator）。
 
-**老 run 兼容**：run 数据库无「跳过名单」＝当作全跳过——改造前启动的老
-run 升级后续跑，行为与改造前一致（那时本来就没有外部 agent 阶段），
-零数据迁移。
+**旧 run 边界**：没有「跳过名单」的 run 保持已记录的意图；若当前阶段
+已退役，现役协调器会在开库迁移之前拒绝续跑，不承诺旧流程在新代码中同行为。
+旧 run 的目录和证据原地保留。
 
 **分型已退役**（11-16 用户裁决：只保留租借型）：所有 agent 恒为租借型
 ——brief 必带 resource_grant（卡/端口/租约窗），agent 租借期内自跑闭环，
 交付单元＝完整生效面快照（恰一支，脊柱对整体终审）。登记条目不再携带
 形态键。
 
-**kernel 两种实现**：登记表有 kernel 条目＝外部 agent 方式（impl=agent）；
-无＝内置方式（internal 冻结面，老 run resume 兼容与 A↔B 回退保留）——
-切换实现＝改一次代码。
+**kernel 与域槽位一样由外部 agent 实现**：登记表必须有 kernel 条目；
+调起、租约及结果收账均走域执行器。
 
 旧 ``domain_plugins.json`` 已退役不再读取；机器上的遗留文件原地保留
 不清理（:func:`registry_path` 仅供运维识别）。
@@ -37,10 +36,8 @@ from msagent.tuner_orchestrator.phases import model as pm
 __all__ = [
     "BRIEF_PLACEHOLDER",
     "BUILTIN_AGENTS",
-    "DEFAULT_IMPL",
     "DEFAULT_LEASE_WINDOW_S",
     "DEFAULT_MIN_RUN_WINDOW_S",
-    "IMPL_VALUES",
     "PYTHON_PLACEHOLDER",
     "RUN_ROOT_PLACEHOLDER",
     "DomainEntry",
@@ -66,13 +63,6 @@ PYTHON_PLACEHOLDER = "{python}"
 # 成员（它是入口/出口点、不随链位开关走），不在本元组内，恒可注册。
 SLOT_CHAIN_ORDER = ("serving", "quant", "hyperparam")
 
-# 实现切换开关词表（KERNEL 槧位化方案裁⑤）：internal＝impl A（相位机内置
-# 候选弧循环驱动，零外部进程）／agent＝impl B（spawn 外部 kernel agent 进程，
-# 走与域相同的 handoff 契约）。缺省 internal——存量注册件不带此键即原样是
-# impl A，加键不是破坏性变更。
-IMPL_VALUES = ("internal", "agent")
-DEFAULT_IMPL = "internal"
-
 # 域类型缺省租约上限（契约 §3 预算账本第 3 层「域类型上限」；秒）
 DEFAULT_LEASE_WINDOW_S = 14400
 # 域类型缺省最小可跑窗（发车闸；秒）——契约 §3 预算账本第 4 层「全局下限 600s」
@@ -94,10 +84,8 @@ class DomainEntry:
     ``invocation``：argv 模板，含 :data:`BRIEF_PLACEHOLDER` 必含占位＋可选
     :data:`RUN_ROOT_PLACEHOLDER`／:data:`PYTHON_PLACEHOLDER`；spawn 期替换。
     ``lease_window_s_default``／``min_run_window_s``：预算账本缺省。
-    ``impl``：``internal``（缺省）／``agent``——KERNEL 槧位的实现切换开关。
 
-    分型已退役（11-16 用户裁决）：本架构只有租借型一种形态，brief 恒带
-    resource_grant，登记条目不再携带形态键。
+    本架构只有租借型一种形态，brief 恒带 resource_grant。
     """
 
     slot: str
@@ -105,7 +93,6 @@ class DomainEntry:
     invocation: tuple[str, ...]
     lease_window_s_default: int = DEFAULT_LEASE_WINDOW_S
     min_run_window_s: int = DEFAULT_MIN_RUN_WINDOW_S
-    impl: str = DEFAULT_IMPL
 
 
 @dataclass(frozen=True)
@@ -136,7 +123,6 @@ class DomainRegistry:
 BUILTIN_AGENTS: dict[str, dict] = {
     pm.KERNEL_SLOT_KEY: {
         "entry": "kernel-agent",
-        "impl": "agent",
         "invocation": (
             PYTHON_PLACEHOLDER,
             "-m",
@@ -172,9 +158,6 @@ def _builtin_entry(slot: str, payload: dict) -> DomainEntry:
         f"内置登记表 {slot}.invocation 缺 {BRIEF_PLACEHOLDER}——"
         "brief 是唯一交付物，占位缺席＝调起即白跑"
     )
-    assert payload.get("impl", DEFAULT_IMPL) in IMPL_VALUES, (
-        f"内置登记表 {slot}.impl 不在词表内"
-    )
     return DomainEntry(
         slot=slot,
         entry=str(payload["entry"]),
@@ -185,7 +168,6 @@ def _builtin_entry(slot: str, payload: dict) -> DomainEntry:
         min_run_window_s=int(
             payload.get("min_run_window_s", DEFAULT_MIN_RUN_WINDOW_S)
         ),
-        impl=str(payload.get("impl", DEFAULT_IMPL)),
     )
 
 

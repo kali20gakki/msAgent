@@ -1,6 +1,5 @@
-"""提案门禁：动作目录与 intent 双层校验。
+"""任务门禁：派发前的纯函数校验。
 
-动作目录（:mod:`~msagent.tuner_orchestrator.policy.actions`）是动作元数据的单一
-事实源；门禁（:mod:`~msagent.tuner_orchestrator.policy.gate`）据它判提案准入。
-两者皆为纯数据与纯函数，不触文件系统也不写控制态。
+:mod:`~msagent.tuner_orchestrator.policy.taskgate` 据任务参数与盘面判派发准入，
+为纯函数，不触文件系统也不写控制态。
 """

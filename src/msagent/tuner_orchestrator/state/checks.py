@@ -62,8 +62,7 @@ __all__ = ["WORLD_CHECKS_REL_PATH", "run_world_checks"]
 # 五查快照的落点（覆盖写：每 tick 一份最新世界；历史趋势不是五查的判定面）
 WORLD_CHECKS_REL_PATH = "state/world_checks.json"
 
-# 不起服的模式（S2a 判定面读法与 coordinator._freeze 的 intent_mode 同源同缺省）
-_NON_SERVING_MODES = frozenset({"operator_only"})
+# 端口与服务探针只根据是否已让渡资源决定。
 
 
 def _now_iso() -> str:
@@ -179,15 +178,11 @@ def run_world_checks(
 ) -> dict[str, Any]:
     """跑一遍五查并覆盖写 ``state/world_checks.json``。出：本次快照。
 
-    入：``run_dir`` run 目录；``intent_mode`` 意图模式（operator_only 不起服、
-    端口面不探）；``reconcile_report`` 本 tick 的校准报告（查2 的事实源）；
+    入：``run_dir`` run 目录；``intent_mode`` run 的记录模式；
+    ``reconcile_report`` 本 tick 的校准报告（查2 的事实源）；
     ``deadline`` run 截止时刻（``time.monotonic`` 基准，查5 的事实源）；
-    ``leased_handoff_active`` 当前是否在租借型让渡窗口（KERNEL/域槛位
-    leased 形态发车后——脊柱自己的 serve.pid 按设计已让渡停机，端口可能
-    正被当前租借对象合法占用，端口面整面不探，与 operator_only 同一条
-    "不探"降级，不是新开一套豁免逻辑；真机实锤：KERNEL leased 自测时协调器
-    把"baseline serve_pid 不活+端口绑不上"误判成被外部进程占用，直接
-    BLOCKED_ENV 停车，agent 子进程本身不受影响仍在后台干活）。
+    ``leased_handoff_active`` 是否处于租借让渡窗口，此时脊柱服务已停，
+    端口可能由当前 agent 合法占用，故不作端口占用判断。
 
     ``runner``／``monotonic``／``pid_alive`` 未注入即真实现（npu-smi 子进程、
     单调钟、进程活性探测）——与 Reconciler 同款的测试注入面，不是生产开关：
@@ -195,9 +190,7 @@ def run_world_checks(
     """
     pid_alive = pid_alive or _pid_alive
     now = (monotonic or time.monotonic)()
-    service_expected = (
-        intent_mode not in _NON_SERVING_MODES and not leased_handoff_active
-    )
+    service_expected = not leased_handoff_active
 
     service = _guard(lambda: _check_service(run_dir, pid_alive))
     if "error" in service:

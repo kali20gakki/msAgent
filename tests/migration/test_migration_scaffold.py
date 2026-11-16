@@ -258,9 +258,7 @@ def test_chain_untouched_files_not_backed_up(tmp_path, monkeypatch):
 def _legacy_neutral(run_dir: Path, round_no: int, op: str) -> None:
     """出：run_dir 上摆一份 v0 形态的轮私有中性文件（S3b 落盘位）。内容过
     词表门——迁移搬的是证据件，搬完还要能被读侧认。"""
-    from msagent.tuner_orchestrator.executors import distill
-
-    target = run_dir / f"round-{round_no}" / distill.NEUTRAL_NAME
+    target = run_dir / f"round-{round_no}" / "hotspots_neutral.json"
     target.parent.mkdir(parents=True, exist_ok=True)
     composed = {
         "mode": "lightweight",
@@ -299,9 +297,11 @@ def test_v0_walk_moves_the_highest_round_to_the_shared_seat(tmp_path):
         "round-3/hotspots_neutral.json",
     ):
         assert (backup / rel).is_file(), f"先备后改：{rel}"
-    # 记账：事件带 from/to/名字/备份位置/搬运明细（v0 起走＝两笔：v0→1 搬移、
-    # v1→2 phase.json 补键——本靶盘无 state/phase.json，第二笔只落戳）
-    assert [t for t, _ in events] == [migration.MIGRATION_EVENT] * 2
+    # 记账：事件带 from/to/名字/备份位置/搬运明细（v0 起走＝链上每级各一笔；
+    # 本靶盘无 state/phase.json，phase.json 两级都只落戳）
+    assert [t for t, _ in events] == [migration.MIGRATION_EVENT] * len(
+        migration.MIGRATIONS
+    )
     payload = events[0][1]
     assert payload["from_version"] == 0
     assert payload["to_version"] == 1
@@ -316,6 +316,10 @@ def test_v0_walk_moves_the_highest_round_to_the_shared_seat(tmp_path):
     assert events[1][1]["to_version"] == 2
     assert events[1][1]["name"] == "phase-dual-layer"
     assert events[1][1]["phase_json"] is False
+    assert events[2][1]["from_version"] == 2
+    assert events[2][1]["to_version"] == migration.FORMAT_VERSION
+    assert events[2][1]["name"] == "phase-word-rekey"
+    assert events[2][1]["phase_json"] is False
 
 
 def test_v0_walk_with_shared_present_moves_nothing(tmp_path):
@@ -368,18 +372,12 @@ def test_migrated_disk_rerun_writes_nothing(tmp_path):
     assert _snapshot(tmp_path) == before
 
 
-def test_migration_is_pinned_to_the_distill_contract():
-    """契约钉：迁移触碰面＝E′ 中性件的旧位 glob、目标位＝共享位常量——迁移
-    搬的正是 executors.distill 落的那个件。state 层不 import executors（层次
-    单向），两处字面量靠本钉锁一致。链上第二个迁移（S4a-5）落位后本钉改
-    按 version 选行（不再整链单元素拆包）。"""
-    from msagent.tuner_orchestrator.executors import distill
-
+def test_historical_hotspot_migration_paths_are_fixed():
+    """历史迁移保留旧路径，不依赖已退役的热点执行器。"""
     entry = next(m for m in migration.MIGRATIONS if m.version == 0)
     assert entry.name == "hotspots-shared-location"
-    assert entry.touches == (f"round-*/{distill.NEUTRAL_NAME}",)
-    assert migration._NEUTRAL_SHARED_NAME == distill.NEUTRAL_NAME  # noqa: SLF001
-    assert migration._NEUTRAL_SHARED_NAME == distill.neutral_rel()
+    assert entry.touches == ("round-*/hotspots_neutral.json",)
+    assert migration._NEUTRAL_SHARED_NAME == "hotspots_neutral.json"  # noqa: SLF001
 
 
 # ---------------------------------------- 走链面·真实链（S4a-5 v1→2）
@@ -447,17 +445,20 @@ def _phase_migration() -> migration.FormatMigration:
     return next(m for m in migration.MIGRATIONS if m.version == 1)
 
 
-def test_v1_walk_keys_phase_json_dual_layer(tmp_path):
+def test_v1_walk_keys_phase_json_dual_layer(tmp_path, monkeypatch):
     """S4a-5 主面：v1 戳的单层 phase.json 走链＝顶层＋history 逐条补
     ``outer``/``inner``（迁入相位的分层分解）、**旧键全保留值不动**、
-    先备后改（备份件与走链前原件逐字节等同）、事件记账带词表回报。"""
+    先备后改（备份件与走链前原件逐字节等同）、事件记账带词表回报。
+    链隔离：戳 1 走到 2——换词迁移（v2→3）另立单元面，组合面由语料级
+    走链测试钉。"""
+    monkeypatch.setattr(migration, "FORMAT_VERSION", 2)
     path = _v1_phase_file(tmp_path)
     original = path.read_bytes()
     events: list[tuple[str, dict]] = []
 
     assert migration.migrate_run_dir(
         tmp_path, on_event=lambda t, p: events.append((t, p))
-    ) == migration.FORMAT_VERSION
+    ) == 2
 
     stored = json.loads(path.read_text(encoding="utf-8"))
     assert stored["phase"] == "OPERATOR_TUNING", "全名键不动（旧读方照用）"
@@ -593,31 +594,238 @@ def test_phase_migration_touches_the_phase_seat():
     assert entry.touches == ("state/phase.json",)
 
 
-def test_frozen_v1_layers_are_pinned_to_the_live_model():
-    """契约钉（S4b 漂移门）：迁移的冻结词表在 **v1 纪元 14 名**上与
-    phases.model 活表逐值一致——state 层不 import phases（层次单向），靠本钉
-    锁一致。S4b 换内层词表时活表会动，本钉按名字比对仍锁旧名（改名＝删
-    旧名加新名，旧名从活表消失时本钉红＝提醒同步冻结表的代差决策，而不是
-    静默让 v1 run 迁错）。"""
-    from msagent.tuner_orchestrator.phases import model as pm
+# ---------------------------------------------------- v2→3 换词（S4b-8）
 
-    assert set(migration._PHASE_LAYERS_V1) == {  # noqa: SLF001
-        name
-        for name in pm.PHASES
-        if name != pm.DOMAIN_HYPERPARAM
-    }, "冻结表＝v1 纪元全词表（DOMAIN_HYPERPARAM 与迁移同刀出生、不算 v1 纪元）"
-    for name, (outer, inner) in migration._PHASE_LAYERS_V1.items():  # noqa: SLF001
-        assert outer == pm.outer_of(name), f"{name} 外层漂移"
-        assert inner == pm.inner_of(name), f"{name} 内层漂移"
+
+def _rekey_migration() -> migration.FormatMigration:
+    return next(m for m in migration.MIGRATIONS if m.version == 2)
+
+
+def _v2_phase_file(tmp_path: Path, *, phase: str = "ATTRIBUTION", history=None):
+    """出：v2 戳的双层 phase.json（换词迁移的输入面＝v1 迁移的产物形态：
+    顶层与 history 条目均带 v1 冻结词表的双键）。"""
+    if history is None:
+        history = [
+            {
+                "from": "PROFILE",
+                "to": "ATTRIBUTION",
+                "to_letter": "A",
+                "reason": "profile_ready",
+                "round_no": 1,
+                "gate_results": {},
+            },
+            {
+                "from": "ATTRIBUTION",
+                "from_letter": "A",
+                "to": "OPERATOR_TUNING",
+                "to_letter": "O",
+                "reason": "candidate_selected",
+                "round_no": 1,
+                "gate_results": {},
+            },
+            {
+                "from": "OPERATOR_TUNING",
+                "to": "ATTRIBUTION",
+                "to_letter": "A",
+                "reason": "reject_env_or_build",
+                "round_no": 1,
+                "gate_results": {},
+            },
+        ]
+    for entry in history:
+        if isinstance(entry, dict) and "outer" not in entry:
+            layers = migration._PHASE_LAYERS_V1.get(entry.get("to"))  # noqa: SLF001
+            if layers is not None:
+                entry["outer"], entry["inner"] = layers
+    outer, inner = migration._PHASE_LAYERS_V1[phase]  # noqa: SLF001
+    path = tmp_path / "state" / "phase.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "phase": phase,
+                "outer": outer,
+                "inner": inner,
+                "round_no": 3,
+                "entered_at": "2026-11-01T01:00:00+00:00",
+                "history": history,
+                "blocked_from": None,
+                "blocked_reason": None,
+                "blocked_detail": {},
+                "stop_reason": None,
+                "macro_cycle": 0,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _stamp(tmp_path, 2, "phase-dual-layer")
+    return path
+
+
+def test_v2_walk_rekeys_the_phase_words(tmp_path):
+    """S4b-8 主面：v2 戳的双层 phase.json 走链＝词面翻译到位——顶层座位
+    ATTRIBUTION→G_PLAN（双键同步）、宏边目标按边换（PROFILE→ATTRIBUTION＝
+    E′、OT→ATTRIBUTION＝F）、座位词 from 侧换名、字母简写同步、其余键值
+    零改、先备后改、事件记账带换词事实。"""
+    path = _v2_phase_file(tmp_path)
+    original = path.read_bytes()
+    events: list[tuple[str, dict]] = []
+
+    assert migration.migrate_run_dir(
+        tmp_path, on_event=lambda t, p: events.append((t, p))
+    ) == migration.FORMAT_VERSION
+
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["phase"] == "G_PLAN"
+    assert stored["outer"] == "KERNEL"
+    assert stored["inner"] == "G_PLAN"
+    assert stored["round_no"] == 3, "旧键值零改"
+    assert stored["stop_reason"] is None
+    entry, ot_exit, ot_reject = stored["history"]
+    assert (entry["from"], entry["to"]) == ("PROFILE", "E_PRIME_REPROFILE")
+    assert (entry["outer"], entry["inner"]) == (
+        "KERNEL", "E_PRIME_REPROFILE",
+    )
+    assert entry["to_letter"] == "E′"
+    assert entry["round_no"] == 1
+    assert (ot_exit["from"], ot_exit["to"]) == ("G_PLAN", "OPERATOR_TUNING")
+    assert ot_exit["from_letter"] == "G"
+    assert (ot_exit["outer"], ot_exit["inner"]) == (
+        "KERNEL", "OPERATOR_TUNING",
+    )
+    assert (ot_reject["from"], ot_reject["to"]) == (
+        "OPERATOR_TUNING", "F_DISTILL",
+    )
+    assert (ot_reject["outer"], ot_reject["inner"]) == ("KERNEL", "F_DISTILL")
+    assert ot_reject["to_letter"] == "F"
+    # 先备后改：备份件＝走链前原件逐字节等同
+    backup = (
+        tmp_path
+        / "state"
+        / "migration_backup"
+        / "v2-phase-word-rekey"
+        / "state"
+        / "phase.json"
+    )
+    assert backup.read_bytes() == original
+    # 记账：事件带换词事实
+    payload = next(p for _, p in events if p["name"] == "phase-word-rekey")
+    assert payload["from_version"] == 2
+    assert payload["to_version"] == migration.FORMAT_VERSION
+    assert payload["rekeyed"] is True
+    assert payload["phase"] == "G_PLAN"
+    assert payload["history_rekeyed"] == 3
+
+
+def test_v2_walk_is_idempotent_across_interrupted_stamps(tmp_path):
+    """断点续跑安全：变换毕、戳未落的盘（戳仍 2、词面已换）重走＝零动作
+    （phase.json 字节不动）、戳补到位。"""
+    path = _v2_phase_file(tmp_path)
+    assert migration.migrate_run_dir(tmp_path) == migration.FORMAT_VERSION
+    rekeyed = path.read_bytes()
+    # 模拟断点：戳回拨到 2（词面已换的中间态）
+    _stamp(tmp_path, 2, "phase-dual-layer")
+
+    assert migration.migrate_run_dir(tmp_path) == migration.FORMAT_VERSION
+    assert path.read_bytes() == rekeyed, "词面已换：零改写"
+    assert migration.read_format_version(tmp_path) == migration.FORMAT_VERSION
+
+
+def test_v2_walk_without_old_words_writes_nothing(tmp_path):
+    """当前词面的盘零动作零写——换词只认旧词在场。"""
+    path = _v2_phase_file(
+        tmp_path,
+        phase="OPERATOR_TUNING",
+        history=[
+            {
+                "from": "G_PLAN",
+                "from_letter": "G",
+                "to": "OPERATOR_TUNING",
+                "to_letter": "O",
+                "reason": "candidate_selected",
+                "round_no": 1,
+                "gate_results": {},
+            }
+        ],
+    )
+    original = path.read_bytes()
+    events: list[tuple[str, dict]] = []
+
+    assert migration.migrate_run_dir(
+        tmp_path, on_event=lambda t, p: events.append((t, p))
+    ) == migration.FORMAT_VERSION
+
+    assert path.read_bytes() == original, "当前词面：一个字节不改"
+    payload = next(p for _, p in events if p["name"] == "phase-word-rekey")
+    assert payload["rekeyed"] is False
+
+
+def test_v2_walk_without_phase_json_stamps_only(tmp_path):
+    """phase.json 缺席＝合法输入（首持久化前崩掉的 run）：只落戳不动件、
+    备份目录不落（触碰面空转）。"""
+    _stamp(tmp_path, 2, "phase-dual-layer")
+    events: list[tuple[str, dict]] = []
+
+    assert migration.migrate_run_dir(
+        tmp_path, on_event=lambda t, p: events.append((t, p))
+    ) == migration.FORMAT_VERSION
+
+    assert events[0][1]["name"] == "phase-word-rekey"
+    assert events[0][1]["phase_json"] is False
+    assert not (tmp_path / "state" / "migration_backup").exists()
+    assert not (tmp_path / "state" / "phase.json").exists()
+
+
+@pytest.mark.parametrize("raw", ["not json", "[]", '{"round_no": 3}'])
+def test_v2_walk_broken_phase_json_is_loud_and_intact(tmp_path, raw):
+    """失败面响亮（家法 ④ 同族）：phase.json 非法 JSON／非对象／顶层 phase
+    缺席或表外 → FormatStampError——**戳不前进**（仍 2）、**原件字节完好**。"""
+    path = tmp_path / "state" / "phase.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(raw, encoding="utf-8")
+    original = path.read_bytes()
+    _stamp(tmp_path, 2, "phase-dual-layer")
+
+    with pytest.raises(migration.FormatStampError):
+        migration.migrate_run_dir(tmp_path)
+    assert migration.read_format_version(tmp_path) == 2, "戳不前进"
+    assert path.read_bytes() == original, "原件完好"
+
+
+def test_rekey_migration_touches_the_phase_seat():
+    """触碰面钉：phase-word-rekey 只碰 ``state/phase.json``（换词随 history
+    全量落盘，单触碰面即全覆盖）。"""
+    entry = _rekey_migration()
+    assert entry.name == "phase-word-rekey"
+    assert entry.touches == ("state/phase.json",)
+
+
+def test_frozen_v1_layers_keep_historical_mapping():
+    """旧盘迁移按冻结词表执行，不依赖当前已删的相位和迁移边。"""
+    v1 = migration._PHASE_LAYERS_V1  # noqa: SLF001
+    rekey = migration._REKEY_WORD  # noqa: SLF001
+    assert v1["OPERATOR_TUNING"] == ("KERNEL", "OPERATOR_TUNING")
+    assert rekey["ATTRIBUTION"] == "G_PLAN"
+    assert set(rekey) <= set(v1)
+    assert set(migration._REKEY_EDGE).issubset(  # noqa: SLF001
+        {(source, target) for source in v1 for target in v1}
+    )
+    assert all(
+        target in migration._REKEY_LAYERS  # noqa: SLF001
+        for target in migration._REKEY_EDGE.values()  # noqa: SLF001
+    )
 
 
 # ------------------------------------------------- store 挂载面（S3f 装载点）
 
 
 def test_store_open_walks_the_chain_and_accounts(tmp_path):
-    """装载点（S0 注记的升级位）：开库即走链——无戳存量盘升到当前版（两级
+    """装载点（S0 注记的升级位）：开库即走链——无戳存量盘升到当前版（逐级
     各一笔），迁移事件落进本 run 事件流（from/to/明细）；再开零动作（已到
-    位盘不重复记账——事件数稳定为 2）。"""
+    位盘不重复记账——事件数稳定为链长）。"""
     run_dir = tmp_path / "run"
     _legacy_neutral(run_dir, 1, "LegacyOp")
     store = StateStore(run_dir, "walk-mount")
@@ -625,22 +833,28 @@ def test_store_open_walks_the_chain_and_accounts(tmp_path):
         assert store.format_version == migration.FORMAT_VERSION
         assert (run_dir / "hotspots_neutral.json").is_file(), "装载即迁移：共享位就绪"
         records = store.events(event_type=migration.MIGRATION_EVENT)
-        assert len(records) == 2
-        first, second = (record["payload"] for record in records)
+        assert len(records) == len(migration.MIGRATIONS)
+        first, second, third = (record["payload"] for record in records)
         assert first["from_version"] == 0
         assert first["to_version"] == 1
         assert first["name"] == "hotspots-shared-location"
         assert first["moved"]["from"] == "round-1/hotspots_neutral.json"
         assert second["from_version"] == 1
-        assert second["to_version"] == migration.FORMAT_VERSION
+        assert second["to_version"] == 2
         assert second["name"] == "phase-dual-layer"
         assert second["phase_json"] is False, "本 run 无 phase.json＝只落戳"
+        assert third["from_version"] == 2
+        assert third["to_version"] == migration.FORMAT_VERSION
+        assert third["name"] == "phase-word-rekey"
+        assert third["phase_json"] is False, "本 run 无 phase.json＝只落戳"
     finally:
         store.close()
     store = StateStore(run_dir, "walk-mount")
     try:
         assert store.format_version == migration.FORMAT_VERSION
-        assert len(store.events(event_type=migration.MIGRATION_EVENT)) == 2
+        assert len(store.events(event_type=migration.MIGRATION_EVENT)) == len(
+            migration.MIGRATIONS
+        )
     finally:
         store.close()
 
@@ -670,27 +884,29 @@ def test_corpus_registry_consistent():
 def test_real_chain_walks_the_corpus_evidence_intact(
     tmp_path, fixture_dir
 ):
-    """家法 ③（S3f 起钉真实链）：每个语料走 v0→2——**证据面逐字节不变**，
-    唯一合法新面＝版本戳＋v0 搬移面（旧位有轮私有中性件才有：最高轮搬
-    run 级共享位＋先备后改）＋v1 双层补键面（有 phase.json 就有：改写件
-    ＋备份对照物）。形态只认盘面事实推导（11-11 测试方案 v2：蒸馏件入仓、
-    合成靶件让搬移面首次在语料级可验），不做 fixture 名字特判——名字约定
+    """家法 ③（S3f 起钉真实链）：每个语料走 v0→当前版——**证据面逐字节
+    不变**，唯一合法新面＝版本戳＋v0 搬移面（旧位有轮私有中性件才有：最高
+    轮搬 run 级共享位＋先备后改）＋v1 双层补键面（有 phase.json 就有：改写
+    件＋备份对照物）＋v2 换词面（有 phase.json 就有：改写件＋备份对照物）。
+    形态只认盘面事实推导，不做 fixture 名字特判——名字约定
     属登记面，不进契约面：
 
     * **空转形**（全保真档均系迁移纪元前的 v0 盘、旧位无中性件）：搬移
-      面空转＝S3f 迁移的设计常量，delta 只有版本戳＋phase.json 补键两面；
+      面空转＝S3f 迁移的设计常量，delta 只有版本戳＋phase.json 两级迁移面；
       游标/轮次/history/产物面全在快照里照读（on_event 不传＝事件流零触
       碰，迁移不洗账）。
     * **搬移形**（orch-smoke 蒸馏件的 round-6 合成中性件）：delta 封闭
-      集合＝版本戳＋旧位删件＋备份对照物＋共享位新件＋phase.json 补键两
-      面；事件流/state/⑥e 轮 tuning_result 等其余证据面一个字节不改。
+      集合＝版本戳＋旧位删件＋备份对照物＋共享位新件＋phase.json 两级
+      迁移面；事件流/state/⑥e 轮 tuning_result 等其余证据面一个字节不改。
     * **v1 补键不变式**（S4a-5 逐件登记）：phase.json 旧键值零改（顶层
       逐键对账、history 逐条对账）、``outer``/``inner`` 按冻结词表落（to
-      侧分解）、备份件与走链前原件 sha256 逐字节等同。
+      侧分解）、备份件与走链前原件 sha256 逐字节等同——断言面＝换词迁移
+      的备份件（先备后改链条的中间态）。
+    * **v2 换词不变式**（S4b-8 逐件登记）：词面按换词/换边表翻译、字母
+      简写与双键同步、其余键值零改、非换词条目逐字节原样。
 
     在**拷贝**上跑（语料库只读纪律——写面只许发生在拷贝上）。后续迁移
-    （v2 op_state 词表……）落位时，各自的「改造什么/保什么」不变式在此
-    逐件登记。
+    落位时，各自的「改造什么/保什么」不变式在此逐件登记。
 
     真语料级适配（S0-1 入库后）：copytree 走 :func:`_lp` 长路径前缀（语料
     深树成员名到 232 字符、超 MAX_PATH 处裸 copytree 当场 WinError 206）；
@@ -725,6 +941,7 @@ def test_real_chain_walks_the_corpus_evidence_intact(
         )
         move = next(m for m in migration.MIGRATIONS if m.version == 0)
         phase_move = next(m for m in migration.MIGRATIONS if m.version == 1)
+        rekey_move = next(m for m in migration.MIGRATIONS if m.version == 2)
         stamp_key = str(STAMP).replace("\\", "/")
         expected = {stamp_key}
         for rel in legacy_rels:
@@ -733,16 +950,18 @@ def test_real_chain_walks_the_corpus_evidence_intact(
                 shared_rel,
                 f"{migration.backup_rel_dir(move).as_posix()}/{rel}",
             }
-        # v1 补键面（语料档均带单层 phase.json；无件的形态由单测钉）
+        # v1 补键面＋v2 换词面（语料档均带单层 phase.json；无件的形态由
+        # 单测钉）——两级各改写一次、各留一份备份对照物
         phase_rel = "state/phase.json"
         if phase_rel in before:
             expected |= {
                 phase_rel,
                 f"{migration.backup_rel_dir(phase_move).as_posix()}/{phase_rel}",
+                f"{migration.backup_rel_dir(rekey_move).as_posix()}/{phase_rel}",
             }
         assert delta == expected, (
             "新面封闭集合：版本戳＋（旧位有中性件时）搬移三面＋（有 "
-            "phase.json 时）补键两面；其余证据面一个字节不改"
+            "phase.json 时）补键两面＋换词两面；其余证据面一个字节不改"
         )
         backup_root = work / "state" / "migration_backup"
         if not legacy_rels:
@@ -779,7 +998,8 @@ def test_real_chain_walks_the_corpus_evidence_intact(
                 else:
                     assert after[rel] == before[rel], "非最高轮旧位件原样留档"
         # v1 补键不变式（S4a-5 逐件登记）：旧键值零改、双键按冻结词表落
-        # （to 侧分解）、备份件与走链前原件 sha256 逐字节等同
+        # （to 侧分解）、备份件与走链前原件 sha256 逐字节等同——断言面＝
+        # 换词迁移的备份件（先备后改链条的中间态＝v1 的产物）
         if phase_rel in before:
             backup_phase = (
                 work / migration.backup_rel_dir(phase_move) / "state" / "phase.json"
@@ -789,20 +1009,22 @@ def test_real_chain_walks_the_corpus_evidence_intact(
                 "备份对照物 sha256 逐字节等同走链前原件"
             )
             original = json.loads(backup_phase.read_text(encoding="utf-8"))
-            migrated = json.loads(
-                (work / "state" / "phase.json").read_text(encoding="utf-8")
+            keyed = json.loads(
+                (
+                    work / migration.backup_rel_dir(rekey_move) / "state" / "phase.json"
+                ).read_text(encoding="utf-8")
             )
-            assert set(migrated) == set(original) | {"outer", "inner"}
+            assert set(keyed) == set(original) | {"outer", "inner"}
             for key, value in original.items():
                 if key == "history":
                     continue
-                assert migrated[key] == value, f"旧键值零改：{key}"
-            layers = migration._PHASE_LAYERS_V1[migrated["phase"]]  # noqa: SLF001
-            assert migrated["outer"] == layers[0]
-            assert migrated["inner"] == layers[1]
+                assert keyed[key] == value, f"旧键值零改：{key}"
+            layers = migration._PHASE_LAYERS_V1[keyed["phase"]]  # noqa: SLF001
+            assert keyed["outer"] == layers[0]
+            assert keyed["inner"] == layers[1]
             old_history = original.get("history")
             if isinstance(old_history, list):
-                new_history = migrated["history"]
+                new_history = keyed["history"]
                 assert len(new_history) == len(old_history)
                 for old_entry, new_entry in zip(old_history, new_history):
                     if not isinstance(old_entry, dict) or "outer" in old_entry:
@@ -819,6 +1041,72 @@ def test_real_chain_walks_the_corpus_evidence_intact(
                         assert new_entry[key] == value
                     assert new_entry["outer"] == entry_layers[0]
                     assert new_entry["inner"] == entry_layers[1]
+            # v2 换词不变式（S4b-8 逐件登记）：词面按换词/换边表翻译、
+            # 字母简写与双键同步、其余键值零改、非换词条目逐字节原样
+            final = json.loads(
+                (work / "state" / "phase.json").read_text(encoding="utf-8")
+            )
+            assert set(final) == set(keyed)
+            for key, value in keyed.items():
+                if key in ("phase", "outer", "inner", "history"):
+                    continue
+                assert final[key] == value, f"换词不碰旧键值：{key}"
+            if keyed["phase"] in migration._REKEY_WORD:  # noqa: SLF001
+                new_word = migration._REKEY_WORD[keyed["phase"]]  # noqa: SLF001
+                outer, inner = migration._REKEY_LAYERS[new_word]  # noqa: SLF001
+                assert final["phase"] == new_word
+                assert (final["outer"], final["inner"]) == (outer, inner)
+            else:
+                assert final["phase"] == keyed["phase"]
+                assert final["outer"] == keyed["outer"]
+                assert final["inner"] == keyed["inner"]
+            keyed_history = keyed.get("history")
+            if isinstance(keyed_history, list):
+                final_history = final["history"]
+                assert len(final_history) == len(keyed_history)
+                for keyed_entry, final_entry in zip(keyed_history, final_history):
+                    old_frm, old_to = keyed_entry.get("from"), keyed_entry.get("to")
+                    new_frm, new_to = migration._rekey_edge(old_frm, old_to)  # noqa: SLF001
+                    if (new_frm, new_to) == (old_frm, old_to):
+                        assert final_entry == keyed_entry, "非换词条目原样"
+                        continue
+                    assert final_entry.get("from") == new_frm
+                    assert final_entry.get("to") == new_to
+                    for key, value in keyed_entry.items():
+                        if key in (
+                            "from",
+                            "to",
+                            "from_letter",
+                            "to_letter",
+                            "outer",
+                            "inner",
+                        ):
+                            continue
+                        assert final_entry[key] == value
+                    if "from_letter" in keyed_entry:
+                        assert final_entry["from_letter"] == (
+                            migration._REKEY_LETTER[new_frm]  # noqa: SLF001
+                            if new_frm in migration._REKEY_LETTER  # noqa: SLF001
+                            else keyed_entry["from_letter"]
+                        )
+                    if "to_letter" in keyed_entry:
+                        assert final_entry["to_letter"] == (
+                            migration._REKEY_LETTER[new_to]  # noqa: SLF001
+                            if new_to in migration._REKEY_LETTER  # noqa: SLF001
+                            else keyed_entry["to_letter"]
+                        )
+                    if "outer" in keyed_entry:
+                        entry_layers = migration._REKEY_LAYERS.get(new_to)  # noqa: SLF001
+                        if entry_layers is None:
+                            assert (
+                                final_entry["outer"],
+                                final_entry["inner"],
+                            ) == (keyed_entry["outer"], keyed_entry["inner"])
+                        else:
+                            assert (
+                                final_entry["outer"],
+                                final_entry["inner"],
+                            ) == entry_layers
         assert migration.read_format_version(work) == migration.FORMAT_VERSION
     finally:
         shutil.rmtree(_lp(work), ignore_errors=True)

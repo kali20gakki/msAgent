@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 from pathlib import Path
 
 import pytest
@@ -63,6 +62,23 @@ def seed_run(tmp_path: Path, *, phase: str = pm.INIT, round_no: int = 1) -> Path
     return run_dir
 
 
+def test_resume_rejects_old_run_before_format_migration(tmp_path):
+    """CLI 恢复入口不能先开库迁移，再由协调器拒绝旧相位。"""
+    run_dir = seed_run(tmp_path, phase="OPERATOR_TUNING")
+    (run_dir / "state" / "format_version.json").unlink()
+    before = {
+        path.relative_to(run_dir): path.read_bytes()
+        for path in run_dir.rglob("*") if path.is_file()
+    }
+    with pytest.raises(ValueError, match="不得用新代码续跑旧流程"):
+        dispatch(["tuner", "resume", str(run_dir)])
+    after = {
+        path.relative_to(run_dir): path.read_bytes()
+        for path in run_dir.rglob("*") if path.is_file()
+    }
+    assert before == after
+
+
 # ---------------------------------------------------------------- 接线
 
 
@@ -83,7 +99,7 @@ def test_parser_registers_all_actions():
             "--goal",
             "7.5",
             "--mode",
-            "analysis_only",
+            "full_loop",
         ]
     )
     assert (run_args.tuner_action, run_args.model, run_args.goal) == (
@@ -91,7 +107,7 @@ def test_parser_registers_all_actions():
         "Qwen3-8B",
         7.5,
     )
-    assert run_args.mode == "analysis_only"
+    assert run_args.mode == "full_loop"
 
     status_args = parser.parse_args(["tuner", "status", "/tmp/r", "--json"])
     assert (status_args.tuner_action, status_args.run_dir, status_args.as_json) == (
@@ -103,27 +119,8 @@ def test_parser_registers_all_actions():
     resume_args = parser.parse_args(["tuner", "resume", "/tmp/r", "--unblock"])
     assert (resume_args.tuner_action, resume_args.unblock) == ("resume", True)
 
-    retest_args = parser.parse_args(["tuner", "retest", "/tmp/r"])
-    assert (retest_args.tuner_action, retest_args.run_dir) == ("retest", "/tmp/r")
-
-    retire_args = parser.parse_args(["tuner", "retire", "/tmp/r", "--purge"])
-    assert (retire_args.tuner_action, retire_args.run_dir, retire_args.purge) == (
-        "retire",
-        "/tmp/r",
-        True,
-    )
-
     replay_args = parser.parse_args(["tuner", "replay", "/tmp/r"])
     assert replay_args.tuner_action == "replay"
-
-    prompt_args = parser.parse_args(
-        ["tuner", "handoff-prompt", "/tmp/r", "--phase", "G_PLAN", "--round", "3"]
-    )
-    assert (prompt_args.tuner_action, prompt_args.phase, prompt_args.round_no) == (
-        "handoff-prompt",
-        "G_PLAN",
-        3,
-    )
 
 
 def test_run_requires_model():
@@ -191,7 +188,6 @@ def test_dry_run_shows_first_task_for_preflight(tmp_path, capsys):
 
 def test_run_builds_intent_from_arguments(tmp_path):
     """命令行参数被组装为意图：模式、目标收益与预算都要进入 intent。"""
-    import argparse
 
     args = argparse.Namespace(
         model="Qwen3-8B",
@@ -219,7 +215,6 @@ def test_run_builds_intent_without_budget_by_default():
     resume 侧 None 口径已有 test_resume_without_a_registered_budget_keeps_
     deadline_none 钉，此处补 run 侧缺省面的对照。
     """
-    import argparse
 
     args = argparse.Namespace(
         model="Qwen3-8B",
@@ -245,7 +240,6 @@ def test_run_builds_intent_without_max_rounds_by_default():
     修前默认 20——「擅自加」的轮数帽，1.95 27B run 即被 launch 显式 max_rounds=1
     在 round-6 判停。与预算缺省钉同型对照。
     """
-    import argparse
 
     args = argparse.Namespace(
         model="Qwen3-8B",
@@ -265,7 +259,6 @@ def test_run_builds_intent_without_max_rounds_by_default():
 
 def test_run_parser_max_rounds_flag_defaults_to_none():
     """解析面钉：--max-rounds 旗标本身缺省 None（修前 20）。"""
-    import argparse
 
     top = argparse.ArgumentParser()
     sub = top.add_subparsers(dest="cmd")
@@ -381,41 +374,8 @@ def test_status_rejects_dir_without_control_db(tmp_path, capsys):
 # ---------------------------------------------------------------- retire
 
 
-def test_retire_refuses_a_live_run(tmp_path, capsys):
-    """退役清理拒活 run：进程还在跑说明还没退役，整树洗会与活进程互踩——
-    先 stop 再清。判活走 run.pid（同 pause/stop 的口径）。"""
-    run_dir = seed_run(tmp_path)
-    (run_dir / "run.pid").write_text(str(os.getpid()), encoding="utf-8")
-    assert dispatch(["tuner", "retire", str(run_dir)]) == 1
-    out = capsys.readouterr().out
-    assert "还在跑" in out
-    assert "先停再清" in out
-
-
-def test_retire_reports_an_empty_retired_run(tmp_path, capsys):
-    """已停且无账的 run：树面/产物面报无可清项，事件落账、退出码 0。"""
-    run_dir = seed_run(tmp_path)
-    assert dispatch(["tuner", "retire", str(run_dir)]) == 0
-    out = capsys.readouterr().out
-    assert "无可清项" in out
-    assert "run_retired 事件已落" in out
-    store = StateStore(run_dir, run_dir.name)
-    try:
-        rows = store.events(event_type="run_retired")
-    finally:
-        store.close()
-    assert len(rows) == 1
-    assert rows[0]["payload"]["trees"] == []
-
-
 # ---------------------------------------------------------------- resume
 
-
-def test_resume_restores_phase_from_store(tmp_path, capsys):
-    """``resume`` 从控制态恢复阶段，接着上次继续而非从头开始。"""
-    run_dir = seed_run(tmp_path, phase=pm.DECIDE, round_no=4)
-    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1"])
-    assert f"{pm.DECIDE}" in capsys.readouterr().out
 
 
 def test_resume_wires_the_registered_budget_into_the_run_deadline(
@@ -508,63 +468,6 @@ def test_resume_unblocks_back_to_blocked_phase(tmp_path, capsys):
     assert pm.PREFLIGHT in out
 
 
-def test_resume_unblock_persists_the_restored_phase(tmp_path, capsys):
-    """unblock 的还原必须落盘——否则每次 resume 都读到昨天的 BLOCKED（粘性）。
-
-    真机 27B 实证：machine.unblock 只还原内存态，而阶段落盘只挂在
-    _apply_decision 的 advance 之后（unblock 是 advance 直调不经过它）。
-    顶层停在 OPERATOR_TUNING 的 run 可以整天没有新的顶层迁移来触发落盘，
-    phase.json 与 runs 表双双冻结在进 BLOCKED 的那一刻——每次 resume 都得
-    再 --unblock，哪次忘了带就停摆（真机的 resume 脚本焊死了 --unblock
-    才没炸）。断言两条持久化通道都换出 BLOCKED：下次 resume 不带
-    --unblock 也能起。
-    """
-    run_dir = tmp_path / "tuner-demo"
-    run_dir.mkdir()
-    deps = ExecutorDeps(
-        run_dir=run_dir,
-        scripts=FakeScripts({"resolve_e2e_config.py": resolve_behavior()}),
-        services=FakeService(),
-    )
-    coordinator = Coordinator(
-        run_dir,
-        run_dir.name,
-        params={"intent": INTENT, "intent_mode": "full_loop"},
-        deps=deps,
-    )
-    try:
-        coordinator.machine.state.phase = pm.BLOCKED
-        coordinator.machine.state.blocked_from = pm.OPERATOR_TUNING
-        coordinator.machine.state.blocked_reason = "BLOCKED_ROUND_ARTIFACT"
-        coordinator._persist_phase_state()  # noqa: SLF001
-        coordinator.store.update_run(stop_reason="blocked")
-    finally:
-        coordinator.close()
-
-    dispatch(["tuner", "resume", str(run_dir), "--unblock", "--max-ticks", "1"])
-    capsys.readouterr()  # 清缓冲：终验只看第二次 dispatch 的输出
-
-    snapshot = json.loads(
-        (run_dir / "state" / "phase.json").read_text(encoding="utf-8")
-    )
-    assert snapshot["phase"] == pm.OPERATOR_TUNING
-    # block 的 entry 留在 history 里作审计尾迹
-    assert snapshot["history"]
-    assert snapshot["history"][-1]["to"] == pm.OPERATOR_TUNING
-    assert snapshot["history"][-1]["reason"] == "unblocked"
-    store = StateStore(run_dir, run_dir.name)
-    try:
-        run = store.get_run()
-        assert run["current_phase"] == pm.OPERATOR_TUNING
-        assert run["stop_reason"] is None
-    finally:
-        store.close()
-    # 终验：不带 --unblock 的 resume 不再被拦
-    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1"])
-    out = capsys.readouterr().out
-    assert "已解除阻塞" not in out
-
-
 def test_resume_parser_collects_accepted_artifact_paths():
     """``--accept-artifact`` 可重复给出，解析为相对路径列表。"""
     parser = create_legacy_parser()
@@ -586,74 +489,6 @@ def test_resume_parser_collects_accepted_artifact_paths():
     ]
 
 
-def test_resume_unblock_accepts_the_corrected_artifact(tmp_path, capsys):
-    """阻塞于"产物已被改动"的 run：接受当前内容后解除阻塞继续。
-
-    真机 round-1 的存量现场：op.plan 的 shape 修正写回了候选池但没声明（该漏
-    已另修），登记停在旧摘要，门禁判 BLOCKED_ROUND_ARTIFACT。控制面不替人猜
-    改动是否授权，但人复核认可后走这条路：摘要刷新为当前内容、对照进事件流。
-    """
-    run_dir = tmp_path / "tuner-demo"
-    run_dir.mkdir()
-    deps = ExecutorDeps(
-        run_dir=run_dir,
-        scripts=FakeScripts({"resolve_e2e_config.py": resolve_behavior()}),
-        services=FakeService(),
-    )
-    coordinator = Coordinator(
-        run_dir,
-        run_dir.name,
-        params={"intent": INTENT, "intent_mode": "full_loop"},
-        deps=deps,
-    )
-    try:
-        # 登记后改写候选池：模拟"修正落盘但没走声明"，随后门禁判阻塞
-        coordinator.artifacts.write_json(
-            "round-1/hotspots.json",
-            {"candidates": [{"op": "demo", "status": "selected"}]},
-            type_="hotspots",
-            round_no=1,
-        )
-        (run_dir / "round-1" / "hotspots.json").write_text(
-            json.dumps(
-                {"candidates": [{"op": "demo", "status": "selected", "shapes_topn": []}]},
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-        coordinator.machine.state.phase = pm.BLOCKED
-        coordinator.machine.state.blocked_from = pm.OPERATOR_TUNING
-        coordinator.machine.state.blocked_reason = "BLOCKED_ROUND_ARTIFACT"
-        coordinator._persist_phase_state()  # noqa: SLF001
-        coordinator.store.update_run(stop_reason="blocked")
-    finally:
-        coordinator.close()
-
-    dispatch(
-        [
-            "tuner",
-            "resume",
-            str(run_dir),
-            "--unblock",
-            "--accept-artifact",
-            "round-1/hotspots.json",
-            "--max-ticks",
-            "1",
-        ]
-    )
-    out = capsys.readouterr().out
-    assert "已接受 round-1/hotspots.json" in out
-    assert "已解除阻塞" in out
-
-    # 登记已刷新为当前内容，事后对账能查到是谁在何时接受的
-    store = StateStore(run_dir, run_dir.name)
-    try:
-        record = store.get_artifact("round-1/hotspots.json")
-        assert record and record["produced_by_task"] == "cli:accept_artifact"
-        events = store.events(event_type="artifact_accepted")
-        assert events and events[-1]["payload"]["path"] == "round-1/hotspots.json"
-    finally:
-        store.close()
 
 
 def test_resume_rejects_run_without_record(tmp_path, capsys):
@@ -672,75 +507,6 @@ def test_resume_rejects_run_without_record(tmp_path, capsys):
 # ---------------------------------------------------------------- retest
 
 
-def seed_parked_run(tmp_path: Path, *, round_no: int = 3, reason: str = "BLOCKED_ENV") -> Path:
-    """入：``tmp_path``、``round_no`` 停泊轮号、``reason`` 阻塞码。
-    出：停在 BLOCKED 的 run 目录（phase.json 带阻塞来源，控制态带游标）。
-
-    阻塞来源只在 phase.json 里（runs 表只存游标）——``_load_phase_state``
-    以控制态的阶段与轮号为准、其余字段取快照，两侧都播才能还原停泊态。
-    """
-    run_dir = seed_run(tmp_path, phase=pm.BLOCKED, round_no=round_no)
-    (run_dir / "state").mkdir(exist_ok=True)
-    (run_dir / "state" / "phase.json").write_text(
-        json.dumps(
-            {
-                "phase": pm.BLOCKED,
-                "round_no": round_no,
-                "blocked_from": pm.DECIDE,
-                "blocked_reason": reason,
-                "blocked_detail": {"detail": f"round-{round_no} 口径不可比"},
-            }
-        ),
-        encoding="utf-8",
-    )
-    # 基线侧门面件（刀7 退役面的 CLI 打印依据）
-    (run_dir / "baseline" / "e2e" / "perf").mkdir(parents=True, exist_ok=True)
-    (run_dir / "baseline" / "e2e" / "perf" / "r1.json").write_text(
-        "{}", encoding="utf-8"
-    )
-    (run_dir / "baseline" / "baseline.json").write_text("{}", encoding="utf-8")
-    return run_dir
-
-
-def test_retest_routes_a_blocked_env_park_to_baseline(tmp_path, capsys):
-    """``retest`` 子命令接线：BLOCKED_ENV 停泊作废两侧记录并路由 BASELINE，
-    打印 ops 前置与下一步；再跑一次被合法性门拒绝（幂等双跑的命令行面）。"""
-    run_dir = seed_parked_run(tmp_path)
-    assert dispatch(["tuner", "retest", str(run_dir)]) == 0
-    out = " ".join(capsys.readouterr().out.split())
-    assert pm.BASELINE in out
-    assert "tuner resume" in out
-    assert "ops 前置" in out
-    # 刀7 面：基线侧判据件退役行（门面三件族 → state/retest-retired/baseline/）
-    assert "基线侧判据件" in out
-    assert "state/retest-retired/baseline" in out
-
-    # 幂等双跑：路由后阶段已是 BASELINE，第二次拒绝并指路
-    assert dispatch(["tuner", "retest", str(run_dir)]) == 1
-    out = " ".join(capsys.readouterr().out.split())
-    assert "拒绝重测" in out
-
-
-def test_retest_refuses_runs_parked_for_other_reasons(tmp_path, capsys):
-    """非 BLOCKED_ENV 停泊（产物类阻塞）拒绝 retest 并指路 --unblock——
-    各阻塞码各有各的处置，retest 不作废别人的账。"""
-    run_dir = seed_parked_run(tmp_path, reason="BLOCKED_ROUND_ARTIFACT")
-    assert dispatch(["tuner", "retest", str(run_dir)]) == 1
-    out = " ".join(capsys.readouterr().out.split())
-    assert "BLOCKED_ROUND_ARTIFACT" in out
-    assert "resume --unblock" in out
-
-
-def test_resume_recovers_intent_from_store(tmp_path):
-    """意图从库中取回，使恢复后的判定与首次运行用同一组口径。"""
-    run_dir = seed_run(tmp_path, phase=pm.PREFLIGHT)
-    store = StateStore(run_dir, run_dir.name)
-    run = store.get_run()
-    store.close()
-    params = tuner_cli._params_from_run(run)
-    assert params["intent_mode"] == "full_loop"
-    assert params["target_gain_pct"] == 5.0
-    assert params["model"] == "Qwen3-8B"
 
 
 def test_params_from_run_tolerates_corrupt_intent():
@@ -866,49 +632,6 @@ def test_replay_without_transitions_is_not_an_error(tmp_path, capsys):
 # ---------------------------------------------------------------- 交接续跑
 
 
-def test_handoff_phase_advances_once_artifacts_appear(tmp_path):
-    """交接阶段不派任务但照常判定：AI 把产物落回后，出口谓词即可放行。
-
-    这样续跑无需额外的"我做完了"信号——产物就是信号。
-    """
-    run_dir = tmp_path / "tuner-demo"
-    run_dir.mkdir()
-    deps = ExecutorDeps(run_dir=run_dir, scripts=FakeScripts(), services=FakeService())
-    coordinator = Coordinator(
-        run_dir,
-        run_dir.name,
-        params={"intent": INTENT, "intent_mode": "full_loop"},
-        deps=deps,
-    )
-    try:
-        coordinator.machine.state.phase = pm.G_PLAN
-        # 产物尚未落回：停在交接点
-        assert coordinator.tick().stop_reason == "handoff"
-
-        # AI 产出热点与候选后：照常迁移
-        hotspots = {
-            "round": 1,
-            "candidates": [
-                {
-                    "op": "matmul",
-                    "source": "vllm-ascend",
-                    "dsl": "ascendc",
-                    "status": "selected",
-                    "score_pct": 18.5,
-                    "source_path": "/repo/matmul.py",
-                    "shapes_topn": [{"m": 1, "k": 2, "n": 3}],
-                }
-            ],
-        }
-        (run_dir / "round-1").mkdir(parents=True, exist_ok=True)
-        (run_dir / "round-1" / "hotspots.json").write_text(
-            json.dumps(hotspots, ensure_ascii=False), encoding="utf-8"
-        )
-        outcome = coordinator.tick()
-        assert outcome.stop_reason != "handoff", "产物已落回，不应仍停在交接点"
-        assert outcome.transition is not None
-    finally:
-        coordinator.close()
 
 
 def test_run_inputs_are_persisted_inside_intent():
@@ -918,7 +641,6 @@ def test_run_inputs_are_persisted_inside_intent():
     但 ``state/intent.json`` 不含它们，resume 读回后静默丢失，基线阶段会因缺精度
     底座而阻塞。
     """
-    import argparse
 
     args = argparse.Namespace(
         model="Qwen3-8B",
@@ -943,7 +665,6 @@ def test_run_inputs_are_persisted_inside_intent():
 
 def test_resume_recovers_dataset_and_config(tmp_path):
     """resume 从控制态读回的参数须与首次运行一致，含数据集与配置路径。"""
-    import argparse
 
     args = argparse.Namespace(
         model="Qwen3-8B",
@@ -972,7 +693,6 @@ def test_resume_recovers_dataset_and_config(tmp_path):
 
 def test_intent_artifact_contains_dataset(tmp_path):
     """落盘的 state/intent.json 须含数据集路径——它是 resume 的唯一来源。"""
-    import argparse
 
     args = argparse.Namespace(
         model="m",
@@ -1007,181 +727,11 @@ def test_intent_artifact_contains_dataset(tmp_path):
 # ---------------------------------------------------------- handoff-prompt
 
 
-def test_handoff_prompt_prints_contract_for_current_phase(tmp_path, capsys):
-    """默认取控制态里的当前阶段，打印该阶段的交接契约。
-
-    使用者不必自己记在哪一步——阶段与轮号都从库里读。
-    """
-    run_dir = seed_run(tmp_path, phase=pm.G_PLAN, round_no=2)
-    assert dispatch(["tuner", "handoff-prompt", str(run_dir)]) == 0
-    out = capsys.readouterr().out
-    assert "G_PLAN 交接任务（第 2 轮）" in out
-    assert "round-2/hotspots.json" in out
-    assert "msagent tuner resume" in out
-
-
-def test_handoff_prompt_output_is_plain_text(tmp_path, capsys):
-    """原文输出，不经富文本渲染——这段要被整体复制粘贴，装饰会污染它。"""
-    run_dir = seed_run(tmp_path, phase=pm.G_PLAN)
-    dispatch(["tuner", "handoff-prompt", str(run_dir)])
-    out = capsys.readouterr().out
-    assert out.startswith("# G_PLAN")
-
-
-def test_handoff_prompt_accepts_phase_and_round_overrides(tmp_path, capsys):
-    """可覆盖阶段与轮号：人工补跑某一轮的提示词时要用。"""
-    run_dir = seed_run(tmp_path, phase=pm.INIT, round_no=1)
-    dispatch(
-        [
-            "tuner",
-            "handoff-prompt",
-            str(run_dir),
-            "--phase",
-            pm.OPERATOR_TUNING,
-            "--round",
-            "4",
-        ]
-    )
-    out = capsys.readouterr().out
-    # 混合通道阶段打的是提案式提示词（AI 真会看到的那份），而不是交接契约——
-    # 两者不同源会误导诊断：照这个命令的输出判断"agent 收到的是老式交接契约"，
-    # 而真实调起走的是另一条路径。
-    assert "OPERATOR_TUNING（第 4 轮）" in out
-    # 人工接管仍是合法路径，故产物落点要一并给出
-    assert "round-4/tuning/tuning_result.json" in out
-
-
-def test_handoff_prompt_rejects_unknown_phase(tmp_path, capsys):
-    """阶段名写错时报用法错误并列出可用阶段，而不是生成一段空提示词。"""
-    run_dir = seed_run(tmp_path)
-    assert dispatch(["tuner", "handoff-prompt", str(run_dir), "--phase", "TUNING"]) == 2
-    assert "不存在" in capsys.readouterr().out
-
-
-def test_handoff_prompt_writes_to_file(tmp_path, capsys):
-    """``--out`` 写文件，便于直接喂给会话而不经剪贴板。"""
-    run_dir = seed_run(tmp_path, phase=pm.REDEPLOY)
-    target = tmp_path / "prompt" / "p.md"
-    assert (
-        dispatch(["tuner", "handoff-prompt", str(run_dir), "--out", str(target)]) == 0
-    )
-    assert target.is_file()
-    assert "REDEPLOY" in target.read_text(encoding="utf-8")
-
-
-def test_handoff_prompt_json_shows_the_projection(tmp_path, capsys):
-    """``--json`` 输出投影本身，用于排查"提示词不对"是渲染还是取错了事实。"""
-    run_dir = seed_run(tmp_path, phase=pm.G_PLAN)
-    assert dispatch(["tuner", "handoff-prompt", str(run_dir), "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["phase"] == pm.G_PLAN
-    assert "missing_facts" in payload
-
-
-def test_handoff_prompt_rejects_dir_without_control_db(tmp_path, capsys):
-    """没有控制态的目录直接拒绝，不静默生成一段无事实的提示词。"""
-    empty = tmp_path / "empty"
-    empty.mkdir()
-    assert dispatch(["tuner", "handoff-prompt", str(empty)]) == 1
-
-
-def test_handoff_prompt_does_not_mutate_state(tmp_path):
-    """只生成文本：阶段、轮号、任务与事件数一个都不该变。"""
-    run_dir = seed_run(tmp_path, phase=pm.G_PLAN, round_no=2)
-    store = StateStore(run_dir, run_dir.name)
-    before = (
-        dict(store.get_run()),
-        len(store.events()),
-        len(store.tasks_by_round(2)),
-    )
-    store.close()
-
-    dispatch(["tuner", "handoff-prompt", str(run_dir)])
-
-    store = StateStore(run_dir, run_dir.name)
-    after = (
-        dict(store.get_run()),
-        len(store.events()),
-        len(store.tasks_by_round(2)),
-    )
-    store.close()
-    assert before == after
 
 
 # ------------------------------------------------- --auto-agent 开关
 
 
-def test_auto_agent_flag_is_accepted_by_run_and_resume():
-    """两个子命令都接受 --auto-agent，参数名与实现读取的一致。"""
-    parser = create_legacy_parser()
-    run_args = parser.parse_args(
-        ["tuner", "run", "--model", "Qwen3-8B", "--auto-agent"]
-    )
-    assert run_args.auto_agent is True
-    resume_args = parser.parse_args(["tuner", "resume", "/tmp/r", "--auto-agent"])
-    assert resume_args.auto_agent is True
-
-
-def test_auto_agent_defaults_to_off():
-    """不给开关就是关闭——默认行为与人工交接完全一致。"""
-    parser = create_legacy_parser()
-    assert parser.parse_args(["tuner", "run", "--model", "m"]).auto_agent is False
-    assert parser.parse_args(["tuner", "resume", "/tmp/r"]).auto_agent is False
-
-
-def test_auto_agent_params_are_built_only_when_asked(tmp_path):
-    """没开开关时不构造 runner——构造它会 import agent 框架，没必要。"""
-    from msagent.tuner_orchestrator.cli import _agent_params
-
-    args = argparse.Namespace(auto_agent=False)
-    assert _agent_params(args, tmp_path) == {}
-
-
-def test_auto_agent_params_carry_switch_and_runner(tmp_path):
-    """开了开关时同时给出 auto_agent 与 agent_runner——协调器要两者齐备才起。"""
-    from msagent.tuner_orchestrator.cli import _agent_params
-
-    params = _agent_params(argparse.Namespace(auto_agent=True), tmp_path)
-    assert params["auto_agent"] is True
-    assert callable(params["agent_runner"])
-
-
-def test_auto_agent_is_not_persisted_into_the_intent(tmp_path):
-    """开关不进 intent，故不会粘在 run 上。
-
-    若它随 intent 持久化，某次加了开关之后的每一次 resume 都会悄悄起会话，而敲
-    resume 的人未必知道。自动调起应当是每次调用的显式选择。
-    """
-    args = argparse.Namespace(
-        model="m",
-        mode="full_loop",
-        goal=5.0,
-        budget_minutes=1.0,
-        max_rounds=3,
-        config="e2e_config.yaml",
-        dataset=None,
-        npu_devices=None,
-        port=None,
-        auto_agent=True,
-    )
-    from msagent.tuner_orchestrator.cli import _agent_params, _build_params
-
-    params = {**_build_params(args), **_agent_params(args, tmp_path)}
-    assert params["auto_agent"] is True
-    assert "auto_agent" not in params["intent"]
-    assert "agent_runner" not in params["intent"]
-
-
-def test_resume_without_the_flag_does_not_inherit_auto_agent(tmp_path, capsys):
-    """上次用 --auto-agent 跑过，这次不给就不再自动调起。
-
-    刻意如此：开关是每次调用的选择，不是 run 的属性。
-    """
-    run_dir = seed_run(tmp_path, phase=pm.G_PLAN)
-    store = StateStore(run_dir, run_dir.name)
-    intent_json = store.get_run().get("intent_json") or ""
-    store.close()
-    assert "auto_agent" not in intent_json
 
 
 # ---------------------------------------------------------------- code-id
@@ -1477,7 +1027,7 @@ def test_run_detach_spawns_the_foreground_path(tmp_path, capsys, monkeypatch):
     rc = dispatch(
         [
             "tuner", "run", "--model", "Qwen", "--run-dir", str(run_dir),
-            "--detach", "--goal", "7", "--auto-agent",
+            "--detach", "--goal", "7",
         ]
     )
     assert rc == 0
@@ -1486,7 +1036,7 @@ def test_run_detach_spawns_the_foreground_path(tmp_path, capsys, monkeypatch):
     assert "--detach" not in argv and "--runs-root" not in argv
     injected = Path(argv[argv.index("--run-dir") + 1])
     assert injected.is_absolute() and injected == run_dir.resolve()
-    assert "7.0" in argv and "--auto-agent" in argv
+    assert "7.0" in argv
     assert spawned_dir == run_dir
     # 父侧 fail-fast 面：目录已备、监控壳已物化（幂等装载）
     assert (run_dir / ".claude" / "skills" / "tuner").is_dir()
@@ -1536,64 +1086,6 @@ def test_default_run_dir_stays_cwd_compatible(tmp_path, monkeypatch):
     )
 
 
-def test_resume_detach_refuses_an_alive_process(tmp_path, capsys, monkeypatch):
-    """双驱动守卫：活进程在场＝拒（两个驱动写同一控制态＝双派发风险）。"""
-    run_dir = seed_run(tmp_path, phase=pm.DECIDE, round_no=4)
-    (run_dir / "run.pid").write_text(str(os.getpid()), encoding="utf-8")
-    fake = _FakeSpawn()
-    monkeypatch.setattr(tuner_cli.process, "spawn_detached", fake)
-    assert dispatch(["tuner", "resume", str(run_dir), "--detach"]) == 1
-    assert fake.calls == []
-    assert "活进程在场" in capsys.readouterr().out
-
-
-def test_resume_detach_spawns_when_no_live_process(tmp_path, capsys, monkeypatch):
-    """无活进程＝放行转投：子 argv 剥 --detach/--json、run_dir 转位置参数、
-    其余旗标原样转递。"""
-    run_dir = seed_run(tmp_path, phase=pm.DECIDE, round_no=4)
-    fake = _FakeSpawn()
-    monkeypatch.setattr(tuner_cli.process, "spawn_detached", fake)
-    rc = dispatch(["tuner", "resume", str(run_dir), "--detach", "--unblock", "--json"])
-    assert rc == 0
-    (argv, _) = fake.calls[0]
-    assert argv[0:2] == ["tuner", "resume"]
-    assert argv[2] == str(run_dir.resolve())
-    assert "--detach" not in argv and "--json" not in argv
-    assert "--unblock" in argv
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["spawned"] is True
-
-
-# ---------------------------------------------------------------- 机器可读面
-
-
-def test_approve_json_shapes(tmp_path, capsys):
-    """approve --json：成功＝{approval_id, decision, remaining}；不在待决
-    清单＝exit 1＋error 键带当前待决。"""
-    run_dir = seed_run(tmp_path)
-    store = StateStore(run_dir, run_dir.name)
-    store.request_approval("appr-1", "sample", {"note": "看一眼"})
-    store.close()
-
-    assert (
-        dispatch(["tuner", "approve", str(run_dir), "appr-2", "approved", "--json"])
-        == 1
-    )
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["error"] and payload["pending"] == ["appr-1"]
-
-    assert (
-        dispatch(["tuner", "approve", str(run_dir), "appr-1", "approved", "--json"])
-        == 0
-    )
-    payload = json.loads(capsys.readouterr().out)
-    assert payload == {
-        "approval_id": "appr-1",
-        "decision": "approved",
-        "remaining": [],
-    }
-
-
 def test_pause_and_stop_json_failure_shapes(tmp_path, capsys):
     """pause/stop --json 的失败面：{error, stop_reason}——没有活进程时如实说。"""
     run_dir = seed_run(tmp_path)
@@ -1606,28 +1098,8 @@ def test_pause_and_stop_json_failure_shapes(tmp_path, capsys):
     assert payload["error"] == "没有在跑的 run 进程"
 
 
-def test_retest_json_carries_the_report(tmp_path, capsys):
-    """retest --json：报告 dict 原样（拒收面也是报告——reason/hint 在内）。"""
-    run_dir = seed_run(tmp_path)
-    assert dispatch(["tuner", "retest", str(run_dir), "--json"]) == 1
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["ok"] is False
-    assert payload["reason"]
-
-
-def test_retire_json_carries_the_report_and_verdicts(tmp_path, capsys):
-    """retire --json：报告 dict 原样＋概览布尔（与退出码判定同源）。"""
-    run_dir = seed_run(tmp_path)
-    assert dispatch(["tuner", "retire", str(run_dir), "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["trees"] == []
-    assert payload["trees_ok"] is True
-    assert payload["artifacts_ok"] is True
-
-
 def test_run_json_reports_the_outcome(tmp_path, capsys, monkeypatch):
-    """run --json（前台）：RunOutcome 形状——stop_reason/phase/round/ticks
-    齐备，退出码语义不变（handoff＝0）。"""
+    """run --json reports the current run outcome and directory."""
 
     class _ParkedCoordinator:
         def __init__(self, *args, **kwargs):
@@ -1635,12 +1107,11 @@ def test_run_json_reports_the_outcome(tmp_path, capsys, monkeypatch):
 
         def run(self, *, max_ticks=None, deadline=None):
             return RunOutcome(
-                phase=pm.G_PLAN,
+                phase=pm.PROFILE,
                 round_no=1,
                 ticks=3,
-                stop_reason="handoff",
-                detail="交接给 AI 会话",
-                handoff_phase=pm.G_PLAN,
+                stop_reason="budget_exhausted",
+                detail="预算耗尽",
             )
 
         def close(self):
@@ -1654,25 +1125,19 @@ def test_run_json_reports_the_outcome(tmp_path, capsys, monkeypatch):
             "--json", "--max-ticks", "3",
         ]
     )
-    assert rc == 0
+    assert rc == 1
     payload = json.loads(capsys.readouterr().out)
-    assert payload["stop_reason"] == "handoff"
-    assert payload["phase"] == pm.G_PLAN
+    assert payload["stop_reason"] == "budget_exhausted"
+    assert payload["phase"] == pm.PROFILE
     assert payload["ticks"] == 3
-    assert payload["handoff_phase"] == pm.G_PLAN
     assert payload["run_dir"] == str(run_dir)
 
 
-def test_expand_intent_preserves_absent_skip_domains_as_none() -> None:
-    """登记表方案 §3.3 的零数据迁移承诺：老 run（intent_json 里从未写过
-    skip_domains 键）重建 params 时该键必须是 None（全跳过），不能被
-    `None or ()` 坍缩成空元组（空元组＝新 run「显式全配」语义，二者混淆
-    会让每一个老 run 在 resume 时被误判成「已注册 kernel impl=agent 的新
-    run」——真机实锤：unblock 回 KERNEL 内层相位时入口钩误触发，缺材料
-    二次 BLOCKED）。新 run（键在场，哪怕是空元组）原样还原。"""
+def test_expand_intent_defaults_to_all_registered_domains() -> None:
+    """An omitted skip list invokes every registered domain; explicit skips survive."""
     old_run_intent: dict = {"mode": "full_loop", "goal": {"target_gain_pct": 5.0}}
     expanded = tuner_cli._expand_intent(old_run_intent)  # noqa: SLF001
-    assert expanded["skip_domains"] is None
+    assert expanded["skip_domains"] == ()
 
     new_run_intent = {**old_run_intent, "skip_domains": ()}
     expanded2 = tuner_cli._expand_intent(new_run_intent)  # noqa: SLF001
@@ -1684,9 +1149,7 @@ def test_expand_intent_preserves_absent_skip_domains_as_none() -> None:
 
 
 def test_params_from_run_round_trips_skip_domains_through_the_db(tmp_path) -> None:
-    """集成面：_params_from_run 从 runs 表的 intent_json 原样还原
-    skip_domains——老 run（create_run 时未带该键的 intent）还原出 None，
-    新 run（intent 显式带键）还原出对应名单。"""
+    """Resume restores explicit skip lists and defaults an absent list to empty."""
     from msagent.tuner_orchestrator.state.store import StateStore
 
     run_dir = tmp_path / "tuner-demo"
@@ -1694,7 +1157,7 @@ def test_params_from_run_round_trips_skip_domains_through_the_db(tmp_path) -> No
     store = StateStore(run_dir, "tuner-demo")
     store.create_run(model="demo", intent={"mode": "full_loop"})
     old_params = tuner_cli._params_from_run(store.get_run())  # noqa: SLF001
-    assert old_params["skip_domains"] is None
+    assert old_params["skip_domains"] == ()
 
     store.update_run(
         intent_json=json.dumps({"mode": "full_loop", "skip_domains": ["serving"]})

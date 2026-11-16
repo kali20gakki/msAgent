@@ -25,71 +25,28 @@ from pathlib import Path
 from typing import Any
 
 from msagent.tuner_orchestrator.phases import domain_machine as dm
-from msagent.tuner_orchestrator.phases import op_machine as om
 from msagent.tuner_orchestrator.phases.model import (
     BASELINE,
     BLOCKED,
-    BLOCKED_REASONS,
     CLOSE,
-    DECIDE,
     DOMAIN_HYPERPARAM,
     DOMAIN_QUANT,
     DOMAIN_SERVING,
-    E2E_VALIDATE,
     E_PRIME_REPROFILE,
-    F_DISTILL,
-    G_PLAN,
     INIT,
-    OPERATOR_TUNING,
     PREFLIGHT,
     PROFILE,
-    REDEPLOY,
-    ROLLBACK,
     Decision,
     ExitReason,
     inner_of,
     outer_of,
 )
-from msagent.tuner_orchestrator.state import codeid
 from msagent.tuner_orchestrator.state import schema
-from msagent.tuner_orchestrator.state.bench_lock import build_bench_lock
 
 __all__ = [
     "decide_next_phase",
     "freeze_predicate_inputs",
-    "readmission_ban_reason",
 ]
-
-# AT-4 准入禁令的两类豁免拒因：env_or_build 拒的是
-# 现场（环境/工程），修好后该候选该能复活（reject_detail 尾行是
-# 复活判断素材）；below_threshold 是 2a 杠下不丢档——「测过不达杠」非
-# 判死，可能是基线失真的误杀，读数与 patch 随档案
-# reject_facts 留，基线重建/占比变化/新 shape 即新证据。**单源定义**：
-# freeze 面（批量算 banned 列表）与 attribution.select 任务（提案期拦
-# 禁选算子）都消费它，两处口径永不漂移。
-READMISSION_EXEMPT_REASONS: tuple[str, ...] = (
-    ExitReason.REJECT_ENV_OR_BUILD,
-    ExitReason.REJECT_BELOW_THRESHOLD,
-)
-
-
-def readmission_ban_reason(run_dir: Path, op: str) -> str | None:
-    """入：``run_dir`` 与算子名。出：AT-4 准入禁令对该算子生效的拒因；无禁
-    为 ``None``（不在 run 级档案、或拒因在豁免列）。
-
-    拒证读 ``state/rejected_ops.json`` 累积档案——池条目的拒因会被 agent
-    重新归因的整池重写覆盖、历史轮留档又是拒绝前的 selected 形态，都拿不
-    到跨轮拒证，故档案由结转单点累积（_carry_candidates_forward 唯一写、
-    本函数唯一读）。
-    """
-    archive = _json_or_none(run_dir / "state" / "rejected_ops.json") or {}
-    entry = archive.get(op)
-    if not isinstance(entry, dict):
-        return None
-    reason = str(entry.get("reason") or "")
-    if reason and reason not in READMISSION_EXEMPT_REASONS:
-        return reason
-    return None
 
 # 采集窗口硬校验（现网口径）
 PROFILE_WINDOW_MIN_S = 30
@@ -129,8 +86,7 @@ def freeze_predicate_inputs(
     入：``run_dir`` run 目录、``phase`` 当前阶段、``round_no`` 当前轮号；
     ``extra`` 供 handler 注入**无法从产物推导的运行期事实**，例如
     ``service_healthy``（服务是否就绪）、``baseline_retry_count``（换卡重试次数）、
-    ``approval_satisfied``（审批状态）、``bench_lock_match``（口径比对结果）、
-    ``verdict_action``（判定脚本输出）、``critic_verdict``（审查结论）。
+    ``bench_lock_match``（口径比对结果）。
     出：扁平的事实字典——**无文件句柄、可 JSON 序列化**，故能随事件落盘并离线复算。
     """
     baseline_dir = run_dir / "baseline"
@@ -261,275 +217,6 @@ def freeze_predicate_inputs(
     if manifest:
         inputs["profile_window_seconds"] = manifest.get("window_seconds")
         inputs["profile_code_state_matches"] = manifest.get("code_state_matches")
-
-    # --- hotspots（归因候选档：G 派生建池与选中，机器门 AT-1..AT-7 读它）---
-    hotspots = _json_or_none(round_dir / "hotspots.json")
-    inputs["hotspots_present"] = hotspots is not None
-    if hotspots is not None:
-        errors, _ = schema.validate_hotspots(
-            hotspots, path=f"round-{round_no}/hotspots.json"
-        )
-        inputs["hotspots_schema_ok"] = not errors
-        inputs["hotspots_schema_errors"] = [str(e) for e in errors]
-        candidates = hotspots.get("candidates") or []
-        inputs["candidates_total"] = len(candidates)
-        inputs["candidates_selected"] = [
-            c.get("op") for c in candidates if c.get("status") == "selected"
-        ]
-        inputs["candidates_pending"] = sum(
-            1 for c in candidates if c.get("status") == "pending"
-        )
-        inputs["candidates_blocked_or_exhausted"] = sum(
-            1
-            for c in candidates
-            # qualified_pending_review（① 保底回桌）同样非活：候选在 E2E 终审、
-            # 不在本轮可选池——归入此计数，判定库才分得清「池里还有活候选」与
-            # 「候选移去终审后池已空」（后者该走 CANDIDATES_EXHAUSTED 而非
-            # 空转等一个不会回来的 selected）
-            if c.get("status")
-            in (
-                "blocked",
-                "exhausted",
-                "qualified_pending_review",
-                # 2a 杠下不丢档：under_threshold（杠下降级）同样非活——复活走
-                # 归因重新提名（新条目或重选，AT-4 豁免放行），不是把降级条目
-                # 当活候选空等；池全杠下照样走 CANDIDATES_EXHAUSTED
-                "under_threshold",
-            )
-        )
-        selected = next((c for c in candidates if c.get("status") == "selected"), None)
-        if selected:
-            inputs["selected_has_source_path"] = bool(selected.get("source_path"))
-            inputs["selected_shapes_count"] = len(selected.get("shapes_topn") or [])
-            inputs["selected_source"] = selected.get("source")
-            # ② grant 停点的 CANN 标记面之一：排序阶段给 CANN 内置候选的
-            # needs_external_source 软标记（skill 第 3 步），与 source=cann 词表
-            # 值在判定侧互为备份——会话漏写标记不丢停点
-            inputs["selected_needs_external_source"] = bool(
-                selected.get("needs_external_source")
-            )
-        inputs["non_operator_bottleneck"] = bool(hotspots.get("non_operator"))
-        # 真人回灌面（② grant 停点）：对话授权/拒绝须立即落盘进本轮
-        # hotspots.json 的 cann_clone_grant（granted/时间/原话摘要）——记录
-        # 在场＝已授权。此处只认**本轮**文件：freeze 读的就是当前轮
-        # hotspots.json，先前轮落的 grant 不会出现在这里——跨轮不再问实际
-        # 靠的是 source_path 持久化（克隆落盘后 AT-5 放行、不再进 cann_pending
-        # 判定），不是旧轮 grant 被本处读到
-        inputs["cann_clone_grant"] = hotspots.get("cann_clone_grant")
-        if inputs["candidates_selected"]:
-            # ③ 准入禁令：正式阶段上一轮 rejected 的算子不得
-            # 作为下一轮 selected。拒证读 run 级累积档案 state/rejected_ops.json
-            # ——池条目的拒因会被 agent 重新归因的整池重写覆盖、历史轮留档又是
-            # 拒绝前的 selected 形态，都拿不到跨轮拒证，故档案由结转单点累积
-            # （_carry_candidates_forward 唯一写、readmission_ban_reason 唯一
-            # 读——本处与 attribution.select 提案门共用它，豁免口径单源）。
-            # 豁免两类拒因可复活（口径见 READMISSION_EXEMPT_REASONS 注记）。
-            # 弧内 attempt 在 op_machine 层自环、不经 AT 门，天然不在禁令面内
-            banned = [
-                op
-                for op in inputs["candidates_selected"]
-                if readmission_ban_reason(run_dir, op)
-            ]
-            inputs["readmission_banned"] = banned
-            inputs["readmission_ok"] = not (
-                banned and inputs.get("readmission_ban_enabled", True)
-            )
-
-    # --- OPERATOR_TUNING / REDEPLOY ---
-    # 两阶段仍由 AI 会话执行（P1 分期接入），其结论经两份交接回传产物进入判定。
-    # 此前 OT 与 RD 两组门禁的输入没有任何产出方：`op_converged` 恒假使调优阶段
-    # 永远停在"子状态机仍在迭代"，`effective_verified`/`effective_state_present`
-    # 恒假使回灌阶段永远过不去——交接出去的 run 回不来。
-    tuning_dir = round_dir / "tuning"
-    inputs["redeploy_log_present"] = _nonempty(round_dir / "redeploy.log")
-
-    tuning_result = _json_or_none(tuning_dir / "tuning_result.json")
-    # 写通道守卫：present＝「调优结论已提交」，交卷＝写盘＋登记。直写盘
-    # 当交卷（last_message「结论落盘」、
-    # intents 无 SUBMIT_RESULT）＝本守卫要挡的形态。登记维度＝协调器注入的
-    # ``op_tuning_result_registered``（predicates 纯函数无 store；事件流两面认读
-    # 见 coordinator._tuning_result_registered——SUBMIT_RESULT 申报 ∪ 人工
-    # 接受）。未登记在盘＝present False→「仍在迭代」→:429 反馈环调起教
-    # SUBMIT_RESULT（教完登记自愈），不 BLOCKED 不死锁。
-    # 文件面分支（:309- 以下 schema 预检与申报键落档）不设登记维度：
-    # channel 预检/收口校验的语义是「你写的这份对不对」，读盘即正确
-    inputs["tuning_result_present"] = tuning_result is not None and bool(
-        (extra or {}).get("op_tuning_result_registered")
-    )
-    if tuning_result is not None:
-        errors, _ = schema.validate_tuning_result(
-            tuning_result,
-            path=f"round-{round_no}/tuning/tuning_result.json",
-            round_no=round_no,
-        )
-        inputs["tuning_result_schema_ok"] = not errors
-        inputs["tuning_result_schema_errors"] = [str(e) for e in errors]
-        if not errors:
-            inputs["op_converged"] = bool(tuning_result.get("converged"))
-            inputs["op_build_failed"] = bool(tuning_result.get("build_failed"))
-            inputs["op_precision_pass"] = bool(tuning_result.get("precision_pass"))
-            # agent 在 tuning_result 里
-            # 自写 critic_verdict="approve" 单方面顶过 OT-8——该门自建成起读的
-            # 就是这里的申报值（「两阶段由 AI 会话执行、结论经交接回传产物进
-            # 判定」的遗存），critic.json 键控版从未接到阶段级门上（不在
-            # _OP_PLANNER_KEYS 白名单；present 别名在、verdict 不在＝漏接线，
-            # 非有意断开）。17 裁「判据面归一、档案面保留」：判定键
-            # critic_verdict 只认审查器落盘版（白名单并入的键控版）；申报值改落
-            # declared_ 前缀键留档——predicate_inputs 全量落盘，审计面「agent
-            # 申报 vs 机器审」两面如实可对。schema 仍照收 critic_verdict 字段
-            # （产物九字段契约不动、留档面保留），只是不再顶门
-            inputs["declared_critic_verdict"] = tuning_result.get("critic_verdict")
-            # OT-7 净收益门已裁撤（值不值得保留由 agent 在停止准则里
-            # 自判，机器不复核收益**大小区间**）：门槛三键（op_gain_threshold_pct/
-            # op_gain_threshold_missing/op_gain_above_threshold）整键退役、判定
-            # 不再因配置缺失 BLOCKED。op_speedup_pct 记入 predicate_inputs 落档
-            # （审计事实）且供正负号路由判 ≤0（skill L0：净≤0 不合入
-            # 不回灌——大小区间仍不复核）；产物九字段契约里的 gain_threshold_pct
-            # 照收（档案对账用），判定不吃它
-            inputs["op_speedup_pct"] = float(
-                tuning_result.get("op_speedup_pct") or 0.0
-            )
-            # comparison.md 须真实存在：产物里写了路径不等于文件在
-            comparison_rel = str(tuning_result.get("comparison") or "")
-            inputs["comparison_present"] = bool(comparison_rel) and _nonempty(
-                run_dir / comparison_rel
-            )
-
-    redeploy_result = _json_or_none(round_dir / "redeploy_result.json")
-    inputs["redeploy_result_present"] = redeploy_result is not None
-    if redeploy_result is not None:
-        errors, _ = schema.validate_redeploy_result(
-            redeploy_result,
-            path=f"round-{round_no}/redeploy_result.json",
-            round_no=round_no,
-        )
-        inputs["redeploy_result_schema_ok"] = not errors
-        inputs["redeploy_result_schema_errors"] = [str(e) for e in errors]
-        if not errors:
-            inputs["redeploy_applied"] = bool(redeploy_result.get("applied"))
-            inputs["effective_verified"] = bool(
-                redeploy_result.get("effective_verified")
-            )
-
-    effective = _json_or_none(run_dir / "state" / "effective_state.json")
-    inputs["effective_state_present"] = effective is not None
-    if effective:
-        inputs["effective_round"] = effective.get("round_no")
-
-    # --- E2E_VALIDATE / DECIDE ---
-    round_json = _json_or_none(round_dir / f"round-{round_no}.json")
-    inputs["round_json_present"] = round_json is not None
-    if round_json is not None:
-        errors, _ = schema.validate_round(
-            round_json,
-            path=f"round-{round_no}/round-{round_no}.json",
-            round_no=round_no,
-        )
-        inputs["round_schema_ok"] = not errors
-        inputs["round_schema_errors"] = [str(e) for e in errors]
-        # 【第五案接线·EV-5 加严】轮摘要的 producer 新鲜度与 schema 同格冻结
-        # （strict：件缺席则键不落，门读 bool 缺省 False）。判据单源＝codeid.
-        # producer_matches_current——decision.collect 的 stale_producer_rounds
-        # 同款。此前 EV-5 只查在场×schema，而 DECIDE 消费面查 producer 戳：一个
-        # 产物两套新鲜度契约，装机续行时 aggregate/golden/projection 新界重派而
-        # round_summary 派发格被同 tick 迁移跳过，旧戳轮摘要直通 DECIDE 才被拦
-        # （BLOCKED_ROUND_ARTIFACT，resume24 实锤）。加严后失配轮在装配面就
-        # 停下（EV-5 关、阶段不迁移），规划器重派 report.round_summary 同轮重写
-        # 新戳自愈
-        inputs["round_json_current_producer"] = codeid.producer_matches_current(
-            round_json
-        )
-        e2e = round_json.get("e2e") or {}
-        inputs["round_comparable"] = e2e.get("comparable", True)
-        inputs["round_action"] = round_json.get("action")
-
-    # DECIDE 的路由依据。``decide.evaluate`` 把判定写进 ``state/verdict-N.json``，
-    # 此处读出——**它此前没有任何产出方**：谓词读 ``verdict_action``，而契约测试的
-    # 豁免清单把它声明成"协调器注入"，协调器却从未注入过。于是 DE-1 恒假、
-    # ``_decide`` 恒返回 None，**DECIDE 永远路由不出去，run 会停在那里**。
-    # 与 P1 查出的"OT/RD 交接永远回不来"同形，也同样藏在那份手工维护的豁免清单后面。
-    #
-    # 放在 freeze 而非协调器注入：它是产物，而产物推出的事实一律在此读取，这样
-    # ``tuner replay`` 能离线复算这次路由。两个键已从豁免清单移出，自此受契约测试覆盖。
-    verdict = _json_or_none(run_dir / "state" / f"verdict-{round_no}.json")
-    inputs["verdict_present"] = verdict is not None
-    if verdict is not None:
-        inputs["verdict_action"] = verdict.get("action")
-        inputs["verdict_directive"] = (verdict.get("round_directive") or {}).get(
-            "directive"
-        )
-        # 阻塞原因由判定给出（如环境连续不可比给 BLOCKED_ENV）；缺省由消费方兜底
-        inputs["verdict_blocked_reason"] = (verdict.get("derived_state") or {}).get(
-            "blocked_reason"
-        )
-        # 判定自己的说明优先于谓词的泛化措辞——它知道是哪一条触发的
-        inputs["verdict_reason"] = verdict.get("reason")
-    round_perf = round_dir / "e2e" / "perf"
-    inputs["round_perf_rounds"] = (
-        len(list(round_perf.glob("*.json"))) if round_perf.is_dir() else 0
-    )
-    inputs["projection_report_present"] = _nonempty(round_dir / "projection_report.md")
-
-    # ROLLBACK 的复验结论。与 verdict-N 同形的历史：谓词读 rollback_executed /
-    # rollback_verified / rollback_done，而此前**没有任何产出方**——契约测试把
-    # 前两者记在"已知缺口"清单（声明成"协调器注入"而协调器从未注入），ROLLBACK
-    # 阶段成功回退一样走不出去（RB 门恒假停摆），DECIDE 回来后 rollback_done
-    # 恒假又弹回 ROLLBACK 成环。现在 rollback.execute 把结论落
-    # state/rollback-N.json，此处读出。放在 freeze 而非协调器注入：它是产物，
-    # ``tuner replay`` 能离线复算这次路由；三个键自此受契约测试覆盖。
-    rb_state = _json_or_none(run_dir / "state" / f"rollback-{round_no}.json")
-    inputs["rollback_state_present"] = rb_state is not None
-    if rb_state is not None:
-        executed = bool(rb_state.get("executed"))
-        inputs["rollback_executed"] = executed
-        inputs["rollback_verified"] = bool(rb_state.get("verified"))
-        # DECIDE 的路由依据：回退执行过即算 done——它要区分的是"还没回退"与
-        # "回退过了"（后者按 verdict 路由，不再弹回 ROLLBACK）；复验结论由 RB-2
-        # 单独表达。若把 done 定义成"verified"，复验不可得的轮会永远在
-        # ROLLBACK ↔ DECIDE 之间弹环
-        inputs["rollback_done"] = executed
-        unavailable = bool(rb_state.get("verify_unavailable"))
-        inputs["rollback_unavailable"] = unavailable
-        if unavailable:
-            inputs["rollback_unavailable_note"] = str(
-                rb_state.get("unavailable_note") or ""
-            )
-
-    # keep 物化结论。与 rollback-N 同形：产出方是 keep.execute 落的
-    # state/kept-N.json，DECIDE 迁移门据此等树转正完成（账面 keep 而树还挂着
-    # 未提交改动的形态不放进下一轮或终局）。放在 freeze 而非协调器注入——同
-    # 上，replay 可离线复算
-    kept_state = _json_or_none(run_dir / "state" / f"kept-{round_no}.json")
-    inputs["keep_state_present"] = kept_state is not None
-    if kept_state is not None:
-        inputs["keep_materialized"] = bool(kept_state.get("executed"))
-
-    # EV-2 本轮 golden 复测产物。与基线侧同构：精度底座要前后两轮对比才有意义，
-    # 只有基线一侧无法判定精度是否保持。
-    round_acc = round_dir / "e2e" / "accuracy"
-    inputs["round_golden_present"] = round_acc.is_dir() and any(
-        round_acc.glob("*.json")
-    )
-
-    # EV-1 度量口径一致性：本轮复测的 bench_lock 须与基线锁定的一致，否则两轮
-    # 数字不可比，收益无从计算。这是整个判定可比性的根基，故在此逐字段比对而非
-    # 依赖外部注入——此前该输入无产出方，EV-1 恒假。
-    #
-    # 轮侧锁的取值：先读已落盘的 round-N.json（重放/复算时的既成事实）；
-    # 轮文件缺席时**从同一份 resolved 现算**——round-N.json 由 report.round_summary
-    # 写出，每个全新轮的首个摘要规划 tick 它必然不存在，而摘要落盘的锁正是从这份
-    # resolved 构造的（state.bench_lock 同源），故此刻比出的结论与落盘后比同值。
-    # 没有这一步时轮文件缺席 → 比对返回 None（尚不可判）→ 下游把 None 塌成
-    # False，EV-1 幽灵烙进每个新轮的 comparable=false（旧摘要
-    # 换新码重产后 EV-1 理由消失＝幽灵性质坐实）。resolved 也缺席才留 None——
-    # 那才是真的"没比过"，由消费面按 unknown 记录，不判不可比。
-    if not isinstance(round_json, dict) and isinstance(resolved, dict):
-        fallback_lock = build_bench_lock(resolved)
-        if fallback_lock:
-            round_json = {"bench_lock": fallback_lock}
-    match, mismatched = _bench_lock_diff(baseline, round_json)
-    inputs["bench_lock_match"] = match
-    inputs["bench_lock_mismatches"] = mismatched
 
     # --- 五查（世界重推导）---
     # state/world_checks.json 由协调器在每 tick 头部落盘（state.checks.
@@ -677,16 +364,7 @@ def _init(inputs: dict[str, Any]) -> Decision | None:
 
 
 def _preflight(inputs: dict[str, Any]) -> Decision | None:
-    """PREFLIGHT → BASELINE / F_DISTILL（旁路）：PF-1~PF-5 或 PF-V1。"""
-    # 旁路：用户提供现成 ascend_pt 交付件
-    if inputs.get("external_deliverable_validated"):
-        return _decision(
-            F_DISTILL,
-            ExitReason.EXTERNAL_DELIVERABLE_OK,
-            {"PF-V1": True},
-            inputs,
-            detail="外部 profiling 交付件校验通过；本 run 无基线与同口径复验能力",
-        )
+    """PREFLIGHT → BASELINE：PF-1~PF-10。"""
     # 配置尚未解析、或环境事实尚未查明时停留本阶段：BLOCKED 的含义是"需人工介入"，
     # 不是"还没做完"。两者混淆会让刚进入阶段、任务尚未派出就被判阻塞。
     if not inputs.get("resolved_present") or not inputs.get("preflight_checked"):
@@ -720,10 +398,8 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         # PF-10 软件版本快照在场（env.versions 任务产物）。它在 handler 链尾
         # （preflight_check→check_aisbench→versions）——先前的门不含它，
         # 转移先于链尾派发＝快照永不生成、KERNEL 入口 brief 装配断线
-        # （005059 三发真机实锤）。旁路（外部交付件）不经基线与 kernel
-        # brief，不受此约束。
-        "PF-10": bool(inputs.get("versions_snapshot_present"))
-        or bool(inputs.get("external_deliverable_validated")),
+        # （005059 三发真机实锤）。
+        "PF-10": bool(inputs.get("versions_snapshot_present")),
     }
     if all(gates.values()):
         return _decision(BASELINE, ExitReason.ENV_READY, gates, inputs)
@@ -777,23 +453,13 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
 
 
 def _golden_required(inputs: dict[str, Any]) -> bool:
-    """入：``inputs`` 冻结输入。出：本 run 是否需要精度底座。
-
-    ``analysis_only`` 只输出分析报告、不改代码，故无需精度比对；其余模式都要以
-    golden 底座判定优化前后精度是否保持。
-    """
-    return inputs.get("intent_mode") != "analysis_only"
+    """完整优化循环必须有精度底座。"""
+    return True
 
 
 def _profiling_required(inputs: dict[str, Any]) -> bool:
-    """入：``inputs`` 冻结输入。出：本 run 是否会执行采集阶段。
-
-    ``operator_only`` 模式从算子调优入，跳过基线与采集；走外部交付件旁路时同样
-    不采集。其余情形（``full_loop`` 与 ``analysis_only``）都需要采集。
-    """
-    if inputs.get("intent_mode") == "operator_only":
-        return False
-    return not inputs.get("external_deliverable_validated")
+    """完整优化循环必须有原始画像供外部 agent 分析。"""
+    return True
 
 
 def _baseline(inputs: dict[str, Any]) -> Decision | None:
@@ -921,25 +587,17 @@ def _profile(inputs: dict[str, Any]) -> Decision | None:
 
 
 def _e_prime_reprofile(inputs: dict[str, Any]) -> Decision | None:
-    """E_PRIME_REPROFILE → F_DISTILL：PR-1~PR-5；交付件缺失时自环重采。
+    """E_PRIME_REPROFILE：KERNEL 槽位的唯一内层相位。
 
-    重测判据与首采同一套门（同口径才可比）；是否重测由本相位自决——
-    前序改动在场或 keep 落地后热点已变时重采，画像仍新鲜时门直接放行。
-
-    KERNEL impl=agent 占位本相位全程驻留（entry/drive/exit 三件边界面——
-    见 :mod:`~msagent.tuner_orchestrator.domains.kernel_slot`），判定改读
-    :func:`_kernel_agent_decide`（外部 kernel agent 的 result 驱动，而非
-    画像交付件）。
+    外部 kernel agent 全程驻留本相位（entry/drive/exit 三件边界面——见
+    :mod:`~msagent.tuner_orchestrator.domains.kernel_slot`），出口判定读
+    :func:`_kernel_agent_decide`（agent 的 result 驱动）。
     """
-    if inputs.get("kernel_impl_agent"):
-        return _kernel_agent_decide(inputs)
-    return _profile_decide(
-        inputs, phase=E_PRIME_REPROFILE, ready_target=F_DISTILL
-    )
+    return _kernel_agent_decide(inputs)
 
 
 def _kernel_agent_decide(inputs: dict[str, Any]) -> Decision | None:
-    """KERNEL impl=agent：外部 kernel agent 恰一次 result 驱动出口。
+    """KERNEL 外部 agent 恰一次 result 驱动出口。
 
     契约单元内环自维护 Best（1112 设计档 §3.2）——脊柱不 redeploy/rollback，
     终态生效面＝单元交回时的现状；本判定只在 close／换下一槧位（域接手）／
@@ -1041,495 +699,10 @@ def phase_work_pending(inputs: dict[str, Any], required_kinds: tuple[str, ...]) 
     return any(kind not in done for kind in required_kinds)
 
 
-def _f_distill(inputs: dict[str, Any]) -> Decision | None:
-    """F_DISTILL → G_PLAN：蒸馏在 tick 头完成，出口不设门。
-
-    热点蒸馏由本相位 tick 头的维持钩执行（轻量程序档；材料在场而解析不出
-    算子级摘要时升全量档＝交 analyst 会话），重蒸、同指纹复用、材料缺席
-    三态都是合法收口。共享先验是 G 派生的辅助证据而非前置门：维持失败
-    降级不拦出口（G 照走原料），故本谓词无门、恒转 G。
-    """
-    return _decision(G_PLAN, ExitReason.DISTILLED, {}, inputs)
-
-
-def _g_plan(inputs: dict[str, Any]) -> Decision | None:
-    """G_PLAN → OPERATOR_TUNING / CLOSE / DECIDE / DOMAIN_*：AT-1~AT-7。"""
-    # ② grant 停点的判定原料：待取源码的 CANN 候选认双信号
-    # ——needs_external_source 软标记（skill 第 3 步排序时标）或 source=cann
-    # 词表值，任一即认（会话漏写标记不丢停点）；两源任一即预授权：冻结面
-    # tuning.cann_auto_clone，或本轮 hotspots.json 已落盘的 cann_clone_grant
-    # （先前轮人工授权落盘的同样直接克隆、不再问）
-    cann_pending = not inputs.get("selected_has_source_path") and (
-        bool(inputs.get("selected_needs_external_source"))
-        or inputs.get("selected_source") == "cann"
-    )
-    grant_ok = (
-        not cann_pending
-        or bool(inputs.get("cann_auto_clone"))
-        or inputs.get("cann_clone_grant") is not None
-    )
-    gates = {
-        "AT-1": bool(inputs.get("hotspots_present"))
-        and bool(inputs.get("hotspots_schema_ok")),
-        "AT-2": inputs.get("non_operator_bottleneck") is not None,
-        "AT-3": bool(inputs.get("candidates_selected")),
-        "AT-4": bool(inputs.get("readmission_ok", True)),
-        "AT-5": bool(inputs.get("selected_has_source_path")),
-        "AT-6": int(inputs.get("selected_shapes_count") or 0) > 0,
-        "AT-7": grant_ok,
-    }
-    if not gates["AT-1"]:
-        return None  # 归因仍在进行
-
-    # 非算子瓶颈 → 输出优化路径建议后结束（原 N 路径）；注册域未走完时先
-    # 改道域弧（非算子瓶颈正是域插件的主场——通信/调度/服务配置类优化在
-    # 归因侧只能给建议，域弧能真测真采纳）
-    if inputs.get("non_operator_bottleneck"):
-        handoff = _domain_handoff(
-            inputs,
-            gates,
-            site="瓶颈非算子类：输出通信/调度/Host/内存优化路径建议，"
-            "不做源码修改",
-        )
-        if handoff is not None:
-            return handoff
-        return _decision(
-            CLOSE,
-            ExitReason.CLOSE_NON_OPERATOR,
-            gates,
-            inputs,
-            detail="瓶颈非算子类：输出通信/调度/Host/内存优化路径建议，不做源码修改",
-        )
-    # 候选池耗尽 → 交 DECIDE 走 stop_exhausted
-    if int(inputs.get("candidates_pending") or 0) == 0 and not inputs.get(
-        "candidates_selected"
-    ):
-        return _decision(DECIDE, ExitReason.CANDIDATES_EXHAUSTED, gates, inputs)
-    # 准入禁令命中：rejected 算子被重选为 selected——转次
-    # 候选（本阶段自环），交接文本带命中名单，agent 换选择；env_or_build
-    # 拒因在 freeze 侧已剔除。放在 all(gates) 前：禁了的候选不该再看源码面
-    if gates["AT-3"] and not gates["AT-4"]:
-        return _decision(
-            G_PLAN,
-            ExitReason.NEXT_CANDIDATE,
-            gates,
-            inputs,
-            detail=(
-                "准入禁令：上一轮 rejected 的算子不得作为下一轮 selected"
-                f"（命中 {inputs.get('readmission_banned')}）——换候选重新归因"
-            ),
-        )
-    # 授权缺口停泊（② grant 停点）：机器面替代会话自觉——不拦则缺授权的
-    # CANN 候选会落进下面「候选不可用」分支被静默跳过烧掉（缺授权撞
-    # cann_clone_grant 墙即此形态）。CANN 克隆授权＝全流程唯一确认点
-    # （窄义）：只对当前 selected（TOP1）问、只问授权这一件事、无重试
-    if gates["AT-3"] and not gates["AT-7"]:
-        return _blocked(
-            "BLOCKED_CANN_GRANT_MISSING",
-            inputs,
-            gates,
-            detail=(
-                "TOP1 是 CANN 内置候选（待取源码、无 source_path）而源码自动克隆"
-                "未预授权（resolved.json 的 tuning.cann_auto_clone 非 true）、本轮"
-                "hotspots.json 也无 cann_clone_grant 授权记录——停泊等真人。"
-                "授权：把决定落盘进本轮 hotspots.json 的 cann_clone_grant"
-                "（形态：granted/时间/原话摘要）后 resume --unblock；拒绝："
-                "把该候选标 blocked（拒因记录须含「已询问，用户拒绝/克隆失败」"
-                "或「预授权克隆失败」字样）、改选下一候选后 resume --unblock"
-            ),
-        )
-    if all(gates.values()):
-        return _decision(OPERATOR_TUNING, ExitReason.CANDIDATE_SELECTED, gates, inputs)
-    # 候选不可用 → 转次候选（本阶段自环）；待取源码的 CANN 候选例外＝
-    # 授权已在手（预授权或已回灌）、源码获取在途，归因仍在进行——等会话
-    # 克隆落盘，不当不可用跳掉
-    if gates["AT-3"] and not (gates["AT-5"] and gates["AT-6"]):
-        if cann_pending:
-            return None
-        return _decision(G_PLAN, ExitReason.NEXT_CANDIDATE, gates, inputs)
-    return None
-
-
-def _operator_tuning(inputs: dict[str, Any]) -> Decision | None:
-    """OPERATOR_TUNING → REDEPLOY / F_DISTILL：正负号路由、OT-6、OT-8。
-
-    OT-7 净收益门已裁撤（值不值得保留由 agent 自判——它看得见自己
-    的读数、目标与噪声带；收益申报与读数对不上的夹带归 OT-8 对账兜底）；大小区间
-    不复核，净收益 ≤ 0 的收口仍不合入不回灌（skill L0 硬规则，正负号
-    路由）。
-    """
-    gates = {
-        "OT-6": bool(inputs.get("comparison_present"))
-        and bool(inputs.get("op_precision_pass")),
-        "OT-8": inputs.get("critic_verdict") in ("approve", "advise"),
-    }
-    if inputs.get("op_build_failed"):
-        return _decision(
-            F_DISTILL,
-            ExitReason.REJECT_ENV_OR_BUILD,
-            gates,
-            inputs,
-            detail="编译或工程正确性全集失败，转次候选",
-        )
-    # 判弃即收口：子状态机终态（ACCEPT/REJECT 无出边、新提案不再
-    # 消费——op_machine「终态优先于一切」）之后，converged=false 的「仍在迭代」
-    # 是伪状态：迭代客观已无法继续，而 ⑥e 教面要求负收益终局以 declared_negative
-    # =true 如实申报（converged 纯工作态，不再顶替申报）。
-    # 同一个布尔曾有两张消费面、语义相反：⑥e freeze 旧版把 converged=false
-    # 定义为负结果申报（子机器据此判弃），本出口却把它读成仍在迭代——27B
-    # round-1 停泊实锤（判弃后相位永不出、三发调起烧满退人工）。调优结论在盘
-    # 且 schema 全过时收口不再等 converged=true：
-    #   REJECT 终态＝判弃（⑥e 申报或轮次耗尽）——一律转次候选，速度为正也不
-    #     回灌：「停止准则命中不构成回灌依据」，converged=true
-    #     两门皆真混进 REDEPLOY 的形状在此面一并收口
-    #   ACCEPT 终态＝判定已过结论门——converged 检查让位于下方正负号路由
-    #     （≤0 防线与两门照旧），converged=false 的如实申报不再堵出口
-    _concluded = bool(inputs.get("tuning_result_present")) and bool(
-        inputs.get("tuning_result_schema_ok")
-    )
-    if str(inputs.get("op_state") or "") == om.REJECT and _concluded:
-        return _decision(
-            F_DISTILL,
-            ExitReason.REJECT_DECLARED_NEGATIVE,
-            gates,
-            inputs,
-            detail="本候选已被判弃（子状态机 REJECT 终态、新提案不再消费）——"
-            "判弃即收口：记 aborted(candidate) 不合入不回灌，转次候选；"
-            "converged 如实申报工作态即可（负结果申报另走 declared_negative），"
-            "不再要求 true",
-        )
-    _accepted_concluded = (
-        str(inputs.get("op_state") or "") == om.ACCEPT and _concluded
-    )
-    # 注：调优结论在盘但 schema 拒收时，op_converged 等键全不落（freeze 的
-    # ``if not errors`` 分支），本谓词照走「仍在迭代」——这不是漏：tuning_result
-    # 是 agent 产物，schema 错误的正确出口是 handoff 反馈环（交接文本带明细，
-    # agent 收到反馈自纠重写），而非 BLOCKED 停给人。曾试过在此判
-    # BLOCKED_ROUND_ARTIFACT，被 test_handoff_reports_schema_errors_of_
-    # tuning_result 拦下——它钉的正是这条反馈通路
-    if not _accepted_concluded and not inputs.get("op_converged"):
-        return None  # 子状态机仍在迭代
-    # 正负号路由（skill L0 不变式）：净收益 ≤ 0 的收口
-    # 不合入、不回灌——转次候选。已裁撤的 OT-7 是收益**大小区间**门槛
-    # （值不值得保留 agent 自判），正负号是出口路由、不在裁撤面内；净 ≤ 0 时
-    # OT-6/OT-8 即便全过也不得路由 REDEPLOY（反例：旧代码曾
-    # reject_exhausted 收口以 converged=true 落盘、两门皆真进了 REDEPLOY，
-    # 违背「停止准则命中不构成回灌依据」）。负收益终局的正确申报面是
-    # declared_negative=true（⑥e 出口），此分支是机器防线：
-    # 终稿忘写申报（converged=true 而净≤0）也不放行
-    speedup = float(inputs.get("op_speedup_pct") or 0.0)
-    if speedup <= 0:
-        # 收口扣押·sign 面：负收益烧候选前先过机器核账
-        # （``om.closure_withholds`` 单源）——判卷背书读数无同指纹 perf 章＝
-        # 该编辑从未被机器测过、正负号没有测量基础；本轮有未清契约欠账＝
-        # 会话欠着机器说过的账没收。任一在场＝不烧：返回 None 停在本阶段
-        # （反馈环重调 agent 补账、额度尽停泊报人），绝不把「没测过/没收账」
-        # 的负申报当「测过且负」烧进 rejected 桶（反例形态：读数
-        # measured_diff_sha256=null＋op.edit 契约拒未清＋ok:true 会话收工，
-        # 候选被按「测过」语义误烧）。⑥e 判弃
-        # 出口（:968 段）不走此面——负结果诚实申报自带全套机器事实
-        if any(path == "sign" for path, _ in om.closure_withholds(inputs)):
-            return None
-        return _decision(
-            F_DISTILL,
-            ExitReason.REJECT_NON_POSITIVE,
-            gates,
-            inputs,
-            detail=(
-                f"净收益 {speedup}% ≤ 0：不合入不回灌，记 aborted(candidate) "
-                "转次候选（负收益终局应以 declared_negative=true 申报）"
-            ),
-        )
-    if all(gates.values()):
-        return _decision(REDEPLOY, ExitReason.ACCEPT, gates, inputs)
-    if not gates["OT-8"]:
-        # critic 否决是唯一的拒（反例：唯一过线的真收益被 critic 拒，档案里
-        # 却记 reject_below_threshold——对账时分不清是收益不够还是审查否决，
-        # 两种拒的处置完全不同）
-        verdict = str(inputs.get("critic_verdict") or "")
-        # 保底回桌：redirect＝中间门非终审——critic 打回重审
-        # （补证回炉），不是实质否决。redirect 链走到头（子状态机到终态仍没过
-        # OT-8）而历史轮有实测达标记录的候选不烧：恢复达标版送 E2E 复测终审。
-        # verdict=reject/超时是实质否决、不保底照旧转次候选——保底只认「证据还
-        # 没凑齐但收益真实在过」的形态，否决过的重测是浪费 E2E 预算。净收益
-        # 检查在本分支之前（定案「非负收益」）：净≤0 的收口不属保底面。
-        # 触发面两路：键控版 redirect＝同窗形态（critic
-        # 刚打回、edit_round 未翻即收口）；翻轮后收口形态（critic.json 现行版是
-        # 旧轮 redirect、edit_round 键控缺席的反例形态）下键控
-        # 版不在键——保底若只认键控版就把「redirect 链走到头＋历史达标」弃了，
-        # 寄生在门的输入键上是窄实现。扩面吃非键控历史事实键 critic_latest_verdict
-        # （critic.json 现行版 verdict、freeze_op_inputs 始终落、经白名单并入）：
-        # 保底初衷本就是历史累计语义、「redirect 历史在案跨轮有效」与
-        # 豁免门认旧章同一家族判例。门不扩——OT-8 仍只认键控版（现轮独立
-        # 审查）；扩面下游由 E2E 终审背书/证伪兜底。现行版 reject 不保底：
-        # 「历史 redirect」不救济「实质否决」
-        redirect_in_record = verdict == "redirect" or str(
-            inputs.get("critic_latest_verdict") or ""
-        ) == "redirect"
-        if redirect_in_record:
-            qualified = om.qualified_round(inputs.get("op_iteration_state"))
-            if qualified is not None:
-                return _decision(
-                    REDEPLOY,
-                    ExitReason.ESCORT_FINAL_REVIEW,
-                    gates,
-                    inputs,
-                    detail=(
-                        f"redirect 链走到头而轮 {qualified['round']} 实测达标"
-                        f"（speedup {qualified['speedup_pct']}%）——曾达标待裁，"
-                        "恢复达标版送 E2E 复测终审"
-                    ),
-                )
-        # 收口扣押·critic 面：审查否决是唯一的拒，但「拒」的前提
-        # 是审面真的开过、被审的东西真的测过、会话欠的账真的清了
-        # （``om.closure_withholds`` 单源）。假阴性闭合的四机器事实正形态
-        # 全在此路被烧：op.edit 契约拒未清＋键控 critic 缺席（verdict 空）
-        # ＋读数无章（perf_measured 假）＋OT-8 false——OT-8 的 fail-closed 把
-        # 「从未受审」与「审后否决」混一路 reject_critic（run 级烧候选），
-        # escort 保底只救 redirect＋历史达标、不覆盖本形态。扣＝返回 None 停
-        # 本阶段，候选留 pending；redirect 保底（上方）仍在扣压之前——
-        # 够格的保底先走，本检查只拦「烧」这一步
-        if any(path == "critic" for path, _ in om.closure_withholds(inputs)):
-            return None
-        return _decision(
-            F_DISTILL,
-            ExitReason.REJECT_CRITIC,
-            gates,
-            inputs,
-            detail=f"critic verdict={verdict}，不予合入",
-        )
-    return None
-
-
-def _redeploy(inputs: dict[str, Any]) -> Decision | None:
-    """REDEPLOY → E2E_VALIDATE / ROLLBACK：RD-1~RD-6。"""
-    gates = {
-        "RD-1": bool(inputs.get("approval_satisfied", True)),
-        "RD-2": bool(inputs.get("redeploy_log_present")),
-        "RD-3": bool(inputs.get("redeploy_applied")),
-        "RD-4": bool(inputs.get("service_healthy")),
-        "RD-5": bool(inputs.get("effective_verified")),
-        "RD-6": bool(inputs.get("effective_state_present")),
-    }
-    if not gates["RD-1"]:
-        return _blocked("BLOCKED_APPROVAL", inputs, gates, "高风险动作审批未通过")
-    if all(gates.values()):
-        return _decision(E2E_VALIDATE, ExitReason.EFFECTIVE_VERIFIED, gates, inputs)
-    if gates["RD-3"] and not gates["RD-5"]:
-        return _decision(
-            ROLLBACK,
-            ExitReason.VERIFY_FAILED,
-            gates,
-            inputs,
-            detail="三层生效验证未通过，回退到上一生效态",
-        )
-    if not gates["RD-4"] and all(v for k, v in gates.items() if k != "RD-4"):
-        # RD-4 断供分两态说破：AI 会话手工路径起服
-        # 不回写登记，is_running 恒假使本门停在 None——反复调会话它也补不了登记面，
-        # 循环了三批才定位到。停泊报人一次说破，不再烧 HANDOFF 循环。
-        # 只在「余门全真、独缺服务健康」的饥饿形态出手：余门有假＝回灌还没
-        # 做完，仍走 None 交 HANDOFF 干活（执行器起步、manual_required 人工
-        # 接管停泊都不受此门影响）。
-        if not inputs.get("serve_pid_present"):
-            return _blocked(
-                "BLOCKED_SERVICE_REGISTRATION_MISSING",
-                inputs,
-                gates,
-                "服务登记缺席（baseline/serve.pid 不在）：手工路径起服后必须回写"
-                "登记两件套——serve.pid（协调器可探活的进程号）与同目录 "
-                "service_lease.json（字段见 resources/service.py 的 _write_lease）。"
-                "推进门 RD-4 探活读的就是这份登记，登记缺席时反复交由 AI 会话也"
-                "补不了；回写后 resume 推进。",
-            )
-        return _blocked(
-            "BLOCKED_SERVICE_DOWN",
-            inputs,
-            gates,
-            "服务登记在案但进程探活失败（RD-4）：真服务问题，按现场处置"
-            "（重启后回写登记两件套），resume 推进。",
-        )
-    return None
-
-
-def _e2e_validate(inputs: dict[str, Any]) -> Decision | None:
-    """E2E_VALIDATE → DECIDE：EV-1~EV-5。本阶段只采集落盘，不做裁决。
-
-    EV-5 是三键合取（在场×schema×producer 新鲜）——producer 失配**不再判
-    BLOCKED**（:1119 分支收窄为 schema 专属），而是返回 None 停留本阶段：
-    规划器对 report.round_summary 按当前代码键控重派（done_by_current_code），
-    同轮重写轮摘要即盖新戳，下一 tick 重冻 EV-5 打开、再迁 DECIDE——自愈
-    而非报人。判据与 DECIDE 消费面（decision.collect 的 stale_producer_rounds）
-    同源（codeid.producer_matches_current），两套新鲜度契约由此合一（第五案）。
-    """
-    gates = {
-        "EV-1": bool(inputs.get("bench_lock_match")),
-        "EV-2": bool(inputs.get("round_golden_present")),
-        "EV-3": int(inputs.get("round_perf_rounds") or 0) >= MIN_PERF_ROUNDS,
-        "EV-4": bool(inputs.get("projection_report_present")),
-        "EV-5": bool(inputs.get("round_json_present"))
-        and bool(inputs.get("round_schema_ok"))
-        and bool(inputs.get("round_json_current_producer")),
-    }
-    if not gates["EV-1"] and inputs.get("bench_lock_match") is not None:
-        detail_suffix = (
-            "；差异：" + "，".join(inputs.get("bench_lock_mismatches") or [])
-            if inputs.get("bench_lock_mismatches")
-            else ""
-        )
-        return _blocked(
-            "BLOCKED_MEASUREMENT_MISMATCH",
-            inputs,
-            gates,
-            "复测口径与 baseline 不一致，禁止带偏差口径出数" + detail_suffix,
-        )
-    if all(gates.values()):
-        return _decision(DECIDE, ExitReason.MEASURED, gates, inputs)
-    # BLOCKED 收窄为 schema 专属：条件与旧 EV-5 定义（在场×schema）下的
-    # 「EV-5 关且件在场」逐字等价，而 producer 失配不再落此门——那不是产物
-    # 坏了（人无从修 schema），是产物旧了（阶段重派刷新即自愈，见函数 docstring）
-    if inputs.get("round_json_present") and not inputs.get("round_schema_ok"):
-        return _blocked(
-            "BLOCKED_ROUND_ARTIFACT",
-            inputs,
-            gates,
-            _with_field_errors(
-                "round-N.json 字段校验未通过", inputs, "round_schema_errors"
-            ),
-        )
-    if (
-        not gates["EV-4"]
-        and not inputs.get("projection_params_present")
-        # round-N.json 在场＝phase 其余步已全部跑完（轮摘要排在折算之后），
-        # 只差折算这一步——此前不拦：门禁不得抢在产出任务有机会被调度之前
-        # 判终态（第二维契约）——走完若干 tick 后停在这
-        and inputs.get("round_json_present")
-    ):
-        # 结构口修正：折算参数**双缺席**——run 级
-        # projection 段不在、盘上推算也不齐（op、freeze 两键、两侧 E2E 中位轮
-        # 件，必需五参任一缺）——handler 无从派发 report.projection，谓词恒
-        # None，阶段空转到停泊。与「参数在场而
-        # 报告不在」分开：后者是任务失败环，既有重试/失败上限接手；参数双缺席
-        # 是配置缺口，机器无从自愈。显式段补齐或盘上件补齐任一即出环（推算
-        # 兜底自动装配），不再是「只在 intent_json 补段」的单出口
-        return _blocked(
-            "BLOCKED_PROJECTION_PARAMS_MISSING",
-            inputs,
-            gates,
-            "折算报告的参数不在——run 级 projection 段缺、盘上推算也缺（op、"
-            "operator_baseline/operator_optimized、e2e_perf_baseline/e2e_perf_"
-            "optimized，任一不齐）：EV-4 无从满足而本阶段只会空转。在 runs 表"
-            " intent_json 补 projection 段（算子级结果来自调优阶段交接产物；路径"
-            "写绝对路径——脚本按编排进程 CWD 解析）后 resume，或补齐盘上缺件"
-            "（推算兜底自动装配）；若本轮确无算子级结果，按现场决定收口方式",
-        )
-    return None
-
-
-def _decide(inputs: dict[str, Any]) -> Decision | None:
-    """DECIDE → E_PRIME_REPROFILE / ROLLBACK / CLOSE：DE-1~DE-4。
-
-    verdict 由 ``decision.evaluate`` 计算（judge executor 注入），本谓词只做路由。
-    """
-    verdict = inputs.get("verdict_action")
-    directive = inputs.get("verdict_directive")
-    gates = {
-        "DE-1": verdict is not None,
-        "DE-2": bool(inputs.get("directive_executed", True)),
-        "DE-3": verdict is not None and verdict != "blocked",
-        # keep 物化门：directive 非 keep 时恒真（不拦），keep 时看树是否已转正
-        "DE-4": directive != "keep" or bool(inputs.get("keep_materialized")),
-    }
-    if verdict is None:
-        return None  # 判定尚未执行
-    if verdict == "blocked":
-        # 阻塞原因由判定给出：连续不可比给 BLOCKED_ENV（现场问题，理好后 resume），
-        # 产物不全给 BLOCKED_ROUND_ARTIFACT（补齐后重判）。缺省取后者，因为那是本
-        # 分支原先唯一的含义——两种原因的处置完全不同，一律报产物问题会把现场问题
-        # 指向错误的方向。
-        reason = inputs.get("verdict_blocked_reason")
-        if reason not in BLOCKED_REASONS:
-            reason = "BLOCKED_ROUND_ARTIFACT"
-        return _blocked(
-            str(reason),
-            inputs,
-            gates,
-            inputs.get("verdict_reason") or "判定返回 blocked，需按阻塞原因处置",
-        )
-    # 待回退：先走 ROLLBACK，回来后再按 verdict 路由
-    if directive == "rollback" and not inputs.get("rollback_done"):
-        return _decision(ROLLBACK, ExitReason.ROLLBACK_CONTINUE, gates, inputs)
-    # 待物化：keep 判定的树转正未毕。上界＝下一轮 freeze / op.baseline 脏树前置
-    # 之前、终局＝CLOSE 落账之前——两条路都要等 keep.execute 完成。返回 None
-    # 停在本阶段，规划器会派 keep.execute；物化失败时门恒关，按失败熔断停泊
-    if directive == "keep" and not inputs.get("keep_materialized"):
-        return None
-    if verdict.startswith("stop_") or verdict.startswith("rollback_then_stop"):
-        reason = verdict.replace("rollback_then_", "")
-        # 域接手（SB2 域接手②）只认**软收口类**：候选耗尽/无增益是「kernel 弧
-        # 走到头了」的判断，宏周期链还有域弧可走时就该续走；硬门（预算尽/
-        # 轮数上限/目标达标）不接手——**预算门高于任何建议**，达标是事实不是
-        # 建议，轮帽是用户拍过的上限。三者在域控制面（control_decision）有
-        # 各自的同款门，那里才是它们的裁判席
-        if reason in (ExitReason.STOP_EXHAUSTED, ExitReason.STOP_NO_GAIN):
-            handoff = _domain_handoff(
-                inputs,
-                gates,
-                site=f"kernel 弧 {reason} 收口",
-            )
-            if handoff is not None:
-                return handoff
-        return _decision(CLOSE, reason, gates, inputs)
-    # continue / rollback_then_continue → 下一轮重新采集
-    return _decision(
-        E_PRIME_REPROFILE,
-        ExitReason.KEEP_CONTINUE,
-        gates,
-        inputs,
-        detail="verdict=continue：下一轮基于当前生效态重测画像（热点分布已变）",
-    )
-
-
-def _rollback(inputs: dict[str, Any]) -> Decision | None:
-    """ROLLBACK → DECIDE：回退完成且复验通过；失败则 BLOCKED（不得进下一轮）。
-
-    RB-2 为假分两种，处置方向不同，文案分开（阻塞码同为
-    BLOCKED_ROLLBACK_FAILED——两者都卡在"复验没有通过"这一层，但下一步动作
-    不同）：观测不可得（① 的 unavailable 态——执行器以"已执行未复验"收口）
-    交人工观测，确认回退实现在跑后 resume；确定未过交人工比对回退目标与
-    实际运行的实现。
-    """
-    gates = {
-        "RB-1": bool(inputs.get("rollback_executed")),
-        "RB-2": bool(inputs.get("rollback_verified")),
-    }
-    if all(gates.values()):
-        return _decision(DECIDE, ExitReason.ROLLED_BACK, gates, inputs)
-    if inputs.get("rollback_executed") and not inputs.get("rollback_verified"):
-        if inputs.get("rollback_unavailable"):
-            note = str(inputs.get("rollback_unavailable_note") or "")
-            return _blocked(
-                "BLOCKED_ROLLBACK_FAILED",
-                inputs,
-                gates,
-                "回退已执行但复验观测不可得——"
-                + (f"（{note}）" if note else "")
-                + "需人工观测确认回退实现在跑后 resume（--unblock）",
-            )
-        return _blocked(
-            "BLOCKED_ROLLBACK_FAILED", inputs, gates, "回退后复验未通过，不得进入下一轮"
-        )
-    return None
-
-
 def _domain_handoff(
     inputs: dict[str, Any], gates: dict[str, bool], *, site: str
 ) -> Decision | None:
-    """域接手判定（G_PLAN 非算子瓶颈 / DECIDE 软收口类共用的改路由面）。
-
-    入：``inputs`` 冻结输入（含路由键——``domain_registry_active``/
-    ``domain_next_phase``，协调器在 G_PLAN/DECIDE 的 freeze 注入；登记表为
-    代码内置面、「注册不合法」形态在开发期断言已灭，``domain_registry_errors``
-    恒空仅保词表兼容）、``gates`` 调用方的门禁结果、``site`` 接手点语义。
+    """由登记表和当前宏周期的未访槽位决定是否转入下一域。
     出：改道决策（DOMAIN_HANDOFF）；``None``＝无域可接（调用方按原路径收口）。
 
     键语义：登记表空（全跳过/老 run）＝键不注入＝不接手，行为零变化；
@@ -1573,13 +746,6 @@ _HANDLERS = {
     BASELINE: _baseline,
     PROFILE: _profile,
     E_PRIME_REPROFILE: _e_prime_reprofile,
-    F_DISTILL: _f_distill,
-    G_PLAN: _g_plan,
-    OPERATOR_TUNING: _operator_tuning,
-    REDEPLOY: _redeploy,
-    E2E_VALIDATE: _e2e_validate,
-    DECIDE: _decide,
-    ROLLBACK: _rollback,
     DOMAIN_SERVING: _domain_phase,
     DOMAIN_QUANT: _domain_phase,
     DOMAIN_HYPERPARAM: _domain_phase,

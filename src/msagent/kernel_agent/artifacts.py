@@ -73,12 +73,12 @@ def inspect_output(context: KernelContext, result: dict | None = None) -> dict:
     best = claimed.get("best_proposal_id") if isinstance(claimed, dict) else None
     if best is not None and best not in ids:
         errors.append("best_proposal_id does not identify a readable proposal")
-    if context.brief["resource_grant"] is not None:
-        if positive and (len(proposals) != 1 or not proposals[0]["readable"]
-                         or proposals[0].get("kind") != "config_snapshot"):
+    # 租借（NPU）交付才要求整体快照；grant=null 的 CPU 夹具自测不声明 NPU
+    # 验证（testing.cpu_fixture 同一条判据），其交付形态不受快照纪律约束。
+    if context.brief["resource_grant"] is not None and positive:
+        if (len(proposals) != 1 or not proposals[0]["readable"]
+                or proposals[0].get("kind") != "config_snapshot"):
             errors.append("leased positive delivery requires exactly one loadable config_snapshot")
-        elif not positive:
-            warnings.append("upstream verify currently requires a leased snapshot even for negative status; framework fix required")
     iteration = result.get("iteration_log")
     if iteration:
         try:

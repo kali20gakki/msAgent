@@ -1,25 +1,4 @@
-"""3.5 验收条款的契约测试（盘顺文档「验收基线变化」三件套）。
-
-收敛批次（九态→四段）落地时立的三条验收基线，逐条写成机械契约——不靠纪律
-约定，靠测试红绿。三条的公共精神：**拒绝不是终审，是引导**——被门弹回的一
-方（agent 或人）必须能从拒绝文案里读到「下一步怎么做」；判断所依据的事实必
-须只有一个读法，两个读法迟早漂成两个口径。
-
-- **每道拒绝必须带「下一步怎么做」段**（``test_every_refusal_copy_carries_a_way_out``）：
-  扫 src 全部拒绝产出点（执行器 ``failed``、触发通道 ``_refusal``），断言文案
-  含指引用语。真机案号铺满这条的必要性：serial 25 两门互指成环、serial 26
-  读懂了拒绝却无处可去、115 0032 假话文案带零诊断——「说真话带出口」从纪律
-  升为契约。存量文案缺口按红名单逐条补齐（补文案，不进豁免清单）。
-- **schema 拒收必须报到字段级**（``test_schema_refusals_name_the_field``）：
-  五类产物校验函数各跑一遍「缺字段」最小 payload，断言报错点名字段
-  （``FieldError.field`` 与文案里的「字段 <名>」）。d0dfd86 的嵌套分组键定向
-  报错是真机换来的先例——agent 靠猜自纠烧的是整次调起。
-- **共享事实必须挂单点取数口**（``test_shared_facts_read_through_single_sources``）：
-  冻结一份「已单点化」清单（纪元、套件自爆码、审查词表、身份章/拒收回执），
-  断言每个名字在 src 里除定义文件外只以限定名（``om.``/``schema.``）出现——
-  第二个内联实现出现即红。真机 115 门槛两层同轮翻转、1.95 词表五处手抄四处
-  缺 redirect，都是两个读法的实测代价。
-"""
+"""现役执行器拒绝提示与产物字段错误的契约测试。"""
 
 from __future__ import annotations
 
@@ -73,15 +52,8 @@ WAY_OUT_MARKERS: tuple[str, ...] = (
 # 单点取数口清单：函数/常量名 → 定义文件（相对 SRC_ROOT，POSIX 形态）。
 # 在别处出现必须带模块限定（om./schema.），裸用法即「第二个实现」
 SINGLE_SOURCE_NAMES: dict[str, str] = {
-    "plan_epoch": "phases/op_machine.py",
-    "collect_args_signature": "phases/op_machine.py",
-    "suite_error_codes": "phases/op_machine.py",
-    "last_edit_refusal": "phases/op_machine.py",
-    "active_plan_refusal": "phases/op_machine.py",
-    "bench_failure_state": "phases/op_machine.py",
-    "prof_failure_state": "phases/op_machine.py",
-    "gate_failure_state": "phases/op_machine.py",
-    "CRITIC_VERDICT_VALUES": "state/schema.py",
+    "declared_goal_pct": "state/decision.py",
+    "decaying_keep_threshold_pct": "state/decision.py",
 }
 
 
@@ -171,68 +143,18 @@ def test_every_refusal_copy_carries_a_way_out():
 
 
 def test_schema_refusals_name_the_field():
-    """schema 拒收报到字段级——五类产物校验各验一遍缺字段报错。
-
-    ``FieldError.__str__`` 已带「字段 <名>」结构；本条立的是**普遍形态**：
-    无论哪类校验、无论缺哪个字段，报错都必须点名。报错只说「缺失」不说
-    「缺什么」的代价已实测（1.95 attempt 1 嵌套形态靠猜自纠烧一整轮）。
-    校验函数的返回形态不一致（baseline 为裸列表、其余为 (errors, warnings)），
-    按形态归一后断言。
-    """
+    """保留的基线与轮次校验须点名缺失字段。"""
     from msagent.tuner_orchestrator.state import schema
 
-    # 与 test_state_layer 的 _tuning_payload/_redeploy_payload 同形（tests 非包，
-    # 跨文件 import 不可行，此处自包含最小合规基座）
-    tuning = {
-        "round": 3,
-        "op": "demo_op",
-        "converged": True,
-        "build_failed": False,
-        "precision_pass": True,
-        "declared_negative": False,
-        "op_speedup_pct": 8.5,
-        "gain_threshold_pct": 0.0,
-        "critic_verdict": "approve",
-        "comparison": "round-3/tuning/demo_op/comparison.md",
-    }
-    redeploy = {
-        "round": 3,
-        "applied": True,
-        "effective_verified": True,
-        "source": "vllm-ascend",
-        "rollback_path": "git checkout -- ops/triton/bincount.py",
-        "commit": "c1",
-        "verification": {
-            "binary_mtime_ok": True,
-            "maps_path_ok": True,
-            "no_jit_fallback": True,
-        },
-    }
-    cases: list[tuple[str, str, dict[str, object], dict[str, object]]] = [
-        # (校验函数, 抽掉的字段, 最小合规基座, 额外 kwargs)
-        ("validate_tuning_result", "critic_verdict", tuning, {"round_no": 3}),
-        ("validate_tuning_result", "declared_negative", tuning, {"round_no": 3}),
-        ("validate_redeploy_result", "round", redeploy, {"round_no": 3}),
-        ("validate_baseline", "throughput_median", {"throughput_median": 1.0}, {}),
-        ("validate_hotspots", "candidates", {"round": 1, "candidates": []}, {}),
-        ("validate_round", "status", {"round": 3, "status": "active"}, {"round_no": 3}),
-    ]
-
-    missing: list[str] = []
-    for func_name, field, payload, extra in cases:
-        func = getattr(schema, func_name)
-        stripped = {k: v for k, v in payload.items() if k != field}
-        out = func(stripped, path="demo/artifact.json", **extra)
-        errors = out if isinstance(out, list) else out[0]
-        named = [e for e in errors if e.field == field and field in str(e)]
-        if not named:
-            missing.append(
-                f"{func_name}: 缺 {field!r} 的报错未点名字段——"
-                f"{[str(e) for e in errors][:3]}"
-            )
-    assert not missing, (
-        "schema 拒收未报到字段级（3.5 验收条款）：\n" + "\n".join(missing)
+    cases = (
+        (schema.validate_baseline, "throughput_median", {"throughput_median": 1.0}, {}),
+        (schema.validate_round, "status", {"round": 3, "status": "active"}, {"round_no": 3}),
     )
+    for validator, field, payload, extra in cases:
+        stripped = {key: value for key, value in payload.items() if key != field}
+        result = validator(stripped, path="demo/artifact.json", **extra)
+        errors = result if isinstance(result, list) else result[0]
+        assert any(error.field == field and field in str(error) for error in errors)
 
 
 def test_shared_facts_read_through_single_sources():

@@ -17,6 +17,7 @@ import pytest
 from msagent.tuner_orchestrator.domains import bench_spec
 from msagent.tuner_orchestrator.domains.brief import (
     DomainBriefSources,
+    LeaseGrant,
     build_domain_brief,
 )
 from msagent.tuner_orchestrator.domains.handoff import validate_domain_brief
@@ -54,7 +55,7 @@ def _resolved(**overrides: Any) -> dict[str, Any]:
 
 
 def _sources(run_dir: Path | str, **overrides: Any) -> DomainBriefSources:
-    """出：一份齐备的单源输入（提议型缺省；覆盖项直传）。"""
+    """出：一份齐备的单源输入（租借凭证恒在场；覆盖项直传）。"""
     defaults: dict[str, Any] = dict(
         run_dir=str(run_dir),
         slot="serving",
@@ -78,6 +79,9 @@ def _sources(run_dir: Path | str, **overrides: Any) -> DomainBriefSources:
         max_turns=80,
         code_id="ecf43482",
         host="115",
+        grant=LeaseGrant(
+            cards=(4, 5, 6, 7), service_ports=(8008,), lease_window_s=7200
+        ),
     )
     defaults.update(overrides)
     return DomainBriefSources(**defaults)

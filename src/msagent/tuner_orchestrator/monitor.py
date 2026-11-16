@@ -101,8 +101,6 @@ class PreludeFacts:
 
     baseline_median: float | None = None
     noise_band_pct: float | None = None
-    hotspots: list[dict[str, Any]] = field(default_factory=list)
-    hotspots_round: int | None = None
 
 
 @dataclass
@@ -136,11 +134,6 @@ class ProgressSnapshot:
         if p.baseline_median is not None:
             band = f" ±{p.noise_band_pct}%" if p.noise_band_pct is not None else ""
             lines.append(f"baseline: {p.baseline_median}{band}")
-        if p.hotspots:
-            top = ", ".join(
-                f"{h.get('name', '?')} {h.get('score_pct', '?')}%" for h in p.hotspots[:3]
-            )
-            lines.append(f"hotspots (r{p.hotspots_round}): {top}")
         k = self.kernel
         if k.workspace:
             flags = []
@@ -252,7 +245,6 @@ class RunMonitor:
         self._kernel: KernelFlow = KernelFlow()
         self._prelude: PreludeFacts = PreludeFacts()
         self._prelude_done = False
-        self._latest_round_no: int | None = None
         self._db_path = self.run_dir / "state" / "coordinator.db"
 
     # ------------------------------------------------------------ 事件层
@@ -328,8 +320,6 @@ class RunMonitor:
             )
         elif rtype == "kernel_result_materialized":
             self._kernel.delivered = dict(payload)
-        elif rtype == "kernel_impl_notice":
-            self._kernel = KernelFlow()
         elif rtype in ("agent_invoked", "agent_finished"):
             self._absorb_session(rtype, record, payload)
 
@@ -352,10 +342,7 @@ class RunMonitor:
     # ------------------------------------------------- kernel 工作区探测
 
     def _refresh_prelude(self) -> None:
-        """重探 PRELUDE 交付件：run 级 baseline 读数卡＋热点卡。
-
-        读产物不现采、缺席不臆造（与 handlers._latest_round_file 同纪律）：
-        两卡都在场且未变后停止重探（小文件整读无害，但省一次 stat 无谓面）。
+        """重探 PRELUDE 基线读数；读到有效摘要后停止重探。
         """
         if self._prelude_done:
             return
@@ -373,32 +360,8 @@ class RunMonitor:
                 if isinstance(band, (int, float)) and not isinstance(band, bool)
                 else None
             )
-        hotspots = self._latest_round_json("hotspots_neutral.json")
-        if hotspots is not None:
-            self._prelude.hotspots_round = self._latest_round_no
-            rows = hotspots.get("hotspots") or hotspots.get("top") or []
-            if isinstance(rows, list):
-                self._prelude.hotspots = [
-                    entry for entry in rows if isinstance(entry, dict)
-                ]
-        if (
-            self._prelude.baseline_median is not None
-            and self._prelude.hotspots
-        ):
+        if self._prelude.baseline_median is not None:
             self._prelude_done = True
-
-    def _latest_round_json(self, name: str) -> Any:
-        """出：round-N/<name> 最新在场者的解析内容；无＝None。"""
-        best: Path | None = None
-        best_round = -1
-        for candidate in self.run_dir.glob(f"round-*/{name}"):
-            digits = candidate.parent.name.rsplit("-", 1)
-            if len(digits) != 2 or not digits[1].isdigit() or not candidate.is_file():
-                continue
-            if int(digits[1]) > best_round:
-                best, best_round = candidate, int(digits[1])
-        self._latest_round_no = best_round if best is not None else None
-        return _load_json(best) if best is not None else None
 
     def _refresh_kernel_flow(self) -> None:
         """按当前 kernel 帧定位工作区，重探内环产物与 SDK trace。

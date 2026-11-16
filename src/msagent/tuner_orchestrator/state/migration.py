@@ -23,8 +23,9 @@
 
 S0 建基架、**S3f 落首个真实迁移**（热点中性文件升 run 级共享位，开发计划
 §S3f＋§4.2 迁移链版本表 v0）：FORMAT_VERSION 升 1。**S4a-5 落第二个**
-（phase.json 单层→双层补键，1112 档 §7）：FORMAT_VERSION 升 2。此后新迁移
-照此登记（版本连续、家法四条不变）。
+（phase.json 单层→双层补键，1112 档 §7）：FORMAT_VERSION 升 2。**S4b-8 落
+第三个**（phase.json 的 ATTRIBUTION 纪元词面 → 当前座位）：FORMAT_VERSION
+升 3。此后新迁移照此登记（版本连续、家法四条不变）。
 """
 
 from __future__ import annotations
@@ -53,7 +54,7 @@ __all__ = [
 
 # 当前盘面格式版本。**唯一升版方**：往 MIGRATIONS 登记新迁移并同步改此数
 # （版本数 = 迁移链长度；链上的迁移 version 从 0 起连续编号）。
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 
 MIGRATION_EVENT = "run_format_migrated"
 
@@ -280,14 +281,129 @@ def _migrate_phase_dual_layer(run_dir: Path) -> dict[str, Any]:
     }
 
 
-# 迁移链（S0 空链 → S3f 首行 → S4a-5 第二行）。此后新迁移在尾追加登记，
-# 版本连续：
+# v2→3 触碰面与冻结词表（S4b-8）：ATTRIBUTION 纪元词面 → 当前座位。旧
+# ATTRIBUTION 相位整体退役：其**判定座位**（等热点产物/判读选型）＝G_PLAN；
+# 两条宏边的**目标**按边换——OPERATOR_TUNING→ATTRIBUTION（换候选）＝F_DISTILL、
+# PROFILE→ATTRIBUTION（归因入口）＝E_PRIME_REPROFILE；域 reloop 边
+# （DOMAIN_*→PROFILE）＝E_PRIME_REPROFILE。词表是 v2 纪元冻结字面量（与
+# _PHASE_LAYERS_V1 同款纪律：state 层不 import phases，靠 tests/migration/
+# 的契约钉锁与活表一致）。
+_REKEY_WORD = {"ATTRIBUTION": "G_PLAN"}
+_REKEY_EDGE = {
+    ("OPERATOR_TUNING", "ATTRIBUTION"): "F_DISTILL",
+    ("PROFILE", "ATTRIBUTION"): "E_PRIME_REPROFILE",
+    ("DECIDE", "PROFILE"): "E_PRIME_REPROFILE",
+    ("DOMAIN_SERVING", "PROFILE"): "E_PRIME_REPROFILE",
+    ("DOMAIN_QUANT", "PROFILE"): "E_PRIME_REPROFILE",
+}
+# 新词的双层分解（outer, inner）与字母简写——迁移写侧与 to_dict 同形
+_REKEY_LAYERS = {
+    "G_PLAN": ("KERNEL", "G_PLAN"),
+    "F_DISTILL": ("KERNEL", "F_DISTILL"),
+    "E_PRIME_REPROFILE": ("KERNEL", "E_PRIME_REPROFILE"),
+}
+_REKEY_LETTER = {
+    "G_PLAN": "G",
+    "F_DISTILL": "F",
+    "E_PRIME_REPROFILE": "E′",
+}
+# v2 戳盘面顶层 phase 的合法词集＝v1 全词表 ∪ 换词目标（新代码直写的新 run
+# 不会停在 v2 戳，但防御面完整）
+_V2_PHASE_VOCAB = frozenset(_PHASE_LAYERS_V1) | frozenset(_REKEY_LAYERS)
+
+
+def _rekey_edge(frm: Any, to: Any) -> tuple[Any, Any]:
+    """出：换词后的 ``(from, to)``。to 侧先查边表（宏边目标），未命中再按
+    词表（座位换名）；from 侧按词表。当前词面不命中任何表、原样返回。"""
+    target = _REKEY_EDGE.get((frm, to))
+    if target is None:
+        target = _REKEY_WORD.get(to, to)
+    return (_REKEY_WORD.get(frm, frm), target)
+
+
+def _migrate_phase_word_rekey(run_dir: Path) -> dict[str, Any]:
+    """v2→3 变换（S4b-8）：``state/phase.json`` 的 ATTRIBUTION 纪元词面 →
+    当前座位。
+
+    顶层 ``phase``：ATTRIBUTION（判定座位）→ G_PLAN，``outer``/``inner``
+    双键按新词的分层分解同步重写；history 逐条按边翻译 ``from``/``to``，
+    被翻译一侧的 ``from_letter``/``to_letter`` 简写与 ``to`` 侧双键同步重写
+    （与写侧 to_dict 同形）。旧键全保留。
+
+    失败面响亮（家法 ④ 同族）：phase.json 非法 JSON／非对象 →
+    :class:`FormatStampError`——戳不前进、原件完好。``phase.json`` 缺席＝
+    合法输入（只落戳）。旧词不在场＝零动作零写（幂等：断点续跑第二遍、
+    新代码直写的新 run 重开，都不改一个字节）。
+    """
+    path = run_dir / _PHASE_JSON_REL
+    if not path.is_file():
+        return {"phase_json": False}
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise FormatStampError(f"phase.json 不可读：{path}（{exc}）") from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise FormatStampError(f"phase.json 非 JSON：{path}（{exc}）") from exc
+    if not isinstance(data, dict):
+        raise FormatStampError(
+            f"phase.json 非对象：{path}（实际为 {type(data).__name__}）"
+        )
+    phase = data.get("phase")
+    if not isinstance(phase, str) or phase not in _V2_PHASE_VOCAB:
+        raise FormatStampError(
+            f"phase.json 顶层 phase 不在 v2 词表：{path}（当前值 {phase!r}）"
+        )
+
+    rekeyed_phase = False
+    new_phase = _REKEY_WORD.get(data.get("phase"))
+    if new_phase is not None:
+        data["phase"] = new_phase
+        data["outer"], data["inner"] = _REKEY_LAYERS[new_phase]
+        rekeyed_phase = True
+
+    history_rekeyed = 0
+    history = data.get("history")
+    if isinstance(history, list):
+        for entry in history:
+            if not isinstance(entry, dict):
+                continue
+            frm, to = entry.get("from"), entry.get("to")
+            new_frm, new_to = _rekey_edge(frm, to)
+            if new_frm == frm and new_to == to:
+                continue
+            entry["from"] = new_frm
+            entry["to"] = new_to
+            if "from_letter" in entry and new_frm in _REKEY_LETTER:
+                entry["from_letter"] = _REKEY_LETTER[new_frm]
+            if "to_letter" in entry and new_to in _REKEY_LETTER:
+                entry["to_letter"] = _REKEY_LETTER[new_to]
+            layers = _REKEY_LAYERS.get(new_to)
+            if layers is not None and "outer" in entry:
+                entry["outer"], entry["inner"] = layers
+            history_rekeyed += 1
+
+    if not rekeyed_phase and not history_rekeyed:
+        return {"phase_json": True, "rekeyed": False}
+    atomic_write_json(path, data)
+    return {
+        "phase_json": True,
+        "rekeyed": True,
+        "phase": new_phase if rekeyed_phase else data.get("phase"),
+        "history_rekeyed": history_rekeyed,
+    }
+
+
+# 迁移链（S0 空链 → S3f 首行 → S4a-5 第二行 → S4b-8 第三行）。此后新迁移
+# 在尾追加登记，版本连续：
 #   MIGRATIONS = (
 #       FormatMigration(version=0, ..., transform=_migrate_hotspots_shared),
 #       FormatMigration(version=1, ..., transform=_migrate_phase_dual_layer),
-#       FormatMigration(version=2, name="<下一刀>", touches=(...), transform=...),
+#       FormatMigration(version=2, ..., transform=_migrate_phase_word_rekey),
+#       FormatMigration(version=3, name="<下一刀>", touches=(...), transform=...),
 #   )
-#   并 FORMAT_VERSION 升 3。
+#   并 FORMAT_VERSION 升 4。
 MIGRATIONS: tuple[FormatMigration, ...] = (
     FormatMigration(
         version=0,
@@ -300,6 +416,12 @@ MIGRATIONS: tuple[FormatMigration, ...] = (
         name="phase-dual-layer",
         touches=("state/phase.json",),
         transform=_migrate_phase_dual_layer,
+    ),
+    FormatMigration(
+        version=2,
+        name="phase-word-rekey",
+        touches=("state/phase.json",),
+        transform=_migrate_phase_word_rekey,
     ),
 )
 

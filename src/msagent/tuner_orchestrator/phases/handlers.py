@@ -21,38 +21,21 @@ P1 范围内只规划八个确定性阶段。归因与算子调优中的判断�
 from __future__ import annotations
 
 import json
-import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from msagent.tuner_orchestrator.phases import domain_machine as dm
 from msagent.tuner_orchestrator.phases import model as pm
-from msagent.tuner_orchestrator.state import envsnap
 from msagent.tuner_orchestrator.tasks.model import Task, make_task_id
 
 if TYPE_CHECKING:
     from msagent.tuner_orchestrator.state.store import StateStore
 
 __all__ = [
-    "HANDOFF_PHASES",
-    "MIXED_PHASES",
     "PlanContext",
-    "effective_projection_params",
     "plan_tasks",
 ]
-
-# 由 AI 会话承担判断、协调器不为其规划确定性任务的阶段。
-#
-# **OPERATOR_TUNING 不在此列**：它是混合通道——确定性动作（采集、精度、性能、
-# 停止准则、审查）由协调器按子状态机直派，判断类动作（机制选择、Bound 判定、
-# 写 patch）由 AI 提案。两者在同一阶段内交替，故它既要规划任务、也要调起会话。
-HANDOFF_PHASES: frozenset[str] = frozenset(
-    {pm.F_DISTILL, pm.G_PLAN, pm.REDEPLOY}
-)
-
-# 混合通道阶段：既规划确定性任务，也在判断类子状态调起会话。
-MIXED_PHASES: frozenset[str] = frozenset({pm.OPERATOR_TUNING})
 
 # 性能测试的轮数：5 轮——首轮弃为 warmup、4 轮入统计。
 # 中位数与 IQR/MAD 带都至少要三个样本，极小 N 下 MAD 会退化（多数轮同值时为 0）、
@@ -103,13 +86,10 @@ class PlanContext:
         self.code_since = code_since
         self._done: dict[str, int] | None = None
 
-    def store_skip_domains(self) -> frozenset[str] | None:
-        """出：本 run 的域 agent 跳过名单；键缺席（老 run）＝None＝全跳过
-        （行为与改造前一致）；在场＝名单集（空集＝全跑）。"""
+    def store_skip_domains(self) -> frozenset[str]:
+        """返回本 run 跳过的域名，缺省空集。"""
         raw = self.params.get("skip_domains")
-        if raw is None:
-            return None
-        if isinstance(raw, (list, tuple)):
+        if isinstance(raw, (list, tuple, set, frozenset)):
             return frozenset(str(name) for name in raw)
         return frozenset()
 
@@ -312,9 +292,7 @@ def plan_tasks(context: PlanContext) -> list[Task]:
     入：``context`` 规划上下文。
     出：待派发的任务列表；空列表表示本阶段无可派之事，交由出口谓词判断去留。
     """
-    if context.phase == pm.E_PRIME_REPROFILE and context.inputs.get(
-        "kernel_impl_agent"
-    ):
+    if context.phase == pm.E_PRIME_REPROFILE:
         return _kernel_agent_plan(context)
     handler = _HANDLERS.get(context.phase)
     if handler is None:
@@ -663,222 +641,6 @@ def _health_timeout(context: PlanContext) -> float:
     return max(900.0, min(3600.0, 2.0 * observed))
 
 
-def _operator_tuning(context: PlanContext) -> list[Task]:
-    """OPERATOR_TUNING：按子状态派确定性任务；判断类子状态不派，交提案。
-
-    **混合通道的分界就在这个函数里**：能派出任务的子状态是确定性的（采集、精度、
-    性能、停止准则、审查），派不出的是判断类的（Bound 判定、机制选择与写 patch）——
-    后者返回空列表，由协调器调起会话去提案。
-
-    派不出任务**不等于本阶段无事可做**，故不能让空转计数把它判成停滞；协调器据
-    ``MIXED_PHASES`` 区分这两种空。
-
-    所有任务的参数都取自产物：选中候选来自 ``hotspots.json``，采集参数与精度命令来自
-    ``plan.json``（由 ``op.plan`` 提案落盘）。**不从 run 级参数取**——那一层没有产出方，
-    E2E_VALIDATE 的五个判定字段就是栽在这上面。
-    """
-    from msagent.tuner_orchestrator.phases import op_machine as om
-
-    # 回传产物在盘：三态分派。终稿（schema 过且 converged=true）→ 零派发，OT
-    # 门禁据此判定收口——这条让混合通道与人工交接向下兼容：停在本阶段等人工
-    # 接管的既有 run，拉到新代码后行为不变。schema 拒收 → 同样零派发：agent
-    # 产物错误的正确出口是 handoff 反馈环自纠，不掺新任务进来混跑。
-    # **converged=false 的中间态结论 → 照常按子状态派发**（合格交卷反成
-    # 死锁源的形态）——此前 present 即零派发，与出口谓词
-    # （converged=false 判"仍在迭代"不放行）两头夹死：零任务+不迁移，每 tick
-    # 只能空调起 agent，口径重置后的流水（基线→采集→……）永远走不动。
-    # 据实写 converged=false 是正确交卷，堵死它的不是它自己，是这里
-    if context.inputs.get("tuning_result_present") and (
-        context.inputs.get("tuning_result_schema_ok") is False
-        or context.inputs.get("op_converged") is True
-    ):
-        return []
-
-    selected = context.inputs.get("op_selected") or {}
-    op = str(selected.get("op") or "")
-    if not op:
-        return []  # 没有选中候选：由 OT 门禁判，不在此处造任务
-
-    state = str(context.inputs.get("op_state") or om.OP_BASELINE)
-    edit_round = int(context.inputs.get("op_edit_round") or 1)
-    plan = context.inputs.get("op_plan") or {}
-    base = {"op": op, "round_no": context.round_no}
-
-    if state == om.OP_BASELINE:
-        # 机器段两锚点同段（①③收敛）：基线（op.baseline）与采集（op.msopprof）
-        # 都在本分支派。判定节（``om._op_baseline``）四门全过才放行进会话段，
-        # 派发面按「哪个锚点缺派哪个」分岔——完成判据与判定同一组键（freeze
-        # 落、白名单放行），不在此另立一套
-        # ``done("op.baseline")`` 之外还有第二道门：**基线口径与当前提案脱节时重测**。
-        # 提案换了基准命令、读数字段或收益方向后，旧基线对后续每一步都是错的量尺
-        # ——拿吞吐当耗时判收益，符号整个颠倒，而每一步都不报错。``done()`` 只记
-        # "派过且成功过"，不知道那份成功量的是什么口径；口径记录在 scope.json，
-        # ``op_baseline_stale`` 由协调器逐 tick 比对 plan 与 scope 得出。
-        #
-        # 第三道门：**盘上没有基线读数时也重派**。``op_baseline_result`` 是
-        # ``baseline/`` 里最新一份结果文件的路径（无则键缺席）；stale 只比 plan
-        # 与 scope 的口径四件套，看不见"读数文件还在不在"。旧口径的量尺被下架
-        # （归档或误删）而 scope 还在且口径一致时，前两道门都放行——机器停在
-        # OP_BASELINE 空等一个永远不会来的迁移，而谁都不报错。
-        # **基准命令未提案时不派基线**，与采集同一条规则：参数由提案给的动作，
-        # 参数没到就不该派——派了也只是把同一个必然失败重复到失败上限：
-        # 进 OPERATOR_TUNING 后 op.baseline 连失败 4 次然后阻塞，而那 4 次全都
-        # 不可能成功——agent 根本还没被调起提 op.plan。
-        #
-        # 判断本身在 ``om.pending_proposal``：**提示词渲染"你现在该提什么"读的是
-        # 同一个函数**。此前这里拦住了而提示词没说在等什么，于是 agent 取了一遍
-        # state 就收手——两边各自等对方，而谁都不报错。edit_refusal 是门判断用不
-        # 上的事实（有拒收也照样要调 agent），但必填键保证没人能漏传——漏传＝
-        # 提示词侧退回无条件「等 op.edit」（死环点）
-        if (
-            om.pending_proposal(
-                context.inputs,
-                edit_refusal=om.last_edit_refusal(
-                    context.store,
-                    phase=context.phase,
-                    round_no=context.round_no,
-                ),
-            )
-            is not None
-        ):
-            return []  # 规划不出 → 混合通道据此调起 agent 提 op.plan
-        if (
-            context.done("op.baseline")
-            and not context.inputs.get("op_baseline_stale")
-            and context.inputs.get("op_baseline_result")
-        ):
-            # —— 采集锚点（原 OP_PROFILE 派发并入）。重试门只数这份代码判定的
-            # 成功：旧代码把"退 0 无 CSV"记成功又被复用三次，四行存量永远顶死
-            # 上限为 2 的门——修复装上后一次都派不出去
-            attempts = context.count_since_code("op.msopprof")
-            if attempts > int(context.inputs.get("op_profile_retries") or 0):
-                return []
-            # msopprof 采的是服务进程的算子数据，服务不在就没有可采的对象
-            restart = _ensure_service(context)
-            if restart is not None:
-                return [restart]
-            return [
-                context.task(
-                    "op.msopprof",
-                    {
-                        **base,
-                        "args": plan["msopprof_args"],
-                        "mode": plan.get("mode"),
-                        # 采集身份章：冻结侧同一份（``om.prof_failure_state``
-                        # 算出、经 ``_OP_PLANNER_KEYS`` 白名单到派发层）——失败行按
-                        # 它归连败账，改 msopprof_args 重提即换章清账。执行器不消费
-                        # 它，纯审计键
-                        "prof_gauge": context.inputs.get("op_prof_gauge"),
-                        # 基线与采集共用同一组执行约束：工作目录与可见卡不能只在
-                        # 一条路径上设——漏的那条正是不会被注意到的那条
-                        "cwd": plan.get("work_dir") or _repo_root(context),
-                        "npu_devices": _npu_devices(context),
-                    },
-                    resources=["npu"],
-                )
-            ]
-        # 基准命令打在推理服务上，服务不在时它只会以"命令失败"收场——先确保存活
-        restart = _ensure_service(context)
-        if restart is not None:
-            return [restart]
-        return [
-            context.task(
-                "op.baseline",
-                {
-                    **base,
-                    "shapes_topn": selected.get("shapes_topn"),
-                    "dsl": selected.get("dsl"),
-                    "source_path": selected.get("source_path"),
-                    # 芯片代际：配置解析出的优先，没配时用提案给的。**型号串推不出
-                    # 代际**，故两边都没有时由执行器拦住，不猜一个填进档案
-                    "soc": (context.resolved or {}).get("soc") or plan.get("soc"),
-                    # 基准命令与耗时读法由提案给（harness 是项目特有的），执行权在
-                    # 控制面。result_saver 只记录不测量，故这几项缺了就建不了基线
-                    "benchmark_command": plan.get("benchmark_command"),
-                    # 对齐命令：随基准口径一并派给基线任务、冻进
-                    # scope——kernel/C++ 轮的对齐门从 scope 读回这一份（换它＝
-                    # 换口径，协调器的基线口径过期检查含此键）
-                    "align_command": plan.get("align_command"),
-                    # 生效门两键：生效判据与编译目标，随口径冻进
-                    # scope——探针与重建环从 scope 读回（换它们＝换口径，过期
-                    # 检查含两键）
-                    "compile_target": plan.get("compile_target"),
-                    "effectiveness": plan.get("effectiveness"),
-                    # 量具身份章：冻结侧同一份（``om.bench_failure_state``
-                    # 算出、经 ``_OP_PLANNER_KEYS`` 白名单到派发层）——失败行按
-                    # 它归连败账，修量具文件或换 plan 即换章清账。执行器不消费
-                    # 它，纯审计键
-                    "bench_gauge": context.inputs.get("op_bench_gauge"),
-                    "timing_regex": plan.get("timing_regex"),
-                    "timing_json_field": plan.get("timing_json_field"),
-                    # 收益方向随口径一起派：耗时类（lower）是缺省，吞吐/带宽类必须
-                    # higher——执行器词表外拒收，落进 scope 后整场收益按它定符号
-                    "timing_direction": plan.get("timing_direction"),
-                    "timing_method": plan.get("timing_method"),
-                    "mode": plan.get("mode"),
-                    # 工程命令要在工程目录里跑：相对路径的测试与 harness 在控制面的
-                    # 工作目录里找不到文件，而那表现为"命令失败"而非"目录不对"。
-                    # 缺省取解析出的工程仓根——**那是产出方给的事实，比让提案复述可靠**
-                    "cwd": plan.get("work_dir") or _repo_root(context),
-                    # 本 run 分到哪几张卡由配置解析给出。共享机上不传它等于让命令
-                    # 自己挑卡，而挑到的可能是别人正在用的那张
-                    "npu_devices": _npu_devices(context),
-                },
-                resources=["npu", "worktree"],
-            )
-        ]
-
-    if state == om.CANDIDATE_EDIT:
-        # 会话主循环段（③）：改-测循环一场内完成（改工程树 → run_test 测 → 自判
-        # → op.edit 提交），机器在此无确定性任务可派——测量经会话的 run_test 工具
-        # 触发（thin-trigger），Bound 判读经 ⑥a 会话工具，机器只等提交物
-        return []
-
-    if state == om.CRITIC_GATE:
-        # 对比报告先于审查（原 OP_REVIEW 的 delta 段随④并入，stop_eval 机器复跑
-        # 退役——停止判定归 agent 自判）：critic 审的是 diff 与读数的对账
-        # （OT-8），comparison.md 是它的契约输入。对比键控在它量的那两份
-        # result 上：``after_result`` 路径内嵌编辑轮次与时间戳，翻轮或同轮重测
-        # 都会换文件，旧记录对不上即重出。多轮编辑是 MAX_EDIT_ROUNDS 的
-        # 主路径（帽缺省不设、设整数才兜）——不键控的话第二轮起机器会拿着
-        # 第一轮的 comparison 直接判。
-        # 迁移口径下 ``after_result`` 可指向 redirect 前
-        # 轮的路径：路径内嵌的是**迁移轮**号与时间戳，键控跟着实测文件走——
-        # 同一轮重测落新文件即换路径改键，该论证在迁移下仍真
-        baseline_result = context.inputs.get("op_baseline_result")
-        after_result = context.inputs.get("op_after_result")
-        delta_done = context.done_with(
-            "op.delta_report",
-            {"baseline_result": baseline_result, "after_result": after_result},
-        )
-        if not delta_done:
-            if baseline_result and after_result:
-                return [
-                    context.task(
-                        "op.delta_report",
-                        {
-                            **base,
-                            "baseline_result": baseline_result,
-                            "after_result": after_result,
-                        },
-                    )
-                ]
-            return []  # 两份 result 还没齐：等，不造（读数由会话 run_test 落）
-        if not (
-            context.done_with(
-                # critic 的结论属于某一轮的 comparison——翻轮后旧 verdict 不顶门，重审
-                "op.critic", {"edit_round": edit_round}
-            )
-            # 记录之外还要产物在：critic.json 损坏时记录对不上账，只认记录会让
-            # 转移门（critic_present 键控）等重审、这里不派——两头互等死锁
-            and context.inputs.get("op_critic_present")
-        ):
-            return [context.task("op.critic", {**base, "edit_round": edit_round})]
-        return []
-
-    return []
-
-
 def _golden_round_no(name: str) -> int:
     """入：``golden.r{N}.json`` 形态的清单文件名。出：序号 N（解析失败垫大值排尾）。"""
     try:
@@ -912,673 +674,6 @@ def _golden_indexes(run_dir: Path, scope: str) -> list[str]:
     return [f"{scope}/e2e/accuracy/{name}" for name in names]
 
 
-# 折算报告 E2E 侧的吞吐键族：与消费脚本 e2e_projection_report.py 的 safe_get
-# 回退序列同一份（规范键在前、旧 vllm bench 键与裸 throughput 兜后）。两处各写
-# 一份会漂成「推算验过的键、脚本不认」
-_E2E_THROUGHPUT_KEYS = (
-    "output_throughput",
-    "total_token_throughput",
-    "request_throughput",
-    "throughput",
-)
-
-
-def _e2e_perf_value(data: dict | None) -> float | None:
-    """入：``data`` 一份 E2E 归一化件的内容。出：吞吐键族命中的数值；无则 None。"""
-    if not isinstance(data, dict):
-        return None
-    for key in _E2E_THROUGHPUT_KEYS:
-        value = data.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return float(value)
-    return None
-
-
-def _e2e_perf_median_file(scope_dir: Any) -> Path | None:
-    """入：``scope_dir`` 范围目录（``baseline`` 或 ``round-N``）。
-    出：该范围 E2E 压测归一化件中的**中位轮**那一份；无可选中位的吞吐件时
-    为 None。
-
-    选件原则（判读注记一）：与判定库同口径的中位面、**机器不裁量哪轮干净**。
-    判定库的中位数（perf_summary → baseline.json / round-N.json 的
-    throughput_median）由本目录全部 r{N}.json 的吞吐取 ``median`` 算出——折算
-    报告引用的必须是那个数的**源件**，否则报告与判定各报一个数（27B 实测：
-    基线三轮 4.71/32.89/68.11 离散 192.78%，选 r3「干净水位」＝替 comparable
-    门与 needs_review 路由做了基线重建的越权裁量）。文件集与 ``bench.aggregate``
-    同一 glob、按值排序取下中位（奇数轮恰＝统计中位；偶数轮取确定性的下中位），
-    并列时保持文件名序——确定性规则，不构成对量具质量的判断。
-
-    不选 ``perf_summary.json``：它只有中位数没有逐轮延迟键，TTFT 硬门整面永远
-    报「未知」——「键缺不判推算失败」（判读注记二）的前提是件里通常有那些键。
-    ``bench.perf`` 落的 r{N}.json 才是键全的归一化件。
-    """
-    perf_dir = Path(scope_dir) / "e2e" / "perf"
-    try:
-        files = [p for p in sorted(perf_dir.glob("*.json")) if p.stat().st_size > 0]
-    except OSError:
-        return None
-    valued: list[tuple[float, Path]] = []
-    for path in files:
-        value = _e2e_perf_value(_json_or_none(path))
-        if value is not None:
-            valued.append((value, path))
-    if not valued:
-        return None
-    valued.sort(key=lambda item: item[0])
-    return valued[(len(valued) - 1) // 2][1]
-
-
-def _result_has_timing(path: Any) -> bool:
-    """入：``path`` 算子级 result 件路径。出：脚本消费键 ``kernel_avg_us``
-    是否真在件内。
-
-    键面校验的必需/可选分界（判读注记二修正后）：E2E 侧吞吐键＝必需（折算
-    报告存在的理由），TTFT/TPOT＝可选（缺了脚本如实报「性能判定：未知」，
-    不拦链路——盘上件不会改，判失败就成永远出不去的 BLOCKED）；算子侧
-    ``kernel_avg_us`` 沿移交单原口径＝必需（speedup 一栏的唯一数据源，件在
-    而键不在＝无效计时件）。校验不过按该参推算失败计，不带残缺半套派报告。
-    """
-    data = _json_or_none(Path(path))
-    return isinstance(data, dict) and data.get("kernel_avg_us") is not None
-
-
-def _selected_op(run_dir: Any, round_no: int) -> str:
-    """入：``run_dir`` run 根目录、``round_no`` 轮号。出：本轮 hotspots.json 的
-    selected 候选算子名；selected 缺席而保底回桌已把候选改写成护送态
-    （qualified_pending_review）时跟到护送候选；两者皆无时为空串。
-
-    折算参数推算与算子级 MFU 链派发（缺口 C）共用同一取数——两处各读一份
-    会在候选口径上漂移（推算说算子是 A、MFU 过滤按 B，报告里两行数字说的
-    就不是同一个算子）。
-
-    护送态跟随：保底回桌把 selected 改写成 qualified_pending_review（防
-    归因把送审候选当活候选再调一轮），但「本轮调优的算子」这一口径要跟着
-    候选走完 E2E 终审——只认 selected 的读取面凑不齐护送流的折算五参。
-    两态并存取 selected（活选先于送审的确定性次序，不按池内先后）。
-    协调器 ``_op_facts`` 仍只认 selected 是**有意的口径分野**：那侧喂
-    子状态机迭代控制（护送后本轮已无活选，空串才是对的），本侧喂终审
-    报告取数（候选是谁就报谁）；G_PLAN 重选池的非活判定（predicates
-    侧把护送态计入不可选）是第三套读取面，各守各的口径。
-    """
-    hotspots = (
-        _json_or_none(Path(run_dir) / f"round-{round_no}" / "hotspots.json") or {}
-    )
-    for status in ("selected", "qualified_pending_review"):
-        selected = next(
-            (
-                c
-                for c in (hotspots.get("candidates") or [])
-                if isinstance(c, dict) and c.get("status") == status
-            ),
-            None,
-        )
-        if selected is not None:
-            return str(selected.get("op") or "")
-    return ""
-
-
-def _derive_projection_params(run_dir: Any, round_no: int) -> dict[str, Any] | None:
-    """入：``run_dir`` run 根目录、``round_no`` 轮号。出：推算兜底的折算五参＋
-    可选 MFU 两参；必需五参任一不齐＝None——不带残缺半套出去，半套参数派出的
-    报告比没有报告更误导。
-
-    五参全是盘上事实：
-
-    - ``op``＝本轮 hotspots.json 的 selected 候选，selected 缺席时跟到
-      护送态候选（``_selected_op`` 共享取数；保底回桌改写状态后终审报告
-      仍须认得本轮算子）；
-    - 算子级两件＝freeze 键 ``op_baseline_result`` / ``op_after_result`` 现值
-      ——经 ``om.freeze_op_inputs`` 现算（OT 冻结的同一取数口，含 redirect
-      迁移轮路径；勿重读 events.jsonl，判读注记四）。``edit_round`` 取
-      state/op-r{N}.json（协调器 ``_read_op_state`` 同一文件、同一缺省）；
-    - E2E 两件＝两侧范围的中位轮归一化件（``_e2e_perf_median_file``）。
-
-    可选两件＝round-N/e2e/ 下的算子级 MFU 聚合产物（``profile.op_mfu``
-    两侧落账）：在场才带上——不在场走脚本自己的缺行降级（报告模板里 MFU 行
-    判 dict 非空），不带占位值把「没量」伪装成「量了没值」。缺席属常态而非
-    错误：``e2e_mfu`` 被关、零样本（采集侧未开 FLOPs 打点）、无 selected 候选
-    都会走到这里。
-
-    run_dir 先 resolve：freeze 存的是 run 相对路径（以 CWD 相对路径起 run
-    的形态），推算产出须是绝对路径——消费脚本按编排
-    进程 CWD 解析，相对路径在哪个目录起就解析到哪。
-    """
-    from msagent.tuner_orchestrator.phases import op_machine as om
-
-    base = Path(run_dir).resolve()
-    round_dir = base / f"round-{round_no}"
-    op = _selected_op(base, round_no)
-    if not op:
-        return None
-    state = _json_or_none(base / "state" / f"op-r{round_no}.json") or {}
-    edit_round = state.get("edit_round")
-    if not isinstance(edit_round, int) or isinstance(edit_round, bool):
-        edit_round = 1
-    facts = om.freeze_op_inputs(
-        round_dir / "tuning" / op,
-        op_state=str(state.get("op_state") or om.OP_BASELINE),
-        edit_round=edit_round,
-    )
-    operator_baseline = facts.get("op_baseline_result")
-    operator_optimized = facts.get("op_after_result")
-    e2e_baseline = _e2e_perf_median_file(base / "baseline")
-    e2e_optimized = _e2e_perf_median_file(round_dir)
-    if not (
-        operator_baseline
-        and _result_has_timing(operator_baseline)
-        and operator_optimized
-        and _result_has_timing(operator_optimized)
-        and e2e_baseline is not None
-        and e2e_optimized is not None
-    ):
-        return None
-    derived: dict[str, Any] = {
-        "op": op,
-        "operator_baseline": str(Path(operator_baseline).resolve()),
-        "operator_optimized": str(Path(operator_optimized).resolve()),
-        "e2e_perf_baseline": str(e2e_baseline.resolve()),
-        "e2e_perf_optimized": str(e2e_optimized.resolve()),
-    }
-    for key in ("op_mfu_baseline", "op_mfu_optimized"):
-        mfu_path = round_dir / "e2e" / f"{key}.json"
-        if mfu_path.is_file():
-            derived[key] = str(mfu_path.resolve())
-    return derived
-
-
-def effective_projection_params(
-    params: dict[str, Any], run_dir: Any, round_no: int
-) -> dict[str, Any] | None:
-    """入：``params`` run 级参数、``run_dir`` run 根目录、``round_no`` 轮号。
-    出：折算报告的有效参数——run 级 ``projection`` 显式段**原样优先**（人工
-    口径压过机器推算；其中的相对路径也是人自己签的字，不代改），缺席时从
-    盘上事实推算兜底（``_derive_projection_params``）；两者皆无＝None。
-
-    判据面（``projection_params_present``）与派发面（report.projection 的
-    任务参数）共本函数单源——一个字段两套契约即两处各写一份推算，会漂成
-    「判据说参数在、派发面派不出」而不一致不报错。显式段不做
-    键校验：缺键走执行器契约门（ERROR_CONTRACT 失败环），那是「参数在场而
-    报告不在」的既有两态语义，不得并进「参数缺失」态。
-    """
-    explicit = params.get("projection")
-    if isinstance(explicit, dict) and explicit:
-        return dict(explicit)
-    return _derive_projection_params(run_dir, round_no)
-
-
-def _e2e_validate(context: PlanContext) -> list[Task]:
-    """E2E_VALIDATE：同口径复测 → 汇总 → 精度比对 → 算子级 MFU 链 → 折算报告 → 轮次摘要。
-
-    轮次摘要必须最后组装：它要汇总前面全部结果，且它就是判定阶段的唯一输入。
-
-    **各项结论一律取自前序任务的指标或冻结输入，不从 run 级参数取。** 判定字段
-    （精度是否通过、服务是否稳定、口径是否可比）都有确定的产出方：精度来自
-    ``report.golden_compare``、服务稳定性来自各轮 ``bench.perf``、口径一致性来自
-    冻结输入的逐字段比对。从 run 级参数读等于让它们恒为缺省值，而缺省值会静默
-    决定裁决。
-    """
-    resolved = context.resolved
-    bench_params = {"resolved": resolved, "scope": context.round_no}
-    run_dir = context.store.run_dir
-
-    # 环境快照先于复测，与基线侧同期同口径——它是"这一轮的数字能不能与基线比"的
-    # 唯一依据。顺序错了（采在复测之后）会把复测本身造成的升温算进差异里。
-    if not context.done("env.snapshot"):
-        return [
-            context.task(
-                "env.snapshot",
-                {"scope": f"round-{context.round_no}", "phase": "before"},
-            )
-        ]
-
-    perf_done = context.count("bench.perf")
-    if perf_done < PERF_ROUNDS:
-        return [
-            context.task(
-                "bench.perf",
-                {**bench_params, "repeat": perf_done + 1},
-                resources=["service"],
-            )
-        ]
-    if not context.done_by_current_code("bench.aggregate"):
-        return [context.task("bench.aggregate", {"scope": context.round_no})]
-
-    # 精度比对：基线侧有 golden 清单才做（无 golden 数据集时基线侧也没跑，
-    # 两侧对称）。本轮侧的清单由 bench.golden 落在同构位置。
-    # **已知边界（盘点缺口 D，降级标注非实现）**：无 golden 时精度比对整体跳过
-    # ——skill 的 loss 级退路（loss diff≤1%＋温度 0 稳定性）未机器化，本段没有
-    # 任何兜底实现，无 golden 的 run 在此精度面整体裸奔。这是已知边界而非静默
-    # 缺陷；loss 级范式若要机器化是将来独立的活（skill 文本对应段有同款标注）。
-    baseline_goldens = _golden_indexes(run_dir, "baseline")
-    if baseline_goldens:
-        baseline_abs = [str(run_dir / rel) for rel in baseline_goldens]
-        floor_mode = len(baseline_goldens) >= 2
-        dataset = context.params.get("custom_dataset_path")
-        round_scope = f"round-{context.round_no}"
-        golden_done = context.count("bench.golden")
-        if dataset and golden_done < 1:
-            return [
-                context.task(
-                    "bench.golden",
-                    {
-                        **bench_params,
-                        "custom_dataset_path": dataset,
-                        "repeat": golden_done + 1,
-                    },
-                    resources=["service"],
-                )
-            ]
-        # 低于底座的自动复测（关联项 3 处置 (a)，已呈用户可否决）：底座模式下判负
-        # 且本轮只有一份采样时，再采一份——两份 optimized 在判读端配对全集取
-        # 中位数，仍低于底座才判否。单基线（单配对模式）不触发：没有底座可低于，
-        # 判定语义照旧。恰复测一次：golden_done==1 把门焊死。
-        round_goldens = _golden_indexes(run_dir, round_scope)
-        if (
-            dataset
-            and floor_mode
-            and golden_done == 1
-            and round_goldens
-            and context.done_with(
-                "report.golden_compare",
-                {
-                    "baseline": baseline_abs,
-                    "optimized": [str(run_dir / rel) for rel in round_goldens],
-                },
-            )
-            and context.metric("report.golden_compare", "precision_pass") is False
-        ):
-            return [
-                context.task(
-                    "bench.golden",
-                    {
-                        **bench_params,
-                        "custom_dataset_path": dataset,
-                        "repeat": 2,
-                    },
-                    resources=["service"],
-                )
-            ]
-        # 成功记录按当前比对集键控（done_with）：复测后采样集从一份变两份，旧比对
-        # 行顶不住新集的派发门——精度结论必须属于当前这份产物集。
-        optimized = [str(run_dir / rel) for rel in round_goldens] or None
-        if not (
-            context.done_by_current_code("report.golden_compare")
-            and context.done_with(
-                "report.golden_compare",
-                {"baseline": baseline_abs, "optimized": optimized},
-            )
-        ):
-            return [
-                context.task(
-                    "report.golden_compare",
-                    {
-                        "round_no": context.round_no,
-                        "baseline": baseline_abs,
-                        "optimized": optimized,
-                    },
-                )
-            ]
-
-    # 算子级 MFU 链：候选态复采→逐 rank 解析→两侧聚合，产物喂
-    # report.projection 的 --op-mfu 两参——须在折算报告之前走完。空列表＝
-    # 链走完或被关（缺行是 skill 模板自己的可选行形态，不挡其余链）
-    mfu_tasks = _e2e_mfu_tasks(context)
-    if mfu_tasks:
-        return mfu_tasks
-
-    if not context.done_by_current_code("report.projection"):
-        # 显式段优先、盘上推算兜底：两消费面共 effective_
-        # projection_params 单源，判据面的 projection_params_present 与此处
-        # 派出的任务参数不可能各说各话
-        projection_params = effective_projection_params(
-            context.params, run_dir, context.round_no
-        )
-        if projection_params is not None:
-            return [
-                context.task(
-                    "report.projection",
-                    {"round_no": context.round_no, **projection_params},
-                )
-            ]
-        # 双缺席：显式段不在、盘上推算也不齐（必需五参
-        # 任一缺）——本步无从派发，EV-4 谓词据 projection_params_present 转
-        # BLOCKED_PROJECTION_PARAMS_MISSING 报人而非静默空转到停泊
-
-    if not context.done_by_current_code("report.round_summary"):
-        comparability = _comparability(context)
-        return [
-            context.task(
-                "report.round_summary",
-                {
-                    "round_no": context.round_no,
-                    "resolved": resolved,
-                    # 剩余候选数来自本轮候选池（冻结输入按 hotspots.json 算出），
-                    # 不从 run 级参数取——取不到时写 0 会立刻触发"候选耗尽"停止
-                    "candidates_remaining": _candidates_remaining(context),
-                    # 精度结论由精度比对任务算出
-                    "precision_pass": context.metric(
-                        "report.golden_compare", "precision_pass"
-                    ),
-                    "service_stable": _service_stable(context),
-                    # 口径一致性 = 压测参数逐字段一致（EV-1 同源）**且**环境未显著漂移
-                    "comparable": comparability.comparable,
-                    "comparable_reasons": comparability.reasons,
-                    "comparable_unknown": comparability.unknown,
-                },
-            )
-        ]
-    return []
-
-
-def _comparability(context: PlanContext) -> envsnap.EnvComparison:
-    """入：``context`` 规划上下文。出：本轮的可比性结论。
-
-    三项合一：压测参数逐字段一致（``bench_lock_match``，EV-1 同源）、环境未显著
-    漂移（基线/本轮两份快照逐项比，容差可配 ④）、基线够新（年龄门 ④，缺省
-    48h）。任一不满足即不可比。
-
-    **分开记原因**：读的人要知道"为什么不可比"才能处置——参数不符是配置问题（改
-    回去重测），环境漂移是现场问题（等环境恢复或换时段重测），基线太老是时效问题
-    （重测基线），只给一个 false 谁都没法处理。基线新鲜度排 reasons 首位：它是
-    另两项的前提——快照比对说"环境没怎么变"的前提是"比的是不久前的基线"。
-
-    ``unknown`` 一并带出：缺快照时本函数不判不可比（老 run 没有快照），但"这次
-    没真查"必须出现在产物里，否则"可比"这个结论会在从未校验的情况下被当成已
-    校验。年龄门同款纪律：量不到基线的测量时间就不拦——不用猜的时间拦人。
-    """
-    run_dir = context.store.run_dir
-    result = envsnap.compare(
-        _json_or_none(envsnap.snapshot_path(run_dir, "baseline")),
-        _json_or_none(envsnap.snapshot_path(run_dir, f"round-{context.round_no}")),
-        tolerance_overrides=((context.resolved or {}).get("tuning") or {}).get(
-            "env_tolerances"
-        ),
-    )
-    match = context.inputs.get("bench_lock_match")
-    if match is False:
-        # 真比过且不一致：判不可比并指明是配置问题（改回去重测）。
-        result.comparable = False
-        result.reasons.insert(0, "压测参数与基线锁定值不一致（EV-1）")
-    elif match is None:
-        # None＝尚不可判，不是比输了：freeze 侧在轮文件与 resolved 双缺席
-        # 时才留 None。此前 not bool(None) 把"还没法判"塌成"判了不可比"，EV-1
-        # 幽灵由此而来——每个新轮的 round-N.json 都可能带着这条假 EV-1。
-        # 不判不可比，但按"未校验必须可见"的纪律记进 unknown：不让"可比"看起来
-        # 像校验过的结论，也不给口径漂移留静默通道。
-        result.unknown.append("压测参数口径未比对（基线锁或本轮锁不可得）")
-    max_age_hours = _baseline_max_age_hours(context)
-    if max_age_hours is not None:
-        measured = _baseline_measured_at(run_dir)
-        if measured:
-            try:
-                age_hours = (
-                    datetime.now(timezone.utc) - datetime.fromisoformat(measured)
-                ).total_seconds() / 3600
-            except (ValueError, TypeError):
-                age_hours = None
-            if age_hours is not None and age_hours > max_age_hours:
-                result.comparable = False
-                result.reasons.insert(
-                    0,
-                    f"基线测于 {measured}（距今 {age_hours:.0f}h > "
-                    f"{max_age_hours:g}h 上限）——现场早已不是基线时的现场，"
-                    "重测基线后再比",
-                )
-    # 重启污染检测：任一侧 perf 汇总记 restart_detected=true（各轮
-    # 服务会话戳不一致＝测量中途换过服务）＝中位数混了两次启动的读数，会话态
-    # 方差口径整体失效——判不可比并指明须重测。None（轮件无戳的旧产物）不拦：
-    # 量不到不判。
-    for label, summary_path in (
-        ("基线", run_dir / "baseline" / "e2e" / "perf_summary.json"),
-        (
-            "本轮",
-            run_dir / f"round-{context.round_no}" / "e2e" / "perf_summary.json",
-        ),
-    ):
-        if (_json_or_none(summary_path) or {}).get("restart_detected") is True:
-            result.comparable = False
-            result.reasons.append(
-                f"{label}侧测量中途服务重启（各轮会话戳不一致，中位数混了"
-                "两次启动的读数）——读数被会话混杂污染，重测后再比"
-            )
-    return result
-
-
-def _baseline_max_age_hours(context: PlanContext) -> float | None:
-    """出：基线新鲜度门的小时上限；``None``＝关（④）。
-
-    取值自 ``resolved["tuning"]["baseline_max_age_hours"]``。缺省不设（与 skill
-    线一致——一个 run 一个基线到底，对账件
-    docs/tuner/orchestrator_vs_skill_audit.md §3.3）；开门须显式正数（量级——长于
-    共享集群的一个稳定窗——由配置方自定）。配置笔误（非正数/非数值）同判关门：
-    开门必须显式，笔误不配上"悄悄开门"；笔误在 resolver 源头已被 exit 1 拦下，
-    此处兜底与缺省同值。
-    """
-    raw = ((context.resolved or {}).get("tuning") or {}).get("baseline_max_age_hours")
-    if raw is None:
-        return None
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
-        return float(raw)
-    return None
-
-
-def _baseline_measured_at(run_dir: Path) -> str | None:
-    """出：基线测于何时；量不到为 ``None``。
-
-    先读 ``baseline/baseline.json`` 的 ``measured_at``（report.baseline_summary
-    从基线环境快照的 captured_at 落的，与本轮判定同源）；旧 run 的 baseline.json
-    无此键时直接读快照的 captured_at 兜底。都读不到不猜。
-    """
-    baseline = _json_or_none(run_dir / "baseline" / "baseline.json")
-    measured = (baseline or {}).get("measured_at")
-    if not measured:
-        measured = (_json_or_none(envsnap.snapshot_path(run_dir, "baseline")) or {}).get(
-            "captured_at"
-        )
-    return str(measured) if measured else None
-
-
-def _json_or_none(path: Path) -> dict | None:
-    """入：``path`` 文件路径。出：解析后的字典；不可读或非字典时为 None。"""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def _npu_devices(context: PlanContext) -> str | None:
-    """入：``context`` 规划上下文。出：本 run 的可见卡号串；解析不出为 None。
-
-    取自配置解析的 ``npu_devices``。**这条关系到同机其他用户**：不传它，执行的命令
-    会自己挑卡，而挑到的可能是别人正在用的那张——后果不是"命令失败"，是别人的任务
-    被挤掉。与 cwd 同理，取产出方给的事实而非让提案复述。
-    """
-    value = (context.resolved or {}).get("npu_devices")
-    return str(value) if value else None
-
-
-def _repo_root(context: PlanContext) -> str | None:
-    """入：``context`` 规划上下文。出：工程仓根目录；解析不出时为 None。
-
-    工程自带的精度测试与基准 harness 用的是相对仓根的路径，故要在那里跑。取自
-    ``resolved`` 的 ``vllm_ascend_root``——**那是配置解析的产出，比让提案复述一遍
-    可靠**（复述会错，而错了的表现是"命令失败"而不是"目录不对"）。
-    """
-    value = (context.resolved or {}).get("vllm_ascend_root")
-    return str(value) if value else None
-
-
-def _candidates_remaining(context: PlanContext) -> int:
-    """入：``context`` 规划上下文。出：本轮剩余可落地候选数。
-
-    取自冻结输入里按 ``hotspots.json`` 算出的待处理候选数。漏填会使"候选耗尽"的
-    停止条件在第一轮就触发，整个 run 当即收尾。
-    """
-    value = context.inputs.get("candidates_pending")
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    override = context.params.get("candidates_remaining")
-    return override if isinstance(override, int) else 0
-
-
-def _service_stable(context: PlanContext) -> bool:
-    """入：``context`` 规划上下文。出：本轮复测期间服务是否稳定。
-
-    判据是各轮 perf 都没有失败请求。**缺指标时判不稳定而非稳定**——"没测到失败"
-    与"测到没有失败"是两件事，而把前者当后者会让服务抖动的那轮照样进入判定。
-    """
-    records = context.metrics_all("bench.perf")
-    if not records:
-        return False
-    for metrics in records:
-        failed = metrics.get("failed_requests")
-        if failed is None or (isinstance(failed, (int, float)) and failed > 0):
-            return False
-    return True
-
-
-def _decide(context: PlanContext) -> list[Task]:
-    """DECIDE：执行判定。
-
-    同一份代码下一轮只需一次；**换了控制面代码则重派**（done_by_current_code）
-    ——判据随代码变（④ 的可比性路由、⑥ 的收敛批），旧代码判下的结论对新代码
-    不是事实：装机后 resume，新判定代码重判 round-N.json 走新路由；机器已过
-    DECIDE 的罕见形态无法靠重派自愈，须人工作废旧成功记录。
-
-    **声明 ``state_write`` 副作用，使其不参与幂等复用。** 判定虽是对产物的纯计算，
-    但幂等键只覆盖动作参数，不覆盖它读的那些磁盘产物——而 ``ROLLBACK → DECIDE``
-    是合法迁移，同一轮里第二次判定的参数与第一次完全相同。若允许复用，第二次会
-    拿回上一次那条"回退"结论，再次路由到 ROLLBACK，在两阶段间来回弹。这与
-    "复用了一个并不存在的运行中服务"是同一类：**幂等的前提是输入全在键
-    里，读磁盘的动作不满足这个前提**。
-    """
-    if not context.done_by_current_code("decide.evaluate"):
-        return [
-            context.task(
-                "decide.evaluate",
-                {
-                    "round_no": context.round_no,
-                    "max_rounds": context.params.get("max_rounds"),
-                    "target_gain_pct": context.params.get("target_gain_pct"),
-                    # 池耗尽入口事实（候选池耗尽＝整体停）：freeze
-                    # 从机器迁移历史注入、执行器透传判定库；不落产物、不进口径
-                    # 参数——人工补跑路径不经过这里＝缺省 False＝差分回归不动
-                    "exhausted_entry": bool(context.inputs.get("exhausted_entry")),
-                },
-                side_effects=["state_write"],
-            )
-        ]
-    # keep 物化（迁移门的前置任务）：判定裁 keep 时把树转正。上界＝下一轮
-    # freeze / op.baseline 脏树前置之前——终局裁 keep 的 run（stop_* 类 verdict）
-    # 同样先钉树再落 CLOSE，否则就是「账面已 CLOSE 而树还挂着未提交改动」跨
-    # run 残留（27B 首个 op.baseline 撞停的实害形态）。非 keep 判定不派。
-    # 幂等不复用与 decide.evaluate 同一理由：读磁盘产物（verdict-N.json），
-    # 幂等键只覆盖动作参数不覆盖读的产物
-    if (
-        context.inputs.get("verdict_directive") == "keep"
-        and not context.done_by_current_code("keep.execute")
-    ):
-        return [
-            context.task(
-                "keep.execute",
-                {
-                    "round_no": context.round_no,
-                    # 与回退的恢复面同一口径：编辑可落上游 vllm 仓，只转正主树
-                    # 会留着另一棵上的改动以未提交形态跨 run 残留
-                    "repo_dir": _editable_roots(context),
-                },
-                resources=["worktree"],
-                side_effects=["state_write", "workspace_write"],
-            )
-        ]
-    return []
-
-
-def _rollback(context: PlanContext) -> list[Task]:
-    """ROLLBACK：执行回退序列。
-
-    回退会改动代码与服务，故声明相应资源与副作用，确保执行期间不与度量并发。
-    """
-    # 已执行且**复验通过**才不派（① 的收口语义）：复验不可得（unavailable）时
-    # 执行器以 succeeded 收口、复验门转 BLOCKED——阻塞解除（--unblock）后由
-    # 这里重派一次复验，是受控动作而非自动重试（自动重试会按确定性失败烧重启，
-    # 每次都白白重启一回服务）。历史成功但无 state/rollback-N.json 的旧 run
-    # （早期版本落盘的）同样重派：复验门的输入由此补上
-    if context.done("rollback.execute") and context.inputs.get("rollback_verified"):
-        return []
-    return [
-        context.task(
-            "rollback.execute",
-            {
-                # **取自配置解析，不取 run 级参数。** 这一行此前是
-                # `context.params.get("repo_dir")`，而那个键全仓没有任何产出方
-                # ——恒为 None，于是执行器里"恢复代码"那一步被静默跳过，指标里
-                # 写一句"跳过（未指定代码仓目录）"，而回退仍然往下走。同一行里
-                # 其余三项都取自 resolved，只有它例外。现按编辑落点的同一口径
-                # 给**列表**：编辑可落在上游 vllm 仓（kernel 真身在上游而
-                # vllm-ascend 只是接线层），回退只清主树会留着负收益那轮的实现
-                "repo_dir": _editable_roots(context),
-                "serve_command": context.resolved.get("serve_command"),
-                "port": context.resolved.get("port"),
-                "env": context.resolved.get("env"),
-                "model_name": context.resolved.get("model_name"),
-                # ② 就绪等待窗口（自校准含在 _health_timeout 里）：27B 冷加载
-                # 实测 931s，缺省 900s 会把"起得慢"误判成"起不来"
-                "health_timeout_sec": _health_timeout(context),
-            },
-            resources=["service", "worktree"],
-            side_effects=["service_lifecycle", "workspace_write"],
-        )
-    ]
-
-
-def _editable_roots(context: PlanContext) -> list[str]:
-    """入：``context`` 规划上下文。出：回退要恢复的树根列表（主树在前）。
-
-    与 op.edit 的选树同一口径（``editable_trees``）：配了上游 vllm 仓根就一起
-    给——回退的恢复面必须覆盖编辑的落点面，只回主树会把落上游的改动留在树上。
-    """
-    resolved = context.resolved or {}
-    return [
-        str(value)
-        for value in (resolved.get("vllm_ascend_root"), resolved.get("vllm_root"))
-        if value
-    ]
-
-
-def _redeploy(context: PlanContext) -> list[Task]:
-    """REDEPLOY：派自动回灌执行器（五类来源中的三类自动、两类 dry-run）。
-
-    REDEPLOY 仍在 ``HANDOFF_PHASES``（人工回传产物的路径保留），本规划器只在
-    出口谓词给不出结论时被协调器调用——产物已在（人工先回灌或执行器已写）就不
-    派，交 RD 门禁判定；执行器成功过而产物仍不在，说明走了 dry-run/manual 通道，
-    重复派只会反复 dry-run，此时停留等人工按交接路径回灌。
-    """
-    if context.inputs.get("redeploy_result_present"):
-        return []
-    if context.done("redeploy.execute"):
-        return []
-    return [
-        context.task(
-            "redeploy.execute",
-            {
-                "round_no": context.round_no,
-                # 与 _rollback 同一先例：repo 取配置解析的产出，其余运行期事实
-                # 亦取 resolved——让提案复述会错，而错了的表现是命令失败
-                "repo_dir": _repo_root(context),
-                "serve_command": context.resolved.get("serve_command"),
-                "port": context.resolved.get("port"),
-                "env": context.resolved.get("env"),
-                "model_name": context.resolved.get("model_name"),
-                "soc": context.resolved.get("soc"),
-                # ② 与 _rollback 同一先例：回灌后起服的等待窗口按体量给
-                "health_timeout_sec": _health_timeout(context),
-            },
-            resources=["service", "worktree"],
-            side_effects=["service_lifecycle", "workspace_write"],
-        )
-    ]
 
 
 def _close(context: PlanContext) -> list[Task]:
@@ -1623,9 +718,7 @@ def _collected_raw_dirs(context: PlanContext) -> list[str]:
     """入：``context`` 规划上下文。出：本阶段本轮已完成采集的原始数据目录列表。
 
     目录名由服务侧落盘时生成，无法预先推算，故从采集任务的结果指标中取回。
-    **按阶段过滤**：profile.collect 自 Q 轮接线（缺口 C）起在 PROFILE 与
-    E2E_VALIDATE 两阶段都会派——G 侧归因采集与 Q 轮复验采集同轮同 kind，
-    不过滤阶段会把两侧的归档目录混进同一份列表。
+    **按阶段过滤**：采集任务只使用本阶段本轮的数据，避免跨阶段的同名任务混入。
     """
     dirs: list[str] = []
     for row in context.store.tasks_by_state("succeeded"):
@@ -1641,121 +734,22 @@ def _collected_raw_dirs(context: PlanContext) -> list[str]:
     return dirs
 
 
-def _e2e_mfu_tasks(context: PlanContext) -> list[Task]:
-    """入：``context`` 规划上下文。出：算子级 MFU 链（缺口 C——
-    vllm-operator-e2e-test Step 4.3 接线）的下一件任务；链走完或被关时为空。
-
-    skill Step 4 的序列本含「采集 profiling」与「算子级 MFU 解析」，机器接管
-    后这段整链缺席——e2e_projection_report.py 的 --op-mfu 两参从不被喂，终报
-    静默缺 MFU 行（27B 终报实锤）。本链按 Step 4.3 原文补齐派发：
-
-    - **前侧**＝G 侧归因采集的原始数据（轮首、优化前服务态——REDEPLOY 之前
-      采的那份，round-N/profiling/ 下现成，按盘上目录取）；
-    - **后侧**＝候选态复采（REDEPLOY 之后、本链新采，归档 round-N/e2e/
-      profiling/——collect 的 ``archive_scope`` 参化正是为不覆盖 G 侧目录）；
-    - 两侧同计划：e2e-perf-benchmark §3——同一闭环两侧窗口时长/pressure-time/
-      负载形状/warmup 必须完全一致，复用本轮 plan.json 即同源；
-    - 聚合产物 round-N/e2e/op_mfu_{baseline,optimized}.json，经
-      ``_derive_projection_params`` 喂给报告的 --op-mfu 两参。
-
-    ``e2e_mfu`` 缺省开、可关（skill 红线「成本控制」：Q 轮复采＋逐 rank 解析
-    每轮多几十分钟）。关、无 selected 候选、或采集计划不可读＝本链直接空——
-    MFU 行在 skill 模板里本就是可选行，缺行降级不挡其余链；零样本（采集侧
-    未开 FLOPs 打点）由执行器走成功零产物，同样不挡报告。
-    """
-    if not context.params.get("e2e_mfu", True):
-        return []
-    run_dir = context.store.run_dir
-    op = _selected_op(run_dir, context.round_no)
-    if not op:
-        return []
-
-    loads = _planned_loads(context)
-    collected = context.count("profile.collect")
-    if collected < len(loads):
-        # 采集打在推理服务上：与 G 侧同款服务前置（[1407] 的坑在 Q 轮同样
-        # 成立——服务不在时直派采集不会报「服务未运行」，只会连败熔断收场）。
-        # 重启单独成 tick；额度耗尽不新造门禁，照旧派采集交熔断收口
-        restart = _ensure_service(context)
-        if restart is not None:
-            return [restart]
-        return [
-            context.task(
-                "profile.collect",
-                {
-                    "resolved": context.resolved,
-                    "round_no": context.round_no,
-                    "port": context.resolved.get("port"),
-                    "load": loads[collected],
-                    "ramp_up_sec": context.params.get("ramp_up_sec", 20),
-                    "archive_scope": "e2e",
-                },
-                resources=["service", "npu"],
-                side_effects=["profiling"],
-            )
-        ]
-
-    parsed = context.count("profile.parse")
-    raw_dirs = _collected_raw_dirs(context)
-    if parsed < len(raw_dirs):
-        return [
-            context.task(
-                "profile.parse",
-                {
-                    "raw_dir": raw_dirs[parsed],
-                    "python": context.params.get("torch_npu_python"),
-                },
-                timeout_sec=int(context.params.get("parse_timeout_sec", 3600)),
-            )
-        ]
-
-    e2e_dir = run_dir / f"round-{context.round_no}" / "e2e"
-    # 前侧目录按盘上事实取而非按 plan 取名：计划缺席或负载名与目录名有出入时，
-    # 以盘上原文为准。本轮的 raw 不会被 cleanup 删——它只删 keep 轮数之前的旧轮
-    baseline_dirs = sorted(
-        str(p)
-        for p in (run_dir / f"round-{context.round_no}" / "profiling").glob("*/raw")
-        if p.is_dir()
-    )
-    if baseline_dirs and not context.done_with("profile.op_mfu", {"side": "baseline"}):
-        return [
-            context.task(
-                "profile.op_mfu",
-                {
-                    "side": "baseline",
-                    "op": op,
-                    "round_no": context.round_no,
-                    "raw_dirs": baseline_dirs,
-                    "output": str(e2e_dir / "op_mfu_baseline.json"),
-                    "python": context.params.get("torch_npu_python"),
-                },
-                timeout_sec=int(context.params.get("mfu_timeout_sec", 1800)),
-            )
-        ]
-    if raw_dirs and not context.done_with("profile.op_mfu", {"side": "optimized"}):
-        return [
-            context.task(
-                "profile.op_mfu",
-                {
-                    "side": "optimized",
-                    "op": op,
-                    "round_no": context.round_no,
-                    "raw_dirs": raw_dirs,
-                    "output": str(e2e_dir / "op_mfu_optimized.json"),
-                    "python": context.params.get("torch_npu_python"),
-                },
-                timeout_sec=int(context.params.get("mfu_timeout_sec", 1800)),
-            )
-        ]
-    return []
+# ---------------------------------------------------------------- KERNEL 外部 agent
 
 
-# ---------------------------------------------------------------- KERNEL impl=agent
+def _json_or_none(path: Path) -> dict | None:
+    """入：``path`` 文件路径。出：解析后的字典；不可读或非字典时为 None。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 
 
 def _kernel_agent_plan(context: PlanContext) -> list[Task]:
-    """KERNEL impl=agent：E_PRIME_REPROFILE 驻留态下派 ``domain.spawn``／
-    ``domain.collect``（``slot=kernel``，复用域执行器——两者域无关）。
+    """KERNEL 在 E_PRIME_REPROFILE 中派发 ``domain.spawn``／``domain.collect``。
 
     恰一发车一收账，无提案迭代（``domain_machine`` 的多提案测量/判定循环对
     KERNEL 不适用：agent 自带租借资源自行测量/自行 keep-rollback，
@@ -1769,8 +763,7 @@ def _kernel_agent_plan(context: PlanContext) -> list[Task]:
         return []  # 交卷毕——出口判定节点消化，规划器无可派
     from msagent.tuner_orchestrator.domains import registry as dreg
 
-    skip = context.store_skip_domains()
-    registry = dreg.builtin_registry(skip=skip) if skip is not None else None
+    registry = dreg.builtin_registry(skip=context.store_skip_domains())
     entry = registry.entry_for(pm.KERNEL_SLOT_KEY) if registry else None
     if entry is None:
         return []
@@ -1915,7 +908,7 @@ def _domain_phase(context: PlanContext) -> list[Task]:
                 {
                     "slot": inputs.get("slot"),
                     "macro_cycle": int(inputs.get("macro_cycle") or 0),
-                    "round_no": context.round_no,
+                    "round_no": int(inputs.get("slot_invocation_no") or context.round_no),
                     "spawn_attempt": attempt,
                 },
                 side_effects=["domain_lease"],
@@ -1946,8 +939,7 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
     from msagent.tuner_orchestrator.domains import registry as dreg
 
     slot = str(inputs.get("slot") or "")
-    skip = context.store_skip_domains()
-    registry = dreg.builtin_registry(skip=skip) if skip is not None else None
+    registry = dreg.builtin_registry(skip=context.store_skip_domains())
     if registry is None or not registry.is_active:
         return []  # 老 run（键缺席）或登记表空（全跳过）＝域相位不存在
     entry = registry.entry_for(slot) if slot else None
@@ -1959,7 +951,7 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
     params: dict[str, Any] = {
         "slot": slot,
         "macro_cycle": int(inputs.get("macro_cycle") or 0),
-        "round_no": context.round_no,
+        "round_no": int(inputs.get("slot_invocation_no") or context.round_no),
         "invocation": list(entry.invocation),
         "lease_window_s": lease_window_s,
         "min_run_window_s": int(entry.min_run_window_s),
@@ -2078,12 +1070,6 @@ def _domain_brief(
     prior_private_state = _anchor_prior_private_state(
         inputs.get("prior_own_result"), inputs.get("prior_own_workspace")
     )
-    # 脊柱自家热点件（attribution.distill 的域中立产物）进读侧白名单——
-    # 无则不臆造（E′ 未跑过的 run 里没有它，是合法形态）
-    read_only_extras: list[str] = []
-    neutral = _latest_round_file(run_dir, "hotspots_neutral.json")
-    if neutral is not None:
-        read_only_extras.append(str(neutral))
     dataset_ref = context.params.get("custom_dataset_path")
     if not isinstance(dataset_ref, str) or not dataset_ref.strip():
         dataset_ref = None
@@ -2126,75 +1112,12 @@ def _domain_brief(
             ),
             user_goal=user_goal,
             prior_artifacts=prior_artifacts,
-            read_only_extras=tuple(read_only_extras),
             prior_state=prior_state,
             prior_private_state=prior_private_state,
             dataset_ref=dataset_ref,
             grant=grant,
         )
     )
-
-
-def _domain_prior_round_artifacts(
-    run_dir: Path, round_no: int
-) -> tuple[tuple[str, ...], str | None]:
-    """上一域轮的产物面（shared_evidence 的装配源）。
-
-    出：(prior_artifacts, prior_state)。prior_artifacts＝上一域轮
-    result.json ``proposals`` 路径里**盘上在场**的产物件（路径制同容器
-    坐标系解析——相对路径锚该轮工作区）；prior_state＝该 result.json 的
-    路径（指针非内容）。上一域轮＝domains/*/c*-r*/ 里轮号小于本轮、带
-    result.json 的最大轮（跨域续链：链上一域即「上一轮」）。无更早域轮
-    ＝((), None)（首轮合法形态）。
-
-    **已退役**（S4b-11）：轮号独立按槧位名计数后不再跨树可比，续链单源
-    改走 ``Coordinator._prior_slot_artifacts``（history 回溯）；本函数不
-    再有调用方，留作旧实现参照——下批清理时随之删除。
-    """
-    domains_dir = run_dir / "domains"
-    if not domains_dir.is_dir():
-        return (), None
-    best_dir: Path | None = None
-    best_round = -1
-    for workspace in domains_dir.glob("*/c*-r*"):
-        match = re.search(r"-r(\d+)$", workspace.name)
-        if match is None or not workspace.is_dir():
-            continue
-        prior_round = int(match.group(1))
-        if prior_round >= int(round_no) or prior_round <= best_round:
-            continue
-        if not (workspace / "result.json").is_file():
-            continue
-        best_dir, best_round = workspace, prior_round
-    if best_dir is None:
-        return (), None
-    result = _json_or_none(best_dir / "result.json")
-    artifacts: list[str] = []
-    if isinstance(result, dict) and isinstance(result.get("proposals"), list):
-        for entry in result["proposals"]:
-            if not isinstance(entry, str) or not entry.strip():
-                continue
-            path = Path(entry)
-            if not path.is_absolute():
-                path = best_dir / path
-            if path.is_file():
-                artifacts.append(str(path))
-    return tuple(artifacts), str(best_dir / "result.json")
-
-
-def _latest_round_file(run_dir: Path, name: str) -> Path | None:
-    """run 目录里轮键控产物的最新一份（round-N/<name> 取 N 最大者在场者；
-    无＝None——读产物不现采，缺席是合法形态不臆造）。"""
-    best: Path | None = None
-    best_round = -1
-    for candidate in run_dir.glob(f"round-*/{name}"):
-        match = re.fullmatch(r"round-(\d+)", candidate.parent.name)
-        if match is None or not candidate.is_file():
-            continue
-        round_no = int(match.group(1))
-        if round_no > best_round:
-            best, best_round = candidate, round_no
-    return best
 
 
 def _domain_proposal(
@@ -2217,7 +1140,7 @@ def _domain_proposal(
         context.store.run_dir,
         slot,
         int(inputs.get("macro_cycle") or 0),
-        context.round_no,
+        int(inputs.get("slot_invocation_no") or context.round_no),
     )
     result = _json_or_none(workspace / "result.json")
     if not isinstance(result, dict):
@@ -2385,12 +1308,6 @@ _HANDLERS = {
     pm.PREFLIGHT: _preflight,
     pm.BASELINE: _baseline,
     pm.PROFILE: _profile,
-    pm.E_PRIME_REPROFILE: _profile,
-    pm.OPERATOR_TUNING: _operator_tuning,
-    pm.E2E_VALIDATE: _e2e_validate,
-    pm.DECIDE: _decide,
-    pm.ROLLBACK: _rollback,
-    pm.REDEPLOY: _redeploy,
     pm.CLOSE: _close,
     pm.DOMAIN_SERVING: _domain_phase,
     pm.DOMAIN_QUANT: _domain_phase,

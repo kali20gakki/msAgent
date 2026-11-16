@@ -1,14 +1,13 @@
 # 域代理 I/O 规约（接口文档）· v1.3
 
-> **面向对象**：接入 tuner_orchestrator 域槽位的代理作者（serving/quant，
-> 及后续 HYPERPARAM/KERNEL 等槽位开放后的接入方）。
+> **面向对象**：接入 tuner_orchestrator 的外部 agent 作者（kernel、serving、quant、hyperparam）。
 > **定位**：字段级接口参照——每个键的型、必填性、词表、语义，与本仓实现
 > （`src/msagent/tuner_orchestrator/domains/`：`brief.py`／`result.py`／
 > `verify.py`／`handoff.py`）**同 commit 同版**；上游规范单源＝
 > 《tuner-域代理黑盒契约-schema-1112》（parent-level 设计档，不入 repo），
 > 档码漂移以码为准并回写本档。
 > **上手向姊妹篇**：`domain_plugin_guide.md`（怎么写一个插件、环境契约、
-> 分型、调试）——本档不重复其内容，只做查表面。
+> 租借纪律与调试）——本档不重复其内容，只做查表面。
 
 ---
 
@@ -20,7 +19,7 @@
 1. brief 落盘 workspace/handoff_brief.json
 2. 按注册件 invocation 调起你          ──────►  3. 读 brief（唯一输入通道）
    （{brief} 替换为绝对路径，                  4. 干活（读侧只碰白名单）
-    cwd＝你的 workspace）                     5. 提案逐支落 proposals/*.json
+    cwd＝你的 workspace）                     5. 正结果写恰一份 `config_snapshot` 提案；负结果可不写提案
                                               6. result.json 原子写到
                                                  process.result_path（唯一
                                                  输出通道），最后交
@@ -37,35 +36,26 @@
 3. **测量只在脊柱**——claims 永不进门（判卷入参无 claims 通道）；
    你的一切数值声明只进 `claimed_summary`/`iteration_log` 诊断位。
 
-### 0.1 KERNEL 槽位（同一契约的内部实现）
+### 0.1 KERNEL 槽位（同一租借型契约）
 
-KERNEL 调优单元是**同一份契约的第一个内部实现**（impl A＝进程内提议型），
-不是例外：
+KERNEL 与其他域一样，通过代码登记表接入外部 agent，复用 `domain.spawn`、
+`domain.collect`、任务书和回账验收。它在 `E_PRIME_REPROFILE` 相位运行：
 
-- **brief**：同一生成器、同一十段——跨外层进 KERNEL（PRELUDE 首入／
-  域链 reloop 重入）时物化 `kernel/c{cycle}-r{slot_round}/kernel_brief.json`
-  （`slot=KERNEL`、`entry=first|reloop`、`resource_grant=null`＝提议型、
-  `process.result_path` 尾段＝`kernel_result.json`）；装配失败＝具名停车，
-  不带半份接口进槽。
-- **result**：出槽时由 adapter 物化——status 按 exit reason 五态分流
-  （goal/target/handoff→completed；exhausted/no_gain/non_operator→
-  exhausted；budget/max_rounds→partial；error 族→failed）、Best 的
-  `config_snapshot` 提案恰一支、内部候选弧账本转 `iteration_log`
-  （verdict 链差分，claim 诊断线永不进门）、`claimed_summary` 带
-  best_round。**经同一验账器**（`verify_domain_result`）——多 agent
-  一份契约的往返有测试钉死。
-- **换实现**（impl B＝kernel agent，已接线）：经注册面切换（`impl=agent`）、
-  脊柱码面零改——本节描述的 I/O 面就是两个实现共用的边界。impl A
-  （internal）为冻结维护面：新 run 一律注册 impl=agent，internal 仅老
-  run resume 兼容与 A↔B 回退保留（进场自报 `kernel_impl_notice` 事件）。
+- 任务书落在 `kernel/c<cycle>-r<调用次数>/kernel_brief.json`，其中
+  `resource_grant` 包含卡、端口和租期；调用次数由 KERNEL 槽位独立计数。
+- agent 在租期内自己迭代、测量并选择最佳配置；正结果交一支
+  `config_snapshot`，负结果（`needs_input`／`exhausted`／`failed`）可零提案。
+- `process.result_path` 指向同工作区的 `kernel_result.json`；回账仍由
+  `verify_domain_result` 验收。旧的内置实现和提议型切换已删除。
+
 
 ---
 
 ## 1. 输入：`handoff_brief.json`
 
-- **位置**：`<run_dir>/domains/<domain>/c<cycle>-r<round>/handoff_brief.json`
-  （KERNEL 槧位为 `<run_dir>/kernel/c<cycle>-r<round>/`；即你的
-  `process.workspace_dir` 内）；你的进程 **cwd＝该工作区**。
+- **位置**：`<run_dir>/domains/<domain>/c<cycle>-r<调用次数>/handoff_brief.json`
+  （KERNEL 槽位为 `<run_dir>/kernel/c<cycle>-r<调用次数>/kernel_brief.json`）；
+  两者均在 `process.workspace_dir` 内，你的进程 **cwd＝该工作区**。
 - **型**：单 JSON 对象；`schema_version` 恒 `"1.3"`。
 - **顶层 14 键全必填**（元信息 6 键＋八大段），表外加键＝契约变更。
 
@@ -76,8 +66,8 @@ KERNEL 调优单元是**同一份契约的第一个内部实现**（impl A＝进
 | `schema_version` | `"1.3"` | 版本对账（更版＝契约变更） |
 | `brief_id` | str | `brief-<domain>-c<cycle>-r<round>`——result 对账键；同轮重生成不换（崩溃恢复重发车场景） |
 | `run_id` | str | run 目录名 |
-| `domain` | str | 槧位名（域注册键 `serving`/`quant`/`hyperparam` 或 `"kernel"`——域/KERNEL 共用本 schema，闭合词表校验，分型只在 `resource_grant`） |
-| `cycle` | obj | `{macro_cycle: int, round: int}`——`round`＝该槧位名**自己**被调起的第几次（各槧位名独立计数，不是盘面候选弧轮），`macro_cycle`＝宏周期锚点 |
+| `domain` | str | 槽位名：`serving`/`quant`/`hyperparam` 或 `kernel`（同一 schema） |
+| `cycle` | obj | `{macro_cycle: int, round: int}`——`round`＝该槽位**自己**被调起的第几次（各槽位独立计数，不是盘面候选弧轮），`macro_cycle`＝宏周期锚点 |
 | `caller` | str | `spine:tuner_orchestrator@<code_id>`（码面指纹，审计面） |
 
 ### 1.2 `identity`——我是谁
@@ -147,9 +137,9 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 按现行 resolved 面走，不回改不补冻。spec 文件的字段全量见
 《tuner-基准口径spec文件方案-1112》（parent-level 设计档）§2。
 
-### 1.7 `resource_grant`——分型面
+### 1.7 `resource_grant`——租借凭证
 
-`propositional` 型＝**null**（不租卡不起服）。`leased` 型＝租借三契约：
+所有接入的 agent 均为租借型；任务书必须包含卡、端口与租期：
 
 | 键 | 型 | 语义 |
 |---|---|---|
@@ -170,8 +160,8 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 |---|---|---|
 | `workspace_dir` | str | 你的隔离工作区（一切写入面的根） |
 | `scratch_dir`／`evidence_dir` | str | 草稿/证据子目录（约定，不设门） |
-| `result_path` | str | **交卷唯一路径**（workspace/result.json） |
-| `read_only_paths` | [str] | 读侧白名单（resolved/baseline/prior_artifacts/脊柱热点件/**bench_spec.json 量具口径冻结件**/**上轮 private_state 盲转指针**） |
+| `result_path` | str | **交卷唯一路径**（域槽位通常为 workspace/result.json；kernel 为 workspace/kernel_result.json，必须按 brief 给出的路径写） |
+| `read_only_paths` | [str] | 读侧白名单（resolved/baseline/prior_artifacts/**bench_spec.json 量具口径冻结件**/**上轮 private_state 盲转指针**）；预蒸馏热点摘要不再注入 |
 | `deadline_wall_clock_s` | int | 墙钟预算 |
 | `budget.max_turns` | int | 会话步预算 |
 | `prior_state` | str?null | 上一域轮 result.json 路径（指针非内容） |
@@ -183,13 +173,12 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 
 ## 2. 环境变量（注入差集恰五键）
 
-你的 env＝底表整表保留＋注入差集。**leased 型（租卡＋自停预算）五键
-全注入；propositional 型只注入后两键**（不租卡、无自停预算）：
+你的 env＝底表整表保留＋五键注入差集；资源相关键随租借凭证提供：
 
 | 键 | 何时注入 | 语义 |
 |---|---|---|
-| `NPU_VISIBLE_DEVICES`／`ASCEND_RT_VISIBLE_DEVICES` | leased | 租借卡面（逗串） |
-| `TUNER_DOMAIN_E2E_TIMEOUT_S` | leased | 内层自停预算（秒）——**必须读它**，到期前 flush result；其后 180s 宽限是给 collect 让位的，不是你的余量 |
+| `NPU_VISIBLE_DEVICES`／`ASCEND_RT_VISIBLE_DEVICES` | 租借期 | 租借卡面（逗串） |
+| `TUNER_DOMAIN_E2E_TIMEOUT_S` | 租借期 | 内层自停预算（秒）——**必须读它**，到期前 flush result；其后 180s 宽限是给 collect 让位的，不是你的余量 |
 | `TUNER_DOMAIN_REAP_MARK` | 恒 | 收尸标记（孤儿进程识别——勿改勿传子进程） |
 | `TUNER_COMPONENT` | 恒 | `"domain"` |
 
@@ -212,7 +201,7 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 | `iteration_log` | — | str?null | 内部迭代账**路径**（相对工作区）；无内部迭代如实 null |
 | `private_state` | — | str?null | **自寄信盲转槽**，见 §3.2 |
 | `claimed_summary` | ✓ | obj | `{best_proposal_id, claimed_e2e_delta_pct, claimed_vs, best_round}`——全 null 合法（声明位，永不冒充判定） |
-| `provenance` | ✓ | obj | `{agent{name,version,runtime}, timing{started,ended,wall_clock_s,turns_used}, budget_exhausted}`——`wall_clock_s` 整秒口径（预算账本扣账依据） |
+| `provenance` | ✓ | obj | 仅接收嵌套结构：`{agent{name,version,runtime}, timing{started,ended,wall_clock_s,turns_used}, budget_exhausted}`；`runtime/wall_clock_s/turns_used` 不得平铺到 `provenance`，验账器会拒收；`wall_clock_s` 为整秒（预算账本扣账依据） |
 
 ### 3.1 status 五态×交付纪律（schema 层硬规则）
 
@@ -271,8 +260,9 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 **没有** `approved`/`adopted`/`outcome`/`measured_delta_pct` 键——自晋升
 与自测读数无键位（读数列归脊柱实测）。
 
-**leased 快照纪律**：leased 型 result 的 `proposals` 必须是**恰一支可
-装载的 `config_snapshot`**（快照不拆支）；propositional 型才交多支增量。
+**快照纪律**：`completed`／`partial` 的 `proposals` 必须是恰一支可
+装载的 `config_snapshot`。负结果（`exhausted`／`failed`／`needs_input`）
+允许零提案，不要求快照。
 
 ---
 
@@ -289,7 +279,7 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 | `应为相对工作区路径` | `private_state` 给了绝对路径 | 改相对（锚定归脊柱） |
 | `status=… 而提案为空` | completed/partial 没带提案 | 改 status 或补提案 |
 | `status=… 不得携带提案` | exhausted/failed/needs_input 带了提案 | 还有料可交就用 `partial` |
-| `不拆支`／`config_snapshot` | leased 交付不是恰一支快照 | 按 §4 快照纪律重交 |
+| `不拆支`／`config_snapshot` | 正结果不是恰一支快照 | 按 §4 快照纪律重交 |
 
 调试总表与 stderr 取证见 guide §7。
 
@@ -297,13 +287,13 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 
 ## 6. 最小合法样例
 
-**result.json**（propositional、一支提案、无内部迭代、无私载）：
+**result.json**（租借期内完成优化，交付一支完整配置快照）：
 
 ```json
 {
   "schema_version": "1.3",
   "brief_id": "brief-serving-c0-r3",
-  "status": "partial",
+  "status": "completed",
   "identity_echo": {
     "model_name": "Qwen3-30B-A3B",
     "framework_name": "vllm-ascend",
@@ -323,7 +313,7 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
     "agent": {"name": "my-agent", "version": "0.1.0", "runtime": "llm-agent"},
     "timing": {"started": "2026-11-12T09:00:00Z", "ended": "2026-11-12T09:41:00Z",
                "wall_clock_s": 2460, "turns_used": 18},
-    "budget_exhausted": true
+    "budget_exhausted": false
   }
 }
 ```
@@ -335,7 +325,7 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
   "id": "prop-001",
   "priority": 1,
   "title": "max-num-batched-tokens ×2",
-  "kind": "serving_flags",
+  "kind": "config_snapshot",
   "change": {"serving_flags": {"max-num-batched-tokens": "16384"},
              "env": {}, "files": []},
   "rationale": "批窗扩大摊薄调度开销",
@@ -360,9 +350,8 @@ test_domain_brief_and_verify.py`（装配对账用例即活文档）。
 
 ## 7. 版本与变更
 
-- 现行 `schema_version`：**brief＝1.3**（v1.3 增量＝`bench_protocol` 改引用形＋
-  KERNEL 槧位接入）、**result＝1.3**（随契约同步抬位，字段零改——KERNEL
-  侧 adapter 已按本 schema 落）。
+- 现行 `schema_version`：**brief＝1.3**（`bench_protocol` 用冻结 spec 文件引用），
+  **result＝1.3**。KERNEL 和其他域使用同一份契约；旧内置实现已退役。
 - **加键/改语义＝契约变更**：先过 schema 评审（上游契约档更版），
   再动 `brief.py`/`result.py` 与本档——同 commit 落，不留漂移窗口。
 - 词表封闭是分层的：顶层键、段结构键、枚举值（status/kind/confidence）

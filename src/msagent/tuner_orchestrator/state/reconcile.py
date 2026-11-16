@@ -36,9 +36,6 @@ if TYPE_CHECKING:
 
 __all__ = ["ReconcileReport", "Reconciler"]
 
-# 审批与 review 的超时（秒）——超时按否决处理，避免无限等待
-APPROVAL_TTL_SEC = 1800.0
-
 # 自跑任务（无租约行）的 running 寿命上限（秒）——协调器自跑类任务正常执行
 # 秒级完成，超此窗仍在 running 即判为协调器中断遗留。宁可误判重派（幂等与
 # 熔断都在前面接住），不留不可判死的 barrier 永久 hold（005059 真机实锤形态：
@@ -147,7 +144,6 @@ class ReconcileReport:
     """本次校准做了什么。``acted`` 为真表示有实际修复动作。"""
 
     failed_tasks: list[str] = field(default_factory=list)
-    expired_approvals: list[str] = field(default_factory=list)
     reaped_servers: list[int] = field(default_factory=list)
     reaped_leases: list[str] = field(default_factory=list)
     health_warnings: list[str] = field(default_factory=list)
@@ -166,7 +162,6 @@ class ReconcileReport:
         """出：本次校准是否有实际修复动作（无动作则不写事件，避免噪声）。"""
         return bool(
             self.failed_tasks
-            or self.expired_approvals
             or self.reaped_servers
             or self.reaped_leases
             or self.health_warnings
@@ -178,7 +173,6 @@ class ReconcileReport:
         """出：事件 payload 字典（供 ``append_event("reconcile", ...)``）。"""
         return {
             "failed_tasks": self.failed_tasks,
-            "expired_approvals": self.expired_approvals,
             "reaped_servers": self.reaped_servers,
             "reaped_leases": self.reaped_leases,
             "health_warnings": self.health_warnings,
@@ -193,8 +187,6 @@ class ReconcileReport:
         parts = []
         if self.failed_tasks:
             parts.append(f"{len(self.failed_tasks)} 个死任务判失败")
-        if self.expired_approvals:
-            parts.append(f"{len(self.expired_approvals)} 项审批过期")
         if self.reaped_servers:
             parts.append(f"{len(self.reaped_servers)} 个孤儿服务回收")
         if self.reaped_leases:
@@ -252,7 +244,6 @@ class Reconciler:
         report = ReconcileReport()
         for rule in (
             self._fail_dead_tasks,
-            self._expire_approvals,
             self._reap_orphan_servers,
             self._reap_expired_leases,
             self._sample_health,
@@ -337,23 +328,6 @@ class Reconciler:
                     finished_at=_now().isoformat(),
                 )
                 report.failed_tasks.append(task["task_id"])
-
-    def _expire_approvals(self, report: ReconcileReport) -> None:
-        """超 TTL 未决的审批 → 记为超时（按否决处理，不无限等待）。"""
-        deadline = _now() - timedelta(seconds=APPROVAL_TTL_SEC)
-        for approval in self.store.pending_approvals():
-            requested = approval.get("requested_at")
-            if not requested:
-                continue
-            try:
-                when = datetime.fromisoformat(str(requested))
-            except ValueError:
-                continue
-            if when < deadline:
-                self.store.decide_approval(
-                    approval["approval_id"], "timeout", by="reconciler"
-                )
-                report.expired_approvals.append(approval["approval_id"])
 
     def _reap_orphan_servers(self, report: ReconcileReport) -> None:
         """回收本 run 落盘的 serve.pid 所指的孤儿服务。

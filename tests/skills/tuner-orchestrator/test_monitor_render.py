@@ -75,24 +75,6 @@ def test_kernel_panel_renders_flow(tmp_path: Path) -> None:
     assert "delivered: completed" in text
 
 
-def test_impl_notice_is_a_red_flag(tmp_path: Path) -> None:
-    """冻结面进场＝红色提示行（配置异常的观察位）。"""
-    frame = ProgressSnapshot(
-        run_dir=str(tmp_path),
-        events=[
-            {
-                "seq": 1,
-                "ts": "2026-11-14T00:00:01Z",
-                "type": "kernel_impl_notice",
-                "payload": {"impl": "internal"},
-            }
-        ],
-    )
-    text = _render_text(frame)
-    assert "kernel_impl_notice" in text
-    assert "impl=agent" in text
-
-
 def test_stopped_run_shows_red_stop(tmp_path: Path) -> None:
     frame = ProgressSnapshot(
         run_dir=str(tmp_path),
@@ -103,47 +85,19 @@ def test_stopped_run_shows_red_stop(tmp_path: Path) -> None:
     assert "stop_exhausted" in text
 
 
-def test_prelude_panel_renders_baseline_and_hotspots(tmp_path: Path) -> None:
-    """PRELUDE 面板卡：baseline 读数＋噪声带＋热点 Top-N 逐条在场。"""
+def test_prelude_panel_renders_baseline(tmp_path: Path) -> None:
+    """PRELUDE 面板显示基线读数和噪声带。"""
     from msagent.tuner_orchestrator.monitor import PreludeFacts
 
     frame = ProgressSnapshot(
         run_dir=str(tmp_path),
         phase="PROFILE",
-        prelude=PreludeFacts(
-            baseline_median=79.12,
-            noise_band_pct=1.3,
-            hotspots=[
-                {"name": "MatMulV2", "score_pct": 73.67},
-                {"name": "Transpose", "score_pct": 2.55},
-            ],
-            hotspots_round=1,
-        ),
+        prelude=PreludeFacts(baseline_median=79.12, noise_band_pct=1.3),
     )
     text = _render_text(frame)
     assert "PRELUDE · baseline / profile" in text
     assert "79.12 qps" in text
     assert "±1.3%" in text
-    assert "MatMulV2" in text
-    assert "73.67%" in text
-
-
-def test_old_arc_signals_are_dim_tagged(tmp_path: Path) -> None:
-    """op_baseline_result/op_decision 渲染为「老弧信号」弱化态——新形态 run
-    （impl=agent）里永不出现，不占主形态视觉权重。"""
-    frame = ProgressSnapshot(
-        run_dir=str(tmp_path),
-        events=[
-            {
-                "seq": 1,
-                "ts": "2026-11-14T00:00:01Z",
-                "type": "op_baseline_result",
-                "payload": {"op": "MatMulV2", "baseline_us": 110.7},
-            }
-        ],
-    )
-    text = _render_text(frame)
-    assert "老弧信号" in text
 
 
 def test_timeline_shows_gate_miss_when_no_detail_text() -> None:
@@ -293,10 +247,6 @@ def _overloaded_frame() -> ProgressSnapshot:
         prelude=PreludeFacts(
             baseline_median=260.5,
             noise_band_pct=3.33,
-            hotspots=[
-                {"name": f"LongOperatorName{i}", "score_pct": 10.0} for i in range(5)
-            ],
-            hotspots_round=1,
         ),
         kernel=KernelFlow(
             workspace="kernel/c0-r1",

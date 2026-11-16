@@ -30,6 +30,7 @@ import pytest
 
 from msagent.tuner_orchestrator.domains.brief import (
     DomainBriefSources,
+    LeaseGrant,
     build_domain_brief,
 )
 from msagent.tuner_orchestrator.phases import domain_machine as dm
@@ -477,7 +478,6 @@ def _inputs(**overrides) -> dict[str, Any]:
         "domain_state": dm.DOMAIN_COLLECT,
         "slot": "serving",
         "macro_cycle": 0,
-        "form": "propositional",
         "spawn_attempts": 1,
         "proposal_ids": ["prop-001", "prop-002"],
         "proposal_kinds": {"prop-001": "serving_flags", "prop-002": "env"},
@@ -871,6 +871,9 @@ def _write_brief(run_dir: Path) -> dict[str, Any]:
             deadline_wall_clock_s=7200,
             max_turns=80,
             code_id="deadbeef",
+            grant=LeaseGrant(
+                cards=(4, 5, 6, 7), service_ports=(8008,), lease_window_s=7200
+            ),
         )
     )
     workspace = run_dir / "domains" / "serving" / "c0-r7"
@@ -886,7 +889,6 @@ def _write_state(run_dir: Path, **overrides) -> None:
         "domain_state": dm.DOMAIN_MEASURE,
         "slot": "serving",
         "macro_cycle": 0,
-        "form": "propositional",
         "spawn_attempts": 1,
         "proposal_ids": ["prop-001"],
         "proposal_kinds": {"prop-001": "serving_flags"},

@@ -124,9 +124,9 @@ _FLAG_TO_PARALLELISM_KEYS = {
 
 @dataclass(frozen=True)
 class LeaseGrant:
-    """租借型授权面（提议型不构造本件——grant 段为 null）。
+    """租借授权面（卡/端口/租期——每份任务书必带）。
 
-    v1.2④：``host`` 入件（单机＝与 identity 同宿主；多机分期后逐节点扩展）。
+    ``host`` 入件（单机＝与 identity 同宿主；多机分期后逐节点扩展）。
     """
 
     cards: tuple[int, ...]
@@ -144,12 +144,11 @@ class DomainBriefSources:
     ``effective_*`` 缺省从 resolved 推（flags 从 serve_command 解析、env
     直抄）——调起方有更准的生效面（如上轮 KEEP 后的配置）就显式传入。
 
-    v1.2 形态：``prior_artifacts``＝上一轮 subagent 输出的产物路径（五裁③，
-    进 shared_evidence＋read_only）；``prior_state``＝上一轮 result.json
-    路径串（指针非内容）；``read_only_extras``＝脊柱自家产物的只读白名单
-    注入口（hotspots/resolved 等进此不进先验段）；``prior_private_state``
-    ＝同域上轮 result.private_state 指针（§2 段语义 4——盲转，只进
-    read_only_paths、不解析不校验不进任何门）。
+    v1.2 形态：``prior_artifacts``＝上一槽位输出的产物路径（五裁③，
+    进 shared_evidence＋read_only）；``prior_state``＝上一槽位 result.json
+    路径串（指针非内容）；``prior_private_state``＝同槽位上轮
+    result.private_state 指针（§2 段语义 4——盲转，只进 read_only_paths、
+    不解析不校验不进任何门）。
     """
 
     run_dir: Path
@@ -173,7 +172,6 @@ class DomainBriefSources:
     code_edits: tuple[dict[str, Any], ...] = ()
     prior_state: str | None = None  # 上一轮 result.json 路径（指针）
     prior_private_state: str | None = None  # 同域上轮 private_state（盲转）
-    read_only_extras: tuple[str, ...] = ()  # 脊柱自家产物（hotspots 等）
     host: str = ""  # 宿主名（空＝装配时取 socket.gethostname()）
     dataset_ref: str | None = None  # 负载数据集指针（有则进 workload）
     forbidden_changes: tuple[str, ...] = ("tp_degree",)
@@ -185,7 +183,7 @@ class DomainBriefSources:
     memory_gb_per_card: float | None = None
     container_image: str | None = None
     container_name: str | None = None
-    grant: LeaseGrant | None = None  # 非 None＝租借型
+    grant: LeaseGrant | None = None  # 租借凭证（恒租借型——缺席即装配 bug）
     # 槽位调用形态（槽位化边界）：first＝首入（PRELUDE 出口进槽）／
     # reloop＝宏周期重入（域链回边再进槽）。缺席＝尚未声明（域槽位随
     # 重入形态件补齐；KERNEL 槽位自入场即携带）。
@@ -439,18 +437,23 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
         }
         user_goal = {"declared": False}
 
-    # v1.2④：租借凭证翻 nodes[]＋service_ports 逐节点（单机＝恰一项）
-    grant_section: dict[str, Any] | None = None
-    if sources.grant is not None:
-        grant_host = sources.grant.host or host
-        grant_section = {
-            "nodes": [{"host": grant_host, "cards": list(sources.grant.cards)}],
-            "service_ports": {grant_host: list(sources.grant.service_ports)},
-            "lease_window_s": sources.grant.lease_window_s,
-            "ownership": _OWNERSHIP_TERMS,
-            "release_terms": _RELEASE_TERMS,
-            "self_test": _SELF_TEST_TERMS,
-        }
+    # 租借凭证（恒在场——所有 agent 都是租借型）：卡面翻 nodes[]＋
+    # service_ports 逐节点（单机＝恰一项）。凭证缺席＝调起方装配 bug，
+    # 当场抛而不是吐一份校验器必拒的半份委任状。
+    if sources.grant is None:
+        raise ValueError(
+            "DomainBriefSources.grant 缺席——所有 agent 均为租借型，"
+            "任务书必须带卡/端口/租期；调起方须先解析出租借凭证"
+        )
+    grant_host = sources.grant.host or host
+    grant_section: dict[str, Any] = {
+        "nodes": [{"host": grant_host, "cards": list(sources.grant.cards)}],
+        "service_ports": {grant_host: list(sources.grant.service_ports)},
+        "lease_window_s": sources.grant.lease_window_s,
+        "ownership": _OWNERSHIP_TERMS,
+        "release_terms": _RELEASE_TERMS,
+        "self_test": _SELF_TEST_TERMS,
+    }
 
     # v1.2④：hardware 翻 nodes[]（单机＝恰一项；interconnect 无单源不臆造、
     # 缺席——多机机器面按单机全弧先行分期，开放点 10）
@@ -517,14 +520,12 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
             )
 
     # 读侧白名单：起服完整性契约——recipe 指针必须在场（绑死，不靠调用方
-    # 自觉）；先验产物路径（插件要读的上一轮输出）与脊柱自家产物
-    # （hotspots 等——read_only_extras 注入口）随行；去重保序。
+    # 自觉）；先验产物路径（agent 要读的上一槽位输出）随行；去重保序。
     read_only: list[str] = []
     for candidate in (
         str(resolved_path),
         baseline_dir,
         *sources.prior_artifacts,
-        *sources.read_only_extras,
     ):
         if candidate and candidate not in read_only:
             read_only.append(candidate)

@@ -7,8 +7,8 @@
 任务在运行则返回 False，迁移推迟到下一个 tick 重试（不阻塞等待）。这保证新阶段
 在资源静默的状态下开始——例如进入算子调优前服务已停、显存已释放。
 
-``advance()`` 的副作用：从 DECIDE 迁往 E_PRIME_REPROFILE 时递增轮号（宏
-循环边界）；从 OPERATOR_TUNING 拒绝回流 F_DISTILL 时同样递增（**换候选即换
+``advance()`` 的副作用：域相位族三边（进域/换域/reloop 回 E′）递增轮号
+（**域调起一次计一
 轮**——调优产物、任务账与调起预算全按轮隔离，不换轮则旧候选的 tuning_result
 与 selected 原样顶着两边的门）；进入 BLOCKED 时记录来源阶段；停止类退出原因
 进入 CLOSE 时写入 run 级停止原因。
@@ -32,7 +32,6 @@ __all__ = [
     "IllegalTransition",
     "PhaseMachine",
     "bumps_slot_round",
-    "hangs_pre_round_shift",
     "rolls_round",
 ]
 
@@ -51,11 +50,8 @@ class IllegalTransition(RuntimeError):
 def rolls_round(source: str, target: str) -> bool:
     """入：``source`` 迁移源阶段、``target`` 目标阶段。出：该迁移边是否递增轮号。
 
-    判据与 :meth:`PhaseMachine.advance` 的递增边（DECIDE → E_PRIME_REPROFILE
-    宏循环边界、OPERATOR_TUNING 拒绝回流换候选、域相位族三边）**同表同源**：
-    advance 改递增判据时本谓词必须同改——它是「换轮事实」的单源投影，hook
-    挂点面另有 :func:`hangs_pre_round_shift`（两支谓词各守各的单一事实，见
-    其 docstring）。
+    判据与 :meth:`PhaseMachine.advance` 的递增边（域相位族三边）**同表同源**：
+    advance 改递增判据时本谓词必须同改——它是「换轮事实」的单源投影。
 
     域相位族三边（域调起一次计一轮）：kernel→DOMAIN 进域＝该域调起占一轮；
     DOMAIN→DOMAIN 换域＝下一域调起占一轮；DOMAIN→E′＝宏 reloop 回 kernel
@@ -64,10 +60,6 @@ def rolls_round(source: str, target: str) -> bool:
     """
     if source == pm.BLOCKED:
         return False  # 解除回原阶段＝原轮待决任务，不换轮（BLOCKED→X 全族同律）
-    if source == pm.DECIDE and target == pm.E_PRIME_REPROFILE:
-        return True
-    if source == pm.OPERATOR_TUNING and target == pm.F_DISTILL:
-        return True
     # 域相位族：进域（kernel 侧两出处）/换域（前向）/reloop 回 kernel
     if pm.is_domain_phase(target):
         return True
@@ -82,12 +74,9 @@ def bumps_slot_round(source: str, target: str) -> bool:
     """入：``source`` 迁移源阶段、``target`` 目标阶段。出：该边是否递增外层槽位轮。
 
     槽位轮＝槽位调用数：进域（kernel 侧两出处）、换域（前向）、reloop 回
-    kernel（新周期起步）各计一次；KERNEL 内部候选弧边（DECIDE→E′ 宏循环、
-    OT→F 换候选）**不计**外层轮——那是单元内部的候选弧账本（``round_no``
-    承载，驱动 round-N/ 盘面与候选弧级内闸）。首入 KERNEL（PRELUDE→KERNEL）
-    ＝第 1 轮：初值即首次槽位调用，不递增。槽位级外闸（衰减门槛／max_rounds）
-    读本计数；与 :func:`rolls_round` 的分野＝外层轮 vs 盘面轮（域族两边同 bump、
-    候选弧只有盘面轮）。
+    kernel（新周期起步）各计一次。首入 KERNEL（PRELUDE→KERNEL）＝第 1 轮：
+    初值即首次槽位调用，不递增。槽位级外闸（衰减门槛／max_rounds）读本计数；
+    与 :func:`rolls_round` 的分野＝外层轮 vs 盘面轮（域族两边同 bump）。
     """
     if source == pm.BLOCKED:
         return False
@@ -96,35 +85,6 @@ def bumps_slot_round(source: str, target: str) -> bool:
     if pm.is_domain_phase(source) and target == pm.E_PRIME_REPROFILE:
         return True
     return False
-
-
-def hangs_pre_round_shift(source: str, target: str) -> bool:
-    """入：``source`` 迁移源阶段、``target`` 目标阶段。出：本迁移边是否挂
-    「轮转移前」维持 hook（hook＝**事件锚定**、非 tick
-    槽位——DECIDE 判卷完成时 continue 与终局**两态皆挂**，加 OPERATOR_TUNING
-    拒绝回流换候选边）。
-
-    谓词＝出 DECIDE 的全部非 BLOCKED 边（continue＝→E_PRIME_REPROFILE、终局＝
-    →ROLLBACK/→CLOSE）∪ :func:`rolls_round`（换轮边族——DECIDE→E′ 与两支
-    谓词都命中，OT→F_DISTILL 经 rolls_round 带入）。三面唯一覆盖者：E2E
-    复采材料（Q 轮落 ``round-N/e2e/profiling/``，与 G 侧不同位、次轮
-    F_DISTILL tick 头读的是新轮目录）／REJECT 与 ROLLBACK 轮的 OT op-bench
-    材料（无 keep 则 post_keep 不点火）／终局轮末批材料（次轮 profile_tail
-    不存在）。BLOCKED 不挂：停车态归 resume 机制，解除回流程相位后本 hook
-    自会接管——挂了只会在 resume 时白蒸一次再被指纹门重用。
-
-    与 :func:`rolls_round` 的分野：那支是 advance 递增判据的同表投影（换轮
-    **事实**面），本支是 hook 挂点面——终局边不递增轮号但同样挂 hook（终局
-    轮的末批材料没有下一个 tick 头接手），故两支不合并、各自跟随自己的判据。
-
-    已知边界照录：objective 快速通道从任意非 DECIDE 中间相位直进 CLOSE
-    （coordinator._tick 的 TARGET_REACHED 分支）不走本 hook——该通道须显式
-    user_goal 才活（缺省 dormant），且其判卷不在 DECIDE 边上；如遇
-    goal 声明 run 的直进收口末批材料搁浅，拓宽点在此。
-    """
-    return rolls_round(source, target) or (
-        source == pm.DECIDE and target != pm.BLOCKED
-    )
 
 
 def _now() -> str:
@@ -178,7 +138,7 @@ class PhaseMachine:
 
     @property
     def round_no(self) -> int:
-        """出：当前轮号（DECIDE → E_PRIME_REPROFILE、OPERATOR_TUNING 拒绝回流时递增）。"""
+        """出：当前轮号（域相位族换轮边递增）。"""
         return self.state.round_no
 
     @property
@@ -288,8 +248,7 @@ class PhaseMachine:
         入：``decision`` 出口判定结果（target / reason / gate_results /
         predicate_inputs / blocked_reason）。出：无——就地更新阶段游标与历史，
         写 ``phase_decision`` 事件；目标非法抛 :class:`IllegalTransition`。
-        副作用：DECIDE → E_PRIME_REPROFILE 与 OPERATOR_TUNING 拒绝回流
-        F_DISTILL 递增轮号（两条换轮边判据的单源投影见模块级
+        副作用：域相位族换轮边递增轮号（判据的单源投影见模块级
         :func:`rolls_round`）；进
         BLOCKED 记来源阶段；停止类 reason 进 CLOSE 时镜像为
         ``stop_reason``。
@@ -339,11 +298,7 @@ class PhaseMachine:
 
         # 开新一轮：换轮判据单源投影 :func:`rolls_round`（本方法改判据时两处
         # 必须同改的风险，由「advance 直接调用投影」根治）。轮是隔离边界——
-        # tuning_result、op-rN、completed_kinds、调起预算全按轮键控：
-        # * DECIDE → E_PRIME_REPROFILE＝kernel 宏循环边界（verdict=continue
-        #   开下一候选弧，E′ 重测入口）；
-        # * OPERATOR_TUNING 拒绝回流 F_DISTILL＝换候选即换轮（弃候选清场，
-        #   旧候选的产物与账不顶新候选的门）；
+        # completed_kinds、调起预算全按轮键控：
         # * 域相位族三边＝域调起一次计一轮：进域/换域各占一轮（max_rounds
         #   防循环门由此自然罩住域链）、reloop 回 kernel＝新周期起步轮。
         if rolls_round(source, target):
@@ -387,40 +342,6 @@ class PhaseMachine:
             detail=detail or f"阻塞解除，回到 {target} 的待决任务",
         )
         self.advance(decision)
-
-    def decide_entry_exhausted(self) -> bool:
-        """本次居留在 DECIDE 的入口是否为候选池耗尽（G_PLAN 的拒尽迁入）。
-
-        供 freeze 注入 ``exhausted_entry`` 运行期事实（「候选池耗尽＝
-        整体停」）。倒查迁移历史找**本次居留段的入口迁移**（迁入 DECIDE 的那条），
-        两条回流不改写入口事实、跳过不认：
-
-        - ``BLOCKED → DECIDE``（unblock 回流）：阻塞前是哪条入口就是哪条；
-        - ``ROLLBACK → DECIDE``（rolled_back 弹回）：rollback_then_stop_exhausted
-          先回退再重判，DECIDE↔ROLLBACK 对踢防重是设计（decide.evaluate 的
-          state_write 非幂等），只认最近一条入口会丢耗尽事实——停退化成续勘。
-
-        history 随 state/phase.json 全量落盘，resume 后查询照常成立。
-        当前相位非 DECIDE 时恒 False。
-
-        成员判据走内层存取器（``DECIDE`` 只作 KERNEL 内层存在——
-        :func:`inner_of` 对全名自反、外层直驻相位为 None，内层判与全名判
-        逐值等价，判定语义零改）。
-        """
-        if self.state.inner != pm.DECIDE:
-            return False
-        for entry in reversed(self.state.history):
-            if entry.get("to") != pm.DECIDE:
-                continue  # DECIDE → X 出口迁移，往前找迁入
-            if entry.get("from") == pm.BLOCKED:
-                continue  # unblock 回流：不改写入口事实
-            if (
-                entry.get("from") == pm.ROLLBACK
-                and entry.get("reason") == pm.ExitReason.ROLLED_BACK
-            ):
-                continue  # ROLLBACK 弹回：同一居留段判定重跑，入口事实沿用
-            return entry.get("reason") == pm.ExitReason.CANDIDATES_EXHAUSTED
-        return False
 
     # ------------------------------------------------------------ 内部
 

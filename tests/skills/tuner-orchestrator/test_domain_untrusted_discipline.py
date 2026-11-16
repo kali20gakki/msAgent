@@ -75,7 +75,6 @@ PLUGINS_PROBE = {
     "serving": {
         "entry": "discipline-probe",
         "invocation": ["probe-runner", "--brief", "{brief}", "--mode", "serve"],
-        "form": "propositional",
     }
 }
 

@@ -114,36 +114,19 @@ def ensure_start_request(
     *,
     health_timeout_sec: float | None = None,
 ) -> dict[str, Any]:
-    """出：「确保服务在运行」的派发配方——机器规划器与 run_test 触发器共用。
+    """出：「确保服务在运行」的派发配方。
 
-    入：``resolved`` 已解析配置（触发器从 ``baseline/resolved.json`` 读，机器
-    用冻结事实里的同一份）、``health_timeout_sec`` 就绪等待上限（``None`` 时
-    省略，执行器按自身缺省 900 处置；机器路径传入规划参数的显式值）。出：
-    ``params``（``reuse_running=True``——查活复用语义，起不来才真起）、
-    ``requires_resources``、``side_effects``；后两者只写在动作目录一处，
-    此处从目录取，不另立第二份。
-
-    这条配方是「服务启停归控制面」在代码里的单点落点（#55）：触发通道要起
-    服务，只能经它拿到与 OP_ACCURACY/OP_PERF handler 完全同一的任务形状——
-    不存在触发器私设的启动参数，单一事实源由共享函数保证，而非由两处代码
-    约定一致。**副作用标记同时是幂等层不复用的开关**（见 dispatcher 幂等
-    段：声明副作用的任务不参与复用）：代起永远真跑，不会命中旧成功记录的
-    幻影复用。
+    入：``resolved`` 已解析配置、``health_timeout_sec`` 就绪等待上限
+    （``None`` 时省略，执行器按自身缺省处置）。
+    出：服务启动任务的参数、资源与副作用标记。
     """
-    from msagent.tuner_orchestrator.policy import actions as ac
-
-    meta = ac.action("service.start")
     params: dict[str, Any] = {"resolved": resolved, "reuse_running": True}
     if health_timeout_sec is not None:
         params["health_timeout_sec"] = health_timeout_sec
     return {
         "params": params,
-        "requires_resources": list(meta.requires_resources)
-        if meta
-        else ["service", "port"],
-        "side_effects": list(meta.side_effects)
-        if meta
-        else ["service_lifecycle"],
+        "requires_resources": ["service", "port"],
+        "side_effects": ["service_lifecycle"],
     }
 
 

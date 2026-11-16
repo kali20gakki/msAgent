@@ -38,6 +38,12 @@ class KernelRoleTextTests(unittest.TestCase):
         self.assertIn("`get_skill(...)`", prompt)
         self.assertIn("role-skills:<id>", prompt)
 
+    def test_cannbot_server_uses_packaged_python_module(self):
+        document = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
+        server = document["mcp_servers"]["cannbot-skills"]
+        self.assertEqual(server["command"], "python")
+        self.assertEqual(server["args"], ["-m", "msagent.cannbot_mcp"])
+
     def test_skill_paths_exist(self):
         document = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
         self.assertNotIn("root", document)

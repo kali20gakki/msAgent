@@ -114,6 +114,19 @@ def _argv(brief_path: Path, *, role: str = "serving-agent") -> list[str]:
     ]
 
 
+def test_config_path_uses_explicit_then_environment_and_rejects_missing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setenv(entry.CONFIG_ENV_VAR, "/env/agent-sdk.yml")
+    assert entry.resolve_config_path("/explicit/agent-sdk.yml") == Path("/explicit/agent-sdk.yml")
+    assert entry.resolve_config_path(None) == Path("/env/agent-sdk.yml")
+    monkeypatch.delenv(entry.CONFIG_ENV_VAR)
+    with pytest.raises(ValueError, match=entry.CONFIG_ENV_VAR):
+        entry.resolve_config_path(None)
+    assert entry.main(["--role", "serving-agent", "/missing/brief.json"]) == 2
+    assert entry.CONFIG_ENV_VAR in capsys.readouterr().err
+
+
 # ---------------------------------------------------------------- 映射与对账
 
 

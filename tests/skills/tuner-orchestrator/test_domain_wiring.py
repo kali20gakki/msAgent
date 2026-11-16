@@ -38,7 +38,7 @@ from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases.predicates import decide_next_phase
 from msagent.tuner_orchestrator.state.store import StateStore
 
-from test_coordinator import FakeService
+from domain_test_support import FakeService
 
 
 @pytest.fixture(autouse=True)
@@ -50,21 +50,19 @@ def _clean_builtin_table():
 
 # ------------------------------------------------- 夹具常量（盘面形态）
 
-# 两槽注册件：serving 提议型 + quant 租借型（链序 serving→quant）
+# 两槽登记条目（链序 serving→quant；所有 agent 均为租借型）
 PLUGINS_TWO = {
     "serving": {
         "entry": "serving-probe",
         "invocation": ["python", "-m", "serving_probe", "--brief", "{brief}"],
-        "form": "propositional",
     },
     "quant": {
         "entry": "quant-probe",
         "invocation": ["python", "-m", "quant_probe", "--brief", "{brief}"],
-        "form": "leased",
     },
 }
 
-PLUGINS_LEASED_ONLY = {"serving": dict(PLUGINS_TWO["serving"], form="leased")}
+PLUGINS_LEASED_ONLY = {"serving": dict(PLUGINS_TWO["serving"])}
 
 RESOLVED = {
     "serve_command": [
@@ -245,7 +243,7 @@ def _write(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
 
-_PLUGINS_PATCH: dict[str, dict] = {}
+_PLUGINS_PATCH: dict[str, dict | None] = {}
 
 
 def seed_run(
@@ -268,8 +266,11 @@ def seed_run(
     _PLUGINS_PATCH.clear()
     if plugins is not None:
         for slot, payload in plugins.items():
-            _PLUGINS_PATCH[str(slot)] = dict(payload)
-            dreg.BUILTIN_AGENTS[str(slot)] = dict(payload)
+            name = str(slot)
+            if name not in _PLUGINS_PATCH:
+                existing = dreg.BUILTIN_AGENTS.get(name)
+                _PLUGINS_PATCH[name] = dict(existing) if existing is not None else None
+            dreg.BUILTIN_AGENTS[name] = dict(payload)
     run_dir = tmp_path / "tuner-demo"
     (run_dir / "state").mkdir(parents=True, exist_ok=True)
     if state is not None:
@@ -287,8 +288,11 @@ def seed_run(
 def _restore_builtin_table() -> None:
     from msagent.tuner_orchestrator.domains import registry as dreg
 
-    for slot in list(_PLUGINS_PATCH):
-        dreg.BUILTIN_AGENTS.pop(slot, None)
+    for slot, original in _PLUGINS_PATCH.items():
+        if original is None:
+            dreg.BUILTIN_AGENTS.pop(slot, None)
+        else:
+            dreg.BUILTIN_AGENTS[slot] = original
     _PLUGINS_PATCH.clear()
 
 
@@ -383,13 +387,19 @@ def _spawn_ready(run_dir: Path) -> None:
 # ------------------------------------------------- 注册面路由三键
 
 
-def test_routing_keys_absent_for_old_runs(tmp_path):
-    """老 run（skip_domains 键缺席＝全跳过）：路由键 None（freeze 不注入）——
-    与改造前「无注册件」行为逐字等价（方案 §3.3 零数据迁移承诺）。"""
+def test_missing_skip_key_defaults_to_registered_domain_route(tmp_path):
+    """新实现缺少跳过名单时仍由内置登记表路由，kernel 不会被跳过。"""
     run_dir = seed_run(tmp_path)
     coordinator = coordinator_for(run_dir, extra_params={"skip_domains": None})
     try:
-        assert coordinator._domain_routing_keys() is None  # noqa: SLF001
+        assert coordinator._domain_routing_keys() == {  # noqa: SLF001
+            "domain_registry_active": True,
+            "domain_registry_errors": [],
+            "domain_next_phase": pm.DOMAIN_SERVING,
+        }
+        registry, errors = coordinator._domain_registry()  # noqa: SLF001
+        assert not errors
+        assert registry.entry_for("kernel") is not None
     finally:
         coordinator.close()
 
@@ -406,7 +416,7 @@ def test_routing_keys_name_the_first_unvisited_domain(tmp_path):
             "domain_next_phase": pm.DOMAIN_SERVING,
         }
         coordinator.machine.state.history.append(
-            {"from": pm.DECIDE, "to": pm.DOMAIN_SERVING}
+            {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING}
         )
         assert (
             coordinator._domain_routing_keys()["domain_next_phase"]  # noqa: SLF001
@@ -430,7 +440,7 @@ def test_visited_slots_stop_at_the_macro_cycle_boundary(tmp_path):
     try:
         coordinator.machine.state.history.extend(
             [
-                {"from": pm.DECIDE, "to": pm.DOMAIN_QUANT},
+                {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_QUANT},
                 {"from": pm.DOMAIN_QUANT, "to": pm.E_PRIME_REPROFILE},
                 {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING},
             ]
@@ -477,16 +487,14 @@ def test_ensure_state_starts_leased_at_yield(tmp_path):
         coordinator.close()
 
 
-def test_ensure_state_starts_propositional_at_spawn(tmp_path):
-    """提议型无让渡面（脊柱照常自持 serve），直接发车。"""
-    run_dir = seed_run(
-        tmp_path, plugins=PLUGINS_TWO, state=_state(form="propositional")
-    )
+def test_ensure_state_starts_without_explicit_form_at_yield(tmp_path):
+    """分型退役后，即使旧状态字典缺形态键也从让渡起步。"""
+    run_dir = seed_run(tmp_path, plugins=PLUGINS_TWO)
     coordinator = coordinator_for(run_dir)
     try:
         coordinator._ensure_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
         state = _read_state(run_dir)
-        assert state["domain_state"] == dm.DOMAIN_SPAWN
+        assert state["domain_state"] == dm.DOMAIN_YIELD
     finally:
         coordinator.close()
 
@@ -508,14 +516,13 @@ def test_ensure_state_is_idempotent(tmp_path):
         coordinator.close()
 
 
-def test_ensure_state_writes_nothing_without_a_registry(tmp_path):
-    """无注册件不起笔——谓词侧 BLOCKED 不在（老 run 形），文件缺席＝freeze
-    走「未起笔」分支，行为与装前零差异。"""
+def test_ensure_state_uses_builtin_registry_by_default(tmp_path):
+    """缺省注册表仍含内置 serving，进域时须起笔。"""
     run_dir = seed_run(tmp_path)
     coordinator = coordinator_for(run_dir)
     try:
         coordinator._ensure_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
-        assert not dm.domain_state_path(run_dir, 1).is_file()
+        assert _read_state(run_dir)["domain_state"] == dm.DOMAIN_YIELD
     finally:
         coordinator.close()
 
@@ -538,12 +545,18 @@ def test_ensure_state_writes_nothing_for_an_unregistered_slot(tmp_path):
     """相位槽位未注册（只注册了 quant 却走到 serving 相位）＝结构性异常，
     不落笔——同「起笔不抢停车」纪律。"""
     run_dir = seed_run(tmp_path, plugins={"quant": PLUGINS_TWO["quant"]})
-    coordinator = coordinator_for(run_dir)
+    from msagent.tuner_orchestrator.domains import registry as dreg
+
+    builtin_serving = dreg.BUILTIN_AGENTS.pop("serving")
     try:
-        coordinator._ensure_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
-        assert not dm.domain_state_path(run_dir, 1).is_file()
+        coordinator = coordinator_for(run_dir)
+        try:
+            coordinator._ensure_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
+            assert not dm.domain_state_path(run_dir, 1).is_file()
+        finally:
+            coordinator.close()
     finally:
-        coordinator.close()
+        dreg.BUILTIN_AGENTS["serving"] = builtin_serving
 
 
 # ------------------------------------------------- 迁移与记账（真实冻结路径）
@@ -554,7 +567,7 @@ def test_yield_advances_to_spawn_once_stopped(tmp_path):
     run_dir = seed_run(
         tmp_path,
         plugins=PLUGINS_LEASED_ONLY,
-        state=_state(domain_state=dm.DOMAIN_YIELD, form="leased"),
+        state=_state(domain_state=dm.DOMAIN_YIELD),
     )
     coordinator = coordinator_for(run_dir)
     try:
@@ -577,7 +590,7 @@ def test_yield_without_a_confirmed_stop_stays(tmp_path):
     run_dir = seed_run(
         tmp_path,
         plugins=PLUGINS_LEASED_ONLY,
-        state=_state(domain_state=dm.DOMAIN_YIELD, form="leased"),
+        state=_state(domain_state=dm.DOMAIN_YIELD),
     )
     coordinator = coordinator_for(run_dir)
     try:
@@ -916,7 +929,7 @@ def test_yield_plans_the_stop(tmp_path):
     run_dir = seed_run(
         tmp_path,
         plugins=PLUGINS_LEASED_ONLY,
-        state=_state(domain_state=dm.DOMAIN_YIELD, form="leased"),
+        state=_state(domain_state=dm.DOMAIN_YIELD),
     )
     coordinator = coordinator_for(run_dir)
     try:
@@ -932,7 +945,7 @@ def test_yield_waits_once_stopped(tmp_path):
     run_dir = seed_run(
         tmp_path,
         plugins=PLUGINS_LEASED_ONLY,
-        state=_state(domain_state=dm.DOMAIN_YIELD, form="leased"),
+        state=_state(domain_state=dm.DOMAIN_YIELD),
     )
     coordinator = coordinator_for(run_dir)
     try:
@@ -966,13 +979,151 @@ def test_spawn_dispatches_the_brief(tmp_path):
         coordinator.close()
 
 
+def test_prior_watermark_uses_history_across_independent_slot_counters(tmp_path):
+    """quant 首次调用须承接 serving 第二次调用的水位，不能比较 r1 与 r2。"""
+    run_dir = seed_run(tmp_path, plugins=PLUGINS_TWO, state=_state(), resolved=True)
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator.machine.state.history.extend([
+            {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING, "macro_cycle": 0},
+            {"from": pm.DOMAIN_SERVING, "to": pm.E_PRIME_REPROFILE, "macro_cycle": 0},
+            {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING, "macro_cycle": 1},
+            {"from": pm.DOMAIN_SERVING, "to": pm.DOMAIN_QUANT, "macro_cycle": 1},
+        ])
+        coordinator.machine.state.phase = pm.DOMAIN_QUANT
+        _write(run_dir / "domains" / "serving" / "c0-r1" / "domain_verdict.json", {"watermark_median": 10.0})
+        _write(run_dir / "domains" / "serving" / "c1-r2" / "domain_verdict.json", {"watermark_median": 20.0})
+        assert coordinator._domain_prior_watermark() == 20.0  # noqa: SLF001
+    finally:
+        coordinator.close()
+
+
+def test_domain_freeze_uses_slot_brief_when_outer_round_differs(tmp_path):
+    """冻结判定输入要读 r1 任务书，而不是外层第 4 轮同名目录。"""
+    from msagent.tuner_orchestrator.domains.brief import build_domain_brief
+    from test_domain_brief_and_verify import _sources
+
+    state = _state()
+    run_dir = seed_run(tmp_path, plugins=PLUGINS_TWO, state=state, resolved=True)
+    _write(dm.domain_state_path(run_dir, 4), state)
+    workspace = _workspace(run_dir)
+    brief = build_domain_brief(_sources(run_dir=str(run_dir)))
+    _write(workspace / "handoff_brief.json", brief)
+    frozen = dm.freeze_domain_inputs(
+        run_dir,
+        phase=pm.DOMAIN_SERVING,
+        round_no=4,
+        extra={"slot_invocation_no": 1},
+    )
+    assert frozen["baseline_median"] == brief["baseline_reference"]["metrics"]["throughput_qps"]
+
+
+def test_domain_result_reads_slot_workspace_when_outer_round_differs(tmp_path):
+    """域结果与提案的读侧须与发车、收账使用相同的槽位调用次数。"""
+    run_dir = seed_run(tmp_path, plugins=PLUGINS_TWO, state=_state(), resolved=True)
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator.machine.state.history.append(
+            {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING}
+        )
+        state = {"slot": "serving", "macro_cycle": 0}
+        workspace = run_dir / "domains" / "serving" / "c0-r1"
+        _write(workspace / "result.json", {"status": "completed", "proposals": []})
+        assert coordinator._read_domain_result(state, 4) == {  # noqa: SLF001
+            "status": "completed", "proposals": []
+        }
+    finally:
+        coordinator.close()
+
+
+def test_apply_reads_proposal_using_slot_invocation_number(tmp_path):
+    """外层第 4 轮应用域第 1 次调用的提案，不读取不存在的 r4。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(
+            domain_state=dm.DOMAIN_APPLY,
+            proposal_ids=["p-flags"],
+            proposal_kinds={"p-flags": "serving_flags"},
+        ),
+        resolved=True,
+    )
+    _result(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator.machine.state.history.append(
+            {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING}
+        )
+        context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.DOMAIN_SERVING,
+            round_no=4,
+            inputs={
+                "slot": "serving",
+                "macro_cycle": 0,
+                "slot_invocation_no": 1,
+                "current_proposal_id": "p-flags",
+                "proposal_kinds": {"p-flags": "serving_flags"},
+            },
+            resolved=RESOLVED,
+            params=coordinator.params,
+        )
+        assert handlers._domain_proposal(context, "p-flags")["id"] == "p-flags"  # noqa: SLF001
+    finally:
+        coordinator.close()
+
+
+def test_domain_spawn_and_collect_use_the_slot_invocation_number(tmp_path):
+    """外层轮号不等于域调用次数时，发车和收账仍指向同一工作区。"""
+    run_dir = seed_run(
+        tmp_path, plugins=PLUGINS_TWO, state=_state(), resolved=True
+    )
+    _spawn_ready(run_dir)
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator.machine.state.history.append(
+            {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING}
+        )
+        spawn_context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.DOMAIN_SERVING,
+            round_no=4,
+            inputs={
+                **coordinator._freeze(pm.DOMAIN_SERVING, 1),  # noqa: SLF001
+                "domain_state": dm.DOMAIN_SPAWN,
+                "slot_invocation_no": 1,
+            },
+            resolved=RESOLVED,
+            params=coordinator.params,
+        )
+        spawn = handlers.plan_tasks(spawn_context)
+        assert [task.kind for task in spawn] == ["domain.spawn"]
+        assert spawn[0].params["round_no"] == 1
+        assert spawn[0].params["brief"]["brief_id"] == "brief-serving-c0-r1"
+
+        collect_context = handlers.PlanContext(
+            coordinator.store,
+            phase=pm.DOMAIN_SERVING,
+            round_no=4,
+            inputs={**spawn_context.inputs, "domain_state": dm.DOMAIN_COLLECT},
+            resolved=RESOLVED,
+            params=coordinator.params,
+        )
+        collect = handlers.plan_tasks(collect_context)
+        assert [task.kind for task in collect] == ["domain.collect"]
+        assert collect[0].params["round_no"] == 1
+    finally:
+        coordinator.close()
+
+
+
 def test_leased_spawn_carries_the_card_grant(tmp_path):
-    """租借型：卡号坐标从装配好的 brief 取（hardware.cards 与
+    """发车带卡号坐标：从装配好的 brief 取（hardware.cards 与
     resource_grant 同源——派发面不第二次解析）。"""
     run_dir = seed_run(
         tmp_path,
         plugins=PLUGINS_LEASED_ONLY,
-        state=_state(form="leased"),
+        state=_state(),
         resolved=True,
     )
     _spawn_ready(run_dir)
@@ -1362,68 +1513,6 @@ def test_control_and_unknown_states_plan_nothing(tmp_path):
 # ------------------------------------------------- 相位出口（谓词接线）
 
 
-def test_g_plan_redirects_non_operator_bottlenecks_to_the_domain_arc(
-    tmp_path,
-):
-    """非算子瓶颈正是域插件的主场：注册域未走完时改道域弧（黑盒插件逐提案
-    真测真采纳），kernel 弧的收口建议随交卸存档。"""
-    run_dir = seed_run(
-        tmp_path,
-        plugins=PLUGINS_TWO,
-        hotspots={"round": 1, "non_operator": True, "candidates": []},
-    )
-    coordinator = coordinator_for(run_dir)
-    try:
-        inputs = coordinator._freeze(pm.G_PLAN, 1)  # noqa: SLF001
-        assert inputs["domain_registry_active"] is True
-        assert inputs["domain_next_phase"] == pm.DOMAIN_SERVING
-        decision = decide_next_phase(inputs)
-        assert decision is not None
-        assert decision.target == pm.DOMAIN_SERVING
-        assert decision.reason == pm.ExitReason.DOMAIN_HANDOFF
-    finally:
-        coordinator.close()
-
-
-def test_g_plan_without_a_registry_keeps_the_legacy_close(tmp_path):
-    """老 run（skip_domains 键缺席）＝三键全缺＝退化形：非算子瓶颈照旧
-    CLOSE_NON_OPERATOR（行为与装前零差异——方案 §3.3 兼容承诺）。"""
-    run_dir = seed_run(
-        tmp_path,
-        hotspots={"round": 1, "non_operator": True, "candidates": []},
-    )
-    coordinator = coordinator_for(run_dir, extra_params={"skip_domains": None})
-    try:
-        inputs = coordinator._freeze(pm.G_PLAN, 1)  # noqa: SLF001
-        assert "domain_registry_active" not in inputs
-        decision = decide_next_phase(inputs)
-        assert decision is not None
-        assert decision.target == pm.CLOSE
-        assert decision.reason == pm.ExitReason.CLOSE_NON_OPERATOR
-    finally:
-        coordinator.close()
-
-
-def test_skip_all_domains_hands_back_the_legacy_close(tmp_path):
-    """全部域被 --skip-domains 跳过＝无域可接手：非算子瓶颈照旧收口（跳过
-    的效果＝没接入；BLOCKED_DOMAIN_REGISTRY 停车面随文件注册退役）。"""
-    run_dir = seed_run(
-        tmp_path,
-        hotspots={"round": 1, "non_operator": True, "candidates": []},
-    )
-    coordinator = coordinator_for(
-        run_dir, extra_params={"skip_domains": ("serving",)}
-    )
-    try:
-        inputs = coordinator._freeze(pm.G_PLAN, 1)  # noqa: SLF001
-        decision = decide_next_phase(inputs)
-        assert decision is not None
-        assert decision.target == pm.CLOSE
-        assert decision.reason == pm.ExitReason.CLOSE_NON_OPERATOR
-    finally:
-        coordinator.close()
-
-
 def test_domain_phase_exits_only_from_control(tmp_path):
     """子状态未到 CONTROL 恒 None（域轮推进中——「派什么」归子状态机的派
     发表，相位层不越权）；到 CONTROL 才走四动映射（switch_domain＝链内
@@ -1443,7 +1532,7 @@ def test_domain_phase_exits_only_from_control(tmp_path):
         # CONTROL＋链推进终局（round_outcome=delivered）＋链内还有下一域
         # → DOMAIN_QUANT（四动脊柱自判：五裁①，迁移原因单源映射 outcome）
         coordinator.machine.state.history.append(
-            {"from": pm.DECIDE, "to": pm.DOMAIN_SERVING}
+            {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING}
         )
         _write(
             dm.domain_state_path(run_dir, 1),

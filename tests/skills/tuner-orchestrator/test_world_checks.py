@@ -7,7 +7,7 @@
    无件＝键缺席＝新门 inert，行为与装前一致。
 2. **查3 判定语义**：``held_by_other`` ＝绑定失败 × 本 run 持有者不活。
    持有者判活用 pid 活性而非健康（冷启动期自己绑住的口不误判）；
-   operator_only 整面不探；探针自身故障 fail-open 不拦。
+   租借让渡期间不探端口；探针自身故障 fail-open 不拦。
 3. **fail-soft**：任一探失败只记该查 ``error``，不拖垮其余查；服务面失明时
    端口门不点火（探针故障≠世界故障）。
 4. **门**：decide_next_phase 预相位段读 ``port_held_by_other`` → BLOCKED_ENV
@@ -150,22 +150,7 @@ def test_held_by_other_needs_binding_failure_and_dead_holder(
     assert world["port"]["held_by_other"] is False
 
 
-def test_operator_only_does_not_probe_the_port(tmp_path, monkeypatch, cards_unprobed):
-    """不起服的模式整面不探——连绑定探测都不做（判据在采集侧就分好）。"""
-    run = _resolved_run(tmp_path)
-    calls: list[int] = []
-    monkeypatch.setattr(
-        checks, "port_bind_available", lambda port: calls.append(port) or False
-    )
-    world = checks.run_world_checks(
-        run, intent_mode="operator_only", monotonic=lambda: 0.0
-    )
-    assert world["port"]["probed"] is False
-    assert world["port"]["held_by_other"] is False
-    assert calls == []
-    assert world["port"]["service_expected"] is False
-
-
+# ---------------------------------------------------------------- 租借让渡时的端口门
 def test_leased_handoff_active_does_not_probe_the_port(
     tmp_path, monkeypatch, cards_unprobed
 ):
@@ -383,11 +368,10 @@ def test_held_port_blocks_with_env_reason_and_remedy():
 
 
 @pytest.mark.parametrize(
-    "phase", [pm.PREFLIGHT, pm.BASELINE, pm.E2E_VALIDATE, pm.G_PLAN]
+    "phase", [pm.PREFLIGHT, pm.BASELINE, pm.PROFILE, pm.E_PRIME_REPROFILE]
 )
 def test_held_port_blocks_across_phases(phase):
-    """门在预相位段＝全相位统一（一律 BLOCKED；相位清单才会漂）。
-    不因「当前阶段暂时用不着端口」放行——端口不会自己空出来，早停泊早给人信号。"""
+    """端口占用在现役前置与 kernel 相位均须停车。"""
     decision = predicates.decide_next_phase(
         _gate_inputs(phase=phase, port_held_by_other=True)
     )

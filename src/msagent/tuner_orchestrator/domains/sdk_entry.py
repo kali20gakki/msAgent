@@ -1,14 +1,8 @@
-"""域插件弹头的 Agent SDK 启动器（argv 模板的换弹目标）。
+"""域 agent 的 Agent SDK 启动器（登记表 argv 模板的目标）。
 
-一次调用全程：读 brief（我方 schema 校验）→ 组装 prompt（brief 全文＋
-指路段，不增删事实）→ 路径围栏（workspace/result_path 须在 run 根内）
-→ 经 :class:`msagent.agent_sdk.sdk.AgentSDK` 调起注册角色 → 对账
-（结构化输出解析对象 vs 盘上 result.json）→ 退出码。
-
-机器面零改：本件是 ``domain_plugins.json`` 的 invocation 指向的一个普通
-python 进程——spawn/collect、租约梯、REAP、崩溃恢复全部照旧；回退＝argv
-指回确定性桩。对账纪律：result.json 是 agent 亲手交的卷，启动器不代写
-不代改——不一致＝域违约、非零退出，交 collect 侧按无卷退出处置。
+读 brief、调起配置中的角色，并比对结构化输出与盘上的交卷文件。
+配置路径可由 --config 或部署环境变量 TUNER_DOMAIN_AGENT_CONFIG 提供；
+登记表无需包含机器绝对路径。
 """
 
 from __future__ import annotations
@@ -27,9 +21,19 @@ from msagent.tuner_orchestrator.domains.handoff import validate_domain_brief
 __all__ = [
     "build_prompt",
     "main",
+    "resolve_config_path",
 ]
 
 ENTRY_NAME = "sdk-entry"
+CONFIG_ENV_VAR = "TUNER_DOMAIN_AGENT_CONFIG"
+
+
+def resolve_config_path(cli_value: str | None) -> Path:
+    """使用显式配置路径，或从部署环境获取路径；缺席时拒绝启动。"""
+    value = cli_value or os.environ.get(CONFIG_ENV_VAR)
+    if not value:
+        raise ValueError(f"未提供 --config，且 {CONFIG_ENV_VAR} 未设置")
+    return Path(value)
 
 # spawn 注入面（executors/domain.py 的 spawn_env_table）：REAP 标＝本次
 # 发车的收割标记；内层自停预算＝租约减收队余量。
@@ -154,7 +158,7 @@ def _invoke_role(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """启动器入口（``python -m … --config <yml> --role <id> <brief>``）。
+    """启动器入口（``python -m … [--config <yml>] --role <id> <brief>``）。
 
     出：0＝调起完成且对账过；1＝调起未完成或域违约（不写不删任何卷）；
     2＝用法/brief 不可用（与确定性桩同款 fail-closed 形）。
@@ -164,7 +168,8 @@ def main(argv: list[str] | None = None) -> int:
         description="域插件 Agent SDK 启动器（argv 模板换弹目标）",
     )
     parser.add_argument(
-        "--config", required=True, help="agent-sdk.yml 路径（run 冻结副本）"
+        "--config", default=None,
+        help=f"agent-sdk.yml 路径（缺省从 {CONFIG_ENV_VAR} 环境变量读取）",
     )
     parser.add_argument(
         "--role", required=True, help="YAML 角色 id（与槽位一一对应）"
@@ -174,6 +179,11 @@ def main(argv: list[str] | None = None) -> int:
         help="handoff_brief.json 落盘路径（argv 模板 {brief} 替换位）",
     )
     args = parser.parse_args(argv)
+    try:
+        config_path = resolve_config_path(args.config)
+    except ValueError as exc:
+        print(f"{ENTRY_NAME}: {exc}", file=sys.stderr)
+        return 2
 
     brief_path = Path(args.brief)
     try:
@@ -207,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
     invocation_id = f"{brief['brief_id']}:{reap_mark}"
 
     result = _invoke_role(
-        config_path=Path(args.config),
+        config_path=config_path,
         role_id=args.role,
         prompt=build_prompt(brief),
         brief=brief,

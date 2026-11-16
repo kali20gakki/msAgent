@@ -373,12 +373,9 @@ def test_hard_condition_blocks_every_phase():
         pm.BASELINE,
         pm.PROFILE,
         pm.E_PRIME_REPROFILE,
-        pm.F_DISTILL,
-        pm.G_PLAN,
-        pm.OPERATOR_TUNING,
-        pm.REDEPLOY,
-        pm.E2E_VALIDATE,
-        pm.DECIDE,
+        pm.DOMAIN_SERVING,
+        pm.DOMAIN_QUANT,
+        pm.DOMAIN_HYPERPARAM,
     ):
         decision = decide_next_phase(blocking_inputs(phase))
         assert decision is not None and decision.blocked_reason == "BLOCKED_ENV", (

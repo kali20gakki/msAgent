@@ -18,6 +18,8 @@ def native_server(server: MCPServerSpec) -> dict:
     if server.transport == "stdio":
         command = server.command
         args = list(server.args)
+        if command == "python" and args[:2] == ["-m", "msagent.cannbot_mcp"]:
+            command = sys.executable
         if server.cwd is not None:
             # 原生 stdio 参数没有单独 cwd；用 Python 切目录后 exec，避免 shell 拼接。
             args = [

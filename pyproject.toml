@@ -1,79 +1,41 @@
 [project]
 name = "mindstudio-agent"
 version = "26.1.2"
-description = "AI assistant for Ascend NPU profiling analysis, bottleneck diagnosis, and optimization guidance"
+description = "Standalone Ascend NPU tuning orchestrator with external agents"
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.11"
 
 dependencies = [
-    "aiofiles~=25.1.0",
-    "aiosqlite~=0.22.1",
+    # 编排器与 agent 调起底座
     "claude-agent-sdk~=0.2.180",
-    "deepagents==0.4.8",
-    "duckduckgo-search>=8.0.0,<9.0.0",
-    "httpx>=0.28.0,<1.0.0",
-    "json-repair>=0.54.3,<0.59.0",
-    "langchain~=1.3.9",
-    "langchain-anthropic~=1.4.6",
-    "langchain-community~=0.3.31",
-    "langchain-core~=1.4.6",
-    "langchain-google-genai>=4.1.2,<4.3.0",
-    "langchain-mcp-adapters~=0.2.1",
-    "langchain-openai~=1.1.14",
-    "langgraph>=1.2.4,<1.3.0",
-    "langgraph-prebuilt>=1.1.0,<1.2.0",
-    "langgraph-checkpoint-sqlite~=3.1.1",
-    "markdown-it-py~=4.0.0",
-    "mdformat~=1.0.0",
-    "packaging>=24.0,<26.0",
-    "pathspec>=1.0.0,<1.1.0",
-    "prompt-toolkit>=3.0.43,<3.1",
+    "mcp>=1.28.1,<2.0.0",
+    "anyio>=4.0,<5.0",
+    "jsonschema>=4.0,<5.0",
+    # 配置、校验与终端渲染
     "pydantic~=2.12.5",
     "pydantic-settings>=2.12,<2.14",
-    "pyfiglet>=0.8",
-    "pygments-cache~=0.1.3",
     "python-dotenv~=1.2.1",
     "pyyaml~=6.0.3",
     "rich>=14.2,<14.4",
-    "tiktoken>=0.9.0,<1.0.0",
-    "openpyxl>=3.1,<3.2",
+    # kernel agent 挂载的 MCP 分析服务与随包 skill 脚本用到的读写库
     "msprof-mcp==0.1.8",
     "msprof-analyze>=26.1.0",
-    "mcp>=1.28.1,<2.0.0"
+    "openpyxl>=3.1,<3.2",
 ]
-
-[project.scripts]
-msagent = "msagent.cli.bootstrap.app:cli"
-cannbot-skills-mcp = "msagent.cannbot_mcp:main"
 
 [tool.mypy]
 python_version = "3.11"
 mypy_path = ["src"]
 
 [[tool.mypy.overrides]]
-module = [
-    "langchain_mcp_adapters.*",
-    "pygments_cache.*",
-]
+module = ["yaml", "yaml.*", "jsonschema", "jsonschema.*"]
 ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = ["yaml", "yaml.*", "aiofiles", "aiofiles.*"]
-ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = "msagent.mcp.factory"
-disable_error_code = ["assignment", "index", "typeddict-unknown-key", "arg-type"]
 
 [tool.pytest.ini_options]
 pythonpath = [".", "src"]
 testpaths = ["tests"]
 markers = [
     "integration: mark test as integration test with real HTTP connections",
-]
-filterwarnings = [
-    "ignore:LangSmith now uses UUID v7:UserWarning:pydantic.v1.main",
-    "ignore:Using fallback GPT-2 tokenizer.*:UserWarning",
 ]
 
 [build-system]
@@ -90,6 +52,7 @@ force-include = { "src/msagent/py.typed" = "msagent/py.typed" }
 only-include = [
     ".python-version",
     "README.md",
+    "hatch_build.py",
     "pyproject.toml",
     "resources",
     "run.py",

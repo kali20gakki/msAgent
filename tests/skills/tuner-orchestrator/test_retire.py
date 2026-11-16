@@ -18,10 +18,9 @@ from pathlib import Path
 
 import pytest
 
-from msagent.tuner_orchestrator.executors import patch as pt
+from msagent.tuner_orchestrator import retire_tree as pt
 from msagent.tuner_orchestrator.executors.base import ExecutorDeps
-from msagent.tuner_orchestrator.executors.rebuild import CLASS_VLLM_ASCEND_CSRC
-from msagent.tuner_orchestrator.retire import retire_run
+from msagent.tuner_orchestrator.retire import CLASS_VLLM_ASCEND_CSRC, retire_run
 from msagent.tuner_orchestrator.state.store import StateStore
 
 pytestmark = pytest.mark.skipif(

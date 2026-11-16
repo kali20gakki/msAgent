@@ -16,19 +16,10 @@ from typing import Any
 
 from msagent.tuner_orchestrator.executors import (
     benchmark,
-    code_search,
-    decide,
-    distill,
     domain,
     env,
-    keep,
-    lab,
-    operator,
     profiling,
-    proposal,
-    redeploy,
     report,
-    rollback,
     service,
 )
 from msagent.tuner_orchestrator.executors.base import ExecutorDeps
@@ -42,17 +33,8 @@ _MODULES = (
     service,
     benchmark,
     profiling,
-    operator,
-    proposal,
-    decide,
-    distill,
     domain,
-    keep,
-    rollback,
     report,
-    redeploy,
-    lab,
-    code_search,
 )
 
 

@@ -1,126 +1,46 @@
 ---
 name: tuner
 description: >
-  tuner 调优 run 的人面监控壳（驱动形态 A，已裁：脊柱自驱跑到底，本 skill 只监控
-  不控制——控制流 100% 在脊柱 Python，LLM 不进控制链路）。四职能：起跑（detached
-  起脊柱进程，ssh/容器两形态）／状态查询（status＋events 游标续看＋DB 直读取证）／
-  审批转达（pending_approvals 呈人面、approve 回填）／收工报告（report＋终态判读）。
-  一切动作都是只读查询或 CLI 转达，不代行 analyst/operator 会话内的任何工作。
-  在与 run 同机（或可 ssh 到 run 机）的 Claude 会话里以 /tuner [任务说明] 调起。
-keywords: [tuner, monitor, shell, 起跑, 状态查询, 审批, 收工报告, orchestration, run]
+  调优编排器的人面监控壳：按明确授权启动或恢复 run，查询状态与事件，
+  并在结束后读取报告。不替外部 agent 优化，不修改 run 数据和产物。
+keywords: [tuner, monitor, 起跑, 状态查询, 收工报告, orchestration, run]
 ---
 
-# tuner 监控壳（/tuner）
+# /tuner：启动与观察调优任务
 
-## 定位与红线
+现役入口是 `python run.py tuner …`（在仓库根目录运行）；安装包不提供 `msagent` 命令。编排器自己驱动 PRELUDE → 外部租借型 kernel agent → 已登记的可选域 agent → 收口。没有 analyst/operator 的人工交接、审批回填或提议型 kernel 分支。命令和参数的现役说明见 `docs/tuner/tuner_cli_reference.md`。
 
-脊柱（tick 循环＋相位机）自驱跑到底；本 skill 是人面监控壳：**起跑、看状态、转
-达审批、收工报告**，仅此四件。红线：
+## 红线
 
-- **不进控制路径**：不代行 analyst/operator 会话内的工作（人工角色禁代行），
-  不改控制态、不动 DB、不碰工作树；一切对 run 的写入只有两处——起跑命令本身
-  与 `msagent tuner approve` 回填审批。
-- **报文不信，盘上取证**（OT-3b 铁律）：执行器报文只当线索；事实以
-  `events/events.jsonl` 与 `state/coordinator.db`（SQLite，取证真源）为准。
-- **mid-run 勿装机**：run 进行中不动 NPU 机现场；装机排 post-run/停泊窗。
-- **装→验→起三步分开**：验的是装进去的那份（`code-id` 先行），合并执行曾换来
-  一整轮白跑。
+- 启动、恢复、停止、部署等会改变机器或 run 的动作，须取得本次操作的明确授权；不能因过去批准过相似动作便推断本次也获批。
+- 不替 agent 写结果、改配置、动数据库或重写历史记录。尤其不要手动清理任何老 run 目录、产物或远端现场。
+- 运行中的 NPU run 不装机；部署必须分成**装机 → 核实装入版本 → 启动**三步。验证的是实际安装体，不是本地源码。
+- 凭证只通过部署环境提供；不要把密钥写进 `.env` 或日志，也不要打印。
+- 旧七阶段 run 不能由现役相位机继续；`replay` 不能完整复算已删除的旧算子判定器。遇到旧 run 先保留现场，报告当前阶段与代码版本，不擅自升级或恢复。
 
-`/tuner` 后面的任务说明就是人面的当次点名：翻译成下面的命令形态、呈报确认后
-执行，超出四职能的要求（改配置、动产物、装机）一律呈报不代做。
+## 启动（得到明确授权后）
 
-## 起跑（detached 起脊柱进程）
+先确定 run 所在机器、代码路径、安装体、工作目录、模型、配置与 run 区；不要按旧 run 的命令原样套用。通常采用编排器自己的后台模式，不用 `nohup` 拼接多个 shell 命令：
 
-1. **装机核对**（新装/换码面后必做；已核对过的码面可跳过）：
+```bash
+python run.py tuner code-id --expect E_PRIME_REPROFILE --json
+python run.py tuner run --model <模型名> --config <e2e_config.yaml> \
+  --runs-root <run区> --detach --json
+```
 
-   ```
-   msagent tuner code-id
-   ```
+`--budget-minutes` 与 `--max-rounds` 默认不设；仅在任务明确要求时传入。`--skip-domains` 可跳过**可选**域，不能跳过 kernel。kernel 启动依赖部署环境给出的 `TUNER_KERNEL_AGENT_CONFIG`。`--detach` 的返回值只表示子进程已启动，不代表任务完成；随后用状态和事件核验。不要在这份技能里硬编码远端地址、容器名、端口或凭证。
 
-   确认装进去的 commit 与预期一致（发车/resume 前必核——双装机面漂移实录：
-   同机 uv tool 面与源码树面各自演化，跑错面等于白跑一轮）。
+## 观察与取证
 
-2. **翻译任务说明为起跑命令**。关键缺省与调优纪律对齐（缺省不设、显式才生效）：
+```bash
+python run.py tuner status <run_dir> --json
+python run.py tuner events <run_dir> --since <上次序号> --limit 50 --json
+python run.py tuner follow <run_dir> --observe-only
+python run.py tuner report <run_dir> --json
+```
 
-   ```
-   msagent tuner run --model <模型名> --config <e2e_config.yaml> \
-       [--goal 5.0] [--budget-minutes <N>] [--max-rounds <N>] --auto-agent
-   ```
+先从 `status` 取得最新事件序号；下次使用 `events --since` 只取增量。程序轮询不用 `events --follow`（不会自行结束）；`follow --observe-only` 只供人看，不启动任务。事件与报告是盘面证据，不能把旧命令报文当成现役操作指导。遇到 `blocked` 应报告阻塞原因与证据；排除原因且获本次授权后才调用 `resume <run_dir> --unblock`。`paused`、`budget_exhausted` 同样先报告，不自动续跑。
 
-   - `--auto-agent` 是驱动形态 A 的必需项：交接阶段自动调起对应角色会话，脊柱
-     自驱到底；**不带它会在交接阶段等人接管**。
-   - `--budget-minutes` / `--max-rounds` **缺省不设**（与 skill 模式停止条件同
-     口径）；用户没在任务说明里点名预算就不要替他设。
-   - run 目录缺省按 `<模型名>-<时间戳>` 生成在当前工作目录下，也可
-     `--run-dir` 显式指定（须为空目录）。
+## 收工
 
-3. **detached 执行**（进程要活得过 ssh 会话退出）：
-
-   - 容器面（如 115 container_xm，run 区在容器内）：
-
-     ```
-     ssh root@115.120.29.0 'docker exec container_xm bash -lc \
-       "cd /data1/xm/orch-smoke && nohup msagent tuner run --model <M> \
-        --config <cfg> --auto-agent > <run_dir>/launch.log 2>&1 &"'
-     ```
-
-   - 宿主面（如 1.95）：
-
-     ```
-     ssh root@1.95.122.2 'cd /data1/xm/orch-smoke && \
-        nohup msagent tuner run --model <M> --config <cfg> --auto-agent \
-        > <run_dir>/launch.log 2>&1 &'
-     ```
-
-   起跑命令先呈人面确认一句（发车属机器面动作），确认后执行。
-
-4. **起跑自验**（一两分钟内）：`events/events.jsonl` 落首事件（含 code_change
-   码面对号）；`msagent tuner status <run_dir>` 读到相位。起服后 vllm 冷加载约
-   5 分钟才 healthy，等服不算异常。
-
-## 状态查询（读 DB＋events）
-
-- 一眼态：`msagent tuner status <run_dir>`——相位、轮次、最后事件序号、待决
-  审批；`--json` 供机器解析。
-- 事件流：`msagent tuner events <run_dir> --since <最后序号>`（游标续看，配合
-  status 里记的序号；`--follow` 尾随；`--type phase_decision` 等可过滤）。
-- 深挖取证：SQLite 直读 `state/coordinator.db`（任务 params/报文/状态——DB
-  直读优先）；轮状态看 `state/op-rN.json`、`health.json`。
-- **停泊形态判读**：`blocked`（熔断——先取证定根因，排除后
-  `msagent tuner resume <run_dir> --unblock`，失败计数自解除重起）、
-  `paused`（预期操作，`resume` 续）、`budget_exhausted`（预算尽，人裁）。
-  处置呈人面，不自作主张 resume——resume 是机器面动作，须点名。
-
-## 审批转达（pending_approvals → 人面）
-
-status 里出现「待决审批：…」时：
-
-1. 取详情（DB 直读 approvals 行）＋相关事件，**原样呈给人面**：审批标识、什么
-   动作、为什么触发、拒了会怎样。
-2. 人面给出决定后回填：
-
-   ```
-   msagent tuner approve <run_dir> <approval_id> approved|denied
-   ```
-
-   只转达不代决：决定权在人。LLM 不替人答——审批的「人工」环节正是这道门存在
-   的理由。
-
-## 收工报告
-
-run 落终态（`run_stopped` 事件；closed 族 or 停泊）即收工：
-
-1. `msagent tuner report <run_dir>`——终报优先（final_report.md 内联），无终
-   报则最新一轮；`--round N` 看指定轮。
-2. 呈报要点：终态与 stop_reason、增益结论（正/负结果均正式——负结果走
-   REJECT_DECLARED_NEGATIVE 占位披露，零候选读数必须在终报披露）、判死候选
-   边界（run 级，新 run 可复选）。
-3. 退役清理指路（须点名才执行）：`msagent tuner retire <run_dir>` 按账收树面
-   改动（账外只报告）；`--purge` 连产物删、`--provenance-root` 判出厂标配。
-   closed 终态会自动退役（purge=False），报文见 run_retired 事件。
-
-## 监控节奏
-
-长相位（起服、基线、E2E）按 10–15 分钟一档拉 `events --since <游标>`；调起
-窗口（ATTRIBUTION/OPERATOR_TUNING 相位迁移、task_done 密集期）加密。只推进
-游标、不重复拉全量；发现待决审批立即转达、发现停泊立即呈报，其余时刻静默盯守。
+读取 `run_stopped`、`service_released` 等事件及 `report`，照实说明已测结果、未测部分和停止原因。`closed` 时现役协调器有自动退役钩子（不带 `purge`），其结果以 `run_retired`／`auto_retire_failed` 事件为准；这不是手动清理老 run 的授权，绝不补执行已移除的 `retire` 命令。旧算子流程的候选、审批与退役操作仅作历史档案阅读。

@@ -1,23 +1,6 @@
-"""``tuner`` 命令的实现：run / status / events / resume / replay / report 等。
+"""Python 启动器的 tuner 子命令：run/status/events/resume/report 等。
 
-命令对应优化循环的几种操作：
-
-- ``run`` 新建一次 run 并驱动循环，直至结束、阻塞或到达交接点。
-- ``status`` 读取控制态，显示当前阶段、各阶段历史、任务统计与待决审批。
-- ``events`` 读事件流（SQLite 可索引、jsonl 可尾随），``--follow`` 持续输出新增事件。
-- ``resume`` 从控制态恢复后继续驱动。中断恢复、以及 AI 会话完成交接阶段后的续跑
-  都用它——恢复前先经校准清理残留。
-- ``replay`` 用事件流中记录的判定输入重算每次迁移，与当时的结论比对。结论不一致
-  说明判定逻辑已变更，据此可定位哪一次迁移受影响。
-- ``report`` 打印 run 已产出的人读报告（终报优先，否则最新一轮的投射报告）。
-- ``pause`` 协作式停泊：控制文件 + tick 边界生效（tick 可长，等不及用 ``stop``）；
-  ``stop`` 硬停机闸：立即终止 run 进程，善后交给下次 resume 的校准环节。
-- ``retire`` 退役清理：run 停下之后，按它自己记的账收走树上的改动与包内构建
-  产物（账外一律不动、只报告；产物面缺省只盘点，``--purge`` 才删）。
-
-命令本身不含判定或编排逻辑，只负责参数解析、构造协调器与结果呈现。循环为同步
-实现（sqlite、子进程、HTTP 调用皆同步），在异步的命令行入口中经线程执行，避免
-长时间占住事件循环。
+命令行负责参数解析、协调器构造和结果呈现；不包含优化判定逻辑。
 """
 
 from __future__ import annotations
@@ -31,13 +14,8 @@ from typing import Any, Iterator
 
 from msagent.cli.theme import console
 from msagent.tuner_orchestrator import process
-from msagent.tuner_orchestrator import retire as retire_mod
-from msagent.tuner_orchestrator.agents.projection import project
-from msagent.tuner_orchestrator.agents import registry as reg
 from msagent.tuner_orchestrator.agents import session_config as sc
 from msagent.tuner_orchestrator.domains.registry import BUILTIN_AGENTS
-from msagent.tuner_orchestrator.phases import handoff
-from msagent.tuner_orchestrator.agents.prompts import render_handoff, render_role
 from msagent.tuner_orchestrator.coordinator import Coordinator, RunOutcome
 from msagent.tuner_orchestrator.phases import model as pm
 from msagent.tuner_orchestrator.phases.predicates import decide_next_phase
@@ -66,12 +44,11 @@ def add_tuner_parser(subparsers: Any) -> None:
     入：``subparsers`` 顶层解析器的子命令集合。出：无。
     """
     parser = subparsers.add_parser(
-        "tuner", help="Model-level tuning orchestration (run/status/resume/replay/approve)"
+        "tuner", help="Model-level tuning orchestration (run/status/resume/replay)"
     )
     actions = parser.add_subparsers(
         dest="tuner_action",
-        metavar="{run,status,events,resume,retest,replay,handoff-prompt,code-id,"
-        "approve,report,pause,stop}",
+        metavar="{run,status,events,resume,replay,code-id,report,pause,stop}",
     )
 
     run_parser = actions.add_parser("run", help="Start a new tuning run")
@@ -87,8 +64,8 @@ def add_tuner_parser(subparsers: Any) -> None:
     run_parser.add_argument(
         "--mode",
         default="full_loop",
-        choices=("full_loop", "analysis_only", "operator_only"),
-        help="意图模式：完整循环 / 仅分析 / 仅算子优化",
+        choices=("full_loop",),
+        help="意图模式：完整循环",
     )
     run_parser.add_argument("--goal", type=float, default=5.0, help="目标收益百分比")
     run_parser.add_argument(
@@ -149,31 +126,10 @@ def add_tuner_parser(subparsers: Any) -> None:
         "--json", action="store_true", dest="as_json", help="以 JSON 输出"
     )
     run_parser.add_argument(
-        "--auto-agent",
-        action="store_true",
-        help="交接阶段自动调起对应角色的 AI 会话（默认关闭，由人接管）",
-    )
-    run_parser.add_argument(
         "--agent-max-turns",
         type=int,
         default=None,
-        help="单次调起的图执行步数上限（缺省按角色取，归因类 120）",
-    )
-    run_parser.add_argument(
-        "--agent-run-test-budget",
-        type=int,
-        default=None,
-        help="单会话 run_test 测量次数上限（P2.7；缺省不设，"
-        "显式传值才启用，只对 operator 生效）",
-    )
-    run_parser.add_argument(
-        "--agent-approval",
-        default="approve",
-        choices=("approve", "reject", "error"),
-        help=(
-            "非交互审批策略：approve 自动放行（不可逆命令仍被否决名单拦）、"
-            "reject 一律回拒、error 不应答按失败交人工（缺省 approve）"
-        ),
+        help="外部 kernel agent 单次调起的轮次预算",
     )
 
     status_parser = actions.add_parser("status", help="Show run status")
@@ -209,31 +165,8 @@ def add_tuner_parser(subparsers: Any) -> None:
         ),
     )
     resume_parser.add_argument(
-        "--auto-agent",
-        action="store_true",
-        help="交接阶段自动调起对应角色的 AI 会话（默认关闭，由人接管）",
-    )
-    resume_parser.add_argument(
-        "--agent-max-turns",
-        type=int,
-        default=None,
-        help="单次调起的图执行步数上限（缺省按角色取，归因类 120）",
-    )
-    resume_parser.add_argument(
-        "--agent-run-test-budget",
-        type=int,
-        default=None,
-        help="单会话 run_test 测量次数上限（P2.7；缺省不设，"
-        "显式传值才启用，只对 operator 生效）",
-    )
-    resume_parser.add_argument(
-        "--agent-approval",
-        default="approve",
-        choices=("approve", "reject", "error"),
-        help=(
-            "非交互审批策略：approve 自动放行（不可逆命令仍被否决名单拦）、"
-            "reject 一律回拒、error 不应答按失败交人工（缺省 approve）"
-        ),
+        "--agent-max-turns", type=int, default=None,
+        help="外部 kernel agent 单次调起的轮次预算",
     )
     resume_parser.add_argument(
         "--detach",
@@ -249,44 +182,12 @@ def add_tuner_parser(subparsers: Any) -> None:
     # 域 agent 跳过名单不走 resume 旗标：名单随 run 的 intent_json 落库、
     # resume 自动沿用（改名单＝对运行中 run 的干预，走手工改库流程）
 
-    retest_parser = actions.add_parser(
-        "retest",
-        help="Retest both sides in one window after a BLOCKED_ENV park",
-    )
-    retest_parser.add_argument(
-        "run_dir",
-        help="run 目录（须停在 BLOCKED_ENV；重测本身只清通路，重走由 resume 驱动）",
-    )
-    retest_parser.add_argument(
-        "--json", action="store_true", dest="as_json", help="以 JSON 输出"
-    )
-
     replay_parser = actions.add_parser(
         "replay", help="Recompute past transitions from events"
     )
     replay_parser.add_argument("run_dir", help="run 目录")
     replay_parser.add_argument(
         "--json", action="store_true", dest="as_json", help="以 JSON 输出"
-    )
-
-    prompt_parser = actions.add_parser(
-        "handoff-prompt", help="Print the handoff prompt for the current phase"
-    )
-    prompt_parser.add_argument("run_dir", help="run 目录")
-    prompt_parser.add_argument(
-        "--phase", default=None, help="覆盖阶段（默认取控制态里的当前阶段）"
-    )
-    prompt_parser.add_argument(
-        "--round", type=int, default=None, dest="round_no", help="覆盖轮号"
-    )
-    prompt_parser.add_argument(
-        "--json",
-        action="store_true",
-        dest="as_json",
-        help="输出状态投影而非提示词文本（排查投影本身用）",
-    )
-    prompt_parser.add_argument(
-        "--out", default=None, help="写入文件而非打印（便于直接喂给会话）"
     )
 
     code_parser = actions.add_parser(
@@ -304,20 +205,6 @@ def add_tuner_parser(subparsers: Any) -> None:
         ),
     )
     code_parser.add_argument(
-        "--json", action="store_true", dest="as_json", help="以 JSON 输出"
-    )
-
-    approve_parser = actions.add_parser(
-        "approve", help="对待决审批落人面决定（/tuner 审批转达的回填入口）"
-    )
-    approve_parser.add_argument("run_dir", help="run 目录")
-    approve_parser.add_argument("approval_id", help="审批标识（status 的待决清单可见）")
-    approve_parser.add_argument(
-        "decision",
-        choices=("approved", "denied"),
-        help="审批决定（与 store 的词表一致：reconciler 的超时判为 timeout，不归人答）",
-    )
-    approve_parser.add_argument(
         "--json", action="store_true", dest="as_json", help="以 JSON 输出"
     )
 
@@ -409,31 +296,6 @@ def add_tuner_parser(subparsers: Any) -> None:
         "--json", action="store_true", dest="as_json", help="以 JSON 输出"
     )
 
-    retire_parser = actions.add_parser(
-        "retire",
-        help="退役清理：按 run 记的账收走树改动与包内构建产物（账外不动、只报告）",
-    )
-    retire_parser.add_argument("run_dir", help="run 目录")
-    retire_parser.add_argument(
-        "--json", action="store_true", dest="as_json", help="以 JSON 输出"
-    )
-    retire_parser.add_argument(
-        "--purge",
-        action="store_true",
-        help="连包内构建产物一并删除（缺省只盘点报告；csrc 链 stamp 记的产物按"
-        " mtime 分界，已被后续构建覆盖的不动）",
-    )
-    retire_parser.add_argument(
-        "--provenance-root",
-        action="append",
-        default=None,
-        metavar="DIR",
-        help="同构产物目录的对照路径（可多次）：账外文件在该目录下同名在位＝"
-        "出厂标配嫌疑、报告点名勿删（别的机器/容器/安装面的同名产物目录；"
-        "170606 事故实录：rm -rf 整目录删掉的正是这类件）",
-    )
-
-
 async def handle_tuner_command(args: argparse.Namespace) -> int:
     """分派 ``tuner`` 的子动作。
 
@@ -446,16 +308,10 @@ async def handle_tuner_command(args: argparse.Namespace) -> int:
         return _status(args)
     if action == "resume":
         return await asyncio.to_thread(_resume, args)
-    if action == "retest":
-        return _retest(args)
     if action == "replay":
         return _replay(args)
-    if action == "handoff-prompt":
-        return _handoff_prompt(args)
     if action == "code-id":
         return _code_id(args)
-    if action == "approve":
-        return _approve(args)
     if action == "events":
         return _events(args)
     if action == "follow":
@@ -466,11 +322,9 @@ async def handle_tuner_command(args: argparse.Namespace) -> int:
         return _pause(args)
     if action == "stop":
         return _stop(args)
-    if action == "retire":
-        return await asyncio.to_thread(_retire, args)
     console.print_error(
-        "请指定子命令：run / status / events / resume / retest / replay /"
-        " handoff-prompt / code-id / approve / report / pause / stop / retire"
+        "请指定子命令：run / status / events / resume / replay /"
+        " code-id / report / pause / stop"
     )
     return 2
 
@@ -488,7 +342,7 @@ def _run(args: argparse.Namespace) -> int:
     if run_dir.exists() and any(run_dir.iterdir()):
         console.print_error(
             f"run 目录已非空：{run_dir}\n"
-            "若要继续此前的 run 请用 `msagent tuner resume`，新建请换目录"
+            "若要继续此前的 run 请用 `python run.py tuner resume`，新建请换目录"
         )
         return 1
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -499,7 +353,9 @@ def _run(args: argparse.Namespace) -> int:
     if args.detach:
         return _detach(args, run_dir, _run_child_argv(args, run_dir))
 
-    params = {**_build_params(args), **_agent_params(args, run_dir)}
+    params = _build_params(args)
+    if args.agent_max_turns is not None:
+        params["agent_max_turns"] = args.agent_max_turns
     coordinator = Coordinator(run_dir, run_dir.name, params=params)
     try:
         if args.dry_run:
@@ -603,62 +459,8 @@ def _expand_intent(intent: dict[str, Any]) -> dict[str, Any]:
         # 缺席时推算兜底接手（结构口刀，11-02）；段缺×盘上也缺的双缺席，
         # EV-4 才 BLOCKED 报人
         "projection": intent.get("projection"),
-        # 域 agent 跳过名单（登记表方案 §3.2）：随 intent 落库、resume 自动
-        # 沿用；键缺席（老 run）＝None＝全跳过——coordinator._domain_registry
-        # 按此判。**不可坍缩成空元组**：`None or ()` 会抹掉「键缺席」与
-        # 「键在场但给空名单」两种形态的区分，老 run 会被误判成新 run
-        # 全配（真机实锤：resume --unblock 回 KERNEL 内层相位时误判已接入
-        # kernel agent、入口钩尝试物化 brief 缺材料而二次 BLOCKED）。
-        "skip_domains": (
-            tuple(intent["skip_domains"])
-            if "skip_domains" in intent and intent["skip_domains"] is not None
-            else None
-        ),
+        "skip_domains": tuple(intent.get("skip_domains") or ()),
     }
-
-
-def _agent_params(args: argparse.Namespace, run_dir: Path) -> dict[str, Any]:
-    """入：``args`` 子命令参数、``run_dir`` run 目录。出：自动调起相关的 run 级参数。
-
-    **这两项刻意不进 ``intent``。** intent 会被持久化进控制态，而 ``agent_runner``
-    是可调用对象、本就不可序列化；更要紧的是：**自动调起应当是每次调用的显式选择，
-    而不是粘在 run 上的属性**——若它随 intent 持久化，某次加了开关之后的每一次
-    ``resume`` 都会悄悄起会话，而敲 resume 的人未必知道。
-
-    故 ``resume`` 要再开一次自动调起，必须再给一次 ``--auto-agent``。
-    """
-    if not getattr(args, "auto_agent", False):
-        return {}
-    from msagent.tuner_orchestrator.agents.runner import build_critic, build_runner
-
-    params: dict[str, Any] = {
-        "auto_agent": True,
-        # claude 底座（SB1-3）：会话配置三件套从 AgentRequest 自带信息解析
-        # （角色说明/工具配给看角色名、skill 物化看 run 目录），runner 不再
-        # 收装配根；critic 的一次性会话仍需落点，给装配根。
-        "agent_runner": build_runner(),
-        # 独立审查者。**与自动调起同一个开关**：两者都要起会话、都要花预算，而
-        # 没有审查者时审查门禁按 reject 拦住（无人审查时默认不合入），故不开自动
-        # 调起时算子调优阶段本来就停在人工接管，不会凭空少一道门禁。
-        "critic": build_critic(working_dir=run_dir.parent),
-    }
-    # 步数上限：缺省按角色取（见 RoleSpec.max_turns），此处只提供一次性覆盖。
-    # 与 --auto-agent 同样不进 intent：它是本次调用的选择，不是 run 的属性。
-    turns = getattr(args, "agent_max_turns", None)
-    if turns:
-        params["agent_max_turns"] = int(turns)
-    # run_test 测量预算（P2.7）：与步数上限同层的护栏、同款一次性语义——缺省
-    # 不设（tasks/run_test.py，11-07 与 skill 对齐），此处显式给值才设帽；
-    # 预算随触发器实例走，跨调起不累计
-    budget = getattr(args, "agent_run_test_budget", None)
-    if budget:
-        params["agent_run_test_budget"] = int(budget)
-    # 审批策略同样只随本次调用走：缺省 approve（无人值守等不来人），error 用于
-    # 想让审批挂起、由人接管处置的场合。
-    policy = getattr(args, "agent_approval", None)
-    if policy:
-        params["agent_approval"] = str(policy)
-    return params
 
 
 def default_run_dir(model: str, *, runs_root: Path | None = None) -> Path:
@@ -704,13 +506,9 @@ def _run_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
         ("--port", args.port),
         ("--max-ticks", args.max_ticks),
         ("--agent-max-turns", args.agent_max_turns),
-        ("--agent-run-test-budget", args.agent_run_test_budget),
-        ("--agent-approval", args.agent_approval),
     ):
         if value is not None:
             argv += [flag, str(value)]
-    if args.auto_agent:
-        argv.append("--auto-agent")
     return argv
 
 
@@ -725,13 +523,7 @@ def _resume_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
         argv.append("--unblock")
     for rel in args.accept_artifact or []:
         argv += ["--accept-artifact", rel]
-    if args.auto_agent:
-        argv.append("--auto-agent")
-    for flag, value in (
-        ("--agent-max-turns", args.agent_max_turns),
-        ("--agent-run-test-budget", args.agent_run_test_budget),
-        ("--agent-approval", args.agent_approval),
-    ):
+    for flag, value in (("--agent-max-turns", args.agent_max_turns),):
         if value is not None:
             argv += [flag, str(value)]
     return argv
@@ -748,16 +540,16 @@ def _detach(args: argparse.Namespace, run_dir: Path, child_argv: list[str]) -> i
         "started_at": info.started_at,
         "argv": list(info.argv),
         "next_steps": [
-            f"msagent tuner status {run_dir}",
-            f"msagent tuner events {run_dir} --since <last_seq> --limit 50",
+            f"python run.py tuner status {run_dir}",
+            f"python run.py tuner events {run_dir} --since <last_seq> --limit 50",
         ],
     }
     if getattr(args, "as_json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     console.print_success(f"已转投后台（pid {info.pid}）——日志：{info.log_path}")
-    console.print(f"看进度：msagent tuner status {run_dir}")
-    console.print(f"看事件：msagent tuner events {run_dir} --since <last_seq>")
+    console.print(f"看进度：python run.py tuner status {run_dir}")
+    console.print(f"看事件：python run.py tuner events {run_dir} --since <last_seq>")
     return 0
 
 
@@ -835,21 +627,14 @@ def _report_outcome(outcome: RunOutcome, run_dir: Path) -> None:
     if outcome.stop_reason == "handoff":
         console.print(
             f"\n交接 {outcome.handoff_phase} 给 AI 会话；产物落回 {run_dir} 后执行：\n"
-            f"  msagent tuner resume {run_dir}"
+            f"  python run.py tuner resume {run_dir}"
         )
     elif outcome.stop_reason == "paused":
-        console.print(f"\n停泊可续跑：\n  msagent tuner resume {run_dir}")
+        console.print(f"\n停泊可续跑：\n  python run.py tuner resume {run_dir}")
     elif outcome.stop_reason == "blocked":
-        if outcome.blocked_reason == "BLOCKED_ENV":
-            console.print(
-                f"\n环境不可比停泊：理好现场、回退本轮补丁后两侧同窗重测：\n"
-                f"  msagent tuner retest {run_dir}\n"
-                f"  msagent tuner resume {run_dir}"
-            )
-        else:
-            console.print(
-                f"\n排除阻塞原因后可继续：\n  msagent tuner resume {run_dir} --unblock"
-            )
+        console.print(
+            f"\n排除阻塞原因后可继续：\n  python run.py tuner resume {run_dir} --unblock"
+        )
 
 
 # ---------------------------------------------------------------- status
@@ -903,10 +688,8 @@ def status_payload(store: StateStore) -> dict[str, Any] | None:
                 "succeeded",
                 "failed",
                 "cancelled",
-                "invalidated",
             )
         },
-        "pending_approvals": [a["approval_id"] for a in store.pending_approvals()],
         "phase_history": [
             {"phase": h["phase"], "exit_reason": h.get("exit_reason")}
             for h in store.phase_history()
@@ -929,9 +712,6 @@ def _print_status(payload: dict[str, Any], store: StateStore) -> None:
         + "、".join(f"{state} {count}" for state, count in tasks.items() if count)
         or "任务：无"
     )
-    if payload["pending_approvals"]:
-        console.print_warning(f"待决审批：{'、'.join(payload['pending_approvals'])}")
-
     failed = store.tasks_by_state("failed")
     if failed:
         console.print("\n最近失败：")
@@ -942,64 +722,6 @@ def _print_status(payload: dict[str, Any], store: StateStore) -> None:
 
 
 # ---------------------------------------------------------------- approve
-
-
-def _approve(args: argparse.Namespace) -> int:
-    """对待决审批作出决定。
-
-    人面审批的回填入口：监控壳 /tuner 把 pending_approvals 原样呈给人，
-    人给出决定后经本命令落账。曾是 facade ``tuner_approve`` 的人侧孪生
-    （facade 随 SB1-5 退役）。
-
-    入：``args`` approve 子命令参数。出：退出码（不在待决清单返回 1）。
-    """
-    run_dir = Path(args.run_dir)
-    store = _open_store(run_dir)
-    if store is None:
-        return 1
-    try:
-        pending = {a["approval_id"]: a for a in store.pending_approvals()}
-        if args.approval_id not in pending:
-            if args.as_json:
-                print(
-                    json.dumps(
-                        {
-                            "error": f"{args.approval_id} 不在待决清单（已判定或不存在）",
-                            "pending": list(pending),
-                        },
-                        ensure_ascii=False,
-                    )
-                )
-            else:
-                current = "、".join(pending) or "无"
-                console.print_error(
-                    f"{args.approval_id} 不在待决清单（已判定或不存在）；当前待决：{current}"
-                )
-            return 1
-        store.decide_approval(args.approval_id, args.decision, by="user")
-        remaining = [a["approval_id"] for a in store.pending_approvals()]
-        if args.as_json:
-            print(
-                json.dumps(
-                    {
-                        "approval_id": args.approval_id,
-                        "decision": args.decision,
-                        "remaining": remaining,
-                    },
-                    ensure_ascii=False,
-                )
-            )
-        else:
-            console.print_success(
-                f"{args.approval_id} → {args.decision}"
-                + (f"；剩余待决：{'、'.join(remaining)}" if remaining else "；待决已清空")
-            )
-        return 0
-    finally:
-        store.close()
-
-
-# ---------------------------------------------------------------- pause / stop
 
 
 def _pause(args: argparse.Namespace) -> int:
@@ -1027,7 +749,7 @@ def _pause(args: argparse.Namespace) -> int:
         else:
             console.print_error(
                 f"没有在跑的 run 进程（停止原因：{reason}）。暂停请求给的是活进程；"
-                f"已停的 run 直接续跑：msagent tuner resume {run_dir}"
+                f"已停的 run 直接续跑：python run.py tuner resume {run_dir}"
             )
         return 1
     pid = process.read_pid(run_dir) or 0
@@ -1038,7 +760,7 @@ def _pause(args: argparse.Namespace) -> int:
         console.print_success(
             f"已请求暂停（{process.PAUSE_REQUEST_NAME}）。在当前 tick 完成后的边界"
             "生效——tick 可为分钟到小时级；等不及用 stop 硬停。"
-            f"停泊后续跑：msagent tuner resume {run_dir}"
+            f"停泊后续跑：python run.py tuner resume {run_dir}"
         )
     return 0
 
@@ -1093,7 +815,7 @@ def _stop(args: argparse.Namespace) -> int:
     console.print_warning(
         "run 进程已终止。硬停不等 tick 边界：正在执行的任务可能被截断，其善后"
         "（死任务、超时租约、孤儿服务）由下次 resume 的校准环节处理。"
-        f"续跑：msagent tuner resume {run_dir}"
+        f"续跑：python run.py tuner resume {run_dir}"
     )
     return 0
 
@@ -1116,148 +838,7 @@ def _read_run(run_dir: Path) -> dict[str, Any] | None:
         store.close()
 
 
-# ---------------------------------------------------------------- retire
-
-
-def _retire(args: argparse.Namespace) -> int:
-    """退役清理：按 run 记过的账收走树上的改动与包内构建产物。
-
-    入：``args`` retire 子命令参数。出：退出码（树面全部收口且产物面无
-    未竟动作为 0；有账外跳过、回退未成或删失败为 1——那是需要人裁决的
-    现场，报 0 会把「没清干净」混进「清完了」）。
-
-    面向的是**已停**的 run（进程还活着先 stop）：退役 run 的账内改动（csrc
-    编辑、包内重编产物）会跨 run 遗留在共享树上，把下一个 run 堵死在净树
-    门外（#57 真机实锤）。机器只撤销 run 自己记过账的改动，账外一律不动、
-    只报告；产物面缺省只盘点，``--purge`` 才删。
-    """
-    run_dir = Path(args.run_dir)
-    store = _open_store(run_dir)
-    if store is None:
-        return 1
-    try:
-        run = store.get_run()
-        if run is None:
-            console.print_error(f"{run_dir} 下没有 run 记录，无法退役清理")
-            return 1
-        if process.run_process_alive(run_dir):
-            reason = run.get("stop_reason") or "无停止记录（还在跑）"
-            console.print_error(
-                f"run 进程还在跑（停止原因：{reason}）。退役清理面对的是已停的"
-                f" run——先停再清：msagent tuner stop {run_dir}"
-            )
-            return 1
-        report = retire_mod.retire_run(
-            store,
-            run_dir,
-            purge=args.purge,
-            provenance_roots=args.provenance_root,
-        )
-        trees_ok = all(
-            row["action"] in ("reverted", "clean") for row in report["trees"]
-        )
-        artifacts_ok = not any(
-            row["verdict"] in ("unreadable", "delete_failed")
-            for row in report["artifacts"]
-        )
-        if args.as_json:
-            print(
-                json.dumps(
-                    {
-                        **report,
-                        "trees_ok": trees_ok,
-                        "artifacts_ok": artifacts_ok,
-                    },
-                    ensure_ascii=False,
-                    default=str,
-                )
-            )
-        else:
-            _print_retire_report(report)
-        return 0 if trees_ok and artifacts_ok else 1
-    finally:
-        store.close()
-
-
-def _print_retire_report(report: dict[str, Any]) -> None:
-    """入：``retire_run`` 的报告。出：无（逐面打印；账外与归属不明逐条点名）。"""
-    labels = {
-        "reverted": "已按记录回退",
-        "clean": "树上已净",
-        "skipped_foreign": "跳过——账外已跟踪改动在场",
-        "skipped": "跳过——探不出可机器撤销的树",
-        "failed": "回退未成",
-    }
-    console.print("树面：")
-    if not report["trees"]:
-        console.print("  无可清项（本 run 没在任何树上记过账）")
-    for row in report["trees"]:
-        line = f"  - {row['tree']}：{labels[row['action']]}"
-        if row.get("detail"):
-            line += f"（{row['detail']}）"
-        console.print(line)
-        for name in row.get("foreign") or []:
-            console.print(f"      账外未动：{name}")
-    rows = report["artifacts"]
-    if rows or report["run_scoped"] or report["stray"]:
-        console.print("产物面（csrc 链包内构建产物按 stamp 记账）：")
-        purged = [r["path"] for r in rows if r["verdict"] == "purged"]
-        candidates = [r["path"] for r in rows if r["verdict"] == "candidate"]
-        spared = [r["path"] for r in rows if r["verdict"] == "spared"]
-        gone = [r["path"] for r in rows if r["verdict"] == "gone"]
-        broken = [r for r in rows if r["verdict"] in ("unreadable", "delete_failed")]
-        if purged:
-            console.print(f"  已删除 {len(purged)} 项：{'、'.join(purged)}")
-        if candidates:
-            console.print(
-                f"  可清理 {len(candidates)} 项（加 --purge 删除）："
-                f"{'、'.join(candidates)}"
-            )
-        if spared:
-            console.print(
-                f"  已被后续构建覆盖、未动 {len(spared)} 项：{'、'.join(spared)}"
-            )
-        if gone:
-            console.print(f"  已不在 {len(gone)} 项")
-        for row in broken:
-            console.print(f"  {row['verdict']}：{row['path']}（{row['detail']}）")
-        if report["run_scoped"]:
-            console.print(
-                f"  隔离安装 stamp {len(report['run_scoped'])} 个"
-                "（产物随 run 目录留档，不占树、不删）"
-            )
-        for item in report["stray"]:
-            console.print(f"  归属不明、只报告：{item}")
-    else:
-        console.print("产物面：无可清项（没有 stamp 记账）")
-    for row in report.get("beyond_account") or []:
-        console.print(
-            f"产物目录账外面（{row['dir']}，共 {len(row['beyond_account'])} 件"
-            "——机器不删，删除前先验出生）："
-        )
-        shown = 0
-        for path, verdict in row["provenance"].items():
-            if shown >= 20:
-                console.print(
-                    f"      ……等 {len(row['beyond_account']) - shown} 件"
-                )
-                break
-            shown += 1
-            rel = str(Path(path).relative_to(row["dir"]))
-            if verdict["status"] == "standard_suspect":
-                console.print(
-                    f"      {rel}：对照在位（{'、'.join(verdict['hits'])}）＝"
-                    "出厂标配嫌疑、勿删"
-                )
-            else:
-                console.print(
-                    f"      {rel}：来历不明（未配对照根或对照无此件）——"
-                    "删前人工定谳（整目录 rm -rf 禁用：170606 事故曾以此断标配）"
-                )
-    console.print(f"run_retired 事件已落（seq {report['event_seq']}）。")
-
-
-# ---------------------------------------------------------------- events
+# ---------------------------------------------------------------- process control
 
 
 def _events(args: argparse.Namespace) -> int:
@@ -1556,6 +1137,7 @@ def _resume(args: argparse.Namespace) -> int:
     递给 agent 会话，修不好烧满新账才再熔断。
     """
     run_dir = Path(args.run_dir)
+    Coordinator.reject_retired_run_before_open(run_dir)
     store = _open_store(run_dir)
     if store is None:
         return 1
@@ -1577,7 +1159,9 @@ def _resume(args: argparse.Namespace) -> int:
             return 1
         store.close()
         return _detach(args, run_dir, _resume_child_argv(args, run_dir))
-    params = {**_params_from_run(run), **_agent_params(args, run_dir)}
+    params = _params_from_run(run)
+    if args.agent_max_turns is not None:
+        params["agent_max_turns"] = args.agent_max_turns
     store.close()
     # 老目录补装/内容刷新（幂等）：run 目录里的人面会话要能 /tuner
     sc.materialize_monitor_skill(run_dir)
@@ -1601,12 +1185,7 @@ def _resume(args: argparse.Namespace) -> int:
                     "排除原因后加 --unblock 继续"
                 )
                 return 1
-            # 解除走 coordinator.unblock：还原后立即落盘。此前直调
-            # machine.unblock 只改内存态，而阶段落盘只挂在 _apply_decision
-            # 的 advance 之后——顶层停在 OPERATOR_TUNING 的 run 可以整天没有
-            # 新的顶层迁移，phase.json 与 runs 表双双冻结在进 BLOCKED 的
-            # 那一刻，每次 resume 都读到 BLOCKED 都得再 --unblock（真机 27B
-            # 粘性实证：115 的 resume 脚本恰好焊死了 --unblock 才没停摆）
+            # 解除走 coordinator.unblock：同时更新内存态与盘上阶段快照。
             coordinator.unblock(detail="命令行解除")
             console.print_warning(f"已解除阻塞，回到 {coordinator.machine.phase}")
         elif args.unblock and (coordinator.store.get_run() or {}).get("stop_reason") == "blocked":
@@ -1668,70 +1247,6 @@ def _params_from_run(run: dict[str, Any]) -> dict[str, Any]:
     if not params.get("target_gain_pct"):
         params["target_gain_pct"] = goal.get("target_gain_pct")
     return params
-
-
-# ---------------------------------------------------------------- retest
-
-
-def _retest(args: argparse.Namespace) -> int:
-    """BLOCKED_ENV 停泊的两侧同窗重测：作废两侧记录，路由回 BASELINE。
-
-    入：``args`` retest 子命令参数。出：退出码。
-    重测本身不跑测量——它只清出重测的通路（作废记录、退役重贴产物、路由），
-    实际重走由 ``resume`` 驱动。拒绝时把处置方向一并打印（哪个停泊原因该走
-    哪条路），不让人对着退出码猜。
-    """
-    run_dir = Path(args.run_dir)
-    store = _open_store(run_dir)
-    if store is None:
-        return 1
-    run = store.get_run()
-    if run is None:
-        console.print_error(f"{run_dir} 下没有 run 记录，无法重测")
-        store.close()
-        return 1
-    params = _params_from_run(run)
-    store.close()
-
-    coordinator = Coordinator(run_dir, run["run_id"], params=params)
-    try:
-        report = coordinator.retest()
-        if not report.get("ok"):
-            if args.as_json:
-                print(json.dumps(report, ensure_ascii=False))
-            else:
-                console.print_error(f"拒绝重测：{report.get('reason')}")
-                console.print(f"  处置：{report.get('hint')}")
-            return 1
-        if args.as_json:
-            print(json.dumps(report, ensure_ascii=False))
-            return 0
-        console.print(
-            f"已作废 {len(report['invalidated'])} 条测量/判定记录"
-            f"（基线侧 {report['baseline_count']}、"
-            f"round-{report['round_no']} 侧 {report['round_count']}）"
-        )
-        for rel in report["retired"]:
-            console.print(f"  退役产物：{rel} → state/retest-retired/")
-        if report["baseline_retired"]:
-            console.print(
-                f"已退役基线侧判据件 {len(report['baseline_retired'])} 件"
-                "（baseline.json / e2e/perf / e2e/accuracy 门面）"
-                " → state/retest-retired/baseline/"
-            )
-        console.print(
-            f"已路由回 {report['routed_to']}"
-            f"（第 {report['round_no']} 轮起重走同一改动）"
-        )
-        console.print_warning(
-            "ops 前置（两段时序，retest 不代劳）：retest 前物理树须已回退本轮改动"
-            "（否则基线量的是补丁态代码）；基线测毕、重走到达 REDEPLOY 前须把补丁"
-            "重贴回树（执行器只重编＋重启，要求改动已在树上）"
-        )
-        console.print(f"下一步：msagent tuner resume {run_dir}")
-        return 0
-    finally:
-        coordinator.close()
 
 
 # ---------------------------------------------------------------- replay
@@ -1835,7 +1350,7 @@ def _code_id(args: argparse.Namespace) -> int:
 
     .. code-block:: bash
 
-        msagent tuner code-id --expect 'if not plan.get("benchmark_command")'
+        python run.py tuner code-id --expect 'if not plan.get("benchmark_command")'
 
     配套的顺序纪律是**装 → 验 → 才起进程，三步不交叠**。本命令只占第二步；把它和
     启动写进同一条 shell 调用就会退化成那次白跑的形状——后台启动立即返回，而安装
@@ -1897,98 +1412,7 @@ def _installed_source_contains(text: str) -> bool:
     return False
 
 
-# ---------------------------------------------------------- handoff-prompt
-
-
-def _handoff_prompt(args: argparse.Namespace) -> int:
-    """打印当前阶段的交接提示词。
-
-    入：``args`` handoff-prompt 子命令参数。出：退出码。
-
-    **只生成文本，不调起任何 agent、不改动任何状态。** 它把控制面手里已有的事实
-    （run 目录、阶段、轮号、期望产物与必填字段、选中候选、哪个负载有算子级统计、
-    各轮裁决历史）投影成一段可直接粘给 AI 会话的提示词。
-
-    此前这段提示词由人手写：真机第 20 轮那个 `errors: 0` 是部署侧把字段契约逐条
-    钉进自己的首轮指令里换来的——换个人、换个 run 就得重来一遍。契约本该由控制面
-    提供，因为它手里本来就有全部事实。自动调起 agent 属 P2 后续批次，此处先把
-    "提示词由人发明"降为"提示词由人转交"。
-    """
-    run_dir = Path(args.run_dir)
-    store = _open_store(run_dir)
-    if store is None:
-        return 1
-    try:
-        run = store.get_run()
-        if run is None:
-            console.print_error(f"{run_dir} 下没有 run 记录")
-            return 1
-        phase = args.phase or run.get("current_phase") or pm.INIT
-        round_no = (
-            args.round_no
-            if args.round_no is not None
-            else int(run.get("round_no") or 1)
-        )
-        if phase not in pm.PHASES:
-            console.print_error(f"阶段 {phase!r} 不存在；可用：{'、'.join(pm.PHASES)}")
-            return 2
-
-        projection = project(run_dir, phase=phase, round_no=round_no, store=store)
-        if args.as_json:
-            # 与提示词正文同样走 print：富文本渲染会按终端宽度折行，而折行会插入
-            # 换行符使 JSON 不可解析——机器可读的输出不该经过为人眼准备的渲染器
-            print(
-                json.dumps(_projection_json(projection), ensure_ascii=False, indent=2)
-            )
-            return 0
-
-        # 混合通道阶段打提案式提示词，而不是交接契约。**两者不同源会误导诊断**：
-        # 部署侧照这个命令的输出判断"agent 收到的是老式交接契约"，而真实调起走的是
-        # render_role——结论在实质上对（任务那句话共用，确实要求手写产物），但依据
-        # 不对。既然这个命令的用途是"看 AI 会看到什么"，就该打它真会看到的那份。
-        #
-        # 人工接管仍是合法路径（回传产物的契约没撤），故附一行说明怎么走。
-        from msagent.tuner_orchestrator.phases import handlers as _handlers
-
-        if projection.phase in _handlers.MIXED_PHASES:
-            role = reg.role_for_phase(projection.phase) or "operator"
-            text = render_role(projection, role)
-            text += (
-                "\n---\n"
-                "以上是自动调起时 AI 收到的提示词（提案式）。若要人工接管本阶段，"
-                f"把结论写成 {handoff.product_path(projection.phase, projection.round_no)} "
-                "后执行 resume——回传契约仍然有效，字段要求用 "
-                "`msagent tuner status` 看阻塞说明。\n"
-            )
-        else:
-            text = render_handoff(projection)
-        if args.out:
-            out = Path(args.out)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(text, encoding="utf-8")
-            console.print_success(f"提示词已写入 {out}")
-            return 0
-        # 直接打印原文，不经富文本渲染：这段要被整体复制粘贴，任何装饰都会污染它
-        print(text, end="")
-        return 0
-    finally:
-        store.close()
-
-
-def _projection_json(projection: Any) -> dict[str, Any]:
-    """入：``projection`` 状态投影。出：可序列化字典（``--json`` 用）。
-
-    用于排查投影本身——提示词不对时，先看是渲染的问题还是投影取错了事实。
-    """
-    from dataclasses import asdict
-
-    data = asdict(projection)
-    data["run_dir"] = str(projection.run_dir)
-    data["missing_facts"] = projection.missing_facts
-    return data
-
-
-# ---------------------------------------------------------------- 内部
+# ---------------------------------------------------------------- store access
 
 
 def _open_store(run_dir: Path) -> StateStore | None:

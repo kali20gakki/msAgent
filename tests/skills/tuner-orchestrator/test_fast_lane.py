@@ -1,19 +1,4 @@
-"""objective 快速通道的契约测试（v7 S2e）。
-
-钉收口门三面（开发计划 S2 行「快速通道单测（跳段＋在飞落账＋未声明零差异）」）
-＋判据单源面：
-
-* **跳段**：user_goal 已声明×生效态累计达标×最新轮已落账——任意中间相位
-  （此处 OPERATOR_TUNING）一个 tick 直进 CLOSE（target_reached），REDEPLOY/
-  E2E_VALIDATE/DECIDE 整段剩余优化段不走。
-* **在飞落账**：达标而任务在飞时本 tick 只持有（不派新活不迁移），在飞跑完
-  落账后下一 tick 收口；排队任务在收口栅栏里取消（剩余段跳过的账面目）。
-* **未声明零差异**：同盘面去掉 user_goal 目标键——tick 行为与 S2e 之前逐面
-  一致（OT 照常 op.plan 交接停泊，零 CLOSE 面）。
-* **判据单源**：达标判定＝DECIDE 判卷同一条 evaluate（fail-closed 前置全数
-  生效）；待决轮（action=null、处置未落账）不算数——终局落账前等 keep/
-  rollback 处置是 DE-4 已钉的不变式，快速通道同守。
-"""
+"""已声明目标达标时，协调器从现役相位快速收口。"""
 
 from __future__ import annotations
 
@@ -156,7 +141,7 @@ def test_fast_lane_closes_from_a_mid_phase_skipping_the_rest(tmp_path):
     coordinator = make_coordinator(tmp_path)
     try:
         _seed_attained_run(coordinator.run_dir, goal=5.0)
-        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        coordinator.machine.state.phase = pm.E_PRIME_REPROFILE
 
         outcome = coordinator.run(max_ticks=2)
 
@@ -168,10 +153,10 @@ def test_fast_lane_closes_from_a_mid_phase_skipping_the_rest(tmp_path):
         # 跳段：迁移史仅一笔 OT→CLOSE，中间相位一步未走
         assert [
             (entry["from"], entry["to"]) for entry in coordinator.machine.state.history
-        ] == [(pm.OPERATOR_TUNING, pm.CLOSE)]
+        ] == [(pm.E_PRIME_REPROFILE, pm.CLOSE)]
         events = coordinator.store.events(event_type="phase_decision")
         assert events[-1]["payload"]["reason"] == "target_reached"
-        assert events[-1]["payload"]["from"] == pm.OPERATOR_TUNING
+        assert events[-1]["payload"]["from"] == pm.E_PRIME_REPROFILE
         assert (
             events[-1]["payload"]["predicate_inputs"]["fast_lane"]
             == "objective_attained"
@@ -189,13 +174,13 @@ def test_fast_lane_waits_for_inflight_then_closes_with_the_books_settled(tmp_pat
     coordinator = make_coordinator(tmp_path)
     try:
         _seed_attained_run(coordinator.run_dir, goal=5.0)
-        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        coordinator.machine.state.phase = pm.E_PRIME_REPROFILE
         for task_id in ("r001-x-0001", "r001-x-0002"):
             coordinator.store.insert_task(
                 {
                     "task_id": task_id,
                     "kind": "op.perf",
-                    "phase": pm.OPERATOR_TUNING,
+                    "phase": pm.E_PRIME_REPROFILE,
                     "round_no": 1,
                     "params": {"op": "demo_op"},
                     "state": "queued",
@@ -214,7 +199,7 @@ def test_fast_lane_waits_for_inflight_then_closes_with_the_books_settled(tmp_pat
         held = coordinator.tick()
 
         assert held.stop_reason is None
-        assert held.phase == pm.OPERATOR_TUNING
+        assert held.phase == pm.E_PRIME_REPROFILE
         assert "在飞" in (held.detail or "")
         # 持有期不派新活：排队面不增
         assert len(coordinator.store.tasks_by_state("queued")) == 1
@@ -241,19 +226,16 @@ def test_fast_lane_waits_for_inflight_then_closes_with_the_books_settled(tmp_pat
 
 
 def test_undeclared_goal_is_zero_behavior_difference(tmp_path):
-    """未声明零差异：同盘面去掉 user_goal 目标键——OT 照常走自己的交接弧
-    （op.plan 停泊），零 CLOSE 面、零 target_reached 事件。判卷层的缺省 5%
-    兜底只作用于 DECIDE 判卷（既有行为），不点亮快速通道。"""
+    """未声明目标时，已落盘收益也不能触发目标达标快速收口。"""
     coordinator = make_coordinator(tmp_path)
     try:
         _seed_attained_run(coordinator.run_dir, goal=None)
-        coordinator.machine.state.phase = pm.OPERATOR_TUNING
+        coordinator.machine.state.phase = pm.E_PRIME_REPROFILE
 
         outcome = coordinator.run(max_ticks=2)
 
-        assert outcome.stop_reason == "handoff"
-        assert "op.plan" in outcome.detail
-        assert coordinator.machine.state.phase == pm.OPERATOR_TUNING
+        assert outcome.stop_reason != "closed"
+        assert coordinator.machine.state.phase == pm.E_PRIME_REPROFILE
         decisions = coordinator.store.events(event_type="phase_decision")
         assert all(
             event["payload"].get("reason") != "target_reached" for event in decisions
@@ -262,39 +244,11 @@ def test_undeclared_goal_is_zero_behavior_difference(tmp_path):
         coordinator.close()
 
 
-def test_decide_owns_the_round_boundary_vocabulary(tmp_path):
-    """DECIDE 不走快速通道：同盘面机器停在 DECIDE——判卷自有权兑现，收口
-    落**判卷自己的词**（stop_goal_reached），不落快速通道的 target_reached。
-    同义不同路的真机可观测分野就在此：收口 reason 落哪个词，即走的是哪条路。"""
-    coordinator = make_coordinator(tmp_path)
-    try:
-        _seed_attained_run(coordinator.run_dir, goal=5.0)
-        coordinator.machine.state.phase = pm.DECIDE
-
-        outcome = coordinator.tick()
-
-        assert outcome.stop_reason == "closed"
-        assert outcome.detail == "stop_goal_reached"
-        assert coordinator.machine.state.phase == pm.CLOSE
-        assert coordinator.machine.state.stop_reason == "stop_goal_reached"
-        decisions = coordinator.store.events(event_type="phase_decision")
-        assert decisions[-1]["payload"]["reason"] == "stop_goal_reached"
-        # 快速通道没抢道：predicate_inputs 无 fast_lane 面
-        assert "fast_lane" not in decisions[-1]["payload"].get(
-            "predicate_inputs", {}
-        )
-    finally:
-        coordinator.close()
-
-
 def test_target_reached_joins_the_stop_vocabularies():
-    """词表面：target_reached 进 STOP_REASONS（advance 镜像 run 级
-    stop_reason 的判据）与 SUCCESS_STOP_REASONS（达标收工＝成功语义）；
-    除 DECIDE 外的流程相位都有直进 CLOSE 的表边（判据不在表上、在 tick 头
-    纯函数——表边只管合法性）。"""
+    """达标原因属于停止与成功词表；现役可运行相位均有 CLOSE 边。"""
     assert pm.ExitReason.TARGET_REACHED in pm.STOP_REASONS
     assert pm.ExitReason.TARGET_REACHED in pm.SUCCESS_STOP_REASONS
     for phase in pm.PHASES:
-        if phase in (pm.CLOSE, pm.BLOCKED, pm.DECIDE):
+        if phase in (pm.CLOSE, pm.BLOCKED):
             continue
         assert pm.CLOSE in pm.TRANSITIONS[phase], f"{phase} 缺快速通道 CLOSE 边"

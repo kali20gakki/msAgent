@@ -1,18 +1,15 @@
-"""域弧子状态机（SB2-4：DOMAIN_SERVING/DOMAIN_QUANT 相位内的推进器）。
+"""域弧子状态机（DOMAIN_SERVING/DOMAIN_QUANT/DOMAIN_HYPERPARAM 相位内的推进器）。
 
 **定位**：顶层阶段机答「现在在哪个域相位」，本件答「这个域轮推进到哪一步」。
-与 :mod:`.op_machine`（OPERATOR_TUNING 的子状态机）同构的一层：子状态常量＋
-迁移表**唯一权威**＋纯函数判定层＋单点冻结。协调器单写子状态
+子状态常量＋迁移表**唯一权威**＋纯函数判定层＋单点冻结。协调器单写子状态
 （``state/domain-r{N}.json``——每域轮占独立顶层轮号〔``rolls_round``〕故按轮
-键控，与 ``state/op-r{N}.json`` 同纪律），每 tick 经
-:func:`decide_next_domain_state` 推进，迁移经 ``domain_decision`` 事件落盘
-（离线可复算）。
+键控），每 tick 经 :func:`decide_next_domain_state` 推进，迁移经
+``domain_decision`` 事件落盘（离线可复算）。
 
-一个域轮的生命周期（子状态＝1111 契约 §3 验账七步的机器面）：
+一个域轮的生命周期（子状态＝契约验账七步的机器面）：
 
-* ``DOMAIN_YIELD`` — 租借型让渡（§3.2 发车序列：停自家 serve；提议型**不进
-  此态**，轮初始直接 ``DOMAIN_SPAWN``——让渡序列对提议型无意义，脊柱照常
-  自持 serve 逐支测）；
+* ``DOMAIN_YIELD`` — 让渡（发车序列第一步：停自家 serve，把卡与端口交给
+  租借期内的 agent——所有 agent 均为租借型，轮初始恒从本态起）；
 * ``DOMAIN_SPAWN`` — 发车（派 ``domain.spawn``；发车闸关＝收口保终报）；
 * ``DOMAIN_COLLECT`` — 收账（有界轮询派 ``domain.collect``；still_running
   停留下 tick；失败形态〔验账拒/无卷退出/租约到期〕按进程纪律重试一次，
@@ -48,8 +45,8 @@ brief 把 ``expected_effect`` 参照系钉死在 ``baseline_reference``，脊柱
 1. files 类提案 apply 不落（记录跳过带具名 reason；真实现候重建环接线段）；
 2. needs_input 的补料重调不自动兑现（``status_detail`` 记档进 verdict，
    终局仍照走链推进/三闸——开放点八）；
-3. 租借型让渡/收回序列全实现但真机验证候真域代理段（SB2-4 参考插件是
-   提议型）；
+3. 让渡/收回序列全实现，真机验证归验证窗（仓内参考实现是确定性桩，
+   不跑真实验）；
 4. 无增益连胜 streak（连败 N 才收敛）不做——v1 单周期不过衰减门槛即收口
    （契约 §3 参考面「耐噪差异真机后可调」）；
 5. 延迟轴回归判读只认 ttft/tpot/itl 三键（perf_summary 的 latency 面），
@@ -1170,8 +1167,9 @@ def freeze_domain_inputs(
 
     # 工作区 brief（基线读数/量具协议——判定的参照系单源）
     slot = state.get("slot")
+    invocation_no = int((extra or {}).get("slot_invocation_no") or round_no)
     workspace = (
-        base / "domains" / str(slot) / f"c{state.get('macro_cycle') or 0}-r{round_no}"
+        base / "domains" / str(slot) / f"c{state.get('macro_cycle') or 0}-r{invocation_no}"
         if slot
         else None
     )

@@ -1,4 +1,4 @@
-"""KERNEL impl=agent 进程弹头：脊柱 spawn 调起面 → kernel_agent.launcher 的桥。
+"""KERNEL 外部 agent 启动桥：spawn 子进程调用 kernel_agent.launcher。
 
 注册件 ``invocation`` 指向本模块（``python -m
 msagent.tuner_orchestrator.domains.kernel_agent_entry --brief {brief}
@@ -21,10 +21,8 @@ msagent.tuner_orchestrator.domains.kernel_agent_entry --brief {brief}
   交付证据（result/提案装载），不看会话 transcript，与 launcher 的
   「review 只吃 evidence」纪律一致。审查不过＝非零退出、盘上卷交
   collect 侧按验账拒处置；
-* **租借型收尾回调**：登记表 ``form=leased``（当前登记值）时 brief 带
-  真实 ``resource_grant``，launcher 强制要求非 None 的 cleanup——本弹头
-  以 :func:`kernel_cleanup` 承担（REAP 标记收割，与 collect 终态同一套
-  机制，提议型调起时标记缺席自然空操作）。
+* **租借型收尾回调**：brief 带 ``resource_grant``，launcher 要求 cleanup；
+  本弹头以 :func:`kernel_cleanup` 收割 REAP 标记，collect 终态再兜底检查。
 """
 
 from __future__ import annotations
@@ -74,8 +72,7 @@ async def kernel_cleanup(context: Any) -> None:
 
     与 ``domain.collect`` 终态的 REAP 是同一套机制（:func:`reap_by_mark`），
     这里是子进程退出前的第一道、collect 侧是兜底的第二道——两道幂等不
-    冲突（先收干净，后面再扫到的就是空表）。``TUNER_DOMAIN_REAP_MARK``
-    缺席（提议型调起，没有这个标记）即空操作。
+    冲突（先收干净，后面再扫到的就是空表）。未提供标记时不做跨进程清理。
     """
     from msagent.tuner_orchestrator.executors.domain import ENV_REAP_MARK, reap_by_mark
 
@@ -126,7 +123,7 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(
         prog=ENTRY_NAME,
-        description="KERNEL impl=agent 进程弹头（spawn argv 模板换弹目标）",
+        description="KERNEL 外部 agent 进程启动桥",
     )
     parser.add_argument(
         "--config",

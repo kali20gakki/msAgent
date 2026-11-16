@@ -30,13 +30,9 @@ _PHASE_STYLES = {
     "BASELINE": "cyan",
     "PROFILE": "cyan",
     "E_PRIME_REPROFILE": "yellow",
-    "F_DISTILL": "yellow",
-    "G_PLAN": "yellow",
-    "OPERATOR_TUNING": "magenta",
-    "REDEPLOY": "magenta",
-    "E2E_VALIDATE": "magenta",
-    "DECIDE": "magenta",
-    "ROLLBACK": "red",
+    "DOMAIN_SERVING": "magenta",
+    "DOMAIN_QUANT": "magenta",
+    "DOMAIN_HYPERPARAM": "magenta",
     "CLOSE": "green",
     "BLOCKED": "red",
 }
@@ -45,7 +41,6 @@ _HIGHLIGHT_EVENTS = (
     "phase_decision",
     "kernel_brief_materialized",
     "kernel_result_materialized",
-    "kernel_impl_notice",
     "run_stopped",
     "run_unblocked",
     "service_released",
@@ -59,7 +54,6 @@ class _Budget(NamedTuple):
 
     activity: int
     timeline_lines: int
-    hotspots: int
     candidates: int
 
 
@@ -67,7 +61,6 @@ class _Budget(NamedTuple):
 # 裁也不让面板空着——空面板看不出"是没数据还是被裁了"）
 _ACTIVITY_MAX = 8
 _TIMELINE_LINES_MAX = 24
-_HOTSPOTS_MAX = 5
 _CANDIDATES_MAX = 4
 _ACTIVITY_MIN = 2
 _TIMELINE_LINES_MIN = 3
@@ -77,7 +70,6 @@ _TIMELINE_LINES_MIN = 3
 # 信息面可压 → 时间线是历史记录面（看「全貌」主要靠它）最后让
 _SHRINK_ORDER = (
     ("activity", _ACTIVITY_MIN),
-    ("hotspots", 0),
     ("candidates", 0),
     ("timeline_lines", _TIMELINE_LINES_MIN),
 )
@@ -112,13 +104,13 @@ def snapshot_renderable(
 
 
 def _static_budget() -> _Budget:
-    return _Budget(_ACTIVITY_MAX, _TIMELINE_LINES_MAX, _HOTSPOTS_MAX, _CANDIDATES_MAX)
+    return _Budget(_ACTIVITY_MAX, _TIMELINE_LINES_MAX, _CANDIDATES_MAX)
 
 
 def _compose(frame: ProgressSnapshot, budget: _Budget) -> Any:
     header = _header(frame)
     running_panel = _running_tasks_panel(frame)
-    prelude_panel = _prelude_panel(frame, budget.hotspots)
+    prelude_panel = _prelude_panel(frame)
     kernel_panel = _kernel_panel(frame, budget.activity, budget.candidates)
     timeline = _timeline(frame, budget.timeline_lines)
     parts = [header]
@@ -186,11 +178,10 @@ def _fixed_height(frame: ProgressSnapshot) -> int:
     if frame.running_tasks:
         total += 2 + len(frame.running_tasks)
     prelude = frame.prelude
-    if prelude.baseline_median is not None or prelude.hotspots:
+    if prelude.baseline_median is not None:
         total += 2
         if prelude.baseline_median is not None:
             total += 1
-        total += len(prelude.hotspots[:_HOTSPOTS_MAX])
     kernel = frame.kernel
     if kernel.workspace:
         total += 2 + 1  # 边框＋state 行
@@ -231,7 +222,6 @@ def _initial_budget(frame: ProgressSnapshot, height: int) -> _Budget:
         return _Budget(
             _ACTIVITY_MIN if has_activity else 0,
             _TIMELINE_LINES_MIN,
-            _HOTSPOTS_MAX,
             _CANDIDATES_MAX,
         )
     activity = min(_ACTIVITY_MIN, spare) if has_activity else 0
@@ -241,7 +231,6 @@ def _initial_budget(frame: ProgressSnapshot, height: int) -> _Budget:
     return _Budget(
         activity,
         max(_TIMELINE_LINES_MIN, timeline),
-        _HOTSPOTS_MAX,
         _CANDIDATES_MAX,
     )
 
@@ -302,33 +291,20 @@ def _running_tasks_panel(frame: ProgressSnapshot) -> Any:
     return Panel(table, title="running now", border_style="green")
 
 
-def _prelude_panel(
-    frame: ProgressSnapshot, hotspots_budget: int = _HOTSPOTS_MAX
-) -> Any:
-    """PRELUDE 交付卡：run 级 baseline 读数＋profiling 热点 Top-N。"""
+def _prelude_panel(frame: ProgressSnapshot) -> Any:
+    """PRELUDE 基线读数与噪声带。"""
     prelude = frame.prelude
-    if prelude.baseline_median is None and not prelude.hotspots:
+    if prelude.baseline_median is None:
         return None
     table = Table.grid(padding=(0, 1))
     table.add_column(style="dim", justify="right")
     table.add_column()
-    if prelude.baseline_median is not None:
-        band = (
-            f" · noise band ±{prelude.noise_band_pct}%"
-            if prelude.noise_band_pct is not None
-            else ""
-        )
-        table.add_row("baseline", f"{prelude.baseline_median} qps{band}")
-    if prelude.hotspots and hotspots_budget:
-        rows = prelude.hotspots[:hotspots_budget]
-        for index, entry in enumerate(rows, start=1):
-            name = str(entry.get("name") or entry.get("operator") or "?")
-            score = entry.get("score_pct")
-            score_text = f"{score}%" if score is not None else "?"
-            table.add_row(f"hot {index}", f"{name} · {score_text}")
-        hidden = len(prelude.hotspots) - len(rows)
-        if hidden > 0:
-            table.add_row("", Text(f"（还有 {hidden} 个热点）", style="dim italic"))
+    band = (
+        f" · noise band ±{prelude.noise_band_pct}%"
+        if prelude.noise_band_pct is not None
+        else ""
+    )
+    table.add_row("baseline", f"{prelude.baseline_median} qps{band}")
     return Panel(table, title="PRELUDE · baseline / profile", border_style="cyan")
 
 
@@ -438,18 +414,8 @@ def _render_event_line(lines: Text, event: dict[str, Any]) -> None:
         extra = payload.get("invocation_no") or payload.get("status")
         if extra is not None:
             lines.append(f" [{extra}]", style="dim")
-    elif rtype == "kernel_impl_notice":
-        lines.append(rtype, style="bold red")
-        lines.append("  ⚠ 冻结 internal 面——新 run 请注册 kernel impl=agent", style="red")
     elif rtype == "run_stopped":
         lines.append(f"{rtype}: {payload.get('reason', '')}", style="bold red")
-    elif rtype in ("op_baseline_result", "op_decision"):
-        # 老弧（internal）信号：新形态 run（impl=agent）里永不出现——
-        # 只在观察 internal 老 run 目录时在场，弱化展示不占主形态视觉
-        lines.append(f"{rtype} (老弧信号)", style="dim")
-        reason = payload.get("reason") or payload.get("result")
-        if reason is not None:
-            lines.append(f" · {reason}", style="dim")
     else:
         lines.append(rtype, style="white")
         reason = payload.get("reason") or payload.get("result")

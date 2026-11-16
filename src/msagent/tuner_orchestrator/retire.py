@@ -32,15 +32,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from msagent.tuner_orchestrator import retire_tree as pt
 from msagent.tuner_orchestrator.executors.base import ExecutorDeps
-from msagent.tuner_orchestrator.executors import patch as pt
-from msagent.tuner_orchestrator.executors import rebuild as rb
 
 __all__ = ["retire_run"]
+
+CLASS_VLLM_ASCEND_CSRC = "vllm_ascend_csrc"
 
 
 def _json_or(path: Path) -> Any:
@@ -49,6 +51,33 @@ def _json_or(path: Path) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+@dataclass
+class _EditFacts:
+    """从轮目录登记的 patch 与 edit.json 提取的树账。"""
+
+    tree: str
+    touched: list[str]
+
+
+def _diff_touched(diff_text: str) -> list[str]:
+    """提取 unified diff 的 b/ 侧仓库相对路径，包含带引号的路径。"""
+    files: list[str] = []
+    for line in diff_text.splitlines():
+        if not line.startswith("diff --git "):
+            continue
+        body = line[len("diff --git ") :]
+        if body.startswith('"'):
+            quoted = re.findall(r'"([^\"]*)"', body)
+            if quoted:
+                name = quoted[-1]
+                files.append(name[2:] if name.startswith("b/") else name)
+                continue
+        match = re.match(r"^a/(.+) b/(.+)$", body)
+        if match:
+            files.append(match.group(2))
+    return files
 
 
 @dataclass
@@ -121,7 +150,7 @@ def _claim_stamp(
             acc = accounts.setdefault(tree, _TreeAccount())
             acc.recorded.update(touched)
             acc.created.update(created)
-    if cls != rb.CLASS_VLLM_ASCEND_CSRC:
+    if cls != CLASS_VLLM_ASCEND_CSRC:
         if stamp.get("install_path"):
             run_scoped.append(
                 {
@@ -169,8 +198,17 @@ def _scan(
         stamp = stamp if isinstance(stamp, dict) else None
         facts = None
         if (rounds_dir / "patch.diff").is_file():
-            # patch 在场 ⇒ edit_facts 必走轮产物通道（不触工作树）
-            facts = rb.edit_facts(deps, rounds_dir)
+            edit = _json_or(rounds_dir / "edit.json")
+            if isinstance(edit, dict):
+                tree = str(edit.get("tree") or "")
+                created = [str(name) for name in edit.get("untracked_not_in_diff") or []]
+            else:
+                tree, created = "", []
+            facts = _EditFacts(
+                tree=tree,
+                touched=_diff_touched((rounds_dir / "patch.diff").read_text(encoding="utf-8"))
+                + created,
+            )
         if stamp is not None:
             _claim_stamp(
                 stamp,

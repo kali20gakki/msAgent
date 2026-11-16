@@ -218,26 +218,6 @@ def test_kernel_flow_without_artifacts_is_a_waiting_state(tmp_path: Path) -> Non
     assert frame.kernel.delivered is None
 
 
-def test_kernel_impl_notice_resets_the_frame(tmp_path: Path) -> None:
-    """internal 冻结面进场＝清帧（新 run 误走冻结路径的观察位）。"""
-    run_dir = tmp_path / "run"
-    _emit(
-        run_dir,
-        [
-            {
-                "type": "kernel_brief_materialized",
-                "payload": {
-                    "path": "kernel/c0-r1/kernel_brief.json",
-                    "invocation_no": 1,
-                },
-            },
-            {"type": "kernel_impl_notice", "payload": {"impl": "internal"}},
-        ],
-    )
-    frame = RunMonitor(run_dir).poll()
-    assert frame.kernel.brief_materialized is False
-
-
 def test_sdk_trace_tail_yields_turns_and_last_tool(tmp_path: Path) -> None:
     """SDK 会话 trace 存在性自适应：取最新 invocation 目录尾读工具序列。"""
     run_dir = tmp_path / "run"
@@ -431,9 +411,8 @@ def test_bad_lines_and_missing_files_do_not_crash(tmp_path: Path) -> None:
     assert frame.kernel.candidates == []
 
 
-def test_prelude_cards_read_baseline_and_hotspots(tmp_path: Path) -> None:
-    """PRELUDE 两卡：baseline/e2e/perf_summary.json（run 级读数＋噪声带）＋
-    round-N/hotspots_neutral.json（Top-N 热点）——缺席不臆造、在场即进帧。"""
+def test_prelude_reads_baseline_without_legacy_hotspots(tmp_path: Path) -> None:
+    """基线读数进入监控帧，退役的中性热点文件不参与展示。"""
     run_dir = tmp_path / "run"
     _write(
         run_dir / "baseline" / "e2e" / "perf_summary.json",
@@ -441,30 +420,21 @@ def test_prelude_cards_read_baseline_and_hotspots(tmp_path: Path) -> None:
     )
     _write(
         run_dir / "round-1" / "hotspots_neutral.json",
-        {
-            "hotspots": [
-                {"name": "MatMulV2", "score_pct": 73.67},
-                {"name": "Transpose", "score_pct": 2.55},
-            ]
-        },
+        {"hotspots": [{"name": "MatMulV2", "score_pct": 73.67}]},
     )
     frame = RunMonitor(run_dir).poll()
     assert frame.prelude.baseline_median == 79.12
     assert frame.prelude.noise_band_pct == 1.3
-    assert frame.prelude.hotspots_round == 1
-    assert frame.prelude.hotspots[0]["name"] == "MatMulV2"
-
     lines = frame.key_lines()
     assert any("baseline: 79.12" in line for line in lines)
-    assert any("MatMulV2" in line for line in lines)
+    assert not any("MatMulV2" in line for line in lines)
 
 
 def test_prelude_absent_artifacts_stay_empty(tmp_path: Path) -> None:
-    """PRELUDE 产物缺席（PRELUDE 还没跑到）：两卡空、帧不炸。"""
+    """没有基线读数时监控帧仍可生成。"""
     run_dir = tmp_path / "run"
     frame = RunMonitor(run_dir).poll()
     assert frame.prelude.baseline_median is None
-    assert frame.prelude.hotspots == []
 
 
 def test_running_tasks_reads_the_live_db_row(tmp_path: Path) -> None:

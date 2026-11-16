@@ -1,10 +1,12 @@
 # CLAUDE.md — msagent tuner 优化流程与修问题操作依据
 
+> **现役入口与历史边界（2026-11-16）**：本次独立化重构后，入口是 `python run.py tuner …`，安装包不提供 `msagent` 命令。现役流程为 PRELUDE（INIT/PREFLIGHT/BASELINE/PROFILE）→外部租借型 KERNEL agent→可选域 agent→CLOSE；旧 analyst/operator 意图通道和七阶段算子流程已删除。本文 §2、§5–§7 的旧算子操作及旧命令案例是**历史取证记录，不是新 run 操作指南**；不要用新代码续跑旧相位 run，也不要手动清理任何老 run。现役命令见 `docs/tuner/tuner_cli_reference.md`，接入方式见 `docs/tuner/domain_plugin_guide.md`。部署依旧遵守“装→验→起”分开、mid-run 不装机。
+
 > 本档由 2026-10~11 调优弧（0.5B / 27B / 30B，含 27B 复选 run#2 与生效门刀全程）实证经验固化，供后续会话跑优化流程、修问题、验证与恢复时作决策依据。结合 git log 与 run_dir 现场使用；与 `~/.claude` 记忆体系互补，本档以自足为先。
 
 ## 0. 一分钟定位
 
-- 本仓是昇腾 NPU Agent 工作台；调优编排器在 `src/msagent/tuner_orchestrator/`，CLI 入口 `msagent`（`src/msagent/cli/`）。
+- 本仓的现役调优编排器在 `src/msagent/tuner_orchestrator/`，Python 入口为 `python run.py tuner …`；历史上曾包含昇腾 NPU Agent 工作台与 `msagent` 命令，均不是现役入口。
 - 优化 run 一律在远端 NPU 机的 docker 容器内跑；本机（Windows）只写码、取证、协调。**取证真源在远端盘上，不在任何会话的转述里**。
 - 现役码面：`tuner-orchestration` 分支；刀面 commit 对号见 §7。其他长命分支：`feat/tuner`（他家线，合并面见 §7 末）、`master`。
 
@@ -16,7 +18,7 @@
 | 1.95 | `ssh root@1.95.122.2` | 0.5B 链、pyflow 冒烟（run195） |
 
 - run 区：`/data1/xm/orch-smoke/tuner-<Model>-<ts>/`
-- run_dir 结构与含义：
+- 历史 run 的存档结构（**旧七阶段 run，仅供取证，不代表新 run 的产物布局**）：
   - `events/events.jsonl` — 事件流（seq、ts、type、round_no、payload），时间线第一手
   - `state/coordinator.db` — **SQLite 取证真源**（任务 params/报文/状态，DB 直读优先）
   - `state/op-rN.json` — 轮状态（op_state、profile_retries、collect_args_signature）；`health.json`、`phase.json`、`rejected_ops.json`、`code_id.json`、`preflight.log`
@@ -25,7 +27,7 @@
 - CANN toolkit 9.1.0：内核系为预编译遗留件、tiling 闭源、ops-nn 全仓无源码（M0 判死依据，见 §6）。
 - `max_rounds` 勘误（11-06 已根治）：launch 未传 flag 时旧面走 CLI 默认 20 而非 1；90f10ca 后五面缺省翻 None（不设上限，与 skill 模式 stop_eval 同口径），勿按 flag 名义值报数。
 
-## 2. 优化弧标准链（怎么跑）
+## 2. 历史优化弧标准链（旧七阶段；现役请勿照此操作）
 
 ```
 launch 发车 → ATTRIBUTION 热点归因（候选排序）→ 选型（用户裁）→ op.plan 过门
@@ -65,7 +67,7 @@ launch 发车 → ATTRIBUTION 热点归因（候选排序）→ 选型（用户�
 - 真机首验排窗由验证窗排（新码面首验跟在修面之后）。
 - 预授权/无人值守链须用户当面预授，战报后置追认。
 
-## 5. 修问题 SOP（取证→定位→手术→自证→收口）
+## 5. 历史算子流程修问题 SOP（只用于旧 run 取证；现役流程先查新接口）
 
 1. **取证先行，不信报文**（OT-3b 族铁律）：执行器报文有硬编码叙事；失败 stdout 不落档；msprof 退出码 0 对坏参数也退 0。一律 DB 直读 coordinator.db、盘上真相、日志尾取证；报文只当线索不当证据。
 2. **分层定位**：成稿侧（agent 写错，如转义多逃）／通道侧（转义、转运、落层）／验收侧（约定不匹配）——用**同链路成功案例对照**定谳（如 run#1 单反斜杠成功 vs run#2 双反斜杠三死＝成稿侧过转义、通道中性）。
@@ -97,7 +99,7 @@ launch 发车 → ATTRIBUTION 热点归因（候选排序）→ 选型（用户�
 | 冒烟配置血统 | 0.5B 冒烟的 `max_rounds: 1 / no_gain_rounds: 1` 被逐字复制进正式配置（「与 27B run 逐字一致」类注释把传播正当化）；run 在首个 E2E 判定轮即 `stop_max_rounds` 收口、机制未穷尽即关账 | 读 run 先核三层解析：launch `--max-rounds` 显式值 > baseline user_goal（源＝yaml tuning 段）> 缺省（90f10ca 后＝不设上限；旧面 CLI 20/内置 10）——yaml 改了 launch 旗标还在＝白改；resolve_e2e_config 落 `warnings` 字段（72b3cf1）照出冒烟口径 |
 | 双装机面漂移 | 1.95 上 uv tool 快照面（/root/.local/bin/msagent）与源码树面（/data1/xm/msagent）各自演化；resume 走哪个入口就跑哪个面（events code_change 实锤：resume24 曾以此回退到 88a036e 旧面） | 发车/resume 前先 `msagent tuner code-id` 核对面与预期 commit；修复直推期以源码树面为现役 convention；装机时源码树＋uv tool 双面刷同一 commit 根治 |
 
-## 7. 刀面对号（关键 commit，配 git log 决策）
+## 7. 历史刀面对号（旧算子流程；配 git log 决策）
 
 | commit | 刀 | 状态 |
 |---|---|---|
@@ -154,7 +156,7 @@ launch 发车 → ATTRIBUTION 热点归因（候选排序）→ 选型（用户�
 # 全量回归（Windows 预存败豁免规则见 §4）
 .venv/Scripts/python.exe -m pytest tests/ -q
 
-# 远端只读取证（单条简单命令，勿用 && 复合）
+# 历史远端只读取证（单条简单命令，勿用 && 复合）
 ssh root@115.120.29.0 'tail -20 /data1/xm/orch-smoke/<run>/events/events.jsonl'
 ssh root@115.120.29.0 'docker exec container_xm <只读命令>'
 

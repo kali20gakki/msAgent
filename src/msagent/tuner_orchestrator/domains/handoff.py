@@ -23,10 +23,12 @@ constraints／process.budget……），表外加键＝契约变更、须过 sch
 launch.argv/env 的键是旗标名/轴名/量具参数名/环境变量名——随配置与量具走，
 schema 不偏科）。
 
-**分型开关**（契约 §0.1）：``resource_grant`` 为 null＝提议型（无测量设施，
-吃 brief 出 proposals，脊柱逐支测）；非 null＝租借型（自带实验闭环，租借期内
-自跑＝黑盒内部流程）——非 null 时六键（nodes/service_ports/lease_window_s/
-ownership/release_terms/self_test）全必填。
+**租借凭证**：``resource_grant`` 恒必填（所有 agent 均为租借型，自带实验
+闭环、租借期内自跑）——六键（nodes/service_ports/lease_window_s/ownership/
+release_terms/self_test）全在场。边界照录：``msagent.kernel_agent`` 支持库
+另有一条 ``resource_grant=null`` 口径，表示「CPU 夹具自测、不声明 NPU 验证」
+（见 ``kernel_agent/testing.py`` 的 cpu_fixture 判据）；那条口径只在该库
+自己的离线契约内有效，脊柱生成的任务书永远带凭证，本校验器照脊柱口径收。
 
 **校验形态**：错误照 :class:`~msagent.tuner_orchestrator.state.schema.FieldError`
 返回（与 verdict/投影的 schema_errors 消费面同一种错误形态，代理可修后重交）。
@@ -905,22 +907,27 @@ def _check_measurement_protocol(
 
 
 def _check_resource_grant(grant: Any, *, path: str, errors: list[FieldError]) -> None:
-    """resource_grant：分型开关——null＝提议型；非 null＝租借型六键全必填。
+    """resource_grant：租借凭证恒必填（所有 agent 均为租借型）、六键全在场。
 
-    v1.2④：租借凭证翻 ``nodes[]``（逐节点 {host, cards}——单机＝恰一项）＋
-    ``service_ports`` 逐节点映射（{host: [port, …]}）；旧 flat cards/ports
-    废弃。租约窗＋ownership/release_terms/self_test 文字钉不变（数值位阶
-    钉子：租借内自测数只作 internal_validation，终审归脊柱 pair）。分型判据
-    是「null 还是不 null」，不是键多少。
+    凭证翻 ``nodes[]``（逐节点 {host, cards}——单机＝恰一项）＋
+    ``service_ports`` 逐节点映射（{host: [port, …]}）。租约窗＋
+    ownership/release_terms/self_test 文字钉（数值位阶钉子：租借内自测数
+    只作 internal_validation，终审归脊柱 pair）。
     """
     if grant is None:
-        return  # 提议型：resource_grant=null
+        _err(
+            errors,
+            path,
+            "resource_grant",
+            "缺席（必填）——所有 agent 均为租借型，任务书必须带卡/端口/租期",
+        )
+        return
     if not isinstance(grant, dict):
         _err(
             errors,
             path,
             "resource_grant",
-            f"分型开关只认 null（提议型）或对象（租借型），实际为 {type(grant).__name__}",
+            f"应为租借凭证对象，实际为 {type(grant).__name__}",
         )
         return
     _reject_unknown(grant, _GRANT_KEYS, where="resource_grant", errors=errors)

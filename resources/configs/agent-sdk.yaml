@@ -18,8 +18,8 @@ mcp_servers:
     args: []
   cannbot-skills:
     transport: stdio
-    command: cannbot-skills-mcp
-    args: []
+    command: python
+    args: [-m, msagent.cannbot_mcp]
 roles:
   kernel:
     system_prompt:
