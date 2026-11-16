@@ -178,6 +178,12 @@ CHAIN_ADVANCING_OUTCOMES = frozenset(
     {"delivered", "no_proposals", "exhausted", "needs_input", "failed"}
 )
 
+# 现场类终局：失败原因在机器现场（serve 停不掉／卡面未清零），不在本轮工作
+# 内容里。它们是唯一承诺「修好现场后 resume --unblock 续走」的出口，故
+# unblock 时须把域轮退回发车前重试（Coordinator._reset_site_blocked_domain_
+# round）——判定面与重置面读同一份词表，分成两处手抄必漂移。
+SITE_BLOCKED_OUTCOMES = frozenset({"yield_failed", "spawn_busy_refused"})
+
 # 迁移原因 → round_outcome（_mutate_domain_state 落账用；RESULT_REJECTED_RETRY
 # 不是终局、BUDGET_GATE_REFUSED 无消费者——两者缺席）
 ROUND_OUTCOME_BY_REASON = {
@@ -931,7 +937,7 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
             "resume --unblock 续走（五裁①：现场判定收归脊柱自有账户）",
         )
     outcome = inputs.get("round_outcome")
-    if outcome in ("yield_failed", "spawn_busy_refused"):
+    if outcome in SITE_BLOCKED_OUTCOMES:
         return pm.Decision(
             target=pm.BLOCKED,
             reason="blocked_env",

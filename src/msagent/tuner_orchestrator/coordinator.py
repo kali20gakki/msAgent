@@ -1299,6 +1299,9 @@ class Coordinator:
         workspace = self._domain_workspace(state, round_no)
         if workspace is None:
             return
+        slot_invocation_no = max(
+            1, self._slot_invocation_count(str(state.get("slot") or ""))
+        )
         adopted = decision.detail.get("adopted_proposal_id")
         if not adopted:
             adopted = dm.best_keeper_id(list(state.get("verdict_rows") or []))
@@ -1335,7 +1338,13 @@ class Coordinator:
                 {
                     "slot": state.get("slot"),
                     "macro_cycle": int(state.get("macro_cycle") or 0),
-                    "round_no": int(round_no),
+                    # 两个轮号都记、各自具名：slot_invocation_no 是本件所在
+                    # 工作区的 r 号（槽位自己的调用数、目录坐标单源），
+                    # outer_round_no 是落账当时的外层相位轮号。只记一个
+                    # round_no 会让读者把「c0-r1 目录里写着 round_no: 2」
+                    # 当成错位（真机 115 读者实测困惑点）。
+                    "slot_invocation_no": slot_invocation_no,
+                    "outer_round_no": int(round_no),
                     "round_outcome": state.get("round_outcome"),
                     "adopted_proposal_id": adopted,
                     "verdict_rows": list(state.get("verdict_rows") or []),
@@ -1774,7 +1783,46 @@ class Coordinator:
             and self._kernel_brief_missing()
         ):
             self._materialize_kernel_brief_at_entry(pm.BLOCKED)
+        self._reset_site_blocked_domain_round()
         self._persist_phase_state()  # noqa: SLF001 - 本方法就是它的公开薄壳
+
+    def _reset_site_blocked_domain_round(self) -> None:
+        """解除后把「现场类终局」的域轮退回发车前，让它真的再试一次。
+
+        现场类终局（``yield_failed``／``spawn_busy_refused``）是**唯一**承诺
+        「修好现场后 resume --unblock 续走」的出口，但 ``round_outcome`` 是
+        持久化字段：unblock 只把相位从 BLOCKED 翻回域相位，子状态仍停在
+        CONTROL、仍读到同一个 outcome，于是 ``control_decision`` 当场再判
+        BLOCKED——承诺结构上不可兑现，unblock 多少次都是一拍回到停车。
+        真机 115 实锤：卡忙被拒后卡已释放，两次 unblock 均在 1 tick 内复现
+        同一 detail，``spawn_attempts`` 恒 1、事件流无新 ``domain.spawn``。
+
+        重置面只碰这两种 outcome：它们的共同点是「失败原因在机器现场、不在
+        本轮工作内容」，所以退回 ``DOMAIN_YIELD``（发车序列起点）重走让渡
+        与卡面检查是对的。其余 outcome（交付毕/判定毕/预算关门…）是本轮工作
+        的真实结论，unblock 不得把它们洗掉。
+        """
+        phase = self.machine.phase
+        if not pm.is_domain_phase(phase):
+            return
+        round_no = self.machine.round_no
+        state = self._read_domain_state(round_no)
+        if str(state.get("round_outcome") or "") not in dm.SITE_BLOCKED_OUTCOMES:
+            return
+        state["domain_state"] = dm.DOMAIN_YIELD
+        state.pop("round_outcome", None)
+        self._write_domain_state(round_no, state)
+        self.store.append_event(
+            "domain_round_rearmed",
+            {
+                "slot": state.get("slot"),
+                "macro_cycle": state.get("macro_cycle"),
+                "domain_state": dm.DOMAIN_YIELD,
+                "detail": "现场类终局经 unblock 退回发车前（重走让渡与卡面检查）",
+            },
+            phase=phase,
+            round_no=round_no,
+        )
 
 
 

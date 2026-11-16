@@ -701,7 +701,11 @@ def test_round_failed_after_the_retry_budget_is_spent(tmp_path):
                 encoding="utf-8"
             )
         )
-        assert verdict["round_no"] == 1
+        # 两个轮号各自具名：目录坐标走 slot_invocation_no、落账时的外层
+        # 相位轮号走 outer_round_no（同一文件里两个口径不再挤一个键）
+        assert verdict["slot_invocation_no"] == 1
+        assert verdict["outer_round_no"] == 1
+        assert "round_no" not in verdict
         assert verdict["adopted_proposal_id"] is None  # 无 keeper＝无采纳
         assert verdict["verdict_rows"] == []
     finally:
@@ -909,7 +913,11 @@ def test_control_lands_the_domain_verdict_file(tmp_path):
         )
         assert verdict["slot"] == "serving"
         assert verdict["macro_cycle"] == 0
-        assert verdict["round_no"] == 1
+        # 两个轮号各自具名：目录坐标走 slot_invocation_no、落账时的外层
+        # 相位轮号走 outer_round_no（同一文件里两个口径不再挤一个键）
+        assert verdict["slot_invocation_no"] == 1
+        assert verdict["outer_round_no"] == 1
+        assert "round_no" not in verdict
         assert verdict["adopted_proposal_id"] == "p-flags"
         assert verdict["verdict_rows"] == [KEEP_ROW]
         payload = coordinator.store.events(event_type="domain_decision")[-1][
@@ -994,6 +1002,71 @@ def test_prior_watermark_uses_history_across_independent_slot_counters(tmp_path)
         _write(run_dir / "domains" / "serving" / "c0-r1" / "domain_verdict.json", {"watermark_median": 10.0})
         _write(run_dir / "domains" / "serving" / "c1-r2" / "domain_verdict.json", {"watermark_median": 20.0})
         assert coordinator._domain_prior_watermark() == 20.0  # noqa: SLF001
+    finally:
+        coordinator.close()
+
+
+def test_unblock_rearms_a_site_blocked_domain_round(tmp_path):
+    """现场类终局经 unblock 必须退回发车前真的再试一次。
+
+    真机 115 实锤的死循环：spawn 被卡忙闸拒 → round_outcome 持久化为
+    spawn_busy_refused → CONTROL 判 BLOCKED_ENV（detail 承诺「修好现场后
+    resume --unblock 续走」）→ unblock 只翻相位、不清 outcome → 下一 tick
+    读到同一个 outcome 再判 BLOCKED。卡已释放也出不来，spawn_attempts 恒 1、
+    事件流无新 domain.spawn。
+    """
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(
+            domain_state=dm.DOMAIN_CONTROL, round_outcome="spawn_busy_refused"
+        ),
+        resolved=True,
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator.machine.state.phase = pm.BLOCKED
+        coordinator.machine.state.blocked_from = pm.DOMAIN_SERVING
+        coordinator.machine.state.blocked_reason = "BLOCKED_ENV"
+
+        coordinator.unblock(detail="卡已释放")
+
+        assert coordinator.machine.phase == pm.DOMAIN_SERVING
+        state = _read_state(run_dir)
+        assert state["domain_state"] == dm.DOMAIN_YIELD
+        assert "round_outcome" not in state, "现场类 outcome 没被清掉＝下一拍原地再 BLOCKED"
+        rearmed = [
+            e for e in coordinator.store.events() if e["type"] == "domain_round_rearmed"
+        ]
+        assert len(rearmed) == 1 and rearmed[0]["payload"]["slot"] == "serving"
+
+        # 真的能再发车：YIELD 的派发面回来了（而不是零派发停在 CONTROL）
+        tasks = handlers.plan_tasks(_planning_context(coordinator))
+        assert [t.kind for t in tasks] == ["service.stop"]
+    finally:
+        coordinator.close()
+
+
+def test_unblock_does_not_wipe_a_real_round_verdict(tmp_path):
+    """负向腿：非现场类终局是本轮工作的真实结论，unblock 不得洗掉它。"""
+    run_dir = seed_run(
+        tmp_path,
+        plugins=PLUGINS_TWO,
+        state=_state(domain_state=dm.DOMAIN_CONTROL, round_outcome="delivered"),
+        resolved=True,
+    )
+    coordinator = coordinator_for(run_dir)
+    try:
+        coordinator.machine.state.phase = pm.BLOCKED
+        coordinator.machine.state.blocked_from = pm.DOMAIN_SERVING
+        coordinator.unblock(detail="人工解除")
+
+        state = _read_state(run_dir)
+        assert state["domain_state"] == dm.DOMAIN_CONTROL
+        assert state["round_outcome"] == "delivered"
+        assert not [
+            e for e in coordinator.store.events() if e["type"] == "domain_round_rearmed"
+        ]
     finally:
         coordinator.close()
 
