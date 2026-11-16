@@ -83,7 +83,8 @@ ENV_VERSIONS_DISK = {
 
 
 def _sources(**overrides) -> DomainBriefSources:
-    """出：一份齐备的单源输入（提议型缺省；覆盖项直传）。
+    """出：一份齐备的单源输入（租借型缺省——分型退役后唯一形态，brief
+    恒带租借凭证；覆盖项直传）。
 
     ``host`` 钉 "115"——宿主名是 v1.2④ nodes[]/anchor_point 的坐标面，
     不钉死就跟着测试机 hostname 摆。
@@ -102,6 +103,7 @@ def _sources(**overrides) -> DomainBriefSources:
         max_turns=80,
         code_id="ecf43482",
         host="115",
+        grant=LeaseGrant(cards=(4, 5, 6, 7), service_ports=(8008,), lease_window_s=3600),
     )
     defaults.update(overrides)
     return DomainBriefSources(**defaults)
@@ -251,25 +253,17 @@ def test_input_side_zeroing_leaves_evidence_faces_empty():
     )
 
 
-def test_form_switch_builds_the_grant_section():
-    """分型开关的生成面：grant 在场＝租借段六键（v1.2④ 翻 nodes[]＋
-    service_ports 逐节点映射；文字钉三枚照契约语言）；缺省 null＝提议型。"""
-    propositional = build_domain_brief(_sources())
-    assert propositional["resource_grant"] is None
-
-    leased = build_domain_brief(
-        _sources(
-            grant=LeaseGrant(
-                cards=(4, 5, 6, 7), service_ports=(8008,), lease_window_s=14400
-            )
-        )
-    )
-    grant = leased["resource_grant"]
+def test_grant_section_is_always_present():
+    """租借凭证的生成面（分型退役后恒租借型）：grant 段六键恒在场
+    （v1.2④ 翻 nodes[]＋service_ports 逐节点映射；文字钉三枚照契约语言）。"""
+    brief = build_domain_brief(_sources())
+    grant = brief["resource_grant"]
+    assert grant is not None
     assert grant["nodes"] == [{"host": "115", "cards": [4, 5, 6, 7]}]
     assert grant["service_ports"] == {"115": [8008]}
-    assert grant["lease_window_s"] == 14400
+    assert grant["lease_window_s"] == 3600
     assert "终审归脊柱 pair" in grant["self_test"]
-    assert validate_domain_brief(leased, path="domains/handoff_brief.json") == []
+    assert validate_domain_brief(brief, path="domains/handoff_brief.json") == []
 
 
 def test_user_goal_declared_vs_default_judge():
@@ -389,9 +383,11 @@ def test_domain_round_dir_layout():
 # ---------------------------------------------------------------- 验账器
 
 
-def _proposal_artifact(*, kind: str = "serving_flags", pid: str = "prop-001",
+def _proposal_artifact(*, kind: str = "config_snapshot", pid: str = "prop-001",
                        priority: int = 1) -> dict:
-    """出：一支 §2.1 形态的提案产物件（写盘用——路径制装载的实体）。"""
+    """出：一支 §2.1 形态的提案产物件（写盘用——路径制装载的实体）。
+
+    缺省 kind=config_snapshot：分型退役后交付单元恒为完整生效面快照。"""
     return {
         "id": pid,
         "priority": priority,
@@ -522,24 +518,16 @@ def test_schema_errors_flow_through_the_verifier(tmp_path):
     )
 
 
-def test_leased_delivery_must_be_one_snapshot(tmp_path):
-    """分型纪律（开放点五）：租借型交付单元＝快照不拆支——恰一支、
+def test_positive_delivery_must_be_one_snapshot(tmp_path):
+    """交付纪律（开放点五）：交付单元＝快照不拆支——恰一支、
     kind=config_snapshot（kind 在产物件里，判读经路径制装载）；增量拆支
-    交付点名拒、不可解析产物件 fail-closed 拒。提议型不受此限（增量多提案
-    逐支测）。"""
+    交付点名拒、不可解析产物件 fail-closed 拒、单支但 kind 非 snapshot 拒。"""
     from pathlib import Path
 
-    leased_brief = build_domain_brief(
-        _sources(
-            run_dir=tmp_path,
-            grant=LeaseGrant(
-                cards=(4, 5, 6, 7), service_ports=(8008,), lease_window_s=14400
-            ),
-        )
-    )
+    brief = _brief_on_disk(tmp_path)
 
-    snapshot = _result_from_brief(leased_brief)
-    workspace = Path(leased_brief["process"]["workspace_dir"])
+    snapshot = _result_from_brief(brief)
+    workspace = Path(brief["process"]["workspace_dir"])
     (workspace / "proposals" / "prop-001.json").write_text(
         json.dumps(
             {
@@ -557,9 +545,9 @@ def test_leased_delivery_must_be_one_snapshot(tmp_path):
         ),
         encoding="utf-8",
     )
-    assert verify_domain_result(leased_brief, snapshot) == []
+    assert verify_domain_result(brief, snapshot) == []
 
-    split = _result_from_brief(leased_brief)  # 增量拆支＝两支不合法
+    split = _result_from_brief(brief)  # 增量拆支＝两支不合法
     (workspace / "proposals" / "prop-002.json").write_text(
         json.dumps(
             _proposal_artifact(pid="prop-002", priority=2), ensure_ascii=False
@@ -570,35 +558,48 @@ def test_leased_delivery_must_be_one_snapshot(tmp_path):
         "proposals/prop-001.json",
         "proposals/prop-002.json",
     ]
-    errors = verify_domain_result(leased_brief, split)
+    errors = verify_domain_result(brief, split)
     assert any(e.field == "proposals" and "不拆支" in e.message for e in errors)
 
-    delta_single = _result_from_brief(leased_brief)  # 单支但 kind 非 snapshot
-    errors = verify_domain_result(leased_brief, delta_single)
+    delta_single = _result_from_brief(brief)  # 单支但 kind 非 snapshot
+    (workspace / "proposals" / "prop-001.json").write_text(
+        json.dumps(_proposal_artifact(kind="serving_flags"), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    errors = verify_domain_result(brief, delta_single)
     assert any(e.field == "proposals" and "config_snapshot" in e.message for e in errors)
 
-    unparseable = _result_from_brief(leased_brief)  # 产物件读不出＝fail-closed
+    unparseable = _result_from_brief(brief)  # 产物件读不出＝fail-closed
     (workspace / "proposals" / "prop-001.json").write_text(
         "{ broken", encoding="utf-8"
     )
-    errors = verify_domain_result(leased_brief, unparseable)
+    errors = verify_domain_result(brief, unparseable)
     assert any(e.field == "proposals" and "不拆支" in e.message for e in errors)
 
-    propositional = _brief_on_disk(tmp_path)  # 提议型：增量单支合法
-    assert verify_domain_result(propositional, _result_from_brief(propositional)) == []
+
+def test_negative_results_are_exempt_from_the_snapshot_discipline(tmp_path):
+    """负结果（needs_input/exhausted/failed＝零提案）豁免快照纪律——
+    零提案不变式归 schema 步把关。真机实锤（修复动机）：B29 兜底的
+    exhausted 卷过了 launcher 与判定层，collect 却被纪律误判「验账不过」
+    记了一笔失败账，靠判定层直读盘上文件救回。"""
+    brief = _brief_on_disk(tmp_path)
+    for status in ("needs_input", "exhausted", "failed"):
+        result = _result_from_brief(brief, status=status)
+        result["proposals"] = []
+        result["status_detail"] = "负结果路径"
+        assert verify_domain_result(brief, result) == [], status
 
 
-def test_registry_form_must_agree_with_the_grant_section(tmp_path):
-    """分型一致性：注册 leased 而 grant null（或反之）＝生成面 bug——
-    当场点名，不带着错分型进场。"""
-    brief = _brief_on_disk(tmp_path)  # grant=null（提议型）
+def test_brief_without_grant_is_a_generation_bug(tmp_path):
+    """brief 缺 resource_grant＝生成面 bug（分型退役后恒租借型、凭证恒
+    在场），当场点名不进场。"""
+    brief = _brief_on_disk(tmp_path)
+    brief["resource_grant"] = None
     result = _result_from_brief(brief)
-    errors = verify_domain_result(brief, result, registry_form="leased")
+    errors = verify_domain_result(brief, result)
     assert any(
-        e.field == "resource_grant" and "不一致" in e.message for e in errors
+        e.field == "resource_grant" and "生成面 bug" in e.message for e in errors
     )
-
-    assert verify_domain_result(brief, result, registry_form="propositional") == []
 
 
 def test_private_state_pointer_shape_is_pinned_but_payload_stays_blind(tmp_path):

@@ -58,8 +58,7 @@ async def spine_review(brief: dict[str, Any], result: dict[str, Any]) -> dict[st
     """
     from msagent.tuner_orchestrator.domains.verify import verify_domain_result
 
-    registry_form = "leased" if brief.get("resource_grant") is not None else "propositional"
-    errors = verify_domain_result(brief, result, registry_form=registry_form)
+    errors = verify_domain_result(brief, result)
     if errors:
         return {
             "verdict": "reject",

@@ -283,9 +283,17 @@ def check_cards_busy(
     """
     if not cards:
         return {}, None
-    returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 只读探测
-        ["npu-smi", "info"], cwd=None, env=None, timeout=_NPU_SMI_TIMEOUT_SEC
-    )
+    try:
+        returncode, out, err = deps.scripts._executor(  # noqa: SLF001 - 只读探测
+            ["npu-smi", "info"], cwd=None, env=None, timeout=_NPU_SMI_TIMEOUT_SEC
+        )
+    except FileNotFoundError as exc:
+        # 探针缺席（如开发机无 NPU 工具链）＝探测没跑成，不是卡忙——
+        # 警告后继续（unverified 态），不让 spawn 炸在这里
+        return (
+            {int(c): None for c in cards},
+            f"npu-smi 探针不可用（{exc}）",
+        )
     if returncode != 0:
         return (
             {int(c): None for c in cards},
@@ -371,12 +379,12 @@ def read_spawn_record(workspace: Path) -> dict[str, Any] | None:
 
 
 def _gate_crash_recovery(
-    brief: dict[str, Any], result_path: Path, *, registry_form: str | None
+    brief: dict[str, Any], result_path: Path
 ) -> tuple[str, list[str], Path | None]:
     """闸①的判卷面：盘上卷过验账才算「已交卷」。
 
-    入：``brief`` 本次调起的委任状、``result_path`` 盘上卷、``registry_form``
-    注册分型（验账④一致性用）。出：``(verdict, errors, quarantined_path)``——
+    入：``brief`` 本次调起的委任状、``result_path`` 盘上卷。
+    出：``(verdict, errors, quarantined_path)``——
 
     * ``accepted``：过验账（崩恢复的真交卷——收账归 collect）；
     * ``quarantined``：不过（半写卷/垃圾输出/验账拒）——坏卷隔离改名
@@ -397,7 +405,7 @@ def _gate_crash_recovery(
     if result is not None:
         errors = [
             f"{e.field}: {e.message}"
-            for e in verify_domain_result(brief, result, registry_form=registry_form)
+            for e in verify_domain_result(brief, result)
         ]
     if not errors:
         return "accepted", [], None
@@ -532,7 +540,6 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     slot = str(params.get("slot") or brief.get("domain") or "")
     macro_cycle = int(params.get("macro_cycle", 0))
     round_no = int(params.get("round_no", 0))
-    form = str(params.get("form") or "")
     invocation = params.get("invocation")
     lease_window_s = params.get("lease_window_s")
 
@@ -552,19 +559,12 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     grant_cards = params.get("grant_cards") or []
     grant_cards = [int(c) for c in grant_cards]
-    # 分型一致性（注册面已在 verify 钉过，spawn 侧再核自己的输入）：租借型
-    # 必须带卡（设备 env 无从钉＝租借边界的机器面落空）；提议型不得带
-    # （没租就不该有租借凭证）
-    if form == "leased" and not grant_cards:
+    # 租借凭证（分型退役后恒为租借型）：发车必须带卡——设备 env 无从钉
+    # ＝租借边界的机器面落空
+    if not grant_cards:
         return failed(
-            "租借型 spawn 缺 grant_cards——设备面 env（开放点七）无从钉，"
+            "spawn 缺 grant_cards——设备面 env（开放点七）无从钉，"
             "租借边界的机器面落空；核对 §3.2 让渡序列带上卡集后重派",
-            ERROR_CONTRACT,
-        )
-    if form != "leased" and grant_cards:
-        return failed(
-            f"form={form!r} 不携带 grant_cards——没租就没有租借凭证（设备面 "
-            "env 只钉给租借型）；核对分型后重派",
             ERROR_CONTRACT,
         )
 
@@ -590,7 +590,7 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     quarantine_metrics: dict[str, Any] | None = None
     if result_path.is_file():
         verdict, gate_errors, quarantined_path = _gate_crash_recovery(
-            brief, result_path, registry_form=form or None
+            brief, result_path
         )
         if verdict == "accepted":
             return succeeded(
@@ -704,7 +704,6 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "pid": pid,
         "argv": argv,
         "slot": slot,
-        "form": form,
         "entry": str(params.get("entry") or ""),
         "reap_mark": reap_mark,
         "component": component,
@@ -785,12 +784,11 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """收账一个域轮（``domain.collect``）。
 
     入：``context.task.params`` 需含 ``slot``／``macro_cycle``／``round_no``；
-    支持 ``registry_form``（注册清单分型，验账④用）、``max_wait_s``（单次
-    有界等待，缺省 :data:`DEFAULT_COLLECT_MAX_WAIT_S`）。
+    支持 ``max_wait_s``（单次有界等待，缺省 :data:`DEFAULT_COLLECT_MAX_WAIT_S`）。
     出：终态三分——
 
     * **交卷**（result.json 在场）：JSON 解析 → ``verify_domain_result``
-      （v1 轻校验面——schema 委托＋分型纪律，五裁⑤）→ 过＝succeeded
+      （v1 轻校验面——schema 委托＋交付纪律，五裁⑤）→ 过＝succeeded
       （metrics 带 status/proposals〔好支数〕/proposals_rejected〔坏支
       拒收账〕供子状态机收账）；不过＝契约失败（验账错误逐条点名，
       metrics 带全量 ``validation_errors``）。
@@ -813,7 +811,6 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     slot = str(params.get("slot") or "")
     macro_cycle = int(params.get("macro_cycle", 0))
     round_no = int(params.get("round_no", 0))
-    registry_form = params.get("registry_form")
     max_wait_s = float(params.get("max_wait_s") or DEFAULT_COLLECT_MAX_WAIT_S)
 
     if not slot:
@@ -892,7 +889,6 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             brief,
             result_path,
             pid=pid,
-            registry_form=registry_form,
             record=record,
             deps=deps,
         )
@@ -957,7 +953,6 @@ def _collect_result(
     result_path: Path,
     *,
     pid: int,
-    registry_form: str | None,
     record: dict[str, Any],
     deps: ExecutorDeps,
 ) -> TaskResult:
@@ -984,7 +979,7 @@ def _collect_result(
             metrics={"result_unparseable": True},
         )
 
-    errors = verify_domain_result(brief, result, registry_form=registry_form)
+    errors = verify_domain_result(brief, result)
     reaped = reap_by_mark(str(record.get("reap_mark") or ""))
     if errors:
         return failed(

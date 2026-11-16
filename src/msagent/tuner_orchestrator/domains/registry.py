@@ -1,7 +1,7 @@
 """域 agent 登记表（代码内置）：已接入 agent 的启动方式随代码走。
 
 **定位**：接入完成的 agent 逐条登记在 :data:`BUILTIN_AGENTS`——槽位名、
-agent 标识（审计面）、argv 模板、分型、预算缺省。启动命令模板只允许三个
+agent 标识（审计面）、argv 模板、预算缺省。启动命令模板只允许三个
 占位符（:data:`BRIEF_PLACEHOLDER`／:data:`RUN_ROOT_PLACEHOLDER`／
 :data:`PYTHON_PLACEHOLDER`，spawn 期替换成真实路径），**不允许机器绝对
 路径**——机器间差异交给装机部署环节。接入一个新 agent＝改代码（登记一条＋
@@ -14,9 +14,10 @@ kernel 不可跳过）；名单随 run 入库、resume 自动沿用（见 cli/co
 run 升级后续跑，行为与改造前一致（那时本来就没有外部 agent 阶段），
 零数据迁移。
 
-**形态分型**（契约 §0.1）：``propositional``（提议型——无测量设施，吃 brief
-出 proposals，脊柱逐支测）／``leased``（租借型——自带实验闭环，租借期内
-自跑＝黑盒内部流程，brief 带 resource_grant 段）。
+**分型已退役**（11-16 用户裁决：只保留租借型）：所有 agent 恒为租借型
+——brief 必带 resource_grant（卡/端口/租约窗），agent 租借期内自跑闭环，
+交付单元＝完整生效面快照（恰一支，脊柱对整体终审）。登记条目不再携带
+形态键。
 
 **kernel 两种实现**：登记表有 kernel 条目＝外部 agent 方式（impl=agent）；
 无＝内置方式（internal 冻结面，老 run resume 兼容与 A↔B 回退保留）——
@@ -39,7 +40,6 @@ __all__ = [
     "DEFAULT_IMPL",
     "DEFAULT_LEASE_WINDOW_S",
     "DEFAULT_MIN_RUN_WINDOW_S",
-    "DOMAIN_FORMS",
     "IMPL_VALUES",
     "PYTHON_PLACEHOLDER",
     "RUN_ROOT_PLACEHOLDER",
@@ -58,9 +58,6 @@ RUN_ROOT_PLACEHOLDER = "{run_root}"
 # 解释器占位符：替换成启动编排器的同一解释器（sys.executable）——agent
 # 子进程与编排器同 venv 同 import 面；模板里不允许写死机器绝对路径
 PYTHON_PLACEHOLDER = "{python}"
-
-# 形态词表（契约 §0.1 分型开关）
-DOMAIN_FORMS = ("propositional", "leased")
 
 # 链位开放的槽位（用户三裁链按序缺省调；HYPERPARAM 随 S4a-7 开放——1112 档
 # §8.2，v1.2 §0.2 域序 SERVING→QUANT→HYPERPARAM→KERNEL 末槽位）。
@@ -96,15 +93,16 @@ class DomainEntry:
     ``entry``：agent 标识（审计与账本用，脊柱不解释它）。
     ``invocation``：argv 模板，含 :data:`BRIEF_PLACEHOLDER` 必含占位＋可选
     :data:`RUN_ROOT_PLACEHOLDER`／:data:`PYTHON_PLACEHOLDER`；spawn 期替换。
-    ``form``：``propositional``／``leased``（分型开关，决定 resource_grant）。
     ``lease_window_s_default``／``min_run_window_s``：预算账本缺省。
     ``impl``：``internal``（缺省）／``agent``——KERNEL 槧位的实现切换开关。
+
+    分型已退役（11-16 用户裁决）：本架构只有租借型一种形态，brief 恒带
+    resource_grant，登记条目不再携带形态键。
     """
 
     slot: str
     entry: str
     invocation: tuple[str, ...]
-    form: str
     lease_window_s_default: int = DEFAULT_LEASE_WINDOW_S
     min_run_window_s: int = DEFAULT_MIN_RUN_WINDOW_S
     impl: str = DEFAULT_IMPL
@@ -139,7 +137,6 @@ BUILTIN_AGENTS: dict[str, dict] = {
     pm.KERNEL_SLOT_KEY: {
         "entry": "kernel-agent",
         "impl": "agent",
-        "form": "leased",
         "invocation": (
             PYTHON_PLACEHOLDER,
             "-m",
@@ -152,7 +149,6 @@ BUILTIN_AGENTS: dict[str, dict] = {
     },
     "serving": {
         "entry": "serving-config-stub",
-        "form": "propositional",
         "invocation": (
             PYTHON_PLACEHOLDER,
             "-m",
@@ -176,9 +172,6 @@ def _builtin_entry(slot: str, payload: dict) -> DomainEntry:
         f"内置登记表 {slot}.invocation 缺 {BRIEF_PLACEHOLDER}——"
         "brief 是唯一交付物，占位缺席＝调起即白跑"
     )
-    assert payload.get("form") in DOMAIN_FORMS, (
-        f"内置登记表 {slot}.form 不在词表内"
-    )
     assert payload.get("impl", DEFAULT_IMPL) in IMPL_VALUES, (
         f"内置登记表 {slot}.impl 不在词表内"
     )
@@ -186,7 +179,6 @@ def _builtin_entry(slot: str, payload: dict) -> DomainEntry:
         slot=slot,
         entry=str(payload["entry"]),
         invocation=invocation,
-        form=str(payload["form"]),
         lease_window_s_default=int(
             payload.get("lease_window_s_default", DEFAULT_LEASE_WINDOW_S)
         ),

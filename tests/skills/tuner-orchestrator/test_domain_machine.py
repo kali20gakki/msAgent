@@ -53,12 +53,6 @@ def test_transitions_table_is_total_and_control_terminal():
     assert not dm.is_legal_domain_transition(dm.DOMAIN_MEASURE, dm.DOMAIN_APPLY)
 
 
-def test_initial_domain_state_by_form():
-    """租借型从让渡起步（§3.2 发车序列）；提议型无让渡面直接发车。"""
-    assert dm.initial_domain_state("leased") == dm.DOMAIN_YIELD
-    assert dm.initial_domain_state("propositional") == dm.DOMAIN_SPAWN
-
-
 # ---------------------------------------------------------------- 预算账本
 
 

@@ -96,9 +96,28 @@ SMI_TEXT = """
 ==================================================================================
 """
 
+# 卡面干净的 smi 输出（租借缺省面：分型退役后卡忙闸恒跑，测试缺省给
+# 空卡；忙卡形态由卡忙专用测试自带 SMI_TEXT 显式喂）
+SMI_TEXT_FREE = """
++--------------------------------------------------------------------------------+
+| NPU     Name    | Health  | Power(W)     Temp(C)           Hugepages-Usage(page |
+| Chip    | Bus-Id | AICore(%)  Memory-Usage(MB)  HBM-Usage(MB)                    |
+==================================================================================
+| 4       910B4   | OK      | 96.0         42                                          |
+| 0       | 0000:C1:00.0 | 12.0         1234 / 15171    100 / 65536             |
+| 5       910B4   | OK      | 97.0         43                                          |
+| 0       | 0000:C2:00.0 | 0.0          10 / 15171       100 / 65536              |
+| 6       910B4   | OK      | 96.0         43                                          |
+| 0       | 0000:C3:00.0 | 0.0          10 / 15171       100 / 65536              |
+| 7       910B4   | OK      | 95.0         41                                          |
+| 0       | 0000:C4:00.0 | 0.0          10 / 15171       100 / 65536              |
+==================================================================================
+"""
+
 
 def _sources(run_dir: Path, **overrides) -> DomainBriefSources:
-    """出：一份齐备的单源输入（工作区落在本测试的 run 目录下）。"""
+    """出：一份齐备的单源输入（工作区落在本测试的 run 目录下；租借型
+    缺省——分型退役后 brief 恒带租借凭证）。"""
     defaults = dict(
         run_dir=run_dir,
         slot="serving",
@@ -112,6 +131,9 @@ def _sources(run_dir: Path, **overrides) -> DomainBriefSources:
         deadline_wall_clock_s=7200,
         max_turns=80,
         code_id="ecf43482",
+        grant=LeaseGrant(
+            cards=(4, 5, 6, 7), service_ports=(8008,), lease_window_s=3600
+        ),
     )
     defaults.update(overrides)
     return DomainBriefSources(**defaults)
@@ -159,7 +181,7 @@ def _deps(
 ) -> tuple[ExecutorDeps, Path]:
     run_dir = tmp_path / "tuner-demo"
     deps = ExecutorDeps(
-        run_dir=run_dir, scripts=scripts or _fake_scripts(SMI_TEXT)
+        run_dir=run_dir, scripts=scripts or _fake_scripts(SMI_TEXT_FREE)
     )
     return deps, run_dir
 
@@ -175,11 +197,11 @@ def _spawn_params(brief: dict[str, Any], **overrides) -> dict[str, Any]:
         slot="serving",
         macro_cycle=0,
         round_no=3,
-        form="propositional",
         brief=brief,
         invocation=["plugin-runner", "--brief", "{brief}", "--mode", "serve"],
         lease_window_s=3600,
         entry="demo-plugin",
+        grant_cards=[4, 5, 6, 7],
     )
     params.update(overrides)
     return params
@@ -197,7 +219,7 @@ def _result_from_brief(brief: dict, *, status: str = "partial") -> dict:
         "id": "prop-001",
         "priority": 1,
         "title": "max-num-batched-tokens 8192→16384",
-        "kind": "serving_flags",
+        "kind": "config_snapshot",
         "change": {
             "serving_flags": {"max-num-batched-tokens": 16384},
             "env": {},
@@ -462,8 +484,9 @@ def test_spawn_writes_brief_record_and_launches_detached(tmp_path):
     assert call["cwd"] == workspace
     assert call["stdout"] == workspace / "spawn.stdout.log"
     assert call["stderr"] == workspace / "spawn.stderr.log"
-    # 提议型不钉设备面；三层超时梯内层＝租约−flush 让位；标记两枚在场
-    assert "NPU_VISIBLE_DEVICES" not in call["env"]
+    # 租借型恒钉设备面（分型退役后唯一形态）；三层超时梯内层＝租约−flush
+    # 让位；标记两枚在场
+    assert call["env"]["NPU_VISIBLE_DEVICES"] == "4,5,6,7"
     assert call["env"][domain_exec.ENV_SELF_STOP_S] == str(3600 - domain_exec.FLUSH_GRACE_S)
     assert call["env"][domain_exec.ENV_REAP_MARK] == result.metrics["reap_mark"]
     assert call["env"][domain_exec.ENV_COMPONENT] == "domain:serving:c0-r3"
@@ -688,28 +711,20 @@ def test_spawn_budget_gate_refuses_short_lease(tmp_path):
     assert launch.calls == []
 
 
-def test_spawn_form_and_grant_must_be_consistent(tmp_path):
-    """分型一致性（spawn 侧自核）：租借型必须带卡（设备 env 无从钉＝租借
-    边界的机器面落空）；提议型不得带卡（没租就没有租借凭证）。"""
+def test_spawn_without_grant_cards_is_refused(tmp_path):
+    """租借凭证（spawn 侧自核）：发车必须带卡——设备 env 无从钉＝租借
+    边界的机器面落空（分型退役后恒租借型，无「没租就不带卡」的对偶形态）。"""
     launch = _FakeLaunch()
     monkey = pytest.MonkeyPatch()
     monkey.setattr(domain_exec, "_launch", launch)
     try:
         deps, run_dir = _deps(tmp_path)
-        plain = build_domain_brief(_sources(run_dir))
-        leased = build_domain_brief(
-            _sources(
-                run_dir,
-                grant=LeaseGrant(
-                    cards=(4, 5), service_ports=(8008,), lease_window_s=14400
-                ),
-            )
-        )
+        brief = build_domain_brief(_sources(run_dir))
         no_cards = domain_exec.spawn(
             _ctx(
                 "t1",
                 "domain.spawn",
-                _spawn_params(brief=leased, form="leased", lease_window_s=14400),
+                _spawn_params(brief=brief, lease_window_s=14400, grant_cards=[]),
                 run_dir,
             ),
             deps,
@@ -717,20 +732,6 @@ def test_spawn_form_and_grant_must_be_consistent(tmp_path):
         assert no_cards.status == "failed"
         assert no_cards.error_class == "contract_violation"
         assert "grant_cards" in no_cards.error
-
-        with_cards = domain_exec.spawn(
-            _ctx(
-                "t2",
-                "domain.spawn",
-                _spawn_params(
-                    brief=plain, form="propositional", grant_cards=[4, 5]
-                ),
-                run_dir,
-            ),
-            deps,
-        )
-        assert with_cards.status == "failed"
-        assert "租借凭证" in with_cards.error
     finally:
         monkey.undo()
     assert launch.calls == []
@@ -761,7 +762,7 @@ def test_spawn_rejects_brief_that_fails_the_vocabulary(tmp_path):
 
 
 def _spawn_for_collect(
-    tmp_path: Path, *, launch: _FakeLaunch | None = None, smi_text: str | None = SMI_TEXT
+    tmp_path: Path, *, launch: _FakeLaunch | None = None, smi_text: str | None = SMI_TEXT_FREE
 ) -> tuple[Path, Path, _FakeLaunch]:
     """走真 spawn（mock 起进程面）铺盘上事实，出 ``(deps, run_dir, launch)``。"""
     launch = launch or _FakeLaunch()
@@ -797,7 +798,6 @@ def _collect(
         slot="serving",
         macro_cycle=0,
         round_no=3,
-        registry_form="propositional",
         max_wait_s=0.0,
     )
     params.update(param_overrides)

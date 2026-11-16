@@ -141,31 +141,6 @@ def test_kernel_brief_max_turns_defaults_to_250_without_an_override(
     ] == 400
 
 
-def test_kernel_brief_is_propositional_when_registry_says_so(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """分型单源＝登记表：registry 条目若标 propositional，grant 恒 null
-    （A↔B 回退/历史配方照旧跑得通——分型不是写死的，是读登记表来的）。"""
-    from msagent.tuner_orchestrator.domains import registry as dreg
-    from msagent.tuner_orchestrator.phases import model as pm
-
-    monkeypatch.setitem(
-        dreg.BUILTIN_AGENTS[pm.KERNEL_SLOT_KEY], "form", "propositional"
-    )
-    run_dir = _seed_run(tmp_path)
-    path = kernel_slot.materialize_kernel_brief(
-        run_dir=run_dir,
-        resolved=dict(_RESOLVED),
-        params={},
-        macro_cycle=0,
-        invocation_no=1,
-        entry="first",
-        code_id="ecf43482",
-    )
-    brief = json.loads(path.read_text(encoding="utf-8"))
-    assert brief["resource_grant"] is None
-
-
 def test_kernel_brief_reloop_entry_and_invocation_key(tmp_path: Path):
     """重入形态 entry=reloop；工作区轮键＝KERNEL 自己的调起次数（宏周期
     重入后计一次，与 macro_cycle 独立）。"""

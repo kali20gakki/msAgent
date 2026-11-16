@@ -230,7 +230,6 @@ def _state(**overrides) -> dict[str, Any]:
         "domain_state": dm.DOMAIN_SPAWN,
         "slot": "serving",
         "macro_cycle": 0,
-        "form": "propositional",
         "spawn_attempts": 1,
         "proposal_ids": [],
         "proposal_kinds": {},
@@ -473,7 +472,6 @@ def test_ensure_state_starts_leased_at_yield(tmp_path):
         state = _read_state(run_dir)
         assert state["domain_state"] == dm.DOMAIN_YIELD
         assert state["slot"] == "serving"
-        assert state["form"] == "leased"
         assert state["spawn_attempts"] == 1
     finally:
         coordinator.close()
@@ -957,14 +955,13 @@ def test_spawn_dispatches_the_brief(tmp_path):
         assert [task.kind for task in tasks] == ["domain.spawn"]
         params = tasks[0].params
         assert params["slot"] == "serving"
-        assert params["form"] == "propositional"
         assert params["invocation"] == PLUGINS_TWO["serving"]["invocation"]
         assert params["lease_window_s"] == 14400  # 无预算面＝按上限整租
         assert params["min_run_window_s"] == 3600
         assert params["spawn_attempt"] == 1
         assert params["brief"]["brief_id"] == "brief-serving-c0-r1"
         assert "assembly_error" not in params["brief"]
-        assert "grant_cards" not in params  # 提议型无租借面
+        assert params["grant_cards"] == [4, 5, 6, 7]  # 租借凭证恒在场
     finally:
         coordinator.close()
 
@@ -1062,7 +1059,6 @@ def test_collect_repolls_while_still_running(tmp_path):
         tasks = handlers.plan_tasks(_planning_context(coordinator))
         assert [task.kind for task in tasks] == ["domain.collect"]
         assert tasks[0].params["spawn_attempt"] == 1
-        assert tasks[0].params["registry_form"] == "propositional"
     finally:
         coordinator.close()
 

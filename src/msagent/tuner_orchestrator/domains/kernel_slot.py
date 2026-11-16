@@ -6,10 +6,9 @@ kernel_result 物化（adapter：内部终态→契约 result——status 五态
 Best 的 config_snapshot 提案、内部候选弧账本转 iteration_log、
 claimed_summary、identity_echo）。
 
-brief 复用黑盒契约的十段生成器（KERNEL 特化：``resource_grant`` 分型单源＝
-登记表 ``impl=agent`` 槽位的 ``form``——``propositional`` 时恒 ``null``
-（脊柱量具即其测量面）；``leased`` 时授卡/授服务端口（卡号/端口解析复用
-域槽位同一套单源解析器，不新开契约语义，见 :func:`materialize_kernel_brief`）；
+brief 复用黑盒契约的十段生成器（KERNEL 特化：``resource_grant`` 恒授卡/
+授服务端口——分型已退役、本架构只有租借型；卡号/端口解析复用域槽位同一
+套单源解析器，不另开契约语义，见 :func:`materialize_kernel_brief`；
 ``slot=KERNEL``；``entry=first|reloop``；工作区＝``kernel/c{cycle}-
 r{invocation_no}`` 树——``invocation_no``＝KERNEL 这个槧位名自己被跨
 外层调起的第几次，与域槧位各自的独立计数同一把尺，彼此不干扰）。result
@@ -165,24 +164,18 @@ def materialize_kernel_brief(
         else _DEFAULT_WINDOW_S
     )
 
-    # 分型单源＝登记表（KERNEL 槽位化方案裁⑤同一把尺）：leased 时授卡/
-    # 授服务端口——卡号/端口解析复用域槽位同一套单源解析器（生成器内部
-    # 解析器直用，再写一份必然漂移），不是新开一套契约语义
-    from msagent.tuner_orchestrator.domains import registry as dreg
-
-    kernel_entry = dreg.builtin_registry().entry_for(dbrief.KERNEL_SLOT)
-    grant: dbrief.LeaseGrant | None = None
-    if kernel_entry is not None and kernel_entry.form == "leased":
-        port = resolved.get("port")
-        try:
-            service_ports = (int(port),) if port else ()
-        except (TypeError, ValueError):
-            service_ports = ()
-        grant = dbrief.LeaseGrant(
-            cards=dbrief._cards_from_resolved(resolved),
-            service_ports=service_ports,
-            lease_window_s=window_s,
-        )
+    # 租借凭证（分型退役后恒为租借型）：授卡/授服务端口——卡号/端口解析
+    # 复用域槽位同一套单源解析器（生成器内部解析器直用，再写一份必然漂移）
+    port = resolved.get("port")
+    try:
+        service_ports = (int(port),) if port else ()
+    except (TypeError, ValueError):
+        service_ports = ()
+    grant = dbrief.LeaseGrant(
+        cards=dbrief._cards_from_resolved(resolved),
+        service_ports=service_ports,
+        lease_window_s=window_s,
+    )
 
     sources = dbrief.DomainBriefSources(
         run_dir=str(run_dir),

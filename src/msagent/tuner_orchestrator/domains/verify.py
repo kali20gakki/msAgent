@@ -49,15 +49,11 @@ _RESULT_PATH = "domain_result.json"
 def verify_domain_result(
     brief: dict[str, Any],
     result: dict[str, Any],
-    *,
-    registry_form: str | None = None,
 ) -> list[FieldError]:
     """验一份回账件能否进场（五裁⑤后的 v1 轻校验面）。
 
     入：``brief`` 本次调起的委任状（生成器产物——分型纪律与路径坐标系的
-    来源）、``result`` 插件回账件、``registry_form`` 注册清单的分型
-    （``proposational``/``leased``——分型一致性核对用；缺席则只按
-    brief.resource_grant 判）。
+    来源）、``result`` 插件回账件。
     出：字段错误列表（空＝进场）。schema 面任何一步不过即整份拒收——错误
     逐条点名，代理可修后重交；产物件级的坏不在此报（装载器逐支拒收记账，
     不拦整轮——五裁②）。
@@ -67,42 +63,44 @@ def verify_domain_result(
     # ① 纯 schema 面（词表门/类型/枚举/交付纪律——错误并轨）
     errors.extend(validate_domain_result(result, path=_RESULT_PATH))
 
-    # ② 分型纪律（开放点五：租借型快照不拆支；注册形态与 grant 段一致）
-    _check_form_discipline(brief, result, registry_form, errors=errors)
+    # ② 交付纪律（开放点五：快照不拆支——本架构只有租借型一种分型）
+    _check_delivery_discipline(brief, result, errors=errors)
     return errors
 
 
-def _check_form_discipline(
+def _check_delivery_discipline(
     brief: dict[str, Any],
     result: dict[str, Any],
-    registry_form: str | None,
     *,
     errors: list[FieldError],
 ) -> None:
-    """② 分型纪律：注册形态×grant 段×交付单元三方一致。
+    """② 交付纪律：租借型（本架构唯一分型）的交付单元＝完整生效面快照。
 
-    租借型的 kind 判读经路径制装载（kind 在 §2.1 产物件里——result 只带
-    路径）；租借回账含不可解析产物件＝快照纪律无从核验，按整份拒收
+    brief 不带 resource_grant＝生成面 bug（分型退役后 grant 恒在场），当场
+    点名不进场。kind 判读经路径制装载（kind 在 §2.1 产物件里——result 只
+    带路径）；回账含不可解析产物件＝快照纪律无从核验，按整份拒收
     （fail-closed——能核验的纪律才放行）。
+
+    负结果（needs_input/exhausted/failed＝零提案）豁免：零提案不变式由
+    schema 步把关，快照纪律只约束正交付（completed/partial）。此前纪律对
+    负结果同样生效，导致 collect 对一切负结果误报验账不过——真机实锤：
+    B29 兜底的 exhausted 卷过了 launcher 与判定层（判定直读盘上 result），
+    collect 却记了一笔 contract_violation 失败账，靠判定层直读文件救回。
     """
-    grant = brief.get("resource_grant")
-    leased_by_brief = grant is not None
-
-    if registry_form is not None:
-        expected_leased = registry_form == "leased"
-        if expected_leased != leased_by_brief:
-            errors.append(
-                FieldError(
-                    _RESULT_PATH,
-                    "resource_grant",
-                    f"注册形态（{registry_form}）与 brief 分型（grant "
-                    f"{'非 null＝租借型' if leased_by_brief else 'null＝提议型'}）不一致"
-                    "——生成面 bug，当场点名不进场",
-                )
+    if brief.get("resource_grant") is None:
+        errors.append(
+            FieldError(
+                _RESULT_PATH,
+                "resource_grant",
+                "brief 缺 resource_grant——租借凭证是生成面必产物（本架构"
+                "只有租借型一种分型），缺席＝生成面 bug，当场点名不进场",
             )
+        )
+        return
 
-    if not leased_by_brief:
-        return  # 提议型：增量多提案逐支测，无快照纪律
+    status = str(result.get("status") or "")
+    if status not in ("completed", "partial"):
+        return  # 负结果零提案：不变式归 schema 步，快照纪律只约束正交付
 
     proposals = result.get("proposals")
     if not isinstance(proposals, list):

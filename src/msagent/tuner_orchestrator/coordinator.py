@@ -1592,11 +1592,11 @@ class Coordinator:
         return entry is not None and entry.impl == "agent"
 
     def _kernel_leased_handoff_active(self) -> bool:
-        """出：当前是否处在 KERNEL leased 让渡窗——外层相位为 KERNEL 且登记表
-        选了 impl=agent＋form=leased（不额外核子状态细分：KERNEL 自身没有
-        域链的 APPLY/MEASURE 步会重新起服，整段 E_PRIME_REPROFILE 期间脊柱
-        都不该有自己的 serve.pid，端口面整段不探才对；impl=internal/
-        propositional 零资源授权，本就不会撞这个坑，判 False 零行为差异）。
+        """出：当前是否处在 KERNEL 租借让渡窗——外层相位为 KERNEL 且登记表
+        选了 impl=agent（分型退役后恒为租借型；不额外核子状态细分：KERNEL
+        自身没有域链的 APPLY/MEASURE 步会重新起服，整段 E_PRIME_REPROFILE
+        期间脊柱都不该有自己的 serve.pid，端口面整段不探才对；impl=internal
+        是老 run 续跑面，恒 False 零行为差异）。
         """
         if pm.outer_of(self.machine.phase) != pm.KERNEL:
             return False
@@ -1604,7 +1604,7 @@ class Coordinator:
         if registry is None or errors:
             return False
         entry = registry.entry_for(pm.KERNEL_SLOT_KEY)
-        return entry is not None and entry.impl == "agent" and entry.form == "leased"
+        return entry is not None and entry.impl == "agent"
 
     def _domain_routing_keys(self) -> dict[str, Any] | None:
         """出：G_PLAN/DECIDE 的域接手路由三键；登记表空（全跳过/老 run）＝
@@ -2070,12 +2070,11 @@ class Coordinator:
         self._write_domain_state(
             round_no,
             {
-                "domain_state": dm.initial_domain_state(entry.form),
+                "domain_state": dm.DOMAIN_YIELD,
                 "slot": slot,
                 "macro_cycle": int(
                     getattr(self.machine.state, "macro_cycle", 0) or 0
                 ),
-                "form": entry.form,
                 "spawn_attempts": 1,
                 "proposal_ids": [],
                 "proposal_kinds": {},

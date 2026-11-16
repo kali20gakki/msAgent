@@ -33,6 +33,7 @@ from typing import Any
 from msagent.tuner_orchestrator.domains import serving_config_stub as stub
 from msagent.tuner_orchestrator.domains.brief import (
     DomainBriefSources,
+    LeaseGrant,
     build_domain_brief,
 )
 from msagent.tuner_orchestrator.domains.handoff import validate_domain_brief
@@ -105,7 +106,8 @@ ENV_VERSIONS_DISK = {
 def _sources(
     run_dir: Path, resolved: dict[str, Any], **overrides: Any
 ) -> DomainBriefSources:
-    """出：一份齐备的单源输入（进程内桩测试的装配面）。"""
+    """出：一份齐备的单源输入（进程内桩测试的装配面——租借型缺省，
+    分型退役后 brief 恒带租借凭证）。"""
     defaults = dict(
         run_dir=run_dir,
         slot="serving",
@@ -119,6 +121,9 @@ def _sources(
         deadline_wall_clock_s=7200,
         max_turns=80,
         code_id="cafe42",
+        grant=LeaseGrant(
+            cards=(4, 5, 6, 7), service_ports=(8008,), lease_window_s=7200
+        ),
     )
     defaults.update(overrides)
     return DomainBriefSources(**defaults)
@@ -144,8 +149,9 @@ def _load(run_dir: Path, rel: str) -> dict[str, Any]:
 
 
 def test_stub_sweeps_both_axes_and_delivers_valid_artifacts(tmp_path):
-    """两轴齐＝三支提案＋v1.2 回账：逐支过 §2.1、整份过 §3——桩的输出
-    必须过脊柱自己的验账（参考插件的第一义务）。"""
+    """两轴齐＝一份累积快照提案＋v1.2 回账：产物件过 §2.1、整份过 §3——
+    桩的输出必须过脊柱自己的验账（参考插件的第一义务；租借型交付单元＝
+    恰一支完整生效面快照）。"""
     brief = build_domain_brief(_sources(tmp_path, RESOLVED_BOTH_AXES))
     assert validate_domain_brief(brief, path="handoff_brief.json") == []
 
@@ -153,12 +159,7 @@ def test_stub_sweeps_both_axes_and_delivers_valid_artifacts(tmp_path):
 
     result = _load(tmp_path, "result.json")
     assert result["status"] == "completed"
-    # priority 序（1/2/3）＝result 原序；吸收面 ordered_proposals 同序收
-    assert result["proposals"] == [
-        "proposals/stub-max-num-batched-tokens-x2.json",
-        "proposals/stub-max-num-batched-tokens-x4.json",
-        "proposals/stub-max-model-len-x0p75.json",
-    ]
+    assert result["proposals"] == ["proposals/stub-serving-snapshot.json"]
     for rel in result["proposals"]:
         proposal = _load(tmp_path, rel)
         assert validate_domain_proposal(proposal, path=rel) == []
@@ -171,8 +172,8 @@ def test_stub_sweeps_both_axes_and_delivers_valid_artifacts(tmp_path):
         assert proposal["reversible"] is True
         assert proposal["evidence_refs"] == ["brief.baseline_reference.launch.argv"]
 
-    # 回账过验账（对账基准＝同一份 brief；propositional 分型）
-    assert verify_domain_result(brief, result, registry_form="propositional") == []
+    # 回账过验账（对账基准＝同一份 brief）
+    assert verify_domain_result(brief, result) == []
     # 诚实面：claims 全 null（双锚记账——claims 列归脊柱实测）、无迭代账
     assert result["claimed_summary"] == {
         "best_proposal_id": None,
@@ -185,19 +186,21 @@ def test_stub_sweeps_both_axes_and_delivers_valid_artifacts(tmp_path):
     assert result["provenance"]["timing"]["turns_used"] == 0
     assert result["provenance"]["budget_exhausted"] is False
 
-    # 提案内容面：三面全在场空面写空（apply 面不猜）＋倍率算术
-    batch_x2 = _load(tmp_path, "proposals/stub-max-num-batched-tokens-x2.json")
-    assert batch_x2["priority"] == 1
-    assert batch_x2["kind"] == "serving_flags"
-    assert batch_x2["change"] == {
-        "serving_flags": {"max-num-batched-tokens": 16384},
+    # 快照内容面：三面全在场空面写空（apply 面不猜）＋倍率算术＋同旗标
+    # 取更大倍率（×4 覆盖 ×2）
+    snapshot = _load(tmp_path, "proposals/stub-serving-snapshot.json")
+    assert snapshot["kind"] == "config_snapshot"
+    assert snapshot["change"] == {
+        "serving_flags": {
+            "max-num-batched-tokens": 32768,
+            "max-model-len": 24576,
+        },
         "env": {},
         "files": [],
     }
-    maxlen = _load(tmp_path, "proposals/stub-max-model-len-x0p75.json")
-    assert maxlen["priority"] == 3
-    assert maxlen["change"]["serving_flags"] == {"max-model-len": 24576}
-    assert batch_x2["id"] != maxlen["id"]  # 跨支 id 唯一（装载层词表）
+    # 预期取最强单轴（×4 的 7.0），组合收益不宣称（声明面诚实）
+    assert snapshot["expected_effect"]["delta_pct"] == 7.0
+    assert "组合收益不宣称" in snapshot["expected_effect"]["conditions"]
 
 
 def test_stub_reports_exhausted_when_no_axis_is_sweepable(tmp_path):
@@ -211,8 +214,9 @@ def test_stub_reports_exhausted_when_no_axis_is_sweepable(tmp_path):
     assert result["proposals"] == []
     assert "--max-num-batched-tokens" in result["status_detail"]
     assert "--max-model-len" in result["status_detail"]
-    # exhausted 零提案＝合法交付（与「exhausted 带提案」的拒收形态相对）
-    assert verify_domain_result(brief, result, registry_form="propositional") == []
+    # exhausted 零提案＝合法交付（负结果豁免快照纪律，与「exhausted 带提案」
+    # 的 schema 拒收形态相对）
+    assert verify_domain_result(brief, result) == []
 
 
 def test_stub_cites_only_prior_artifacts_it_actually_read(tmp_path):
@@ -231,7 +235,7 @@ def test_stub_cites_only_prior_artifacts_it_actually_read(tmp_path):
     )
     assert _run_stub(tmp_path, brief) == 0
 
-    proposal = _load(tmp_path, "proposals/stub-max-num-batched-tokens-x2.json")
+    proposal = _load(tmp_path, "proposals/stub-serving-snapshot.json")
     assert proposal["evidence_refs"] == [
         "brief.baseline_reference.launch.argv",
         "shared_evidence.prior_artifacts[0]",
@@ -270,7 +274,6 @@ def test_full_chain_registered_stub_through_a_real_process(tmp_path):
                 "--brief",
                 "{brief}",
             ],
-            "form": "propositional",
         }
     }
     run_dir = seed_run(tmp_path, plugins=plugins, state=_state(), resolved=True)
@@ -340,7 +343,8 @@ def test_full_chain_registered_stub_through_a_real_process(tmp_path):
         )
         assert collect_result.ok, collect_result.error
         assert collect_result.metrics["status"] == "completed"
-        assert collect_result.metrics["proposals"] == 2  # wiring RESOLVED 只有批窗轴
+        # wiring RESOLVED 只有批窗轴（×2/×4 同旗标取更大倍率）＝一份快照
+        assert collect_result.metrics["proposals"] == 1
         assert collect_result.metrics["proposals_rejected"] == []
 
         # ── 脊柱判读：真实吸收——真 result.json 过 ordered_proposals，
@@ -357,13 +361,9 @@ def test_full_chain_registered_stub_through_a_real_process(tmp_path):
         coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
         state = _read_state(run_dir)
         assert state["domain_state"] == dm.DOMAIN_APPLY
-        assert state["proposal_ids"] == [
-            "stub-max-num-batched-tokens-x2",
-            "stub-max-num-batched-tokens-x4",
-        ]
+        assert state["proposal_ids"] == ["stub-serving-snapshot"]
         assert state["proposal_kinds"] == {
-            "stub-max-num-batched-tokens-x2": "serving_flags",
-            "stub-max-num-batched-tokens-x4": "serving_flags",
+            "stub-serving-snapshot": "config_snapshot",
         }
         assert state["result_status"] == "completed"
         assert state["round_outcome"] == "delivered"

@@ -222,7 +222,7 @@ def test_result_vocabulary_rejects_control_and_approval_faces(
     assert _run_stub(tmp_path, brief) == 0
     result = _load(tmp_path, "result.json")
     # 对照腿：参考插件原样交卷＝进场（词表门不是「什么都拒」）
-    assert verify_domain_result(brief, result, registry_form="propositional") == []
+    assert verify_domain_result(brief, result) == []
 
     poisoned = dict(result)
     poisoned.update(
@@ -236,7 +236,7 @@ def test_result_vocabulary_rejects_control_and_approval_faces(
         archival=True,
         measurements={"throughput_qps": {"delta_pct": 99.0}},
     )
-    errors = verify_domain_result(brief, poisoned, registry_form="propositional")
+    errors = verify_domain_result(brief, poisoned)
     text = "；".join(f"{e.field}: {e.message}" for e in errors)
     for planted in (
         "control",
@@ -261,7 +261,7 @@ def test_proposal_vocabulary_rejects_self_promotion_and_measurement_faces(
     读数列归脊柱实测。"""
     brief = build_domain_brief(_sources(tmp_path, RESOLVED_BOTH_AXES))
     assert _run_stub(tmp_path, brief) == 0
-    rel = "proposals/stub-max-num-batched-tokens-x2.json"
+    rel = "proposals/stub-serving-snapshot.json"
     proposal = _load(tmp_path, rel)
     assert validate_domain_proposal(proposal, path=rel) == []  # 对照腿
 

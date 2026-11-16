@@ -14,23 +14,22 @@
             "<python>", "-m",
             "msagent.tuner_orchestrator.domains.serving_config_stub",
             "--brief", "{brief}"
-        ],
-        "form": "propositional"
+        ]
     }}
 
 ``{brief}`` 占位由 spawn 执行器替换成落盘路径（注册件装载时强制在场）。
-提议型（propositional）：不租卡、不起服，只交增量提案——脊柱逐支起服
-测量，测量主权在脊柱。
+租借型（分型退役后的唯一形态）：brief 带租借凭证，交付单元＝**完整生效面
+快照**（恰一支、kind=config_snapshot）——脊柱对整体起服终审，测量主权
+在脊柱的 pair/golden；插件不拆增量支。
 
 **扫描面**（确定性启发式，轴面单源＝brief 的 launch 段，v1.2①）：
 
-* ``--max-num-batched-tokens`` ×2（priority 1）／×4（priority 2）——批窗
-  放大让 decode 聚批更满；
-* ``--max-model-len`` ×0.75（priority 3）——上下文缩 3/4，KV 足迹让位
-  批窗。
+* ``--max-num-batched-tokens`` ×2／×4——批窗放大让 decode 聚批更满
+  （同旗标取更大倍率）；
+* ``--max-model-len`` ×0.75——上下文缩 3/4，KV 足迹让位批窗。
 
-轴缺席＝不出该支；两轴全缺＝``exhausted``（合法负路径：确定性扫描面
-穷尽，不带提案——交付纪律「exhausted 不得携带提案」）。
+全部可扫轴合成**一份**累积快照提案；全部轴缺席＝``exhausted``（合法负
+路径：确定性扫描面穷尽，不带提案——交付纪律「exhausted 不得携带提案」）。
 
 **诚实面**（参考插件的示范价值所在）：
 
@@ -40,11 +39,11 @@
 * ``provenance.agent.runtime="python-stub"``、``turns_used=0``——身份
   如实申报，不冒充 LLM 代理；
 * ``expected_effect`` 有启发式数值但 ``confidence="low"``——预期是声明
-  非判定。
+  非判定（快照取最强单轴的预期值，组合收益不宣称）。
 
 **交付纪律**：``result.json`` 原子落盘（临时件＋``os.replace``）——读到的
 必是完整件；半写卷会被 spawn 闸①隔离重发，原子写让「读到即完整」。
-提案产物件（``proposals/<id>.json``）逐支先落，result 最后原子交卷。
+提案产物件（``proposals/<id>.json``）先落，result 最后原子交卷。
 
 **fail-closed**：brief 读不出/关键面缺失＝stderr 报因、退出码 2、**不写
 result**——spawn/collect 侧判「无卷退出」带 stdout 尾，不产生半份回账。
@@ -187,50 +186,67 @@ def _evidence_refs(brief: dict[str, Any]) -> list[str]:
 
 def _sweep(
     argv: list[str], *, maximize: str, refs: list[str]
-) -> list[dict[str, Any]]:
-    """按 _SWEEP_AXES 出提案（确定性：同 brief 恒同提案）。"""
-    proposals: list[dict[str, Any]] = []
+) -> dict[str, Any] | None:
+    """按 _SWEEP_AXES 合成一份完整生效面快照提案（确定性：同 brief 恒同提案）。
+
+    全部可扫轴累积进同一个 serving_flags 面（同旗标多条轴取后者覆盖前者，
+    登记序 ×2 在前 ×4 在后＝激进面胜出）；expected 取最强单轴的声明值，
+    组合收益不宣称（confidence=low 之外，声明面也不越权）。
+    """
+    flags: dict[str, int] = {}
+    changes: list[str] = []
+    best_pct = 0.0
+    best_conditions = ""
     for flag, factor, priority, note, expect_pct, conditions in _SWEEP_AXES:
         base = _flag_int(argv, flag)
         if base is None or base <= 0:
             continue
         new_value = int(round(base * factor))
         if new_value == base:
-            continue  # 倍率落地后无变化（如 base=1 ×0.75）＝不出哑支
-        proposals.append(
-            {
-                "id": f"stub-{flag}-{_factor_tag(factor)}",
-                "priority": priority,
-                "title": f"{flag} {base}→{new_value}（{_factor_tag(factor)}）",
-                "kind": "serving_flags",
-                # 三面全在场、空面写空——apply 面不猜（契约 §2 change 段）
-                "change": {
-                    "serving_flags": {flag: new_value},
-                    "env": {},
-                    "files": [],
-                },
-                "rationale": (
-                    f"{note}。确定性启发式扫描：轴面单源＝"
-                    f"brief.baseline_reference.launch.argv（{flag}={base}），"
-                    "桩不做热点归因——增量面留真插件。"
-                ),
-                "evidence_refs": list(refs),
-                "expected_effect": {
-                    "metric": maximize,
-                    "delta_pct": expect_pct,
-                    "confidence": "low",
-                    "conditions": conditions,
-                },
-                "internal_validation": {
-                    "self_tested": False,
-                    "protocol": None,
-                    "observed": None,
-                },
-                "reversible": True,  # serving 旗标——重启即回（审批分级参考）
-                "artifacts": [],
-            }
-        )
-    return proposals
+            continue  # 倍率落地后无变化（如 base=1 ×0.75）＝该轴不出
+        if flags.get(flag, new_value) != new_value and flag in flags:
+            changes = [c for c in changes if not c.startswith(f"{flag} ")]
+        flags[flag] = new_value
+        changes.append(f"{flag} {base}→{new_value}（{_factor_tag(factor)}）")
+        if expect_pct > best_pct:
+            best_pct = expect_pct
+            best_conditions = conditions
+    if not flags:
+        return None
+    return {
+        "id": "stub-serving-snapshot",
+        "priority": 1,
+        "title": "serving flags 完整生效面（" + "；".join(changes) + "）",
+        "kind": "config_snapshot",
+        # 三面全在场、空面写空——apply 面不猜（契约 §2 change 段）
+        "change": {
+            "serving_flags": flags,
+            "env": {},
+            "files": [],
+        },
+        "rationale": (
+            "确定性启发式扫描的累积快照：轴面单源＝"
+            "brief.baseline_reference.launch.argv，全部可扫轴合成一份完整"
+            "生效面交脊柱整体终审；桩不做热点归因——增量面留真插件。"
+        ),
+        "evidence_refs": list(refs),
+        "expected_effect": {
+            "metric": maximize,
+            "delta_pct": best_pct,
+            "confidence": "low",
+            "conditions": (
+                best_conditions
+                + "；快照为多轴组合，预期值取最强单轴的声明——组合收益不宣称"
+            ),
+        },
+        "internal_validation": {
+            "self_tested": False,
+            "protocol": None,
+            "observed": None,
+        },
+        "reversible": True,  # serving 旗标——重启即回（审批分级参考）
+        "artifacts": [],
+    }
 
 
 def _identity_echo(brief: dict[str, Any]) -> dict[str, Any]:
@@ -329,20 +345,21 @@ def main(argv: list[str] | None = None) -> int:
         ) or "throughput_qps"
         echo = _identity_echo(brief)
         refs = _evidence_refs(brief)
-        proposals = _sweep(
+        snapshot = _sweep(
             [str(token) for token in argv_face], maximize=maximize, refs=refs
         )
     except _BadBrief as exc:
         print(f"{AGENT_NAME}: brief 不可用：{exc}", file=sys.stderr)
         return 2
 
-    # 提案产物件逐支先落（路径制——五裁②：result 只带相对路径）
+    # 提案产物件先落（路径制——五裁②：result 只带相对路径）；租借型交付
+    # 单元＝恰一支快照，缺席＝负结果零提案
     proposals_dir = workspace / "proposals"
     proposals_dir.mkdir(parents=True, exist_ok=True)
     rel_paths = []
-    for proposal in proposals:
-        rel = f"proposals/{proposal['id']}.json"
-        _write_json(proposals_dir / f"{proposal['id']}.json", proposal)
+    if snapshot is not None:
+        rel = f"proposals/{snapshot['id']}.json"
+        _write_json(proposals_dir / f"{snapshot['id']}.json", snapshot)
         rel_paths.append(rel)
 
     ended = time.time()

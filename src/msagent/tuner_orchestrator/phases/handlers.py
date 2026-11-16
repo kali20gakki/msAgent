@@ -1758,12 +1758,11 @@ def _kernel_agent_plan(context: PlanContext) -> list[Task]:
     ``domain.collect``（``slot=kernel``，复用域执行器——两者域无关）。
 
     恰一发车一收账，无提案迭代（``domain_machine`` 的多提案测量/判定循环对
-    KERNEL 不适用：agent 自带真实资源〔leased〕自行测量/自行 keep-rollback，
+    KERNEL 不适用：agent 自带租借资源自行测量/自行 keep-rollback，
     脊柱不 redeploy/复测，只凭恰一支 result 在 close／域接手／reloop 三者间
     路由——1112 设计档 §3.2「候选级 keep/rollback 全在单元内」）。资源生命
-    周期层（让渡/发车，leased 形态下 ``entry.form == "leased"`` 分支）与域链
-    共用 :func:`_yield_service_task`，不是独立复刻一份——这层和域插件的
-    形态完全一样，只是契约单元的内容不一样。
+    周期层（让渡/发车）与域链共用 :func:`_yield_service_task`，不是独立复刻
+    一份——这层和域插件的形态完全一样，只是契约单元的内容不一样。
     """
     inputs = context.inputs
     if inputs.get("kernel_agent_result") is not None:
@@ -1787,7 +1786,6 @@ def _kernel_agent_plan(context: PlanContext) -> list[Task]:
                     "slot": pm.KERNEL_SLOT_KEY,
                     "macro_cycle": int(inputs.get("kernel_agent_macro_cycle") or 0),
                     "round_no": int(inputs.get("kernel_agent_invocation_no") or 0),
-                    "registry_form": entry.form,
                     "spawn_attempt": attempt,
                 },
                 side_effects=["domain_lease"],
@@ -1830,23 +1828,21 @@ def _kernel_agent_plan(context: PlanContext) -> list[Task]:
         "slot": pm.KERNEL_SLOT_KEY,
         "macro_cycle": int(inputs.get("kernel_agent_macro_cycle") or 0),
         "round_no": int(inputs.get("kernel_agent_invocation_no") or 0),
-        "form": entry.form,
         "invocation": list(entry.invocation),
         "lease_window_s": lease_window_s,
         "min_run_window_s": int(entry.min_run_window_s),
         "spawn_attempt": attempt,
         "brief": brief,
     }
-    if entry.form == "leased":
-        # 让渡（leased 序列第一步）：与域链（_domain_phase）共用同一个检查
-        # 函数，不是独立复刻的一份——两边分叉过一次就真的漏过这一步
-        # （leased 切换后真机会撞服务/卡冲突）
-        yield_task = _yield_service_task(context)
-        if yield_task is not None:
-            return [yield_task]
-        grant = brief.get("resource_grant") or {}
-        nodes = grant.get("nodes") or []
-        params["grant_cards"] = list(nodes[0]["cards"]) if nodes else []
+    # 让渡（租借发车序列第一步）：与域链（_domain_phase）共用同一个检查
+    # 函数，不是独立复刻的一份——两边分叉过一次就真的漏过这一步
+    # （leased 切换后真机会撞服务/卡冲突）
+    yield_task = _yield_service_task(context)
+    if yield_task is not None:
+        return [yield_task]
+    grant = brief.get("resource_grant") or {}
+    nodes = grant.get("nodes") or []
+    params["grant_cards"] = list(nodes[0]["cards"]) if nodes else []
     return [
         context.task(
             "domain.spawn",
@@ -1920,7 +1916,6 @@ def _domain_phase(context: PlanContext) -> list[Task]:
                     "slot": inputs.get("slot"),
                     "macro_cycle": int(inputs.get("macro_cycle") or 0),
                     "round_no": context.round_no,
-                    "registry_form": inputs.get("form"),
                     "spawn_attempt": attempt,
                 },
                 side_effects=["domain_lease"],
@@ -1965,7 +1960,6 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
         "slot": slot,
         "macro_cycle": int(inputs.get("macro_cycle") or 0),
         "round_no": context.round_no,
-        "form": entry.form,
         "invocation": list(entry.invocation),
         "lease_window_s": lease_window_s,
         "min_run_window_s": int(entry.min_run_window_s),
@@ -1974,14 +1968,13 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
     try:
         brief = _domain_brief(context, entry, lease_window_s)
         params["brief"] = brief
-        if entry.form == "leased":
-            # grant_cards 是执行器租借闸/设备注入面的参数侧；卡号坐标从装配
-            # 好的 brief 取（v1.2 翻 nodes[]：resource_grant.nodes[0].cards
-            # 与 hardware.nodes[0].cards 同源——生成器内部单源解析，派发面
-            # 不第二次解析）
-            grant = brief.get("resource_grant") or {}
-            nodes = grant.get("nodes") or []
-            params["grant_cards"] = list(nodes[0]["cards"]) if nodes else []
+        # grant_cards 是执行器租借闸/设备注入面的参数侧；卡号坐标从装配
+        # 好的 brief 取（v1.2 翻 nodes[]：resource_grant.nodes[0].cards
+        # 与 hardware.nodes[0].cards 同源——生成器内部单源解析，派发面
+        # 不第二次解析）
+        grant = brief.get("resource_grant") or {}
+        nodes = grant.get("nodes") or []
+        params["grant_cards"] = list(nodes[0]["cards"]) if nodes else []
     except ValueError as exc:
         params["brief"] = {"assembly_error": str(exc)}
     return [
@@ -2094,20 +2087,18 @@ def _domain_brief(
     dataset_ref = context.params.get("custom_dataset_path")
     if not isinstance(dataset_ref, str) or not dataset_ref.strip():
         dataset_ref = None
-    grant = None
-    if entry.form == "leased":
-        port = resolved.get("port")
-        try:
-            service_ports = (int(port),) if port else ()
-        except (TypeError, ValueError):
-            service_ports = ()
-        # 卡号解析单源：生成器内部的解析器直用（再写一份必然漂移——
-        # 「一个字段两套契约」的老病）
-        grant = dbrief.LeaseGrant(
-            cards=dbrief._cards_from_resolved(resolved),
-            service_ports=service_ports,
-            lease_window_s=int(lease_window_s),
-        )
+    port = resolved.get("port")
+    try:
+        service_ports = (int(port),) if port else ()
+    except (TypeError, ValueError):
+        service_ports = ()
+    # 卡号解析单源：生成器内部的解析器直用（再写一份必然漂移——
+    # 「一个字段两套契约」的老病）
+    grant = dbrief.LeaseGrant(
+        cards=dbrief._cards_from_resolved(resolved),
+        service_ports=service_ports,
+        lease_window_s=int(lease_window_s),
+    )
     return dbrief.build_domain_brief(
         dbrief.DomainBriefSources(
             run_dir=run_dir,

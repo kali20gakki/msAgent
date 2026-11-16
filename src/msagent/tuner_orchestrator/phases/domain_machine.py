@@ -114,7 +114,6 @@ __all__ = [
     "decide_next_domain_state",
     "disposable_budget_s",
     "freeze_domain_inputs",
-    "initial_domain_state",
     "is_legal_domain_transition",
     "lease_window_for",
     "merge_serving_flags",
@@ -198,15 +197,6 @@ ROUND_OUTCOME_BY_REASON = {
 def is_legal_domain_transition(source: str, target: str) -> bool:
     """入：``source``/``target`` 子状态。出：该迁移是否在迁移表内。"""
     return target in DOMAIN_TRANSITIONS.get(source, frozenset())
-
-
-def initial_domain_state(form: str) -> str:
-    """入：注册形态（``propositional``/``leased``）。出：域轮的初始子状态。
-
-    租借型从让渡起步（§3.2 发车序列：停自家 serve→排干验零→世界态「域租借
-    中」→spawn）；提议型无让渡面（脊柱照常自持 serve），直接发车。
-    """
-    return DOMAIN_YIELD if form == "leased" else DOMAIN_SPAWN
 
 
 # ---------------------------------------------------------------- 原因词表
@@ -1168,7 +1158,6 @@ def freeze_domain_inputs(
         "domain_state": state.get("domain_state"),
         "slot": state.get("slot"),
         "macro_cycle": int(state.get("macro_cycle") or 0),
-        "form": state.get("form"),
         "spawn_attempts": int(state.get("spawn_attempts") or 0),
         "proposal_ids": list(state.get("proposal_ids") or []),
         "proposal_kinds": dict(state.get("proposal_kinds") or {}),
