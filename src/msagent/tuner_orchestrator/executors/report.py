@@ -603,20 +603,30 @@ def _kernel_delivery_lines(
             if isinstance(ref, str) and ref.strip():
                 lines.append(f"  - `{workspace}/{ref}`")
         claimed = result.get("claimed_summary")
-        if isinstance(claimed, dict) and any(
-            value is not None for value in claimed.values()
-        ):
-            delta = claimed.get("claimed_e2e_delta_pct")
-            delta_text = (
-                f"{float(delta):+.2f}%"
-                if isinstance(delta, (int, float)) and not isinstance(delta, bool)
-                else "未声明"
-            )
+        claimed = claimed if isinstance(claimed, dict) else {}
+        delta = claimed.get("claimed_e2e_delta_pct")
+        has_delta = isinstance(delta, (int, float)) and not isinstance(delta, bool)
+        # 空串也算缺席：agent 按噪声带纪律不声明时会把这些键填空/填 null，
+        # 旧判据只挡 None，空串照样进来渲染出一行全是破折号的"声明"
+        has_any_claim = has_delta or any(
+            isinstance(value, str) and value.strip()
+            for value in claimed.values()
+        )
+        if has_any_claim:
             lines.append(
                 "- **agent 声明**（claim，非脊柱判定）："
                 f"best={claimed.get('best_proposal_id') or '—'}"
-                f"，E2E 增量 {delta_text}"
+                f"，E2E 增量 {f'{float(delta):+.2f}%' if has_delta else '未声明'}"
                 f"，参照 {claimed.get('claimed_vs') or '—'}"
+            )
+        elif proposals and str(result.get("status") or "") in ("completed", "partial"):
+            # 交了提案、却整段 claim 空＝agent 测过但按噪声带纪律不作声明
+            # （真机实锤：pooled median +5.46% 落 6.18% 噪声带内，agent 诚实
+            # 留空）。照旧渲染会写成"best=— E2E 增量 未声明 参照 —"，读起来
+            # 像根本没测——那恰好把 agent 的诚实显示成了失职
+            lines.append(
+                "- **agent 声明**：按噪声带纪律**未作收益声明**（已测但读数落"
+                "噪声带内，非未测）——实测读数见上方交卷说明与 E2E 测量产物"
             )
         # 产物指路：agent 自己落的归因/测量/精度件（存在即点名——读终报的人
         # 不该为了找成果去翻目录）

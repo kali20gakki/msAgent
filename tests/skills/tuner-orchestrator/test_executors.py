@@ -4086,3 +4086,98 @@ def test_final_report_without_kernel_delivery_keeps_the_old_wording(tmp_path):
     assert "## KERNEL agent 交付" not in text
     assert "（无 round-N/round-N.json——零 E2E 轮形态）" in text
     assert "无非算子发现记录（无归因产物——run 未产出 hotspots.json）" in text
+
+
+def _kernel_run_with_claim(tmp_path, claimed, *, status="completed", proposals=("proposals/p1.json",)):
+    """出：带一个 kernel 交卷件的 run 目录（claimed_summary 可控）。"""
+    import json as _json
+
+    run_dir = tmp_path / f"run-{abs(hash((status, len(proposals), str(claimed)))) % 10**8}"
+    (run_dir / "baseline").mkdir(parents=True)
+    (run_dir / "baseline" / "baseline.json").write_text(
+        _json.dumps({"throughput_median": 278.91}), encoding="utf-8"
+    )
+    workspace = run_dir / "kernel" / "c0-r1"
+    workspace.mkdir(parents=True)
+    (workspace / "kernel_result.json").write_text(
+        _json.dumps(
+            {
+                "status": status,
+                "status_detail": "pooled median +5.46% / 噪声带 6.18%",
+                "proposals": list(proposals),
+                "claimed_summary": claimed,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return run_dir
+
+
+def test_final_report_distinguishes_withheld_claim_from_no_measurement(tmp_path):
+    """agent 按噪声带纪律不声明收益时，终报不能显示成"根本没测"。
+
+    真机实锤：agent 诚实地把 claimed_summary 各键填空/填 null（pooled median
+    +5.46% 落 6.18% 噪声带内，故不宣称），旧判据只挡 None、空串照样进来，
+    于是渲染出 `best=— E2E 增量 未声明 参照 —` 一行全破折号——把 agent 的
+    诚实显示成了失职。
+    """
+    from msagent.tuner_orchestrator.executors import report
+
+    # 真机这次的形态：空串 + null 混填
+    run_dir = _kernel_run_with_claim(
+        tmp_path,
+        {
+            "best_proposal_id": "",
+            "claimed_e2e_delta_pct": None,
+            "claimed_vs": "",
+            "best_round": None,
+        },
+    )
+    ok, error = report.write_final_report(
+        run_dir, stop_reason="closed", based_on_round=1
+    )
+    assert ok, error
+    text = (run_dir / "final_report.md").read_text(encoding="utf-8")
+    assert "按噪声带纪律**未作收益声明**" in text
+    assert "已测但读数落噪声带内，非未测" in text
+    # 不得再渲染那行全破折号的"声明"
+    assert "best=—" not in text
+
+    # 对照腿：claim 有真实读数时照旧渲染具体数字
+    run_dir = _kernel_run_with_claim(
+        tmp_path,
+        {
+            "best_proposal_id": "c0r1-001",
+            "claimed_e2e_delta_pct": 2.61,
+            "claimed_vs": "baseline_reference",
+            "best_round": 1,
+        },
+    )
+    ok, error = report.write_final_report(
+        run_dir, stop_reason="closed", based_on_round=1
+    )
+    assert ok, error
+    text = (run_dir / "final_report.md").read_text(encoding="utf-8")
+    assert "+2.61%" in text
+    assert "best=c0r1-001" in text
+    assert "未作收益声明" not in text
+
+    # 负腿：零提案（exhausted 形态）＝整行不出——没交东西就别提"声明"
+    run_dir = _kernel_run_with_claim(
+        tmp_path,
+        {
+            "best_proposal_id": "",
+            "claimed_e2e_delta_pct": None,
+            "claimed_vs": "",
+            "best_round": None,
+        },
+        status="exhausted",
+        proposals=(),
+    )
+    ok, error = report.write_final_report(
+        run_dir, stop_reason="closed", based_on_round=1
+    )
+    assert ok, error
+    text = (run_dir / "final_report.md").read_text(encoding="utf-8")
+    assert "agent 声明" not in text
