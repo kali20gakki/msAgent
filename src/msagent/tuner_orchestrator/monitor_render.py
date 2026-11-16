@@ -377,7 +377,16 @@ def _kernel_panel(
         table.add_row("stop verdict", kernel.stop_action)
     if kernel.turns_seen is not None:
         tool = kernel.last_tool or "-"
-        table.add_row("sdk session", f"{kernel.turns_seen} turns · last tool: {tool}")
+        # 轮次进度＝已完成/预算（brief 的 process.budget.max_turns；缺席退裸
+        # 计数）——分母在场才知道"42"离预算还有多远
+        budget = (
+            f"/{kernel.max_turns}"
+            if isinstance(kernel.max_turns, int) and not isinstance(kernel.max_turns, bool)
+            else ""
+        )
+        table.add_row(
+            "sdk session", f"{kernel.turns_seen}{budget} turns · last tool: {tool}"
+        )
     for activity in kernel.recent_activity[-activity_budget:] if activity_budget else []:
         table.add_row("", Text(f"· {activity}", style="dim"))
     hidden = max(0, len(kernel.recent_activity) - activity_budget)

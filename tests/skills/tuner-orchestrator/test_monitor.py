@@ -634,3 +634,163 @@ def test_task_history_absent_db_stays_empty(tmp_path: Path) -> None:
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _trace_with_messages(run_dir: Path, count: int) -> Path:
+    """出：写好 count 条 AssistantMessage 的 trace 文件路径。"""
+    trace = run_dir / "agent-sdk" / "invocations" / "abc123" / "events.jsonl"
+    trace.parent.mkdir(parents=True, exist_ok=True)
+    with trace.open("a", encoding="utf-8") as handle:
+        for index in range(count):
+            handle.write(
+                json.dumps(
+                    {
+                        "type": "AssistantMessage",
+                        "value": {"content": [{"text": f"step {index}"}]},
+                    }
+                )
+                + "\n"
+            )
+    return trace
+
+
+def _kernel_monitor_with_workspace(run_dir: Path) -> RunMonitor:
+    _emit(
+        run_dir,
+        [
+            {
+                "type": "kernel_brief_materialized",
+                "payload": {
+                    "path": "kernel/c0-r1/kernel_brief.json",
+                    "invocation_no": 1,
+                },
+            },
+        ],
+    )
+    (run_dir / "kernel" / "c0-r1").mkdir(parents=True, exist_ok=True)
+    return RunMonitor(run_dir)
+
+
+def test_turns_grow_monotonically_under_stderr_flood(tmp_path: Path) -> None:
+    """轮次必须随时间增加、不得倒退。
+
+    真机实锤：agent 跑重工具阶段时 stderr 逐行落 trace（每条一条事件），
+    旧实现只数末尾 500 行——洪峰把旧 AssistantMessage 挤出显示窗，面板上
+    的轮次**持续变小**。trace 只追加不重写，全文件计数必然单调。
+    """
+    run_dir = tmp_path / "run"
+    monitor = _kernel_monitor_with_workspace(run_dir)
+    trace = _trace_with_messages(run_dir, 3)
+    first = monitor.poll()
+    assert first.kernel.turns_seen == 3
+
+    # 洪峰：800 条 stderr 事件挤爆任何 500 行窗口，然后再来 2 条新消息
+    with trace.open("a", encoding="utf-8") as handle:
+        for index in range(800):
+            handle.write(
+                json.dumps({"type": "stderr", "value": f"noise line {index}"}) + "\n"
+            )
+    _trace_with_messages(run_dir, 0)  # 追加路径同文件，写出 2 条新 AssistantMessage
+    with trace.open("a", encoding="utf-8") as handle:
+        for index in range(2):
+            handle.write(
+                json.dumps(
+                    {
+                        "type": "AssistantMessage",
+                        "value": {"content": [{"text": f"late {index}"}]},
+                    }
+                )
+                + "\n"
+            )
+    second = monitor.poll()
+    assert second.kernel.turns_seen == 5  # 3 → 5，绝不倒退
+
+
+def test_turns_count_only_assistant_messages(tmp_path: Path) -> None:
+    """一轮＝一次完整的"想-输出"循环＝恰一条 AssistantMessage。
+
+    UserMessage（工具结果回喂）/ SystemMessage（初始化）不是新轮——数进去
+    会把轮次虚报约一倍（此前数全部消息族就是这个问题）。
+    """
+    run_dir = tmp_path / "run"
+    monitor = _kernel_monitor_with_workspace(run_dir)
+    trace = run_dir / "agent-sdk" / "invocations" / "abc123" / "events.jsonl"
+    trace.parent.mkdir(parents=True, exist_ok=True)
+    trace.write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "SystemMessage", "value": {"subtype": "init"}}),
+                json.dumps(
+                    {"type": "AssistantMessage", "value": {"content": [{"text": "go"}]}}
+                ),
+                json.dumps(
+                    {
+                        "type": "UserMessage",
+                        "value": {
+                            "content": [
+                                {"tool_use_id": "t1", "content": "ok", "is_error": False}
+                            ]
+                        },
+                    }
+                ),
+                json.dumps({"type": "ResultMessage", "value": {"result": "done"}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    frame = monitor.poll()
+    assert frame.kernel.turns_seen == 1
+
+
+def test_kernel_budget_read_from_the_brief(tmp_path: Path) -> None:
+    """分母＝brief 的 process.budget.max_turns（轮次进度条的两半之一）。"""
+    run_dir = tmp_path / "run"
+    monitor = _kernel_monitor_with_workspace(run_dir)
+    (run_dir / "kernel" / "c0-r1" / "kernel_brief.json").write_text(
+        json.dumps({"process": {"budget": {"max_turns": 250}}}), encoding="utf-8"
+    )
+    _trace_with_messages(run_dir, 2)
+    frame = monitor.poll()
+    assert frame.kernel.max_turns == 250
+    assert frame.kernel.turns_seen == 2
+
+
+def test_turns_reset_when_a_new_invocation_takes_over(tmp_path: Path) -> None:
+    """换新调起（新 trace 目录）轮次归零——预算本就按调起重置，这是合法
+    归零不是倒退；面板标题（c0-rN）让归零可读。"""
+    run_dir = tmp_path / "run"
+    monitor = _kernel_monitor_with_workspace(run_dir)
+    first_dir = run_dir / "agent-sdk" / "invocations" / "aaa-first"
+    (first_dir / "events.jsonl").parent.mkdir(parents=True, exist_ok=True)
+    (first_dir / "events.jsonl").write_text(
+        json.dumps({"type": "AssistantMessage", "value": {"content": [{"text": "1"}]}})
+        + "\n"
+        * 1,
+        encoding="utf-8",
+    )
+    assert monitor.poll().kernel.turns_seen == 1
+    with (first_dir / "events.jsonl").open("a", encoding="utf-8") as handle:
+        for index in range(4):
+            handle.write(
+                json.dumps(
+                    {
+                        "type": "AssistantMessage",
+                        "value": {"content": [{"text": f"m{index}"}]},
+                    }
+                )
+                + "\n"
+            )
+    assert monitor.poll().kernel.turns_seen == 5
+
+    # 新调起：后建的目录 mtime 更新，接管显示
+    second_dir = run_dir / "agent-sdk" / "invocations" / "zzz-second"
+    (second_dir / "events.jsonl").parent.mkdir(parents=True, exist_ok=True)
+    (second_dir / "events.jsonl").write_text(
+        json.dumps(
+            {"type": "AssistantMessage", "value": {"content": [{"text": "new"}]}}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert monitor.poll().kernel.turns_seen == 1

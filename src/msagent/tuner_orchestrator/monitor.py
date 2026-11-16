@@ -89,6 +89,7 @@ class KernelFlow:
     stop_action: str = ""
     restored_label: str = ""
     turns_seen: int | None = None
+    max_turns: int | None = None
     last_tool: str = ""
     recent_activity: list[str] = field(default_factory=list)
     delivered: dict[str, Any] | None = None
@@ -413,12 +414,28 @@ class RunMonitor:
             return
         if not self._kernel.spawned:
             self._kernel.spawned = (workspace / "spawn.json").is_file()
+        self._read_kernel_budget(workspace)
         evidence = workspace / _EVIDENCE
         self._read_kernel_tests(evidence)
         self._read_kernel_selection(evidence)
         self._read_kernel_stop(evidence)
         self._read_kernel_result(workspace)
         self._read_sdk_trace()
+
+    def _read_kernel_budget(self, workspace: Path) -> None:
+        """读 brief 的步数预算（``process.budget.max_turns``）——轮次进度条
+        的分母。brief 在单次调起内冻结，缺席（老 run/未物化）＝分母保持
+        缺省，面板退回裸计数。"""
+        brief = _load_json(workspace / "kernel_brief.json")
+        if not isinstance(brief, dict):
+            return
+        budget = brief.get("process")
+        budget = budget.get("budget") if isinstance(budget, dict) else None
+        if not isinstance(budget, dict):
+            return
+        limit = budget.get("max_turns")
+        if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+            self._kernel.max_turns = limit
 
     def _read_kernel_tests(self, evidence: Path) -> None:
         tests = evidence / _TESTS
@@ -475,10 +492,18 @@ class RunMonitor:
     def _read_sdk_trace(self) -> None:
         """探测本次 kernel 调起的 SDK 会话 trace（存在性自适应，不写分支）。
 
-        ``agent-sdk/invocations/`` 下取 mtime 最新的 invocation 目录，tail 其
-        ``events.jsonl`` 的末尾若干条、折算成活动行（见 :func:`_activity_lines`）。
-        探测不到（调起未起/不走 SDK）＝面板降级为等待态（turns_seen/
-        last_tool/recent_activity 保持缺省）。
+        ``agent-sdk/invocations/`` 下取 mtime 最新的 invocation 目录，读其
+        ``events.jsonl``：**全文件**数轮次（只数 ``AssistantMessage``——一轮＝
+        一次完整的"想-输出"循环，工具结果回喂的 UserMessage 不是新轮），末尾
+        若干条折算成活动行（见 :func:`_activity_entries`）。探测不到（调起未起/
+        不走 SDK）＝面板降级为等待态（turns_seen/max_turns/last_tool/
+        recent_activity 保持缺省）。
+
+        轮次计数与显示窗**分离**：此前只数末尾 500 行，agent 跑重工具阶段
+        stderr 逐行落 trace（claude.py 把每条 stderr 都记一条事件），洪峰把
+        旧 AssistantMessage 挤出窗口→面板上的轮次**倒退**（真机实锤：用户看
+        到数字持续变小）。trace 只追加不重写，全文件计数在单次调起内必然
+        单调递增；换新调起（新 trace 目录）才归零——预算本来就按调起重置。
         """
         invocations = self.run_dir / "agent-sdk" / "invocations"
         if not invocations.is_dir():
@@ -497,6 +522,13 @@ class RunMonitor:
             lines = events_file.read_text(encoding="utf-8").splitlines()
         except OSError:
             return
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and str(record.get("type")) == "AssistantMessage":
+                turns += 1
         for line in lines[-500:]:
             try:
                 record = json.loads(line)
@@ -508,10 +540,8 @@ class RunMonitor:
             # （tool_request/application_tool/tool_error）的名字在 value.name；
             # 消息族（AssistantMessage/UserMessage…）的工具调用/文本/工具回执
             # 嵌在 value.content 列（ToolUseBlock/TextBlock/ToolResultBlock
-            # 各自 asdict() 形），逐块展开才看得到"agent 内部每一步在做什么"
-            # （此前只数消息条数当轮次、不进 content 一层，等于把实际操作
-            # 全部丢掉只剩一个计数器）；消息族（AssistantMessage/ResultMessage…）
-            # 按 type 计一轮次
+            # 各自 asdict() 形），逐块展开才看得到"agent 内部每一步在做什么"。
+            # 本循环只喂显示面（活动行/最后工具），轮次在上面那个全文件循环
             kind = str(record.get("type") or "")
             value = record.get("value")
             value = value if isinstance(value, dict) else {}
@@ -523,11 +553,6 @@ class RunMonitor:
                 activity.append(described)
                 if tool_name:
                     last_tool = tool_name
-            # 轮次只数消息族：tool_request 是 PreToolUse 钩子（每个工具调用
-            # 一条），把它计进轮次＝每次工具调用虚报一轮（同一次调用的
-            # AssistantMessage 已经计过了）
-            if kind.endswith("Message"):
-                turns += 1
         self._kernel.turns_seen = turns
         self._kernel.last_tool = last_tool
         self._kernel.recent_activity = activity[-20:]

@@ -442,3 +442,30 @@ def test_fitted_frame_leaves_headroom_below_terminal_height() -> None:
         assert rendered < height, (
             f"终端 {height} 行渲染了 {rendered} 行——压到等高会触发 Live 滚动"
         )
+
+
+def test_sdk_session_row_shows_completed_over_budget() -> None:
+    """轮次进度＝已完成/预算（用户直裁的显示形态）：分母在场时 `42/250`，
+    brief 缺席（老 run/未物化）退回裸计数——分母不在时别假装进度条。"""
+    kernel = KernelFlow(
+        workspace="kernel/c0-r1",
+        invocation_no=1,
+        brief_materialized=True,
+        spawned=True,
+        turns_seen=42,
+        last_tool="Bash",
+        max_turns=250,
+    )
+    text = _render_text(ProgressSnapshot(run_dir="/tmp/run", kernel=kernel))
+    assert "42/250 turns" in text
+    assert "last tool: Bash" in text
+
+    bare = KernelFlow(
+        workspace="kernel/c0-r1",
+        invocation_no=1,
+        turns_seen=42,
+        last_tool="Bash",
+    )
+    text = _render_text(ProgressSnapshot(run_dir="/tmp/run", kernel=bare))
+    assert "42 turns" in text
+    assert "42/" not in text
