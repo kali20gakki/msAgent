@@ -285,9 +285,21 @@ def busy_cards_from_smi(
 
     解析面复用 :func:`..state.health.parse_npu_smi`（列数随 CANN 版本增减、
     只锚定前几列的同一份解析器——npu-smi 解析在这个仓里只此一家）。
+
+    **卡号按 runtime 设备号对表**：多 chip 机（npu-smi 26.1.1 实测，一板两
+    chip）的 NPU 板卡号是 0-7 而 runtime 设备号 Phy-ID 是 0-15，而租借卡号
+    （``NPU_VISIBLE_DEVICES``／``ASCEND_RT_VISIBLE_DEVICES``）走的是后者——
+    按板卡号对表会查到另一批硬件上去（卡 4-7 查成板 4-7＝Phy-ID 8-15）。
+    故 ``phy_id`` 在场优先，缺席（单 chip 机两号同值）回落 ``id``。
     """
     devices = parse_npu_smi(smi_text)
-    by_id = {int(d["id"]): d for d in devices if isinstance(d.get("id"), int)}
+    by_id: dict[int, dict[str, Any]] = {}
+    for device in devices:
+        key = device.get("phy_id")
+        if not isinstance(key, int):
+            key = device.get("id")
+        if isinstance(key, int):
+            by_id[int(key)] = device
     verdict: dict[int, bool | None] = {}
     for card in cards:
         device = by_id.get(int(card))

@@ -72,16 +72,30 @@ HEALTH_HISTORY_MAX = 20
 _NPU_SMI_TIMEOUT_SEC = 20
 
 # `npu-smi info` 每个器件占两行。第一行：NPU 号、名称、Health、Power(W)、Temp(C)；
-# 第二行：Chip 号、Bus-Id、AICore(%)、Memory-Usage、HBM-Usage。
+# 第二行：Chip 号〔、Phy-ID〕、Bus-Id、AICore(%)、Memory-Usage、HBM-Usage。
 # 列数随版本有增减，故只锚定前几列并容忍行尾多出的内容——**写死整行格式会在换一个
 # CANN 版本时静默解析不出，而那时表现是"采不到"而非报错**。
+#
+# 多 chip 形态（npu-smi 26.1.1 实测，Ascend910 一板两 chip）两处与单 chip 不同，
+# 两处都曾静默误判：
+#   ①第二行多一列 Phy-ID（``| 0     0 | 0000:9D:00.0 | …``）——BODY 旧式要求
+#     chip 号后紧跟竖线，匹配不上，于是 HBM/AICore 整族采不到；更糟的是该行
+#     转而被 HEAD 匹配成"另一个器件"：Phy-ID 当 name、**Bus-Id 当 Health**，
+#     于是每块 chip 都伪装成一个"自报不健康"的器件（真机 INIT 直接 BLOCKED_ENV，
+#     报文列出一串 `NPU 1=0000:9F:00.0` 式的"健康值"）。
+#     单 chip 形态碰不到：那边第二行第一格后紧跟竖线，HEAD 的 name 格无字可吃。
+#     挡法落在 **health 格**而非 name 格——器件名可以数字开头（``910B4`` 实见），
+#     能稳定区分两种行的是第二格：Health 是单词，Bus-Id 带冒号点号。
+#   ②同板第二块 chip 的 Power 显示 ``-``（功率是整板读数，不逐 chip 报）——
+#     旧式只容 N/A，于是一半真器件行匹配失败被丢。power/temp/aicore 一律容 ``-``。
 _DEVICE_HEAD = re.compile(
-    r"^\|\s*(?P<id>\d+)\s+(?P<name>\S+)\s*\|\s*(?P<health>\S+)\s*\|"
-    r"\s*(?P<power>[\d.]+|N/A)\s+(?P<temp>[\d.]+|N/A)"
+    r"^\|\s*(?P<id>\d+)\s+(?P<name>\S+)\s*\|"
+    r"\s*(?P<health>N/A|[A-Za-z][\w-]*)\s*\|"
+    r"\s*(?P<power>[\d.]+|N/A|-)\s+(?P<temp>[\d.]+|N/A|-)"
 )
 _DEVICE_BODY = re.compile(
-    r"^\|\s*(?P<chip>\d+)\s*\|\s*(?P<bus>[\w:.]+)\s*\|"
-    r"\s*(?P<aicore>[\d.]+|N/A)\s+(?P<mem_used>\d+)\s*/\s*(?P<mem_total>\d+)"
+    r"^\|\s*(?P<chip>\d+)(?:\s+(?P<phy>\d+))?\s*\|\s*(?P<bus>[\w:.]+)\s*\|"
+    r"\s*(?P<aicore>[\d.]+|N/A|-)\s+(?P<mem_used>\d+)\s*/\s*(?P<mem_total>\d+)"
     r"\s+(?P<hbm_used>\d+)\s*/\s*(?P<hbm_total>\d+)"
 )
 
@@ -230,13 +244,19 @@ def parse_npu_smi(text: str) -> list[dict[str, Any]]:
     """解析 ``npu-smi info`` 的表格输出。
 
     入：``text`` 命令标准输出。出：每个器件一项，含 ``id`` / ``name`` / ``health`` /
-    ``power_w`` / ``temp_c``，以及（若该器件的第二行也认得）``hbm_used_mb`` /
-    ``hbm_total_mb`` / ``aicore_pct``。
+    ``power_w`` / ``temp_c``，以及（若该器件的第二行也认得）``chip`` / ``phy_id`` /
+    ``bus_id`` / ``hbm_used_mb`` / ``hbm_total_mb`` / ``aicore_pct``。
+
+    **``id`` 是 npu-smi 的 NPU（板卡）号，``phy_id`` 是 runtime 设备号**——
+    单 chip 机两者同值；多 chip 机一板两 chip，NPU 号 0-7 而 Phy-ID 0-15，
+    按卡号查忙闲的调用方必须认 ``phy_id``（不然查的卡和实际用的卡不是同一批
+    硬件）。第二行没有 Phy-ID 列时 ``phy_id`` 缺席，调用方回落 ``id``。
 
     **解析不出就返回空列表，不猜。** 列数随 CANN 版本有增减，故只锚定前几列并容忍
     行尾多出的内容；真的不认得时由调用方记成"未采到"——猜一个数比不给数更糟。
 
-    ``N/A`` 一律转成 None：它表示该读数本次不可用，与 0 不是一回事。
+    ``N/A`` 与 ``-`` 一律转成 None：它们表示该读数本次不可用（``-`` 见于多 chip
+    板第二块 chip 的功率——功率是整板读数），与 0 不是一回事。
     """
     devices: list[dict[str, Any]] = []
     for line in text.splitlines():
@@ -254,21 +274,22 @@ def parse_npu_smi(text: str) -> list[dict[str, Any]]:
             continue
         body = _DEVICE_BODY.match(line)
         if body is not None and devices:
-            devices[-1].update(
-                {
-                    "chip": int(body.group("chip")),
-                    "bus_id": body.group("bus"),
-                    "aicore_pct": _number(body.group("aicore")),
-                    "hbm_used_mb": int(body.group("hbm_used")),
-                    "hbm_total_mb": int(body.group("hbm_total")),
-                }
-            )
+            detail: dict[str, Any] = {
+                "chip": int(body.group("chip")),
+                "bus_id": body.group("bus"),
+                "aicore_pct": _number(body.group("aicore")),
+                "hbm_used_mb": int(body.group("hbm_used")),
+                "hbm_total_mb": int(body.group("hbm_total")),
+            }
+            if body.group("phy") is not None:
+                detail["phy_id"] = int(body.group("phy"))
+            devices[-1].update(detail)
     return devices
 
 
 def _number(raw: str | None) -> float | None:
-    """入：``raw`` 原始字段。出：浮点读数；``N/A`` 或不可解析时为 None。"""
-    if raw is None or raw.upper() == "N/A":
+    """入：``raw`` 原始字段。出：浮点读数；``N/A``／``-``／不可解析时为 None。"""
+    if raw is None or raw.upper() == "N/A" or raw == "-":
         return None
     try:
         return float(raw)

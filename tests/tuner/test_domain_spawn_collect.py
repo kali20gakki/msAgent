@@ -393,6 +393,28 @@ def test_spawn_env_table_passes_the_pinned_cli_through():
     assert "CLAUDE_CODE_EXECUTABLE" not in plain
 
 
+def test_busy_cards_on_a_multichip_board_use_the_runtime_device_id():
+    """多 chip 机按 runtime 设备号（Phy-ID）对表，不按 NPU 板卡号。
+
+    一板两 chip 时 NPU 号 0-7 而 Phy-ID 0-15，而租借卡号
+    （NPU_VISIBLE_DEVICES／ASCEND_RT_VISIBLE_DEVICES）走后者——按板卡号对表
+    会查到另一批硬件上去（查卡 4 实际看的是板 4＝Phy-ID 8/9），且同板两 chip
+    的板号相同、后写覆盖前写，忙闲读数张冠李戴。
+    """
+    from test_health import NPU_SMI_MULTICHIP_OUT
+
+    # Phy-ID 0/1（板 0 两 chip）占 33172/31519MB＝忙；Phy-ID 3/4/5 阈下＝闲
+    verdict = domain_exec.busy_cards_from_smi(
+        NPU_SMI_MULTICHIP_OUT, [0, 1, 2, 3, 4, 5]
+    )
+    assert verdict == {0: True, 1: True, 2: True, 3: False, 4: False, 5: False}
+    # 板号 6/7 不存在于 Phy-ID 面＝探不出（不猜成闲）
+    assert domain_exec.busy_cards_from_smi(NPU_SMI_MULTICHIP_OUT, [6, 7]) == {
+        6: None,
+        7: None,
+    }
+
+
 def test_busy_cards_from_smi_three_verdicts():
     """忙闲三判：占用超阈＝忙、阈下＝闲、无读数＝None（探不出不是闲——
     调用方按 unverified 处置）；解析面复用 health.parse_npu_smi 单源。"""

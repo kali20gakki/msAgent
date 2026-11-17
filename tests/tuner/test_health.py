@@ -48,6 +48,35 @@ NPU_SMI_OUT = """\
 """
 
 
+# npu-smi 26.1.1 多 chip 形态（Ascend910 一板两 chip，8 板 16 chip）的真实回显
+# 片段——同事机器 11-17 现场取样。与单 chip 形态三处不同，三处都曾致误判：
+# 第二行多 Phy-ID 列、同板第二 chip 的 Power 显示 "-"、NPU 号 0-7 而 Phy-ID 0-15。
+NPU_SMI_MULTICHIP_OUT = """+------------------------------------------------------------------------------------------------------------------+
+| npu-smi 26.1.1                              Version: 26.1.1                                                      |
++---------------------------+---------------+----------------------------------------------------------------------+
+| NPU   Name                | Health        | Power(W)             Temp(C)                 Hugepages-Usage(page)   |
+| Chip  Phy-ID              | Bus-Id        | AICore(%)            Memory-Usage(MB)        HBM-Usage(MB)           |
++===========================+===============+======================================================================+
+| 0     Ascend910           | OK            | 218.0                52                      0    / 0                |
+| 0     0                   | 0000:9D:00.0  | 46                   0    / 0                33172/ 65536            |
++------------------------------------------------------------------------------------------------------------------+
+| 0     Ascend910           | OK            | -                    51                      0    / 0                |
+| 1     1                   | 0000:9F:00.0  | 0                    0    / 0                31519/ 65536            |
++===========================+===============+======================================================================+
+| 1     Ascend910           | OK            | 210.6                52                      0    / 0                |
+| 0     2                   | 0000:99:00.0  | 49                   0    / 0                19041/ 65536            |
++------------------------------------------------------------------------------------------------------------------+
+| 1     Ascend910           | OK            | -                    51                      0    / 0                |
+| 1     3                   | 0000:9B:00.0  | 0                    0    / 0                3360 / 65536            |
++===========================+===============+======================================================================+
+| 2     Ascend910           | OK            | 167.8                51                      0    / 0                |
+| 0     4                   | 0000:95:00.0  | 0                    0    / 0                3659 / 65536            |
++------------------------------------------------------------------------------------------------------------------+
+| 2     Ascend910           | OK            | -                    49                      0    / 0                |
+| 1     5                   | 0000:97:00.0  | 0                    0    / 0                3312 / 65536            |
++===========================+===============+======================================================================+
+"""
+
 def runner_for(out: str, code: int = 0, err: str = ""):
     """出：返回给定输出的假命令执行器。"""
     return lambda argv: (code, out, err)
@@ -69,6 +98,51 @@ def test_parses_a_real_npu_smi_table():
     assert devices[0]["temp_c"] == 44.0 and devices[0]["power_w"] == 88.6
     assert devices[1]["hbm_used_mb"] == 60123 and devices[1]["hbm_total_mb"] == 65536
     assert devices[1]["aicore_pct"] == 98.0
+
+
+def test_multichip_table_is_not_mistaken_for_unhealthy_devices():
+    """多 chip 形态不得把 Bus-Id 读成 Health（真机 INIT 误判 BLOCKED_ENV 的根因）。
+
+    旧式正则的 name/health 两格都是 ``\S+``，于是第二行
+    ``| 0  0 | 0000:9D:00.0 | …`` 被当成"另一个器件"：Phy-ID 进 name、
+    **Bus-Id 进 health**——每块 chip 伪装成一个自报不健康的器件，报文列出
+    一串 ``NPU 1=0000:9F:00.0`` 式的"健康值"，环境硬阻塞当场成立。
+    """
+    devices = health.parse_npu_smi(NPU_SMI_MULTICHIP_OUT)
+    # 没有任何器件的 health 是 Bus-Id 形态
+    assert all(":" not in d["health"] for d in devices)
+    assert {d["health"] for d in devices} == {"OK"}
+    # 器件名也不是 Phy-ID 数字（注：挡法在 health 格——器件名本身可以数字
+    # 开头，115 的 ``910B4`` 即是，拿 name 格做判据会把真器件行挡掉）
+    assert all(not d["name"].isdigit() for d in devices)
+    # 三板各两 chip＝六个器件（旧式：一半真行被 "-" 功率挡掉、六个伪行混入）
+    assert len(devices) == 6
+    assert [d["id"] for d in devices] == [0, 0, 1, 1, 2, 2]
+    assert [d["chip"] for d in devices] == [0, 1, 0, 1, 0, 1]
+    assert [d["phy_id"] for d in devices] == [0, 1, 2, 3, 4, 5]
+
+
+def test_dash_power_on_the_second_chip_is_none_not_a_dropped_row():
+    """同板第二 chip 的 Power 显示 ``-``（功率是整板读数）——容它，否则这半
+    数真器件行整行匹配失败被丢，HBM 与健康状态一起消失。"""
+    devices = health.parse_npu_smi(NPU_SMI_MULTICHIP_OUT)
+    seconds = [d for d in devices if d["chip"] == 1]
+    assert len(seconds) == 3
+    assert all(d["power_w"] is None for d in seconds)
+    # 被丢的话这些读数就没了
+    assert [d["hbm_used_mb"] for d in seconds] == [31519, 3360, 3312]
+    assert all(d["temp_c"] is not None for d in seconds)
+
+
+def test_multichip_hbm_lands_on_the_right_chip():
+    """第二行的 Phy-ID 列不得把 HBM/AICore 整族挡掉（BODY 旧式要求 chip 号后
+    紧跟竖线，多一列就匹配不上，表现是"采不到"）。"""
+    devices = health.parse_npu_smi(NPU_SMI_MULTICHIP_OUT)
+    assert [d["hbm_used_mb"] for d in devices] == [
+        33172, 31519, 19041, 3360, 3659, 3312
+    ]
+    assert devices[0]["bus_id"] == "0000:9D:00.0"
+    assert devices[0]["aicore_pct"] == 46.0
 
 
 def test_na_becomes_none_not_zero():
