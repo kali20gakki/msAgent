@@ -73,6 +73,64 @@ _RESOLVED = {
 }
 
 
+def test_kernel_brief_curates_raw_profile_artifacts(tmp_path: Path):
+    """原始画像产物随 brief 交付（数据边界＝原始采集件）。
+
+    历史缺口（真机三轮实证）：brief 从未带过画像路径，agent 靠提示词/技能
+    里的目录惯例自己摸（205 次调用 51 次直引 profiling 路径）——惯例发现
+    对布局变更是盲的，且 read_only_paths 自称白名单而设计工作流要读它
+    之外的件＝契约自相矛盾。修法＝manifest＋采集目录进 prior_artifacts
+    （单源双落 shared_evidence＋read_only_paths，agent 侧 evidence_reference
+    引用才过得了围栏）；取最新有 manifest 的轮（reloop 重画像＝新轮件）。"""
+    run_dir = _seed_run(tmp_path)
+    raw = run_dir / "round-1" / "profiling" / "decode_128" / "raw"
+    raw.mkdir(parents=True)
+    (raw / "probe.txt").write_text("x", encoding="utf-8")
+    (run_dir / "round-1" / "profile_manifest.json").write_text(
+        json.dumps({"loads": ["decode_128"]}), encoding="utf-8"
+    )
+    path = kernel_slot.materialize_kernel_brief(
+        run_dir=run_dir,
+        resolved=dict(_RESOLVED),
+        params={},
+        macro_cycle=0,
+        invocation_no=1,
+        entry="first",
+        code_id="ecf43482",
+    )
+    brief = json.loads(path.read_text(encoding="utf-8"))
+    manifest = str(run_dir / "round-1" / "profile_manifest.json")
+    profiling = str(run_dir / "round-1" / "profiling")
+    assert manifest in brief["shared_evidence"]["prior_artifacts"]
+    assert profiling in brief["shared_evidence"]["prior_artifacts"]
+    assert manifest in brief["process"]["read_only_paths"]
+    assert profiling in brief["process"]["read_only_paths"]
+    assert validate_domain_brief(brief, path=str(path)) == []
+
+
+def test_kernel_brief_takes_latest_profile_round(tmp_path: Path):
+    """多轮画像在场时取最新（reloop 重画像＝新轮件）；旧轮件不进 brief。"""
+    run_dir = _seed_run(tmp_path)
+    for no in (1, 2):
+        (run_dir / f"round-{no}").mkdir(parents=True, exist_ok=True)
+        (run_dir / f"round-{no}" / "profile_manifest.json").write_text(
+            json.dumps({"round": no}), encoding="utf-8"
+        )
+    path = kernel_slot.materialize_kernel_brief(
+        run_dir=run_dir,
+        resolved=dict(_RESOLVED),
+        params={},
+        macro_cycle=0,
+        invocation_no=1,
+        entry="first",
+        code_id="ecf43482",
+    )
+    brief = json.loads(path.read_text(encoding="utf-8"))
+    arts = brief["shared_evidence"]["prior_artifacts"]
+    assert str(run_dir / "round-2" / "profile_manifest.json") in arts
+    assert not any("round-1" in a for a in arts)
+
+
 def test_kernel_brief_materializes_and_passes_the_validator(tmp_path: Path):
     """KERNEL brief＝十段生成器 KERNEL 特化形：domain="kernel"、entry 携带、
     result_path 尾段 kernel_result.json；词表门全过。登记表当前形态＝

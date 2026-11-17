@@ -96,6 +96,18 @@ def materialize_kernel_brief(
         prior_artifacts.extend(
             str(item) for item in sorted(curated.rglob("*")) if item.is_file()
         )
+    # PRELUDE 原始画像产物（数据边界＝原始采集件，中间蒸馏层已裁）：manifest＋
+    # 采集目录随 brief 交付——归因消费走契约面，不靠提示词/技能里的目录惯例
+    # 摸路径（惯例发现对布局变更是盲的；prior_artifacts 双落 shared_evidence
+    # 与 read_only_paths，agent 侧 evidence_reference 引用才过得了围栏）。
+    # 取最新有 manifest 的轮（reloop 重画像＝新轮件在场、旧轮原样留档）。
+    manifests = sorted(run_dir.glob("round-*/profile_manifest.json"))
+    if manifests:
+        latest = manifests[-1]
+        profiling_dir = latest.parent / "profiling"
+        prior_artifacts.append(str(latest))
+        if profiling_dir.is_dir():
+            prior_artifacts.append(str(profiling_dir))
 
     budget_minutes = params.get("budget_minutes")
     window_s = (

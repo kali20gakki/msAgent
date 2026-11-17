@@ -45,6 +45,9 @@ KERNEL 与其他域一样，通过代码登记表接入外部 agent，复用 `do
   `resource_grant` 包含卡、端口和租期；调用次数由 KERNEL 槽位独立计数。
 - agent 在租期内自己迭代、测量并选择最佳配置；正结果交一支
   `config_snapshot`，负结果（`needs_input`／`exhausted`／`failed`）可零提案。
+- PRELUDE 原始画像产物随任务书交付：最新轮的 `profile_manifest.json` 与
+  `round-N/profiling/` 采集目录进 `shared_evidence.prior_artifacts` 与
+  `process.read_only_paths`——归因消费走契约面，不靠目录惯例。
 - `process.result_path` 指向同工作区的 `kernel_result.json`；回账仍由
   `verify_domain_result` 验收。旧的内置实现和提议型切换已删除。
 
