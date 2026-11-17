@@ -515,6 +515,7 @@ def _run_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
         "--detached-child",
     ]
     for flag, value in (
+        ("--skip-domains", getattr(args, "skip_domains", None)),
         ("--config", args.config),
         ("--mode", args.mode),
         ("--goal", args.goal),
@@ -528,6 +529,8 @@ def _run_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
     ):
         if value is not None:
             argv += [flag, str(value)]
+    if getattr(args, "as_json", False):
+        argv.append("--json")
     return argv
 
 
@@ -982,8 +985,8 @@ def _follow_should_stop_observing(frame: Any, child: Any) -> bool:
     ``"blocked"``）＝收尾——blocked 是停泊而非终局（``resume --unblock``
     续跑同一 run），不该让 observe-only 在这里静默退出（B25）。
     """
-    if child is not None and child.poll() is not None:
-        return True
+    if child is not None:
+        return child.poll() is not None
     return bool(frame.stopped) and frame.stopped != "blocked"
 
 
@@ -999,6 +1002,7 @@ def _follow(args: argparse.Namespace) -> int:
     渲染面细节见 ``monitor_render.py``；解析层（事件尾随/产物探测）见
     ``monitor.py``——本函数只做进程生命周期与刷新循环。
     """
+    import os
     import signal
     import subprocess
     import sys
@@ -1006,7 +1010,7 @@ def _follow(args: argparse.Namespace) -> int:
     from msagent.tuner_orchestrator.monitor import RunMonitor
     from msagent.tuner_orchestrator.monitor_render import live, snapshot_renderable
 
-    run_dir = Path(args.run_dir)
+    run_dir = Path(args.run_dir).resolve()
     # REMAINDER 会把 run_dir 之后的旗标全数吞进 run_args（含本命令自己的
     # --observe-only——写在 run_dir 后即被吞、observe 恒 False），观察态以
     # run_args 内检为准兜底；透传面以「-- 分隔」为约定（见 follow parser help）
@@ -1015,17 +1019,42 @@ def _follow(args: argparse.Namespace) -> int:
         args.run_args = []
     child: subprocess.Popen | None = None
     if not observe_only:
+        run_args = list(args.run_args or [])
+        if run_args[:1] == ["--"]:
+            run_args.pop(0)
+        # Parse once so follow and the child always refer to exactly one run.
+        parser = argparse.ArgumentParser()
+        add_tuner_parser(parser.add_subparsers())
+        child_args = parser.parse_args(["tuner", "run", *run_args])
+        if child_args.run_dir and Path(child_args.run_dir).resolve() != run_dir:
+            console.print_error("follow 的目录与 --run-dir 不一致")
+            return 2
+        if child_args.detach or child_args.dry_run:
+            console.print_error("follow 自启动模式不支持 --detach 或 --dry-run")
+            return 2
+        run_args = _run_child_argv(child_args, run_dir)[2:]
         script = _launcher_root() / "run.py"
         argv = (
-            [sys.executable, str(script), "tuner", "run", *args.run_args]
+            [sys.executable, str(script), "tuner", "run", *run_args]
             if script.is_file()
-            else [sys.executable, "-m", "msagent.cli.bootstrap.app", "tuner", "run", *args.run_args]
+            else [sys.executable, "-m", "msagent.cli.bootstrap.app", "tuner", "run", *run_args]
         )
-        child = subprocess.Popen(argv, cwd=_launcher_root())
+        if run_dir.exists() and any(run_dir.iterdir()):
+            console.print_error("run 目录已非空；观察既有运行请使用 --observe-only")
+            return 1
+        run_dir.parent.mkdir(parents=True, exist_ok=True)
+        # Keep child output out of Rich's live display, retaining diagnostics.
+        log_path = run_dir.with_name(run_dir.name + ".follow.log")
+        with log_path.open("a", encoding="utf-8") as log:
+            child = subprocess.Popen(
+                argv, cwd=Path.cwd(), stdout=log, stderr=subprocess.STDOUT,
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            )
 
     monitor = RunMonitor(run_dir)
     out_console, view = live()
     stopping = False
+    previous_sigint = signal.getsignal(signal.SIGINT)
 
     def _forward(_sig, _frame) -> None:  # noqa: ANN001 - 信号处理器签名
         nonlocal stopping
@@ -1040,6 +1069,8 @@ def _follow(args: argparse.Namespace) -> int:
                     snapshot_renderable(frame, console=out_console)
                 )
                 if _follow_should_stop_observing(frame, child):
+                    # The child may have flushed its final artifacts after poll.
+                    view.update(snapshot_renderable(monitor.poll(), console=out_console))
                     break
                 time.sleep(0.5)
             if stopping and child is not None and child.poll() is None:
@@ -1056,14 +1087,20 @@ def _follow(args: argparse.Namespace) -> int:
             except subprocess.TimeoutExpired:
                 child.kill()
     finally:
+        signal.signal(signal.SIGINT, previous_sigint)
         if child is not None and child.poll() is None:
             child.kill()
+    if child is not None:
+        code = child.wait()
+        if code:
+            console.print_error(f"tuner run 退出码 {code}，详细日志：{log_path}")
+        return code
     return 0
 
 
 def _launcher_root() -> Path:
     """出：run.py 薄壳所在的仓根（源码树面）。"""
-    return Path(__file__).resolve().parents[2]
+    return Path(__file__).resolve().parents[3]
 
 
 def _report(args: argparse.Namespace) -> int:

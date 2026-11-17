@@ -290,6 +290,26 @@ def test_trace_preserves_usage_counts(tmp_path):
     }
 
 
+@pytest.mark.parametrize("name,value,expected", [
+    ("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1", "receipt-[REDACTED]0[REDACTED]"),
+    ("CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "1", "receipt-101"),
+    ("CLAUDE_CODE_FUTURE_FEATURE", "0", "receipt-1[REDACTED]1"),
+    ("ANTHROPIC_API_KEY", "1", "receipt-[REDACTED]0[REDACTED]"),
+    ("ANTHROPIC_AUTH_TOKEN", "1", "receipt-[REDACTED]0[REDACTED]"),
+    ("ANTHROPIC_CUSTOM_HEADERS", "X-Key: opaque-private-value", "receipt-101"),
+    ("CUSTOM_BACKEND_VALUE", "opaque-private-value", "receipt-101"),
+])
+def test_trace_preserves_original_backend_redaction_policy(tmp_path, name, value, expected):
+    from msagent.agent_sdk.trace import InvocationTrace
+
+    call = make_call(tmp_path, backend=BackendSpec("claude", "test-model", {name: value}))
+    trace = InvocationTrace(call, None)
+    assert trace.redact("receipt-101") == expected
+    if name in {"ANTHROPIC_CUSTOM_HEADERS", "CUSTOM_BACKEND_VALUE"}:
+        assert trace.redact(value) == "[REDACTED]"
+    assert json.loads((trace.path / "input.json").read_text(encoding="utf-8"))["backend"]["env"] == "[REDACTED]"
+
+
 def test_cancel_parent_cancels_child_and_releases_slot(tmp_path, monkeypatch):
     from msagent.agent_sdk import SubagentSpec
 

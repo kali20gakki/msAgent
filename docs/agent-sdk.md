@@ -1,6 +1,6 @@
 # Agent SDK 角色配置说明
 
-独立的角色 SDK 位于 `msagent.agent_sdk`。它不会启动 Tuner 协调器，现有 Tuner runner 尚未迁移到该 SDK。
+角色 SDK 位于 `msagent.agent_sdk`，自身不启动 Tuner 协调器。当前 Tuner kernel 域已通过 kernel_agent_entry → kernel_agent.launcher → run_role 接入；通用 domains/sdk_entry.py 也复用同一接口。YAML 注册不自动增加调度阶段。kernel launcher 自建 SDK 时使用 max_depth=0、max_calls=1，默认不开放子角色；需由调用方调整执行策略才能使用 kernel 的 subagents。
 
 ## 安装目录与配置约定
 
@@ -101,17 +101,38 @@ backends:
 
 | 字段 | 含义 |
 | --- | --- |
+| `description` | 角色的统一能力描述；被 `subagents` 名称列表引用时必填，纯入口角色可省略。 |
 | `system_prompt.files` / `inline` | 按顺序读取提示词文件，再追加内联文本；合并后的提示词不能为空。 |
 | `model` | 可选，覆盖默认模型。 |
 | `skills` | 支持 Skill 路径简写、`分组:名称`、`分组:*`，以及原有 `{id, path}`；可混用。 |
 | `mcp` | 从顶层 `mcp_servers` 中选择服务 ID。 |
-| `tools.builtin` | 可选工具为 `read_file`、`search`、`write_file`、`edit_file`、`shell`。 |
+| `tools.builtin` | 省略或 `default` 使用 CC 默认内置工具；`[]` 禁用普通内置工具；显式列表仅开放 `read_file`、`search`、`write_file`、`edit_file`、`shell` 中所选能力。 |
 | `tools.application` | 通过 YAML handler 或显式 Python 绑定提供的应用工具。 |
 | `tools.mcp` | 对已选 MCP 服务中的工具按 `server/tool` 精确授权，不支持通配符。 |
 | `limits.timeout_sec` | 正数执行超时，包含并发排队时间。 |
-| `subagents` | 子角色 ID 到委派说明的映射；子角色必须存在，引用图不得有环。 |
+| `subagents` | 子角色 ID 列表，如 `[analyst, reviewer]`；描述来自子角色自身。兼容旧 ID 到描述的映射，角色自身描述优先。子角色必须存在，引用图不得有环。 |
+
+`tools` 整段省略、`tools: {}` 和只配置 `tools.application` 时，内置工具同样默认为 CC 默认集合。
+默认模式使用原生 `tools: {type: preset, preset: claude_code}`，不固定工具名称表；以实际 CC 版本和 init 消息提供的工具清单为准。
+这不代表绕过权限审批：`approval_policy` 继续生效，`AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode` 和 `Agent(fork)` 仍禁用。
+`Agent`（含旧名 `Task`）只允许已授权子角色并遵守深度/次数预算；`Skill` 只允许角色所选 Skill；应用工具和外部 MCP 仍须分别授权。
+同一会话中即使某角色使用默认工具，配置了显式列表或 `[]` 的其他角色也不会因此扩大权限。
+
+迁移注意：旧 YAML 省略 `builtin` 表示无普通内置工具，现在表示默认集合。需要保持原限制的工具型角色请显式添加 `builtin: []`。
+Python 直接装配时，为兼容已有调用，`ToolPolicy()` 仍为空；使用 `ToolPolicy(builtin=None)` 选择运行时默认集合。
+
+可用 `scripts/agent_sdk_defaults_live_test.py --output artifacts/sdk-defaults-new --model <可用模型>`
+启动真实 CC SDK 验证。这会产生模型请求，检查默认工具读取、子角色 Read/Write/Bash、显式只读角色和 `builtin: []` 的应用工具角色，
+并在输出目录生成 `report.json` 和 invocation trace。需要显式导入已有 Claude settings 中的模型连接环境变量时，可加 `--settings-env <settings.json>`；
+该选项仅供测试启动器使用，不改变适配器的 settings 隔离。`--model` 指定本次验证使用的模型。
 
 顶层 `application_tools` 的每项声明 `description`、对象类型的 `input_schema` 和 `handler`。Python handler 指定 `file` 或 `module`，以及 `function`；函数接收一个 dict，以异步方式返回可 JSON 序列化的 dict。命令 handler 指定 `type: command`、固定的 `command`，以及可选的 `args`、`cwd`、`env`、`timeout_sec` 和 `output`。参数支持标量 `{property}` 替换，不会隐式启动 shell。准确的字段、类型和默认值见 Schema。
+
+业务 MD 可以直接写“调用 `inspect_model` 工具”，使用 YAML 注册名称。
+SDK 在运行时统一注入本角色已授权应用工具的名称映射（如
+`inspect_model` → `mcp__application__inspect_model`）和遵循输入 Schema 的约定。
+无输入字段时运行时传入 `{}`，无需在业务说明中重复强调。自然语言映射不会扩大工具授权。
+MCP 前缀属于当前后端的运行时名称，仍会出现在 trace 中供核查。
 
 顶层 `mcp_servers` 可选择 `transport: stdio`，配置 `command` 以及可选的 `args`、`cwd`、`env`；也可选择 `transport: http|sse`，配置 `url` 和可选的 `headers`。其中 HTTP 指 MCP Streamable HTTP。角色选择服务后会建立连接，工具授权仍须通过 `tools.mcp` 单独声明。运行前检查会验证授权工具是否存在。
 
@@ -182,6 +203,17 @@ skills:
 
 如果只希望代理按路径读取说明，也可以完全省略 YAML 的 `skills`，在 `agent.md` 中明确文件位置，并授予 `read_file`。这属于普通文件读取，不会自动注册原生 Skill；`skills` 和 `skill_roots` 也不是文件读取的隔离边界。
 
+业务 MD 只需写“调用 `ops-performance-tuning` 这个 Skill”，也兼容完整运行时名称，
+无需重复指定“使用原生 Skill 工具”或
+“不能用 Read 代替”。适配层在运行时系统提示词中统一注入已注册名称、短 ID 映射及
+Skill 工具调用约定。角色或 Skill 明确允许或要求直接读取 `SKILL.md` 和资料时，保留该路径，
+使用已授权的文件工具；读取文件与原生 Skill 调用应分别记录，不能混称。前提是该 Skill 已在角色 YAML 的 `skills` 中选择；自然语言提及
+不会自动授予未配置的 Skill。协议注入是对模型的执行指导，实际调用仍应通过 trace 验证。
+分组选择器本身（例如 `operator:ops-performance-tuning`）也会保留为映射名；
+`operator:*` 为展开出的每个 Skill 保留 `operator:具体名称`。同一 Skill 经多个分组
+选择时合并映射，不重复注册插件。显式 `id/path` 以配置的 ID 为业务名称；
+源文件 frontmatter 的旧 name 不会自动成为别名。
+
 ## 调用已注册角色
 
 ```python
@@ -206,6 +238,102 @@ async def optimize():
 SDK 返回 `status="completed"` 表示执行和输出外壳处理完成。领域 Schema 校验、测量、验收和阶段变更由协调器负责。配置校验和普通单元测试不会发起模型认证请求或 NPU 任务。
 
 
+## 子角色调用协议由 SDK 注入
+
+接入方在角色 MD 或 Skill 中只需写业务意图，例如“调用 reviewer 子 Agent 复核方案”。
+在 YAML 的 `roles` 中注册该角色，并在父角色的 `subagents` 中授权：
+
+```yaml
+roles:
+  operator:
+    system_prompt:
+      inline: 检查算子并调用 reviewer 复核。
+    subagents: [reviewer]
+  reviewer:
+    description: 独立复核优化方案和测量证据。
+    system_prompt:
+      inline: 审查父角色提供的优化方案。
+    tools:
+      builtin: [read_file, search]
+    subagents: []
+```
+
+`description` 描述角色的稳定职责，调用时的具体任务仍放在委派 prompt 中。
+同一个 reviewer 被多个父角色引用时只需维护一份描述。旧映射写法仅在子角色没有自身描述时使用边上的说明。
+
+接入方不必在 MD 中写 `mcp__application__delegate`、参数格式或禁用原生工具的说明。
+适配层在保留业务系统提示词的基础上，统一追加运行时协议，提供授权子角色 ID、描述、
+工具映射、任务上下文传递及返回状态处理约定。角色名称应与配置 ID 一致，业务仍需说明
+调用时机和子任务。别名自动解析、原有脚本或其他平台工具 API 的直接执行不在此范围内。
+
+同一 Claude 运行环境中的子角色编译为 `ClaudeAgentOptions.agents` / `AgentDefinition`，
+由原生 `Agent` 拉起，支持嵌套调用。不同角色可以选择不同模型，但共享会话的进程环境。
+子角色配置了不同的后端环境或独立 `timeout_sec` 时，才使用 SDK 的独立任务委派，
+以保留其凭据、端点和独立时限。当前仍只实现 Claude 后端，不表示已支持其他提供方。
+
+原生调用通过 `agent_id` 识别角色，逐次校验工具、Skill、父子授权关系、深度和共享
+`max_calls` 预算；内置通用 Agent、fork、后台调用和原生子代理 resume 均未开放。
+当前 CLI 的 SubagentStart 不保证提供生成工具 ID；同时发起同名角色时，需等待前一次
+启动完成后再发起下一次，以确保父子归属不产生歧义。未知身份会被拒绝使用工具。
+
+原生子角色共享主会话 session ID，另有唯一的 `native_agent_id` 和 invocation trace。
+其最终报告解析为 `text` 和业务 `data`；可以返回 `text/data_json` 对象或纯业务 JSON。
+这不是由 JSON Schema 强制生成的子角色输出，解析失败会记录 `invalid_output`。
+子角色的领域成功与失败仍由父角色或宿主验收。
+
+子角色选择的 Skill 通过 `AgentDefinition.skills` 原生预加载，未必再次产生 Skill 工具调用。
+trace 将 `skills_loaded` 与实际 `Skill` 调用分别记录。主角色继续按需调用原生 Skill。
+
+SDK 不改写接入方的 MD 文件，也不替业务决定何时委派。已有 MD 若硬编码其他平台的
+工具调用语法，仍需评估兼容性；普通“调用 xxx 子 Agent”的职责描述无需改写。
+
+## 注册名称与后端协议的边界
+
+角色 MD 和 Skill 使用配置中的名字即可，运行时映射由适配层统一注入：
+
+| 能力 | 业务写法 | Claude 后端运行时 |
+|---|---|---|
+| 子角色 | 调用 `reviewer` 子 Agent | 默认原生 `Agent`；需要独立运行环境或时限的角色使用独立任务桥接 |
+| Skill | 调用 `guide` 或 `group:guide` Skill | 原生 Skill 或子角色 Skill 预加载；插件名称仅为内部标识 |
+| 应用工具 | 调用 `inspect_model` 工具 | 原生 MCP 桥接；子角色使用各自的服务器命名空间 |
+| 内置工具 | 调用 `read_file` | `Read`；`search` 按任务选择 `Glob` 或 `Grep` |
+| 外部 MCP | 调用 `knowledge/search` | `mcp__knowledge__search` |
+| 业务输出 | 返回所需业务字段及说明 | SDK 指导模型使用 `text/data_json` 信封，业务 MD 无需描述信封 |
+
+外部 MCP 裸工具名仅在已授权工具中唯一且与其他工具无冲突时可用；重名时保留
+`server/tool` 消歧，不猜测业务意图。名称映射只是模型执行指导，并非新的同名原生 API；
+模型最终仍调用运行时工具，权限 hook 对运行时名称继续精确校验。工具参数和业务返回
+Schema 不会因名字相同而自动兼容。映射不创建未注册的能力，也不改变文件系统权限。
+
+每次实际调用新增 `runtime.json`，记录注入后的系统提示词和任务提示词并按 trace 规则脱敏。
+`input.json` 保留原业务系统提示词，便于对比；`events.jsonl` 保留真实工具名称及调用记录。
+
+需要在接入部署阶段处理的边界：
+
+- Skill 注册名来自 YAML 的 ID/选择器或路径目录名，不保证与原 frontmatter name 相同。
+  优先用显式 `id/path` 保留业务原名，而非改写原 MD。
+- Skill 的脚本与相对资料会复制到调用插件目录；硬编码旧机器路径、源目录布局和
+  其他 Skill 的安装路径不能仅靠工具名映射解决。应提供可部署路径或业务工具封装。
+- 已有 `agent.md` 的正文会作为提示词读取；其平台专属 frontmatter（tools、model、
+  permission 等）不会自动成为授权，需在 SDK YAML 中表达。
+- 硬编码其他平台 Task 参数、task_id 续接、get_skill/emit_intent 等业务 API，
+  或人工确认/交互步骤，需要提供等价能力或明确迁移；不能把重命名当成语义兼容。
+- 运行时设置不会自动继承用户/项目的工具、MCP 和权限配置；需通过本次 YAML 明确选择。
+  SDK 仍按无人值守执行，不能保证原交互式工作流原样运行。
+- 输出信封不替代角色要求的交付文件，领域 Schema 和成功验收仍由宿主负责。
+
+因此，已注册名称的普通自然语言调用无需为后端改写 MD；任意其他平台的一整套
+角色包能否直接运行，还取决于依赖、工具契约、路径和交互语义是否已等价接入。
+
 ## 单次模型 turns 限制
 
-`AgentCall.max_turns` 和 `run_role(..., max_turns=N)` 可选，必须为正整数，透传 ClaudeAgentOptions.max_turns。max_calls 限制角色调用次数，两者含义不同。ResultMessage.num_turns 记入 AgentResult.usage["num_turns"]；未拿到终局消息时不伪造计数。此能力仅为独立 SDK 接口，未迁移旧 Tuner runner。
+`AgentCall.max_turns` 和 `run_role(..., max_turns=N)` 可选，必须为正整数，透传 ClaudeAgentOptions.max_turns。max_calls 限制角色调用次数，两者含义不同。ResultMessage.num_turns 记入 AgentResult.usage["num_turns"]；未拿到终局消息时不伪造计数。当前 kernel launcher 与通用域 sdk_entry 已从 brief.process.budget.max_turns 显式传入该参数；YAML limits 仍只支持 timeout_sec。省略 max_turns 时 SDK 不显式设置轮数上限，不能据此保证运行时完全无限制。max_calls 默认仍为 32。
+
+`max_calls` 包括根调用、已授权的原生 Agent 启动请求和独立任务，整棵树共享；原生请求
+在调用前计数，即使运行时随后启动失败也不退还。`max_depth=0` 禁止派生子角色。
+`max_concurrency` 控制 SDK 独立会话数；原生运行时把等待中的父子代理都计入活跃数，
+因此其活跃代理上限设置为 `max(max_concurrency, max_depth)`。这两个计数不能等同。
+整棵原生子树受根调用取消和超时约束；需要单独时限的角色走独立任务。
+
+原生角色需要安装支持 `AgentDefinition.skills/maxTurns`、子代理身份 hook 和嵌套 Agent
+的 Claude SDK/CLI。本次验证使用 Python SDK 0.2.180 和 CLI 2.1.322。

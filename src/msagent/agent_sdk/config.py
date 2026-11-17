@@ -168,8 +168,13 @@ class AgentConfig:
             raise ValueError(f"Role {role_id} needs a nonempty system prompt")
         tools = raw.get("tools", {})
         _keys(tools, {"builtin", "application", "mcp"}, "tools")
-        policy = ToolPolicy(*(_names(tools.get(key, []), f"tools.{key}") for key in ("builtin", "application", "mcp")))
-        if set(policy.builtin) - BUILTIN_TOOLS.keys():
+        builtin = tools.get("builtin", "default")
+        policy = ToolPolicy(
+            None if builtin == "default" else _names(builtin, "tools.builtin"),
+            _names(tools.get("application", []), "tools.application"),
+            _names(tools.get("mcp", []), "tools.mcp"),
+        )
+        if set(policy.builtin or ()) - BUILTIN_TOOLS.keys():
             raise ValueError(f"Unknown builtin tools: {sorted(set(policy.builtin) - BUILTIN_TOOLS.keys())}")
         if "delegate" in policy.application:
             raise ValueError("delegate is reserved; declare subagents instead")
@@ -188,11 +193,21 @@ class AgentConfig:
             or timeout <= 0
         ):
             raise ValueError("timeout_sec must be positive")
+        description = raw.get("description", "")
+        if "description" in raw and not description.strip():
+            raise ValueError(f"Role {role_id} needs a nonempty description")
         children = {}
-        for name, description in raw.get("subagents", {}).items():
-            if not isinstance(description, str) or not description.strip():
-                raise ValueError(f"Subagent {name} needs a description")
-            children[name] = replace(self.resolve_role(name, (*_stack, role_id)), description=description)
+        references = raw.get("subagents", [])
+        # Legacy mappings remain readable; a role's own description is canonical.
+        references = references.items() if isinstance(references, dict) else (
+            (name, "") for name in _names(references, "subagents")
+        )
+        for name, legacy_description in references:
+            child = self.resolve_role(name, (*_stack, role_id))
+            child_description = child.description or legacy_description
+            if not child_description.strip():
+                raise ValueError(f"Subagent {name} needs a description on its role definition")
+            children[name] = replace(child, description=child_description)
         return ResolvedRole(
             role_id,
             BackendSpec(backend_id, model, claude_environment(model, backend.get("env", {}), self.environment)),
@@ -202,6 +217,7 @@ class AgentConfig:
             policy,
             timeout,
             children,
+            description=description,
             application_tools={
                 name: self.application_tools[name] for name in policy.application if name in self.application_tools
             },

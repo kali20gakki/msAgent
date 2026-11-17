@@ -67,6 +67,9 @@ def test_group_selection_discovery_order_dedup_and_plugin(tmp_path, monkeypatch)
         ("zeta", zeta),
         ("alpha", alpha),
     ]
+    assert role.skills[0].aliases == ("operator:ops-performance-tuning",)
+    assert role.skills[1].aliases == ("tuner:zeta",)
+    assert role.skills[2].aliases == ("tuner:alpha",)
     bound = role.bind()
     plugins, names = materialize_skills(bound.skills, tmp_path / "trace")
     assert names == [
@@ -105,13 +108,28 @@ def test_paths_legacy_aliases_and_shared_groups(tmp_path, monkeypatch):
     config = AgentConfig(path, document)
     role = config.resolve_role("kernel").bind()
     assert [(s.id, s.path) for s in role.skills] == [("guide", source)]
-    assert role.subagents["reviewer"].skills == role.skills
+    assert [(s.id, s.path) for s in role.subagents["reviewer"].skills] == [(s.id, s.path) for s in role.skills]
+    assert role.subagents["reviewer"].skills[0].aliases == ("shared:guide",)
     assert config.resolve_role("empty").skills == ()
     # 旧格式仍可为同一文件配置显式别名。
     document["roles"]["kernel"]["skills"] = [
         {"id": "renamed", "path": "../skills/guide/SKILL.md"}
     ]
     assert AgentConfig(path, document).resolve_role("kernel").skills[0].id == "renamed"
+
+
+def test_group_aliases_merge_without_registering_duplicate_skills(tmp_path):
+    source = make_skill(tmp_path / "skills" / "guide")
+    path, _ = configuration(
+        tmp_path, ["../skills/guide", "one:guide", "two:*", "one:guide"],
+        {"one": "../skills", "two": "../skills"},
+    )
+    skills = AgentConfig.load(path).resolve_role("kernel").skills
+    assert len(skills) == 1
+    assert skills[0].path == source
+    assert skills[0].aliases == ("one:guide", "two:guide")
+    _, names = materialize_skills(skills, tmp_path / "trace")
+    assert names == ["role-skills:guide"]
 
 
 def test_discovery_is_sorted_and_reloaded(tmp_path):

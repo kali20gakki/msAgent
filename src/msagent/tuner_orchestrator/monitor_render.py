@@ -55,6 +55,7 @@ class _Budget(NamedTuple):
     activity: int
     timeline_lines: int
     candidates: int
+    output_lines: int | None = None
 
 
 # 静态上限（无高度预算时用）与保底行数（预算再紧也留这么多，宁可让 rich 兜底
@@ -69,6 +70,7 @@ _TIMELINE_LINES_MIN = 3
 # 让位次序（压帧时按此逐档让）：活动feed 最啰嗦先让 → 热点/候选清单是
 # 信息面可压 → 时间线是历史记录面（看「全貌」主要靠它）最后让
 _SHRINK_ORDER = (
+    ("output_lines", 2),
     ("activity", _ACTIVITY_MIN),
     ("candidates", 0),
     ("timeline_lines", _TIMELINE_LINES_MIN),
@@ -107,7 +109,9 @@ def _static_budget() -> _Budget:
     return _Budget(_ACTIVITY_MAX, _TIMELINE_LINES_MAX, _CANDIDATES_MAX)
 
 
-def _compose(frame: ProgressSnapshot, budget: _Budget) -> Any:
+def _compose(
+    frame: ProgressSnapshot, budget: _Budget, console: Console | None = None
+) -> Any:
     header = _header(frame)
     running_panel = _running_tasks_panel(frame)
     prelude_panel = _prelude_panel(frame)
@@ -120,6 +124,23 @@ def _compose(frame: ProgressSnapshot, budget: _Budget) -> Any:
         parts.append(prelude_panel)
     if kernel_panel is not None:
         parts.append(kernel_panel)
+    if frame.kernel.recent_output:
+        output = Text()
+        for entry in frame.kernel.recent_output:
+            output.append(entry["role"] + "\n", style="bold cyan")
+            output.append(entry["text"] + "\n\n")
+        if budget.output_lines is not None:
+            output.rstrip()
+            output_console = console or Console()
+            lines = output.wrap(output_console, max(1, output_console.width - 4))
+            if len(lines) > budget.output_lines:
+                kept = max(1, budget.output_lines - 1)
+                output = Text(
+                    f"（省略 {len(lines) - kept} 行输出；完整内容见 agent-sdk 日志）\n",
+                    style="dim italic",
+                )
+                output.append(Text("\n").join(lines[-kept:]))
+        parts.append(Panel(output, title="Agent output", border_style="cyan"))
     parts.append(timeline)
     return Group(*parts)
 
@@ -150,7 +171,7 @@ def _fitted(frame: ProgressSnapshot, console: Console) -> Any:
     """按终端高度压帧：估算起步，按让位次序逐档收，每档实测收敛。"""
     limit = max(1, console.height - _LIVE_HEADROOM)
     budget = _initial_budget(frame, limit)
-    renderable = _compose(frame, budget)
+    renderable = _compose(frame, budget, console)
     for _ in range(24):
         over = _measured_height(renderable, console) - limit
         if over <= 0:
@@ -164,7 +185,7 @@ def _fitted(frame: ProgressSnapshot, console: Console) -> Any:
                 break
         else:
             return renderable  # 各档都到保底仍装不下：交 rich 兜底裁
-        renderable = _compose(frame, budget)
+        renderable = _compose(frame, budget, console)
     return renderable
 
 
@@ -200,6 +221,7 @@ def _fixed_height(frame: ProgressSnapshot) -> int:
             total += 1
         if kernel.turns_seen is not None:
             total += 1
+        total += len(kernel.sdk_roles)
         detail = kernel.delivered
         if isinstance(detail, dict) and detail.get("status_detail"):
             total += 1
@@ -215,7 +237,10 @@ def _initial_budget(frame: ProgressSnapshot, height: int) -> _Budget:
     「全貌」主要靠它）→ 时间线吃到上限后把余量还给活动feed。清单两段起步
     按静态上限给，压不下去时由让位次序逐档收。
     """
+    output_lines = 8 if frame.kernel.recent_output else 0
     spare = height - _fixed_height(frame) - 1  # 留 1 行安全余量（折行兜底）
+    if output_lines:
+        spare -= output_lines + 2
     has_activity = bool(frame.kernel.workspace and frame.kernel.recent_activity)
     if spare <= 0:
         # 固定段本身就装不下：可伸缩两段给保底，清单两段交让位次序收
@@ -223,6 +248,7 @@ def _initial_budget(frame: ProgressSnapshot, height: int) -> _Budget:
             _ACTIVITY_MIN if has_activity else 0,
             _TIMELINE_LINES_MIN,
             _CANDIDATES_MAX,
+            output_lines,
         )
     activity = min(_ACTIVITY_MIN, spare) if has_activity else 0
     timeline = min(_TIMELINE_LINES_MAX, spare - activity)
@@ -232,6 +258,7 @@ def _initial_budget(frame: ProgressSnapshot, height: int) -> _Budget:
         activity,
         max(_TIMELINE_LINES_MIN, timeline),
         _CANDIDATES_MAX,
+        output_lines,
     )
 
 
@@ -363,6 +390,10 @@ def _kernel_panel(
         table.add_row(
             "sdk session", f"{kernel.turns_seen}{budget} turns · last tool: {tool}"
         )
+    for role in kernel.sdk_roles:
+        parent = role.get("parent_invocation_id")
+        relation = f" · parent={str(parent)[:8]}" if parent else " · root"
+        table.add_row("role", Text(f"{role['role']}:{role['invocation_id'][:8]} · {role['status']}{relation}"))
     for activity in kernel.recent_activity[-activity_budget:] if activity_budget else []:
         table.add_row("", Text(f"· {activity}", style="dim"))
     hidden = max(0, len(kernel.recent_activity) - activity_budget)

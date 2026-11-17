@@ -65,7 +65,6 @@ def create_project(root: Path, model: str) -> tuple[dict, str]:
         "yaml-child": {
             "system_prompt": {"inline": "Call child_fact and return the exact fact in data_json."},
             "tools": {"application": ["child_fact"]},
-            "limits": {"timeout_sec": 180},
         },
         "worker": {
             "system_prompt": {
@@ -89,7 +88,6 @@ def create_project(root: Path, model: str) -> tuple[dict, str]:
         "child": {
             "system_prompt": {"inline": "You are the child. Call child_fact and return its fact in data_json."},
             "tools": {"application": ["child_fact"]},
-            "limits": {"timeout_sec": 120},
         },
         "parent": {
             "system_prompt": {
@@ -117,6 +115,9 @@ def create_project(root: Path, model: str) -> tuple[dict, str]:
         },
         "roles": roles,
     }
+    # These receipt fixtures intentionally prohibit file/shell access.
+    for name in ("yaml-worker", "yaml-parent", "yaml-child", "child", "parent", "memory"):
+        roles[name].setdefault("tools", {})["builtin"] = []
     # YAML 自动绑定的真实验证：随机回执只存在 handler 文件，模型没有文件读取权限。
     (root / "application_handlers.py").write_text(
         "import json\nfrom pathlib import Path\nROOT = Path(__file__).parent\n"
@@ -237,7 +238,7 @@ async def run(root: Path, model: str, case: str):
             result = await invoke("yaml-parent", "Delegate to yaml-child and return the private fact it retrieves.")
             assert "YAML_CHILD_" + nonce in json.dumps(result.data)
             assert (root / "yaml-child-called.txt").read_text() == "called"
-            assert "mcp__application__delegate" in tool_names(result)
+            assert "Agent" in tool_names(result)
             assert "mcp__application__child_fact" not in tool_names(result)
 
         if case in {"all", "tools"}:
@@ -331,10 +332,10 @@ async def run(root: Path, model: str, case: str):
         if case in {"all", "delegate"}:
             result = await invoke(
                 "parent",
-                "Call delegate for child; obtain its private fact and return it.",
+                "Call child subagent; obtain its private fact and return it.",
                 role_tools={"child": child_tools},
             )
-            assert "mcp__application__delegate" in tool_names(result)
+            assert "Agent" in tool_names(result)
             assert "CHILD_FACT_" + nonce in json.dumps(result.data)
         if case in {"all", "resume"}:
             memory = secrets.token_hex(16)

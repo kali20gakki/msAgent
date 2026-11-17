@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +93,8 @@ class KernelFlow:
     max_turns: int | None = None
     last_tool: str = ""
     recent_activity: list[str] = field(default_factory=list)
+    sdk_roles: list[dict[str, Any]] = field(default_factory=list)
+    recent_output: list[dict[str, str]] = field(default_factory=list)
     delivered: dict[str, Any] | None = None
 
 
@@ -190,13 +193,8 @@ def _activity_entries(kind: str, value: dict[str, Any]) -> list[tuple[str, str |
     列（ToolUseBlock/TextBlock/ToolResultBlock 的 ``asdict()`` 形，按键形
     识别——原生消息体没有顶层 kind 字段，只能按内容形状猜块类型）。
 
-    **工具调用单源＝AssistantMessage 的 ToolUseBlock**：``tool_request`` 是
-    PreToolUse 钩子（``agent_sdk/claude.py::_tool_hook``）对**每个**工具调用
-    都发一条，``application_tool`` 是应用自注册工具的同款旁路——同一次调用
-    于是在 events.jsonl 里出现两到三遍，两边都渲染就是同一行连着铺好几次
-    （真机实锤：用户看到连续两行完全相同）。故这两族只取**结果**侧
-    （``application_result``/``tool_error``——那是 AssistantMessage 里没有的
-    事实），调用侧一律让 ToolUseBlock 单源承担。
+    同一次工具调用可能同时有消息块和 hook；调用方按 tool_use_id 去重，
+    旧 trace 缺少标识时优先消息块。原生子角色通常只有自身 hook，仍须展示。
     """
     entries: list[tuple[str, str | None]] = []
     if kind == "AssistantMessage":
@@ -218,12 +216,39 @@ def _activity_entries(kind: str, value: dict[str, Any]) -> list[tuple[str, str |
             content = block.get("content")
             preview = _truncated(content) if isinstance(content, str) else ""
             entries.append((f"tool_result {mark} {preview}".rstrip(), None))
+    elif kind in ("tool_result", "tool_failure"):
+        mark = "error" if kind == "tool_failure" else "ok"
+        detail = _truncated(str(value.get("tool_response") or value.get("error") or ""))
+        entries.append((f"tool_result {mark} {value.get('tool_name', '')} {detail}".rstrip(), None))
+    elif kind == "skills_loaded":
+        entries.append(("skills: " + ", ".join(value.get("skills", [])), None))
+    elif kind == "native_subagent_stop":
+        text = _answer_text(value.get("last_assistant_message"))
+        if text:
+            entries.append((f"text: {_truncated(text)}", None))
+    elif kind in ("application_tool", "tool_request"):
+        name = value.get("name")
+        if isinstance(name, str) and name:
+            args = value.get("input")
+            hint = _truncated(json.dumps(args, ensure_ascii=False)) if isinstance(args, dict) else ""
+            entries.append((f"tool_use {name} {hint}".rstrip(), name))
     elif kind in ("application_result", "tool_error"):
         name = value.get("name")
         label = "tool_error" if kind == "tool_error" else "tool_result ok"
         detail = _truncated(str(value.get("error") or value.get("result") or ""))
         entries.append((f"{label} {name or ''} {detail}".strip(), None))
     return entries
+
+
+def _answer_text(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    try:
+        data = json.loads(value)
+    except ValueError:
+        return value
+    text = data.get("text") if isinstance(data, dict) else None
+    return text if isinstance(text, str) else value
 
 
 class RunMonitor:
@@ -244,6 +269,7 @@ class RunMonitor:
         self._stopped = ""
         self._kernel: KernelFlow = KernelFlow()
         self._prelude: PreludeFacts = PreludeFacts()
+        self._sdk_cache: dict[Path, tuple[tuple[int, int], list[dict]]] = {}
         self._prelude_done = False
         self._db_path = self.run_dir / "state" / "coordinator.db"
 
@@ -453,72 +479,144 @@ class RunMonitor:
             self._kernel.delivered = data
 
     def _read_sdk_trace(self) -> None:
-        """探测本次 kernel 调起的 SDK 会话 trace（存在性自适应，不写分支）。
+        """Read the latest invocation tree from the run or active slot workspace.
 
-        ``agent-sdk/invocations/`` 下取 mtime 最新的 invocation 目录，读其
-        ``events.jsonl``：**全文件**数轮次（只数 ``AssistantMessage``——一轮＝
-        一次完整的"想-输出"循环，工具结果回喂的 UserMessage 不是新轮），末尾
-        若干条折算成活动行（见 :func:`_activity_entries`）。探测不到（调起未起/
-        不走 SDK）＝面板降级为等待态（turns_seen/max_turns/last_tool/
-        recent_activity 保持缺省）。
-
-        轮次计数与显示窗**分离**：此前只数末尾 500 行，agent 跑重工具阶段
-        stderr 逐行落 trace（claude.py 把每条 stderr 都记一条事件），洪峰把
-        旧 AssistantMessage 挤出窗口→面板上的轮次**倒退**（真机实锤：用户看
-        到数字持续变小）。trace 只追加不重写，全文件计数在单次调起内必然
-        单调递增；换新调起（新 trace 目录）才归零——预算本来就按调起重置。
+        Discover SDK layout rather than role names, including retry output dirs.
+        Parent/child traces are merged by timestamp; only complete JSONL records
+        are consumed. Unchanged files reuse parsed records between frames.
         """
-        invocations = self.run_dir / "agent-sdk" / "invocations"
-        if not invocations.is_dir():
+        workspace = self.run_dir / self._kernel.workspace
+        roots = [self.run_dir / "agent-sdk/invocations", workspace / "agent-sdk/invocations"]
+        roots.extend(workspace.glob("*/agent-sdk/invocations"))
+        groups = []
+        for root in dict.fromkeys(roots):
+            calls = []
+            for path in root.glob("*/events.jsonl"):
+                call = _load_json(path.with_name("input.json"))
+                if not isinstance(call, dict) and path.with_name("input.json").exists():
+                    continue  # A partially written input is not a newer legacy session.
+                call = call if isinstance(call, dict) else {}
+                try:
+                    stamp = path.with_name("input.json").stat().st_mtime_ns if call else path.stat().st_mtime_ns
+                except OSError:
+                    continue
+                calls.append((path, call, stamp))
+            parents = [item for item in calls if not item[1].get("parent_invocation_id")]
+            if not parents:
+                continue
+            parent = max(parents, key=lambda item: item[2])
+            family = {parent[1].get("invocation_id")}
+            for _ in calls:
+                before = len(family)
+                family.update(call.get("invocation_id") for _, call, _ in calls
+                              if call.get("parent_invocation_id") in family and call.get("parent_invocation_id"))
+                if len(family) == before:
+                    break
+            selected = [item for item in calls if item == parent or
+                        (item[1].get("invocation_id") in family and item[1].get("invocation_id"))]
+            groups.append((parent[2], selected))
+        if not groups:
             return
-        try:
-            latest = max(invocations.iterdir(), key=lambda p: p.stat().st_mtime)
-        except (OSError, ValueError):
-            return
-        events_file = latest / "events.jsonl"
-        if not events_file.is_file():
-            return
+        calls = max(groups, key=lambda item: item[0])[1]
+        # Present root first, then children in their creation order.
+        calls.sort(key=lambda item: (bool(item[1].get("parent_invocation_id")), item[2]))
+        records, roles, outputs = [], [], []
         turns = 0
-        last_tool = ""
-        activity: list[str] = []
-        try:
-            lines = events_file.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            return
-        for line in lines:
+        active_paths = set()
+        for path, call, stamp in calls:
+            active_paths.add(path)
             try:
-                record = json.loads(line)
-            except ValueError:
+                stat = path.stat()
+                signature = (stat.st_mtime_ns, stat.st_size)
+                cached = self._sdk_cache.get(path)
+                if cached and cached[0] == signature:
+                    events = cached[1]
+                else:
+                    events = []
+                    for line in path.read_bytes().split(b"\n")[:-1]:
+                        try:
+                            event = json.loads(line)
+                        except (ValueError, UnicodeError):
+                            continue
+                        if isinstance(event, dict):
+                            events.append(event)
+                    self._sdk_cache[path] = (signature, events)
+            except OSError:
                 continue
-            if isinstance(record, dict) and str(record.get("type")) == "AssistantMessage":
-                turns += 1
-        for line in lines[-500:]:
-            try:
-                record = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(record, dict):
-                continue
-            # trace.event 的落盘形：{time, type, value}——工具调用族
-            # （tool_request/application_tool/tool_error）的名字在 value.name；
-            # 消息族（AssistantMessage/UserMessage…）的工具调用/文本/工具回执
-            # 嵌在 value.content 列（ToolUseBlock/TextBlock/ToolResultBlock
-            # 各自 asdict() 形），逐块展开才看得到"agent 内部每一步在做什么"。
-            # 本循环只喂显示面（活动行/最后工具），轮次在上面那个全文件循环
-            kind = str(record.get("type") or "")
-            value = record.get("value")
-            value = value if isinstance(value, dict) else {}
-            if kind in ("tool_request", "application_tool", "tool_error"):
-                name = value.get("name")
-                if isinstance(name, str) and name:
-                    last_tool = name
-            for described, tool_name in _activity_entries(kind, value):
-                activity.append(described)
-                if tool_name:
-                    last_tool = tool_name
+            role = str(call.get("role_id") or "")
+            identifier = str(call.get("invocation_id") or path.parent.name)
+            label = f"{role}:{identifier[:8]}" if role else ""
+            result = _load_json(path.with_name("result.json"))
+            result = result if isinstance(result, dict) else {}
+            if role:
+                roles.append({"role": role, "invocation_id": identifier,
+                              "parent_invocation_id": call.get("parent_invocation_id"),
+                              "status": result.get("status", "running")})
+            hook_ids = {event.get("value", {}).get("tool_use_id") for event in events
+                        if event.get("type") in ("tool_request", "tool_result", "tool_failure")
+                        and isinstance(event.get("value"), dict)} - {None}
+            for index, event in enumerate(events):
+                kind = str(event.get("type") or "")
+                value = event.get("value")
+                value = value if isinstance(value, dict) else {}
+                if kind == "AssistantMessage" and not value.get("parent_tool_use_id") and not call.get("parent_invocation_id"):
+                    turns += 1
+                order = (str(event.get("time") or ""), stamp, index)
+                # Native child messages are mirrored into the parent stream;
+                # role traces own their hooks, avoiding duplicate tool activity.
+                display = value
+                # Older hooks omitted IDs; prefer their matching message block.
+                if (
+                    kind in ("application_tool", "tool_request")
+                    and not value.get("tool_use_id")
+                    and (kind == "application_tool" or any(
+                        other.get("type") == "AssistantMessage"
+                        and isinstance(other.get("value"), dict)
+                        and any(isinstance(block, dict) and block.get("name") == value.get("name")
+                                and block.get("input") == value.get("input")
+                                for block in other["value"].get("content", []))
+                        for other in events
+                    ))
+                ):
+                    continue
+                if kind in ("AssistantMessage", "UserMessage"):
+                    blocks = value.get("content") or []
+                    display = {**value, "content": [block for block in blocks
+                        if isinstance(block, dict)
+                        and block.get("id", block.get("tool_use_id")) not in hook_ids]}
+                    if value.get("parent_tool_use_id"):
+                        display["content"] = []
+                for description, tool in _activity_entries(kind, display):
+                    records.append((order, f"[{label}] {description}" if label else description, tool))
+                texts = []
+                if kind == "AssistantMessage":
+                    texts = [block["text"] for block in display.get("content", [])
+                             if isinstance(block, dict) and isinstance(block.get("text"), str)]
+                elif kind == "native_subagent_stop":
+                    texts = [_answer_text(value.get("last_assistant_message"))]
+                for text in texts:
+                    if text.strip():
+                        outputs.append((order, {"role": label or "agent", "text": text}))
+            # StructuredOutput may be the only final text in a session.
+            text = result.get("text")
+            if isinstance(text, str) and text.strip() and not any(
+                entry[1]["role"] == (label or "agent") and entry[1]["text"] == text for entry in outputs
+            ):
+                try:
+                    final_stamp = path.with_name("result.json").stat().st_mtime_ns
+                except OSError:
+                    final_stamp = stamp
+                order = (datetime.fromtimestamp(final_stamp / 1e9, UTC).isoformat(), stamp, len(events))
+                outputs.append((order, {"role": label or "agent", "text": text}))
+                records.append((order, f"[{label}] {result.get('status')}: {_truncated(text)}", None))
+        self._sdk_cache = {path: value for path, value in self._sdk_cache.items() if path in active_paths}
+        records.sort(key=lambda item: item[0])
+        outputs.sort(key=lambda item: item[0])
         self._kernel.turns_seen = turns
-        self._kernel.last_tool = last_tool
-        self._kernel.recent_activity = activity[-20:]
+        self._kernel.last_tool = next((item[2] for item in reversed(records) if item[2]), "")
+        self._kernel.recent_activity = [item[1] for item in records[-20:]]
+        self._kernel.sdk_roles = roles
+        self._kernel.recent_output = [item[1] for item in outputs[-5:]]
 
     # ------------------------------------------------------- 任务层（DB 直读）
 

@@ -19,6 +19,7 @@ skill_roots: {}
 
 roles:
   operator:
+    description: Inspect an operator and propose optimizations using repository evidence.
     system_prompt:
       inline: |
         Inspect the supplied operator and return an optimization proposal.
@@ -34,10 +35,11 @@ roles:
       # - {id: custom-guide, path: ../skills/custom/guide/SKILL.md}
     mcp: []        # 顶层 mcp_servers 中声明的 ID。
     tools:
+      # Omit builtin (or use default) for CC defaults; [] disables ordinary builtins.
       builtin: [read_file, search]
       application: []
       mcp: []      # 精确工具授权，例如 knowledge/search。
-    subagents: {}
+    subagents: []  # Reference child role IDs; define description on each child role.
     limits:
       timeout_sec: 600
 

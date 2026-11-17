@@ -155,7 +155,7 @@ def test_planner_spawns_then_collects_then_stops_once_delivered(
                 "round_no": 1,
                 "state": "queued",
                 "idempotency_key": "r001-domain.spawn-0001",
-                "params": {"spawn_attempt": 1, "slot": pm.KERNEL_SLOT_KEY},
+                "params": {"spawn_attempt": 1, "slot": pm.KERNEL_SLOT_KEY, "macro_cycle": 0, "round_no": 1},
             }
         )
         coordinator.store.update_task(
@@ -171,7 +171,7 @@ def test_planner_spawns_then_collects_then_stops_once_delivered(
         assert [t.kind for t in tasks] == ["domain.collect"]
         assert tasks[0].params["slot"] == pm.KERNEL_SLOT_KEY
 
-        # 盘上落一份外部 agent 的真卷——规划器无可派（出口判定节点消化）
+        # A file alone cannot skip collect, even if a child finishes between ticks.
         workspace = kernel_round_dir(run_dir, 0, 1)
         (workspace / kernel_slot.KERNEL_RESULT_NAME).write_text(
             json.dumps({"status": "completed", "proposals": []}),
@@ -181,7 +181,7 @@ def test_planner_spawns_then_collects_then_stops_once_delivered(
         context = coordinator._plan_context(  # noqa: SLF001
             pm.E_PRIME_REPROFILE, 1, inputs
         )
-        assert handlers.plan_tasks(context) == []
+        assert [task.kind for task in handlers.plan_tasks(context)] == ["domain.collect"]
     finally:
         coordinator.close()
 
@@ -587,6 +587,8 @@ def _seed_kernel_task(
         state=state,
         finished_at="2020-01-01T00:00:00+00:00",
     )
+    if kind == "domain.collect" and state == "succeeded":
+        coordinator.store.record_task_metrics(task_id, {"status": "needs_input"})
     return task_id
 
 

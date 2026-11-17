@@ -71,6 +71,7 @@ class AgentSDK:
             raise ValueError("Invalid SDK execution limits")
         self.max_depth = max_depth
         self.max_calls = max_calls
+        self.max_concurrency = max_concurrency
         self.project_root = Path(project_root).resolve() if project_root else None
         self.config_path = Path(config_path).resolve() if config_path else None
         self._semaphore = asyncio.Semaphore(max_concurrency)
@@ -170,6 +171,11 @@ class AgentSDK:
         # trace 创建在执行异常归一范围之外；记录目录冲突/不可写需向宿主抛出。
         trace = InvocationTrace(call, parent)
         state = ClaudeInvocation(call, trace, None)
+        # Native children and independent sessions consume the same call-tree budget.
+        state.execution_limits = (self.max_depth - depth, self.max_concurrency, budget)
+        state.delegate_factory = lambda child_call, child_trace, child_depth: self._delegate(
+            child_call, child_trace, depth + child_depth, budget, deadline
+        )
         gate = ExecutionGate(self._semaphore)
         status, error, data = "completed", None, None
         claimed_session = False
@@ -192,7 +198,7 @@ class AgentSDK:
             async with asyncio.timeout(call.timeout_sec):
                 await gate.acquire()
                 _, data = await state.execute(gate)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             status, error = "timed_out", {"code": "timeout", "message": "Invocation deadline exceeded"}
         except asyncio.CancelledError:
             status, error = "cancelled", {"code": "cancelled", "message": "Invocation cancelled"}

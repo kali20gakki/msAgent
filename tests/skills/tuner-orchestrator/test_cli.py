@@ -1200,3 +1200,111 @@ def test_follow_self_launch_stops_when_child_process_exits() -> None:
     frame = ProgressSnapshot(run_dir="/tmp/run", stopped="")
     assert tuner_cli._follow_should_stop_observing(frame, _ExitedChild()) is True
     assert tuner_cli._follow_should_stop_observing(frame, _LiveChild()) is False
+
+
+def test_follow_waits_for_child_even_after_close() -> None:
+    from msagent.tuner_orchestrator.monitor import ProgressSnapshot
+
+    class LiveChild:
+        def poll(self):
+            return None
+
+    assert not tuner_cli._follow_should_stop_observing(
+        ProgressSnapshot(stopped="stop_exhausted"), LiveChild())
+
+
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_follow_launch_uses_requested_directory_and_propagates_exit(
+    tmp_path, monkeypatch, exit_code,
+) -> None:
+    import signal
+    import subprocess
+
+    from msagent.tuner_orchestrator import monitor_render
+    from msagent.tuner_orchestrator.monitor import ProgressSnapshot, RunMonitor
+
+    run_dir = tmp_path / "new-run"
+    captured = {}
+
+    class Child:
+        def poll(self):
+            return exit_code
+
+        def wait(self):
+            return exit_code
+
+    class View:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def update(self, frame):
+            captured["updates"] = captured.get("updates", 0) + 1
+
+    def spawn(argv, **kwargs):
+        captured.update(argv=argv, **kwargs)
+        return Child()
+
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    monkeypatch.setattr(monitor_render, "live", lambda: (None, View()))
+    monkeypatch.setattr(RunMonitor, "poll", lambda self: ProgressSnapshot())
+    previous = signal.getsignal(signal.SIGINT)
+    code = dispatch(["tuner", "follow", str(run_dir), "--", "--model", "demo",
+                     "--agent-max-turns", "40", "--skip-domains", "serving", "--json"])
+    assert code == exit_code
+    argv = captured["argv"]
+    assert Path(argv[1]).name == "run.py"
+    assert Path(argv[1]).is_file()
+    assert argv[argv.index("--run-dir") + 1] == str(run_dir.resolve())
+    assert "--json" in argv
+    assert argv[argv.index("--skip-domains") + 1] == "serving"
+    assert captured["cwd"] == Path.cwd()
+    assert captured["env"]["PYTHONIOENCODING"] == "utf-8"
+    assert not run_dir.exists()  # observer/log do not pre-populate child's directory
+    assert run_dir.with_name("new-run.follow.log").is_file()
+    assert captured["updates"] == 2
+    assert signal.getsignal(signal.SIGINT) == previous
+
+
+def test_follow_observe_existing_run_does_not_spawn(tmp_path, monkeypatch) -> None:
+    import subprocess
+
+    run_dir = seed_run(tmp_path)
+    store = StateStore(run_dir, run_dir.name)
+    store.append_event("run_stopped", {"reason": "stop_exhausted"})
+    store.close()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("observe-only must not launch a process")
+
+    monkeypatch.setattr(subprocess, "Popen", unexpected)
+    # Real rendering and monitor reading, including the completed state.
+    assert dispatch(["tuner", "follow", "--observe-only", str(run_dir)]) == 0
+
+
+@pytest.mark.parametrize("extra", [
+    ["--run-dir", "some-other-run"], ["--detach"], ["--dry-run"],
+])
+def test_follow_rejects_conflicting_child_mode(tmp_path, monkeypatch, extra) -> None:
+    import subprocess
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid follow arguments must not launch a child")
+
+    monkeypatch.setattr(subprocess, "Popen", unexpected)
+    assert dispatch(["tuner", "follow", str(tmp_path / "run"), "--",
+                     "--model", "demo", *extra]) == 2
+
+
+def test_follow_rejects_existing_run_for_self_launch(tmp_path, monkeypatch) -> None:
+    import subprocess
+
+    run_dir = seed_run(tmp_path)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("existing state must not be overwritten")
+
+    monkeypatch.setattr(subprocess, "Popen", unexpected)
+    assert dispatch(["tuner", "follow", str(run_dir), "--", "--model", "demo"]) == 1
