@@ -31,9 +31,11 @@ kernel agent 的角色配置与提示词随包分发（`src/domain_agents/kernel
 
 ## Skills
 
-随包分发的领域知识包在 `skills/`（operator / tuner / accuracy / profiler /
-basic / benchmark 等类目），kernel agent 经角色配置按选择器装载；清单见
-[skills/README](skills/README.md)。
+技能随包分发：**共享池**（tuner／accuracy／profiler／basic／benchmark）在
+`src/domain_agents/common/skills/`，**kernel 专属的 operator 类目**在
+`src/domain_agents/kernel/skills/`，人面 **/tuner 监控壳**在
+`src/tuner/skills/`；角色按 `agent-sdk.yaml` 选择器装载，清单见
+[skills/README](src/domain_agents/common/skills/README.md)。
 
 ## 安全
 

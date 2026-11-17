@@ -103,8 +103,9 @@ class SkillFactory:
     def get_default_skills_dir() -> Path:
         """技能包数据根＝本包目录（其子目录即类目：operator/tuner/…）。
 
-        技能随包分发（wheel 的 packages 含本包），故检出树与安装体走同一条
-        importlib 解析路——不再有「检出树优先/wheel 拷贝位兜底」两套位置。
+        本包持有共享技能池（tuner/accuracy/profiler/basic/benchmark）；
+        kernel 专属的 operator 类目在 ``domain_agents.kernel/skills/``、
+        人面监控壳在 ``tuner/skills/monitor``——各自经包锚定解析，不经本根。
         """
         from importlib.resources import files
 

@@ -66,7 +66,7 @@ only-include = [
 [tool.ruff]
 # 技能包是随包分发的数据面（agent 会话里执行的领域脚本），非产品代码——
 # 历史上根目录 skills/ 就不在 lint 面，迁移后维持同口径
-extend-exclude = ["src/domain_agents/common/skills"]
+extend-exclude = ["src/domain_agents/common/skills", "src/domain_agents/kernel/skills", "src/tuner/skills"]
 
 [dependency-groups]
 dev = [

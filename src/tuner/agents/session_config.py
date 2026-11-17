@@ -6,7 +6,6 @@ import logging
 import shutil
 from pathlib import Path
 
-from domain_agents.common.skills.factory import SkillFactory
 
 __all__ = ["materialize_monitor_skill"]
 
@@ -18,11 +17,13 @@ _MONITOR_SKILL_NAME = "tuner"
 def _packs_root() -> Path | None:
     """出：skill 包根目录；解析不出为 None（skill 面整体缺席，不致命）。
 
-    与 :meth:`SkillFactory.get_default_skills_dir` 同源＝包内数据根（技能随
-    ``domain_agents.common.skills`` 包分发，检出树与安装体同一条解析路）
-    ——本模块不复制解析规则，两份必漂移，而漂移的那份一定是没人维护的那份。
+    监控壳是编排器的人面资产（零 agent 选择器消费），随 ``tuner`` 包分发
+    （检出树与安装体同一条 importlib 解析路）——不复制解析规则，两份必
+    漂移，而漂移的那份一定是没人维护的那份。
     """
-    root = SkillFactory.get_default_skills_dir()
+    from importlib.resources import files
+
+    root = Path(str(files("tuner"))) / "skills"
     return root if root.is_dir() else None
 
 

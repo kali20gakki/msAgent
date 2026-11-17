@@ -16,8 +16,8 @@ def evaluate(context, plan, summary):
     else:
         from importlib.resources import files
 
-        script = Path(str(files("domain_agents.common.skills"))) / (
-            "operator/ops-performance-tuning/scripts/stop_condition_eval.py"
+        script = Path(str(files("domain_agents.kernel"))) / (
+            "skills/operator/ops-performance-tuning/scripts/stop_condition_eval.py"
         )
     if not script.is_file():
         raise ContractError("standalone stop evaluator is missing; deploy its skill and provide stop_evaluator_file")

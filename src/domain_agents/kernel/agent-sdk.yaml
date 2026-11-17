@@ -5,7 +5,7 @@ backend: claude
 backends:
   claude: {}
 skill_roots:
-  operator: package:domain_agents.common.skills/operator
+  operator: package:domain_agents.kernel/skills/operator
   tuner: package:domain_agents.common.skills/tuner
   accuracy: package:domain_agents.common.skills/accuracy
   profiler: package:domain_agents.common.skills/profiler

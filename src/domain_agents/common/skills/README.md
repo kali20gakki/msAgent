@@ -1,5 +1,11 @@
 # Mindstudio Agent Skills
 
+> **位置说明**：本目录是**共享技能池**（tuner／accuracy／profiler／basic／
+> benchmark 五类目）。kernel 专属的 **operator** 类目在
+> `domain_agents/kernel/skills/`（算子归因调优的家伙什）；人面 **monitor**
+> 监控壳在 `tuner/skills/`。技能与角色的绑定在 `agent-sdk.yaml` 的选择器，
+> 不在目录位置。
+
 ## 1. Skill 规范
 
 本仓库遵循 Agent Skills 的通用约定，目标是保证技能在不同 agent 间可复用、可迁移、可互操作。
