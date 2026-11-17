@@ -22,8 +22,8 @@
 import sys
 from pathlib import Path
 
-src_path = Path(__file__).parent / "src"
-sys.path.insert(0, str(src_path))
+# 本文件已在 src/ 内——把它自身所在目录挂上 sys.path 即可
+sys.path.insert(0, str(Path(__file__).parent))
 
 
 def main() -> None:

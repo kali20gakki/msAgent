@@ -20,7 +20,7 @@
 
 - `entry` 是审计用标识；`invocation` 是子进程参数模板。必须带 `{brief}`，可选 `{run_root}` 和 `{python}`；不要把某台机器的解释器或配置文件绝对路径写进登记表。
 - 已开放的可选槽位按 `serving → quant → hyperparam` 执行。`kernel` 是必备的外部 agent 槽位，不在这条可选链内。当前登记表已有 `kernel` 和确定性 serving 参考桩；若新增域，请为该域提供可安装的 Python 模块、角色配置和测试。`framework` 尚未开放，不能仅靠增加条目启用。
-- 启动时默认调用全部已登记域；用 `python run.py tuner ... --skip-domains ...` 跳过可选域，不能跳过 kernel。跳过名单随 run 保存，恢复时沿用。旧 `domain_plugins.json` 不参与运行时装载；保留盘上老文件，不必删除。
+- 启动时默认调用全部已登记域；用 `python src/run.py tuner ... --skip-domains ...` 跳过可选域，不能跳过 kernel。跳过名单随 run 保存，恢复时沿用。旧 `domain_plugins.json` 不参与运行时装载；保留盘上老文件，不必删除。
 - 所有 agent 都是**租借型**，不再登记 `form` 或 `impl`。brief 带卡、端口和租期；agent 在租期内自行实验，并在交卷前释放占用。正结果只交**恰一支完整配置快照**，负结果可不交提案。
 
 现役 kernel 条目通过 `kernel_agent_entry.py` 启动，**不需要任何环境变量**：角色配置与提示词随 kernel 包分发（`src/domain_agents/kernel/agent-sdk.yaml`），缺省直接用包内那份；editable 安装时解析到检出树那份，所以机器上对该文件做的部署面改动（如换 model）自动生效。要换 profile 才用覆盖口：`--config` 显式值 > `TUNER_KERNEL_AGENT_CONFIG` 环境变量 > 随包那份。`sdk_entry.py` 型域 agent 同一套解析序（覆盖口是 `TUNER_DOMAIN_AGENT_CONFIG`），登记表 `invocation` 写 `{python} -m tuner.domains.sdk_entry --role <角色> {brief}` 即可，表内不得出现机器绝对路径。

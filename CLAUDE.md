@@ -1,12 +1,12 @@
 # CLAUDE.md — msagent tuner 优化流程与修问题操作依据
 
-> **现役入口与历史边界（2026-11-16）**：本次独立化重构后，入口是 `python run.py tuner …`，安装包不提供 `msagent` 命令。现役流程为 PRELUDE（INIT/PREFLIGHT/BASELINE/PROFILE）→外部租借型 KERNEL agent→可选域 agent→CLOSE；旧 analyst/operator 意图通道和七阶段算子流程已删除。本文 §2、§5–§7 的旧算子操作及旧命令案例是**历史取证记录，不是新 run 操作指南**；不要用新代码续跑旧相位 run，也不要手动清理任何老 run。现役命令见 `docs/tuner/tuner_cli_reference.md`，接入方式见 `docs/tuner/domain_plugin_guide.md`。部署依旧遵守“装→验→起”分开、mid-run 不装机。
+> **现役入口与历史边界（2026-11-16）**：本次独立化重构后，入口是 `python src/run.py tuner …`，安装包不提供 `msagent` 命令。现役流程为 PRELUDE（INIT/PREFLIGHT/BASELINE/PROFILE）→外部租借型 KERNEL agent→可选域 agent→CLOSE；旧 analyst/operator 意图通道和七阶段算子流程已删除。本文 §2、§5–§7 的旧算子操作及旧命令案例是**历史取证记录，不是新 run 操作指南**；不要用新代码续跑旧相位 run，也不要手动清理任何老 run。现役命令见 `docs/tuner/tuner_cli_reference.md`，接入方式见 `docs/tuner/domain_plugin_guide.md`。部署依旧遵守“装→验→起”分开、mid-run 不装机。
 
 > 本档由 2026-10~11 调优弧（0.5B / 27B / 30B，含 27B 复选 run#2 与生效门刀全程）实证经验固化，供后续会话跑优化流程、修问题、验证与恢复时作决策依据。结合 git log 与 run_dir 现场使用；与 `~/.claude` 记忆体系互补，本档以自足为先。
 
 ## 0. 一分钟定位
 
-- 本仓的现役调优编排器在 `src/tuner/`，Python 入口为 `python run.py tuner …`；历史上曾包含昇腾 NPU Agent 工作台与 `msagent` 命令，均不是现役入口。
+- 本仓的现役调优编排器在 `src/tuner/`，Python 入口为 `python src/run.py tuner …`；历史上曾包含昇腾 NPU Agent 工作台与 `msagent` 命令，均不是现役入口。
 - 优化 run 一律在远端 NPU 机的 docker 容器内跑；本机（Windows）只写码、取证、协调。**取证真源在远端盘上，不在任何会话的转述里**。
 - 现役码面：`tuner-orchestration` 分支；刀面 commit 对号见 §7。其他长命分支：`feat/tuner`（他家线，合并面见 §7 末）、`master`。
 

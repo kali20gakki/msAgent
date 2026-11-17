@@ -11,10 +11,10 @@ tick 循环＋相位机驱动「环境检查 / 版本快照 / 量具口径冻结
 
 ```bash
 # 仓库根执行（不提供独立可执行命令；装好的环境同样经 Python 调起）
-python run.py tuner run --model <模型名> --config <e2e_config.yaml> --detach
-python run.py tuner status <run_dir> --json      # 状态与最新事件序号
-python run.py tuner follow <run_dir> --observe-only   # 实时看板
-python run.py tuner events <run_dir> --since <序号>   # 事件流游标续看
+python src/run.py tuner run --model <模型名> --config <e2e_config.yaml> --detach
+python src/run.py tuner status <run_dir> --json      # 状态与最新事件序号
+python src/run.py tuner follow <run_dir> --observe-only   # 实时看板
+python src/run.py tuner events <run_dir> --since <序号>   # 事件流游标续看
 ```
 
 装好的环境（非仓内检出）用 `python -m tuner …`，动词一致。

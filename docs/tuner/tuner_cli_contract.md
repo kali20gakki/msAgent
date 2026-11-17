@@ -1,6 +1,6 @@
 # tuner Python 命令契约
 
-本档面向外部脚本和监控工具。入口两形态：仓库根 `python run.py tuner <动词> …`（裸检出引导器）／装好环境 `python -m tuner <动词> …`；安装包不提供独立可执行命令。参数说明见 [命令参考](tuner_cli_reference.md)。域 agent 的文件接口见 [I/O 规约](domain_agent_io_contract.md)。
+本档面向外部脚本和监控工具。入口两形态：仓库根 `python src/run.py tuner <动词> …`（裸检出引导器）／装好环境 `python -m tuner <动词> …`；安装包不提供独立可执行命令。参数说明见 [命令参考](tuner_cli_reference.md)。域 agent 的文件接口见 [I/O 规约](domain_agent_io_contract.md)。
 
 ## 命令清单
 
@@ -34,11 +34,11 @@
 5. 接入配置在代码登记表 `BUILTIN_AGENTS`，不是 run 目录的 `domain_plugins.json`；不得靠改旧 JSON 文件决定哪个 agent 运行。
 
 ```bash
-python run.py tuner code-id --expect E_PRIME_REPROFILE --json
-python run.py tuner run --model Qwen3-30B-A3B --runs-root /data1/xm/orch-smoke --detach --json
-python run.py tuner status <run_dir> --json
-python run.py tuner events <run_dir> --since 0 --limit 50 --json
-python run.py tuner report <run_dir> --json
+python src/run.py tuner code-id --expect E_PRIME_REPROFILE --json
+python src/run.py tuner run --model Qwen3-30B-A3B --runs-root /data1/xm/orch-smoke --detach --json
+python src/run.py tuner status <run_dir> --json
+python src/run.py tuner events <run_dir> --since 0 --limit 50 --json
+python src/run.py tuner report <run_dir> --json
 ```
 
 命令或 JSON 形状变更时，同时修改本档、参考篇和对应测试；不能只改其中一面。

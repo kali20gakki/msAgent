@@ -1,6 +1,6 @@
 # tuner 命令参考（现役版）
 
-在仓库根目录用 `python run.py tuner <动词> …` 调用；装好的环境用 `python -m tuner <动词> …`，动词一致。安装包不提供独立可执行命令。退出码通常是 0＝成功或正常停泊，1＝失败或阻塞，2＝参数错误；具体输出以命令结果为准。`<run_dir>` 是一次任务的记录目录，不要指向别的 run。
+在仓库根目录用 `python src/run.py tuner <动词> …` 调用；装好的环境用 `python -m tuner <动词> …`，动词一致。安装包不提供独立可执行命令。退出码通常是 0＝成功或正常停泊，1＝失败或阻塞，2＝参数错误；具体输出以命令结果为准。`<run_dir>` 是一次任务的记录目录，不要指向别的 run。
 
 ## 现役命令
 
@@ -22,9 +22,9 @@
 ## 创建和恢复
 
 ```bash
-python run.py tuner run --model Qwen3-30B-A3B --config e2e_config.yaml \
+python src/run.py tuner run --model Qwen3-30B-A3B --config e2e_config.yaml \
   --runs-root /data1/xm/orch-smoke --detach --json
-python run.py tuner resume <run_dir> --unblock --detach --json
+python src/run.py tuner resume <run_dir> --unblock --detach --json
 ```
 
 `run` 必须给 `--model`。`--run-dir` 指定目录；不指定时在 `--runs-root` 下生成（默认当前目录）。非空目录拒绝创建，已有任务用 `resume`。可选参数：`--config`（默认 `e2e_config.yaml`）、`--goal`（默认 5.0）、`--dataset`、`--npu-devices`、`--port`、`--budget-minutes`（默认不设）、`--max-rounds`（默认不设）、`--max-ticks`（默认 1000）、`--agent-max-turns`（外部 kernel agent 单次预算）、`--json`。
@@ -36,14 +36,14 @@ python run.py tuner resume <run_dir> --unblock --detach --json
 ## 查询与报告
 
 ```bash
-python run.py tuner code-id --expect 'E_PRIME_REPROFILE' --json
-python run.py tuner status <run_dir> --json
-python run.py tuner events <run_dir> --since 540 --limit 50 --json
-python run.py tuner events <run_dir> --type phase_decision --follow
-python run.py tuner follow <run_dir> --observe-only
+python src/run.py tuner code-id --expect 'E_PRIME_REPROFILE' --json
+python src/run.py tuner status <run_dir> --json
+python src/run.py tuner events <run_dir> --since 540 --limit 50 --json
+python src/run.py tuner events <run_dir> --type phase_decision --follow
+python src/run.py tuner follow <run_dir> --observe-only
 
 # 自起模式：这个命令自己拉起子进程跑 run；Ctrl-C 会把 run 优雅停住
-python run.py tuner follow <run_dir> -- --model X --config e2e_config.yaml
+python src/run.py tuner follow <run_dir> -- --model X --config e2e_config.yaml
 ```
 
 | 参数 | 必选？ | 说明 |
@@ -73,8 +73,8 @@ Agent output 单独展示最近 5 条 Agent 文字，包括过程说明、子角
 轮次按主角色 AssistantMessage 计数，显示已完成轮次/预算；子角色活动单独归属到对应角色。
 
 ```bash
-python run.py tuner report <run_dir> [--round 2] [--json]
-python run.py tuner replay <run_dir> --json
+python src/run.py tuner report <run_dir> [--round 2] [--json]
+python src/run.py tuner replay <run_dir> --json
 ```
 
 `events --since` 只返回序号大于给定值的事件，配合 `status` 里的最新序号作书签；`--type` 过滤类型，`--limit` 默认 1000。`--follow` 不会自行结束，程序轮询不要用。`follow --observe-only` 只观察；自起模式为 `follow <run_dir> -- --model X ...`，`--` 后透传给 `run`。`report` 默认优先终报，否则最新轮；尚无报告返回 1。`code-id` 是唯一无需 run 目录的命令，`--expect` 可重复以核实安装体。
@@ -84,8 +84,8 @@ python run.py tuner replay <run_dir> --json
 ## 暂停与停止
 
 ```bash
-python run.py tuner pause <run_dir> --json
-python run.py tuner stop <run_dir> --grace 10 --json
+python src/run.py tuner pause <run_dir> --json
+python src/run.py tuner stop <run_dir> --grace 10 --json
 ```
 
 `pause` 等当前 tick 结束；`stop` 请求立即结束，POSIX 系统会先等 `--grace` 秒再强制终止。正在执行的工作可能被截断，恢复时由编排器对账。没有活进程时命令会报告失败。

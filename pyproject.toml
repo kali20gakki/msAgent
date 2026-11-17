@@ -42,26 +42,11 @@ markers = [
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+# 无 wheel/sdist 分发（用户裁 11-17：无 pip install 消费者，分发＝git 分支本身）。
+# 本配置只服务 editable 安装：pip/uv install -e . 经 hatchling 构建可编辑轮，
+# 需要显式 packages（工程名与顶层包名不同名，hatchling 的 src 布局自动探测对不上）。
 [tool.hatch.build.targets.wheel]
 packages = ["src/tuner", "src/domain_agents"]
-force-include = { "src/tuner/py.typed" = "tuner/py.typed", "src/domain_agents/py.typed" = "domain_agents/py.typed" }
-
-[tool.hatch.build.targets.wheel.hooks.custom]
-
-[tool.hatch.build.targets.sdist]
-only-include = [
-    ".python-version",
-    "README.md",
-    "hatch_build.py",
-    "pyproject.toml",
-    "run.py",
-    "scripts",
-    "src",
-    "tests",
-    "uv.lock",
-]
-
-[tool.hatch.build.targets.sdist.hooks.custom]
 
 [tool.ruff]
 # 技能包是随包分发的数据面（agent 会话里执行的领域脚本），非产品代码——

@@ -1033,7 +1033,7 @@ def _follow(args: argparse.Namespace) -> int:
             console.print_error("follow 自启动模式不支持 --detach 或 --dry-run")
             return 2
         run_args = _run_child_argv(child_args, run_dir)[2:]
-        script = _launcher_root() / "run.py"
+        script = _launcher_root() / "src" / "run.py"
         argv = (
             [sys.executable, str(script), "tuner", "run", *run_args]
             if script.is_file()
@@ -1099,7 +1099,7 @@ def _follow(args: argparse.Namespace) -> int:
 
 
 def _launcher_root() -> Path:
-    """出：run.py 薄壳所在的仓根（源码树面）。"""
+    """出：仓根（源码树面；入口薄壳在 src/run.py）。"""
     return Path(__file__).resolve().parents[2]
 
 
