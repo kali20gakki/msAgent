@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import msagent
-from msagent.skills.factory import SkillFactory
+import tuner
+from domain_agents.common.skills.factory import SkillFactory
 
 # 冻结的旧实现与本测试同目录（差分基准，永不修改）。
 LEGACY_SCRIPT = Path(__file__).parent / "legacy_eval.py"
@@ -151,7 +151,7 @@ def _subprocess_env() -> dict[str, str]:
     壳子只需要 msagent 可导入，别无依赖，故这里给一条干净的最小值。
     """
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(Path(msagent.__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = str(Path(tuner.__file__).resolve().parent.parent)
     # 同理屏蔽 IDE 的其余注入点：这些都会让子进程加载 IDE 的 stdout 包装。
     for noisy in ("PYCHARM_HOSTED", "PYDEVD_LOAD_VALUES_ASYNC", "PYTEST_CURRENT_TEST"):
         env.pop(noisy, None)

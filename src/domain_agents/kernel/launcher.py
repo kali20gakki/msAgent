@@ -1,0 +1,105 @@
+"""Explicit standalone SDK invocation; never registered with the old Coordinator."""
+
+from __future__ import annotations
+
+import json
+
+from .artifacts import inspect_output
+from .context import KernelContext
+from .contracts import ContractError, atomic_json, read_json
+from .delivery import negative_result
+
+
+async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=None, review=None, sdk=None):
+    """Call a configured role, enforce shared budgets, and validate its delivery.
+
+    A leased caller supplies an async cleanup(context) that stops and waits for
+    resources it owns. No host/port/process guessing is performed by this library.
+    """
+    from domain_agents.common.agent_sdk import AgentSDK
+
+    context = KernelContext.load(brief_path, run_root)
+    if context.brief["resource_grant"] is not None and cleanup is None:
+        raise ContractError("leased standalone invocation requires a resource cleanup callback")
+    context.start()  # Includes model time, not only the first local test command.
+    frozen = json.dumps(context.brief, ensure_ascii=False, allow_nan=False)
+    result = None
+    owned = sdk is None
+    try:
+        if sdk is None:
+            sdk = AgentSDK(config_path=config_path, max_depth=0, max_calls=1)
+        result = await sdk.run_role(
+            "kernel", prompt=f"冻结输入文件：{brief_path}\nrun_root：{context.run_root}\n{frozen}",
+            workspace=context.workspace, run_dir=run_dir, run_id=context.brief["run_id"],
+            timeout_sec=context.remaining(), max_turns=context.brief["process"]["budget"]["max_turns"],
+        )
+    finally:
+        try:
+            if cleanup is not None:
+                await cleanup(context)
+        finally:
+            if owned and sdk is not None:
+                await sdk.aclose()
+    if read_json(brief_path) != context.brief:
+        raise ContractError("frozen brief was changed during invocation")
+    if result.status != "completed":
+        if (
+            result.error
+            and result.error.get("code") == "error_max_turns"
+            and not context.result_path.exists()
+        ):
+            # SDK 硬截断在模型自己落卷之前——不落账会被 collect 当成进程崩溃
+            # 处理，3 次就触发熔断且不留任何可读产物（B29 真机实锤：一天烧两
+            # 机合计 5 次，其中一次烧掉 $50.66 API 费用、账面空白）。host 侧
+            # 兜底走契约已有的 exhausted 出口（不能用 partial——schema 要求
+            # proposals 非空才能报 partial，而这里压根没有真实产出；
+            # negative_result() 本身也只收 needs_input/exhausted/failed，
+            # 三者都不是"还有料、retry 有意义"的语义——这是契约词表的缺口，
+            # 不是选错枚举值，候用户裁是否要开一个新状态）。
+            max_turns = context.brief["process"]["budget"]["max_turns"]
+            turns_used = result.usage.get("num_turns")
+            if type(turns_used) is not int or turns_used < 0:
+                turns_used = max_turns
+            exhausted = negative_result(
+                context, status="exhausted",
+                detail=f"轮数耗尽（max_turns={max_turns}）前未交付任何结构化结果——host 侧兜底落账",
+                turns_used=turns_used, runtime="launcher:max_turns_exhausted",
+                budget_exhausted=True,
+            )
+            atomic_json(context.evidence / "invocation_receipt.json", {
+                "invocation_id": result.invocation_id, "turns_used": turns_used,
+                "sdk_status": result.status, "delivery_check": inspect_output(context, exhausted),
+                "reported_turns_used": exhausted["provenance"]["timing"]["turns_used"],
+                "independent_review": None,
+                "framework_accepted": False,
+            })
+            return result
+        raise ContractError(f"SDK invocation did not complete: {result.status}; {result.error}")
+    if result.data != read_json(context.result_path):
+        raise ContractError("SDK data differs from the delivered result file")
+    check = inspect_output(context, result.data)
+    if not check["contract_validated"]:
+        raise ContractError(f"invalid domain delivery: {check}")
+    turns = result.usage.get("num_turns")
+    if type(turns) is not int or turns < 0:
+        raise ContractError("runtime did not provide a valid actual turn count")
+    if turns > context.brief["process"]["budget"]["max_turns"]:
+        raise ContractError("runtime exceeded the turn budget")
+    review_result = None
+    if result.data["status"] in {"completed", "partial"}:
+        if review is None:
+            raise ContractError("positive delivery requires an independent review callback")
+        # Only the delivery/evidence goes to the reviewer, never the model transcript.
+        review_result = await review(context, result.data, check)
+        if not isinstance(review_result, dict) or review_result.get("verdict") != "approve":
+            raise ContractError(f"independent review did not approve delivery: {review_result}")
+    # Actual final usage is unavailable to a model before its own final reply.
+    # Keep the model/file mirror immutable and record host accounting separately.
+    atomic_json(context.evidence / "invocation_receipt.json", {
+        "invocation_id": result.invocation_id, "turns_used": turns,
+        "sdk_status": result.status, "delivery_check": check,
+        "reported_turns_used": result.data["provenance"]["timing"]["turns_used"],
+        "independent_review": review_result,
+        "framework_accepted": False,
+    })
+    return result

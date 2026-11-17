@@ -15,7 +15,7 @@ import yaml
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from msagent.agent_sdk import AgentSDK, ToolRegistry
+from domain_agents.common.agent_sdk import AgentSDK, ToolRegistry
 
 
 def load_settings_env(path: Path | None):

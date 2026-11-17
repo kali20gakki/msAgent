@@ -60,7 +60,7 @@ SDK以原生Skill插件显式装载本角色的技能，名称为 `role-skills:<
 - 区分任务开始基线、上一已验证best、本轮工作版本；每轮保存最小diff、必要新增文件、失败日志、测量结果和保留/淘汰理由。
 - 有新建/删除/编译产物时必须记完整名单与归属；不要 `git reset --hard`、`git clean` 或整树checkout抹掉用户改动。恢复只能作用本次所有且内容一致的文件或隔离副本。
 - 性能基线之前先过工程正确性；基线、candidate用同shape/dtype/参考/量具。读数与源码、编译产物/加载实现指纹绑定，测量后再改码则旧证据失效。
-- 本地支持库可用时按 `python -m msagent.kernel_agent --brief <路径> --run-root <根>` 调validate-input/prepare/test/pack/deliver/negative-result/validate-output。它们是CLI子命令，不是SDK工具。仅在kernel_context明确提供且满足其限制时使用；不能要求所有真实工程必须适配原型的“已有文件全部枚举”。
+- 本地支持库可用时按 `python -m domain_agents.kernel --brief <路径> --run-root <根>` 调validate-input/prepare/test/pack/deliver/negative-result/validate-output。它们是CLI子命令，不是SDK工具。仅在kernel_context明确提供且满足其限制时使用；不能要求所有真实工程必须适配原型的“已有文件全部枚举”。
 
 ## 5. 分析与优化循环
 

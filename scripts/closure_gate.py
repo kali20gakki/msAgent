@@ -8,16 +8,16 @@
 提示并显式标 MANUAL。退出码 0＝全过，1＝有门红（CI 可用）。
 
 - 门 ① 全量回归：``pytest tests``。族外零新增＝
-  失败集合必须落在**已知预存失败集**内（tests/ut/core/test_storage_layout.py
+  失败集合必须落在**已知预存失败集**内（tests/tuner/core/test_storage_layout.py
   的 4 恒败＋1 摆动，11-11 S0 收口期全量跑＋单文件跑双源逐名定谳）。唯一
   例外＝语料在场性 canary 的**自拆式豁免**：库内确无 active 语料时豁免其红
   （那是门②的管辖面）；语料入库后豁免自动失效，canary 再红＝真事故。
-- 门 ② characterization：``pytest tests/characterization``。**语料在场性是
+- 门 ② characterization：``pytest tests/tuner/characterization``。**语料在场性是
   门的一部分**——登记表 active 语料为 0 时红（空语料的绿毫无意义），语料
   入库（S0-1）后此门才可能绿。
-- 门 ③ 伪件全弧冒烟：``pytest tests/skills/tuner-orchestrator/test_full_arc_
-  smoke.py``（⑥e 双级判弃→换候选→新轮 / AT-4 禁令自环 / 回退继续宏周期）。
-- 门 ④ 迁移链全 fixture：``pytest tests/migration``（S0＝恒等链零写副作用；
+- 门 ③ 全链冒烟：``pytest tests/tuner/test_domain_reference_plugin.py``
+  （参考插件真子进程全弧；旧 test_full_arc_smoke 已随七阶段删除，d8e9dc0 起本门一度指向空路径）。（⑥e 双级判弃→换候选→新轮 / AT-4 禁令自环 / 回退继续宏周期）。
+- 门 ④ 迁移链全 fixture：``pytest tests/tuner/migration``（S0＝恒等链零写副作用；
   真实迁移落位后逐 fixture 断言游标/轮次/history/产物指针不变式）。
 - 门 ⑤ 旧路径零 diff 或声明变化面：生产树（src/）改动集必须 ⊆ 本阶段声明
   的触碰清单（--prod-touches，缺省=S0 的两张件）。声明清单外的生产改动＝
@@ -42,18 +42,18 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # 面）＋1 摆动（并发初始化 os.replace 的 WinError 5 竞态，家族败数 4↔5 随
 # 它走）。
 KNOWN_PRESET_FAILURES = {
-    "tests/ut/core/test_storage_layout.py::test_legacy_error_requires_removing_the_whole_directory",
-    "tests/ut/core/test_storage_layout.py::test_rejects_mixed_layout_without_writing",
-    "tests/ut/core/test_storage_layout.py::test_mixed_layout_warning_lists_all_legacy_entries_and_user_skills_risk",
-    "tests/ut/core/test_storage_layout.py::test_rejects_symlink_for_managed_directory",
-    "tests/ut/core/test_storage_layout.py::test_concurrent_initialization_produces_complete_metadata",
+    "tests/tuner/core/test_storage_layout.py::test_legacy_error_requires_removing_the_whole_directory",
+    "tests/tuner/core/test_storage_layout.py::test_rejects_mixed_layout_without_writing",
+    "tests/tuner/core/test_storage_layout.py::test_mixed_layout_warning_lists_all_legacy_entries_and_user_skills_risk",
+    "tests/tuner/core/test_storage_layout.py::test_rejects_symlink_for_managed_directory",
+    "tests/tuner/core/test_storage_layout.py::test_concurrent_initialization_produces_complete_metadata",
 }
 
 # 门 ⑤ 缺省触碰清单＝S0 的声明面（新基架模块＋store 探针钩，一行＋注释）。
 # 后续阶段收口时以 --prod-touches 传入本阶段自己的清单。
 DEFAULT_PROD_TOUCHES = (
-    "src/msagent/tuner_orchestrator/state/migration.py",
-    "src/msagent/tuner_orchestrator/state/store.py",
+    "src/tuner/state/migration.py",
+    "src/tuner/state/store.py",
 )
 
 
@@ -89,7 +89,7 @@ def _run_pytest(args: list[str]) -> tuple[int, list[str]]:
 # 信号）一起红。豁免**仅在语料库确无 active 语料时成立**（读登记面事实，不猜）；
 # 语料入库后豁免自动失效，canary 再红＝真事故（登记表坏了/语料被误删）。
 _CORPUS_CANARY = (
-    "tests/characterization/test_replay_characterization.py"
+    "tests/tuner/characterization/test_replay_characterization.py"
     "::test_corpus_registry_has_active_fixture"
 )
 
@@ -99,7 +99,7 @@ def _corpus_canary_exempt() -> bool:
 
     登记面读不了（import 失败/异常）一律**不豁免**——豁免面宁可少不可多。
     """
-    charz_dir = REPO_ROOT / "tests" / "characterization"
+    charz_dir = REPO_ROOT / "tests" / "tuner" / "characterization"
     sys.path.insert(0, str(charz_dir))
     try:
         import corpus_registry  # noqa: PLC0415
@@ -136,7 +136,7 @@ def _gate_full_regression() -> tuple[bool, str]:
 
 
 def _gate_characterization() -> tuple[bool, str]:
-    code, failures = _run_pytest(["tests/characterization"])
+    code, failures = _run_pytest(["tests/tuner/characterization"])
     if code == 0:
         return True, "characterization 全绿（含语料在场性＋结构不变式）"
     joined = "\n      ".join(failures[:10]) or f"pytest 退出码 {code}"
@@ -149,16 +149,16 @@ def _gate_characterization() -> tuple[bool, str]:
 
 def _gate_full_arc_smoke() -> tuple[bool, str]:
     code, failures = _run_pytest(
-        ["tests/skills/tuner-orchestrator/test_full_arc_smoke.py"]
+        ["tests/tuner/test_domain_reference_plugin.py"]
     )
     if code == 0:
-        return True, "伪件全弧冒烟绿（⑥e 换轮 / AT-4 禁令 / 回退宏周期）"
+        return True, "参考插件全链冒烟绿（注册→装配→真子进程→真收账验账）"
     joined = "\n      ".join(failures[:10]) or f"pytest 退出码 {code}"
     return False, "全弧冒烟有红（弧断了这里先红——安全网主信号）：\n      " + joined
 
 
 def _gate_migration() -> tuple[bool, str]:
-    code, failures = _run_pytest(["tests/migration"])
+    code, failures = _run_pytest(["tests/tuner/migration"])
     if code == 0:
         return True, "迁移链全 fixture 绿（含登记面↔盘面对账）"
     joined = "\n      ".join(failures[:10]) or f"pytest 退出码 {code}"
@@ -229,7 +229,7 @@ def main() -> int:
     gates.extend(
         [
             ("2-characterization（语料在场＋golden）", _gate_characterization()),
-            ("3-伪件全弧冒烟", _gate_full_arc_smoke()),
+            ("3-参考插件全链冒烟", _gate_full_arc_smoke()),
             ("4-迁移链全 fixture", _gate_migration()),
             (
                 "5-旧路径零 diff / 声明变化面",

@@ -1,6 +1,6 @@
 # Helix 接入 Agent SDK 的改造说明
 
-本文根据本机 `C:/Users/y30036935/.config/opencode` 中的 Helix 文件，以及本仓 `msagent.agent_sdk` 当前实现编写，核对日期为 2026-11-13。
+本文根据本机 `C:/Users/y30036935/.config/opencode` 中的 Helix 文件，以及本仓 `domain_agents.common.agent_sdk` 当前实现编写，核对日期为 2026-11-13。
 
 本文是接入方案，不代表迁移已经完成。本次只读取配置、提示词、Skill 和 MCP 代码，没有启动 MCP、Helix Job、模型请求或 NPU 任务，也没有修改原 OpenCode 安装。
 
@@ -122,7 +122,7 @@ C:/Users/y30036935/.config/opencode/helix-runtime/
 
 YAML 路径相对 `.tuner`：提示词写 `../tuner/integrations/helix/prompts/helix.md`，Skill 写 `../.claude/skills/helix-orchestrator`。SDK 不会自动读取 OpenCode 用户目录，部署后也不应依赖 Windows 用户目录中的绝对路径。
 
-该目录是目标部署方案。当前代码仍位于 `msagent.agent_sdk`，独立 `tuner` 包及上述接入文件尚未实现。
+该目录是目标部署方案。当前代码仍位于 `domain_agents.common.agent_sdk`，独立 `tuner` 包及上述接入文件尚未实现。
 
 ## 5. 必须进行的兼容改造
 
@@ -437,10 +437,10 @@ mcp_servers:
 当前仓库实现：
 
 - [统一配置说明](D:/Project/AI-Op/MsAgent/tuner-plugin/msagent/docs/agent-sdk.md)
-- [角色解析](D:/Project/AI-Op/MsAgent/tuner-plugin/msagent/src/msagent/agent_sdk/config.py)
-- [调用与委派](D:/Project/AI-Op/MsAgent/tuner-plugin/msagent/src/msagent/agent_sdk/sdk.py)
-- [Claude 工具和输出适配](D:/Project/AI-Op/MsAgent/tuner-plugin/msagent/src/msagent/agent_sdk/claude.py)
-- [Skill 物化](D:/Project/AI-Op/MsAgent/tuner-plugin/msagent/src/msagent/agent_sdk/skills.py)
-- [MCP 预检和连接](D:/Project/AI-Op/MsAgent/tuner-plugin/msagent/src/msagent/agent_sdk/mcp.py)
+- [角色解析](D:/Project/AI-Op/MsAgent/tuner-plugin/msagent/src/domain_agents/common/agent_sdk/config.py)
+- [调用与委派](D:/Project/AI-Op/MsAgent/tuner-plugin/msagent/src/domain_agents/common/agent_sdk/sdk.py)
+- [Claude 工具和输出适配](D:/Project/AI-Op/MsAgent/tuner-plugin/msagent/src/domain_agents/common/agent_sdk/claude.py)
+- [Skill 物化](D:/Project/AI-Op/MsAgent/tuner-plugin/msagent/src/domain_agents/common/agent_sdk/skills.py)
+- [MCP 预检和连接](D:/Project/AI-Op/MsAgent/tuner-plugin/msagent/src/domain_agents/common/agent_sdk/mcp.py)
 
 这些结论基于静态源码核对。当前 OpenCode 会话实际加载了哪些 MCP、网关是否支持 Claude 协议、Helix CLI 是否可运行、服务重启后的 Job 恢复行为，仍需在接入实施阶段验证。

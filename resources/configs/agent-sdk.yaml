@@ -1,16 +1,16 @@
-# yaml-language-server: $schema=../../src/msagent/agent_sdk/agent-sdk.schema.json
+# yaml-language-server: $schema=../../src/domain_agents/common/agent_sdk/agent-sdk.schema.json
 # Source profile; pass config_path explicitly. MCP commands must be installed.
 version: 1
 backend: claude
 backends:
   claude: {}
 skill_roots:
-  operator: ../../skills/operator
-  tuner: ../../skills/tuner
-  accuracy: ../../skills/accuracy
-  profiler: ../../skills/profiler
-  basic: ../../skills/basic
-  benchmark: ../../skills/benchmark
+  operator: package:domain_agents.common.skills/operator
+  tuner: package:domain_agents.common.skills/tuner
+  accuracy: package:domain_agents.common.skills/accuracy
+  profiler: package:domain_agents.common.skills/profiler
+  basic: package:domain_agents.common.skills/basic
+  benchmark: package:domain_agents.common.skills/benchmark
 mcp_servers:
   msprof-mcp:
     transport: stdio
@@ -19,7 +19,7 @@ mcp_servers:
   cannbot-skills:
     transport: stdio
     command: python
-    args: [-m, msagent.cannbot_mcp]
+    args: [-m, domain_agents.common.cannbot_mcp]
 roles:
   kernel:
     system_prompt:

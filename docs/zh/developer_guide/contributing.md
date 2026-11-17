@@ -166,7 +166,7 @@ PR 中建议说明：
 
 ### Skills 贡献
 
-Skills 是项目最重要的扩展面之一。仓库根目录 `skills/` 为内置 Skills 来源，构建 wheel 时会打包到 `resources/configs/default/skills/`。
+Skills 是项目最重要的扩展面之一。内置 Skills 随包分发（`src/domain_agents/common/skills/`，类目即子目录），与安装体同源解析。
 
 新增 Skill 的推荐步骤：
 

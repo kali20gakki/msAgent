@@ -1,0 +1,1066 @@
+"""handoff_brief.json 的 schema 校验（SB2-2：1111/1112 契约 §1——v1.2 词表门）。
+
+**定位**：脊柱递给外部域代理的**委任状**按本档校验。S1-5 的五组骨架按契约
+落点（「S1-5 按本 schema 往返钉死」）演进为 §1 完整形态——老五组四组原纪律
+迁入新表（fail-closed 身份、单一源、不重爬起步、度量主权）。
+
+**v1.2 增量**（1112 档，用户确认①-④）：
+
+* **多机拓扑全面入 schema**（④）：``identity.hardware`` 翻 ``nodes[]`` 形
+  （单机＝恰一项，旧 flat 键废弃）；``resource_grant`` 翻 ``nodes[]``＋
+  ``service_ports`` 逐节点；``workload.anchor_point`` 多机坐标。schema 全量
+  支持、**机器面按单机全弧先行分期**（开放点 10）。
+* **launch 段**（①）：``baseline_reference.launch``＝{argv, env, recipe_ref,
+  multi_node}——完整可复现起服面，argv 自冻结件解析（不再只给指针）。
+* **shared_evidence 收口**（五裁③）：``{"prior_artifacts": [...]}`` 封闭
+  键形——上一轮 subagent 输出的产物路径（首轮＝空数组）；脊柱自家
+  hotspots 经 read_only_paths 交付，不再混进先验段。
+
+**词表门（§4「顶层/嵌套未定义键一律拒」——dsl 词表门同族）**：顶层十五键
+（元信息七键＋八段）封闭；嵌套**结构键**同样封闭（identity.model／objective.
+constraints／process.budget……），表外加键＝契约变更、须过 schema 评审。一类
+面**有意开放**并照录于此：值映射面（serving_flags/env/metrics/bench_protocol/
+launch.argv/env 的键是旗标名/轴名/量具参数名/环境变量名——随配置与量具走，
+schema 不偏科）。
+
+**租借凭证**：``resource_grant`` 恒必填（所有 agent 均为租借型，自带实验
+闭环、租借期内自跑）——六键（nodes/service_ports/lease_window_s/ownership/
+release_terms/self_test）全在场。边界照录：``domain_agents.kernel`` 支持库
+另有一条 ``resource_grant=null`` 口径，表示「CPU 夹具自测、不声明 NPU 验证」
+（见 ``kernel_agent/testing.py`` 的 cpu_fixture 判据）；那条口径只在该库
+自己的离线契约内有效，脊柱生成的任务书永远带凭证，本校验器照脊柱口径收。
+
+**校验形态**：错误照 :class:`~tuner.state.schema.FieldError`
+返回（与 verdict/投影的 schema_errors 消费面同一种错误形态，代理可修后重交）。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from tuner.phases import model as pm
+from tuner.state.schema import FieldError
+
+__all__ = [
+    "BRIEF_SCHEMA_VERSION",
+    "BRIEF_TOP_LEVEL",
+    "validate_domain_brief",
+]
+
+# 契约版本词表门：本脊柱只认这一版（更版＝契约变更，须过 schema 评审）
+BRIEF_SCHEMA_VERSION = "1.3"
+
+# 顶层可选键（槽位化边界）：entry＝槽位调用形态（first/reloop）。域槽位
+# 的重入形态未落齐前缺席合法；KERNEL 槽位自入场即携带。
+_BRIEF_OPTIONAL_KEYS = frozenset({"entry"})
+_ENTRY_VALUES = frozenset({"first", "reloop"})
+
+# 顶层词表（§1 全量）：元信息七键＋八段。封闭——表外键拒收。
+BRIEF_TOP_LEVEL = (
+    # ── 元信息：对账与路由 ──
+    "schema_version",
+    "brief_id",
+    "run_id",
+    "domain",
+    "cycle",
+    "caller",
+    # ── 八段 ──
+    "identity",
+    "objective",
+    "workload",
+    "baseline_reference",
+    "measurement_protocol",
+    "resource_grant",
+    "shared_evidence",
+    "process",
+)
+
+# 嵌套结构键词表（§4 嵌套键一律拒——值映射面除外，见模块 docstring）
+_CYCLE_KEYS = frozenset({"macro_cycle", "round"})
+_MODEL_KEYS = frozenset({"name", "path", "dtype", "quantization", "parallelism"})
+_PARALLELISM_KEYS = frozenset({"tp", "ep", "pp"})
+_FRAMEWORK_KEYS = frozenset({"name", "versions"})
+_VERSION_KEYS = frozenset({"vllm", "vllm_ascend", "torch_npu", "cann"})
+_HARDWARE_KEYS = frozenset({"topology", "nodes", "interconnect"})
+_NODE_KEYS = frozenset(
+    {"host", "role", "npu", "cards", "memory_gb_per_card", "container"}
+)
+_INTERCONNECT_KEYS = frozenset({"type", "hccl"})
+_CONTAINER_KEYS = frozenset({"image", "name"})
+_OBJECTIVE_KEYS = frozenset({"user_goal", "maximize", "constraints"})
+_USER_GOAL_KEYS = frozenset({"metric", "op", "value", "declared"})
+_CONSTRAINTS_KEYS = frozenset(
+    {"golden_pass_required", "no_regression_axes", "forbidden_changes"}
+)
+_WORKLOAD_KEYS = frozenset({"isl", "osl", "conc", "dataset_ref", "anchor_point"})
+_BASELINE_REF_KEYS = frozenset(
+    {"effective_config", "metrics", "noise_band_pct", "artifacts_dir", "launch"}
+)
+_EFFECTIVE_KEYS = frozenset({"serving_flags", "env", "launch_recipe", "code_edits"})
+_LAUNCH_KEYS = frozenset({"argv", "env", "recipe_ref", "multi_node"})
+_MULTI_NODE_KEYS = frozenset({"mechanism", "workers"})
+_PROTOCOL_KEYS = frozenset(
+    {
+        "judge",
+        "scoring",
+        "warmup_runs",
+        "measure_runs",
+        "golden_check",
+        "bench_protocol",
+        "note",
+    }
+)
+_JUDGE_KEYS = frozenset({"metric", "op", "value"})
+_GRANT_KEYS = frozenset(
+    {
+        "nodes",
+        "service_ports",
+        "lease_window_s",
+        "ownership",
+        "release_terms",
+        "self_test",
+    }
+)
+_GRANT_NODE_KEYS = frozenset({"host", "cards"})
+_PROCESS_KEYS = frozenset(
+    {
+        "workspace_dir",
+        "scratch_dir",
+        "evidence_dir",
+        "result_path",
+        "read_only_paths",
+        "deadline_wall_clock_s",
+        "budget",
+        "prior_state",
+    }
+)
+_BUDGET_KEYS = frozenset({"max_turns"})
+_SHARED_EVIDENCE_KEYS = frozenset({"prior_artifacts"})
+
+
+def validate_domain_brief(data: Any, *, path: str) -> list[FieldError]:
+    """校验一份 handoff_brief（§1 十段）。
+
+    入：``data`` 解析后的 JSON 对象、``path`` 错误定位用相对路径。
+    出：字段错误列表（空＝合法）。所有顶层键必填、表外顶层/嵌套结构键拒收；
+    各段按段纪律校验。顶层缺段时段内校验不级联（一个根因一条错）。
+    """
+    errors: list[FieldError] = []
+    if not isinstance(data, dict):
+        return [
+            FieldError(
+                path, "<root>", f"应为 JSON 对象，实际为 {type(data).__name__}"
+            )
+        ]
+
+    for key in [
+        k for k in data if k not in BRIEF_TOP_LEVEL and k not in _BRIEF_OPTIONAL_KEYS
+    ]:
+        errors.append(
+            FieldError(
+                path,
+                key,
+                "不在 brief 顶层词表内（顶层加键是契约变更，先过 schema 评审）",
+            )
+        )
+    missing = [key for key in BRIEF_TOP_LEVEL if key not in data]
+    for key in missing:
+        errors.append(
+            FieldError(path, key, "缺失（必填——十段各答一个不可合并的问题面）")
+        )
+    if missing:
+        return errors  # 顶层缺段＝根因已点名，段内级联只会出噪音
+
+    _check_meta(data, path=path, errors=errors)
+    _check_identity(data["identity"], path=path, errors=errors)
+    _check_objective(data["objective"], path=path, errors=errors)
+    _check_workload(data["workload"], path=path, errors=errors)
+    _check_baseline_reference(data["baseline_reference"], path=path, errors=errors)
+    _check_measurement_protocol(
+        data["measurement_protocol"], path=path, errors=errors
+    )
+    _check_resource_grant(data["resource_grant"], path=path, errors=errors)
+    _check_shared_evidence(data["shared_evidence"], path=path, errors=errors)
+    _check_process(data["process"], path=path, errors=errors)
+    return errors
+
+
+# ---------------------------------------------------------------- 小工具
+
+
+def _err(errors: list[FieldError], path: str, field: str, message: str) -> None:
+    errors.append(FieldError(path, field, message))
+
+
+def _is_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _reject_unknown(
+    group: dict,
+    vocab: frozenset[str],
+    *,
+    where: str,
+    errors: list[FieldError],
+) -> None:
+    """嵌套结构键词表门（§4）：表外加键＝契约变更，逐键点名拒收。"""
+    for key in [k for k in group if k not in vocab]:
+        _err(
+            errors,
+            where,
+            key,
+            "不在该段结构键词表内（嵌套加键是契约变更，先过 schema 评审）",
+        )
+
+
+def _require(
+    group: dict,
+    keys: tuple[str, ...],
+    *,
+    where: str,
+    errors: list[FieldError],
+) -> None:
+    for key in keys:
+        if key not in group:
+            _err(errors, where, key, "缺失（必填）")
+
+
+def _check_str_at(
+    group: dict,
+    key: str,
+    *,
+    where: str,
+    errors: list[FieldError],
+    required: bool = True,
+) -> None:
+    if key not in group:
+        if required:
+            _err(errors, where, key, "缺失（必填）")
+        return
+    if not _is_str(group[key]):
+        _err(
+            errors,
+            where,
+            key,
+            f"应为非空字符串，实际为 {type(group[key]).__name__}（值 {group[key]!r}）",
+        )
+
+
+def _check_int_at(
+    group: dict,
+    key: str,
+    *,
+    where: str,
+    errors: list[FieldError],
+    low: int,
+    required: bool = True,
+) -> None:
+    if key not in group:
+        if required:
+            _err(errors, where, key, "缺失（必填）")
+        return
+    value = group[key]
+    if isinstance(value, bool) or not isinstance(value, int) or value < low:
+        _err(errors, where, key, f"应为 ≥{low} 的整数，实际为 {value!r}")
+
+
+def _check_num_at(
+    group: dict,
+    key: str,
+    *,
+    where: str,
+    errors: list[FieldError],
+    low: float,
+    required: bool = True,
+) -> None:
+    if key not in group:
+        if required:
+            _err(errors, where, key, "缺失（必填）")
+        return
+    value = group[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < low:
+        _err(errors, where, key, f"应为 ≥{low} 的数值，实际为 {value!r}")
+
+
+def _check_bool_at(
+    group: dict, key: str, *, where: str, errors: list[FieldError]
+) -> None:
+    if key not in group:
+        _err(errors, where, key, "缺失（必填——显式布尔，缺省不说真话）")
+    elif not isinstance(group[key], bool):
+        _err(errors, where, key, f"应为布尔，实际为 {group[key]!r}")
+
+
+def _check_dict_at(
+    group: dict,
+    key: str,
+    *,
+    where: str,
+    errors: list[FieldError],
+    allow_empty: bool = False,
+) -> None:
+    if key not in group:
+        _err(errors, where, key, "缺失（必填）")
+        return
+    value = group[key]
+    if not isinstance(value, dict):
+        _err(errors, where, key, f"类型应为对象，实际为 {type(value).__name__}")
+    elif not allow_empty and not value:
+        _err(errors, where, key, "为空对象（必填内容不得为空）")
+
+
+def _check_list_at(
+    group: dict,
+    key: str,
+    *,
+    where: str,
+    errors: list[FieldError],
+    allow_empty: bool = True,
+) -> None:
+    if key not in group:
+        _err(errors, where, key, "缺失（必填）")
+        return
+    value = group[key]
+    if not isinstance(value, list):
+        _err(errors, where, key, f"类型应为列表，实际为 {type(value).__name__}")
+    elif not allow_empty and not value:
+        _err(errors, where, key, "为空列表（此处要求非空）")
+
+
+def _check_cards(value: Any, *, where: str, errors: list[FieldError]) -> None:
+    if (
+        not isinstance(value, list)
+        or not value
+        or any(isinstance(c, bool) or not isinstance(c, int) or c < 0 for c in value)
+    ):
+        _err(
+            errors,
+            where,
+            "cards",
+            "应为非空的非负整数列表（卡号坐标系——空集等于不知道在哪干）",
+        )
+
+
+# ---------------------------------------------------------------- 元信息
+
+
+def _check_meta(data: dict, *, path: str, errors: list[FieldError]) -> None:
+    """元信息六键：对账与路由面。schema_version 只认本版词表。
+
+    ``domain``＝槧位名（注册清单键或 ``"kernel"``——域/KERNEL 共用本
+    schema，分型只在 ``resource_grant``）：字符串面在此钉死为「至少是个
+    可能合法的槧位名」（闭合词表，context-free）；是否**真的注册了**是
+    注册/验账层才知道的事（持有注册面上下文），不在此重复判。
+    """
+    if data["schema_version"] != BRIEF_SCHEMA_VERSION:
+        _err(
+            errors,
+            path,
+            "schema_version",
+            f"本脊柱只认 {BRIEF_SCHEMA_VERSION}（更版＝契约变更，须过 schema 评审），"
+            f"实际为 {data['schema_version']!r}",
+        )
+    for key in ("brief_id", "run_id", "domain", "caller"):
+        _check_str_at(data, key, where=path, errors=errors)
+    valid_domains = (*pm.DOMAIN_PHASE_NAMES, pm.KERNEL_SLOT_KEY)
+    if _is_str(data.get("domain")) and data["domain"] not in valid_domains:
+        _err(
+            errors,
+            path,
+            "domain",
+            f"不在槧位词表内（域注册键或 \"kernel\"：{list(valid_domains)}）",
+        )
+    if "entry" in data and data["entry"] not in _ENTRY_VALUES:
+        _err(
+            errors,
+            path,
+            "entry",
+            f"槽位调用形态词表为 first|reloop，实际为 {data['entry']!r}",
+        )
+    cycle = data["cycle"]
+    if not isinstance(cycle, dict):
+        _err(errors, path, "cycle", f"类型应为对象（宏周期号＋轮号），实际为 {type(cycle).__name__}")
+        return
+    _reject_unknown(cycle, _CYCLE_KEYS, where="cycle", errors=errors)
+    _require(cycle, ("macro_cycle", "round"), where="cycle", errors=errors)
+    _check_int_at(cycle, "macro_cycle", where="cycle", errors=errors, low=0)
+    _check_int_at(cycle, "round", where="cycle", errors=errors, low=1)
+
+
+# ---------------------------------------------------------------- identity
+
+
+def _check_identity(group: Any, *, path: str, errors: list[FieldError]) -> None:
+    """identity：模型/框架/硬件三元组——身份不符 fail-closed（echo 四键之源）。
+
+    版本四键单源抄送 env_versions.json（vllm/vllm_ascend/torch_npu/cann），
+    brief 不另立口径——口径漂移是归因四层缺陷的根，从源头杜绝。
+    """
+    if not isinstance(group, dict):
+        _err(errors, path, "identity", f"类型应为对象，实际为 {type(group).__name__}")
+        return
+
+    model = group.get("model")
+    if not isinstance(model, dict):
+        _err(errors, path, "identity.model", "类型应为对象（模型身份）")
+    else:
+        _reject_unknown(model, _MODEL_KEYS, where="identity.model", errors=errors)
+        _check_str_at(model, "name", where="identity.model", errors=errors)
+        _check_str_at(model, "path", where="identity.model", errors=errors)
+        _check_str_at(
+            model, "dtype", where="identity.model", errors=errors, required=False
+        )
+        quantization = model.get("quantization")
+        if quantization is not None and not _is_str(quantization):
+            _err(
+                errors,
+                "identity.model",
+                "quantization",
+                f"应为 null 或非空字符串（量化态），实际为 {quantization!r}",
+            )
+        parallelism = model.get("parallelism")
+        if parallelism is not None:
+            if not isinstance(parallelism, dict):
+                _err(
+                    errors,
+                    "identity.model",
+                    "parallelism",
+                    f"类型应为对象（并行度），实际为 {type(parallelism).__name__}",
+                )
+            else:
+                _reject_unknown(
+                    parallelism,
+                    _PARALLELISM_KEYS,
+                    where="identity.model.parallelism",
+                    errors=errors,
+                )
+                for key in ("tp", "ep", "pp"):
+                    _check_int_at(
+                        parallelism,
+                        key,
+                        where="identity.model.parallelism",
+                        errors=errors,
+                        low=0,
+                        required=False,
+                    )
+
+    framework = group.get("framework")
+    if not isinstance(framework, dict):
+        _err(errors, path, "identity.framework", "类型应为对象（框架身份）")
+    else:
+        _reject_unknown(
+            framework, _FRAMEWORK_KEYS, where="identity.framework", errors=errors
+        )
+        _check_str_at(framework, "name", where="identity.framework", errors=errors)
+        versions = framework.get("versions")
+        if not isinstance(versions, dict):
+            _err(
+                errors,
+                "identity.framework",
+                "versions",
+                f"类型应为对象（版本四键——单源抄送 env_versions.json），"
+                f"实际为 {type(versions).__name__}",
+            )
+        else:
+            _reject_unknown(
+                versions,
+                _VERSION_KEYS,
+                where="identity.framework.versions",
+                errors=errors,
+            )
+            _require(
+                versions,
+                ("vllm", "vllm_ascend", "torch_npu", "cann"),
+                where="identity.framework.versions",
+                errors=errors,
+            )
+            for key in ("vllm", "vllm_ascend", "torch_npu", "cann"):
+                _check_str_at(
+                    versions, key, where="identity.framework.versions", errors=errors
+                )
+
+    hardware = group.get("hardware")
+    if not isinstance(hardware, dict):
+        _err(errors, path, "identity.hardware", "类型应为对象（硬件面）")
+    else:
+        _reject_unknown(
+            hardware, _HARDWARE_KEYS, where="identity.hardware", errors=errors
+        )
+        # v1.2④：topology（single_node/cluster）＋nodes[] 逐节点（单机＝恰一项，
+        # 旧 flat 键 npu/cards 废弃——schema 支持多机、机器面按单机先行分期）
+        _check_str_at(
+            hardware, "topology", where="identity.hardware", errors=errors
+        )
+        nodes = hardware.get("nodes")
+        if (
+            not isinstance(nodes, list)
+            or not nodes
+            or any(not isinstance(n, dict) for n in nodes)
+        ):
+            _err(
+                errors,
+                "identity.hardware",
+                "nodes",
+                "应为非空的对象列表（v1.2④——单机＝恰一项，多机＝逐节点）",
+            )
+        else:
+            for index, node in enumerate(nodes):
+                _check_hardware_node(
+                    node, where=f"identity.hardware.nodes[{index}]", errors=errors
+                )
+        interconnect = hardware.get("interconnect")
+        if interconnect is not None:
+            if not isinstance(interconnect, dict):
+                _err(
+                    errors,
+                    "identity.hardware",
+                    "interconnect",
+                    f"类型应为对象（互联面——单机可缺席），实际为 "
+                    f"{type(interconnect).__name__}",
+                )
+            else:
+                _reject_unknown(
+                    interconnect,
+                    _INTERCONNECT_KEYS,
+                    where="identity.hardware.interconnect",
+                    errors=errors,
+                )
+                _check_str_at(
+                    interconnect,
+                    "type",
+                    where="identity.hardware.interconnect",
+                    errors=errors,
+                )
+                hccl = interconnect.get("hccl")
+                if hccl is not None and not _is_str(hccl):
+                    _err(
+                        errors,
+                        "identity.hardware.interconnect",
+                        "hccl",
+                        f"应为 null 或非空字符串（HCCL 版本），实际为 {hccl!r}",
+                    )
+
+
+def _check_hardware_node(node: dict, *, where: str, errors: list[FieldError]) -> None:
+    """hardware.nodes[] 单节点：host/role/npu/cards（v1.2④——多机坐标的节点面）。
+
+    npu/cards 从 hardware 层下放到节点层（单机＝恰一项节点携带全部）；容器面
+    同步下放。旧 flat 形态（hardware.npu/hardware.cards）已废弃。
+    """
+    _reject_unknown(node, _NODE_KEYS, where=where, errors=errors)
+    _check_str_at(node, "host", where=where, errors=errors)
+    _check_str_at(node, "role", where=where, errors=errors)
+    _check_str_at(node, "npu", where=where, errors=errors)
+    _check_cards(node.get("cards"), where=where, errors=errors)
+    _check_num_at(
+        node,
+        "memory_gb_per_card",
+        where=where,
+        errors=errors,
+        low=0,
+        required=False,
+    )
+    container = node.get("container")
+    if container is not None:
+        if not isinstance(container, dict):
+            _err(
+                errors,
+                where,
+                "container",
+                f"类型应为对象（容器面），实际为 {type(container).__name__}",
+            )
+        else:
+            _reject_unknown(
+                container, _CONTAINER_KEYS, where=f"{where}.container", errors=errors
+            )
+            for key in ("image", "name"):
+                _check_str_at(
+                    container,
+                    key,
+                    where=f"{where}.container",
+                    errors=errors,
+                    required=False,
+                )
+
+
+# ---------------------------------------------------------------- objective
+
+
+def _check_objective(group: Any, *, path: str, errors: list[FieldError]) -> None:
+    """objective：怎么算赢——user_goal 未声明走 maximize（S2e 快速通道同构）。"""
+    if not isinstance(group, dict):
+        _err(errors, path, "objective", f"类型应为对象，实际为 {type(group).__name__}")
+        return
+    _reject_unknown(group, _OBJECTIVE_KEYS, where="objective", errors=errors)
+
+    user_goal = group.get("user_goal")
+    if not isinstance(user_goal, dict):
+        _err(
+            errors,
+            "objective",
+            "user_goal",
+            f"类型应为对象（未声明＝declared:false 在场，不是整段缺席），"
+            f"实际为 {type(user_goal).__name__}",
+        )
+    else:
+        _reject_unknown(
+            user_goal, _USER_GOAL_KEYS, where="objective.user_goal", errors=errors
+        )
+        _check_bool_at(
+            user_goal, "declared", where="objective.user_goal", errors=errors
+        )
+        if user_goal.get("declared") is True:
+            # 已声明：判式三键全必填
+            _require(
+                user_goal,
+                ("metric", "op", "value"),
+                where="objective.user_goal",
+                errors=errors,
+            )
+            _check_str_at(
+                user_goal, "metric", where="objective.user_goal", errors=errors
+            )
+            _check_str_at(user_goal, "op", where="objective.user_goal", errors=errors)
+            _check_num_at(
+                user_goal,
+                "value",
+                where="objective.user_goal",
+                errors=errors,
+                low=0,
+            )
+
+    _check_str_at(group, "maximize", where="objective", errors=errors)
+
+    constraints = group.get("constraints")
+    if not isinstance(constraints, dict):
+        _err(errors, "objective", "constraints", "类型应为对象（硬约束组）")
+    else:
+        _reject_unknown(
+            constraints, _CONSTRAINTS_KEYS, where="objective.constraints", errors=errors
+        )
+        _check_bool_at(
+            constraints,
+            "golden_pass_required",
+            where="objective.constraints",
+            errors=errors,
+        )
+        for key in ("no_regression_axes", "forbidden_changes"):
+            _check_list_at(
+                constraints, key, where="objective.constraints", errors=errors
+            )
+
+
+# ---------------------------------------------------------------- workload
+
+
+def _check_workload(group: Any, *, path: str, errors: list[FieldError]) -> None:
+    """workload：单一源——抄 resolved.json 的负载口径三件套，不另立。"""
+    if not isinstance(group, dict):
+        _err(errors, path, "workload", f"类型应为对象，实际为 {type(group).__name__}")
+        return
+    _reject_unknown(group, _WORKLOAD_KEYS, where="workload", errors=errors)
+    for key in ("isl", "osl", "conc"):
+        _check_int_at(group, key, where="workload", errors=errors, low=0)
+    for key in ("dataset_ref", "anchor_point"):
+        _check_str_at(group, key, where="workload", errors=errors, required=False)
+
+
+# -------------------------------------------------------- baseline_reference
+
+
+def _check_baseline_reference(
+    group: Any, *, path: str, errors: list[FieldError]
+) -> None:
+    """baseline_reference：从调起者最优起步——完整生效面＋读数＋噪声带＋产物目录。
+
+    ``effective_config`` 四面全必填：起步面残缺＝把调起者做过的搜索扔给域重爬。
+    ``launch_recipe`` 是指针（冻结件路径）——起服完整性契约（须自含完整起服面、
+    且进 read_only_paths 否则指针＝死链）在生成器纪律里落，schema 层只钉指针在场。
+    """
+    if not isinstance(group, dict):
+        _err(
+            errors,
+            path,
+            "baseline_reference",
+            f"类型应为对象，实际为 {type(group).__name__}",
+        )
+        return
+    _reject_unknown(
+        group, _BASELINE_REF_KEYS, where="baseline_reference", errors=errors
+    )
+
+    effective = group.get("effective_config")
+    if not isinstance(effective, dict):
+        _err(
+            errors,
+            "baseline_reference",
+            "effective_config",
+            "类型应为对象（完整生效面）",
+        )
+    else:
+        _reject_unknown(
+            effective,
+            _EFFECTIVE_KEYS,
+            where="baseline_reference.effective_config",
+            errors=errors,
+        )
+        _require(
+            effective,
+            ("serving_flags", "env", "launch_recipe", "code_edits"),
+            where="baseline_reference.effective_config",
+            errors=errors,
+        )
+        _check_dict_at(
+            effective,
+            "serving_flags",
+            where="baseline_reference.effective_config",
+            errors=errors,
+            allow_empty=True,
+        )
+        _check_dict_at(
+            effective,
+            "env",
+            where="baseline_reference.effective_config",
+            errors=errors,
+            allow_empty=True,
+        )
+        _check_str_at(
+            effective,
+            "launch_recipe",
+            where="baseline_reference.effective_config",
+            errors=errors,
+        )
+        _check_list_at(
+            effective,
+            "code_edits",
+            where="baseline_reference.effective_config",
+            errors=errors,
+        )
+
+    _check_dict_at(group, "metrics", where="baseline_reference", errors=errors)
+    _check_num_at(
+        group, "noise_band_pct", where="baseline_reference", errors=errors, low=0
+    )
+    _check_str_at(group, "artifacts_dir", where="baseline_reference", errors=errors)
+    # v1.2①：launch＝完整可复现起服面（argv 自冻结件解析——指针之外给实物，
+    # 插件不需要自己去猜怎么起服）
+    launch = group.get("launch")
+    if not isinstance(launch, dict):
+        _err(
+            errors,
+            "baseline_reference",
+            "launch",
+            "类型应为对象（v1.2①——完整可复现起服面）",
+        )
+    else:
+        _reject_unknown(
+            launch, _LAUNCH_KEYS, where="baseline_reference.launch", errors=errors
+        )
+        _check_list_at(
+            launch,
+            "argv",
+            where="baseline_reference.launch",
+            errors=errors,
+            allow_empty=False,
+        )
+        if isinstance(launch.get("argv"), list) and any(
+            not isinstance(a, str) for a in launch["argv"]
+        ):
+            _err(
+                errors,
+                "baseline_reference.launch",
+                "argv",
+                "应为字符串列表（起服命令行——冻结件解析产物）",
+            )
+        _check_dict_at(
+            launch,
+            "env",
+            where="baseline_reference.launch",
+            errors=errors,
+            allow_empty=True,
+        )
+        _check_str_at(
+            launch,
+            "recipe_ref",
+            where="baseline_reference.launch",
+            errors=errors,
+        )
+        multi_node = launch.get("multi_node")
+        if multi_node is not None:
+            if not isinstance(multi_node, dict):
+                _err(
+                    errors,
+                    "baseline_reference.launch",
+                    "multi_node",
+                    f"应为 null（单机）或对象（多机起服面），实际为 "
+                    f"{type(multi_node).__name__}",
+                )
+            else:
+                _reject_unknown(
+                    multi_node,
+                    _MULTI_NODE_KEYS,
+                    where="baseline_reference.launch.multi_node",
+                    errors=errors,
+                )
+                _check_str_at(
+                    multi_node,
+                    "mechanism",
+                    where="baseline_reference.launch.multi_node",
+                    errors=errors,
+                )
+                _check_list_at(
+                    multi_node,
+                    "workers",
+                    where="baseline_reference.launch.multi_node",
+                    errors=errors,
+                    allow_empty=False,
+                )
+
+
+# -------------------------------------------------------- measurement_protocol
+
+_BENCH_PROTOCOL_REF_KEYS = frozenset({"tool", "tool_version", "spec_file"})
+_SPEC_FILE_KEYS = frozenset({"path", "sha256"})
+
+
+def _check_bench_protocol(value: Any, *, errors: list[FieldError]) -> None:
+    """bench_protocol 两形：引用形（量具口径外挂 run 级 spec）或内联形（存量 run）。
+
+    引用形＝``{tool, tool_version, spec_file{path, sha256}}`` 封闭键——spec
+    冻结件不在 brief 里、只带指针与内容指纹；内联形＝带非空 ``tool`` 的量具
+    参数字典（值映射面有意开放，照录于此）。
+    """
+    where = "measurement_protocol.bench_protocol"
+    if not isinstance(value, dict):
+        _err(errors, where, "bench_protocol", "类型应为对象（量具口径）")
+        return
+    if "spec_file" not in value:
+        _check_str_at(value, "tool", where=where, errors=errors)
+        return
+    _reject_unknown(value, _BENCH_PROTOCOL_REF_KEYS, where=where, errors=errors)
+    _require(value, ("tool", "tool_version", "spec_file"), where=where, errors=errors)
+    _check_str_at(value, "tool", where=where, errors=errors)
+    _check_str_at(value, "tool_version", where=where, errors=errors)
+    spec_file = value.get("spec_file")
+    file_where = f"{where}.spec_file"
+    if not isinstance(spec_file, dict):
+        _err(errors, where, "spec_file", "类型应为对象（{path, sha256}）")
+        return
+    _reject_unknown(spec_file, _SPEC_FILE_KEYS, where=file_where, errors=errors)
+    _require(spec_file, ("path", "sha256"), where=file_where, errors=errors)
+    _check_str_at(spec_file, "path", where=file_where, errors=errors)
+    _check_str_at(spec_file, "sha256", where=file_where, errors=errors)
+
+
+def _check_measurement_protocol(
+    group: Any, *, path: str, errors: list[FieldError]
+) -> None:
+    """measurement_protocol：度量主权——告知判法、不交判权（量具对齐传实物）。"""
+    if not isinstance(group, dict):
+        _err(
+            errors,
+            path,
+            "measurement_protocol",
+            f"类型应为对象，实际为 {type(group).__name__}",
+        )
+        return
+    _reject_unknown(group, _PROTOCOL_KEYS, where="measurement_protocol", errors=errors)
+
+    judge = group.get("judge")
+    if not isinstance(judge, dict):
+        _err(errors, "measurement_protocol", "judge", "类型应为对象（终审判式）")
+    else:
+        _reject_unknown(
+            judge, _JUDGE_KEYS, where="measurement_protocol.judge", errors=errors
+        )
+        _require(
+            judge,
+            ("metric", "op", "value"),
+            where="measurement_protocol.judge",
+            errors=errors,
+        )
+        _check_str_at(
+            judge, "metric", where="measurement_protocol.judge", errors=errors
+        )
+        _check_str_at(judge, "op", where="measurement_protocol.judge", errors=errors)
+        _check_num_at(
+            judge, "value", where="measurement_protocol.judge", errors=errors, low=0
+        )
+
+    _check_str_at(group, "scoring", where="measurement_protocol", errors=errors)
+    _check_int_at(
+        group, "warmup_runs", where="measurement_protocol", errors=errors, low=0
+    )
+    _check_int_at(
+        group, "measure_runs", where="measurement_protocol", errors=errors, low=1
+    )
+    _check_bool_at(
+        group, "golden_check", where="measurement_protocol", errors=errors
+    )
+    _check_bench_protocol(group.get("bench_protocol"), errors=errors)
+    _check_str_at(
+        group, "note", where="measurement_protocol", errors=errors, required=False
+    )
+
+
+# ----------------------------------------------------------- resource_grant
+
+
+def _check_resource_grant(grant: Any, *, path: str, errors: list[FieldError]) -> None:
+    """resource_grant：租借凭证恒必填（所有 agent 均为租借型）、六键全在场。
+
+    凭证翻 ``nodes[]``（逐节点 {host, cards}——单机＝恰一项）＋
+    ``service_ports`` 逐节点映射（{host: [port, …]}）。租约窗＋
+    ownership/release_terms/self_test 文字钉（数值位阶钉子：租借内自测数
+    只作 internal_validation，终审归脊柱 pair）。
+    """
+    if grant is None:
+        _err(
+            errors,
+            path,
+            "resource_grant",
+            "缺席（必填）——所有 agent 均为租借型，任务书必须带卡/端口/租期",
+        )
+        return
+    if not isinstance(grant, dict):
+        _err(
+            errors,
+            path,
+            "resource_grant",
+            f"应为租借凭证对象，实际为 {type(grant).__name__}",
+        )
+        return
+    _reject_unknown(grant, _GRANT_KEYS, where="resource_grant", errors=errors)
+    _require(
+        grant,
+        ("nodes", "service_ports", "lease_window_s", "ownership", "release_terms", "self_test"),
+        where="resource_grant",
+        errors=errors,
+    )
+    nodes = grant.get("nodes")
+    if (
+        not isinstance(nodes, list)
+        or not nodes
+        or any(not isinstance(n, dict) for n in nodes)
+    ):
+        _err(
+            errors,
+            "resource_grant",
+            "nodes",
+            "应为非空的对象列表（租借节点集——单机＝恰一项）",
+        )
+    else:
+        for index, node in enumerate(nodes):
+            where = f"resource_grant.nodes[{index}]"
+            _reject_unknown(node, _GRANT_NODE_KEYS, where=where, errors=errors)
+            _check_str_at(node, "host", where=where, errors=errors)
+            _check_cards(node.get("cards"), where=where, errors=errors)
+    ports = grant.get("service_ports")
+    if not isinstance(ports, dict) or not ports:
+        _err(
+            errors,
+            "resource_grant",
+            "service_ports",
+            "应为非空的对象（v1.2④——逐节点 {host: [port, …]}）",
+        )
+    else:
+        for host, host_ports in ports.items():
+            if not _is_str(host) or not isinstance(host_ports, list) or not host_ports or any(
+                isinstance(p, bool) or not isinstance(p, int) or p < 0
+                for p in host_ports
+            ):
+                _err(
+                    errors,
+                    "resource_grant",
+                    "service_ports",
+                    f"键 {host!r} 应映射非空的非负整数端口列表",
+                )
+    _check_int_at(
+        grant, "lease_window_s", where="resource_grant", errors=errors, low=1
+    )
+    for key in ("ownership", "release_terms", "self_test"):
+        _check_str_at(grant, key, where="resource_grant", errors=errors)
+
+
+# ----------------------------------------------------------- shared_evidence
+
+
+def _check_shared_evidence(
+    group: Any, *, path: str, errors: list[FieldError]
+) -> None:
+    """shared_evidence：上一轮 subagent 输出的产物路径（五裁③——封闭键形）。
+
+    ``{"prior_artifacts": [...]}`` 恰一键：上一轮域代理交回的产物件路径
+    （主要 profiling 面；**首轮＝空数组**是合法形态——没有上一轮就没有先验）。
+    脊柱自家的 hotspots 不在此段——经 ``read_only_paths`` 交付（先验与
+    脊柱产物分家，插件侧不用猜哪个是谁的）。
+    """
+    if not isinstance(group, dict):
+        _err(
+            errors,
+            path,
+            "shared_evidence",
+            f"类型应为对象，实际为 {type(group).__name__}",
+        )
+        return
+    _reject_unknown(
+        group, _SHARED_EVIDENCE_KEYS, where="shared_evidence", errors=errors
+    )
+    _require(group, ("prior_artifacts",), where="shared_evidence", errors=errors)
+    artifacts = group.get("prior_artifacts")
+    if not isinstance(artifacts, list) or any(
+        not isinstance(p, str) for p in artifacts
+    ):
+        _err(
+            errors,
+            "shared_evidence",
+            "prior_artifacts",
+            "应为字符串列表（上一轮产物件路径；首轮＝空数组）",
+        )
+
+
+# ---------------------------------------------------------------- process
+
+
+def _check_process(group: Any, *, path: str, errors: list[FieldError]) -> None:
+    """process：作业场地＋进程契约——工作区/result 落位/只读白名单/墙钟/turns。"""
+    if not isinstance(group, dict):
+        _err(errors, path, "process", f"类型应为对象，实际为 {type(group).__name__}")
+        return
+    _reject_unknown(group, _PROCESS_KEYS, where="process", errors=errors)
+
+    _check_str_at(group, "workspace_dir", where="process", errors=errors)
+    for key in ("scratch_dir", "evidence_dir"):
+        _check_str_at(group, key, where="process", errors=errors, required=False)
+    _check_str_at(group, "result_path", where="process", errors=errors)
+    read_only = group.get("read_only_paths")
+    if not isinstance(read_only, list) or any(
+        not isinstance(p, str) for p in read_only
+    ):
+        _err(
+            errors,
+            "process",
+            "read_only_paths",
+            "类型应为字符串列表（读侧边界白名单）",
+        )
+    _check_int_at(
+        group, "deadline_wall_clock_s", where="process", errors=errors, low=1
+    )
+    budget = group.get("budget")
+    if not isinstance(budget, dict):
+        _err(errors, "process", "budget", "类型应为对象（插件 LLM 面预算）")
+    else:
+        _reject_unknown(budget, _BUDGET_KEYS, where="process.budget", errors=errors)
+        _check_int_at(
+            budget, "max_turns", where="process.budget", errors=errors, low=1
+        )
+    prior_state = group.get("prior_state")
+    if prior_state is not None and not _is_str(prior_state):
+        _err(
+            errors,
+            "process",
+            "prior_state",
+            f"续跑指针应为 null（首轮）或非空字符串（上一轮 result.json 路径"
+            f"——五裁①后插件自管记忆，脊柱只转写指针不转写内容），"
+            f"实际为 {type(prior_state).__name__}",
+        )

@@ -5,14 +5,10 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 DIST_DIR="${DIST_DIR:-${REPO_ROOT}/dist}"
 PYPROJECT_PATH="${PYPROJECT_PATH:-${REPO_ROOT}/pyproject.toml}"
-DEFAULT_SKILLS_PATH="skills"
-SKILLS_PATH="${SKILLS_PATH:-${SKILLS_SUBMODULE_PATH:-}}"
-SKILLS_DIR=""
-REQUIRE_SKILLS_PAYLOAD="${REQUIRE_SKILLS_PAYLOAD:-auto}"
 VERIFY_WHEEL_INSTALL="${VERIFY_WHEEL_INSTALL:-0}"
 SMOKE_IMPORT_MODULE="${SMOKE_IMPORT_MODULE:-}"
 SMOKE_RESOURCE_PATH="${SMOKE_RESOURCE_PATH:-resources/configs/agent-sdk.yaml}"
-SMOKE_SKILL_PATH="${SMOKE_SKILL_PATH:-resources/configs/default/skills/README.md}"
+SMOKE_SKILL_PATH="${SMOKE_SKILL_PATH:-domain_agents/common/skills/README.md}"
 MSAGENT_REPO_URL="${MSAGENT_REPO_URL:-https://gitcode.com/Ascend/msagent}"
 PROJECT_NAME=""
 REQUIRES_PYTHON=""
@@ -184,59 +180,6 @@ if sys.version_info < (required_major, required_minor):
 PY
 }
 
-detect_skills_path() {
-  if [[ -n "${SKILLS_PATH}" ]]; then
-    SKILLS_DIR="${REPO_ROOT}/${SKILLS_PATH}"
-    return
-  fi
-
-  if [[ -d "${REPO_ROOT}/${DEFAULT_SKILLS_PATH}" ]]; then
-    SKILLS_PATH="${DEFAULT_SKILLS_PATH}"
-    SKILLS_DIR="${REPO_ROOT}/${SKILLS_PATH}"
-  fi
-}
-
-ensure_skills_payload() {
-  local required
-  case "${REQUIRE_SKILLS_PAYLOAD}" in
-    1|true|required) required=1 ;;
-    0|false|optional|off) required=0 ;;
-    auto|"")
-      if [[ -n "${SKILLS_PATH}" ]] || [[ -d "${REPO_ROOT}/${DEFAULT_SKILLS_PATH}" ]]; then
-        required=1
-      else
-        required=0
-      fi
-      ;;
-    *)
-      fail "Invalid REQUIRE_SKILLS_PAYLOAD='${REQUIRE_SKILLS_PAYLOAD}'. Use auto|required|optional|off."
-      ;;
-  esac
-
-  if [[ -z "${SKILLS_PATH}" ]]; then
-    if [[ "${required}" == "1" ]]; then
-      fail "Skills payload is required but no skills directory was detected. Set SKILLS_PATH or create ${DEFAULT_SKILLS_PATH}/."
-    fi
-    log "No skills payload configured; skipping skills payload checks."
-    return
-  fi
-
-  if [[ ! -d "${SKILLS_DIR}" ]]; then
-    if [[ "${required}" == "1" ]]; then
-      fail "Missing ${SKILLS_PATH}. Ensure the merged skills directory exists before building."
-    fi
-    log "Optional skills payload ${SKILLS_PATH} was not found; skipping."
-    return
-  fi
-
-  if ! find "${SKILLS_DIR}" -mindepth 1 -print -quit 2>/dev/null | grep -q .; then
-    if [[ "${required}" == "1" ]]; then
-      fail "${SKILLS_PATH} is empty. Add bundled skills before building."
-    fi
-    log "Optional skills payload ${SKILLS_PATH} is empty; skipping."
-  fi
-}
-
 prepare_dist_dir() {
   mkdir -p "${DIST_DIR}"
   find "${DIST_DIR}" -maxdepth 1 -type f \( -name '*.whl' -o -name '*.tar.gz' \) -delete
@@ -372,8 +315,6 @@ main() {
   sync_project_version "${python_bin}"
   load_project_metadata "${python_bin}"
   ensure_supported_python "${python_bin}"
-  detect_skills_path
-
   if [[ -n "${SMOKE_RESOURCE_PATH}" ]] && [[ ! -f "${REPO_ROOT}/${SMOKE_RESOURCE_PATH}" ]]; then
     log "Smoke resource path ${SMOKE_RESOURCE_PATH} does not exist in repository; skipping resource check."
     SMOKE_RESOURCE_PATH=""
@@ -381,7 +322,6 @@ main() {
   log "Preparing wheel build in ${REPO_ROOT}"
   log "Project: ${PROJECT_NAME} (requires-python: ${REQUIRES_PYTHON:-unknown})"
   prepare_dist_dir
-  ensure_skills_payload
   build_wheel "${python_bin}"
 
   local wheel_path

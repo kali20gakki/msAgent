@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 from conftest import SHELL_SCRIPT, make_baseline, make_round, run_shell
 
-from msagent.tuner_orchestrator.state import decision, schema
+from tuner.state import decision, schema
 
 # ----------------------------------------------------------------- schema
 
@@ -310,7 +310,7 @@ def test_cli_exit_code_zero_for_non_blocked(make_run):
 def test_cli_runs_from_arbitrary_cwd(make_run, tmp_path):
     """壳子不依赖 cwd：以绝对路径在任意目录执行均可正常判定。
 
-    壳子以标准方式 ``from msagent.tuner_orchestrator... import``（与 ``tests/ut``
+    壳子以标准方式 ``from tuner... import``（与 ``tests/ut``
     下各测试一致），msagent 可导入即可运行——无 ``sys.path`` 自举逻辑。
     """
     root = make_run({1: make_round(1, gain_last=3.0, action=None)})

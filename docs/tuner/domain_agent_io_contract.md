@@ -2,7 +2,7 @@
 
 > **面向对象**：接入 tuner_orchestrator 的外部 agent 作者（kernel、serving、quant、hyperparam）。
 > **定位**：字段级接口参照——每个键的型、必填性、词表、语义，与本仓实现
-> （`src/msagent/tuner_orchestrator/domains/`：`brief.py`／`result.py`／
+> （`src/tuner/domains/`：`brief.py`／`result.py`／
 > `verify.py`／`handoff.py`）**同 commit 同版**；上游规范单源＝
 > 《tuner-域代理黑盒契约-schema-1112》（parent-level 设计档，不入 repo），
 > 档码漂移以码为准并回写本档。
@@ -343,7 +343,7 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 `evidence/_state.json`（内容随意）——下一轮同域 brief 的
 `read_only_paths` 里会出现它的绝对路径。
 
-完整 brief 实样：guide §2 段表＋`tests/skills/tuner-orchestrator/
+完整 brief 实样：guide §2 段表＋`tests/tuner/
 test_domain_brief_and_verify.py`（装配对账用例即活文档）。
 
 ---

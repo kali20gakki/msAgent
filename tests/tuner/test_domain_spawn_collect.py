@@ -1,0 +1,1003 @@
+"""域代理 spawn/collect 执行器的测试（SB2-3 ⑥：契约 §3.1 调用与回收纪律）。
+
+四面钉：
+
+* **发车前三闸**（§3.1-2）——崩溃恢复优先（盘上已有 result 不盲目重跑）×
+  卡忙拒发（``gpus_busy_at_handoff``，探不出＝警告后继续的 GEAK 态度）×
+  预算门（租约小于最小可跑窗不发车）；
+* **三层超时梯的记账面**（§3.1-1）——env 自停预算＝租约−flush 让位、
+  spawn.json 记 pid/租约/收割标记/归因标记（跨重启的挂钩）、collect 按
+  deadline 走 TERM→宽限→KILL 收队梯；
+* **collect 终态三分**——交卷验账进场（metrics 带四动映射的原料）／无卷
+  退出带 stdout 尾（排障不猜）／租约到期收队＋REAP；仍在跑＝
+  ``still_running`` 交还机器层（tick 有界才能响应 pause/stop）；
+* **纯函数面**——argv 占位替换（占位不在场＝装配期拦）、env **整表替换**
+  语义（operator._device_env 教训：只回增量会让插件在空环境里跑）、
+  npu-smi 忙闲三判（复用 health.parse_npu_smi 单源，不另立第二份）、REAP
+  按标记只收割带标的脱管进程。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tuner.domains.brief import (
+    DomainBriefSources,
+    LeaseGrant,
+    build_domain_brief,
+)
+from tuner.domains.handoff import validate_domain_brief
+from tuner.executors import domain as domain_exec
+from tuner.executors.base import ExecutorDeps
+from tuner.executors.script import ScriptRunner
+from tuner.tasks.model import RunnerContext, Task
+
+RESOLVED = {
+    "serve_command": [
+        "vllm",
+        "serve",
+        "/data/models/Qwen3-30B-A3B",
+        "--port",
+        "8008",
+        "--max-num-batched-tokens",
+        "8192",
+        "--enable-prefix-caching",
+        "--tensor-parallel-size",
+        "4",
+    ],
+    "port": 8008,
+    "npu_devices": "4,5,6,7",
+    "model_path": "/data/models/Qwen3-30B-A3B",
+    "served_model_name": "Qwen3-30B-A3B",
+    "env": {"VLLM_USE_V1": "1"},
+    "aisbench_args": {
+        "perf": {
+            "num_prompts": 512,
+            "batch_size": 32,
+            "input_len": 8192,
+            "output_len": 1024,
+            "seed": 42,
+            "temperature": 0,
+        }
+    },
+}
+
+# 真实落盘形态（executors/env.py::versions() 的产物）：版本键嵌在 values
+# 子层、带后缀（夹具此前喂顶层无后缀形态掩盖了生产面装配必炸的真 bug，
+# 1114 外部复核定谳；brief.py 的 _versions_from_snapshot 现读侧容两形）。
+ENV_VERSIONS_DISK = {
+    "captured_at": "2026-11-14T00:00:00+00:00",
+    "values": {
+        "torch_npu_version": "2.5.1",
+        "vllm_version": "0.10.1",
+        "vllm_ascend_version": "0.10.1rc1",
+        "cann_version": "8.2.RC1",
+    },
+    "unknown": [],
+}
+
+# npu-smi info 的两行制表格（health._DEVICE_HEAD/_DEVICE_BODY 锚定前几列）：
+# 卡 4 HBM 52200/65536＝忙、卡 5 100/65536＝闲、卡 9 只有头行无读数＝探不出
+SMI_TEXT = """
++--------------------------------------------------------------------------------+
+| NPU     Name    | Health  | Power(W)     Temp(C)           Hugepages-Usage(page |
+| Chip    | Bus-Id | AICore(%)  Memory-Usage(MB)  HBM-Usage(MB)                    |
+==================================================================================
+| 4       910B4   | OK      | 96.0         42                                          |
+| 0       | 0000:C1:00.0 | 12.0         1234 / 15171    52200 / 65536             |
+| 5       910B4   | OK      | 97.0         43                                          |
+| 0       | 0000:C2:00.0 | 0.0          10 / 15171       100 / 65536              |
+| 9       910B4   | OK      | 95.0         41                                          |
+==================================================================================
+"""
+
+# 卡面干净的 smi 输出（租借缺省面：分型退役后卡忙闸恒跑，测试缺省给
+# 空卡；忙卡形态由卡忙专用测试自带 SMI_TEXT 显式喂）
+SMI_TEXT_FREE = """
++--------------------------------------------------------------------------------+
+| NPU     Name    | Health  | Power(W)     Temp(C)           Hugepages-Usage(page |
+| Chip    | Bus-Id | AICore(%)  Memory-Usage(MB)  HBM-Usage(MB)                    |
+==================================================================================
+| 4       910B4   | OK      | 96.0         42                                          |
+| 0       | 0000:C1:00.0 | 12.0         1234 / 15171    100 / 65536             |
+| 5       910B4   | OK      | 97.0         43                                          |
+| 0       | 0000:C2:00.0 | 0.0          10 / 15171       100 / 65536              |
+| 6       910B4   | OK      | 96.0         43                                          |
+| 0       | 0000:C3:00.0 | 0.0          10 / 15171       100 / 65536              |
+| 7       910B4   | OK      | 95.0         41                                          |
+| 0       | 0000:C4:00.0 | 0.0          10 / 15171       100 / 65536              |
+==================================================================================
+"""
+
+
+def _sources(run_dir: Path, **overrides) -> DomainBriefSources:
+    """出：一份齐备的单源输入（工作区落在本测试的 run 目录下；租借型
+    缺省——分型退役后 brief 恒带租借凭证）。"""
+    defaults = dict(
+        run_dir=run_dir,
+        slot="serving",
+        macro_cycle=0,
+        round_no=3,
+        resolved=dict(RESOLVED),
+        env_versions=dict(ENV_VERSIONS_DISK),
+        npu_type="Ascend910B4",
+        baseline_metrics={"throughput_qps": 4012.3},
+        noise_band_pct=0.76,
+        deadline_wall_clock_s=7200,
+        max_turns=80,
+        code_id="ecf43482",
+        grant=LeaseGrant(
+            cards=(4, 5, 6, 7), service_ports=(8008,), lease_window_s=3600
+        ),
+    )
+    defaults.update(overrides)
+    return DomainBriefSources(**defaults)
+
+
+class _FakeLaunch:
+    """_launch seam：不真起进程，记录调用面、返回固定 pid。"""
+
+    def __init__(self, pid: int = 424242) -> None:
+        self.pid = pid
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(
+        self,
+        argv: list[str],
+        *,
+        env: dict[str, str],
+        cwd: Path,
+        stdout_path: Path,
+        stderr_path: Path,
+    ) -> int:
+        self.calls.append(
+            {
+                "argv": list(argv),
+                "env": dict(env),
+                "cwd": cwd,
+                "stdout": stdout_path,
+                "stderr": stderr_path,
+            }
+        )
+        return self.pid
+
+
+def _fake_scripts(smi_text: str | None = None, rc: int = 0) -> ScriptRunner:
+    """npu-smi 探测的注入面（rc≠0＝整次探测没跑成）。"""
+
+    def executor(command, *, cwd, env, timeout):
+        return (rc, smi_text or "", "probe-stderr" if rc else "")
+
+    return ScriptRunner(executor=executor)
+
+
+def _deps(
+    tmp_path: Path, *, scripts: ScriptRunner | None = None
+) -> tuple[ExecutorDeps, Path]:
+    run_dir = tmp_path / "tuner-demo"
+    deps = ExecutorDeps(
+        run_dir=run_dir, scripts=scripts or _fake_scripts(SMI_TEXT_FREE)
+    )
+    return deps, run_dir
+
+
+def _ctx(task_id: str, kind: str, params: dict[str, Any], run_dir: Path) -> RunnerContext:
+    return RunnerContext(
+        task=Task(task_id=task_id, kind=kind, params=params), run_dir=run_dir, extra={}
+    )
+
+
+def _spawn_params(brief: dict[str, Any], **overrides) -> dict[str, Any]:
+    params: dict[str, Any] = dict(
+        slot="serving",
+        macro_cycle=0,
+        round_no=3,
+        brief=brief,
+        invocation=["plugin-runner", "--brief", "{brief}", "--mode", "serve"],
+        lease_window_s=3600,
+        entry="demo-plugin",
+        grant_cards=[4, 5, 6, 7],
+    )
+    params.update(overrides)
+    return params
+
+
+def _spawned_workspace(run_dir: Path) -> Path:
+    return run_dir / "domains" / "serving" / "c0-r3"
+
+
+def _result_from_brief(brief: dict, *, status: str = "partial") -> dict:
+    """出：与 brief 对得上账的合法 v1.2 回账件（路径制——提案产物件写进
+    brief 自己的 workspace，result 只带相对路径；验账面取最小合法形态）。"""
+    identity = brief["identity"]
+    proposal = {
+        "id": "prop-001",
+        "priority": 1,
+        "title": "max-num-batched-tokens 8192→16384",
+        "kind": "config_snapshot",
+        "change": {
+            "serving_flags": {"max-num-batched-tokens": 16384},
+            "env": {},
+            "files": [],
+        },
+        "rationale": "decode 侧带宽瓶颈",
+        "evidence_refs": ["shared_evidence.prior_artifacts[0]"],
+        "expected_effect": {
+            "metric": "throughput_qps",
+            "delta_pct": 3.0,
+            "confidence": "medium",
+            "conditions": "",
+        },
+        "internal_validation": {
+            "self_tested": False,
+            "protocol": None,
+            "observed": None,
+        },
+        "reversible": True,
+        "artifacts": [],
+    }
+    workspace = Path(brief["process"]["workspace_dir"])
+    proposals_dir = workspace / "proposals"
+    proposals_dir.mkdir(parents=True, exist_ok=True)
+    (proposals_dir / "prop-001.json").write_text(
+        json.dumps(proposal, ensure_ascii=False), encoding="utf-8"
+    )
+    node = identity["hardware"]["nodes"][0]
+    return {
+        "schema_version": "1.3",
+        "brief_id": brief["brief_id"],
+        "status": status,
+        "identity_echo": {
+            "model_name": identity["model"]["name"],
+            "framework_name": identity["framework"]["name"],
+            "framework_version": identity["framework"]["versions"]["vllm_ascend"],
+            "nodes": [{"host": node["host"], "cards": list(node["cards"])}],
+        },
+        "proposals": ["proposals/prop-001.json"],
+        "iteration_log": None,
+        "claimed_summary": {
+            "best_proposal_id": "prop-001",
+            "claimed_e2e_delta_pct": 3.0,
+            "claimed_vs": "baseline_reference",
+            "best_round": None,
+        },
+        "provenance": {
+            "agent": {
+                "name": "serving-config-plugin",
+                "version": "0.1.0",
+                "runtime": "claude-code-plugin",
+            },
+            "timing": {
+                "started": "2026-11-12T09:00:00Z",
+                "ended": "2026-11-12T10:41:00Z",
+                "wall_clock_s": 6060,
+                "turns_used": 78,
+            },
+            "budget_exhausted": False,
+        },
+    }
+
+
+# ---------------------------------------------------------------- 纯函数面
+
+
+def test_resolve_invocation_substitutes_the_placeholder(tmp_path):
+    """占位替换：{brief} → 落盘路径（多参数各归各位）；占位不在场＝装配期拦
+    （插件收不到委任状＝调起即白跑）。"""
+    argv = domain_exec.resolve_invocation(
+        ["run-plugin", "--brief", "{brief}", "--mode", "serve"], tmp_path / "b.json"
+    )
+    assert argv == [
+        "run-plugin",
+        "--brief",
+        str(tmp_path / "b.json"),
+        "--mode",
+        "serve",
+    ]
+
+    with pytest.raises(ValueError, match="占位"):
+        domain_exec.resolve_invocation(["run-plugin"], tmp_path / "b.json")
+
+
+def test_resolve_invocation_substitutes_optional_run_root(tmp_path):
+    """{run_root} 可选占位：在场且给了 run_root＝替换；在场没给＝装配期拦
+    （缺参＝调起即白跑）；缺席＝零行为差异（域插件 argv 不受影响）。"""
+    argv = domain_exec.resolve_invocation(
+        ["kernel-entry", "--brief", "{brief}", "--run-root", "{run_root}"],
+        tmp_path / "b.json",
+        run_root=tmp_path / "run",
+    )
+    assert argv == [
+        "kernel-entry",
+        "--brief",
+        str(tmp_path / "b.json"),
+        "--run-root",
+        str(tmp_path / "run"),
+    ]
+
+    with pytest.raises(ValueError, match="run_root"):
+        domain_exec.resolve_invocation(
+            ["kernel-entry", "--brief", "{brief}", "--run-root", "{run_root}"],
+            tmp_path / "b.json",
+        )
+
+    untouched = domain_exec.resolve_invocation(
+        ["domain-plugin", "--brief", "{brief}"], tmp_path / "b.json"
+    )
+    assert untouched == ["domain-plugin", "--brief", str(tmp_path / "b.json")]
+
+
+def test_spawn_env_table_is_a_complete_table_not_a_delta():
+    """env 整表替换语义（operator._device_env 教训）：底表全保留＋注入面齐全；
+    设备面双键只钉租借卡集；自停预算非正＝不注入（只靠外层梯）。"""
+    base = {"PATH": "/usr/bin", "HOME": "/root", "LD_LIBRARY_PATH": "/usr/lib"}
+    table = domain_exec.spawn_env_table(
+        self_stop_s=3420,
+        reap_mark="m1",
+        component="domain:serving:c0-r3",
+        cards=(4, 5),
+        base=base,
+    )
+    # 底表不丢——只回增量会让插件在空环境里跑
+    assert table["PATH"] == "/usr/bin" and table["HOME"] == "/root"
+    # 设备面双键（开放点七）
+    assert table["NPU_VISIBLE_DEVICES"] == "4,5"
+    assert table["ASCEND_RT_VISIBLE_DEVICES"] == "4,5"
+    # 三层超时梯的内层＋收割标记＋归因标记
+    assert table[domain_exec.ENV_SELF_STOP_S] == "3420"
+    assert table[domain_exec.ENV_REAP_MARK] == "m1"
+    assert table[domain_exec.ENV_COMPONENT] == "domain:serving:c0-r3"
+
+    no_cards = domain_exec.spawn_env_table(
+        self_stop_s=3420, reap_mark="m1", component="c", base=base
+    )
+    assert "NPU_VISIBLE_DEVICES" not in no_cards
+    assert "ASCEND_RT_VISIBLE_DEVICES" not in no_cards
+
+    zero_stop = domain_exec.spawn_env_table(
+        self_stop_s=0, reap_mark="m1", component="c", base=base
+    )
+    assert domain_exec.ENV_SELF_STOP_S not in zero_stop
+
+
+def test_spawn_env_table_passes_the_pinned_cli_through():
+    """TUNER_CLAUDE_EXE 钉非缺省 CLI 时同值透传给 CC 运行时发现面
+    （SDK 弹头与老弧 runner 跑同一份 claude）；显式给过
+    CLAUDE_CODE_EXECUTABLE 的机器不被覆盖；两键都不在＝不臆造。"""
+    base = {"PATH": "/usr/bin", "TUNER_CLAUDE_EXE": "/opt/claude/claude"}
+    table = domain_exec.spawn_env_table(
+        self_stop_s=100, reap_mark="m1", component="c", base=base
+    )
+    assert table["CLAUDE_CODE_EXECUTABLE"] == "/opt/claude/claude"
+
+    explicit = domain_exec.spawn_env_table(
+        self_stop_s=100,
+        reap_mark="m1",
+        component="c",
+        base={
+            "PATH": "/usr/bin",
+            "TUNER_CLAUDE_EXE": "/opt/claude/claude",
+            "CLAUDE_CODE_EXECUTABLE": "/elsewhere/claude",
+        },
+    )
+    assert explicit["CLAUDE_CODE_EXECUTABLE"] == "/elsewhere/claude"
+
+    plain = domain_exec.spawn_env_table(
+        self_stop_s=100, reap_mark="m1", component="c", base={"PATH": "/usr/bin"}
+    )
+    assert "CLAUDE_CODE_EXECUTABLE" not in plain
+
+
+def test_busy_cards_from_smi_three_verdicts():
+    """忙闲三判：占用超阈＝忙、阈下＝闲、无读数＝None（探不出不是闲——
+    调用方按 unverified 处置）；解析面复用 health.parse_npu_smi 单源。"""
+    verdict = domain_exec.busy_cards_from_smi(SMI_TEXT, [4, 5, 9])
+    assert verdict == {4: True, 5: False, 9: None}
+
+    # 阈值边界：恰等于阈值不算忙（> threshold）
+    edge = domain_exec.busy_cards_from_smi(SMI_TEXT, [4], threshold_mb=52200)
+    assert edge == {4: False}
+
+    # 格式不认得＝全 None，不猜
+    garbage = domain_exec.busy_cards_from_smi("not an smi table", [4])
+    assert garbage == {4: None}
+
+
+def test_check_cards_busy_probe_failure_is_reported_not_guessed(tmp_path):
+    """探测没跑成（npu-smi 非零退出）＝判定表全 None＋异常说明在场——
+    unverified 的机器面，不是「全闲」的假阴性。"""
+    deps = ExecutorDeps(run_dir=tmp_path, scripts=_fake_scripts(rc=1))
+    verdict, probe_error = domain_exec.check_cards_busy(deps, [4, 5])
+    assert verdict == {4: None, 5: None}
+    assert probe_error is not None and "1" in probe_error
+
+
+def test_reap_by_mark_kills_only_marked_detached_processes(monkeypatch):
+    """REAP 按标记收割：只杀带本次标记的（「however it detached」），别家的
+    标记、读不出环境面的不碰；收割失败的进程不进收割名单（尽力而为不虚报）。"""
+    killed: list[int] = []
+    monkeypatch.setattr(
+        domain_exec, "_reap_candidate_pids", lambda: [111, 222, 333]
+    )
+    monkeypatch.setattr(
+        domain_exec,
+        "_proc_environ",
+        lambda pid: {
+            111: {domain_exec.ENV_REAP_MARK: "m1"},
+            222: {domain_exec.ENV_REAP_MARK: "someone-else"},
+        }.get(pid),  # 333 → None（环境面读不出）
+    )
+    monkeypatch.setattr(domain_exec, "_reap_kill", lambda pid: killed.append(pid) or True)
+    assert domain_exec.reap_by_mark("m1") == [111]
+    assert killed == [111]
+
+    # 收不动（权限面）＝不虚报进名单
+    monkeypatch.setattr(domain_exec, "_reap_kill", lambda pid: False)
+    assert domain_exec.reap_by_mark("m1") == []
+
+    # 空标记＝无事可做
+    assert domain_exec.reap_by_mark("") == []
+
+
+# ---------------------------------------------------------------- spawn
+
+
+def test_spawn_writes_brief_record_and_launches_detached(tmp_path):
+    """发车主径：三闸全过 → brief 落盘（单点写盘）→ argv 占位替换 → env
+    注入（自停＝租约−180、收割标记、归因标记）→ 脱管起进程 → spawn.json
+    记账（跨重启的挂钩面）→ 产物声明走 run 目录相对路径。"""
+    launch = _FakeLaunch(pid=424242)
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(domain_exec, "_launch", launch)
+    try:
+        deps, run_dir = _deps(tmp_path)
+        brief = build_domain_brief(_sources(run_dir))
+        result = domain_exec.spawn(
+            _ctx(
+                "t1",
+                "domain.spawn",
+                _spawn_params(brief),
+                run_dir,
+            ),
+            deps,
+        )
+    finally:
+        monkey.undo()
+
+    assert result.ok, result.error
+    workspace = _spawned_workspace(run_dir)
+    brief_path = workspace / "handoff_brief.json"
+
+    # brief 落盘且过词表门（交付即合法件）
+    on_disk = json.loads(brief_path.read_text(encoding="utf-8"))
+    assert validate_domain_brief(on_disk, path=str(brief_path)) == []
+
+    # 脱管起进程的调用面
+    assert len(launch.calls) == 1
+    call = launch.calls[0]
+    assert call["argv"] == ["plugin-runner", "--brief", str(brief_path), "--mode", "serve"]
+    assert call["cwd"] == workspace
+    assert call["stdout"] == workspace / "spawn.stdout.log"
+    assert call["stderr"] == workspace / "spawn.stderr.log"
+    # 租借型恒钉设备面（分型退役后唯一形态）；三层超时梯内层＝租约−flush
+    # 让位；标记两枚在场
+    assert call["env"]["NPU_VISIBLE_DEVICES"] == "4,5,6,7"
+    assert call["env"][domain_exec.ENV_SELF_STOP_S] == str(3600 - domain_exec.FLUSH_GRACE_S)
+    assert call["env"][domain_exec.ENV_REAP_MARK] == result.metrics["reap_mark"]
+    assert call["env"][domain_exec.ENV_COMPONENT] == "domain:serving:c0-r3"
+
+    # spawn.json 记账（崩恢复的挂钩）
+    record = json.loads((workspace / "spawn.json").read_text(encoding="utf-8"))
+    assert record["pid"] == 424242
+    assert record["reap_mark"] == result.metrics["reap_mark"]
+    assert record["component"] == "domain:serving:c0-r3"
+    assert record["lease_window_s"] == 3600
+    assert record["self_stop_s"] == 3600 - domain_exec.FLUSH_GRACE_S
+    assert record["result_path"] == str(workspace / "result.json")
+    assert abs(record["deadline_epoch"] - time.time() - 3600) < 30
+
+    # 产物声明＝run 目录相对路径（ArtifactStore 按 run_dir 拼接登记哈希）
+    assert [a["path"] for a in result.artifacts] == [
+        "domains/serving/c0-r3/handoff_brief.json",
+        "domains/serving/c0-r3/spawn.json",
+    ]
+    for declared in result.artifacts:
+        assert (run_dir / declared["path"]).is_file()
+
+
+def test_spawn_crash_recovery_gate_does_not_rerun(tmp_path):
+    """三闸①崩溃恢复优先：盘上已有**过验账的**回账件（上次被杀遗留）不盲目
+    重跑——spawn 短路返回 already_finished，收账归 collect。验账刀后空卷/
+    坏卷不再短路（见下方隔离三钉）。"""
+    launch = _FakeLaunch()
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(domain_exec, "_launch", launch)
+    try:
+        deps, run_dir = _deps(tmp_path)
+        brief = build_domain_brief(_sources(run_dir))
+        workspace = _spawned_workspace(run_dir)
+        workspace.mkdir(parents=True)
+        (workspace / "result.json").write_text(
+            json.dumps(_result_from_brief(brief)), encoding="utf-8"
+        )
+
+        result = domain_exec.spawn(
+            _ctx("t1", "domain.spawn", _spawn_params(brief), run_dir), deps
+        )
+    finally:
+        monkey.undo()
+
+    assert result.ok
+    assert result.metrics["already_finished"] is True
+    assert result.metrics["gate"] == "crash_recovery"
+    assert launch.calls == []
+
+
+def test_spawn_quarantines_unparseable_result(tmp_path):
+    """闸①隔离（半写卷）：盘上 result.json 不是合法 JSON（被杀在 flush 中途）
+    不短路 already_finished——隔离改名留证、发新车（重试环解封：此前
+    retry spawn→闸①见卷→collect 验账拒→retry……插件从未真重跑）。"""
+    launch = _FakeLaunch()
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(domain_exec, "_launch", launch)
+    try:
+        deps, run_dir = _deps(tmp_path)
+        brief = build_domain_brief(_sources(run_dir))
+        workspace = _spawned_workspace(run_dir)
+        workspace.mkdir(parents=True)
+        (workspace / "result.json").write_text(
+            '{"status": "parti', encoding="utf-8"  # 半写卷
+        )
+
+        result = domain_exec.spawn(
+            _ctx("t1", "domain.spawn", _spawn_params(brief), run_dir), deps
+        )
+    finally:
+        monkey.undo()
+
+    assert result.ok
+    assert "already_finished" not in result.metrics
+    assert result.metrics["pid"] == launch.pid
+    assert len(launch.calls) == 1  # 真重跑
+    quarantined = [
+        p
+        for p in workspace.iterdir()
+        if p.name.startswith("result.json.rejected-")
+    ]
+    assert len(quarantined) == 1  # 证据留盘
+    # 指标记的是改名后的证据件路径（审计面跟指标走得到证据）
+    assert Path(result.metrics["quarantined_result"]).name.startswith(
+        "result.json.rejected-"
+    )
+    assert result.metrics["quarantine_reasons"]
+
+
+def test_spawn_quarantines_verify_rejected_result(tmp_path):
+    """闸①隔离（验账拒）：合法 JSON 但 schema 面不过（exhausted 带提案＝
+    交付纪律矛盾）同样隔离重发——重试必须真重跑插件，坏卷不能挡在门口。
+    brief_id 错配已不在此拒（五裁⑤ 挂 v2）——本钉换用 v1 仍守的交付纪律。"""
+    launch = _FakeLaunch()
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(domain_exec, "_launch", launch)
+    try:
+        deps, run_dir = _deps(tmp_path)
+        brief = build_domain_brief(_sources(run_dir))
+        stale = _result_from_brief(brief)
+        stale["status"] = "exhausted"  # 带提案的 exhausted＝交付纪律矛盾
+        workspace = _spawned_workspace(run_dir)
+        workspace.mkdir(parents=True, exist_ok=True)  # 夹具已铺 proposals/
+        (workspace / "result.json").write_text(json.dumps(stale), encoding="utf-8")
+
+        result = domain_exec.spawn(
+            _ctx("t1", "domain.spawn", _spawn_params(brief), run_dir), deps
+        )
+    finally:
+        monkey.undo()
+
+    assert result.ok
+    assert "already_finished" not in result.metrics
+    assert len(launch.calls) == 1
+    assert any(
+        p.name.startswith("result.json.rejected-") for p in workspace.iterdir()
+    )
+    reasons = "；".join(result.metrics["quarantine_reasons"])
+    assert "proposals" in reasons
+
+
+def test_spawn_refuses_busy_grant_cards(tmp_path):
+    """三闸②卡忙：租借卡 HBM 占用超阈＝gpus_busy_at_handoff 拒发（卡面未
+    清零不交割），忙卡点名进 metrics；不起进程。"""
+    launch = _FakeLaunch()
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(domain_exec, "_launch", launch)
+    try:
+        deps, run_dir = _deps(tmp_path, scripts=_fake_scripts(SMI_TEXT))
+        brief = build_domain_brief(
+            _sources(
+                run_dir,
+                grant=LeaseGrant(
+                    cards=(4, 5), service_ports=(8008,), lease_window_s=14400
+                ),
+            )
+        )
+        result = domain_exec.spawn(
+            _ctx(
+                "t1",
+                "domain.spawn",
+                _spawn_params(
+                    brief, form="leased", grant_cards=[4, 5], lease_window_s=14400
+                ),
+                run_dir,
+            ),
+            deps,
+        )
+    finally:
+        monkey.undo()
+
+    assert result.status == "failed"
+    assert result.error_class == "gpus_busy_at_handoff"
+    assert result.metrics["gpus_busy_at_handoff"] == [4]
+    assert launch.calls == []
+
+
+def test_spawn_unverified_cards_warn_but_continue(tmp_path):
+    """三闸②的 unverified 面：探不出忙闲（格式不认）＝警告后继续（GEAK 态度，
+    §3.2-2「无法确认占用＝警告后继续」）——警告进 metrics 留痕。"""
+    launch = _FakeLaunch()
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(domain_exec, "_launch", launch)
+    try:
+        deps, run_dir = _deps(tmp_path, scripts=_fake_scripts("garbage output"))
+        brief = build_domain_brief(
+            _sources(
+                run_dir,
+                grant=LeaseGrant(
+                    cards=(4, 5), service_ports=(8008,), lease_window_s=14400
+                ),
+            )
+        )
+        result = domain_exec.spawn(
+            _ctx(
+                "t1",
+                "domain.spawn",
+                _spawn_params(
+                    brief, form="leased", grant_cards=[4, 5], lease_window_s=14400
+                ),
+                run_dir,
+            ),
+            deps,
+        )
+    finally:
+        monkey.undo()
+
+    assert result.ok, result.error
+    assert "unverified" in result.metrics["busy_probe_note"]
+    assert len(launch.calls) == 1
+    # 租借型设备面照钉（grant 卡集是事实，探不出不推翻它）
+    assert launch.calls[0]["env"]["ASCEND_RT_VISIBLE_DEVICES"] == "4,5"
+
+
+def test_spawn_budget_gate_refuses_short_lease(tmp_path):
+    """三闸③预算门：租约小于最小可跑窗＝不发车保收尾窗（终报生成＋最终
+    pair 的预算先行扣除）。"""
+    launch = _FakeLaunch()
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(domain_exec, "_launch", launch)
+    try:
+        deps, run_dir = _deps(tmp_path)
+        brief = build_domain_brief(_sources(run_dir))
+        result = domain_exec.spawn(
+            _ctx(
+                "t1",
+                "domain.spawn",
+                _spawn_params(
+                    brief, lease_window_s=599, min_run_window_s=600
+                ),
+                run_dir,
+            ),
+            deps,
+        )
+    finally:
+        monkey.undo()
+
+    assert result.status == "failed"
+    assert result.error_class == "budget_gate_refused"
+    assert result.metrics["lease_window_s"] == 599
+    assert launch.calls == []
+
+
+def test_spawn_without_grant_cards_is_refused(tmp_path):
+    """租借凭证（spawn 侧自核）：发车必须带卡——设备 env 无从钉＝租借
+    边界的机器面落空（分型退役后恒租借型，无「没租就不带卡」的对偶形态）。"""
+    launch = _FakeLaunch()
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(domain_exec, "_launch", launch)
+    try:
+        deps, run_dir = _deps(tmp_path)
+        brief = build_domain_brief(_sources(run_dir))
+        no_cards = domain_exec.spawn(
+            _ctx(
+                "t1",
+                "domain.spawn",
+                _spawn_params(brief=brief, lease_window_s=14400, grant_cards=[]),
+                run_dir,
+            ),
+            deps,
+        )
+        assert no_cards.status == "failed"
+        assert no_cards.error_class == "contract_violation"
+        assert "grant_cards" in no_cards.error
+    finally:
+        monkey.undo()
+    assert launch.calls == []
+
+
+def test_spawn_rejects_brief_that_fails_the_vocabulary(tmp_path):
+    """brief 不过词表门＝生成面 bug，契约失败点名（校验器会拒的件就不该
+    派到 spawn）；不起进程。"""
+    launch = _FakeLaunch()
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(domain_exec, "_launch", launch)
+    try:
+        deps, run_dir = _deps(tmp_path)
+        result = domain_exec.spawn(
+            _ctx("t1", "domain.spawn", _spawn_params(brief={"schema_version": "1.0"}), run_dir),
+            deps,
+        )
+    finally:
+        monkey.undo()
+
+    assert result.status == "failed"
+    assert result.error_class == "contract_violation"
+    assert result.metrics["validation_errors"]
+    assert launch.calls == []
+
+
+# ---------------------------------------------------------------- collect
+
+
+def _spawn_for_collect(
+    tmp_path: Path, *, launch: _FakeLaunch | None = None, smi_text: str | None = SMI_TEXT_FREE
+) -> tuple[Path, Path, _FakeLaunch]:
+    """走真 spawn（mock 起进程面）铺盘上事实，出 ``(deps, run_dir, launch)``。"""
+    launch = launch or _FakeLaunch()
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(domain_exec, "_launch", launch)
+    try:
+        deps, run_dir = _deps(tmp_path, scripts=_fake_scripts(smi_text))
+        brief = build_domain_brief(_sources(run_dir))
+        result = domain_exec.spawn(
+            _ctx("t1", "domain.spawn", _spawn_params(brief), run_dir), deps
+        )
+        assert result.ok, result.error
+    finally:
+        monkey.undo()
+    return deps, run_dir, launch
+
+
+def _collect(
+    deps: ExecutorDeps,
+    run_dir: Path,
+    *,
+    monkeypatch: pytest.MonkeyPatch,
+    pid_alive: bool,
+    reaped: list[int] | None = None,
+    **param_overrides: Any,
+) -> Any:
+    """collect 的测试面：判活/收割注入，其余走盘上事实。"""
+    monkeypatch.setattr(domain_exec, "_pid_alive", lambda pid: pid_alive)
+    monkeypatch.setattr(
+        domain_exec, "reap_by_mark", lambda mark: list(reaped or [])
+    )
+    params: dict[str, Any] = dict(
+        slot="serving",
+        macro_cycle=0,
+        round_no=3,
+        max_wait_s=0.0,
+    )
+    params.update(param_overrides)
+    return domain_exec.collect(
+        _ctx("t2", "domain.collect", params, run_dir), deps
+    )
+
+
+def test_collect_verified_result_enters(tmp_path, monkeypatch):
+    """交卷路径：验账过＝进场，metrics 带收账原料（status/proposals 好支数/
+    proposals_rejected 坏支账/best/claimed delta——五裁① 后无控制面申报）
+    ＋收割名单；产物声明走 run 目录相对路径。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    brief = json.loads((workspace / "handoff_brief.json").read_text(encoding="utf-8"))
+    (workspace / "result.json").write_text(
+        json.dumps(_result_from_brief(brief), ensure_ascii=False), encoding="utf-8"
+    )
+
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False, reaped=[999])
+    assert result.ok, result.error
+    assert result.metrics["status"] == "partial"
+    assert result.metrics["proposals"] == 1
+    assert result.metrics["proposals_rejected"] == []
+    assert result.metrics["best_proposal_id"] == "prop-001"
+    assert result.metrics["claimed_e2e_delta_pct"] == 3.0
+    assert result.metrics["reaped_pids"] == [999]
+    assert [a["path"] for a in result.artifacts] == [
+        "domains/serving/c0-r3/result.json"
+    ]
+
+
+def test_collect_validation_failure_names_every_error(tmp_path, monkeypatch):
+    """验账不过＝契约失败整份拒收：错误逐条点名进 metrics（代理可修后重交
+    ——半可信的回账比没有回账危险）。样例＝交付纪律矛盾（exhausted 带提案）；
+    brief_id 对账挂 v2（五裁⑤）不在 v1 拒收面。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    brief = json.loads((workspace / "handoff_brief.json").read_text(encoding="utf-8"))
+    stale = _result_from_brief(brief)
+    stale["status"] = "exhausted"  # 带提案＝交付纪律矛盾
+    (workspace / "result.json").write_text(
+        json.dumps(stale, ensure_ascii=False), encoding="utf-8"
+    )
+
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert result.status == "failed"
+    assert result.error_class == "contract_violation"
+    assert any(
+        "proposals" in line for line in result.metrics["validation_errors"]
+    )
+
+
+def test_collect_unparseable_result_fails_with_tail(tmp_path, monkeypatch):
+    """半写的卷（插件被杀在 flush 中途）＝失败带文件尾，机器层裁重跑或换轮。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    (workspace / "result.json").write_text('{"status": "part', encoding="utf-8")
+
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert result.status == "failed"
+    assert result.error_class == "script_failed"
+    assert result.metrics["result_unparseable"] is True
+
+
+def test_collect_exit_without_result_carries_stdout_tail(tmp_path, monkeypatch):
+    """无卷退出：插件崩了/被外部收割没写卷＝失败带 stdout 尾（排障不用猜，
+    完整日志在 spawn.stdout.log）。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    (workspace / "spawn.stdout.log").write_text(
+        "Traceback (most recent call last):\nRuntimeError: boom\n", encoding="utf-8"
+    )
+
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False, reaped=[777])
+    assert result.status == "failed"
+    assert result.error_class == "script_failed"
+    assert result.metrics["exit_without_result"] is True
+    assert "Traceback" in result.metrics["stdout_tail"]
+    assert result.metrics["reaped_pids"] == [777]
+
+
+def test_collect_still_running_hands_control_back_to_machine(tmp_path, monkeypatch):
+    """仍在跑（活着、没卷、没到期、max_wait 尽）＝succeeded 带 still_running
+    ——tick 有界（max_wait 封顶）才能响应 pause/stop，机器层下 tick 再派。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+
+    result = _collect(
+        deps, run_dir, monkeypatch=monkeypatch, pid_alive=True, max_wait_s=0.05
+    )
+    assert result.ok, result.error
+    assert result.metrics["still_running"] is True
+    assert result.metrics["pid"] == 424242
+    assert result.metrics["lease_remaining_s"] > 0
+
+
+def test_collect_lease_expired_runs_the_kill_ladder(tmp_path, monkeypatch):
+    """租约到期＝三层超时梯的外层收队：TERM 组→宽限→KILL 组→REAP 收割；
+    失败类别是业务结论（script_failed）而非 timeout——租约是结论不是抖动，
+    派发层不得按可重试自动重发。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+
+    # 把记账的租约改成已过期（collect 只认盘上事实——墙钟不随重启漂）
+    record_path = workspace / "spawn.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record["deadline_epoch"] = time.time() - 10.0
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+
+    terminated: list[int] = []
+    killed: list[int] = []
+    reaped_marks: list[str] = []
+    monkeypatch.setattr(domain_exec, "_pid_alive", lambda pid: True)  # 全程赖着不走
+    monkeypatch.setattr(
+        domain_exec, "_terminate_spawned", lambda pid: terminated.append(pid)
+    )
+    monkeypatch.setattr(
+        domain_exec, "_final_kill_spawned", lambda pid: killed.append(pid)
+    )
+    monkeypatch.setattr(
+        domain_exec, "reap_by_mark", lambda mark: reaped_marks.append(mark) or [555]
+    )
+    monkeypatch.setattr(domain_exec, "KILL_GRACE_S", 0.05)
+
+    params: dict[str, Any] = dict(
+        slot="serving", macro_cycle=0, round_no=3, max_wait_s=0.0
+    )
+    result = domain_exec.collect(
+        _ctx("t2", "domain.collect", params, run_dir), deps
+    )
+
+    assert result.status == "failed"
+    assert result.error_class == "script_failed"
+    assert result.metrics["lease_expired"] is True
+    assert terminated == [record["pid"]]
+    assert killed == [record["pid"]]  # 宽限尽了还活着＝补 KILL
+    assert reaped_marks == [record["reap_mark"]]
+    assert result.metrics["reaped_pids"] == [555]
+    assert "三层超时梯" in result.error
+
+
+def test_collect_missing_facts_is_contract_failure(tmp_path, monkeypatch):
+    """收账前提缺失＝契约失败点名（先 spawn 后 collect）：无 spawn.json／无
+    brief／记账缺 deadline_epoch（收队决定不吃坏记账——杀活进程的动作
+    没有租约依据就不做）。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+
+    # 无 spawn.json（工作区整个不在场）
+    nothing = domain_exec.collect(
+        _ctx(
+            "t2",
+            "domain.collect",
+            dict(slot="quant", macro_cycle=0, round_no=3),
+            run_dir,
+        ),
+        deps,
+    )
+    assert nothing.status == "failed"
+    assert nothing.error_class == "contract_violation"
+
+    # 有 brief 无 spawn.json
+    workspace = _spawned_workspace(run_dir)
+    (workspace / "spawn.json").unlink()
+    no_record = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=True)
+    assert no_record.status == "failed"
+    assert "spawn.json" in no_record.error
+
+    # 记账缺 deadline_epoch（收队决定吃这个值）
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    record_path = workspace / "spawn.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record.pop("deadline_epoch")
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+
+    terminated: list[int] = []
+    monkeypatch.setattr(domain_exec, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(
+        domain_exec, "_terminate_spawned", lambda pid: terminated.append(pid)
+    )
+    bad_deadline = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=True)
+    assert bad_deadline.status == "failed"
+    assert bad_deadline.error_class == "contract_violation"
+    assert "deadline_epoch" in bad_deadline.error
+    assert terminated == []  # 没杀——坏记账不是租约
+
+
+def test_collect_survives_a_spine_restart_from_disk_facts(tmp_path, monkeypatch):
+    """崩恢复形态：脊柱死过重启，collect 只凭盘上事实收账（brief/spawn.json/
+    result.json），不依赖内存态——进程判活走 pid。"""
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    brief = json.loads((workspace / "handoff_brief.json").read_text(encoding="utf-8"))
+    (workspace / "result.json").write_text(
+        json.dumps(_result_from_brief(brief), ensure_ascii=False), encoding="utf-8"
+    )
+
+    # 新构造的 deps＝新进程视角（零内存态，一切从盘上读）
+    fresh_deps, _ = _deps(tmp_path)
+    result = _collect(fresh_deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert result.ok, result.error
+    assert result.metrics["status"] == "partial"
+    assert result.metrics["proposals"] == 1

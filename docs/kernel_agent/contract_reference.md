@@ -73,7 +73,7 @@ change 三面全在：serving_flags/env/files。files[] 含 path/sha256，可带
 
 ## 使用命令
 
-共享前缀 `python -m msagent.kernel_agent --brief <文件> --run-root <run根>`：
+共享前缀 `python -m domain_agents.kernel --brief <文件> --run-root <run根>`：
 
 - validate-input / render-prompt / prepare / test / pack；restore --context <计划> [--label <历史成功轮>] 恢复并复验；apply-package --package <包目录> --target <workspace内隔离树> [--reverse] 显式应用/反向恢复，不自动接旧流程。
 - deliver --context <prior_artifact绝对路径> --label candidate-001 --summary ... --rationale ... --expected-metric kernel_avg_us --expected-delta-pct -5 --conditions ... --turns-used <已知整数> --runtime <真实运行时> [--status completed|partial]。

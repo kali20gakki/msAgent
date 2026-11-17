@@ -16,10 +16,10 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from msagent.agent_sdk import AgentSDK, ToolRegistry
+from domain_agents.common.agent_sdk import AgentSDK, ToolRegistry
 
 # 手动真实集成验证入口：需要模型认证、会产生费用，不纳入普通 pytest 单元回归。
-# 留在 scripts 提供 --case/--model/--output 命令行入口；确定性测试在 tests/ut/agent_sdk。
+# 留在 scripts 提供 --case/--model/--output 命令行入口；确定性测试在 tests/domain_agents/common/agent_sdk。
 # 所有角色、服务夹具和证据写入 artifacts 独立目录，不调用业务 Tuner 编排器。
 MCP_SOURCE = '''from mcp.server.fastmcp import FastMCP
 import sys

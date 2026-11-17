@@ -1,6 +1,6 @@
 # Agent SDK 角色配置说明
 
-角色 SDK 位于 `msagent.agent_sdk`，自身不启动 Tuner 协调器。当前 Tuner kernel 域已通过 kernel_agent_entry → kernel_agent.launcher → run_role 接入；通用 domains/sdk_entry.py 也复用同一接口。YAML 注册不自动增加调度阶段。kernel launcher 自建 SDK 时使用 max_depth=0、max_calls=1，默认不开放子角色；需由调用方调整执行策略才能使用 kernel 的 subagents。
+角色 SDK 位于 `domain_agents.common.agent_sdk`，自身不启动 Tuner 协调器。当前 Tuner kernel 域已通过 kernel_agent_entry → kernel_agent.launcher → run_role 接入；通用 domains/sdk_entry.py 也复用同一接口。YAML 注册不自动增加调度阶段。kernel launcher 自建 SDK 时使用 max_depth=0、max_calls=1，默认不开放子角色；需由调用方调整执行策略才能使用 kernel 的 subagents。
 
 ## 安装目录与配置约定
 
@@ -20,7 +20,7 @@ work/tuner-workspace/
   .agents/skills/operator-guide/SKILL.md
 ```
 
-配置字段以统一的 [`agent-sdk.schema.json`](../src/msagent/agent_sdk/agent-sdk.schema.json) 为准，加载器也使用同一份文件校验每个配置。Schema 与[可复制的配置示例](../src/msagent/agent_sdk/agent-sdk.example.yaml) 随 Python 包发布。安装器可将两者复制到 `agent-sdk.yaml` 旁边；示例中的 `yaml-language-server` 注释可在兼容的 YAML 编辑器中启用校验和字段补全。Python、MCP 和 Skill 资源仍由安装器部署。
+配置字段以统一的 [`agent-sdk.schema.json`](../src/domain_agents/common/agent_sdk/agent-sdk.schema.json) 为准，加载器也使用同一份文件校验每个配置。Schema 与[可复制的配置示例](../src/domain_agents/common/agent_sdk/agent-sdk.example.yaml) 随 Python 包发布。安装器可将两者复制到 `agent-sdk.yaml` 旁边；示例中的 `yaml-language-server` 注释可在兼容的 YAML 编辑器中启用校验和字段补全。Python、MCP 和 Skill 资源仍由安装器部署。
 
 `run_role()` 每次只读取一个配置文件，按以下优先级确定路径：
 
@@ -65,7 +65,7 @@ roles:
 
 构造 `AgentSDK` 时只创建本地并发和生命周期状态，不登录、不连接模型，也不要求传入 API key。实际执行时才创建 `ClaudeAgentOptions(model=..., env=...)` 并调用原生 Claude SDK，由其启动 Claude Code 子进程、发起模型请求。API key 不是构造函数的必填参数。
 
-按照 Hyperloom 的工作目录配置方式，将[环境变量模板](../src/msagent/agent_sdk/agent-sdk.env.example) 安装为 `work/tuner-workspace/.env`，并在本地填写：
+按照 Hyperloom 的工作目录配置方式，将[环境变量模板](../src/domain_agents/common/agent_sdk/agent-sdk.env.example) 安装为 `work/tuner-workspace/.env`，并在本地填写：
 
 ```dotenv
 CLAUDE_MODEL=sonnet
@@ -218,7 +218,7 @@ Skill 工具调用约定。角色或 Skill 明确允许或要求直接读取 `SK
 
 ```python
 from pathlib import Path
-from msagent.agent_sdk import AgentSDK
+from domain_agents.common.agent_sdk import AgentSDK
 
 async def optimize():
     installed = Path("/work/tuner-workspace")

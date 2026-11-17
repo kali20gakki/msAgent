@@ -12,7 +12,7 @@ from contextlib import redirect_stderr
 sys.path.insert(
     0,
     os.path.join(
-        os.path.dirname(__file__), "..", "..", "..", "..", "skills", "accuracy", "compare-result-analyzer", "scripts"
+        os.path.dirname(__file__), "..", "..", "..", "..", "src", "domain_agents", "common", "skills", "accuracy", "compare-result-analyzer", "scripts"
     ),
 )
 

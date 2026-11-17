@@ -18,6 +18,9 @@ sys.path.insert(
     0,
     str(
         Path(__file__).resolve().parents[4]
+        / "src"
+        / "domain_agents"
+        / "common"
         / "skills"
         / "tuner"
         / "vllm-operator-e2e-test"

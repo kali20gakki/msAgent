@@ -10,9 +10,9 @@
 ## 独立命令
 
 ```bash
-python -m msagent.kernel_agent --brief /runs/run-001/brief.json --run-root /runs/run-001 validate-input
-python -m msagent.kernel_agent --brief /runs/run-001/brief.json --run-root /runs/run-001 render-prompt
-python -m msagent.kernel_agent --brief /runs/run-001/brief.json --run-root /runs/run-001 validate-output
+python -m domain_agents.kernel --brief /runs/run-001/brief.json --run-root /runs/run-001 validate-input
+python -m domain_agents.kernel --brief /runs/run-001/brief.json --run-root /runs/run-001 render-prompt
+python -m domain_agents.kernel --brief /runs/run-001/brief.json --run-root /runs/run-001 validate-output
 ```
 
 另有 prepare/test/restore/pack/apply-package/deliver/negative-result。都是 shell CLI 子命令，非伪造 SDK 应用工具。独立 Python 调用入口为 launcher.invoke_kernel，要求真实资源 cleanup 与正向交付的独立 review；未挂旧 Coordinator。
@@ -29,7 +29,7 @@ python -m msagent.kernel_agent --brief /runs/run-001/brief.json --run-root /runs
 详细字段见 [contract_reference.md](contract_reference.md)，原改造与修复记录见 [refactor_review.md](refactor_review.md)。
 
 ```bash
-PYTHONPATH=src python -m unittest discover -s tests/kernel_agent -v
+PYTHONPATH=src python -m unittest discover -s tests/domain_agents/kernel -v
 ```
 
 测试不产生模型费用或占用 NPU。

@@ -81,7 +81,7 @@ Coordinator/phase → analyst 归因并选择算子
 
 位置：artifacts.py::pack（约 92 行起）、delivery.py::deliver（约 41 行起）。pack 要求基线和候选测试均 ok、精度通过、计划/源码匹配；随后直接计算收益并打包，没有 `candidate < baseline` 或多轮 best 选择。deliver 将指定 label 设为 best_proposal_id，并把其轮次标为 kept_internally；不依据收益验证该选择。
 
-使用 tests/kernel_agent/test_support.py 的 create_fixture，prepare → baseline → 将 kernel.py 从 FACTOR=1 改为 FACTOR=0.5 → candidate-001 → deliver，实测得到：
+使用 tests/domain_agents/kernel/test_support.py 的 create_fixture，prepare → baseline → 将 kernel.py 从 FACTOR=1 改为 FACTOR=0.5 → candidate-001 → deliver，实测得到：
 
 ```json
 {"baseline_ok": true, "candidate_ok": true,
@@ -139,7 +139,7 @@ Hyperloom 的 `docs/reference/kernel-execution-path.md` 明确：Kernel REQUEST 
 
 ## 验证记录
 
-- 当前本地环境：`tests/kernel_agent` 与 `tests/ut/agent_sdk` 合跑；禁用全局 pytest 插件自动加载，并将 Windows TEMP/TMP 规范为 resolve 后路径，避免短用户名路径的比较偏差。
+- 当前本地环境：`tests/domain_agents/kernel` 与 `tests/domain_agents/common/agent_sdk` 合跑；禁用全局 pytest 插件自动加载，并将 Windows TEMP/TMP 规范为 resolve 后路径，避免短用户名路径的比较偏差。
 - 适配后测试覆盖配置解析、技能资源复制、默认与显式 run_role 装配，以及现有领域支持库/SDK 回归；未调用真实 Claude 或 NPU。
 - 最终结果：154 passed、1 skipped、596 subtests passed；`git diff --check` 通过。
 - CPU fixture 额外复现了负优化可交付及唯一坏提案顶层通过，两者均在独立临时目录执行，未修改工程测试数据。
@@ -160,7 +160,7 @@ Hyperloom 的 `docs/reference/kernel-execution-path.md` 明确：Kernel REQUEST 
 
 ## 本轮最终验证
 
-- tests/kernel_agent 与 tests/ut/agent_sdk：179 passed、1 skipped、601 subtests passed。Windows 跳过 POSIX 专属进程树检查。
+- tests/domain_agents/kernel 与 tests/domain_agents/common/agent_sdk：179 passed、1 skipped、601 subtests passed。Windows 跳过 POSIX 专属进程树检查。
 - 新增独立 iterations/launcher/package/stopping/validation 模块 Ruff 检查通过；git diff --check 通过。
 - 覆盖首次稳定收益不提前停止、连续小收益的保留/收敛、候选耗尽、载体指纹错误、同窗基线漂移、构造失败/异常/取消清场等回归分支。
-- 旧 src/msagent/tuner_orchestrator 与 skills 无本轮差异，也无 SDK/kernel 入口接线；未调用真实模型、MCP 服务或 NPU/E2E。
+- 旧 src/tuner 与 skills 无本轮差异，也无 SDK/kernel 入口接线；未调用真实模型、MCP 服务或 NPU/E2E。

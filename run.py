@@ -27,7 +27,7 @@ sys.path.insert(0, str(src_path))
 
 
 def main() -> None:
-    from msagent.cli.bootstrap.app import cli
+    from tuner.bootstrap.app import cli
 
     cli()
 

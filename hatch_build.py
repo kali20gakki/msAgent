@@ -44,8 +44,6 @@ except ModuleNotFoundError:  # pragma: no cover - build dependency is not instal
             self.config = config or {}
 
 
-DEFAULT_SKILLS_SOURCE_DIR_NAME = "skills"
-DEFAULT_SKILLS_TARGET_DIR = "resources/configs/default/skills"
 CANNBOT_SOURCE_DIR = "/workspace/code/cannbot-skills"
 CANNBOT_SKILLS_DIR_ENV = "CANNBOT_SKILLS_DIR"
 CANNBOT_TARGET_DIR = "resources/configs/default/cannbot-skills"
@@ -71,9 +69,6 @@ class CustomBuildHook(BuildHookInterface):
         generated_version_info = self._ensure_version_info_file()
         force_include[str(generated_version_info)] = self._version_info_distribution_path()
 
-        bundled_skills_dir = self._ensure_bundled_skills_dir()
-        if bundled_skills_dir is not None:
-            force_include[str(bundled_skills_dir)] = DEFAULT_SKILLS_TARGET_DIR
 
         cannbot_dir = self._ensure_bundled_cannbot_dir()
         if cannbot_dir is not None:
@@ -104,26 +99,8 @@ class CustomBuildHook(BuildHookInterface):
     def _version_info_distribution_path(self) -> str:
         if self.target_name == "sdist":
             return VERSION_INFO_FILE_NAME
-        return f"msagent/{VERSION_INFO_FILE_NAME}"
-
-    def _ensure_bundled_skills_dir(self) -> Path | None:
-        if self.target_name != "wheel":
-            return None
-
-        source_dir = Path(self.root) / DEFAULT_SKILLS_SOURCE_DIR_NAME
-        if not source_dir.is_dir():
-            return None
-
-        generated_dir = Path(self.directory) / "msagent-build" / "skills"
-        shutil.rmtree(generated_dir, ignore_errors=True)
-
-        def _ignore(_path: str, names: list[str]) -> set[str]:
-            ignored = {name for name in names if name in {".git", "__pycache__"}}
-            ignored.update(name for name in names if name.endswith((".pyc", ".pyo")))
-            return ignored
-
-        shutil.copytree(source_dir, generated_dir, ignore=_ignore)
-        return generated_dir
+        # 运行时读者＝tuner.bootstrap.legacy._load_version_info（tuner 包根）
+        return f"tuner/{VERSION_INFO_FILE_NAME}"
 
     def _ensure_bundled_cannbot_dir(self) -> Path | None:
         """把 cannbot-skills 仓库（知识 md/代码模板）打进 wheel 的 resources 下，

@@ -1,10 +1,10 @@
 # 外部 agent 接入指南
 
-本指南说明如何把 agent 接入现役调优编排器。字段、类型和结果样例见 [域代理 I/O 规约](domain_agent_io_contract.md)；运行时以 `src/msagent/tuner_orchestrator/domains/` 的实现为准。
+本指南说明如何把 agent 接入现役调优编排器。字段、类型和结果样例见 [域代理 I/O 规约](domain_agent_io_contract.md)；运行时以 `src/tuner/domains/` 的实现为准。
 
 ## 1. 登记一个 agent
 
-接入归代码，不再在 run 目录手写 `domain_plugins.json`。在 `src/msagent/tuner_orchestrator/domains/registry.py` 的 `BUILTIN_AGENTS` 加条目，例如：
+接入归代码，不再在 run 目录手写 `domain_plugins.json`。在 `src/tuner/domains/registry.py` 的 `BUILTIN_AGENTS` 加条目，例如：
 
 ```python
 "quant": {
@@ -23,7 +23,7 @@
 - 启动时默认调用全部已登记域；用 `python run.py tuner ... --skip-domains ...` 跳过可选域，不能跳过 kernel。跳过名单随 run 保存，恢复时沿用。旧 `domain_plugins.json` 不参与运行时装载；保留盘上老文件，不必删除。
 - 所有 agent 都是**租借型**，不再登记 `form` 或 `impl`。brief 带卡、端口和租期；agent 在租期内自行实验，并在交卷前释放占用。正结果只交**恰一支完整配置快照**，负结果可不交提案。
 
-现役 kernel 条目通过 `kernel_agent_entry.py` 启动，**不需要任何环境变量**：角色配置 `agent-sdk.yaml` 随包分发（`resources/` 在 wheel 的 packages 里），缺省直接用包内那份；editable 安装时解析到检出树那份，所以机器上对该文件做的部署面改动（如换 model）自动生效。要换 profile 才用覆盖口：`--config` 显式值 > `TUNER_KERNEL_AGENT_CONFIG` 环境变量 > 随包那份。`sdk_entry.py` 型域 agent 同一套解析序（覆盖口是 `TUNER_DOMAIN_AGENT_CONFIG`），登记表 `invocation` 写 `{python} -m msagent.tuner_orchestrator.domains.sdk_entry --role <角色> {brief}` 即可，表内不得出现机器绝对路径。
+现役 kernel 条目通过 `kernel_agent_entry.py` 启动，**不需要任何环境变量**：角色配置 `agent-sdk.yaml` 随包分发（`resources/` 在 wheel 的 packages 里），缺省直接用包内那份；editable 安装时解析到检出树那份，所以机器上对该文件做的部署面改动（如换 model）自动生效。要换 profile 才用覆盖口：`--config` 显式值 > `TUNER_KERNEL_AGENT_CONFIG` 环境变量 > 随包那份。`sdk_entry.py` 型域 agent 同一套解析序（覆盖口是 `TUNER_DOMAIN_AGENT_CONFIG`），登记表 `invocation` 写 `{python} -m tuner.domains.sdk_entry --role <角色> {brief}` 即可，表内不得出现机器绝对路径。
 
 ## 2. 接收任务书
 
@@ -46,6 +46,6 @@ kernel 的 `kernel_context/`（run 根下）是**可选的策展设施**，不�
 - `domains/serving_config_stub.py`：不调用模型的确定性参考实现，展示读 brief、写完整快照、原子交卷与负结果。它不是已经完成实际 NPU 实验的优化 agent。
 - `domains/kernel_agent_entry.py`：kernel 外部 agent 的启动桥、独立验账和租借收尾。
 - `domains/sdk_entry.py`：通用 SDK 角色启动器；配置缺省用随包那份，`--config` 与 `TUNER_DOMAIN_AGENT_CONFIG` 是覆盖口。
-- `tests/skills/tuner-orchestrator/test_domain_reference_plugin.py`：参考桩的真实子进程接入测试；`test_domain_handoff.py` 和 `test_domain_wiring.py` 检查字段验收及调起、回账接线。
+- `tests/tuner/test_domain_reference_plugin.py`：参考桩的真实子进程接入测试；`test_domain_handoff.py` 和 `test_domain_wiring.py` 检查字段验收及调起、回账接线。
 
 接入新 agent 时至少检查：登记表装配、参数占位符替换、任务书路径与租借凭证、正负结果验收、进程超时及收割、同槽位重调的调用次数。通过本地测试并不等于 115 环境的真机验证；装机、核对版本、发车要分开，运行中的 run 不装机。

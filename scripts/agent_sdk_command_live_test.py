@@ -14,7 +14,7 @@ from pathlib import Path
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from msagent.agent_sdk import AgentSDK
+from domain_agents.common.agent_sdk import AgentSDK
 
 FIXTURE = """import json,os,pathlib,subprocess,sys,time
 root=pathlib.Path(__file__).parent

@@ -16,7 +16,7 @@ async with AgentSDK(config_path=checkout / "resources/configs/agent-sdk.yaml") a
 底层 run_role 不做领域验收。独立验收入口：
 
 ```python
-from msagent.kernel_agent.launcher import invoke_kernel
+from domain_agents.kernel.launcher import invoke_kernel
 
 result = await invoke_kernel(
     brief_path=brief_path, run_root=run_root,
@@ -49,7 +49,7 @@ cleanup(context) 是 async 回调，租借型必填，必须停止并等待实�
 launcher 在模型调用前启动统一预算，传原生 max_turns；退出时执行清场回调并关闭自有 SDK，再检查冻结输入、SDK 状态、文件/data 一致、有效提案与独立审查。终局实际 num_turns 写 evidence/invocation_receipt.json，保持模型文件与 SDK.data 镜像不变。
 
 ```bash
-PYTHONPATH=src python -m unittest discover -s tests/kernel_agent -v
+PYTHONPATH=src python -m unittest discover -s tests/domain_agents/kernel -v
 ```
 
 测试使用临时目录、合成 CPU harness 与替换后的模型执行，覆盖配置物化、证据检查、best/恢复、输出失败分支与生命周期；不调用真实模型或 NPU。

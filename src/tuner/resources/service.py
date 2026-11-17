@@ -1,0 +1,320 @@
+"""推理服务的启动与停止。
+
+**启动**：以独立进程组方式后台启动，PID 写入 ``baseline/serve.pid``，启动命令与
+配置快照写入 ``baseline/serve.log``。随后轮询 ``/v1/models`` 直到返回 200 或超时。
+
+**停止**：读取 PID 文件，按**进程组**终止（Linux 下 ``killpg``）。服务会派生多个
+子进程（worker、tokenizer 等），只杀主进程会留下孤儿继续占用显存与端口。
+
+**禁止按命令行模式匹配查找进程**（如 ``pkill -f vllm``）：Tuner 自身的命令行参数
+中也包含 "vllm" 字样，模式匹配会杀死 Tuner 进程本身。本模块只操作自己 PID 文件
+记录的进程组，不扫描进程表。
+
+Linux 为目标平台，使用进程组信号；Windows 下退化为终止进程树（开发期兼容）。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+__all__ = ["ServiceHandle", "ServiceManager"]
+
+# 停止服务时等待优雅退出的时长，超时后强制终止
+GRACEFUL_STOP_TIMEOUT_SEC = 30.0
+# 健康检查的轮询间隔
+HEALTH_POLL_INTERVAL_SEC = 5.0
+# 强制终止用的信号。Windows 无 SIGKILL，该平台下 _signal_group 改用 taskkill /F，
+# 信号值不参与实际发送，此处仅作占位。
+if sys.platform == "win32":
+    FORCE_KILL_SIGNAL = signal.SIGTERM
+else:
+    FORCE_KILL_SIGNAL = signal.SIGKILL
+
+
+@dataclass
+class ServiceHandle:
+    """一次服务启动的句柄。
+
+    ``pgid`` 为进程组 ID（Linux），停止时按它终止整组；Windows 下与 ``pid`` 相同。
+    """
+
+    pid: int
+    pgid: int
+    port: int
+    command: list[str]
+    log_path: Path
+    pid_path: Path
+
+    def as_dict(self) -> dict[str, Any]:
+        """出：可序列化字典（供生效态记录与事件）。"""
+        return {
+            "pid": self.pid,
+            "pgid": self.pgid,
+            "port": self.port,
+            "command": self.command,
+            "log_path": str(self.log_path),
+        }
+
+
+class ServiceManager:
+    """服务进程的生命周期管理。
+
+    入参 ``run_dir`` 决定 PID 文件与日志的位置（``baseline/serve.pid`` 与
+    ``baseline/serve.log``）；``health_check`` 为可替换的健康检查函数，便于测试。
+    """
+
+    def __init__(
+        self,
+        run_dir: Path,
+        *,
+        health_check: Any | None = None,
+    ) -> None:
+        self.run_dir = Path(run_dir)
+        self.pid_path = self.run_dir / "baseline" / "serve.pid"
+        self.log_path = self.run_dir / "baseline" / "serve.log"
+        self.lease_path = self.run_dir / "baseline" / "service_lease.json"
+        self._health_check = health_check
+
+    # ------------------------------------------------------------ 启动
+
+    def start(
+        self,
+        command: list[str],
+        *,
+        port: int,
+        env: dict[str, str] | None = None,
+        cwd: Path | None = None,
+    ) -> ServiceHandle:
+        """后台启动服务并记录 PID。
+
+        入：``command`` 启动命令（已解析为参数列表）、``port`` 服务端口、
+        ``env`` 额外环境变量（与当前环境合并，典型为 ``ASCEND_RT_VISIBLE_DEVICES``）、
+        ``cwd`` 工作目录。
+        出：:class:`ServiceHandle`。进程以独立进程组启动，便于整组终止。
+
+        注意本方法不等待服务就绪，需随后调用 :meth:`wait_healthy`。
+        """
+        self.pid_path.parent.mkdir(parents=True, exist_ok=True)
+        merged_env = {**os.environ, **(env or {})}
+
+        with self.log_path.open("a", encoding="utf-8") as log:
+            log.write(f"\n=== start {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+            log.write(f"command: {' '.join(command)}\n")
+            if env:
+                log.write(f"env: {env}\n")
+            log.flush()
+
+            popen_kwargs: dict[str, Any] = {
+                "stdout": log,
+                "stderr": subprocess.STDOUT,
+                "cwd": str(cwd) if cwd else None,
+                "env": merged_env,
+            }
+            if sys.platform == "win32":
+                # Windows：新建进程组，便于后续整组终止
+                popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                # Linux：setsid 使服务脱离当前会话，成为新进程组的组长。
+                # 这样终止时可按组杀，不会漏掉服务派生的 worker 子进程。
+                popen_kwargs["start_new_session"] = True
+
+            process = subprocess.Popen(command, **popen_kwargs)
+
+        if sys.platform == "win32":
+            pgid = process.pid
+        else:
+            pgid = os.getpgid(process.pid)
+        self.pid_path.write_text(str(process.pid), encoding="utf-8")
+        self._write_lease(process.pid, pgid, port, env)
+
+        return ServiceHandle(
+            pid=process.pid,
+            pgid=pgid,
+            port=port,
+            command=command,
+            log_path=self.log_path,
+            pid_path=self.pid_path,
+        )
+
+    def _write_lease(
+        self, pid: int, pgid: int, port: int, env: dict[str, str] | None
+    ) -> None:
+        """登记服务占用的进程、端口与计算卡。
+
+        入：``pid`` 进程号、``pgid`` 进程组号、``port`` 端口、``env`` 启动时追加的
+        环境变量（卡号从中取）。出：无（写 ``baseline/service_lease.json``）。
+
+        同时记录该进程号所属的 PID 命名空间身份。控制面在容器内运行时，PID 文件里
+        的进程号在宿主机上指向另一个进程甚至不存在——按它在宿主机执行终止会打错
+        目标，而显存与端口不会释放。故一并给出在当前部署下可直接使用的终止命令。
+        """
+        namespace = _pid_namespace()
+        stop_command = f"kill -- -{pgid}"
+        if namespace.get("in_container"):
+            stop_command = (
+                f"docker exec <容器名> kill -- -{pgid}"
+                "  # 进程号属容器命名空间，须在容器内终止"
+            )
+        payload = {
+            "pid": pid,
+            "pgid": pgid,
+            "port": port,
+            "npu_devices": (env or {}).get("ASCEND_RT_VISIBLE_DEVICES"),
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "pid_namespace": namespace,
+            "stop_command": stop_command,
+        }
+        try:
+            self.lease_path.write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass  # 登记失败不应阻止服务启动，缺登记由 BL-5 门禁反映
+
+    def wait_healthy(self, port: int, *, timeout_sec: float = 600.0) -> bool:
+        """轮询服务健康端点直到就绪。
+
+        入：``port`` 服务端口、``timeout_sec`` 超时秒数（服务加载模型通常需要数分钟）。
+        出：是否在超时前就绪。
+        """
+        check = self._health_check or _default_health_check
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if check(port):
+                return True
+            time.sleep(HEALTH_POLL_INTERVAL_SEC)
+        return False
+
+    # ------------------------------------------------------------ 停止
+
+    def stop(self, *, timeout_sec: float = GRACEFUL_STOP_TIMEOUT_SEC) -> bool:
+        """按 PID 文件记录的进程组终止服务。
+
+        入：``timeout_sec`` 等待优雅退出的时长，超时则强制终止。
+        出：是否执行了终止操作（PID 文件不存在或进程已退出时返回 False）。
+
+        先发 SIGTERM 给整个进程组，等待退出；仍存活则发 SIGKILL。完成后删除 PID
+        文件，避免后续误判服务仍在运行。
+        """
+        pid = self.read_pid()
+        if pid is None:
+            return False
+
+        from tuner.state.reconcile import _pid_alive
+
+        if not _pid_alive(pid):
+            self._clear_pid_file()
+            return False
+
+        _signal_group(pid, signal.SIGTERM)
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if not _pid_alive(pid):
+                self._clear_pid_file()
+                return True
+            time.sleep(0.5)
+
+        # 优雅退出超时：强制终止整组
+        _signal_group(pid, FORCE_KILL_SIGNAL)
+        time.sleep(1.0)
+        self._clear_pid_file()
+        return True
+
+    def read_pid(self) -> int | None:
+        """入：无。出：PID 文件中记录的进程号；文件不存在或内容非法时返回 None。"""
+        try:
+            return int(self.pid_path.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return None
+
+    def is_running(self) -> bool:
+        """入：无。出：PID 文件记录的进程是否仍存活。"""
+        from tuner.state.reconcile import _pid_alive
+
+        pid = self.read_pid()
+        return pid is not None and _pid_alive(pid)
+
+    def _clear_pid_file(self) -> None:
+        """出：无（删除 PID 文件与服务登记，避免后续误判服务仍在运行）。"""
+        for path in (self.pid_path, self.lease_path):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+def _pid_namespace() -> dict[str, Any]:
+    """出：当前进程所属 PID 命名空间的身份信息。
+
+    含主机名、命名空间 inode 以及是否处于容器内。容器内外的进程号互不通用，记录
+    这些信息才能判断 PID 文件里的号码在哪个视角下有效。
+    """
+    import socket
+
+    info: dict[str, Any] = {"hostname": socket.gethostname(), "in_container": False}
+    if sys.platform == "win32":
+        return info
+    try:
+        info["ns_inode"] = os.readlink("/proc/self/ns/pid")
+    except OSError:
+        pass
+    # 容器判别：cgroup 路径含 docker/containerd，或存在 /.dockerenv
+    try:
+        if Path("/.dockerenv").exists():
+            info["in_container"] = True
+        else:
+            cgroup = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+            info["in_container"] = any(
+                marker in cgroup for marker in ("docker", "containerd", "kubepods")
+            )
+    except OSError:
+        pass
+    return info
+
+
+def _signal_group(pid: int, sig: int) -> None:
+    """向进程所在的整个进程组发送信号。
+
+    入：``pid`` 组长进程号、``sig`` 信号。出：无（进程已退出时静默忽略）。
+
+    Linux 用 ``killpg``——服务派生的 worker 子进程同属一组，只杀主进程会留下孤儿
+    继续占用显存与端口。Windows 无进程组信号，退化为 ``taskkill /T`` 终止进程树。
+    """
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            check=False,
+            capture_output=True,
+        )
+        return
+    try:
+        os.killpg(os.getpgid(pid), sig)
+    except ProcessLookupError:
+        pass  # 进程已退出
+    except PermissionError:
+        # 无权限终止（跨用户进程）：退化为只杀主进程
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def _default_health_check(port: int) -> bool:
+    """默认健康检查：请求 ``/v1/models`` 并判断是否返回 200。
+
+    入：``port`` 服务端口。出：服务是否就绪。
+    """
+    from tuner.resources.http import get_ok
+
+    return get_ok(f"http://127.0.0.1:{port}/v1/models", timeout_sec=5.0)

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from conftest import make_baseline, make_round, run_legacy, run_shell
 
-from msagent.tuner_orchestrator.state import decision
+from tuner.state import decision
 
 # ---------------------------------------------------------------- 缺陷①：排序
 
