@@ -7,7 +7,7 @@
 一条命令跑门 ①–⑤；⑥（commit 面＋刀账）与 ⑦（17 验收）是人工面，脚本打
 提示并显式标 MANUAL。退出码 0＝全过，1＝有门红（CI 可用）。
 
-- 门 ① 全量回归：``pytest tests --ignore=tests/whl_validator``。族外零新增＝
+- 门 ① 全量回归：``pytest tests``。族外零新增＝
   失败集合必须落在**已知预存失败集**内（tests/ut/core/test_storage_layout.py
   的 4 恒败＋1 摆动，11-11 S0 收口期全量跑＋单文件跑双源逐名定谳）。唯一
   例外＝语料在场性 canary 的**自拆式豁免**：库内确无 active 语料时豁免其红
@@ -114,7 +114,7 @@ def _corpus_canary_exempt() -> bool:
 
 
 def _gate_full_regression() -> tuple[bool, str]:
-    code, failures = _run_pytest(["tests", "--ignore=tests/whl_validator"])
+    code, failures = _run_pytest(["tests"])
     if code == 0:
         return True, "全量回归零失败（预存失败集顺手清了，报告里提一笔）"
     unexpected = [f for f in failures if f not in KNOWN_PRESET_FAILURES]

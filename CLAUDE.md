@@ -53,7 +53,7 @@ launch 发车 → ATTRIBUTION 热点归因（候选排序）→ 选型（用户�
 ## 4. 验证 SOP（所有验证面）
 
 **代码面**：
-- 新用例 + 全量回归（当前全量基线 3084 passed，口径 `--ignore=tests/whl_validator`——该目录采集错系环境预存、validator_core 不在 venv，stash 实证与码面无关）；Windows 预存败**逐名一致＝零新增**才可豁免（storage_layout 家族系预存、历史 4↔5 摆动）；ruff 预存错不修（bf7f99a 定谳，新码面零差即可）；修 bug 须配双向对照用例（防 expected 构造错误型——修前任何正确实现都 fail 的 bug，修复用例要两个方向都验证）。
+- 新用例 + 全量回归（`tests/whl_validator` 已随工作台退役删除，回归不再需要 `--ignore`）；Windows 预存败**逐名一致＝零新增**才可豁免（storage_layout 家族系预存、历史 4↔5 摆动）；ruff 预存错不修（bf7f99a 定谳，新码面零差即可）；修 bug 须配双向对照用例（防 expected 构造错误型——修前任何正确实现都 fail 的 bug，修复用例要两个方向都验证）。
 
 **commit 面验收制**（11-02 拍板即时生效）：
 - 落码毕自 commit＋push 报 hash；验证方验 **commit 面**（不验工作区）；报数错位要认账重走。
