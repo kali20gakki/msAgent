@@ -65,17 +65,16 @@ follow 等待子进程结束并返回其真实退出码，退出前刷新最终�
 --observe-only 继续仅观察已有运行，不启动子进程。
 
 KERNEL agent 面板展示当前槽位的 SDK 主角色与子角色、父子关系和最近 8 条活动摘要，
-每条活动正文约 120 字符；支持探测 run 根目录、槽位工作目录及其一层子目录中的
+每条活动正文约 72 字符；支持探测 run 根目录、槽位工作目录及其一层子目录中的
 agent-sdk/invocations，并按最近的根调用选择对应角色树，避免混入旧重试记录。
 Agent output 单独展示最近 5 条 Agent 文字，包括过程说明、子角色回答和最终总结，
-不做活动摘要式截断；不包含模型内部思考。完整历史仍以 SDK trace 为准。
+静态渲染保留完整文字；实时画面按终端高度保留输出尾部，并明确提示省略行数。
+不包含模型内部思考，完整历史仍以 SDK trace 为准。
 轮次按主角色 AssistantMessage 计数，显示已完成轮次/预算；子角色活动单独归属到对应角色。
-
-python run.py tuner report <run_dir> --round 2 --json
-python run.py tuner replay <run_dir> --json
 
 ```bash
 python run.py tuner report <run_dir> [--round 2] [--json]
+python run.py tuner replay <run_dir> --json
 ```
 
 `events --since` 只返回序号大于给定值的事件，配合 `status` 里的最新序号作书签；`--type` 过滤类型，`--limit` 默认 1000。`--follow` 不会自行结束，程序轮询不要用。`follow --observe-only` 只观察；自起模式为 `follow <run_dir> -- --model X ...`，`--` 后透传给 `run`。`report` 默认优先终报，否则最新轮；尚无报告返回 1。`code-id` 是唯一无需 run 目录的命令，`--expect` 可重复以核实安装体。

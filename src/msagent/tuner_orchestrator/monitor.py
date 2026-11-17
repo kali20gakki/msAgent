@@ -565,17 +565,20 @@ class RunMonitor:
                 # Native child messages are mirrored into the parent stream;
                 # role traces own their hooks, avoiding duplicate tool activity.
                 display = value
-                if kind in ("application_tool", "tool_request") and not value.get("tool_use_id"):
-                    # Older hooks omitted IDs; prefer their matching message block.
-                    if kind == "application_tool" or any(
+                # Older hooks omitted IDs; prefer their matching message block.
+                if (
+                    kind in ("application_tool", "tool_request")
+                    and not value.get("tool_use_id")
+                    and (kind == "application_tool" or any(
                         other.get("type") == "AssistantMessage"
                         and isinstance(other.get("value"), dict)
                         and any(isinstance(block, dict) and block.get("name") == value.get("name")
                                 and block.get("input") == value.get("input")
                                 for block in other["value"].get("content", []))
                         for other in events
-                    ):
-                        continue
+                    ))
+                ):
+                    continue
                 if kind in ("AssistantMessage", "UserMessage"):
                     blocks = value.get("content") or []
                     display = {**value, "content": [block for block in blocks

@@ -1261,6 +1261,7 @@ def test_follow_launch_uses_requested_directory_and_propagates_exit(
     assert "--json" in argv
     assert argv[argv.index("--skip-domains") + 1] == "serving"
     assert captured["cwd"] == Path.cwd()
+    assert captured["env"]["PYTHONIOENCODING"] == "utf-8"
     assert not run_dir.exists()  # observer/log do not pre-populate child's directory
     assert run_dir.with_name("new-run.follow.log").is_file()
     assert captured["updates"] == 2

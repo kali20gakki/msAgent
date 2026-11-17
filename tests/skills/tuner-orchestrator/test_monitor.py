@@ -801,6 +801,7 @@ def test_sdk_role_tree_merges_hooks_answers_and_partial_lines(tmp_path: Path) ->
     monitor = RunMonitor(run_dir)
     frame = monitor.poll()
     assert len(frame.kernel.sdk_roles) == 2
+    assert frame.kernel.turns_seen == 1  # Mirrored child messages do not consume root turns.
     assert all(role["status"] == "completed" for role in frame.kernel.sdk_roles)
     assert sum("tool_use Agent" in line for line in frame.kernel.recent_activity) == 1
     assert any("[reviewer:child] tool_use get_fixture" in line

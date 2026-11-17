@@ -1002,6 +1002,7 @@ def _follow(args: argparse.Namespace) -> int:
     渲染面细节见 ``monitor_render.py``；解析层（事件尾随/产物探测）见
     ``monitor.py``——本函数只做进程生命周期与刷新循环。
     """
+    import os
     import signal
     import subprocess
     import sys
@@ -1045,7 +1046,10 @@ def _follow(args: argparse.Namespace) -> int:
         # Keep child output out of Rich's live display, retaining diagnostics.
         log_path = run_dir.with_name(run_dir.name + ".follow.log")
         with log_path.open("a", encoding="utf-8") as log:
-            child = subprocess.Popen(argv, cwd=Path.cwd(), stdout=log, stderr=subprocess.STDOUT)
+            child = subprocess.Popen(
+                argv, cwd=Path.cwd(), stdout=log, stderr=subprocess.STDOUT,
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            )
 
     monitor = RunMonitor(run_dir)
     out_console, view = live()
