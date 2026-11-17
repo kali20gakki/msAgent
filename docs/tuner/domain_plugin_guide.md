@@ -25,6 +25,8 @@
 
 现役 kernel 条目通过 `kernel_agent_entry.py` 启动，**不需要任何环境变量**：角色配置与提示词随 kernel 包分发（`src/domain_agents/kernel/agent-sdk.yaml`），缺省直接用包内那份；editable 安装时解析到检出树那份，所以机器上对该文件做的部署面改动（如换 model）自动生效。要换 profile 才用覆盖口：`--config` 显式值 > `TUNER_KERNEL_AGENT_CONFIG` 环境变量 > 随包那份。`sdk_entry.py` 型域 agent 同一套解析序（覆盖口是 `TUNER_DOMAIN_AGENT_CONFIG`），登记表 `invocation` 写 `{python} -m tuner.domains.sdk_entry --role <角色> {brief}` 即可，表内不得出现机器绝对路径。
 
+覆盖口的两条运维纪律（真机实锤）：**设了就严格尊重**——哪怕指向不存在的文件也 fail-loud 点名该路径报错、绝不静默回退缺省；**撤口须显式 unset**——改过部署 env 脚本后，长命 shell 里已 `export` 的旧值不会被重新 `source` 撤掉，`--detach` 的子进程会原样继承它。换脚本后要么 `unset` 旧变量、要么开新窗发车。
+
 ## 2. 接收任务书
 
 编排器将 `handoff_brief.json` 写进 `<run_dir>/domains/<slot>/c<cycle>-r<调用次数>/`，kernel 写进 `<run_dir>/kernel/c<cycle>-r<调用次数>/kernel_brief.json`。调用次数由**各槽位分别计数**，不是内层候选轮号。子进程工作目录就是该工作区，`{brief}` 被替换为任务书的绝对路径。
