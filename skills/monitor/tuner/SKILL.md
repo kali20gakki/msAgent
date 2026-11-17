@@ -28,7 +28,7 @@ python run.py tuner run --model <模型名> --config <e2e_config.yaml> \
   --runs-root <run区> --detach --json
 ```
 
-`--budget-minutes` 与 `--max-rounds` 默认不设；仅在任务明确要求时传入。`--skip-domains` 可跳过**可选**域，不能跳过 kernel。kernel 启动依赖部署环境给出的 `TUNER_KERNEL_AGENT_CONFIG`。`--detach` 的返回值只表示子进程已启动，不代表任务完成；随后用状态和事件核验。不要在这份技能里硬编码远端地址、容器名、端口或凭证。
+`--budget-minutes` 与 `--max-rounds` 默认不设；仅在任务明确要求时传入。`--skip-domains` 可跳过**可选**域，不能跳过 kernel。kernel 的角色配置随包分发，缺省零配置即可启动（要换 profile 才设 `TUNER_KERNEL_AGENT_CONFIG`）。`--detach` 的返回值只表示子进程已启动，不代表任务完成；随后用状态和事件核验。不要在这份技能里硬编码远端地址、容器名、端口或凭证。
 
 ## 观察与取证
 

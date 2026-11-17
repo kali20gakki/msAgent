@@ -5,11 +5,11 @@ msagent.tuner_orchestrator.domains.kernel_agent_entry --brief {brief}
 --run-root {run_root}``）。机器面零改：spawn/collect、租约梯、REAP、崩溃
 恢复全部照旧——本件只是 argv 模板的一个普通 python 进程。
 
-``--config``（agent-sdk.yaml 路径）是机器部署面的事实，不是逐次调起都变
-的参数，不进登记表模板（模板只认 {brief}/{run_root}/{python} 三个占位符、
-不许机器绝对路径）。解析序＝``--config`` 显式传入（装机面需要非缺省路径时
-留的口子）→ ``TUNER_KERNEL_AGENT_CONFIG`` 环境变量（与 ``TUNER_CLAUDE_EXE``
-同款口径），两者都缺席即 fail-loud。
+``--config``（agent-sdk.yaml 路径）不进登记表模板（模板只认
+{brief}/{run_root}/{python} 三个占位符、不许机器绝对路径）。解析序＝
+``--config`` 显式值 → ``TUNER_KERNEL_AGENT_CONFIG`` 环境变量 → **随包分发
+的 resources/configs/agent-sdk.yaml**。配置文件跟着代码走，所以缺省什么都
+不用配；前两者只是换 profile 的覆盖口。
 
 分工：launcher（:func:`msagent.kernel_agent.launcher.invoke_kernel`）自带
 四重收口校验（brief 冻结未被改／SDK data 与盘上 result 同一对象／契约
@@ -36,16 +36,20 @@ from typing import Any
 
 __all__ = [
     "CONFIG_ENV_VAR",
+    "CONFIG_RESOURCE_REL",
     "ENTRY_NAME",
     "kernel_cleanup",
     "main",
+    "packaged_config_path",
     "resolve_config_path",
     "spine_review",
 ]
 
 ENTRY_NAME = "kernel-agent-entry"
-# 装机面给非缺省 agent-sdk.yaml 路径留的口子（TUNER_CLAUDE_EXE 同款口径）。
+# 换 profile 时的覆盖口（缺省走随包那份，见 resolve_config_path）。
 CONFIG_ENV_VAR = "TUNER_KERNEL_AGENT_CONFIG"
+# 随包分发的角色配置（相对 resources 包根）
+CONFIG_RESOURCE_REL = "configs/agent-sdk.yaml"
 
 
 async def spine_review(brief: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
@@ -81,20 +85,46 @@ async def kernel_cleanup(context: Any) -> None:
         reap_by_mark(mark)
 
 
+def packaged_config_path() -> Path | None:
+    """出：随包分发的 agent-sdk.yaml（定位不到为 None）。
+
+    ``resources`` 是包（含 ``__init__.py``）且进 wheel 的 packages 列表，故
+    装好的环境里它恒在场；editable 安装时解析到检出树那份——机器上手工改过
+    model 之类的部署面覆盖因此自动生效，不需要再额外指路。
+    """
+    try:
+        from importlib.resources import files
+
+        candidate = files("resources").joinpath(CONFIG_RESOURCE_REL)
+    except (ImportError, ModuleNotFoundError, TypeError):
+        return None
+    try:
+        if candidate.is_file():
+            return Path(str(candidate))
+    except OSError:
+        return None
+    return None
+
+
 def resolve_config_path(cli_value: str | None) -> str:
     """入：``--config`` 的 CLI 值（未传为 None）。出：agent-sdk.yaml 路径。
 
-    解析序＝CLI 显式值 > ``TUNER_KERNEL_AGENT_CONFIG`` 环境变量；两者都
-    缺席即 fail-loud（装机面没接好口子时宁可早炸、不要吃一个 None 猜路径）。
+    解析序＝CLI 显式值 > ``TUNER_KERNEL_AGENT_CONFIG`` 环境变量 > **随包分发
+    的那份**。前两者是覆盖口（装机面要换 profile 时用），缺省不需要任何配置
+    ——配置文件本身跟着代码走，让每台机器再 export 一次等于凭空加一道装机
+    工序，忘了就起不来。三者全缺（包资源都定位不到）才 fail-loud。
     """
     if cli_value:
         return cli_value
     env_value = os.environ.get(CONFIG_ENV_VAR)
     if env_value:
         return env_value
+    packaged = packaged_config_path()
+    if packaged is not None:
+        return str(packaged)
     raise RuntimeError(
-        f"{ENTRY_NAME}: 未给 --config 且 {CONFIG_ENV_VAR} 环境变量未设置"
-        "——agent-sdk.yaml 路径是机器部署面的事实，装机时须接好这个口子"
+        f"{ENTRY_NAME}: 定位不到随包的 {CONFIG_RESOURCE_REL}，且未给 --config／"
+        f"{CONFIG_ENV_VAR}——包资源面异常（装机不完整），请核安装体"
     )
 
 
@@ -128,7 +158,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--config",
         default=None,
-        help=f"agent-sdk.yaml 路径（缺省读 {CONFIG_ENV_VAR} 环境变量）",
+        help=(
+            f"agent-sdk.yaml 路径（缺省用随包那份；{CONFIG_ENV_VAR} 可覆盖）"
+        ),
     )
     parser.add_argument("--brief", required=True, help="handoff_brief.json 落盘路径")
     parser.add_argument("--run-root", required=True, help="run 目录绝对路径")

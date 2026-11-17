@@ -1,8 +1,8 @@
 """域 agent 的 Agent SDK 启动器（登记表 argv 模板的目标）。
 
 读 brief、调起配置中的角色，并比对结构化输出与盘上的交卷文件。
-配置路径可由 --config 或部署环境变量 TUNER_DOMAIN_AGENT_CONFIG 提供；
-登记表无需包含机器绝对路径。
+配置缺省用随包分发的那份；--config 与 TUNER_DOMAIN_AGENT_CONFIG 是换
+profile 的覆盖口。登记表无需包含机器绝对路径。
 """
 
 from __future__ import annotations
@@ -25,15 +25,32 @@ __all__ = [
 ]
 
 ENTRY_NAME = "sdk-entry"
+# 换 profile 时的覆盖口（缺省走随包那份）
 CONFIG_ENV_VAR = "TUNER_DOMAIN_AGENT_CONFIG"
+CONFIG_RESOURCE_REL = "configs/agent-sdk.yaml"
 
 
 def resolve_config_path(cli_value: str | None) -> Path:
-    """使用显式配置路径，或从部署环境获取路径；缺席时拒绝启动。"""
+    """出：角色配置路径。
+
+    解析序＝``--config`` 显式值 → ``TUNER_DOMAIN_AGENT_CONFIG`` 环境变量 →
+    随包分发的 ``resources/configs/agent-sdk.yaml``。配置随代码走，故缺省
+    零配置；前两者是换 profile 的覆盖口。三者全缺才拒绝启动。
+    """
     value = cli_value or os.environ.get(CONFIG_ENV_VAR)
-    if not value:
-        raise ValueError(f"未提供 --config，且 {CONFIG_ENV_VAR} 未设置")
-    return Path(value)
+    if value:
+        return Path(value)
+    try:
+        from importlib.resources import files
+
+        packaged = files("resources").joinpath(CONFIG_RESOURCE_REL)
+        if packaged.is_file():
+            return Path(str(packaged))
+    except (ImportError, ModuleNotFoundError, TypeError, OSError):
+        pass
+    raise ValueError(
+        f"定位不到随包的 {CONFIG_RESOURCE_REL}，且未给 --config／{CONFIG_ENV_VAR}"
+    )
 
 # spawn 注入面（executors/domain.py 的 spawn_env_table）：REAP 标＝本次
 # 发车的收割标记；内层自停预算＝租约减收队余量。

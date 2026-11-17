@@ -528,23 +528,38 @@ def test_spine_review_approves_a_valid_delivery_and_rejects_a_broken_one(
     assert any("approved" in line for line in rejected["errors"])
 
 
-def test_resolve_config_path_prefers_cli_then_env_then_fails_loud(
+def test_resolve_config_path_defaults_to_the_packaged_profile(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """--config 路径解析序：CLI 显式值优先；CLI 缺席落 TUNER_KERNEL_AGENT_CONFIG
-    环境变量；两者都缺席 fail-loud（装机口子没接好时不猜路径）。"""
+    """解析序＝CLI 显式值 > 环境变量 > **随包那份**。
+
+    配置文件跟着代码走（resources 进 wheel 的 packages），所以缺省零配置
+    ——此前要求每台机器 export 一次 TUNER_KERNEL_AGENT_CONFIG 是凭空多加
+    一道装机工序，忘了就起不来；环境变量降级为「换 profile 的覆盖口」。
+    """
     from msagent.tuner_orchestrator.domains.kernel_agent_entry import (
         CONFIG_ENV_VAR,
+        packaged_config_path,
         resolve_config_path,
     )
 
     monkeypatch.setenv(CONFIG_ENV_VAR, "/env/agent-sdk.yaml")
     assert resolve_config_path("/cli/agent-sdk.yaml") == "/cli/agent-sdk.yaml"
-
     assert resolve_config_path(None) == "/env/agent-sdk.yaml"
 
+    # 零配置：两个覆盖口都不给，落随包那份（真在场、可读）
     monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
-    with pytest.raises(RuntimeError, match=CONFIG_ENV_VAR):
+    packaged = packaged_config_path()
+    assert packaged is not None and packaged.is_file()
+    assert resolve_config_path(None) == str(packaged)
+    assert "roles" in packaged.read_text(encoding="utf-8")
+
+    # 连包资源都定位不到才 fail-loud（装机不完整）
+    monkeypatch.setattr(
+        "msagent.tuner_orchestrator.domains.kernel_agent_entry.packaged_config_path",
+        lambda: None,
+    )
+    with pytest.raises(RuntimeError, match="定位不到随包"):
         resolve_config_path(None)
 
 
