@@ -53,6 +53,7 @@ class ClaudeInvocation:
         self.permission_needed = False
         self.execution_limits = (0, 1, {"remaining": 0})
         self.native_agents = None
+        self.runtime_tools: set[str] = set()
 
     async def execute(self, gate) -> tuple[str, dict | None]:
         import claude_agent_sdk as cc
@@ -174,7 +175,13 @@ class ClaudeInvocation:
                 "when its schema permits it and no arguments are needed. Wait for its actual result; do not simulate execution. "
                 "These mappings do not authorize any other tool."
             )
-        if self.call.tool_policy.builtin:
+        if self.call.tool_policy.builtin is None:
+            instructions += (
+                "\n\n[SDK builtin tool invocation protocol]\n"
+                "Use the Claude Code default builtin tools exposed by the runtime. "
+                "Skills, subagents and MCP/application tools remain limited to this role's explicit selections."
+            )
+        elif self.call.tool_policy.builtin:
             instructions += (
                 "\n\n[SDK builtin tool invocation protocol]\n"
                 "Use these YAML builtin tool mappings and each runtime tool's actual argument schema: "
@@ -196,7 +203,7 @@ class ClaudeInvocation:
 
     def _options(self, cc, plugins, skills, gate, denied_mcp=()):
         native = []
-        for name in self.call.tool_policy.builtin:
+        for name in self.call.tool_policy.builtin or ():
             if name not in BUILTIN_TOOLS:
                 raise ValueError(f"Unsupported builtin tool ID: {name}")
             native.extend(BUILTIN_TOOLS[name])
@@ -217,7 +224,7 @@ class ClaudeInvocation:
             "model": self.call.backend.model,
             "env": claude_environment(self.call.backend.model, self.call.backend.env),
             "system_prompt": self._system_prompt(skills),
-            "tools": native,
+            "tools": {"type": "preset", "preset": "claude_code"} if self.call.tool_policy.builtin is None else native,
             # 不走原生自动 allow 快捷路径，统一交 hook/权限回调处理本次策略。
             "allowed_tools": [],
             "disallowed_tools": ["Agent", "Task", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode", *denied_mcp],
@@ -302,7 +309,7 @@ class ClaudeInvocation:
         # StructuredOutput 是输出原语，单独允许；不因此开放额外业务工具。
         if name in {"StructuredOutput", "mcp__structured_output__StructuredOutput"}:
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
-        if name not in self._allowed:
+        if not self.allows_tool(name):
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
@@ -320,7 +327,7 @@ class ClaudeInvocation:
             state = self
             if self.native_agents is not None:
                 state = self.native_agents.permission_state(getattr(context, "agent_id", None))
-            if state is None or name not in state._allowed:
+            if state is None or not state.allows_tool(name):
                 return cc.PermissionResultDeny(message="Tool is outside this role's tool policy")
             if self.call.approval_policy == "approve":
                 return cc.PermissionResultAllow(updated_input=arguments)
@@ -334,11 +341,28 @@ class ClaudeInvocation:
 
         return decide
 
+    def allows_tool(self, name):
+        # Task is the legacy spelling of Agent; both must use the graph's authorization.
+        name = "Agent" if name == "Task" else name
+        if name in {"AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "Agent(fork)"}:
+            return False
+        if name in self._allowed:
+            return True
+        inventory = self.native_agents.root.runtime_tools if self.native_agents else self.runtime_tools
+        return (
+            self.call.tool_policy.builtin is None
+            and name in inventory
+            and not name.startswith("mcp__")
+            and name not in {"Agent", "Skill", "StructuredOutput"}
+        )
+
     def _consume(self, cc, message):
         self.trace.event(type(message).__name__, asdict(message))
         session = getattr(message, "session_id", None)
         if isinstance(message, cc.SystemMessage):
             session = message.data.get("session_id", session)
+            if message.subtype == "init":
+                self.runtime_tools = set(message.data.get("tools", []))
         if session:
             if self.call.resume and session != self.call.resume:
                 raise ClaudeFailure(

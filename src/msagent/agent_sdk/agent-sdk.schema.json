@@ -1,6 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Agent SDK role configuration",
+  "$comment": "YAML version 1. Runtime maps compatible children to native Claude AgentDefinition; independent environments or child timeouts use separate jobs. max_depth/max_calls/max_concurrency are AgentSDK constructor arguments; max_turns/resume are invocation arguments, not YAML fields.",
   "description": "Installed as workspace/.tuner/agent-sdk.yaml. All relative resource paths are relative to this YAML file; use ../tuner and ../.claude/skills for workspace assets. Workspace .env supplies provider settings, exported environment takes precedence. Runtime validation also checks references, files and environment variables.",
   "type": "object",
   "additionalProperties": false,
@@ -50,6 +51,7 @@
     "role": {
       "type": "object", "additionalProperties": false, "required": ["system_prompt"],
       "properties": {
+        "description": {"$ref": "#/$defs/text", "description": "Canonical role capability description, required when referenced by a subagents name list. Root-only roles may omit it."},
         "backend": {"const": "claude"},
         "model": {"$ref": "#/$defs/text", "description": "Optional role-specific model; overrides backends.claude.model without changing credentials."},
         "system_prompt": {
@@ -61,22 +63,22 @@
         },
         "skills": {
           "type": "array", "items": {"$ref": "#/$defs/skill"},
-          "description": "支持路径简写、group:name、group:* 和显式 id/path 混用。通配符仅发现分组直接子目录中的 SKILL.md，并按目录名排序；相同 ID/文件去重，同 ID 不同文件报错。"
+          "description": "支持路径简写、group:name、group:* 和显式 id/path 混用。通配符仅发现分组直接子目录中的 SKILL.md，并按目录名排序；相同 ID/文件去重，同 ID 不同文件报错。业务可使用注册 ID 或具体分组选择器；主角色按需调用 Skill，原生子角色通过 AgentDefinition.skills 预加载。"
         },
         "mcp": {"$ref": "#/$defs/names", "description": "Selected mcp_servers IDs. Connection does not authorize all tools."},
         "tools": {
           "type": "object", "additionalProperties": false,
           "properties": {
-            "builtin": {"type": "array", "uniqueItems": true, "items": {"enum": ["read_file", "search", "write_file", "edit_file", "shell"]}},
-            "application": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/applicationName"}},
+            "builtin": {"oneOf": [{"const": "default"}, {"type": "array", "uniqueItems": true, "items": {"enum": ["read_file", "search", "write_file", "edit_file", "shell"]}}], "description": "Omitted or default selects the Claude Code default builtin preset. [] disables ordinary builtins; a list restricts them. SDK-managed Agent/Skill/output and unattended restrictions still apply. Application and external MCP grants remain explicit."},
+            "application": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/applicationName"}, "description": "Registered application tool names. Handlers come from application_tools or explicit Python bindings. Business instructions use these names; runtime MCP namespaces are injected by the SDK."},
             "mcp": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*/[^/*]+$"}, "description": "Exact server/tool grants; no wildcards."}
           }
         },
         "limits": {
           "type": "object", "additionalProperties": false,
-          "properties": {"timeout_sec": {"anyOf": [{"$ref": "#/$defs/timeout"}, {"type": "null"}]}}
+          "properties": {"timeout_sec": {"anyOf": [{"$ref": "#/$defs/timeout"}, {"type": "null"}], "description": "Optional invocation deadline. Omitted/null means no role-specific deadline. A child with a non-null deadline uses an independent job rather than a native subagent. The invocation timeout and parent remaining time may tighten it; limits does not accept max_turns/max_calls/max_depth/max_concurrency."}}
         },
-        "subagents": {"type": "object", "additionalProperties": {"$ref": "#/$defs/text"}, "description": "Child role ID to delegation description. Every child must be registered in roles; cycles are rejected."}
+        "subagents": {"oneOf": [{"$ref": "#/$defs/names"}, {"type": "object", "additionalProperties": {"$ref": "#/$defs/text"}}], "description": "List of registered child role IDs, each with a description on its own role. Legacy ID-to-description mappings remain readable; a role's own description takes precedence. Cycles are rejected. Compatible Claude children use native agents; different backend environments or child timeouts use independent jobs. Execution limits still apply."}
       }
     },
     "skill": {
@@ -95,7 +97,7 @@
       "type": "object", "additionalProperties": false, "required": ["description", "input_schema", "handler"],
       "properties": {
         "description": {"$ref": "#/$defs/text"},
-        "input_schema": {"type": "object", "required": ["type"], "properties": {"type": {"const": "object"}}, "description": "JSON Schema 2020-12 for tool arguments; checked at registration and invocation."},
+        "input_schema": {"type": "object", "required": ["type"], "properties": {"type": {"const": "object"}}, "description": "JSON Schema 2020-12 for tool arguments, not tool results. The outer schema must have type object. properties describes parameters, required makes them mandatory, and additionalProperties controls unknown arguments (defaults to allowed). The SDK checks the schema and validates inputs before execution; default annotations do not insert missing values. _sdk_call is reserved by the native application bridge."},
         "handler": {"oneOf": [{"$ref": "#/$defs/pythonHandler"}, {"$ref": "#/$defs/commandHandler"}]}
       }
     },
@@ -104,8 +106,8 @@
       "oneOf": [{"required": ["file"]}, {"required": ["module"]}],
       "properties": {
         "type": {"const": "python", "default": "python"},
-        "file": {"$ref": "#/$defs/text", "description": "Existing .py file relative to config directory. Mutually exclusive with module."},
-        "module": {"$ref": "#/$defs/text", "description": "Installed Python module import path."},
+        "file": {"$ref": "#/$defs/text", "description": "Existing .py file, with relative paths resolved beside this YAML. Mutually exclusive with module. Loaded as a module; the CLI main is not executed."},
+        "module": {"$ref": "#/$defs/text", "description": "Python module import path available in the host environment. Mutually exclusive with file. The SDK does not install dependencies."},
         "function": {"$ref": "#/$defs/text", "description": "Async callable accepting a dict and returning a JSON-serializable dict."}
       }
     },

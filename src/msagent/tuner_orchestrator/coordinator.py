@@ -301,6 +301,7 @@ class Coordinator:
             reconcile_report=report,
             deadline=getattr(self, "_run_deadline", None),
             leased_handoff_active=self._kernel_leased_handoff_active(),
+            runner=self.reconciler.command_runner,
         )
 
         # 用户声明目标达到后，待在飞任务清场再收口。
@@ -1609,6 +1610,19 @@ class Coordinator:
             extra["kernel_agent_result"] = self._json_or_none(
                 workspace / kernel_slot.KERNEL_RESULT_NAME
             )
+            # Published files become deliveries only after collect verifies them.
+            invocation_rows = [
+                row for row in self._domain_task_rows(self.machine.round_no)
+                if (row.get("params") or {}).get("slot") == pm.KERNEL_SLOT_KEY
+                and int((row.get("params") or {}).get("macro_cycle") or 0)
+                == self.machine.state.macro_cycle
+                and int((row.get("params") or {}).get("round_no") or 0) == invocation_no
+            ]
+            if any(row["kind"] == "domain.spawn" for row in invocation_rows) and not any(
+                row["kind"] == "domain.collect" and row["state"] == "succeeded"
+                for row in invocation_rows
+            ):
+                extra["kernel_agent_result"] = None
             # 发车尝试号＝1＋本次调用（macro_cycle＋invocation_no 键控）内
             # 失败的 collect 行数——每次收账失败烧掉当前发车（进程已死没
             # 交卷、或验账拒），下一拍以新尝试号重发；旧成功行不再顶门。

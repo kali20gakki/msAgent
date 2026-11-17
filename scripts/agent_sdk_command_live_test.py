@@ -120,6 +120,8 @@ async def run(root, model):
             "limits": {"timeout_sec": 100},
         },
     }
+    for role in roles.values():
+        role.setdefault("tools", {})["builtin"] = []
     document = {
         "version": 1,
         "backends": {"claude": {"model": model}},

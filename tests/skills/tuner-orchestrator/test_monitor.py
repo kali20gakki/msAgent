@@ -764,3 +764,97 @@ def test_turns_reset_when_a_new_invocation_takes_over(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert monitor.poll().kernel.turns_seen == 1
+
+
+def test_sdk_role_tree_merges_hooks_answers_and_partial_lines(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    workspace = run_dir / "kernel/c0-r1"
+    _emit(run_dir, [{"type": "kernel_brief_materialized", "payload": {
+        "path": str(workspace / "kernel_brief.json"), "invocation_no": 1}}])
+    root = workspace / "role-run/agent-sdk/invocations"
+
+    def invocation(identifier, parent, role, events):
+        folder = root / identifier
+        _write(folder / "input.json", {"invocation_id": identifier,
+               "parent_invocation_id": parent, "role_id": role})
+        (folder / "events.jsonl").write_text(
+            "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        return folder
+
+    main = invocation("main", None, "kernel", [
+        {"time": "2026-11-15T00:00:01Z", "type": "tool_request",
+         "value": {"name": "Agent", "tool_use_id": "t1", "input": {}}},
+        {"time": "2026-11-15T00:00:01Z", "type": "AssistantMessage",
+         "value": {"content": [{"id": "t1", "name": "Agent", "input": {}}]}},
+        {"time": "2026-11-15T00:00:02Z", "type": "AssistantMessage",
+         "value": {"parent_tool_use_id": "t1", "content": [{"text": "mirrored"}]}},
+    ])
+    answer = "Full answer " * 40 + "[literal] END"
+    child = invocation("child", "main", "reviewer", [
+        {"time": "2026-11-15T00:00:02Z", "type": "tool_request",
+         "value": {"name": "get_fixture", "tool_use_id": "t2", "input": {}}},
+        {"time": "2026-11-15T00:00:03Z", "type": "native_subagent_stop",
+         "value": {"last_assistant_message": json.dumps({"text": answer})}},
+    ])
+    _write(main / "result.json", {"status": "completed", "text": "main final"})
+    _write(child / "result.json", {"status": "completed", "text": answer})
+    monitor = RunMonitor(run_dir)
+    frame = monitor.poll()
+    assert len(frame.kernel.sdk_roles) == 2
+    assert all(role["status"] == "completed" for role in frame.kernel.sdk_roles)
+    assert sum("tool_use Agent" in line for line in frame.kernel.recent_activity) == 1
+    assert any("[reviewer:child] tool_use get_fixture" in line
+               for line in frame.kernel.recent_activity)
+    assert [entry["text"] for entry in frame.kernel.recent_output].count(answer) == 1
+    assert not any("mirrored" in line for line in frame.kernel.recent_activity)
+    assert frame.kernel.recent_output[-1]["text"] == "main final"
+    trace = child / "events.jsonl"
+    partial = json.dumps({"type": "tool_request", "value": {"name": "late", "input": {}}})
+    with trace.open("a", encoding="utf-8") as handle:
+        handle.write(partial)
+    assert monitor.poll().kernel.last_tool == "get_fixture"
+    with trace.open("a", encoding="utf-8") as handle:
+        handle.write("\n")
+    assert any("tool_use late" in line for line in monitor.poll().kernel.recent_activity)
+
+
+def test_sdk_trace_keeps_legacy_messages_with_input_metadata(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    workspace = run_dir / "kernel/c0-r1"
+    _emit(run_dir, [{"type": "kernel_brief_materialized", "payload": {
+        "path": str(workspace / "kernel_brief.json")}}])
+    workspace.mkdir(parents=True)
+    folder = run_dir / "agent-sdk/invocations/old"
+    _write(folder / "input.json", {"role_id": "kernel", "invocation_id": "old"})
+    (folder / "events.jsonl").write_text(json.dumps({"type": "AssistantMessage",
+        "value": {"content": [{"id": "t1", "name": "Bash", "input": {}}]}})
+        + "\n", encoding="utf-8")
+    assert RunMonitor(run_dir).poll().kernel.last_tool == "Bash"
+
+
+def test_sdk_retry_selects_latest_root_not_latest_child_update(tmp_path: Path) -> None:
+    import os
+
+    run_dir = tmp_path / "run"
+    workspace = run_dir / "kernel/c0-r1"
+    _emit(run_dir, [{"type": "kernel_brief_materialized", "payload": {
+        "path": str(workspace / "kernel_brief.json")}}])
+
+    def call(directory, identifier, parent, stamp):
+        folder = workspace / directory / "agent-sdk/invocations" / identifier
+        _write(folder / "input.json", {"invocation_id": identifier,
+               "role_id": identifier, "parent_invocation_id": parent})
+        os.utime(folder / "input.json", (stamp, stamp))
+        (folder / "events.jsonl").write_text("{}\n", encoding="utf-8")
+        return folder
+
+    call("role-run", "old", None, 100)
+    call("role-run", "old-child", "old", 500)
+    call("role-run-attempt-2", "retry", None, 200)
+    call("role-run-attempt-2", "retry-child", "retry", 201)
+    malformed = workspace / "role-run-attempt-3/agent-sdk/invocations/bad"
+    _write(malformed / "input.json", ["incomplete metadata"])
+    (malformed / "events.jsonl").write_text("not json\n", encoding="utf-8")
+    os.utime(malformed / "input.json", (1, 1))
+    frame = RunMonitor(run_dir).poll()
+    assert {role["role"] for role in frame.kernel.sdk_roles} == {"retry", "retry-child"}

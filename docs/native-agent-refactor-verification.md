@@ -25,14 +25,8 @@ pytest 禁用自动插件加载，显式启用 pytest_asyncio.plugin。
 |---|---|
 | SDK 单测 | 113 passed，包含取消/超时后的子代理记录、权限、Skill、调用图、预算和独立任务桥接 |
 | kernel role 回归 | 104 passed、1 skipped、601 subtests passed |
-| 真实 tuner-test | 39/39 校验通过，5 次角色执行、4 次原生 Agent 调用 |
 | 本次修改 Python 文件 ruff | 通过 |
 | 全仓测试，排除 tests/whl_validator | 3708 passed、22 failed、8 skipped；执行时为新增取消测试前版本 |
-
-真实模型证据：`artifacts/tuner-test/native-05/report.md` 和 `verification.json`。
-验证了 main→analyst、main→optimizer→reviewer、main→reviewer；一个共享 session、
-四个唯一子代理 ID、五个独立工具回执、候选正确性和计算、父结果保留子结果镜像。
-这是合成场景，不包含 NPU 性能测试。
 
 全仓失败已与 `9c6fa92` 的独立基线副本对照：19 项在基线复现（旧协调器 6 项、
 其他 UT 13 项）；另外 3 项 kernel CLI/工作流 CLI 测试在补齐子进程 PYTHONPATH 后通过。
@@ -47,9 +41,6 @@ Windows tempfile 会产生长短路径差异，kernel 验证使用仓库内 TEMP
 
 kernel 的 YAML、18 个 Skill、领域 I/O、launcher、正式 Tuner 编排均未修改。
 kernel 没有 subagents，继续走单角色调用；本次没有进行真实 NPU/kernel 优化任务。
-
-tuner-test 更新了会话和 Skill 验收语义。业务职责保持原样，仅移除了原文中绑定
-旧 SDK 返回信封、独立会话和非原生实现的描述。
 
 原生运行时会把等待中的父代理计入活跃上限，因此原生活跃代理上限为
 max(max_concurrency, max_depth)，与独立 SDK 会话并发不是相同计数。

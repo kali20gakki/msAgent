@@ -34,9 +34,50 @@ def test_published_schema_and_example():
     Draft202012Validator(CONFIG_SCHEMA).validate(example)
     role = AgentConfig(package / "agent-sdk.yaml", example).resolve_role("operator")
     assert role.backend.adapter == "claude"
-    assert set(CONFIG_SCHEMA["$defs"]["role"]["properties"]["tools"]["properties"]["builtin"]["items"]["enum"]) == set(
+    assert set(CONFIG_SCHEMA["$defs"]["role"]["properties"]["tools"]["properties"]["builtin"]["oneOf"][1]["items"]["enum"]) == set(
         BUILTIN_TOOLS
     )
+
+
+@pytest.mark.parametrize("tools, expected", [
+    (None, None), ({}, None), ({"application": []}, None),
+    ({"builtin": "default"}, None), ({"builtin": []}, ()),
+    ({"builtin": ["read_file"]}, ("read_file",)),
+])
+def test_yaml_builtin_default_and_explicit_restrictions(tmp_path, tools, expected):
+    document = config_document()
+    if tools is not None:
+        document["roles"]["operator"]["tools"] = tools
+    assert AgentConfig(tmp_path / "sdk.yaml", document).resolve_role("operator").tool_policy.builtin == expected
+
+
+def test_role_description_is_shared_across_parents_and_legacy_references(tmp_path):
+    document = config_document()
+    document["roles"]["operator"]["subagents"] = ["reviewer", "other"]
+    document["roles"]["other"] = {
+        "description": "Other parent", "system_prompt": {"inline": "Other"},
+        "subagents": {"reviewer": "Legacy edge override"},
+    }
+    document["roles"]["reviewer"] = {
+        "description": "Canonical review", "system_prompt": {"inline": "Review"},
+    }
+    role = AgentConfig(tmp_path / "sdk.yaml", document).resolve_role("operator").bind()
+    assert role.subagents["reviewer"].description == "Canonical review"
+    assert role.subagents["other"].subagents["reviewer"].description == "Canonical review"
+
+
+@pytest.mark.parametrize("references, description", [
+    (["reviewer"], None), (["reviewer"], "  "),
+    (["unknown"], "Review"), (["reviewer", "reviewer"], "Review"),
+])
+def test_invalid_subagent_list_rejected(tmp_path, references, description):
+    document = config_document()
+    document["roles"]["operator"]["subagents"] = references
+    document["roles"]["reviewer"] = {"system_prompt": {"inline": "Review"}}
+    if description is not None:
+        document["roles"]["reviewer"]["description"] = description
+    with pytest.raises(ValueError):
+        AgentConfig(tmp_path / "sdk.yaml", document)
 
 
 @pytest.mark.parametrize(

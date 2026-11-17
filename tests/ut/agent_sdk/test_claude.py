@@ -91,34 +91,34 @@ def test_adapter_supplies_subagent_protocol_for_business_only_prompt(tmp_path, m
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("skill_reference", ["role-skills:test-dispatch", "test-dispatch", "read-files", None])
+@pytest.mark.parametrize("skill_reference", ["role-skills:workflow-guide", "workflow-guide", "read-files", None])
 def test_adapter_supplies_skill_protocol_and_matching_tool_grants(tmp_path, monkeypatch, skill_reference):
     import sys
 
     from msagent.agent_sdk import SkillSpec
 
-    source = tmp_path / "test-dispatch"
+    source = tmp_path / "workflow-guide"
     source.mkdir()
-    source_text = "---\nname: test-dispatch\ndescription: 测试调度 Skill\n---\n组织任务。\n"
+    source_text = "---\nname: workflow-guide\ndescription: 工作流指导 Skill\n---\n组织任务。\n"
     (source / "SKILL.md").write_text(source_text, encoding="utf-8")
     business_prompt = f"调用 {skill_reference} 这个 Skill。" if skill_reference else "独立完成任务。"
     if skill_reference == "read-files":
-        business_prompt = f"直接读取 {source / 'SKILL.md'} 和相对资料使用 test-dispatch 技能。"
+        business_prompt = f"直接读取 {source / 'SKILL.md'} 和相对资料使用 workflow-guide 技能。"
 
     async def query(prompt, options):
         assert options.system_prompt.startswith(business_prompt)
         assert "[SDK skill invocation protocol]" in options.system_prompt
         hook = options.hooks["PreToolUse"][0]["hooks"][0]
         decision = await hook(
-            {"tool_name": "Skill", "tool_input": {"skill": "role-skills:test-dispatch"}}, "skill-1", None
+            {"tool_name": "Skill", "tool_input": {"skill": "role-skills:workflow-guide"}}, "skill-1", None
         )
         if skill_reference:
-            assert options.skills == ["role-skills:test-dispatch"]
+            assert options.skills == ["role-skills:workflow-guide"]
             assert "Skill" in options.tools
             assert "invoke the Skill tool" in options.system_prompt
             assert "short skill ID" in options.system_prompt
-            assert '"role-skills:test-dispatch"' in options.system_prompt
-            assert '"demo:test-dispatch": "role-skills:test-dispatch"' in options.system_prompt
+            assert '"role-skills:workflow-guide"' in options.system_prompt
+            assert '"guides:workflow-guide": "role-skills:workflow-guide"' in options.system_prompt
             assert decision["hookSpecificOutput"]["permissionDecision"] == "allow"
             assert "Do not substitute reading SKILL.md" not in options.system_prompt
             assert "honor that workflow using authorized file tools" in options.system_prompt
@@ -145,7 +145,7 @@ def test_adapter_supplies_skill_protocol_and_matching_tool_grants(tmp_path, monk
     monkeypatch.setitem(sys.modules, "claude_agent_sdk", fake)
     call = AgentCall(
         "main", BackendSpec("claude", "model"), business_prompt,
-        (SkillSpec("test-dispatch", source, ("demo:test-dispatch",)),) if skill_reference else (), (),
+        (SkillSpec("workflow-guide", source, ("guides:workflow-guide",)),) if skill_reference else (), (),
         ToolPolicy(builtin=("read_file",) if skill_reference == "read-files" else ()),
         ToolRegistry(), "run", "main-call", "完成任务。", tmp_path, tmp_path / "run", "approve",
     )
@@ -164,7 +164,7 @@ def test_adapter_supplies_skill_protocol_and_matching_tool_grants(tmp_path, monk
 def test_adapter_maps_registered_application_names_without_broadening_grants(tmp_path, monkeypatch, granted):
     import sys
 
-    business_prompt = "调用 get_main_fixture 工具。"
+    business_prompt = "调用 inspect_model 工具。"
     calls = []
     registry = ToolRegistry()
 
@@ -173,22 +173,22 @@ def test_adapter_maps_registered_application_names_without_broadening_grants(tmp
         return {"receipt": "fixture-receipt"}
 
     registry.register_tool(
-        "get_main_fixture", "获取测试数据", {"type": "object", "properties": {}, "additionalProperties": False},
+        "inspect_model", "获取模型信息", {"type": "object", "properties": {}, "additionalProperties": False},
         get_fixture,
     )
 
     async def query(prompt, options):
         assert options.system_prompt.startswith(business_prompt)
         hook = options.hooks["PreToolUse"][0]["hooks"][0]
-        for name, expected in [("get_main_fixture", "allow" if granted else "deny"), ("other_fixture", "deny")]:
+        for name, expected in [("inspect_model", "allow" if granted else "deny"), ("other_fixture", "deny")]:
             decision = await hook({"tool_name": f"mcp__application__{name}", "tool_input": {}}, name, None)
             assert decision["hookSpecificOutput"]["permissionDecision"] == expected
         if granted:
-            assert '"get_main_fixture": "mcp__application__get_main_fixture"' in options.system_prompt
+            assert '"inspect_model": "mcp__application__inspect_model"' in options.system_prompt
             assert "other_fixture" not in options.system_prompt
             tool = options.mcp_servers["application"]["tools"][0]
             authorized = await hook(
-                {"tool_name": "mcp__application__get_main_fixture", "tool_input": {}}, "execute", None
+                {"tool_name": "mcp__application__inspect_model", "tool_input": {}}, "execute", None
             )
             result = await tool.handler(authorized["hookSpecificOutput"]["updatedInput"])
             assert json.loads(result["content"][0]["text"]) == {"receipt": "fixture-receipt"}
@@ -206,7 +206,7 @@ def test_adapter_maps_registered_application_names_without_broadening_grants(tmp
     monkeypatch.setitem(sys.modules, "claude_agent_sdk", fake)
     call = AgentCall(
         "main", BackendSpec("claude", "model"), business_prompt, (), (),
-        ToolPolicy(application=("get_main_fixture",) if granted else ()), registry,
+        ToolPolicy(application=("inspect_model",) if granted else ()), registry,
         "run", "main-call", "完成任务。", tmp_path, tmp_path / "run", "approve",
     )
 

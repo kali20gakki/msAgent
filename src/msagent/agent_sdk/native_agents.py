@@ -113,7 +113,7 @@ class NativeAgents:
         for role, state in self.templates.items():
             state._skills = [f"role-skills:{skill.id}" for skill in state.call.skills]
             denied_mcp.update(await validate_mcp(state.call.mcp_servers, state.call.tool_policy.mcp))
-            native = [tool for name in state.call.tool_policy.builtin for tool in BUILTIN_TOOLS[name]]
+            native = [tool for name in state.call.tool_policy.builtin or () for tool in BUILTIN_TOOLS[name]]
             if state._skills:
                 native.append("Skill")
             if self.native_children[role]:
@@ -141,7 +141,11 @@ class NativeAgents:
         options = self.root._options(self.cc, self.plugins, self.root._skills, self.gate)
         # _options computes the root set; restore the graph-aware inventory.
         self.root._allowed = self._allowed_for(self.root)
-        options.tools = sorted(builtin)
+        options.tools = (
+            {"type": "preset", "preset": "claude_code"}
+            if any(state.call.tool_policy.builtin is None for state in self.templates.values())
+            else sorted(builtin)
+        )
         options.mcp_servers = self.servers
         options.skills = all_skills
         # Task is a legacy alias of Agent; banning it also hides Agent in current CLIs.
@@ -164,7 +168,7 @@ class NativeAgents:
                     '{"text":"brief explanation","data_json":"JSON-encoded business object"}. '
                     "The parent extracts the original business object from data_json."
                 ),
-                tools=sorted(state._allowed - {"Skill"}),
+                tools=None if state.call.tool_policy.builtin is None else sorted(state._allowed - {"Skill"}),
                 skills=state._skills,
                 model=state.call.backend.model,
                 maxTurns=state.call.max_turns,
@@ -185,7 +189,7 @@ class NativeAgents:
 
     def _allowed_for(self, state):
         role = state.call.role_id
-        names = {tool for name in state.call.tool_policy.builtin for tool in BUILTIN_TOOLS[name]}
+        names = {tool for name in state.call.tool_policy.builtin or () for tool in BUILTIN_TOOLS[name]}
         if state._skills:
             names.add("Skill")
         if self.native_children[role]:
@@ -223,9 +227,10 @@ class NativeAgents:
             return self.decision(False, "Unknown or stopped native subagent")
         name, arguments = data.get("tool_name", ""), data.get("tool_input", {})
         state.trace.event("tool_request", {"name": name, "input": arguments, "tool_use_id": tool_use_id})
+        name = "Agent" if name == "Task" else name
         if name in OUTPUT_TOOLS:
             return self.decision(state is self.root, "Structured output belongs to the root session")
-        if name not in state._allowed:
+        if not state.allows_tool(name):
             return self.decision(False, "Tool is outside this role's tool policy")
         if name == "Skill" and arguments.get("skill") not in state._skills:
             return self.decision(False, "Skill is outside this role's selection")

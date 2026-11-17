@@ -115,6 +115,9 @@ def create_project(root: Path, model: str) -> tuple[dict, str]:
         },
         "roles": roles,
     }
+    # These receipt fixtures intentionally prohibit file/shell access.
+    for name in ("yaml-worker", "yaml-parent", "yaml-child", "child", "parent", "memory"):
+        roles[name].setdefault("tools", {})["builtin"] = []
     # YAML 自动绑定的真实验证：随机回执只存在 handler 文件，模型没有文件读取权限。
     (root / "application_handlers.py").write_text(
         "import json\nfrom pathlib import Path\nROOT = Path(__file__).parent\n"

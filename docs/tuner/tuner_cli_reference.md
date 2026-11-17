@@ -41,8 +41,41 @@ python run.py tuner status <run_dir> --json
 python run.py tuner events <run_dir> --since 540 --limit 50 --json
 python run.py tuner events <run_dir> --type phase_decision --follow
 python run.py tuner follow <run_dir> --observe-only
+
+# 自起模式：这个命令自己拉起子进程跑 run；Ctrl-C 会把 run 优雅停住
+python run.py tuner follow <run_dir> -- --model X --config e2e_config.yaml
+```
+
+| 参数 | 必选？ | 说明 |
+|---|---|---|
+| `<run_dir>` | **必选** | run 目录 |
+| `--observe-only` | 可选 | 纯观察：只渲染、不拉子进程；Ctrl-C 只退出画面，不影响 run |
+| `--` 之后的透传参数 | 自起模式**必填**（至少 `--model`） | 透传给 `tuner run` 的参数（`--model`/`--config` 等）。**必须用 `--` 分隔**，否则会被 follow 自己的参数解析吞掉。观察模式不要给 |
+
+画面内容：阶段切换时间线、基线读数卡（吞吐/噪声带）、热点排行、kernel agent
+的工作面板（基线测量→逐个候选的编辑/精度/耗时→取舍→收卷结论→AI 会话的工具
+调用序列）、每个关键决策的理由。数据全部来自事件流和 agent 落盘的文件，
+follow 只读不动（不碰 run 的内部状态）。
+
+
+自启动模式要求指定新的空 run 目录，follow 会将该目录作为绝对路径传给子进程；
+若透传了不一致的 --run-dir，或使用 --detach / --dry-run，会在启动前报错。
+子进程 stdout/stderr 写入与 run 目录同级的 <run目录名>.follow.log，避免干扰实时画面。
+follow 等待子进程结束并返回其真实退出码，退出前刷新最终状态。
+--observe-only 继续仅观察已有运行，不启动子进程。
+
+KERNEL agent 面板展示当前槽位的 SDK 主角色与子角色、父子关系和最近 8 条活动摘要，
+每条活动正文约 120 字符；支持探测 run 根目录、槽位工作目录及其一层子目录中的
+agent-sdk/invocations，并按最近的根调用选择对应角色树，避免混入旧重试记录。
+Agent output 单独展示最近 5 条 Agent 文字，包括过程说明、子角色回答和最终总结，
+不做活动摘要式截断；不包含模型内部思考。完整历史仍以 SDK trace 为准。
+轮次按主角色 AssistantMessage 计数，显示已完成轮次/预算；子角色活动单独归属到对应角色。
+
 python run.py tuner report <run_dir> --round 2 --json
 python run.py tuner replay <run_dir> --json
+
+```bash
+python run.py tuner report <run_dir> [--round 2] [--json]
 ```
 
 `events --since` 只返回序号大于给定值的事件，配合 `status` 里的最新序号作书签；`--type` 过滤类型，`--limit` 默认 1000。`--follow` 不会自行结束，程序轮询不要用。`follow --observe-only` 只观察；自起模式为 `follow <run_dir> -- --model X ...`，`--` 后透传给 `run`。`report` 默认优先终报，否则最新轮；尚无报告返回 1。`code-id` 是唯一无需 run 目录的命令，`--expect` 可重复以核实安装体。

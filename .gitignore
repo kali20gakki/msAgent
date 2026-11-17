@@ -76,7 +76,6 @@ tests/benchmark/data/kv_cache_type_page_seqlen_4096_bs_1_profile_count_0/
 
 AGENT.md
 !/resources/configs/default/prompts/roles/kernel/agent.md
-!/examples/tuner-test/roles/*/agent.md
 
 # JetBrains IDE 测试报告（PyCharm 跑 pytest 时生成）
 .jb_sim.xml

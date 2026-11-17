@@ -81,6 +81,60 @@ def test_native_inventory_is_role_specific_and_no_delegate(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("default_role", ["main", "child"])
+def test_default_inventory_keeps_explicit_role_and_managed_tool_boundaries(tmp_path, default_role):
+    async def scenario():
+        root, _ = setup_graph(tmp_path)
+        if default_role == "main":
+            root.call = replace(root.call, tool_policy=ToolPolicy(builtin=None))
+        else:
+            child = replace(root.call.subagents["child"], tool_policy=ToolPolicy(builtin=None, application=("fixture",)))
+            root.call = replace(root.call, subagents={**root.call.subagents, "child": child})
+        graph = NativeAgents(root, cc, None)
+        options = await graph.options()
+        assert options.tools == {"type": "preset", "preset": "claude_code"}
+        # Match actual runtime inventory, including names unknown to our static alias map.
+        root._consume(cc, cc.SystemMessage("init", {"tools": ["Read", "Write", "Bash", "NotebookEdit", "Task",
+                                                              "Skill", "AskUserQuestion", "mcp__foreign__secret"]}))
+        child = await spawn(graph)
+        state = root if default_role == "main" else child
+        identity = {} if state is root else {"agent_id": "agent-child"}
+        assert (options.agents["child"].tools is None) == (default_role == "child")
+        for name in ("Read", "Write", "Bash", "NotebookEdit"):
+            assert allowed(await graph.tool_hook({**identity, "tool_name": name}, name, None))
+            assert isinstance(await root._permission(cc)(name, {}, SimpleNamespace(agent_id=identity.get("agent_id"))),
+                              cc.PermissionResultAllow)
+        for name in ("UnknownTool", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "Agent(fork)",
+                     "mcp__foreign__secret", "mcp__application__fixture"):
+            assert not allowed(await graph.tool_hook({**identity, "tool_name": name}, name, None))
+        assert not allowed(await graph.tool_hook({**identity, "tool_name": "Skill", "tool_input": {
+            "skill": "role-skills:foreign"}}, "foreign-skill", None))
+        assert not allowed(await graph.tool_hook({**identity, "tool_name": "Task", "tool_input": {
+            "subagent_type": "general-purpose"}}, "foreign-agent", None))
+        leaf = await spawn(graph, "leaf", agent_id="empty-leaf", parent="agent-child", tool_id="leaf")
+        assert not leaf.allows_tool("Read")
+        assert not leaf.allows_tool("Task")
+        if default_role == "main":
+            assert not child.allows_tool("Read")
+        else:
+            assert not root.allows_tool("Read")
+
+    asyncio.run(scenario())
+
+
+def test_default_tools_task_alias_cannot_bypass_call_budget(tmp_path):
+    async def scenario():
+        root, _ = setup_graph(tmp_path, remaining=0)
+        root.call = replace(root.call, tool_policy=ToolPolicy(builtin=None))
+        graph = NativeAgents(root, cc, None)
+        await graph.options()
+        decision = await graph.tool_hook({"tool_name": "Task", "tool_input": {"subagent_type": "child"}}, "x", None)
+        assert not allowed(decision)
+        assert "budget" in decision["hookSpecificOutput"]["permissionDecisionReason"]
+
+    asyncio.run(scenario())
+
+
 def test_native_hooks_isolate_tools_skills_graph_and_record_results(tmp_path):
     async def scenario():
         root, graph = setup_graph(tmp_path)

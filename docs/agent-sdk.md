@@ -1,6 +1,6 @@
 # Agent SDK 角色配置说明
 
-独立的角色 SDK 位于 `msagent.agent_sdk`。它不会启动 Tuner 协调器，现有 Tuner runner 尚未迁移到该 SDK。
+角色 SDK 位于 `msagent.agent_sdk`，自身不启动 Tuner 协调器。当前 Tuner kernel 域已通过 kernel_agent_entry → kernel_agent.launcher → run_role 接入；通用 domains/sdk_entry.py 也复用同一接口。YAML 注册不自动增加调度阶段。kernel launcher 自建 SDK 时使用 max_depth=0、max_calls=1，默认不开放子角色；需由调用方调整执行策略才能使用 kernel 的 subagents。
 
 ## 安装目录与配置约定
 
@@ -101,21 +101,36 @@ backends:
 
 | 字段 | 含义 |
 | --- | --- |
+| `description` | 角色的统一能力描述；被 `subagents` 名称列表引用时必填，纯入口角色可省略。 |
 | `system_prompt.files` / `inline` | 按顺序读取提示词文件，再追加内联文本；合并后的提示词不能为空。 |
 | `model` | 可选，覆盖默认模型。 |
 | `skills` | 支持 Skill 路径简写、`分组:名称`、`分组:*`，以及原有 `{id, path}`；可混用。 |
 | `mcp` | 从顶层 `mcp_servers` 中选择服务 ID。 |
-| `tools.builtin` | 可选工具为 `read_file`、`search`、`write_file`、`edit_file`、`shell`。 |
+| `tools.builtin` | 省略或 `default` 使用 CC 默认内置工具；`[]` 禁用普通内置工具；显式列表仅开放 `read_file`、`search`、`write_file`、`edit_file`、`shell` 中所选能力。 |
 | `tools.application` | 通过 YAML handler 或显式 Python 绑定提供的应用工具。 |
 | `tools.mcp` | 对已选 MCP 服务中的工具按 `server/tool` 精确授权，不支持通配符。 |
 | `limits.timeout_sec` | 正数执行超时，包含并发排队时间。 |
-| `subagents` | 子角色 ID 到委派说明的映射；子角色必须存在，引用图不得有环。 |
+| `subagents` | 子角色 ID 列表，如 `[analyst, reviewer]`；描述来自子角色自身。兼容旧 ID 到描述的映射，角色自身描述优先。子角色必须存在，引用图不得有环。 |
+
+`tools` 整段省略、`tools: {}` 和只配置 `tools.application` 时，内置工具同样默认为 CC 默认集合。
+默认模式使用原生 `tools: {type: preset, preset: claude_code}`，不固定工具名称表；以实际 CC 版本和 init 消息提供的工具清单为准。
+这不代表绕过权限审批：`approval_policy` 继续生效，`AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode` 和 `Agent(fork)` 仍禁用。
+`Agent`（含旧名 `Task`）只允许已授权子角色并遵守深度/次数预算；`Skill` 只允许角色所选 Skill；应用工具和外部 MCP 仍须分别授权。
+同一会话中即使某角色使用默认工具，配置了显式列表或 `[]` 的其他角色也不会因此扩大权限。
+
+迁移注意：旧 YAML 省略 `builtin` 表示无普通内置工具，现在表示默认集合。需要保持原限制的工具型角色请显式添加 `builtin: []`。
+Python 直接装配时，为兼容已有调用，`ToolPolicy()` 仍为空；使用 `ToolPolicy(builtin=None)` 选择运行时默认集合。
+
+可用 `scripts/agent_sdk_defaults_live_test.py --output artifacts/sdk-defaults-new --model <可用模型>`
+启动真实 CC SDK 验证。这会产生模型请求，检查默认工具读取、子角色 Read/Write/Bash、显式只读角色和 `builtin: []` 的应用工具角色，
+并在输出目录生成 `report.json` 和 invocation trace。需要显式导入已有 Claude settings 中的模型连接环境变量时，可加 `--settings-env <settings.json>`；
+该选项仅供测试启动器使用，不改变适配器的 settings 隔离。`--model` 指定本次验证使用的模型。
 
 顶层 `application_tools` 的每项声明 `description`、对象类型的 `input_schema` 和 `handler`。Python handler 指定 `file` 或 `module`，以及 `function`；函数接收一个 dict，以异步方式返回可 JSON 序列化的 dict。命令 handler 指定 `type: command`、固定的 `command`，以及可选的 `args`、`cwd`、`env`、`timeout_sec` 和 `output`。参数支持标量 `{property}` 替换，不会隐式启动 shell。准确的字段、类型和默认值见 Schema。
 
-业务 MD 可以直接写“调用 `get_main_fixture` 工具”，使用 YAML 注册名称。
+业务 MD 可以直接写“调用 `inspect_model` 工具”，使用 YAML 注册名称。
 SDK 在运行时统一注入本角色已授权应用工具的名称映射（如
-`get_main_fixture` → `mcp__application__get_main_fixture`）和遵循输入 Schema 的约定。
+`inspect_model` → `mcp__application__inspect_model`）和遵循输入 Schema 的约定。
 无输入字段时运行时传入 `{}`，无需在业务说明中重复强调。自然语言映射不会扩大工具授权。
 MCP 前缀属于当前后端的运行时名称，仍会出现在 trace 中供核查。
 
@@ -229,9 +244,22 @@ SDK 返回 `status="completed"` 表示执行和输出外壳处理完成。领域
 在 YAML 的 `roles` 中注册该角色，并在父角色的 `subagents` 中授权：
 
 ```yaml
-subagents:
-  reviewer: 独立复核优化方案
+roles:
+  operator:
+    system_prompt:
+      inline: 检查算子并调用 reviewer 复核。
+    subagents: [reviewer]
+  reviewer:
+    description: 独立复核优化方案和测量证据。
+    system_prompt:
+      inline: 审查父角色提供的优化方案。
+    tools:
+      builtin: [read_file, search]
+    subagents: []
 ```
+
+`description` 描述角色的稳定职责，调用时的具体任务仍放在委派 prompt 中。
+同一个 reviewer 被多个父角色引用时只需维护一份描述。旧映射写法仅在子角色没有自身描述时使用边上的说明。
 
 接入方不必在 MD 中写 `mcp__application__delegate`、参数格式或禁用原生工具的说明。
 适配层在保留业务系统提示词的基础上，统一追加运行时协议，提供授权子角色 ID、描述、
@@ -299,7 +327,7 @@ Schema 不会因名字相同而自动兼容。映射不创建未注册的能力�
 
 ## 单次模型 turns 限制
 
-`AgentCall.max_turns` 和 `run_role(..., max_turns=N)` 可选，必须为正整数，透传 ClaudeAgentOptions.max_turns。max_calls 限制角色调用次数，两者含义不同。ResultMessage.num_turns 记入 AgentResult.usage["num_turns"]；未拿到终局消息时不伪造计数。此能力仅为独立 SDK 接口，未迁移旧 Tuner runner。
+`AgentCall.max_turns` 和 `run_role(..., max_turns=N)` 可选，必须为正整数，透传 ClaudeAgentOptions.max_turns。max_calls 限制角色调用次数，两者含义不同。ResultMessage.num_turns 记入 AgentResult.usage["num_turns"]；未拿到终局消息时不伪造计数。当前 kernel launcher 与通用域 sdk_entry 已从 brief.process.budget.max_turns 显式传入该参数；YAML limits 仍只支持 timeout_sec。省略 max_turns 时 SDK 不显式设置轮数上限，不能据此保证运行时完全无限制。max_calls 默认仍为 32。
 
 `max_calls` 包括根调用、已授权的原生 Agent 启动请求和独立任务，整棵树共享；原生请求
 在调用前计数，即使运行时随后启动失败也不退还。`max_depth=0` 禁止派生子角色。

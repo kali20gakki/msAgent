@@ -100,7 +100,9 @@ class MCPServerSpec:
 @dataclass(frozen=True)
 class ToolPolicy:
     # 名称集合只表达授权；application 实现由 YAML 自动绑定或显式 ToolRegistry 提供。
-    builtin: tuple[str, ...] = ()
+    # None selects the runtime's default tools; () explicitly disables ordinary builtins.
+    # Explicit Python construction keeps its existing empty default; YAML omission maps to None.
+    builtin: tuple[str, ...] | None = ()
     application: tuple[str, ...] = ()
     mcp: tuple[str, ...] = ()
 

@@ -419,3 +419,33 @@ def test_sdk_session_row_shows_completed_over_budget() -> None:
     text = _render_text(ProgressSnapshot(run_dir="/tmp/run", kernel=bare))
     assert "42 turns" in text
     assert "42/" not in text
+
+
+def test_agent_answers_render_full_text_and_literal_markup() -> None:
+    answer = "The detailed answer " * 25 + "[bold]literal[/bold] END"
+    text = _render_text(ProgressSnapshot(kernel=KernelFlow(recent_output=[
+        {"role": "kernel:abc", "text": answer}])))
+    assert "Agent output" in text
+    assert "kernel:abc" in text
+    assert "[bold]literal[/bold] END" in text
+    assert text.count("detailed") == 25 and text.count("answer") == 25
+
+
+def test_live_frame_fits_with_roles_and_long_agent_output() -> None:
+    frame = _overloaded_frame()
+    frame.kernel.sdk_roles = [
+        {"role": "kernel", "invocation_id": "root", "status": "running"},
+        {"role": "reviewer", "invocation_id": "child", "status": "completed",
+         "parent_invocation_id": "root"},
+    ]
+    frame.kernel.recent_output = [
+        {"role": "reviewer:child", "text": "Long answer with literal [bold] text. " * 200 + "END"}
+    ]
+    for width, height in ((90, 35), (90, 40), (120, 50), (100, 60)):
+        console = Console(width=width, height=height, record=True, color_system=None)
+        console.print(snapshot_renderable(frame, console=console))
+        text = console.export_text()
+        assert len(text.rstrip("\n").splitlines()) < height
+        assert "Agent output" in text and "timeline" in text
+        assert "reviewer:child" in text
+        assert "省略" in text and "END" in text
