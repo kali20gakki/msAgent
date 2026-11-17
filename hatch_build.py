@@ -46,7 +46,7 @@ except ModuleNotFoundError:  # pragma: no cover - build dependency is not instal
 
 CANNBOT_SOURCE_DIR = "/workspace/code/cannbot-skills"
 CANNBOT_SKILLS_DIR_ENV = "CANNBOT_SKILLS_DIR"
-CANNBOT_TARGET_DIR = "resources/configs/default/cannbot-skills"
+CANNBOT_TARGET_DIR = "domain_agents/common/cannbot-skills"
 CANNBOT_EXCLUDE_DIRS = {".git", "__pycache__", "evals", "docs", ".github"}
 CANNBOT_EXCLUDE_SUFFIXES = (".jsonl",)
 ENV_GIT_COMMIT = "MSAGENT_GIT_COMMIT"

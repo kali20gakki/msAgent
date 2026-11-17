@@ -2,8 +2,8 @@
 
 本包仅提供新角色及独立支持，不接入或替换旧 Tuner 流程。
 
-- 源码配置：[resources/configs/agent-sdk.yaml](../../resources/configs/agent-sdk.yaml)，role_id=kernel，显式传 config_path。
-- 系统提示词：resources/configs/default/prompts/roles/kernel/agent.md。
+- 源码配置：[src/domain_agents/kernel/agent-sdk.yaml](../../src/domain_agents/kernel/agent-sdk.yaml)，role_id=kernel，显式传 config_path。
+- 系统提示词：src/domain_agents/kernel/agent.md。
 - `tuner:*` 覆盖全部 tuner 技能；其余按需选择，含 AISBench 引用依赖，当前 18 项。
 - 调用与部署：[yaml_integration.md](yaml_integration.md)。源码仓无 .tuner，用户安装目录保留默认 .tuner 配置约定。
 

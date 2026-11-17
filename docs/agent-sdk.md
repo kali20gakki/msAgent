@@ -4,7 +4,7 @@
 
 ## 安装目录与配置约定
 
-源码仓示例集中在 `resources/configs/agent-sdk.yaml`，用 `AgentSDK(config_path=...)` 显式读取；源码仓不创建 `.tuner`。以下 `.tuner` 布局仅适用于用户安装后的工作目录：
+源码仓示例集中在 `src/domain_agents/kernel/agent-sdk.yaml`，用 `AgentSDK(config_path=...)` 显式读取；源码仓不创建 `.tuner`。以下 `.tuner` 布局仅适用于用户安装后的工作目录：
 
 ```text
 work/tuner-workspace/

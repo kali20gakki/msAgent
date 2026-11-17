@@ -43,7 +43,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/tuner", "src/domain_agents", "resources"]
+packages = ["src/tuner", "src/domain_agents"]
 force-include = { "src/tuner/py.typed" = "tuner/py.typed", "src/domain_agents/py.typed" = "domain_agents/py.typed" }
 
 [tool.hatch.build.targets.wheel.hooks.custom]
@@ -54,7 +54,6 @@ only-include = [
     "README.md",
     "hatch_build.py",
     "pyproject.toml",
-    "resources",
     "run.py",
     "scripts",
     "src",

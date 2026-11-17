@@ -123,7 +123,7 @@ SDK以原生Skill插件显式装载本角色的技能，名称为 `role-skills:<
 
 ## 11. 独立支持库的执行契约（kernel-local-v0.2）
 
-- 源码配置为 resources/configs/agent-sdk.yaml，显式传 config_path；源码仓不创建 .tuner。tuner:* 装载 tuner 分组全部技能；另外装载的 run-aisbench-evaluation 只提供命令/数据集知识，不覆盖本角色的无人值守与冻结输入规则。MCP 按 YAML 精确授权，实际缺服务或工具须报错，不虚构成功。
+- 源码配置为随包的 agent-sdk.yaml（与本提示词同在 kernel 包内），显式传 config_path；源码仓不创建 .tuner。tuner:* 装载 tuner 分组全部技能；另外装载的 run-aisbench-evaluation 只提供命令/数据集知识，不覆盖本角色的无人值守与冻结输入规则。MCP 按 YAML 精确授权，实际缺服务或工具须报错，不虚构成功。
 - 支持库使用冻结的 cases（id/shape/dtype/atol/rtol）、独立 reference_file/reference_sha256、runtime_files 和 implementation_kind；NPU 计划还须引用有指纹的 bound_evidence。compiled 必须 build → effective → align → accuracy → perf，不能用退出码代替构建产物/实际加载证据。
 - 每份 harness 报告包含 source_files、实际 loaded_files、fallback=false；Triton 增加实际 jit_key。accuracy/align 必须覆盖全部 case、报告误差与独立参考指纹；perf 每 case 至少预热一次、三次样本取中位，候选提供同窗交替的基线样本与基线源码指纹，漂移超 brief 噪声带则重建基线。
 - 支持库自动比较原始基线和历史 best，保留无逐case回退的任意正收益；噪声内收益只保留补丁，不称稳定提升。失败/负优化/逐case回退自动恢复 best 的源码和载体，再复验 effective/align/accuracy；预算不足仍恢复文件，但标记未复验，不能打包。

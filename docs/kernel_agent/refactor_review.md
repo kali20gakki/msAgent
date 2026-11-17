@@ -14,7 +14,7 @@
 
 ## 当前配置与调用
 
-源码仅保留 `resources/configs/agent-sdk.yaml`，显式指定 `AgentSDK(config_path=checkout / "resources/configs/agent-sdk.yaml")`。源码无 `.tuner`，旧 kernel-agent-sdk.yml 已删除。kernel 使用 `tuner:*` 加必要的其他分组技能，当前 18 项；模型继承公共 CLAUDE_MODEL，资源和 .env 相对配置目录解析。详见 [调用说明](yaml_integration.md)。
+源码仅保留 `src/domain_agents/kernel/agent-sdk.yaml`，显式指定 `AgentSDK(config_path=checkout / "src/domain_agents/kernel/agent-sdk.yaml")`。源码无 `.tuner`，旧 kernel-agent-sdk.yml 已删除。kernel 使用 `tuner:*` 加必要的其他分组技能，当前 18 项；模型继承公共 CLAUDE_MODEL，资源和 .env 相对配置目录解析。详见 [调用说明](yaml_integration.md)。
 
 下面保留对原始提交的职责迁移分析；其中“尚未实现”的描述是修复前状态，当前实现状态见文末。原编排没有接入这些独立接口。
 
@@ -147,7 +147,7 @@ Hyperloom 的 `docs/reference/kernel-execution-path.md` 明确：Kernel REQUEST 
 
 ## 后续修复状态（独立实现，未接旧流程）
 
-- 源码配置统一到 resources/configs/agent-sdk.yaml，删除源码 .tuner 配置与 kernel-agent-sdk.yml；tuner:* 覆盖全部 tuner 技能，并增加 AISBench 引用依赖，当前18项。
+- 源码配置统一到 src/domain_agents/kernel/agent-sdk.yaml，删除源码 .tuner 配置与 kernel-agent-sdk.yml；tuner:* 覆盖全部 tuner 技能，并增加 AISBench 引用依赖，当前18项。
 - 恢复 msprof/cannbot 精确 MCP 接口授权；服务/版本由部署提供，SDK实际连接检查，不掩盖缺依赖。
 - kernel-local-v0.2 强制载体/独立参考/逐case精度/样本及同窗基线证据；compiled 强制构建产物、生效与参考对齐，NPU 需有指纹的 Bound 证据。
 - 保存每轮源码和载体，维护双基线与 best；失败、负优化或逐case回退自动恢复并复验，小正收益保留。每轮复用独立停止脚本，明确 brief 噪声；取消“首次超噪声即达标”的隐式目标，保留原始与适配 verdict，生成 comparison.md。

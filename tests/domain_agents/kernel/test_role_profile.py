@@ -10,8 +10,8 @@ from unittest.mock import patch
 import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
-CONFIG = ROOT / "resources/configs/agent-sdk.yaml"
-PROMPT = ROOT / "resources/configs/default/prompts/roles/kernel/agent.md"
+CONFIG = ROOT / "src/domain_agents/kernel/agent-sdk.yaml"
+PROMPT = ROOT / "src/domain_agents/kernel/agent.md"
 
 try:
     from domain_agents.common.agent_sdk import AgentConfig, AgentSDK
@@ -70,8 +70,8 @@ class KernelRoleTextTests(unittest.TestCase):
     def test_prompt_consumers_use_canonical_source(self):
         file = ROOT / "src/domain_agents/kernel/cli.py"
         text = file.read_text(encoding="utf-8")
-        self.assertIn("prompts/roles/kernel/agent.md", text)
-        self.assertNotIn('prompts/roles/kernel.md"', text)
+        self.assertIn('files("domain_agents.kernel").joinpath("agent.md")', text)
+        self.assertNotIn('files("resources")', text)
 
 
 @unittest.skipIf(AgentConfig is None, "SDK branch and its dependencies are not installed")
@@ -114,7 +114,7 @@ class KernelRoleSDKTests(unittest.TestCase):
         expected = set((SkillFactory.get_default_skills_dir() / "tuner").glob("*/SKILL.md"))
         self.assertTrue({p.resolve() for p in expected}.issubset(selected))
         self.assertFalse((ROOT / ".tuner/agent-sdk.yaml").exists())
-        self.assertFalse((ROOT / "resources/configs/kernel-agent-sdk.yml").exists())
+        self.assertFalse((ROOT / "src/domain_agents/kernel/kernel-agent-sdk.yml").exists())
 
     def test_run_role_with_checkout_config_and_separate_workspace(self):
         calls = []

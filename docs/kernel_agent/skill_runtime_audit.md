@@ -2,7 +2,7 @@
 
 ## 结论与范围
 
-resources/configs/agent-sdk.yaml 现在只注册实际角色 kernel，删除 sdk-assistant/sdk-reviewer 示例。测试夹具中的模拟角色不属于此生产配置。
+src/domain_agents/kernel/agent-sdk.yaml 现在只注册实际角色 kernel，删除 sdk-assistant/sdk-reviewer 示例。测试夹具中的模拟角色不属于此生产配置。
 
 排查 kernel 实际选择的 18 项技能（tuner:* 的8项 + 其他10项），覆盖 SKILL.md、references、assets、scripts 等配套文本及全部35个 Python 脚本。静态搜索旧工具名、控制面命令、目录/输出协议与仓内导入，并用 AST 检查 Python 导入。未运行真实模型、外部 MCP 或 NPU；外部 cannbot 仓库动态返回的技能不在当前检出范围内，不能宣称已经审计。
 

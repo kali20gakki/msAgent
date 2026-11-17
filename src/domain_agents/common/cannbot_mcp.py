@@ -13,10 +13,10 @@
 
 运行：stdio transport；cannbot 仓库路径解析优先级：
 1. 环境变量 CANNBOT_SKILLS_DIR（指向 cannbot 仓库工作树，git pull 后内容即时生效）
-2. wheel 内打包副本 resources/configs/default/cannbot-skills/（构建时打入，随版本更新）
+2. wheel 内打包副本 domain_agents/common/cannbot-skills/（构建时打入，随版本更新）
    ——**实况标注（115 i-0007 踩出）**：此目录在源码树从未存在（git ls-tree 全树
-   零命中，源码树 resources/configs/default/ 下无 cannbot-skills/），而构建链
-   （hatch packages 含 "src/domain_agents" 与 "resources"）从源码树打包，故 wheel 里同样
+   零命中，源码树 common 包内无 cannbot-skills/），而构建链
+   （hatch packages 含 "src/domain_agents"）从源码树打包，故 wheel 里同样
    没有——**本级的兜底自设计起从未生效**，生效面只有第 1 级与第 3 级。三级
    结构保留：将来外部 cannbot-skills 渠道把副本纳入该目录后，本级无需改码即可
    生效。
@@ -32,10 +32,11 @@ import sys
 from pathlib import Path
 
 DEFAULT_DIR = "/workspace/code/cannbot-skills"
-# wheel 打包副本路径：源码树形态＝src/resources/…（该目录从未存在）、wheel 形态＝
-# site-packages/resources/…（构建输入来自源码树、同样没有此目录）——见模块头与
+# wheel 打包副本路径＝本包（common）下的 cannbot-skills/：源码树从不带知识库
+# （构建输入是外部仓库，见 hatch_build 的 CANNBOT_SKILLS_DIR 探测）、wheel 形态＝
+# site-packages/domain_agents/common/cannbot-skills/（构建时打入）——见模块头与
 # _resolve_root 的实况标注
-BUNDLED_DIR = Path(__file__).resolve().parent.parent / "resources" / "configs" / "default" / "cannbot-skills"
+BUNDLED_DIR = Path(__file__).resolve().parent / "cannbot-skills"
 
 
 def _resolve_root() -> Path:
@@ -45,7 +46,7 @@ def _resolve_root() -> Path:
     在源码树从未存在（git ls-tree 零命中），构建链从源码树打包故 wheel 内同样
     没有；当前生效面＝环境变量（第①级）或默认路径（第③级）。115 上 i-0007 三级
     全落空即此实况的踩出点。三级结构保留：将来外部 cannbot-skills 渠道把副本纳入
-    resources/configs/default/cannbot-skills/ 后，第②级无需改码即可生效。
+    domain_agents/common/cannbot-skills/ 后，第②级无需改码即可生效。
     """
     env = os.environ.get("CANNBOT_SKILLS_DIR")
     if env and Path(env).is_dir():

@@ -72,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
                       "warnings": context.warnings, "workspace": str(context.workspace)}
         elif args.command == "render-prompt":
             from importlib.resources import files
-            prompt = files("resources").joinpath("configs/default/prompts/roles/kernel/agent.md").read_text(encoding="utf-8")
+            prompt = files("domain_agents.kernel").joinpath("agent.md").read_text(encoding="utf-8")
             print(prompt + "\n\n## 本次输入 JSON\n\n```json\n"
                   + json.dumps(context.brief, ensure_ascii=False, indent=2) + "\n```\n"
                   + f"\n本地启动器解析的 run_root：{context.run_root}\nworkspace：{context.workspace}\n"

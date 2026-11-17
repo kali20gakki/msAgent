@@ -1,4 +1,4 @@
-# yaml-language-server: $schema=../../src/domain_agents/common/agent_sdk/agent-sdk.schema.json
+# yaml-language-server: $schema=../common/agent_sdk/agent-sdk.schema.json
 # Source profile; pass config_path explicitly. MCP commands must be installed.
 version: 1
 backend: claude
@@ -24,7 +24,7 @@ roles:
   kernel:
     system_prompt:
       files:
-      - default/prompts/roles/kernel/agent.md
+      - agent.md
     skills:
     - tuner:*
     - operator:ops-performance-tuning

@@ -1,11 +1,11 @@
 # Kernel 独立角色配置与调用
 
-源码配置统一为 `resources/configs/agent-sdk.yaml`，role_id=kernel。源码仓不创建 `.tuner`，不保留 kernel-agent-sdk.yml。用户安装目录仍采用 `.tuner/agent-sdk.yaml` 默认约定；安装器须部署资源并重算相对路径。
+源码配置统一为 `src/domain_agents/kernel/agent-sdk.yaml`，role_id=kernel。源码仓不创建 `.tuner`，不保留 kernel-agent-sdk.yml。用户安装目录仍采用 `.tuner/agent-sdk.yaml` 默认约定；安装器须部署资源并重算相对路径。
 
 当前不接入旧 Coordinator、runner 或相位表，不替换 operator。源码调试显式指定配置：
 
 ```python
-async with AgentSDK(config_path=checkout / "resources/configs/agent-sdk.yaml") as sdk:
+async with AgentSDK(config_path=checkout / "src/domain_agents/kernel/agent-sdk.yaml") as sdk:
     result = await sdk.run_role(
         "kernel", prompt=frozen_brief_prompt, workspace=workspace,
         run_dir=run_dir, run_id=run_id,
@@ -20,7 +20,7 @@ from domain_agents.kernel.launcher import invoke_kernel
 
 result = await invoke_kernel(
     brief_path=brief_path, run_root=run_root,
-    config_path=checkout / "resources/configs/agent-sdk.yaml", run_dir=run_dir,
+    config_path=checkout / "src/domain_agents/kernel/agent-sdk.yaml", run_dir=run_dir,
     cleanup=cleanup_owned_resources,
     review=review_delivery,
 )
@@ -30,7 +30,7 @@ cleanup(context) 是 async 回调，租借型必填，必须停止并等待实�
 
 ## 路径、模型与环境
 
-所有资源相对 YAML 所在目录。源码配置读取 resources/configs/.env，用户 `.tuner` 配置读取安装工作目录根 .env；导出的环境优先。推荐启动环境传认证与 CLAUDE_MODEL。
+所有资源相对 YAML 所在目录。源码配置读取包内 kernel 目录的 .env，用户 `.tuner` 配置读取安装工作目录根 .env；导出的环境优先。推荐启动环境传认证与 CLAUDE_MODEL。
 
 模型优先级：roles.kernel.model → backends.claude.model → CLAUDE_MODEL → sonnet。本配置不要求 KERNEL_AGENT_MODEL。认证不进 YAML、brief 或 Git；模型服务须支持 Anthropic Messages API。
 

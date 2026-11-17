@@ -7,9 +7,9 @@ domain_agents.kernel.kernel_agent_entry --brief {brief}
 
 ``--config``（agent-sdk.yaml 路径）不进登记表模板（模板只认
 {brief}/{run_root}/{python} 三个占位符、不许机器绝对路径）。解析序＝
-``--config`` 显式值 → ``TUNER_KERNEL_AGENT_CONFIG`` 环境变量 → **随包分发
-的 resources/configs/agent-sdk.yaml**。配置文件跟着代码走，所以缺省什么都
-不用配；前两者只是换 profile 的覆盖口。
+``--config`` 显式值 → ``TUNER_KERNEL_AGENT_CONFIG`` 环境变量 → **随包分发的
+本包 agent-sdk.yaml**（kernel 的所有内容都在 kernel 包内）。配置文件跟着
+代码走，所以缺省什么都不用配；前两者只是换 profile 的覆盖口。
 
 分工：launcher（:func:`domain_agents.kernel.launcher.invoke_kernel`）自带
 四重收口校验（brief 冻结未被改／SDK data 与盘上 result 同一对象／契约
@@ -49,7 +49,7 @@ ENTRY_NAME = "kernel-agent-entry"
 # 换 profile 时的覆盖口（缺省走随包那份，见 resolve_config_path）。
 CONFIG_ENV_VAR = "TUNER_KERNEL_AGENT_CONFIG"
 # 随包分发的角色配置（相对 resources 包根）
-CONFIG_RESOURCE_REL = "configs/agent-sdk.yaml"
+CONFIG_RESOURCE_REL = "agent-sdk.yaml"
 
 
 async def spine_review(brief: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
@@ -88,14 +88,14 @@ async def kernel_cleanup(context: Any) -> None:
 def packaged_config_path() -> Path | None:
     """出：随包分发的 agent-sdk.yaml（定位不到为 None）。
 
-    ``resources`` 是包（含 ``__init__.py``）且进 wheel 的 packages 列表，故
-    装好的环境里它恒在场；editable 安装时解析到检出树那份——机器上手工改过
+    角色配置与提示词随 kernel 包分发（``files("domain_agents.kernel")``），
+    装好的环境里恒在场；editable 安装时解析到检出树那份——机器上手工改过
     model 之类的部署面覆盖因此自动生效，不需要再额外指路。
     """
     try:
         from importlib.resources import files
 
-        candidate = files("resources").joinpath(CONFIG_RESOURCE_REL)
+        candidate = files("domain_agents.kernel").joinpath(CONFIG_RESOURCE_REL)
     except (ImportError, ModuleNotFoundError, TypeError):
         return None
     try:

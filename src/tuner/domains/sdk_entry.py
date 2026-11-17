@@ -27,15 +27,15 @@ __all__ = [
 ENTRY_NAME = "sdk-entry"
 # 换 profile 时的覆盖口（缺省走随包那份）
 CONFIG_ENV_VAR = "TUNER_DOMAIN_AGENT_CONFIG"
-CONFIG_RESOURCE_REL = "configs/agent-sdk.yaml"
+CONFIG_RESOURCE_REL = "agent-sdk.yaml"
 
 
 def resolve_config_path(cli_value: str | None) -> Path:
     """出：角色配置路径。
 
     解析序＝``--config`` 显式值 → ``TUNER_DOMAIN_AGENT_CONFIG`` 环境变量 →
-    随包分发的 ``resources/configs/agent-sdk.yaml``。配置随代码走，故缺省
-    零配置；前两者是换 profile 的覆盖口。三者全缺才拒绝启动。
+    随包分发的 kernel 包 ``agent-sdk.yaml``（现役唯一角色配置）。配置随代码
+    走，故缺省零配置；前两者是换 profile 的覆盖口。三者全缺才拒绝启动。
     """
     value = cli_value or os.environ.get(CONFIG_ENV_VAR)
     if value:
@@ -43,7 +43,7 @@ def resolve_config_path(cli_value: str | None) -> Path:
     try:
         from importlib.resources import files
 
-        packaged = files("resources").joinpath(CONFIG_RESOURCE_REL)
+        packaged = files("domain_agents.kernel").joinpath(CONFIG_RESOURCE_REL)
         if packaged.is_file():
             return Path(str(packaged))
     except (ImportError, ModuleNotFoundError, TypeError, OSError):

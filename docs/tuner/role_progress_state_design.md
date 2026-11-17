@@ -28,7 +28,7 @@ Coordinator / domain.spawn
 
 关键事实：
 
-- `resources/configs/default/prompts/roles/kernel/agent.md` 已规定源码定位、基线、分析、改测循环、生效检查、E2E 自测、回退与交付，但目前没有统一的内部阶段上报接口。
+- `src/domain_agents/kernel/agent.md` 已规定源码定位、基线、分析、改测循环、生效检查、E2E 自测、回退与交付，但目前没有统一的内部阶段上报接口。
 - `kernel_agent/testing.py` 的 `prepare()` 保存原始源码；`self_test()` 按 build → effective → align → accuracy → perf 执行。build/align 按实现类型适用。
 - `kernel_agent/iterations.py` 负责 best 选择、恢复源码和载体、恢复后复验；停止判定由 `stopping.py` 承担。
 - `artifacts.py`、`delivery.py` 负责打包、结果检查与交付。上述支持库不是任意工程自动适配器，角色也可能运行其自行准备的真实工程脚本。

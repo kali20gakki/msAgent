@@ -17,7 +17,7 @@ python run.py tuner follow <run_dir> --observe-only   # 实时看板
 python run.py tuner events <run_dir> --since <序号>   # 事件流游标续看
 ```
 
-kernel agent 的角色配置随包分发（`resources/configs/agent-sdk.yaml`），缺省
+kernel agent 的角色配置与提示词随包分发（`src/domain_agents/kernel/agent-sdk.yaml`），缺省
 零配置；`--config` 与 `TUNER_KERNEL_AGENT_CONFIG` 仅为换 profile 的覆盖口。
 
 ## 文档
