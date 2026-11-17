@@ -375,9 +375,15 @@ def load_iteration_log(
     入：``workspace`` 工作区、``result`` 回账件。出：摘要 dict——
 
     * 正常：``{"rounds": N, "best_round": …, "claimed_sum_pct": …,
-      "kept_count": …, "path": …}``（``claimed_sum_pct``＝rounds[] 里数值型
-      ``claimed_e2e_delta_pct`` 求和——三列对照诊断的「Σ迭代自报」列；
-      ``kept_count``＝kept_internally=true 的淘汰账计数）；
+      "kept_count": …, "kernel_rounds": [...], "best_kernel_delta_pct": …,
+      "precision_failed_rounds": …, "path": …}``（``claimed_sum_pct``＝
+      rounds[] 里数值型 ``claimed_e2e_delta_pct`` 求和——三列对照诊断的
+      「Σ迭代自报」列；``kept_count``＝kept_internally=true 的淘汰账计数；
+      ``kernel_rounds``＝算子级逐轮点名〔标题/算子均耗时/相对基线增益/
+      精度判读/是否内部保留/validation 件指针〕，``best_kernel_delta_pct``
+      ＝其中最好的算子级增益，``precision_failed_rounds``＝精度判过且未过
+      的轮数〔全未判＝None〕。算子级与 E2E 分列：算子快 20% 不等于 E2E 快
+      20%，混进一列会读成代理没做过的 E2E 声明）；
     * 缺席：``{"rounds": 0}``（无内部迭代账是合法形态——不是所有代理都
       内部迭代）；
     * 坏件：``{"rounds": 0, "error": "…"}``（记事件/进判定件诊断面，
@@ -398,6 +404,9 @@ def load_iteration_log(
     claimed_sum = 0.0
     kept = 0
     numeric_claims = 0
+    kernel_rows: list[dict[str, Any]] = []
+    precision_fail = 0
+    precision_judged = 0
     for round_entry in data["rounds"]:
         if not isinstance(round_entry, dict):
             continue
@@ -407,6 +416,40 @@ def load_iteration_log(
         if isinstance(claim, (int, float)) and not isinstance(claim, bool):
             claimed_sum += float(claim)
             numeric_claims += 1
+        # 算子级面（新开字段，用户裁 11-17）：逐轮点名「改了什么、算子快了
+        # 多少、精度过没过」。E2E 列与它分列——算子快 20% 不等于 E2E 快 20%，
+        # 两个口径混进一列会让自报列读成代理没做过的 E2E 声明。
+        delta = round_entry.get("kernel_delta_pct")
+        avg_us = round_entry.get("kernel_avg_us")
+        precision = round_entry.get("precision_pass")
+        if precision is not None:
+            precision_judged += 1
+            if precision is not True:
+                precision_fail += 1
+        if any(
+            isinstance(v, (int, float)) and not isinstance(v, bool)
+            for v in (delta, avg_us)
+        ) or precision is not None:
+            kernel_rows.append(
+                {
+                    "round": round_entry.get("round"),
+                    "title": round_entry.get("title"),
+                    "kernel_avg_us": avg_us,
+                    "kernel_delta_pct": delta,
+                    "precision_pass": precision,
+                    "kept_internally": round_entry.get("kept_internally") is True,
+                    "validation": round_entry.get("validation"),
+                }
+            )
+    best_kernel = None
+    gains = [
+        float(r["kernel_delta_pct"])
+        for r in kernel_rows
+        if isinstance(r.get("kernel_delta_pct"), (int, float))
+        and not isinstance(r.get("kernel_delta_pct"), bool)
+    ]
+    if gains:
+        best_kernel = max(gains)
     return {
         "rounds": len(data["rounds"]),
         "best_round": data.get("best_round") if isinstance(
@@ -414,6 +457,10 @@ def load_iteration_log(
         ) and not isinstance(data.get("best_round"), bool) else None,
         "claimed_sum_pct": claimed_sum if numeric_claims else None,
         "kept_count": kept,
+        # 算子级摘要（空列表＝该代理没交算子级读数；None＝一个数值都没有）
+        "kernel_rounds": kernel_rows,
+        "best_kernel_delta_pct": best_kernel,
+        "precision_failed_rounds": precision_fail if precision_judged else None,
         "path": entry,
     }
 

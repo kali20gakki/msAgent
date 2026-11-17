@@ -1016,6 +1016,81 @@ def test_iteration_log_summarizes_the_claims(tmp_path):
     assert log["path"] == "iteration_log.json"
 
 
+def test_iteration_log_rolls_up_operator_level_performance_and_precision(tmp_path):
+    """算子级面进摘要（用户裁 11-17：要能看到算子改动后的性能与精度）。
+
+    摘要此前只有 rounds/best_round/claimed_sum_pct/kept_count，而
+    ``claimed_e2e_delta_pct`` 由支持库恒写 None——「Σ迭代自报」这一列
+    结构性恒空，读终报的人答不出「这轮试了几个候选、各自快了多少、精度
+    过没过」。算子级与 E2E **分列**：算子快 20% 不等于 E2E 快 20%，混进
+    一列会读成代理没做过的 E2E 声明。
+    """
+    workspace = tmp_path / "ws"
+    _write_workspace(
+        workspace,
+        {
+            "iteration_log.json": {
+                "rounds": [
+                    {
+                        "round": 1,
+                        "title": "candidate_bincount",
+                        "kernel_avg_us": 820.5,
+                        "kernel_delta_pct": 18.0,
+                        "precision_pass": True,
+                        "kept_internally": True,
+                        "validation": "evidence/tests/candidate_bincount/validation.json",
+                    },
+                    {
+                        "round": 2,
+                        "title": "candidate_penalty",
+                        "kernel_avg_us": 1010.0,
+                        "kernel_delta_pct": -0.9,
+                        "precision_pass": False,
+                        "kept_internally": False,
+                        "validation": "evidence/tests/candidate_penalty/validation.json",
+                    },
+                    {"round": 3, "title": "no-numbers"},  # 无算子读数＝不进算子表
+                ],
+                "best_round": 1,
+            }
+        },
+    )
+    log = load_iteration_log(workspace, _result())
+    assert log["rounds"] == 3
+    # E2E 列仍为 None（支持库不往里写算子级数字——口径不混）
+    assert log["claimed_sum_pct"] is None
+    # 算子级逐轮点名：只收有读数或有精度判读的轮
+    assert [r["title"] for r in log["kernel_rounds"]] == [
+        "candidate_bincount",
+        "candidate_penalty",
+    ]
+    assert log["kernel_rounds"][0]["kernel_avg_us"] == 820.5
+    assert log["kernel_rounds"][0]["precision_pass"] is True
+    assert log["kernel_rounds"][0]["kept_internally"] is True
+    assert log["kernel_rounds"][0]["validation"].endswith("validation.json")
+    # 最好的算子级增益与精度未过轮数
+    assert log["best_kernel_delta_pct"] == 18.0
+    assert log["precision_failed_rounds"] == 1
+
+
+def test_iteration_log_without_operator_fields_stays_quiet(tmp_path):
+    """没交算子级读数的代理：算子表为空、两个汇总位为 None（不造数字）。"""
+    workspace = tmp_path / "ws"
+    _write_workspace(
+        workspace,
+        {
+            "iteration_log.json": {
+                "rounds": [{"round": 1, "claimed_e2e_delta_pct": 1.0}],
+                "best_round": 1,
+            }
+        },
+    )
+    log = load_iteration_log(workspace, _result())
+    assert log["kernel_rounds"] == []
+    assert log["best_kernel_delta_pct"] is None
+    assert log["precision_failed_rounds"] is None
+
+
 def test_iteration_log_absent_is_legal(tmp_path):
     """无内部迭代账是合法形态（不是所有代理都内部迭代）——rounds=0 无 error。"""
     workspace = tmp_path / "ws"

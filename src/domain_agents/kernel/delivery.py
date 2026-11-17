@@ -75,6 +75,73 @@ def result_object(context: KernelContext, *, status: str, detail: str,
                            "budget_exhausted": budget_exhausted}}
 
 
+def _iteration_rounds(context: KernelContext, *, kept_label: str | None,
+                      kind: str) -> tuple[list[dict], int | None]:
+    """Assemble the contract-shaped iteration log from the local round account.
+
+    Returns (rounds, best_round). Reads evidence/local_iteration_log.json;
+    a missing/unreadable local account yields ([], None) rather than raising:
+    an agent may have iterated without the support library, and a negative
+    result must still be deliverable.
+
+    Operator-level fields (user ruling 11-17): the local account already holds
+    ``kernel_avg_us`` per round, and the baseline round is in there too, so the
+    relative change is computable here instead of being thrown away. The E2E
+    column stays null on purpose -- a kernel 20% faster is not E2E 20% faster,
+    and ``claimed_e2e_delta_pct`` is an E2E-named field. Mixing the two
+    measures in one field would make the spine's "sum of self-reported" column
+    read as an E2E claim the agent never made.
+    """
+    try:
+        local_log = read_json(context.evidence / "local_iteration_log.json")
+    except (ContractError, OSError, ValueError):
+        return [], None
+    entries = local_log.get("rounds") if isinstance(local_log, dict) else None
+    if not isinstance(entries, list):
+        return [], None
+
+    def _us(entry: object) -> float | None:
+        value = entry.get("kernel_avg_us") if isinstance(entry, dict) else None
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    baseline_us = next(
+        (_us(e) for e in entries if isinstance(e, dict) and e.get("label") == "baseline"),
+        None,
+    )
+    rounds: list[dict] = []
+    best_round: int | None = None
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("label") == "baseline":
+            continue
+        kept = kept_label is not None and entry.get("label") == kept_label
+        avg_us = _us(entry)
+        delta_pct = None
+        if avg_us is not None and baseline_us is not None and baseline_us > 0:
+            # 算子耗时降低＝正收益（与吞吐同向，读者不必再换算符号）
+            delta_pct = round((baseline_us - avg_us) / baseline_us * 100.0, 3)
+        rounds.append({
+            "round": len(rounds) + 1,
+            "title": entry.get("label"),
+            "kind": kind,
+            "proposal_id": kept_label if kept else None,
+            # E2E 列留 null：口径不混（见 docstring）
+            "claimed_e2e_delta_pct": None,
+            "claimed_vs": None,
+            # 算子级性能（新开，用户裁 11-17）
+            "kernel_avg_us": avg_us,
+            "kernel_delta_pct": delta_pct,
+            "kernel_vs": "baseline" if delta_pct is not None else None,
+            # 精度结果：判读结论＋逐 case 判据落在 validation 件里（指针已带）
+            "precision_pass": entry.get("precision_pass"),
+            "measured_ok": entry.get("ok"),
+            "kept_internally": kept,
+            "validation": entry.get("validation"),
+        })
+        if kept:
+            best_round = rounds[-1]["round"]
+    return rounds, best_round
+
+
 def deliver(context: KernelContext, plan_ref: str, label: str, *, summary: str,
             rationale: str, expected_metric: str, expected_delta_pct: float,
             conditions: str, turns_used: int, runtime: str,
@@ -119,18 +186,10 @@ def deliver(context: KernelContext, plan_ref: str, label: str, *, summary: str,
     if proposal_path.exists():
         raise ContractError("proposal already exists")
     atomic_json(proposal_path, proposal)
-    local_log = read_json(context.evidence / "local_iteration_log.json")
-    rounds = []
-    for entry in local_log["rounds"]:
-        if entry["label"] == "baseline":
-            continue
-        rounds.append({"round": len(rounds)+1, "title": entry["label"], "kind": kind,
-                       "proposal_id": label if entry["label"] == label else None,
-                       "claimed_e2e_delta_pct": None, "claimed_vs": None,
-                       "kept_internally": entry["label"] == label,
-                       "validation": entry["validation"], "precision_pass": entry["precision_pass"]})
+    rounds, best_round = _iteration_rounds(context, kept_label=label, kind=kind)
     log_path = context.writable(context.evidence / "iteration_log.json")
-    atomic_json(log_path, {"schema_version": "1.3", "rounds": rounds, "best_round": None})
+    atomic_json(log_path, {"schema_version": "1.3", "rounds": rounds,
+                           "best_round": best_round})
     result = result_object(context, status=status, detail=summary,
                            proposals=[proposal_path.relative_to(context.workspace).as_posix()],
                            turns_used=turns_used, runtime=runtime, budget_exhausted=status == "partial",
@@ -145,7 +204,18 @@ def negative_result(context: KernelContext, *, status: str, detail: str,
         raise ContractError("negative status must be needs_input/exhausted/failed")
     if not detail.strip():
         raise ContractError("negative result requires a reason in status_detail")
+    # 负结果同样交账（用户裁 11-17 的算子级面）：「我试了这些、都不行」
+    # 正是 exhausted 最有价值的部分，此前这条路一个字都不交——本地账在场
+    # 就汇总一份，缺席（没走支持库迭代/没迭代过）则照旧为 null。
+    rounds, best_round = _iteration_rounds(context, kept_label=None, kind="files")
+    log_ref = None
+    if rounds:
+        log_path = context.writable(context.evidence / "iteration_log.json")
+        atomic_json(log_path, {"schema_version": "1.3", "rounds": rounds,
+                               "best_round": best_round})
+        log_ref = log_path.relative_to(context.workspace).as_posix()
     result = result_object(context, status=status, detail=detail, proposals=[],
-                           turns_used=turns_used, runtime=runtime, budget_exhausted=budget_exhausted)
+                           turns_used=turns_used, runtime=runtime, budget_exhausted=budget_exhausted,
+                           iteration_log=log_ref)
     commit_result(context, result)
     return result

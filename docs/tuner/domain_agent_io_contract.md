@@ -215,7 +215,7 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 | `status_detail` | — | str? | 人可读补充 |
 | `identity_echo` | ✓ | obj | `{model_name, framework_name, framework_version, nodes[{host, cards}]}`——从 brief.identity 抄送；键不齐＝形状坏 fail-closed（值比对挂 v2） |
 | `proposals` | ✓ | [str] | 提案产物件**相对路径**数组（相对 workspace_dir）；`[]` 合法（负结果形态） |
-| `iteration_log` | — | str?null | 内部迭代账**路径**（相对工作区）；无内部迭代如实 null |
+| `iteration_log` | — | str?null | 内部迭代账**路径**（相对工作区）；无内部迭代如实 null。账里该写什么见 §3.3 |
 | `private_state` | — | str?null | **自寄信盲转槽**，见 §3.2 |
 | `claimed_summary` | ✓ | obj | `{best_proposal_id, claimed_e2e_delta_pct, claimed_vs, best_round}`——全 null 合法（声明位，永不冒充判定） |
 | `provenance` | ✓ | obj | 仅接收嵌套结构：`{agent{name,version,runtime}, timing{started,ended,wall_clock_s,turns_used}, budget_exhausted}`；`runtime/wall_clock_s/turns_used` 不得平铺到 `provenance`，验账器会拒收；`wall_clock_s` 为整秒（预算账本扣账依据） |
@@ -229,6 +229,31 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 | `exhausted` | 确定性扫描面穷尽 | **必须空**（负结果不带半成品） |
 | `failed` | 崩了 | **必须空**（交付不可信） |
 | `needs_input` | 缺料没开工 | **必须空**（缺什么写 `status_detail`） |
+
+### 3.3 `iteration_log` 里该写什么（算子级账）
+
+账本体是你自己的文件，脊柱容错解析、坏件不拦终审。形状只有一条硬要求：
+顶层含 `rounds` 列表。每轮建议带下面这些键——**带了脊柱就能把它汇总进
+判定件与终报，不带就只能靠人去翻你的 workspace**：
+
+| 键 | 语义 |
+|---|---|
+| `round` / `title` | 轮号与这轮改了什么（候选标识——起个能看懂的名字，`cand-1` 这种事后谁都认不出是哪个算子） |
+| `kernel_avg_us` | 这轮的算子级耗时读数（你的测量口径，声明位） |
+| `kernel_delta_pct` | 相对基线轮的算子级变化，**降耗为正**（与吞吐同向，读者不必换算符号） |
+| `kernel_vs` | 跟谁比（通常 `"baseline"`） |
+| `precision_pass` | 这轮精度判读结论（未判＝不写该键，不要写 false 冒充判过） |
+| `measured_ok` | 这轮测量本身是否成立（崩了/超时＝false，与精度分开记） |
+| `kept_internally` | 你自己有没有留下这轮 |
+| `validation` | 该轮详细判据件的相对路径（逐 case 读数、命令日志等放这里，账里只放指针） |
+
+**算子级与 E2E 分列**：`claimed_e2e_delta_pct` 是 E2E 口径字段——算子快
+20% 不等于 E2E 快 20%，没做过 E2E 测量就留 null，把算子级数字填进去会被
+读成你没做过的 E2E 声明。顶层 `best_round` 填真正留下的那轮（没有就 null）。
+
+**负结果同样交账**：`exhausted` 说明「这些都试过、都不行」——那份试过的
+清单正是它最有价值的部分。支持库的 `negative-result` 子命令会在本地账在场
+时自动汇总，手写 result 的话请自己带上。
 
 ### 3.2 `private_state`（v1.2 §2 段语义 4）——自寄信盲转
 

@@ -528,12 +528,52 @@ class KernelSupportTests(unittest.TestCase):
         self.assertIn("content", proposal["change"]["files"][0])
         self.assertEqual(proposal["internal_validation"]["observed"]["latency_reduction_pct"], 50)
         log = read_json(self.context.workspace / result["iteration_log"])
-        self.assertIsNone(log["rounds"][0]["claimed_e2e_delta_pct"])
+        row = log["rounds"][0]
+        # E2E 列留 null（口径不混：算子快 20% 不等于 E2E 快 20%）
+        self.assertIsNone(row["claimed_e2e_delta_pct"])
+        # 算子级字段（用户裁 11-17：要能看到算子改动后的性能与精度）。
+        # 夹具的候选把 FACTOR 1→2，耗时减半＝算子级 +50%（降耗为正，与吞吐
+        # 同向，读者不必再换算符号）；基线轮不进契约形但其读数用于折算。
+        self.assertEqual(row["title"], "candidate-001")
+        self.assertIsInstance(row["kernel_avg_us"], float)
+        self.assertEqual(row["kernel_delta_pct"], 50.0)
+        self.assertEqual(row["kernel_vs"], "baseline")
+        self.assertTrue(row["precision_pass"])
+        self.assertTrue(row["measured_ok"])
+        self.assertTrue(row["kept_internally"])
+        self.assertTrue((self.context.workspace / row["validation"]).is_file())
+        # best_round 填真值（此前恒 None——「哪轮是最好的」读者无从得知）
+        self.assertEqual(log["best_round"], 1)
 
     def test_negative_result(self):
         result = negative_result(self.context, status="needs_input", detail="missing true shapes",
                                  turns_used=0, runtime="unit-test")
         self.assertEqual(result["proposals"], [])
+        self.assertTrue(inspect_output(self.context)["contract_validated"])
+        # 没迭代过＝没有本地账＝iteration_log 照旧 null（不造空账）
+        self.assertIsNone(result["iteration_log"])
+
+    def test_negative_result_still_hands_over_the_operator_account(self):
+        """负结果也交账：「我试了这些、都不行」正是 exhausted 最有价值的部分。
+
+        此前这条路一个字都不交——迭代过、量过、精度判过，交卷时
+        iteration_log 仍是 null，算子级证据只剩在 workspace 里等人去翻。
+        """
+        self.measure_pair()
+        result = negative_result(self.context, status="exhausted",
+                                 detail="scan space exhausted without stable gain",
+                                 turns_used=3, runtime="unit-test")
+        self.assertEqual(result["proposals"], [])
+        self.assertIsNotNone(result["iteration_log"])
+        log = read_json(self.context.workspace / result["iteration_log"])
+        row = log["rounds"][0]
+        self.assertEqual(row["title"], "candidate-001")
+        self.assertEqual(row["kernel_delta_pct"], 50.0)
+        self.assertTrue(row["precision_pass"])
+        # 负结果没有被采纳的提案，故无 proposal_id、无内部保留标记
+        self.assertIsNone(row["proposal_id"])
+        self.assertFalse(row["kept_internally"])
+        self.assertIsNone(log["best_round"])
         self.assertTrue(inspect_output(self.context)["contract_validated"])
 
     def test_optional_directories(self):
