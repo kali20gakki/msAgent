@@ -476,6 +476,54 @@ def merge_serving_flags(
     return positionals + merged
 
 
+def apply_refusal(resolved: dict[str, Any], proposal: dict[str, Any]) -> str | None:
+    """出：这支提案落不了派生 resolved 的**具名理由**；None＝可落面。
+
+    判据单源（:func:`apply_proposal_to_resolved` 与记账面同读本函数——
+    「一个字段两套契约」的老病在此同样适用）。
+
+    ``config_snapshot`` 的完整性门（真机 115 实锤）：快照语义是「完整生效
+    面整体替换」——现有旗标全摘、快照旗标整体落位。于是交一份只有增量的
+    「快照」会把基线起服面毁掉：serving 桩曾只交
+    ``{max-num-batched-tokens, max-model-len}`` 两键，起服 argv 随即只剩这
+    两个旗标，``--port``/``--served-model-name``/``--tensor-parallel-size``
+    全丢——vllm 用缺省值在 0.0.0.0:8000 健康起来了，而就绪探测打的是
+    127.0.0.1:8004，900s 超时、确定性重试三次，每次复现同一个错配置。
+    服务「起得来但不是我们要的那个」比起不来更难归因，故在落面前拦：
+    基线在场的旗标键，快照必须逐个提到（可改值、可加新旗标，但不能
+    「没说」——没说的会被整体替换摘掉）。契约无「删除旗标」语义，缺键
+    一律按不完整处置。
+    """
+    kind = str(proposal.get("kind") or "")
+    change = proposal.get("change")
+    if not isinstance(change, dict):
+        return "change 段缺席或不是对象"
+    if kind == "files":
+        return "files 类提案 v1 不落面（代码件走 agent 自己的载体）"
+
+    flags = change.get("serving_flags")
+    flags = flags if isinstance(flags, dict) else None
+    serve_command = resolved.get("serve_command")
+    if flags and not isinstance(serve_command, list):
+        # 旗标面非空但没有起服面：起服会用基线 serve 把提案测量成基线读数
+        # （错配归因）——宁可不落面（记账跳过），不让错误测量发生
+        return "提案带旗标面，而 resolved 没有 serve_command 可落"
+
+    if kind == "config_snapshot" and flags and isinstance(serve_command, list):
+        from tuner.domains.brief import serving_flags_from_command
+
+        baseline_keys = set(serving_flags_from_command(serve_command))
+        missing = sorted(baseline_keys - set(flags))
+        if missing:
+            return (
+                "config_snapshot 不完整：快照须覆盖基线全部旗标（整体替换语义），"
+                f"缺 {len(missing)} 个——{'、'.join('--' + k for k in missing[:8])}"
+                + ("…" if len(missing) > 8 else "")
+                + "；缺的旗标会被整体替换摘掉，起出来的服务不是被测的那个配置"
+            )
+    return None
+
+
 def apply_proposal_to_resolved(
     resolved: dict[str, Any], proposal: dict[str, Any]
 ) -> dict[str, Any] | None:
@@ -483,21 +531,22 @@ def apply_proposal_to_resolved(
 
     入：``resolved`` 轮基线 resolved（brief 的 launch_recipe 同源）、
     ``proposal`` 验账过的一支提案。出：派生 resolved（供 ``service.start``
-    起 serve 与 bench 同口径测量）；**None＝不可落面**（files 类 v1 边界／
-    旗标面非空但 serve_command 缺位——落不了面的提案逐支记账跳过，
-    service 层不需要为它起服）。
+    起 serve 与 bench 同口径测量）；**None＝不可落面**（理由见
+    :func:`apply_refusal`——落不了面的提案逐支记账跳过，service 层不需要
+    为它起服）。
 
     分型语义（契约 §2 change 段）：``serving_flags``/``env`` 增量合并
     （在位替换/缺席追加）；``config_snapshot`` 两面整体替换（快照＝完整
-    生效面）；``files`` v1 不落。一面缺席（schema 允许空面）保持不动。
-    ``resolved`` 的其余键（aisbench_args/npu_devices/端口面）原样携带——
-    测量口径与基线严格同源（同口径 pair 的机器面保证）。
+    生效面，完整性由 :func:`apply_refusal` 把门）；``files`` v1 不落。
+    一面缺席（schema 允许空面）保持不动。``resolved`` 的其余键
+    （aisbench_args/npu_devices/端口面）原样携带——测量口径与基线严格
+    同源（同口径 pair 的机器面保证）。
     """
+    if apply_refusal(resolved, proposal) is not None:
+        return None
     kind = str(proposal.get("kind") or "")
     change = proposal.get("change")
     if not isinstance(change, dict):
-        return None
-    if kind == "files":
         return None
 
     flags = change.get("serving_flags")
@@ -506,11 +555,6 @@ def apply_proposal_to_resolved(
         flags = None
     if not isinstance(env_changes, dict):
         env_changes = None
-
-    if flags and not isinstance(resolved.get("serve_command"), list):
-        # 旗标面非空但没有起服面：起服会用基线 serve 把提案测量成基线读数
-        # （错配归因）——宁可不落面（记账跳过），不让错误测量发生
-        return None
 
     out = dict(resolved)
     if flags:

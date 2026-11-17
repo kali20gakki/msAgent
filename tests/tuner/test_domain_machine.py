@@ -290,13 +290,22 @@ def test_apply_proposal_serving_flags_and_env():
 
 
 def test_apply_proposal_snapshot_replaces_faces():
-    """config_snapshot：旗标/环境两面整体替换（快照＝完整生效面）。"""
+    """config_snapshot：旗标/环境两面整体替换（快照＝完整生效面）。
+
+    快照必须覆盖基线全部旗标——整体替换语义下「没提到」等于「摘掉」，
+    故完整性是落面前提（不完整的另见下一腿）。
+    """
     resolved = {"serve_command": list(ARGV), "env": {"OLD": "1"}}
     proposal = {
         "id": "snap-001",
         "kind": "config_snapshot",
         "change": {
-            "serving_flags": {"port": 9001},
+            "serving_flags": {
+                "port": 9001,
+                "max-num-batched-tokens": 16384,
+                "enable-prefix-caching": True,
+                "tensor-parallel-size": 4,
+            },
             "env": {"NEW": "2"},
             "files": [],
         },
@@ -309,8 +318,47 @@ def test_apply_proposal_snapshot_replaces_faces():
         "/data/models/Qwen3-30B-A3B",
         "--port",
         "9001",
+        "--max-num-batched-tokens",
+        "16384",
+        "--enable-prefix-caching",
+        "--tensor-parallel-size",
+        "4",
     ]
     assert derived["env"] == {"NEW": "2"}
+
+
+def test_incomplete_snapshot_is_refused_before_it_can_break_the_launch():
+    """不完整的 config_snapshot 落不了面，且理由点名缺了哪些旗标。
+
+    真机 115 实锤：serving 桩交了只含两个增量键的「快照」，整体替换把
+    `--port`/`--served-model-name`/`--tensor-parallel-size` 全摘掉——vllm
+    用缺省值在 0.0.0.0:8000 健康起来了，而就绪探测打 127.0.0.1:8004，900s
+    超时、确定性重试三次，每次复现同一个错配置。服务「起得来但不是我们要
+    的那个」比起不来更难归因，故在落面前拦下并具名。
+    """
+    resolved = {"serve_command": list(ARGV), "env": {}}
+    partial = {
+        "id": "stub-serving-snapshot",
+        "kind": "config_snapshot",
+        "change": {
+            "serving_flags": {"max-num-batched-tokens": 16384},
+            "env": {},
+            "files": [],
+        },
+    }
+    assert dm.apply_proposal_to_resolved(resolved, partial) is None
+    reason = dm.apply_refusal(resolved, partial)
+    assert reason is not None
+    assert "config_snapshot 不完整" in reason
+    for flag in ("--port", "--enable-prefix-caching", "--tensor-parallel-size"):
+        assert flag in reason
+
+    # 增量类（kind=serving_flags）不受完整性门约束——它的语义本就是增量
+    delta = {**partial, "kind": "serving_flags"}
+    derived = dm.apply_proposal_to_resolved(resolved, delta)
+    assert derived is not None
+    assert "--port" in derived["serve_command"]  # 基线旗标留在原位
+    assert dm.apply_refusal(resolved, delta) is None
 
 
 def test_apply_proposal_files_unsupported():

@@ -192,11 +192,23 @@ def _sweep(
     全部可扫轴累积进同一个 serving_flags 面（同旗标多条轴取后者覆盖前者，
     登记序 ×2 在前 ×4 在后＝激进面胜出）；expected 取最强单轴的声明值，
     组合收益不宣称（confidence=low 之外，声明面也不越权）。
+
+    **快照以基线全量旗标为底**（真机 115 实锤）：``config_snapshot`` 的
+    契约语义是整体替换——脊柱落面时把现有旗标全摘、只按快照落位。此前本
+    函数只把扫到的两三个轴放进 ``serving_flags`` 却声明 config_snapshot，
+    于是起服 argv 只剩那两三个旗标，``--port``/``--served-model-name``/
+    ``--tensor-parallel-size`` 全丢：vllm 用缺省值在 0.0.0.0:8000 健康起来，
+    而就绪探测打 127.0.0.1:8004，900s 超时、确定性重试三次。「完整生效面」
+    这句话 docstring 和 rationale 都写了，代码没做——现在做了。
     """
-    flags: dict[str, int] = {}
+    from tuner.domains.brief import serving_flags_from_command
+
+    # 基线全量旗标面＝快照的底（扫描增量在其上覆盖）
+    flags: dict[str, Any] = serving_flags_from_command(argv)
     changes: list[str] = []
     best_pct = 0.0
     best_conditions = ""
+    swept: dict[str, int] = {}
     for flag, factor, priority, note, expect_pct, conditions in _SWEEP_AXES:
         base = _flag_int(argv, flag)
         if base is None or base <= 0:
@@ -204,15 +216,16 @@ def _sweep(
         new_value = int(round(base * factor))
         if new_value == base:
             continue  # 倍率落地后无变化（如 base=1 ×0.75）＝该轴不出
-        if flags.get(flag, new_value) != new_value and flag in flags:
+        if swept.get(flag, new_value) != new_value and flag in swept:
             changes = [c for c in changes if not c.startswith(f"{flag} ")]
+        swept[flag] = new_value
         flags[flag] = new_value
         changes.append(f"{flag} {base}→{new_value}（{_factor_tag(factor)}）")
         if expect_pct > best_pct:
             best_pct = expect_pct
             best_conditions = conditions
-    if not flags:
-        return None
+    if not swept:
+        return None  # 一个轴都没扫到＝无提案（不交一份与基线等同的"快照"）
     return {
         "id": "stub-serving-snapshot",
         "priority": 1,

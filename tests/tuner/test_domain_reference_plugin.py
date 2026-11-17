@@ -187,17 +187,33 @@ def test_stub_sweeps_both_axes_and_delivers_valid_artifacts(tmp_path):
     assert result["provenance"]["budget_exhausted"] is False
 
     # 快照内容面：三面全在场空面写空（apply 面不猜）＋倍率算术＋同旗标
-    # 取更大倍率（×4 覆盖 ×2）
+    # 取更大倍率（×4 覆盖 ×2）＋**基线全量旗标为底**。
+    # 最后这条是真机 115 实锤的坑：config_snapshot 的语义是整体替换，只交
+    # 扫描增量会把 --port/--tensor-parallel-size 等整体摘掉——服务用缺省值
+    # 在 0.0.0.0:8000 起来了而探测打 127.0.0.1:8004，900s 超时确定性重试。
     snapshot = _load(tmp_path, "proposals/stub-serving-snapshot.json")
     assert snapshot["kind"] == "config_snapshot"
     assert snapshot["change"] == {
         "serving_flags": {
+            # 扫描增量（×4 覆盖 ×2）
             "max-num-batched-tokens": 32768,
             "max-model-len": 24576,
+            # 基线原样带出的旗标——缺一个，落面时就被摘掉一个
+            "port": 8008,
+            "enable-prefix-caching": True,
+            "tensor-parallel-size": 4,
         },
         "env": {},
         "files": [],
     }
+    # 快照能过脊柱的完整性门（覆盖基线全部旗标）
+    from tuner.phases import domain_machine as _dm
+
+    assert _dm.apply_refusal(RESOLVED_BOTH_AXES, snapshot) is None
+    derived = _dm.apply_proposal_to_resolved(RESOLVED_BOTH_AXES, snapshot)
+    assert derived is not None
+    for flag in ("--port", "--tensor-parallel-size", "--enable-prefix-caching"):
+        assert flag in derived["serve_command"], f"{flag} 不该被整体替换摘掉"
     # 预期取最强单轴（×4 的 7.0），组合收益不宣称（声明面诚实）
     assert snapshot["expected_effect"]["delta_pct"] == 7.0
     assert "组合收益不宣称" in snapshot["expected_effect"]["conditions"]

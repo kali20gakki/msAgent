@@ -1028,7 +1028,27 @@ class Coordinator:
         )
         if proposal is None:
             return True
-        return dm.apply_proposal_to_resolved(self._load_resolved(), proposal) is None
+        return dm.apply_refusal(self._load_resolved() or {}, proposal) is not None
+
+    def _domain_apply_refusal(
+        self, state: dict[str, Any], round_no: int
+    ) -> str | None:
+        """出：当前支落不了面的具名理由（记账用）；None＝可落面。
+
+        与判据面同读 :func:`...domain_machine.apply_refusal`。跳支此前只记
+        ``apply_unsupported_v1`` 一个泛化词——读账的人看不出「为什么这支
+        没测」，而最常见的原因（快照不完整）恰恰是能一句话点明的。
+        """
+        proposal_ids = list(state.get("proposal_ids") or [])
+        cursor = int(state.get("proposal_cursor") or 0)
+        if cursor >= len(proposal_ids):
+            return None
+        proposal = self._domain_proposal_by_id(
+            str(proposal_ids[cursor]), state, round_no
+        )
+        if proposal is None:
+            return "提案体读不出（result 隔离面缺件或坏件）"
+        return dm.apply_refusal(self._load_resolved() or {}, proposal)
 
     def _domain_runtime_extras(self, phase: str, round_no: int) -> dict[str, Any]:
         """出：域 freeze 的运行期注入项（产物推导不出的面——_freeze 域对应物）。"""
@@ -1242,17 +1262,22 @@ class Coordinator:
         elif reason == dm.DomainReason.PROPOSAL_SKIPPED:
             state["proposal_cursor"] = int(state.get("proposal_cursor") or 0) + 1
             kind = str(decision.detail.get("kind") or "")
-            state.setdefault("verdict_rows", []).append(
-                {
-                    "proposal_id": decision.detail.get("proposal_id"),
-                    "outcome": "skip",
-                    "reason": (
-                        "files_kind_unsupported_v1"
-                        if kind == "files"
-                        else "apply_unsupported_v1"
-                    ),
-                }
-            )
+            row: dict[str, Any] = {
+                "proposal_id": decision.detail.get("proposal_id"),
+                "outcome": "skip",
+                "reason": (
+                    "files_kind_unsupported_v1"
+                    if kind == "files"
+                    else "apply_unsupported_v1"
+                ),
+            }
+            # 跳支留具名理由（reason 词表不动——既有判据与断言照旧吃它；
+            # detail 是给读账的人的那一句）
+            if kind != "files":
+                refusal = self._domain_apply_refusal(state, round_no)
+                if refusal:
+                    row["detail"] = refusal
+            state.setdefault("verdict_rows", []).append(row)
         elif reason == dm.DomainReason.MEASUREMENT_DONE:
             row = decision.detail.get("verdict_row")
             if isinstance(row, dict):
