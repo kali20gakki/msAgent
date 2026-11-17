@@ -1133,6 +1133,28 @@ def test_run_json_reports_the_outcome(tmp_path, capsys, monkeypatch):
     assert payload["run_dir"] == str(run_dir)
 
 
+def test_skip_domains_rejections_exit_two_with_a_named_reason(capsys) -> None:
+    """错名单＝用法错误，退出码须是契约里的 2（不是 1）。
+
+    ``SystemExit("字符串")`` 的 Python 语义是「打印消息、退出码 1」——与
+    「0 成功／1 失败或阻塞／2 参数错误」的 CLI 契约相冲，外部脚本按码分流
+    失败类型就会把「名单打错」当成「run 失败」。故消息与码分开给。
+    """
+    assert tuner_cli._parse_skip_domains(None) == ()  # noqa: SLF001
+    assert tuner_cli._parse_skip_domains("serving") == ("serving",)  # noqa: SLF001
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as unknown:
+        tuner_cli._parse_skip_domains("nope")  # noqa: SLF001
+    assert unknown.value.code == 2
+    assert "不在已接入登记表内" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as kernel:
+        tuner_cli._parse_skip_domains("serving,kernel")  # noqa: SLF001
+    assert kernel.value.code == 2
+    assert "kernel 不可跳过" in capsys.readouterr().out
+
+
 def test_expand_intent_defaults_to_all_registered_domains() -> None:
     """An omitted skip list invokes every registered domain; explicit skips survive."""
     old_run_intent: dict = {"mode": "full_loop", "goal": {"target_gain_pct": 5.0}}

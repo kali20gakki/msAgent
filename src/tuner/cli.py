@@ -48,7 +48,7 @@ def add_tuner_parser(subparsers: Any) -> None:
     )
     actions = parser.add_subparsers(
         dest="tuner_action",
-        metavar="{run,status,events,resume,replay,code-id,report,pause,stop}",
+        metavar="{run,resume,status,events,follow,report,replay,code-id,pause,stop}",
     )
 
     run_parser = actions.add_parser("run", help="Start a new tuning run")
@@ -208,8 +208,8 @@ def add_tuner_parser(subparsers: Any) -> None:
         action="append",
         metavar="TEXT",
         help=(
-            "断言这段文本出现在装好的 msagent 包源码里（与 code_id 同覆盖）；"
-            "可多次给出，有一项不在即退出码 1。"
+            "断言这段文本出现在装好的包源码里（扫 tuner 与 domain_agents 两个"
+            "顶层包，与 code_id 同覆盖）；可多次给出，有一项不在即退出码 1。"
             "用于『装完先验装进去的是什么』——验仓库不算验安装"
         ),
     )
@@ -358,7 +358,7 @@ def _run(args: argparse.Namespace) -> int:
     if not detached_child and run_dir.exists() and any(run_dir.iterdir()):
         console.print_error(
             f"run 目录已非空：{run_dir}\n"
-            "若要继续此前的 run 请用 `python run.py tuner resume`，新建请换目录"
+            "若要继续此前的 run 请用 `python src/run.py tuner resume`，新建请换目录"
         )
         return 1
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -432,6 +432,10 @@ def _parse_skip_domains(raw: str | None) -> tuple[str, ...]:
 
     名字不在已接入登记表内＝用法错误（exit 2）——不带着错误名单跑；
     kernel 不可跳过（主流程入口/出口点，不是可选阶段）。
+
+    退出码走 ``SystemExit(2)`` ＋消息自打：``SystemExit("字符串")`` 的 Python
+    语义是「打印消息、退出码 1」，与「2＝参数错误」的 CLI 契约不符（外部
+    脚本按码分流失败类型），故消息与码分开给。
     """
     if not raw:
         return ()
@@ -441,14 +445,16 @@ def _parse_skip_domains(raw: str | None) -> tuple[str, ...]:
         if not name:
             continue
         if name not in BUILTIN_AGENTS:
-            raise SystemExit(
+            console.print_error(
                 f"tuner: --skip-domains 名字不在已接入登记表内：{name!r}"
                 f"（已接入：{sorted(BUILTIN_AGENTS)}）"
             )
+            raise SystemExit(2)
         if name == "kernel":
-            raise SystemExit(
+            console.print_error(
                 "tuner: kernel 不可跳过——它是主流程的入口/出口点，不是可选域"
             )
+            raise SystemExit(2)
         if name not in names:
             names.append(name)
     return tuple(names)
@@ -562,16 +568,16 @@ def _detach(args: argparse.Namespace, run_dir: Path, child_argv: list[str]) -> i
         "started_at": info.started_at,
         "argv": list(info.argv),
         "next_steps": [
-            f"python run.py tuner status {run_dir}",
-            f"python run.py tuner events {run_dir} --since <last_seq> --limit 50",
+            f"python src/run.py tuner status {run_dir}",
+            f"python src/run.py tuner events {run_dir} --since <last_seq> --limit 50",
         ],
     }
     if getattr(args, "as_json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
     console.print_success(f"已转投后台（pid {info.pid}）——日志：{info.log_path}")
-    console.print(f"看进度：python run.py tuner status {run_dir}")
-    console.print(f"看事件：python run.py tuner events {run_dir} --since <last_seq>")
+    console.print(f"看进度：python src/run.py tuner status {run_dir}")
+    console.print(f"看事件：python src/run.py tuner events {run_dir} --since <last_seq>")
     return 0
 
 
@@ -649,13 +655,13 @@ def _report_outcome(outcome: RunOutcome, run_dir: Path) -> None:
     if outcome.stop_reason == "handoff":
         console.print(
             f"\n交接 {outcome.handoff_phase} 给 AI 会话；产物落回 {run_dir} 后执行：\n"
-            f"  python run.py tuner resume {run_dir}"
+            f"  python src/run.py tuner resume {run_dir}"
         )
     elif outcome.stop_reason == "paused":
-        console.print(f"\n停泊可续跑：\n  python run.py tuner resume {run_dir}")
+        console.print(f"\n停泊可续跑：\n  python src/run.py tuner resume {run_dir}")
     elif outcome.stop_reason == "blocked":
         console.print(
-            f"\n排除阻塞原因后可继续：\n  python run.py tuner resume {run_dir} --unblock"
+            f"\n排除阻塞原因后可继续：\n  python src/run.py tuner resume {run_dir} --unblock"
         )
 
 
@@ -771,7 +777,7 @@ def _pause(args: argparse.Namespace) -> int:
         else:
             console.print_error(
                 f"没有在跑的 run 进程（停止原因：{reason}）。暂停请求给的是活进程；"
-                f"已停的 run 直接续跑：python run.py tuner resume {run_dir}"
+                f"已停的 run 直接续跑：python src/run.py tuner resume {run_dir}"
             )
         return 1
     pid = process.read_pid(run_dir) or 0
@@ -782,7 +788,7 @@ def _pause(args: argparse.Namespace) -> int:
         console.print_success(
             f"已请求暂停（{process.PAUSE_REQUEST_NAME}）。在当前 tick 完成后的边界"
             "生效——tick 可为分钟到小时级；等不及用 stop 硬停。"
-            f"停泊后续跑：python run.py tuner resume {run_dir}"
+            f"停泊后续跑：python src/run.py tuner resume {run_dir}"
         )
     return 0
 
@@ -837,7 +843,7 @@ def _stop(args: argparse.Namespace) -> int:
     console.print_warning(
         "run 进程已终止。硬停不等 tick 边界：正在执行的任务可能被截断，其善后"
         "（死任务、超时租约、孤儿服务）由下次 resume 的校准环节处理。"
-        f"续跑：python run.py tuner resume {run_dir}"
+        f"续跑：python src/run.py tuner resume {run_dir}"
     )
     return 0
 
@@ -995,7 +1001,7 @@ def _follow(args: argparse.Namespace) -> int:
     kernel agent 内环工作流/决策路由）。
 
     两种模式：``--observe-only``＝纯观察既有 run（Ctrl-C 只退观察、不碰 run）；
-    缺省＝自起模式——经 ``python run.py`` 同解释器拉起 ``tuner run`` 子进程
+    缺省＝自起模式——经 ``python src/run.py`` 同解释器拉起 ``tuner run`` 子进程
     （前台形态），Ctrl-C 转发 SIGTERM 给子进程（run 走停泊语义——前台形态
     不落 run.pid、stop 动词够不着，信号转发是唯一干净收尾）。
 
@@ -1406,7 +1412,7 @@ def _code_id(args: argparse.Namespace) -> int:
 
     .. code-block:: bash
 
-        python run.py tuner code-id --expect 'if not plan.get("benchmark_command")'
+        python src/run.py tuner code-id --expect 'if not plan.get("benchmark_command")'
 
     配套的顺序纪律是**装 → 验 → 才起进程，三步不交叠**。本命令只占第二步；把它和
     启动写进同一条 shell 调用就会退化成那次白跑的形状——后台启动立即返回，而安装

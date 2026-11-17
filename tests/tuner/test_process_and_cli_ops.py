@@ -18,6 +18,7 @@ tuner.py 留档。
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -76,6 +77,26 @@ def test_module_entry_point_serves_installed_environments(tmp_path: Path):
     assert proc.returncode == 0, proc.stderr
     payload = json.loads(proc.stdout)
     assert payload["code_id"]
+
+
+def test_cli_errors_survive_a_non_utf8_console(tmp_path: Path):
+    """GBK 控制台（Windows 中文缺省）下错误消息与退出码都不能丢。
+
+    真机实测的坑：``print_error`` 的 ``❌`` 前缀编不进 GBK → strict 模式抛
+    UnicodeEncodeError → 被 ``cli()`` 的兜底 except 吞成退出码 1：人看不到
+    错因，外部脚本把「参数错误（2）」读成「运行失败（1）」。判据走真子进程
+    （PYTHONIOENCODING=gbk 复刻该终端）：退出码仍是契约的 2，且中文错因在场。
+    """
+    env = {**os.environ, "PYTHONIOENCODING": "gbk"}
+    proc = subprocess.run(
+        [sys.executable, "-m", "tuner"],  # 动词缺席＝用法错误
+        capture_output=True,
+        cwd=str(tmp_path),
+        env=env,
+    )
+    assert proc.returncode == 2, proc.stderr
+    text = (proc.stdout + proc.stderr).decode("gbk", errors="replace")
+    assert "请指定子命令" in text
 
 
 def test_detached_new_run_child_really_enters_the_coordinator(tmp_path: Path):

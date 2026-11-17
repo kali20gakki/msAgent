@@ -23,41 +23,44 @@ from tuner.cli import add_tuner_parser, handle_tuner_command
 PUBLIC_COMMANDS = {"tuner"}
 ROOT_ONLY_FLAGS = {"--help", "-h", "--version", "-V"}
 
-# code-id --expect 探针的全包覆盖金丝雀：探针须扫整个装好的 msagent 包、
-# 不只 tuner_orchestrator 子包——此常量钉住「探照灯照得到子包外的文件」。
-# 必须住在子包之外的保留文件里（前址 tools/internal/tuner.py 已随工作台
-# 退役删除）。
+# code-id --expect 探针的全包覆盖金丝雀：探针须扫 tuner 与 domain_agents
+# 两个顶层包的全部源码、不只核心子包——此常量钉住「探照灯照得到子包外的
+# 文件」。必须住在被扫包内、核心子包之外的保留文件里（前址
+# tools/internal/tuner.py 已随工作台退役删除）。
 CODE_ID_CANARY_MARKER = "tuner-orchestrator-package-canary"
 
 ROOT_HELP_TEXT = """Description:
   Tuner orchestrator CLI: end-to-end NPU model tuning via external agents.
 
 Usage:
-  python run.py tuner <command> [options]
+  python src/run.py tuner <command> [options]
 
 Commands:
-  tuner run      Launch a tuning run.
-  tuner resume   Resume a parked or interrupted run.
-  tuner status   Show run status.
-  tuner events   Tail the run event stream.
-  tuner follow   Live terminal view of run progress.
-  tuner report   Regenerate the final report.
-  tuner <other>  See `python run.py tuner --help` for the full list.
+  tuner run       Launch a tuning run (--model is required).
+  tuner resume    Resume a parked or interrupted run.
+  tuner status    Show run status and the latest event sequence number.
+  tuner events    Read/tail the run event stream.
+  tuner follow    Live terminal view of run progress.
+  tuner report    Show the final report or a per-round report.
+  tuner replay    Recompute replayable phase decisions with current predicates.
+  tuner code-id   Print the identity of the code actually imported.
+  tuner pause     Request a graceful pause at the next tick boundary.
+  tuner stop      Terminate the run process now.
 
 Optional arguments:
   -h, --help      Show help message and exit.
   -V, --version   Show version information and exit.
 
 Examples:
-  # Launch a full tuning run
-  python run.py tuner run --config <resolved.json>
+  # Launch a full tuning run in the background
+  python src/run.py tuner run --model Qwen3-30B-A3B --detach --json
 
   # Watch progress in another terminal
-  python run.py tuner follow <run_dir> --observe-only
+  python src/run.py tuner follow <run_dir> --observe-only
 
 Troubleshooting:
-  - "command not found": run via `python run.py` from the repository root.
-  - Unknown subcommand: `python run.py tuner --help` lists every action.
+  - "command not found": run via `python src/run.py` from the repository root.
+  - Unknown subcommand: `python src/run.py tuner --help` lists every action.
 """
 
 VERSION_BANNER = """=================================================================

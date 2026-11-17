@@ -31,8 +31,27 @@ def create_parser():
     return create_legacy_parser()
 
 
+def _soften_console_encoding() -> None:
+    """把 stdout/stderr 的编码错误处置从 strict 翻成 replace。
+
+    Windows 中文控制台缺省 GBK 编不出 ``❌``（print_error 的前缀）→
+    UnicodeEncodeError → 被 :func:`cli` 的兜底 except 吞成退出码 1：错误
+    消息全丢、退出码从契约的 2 失真成 1（真机实测）。只动 errors 不动
+    encoding——终端编码是人家终端的事，emoji 退化成 ``?``、中文照常显示。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="replace")
+        except (OSError, ValueError):  # 非文本流/已关闭＝按原样用
+            continue
+
+
 async def main() -> int:
     """Main CLI entry point."""
+    _soften_console_encoding()
     raw_argv = sys.argv[1:]
     if raw_argv in (["--help"], ["-h"]):
         render_root_help()
