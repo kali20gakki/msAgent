@@ -57,7 +57,7 @@ def _brief() -> dict:
     指针（str|null）。v1 参考插件与真机首验都以它为往返基准。
     """
     return {
-        "schema_version": "1.3",
+        "schema_version": "1.4",
         "brief_id": "brief-000042",
         "run_id": "tuner-Qwen3-30B-A3B-20261109005059",
         "domain": "serving",
@@ -107,8 +107,10 @@ def _brief() -> dict:
             "maximize": "throughput_qps",
             "constraints": {
                 "golden_pass_required": True,
-                "no_regression_axes": ["ttft_p99_ms", "accuracy_loss_pct"],
+                "no_regression_axes": ["ttft", "tpot"],
                 "forbidden_changes": ["tp_degree", "dtype"],
+                # v1.4：延迟 SLO 绝对上限（轴词封闭 ttft/tpot；空＝未声明）
+                "latency_slo": {"ttft": 2500.0, "tpot": 90.0},
             },
         },
         "workload": {
@@ -184,6 +186,12 @@ def _brief() -> dict:
             "read_only_paths": ["hotspots.json", "resolved.json"],
             "deadline_wall_clock_s": 7200,
             "budget": {"max_turns": 80},
+            # v1.4：run 级时间账（null＝不设预算墙）
+            "time_budget": {
+                "total_s": 28800.0,
+                "elapsed_s": 9000.0,
+                "remaining_disposable_s": 19200.0,
+            },
             "prior_state": None,
         },
     }
@@ -368,6 +376,59 @@ def test_shared_evidence_is_the_closed_prior_artifacts_face():
     bad_entry["shared_evidence"]["prior_artifacts"] = [42]
     errors = validate_domain_brief(bad_entry, path=BRIEF_PATH)
     assert "prior_artifacts" in _fields(errors)
+
+
+def test_latency_slo_is_a_closed_axis_vocabulary_with_positive_limits():
+    """v1.4 ``objective.constraints.latency_slo``：常驻键、轴词封闭、值正数。
+
+    轴词一上来就封死（与相对回归轴的「未知轴记档不拦人」v1 旧口径分家）：
+    那条是历史面的宽容，这是新键——写错轴名会让「设了 SLO」在判卷侧静默
+    落空，正是「配了却不生效」的无声形态。
+    """
+    missing = _brief()
+    del missing["objective"]["constraints"]["latency_slo"]
+    assert "latency_slo" in _fields(validate_domain_brief(missing, path=BRIEF_PATH))
+
+    undeclared = _brief()
+    undeclared["objective"]["constraints"]["latency_slo"] = {}
+    assert validate_domain_brief(undeclared, path=BRIEF_PATH) == []
+
+    for bad in ({"itl": 50.0}, {"ttft_ms": 100.0}):
+        brief = _brief()
+        brief["objective"]["constraints"]["latency_slo"] = bad
+        errors = validate_domain_brief(brief, path=BRIEF_PATH)
+        assert errors and any("轴名不在词表内" in e.message for e in errors)
+
+    for bad_value in ("2500", 0, -1, True):
+        brief = _brief()
+        brief["objective"]["constraints"]["latency_slo"] = {"ttft": bad_value}
+        assert validate_domain_brief(brief, path=BRIEF_PATH) != []
+
+
+def test_time_budget_is_a_resident_key_with_a_null_for_no_budget_wall():
+    """v1.4 ``process.time_budget``：常驻键，``null``＝本 run 不设预算墙；
+    在场则三键全必填，余量允许为负（连收尾都吃紧的真实状态要能表达）。"""
+    missing = _brief()
+    del missing["process"]["time_budget"]
+    assert "time_budget" in _fields(validate_domain_brief(missing, path=BRIEF_PATH))
+
+    no_wall = _brief()
+    no_wall["process"]["time_budget"] = None
+    assert validate_domain_brief(no_wall, path=BRIEF_PATH) == []
+
+    negative = _brief()
+    negative["process"]["time_budget"]["remaining_disposable_s"] = -42.0
+    assert validate_domain_brief(negative, path=BRIEF_PATH) == []
+
+    for mutate in (
+        lambda b: b["process"]["time_budget"].pop("total_s"),
+        lambda b: b["process"]["time_budget"].update({"elapsed_s": -1}),
+        lambda b: b["process"]["time_budget"].update({"lease_window_s": 100}),
+        lambda b: b["process"].update({"time_budget": 7200}),
+    ):
+        brief = _brief()
+        mutate(brief)
+        assert validate_domain_brief(brief, path=BRIEF_PATH) != []
 
 
 def test_nested_structural_keys_are_closed():

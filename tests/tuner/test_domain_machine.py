@@ -434,6 +434,113 @@ def test_adjudicate_regressed_axis():
     assert verdict["reason"] == "axis_regression"
 
 
+def test_latency_axes_read_the_keys_the_aggregator_actually_writes():
+    """端到端键形：真跑聚合产出延迟面，再喂两道延迟门判读。
+
+    这条腿的由来是一个结构性盲区：``LATENCY_AXES`` 的值键此前抄的是
+    ``benchmark._LATENCY_KEYS`` 的**轮件**键（``median_ttft_ms``），而判读
+    读的是**聚合件** ``perf_summary.latency``（键形 ``ttft_median_ms``）
+    ——取不到值就 continue，于是延迟回归门即便有轴输入也恒判「无回归」。
+    手写 latency 夹具防不住：夹具用什么键，判读就读得到什么键。故此处
+    不手写键名，直接拿聚合器的真实产物当输入。
+    """
+    from tuner.executors.benchmark import _latency_summary
+
+    latency, _ = _latency_summary(  # noqa: SLF001
+        [
+            {
+                "data": {
+                    "median_ttft_ms": 2000.0,
+                    "median_tpot_ms": 40.0,
+                    "median_itl_ms": 38.0,
+                }
+            }
+        ]
+    )
+    # 轴词→值键的映射必须能在真实产物里取到每一个轴
+    for axis, key in dm.LATENCY_AXES:
+        assert key in latency, f"{axis} 轴的值键 {key} 不在聚合产物里"
+        assert latency[key] is not None
+
+    # SLO 门：2000ms 实测 vs 1500ms 上限＝超限（键形对不上时这里会是 []）
+    assert dm._slo_violations({"ttft": 1500.0}, latency) == ["ttft"]  # noqa: SLF001
+    assert dm._slo_violations({"ttft": 2500.0}, latency) == []  # noqa: SLF001
+
+
+def test_regressed_axes_reads_the_aggregated_latency_keys(tmp_path):
+    """相对回归门同一条键形腿：基线侧与候选侧都走聚合件真键。
+
+    1800ms 基线 → 2000ms 候选＝涨 11.1%（> 5% 带）判回归；1850ms＝涨 2.8%
+    不判。键形对不上时两种输入都会得到 []（门静默失效）。
+    """
+    from tuner.executors.benchmark import _latency_summary
+
+    def agg(ttft_ms: float) -> dict:
+        latency, _ = _latency_summary(  # noqa: SLF001
+            [{"data": {"median_ttft_ms": ttft_ms, "median_tpot_ms": 40.0,
+                       "median_itl_ms": 38.0}}]
+        )
+        return latency
+
+    baseline_dir = tmp_path / "baseline" / "e2e"
+    baseline_dir.mkdir(parents=True)
+    (baseline_dir / "perf_summary.json").write_text(
+        json.dumps({"throughput_median": 100.0, "latency": agg(1800.0)}),
+        encoding="utf-8",
+    )
+    assert dm._regressed_axes(["ttft"], agg(2000.0), tmp_path) == ["ttft"]  # noqa: SLF001
+    assert dm._regressed_axes(["ttft"], agg(1850.0), tmp_path) == []  # noqa: SLF001
+
+
+def test_adjudicate_latency_slo_violation():
+    """延迟 SLO 绝对上限超限＝REJECT——与回归门并列的第二道延迟门。
+
+    为什么不能只有回归门：基线本身就踩着 SLO 时「相对基线没涨」不代表
+    合格（用户要的是绝对数达标）；反过来基线很快时涨 5% 也未必破 SLO。
+    增益达标、精度在场、无相对回归，仅 SLO 超限也必须 REJECT。
+    """
+    verdict = dm.adjudicate_proposal(
+        measured_delta_pct=9.0,
+        noise_band_pct=1.0,
+        golden_required=False,
+        golden_pass=None,
+        regressed_axes=[],
+        slo_violations=["ttft"],
+    )
+    assert verdict["outcome"] == "reject"
+    assert verdict["reason"] == "latency_slo_violation"
+    assert verdict["gates"]["latency_slo"] is False
+    # 未声明/未超限＝门开，且门键常驻（账面可见「这道门判过」）
+    clean = dm.adjudicate_proposal(
+        measured_delta_pct=9.0,
+        noise_band_pct=1.0,
+        golden_required=False,
+        golden_pass=None,
+    )
+    assert clean["outcome"] == "keep"
+    assert clean["gates"]["latency_slo"] is True
+
+
+def test_slo_violations_only_judges_what_it_can_read():
+    """SLO 判读的降级纪律：未声明/无读数＝None（判不了，不拦人）；
+    轴没量到不算违约；轴词只认 LATENCY_AXES（ttft/tpot/itl）。"""
+    assert dm._slo_violations({}, {"ttft_median_ms": 9999}) is None  # noqa: SLF001
+    assert dm._slo_violations({"ttft": 100}, None) is None  # noqa: SLF001
+    # 该轴没量到：缺席不当违约（量不出不拦人，与回归轴同款）
+    assert dm._slo_violations(  # noqa: SLF001
+        {"ttft": 100.0}, {"tpot_median_ms": 50.0}
+    ) == []
+    # 达标与超限
+    assert dm._slo_violations(  # noqa: SLF001
+        {"ttft": 100.0, "tpot": 50.0},
+        {"ttft_median_ms": 99.9, "tpot_median_ms": 50.1},
+    ) == ["tpot"]
+    # 未知轴：读侧兜底跳过（brief 校验器已在落盘期封死词表）
+    assert dm._slo_violations(  # noqa: SLF001
+        {"nope": 1.0}, {"ttft_median_ms": 10.0}
+    ) == []
+
+
 def test_adjudicate_nothing_measured():
     """无读数＝REJECT（nothing_measured）——测量没成不算提案的账。"""
     verdict = dm.adjudicate_proposal(

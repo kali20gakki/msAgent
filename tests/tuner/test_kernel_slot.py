@@ -73,6 +73,104 @@ _RESOLVED = {
 }
 
 
+def test_kernel_brief_carries_the_declared_goals_and_time_budget(tmp_path: Path):
+    """run 级目标声明与时间账进 brief（用户设的目标此前全程落空）。
+
+    三条链一起钉：①吞吐目标（baseline.json 的 user_goal 段→判式）；
+    ②延迟 SLO 上限进 constraints.latency_slo，且声明轴同时作无回退轴
+    （绝对上限＋相对回归两道门并列）；③延迟基线读数进
+    baseline_reference.metrics（agent 要判自己有没有踩线，得看得到基线是
+    多少）；④process.time_budget 三键（run 级账，本轮租约是从里面切的）。
+    """
+    run_dir = _seed_run(tmp_path)
+    (run_dir / "baseline" / "e2e" / "perf_summary.json").write_text(
+        json.dumps(
+            {
+                "throughput_median": 4012.3,
+                "noise_band_pct": 0.76,
+                # 聚合件真键形（``<轴>_median_ms``——bench._latency_summary
+                # 的产出形）；键形一致性由 test_domain_machine 的端到端腿钉
+                "latency": {
+                    "ttft_median_ms": 1800.0,
+                    "tpot_median_ms": 42.5,
+                    "itl_median_ms": 41.0,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "baseline" / "baseline.json").write_text(
+        json.dumps(
+            {
+                "user_goal": {
+                    "goal_throughput_pct": 8.0,
+                    "ttft_limit_ms": 2500.0,
+                    "tpot_limit_ms": 50.0,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    path = kernel_slot.materialize_kernel_brief(
+        run_dir=run_dir,
+        resolved=dict(_RESOLVED),
+        params={},
+        macro_cycle=0,
+        invocation_no=1,
+        entry="first",
+        code_id="ecf43482",
+        time_budget={
+            "total_s": 28800.0,
+            "elapsed_s": 9000.0,
+            "remaining_disposable_s": 19200.0,
+        },
+    )
+    brief = json.loads(path.read_text(encoding="utf-8"))
+    # ① 吞吐目标真进判式（+8%）
+    assert brief["objective"]["user_goal"]["declared"] is True
+    assert brief["measurement_protocol"]["judge"]["value"] == pytest.approx(
+        4012.3 * 1.08
+    )
+    # ② SLO 上限＋声明轴同作无回退轴
+    constraints = brief["objective"]["constraints"]
+    assert constraints["latency_slo"] == {"ttft": 2500.0, "tpot": 50.0}
+    assert sorted(constraints["no_regression_axes"]) == ["tpot", "ttft"]
+    # ③ 基线延迟读数在场（轴名自带单位）
+    metrics = brief["baseline_reference"]["metrics"]
+    assert metrics["throughput_qps"] == pytest.approx(4012.3)
+    assert metrics["ttft_ms"] == pytest.approx(1800.0)
+    assert metrics["tpot_ms"] == pytest.approx(42.5)
+    assert metrics["itl_ms"] == pytest.approx(41.0)
+    # ④ run 级时间账
+    assert brief["process"]["time_budget"] == {
+        "total_s": 28800.0,
+        "elapsed_s": 9000.0,
+        "remaining_disposable_s": 19200.0,
+    }
+    assert validate_domain_brief(brief, path=str(path)) == []
+
+
+def test_kernel_brief_undeclared_goals_stay_empty_and_valid(tmp_path: Path):
+    """未声明＝空约束＋null 时间账，照样过校验（零声明零行为差异）。"""
+    run_dir = _seed_run(tmp_path)
+    path = kernel_slot.materialize_kernel_brief(
+        run_dir=run_dir,
+        resolved=dict(_RESOLVED),
+        params={},
+        macro_cycle=0,
+        invocation_no=1,
+        entry="first",
+        code_id="ecf43482",
+    )
+    brief = json.loads(path.read_text(encoding="utf-8"))
+    assert brief["objective"]["constraints"]["latency_slo"] == {}
+    assert brief["objective"]["constraints"]["no_regression_axes"] == []
+    assert brief["process"]["time_budget"] is None
+    # 基线无 latency 面＝只有吞吐轴（不凭空补零）
+    assert list(brief["baseline_reference"]["metrics"]) == ["throughput_qps"]
+    assert validate_domain_brief(brief, path=str(path)) == []
+
+
 def test_kernel_brief_curates_raw_profile_artifacts(tmp_path: Path):
     """原始画像产物随 brief 交付（数据边界＝原始采集件）。
 

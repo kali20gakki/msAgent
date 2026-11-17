@@ -78,7 +78,9 @@ python src/run.py tuner run --model Qwen3-30B-A3B --config e2e_config.yaml \
 | `--run-dir <路径>` | 可选 | 按模型名＋时间戳生成 | 显式指定 run 目录 |
 | `--runs-root <路径>` | 可选 | 当前目录 | 在其下生成 `tuner-<模型>-<时间戳>`；目录解析是父侧一次性职责，不进 intent、不传子进程 |
 | `--mode <值>` | 可选 | `full_loop` | 意图模式，**词表只有 `full_loop`** |
-| `--goal <浮点>` | 可选 | `5.0` | 目标收益百分比（折算进判式） |
+| `--goal <浮点>` | 可选 | `5.0` | 吞吐目标收益百分比（折算进判式：基线×(1+goal%)） |
+| `--ttft-limit-ms <浮点>` | 可选 | **不设** | TTFT 绝对上限（毫秒，SLO 硬约束）。候选超限＝判卷 REJECT（`latency_slo_violation`） |
+| `--tpot-limit-ms <浮点>` | 可选 | **不设** | TPOT 绝对上限（毫秒），语义同上 |
 | `--budget-minutes <浮点>` | 可选 | **不设** | 墙钟预算（分钟）。缺省无墙钟截断（与 skill 模式同口径）；显式传值才开预算窗，`resume` 按 runs 表登记值重臂 |
 | `--max-rounds <整数>` | 可选 | **不设** | 轮次上限。缺省不硬编码轮数，靠 goal/候选耗尽/连续无收益判停；显式传值才开上限窗 |
 | `--max-ticks <整数>` | 可选 | `1000` | tick 数上限（防御性） |
@@ -98,6 +100,12 @@ python src/run.py tuner run --model Qwen3-30B-A3B --config e2e_config.yaml \
 （不在＝退出 2，不带着错名单跑）；**kernel 不可跳过**（主流程的入口/出口点，
 不是可选阶段，点名即退出 2）。名单随 run 入库，`resume` 自动沿用——
 **resume 没有这个旗标**，改名单＝对运行中 run 的干预，走手工改库流程。
+
+**目标声明三旗标**：`--goal`／`--ttft-limit-ms`／`--tpot-limit-ms` 一同落进
+`baseline/baseline.json` 的 `user_goal` 段（BASELINE 相位写），之后任务书装配、
+收口判定与 objective 快通道都从那里读——**这是 run 级目标的唯一来源**。延迟两
+轴声明后同时成为「无回退轴」（相对基线不许涨超 5%）与「SLO 上限轴」（绝对值
+不许超限），两道门各判各的。缺省不设＝无延迟约束、吞吐判式按 `--goal` 折算。
 
 **`--detach` 两段式**：父侧先探活（已有活进程即拒，防双驱动写同一控制态）→
 验空目录 → 建目录＋装 `/tuner` 监控壳 → spawn 子进程并立即返回。进度走

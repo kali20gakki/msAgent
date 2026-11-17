@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from tuner.domains import brief as dbrief
-from tuner.state.decision import declared_goal_pct
+from tuner.state.decision import declared_goal_pct, declared_latency_slo
 
 __all__ = [
     "KERNEL_RESULT_NAME",
@@ -37,11 +37,13 @@ def materialize_kernel_brief(
     invocation_no: int,
     entry: str,
     code_id: str,
+    time_budget: dict[str, float] | None = None,
 ) -> Path:
     """入：``run_dir`` run 根、``resolved`` 已解析配置、``params`` run 级参数、
     ``macro_cycle`` 宏周期号、``invocation_no`` KERNEL 这个槧位名自己被
     调起的第几次、``entry`` 调用形态（first/reloop）、``code_id`` 码面
-    指纹。出：kernel brief 落盘路径。
+    指纹、``time_budget`` run 级时间账（None＝不设预算墙）。
+    出：kernel brief 落盘路径。
 
     装配 fail-closed：基线读数/噪声带/模型身份等单源缺关键面时
     :class:`ValueError`（与域槽位 brief 同款——校验器会拒的件，生成器
@@ -76,7 +78,8 @@ def materialize_kernel_brief(
                 npu_type = str(devices[0]["name"])
 
     # run 级增量目标折算成轴判式（未声明＝None＝判式回落「打过基线读数」）
-    goal_pct = declared_goal_pct(_json_or_none(run_dir / "baseline" / "baseline.json"))
+    baseline_decl = _json_or_none(run_dir / "baseline" / "baseline.json")
+    goal_pct = declared_goal_pct(baseline_decl)
     user_goal = None
     if goal_pct is not None:
         user_goal = (
@@ -84,6 +87,10 @@ def materialize_kernel_brief(
             ">",
             float(baseline_median) * (1.0 + goal_pct / 100.0),
         )
+    # 延迟 SLO（绝对上限）＋无回退轴（相对回归）：声明过 SLO 的轴同时进
+    # 两道门——上限管「不许超这个数」、回归轴管「不许比基线涨超 5%」。
+    # 单源同一段声明，装配方负责合并（判卷两门各判各的）
+    latency_slo = declared_latency_slo(baseline_decl)
 
     # 策展目录（run 根/kernel_context/）：测试计划书（kernel_context.json——
     # 隔离源码树/文件清单/cases/测量命令/独立 reference）与其引用件由操作者
@@ -138,14 +145,16 @@ def materialize_kernel_brief(
         resolved=resolved,
         env_versions=_json_or_none(run_dir / "baseline" / "env_versions.json") or {},
         npu_type=npu_type,
-        baseline_metrics={
-            dbrief.DEFAULT_MAXIMIZE_AXIS: float(baseline_median)
-        },
+        baseline_metrics=dbrief.baseline_axes(baseline_median, perf.get("latency")),
         noise_band_pct=float(noise_band),
         deadline_wall_clock_s=window_s,
         max_turns=int(params.get("agent_max_turns") or 250),
         code_id=str(code_id or ""),
         user_goal=user_goal,
+        latency_slo=latency_slo,
+        # 声明过 SLO 的轴同时作无回退轴（两道门并列，见上）
+        no_regression_axes=tuple(sorted(latency_slo)),
+        time_budget=time_budget,
         prior_artifacts=tuple(prior_artifacts),
         entry=entry,
         result_name=KERNEL_RESULT_NAME,

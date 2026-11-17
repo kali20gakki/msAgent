@@ -466,10 +466,34 @@ def _baseline(context: PlanContext) -> list[Task]:
                 {
                     "resolved": resolved,
                     "golden_consistency": golden_consistency,
+                    # run 级目标声明随摘要落盘（user_goal 段）：它是声明不是
+                    # 实测，但必须与基线读数同件——brief 装配、收口判定与
+                    # objective 快通道都只认 baseline.json 这一个源。此前
+                    # 本段无生产者，--goal／延迟 SLO 全程落空
+                    "user_goal": _declared_user_goal(context.params),
                 },
             )
         ]
     return []
+
+
+def _declared_user_goal(params: dict[str, Any]) -> dict[str, Any]:
+    """入：run 级参数。出：``baseline.json`` 的 ``user_goal`` 段（只含已声明键）。
+
+    键名对齐 :func:`...state.decision._resolve_loop_params` 的第二层读法
+    （``goal_throughput_pct`` 与延迟两键），未声明的键不写——「段在场但键
+     缺席」与「没声明」在读侧同义，不塞 null 污染声明面。
+    """
+    declared: dict[str, Any] = {}
+    for key, source in (
+        ("goal_throughput_pct", "target_gain_pct"),
+        ("ttft_limit_ms", "ttft_limit_ms"),
+        ("tpot_limit_ms", "tpot_limit_ms"),
+    ):
+        value = params.get(source)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            declared[key] = float(value)
+    return declared
 
 
 def _profile(context: PlanContext) -> list[Task]:
@@ -1014,7 +1038,7 @@ def _domain_brief(
     dataset_ref＝负载数据集指针（custom_dataset_path 有则透传）。
     """
     from tuner.domains import brief as dbrief
-    from tuner.state.decision import declared_goal_pct
+    from tuner.state.decision import declared_goal_pct, declared_latency_slo
 
     inputs = context.inputs
     run_dir = context.store.run_dir
@@ -1047,9 +1071,8 @@ def _domain_brief(
         npu_type = str(devices[0]["name"])
     # run 级增量目标折算成轴判式（生成器不猜——折算面在调起方，此即调起方；
     # 未声明＝None＝brief 判式回落「打过基线读数」）
-    goal_pct = declared_goal_pct(
-        _json_or_none(run_dir / "baseline" / "baseline.json")
-    )
+    baseline_decl = _json_or_none(run_dir / "baseline" / "baseline.json")
+    goal_pct = declared_goal_pct(baseline_decl)
     user_goal = None
     if goal_pct is not None:
         user_goal = (
@@ -1057,6 +1080,7 @@ def _domain_brief(
             ">",
             float(baseline_median) * (1.0 + goal_pct / 100.0),
         )
+    latency_slo = declared_latency_slo(baseline_decl)
     # 上一槧位产物面（跨槧位续链——prior_artifacts 进 shared_evidence、
     # prior_state 进 process 段；首个槧位调起为空/None）：history 回溯单源
     # 于 coordinator（Coordinator._prior_slot_artifacts），不再按轮号跨树
@@ -1098,9 +1122,9 @@ def _domain_brief(
                 _json_or_none(run_dir / "baseline" / "env_versions.json") or {}
             ),
             npu_type=npu_type,
-            baseline_metrics={
-                dbrief.DEFAULT_MAXIMIZE_AXIS: float(baseline_median)
-            },
+            baseline_metrics=dbrief.baseline_axes(
+                baseline_median, perf.get("latency")
+            ),
             noise_band_pct=float(noise_band),
             deadline_wall_clock_s=int(lease_window_s),
             max_turns=int(context.params.get("agent_max_turns") or 250),
@@ -1111,6 +1135,13 @@ def _domain_brief(
                 or ""
             ),
             user_goal=user_goal,
+            # 延迟 SLO（绝对上限）＋声明轴同作无回退轴（相对回归）：单源
+            # 同一段 run 级声明，两道门在判卷侧各判各的
+            latency_slo=latency_slo,
+            no_regression_axes=tuple(sorted(latency_slo)),
+            # run 级时间账（None＝不设预算墙）：本轮租约是从可支配余量里
+            # 切的一片，账目同源于 coordinator
+            time_budget=inputs.get("time_budget"),
             prior_artifacts=prior_artifacts,
             prior_state=prior_state,
             prior_private_state=prior_private_state,

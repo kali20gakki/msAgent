@@ -162,7 +162,7 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
     _object(data, "schema_version brief_id run_id domain cycle caller identity objective "
             "workload baseline_reference measurement_protocol resource_grant shared_evidence process",
             "entry", path="brief")
-    _enum(data["schema_version"], ("1.3",), "schema_version")
+    _enum(data["schema_version"], ("1.4",), "schema_version")
     for key in ("brief_id", "run_id", "domain", "caller"):
         _str(data[key], key)
     _str(expected_domain, "expected_domain")
@@ -198,11 +198,22 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
     objective = _object(data["objective"], "user_goal maximize constraints", path="objective")
     _judge(objective["user_goal"], "objective.user_goal", declared=True)
     _str(objective["maximize"], "objective.maximize")
-    constraints = _object(objective["constraints"], "golden_pass_required no_regression_axes forbidden_changes",
+    constraints = _object(objective["constraints"],
+                          "golden_pass_required no_regression_axes forbidden_changes latency_slo",
                           path="objective.constraints")
     _bool(constraints["golden_pass_required"], "objective.constraints.golden_pass_required")
     for key in ("no_regression_axes", "forbidden_changes"):
         _strings(constraints[key], f"objective.constraints.{key}")
+    # v1.4 latency_slo: absolute latency ceilings {axis: ms}; empty = undeclared.
+    # Axis vocabulary is closed upstream; a limit we cannot read as a positive
+    # number would silently drop the user's SLO, so reject it here too.
+    slo = constraints["latency_slo"]
+    _map(slo, "objective.constraints.latency_slo")
+    for axis, limit in slo.items():
+        _enum(axis, ("ttft", "tpot"), "objective.constraints.latency_slo axis")
+        _num(limit, f"objective.constraints.latency_slo.{axis}", 0)
+        if limit <= 0:  # a zero ceiling is not a ceiling (upstream requires > 0)
+            _fail(f"objective.constraints.latency_slo.{axis}", "expected positive ms")
     workload = _object(data["workload"], "isl osl conc", "dataset_ref anchor_point", path="workload")
     for key in ("isl", "osl", "conc"):
         _int(workload[key], f"workload.{key}")
@@ -251,7 +262,8 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
         _optional_strings(grant, "ownership release_terms self_test", "resource_grant")
     shared = _object(data["shared_evidence"], "prior_artifacts", path="shared_evidence")
     _strings(shared["prior_artifacts"], "shared_evidence.prior_artifacts")
-    process = _object(data["process"], "workspace_dir result_path read_only_paths deadline_wall_clock_s budget",
+    process = _object(data["process"],
+                      "workspace_dir result_path read_only_paths deadline_wall_clock_s budget time_budget",
                       "scratch_dir evidence_dir prior_state", path="process")
     _optional_strings(process, "workspace_dir result_path scratch_dir evidence_dir", "process")
     _optional_strings(process, "prior_state", "process", nullable=True)
@@ -259,6 +271,14 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
     _int(process["deadline_wall_clock_s"], "process.deadline_wall_clock_s", 1)
     budget = _object(process["budget"], "max_turns", path="process.budget")
     _int(budget["max_turns"], "process.budget.max_turns", 1)
+    # v1.4 time_budget: run-level clock account; null = no wall-clock budget.
+    # remaining_disposable_s may be negative (closing reserve already eating in).
+    if process["time_budget"] is not None:
+        clock = _object(process["time_budget"], "total_s elapsed_s remaining_disposable_s",
+                        path="process.time_budget")
+        for key in ("total_s", "elapsed_s"):
+            _num(clock[key], f"process.time_budget.{key}", 0)
+        _num(clock["remaining_disposable_s"], "process.time_budget.remaining_disposable_s")
 
 
 def _relative_pointer(value, path: str) -> None:

@@ -70,7 +70,7 @@ def create_fixture(root: Path) -> tuple[Path, str]:
     prefix = "domains/kernel/c0-r1"
     resolved = root / "inputs/resolved.json"
     atomic_json(resolved, {"fixture": True})
-    brief = {"schema_version": "1.3", "brief_id": "brief-KERNEL-c0-r1", "run_id": "kernel-cpu-demo",
+    brief = {"schema_version": "1.4", "brief_id": "brief-KERNEL-c0-r1", "run_id": "kernel-cpu-demo",
              "domain": "kernel", "entry": "first", "cycle": {"macro_cycle": 0, "round": 1},
              "caller": "spine:tuner_orchestrator@cpu-fixture", "identity": {
                  "model": {"name": "cpu-fixture", "path": str(root / "model")},
@@ -80,7 +80,8 @@ def create_fixture(root: Path) -> tuple[Path, str]:
                      {"host": "localhost", "role": "head", "npu": "synthetic-not-present", "cards": [0]}]}},
              "objective": {"user_goal": {"declared": False}, "maximize": "throughput_qps",
                            "constraints": {"golden_pass_required": True,
-                                           "no_regression_axes": [], "forbidden_changes": ["tp_degree"]}},
+                                           "no_regression_axes": [], "forbidden_changes": ["tp_degree"],
+                                           "latency_slo": {}}},
              "workload": {"isl": 1, "osl": 1, "conc": 1, "anchor_point": "localhost:cards-0"},
              "baseline_reference": {"effective_config": {"serving_flags": {}, "env": {},
                  "launch_recipe": str(resolved), "code_edits": []},
@@ -94,7 +95,8 @@ def create_fixture(root: Path) -> tuple[Path, str]:
              "process": {"workspace_dir": prefix, "result_path": f"{prefix}/result.json",
                          "scratch_dir": f"{prefix}/scratch", "evidence_dir": f"{prefix}/evidence",
                          "read_only_paths": [str(root / "inputs")], "deadline_wall_clock_s": 60,
-                         "budget": {"max_turns": 10}, "prior_state": None}}
+                         "budget": {"max_turns": 10}, "time_budget": None,
+                         "prior_state": None}}
     path = root / "handoff_brief.json"
     atomic_json(path, brief)
     return path, ref

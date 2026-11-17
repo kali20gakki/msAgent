@@ -110,6 +110,12 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "bench_lock": bench_lock,
         "golden_baseline_consistency": params.get("golden_consistency"),
         "metric": "output_throughput",
+        # run 级目标声明（``goal_throughput_pct`` 吞吐增量％／``ttft_limit_ms``／
+        # ``tpot_limit_ms`` 延迟 SLO 上限）。声明面随基线读数同件落盘：brief
+        # 的判式与 objective 快通道都只认本段，缺段＝未声明＝判式回落「打过
+        # 基线读数」。只声明不实测——数字从 run 级参数抄来，不是量出来的。
+        # 派发方只给已声明键，故空字典＝本 run 未声明任何目标
+        "user_goal": params.get("user_goal") or {},
         # 多指标聚合面（刀② (f)）：TTFT/TPOT/ITL 中位（跨轮取中位）随基线摘要
         # 落档——后续轮次与终报的延迟面参照；稳健带一并带出（判读注记的口径面）。
         # 三注记位常驻键、无事写 null（离群轮处置 / 布局口径桥 / 延迟锚降级理由）

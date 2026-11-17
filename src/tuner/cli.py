@@ -69,6 +69,23 @@ def add_tuner_parser(subparsers: Any) -> None:
     )
     run_parser.add_argument("--goal", type=float, default=5.0, help="目标收益百分比")
     run_parser.add_argument(
+        "--ttft-limit-ms",
+        type=float,
+        default=None,
+        help=(
+            "TTFT 上限（毫秒，SLO 硬约束）；缺省不设。声明即进任务书的"
+            "objective.constraints.latency_slo，候选超限＝判卷 REJECT"
+        ),
+    )
+    run_parser.add_argument(
+        "--tpot-limit-ms",
+        type=float,
+        default=None,
+        help=(
+            "TPOT 上限（毫秒，SLO 硬约束）；缺省不设。语义同 --ttft-limit-ms"
+        ),
+    )
+    run_parser.add_argument(
         "--budget-minutes",
         type=float,
         default=None,
@@ -414,9 +431,17 @@ def _build_params(args: argparse.Namespace) -> dict[str, Any]:
     """
     intent = {
         "mode": args.mode,
-        "goal": {"target_gain_pct": args.goal},
+        # 目标段三键：吞吐增量（主轴）＋延迟两轴 SLO 上限（硬约束，缺省
+        # None＝不设）。本段是 run 级目标声明的**唯一来源**——BASELINE 相位
+        # 把它原样落进 baseline.json 的 user_goal 段，brief 装配与收口判定
+        # 都从那里读（此前本段只到 intent 就断，--goal 实际是死旗标）
+        "goal": {
+            "target_gain_pct": args.goal,
+            "ttft_limit_ms": getattr(args, "ttft_limit_ms", None),
+            "tpot_limit_ms": getattr(args, "tpot_limit_ms", None),
+        },
         "budget_minutes": args.budget_minutes,
-        "user_goal": f"吞吐提升 {args.goal}%",
+        "user_goal": _goal_text(args),
         "config": args.config,
         "custom_dataset_path": args.dataset,
         "npu_devices": args.npu_devices,
@@ -425,6 +450,18 @@ def _build_params(args: argparse.Namespace) -> dict[str, Any]:
         "skip_domains": _parse_skip_domains(getattr(args, "skip_domains", None)),
     }
     return {"model": args.model, "intent": intent, **_expand_intent(intent)}
+
+
+def _goal_text(args: argparse.Namespace) -> str:
+    """出：目标的人话一行（落 intent.user_goal，供报告/交接面直读）。"""
+    parts = [f"吞吐提升 {args.goal}%"]
+    for label, value in (
+        ("TTFT", getattr(args, "ttft_limit_ms", None)),
+        ("TPOT", getattr(args, "tpot_limit_ms", None)),
+    ):
+        if value is not None:
+            parts.append(f"{label} ≤ {value:g}ms")
+    return "，".join(parts)
 
 
 def _parse_skip_domains(raw: str | None) -> tuple[str, ...]:
@@ -470,6 +507,10 @@ def _expand_intent(intent: dict[str, Any]) -> dict[str, Any]:
         "intent_mode": intent.get("mode", "full_loop"),
         "budget_minutes": intent.get("budget_minutes"),
         "target_gain_pct": goal.get("target_gain_pct"),
+        # 延迟 SLO 两键（毫秒上限；None＝不设）——BASELINE 相位派发摘要任务
+        # 时随 user_goal 段落盘，之后 brief 装配与判卷从 baseline.json 读
+        "ttft_limit_ms": goal.get("ttft_limit_ms"),
+        "tpot_limit_ms": goal.get("tpot_limit_ms"),
         "config": intent.get("config", "e2e_config.yaml"),
         "custom_dataset_path": intent.get("custom_dataset_path"),
         "npu_devices": intent.get("npu_devices"),
@@ -525,6 +566,8 @@ def _run_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
         ("--config", args.config),
         ("--mode", args.mode),
         ("--goal", args.goal),
+        ("--ttft-limit-ms", getattr(args, "ttft_limit_ms", None)),
+        ("--tpot-limit-ms", getattr(args, "tpot_limit_ms", None)),
         ("--budget-minutes", args.budget_minutes),
         ("--max-rounds", args.max_rounds),
         ("--dataset", args.dataset),

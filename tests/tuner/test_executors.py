@@ -2214,6 +2214,68 @@ def test_round_summary_combines_band_and_comparison_basis(tmp_path):
     assert "comparison_basis" not in payload["e2e"]
 
 
+def test_baseline_summary_writes_the_declared_goal_section(tmp_path):
+    """基线摘要落 ``user_goal`` 声明段（声明链的写入端）。
+
+    此前该段无写入方，而 brief 装配、收口判定与 objective 快通道都只认它
+    ——用户设的目标（吞吐％／延迟 SLO）全程落空。声明只抄不测：数字来自
+    run 级参数，与同件里那些实测读数分属两种性质。未声明＝空段。
+    """
+    from tuner.executors import report
+
+    resolved = {
+        "model_name": "demo",
+        "model_path": "/m",
+        "aisbench_args": {
+            "model_name": "demo",
+            "model_path": "/m",
+            "perf": {
+                "input_len": 128,
+                "output_len": 128,
+                "num_prompts": 64,
+                "batch_size": 16,
+                "request_rate": 1,
+                "temperature": 0,
+                "seed": 0,
+            },
+        },
+    }
+    deps = make_deps(tmp_path)
+    write_json(
+        deps.run_dir / "baseline" / "e2e" / "perf_summary.json",
+        {"throughput_median": 100.0},
+    )
+    declared = {"goal_throughput_pct": 8.0, "ttft_limit_ms": 2500.0}
+    result = report.baseline_summary(
+        make_context(
+            "report.baseline_summary",
+            {"resolved": resolved, "user_goal": declared},
+        ),
+        deps,
+    )
+    assert result.ok
+    payload = json.loads(
+        (deps.run_dir / "baseline" / "baseline.json").read_text(encoding="utf-8")
+    )
+    assert payload["user_goal"] == declared
+
+    # 未声明＝空段（键常驻，读侧「空＝未声明」）
+    (tmp_path / "bare").mkdir()
+    deps2 = make_deps(tmp_path / "bare")
+    write_json(
+        deps2.run_dir / "baseline" / "e2e" / "perf_summary.json",
+        {"throughput_median": 100.0},
+    )
+    result2 = report.baseline_summary(
+        make_context("report.baseline_summary", {"resolved": resolved}), deps2
+    )
+    assert result2.ok
+    payload2 = json.loads(
+        (deps2.run_dir / "baseline" / "baseline.json").read_text(encoding="utf-8")
+    )
+    assert payload2["user_goal"] == {}
+
+
 def test_baseline_summary_plumbs_latency_and_notes(tmp_path):
     """【刀② (f)】基线摘要带出延迟中位聚合（TTFT/TPOT/ITL）与三注记位
     （离群轮处置／布局口径桥／延迟锚降级理由）——键常驻、无事或旧面产物写

@@ -385,6 +385,7 @@ class Coordinator:
                 invocation_no=invocation_no,
                 entry=entry,
                 code_id=str(self._code.get("code_id") or ""),
+                time_budget=self._time_budget_table(),
             )
         except (ValueError, OSError) as exc:
             self.machine.advance(
@@ -886,6 +887,32 @@ class Coordinator:
             return None
         return remaining - (dm.CLOSING_RESERVE_SEC + dm.MEASUREMENT_ROUND_SEC)
 
+    def _time_budget_table(self) -> dict[str, float] | None:
+        """出：run 级时间账三键（brief 的 ``process.time_budget``）；本 run
+        不设预算墙＝None。
+
+        总量取 runs 表登记的 ``budget_minutes``（resume 按登记值重臂，与
+        租约/闸门同源）；已耗＝总量−墙钟剩余；可支配余量＝已扣收尾窗与终审
+        测量价的那个口径（``_domain_disposable_budget_s``——域面闸门吃的同
+        一个数，agent 读到的和脊柱判的是一笔账）。
+        """
+        remaining = self._remaining_budget_s()
+        if remaining is None:
+            return None
+        minutes = self.params.get("budget_minutes")
+        total_s = (
+            float(minutes) * 60.0
+            if isinstance(minutes, (int, float)) and not isinstance(minutes, bool)
+            else float(remaining)
+        )
+        return {
+            "total_s": round(total_s, 1),
+            "elapsed_s": round(max(0.0, total_s - float(remaining)), 1),
+            "remaining_disposable_s": round(
+                float(self._domain_disposable_budget_s() or 0.0), 1
+            ),
+        }
+
     def _goal_reached(self) -> bool:
         """出：user_goal 生效态累计是否已达标（objective 快通道同源判据——
         tick 头 2½ 的域内对应面，CONTROL 判序第一位）。"""
@@ -1034,6 +1061,9 @@ class Coordinator:
             "next_domain_phase": self._domain_next_phase(registry),
             # 预算账本（remaining_budget_s＝可支配口径，域面闸门全吃它）
             "remaining_budget_s": self._domain_disposable_budget_s(),
+            # run 级时间账三键（进 brief 的 process.time_budget；None＝不设
+            # 预算墙）——与上面那个数同一笔账，只是给 agent 的是全貌
+            "time_budget": self._time_budget_table(),
             "min_run_window_s": min_window,
             "goal_reached": self._goal_reached(),
             "cycle_gain_pct": self._macro_cycle_gain_pct(),

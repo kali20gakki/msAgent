@@ -654,6 +654,57 @@ def test_baseline_summary_degrades_to_one_when_floor_absent(tmp_path):
     assert task.params["golden_consistency"] == 1.0
 
 
+def test_baseline_summary_carries_the_run_level_goal_declaration(tmp_path):
+    """run 级目标声明随基线摘要落盘（声明链的落盘端）。
+
+    此前 baseline.json 的 user_goal 段**无生产者**：brief 装配与 objective
+    快通道都只认那一段，于是 --goal／延迟 SLO 全程落空（目标声明看着设了、
+    实际判式永远回落「打过基线读数」）。本腿钉派发期把 run 级参数翻成
+    声明段，未声明的键不写（「段在场而键缺席」与「没声明」在读侧同义）。
+    """
+    context = make_plan_context(
+        tmp_path,
+        pm.BASELINE,
+        done=[
+            ("service.start", 1),
+            ("env.snapshot", 1),
+            ("bench.perf", handlers.PERF_ROUNDS),
+            ("bench.aggregate", 1),
+        ],
+        params={
+            "target_gain_pct": 8.0,
+            "ttft_limit_ms": 2500.0,
+            "tpot_limit_ms": None,  # 未声明＝不写键
+        },
+    )
+    _write_golden_index(context.store.run_dir, "baseline")
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.kind == "report.baseline_summary"
+    assert task.params["user_goal"] == {
+        "goal_throughput_pct": 8.0,
+        "ttft_limit_ms": 2500.0,
+    }
+
+
+def test_baseline_summary_goal_declaration_is_empty_without_run_params(tmp_path):
+    """零声明＝空段（不塞 null 污染声明面；读侧 fail-closed 同义于未声明）。"""
+    context = make_plan_context(
+        tmp_path,
+        pm.BASELINE,
+        done=[
+            ("service.start", 1),
+            ("env.snapshot", 1),
+            ("bench.perf", handlers.PERF_ROUNDS),
+            ("bench.aggregate", 1),
+        ],
+    )
+    _write_golden_index(context.store.run_dir, "baseline")
+    task = handlers.plan_tasks(context)[0]
+    context.store.close()
+    assert task.params["user_goal"] == {}
+
+
 def test_baseline_service_task_declares_resources(tmp_path):
     """起服务须声明资源与副作用：据此与度量互斥，并在迁移栅栏处被识别。"""
     context = make_plan_context(tmp_path, pm.BASELINE)

@@ -19,7 +19,7 @@ from domain_agents.kernel.domain_contract import (
 def brief():
     """Build a fresh contract example without external files or fixtures."""
     return {
-        "schema_version": "1.3", "brief_id": "brief-kernel-c0-r1",
+        "schema_version": "1.4", "brief_id": "brief-kernel-c0-r1",
         "run_id": "run-001", "domain": "kernel",
         "cycle": {"macro_cycle": 0, "round": 1},
         "caller": "spine:tuner_orchestrator@36d6a2d",
@@ -35,7 +35,8 @@ def brief():
         "objective": {
             "user_goal": {"declared": False}, "maximize": "throughput_qps",
             "constraints": {"golden_pass_required": True,
-                            "no_regression_axes": [], "forbidden_changes": ["tp_degree"]},
+                            "no_regression_axes": ["ttft"], "forbidden_changes": ["tp_degree"],
+                            "latency_slo": {"ttft": 2500.0}},
         },
         "workload": {"isl": 128, "osl": 128, "conc": 1},
         "baseline_reference": {
@@ -56,7 +57,9 @@ def brief():
         "process": {"workspace_dir": "/run/domains/kernel/c0-r1",
                     "result_path": "/run/domains/kernel/c0-r1/result.json",
                     "read_only_paths": ["/run/resolved.json"],
-                    "deadline_wall_clock_s": 60, "budget": {"max_turns": 10}},
+                    "deadline_wall_clock_s": 60, "budget": {"max_turns": 10},
+                    "time_budget": {"total_s": 7200.0, "elapsed_s": 600.0,
+                                    "remaining_disposable_s": 6000.0}},
     }
 
 
@@ -173,7 +176,8 @@ class DomainContractTests(unittest.TestCase):
             (("identity", "hardware", "nodes", 0), "host role npu cards"),
             (("objective",), "user_goal maximize constraints"),
             (("objective", "user_goal"), "declared"),
-            (("objective", "constraints"), "golden_pass_required no_regression_axes forbidden_changes"),
+            (("objective", "constraints"),
+             "golden_pass_required no_regression_axes forbidden_changes latency_slo"),
             (("workload",), "isl osl conc"),
             (("baseline_reference",), "effective_config metrics noise_band_pct artifacts_dir launch"),
             (("baseline_reference", "effective_config"), "serving_flags env launch_recipe code_edits"),

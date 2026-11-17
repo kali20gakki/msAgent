@@ -76,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
             print(prompt + "\n\n## 本次输入 JSON\n\n```json\n"
                   + json.dumps(context.brief, ensure_ascii=False, indent=2) + "\n```\n"
                   + f"\n本地启动器解析的 run_root：{context.run_root}\nworkspace：{context.workspace}\n"
-                  + "\nI/O 基于 domain_agent_io_contract.md v1.3（domain/slot 字段合并形）；domain='kernel' 即路由键。")
+                  + "\nI/O 基于 domain_agent_io_contract.md v1.4（domain/slot 字段合并形）；domain='kernel' 即路由键。")
             return 0
         elif args.command == "prepare":
             output = prepare(context, args.context)

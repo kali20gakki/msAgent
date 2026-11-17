@@ -56,15 +56,17 @@ from __future__ import annotations
 
 import json
 import socket
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from tuner.domains import bench_spec
+from tuner.domains import handoff as dhandoff
 from tuner.phases import model as pm
 
 __all__ = [
     "DEFAULT_MAXIMIZE_AXIS",
+    "baseline_axes",
     "DomainBriefSources",
     "LeaseGrant",
     "build_domain_brief",
@@ -176,6 +178,14 @@ class DomainBriefSources:
     dataset_ref: str | None = None  # 负载数据集指针（有则进 workload）
     forbidden_changes: tuple[str, ...] = ("tp_degree",)
     no_regression_axes: tuple[str, ...] = ()
+    # 延迟 SLO 上限表 {轴名: 毫秒}（``ttft``/``tpot``——与 LATENCY_AXES 同词）。
+    # 空＝未声明＝无延迟硬约束；声明的轴同时进 no_regression_axes（相对回归
+    # 与绝对上限两道门并列，装配方负责合并）
+    latency_slo: dict[str, float] = field(default_factory=dict)
+    # run 级时间预算账（process.time_budget）：None＝本 run 不设预算墙。
+    # 键面＝{total_s, elapsed_s, remaining_disposable_s}——本轮租约另见
+    # resource_grant.lease_window_s（那是这笔账切出来的一片）
+    time_budget: dict[str, float] | None = None
     golden_check: bool = True
     warmup_runs: int = 1
     measure_runs: int = 3
@@ -191,6 +201,38 @@ class DomainBriefSources:
     # 交卷件名（process.result_path 的尾段）：域槽位缺省 result.json；
     # KERNEL 槽位＝kernel_result.json（边界面出口件名）。
     result_name: str = "result.json"
+
+
+def baseline_axes(
+    throughput_median: Any, latency: Any = None
+) -> dict[str, float]:
+    """出：``baseline_reference.metrics`` 的轴→读数表（两个装配面同源）。
+
+    入：``throughput_median`` 基线吞吐中位、``latency`` ``perf_summary`` 的
+    延迟面（``{median_ttft_ms, median_tpot_ms, median_itl_ms}``；缺席＝只有
+    吞吐轴）。
+
+    轴名自带单位（``throughput_qps``／``ttft_ms``／``tpot_ms``／``itl_ms``）
+    ——同一张表里混 qps 与毫秒，轴名不带单位就得靠读者记；与约束面的轴词
+    （``ttft``/``tpot``，见 ``latency_slo``）差一个后缀是有意的：那边是轴
+    的名字，这边是带单位的读数键。延迟轴此前整族不进 brief，agent 要判
+    自己有没有踩 SLO 却看不到基线延迟是多少。
+    """
+    axes: dict[str, float] = {}
+    if isinstance(throughput_median, (int, float)) and not isinstance(
+        throughput_median, bool
+    ):
+        axes[DEFAULT_MAXIMIZE_AXIS] = float(throughput_median)
+    if isinstance(latency, dict):
+        for axis, key in (
+            ("ttft_ms", "ttft_median_ms"),
+            ("tpot_ms", "tpot_median_ms"),
+            ("itl_ms", "itl_median_ms"),
+        ):
+            value = latency.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                axes[axis] = float(value)
+    return axes
 
 
 def domain_round_dir(run_dir: Path, slot: str, macro_cycle: int, round_no: int) -> Path:
@@ -540,7 +582,7 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
         read_only.append(str(spec_path))
 
     brief = {
-        "schema_version": "1.3",
+        "schema_version": dhandoff.BRIEF_SCHEMA_VERSION,
         "brief_id": f"brief-{slot}-c{sources.macro_cycle}-r{sources.round_no}",
         "run_id": run_dir.name,
         "domain": slot,
@@ -561,6 +603,10 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
                 "golden_pass_required": sources.golden_check,
                 "no_regression_axes": list(sources.no_regression_axes),
                 "forbidden_changes": list(sources.forbidden_changes),
+                # 延迟 SLO 绝对上限 {轴: 毫秒}（空＝未声明）。与
+                # no_regression_axes 的区别：那条是「相对基线不许涨超 5%」，
+                # 这条是「绝对值不许超过这个数」——两道门并列，判卷各判各的
+                "latency_slo": dict(sources.latency_slo),
             },
         },
         "workload": workload,
@@ -605,6 +651,15 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
             "read_only_paths": read_only,
             "deadline_wall_clock_s": sources.deadline_wall_clock_s,
             "budget": {"max_turns": sources.max_turns},
+            # run 级时间账（None＝本 run 不设预算墙）：总量/已耗/可支配余量。
+            # 本轮租约（resource_grant.lease_window_s）是从可支配余量里切出来
+            # 的一片——agent 据此知道「这是最后一轮还是后面还有」，交卷取舍
+            # 不用靠猜。扣除项（收尾窗＋终审测量价）已在可支配余量里扣掉
+            "time_budget": (
+                dict(sources.time_budget)
+                if sources.time_budget is not None
+                else None
+            ),
             "prior_state": sources.prior_state,
         },
     }

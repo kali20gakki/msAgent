@@ -289,12 +289,17 @@ DOMAIN_GOLDEN_ROUNDS = 1
 # 内重试一次」）——初发＋一次重试
 MAX_DOMAIN_SPAWN_ATTEMPTS = 2
 
-# 延迟轴键（benchmark.py 的延迟面三键——复写同值纪律：改需同改）。
-# 轴名＝brief 的 no_regression_axes 词，值键＝perf_summary.latency 的读数键
+# 延迟轴键：轴名＝brief 的 no_regression_axes／latency_slo 词，值键＝
+# **聚合件** perf_summary.latency 的读数键（``f"{label}_median_ms"``——
+# bench._latency_summary 的产出形，与 report._LATENCY_SUMMARY_KEYS 同形）。
+# 坑照录：此前这里抄的是 benchmark._LATENCY_KEYS 的**轮件**键那一列
+# （median_ttft_ms），而读的是聚合件——取不到值即 continue，延迟回归门
+# 结构性判不出（轴有输入也白搭）。键形一致由端到端用例钉（真跑聚合产键
+# →喂判读），夹具里手写的 latency 形态防不住这类漂移
 LATENCY_AXES = (
-    ("ttft", "median_ttft_ms"),
-    ("tpot", "median_tpot_ms"),
-    ("itl", "median_itl_ms"),
+    ("ttft", "ttft_median_ms"),
+    ("tpot", "tpot_median_ms"),
+    ("itl", "itl_median_ms"),
 )
 
 
@@ -559,13 +564,15 @@ def adjudicate_proposal(
     golden_required: bool,
     golden_pass: Any,
     regressed_axes: Any = None,
+    slo_violations: Any = None,
 ) -> dict[str, Any]:
     """单支提案的程序化 KEEP/REJECT（§3 ⑤——CLAUDE.md §2 判定弧原样适用）。
 
     入：``measured_delta_pct`` 实测增量（None＝无读数）；``noise_band_pct``
     本轮实测噪声带（perf_summary 的 IQR/MAD 宽者；None＝带量不出）；
     ``golden_required`` 精度门是否在场；``golden_pass`` 精度判读（None＝
-    未测）；``regressed_axes`` 回归轴点名列表（None/[]＝无回归）。
+    未测）；``regressed_axes`` 回归轴点名列表（None/[]＝无回归）；
+    ``slo_violations`` 延迟 SLO 超限轴点名列表（None/[]＝无超限）。
     出：判定记录 dict（outcome/reason/gates）——直接进 verdict_row 的
     measurement 半边与 ``domain_decision`` 事件。
 
@@ -577,7 +584,9 @@ def adjudicate_proposal(
       decision.py 同款降级）；
     * golden 门：要求在场而未测/未过＝REJECT（精度 FAIL 定位观察项不挡
       性能 verdict 的口径只适用于回退判决下；KEEP 是采纳，采纳必须过精度）；
-    * 回归门：点名轴回归＝REJECT。
+    * 回归门：点名轴回归（相对基线涨超 5%）＝REJECT；
+    * SLO 门：延迟绝对上限超限＝REJECT（与回归门并列而非替代——基线本身
+      就踩着 SLO 时「没涨」不代表合格；反之基线很快时涨 5% 也未必破 SLO）。
     """
     gates: dict[str, bool] = {}
     if measured_delta_pct is None:
@@ -605,6 +614,8 @@ def adjudicate_proposal(
         gates["no_regression"] = False
     else:
         gates["no_regression"] = True
+    violated = [str(a) for a in (slo_violations or [])]
+    gates["latency_slo"] = not violated
 
     keep = all(gates.values())
     reason = "keep" if keep else _reject_reason(gates, golden_required)
@@ -626,6 +637,8 @@ def _reject_reason(gates: dict[str, bool], golden_required: bool) -> str:
         return "golden_failed" if "golden_pass" in gates else "golden_unmeasured"
     if not gates.get("no_regression", True):
         return "axis_regression"
+    if not gates.get("latency_slo", True):
+        return "latency_slo_violation"
     return "gate_closed"
 
 
@@ -800,6 +813,7 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
             golden_required=golden_required,
             golden_pass=inputs.get("golden_compare_pass"),
             regressed_axes=inputs.get("regressed_axes"),
+            slo_violations=inputs.get("slo_violations"),
         )
         row = {
             "proposal_id": inputs.get("current_proposal_id"),
@@ -1271,6 +1285,17 @@ def freeze_domain_inputs(
         regressed = _regressed_axes(axes, inputs.get("measured_latency"), base)
         if regressed is not None:
             inputs["regressed_axes"] = regressed
+        # 延迟 SLO 绝对上限（objective.constraints.latency_slo）：与回归轴
+        # 并列的第二道延迟门——基线本就踩线时「没涨」不等于合格
+        slo = (
+            (brief or {}).get("objective", {}).get("constraints", {}).get(
+                "latency_slo"
+            )
+            or {}
+        )
+        violations = _slo_violations(slo, inputs.get("measured_latency"))
+        if violations is not None:
+            inputs["slo_violations"] = violations
 
     # claims 半边（两列分记——expected_effect 是 claim 非判定）
     if tag:
@@ -1283,6 +1308,35 @@ def freeze_domain_inputs(
     if extra:
         inputs.update(extra)
     return inputs
+
+
+def _slo_violations(slo: Any, measured_latency: Any) -> list[str] | None:
+    """延迟 SLO 绝对上限判读（``{轴: 毫秒}`` vs 本支实测延迟面）。
+
+    出：超限轴列表（空＝全部达标）；None＝判不了（未声明 SLO／本支无延迟
+    读数——量不出不拦人，与回归轴同款降级）。
+
+    与 :func:`_regressed_axes` 的分工：那条比基线（相对，5% 带），这条比
+    用户给的绝对数。两条都只认 LATENCY_AXES 的轴词；SLO 侧的未知轴在
+    brief 校验器就被拒（新键一上来就封死词表），此处只做读侧兜底。
+    """
+    if not isinstance(slo, dict) or not slo:
+        return None
+    if not isinstance(measured_latency, dict):
+        return None
+    violated: list[str] = []
+    for axis, limit in slo.items():
+        key = next((k for a, k in LATENCY_AXES if a == str(axis)), None)
+        if key is None:
+            continue
+        now = measured_latency.get(key)
+        if not isinstance(now, (int, float)) or isinstance(now, bool):
+            continue  # 该轴没量到：不拿缺席当违约
+        if isinstance(limit, bool) or not isinstance(limit, (int, float)):
+            continue
+        if float(now) > float(limit):
+            violated.append(str(axis))
+    return violated
 
 
 def _regressed_axes(

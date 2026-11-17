@@ -1133,6 +1133,47 @@ def test_run_json_reports_the_outcome(tmp_path, capsys, monkeypatch):
     assert payload["run_dir"] == str(run_dir)
 
 
+def test_goal_flags_flow_into_the_intent_and_survive_detach(monkeypatch) -> None:
+    """目标三旗标（吞吐％＋TTFT/TPOT 毫秒上限）进 intent 的 goal 段并随
+    detach 子进程 argv 透传——intent 是 resume 重臂的唯一来源，只写顶层
+    会在恢复后静默丢失（``_build_params`` docstring 的老教训同款）。"""
+    parser = argparse.ArgumentParser()
+    tuner_cli.add_tuner_parser(parser.add_subparsers())
+    args = parser.parse_args(
+        [
+            "tuner", "run", "--model", "demo",
+            "--goal", "8", "--ttft-limit-ms", "2500", "--tpot-limit-ms", "50",
+        ]
+    )
+    params = tuner_cli._build_params(args)  # noqa: SLF001
+    assert params["intent"]["goal"] == {
+        "target_gain_pct": 8.0,
+        "ttft_limit_ms": 2500.0,
+        "tpot_limit_ms": 50.0,
+    }
+    # 展开面：阶段处理器只认顶层键
+    assert params["target_gain_pct"] == 8.0
+    assert params["ttft_limit_ms"] == 2500.0
+    assert params["tpot_limit_ms"] == 50.0
+    # 人话一行（落 intent.user_goal，供报告/交接直读）
+    assert params["intent"]["user_goal"] == "吞吐提升 8.0%，TTFT ≤ 2500ms，TPOT ≤ 50ms"
+    # resume 重臂：intent 回灌出同一份顶层参数
+    assert tuner_cli._expand_intent(params["intent"])["ttft_limit_ms"] == 2500.0  # noqa: SLF001
+
+    argv = tuner_cli._run_child_argv(args, Path.cwd() / "r")  # noqa: SLF001
+    assert argv[argv.index("--ttft-limit-ms") + 1] == "2500.0"
+    assert argv[argv.index("--tpot-limit-ms") + 1] == "50.0"
+
+    # 未声明＝键在而值 None，子进程 argv 不带旗标（缺省不设）
+    bare = parser.parse_args(["tuner", "run", "--model", "demo"])
+    bare_params = tuner_cli._build_params(bare)  # noqa: SLF001
+    assert bare_params["ttft_limit_ms"] is None
+    assert bare_params["intent"]["user_goal"] == "吞吐提升 5.0%"
+    assert "--ttft-limit-ms" not in tuner_cli._run_child_argv(  # noqa: SLF001
+        bare, Path.cwd() / "r"
+    )
+
+
 def test_skip_domains_rejections_exit_two_with_a_named_reason(capsys) -> None:
     """错名单＝用法错误，退出码须是契约里的 2（不是 1）。
 

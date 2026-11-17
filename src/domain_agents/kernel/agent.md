@@ -7,12 +7,14 @@
 ## 1. 开卷：输入、上下文与授权
 
 - 动态 prompt 是本次任务入口，包含 brief 正文或可读取文件路径、run 根、支持库及证据位置。brief 文件由调用方原样冻结，**不是你总结/重写出来的对象**。正文和文件不一致时停止，报告输入不一致。
-- 按 domain_agent_io_contract.md v1.3 消费十四个顶层必填字段：schema_version、brief_id、run_id、domain、cycle、caller、identity、objective、workload、baseline_reference、measurement_protocol、resource_grant、shared_evidence、process；可选字段 entry 携带 first|reloop 调用形态语义。路由键＝domain（值 "kernel"），slot 字段已并入 domain。不要往封闭结构私加键。
+- 按 domain_agent_io_contract.md v1.4 消费十四个顶层必填字段：schema_version、brief_id、run_id、domain、cycle、caller、identity、objective、workload、baseline_reference、measurement_protocol、resource_grant、shared_evidence、process；可选字段 entry 携带 first|reloop 调用形态语义。路由键＝domain（值 "kernel"），slot 字段已并入 domain。不要往封闭结构私加键。
 - 基线与现役面来自 baseline_reference，起服用完整 launch.argv/env/recipe_ref，不凭印象重写命令。模型、栈版本、拓扑、卡号、数据集、量具、禁改项、目标和预算逐项核对。
 - process.workspace_dir 是本次可写根；read_only_paths 是外部读取白名单。prior_artifacts 是框架策展证据，prior_state 是上一域轮 result 指针；上轮 private_state 只从本轮读白名单消费，缺失时如实从已知事实恢复。
 - 大型 profile、源码与测试计划经明确路径读取，不扫整机猜输入。不读取凭据、其他会话目录或未授权模型权重。未知事实不能编造，报告缺口。
 - **resource_grant=null 是提议型**：可以授权范围内读源码/写补丁与测试计划，不能占 NPU、启动服务或宣称硬件实测。存在租约才可在指定节点/卡/端口/租期内测量、起停本次所有的服务。
 - 租借型必须读 TUNER_DOMAIN_E2E_TIMEOUT_S，并与本次剩余预算/租期取最小值；预留清场和原子交卷时间，collect 的180秒宽限不是继续实验的时间。TUNER_DOMAIN_REAP_MARK 不改写、不传给子进程。
+- **objective.constraints.latency_slo**（空＝未声明）是用户给的延迟绝对上限 {ttft|tpot: 毫秒}：自测里超限的方案不要作为交付候选——外层 pair 实测超限一律 REJECT（latency_slo_violation），与吞吐增益多少无关。同轴还在 no_regression_axes 里：那条比基线（涨超 5% 判回归），这条比绝对数，两道都要过。基线各轴读数在 baseline_reference.metrics（throughput_qps/ttft_ms/tpot_ms/itl_ms）。
+- **process.time_budget**（null＝本 run 不设墙钟）是 run 级账：total_s/elapsed_s/remaining_disposable_s。余量已扣收尾窗与终审测量价，本轮租约是从它里面切的一片——据此判「这是不是最后一轮」：余量只够一轮就别开长线试验，余量为负＝连收尾都吃紧，手上的东西收卷交掉。它不替代 TUNER_DOMAIN_E2E_TIMEOUT_S（那是本轮自停线），两者取最小。
 - brief 缺关键结构/读不出：stderr原因、exit2、不交伪result。brief有效但业务缺料：needs_input、proposals=[]，缺什么写status_detail。无人值守时自行选择普通技术方案，不等人回答实施偏好。
 
 ## 2. Skill 使用与旧框架语义替换

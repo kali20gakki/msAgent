@@ -48,7 +48,7 @@ __all__ = [
 ]
 
 # 契约版本词表门：本脊柱只认这一版（更版＝契约变更，须过 schema 评审）
-BRIEF_SCHEMA_VERSION = "1.3"
+BRIEF_SCHEMA_VERSION = "1.4"
 
 # 顶层可选键（槽位化边界）：entry＝槽位调用形态（first/reloop）。域槽位
 # 的重入形态未落齐前缺席合法；KERNEL 槽位自入场即携带。
@@ -90,8 +90,16 @@ _CONTAINER_KEYS = frozenset({"image", "name"})
 _OBJECTIVE_KEYS = frozenset({"user_goal", "maximize", "constraints"})
 _USER_GOAL_KEYS = frozenset({"metric", "op", "value", "declared"})
 _CONSTRAINTS_KEYS = frozenset(
-    {"golden_pass_required", "no_regression_axes", "forbidden_changes"}
+    {
+        "golden_pass_required",
+        "no_regression_axes",
+        "forbidden_changes",
+        "latency_slo",
+    }
 )
+# 延迟 SLO 轴词表（与 phases.domain_machine.LATENCY_AXES 同词——复写同值
+# 纪律：改需同改）。itl 不开放为 SLO 轴：量具三键里它是派生观察量
+_LATENCY_SLO_AXES = frozenset({"ttft", "tpot"})
 _WORKLOAD_KEYS = frozenset({"isl", "osl", "conc", "dataset_ref", "anchor_point"})
 _BASELINE_REF_KEYS = frozenset(
     {"effective_config", "metrics", "noise_band_pct", "artifacts_dir", "launch"}
@@ -131,10 +139,13 @@ _PROCESS_KEYS = frozenset(
         "read_only_paths",
         "deadline_wall_clock_s",
         "budget",
+        "time_budget",
         "prior_state",
     }
 )
 _BUDGET_KEYS = frozenset({"max_turns"})
+# run 级时间账三键（process.time_budget；None＝不设预算墙）
+_TIME_BUDGET_KEYS = frozenset({"total_s", "elapsed_s", "remaining_disposable_s"})
 _SHARED_EVIDENCE_KEYS = frozenset({"prior_artifacts"})
 
 
@@ -648,6 +659,48 @@ def _check_objective(group: Any, *, path: str, errors: list[FieldError]) -> None
             _check_list_at(
                 constraints, key, where="objective.constraints", errors=errors
             )
+        _check_latency_slo(constraints.get("latency_slo"), errors=errors)
+
+
+def _check_latency_slo(slo: Any, *, errors: list[FieldError]) -> None:
+    """latency_slo：延迟绝对上限表 ``{轴: 毫秒}``——常驻键，空字典＝未声明。
+
+    轴名封闭（``ttft``/``tpot``——未知轴会让「设了约束」在判卷侧静默落空，
+    与 v1 的「未知轴记档不拦人」口径分家：那条管的是相对回归轴的历史面，
+    这里是新键，一上来就封死）；值须正数（0/负数＝无意义上限）。
+    """
+    where = "objective.constraints"
+    if slo is None:
+        _err(errors, where, "latency_slo", "缺失（必填；未声明写空对象 {}）")
+        return
+    if not isinstance(slo, dict):
+        _err(
+            errors,
+            where,
+            "latency_slo",
+            f"类型应为对象（轴→毫秒上限），实际为 {type(slo).__name__}",
+        )
+        return
+    for axis, limit in slo.items():
+        if axis not in _LATENCY_SLO_AXES:
+            _err(
+                errors,
+                where,
+                f"latency_slo.{axis}",
+                f"轴名不在词表内（可选：{sorted(_LATENCY_SLO_AXES)}）",
+            )
+            continue
+        if isinstance(limit, bool) or not isinstance(limit, (int, float)):
+            _err(
+                errors,
+                where,
+                f"latency_slo.{axis}",
+                f"类型应为数值（毫秒），实际为 {type(limit).__name__}",
+            )
+        elif float(limit) <= 0:
+            _err(
+                errors, where, f"latency_slo.{axis}", f"应为正数，实际为 {limit}"
+            )
 
 
 # ---------------------------------------------------------------- workload
@@ -1064,3 +1117,53 @@ def _check_process(group: Any, *, path: str, errors: list[FieldError]) -> None:
             f"——五裁①后插件自管记忆，脊柱只转写指针不转写内容），"
             f"实际为 {type(prior_state).__name__}",
         )
+    _check_time_budget(group, errors=errors)
+
+
+def _check_time_budget(group: dict, *, errors: list[FieldError]) -> None:
+    """time_budget：run 级时间账——常驻键，``null``＝本 run 不设预算墙。
+
+    三键全必填（在场时）：``total_s`` 预算总量、``elapsed_s`` 已耗、
+    ``remaining_disposable_s`` 可支配余量（已扣收尾窗与终审测量价）。
+    余量允许为负（负值＝连收尾都吃紧，发车闸在脊柱侧已关——agent 读到
+    负数即知「别开新工，收卷」）；总量/已耗不允许负。
+    """
+    where = "process"
+    if "time_budget" not in group:
+        _err(errors, where, "time_budget", "缺失（必填；不设预算墙写 null）")
+        return
+    budget = group["time_budget"]
+    if budget is None:
+        return
+    if not isinstance(budget, dict):
+        _err(
+            errors,
+            where,
+            "time_budget",
+            f"类型应为对象或 null（不设预算墙），实际为 {type(budget).__name__}",
+        )
+        return
+    _reject_unknown(
+        budget, _TIME_BUDGET_KEYS, where="process.time_budget", errors=errors
+    )
+    for key in ("total_s", "elapsed_s"):
+        _check_num_at(
+            budget, key, where="process.time_budget", errors=errors, low=0
+        )
+    if "remaining_disposable_s" not in budget:
+        _err(
+            errors,
+            "process.time_budget",
+            "remaining_disposable_s",
+            "缺失（必填）",
+        )
+    else:
+        value = budget["remaining_disposable_s"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            _err(
+                errors,
+                "process.time_budget",
+                "remaining_disposable_s",
+                f"类型应为数值（秒；可为负＝连收尾都吃紧），"
+                f"实际为 {type(value).__name__}",
+            )

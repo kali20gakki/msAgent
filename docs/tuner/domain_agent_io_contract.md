@@ -1,4 +1,4 @@
-# 域代理 I/O 规约（接口文档）· v1.3
+# 域代理 I/O 规约（接口文档）· v1.4
 
 > **面向对象**：接入 tuner_orchestrator 的外部 agent 作者（kernel、serving、quant、hyperparam）。
 > **定位**：字段级接口参照——每个键的型、必填性、词表、语义，与本仓实现
@@ -59,14 +59,15 @@ KERNEL 与其他域一样，通过代码登记表接入外部 agent，复用 `do
 - **位置**：`<run_dir>/domains/<domain>/c<cycle>-r<调用次数>/handoff_brief.json`
   （KERNEL 槽位为 `<run_dir>/kernel/c<cycle>-r<调用次数>/kernel_brief.json`）；
   两者均在 `process.workspace_dir` 内，你的进程 **cwd＝该工作区**。
-- **型**：单 JSON 对象；`schema_version` 恒 `"1.3"`。
+- **型**：单 JSON 对象；`schema_version` 恒 `"1.4"`（result 仍为 `"1.3"`——
+  本次加键只动 brief 侧，两侧版本各自独立）。
 - **顶层 14 键全必填**（元信息 6 键＋八大段），表外加键＝契约变更。
 
 ### 1.1 元信息（6 键）
 
 | 键 | 型 | 语义 |
 |---|---|---|
-| `schema_version` | `"1.3"` | 版本对账（更版＝契约变更） |
+| `schema_version` | `"1.4"` | 版本对账（更版＝契约变更） |
 | `brief_id` | str | `brief-<domain>-c<cycle>-r<round>`——result 对账键；同轮重生成不换（崩溃恢复重发车场景） |
 | `run_id` | str | run 目录名 |
 | `domain` | str | 槽位名：`serving`/`quant`/`hyperparam` 或 `kernel`（同一 schema） |
@@ -94,8 +95,14 @@ KERNEL 与其他域一样，通过代码登记表接入外部 agent，复用 `do
 | `objective.user_goal` | obj | 显式目标＝`{metric, op, value, declared: true}`；未声明＝`{declared: false}`（判式回落「打过基线读数」） |
 | `objective.maximize` | str | 主轴（缺省 `throughput_qps`） |
 | `objective.constraints.golden_pass_required` | bool | 精度门槛在不在 |
-| `objective.constraints.no_regression_axes` | [str] | 无回退轴 |
+| `objective.constraints.no_regression_axes` | [str] | 无回退轴（轴词 `ttft`/`tpot`/`itl`）——**相对**基线不许涨超 5% |
+| `objective.constraints.latency_slo` | obj | **v1.4**：延迟**绝对**上限 `{ttft?: ms, tpot?: ms}`；空对象＝未声明。轴词封闭（`ttft`/`tpot`），值须正数 |
 | `objective.constraints.forbidden_changes` | [str] | 禁改面（缺省含 `tp_degree`） |
+
+**两道延迟门并列**（都由脊柱判，agent 侧只需知道判据）：`no_regression_axes`
+比的是基线（相对，5% 带），`latency_slo` 比的是用户给的绝对数。基线本就踩着
+SLO 时「相对没涨」不等于合格；基线很快时涨 5% 也未必破 SLO。声明了 SLO 的轴
+会同时进 `no_regression_axes`（装配方合并，单源同一段 run 级声明）。
 
 ### 1.4 `workload`——什么负载
 
@@ -115,7 +122,7 @@ KERNEL 与其他域一样，通过代码登记表接入外部 agent，复用 `do
 | `.effective_config.code_edits` | [obj] | 现役代码编辑账 |
 | `.launch.argv`／`.launch.env` | — | v1.2① 完整可复现起服面（argv 直抄 serve_command） |
 | `.launch.recipe_ref`／`.launch.multi_node` | str/null | 同 recipe 指针／单机恒 null |
-| `.metrics` | obj | 轴→基线读数（同窗同机实测） |
+| `.metrics` | obj | 轴→基线读数（同窗同机实测）。轴名自带单位：`throughput_qps`／`ttft_ms`／`tpot_ms`／`itl_ms`（延迟三轴 v1.4 起在场，基线无延迟面时缺席——不补零） |
 | `.noise_band_pct` | float | 噪声带——增益判读的门槛 |
 | `.artifacts_dir` | str | 基线量具目录 |
 
@@ -165,9 +172,16 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 | `scratch_dir`／`evidence_dir` | str | 草稿/证据子目录（约定，不设门） |
 | `result_path` | str | **交卷唯一路径**（域槽位通常为 workspace/result.json；kernel 为 workspace/kernel_result.json，必须按 brief 给出的路径写） |
 | `read_only_paths` | [str] | 读侧白名单（resolved/baseline/prior_artifacts/**bench_spec.json 量具口径冻结件**/**上轮 private_state 盲转指针**）；预蒸馏热点摘要不再注入 |
-| `deadline_wall_clock_s` | int | 墙钟预算 |
+| `deadline_wall_clock_s` | int | 墙钟预算（＝本轮租约窗） |
 | `budget.max_turns` | int | 会话步预算 |
+| `time_budget` | obj?null | **v1.4**：run 级时间账 `{total_s, elapsed_s, remaining_disposable_s}`；`null`＝本 run 不设预算墙 |
 | `prior_state` | str?null | 上一域轮 result.json 路径（指针非内容） |
+
+**`time_budget` 怎么用**：`lease_window_s`（本轮租约）是从
+`remaining_disposable_s`（run 级可支配余量）里切出来的一片——余量里已扣掉
+收尾窗与终审测量价。读它是为了知道「这是不是最后一轮」：余量只够一轮时
+别开长线试验，余量为负＝连收尾都吃紧（脊柱侧发车闸已关），手上的东西收卷
+交掉。不设预算墙的 run 该键为 `null`，按「没有墙钟压力」处理。
 
 **读侧纪律（fail-closed）**：brief 读不出/关键面缺失＝stderr 报因、退出码
 2、**不写 result**。不要猜、不要补缺键。
@@ -353,8 +367,12 @@ test_domain_brief_and_verify.py`（装配对账用例即活文档）。
 
 ## 7. 版本与变更
 
-- 现行 `schema_version`：**brief＝1.3**（`bench_protocol` 用冻结 spec 文件引用），
-  **result＝1.3**。KERNEL 和其他域使用同一份契约；旧内置实现已退役。
+- 现行 `schema_version`：**brief＝1.4**（v1.4 增量＝目标与预算面两键：
+  `objective.constraints.latency_slo` 延迟绝对上限、`process.time_budget`
+  run 级时间账；v1.3 增量＝`bench_protocol` 用冻结 spec 文件引用），
+  **result＝1.3**（形状未变故不更版——升 result 版会要求每个已接入 agent
+  改交卷版本号，那是真成本、零收益。两侧版本独立演进）。
+  KERNEL 和其他域使用同一份契约；旧内置实现已退役。
 - **加键/改语义＝契约变更**：先过 schema 评审（上游契约档更版），
   再动 `brief.py`/`result.py` 与本档——同 commit 落，不留漂移窗口。
 - 词表封闭是分层的：顶层键、段结构键、枚举值（status/kind/confidence）

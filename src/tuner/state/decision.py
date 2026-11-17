@@ -905,6 +905,33 @@ def declared_goal_pct(baseline: dict | None) -> float | None:
         return None
 
 
+def declared_latency_slo(baseline: dict | None) -> dict[str, float]:
+    """入：``baseline.json`` 的解析结果（可为 ``None``）。出：延迟 SLO 上限表
+    ``{轴名: 毫秒}``；未声明＝空字典。
+
+    轴名用 brief 与判卷同一套词（``ttft``/``tpot``——见
+    ``phases.domain_machine.LATENCY_AXES``），键名用 ``user_goal`` 段的
+    ``<轴>_limit_ms``。类型不符/非正数按未声明处理（与
+    :func:`declared_goal_pct` 同款 fail-closed；落盘期已有 schema 拦截，
+    此处是读侧兜底，不重复报错）。
+    """
+    user_goal = (baseline or {}).get("user_goal") or {}
+    if not isinstance(user_goal, dict):
+        return {}
+    slo: dict[str, float] = {}
+    for axis in ("ttft", "tpot"):
+        value = user_goal.get(f"{axis}_limit_ms")
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            limit = float(value)
+        except (TypeError, ValueError):
+            continue
+        if limit > 0:
+            slo[axis] = limit
+    return slo
+
+
 def objective_attained(root: Path) -> Verdict | None:
     """objective 快速通道（v7 S2e）：tick 级纯函数判 user_goal 达标。
 

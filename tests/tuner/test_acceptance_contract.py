@@ -157,6 +157,38 @@ def test_schema_refusals_name_the_field():
         assert any(error.field == field and field in str(error) for error in errors)
 
 
+def test_baseline_goal_declaration_rejects_values_that_would_read_as_undeclared():
+    """目标声明段的值在落盘期就查型（声明了却不生效的无声形态要拦下）。
+
+    读侧（``declared_goal_pct``／``declared_latency_slo``）对坏值一律按
+    「未声明」fail-closed——这对判定是对的，但对人是最坏的沉默：目标明明
+    配了，判式却回落「打过基线读数」且全程无话。故 ``validate_baseline``
+    在写入期拦：三键全可选（缺席＝没声明），在场必须是正数。
+    """
+    from tuner.state import schema
+
+    ok = {
+        "throughput_median": 1.0,
+        "bench_lock": {},
+        "user_goal": {"goal_throughput_pct": 8.0, "ttft_limit_ms": 2500.0},
+    }
+    assert schema.validate_baseline(ok, path="baseline/baseline.json") == []
+    # 未声明＝空段/缺段都合法
+    for undeclared in ({}, None):
+        payload = {**ok, "user_goal": undeclared}
+        if undeclared is None:
+            payload.pop("user_goal")
+        assert schema.validate_baseline(payload, path="p") == []
+
+    for bad in ("8.0", True, 0, -1):
+        for key in ("goal_throughput_pct", "ttft_limit_ms", "tpot_limit_ms"):
+            errors = schema.validate_baseline(
+                {**ok, "user_goal": {key: bad}}, path="p"
+            )
+            assert errors, f"{key}={bad!r} 应被拒"
+            assert any(key in error.field for error in errors)
+
+
 def test_shared_facts_read_through_single_sources():
     """共享事实单点取数口——清单内名字在定义文件之外只许限定名出现。
 

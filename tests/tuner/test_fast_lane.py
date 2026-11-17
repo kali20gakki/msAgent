@@ -76,6 +76,24 @@ def test_declared_goal_pct_reads_only_the_user_goal_keys():
     assert sd.declared_goal_pct({"user_goal": 5}) is None
 
 
+def test_declared_latency_slo_reads_the_limit_keys():
+    """延迟 SLO 声明门：只认 ``<轴>_limit_ms`` 两键，轴名用 brief 与判卷
+    同一套词（ttft/tpot）；坏值/非正数按未声明处理（fail-closed 读侧兜底，
+    落盘期已有 validate_baseline 拦）。"""
+    assert sd.declared_latency_slo(None) == {}
+    assert sd.declared_latency_slo({"user_goal": {}}) == {}
+    assert sd.declared_latency_slo(
+        {"user_goal": {"ttft_limit_ms": 2500, "tpot_limit_ms": 90.5}}
+    ) == {"ttft": 2500.0, "tpot": 90.5}
+    # 单轴声明＝只约束那一轴（另一轴不凭空补）
+    assert sd.declared_latency_slo({"user_goal": {"tpot_limit_ms": 60}}) == {
+        "tpot": 60.0
+    }
+    for bad in (True, "abc", 0, -5, None):
+        assert sd.declared_latency_slo({"user_goal": {"ttft_limit_ms": bad}}) == {}
+    assert sd.declared_latency_slo({"user_goal": 5}) == {}
+
+
 def test_objective_attained_reuses_the_decide_verdict(tmp_path):
     """判据单源：达标时返回的就是判卷 verdict（action/reason/derived_state
     原样）——快速通道不另立判据，DECIDE 怎么算它就怎么说。"""
