@@ -408,10 +408,14 @@ def test_busy_cards_on_a_multichip_board_use_the_runtime_device_id():
         NPU_SMI_MULTICHIP_OUT, [0, 1, 2, 3, 4, 5]
     )
     assert verdict == {0: True, 1: True, 2: True, 3: False, 4: False, 5: False}
-    # 板号 6/7 不存在于 Phy-ID 面＝探不出（不猜成闲）
-    assert domain_exec.busy_cards_from_smi(NPU_SMI_MULTICHIP_OUT, [6, 7]) == {
-        6: None,
-        7: None,
+    # 占着的是 Phy-ID 0-2（msmodelslim，19-33GB），其余阈下＝闲
+    assert domain_exec.busy_cards_from_smi(
+        NPU_SMI_MULTICHIP_OUT, [6, 7, 14, 15]
+    ) == {6: False, 7: False, 14: False, 15: False}
+    # 超出 Phy-ID 面（本机只有 0-15）＝探不出，不猜成闲
+    assert domain_exec.busy_cards_from_smi(NPU_SMI_MULTICHIP_OUT, [16, 99]) == {
+        16: None,
+        99: None,
     }
 
 
