@@ -41,6 +41,8 @@ commit 压断 origin 拉码后，用户直令「**不允许推 GB 级测试用�
 | name | provenance | frozen | status |
 | --- | --- | --- | --- |
 | orch-smoke-distilled-20261111 | 蒸馏自 orch-smoke-20261104104243（入仓薄切面：事件流留回放消费三类型逐字提取＋state 薄件＋⑥e 轮 tuning_result；最高轮 v0 形中性件系合成靶件、迁移搬移面的语料级首验载体） | 2026-11-11 | active |
-| run-a-27b-20261107111345 | 1.95 容器面 run A：27B 全弧收官档（四轮全弧，含 ConcatD REDEPLOY→closed）——全保真 local-only | 2026-11-11 | local |
-| orch-smoke-20261104104243 | 1.95 orch-smoke：六轮全弧（r4 ACCEPT 回退、r5 ⑥e 误杀刀 966d29b 案发现场、r6 护送终审拒，stop_max_rounds 收口）——全保真 local-only | 2026-11-11 | local |
-| run-30b-20261109005059 | 115 30B 在飞档：round-1 判弃弧（GroupedMatmul ⑥e）＋round-2 roundtrip 校准自纠链，attempt-5 停泊点拍照；限流错误体 api_key 指纹等长占位剥除×2（账在 _provenance/ingest.json redactions）——全保真 local-only | 2026-11-11 | local |
+
+> 2026-11-17 用户令删除全保真 local-only 层的全部持档目录（三个 GB 级
+> 真机冻结档）——语料已从磁盘移除，登记行与对应 golden 一并退役；
+> 回放消费面由上行的蒸馏薄切面承载。
+

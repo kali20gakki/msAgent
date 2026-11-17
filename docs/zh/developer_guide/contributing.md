@@ -178,19 +178,12 @@ Skills 是项目最重要的扩展面之一。仓库根目录 `skills/` 为内�
 
 详细约定见 [配置与扩展 · 添加自定义 Skill](../user_guide/configuration-and-extension.md#添加自定义-skill) 与 [skills/README.md · 新增 Skill 建议流程](../../../skills/README.md)。
 
-Skill 匹配与过滤规则见 [Agent / Tool / Skill 过滤规则](../user_guide/agent-tool-skill-filter-rules.md)。
+Skill 匹配与过滤规则随原工作台机制退役（现役 agent 的技能选择器在
+`resources/configs/agent-sdk.yaml` 的 `roles.<id>.skills` 段，语义见
+[agent-sdk](../../agent-sdk.md)）。
 
-### Agent / 配置贡献
-
-内置 Agent 定义位于 `resources/configs/default/agents/`，运行时直接读取；用户覆盖位于 `~/.msagent/config/agents/`。修改 Tool 或 Skill 可见范围时：
-
-- `tools.patterns` 使用 `<category>:<module>:<name_pattern>` 三段式
-- `skills.patterns` 使用 `<category>:<name_pattern>` 两段式
-- 支持 `!` 前缀负规则与 `fnmatch` 通配符
-
-完整语义与 smoke 示例见 [Agent / Tool / Skill 过滤规则](../user_guide/agent-tool-skill-filter-rules.md) 及 `resources/configs/default/agents/msagent-filter-smoke.yml`。
-
-MCP 接入与字段说明见 [配置与扩展 · MCP 配置](../user_guide/configuration-and-extension.md#mcp-配置)。
+MCP 接入与字段说明见 `resources/configs/agent-sdk.yaml` 内注释与
+[agent-sdk](../../agent-sdk.md)。
 
 ### 框架代码贡献
 

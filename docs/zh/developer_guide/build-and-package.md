@@ -48,7 +48,7 @@ pip install artifacts/mindstudio_agent-<version>-py3-none-any.whl
 | `VERIFY_WHEEL_INSTALL` | `0`                                          | 是否在临时虚拟环境中做 wheel 安装冒烟验证。 |
 | `PYTHON_BIN` | 自动探测                                         | 指定构建使用的 Python。 |
 | `SMOKE_IMPORT_MODULE` | 自动推导                                         | 冒烟验证时导入的模块。 |
-| `SMOKE_RESOURCE_PATH` | `resources/configs/default/config.mcp.json`  | 冒烟验证时检查是否被打进 wheel 的资源文件。 |
+| `SMOKE_RESOURCE_PATH` | `resources/configs/agent-sdk.yaml`  | 冒烟验证时检查是否被打进 wheel 的资源文件。 |
 | `SMOKE_SKILL_PATH` | `resources/configs/default/skills/README.md` | 冒烟验证时检查是否被打进 wheel 的 Skills 资源文件。 |
 
 如果你想附带安装冒烟验证：
