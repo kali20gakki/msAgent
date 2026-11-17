@@ -1,6 +1,6 @@
 # tuner Python 命令契约
 
-本档面向外部脚本和监控工具。入口为仓库根目录的 `python run.py tuner <动词> …`；安装包不再提供 `msagent` 可执行命令。参数说明见 [命令参考](tuner_cli_reference.md)。域 agent 的文件接口见 [I/O 规约](domain_agent_io_contract.md)。
+本档面向外部脚本和监控工具。入口两形态：仓库根 `python run.py tuner <动词> …`（裸检出引导器）／装好环境 `python -m tuner <动词> …`；安装包不提供独立可执行命令。参数说明见 [命令参考](tuner_cli_reference.md)。域 agent 的文件接口见 [I/O 规约](domain_agent_io_contract.md)。
 
 ## 命令清单
 

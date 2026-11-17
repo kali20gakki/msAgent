@@ -63,6 +63,21 @@ def test_spawn_runs_real_cli_and_logs_output(tmp_path: Path):
     assert "tuner_orchestrator" in log or "code" in log.lower()
 
 
+def test_module_entry_point_serves_installed_environments(tmp_path: Path):
+    """``python -m tuner …``＝安装态环境的正式入口（run.py 是裸检出引导器，
+    不进 wheel——装好的环境此前没有文档化入口）。判据走行为：从仓库外
+    cwd 起 code-id 子命令，退出码 0 且 stdout 可解析为含 code_id 的 JSON。"""
+    proc = subprocess.run(
+        [sys.executable, "-m", "tuner", "code-id", "--json"],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["code_id"]
+
+
 def test_detached_new_run_child_really_enters_the_coordinator(tmp_path: Path):
     """真子进程腿：新建 ``--detach`` run 的子进程必须真进协调器。
 
