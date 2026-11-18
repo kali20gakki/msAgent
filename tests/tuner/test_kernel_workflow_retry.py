@@ -237,6 +237,14 @@ def test_collect_flags_structurally_unfixable_deaths(tmp_path):
         tmp_path / "ckpt", reason="exception", checkpoint_error="checkpoint is corrupt",
     )
     assert "检查点读不出" in checkpoint_dead.metrics["human_required"]
+    # 恢复前的状态门拒收（检查点坏／工作区属于别的委任状／已交过终态回执）
+    # ——真机首验挂账件修完后它才有自己的死因，之前降级成 process_lost
+    _, _, _, _, gate_dead = _supervised(
+        tmp_path / "gate", reason="invalid_state",
+        message="ContractError: checkpoint is corrupt or belongs to a different frozen brief",
+    )
+    assert "状态门拒收" in gate_dead.metrics["human_required"]
+    assert "恢复前的状态门拒收" in gate_dead.error
 
 
 def test_collect_points_at_stderr_when_the_process_left_no_record(tmp_path):
@@ -248,3 +256,70 @@ def test_collect_points_at_stderr_when_the_process_left_no_record(tmp_path):
     )
     assert str(workspace / "spawn.stderr.log") in result.error
     assert "ContractError" in result.metrics["stderr_tail"]
+
+
+def test_retry_spawn_reports_the_resume_point(tmp_path, monkeypatch):
+    """③的发车半边：续跑事实进回执（协调器据它落 kernel_attempt_resumed）。
+
+    盯守面此前只看到「又派了一轮 spawn」，分不出重发与续跑。``spawn_attempt``
+    也随记账落盘——监控面要靠它答「第几次发车」。不真起进程（_launch seam），
+    判的是回执与记账。
+    """
+    from test_domain_spawn_collect import _FakeLaunch, _fake_scripts, SMI_TEXT_FREE
+    from tuner.executors.base import ExecutorDeps
+    from domain_agents.kernel.lifecycle import REPORT_NAME
+
+    run_dir = tmp_path / "tuner-demo"
+    deps = ExecutorDeps(run_dir=run_dir, scripts=_fake_scripts(SMI_TEXT_FREE))
+    brief = build_domain_brief(_sources(run_dir, slot="kernel"))
+    workspace = Path(brief["process"]["workspace_dir"])
+    for sub in ("", "scratch", "evidence"):
+        (workspace / sub).mkdir(parents=True, exist_ok=True)
+    atomic_json(workspace / domain.BRIEF_FILE_NAME, brief)
+    atomic_json(workspace / ".kernel-checkpoints" / "latest.json", {"round": 3})
+    atomic_json(workspace / REPORT_NAME, {"state": "failed", "reason": "exception"})
+    atomic_json(workspace / domain.SPAWN_FILE_NAME, {
+        "pid": 4242, "reap_mark": "mark-prev", "kernel_exit_protocol": 1,
+        "spawn_attempt": 1, "deadline_epoch": 1e12,
+        "brief_path": str(workspace / domain.BRIEF_FILE_NAME),
+        "result_path": brief["process"]["result_path"],
+        "stdout_log": str(workspace / "spawn.stdout.log"),
+        "stderr_log": str(workspace / "spawn.stderr.log"),
+    })
+    launch = _FakeLaunch()
+    monkeypatch.setattr(domain, "_launch", launch)
+    monkeypatch.setattr(domain, "_pid_alive", lambda pid: False)
+    monkeypatch.setattr(domain, "reap_by_mark", lambda mark: [])
+
+    params = _spawn_params(brief, slot="kernel", spawn_attempt=2, invocation=[
+        "{python}", "-m", "domain_agents.kernel.kernel_agent_entry",
+        "--brief", "{brief}", "--run-root", "{run_root}"])
+    result = domain.spawn(_ctx("retry", "domain.spawn", params, run_dir), deps)
+
+    assert result.ok, result.error
+    assert result.metrics["kernel_resumed"] is True
+    assert result.metrics["resumed_from_round"] == 3
+    assert result.metrics["spawn_attempt"] == 2
+    assert launch.calls[-1]["argv"][-1] == "--resume"
+    assert domain.read_spawn_record(workspace)["spawn_attempt"] == 2
+
+
+def test_first_spawn_reports_no_resume(tmp_path, monkeypatch):
+    """对照半边：首次发车不是续跑——回执不带续跑事实，事件面也就不会误报。"""
+    from test_domain_spawn_collect import _FakeLaunch, _fake_scripts, SMI_TEXT_FREE
+    from tuner.executors.base import ExecutorDeps
+
+    run_dir = tmp_path / "tuner-demo"
+    deps = ExecutorDeps(run_dir=run_dir, scripts=_fake_scripts(SMI_TEXT_FREE))
+    brief = build_domain_brief(_sources(run_dir, slot="kernel"))
+    launch = _FakeLaunch()
+    monkeypatch.setattr(domain, "_launch", launch)
+    params = _spawn_params(brief, slot="kernel", spawn_attempt=1, invocation=[
+        "{python}", "-m", "domain_agents.kernel.kernel_agent_entry",
+        "--brief", "{brief}", "--run-root", "{run_root}"])
+    result = domain.spawn(_ctx("first", "domain.spawn", params, run_dir), deps)
+
+    assert result.ok, result.error
+    assert "kernel_resumed" not in result.metrics
+    assert result.metrics["spawn_attempt"] == 1
+    assert "--resume" not in launch.calls[-1]["argv"]

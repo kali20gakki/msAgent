@@ -51,6 +51,46 @@ KERNEL 与其他域一样，通过代码登记表接入外部 agent，复用 `do
 - `process.result_path` 指向同工作区的 `kernel_result.json`；回账仍由
   `verify_domain_result` 验收。旧的内置实现和提议型切换已删除。
 
+### 0.2 中断与续跑协议（KERNEL 槽位，2026-11-18 起）
+
+brief／result 两条通道之外，KERNEL 的进程面另有两份**工作区内**的状态件。
+它们不是契约输入输出（不进 brief、不进 result），而是「这次调起活着没有、
+走到哪了」的记账面——脊柱据此决定是重发、续跑，还是停下来叫人。
+
+| 件 | 写者 | 内容 |
+|---|---|---|
+| `kernel_exit.json` | kernel 进程（启动时落 `running`，终态原子改写） | `state`（running/succeeded/failed）、`reason`、`message`、`signal`、`exit_code`、`attempt_id`、`pid`、`last_completed_round`；被脊柱显式停掉时另带 `stop_source` |
+| `.kernel-checkpoints/latest.json` | kernel 进程，经 `python -m domain_agents.kernel … checkpoint` 发布 | `round`（已完成轮号；`-1`＝尚未过基线）、`decision`（baseline/keep/rollback）、`best_round`、`evidence`，以及该轮工作区内容的内容寻址快照 |
+
+`reason` 词表：`invalid_brief`／`oom`／`interrupted`（SIGINT）／`signal`／
+`timeout`／`cancelled`／`sdk_error`／`exception`／`process_exit`／
+`process_lost`（进程没来得及记终态）。
+
+**脊柱这侧的规则**（实现在 `executors/domain.py` 与 `coordinator.py`）：
+
+1. **收账等终态**：result 文件在场也不算交卷，要等 `kernel_exit.json` 落终态
+   ——agent 可能先写完 result 才死在 SDK 收尾或独立审查上。
+2. **重试即续跑**：第 N（>1）次发车前核对冻结 brief 与上次进程记账**一字
+   不差**（不一致＝契约拒，机器不改冻结面）；归档上次死因到
+   `kernel-exit-attempt-{N-1}.json`、按上次的收割标识清残留子孙、有检查点
+   就给 argv 追加 `--resume`。续跑时 agent 的 scratch／evidence／登记过的源码
+   目录从检查点整体恢复，半截 result 删除，提示词告知从第 `round+1` 轮开始。
+3. **一败即停 vs 自动重试**：死因结构性不可自愈（`invalid_brief`、检查点坏）
+   或与上次逐键一致时，第一次失败就停泊并点名判据；其余死因按既有失败上限
+   自动重试（瞬时网关信号另走退避面）。
+4. **事件面**：中断落 `kernel_attempt_interrupted`（带尝试号、`reason`、
+   `last_completed_round`、是否判了人工类），续跑落
+   `kernel_attempt_resumed`（带尝试号与接点轮号）。停泊文案（含续跑承诺与
+   工作区路径）落 `run_stopped.detail`，也经 `tuner status` 回显。
+
+**两条边界**：没有已发布轮次时续跑等于用同一份 brief 从零重做（不许许诺
+「从第 N+1 轮继续」）；处置若需要改 brief（资源授权／计划／目标）就**不能**
+续跑，只能新调一次 agent（新工作区，本次检查点作废）。
+
+本协议目前只对 KERNEL 槽位生效（判据＝登记表 `invocation` 指向
+`domain_agents.kernel.kernel_agent_entry`）。其他域 agent 不写这两份件时，
+行为与此前完全一致（无卷退出／租约到期两条既有路径）。
+
 
 ---
 
@@ -452,6 +492,9 @@ test_domain_brief_and_verify.py`（装配对账用例即活文档）。
   `iteration_log` 的算子级键面（§3.3）同理——它是外挂文件，脊柱容错解析，
   加键不动 result 形状。
   KERNEL 和其他域使用同一份契约；旧内置实现已退役。
+- **进程面状态件不占 schema 版本**：§0.2 的 `kernel_exit.json` 与
+  `.kernel-checkpoints/latest.json` 既不进 brief 也不进 result，加它们
+  不动两侧形状、不升版；不写它们的域 agent 行为零变化。
 - **加键/改语义＝契约变更**：先过 schema 评审（上游契约档更版），
   再动 `brief.py`/`result.py` 与本档——同 commit 落，不留漂移窗口。
 - 词表封闭是分层的：顶层键、段结构键、枚举值（status/kind/confidence）

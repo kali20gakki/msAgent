@@ -1768,3 +1768,71 @@ def test_human_required_failure_blocks_on_the_first_failure(tmp_path):
     assert len(burned_failures) == MAX_KIND_FAILURES
     assert "一败即停" not in burned.detail
     assert "L4 熔断账" in burned.detail
+
+
+def test_kernel_attempt_events_land_for_interruption_and_resume(tmp_path):
+    """③事件面：kernel 的中断与续跑此前在事件流里不存在。
+
+    失败任务不落事件（只有 task_submitted），停泊前整段自动重试对盯守面是
+    静音的。两条事件按回执落账，且**不改任何判定**——纯取证面。对照三件：
+    成功且无续跑事实的回执不落、带 kernel_exit 的成功回执（租约到期诊断面）
+    不落中断、续跑事件带接点轮号。
+    """
+    from tuner.tasks.model import Task, TaskResult
+
+    coordinator = make_coordinator(tmp_path)
+    try:
+        task = Task(
+            task_id="k1",
+            kind="domain.collect",
+            params={"slot": "kernel", "spawn_attempt": 2},
+            phase=pm.E_PRIME_REPROFILE,
+            round_no=1,
+        )
+        coordinator._emit_kernel_attempt_event(  # noqa: SLF001 - 事件面即断言面
+            task,
+            TaskResult(
+                status="failed",
+                error="算子优化 agent 第 2 次尝试中断：内存/显存耗尽",
+                error_class="script_failed",
+                metrics={
+                    "spawn_attempt": 2,
+                    "human_required": "续跑后死因与上一尝试逐键一致——换不出路",
+                    "kernel_exit": {
+                        "state": "failed",
+                        "reason": "oom",
+                        "last_completed_round": 3,
+                    },
+                },
+            ),
+        )
+        spawn = Task(
+            task_id="k2",
+            kind="domain.spawn",
+            params={"slot": "kernel", "spawn_attempt": 3},
+            phase=pm.E_PRIME_REPROFILE,
+            round_no=1,
+        )
+        coordinator._emit_kernel_attempt_event(  # noqa: SLF001
+            spawn,
+            TaskResult(
+                metrics={"spawn_attempt": 3, "kernel_resumed": True,
+                         "resumed_from_round": 3, "pid": 4242},
+            ),
+        )
+        coordinator._emit_kernel_attempt_event(  # noqa: SLF001
+            spawn, TaskResult(metrics={"spawn_attempt": 3, "pid": 4242})
+        )
+
+        interrupted = coordinator.store.events(event_type="kernel_attempt_interrupted")
+        assert len(interrupted) == 1
+        payload = interrupted[0]["payload"]
+        assert payload["reason"] == "oom"
+        assert payload["spawn_attempt"] == 2
+        assert payload["last_completed_round"] == 3
+        assert "换不出路" in payload["human_required"]
+        resumed = coordinator.store.events(event_type="kernel_attempt_resumed")
+        assert len(resumed) == 1, "无续跑事实的成功回执不该落续跑事件"
+        assert resumed[0]["payload"]["resumed_from_round"] == 3
+    finally:
+        coordinator.close()

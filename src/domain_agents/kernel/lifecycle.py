@@ -162,8 +162,25 @@ def run_attempt(context, invoke, *, resume):
 
     path = context.writable(context.workspace / REPORT_NAME)
     with exclusive_lock(context.writable(context.workspace / ".kernel-attempt.lock")):
-        resume = _resume_mode(context, resume, path)
         report = _report(context.brief, os.getpid(), os.environ.get(ENV_REAP_MARK) or uuid.uuid4().hex)
+        try:
+            resume = _resume_mode(context, resume, path)
+        except ContractError as exc:
+            if not resume:
+                # A fresh attempt rejected because the workspace already holds
+                # state is a stray spawn, not this workspace's history: leave
+                # the previous attempt's terminal record exactly as it is.
+                raise
+            # A resumed attempt owns this workspace, so its pre-flight state
+            # gate (corrupt checkpoint, receipt already delivered) must record
+            # its own death too. It used to raise past the process shell: one
+            # stderr line, no terminal record, and the workflow could only read
+            # process_lost with the real cause buried in the log.
+            report.update(state="failed", reason="invalid_state",
+                          message=f"{type(exc).__name__}: {exc}"[:4096], exit_code=1)
+            atomic_json(path, report)
+            print(f"kernel-agent-entry: {report['message']}", file=sys.stderr)
+            return report["exit_code"]
         with _stop_signals() as received:
             try:
                 atomic_json(path, report)

@@ -13,16 +13,21 @@ from .context import KernelContext, digest, plan_signature
 from .contracts import ContractError, atomic_json, read_json
 from .lifecycle import exclusive_lock
 
+# 检查点存放面（工作区内）。编排器的重试判据与监控面都按这两个名字读盘，
+# 名字散落三处会漂移——此处是唯一来源。
+STORE_NAME = ".kernel-checkpoints"
+LATEST_NAME = "latest.json"
+
 
 def _store(context):
-    path = context.workspace / ".kernel-checkpoints"
+    path = context.workspace / STORE_NAME
     if path.is_symlink():
         raise ContractError("checkpoint directory must not be a symlink")
     return context.writable(path)
 
 
 def _read(context):
-    path = _store(context) / "latest.json"
+    path = _store(context) / LATEST_NAME
     if not path.exists():
         return None
     state = read_json(path)
@@ -110,7 +115,7 @@ def _publish(context, number, decision, summary, evidence, plan_ref=None, plan_s
              "plan_ref": plan_ref, "plan_sha256": plan_sha, "plan_paths": plan, "source_dirs": list(source_dirs),
              "roots": [p.relative_to(context.workspace).as_posix() for p in roots],
              "entries": entries}
-    atomic_json(store / "latest.json", {**state, "checksum": digest(state)})
+    atomic_json(store / LATEST_NAME, {**state, "checksum": digest(state)})
     return state
 
 
@@ -148,7 +153,7 @@ def track_source(context, source_dir):
             _capture(source, context.workspace, _store(context) / "objects", state["entries"])
             state["roots"] = [p.relative_to(context.workspace).as_posix() for p in roots]
             state["source_dirs"] = sources
-            atomic_json(_store(context) / "latest.json", {**state, "checksum": digest(state)})
+            atomic_json(_store(context) / LATEST_NAME, {**state, "checksum": digest(state)})
     return {"source_dirs": sources}
 
 

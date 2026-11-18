@@ -26,7 +26,7 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from tuner import ladder, process
 from tuner.domains.result import load_result_proposals
@@ -54,6 +54,9 @@ from tuner.state.checks import run_world_checks
 from tuner.state.reconcile import Reconciler
 from tuner.state.store import StateStore
 from tuner.tasks.dispatcher import Dispatcher, ExecutorRegistry
+
+if TYPE_CHECKING:
+    from tuner.tasks.model import Task, TaskResult
 
 __all__ = ["Coordinator", "TickOutcome", "RunOutcome"]
 
@@ -1191,6 +1194,7 @@ class Coordinator:
             result = self.dispatcher.execute(task, extra={"inputs": context.inputs})
             outcome.tasks.append(task.task_id)
             outcome.progressed = True
+            self._emit_kernel_attempt_event(task, result)
             if result.status == "blocked":
                 # 资源被占用：本 tick 跳过，下一 tick 重试
                 outcome.detail = result.error or "资源占用，推迟执行"
@@ -1234,6 +1238,52 @@ class Coordinator:
 
 
 
+
+    def _emit_kernel_attempt_event(self, task: Task, result: TaskResult) -> None:
+        """入：``task`` 刚执行的任务、``result`` 它的回执。出：无（按需落事件）。
+
+        ③的事件面：kernel 的中断与续跑此前在事件流里不存在——失败任务不落
+        事件（只有 ``task_submitted``），停泊前整段自动重试对盯守面是静音的，
+        要知道出了什么事只能主动跑 status 或翻盘上文件。两条事件补上这段：
+
+        * ``kernel_attempt_interrupted``——收账判出 agent 中断（回执带
+          ``kernel_exit``）：带尝试号、死因、已发布轮次、是否判了人工类。
+          文案全文不进事件（停泊时 ``run_stopped.detail`` 自带），事件面只
+          留点名字段，盯守壳一行渲染得下。
+        * ``kernel_attempt_resumed``——发车带 ``--resume``（回执带
+          ``kernel_resumed``）：盯守面此前只看到「又派了一轮 spawn」，分不出
+          重发与续跑。
+
+        落事件不改任何判定（失败计数、一败即停、相位出口全在别处），纯取证面。
+        """
+        metrics = result.metrics or {}
+        exit_report = metrics.get("kernel_exit")
+        if isinstance(exit_report, dict) and not result.ok:
+            self.store.append_event(
+                "kernel_attempt_interrupted",
+                {
+                    "spawn_attempt": metrics.get("spawn_attempt")
+                    or (task.params or {}).get("spawn_attempt"),
+                    "reason": exit_report.get("reason"),
+                    "state": exit_report.get("state"),
+                    "last_completed_round": exit_report.get("last_completed_round"),
+                    "human_required": metrics.get("human_required") or None,
+                    "error_class": result.error_class,
+                },
+                phase=task.phase,
+                round_no=task.round_no,
+            )
+        elif metrics.get("kernel_resumed") and result.ok:
+            self.store.append_event(
+                "kernel_attempt_resumed",
+                {
+                    "spawn_attempt": metrics.get("spawn_attempt"),
+                    "resumed_from_round": metrics.get("resumed_from_round"),
+                    "pid": metrics.get("pid"),
+                },
+                phase=task.phase,
+                round_no=task.round_no,
+            )
 
     def _handle_idle(self, outcome: TickOutcome) -> TickOutcome:
         """处理空转 tick。

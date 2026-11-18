@@ -212,3 +212,62 @@ class CheckpointTests(unittest.TestCase):
         checkpoints.begin_attempt(ctx, resume=True)
         self.assertEqual([(r / "value").read_text() for r in (ctx.evidence, ctx.scratch)],
                          ["original", "original"])
+
+
+def test_preflight_state_gate_records_its_own_death(tmp_path):
+    """恢复前的状态门拒收也要留死因（真机首验挂账件，11-18）。
+
+    `_resume_mode`→`validate_attempt`→`_read` 在报告创建之前跑：检查点
+    checksum 不对就原地抛 ContractError，此前一路抛到进程壳——只打一行
+    stderr、不落 kernel_exit.json，收账只能判 process_lost，真因埋在日志里
+    （而 `_round` 那条「检查点损坏不许盖住死因」的腿只覆盖 invoke 之后）。
+    判据＝终态记录在场、reason=invalid_state、原文带 ContractError；
+    对照半边＝invoke 从未被调用（状态门在它之前）。
+    """
+    import json
+
+    from domain_agents.kernel.lifecycle import REPORT_NAME, run_attempt
+
+    root = tmp_path.resolve()
+    brief, _ = create_fixture(root)
+    context = KernelContext.load(brief, root)
+    store = context.workspace / ".kernel-checkpoints"
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "latest.json").write_text(
+        json.dumps({"version": 1, "round": 2, "checksum": "坏了"}), encoding="utf-8"
+    )
+    called = []
+
+    code = run_attempt(context, lambda resume: called.append(resume), resume=True)
+
+    assert code == 1
+    assert called == [], "状态门在 invoke 之前——拒收时不该已经开跑"
+    report = json.loads((context.workspace / REPORT_NAME).read_text(encoding="utf-8"))
+    assert report["state"] == "failed"
+    assert report["reason"] == "invalid_state"
+    assert "ContractError" in report["message"]
+    assert report["pid"] == os.getpid()
+
+
+def test_rejected_fresh_attempt_still_leaves_history_alone(tmp_path):
+    """对照半边：非续跑的尝试被状态门拒收时不写死因——那是误发的车，
+    不许覆盖上一次尝试的终态记录（覆盖了，上次的真死因就只剩归档件）。"""
+    import json
+
+    from domain_agents.kernel.lifecycle import REPORT_NAME, run_attempt
+
+    root = tmp_path.resolve()
+    brief, _ = create_fixture(root)
+    context = KernelContext.load(brief, root)
+    report_path = context.workspace / REPORT_NAME
+    previous = {"version": 1, "state": "failed", "reason": "exception",
+                "pid": 1, "attempt_id": "earlier"}
+    atomic_json(report_path, previous)
+    store = context.workspace / ".kernel-checkpoints"
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "latest.json").write_text(json.dumps({"version": 1, "round": 2}), encoding="utf-8")
+
+    with contextlib.suppress(ContractError):
+        run_attempt(context, lambda resume: None, resume=False)
+
+    assert read_json(report_path) == previous

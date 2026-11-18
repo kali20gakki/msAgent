@@ -113,6 +113,69 @@ def test_timeline_carries_the_stop_detail_folded(tmp_path: Path) -> None:
     assert " / 已完成到第 3 轮" in text, "多行 detail 须折成单行（版面按一行一条事件算）"
 
 
+def test_kernel_panel_shows_attempt_checkpoint_and_interruption(tmp_path: Path) -> None:
+    """③监控面的渲染半边：第几次发车、检查点发布到第几轮、上次怎么死的。
+
+    盯守面看到这三行才分得出「又重发了一次」与「从第 N 轮续上了」；中断行
+    带续跑接点，人不必回头算 N+1。
+    """
+    frame = ProgressSnapshot(
+        run_dir=str(tmp_path),
+        phase="E_PRIME_REPROFILE",
+        kernel=KernelFlow(
+            workspace="kernel/c0-r1",
+            invocation_no=1,
+            brief_materialized=True,
+            spawned=True,
+            spawn_attempt=2,
+            published_round=3,
+            interrupted={
+                "reason": "interrupted",
+                "message": "kernel stopped by tuner stop",
+                "last_completed_round": 3,
+                "stop_source": "tuner stop",
+            },
+        ),
+    )
+    text = _render_text(frame)
+    assert "第 2 次发车" in text
+    assert "第 3 轮" in text
+    assert "interrupted" in text and "tuner stop" in text
+    assert "续跑接第 4 轮" in text
+
+
+def test_timeline_renders_kernel_attempt_events(tmp_path: Path) -> None:
+    """③事件面的渲染半边：中断与续跑在时间线上分得开，且各带点名字段。"""
+    frame = ProgressSnapshot(
+        run_dir=str(tmp_path),
+        phase="E_PRIME_REPROFILE",
+        events=[
+            {
+                "seq": 3,
+                "ts": "2026-11-18T09:00:00Z",
+                "type": "kernel_attempt_interrupted",
+                "payload": {
+                    "spawn_attempt": 1,
+                    "reason": "oom",
+                    "last_completed_round": 2,
+                    "human_required": "检查点读不出——续跑的依据已坏",
+                },
+            },
+            {
+                "seq": 4,
+                "ts": "2026-11-18T09:01:00Z",
+                "type": "kernel_attempt_resumed",
+                "payload": {"spawn_attempt": 2, "resumed_from_round": 2, "pid": 4242},
+            },
+        ],
+    )
+    text = _render_text(frame)
+    assert "kernel_attempt_interrupted: oom (attempt 1)" in text
+    assert "已完成第 2 轮" in text
+    assert "需人工" in text
+    assert "kernel_attempt_resumed: attempt 2 · 接第 3 轮" in text
+
+
 def test_prelude_panel_renders_baseline(tmp_path: Path) -> None:
     """PRELUDE 面板显示基线读数和噪声带。"""
     from tuner.monitor import PreludeFacts

@@ -728,9 +728,11 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         retry_state = {"previous_attempt_id": previous["reap_mark"],
                        "previous_kernel_exit": str(history),
                        "retry_reaped_pids": reap_by_mark(previous["reap_mark"])}
+        from domain_agents.kernel.checkpoints import LATEST_NAME, STORE_NAME
+
         # If the child never reached its entrypoint there is no state to restore.
         # A matching running/failed boot record is handled by the CLI itself.
-        resume_kernel = (workspace / ".kernel-checkpoints" / "latest.json").is_file()
+        resume_kernel = (workspace / STORE_NAME / LATEST_NAME).is_file()
         if not resume_kernel:
             from domain_agents.kernel.lifecycle import REPORT_NAME
             try:
@@ -861,6 +863,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "entry": str(params.get("entry") or ""),
         "reap_mark": reap_mark,
         "component": component,
+        "spawn_attempt": int(params.get("spawn_attempt") or 1),
         "started_epoch": started_epoch,
         "deadline_epoch": deadline_epoch,
         "lease_window_s": lease_window_s,
@@ -889,7 +892,13 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "deadline_epoch": deadline_epoch,
         "self_stop_s": record["self_stop_s"],
         "component": component,
+        "spawn_attempt": record["spawn_attempt"],
     }
+    if resume_kernel:
+        # 续跑事实进回执：协调器据它落 kernel_attempt_resumed 事件——盯守面
+        # 此前只看到「又派了一轮 spawn」，分不出重发与续跑
+        metrics["kernel_resumed"] = True
+        metrics["resumed_from_round"] = _published_round(workspace)
     if busy_note:
         metrics["busy_probe_note"] = busy_note
     if quarantine_metrics:
@@ -941,6 +950,28 @@ def _classify_exit_without_result(stderr_tail: str) -> str:
     return ERROR_SCRIPT
 
 
+def _published_round(workspace: Path) -> int | None:
+    """出：kernel 自己发布到第几轮（检查点 ``latest.json`` 的 ``round``）；
+    无检查点／读不出／尚未过基线（``-1``）＝None。
+
+    只读 ``round`` 这一个数：校验与恢复是 kernel 包的事（见
+    ``checkpoints._read`` 的指纹与 checksum 门），编排器这边读它只为
+    「续跑从哪接」与盯守面的进度点名，读不出不挡任何判定。
+    """
+    from domain_agents.kernel.checkpoints import LATEST_NAME, STORE_NAME
+
+    try:
+        state = json.loads(
+            (workspace / STORE_NAME / LATEST_NAME).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    published = state.get("round") if isinstance(state, dict) else None
+    if isinstance(published, int) and not isinstance(published, bool) and published >= 0:
+        return published
+    return None
+
+
 def _kernel_exit(record, brief_path, deps):
     from domain_agents.kernel.lifecycle import observe_exit
 
@@ -952,6 +983,7 @@ def _kernel_exit(record, brief_path, deps):
 # 原样回显，不猜）
 _KERNEL_EXIT_REASON_TEXT = {
     "invalid_brief": "冻结委任状读不出或不合法",
+    "invalid_state": "恢复前的状态门拒收（检查点坏／工作区属于别的委任状／已交过终态回执）",
     "oom": "内存/显存耗尽",
     "interrupted": "被中断（SIGINT）",
     "signal": "被信号终止",
@@ -963,8 +995,12 @@ _KERNEL_EXIT_REASON_TEXT = {
     "process_lost": "进程退出且未留终态记录",
 }
 
-# 结构性不可自愈：同一份冻结委任状重试多少次都是同一结果
-_KERNEL_UNFIXABLE_REASONS = frozenset({"invalid_brief"})
+# 结构性不可自愈的死因 → 停泊判据（人话，进停泊文案）：同一份冻结委任状
+# 重试多少次都是同一结果
+_KERNEL_UNFIXABLE_REASONS = {
+    "invalid_brief": "冻结委任状本身不可用——重试同一份必同死",
+    "invalid_state": "恢复前的状态门拒收——重试换不出别的结果，要人裁工作区现状",
+}
 
 
 def _kernel_exit_archive(workspace: Path, spawn_attempt: int) -> dict[str, Any]:
@@ -996,7 +1032,8 @@ def kernel_human_required(
     两条判据并联，任一成立即「一败即停」——不再烧满 L4 熔断账（每笔失败
     烧掉一次完整 agent 调起，而这两类重试换不出别的结果）：
 
-    * **结构性不可自愈**：冻结委任状本身不可用、或检查点读不出——续跑的
+    * **结构性不可自愈**：冻结委任状本身不可用、恢复前的状态门拒收（检查点
+      坏／工作区属于别的委任状／已交过终态回执）、或检查点读不出——续跑的
       依据已坏，机器自己换不出一条好路。
     * **同死因复现**：本次死因与上一尝试的归档件逐键一致（reason/message/
       exit_code/signal）——续跑已经用一次完整调起证明了换不出路。
@@ -1007,8 +1044,9 @@ def kernel_human_required(
     """
     if error_class == ERROR_GATEWAY_TRANSIENT:
         return ""
-    if str(report.get("reason") or "") in _KERNEL_UNFIXABLE_REASONS:
-        return "冻结委任状本身不可用——重试同一份必同死"
+    unfixable = _KERNEL_UNFIXABLE_REASONS.get(str(report.get("reason") or ""))
+    if unfixable:
+        return unfixable
     checkpoint_error = report.get("checkpoint_error")
     if checkpoint_error:
         return f"检查点读不出（{checkpoint_error}）——续跑的依据已坏"
