@@ -104,7 +104,27 @@ _FILE_ENTRY_KEYS = frozenset({"path", "sha256", "content"})
 _EXPECTED_KEYS = frozenset({"metric", "delta_pct", "confidence", "conditions"})
 _INTERNAL_VALIDATION_KEYS = frozenset({"self_tested", "protocol", "observed"})
 _CLAIMED_KEYS = frozenset(
-    {"best_proposal_id", "claimed_e2e_delta_pct", "claimed_vs", "best_round"}
+    {
+        "best_proposal_id",
+        "claimed_e2e_delta_pct",
+        "claimed_vs",
+        "best_round",
+        # 延迟声明面（可选键——不在场合法，故 result 不更版）
+        "claimed_latency",
+    }
+)
+# claimed_latency 的键面：候选侧两轴绝对值（SLO 绝对门的对照面）＋基线侧
+# 同轴（相对回归的对照面）＋降幅＋口径说明。全键可选、在场则查型。
+_CLAIMED_LATENCY_KEYS = frozenset(
+    {
+        "ttft_ms",
+        "tpot_ms",
+        "baseline_ttft_ms",
+        "baseline_tpot_ms",
+        "ttft_reduction_pct",
+        "tpot_reduction_pct",
+        "measured_vs",
+    }
 )
 _PROVENANCE_KEYS = frozenset({"agent", "timing", "budget_exhausted"})
 _AGENT_KEYS = frozenset({"name", "version", "runtime"})
@@ -880,6 +900,8 @@ def _check_claimed_summary(
             "claimed_vs",
             f"应为 null 或非空字符串（声明的对照基准），实际为 {group.get('claimed_vs')!r}",
         )
+    _check_claimed_latency(group.get("claimed_latency"), errors=errors)
+
     best_round = group.get("best_round")
     if best_round is not None and (
         isinstance(best_round, bool) or not isinstance(best_round, int)
@@ -891,6 +913,77 @@ def _check_claimed_summary(
             "best_round",
             f"应为 null 或 ≥1 的整数（v1.2②——iteration_log 的最优轮次），"
             f"实际为 {best_round!r}",
+        )
+
+
+
+def _check_claimed_latency(group: Any, *, errors: list[FieldError]) -> None:
+    """claimed_latency：延迟声明面（TTFT/TPOT）——缺席合法、在场查型。
+
+    为什么要有这个位（真机 115 实证）：代理其实在测 TTFT/TPOT——
+    `kernel/c0-r1/evidence/pair/pair_result.json` 里逐轮都有
+    ``mean_ttft_ms``/``mean_tpot_ms``，两侧中位也算了。但 claimed_summary
+    此前只有一个吞吐口径的 ``claimed_e2e_delta_pct``，延迟**没有合法位置**，
+    于是代理自造了 ``single_op_validation`` 这类表外键来承载——表外键会被
+    验账器拒收，于是真实测出来的延迟数字连带整卷一起被拒。给它一个位置，
+    测了就能用契约字段说。
+
+    与脊柱侧两道延迟门的关系：本段是**声明列**（代理自报），
+    ``objective.constraints.latency_slo``（绝对上限）与
+    ``no_regression_axes``（相对回归）判的是**脊柱 pair 实测列**。两列
+    分记、永不互换——claims 永不进门（§0 铁律三）。
+    """
+    if group is None:
+        return
+    if not isinstance(group, dict):
+        _err(
+            errors,
+            "claimed_summary",
+            "claimed_latency",
+            f"应为 null 或对象（TTFT/TPOT 声明面），实际为 {type(group).__name__}",
+        )
+        return
+    _reject_unknown(
+        group, _CLAIMED_LATENCY_KEYS, where="claimed_summary.claimed_latency", errors=errors
+    )
+    # 四个毫秒位：非负数值或 null（0 合法——理论下限，不当坏值拦）
+    for key in ("ttft_ms", "tpot_ms", "baseline_ttft_ms", "baseline_tpot_ms"):
+        value = group.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            _err(
+                errors,
+                "claimed_summary.claimed_latency",
+                key,
+                f"应为 null 或数值（毫秒），实际为 {value!r}",
+            )
+        elif float(value) < 0:
+            _err(
+                errors,
+                "claimed_summary.claimed_latency",
+                key,
+                f"毫秒读数不应为负，实际为 {value}",
+            )
+    # 两个降幅位：**正＝变快**（名字自带方向；符号不校验——变慢是合法声明）
+    for key in ("ttft_reduction_pct", "tpot_reduction_pct"):
+        value = group.get(key)
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, (int, float))
+        ):
+            _err(
+                errors,
+                "claimed_summary.claimed_latency",
+                key,
+                f"应为 null 或数值（降幅％，正＝变快），实际为 {value!r}",
+            )
+    measured_vs = group.get("measured_vs")
+    if measured_vs is not None and not _is_str(measured_vs):
+        _err(
+            errors,
+            "claimed_summary.claimed_latency",
+            "measured_vs",
+            f"应为 null 或非空字符串（测量口径/对照说明），实际为 {measured_vs!r}",
         )
 
 

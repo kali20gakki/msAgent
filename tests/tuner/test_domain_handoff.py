@@ -683,6 +683,63 @@ def test_claimed_summary_shapes():
     assert validate_domain_result(result, path=RESULT_PATH) == []
 
 
+def test_claimed_latency_gives_ttft_and_tpot_a_contract_slot():
+    """claimed_latency（用户诉求 11-18）：TTFT/TPOT 声明面——缺席合法、
+    在场查型、表外键拒。
+
+    为什么要有这个位（真机 115 实证，run …20261117003803）：代理其实在测
+    这两个轴（`evidence/pair/pair_result.json` 逐轮都有 mean_ttft_ms /
+    mean_tpot_ms，两侧中位也算了），但 claimed_summary 只有一个吞吐口径的
+    claimed_e2e_delta_pct，延迟**没有合法位置**——于是代理自造了
+    `single_op_validation` 这类表外键来装，而表外键一律被拒收，真测出来的
+    数字连带整卷一起被拒。给位置，不是放水：值仍逐个查型。
+    """
+    # 缺席合法（result 因此不更版——可选键是向后兼容的扩张）
+    result = _result()
+    assert "claimed_latency" not in result["claimed_summary"]
+    assert validate_domain_result(result, path=RESULT_PATH) == []
+
+    # 显式 null 也合法（「没测」）
+    result = _result()
+    result["claimed_summary"]["claimed_latency"] = None
+    assert validate_domain_result(result, path=RESULT_PATH) == []
+
+    # 完整形：候选侧两轴＋基线侧同轴＋降幅＋口径说明
+    result = _result()
+    result["claimed_summary"]["claimed_latency"] = {
+        "ttft_ms": 101.3,
+        "tpot_ms": 10.9,
+        "baseline_ttft_ms": 110.2,
+        "baseline_tpot_ms": 10.65,
+        "ttft_reduction_pct": 8.1,
+        "tpot_reduction_pct": -2.3,  # 负＝变慢，合法声明（符号不约束）
+        "measured_vs": "same-window sequential pair, 4 base / 5 cand rounds",
+    }
+    assert validate_domain_result(result, path=RESULT_PATH) == []
+
+    # 表外键拒（自造字段正是这刀要消灭的形态）
+    result = _result()
+    result["claimed_summary"]["claimed_latency"] = {
+        "ttft_ms": 101.3,
+        "single_op_validation": {"whatever": 1},
+    }
+    errors = validate_domain_result(result, path=RESULT_PATH)
+    assert errors and any("词表" in e.message for e in errors)
+
+    # 毫秒位查型：字符串/布尔/负数拒
+    for bad in ("101.3", True, -1):
+        result = _result()
+        result["claimed_summary"]["claimed_latency"] = {"ttft_ms": bad}
+        assert validate_domain_result(result, path=RESULT_PATH) != [], bad
+
+    # 整段给成非对象＝拒
+    result = _result()
+    result["claimed_summary"]["claimed_latency"] = 10.9
+    assert "claimed_latency" in _fields(
+        validate_domain_result(result, path=RESULT_PATH)
+    )
+
+
 def test_provenance_is_the_audit_face():
     """provenance（§2——审计面）：agent 三键/ timing 四键 / budget_exhausted
     逐面必填——起止/墙钟/turns 是预算账本扣账依据。"""

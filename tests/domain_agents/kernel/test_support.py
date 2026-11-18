@@ -514,6 +514,31 @@ class KernelSupportTests(unittest.TestCase):
                        rationale="synthetic test only", expected_metric="kernel_avg_us",
                        expected_delta_pct=-50, conditions="synthetic", turns_used=0, runtime="unit-test")
 
+    def test_claimed_latency_rides_along_when_the_agent_measured_it(self):
+        """自跑过 E2E pair 的代理可用契约位交 TTFT/TPOT，不必自造顶层键。
+
+        真机 115 的那轮就是自造了 `single_op_validation` 装这些数——表外键
+        被验账器拒收，真测出来的延迟数字连带整卷一起被拒。
+        """
+        self.measure_pair()
+        latency = {"ttft_ms": 101.3, "tpot_ms": 10.9,
+                   "baseline_ttft_ms": 110.2, "baseline_tpot_ms": 10.65,
+                   "ttft_reduction_pct": 8.1, "tpot_reduction_pct": -2.3,
+                   "measured_vs": "same-window sequential pair"}
+        result = deliver(self.context, self.ref, "candidate-001", summary="fixture change",
+                         rationale="synthetic test only", expected_metric="kernel_avg_us",
+                         expected_delta_pct=-50, conditions="synthetic",
+                         turns_used=0, runtime="unit-test", claimed_latency=latency)
+        self.assertEqual(result["claimed_summary"]["claimed_latency"], latency)
+        # 走契约位就能过验账（自造键不能）
+        self.assertTrue(inspect_output(self.context)["contract_validated"])
+
+    def test_claimed_latency_absent_keeps_the_key_out(self):
+        """没测延迟＝键不在场（不写 null 占位、不造空壳）。"""
+        result = self.deliver_pair()
+        self.assertNotIn("claimed_latency", result["claimed_summary"])
+        self.assertTrue(inspect_output(self.context)["contract_validated"])
+
     def test_full_domain_delivery(self):
         result = self.deliver_pair()
         self.assertEqual(result["status"], "completed")

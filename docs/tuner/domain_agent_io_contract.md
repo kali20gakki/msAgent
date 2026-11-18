@@ -217,7 +217,7 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 | `proposals` | ✓ | [str] | 提案产物件**相对路径**数组（相对 workspace_dir）；`[]` 合法（负结果形态） |
 | `iteration_log` | — | str?null | 内部迭代账**路径**（相对工作区）；无内部迭代如实 null。账里该写什么见 §3.3 |
 | `private_state` | — | str?null | **自寄信盲转槽**，见 §3.2 |
-| `claimed_summary` | ✓ | obj | `{best_proposal_id, claimed_e2e_delta_pct, claimed_vs, best_round}`——全 null 合法（声明位，永不冒充判定） |
+| `claimed_summary` | ✓ | obj | `{best_proposal_id, claimed_e2e_delta_pct, claimed_vs, best_round}`——全 null 合法（声明位，永不冒充判定）；可选 `claimed_latency`，见 §3.4 |
 | `provenance` | ✓ | obj | 仅接收嵌套结构：`{agent{name,version,runtime}, timing{started,ended,wall_clock_s,turns_used}, budget_exhausted}`；`runtime/wall_clock_s/turns_used` 不得平铺到 `provenance`，验账器会拒收；`wall_clock_s` 为整秒（预算账本扣账依据） |
 
 ### 3.1 status 五态×交付纪律（schema 层硬规则）
@@ -275,6 +275,27 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 | `process.prior_state` | 脊柱 | 你 | 上一域轮 result.json 路径（上轮全卷） |
 | `shared_evidence.prior_artifacts` | 脊柱（策展） | 你 | 跨域产物（链上一域的输出物） |
 | `private_state`（result）→ `read_only_paths`（下轮 brief） | **你** | **你**（同域下轮） | 只有你自己懂的那份 |
+
+### 3.4 `claimed_latency`——TTFT/TPOT 声明面（可选）
+
+自己跑过 E2E pair 的代理用这里交延迟数，**不要自造顶层键**：表外键一律被
+验账器拒收，真测出来的数字会连带整卷一起被拒（真机实锤）。整段缺席或
+`null` 都合法——没测就不填。
+
+| 键 | 型 | 语义 |
+|---|---|---|
+| `ttft_ms` / `tpot_ms` | num? | **候选侧**读数（毫秒）——与 `objective.constraints.latency_slo` 的绝对上限对得上的那两个数 |
+| `baseline_ttft_ms` / `baseline_tpot_ms` | num? | **基线侧**同轴读数——相对回归判读的对照面 |
+| `ttft_reduction_pct` / `tpot_reduction_pct` | num? | 降幅％，**正＝变快**（名字自带方向：同一段里 `claimed_e2e_delta_pct` 是吞吐 delta、升高为正，延迟若也叫 delta 必被误读）。负值合法——变慢是诚实声明 |
+| `measured_vs` | str? | 测量口径/对照说明（如 `"same-window sequential pair, 4 base / 5 cand rounds"`） |
+
+**这仍是声明列**：脊柱的两道延迟门（`latency_slo` 绝对上限、
+`no_regression_axes` 相对回归）判的是**脊柱 pair 实测列**，两列分记、永不
+互换（§0 铁律三：claims 永不进门）。填这里不会让候选更容易过门，但会让
+「测了什么、结果如何」在判定件里有账。
+
+支持库：`deliver`/`negative-result` 子命令的 `--claimed-latency '<JSON>'`
+旗标传整个对象。
 
 ---
 

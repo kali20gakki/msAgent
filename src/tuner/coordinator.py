@@ -1385,6 +1385,9 @@ class Coordinator:
                     "claimed_e2e_delta_pct": summary.get("claimed_e2e_delta_pct"),
                     "claimed_vs": summary.get("claimed_vs"),
                     "best_round": summary.get("best_round"),
+                    # 延迟声明面（TTFT/TPOT；代理没测＝缺席，原样抄不解析
+                    # ——claims 是诊断列，判定走脊柱 pair 实测那一列）
+                    "claimed_latency": summary.get("claimed_latency"),
                 }
         from tuner.state.artifacts import atomic_write_json
 

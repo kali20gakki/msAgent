@@ -317,13 +317,33 @@ def validate_result(data: dict) -> None:
     _optional_strings(echo, "model_name framework_name framework_version", "identity_echo")
     _nodes(echo["nodes"], "identity_echo.nodes")
     # Upstream treats these diagnostic keys as optional; {} and all-null work.
-    claimed = _object(data["claimed_summary"], "", "best_proposal_id claimed_e2e_delta_pct claimed_vs best_round",
+    claimed = _object(data["claimed_summary"], "",
+                      "best_proposal_id claimed_e2e_delta_pct claimed_vs best_round claimed_latency",
                       path="claimed_summary")
     _optional_strings(claimed, "best_proposal_id claimed_vs", "claimed_summary", nullable=True)
     if claimed.get("claimed_e2e_delta_pct") is not None:
         _num(claimed["claimed_e2e_delta_pct"], "claimed_summary.claimed_e2e_delta_pct")
     if claimed.get("best_round") is not None:
         _int(claimed["best_round"], "claimed_summary.best_round", 1)
+    # Latency claim face (TTFT/TPOT). Optional: absent is legal, so result
+    # stays at 1.3. Present means the agent actually measured those axes --
+    # give them a contract slot instead of letting the agent invent keys
+    # (which the validator then rejects, taking the real numbers down with it).
+    if claimed.get("claimed_latency") is not None:
+        latency = _object(claimed["claimed_latency"], "",
+                          "ttft_ms tpot_ms baseline_ttft_ms baseline_tpot_ms "
+                          "ttft_reduction_pct tpot_reduction_pct measured_vs",
+                          path="claimed_summary.claimed_latency")
+        for key in ("ttft_ms", "tpot_ms", "baseline_ttft_ms", "baseline_tpot_ms"):
+            if latency.get(key) is not None:
+                _num(latency[key], f"claimed_summary.claimed_latency.{key}", 0)
+        # Reduction: positive means faster; sign is not constrained (a slower
+        # candidate is a legal claim).
+        for key in ("ttft_reduction_pct", "tpot_reduction_pct"):
+            if latency.get(key) is not None:
+                _num(latency[key], f"claimed_summary.claimed_latency.{key}")
+        _optional_strings(latency, "measured_vs", "claimed_summary.claimed_latency",
+                          nullable=True)
     provenance = _object(data["provenance"], "agent timing budget_exhausted", path="provenance")
     agent = _object(provenance["agent"], "name version runtime", path="provenance.agent")
     _optional_strings(agent, "name version runtime", "provenance.agent")

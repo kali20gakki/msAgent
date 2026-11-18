@@ -53,7 +53,8 @@ def baseline_files(context, plan: dict) -> list[dict]:
 def result_object(context: KernelContext, *, status: str, detail: str,
                   proposals: list[str], turns_used: int, runtime: str,
                   budget_exhausted: bool, iteration_log: str | None = None,
-                  best_proposal_id: str | None = None) -> dict:
+                  best_proposal_id: str | None = None,
+                  claimed_latency: dict | None = None) -> dict:
     if type(turns_used) is not int or turns_used < 0:
         raise ContractError("turns_used must be a known nonnegative integer, never a fabricated default")
     if not runtime.strip():
@@ -66,8 +67,13 @@ def result_object(context: KernelContext, *, status: str, detail: str,
     return {"schema_version": "1.3", "brief_id": context.brief["brief_id"],
             "status": status, "status_detail": detail, "identity_echo": identity_echo(context),
             "proposals": proposals, "iteration_log": iteration_log, "private_state": None,
+            # claimed_latency 只在调用方给了才落键（缺席合法——支持库自己
+            # 不测 E2E/延迟，测了的是绕过支持库自跑 pair 的代理；给它一个
+            # 契约位置，免得它自造表外键把整卷拖进拒收）
             "claimed_summary": {"best_proposal_id": best_proposal_id,
-                                "claimed_e2e_delta_pct": None, "claimed_vs": None, "best_round": None},
+                                "claimed_e2e_delta_pct": None, "claimed_vs": None, "best_round": None,
+                                **({"claimed_latency": claimed_latency}
+                                   if claimed_latency is not None else {})},
             "provenance": {"agent": {"name": "kernel-agent", "version": __version__, "runtime": runtime},
                            "timing": {"started": state["started"],
                                       "ended": datetime.fromtimestamp(now, UTC).isoformat(),
@@ -145,6 +151,7 @@ def _iteration_rounds(context: KernelContext, *, kept_label: str | None,
 def deliver(context: KernelContext, plan_ref: str, label: str, *, summary: str,
             rationale: str, expected_metric: str, expected_delta_pct: float,
             conditions: str, turns_used: int, runtime: str,
+            claimed_latency: dict | None = None,
             status: str = "completed", confidence: str = "low") -> dict:
     if status not in {"completed", "partial"}:
         raise ContractError("deliver requires completed/partial; use negative-result for no-proposal statuses")
@@ -193,13 +200,15 @@ def deliver(context: KernelContext, plan_ref: str, label: str, *, summary: str,
     result = result_object(context, status=status, detail=summary,
                            proposals=[proposal_path.relative_to(context.workspace).as_posix()],
                            turns_used=turns_used, runtime=runtime, budget_exhausted=status == "partial",
-                           iteration_log=log_path.relative_to(context.workspace).as_posix(), best_proposal_id=label)
+                           iteration_log=log_path.relative_to(context.workspace).as_posix(),
+                           best_proposal_id=label, claimed_latency=claimed_latency)
     commit_result(context, result)
     return result
 
 
 def negative_result(context: KernelContext, *, status: str, detail: str,
-                    turns_used: int, runtime: str, budget_exhausted: bool = False) -> dict:
+                    turns_used: int, runtime: str, budget_exhausted: bool = False,
+                    claimed_latency: dict | None = None) -> dict:
     if status not in {"needs_input", "exhausted", "failed"}:
         raise ContractError("negative status must be needs_input/exhausted/failed")
     if not detail.strip():
@@ -216,6 +225,6 @@ def negative_result(context: KernelContext, *, status: str, detail: str,
         log_ref = log_path.relative_to(context.workspace).as_posix()
     result = result_object(context, status=status, detail=detail, proposals=[],
                            turns_used=turns_used, runtime=runtime, budget_exhausted=budget_exhausted,
-                           iteration_log=log_ref)
+                           iteration_log=log_ref, claimed_latency=claimed_latency)
     commit_result(context, result)
     return result

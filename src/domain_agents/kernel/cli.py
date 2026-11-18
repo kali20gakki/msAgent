@@ -16,6 +16,24 @@ from .package import apply_package
 from .testing import prepare, self_test
 
 
+
+def _claimed_latency(args) -> dict | None:
+    """出：``--claimed-latency`` 解析出的对象；旗标缺席＝None。
+
+    坏 JSON 当场抛（ContractError 由调用层统一转非零退出）——交卷面的数
+    读不出就不该静默丢掉，那正是「测了却没人知道」的来源。
+    """
+    raw = getattr(args, "claimed_latency", None)
+    if raw is None:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError as exc:
+        raise ContractError(f"--claimed-latency 不是合法 JSON：{exc}") from exc
+    if not isinstance(value, dict):
+        raise ContractError("--claimed-latency 应为 JSON 对象（轴→读数）")
+    return value
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--brief", type=Path, required=True)
@@ -57,12 +75,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--status", choices=["completed", "partial"], default="completed")
     p.add_argument("--turns-used", type=int, required=True)
     p.add_argument("--runtime", required=True)
+    # 延迟声明面（TTFT/TPOT）：一个旗标传整个对象，键面见 IO 规约 §3。
+    # 自己跑过 E2E pair 的代理用它交数，不要自造顶层键（表外键会被拒收，
+    # 真测出来的数字连带整卷一起被拒——真机 115 实锤）
+    p.add_argument("--claimed-latency", metavar="JSON",
+                   help='延迟声明 JSON，如 \'{"ttft_ms": 101.3, "tpot_ms": 10.9}\'')
     p = sub.add_parser("negative-result")
     p.add_argument("--status", choices=["needs_input", "failed", "exhausted"], required=True)
     p.add_argument("--detail", required=True)
     p.add_argument("--turns-used", type=int, required=True)
     p.add_argument("--runtime", required=True)
     p.add_argument("--budget-exhausted", action="store_true")
+    p.add_argument("--claimed-latency", metavar="JSON", help="同 deliver 的同名旗标")
     args = parser.parse_args(argv)
     try:
         context = KernelContext.load(args.brief, args.run_root)
@@ -96,11 +120,13 @@ def main(argv: list[str] | None = None) -> int:
                              rationale=args.rationale, expected_metric=args.expected_metric,
                              expected_delta_pct=args.expected_delta_pct, conditions=args.conditions,
                              confidence=args.confidence, status=args.status,
-                             turns_used=args.turns_used, runtime=args.runtime)
+                             turns_used=args.turns_used, runtime=args.runtime,
+                             claimed_latency=_claimed_latency(args))
         elif args.command == "negative-result":
             output = negative_result(context, status=args.status, detail=args.detail,
                                      turns_used=args.turns_used, runtime=args.runtime,
-                                     budget_exhausted=args.budget_exhausted)
+                                     budget_exhausted=args.budget_exhausted,
+                                     claimed_latency=_claimed_latency(args))
         else:
             output = inspect_output(context)
             code = 0 if output["structurally_readable"] else 1
