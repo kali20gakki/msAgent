@@ -47,4 +47,4 @@ manifest 记每负载/rank 的原始与解析路径、版本、实现 hash、设
 
 输出 analysis.md 与 hotspots.json（角色内部件），记录未分析 rank、缺件和解析推演。只有修改实现后重新采集，才可声称热点分布已变化；单算子 msOpProf 另由 msot-msopprof-operator-profiler 执行。
 
-需要按模型阶段/forward step 解释耗时、排除 prefill/compile 热身或比较两个 run 时，读取 model-profiler-breakdown，使用其 decompose.py、db_query.py、compare_runs.py 及场景资源。输出 breakdown.json、HTML、逐 step 明细及置信度。框架/场景来自冻结输入；缺少 MSTX/锚点时披露未覆盖阶段，不能把未知时间硬归入计算。compare_runs 的 XLSX 输出另需 openpyxl，核心拆解仅使用标准库。
+profiler 技能由对应模块提供，按实际装载版本只读消费；需要的分析能力缺席时记录缺口，不在 Kernel 整改中复制、改名或修改该模块的技能资源。技能中工具/路径示例与本次 SDK 不一致时，以真实授权 schema 和已物化插件路径适配调用；advisor MCP 未授权时可按已装载 ascend-msprof-analyze-cli 使用本机支持的 CLI，并记录依据与限制。

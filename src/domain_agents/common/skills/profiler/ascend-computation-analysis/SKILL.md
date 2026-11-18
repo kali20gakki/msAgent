@@ -57,8 +57,7 @@ Use `msprof_mcp` for stable data access when available, especially:
 - `get_operator_details`
 - `execute_sql`
 - `execute_sql_to_csv`
-
-For advisor, check the runtime tool schema first. If no authorized advisor MCP tool exists, use the installed `ascend-msprof-analyze-cli` skill and its supported CLI on the authorized profiling data; record an unavailable CLI as a coverage gap. Do not invent an MCP tool name.
+- `msprof_analyze_advisor`
 
 Do not create narrowly scoped scripts for every issue type. If a reusable capability is missing, prefer direct DB/CSV analysis in the current task and note the missing reusable capability as future `msprof_mcp` work.
 

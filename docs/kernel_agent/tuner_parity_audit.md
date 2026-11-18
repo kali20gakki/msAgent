@@ -6,7 +6,7 @@
 
 整改前存在实质遗漏，不能认为已完整对标。已修复本次确认的流程、资源和任务书缺口；模型主循环与操作能力现在有明确入口及可执行判定器。但**运行时支撑仍不完全等价，尚未完成真实模型/NPU 全链路验证**。提示词规定完整流程，不等于 Python 逐阶段强制执行，更不等于整网效果已经验证。
 
-逐文件清单见 [tuner_resource_inventory.json](tuner_resource_inventory.json)：原角色消费范围共 380 个资源，按换行归一后 271 个内容一致，109 个为改写、重命名或拆分后的对应件，没有未映射资源。此统计仅证明有对应入口；adapted 不代表逐文件语义或实机行为已证明等价。Operator 只比较原配置实际点名的五个技能，accuracy/benchmark 同样按原消费范围比较。
+profiler 技能属于其他模块提供的能力，本次仅按现有装载内容消费，不增删或修改其资源。缺失能力列为依赖模块的差异，不以复制、重命名技能的方式补齐。Operator、accuracy、benchmark 按角色配置的实际消费范围核对。
 
 ## 流程与细节对照
 
@@ -24,7 +24,7 @@
 | profiling 预热、供载和定量窗口 | tuner/model-profiling-analysis | start/stop_profile 位于真实持续负载内，finally 停采/停负载，记录实际窗口；不以固定等待等同稳态 |
 | 逐 rank 离线解析与完整性 | model-profiling-analysis + profiler validation | 服务 daemon 之外解析；校验空表、关键列、rank、时间、截断与错误；timeline_only 如实标记，不能补造 shape |
 | 全局计算/通信/搬运/Host、单卡与集群路由 | model-profiling-analysis + profiler:* | 补齐先数据校验、多 rank 全局/快慢卡后下钻；COMMUNICATION 与 op_statistic 交叉核验，区分重叠与墙钟 |
-| 场景化阶段/forward 边界拆解、稳态、HTML 与跨 run 比较 | profiler/model-profiler-breakdown | **整块漏迁**，现补齐 21 个脚本/规则/资料资源；重命名以自包含；移除 AskUserQuestion 依赖；XLSX 对比需 openpyxl |
+| 场景化阶段/forward 边界拆解、稳态与跨 run 比较 | 由 profiler 模块提供 | 当前缺少对应技能时如实报告能力缺口；本次不迁入或修改 profiler 技能 |
 | 热点候选完整清单、真实 shape/dtype/stride/频次 | tuner/hotspot-op-attribution | 补齐 stream、均值/最大耗时和逐 rank 分布；保留被跳过候选及原因，不只保留 Top1 |
 | 算子技能/cannbot 发现与能力映射 | hotspot-op-attribution、机制技能、cannbot MCP | 不预排除通信融合/搬运；缺 cannbot 标 unknown，不能假称检索已完成 |
 | 七类源码、wrapper/注册/dispatch/加载链、选中后获取源码 | hotspot-op-attribution、ascend-op-rebuild | 不为整个池批量下载；已有授权直接执行，缺源码且无法替代时明确缺口 |
@@ -42,7 +42,7 @@
 | 候选耗尽、无进展、显式轮帽、预算、累计目标 | tuner-workflow-controller + agent.md R | 正向噪声内候选暂留但不晋升 best；终止恢复已验证 best；未明确声明次数不偷偷补默认限制 |
 | 重入恢复与历史产物 | coordinator → kernel_slot → brief | **此前未接线**：按调用历史传前槽位 result/提案、同 Kernel 私有索引及其工作区；仅读，不原地续写上次工作区；载体/版本/口径须重新核对 |
 | 四级证据与五部分终报 | tuning-evidence-report、agent.md Z | 补齐 final_report.md、stop_reason/based_on_round、排除候选/模式/限制；projection 渲染器旧默认阈值不作决策 |
-| MCP 实际工具名与知识载荷 | agent-sdk.yaml、profiler skills、cannbot_mcp.py | advisor 无授权 MCP 时走真实 CLI；移除 get_skill 路径假设；cannbot 缺库明确报错、长参考支持分页，修复前缀同名目录越界 |
+| MCP 实际工具名与知识载荷 | agent-sdk.yaml、tuner/model-profiling-analysis、cannbot_mcp.py | 在 Kernel 消费侧适配真实工具 schema/插件路径，不修改 profiler 提供方技能；cannbot 缺库明确报错、长参考支持分页，修复前缀同名目录越界 |
 
 ## 明确存在的运行时差异
 
@@ -64,11 +64,9 @@
 
 ## 验证与未测项
 
-测试覆盖任务书真实入口接线、第 9/10 轮画像、源码权限、历史私有账、SDK 插件整目录物化、golden/perf/pressure 配置生成、模型判定分支与异常、真实 SQLite schema 的阶段/step 拆解、cannbot 空载荷/分页/路径边界。新增与重写操作技能通过 quick_validate。
+测试覆盖任务书真实入口接线、第 9/10 轮画像、源码权限、历史私有账、SDK 插件整目录物化、golden/perf/pressure 配置生成、模型判定分支与异常、cannbot 空载荷/分页/路径边界。新增与重写操作技能通过 quick_validate。
 
-第一批关联回归为 300 passed、1 skipped、601 subtests passed；补充场景拆解与入口恢复后定向 43 passed。扩大关联集为 725 passed、2 skipped、601 subtests passed，另 1 个既有 CLI 测试因 PYTHONUTF8=1 子进程输出 UTF-8、测试硬指定 locale 解码而失败；同一测试改用 PYTHONUTF8=0 后单独通过，未修改其代码。当前 Python 无 ruff 模块，未将 lint 宣称为通过；git diff --check 用于空白检查。
-
-最终关联回归排除上述编码冲突项：725 passed、2 skipped、1 deselected、601 subtests passed。最后增加独立隔离 Python 下的判定器 CLI/退出码/输出一致性，以及显式无效知识目录不静默回落的测试；对应测试组 23 passed。8 个本次新建/重写技能通过 quick_validate，8 个相关 Python 源文件通过 AST 解析。未修改同级 msagent 参照项目。
+此前回归结果保留为对应时点的记录，不代表撤回 profiler 改动后的当前验收。资源清单及新增 profiler 技能的专用测试随本次回退删除；当前验证覆盖 Kernel 配置解析、插件资源物化及模型停止判定。缺失的真实模型/NPU 验证仍需单独完成。
 
 本次没有请求模型服务、连接真实 MCP、安装软件或占用 NPU。真实验收仍需在配套环境完成至少一次“基线 → 画像 → 两个热点先后优化 → 编译/加载 → Q 复验 → 保留/失败回退 → 重新画像 → 最终恢复/交付”，并注入服务故障、精度失败、预算到期、会话中断及重入场景。CPU 通过不能证明这些在线行为已经成功。
 
@@ -77,3 +75,7 @@
 Kernel 显式装载 tuner-workflow-controller；模型判定代码统一在 scripts/tuner_workflow_eval.py。agent.md R 明确给出调用命令及 action/directive 路由，continue 不得自行交正常结束，stop 才进入恢复/清场/交付。移除另设的模型判定技能入口及“根据情况自行判断收敛”的描述。无 Q 测量时、候选耗尽和测量间预算不足也通过 --checkpoint 交同一脚本决定，不用假测量填历史。正常停止与硬超时/用户中断/执行故障明确分开。
 
 脚本 --brief/--history 路径可在插件独立执行；--root 参数兼容已有产物消费者，隔离到 legacy_artifact_eval.py 的延迟导入，不进入 Kernel 执行指引。
+
+## Profiler 模块边界修正
+
+按模块归属撤回本次对 profiler 目录的全部改动：两个已有 SKILL.md 恢复，新加的分析技能及 21 个资源移除。Kernel 只消费 profiler 模块现有技能，工具适配说明放在 Kernel/Tuner 消费侧。资源对照 JSON 及其引用已删除。
