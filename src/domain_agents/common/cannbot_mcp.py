@@ -1,26 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""CANNBot skills MCP server — 把 cannbot-skills 仓库以 MCP 工具形式接入 msagent。
+"""CANNBot 知识库 MCP：列举、检索、读取技能和参考文件。
 
-设计目标：msagent 侧已策展的 skill 知识保持不变（快路径）；本 server 提供 cannbot
-全库的**按需检索**（慢路径）——cannbot 仓库更新后 git pull 即生效，无需改 msagent。
-
-工具：
-  cannbot_list_skills(category?)      列出全部/指定类目的 cannbot skill（含一句话描述）
-  cannbot_read_skill(name)            读指定 skill 的 SKILL.md 全文
-  cannbot_search(keyword, category?)  全库 md 关键字检索（返回 文件:行号:命中行）
-  cannbot_read_file(path)             读 cannbot 仓库内任意文本文件（路径越界拒绝）
-
-运行：stdio transport；cannbot 仓库路径解析优先级：
-1. 环境变量 CANNBOT_SKILLS_DIR（指向 cannbot 仓库工作树，git pull 后内容即时生效）
-2. wheel 内打包副本 domain_agents/common/cannbot-skills/（构建时打入，随版本更新）
-   ——**实况标注（115 i-0007 踩出）**：此目录在源码树从未存在（git ls-tree 全树
-   零命中，源码树 common 包内无 cannbot-skills/），而构建链
-   （hatch packages 含 "src/domain_agents"）从源码树打包，故 wheel 里同样
-   没有——**本级的兜底自设计起从未生效**，生效面只有第 1 级与第 3 级。三级
-   结构保留：将来外部 cannbot-skills 渠道把副本纳入该目录后，本级无需改码即可
-   生效。
-3. 旧默认路径 /workspace/code/cannbot-skills
+路径优先级：显式 CANNBOT_SKILLS_DIR > 包内 cannbot-skills >
+/workspace/code/cannbot-skills。Python 服务器不等于知识载荷：部署时须
+提供包含 SKILL.md 的知识库；list/search/read_skill 会明确报告空载荷。
+显式目录配置无效时不静默回落到其他知识库。长参考使用 start_line 分页。
 """
 
 from __future__ import annotations
@@ -32,27 +17,15 @@ import sys
 from pathlib import Path
 
 DEFAULT_DIR = "/workspace/code/cannbot-skills"
-# wheel 打包副本路径＝本包（common）下的 cannbot-skills/：源码树从不带知识库
-# （构建输入是外部仓库，见 hatch_build 的 CANNBOT_SKILLS_DIR 探测）、wheel 形态＝
-# site-packages/domain_agents/common/cannbot-skills/（构建时打入）——见模块头与
-# _resolve_root 的实况标注
+# 可选包内知识载荷；当前源码构建输入不包含该目录。
 BUNDLED_DIR = Path(__file__).resolve().parent / "cannbot-skills"
 
 
 def _resolve_root() -> Path:
-    """解析优先级：CANNBOT_SKILLS_DIR 环境变量 > wheel 内打包目录 > 旧默认路径。
-
-    实况标注（只标注不改行为）：第②级（BUNDLED_DIR）自设计起从未生效——该目录
-    在源码树从未存在（git ls-tree 零命中），构建链从源码树打包故 wheel 内同样
-    没有；当前生效面＝环境变量（第①级）或默认路径（第③级）。115 上 i-0007 三级
-    全落空即此实况的踩出点。三级结构保留：将来外部 cannbot-skills 渠道把副本纳入
-    domain_agents/common/cannbot-skills/ 后，第②级无需改码即可生效。
-    """
+    """优先使用显式目录，缺席时尝试包内载荷和部署默认目录。"""
     env = os.environ.get("CANNBOT_SKILLS_DIR")
-    if env and Path(env).is_dir():
+    if env:
         return Path(env).resolve()
-    # 第②级：目录当前不在源码树/构建链，此分支恒假（实况见函数 docstring）——
-    # 保留分支＝将来纳入渠道后无需改回，删了反而要重写
     if BUNDLED_DIR.is_dir():
         return BUNDLED_DIR.resolve()
     return Path(DEFAULT_DIR).resolve()
@@ -67,9 +40,17 @@ MAX_READ_LINES = 400
 
 def _safe_path(rel: str) -> Path:
     p = (ROOT / rel).resolve()
-    if not str(p).startswith(str(ROOT)):
+    if not p.is_relative_to(ROOT.resolve()):
         raise ValueError(f"path escapes cannbot root: {rel}")
     return p
+
+
+def _knowledge_error() -> str | None:
+    if not ROOT.is_dir() or not next(ROOT.rglob("SKILL.md"), None):
+        return (f"[ERROR] cannbot 知识库缺失或为空: {ROOT}；"
+                "请将 CANNBOT_SKILLS_DIR 指向包含 SKILL.md 的知识库。"
+                "MCP 连接成功不代表知识可用。")
+    return None
 
 
 def _frontmatter_desc(text: str) -> str:
@@ -93,7 +74,9 @@ def _frontmatter_desc(text: str) -> str:
 
 
 def list_skills(category: str = "") -> str:
-    base = ROOT / (category.strip("/") if category else "")
+    if error := _knowledge_error():
+        return error
+    base = _safe_path(category.strip("/") if category else "")
     if not base.is_dir():
         cats = ", ".join(sorted(d.name for d in ROOT.iterdir() if d.is_dir()))
         return f"[ERROR] category 不存在: {category}（可用: {cats}）"
@@ -107,8 +90,10 @@ def list_skills(category: str = "") -> str:
 
 
 def read_skill(name: str) -> str:
+    if error := _knowledge_error():
+        return error
     rel = name.strip("/")
-    for c in (ROOT / rel / "SKILL.md", ROOT / "ops" / rel / "SKILL.md"):
+    for c in (_safe_path(f"{rel}/SKILL.md"), _safe_path(f"ops/{rel}/SKILL.md")):
         if c.is_file():
             return c.read_text(encoding="utf-8", errors="replace")
     matches = [str(p.relative_to(ROOT)) for p in ROOT.rglob(f"*{rel}*/SKILL.md")]
@@ -116,7 +101,9 @@ def read_skill(name: str) -> str:
 
 
 def search(keyword: str, category: str = "", max_hits: int = MAX_SEARCH_HITS) -> str:
-    base = ROOT / (category.strip("/") if category else "")
+    if error := _knowledge_error():
+        return error
+    base = _safe_path(category.strip("/") if category else "")
     if not base.is_dir():
         return f"[ERROR] category 不存在: {category}"
     pat = re.compile(re.escape(keyword), re.I)
@@ -134,13 +121,16 @@ def search(keyword: str, category: str = "", max_hits: int = MAX_SEARCH_HITS) ->
     return f"[{keyword}] 共 {len(hits)} 条命中（扫描 {scanned} 个 md）:\n" + ("\n".join(hits) if hits else "无")
 
 
-def read_file(path: str, max_lines: int = MAX_READ_LINES) -> str:
+def read_file(path: str, max_lines: int = MAX_READ_LINES, start_line: int = 1) -> str:
+    if start_line < 1 or max_lines < 1:
+        raise ValueError("start_line and max_lines must be positive")
     p = _safe_path(path)
     if not p.is_file():
         return f"[ERROR] 文件不存在: {path}"
     lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-    suffix = f"\n... (共 {len(lines)} 行，已截断至前 {max_lines} 行)" if len(lines) > max_lines else ""
-    return f"{path}（{len(lines)} 行）:\n" + "\n".join(lines[:max_lines]) + suffix
+    end = start_line - 1 + max_lines
+    suffix = f"\n... (共 {len(lines)} 行，继续读取 start_line={end + 1})" if len(lines) > end else ""
+    return f"{path}（{len(lines)} 行，从 {start_line} 行）:\n" + "\n".join(lines[start_line - 1:end]) + suffix
 
 
 # ---------------- MCP 层（兼容 mcp 1.x fastmcp 与 2.x lowlevel） ----------------
@@ -153,21 +143,21 @@ TOOLS = [
     {"name": "cannbot_search", "description": "cannbot 全库 markdown 关键字检索，返回 文件:行号:内容",
      "inputSchema": {"type": "object", "properties": {"keyword": {"type": "string"}, "category": {"type": "string"}, "max_hits": {"type": "integer"}}, "required": ["keyword"]}},
     {"name": "cannbot_read_file", "description": "读 cannbot 仓库内任意文本文件（相对路径，越界拒绝）",
-     "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "max_lines": {"type": "integer"}}, "required": ["path"]}},
+     "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "max_lines": {"type": "integer"}, "start_line": {"type": "integer", "minimum": 1}}, "required": ["path"]}},
 ]
 
 _HANDLERS = {
     "cannbot_list_skills": lambda a: list_skills(a.get("category", "")),
     "cannbot_read_skill": lambda a: read_skill(a["name"]),
     "cannbot_search": lambda a: search(a["keyword"], a.get("category", ""), int(a.get("max_hits", MAX_SEARCH_HITS))),
-    "cannbot_read_file": lambda a: read_file(a["path"], int(a.get("max_lines", MAX_READ_LINES))),
+    "cannbot_read_file": lambda a: read_file(a["path"], int(a.get("max_lines", MAX_READ_LINES)), int(a.get("start_line", 1))),
 }
 
 
 def _run_fastmcp() -> None:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP
     mcp = FastMCP("cannbot-skills", instructions=(
-        "CANNBot skills 按需检索。msagent 内置知识不够时：list_skills → search → read_skill/read_file。"
+        "CANNBot skills 按需检索：list_skills → search → read_skill/read_file。"
         "内容来自 cannbot 仓库工作树，git pull 后即生效。"))
 
     @mcp.tool()
@@ -186,9 +176,9 @@ def _run_fastmcp() -> None:  # mcp 1.x
         return search(keyword, category)
 
     @mcp.tool()
-    def cannbot_read_file(path: str, max_lines: int = MAX_READ_LINES) -> str:
+    def cannbot_read_file(path: str, max_lines: int = MAX_READ_LINES, start_line: int = 1) -> str:
         """读 cannbot 仓库内任意文本文件（相对路径，越界拒绝）"""
-        return read_file(path, max_lines)
+        return read_file(path, max_lines, start_line)
 
     mcp.run(transport="stdio")
 

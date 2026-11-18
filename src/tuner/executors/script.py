@@ -174,7 +174,7 @@ class ScriptRunner:
     def locate(self, skill: str, script: str) -> Path:
         """定位脚本的绝对路径。
 
-        入：``skill`` 技能目录名（如 ``vllm-operator-e2e-test``）、``script`` 脚本
+        入：``skill`` 技能目录名（如 ``aisbench-model-benchmark``）、``script`` 脚本
         文件名。技能按类别分目录存放，故在每个根目录下同时尝试直接子目录与下一级
         类别目录。
         出：脚本绝对路径；全部候选均未命中时抛 :class:`ScriptNotFound`。

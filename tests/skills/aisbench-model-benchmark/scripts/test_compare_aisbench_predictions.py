@@ -23,7 +23,7 @@ sys.path.insert(
         / "common"
         / "skills"
         / "tuner"
-        / "vllm-operator-e2e-test"
+        / "aisbench-model-benchmark"
         / "scripts"
     ),
 )

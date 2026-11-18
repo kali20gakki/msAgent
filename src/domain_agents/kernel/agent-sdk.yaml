@@ -26,15 +26,27 @@ roles:
       files:
       - agent.md
     skills:
-    - tuner:*
+    # 流程由 agent.md 主持；按职责显式选择操作技能。
+    - tuner:vllm-model-service
+    - tuner:aisbench-model-benchmark
+    - tuner:model-profiling-analysis
+    - tuner:hotspot-op-attribution
+    - tuner:vllm-operator-e2e-test
+    - tuner:ascend-op-rebuild
+    - tuner:tuning-evidence-report
+    - tuner:tuner-workflow-controller
+    - tuner:operator-accuracy-suite-generator
+    - tuner:operator-performance-suite-generator
+    - tuner:glue-waste-elimination
+    - tuner:triton-pattern-cards
     - operator:ops-performance-tuning
     - operator:msot-msopprof-operator-profiler
     - operator:mssanitizer-basic-usage
     - operator:msdebug-basic-usage
     - operator:mstx-report-soft-sync
     - accuracy:compare-result-analyzer
-    - profiler:ascend-fusion-op-replace
-    - profiler:op-mfu-profiler
+    # 完整整网分析能力，覆盖计算/通信/调度等瓶颈。
+    - profiler:*
     - basic:github-raw-fetch
     - benchmark:run-aisbench-evaluation
     mcp:

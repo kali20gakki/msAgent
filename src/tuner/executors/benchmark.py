@@ -42,7 +42,7 @@ from tuner.tasks.model import RunnerContext, TaskResult
 
 __all__ = ["aggregate", "golden", "perf", "register", "scope_dir"]
 
-E2E_SKILL = "vllm-operator-e2e-test"
+E2E_SKILL = "aisbench-model-benchmark"
 # 吞吐指标名：AISBench 归一化结果中的输出 token 吞吐
 THROUGHPUT_KEY = "output_throughput"
 

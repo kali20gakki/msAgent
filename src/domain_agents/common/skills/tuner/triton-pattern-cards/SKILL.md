@@ -28,4 +28,4 @@ keywords: [triton, pattern, tuning, mechanism, symptom, card, mechanism-selectio
 - 优化点 11 Load 重排序 ↔ `reorder-load`
 - 流水类 ↔ `software-pipeline` / `software-pipeline-dependency-profiling`
 
-卡片库中 v1/v3 两个知识库版本已按并集合并（v3 内容优先）。来源：Tuner 实战与 cannbot-skills/triton-agent 知识库并集。
+卡片按症状、机制与适用条件组织；使用时以当前算子的 profiling、精度和性能证据验证适用性。

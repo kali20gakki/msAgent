@@ -1,5 +1,7 @@
 # Kernel role 改造评审与本地 SDK 适配
 
+> 历史审查记录：其中技能数量、tuner:*、混合 E2E 参考路径已被后续结构调整替代。当前流程与资源归属见 [workflow.md](workflow.md)，装载配置见 [yaml_integration.md](yaml_integration.md)。
+
 本文下方问题与复现属于修复前评审快照，当前修复状态见文末；不应把历史行为当作当前实现。
 
 评审对象：`tuner-agent-sdk` 上的 `760156f feat(kernel-agent): add standalone role and domain I/O support`，对比其父提交 `bf6d05f` 的 operator/Tuner；SDK 接口以当前本地未提交版本为准。本文分析当前检出代码，不把另一分支的框架状态当作已经实现。没有进行真实模型调用、NPU 调优或整网验收。

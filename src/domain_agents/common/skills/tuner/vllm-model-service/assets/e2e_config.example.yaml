@@ -1,8 +1,8 @@
-# e2e_config.yaml 示例 — vllm-operator-e2e-test 闭环环境与调优口径配置（可选）
+# e2e_config.yaml 示例 — vllm-model-service 独立配置解析（可选）
 #
-# 放在工作目录（msagent 启动处）即可；agent 会用 scripts/resolve_e2e_config.py
-# 解析（校验 + 默认值 + 自动选卡）。
-# 【优先级（全部字段一致）】对话中用户明确给出的值 > e2e_config.yaml > 脚本默认值。
+# 无冻结 brief 的独立任务可用本技能 scripts/resolve_e2e_config.py
+# 解析（校验 + 默认值 + 自动选卡）。租借任务使用冻结 launch/资源，不运行自动选卡。
+# 本模板的默认值不覆盖冻结 brief；完整流程由 kernel/agent.md 组织。
 # 只有 model_path 必填，其余全部可省略。
 
 # ==================== 服务环境（B–C 阶段消费） ====================
@@ -52,7 +52,7 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 # perf 口径即"闭环口径锁定"字段：D 基线与 Q 复验前后两轮必须逐项一致，改任何一项都要两侧重跑。
 # aisbench:
 #   # AISBench 环境激活命令（AISBench 要求 Python 3.10-3.12，通常独立 conda 环境）；
-#   # 空 = 当前环境。先用 scripts/check_aisbench_env.py --env-cmd "<命令>" 复核通过
+#   # 空 = 当前环境。先用 aisbench-model-benchmark/scripts/check_aisbench_env.py 复核通过
 #   env_cmd: "conda activate ais_bench"
 #   # AISBench 所在的 python 解释器（绝对路径）。留空 = 控制面自动探测：
 #   # 优先 ais_bench 可执行文件的同目录解释器，再退回 PATH 里的 python3/python。
@@ -60,8 +60,8 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 #   python: "/usr/local/python3.12.13/bin/python3"
 #   # AISBench 输出根目录（每轮运行在其下建时间戳子目录）
 #   work_dir: "./aisbench_out"
-#   # golden prompts 数据集（qa 类型 jsonl，格式见 assets/golden_prompts.example.jsonl）；
-#   # 不配置则无 golden，精度验证退回 loss 级对比（见 references/e2e-accuracy-verify.md）
+#   # golden prompts 数据集（qa 类型 jsonl，见 aisbench-model-benchmark/assets/golden_prompts.example.jsonl）；
+#   # 缺 golden 必须提供明确且可执行的替代精度参考，不自动回退 loss，不可假报精度通过
 #   golden_dataset: "./golden_prompts.jsonl"
 #   perf:
 #     num_prompts: 200      # 每轮请求总数（>= 3-5 x batch_size 才能达到稳态）
@@ -73,11 +73,11 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 #     temperature: 0        # 采样温度，固定 0
 
 # ==================== 调优循环控制（D/R/L0/O 阶段消费） ====================
-# D 阶段落盘进 baseline.json 的 user_goal；R 阶段 tuner_workflow_eval.py 读取判定；
-# op_gain_threshold_pct 为 L0→O 回灌门槛。对话中显式给出的指标优先于本段。
+# 以下为解析器接受的调优字段，不是 kernel 的默认停止策略。
+# kernel 只使用本次明确声明的目标/轮数/噪声。
 
 # tuning:
-#   用户预期吞吐提升%；null=默认 5%（R 阶段 stop_goal_reached 判定线）
+#   用户预期吞吐提升%；解析器 null 默认 5%，kernel 不据此擅定目标
 #   goal_throughput_pct: 35
 #   E2E 循环轮数上限（R 阶段 stop_max_rounds 判定线），缺省不设（90f10ca 与 skill
 #   模式停止条件对齐——靠 goal/候选耗尽/连续无收益判定停止，不硬编码轮数）。
@@ -123,7 +123,7 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 #   num_warmups: 3
 
 # ==================== 整网 profiling 采集口径（E 阶段消费） ====================
-# 定量规则见 references/e2e-perf-benchmark.md §3.1。
+# 采集和分析见已装载 model-profiling-analysis/SKILL.md。
 #
 # profiling:
 #   采集窗口时长秒；推荐 30–120，>300 报错禁止，默认 60

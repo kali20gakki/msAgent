@@ -52,6 +52,34 @@ def _seed_run(tmp_path: Path) -> Path:
     return run_dir
 
 
+def test_kernel_brief_numeric_profiles_source_access_and_recovery(tmp_path):
+    run_dir = _seed_run(tmp_path)
+    for n in (2, 9, 10):
+        directory = run_dir / f"round-{n}"
+        directory.mkdir()
+        (directory / "profile_manifest.json").write_text("{}", encoding="utf-8")
+    prior = str(run_dir / "kernel/c0-r1")
+    resolved = {**_RESOLVED, "vllm_root": "/source/vllm",
+                "vllm_ascend_root": "/source/vllm-ascend"}
+    path = kernel_slot.materialize_kernel_brief(
+        run_dir=run_dir, resolved=resolved, params={}, macro_cycle=1,
+        invocation_no=2, entry="reloop", code_id="current",
+        prior_state=prior + "/kernel_result.json", prior_workspace=prior,
+        prior_private_state=prior + "/evidence/workflow/summary.json",
+        prior_artifacts=("/prior/quantization/proposal.json",))
+    brief = json.loads(path.read_text(encoding="utf-8"))
+    reads = brief["process"]["read_only_paths"]
+    assert "/source/vllm" in reads and "/source/vllm-ascend" in reads
+    assert "/models/demo" in reads
+    assert prior in reads and prior + "/kernel_result.json" in reads
+    assert prior + "/evidence/workflow/summary.json" in reads
+    assert "/prior/quantization/proposal.json" in reads
+    artifacts = brief["shared_evidence"]["prior_artifacts"]
+    assert str(run_dir / "round-10/profile_manifest.json") in artifacts
+    assert str(run_dir / "round-9/profile_manifest.json") not in artifacts
+    assert validate_domain_brief(brief, path=str(path)) == []
+
+
 _RESOLVED = {
     "serve_command": ["vllm", "serve", "/models/demo", "--port", "8008"],
     "port": 8008,
@@ -501,6 +529,31 @@ def test_kernel_entry_hook_materializes_the_brief_on_prelude_exit(tmp_path: Path
         events = coordinator.store.events(event_type="kernel_brief_materialized")
         assert events and events[0]["payload"]["entry"] == "first"
         assert events[0]["payload"]["invocation_no"] == 1
+    finally:
+        coordinator.close()
+
+
+def test_kernel_entry_hook_forwards_same_slot_recovery_and_cross_slot_evidence(tmp_path):
+    from tuner.phases import model as pm
+
+    run_dir = _seed_run(tmp_path)
+    coordinator = _coordinator_at(run_dir, pm.E_PRIME_REPROFILE)
+    old = kernel_round_dir(run_dir, 0, 1)
+    old.mkdir(parents=True)
+    (old / "kernel_result.json").write_text(
+        json.dumps({"private_state": "evidence/workflow/summary.json", "proposals": []}), encoding="utf-8")
+    coordinator.machine.state.history = [
+        {"from": pm.PROFILE, "to": pm.E_PRIME_REPROFILE, "macro_cycle": 0},
+        {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING, "macro_cycle": 0},
+        {"from": pm.DOMAIN_SERVING, "to": pm.E_PRIME_REPROFILE, "macro_cycle": 1},
+    ]
+    coordinator.machine.state.macro_cycle = 1
+    try:
+        coordinator._materialize_kernel_brief_at_entry(pm.DOMAIN_SERVING)
+        brief = json.loads((kernel_round_dir(run_dir, 1, 2) / "kernel_brief.json").read_text(encoding="utf-8"))
+        assert str(old) in brief["process"]["read_only_paths"]
+        assert brief["process"]["prior_state"] == str(old / "kernel_result.json")
+        assert str(old / "evidence/workflow/summary.json") in brief["process"]["read_only_paths"]
     finally:
         coordinator.close()
 
