@@ -174,9 +174,7 @@ ROUND_OUTCOMES = (
 
 # 链推进可发生的终局（换域的合法前置——failed 也推进：链上其他域不该被
 # 一个坏插件扣住整条链；现场类终局走 BLOCKED 不在列）
-CHAIN_ADVANCING_OUTCOMES = frozenset(
-    {"delivered", "no_proposals", "exhausted", "needs_input", "failed"}
-)
+CHAIN_ADVANCING_OUTCOMES = frozenset({"delivered", "no_proposals", "exhausted", "needs_input", "failed"})
 
 # 现场类终局：失败原因在机器现场（serve 停不掉／卡面未清零），不在本轮工作
 # 内容里。它们是唯一承诺「修好现场后 resume --unblock 续走」的出口，故
@@ -312,9 +310,7 @@ def disposable_budget_s(total_s: Any, elapsed_s: Any) -> float | None:
     """
     if total_s is None:
         return None
-    return float(total_s) - float(elapsed_s or 0.0) - (
-        CLOSING_RESERVE_SEC + MEASUREMENT_ROUND_SEC
-    )
+    return float(total_s) - float(elapsed_s or 0.0) - (CLOSING_RESERVE_SEC + MEASUREMENT_ROUND_SEC)
 
 
 def lease_window_for(remaining_disposable_s: Any, domain_cap_s: int) -> int:
@@ -369,15 +365,11 @@ def reloop_gates(
     if remaining_disposable_s is None or min_run_window_s is None:
         budget_open = True
     else:
-        budget_open = float(remaining_disposable_s) >= float(
-            min_run_window_s
-        ) + MEASUREMENT_ROUND_SEC
+        budget_open = float(remaining_disposable_s) >= float(min_run_window_s) + MEASUREMENT_ROUND_SEC
     if cycle_gain_pct is None:
         decay_open = False
     else:
-        decay_open = float(cycle_gain_pct) >= decaying_keep_threshold_pct(
-            int(macro_cycle) + 1
-        )
+        decay_open = float(cycle_gain_pct) >= decaying_keep_threshold_pct(int(macro_cycle) + 1)
     rounds_open = max_rounds is None or int(round_no) < int(max_rounds)
     return {
         "budget": budget_open,
@@ -395,9 +387,7 @@ def _flag_key(token: str) -> str:
     return token.lstrip("-").split("=", 1)[0]
 
 
-def merge_serving_flags(
-    serve_command: Any, flag_changes: dict[str, Any], *, replace_all: bool = False
-) -> list[str]:
+def merge_serving_flags(serve_command: Any, flag_changes: dict[str, Any], *, replace_all: bool = False) -> list[str]:
     """把旗标变更合并进 serve_command argv（apply 面的写侧）。
 
     入：``serve_command`` resolved 的完整 argv；``flag_changes`` 旗标变更
@@ -443,9 +433,7 @@ def merge_serving_flags(
                 continue
             key = _flag_key(token)
             inline_value = "=" in token.lstrip("-")
-            has_value = inline_value or (
-                i + 1 < len(rest) and not rest[i + 1].startswith("--")
-            )
+            has_value = inline_value or (i + 1 < len(rest) and not rest[i + 1].startswith("--"))
             if key in remaining:
                 value = remaining.pop(key)
                 replaced.add(key)
@@ -524,9 +512,7 @@ def apply_refusal(resolved: dict[str, Any], proposal: dict[str, Any]) -> str | N
     return None
 
 
-def apply_proposal_to_resolved(
-    resolved: dict[str, Any], proposal: dict[str, Any]
-) -> dict[str, Any] | None:
+def apply_proposal_to_resolved(resolved: dict[str, Any], proposal: dict[str, Any]) -> dict[str, Any] | None:
     """把一支提案合成派生 resolved（APPLY 态的纯函数面）。
 
     入：``resolved`` 轮基线 resolved（brief 的 launch_recipe 同源）、
@@ -641,9 +627,7 @@ def adjudicate_proposal(
             "measured_delta_pct": None,
         }
     if noise_band_pct is not None:
-        gates["gain_above_band"] = (
-            float(measured_delta_pct) > float(noise_band_pct)
-        )
+        gates["gain_above_band"] = float(measured_delta_pct) > float(noise_band_pct)
     else:
         gates["gain_nonnegative"] = float(measured_delta_pct) >= 0.0
     if golden_required:
@@ -746,18 +730,14 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
     if state == DOMAIN_YIELD:
         if inputs.get("stop_failed"):
             # 自家 serve 停不掉＝现场问题（外部依赖/僵尸占用），相位层 BLOCKED
-            return _decision(
-                DOMAIN_CONTROL, DomainReason.YIELD_FAILED, inputs
-            )
+            return _decision(DOMAIN_CONTROL, DomainReason.YIELD_FAILED, inputs)
         if inputs.get("service_stopped"):
             return _decision(DOMAIN_SPAWN, DomainReason.YIELD_DONE, inputs)
         return None
 
     if state == DOMAIN_SPAWN:
         # 发车闸（预算门复核——派发前后各核一次，闸面同源）
-        if not dispatch_gate_open(
-            inputs.get("remaining_budget_s"), inputs.get("min_run_window_s")
-        ):
+        if not dispatch_gate_open(inputs.get("remaining_budget_s"), inputs.get("min_run_window_s")):
             return _decision(
                 DOMAIN_CONTROL,
                 DomainReason.BUDGET_GATE_REFUSED,
@@ -785,20 +765,12 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
             proposal_count = int(inputs.get("proposal_count") or 0)
             if status in ("completed", "partial"):
                 if proposal_count > 0:
-                    return _decision(
-                        DOMAIN_APPLY, DomainReason.RESULT_DELIVERED, inputs
-                    )
-                return _decision(
-                    DOMAIN_CONTROL, DomainReason.RESULT_NO_PROPOSALS, inputs
-                )
+                    return _decision(DOMAIN_APPLY, DomainReason.RESULT_DELIVERED, inputs)
+                return _decision(DOMAIN_CONTROL, DomainReason.RESULT_NO_PROPOSALS, inputs)
             if status == "exhausted":
-                return _decision(
-                    DOMAIN_CONTROL, DomainReason.RESULT_EXHAUSTED, inputs
-                )
+                return _decision(DOMAIN_CONTROL, DomainReason.RESULT_EXHAUSTED, inputs)
             if status == "needs_input":
-                return _decision(
-                    DOMAIN_CONTROL, DomainReason.RESULT_NEEDS_INPUT, inputs
-                )
+                return _decision(DOMAIN_CONTROL, DomainReason.RESULT_NEEDS_INPUT, inputs)
             # status=failed：进程纪律内重试一次
             return _retry_or_fail(inputs)
         if outcome in ("verify_rejected", "crashed", "expired", "missing"):
@@ -810,9 +782,7 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
         cursor = int(inputs.get("proposal_cursor") or 0)
         if cursor >= len(proposal_ids):
             # 全提案已测/已跳——收口（含「交付零支」的兜底路径）
-            return _decision(
-                DOMAIN_CONTROL, DomainReason.ROUND_CONTROLLED, inputs
-            )
+            return _decision(DOMAIN_CONTROL, DomainReason.ROUND_CONTROLLED, inputs)
         current_id = str(proposal_ids[cursor])
         kind = str((inputs.get("proposal_kinds") or {}).get(current_id) or "")
         if kind == "files" or inputs.get("apply_unsupported"):
@@ -837,16 +807,11 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
     if state == DOMAIN_MEASURE:
         golden_required = bool(inputs.get("golden_required"))
         gates = {
-            "perf_rounds": int(inputs.get("perf_rounds_done") or 0)
-            >= int(inputs.get("measure_rounds_target") or 0),
+            "perf_rounds": int(inputs.get("perf_rounds_done") or 0) >= int(inputs.get("measure_rounds_target") or 0),
             "aggregate": bool(inputs.get("aggregate_present")),
             # golden 判读**在场**即齐：过/不过都是有效业务结论、进判定记档；
             # 缺席（None）＝比对未跑，继续等（比对任务失败归熔断器）。
-            "golden": (
-                inputs.get("golden_compare_pass") is not None
-                if golden_required
-                else True
-            ),
+            "golden": (inputs.get("golden_compare_pass") is not None if golden_required else True),
         }
         if not all(gates.values()):
             return None  # 测量未齐
@@ -861,9 +826,7 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
         )
         row = {
             "proposal_id": inputs.get("current_proposal_id"),
-            "kind": (inputs.get("proposal_kinds") or {}).get(
-                str(inputs.get("current_proposal_id") or "")
-            ),
+            "kind": (inputs.get("proposal_kinds") or {}).get(str(inputs.get("current_proposal_id") or "")),
             "claimed_delta_pct": inputs.get("claimed_delta_pct"),
             "measured_delta_pct": verdict["measured_delta_pct"],
             "noise_band_pct": inputs.get("noise_band_pct"),
@@ -887,9 +850,7 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
         if rows_done < cursor + 1:
             return None  # 当前支的判定行未落（迁移应用面滞后）
         if cursor + 1 < len(proposal_ids):
-            return _decision(
-                DOMAIN_APPLY, DomainReason.VERDICT_RECORDED, inputs
-            )
+            return _decision(DOMAIN_APPLY, DomainReason.VERDICT_RECORDED, inputs)
         # 全支毕：判定账齐＋复原门
         if inputs.get("restore_needed") and not inputs.get("restore_done"):
             return None  # 复原 serve 在途（协调器派 domain_restore service.start）
@@ -980,8 +941,7 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
             reason=pm.ExitReason.STOP_BUDGET,
             gate_results={"dispatch_gate": False},
             predicate_inputs=inputs,
-            detail="可支配余量不足最小可跑窗——收口保终报（预算门高于链位，"
-            "四动脊柱自判：五裁①）",
+            detail="可支配余量不足最小可跑窗——收口保终报（预算门高于链位，四动脊柱自判：五裁①）",
         )
 
     if inputs.get("env_blocking"):
@@ -1002,23 +962,35 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
             gate_results=gates,
             predicate_inputs=inputs,
             blocked_reason="BLOCKED_ENV",
-            detail="让渡/发车现场问题（serve 停不掉或卡面未清零）"
-            "——修好现场后 resume --unblock 续走",
+            detail="让渡/发车现场问题（serve 停不掉或卡面未清零）——修好现场后 resume --unblock 续走",
+        )
+
+    if inputs.get("optix_debug"):
+        if outcome in ("failed", "needs_input"):
+            return pm.Decision(
+                target=pm.BLOCKED,
+                reason="blocked_optix_debug",
+                blocked_reason="BLOCKED_MISSING_INPUT" if outcome == "needs_input" else "BLOCKED_RECONCILE",
+                gate_results={"optix_debug": True},
+                predicate_inputs=inputs,
+                detail=f"OptiX 联调未完成：{outcome}；查看域结果和日志",
+            )
+        return pm.Decision(
+            target=pm.CLOSE,
+            reason=pm.ExitReason.STOP_EXHAUSTED,
+            gate_results={"optix_debug": True},
+            predicate_inputs=inputs,
+            detail="OptiX 联调域轮已结束；本运行跳过 Profile 和其他槽位",
         )
 
     next_phase = inputs.get("next_domain_phase")
-    if (
-        outcome in CHAIN_ADVANCING_OUTCOMES
-        and isinstance(next_phase, str)
-        and next_phase
-    ):
+    if outcome in CHAIN_ADVANCING_OUTCOMES and isinstance(next_phase, str) and next_phase:
         return pm.Decision(
             target=next_phase,
             reason=pm.ExitReason.SWITCH_DOMAIN,
             gate_results=gates,
             predicate_inputs=inputs,
-            detail=f"域轮终局（{outcome}）＋链内未访域——链序前向推进"
-            "（四动脊柱自判：五裁①）",
+            detail=f"域轮终局（{outcome}）＋链内未访域——链序前向推进（四动脊柱自判：五裁①）",
         )
 
     # 三闸（链尾 reloop／needs_input 无下一域／非终局 CONTROL 入口兜底
@@ -1086,7 +1058,8 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 
 def _count_rounds(directory: Path, pattern: str) -> int:
     """数轮件数（glob 形态；缺失＝0）。形态随 benchmark.py 落盘面钉死：
-    perf 侧 ``r{N}.json``、golden 侧 ``golden.r{N}.json``——改需同改。"""
+    perf 侧 ``r{N}.json``、golden 侧 ``golden.r{N}.json``——改需同改。
+    """
     if not directory.is_dir():
         return 0
     return sum(1 for item in directory.glob(pattern) if item.is_file())
@@ -1232,19 +1205,13 @@ def freeze_domain_inputs(
     # 工作区 brief（基线读数/量具协议——判定的参照系单源）
     slot = state.get("slot")
     invocation_no = int((extra or {}).get("slot_invocation_no") or round_no)
-    workspace = (
-        base / "domains" / str(slot) / f"c{state.get('macro_cycle') or 0}-r{invocation_no}"
-        if slot
-        else None
-    )
+    workspace = base / "domains" / str(slot) / f"c{state.get('macro_cycle') or 0}-r{invocation_no}" if slot else None
     brief = _read_json(workspace / _BRIEF_FILE_NAME) if workspace else None
     protocol = (brief or {}).get("measurement_protocol") or {}
     baseline_ref = (brief or {}).get("baseline_reference") or {}
     golden_check = bool(protocol.get("golden_check"))
     inputs["golden_required"] = golden_check and bool(extra and extra.get("custom_dataset_path"))
-    inputs["measure_rounds_target"] = int(protocol.get("warmup_runs") or 0) + int(
-        protocol.get("measure_runs") or 0
-    )
+    inputs["measure_rounds_target"] = int(protocol.get("warmup_runs") or 0) + int(protocol.get("measure_runs") or 0)
     maximize = str(protocol.get("judge", {}).get("metric") or "")
     baseline_metrics = baseline_ref.get("metrics") or {}
     inputs["baseline_median"] = baseline_metrics.get(maximize)
@@ -1258,12 +1225,8 @@ def freeze_domain_inputs(
 
     # 派发事实（任务行；行键面见 _latest_task docstring）
     attempt = inputs["spawn_attempts"]
-    collect_row = _latest_task(
-        task_rows, "domain.collect", equals=("spawn_attempt", attempt)
-    )
-    spawn_row = _latest_task(
-        task_rows, "domain.spawn", equals=("spawn_attempt", attempt)
-    )
+    collect_row = _latest_task(task_rows, "domain.collect", equals=("spawn_attempt", attempt))
+    spawn_row = _latest_task(task_rows, "domain.spawn", equals=("spawn_attempt", attempt))
     inputs["collect_outcome"] = _collect_outcome_of(collect_row)
     inputs["spawn_outcome"] = _spawn_outcome_of(spawn_row)
     if collect_row is not None and _task_succeeded(collect_row):
@@ -1299,9 +1262,7 @@ def freeze_domain_inputs(
     if tag:
         measure_dir = base / f"round-{round_no}" / tag / "e2e"
         inputs["perf_rounds_done"] = _count_rounds(measure_dir / "perf", "r*.json")
-        inputs["golden_rounds_done"] = _count_rounds(
-            measure_dir / "accuracy", "golden.r*.json"
-        )
+        inputs["golden_rounds_done"] = _count_rounds(measure_dir / "accuracy", "golden.r*.json")
         summary = _read_json(measure_dir / "perf_summary.json")
         inputs["aggregate_present"] = summary is not None
         if summary is not None:
@@ -1313,39 +1274,23 @@ def freeze_domain_inputs(
             # 单配对模式脚本不写 passed（115修 C 同款灰带）——文件在场＝比对
             # 跑过，「跑过但判不了」按保守侧折叠 False，不变成永远等待；
             # None 语义只留给「比对未跑」（文件缺席，继续等/重派）
-            inputs["golden_compare_pass"] = (
-                bool(compare["passed"]) if "passed" in compare else False
-            )
-        inputs["measured_delta_pct"] = delta_pct(
-            inputs.get("measured_median"), inputs.get("baseline_median")
-        )
+            inputs["golden_compare_pass"] = bool(compare["passed"]) if "passed" in compare else False
+        inputs["measured_delta_pct"] = delta_pct(inputs.get("measured_median"), inputs.get("baseline_median"))
         # 回归轴（延迟三键——未知轴不在此判，记 unmeasured 由调用方呈报）
-        axes = (
-            (brief or {}).get("objective", {}).get("constraints", {}).get(
-                "no_regression_axes"
-            )
-            or []
-        )
+        axes = (brief or {}).get("objective", {}).get("constraints", {}).get("no_regression_axes") or []
         regressed = _regressed_axes(axes, inputs.get("measured_latency"), base)
         if regressed is not None:
             inputs["regressed_axes"] = regressed
         # 延迟 SLO 绝对上限（objective.constraints.latency_slo）：与回归轴
         # 并列的第二道延迟门——基线本就踩线时「没涨」不等于合格
-        slo = (
-            (brief or {}).get("objective", {}).get("constraints", {}).get(
-                "latency_slo"
-            )
-            or {}
-        )
+        slo = (brief or {}).get("objective", {}).get("constraints", {}).get("latency_slo") or {}
         violations = _slo_violations(slo, inputs.get("measured_latency"))
         if violations is not None:
             inputs["slo_violations"] = violations
 
     # claims 半边（两列分记——expected_effect 是 claim 非判定）
     if tag:
-        inputs["claimed_delta_pct"] = _claimed_delta_for(
-            workspace, tag
-        )
+        inputs["claimed_delta_pct"] = _claimed_delta_for(workspace, tag)
 
     # 复原门：serve 停在非采纳面（最后一支起服过、且判定未收口）由迁移
     # 应用面算——此处只冻结「最后一支起服了什么」
@@ -1383,9 +1328,7 @@ def _slo_violations(slo: Any, measured_latency: Any) -> list[str] | None:
     return violated
 
 
-def _regressed_axes(
-    axes: Any, measured_latency: Any, run_dir: Path
-) -> list[str] | None:
+def _regressed_axes(axes: Any, measured_latency: Any, run_dir: Path) -> list[str] | None:
     """点名轴回归判读（延迟三键；基线侧同键对照）。
 
     出：回归轴列表（空＝无回归）；None＝判不了（基线侧无 latency 面——
@@ -1406,9 +1349,7 @@ def _regressed_axes(
             continue  # 未知轴：v1 边界（记档不拦人）
         now = measured_latency.get(key)
         before = baseline_latency.get(key)
-        if not isinstance(now, (int, float)) or not isinstance(
-            before, (int, float)
-        ):
+        if not isinstance(now, (int, float)) or not isinstance(before, (int, float)):
             continue
         if float(now) > float(before) * 1.05:  # 延迟涨超 5%＝回归（带宽同款保守侧）
             regressed.append(str(axis))

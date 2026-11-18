@@ -199,7 +199,8 @@ def _brief() -> dict:
 
 def test_canonical_brief_round_trips_the_contract():
     """§1 示例形态的完整 brief 过校验，且 JSON 往返后仍过——封套要跨进程
-    交接，序列化掉形态就是假合法（S1-5 收口门原文，SB2 按契约落点续钉）。"""
+    交接，序列化掉形态就是假合法（S1-5 收口门原文，SB2 按契约落点续钉）。
+    """
     brief = _brief()
     assert validate_domain_brief(brief, path=BRIEF_PATH) == []
     again = json.loads(json.dumps(brief, ensure_ascii=False))
@@ -208,7 +209,8 @@ def test_canonical_brief_round_trips_the_contract():
 
 def test_brief_top_level_vocabulary_is_closed():
     """顶层词表封闭（§4）：十五键之外加键＝契约变更，须过 schema 评审——
-    顶层各键各答一个不可合并的问题面，私加键就是私答一个问题。"""
+    顶层各键各答一个不可合并的问题面，私加键就是私答一个问题。
+    """
     brief = _brief()
     brief["private_notes"] = {"x": 1}
     errors = validate_domain_brief(brief, path=BRIEF_PATH)
@@ -217,7 +219,8 @@ def test_brief_top_level_vocabulary_is_closed():
 
 def test_every_brief_top_level_key_is_required():
     """十五键全必填：缺哪键点名哪键（缺失面不降级为警告——十段少一段，
-    委任状就答不出那个问题面）。"""
+    委任状就答不出那个问题面）。
+    """
     for key in BRIEF_TOP_LEVEL:
         brief = _brief()
         del brief[key]
@@ -236,7 +239,8 @@ def test_wrong_schema_version_is_named_as_a_vocabulary_miss():
 def test_domain_must_be_in_the_slot_vocabulary():
     """domain＝槧位词表（域注册键或 ``"kernel"``——域/KERNEL 共用本 schema，
     合并自原 slot 字段的闭合词表校验；分型只在 resource_grant，不在此
-    判）：词表外名字拒收。"""
+    判）：词表外名字拒收。
+    """
     brief = _brief()
     brief["domain"] = "not-a-real-slot"
     errors = validate_domain_brief(brief, path=BRIEF_PATH)
@@ -248,7 +252,8 @@ def test_domain_must_be_in_the_slot_vocabulary():
 
 def test_versions_are_the_four_key_single_source_snapshot():
     """版本四键单源抄送 env_versions.json（§1 十段语义 1）：缺一键点名、
-    加第五键拒收——口径漂移是归因四层缺陷的根，从源头杜绝。"""
+    加第五键拒收——口径漂移是归因四层缺陷的根，从源头杜绝。
+    """
     brief = _brief()
     del brief["identity"]["framework"]["versions"]["torch_npu"]
     errors = validate_domain_brief(brief, path=BRIEF_PATH)
@@ -263,7 +268,8 @@ def test_versions_are_the_four_key_single_source_snapshot():
 def test_hardware_is_nodes_keyed_with_flat_keys_retired():
     """v1.2④：hardware＝topology＋nodes[]（单机＝恰一项）——旧 flat 键
     （hardware.npu/hardware.cards）废弃：flat 形态点名拒、nodes 缺 host/
-    cards 逐键点名、空 nodes 拒（空集等于不知道在哪干）。"""
+    cards 逐键点名、空 nodes 拒（空集等于不知道在哪干）。
+    """
     flat = _brief()
     flat["identity"]["hardware"] = {
         "npu": "Ascend910B4",
@@ -287,7 +293,8 @@ def test_hardware_is_nodes_keyed_with_flat_keys_retired():
 def test_launch_section_is_the_reproducible_face():
     """v1.2①：launch 四键（argv 非空字符串列表/env/recipe_ref/multi_node）——
     指针之外给实物，插件不需要自己去猜怎么起服。argv 空/非字符串项/
-    multi_node 非法形态逐面拒。"""
+    multi_node 非法形态逐面拒。
+    """
     brief = _brief()
     brief["baseline_reference"]["launch"]["argv"] = []
     errors = validate_domain_brief(brief, path=BRIEF_PATH)
@@ -313,7 +320,8 @@ def test_launch_section_is_the_reproducible_face():
 
 def test_a_declared_user_goal_needs_the_verdict_triple():
     """user_goal 声明了就要给全判式（metric/op/value）——declared=true 而
-    判式残缺＝「达标线存在但不知道在哪」。"""
+    判式残缺＝「达标线存在但不知道在哪」。
+    """
     brief = _brief()
     del brief["objective"]["user_goal"]["value"]
     errors = validate_domain_brief(brief, path=BRIEF_PATH)
@@ -322,7 +330,8 @@ def test_a_declared_user_goal_needs_the_verdict_triple():
 
 def test_an_undeclared_goal_walks_maximize():
     """未声明（declared:false）走 maximize（S2e 快速通道同构）——判式缺席
-    不是错误，优化轴由 maximize 承载。"""
+    不是错误，优化轴由 maximize 承载。
+    """
     brief = _brief()
     brief["objective"]["user_goal"] = {"declared": False}
     assert validate_domain_brief(brief, path=BRIEF_PATH) == []
@@ -330,7 +339,8 @@ def test_an_undeclared_goal_walks_maximize():
 
 def test_effective_config_requires_all_four_faces():
     """起步面四面全必填（§1 十段语义 4）：flags/env/launch_recipe/code_edits
-    缺一＝把调起者做过的搜索扔给域重爬一遍。"""
+    缺一＝把调起者做过的搜索扔给域重爬一遍。
+    """
     brief = _brief()
     del brief["baseline_reference"]["effective_config"]["launch_recipe"]
     errors = validate_domain_brief(brief, path=BRIEF_PATH)
@@ -339,7 +349,8 @@ def test_effective_config_requires_all_four_faces():
 
 def test_resource_grant_is_mandatory_and_complete():
     """租借凭证恒必填（所有 agent 均为租借型）：六键全在场才合法；缺键、
-    null、非对象形态一律拒——任务书没有卡/端口/租期，agent 无从开工。"""
+    null、非对象形态一律拒——任务书没有卡/端口/租期，agent 无从开工。
+    """
     assert validate_domain_brief(_brief(), path=BRIEF_PATH) == []
 
     missing = _brief()
@@ -362,7 +373,8 @@ def test_resource_grant_is_mandatory_and_complete():
 def test_shared_evidence_is_the_closed_prior_artifacts_face():
     """五裁③：shared_evidence＝恰一键 {prior_artifacts}（上一轮 subagent
     输出的产物路径；**首轮＝空数组合法**——没有上一轮就没有先验）；加键
-    拒（先验生长面收进 schema 评审）；非字符串条目拒。"""
+    拒（先验生长面收进 schema 评审）；非字符串条目拒。
+    """
     brief = _brief()
     brief["shared_evidence"]["prior_artifacts"] = []  # 首轮合法
     assert validate_domain_brief(brief, path=BRIEF_PATH) == []
@@ -407,7 +419,8 @@ def test_latency_slo_is_a_closed_axis_vocabulary_with_positive_limits():
 
 def test_time_budget_is_a_resident_key_with_a_null_for_no_budget_wall():
     """v1.4 ``process.time_budget``：常驻键，``null``＝本 run 不设预算墙；
-    在场则三键全必填，余量允许为负（连收尾都吃紧的真实状态要能表达）。"""
+    在场则三键全必填，余量允许为负（连收尾都吃紧的真实状态要能表达）。
+    """
     missing = _brief()
     del missing["process"]["time_budget"]
     assert "time_budget" in _fields(validate_domain_brief(missing, path=BRIEF_PATH))
@@ -434,7 +447,8 @@ def test_time_budget_is_a_resident_key_with_a_null_for_no_budget_wall():
 def test_nested_structural_keys_are_closed():
     """嵌套结构键一律拒（§4 verbatim——dsl 词表门同族）：identity.model/
     process.budget/objective.constraints/hardware 节点加结构键＝契约变更。
-    这是与 S1-5「组内容忍」口径的分水岭——契约 §4 收严后的新律。"""
+    这是与 S1-5「组内容忍」口径的分水岭——契约 §4 收严后的新律。
+    """
     for mutate in (
         lambda b: b["identity"]["model"].update({"host_kernel": "6.6.0"}),
         lambda b: b["process"]["budget"].update({"wall_clock_s": 7200}),
@@ -451,11 +465,10 @@ def test_nested_structural_keys_are_closed():
 
 def test_open_value_maps_stay_open():
     """有意开放面（模块 docstring 照录）：值映射面——旗标名/轴名/量具参数名
-    加键不是契约变更（schema 不偏科）；shared_evidence 已翻封闭（上用例钉）。"""
+    加键不是契约变更（schema 不偏科）；shared_evidence 已翻封闭（上用例钉）。
+    """
     brief = _brief()
-    brief["baseline_reference"]["effective_config"]["serving_flags"][
-        "tensor-parallel-size"
-    ] = 4
+    brief["baseline_reference"]["effective_config"]["serving_flags"]["tensor-parallel-size"] = 4
     brief["baseline_reference"]["metrics"]["new_axis"] = 1.0
     brief["measurement_protocol"]["bench_protocol"]["extra_param"] = "x"
     assert validate_domain_brief(brief, path=BRIEF_PATH) == []
@@ -463,7 +476,8 @@ def test_open_value_maps_stay_open():
 
 def test_prior_state_is_a_pointer_not_content():
     """五裁①：prior_state＝null（首轮）或非空字符串（上一轮 result.json
-    路径——插件自管记忆，脊柱只转写指针不转写内容）；列表/对象/空串都拒。"""
+    路径——插件自管记忆，脊柱只转写指针不转写内容）；列表/对象/空串都拒。
+    """
     brief = _brief()
     brief["process"]["prior_state"] = ["not", "a", "pointer"]
     errors = validate_domain_brief(brief, path=BRIEF_PATH)
@@ -529,7 +543,8 @@ def _result() -> dict:
 
 def _empty_result(status: str) -> dict:
     """出：空交付形态的 result（exhausted/failed/needs_input 用——提案路径空、
-    claimed 归 null、迭代账缺席）。"""
+    claimed 归 null、迭代账缺席）。
+    """
     result = _result()
     result["status"] = status
     result["proposals"] = []
@@ -563,7 +578,8 @@ def test_result_top_level_vocabulary_is_closed():
 def test_control_faces_are_out_of_the_vocabulary():
     """五裁①：control/state_summary/requests/next_ideas 已出 v1——四动由
     脊柱状态机按产物状态自行判定（状态切换权不来自插件申报）。携带即被
-    词表门拒（误把 v1.1 形态交回来的插件会被点名，不是静默忽略）。"""
+    词表门拒（误把 v1.1 形态交回来的插件会被点名，不是静默忽略）。
+    """
     for key in ("control", "state_summary", "requests", "next_ideas"):
         result = _result()
         result[key] = {"anything": True}
@@ -574,7 +590,8 @@ def test_control_faces_are_out_of_the_vocabulary():
 def test_result_required_keys_are_named_when_missing():
     """必填键缺席逐键点名（status_detail/iteration_log/private_state 容缺席
     ——依次：人可读补充／无内部迭代账的代理没有这个概念／无私载的代理
-    没有自寄信）。"""
+    没有自寄信）。
+    """
     for key in RESULT_TOP_LEVEL:
         if key in ("status_detail", "iteration_log", "private_state"):
             continue
@@ -587,7 +604,8 @@ def test_result_required_keys_are_named_when_missing():
 def test_identity_echo_is_shape_checked_on_nodes():
     """identity_echo（v1.2④ nodes 形态——比对挂 v2 五裁⑤）：三键字符串＋
     nodes 非空（每节点 host 字符串、cards 非负整数列表）——回声残缺＝形状坏，
-    schema 层照拒；与 brief 的**比对**不在此层（字段保留、脊柱不强制拒收）。"""
+    schema 层照拒；与 brief 的**比对**不在此层（字段保留、脊柱不强制拒收）。
+    """
     for key in ("model_name", "framework_name", "framework_version", "nodes"):
         result = _result()
         del result["identity_echo"][key]
@@ -607,7 +625,8 @@ def test_identity_echo_is_shape_checked_on_nodes():
 
 def test_status_is_a_five_value_closed_vocabulary():
     """status 五态封闭（§2 表——脊柱侧分流依据）：表外值点名拒，且不合法时
-    不级联（status 是分流根，后续一致性无从谈起）。"""
+    不级联（status 是分流根，后续一致性无从谈起）。
+    """
     result = _result()
     result["status"] = "mostly_done"
     errors = validate_domain_result(result, path=RESULT_PATH)
@@ -616,7 +635,8 @@ def test_status_is_a_five_value_closed_vocabulary():
 
 def test_iteration_log_is_a_path_or_null():
     """v1.2②：iteration_log＝null 或非空字符串（产物件路径，相对工作区）——
-    容错解析在装载器（坏件记事件不拦终审），本层只钉指针形态。"""
+    容错解析在装载器（坏件记事件不拦终审），本层只钉指针形态。
+    """
     result = _result()
     result["iteration_log"] = None
     assert validate_domain_result(result, path=RESULT_PATH) == []
@@ -629,7 +649,8 @@ def test_iteration_log_is_a_path_or_null():
 def test_status_vs_proposals_delivery_discipline():
     """status×proposals 交付纪律（§2 表的 schema 面；proposals＝路径串列表）：
     completed/partial 必有提案；exhausted/failed/needs_input 必空——负结果
-    不带半成品、缺料没开工、崩了的交付不可信（还有料可交就用 partial）。"""
+    不带半成品、缺料没开工、崩了的交付不可信（还有料可交就用 partial）。
+    """
     for status in ("completed", "partial"):
         result = _result()
         result["status"] = status
@@ -652,7 +673,8 @@ def test_status_vs_proposals_delivery_discipline():
 
 def test_proposal_paths_must_be_strings():
     """五裁②路径制的 schema 半边：proposals[] 每条＝非空字符串路径（产物件
-    相对工作区）；嵌对象（v1.1 内联形态）＝逐条点名拒。"""
+    相对工作区）；嵌对象（v1.1 内联形态）＝逐条点名拒。
+    """
     result = _result()
     result["proposals"] = [{"id": "prop-001"}]  # v1.1 内联形态
     errors = validate_domain_result(result, path=RESULT_PATH)
@@ -667,7 +689,8 @@ def test_proposal_paths_must_be_strings():
 def test_claimed_summary_shapes():
     """claimed_summary（v1.2② best_round 入列）：best_round null 或 ≥1 整数
     （0/布尔/字符串拒）；best_proposal_id/claimed_vs null 或非空字符串。
-    与本次交付的关联核对挂 v2（五裁⑤——claims 是诊断列不是门）。"""
+    与本次交付的关联核对挂 v2（五裁⑤——claims 是诊断列不是门）。
+    """
     result = _result()
     result["claimed_summary"]["best_round"] = 0
     errors = validate_domain_result(result, path=RESULT_PATH)
@@ -735,14 +758,13 @@ def test_claimed_latency_gives_ttft_and_tpot_a_contract_slot():
     # 整段给成非对象＝拒
     result = _result()
     result["claimed_summary"]["claimed_latency"] = 10.9
-    assert "claimed_latency" in _fields(
-        validate_domain_result(result, path=RESULT_PATH)
-    )
+    assert "claimed_latency" in _fields(validate_domain_result(result, path=RESULT_PATH))
 
 
 def test_provenance_is_the_audit_face():
     """provenance（§2——审计面）：agent 三键/ timing 四键 / budget_exhausted
-    逐面必填——起止/墙钟/turns 是预算账本扣账依据。"""
+    逐面必填——起止/墙钟/turns 是预算账本扣账依据。
+    """
     result = _result()
     del result["provenance"]["timing"]["wall_clock_s"]
     del result["provenance"]["budget_exhausted"]
@@ -763,9 +785,6 @@ def test_flat_provenance_is_rejected():
     assert {"runtime", "wall_clock_s", "turns_used", "agent", "timing"} <= _fields(errors)
 
 
-
-
-
 # ------------------------------------------------------- §2.1 提案产物件（单支）
 
 
@@ -781,8 +800,7 @@ def _proposal() -> dict:
             "env": {},
             "files": [],
         },
-        "rationale": "decode 侧带宽瓶颈（hotspots #1 GroupedMatmul 29.93%），"
-        "批深度不足放大权重搬运占比",
+        "rationale": "decode 侧带宽瓶颈（hotspots #1 GroupedMatmul 29.93%），批深度不足放大权重搬运占比",
         "evidence_refs": ["shared_evidence.prior_artifacts[0]"],
         "expected_effect": {
             "metric": "throughput_qps",
@@ -811,7 +829,8 @@ def test_proposal_artifact_round_trips():
 def test_proposal_kind_must_match_a_non_empty_change_face():
     """kind×change 非空对齐：声明的变更面必须有内容（空 delta 不是变更）；
     config_snapshot 三面全空同样拒——完整生效面至少一面有内容。三面缺一
-    拒（apply 面不猜）。"""
+    拒（apply 面不猜）。
+    """
     proposal = _proposal()
     proposal["change"]["serving_flags"] = {}  # kind=serving_flags
     errors = validate_domain_proposal(proposal, path="p.json")
@@ -838,7 +857,8 @@ def test_proposal_kind_must_match_a_non_empty_change_face():
 def test_files_entries_need_hex64_sha256():
     """files[].sha256 十六进制 64 位（§4——防篡改门家族，防的是交付后被换件）：
     短值/大写/非字符串逐面拒；合法 hex64 过（content 缺席＝apply 面走
-    artifacts 取件，合法形态）。"""
+    artifacts 取件，合法形态）。
+    """
     for bad in ("abc123", "A" * 64, 42, None):
         proposal = _proposal()
         proposal["kind"] = "files"
@@ -860,7 +880,8 @@ def test_files_entries_need_hex64_sha256():
 
 def test_expected_effect_faces():
     """expected_effect（§2/§4）：delta_pct 数值非字符串；confidence 封闭枚举
-    high/medium/low；conditions 字符串可为空（有条件成立的提案不冤杀）。"""
+    high/medium/low；conditions 字符串可为空（有条件成立的提案不冤杀）。
+    """
     proposal = _proposal()
     proposal["expected_effect"]["delta_pct"] = "3.0"
     errors = validate_domain_proposal(proposal, path="p.json")
@@ -874,7 +895,8 @@ def test_expected_effect_faces():
 
 def test_self_tested_claims_need_protocol_and_observed():
     """internal_validation（§2——允许自证、标非权威）：self_tested=true 须给
-    protocol（跑了什么量具）与 observed（观测数落这里）——没跑过就别自称自证。"""
+    protocol（跑了什么量具）与 observed（观测数落这里）——没跑过就别自称自证。
+    """
     proposal = _proposal()
     proposal["internal_validation"] = {
         "self_tested": True,
@@ -908,7 +930,8 @@ def _write_workspace(tmp_path, artifacts: dict[str, object]) -> None:
 
 def test_loader_takes_good_artifacts_in_listed_order(tmp_path):
     """路径制装载：好支按 proposals 原序出（次序归 ordered_proposals 排），
-    相对路径锚工作区（开放点八——同容器坐标系）。"""
+    相对路径锚工作区（开放点八——同容器坐标系）。
+    """
     workspace = tmp_path / "ws"
     _write_workspace(
         workspace,
@@ -929,7 +952,8 @@ def test_loader_takes_good_artifacts_in_listed_order(tmp_path):
 
 def test_loader_rejects_one_bad_artifact_without_blocking_the_round(tmp_path):
     """五裁②核心：坏一支拒一支不拦整轮——读不出/非 JSON/验不过逐支记
-    {path, errors}，好支照常进场。"""
+    {path, errors}，好支照常进场。
+    """
     workspace = tmp_path / "ws"
     _write_workspace(
         workspace,
@@ -960,7 +984,8 @@ def test_loader_rejects_one_bad_artifact_without_blocking_the_round(tmp_path):
 
 def test_loader_enforces_cross_artifact_uniqueness(tmp_path):
     """跨支唯一性（装载层单点——五裁②）：id 重复/priority 重复＝后来者拒收
-    记账，不拦先到者；单支校验（validate_domain_proposal）不管跨支。"""
+    记账，不拦先到者；单支校验（validate_domain_proposal）不管跨支。
+    """
     proposal_a = _proposal()
     proposal_b = {**_proposal(), "priority": 2}
     assert validate_domain_proposal(proposal_b, path="b.json") == []
@@ -1006,9 +1031,7 @@ def test_loader_enforces_cross_artifact_uniqueness(tmp_path):
     result2["proposals"] = ["proposals/a.json", "proposals/dup-prio.json"]
     good2, rejected2 = load_result_proposals(workspace2, result2)
     assert [p["id"] for p in good2] == ["prop-001"]
-    assert any(
-        "priority" in e for e in rejected2[0]["errors"]
-    )
+    assert any("priority" in e for e in rejected2[0]["errors"])
 
 
 def test_loader_accepts_absolute_paths(tmp_path):
@@ -1025,7 +1048,8 @@ def test_loader_accepts_absolute_paths(tmp_path):
 
 def test_loader_rejects_non_string_entries(tmp_path):
     """proposals[] 条目非字符串（装载侧）：逐条记拒收（schema 层已点名过，
-    装载器对绕过 schema 的件同样不炸）。"""
+    装载器对绕过 schema 的件同样不炸）。
+    """
     workspace = tmp_path / "ws"
     result = _result()
     result["proposals"] = [{"id": "embedded"}, 42, None]
@@ -1041,7 +1065,8 @@ def test_loader_rejects_non_string_entries(tmp_path):
 def test_iteration_log_summarizes_the_claims(tmp_path):
     """v1.2②：正常路径——rounds 计数、claimed_sum_pct＝数值型
     claimed_e2e_delta_pct 求和（三列对照的 Σ迭代自报列）、kept_count、
-    best_round 透传。"""
+    best_round 透传。
+    """
     workspace = tmp_path / "ws"
     _write_workspace(
         workspace,
@@ -1179,7 +1204,8 @@ def test_the_slot_vocabulary_stays_declared():
     """槽位词表声明先于使用（注册/相位/brief 三面公共键控位）：五名在场——
     词表不在场，接线窗就得现造名字，接口即漂移。hyperparam 随 S4a-7 入表
     （链位同步开放，1112 档 §8.2；framework 在表内、链位仍具名拒绝）；
-    kernel 入表（P0）但不入链（它是入口/出口点，不是域链成员）。"""
+    kernel 入表（P0）但不入链（它是入口/出口点，不是域链成员）。
+    """
     assert DOMAIN_SLOT_NAMES == (
         "framework",
         "serving",
@@ -1193,7 +1219,8 @@ def test_chain_order_and_phase_names_are_pinned_together():
     """契约钉（model.py「两处词表由契约测试对账」注记的兑现面）：注册面
     链序（domains.registry）↔ 相位名映射（phases.model）同源对账——链序
     槽位逐一有相位名且可逆、序＝v1.2 §0.2 域序 serving→quant→hyperparam；
-    framework/kernel 在槽位词表内、链序外。两处词表分居两包，靠本钉锁一致。"""
+    framework/kernel 在槽位词表内、链序外。两处词表分居两包，靠本钉锁一致。
+    """
     from tuner.domains.registry import SLOT_CHAIN_ORDER
 
     assert SLOT_CHAIN_ORDER == tuple(pm.DOMAIN_PHASE_NAMES)
@@ -1209,12 +1236,13 @@ def test_chain_order_and_phase_names_are_pinned_together():
 def test_registry_orders_the_chain_and_skips_unregistered_slots():
     """登记表时代：链序缺省调按 serving→quant→hyperparam（未接入的链位跳过
     ——「按序缺省调」三裁②）。现役登记面＝kernel＋serving；hyperparam/quant
-    接入完成时各加一条 BUILTIN_AGENTS 记录（方案 §3.1）。"""
+    接入完成时各加一条 BUILTIN_AGENTS 记录（方案 §3.1）。
+    """
     from tuner.domains.registry import builtin_registry
 
     registry = builtin_registry()
-    assert registry.slots_in_order() == ("serving",)
+    assert registry.slots_in_order() == ("serving", "hyperparam")
     assert registry.entry_for("serving") is not None
     assert registry.entry_for("quant") is None, "未接入链位跳过、非错误"
-    assert registry.entry_for("hyperparam") is None, "未接入链位跳过、非错误"
+    assert registry.entry_for("hyperparam").entry == "optix-agent"
     assert registry.entry_for("kernel") is not None, "kernel 恒在场（主流程）"

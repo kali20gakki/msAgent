@@ -152,7 +152,8 @@ def outer_of(phase: str) -> str:
 
 def inner_of(phase: str) -> str | None:
     """入：``phase`` 相位名（全名）。出：其内层（内层承载相位＝全名即内层
-    名；外层直驻相位为 ``None``）。"""
+    名；外层直驻相位为 ``None``）。
+    """
     return _PHASE_LAYERS[phase][1]
 
 
@@ -183,7 +184,7 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     INIT: frozenset({PREFLIGHT, CLOSE, BLOCKED}),
     PREFLIGHT: frozenset({BASELINE, CLOSE, BLOCKED}),
     # 自环：卡被抢占时换卡重拉
-    BASELINE: frozenset({PROFILE, BASELINE, CLOSE, BLOCKED}),
+    BASELINE: frozenset({PROFILE, DOMAIN_HYPERPARAM, BASELINE, CLOSE, BLOCKED}),
     # 自环：交付件缺失时同口径重采。profile 完成＝PRELUDE 出口→KERNEL E′
     # 入口重测（首入时画像刚完成、门直接放行）
     PROFILE: frozenset({E_PRIME_REPROFILE, PROFILE, CLOSE, BLOCKED}),
@@ -279,9 +280,7 @@ STOP_REASONS: frozenset[str] = frozenset(
 )
 
 # 成功 / 正常终止 / 中止 / 失败——供报表与 outcome 判定
-SUCCESS_STOP_REASONS: frozenset[str] = frozenset(
-    {ExitReason.STOP_GOAL_REACHED, ExitReason.TARGET_REACHED}
-)
+SUCCESS_STOP_REASONS: frozenset[str] = frozenset({ExitReason.STOP_GOAL_REACHED, ExitReason.TARGET_REACHED})
 NORMAL_STOP_REASONS: frozenset[str] = frozenset(
     {
         ExitReason.STOP_NO_GAIN,
@@ -388,7 +387,8 @@ class PhaseState:
     @property
     def outer(self) -> str:
         """出：当前相位的外层（``phase`` 全名仍是唯一存储位，本属性与
-        :attr:`inner` 是其分层投影——派生兼容读写，判定面读分层走这里）。"""
+        :attr:`inner` 是其分层投影——派生兼容读写，判定面读分层走这里）。
+        """
         return _PHASE_LAYERS[self.phase][0]
 
     @property
