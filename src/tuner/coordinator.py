@@ -376,6 +376,11 @@ class Coordinator:
 
         entry = "first" if pm.outer_of(source) == pm.PRELUDE else "reloop"
         invocation_no = self._slot_invocation_count("kernel")
+        artifacts, prior_state = self._prior_slot_artifacts("kernel")
+        own_prior = self._own_prior_result("kernel")
+        own_workspace, own_result = own_prior if own_prior else (None, None)
+        if prior_state is None and own_workspace:
+            prior_state = str(Path(own_workspace) / kernel_slot.KERNEL_RESULT_NAME)
         try:
             path = kernel_slot.materialize_kernel_brief(
                 run_dir=self.run_dir,
@@ -386,6 +391,10 @@ class Coordinator:
                 entry=entry,
                 code_id=str(self._code.get("code_id") or ""),
                 time_budget=self._time_budget_table(),
+                prior_artifacts=artifacts,
+                prior_state=prior_state,
+                prior_private_state=handlers._anchor_prior_private_state(own_result, own_workspace),
+                prior_workspace=own_workspace,
             )
         except (ValueError, OSError) as exc:
             self.machine.advance(

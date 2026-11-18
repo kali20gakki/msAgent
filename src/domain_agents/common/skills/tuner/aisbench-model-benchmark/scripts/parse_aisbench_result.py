@@ -311,7 +311,7 @@ def main() -> int:
         if result["success_requests"] < result["total_requests"]:
             warnings.append("success < total：stable_stage 可能未达稳态或有请求失败")
 
-    # stable_stage 置信度：最大单请求 E2EL < Benchmark Duration / 3（e2e-perf-benchmark.md §3.1）
+    # stable_stage 置信度：最大单请求 E2EL < Benchmark Duration / 3（本技能稳态诊断启发式）
     if result.get("max_e2el_ms") is not None and result.get("benchmark_duration_ms"):
         ok = result["max_e2el_ms"] < result["benchmark_duration_ms"] / 3
         result["stable_confidence_ok"] = ok

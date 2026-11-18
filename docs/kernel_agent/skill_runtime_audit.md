@@ -1,5 +1,9 @@
 # Kernel 技能运行时接口排查
 
+> 当前补正：Kernel 显式装载 tuner-workflow-controller，agent.md R 强制执行 scripts/tuner_workflow_eval.py，以 verdict 作为继续/回退/正常停止的唯一依据；算子 stop_condition_eval.py 只控制内层。下述“独立 Kernel 不执行判定脚本”是已撤销的早期处理。
+>
+> 历史审计记录：保留当时范围与发现；历史 18 项技能、tuner:* 和混合 E2E 参考路径不代表当前装载结构。现役职责与资源路径见 [workflow.md](workflow.md)。
+
 ## 结论与范围
 
 src/domain_agents/kernel/agent-sdk.yaml 现在只注册实际角色 kernel，删除 sdk-assistant/sdk-reviewer 示例。测试夹具中的模拟角色不属于此生产配置。

@@ -521,7 +521,7 @@ def test_perf_json_parses_metric_to_stage_layout():
     """
     import sys as _sys
 
-    _sys.path.insert(0, "src/domain_agents/common/skills/tuner/vllm-operator-e2e-test/scripts")
+    _sys.path.insert(0, "src/domain_agents/common/skills/tuner/aisbench-model-benchmark/scripts")
     from parse_aisbench_result import extract_common_metric
 
     real = {
@@ -540,7 +540,7 @@ def test_perf_json_still_parses_stage_to_metric_layout():
     """阶段 -> {指标} 形态仍支持，且优先取 stable 段。"""
     import sys as _sys
 
-    _sys.path.insert(0, "src/domain_agents/common/skills/tuner/vllm-operator-e2e-test/scripts")
+    _sys.path.insert(0, "src/domain_agents/common/skills/tuner/aisbench-model-benchmark/scripts")
     from parse_aisbench_result import extract_common_metric
 
     legacy = {
@@ -558,7 +558,7 @@ def test_perf_json_normalizes_units_to_float():
     import sys as _sys
     import tempfile
 
-    _sys.path.insert(0, "src/domain_agents/common/skills/tuner/vllm-operator-e2e-test/scripts")
+    _sys.path.insert(0, "src/domain_agents/common/skills/tuner/aisbench-model-benchmark/scripts")
     from parse_aisbench_result import parse_perf_json
 
     path = Path(tempfile.mkdtemp()) / "synthetic.json"

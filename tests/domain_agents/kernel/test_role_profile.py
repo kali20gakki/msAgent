@@ -1,6 +1,7 @@
 """Role deployment checks; actual SDK loading is optional in offline environments."""
 
 import asyncio
+import ast
 import os
 import tempfile
 import unittest
@@ -12,6 +13,23 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT / "src/domain_agents/kernel/agent-sdk.yaml"
 PROMPT = ROOT / "src/domain_agents/kernel/agent.md"
+TUNER_SKILLS = {
+    "vllm-model-service", "aisbench-model-benchmark", "model-profiling-analysis",
+    "hotspot-op-attribution", "vllm-operator-e2e-test", "ascend-op-rebuild",
+    "tuning-evidence-report", "operator-accuracy-suite-generator",
+    "tuner-workflow-controller",
+    "operator-performance-suite-generator", "glue-waste-elimination", "triton-pattern-cards",
+}
+MIGRATED_SCRIPTS = {
+    "vllm-model-service": ("resolve_e2e_config.py",),
+    "aisbench-model-benchmark": (
+        "check_aisbench_env.py", "gen_aisbench_cmd.py", "parse_aisbench_result.py",
+        "compare_aisbench_predictions.py",
+    ),
+    "tuning-evidence-report": ("e2e_projection_report.py",),
+    "tuner-workflow-controller": ("tuner_workflow_eval.py",),
+    "vllm-operator-e2e-test": ("check_triton_cache.py",),
+}
 
 try:
     from domain_agents.common.agent_sdk import AgentConfig, AgentSDK
@@ -25,7 +43,7 @@ class KernelRoleTextTests(unittest.TestCase):
     def test_complete_role_and_no_secret_configuration(self):
         yaml = CONFIG.read_text(encoding="utf-8")
         prompt = PROMPT.read_text(encoding="utf-8")
-        self.assertIn('tuner:*', yaml)
+        self.assertNotIn('tuner:*', yaml)
         self.assertNotIn("KERNEL_AGENT_MODEL", yaml)
 
         for name in ("hotspot-op-attribution", "ascend-op-rebuild", "vllm-operator-e2e-test",
@@ -35,7 +53,6 @@ class KernelRoleTextTests(unittest.TestCase):
             self.assertIn(phrase, prompt)
         self.assertIn("application: []", yaml)
         self.assertIn("subagents: {}", yaml)
-        self.assertIn("`get_skill(...)`", prompt)
         self.assertIn("role-skills:<id>", prompt)
 
     def test_cannbot_server_uses_packaged_python_module(self):
@@ -52,7 +69,8 @@ class KernelRoleTextTests(unittest.TestCase):
         self.assertEqual(set(document["roles"]), {"kernel"})
         self.assertEqual(document["backend"], "claude")
         selectors = document["roles"]["kernel"]["skills"]
-        self.assertIn("tuner:*", selectors)
+        self.assertEqual({s.split(":", 1)[1] for s in selectors if s.startswith("tuner:")}, TUNER_SKILLS)
+        self.assertIn("profiler:*", selectors)
         self.assertEqual(len(set(selectors)), len(selectors))
         # 经真解析器走（package: 锚定形式由 resolve_skill_roots 展开——
         # 手工拼值是在钉实现细节而不是钉契约）
@@ -86,7 +104,8 @@ class KernelRoleSDKTests(unittest.TestCase):
         self.assertEqual(role.system_prompt, PROMPT.read_text(encoding="utf-8").strip())
         self.assertEqual(role.backend.adapter, "claude")
         self.assertEqual(role.backend.model, "validation-only-no-model-request")
-        self.assertEqual(len(role.skills), 18)
+        self.assertTrue(TUNER_SKILLS.issubset({s.id for s in role.skills}))
+        self.assertIn("tuner-workflow-controller", {s.id for s in role.skills})
         self.assertEqual(set(role.tool_policy.builtin), {"read_file", "search", "write_file", "edit_file", "shell"})
         bound = role.bind({})
         self.assertEqual(bound.subagents, {})
@@ -97,7 +116,7 @@ class KernelRoleSDKTests(unittest.TestCase):
         role = self.load()
         with tempfile.TemporaryDirectory() as tmp:
             plugins, names = materialize_skills(role.skills, Path(tmp))
-            self.assertEqual(len(names), 18)
+            self.assertEqual(set(names), {f"role-skills:{s.id}" for s in role.skills})
             self.assertIn("role-skills:vllm-operator-e2e-test", names)
             root = Path(plugins[0]["path"]) / "skills"
             for spec in role.skills:
@@ -106,15 +125,89 @@ class KernelRoleSDKTests(unittest.TestCase):
                 original = {p.relative_to(spec.path.parent) for p in spec.path.parent.rglob("*") if p.is_file()}
                 copied = {p.relative_to(target) for p in target.rglob("*") if p.is_file()}
                 self.assertEqual(original, copied)
+            # Execute from the invocation-local plugin, independent of the source paths.
+            from tuner.executors.script import ScriptRunner
+            runner = ScriptRunner(scripts_root=root, working_dir=Path(tmp))
+            for skill, scripts in MIGRATED_SCRIPTS.items():
+                for script in scripts:
+                    target = root / skill / "scripts" / script
+                    self.assertEqual(runner.locate(skill, script), target)
+                    result = runner.run(skill, script, ["--help"], env={"PYTHONUTF8": "1"})
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_tuner_wildcard_covers_the_category(self):
+    def test_complete_profiling_and_explicit_tuner_capabilities(self):
         role = self.load()
         from domain_agents.common.skills.factory import SkillFactory
         selected = {s.path.resolve() for s in role.skills}
-        expected = set((SkillFactory.get_default_skills_dir() / "tuner").glob("*/SKILL.md"))
+        expected = set((SkillFactory.get_default_skills_dir() / "profiler").glob("*/SKILL.md"))
+        expected.update(SkillFactory.get_default_skills_dir() / "tuner" / name / "SKILL.md" for name in TUNER_SKILLS)
         self.assertTrue({p.resolve() for p in expected}.issubset(selected))
         self.assertFalse((ROOT / ".tuner/agent-sdk.yaml").exists())
         self.assertFalse((ROOT / "src/domain_agents/kernel/kernel-agent-sdk.yml").exists())
+
+    def test_benchmark_modes_render_from_materialized_plugin_without_aisbench(self):
+        from tuner.executors.script import ScriptRunner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            plugins, _ = materialize_skills(self.load().skills, workspace / "plugin")
+            skills = Path(plugins[0]["path"]) / "skills"
+            runner = ScriptRunner(scripts_root=skills, working_dir=workspace)
+            model = workspace / "model"
+            model.mkdir()
+            (model / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+            dataset = skills / "aisbench-model-benchmark/assets/golden_prompts.example.jsonl"
+            for mode in ("golden", "perf", "pressure"):
+                out = workspace / mode
+                args = ["--mode", mode, "--model-name", "fixture-model", "--host", "127.0.0.1",
+                        "--port", "8123", "--seed", "17", "--work-dir", str(out)]
+                if mode == "golden":
+                    args += ["--custom-dataset-path", str(dataset), "--batch-size", "2"]
+                else:
+                    args += ["--model-path", str(model), "--num-prompts", "32", "--batch-size", "4"]
+                if mode == "pressure":
+                    args += ["--pressure-time", "90"]
+                result = runner.run("aisbench-model-benchmark", "gen_aisbench_cmd.py", args,
+                                    env={"PYTHONUTF8": "1"})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("dry-run", result.stdout)
+                rendered = (out / f"aisbench_{mode}_config.py").read_text(encoding="utf-8")
+                ast.parse(rendered)
+                self.assertIn('models[0]["host_port"] = 8123', rendered)
+                self.assertIn("seed=17", rendered)
+                if mode == "golden":
+                    self.assertIn('models[0]["batch_size"] = 2', rendered)
+
+    def test_controller_stop_runs_from_materialized_plugin_without_framework(self):
+        import json
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            plugins, _ = materialize_skills(self.load().skills, workspace / "plugin")
+            script = Path(plugins[0]["path"]) / "skills/tuner-workflow-controller/scripts/tuner_workflow_eval.py"
+            brief = {
+                "baseline_reference": {"metrics": {"throughput_qps": 100}, "noise_band_pct": 1},
+                "measurement_protocol": {"judge": {"metric": "throughput_qps", "op": ">", "value": 110}},
+                "objective": {"constraints": {}},
+            }
+            payloads = {"brief": brief, "history": [],
+                        "checkpoint": {"candidates_remaining": 0, "budget_exhausted": False}}
+            args = []
+            for name, payload in payloads.items():
+                path = workspace / f"{name}.json"
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                args += [f"--{name}", str(path)]
+            output = workspace / "decision.json"
+            result = subprocess.run([sys.executable, "-I", str(script), *args, "--output", str(output)],
+                                    capture_output=True, text=True, encoding="utf-8", cwd=workspace, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            verdict = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(verdict["action"], "stop")
+            self.assertEqual(verdict["stop_reason"], "candidates_exhausted")
+            self.assertEqual(verdict["best_round"], 0)
+            self.assertEqual(verdict, json.loads(result.stdout))
 
     def test_run_role_with_checkout_config_and_separate_workspace(self):
         calls = []
@@ -142,7 +235,7 @@ class KernelRoleSDKTests(unittest.TestCase):
             call = calls[0]
             self.assertEqual(call.workspace, workspace)
             self.assertEqual(call.system_prompt, PROMPT.read_text(encoding="utf-8").strip())
-            self.assertEqual(len(call.skills), 18)
+            self.assertEqual(len(call.skills), len(self.load().skills))
             self.assertEqual({s.path for s in call.skills}, {s.path for s in self.load().skills})
             self.assertEqual(call.backend.model, "validation-only-no-model-request")
             self.assertIn("shell", call.tool_policy.builtin)

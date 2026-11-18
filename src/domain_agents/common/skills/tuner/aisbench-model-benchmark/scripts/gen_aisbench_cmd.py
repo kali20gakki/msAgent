@@ -14,7 +14,7 @@
             （官方推荐用法，不改动 AISBench 安装目录）。
 - pressure: perf 配置 + --pressure --pressure-time <秒>，按固定时长持续轮询数据集
             发送请求，用作 E 阶段 profiler 采集窗口的稳态负载载体
-            （pressure-time = 采集窗口 + 爬坡余量，见 e2e-perf-benchmark.md §3.1）。
+            （pressure-time = 采集窗口 + 爬坡余量，见 model-profiling-analysis/SKILL.md）。
 
 口径锁定（D 与 Q 前后两轮必须逐项一致）：
 num_prompts / input_len / output_len / batch_size / request_rate /
@@ -124,7 +124,7 @@ infer = dict(
 # 阶段抛错，try/except 兜不住，无法做跨版本回退。
 GOLDEN_CONFIG_TEMPLATE = '''# 由 gen_aisbench_cmd.py 自动渲染 — 勿手改；口径变更请改生成参数后重新渲染。
 # 锁定口径: golden temperature={temperature} seed={seed} max_out_len={max_out_len}
-#           batch_size=1（golden 并发固定 1：batch 组合数值微扰会破坏逐字复现）
+#           batch_size={batch_size}（两侧固定；默认 1 降低 batch 组合数值微扰）
 from mmengine.config import read_base
 
 from ais_bench.benchmark.partitioners import NaivePartitioner
@@ -140,7 +140,7 @@ models[0]["model"] = {model_name!r}
 models[0]["host_ip"] = {host!r}
 models[0]["host_port"] = {port}
 models[0]["max_out_len"] = {max_out_len}
-models[0]["batch_size"] = 1
+models[0]["batch_size"] = {batch_size}
 models[0]["request_rate"] = {request_rate}
 # temperature 0 + 固定 seed：确定性采样，前后两轮逐请求可比。整体替换而非逐键更新，
 # 以清掉内置默认里的 top_k / top_p / repetition_penalty——它们会引入非确定性。
@@ -214,6 +214,7 @@ def render_golden_config(args: argparse.Namespace, config_path: Path) -> None:
             host=args.host,
             port=args.port,
             max_out_len=args.max_out_len,
+            batch_size=args.batch_size,
             request_rate=args.request_rate,
             temperature=args.temperature,
             seed=args.seed,
@@ -305,7 +306,7 @@ def main() -> int:
         if not Path(args.custom_dataset_path).exists():
             print(f"[ERROR] golden 数据集不存在: {args.custom_dataset_path}", file=sys.stderr)
             return 1
-        # golden 默认并发 1：batch 组合数值微扰会破坏逐字复现（见 e2e-accuracy-verify.md）
+        # golden 默认并发 1：batch 组合数值微扰会破坏逐字复现（见本技能 SKILL.md）
         if args.batch_size is None:
             args.batch_size = 1
     else:
@@ -376,7 +377,7 @@ def main() -> int:
               "用 parse_aisbench_result.py --run-dir <该目录> 归一化指标。")
     else:
         print("# pressure 负载与 /start_profile // /stop_profile 的时序配合见 "
-              "e2e-perf-benchmark.md §3.1；性能结果同样用 parse_aisbench_result.py 解析。")
+              "model-profiling-analysis/SKILL.md；性能结果同样用 parse_aisbench_result.py 解析。")
 
     if args.dry_run:
         print(f"\n# 复制以下命令手动执行，或加 --exec 自动执行（AISBench 环境问题先用 "

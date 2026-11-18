@@ -90,7 +90,7 @@ msprof-analyze -m cluster_time_summary -d ./cluster_data -o ./output/cluster_tim
 
 **核心命令模板：**
 ```bash
-# 【计算类瓶颈】调用算子对比脚本（将 <本技能目录> 替换为 get_skill 返回中的路径）
+# 【计算类瓶颈】调用算子对比脚本（<本技能目录> 为本次装载插件中此技能的目录）
 python <本技能目录>/scripts/compare_op_stats.py <集群数据根目录> <慢卡RankID> <快卡RankID> [--top N]
 
 # 【下发类瓶颈】调用 API 对比脚本

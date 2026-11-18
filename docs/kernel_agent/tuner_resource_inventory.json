@@ -1,0 +1,2290 @@
+{
+  "comparison": "normalized LF bytes; adapted is not a proof of semantic parity",
+  "summary": {
+    "identical": 271,
+    "adapted": 109,
+    "missing": 0
+  },
+  "resources": [
+    {
+      "source": "skills/profiler/ascend-cluster-compare/references/db_schema.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-cluster-compare/references/db_schema.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-cluster-compare/references/text_schema.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-cluster-compare/references/text_schema.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-cluster-compare/scripts/advanced_insights.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-cluster-compare/scripts/advanced_insights.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-cluster-compare/scripts/cluster_data_extractor.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-cluster-compare/scripts/cluster_data_extractor.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-cluster-compare/scripts/generate_cluster_md.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-cluster-compare/scripts/generate_cluster_md.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-cluster-compare/scripts/generate_cluster_report.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-cluster-compare/scripts/generate_cluster_report.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-cluster-compare/scripts/run_advanced_analysis.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-cluster-compare/scripts/run_advanced_analysis.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-cluster-compare/scripts/verify_extracted_metrics.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-cluster-compare/scripts/verify_extracted_metrics.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-cluster-compare/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-cluster-compare/SKILL.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-cluster-compare/templates/cluster_compare_report.html",
+      "target": "src/domain_agents/common/skills/profiler/ascend-cluster-compare/templates/cluster_compare_report.html",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-cluster-fast-slow-rank-detector/scripts/compare_api_stats.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-cluster-fast-slow-rank-detector/scripts/compare_api_stats.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-cluster-fast-slow-rank-detector/scripts/compare_op_stats.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-cluster-fast-slow-rank-detector/scripts/compare_op_stats.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-cluster-fast-slow-rank-detector/scripts/rank_data_finder.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-cluster-fast-slow-rank-detector/scripts/rank_data_finder.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-cluster-fast-slow-rank-detector/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-cluster-fast-slow-rank-detector/SKILL.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-communication-analysis/agents/openai.yaml",
+      "target": "src/domain_agents/common/skills/profiler/ascend-communication-analysis/agents/openai.yaml",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-communication-analysis/scripts/collect_wait_evidence.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-communication-analysis/scripts/collect_wait_evidence.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-communication-analysis/scripts/summarize.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-communication-analysis/scripts/summarize.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-communication-analysis/scripts/utils.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-communication-analysis/scripts/utils.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-communication-analysis/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-communication-analysis/SKILL.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-computation-analysis/references/failure_handbook.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-computation-analysis/references/failure_handbook.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-computation-analysis/references/fusion_rules.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-computation-analysis/references/fusion_rules.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-computation-analysis/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-computation-analysis/SKILL.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-fusion-op-replace/assets/validation_report_template.html",
+      "target": "src/domain_agents/common/skills/profiler/ascend-fusion-op-replace/assets/validation_report_template.html",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-fusion-op-replace/references/common_fusion_ops.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-fusion-op-replace/references/common_fusion_ops.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-fusion-op-replace/references/fusion_value_assessment.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-fusion-op-replace/references/fusion_value_assessment.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-fusion-op-replace/references/identification_report_format.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-fusion-op-replace/references/identification_report_format.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-fusion-op-replace/references/verification_workflow.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-fusion-op-replace/references/verification_workflow.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-fusion-op-replace/scripts/merge_jsonl.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-fusion-op-replace/scripts/merge_jsonl.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-fusion-op-replace/scripts/query_torch_npu_api.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-fusion-op-replace/scripts/query_torch_npu_api.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-fusion-op-replace/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-fusion-op-replace/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-msprof-analyze-cli/references/recipe_output_format_introduct.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-msprof-analyze-cli/references/recipe_output_format_introduct.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-msprof-analyze-cli/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-msprof-analyze-cli/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-npu-snapshot-analyzer/references/analysis_methodology.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-npu-snapshot-analyzer/references/analysis_methodology.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-npu-snapshot-analyzer/references/analysis_templates.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-npu-snapshot-analyzer/references/analysis_templates.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-npu-snapshot-analyzer/references/snapshot_schema.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-npu-snapshot-analyzer/references/snapshot_schema.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-npu-snapshot-analyzer/scripts/echarts.min.js",
+      "target": "src/domain_agents/common/skills/profiler/ascend-npu-snapshot-analyzer/scripts/echarts.min.js",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-npu-snapshot-analyzer/scripts/snapshot_analyze.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-npu-snapshot-analyzer/scripts/snapshot_analyze.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-npu-snapshot-analyzer/scripts/snapshot_queries.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-npu-snapshot-analyzer/scripts/snapshot_queries.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-npu-snapshot-analyzer/scripts/snapshot_to_db.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-npu-snapshot-analyzer/scripts/snapshot_to_db.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-npu-snapshot-analyzer/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-npu-snapshot-analyzer/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/references/analysis_methodology.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/references/analysis_methodology.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/references/compare_quickstart.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/references/compare_quickstart.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/scripts/csv_translator.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/scripts/csv_translator.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/scripts/html_generator.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/scripts/html_generator.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/scripts/main_analyzer.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/scripts/main_analyzer.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/scripts/parsers/__init__.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/scripts/parsers/__init__.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/scripts/parsers/api_compare.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/scripts/parsers/api_compare.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/scripts/parsers/common.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/scripts/parsers/common.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/scripts/parsers/communication.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/scripts/parsers/communication.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/scripts/parsers/kernel.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/scripts/parsers/kernel.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/scripts/parsers/memory.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/scripts/parsers/memory.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/scripts/parsers/module.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/scripts/parsers/module.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/scripts/parsers/operator.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/scripts/parsers/operator.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/scripts/parsers/overall_metrics.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/scripts/parsers/overall_metrics.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/scripts/run_compare.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/scripts/run_compare.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-prof-compare/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-prof-compare/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-profiler-collect-adaption/references/api_reference.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-profiler-collect-adaption/references/api_reference.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-profiler-collect-adaption/references/inference_best_practices.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-profiler-collect-adaption/references/inference_best_practices.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-profiler-collect-adaption/references/rl_best_practices.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-profiler-collect-adaption/references/rl_best_practices.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-profiler-collect-adaption/references/training_best_practices.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-profiler-collect-adaption/references/training_best_practices.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-profiler-collect-adaption/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-profiler-collect-adaption/SKILL.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-profiler-data-validation/scripts/offline_parse_mindspore.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-profiler-data-validation/scripts/offline_parse_mindspore.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-profiler-data-validation/scripts/offline_parse_pytorch.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-profiler-data-validation/scripts/offline_parse_pytorch.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-profiler-data-validation/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-profiler-data-validation/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-profiler-db-explorer/references/profiler_db_data_format.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-profiler-db-explorer/references/profiler_db_data_format.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-profiler-db-explorer/scripts/get_schema.py",
+      "target": "src/domain_agents/common/skills/profiler/ascend-profiler-db-explorer/scripts/get_schema.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-profiler-db-explorer/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-profiler-db-explorer/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/ascend-schedule-analysis/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/ascend-schedule-analysis/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/memory-analysis/assets/collection_template.py",
+      "target": "src/domain_agents/common/skills/profiler/memory-analysis/assets/collection_template.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/memory-analysis/references/hccl_memory_detail.md",
+      "target": "src/domain_agents/common/skills/profiler/memory-analysis/references/hccl_memory_detail.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/memory-analysis/references/leak_diagnosis_guide.md",
+      "target": "src/domain_agents/common/skills/profiler/memory-analysis/references/leak_diagnosis_guide.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/memory-analysis/references/msmemscope_data.md",
+      "target": "src/domain_agents/common/skills/profiler/memory-analysis/references/msmemscope_data.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/memory-analysis/references/msmemscope_usage.md",
+      "target": "src/domain_agents/common/skills/profiler/memory-analysis/references/msmemscope_usage.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/memory-analysis/references/oom_diagnosis_guide.md",
+      "target": "src/domain_agents/common/skills/profiler/memory-analysis/references/oom_diagnosis_guide.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/memory-analysis/references/pta_memory_management.md",
+      "target": "src/domain_agents/common/skills/profiler/memory-analysis/references/pta_memory_management.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/memory-analysis/references/vllm_ascend_memory_management.md",
+      "target": "src/domain_agents/common/skills/profiler/memory-analysis/references/vllm_ascend_memory_management.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/memory-analysis/scripts/aggregate_dump.py",
+      "target": "src/domain_agents/common/skills/profiler/memory-analysis/scripts/aggregate_dump.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/memory-analysis/scripts/convert_dump.py",
+      "target": "src/domain_agents/common/skills/profiler/memory-analysis/scripts/convert_dump.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/memory-analysis/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/memory-analysis/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/assets/architecture-overview.mmd",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/assets/architecture-overview.mmd",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/assets/component-class-diagram.mmd",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/assets/component-class-diagram.mmd",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/assets/data-flow-diagram.mmd",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/assets/data-flow-diagram.mmd",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/assets/use-case-diagram.mmd",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/assets/use-case-diagram.mmd",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/docs/agent-workflow.md",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/docs/agent-workflow.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/docs/architecture.md",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/docs/architecture.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/docs/binding-rollback-design.md",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/docs/binding-rollback-design.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/docs/collector-design.md",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/docs/collector-design.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/docs/diagnosis-rules.md",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/docs/diagnosis-rules.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/docs/html-report-design.md",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/docs/html-report-design.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/docs/question-flow.md",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/docs/question-flow.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/docs/snapshot-schema.md",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/docs/snapshot-schema.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/README.md",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/README.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/__init__.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/__init__.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/cli.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/cli.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/collect.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/collect.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/collectors/__init__.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/collectors/__init__.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/collectors/availability.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/collectors/availability.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/collectors/key_processes.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/collectors/key_processes.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/collectors/linux_cgroup.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/collectors/linux_cgroup.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/collectors/linux_cpu.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/collectors/linux_cpu.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/collectors/linux_proc.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/collectors/linux_proc.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/collectors/npu_topology.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/collectors/npu_topology.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/collectors/runtime_env.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/collectors/runtime_env.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/collectors/runtime_sample.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/collectors/runtime_sample.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/collectors/sanitize.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/collectors/sanitize.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/cpulist.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/cpulist.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/diagnose.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/diagnose.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/executors/__init__.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/executors/__init__.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/executors/base.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/executors/base.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/executors/dry_run.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/executors/dry_run.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/executors/internal_script.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/executors/internal_script.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/executors/taskset.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/executors/taskset.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/planner.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/planner.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/process_discovery.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/process_discovery.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/report.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/report.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/script_utils.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/script_utils.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/snapshot.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/snapshot.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/topology_collect.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/topology_collect.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/scripts/topology_view.py",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/scripts/topology_view.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/mindstudio-cpu-binding/templates/report-template.md",
+      "target": "src/domain_agents/common/skills/profiler/mindstudio-cpu-binding/templates/report-template.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/references/breakdown-schema.md",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/references/breakdown-schema.md",
+      "status": "adapted",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/references/check-rules.md",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/references/check-rules.md",
+      "status": "adapted",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/references/db-usage.md",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/references/db-usage.md",
+      "status": "identical",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/references/frameworks/README.md",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/references/frameworks/README.md",
+      "status": "adapted",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/references/frameworks/verl.md",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/references/frameworks/verl.md",
+      "status": "adapted",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/references/frameworks/vllm-instrumentation.md",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/references/frameworks/vllm-instrumentation.md",
+      "status": "adapted",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/references/frameworks/vllm-profiler-data.md",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/references/frameworks/vllm-profiler-data.md",
+      "status": "adapted",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/references/frameworks/vllm.md",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/references/frameworks/vllm.md",
+      "status": "adapted",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/references/report-template.md",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/references/report-template.md",
+      "status": "adapted",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/references/scenario-taxonomy.md",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/references/scenario-taxonomy.md",
+      "status": "adapted",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/resources/scenarios/inference/sglang.json",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/resources/scenarios/inference/sglang.json",
+      "status": "identical",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/resources/scenarios/inference/vllm.json",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/resources/scenarios/inference/vllm.json",
+      "status": "identical",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/resources/scenarios/rl/slime.json",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/resources/scenarios/rl/slime.json",
+      "status": "identical",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/resources/scenarios/rl/verl.json",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/resources/scenarios/rl/verl.json",
+      "status": "identical",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/resources/scenarios/training/fsdp.json",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/resources/scenarios/training/fsdp.json",
+      "status": "identical",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/resources/scenarios/training/megatron.json",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/resources/scenarios/training/megatron.json",
+      "status": "identical",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/resources/scenarios/training/mindspeed.json",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/resources/scenarios/training/mindspeed.json",
+      "status": "identical",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/scripts/compare_runs.py",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/scripts/compare_runs.py",
+      "status": "adapted",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/scripts/db_query.py",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/scripts/db_query.py",
+      "status": "identical",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/scripts/decompose.py",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/scripts/decompose.py",
+      "status": "adapted",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/msagent-profiler-breakdown/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/model-profiler-breakdown/SKILL.md",
+      "status": "adapted",
+      "note": "renamed self-contained skill"
+    },
+    {
+      "source": "skills/profiler/op-mfu-calculator/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/op-mfu-calculator/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/op-mfu-profiler/references/collection_template.md",
+      "target": "src/domain_agents/common/skills/profiler/op-mfu-profiler/references/collection_template.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/op-mfu-profiler/references/flops_formula_extension.md",
+      "target": "src/domain_agents/common/skills/profiler/op-mfu-profiler/references/flops_formula_extension.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/op-mfu-profiler/references/output_fields.md",
+      "target": "src/domain_agents/common/skills/profiler/op-mfu-profiler/references/output_fields.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/profiler/op-mfu-profiler/SKILL.md",
+      "target": "src/domain_agents/common/skills/profiler/op-mfu-profiler/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msdebug-basic-usage/evals/evals.json",
+      "target": "src/domain_agents/kernel/skills/operator/msdebug-basic-usage/evals/evals.json",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msdebug-basic-usage/references/official_workflow.md",
+      "target": "src/domain_agents/kernel/skills/operator/msdebug-basic-usage/references/official_workflow.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msdebug-basic-usage/references/sample_coredump/add.asc",
+      "target": "src/domain_agents/kernel/skills/operator/msdebug-basic-usage/references/sample_coredump/add.asc",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msdebug-basic-usage/references/sample_coredump/CMakeLists.txt",
+      "target": "src/domain_agents/kernel/skills/operator/msdebug-basic-usage/references/sample_coredump/CMakeLists.txt",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msdebug-basic-usage/references/sample_coredump/data_utils.h",
+      "target": "src/domain_agents/kernel/skills/operator/msdebug-basic-usage/references/sample_coredump/data_utils.h",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msdebug-basic-usage/references/sample_coredump/README.md",
+      "target": "src/domain_agents/kernel/skills/operator/msdebug-basic-usage/references/sample_coredump/README.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msdebug-basic-usage/references/sample_coredump/scripts/gen_data.py",
+      "target": "src/domain_agents/kernel/skills/operator/msdebug-basic-usage/references/sample_coredump/scripts/gen_data.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msdebug-basic-usage/references/sample_coredump/scripts/verify_result.py",
+      "target": "src/domain_agents/kernel/skills/operator/msdebug-basic-usage/references/sample_coredump/scripts/verify_result.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msdebug-basic-usage/references/sample_debug/CMakeLists.txt",
+      "target": "src/domain_agents/kernel/skills/operator/msdebug-basic-usage/references/sample_debug/CMakeLists.txt",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msdebug-basic-usage/references/sample_debug/debug.asc",
+      "target": "src/domain_agents/kernel/skills/operator/msdebug-basic-usage/references/sample_debug/debug.asc",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msdebug-basic-usage/references/sample_debug/README.md",
+      "target": "src/domain_agents/kernel/skills/operator/msdebug-basic-usage/references/sample_debug/README.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msdebug-basic-usage/SKILL.md",
+      "target": "src/domain_agents/kernel/skills/operator/msdebug-basic-usage/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msot-msopprof-operator-profiler/experiences/simulator-needs-sim-build.md",
+      "target": "src/domain_agents/kernel/skills/operator/msot-msopprof-operator-profiler/experiences/simulator-needs-sim-build.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msot-msopprof-operator-profiler/references/device-tuning-guide.md",
+      "target": "src/domain_agents/kernel/skills/operator/msot-msopprof-operator-profiler/references/device-tuning-guide.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msot-msopprof-operator-profiler/references/simulator-tuning-guide.md",
+      "target": "src/domain_agents/kernel/skills/operator/msot-msopprof-operator-profiler/references/simulator-tuning-guide.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/msot-msopprof-operator-profiler/SKILL.md",
+      "target": "src/domain_agents/kernel/skills/operator/msot-msopprof-operator-profiler/SKILL.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/evals/evals.json",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/evals/evals.json",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/references/alarms.md",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/references/alarms.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/references/official_workflow.md",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/references/official_workflow.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/references/sample_initcheck/CMakeLists.txt",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/references/sample_initcheck/CMakeLists.txt",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/references/sample_initcheck/initcheck.asc",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/references/sample_initcheck/initcheck.asc",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/references/sample_initcheck/README.md",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/references/sample_initcheck/README.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/references/sample_memcheck/CMakeLists.txt",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/references/sample_memcheck/CMakeLists.txt",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/references/sample_memcheck/memcheck.asc",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/references/sample_memcheck/memcheck.asc",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/references/sample_memcheck/README.md",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/references/sample_memcheck/README.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/references/sample_racecheck/CMakeLists.txt",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/references/sample_racecheck/CMakeLists.txt",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/references/sample_racecheck/racecheck.asc",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/references/sample_racecheck/racecheck.asc",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/references/sample_racecheck/README.md",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/references/sample_racecheck/README.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/references/sample_synccheck/CMakeLists.txt",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/references/sample_synccheck/CMakeLists.txt",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/references/sample_synccheck/README.md",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/references/sample_synccheck/README.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/references/sample_synccheck/synccheck.asc",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/references/sample_synccheck/synccheck.asc",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/scripts/parse_mssanitizer_report.py",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/scripts/parse_mssanitizer_report.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/scripts/run_mssanitizer.py",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/scripts/run_mssanitizer.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mssanitizer-basic-usage/SKILL.md",
+      "target": "src/domain_agents/kernel/skills/operator/mssanitizer-basic-usage/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mstx-report-soft-sync/references/recognition-examples.md",
+      "target": "src/domain_agents/kernel/skills/operator/mstx-report-soft-sync/references/recognition-examples.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mstx-report-soft-sync/references/sanitizer-interface.md",
+      "target": "src/domain_agents/kernel/skills/operator/mstx-report-soft-sync/references/sanitizer-interface.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/mstx-report-soft-sync/SKILL.md",
+      "target": "src/domain_agents/kernel/skills/operator/mstx-report-soft-sync/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/evals/evals.json",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/evals/evals.json",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/case-routing.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/case-routing.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_allgathermm_scalar_align.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_allgathermm_scalar_align.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_cann_samples_perf_story.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_cann_samples_perf_story.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_cgdr_vf_inverse.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_cgdr_vf_inverse.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_conv3ddx_tque_tbuf.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_conv3ddx_tque_tbuf.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_layernorm_areg.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_layernorm_areg.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_logit_a5_microapi.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_logit_a5_microapi.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_matmul_case_18x.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_matmul_case_18x.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_matmul_full_load_wiki.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_matmul_full_load_wiki.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_matmul_vcv_wiki.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_matmul_vcv_wiki.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_mc2_fusion.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_mc2_fusion.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_mhc_24x.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_mhc_24x.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_msopprof_add_block_imbalance.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_msopprof_add_block_imbalance.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_quantize_a2_micro_opt.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_quantize_a2_micro_opt.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_rotate_quant_blaze.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_rotate_quant_blaze.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_tiling_l2_official.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/ascendc/pr_ascendc_tiling_l2_official.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/catlass/pr_catlass_baseline.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/catlass/pr_catlass_baseline.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/catlass/pr_catlass_fixpipe_dualdst.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/catlass/pr_catlass_fixpipe_dualdst.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/catlass/pr_catlass_grouped_matmul_tiling.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/catlass/pr_catlass_grouped_matmul_tiling.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/catlass/pr_catlass_mstuner_3p8x.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/catlass/pr_catlass_mstuner_3p8x.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/catlass/pr_catlass_swizzle_balance.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/catlass/pr_catlass_swizzle_balance.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/pypto/pr_pypto_gqa_decode_vector_merge.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/pypto/pr_pypto_gqa_decode_vector_merge.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/pypto/pr_pypto_l2_hit_layout_s13.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/pypto/pr_pypto_l2_hit_layout_s13.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/pypto/pr_pypto_per_matmul_tile_shapes.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/pypto/pr_pypto_per_matmul_tile_shapes.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/pypto/pr_pypto_small_shape_matmul.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/pypto/pr_pypto_small_shape_matmul.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/pypto/pr_pypto_weight_none_cacheable.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/pypto/pr_pypto_weight_none_cacheable.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/shmem/pr_shmem_alltoallv_mr152.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/shmem/pr_shmem_alltoallv_mr152.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/shmem/pr_shmem_reduce_scatter_serial.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/shmem/pr_shmem_reduce_scatter_serial.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/tilelang/pr_tilelang_benchmark_vs_ascendc.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/tilelang/pr_tilelang_benchmark_vs_ascendc.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/tilelang/pr_tilelang_compiler_prs.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/tilelang/pr_tilelang_compiler_prs.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/tilelang/pr_tilelang_fa_pr698.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/tilelang/pr_tilelang_fa_pr698.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/tilelang/pr_tilelang_gqa_bwd_pr1494.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/tilelang/pr_tilelang_gqa_bwd_pr1494.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/tilelang/pr_tilelang_persistent_mqa_decode.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/tilelang/pr_tilelang_persistent_mqa_decode.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/tilelang/pr_tilelang_sfa_pr665.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/tilelang/pr_tilelang_sfa_pr665.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/triton/pr_triton_atomic_simd_24x.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/triton/pr_triton_atomic_simd_24x.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/triton/pr_triton_autotune_background.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/triton/pr_triton_autotune_background.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/triton/pr_triton_constexpr_recompile.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/triton/pr_triton_constexpr_recompile.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/cases/triton/pr_triton_lgamma_simt.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/cases/triton/pr_triton_lgamma_simt.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/compile/compile-ascendc.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/compile/compile-ascendc.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/compile/compile-catlass.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/compile/compile-catlass.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/compile/compile-pypto.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/compile/compile-pypto.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/compile/compile-shmem.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/compile/compile-shmem.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/compile/compile-tilelang.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/compile/compile-tilelang.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/compile/compile-triton.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/compile/compile-triton.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/diagnose/diagnose-l2-cache.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/diagnose/diagnose-l2-cache.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/diagnose/diagnose-occupancy.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/diagnose/diagnose-occupancy.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/diagnose/diagnose-pipeline.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/diagnose/diagnose-pipeline.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/diagnose/diagnose-roofline.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/diagnose/diagnose-roofline.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/optimize/optimize-api-usage.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/optimize/optimize-api-usage.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/optimize/optimize-ascendc-regbase-vf.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/optimize/optimize-ascendc-regbase-vf.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/optimize/optimize-ascendc-tiling.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/optimize/optimize-ascendc-tiling.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/optimize/optimize-catlass.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/optimize/optimize-catlass.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/optimize/optimize-data-copy.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/optimize/optimize-data-copy.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/optimize/optimize-index.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/optimize/optimize-index.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/optimize/optimize-memory-hierarchy.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/optimize/optimize-memory-hierarchy.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/optimize/optimize-pipeline.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/optimize/optimize-pipeline.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/optimize/optimize-pypto.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/optimize/optimize-pypto.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/optimize/optimize-shmem.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/optimize/optimize-shmem.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/optimize/optimize-tilelang.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/optimize/optimize-tilelang.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/optimize/optimize-triton.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/optimize/optimize-triton.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/profile/benchmark-harness.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/profile/benchmark-harness.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/profile/profile-msopprof.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/profile/profile-msopprof.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/references/troubleshooting.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/references/troubleshooting.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/scripts/bound_analyzer.py",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/scripts/bound_analyzer.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/scripts/delta_report.py",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/scripts/delta_report.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/scripts/env_check.sh",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/scripts/env_check.sh",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/scripts/result_saver.py",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/scripts/result_saver.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/operator/ops-performance-tuning/SKILL.md",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/SKILL.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/ascend-op-rebuild/references/cann-ops.md",
+      "target": "src/domain_agents/common/skills/tuner/ascend-op-rebuild/references/cann-ops.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/ascend-op-rebuild/references/troubleshooting.md",
+      "target": "src/domain_agents/common/skills/tuner/ascend-op-rebuild/references/troubleshooting.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/ascend-op-rebuild/references/vllm-ascend-csrc.md",
+      "target": "src/domain_agents/common/skills/tuner/ascend-op-rebuild/references/vllm-ascend-csrc.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/ascend-op-rebuild/scripts/resolve_cann_version.py",
+      "target": "src/domain_agents/common/skills/tuner/ascend-op-rebuild/scripts/resolve_cann_version.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/ascend-op-rebuild/SKILL.md",
+      "target": "src/domain_agents/common/skills/tuner/ascend-op-rebuild/SKILL.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/glue-waste-elimination/evals/evals.json",
+      "target": "src/domain_agents/common/skills/tuner/glue-waste-elimination/evals/evals.json",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/glue-waste-elimination/references/cases/gdn-fused-decode-prep.md",
+      "target": "src/domain_agents/common/skills/tuner/glue-waste-elimination/references/cases/gdn-fused-decode-prep.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/glue-waste-elimination/SKILL.md",
+      "target": "src/domain_agents/common/skills/tuner/glue-waste-elimination/SKILL.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/hotspot-op-attribution/SKILL.md",
+      "target": "src/domain_agents/common/skills/tuner/hotspot-op-attribution/SKILL.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/operator-accuracy-suite-generator/references/audit-verification-chain.md",
+      "target": "src/domain_agents/common/skills/tuner/operator-accuracy-suite-generator/references/audit-verification-chain.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/operator-accuracy-suite-generator/references/bad-case-checklist.md",
+      "target": "src/domain_agents/common/skills/tuner/operator-accuracy-suite-generator/references/bad-case-checklist.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/operator-accuracy-suite-generator/references/op_test_dimensions.md",
+      "target": "src/domain_agents/common/skills/tuner/operator-accuracy-suite-generator/references/op_test_dimensions.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/operator-accuracy-suite-generator/scripts/accuracy_report.py",
+      "target": "src/domain_agents/common/skills/tuner/operator-accuracy-suite-generator/scripts/accuracy_report.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/operator-accuracy-suite-generator/scripts/gen_test_suite.py",
+      "target": "src/domain_agents/common/skills/tuner/operator-accuracy-suite-generator/scripts/gen_test_suite.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/operator-accuracy-suite-generator/scripts/run_accuracy_suite.py",
+      "target": "src/domain_agents/common/skills/tuner/operator-accuracy-suite-generator/scripts/run_accuracy_suite.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/operator-accuracy-suite-generator/SKILL.md",
+      "target": "src/domain_agents/common/skills/tuner/operator-accuracy-suite-generator/SKILL.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/operator-performance-suite-generator/references/perf-shape-grid.md",
+      "target": "src/domain_agents/common/skills/tuner/operator-performance-suite-generator/references/perf-shape-grid.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/operator-performance-suite-generator/references/roofline-bound.md",
+      "target": "src/domain_agents/common/skills/tuner/operator-performance-suite-generator/references/roofline-bound.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/operator-performance-suite-generator/scripts/gen_benchmark_harness.py",
+      "target": "src/domain_agents/common/skills/tuner/operator-performance-suite-generator/scripts/gen_benchmark_harness.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/operator-performance-suite-generator/scripts/gen_perf_grid.py",
+      "target": "src/domain_agents/common/skills/tuner/operator-performance-suite-generator/scripts/gen_perf_grid.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/operator-performance-suite-generator/scripts/perf_report.py",
+      "target": "src/domain_agents/common/skills/tuner/operator-performance-suite-generator/scripts/perf_report.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/operator-performance-suite-generator/SKILL.md",
+      "target": "src/domain_agents/common/skills/tuner/operator-performance-suite-generator/SKILL.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/pattern_index.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/pattern_index.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/a5-force-simt-only-discrete-access.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/a5-force-simt-only-discrete-access.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/accumulator-layout-alignment.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/accumulator-layout-alignment.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/algebraic-optimization.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/algebraic-optimization.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/attention-cv-pipeline.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/attention-cv-pipeline.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/autotune.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/autotune.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/block-pointer-dimensionality.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/block-pointer-dimensionality.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/cache_use.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/cache_use.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/classic-matmul.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/classic-matmul.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/compile_hint.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/compile_hint.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/diagonal.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/diagonal.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/discrete_memory_access.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/discrete_memory_access.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/effective-extent-tiling.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/effective-extent-tiling.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/exact-tile-no-boundary-fast-path.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/exact-tile-no-boundary-fast-path.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/flat-index-decode-tiling.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/flat-index-decode-tiling.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/gather-load.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/gather-load.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/grid-flatten-and-ub-buffering.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/grid-flatten-and-ub-buffering.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/kernel-to-host-offload.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/kernel-to-host-offload.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/layout-materialization-elision.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/layout-materialization-elision.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/layout-store-and-block-pointers.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/layout-store-and-block-pointers.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/loop-invariant-hoisting.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/loop-invariant-hoisting.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/merge-adjacent-stores.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/merge-adjacent-stores.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/padded_row_col_copy.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/padded_row_col_copy.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/parallel.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/parallel.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/pooling-clip-window-closed-divisor.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/pooling-clip-window-closed-divisor.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/pooling-inner-w-slab-gather.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/pooling-inner-w-slab-gather.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/program-multiple-rows.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/program-multiple-rows.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/reduce-avoid-transpose-copy.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/reduce-avoid-transpose-copy.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/remove-implicit-transpose.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/remove-implicit-transpose.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/reorder-load.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/reorder-load.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/scalar-latency-traps.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/scalar-latency-traps.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/scalar-vector-simulation-signal.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/scalar-vector-simulation-signal.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/scatter-store-to-contiguous-store.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/scatter-store-to-contiguous-store.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/shift-2d-mask-to-1d-index-stream.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/shift-2d-mask-to-1d-index-stream.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/slice_coalesce.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/slice_coalesce.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/slice_intermediate.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/slice_intermediate.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/software-pipeline-dependency-profiling.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/software-pipeline-dependency-profiling.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/software-pipeline.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/software-pipeline.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/static-range-to-range.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/static-range-to-range.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/stencil-resize-gm-to-ub-staging.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/stencil-resize-gm-to-ub-staging.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/tiling.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/tiling.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns/vec-cmp.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns/vec-cmp.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns-extended/autotune.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns-extended/autotune.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns-extended/block_size_scaling.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns-extended/block_size_scaling.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns-extended/chained-matmul-buffer-dtype.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns-extended/chained-matmul-buffer-dtype.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns-extended/cube-mte3-decoupling.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns-extended/cube-mte3-decoupling.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns-extended/cv-fusion-pingpong.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns-extended/cv-fusion-pingpong.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns-extended/cv-fusion-tiling.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns-extended/cv-fusion-tiling.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns-extended/cv-fusion.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns-extended/cv-fusion.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns-extended/device-side-gather.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns-extended/device-side-gather.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns-extended/flash-attention-optimization.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns-extended/flash-attention-optimization.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns-extended/host-tensor-concat.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns-extended/host-tensor-concat.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns-extended/IR_triton.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns-extended/IR_triton.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns-extended/latency-bound-tile-merge.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns-extended/latency-bound-tile-merge.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns-extended/mla-paged-attention-optimization.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns-extended/mla-paged-attention-optimization.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns-extended/preinitialized-output-optimization.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns-extended/preinitialized-output-optimization.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/patterns-extended/workspace-decoupling.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/patterns-extended/workspace-decoupling.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/symptom_index.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/symptom_index.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/symptoms/high-scalar-overhead.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/symptoms/high-scalar-overhead.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/symptoms/high-transfer-pressure.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/symptoms/high-transfer-pressure.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/symptoms/poor-locality.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/symptoms/poor-locality.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/references/symptoms/weak-pipeline-overlap.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/references/symptoms/weak-pipeline-overlap.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/triton-pattern-cards/SKILL.md",
+      "target": "src/domain_agents/common/skills/tuner/triton-pattern-cards/SKILL.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/tuner-workflow-controller/scripts/stop_condition_eval.py",
+      "target": "src/domain_agents/kernel/skills/operator/ops-performance-tuning/scripts/stop_condition_eval.py",
+      "status": "adapted",
+      "note": "shared operator evaluator; model evaluator separately replaced"
+    },
+    {
+      "source": "skills/tuner/tuner-workflow-controller/scripts/tuner_workflow_eval.py",
+      "target": "src/domain_agents/common/skills/tuner/tuner-workflow-controller/scripts/tuner_workflow_eval.py",
+      "status": "adapted",
+      "note": "Kernel uses --brief/--history/--checkpoint; --root artifact compatibility delegates lazily to legacy_artifact_eval.py"
+    },
+    {
+      "source": "skills/tuner/tuner-workflow-controller/SKILL.md",
+      "target": "src/domain_agents/common/skills/tuner/tuner-workflow-controller/SKILL.md",
+      "status": "adapted",
+      "note": "Active model-loop verdict contract; explicit Kernel selector and mandatory script invocation"
+    },
+    {
+      "source": "skills/tuner/vllm-operator-e2e-test/assets/e2e_config.example.yaml",
+      "target": "src/domain_agents/common/skills/tuner/vllm-model-service/assets/e2e_config.example.yaml",
+      "status": "adapted",
+      "note": "split by responsibility"
+    },
+    {
+      "source": "skills/tuner/vllm-operator-e2e-test/assets/golden_prompts.example.jsonl",
+      "target": "src/domain_agents/common/skills/tuner/aisbench-model-benchmark/assets/golden_prompts.example.jsonl",
+      "status": "identical",
+      "note": "split by responsibility"
+    },
+    {
+      "source": "skills/tuner/vllm-operator-e2e-test/references/aisbench-env-setup.md",
+      "target": "src/domain_agents/common/skills/tuner/aisbench-model-benchmark/references/aisbench-env-setup.md",
+      "status": "adapted",
+      "note": "split by responsibility"
+    },
+    {
+      "source": "skills/tuner/vllm-operator-e2e-test/references/e2e-accuracy-verify.md",
+      "target": "src/domain_agents/common/skills/tuner/aisbench-model-benchmark/SKILL.md",
+      "status": "adapted",
+      "note": "operating guidance consolidated; obsolete reference removed"
+    },
+    {
+      "source": "skills/tuner/vllm-operator-e2e-test/references/e2e-perf-benchmark.md",
+      "target": "src/domain_agents/common/skills/tuner/aisbench-model-benchmark/SKILL.md",
+      "status": "adapted",
+      "note": "operating guidance consolidated; obsolete reference removed"
+    },
+    {
+      "source": "skills/tuner/vllm-operator-e2e-test/references/triton-redeploy-vllm.md",
+      "target": "src/domain_agents/common/skills/tuner/vllm-operator-e2e-test/references/triton-redeploy-vllm.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/vllm-operator-e2e-test/scripts/check_aisbench_env.py",
+      "target": "src/domain_agents/common/skills/tuner/aisbench-model-benchmark/scripts/check_aisbench_env.py",
+      "status": "adapted",
+      "note": "split by responsibility"
+    },
+    {
+      "source": "skills/tuner/vllm-operator-e2e-test/scripts/check_triton_cache.py",
+      "target": "src/domain_agents/common/skills/tuner/vllm-operator-e2e-test/scripts/check_triton_cache.py",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/tuner/vllm-operator-e2e-test/scripts/compare_aisbench_predictions.py",
+      "target": "src/domain_agents/common/skills/tuner/aisbench-model-benchmark/scripts/compare_aisbench_predictions.py",
+      "status": "adapted",
+      "note": "split by responsibility"
+    },
+    {
+      "source": "skills/tuner/vllm-operator-e2e-test/scripts/e2e_projection_report.py",
+      "target": "src/domain_agents/common/skills/tuner/tuning-evidence-report/scripts/e2e_projection_report.py",
+      "status": "adapted",
+      "note": "split by responsibility"
+    },
+    {
+      "source": "skills/tuner/vllm-operator-e2e-test/scripts/gen_aisbench_cmd.py",
+      "target": "src/domain_agents/common/skills/tuner/aisbench-model-benchmark/scripts/gen_aisbench_cmd.py",
+      "status": "adapted",
+      "note": "split by responsibility"
+    },
+    {
+      "source": "skills/tuner/vllm-operator-e2e-test/scripts/parse_aisbench_result.py",
+      "target": "src/domain_agents/common/skills/tuner/aisbench-model-benchmark/scripts/parse_aisbench_result.py",
+      "status": "adapted",
+      "note": "split by responsibility"
+    },
+    {
+      "source": "skills/tuner/vllm-operator-e2e-test/scripts/resolve_e2e_config.py",
+      "target": "src/domain_agents/common/skills/tuner/vllm-model-service/scripts/resolve_e2e_config.py",
+      "status": "adapted",
+      "note": "split by responsibility"
+    },
+    {
+      "source": "skills/tuner/vllm-operator-e2e-test/SKILL.md",
+      "target": "src/domain_agents/common/skills/tuner/vllm-operator-e2e-test/SKILL.md",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/assets/multi_card_report_template.md",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/assets/multi_card_report_template.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/assets/report_template.md",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/assets/report_template.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/assets/summary_report_template.md",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/assets/summary_report_template.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/assets/verify_report_template.md",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/assets/verify_report_template.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/references/aux_info.md",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/references/aux_info.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/references/constraints.md",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/references/constraints.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/references/multi_card_rules.md",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/references/multi_card_rules.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/references/operator_types.md",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/references/operator_types.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/references/thresholds.md",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/references/thresholds.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/references/verify_op.md",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/references/verify_op.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/scripts/_common.py",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/scripts/_common.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/scripts/_data_io.py",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/scripts/_data_io.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/scripts/_noise_filter.py",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/scripts/_noise_filter.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/scripts/_pooling.py",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/scripts/_pooling.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/scripts/_propagation.py",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/scripts/_propagation.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/scripts/_verify_core.py",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/scripts/_verify_core.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/scripts/_verify_engine.py",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/scripts/_verify_engine.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/scripts/analyze_stat.py",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/scripts/analyze_stat.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/scripts/cascade_threshold.py",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/scripts/cascade_threshold.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/scripts/verify_op.py",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/scripts/verify_op.py",
+      "status": "adapted",
+      "note": ""
+    },
+    {
+      "source": "skills/accuracy/compare-result-analyzer/SKILL.md",
+      "target": "src/domain_agents/common/skills/accuracy/compare-result-analyzer/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/benchmark/run-aisbench-evaluation/references/benchmarks.md",
+      "target": "src/domain_agents/common/skills/benchmark/run-aisbench-evaluation/references/benchmarks.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/benchmark/run-aisbench-evaluation/references/prompt-examples.md",
+      "target": "src/domain_agents/common/skills/benchmark/run-aisbench-evaluation/references/prompt-examples.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/benchmark/run-aisbench-evaluation/SKILL.md",
+      "target": "src/domain_agents/common/skills/benchmark/run-aisbench-evaluation/SKILL.md",
+      "status": "identical",
+      "note": ""
+    },
+    {
+      "source": "skills/basic/github-raw-fetch/SKILL.md",
+      "target": "src/domain_agents/common/skills/basic/github-raw-fetch/SKILL.md",
+      "status": "adapted",
+      "note": ""
+    }
+  ]
+}

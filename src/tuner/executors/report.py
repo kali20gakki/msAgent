@@ -44,7 +44,8 @@ __all__ = [
     "write_final_report",
 ]
 
-E2E_SKILL = "vllm-operator-e2e-test"
+E2E_SKILL = "aisbench-model-benchmark"
+REPORT_SKILL = "tuning-evidence-report"
 
 # 口径锁（BENCH_LOCK_KEYS / CALIBER_KEYS / build_bench_lock）已搬至
 # state/bench_lock.py——谓词层（冻结输入）与执行器层共用同一把锁的构造，
@@ -448,7 +449,7 @@ def projection(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             args += [flag, str(params[key])]
 
     result = deps.scripts.run(
-        E2E_SKILL,
+        REPORT_SKILL,
         "e2e_projection_report.py",
         args,
         timeout_sec=params.get("timeout_sec", 600),

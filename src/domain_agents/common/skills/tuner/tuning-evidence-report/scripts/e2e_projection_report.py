@@ -18,7 +18,7 @@
 perf JSON 来自 parse_aisbench_result.py（AISBench 结果归一化）；
 e2e accuracy JSON 来自 compare_aisbench_predictions.py（golden 底座法对比）。
 
-性能达标判定（默认口径，见 e2e-perf-benchmark.md §6.1）：TTFT 有效性硬门
+历史性能判语（适用范围见本技能 SKILL.md，不是当前角色目标决策器）：TTFT 有效性硬门
 （两侧 mean TTFT <= --ttft-limit-ms，默认 20）+ 吞吐或 TPOT 任一改善超出
 --noise-band-pct（默认 5%）；劣化超出噪声带判 regress（性能回归，按回滚处理），
 golden 底座法疑似回归（低于下沿）须加采样复测，不得据此单次回滚。
@@ -78,7 +78,7 @@ def fmt_x(v, higher_better=True):
 
 
 def judge_perf(thr_pct, tpot_pct, ttft_b, ttft_o, ttft_limit, band):
-    """按默认口径判定 E2E 性能达标（e2e-perf-benchmark.md §6.1）。
+    """按兼容的历史口径生成 E2E 性能判语（适用范围见本技能 SKILL.md）。
 
     返回 (verdict, reasons)，verdict ∈ pass / fail / invalid_baseline /
     regress / noise / unknown：
@@ -230,7 +230,7 @@ def main() -> int:
     tpot_pct = pct_change(tpot_b, tpot_o)
     itl_pct = pct_change(itl_b, itl_o)
 
-    # 性能达标判定（默认口径，见 e2e-perf-benchmark.md §6.1）
+    # 兼容历史性能判语；角色目标与停止由 agent.md/冻结 brief 决定
     band = args.noise_band_pct
     ttft_limit = args.ttft_limit_ms
     perf_verdict, perf_reasons = judge_perf(
