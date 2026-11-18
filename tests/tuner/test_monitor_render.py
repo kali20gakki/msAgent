@@ -85,6 +85,34 @@ def test_stopped_run_shows_red_stop(tmp_path: Path) -> None:
     assert "stop_exhausted" in text
 
 
+def test_timeline_carries_the_stop_detail_folded(tmp_path: Path) -> None:
+    """停泊文案进时间线：run_stopped 此前只渲染 reason，detail 被丢掉——而
+    detail 正是人接手时要的那段（算子 agent 中断的人话块）。多行块逐行折成
+    单行截断保版面（一行一条事件是时间线的形态），全文在 status 与事件件里。
+    """
+    detail = """算子优化 agent 第 2 次尝试中断：角色进程抛异常
+已完成到第 3 轮（该轮代码与证据在检查点里）
+工作区（证据与现场）：/data1/xm/run/kernel/c0-r1"""
+    frame = ProgressSnapshot(
+        run_dir=str(tmp_path),
+        phase="E_PRIME_REPROFILE",
+        stopped="blocked",
+        events=[
+            {
+                "seq": 7,
+                "ts": "2026-11-18T09:30:00Z",
+                "type": "run_stopped",
+                "payload": {"reason": "blocked", "detail": detail},
+            }
+        ],
+    )
+    text = _render_text(frame)
+    assert "run_stopped: blocked" in text
+    assert "第 2 次尝试中断" in text
+    assert "已完成到第 3 轮" in text
+    assert " / 已完成到第 3 轮" in text, "多行 detail 须折成单行（版面按一行一条事件算）"
+
+
 def test_prelude_panel_renders_baseline(tmp_path: Path) -> None:
     """PRELUDE 面板显示基线读数和噪声带。"""
     from tuner.monitor import PreludeFacts

@@ -449,6 +449,16 @@ def _render_event_line(lines: Text, event: dict[str, Any]) -> None:
             lines.append(f" [{extra}]", style="dim")
     elif rtype == "run_stopped":
         lines.append(f"{rtype}: {payload.get('reason', '')}", style="bold red")
+        detail = payload.get("detail")
+        if detail:
+            # 停泊文案是人接手的入口（算子 agent 中断的人话块可达数行）；
+            # 时间线一行一条，逐行折成单行截断保版面，全文在 status／事件件里。
+            folded = " / ".join(
+                segment.strip()
+                for segment in str(detail).splitlines()
+                if segment.strip()
+            )
+            lines.append(f"\n      {_truncated(folded, 160)}", style="dim italic")
     else:
         lines.append(rtype, style="white")
         reason = payload.get("reason") or payload.get("result")

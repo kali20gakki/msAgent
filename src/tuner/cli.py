@@ -726,7 +726,10 @@ def _status(args: argparse.Namespace) -> int:
             console.print_error(f"{run_dir} 下没有 run 记录")
             return 1
         if args.as_json:
-            console.print(json.dumps(payload, ensure_ascii=False, indent=2))
+            # 机读出口走裸 print：rich 按终端宽度折行，长值（如停泊文案）会
+            # 被折进 JSON 字符串里，消费方当场解析失败（同 _stop/_events 口径）
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+
             return 0
         _print_status(payload, store)
         return 0
@@ -745,12 +748,14 @@ def status_payload(store: StateStore) -> dict[str, Any] | None:
     run = store.get_run()
     if run is None:
         return None
+    stop_reason = run.get("stop_reason")
     return {
         "run_id": run["run_id"],
         "model": run.get("model"),
         "phase": run.get("current_phase"),
         "round_no": run.get("round_no"),
-        "stop_reason": run.get("stop_reason"),
+        "stop_reason": stop_reason,
+        "stop_detail": _stop_detail(store, stop_reason),
         "tasks": {
             state: len(store.tasks_by_state(state))
             for state in (
@@ -768,6 +773,26 @@ def status_payload(store: StateStore) -> dict[str, Any] | None:
     }
 
 
+def _stop_detail(store: StateStore, stop_reason: str | None) -> str | None:
+    """入：``store`` 控制态、``stop_reason`` run 行登记的停止原因。
+    出：同因的最近一条 ``run_stopped`` 事件 detail；无账＝None。
+
+    停泊文案（算子 agent 中断的人话块、熔断账、门禁判据）此前只落事件件与
+    run 进程控制台——人隔一阵回来处置时控制台早没了，status 不带它就只剩
+    一个「blocked」，要知道 agent 完成到第几轮、现场在哪、续跑从哪接只能
+    grep 事件件。解除后 run 行 stop_reason 翻 None，旧账不再回显（同因匹配
+    另防「先 blocked 后 closed」这类多次停止回显上一次的文案）。
+    """
+    if not stop_reason:
+        return None
+    detail = None
+    for row in store.events(event_type="run_stopped"):
+        payload = row.get("payload") or {}
+        if payload.get("reason") == stop_reason:
+            detail = payload.get("detail")
+    return str(detail) if detail else None
+
+
 def _print_status(payload: dict[str, Any], store: StateStore) -> None:
     """入：``payload`` 状态摘要、``store`` 控制态。出：无（按人读格式打印）。"""
     console.print(f"run：{payload['run_id']}（模型 {payload['model'] or '未记录'}）")
@@ -777,6 +802,8 @@ def _print_status(payload: dict[str, Any], store: StateStore) -> None:
             f"停止原因：{payload['stop_reason']}"
             f"（{STOP_REASON_TEXT.get(payload['stop_reason'], '')}）"
         )
+        if payload.get("stop_detail"):
+            console.print(payload["stop_detail"])
     tasks = payload["tasks"]
     console.print(
         "任务："
