@@ -12,12 +12,13 @@ from unittest.mock import patch
 
 from test_support import create_fixture
 
-from domain_agents.kernel.artifacts import pack
+from domain_agents.kernel.artifacts import pack, verify_source_history
 from domain_agents.kernel import checkpoints
 from domain_agents.kernel.context import KernelContext
 from domain_agents.kernel.contracts import ContractError, atomic_json, read_json
 from domain_agents.kernel.delivery import deliver
 from domain_agents.kernel.iterations import restore
+from domain_agents.kernel.source_git import BEST, PENDING, SourceGit, tag
 from domain_agents.kernel.targets import fetch_source, inspect_targets, rpc, validate_targets
 from domain_agents.kernel.testing import prepare, self_test
 
@@ -73,6 +74,11 @@ class DistributedTests(unittest.TestCase):
         rejected = self.run_test("candidate-002")
         self.assertFalse(rejected["selection"]["kept"])
         self.assertFalse(rejected["restore"]["runtime_revalidation_required"], rejected)
+        history = SourceGit.open(self.context)
+        self.assertEqual(candidate["source_commit"], history.oid(BEST))
+        self.assertEqual(rejected["source_commit"], history.oid("HEAD^"))
+        self.assertEqual(rejected["restore"]["rollback_commit"], history.oid("HEAD"))
+        self.assertFalse(history.oid(PENDING, optional=True))
         for target in self.plan["targets"]:
             self.assertEqual((Path(target["root"]) / "source/kernel.py").read_text(), "FACTOR = 2\n")
         report = pack(self.context, self.ref, "candidate-001", summary="CPU fixture")
@@ -90,13 +96,17 @@ class DistributedTests(unittest.TestCase):
         proposal = read_json(self.context.workspace / delivered["proposals"][0])
         self.assertTrue(any(ref.endswith("target_manifest.json") for ref in proposal["evidence_refs"]))
         self.assertFalse(proposal["internal_validation"]["observed"]["e2e_measured"])
+        verify_source_history(self.context, delivered, legacy=False)
 
     def test_checkpoint_resume_restores_every_target_before_continuing(self):
         self.baseline()
         (self.source / "kernel.py").write_text("FACTOR = 2\n")
         self.assertTrue(self.run_test("candidate-001")["selection"]["kept"])
         self.assertEqual(checkpoints.last_completed_round(self.context), 1)
+        history = SourceGit.open(self.context)
+        incumbent = history.oid("HEAD")
         (self.source / "kernel.py").write_text("FACTOR = 9\n")
+        history.attempt("candidate-002")
         for target in self.plan["targets"]:
             (Path(target["root"]) / "source/kernel.py").write_text("FACTOR = 9\n")
         local_restore = checkpoints._restore
@@ -110,6 +120,10 @@ class DistributedTests(unittest.TestCase):
 
         with patch.object(checkpoints, "_restore", side_effect=restore_controller):
             checkpoints.begin_attempt(self.context, resume=True)
+        self.assertEqual(history.oid("HEAD"), incumbent)
+        self.assertEqual(history.oid(BEST), incumbent)
+        self.assertFalse(history.oid(PENDING, optional=True))
+        self.assertFalse(history.oid(tag("candidate-002"), optional=True))
         self.assertEqual((self.source / "kernel.py").read_text(), "FACTOR = 2\n")
         for target in self.plan["targets"]:
             self.assertEqual((Path(target["root"]) / "source/kernel.py").read_text(), "FACTOR = 2\n")

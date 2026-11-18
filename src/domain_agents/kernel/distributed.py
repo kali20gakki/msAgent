@@ -7,6 +7,7 @@ harness must initialize its own rendezvous and synchronize timed device work.
 from __future__ import annotations
 
 import base64
+import hashlib
 import time
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from .checkpoints import complete_round
 from .context import contained, digest, plan_signature, source_manifest
 from .contracts import ContractError, atomic_json, read_json, require
 from .iterations import best_label, select, snapshot
+from .source_git import PENDING, SourceGit, tag
 from .targets import parallel, rpc, validate_targets
 
 
@@ -130,14 +132,22 @@ def self_test(context, plan_ref, plan, label):
     directory = context.writable(context.evidence / "tests" / label)
     if directory.exists():
         raise ContractError("test label already exists")
+    history = SourceGit.open(context) if "source_commit" in prepared else None
+    if history:
+        commit = prepared["source_commit"] if label == "baseline" else history.attempt(label)
     directory.mkdir(parents=True)
-    snapshot(context, plan, directory)
+    if history:
+        atomic_json(directory / "source.json", before)
+    else:
+        snapshot(context, plan, directory)
     summary = {"local_profile": plan["local_profile"], "brief_id": context.brief["brief_id"],
                "label": label, "plan_sha256": plan_signature(plan), "execution_mode": plan["execution_mode"],
                "measurement_protocol": plan["measurement_protocol"], "source_files": before,
                "ok": False, "precision_pass": False, "steps": [], "targets": {},
                "aggregation": "mean of per-case maximum target medians; all target/case regressions gated",
                "e2e_measured": False}
+    if history:
+        summary["source_commit"] = commit
     atomic_json(context.evidence / "restore.json", {"label": label, "runtime_revalidation_required": True})
     try:
         summary["discovery"] = parallel(context, plan, {"action": "discover"}, directory / "discovery")
@@ -176,11 +186,15 @@ def self_test(context, plan_ref, plan, label):
     if summary["ok"] or label != "baseline":
         summary["selection"] = select(context, summary)
         atomic_json(directory / "validation.json", summary)
-        if label != "baseline" and not summary["selection"]["kept"]:
-            try:
-                summary["restore"] = restore(context, plan)
-            except (ContractError, ValueError, OSError) as exc:
-                summary["restore"] = {"error": str(exc), "runtime_revalidation_required": True}
+        if label != "baseline":
+            if summary["selection"]["kept"]:
+                if history:
+                    history.accept(label)
+            else:
+                try:
+                    summary["restore"] = restore(context, plan, summary["selection"]["best_label"], rejected=label)
+                except (ContractError, ValueError, OSError) as exc:
+                    summary["restore"] = {"error": str(exc), "runtime_revalidation_required": True}
         if label != "baseline":
             from .stopping import evaluate
             try:
@@ -190,7 +204,7 @@ def self_test(context, plan_ref, plan, label):
                 summary["stop_evaluation"] = {"error": str(exc), "action": "stop"}
             if summary.get("restore", {}).get("runtime_revalidation_required"):
                 summary["selection"]["action"] = "stop"
-            atomic_json(context.evidence / "selection.json", summary["selection"])
+        atomic_json(context.evidence / "selection.json", summary["selection"])
         atomic_json(directory / "validation.json", summary)
     from .progress import current_store
     progress = current_store(context)
@@ -214,7 +228,7 @@ def self_test(context, plan_ref, plan, label):
     return summary
 
 
-def restore(context, plan, label=None):
+def restore(context, plan, label=None, *, rejected=None):
     validate_targets(context, plan)
     label = label or best_label(context)
     import re
@@ -226,17 +240,23 @@ def restore(context, plan, label=None):
     if not measured.get("ok") or measured["source_files"] != expected or measured["plan_sha256"] != plan_signature(plan):
         raise ContractError("restore requires a successfully measured snapshot with the same plan")
     snapshots = {}
+    history = SourceGit.open(context) if "source_commit" in measured else None
     # Validate all source and target snapshots before any mutation.
-    for name, sha in expected.items():
-        if name not in plan["files"] or validation.file_hash(contained(directory / "files", name)) != sha:
-            raise ContractError("source snapshot modified")
+    if history:
+        if history.oid(tag(label)) != measured["source_commit"] or any(
+            hashlib.sha256(history.blob(label, name)).hexdigest() != sha for name, sha in expected.items()
+        ):
+            raise ContractError("Git revision differs from the measured source")
+    else:
+        for name, sha in expected.items():
+            if name not in plan["files"] or validation.file_hash(contained(directory / "files", name)) != sha:
+                raise ContractError("source snapshot modified")
     for target in plan["targets"]:
         key = target["id"]
         saved = read_json(directory / "runtime-snapshots" / key / "receipt.json")
         if saved["runtime_files"] != measured["targets"][key]["runtime_files"] or set(saved["snapshot"]) != set(target["runtime_files"]):
             raise ContractError("target snapshot manifest differs from measured runtime")
         for name, blob in saved["snapshot"].items():
-            import hashlib
             raw = base64.b64decode(blob["content"], validate=True)
             if target["transport"] == "local" and not target.get("container_id"):
                 runtime_path = str(context.writable(target["root"]) / name)
@@ -251,13 +271,26 @@ def restore(context, plan, label=None):
     runtime_step(context, "optimization", "restore", candidate_id=label,
                  message=f"Restoring distributed measured snapshot: {label}")
     atomic_json(context.evidence / "restore.json", state)
-    for name in plan["files"]:
-        path = contained(Path(plan["_source_path"]), name)
-        if name in expected:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(contained(directory / "files", name).read_bytes())
-        elif path.is_file():
-            path.unlink()
+    if history:
+        revision = tag(label)
+        state["source_commit"] = measured["source_commit"]
+        # A resumed checkpoint restores the canonical source and its Git history.
+        # Only the target runtimes need reinstalling when that state already matches.
+        if (rejected is not None or history.oid(PENDING, optional=True)
+                or history.oid("HEAD^{tree}") != history.oid(revision + "^{tree}")
+                or source_manifest(plan) != expected):
+            state["rollback_commit"] = history.restore(revision, rejected=rejected)
+        if source_manifest(plan) != expected:
+            raise ContractError("restored source fingerprint mismatch")
+        atomic_json(context.evidence / "restore.json", state)
+    else:
+        for name in plan["files"]:
+            path = contained(Path(plan["_source_path"]), name)
+            if name in expected:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(contained(directory / "files", name).read_bytes())
+            elif path.is_file():
+                path.unlink()
     output = context.evidence / "restores" / (label + "-" + str(time.time_ns()))
     # Cleanup remains bounded after lease expiry; it never starts new hardware tests.
     errors = {}
