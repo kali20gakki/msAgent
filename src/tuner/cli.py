@@ -43,21 +43,29 @@ def add_tuner_parser(subparsers: Any) -> None:
 
     入：``subparsers`` 顶层解析器的子命令集合。出：无。
     """
-    parser = subparsers.add_parser("tuner", help="Model-level tuning orchestration (run/status/resume/replay)")
+    parser = subparsers.add_parser(
+        "tuner", help="Model-level tuning orchestration (run/status/resume/replay)"
+    )
     actions = parser.add_subparsers(
         dest="tuner_action",
         metavar="{run,resume,status,events,follow,report,replay,code-id,pause,stop}",
     )
 
     run_parser = actions.add_parser("run", help="Start a new tuning run")
-    run_parser.add_argument("--model", required=True, help="模型名（用于 run 目录命名与记录）")
-    run_parser.add_argument("--config", default="e2e_config.yaml", help="e2e 配置文件路径")
-    run_parser.add_argument("--run-dir", default=None, help="run 目录（默认按模型名与时间戳生成）")
+    run_parser.add_argument(
+        "--model", required=True, help="模型名（用于 run 目录命名与记录）"
+    )
+    run_parser.add_argument(
+        "--config", default="e2e_config.yaml", help="e2e 配置文件路径"
+    )
+    run_parser.add_argument(
+        "--run-dir", default=None, help="run 目录（默认按模型名与时间戳生成）"
+    )
     run_parser.add_argument(
         "--mode",
         default="full_loop",
-        choices=("full_loop", "optix_debug"),
-        help="full_loop：完整循环；optix_debug：基线后仅联调 hyperparam",
+        choices=("full_loop",),
+        help="意图模式：完整循环",
     )
     run_parser.add_argument("--goal", type=float, default=5.0, help="目标收益百分比")
     run_parser.add_argument(
@@ -73,7 +81,9 @@ def add_tuner_parser(subparsers: Any) -> None:
         "--tpot-limit-ms",
         type=float,
         default=None,
-        help=("TPOT 上限（毫秒，SLO 硬约束）；缺省不设。语义同 --ttft-limit-ms"),
+        help=(
+            "TPOT 上限（毫秒，SLO 硬约束）；缺省不设。语义同 --ttft-limit-ms"
+        ),
     )
     run_parser.add_argument(
         "--budget-minutes",
@@ -93,21 +103,33 @@ def add_tuner_parser(subparsers: Any) -> None:
             "靠 goal/候选耗尽/连续无收益判定停止，显式传值才开上限窗）"
         ),
     )
-    run_parser.add_argument("--dataset", default=None, help="golden 问答数据集路径（精度底座）")
+    run_parser.add_argument(
+        "--dataset", default=None, help="golden 问答数据集路径（精度底座）"
+    )
     run_parser.add_argument("--npu-devices", default=None, help="覆盖可见卡号")
     run_parser.add_argument("--port", type=int, default=None, help="覆盖服务端口")
     run_parser.add_argument(
         "--skip-domains",
         default=None,
-        help=("跳过已接入的域 agent（逗号分隔；缺省全跑；kernel 不可跳过；名单随 run 入库、resume 自动沿用）"),
+        help=(
+            "跳过已接入的域 agent（逗号分隔；缺省全跑；kernel 不可跳过；"
+            "名单随 run 入库、resume 自动沿用）"
+        ),
     )
-    run_parser.add_argument("--max-ticks", type=int, default=1000, help="tick 数上限（防御性）")
+    run_parser.add_argument(
+        "--max-ticks", type=int, default=1000, help="tick 数上限（防御性）"
+    )
     run_mode = run_parser.add_mutually_exclusive_group()
-    run_mode.add_argument("--dry-run", action="store_true", help="只规划不执行，打印将派发的首步")
+    run_mode.add_argument(
+        "--dry-run", action="store_true", help="只规划不执行，打印将派发的首步"
+    )
     run_mode.add_argument(
         "--detach",
         action="store_true",
-        help=("转投后台进程执行并立即返回（与 --dry-run 互斥：预览是前台语义，后台日志无人看）。进度走 status／events"),
+        help=(
+            "转投后台进程执行并立即返回（与 --dry-run 互斥：预览是前台语义，"
+            "后台日志无人看）。进度走 status／events"
+        ),
     )
     run_parser.add_argument(
         "--runs-root",
@@ -117,7 +139,9 @@ def add_tuner_parser(subparsers: Any) -> None:
             "目录解析是父侧一次性职责，不进 intent、不传子进程"
         ),
     )
-    run_parser.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 输出")
+    run_parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="以 JSON 输出"
+    )
     # detach 续体标记：父进程 spawn 子进程时自带，人不用给（给了也只是跳过
     # 空目录门，不是权限面）。隐藏于 help——它是两段式起跑的内部接线，
     # 不属对外命令契约
@@ -136,11 +160,17 @@ def add_tuner_parser(subparsers: Any) -> None:
 
     status_parser = actions.add_parser("status", help="Show run status")
     status_parser.add_argument("run_dir", help="run 目录")
-    status_parser.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 输出")
+    status_parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="以 JSON 输出"
+    )
 
-    resume_parser = actions.add_parser("resume", help="Resume an interrupted or handed-off run")
+    resume_parser = actions.add_parser(
+        "resume", help="Resume an interrupted or handed-off run"
+    )
     resume_parser.add_argument("run_dir", help="run 目录")
-    resume_parser.add_argument("--max-ticks", type=int, default=1000, help="tick 数上限")
+    resume_parser.add_argument(
+        "--max-ticks", type=int, default=1000, help="tick 数上限"
+    )
     resume_parser.add_argument(
         "--unblock",
         action="store_true",
@@ -161,25 +191,34 @@ def add_tuner_parser(subparsers: Any) -> None:
         ),
     )
     resume_parser.add_argument(
-        "--agent-max-turns",
-        type=int,
-        default=None,
+        "--agent-max-turns", type=int, default=None,
         help="外部 kernel agent 单次调起的轮次预算",
     )
     resume_parser.add_argument(
         "--detach",
         action="store_true",
-        help=("转投后台进程执行并立即返回（起跑前探活：活进程在场即拒，防双驱动写同一控制态）。进度走 status／events"),
+        help=(
+            "转投后台进程执行并立即返回（起跑前探活：活进程在场即拒，"
+            "防双驱动写同一控制态）。进度走 status／events"
+        ),
     )
-    resume_parser.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 输出")
+    resume_parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="以 JSON 输出"
+    )
     # 域 agent 跳过名单不走 resume 旗标：名单随 run 的 intent_json 落库、
     # resume 自动沿用（改名单＝对运行中 run 的干预，走手工改库流程）
 
-    replay_parser = actions.add_parser("replay", help="Recompute past transitions from events")
+    replay_parser = actions.add_parser(
+        "replay", help="Recompute past transitions from events"
+    )
     replay_parser.add_argument("run_dir", help="run 目录")
-    replay_parser.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 输出")
+    replay_parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="以 JSON 输出"
+    )
 
-    code_parser = actions.add_parser("code-id", help="Print the identity of the installed code actually imported")
+    code_parser = actions.add_parser(
+        "code-id", help="Print the identity of the installed code actually imported"
+    )
     code_parser.add_argument(
         "--expect",
         default=None,
@@ -191,9 +230,13 @@ def add_tuner_parser(subparsers: Any) -> None:
             "用于『装完先验装进去的是什么』——验仓库不算验安装"
         ),
     )
-    code_parser.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 输出")
+    code_parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="以 JSON 输出"
+    )
 
-    events_parser = actions.add_parser("events", help="Show the event stream (append-only, followable)")
+    events_parser = actions.add_parser(
+        "events", help="Show the event stream (append-only, followable)"
+    )
     events_parser.add_argument("run_dir", help="run 目录")
     events_parser.add_argument(
         "--type",
@@ -208,13 +251,17 @@ def add_tuner_parser(subparsers: Any) -> None:
         dest="since_seq",
         help="只取序号大于它的事件（follow 游标；配合 status 里记下的最后序号续看）",
     )
-    events_parser.add_argument("--limit", type=int, default=1000, help="条数上限（非 follow 模式）")
+    events_parser.add_argument(
+        "--limit", type=int, default=1000, help="条数上限（非 follow 模式）"
+    )
     events_parser.add_argument(
         "--follow",
         action="store_true",
         help="打印完已有事件后持续尾随新增（Ctrl-C 退出）；跟随的是 jsonl 文件",
     )
-    events_parser.add_argument("--json", action="store_true", dest="as_json", help="逐行以 JSON 输出")
+    events_parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="逐行以 JSON 输出"
+    )
 
     follow_parser = actions.add_parser(
         "follow",
@@ -234,7 +281,9 @@ def add_tuner_parser(subparsers: Any) -> None:
         "否则会被本命令的旗标解析吞占",
     )
 
-    report_parser = actions.add_parser("report", help="Show the run's human-readable reports")
+    report_parser = actions.add_parser(
+        "report", help="Show the run's human-readable reports"
+    )
     report_parser.add_argument("run_dir", help="run 目录")
     report_parser.add_argument(
         "--round",
@@ -250,20 +299,28 @@ def add_tuner_parser(subparsers: Any) -> None:
         help="以 JSON 输出（路径与正文），而非直接打印报告原文",
     )
 
-    pause_parser = actions.add_parser("pause", help="Request a graceful pause at the next tick boundary")
+    pause_parser = actions.add_parser(
+        "pause", help="Request a graceful pause at the next tick boundary"
+    )
     pause_parser.add_argument("run_dir", help="run 目录")
-    pause_parser.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 输出")
+    pause_parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="以 JSON 输出"
+    )
 
-    stop_parser = actions.add_parser("stop", help="Terminate the run process now (emergency brake)")
+    stop_parser = actions.add_parser(
+        "stop", help="Terminate the run process now (emergency brake)"
+    )
     stop_parser.add_argument("run_dir", help="run 目录")
     stop_parser.add_argument(
         "--grace",
         type=float,
         default=10.0,
-        help="POSIX 上 SIGTERM 后等进程退出的宽限秒数（超时 SIGKILL）；Windows 对非子进程没有温和信号，直接终止",
+        help="POSIX 上 SIGTERM 后等进程退出的宽限秒数（超时 SIGKILL）；"
+        "Windows 对非子进程没有温和信号，直接终止",
     )
-    stop_parser.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 输出")
-
+    stop_parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="以 JSON 输出"
+    )
 
 async def handle_tuner_command(args: argparse.Namespace) -> int:
     """分派 ``tuner`` 的子动作。
@@ -291,7 +348,10 @@ async def handle_tuner_command(args: argparse.Namespace) -> int:
         return _pause(args)
     if action == "stop":
         return _stop(args)
-    console.print_error("请指定子命令：run / status / events / resume / replay / code-id / report / pause / stop")
+    console.print_error(
+        "请指定子命令：run / status / events / resume / replay /"
+        " code-id / report / pause / stop"
+    )
     return 2
 
 
@@ -314,7 +374,8 @@ def _run(args: argparse.Namespace) -> int:
     detached_child = getattr(args, "detached_child", False)
     if not detached_child and run_dir.exists() and any(run_dir.iterdir()):
         console.print_error(
-            f"run 目录已非空：{run_dir}\n若要继续此前的 run 请用 `python src/run.py tuner resume`，新建请换目录"
+            f"run 目录已非空：{run_dir}\n"
+            "若要继续此前的 run 请用 `python src/run.py tuner resume`，新建请换目录"
         )
         return 1
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -334,13 +395,21 @@ def _run(args: argparse.Namespace) -> int:
             return _dry_run(coordinator)
         if not getattr(args, "as_json", False):
             console.print(f"run 目录：{run_dir}")
-            budget_text = f"{args.budget_minutes:g} 分钟" if args.budget_minutes is not None else "不设"
+            budget_text = (
+                f"{args.budget_minutes:g} 分钟"
+                if args.budget_minutes is not None
+                else "不设"
+            )
             console.print(f"意图：{args.mode}，目标 +{args.goal}%，预算 {budget_text}")
         # 缺省不设预算（11-05 用户直令，与 skill 模式同口径：无墙钟截断）。
         # deadline=None 时调起走裸 await——挂死防护回归 events 盯守/杀进程兜底
         # （runner.py 挂死实录）；真要长跑无人值守，显式传值开窗或另配请求级
         # 看门狗（skill 线启示①，挂账候选）。
-        deadline = time.monotonic() + args.budget_minutes * 60 if args.budget_minutes is not None else None
+        deadline = (
+            time.monotonic() + args.budget_minutes * 60
+            if args.budget_minutes is not None
+            else None
+        )
         outcome = coordinator.run(max_ticks=args.max_ticks, deadline=deadline)
         if getattr(args, "as_json", False):
             print(json.dumps(_outcome_payload(outcome, run_dir), ensure_ascii=False))
@@ -414,11 +483,14 @@ def _parse_skip_domains(raw: str | None) -> tuple[str, ...]:
             continue
         if name not in BUILTIN_AGENTS:
             console.print_error(
-                f"tuner: --skip-domains 名字不在已接入登记表内：{name!r}（已接入：{sorted(BUILTIN_AGENTS)}）"
+                f"tuner: --skip-domains 名字不在已接入登记表内：{name!r}"
+                f"（已接入：{sorted(BUILTIN_AGENTS)}）"
             )
             raise SystemExit(2)
         if name == "kernel":
-            console.print_error("tuner: kernel 不可跳过——它是主流程的入口/出口点，不是可选域")
+            console.print_error(
+                "tuner: kernel 不可跳过——它是主流程的入口/出口点，不是可选域"
+            )
             raise SystemExit(2)
         if name not in names:
             names.append(name)
@@ -486,12 +558,7 @@ def _run_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
     一次性职责）。续体标记随 argv 落进 ``run.proc.json``，取证时一眼可辨。
     """
     argv = [
-        "tuner",
-        "run",
-        "--model",
-        args.model,
-        "--run-dir",
-        str(run_dir.resolve()),
+        "tuner", "run", "--model", args.model, "--run-dir", str(run_dir.resolve()),
         "--detached-child",
     ]
     for flag, value in (
@@ -601,18 +668,24 @@ def _dry_run(coordinator: Coordinator) -> int:
         if decision is None:
             console.print_warning("无任务可派，且出口条件未满足——门禁输入可能缺失")
         else:
-            console.print(f"无任务可派，出口判定：→ {decision.target}（{decision.reason}）")
+            console.print(
+                f"无任务可派，出口判定：→ {decision.target}（{decision.reason}）"
+            )
         return 0
     for task in tasks:
         console.print(f"将派发：{task.kind}  资源={task.requires_resources or '无'}")
-        console.print(f"  参数：{json.dumps(task.params, ensure_ascii=False, default=str)}")
+        console.print(
+            f"  参数：{json.dumps(task.params, ensure_ascii=False, default=str)}"
+        )
     return 0
 
 
 def _report_outcome(outcome: RunOutcome, run_dir: Path) -> None:
     """入：``outcome`` 循环结果、``run_dir`` run 目录。出：无（打印结论与后续动作）。"""
     text = STOP_REASON_TEXT.get(outcome.stop_reason, outcome.stop_reason)
-    line = f"{outcome.phase}（第 {outcome.round_no} 轮，{outcome.ticks} 个 tick）：{text}"
+    line = (
+        f"{outcome.phase}（第 {outcome.round_no} 轮，{outcome.ticks} 个 tick）：{text}"
+    )
     if outcome.stop_reason == "closed":
         console.print_success(line)
     elif outcome.stop_reason in ("handoff", "paused"):
@@ -630,7 +703,9 @@ def _report_outcome(outcome: RunOutcome, run_dir: Path) -> None:
     elif outcome.stop_reason == "paused":
         console.print(f"\n停泊可续跑：\n  python src/run.py tuner resume {run_dir}")
     elif outcome.stop_reason == "blocked":
-        console.print(f"\n排除阻塞原因后可继续：\n  python src/run.py tuner resume {run_dir} --unblock")
+        console.print(
+            f"\n排除阻塞原因后可继续：\n  python src/run.py tuner resume {run_dir} --unblock"
+        )
 
 
 # ---------------------------------------------------------------- status
@@ -686,7 +761,10 @@ def status_payload(store: StateStore) -> dict[str, Any] | None:
                 "cancelled",
             )
         },
-        "phase_history": [{"phase": h["phase"], "exit_reason": h.get("exit_reason")} for h in store.phase_history()],
+        "phase_history": [
+            {"phase": h["phase"], "exit_reason": h.get("exit_reason")}
+            for h in store.phase_history()
+        ],
     }
 
 
@@ -695,14 +773,23 @@ def _print_status(payload: dict[str, Any], store: StateStore) -> None:
     console.print(f"run：{payload['run_id']}（模型 {payload['model'] or '未记录'}）")
     console.print(f"阶段：{payload['phase']}  第 {payload['round_no']} 轮")
     if payload["stop_reason"]:
-        console.print(f"停止原因：{payload['stop_reason']}（{STOP_REASON_TEXT.get(payload['stop_reason'], '')}）")
+        console.print(
+            f"停止原因：{payload['stop_reason']}"
+            f"（{STOP_REASON_TEXT.get(payload['stop_reason'], '')}）"
+        )
     tasks = payload["tasks"]
-    console.print("任务：" + "、".join(f"{state} {count}" for state, count in tasks.items() if count) or "任务：无")
+    console.print(
+        "任务："
+        + "、".join(f"{state} {count}" for state, count in tasks.items() if count)
+        or "任务：无"
+    )
     failed = store.tasks_by_state("failed")
     if failed:
         console.print("\n最近失败：")
         for row in failed[-5:]:
-            console.print(f"  {row['task_id']}  {row['kind']}  {row.get('error') or ''}")
+            console.print(
+                f"  {row['task_id']}  {row['kind']}  {row.get('error') or ''}"
+            )
 
 
 # ---------------------------------------------------------------- approve
@@ -772,7 +859,9 @@ def _stop(args: argparse.Namespace) -> int:
                 )
             )
         else:
-            console.print_error(f"没有在跑的 run 进程（停止原因：{reason}）——无事可停")
+            console.print_error(
+                f"没有在跑的 run 进程（停止原因：{reason}）——无事可停"
+            )
         return 1
     pid = process.read_pid(run_dir) or 0
     stopped = process.terminate_run(run_dir, grace_seconds=args.grace)
@@ -789,7 +878,10 @@ def _stop(args: argparse.Namespace) -> int:
         )
         return 0 if stopped else 1
     if not stopped:
-        console.print_error("未能确认进程已退出（pid 可能已被复用或权限不足）——先核对 run.pid 与系统进程再处置")
+        console.print_error(
+            "未能确认进程已退出（pid 可能已被复用或权限不足）——"
+            "先核对 run.pid 与系统进程再处置"
+        )
         return 1
     console.print_warning(
         "run 进程已终止。硬停不等 tick 边界：正在执行的任务可能被截断，其善后"
@@ -838,7 +930,9 @@ def _events(args: argparse.Namespace) -> int:
     if store is None:
         return 1
     try:
-        rows = store.events(since_seq=args.since_seq, event_type=args.event_type, limit=args.limit)
+        rows = store.events(
+            since_seq=args.since_seq, event_type=args.event_type, limit=args.limit
+        )
         for row in rows:
             _print_event(row, as_json=args.as_json)
         if not rows:
@@ -882,14 +976,17 @@ def _events_follow(run_dir: Path, args: argparse.Namespace) -> int:
 
     console.print(f"尾随 {events_path}（Ctrl-C 退出）")
     try:
-        for row in _tail_jsonl(events_path, since_seq=args.since_seq, event_type=args.event_type):
+        for row in _tail_jsonl(events_path, since_seq=args.since_seq,
+                               event_type=args.event_type):
             _print_event(row, as_json=args.as_json)
     except KeyboardInterrupt:
         return 0
     return 0
 
 
-def _tail_jsonl(path: Path, *, since_seq: int = 0, event_type: str | None = None) -> Iterator[dict[str, Any]]:
+def _tail_jsonl(
+    path: Path, *, since_seq: int = 0, event_type: str | None = None
+) -> Iterator[dict[str, Any]]:
     """尾随 jsonl 事件文件：先吐已有行，再轮询新增。
 
     入：``path`` 事件文件、``since_seq`` 只产出序号大于它的行、``event_type``
@@ -998,12 +1095,8 @@ def _follow(args: argparse.Namespace) -> int:
         # Keep child output out of Rich's live display, retaining diagnostics.
         log_path = run_dir.with_name(run_dir.name + ".follow.log")
         with log_path.open("a", encoding="utf-8") as log:
-            # The child is monitored below; a context manager would wait immediately.
-            child = subprocess.Popen(  # pylint: disable=consider-using-with
-                argv,
-                cwd=Path.cwd(),
-                stdout=log,
-                stderr=subprocess.STDOUT,
+            child = subprocess.Popen(
+                argv, cwd=Path.cwd(), stdout=log, stderr=subprocess.STDOUT,
                 env={**os.environ, "PYTHONIOENCODING": "utf-8"},
             )
 
@@ -1021,7 +1114,9 @@ def _follow(args: argparse.Namespace) -> int:
         with view:
             while not stopping:
                 frame = monitor.poll()
-                view.update(snapshot_renderable(frame, console=out_console))
+                view.update(
+                    snapshot_renderable(frame, console=out_console)
+                )
                 if _follow_should_stop_observing(frame, child):
                     # The child may have flushed its final artifacts after poll.
                     view.update(snapshot_renderable(monitor.poll(), console=out_console))
@@ -1082,8 +1177,11 @@ def _report(args: argparse.Namespace) -> int:
     if args.round_no is not None:
         chosen = run_dir / f"round-{args.round_no}" / "projection_report.md"
         if not chosen.is_file():
-            available = "、".join(f"第 {r.parent.name.removeprefix('round-')} 轮" for r in rounds) or "无"
-            console.print_error(f"第 {args.round_no} 轮没有投射报告；有投射报告的轮：{available}")
+            available = "、".join(f"第 {r.parent.name.removeprefix('round-')} 轮"
+                                  for r in rounds) or "无"
+            console.print_error(
+                f"第 {args.round_no} 轮没有投射报告；有投射报告的轮：{available}"
+            )
             return 1
     elif final.is_file():
         chosen = final
@@ -1182,11 +1280,14 @@ def _resume(args: argparse.Namespace) -> int:
                 elif row["old"] == row["new"]:
                     console.print(f"  {row['path']}：内容与登记一致，无需接受")
                 else:
-                    console.print(f"  已接受 {row['path']}：{row['old'][:12]}… → {row['new'][:12]}…")
+                    console.print(
+                        f"  已接受 {row['path']}：{row['old'][:12]}… → {row['new'][:12]}…"
+                    )
         if coordinator.machine.is_blocked:
             if not args.unblock:
                 console.print_error(
-                    f"run 处于阻塞态（{coordinator.machine.state.blocked_reason}）。排除原因后加 --unblock 继续"
+                    f"run 处于阻塞态（{coordinator.machine.state.blocked_reason}）。"
+                    "排除原因后加 --unblock 继续"
                 )
                 return 1
             # 解除走 coordinator.unblock：同时更新内存态与盘上阶段快照。
@@ -1203,7 +1304,9 @@ def _resume(args: argparse.Namespace) -> int:
             coordinator.unblock(detail="命令行解除")
             console.print_warning("已按解除续跑：失败计数自此刻重起")
         if not getattr(args, "as_json", False):
-            console.print(f"从 {coordinator.machine.phase}（第 {coordinator.machine.round_no} 轮）继续")
+            console.print(
+                f"从 {coordinator.machine.phase}（第 {coordinator.machine.round_no} 轮）继续"
+            )
         # 预算窗与 run 对称（真机 27B 两连死实证）：resume 此前调 run() 不带
         # deadline——预算只在 run 子命令接了线（_run 里 monotonic()+budget*60），
         # resume 起的车一毫秒预算都没有。两层后果：tick 循环不查预算只是慢；
@@ -1213,7 +1316,9 @@ def _resume(args: argparse.Namespace) -> int:
         # params）：单进程会话窗语义与 run 一致；存量 run 没登记过预算时不凭空
         # 造（deadline=None 维持旧行为——没说过预算的 run 不替它定）
         budget = params.get("budget_minutes")
-        deadline = time.monotonic() + float(budget) * 60 if budget is not None else None
+        deadline = (
+            time.monotonic() + float(budget) * 60 if budget is not None else None
+        )
         outcome = coordinator.run(max_ticks=args.max_ticks, deadline=deadline)
         if getattr(args, "as_json", False):
             print(json.dumps(_outcome_payload(outcome, run_dir), ensure_ascii=False))
@@ -1289,7 +1394,10 @@ def _replay(args: argparse.Namespace) -> int:
                 )
                 continue
             replayed = decide_next_phase(inputs)
-            same = replayed is not None and (replayed.target == recorded_target and replayed.reason == recorded_reason)
+            same = replayed is not None and (
+                replayed.target == recorded_target
+                and replayed.reason == recorded_reason
+            )
             if not same:
                 mismatches += 1
             results.append(
@@ -1308,9 +1416,15 @@ def _replay(args: argparse.Namespace) -> int:
             console.print(json.dumps(results, ensure_ascii=False, indent=2))
         else:
             for item in results:
-                line = f"#{item['seq']}  {item.get('from')} → {item.get('to')}  {item['status']}"
+                line = (
+                    f"#{item['seq']}  {item.get('from')} → {item.get('to')}"
+                    f"  {item['status']}"
+                )
                 if item["status"] == "不一致":
-                    console.print_error(line + f"（重算得 {item.get('replayed_to')} / {item.get('replayed_reason')}）")
+                    console.print_error(
+                        line + f"（重算得 {item.get('replayed_to')}"
+                        f" / {item.get('replayed_reason')}）"
+                    )
                 else:
                     console.print(line)
             total = len(results)
@@ -1370,7 +1484,10 @@ def _code_id(args: argparse.Namespace) -> int:
         mark = "✗" if text in missing else "✓"
         console.print(f"{mark} {text}")
     if missing:
-        console.print_error(f"{len(missing)} 项断言不在装好的代码里——装的不是你以为的那份，此时起进程等于白跑")
+        console.print_error(
+            f"{len(missing)} 项断言不在装好的代码里——装的不是你以为的那份，"
+            "此时起进程等于白跑"
+        )
         return 1
     return 0
 

@@ -115,9 +115,9 @@ def freeze_predicate_inputs(
     inputs["resolved_present"] = resolved is not None
     if resolved:
         inputs["resolved_has_serve_command"] = bool(resolved.get("serve_command"))
-        inputs["resolved_npu_devices"] = resolved.get("env", {}).get("ASCEND_RT_VISIBLE_DEVICES") or resolved.get(
-            "npu_devices"
-        )
+        inputs["resolved_npu_devices"] = resolved.get("env", {}).get(
+            "ASCEND_RT_VISIBLE_DEVICES"
+        ) or resolved.get("npu_devices")
         inputs["resolved_port"] = resolved.get("port")
         # 采集能力只能在服务启动时指定，故在预检阶段就要知道它开没开（PF-6）
         command = resolved.get("serve_command")
@@ -128,12 +128,16 @@ def freeze_predicate_inputs(
         # tuning 节、随 resolved.json 冻结落盘，本函数是唯一读点（单 flag 单
         # owner）——谓词层不读 config，只消费冻结输入；缺省开，调试期在 config
         # 关掉即放行
-        inputs["readmission_ban_enabled"] = bool((resolved.get("tuning") or {}).get("candidate_readmission_ban", True))
+        inputs["readmission_ban_enabled"] = bool(
+            (resolved.get("tuning") or {}).get("candidate_readmission_ban", True)
+        )
         # ② grant 停点的 config 冻结读点，同款单读点纪律。缺省
         # 只在源头 resolve_e2e_config——此处不补缺省：旧
         # resolved.json 字段缺失＝未预授权（与 skill 判定面「字段缺失走第 3 条」
         # 同口径），「新默认只对装后新 run 生效」＝缺省只在 config 源头实现
-        inputs["cann_auto_clone"] = bool((resolved.get("tuning") or {}).get("cann_auto_clone"))
+        inputs["cann_auto_clone"] = bool(
+            (resolved.get("tuning") or {}).get("cann_auto_clone")
+        )
 
     # 环境事实（模型路径、工具、端口）由 env.preflight_check 查明后落盘，
     # 此处只读取——冻结输入一律来自产物，判定才可离线重放
@@ -152,7 +156,9 @@ def freeze_predicate_inputs(
     # 软件版本快照（env.versions 的产物）在场与否——PF-10 的读源。快照是
     # brief 装配的必经单源（版本快照刀 d31e589），缺席时 KERNEL 入口装配
     # 会具名停车，在 PREFLIGHT 门拦住比事后停便宜
-    inputs["versions_snapshot_present"] = _json_or_none(baseline_dir / "env_versions.json") is not None
+    inputs["versions_snapshot_present"] = _json_or_none(
+        baseline_dir / "env_versions.json"
+    ) is not None
 
     # 服务登记（BL-5）：进程、端口与卡的占用记录，由 service.start 落盘
     lease = _json_or_none(baseline_dir / "service_lease.json")
@@ -169,10 +175,14 @@ def freeze_predicate_inputs(
         inputs["baseline_schema_ok"] = not errors
         inputs["baseline_schema_errors"] = [str(e) for e in errors]
         inputs["baseline_has_bench_lock"] = isinstance(baseline.get("bench_lock"), dict)
-        inputs["baseline_golden_consistency"] = baseline.get("golden_baseline_consistency")
+        inputs["baseline_golden_consistency"] = baseline.get(
+            "golden_baseline_consistency"
+        )
     inputs["serve_pid_present"] = _nonempty(baseline_dir / "serve.pid")
     perf_dir = baseline_dir / "e2e" / "perf"
-    inputs["baseline_perf_rounds"] = len(list(perf_dir.glob("*.json"))) if perf_dir.is_dir() else 0
+    inputs["baseline_perf_rounds"] = (
+        len(list(perf_dir.glob("*.json"))) if perf_dir.is_dir() else 0
+    )
     acc_dir = baseline_dir / "e2e" / "accuracy"
     inputs["baseline_golden_present"] = acc_dir.is_dir() and any(acc_dir.glob("*.json"))
 
@@ -191,10 +201,14 @@ def freeze_predicate_inputs(
         load_lengths = plan_load_lengths(run_dir, round_no)
         for load_dir in sorted(p for p in profiling_dir.iterdir() if p.is_dir()):
             in_len, out_len = load_lengths.get(load_dir.name, (None, None))
-            required = required_deliverables(load_dir.name, input_len=in_len, output_len=out_len)
+            required = required_deliverables(
+                load_dir.name, input_len=in_len, output_len=out_len
+            )
             # 交付件可能位于 <load>/<ascend_pt>/ASCEND_PROFILER_OUTPUT/
             outputs = list(load_dir.rglob("ASCEND_PROFILER_OUTPUT"))
-            ok = bool(outputs) and all(_nonempty(outputs[0] / name) for name in required)
+            ok = bool(outputs) and all(
+                _nonempty(outputs[0] / name) for name in required
+            )
             loads[load_dir.name] = ok
     inputs["profile_loads"] = loads
     inputs["profile_loads_ok"] = sum(1 for ok in loads.values() if ok)
@@ -229,7 +243,9 @@ def freeze_predicate_inputs(
     return _finish_freeze(inputs, extra)
 
 
-def _bench_lock_diff(baseline: dict | None, round_json: dict | None) -> tuple[bool | None, list[str]]:
+def _bench_lock_diff(
+    baseline: dict | None, round_json: dict | None
+) -> tuple[bool | None, list[str]]:
     """入：``baseline`` 基线摘要、``round_json`` 本轮摘要。
     出：``(是否一致, 不一致的字段说明列表)``；任一方缺失时一致性为 None（尚不可判，
     不等于不一致）。
@@ -241,7 +257,9 @@ def _bench_lock_diff(baseline: dict | None, round_json: dict | None) -> tuple[bo
     if not isinstance(baseline, dict) or not isinstance(round_json, dict):
         return None, []
     base_lock = baseline.get("bench_lock")
-    round_lock = round_json.get("bench_lock") or (round_json.get("e2e") or {}).get("bench_lock")
+    round_lock = round_json.get("bench_lock") or (round_json.get("e2e") or {}).get(
+        "bench_lock"
+    )
     if not isinstance(base_lock, dict):
         return None, []
     if not isinstance(round_lock, dict):
@@ -254,7 +272,9 @@ def _bench_lock_diff(baseline: dict | None, round_json: dict | None) -> tuple[bo
     return not mismatched, mismatched
 
 
-def _finish_freeze(inputs: dict[str, Any], extra: dict[str, Any] | None) -> dict[str, Any]:
+def _finish_freeze(
+    inputs: dict[str, Any], extra: dict[str, Any] | None
+) -> dict[str, Any]:
     """入：``inputs`` 已算出的输入、``extra`` 运行期注入项。出：合并后的输入字典。
 
     运行期事实后合并：它们覆盖产物推导值（如服务健康以实时探测为准，而非 PID
@@ -287,7 +307,9 @@ def _decision(
     )
 
 
-def _blocked(reason_code: str, inputs: dict[str, Any], gates: dict[str, bool], detail: str) -> Decision:
+def _blocked(
+    reason_code: str, inputs: dict[str, Any], gates: dict[str, bool], detail: str
+) -> Decision:
     return _decision(
         BLOCKED,
         reason_code.lower(),
@@ -326,7 +348,8 @@ def _with_field_errors(detail: str, inputs: dict[str, Any], key: str) -> str:
 def _init(inputs: dict[str, Any]) -> Decision | None:
     """INIT → PREFLIGHT：IN-1~IN-4。"""
     gates = {
-        "IN-1": bool(inputs.get("intent_present")) and inputs.get("intent_mode") is not None,
+        "IN-1": bool(inputs.get("intent_present"))
+        and inputs.get("intent_mode") is not None,
         "IN-2": bool(inputs.get("resolved_present") or inputs.get("intent_has_goal")),
         "IN-3": bool(inputs.get("user_goal_resolved")),
         "IN-4": bool(inputs.get("run_dir_exists")),
@@ -334,7 +357,9 @@ def _init(inputs: dict[str, Any]) -> Decision | None:
     if all(gates.values()):
         return _decision(PREFLIGHT, ExitReason.INTENT_READY, gates, inputs)
     if inputs.get("input_request_exhausted"):
-        return _blocked("BLOCKED_MISSING_INPUT", inputs, gates, "必填输入缺失且无法从用户获取")
+        return _blocked(
+            "BLOCKED_MISSING_INPUT", inputs, gates, "必填输入缺失且无法从用户获取"
+        )
     return None  # 继续在本阶段补输入
 
 
@@ -349,7 +374,8 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         return None
 
     gates = {
-        "PF-1": bool(inputs.get("resolved_present")) and bool(inputs.get("resolved_has_serve_command")),
+        "PF-1": bool(inputs.get("resolved_present"))
+        and bool(inputs.get("resolved_has_serve_command")),
         "PF-2": bool(inputs.get("model_path_exists")),
         "PF-3": bool(inputs.get("tools_available")),
         "PF-4": bool(inputs.get("resolved_npu_devices")),
@@ -367,7 +393,8 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         # PF-9 存在带 torch_npu 的解释器。采集数据须离线解析，而控制面自身的解释器
         # 在隔离环境里通常不带 torch_npu；不预先探明就要等采集跑完数分钟才在解析
         # 那一步失败。不采集的 run 不受此约束。
-        "PF-9": bool(inputs.get("torch_npu_available")) or not _profiling_required(inputs),
+        "PF-9": bool(inputs.get("torch_npu_available"))
+        or not _profiling_required(inputs),
         # PF-10 软件版本快照在场（env.versions 任务产物）。它在 handler 链尾
         # （preflight_check→check_aisbench→versions）——先前的门不含它，
         # 转移先于链尾派发＝快照永不生成、KERNEL 入口 brief 装配断线
@@ -408,7 +435,8 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
             "BLOCKED_ENV",
             inputs,
             gates,
-            "PF-7：AISBench 环境不可用，基线与各轮复测都无从进行；详见 state/preflight.log",
+            "PF-7：AISBench 环境不可用，基线与各轮复测都无从进行；"
+            "详见 state/preflight.log",
         )
     if blocking == ["PF-6"]:
         return _blocked(
@@ -419,7 +447,9 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
             "采集能力只能在启动时指定，请在 e2e_config.yaml 置 "
             "with_profiler_config: true 后重新开始",
         )
-    return _blocked("BLOCKED_ENV", inputs, gates, f"环境预检未通过：{', '.join(blocking)}")
+    return _blocked(
+        "BLOCKED_ENV", inputs, gates, f"环境预检未通过：{', '.join(blocking)}"
+    )
 
 
 def _golden_required(inputs: dict[str, Any]) -> bool:
@@ -435,7 +465,8 @@ def _profiling_required(inputs: dict[str, Any]) -> bool:
 def _baseline(inputs: dict[str, Any]) -> Decision | None:
     """BASELINE → PROFILE：BL-1~BL-5；卡被抢占时自环重试。"""
     gates = {
-        "BL-1": bool(inputs.get("service_healthy")) and bool(inputs.get("serve_pid_present")),
+        "BL-1": bool(inputs.get("service_healthy"))
+        and bool(inputs.get("serve_pid_present")),
         "BL-2": bool(inputs.get("baseline_golden_present")),
         "BL-3": int(inputs.get("baseline_perf_rounds") or 0) >= MIN_PERF_ROUNDS,
         "BL-4": bool(inputs.get("baseline_schema_ok"))
@@ -444,14 +475,15 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
         "BL-5": bool(inputs.get("service_lease_registered")),
     }
     if all(gates.values()):
-        target = DOMAIN_HYPERPARAM if inputs.get("intent_mode") == "optix_debug" else PROFILE
-        return _decision(target, ExitReason.BASELINE_READY, gates, inputs)
+        return _decision(PROFILE, ExitReason.BASELINE_READY, gates, inputs)
 
     # 卡被抢占：本阶段内换卡重试（≤2 次）
     if inputs.get("service_preempted"):
         if int(inputs.get("baseline_retry_count") or 0) < MAX_RETRY:
             return _decision(BASELINE, ExitReason.PREEMPTED_RETRY, gates, inputs)
-        return _blocked("BLOCKED_SERVICE_PREEMPTED", inputs, gates, "换卡重试次数已达上限")
+        return _blocked(
+            "BLOCKED_SERVICE_PREEMPTED", inputs, gates, "换卡重试次数已达上限"
+        )
     if not gates["BL-1"]:
         return None  # 服务仍在启动中（轮询 /v1/models）
 
@@ -467,7 +499,9 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
             "BLOCKED_BASELINE_ARTIFACT",
             inputs,
             gates,
-            _with_field_errors("baseline.json 字段校验未通过", inputs, "baseline_schema_errors"),
+            _with_field_errors(
+                "baseline.json 字段校验未通过", inputs, "baseline_schema_errors"
+            ),
         )
     return _blocked(
         "BLOCKED_SERVICE",
@@ -477,7 +511,9 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
     )
 
 
-def _profile_decide(inputs: dict[str, Any], *, phase: str, ready_target: str) -> Decision | None:
+def _profile_decide(
+    inputs: dict[str, Any], *, phase: str, ready_target: str
+) -> Decision | None:
     """画像采集收口判定（PR-1~PR-5；交付件缺失时自环重采）。
 
     ``phase``＝当前相位（自环重采的目标）、``ready_target``＝采集完成后的
@@ -485,12 +521,16 @@ def _profile_decide(inputs: dict[str, Any], *, phase: str, ready_target: str) ->
     后由 E′ 入口重测判放行）与 KERNEL 重测（E′→F）。
     """
     window = inputs.get("profile_window_seconds")
-    window_ok = window is not None and PROFILE_WINDOW_MIN_S <= float(window) <= PROFILE_WINDOW_MAX_S
+    window_ok = (
+        window is not None
+        and PROFILE_WINDOW_MIN_S <= float(window) <= PROFILE_WINDOW_MAX_S
+    )
     gates = {
         # PR-1 窗口与请求数硬校验（>300s 一律拒绝）
         "PR-1": window_ok and bool(inputs.get("profile_num_prompts_ok", True)),
         "PR-2": int(inputs.get("profile_loads_ok") or 0) >= MIN_PROFILE_LOADS,
-        "PR-3": bool(inputs.get("profile_loads")) and all(inputs["profile_loads"].values()),
+        "PR-3": bool(inputs.get("profile_loads"))
+        and all(inputs["profile_loads"].values()),
         "PR-4": bool(inputs.get("profile_manifest_present")),
         "PR-5": bool(inputs.get("profile_code_state_matches")),
     }
@@ -532,7 +572,9 @@ def _profile_decide(inputs: dict[str, Any], *, phase: str, ready_target: str) ->
             "PR-5：采集所对应的代码态与生效态记录不一致——采集期间代码发生变更，"
             "采到的数据对应哪一份实现已无法确定，须重新采集",
         )
-    return _blocked("BLOCKED_PROFILE", inputs, gates, f"采集未就绪：{', '.join(failed)}")
+    return _blocked(
+        "BLOCKED_PROFILE", inputs, gates, f"采集未就绪：{', '.join(failed)}"
+    )
 
 
 def _profile(inputs: dict[str, Any]) -> Decision | None:
@@ -590,7 +632,8 @@ def _kernel_agent_decide(inputs: dict[str, Any]) -> Decision | None:
             "BLOCKED_KERNEL_NEEDS_INPUT",
             inputs,
             {"KA-1": True},
-            detail + "——补齐所缺材料、移走/改名本次调用的 kernel_result.json 后 "
+            detail
+            + "——补齐所缺材料、移走/改名本次调用的 kernel_result.json 后 "
             "resume --unblock 再派（spawn 闸①见卷在场即不重跑）",
         )
     invocation_no = int(inputs.get("kernel_agent_invocation_no") or 1)
@@ -611,7 +654,9 @@ def _kernel_agent_decide(inputs: dict[str, Any]) -> Decision | None:
             inputs,
             detail="可支配余量不足最小可跑窗——收口保终报（预算门高于任何建议）",
         )
-    handoff = _domain_handoff(inputs, gates, site=f"KERNEL agent 交卷 status={status}")
+    handoff = _domain_handoff(
+        inputs, gates, site=f"KERNEL agent 交卷 status={status}"
+    )
     if handoff is not None:
         return handoff
     if all(gates[k] for k in ("decay", "max_rounds", "search_space")):
@@ -621,7 +666,8 @@ def _kernel_agent_decide(inputs: dict[str, Any]) -> Decision | None:
             gates,
             inputs,
             detail=(
-                f"KERNEL agent 交卷 status={status}（预算尽/会话超限、报 Best-so-far）——三闸全开，再独立调一次 agent"
+                f"KERNEL agent 交卷 status={status}（预算尽/会话超限、报 "
+                "Best-so-far）——三闸全开，再独立调一次 agent"
             ),
         )
     if status == "failed":
@@ -635,7 +681,9 @@ def _kernel_agent_decide(inputs: dict[str, Any]) -> Decision | None:
         reason = {
             "decay": ExitReason.STOP_NO_GAIN,
             "max_rounds": ExitReason.STOP_MAX_ROUNDS,
-        }[next(k for k in ("decay", "max_rounds") if not gates[k])]
+        }[
+            next(k for k in ("decay", "max_rounds") if not gates[k])
+        ]
     return _decision(CLOSE, reason, gates, inputs, detail=detail)
 
 
@@ -651,7 +699,9 @@ def phase_work_pending(inputs: dict[str, Any], required_kinds: tuple[str, ...]) 
     return any(kind not in done for kind in required_kinds)
 
 
-def _domain_handoff(inputs: dict[str, Any], gates: dict[str, bool], *, site: str) -> Decision | None:
+def _domain_handoff(
+    inputs: dict[str, Any], gates: dict[str, bool], *, site: str
+) -> Decision | None:
     """由登记表和当前宏周期的未访槽位决定是否转入下一域。
     出：改道决策（DOMAIN_HANDOFF）；``None``＝无域可接（调用方按原路径收口）。
 
@@ -728,7 +778,9 @@ def decide_next_phase(inputs: dict[str, Any]) -> Decision | None:
     tampered = inputs.get("artifact_tamper")
     if tampered:
         shown = list(tampered)[:MAX_SHOWN_FIELD_ERRORS]
-        detail = "产物与登记的摘要不符，判定依据不可信：" + "；".join(str(x) for x in shown)
+        detail = "产物与登记的摘要不符，判定依据不可信：" + "；".join(
+            str(x) for x in shown
+        )
         if len(tampered) > len(shown):
             detail += f"（另有 {len(tampered) - len(shown)} 条）"
         return _blocked("BLOCKED_ROUND_ARTIFACT", inputs, {}, detail)

@@ -76,7 +76,6 @@ MIN_RUN_WINDOW_FLOOR_S = 600
 # 装机部署环节。要跳过某个 agent 由启动参数 --skip-domains 指定（缺省全跑），
 # 名单随 run 入库、resume 自动沿用。
 
-
 @dataclass(frozen=True)
 class DomainEntry:
     """一个域 agent 的登记条目。
@@ -156,22 +155,28 @@ BUILTIN_AGENTS: dict[str, dict] = {
 }
 
 # 允许出现在模板里的占位符全集；模板含表外 ``{...}`` 字样即开发期断言拦下
-_TEMPLATE_PLACEHOLDERS = frozenset({BRIEF_PLACEHOLDER, RUN_ROOT_PLACEHOLDER, PYTHON_PLACEHOLDER})
+_TEMPLATE_PLACEHOLDERS = frozenset(
+    {BRIEF_PLACEHOLDER, RUN_ROOT_PLACEHOLDER, PYTHON_PLACEHOLDER}
+)
 
 
 def _builtin_entry(slot: str, payload: dict) -> DomainEntry:
     """把登记表的一条记录装配成 :class:`DomainEntry`（开发期断言齐全）。"""
     invocation = tuple(str(a) for a in payload["invocation"])
-    if not any(BRIEF_PLACEHOLDER in a for a in invocation):
-        raise AssertionError(
-            f"内置登记表 {slot}.invocation 缺 {BRIEF_PLACEHOLDER}——brief 是唯一交付物，占位缺席＝调起即白跑"
-        )
+    assert any(BRIEF_PLACEHOLDER in a for a in invocation), (
+        f"内置登记表 {slot}.invocation 缺 {BRIEF_PLACEHOLDER}——"
+        "brief 是唯一交付物，占位缺席＝调起即白跑"
+    )
     return DomainEntry(
         slot=slot,
         entry=str(payload["entry"]),
         invocation=invocation,
-        lease_window_s_default=int(payload.get("lease_window_s_default", DEFAULT_LEASE_WINDOW_S)),
-        min_run_window_s=int(payload.get("min_run_window_s", DEFAULT_MIN_RUN_WINDOW_S)),
+        lease_window_s_default=int(
+            payload.get("lease_window_s_default", DEFAULT_LEASE_WINDOW_S)
+        ),
+        min_run_window_s=int(
+            payload.get("min_run_window_s", DEFAULT_MIN_RUN_WINDOW_S)
+        ),
     )
 
 
@@ -184,12 +189,15 @@ def builtin_registry(
     （名字合法性/kernel 不可跳）在 CLI 层做，这里只消费已核验集合。
     """
     skip = skip or frozenset()
-    entries = {slot: _builtin_entry(slot, payload) for slot, payload in BUILTIN_AGENTS.items() if slot not in skip}
+    entries = {
+        slot: _builtin_entry(slot, payload)
+        for slot, payload in BUILTIN_AGENTS.items()
+        if slot not in skip
+    }
     return DomainRegistry(entries=entries)
 
 
 def registry_path(run_dir: Path) -> Path:
     """入：``run_dir`` run 目录。出：旧注册件约定位置（已退役不再读取；
-    保留路径常量供运维识别机器上的遗留文件）。
-    """
+    保留路径常量供运维识别机器上的遗留文件）。"""
     return Path(run_dir) / "domain_plugins.json"

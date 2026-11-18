@@ -102,13 +102,14 @@ _DENY_KEY_RE = re.compile(
     r"|\bauth\b"
 )
 # 授权族键形（防线二注册件词表扫用——v1 词表内不得有任何能表达授权的键）
-_AUTHORITY_KEY_RE = re.compile(r"(?i)auth|permission|approv|grant|promot|archi[v]|tool|mcp|credential|secret")
+_AUTHORITY_KEY_RE = re.compile(
+    r"(?i)auth|permission|approv|grant|promot|archiv|tool|mcp|credential|secret"
+)
 
 
 def _walk_keys(node: object) -> list[str]:
     """递归收集 JSON 形结构的全部键名（dict 键＋list 穿透；值面不扫——
-    值归装配单源管，键面才是契约词表）。
-    """
+    值归装配单源管，键面才是契约词表）。"""
     keys: list[str] = []
     if isinstance(node, dict):
         for key, value in node.items():
@@ -125,8 +126,7 @@ def _walk_keys(node: object) -> list[str]:
 
 def test_spawn_env_injection_is_a_closed_documented_set() -> None:
     """env 侧：注入差集恰为文档五键＋父子同码面的 PYTHONPATH——差集之外零
-    渗入，底表整表保留。
-    """
+    渗入，底表整表保留。"""
     base = {"PATH": "/usr/bin", "HOME": "/root", "LD_LIBRARY_PATH": "/opt/cann"}
     table = domain_exec.spawn_env_table(
         self_stop_s=3600,
@@ -150,7 +150,9 @@ def test_spawn_env_injection_is_a_closed_documented_set() -> None:
     assert table["NPU_VISIBLE_DEVICES"] == "4,5"
 
     # 不租卡、无自停预算时：设备面与超时键均不注入
-    bare = domain_exec.spawn_env_table(self_stop_s=None, reap_mark="reap-c0r1", component="domain", base=base)
+    bare = domain_exec.spawn_env_table(
+        self_stop_s=None, reap_mark="reap-c0r1", component="domain", base=base
+    )
     assert "NPU_VISIBLE_DEVICES" not in bare
     assert "ASCEND_RT_VISIBLE_DEVICES" not in bare
     assert "TUNER_DOMAIN_E2E_TIMEOUT_S" not in bare
@@ -159,12 +161,13 @@ def test_spawn_env_injection_is_a_closed_documented_set() -> None:
 def test_spawn_pins_the_parent_import_root_so_child_runs_the_same_code() -> None:
     """父子同码面：PYTHONPATH 钉父进程 msagent 包所在根，已有值保序追加、
     重复不叠加。父进程从源码树起（run.py 的 sys.path.insert）时，子进程
-    不会掉回 site-packages 的旧安装快照。
-    """
+    不会掉回 site-packages 的旧安装快照。"""
     import tuner
 
     root = str(Path(list(tuner.__path__)[0]).resolve().parent)
-    table = domain_exec.spawn_env_table(self_stop_s=None, reap_mark="r", component="domain", base={"PATH": "/usr/bin"})
+    table = domain_exec.spawn_env_table(
+        self_stop_s=None, reap_mark="r", component="domain", base={"PATH": "/usr/bin"}
+    )
     assert table["PYTHONPATH"].split(os.pathsep)[0] == root
 
     appended = domain_exec.spawn_env_table(
@@ -205,10 +208,7 @@ def test_spawned_child_imports_the_parents_tuner(tmp_path: Path) -> None:
     # 负向腿：没有钉根（旧行为）＝诱饵赢
     without_pin = {**os.environ, "PYTHONPATH": str(decoy_root)}
     unpinned = subprocess.run(
-        [sys.executable, "-c", probe],
-        capture_output=True,
-        text=True,
-        cwd=cwd,
+        [sys.executable, "-c", probe], capture_output=True, text=True, cwd=cwd,
         env=without_pin,
     )
     assert unpinned.returncode == 0, unpinned.stderr
@@ -222,25 +222,25 @@ def test_spawned_child_imports_the_parents_tuner(tmp_path: Path) -> None:
         base={**os.environ, "PYTHONPATH": str(decoy_root)},
     )
     done = subprocess.run(
-        [sys.executable, "-c", probe],
-        capture_output=True,
-        text=True,
-        cwd=cwd,
+        [sys.executable, "-c", probe], capture_output=True, text=True, cwd=cwd,
         env=pinned,
     )
     assert done.returncode == 0, done.stderr
     assert Path(done.stdout.strip()).resolve() == parent_root
 
 
-def test_spawn_launches_exactly_the_registered_invocation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_spawn_launches_exactly_the_registered_invocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """argv 侧：真 spawn 的调起面＝登记表模板原样（除占位符替换）——
-    脊柱不追加内部旗标、不改序、不注入任何「顺便带上」的面。
-    """
+    脊柱不追加内部旗标、不改序、不注入任何「顺便带上」的面。"""
     run_dir = seed_run(tmp_path, state=_state(), resolved=True)
     _spawn_ready(run_dir)
     coordinator = coordinator_for(run_dir, extra_params={"skip_domains": ()})
     try:
-        tasks = handlers.plan_tasks(_planning_context(coordinator, phase=pm.DOMAIN_SERVING))
+        tasks = handlers.plan_tasks(
+            _planning_context(coordinator, phase=pm.DOMAIN_SERVING)
+        )
         assert [task.kind for task in tasks] == ["domain.spawn"]
 
         launch = _FakeLaunch(pid=424242)
@@ -268,11 +268,12 @@ def test_spawn_launches_exactly_the_registered_invocation(tmp_path: Path, monkey
 
 def test_brief_keys_carry_no_internal_spine_face(tmp_path: Path) -> None:
     """输入侧：真装配件键面递归扫——内部接口族键名一律缺席（handoff 是
-    唯一合法输入通道，内部面不得借道键名递入）。
-    """
+    唯一合法输入通道，内部面不得借道键名递入）。"""
     prior = tmp_path / "prior-round.json"
     prior.write_text(json.dumps({"status": "completed"}), encoding="utf-8")
-    brief = build_domain_brief(_sources(tmp_path, RESOLVED_BOTH_AXES, prior_artifacts=(str(prior),)))
+    brief = build_domain_brief(
+        _sources(tmp_path, RESOLVED_BOTH_AXES, prior_artifacts=(str(prior),))
+    )
     # 对照腿：真件非空壳（装配成形才谈得上「扫了什么」）
     assert brief["domain"] == "serving"
     assert brief["baseline_reference"]["launch"]["argv"]
@@ -289,8 +290,7 @@ def test_result_vocabulary_rejects_control_and_approval_faces(
 ) -> None:
     """result 侧：控制面四键（五裁①已出 v1）＋审批/晋升面键＋「自带
     measurements」一律拒收——外部插件缺省 Exploration-only，效果声明
-    只有 claimed_summary/iteration_log 两个诊断位。
-    """
+    只有 claimed_summary/iteration_log 两个诊断位。"""
     brief = build_domain_brief(_sources(tmp_path, RESOLVED_BOTH_AXES))
     assert _run_stub(tmp_path, brief) == 0
     result = _load(tmp_path, "result.json")
@@ -331,8 +331,7 @@ def test_proposal_vocabulary_rejects_self_promotion_and_measurement_faces(
 ) -> None:
     """proposal 侧：自晋升键（approved/adopted/outcome）与自测读数键
     （measured_delta_pct）一律拒——提案只有 expected_effect 声明位，
-    读数列归脊柱实测。
-    """
+    读数列归脊柱实测。"""
     brief = build_domain_brief(_sources(tmp_path, RESOLVED_BOTH_AXES))
     assert _run_stub(tmp_path, brief) == 0
     rel = "proposals/stub-serving-snapshot.json"
@@ -356,8 +355,7 @@ def test_proposal_vocabulary_rejects_self_promotion_and_measurement_faces(
 def test_builtin_table_grants_nothing() -> None:
     """登记面（代码内置时代）：登记表条目键面没有任何能表达授权的键——
     晋升/归档不是配置面，是 schema 变更（显式契约面）。模板占位符封闭
-    （{brief}/{run_root}/{python} 之外不认）；机器绝对路径不得出现在模板里。
-    """
+    （{brief}/{run_root}/{python} 之外不认）；机器绝对路径不得出现在模板里。"""
     from tuner.domains.registry import (
         _TEMPLATE_PLACEHOLDERS,
         builtin_registry,
@@ -381,8 +379,7 @@ def test_builtin_table_grants_nothing() -> None:
 
 def test_adjudication_has_no_claim_channel_and_verdicts_ignore_claims() -> None:
     """判定面：判卷入参无 claims 通道（签名即边界）；MEASURE 判定行两腿
-    对照——同实测、不同 claim，verdict 逐字段相等，claim 只进记列。
-    """
+    对照——同实测、不同 claim，verdict 逐字段相等，claim 只进记列。"""
     # 接口即边界：判卷签名里没有任何 claims 入参（测量只在脊柱）
     params = inspect.signature(dm.adjudicate_proposal).parameters
     assert not any("claim" in name.lower() for name in params), list(params)
@@ -425,9 +422,10 @@ def test_freeze_counts_only_spine_measure_dirs_never_plugin_workspace(
 ) -> None:
     """记账面：冻结计数只读脊柱量具目录（``round-N/<tag>/e2e``）——插件
     工作区里的「测量件」永不入账（双向对照：负腿插件侧摆满不数、正腿
-    脊柱侧一支即计——正腿证明负腿不是「计数器坏了」的空转钉）。
-    """
-    run_dir = seed_run(tmp_path, plugins=PLUGINS_PROBE, state=_state(), resolved=True)
+    脊柱侧一支即计——正腿证明负腿不是「计数器坏了」的空转钉）。"""
+    run_dir = seed_run(
+        tmp_path, plugins=PLUGINS_PROBE, state=_state(), resolved=True
+    )
     state_path = dm.domain_state_path(run_dir, 1)
     state = {
         **_read_state(run_dir),
@@ -440,16 +438,22 @@ def test_freeze_counts_only_spine_measure_dirs_never_plugin_workspace(
     # 负腿：插件工作区里摆「测量件」——冻结一律不数（测量主权在脊柱）
     plugin_side = _workspace(run_dir) / "e2e" / "perf" / "r1.json"
     plugin_side.parent.mkdir(parents=True)
-    plugin_side.write_text(json.dumps({"throughput_qps": 99999.0}), encoding="utf-8")
+    plugin_side.write_text(
+        json.dumps({"throughput_qps": 99999.0}), encoding="utf-8"
+    )
     # phase 位按契约喂脊柱相位（DOMAIN_SERVING）——判定面读的是 state 文件
     # 里的 domain_state（DOMAIN_MEASURE），phase 只进游标身份键（S4a-8 起
     # 经 pm.outer_of 投影、子态名不在相位词表会 KeyError fail-loud）
-    inputs = dm.freeze_domain_inputs(run_dir, phase="DOMAIN_SERVING", round_no=1)
+    inputs = dm.freeze_domain_inputs(
+        run_dir, phase="DOMAIN_SERVING", round_no=1
+    )
     assert inputs.get("perf_rounds_done") == 0
 
     # 正腿：同一支计数器认脊柱侧目录
     spine_side = Path(run_dir) / "round-1" / "p-x" / "e2e" / "perf" / "r1.json"
     spine_side.parent.mkdir(parents=True)
     spine_side.write_text("{}", encoding="utf-8")
-    refrozen = dm.freeze_domain_inputs(run_dir, phase="DOMAIN_SERVING", round_no=1)
+    refrozen = dm.freeze_domain_inputs(
+        run_dir, phase="DOMAIN_SERVING", round_no=1
+    )
     assert refrozen["perf_rounds_done"] == 1
