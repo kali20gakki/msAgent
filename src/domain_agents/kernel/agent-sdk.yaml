@@ -15,6 +15,8 @@ skill_roots:
   # importlib.resources 取不到普通路径；相对形式在 editable 树与
   # site-packages 轮两形态下都解析到 domain_agents/aisbench/skills。
   aisbench: ../aisbench/skills
+  # profile-agent 工具树同因（数据目录、非 Python 包），同用相对锚。
+  profile-agent: ../profile-agent/skills
 mcp_servers:
   msprof-mcp:
     transport: stdio
@@ -32,11 +34,11 @@ roles:
     skills:
     # 流程由 agent.md 主持；按职责显式选择操作技能。
     # 模型部署/释放与整网性能走 aisbench 工具（deploy-eval-v2 CLI）；
-    # 整网精度不在 kernel 角色测量范围（该工具不提供精度测试）。
+    # 整网精度不在 kernel 角色测量范围（该工具不提供精度测试）；
+    # 整网 profiling 采集分析委托 profile-agent 原生子代理（见 subagents）。
     - aisbench:ascend-llm-deployment
     - aisbench:ascend-llm-eval
     - aisbench:ascend-llm-release
-    - tuner:model-profiling-analysis
     - tuner:hotspot-op-attribution
     - tuner:vllm-operator-e2e-test
     - tuner:ascend-op-rebuild
@@ -52,8 +54,9 @@ roles:
     - operator:msdebug-basic-usage
     - operator:mstx-report-soft-sync
     - accuracy:compare-result-analyzer
-    # 完整整网分析能力，覆盖计算/通信/调度等瓶颈。
-    - profiler:*
+    # 整网分析栈随 E 相位委托给 profile-agent 子代理；profiler 组只留
+    # 流程内仍点名的 op-mfu-profiler（证据报告的算子 MFU 面）。
+    - profiler:op-mfu-profiler
     - basic:github-raw-fetch
     - benchmark:run-aisbench-evaluation
     mcp:
@@ -88,4 +91,33 @@ roles:
       - cannbot-skills/cannbot_read_skill
       - cannbot-skills/cannbot_read_file
     limits: {}
-    subagents: {}
+    # 整网 profiling 采集分析委托子代理执行（Agent 按注册名调起）。
+    # 子代理同后端/同 env/无角色时限 → 原生同会话路径，不另开调用预算。
+    subagents:
+    - profile-agent
+
+  # 整网 profiling 子代理：提示词随 profile-agent 包分发（AGENT.md），
+  # 技能取其包内两技能；工具面按其 AGENT.md 声明（Read/Glob/Grep/Bash）。
+  # 不给它 MCP 与下级子代理；服务生命周期与循环控制留在 kernel 角色。
+  profile-agent:
+    description: >-
+      Ascend NPU 整网 profiling 采集与分析子代理。collect 模式对在线服务做
+      预检、start/stop_profile 采集、逐 rank 离线解析与完整性检查并按目标
+      分析热点/通信/搬运证据；existing 模式只读分析已有 profiling 数据。
+      输入为统一 profiling-task.json（purpose/data_source/workload/
+      requirements/constraints/output），输出 report.md 与证据路径。不改
+      部署与负载、不重启服务、不决定模型循环停止。
+    system_prompt:
+      files:
+      - ../profile-agent/AGENT.md
+    skills:
+    - profile-agent:vllm-ascend-profiling-collect
+    - profile-agent:operator-npu-analyzer
+    tools:
+      builtin:
+      - read_file
+      - search
+      - shell
+      application: []
+      mcp: []
+    limits: {}

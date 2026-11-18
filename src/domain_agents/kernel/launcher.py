@@ -50,7 +50,10 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
             checkpoint_prompt += " 本次为续跑，代码和证据已恢复。读取最近证据，使用新进程重新确认载体生效。"
         if sdk is None:
             from domain_agents.common.agent_sdk import AgentSDK
-            sdk = AgentSDK(config_path=config_path, max_depth=0, max_calls=1)
+            # max_depth=1：装配注册的原生子代理（profile-agent——同后端/同
+            # env/无角色时限，走原生同会话路径，不消耗 max_calls 调用预算；
+            # 其自身无下级，深度 1 封顶）。max_calls=1 仍只计顶层调用。
+            sdk = AgentSDK(config_path=config_path, max_depth=1, max_calls=1)
         result = await sdk.run_role(
             "kernel", prompt=f"冻结输入文件：{brief_path}\nrun_root：{context.run_root}\n{checkpoint_prompt}\n{frozen}",
             workspace=context.workspace, run_dir=run_dir, run_id=context.brief["run_id"],

@@ -74,7 +74,12 @@ tests/benchmark/data/kv_cache_type_page_seqlen_4096_bs_1_profile_count_0/
 # DS_Store
 .DS_Store
 
+# deepagents 记忆中间件的本地 AGENT.md 草稿（working dir 任意位置）不入库。
+# 先禁后放：profile-agent 的 AGENT.md 是随包分发的角色提示词（kernel 的
+# agent-sdk.yaml system_prompt 引用它，缺件＝子代理角色解析失败），不属
+# 本地草稿忽略面；negation 生效前提＝其各级父目录均未被整目录排除。
 AGENT.md
+!src/domain_agents/profile-agent/AGENT.md
 
 # JetBrains IDE 测试报告（PyCharm 跑 pytest 时生成）
 .jb_sim.xml

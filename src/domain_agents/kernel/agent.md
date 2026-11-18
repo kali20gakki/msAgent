@@ -30,7 +30,7 @@ entry=reloop 时先核对前槽位的正式产物、同角色历史索引与当�
 |---|---|---|
 | 模型部署、健康/冒烟、服务释放与切换 | ascend-llm-deployment；释放细节 ascend-llm-release | service.json（service_id/endpoint/model/归属）、健康与冒烟证据、版本与实现 |
 | 整网性能测量、结果证据核验、持续供载 | ascend-llm-eval | 原生结果引用、execution/evidence/performance_validity 三态、逐轮指标、口径与噪声 |
-| 整网采集、离线解析、瓶颈分类 | model-profiling-analysis；按场景读取 profiler 技能 | profile manifest、逐 rank 数据与热点 |
+| 整网 profiling 采集与分析 | profile-agent 子代理（Agent 按注册名调起，统一 profiling-task.json） | report.md、热点与证据清单、逐 rank 原始数据路径 |
 | 热点排序、能力映射、源码定位与真实 shape | hotspot-op-attribution | 带证据的候选与源码/调用链 |
 | 算子基线、Bound、机制与单变量迭代 | ops-performance-tuning、msot-msopprof-operator-profiler | baseline、迭代、comparison.md |
 | 测试覆盖不足 | operator-accuracy-suite-generator、operator-performance-suite-generator、compare-result-analyzer | 独立参考、测试套、逐 case 结果 |
@@ -43,6 +43,8 @@ entry=reloop 时先核对前槽位的正式产物、同角色历史索引与当�
 vllm-operator-e2e-test 负责回灌和集成验证；完整 E2E 流程由本文件组织，保留/回退及继续/正常停止判定必须执行 tuner-workflow-controller 的脚本，不能由报告文本或模型主观决策替代。
 
 ascend-llm-deployment/eval/release 三技能共享 deploy-eval-v2 CLI 契约，先 `deploy-eval-v2 --version` 核对版本；技能内引用未装载技能（router/plan）的共享资料时，以 `deploy-eval-v2 export-contracts` 导出的当前契约与本次授权为准，不臆造字段。
+
+profile-agent 经 subagents 注册为原生子代理，用 Agent 按注册名调起并等待真实报告；任务书按其统一 JSON 契约写（purpose/data_source/workload/requirements/constraints/output），服务与负载的真实参数来自本次部署与冻结口径。其包级 references（collection_scenarios/data_guide/db_queries/msprof-analyze-cli）不随技能物化，调起时在提示中给出基准路径。子代理不改部署与负载、不重启服务、不决定模型循环停止——这些归本角色。
 
 msprof/cannbot 以运行时真实 MCP schema 为准。归因前完成算子调优技能、搬运/融合与 Triton 机制技能、cannbot 三来源映射：cannbot_list_skills(category="ops") → 按 DSL/症状检索 ops（图融合按需 graph）→ 读取命中 Skill/资料。必须检查知识库是否有实际内容，连接/工具注册成功不代表知识载荷可用；长资料使用 start_line 分页。缺 MCP 如实记录，不能杜撰调用或声称完成该来源检索。网络、安装和系统修改仍受本次授权限制。
 
@@ -96,15 +98,18 @@ flowchart TD
 
 产物写 evidence/workflow/baseline/。original 衡量累计效果，model_best 衡量本轮增量和回退；不能把上一轮候选当 original，不累加百分比。
 
-### E 整网 profiling
+### E 整网 profiling：委托 profile-agent 子代理
 
-对当前生效实现采集，通常是 model_best；若为已登记的暂留累计试验态，明确其补丁及恢复点，不冒称已验证 best。按 model-profiling-analysis 对冻结的各类负载独立预热、供载、start/stop、逐 rank 离线解析和完整性检查。新鲜且指纹匹配的 PRELUDE 画像可首轮复用，留证据。
+对当前生效实现采集，通常是 model_best；若为已登记的暂留累计试验态，明确其补丁及恢复点，不冒称已验证 best。整网 profiling 的采集与分析委托 profile-agent 子代理执行；本角色负责任务书、服务与循环控制：
 
-每次保留新实现后重新采集；回退后仅复用指纹匹配画像。不能改变实现后仍按旧热点清单批量优化。profiling 有开销，采集时吞吐不能当 D/Q 正式 perf。
+1. 按其统一 JSON 契约写 `evidence/workflow/round-N/profiling/profiling-task.json`：`purpose` 写本轮要回答的瓶颈问题；`data_source.type=collect` 时 `service` 取本次部署的 endpoint 与模型身份（service.json）、`targets` 按拓扑选目标节点，复用新鲜且指纹匹配的 PRELUDE/上轮画像时改 `type=existing` 给数据路径；`workload` 按 brief 冻结负载形状填 input/output/concurrency，request_count 覆盖采集窗口与爬坡余量（缺省由子代理按参数生成请求，需要精确复现 AISBench case 作负载时用 external 模式：本角色经 ascend-llm-eval 供载、子代理只配合采集窗口）；`requirements` 写本轮分析要求（可含预热排除 JIT、通信/搬运维度）；`constraints.allow_service_restart` 恒为 false，`max_collection_rounds` 按预算显式给；`output.profile_dir`/`analysis_dir` 给工作区内绝对路径且分开。
+2. 调起子代理（Agent 用注册名 profile-agent）时附任务书路径与包级 references 基准（`python -c "from importlib.resources import files; from pathlib import Path; print(Path(str(files('domain_agents.kernel'))).parent / 'profile-agent' / 'references')"` 定位——其 AGENT.md 中 references/ 相对路径以此为基准）。等待真实报告，不代写结论、不把调起成功当分析完成。
+3. 核对报告的实现指纹、负载、窗口与 rank 覆盖；缺件或证据不足时按其补采约束重调子代理，不绕过它自行采集。report.md、热点与证据清单、原始数据路径进本轮工作账，交 F–G 与 hotspot-op-attribution 做源码归因；只有时间线级数据的负载按报告声明的能力边界使用，不冒充完整算子统计。
+4. 采集时吞吐不能当 D/Q 正式 perf；每次保留新实现后重新采集，回退后仅复用指纹匹配画像；不能改变实现后仍按旧热点清单批量优化。
 
 ### F–G 瓶颈分类、归因和准入
 
-先用轻量 CSV 做计算/通信/搬运/Host/调度全局概览，再按需 MCP/DB/Timeline 深挖。按 hotspot-op-attribution 落盘候选、来源字段、占比的分母和重叠限制、真实 shape/dtype/stride/频次、来源仓/DSL、源码/wrapper/注册/dispatch/加载链和能力映射。
+在 profile-agent 子代理的报告与原始数据上，先用轻量 CSV 做计算/通信/搬运/Host/调度全局概览，再按需 MCP/DB/Timeline 深挖。按 hotspot-op-attribution 落盘候选、来源字段、占比的分母和重叠限制、真实 shape/dtype/stride/频次、来源仓/DSL、源码/wrapper/注册/dispatch/加载链和能力映射。
 
 通信中的通算融合/卡间流水、Transpose/Concat/Contiguous 搬运浪费同样映射能力，不按类型预排除。纯并行策略、调度、量化、超参等领域外问题留给后续域，不擅自修改。
 
@@ -188,7 +193,7 @@ python <tuner-workflow-controller技能目录>/scripts/tuner_workflow_eval.py \
     task.json                      # 输入、目标、预算、版本与证据索引
     baseline/                      # original/model_best、perf、口径
     round-001/
-      profiling/                   # manifest、逐 rank 数据、分析
+      profiling/                   # profiling-task、子代理 report 与逐 rank 数据
       hotspots.json                # 归因候选与负结果
       tuning/<operator>/           # 算子 baseline、候选、op_best、comparison
       redeploy/                    # diff、构建/加载、集成验证、恢复账
