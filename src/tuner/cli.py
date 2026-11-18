@@ -849,7 +849,16 @@ def _stop(args: argparse.Namespace) -> int:
     run = _read_run(run_dir)
     if run is None:
         return 1
+    from tuner.kernel_stop import stop_kernel_attempts
+
     if not process.run_process_alive(run_dir):
+        reports = stop_kernel_attempts(run_dir, source="tuner stop", grace=args.grace)
+        if reports:
+            if args.as_json:
+                print(json.dumps({"terminated": True, "kernel_exits": reports}, ensure_ascii=False))
+            else:
+                console.print_success("已停止该 run 遗留的算子优化进程")
+            return 0
         reason = run.get("stop_reason") or "无停止记录"
         if args.as_json:
             print(
@@ -865,6 +874,7 @@ def _stop(args: argparse.Namespace) -> int:
         return 1
     pid = process.read_pid(run_dir) or 0
     stopped = process.terminate_run(run_dir, grace_seconds=args.grace)
+    reports = stop_kernel_attempts(run_dir, source="tuner stop", grace=args.grace) if stopped else []
     if args.as_json:
         print(
             json.dumps(
@@ -872,6 +882,7 @@ def _stop(args: argparse.Namespace) -> int:
                     "terminated": bool(stopped),
                     "pid": pid,
                     "grace_seconds": args.grace,
+                    **({"kernel_exits": reports} if reports else {}),
                 },
                 ensure_ascii=False,
             )
@@ -1129,6 +1140,7 @@ def _follow(args: argparse.Namespace) -> int:
                 except subprocess.TimeoutExpired:
                     child.kill()
     except KeyboardInterrupt:
+        stopping = True
         if child is not None and child.poll() is None:
             child.send_signal(signal.SIGTERM)
             try:
@@ -1141,6 +1153,10 @@ def _follow(args: argparse.Namespace) -> int:
             child.kill()
     if child is not None:
         code = child.wait()
+        if stopping:
+            from tuner.kernel_stop import stop_kernel_attempts
+
+            stop_kernel_attempts(run_dir, source="tuner follow Ctrl+C")
         if code:
             console.print_error(f"tuner run 退出码 {code}，详细日志：{log_path}")
         return code

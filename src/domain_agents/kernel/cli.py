@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .artifacts import inspect_output, pack
+from .checkpoints import complete_round, track_source
 from .context import KernelContext
 from .contracts import ContractError
 from .delivery import deliver, negative_result
@@ -49,6 +50,13 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("validate-input")
     sub.add_parser("validate-output")
     sub.add_parser("render-prompt")
+    p = sub.add_parser("track-source", help="Enroll an isolated source/build directory before editing")
+    p.add_argument("--source-dir", required=True, help="Existing dedicated directory in the kernel workspace")
+    p = sub.add_parser("checkpoint", help="Publish a completed baseline or optimization round")
+    p.add_argument("--round", type=int, required=True)
+    p.add_argument("--decision", choices=["baseline", "keep", "rollback"], required=True)
+    p.add_argument("--summary", required=True, help="Outcome, selected best and next step")
+    p.add_argument("--evidence", required=True, help="Completed measurement/decision file relative to evidence_dir")
     p = sub.add_parser("restore")
     p.add_argument("--context", required=True)
     p.add_argument("--label")
@@ -114,6 +122,10 @@ def main(argv: list[str] | None = None) -> int:
                   + f"\n本地启动器解析的 run_root：{context.run_root}\nworkspace：{context.workspace}\n"
                   + "\nI/O 基于 domain_agent_io_contract.md v1.4（domain/slot 字段合并形）；domain='kernel' 即路由键。")
             return 0
+        elif args.command == "track-source":
+            output = track_source(context, args.source_dir)
+        elif args.command == "checkpoint":
+            output = complete_round(context, args.round, args.decision, args.summary, args.evidence)
         elif args.command == "prepare":
             output = prepare(context, args.context)
         elif args.command == "restore":

@@ -3,7 +3,7 @@
 注册件 ``invocation`` 指向本模块（``python -m
 domain_agents.kernel.kernel_agent_entry --brief {brief}
 --run-root {run_root}``）。机器面零改：spawn/collect、租约梯、REAP、崩溃
-恢复全部照旧——本件只是 argv 模板的一个普通 python 进程。
+恢复仍由执行器管理。进程为每次尝试写 kernel_exit.json，供 workflow 收账。
 
 ``--config``（agent-sdk.yaml 路径）不进登记表模板（模板只认
 {brief}/{run_root}/{python} 三个占位符、不许机器绝对路径）。解析序＝
@@ -128,13 +128,13 @@ def resolve_config_path(cli_value: str | None) -> str:
     )
 
 
-def _invoke(args: argparse.Namespace) -> None:
+def _invoke(args: argparse.Namespace, resume: bool) -> None:
     from domain_agents.kernel.launcher import invoke_kernel
 
     async def review(context: Any, result: dict[str, Any], check: dict[str, Any]) -> dict[str, Any]:
         return await spine_review(context.brief, result)
 
-    asyncio_run = asyncio.run(
+    asyncio.run(
         invoke_kernel(
             brief_path=Path(args.brief),
             run_root=Path(args.run_root),
@@ -142,9 +142,9 @@ def _invoke(args: argparse.Namespace) -> None:
             run_dir=Path(args.run_root),
             review=review,
             cleanup=kernel_cleanup,
+            resume=resume,
         )
     )
-    return asyncio_run
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -164,13 +164,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--brief", required=True, help="handoff_brief.json 落盘路径")
     parser.add_argument("--run-root", required=True, help="run 目录绝对路径")
+    parser.add_argument("--resume", action="store_true", help="从同一工作区最后完整轮次续跑")
     args = parser.parse_args(argv)
     try:
-        _invoke(args)
+        from .context import KernelContext
+        from .lifecycle import run_attempt
+
+        context = KernelContext.load(Path(args.brief), Path(args.run_root))
+        return run_attempt(context, lambda resume: _invoke(args, resume), resume=args.resume)
     except Exception as exc:  # noqa: BLE001 - 进程壳：任何失败都转 stderr＋非零退出
         print(f"{ENTRY_NAME}: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
-    return 0
 
 
 if __name__ == "__main__":

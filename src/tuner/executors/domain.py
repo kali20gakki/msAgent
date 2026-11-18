@@ -417,7 +417,7 @@ def read_spawn_record(workspace: Path) -> dict[str, Any] | None:
 
 
 def _gate_crash_recovery(
-    brief: dict[str, Any], result_path: Path
+    brief: dict[str, Any], result_path: Path, kernel_failure: str | None = None
 ) -> tuple[str, list[str], Path | None]:
     """闸①的判卷面：盘上卷过验账才算「已交卷」。
 
@@ -431,7 +431,7 @@ def _gate_crash_recovery(
     * ``quarantine_failed``：隔离动作本身失败（改名不成）——证据不能覆盖、
       重跑不能带坏卷，契约拒交机器层/人工处置。
     """
-    errors: list[str]
+    errors = ["result.json 不是 JSON 对象"]
     try:
         result = json.loads(result_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -445,10 +445,12 @@ def _gate_crash_recovery(
             f"{e.field}: {e.message}"
             for e in verify_domain_result(brief, result)
         ]
+    if kernel_failure:
+        errors.append(kernel_failure)
     if not errors:
         return "accepted", [], None
     quarantined = result_path.with_name(
-        f"{result_path.name}.rejected-{int(time.time())}"
+        f"{result_path.name}.rejected-{time.time_ns()}"
     )
     try:
         result_path.rename(quarantined)
@@ -539,7 +541,38 @@ def _final_kill_spawned(pid: int) -> None:
 # ---------------------------------------------------------------- spawn
 
 
+def _is_kernel_entry(slot, argv):
+    return slot == pm.KERNEL_SLOT_KEY and isinstance(argv, (tuple, list)) and any(
+        flag == "-m" and module == "domain_agents.kernel.kernel_agent_entry"
+        for flag, module in zip(argv, argv[1:])
+    )
+
+
 def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    params = context.task.params
+    brief = params.get("brief")
+    slot = params.get("slot") or (brief.get("domain") if isinstance(brief, dict) else None)
+    if not _is_kernel_entry(slot, params.get("invocation")):
+        return _spawn(context, deps)
+
+    from domain_agents.kernel.lifecycle import KernelBusy, exclusive_lock
+
+    workspace = kernel_round_dir(Path(deps.run_dir), int(params.get("macro_cycle", 0)),
+                                 int(params.get("round_no", 0)))
+    try:
+        with exclusive_lock(workspace / ".kernel-spawn.lock"):
+            previous = read_spawn_record(workspace) or {}
+            pid = previous.get("pid")
+            if previous.get("kernel_exit_protocol") == 1 and isinstance(pid, int) and _pid_alive(pid):
+                # Before the first result exists a duplicate spawn could already
+                # erase the live child's PID and its unique REAP mark.
+                return succeeded(metrics={"still_running": True, "pid": pid})
+            return _spawn(context, deps)
+    except KernelBusy as exc:
+        return failed(str(exc), ERROR_SCRIPT)
+
+
+def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """发车一个域轮插件进程（``domain.spawn``）。
 
     入：``context.task.params`` 需含 ``slot``／``macro_cycle``／``round_no``／
@@ -619,6 +652,26 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     result_path = Path(result_str)
     workspace.mkdir(parents=True, exist_ok=True)
     brief_path = workspace / BRIEF_FILE_NAME
+    supervised = _is_kernel_entry(slot, invocation)
+    previous = (read_spawn_record(workspace) or {}) if supervised else {}
+    prior_exit = None
+    retry = previous.get("kernel_exit_protocol") == 1 and int(params.get("spawn_attempt") or 1) > 1
+    if retry:
+        from domain_agents.kernel.contracts import read_json
+
+        # A retry belongs to the original handoff. In particular, never rewrite
+        # the frozen input if a caller supplies a different resource grant or plan.
+        try:
+            if (read_json(brief_path) != brief or previous.get("brief_path") != str(brief_path)
+                    or previous.get("result_path") != str(result_path) or not previous.get("reap_mark")
+                    or type(previous.get("pid")) is not int or previous["pid"] <= 0):
+                raise ValueError("previous spawn record or frozen brief differs")
+            prior_exit = _kernel_exit(previous, brief_path, deps)
+        except (OSError, ValueError, KeyError) as exc:
+            return failed(
+                f"算子重试无法核对原委任状（{exc}）。请使用原 run 的 brief 和进程记录重提",
+                ERROR_CONTRACT,
+            )
 
     # ── 三闸①：崩溃恢复优先（§3.1-2）——盘上已有回账件不盲目重跑。
     # 卷要在场**且过验账**才算「已交卷」：半写的卷（被杀在 flush 中途）或
@@ -627,8 +680,13 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 留证、发新车；隔离动作本身失败才契约拒（证据不能覆盖、重跑不能带坏卷）
     quarantine_metrics: dict[str, Any] | None = None
     if result_path.is_file():
+        kernel_failure = None
+        if previous.get("kernel_exit_protocol") == 1:
+            exit_report = prior_exit or _kernel_exit(previous, brief_path, deps)
+            if exit_report["state"] == "failed":
+                kernel_failure = exit_report["message"]
         verdict, gate_errors, quarantined_path = _gate_crash_recovery(
-            brief, result_path
+            brief, result_path, kernel_failure
         )
         if verdict == "accepted":
             return succeeded(
@@ -655,6 +713,53 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "quarantined_result": str(quarantined_path or result_path),
             "quarantine_reasons": gate_errors[:6],
         }
+
+    retry_state = {}
+    resume_kernel = False
+    reopened_receipt = None
+    if retry and prior_exit["state"] == "failed":
+        from domain_agents.kernel.contracts import atomic_json
+
+        # Preserve the previous error before the entry publishes a new running
+        # report. Clean orphaned descendants by the previous unique token only.
+        history = workspace / f"kernel-exit-attempt-{int(params['spawn_attempt']) - 1}.json"
+        atomic_json(history, prior_exit)
+        retry_state = {"previous_attempt_id": previous["reap_mark"],
+                       "previous_kernel_exit": str(history),
+                       "retry_reaped_pids": reap_by_mark(previous["reap_mark"])}
+        # If the child never reached its entrypoint there is no state to restore.
+        # A matching running/failed boot record is handled by the CLI itself.
+        resume_kernel = (workspace / ".kernel-checkpoints" / "latest.json").is_file()
+        if not resume_kernel:
+            from domain_agents.kernel.lifecycle import REPORT_NAME
+            try:
+                saved = read_json(workspace / REPORT_NAME)
+                resume_kernel = (saved.get("pid") == previous["pid"]
+                                 and saved.get("attempt_id") == previous["reap_mark"])
+            except ValueError:
+                pass
+    elif retry and not result_path.exists():
+        # The established needs_input recovery protocol moves the old result
+        # after supplying input. Keep its receipt and permit this handoff only.
+        from domain_agents.kernel.context import KernelContext
+
+        session = KernelContext.load(brief_path, Path(deps.run_dir))
+        receipt = session.writable(session.evidence / "invocation_receipt.json")
+        archived = workspace / f"kernel-receipt-attempt-{int(params['spawn_attempt']) - 1}.json"
+        try:
+            previous_receipt = read_json(receipt if receipt.exists() else archived)
+        except ValueError:
+            previous_receipt = {}
+        if (previous_receipt.get("attempt_id") != previous["reap_mark"]
+                or previous_receipt.get("domain_status") != "needs_input"):
+            return failed(
+                "算子已完成，但工作区缺少已验收的结果。请核对并恢复原算子结果后重新收账",
+                ERROR_CONTRACT,
+            )
+        if receipt.exists():
+            reopened_receipt = (receipt, archived)
+        retry_state = {"previous_attempt_id": previous["reap_mark"], "previous_kernel_receipt": str(archived)}
+        resume_kernel = True
 
     # ── 三闸②：卡忙检查（租借型；探不出＝警告后继续，GEAK 态度）
     busy_note = ""
@@ -695,9 +800,10 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
 
     # ── brief 落盘（单点写盘：生成器纯装配、本执行器交付）
-    brief_path.write_text(
-        json.dumps(brief, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    if not retry:
+        brief_path.write_text(
+            json.dumps(brief, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
     for sub in ("scratch", "evidence"):
         (workspace / sub).mkdir(parents=True, exist_ok=True)
 
@@ -710,6 +816,8 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
     except ValueError as exc:
         return failed(str(exc) + "——核对注册件 invocation", ERROR_CONTRACT)
+    if resume_kernel and "--resume" not in argv:
+        argv.append("--resume")
 
     reap_mark = uuid.uuid4().hex
     component = f"domain:{slot}:c{macro_cycle}-r{round_no}"
@@ -723,13 +831,19 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     started_epoch = time.time()
     deadline_epoch = started_epoch + lease_window_s
+    # A transient gateway error from an older attempt must not determine the
+    # next attempt's failure class. spawn.json points collect to the current logs.
+    stdout_path = workspace / (f"spawn.{reap_mark}.stdout.log" if retry else STDOUT_LOG_NAME)
+    stderr_path = workspace / (f"spawn.{reap_mark}.stderr.log" if retry else STDERR_LOG_NAME)
     try:
+        if reopened_receipt:
+            reopened_receipt[0].replace(reopened_receipt[1])
         pid = _launch(
             argv,
             env=env,
             cwd=workspace,
-            stdout_path=workspace / STDOUT_LOG_NAME,
-            stderr_path=workspace / STDERR_LOG_NAME,
+            stdout_path=stdout_path,
+            stderr_path=stderr_path,
         )
     except OSError as exc:
         return failed(
@@ -751,12 +865,18 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "self_stop_s": self_stop_s if self_stop_s > 0 else None,
         "brief_path": str(brief_path),
         "result_path": str(result_path),
-        "stdout_log": str(workspace / STDOUT_LOG_NAME),
-        "stderr_log": str(workspace / STDERR_LOG_NAME),
+        "stdout_log": str(stdout_path),
+        "stderr_log": str(stderr_path),
+        **retry_state,
     }
-    (workspace / SPAWN_FILE_NAME).write_text(
-        json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    if supervised:
+        from domain_agents.kernel.contracts import atomic_json
+        record["kernel_exit_protocol"] = 1
+        atomic_json(workspace / SPAWN_FILE_NAME, record)
+    else:
+        (workspace / SPAWN_FILE_NAME).write_text(
+            json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
 
     rel_brief = _rel(deps, brief_path)
     rel_spawn = _rel(deps, workspace / SPAWN_FILE_NAME)
@@ -811,11 +931,19 @@ def _classify_exit_without_result(stderr_tail: str) -> str:
     """入：``spawn.stderr.log`` 的尾段。出：命中已知瞬时网关信号即
     :data:`ERROR_GATEWAY_TRANSIENT`（退避节奏见
     ``phases/handlers.py::PlanContext.gateway_backoff_remaining_s``），
-    其余原样 :data:`ERROR_SCRIPT`（不猜，走既有的快速失败路径）。"""
+    其余原样 :data:`ERROR_SCRIPT`（不猜，走既有的快速失败路径）。
+    """
     lowered = stderr_tail.lower()
     if any(signature in lowered for signature in _GATEWAY_TRANSIENT_SIGNATURES):
         return ERROR_GATEWAY_TRANSIENT
     return ERROR_SCRIPT
+
+
+def _kernel_exit(record, brief_path, deps):
+    from domain_agents.kernel.lifecycle import observe_exit
+
+    return observe_exit(brief_path, Path(deps.run_dir), pid=record["pid"],
+                        attempt_id=record["reap_mark"])
 
 
 def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
@@ -908,6 +1036,7 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
     deadline_epoch = float(raw_deadline)
+    supervised = slot == pm.KERNEL_SLOT_KEY and record.get("kernel_exit_protocol") == 1
 
     # ── 有界轮询：卷、进程、租约三信号任一到位即出循环
     deadline_wait = time.monotonic() + max(0.0, max_wait_s)
@@ -915,14 +1044,27 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         has_result = result_path.is_file()
         alive = _pid_alive(pid)
         expired = time.time() >= deadline_epoch
-        if has_result or not alive or expired:
+        if (has_result and not supervised) or not alive or expired:
             break
         if time.monotonic() >= deadline_wait:
             break
         time.sleep(min(POLL_INTERVAL_S, max(0.1, deadline_wait - time.monotonic())))
 
     # ── 终态三分
-    if result_path.is_file():
+    alive = _pid_alive(pid)
+    # A kernel can write its proposal before SDK finalization or host review fails.
+    # Wait for the entry's terminal outcome before accepting that file.
+    if supervised and not alive:
+        report = _kernel_exit(record, brief_path, deps)
+        if report["state"] == "failed":
+            stderr_tail = _tail(Path(str(record["stderr_log"])))
+            return failed(
+                report["message"], _classify_exit_without_result(stderr_tail),
+                metrics={"kernel_exit": report, "exit_without_result": not result_path.is_file(),
+                         "pid": pid, "reaped_pids": reap_by_mark(str(record["reap_mark"])),
+                         "stdout_tail": _tail(Path(str(record["stdout_log"]))), "stderr_tail": stderr_tail},
+            )
+    if result_path.is_file() and (not supervised or not alive):
         return _collect_result(
             brief,
             result_path,
@@ -931,7 +1073,7 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             deps=deps,
         )
 
-    if not _pid_alive(pid):
+    if not alive:
         # 无卷退出：REAP 照做（死主进程也可能留着 daemonize 的子孙）
         reaped = reap_by_mark(str(record.get("reap_mark") or ""))
         stderr_tail = _tail(Path(str(record.get("stderr_log") or "")))
@@ -971,6 +1113,8 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 "pid": pid,
                 "reaped_pids": reaped,
                 "lease_window_s": record.get("lease_window_s"),
+                **({"kernel_exit": _kernel_exit(record, brief_path, deps)}
+                   if supervised and not _pid_alive(pid) else {}),
             },
         )
 

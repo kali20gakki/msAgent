@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from . import validation
+from .checkpoints import complete_round, register_plan
 from .context import KernelContext, plan_signature, source_manifest
 from .contracts import ContractError, atomic_json, finite_number, read_json, require
 from .execution import run_command
@@ -23,6 +24,7 @@ def prepare(context: KernelContext, plan_ref: str) -> dict:
     snapshot = context.writable(root / "manifest.json")
     if snapshot.exists():
         raise ContractError("baseline snapshot already exists; use a new workspace to reset")
+    register_plan(context, plan_ref, plan_signature(plan))
     manifest = source_manifest(plan)
     for name in plan["files"]:
         if name not in manifest:
@@ -181,6 +183,10 @@ def self_test(context: KernelContext, plan_ref: str, label: str, *,
                 summary["selection"]["action"] = "stop"
             atomic_json(context.evidence / "selection.json", summary["selection"])
             atomic_json(context.writable(directory / "validation.json"), summary)
+    if summary.get("restore", {}).get("runtime_revalidation_required"):
+        # The raw validation and restore.json describe the interrupted rollback.
+        # It is not a completed iteration for delivery or for resumption.
+        return summary
     local_log_path = context.writable(context.evidence / "local_iteration_log.json")
     local_log = (read_json(local_log_path) if local_log_path.exists() else
                  {"local_profile": plan["local_profile"], "official_contract": False, "rounds": []})
@@ -191,4 +197,11 @@ def self_test(context: KernelContext, plan_ref: str, label: str, *,
                                 "e2e_measured": False,
                                 "validation": str((directory / "validation.json").relative_to(context.workspace))})
     atomic_json(local_log_path, local_log)
+    if "selection" in summary:
+        decision = "baseline" if label == "baseline" else (
+            "keep" if summary["selection"]["kept"] else "rollback")
+        number = sum(r["label"] != "baseline" for r in local_log["rounds"])
+        complete_round(context, number, decision,
+                       f"{label}: {summary['selection']['reason']}; best={summary['selection']['best_label']}",
+                       f"tests/{label}/validation.json", local_harness=True)
     return summary

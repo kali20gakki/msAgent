@@ -200,7 +200,24 @@ python <tuner-workflow-controller技能目录>/scripts/tuner_workflow_eval.py \
   <process.result_path 指定文件>    # 只在结束时原子交付
 ```
 
-这是 role 私有账约定，不增加 result 封闭键，也不是已经实施的统一进度 state.json。支持库的 evidence/tests、selection.json、validation.json 仍是实际测量依据，workflow 只引用。private_state 指向可恢复索引；续跑核对源码、载体、量具与身份，不因“已完成”文字跳过验证。
+这是 role 私有账约定。支持库的 evidence/tests、selection.json、validation.json 仍是实际测量依据，workflow 只引用。private_state 指向可恢复索引。续跑先核对源码、载体、量具与身份，再按检查点中的阶段继续。
+
+### 完成一轮并保存进度
+
+- 启动器会给出已恢复的轮号、结论和证据路径。轮号 `-1` 表示还没完成基线，`0` 表示 D 的双锚已建立。续跑时先读上轮证据，恢复记录的热点、阶段、op_best 与 model_best，再验证载体和量具。
+- 自主执行时，把可修改的算子源码副本、构建产物和起服脚本放在 brief 的 `scratch_dir`；测量日志、每轮结论及下一步计划放在 `evidence_dir`，提案放在 `workspace/proposals/`。输入模型、只读工程和共享 profiling 数据保留为原路径引用，不复制进检查点。服务或设备进程必须在有效租约下重新拉起、确认实际加载的代码。
+- 如工程需要把可修改源码或载体放在默认目录外，先在 workspace 内建立本次专用的目录，在基线发布和首次改码前调用 `python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" track-source --source-dir <目录>` 登记；每个目录各调用一次。使用 kernel_context 计划时，prepare 自动登记计划的 source_dir/runtime_files。
+- 发布 D 基线后，每个完成 H–L 验证且落实保留或回退的算子候选均发布检查点，跨热点沿用递增轮号。在摘要中写明热点、恢复后的源码与载体、op_best、model_best 和应接着执行的阶段（H–L、O、Q 或 E/G）。若随后的 R 按脚本结论改变模型保留状态或恢复原 best，先完成恢复和复验，再用下一轮号保存这次完整的外层决定。内层 `keep` 只保留 op_best，R 的 `tentative` 仍按上面的暂留规则处理。
+- 先把实测结果和取舍写入独立证据文件，再用启动器给定的 Python 执行下列命令，成功后才能开始下一轮或交卷。最后一项是相对 `evidence_dir` 的证据文件路径。回退轮也要发布，源码必须已恢复到该阶段脚本或测量选定的 best。中断的测试或未完成的回退不能发布。
+
+  证据文件是 JSON。例如第 4 轮被淘汰且最佳轮仍是 3，写入 `{"round":4,"decision":"rollback","best_round":3,"artifacts":["round-4/test.log"]}`。artifacts 的各项必须指向 evidence_dir 内已落盘且非空的实测记录或失败日志。基线与保留轮的 best_round 等于当前轮号。
+
+  ```sh
+  python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" checkpoint --round 0 --decision baseline --summary "基线耗时、已确认的载体、下一步" --evidence baseline.json
+  python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" checkpoint --round 1 --decision keep --summary "保留原因、当前 best、下一步" --evidence round-1.json
+  ```
+
+- 将示例中的路径、测量摘要和轮号替换为本次真实值。淘汰使用 `--decision rollback`。这里的 checkpoint 保存可恢复文件，R 使用的 `--checkpoint` 给判定脚本提供候选池与预算，两处按各自协议写入。支持库的 `test` 在完成决策和回退复验后自动发布，使用该命令的回合无需另调 checkpoint。交付的算子迭代日志只计已发布的算子候选轮。
 
 ## 5. 收尾与结构化交付
 
