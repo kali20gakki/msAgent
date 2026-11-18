@@ -28,9 +28,15 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
     try:
         if sdk is None:
             # max_depth=1：装配注册的原生子代理（profile-agent——同后端/同
-            # env/无角色时限，走原生同会话路径，不消耗 max_calls 调用预算；
-            # 其自身无下级，深度 1 封顶）。max_calls=1 仍只计顶层调用。
-            sdk = AgentSDK(config_path=config_path, max_depth=1, max_calls=1)
+            # env/无角色时限，走原生同会话路径；其自身无下级，深度 1 封顶）。
+            # 预算语义（真机实锤修正）：根调用与每次原生 Agent spawn 各扣一次
+            # max_calls——sdk._run 对 depth=0 的根调用也扣、NativeAgents.
+            # tool_hook 对 spawn 扣同一份 dict。旧注释「不消耗调用预算／
+            # 只计顶层」两处皆误：max_calls=1 时根调用独占预算，profile-agent
+            # 的任何 Agent 调用都被 "Subagent call budget exhausted" 拒绝，
+            # 生产入口结构性调不起子代理。32＝SDK 缺省口径（sdk_entry 域
+            # 槽位同值）；真预算是会话步数（max_turns），不靠调用数设帽。
+            sdk = AgentSDK(config_path=config_path, max_depth=1, max_calls=32)
         result = await sdk.run_role(
             "kernel", prompt=f"冻结输入文件：{brief_path}\nrun_root：{context.run_root}\n{frozen}",
             workspace=context.workspace, run_dir=run_dir, run_id=context.brief["run_id"],

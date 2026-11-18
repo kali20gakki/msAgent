@@ -25,6 +25,7 @@
 | 4 | 独立 venv 安装 ais_bench 长时间失败（本例 40 分钟超时） | 镜像源时段性受限（pypi 大依赖如 pyarrow/torch 下载极慢） | ①错峰重试；②先用 `uv pip download`/`pip download` 在网络好的时段拉 wheel、离线安装；③实在不可得走"回退纪律"（见下） | 本例独立 venv 失败后，修复 #1 直接复用主推理 venv（m3-env）成功 |
 | 5 | golden 模式报 `AISBenchConfigError: TMAN-CFG-002 config content miss required param 'summarizer'` | AISBench 任务配置缺 `summarizer` 段（CLI `--summarizer` 或配置文件字段） | 补 summarizer 参数（默认 `example`）后重跑 | round-2 golden 首轮失败、补参后通过 |
 | 6 | `import ais_bench` 报 `undefined symbol` / ABI 类错误 | ais_bench 安装于一个 torch 版本环境后，环境内 torch 被升降级 | 在目标解释器环境内重装 ais_bench | — |
+| 7 | 独立 venv 里 `import pyarrow` 报 NumPy 1.x ABI 错误（`_ARRAY_API not found` 族），pandas 同栈损坏 | venv 自由解析漂到 numpy 2.5.5 + pandas 3.1.1，而系统/随栈 pyarrow 15 按 numpy 1.x ABI 编译（pyarrow<16 不支持 numpy 2） | **钉回 numpy（勿动系统 pyarrow）**：`pip install 'numpy==1.26.4' 'pandas==2.2.3'` | 2026-11 profile-agent 首验实测：钉回后采集/分析链全恢复 |
 
 ## 关键纪律
 

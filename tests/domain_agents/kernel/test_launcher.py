@@ -109,6 +109,32 @@ class LauncherTests(unittest.TestCase):
                 self.run_launcher(None, cleanup)
         self.assertEqual(self.events, ["cleanup"])
 
+    def test_default_sdk_construction_leaves_budget_for_native_spawns(self):
+        """真机实锤（profile-agent 首验）：缺省构造面曾设 max_calls=1——
+        sdk._run 对根调用也扣一次预算，Agent 调用全部 "Subagent call
+        budget exhausted"、生产入口结构性调不起子代理。本钉锁缺省构造
+        面：max_depth=1 封顶不变，max_calls 必须为原生 spawn 留出预算。"""
+        owner = self
+        captured = {}
+
+        class FakeSDK:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+            async def run_role(self, role, **kwargs):
+                data = negative_result(owner.context, status="needs_input", detail="fixture",
+                                       turns_used=0, runtime="fixture")
+                return SimpleNamespace(status="completed", data=data, error=None,
+                                       usage={"num_turns": 3}, invocation_id="fixture")
+
+            async def aclose(self):
+                pass
+
+        with patch("domain_agents.common.agent_sdk.AgentSDK", FakeSDK):
+            self.run_launcher(None)
+        self.assertEqual(captured["max_depth"], 1)
+        self.assertEqual(captured["max_calls"], 32)
+
     def test_sdk_failure_cannot_be_overridden_by_domain_status(self):
         with self.assertRaisesRegex(ContractError, "did not complete"):
             self.run_launcher(self.sdk(status="timed_out"))

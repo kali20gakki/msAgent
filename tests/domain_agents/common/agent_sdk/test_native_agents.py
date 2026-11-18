@@ -190,6 +190,59 @@ def test_native_spawns_enforce_shared_limits(tmp_path, limit):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("max_calls,permitted", [(1, False), (2, True)])
+def test_root_invocation_and_native_spawns_share_the_call_budget(tmp_path, monkeypatch, max_calls, permitted):
+    """双向对照钉 max_calls 语义：根调用与原生 spawn 扣同一份预算。
+
+    sdk._run 对 depth=0 的根调用也扣一次、NativeAgents.tool_hook 对每次
+    Agent spawn 扣同一份 dict。真机实锤（profile-agent 首验）：launcher 旧
+    注释按「原生不消耗预算／只计顶层调用」设 max_calls=1，根调用独占预算后
+    任何 Agent 调用都报 "Subagent call budget exhausted"、生产入口结构性
+    调不起子代理——max_calls=1 拒 spawn、max_calls=2 放行即本钉双向对照。"""
+    child = SubagentSpec("child", "Analyze", BackendSpec("claude", "model"),
+                         "Analyze.", (), (), ToolPolicy(), ToolRegistry())
+    call = AgentCall("main", BackendSpec("claude", "model"), "Call the child.", (), (),
+                     ToolPolicy(builtin=("shell",)), ToolRegistry(), "run", "root", "Analyze.",
+                     tmp_path, tmp_path / "run", "approve", subagents={"child": child})
+    decisions = []
+
+    async def execute(self, gate):
+        graph = NativeAgents(self, cc, gate)
+        await graph.options()
+        decisions.append(await graph.tool_hook(
+            {"tool_name": "Agent", "tool_input": {"subagent_type": "child", "prompt": "work"}},
+            "spawn", None))
+        return "done", None
+
+    monkeypatch.setattr(ClaudeInvocation, "execute", execute)
+
+    async def scenario():
+        async with AgentSDK(max_depth=1, max_calls=max_calls, max_concurrency=1) as sdk:
+            result = await sdk.run(call)
+        assert result.status == "completed", result.error
+
+    asyncio.run(scenario())
+    decision = decisions[0]["hookSpecificOutput"]
+    assert decision["permissionDecision"] == ("allow" if permitted else "deny")
+    if not permitted:
+        assert "budget" in decision["permissionDecisionReason"]
+
+
+def test_subagent_prompt_educates_fresh_foreground_spawns(tmp_path):
+    """真机实锤：模型首次 Agent 调用带 run_in_background: true 被 hook 拒
+    （Only fresh, foreground registered children are authorized）——注册
+    教育面此前没写「禁止 background/resume」，模型只能撞墙学、白烧一轮。
+    提示面必须预先写明这两个字段禁传。"""
+    async def scenario():
+        root, graph = setup_graph(tmp_path)
+        text = graph.subagent_prompt(root)
+        assert "run_in_background" in text
+        assert "resume" in text
+        assert "foreground" in text
+
+    asyncio.run(scenario())
+
+
 def test_distinct_backend_env_uses_independent_job(tmp_path):
     async def scenario():
         _, graph = setup_graph(tmp_path, independent=True)

@@ -92,7 +92,9 @@ roles:
       - cannbot-skills/cannbot_read_file
     limits: {}
     # 整网 profiling 采集分析委托子代理执行（Agent 按注册名调起）。
-    # 子代理同后端/同 env/无角色时限 → 原生同会话路径，不另开调用预算。
+    # 子代理同后端/同 env/无角色时限 → 原生同会话路径；根调用与每次
+    # Agent spawn 共扣 launcher 所设 max_calls（spawn 不免费，见
+    # launcher 修正注释）。
     subagents:
     - profile-agent
 

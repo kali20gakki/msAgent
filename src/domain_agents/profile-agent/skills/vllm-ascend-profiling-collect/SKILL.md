@@ -109,6 +109,8 @@ curl --fail-with-body -X POST 'http://<host>:<port>/stop_profile'
 
 必须记录每个节点 start、request、stop 的 HTTP 响应和时间；任一节点停止失败，都要在结果中标记为未完整结束。不要在没有收到 start 成功响应时发送 stop，也不要把节点 A 的 output-dir 当成节点 B 的输出目录。
 
+**采集窗口时序（硬纪律）**：顺序必须是「`start_profile` 全部成功返回 → 发送负载 → 负载完成后 `stop_profile`」——先有 Profiler、再有流量。不要用 bench/压测子进程的 stdout 行标记来触发 `start_profile`：管道 stdout 默认块缓冲，标记可能滞后数十秒才可见（真机实锤：`vllm bench serve` 的标记滞后约 24s，等标记出现再 start 时 120 个请求已经跑完，采集窗口整个落在空闲引擎上）。空窗口的判别特征是 `kernel_details.csv` / `op_statistic.csv` / `step_trace_time.csv` 缺失或为空——此时本次采集失败，不得伪造热点数据，须如实标记并按补采约束重采。若确实需要读子进程输出（如确认负载是否在发），用 `stdbuf -oL` 或 `PYTHONUNBUFFERED=1` 强制行缓冲，且只把它当观测信息，不把「看到某行」当作开窗/关窗的依据。
+
 ### 3.3 数据解析
 
 停止采集并确认性能数据写入完成后，通过以下命令在对应节点的docker环境内调用 `torch_npu.profiler.profiler.analyse` 解析对应节点的 `output_dir` 目录下的profiling数据：
