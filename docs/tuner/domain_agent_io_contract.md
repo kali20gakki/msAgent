@@ -267,10 +267,19 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 | `measured_ok` | 这轮测量本身是否成立（崩了/超时＝false，与精度分开记） |
 | `kept_internally` | 你自己有没有留下这轮 |
 | `validation` | 该轮详细判据件的相对路径（逐 case 读数、命令日志等放这里，账里只放指针） |
+| `ttft_ms` / `tpot_ms` | **轮级** E2E 延迟读数（毫秒）——自己跑过 E2E pair 才有；**与同行的 `kernel_avg_us` 分属两个层级**（那是算子级微秒、这是整服务毫秒），键名自带单位以示区别 |
+| `ttft_reduction_pct` / `tpot_reduction_pct` | 相对 baseline 轮同轴的降幅，**正＝变快**（支持库会按 baseline 轮读数自动折算，你也可自己写） |
 
 **算子级与 E2E 分列**：`claimed_e2e_delta_pct` 是 E2E 口径字段——算子快
 20% 不等于 E2E 快 20%，没做过 E2E 测量就留 null，把算子级数字填进去会被
 读成你没做过的 E2E 声明。顶层 `best_round` 填真正留下的那轮（没有就 null）。
+
+**轮级延迟怎么交**：支持库自己测不到 E2E 延迟（它的 plan 没有 E2E 阶段），
+所以两条路都行——①把 `ttft_ms`/`tpot_ms` 直接写进本地账的轮条目；②交卷时用
+`--round-latency '{"baseline": {"ttft_ms": 110.2}, "cand-1": {"ttft_ms": 101.3}}'`
+注入（label → 轴读数）。降幅由 baseline 轮同轴读数自动折算，缺席则不落键。
+与 §3.4 的 `claimed_latency` 分工：那个是**最佳候选**的一个点，这个是**逐轮
+的过程**——吞吐涨了但 TPOT 一路抬，只有逐轮账看得出来。
 
 **负结果同样交账**：`exhausted` 说明「这些都试过、都不行」——那份试过的
 清单正是它最有价值的部分。支持库的 `negative-result` 子命令会在本地账在场

@@ -402,8 +402,12 @@ def load_iteration_log(
       ``kernel_rounds``＝算子级逐轮点名〔标题/算子均耗时/相对基线增益/
       精度判读/是否内部保留/validation 件指针〕，``best_kernel_delta_pct``
       ＝其中最好的算子级增益，``precision_failed_rounds``＝精度判过且未过
-      的轮数〔全未判＝None〕。算子级与 E2E 分列：算子快 20% 不等于 E2E 快
-      20%，混进一列会读成代理没做过的 E2E 声明）；
+      的轮数〔全未判＝None〕。``kernel_rounds`` 的行里另可带轮级延迟
+      （``ttft_ms``/``tpot_ms``/``ttft_reduction_pct``/``tpot_reduction_pct``
+      ——E2E 毫秒级，与同行算子级微秒分属两层、键名自带单位），有轮交了则
+      汇总 ``best_ttft_reduction_pct``/``best_tpot_reduction_pct``〔一轮都
+      没交＝键缺席〕。算子级与 E2E 分列：算子快 20% 不等于 E2E 快 20%，
+      混进一列会读成代理没做过的 E2E 声明）；
     * 缺席：``{"rounds": 0}``（无内部迭代账是合法形态——不是所有代理都
       内部迭代）；
     * 坏件：``{"rounds": 0, "error": "…"}``（记事件/进判定件诊断面，
@@ -446,21 +450,49 @@ def load_iteration_log(
             precision_judged += 1
             if precision is not True:
                 precision_fail += 1
-        if any(
-            isinstance(v, (int, float)) and not isinstance(v, bool)
-            for v in (delta, avg_us)
-        ) or precision is not None:
-            kernel_rows.append(
-                {
-                    "round": round_entry.get("round"),
-                    "title": round_entry.get("title"),
-                    "kernel_avg_us": avg_us,
-                    "kernel_delta_pct": delta,
-                    "precision_pass": precision,
-                    "kept_internally": round_entry.get("kept_internally") is True,
-                    "validation": round_entry.get("validation"),
-                }
+        # 进表判据＝这一轮交了任何一类读数（算子级／延迟）或精度判读。
+        # 延迟也算一类：只跑了 E2E pair、没做算子级微秒测量的轮次同样有账
+        # 可讲（真机形态——候选是服务端开关时根本没有 per-op A/B 可测）。
+        latency_keys = (
+            "ttft_ms",
+            "tpot_ms",
+            "ttft_reduction_pct",
+            "tpot_reduction_pct",
+        )
+        has_latency = any(
+            isinstance(round_entry.get(k), (int, float))
+            and not isinstance(round_entry.get(k), bool)
+            for k in latency_keys
+        )
+        if (
+            any(
+                isinstance(v, (int, float)) and not isinstance(v, bool)
+                for v in (delta, avg_us)
             )
+            or precision is not None
+            or has_latency
+        ):
+            row = {
+                "round": round_entry.get("round"),
+                "title": round_entry.get("title"),
+                "kernel_avg_us": avg_us,
+                "kernel_delta_pct": delta,
+                "precision_pass": precision,
+                "kept_internally": round_entry.get("kept_internally") is True,
+                "validation": round_entry.get("validation"),
+            }
+            # 轮级延迟（E2E 毫秒级，与同行算子级微秒分属两层——键名自带单位）：
+            # 代理测了才有，缺席不补键（别让「没测」长得像「测出 0」）
+            for key in (
+                "ttft_ms",
+                "tpot_ms",
+                "ttft_reduction_pct",
+                "tpot_reduction_pct",
+            ):
+                value = round_entry.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    row[key] = float(value)
+            kernel_rows.append(row)
     best_kernel = None
     gains = [
         float(r["kernel_delta_pct"])
@@ -470,6 +502,17 @@ def load_iteration_log(
     ]
     if gains:
         best_kernel = max(gains)
+    # 两轴各自的最优降幅（没一轮交延迟＝None，不造 0）
+    best_latency: dict[str, float] = {}
+    for axis in ("ttft", "tpot"):
+        values = [
+            float(r[f"{axis}_reduction_pct"])
+            for r in kernel_rows
+            if isinstance(r.get(f"{axis}_reduction_pct"), (int, float))
+            and not isinstance(r.get(f"{axis}_reduction_pct"), bool)
+        ]
+        if values:
+            best_latency[f"best_{axis}_reduction_pct"] = max(values)
     return {
         "rounds": len(data["rounds"]),
         "best_round": data.get("best_round") if isinstance(
@@ -480,6 +523,7 @@ def load_iteration_log(
         # 算子级摘要（空列表＝该代理没交算子级读数；None＝一个数值都没有）
         "kernel_rounds": kernel_rows,
         "best_kernel_delta_pct": best_kernel,
+        **best_latency,
         "precision_failed_rounds": precision_fail if precision_judged else None,
         "path": entry,
     }

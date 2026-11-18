@@ -1148,6 +1148,63 @@ def test_iteration_log_without_operator_fields_stays_quiet(tmp_path):
     assert log["precision_failed_rounds"] is None
 
 
+def test_iteration_log_rolls_up_per_round_latency(tmp_path):
+    """轮级延迟进脊柱摘要（用户裁 11-18）：逐行带出＋两轴最优降幅汇总。
+
+    与 claimed_latency 的分工：那个是最佳候选一个点，这个是过程——吞吐涨了
+    但 TPOT 一路抬，只有逐轮账看得出来（真机 pair 件逐轮都有这两个读数）。
+    """
+    workspace = tmp_path / "ws"
+    _write_workspace(
+        workspace,
+        {
+            "iteration_log.json": {
+                "rounds": [
+                    {
+                        "round": 1,
+                        "title": "cand-1",
+                        "kernel_avg_us": 820.5,
+                        "kernel_delta_pct": 18.0,
+                        "ttft_ms": 101.3,
+                        "tpot_ms": 10.9,
+                        "ttft_reduction_pct": 8.076,
+                        "tpot_reduction_pct": -2.3,
+                    },
+                    {
+                        "round": 2,
+                        "title": "cand-2",
+                        "ttft_ms": 95.0,
+                        "ttft_reduction_pct": 13.8,
+                    },
+                ],
+                "best_round": 1,
+            }
+        },
+    )
+    log = load_iteration_log(workspace, _result())
+    first, second = log["kernel_rounds"]
+    assert first["ttft_ms"] == 101.3 and first["tpot_ms"] == 10.9
+    assert first["ttft_reduction_pct"] == 8.076
+    assert first["tpot_reduction_pct"] == -2.3
+    # 只交了一轴的行不补另一轴
+    assert "tpot_ms" not in second
+    # 两轴各自取最优降幅（TPOT 只有一轮且为负，照录——不美化）
+    assert log["best_ttft_reduction_pct"] == 13.8
+    assert log["best_tpot_reduction_pct"] == -2.3
+
+
+def test_iteration_log_without_latency_omits_the_rollup_keys(tmp_path):
+    """一轮都没交延迟＝两个汇总键缺席（不造 0、不写 None 占位）。"""
+    workspace = tmp_path / "ws"
+    _write_workspace(
+        workspace,
+        {"iteration_log.json": {"rounds": [{"round": 1, "kernel_delta_pct": 5.0}]}},
+    )
+    log = load_iteration_log(workspace, _result())
+    assert "best_ttft_reduction_pct" not in log
+    assert "best_tpot_reduction_pct" not in log
+
+
 def test_iteration_log_absent_is_legal(tmp_path):
     """无内部迭代账是合法形态（不是所有代理都内部迭代）——rounds=0 无 error。"""
     workspace = tmp_path / "ws"

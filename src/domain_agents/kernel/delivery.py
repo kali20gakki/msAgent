@@ -82,7 +82,8 @@ def result_object(context: KernelContext, *, status: str, detail: str,
 
 
 def _iteration_rounds(context: KernelContext, *, kept_label: str | None,
-                      kind: str) -> tuple[list[dict], int | None]:
+                      kind: str,
+                      round_latency: dict | None = None) -> tuple[list[dict], int | None]:
     """Assemble the contract-shaped iteration log from the local round account.
 
     Returns (rounds, best_round). Reads evidence/local_iteration_log.json;
@@ -97,6 +98,16 @@ def _iteration_rounds(context: KernelContext, *, kept_label: str | None,
     and ``claimed_e2e_delta_pct`` is an E2E-named field. Mixing the two
     measures in one field would make the spine's "sum of self-reported" column
     read as an E2E claim the agent never made.
+
+    Per-round latency (user ruling 11-18): ``ttft_ms``/``tpot_ms`` plus their
+    reduction against the baseline round. **Two levels live in one row** --
+    ``kernel_avg_us`` is operator level (microseconds, one kernel) while
+    ``ttft_ms``/``tpot_ms`` are end-to-end (milliseconds, whole service); the
+    keys are named so the unit tells them apart. The support library cannot
+    measure these itself (its plan has no E2E stage), so they come either from
+    the agent writing them into the local account, or from ``round_latency``
+    (label -> axis readings) handed in at delivery time. Absent on both paths
+    means the keys stay out -- no null placeholders.
     """
     try:
         local_log = read_json(context.evidence / "local_iteration_log.json")
@@ -113,6 +124,29 @@ def _iteration_rounds(context: KernelContext, *, kept_label: str | None,
     baseline_us = next(
         (_us(e) for e in entries if isinstance(e, dict) and e.get("label") == "baseline"),
         None,
+    )
+    injected = round_latency if isinstance(round_latency, dict) else {}
+
+    def _latency(entry: dict) -> dict[str, float]:
+        """出：该轮的延迟读数（毫秒，两轴）——注入值优先于本地账自带值。"""
+        label = str(entry.get("label") or "")
+        merged: dict[str, float] = {}
+        for source in (entry, injected.get(label) or {}):
+            if not isinstance(source, dict):
+                continue
+            for axis in ("ttft_ms", "tpot_ms"):
+                value = source.get(axis)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    merged[axis] = float(value)
+        return merged
+
+    baseline_latency = next(
+        (
+            _latency(e)
+            for e in entries
+            if isinstance(e, dict) and e.get("label") == "baseline"
+        ),
+        {},
     )
     rounds: list[dict] = []
     best_round: int | None = None
@@ -143,6 +177,20 @@ def _iteration_rounds(context: KernelContext, *, kept_label: str | None,
             "kept_internally": kept,
             "validation": entry.get("validation"),
         })
+        # 延迟两轴（E2E 毫秒级，与同行的算子级微秒分属两个层级——键名自带
+        # 单位以示区别）；只在有读数时落键，缺席不写 null 占位
+        latency = _latency(entry)
+        for axis in ("ttft_ms", "tpot_ms"):
+            now = latency.get(axis)
+            if now is None:
+                continue
+            rounds[-1][axis] = now
+            before = baseline_latency.get(axis)
+            if before is not None and before > 0:
+                # 降幅为正（延迟越低越好，与 kernel_delta_pct 同向）
+                rounds[-1][f"{axis[:-3]}_reduction_pct"] = round(
+                    (before - now) / before * 100.0, 3
+                )
         if kept:
             best_round = rounds[-1]["round"]
     return rounds, best_round
@@ -152,6 +200,7 @@ def deliver(context: KernelContext, plan_ref: str, label: str, *, summary: str,
             rationale: str, expected_metric: str, expected_delta_pct: float,
             conditions: str, turns_used: int, runtime: str,
             claimed_latency: dict | None = None,
+            round_latency: dict | None = None,
             status: str = "completed", confidence: str = "low") -> dict:
     if status not in {"completed", "partial"}:
         raise ContractError("deliver requires completed/partial; use negative-result for no-proposal statuses")
@@ -193,7 +242,8 @@ def deliver(context: KernelContext, plan_ref: str, label: str, *, summary: str,
     if proposal_path.exists():
         raise ContractError("proposal already exists")
     atomic_json(proposal_path, proposal)
-    rounds, best_round = _iteration_rounds(context, kept_label=label, kind=kind)
+    rounds, best_round = _iteration_rounds(context, kept_label=label, kind=kind,
+                                           round_latency=round_latency)
     log_path = context.writable(context.evidence / "iteration_log.json")
     atomic_json(log_path, {"schema_version": "1.3", "rounds": rounds,
                            "best_round": best_round})
@@ -208,7 +258,8 @@ def deliver(context: KernelContext, plan_ref: str, label: str, *, summary: str,
 
 def negative_result(context: KernelContext, *, status: str, detail: str,
                     turns_used: int, runtime: str, budget_exhausted: bool = False,
-                    claimed_latency: dict | None = None) -> dict:
+                    claimed_latency: dict | None = None,
+                    round_latency: dict | None = None) -> dict:
     if status not in {"needs_input", "exhausted", "failed"}:
         raise ContractError("negative status must be needs_input/exhausted/failed")
     if not detail.strip():
@@ -216,7 +267,8 @@ def negative_result(context: KernelContext, *, status: str, detail: str,
     # 负结果同样交账（用户裁 11-17 的算子级面）：「我试了这些、都不行」
     # 正是 exhausted 最有价值的部分，此前这条路一个字都不交——本地账在场
     # 就汇总一份，缺席（没走支持库迭代/没迭代过）则照旧为 null。
-    rounds, best_round = _iteration_rounds(context, kept_label=None, kind="files")
+    rounds, best_round = _iteration_rounds(context, kept_label=None, kind="files",
+                                           round_latency=round_latency)
     log_ref = None
     if rounds:
         log_path = context.writable(context.evidence / "iteration_log.json")
