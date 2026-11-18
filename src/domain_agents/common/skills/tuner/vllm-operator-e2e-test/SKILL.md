@@ -7,7 +7,7 @@ description: 将已调优的算子集成到隔离 vLLM-Ascend 模型，核验编
 
 输入：通过独立参考精度验证的算子 best、真实 shape/dtype/stride、累计 diff、工程/版本、隔离模型副本、基线源码/载体及回退方法。输出：redeploy 日志、累计变更与 hash、构建/加载证据、集成后的算子验证和恢复记录。
 
-完整模型 E2E 顺序和循环在 kernel/agent.md。模型部署与释放用 ascend-llm-deployment/ascend-llm-release，整网性能复测用 ascend-llm-eval（整网精度不在 kernel 角色测量范围），采集分析用 model-profiling-analysis，汇总用 tuning-evidence-report；本技能不执行这些流程，不定义模型目标/停止阈值。
+完整模型 E2E 顺序和循环在 kernel/agent.md。模型部署与释放用 ascend-llm-deployment/ascend-llm-release，整网性能复测用 ascend-llm-eval（整网精度不在 kernel 角色测量范围），整网 profiling 采集分析由 profile-agent 子代理执行，汇总用 tuning-evidence-report；本技能不执行这些流程，不定义模型目标/停止阈值。
 
 ## 1. 准备集成与恢复
 

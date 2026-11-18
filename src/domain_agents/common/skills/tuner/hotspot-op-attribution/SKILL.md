@@ -5,13 +5,13 @@ description: 从整网 profiling 定位热点的实际调用、源码、shape �
 
 # 热点归因与调优准入
 
-消费当前模型实现的 profiling manifest、分析件、候选清单和授权源码，补齐能力映射与调用链，交给角色选择本轮一个热点。阶段顺序、继续/停止、模型保留/回退由 `kernel/agent.md` 决定。
+消费当前模型实现的 profiling 采集报告（profile-agent 子代理产物或复用画像的件）、分析件、候选清单和授权源码，补齐能力映射与调用链，交给角色选择本轮一个热点。阶段顺序、继续/停止、模型保留/回退由 `kernel/agent.md` 决定。
 
 技能通过 `role-skills:<id>` 或读取本次插件的 SKILL.md 使用，资源相对所属插件定位。cannbot 是外部 MCP，按当前真实 schema 调用；缺服务时记录覆盖缺口，不能假称检索完成。
 
 ## 1. 输入检查与候选落盘
 
-核对 manifest 对应当前 model_best 的实现指纹、负载、窗口和 rank。算子归因通常读取 `op_statistic.csv`、`kernel_details.csv`、trace；需要时读取 `api_statistic.csv`、`operator_details.csv`、`communication.json`、`communication_matrix.json`、`step_trace_time.csv`。声明 timeline_only 的负载按 model-profiling-analysis 的能力边界分析，不冒充有完整算子统计；具体候选缺实际调用数据时补采/深挖。其余缺件交回补采/解析，不用历史模型画像冒充当前热点。
+核对 manifest 对应当前 model_best 的实现指纹、负载、窗口和 rank。算子归因通常读取 `op_statistic.csv`、`kernel_details.csv`、trace；需要时读取 `api_statistic.csv`、`operator_details.csv`、`communication.json`、`communication_matrix.json`、`step_trace_time.csv`。只有时间线级数据（timeline_only/缺算子统计）的负载按采集报告声明的能力边界分析，不冒充有完整算子统计；具体候选缺实际调用数据时补采/深挖。其余缺件交回补采/解析，不用历史模型画像冒充当前热点。
 
 `op_statistic` 可能仅含 AI Core 计算，不含通信；结合 kernel_details 的 COMMUNICATION 行和通信分析交叉核对。分别说明计算/通信/搬运/Host 时间、时间单位、占比分母、聚合方法和重叠，不能把各 rank 累加耗时直接当整网关键路径时间。
 
