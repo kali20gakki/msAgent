@@ -230,6 +230,27 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 | `failed` | 崩了 | **必须空**（交付不可信） |
 | `needs_input` | 缺料没开工 | **必须空**（缺什么写 `status_detail`） |
 
+### 3.2 `private_state`（v1.2 §2 段语义 4）——自寄信盲转
+
+域私有载荷的**指针**：值＝null 或**相对工作区**的非空路径串（绝对路径
+拒收；非字符串拒收）。规则：
+
+- **载荷本体全归你**——内容/格式/大小脊柱不解析、不校验（想放什么放
+  什么：内部搜索状态、缓存索引、上轮教训笔记…）。
+- **唯一脊柱动作**＝同域 reloop 时**原样**挂进你下一轮 brief 的
+  `read_only_paths`——不解析、不校验、不进任何门。
+- **单消费者铁律**：只同域下一轮的你读得到；盲转通道不是域间暗道
+  （跨域共享走 `shared_evidence.prior_artifacts`，那是脊柱策展的）。
+- **失败面自负**：缺失/坏路径＝无续跑记忆，代理自负其咎，**不拦终审**。
+
+**记忆面三通道**（一个代理能记住什么，三条道各管一段）：
+
+| 通道 | 谁放进去 | 谁读 | 装什么 |
+|---|---|---|---|
+| `process.prior_state` | 脊柱 | 你 | 上一域轮 result.json 路径（上轮全卷） |
+| `shared_evidence.prior_artifacts` | 脊柱（策展） | 你 | 跨域产物（链上一域的输出物） |
+| `private_state`（result）→ `read_only_paths`（下轮 brief） | **你** | **你**（同域下轮） | 只有你自己懂的那份 |
+
 ### 3.3 `iteration_log` 里该写什么（算子级账）
 
 账本体是你自己的文件，脊柱容错解析、坏件不拦终审。形状只有一条硬要求：
@@ -254,27 +275,6 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 **负结果同样交账**：`exhausted` 说明「这些都试过、都不行」——那份试过的
 清单正是它最有价值的部分。支持库的 `negative-result` 子命令会在本地账在场
 时自动汇总，手写 result 的话请自己带上。
-
-### 3.2 `private_state`（v1.2 §2 段语义 4）——自寄信盲转
-
-域私有载荷的**指针**：值＝null 或**相对工作区**的非空路径串（绝对路径
-拒收；非字符串拒收）。规则：
-
-- **载荷本体全归你**——内容/格式/大小脊柱不解析、不校验（想放什么放
-  什么：内部搜索状态、缓存索引、上轮教训笔记…）。
-- **唯一脊柱动作**＝同域 reloop 时**原样**挂进你下一轮 brief 的
-  `read_only_paths`——不解析、不校验、不进任何门。
-- **单消费者铁律**：只同域下一轮的你读得到；盲转通道不是域间暗道
-  （跨域共享走 `shared_evidence.prior_artifacts`，那是脊柱策展的）。
-- **失败面自负**：缺失/坏路径＝无续跑记忆，代理自负其咎，**不拦终审**。
-
-**记忆面三通道**（一个代理能记住什么，三条道各管一段）：
-
-| 通道 | 谁放进去 | 谁读 | 装什么 |
-|---|---|---|---|
-| `process.prior_state` | 脊柱 | 你 | 上一域轮 result.json 路径（上轮全卷） |
-| `shared_evidence.prior_artifacts` | 脊柱（策展） | 你 | 跨域产物（链上一域的输出物） |
-| `private_state`（result）→ `read_only_paths`（下轮 brief） | **你** | **你**（同域下轮） | 只有你自己懂的那份 |
 
 ### 3.4 `claimed_latency`——TTFT/TPOT 声明面（可选）
 
@@ -343,6 +343,11 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 | `status=… 而提案为空` | completed/partial 没带提案 | 改 status 或补提案 |
 | `status=… 不得携带提案` | exhausted/failed/needs_input 带了提案 | 还有料可交就用 `partial` |
 | `不拆支`／`config_snapshot` | 正结果不是恰一支快照 | 按 §4 快照纪律重交 |
+| `config_snapshot 不完整：快照须覆盖基线全部旗标` | 快照只带了增量旗标——整体替换语义下「没提到」等于「摘掉」，起出来的服务不是被测的那个配置 | 以 `baseline_reference.effective_config.serving_flags` 全量为底，改动在其上覆盖（§4 快照纪律） |
+| `轴名不在词表内`（`objective.constraints.latency_slo`） | brief 侧延迟 SLO 轴写错（只认 `ttft`/`tpot`） | 按 §1.3 轴词改；这是**脊柱发给你的**面，出现即脊柱装配 bug，报回来 |
+| `缺失（必填；不设预算墙写 null）`（`process.time_budget`） | 同上，brief 侧 run 级时间账缺键 | 同上，报回脊柱 |
+| `不在 claimed_summary.claimed_latency 词表内` | 延迟声明面加了表外键（自造 `single_op_validation` 这类） | 按 §3.4 七键填；要装的东西没有键位＝走契约变更，不要自造 |
+| `应为 null 或数值（毫秒）`／`毫秒读数不应为负` | `claimed_latency` 的毫秒位给了字符串/布尔/负数 | 数值型；没测该轴就不填该键 |
 
 调试总表与 stderr 取证见 guide §7。
 
@@ -370,7 +375,13 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
     "best_proposal_id": null,
     "claimed_e2e_delta_pct": null,
     "claimed_vs": null,
-    "best_round": null
+    "best_round": null,
+    "claimed_latency": {
+      "ttft_ms": 101.3, "tpot_ms": 10.9,
+      "baseline_ttft_ms": 110.2, "baseline_tpot_ms": 10.65,
+      "ttft_reduction_pct": 8.1, "tpot_reduction_pct": -2.3,
+      "measured_vs": "same-window sequential pair, 4 base / 5 cand rounds"
+    }
   },
   "provenance": {
     "agent": {"name": "my-agent", "version": "0.1.0", "runtime": "llm-agent"},
@@ -383,13 +394,22 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 
 **proposals/prop-001.json**：
 
+> **样例勘误（11-18）**：本样例原先 `kind: config_snapshot` 却只带一个旗标
+> ——那是**落不了面的残缺快照**（整体替换语义下其余基线旗标会被摘掉，真机
+> 曾因此起出一个监听错端口的服务、烧掉三轮 900s）。下面是改正后的形态：
+> 快照以基线全量旗标为底，改动在其上覆盖。
+
 ```json
 {
   "id": "prop-001",
   "priority": 1,
   "title": "max-num-batched-tokens ×2",
   "kind": "config_snapshot",
-  "change": {"serving_flags": {"max-num-batched-tokens": "16384"},
+  "change": {"serving_flags": {"max-num-batched-tokens": "16384",
+                               "port": 8008,
+                               "served-model-name": "demo",
+                               "tensor-parallel-size": 4,
+                               "max-model-len": 32768},
              "env": {}, "files": []},
   "rationale": "批窗扩大摊薄调度开销",
   "evidence_refs": [],
@@ -416,8 +436,12 @@ test_domain_brief_and_verify.py`（装配对账用例即活文档）。
 - 现行 `schema_version`：**brief＝1.4**（v1.4 增量＝目标与预算面两键：
   `objective.constraints.latency_slo` 延迟绝对上限、`process.time_budget`
   run 级时间账；v1.3 增量＝`bench_protocol` 用冻结 spec 文件引用），
-  **result＝1.3**（形状未变故不更版——升 result 版会要求每个已接入 agent
-  改交卷版本号，那是真成本、零收益。两侧版本独立演进）。
+  **result＝1.3**。result 侧 11-18 加过一个**可选**键
+  （`claimed_summary.claimed_latency`，§3.4）而未升版——判据是**向后兼容**
+  而非「形状未变」：可选键缺席合法，旧 agent 交的卷原样仍过；若改成必填
+  就必须升版，因为那会让每个已接入 agent 的现有卷当场被拒。
+  `iteration_log` 的算子级键面（§3.3）同理——它是外挂文件，脊柱容错解析，
+  加键不动 result 形状。
   KERNEL 和其他域使用同一份契约；旧内置实现已退役。
 - **加键/改语义＝契约变更**：先过 schema 评审（上游契约档更版），
   再动 `brief.py`/`result.py` 与本档——同 commit 落，不留漂移窗口。
