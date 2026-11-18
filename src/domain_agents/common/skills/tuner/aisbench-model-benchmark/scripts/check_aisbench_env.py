@@ -136,6 +136,13 @@ def detect_version_conflicts(versions: dict[str, str]) -> list[str]:
     numpy<2 通常是被 triton-ascend 3.2.x 硬钉（NPU 推理栈依赖），**不要升级
     numpy**，降 pyarrow 即可：pip install 'pyarrow<21'（实测 pyarrow 20.0.0
     与 pandas 3.0.6 + numpy 1.26.4 共存，AISBench 3.1 全功能可用）。
+
+    规则 2（真机实锤，2026-11 profile-agent 首验）：numpy>=2 且 pyarrow<16
+    → pyarrow 15 及更早按 numpy 1.x ABI 编译，import pyarrow 运行时崩溃
+    ——venv 自由解析漂到 numpy 2.5.5 + pandas 3.x、系统/随栈 pyarrow 15
+    的组合。**钉回 numpy**：pip install 'numpy==1.26.4' 'pandas==2.2.3'
+    （numpy 1.26.4 是 NPU 栈不变量；实测该组合全链恢复，勿动系统 pyarrow）。
+    16–20 配 numpy 2 未见实证不判；21+ 与 numpy 2 相容不判。
     """
     problems: list[str] = []
     numpy_major = _major(versions.get("numpy", ""))
@@ -147,6 +154,13 @@ def detect_version_conflicts(versions: dict[str, str]) -> list[str]:
                 f"{versions['numpy']}（通常被 triton-ascend 硬钉，禁止升级 numpy）。"
                 "修复：pip install 'pyarrow<21'（实测 pyarrow 20.0.0 + pandas 3.0.6 + "
                 f"numpy 1.26.4 共存）；根因与完整矩阵见 {ENV_SETUP_REF}")
+        if numpy_major >= 2 and pyarrow_major < 16:
+            problems.append(
+                f"依赖冲突：pyarrow {versions['pyarrow']} 按 numpy 1.x ABI 编译，与当前 "
+                f"numpy {versions['numpy']} 不兼容，import pyarrow 运行时崩溃（venv 自由"
+                "解析漂移）。修复：pip install 'numpy==1.26.4' 'pandas==2.2.3'（钉回 "
+                "NPU 栈不变量，实测该组合全链恢复；勿动系统 pyarrow）；根因与完整矩阵见 "
+                f"{ENV_SETUP_REF}")
     return problems
 
 
