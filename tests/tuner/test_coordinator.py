@@ -1718,3 +1718,53 @@ def test_pause_takes_effect_between_ticks(tmp_path, monkeypatch):
 
 
 # ------------------------------------------------------------- ① 保底回桌
+
+
+def _blocked_with_injected_metrics(tmp_path, *, human_required):
+    """同一条真失败（服务起不来）跑两遍，只差执行器回执里有没有人工类判据。"""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    coordinator = make_coordinator(tmp_path, service=FakeService(healthy=False))
+    original = coordinator.dispatcher.execute
+
+    def execute(task, extra=None):
+        result = original(task, extra=extra)
+        if task.kind == "service.start" and human_required and not result.ok:
+            result.metrics["human_required"] = "驱动缺失——重试换不出结果"
+        return result
+
+    coordinator.dispatcher.execute = execute
+    try:
+        outcome = coordinator.run(max_ticks=20)
+        failures = [
+            row
+            for row in coordinator.store.tasks_by_state("failed")
+            if row["kind"] == "service.start"
+        ]
+        return outcome, failures
+    finally:
+        coordinator.close()
+
+
+def test_human_required_failure_blocks_on_the_first_failure(tmp_path):
+    """①：执行器判「重试换不出结果」时一败即停，不烧满 L4 熔断账。
+
+    双向对照同一条真失败：带判据＝1 败即 blocked（省下两次完整调起——算子
+    优化的每次调起吃一个整租约窗）；不带判据＝原样烧满 ``MAX_KIND_FAILURES``
+    才停（偶发失败仍该自动重试）。停泊文案须带判据与真实失败文本——blocked
+    是人接手的入口，判据不在文案里人就不知道机器为什么只试了一次。
+    """
+    once, once_failures = _blocked_with_injected_metrics(tmp_path / "once", human_required=True)
+    assert once.stop_reason == "blocked"
+    assert len(once_failures) == 1
+    assert "一败即停" in once.detail
+    assert "驱动缺失——重试换不出结果" in once.detail
+    assert once_failures[-1]["error"] in once.detail
+    assert "{result.error}" not in once.detail
+
+    burned, burned_failures = _blocked_with_injected_metrics(
+        tmp_path / "burned", human_required=False
+    )
+    assert burned.stop_reason == "blocked"
+    assert len(burned_failures) == MAX_KIND_FAILURES
+    assert "一败即停" not in burned.detail
+    assert "L4 熔断账" in burned.detail

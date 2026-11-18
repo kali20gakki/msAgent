@@ -1153,8 +1153,9 @@ class Coordinator:
         人工路径——自动通道走不通时，AI 会话仍是合法兜底）、"yield"（outcome
         已盖章，调用方须立即返回）。
 
-        "yield" 覆盖四种情形：同类任务排队让路、队容上限、资源挡回、熔断——
-        它们的共同点是本 tick 不能再往下走，但差异只在文案，故共用一个返回值。
+        "yield" 覆盖五种情形：同类任务排队让路、队容上限、资源挡回、熔断、
+        人工类失败一败即停——它们的共同点是本 tick 不能再往下走，但差异只在
+        文案，故共用一个返回值。
         常规路径对 "ran" 与 "failed" 同处置（往下走第 4/5 步，失败已按序入账）。
         """
         ran_any = False
@@ -1197,6 +1198,19 @@ class Coordinator:
             if result.ok:
                 any_ok = True
             else:
+                # 人工类失败一败即停（①）：执行器判定「重试换不出别的结果」时
+                # 不烧满 L4 熔断账——每笔失败烧掉一次完整 agent 调起（算子优化
+                # 吃整个租约窗），撞同一面墙三次只是把人工介入推迟两次调起。
+                human_required = str((result.metrics or {}).get("human_required") or "")
+                if human_required:
+                    outcome.stop_reason = "blocked"
+                    outcome.detail = (
+                        f"{task.kind} 在 {context.phase} 第 {context.round_no} 轮"
+                        f"一败即停（判据：{human_required}）：\n{result.error}\n"
+                        "——排除原因后 resume --unblock 续跑，失败计数自解除时刻重起"
+                    )
+                    self._record_stop("blocked", outcome.detail)
+                    return "yield"
                 repeated = self._repeated_failures(
                     context.phase, context.round_no, task.kind
                 )
@@ -1204,8 +1218,9 @@ class Coordinator:
                     outcome.stop_reason = "blocked"
                     outcome.detail = (
                         f"{task.kind} 在 {context.phase} 第 {context.round_no} 轮"
-                        f"已失败 {repeated} 次（L4 熔断账；崩溃残留首笔已摘出）："
-                        f"{result.error}。人工排除原因后 resume --unblock 续跑，"
+                        f"已失败 {repeated} 次（L4 熔断账；崩溃残留首笔已摘出）：\n"
+                        f"{result.error}\n"
+                        "——人工排除原因后 resume --unblock 续跑，"
                         "失败计数自解除时刻重起"
                     )
                     self._record_stop("blocked", outcome.detail)
