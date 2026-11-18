@@ -1338,6 +1338,112 @@ def test_profile_collect_follows_start_stop_sequence(tmp_path):
     assert result.metrics["archived"] == ["run_rank0_ascend_pt"]
 
 
+def test_profile_collect_passes_the_aisbench_env_cmd(tmp_path):
+    """压测命令必须带 ``--env-cmd``——AISBench 装在独立环境时它是起得来的前提。
+
+    真机实锤（同事机器 run …20261118031245）：PREFLIGHT 正确探到并记下了
+    ``aisbench_env_cmd: source …/aisbench-system/bin/activate``，BASELINE 的
+    bench.perf 也传了，**只有 profile.collect 的压测漏传**——于是压测进程起来
+    就报「命令不存在: ais_bench」立刻退出，collect 连判三次「压测负载在采集
+    开始前已退出」，L4 熔断、PROFILE 过不去。盘上证据：
+    round-1/profiling/decode_128/collect.log 三条同样的 `[ERROR] 命令不存在`。
+    """
+    from tuner.executors import profiling
+
+    profiler_dir = tmp_path / "prof"
+    profiler_dir.mkdir()
+
+    def _post(url: str, timeout: float) -> int:
+        if url.endswith("/stop_profile"):
+            (profiler_dir / "run_rank0_ascend_pt").mkdir(exist_ok=True)
+        return 200
+
+    scripts = FakeScripts()
+    resolved = {
+        **RESOLVED,
+        "aisbench_args": {
+            **(RESOLVED.get("aisbench_args") or {}),
+            "env_cmd": "source /opt/aisbench-system/bin/activate",
+        },
+    }
+    result = profiling.collect(
+        make_context(
+            "profile.collect",
+            {
+                "resolved": resolved,
+                "port": 8000,
+                "profiler_dir": str(profiler_dir),
+                "ramp_up_sec": 0,
+                "load": {
+                    "name": "decode_128",
+                    "input_len": 128,
+                    "output_len": 128,
+                    "window_seconds": 0,
+                    "pressure_time": 1,
+                },
+            },
+        ),
+        make_deps(tmp_path, scripts, http_post=_post),
+    )
+    assert result.ok, result.error
+    spawned = [a for script, a in scripts.spawned if script == "gen_aisbench_cmd.py"]
+    assert spawned, "压测脚本未被调起"
+    args = spawned[0]
+    assert "--env-cmd" in args
+    assert args[args.index("--env-cmd") + 1] == "source /opt/aisbench-system/bin/activate"
+
+    # 未配置 env_cmd 的环境（AISBench 在 PATH 上）不该凭空加空旗标
+    scripts2 = FakeScripts()
+    profiler_dir2 = tmp_path / "prof2"
+    profiler_dir2.mkdir()
+
+    def _post2(url: str, timeout: float) -> int:
+        if url.endswith("/stop_profile"):
+            (profiler_dir2 / "run_rank0_ascend_pt").mkdir(exist_ok=True)
+        return 200
+
+    profiling.collect(
+        make_context(
+            "profile.collect",
+            {
+                "resolved": RESOLVED,
+                "port": 8000,
+                "profiler_dir": str(profiler_dir2),
+                "ramp_up_sec": 0,
+                "load": {"name": "d", "input_len": 1, "output_len": 1,
+                         "window_seconds": 0, "pressure_time": 1},
+            },
+        ),
+        make_deps(tmp_path, scripts2, http_post=_post2),
+    )
+    bare = [a for script, a in scripts2.spawned if script == "gen_aisbench_cmd.py"][0]
+    assert "--env-cmd" not in bare
+
+
+def test_every_aisbench_call_site_passes_the_env_cmd():
+    """**所有** gen_aisbench_cmd.py 调用点都必须经单源解析器带上 env_cmd。
+
+    这条腿存在的理由就是本次这个 bug：env_cmd 改从 resolved 单源读那一刀，
+    给 bench.perf 与 PREFLIGHT 探针都加上了、漏了压测这一处，而当时
+    **env_cmd 在测试里零覆盖**，所以「修一半」没人发现，直到真机上
+    PROFILE 过不去。按调用点逐一对账，将来加第三处漏传会在这里红。
+    """
+    import inspect
+
+    from tuner.executors import benchmark, profiling
+
+    for module in (benchmark, profiling):
+        source = inspect.getsource(module)
+        assert "gen_aisbench_cmd.py" in source, f"{module.__name__} 调用点变了，核对本腿"
+        assert "aisbench_env(" in source, (
+            f"{module.__name__} 调起 AISBench 却没走 aisbench_env 单源解析器"
+        )
+        assert "--env-cmd" in source, (
+            f"{module.__name__} 调起 AISBench 却没传 --env-cmd——"
+            "AISBench 装在独立环境时压测必然起不来"
+        )
+
+
 def test_profile_collect_fails_when_start_rejected(tmp_path):
     """采集起始端点返回非 2xx 时判失败，不进入无采集的空窗口。"""
     from tuner.executors import profiling

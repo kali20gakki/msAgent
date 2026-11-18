@@ -40,6 +40,7 @@ from tuner.executors.base import (
     ERROR_SCRIPT,
     ERROR_TIMEOUT,
     ExecutorDeps,
+    aisbench_env,
     artifact,
     failed,
     succeeded,
@@ -384,6 +385,18 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     ]
     if load.get("num_prompts"):
         args += ["--num-prompts", str(load["num_prompts"])]
+    # AISBench 装在独立环境（venv/conda）时，裸 `ais_bench` 不在 PATH 上——
+    # 必须先 source 那条激活命令。真机实锤（同事机器 run
+    # …20261118031245）：PREFLIGHT 正确探到并记下了
+    # `aisbench_env_cmd: source …/aisbench-system/bin/activate`，BASELINE 的
+    # bench.perf 也传了，**只有这里漏传**，于是压测进程起来就报「命令不存在:
+    # ais_bench」立刻退出 → collect 三次都判「压测负载在采集开始前已退出」→
+    # L4 熔断，PROFILE 过不去。
+    # 这是「修一半的刀」：env_cmd 从动作参数改读 resolved 单源那次，
+    # 给 bench.perf 与 PREFLIGHT 探针都加上了，漏了压测这一处。
+    env_cmd, _ = aisbench_env(resolved, params)
+    if env_cmd:
+        args += ["--env-cmd", env_cmd]
 
     try:
         process = deps.scripts.spawn(
