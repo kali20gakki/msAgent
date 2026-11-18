@@ -1,7 +1,6 @@
 """Role deployment checks; actual SDK loading is optional in offline environments."""
 
 import asyncio
-import ast
 import os
 import tempfile
 import unittest
@@ -14,18 +13,18 @@ ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT / "src/domain_agents/kernel/agent-sdk.yaml"
 PROMPT = ROOT / "src/domain_agents/kernel/agent.md"
 TUNER_SKILLS = {
-    "vllm-model-service", "aisbench-model-benchmark", "model-profiling-analysis",
+    "model-profiling-analysis",
     "hotspot-op-attribution", "vllm-operator-e2e-test", "ascend-op-rebuild",
     "tuning-evidence-report", "operator-accuracy-suite-generator",
     "tuner-workflow-controller",
     "operator-performance-suite-generator", "glue-waste-elimination", "triton-pattern-cards",
 }
+# kernel 租期内的模型部署/整网性能走 aisbench 包（deploy-eval-v2 CLI）；
+# vllm-model-service/aisbench-model-benchmark 留给脊柱 PRELUDE 量具链。
+AISBENCH_SKILLS = {
+    "ascend-llm-deployment", "ascend-llm-eval", "ascend-llm-release",
+}
 MIGRATED_SCRIPTS = {
-    "vllm-model-service": ("resolve_e2e_config.py",),
-    "aisbench-model-benchmark": (
-        "check_aisbench_env.py", "gen_aisbench_cmd.py", "parse_aisbench_result.py",
-        "compare_aisbench_predictions.py",
-    ),
     "tuning-evidence-report": ("e2e_projection_report.py",),
     "tuner-workflow-controller": ("tuner_workflow_eval.py",),
     "vllm-operator-e2e-test": ("check_triton_cache.py",),
@@ -47,8 +46,11 @@ class KernelRoleTextTests(unittest.TestCase):
         self.assertNotIn("KERNEL_AGENT_MODEL", yaml)
 
         for name in ("hotspot-op-attribution", "ascend-op-rebuild", "vllm-operator-e2e-test",
-                     "operator-accuracy-suite-generator", "operator-performance-suite-generator"):
+                      "operator-accuracy-suite-generator", "operator-performance-suite-generator",
+                      "ascend-llm-deployment", "ascend-llm-eval", "ascend-llm-release"):
             self.assertIn(name, prompt)
+        for name in ("vllm-model-service", "aisbench-model-benchmark"):
+            self.assertNotIn(name, prompt)
         for phrase in ("源码定位", "编译", "生效", "精度", "性能", "E2E", "回退", "data_json"):
             self.assertIn(phrase, prompt)
         self.assertIn("application: []", yaml)
@@ -70,11 +72,16 @@ class KernelRoleTextTests(unittest.TestCase):
         self.assertEqual(document["backend"], "claude")
         selectors = document["roles"]["kernel"]["skills"]
         self.assertEqual({s.split(":", 1)[1] for s in selectors if s.startswith("tuner:")}, TUNER_SKILLS)
+        self.assertEqual({s.split(":", 1)[1] for s in selectors if s.startswith("aisbench:")}, AISBENCH_SKILLS)
         self.assertIn("profiler:*", selectors)
         self.assertEqual(len(set(selectors)), len(selectors))
-        # 经真解析器走（package: 锚定形式由 resolve_skill_roots 展开——
-        # 手工拼值是在钉实现细节而不是钉契约）
+        # aisbench 组是相对锚（命名空间包走不了 package: 形式），经真解析器
+        # 展开后必须落在 domain_agents/aisbench/skills——两形态（editable 树/
+        # site-packages 轮）都只依赖 domain_agents/ 内的相对布局。
         groups = resolve_skill_roots(document["skill_roots"], CONFIG.parent)
+        self.assertEqual(
+            groups["aisbench"], (CONFIG.parent / "../aisbench/skills").resolve()
+        )
         for selector in selectors:
             group, name = selector.split(":", 1)
             if name == "*":
@@ -105,6 +112,7 @@ class KernelRoleSDKTests(unittest.TestCase):
         self.assertEqual(role.backend.adapter, "claude")
         self.assertEqual(role.backend.model, "validation-only-no-model-request")
         self.assertTrue(TUNER_SKILLS.issubset({s.id for s in role.skills}))
+        self.assertTrue(AISBENCH_SKILLS.issubset({s.id for s in role.skills}))
         self.assertIn("tuner-workflow-controller", {s.id for s in role.skills})
         self.assertEqual(set(role.tool_policy.builtin), {"read_file", "search", "write_file", "edit_file", "shell"})
         bound = role.bind({})
@@ -141,42 +149,13 @@ class KernelRoleSDKTests(unittest.TestCase):
         selected = {s.path.resolve() for s in role.skills}
         expected = set((SkillFactory.get_default_skills_dir() / "profiler").glob("*/SKILL.md"))
         expected.update(SkillFactory.get_default_skills_dir() / "tuner" / name / "SKILL.md" for name in TUNER_SKILLS)
+        # aisbench 三技能解析到 aisbench 包的技能树（相对锚），不与
+        # common/skills 树混源。
+        aisbench_root = ROOT / "src/domain_agents/aisbench/skills"
+        expected.update(aisbench_root / name / "SKILL.md" for name in AISBENCH_SKILLS)
         self.assertTrue({p.resolve() for p in expected}.issubset(selected))
         self.assertFalse((ROOT / ".tuner/agent-sdk.yaml").exists())
         self.assertFalse((ROOT / "src/domain_agents/kernel/kernel-agent-sdk.yml").exists())
-
-    def test_benchmark_modes_render_from_materialized_plugin_without_aisbench(self):
-        from tuner.executors.script import ScriptRunner
-
-        with tempfile.TemporaryDirectory() as tmp:
-            workspace = Path(tmp)
-            plugins, _ = materialize_skills(self.load().skills, workspace / "plugin")
-            skills = Path(plugins[0]["path"]) / "skills"
-            runner = ScriptRunner(scripts_root=skills, working_dir=workspace)
-            model = workspace / "model"
-            model.mkdir()
-            (model / "tokenizer_config.json").write_text("{}", encoding="utf-8")
-            dataset = skills / "aisbench-model-benchmark/assets/golden_prompts.example.jsonl"
-            for mode in ("golden", "perf", "pressure"):
-                out = workspace / mode
-                args = ["--mode", mode, "--model-name", "fixture-model", "--host", "127.0.0.1",
-                        "--port", "8123", "--seed", "17", "--work-dir", str(out)]
-                if mode == "golden":
-                    args += ["--custom-dataset-path", str(dataset), "--batch-size", "2"]
-                else:
-                    args += ["--model-path", str(model), "--num-prompts", "32", "--batch-size", "4"]
-                if mode == "pressure":
-                    args += ["--pressure-time", "90"]
-                result = runner.run("aisbench-model-benchmark", "gen_aisbench_cmd.py", args,
-                                    env={"PYTHONUTF8": "1"})
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("dry-run", result.stdout)
-                rendered = (out / f"aisbench_{mode}_config.py").read_text(encoding="utf-8")
-                ast.parse(rendered)
-                self.assertIn('models[0]["host_port"] = 8123', rendered)
-                self.assertIn("seed=17", rendered)
-                if mode == "golden":
-                    self.assertIn('models[0]["batch_size"] = 2', rendered)
 
     def test_controller_stop_runs_from_materialized_plugin_without_framework(self):
         import json

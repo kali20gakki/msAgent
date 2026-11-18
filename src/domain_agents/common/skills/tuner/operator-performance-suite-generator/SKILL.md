@@ -1,6 +1,6 @@
 ---
 name: operator-performance-suite-generator
-description: Generate performance benchmark suites for Ascend NPU operators across compute/memory/latency bound regions. Use when a tuned operator needs systematic performance characterization beyond a single shape — "生成性能测试套", "算子性能网格", "roofline 测试", "性能 shape 组合". Generates shape grids that deliberately cover compute-bound, memory-bound, and latency-bound regions (e.g. matmul M×N×K grid that spans small-M latency to large-M compute saturation), emits timing harness (aclrtEvent / torch.cuda.Event / msprof Task Duration) per DSL, runs with msprof op collection, classifies each shape's bound via Roofline, and produces a performance map report. Do not use for accuracy testing (use operator-accuracy-suite-generator) or for E2E vLLM serving benchmark (use aisbench-model-benchmark).
+description: Generate performance benchmark suites for Ascend NPU operators across compute/memory/latency bound regions. Use when a tuned operator needs systematic performance characterization beyond a single shape — "生成性能测试套", "算子性能网格", "roofline 测试", "性能 shape 组合". Generates shape grids that deliberately cover compute-bound, memory-bound, and latency-bound regions (e.g. matmul M×N×K grid that spans small-M latency to large-M compute saturation), emits timing harness (aclrtEvent / torch.cuda.Event / msprof Task Duration) per DSL, runs with msprof op collection, classifies each shape's bound via Roofline, and produces a performance map report. Do not use for accuracy testing (use operator-accuracy-suite-generator) or for E2E vLLM serving benchmark (use ascend-llm-eval).
 keywords: [performance, benchmark, roofline, bound, shape-grid, harness, aclrtEvent, msprof]
 ---
 
@@ -21,7 +21,7 @@ keywords: [performance, benchmark, roofline, bound, shape-grid, harness, aclrtEv
 
 - 算子已可运行（通过 ops-performance-tuning Step 2 编译）：执行本流程。
 - 算子未编译通过 / 精度未对齐：停止，回 ops-performance-tuning。
-- 单算子 E2E（vLLM 服务级）：转 `aisbench-model-benchmark`。
+- 单算子 E2E（vLLM 服务级）：转 `ascend-llm-eval`。
 - 纯精度组合测试：转 `operator-accuracy-suite-generator`。
 
 ## 必须解析的输入

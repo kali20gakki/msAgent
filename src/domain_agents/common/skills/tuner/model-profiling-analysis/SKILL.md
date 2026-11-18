@@ -5,15 +5,15 @@ description: 在 Ascend 模型稳态负载下采集整网 profiling，逐 rank �
 
 # 整网 profiling 采集与瓶颈分析
 
-输入：指定实现的健康服务、profiler 输出位置、冻结负载形状/窗口、资源、预算及已有 profile。输出：manifest、逐 rank 解析件、完整性报告、瓶颈证据和热点清单。模型起停由 vllm-model-service 执行，持续供载使用 aisbench-model-benchmark，选热点后源码归因由 hotspot-op-attribution 执行。此技能不决定模型循环停止。
+输入：指定实现的健康服务、profiler 输出位置、冻结负载形状/窗口、资源、预算及已有 profile。输出：manifest、逐 rank 解析件、完整性报告、瓶颈证据和热点清单。模型部署与释放由 ascend-llm-deployment/ascend-llm-release 执行，持续供载使用 ascend-llm-eval，选热点后源码归因由 hotspot-op-attribution 执行。此技能不决定模型循环停止。
 
 ## 1. 采集准备与窗口
 
 确认启动时启用了本机 vLLM/torch_npu 支持的 profiler 配置，输出在本次可写目录。核对栈版本、卡/rank/TP 布局、模型/实现指纹和固定负载；复用已有数据须全部匹配，缺 rank 不当完整画像。
 
-每种冻结负载独立采集。典型分析可覆盖 decode 和 prefill（如 128/128、2048/512），但它们只是示例，不能覆盖本次真实形状。窗口通常 30–120 秒、不得超过 300 秒；明确的冻结窗口优先，无法执行则报告原因。pressure-time 覆盖窗口与实际爬坡/停止余量（常用窗口+30秒），启动前核剩余预算及磁盘。
+每种冻结负载独立采集。典型分析可覆盖 decode 和 prefill（如 128/128、2048/512），但它们只是示例，不能覆盖本次真实形状。窗口通常 30–120 秒、不得超过 300 秒；明确的冻结窗口优先，无法执行则报告原因。供载 case 的请求数按窗口与实际爬坡/停止余量估足（常用窗口+30秒的等效请求数，宁多勿少），启动前核剩余预算及磁盘。
 
-先请求预热排除 JIT，再用已装载 aisbench-model-benchmark 的 gen_aisbench_cmd.py --mode pressure 持续供载。记录负载 PID/PGID，确认并发进入稳态；不能把固定等待等同达峰。随后：
+先请求预热排除 JIT，再按已装载 ascend-llm-eval 提交覆盖采集窗口的持续负载 case（并发与输入/输出长度按冻结负载），确认并发进入稳态；不能把固定等待等同达峰。记录负载任务与 case 身份供回收，随后：
 
 ```bash
 curl --fail -X POST http://<host>:<port>/start_profile

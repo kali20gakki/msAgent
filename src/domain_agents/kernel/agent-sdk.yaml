@@ -11,6 +11,10 @@ skill_roots:
   profiler: package:domain_agents.common.skills/profiler
   basic: package:domain_agents.common.skills/basic
   benchmark: package:domain_agents.common.skills/benchmark
+  # aisbench 工具树是命名空间包（无 __init__.py），package: 锚定经
+  # importlib.resources 取不到普通路径；相对形式在 editable 树与
+  # site-packages 轮两形态下都解析到 domain_agents/aisbench/skills。
+  aisbench: ../aisbench/skills
 mcp_servers:
   msprof-mcp:
     transport: stdio
@@ -27,8 +31,11 @@ roles:
       - agent.md
     skills:
     # 流程由 agent.md 主持；按职责显式选择操作技能。
-    - tuner:vllm-model-service
-    - tuner:aisbench-model-benchmark
+    # 模型部署/释放与整网性能走 aisbench 工具（deploy-eval-v2 CLI）；
+    # 整网精度不在 kernel 角色测量范围（该工具不提供精度测试）。
+    - aisbench:ascend-llm-deployment
+    - aisbench:ascend-llm-eval
+    - aisbench:ascend-llm-release
     - tuner:model-profiling-analysis
     - tuner:hotspot-op-attribution
     - tuner:vllm-operator-e2e-test
