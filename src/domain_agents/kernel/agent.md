@@ -112,7 +112,10 @@ SDK以原生Skill插件显式装载本角色的技能，名称为 `role-skills:<
 
 ## 10. 交付与SDK输出
 
-- 按v1.3协议原子写process.result_path，**最后交**。result只含schema_version/brief_id/status/status_detail/identity_echo/proposals/iteration_log/private_state/claimed_summary/provenance允许键。
+- 按v1.4协议原子写process.result_path，**最后交**。result只含schema_version/brief_id/status/status_detail/identity_echo/proposals/iteration_log/private_state/claimed_summary/provenance允许键。
+- **自己测过 E2E 延迟就填 `claimed_summary.claimed_latency`，不要自造顶层键**：七键全可选——`ttft_ms`/`tpot_ms`（候选侧）、`baseline_ttft_ms`/`baseline_tpot_ms`（基线侧）、`ttft_reduction_pct`/`tpot_reduction_pct`（**降幅为正**，与吞吐 delta 的符号规则不同故不叫 delta）、`measured_vs`（口径说明）。没测就整段缺席。走支持库交卷用 `--claimed-latency '<JSON>'` 旗标。
+  理由照录（真机实锤）：曾有轮次实测了两侧 TTFT/TPOT 中位，却因为当时没有这个键位而自造 `single_op_validation` 来装——表外键一律被验账器拒收，真测出来的数字连带整卷一起被拒。
+- 填它不会让候选更容易过门（claims 永不进门，终审仍是脊柱 pair 实测），但会让「测了什么、结果如何」在判定件里留账；`claimed_e2e_delta_pct` 是吞吐口径，别把延迟数字塞进去。
 - completed/partial必须有提案；partial仅预算尽且有可交付；needs_input/failed/exhausted空proposals并说明理由。已知上游leased负状态验账有“仍要求快照”的矛盾，不为绕门造假快照。
 - proposal全键：id、priority、title、kind、change、rationale、evidence_refs、expected_effect、internal_validation、reversible、artifacts。change三面齐全。提议型可多支增量，租借型恰一支config_snapshot，包含完整生效配置与累计文件，不能漏已有code_edits。
 - 修改/编译/精度/性能/E2E/回退证据写evidence；提案件相对workspace，附件相对evidence_dir，文件hash与完整内容一致，可从约定基线重放。新文件/删除/二进制等若本地pack不支持，不能伪装已包含；按正式支持的交付机制或报告缺项。
