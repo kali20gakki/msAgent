@@ -12,7 +12,7 @@
 - `C:/Users/huawei/Downloads/tuner-域代理黑盒契约-schema-1112.md`：v1.2 brief/result 与资源、验收边界。
 - 当前仓库 `tuner-orchestration` 分支代码。
 
-旧稿 `docs/tuner/kernel_agent_refactor_design.md` 保留，供理解“仅换后端”时参考。**独立黑盒路线以本稿为准，不再采用旧稿自定义的 envelope/converged/SUBMIT_RESULT 对外交付设计。**
+旧稿（`kernel_agent_refactor_design.md`，v0.1「仅换后端」路线）已随 11-18 文档清理删除——它描述的 operator 角色通道已退役、其 JSON schema 是占位草案（正式 schema 见 `domain_agent_io_contract.md`）。**独立黑盒路线以本稿为准，不采用旧稿自定义的 envelope/converged/SUBMIT_RESULT 对外交付设计。**
 
 ### 1.1 必须先区别的两种改造
 
