@@ -2,6 +2,8 @@
 
 审计日期：2026-11-18。参照同级 `msagent` 的 `resources/configs/default/prompts/agents/Tuner.md`、`agents/Tuner.yml` 及其实际加载的 skills；目标为本项目 Kernel 的提示词、SDK 配置、插件资源、任务书装配、launcher、spawn/collect 与结果路由。本文可使用对照背景，运行提示词和操作技能不依赖这些背景。
 
+> **2026-11-18 工具链迁移附注**：本审计落表后，kernel 租期内的模型部署/整网性能已从 `vllm-model-service`/`aisbench-model-benchmark` 迁往 aisbench 包的 `ascend-llm-deployment`/`ascend-llm-eval`/`ascend-llm-release`（deploy-eval-v2 CLI），并删除整网精度验证环节（评测工具不提供精度测试）。下表中涉及这两个旧技能与模型 golden 的行是迁移前的审计记录；脊柱 PRELUDE 量具链仍使用旧技能，kernel 角色不再装载它们。判定（tuner_workflow_eval.py）与交付协议不受迁移影响。
+
 ## 结论与证据强度
 
 整改前存在实质遗漏，不能认为已完整对标。已修复本次确认的流程、资源和任务书缺口；模型主循环与操作能力现在有明确入口及可执行判定器。但**运行时支撑仍不完全等价，尚未完成真实模型/NPU 全链路验证**。提示词规定完整流程，不等于 Python 逐阶段强制执行，更不等于整网效果已经验证。
