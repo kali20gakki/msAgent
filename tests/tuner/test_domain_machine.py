@@ -26,13 +26,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-import pytest
 
-from tuner.domains.brief import (
-    DomainBriefSources,
-    LeaseGrant,
-    build_domain_brief,
-)
 from tuner.phases import domain_machine as dm
 from tuner.phases import model as pm
 
@@ -40,18 +34,18 @@ from tuner.phases import model as pm
 
 
 def test_transitions_table_is_total_and_control_terminal():
-    """迁移表唯一权威：七态全声明、CONTROL 终态零出边、其余态非空出边。"""
+    """迁移表唯一权威：四态全声明、CONTROL 终态零出边、其余态非空出边。"""
     assert dm.DOMAIN_STATES == frozenset(dm.DOMAIN_TRANSITIONS)
     assert dm.DOMAIN_TRANSITIONS[dm.DOMAIN_CONTROL] == frozenset()
     for state, targets in dm.DOMAIN_TRANSITIONS.items():
         if state != dm.DOMAIN_CONTROL:
             assert targets, f"{state} 零出边＝死态"
         assert targets <= dm.DOMAIN_STATES
-    # 环路必须经既有边（APPLY 自环＝跳支；ADJUDICATE→APPLY＝下一支）
-    assert dm.DOMAIN_APPLY in dm.DOMAIN_TRANSITIONS[dm.DOMAIN_APPLY]
-    assert dm.DOMAIN_APPLY in dm.DOMAIN_TRANSITIONS[dm.DOMAIN_ADJUDICATE]
-    assert dm.is_legal_domain_transition(dm.DOMAIN_COLLECT, dm.DOMAIN_SPAWN)
-    assert not dm.is_legal_domain_transition(dm.DOMAIN_MEASURE, dm.DOMAIN_APPLY)
+    # 交卷直通：COLLECT→CONTROL 合法；三态退役后不再有 APPLY/MEASURE/ADJUDICATE
+    assert dm.is_legal_domain_transition(dm.DOMAIN_COLLECT, dm.DOMAIN_CONTROL)
+    assert not hasattr(dm, "DOMAIN_APPLY")
+    assert not hasattr(dm, "DOMAIN_MEASURE")
+    assert not hasattr(dm, "DOMAIN_ADJUDICATE")
 
 
 # ---------------------------------------------------------------- 预算账本
@@ -190,440 +184,6 @@ def test_reloop_gates_each_dimension():
     assert gates["search_space"] is False
 
 
-# ---------------------------------------------------------------- apply 面
-
-ARGV = [
-    "vllm",
-    "serve",
-    "/data/models/Qwen3-30B-A3B",
-    "--port",
-    "8008",
-    "--max-num-batched-tokens",
-    "8192",
-    "--enable-prefix-caching",
-    "--tensor-parallel-size",
-    "4",
-]
-
-
-def test_merge_serving_flags_replace_add_remove():
-    """增量合并三形态：在位替换（值 token 独立）、缺席追加、False 摘除；
-    True＝裸开关。位置参数段（entrypoint/模型路径）原样保留。"""
-    merged = dm.merge_serving_flags(
-        ARGV,
-        {
-            "max-num-batched-tokens": 16384,  # 替换
-            "gpu-memory-utilization": 0.92,  # 追加
-            "enable-prefix-caching": False,  # 摘除
-            "enable-expert-parallel": True,  # 裸开关追加
-        },
-    )
-    assert merged[:3] == ["vllm", "serve", "/data/models/Qwen3-30B-A3B"]
-    i = merged.index("--max-num-batched-tokens")
-    assert merged[i + 1] == "16384"  # 值是独立 token（spawn 面逐项 exec）
-    assert merged[i + 2] == "--tensor-parallel-size"  # 旧值 8192 被替换、被摘除的开关不挡道
-    assert "8192" not in merged
-    assert "--enable-prefix-caching" not in merged
-    j = merged.index("--gpu-memory-utilization")
-    assert merged[j + 1] == "0.92"
-    k = merged.index("--enable-expert-parallel")
-    assert k == len(merged) - 1  # 裸开关表尾收束＝无值 token 跟随
-    assert "--port" in merged and "8008" in merged  # 未提及的照旧
-
-
-def test_merge_serving_flags_replace_all_snapshot():
-    """整场面（config_snapshot）：现有旗标全摘、快照旗标整体落位；
-    位置参数保留。"""
-    merged = dm.merge_serving_flags(
-        ARGV, {"port": 9001, "tensor-parallel-size": 8}, replace_all=True
-    )
-    assert merged[:3] == ["vllm", "serve", "/data/models/Qwen3-30B-A3B"]
-    assert merged[3:] == [
-        "--port",
-        "9001",
-        "--tensor-parallel-size",
-        "8",
-    ]
-    assert "8192" not in merged and "--enable-prefix-caching" not in merged
-
-
-def test_merge_serving_flags_normalizes_equals_and_duplicates():
-    """``--key=value`` 形态按 ``=`` 前段取键、替换归一成分离 token；
-    重复键首个替换、后续出现（含旧值）不残留。"""
-    argv = ["vllm", "serve", "/m", "--block-size=128", "--seed", "1", "--seed", "2"]
-    merged = dm.merge_serving_flags(argv, {"block-size": 64, "seed": 42})
-    assert merged == ["vllm", "serve", "/m", "--block-size", "64", "--seed", "42"]
-    assert "2" not in merged and "1" not in merged and "128" not in merged
-
-
-def test_merge_serving_flags_non_list_returns_empty():
-    """无起服面＝无合并面（调用方按不可落面处置——apply 返回 None）。"""
-    assert dm.merge_serving_flags(None, {"port": 9001}) == []
-
-
-def test_apply_proposal_serving_flags_and_env():
-    """serving_flags/env 增量合并进派生 resolved；其余键（量具口径/
-    设备面）原样携带——同口径 pair 的机器面保证。"""
-    resolved = {
-        "serve_command": list(ARGV),
-        "env": {"VLLM_USE_V1": "1"},
-        "aisbench_args": {"perf": {"num_prompts": 512}},
-        "npu_devices": "4,5,6,7",
-    }
-    proposal = {
-        "id": "prop-001",
-        "kind": "serving_flags",
-        "change": {
-            "serving_flags": {"max-num-batched-tokens": 16384},
-            "env": {"VLLM_CHUNKED_PREFILL": "1"},
-            "files": [],
-        },
-    }
-    derived = dm.apply_proposal_to_resolved(resolved, proposal)
-    assert derived is not None
-    i = derived["serve_command"].index("--max-num-batched-tokens")
-    assert derived["serve_command"][i + 1] == "16384"
-    assert derived["env"] == {"VLLM_USE_V1": "1", "VLLM_CHUNKED_PREFILL": "1"}
-    assert derived["aisbench_args"] == resolved["aisbench_args"]
-    assert derived["npu_devices"] == resolved["npu_devices"]
-    assert resolved["serve_command"][i + 1] == "8192"  # 入参不改
-
-
-def test_apply_proposal_snapshot_replaces_faces():
-    """config_snapshot：旗标/环境两面整体替换（快照＝完整生效面）。
-
-    快照必须覆盖基线全部旗标——整体替换语义下「没提到」等于「摘掉」，
-    故完整性是落面前提（不完整的另见下一腿）。
-    """
-    resolved = {"serve_command": list(ARGV), "env": {"OLD": "1"}}
-    proposal = {
-        "id": "snap-001",
-        "kind": "config_snapshot",
-        "change": {
-            "serving_flags": {
-                "port": 9001,
-                "max-num-batched-tokens": 16384,
-                "enable-prefix-caching": True,
-                "tensor-parallel-size": 4,
-            },
-            "env": {"NEW": "2"},
-            "files": [],
-        },
-    }
-    derived = dm.apply_proposal_to_resolved(resolved, proposal)
-    assert derived is not None
-    assert derived["serve_command"] == [
-        "vllm",
-        "serve",
-        "/data/models/Qwen3-30B-A3B",
-        "--port",
-        "9001",
-        "--max-num-batched-tokens",
-        "16384",
-        "--enable-prefix-caching",
-        "--tensor-parallel-size",
-        "4",
-    ]
-    assert derived["env"] == {"NEW": "2"}
-
-
-def test_incomplete_snapshot_is_refused_before_it_can_break_the_launch():
-    """不完整的 config_snapshot 落不了面，且理由点名缺了哪些旗标。
-
-    真机 115 实锤：serving 桩交了只含两个增量键的「快照」，整体替换把
-    `--port`/`--served-model-name`/`--tensor-parallel-size` 全摘掉——vllm
-    用缺省值在 0.0.0.0:8000 健康起来了，而就绪探测打 127.0.0.1:8004，900s
-    超时、确定性重试三次，每次复现同一个错配置。服务「起得来但不是我们要
-    的那个」比起不来更难归因，故在落面前拦下并具名。
-    """
-    resolved = {"serve_command": list(ARGV), "env": {}}
-    partial = {
-        "id": "stub-serving-snapshot",
-        "kind": "config_snapshot",
-        "change": {
-            "serving_flags": {"max-num-batched-tokens": 16384},
-            "env": {},
-            "files": [],
-        },
-    }
-    assert dm.apply_proposal_to_resolved(resolved, partial) is None
-    reason = dm.apply_refusal(resolved, partial)
-    assert reason is not None
-    assert "config_snapshot 不完整" in reason
-    for flag in ("--port", "--enable-prefix-caching", "--tensor-parallel-size"):
-        assert flag in reason
-
-    # 增量类（kind=serving_flags）不受完整性门约束——它的语义本就是增量
-    delta = {**partial, "kind": "serving_flags"}
-    derived = dm.apply_proposal_to_resolved(resolved, delta)
-    assert derived is not None
-    assert "--port" in derived["serve_command"]  # 基线旗标留在原位
-    assert dm.apply_refusal(resolved, delta) is None
-
-
-def test_apply_proposal_files_unsupported():
-    """files 类 v1 边界：返 None（不可落面——逐支记账跳过，不静默丢）。"""
-    assert (
-        dm.apply_proposal_to_resolved(
-            {"serve_command": list(ARGV)},
-            {"id": "f1", "kind": "files", "change": {"serving_flags": {}, "env": {}, "files": [{"path": "x"}]}},
-        )
-        is None
-    )
-
-
-def test_apply_proposal_flags_without_serve_command_none():
-    """旗标面非空但 resolved 无起服面＝不落面——起服会拿基线 serve 测提案
-    （错配归因），宁跳不错测。"""
-    assert (
-        dm.apply_proposal_to_resolved(
-            {"env": {}},
-            {
-                "id": "p1",
-                "kind": "serving_flags",
-                "change": {"serving_flags": {"port": 9001}, "env": {}, "files": []},
-            },
-        )
-        is None
-    )
-
-
-def test_ordered_proposals_by_priority():
-    """按 (priority, id) 稳定排序（priority 小者先测）；缺席 priority 垫底。
-
-    v1.2 路径制（五裁②）：入参＝装载器出的**好提案列表**（本层纯排序
-    零 IO——装载归 load_result_proposals，往返钉在 test_domain_handoff）。"""
-    proposals = [
-        {"id": "b", "priority": 2},
-        {"id": "a", "priority": 1},
-        {"id": "d", "priority": 2},
-        {"id": "c"},  # 缺 priority
-    ]
-    assert [p["id"] for p in dm.ordered_proposals(proposals)] == ["a", "b", "d", "c"]
-    assert dm.ordered_proposals([]) == []
-
-
-# ---------------------------------------------------------------- 判定
-
-
-def test_adjudicate_keep_above_band():
-    """增益超带＋golden 过＝KEEP（带内含持平＝无增益的对照面在下一钉）。"""
-    verdict = dm.adjudicate_proposal(
-        measured_delta_pct=3.0,
-        noise_band_pct=1.2,
-        golden_required=True,
-        golden_pass=True,
-    )
-    assert verdict["outcome"] == "keep"
-    assert verdict["gates"]["gain_above_band"] is True
-
-
-def test_adjudicate_reject_within_band():
-    """带内增益＝无增益（27B 终裁案例：-0.96%≈噪声带内判无增益的同族）。"""
-    verdict = dm.adjudicate_proposal(
-        measured_delta_pct=0.9,
-        noise_band_pct=1.2,
-        golden_required=True,
-        golden_pass=True,
-    )
-    assert verdict["outcome"] == "reject"
-    assert verdict["reason"] == "within_noise_band"
-
-
-def test_adjudicate_band_absent_old_rule():
-    """带缺席退回旧口径（增量 ≥ 0 即保留）——不拿猜的带拦人。"""
-    verdict = dm.adjudicate_proposal(
-        measured_delta_pct=0.0,
-        noise_band_pct=None,
-        golden_required=False,
-        golden_pass=None,
-    )
-    assert verdict["outcome"] == "keep"
-    verdict = dm.adjudicate_proposal(
-        measured_delta_pct=-0.1,
-        noise_band_pct=None,
-        golden_required=False,
-        golden_pass=None,
-    )
-    assert verdict["outcome"] == "reject"
-    assert verdict["reason"] == "negative_gain"
-
-
-def test_adjudicate_golden_required_unmeasured():
-    """golden 要求在场而未测＝REJECT（golden_unmeasured）——采纳必须过精度；
-    未过＝golden_failed（区分「判负」与「没判」）。"""
-    verdict = dm.adjudicate_proposal(
-        measured_delta_pct=3.0,
-        noise_band_pct=1.0,
-        golden_required=True,
-        golden_pass=None,
-    )
-    assert verdict["outcome"] == "reject"
-    assert verdict["reason"] == "golden_unmeasured"
-    verdict = dm.adjudicate_proposal(
-        measured_delta_pct=3.0,
-        noise_band_pct=1.0,
-        golden_required=True,
-        golden_pass=False,
-    )
-    assert verdict["reason"] == "golden_failed"
-
-
-def test_adjudicate_regressed_axis():
-    """点名轴回归＝REJECT（延迟涨超 5% 带宽）。"""
-    verdict = dm.adjudicate_proposal(
-        measured_delta_pct=3.0,
-        noise_band_pct=1.0,
-        golden_required=False,
-        golden_pass=None,
-        regressed_axes=["ttft"],
-    )
-    assert verdict["outcome"] == "reject"
-    assert verdict["reason"] == "axis_regression"
-
-
-def test_latency_axes_read_the_keys_the_aggregator_actually_writes():
-    """端到端键形：真跑聚合产出延迟面，再喂两道延迟门判读。
-
-    这条腿的由来是一个结构性盲区：``LATENCY_AXES`` 的值键此前抄的是
-    ``benchmark._LATENCY_KEYS`` 的**轮件**键（``median_ttft_ms``），而判读
-    读的是**聚合件** ``perf_summary.latency``（键形 ``ttft_median_ms``）
-    ——取不到值就 continue，于是延迟回归门即便有轴输入也恒判「无回归」。
-    手写 latency 夹具防不住：夹具用什么键，判读就读得到什么键。故此处
-    不手写键名，直接拿聚合器的真实产物当输入。
-    """
-    from tuner.executors.benchmark import _latency_summary
-
-    latency, _ = _latency_summary(  # noqa: SLF001
-        [
-            {
-                "data": {
-                    "median_ttft_ms": 2000.0,
-                    "median_tpot_ms": 40.0,
-                    "median_itl_ms": 38.0,
-                }
-            }
-        ]
-    )
-    # 轴词→值键的映射必须能在真实产物里取到每一个轴
-    for axis, key in dm.LATENCY_AXES:
-        assert key in latency, f"{axis} 轴的值键 {key} 不在聚合产物里"
-        assert latency[key] is not None
-
-    # SLO 门：2000ms 实测 vs 1500ms 上限＝超限（键形对不上时这里会是 []）
-    assert dm._slo_violations({"ttft": 1500.0}, latency) == ["ttft"]  # noqa: SLF001
-    assert dm._slo_violations({"ttft": 2500.0}, latency) == []  # noqa: SLF001
-
-
-def test_regressed_axes_reads_the_aggregated_latency_keys(tmp_path):
-    """相对回归门同一条键形腿：基线侧与候选侧都走聚合件真键。
-
-    1800ms 基线 → 2000ms 候选＝涨 11.1%（> 5% 带）判回归；1850ms＝涨 2.8%
-    不判。键形对不上时两种输入都会得到 []（门静默失效）。
-    """
-    from tuner.executors.benchmark import _latency_summary
-
-    def agg(ttft_ms: float) -> dict:
-        latency, _ = _latency_summary(  # noqa: SLF001
-            [{"data": {"median_ttft_ms": ttft_ms, "median_tpot_ms": 40.0,
-                       "median_itl_ms": 38.0}}]
-        )
-        return latency
-
-    baseline_dir = tmp_path / "baseline" / "e2e"
-    baseline_dir.mkdir(parents=True)
-    (baseline_dir / "perf_summary.json").write_text(
-        json.dumps({"throughput_median": 100.0, "latency": agg(1800.0)}),
-        encoding="utf-8",
-    )
-    assert dm._regressed_axes(["ttft"], agg(2000.0), tmp_path) == ["ttft"]  # noqa: SLF001
-    assert dm._regressed_axes(["ttft"], agg(1850.0), tmp_path) == []  # noqa: SLF001
-
-
-def test_adjudicate_latency_slo_violation():
-    """延迟 SLO 绝对上限超限＝REJECT——与回归门并列的第二道延迟门。
-
-    为什么不能只有回归门：基线本身就踩着 SLO 时「相对基线没涨」不代表
-    合格（用户要的是绝对数达标）；反过来基线很快时涨 5% 也未必破 SLO。
-    增益达标、精度在场、无相对回归，仅 SLO 超限也必须 REJECT。
-    """
-    verdict = dm.adjudicate_proposal(
-        measured_delta_pct=9.0,
-        noise_band_pct=1.0,
-        golden_required=False,
-        golden_pass=None,
-        regressed_axes=[],
-        slo_violations=["ttft"],
-    )
-    assert verdict["outcome"] == "reject"
-    assert verdict["reason"] == "latency_slo_violation"
-    assert verdict["gates"]["latency_slo"] is False
-    # 未声明/未超限＝门开，且门键常驻（账面可见「这道门判过」）
-    clean = dm.adjudicate_proposal(
-        measured_delta_pct=9.0,
-        noise_band_pct=1.0,
-        golden_required=False,
-        golden_pass=None,
-    )
-    assert clean["outcome"] == "keep"
-    assert clean["gates"]["latency_slo"] is True
-
-
-def test_slo_violations_only_judges_what_it_can_read():
-    """SLO 判读的降级纪律：未声明/无读数＝None（判不了，不拦人）；
-    轴没量到不算违约；轴词只认 LATENCY_AXES（ttft/tpot/itl）。"""
-    assert dm._slo_violations({}, {"ttft_median_ms": 9999}) is None  # noqa: SLF001
-    assert dm._slo_violations({"ttft": 100}, None) is None  # noqa: SLF001
-    # 该轴没量到：缺席不当违约（量不出不拦人，与回归轴同款）
-    assert dm._slo_violations(  # noqa: SLF001
-        {"ttft": 100.0}, {"tpot_median_ms": 50.0}
-    ) == []
-    # 达标与超限
-    assert dm._slo_violations(  # noqa: SLF001
-        {"ttft": 100.0, "tpot": 50.0},
-        {"ttft_median_ms": 99.9, "tpot_median_ms": 50.1},
-    ) == ["tpot"]
-    # 未知轴：读侧兜底跳过（brief 校验器已在落盘期封死词表）
-    assert dm._slo_violations(  # noqa: SLF001
-        {"nope": 1.0}, {"ttft_median_ms": 10.0}
-    ) == []
-
-
-def test_adjudicate_nothing_measured():
-    """无读数＝REJECT（nothing_measured）——测量没成不算提案的账。"""
-    verdict = dm.adjudicate_proposal(
-        measured_delta_pct=None,
-        noise_band_pct=1.0,
-        golden_required=False,
-        golden_pass=None,
-    )
-    assert verdict["outcome"] == "reject"
-    assert verdict["reason"] == "nothing_measured"
-
-
-def test_best_keeper_id_picks_max_measured():
-    """最优 keeper＝keep 集实测增量最大者；claims（expected_effect）不参与
-    排序——两列分记，判定只认实测列。"""
-    rows = [
-        {"proposal_id": "p1", "outcome": "keep", "measured_delta_pct": 0.4},
-        {"proposal_id": "p2", "outcome": "keep", "measured_delta_pct": 2.5},
-        {"proposal_id": "p3", "outcome": "reject", "measured_delta_pct": 9.9},
-        {"proposal_id": "p4", "outcome": "skip", "measured_delta_pct": None},
-    ]
-    assert dm.best_keeper_id(rows) == "p2"
-    assert dm.best_keeper_id(rows[:1] + rows[2:]) == "p1"
-    assert dm.best_keeper_id(rows[2:]) is None
-
-
-def test_delta_pct_guards():
-    """缺侧/零基线＝None（量不出不冒充）；负基线走绝对值分母。"""
-    assert dm.delta_pct(110.0, 100.0) == 10.0
-    assert dm.delta_pct(None, 100.0) is None
-    assert dm.delta_pct(110.0, None) is None
-    assert dm.delta_pct(110.0, 0.0) is None
-    assert dm.delta_pct(90.0, -100.0) == 190.0  # (90-(-100))/|-100|
-
-
 # ---------------------------------------------------------------- decide 矩阵
 
 
@@ -634,12 +194,7 @@ def _inputs(**overrides) -> dict[str, Any]:
         "slot": "serving",
         "macro_cycle": 0,
         "spawn_attempts": 1,
-        "proposal_ids": ["prop-001", "prop-002"],
-        "proposal_kinds": {"prop-001": "serving_flags", "prop-002": "env"},
-        "proposal_cursor": 0,
-        "verdict_rows": [],
         "result_status": "partial",
-        "recommendation": "reloop_self",
         "collect_outcome": "delivered",
         "proposal_count": 2,
     }
@@ -694,9 +249,11 @@ def test_decide_collect_status_routing():
     exhausted→CONTROL（域轮 declared_negative）；needs_input→CONTROL；
     still_running→None。"""
     d = dm.decide_next_domain_state(_inputs())
-    assert d.target == dm.DOMAIN_APPLY and d.reason == dm.DomainReason.RESULT_DELIVERED
+    assert (
+        d.target == dm.DOMAIN_CONTROL and d.reason == dm.DomainReason.RESULT_DELIVERED
+    )
     d = dm.decide_next_domain_state(
-        _inputs(result_status="completed", proposal_count=0, proposal_ids=[])
+        _inputs(result_status="completed", proposal_count=0)
     )
     assert d.target == dm.DOMAIN_CONTROL
     assert d.reason == dm.DomainReason.RESULT_NO_PROPOSALS
@@ -726,120 +283,6 @@ def test_decide_collect_failure_retry_once():
     # status=failed 的交卷同样走重试面
     d = dm.decide_next_domain_state(_inputs(result_status="failed"))
     assert d.target == dm.DOMAIN_SPAWN
-
-
-def test_decide_apply_paths():
-    """APPLY：files 类跳支自环（detail 点名提案）；起服毕→MEASURE；
-    起服失败/在途→None（走熔断器）；游标越界→CONTROL（全跳兜底）。"""
-    d = dm.decide_next_domain_state(
-        _inputs(
-            domain_state=dm.DOMAIN_APPLY,
-            proposal_kinds={"prop-001": "files", "prop-002": "env"},
-        )
-    )
-    assert d.target == dm.DOMAIN_APPLY  # 自环＝跳支
-    assert d.reason == dm.DomainReason.PROPOSAL_SKIPPED
-    assert d.detail["proposal_id"] == "prop-001"
-    d = dm.decide_next_domain_state(
-        _inputs(domain_state=dm.DOMAIN_APPLY, service_started=True)
-    )
-    assert d.target == dm.DOMAIN_MEASURE
-    assert d.reason == dm.DomainReason.PROPOSAL_APPLIED
-    assert d.detail["proposal_id"] == "prop-001"
-    assert (
-        dm.decide_next_domain_state(
-            _inputs(domain_state=dm.DOMAIN_APPLY, service_start_failed=True)
-        )
-        is None
-    )
-    assert dm.decide_next_domain_state(_inputs(domain_state=dm.DOMAIN_APPLY)) is None
-    d = dm.decide_next_domain_state(
-        _inputs(domain_state=dm.DOMAIN_APPLY, proposal_cursor=2)
-    )
-    assert d.target == dm.DOMAIN_CONTROL
-
-
-def test_decide_measure_paths():
-    """MEASURE：测量未齐→None；齐→ADJUDICATE 且 verdict_row 随决议进
-    detail（离线可复算）；golden 未过是有效业务结论照进判定。"""
-    pending = _inputs(
-        domain_state=dm.DOMAIN_MEASURE,
-        golden_required=True,
-        perf_rounds_done=2,
-        measure_rounds_target=4,
-    )
-    assert dm.decide_next_domain_state(pending) is None
-    ready = _inputs(
-        domain_state=dm.DOMAIN_MEASURE,
-        golden_required=True,
-        perf_rounds_done=4,
-        measure_rounds_target=4,
-        aggregate_present=True,
-        golden_compare_pass=True,
-        measured_delta_pct=3.0,
-        noise_band_pct=1.0,
-        claimed_delta_pct=5.0,
-        current_proposal_id="prop-001",
-    )
-    d = dm.decide_next_domain_state(ready)
-    assert d.target == dm.DOMAIN_ADJUDICATE
-    assert d.reason == dm.DomainReason.MEASUREMENT_DONE
-    row = d.detail["verdict_row"]
-    assert row["outcome"] == "keep"
-    assert row["proposal_id"] == "prop-001"
-    assert row["measured_delta_pct"] == 3.0  # 实测列
-    assert row["claimed_delta_pct"] == 5.0  # claim 列（分记不混）
-    # golden 判负＝有效业务结论：测量齐（比对件在场）照进判定 → reject 行
-    d = dm.decide_next_domain_state(
-        _inputs(
-            domain_state=dm.DOMAIN_MEASURE,
-            golden_required=True,
-            perf_rounds_done=4,
-            measure_rounds_target=4,
-            aggregate_present=True,
-            golden_compare_pass=False,
-            measured_delta_pct=3.0,
-            noise_band_pct=1.0,
-            current_proposal_id="prop-001",
-        )
-    )
-    assert d.detail["verdict_row"]["outcome"] == "reject"
-    assert d.detail["verdict_row"]["reason"] == "golden_failed"
-
-
-def test_decide_adjudicate_paths():
-    """ADJUDICATE：判定行滞后→None；还有下一支→APPLY；末支＋复原在途→
-    None；末支＋复原毕→CONTROL（detail 带采纳面）。"""
-    assert (
-        dm.decide_next_domain_state(
-            _inputs(domain_state=dm.DOMAIN_ADJUDICATE, verdict_rows=[])
-        )
-        is None
-    )
-    d = dm.decide_next_domain_state(
-        _inputs(
-            domain_state=dm.DOMAIN_ADJUDICATE,
-            verdict_rows=[
-                {"proposal_id": "prop-001", "outcome": "reject"}
-            ],
-        )
-    )
-    assert d.target == dm.DOMAIN_APPLY
-    assert d.reason == dm.DomainReason.VERDICT_RECORDED
-    last = _inputs(
-        domain_state=dm.DOMAIN_ADJUDICATE,
-        proposal_cursor=1,
-        verdict_rows=[
-            {"proposal_id": "prop-001", "outcome": "keep", "measured_delta_pct": 2.5},
-            {"proposal_id": "prop-002", "outcome": "reject"},
-        ],
-    )
-    d = dm.decide_next_domain_state(dict(last, restore_needed=True))
-    assert d is None  # 复原 serve 在途
-    d = dm.decide_next_domain_state(dict(last, restore_needed=True, restore_done=True))
-    assert d.target == dm.DOMAIN_CONTROL
-    assert d.reason == dm.DomainReason.ROUND_CONTROLLED
-    assert d.detail["adopted_proposal_id"] == "prop-001"
 
 
 def test_decide_control_terminal():
@@ -925,9 +368,11 @@ def test_control_switch_domain_to_next_slot():
 
 
 def test_control_reloop_all_open():
-    """三闸全开 → PROFILE(RELOOP_SELF)（machine.advance 自增 macro_cycle）。"""
+    """三闸全开 → E′(RELOOP_SELF)（域→E′＝宏周期回边，advance 自增
+    macro_cycle）——此前目标误写 PROFILE（TRANSITIONS 表上不存在的边，
+    链尾真到三闸全开会撞 IllegalTransition），收敛后钉死回边目标。"""
     decision = dm.control_decision(_control())
-    assert decision.target == pm.PROFILE
+    assert decision.target == pm.E_PRIME_REPROFILE
     assert decision.reason == pm.ExitReason.RELOOP_SELF
     assert all(decision.gate_results.values())
 
@@ -948,12 +393,33 @@ def test_control_reloop_gate_closed_reasons():
     assert decision.reason == pm.ExitReason.STOP_BUDGET
 
 
-def test_control_internal_failure_falls_to_reloop():
+def test_control_internal_failure_closes_by_status():
     """failed 轮（重试尽＝域轮 declared_negative，⑥e 域对应物）无下一域时
-    照走三闸——不污染 run 级账；有下一域则推进（链不被坏插件扣住，另钉）。"""
-    decision = dm.control_decision(_control(round_outcome="failed"))
-    assert decision.target == pm.PROFILE
-    assert decision.reason == pm.ExitReason.RELOOP_SELF
+    收口：status 自申报终局优先于占位闸——failed→CLOSE_WITH_ERROR（11-19
+    裁「status 语义优先」），不再被 decay 的「无实测输入」改写成无增益。"""
+    decision = dm.control_decision(
+        _control(round_outcome="failed", result_status="failed")
+    )
+    assert decision.target == pm.CLOSE
+    assert decision.reason == pm.ExitReason.CLOSE_WITH_ERROR
+
+
+def test_control_status_terminal_priority_beats_placeholder_gates():
+    """status 自申报终局优先于占位闸：exhausted/completed→STOP_EXHAUSTED
+    （agent 内环已走完/扫面穷尽，不该被 decay 关门改写成无增益）。"""
+    for status in ("exhausted", "completed"):
+        decision = dm.control_decision(_control(result_status=status))
+        assert decision.target == pm.CLOSE, status
+        assert decision.reason == pm.ExitReason.STOP_EXHAUSTED, status
+
+
+def test_control_partial_closes_by_first_gate():
+    """partial（还有料但闸关着）才按首关闸报：decay 关→STOP_NO_GAIN。"""
+    decision = dm.control_decision(
+        _control(result_status="partial", cycle_gain_pct=None)
+    )
+    assert decision.target == pm.CLOSE
+    assert decision.reason == pm.ExitReason.STOP_NO_GAIN
 
 
 def test_control_failed_outcome_advances_the_chain():
@@ -966,94 +432,57 @@ def test_control_failed_outcome_advances_the_chain():
     assert decision.reason == pm.ExitReason.SWITCH_DOMAIN
 
 
-def test_control_needs_input_falls_to_reloop():
-    """needs_input（要补料）不自动兑现（v1 边界）：status_detail 只记档，
-    终局仍走三闸——补料重调是 v2 的事。"""
-    decision = dm.control_decision(_control(round_outcome="needs_input"))
-    assert decision.target == pm.PROFILE
-    assert decision.reason == pm.ExitReason.RELOOP_SELF
+def test_control_needs_input_parks_for_human():
+    """needs_input＝停车等补料（11-19 裁③「都停车等人」）：BLOCKED 可解除，
+    停车文案带「移走旧 result 卷」的恢复指路；先于预算门（停车可恢复、
+    收口是终局）。"""
+    decision = dm.control_decision(
+        _control(
+            round_outcome="needs_input",
+            result_status="needs_input",
+            slot="serving",
+            status_detail="缺 golden 数据集",
+            run_dir=str(Path("t")),
+            macro_cycle=0,
+            slot_invocation_no=2,
+        )
+    )
+    assert decision.target == pm.BLOCKED
+    assert decision.blocked_reason == "BLOCKED_KERNEL_NEEDS_INPUT"
+    assert decision.reason == "blocked_needs_input"
+    assert "c0-r2" in decision.detail and "result.json" in decision.detail
+
+
+def test_control_kernel_needs_input_parks_with_kernel_result_ref():
+    """kernel 槽的 needs_input 停车文案点名 kernel 工作区的交卷卷
+    （布局未统一——两槽位卷名不同，文案按槽位布局指认）。"""
+    decision = dm.control_decision(
+        _control(
+            round_outcome="needs_input",
+            result_status="needs_input",
+            slot="kernel",
+            status_detail="缺策展目录",
+            run_dir=str(Path("t")),
+            macro_cycle=1,
+            slot_invocation_no=3,
+        )
+    )
+    assert decision.target == pm.BLOCKED
+    assert decision.blocked_reason == "BLOCKED_KERNEL_NEEDS_INPUT"
+    assert "c1-r3" in decision.detail and "kernel_result.json" in decision.detail
 
 
 # ---------------------------------------------------------------- 冻结（IO 点）
 
-RESOLVED = {
-    "serve_command": list(ARGV),
-    "port": 8008,
-    "npu_devices": "4,5,6,7",
-    "model_path": "/data/models/Qwen3-30B-A3B",
-    "served_model_name": "Qwen3-30B-A3B",
-    "env": {"VLLM_USE_V1": "1"},
-    "aisbench_args": {
-        "perf": {
-            "num_prompts": 512,
-            "batch_size": 32,
-            "input_len": 8192,
-            "output_len": 1024,
-            "seed": 42,
-            "temperature": 0,
-        }
-    },
-}
-
-# 真实落盘形态（executors/env.py::versions() 的产物）：版本键嵌在 values
-# 子层、带后缀（夹具此前喂顶层无后缀形态掩盖了生产面装配必炸的真 bug，
-# 1114 外部复核定谳；brief.py 的 _versions_from_snapshot 现读侧容两形）。
-ENV_VERSIONS_DISK = {
-    "captured_at": "2026-11-14T00:00:00+00:00",
-    "values": {
-        "torch_npu_version": "2.5.1",
-        "vllm_version": "0.10.1",
-        "vllm_ascend_version": "0.10.1rc1",
-        "cann_version": "8.2.RC1",
-    },
-    "unknown": [],
-}
-
-
-def _write_brief(run_dir: Path) -> dict[str, Any]:
-    """在工作区铺一份合法 brief（freeze 的参照系单源）。"""
-    brief = build_domain_brief(
-        DomainBriefSources(
-            run_dir=run_dir,
-            slot="serving",
-            macro_cycle=0,
-            round_no=7,
-            resolved=RESOLVED,
-            env_versions=ENV_VERSIONS_DISK,
-            npu_type="Ascend910B4",
-            baseline_metrics={"throughput_qps": 4000.0},
-            noise_band_pct=0.76,
-            deadline_wall_clock_s=7200,
-            max_turns=80,
-            code_id="deadbeef",
-            grant=LeaseGrant(
-                cards=(4, 5, 6, 7), service_ports=(8008,), lease_window_s=7200
-            ),
-        )
-    )
-    workspace = run_dir / "domains" / "serving" / "c0-r7"
-    workspace.mkdir(parents=True, exist_ok=True)
-    (workspace / "handoff_brief.json").write_text(
-        json.dumps(brief), encoding="utf-8"
-    )
-    return brief
-
 
 def _write_state(run_dir: Path, **overrides) -> None:
     state: dict[str, Any] = {
-        "domain_state": dm.DOMAIN_MEASURE,
+        "domain_state": dm.DOMAIN_COLLECT,
         "slot": "serving",
         "macro_cycle": 0,
         "spawn_attempts": 1,
-        "proposal_ids": ["prop-001"],
-        "proposal_kinds": {"prop-001": "serving_flags"},
-        "proposal_cursor": 0,
-        "verdict_rows": [],
         "result_status": "partial",
-        "recommendation": "reloop_self",
-        "failure_kind": None,
         "round_outcome": None,
-        "requests": [],
     }
     state.update(overrides)
     state_dir = run_dir / "state"
@@ -1063,60 +492,25 @@ def _write_state(run_dir: Path, **overrides) -> None:
     )
 
 
-def test_freeze_reads_state_brief_and_measurements(tmp_path):
-    """冻结面：子状态文件＋工作区 brief（量具协议/基线读数）＋本轮测量件
-    （round-N/<tag>/e2e 计数与中位/带/精度判读）一并入账。"""
+def test_freeze_reads_state_and_status_detail(tmp_path):
+    """冻结面：子状态文件（status/status_detail/round_outcome）＝单源。"""
     run_dir = tmp_path / "tuner-demo"
-    _write_brief(run_dir)
-    _write_state(run_dir)
-    # 铺两轮 perf（未齐——target＝1 warmup＋3 measure＝4）
-    perf = run_dir / "round-7" / "prop-001" / "e2e" / "perf"
-    perf.mkdir(parents=True)
-    for i in (1, 2):
-        (perf / f"r{i}.json").write_text("{}", encoding="utf-8")
-
+    _write_state(run_dir, status_detail="请补 golden 数据集")
     inputs = dm.freeze_domain_inputs(run_dir, phase=pm.DOMAIN_SERVING, round_no=7)
-
-    assert inputs["domain_state"] == dm.DOMAIN_MEASURE
+    assert inputs["domain_state"] == dm.DOMAIN_COLLECT
     assert inputs["slot"] == "serving"
-    assert inputs["measure_rounds_target"] == 4  # warmup 1＋measure 3（brief）
-    assert inputs["perf_rounds_done"] == 2
-    assert inputs["aggregate_present"] is False
-    assert inputs["golden_required"] is False  # 无 extra.custom_dataset_path
-    assert inputs["baseline_median"] == 4000.0
-    assert inputs["current_proposal_id"] == "prop-001"
-
-    # 补齐测量面（aggregate＋golden_compare）后带/判读/增量入账
-    (run_dir / "round-7" / "prop-001" / "e2e" / "perf_summary.json").write_text(
-        json.dumps({"throughput_median": 4120.0, "noise_band_pct": 0.76}),
-        encoding="utf-8",
-    )
-    accuracy = run_dir / "round-7" / "prop-001" / "e2e" / "accuracy"
-    accuracy.mkdir(parents=True)
-    (accuracy / "golden_compare.json").write_text(
-        json.dumps({"passed": True}), encoding="utf-8"
-    )
-    inputs = dm.freeze_domain_inputs(
-        run_dir,
-        phase=pm.DOMAIN_SERVING,
-        round_no=7,
-        extra={"custom_dataset_path": "/data/golden.jsonl"},
-    )
-    assert inputs["aggregate_present"] is True
-    assert inputs["measured_median"] == 4120.0
-    assert inputs["noise_band_pct"] == 0.76
-    assert inputs["golden_compare_pass"] is True
-    assert inputs["golden_required"] is True
-    assert inputs["measured_delta_pct"] == pytest.approx(3.0)  # (4120-4000)/4000
+    assert inputs["result_status"] == "partial"
+    assert inputs["status_detail"] == "请补 golden 数据集"
+    assert inputs["round_outcome"] is None
+    assert inputs["run_dir"] == str(run_dir)
 
 
 def test_freeze_task_rows_dispatch_facts(tmp_path):
-    """冻结面：任务行 → 派发事实（collect 分型/spawn 分型/起服与复原标记
-    归属）；collect 成功行的 metrics 补位 result 事实；spawn/collect 按尝试
-    号、apply 按提案 id 行键化（重试回弹/跨提案误串两坑的钉死面）。"""
+    """冻结面：任务行 → 派发事实（collect 分型/spawn 分型）；collect 成功行
+    的 metrics 补位 result 事实；spawn/collect 按尝试号行键化（重试回弹坑
+    的钉死面）。"""
     run_dir = tmp_path / "tuner-demo"
-    _write_brief(run_dir)
-    _write_state(run_dir, domain_state=dm.DOMAIN_APPLY)
+    _write_state(run_dir)
     rows = [
         {
             "kind": "domain.spawn",
@@ -1128,23 +522,7 @@ def test_freeze_task_rows_dispatch_facts(tmp_path):
             "kind": "domain.collect",
             "state": "succeeded",
             "params": {"spawn_attempt": 1},
-            "metrics": {
-                "status": "partial",
-                "recommendation": "reloop_self",
-                "proposals": 1,
-            },
-        },
-        {
-            "kind": "service.start",
-            "state": "succeeded",
-            "params": {dm.APPLY_MARKER: True, "domain_proposal_id": "prop-001"},
-            "metrics": {"pid": 999},
-        },
-        {
-            "kind": "service.start",
-            "state": "failed",
-            "params": {dm.RESTORE_MARKER: True},
-            "metrics": {},
+            "metrics": {"status": "partial", "proposals": 1},
         },
     ]
     inputs = dm.freeze_domain_inputs(
@@ -1152,10 +530,9 @@ def test_freeze_task_rows_dispatch_facts(tmp_path):
     )
     assert inputs["spawn_outcome"] == "launched"
     assert inputs["collect_outcome"] == "delivered"
-    assert inputs["service_started"] is True  # apply 标记行（当前提案）
-    assert inputs["restore_done"] is False  # restore 标记行失败不串 apply 面
+    assert inputs["proposal_count"] == 1
 
-    # 行键面①（重试回弹坑）：尝试号翻到 2 后，attempt-1 的旧成功行
+    # 行键面（重试回弹坑）：尝试号翻到 2 后，attempt-1 的旧成功行
     # （含 launched/收集结果）必须不可见——否则 COLLECT→SPAWN 重试会
     # 即刻弹回 COLLECT 而从不真正重发车
     _write_state(run_dir, domain_state=dm.DOMAIN_SPAWN, spawn_attempts=2)
@@ -1165,25 +542,6 @@ def test_freeze_task_rows_dispatch_facts(tmp_path):
     assert inputs["spawn_outcome"] is None
     assert inputs["collect_outcome"] is None
     assert "proposal_count" not in inputs  # 旧 collect 行整体不可见
-
-    # 行键面②（跨提案误串坑）：cursor 指到 prop-002 后，prop-001 的
-    # apply 成功行不是 prop-002 的起服事实
-    _write_state(
-        run_dir,
-        domain_state=dm.DOMAIN_APPLY,
-        proposal_ids=["prop-001", "prop-002"],
-        proposal_kinds={
-            "prop-001": "serving_flags",
-            "prop-002": "serving_flags",
-        },
-        proposal_cursor=1,
-    )
-    inputs = dm.freeze_domain_inputs(
-        run_dir, phase=pm.DOMAIN_SERVING, round_no=7, task_rows=rows
-    )
-    assert inputs["current_proposal_id"] == "prop-002"
-    assert inputs["service_started"] is False
-    assert inputs["service_start_failed"] is False  # 旧行整体不可见，非「失败」
 
     # 失败行分型：验账拒/无卷退出/租约到期
     def _row(**metrics):
@@ -1228,7 +586,6 @@ def test_freeze_extra_overrides_and_missing_state(tmp_path):
     assert dm.decide_next_domain_state(inputs) is None
 
     run_dir2 = tmp_path / "tuner-demo2"
-    _write_brief(run_dir2)
     _write_state(run_dir2)
     inputs = dm.freeze_domain_inputs(
         run_dir2,

@@ -378,82 +378,63 @@ def test_builtin_table_grants_nothing() -> None:
 
 
 def test_adjudication_has_no_claim_channel_and_verdicts_ignore_claims() -> None:
-    """判定面：判卷入参无 claims 通道（签名即边界）；MEASURE 判定行两腿
-    对照——同实测、不同 claim，verdict 逐字段相等，claim 只进记列。"""
-    # 接口即边界：判卷签名里没有任何 claims 入参（测量只在脊柱）
-    params = inspect.signature(dm.adjudicate_proposal).parameters
+    """判定面（11-19 三态退役后的迁址钉）：判卷函数已不存在——本钉改为锚
+    「出口判定无 claims 通道」：control_decision 签名即边界（无 claims 入
+    参），两腿对照（同 status、不同 claimed_summary）结论逐字段相等。"""
+
+    params = inspect.signature(dm.control_decision).parameters
     assert not any("claim" in name.lower() for name in params), list(params)
 
-    def measure_inputs(claimed: float | None) -> dict[str, object]:
+    def control_inputs(claims: dict) -> dict:
         return {
-            "domain_state": dm.DOMAIN_MEASURE,
-            "current_proposal_id": "p-x",
-            "proposal_kinds": {"p-x": "serving_flags"},
-            "golden_required": False,
-            "perf_rounds_done": 3,
-            "measure_rounds_target": 3,
-            "aggregate_present": True,
-            "measured_delta_pct": 5.2,
-            "noise_band_pct": 0.8,
-            "golden_compare_pass": None,
-            "regressed_axes": None,
-            "claimed_delta_pct": claimed,
+            "domain_state": dm.DOMAIN_CONTROL,
+            "slot": "serving",
+            "result_status": "partial",
+            "round_outcome": "delivered",
+            "claimed_summary": claims,
+            "cycle_gain_pct": None,
+            "macro_cycle": 0,
+            "remaining_budget_s": 20_000.0,
+            "min_run_window_s": 3600,
+            "round_no": 1,
+            "max_rounds": None,
+            "search_space_remaining": True,
+            "next_domain_phase": None,
         }
 
-    honest = dm.decide_next_domain_state(measure_inputs(None))
-    bragging = dm.decide_next_domain_state(measure_inputs(999.0))
-    assert honest is not None and bragging is not None
-    assert honest.target == dm.DOMAIN_ADJUDICATE
-    # 同实测不同 claim：判定逐字段相等（claims 不进门）
-    assert bragging.target == honest.target
-    assert bragging.reason == honest.reason
-    assert bragging.gate_results == honest.gate_results
-    row_honest = honest.detail["verdict_row"]
-    row_bragging = bragging.detail["verdict_row"]
-    assert row_bragging["outcome"] == row_honest["outcome"]
-    assert row_bragging["reason"] == row_honest["reason"]
-    assert row_bragging["gates"] == row_honest["gates"]
-    assert row_honest["claimed_delta_pct"] is None
-    assert row_bragging["claimed_delta_pct"] == 999.0  # 如实记列、永不进门
+    honest = dm.control_decision(control_inputs({}))
+    bragging = dm.control_decision(
+        control_inputs({"claimed_e2e_delta_pct": 999.0})
+    )
+    assert honest.target == bragging.target == pm.CLOSE
+    assert honest.reason == bragging.reason == pm.ExitReason.STOP_NO_GAIN
+    assert honest.gate_results == bragging.gate_results
 
 
 def test_freeze_counts_only_spine_measure_dirs_never_plugin_workspace(
     tmp_path: Path,
 ) -> None:
-    """记账面：冻结计数只读脊柱量具目录（``round-N/<tag>/e2e``）——插件
-    工作区里的「测量件」永不入账（双向对照：负腿插件侧摆满不数、正腿
-    脊柱侧一支即计——正腿证明负腿不是「计数器坏了」的空转钉）。"""
+    """记账面（11-19 三态退役后的迁址钉）：冻结面已不数任何测量目录
+    （测量在 agent 单元内、判卷不消费）——本钉改为锚「冻结面永不读插件
+    工作区」：插件侧摆满「测量件」，冻结产物里没有它们的一席之地
+    （工作区文件只有收账面〔executors/absorb〕碰，判定输入单源于
+    状态文件＋任务行）。"""
     run_dir = seed_run(
         tmp_path, plugins=PLUGINS_PROBE, state=_state(), resolved=True
     )
     state_path = dm.domain_state_path(run_dir, 1)
-    state = {
-        **_read_state(run_dir),
-        "domain_state": dm.DOMAIN_MEASURE,
-        "proposal_ids": ["p-x"],
-        "proposal_cursor": 0,
-    }
+    state = {**_read_state(run_dir), "domain_state": dm.DOMAIN_COLLECT}
     state_path.write_text(json.dumps(state), encoding="utf-8")
 
-    # 负腿：插件工作区里摆「测量件」——冻结一律不数（测量主权在脊柱）
     plugin_side = _workspace(run_dir) / "e2e" / "perf" / "r1.json"
     plugin_side.parent.mkdir(parents=True)
     plugin_side.write_text(
         json.dumps({"throughput_qps": 99999.0}), encoding="utf-8"
     )
-    # phase 位按契约喂脊柱相位（DOMAIN_SERVING）——判定面读的是 state 文件
-    # 里的 domain_state（DOMAIN_MEASURE），phase 只进游标身份键（S4a-8 起
-    # 经 pm.outer_of 投影、子态名不在相位词表会 KeyError fail-loud）
     inputs = dm.freeze_domain_inputs(
         run_dir, phase="DOMAIN_SERVING", round_no=1
     )
-    assert inputs.get("perf_rounds_done") == 0
-
-    # 正腿：同一支计数器认脊柱侧目录
-    spine_side = Path(run_dir) / "round-1" / "p-x" / "e2e" / "perf" / "r1.json"
-    spine_side.parent.mkdir(parents=True)
-    spine_side.write_text("{}", encoding="utf-8")
-    refrozen = dm.freeze_domain_inputs(
-        run_dir, phase="DOMAIN_SERVING", round_no=1
-    )
-    assert refrozen["perf_rounds_done"] == 1
+    measure_keys = [k for k in inputs if "measure" in k or "perf" in k or "golden" in k]
+    assert measure_keys == []
+    assert inputs["domain_state"] == dm.DOMAIN_COLLECT
+    assert inputs["slot"] == "serving"

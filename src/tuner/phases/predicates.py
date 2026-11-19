@@ -28,7 +28,6 @@ from tuner.phases import domain_machine as dm
 from tuner.phases.model import (
     BASELINE,
     BLOCKED,
-    CLOSE,
     DOMAIN_HYPERPARAM,
     DOMAIN_QUANT,
     DOMAIN_SERVING,
@@ -586,107 +585,6 @@ def _profile(inputs: dict[str, Any]) -> Decision | None:
     return _profile_decide(inputs, phase=PROFILE, ready_target=E_PRIME_REPROFILE)
 
 
-def _e_prime_reprofile(inputs: dict[str, Any]) -> Decision | None:
-    """E_PRIME_REPROFILE：KERNEL 槽位的唯一内层相位。
-
-    外部 kernel agent 全程驻留本相位（entry/drive/exit 三件边界面——见
-    :mod:`~tuner.domains.kernel_slot`），出口判定读
-    :func:`_kernel_agent_decide`（agent 的 result 驱动）。
-    """
-    return _kernel_agent_decide(inputs)
-
-
-def _kernel_agent_decide(inputs: dict[str, Any]) -> Decision | None:
-    """KERNEL 外部 agent 恰一次 result 驱动出口。
-
-    契约单元内环自维护 Best（1112 设计档 §3.2）——脊柱不 redeploy/rollback，
-    终态生效面＝单元交回时的现状；本判定只在 close／换下一槧位（域接手）／
-    reloop（再独立调一次 agent）三者间路由。
-
-    **needs_input＝停车等补料**：agent 报缺料没开工不是终局——BLOCKED 可解除
-    停车，人补料后恢复。恢复后要真正再调一次 agent 须先移走盘上这份 needs_input
-    卷（spawn 闸①见 result 在场即 already_finished 不重跑），处置写进停车
-    detail。
-
-    **search_space 判据＝status=="partial"**（agent 自家预算/会话尽、报
-    Best-so-far 且暗示还有料）——"completed"（agent 自己的内环已走完、
-    Best 已定）与 "exhausted"/"failed" 都不该靠再调一次 agent 挖出更多东西。
-
-    **三闸复用 :func:`domain_machine.reloop_gates`**（1112 档 §7「外闸
-    （槧位级，新设）」）；衰减闸输入恒 None——claims 永不进门（§9.1
-    不变式：claimed_summary 是声明位，实测列唯一写入面＝重测窗，未接前
-    衰减闸无合法输入即关门），重测窗落线后改喂实测列。判序＝预算门最先
-    （高于任何建议）→ 域接手（:func:`_domain_handoff`，链上有未访域就改道）
-    → 三闸全开即 reloop → 其余收口时 status 自申报的终局语义优先
-    （failed→CLOSE_WITH_ERROR／exhausted·completed→STOP_EXHAUSTED），
-    partial 才按首关闸报（decay→STOP_NO_GAIN／max_rounds→
-    STOP_MAX_ROUNDS，与域机同序）。
-    """
-    result = inputs.get("kernel_agent_result")
-    if not isinstance(result, dict):
-        return None  # 尚未交卷：规划器继续派 spawn/collect
-    status = str(result.get("status") or "")
-    detail = str(result.get("status_detail") or f"KERNEL agent status={status}")
-    if status == "needs_input":
-        return _blocked(
-            "BLOCKED_KERNEL_NEEDS_INPUT",
-            inputs,
-            {"KA-1": True},
-            detail
-            + "——补齐所缺材料、移走/改名本次调用的 kernel_result.json 后 "
-            "resume --unblock 再派（spawn 闸①见卷在场即不重跑）",
-        )
-    invocation_no = int(inputs.get("kernel_agent_invocation_no") or 1)
-    gates = dm.reloop_gates(
-        cycle_gain_pct=None,
-        macro_cycle=max(0, invocation_no - 1),
-        remaining_disposable_s=inputs.get("remaining_budget_s"),
-        min_run_window_s=inputs.get("kernel_min_run_window_s"),
-        round_no=invocation_no,
-        max_rounds=inputs.get("kernel_max_rounds"),
-        search_space_remaining=(status == "partial"),
-    )
-    if not gates["budget"]:
-        return _decision(
-            CLOSE,
-            ExitReason.STOP_BUDGET,
-            gates,
-            inputs,
-            detail="可支配余量不足最小可跑窗——收口保终报（预算门高于任何建议）",
-        )
-    handoff = _domain_handoff(
-        inputs, gates, site=f"KERNEL agent 交卷 status={status}"
-    )
-    if handoff is not None:
-        return handoff
-    if all(gates[k] for k in ("decay", "max_rounds", "search_space")):
-        return _decision(
-            E_PRIME_REPROFILE,
-            ExitReason.KEEP_CONTINUE,
-            gates,
-            inputs,
-            detail=(
-                f"KERNEL agent 交卷 status={status}（预算尽/会话超限、报 "
-                "Best-so-far）——三闸全开，再独立调一次 agent"
-            ),
-        )
-    if status == "failed":
-        reason = ExitReason.CLOSE_WITH_ERROR
-    elif status in ("exhausted", "completed"):
-        # agent 自申报的终局语义优先于占位闸：exhausted＝确定性扫描面穷尽、
-        # completed＝内环走完 Best 已定——都不该被 decay 的「无实测输入」
-        # 关门改写成无增益
-        reason = ExitReason.STOP_EXHAUSTED
-    else:
-        reason = {
-            "decay": ExitReason.STOP_NO_GAIN,
-            "max_rounds": ExitReason.STOP_MAX_ROUNDS,
-        }[
-            next(k for k in ("decay", "max_rounds") if not gates[k])
-        ]
-    return _decision(CLOSE, reason, gates, inputs, detail=detail)
-
-
 def phase_work_pending(inputs: dict[str, Any], required_kinds: tuple[str, ...]) -> bool:
     """入：``inputs`` 冻结输入、``required_kinds`` 本阶段必经的任务类型。
     出：是否仍有必经任务未执行。
@@ -697,33 +595,6 @@ def phase_work_pending(inputs: dict[str, Any], required_kinds: tuple[str, ...]) 
     """
     done = set(inputs.get("completed_kinds") or [])
     return any(kind not in done for kind in required_kinds)
-
-
-def _domain_handoff(
-    inputs: dict[str, Any], gates: dict[str, bool], *, site: str
-) -> Decision | None:
-    """由登记表和当前宏周期的未访槽位决定是否转入下一域。
-    出：改道决策（DOMAIN_HANDOFF）；``None``＝无域可接（调用方按原路径收口）。
-
-    键语义：登记表空（全跳过/老 run）＝键不注入＝不接手，行为零变化；
-    登记表在场＝``domain_registry_active`` 真、``domain_next_phase`` 为本宏
-    周期内第一未访域相位。
-    """
-    next_phase = inputs.get("domain_next_phase")
-    if not inputs.get("domain_registry_active"):
-        return None
-    if isinstance(next_phase, str) and next_phase:
-        return _decision(
-            next_phase,
-            ExitReason.DOMAIN_HANDOFF,
-            gates,
-            inputs,
-            detail=(
-                f"{site}；已接入域未走完（本宏周期）——改道 {next_phase} 走域弧"
-                "（黑盒插件逐提案真测真采纳），kernel 弧的收口建议随交卸存档"
-            ),
-        )
-    return None
 
 
 def _domain_phase(inputs: dict[str, Any]) -> Decision | None:
@@ -745,7 +616,7 @@ _HANDLERS = {
     PREFLIGHT: _preflight,
     BASELINE: _baseline,
     PROFILE: _profile,
-    E_PRIME_REPROFILE: _e_prime_reprofile,
+    E_PRIME_REPROFILE: _domain_phase,
     DOMAIN_SERVING: _domain_phase,
     DOMAIN_QUANT: _domain_phase,
     DOMAIN_HYPERPARAM: _domain_phase,

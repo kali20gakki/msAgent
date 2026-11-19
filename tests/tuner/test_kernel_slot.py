@@ -483,9 +483,10 @@ def _apply(coordinator, source: str, target: str, reason: str):
     )
 
 
-def test_kernel_entry_hook_materializes_the_brief_on_prelude_exit(tmp_path: Path):
-    """PRELUDE 出口进 KERNEL＝首入：brief 物化＋事件落账。"""
-    from tuner.phases import model as pm
+def test_kernel_brief_materializes_at_plan_time_on_first_spawn(tmp_path: Path):
+    """首入 kernel 相位：brief 在 SPAWN 态规划时物化（11-19 收归域链——
+    物化时机与域统一；入口钩已退役），同一调用坐标幂等（在场即读）。"""
+    from tuner.phases import handlers, model as pm
 
     run_dir = _seed_run(tmp_path)
     coordinator = _coordinator_at(run_dir, pm.PROFILE)
@@ -495,20 +496,37 @@ def test_kernel_entry_hook_materializes_the_brief_on_prelude_exit(tmp_path: Path
         )
         assert coordinator.machine.phase == pm.E_PRIME_REPROFILE
         brief_path = kernel_round_dir(run_dir, 0, 1) / "kernel_brief.json"
+        assert not brief_path.is_file()  # 规划前不物化（入口钩已退役）
+
+        coordinator._ensure_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001
+        context = coordinator._plan_context(  # noqa: SLF001
+            pm.E_PRIME_REPROFILE, 1, coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        )
+        tasks = handlers.plan_tasks(context)
+        assert [t.kind for t in tasks] == ["service.stop"]  # YIELD 态先让渡
+        assert not brief_path.is_file()
+
+        from tests.tuner.test_kernel_agent import _seed_kernel_task
+
+        _seed_kernel_task(coordinator, "service.stop", 1, "succeeded")
+        coordinator._advance_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001
+        context = coordinator._plan_context(  # noqa: SLF001
+            pm.E_PRIME_REPROFILE, 1, coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        )
+        tasks = handlers.plan_tasks(context)
+        assert [t.kind for t in tasks] == ["domain.spawn"]
         assert brief_path.is_file()
         brief = json.loads(brief_path.read_text(encoding="utf-8"))
         assert brief["entry"] == "first"
-        events = coordinator.store.events(event_type="kernel_brief_materialized")
-        assert events and events[0]["payload"]["entry"] == "first"
-        assert events[0]["payload"]["invocation_no"] == 1
     finally:
         coordinator.close()
 
 
-def test_kernel_entry_hook_blocks_named_on_assembly_failure(tmp_path: Path):
-    """装配失败（基线读数缺）＝具名 BLOCKED——不带半份接口进槽；解除后再
-    入槽自会重试装配（BLOCKED→KERNEL 也是跨外层入槽边）。"""
-    from tuner.phases import model as pm
+def test_kernel_brief_assembly_failure_is_a_doomed_spawn(tmp_path: Path):
+    """装配失败（基线读数缺）＝fail-closed 派一个必被验账器拒的任务（域
+    面同款纪律）——planner 异常会炸 tick，装配错误随任务行落账、熔断三轮
+    带因停车；入口钩的进槽 BLOCKED 已随物化时机统一退役。"""
+    from tuner.phases import handlers, model as pm
 
     run_dir = tmp_path / "tuner-demo"
     (run_dir / "baseline").mkdir(parents=True)
@@ -517,11 +535,18 @@ def test_kernel_entry_hook_blocks_named_on_assembly_failure(tmp_path: Path):
         _apply(
             coordinator, pm.PROFILE, pm.E_PRIME_REPROFILE, pm.ExitReason.PROFILE_READY
         )
-        assert coordinator.machine.phase == pm.BLOCKED
-        assert coordinator.machine.state.blocked_reason == "BLOCKED_ROUND_ARTIFACT"
-        assert "装配失败" in (coordinator.machine.state.blocked_detail or {}).get(
-            "detail", ""
+        coordinator._ensure_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001
+        from tests.tuner.test_kernel_agent import _seed_kernel_task
+
+        _seed_kernel_task(coordinator, "service.stop", 1, "succeeded")
+        coordinator._advance_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001
+        context = coordinator._plan_context(  # noqa: SLF001
+            pm.E_PRIME_REPROFILE, 1, coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
         )
+        tasks = handlers.plan_tasks(context)
+        assert [t.kind for t in tasks] == ["domain.spawn"]
+        assert "assembly_error" in tasks[0].params["brief"]
+        assert "throughput_median" in tasks[0].params["brief"]["assembly_error"]
     finally:
         coordinator.close()
 

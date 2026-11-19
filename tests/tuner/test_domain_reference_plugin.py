@@ -206,14 +206,17 @@ def test_stub_sweeps_both_axes_and_delivers_valid_artifacts(tmp_path):
         "env": {},
         "files": [],
     }
-    # 快照能过脊柱的完整性门（覆盖基线全部旗标）
-    from tuner.phases import domain_machine as _dm
-
-    assert _dm.apply_refusal(RESOLVED_BOTH_AXES, snapshot) is None
-    derived = _dm.apply_proposal_to_resolved(RESOLVED_BOTH_AXES, snapshot)
-    assert derived is not None
-    for flag in ("--port", "--tensor-parallel-size", "--enable-prefix-caching"):
-        assert flag in derived["serve_command"], f"{flag} 不该被整体替换摘掉"
+    # 快照完整性（基线全量旗标为底——115 真机坑的桩侧纪律）：脊柱 apply 面
+    # 已随三态退役（11-19 定谳：测量在 agent 单元内），完整性门不再由脊柱
+    # 把——快照须自证覆盖基线全部旗标（缺一个＝agent 拿它当生效面就毁面）
+    baseline_flags = {
+        token.lstrip("-").split("=", 1)[0]
+        for token in RESOLVED_BOTH_AXES["serve_command"]
+        if token.startswith("--")
+    }
+    assert baseline_flags <= set(snapshot["change"]["serving_flags"]), (
+        f"快照缺基线旗标：{sorted(baseline_flags - set(snapshot['change']['serving_flags']))}"
+    )
     # 预期取最强单轴（×4 的 7.0），组合收益不宣称（声明面诚实）
     assert snapshot["expected_effect"]["delta_pct"] == 7.0
     assert "组合收益不宣称" in snapshot["expected_effect"]["conditions"]
@@ -375,17 +378,14 @@ def test_full_chain_registered_stub_through_a_real_process(tmp_path):
         )
         coordinator._advance_domain_state(1, pm.DOMAIN_SERVING)  # noqa: SLF001
         state = _read_state(run_dir)
-        assert state["domain_state"] == dm.DOMAIN_APPLY
-        assert state["proposal_ids"] == ["stub-serving-snapshot"]
-        assert state["proposal_kinds"] == {
-            "stub-serving-snapshot": "config_snapshot",
-        }
+        # 11-19 定谳：交卷直通 CONTROL（三态退役——脊柱不再逐提案起服复测）
+        assert state["domain_state"] == dm.DOMAIN_CONTROL
         assert state["result_status"] == "completed"
         assert state["round_outcome"] == "delivered"
         payload = coordinator.store.events(event_type="domain_decision")[-1][
             "payload"
         ]
         assert payload["reason"] == dm.DomainReason.RESULT_DELIVERED
-        assert payload["result_absorbed"] == ["result_json", "proposals"]
+        assert payload["result_absorbed"] == ["result_json"]
     finally:
         coordinator.close()
