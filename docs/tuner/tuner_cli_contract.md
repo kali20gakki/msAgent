@@ -34,7 +34,7 @@
 5. 接入配置在代码登记表 `BUILTIN_AGENTS`，不是 run 目录的 `domain_plugins.json`；不得靠改旧 JSON 文件决定哪个 agent 运行。
 
 ```bash
-python src/run.py tuner code-id --expect E_PRIME_REPROFILE --json
+python src/run.py tuner code-id --expect DOMAIN_KERNEL --json
 python src/run.py tuner run --model Qwen3-30B-A3B --runs-root /data1/xm/orch-smoke --detach --json
 python src/run.py tuner status <run_dir> --json
 python src/run.py tuner events <run_dir> --since 0 --limit 50 --json

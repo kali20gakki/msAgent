@@ -23,7 +23,7 @@ keywords: [tuner, monitor, 起跑, 状态查询, 收工报告, orchestration, ru
 先确定 run 所在机器、代码路径、安装体、工作目录、模型、配置与 run 区；不要按旧 run 的命令原样套用。通常采用编排器自己的后台模式，不用 `nohup` 拼接多个 shell 命令：
 
 ```bash
-python src/run.py tuner code-id --expect E_PRIME_REPROFILE --json
+python src/run.py tuner code-id --expect DOMAIN_KERNEL --json
 python src/run.py tuner run --model <模型名> --config <e2e_config.yaml> \
   --runs-root <run区> --detach --json
 ```

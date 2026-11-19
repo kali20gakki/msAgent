@@ -374,7 +374,8 @@ def test_builtin_table_grants_nothing() -> None:
     # 全量装配过开发期断言；登记面恒有 kernel（主流程）与已接入域
     registry = builtin_registry()
     assert registry.entry_for("kernel") is not None
-    assert registry.slots_in_order() == ("serving",)
+    # 11-19 收归：kernel 进链首位
+    assert registry.slots_in_order() == ("kernel", "serving")
 
 
 def test_adjudication_has_no_claim_channel_and_verdicts_ignore_claims() -> None:

@@ -492,15 +492,17 @@ def test_kernel_brief_materializes_at_plan_time_on_first_spawn(tmp_path: Path):
     coordinator = _coordinator_at(run_dir, pm.PROFILE)
     try:
         _apply(
-            coordinator, pm.PROFILE, pm.E_PRIME_REPROFILE, pm.ExitReason.PROFILE_READY
+            coordinator, pm.PROFILE, pm.DOMAIN_KERNEL, pm.ExitReason.PROFILE_READY
         )
-        assert coordinator.machine.phase == pm.E_PRIME_REPROFILE
+        assert coordinator.machine.phase == pm.DOMAIN_KERNEL
         brief_path = kernel_round_dir(run_dir, 0, 1) / "kernel_brief.json"
         assert not brief_path.is_file()  # 规划前不物化（入口钩已退役）
 
-        coordinator._ensure_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001
+        coordinator._ensure_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001
         context = coordinator._plan_context(  # noqa: SLF001
-            pm.E_PRIME_REPROFILE, 1, coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+            pm.DOMAIN_KERNEL,
+            coordinator.machine.round_no,
+            coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no),  # noqa: SLF001
         )
         tasks = handlers.plan_tasks(context)
         assert [t.kind for t in tasks] == ["service.stop"]  # YIELD 态先让渡
@@ -509,9 +511,11 @@ def test_kernel_brief_materializes_at_plan_time_on_first_spawn(tmp_path: Path):
         from tests.tuner.test_kernel_agent import _seed_kernel_task
 
         _seed_kernel_task(coordinator, "service.stop", 1, "succeeded")
-        coordinator._advance_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001
+        coordinator._advance_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001
         context = coordinator._plan_context(  # noqa: SLF001
-            pm.E_PRIME_REPROFILE, 1, coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+            pm.DOMAIN_KERNEL,
+            coordinator.machine.round_no,
+            coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no),  # noqa: SLF001
         )
         tasks = handlers.plan_tasks(context)
         assert [t.kind for t in tasks] == ["domain.spawn"]
@@ -533,15 +537,17 @@ def test_kernel_brief_assembly_failure_is_a_doomed_spawn(tmp_path: Path):
     coordinator = _coordinator_at(run_dir, pm.PROFILE)
     try:
         _apply(
-            coordinator, pm.PROFILE, pm.E_PRIME_REPROFILE, pm.ExitReason.PROFILE_READY
+            coordinator, pm.PROFILE, pm.DOMAIN_KERNEL, pm.ExitReason.PROFILE_READY
         )
-        coordinator._ensure_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001
+        coordinator._ensure_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001
         from tests.tuner.test_kernel_agent import _seed_kernel_task
 
         _seed_kernel_task(coordinator, "service.stop", 1, "succeeded")
-        coordinator._advance_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001
+        coordinator._advance_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001
         context = coordinator._plan_context(  # noqa: SLF001
-            pm.E_PRIME_REPROFILE, 1, coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+            pm.DOMAIN_KERNEL,
+            coordinator.machine.round_no,
+            coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no),  # noqa: SLF001
         )
         tasks = handlers.plan_tasks(context)
         assert [t.kind for t in tasks] == ["domain.spawn"]

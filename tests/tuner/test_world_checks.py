@@ -368,7 +368,7 @@ def test_held_port_blocks_with_env_reason_and_remedy():
 
 
 @pytest.mark.parametrize(
-    "phase", [pm.PREFLIGHT, pm.BASELINE, pm.PROFILE, pm.E_PRIME_REPROFILE]
+    "phase", [pm.PREFLIGHT, pm.BASELINE, pm.PROFILE, pm.DOMAIN_KERNEL]
 )
 def test_held_port_blocks_across_phases(phase):
     """端口占用在现役前置与 kernel 相位均须停车。"""

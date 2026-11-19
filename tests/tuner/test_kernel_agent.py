@@ -2,7 +2,7 @@
 派发、决策节点（close／域接手／reloop）、exit 钩对外部 agent 交卷的让路。
 
 四件事对齐 1112 设计档：①注册面认 kernel 槧位且不走链位门、impl 缺省
-internal／可选 agent；②E_PRIME_REPROFILE 驻留态下规划器按「交卷了吗」
+internal／可选 agent；②DOMAIN_KERNEL 驻留态下规划器按「交卷了吗」
 派 domain.spawn/domain.collect（复用域执行器，slot=kernel）；③决策节点
 （_kernel_agent_decide）读 kernel_result 的 status/proposals，三路由
 （reloop／域接手／close）——脊柱不 redeploy/rollback（§3.2「候选级
@@ -34,15 +34,16 @@ from test_kernel_slot import _RESOLVED, _apply, _coordinator_at, _seed_run
 
 
 def test_builtin_table_kernel_entry_is_the_agent_impl() -> None:
-    """登记表 kernel 条目＝外部 agent 形态（模板占位符三件齐全、impl=agent）；
-    kernel 不是链成员（链序只含域槧位）。"""
+    """登记表 kernel 条目＝外部 agent 形态（模板占位符三件齐全）；
+    11-19 收归后 kernel 是链首位成员（链序 kernel→serving→…）。"""
     registry = builtin_registry()
     entry = registry.entry_for("kernel")
     assert entry is not None
     assert "{python}" in entry.invocation[0]
     assert any("{brief}" in a for a in entry.invocation)
     assert any("{run_root}" in a for a in entry.invocation)
-    assert entry.slot not in registry.slots_in_order()
+    assert entry.slot in registry.slots_in_order()
+    assert registry.slots_in_order()[0] == "kernel"
 
 
 def test_builtin_table_skip_list_filters_domains_not_kernel() -> None:
@@ -57,18 +58,21 @@ def test_builtin_table_skip_list_filters_domains_not_kernel() -> None:
 
 
 def _enter_kernel_as_agent(tmp_path: Path, *, with_serving: bool = False):
-    """出：停于 E_PRIME_REPROFILE 的协调器（登记表 kernel 条目缺省 impl=agent，
-    已走一次 PROFILE→E_PRIME_REPROFILE 的真迁移，entry 钩已物化 brief；
+    """出：停于 DOMAIN_KERNEL 的协调器（登记表 kernel 条目缺省 impl=agent，
+    已走一次 PROFILE→DOMAIN_KERNEL 的真迁移，entry 钩已物化 brief；
     让渡（service.stop）已确认——登记表当前默认 leased，spawn 前必过这步，
     与域链共用同一检查函数 ``_yield_service_task``）。"""
     run_dir = _seed_run(tmp_path)
     coordinator = _coordinator_at(run_dir, pm.PROFILE, params={"skip_domains": ()})
-    _apply(coordinator, pm.PROFILE, pm.E_PRIME_REPROFILE, pm.ExitReason.PROFILE_READY)
-    assert coordinator.machine.phase == pm.E_PRIME_REPROFILE
+    _apply(coordinator, pm.PROFILE, pm.DOMAIN_KERNEL, pm.ExitReason.PROFILE_READY)
+    assert coordinator.machine.phase == pm.DOMAIN_KERNEL
+    # 裁②「包含」：kernel 调起占一轮——PROFILE→DOMAIN_KERNEL 换轮（round 1→2）
+    round_no = coordinator.machine.round_no
+    assert round_no == 2
     # kernel 相位同走域子状态机：起笔＋推进到 SPAWN（service.stop 已确认）
-    coordinator._ensure_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001
+    coordinator._ensure_domain_state(round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001
     _seed_kernel_task(coordinator, "service.stop", 1, "succeeded")
-    coordinator._advance_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001
+    coordinator._advance_domain_state(round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001
     return coordinator, run_dir
 
 
@@ -77,7 +81,7 @@ def test_freeze_flags_kernel_impl_agent_and_reads_the_brief(tmp_path: Path) -> N
     brief 物化归规划时，冻结面不再携带 kernel_agent_* 键。"""
     coordinator, run_dir = _enter_kernel_as_agent(tmp_path)
     try:
-        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        inputs = coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no)  # noqa: SLF001
         assert inputs["slot"] == pm.KERNEL_SLOT_KEY
         assert inputs["domain_state"] == "DOMAIN_SPAWN"
         assert "kernel_agent_brief" not in inputs
@@ -86,7 +90,7 @@ def test_freeze_flags_kernel_impl_agent_and_reads_the_brief(tmp_path: Path) -> N
         from tuner.phases import handlers as h
 
         context = coordinator._plan_context(  # noqa: SLF001
-            pm.E_PRIME_REPROFILE, 1, inputs
+            pm.DOMAIN_KERNEL, coordinator.machine.round_no, inputs
         )
         assert h._kernel_brief_at_plan(context)["domain"] == "kernel"  # noqa: SLF001
         assert (kernel_round_dir(run_dir, 0, 1) / "kernel_brief.json").is_file()
@@ -126,12 +130,12 @@ def test_planner_yields_the_service_before_spawning_when_leased(
     撞服务/卡冲突）。"""
     run_dir = _seed_run(tmp_path)
     coordinator = _coordinator_at(run_dir, pm.PROFILE, params={"skip_domains": ()})
-    _apply(coordinator, pm.PROFILE, pm.E_PRIME_REPROFILE, pm.ExitReason.PROFILE_READY)
+    _apply(coordinator, pm.PROFILE, pm.DOMAIN_KERNEL, pm.ExitReason.PROFILE_READY)
     try:
-        coordinator._ensure_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001
-        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        coordinator._ensure_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001
+        inputs = coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no)  # noqa: SLF001
         context = coordinator._plan_context(  # noqa: SLF001
-            pm.E_PRIME_REPROFILE, 1, inputs
+            pm.DOMAIN_KERNEL, coordinator.machine.round_no, inputs
         )
         tasks = handlers.plan_tasks(context)
         assert [t.kind for t in tasks] == ["service.stop"]
@@ -146,9 +150,9 @@ def test_planner_spawns_then_collects_then_stops_once_delivered(
     coordinator, run_dir = _enter_kernel_as_agent(tmp_path)
     try:
         # 第一拍：未发车——规划 domain.spawn（slot=kernel）
-        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        inputs = coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no)  # noqa: SLF001
         context = coordinator._plan_context(  # noqa: SLF001
-            pm.E_PRIME_REPROFILE, 1, inputs
+            pm.DOMAIN_KERNEL, coordinator.machine.round_no, inputs
         )
         tasks = handlers.plan_tasks(context)
         assert [t.kind for t in tasks] == ["domain.spawn"]
@@ -163,10 +167,10 @@ def test_planner_spawns_then_collects_then_stops_once_delivered(
 
         # 落一行发车成功——第二拍该派 domain.collect
         _seed_kernel_task(coordinator, "domain.spawn", 1, "succeeded")
-        coordinator._advance_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001
-        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        coordinator._advance_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001
+        inputs = coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no)  # noqa: SLF001
         context = coordinator._plan_context(  # noqa: SLF001
-            pm.E_PRIME_REPROFILE, 1, inputs
+            pm.DOMAIN_KERNEL, coordinator.machine.round_no, inputs
         )
         tasks = handlers.plan_tasks(context)
         assert [t.kind for t in tasks] == ["domain.collect"]
@@ -179,9 +183,9 @@ def test_planner_spawns_then_collects_then_stops_once_delivered(
             json.dumps({"status": "completed", "proposals": []}),
             encoding="utf-8",
         )
-        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        inputs = coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no)  # noqa: SLF001
         context = coordinator._plan_context(  # noqa: SLF001
-            pm.E_PRIME_REPROFILE, 1, inputs
+            pm.DOMAIN_KERNEL, coordinator.machine.round_no, inputs
         )
         assert [task.kind for task in handlers.plan_tasks(context)] == ["domain.collect"]
     finally:
@@ -229,7 +233,7 @@ def test_decide_parks_needs_input_as_blocked() -> None:
     decision = predicates.decide_next_phase(
         {**_inputs("needs_input", round_outcome="needs_input",
                    status_detail="缺 kernel_context"),
-         "phase": pm.E_PRIME_REPROFILE}
+         "phase": pm.DOMAIN_KERNEL}
     )
     assert decision is not None
     assert decision.target == pm.BLOCKED
@@ -336,7 +340,7 @@ def test_decide_next_phase_dispatches_to_the_kernel_agent_decider() -> None:
     出口判定＝子状态机 CONTROL 的 control_decision），不是巧合的手拼结果。
     needs_input 形走停车分支（BLOCKED 面）恰好也经同一条路。"""
     inputs = {
-        "phase": pm.E_PRIME_REPROFILE,
+        "phase": pm.DOMAIN_KERNEL,
         "domain_state": "DOMAIN_CONTROL",
         "slot": pm.KERNEL_SLOT_KEY,
         "result_status": "needs_input",
@@ -360,10 +364,10 @@ def test_decide_next_phase_dispatches_to_the_kernel_agent_decider() -> None:
 
 def test_e_prime_reprofile_gained_handoff_and_close_edges() -> None:
     """impl=agent 需要的三个新目标在表内；impl A 的既有自环/前进边不受影响。"""
-    targets = pm.TRANSITIONS[pm.E_PRIME_REPROFILE]
+    targets = pm.TRANSITIONS[pm.DOMAIN_KERNEL]
     assert targets == frozenset(
         {
-            pm.E_PRIME_REPROFILE,
+            pm.DOMAIN_KERNEL,
             pm.DOMAIN_SERVING,
             pm.DOMAIN_QUANT,
             pm.DOMAIN_HYPERPARAM,
@@ -504,13 +508,15 @@ def _seed_kernel_task(
         {
             "task_id": task_id,
             "kind": kind,
-            "phase": pm.E_PRIME_REPROFILE,
-            "round_no": 1,
+            "phase": pm.DOMAIN_KERNEL,
+            "round_no": coordinator.machine.round_no,
             "state": "queued",
             "idempotency_key": task_id,
             "params": {
                 "slot": slot,
                 "macro_cycle": 0,
+                # 调用坐标的轮分量＝槽位调用数（与 kernel_round_dir 同源），
+                # 不是盘面轮号——裁②后两者分家，行键面仍按调用坐标对表
                 "round_no": 1,
                 "spawn_attempt": attempt,
             },
@@ -537,15 +543,15 @@ def test_planner_respawns_with_next_attempt_after_a_failed_collect(
     coordinator, run_dir = _enter_kernel_as_agent(tmp_path)
     try:
         _seed_kernel_task(coordinator, "domain.spawn", 1, "succeeded")
-        coordinator._advance_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001 - SPAWN→COLLECT
+        coordinator._advance_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001 - SPAWN→COLLECT
         _seed_kernel_task(coordinator, "domain.collect", 1, "failed")
-        coordinator._advance_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001 - COLLECT→重试
+        coordinator._advance_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001 - COLLECT→重试
 
-        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        inputs = coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no)  # noqa: SLF001
         assert inputs["spawn_attempts"] == 2
         assert inputs["domain_state"] == "DOMAIN_SPAWN"
         context = coordinator._plan_context(  # noqa: SLF001
-            pm.E_PRIME_REPROFILE, 1, inputs
+            pm.DOMAIN_KERNEL, coordinator.machine.round_no, inputs
         )
         tasks = handlers.plan_tasks(context)
         assert [t.kind for t in tasks] == ["domain.spawn"]
@@ -591,14 +597,14 @@ def test_needs_input_park_then_recovery_respawns_after_result_removal(
             encoding="utf-8",
         )
         _seed_kernel_task(coordinator, "domain.spawn", 1, "succeeded")
-        coordinator._advance_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001
+        coordinator._advance_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001
         _seed_kernel_task(coordinator, "domain.collect", 1, "succeeded")
-        coordinator._advance_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001 - COLLECT→CONTROL(needs_input)
+        coordinator._advance_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001 - COLLECT→CONTROL(needs_input)
 
         # 交卷在场 → 出口停车（BLOCKED_KERNEL_NEEDS_INPUT）
-        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        inputs = coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no)  # noqa: SLF001
         decision = predicates.decide_next_phase(
-            {**inputs, "phase": pm.E_PRIME_REPROFILE}
+            {**inputs, "phase": pm.DOMAIN_KERNEL}
         )
         assert decision is not None
         assert decision.target == pm.BLOCKED
@@ -608,20 +614,20 @@ def test_needs_input_park_then_recovery_respawns_after_result_removal(
         from tuner.coordinator import TickOutcome
 
         coordinator._apply_decision(  # noqa: SLF001 - 停车入 BLOCKED
-            TickOutcome(phase=pm.E_PRIME_REPROFILE, round_no=1),
+            TickOutcome(phase=pm.DOMAIN_KERNEL, round_no=coordinator.machine.round_no),
             decision,
-            pm.E_PRIME_REPROFILE,
+            pm.DOMAIN_KERNEL,
         )
         coordinator.unblock(detail="补料毕")
-        assert coordinator.machine.phase == pm.E_PRIME_REPROFILE
+        assert coordinator.machine.phase == pm.DOMAIN_KERNEL
 
-        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        inputs = coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no)  # noqa: SLF001
         assert inputs["domain_state"] == "DOMAIN_YIELD"
         assert inputs["spawn_attempts"] == 2
-        coordinator._advance_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001 - YIELD→SPAWN
-        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        coordinator._advance_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001 - YIELD→SPAWN
+        inputs = coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no)  # noqa: SLF001
         context = coordinator._plan_context(  # noqa: SLF001
-            pm.E_PRIME_REPROFILE, 1, inputs
+            pm.DOMAIN_KERNEL, coordinator.machine.round_no, inputs
         )
         tasks = handlers.plan_tasks(context)
         assert [t.kind for t in tasks] == ["domain.spawn"]
@@ -678,7 +684,7 @@ def test_preflight_gate_requires_the_versions_snapshot() -> None:
     bypass = dict(base, versions_snapshot_present=False,
                   external_deliverable_validated=True)
     decision3 = predicates.decide_next_phase(bypass)
-    assert decision3 is None or decision3.target != pm.E_PRIME_REPROFILE
+    assert decision3 is None or decision3.target != pm.DOMAIN_KERNEL
 
 
 def test_unblock_into_kernel_rearms_and_plan_refires_the_brief(tmp_path: Path) -> None:
@@ -710,20 +716,20 @@ def test_unblock_into_kernel_rearms_and_plan_refires_the_brief(tmp_path: Path) -
             encoding="utf-8",
         )
         _seed_kernel_task(coordinator, "domain.spawn", 1, "succeeded")
-        coordinator._advance_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001
+        coordinator._advance_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001
         _seed_kernel_task(coordinator, "domain.collect", 1, "succeeded")
-        coordinator._advance_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001 - COLLECT→CONTROL
-        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        coordinator._advance_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001 - COLLECT→CONTROL
+        inputs = coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no)  # noqa: SLF001
         from tuner.phases.predicates import decide_next_phase
 
-        decision = decide_next_phase({**inputs, "phase": pm.E_PRIME_REPROFILE})
+        decision = decide_next_phase({**inputs, "phase": pm.DOMAIN_KERNEL})
         assert decision is not None and decision.target == pm.BLOCKED
         from tuner.coordinator import TickOutcome
 
         coordinator._apply_decision(  # noqa: SLF001 - 停车入 BLOCKED
-            TickOutcome(phase=pm.E_PRIME_REPROFILE, round_no=1),
+            TickOutcome(phase=pm.DOMAIN_KERNEL, round_no=coordinator.machine.round_no),
             decision,
-            pm.E_PRIME_REPROFILE,
+            pm.DOMAIN_KERNEL,
         )
         assert coordinator.machine.phase == pm.BLOCKED
 
@@ -733,18 +739,20 @@ def test_unblock_into_kernel_rearms_and_plan_refires_the_brief(tmp_path: Path) -
         brief_path.unlink(missing_ok=True)  # 批1 起规划时物化——可能从未在场
 
         coordinator.unblock(detail="补料毕")
-        assert coordinator.machine.phase == pm.E_PRIME_REPROFILE
+        assert coordinator.machine.phase == pm.DOMAIN_KERNEL
         assert not brief_path.is_file(), "unblock 本身不物化（规划时按需）"
-        state = json.loads((run_dir / "state" / "domain-r1.json").read_text("utf-8"))
+        state = json.loads(
+            (run_dir / "state" / f"domain-r{coordinator.machine.round_no}.json").read_text("utf-8")
+        )
         assert state["domain_state"] == "DOMAIN_YIELD"
         assert state["spawn_attempts"] == 2
         assert "round_outcome" not in state
 
         # 规划器在发车前按需物化——brief 重现，同一调用坐标（invocation 1）
-        coordinator._advance_domain_state(1, pm.E_PRIME_REPROFILE)  # noqa: SLF001 - YIELD→SPAWN
-        inputs = coordinator._freeze(pm.E_PRIME_REPROFILE, 1)  # noqa: SLF001
+        coordinator._advance_domain_state(coordinator.machine.round_no, pm.DOMAIN_KERNEL)  # noqa: SLF001 - YIELD→SPAWN
+        inputs = coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no)  # noqa: SLF001
         context = coordinator._plan_context(  # noqa: SLF001
-            pm.E_PRIME_REPROFILE, 1, inputs
+            pm.DOMAIN_KERNEL, coordinator.machine.round_no, inputs
         )
         tasks = handlers.plan_tasks(context)
         assert [t.kind for t in tasks] == ["domain.spawn"]
@@ -788,20 +796,20 @@ def test_entry_slot_name_excludes_blocked_source_for_domain_and_kernel(
         )
         assert (
             coordinator._entry_slot_name(  # noqa: SLF001
-                {"from": pm.BLOCKED, "to": pm.E_PRIME_REPROFILE}
+                {"from": pm.BLOCKED, "to": pm.DOMAIN_KERNEL}
             )
             is None
         )
         # 对照腿：真实跨外层边（非 BLOCKED 来源）照旧判为新调起
         assert (
             coordinator._entry_slot_name(  # noqa: SLF001
-                {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING}
+                {"from": pm.DOMAIN_KERNEL, "to": pm.DOMAIN_SERVING}
             )
             == "serving"
         )
         assert (
             coordinator._entry_slot_name(  # noqa: SLF001
-                {"from": pm.PROFILE, "to": pm.E_PRIME_REPROFILE}
+                {"from": pm.PROFILE, "to": pm.DOMAIN_KERNEL}
             )
             == "kernel"
         )

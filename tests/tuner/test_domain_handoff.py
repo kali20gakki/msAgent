@@ -1257,7 +1257,8 @@ def test_chain_order_and_phase_names_are_pinned_together():
     for slot in SLOT_CHAIN_ORDER:
         assert pm.domain_phase_name(slot) == pm.DOMAIN_PHASE_NAMES[slot]
         assert pm.domain_slot_of(pm.DOMAIN_PHASE_NAMES[slot]) == slot
-    assert set(DOMAIN_SLOT_NAMES) - set(SLOT_CHAIN_ORDER) == {"framework", "kernel"}
+    # 11-19 收归：kernel 进链首位；framework 仍在链位词表外
+    assert set(DOMAIN_SLOT_NAMES) - set(SLOT_CHAIN_ORDER) == {"framework"}
     for name in pm.DOMAIN_PHASES:
         assert name in pm.PHASES, f"域相位 {name} 不在相位词表"
         assert pm.inner_of(name) is None, f"域相位 {name} 应外层直驻"
@@ -1270,7 +1271,8 @@ def test_registry_orders_the_chain_and_skips_unregistered_slots():
     from tuner.domains.registry import builtin_registry
 
     registry = builtin_registry()
-    assert registry.slots_in_order() == ("serving",)
+    # 11-19 收归：链序 kernel→serving→…（kernel 进链首位、恒在场）
+    assert registry.slots_in_order() == ("kernel", "serving")
     assert registry.entry_for("serving") is not None
     assert registry.entry_for("quant") is None, "未接入链位跳过、非错误"
     assert registry.entry_for("hyperparam") is None, "未接入链位跳过、非错误"

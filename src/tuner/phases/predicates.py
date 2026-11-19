@@ -31,7 +31,7 @@ from tuner.phases.model import (
     DOMAIN_HYPERPARAM,
     DOMAIN_QUANT,
     DOMAIN_SERVING,
-    E_PRIME_REPROFILE,
+    DOMAIN_KERNEL,
     INIT,
     PREFLIGHT,
     PROFILE,
@@ -516,8 +516,8 @@ def _profile_decide(
     """画像采集收口判定（PR-1~PR-5；交付件缺失时自环重采）。
 
     ``phase``＝当前相位（自环重采的目标）、``ready_target``＝采集完成后的
-    迁移目标。两个调用形态共用本判定：PRELUDE 首采（PROFILE→E′，进 KERNEL
-    后由 E′ 入口重测判放行）与 KERNEL 重测（E′→F）。
+    迁移目标。两个调用形态共用本判定：PRELUDE 首采（PROFILE→kernel 相位）与
+    kernel 相位入口重测判放行。
     """
     window = inputs.get("profile_window_seconds")
     window_ok = (
@@ -577,12 +577,12 @@ def _profile_decide(
 
 
 def _profile(inputs: dict[str, Any]) -> Decision | None:
-    """PROFILE → E_PRIME_REPROFILE：PR-1~PR-5；交付件缺失时自环重采。
+    """PROFILE → DOMAIN_KERNEL：PR-1~PR-5；交付件缺失时自环重采。
 
-    首采完成即 PRELUDE 出口；KERNEL 入口的 E′ 会再过一遍同样的门——
+    首采完成即 PRELUDE 出口；kernel 相位入口会再过一遍同样的门——
     画像刚完成且代码态未变时门直接放行（不重复采集）。
     """
-    return _profile_decide(inputs, phase=PROFILE, ready_target=E_PRIME_REPROFILE)
+    return _profile_decide(inputs, phase=PROFILE, ready_target=DOMAIN_KERNEL)
 
 
 def phase_work_pending(inputs: dict[str, Any], required_kinds: tuple[str, ...]) -> bool:
@@ -616,7 +616,7 @@ _HANDLERS = {
     PREFLIGHT: _preflight,
     BASELINE: _baseline,
     PROFILE: _profile,
-    E_PRIME_REPROFILE: _domain_phase,
+    DOMAIN_KERNEL: _domain_phase,
     DOMAIN_SERVING: _domain_phase,
     DOMAIN_QUANT: _domain_phase,
     DOMAIN_HYPERPARAM: _domain_phase,

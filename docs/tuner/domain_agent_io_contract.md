@@ -39,7 +39,7 @@
 ### 0.1 KERNEL 槽位（同一租借型契约）
 
 KERNEL 与其他域一样，通过代码登记表接入外部 agent，复用 `domain.spawn`、
-`domain.collect`、任务书和回账验收。它在 `E_PRIME_REPROFILE` 相位运行：
+`domain.collect`、任务书和回账验收。它在 `DOMAIN_KERNEL` 相位运行：
 
 - 任务书落在 `kernel/c<cycle>-r<调用次数>/kernel_brief.json`，其中
   `resource_grant` 包含卡、端口和租期；调用次数由 KERNEL 槽位独立计数。

@@ -303,7 +303,8 @@ def test_full_chain_registered_stub_through_a_real_process(tmp_path):
         assert coordinator._domain_routing_keys() == {  # noqa: SLF001
             "domain_registry_active": True,
             "domain_registry_errors": [],
-            "domain_next_phase": pm.DOMAIN_SERVING,
+            # 11-19 收归：kernel 是链首位——首个未访即它
+            "domain_next_phase": pm.DOMAIN_KERNEL,
         }
 
         # ── 装配面：planner 出 domain.spawn——brief 从盘上 resolved 真装配

@@ -517,7 +517,7 @@ def test_task_history_reads_recently_finished_rows(tmp_path: Path) -> None:
         {
             "task_id": task_id,
             "kind": "service.stop",
-            "phase": "E_PRIME_REPROFILE",
+            "phase": "DOMAIN_KERNEL",
             "round_no": 1,
             "state": "queued",
             "idempotency_key": task_id,
@@ -548,7 +548,7 @@ def test_task_history_includes_failed_rows_with_error(tmp_path: Path) -> None:
         {
             "task_id": task_id,
             "kind": "domain.spawn",
-            "phase": "E_PRIME_REPROFILE",
+            "phase": "DOMAIN_KERNEL",
             "round_no": 1,
             "state": "queued",
             "idempotency_key": task_id,

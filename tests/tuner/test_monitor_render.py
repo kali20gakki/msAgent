@@ -44,7 +44,7 @@ def test_kernel_panel_renders_flow(tmp_path: Path) -> None:
     交卷）逐环节在场。"""
     frame = ProgressSnapshot(
         run_dir=str(tmp_path),
-        phase="E_PRIME_REPROFILE",
+        phase="DOMAIN_KERNEL",
         kernel=KernelFlow(
             workspace="kernel/c0-r1",
             invocation_no=1,
@@ -183,20 +183,20 @@ def test_timeline_shows_a_finished_task_that_running_now_already_dropped() -> No
 
     frame = ProgressSnapshot(
         run_dir="/tmp/run",
-        phase="E_PRIME_REPROFILE",
+        phase="DOMAIN_KERNEL",
         events=[
             {
                 "seq": 1,
                 "ts": "2026-11-15T10:00:00+00:00",
                 "type": "phase_decision",
-                "payload": {"to": "E_PRIME_REPROFILE", "reason": "profile_ready"},
+                "payload": {"to": "DOMAIN_KERNEL", "reason": "profile_ready"},
             }
         ],
         task_history=[
             TaskHistoryEntry(
                 task_id="r001-service.stop-0001",
                 kind="service.stop",
-                phase="E_PRIME_REPROFILE",
+                phase="DOMAIN_KERNEL",
                 round_no=1,
                 attempt=1,
                 state="succeeded",
@@ -205,7 +205,7 @@ def test_timeline_shows_a_finished_task_that_running_now_already_dropped() -> No
             TaskHistoryEntry(
                 task_id="r001-domain.spawn-0001",
                 kind="domain.spawn",
-                phase="E_PRIME_REPROFILE",
+                phase="DOMAIN_KERNEL",
                 round_no=1,
                 attempt=1,
                 state="failed",
@@ -235,7 +235,7 @@ def _overloaded_frame() -> ProgressSnapshot:
 
     return ProgressSnapshot(
         run_dir="/data1/xm/orch-smoke/tuner-Qwen2.5-Coder-0.5B-20261115121710",
-        phase="E_PRIME_REPROFILE",
+        phase="DOMAIN_KERNEL",
         round_no=1,
         running_tasks=[
             RunningTask(

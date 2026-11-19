@@ -391,7 +391,8 @@ def test_missing_skip_key_defaults_to_registered_domain_route(tmp_path):
         assert coordinator._domain_routing_keys() == {  # noqa: SLF001
             "domain_registry_active": True,
             "domain_registry_errors": [],
-            "domain_next_phase": pm.DOMAIN_SERVING,
+            # 11-19 收归：kernel 进链首位——首个未访即它
+            "domain_next_phase": pm.DOMAIN_KERNEL,
         }
         registry, errors = coordinator._domain_registry()  # noqa: SLF001
         assert not errors
@@ -401,7 +402,8 @@ def test_missing_skip_key_defaults_to_registered_domain_route(tmp_path):
 
 
 def test_routing_keys_name_the_first_unvisited_domain(tmp_path):
-    """链序缺省调（三裁②）：首未访域=serving；serving 已访→指向 quant。"""
+    """链序缺省调（三裁②）：11-19 收归后链序 kernel→serving→quant——
+    首未访＝kernel；kernel＋serving 已访→指向 quant。"""
     run_dir = seed_run(tmp_path, plugins=PLUGINS_TWO)
     coordinator = coordinator_for(run_dir)
     try:
@@ -409,10 +411,13 @@ def test_routing_keys_name_the_first_unvisited_domain(tmp_path):
         assert keys == {
             "domain_registry_active": True,
             "domain_registry_errors": [],
-            "domain_next_phase": pm.DOMAIN_SERVING,
+            "domain_next_phase": pm.DOMAIN_KERNEL,
         }
-        coordinator.machine.state.history.append(
-            {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING}
+        coordinator.machine.state.history.extend(
+            [
+                {"from": pm.PROFILE, "to": pm.DOMAIN_KERNEL},
+                {"from": pm.DOMAIN_KERNEL, "to": pm.DOMAIN_SERVING},
+            ]
         )
         assert (
             coordinator._domain_routing_keys()["domain_next_phase"]  # noqa: SLF001
@@ -436,13 +441,14 @@ def test_visited_slots_stop_at_the_macro_cycle_boundary(tmp_path):
     try:
         coordinator.machine.state.history.extend(
             [
-                {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_QUANT},
-                {"from": pm.DOMAIN_QUANT, "to": pm.E_PRIME_REPROFILE},
-                {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING},
+                {"from": pm.DOMAIN_KERNEL, "to": pm.DOMAIN_QUANT},
+                {"from": pm.DOMAIN_QUANT, "to": pm.DOMAIN_KERNEL},
+                {"from": pm.DOMAIN_KERNEL, "to": pm.DOMAIN_SERVING},
             ]
         )
-        # 上一周期的 quant 不算本周期访位：下一个该走的仍是 quant
-        assert coordinator._domain_visited_slots() == {"serving"}  # noqa: SLF001
+        # 上一周期的 quant 不算本周期访位；kernel 的访位落在 reloop 边上
+        # （收归后它是链成员——先收槽位再断边界），下一个该走的仍是 quant
+        assert coordinator._domain_visited_slots() == {"kernel", "serving"}  # noqa: SLF001
         assert (
             coordinator._domain_routing_keys()["domain_next_phase"]  # noqa: SLF001
             == pm.DOMAIN_QUANT
@@ -805,7 +811,7 @@ def test_domain_result_reads_slot_workspace_when_outer_round_differs(tmp_path):
     coordinator = coordinator_for(run_dir)
     try:
         coordinator.machine.state.history.append(
-            {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING}
+            {"from": pm.DOMAIN_KERNEL, "to": pm.DOMAIN_SERVING}
         )
         state = {"slot": "serving", "macro_cycle": 0}
         workspace = run_dir / "domains" / "serving" / "c0-r1"
@@ -826,7 +832,7 @@ def test_domain_spawn_and_collect_use_the_slot_invocation_number(tmp_path):
     coordinator = coordinator_for(run_dir)
     try:
         coordinator.machine.state.history.append(
-            {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING}
+            {"from": pm.DOMAIN_KERNEL, "to": pm.DOMAIN_SERVING}
         )
         spawn_context = handlers.PlanContext(
             coordinator.store,
@@ -1007,8 +1013,11 @@ def test_domain_phase_exits_only_from_control(tmp_path):
         assert decide_next_phase(coordinator._freeze(pm.DOMAIN_SERVING, 1)) is None  # noqa: SLF001
         # CONTROL＋链推进终局（round_outcome=delivered）＋链内还有下一域
         # → DOMAIN_QUANT（四动脊柱自判：五裁①，迁移原因单源映射 outcome）
-        coordinator.machine.state.history.append(
-            {"from": pm.E_PRIME_REPROFILE, "to": pm.DOMAIN_SERVING}
+        coordinator.machine.state.history.extend(
+            [
+                {"from": pm.PROFILE, "to": pm.DOMAIN_KERNEL},
+                {"from": pm.DOMAIN_KERNEL, "to": pm.DOMAIN_SERVING},
+            ]
         )
         _write(
             dm.domain_state_path(run_dir, 1),
@@ -1165,7 +1174,7 @@ def test_first_domain_after_kernel_reads_the_kernel_best_proposal(tmp_path):
     try:
         # KERNEL 第 1 次调用（唯一的「跨外层进 KERNEL」记录）→「本次」即将
         # 发生的 serving 首入
-        _push_entry(coordinator, pm.E_PRIME_REPROFILE, macro_cycle=0)
+        _push_entry(coordinator, pm.DOMAIN_KERNEL, macro_cycle=0)
         coordinator.machine.state.history[-1]["from"] = pm.PROFILE  # 真实首入边
         _push_entry(coordinator, pm.DOMAIN_SERVING, macro_cycle=0)  # 「本次」
 

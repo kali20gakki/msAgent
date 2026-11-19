@@ -328,11 +328,10 @@ class Coordinator:
                 )
                 return self._apply_decision(outcome, fast, phase)
 
-        # 3. 域相位由子状态机推进；其他相位直接规划。kernel 相位同走域机
-        #（11-19 收归域链——E_PRIME_REPROFILE 尚未进 DOMAIN_PHASE_NAMES，
-        # 批 2 换名后 is_domain_phase 自然覆盖）。
+        # 3. 域相位由子状态机推进（kernel 相位同为域相位——11-19 收归域链）；
+        # 其他相位直接规划。
         inputs = self._freeze(phase, round_no)
-        if self._is_domain_machine_phase(phase):
+        if pm.is_domain_phase(phase):
             self._ensure_domain_state(round_no, phase)
             self._advance_domain_state(round_no, phase)
             inputs = self._freeze(phase, round_no)
@@ -607,7 +606,7 @@ class Coordinator:
         全槽位通用（11-19 顺带正确化）：此前只对 KERNEL 外层豁免、域租借窗
         仍在探——口径不一致，agent 自起服的自测对域槽同样会被误判为外部
         抢占。"""
-        return self._is_domain_machine_phase(self.machine.phase)
+        return pm.is_domain_phase(self.machine.phase)
 
     def _domain_routing_keys(self) -> dict[str, Any]:
         """返回下一个未访域的接手信息；没有可选域时目标为 None。"""
@@ -631,7 +630,7 @@ class Coordinator:
     def _domain_visited_slots(self) -> set[str]:
         """出：本宏周期内已访域槽位（迁移历史倒查）。
 
-        反向走 history：遇「域相位 → E_PRIME_REPROFILE」即宏周期边界（reloop
+        反向走 history：遇「域相位 → DOMAIN_KERNEL」即宏周期边界（reloop
         边），更早的访位属上一周期；其余「X → 域相位」的边收集其槽位。BLOCKED
         回流不改写访位（unblock 回来还是本周期）。history 随 state/phase.json
         全量落盘，resume 后照常成立。
@@ -640,45 +639,37 @@ class Coordinator:
         for entry in reversed(self.machine.state.history):
             source = str(entry.get("from") or "")
             target = entry.get("to")
-            if pm.is_domain_phase(source) and target == pm.E_PRIME_REPROFILE:
-                break
+            # 先收槽位再断：reloop 边（链末域→kernel）既是周期边界、也是
+            # kernel 的进槽边——kernel 的访位落在这条边上，先断后收会把
+            # kernel 当「未访」、kernel 的 CONTROL 就会自指换域给自己
             if isinstance(target, str) and pm.is_domain_phase(target):
                 slot = pm.domain_slot_of(target)
                 if slot:
                     visited.add(slot)
+            if pm.is_domain_phase(source) and target == pm.DOMAIN_KERNEL:
+                break
         return visited
 
     def _entry_slot_name(self, entry: dict[str, Any]) -> str | None:
-        """入：一条迁移历史条目。出：若该条目是「跨外层进某槧位」事件，
-        出其槧位名（域注册键或 ``"kernel"``）；KERNEL 内部边/非进槧位边
-        （如进 CLOSE/BLOCKED）＝None。
+        """入：一条迁移历史条目。出：若该条目是「进槧位」事件，出其槧位名
+        （域注册键）；非进槧位边（如进 CLOSE/BLOCKED）＝None。
 
-        KERNEL 相位的 ``keep_continue`` 自环表示外部 kernel agent 再独立调起一次，
-        新任务书使用新的工作区；其他自环只重进当前相位。
+        11-19 收归后 kernel 相位就是域相位，进槽边全走通用分支（含
+        keep_continue 自环＝再独立调起一次，新任务书用新工作区）。
         """
         target = entry.get("to")
-        if not isinstance(target, str):
+        if not isinstance(target, str) or not pm.is_domain_phase(target):
             return None
         source = str(entry.get("from") or "")
         if source == pm.BLOCKED:
             # 解除（unblock）恒回到 blocked_from 记的那个相位（machine.unblock
-            # 的 target 单源），从未代表「跨外层进某槧位」的新调起——它是
+            # 的 target 单源），从未代表「进槧位」的新调起——它是
             # 恢复进 BLOCKED 前正在进行的那次调用，不是第二次。不排除会把
-            # BLOCKED→域相位／BLOCKED→KERNEL 内层都误计成新调起（005059
+            # BLOCKED→域相位的解除边误计成新调起（005059
             # 真机实锤：needs_input 停车解除后 invocation_no 被多算一次，
             # brief 写进了错的工作区）。
             return None
-        if pm.is_domain_phase(target):
-            return pm.domain_slot_of(target)
-        if (
-            target == pm.E_PRIME_REPROFILE
-            and source == pm.E_PRIME_REPROFILE
-            and entry.get("reason") == pm.ExitReason.KEEP_CONTINUE
-        ):
-            return "kernel"
-        if pm.outer_of(target) == pm.KERNEL and pm.outer_of(source) != pm.KERNEL:
-            return "kernel"
-        return None
+        return pm.domain_slot_of(target)
 
     def _slot_invocation_count(self, slot: str) -> int:
         """出：``slot``（域注册键或 ``"kernel"``）迄今被跨外层调起的次数——
@@ -1001,7 +992,7 @@ class Coordinator:
         registry, errors = self._domain_registry()
         if errors or registry is None or not registry.is_active:
             return
-        slot = self._phase_slot(phase)
+        slot = pm.domain_slot_of(phase)
         entry = registry.entry_for(slot) if slot else None
         if entry is None:
             return
@@ -1015,21 +1006,6 @@ class Coordinator:
                 ),
                 "spawn_attempts": 1,
             },
-        )
-
-    @staticmethod
-    def _is_domain_machine_phase(phase: str) -> bool:
-        """出：该相位是否由域子状态机推进（域相位＋kernel 相位——11-19 收归）。"""
-        return pm.is_domain_phase(phase) or phase == pm.E_PRIME_REPROFILE
-
-    @staticmethod
-    def _phase_slot(phase: str) -> str | None:
-        """出：相位对应的槽位注册键；kernel 相位＝``"kernel"``（布局/命名
-        单源与 registry 的 KERNEL_SLOT_KEY 同词）。"""
-        return (
-            pm.KERNEL_SLOT_KEY
-            if phase == pm.E_PRIME_REPROFILE
-            else pm.domain_slot_of(phase)
         )
 
     def _advance_domain_state(self, round_no: int, phase: str) -> None:
@@ -1273,7 +1249,7 @@ class Coordinator:
         缺这项区分会造成死锁：产物由某任务写出，而缺该产物的门禁在该任务被调度前
         就判了终态阻塞。
         """
-        if self._is_domain_machine_phase(phase):
+        if pm.is_domain_phase(phase):
             # 域相位（含 kernel）不走通用键湖：判定输入是域子状态机自己的
             # 扁平事实（dm.freeze_domain_inputs——单 IO 点）。通用预门四键
             # （篡改/环境/端口/生效不可判）由 _domain_runtime_extras 并入。
@@ -1446,7 +1422,7 @@ class Coordinator:
         unblock 不得洗掉。
         """
         phase = self.machine.phase
-        if not self._is_domain_machine_phase(phase):
+        if not pm.is_domain_phase(phase):
             return
         round_no = self.machine.round_no
         state = self._read_domain_state(round_no)

@@ -468,7 +468,7 @@ def _parse_skip_domains(raw: str | None) -> tuple[str, ...]:
     """入：``--skip-domains`` 原始值（逗号分隔；缺省空）。出：核验后的名单元组。
 
     名字不在已接入登记表内＝用法错误（exit 2）——不带着错误名单跑；
-    kernel 不可跳过（主流程入口/出口点，不是可选阶段）。
+    kernel 不可跳过（链首位必备成员——11-19 收归域链后它进链也仍是必备入口）。
 
     退出码走 ``SystemExit(2)`` ＋消息自打：``SystemExit("字符串")`` 的 Python
     语义是「打印消息、退出码 1」，与「2＝参数错误」的 CLI 契约不符（外部
@@ -489,7 +489,7 @@ def _parse_skip_domains(raw: str | None) -> tuple[str, ...]:
             raise SystemExit(2)
         if name == "kernel":
             console.print_error(
-                "tuner: kernel 不可跳过——它是主流程的入口/出口点，不是可选域"
+                "tuner: kernel 不可跳过——它是域链首位的必备成员，不是可选域"
             )
             raise SystemExit(2)
         if name not in names:

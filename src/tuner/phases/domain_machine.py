@@ -500,7 +500,7 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
     入：``inputs`` 冻结事实（round_outcome/result_status/goal_reached/
     cycle_gain_pct/macro_cycle/remaining_budget_s/min_run_window_s/round_no/
     max_rounds/search_space_remaining/next_domain_phase/env_blocking）。出：顶层
-    ``Decision``（BLOCKED/E_PRIME_REPROFILE/DOMAIN_<next>/CLOSE）。
+    ``Decision``（BLOCKED/DOMAIN_KERNEL/DOMAIN_<next>/CLOSE）。
 
     **脊柱自判**（五裁①——状态切换权＝脊柱状态机按产物状态自行判断；
     插件不再建议，本函数不消费任何插件申报的控制面字段）。判序：
@@ -520,8 +520,8 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
        还有未访域）→ DOMAIN_<next>(SWITCH_DOMAIN)（链序前向不回跳；
        failed 也推进——链上其他域不该被一个坏插件扣住整条链，宏周期
        reloop 会转回来再给它一次）；
-    7. 其余（链尾／非终局入口）→ **三闸**：全开 → E_PRIME_REPROFILE
-       (RELOOP_SELF)（域→E′＝宏周期回边，machine.advance 自增
+    7. 其余（链尾／非终局入口）→ **三闸**：全开 → DOMAIN_KERNEL
+       (RELOOP_SELF)（链末域→kernel＝宏周期回边，machine.advance 自增
        macro_cycle）；关门时 **status 自申报的终局语义优先于占位闸**
        （failed→CLOSE_WITH_ERROR／exhausted·completed→STOP_EXHAUSTED
        ——agent 自家已宣告结局的，不该被 decay 的「无实测输入」改写成
@@ -611,7 +611,7 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
     )
     if all(gates.values()):
         return pm.Decision(
-            target=pm.E_PRIME_REPROFILE,
+            target=pm.DOMAIN_KERNEL,
             reason=pm.ExitReason.RELOOP_SELF,
             gate_results=gates,
             predicate_inputs=inputs,

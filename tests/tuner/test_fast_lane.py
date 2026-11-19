@@ -159,7 +159,7 @@ def test_fast_lane_closes_from_a_mid_phase_skipping_the_rest(tmp_path):
     coordinator = make_coordinator(tmp_path)
     try:
         _seed_attained_run(coordinator.run_dir, goal=5.0)
-        coordinator.machine.state.phase = pm.E_PRIME_REPROFILE
+        coordinator.machine.state.phase = pm.DOMAIN_KERNEL
 
         outcome = coordinator.run(max_ticks=2)
 
@@ -171,10 +171,10 @@ def test_fast_lane_closes_from_a_mid_phase_skipping_the_rest(tmp_path):
         # 跳段：迁移史仅一笔 OT→CLOSE，中间相位一步未走
         assert [
             (entry["from"], entry["to"]) for entry in coordinator.machine.state.history
-        ] == [(pm.E_PRIME_REPROFILE, pm.CLOSE)]
+        ] == [(pm.DOMAIN_KERNEL, pm.CLOSE)]
         events = coordinator.store.events(event_type="phase_decision")
         assert events[-1]["payload"]["reason"] == "target_reached"
-        assert events[-1]["payload"]["from"] == pm.E_PRIME_REPROFILE
+        assert events[-1]["payload"]["from"] == pm.DOMAIN_KERNEL
         assert (
             events[-1]["payload"]["predicate_inputs"]["fast_lane"]
             == "objective_attained"
@@ -192,13 +192,13 @@ def test_fast_lane_waits_for_inflight_then_closes_with_the_books_settled(tmp_pat
     coordinator = make_coordinator(tmp_path)
     try:
         _seed_attained_run(coordinator.run_dir, goal=5.0)
-        coordinator.machine.state.phase = pm.E_PRIME_REPROFILE
+        coordinator.machine.state.phase = pm.DOMAIN_KERNEL
         for task_id in ("r001-x-0001", "r001-x-0002"):
             coordinator.store.insert_task(
                 {
                     "task_id": task_id,
                     "kind": "op.perf",
-                    "phase": pm.E_PRIME_REPROFILE,
+                    "phase": pm.DOMAIN_KERNEL,
                     "round_no": 1,
                     "params": {"op": "demo_op"},
                     "state": "queued",
@@ -217,7 +217,7 @@ def test_fast_lane_waits_for_inflight_then_closes_with_the_books_settled(tmp_pat
         held = coordinator.tick()
 
         assert held.stop_reason is None
-        assert held.phase == pm.E_PRIME_REPROFILE
+        assert held.phase == pm.DOMAIN_KERNEL
         assert "在飞" in (held.detail or "")
         # 持有期不派新活：排队面不增
         assert len(coordinator.store.tasks_by_state("queued")) == 1
@@ -248,12 +248,12 @@ def test_undeclared_goal_is_zero_behavior_difference(tmp_path):
     coordinator = make_coordinator(tmp_path)
     try:
         _seed_attained_run(coordinator.run_dir, goal=None)
-        coordinator.machine.state.phase = pm.E_PRIME_REPROFILE
+        coordinator.machine.state.phase = pm.DOMAIN_KERNEL
 
         outcome = coordinator.run(max_ticks=2)
 
         assert outcome.stop_reason != "closed"
-        assert coordinator.machine.state.phase == pm.E_PRIME_REPROFILE
+        assert coordinator.machine.state.phase == pm.DOMAIN_KERNEL
         decisions = coordinator.store.events(event_type="phase_decision")
         assert all(
             event["payload"].get("reason") != "target_reached" for event in decisions

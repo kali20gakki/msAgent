@@ -495,7 +495,7 @@ def _declared_user_goal(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _profile(context: PlanContext) -> list[Task]:
-    """PROFILE / E_PRIME_REPROFILE：清理旧数据 → 计划 → 逐负载采集与解析 →
+    """PROFILE / DOMAIN_KERNEL：清理旧数据 → 计划 → 逐负载采集与解析 →
     校验（首采与 KERNEL 内重测共用同一执行链；重测由该相位谓词按新鲜度
     决定是否真的重采）。
 
@@ -793,7 +793,7 @@ def _yield_service_task(context: PlanContext) -> Task | None:
 
 
 def _domain_phase(context: PlanContext) -> list[Task]:
-    """域相位族（E_PRIME_REPROFILE 与 DOMAIN_SERVING/DOMAIN_QUANT/DOMAIN_
+    """域相位族（DOMAIN_KERNEL 与 DOMAIN_SERVING/DOMAIN_QUANT/DOMAIN_
     HYPERPARAM）：按域子状态派确定性任务。
 
     kernel 与域 agent 同走本规划器（11-19 定谳：语义相同——都是租借型自足
@@ -1129,7 +1129,7 @@ _HANDLERS = {
     pm.BASELINE: _baseline,
     pm.PROFILE: _profile,
     # kernel 相位同走域规划器（11-19 收归域链——此前 _kernel_agent_plan 短路）
-    pm.E_PRIME_REPROFILE: _domain_phase,
+    pm.DOMAIN_KERNEL: _domain_phase,
     pm.CLOSE: _close,
     pm.DOMAIN_SERVING: _domain_phase,
     pm.DOMAIN_QUANT: _domain_phase,

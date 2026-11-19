@@ -372,7 +372,7 @@ def test_control_reloop_all_open():
     macro_cycle）——此前目标误写 PROFILE（TRANSITIONS 表上不存在的边，
     链尾真到三闸全开会撞 IllegalTransition），收敛后钉死回边目标。"""
     decision = dm.control_decision(_control())
-    assert decision.target == pm.E_PRIME_REPROFILE
+    assert decision.target == pm.DOMAIN_KERNEL
     assert decision.reason == pm.ExitReason.RELOOP_SELF
     assert all(decision.gate_results.values())
 
