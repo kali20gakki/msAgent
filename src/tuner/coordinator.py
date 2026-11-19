@@ -26,7 +26,7 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from tuner import ladder, process
 from tuner.domains.result import load_result_proposals
@@ -54,6 +54,9 @@ from tuner.state.checks import run_world_checks
 from tuner.state.reconcile import Reconciler
 from tuner.state.store import StateStore
 from tuner.tasks.dispatcher import Dispatcher, ExecutorRegistry
+
+if TYPE_CHECKING:
+    from tuner.tasks.model import Task, TaskResult
 
 __all__ = ["Coordinator", "TickOutcome", "RunOutcome"]
 
@@ -877,12 +880,17 @@ class Coordinator:
     def _read_domain_result(
         self, state: dict[str, Any], round_no: int
     ) -> dict[str, Any] | None:
-        """出：工作区 result.json（隔离/缺件/坏件＝None——收账与提案体共用读点）。"""
+        """读取槽位约定的回账文件，隔离、缺件或坏件时返回 None。"""
         workspace = self._domain_workspace(state, round_no)
         if workspace is None:
             return None
+        result_name = "result.json"
+        if state.get("slot") == pm.KERNEL_SLOT_KEY:
+            from tuner.domains.kernel_slot import KERNEL_RESULT_NAME
+
+            result_name = KERNEL_RESULT_NAME
         try:
-            data = json.loads((workspace / "result.json").read_text(encoding="utf-8"))
+            data = json.loads((workspace / result_name).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
         return data if isinstance(data, dict) else None
@@ -1090,8 +1098,13 @@ class Coordinator:
         隔离件兜不了内容，两源都无只留 round_outcome）。
         出＝抄了哪些面（审计进事件 payload）。
         """
+        is_kernel = state.get("slot") == pm.KERNEL_SLOT_KEY
+        if is_kernel and inputs.get("collect_outcome") != "delivered":
+            return []  # An interrupted attempt can leave a provisional result on disk.
         absorbed: list[str] = []
         result = self._read_domain_result(state, round_no)
+        if is_kernel and result is not None and result.get("status") != inputs.get("result_status"):
+            result = None
         if result is not None:
             state["result_status"] = result.get("status")
             detail = result.get("status_detail")
@@ -1153,8 +1166,9 @@ class Coordinator:
         人工路径——自动通道走不通时，AI 会话仍是合法兜底）、"yield"（outcome
         已盖章，调用方须立即返回）。
 
-        "yield" 覆盖四种情形：同类任务排队让路、队容上限、资源挡回、熔断——
-        它们的共同点是本 tick 不能再往下走，但差异只在文案，故共用一个返回值。
+        "yield" 覆盖五种情形：同类任务排队让路、队容上限、资源挡回、熔断、
+        人工类失败一败即停——它们的共同点是本 tick 不能再往下走，但差异只在
+        文案，故共用一个返回值。
         常规路径对 "ran" 与 "failed" 同处置（往下走第 4/5 步，失败已按序入账）。
         """
         ran_any = False
@@ -1190,6 +1204,7 @@ class Coordinator:
             result = self.dispatcher.execute(task, extra={"inputs": context.inputs})
             outcome.tasks.append(task.task_id)
             outcome.progressed = True
+            self._emit_kernel_attempt_event(task, result)
             if result.status == "blocked":
                 # 资源被占用：本 tick 跳过，下一 tick 重试
                 outcome.detail = result.error or "资源占用，推迟执行"
@@ -1197,6 +1212,19 @@ class Coordinator:
             if result.ok:
                 any_ok = True
             else:
+                # 人工类失败一败即停（①）：执行器判定「重试换不出别的结果」时
+                # 不烧满 L4 熔断账——每笔失败烧掉一次完整 agent 调起（算子优化
+                # 吃整个租约窗），撞同一面墙三次只是把人工介入推迟两次调起。
+                human_required = str((result.metrics or {}).get("human_required") or "")
+                if human_required:
+                    outcome.stop_reason = "blocked"
+                    outcome.detail = (
+                        f"{task.kind} 在 {context.phase} 第 {context.round_no} 轮"
+                        f"一败即停（判据：{human_required}）：\n{result.error}\n"
+                        "——排除原因后 resume --unblock 续跑，失败计数自解除时刻重起"
+                    )
+                    self._record_stop("blocked", outcome.detail)
+                    return "yield"
                 repeated = self._repeated_failures(
                     context.phase, context.round_no, task.kind
                 )
@@ -1204,8 +1232,9 @@ class Coordinator:
                     outcome.stop_reason = "blocked"
                     outcome.detail = (
                         f"{task.kind} 在 {context.phase} 第 {context.round_no} 轮"
-                        f"已失败 {repeated} 次（L4 熔断账；崩溃残留首笔已摘出）："
-                        f"{result.error}。人工排除原因后 resume --unblock 续跑，"
+                        f"已失败 {repeated} 次（L4 熔断账；崩溃残留首笔已摘出）：\n"
+                        f"{result.error}\n"
+                        "——人工排除原因后 resume --unblock 续跑，"
                         "失败计数自解除时刻重起"
                     )
                     self._record_stop("blocked", outcome.detail)
@@ -1219,6 +1248,52 @@ class Coordinator:
 
 
 
+
+    def _emit_kernel_attempt_event(self, task: Task, result: TaskResult) -> None:
+        """入：``task`` 刚执行的任务、``result`` 它的回执。出：无（按需落事件）。
+
+        ③的事件面：kernel 的中断与续跑此前在事件流里不存在——失败任务不落
+        事件（只有 ``task_submitted``），停泊前整段自动重试对盯守面是静音的，
+        要知道出了什么事只能主动跑 status 或翻盘上文件。两条事件补上这段：
+
+        * ``kernel_attempt_interrupted``——收账判出 agent 中断（回执带
+          ``kernel_exit``）：带尝试号、死因、已发布轮次、是否判了人工类。
+          文案全文不进事件（停泊时 ``run_stopped.detail`` 自带），事件面只
+          留点名字段，盯守壳一行渲染得下。
+        * ``kernel_attempt_resumed``——发车带 ``--resume``（回执带
+          ``kernel_resumed``）：盯守面此前只看到「又派了一轮 spawn」，分不出
+          重发与续跑。
+
+        落事件不改任何判定（失败计数、一败即停、相位出口全在别处），纯取证面。
+        """
+        metrics = result.metrics or {}
+        exit_report = metrics.get("kernel_exit")
+        if isinstance(exit_report, dict) and not result.ok:
+            self.store.append_event(
+                "kernel_attempt_interrupted",
+                {
+                    "spawn_attempt": metrics.get("spawn_attempt")
+                    or (task.params or {}).get("spawn_attempt"),
+                    "reason": exit_report.get("reason"),
+                    "state": exit_report.get("state"),
+                    "last_completed_round": exit_report.get("last_completed_round"),
+                    "human_required": metrics.get("human_required") or None,
+                    "error_class": result.error_class,
+                },
+                phase=task.phase,
+                round_no=task.round_no,
+            )
+        elif metrics.get("kernel_resumed") and result.ok:
+            self.store.append_event(
+                "kernel_attempt_resumed",
+                {
+                    "spawn_attempt": metrics.get("spawn_attempt"),
+                    "resumed_from_round": metrics.get("resumed_from_round"),
+                    "pid": metrics.get("pid"),
+                },
+                phase=task.phase,
+                round_no=task.round_no,
+            )
 
     def _handle_idle(self, outcome: TickOutcome) -> TickOutcome:
         """处理空转 tick。
@@ -1397,10 +1472,10 @@ class Coordinator:
                 phase=self.machine.phase,
                 round_no=self.machine.round_no,
             )
-        self._reset_parked_domain_round()
+        self._reset_parked_domain_round(resume_human_block=run_was_stopped)
         self._persist_phase_state()  # noqa: SLF001 - 本方法就是它的公开薄壳
 
-    def _reset_parked_domain_round(self) -> None:
+    def _reset_parked_domain_round(self, *, resume_human_block: bool = False) -> None:
         """解除后把「可停车续走类终局」的域轮退回发车前，让它真的再试一次。
 
         触发集＝:data:`dm.REARM_ON_UNBLOCK_OUTCOMES`：
@@ -1409,6 +1484,8 @@ class Coordinator:
           机器现场（serve 停不掉/卡面未清零），不在本轮工作内容；
         * **needs_input**（11-19 裁③「都停车等人」）——停车文案承诺「补齐
           材料、移走旧 result 卷后 resume --unblock 再派」，兑现路径就是这里。
+        * **kernel 人工类失败**——执行器当拍停车，子状态仍在发车或收账。
+          解除后丢开当前失败任务行，使用同一工作区重新发车。
 
         两类的共同点：``round_outcome`` 是持久化字段，unblock 只把相位从
         BLOCKED 翻回域相位，子状态仍停在 CONTROL、仍读到同一个 outcome，
@@ -1427,7 +1504,21 @@ class Coordinator:
         round_no = self.machine.round_no
         state = self._read_domain_state(round_no)
         if str(state.get("round_outcome") or "") not in dm.REARM_ON_UNBLOCK_OUTCOMES:
-            return
+            task_kind = {dm.DOMAIN_SPAWN: "domain.spawn", dm.DOMAIN_COLLECT: "domain.collect"}.get(
+                str(state.get("domain_state") or "")
+            )
+            if not (resume_human_block and phase == pm.DOMAIN_KERNEL
+                    and state.get("slot") == pm.KERNEL_SLOT_KEY and task_kind):
+                return
+            latest = next(
+                (row for row in reversed(self._domain_task_rows(round_no))
+                 if row["kind"] == task_kind
+                 and row["params"].get("slot") == pm.KERNEL_SLOT_KEY
+                 and row["params"].get("spawn_attempt") == state.get("spawn_attempts")),
+                None,
+            )
+            if not latest or latest["state"] != "failed" or not (latest["metrics"] or {}).get("human_required"):
+                return
         state["domain_state"] = dm.DOMAIN_YIELD
         state.pop("round_outcome", None)
         state.pop("result_status", None)

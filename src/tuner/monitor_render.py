@@ -43,6 +43,8 @@ _HIGHLIGHT_EVENTS = (
     "phase_decision",
     "kernel_brief_materialized",
     "kernel_result_materialized",
+    "kernel_attempt_interrupted",
+    "kernel_attempt_resumed",
     "run_stopped",
     "run_unblocked",
     "service_released",
@@ -208,6 +210,12 @@ def _fixed_height(frame: ProgressSnapshot) -> int:
     kernel = frame.kernel
     if kernel.workspace:
         total += 2 + 1  # 边框＋state 行
+        if kernel.spawn_attempt is not None and kernel.spawn_attempt > 1:
+            total += 1
+        if kernel.published_round is not None:
+            total += 1
+        if kernel.interrupted:
+            total += 2  # 死因行＋原文行（add_row 内含换行）
         if kernel.baseline_us is not None:
             total += 1
         total += len(
@@ -361,6 +369,26 @@ def _kernel_panel(
             status = kernel.delivered.get("status")
             state_bits.append(f"delivered: {status}")
         table.add_row("state", " · ".join(state_bits) or "starting")
+    if kernel.spawn_attempt is not None and kernel.spawn_attempt > 1:
+        table.add_row("attempt", f"第 {kernel.spawn_attempt} 次发车（前次已中断）")
+    if kernel.published_round is not None:
+        # 已发布轮次＝agent 自己落的检查点，也是续跑的接点；-1＝尚未过基线
+        published = (
+            f"第 {kernel.published_round} 轮"
+            if kernel.published_round >= 0
+            else "尚未发布基线"
+        )
+        table.add_row("checkpoint", published)
+    if kernel.interrupted:
+        reason = kernel.interrupted.get("reason") or "?"
+        done = kernel.interrupted.get("last_completed_round")
+        tail = f" · 续跑接第 {done + 1} 轮" if isinstance(done, int) and done >= 0 else ""
+        source = kernel.interrupted.get("stop_source")
+        table.add_row(
+            "interrupted",
+            f"{reason}{f'（{source}）' if source else ''}{tail}\n"
+            f"{kernel.interrupted.get('message') or ''}",
+        )
     if kernel.baseline_us is not None:
         table.add_row("baseline", f"{kernel.baseline_us} µs (kernel_avg)")
     for cand in kernel.candidates[-candidates_budget:] if candidates_budget else []:
@@ -447,8 +475,44 @@ def _render_event_line(lines: Text, event: dict[str, Any]) -> None:
         extra = payload.get("invocation_no") or payload.get("status")
         if extra is not None:
             lines.append(f" [{extra}]", style="dim")
+    elif rtype == "kernel_attempt_interrupted":
+        attempt = payload.get("spawn_attempt")
+        lines.append(
+            f"{rtype}: {payload.get('reason') or '?'}"
+            + (f" (attempt {attempt})" if attempt else ""),
+            style="bold red",
+        )
+        done = payload.get("last_completed_round")
+        bits = []
+        if isinstance(done, int) and not isinstance(done, bool) and done >= 0:
+            bits.append(f"已完成第 {done} 轮")
+        if payload.get("human_required"):
+            bits.append(f"需人工：{payload['human_required']}")
+        if bits:
+            lines.append(f"\n      {' · '.join(bits)}", style="dim italic")
+    elif rtype == "kernel_attempt_resumed":
+        attempt = payload.get("spawn_attempt")
+        done = payload.get("resumed_from_round")
+        start = (
+            f"接第 {done + 1} 轮"
+            if isinstance(done, int) and not isinstance(done, bool) and done >= 0
+            else "从零重做"
+        )
+        lines.append(
+            f"{rtype}: attempt {attempt or '?'} · {start}", style="bold yellow"
+        )
     elif rtype == "run_stopped":
         lines.append(f"{rtype}: {payload.get('reason', '')}", style="bold red")
+        detail = payload.get("detail")
+        if detail:
+            # 停泊文案是人接手的入口（算子 agent 中断的人话块可达数行）；
+            # 时间线一行一条，逐行折成单行截断保版面，全文在 status／事件件里。
+            folded = " / ".join(
+                segment.strip()
+                for segment in str(detail).splitlines()
+                if segment.strip()
+            )
+            lines.append(f"\n      {_truncated(folded, 160)}", style="dim italic")
     else:
         lines.append(rtype, style="white")
         reason = payload.get("reason") or payload.get("result")

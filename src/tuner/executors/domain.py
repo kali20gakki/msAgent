@@ -417,7 +417,7 @@ def read_spawn_record(workspace: Path) -> dict[str, Any] | None:
 
 
 def _gate_crash_recovery(
-    brief: dict[str, Any], result_path: Path
+    brief: dict[str, Any], result_path: Path, kernel_failure: str | None = None
 ) -> tuple[str, list[str], Path | None]:
     """闸①的判卷面：盘上卷过验账才算「已交卷」。
 
@@ -431,7 +431,7 @@ def _gate_crash_recovery(
     * ``quarantine_failed``：隔离动作本身失败（改名不成）——证据不能覆盖、
       重跑不能带坏卷，契约拒交机器层/人工处置。
     """
-    errors: list[str]
+    errors = ["result.json 不是 JSON 对象"]
     try:
         result = json.loads(result_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -445,10 +445,12 @@ def _gate_crash_recovery(
             f"{e.field}: {e.message}"
             for e in verify_domain_result(brief, result)
         ]
+    if kernel_failure:
+        errors.append(kernel_failure)
     if not errors:
         return "accepted", [], None
     quarantined = result_path.with_name(
-        f"{result_path.name}.rejected-{int(time.time())}"
+        f"{result_path.name}.rejected-{time.time_ns()}"
     )
     try:
         result_path.rename(quarantined)
@@ -539,7 +541,38 @@ def _final_kill_spawned(pid: int) -> None:
 # ---------------------------------------------------------------- spawn
 
 
+def _is_kernel_entry(slot, argv):
+    return slot == pm.KERNEL_SLOT_KEY and isinstance(argv, (tuple, list)) and any(
+        flag == "-m" and module == "domain_agents.kernel.kernel_agent_entry"
+        for flag, module in zip(argv, argv[1:])
+    )
+
+
 def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    params = context.task.params
+    brief = params.get("brief")
+    slot = params.get("slot") or (brief.get("domain") if isinstance(brief, dict) else None)
+    if not _is_kernel_entry(slot, params.get("invocation")):
+        return _spawn(context, deps)
+
+    from domain_agents.kernel.lifecycle import KernelBusy, exclusive_lock
+
+    workspace = kernel_round_dir(Path(deps.run_dir), int(params.get("macro_cycle", 0)),
+                                 int(params.get("round_no", 0)))
+    try:
+        with exclusive_lock(workspace / ".kernel-spawn.lock"):
+            previous = read_spawn_record(workspace) or {}
+            pid = previous.get("pid")
+            if previous.get("kernel_exit_protocol") == 1 and isinstance(pid, int) and _pid_alive(pid):
+                # Before the first result exists a duplicate spawn could already
+                # erase the live child's PID and its unique REAP mark.
+                return succeeded(metrics={"still_running": True, "pid": pid})
+            return _spawn(context, deps)
+    except KernelBusy as exc:
+        return failed(str(exc), ERROR_SCRIPT)
+
+
+def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """发车一个域轮插件进程（``domain.spawn``）。
 
     入：``context.task.params`` 需含 ``slot``／``macro_cycle``／``round_no``／
@@ -619,6 +652,27 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     result_path = Path(result_str)
     workspace.mkdir(parents=True, exist_ok=True)
     brief_path = workspace / BRIEF_FILE_NAME
+    supervised = _is_kernel_entry(slot, invocation)
+    previous = (read_spawn_record(workspace) or {}) if supervised else {}
+    prior_exit = None
+    retry = previous.get("kernel_exit_protocol") == 1 and int(params.get("spawn_attempt") or 1) > 1
+    if retry:
+        from domain_agents.kernel.contracts import read_json
+
+        # A retry belongs to the original handoff. In particular, never rewrite
+        # the frozen input if a caller supplies a different resource grant or plan.
+        try:
+            if (read_json(brief_path) != brief or previous.get("brief_path") != str(brief_path)
+                    or previous.get("result_path") != str(result_path) or not previous.get("reap_mark")
+                    or type(previous.get("pid")) is not int or previous["pid"] <= 0):
+                raise ValueError("previous spawn record or frozen brief differs")
+            prior_exit = _kernel_exit(previous, brief_path, deps)
+        except (OSError, ValueError, KeyError) as exc:
+            return failed(
+                f"算子重试无法核对原委任状（{exc}）。请使用原 run 的 brief 和进程记录重提",
+                ERROR_CONTRACT,
+                metrics={"human_required": "重试与原委任状/进程记录对不上——机器不许改冻结面"},
+            )
 
     # ── 三闸①：崩溃恢复优先（§3.1-2）——盘上已有回账件不盲目重跑。
     # 卷要在场**且过验账**才算「已交卷」：半写的卷（被杀在 flush 中途）或
@@ -627,8 +681,13 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # 留证、发新车；隔离动作本身失败才契约拒（证据不能覆盖、重跑不能带坏卷）
     quarantine_metrics: dict[str, Any] | None = None
     if result_path.is_file():
+        kernel_failure = None
+        if previous.get("kernel_exit_protocol") == 1:
+            exit_report = prior_exit or _kernel_exit(previous, brief_path, deps)
+            if exit_report["state"] == "failed":
+                kernel_failure = exit_report["message"]
         verdict, gate_errors, quarantined_path = _gate_crash_recovery(
-            brief, result_path
+            brief, result_path, kernel_failure
         )
         if verdict == "accepted":
             return succeeded(
@@ -655,6 +714,56 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "quarantined_result": str(quarantined_path or result_path),
             "quarantine_reasons": gate_errors[:6],
         }
+
+    retry_state = {}
+    resume_kernel = False
+    reopened_receipt = None
+    if retry and prior_exit["state"] == "failed":
+        from domain_agents.kernel.contracts import atomic_json
+
+        # Preserve the previous error before the entry publishes a new running
+        # report. Clean orphaned descendants by the previous unique token only.
+        history = workspace / f"kernel-exit-attempt-{int(params['spawn_attempt']) - 1}.json"
+        atomic_json(history, prior_exit)
+        retry_state = {"previous_attempt_id": previous["reap_mark"],
+                       "previous_kernel_exit": str(history),
+                       "retry_reaped_pids": reap_by_mark(previous["reap_mark"])}
+        from domain_agents.kernel.checkpoints import LATEST_NAME, STORE_NAME
+
+        # If the child never reached its entrypoint there is no state to restore.
+        # A matching running/failed boot record is handled by the CLI itself.
+        resume_kernel = (workspace / STORE_NAME / LATEST_NAME).is_file()
+        if not resume_kernel:
+            from domain_agents.kernel.lifecycle import REPORT_NAME
+            try:
+                saved = read_json(workspace / REPORT_NAME)
+                resume_kernel = (saved.get("pid") == previous["pid"]
+                                 and saved.get("attempt_id") == previous["reap_mark"])
+            except ValueError:
+                pass
+    elif retry and not result_path.exists():
+        # The established needs_input recovery protocol moves the old result
+        # after supplying input. Keep its receipt and permit this handoff only.
+        from domain_agents.kernel.context import KernelContext
+
+        session = KernelContext.load(brief_path, Path(deps.run_dir))
+        receipt = session.writable(session.evidence / "invocation_receipt.json")
+        archived = workspace / f"kernel-receipt-attempt-{int(params['spawn_attempt']) - 1}.json"
+        try:
+            previous_receipt = read_json(receipt if receipt.exists() else archived)
+        except ValueError:
+            previous_receipt = {}
+        if (previous_receipt.get("attempt_id") != previous["reap_mark"]
+                or previous_receipt.get("domain_status") != "needs_input"):
+            return failed(
+                "算子已完成，但工作区缺少已验收的结果。请核对并恢复原算子结果后重新收账",
+                ERROR_CONTRACT,
+                metrics={"human_required": "已交卷的终态结果不在场——盘上证据要人核对恢复"},
+            )
+        if receipt.exists():
+            reopened_receipt = (receipt, archived)
+        retry_state = {"previous_attempt_id": previous["reap_mark"], "previous_kernel_receipt": str(archived)}
+        resume_kernel = True
 
     # ── 三闸②：卡忙检查（租借型；探不出＝警告后继续，GEAK 态度）
     busy_note = ""
@@ -695,9 +804,10 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
 
     # ── brief 落盘（单点写盘：生成器纯装配、本执行器交付）
-    brief_path.write_text(
-        json.dumps(brief, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    if not retry:
+        brief_path.write_text(
+            json.dumps(brief, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
     for sub in ("scratch", "evidence"):
         (workspace / sub).mkdir(parents=True, exist_ok=True)
 
@@ -710,6 +820,8 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
     except ValueError as exc:
         return failed(str(exc) + "——核对注册件 invocation", ERROR_CONTRACT)
+    if resume_kernel and "--resume" not in argv:
+        argv.append("--resume")
 
     reap_mark = uuid.uuid4().hex
     component = f"domain:{slot}:c{macro_cycle}-r{round_no}"
@@ -723,13 +835,19 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     started_epoch = time.time()
     deadline_epoch = started_epoch + lease_window_s
+    # A transient gateway error from an older attempt must not determine the
+    # next attempt's failure class. spawn.json points collect to the current logs.
+    stdout_path = workspace / (f"spawn.{reap_mark}.stdout.log" if retry else STDOUT_LOG_NAME)
+    stderr_path = workspace / (f"spawn.{reap_mark}.stderr.log" if retry else STDERR_LOG_NAME)
     try:
+        if reopened_receipt:
+            reopened_receipt[0].replace(reopened_receipt[1])
         pid = _launch(
             argv,
             env=env,
             cwd=workspace,
-            stdout_path=workspace / STDOUT_LOG_NAME,
-            stderr_path=workspace / STDERR_LOG_NAME,
+            stdout_path=stdout_path,
+            stderr_path=stderr_path,
         )
     except OSError as exc:
         return failed(
@@ -745,18 +863,25 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "entry": str(params.get("entry") or ""),
         "reap_mark": reap_mark,
         "component": component,
+        "spawn_attempt": int(params.get("spawn_attempt") or 1),
         "started_epoch": started_epoch,
         "deadline_epoch": deadline_epoch,
         "lease_window_s": lease_window_s,
         "self_stop_s": self_stop_s if self_stop_s > 0 else None,
         "brief_path": str(brief_path),
         "result_path": str(result_path),
-        "stdout_log": str(workspace / STDOUT_LOG_NAME),
-        "stderr_log": str(workspace / STDERR_LOG_NAME),
+        "stdout_log": str(stdout_path),
+        "stderr_log": str(stderr_path),
+        **retry_state,
     }
-    (workspace / SPAWN_FILE_NAME).write_text(
-        json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    if supervised:
+        from domain_agents.kernel.contracts import atomic_json
+        record["kernel_exit_protocol"] = 1
+        atomic_json(workspace / SPAWN_FILE_NAME, record)
+    else:
+        (workspace / SPAWN_FILE_NAME).write_text(
+            json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
 
     rel_brief = _rel(deps, brief_path)
     rel_spawn = _rel(deps, workspace / SPAWN_FILE_NAME)
@@ -767,7 +892,13 @@ def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "deadline_epoch": deadline_epoch,
         "self_stop_s": record["self_stop_s"],
         "component": component,
+        "spawn_attempt": record["spawn_attempt"],
     }
+    if resume_kernel:
+        # 续跑事实进回执：协调器据它落 kernel_attempt_resumed 事件——盯守面
+        # 此前只看到「又派了一轮 spawn」，分不出重发与续跑
+        metrics["kernel_resumed"] = True
+        metrics["resumed_from_round"] = _published_round(workspace)
     if busy_note:
         metrics["busy_probe_note"] = busy_note
     if quarantine_metrics:
@@ -811,11 +942,157 @@ def _classify_exit_without_result(stderr_tail: str) -> str:
     """入：``spawn.stderr.log`` 的尾段。出：命中已知瞬时网关信号即
     :data:`ERROR_GATEWAY_TRANSIENT`（退避节奏见
     ``phases/handlers.py::PlanContext.gateway_backoff_remaining_s``），
-    其余原样 :data:`ERROR_SCRIPT`（不猜，走既有的快速失败路径）。"""
+    其余原样 :data:`ERROR_SCRIPT`（不猜，走既有的快速失败路径）。
+    """
     lowered = stderr_tail.lower()
     if any(signature in lowered for signature in _GATEWAY_TRANSIENT_SIGNATURES):
         return ERROR_GATEWAY_TRANSIENT
     return ERROR_SCRIPT
+
+
+def _published_round(workspace: Path) -> int | None:
+    """出：kernel 自己发布到第几轮（检查点 ``latest.json`` 的 ``round``）；
+    无检查点／读不出／尚未过基线（``-1``）＝None。
+
+    只读 ``round`` 这一个数：校验与恢复是 kernel 包的事（见
+    ``checkpoints._read`` 的指纹与 checksum 门），编排器这边读它只为
+    「续跑从哪接」与盯守面的进度点名，读不出不挡任何判定。
+    """
+    from domain_agents.kernel.checkpoints import LATEST_NAME, STORE_NAME
+
+    try:
+        state = json.loads(
+            (workspace / STORE_NAME / LATEST_NAME).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    published = state.get("round") if isinstance(state, dict) else None
+    if isinstance(published, int) and not isinstance(published, bool) and published >= 0:
+        return published
+    return None
+
+
+def _kernel_exit(record, brief_path, deps):
+    from domain_agents.kernel.lifecycle import observe_exit
+
+    return observe_exit(brief_path, Path(deps.run_dir), pid=record["pid"],
+                        attempt_id=record["reap_mark"])
+
+
+# kernel_exit.json 的 reason → 人话（停泊文案与收账回执同源；表外 reason
+# 原样回显，不猜）
+_KERNEL_EXIT_REASON_TEXT = {
+    "invalid_brief": "冻结委任状读不出或不合法",
+    "invalid_state": "恢复前的状态门拒收（检查点坏／工作区属于别的委任状／已交过终态回执）",
+    "oom": "内存/显存耗尽",
+    "interrupted": "被中断（SIGINT）",
+    "signal": "被信号终止",
+    "timeout": "SDK 调用超时",
+    "cancelled": "SDK 调用被取消",
+    "sdk_error": "SDK 调用未完成",
+    "exception": "角色进程抛异常",
+    "process_exit": "进程非零退出",
+    "process_lost": "进程退出且未留终态记录",
+}
+
+# 结构性不可自愈的死因 → 停泊判据（人话，进停泊文案）：同一份冻结委任状
+# 重试多少次都是同一结果
+_KERNEL_UNFIXABLE_REASONS = {
+    "invalid_brief": "冻结委任状本身不可用——重试同一份必同死",
+    "invalid_state": "恢复前的状态门拒收——重试换不出别的结果，要人裁工作区现状",
+}
+
+
+def _kernel_exit_archive(workspace: Path, spawn_attempt: int) -> dict[str, Any]:
+    """出：上一尝试号的归档死因（spawn 重试路径所落）；无/坏＝空字典。"""
+    if spawn_attempt <= 1:
+        return {}
+    path = workspace / f"kernel-exit-attempt-{spawn_attempt - 1}.json"
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def _same_kernel_death(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    keys = ("reason", "message", "exit_code", "signal")
+    return bool(left) and all(left.get(k) == right.get(k) for k in keys)
+
+
+def kernel_human_required(
+    report: dict[str, Any],
+    *,
+    workspace: Path,
+    spawn_attempt: int,
+    error_class: str,
+) -> str:
+    """出：这一败需要人介入的判据（人话，供停泊文案点名）；可自动重试＝空串。
+
+    两条判据并联，任一成立即「一败即停」——不再烧满 L4 熔断账（每笔失败
+    烧掉一次完整 agent 调起，而这两类重试换不出别的结果）：
+
+    * **结构性不可自愈**：冻结委任状本身不可用、恢复前的状态门拒收（检查点
+      坏／工作区属于别的委任状／已交过终态回执）、或检查点读不出——续跑的
+      依据已坏，机器自己换不出一条好路。
+    * **同死因复现**：本次死因与上一尝试的归档件逐键一致（reason/message/
+      exit_code/signal）——续跑已经用一次完整调起证明了换不出路。
+
+    瞬时网关信号（:data:`ERROR_GATEWAY_TRANSIENT`）一律不判人工类：那条有
+    自己的退避重试面（``PlanContext.gateway_backoff_remaining_s``），同一
+    网关抖动连着两次也该等退避而不是叫人。
+    """
+    if error_class == ERROR_GATEWAY_TRANSIENT:
+        return ""
+    unfixable = _KERNEL_UNFIXABLE_REASONS.get(str(report.get("reason") or ""))
+    if unfixable:
+        return unfixable
+    checkpoint_error = report.get("checkpoint_error")
+    if checkpoint_error:
+        return f"检查点读不出（{checkpoint_error}）——续跑的依据已坏"
+    if _same_kernel_death(_kernel_exit_archive(workspace, spawn_attempt), report):
+        return "续跑后死因与上一尝试逐键一致——换不出路"
+    return ""
+
+
+def kernel_failure_text(
+    report: dict[str, Any],
+    *,
+    workspace: Path,
+    spawn_attempt: int,
+    stderr_log: str = "",
+) -> str:
+    """出：算子 agent 中断的人话块（收账回执与停泊文案的单一来源）。
+
+    必答四问：死在哪一步、已完成到第几轮、人该动什么、续跑会从哪接着跑。
+    ``last_completed_round`` 缺席＝连基线都没发布，续跑等于重做同一份委任状
+    （spawn 重试面无检查点即不带 ``--resume``）——承诺按真实形态写，不许
+    在没有检查点时许诺「从第 N+1 轮继续」。
+    """
+    reason = str(report.get("reason") or "unknown")
+    lines = [
+        f"算子优化 agent 第 {spawn_attempt} 次尝试中断："
+        f"{_KERNEL_EXIT_REASON_TEXT.get(reason, reason)}（reason={reason}）"
+    ]
+    done = report.get("last_completed_round")
+    if isinstance(done, int) and not isinstance(done, bool) and done >= 0:
+        lines.append(f"已完成到第 {done} 轮（该轮代码与证据在检查点里，续跑会整体恢复）")
+        promise = f"排除原因后 resume --unblock 会让 agent 从第 {done + 1} 轮继续，不是重头跑"
+    else:
+        lines.append("本次尝试未发布任何完整轮次（连基线都没过），无可恢复的检查点")
+        promise = "排除原因后 resume --unblock 会重调 agent 从零跑同一份委任状"
+    message = str(report.get("message") or "").strip()
+    if message:
+        lines.append(f"死因原文：{message[:400]}")
+    if reason == "process_lost" and stderr_log:
+        lines.append(f"进程没留终态记录，真实报错看 stderr 尾：{stderr_log}")
+    lines.append(f"工作区（证据与现场）：{workspace}")
+    lines.append(promise)
+    lines.append(
+        "但处置若需要改委任状（资源授权/计划/目标），就不能续跑——冻结面拒收"
+        "不一致的 brief，只能新调一次 agent（新工作区，本次检查点作废）"
+    )
+    return "\n".join(lines)
 
 
 def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
@@ -832,6 +1109,11 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
       metrics 带全量 ``validation_errors``）。
     * **无卷退出**（进程死且无 result）：失败（插件崩了/被杀没写卷），
       metrics 带 stdout 尾——排障不用猜。
+    * **算子 agent 中断**（kernel 槽位、进程已死且 ``kernel_exit.json`` 判
+      failed）：失败，``error`` 是人话块（:func:`kernel_failure_text`——第几次
+      尝试、完成到第几轮、现场在哪、续跑从哪接），metrics 带 ``kernel_exit``
+      全份；判定「重试换不出结果」时另带 ``human_required``
+      （:func:`kernel_human_required`，协调器据它一败即停、不烧满熔断账）。
     * **租约到期**（进程活且过 deadline）：收队梯（TERM 组→宽限→KILL 组）
       →失败（租约是结论不是抖动，非 retryable）。
     * **仍在跑**（活着、没卷、没到期、max_wait 尽）：succeeded 带
@@ -908,6 +1190,7 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
     deadline_epoch = float(raw_deadline)
+    supervised = slot == pm.KERNEL_SLOT_KEY and record.get("kernel_exit_protocol") == 1
 
     # ── 有界轮询：卷、进程、租约三信号任一到位即出循环
     deadline_wait = time.monotonic() + max(0.0, max_wait_s)
@@ -915,14 +1198,42 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         has_result = result_path.is_file()
         alive = _pid_alive(pid)
         expired = time.time() >= deadline_epoch
-        if has_result or not alive or expired:
+        if (has_result and not supervised) or not alive or expired:
             break
         if time.monotonic() >= deadline_wait:
             break
         time.sleep(min(POLL_INTERVAL_S, max(0.1, deadline_wait - time.monotonic())))
 
     # ── 终态三分
-    if result_path.is_file():
+    alive = _pid_alive(pid)
+    # A kernel can write its proposal before SDK finalization or host review fails.
+    # Wait for the entry's terminal outcome before accepting that file.
+    if supervised and not alive:
+        report = _kernel_exit(record, brief_path, deps)
+        if report["state"] == "failed":
+            stderr_tail = _tail(Path(str(record["stderr_log"])))
+            error_class = _classify_exit_without_result(stderr_tail)
+            spawn_attempt = int(params.get("spawn_attempt") or 1)
+            human_required = kernel_human_required(
+                report,
+                workspace=workspace,
+                spawn_attempt=spawn_attempt,
+                error_class=error_class,
+            )
+            return failed(
+                kernel_failure_text(
+                    report,
+                    workspace=workspace,
+                    spawn_attempt=spawn_attempt,
+                    stderr_log=str(record["stderr_log"]),
+                ),
+                error_class,
+                metrics={"kernel_exit": report, "exit_without_result": not result_path.is_file(),
+                         "pid": pid, "reaped_pids": reap_by_mark(str(record["reap_mark"])),
+                         "stdout_tail": _tail(Path(str(record["stdout_log"]))), "stderr_tail": stderr_tail,
+                         **({"human_required": human_required} if human_required else {})},
+            )
+    if result_path.is_file() and (not supervised or not alive):
         return _collect_result(
             brief,
             result_path,
@@ -931,7 +1242,7 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             deps=deps,
         )
 
-    if not _pid_alive(pid):
+    if not alive:
         # 无卷退出：REAP 照做（死主进程也可能留着 daemonize 的子孙）
         reaped = reap_by_mark(str(record.get("reap_mark") or ""))
         stderr_tail = _tail(Path(str(record.get("stderr_log") or "")))
@@ -971,6 +1282,8 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 "pid": pid,
                 "reaped_pids": reaped,
                 "lease_window_s": record.get("lease_window_s"),
+                **({"kernel_exit": _kernel_exit(record, brief_path, deps)}
+                   if supervised and not _pid_alive(pid) else {}),
             },
         )
 
