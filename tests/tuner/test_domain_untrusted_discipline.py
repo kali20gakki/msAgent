@@ -375,7 +375,7 @@ def test_builtin_table_grants_nothing() -> None:
     registry = builtin_registry()
     assert registry.entry_for("kernel") is not None
     # 11-19 收归：kernel 进链首位
-    assert registry.slots_in_order() == ("kernel", "serving")
+    assert registry.slots_in_order() == ("kernel", "serving", "hyperparam")
 
 
 def test_adjudication_has_no_claim_channel_and_verdicts_ignore_claims() -> None:

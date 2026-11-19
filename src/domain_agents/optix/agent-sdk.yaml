@@ -1,0 +1,15 @@
+version: 1
+backend: claude
+backends:
+  claude: {}
+roles:
+  optix:
+    system_prompt:
+      files: [agent.md]
+    skills:
+    - id: optix-assistant
+      path: ${MSMODELING_ROOT}/.agents/skills/optix-assistant
+    tools:
+      builtin: [read_file, search, write_file, edit_file, shell]
+    limits: {}
+    subagents: {}

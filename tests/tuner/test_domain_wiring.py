@@ -423,9 +423,13 @@ def test_routing_keys_name_the_first_unvisited_domain(tmp_path):
             coordinator._domain_routing_keys()["domain_next_phase"]  # noqa: SLF001
             == pm.DOMAIN_QUANT
         )
-        # 两域皆访（同周期内前向不回跳）＝本宏周期域链走完
+        # quant 已访后，接入的 hyperparam 仍需按链序执行。
         coordinator.machine.state.history.append(
             {"from": pm.DOMAIN_SERVING, "to": pm.DOMAIN_QUANT}
+        )
+        assert coordinator._domain_routing_keys()["domain_next_phase"] == pm.DOMAIN_HYPERPARAM  # noqa: SLF001
+        coordinator.machine.state.history.append(
+            {"from": pm.DOMAIN_QUANT, "to": pm.DOMAIN_HYPERPARAM}
         )
         assert (
             coordinator._domain_routing_keys()["domain_next_phase"] is None  # noqa: SLF001
