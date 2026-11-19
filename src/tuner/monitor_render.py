@@ -332,7 +332,7 @@ def _prelude_panel(frame: ProgressSnapshot) -> Any:
         else ""
     )
     table.add_row("baseline", f"{prelude.baseline_median} qps{band}")
-    return Panel(table, title="PRELUDE · baseline / profile", border_style="cyan")
+    return Panel(table, title="PRELUDE · baseline", border_style="cyan")
 
 
 def _kernel_panel(

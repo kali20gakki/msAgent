@@ -23,7 +23,7 @@ profiling 需要在起服时启用本版本支持的配置；先 `vllm serve --h
 
 ## 拉起与就绪
 
-1. 从完整 argv/env 启动本次独立进程组，stdout/stderr 写工作区；Linux 可用 setsid/nohup，记录真正 PGID 与 PID、启动时间和所有权。不可只拼模型名而丢掉并行、端口、served-model-name 等旗标。
+1. 使用共享 `python -m domain_agents.common.model_service` CLI 启动完整服务图。不能手工 setsid/nohup 另建一套生命周期。逐节点 stdout/stderr 写目标工作区，记录真正 PGID/PID、namespace、session_id 和所有权。不可只拼模型名而丢掉并行、端口、served-model-name 等旗标。
 2. 在输入规定超时内轮询 `/v1/models`，检查返回模型名与端口；检查启动日志和一次真实请求。模型冷加载可能数分钟，不能用固定短等待冒充就绪。
 3. 核对 Python import、隔离包/动态库/候选载体与 cache 路径，确认测的是指定实现；服务活着不等于修改已生效。
 4. 保存 `service.json`（本地操作记录，非框架 service_lease）和日志，记录模型、argv/env、PID/PGID、端口、设备、版本、实现 hash、启动/就绪时间、停止方法。
@@ -35,3 +35,30 @@ profiling 需要在起服时启用本版本支持的配置；先 `vllm serve --h
 先核 PID/PGID、启动时间和命令归属，再向本次进程组 TERM，限时后精确 KILL 并等待。禁止 pkill -f/进程名扫杀；禁止占用他人的卡或服务。只在自身工作区记服务账，不写框架 baseline/serve.pid、service_lease.json。
 
 环境/显存/端口冲突要保留日志及归属信息；租借任务不能自动选择另一组未授权资源。不在运行中升级栈或全局安装，确需额外能力交给调用角色判断授权/缺料。
+
+## 统一 CLI 与多机部署
+
+多机模板：[e2e_config.multi-node.example.yaml](assets/e2e_config.multi-node.example.yaml)。多机显式声明节点、物理卡与容器 runtime ID 映射、端口、解释器、目标绝对路径、完整 argv/env、依赖和健康检查，不在控制机 auto 选卡。SSH 凭证由控制机 `~/.ssh/config` 提供，Docker 进入现有运行容器并冻结完整容器 ID。使用 host 网络或将声明的 TCP 端口原号发布；跨机通信地址及回连由配方确保可达。声明全部通信/rendezvous 端口，不只声明 HTTP 入口。
+
+PD 的 KV connector、角色参数、路由程序随框架版本不同，由已验证配方明确提供，不按模型名猜测。worker/集群管理程序必须前台运行，不能 daemonize 后脱离 supervisor。`process` readiness 只证明进程存活，集群 worker 应用能验证注册/通信的 `command` readiness。AISBench 的 `aisbench.model_path` 是控制机 tokenizer 目录，可以不同于容器模型目录。
+
+全部部署信息可放在 e2e_config.yaml：services[].argv 直接写各角色完整命令数组，不强制创建节点启动脚本；模板中的 .sh 仅为可选封装。argv 不经 shell，不展开环境变量、管道或重定向；使用实际路径与 node/service.env，若需 shell 初始化则显式使用 bash -lc 并以 exec 启动前台服务。mechanism 只校验服务角色，不自动生成版本相关的 PD 参数。
+
+Kernel 的状态目录固定 `<workspace>/evidence/model-service`，便于退出和崩溃兜底：
+
+```bash
+python -m domain_agents.common.model_service validate --resolved <recipe_ref> --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service
+python -m domain_agents.common.model_service probe --resolved <recipe_ref> --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service
+python -m domain_agents.common.model_service start --resolved <recipe_ref> --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service
+python -m domain_agents.common.model_service smoke --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service
+python -m domain_agents.common.model_service status --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service
+python -m domain_agents.common.model_service stop --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service
+```
+
+独立调用去掉 `--brief/--run-root`，选择自己的 state-dir。编排器用同一个 Python 库，注册在 baseline/deployment；Kernel 不写编排器 service_lease 或 serve.pid。
+
+按依赖层并发启动，逐目标健康检查，最后复查全图；smoke 从控制机请求公开入口。service.json 保存回执和日志尾，完整日志位于目标 `<node.workspace>/<session_id>/<service_id>/`。启动部分失败补偿所有已尝试服务，停止按反依赖顺序执行。无法确认停止时保留 unknown，阻止新部署，恢复连接后重试 stop。目标 supervisor 自带租期回收，Kernel cleanup 和 collect 额外兜底；到期仍允许 status/stop。
+
+候选切换先 stop，再从冻结 recipe 复制候选 resolved 到 workspace，start 增加 `--candidate-resolved <candidate.json>`。只允许逐服务 cwd 及 PYTHONPATH/LD_LIBRARY_PATH/ASCEND_CUSTOM_OPP_PATH/TRITON_CACHE_DIR 改到对应 node.workspace 内的隔离路径；资源、argv、角色和通信环境保持冻结。源码/编译产物先经算子多目标流程落到目标，再验证真实 worker 加载指纹，无 fallback 才进入测量。
+
+跨主机 profiling 的采集/归档属于既有 profiling 模块；服务图能力不等于跨机 profiling 已验收。

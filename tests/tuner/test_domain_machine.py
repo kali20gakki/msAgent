@@ -927,7 +927,7 @@ def test_control_switch_domain_to_next_slot():
 def test_control_reloop_all_open():
     """三闸全开 → PROFILE(RELOOP_SELF)（machine.advance 自增 macro_cycle）。"""
     decision = dm.control_decision(_control())
-    assert decision.target == pm.PROFILE
+    assert decision.target == pm.E_PRIME_REPROFILE
     assert decision.reason == pm.ExitReason.RELOOP_SELF
     assert all(decision.gate_results.values())
 
@@ -952,7 +952,7 @@ def test_control_internal_failure_falls_to_reloop():
     """failed 轮（重试尽＝域轮 declared_negative，⑥e 域对应物）无下一域时
     照走三闸——不污染 run 级账；有下一域则推进（链不被坏插件扣住，另钉）。"""
     decision = dm.control_decision(_control(round_outcome="failed"))
-    assert decision.target == pm.PROFILE
+    assert decision.target == pm.E_PRIME_REPROFILE
     assert decision.reason == pm.ExitReason.RELOOP_SELF
 
 
@@ -970,7 +970,7 @@ def test_control_needs_input_falls_to_reloop():
     """needs_input（要补料）不自动兑现（v1 边界）：status_detail 只记档，
     终局仍走三闸——补料重调是 v2 的事。"""
     decision = dm.control_decision(_control(round_outcome="needs_input"))
-    assert decision.target == pm.PROFILE
+    assert decision.target == pm.E_PRIME_REPROFILE
     assert decision.reason == pm.ExitReason.RELOOP_SELF
 
 

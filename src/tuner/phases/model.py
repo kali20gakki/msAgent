@@ -113,8 +113,8 @@ def is_domain_phase(phase: str) -> bool:
 PRELUDE = "PRELUDE"
 KERNEL = "KERNEL"
 
-# PRELUDE 内层（run 级一次：INIT/PREFLIGHT/BASELINE/PROFILE；出口＝profile 完成、
-# 原始画像产物在场；此后不再回 PRELUDE）
+# PRELUDE 完成配置、环境和模型基线后直接进入 KERNEL。
+# PROFILE 仅保留旧 checkpoint 的恢复词面，不再派发任务。
 PRELUDE_INNERS: tuple[str, ...] = (INIT, PREFLIGHT, BASELINE, PROFILE)
 # KERNEL 的唯一内层相位
 KERNEL_INNERS: tuple[str, ...] = (E_PRIME_REPROFILE,)
@@ -183,10 +183,9 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     INIT: frozenset({PREFLIGHT, CLOSE, BLOCKED}),
     PREFLIGHT: frozenset({BASELINE, CLOSE, BLOCKED}),
     # 自环：卡被抢占时换卡重拉
-    BASELINE: frozenset({PROFILE, BASELINE, CLOSE, BLOCKED}),
-    # 自环：交付件缺失时同口径重采。profile 完成＝PRELUDE 出口→KERNEL E′
-    # 入口重测（首入时画像刚完成、门直接放行）
-    PROFILE: frozenset({E_PRIME_REPROFILE, PROFILE, CLOSE, BLOCKED}),
+    BASELINE: frozenset({E_PRIME_REPROFILE, BASELINE, CLOSE, BLOCKED}),
+    # 旧 PROFILE checkpoint 恢复时直接进入角色，不采集、不解析。
+    PROFILE: frozenset({E_PRIME_REPROFILE, CLOSE, BLOCKED}),
     # E′：外部 kernel agent 全程驻留（entry/drive/exit 三件边界面）——恰一次
     # result 直接判出 close／域接手／reloop（自环＝三闸全开再独立调一次
     # agent，宏周期回边同理；单元内环自维护 Best，脊柱不 redeploy/rollback）
@@ -246,6 +245,7 @@ class ExitReason:
     EXTERNAL_DELIVERABLE_OK = "external_deliverable_ok"
     # BASELINE / PROFILE
     BASELINE_READY = "baseline_ready"
+    PROFILE_RETIRED = "profile_retired"
     PREEMPTED_RETRY = "preempted_retry"
     PROFILE_READY = "profile_ready"
     RECOLLECT = "recollect"
@@ -373,7 +373,7 @@ class PhaseState:
     blocked_detail: dict[str, Any] = field(default_factory=dict)
     stop_reason: str | None = None
     # 宏周期号（SB2 域相位化）：PRELUDE→KERNEL→域链（serving→quant）走完算
-    # 一个宏周期；reloop_self 时 +1、回 PROFILE 周期起步重归因。老 run 无此
+    # 一个宏周期；reloop_self 时 +1、回 KERNEL 周期起步。老 run 无此
     # 字段＝0，零行为变化（无域注册时永不递增）。
     macro_cycle: int = 0
     # 外层槽位轮（KERNEL 槽位化）：外层轮号＝槽位调用数——进域／换域／

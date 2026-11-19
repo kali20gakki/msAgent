@@ -52,6 +52,9 @@ def select(context, summary: dict) -> dict:
 
 def restore(context, plan_ref: str, label: str | None = None) -> dict:
     plan = context.plan(plan_ref)
+    if plan.get("targets") is not None:
+        from .distributed import restore as distributed_restore
+        return distributed_restore(context, plan, label)
     label = label or best_label(context)
     if not re.fullmatch(r"baseline|candidate-[0-9]{3,}", label):
         raise ContractError("invalid restore label")
@@ -112,7 +115,12 @@ def revalidate(context, plan: dict, directory: Path, label: str) -> None:
     if plan["execution_mode"] == "cpu_fixture":
         env.update(ASCEND_RT_VISIBLE_DEVICES="", CUDA_VISIBLE_DEVICES="")
     else:
-        cards = context.brief["resource_grant"]["nodes"][0]["cards"]
+        nodes = context.brief["resource_grant"]["nodes"]
+        execution_host = plan.get("execution_host", read_json(directory / "validation.json").get("execution_host"))
+        selected = [node for node in nodes if node["host"] == execution_host]
+        if len(selected) != 1:
+            raise ContractError("restore requires the measured execution host")
+        cards = selected[0]["cards"]
         env.update(ASCEND_RT_VISIBLE_DEVICES=",".join(map(str, plan.get("runtime_device_ids", cards))),
                    NPU_VISIBLE_DEVICES=",".join(map(str, cards)))
     for stage in ("effective", "align", "accuracy"):

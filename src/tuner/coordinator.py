@@ -25,6 +25,7 @@ import os
 import sqlite3
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -252,7 +253,7 @@ class Coordinator:
         或不归本进程时为 None（后者顺手删除请求文件）。
 
         暂停是协作式的：控制文件（``state/pause.request``，见 :mod:`..process`）
-        平台中立、跨进程，tick 边界检查生效——tick 可为分钟到小时级（基线、采集、
+        平台中立、跨进程，tick 边界检查生效——tick 可为分钟到小时级（基线、
         agent 调起都在 tick 内），等不及的人走 ``stop`` 硬停。停泊发生在边界上，
         **已完成的 tick 不重跑**：resume 从下一个 tick 继续，与中断恢复同一入口。
         """
@@ -287,6 +288,15 @@ class Coordinator:
         report = self.reconciler.run()
         if report.acted:
             outcome.detail = f"校准处置 {report.summary()}"
+        # Old checkpoints may contain queued collection jobs. Retiring a phase
+        # must retire its pending work too, otherwise the transition barrier holds.
+        for row in self.store.tasks_by_state("queued"):
+            if str(row.get("kind", "")).startswith("profile."):
+                self.store.update_task(row["task_id"], state="cancelled",
+                                       finished_at=datetime.now(timezone.utc).isoformat())
+                self.store.append_event("task_cancelled", {"task_id": row["task_id"],
+                    "kind": row["kind"], "reason": "profiling is owned by roles"},
+                    phase=phase, round_no=round_no)
 
         # 2. 五查（世界重推导，每 tick 一次）：服务进程／DB 在飞／卡与端口／
         #    树账／预算。结果落 state/world_checks.json（覆盖写），冻结面读它
@@ -944,7 +954,7 @@ class Coordinator:
     def _macro_cycle_gain_pct(self) -> float | None:
         """出：本宏周期内已 KEEP 提案的最大实测增量（%）；无 keep＝None。
 
-        周期号取机器态（domain→PROFILE reloop 时 +1，域轮进行中＝当前周期）；
+        周期号取机器态（domain→KERNEL reloop 时 +1，域轮进行中＝当前周期）；
         逐域轮读 domains/<slot>/c{M}-r*/domain_verdict.json 的 verdict_rows。
         reloop 衰减门消费——增益 None＝整周期零测量＝关门（无证据不续走）。
         """

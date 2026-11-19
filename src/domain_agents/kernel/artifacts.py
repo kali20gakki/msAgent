@@ -188,6 +188,17 @@ def pack(context: KernelContext, plan_ref: str, label: str, *, summary: str,
               "evidence": [p.relative_to(context.workspace).as_posix() for p in
                            (context.evidence / "tests/baseline/validation.json",
                             context.evidence / "tests" / label / "validation.json", comparison)]}
+    if plan.get("targets") is not None:
+        deployment = {"plan_sha256": plan_signature(plan),
+                      "topology": context.brief["identity"]["hardware"]["topology"],
+                      "test_scope": plan["test_scope"], "targets": candidate["targets"],
+                      "discovery": candidate["discovery"],
+                      "runtime_files": candidate["runtime_files"],
+                      "aggregation": candidate["aggregation"], "e2e_measured": False}
+        deployment_path = directory / "target_manifest.json"
+        atomic_json(deployment_path, deployment)
+        report["evidence"].append(deployment_path.relative_to(context.workspace).as_posix())
+        report["internal_validation"]["target_count"] = len(plan["targets"])
     atomic_json(context.writable(directory / "package_manifest.json"), report)
     if proposal_template:
         proposal = read_json(relative_path(context.workspace, proposal_template))

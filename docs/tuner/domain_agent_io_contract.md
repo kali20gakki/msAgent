@@ -3,9 +3,8 @@
 > **面向对象**：接入 tuner_orchestrator 的外部 agent 作者（kernel、serving、quant、hyperparam）。
 > **定位**：字段级接口参照——每个键的型、必填性、词表、语义，与本仓实现
 > （`src/tuner/domains/`：`brief.py`／`result.py`／
-> `verify.py`／`handoff.py`）**同 commit 同版**；上游规范单源＝
-> 《tuner-域代理黑盒契约-schema-1112》（parent-level 设计档，不入 repo），
-> 档码漂移以码为准并回写本档。
+> `verify.py`／`handoff.py`）**同 commit 同版**；字段以本仓实现为准，
+> 档码漂移时同步修正文档。
 > **上手向姊妹篇**：`domain_plugin_guide.md`（怎么写一个插件、环境契约、
 > 租借纪律与调试）——本档不重复其内容，只做查表面。
 
@@ -45,9 +44,9 @@ KERNEL 与其他域一样，通过代码登记表接入外部 agent，复用 `do
   `resource_grant` 包含卡、端口和租期；调用次数由 KERNEL 槽位独立计数。
 - agent 在租期内自己迭代、测量并选择最佳配置；正结果交一支
   `config_snapshot`，负结果（`needs_input`／`exhausted`／`failed`）可零提案。
-- PRELUDE 原始画像产物随任务书交付：最新轮的 `profile_manifest.json` 与
-  `round-N/profiling/` 采集目录进 `shared_evidence.prior_artifacts` 与
-  `process.read_only_paths`——归因消费走契约面，不靠目录惯例。
+- PRELUDE 只完成环境核对与模型基线，随后直接进入 KERNEL。profiling 采集、
+  解析与分析由各角色自行组织；编排器不生成画像，也不自动扫描旧采集目录。
+  需要传递的已有证据须显式列入 `shared_evidence.prior_artifacts` 和读取白名单。
 - `process.result_path` 指向同工作区的 `kernel_result.json`；回账仍由
   `verify_domain_result` 验收。旧的内置实现和提议型切换已删除。
 

@@ -44,17 +44,23 @@ def self_test(context: KernelContext, plan_ref: str, label: str, *,
     plan = context.plan(plan_ref)
     validation.validate_plan(context, plan)
     mode = plan.get("execution_mode")
+    if plan.get("targets") is not None:
+        from .distributed import self_test as distributed_test
+        return distributed_test(context, plan_ref, plan, label)
     grant = context.brief["resource_grant"]
     if mode == "cpu_fixture":
         if grant is not None:
             raise ContractError("cpu_fixture requires resource_grant=null; no NPU validation is claimed")
         device_env = {"ASCEND_RT_VISIBLE_DEVICES": "", "CUDA_VISIBLE_DEVICES": ""}
     elif mode == "single_node_npu":
-        if not grant or len(grant["nodes"]) != 1:
-            raise ContractError("this prototype executes single-node granted jobs only")
-        node = grant["nodes"][0]
-        if host != node["host"]:
+        nodes = [n for n in (grant or {}).get("nodes", []) if n["host"] == host]
+        if len(nodes) != 1:
             raise ContractError("--host must match the granted host; caller must run on that actual node")
+        node = nodes[0]
+        if plan.get("execution_host", host) != host:
+            raise ContractError("--host differs from frozen execution_host")
+        if len(grant["nodes"]) > 1 and plan.get("execution_host") != host:
+            raise ContractError("multi-node grants require a frozen execution_host for single-node tests")
         runtime_ids = plan.get("runtime_device_ids", node["cards"])
         if (not isinstance(runtime_ids, list) or len(runtime_ids) != len(node["cards"])
                 or any(type(i) is not int or i < 0 for i in runtime_ids)
@@ -63,7 +69,7 @@ def self_test(context: KernelContext, plan_ref: str, label: str, *,
         device_env = {"ASCEND_RT_VISIBLE_DEVICES": ",".join(map(str, runtime_ids)),
                       "NPU_VISIBLE_DEVICES": ",".join(map(str, node["cards"]))}
     else:
-        raise ContractError("execution_mode must be cpu_fixture or single_node_npu; multi-node not implemented")
+        raise ContractError("unknown execution_mode or missing explicit targets")
     context.remaining()
     snapshot = read_json(context.scratch / "baseline-source" / "manifest.json")
     if snapshot.get("plan_sha256") != plan_signature(plan):
@@ -86,6 +92,7 @@ def self_test(context: KernelContext, plan_ref: str, label: str, *,
                "brief_id": context.brief["brief_id"], "execution_mode": mode,
                "source_files": before, "plan_sha256": plan_signature(plan),
                "measurement_protocol": require(plan, "measurement_protocol", dict),
+               "execution_host": host,
                "ok": False, "steps": [], "precision_pass": False}
     timeout = finite_number(plan.get("command_timeout_sec"), "command_timeout_sec", positive=True)
     try:

@@ -414,8 +414,6 @@ def kinds_of(tasks) -> list[str]:
     return [t.kind for t in tasks]
 
 
-
-
 # ---------------------------------------------------------------- 规划：顺序
 
 
@@ -714,209 +712,6 @@ def test_baseline_service_task_declares_resources(tmp_path):
     context.store.close()
 
 
-def test_profile_plans_then_collects_each_load(tmp_path):
-    """先出计划，再按计划逐个负载采集——计划一旦落盘即为本轮采集的依据。"""
-    run_dir = tmp_path / "tuner-demo"
-    # 清理排在最前（见 _profile 说明：排队尾会被阶段迁移抢先）
-    context = make_plan_context(tmp_path, pm.PROFILE)
-    assert kinds_of(handlers.plan_tasks(context)) == ["profile.cleanup"]
-    context.store.close()
-
-    context = make_plan_context(tmp_path, pm.PROFILE, done=[("profile.cleanup", 1)])
-    assert kinds_of(handlers.plan_tasks(context)) == ["profile.plan"]
-    context.store.close()
-
-    plan_path = run_dir / "round-1" / "profiling" / "plan.json"
-    plan_path.parent.mkdir(parents=True, exist_ok=True)
-    plan_path.write_text(
-        json.dumps(
-            {
-                "round_no": 1,
-                "loads": [
-                    {"name": "decode_128", "window_seconds": 60},
-                    {"name": "prefill_2048", "window_seconds": 60},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    context = make_plan_context(
-        tmp_path, pm.PROFILE, done=[("profile.cleanup", 1), ("profile.plan", 1)]
-    )
-    first = handlers.plan_tasks(context)[0]
-    assert first.kind == "profile.collect"
-    assert first.params["load"]["name"] == "decode_128"
-    assert set(first.requires_resources) == {"service", "npu"}
-    context.store.close()
-
-    context = make_plan_context(
-        tmp_path,
-        pm.PROFILE,
-        done=[("profile.cleanup", 1), ("profile.plan", 1), ("profile.collect", 1)],
-    )
-    planned = handlers.plan_tasks(context)
-    context.store.close()
-    # 第一次采集已完成但尚无原始数据目录记录，故先推进第二个负载的采集
-    assert planned[0].params["load"]["name"] == "prefill_2048"
-
-
-def test_profile_ensures_service_before_first_collect(tmp_path):
-    """[1407] 实锤形态：服务不在时进 PROFILE 采集——先派 service.start、
-    下 tick 才轮到 collect（顺序钉）。
-
-    采集打在推理服务上：服务不在时 collect 不报「服务未运行」，只会以
-    「服务返回 0」连败熔断收场。rollback 收口释放服务（[1387]）、[1382]
-    continue 直送 PROFILE 重采集即此形态，而派发链此前零 service 前置。
-    """
-    run_dir = tmp_path / "tuner-demo"
-    dead = {"service_healthy": False, "serve_pid_present": False}
-
-    # 服务不活也不拦 cleanup/plan：纯本地操作不打服务，前置只护采集
-    context = make_plan_context(tmp_path, pm.PROFILE, inputs=dead)
-    assert kinds_of(handlers.plan_tasks(context)) == ["profile.cleanup"]
-    context.store.close()
-
-    plan_path = run_dir / "round-1" / "profiling" / "plan.json"
-    plan_path.parent.mkdir(parents=True, exist_ok=True)
-    plan_path.write_text(json.dumps({"loads": [{"name": "decode_128"}]}), encoding="utf-8")
-
-    # cleanup/plan 已毕、服务不在：本 tick 派的是 service.start 而非 collect
-    context = make_plan_context(
-        tmp_path,
-        pm.PROFILE,
-        done=[("profile.cleanup", 1), ("profile.plan", 1)],
-        inputs=dead,
-    )
-    tasks = handlers.plan_tasks(context)
-    context.store.close()
-    assert kinds_of(tasks) == ["service.start"]
-    # 参数面同 BASELINE（resolved/health_timeout_sec/reuse_running 复用在位服务）
-    assert tasks[0].params["reuse_running"] is True
-    assert tasks[0].params["resolved"] == RESOLVED
-    assert tasks[0].params["health_timeout_sec"] > 0
-    assert set(tasks[0].requires_resources) == {"service", "port"}
-    assert "service_lifecycle" in tasks[0].side_effects
-
-    # start 已毕、服务在位：下 tick 才派 collect——顺序闭环
-    context = make_plan_context(
-        tmp_path,
-        pm.PROFILE,
-        done=[("profile.cleanup", 1), ("profile.plan", 1), ("service.start", 1)],
-    )
-    tasks = handlers.plan_tasks(context)
-    context.store.close()
-    assert kinds_of(tasks) == ["profile.collect"]
-    assert tasks[0].params["load"]["name"] == "decode_128"
-
-
-def test_profile_with_live_service_collects_without_restart(tmp_path):
-    """服在位 → 直接派 collect、不派 service.start（复用钉）。
-
-    重起会使采集口径偏离基线口径，复用在位服务的语义在 PROFILE 侧同款。
-    """
-    run_dir = tmp_path / "tuner-demo"
-    plan_path = run_dir / "round-1" / "profiling" / "plan.json"
-    plan_path.parent.mkdir(parents=True, exist_ok=True)
-    plan_path.write_text(json.dumps({"loads": [{"name": "decode_128"}]}), encoding="utf-8")
-    context = make_plan_context(
-        tmp_path,
-        pm.PROFILE,
-        done=[("profile.cleanup", 1), ("profile.plan", 1)],
-        inputs={"service_healthy": True, "serve_pid_present": True},
-    )
-    tasks = handlers.plan_tasks(context)
-    context.store.close()
-    assert kinds_of(tasks) == ["profile.collect"]
-
-
-def test_profile_start_quota_exhausted_still_dispatches_collect(tmp_path):
-    """start 额度耗尽 → 不再派 start、collect 照旧派（交熔断收口钉）。
-
-    不新造门禁：连败由 3-strike 熔断收口（[1407] 实弹已验熔断面正常）。
-    """
-    run_dir = tmp_path / "tuner-demo"
-    plan_path = run_dir / "round-1" / "profiling" / "plan.json"
-    plan_path.parent.mkdir(parents=True, exist_ok=True)
-    plan_path.write_text(json.dumps({"loads": [{"name": "decode_128"}]}), encoding="utf-8")
-    context = make_plan_context(
-        tmp_path,
-        pm.PROFILE,
-        done=[
-            ("profile.cleanup", 1),
-            ("profile.plan", 1),
-            ("service.start", handlers.MAX_SERVICE_STARTS),
-        ],
-        inputs={"service_healthy": False, "serve_pid_present": False},
-    )
-    tasks = handlers.plan_tasks(context)
-    context.store.close()
-    assert kinds_of(tasks) == ["profile.collect"]
-
-
-def test_profile_validates_as_last_step(tmp_path):
-    """两个负载都采集并解析后校验交付件——校验是本阶段末位，清理已前移到队首。"""
-    run_dir = tmp_path / "tuner-demo"
-    plan_path = run_dir / "round-1" / "profiling" / "plan.json"
-    plan_path.parent.mkdir(parents=True, exist_ok=True)
-    plan_path.write_text(
-        json.dumps({"loads": [{"name": "a"}, {"name": "b"}]}), encoding="utf-8"
-    )
-    done = [
-        ("profile.cleanup", 1),
-        ("profile.plan", 1),
-        ("profile.collect", 2),
-        ("profile.parse", 2),
-    ]
-    context = make_plan_context(tmp_path, pm.PROFILE, done=done)
-    assert kinds_of(handlers.plan_tasks(context)) == ["profile.validate"]
-    context.store.close()
-
-    # 校验完成后本阶段无可派之事，交由出口谓词迁移
-    context = make_plan_context(
-        tmp_path, pm.PROFILE, done=[*done, ("profile.validate", 1)]
-    )
-    assert handlers.plan_tasks(context) == []
-    context.store.close()
-
-
-def test_profile_parse_reads_raw_dir_from_collect_metrics(tmp_path):
-    """解析的输入目录取自采集任务的指标：目录名由服务侧落盘时生成，无法预先推算。"""
-    run_dir = tmp_path / "tuner-demo"
-    run_dir.mkdir(exist_ok=True)
-    plan_path = run_dir / "round-1" / "profiling" / "plan.json"
-    plan_path.parent.mkdir(parents=True, exist_ok=True)
-    plan_path.write_text(json.dumps({"loads": [{"name": "a"}]}), encoding="utf-8")
-
-    store = StateStore(run_dir, "tuner-demo")
-    store.create_run(model="demo")
-    for task_id, kind in (
-        ("t0", "profile.cleanup"),
-        ("t1", "profile.plan"),
-        ("t2", "profile.collect"),
-    ):
-        store.insert_task(
-            {
-                "task_id": task_id,
-                "kind": kind,
-                "phase": pm.PROFILE,
-                "round_no": 1,
-                "state": "queued",
-                "idempotency_key": task_id,
-            }
-        )
-        store.update_task(task_id, state="succeeded")
-    store.record_task_metrics("t2", {"raw_dir": "/prof/run_rank0_ascend_pt"})
-
-    context = handlers.PlanContext(
-        store, phase=pm.PROFILE, round_no=1, inputs={}, resolved=RESOLVED
-    )
-    task = handlers.plan_tasks(context)[0]
-    store.close()
-    assert task.kind == "profile.parse"
-    assert task.params["raw_dir"] == "/prof/run_rank0_ascend_pt"
-
-
 def _write_golden_index(
     run_dir: Path, scope: str, *, repeat: int | None = None
 ) -> None:
@@ -969,33 +764,6 @@ def test_loop_writes_intent_artifact(tmp_path):
         assert json.loads(path.read_text(encoding="utf-8"))["mode"] == "full_loop"
     finally:
         coordinator.close()
-
-
-def test_preflight_blocks_when_profiler_disabled(tmp_path):
-    """PF-6：需采集的 run 若服务未带采集配置，在预检即阻塞。
-
-    采集能力只能在服务启动时指定，放行会导致基线测完、服务已运行数分钟后才在
-    起采那一刻失败。
-    """
-    without_profiler = {
-        **RESOLVED,
-        "serve_command": ["vllm", "serve", "/models/demo"],
-    }
-    coordinator = make_coordinator(
-        tmp_path,
-        scripts=FakeScripts(
-            {"resolve_e2e_config.py": resolve_behavior(without_profiler)}
-        ),
-    )
-    try:
-        outcome = coordinator.run(max_ticks=8)
-        assert outcome.stop_reason == "blocked"
-        assert "PF-6" in outcome.detail
-        assert "with_profiler_config" in outcome.detail
-    finally:
-        coordinator.close()
-
-
 
 
 def test_loop_blocks_after_repeated_failures(tmp_path):
@@ -1261,7 +1029,6 @@ def test_retired_phase_refuses_resume_without_changing_the_run(tmp_path):
         assert store.get_run()["current_phase"] == "OPERATOR_TUNING"
     finally:
         store.close()
-
 
 
 def test_tick_emits_phase_decision_events(tmp_path):
@@ -1558,13 +1325,7 @@ def test_preflight_check_fails_without_resolved(tmp_path):
 # --------------------------------------------------------------- 交接回传契约
 
 
-
-
 # --------------------------------------------- 交接阶段的自动调起（P2 批次 4a）
-
-
-
-
 
 
 def test_code_change_is_recorded_as_an_event(tmp_path):
@@ -1581,8 +1342,6 @@ def test_code_change_is_recorded_as_an_event(tmp_path):
         assert payload["failures_counted_since"]
     finally:
         coordinator.close()
-
-
 
 
 # ------------------------------------------------- 人工接受产物当前内容
@@ -1718,3 +1477,40 @@ def test_pause_takes_effect_between_ticks(tmp_path, monkeypatch):
 
 
 # ------------------------------------------------------------- ① 保底回桌
+
+
+def test_legacy_profile_checkpoint_plans_no_tasks(tmp_path):
+    context = make_plan_context(tmp_path, pm.PROFILE)
+    try:
+        assert handlers.plan_tasks(context) == []
+    finally:
+        context.store.close()
+
+
+def test_legacy_profile_checkpoint_cancels_queued_work_and_enters_kernel(tmp_path):
+    from test_kernel_slot import _coordinator_at, _seed_run
+    run_dir = _seed_run(tmp_path)
+    coordinator = _coordinator_at(run_dir, pm.PROFILE)
+    coordinator.store.insert_task({"task_id": "legacy-profile", "kind": "profile.collect",
+                                  "phase": pm.PROFILE, "round_no": 1})
+    try:
+        coordinator.tick()
+        assert coordinator.machine.phase == pm.E_PRIME_REPROFILE
+        row = coordinator.store.tasks_by_state("cancelled")[0]
+        assert row["task_id"] == "legacy-profile"
+        assert row["finished_at"]
+        assert not coordinator.store.tasks_by_state("running")
+        assert len(coordinator.store.tasks_by_round(1)) == 1
+    finally:
+        coordinator.close()
+
+
+def test_preflight_accepts_model_recipe_without_profiler_configuration(tmp_path):
+    resolved = {**RESOLVED, "serve_command": ["vllm", "serve", "/models/demo"]}
+    coordinator = make_coordinator(tmp_path, scripts=FakeScripts({"resolve_e2e_config.py": resolve_behavior(resolved)}))
+    try:
+        coordinator.run(max_ticks=8)
+        assert any(h["to"] == pm.BASELINE for h in coordinator.machine.state.history)
+        assert not any(row["kind"].startswith("profile.") for row in coordinator.store.tasks_by_round(1))
+    finally:
+        coordinator.close()

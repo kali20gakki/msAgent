@@ -498,6 +498,10 @@ def apply_refusal(resolved: dict[str, Any], proposal: dict[str, Any]) -> str | N
     change = proposal.get("change")
     if not isinstance(change, dict):
         return "change 段缺席或不是对象"
+    if resolved.get("deployment") is not None and (change.get("serving_flags") or change.get("env")):
+        # Existing proposal schema cannot express role-specific PD flags. Never
+        # silently change only the head command while leaving workers unchanged.
+        return "多服务部署的旗标/环境变更需显式逐角色计划；当前公共 proposal 不支持该面，拒绝部分应用"
     if kind == "files":
         return "files 类提案 v1 不落面（代码件走 agent 自己的载体）"
 
@@ -936,7 +940,7 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
     入：``inputs`` 冻结事实（round_outcome/goal_reached/cycle_gain_pct/
     macro_cycle/remaining_budget_s/min_run_window_s/round_no/max_rounds/
     search_space_remaining/next_domain_phase/env_blocking）。出：顶层
-    ``Decision``（BLOCKED/DOMAIN_<next>/PROFILE/CLOSE）。
+    ``Decision``（BLOCKED/DOMAIN_<next>/KERNEL/CLOSE）。
 
     **四动自判**（五裁①——状态切换权＝脊柱状态机按产物状态自行判断；
     插件不再建议，本函数不消费任何插件申报的控制面字段）。判序（先硬门
@@ -955,8 +959,8 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
        还有未访域）→ DOMAIN_<next>(SWITCH_DOMAIN)（链序前向不回跳；
        failed 也推进——链上其他域不该被一个坏插件扣住整条链，宏周期
        reloop 会转回来再给它一次）；
-    6. 其余（链尾／非终局入口）→ **三闸**：全开 → PROFILE(RELOOP_SELF)
-       （machine.advance 域→PROFILE 自增 macro_cycle）；关门按门给 CLOSE
+    6. 其余（链尾／非终局入口）→ **三闸**：全开 → KERNEL(RELOOP_SELF)
+       （machine.advance 域→KERNEL 自增 macro_cycle）；关门按门给 CLOSE
        理由（budget→STOP_BUDGET／decay→STOP_NO_GAIN／max_rounds→
        STOP_MAX_ROUNDS／search_space→STOP_EXHAUSTED）。
 
@@ -1034,7 +1038,7 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
     )
     if all(gates.values()):
         return pm.Decision(
-            target=pm.PROFILE,
+            target=pm.E_PRIME_REPROFILE,
             reason=pm.ExitReason.RELOOP_SELF,
             gate_results=gates,
             predicate_inputs=inputs,

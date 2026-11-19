@@ -43,6 +43,10 @@ description: 从整网 profiling 定位热点的实际调用、源码、shape �
 
 ## 3. 源码与加载链闭合
 
+多机从画像中的 host/rank/服务实例回溯到 handoff 节点，建立目标清单：host、不可变容器 ID、rank/角色、目标解释器、包版本、模块实际路径、源码树及文件 hash、当前加载载体。每个目标内执行 import/find_spec、pip metadata、源码和运行中 worker 加载检查，控制端当前解释器的路径只代表控制端。可用 Kernel `inspect-targets --allow-execution` 收集逐目标 discovery_modules/discovery_packages/source_files；模块发现只证明解析路径，实际加载仍以 effective/模型 worker 证据为准。
+
+相同热点可能在不同节点走不同后端、wrapper、通信分支或版本；按实际实现分组列出差异及受影响目标，不能把一个 rank 的调用链推广至全体。将可编辑授权源码复制到控制端隔离候选树，保留目标到源码/载体的映射；缺失连接、容器、源码或不可回退安装体时明确记录缺口，不能由 topology 自动猜测。通信算子必须覆盖参与 rank 的真实 shape、通信域与边界条件；普通本地算子可选一个授权节点做初步调优，最终回灌仍须全目标加载和集成验证。
+
 从实际服务解释器的模块位置、版本和 editable location 出发，使用 `rg` 搜索授权源码；历史行号仅作线索。按以下来源检查，未查到不能默认归属 CANN：
 
 | 来源 | 重点 |

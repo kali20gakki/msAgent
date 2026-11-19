@@ -91,11 +91,12 @@ def test_prelude_panel_renders_baseline(tmp_path: Path) -> None:
 
     frame = ProgressSnapshot(
         run_dir=str(tmp_path),
-        phase="PROFILE",
+        phase="BASELINE",
         prelude=PreludeFacts(baseline_median=79.12, noise_band_pct=1.3),
     )
     text = _render_text(frame)
-    assert "PRELUDE · baseline / profile" in text
+    assert "PRELUDE · baseline" in text
+    assert "baseline / profile" not in text
     assert "79.12 qps" in text
     assert "±1.3%" in text
 

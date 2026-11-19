@@ -107,23 +107,6 @@ def materialize_kernel_brief(
         artifacts.extend(
             str(item) for item in sorted(curated.rglob("*")) if item.is_file()
         )
-    # PRELUDE 原始画像产物（数据边界＝原始采集件，中间蒸馏层已裁）：manifest＋
-    # 采集目录随 brief 交付——归因消费走契约面，不靠提示词/技能里的目录惯例
-    # 摸路径（惯例发现对布局变更是盲的；prior_artifacts 双落 shared_evidence
-    # 与 read_only_paths，agent 侧 evidence_reference 引用才过得了围栏）。
-    # 取最新有 manifest 的轮（reloop 重画像＝新轮件在场、旧轮原样留档）。
-    manifests = sorted(
-        (p for p in run_dir.glob("round-*/profile_manifest.json")
-         if p.parent.name.removeprefix("round-").isdigit()),
-        key=lambda p: int(p.parent.name.removeprefix("round-")),
-    )
-    if manifests:
-        latest = manifests[-1]
-        profiling_dir = latest.parent / "profiling"
-        artifacts.append(str(latest))
-        if profiling_dir.is_dir():
-            artifacts.append(str(profiling_dir))
-
     # 只从调用方的配置与历史调用传递读取范围，不探测/放行整个安装目录。
     read_only = [str(value) for key in (
         "vllm_ascend_root", "vllm_root", "model_path", "tokenizer_path",
@@ -144,16 +127,7 @@ def materialize_kernel_brief(
 
     # 租借凭证（分型退役后恒为租借型）：授卡/授服务端口——卡号/端口解析
     # 复用域槽位同一套单源解析器（生成器内部解析器直用，再写一份必然漂移）
-    port = resolved.get("port")
-    try:
-        service_ports = (int(port),) if port else ()
-    except (TypeError, ValueError):
-        service_ports = ()
-    grant = dbrief.LeaseGrant(
-        cards=dbrief._cards_from_resolved(resolved),
-        service_ports=service_ports,
-        lease_window_s=window_s,
-    )
+    grant = dbrief.lease_from_resolved(resolved, window_s)
 
     sources = dbrief.DomainBriefSources(
         run_dir=str(run_dir),

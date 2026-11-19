@@ -33,12 +33,11 @@ roles:
       - agent.md
     skills:
     # 流程由 agent.md 主持；按职责显式选择操作技能。
-    # 模型部署/释放与整网性能走 aisbench 工具（deploy-eval-v2 CLI）；
+    # 模型部署/释放走共享 model_service（SSH/Docker/多节点），测量走原有 AISBench 脚本；
     # 整网精度不在 kernel 角色测量范围（该工具不提供精度测试）；
     # 整网 profiling 采集分析委托 profile-agent 原生子代理（见 subagents）。
-    - aisbench:ascend-llm-deployment
-    - aisbench:ascend-llm-eval
-    - aisbench:ascend-llm-release
+    - tuner:vllm-model-service
+    - tuner:aisbench-model-benchmark
     - tuner:hotspot-op-attribution
     - tuner:vllm-operator-e2e-test
     - tuner:ascend-op-rebuild
