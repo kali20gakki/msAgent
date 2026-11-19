@@ -13,6 +13,14 @@ Kernel 直接消费现有 handoff 的 `identity.hardware.topology/nodes` 和 `re
 
 `test_scope=independent` 用于各目标独立运行算子；`collective` 用于跨目标通信算子。每个 target 是一个 harness 入口，`RANK/WORLD_SIZE` 对应 target 序号/数量；如一个入口使用多张卡，由 harness 派生本节点 local ranks，并验证所有实际参与设备。支持库不自动生成 HCCL 初始化、通信组或模型并行配置。
 
+## 域链与检查点
+
+编排流程为 INIT → PREFLIGHT → BASELINE → DOMAIN_KERNEL → 后续已注册域 → CLOSE。编排层不采集或解析 profiling，由各角色自行完成。Kernel 已纳入统一域链，不能用新版本续跑停在已退役 `E_PRIME_REPROFILE` 相位的旧 run；请保留旧现场并新建 run。
+
+每个完成的多目标自测轮次都会发布控制端检查点。未确认各目标回滚成功的轮次不会发布完成状态。续跑先恢复控制端源码和证据，再按已测量的选中版本向全部目标重新分发源码、恢复二进制，并执行 effective／align／accuracy 校验。目标失联或运行态未确认时拒绝进入后续优化。目标路径始终在对应 SSH／Docker 命名空间解释，不能按控制端本地路径恢复。
+
+内置 `hyperparam` 槽位接入了 OptiX，当前它只支持单机 resource_grant；这与 Kernel 的多机支持范围不同。多机 Kernel 端到端验证请在新建 run 时加 `--skip-domains hyperparam`。需要单机超参寻优时，按 OptiX 文档准备独立依赖与参数，并保留该槽位。共享模型服务支持多机不代表所有域角色都已实现多机调优。
+
 ## 目标计划
 
 以下为现有 context 的扩展片段。仍需原有 source_dir/files、cases、reference_file/reference_sha256、measurement_protocol、Bound 证据和命令等字段。多目标时 runtime_files 移到各 target 内。

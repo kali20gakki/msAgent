@@ -96,7 +96,7 @@ def test_baseline_stays_while_measurement_in_progress():
 def test_baseline_passes_when_everything_ready():
     """全部门禁通过后迁往采集阶段。"""
     decision = decide_next_phase(dict(BASELINE_DONE))
-    assert decision is not None and decision.target == pm.E_PRIME_REPROFILE
+    assert decision is not None and decision.target == pm.DOMAIN_KERNEL
 
 
 def test_baseline_blocks_once_work_done_but_gate_fails():
@@ -323,12 +323,12 @@ def test_baseline_completes_and_advances_directly_to_kernel(tmp_path):
     )
     try:
         for _ in range(20):
-            if coordinator.machine.phase == pm.E_PRIME_REPROFILE:
+            if coordinator.machine.phase == pm.DOMAIN_KERNEL:
                 break
             if coordinator.tick().stop_reason:
                 break
         transitions = [(h["from"], h["to"]) for h in coordinator.machine.state.history]
-        assert (pm.BASELINE, pm.E_PRIME_REPROFILE) in transitions, f"实际迁移：{transitions}"
+        assert (pm.BASELINE, pm.DOMAIN_KERNEL) in transitions, f"实际迁移：{transitions}"
 
         kinds = [row["kind"] for row in coordinator.store.tasks_by_state("succeeded")]
         for expected in (

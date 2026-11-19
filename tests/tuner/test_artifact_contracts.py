@@ -386,5 +386,5 @@ def test_retired_profile_has_no_tasks_or_artifact_gates():
     from tuner.phases import handlers
     from tuner.phases import model as pm
     decision = predicates.decide_next_phase({"phase": pm.PROFILE})
-    assert decision.target == pm.E_PRIME_REPROFILE
+    assert decision.target == pm.DOMAIN_KERNEL
     assert pm.PROFILE not in handlers._HANDLERS

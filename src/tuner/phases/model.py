@@ -179,8 +179,7 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     PREFLIGHT: frozenset({BASELINE, CLOSE, BLOCKED}),
     # 自环：卡被抢占时换卡重拉
     BASELINE: frozenset({DOMAIN_KERNEL, BASELINE, CLOSE, BLOCKED}),
-    # 自环：交付件缺失时同口径重采。profile 完成＝PRELUDE 出口→kernel 相位
-    # 入口重测（首入时画像刚完成、门直接放行）
+    # 仅保留旧 PROFILE checkpoint 的恢复入口；编排器不采集或解析画像。
     PROFILE: frozenset({DOMAIN_KERNEL, CLOSE, BLOCKED}),
     # kernel 相位（11-19 收归域链：链首位成员）：恰一次 result 直接判出
     # close／域接手／reloop（自环＝三闸全开再独立调一次 agent；单元内环
