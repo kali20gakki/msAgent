@@ -1,10 +1,11 @@
 # Kernel Agent 独立支持包
 
-本包仅提供新角色及独立支持，不接入或替换旧 Tuner 流程。
+本包提供 Kernel 模型热点算子优化角色，以及实验验证、恢复、打包和交付支持。
 
 - 源码配置：[src/domain_agents/kernel/agent-sdk.yaml](../../src/domain_agents/kernel/agent-sdk.yaml)，role_id=kernel，显式传 config_path。
 - 系统提示词：src/domain_agents/kernel/agent.md。
-- `tuner:*` 覆盖全部 tuner 技能；其余按需选择，含 AISBench 引用依赖，当前 18 项。
+- 按职责显式装载操作技能；`profiler:*` 提供完整整网分析能力，另装载算子调优、精度、AISBench 等依赖。
+- 完整模型循环与职责划分见 [workflow.md](workflow.md)；模型起停、测量、profiling、回灌与报告分别由独立技能执行。
 - 调用与部署：[yaml_integration.md](yaml_integration.md)。源码仓无 .tuner，用户安装目录保留默认 .tuner 配置约定。
 
 ## 独立命令
@@ -15,7 +16,7 @@ python -m domain_agents.kernel --brief /runs/run-001/brief.json --run-root /runs
 python -m domain_agents.kernel --brief /runs/run-001/brief.json --run-root /runs/run-001 validate-output
 ```
 
-另有 prepare/test/restore/pack/apply-package/deliver/negative-result。都是 shell CLI 子命令，非伪造 SDK 应用工具。独立 Python 调用入口为 launcher.invoke_kernel，要求真实资源 cleanup 与正向交付的独立 review；未挂旧 Coordinator。
+另有 prepare/test/restore/pack/apply-package/deliver/negative-result，均为 shell CLI 子命令。Python 调用入口为 launcher.invoke_kernel，要求真实资源 cleanup 与正向交付的独立 review。
 
 ## 执行保证与边界
 
@@ -35,3 +36,5 @@ PYTHONPATH=src python -m unittest discover -s tests/domain_agents/kernel -v
 测试不产生模型费用或占用 NPU。
 
 技能接口迁移的逐项排查见 [skill_runtime_audit.md](skill_runtime_audit.md)。
+
+与 Tuner 的全流程及运行能力对照见 [tuner_parity_audit.md](tuner_parity_audit.md)，包含本次修复、明确差异与尚未完成的实机验证。

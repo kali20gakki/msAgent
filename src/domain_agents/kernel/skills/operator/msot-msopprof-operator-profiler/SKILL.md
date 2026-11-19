@@ -5,6 +5,8 @@ description: 当用户希望使用 msOpProf（`msprof op` / `msprof op simulator
 
 # msOpProf 算子性能调优
 
+执行前核对本机 `msprof op --help` / `msopprof --help`、版本与 SoC。授权网络可用时参考 https://gitcode.com/Ascend/msopprof 的配套版本资料；无法访问则读本地安装文档及本技能 references，注明依据，不照抄其他版本的参数或虚构联网查询。
+
 ## 何时必须使用本技能
 
 当用户问题包含以下任一类需求时，应优先使用本技能：

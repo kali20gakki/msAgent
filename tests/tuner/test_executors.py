@@ -345,7 +345,7 @@ def test_default_roots_follow_msagent_order(tmp_path, monkeypatch):
 def test_real_tuner_scripts_are_locatable():
     """仓库内的 e2e 脚本可被定位——这是执行器在开发环境可直接跑通的前提。"""
     runner = ScriptRunner()
-    path = runner.locate("vllm-operator-e2e-test", "resolve_e2e_config.py")
+    path = runner.locate("vllm-model-service", "resolve_e2e_config.py")
     assert path.is_file()
 
 

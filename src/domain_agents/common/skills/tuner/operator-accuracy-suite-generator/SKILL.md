@@ -10,8 +10,8 @@ description: >-
   CPU-reference vs NPU-optimized comparison via the compare-result-analyzer
   verify_op engine, audits the verification chain, and produces a per-case
   pass/fail + overall coverage report. Do not use for single-operator
-  performance tuning (use ops-performance-tuning) or for E2E model loss
-  validation (use vllm-operator-e2e-test).
+  performance tuning (use ops-performance-tuning) or for E2E model golden
+  validation (use aisbench-model-benchmark).
 keywords: [accuracy, precision, test-suite, combinatorial, FA, matmul, RMSNorm, verify, golden]
 ---
 
@@ -33,7 +33,7 @@ keywords: [accuracy, precision, test-suite, combinatorial, FA, matmul, RMSNorm, 
 
 - 算子已可运行（通过 ops-performance-tuning Step 2 编译门禁）：执行本流程。
 - 算子未编译通过 / 精度未对齐基线：停止，回 ops-performance-tuning。
-- 单算子级 E2E（vLLM）精度验证：转 `vllm-operator-e2e-test`。
+- 回灌后单算子精度验证：转 `vllm-operator-e2e-test`；整网模型 golden 验证转 `aisbench-model-benchmark`。
 - 纯性能测试（不涉及精度）：转 `operator-performance-suite-generator`。
 
 ## 必须解析的输入

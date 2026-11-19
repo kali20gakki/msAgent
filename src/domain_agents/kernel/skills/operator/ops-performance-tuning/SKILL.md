@@ -14,36 +14,13 @@ description: Compile, profile, diagnose, optimize, and compare Ascend NPU operat
 - 从零开发、CUDA 迁移或接口设计：先完成开发流程，算子可运行后再使用本 Skill。
 - 只要求解释 profiling 指标：只执行相应诊断，不修改源码。
 
-## 运行模式：旧控制面与独立 CC Kernel
+## 执行接口与职责
 
-- 旧 msagent Tuner 会话使用下文控制面段落及其真实注册工具，原有门禁和执行归属不变。
-- 独立 CC Kernel 没有注册 `run_test`、`emit_intent`、`get_state`、`get_artifact`、`why_denied` 或 `op.*` 动作。`op_machine.py` 的 OT 门禁不会自动随技能迁入；不得模拟调用或启动旧 Coordinator。通过 CC `Read/Glob/Grep` 读取授权证据，以 `Write/Edit` 修改隔离源码，以 `Bash` 执行真实工程命令。
-- 使用 kernel-local-v0.2 支持库时，`python -m domain_agents.kernel --brief <brief> --run-root <root> test --context <context> --label <label> --allow-local-execution` 负责 build/effective/align/accuracy/perf、best 与失败恢复；NPU 另传匹配授权的 `--host`。无该计划时按授权直接执行工程 harness，不能把本技能脚本输出冒充支持库验收或正式控制面结论。
-- 独立 Kernel 的停止判定与小收益保留以其角色契约为准：支持库内部调用独立停止脚本并保留原始/适配 verdict；没有 kernel 目标时不因首个超噪声收益直接收手。下文旧默认阈值与噪声内回滚规则不覆盖该契约。
-- 结果写冻结 brief 指定的 result 文件并返回 SDK 镜像；`emit_intent(op.edit)` 和旧 tuning_result 不是独立入口的交付面。所有内部读数仍是 claim，正式采纳由宿主决定。
-
-> **在 Tuner 闭环里运行时**（控制面经 OPERATOR_TUNING 阶段驱动）：本 skill 仍是算子
-> 调优**方法**的权威——Bound 怎么读、机制怎么选、同型案例怎么路由、单变量怎么迭代。
-> 但 **Step 编号不是执行顺序的授权：现在该做哪一步由控制面的子状态机决定**，本文件说的
-> 是每一步该怎么做。三道门禁的判定权同样在代码：
->
-> | 门禁 | 代码位置 | 当前状态 |
-> |---|---|---|
-> | 进入门禁（基线可建——基准命令连续跑不动即换次候选） | `phases/op_machine.py` 的 OT-2 | **已接入**（`build_failed` 由协调器按 op.baseline 失败账数出） |
-> | 每轮门禁（先精度后性能，精度失败本轮回滚且性能数字作废） | 同上 OT-5 | **已接入** |
-> | 结论门禁（须有 `comparison.md` 且前后 `precision=pass`） | 同上 OT-6 | **已接入** |
->
-> 已接入即硬拦截：子状态机不放行就是没过门，绕过它落下的产物会被下一道门的对账拦下。
-> 在闭环里**不要替控制面决定"这步可以跳"**——要说服的是门禁的判定输入，不是流程本身
-> （例如 OT-2 的换次候选数的是基准命令非零退出的失败行：让命令跑得起来，比解释它
-> 为什么跑不起来更能开门）。
->
-> 另外两件归控制面：**精度与性能的执行**（`op.accuracy` / `op.perf` 为 internal-only
-> 动作，提案即被拒——那两个数字一旦可由提议方产出，三道门禁就全是自证。改码会话里
-> 用 `run_test` 触发测量：触发权归你、执行权归代码，结论直落产物、不经你转述；仍不要
-> 自己做的是用 shell 自跑——自跑的数字与基线不同口径，不可比也不可采信）；
-> **停止准则的判定**（`op.stop_eval` 调本 skill 的 `stop_condition_eval.py`，但由谁调、
-> 何时调由子状态机决定——由提议方自己决定何时收手是利益冲突）。
+- Kernel 通过 SDK 文件工具读取授权证据、修改隔离源码，通过 shell 执行真实构建和测试。阶段顺序、模型循环、目标、资源和交付以 `kernel/agent.md` 与冻结 brief 为准。
+- 使用 kernel-local-v0.2 支持库时，`python -m domain_agents.kernel --brief <brief> --run-root <root> test --context <context> --label <label> --allow-local-execution` 负责 build/effective/align/accuracy/perf、best 与失败恢复；NPU 另传匹配授权的 `--host`。没有该计划时按授权执行工程 harness，保存命令、实现指纹、原始输出和逐 case 结果。
+- 建基线前必须编译并验证正确性；每轮先全集精度再测性能，精度失败时性能数字无效；结束时提供 comparison.md 及前后精度证据。无法完成验证时明确缺口。
+- 停止判定与小收益保留以角色契约为准，显式传入本次目标、噪声和停止参数。没有算子目标时，不因首个超噪声收益直接结束模型任务。
+- 结果写冻结 brief 指定的 result 文件并返回 SDK 镜像。内部读数是 claim，正式采纳由宿主决定。
 
 ## 必须解析的输入
 
@@ -208,9 +185,9 @@ python3 <skill_dir>/scripts/bound_analyzer.py \
 
 ### Step 7：单变量迭代
 
-每轮只实施一个可归因机制或一组不可拆分的原子修改：保存 diff，执行最小改动，以同一命令重编译，先跑完整精度再跑同口径 benchmark，最后补采受影响指标。精度失败、稳定劣化或收益落在噪声内时回滚并记录原因。
+每轮只实施一个可归因机制或一组不可拆分的原子修改：保存 diff，执行最小改动，以同一命令重编译，先跑完整精度再跑同口径 benchmark，最后补采受影响指标。精度失败或负优化恢复 op_best 并记录原因；精度与逐 shape 约束通过的正向小收益可保存 op_best 及补丁供整网累计验证，噪声内不得宣称稳定改善。模型 best 的晋升由角色整网复验决定。
 
-**编排流里的改-测循环（明路，不要绕）**：改码会话（子状态 CANDIDATE_EDIT）里改动直接写在工程仓原地，每一步组合都用 `run_test` 触发控制面测量（kind 取 `accuracy` 或 `perf`）——"A 单独挂、A+B 才过"是合法的探索路径，中间失败不烧正式轮次；整组测完且不再改码后，以 `emit_intent(op.edit)` 提交原子组。纪律与独立执行时相同但载体不同：先 accuracy 后 perf；**测完别再改码**——提交时校验测量指纹与提交时的工作树一致，不一致会被拒，先重测再提交；run_test 次数上限缺省不设、控制面显式配置才有（配了超限拒绝并说明）。独立执行（无控制面）时本步骤的"跑精度/跑 benchmark"按字面执行。
+每个可测组合在隔离工程中执行 harness，先 accuracy 后 perf，并记录源码与载体指纹。不可拆分的修改组按整组验证；交付内容必须与最后一次有效测量一致，测量后继续改码则重新验证。
 
 **终止判定接口（每轮迭代结束后强制调用，散文条件已程序化）**：
 
@@ -220,7 +197,7 @@ python3 <skill_dir>/scripts/stop_condition_eval.py --state round_state.json
 
 - `--state`：轮次状态 JSON（schema 见脚本 docstring：rounds[]/goal/candidates/hardware_limit_evidence/budget），由当前轮的 result JSON + 机制归因组装
 - 默认 `--evaluator rules`：确定性实现 Step 7 四条停止条件（goal_reached / candidates_exhausted / consecutive_no_gain / hardware_limit_evidence）+ 精度硬门禁（precision_gate 优先级最高）
-- `hardware_limit_evidence` 的来源与采信：编排流里由 `op.plan` 提案落进 plan.json（须为非空证据陈述——引 msopprof 读数与出处，裸断言会被拒收），`iteration_state` 组装 state 时带上；默认**仅记录不终止**（`stop_conditions.hardware_limit_evidence=false`），要据此终止须 `--config` 传配置文件显式开启——编排流里这个开关走 run 级 `stop_conditions` 参数，由人决定，不让提案自证收手
+- `hardware_limit_evidence` 必须引用 msOpProf 读数、字段、来源及推导，不能只断言“已到上限”。将证据写入轮次 state；默认仅记录（`stop_conditions.hardware_limit_evidence=false`），本次明确启用该停止条件时通过 `--config` 传入。
 - `--evaluator cmd --evaluator-cmd <命令>`：**外部评估器接入点（模型接口）**——外部进程收 state JSON（stdin）、回 verdict JSON（stdout，action ∈ continue/rollback_and_next/rollback_and_stop/stop/recollect），契约与内置 rules 完全一致，未来接入评估模型无需改本 skill
 - 退出码：0=continue，1=停止/回滚类（供编排脚本判定）
 - verdict JSON 落 `tuning_artifacts/<op>/verdict_round_N.json`，判定理由写进 comparison.md
@@ -230,7 +207,7 @@ python3 <skill_dir>/scripts/stop_condition_eval.py --state round_state.json
 **负优化是正常且可处置的**（21 案例实测中出现率约 1/3）：机制与瓶颈不匹配、容量/深度联动假设被破坏（tiling 改动后 fault）、同步协议改动死锁、或收益被噪声淹没，都会导致某轮变慢或不可用。本流程用四道机制兜住：
 
 1. **可预防**：候选机制必须有当前算子的 profiling 证据（不是案例数字外推）；单变量保证可归因；原子修改对先二分验证单路径可用性。
-2. **可检测**：同口径对比（`delta_report.py` 硬口径校验）+ 噪声带判定（±5% 内不算收益也不算劣化，需加采样轮次）+ 冷跑/稳态区分。
+2. **可检测**：同口径对比（`delta_report.py` 硬口径校验）+ 本次实际噪声带判定（噪声内需加采样，不套固定 5%）+ 冷跑/稳态区分。
 3. **可回滚**：每轮有 diff、基线源码有备份，回滚后必须复跑确认回到基线水平（验证回滚干净），再进入下一轮。
 4. **可交代**：回滚的轮次与原因写进最终报告的"保留和回滚的修改"——负优化记录本身是瓶颈证据的组成部分，不是失败。
 
@@ -250,4 +227,4 @@ python3 <skill_dir>/scripts/delta_report.py \
 
 ## 失败分流与禁止事项
 
-编译、运行或采集失败时读取 [troubleshooting.md](references/troubleshooting.md)。禁止：精度失败时继续调优；未审计校验链即采信精度结论；跨软件栈、SoC、频率、shape、dtype 或 TilingKey 比较；无证据宣称 Bound；照搬案例加速比；一次修改多个无关机制；劣化或噪声内收益的轮次不回滚、不记录；只展示最快样本或提升 case；批量加载 `references/cases/`。
+编译、运行或采集失败时读取 [troubleshooting.md](references/troubleshooting.md)。禁止：精度失败时继续调优；未审计校验链即采信精度结论；跨软件栈、SoC、频率、shape、dtype 或 TilingKey 比较；无证据宣称 Bound；照搬案例加速比；一次修改多个无关机制；负优化不恢复或噪声内收益不记录限制；只展示最快样本或提升 case；批量加载 `references/cases/`。

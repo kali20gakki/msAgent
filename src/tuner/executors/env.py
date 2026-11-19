@@ -46,7 +46,8 @@ __all__ = [
     "versions",
 ]
 
-E2E_SKILL = "vllm-operator-e2e-test"
+SERVICE_SKILL = "vllm-model-service"
+BENCHMARK_SKILL = "aisbench-model-benchmark"
 # resolve_cann_version.py 只读本机 CANN 安装信息（不带 --remote，不触发网络与远程
 # 分支匹配——那部分是回灌流程专用，与"这个 run 跑在哪份 CANN 上"无关），复用它
 # 而不重新派生探测逻辑：同一份判据分两处各自实现，迟早会漂移。
@@ -98,7 +99,7 @@ def resolve(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         args += ["--port", str(params["port"])]
 
     result = deps.scripts.run(
-        E2E_SKILL,
+        SERVICE_SKILL,
         "resolve_e2e_config.py",
         args,
         output_path=output_path,
@@ -276,7 +277,7 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         args += ["--python", chosen]
 
     result = deps.scripts.run(
-        E2E_SKILL,
+        BENCHMARK_SKILL,
         "check_aisbench_env.py",
         args,
         timeout_sec=params.get("timeout_sec", 300),

@@ -6,7 +6,7 @@
 - ``profile.collect`` 执行一次采集。压测负载持续运行期间，经服务的采集起止端点
   划定窗口，落盘 CANN 原始数据。归档位置按 ``archive_scope`` 分流：``attribution``
   （缺省）落 ``round-N/profiling/``（G 侧归因采集）；``e2e`` 落
-  ``round-N/e2e/profiling/``（Q 轮复验采集——vllm-operator-e2e-test Step 4.2 的
+  ``round-N/e2e/profiling/``（模型复验后的画像，操作见 model-profiling-analysis，
   「后」侧数据，与 G 侧同轮同负载名不同目录，混放会让 Q 轮归档覆盖 G 侧已解析
   的原始数据）。
 - ``profile.parse`` 离线解析原始数据，生成交付件。服务进程内无法解析，必须另起
@@ -50,7 +50,7 @@ from tuner.tasks.model import RunnerContext, TaskResult
 
 __all__ = ["cleanup", "collect", "op_mfu", "parse", "plan", "register", "validate"]
 
-E2E_SKILL = "vllm-operator-e2e-test"
+E2E_SKILL = "aisbench-model-benchmark"
 # 交付件，缺一不可：缺了归因阶段无从读取热点。
 # **按负载类型区分**：真机实测（窗口 70s 与 200s 各验证一次）prefill 类负载
 # 只产时间线级产物（trace_view / api_statistic / task_time），不产算子级统计
@@ -636,7 +636,7 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
 
 def op_mfu(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
-    """解析目标算子 MFU（vllm-operator-e2e-test Step 4.3——复用 op-mfu-profiler 的解析逻辑）。
+    """解析目标算子 MFU（复用 op-mfu-profiler 的解析逻辑，供 tuning-evidence-report 引用）。
 
     入：``context.task.params`` 需含 ``raw_dirs``（采集归档目录列表，其下各
     ``*_ascend_pt`` 已由 ``profile.parse`` 离线解析出 ``ASCEND_PROFILER_OUTPUT``）

@@ -1098,6 +1098,21 @@ def _kernel_brief_at_plan(context: PlanContext) -> dict[str, Any]:
     existing = _json_or_none(workspace / "kernel_brief.json")
     if isinstance(existing, dict):
         return existing
+    # 跨槽续链（单源＝coordinator 的 extras：prior_slot_artifacts/
+    # prior_slot_result_path/prior_own_*——迁移历史的坐标重建归冻结面，
+    # 规划面只消费）；同槽上一次调用的 private_state 指针按契约 §2 段语义 4
+    # 盲转（相对路径锚该次工作区）
+    prior_artifacts, prior_result_path = (
+        tuple(inputs.get("prior_slot_artifacts") or ()),
+        inputs.get("prior_slot_result_path"),
+    )
+    own_prior = inputs.get("prior_own_result")
+    if prior_result_path is None and isinstance(
+        inputs.get("prior_own_workspace"), str
+    ):
+        prior_result_path = (
+            Path(inputs["prior_own_workspace"]) / kernel_slot.KERNEL_RESULT_NAME
+        )
     kernel_slot.materialize_kernel_brief(
         run_dir=run_dir,
         resolved=context.resolved or {},
@@ -1113,6 +1128,14 @@ def _kernel_brief_at_plan(context: PlanContext) -> dict[str, Any]:
             or ""
         ),
         time_budget=inputs.get("time_budget"),
+        prior_artifacts=prior_artifacts,
+        prior_state=(
+            str(prior_result_path) if prior_result_path is not None else None
+        ),
+        prior_private_state=_anchor_prior_private_state(
+            own_prior, inputs.get("prior_own_workspace")
+        ),
+        prior_workspace=inputs.get("prior_own_workspace"),
     )
     brief = _json_or_none(workspace / "kernel_brief.json")
     if not isinstance(brief, dict):

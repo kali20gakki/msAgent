@@ -52,6 +52,34 @@ def _seed_run(tmp_path: Path) -> Path:
     return run_dir
 
 
+def test_kernel_brief_numeric_profiles_source_access_and_recovery(tmp_path):
+    run_dir = _seed_run(tmp_path)
+    for n in (2, 9, 10):
+        directory = run_dir / f"round-{n}"
+        directory.mkdir()
+        (directory / "profile_manifest.json").write_text("{}", encoding="utf-8")
+    prior = str(run_dir / "kernel/c0-r1")
+    resolved = {**_RESOLVED, "vllm_root": "/source/vllm",
+                "vllm_ascend_root": "/source/vllm-ascend"}
+    path = kernel_slot.materialize_kernel_brief(
+        run_dir=run_dir, resolved=resolved, params={}, macro_cycle=1,
+        invocation_no=2, entry="reloop", code_id="current",
+        prior_state=prior + "/kernel_result.json", prior_workspace=prior,
+        prior_private_state=prior + "/evidence/workflow/summary.json",
+        prior_artifacts=("/prior/quantization/proposal.json",))
+    brief = json.loads(path.read_text(encoding="utf-8"))
+    reads = brief["process"]["read_only_paths"]
+    assert "/source/vllm" in reads and "/source/vllm-ascend" in reads
+    assert "/models/demo" in reads
+    assert prior in reads and prior + "/kernel_result.json" in reads
+    assert prior + "/evidence/workflow/summary.json" in reads
+    assert "/prior/quantization/proposal.json" in reads
+    artifacts = brief["shared_evidence"]["prior_artifacts"]
+    assert str(run_dir / "round-10/profile_manifest.json") in artifacts
+    assert str(run_dir / "round-9/profile_manifest.json") not in artifacts
+    assert validate_domain_brief(brief, path=str(path)) == []
+
+
 _RESOLVED = {
     "serve_command": ["vllm", "serve", "/models/demo", "--port", "8008"],
     "port": 8008,
@@ -553,6 +581,54 @@ def test_kernel_brief_assembly_failure_is_a_doomed_spawn(tmp_path: Path):
         assert [t.kind for t in tasks] == ["domain.spawn"]
         assert "assembly_error" in tasks[0].params["brief"]
         assert "throughput_median" in tasks[0].params["brief"]["assembly_error"]
+    finally:
+        coordinator.close()
+
+
+def test_kernel_brief_at_plan_forwards_same_slot_recovery_and_cross_slot_evidence(
+    tmp_path: Path,
+):
+    """跨槽续链（他线入口钩语义的规划时移植——11-19 收归后物化在规划时）：
+    serving 跑完 reloop 回 kernel 再调起时，新 brief 须带上一次 kernel
+    调用的工作区只读面（result＋其 private_state 证据）与 prior_state 指针。"""
+    from tuner.phases import handlers, model as pm
+
+    run_dir = _seed_run(tmp_path)
+    coordinator = _coordinator_at(run_dir, pm.DOMAIN_SERVING)
+    old = kernel_round_dir(run_dir, 0, 1)
+    old.mkdir(parents=True)
+    (old / "kernel_result.json").write_text(
+        json.dumps(
+            {"private_state": "evidence/workflow/summary.json", "proposals": []}
+        ),
+        encoding="utf-8",
+    )
+    coordinator.machine.state.history = [
+        {"from": pm.PROFILE, "to": pm.DOMAIN_KERNEL, "macro_cycle": 0},
+        {"from": pm.DOMAIN_KERNEL, "to": pm.DOMAIN_SERVING, "macro_cycle": 0},
+        {"from": pm.DOMAIN_SERVING, "to": pm.DOMAIN_KERNEL, "macro_cycle": 1},
+    ]
+    coordinator.machine.state.macro_cycle = 1
+    coordinator.machine.state.phase = pm.DOMAIN_KERNEL
+    try:
+        coordinator._ensure_domain_state(  # noqa: SLF001
+            coordinator.machine.round_no, pm.DOMAIN_KERNEL
+        )
+        # 冻结面（续链坐标重建的单源）→ 规划时物化
+        inputs = coordinator._freeze(pm.DOMAIN_KERNEL, coordinator.machine.round_no)  # noqa: SLF001
+        assert inputs["slot"] == "kernel"
+        assert inputs["prior_own_workspace"] == str(old)
+        context = coordinator._plan_context(  # noqa: SLF001
+            pm.DOMAIN_KERNEL, coordinator.machine.round_no, inputs
+        )
+        brief = handlers._kernel_brief_at_plan(context)  # noqa: SLF001
+        new = kernel_round_dir(run_dir, 1, 2)
+        assert (new / "kernel_brief.json").is_file()
+        assert str(old) in brief["process"]["read_only_paths"]
+        assert brief["process"]["prior_state"] == str(old / "kernel_result.json")
+        assert str(old / "evidence/workflow/summary.json") in brief["process"][
+            "read_only_paths"
+        ]
     finally:
         coordinator.close()
 

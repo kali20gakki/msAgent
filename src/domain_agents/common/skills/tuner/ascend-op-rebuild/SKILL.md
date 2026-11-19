@@ -1,6 +1,6 @@
 ---
 name: ascend-op-rebuild
-description: 在 Ascend（昇腾）环境里把改动后的算子重新编译、安装并验证生效——覆盖 vllm-ascend 自带算子库（csrc/）和 CANN 算子库（ops-nn / ops-transformer / ops-math / ops-cv）。当用户修改了 AscendC kernel、op_host tiling 或算子相关代码后，要求重新编译、重新打包、安装替换、重启生效，或问"怎么让新算子用上""算子改了没生效""编译报错怎么办"时使用。Tuner 的回灌（O 阶段）与算子调优迭代（每轮 diff 后重编译）自动调用本 skill 获取编译、安装、生效验证与回退的完整流程。Also use whenever the user mentions vllm-ascend csrc, CANN ops rebuild, custom opp vendor, ASCEND_CUSTOM_OPP_PATH, COMPILE_CUSTOM_KERNELS, op_kernel / op_host changes, or asks to recompile Ascend operators after editing kernel code — even if they don't explicitly say "rebuild".
+description: 在 Ascend（昇腾）环境里把改动后的算子重新编译、安装并验证生效——覆盖 vllm-ascend 自带算子库（csrc/）和 CANN 算子库（ops-nn / ops-transformer / ops-math / ops-cv）。当用户修改了 AscendC kernel、op_host tiling 或算子相关代码后，要求重新编译、重新打包、安装替换、重启生效，或问"怎么让新算子用上""算子改了没生效""编译报错怎么办"时使用。模型回灌与算子调优迭代中需要重编译时，使用本技能完成编译、安装、生效验证与回退。Also use whenever the user mentions vllm-ascend csrc, CANN ops rebuild, custom opp vendor, ASCEND_CUSTOM_OPP_PATH, COMPILE_CUSTOM_KERNELS, op_kernel / op_host changes, or asks to recompile Ascend operators after editing kernel code — even if they don't explicitly say "rebuild".
 keywords: [ascendc, rebuild, vllm-ascend, csrc, cann, ops, compile, install, 回灌, redeploy, custom-opp]
 ---
 
@@ -24,7 +24,7 @@ keywords: [ascendc, rebuild, vllm-ascend, csrc, cann, ops, compile, install, 回
 3. **编译**：走对应链路（读 reference）
 4. **安装**：vllm 链路自动装进 Python 包；CANN 链路默认隔离安装（`--install-path`），装全局前须用户确认
 5. **验证**：产物时间戳 + 进程加载 + 功能冒烟（至少做前两层）
-6. **报告**：编了什么、装到哪、怎么生效、怎么回退——在 Tuner/Operator 流程中写入 `e2e_artifacts/<operator>/redeploy.log`
+6. **报告**：编了什么、装到哪、怎么生效、怎么回退——写入本轮工作区的 redeploy.log
 
 ## 第 1 步：定位改动
 
@@ -47,7 +47,7 @@ git -C <repo_root> diff --name-only HEAD
 
 **先确认改动真的存在**：如果 `git status` / `git diff` 为空、且目标文件 mtime 也不是最近的，说明改动没落进这棵源码树（可能在别的 checkout、别的容器，或没保存）。这时**不要直接编译**——增量编译会判定"无改动"，产物时间戳不变，验证会把旧产物误判成新产物。先定位改动实际落在哪。
 
-**Agent 回灌场景（Tuner/Operator）的额外校验**：改动来自 operator-tuner 产物时，先做 diff 对齐——`git -C <repo_root> diff --stat` 须与产物中的 patch 快照（如 `tuning_artifacts/<op>/round-N/kernel_diff.patch`）一致，不一致先核对再编译。cp 落盘后同样要过这条校验。
+**回灌校验**：先核对隔离模型副本中的实际 diff 与所选算子 best 的 patch 快照及累计变更，确认文件、内容和 hash 一致后再编译。复制源码后同样需要校验。
 
 ## 第 2 步：环境自检
 
@@ -91,18 +91,16 @@ soc 值按本机芯片从映射表取，**两个粒度别搞混**：
 
 命令见两个 reference 的"验证"节。如果目标进程没在运行（例如容器里还没有 `vllm serve`），第 2 层跳过，用第 3 层功能验证代替，或临时起一个加载了 `vllm_ascend` 的进程再查 `/proc/<pid>/maps`。
 
-**Tuner 回灌后的服务级确认**：首轮请求无 JIT `207000` / `Custom hand fail`，golden 请求 completed 数与发送数一致。
+**回灌后的服务级确认**：首轮请求无 JIT `207000` / `Custom hand fail`，golden 请求 completed 数与发送数一致。
 
-## 在 Tuner / Operator 流程中的位置
+## 在 Kernel 流程中的位置
 
-本 skill 是 Tuner 端到端闭环中「优化 → 合入 → 复测」的编译安装环节。下列各条按**使用
-场合**列出，不是执行顺序——**什么时候轮到哪一条由控制面的阶段机决定**，本文件只说那个
-场合下该怎么做。阶段字母保留是为了与产物目录和历史记录对照。
+本技能负责「优化 → 回灌 → 复测」中的编译安装与生效验证。以下按使用场合列出操作方法；阶段顺序、候选选择和回退去向由 `kernel/agent.md` 组织。
 
-1. **候选准入时**：候选算子源码在 CANN ops-* 仓且用户未提供路径时，经用户确认成本后可自动克隆与 `ASCEND_HOME_PATH` 版本配套的分支——**先读本机 CANN 版本再定分支**（用 `scripts/resolve_cann_version.py --remote` 一键完成版本读取与分支匹配，模糊匹配时须用户确认；禁用 master）；repo url、分支、commit 记入 `tuning_artifacts/<op>/scope.json`。克隆失败或用户不同意时，该候选只出建议不修改，换下一个候选由控制面决定。
+1. **候选准入时**：选中的 CANN ops-* 算子缺源码时，读取本次获取源码的授权，按配套版本获取；已授权不重复确认。**先读本机 CANN 版本再定分支**（`scripts/resolve_cann_version.py --remote` 可读取版本并匹配分支；禁用 master），模糊匹配时报告缺口；repo url、分支、commit 记入 `tuning_artifacts/<op>/scope.json`。获取失败时留证据，由角色决定换候选或报告阻塞。
 2. **每轮 diff 之后**：每轮 diff 后的重编译走本 skill 对应链路；vllm 链路增量重编实测约 40s。
 3. **回灌时**：改动前回显 diff 并完整落盘；编译/安装命令与输出、生效验证结果写入 `e2e_artifacts/<operator>/redeploy.log`。
-4. **交回复测前**：重启服务后按 `vllm-operator-e2e-test` Step 2–5 执行单算子精度门禁与 E2E golden/perf 复验——**同口径**（同 seed / 同 prompt / 同参数），baseline 侧与 optimized 侧的服务启动环境差异仅限本 skill 安装的算子产物。
+4. **交回复测前**：按 `vllm-operator-e2e-test` 核验实际加载并执行集成后的单算子精度/性能验证；随后由 `kernel/agent.md` 组织模型重启与整网复验，分别使用 `vllm-model-service`、`aisbench-model-benchmark`。两侧保持**同口径**（同 seed / 同 prompt / 同参数），服务环境差异仅限本轮明确记录的算子产物。
 5. **回退**：vllm 链路 `git checkout -- <文件>` 后重编（产物就地恢复）；CANN 隔离安装删 `--install-path` 目录即可；CANN 全局安装删 `vendors/<vendor>_<lib>` 目录并恢复 `config.ini` 备份。回退后必须复跑验证回到基线水平。
 
 ## 关键纪律
