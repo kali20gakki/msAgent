@@ -61,7 +61,7 @@ PYTHON_PLACEHOLDER = "{python}"
 # framework 槽位在 DOMAIN_SLOT_NAMES 词表内、链位未开——注册它会被具名拒绝，
 # 开链位须用户点名（接入指南照录）。SWEEP 占位不建（裁 A）。KERNEL 不是域链
 # 成员（它是入口/出口点、不随链位开关走），不在本元组内，恒可注册。
-SLOT_CHAIN_ORDER = ("serving", "quant", "hyperparam")
+SLOT_CHAIN_ORDER = ("kernel", "serving", "quant", "hyperparam")
 
 # 域类型缺省租约上限（契约 §3 预算账本第 3 层「域类型上限」；秒）
 DEFAULT_LEASE_WINDOW_S = 14400
@@ -99,9 +99,9 @@ class DomainEntry:
 class DomainRegistry:
     """登记表装配出的注册面（跳过名单外的已接入槽位全部在场）。
 
-    ``slots_in_order``：按链位序（serving→quant→hyperparam）排好的在场
-    域槽位——相位机按它缺省依次调（「按序缺省调」）。kernel 不在链序内
-    （入口/出口点），经 ``entry_for`` 直取。空＝无域＝老 run 退化形。
+    ``slots_in_order``：按链位序（kernel→serving→quant→hyperparam）排好的
+    在场槽位——相位机按它缺省依次调（「按序缺省调」；kernel 在链首位，
+    11-19 收归）。空＝无域＝老 run 退化形。
     """
 
     entries: dict[str, DomainEntry]

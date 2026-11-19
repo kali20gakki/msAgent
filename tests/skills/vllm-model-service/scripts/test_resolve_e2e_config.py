@@ -22,7 +22,7 @@ sys.path.insert(
         / "common"
         / "skills"
         / "tuner"
-        / "vllm-operator-e2e-test"
+        / "vllm-model-service"
         / "scripts"
     ),
 )

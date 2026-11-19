@@ -12,9 +12,7 @@ __all__ = [
     "DOMAIN_PHASES",
     "DOMAIN_QUANT",
     "DOMAIN_SERVING",
-    "KERNEL",
     "KERNEL_SLOT_KEY",
-    "KERNEL_INNERS",
     "OUTER_ONLY_PHASES",
     "OUTER_PHASES",
     "OUTER_TRANSITIONS",
@@ -42,15 +40,15 @@ INIT = "INIT"
 PREFLIGHT = "PREFLIGHT"
 BASELINE = "BASELINE"
 PROFILE = "PROFILE"
-# KERNEL 外部 agent 全程驻留此相位，按一次 result 决定收口、域接手或再调起。
-E_PRIME_REPROFILE = "E_PRIME_REPROFILE"
+# kernel 相位（11-19 收归域链：与域 agent 语义相同——租借型自足单元，
+# 全程驻留本相位、按一次 result 决定收口/域接手/reloop；链首位成员）。
+DOMAIN_KERNEL = "DOMAIN_KERNEL"
 # 域相位（SB2 域相位化三裁①：每个外部接入 agent＝顶层相位机的独立成员）。
-# 无插件注册＝这些相位零流量＝老 run 逐字节同行为（退化形 PRELUDE→KERNEL）。
+# 无插件注册＝这些相位零流量＝老 run 逐字节同行为（退化形 PRELUDE→链尽收口）。
 DOMAIN_SERVING = "DOMAIN_SERVING"
 DOMAIN_QUANT = "DOMAIN_QUANT"
-# HYPERPARAM 链位开放（S4a-7，1112 档 §8.2 修订 v8 原案：槽位集含 HYPERPARAM、
-# v1.2 §0.2 域序 SERVING→QUANT→HYPERPARAM→KERNEL 末槽位）。驱动机制（域相位
-# 链）SB2 已全 slot 无关，开链位是纯机械面——零执行体（无注册件＝零流量）。
+# HYPERPARAM 链位开放（S4a-7）。11-19 收归域链后链序＝KERNEL→SERVING→
+# QUANT→HYPERPARAM（kernel 进链首位——它的入口/出口点身份随收归退役）。
 DOMAIN_HYPERPARAM = "DOMAIN_HYPERPARAM"
 CLOSE = "CLOSE"
 BLOCKED = "BLOCKED"
@@ -60,7 +58,7 @@ PHASES: tuple[str, ...] = (
     PREFLIGHT,
     BASELINE,
     PROFILE,
-    E_PRIME_REPROFILE,
+    DOMAIN_KERNEL,
     DOMAIN_SERVING,
     DOMAIN_QUANT,
     DOMAIN_HYPERPARAM,
@@ -68,11 +66,10 @@ PHASES: tuple[str, ...] = (
     BLOCKED,
 )
 
-# v1 链位开放的槽位→相位映射（用户三裁②链「PRELUDE→KERNEL/SERVING/QUANT」
-# 按序缺省调；HYPERPARAM 随 S4a-7 开放）。framework 槽位在域槽位词表内、
-# 链位未开（注册它会被注册件校验具名拒绝）；开链位须用户点名。注册清单
-# 装载面（domains.registry）按本映射解析链序——两处词表由契约测试对账。
+# 链位开放的槽位→相位映射（11-19 收归：kernel 进链首位——链序
+# KERNEL→SERVING→QUANT→HYPERPARAM；两处词表由契约测试对账。
 DOMAIN_PHASE_NAMES: dict[str, str] = {
+    "kernel": DOMAIN_KERNEL,
     "serving": DOMAIN_SERVING,
     "quant": DOMAIN_QUANT,
     "hyperparam": DOMAIN_HYPERPARAM,
@@ -110,24 +107,23 @@ def is_domain_phase(phase: str) -> bool:
 # ---------------------------------------------------------------- 双层词表（S4a-1）
 
 # 外层相位从现役相位表投影；域相位、CLOSE 和 BLOCKED 没有内层。
+# 11-19 收归域链：外层 KERNEL 退役（kernel 相位与域相位同为外层直驻成员）。
 PRELUDE = "PRELUDE"
-KERNEL = "KERNEL"
 
 # PRELUDE 内层（run 级一次：INIT/PREFLIGHT/BASELINE/PROFILE；出口＝profile 完成、
 # 原始画像产物在场；此后不再回 PRELUDE）
 PRELUDE_INNERS: tuple[str, ...] = (INIT, PREFLIGHT, BASELINE, PROFILE)
-# KERNEL 的唯一内层相位
-KERNEL_INNERS: tuple[str, ...] = (E_PRIME_REPROFILE,)
-# 外层直驻相位：域相位（一个槽位＝一个外层成员，11-11 域相位化三裁①）＋
+# 外层直驻相位：域相位（kernel 与三个域槽——11-19 收归后四成员）＋
 # CLOSE（终态）＋BLOCKED（停车态）——无内层可言
 OUTER_ONLY_PHASES: tuple[str, ...] = (
+    DOMAIN_KERNEL,
     DOMAIN_SERVING,
     DOMAIN_QUANT,
     DOMAIN_HYPERPARAM,
     CLOSE,
     BLOCKED,
 )
-OUTER_PHASES: tuple[str, ...] = (PRELUDE, KERNEL, *OUTER_ONLY_PHASES)
+OUTER_PHASES: tuple[str, ...] = (PRELUDE, *OUTER_ONLY_PHASES)
 
 # 相位→分层分解（纯查表、盘面可判定）。S4a-5 迁移 v1 在 state/migration.py
 # **冻结一份同款映射**——迁移是盘面历史的改写器，S4b 换内层词表后本活表
@@ -135,13 +131,12 @@ OUTER_PHASES: tuple[str, ...] = (PRELUDE, KERNEL, *OUTER_ONLY_PHASES)
 # 契约钉对账（hotspots 同纪律）。
 _PHASE_LAYERS: dict[str, tuple[str, str | None]] = {
     **{name: (PRELUDE, name) for name in PRELUDE_INNERS},
-    **{name: (KERNEL, name) for name in KERNEL_INNERS},
     **{name: (name, None) for name in OUTER_ONLY_PHASES},
 }
 
 
 def outer_of(phase: str) -> str:
-    """入：``phase`` 相位名（全名）。出：其外层（PRELUDE／KERNEL／域相位／
+    """入：``phase`` 相位名（全名）。出：其外层（PRELUDE／域相位〔含 kernel〕／
     CLOSE／BLOCKED）——词表外名字 :class:`KeyError`（fail-loud，与
     :func:`domain_phase_name` 同纪律：静默降级＝操作者以为接上了）。
 
@@ -163,8 +158,8 @@ PHASE_LETTERS: dict[str, str] = {
     PREFLIGHT: "B",
     BASELINE: "C+D",
     PROFILE: "E",
-    # E′：KERNEL 唯一内层相位
-    E_PRIME_REPROFILE: "E′",
+    # DK：kernel 收归域链（原 E′；旧 run 历史里的 E′ 字样由读方按字面解读）
+    DOMAIN_KERNEL: "DK",
     DOMAIN_SERVING: "DS",
     DOMAIN_QUANT: "DQ",
     DOMAIN_HYPERPARAM: "DH",
@@ -184,15 +179,15 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     PREFLIGHT: frozenset({BASELINE, CLOSE, BLOCKED}),
     # 自环：卡被抢占时换卡重拉
     BASELINE: frozenset({PROFILE, BASELINE, CLOSE, BLOCKED}),
-    # 自环：交付件缺失时同口径重采。profile 完成＝PRELUDE 出口→KERNEL E′
+    # 自环：交付件缺失时同口径重采。profile 完成＝PRELUDE 出口→kernel 相位
     # 入口重测（首入时画像刚完成、门直接放行）
-    PROFILE: frozenset({E_PRIME_REPROFILE, PROFILE, CLOSE, BLOCKED}),
-    # E′：外部 kernel agent 全程驻留（entry/drive/exit 三件边界面）——恰一次
-    # result 直接判出 close／域接手／reloop（自环＝三闸全开再独立调一次
-    # agent，宏周期回边同理；单元内环自维护 Best，脊柱不 redeploy/rollback）
-    E_PRIME_REPROFILE: frozenset(
+    PROFILE: frozenset({DOMAIN_KERNEL, PROFILE, CLOSE, BLOCKED}),
+    # kernel 相位（11-19 收归域链：链首位成员）：恰一次 result 直接判出
+    # close／域接手／reloop（自环＝三闸全开再独立调一次 agent；单元内环
+    # 自维护 Best，脊柱不 redeploy/rollback）
+    DOMAIN_KERNEL: frozenset(
         {
-            E_PRIME_REPROFILE,
+            DOMAIN_KERNEL,
             DOMAIN_SERVING,
             DOMAIN_QUANT,
             DOMAIN_HYPERPARAM,
@@ -201,13 +196,13 @@ TRANSITIONS: dict[str, frozenset[str]] = {
         }
     ),
     # 域相位：switch_domain→链内下一域（链序 serving→quant→hyperparam，前向
-    # 不回跳）；reloop_self→E′＝宏周期回边（macro_cycle+1，域改动在场、
+    # 不回跳）；reloop_self→DOMAIN_KERNEL＝宏周期回边（macro_cycle+1，域改动在场、
     # 入口重画像）；CLOSE＝accept_exit 或域链尽三闸关门
-    DOMAIN_SERVING: frozenset({DOMAIN_QUANT, DOMAIN_HYPERPARAM, E_PRIME_REPROFILE, CLOSE, BLOCKED}),
+    DOMAIN_SERVING: frozenset({DOMAIN_QUANT, DOMAIN_HYPERPARAM, DOMAIN_KERNEL, CLOSE, BLOCKED}),
     # 链中域：链内还有下一域（hyperparam 未注册时域机不会选它，表边只管合法）
-    DOMAIN_QUANT: frozenset({DOMAIN_HYPERPARAM, E_PRIME_REPROFILE, CLOSE, BLOCKED}),
+    DOMAIN_QUANT: frozenset({DOMAIN_HYPERPARAM, DOMAIN_KERNEL, CLOSE, BLOCKED}),
     # 链末域：reloop 回 kernel 重画像或收口
-    DOMAIN_HYPERPARAM: frozenset({E_PRIME_REPROFILE, CLOSE, BLOCKED}),
+    DOMAIN_HYPERPARAM: frozenset({DOMAIN_KERNEL, CLOSE, BLOCKED}),
     CLOSE: frozenset(),  # 终态
     # 解除后回到被阻塞阶段——目标由 blocked_from 决定，故允许回到任意流程阶段
     BLOCKED: frozenset(set(PHASES) - {BLOCKED}),
@@ -250,10 +245,10 @@ class ExitReason:
     PROFILE_READY = "profile_ready"
     RECOLLECT = "recollect"
     DOMAIN_HANDOFF = "domain_handoff"
-    # 域轮毕、链内还有下一域 → switch_domain（前向不回跳，链序 serving→quant）
+    # 域轮毕、链内还有下一域 → switch_domain（前向不回跳，链序 kernel→serving→quant）
     SWITCH_DOMAIN = "switch_domain"
     # 域链毕、三闸开着（预算够/衰减门槛值/轮数未顶）→ reloop_self＝宏周期
-    # reloop（macro_cycle+1、回 E′ 入口重画像、prior_state 带回）
+    # reloop（macro_cycle+1、回 kernel 相位入口重画像、prior_state 带回）
     RELOOP_SELF = "reloop_self"
     KEEP_CONTINUE = "keep_continue"
     # 终止类（镜像为 stop_reason）
@@ -372,14 +367,14 @@ class PhaseState:
     blocked_reason: str | None = None
     blocked_detail: dict[str, Any] = field(default_factory=dict)
     stop_reason: str | None = None
-    # 宏周期号（SB2 域相位化）：PRELUDE→KERNEL→域链（serving→quant）走完算
-    # 一个宏周期；reloop_self 时 +1、回 PROFILE 周期起步重归因。老 run 无此
+    # 宏周期号（SB2 域相位化）：PRELUDE→kernel→域链走完算
+    # 一个宏周期；reloop_self 时 +1、回 kernel 相位起步重归因。老 run 无此
     # 字段＝0，零行为变化（无域注册时永不递增）。
     macro_cycle: int = 0
-    # 外层槽位轮（KERNEL 槽位化）：外层轮号＝槽位调用数——进域／换域／
-    # reloop 回 kernel 各计一次；KERNEL 内部候选弧边（宏循环与换候选）不计
+    # 外层槽位轮：外层轮号＝槽位调用数——进域（含 kernel）／换域／
+    # reloop 回 kernel 各计一次；单元内部边（宏循环与换候选）不计
     # 外层轮（候选弧账本由 ``round_no`` 承载、驱动 round-N/ 盘面与内闸）。
-    # 首入 KERNEL＝第 1 轮（初值即首次槽位调用）。槽位级外闸读本值；老 run
+    # 首入链＝第 1 轮（初值即首次槽位调用）。槽位级外闸读本值；老 run
     # 无此字段＝1，零行为变化。
     slot_round: int = 1
 

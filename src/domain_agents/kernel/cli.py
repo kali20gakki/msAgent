@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .artifacts import inspect_output, pack
+from .checkpoints import complete_round, track_source
 from .context import KernelContext
 from .contracts import ContractError
 from .delivery import deliver, negative_result
@@ -17,22 +18,28 @@ from .testing import prepare, self_test
 
 
 
-def _claimed_latency(args) -> dict | None:
-    """出：``--claimed-latency`` 解析出的对象；旗标缺席＝None。
+def _json_arg(args, name: str) -> dict | None:
+    """出：该旗标解析出的对象；旗标缺席＝None。
 
     坏 JSON 当场抛（ContractError 由调用层统一转非零退出）——交卷面的数
     读不出就不该静默丢掉，那正是「测了却没人知道」的来源。
     """
-    raw = getattr(args, "claimed_latency", None)
+    raw = getattr(args, name, None)
     if raw is None:
         return None
+    flag = "--" + name.replace("_", "-")
     try:
         value = json.loads(raw)
     except ValueError as exc:
-        raise ContractError(f"--claimed-latency 不是合法 JSON：{exc}") from exc
+        raise ContractError(f"{flag} 不是合法 JSON：{exc}") from exc
     if not isinstance(value, dict):
-        raise ContractError("--claimed-latency 应为 JSON 对象（轴→读数）")
+        raise ContractError(f"{flag} 应为 JSON 对象")
     return value
+
+
+def _claimed_latency(args) -> dict | None:
+    """出：``--claimed-latency`` 解析出的对象（薄包装，见 :func:`_json_arg`）。"""
+    return _json_arg(args, "claimed_latency")
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -43,6 +50,13 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("validate-input")
     sub.add_parser("validate-output")
     sub.add_parser("render-prompt")
+    p = sub.add_parser("track-source", help="Enroll an isolated source/build directory before editing")
+    p.add_argument("--source-dir", required=True, help="Existing dedicated directory in the kernel workspace")
+    p = sub.add_parser("checkpoint", help="Publish a completed baseline or optimization round")
+    p.add_argument("--round", type=int, required=True)
+    p.add_argument("--decision", choices=["baseline", "keep", "rollback"], required=True)
+    p.add_argument("--summary", required=True, help="Outcome, selected best and next step")
+    p.add_argument("--evidence", required=True, help="Completed measurement/decision file relative to evidence_dir")
     p = sub.add_parser("restore")
     p.add_argument("--context", required=True)
     p.add_argument("--label")
@@ -80,6 +94,11 @@ def main(argv: list[str] | None = None) -> int:
     # 真测出来的数字连带整卷一起被拒——真机 115 实锤）
     p.add_argument("--claimed-latency", metavar="JSON",
                    help='延迟声明 JSON，如 \'{"ttft_ms": 101.3, "tpot_ms": 10.9}\'')
+    # 轮级延迟（label → 两轴毫秒读数）：自己跑 E2E pair 的代理用它交逐轮账，
+    # 降幅由 baseline 轮同轴读数自动折算
+    p.add_argument("--round-latency", metavar="JSON",
+                   help='逐轮延迟 JSON，如 \'{"baseline": {"ttft_ms": 110.2},'
+                        ' "candidate-001": {"ttft_ms": 101.3}}\'')
     p = sub.add_parser("negative-result")
     p.add_argument("--status", choices=["needs_input", "failed", "exhausted"], required=True)
     p.add_argument("--detail", required=True)
@@ -87,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--runtime", required=True)
     p.add_argument("--budget-exhausted", action="store_true")
     p.add_argument("--claimed-latency", metavar="JSON", help="同 deliver 的同名旗标")
+    p.add_argument("--round-latency", metavar="JSON", help="同 deliver 的同名旗标")
     args = parser.parse_args(argv)
     try:
         context = KernelContext.load(args.brief, args.run_root)
@@ -102,6 +122,10 @@ def main(argv: list[str] | None = None) -> int:
                   + f"\n本地启动器解析的 run_root：{context.run_root}\nworkspace：{context.workspace}\n"
                   + "\nI/O 基于 domain_agent_io_contract.md v1.4（domain/slot 字段合并形）；domain='kernel' 即路由键。")
             return 0
+        elif args.command == "track-source":
+            output = track_source(context, args.source_dir)
+        elif args.command == "checkpoint":
+            output = complete_round(context, args.round, args.decision, args.summary, args.evidence)
         elif args.command == "prepare":
             output = prepare(context, args.context)
         elif args.command == "restore":
@@ -121,12 +145,14 @@ def main(argv: list[str] | None = None) -> int:
                              expected_delta_pct=args.expected_delta_pct, conditions=args.conditions,
                              confidence=args.confidence, status=args.status,
                              turns_used=args.turns_used, runtime=args.runtime,
-                             claimed_latency=_claimed_latency(args))
+                             claimed_latency=_claimed_latency(args),
+                             round_latency=_json_arg(args, "round_latency"))
         elif args.command == "negative-result":
             output = negative_result(context, status=args.status, detail=args.detail,
                                      turns_used=args.turns_used, runtime=args.runtime,
                                      budget_exhausted=args.budget_exhausted,
-                                     claimed_latency=_claimed_latency(args))
+                                     claimed_latency=_claimed_latency(args),
+                                     round_latency=_json_arg(args, "round_latency"))
         else:
             output = inspect_output(context)
             code = 0 if output["structurally_readable"] else 1

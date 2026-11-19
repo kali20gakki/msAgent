@@ -145,7 +145,7 @@ DEFAULT_BENCH_ARGS = {
     "num_warmups": 3,        # warmup 请求数（不计结果）
 }
 
-# E 阶段整网 profiling 采集口径（e2e-perf-benchmark.md §3.1）
+# 整网 profiling 采集口径（model-profiling-analysis/SKILL.md）
 DEFAULT_PROFILING_ARGS = {
     "window_seconds": 60,    # 采集窗口时长；推荐 30–120，>300 禁止
     "warmup_rounds": 3,      # 采集前 warmup 轮次
@@ -268,7 +268,7 @@ def _validate_profiling(profiling: dict) -> None:
     w = profiling["window_seconds"]
     if w > 300:
         print(f"[ERROR] profiling.window_seconds={w} > 300：禁止（数据量与解析时间线性膨胀，"
-              f"e2e-perf-benchmark.md §3.1）", file=sys.stderr)
+              f"model-profiling-analysis/SKILL.md）", file=sys.stderr)
         sys.exit(1)
     if w < 30:
         _warn(f"profiling.window_seconds={w} < 30：样本可能不足，推荐 30–120")

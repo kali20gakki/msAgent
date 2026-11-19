@@ -6,7 +6,7 @@
 - ``profile.collect`` 执行一次采集。压测负载持续运行期间，经服务的采集起止端点
   划定窗口，落盘 CANN 原始数据。归档位置按 ``archive_scope`` 分流：``attribution``
   （缺省）落 ``round-N/profiling/``（G 侧归因采集）；``e2e`` 落
-  ``round-N/e2e/profiling/``（Q 轮复验采集——vllm-operator-e2e-test Step 4.2 的
+  ``round-N/e2e/profiling/``（模型复验后的画像，操作见 model-profiling-analysis，
   「后」侧数据，与 G 侧同轮同负载名不同目录，混放会让 Q 轮归档覆盖 G 侧已解析
   的原始数据）。
 - ``profile.parse`` 离线解析原始数据，生成交付件。服务进程内无法解析，必须另起
@@ -40,15 +40,17 @@ from tuner.executors.base import (
     ERROR_SCRIPT,
     ERROR_TIMEOUT,
     ExecutorDeps,
+    aisbench_env,
     artifact,
     failed,
     succeeded,
 )
+from tuner.resources import http
 from tuner.tasks.model import RunnerContext, TaskResult
 
 __all__ = ["cleanup", "collect", "op_mfu", "parse", "plan", "register", "validate"]
 
-E2E_SKILL = "vllm-operator-e2e-test"
+E2E_SKILL = "aisbench-model-benchmark"
 # 交付件，缺一不可：缺了归因阶段无从读取热点。
 # **按负载类型区分**：真机实测（窗口 70s 与 200s 各验证一次）prefill 类负载
 # 只产时间线级产物（trace_view / api_statistic / task_time），不产算子级统计
@@ -184,6 +186,13 @@ DEFAULT_RAMP_UP_SEC = 20
 PRESSURE_MARGIN_SEC = 40
 WINDOW_HARD_CAP_SEC = 300
 DEFAULT_WINDOW_SEC = 60
+# /stop_profile 请求本身的等待上限。昇腾 profiler 停止即同步解析（数分钟），
+# 超时只是"还没解析完"、不是"停止失败"——超时后转入等产物目录
+# （parse_timeout_sec），产物在即成功。不要再拉这个值去覆盖解析时间，
+# 解析有自己的旋钮。
+DEFAULT_STOP_TIMEOUT_SEC = 30.0
+# stop 超时后等 profiler 解析落盘的上限（缺省 20 分钟——慢设备按量可再调）
+DEFAULT_PARSE_TIMEOUT_SEC = 1200.0
 
 # 离线解析的超时按数据量伸缩。真机实测（昇腾 910B3，Qwen2.5-Coder-0.5B）：
 # prefill 1.4 MB/卡 用 30.9 s，decode 476 MB/卡 用 503.0 s——即固定开销约 30 s、
@@ -384,6 +393,18 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     ]
     if load.get("num_prompts"):
         args += ["--num-prompts", str(load["num_prompts"])]
+    # AISBench 装在独立环境（venv/conda）时，裸 `ais_bench` 不在 PATH 上——
+    # 必须先 source 那条激活命令。真机实锤（同事机器 run
+    # …20261118031245）：PREFLIGHT 正确探到并记下了
+    # `aisbench_env_cmd: source …/aisbench-system/bin/activate`，BASELINE 的
+    # bench.perf 也传了，**只有这里漏传**，于是压测进程起来就报「命令不存在:
+    # ais_bench」立刻退出 → collect 三次都判「压测负载在采集开始前已退出」→
+    # L4 熔断，PROFILE 过不去。
+    # 这是「修一半的刀」：env_cmd 从动作参数改读 resolved 单源那次，
+    # 给 bench.perf 与 PREFLIGHT 探针都加上了，漏了压测这一处。
+    env_cmd, _ = aisbench_env(resolved, params)
+    if env_cmd:
+        args += ["--env-cmd", env_cmd]
 
     try:
         process = deps.scripts.spawn(
@@ -393,6 +414,8 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(f"压测脚本不可用：{exc}", ERROR_ENVIRONMENT)
 
     base_url = f"http://{params.get('host', '127.0.0.1')}:{port}"
+    stop_timeout = float(params.get("stop_timeout_sec", DEFAULT_STOP_TIMEOUT_SEC))
+    timed_out_stop = False
     try:
         # 等待并发达峰：首批请求触发即时编译与缓存预热，此段数据不具代表性
         time.sleep(float(params.get("ramp_up_sec", DEFAULT_RAMP_UP_SEC)))
@@ -405,17 +428,43 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
         window_started = time.monotonic()
         time.sleep(window)
-        stopped = deps.post(f"{base_url}/stop_profile")
+        # 窗口在 sleep 结束处结束——stop 之后的同步解析耗时是解析等待，
+        # 不是采集窗口（此前混进窗口，30 秒计划窗被报成 300+ 秒）。
         actual_window = time.monotonic() - window_started
-        if not 200 <= stopped < 300:
-            return failed(f"停止采集失败，服务返回 {stopped}", ERROR_SCRIPT)
+        parse_started = time.monotonic()
+        code, _failure = deps.post_detail(f"{base_url}/stop_profile", stop_timeout)
+        if code == http.POST_TIMEOUT:
+            # 昇腾 profiler 停止即同步解析，耗时数分钟——超时只是"还没解析完"，
+            # 不是"停止失败"。不重试（重复 stop 会在解析未完时撞进行中的采集）、
+            # 不判败：转入下面等原始数据目录出现，产物在即采集成功。
+            timed_out_stop = True
+        elif code == http.POST_FAILED:
+            return failed(
+                "停止采集失败：连接不可达（服务未起或已退出）——核对服务存活",
+                ERROR_SCRIPT,
+            )
+        elif not 200 <= code < 300:
+            return failed(f"停止采集失败，服务返回 {code}", ERROR_SCRIPT)
     finally:
         _terminate(process, timeout_sec=float(params.get("drain_timeout_sec", 120)))
 
+    # 解析等待与采集窗口分账：等产物目录出现。旋钮读序＝parse_timeout_sec（新）
+    # > flush_timeout_sec（既有旋钮，任务参数在用）> 缺省 1200s——stop 超时的
+    # 情形解析还在跑，缺省比旧 300s 宽（昇腾同步解析数分钟）。
+    parse_timeout = float(
+        params.get("parse_timeout_sec", params.get("flush_timeout_sec", DEFAULT_PARSE_TIMEOUT_SEC))
+    )
     produced = _wait_for_new_dirs(
-        profiler_dir, before, timeout_sec=float(params.get("flush_timeout_sec", 300))
+        profiler_dir, before, timeout_sec=parse_timeout
     )
     if not produced:
+        if timed_out_stop:
+            return failed(
+                f"停止采集超时（{stop_timeout:.0f}s）后 {parse_timeout:.0f}s 内 "
+                f"{profiler_dir} 下仍未出现原始数据目录——profiler 解析未完成或采集"
+                "没停成，核对服务日志；stop_timeout_sec/parse_timeout_sec 可调",
+                ERROR_TIMEOUT,
+            )
         return failed(f"采集结束后 {profiler_dir} 下未出现原始数据目录", ERROR_TIMEOUT)
 
     # 归档：把本次新增的 ascend_pt 目录移入 round-N/profiling/<负载>/raw/。
@@ -442,6 +491,8 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "archived": archived,
             "profiler_output_dir": str(profiler_dir),
             "window_seconds": round(actual_window, 1),
+            "parse_wait_seconds": round(time.monotonic() - parse_started, 1),
+            **({"stop_timed_out": True} if timed_out_stop else {}),
         }
     )
 
@@ -585,7 +636,7 @@ def parse(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
 
 def op_mfu(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
-    """解析目标算子 MFU（vllm-operator-e2e-test Step 4.3——复用 op-mfu-profiler 的解析逻辑）。
+    """解析目标算子 MFU（复用 op-mfu-profiler 的解析逻辑，供 tuning-evidence-report 引用）。
 
     入：``context.task.params`` 需含 ``raw_dirs``（采集归档目录列表，其下各
     ``*_ascend_pt`` 已由 ``profile.parse`` 离线解析出 ``ASCEND_PROFILER_OUTPUT``）

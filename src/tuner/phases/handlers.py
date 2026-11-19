@@ -292,8 +292,6 @@ def plan_tasks(context: PlanContext) -> list[Task]:
     入：``context`` 规划上下文。
     出：待派发的任务列表；空列表表示本阶段无可派之事，交由出口谓词判断去留。
     """
-    if context.phase == pm.E_PRIME_REPROFILE:
-        return _kernel_agent_plan(context)
     handler = _HANDLERS.get(context.phase)
     if handler is None:
         return []
@@ -497,7 +495,7 @@ def _declared_user_goal(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _profile(context: PlanContext) -> list[Task]:
-    """PROFILE / E_PRIME_REPROFILE：清理旧数据 → 计划 → 逐负载采集与解析 →
+    """PROFILE / DOMAIN_KERNEL：清理旧数据 → 计划 → 逐负载采集与解析 →
     校验（首采与 KERNEL 内重测共用同一执行链；重测由该相位谓词按新鲜度
     决定是否真的重采）。
 
@@ -772,104 +770,6 @@ def _json_or_none(path: Path) -> dict | None:
 
 
 
-def _kernel_agent_plan(context: PlanContext) -> list[Task]:
-    """KERNEL 在 E_PRIME_REPROFILE 中派发 ``domain.spawn``／``domain.collect``。
-
-    恰一发车一收账，无提案迭代（``domain_machine`` 的多提案测量/判定循环对
-    KERNEL 不适用：agent 自带租借资源自行测量/自行 keep-rollback，
-    脊柱不 redeploy/复测，只凭恰一支 result 在 close／域接手／reloop 三者间
-    路由——1112 设计档 §3.2「候选级 keep/rollback 全在单元内」）。资源生命
-    周期层（让渡/发车）与域链共用 :func:`_yield_service_task`，不是独立复刻
-    一份——这层和域插件的形态完全一样，只是契约单元的内容不一样。
-    """
-    inputs = context.inputs
-    if inputs.get("kernel_agent_result") is not None:
-        return []  # 交卷毕——出口判定节点消化，规划器无可派
-    from tuner.domains import registry as dreg
-
-    registry = dreg.builtin_registry(skip=context.store_skip_domains())
-    entry = registry.entry_for(pm.KERNEL_SLOT_KEY) if registry else None
-    if entry is None:
-        return []
-    # 尝试号单源＝冻结面推导（1＋失败收账数，Coordinator._freeze 的
-    # kernel_spawn_attempts）：每次 collect 失败烧掉当前发车，下一拍换新
-    # 尝试号重发——旧 spawn 成功行不再顶门（否则死进程反复收账直到熔断）
-    attempt = int(inputs.get("kernel_spawn_attempts") or 1)
-    if context.done_with("domain.spawn", {"spawn_attempt": attempt}):
-        return [
-            context.task(
-                "domain.collect",
-                {
-                    "slot": pm.KERNEL_SLOT_KEY,
-                    "macro_cycle": int(inputs.get("kernel_agent_macro_cycle") or 0),
-                    "round_no": int(inputs.get("kernel_agent_invocation_no") or 0),
-                    "spawn_attempt": attempt,
-                },
-                side_effects=["domain_lease"],
-            )
-        ]
-    # 网关瞬时抖动退避（B24）：上一次 collect 判定为共享网关自愈窗口内的
-    # 瞬时信号（见 executors/domain.py::_classify_exit_without_result）时，
-    # 新发车按递增退避等够时间——真错误（非此 error_class）不受影响，仍
-    # 原速进入下面的发车/熔断
-    backoff_s = context.gateway_backoff_remaining_s("domain.collect")
-    if backoff_s > 0:
-        return []
-    brief = inputs.get("kernel_agent_brief")
-    if not isinstance(brief, dict):
-        return []
-    # 租约单源＝brief 的 deadline_wall_clock_s（agent 侧自停预算也吃它），
-    # 外加 flush 让位——避免 brief 与注册件缺省两源错位（agent 按前者自停、
-    # collect 按后者收队）；run 级可支配余量在场时按余量收帽
-    from tuner.executors.domain import FLUSH_GRACE_S
-
-    deadline_s = (brief.get("process") or {}).get("deadline_wall_clock_s")
-    remaining = inputs.get("remaining_budget_s")
-    if (
-        isinstance(deadline_s, int)
-        and not isinstance(deadline_s, bool)
-        and deadline_s > 0
-    ):
-        cap = (
-            min(deadline_s, int(remaining))
-            if isinstance(remaining, (int, float))
-            and not isinstance(remaining, bool)
-            else deadline_s
-        )
-        lease_window_s = int(cap) + FLUSH_GRACE_S
-    else:
-        lease_window_s = dm.lease_window_for(
-            remaining, entry.lease_window_s_default
-        )
-    params: dict[str, Any] = {
-        "slot": pm.KERNEL_SLOT_KEY,
-        "macro_cycle": int(inputs.get("kernel_agent_macro_cycle") or 0),
-        "round_no": int(inputs.get("kernel_agent_invocation_no") or 0),
-        "invocation": list(entry.invocation),
-        "lease_window_s": lease_window_s,
-        "min_run_window_s": int(entry.min_run_window_s),
-        "spawn_attempt": attempt,
-        "brief": brief,
-    }
-    # 让渡（租借发车序列第一步）：与域链（_domain_phase）共用同一个检查
-    # 函数，不是独立复刻的一份——两边分叉过一次就真的漏过这一步
-    # （leased 切换后真机会撞服务/卡冲突）
-    yield_task = _yield_service_task(context)
-    if yield_task is not None:
-        return [yield_task]
-    grant = brief.get("resource_grant") or {}
-    nodes = grant.get("nodes") or []
-    params["grant_cards"] = list(nodes[0]["cards"]) if nodes else []
-    return [
-        context.task(
-            "domain.spawn",
-            params,
-            resources=["npu", "port"],
-            side_effects=["domain_lease"],
-        )
-    ]
-
-
 # ---------------------------------------------------------------- 域相位
 
 
@@ -878,11 +778,10 @@ def _yield_service_task(context: PlanContext) -> Task | None:
     端口，发车前先确认停毕——出：``service.stop`` 未完成时的任务，已完成
     则 None（调用方据此判断可以继续往下发车）。
 
-    域链（``_domain_phase``）与 KERNEL（``_kernel_agent_plan``）共用同一个
-    让渡检查——leased 形态下"先停自家服务再发车"是资源生命周期层的通用
-    纪律，不分槽位；此前 KERNEL 走的是另一套简化规划器、独立复刻了一份
-    不带这步的 spawn 逻辑，两份实现分叉出真 bug（leased 切换后真机会撞
-    服务/卡冲突）。
+    域轮（``_domain_phase``）各槽位共用同一个让渡检查——leased 形态下
+    "先停自家服务再发车"是资源生命周期层的通用纪律，不分槽位；此前 KERNEL
+    走的是另一套简化规划器、独立复刻了一份不带这步的 spawn 逻辑，两份
+    实现分叉出真 bug（leased 切换后真机会撞服务/卡冲突）。
     """
     if context.done("service.stop"):
         return None
@@ -894,18 +793,14 @@ def _yield_service_task(context: PlanContext) -> Task | None:
 
 
 def _domain_phase(context: PlanContext) -> list[Task]:
-    """域相位族（DOMAIN_SERVING / DOMAIN_QUANT / DOMAIN_HYPERPARAM）：按域子
-    状态派确定性任务。
+    """域相位族（DOMAIN_KERNEL 与 DOMAIN_SERVING/DOMAIN_QUANT/DOMAIN_
+    HYPERPARAM）：按域子状态派确定性任务。
 
-    分工与 op 线同构：本函数只回答「派什么」，子状态走到哪由
+    kernel 与域 agent 同走本规划器（11-19 定谳：语义相同——都是租借型自足
+    单元）。分工与 op 线同构：本函数只回答「派什么」，子状态走到哪由
     ``domain_machine`` 判定（协调器每 tick 先推一格再重新冻结——见
     ``Coordinator._advance_domain_state``）。CONTROL 不派（相位出口谓词的
-    戏）；判定停摆的格子（files 跳支、apply_unsupported）也不派——跳支迁移
-    是判定层的账，派发面不抢戏。
-
-    v1 边界：files 类提案不落实现（重建环接线前逐支记账
-    跳过）；域测量链无 env.snapshot 配对面（域弧口径锁在 brief 的
-    measurement_protocol——复测与基线同协议即同口径）。
+    戏）。
     """
     inputs = context.inputs
     state = str(inputs.get("domain_state") or "")
@@ -938,27 +833,32 @@ def _domain_phase(context: PlanContext) -> list[Task]:
                 side_effects=["domain_lease"],
             )
         ]
-    if state == dm.DOMAIN_APPLY:
-        return _domain_apply(context)
-    if state == dm.DOMAIN_MEASURE:
-        return _domain_measure(context)
-    if state == dm.DOMAIN_ADJUDICATE:
-        return _domain_restore(context)
     return []
 
 
 def _domain_spawn(context: PlanContext) -> list[Task]:
-    """SPAWN：装配 handoff_brief＋租约窗，派 domain.spawn（尝试号键控）。
+    """SPAWN：装配 brief＋租约窗，派 domain.spawn（尝试号键控）。
 
-    本尝试号已有成功行即不派（收账归 COLLECT）；失败行不挡重派——熔断器
-    （同动作同轮三败）是失败的重出口。装配 fail-closed：单源缺关键面时
-    **派一个必被验账器拒的任务**而非抛异常——planner 异常会炸 tick
-    （``plan_tasks`` 裸调无兜底），装配错误随任务行落账、熔断三轮带因
-    停车，比进程崩溃与静默 stalled 都诚实。
+    kernel 与域槽同走本规划器（11-19 定谳）。本尝试号已有成功行即不派
+    （收账归 COLLECT）；失败行不挡重派——熔断器（同动作同轮三败）是失败
+    的重出口。装配 fail-closed：单源缺关键面时**派一个必被验账器拒的任务**
+    而非抛异常——planner 异常会炸 tick（``plan_tasks`` 裸调无兜底），装配
+    错误随任务行落账、熔断三轮带因停车，比进程崩溃与静默 stalled 都诚实。
+
+    租约两口径照录（kernel 按 brief 的 ``deadline_wall_clock_s``＋flush
+    让位并按可支配余量收帽；域按 ``lease_window_for``——域 brief 的
+    deadline 本就是从租约来的，先租后 brief 的装配序换不得）：统一口径候
+    真机后另裁。
     """
     inputs = context.inputs
     attempt = int(inputs.get("spawn_attempts") or 1)
     if context.done_with("domain.spawn", {"spawn_attempt": attempt}):
+        return []
+    # 网关瞬时抖动退避（B24）：上一次 collect 判定为共享网关自愈窗口内的
+    # 瞬时信号时，新发车按递增退避等够时间——真错误（非此 error_class）
+    # 不受影响，仍原速进入下面的发车/熔断
+    backoff_s = context.gateway_backoff_remaining_s("domain.collect")
+    if backoff_s > 0:
         return []
     from tuner.domains import registry as dreg
 
@@ -969,20 +869,45 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
     entry = registry.entry_for(slot) if slot else None
     if entry is None:
         return []
-    lease_window_s = dm.lease_window_for(
-        inputs.get("remaining_budget_s"), entry.lease_window_s_default
-    )
+    from tuner.executors.domain import FLUSH_GRACE_S
+
     params: dict[str, Any] = {
         "slot": slot,
         "macro_cycle": int(inputs.get("macro_cycle") or 0),
         "round_no": int(inputs.get("slot_invocation_no") or context.round_no),
         "invocation": list(entry.invocation),
-        "lease_window_s": lease_window_s,
         "min_run_window_s": int(entry.min_run_window_s),
         "spawn_attempt": attempt,
     }
     try:
-        brief = _domain_brief(context, entry, lease_window_s)
+        if slot == pm.KERNEL_SLOT_KEY:
+            brief = _kernel_brief_at_plan(context)
+            deadline_s = (brief.get("process") or {}).get(
+                "deadline_wall_clock_s"
+            )
+            remaining = inputs.get("remaining_budget_s")
+            if (
+                isinstance(deadline_s, int)
+                and not isinstance(deadline_s, bool)
+                and deadline_s > 0
+            ):
+                cap = (
+                    min(deadline_s, int(remaining))
+                    if isinstance(remaining, (int, float))
+                    and not isinstance(remaining, bool)
+                    else deadline_s
+                )
+                lease_window_s = int(cap) + FLUSH_GRACE_S
+            else:
+                lease_window_s = dm.lease_window_for(
+                    remaining, entry.lease_window_s_default
+                )
+        else:
+            lease_window_s = dm.lease_window_for(
+                inputs.get("remaining_budget_s"), entry.lease_window_s_default
+            )
+            brief = _domain_brief(context, entry, lease_window_s)
+        params["lease_window_s"] = lease_window_s
         params["brief"] = brief
         # grant_cards 是执行器租借闸/设备注入面的参数侧；卡号坐标从装配
         # 好的 brief 取（v1.2 翻 nodes[]：resource_grant.nodes[0].cards
@@ -1151,187 +1076,100 @@ def _domain_brief(
     )
 
 
-def _domain_proposal(
-    context: PlanContext, proposal_id: str
-) -> dict[str, Any] | None:
-    """出：本域轮 result.json **路径制装载**出的该 id 提案体。
 
-    v1.2 路径制：提案体在产物件里、result.json 只带路径；装载/
-    校验/跨件唯一性与 :func:`...domains.result.load_result_proposals` 单源
-    （坏支拒收在此同样生效——拒收支不该被 apply）。缺席/坏件/拒收支＝None。
+
+def _kernel_brief_at_plan(context: PlanContext) -> dict[str, Any]:
+    """出：本次 kernel 调用的任务书（规划时物化——在场即读，不再写）。
+
+    物化时机与域统一（域＝规划时装配；kernel 此前＝进相位时由协调器写盘，
+    11-19 收归域链一并统一到规划时）。幂等＝按调用坐标
+    （macro_cycle×slot_invocation_no）落位的 ``kernel_brief.json`` 在场即
+    读它——冻结面不许重写：重试/解除停车回到同一调用时，人补的料与既有
+    brief 必须原样传下去。装配失败＝ValueError（调用方 fail-closed 同域）。
     """
     from tuner.domains import brief as dbrief
-    from tuner.domains.result import load_result_proposals
+    from tuner.domains import kernel_slot
 
     inputs = context.inputs
-    slot = str(inputs.get("slot") or "")
-    if not slot:
-        return None
-    workspace = dbrief.domain_round_dir(
-        context.store.run_dir,
-        slot,
-        int(inputs.get("macro_cycle") or 0),
-        int(inputs.get("slot_invocation_no") or context.round_no),
-    )
-    result = _json_or_none(workspace / "result.json")
-    if not isinstance(result, dict):
-        return None
-    good, _rejected = load_result_proposals(workspace, result)
-    for proposal in good:
-        if str(proposal.get("id") or "") == str(proposal_id):
-            return proposal
-    return None
-
-
-def _domain_apply(context: PlanContext) -> list[Task]:
-    """APPLY：当前支提案落进派生 resolved、真起服。
-
-    ``reuse_running=False``——在跑的服带的是上一支/基线的配置，查活复用
-    会把旧配置测成本支读数（service 执行器 False 分支＝先停后起）。
-    """
-    inputs = context.inputs
-    tag = str(inputs.get("current_proposal_id") or "")
-    kind = str((inputs.get("proposal_kinds") or {}).get(tag) or "")
-    if not tag or kind == "files" or inputs.get("apply_unsupported"):
-        return []
-    if context.done_with(
-        "service.start", {dm.APPLY_MARKER: True, "domain_proposal_id": tag}
-    ):
-        return []  # 本支起服在途/已确认——迁移归判定层
-    proposal = _domain_proposal(context, tag)
-    if proposal is None:
-        return []
-    derived = dm.apply_proposal_to_resolved(context.resolved, proposal)
-    if derived is None:
-        return []
-    return [
-        context.task(
-            "service.start",
-            {
-                "resolved": derived,
-                "reuse_running": False,
-                "health_timeout_sec": _health_timeout(context),
-                dm.APPLY_MARKER: True,
-                "domain_proposal_id": tag,
-            },
-            resources=["service", "port"],
-            side_effects=["service_lifecycle"],
-        )
-    ]
-
-
-def _domain_measure(context: PlanContext) -> list[Task]:
-    """MEASURE：当前支的同口径测量链（perf×N → aggregate → golden → compare）。
-
-    与 :func:`_e2e_validate` 同链同纪律，两处分野：**计数键＝当前支 tag 的
-    盘面件**（一轮多支共享轮号，``context.count`` 会串支——判齐面 freeze
-    已按 ``round-N/<tag>/e2e/`` 数好，此处照读）；无 env.snapshot／MFU／
-    折算／轮摘要（域弧口径锁在 brief 协议、判定归 domain_machine 自己的
-    判定账）。
-    """
-    inputs = context.inputs
-    tag = str(inputs.get("current_proposal_id") or "")
-    if not tag:
-        return []
     run_dir = context.store.run_dir
-    bench_params = {
-        "resolved": context.resolved,
-        "scope": context.round_no,
-        "measure_tag": tag,
-    }
-    target = int(inputs.get("measure_rounds_target") or 0)
-    perf_done = int(inputs.get("perf_rounds_done") or 0)
-    if perf_done < target:
-        return [
-            context.task(
-                "bench.perf",
-                {**bench_params, "repeat": perf_done + 1},
-                resources=["service"],
-            )
-        ]
-    if not context.done_with(
-        "bench.aggregate", {"scope": context.round_no, "measure_tag": tag}
+    macro_cycle = int(inputs.get("macro_cycle") or 0)
+    invocation_no = int(inputs.get("slot_invocation_no") or 1)
+    workspace = dbrief.kernel_round_dir(run_dir, macro_cycle, invocation_no)
+    brief_path = workspace / "kernel_brief.json"
+    existing = _json_or_none(brief_path)
+    if isinstance(existing, dict):
+        _announce_kernel_brief(context, brief_path, macro_cycle, invocation_no)
+        return existing
+    # 跨槽续链（单源＝coordinator 的 extras：prior_slot_artifacts/
+    # prior_slot_result_path/prior_own_*——迁移历史的坐标重建归冻结面，
+    # 规划面只消费）；同槽上一次调用的 private_state 指针按契约 §2 段语义 4
+    # 盲转（相对路径锚该次工作区）
+    prior_artifacts, prior_result_path = (
+        tuple(inputs.get("prior_slot_artifacts") or ()),
+        inputs.get("prior_slot_result_path"),
+    )
+    own_prior = inputs.get("prior_own_result")
+    if prior_result_path is None and isinstance(
+        inputs.get("prior_own_workspace"), str
     ):
-        return [
-            context.task(
-                "bench.aggregate",
-                {"scope": context.round_no, "measure_tag": tag},
-            )
-        ]
-    if inputs.get("golden_required"):
-        dataset = context.params.get("custom_dataset_path")
-        golden_done = int(inputs.get("golden_rounds_done") or 0)
-        if dataset and golden_done < dm.DOMAIN_GOLDEN_ROUNDS:
-            return [
-                context.task(
-                    "bench.golden",
-                    {
-                        **bench_params,
-                        "custom_dataset_path": dataset,
-                        "repeat": golden_done + 1,
-                    },
-                    resources=["service"],
-                )
-            ]
-        # 比对无条件派（基线侧 golden 缺席时由执行器响亮报「缺少基线预测
-        # 文件」走熔断——比静默卡在 golden 门上诚实）
-        round_scope = f"round-{context.round_no}/{tag}"
-        if not context.done_with("report.golden_compare", {"scope": round_scope}):
-            return [
-                context.task(
-                    "report.golden_compare",
-                    {
-                        "round_no": context.round_no,
-                        "scope": round_scope,
-                        "baseline": [
-                            str(run_dir / rel)
-                            for rel in _golden_indexes(run_dir, "baseline")
-                        ],
-                        "optimized": [
-                            str(run_dir / rel)
-                            for rel in _golden_indexes(run_dir, round_scope)
-                        ]
-                        or None,
-                    },
-                )
-            ]
-    return []
-
-
-def _domain_restore(context: PlanContext) -> list[Task]:
-    """ADJUDICATE：全支毕而 serve 停在非采纳面时，复原到采纳面（无采纳＝基线）。
-
-    复原是相位出口的前置（restore_needed 由判定层在收口分支算好）——
-    不复原就收口，下一个相位/宏周期起跑量的是上一支的配置。
-    """
-    inputs = context.inputs
-    if not inputs.get("restore_needed"):
-        return []
-    if context.done_with("service.start", {dm.RESTORE_MARKER: True}):
-        return []
-    resolved = context.resolved
-    adopted = dm.best_keeper_id(list(inputs.get("verdict_rows") or []))
-    if adopted:
-        proposal = _domain_proposal(context, adopted)
-        if proposal is not None:
-            derived = dm.apply_proposal_to_resolved(resolved, proposal)
-            if derived is not None:
-                resolved = derived
-        # 采纳支落不了派生面（理论不可达——测过的支都起过服）：回落基线，
-        # 判定件里的 adopted 面仍在，人工可核对
-    return [
-        context.task(
-            "service.start",
-            {
-                "resolved": resolved,
-                "reuse_running": False,
-                "health_timeout_sec": _health_timeout(context),
-                dm.RESTORE_MARKER: True,
-            },
-            resources=["service", "port"],
-            side_effects=["service_lifecycle"],
+        prior_result_path = (
+            Path(inputs["prior_own_workspace"]) / kernel_slot.KERNEL_RESULT_NAME
         )
-    ]
+    kernel_slot.materialize_kernel_brief(
+        run_dir=run_dir,
+        resolved=context.resolved or {},
+        params=context.params,
+        macro_cycle=macro_cycle,
+        invocation_no=invocation_no,
+        # 首入＝本槧位第一次调用；此后（reloop/再调起）都算 reloop 形
+        entry="first" if invocation_no <= 1 else "reloop",
+        code_id=str(
+            (_json_or_none(run_dir / "state" / "code_id.json") or {}).get(
+                "code_id"
+            )
+            or ""
+        ),
+        time_budget=inputs.get("time_budget"),
+        prior_artifacts=prior_artifacts,
+        prior_state=(
+            str(prior_result_path) if prior_result_path is not None else None
+        ),
+        prior_private_state=_anchor_prior_private_state(
+            own_prior, inputs.get("prior_own_workspace")
+        ),
+        prior_workspace=inputs.get("prior_own_workspace"),
+    )
+    brief = _json_or_none(brief_path)
+    if not isinstance(brief, dict):
+        raise ValueError(
+            f"kernel brief 物化后读不出（{brief_path}）"
+            "——盘面异常，核工作区"
+        )
+    _announce_kernel_brief(context, brief_path, macro_cycle, invocation_no)
+    return brief
+
+
+def _announce_kernel_brief(
+    context: PlanContext, path: Path, macro_cycle: int, invocation_no: int
+) -> None:
+    """给监控恢复本次工作区入口，续跑读取原 brief 时沿用已有事件。"""
+    rel = path.relative_to(context.store.run_dir).as_posix()
+    if any(
+        event["payload"].get("path") == rel
+        for event in context.store.events(event_type="kernel_brief_materialized")
+    ):
+        return
+    context.store.append_event(
+        "kernel_brief_materialized",
+        {
+            "path": rel,
+            "entry": "first" if invocation_no == 1 else "reloop",
+            "macro_cycle": macro_cycle,
+            "invocation_no": invocation_no,
+        },
+        phase=context.phase,
+        round_no=context.round_no,
+    )
 
 
 _HANDLERS = {
@@ -1339,6 +1177,8 @@ _HANDLERS = {
     pm.PREFLIGHT: _preflight,
     pm.BASELINE: _baseline,
     pm.PROFILE: _profile,
+    # kernel 相位同走域规划器（11-19 收归域链——此前 _kernel_agent_plan 短路）
+    pm.DOMAIN_KERNEL: _domain_phase,
     pm.CLOSE: _close,
     pm.DOMAIN_SERVING: _domain_phase,
     pm.DOMAIN_QUANT: _domain_phase,

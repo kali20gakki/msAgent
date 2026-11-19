@@ -468,7 +468,7 @@ def _parse_skip_domains(raw: str | None) -> tuple[str, ...]:
     """入：``--skip-domains`` 原始值（逗号分隔；缺省空）。出：核验后的名单元组。
 
     名字不在已接入登记表内＝用法错误（exit 2）——不带着错误名单跑；
-    kernel 不可跳过（主流程入口/出口点，不是可选阶段）。
+    kernel 不可跳过（链首位必备成员——11-19 收归域链后它进链也仍是必备入口）。
 
     退出码走 ``SystemExit(2)`` ＋消息自打：``SystemExit("字符串")`` 的 Python
     语义是「打印消息、退出码 1」，与「2＝参数错误」的 CLI 契约不符（外部
@@ -489,7 +489,7 @@ def _parse_skip_domains(raw: str | None) -> tuple[str, ...]:
             raise SystemExit(2)
         if name == "kernel":
             console.print_error(
-                "tuner: kernel 不可跳过——它是主流程的入口/出口点，不是可选域"
+                "tuner: kernel 不可跳过——它是域链首位的必备成员，不是可选域"
             )
             raise SystemExit(2)
         if name not in names:
@@ -726,7 +726,10 @@ def _status(args: argparse.Namespace) -> int:
             console.print_error(f"{run_dir} 下没有 run 记录")
             return 1
         if args.as_json:
-            console.print(json.dumps(payload, ensure_ascii=False, indent=2))
+            # 机读出口走裸 print：rich 按终端宽度折行，长值（如停泊文案）会
+            # 被折进 JSON 字符串里，消费方当场解析失败（同 _stop/_events 口径）
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+
             return 0
         _print_status(payload, store)
         return 0
@@ -745,12 +748,14 @@ def status_payload(store: StateStore) -> dict[str, Any] | None:
     run = store.get_run()
     if run is None:
         return None
+    stop_reason = run.get("stop_reason")
     return {
         "run_id": run["run_id"],
         "model": run.get("model"),
         "phase": run.get("current_phase"),
         "round_no": run.get("round_no"),
-        "stop_reason": run.get("stop_reason"),
+        "stop_reason": stop_reason,
+        "stop_detail": _stop_detail(store, stop_reason),
         "tasks": {
             state: len(store.tasks_by_state(state))
             for state in (
@@ -768,6 +773,26 @@ def status_payload(store: StateStore) -> dict[str, Any] | None:
     }
 
 
+def _stop_detail(store: StateStore, stop_reason: str | None) -> str | None:
+    """入：``store`` 控制态、``stop_reason`` run 行登记的停止原因。
+    出：同因的最近一条 ``run_stopped`` 事件 detail；无账＝None。
+
+    停泊文案（算子 agent 中断的人话块、熔断账、门禁判据）此前只落事件件与
+    run 进程控制台——人隔一阵回来处置时控制台早没了，status 不带它就只剩
+    一个「blocked」，要知道 agent 完成到第几轮、现场在哪、续跑从哪接只能
+    grep 事件件。解除后 run 行 stop_reason 翻 None，旧账不再回显（同因匹配
+    另防「先 blocked 后 closed」这类多次停止回显上一次的文案）。
+    """
+    if not stop_reason:
+        return None
+    detail = None
+    for row in store.events(event_type="run_stopped"):
+        payload = row.get("payload") or {}
+        if payload.get("reason") == stop_reason:
+            detail = payload.get("detail")
+    return str(detail) if detail else None
+
+
 def _print_status(payload: dict[str, Any], store: StateStore) -> None:
     """入：``payload`` 状态摘要、``store`` 控制态。出：无（按人读格式打印）。"""
     console.print(f"run：{payload['run_id']}（模型 {payload['model'] or '未记录'}）")
@@ -777,6 +802,8 @@ def _print_status(payload: dict[str, Any], store: StateStore) -> None:
             f"停止原因：{payload['stop_reason']}"
             f"（{STOP_REASON_TEXT.get(payload['stop_reason'], '')}）"
         )
+        if payload.get("stop_detail"):
+            console.print(payload["stop_detail"])
     tasks = payload["tasks"]
     console.print(
         "任务："
@@ -849,7 +876,16 @@ def _stop(args: argparse.Namespace) -> int:
     run = _read_run(run_dir)
     if run is None:
         return 1
+    from tuner.kernel_stop import stop_kernel_attempts
+
     if not process.run_process_alive(run_dir):
+        reports = stop_kernel_attempts(run_dir, source="tuner stop", grace=args.grace)
+        if reports:
+            if args.as_json:
+                print(json.dumps({"terminated": True, "kernel_exits": reports}, ensure_ascii=False))
+            else:
+                console.print_success("已停止该 run 遗留的算子优化进程")
+            return 0
         reason = run.get("stop_reason") or "无停止记录"
         if args.as_json:
             print(
@@ -865,6 +901,7 @@ def _stop(args: argparse.Namespace) -> int:
         return 1
     pid = process.read_pid(run_dir) or 0
     stopped = process.terminate_run(run_dir, grace_seconds=args.grace)
+    reports = stop_kernel_attempts(run_dir, source="tuner stop", grace=args.grace) if stopped else []
     if args.as_json:
         print(
             json.dumps(
@@ -872,6 +909,7 @@ def _stop(args: argparse.Namespace) -> int:
                     "terminated": bool(stopped),
                     "pid": pid,
                     "grace_seconds": args.grace,
+                    **({"kernel_exits": reports} if reports else {}),
                 },
                 ensure_ascii=False,
             )
@@ -1129,6 +1167,7 @@ def _follow(args: argparse.Namespace) -> int:
                 except subprocess.TimeoutExpired:
                     child.kill()
     except KeyboardInterrupt:
+        stopping = True
         if child is not None and child.poll() is None:
             child.send_signal(signal.SIGTERM)
             try:
@@ -1141,6 +1180,10 @@ def _follow(args: argparse.Namespace) -> int:
             child.kill()
     if child is not None:
         code = child.wait()
+        if stopping:
+            from tuner.kernel_stop import stop_kernel_attempts
+
+            stop_kernel_attempts(run_dir, source="tuner follow Ctrl+C")
         if code:
             console.print_error(f"tuner run 退出码 {code}，详细日志：{log_path}")
         return code

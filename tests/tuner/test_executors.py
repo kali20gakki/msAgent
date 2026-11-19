@@ -345,7 +345,7 @@ def test_default_roots_follow_msagent_order(tmp_path, monkeypatch):
 def test_real_tuner_scripts_are_locatable():
     """仓库内的 e2e 脚本可被定位——这是执行器在开发环境可直接跑通的前提。"""
     runner = ScriptRunner()
-    path = runner.locate("vllm-operator-e2e-test", "resolve_e2e_config.py")
+    path = runner.locate("vllm-model-service", "resolve_e2e_config.py")
     assert path.is_file()
 
 
@@ -1336,6 +1336,112 @@ def test_profile_collect_follows_start_stop_sequence(tmp_path):
     assert result.metrics["raw_dir"].endswith("raw")
     assert "decode_128" in result.metrics["raw_dir"]
     assert result.metrics["archived"] == ["run_rank0_ascend_pt"]
+
+
+def test_profile_collect_passes_the_aisbench_env_cmd(tmp_path):
+    """压测命令必须带 ``--env-cmd``——AISBench 装在独立环境时它是起得来的前提。
+
+    真机实锤（同事机器 run …20261118031245）：PREFLIGHT 正确探到并记下了
+    ``aisbench_env_cmd: source …/aisbench-system/bin/activate``，BASELINE 的
+    bench.perf 也传了，**只有 profile.collect 的压测漏传**——于是压测进程起来
+    就报「命令不存在: ais_bench」立刻退出，collect 连判三次「压测负载在采集
+    开始前已退出」，L4 熔断、PROFILE 过不去。盘上证据：
+    round-1/profiling/decode_128/collect.log 三条同样的 `[ERROR] 命令不存在`。
+    """
+    from tuner.executors import profiling
+
+    profiler_dir = tmp_path / "prof"
+    profiler_dir.mkdir()
+
+    def _post(url: str, timeout: float) -> int:
+        if url.endswith("/stop_profile"):
+            (profiler_dir / "run_rank0_ascend_pt").mkdir(exist_ok=True)
+        return 200
+
+    scripts = FakeScripts()
+    resolved = {
+        **RESOLVED,
+        "aisbench_args": {
+            **(RESOLVED.get("aisbench_args") or {}),
+            "env_cmd": "source /opt/aisbench-system/bin/activate",
+        },
+    }
+    result = profiling.collect(
+        make_context(
+            "profile.collect",
+            {
+                "resolved": resolved,
+                "port": 8000,
+                "profiler_dir": str(profiler_dir),
+                "ramp_up_sec": 0,
+                "load": {
+                    "name": "decode_128",
+                    "input_len": 128,
+                    "output_len": 128,
+                    "window_seconds": 0,
+                    "pressure_time": 1,
+                },
+            },
+        ),
+        make_deps(tmp_path, scripts, http_post=_post),
+    )
+    assert result.ok, result.error
+    spawned = [a for script, a in scripts.spawned if script == "gen_aisbench_cmd.py"]
+    assert spawned, "压测脚本未被调起"
+    args = spawned[0]
+    assert "--env-cmd" in args
+    assert args[args.index("--env-cmd") + 1] == "source /opt/aisbench-system/bin/activate"
+
+    # 未配置 env_cmd 的环境（AISBench 在 PATH 上）不该凭空加空旗标
+    scripts2 = FakeScripts()
+    profiler_dir2 = tmp_path / "prof2"
+    profiler_dir2.mkdir()
+
+    def _post2(url: str, timeout: float) -> int:
+        if url.endswith("/stop_profile"):
+            (profiler_dir2 / "run_rank0_ascend_pt").mkdir(exist_ok=True)
+        return 200
+
+    profiling.collect(
+        make_context(
+            "profile.collect",
+            {
+                "resolved": RESOLVED,
+                "port": 8000,
+                "profiler_dir": str(profiler_dir2),
+                "ramp_up_sec": 0,
+                "load": {"name": "d", "input_len": 1, "output_len": 1,
+                         "window_seconds": 0, "pressure_time": 1},
+            },
+        ),
+        make_deps(tmp_path, scripts2, http_post=_post2),
+    )
+    bare = [a for script, a in scripts2.spawned if script == "gen_aisbench_cmd.py"][0]
+    assert "--env-cmd" not in bare
+
+
+def test_every_aisbench_call_site_passes_the_env_cmd():
+    """**所有** gen_aisbench_cmd.py 调用点都必须经单源解析器带上 env_cmd。
+
+    这条腿存在的理由就是本次这个 bug：env_cmd 改从 resolved 单源读那一刀，
+    给 bench.perf 与 PREFLIGHT 探针都加上了、漏了压测这一处，而当时
+    **env_cmd 在测试里零覆盖**，所以「修一半」没人发现，直到真机上
+    PROFILE 过不去。按调用点逐一对账，将来加第三处漏传会在这里红。
+    """
+    import inspect
+
+    from tuner.executors import benchmark, profiling
+
+    for module in (benchmark, profiling):
+        source = inspect.getsource(module)
+        assert "gen_aisbench_cmd.py" in source, f"{module.__name__} 调用点变了，核对本腿"
+        assert "aisbench_env(" in source, (
+            f"{module.__name__} 调起 AISBench 却没走 aisbench_env 单源解析器"
+        )
+        assert "--env-cmd" in source, (
+            f"{module.__name__} 调起 AISBench 却没传 --env-cmd——"
+            "AISBench 装在独立环境时压测必然起不来"
+        )
 
 
 def test_profile_collect_fails_when_start_rejected(tmp_path):
@@ -3094,3 +3200,124 @@ def test_final_report_distinguishes_withheld_claim_from_no_measurement(tmp_path)
     assert ok, error
     text = (run_dir / "final_report.md").read_text(encoding="utf-8")
     assert "agent 声明" not in text
+
+
+def test_profile_collect_survives_stop_timeout_by_waiting_for_output(tmp_path):
+    """①修：/stop_profile 超时不再判「停止失败」——昇腾 profiler 停止即同步
+    解析、耗时数分钟，超时只是"还没解析完"。新形态＝转入等原始数据目录
+    出现，产物在即成功（真机 1119 联调 run …20261118-153829：30s 超时三连败
+    熔断，设备副本被迫改常量 3600 止痛）。双向对照半边见下个用例。"""
+    from tuner.executors import profiling
+    from tuner.resources import http
+
+    profiler_dir = tmp_path / "prof"
+    profiler_dir.mkdir()
+
+    def _post(url: str, timeout: float) -> int:
+        if url.endswith("/start_profile"):
+            return 200
+        # 停止请求永远等不回——模拟同步解析数分钟；解析期间产物落盘
+        (profiler_dir / "run_rank0_ascend_pt").mkdir(exist_ok=True)
+        return http.POST_TIMEOUT
+
+    deps = make_deps(tmp_path, FakeScripts(), http_post=_post)
+    result = profiling.collect(
+        make_context(
+            "profile.collect",
+            {
+                "resolved": RESOLVED,
+                "port": 8000,
+                "profiler_dir": str(profiler_dir),
+                "ramp_up_sec": 0,
+                "load": {
+                    "name": "decode_128",
+                    "input_len": 128,
+                    "output_len": 128,
+                    "window_seconds": 0,
+                    "pressure_time": 1,
+                },
+            },
+        ),
+        deps,
+    )
+    assert result.ok, result.error
+    assert result.metrics["stop_timed_out"] is True
+    assert result.metrics["archived"] == ["run_rank0_ascend_pt"]
+
+
+def test_profile_collect_unreachable_stop_is_a_real_failure(tmp_path):
+    """①修对照半边：连接不可达（服务没起/已退）仍是真失败——超时放行、
+    断连拒收，两种失败形态必须分得开，否则超时面放行会把真死服务拖到
+    parse 超时才报、错误文案还指不到根因。"""
+    from tuner.executors import profiling
+    from tuner.resources import http
+
+    profiler_dir = tmp_path / "prof"
+    profiler_dir.mkdir()
+
+    def _post(url: str, timeout: float) -> int:
+        if url.endswith("/start_profile"):
+            return 200
+        return http.POST_FAILED
+
+    deps = make_deps(tmp_path, FakeScripts(), http_post=_post)
+    result = profiling.collect(
+        make_context(
+            "profile.collect",
+            {
+                "resolved": RESOLVED,
+                "port": 8000,
+                "profiler_dir": str(profiler_dir),
+                "ramp_up_sec": 0,
+                "load": {
+                    "name": "decode_128",
+                    "input_len": 128,
+                    "output_len": 128,
+                    "window_seconds": 0,
+                    "pressure_time": 1,
+                },
+            },
+        ),
+        deps,
+    )
+    assert not result.ok
+    assert "连接不可达" in result.error
+
+
+def test_profile_collect_window_excludes_parse_wait(tmp_path):
+    """②修：窗口在 sleep 结束处结束——同步解析的几分钟不再混进
+    window_seconds（此前 30s 计划窗被报成 300+s）。"""
+    from tuner.executors import profiling
+
+    profiler_dir = tmp_path / "prof"
+    profiler_dir.mkdir()
+
+    def _post(url: str, timeout: float) -> int:
+        if url.endswith("/stop_profile"):
+            (profiler_dir / "run_rank0_ascend_pt").mkdir(exist_ok=True)
+        return 200
+
+    deps = make_deps(tmp_path, FakeScripts(), http_post=_post)
+    result = profiling.collect(
+        make_context(
+            "profile.collect",
+            {
+                "resolved": RESOLVED,
+                "port": 8000,
+                "profiler_dir": str(profiler_dir),
+                "ramp_up_sec": 0,
+                "load": {
+                    "name": "decode_128",
+                    "input_len": 128,
+                    "output_len": 128,
+                    "window_seconds": 0,
+                    "pressure_time": 1,
+                },
+            },
+        ),
+        deps,
+    )
+    assert result.ok, result.error
+    # 窗口只覆盖 sleep 段（0s 计划窗 ⇒ window_seconds ≈ 0），解析等待单独记账
+    assert result.metrics["window_seconds"] < 1.0
+    assert "parse_wait_seconds" in result.metrics

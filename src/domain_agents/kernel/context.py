@@ -7,7 +7,7 @@ import json
 import os
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -130,14 +130,15 @@ class KernelContext:
         plan["_source_path"] = str(source)
         return plan
 
-    def start(self) -> dict:
+    def start(self, *, renew: bool = False) -> dict:
         path = self.writable(self.workspace / ".kernel-local-session.json")
         signature = digest(self.brief)
         if path.exists():
             state = read_json(path)
             if state.get("brief_sha256") != signature:
                 raise ContractError("workspace already belongs to a different brief; use a new workspace")
-            return state
+            if not renew:
+                return state
         now = time.time()
         state = {"brief_sha256": signature, "started_epoch": now,
                  "started": datetime.fromtimestamp(now, UTC).isoformat(),

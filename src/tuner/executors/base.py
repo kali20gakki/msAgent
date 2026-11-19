@@ -116,6 +116,18 @@ class ExecutorDeps:
         assert self.http_post is not None
         return self.http_post(url, timeout_sec)
 
+    def post_detail(self, url: str, timeout_sec: float = 30.0) -> tuple[int, str]:
+        """入：``url`` 目标地址、``timeout_sec`` 超时秒数。
+        出：``(状态码, 失败原因)``——超时与连接不可达分得开
+        （:func:`tuner.resources.http.post_status_detail`）；``http_post``
+        注入面（测试）不区分时按旧语义把 0 归"unreachable"。
+        """
+        if self.http_post is not post_status:
+            return self.http_post(url, timeout_sec), ""
+        from tuner.resources.http import post_status_detail
+
+        return post_status_detail(url, timeout_sec)
+
 
 def torch_npu_candidates(
     resolved: dict[str, Any], explicit: str | None = None

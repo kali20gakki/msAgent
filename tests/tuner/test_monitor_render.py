@@ -44,7 +44,7 @@ def test_kernel_panel_renders_flow(tmp_path: Path) -> None:
     交卷）逐环节在场。"""
     frame = ProgressSnapshot(
         run_dir=str(tmp_path),
-        phase="E_PRIME_REPROFILE",
+        phase="DOMAIN_KERNEL",
         kernel=KernelFlow(
             workspace="kernel/c0-r1",
             invocation_no=1,
@@ -83,6 +83,97 @@ def test_stopped_run_shows_red_stop(tmp_path: Path) -> None:
     )
     text = _render_text(frame)
     assert "stop_exhausted" in text
+
+
+def test_timeline_carries_the_stop_detail_folded(tmp_path: Path) -> None:
+    """停泊文案进时间线：run_stopped 此前只渲染 reason，detail 被丢掉——而
+    detail 正是人接手时要的那段（算子 agent 中断的人话块）。多行块逐行折成
+    单行截断保版面（一行一条事件是时间线的形态），全文在 status 与事件件里。
+    """
+    detail = """算子优化 agent 第 2 次尝试中断：角色进程抛异常
+已完成到第 3 轮（该轮代码与证据在检查点里）
+工作区（证据与现场）：/data1/xm/run/kernel/c0-r1"""
+    frame = ProgressSnapshot(
+        run_dir=str(tmp_path),
+        phase="E_PRIME_REPROFILE",
+        stopped="blocked",
+        events=[
+            {
+                "seq": 7,
+                "ts": "2026-11-18T09:30:00Z",
+                "type": "run_stopped",
+                "payload": {"reason": "blocked", "detail": detail},
+            }
+        ],
+    )
+    text = _render_text(frame)
+    assert "run_stopped: blocked" in text
+    assert "第 2 次尝试中断" in text
+    assert "已完成到第 3 轮" in text
+    assert " / 已完成到第 3 轮" in text, "多行 detail 须折成单行（版面按一行一条事件算）"
+
+
+def test_kernel_panel_shows_attempt_checkpoint_and_interruption(tmp_path: Path) -> None:
+    """③监控面的渲染半边：第几次发车、检查点发布到第几轮、上次怎么死的。
+
+    盯守面看到这三行才分得出「又重发了一次」与「从第 N 轮续上了」；中断行
+    带续跑接点，人不必回头算 N+1。
+    """
+    frame = ProgressSnapshot(
+        run_dir=str(tmp_path),
+        phase="E_PRIME_REPROFILE",
+        kernel=KernelFlow(
+            workspace="kernel/c0-r1",
+            invocation_no=1,
+            brief_materialized=True,
+            spawned=True,
+            spawn_attempt=2,
+            published_round=3,
+            interrupted={
+                "reason": "interrupted",
+                "message": "kernel stopped by tuner stop",
+                "last_completed_round": 3,
+                "stop_source": "tuner stop",
+            },
+        ),
+    )
+    text = _render_text(frame)
+    assert "第 2 次发车" in text
+    assert "第 3 轮" in text
+    assert "interrupted" in text and "tuner stop" in text
+    assert "续跑接第 4 轮" in text
+
+
+def test_timeline_renders_kernel_attempt_events(tmp_path: Path) -> None:
+    """③事件面的渲染半边：中断与续跑在时间线上分得开，且各带点名字段。"""
+    frame = ProgressSnapshot(
+        run_dir=str(tmp_path),
+        phase="E_PRIME_REPROFILE",
+        events=[
+            {
+                "seq": 3,
+                "ts": "2026-11-18T09:00:00Z",
+                "type": "kernel_attempt_interrupted",
+                "payload": {
+                    "spawn_attempt": 1,
+                    "reason": "oom",
+                    "last_completed_round": 2,
+                    "human_required": "检查点读不出——续跑的依据已坏",
+                },
+            },
+            {
+                "seq": 4,
+                "ts": "2026-11-18T09:01:00Z",
+                "type": "kernel_attempt_resumed",
+                "payload": {"spawn_attempt": 2, "resumed_from_round": 2, "pid": 4242},
+            },
+        ],
+    )
+    text = _render_text(frame)
+    assert "kernel_attempt_interrupted: oom (attempt 1)" in text
+    assert "已完成第 2 轮" in text
+    assert "需人工" in text
+    assert "kernel_attempt_resumed: attempt 2 · 接第 3 轮" in text
 
 
 def test_prelude_panel_renders_baseline(tmp_path: Path) -> None:
@@ -183,20 +274,20 @@ def test_timeline_shows_a_finished_task_that_running_now_already_dropped() -> No
 
     frame = ProgressSnapshot(
         run_dir="/tmp/run",
-        phase="E_PRIME_REPROFILE",
+        phase="DOMAIN_KERNEL",
         events=[
             {
                 "seq": 1,
                 "ts": "2026-11-15T10:00:00+00:00",
                 "type": "phase_decision",
-                "payload": {"to": "E_PRIME_REPROFILE", "reason": "profile_ready"},
+                "payload": {"to": "DOMAIN_KERNEL", "reason": "profile_ready"},
             }
         ],
         task_history=[
             TaskHistoryEntry(
                 task_id="r001-service.stop-0001",
                 kind="service.stop",
-                phase="E_PRIME_REPROFILE",
+                phase="DOMAIN_KERNEL",
                 round_no=1,
                 attempt=1,
                 state="succeeded",
@@ -205,7 +296,7 @@ def test_timeline_shows_a_finished_task_that_running_now_already_dropped() -> No
             TaskHistoryEntry(
                 task_id="r001-domain.spawn-0001",
                 kind="domain.spawn",
-                phase="E_PRIME_REPROFILE",
+                phase="DOMAIN_KERNEL",
                 round_no=1,
                 attempt=1,
                 state="failed",
@@ -235,7 +326,7 @@ def _overloaded_frame() -> ProgressSnapshot:
 
     return ProgressSnapshot(
         run_dir="/data1/xm/orch-smoke/tuner-Qwen2.5-Coder-0.5B-20261115121710",
-        phase="E_PRIME_REPROFILE",
+        phase="DOMAIN_KERNEL",
         round_no=1,
         running_tasks=[
             RunningTask(

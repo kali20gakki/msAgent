@@ -127,11 +127,9 @@ synthetic_config = {{"Type": "string", "RequestCount": {perf["formal_requests"]}
         "Input": {{"Method": "uniform", "Params": {{"MinValue": {perf["input_tokens"]}, "MaxValue": {perf["input_tokens"]}}}}},
         "Output": {{"Method": "uniform", "Params": {{"MinValue": {perf["output_tokens"]}, "MaxValue": {perf["output_tokens"]}}}}},
     }}}}
-datasets = []
 for _ds in synthetic_datasets:
-    _ds = dict(_ds)
     _ds["config"] = synthetic_config
-    datasets.append(_ds)
+datasets = synthetic_datasets
 '''
     compile(model_config, "model.py", "exec")
     compile(dataset_config, "dataset.py", "exec")

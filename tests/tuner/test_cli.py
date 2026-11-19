@@ -357,6 +357,46 @@ def test_status_json_output_is_machine_readable(tmp_path, capsys):
     assert set(payload["tasks"]) >= {"queued", "running", "succeeded", "failed"}
 
 
+def test_status_carries_the_stop_detail_for_whoever_takes_over(tmp_path, capsys):
+    """停泊文案进 status 两面：人读与 ``--json``。
+
+    文案（算子 agent 中断的人话块、熔断账、门禁判据）此前只在 run 进程控制台
+    与事件件里；人隔一阵回来处置时控制台早没了，status 只剩一个「blocked」。
+    双向对照＝解除后（run 行 stop_reason 翻 None）不回显旧账。
+    """
+    run_dir = seed_run(tmp_path, phase=pm.DOMAIN_KERNEL, round_no=1)
+    store = StateStore(run_dir, run_dir.name)
+    detail = "算子优化 agent 第 2 次尝试中断：角色进程抛异常；已完成到第 3 轮"
+    store.append_event("run_stopped", {"reason": "blocked", "detail": detail})
+    store.update_run(stop_reason="blocked")
+    store.close()
+
+    assert dispatch(["tuner", "status", str(run_dir)]) == 0
+    assert "已完成到第 3 轮" in capsys.readouterr().out
+    assert dispatch(["tuner", "status", str(run_dir), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["stop_detail"] == detail
+
+    store = StateStore(run_dir, run_dir.name)
+    store.update_run(stop_reason=None)
+    store.close()
+    assert dispatch(["tuner", "status", str(run_dir), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["stop_reason"] is None and payload["stop_detail"] is None
+
+
+def test_status_stop_detail_matches_the_current_stop_reason(tmp_path, capsys):
+    """多次停止只回显同因那条：先 blocked 后 closed 时不拿旧停泊文案冒充收口。"""
+    run_dir = seed_run(tmp_path, phase=pm.CLOSE, round_no=1)
+    store = StateStore(run_dir, run_dir.name)
+    store.append_event("run_stopped", {"reason": "blocked", "detail": "旧停泊文案"})
+    store.append_event("run_stopped", {"reason": "closed", "detail": "收口文案"})
+    store.update_run(stop_reason="closed")
+    store.close()
+
+    assert dispatch(["tuner", "status", str(run_dir), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["stop_detail"] == "收口文案"
+
+
 def test_status_rejects_missing_dir(tmp_path, capsys):
     """目录不存在时报错退出，不静默建库——静默新建会掩盖路径写错。"""
     assert dispatch(["tuner", "status", str(tmp_path / "不存在")]) == 1

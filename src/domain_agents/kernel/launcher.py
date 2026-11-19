@@ -3,33 +3,56 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 
 from .artifacts import inspect_output
-from .context import KernelContext
+from .checkpoints import begin_attempt, last_completed_round
+from .context import KernelContext, digest
 from .contracts import ContractError, atomic_json, read_json
 from .delivery import negative_result
+from .lifecycle import REPORT_NAME, SDKInvocationError
 
 
-async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=None, review=None, sdk=None):
+def _attempt_id(context):
+    path = context.workspace / REPORT_NAME
+    if path.is_file():
+        report = read_json(path)
+        if report.get("pid") == os.getpid() and report.get("state") == "running":
+            return report.get("attempt_id")
+    return None
+
+
+async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=None, review=None, sdk=None,
+                        resume=False):
     """Call a configured role, enforce shared budgets, and validate its delivery.
 
     A leased caller supplies an async cleanup(context) that stops and waits for
     resources it owns. No host/port/process guessing is performed by this library.
     """
-    from domain_agents.common.agent_sdk import AgentSDK
-
     context = KernelContext.load(brief_path, run_root)
     if context.brief["resource_grant"] is not None and cleanup is None:
         raise ContractError("leased standalone invocation requires a resource cleanup callback")
-    context.start()  # Includes model time, not only the first local test command.
     frozen = json.dumps(context.brief, ensure_ascii=False, allow_nan=False)
     result = None
     owned = sdk is None
     try:
+        state = begin_attempt(context, resume=resume)
+        # The CLI is also available to production roles with no kernel-local plan.
+        progress = {k: state[k] for k in ("round", "decision", "best_round", "summary", "evidence")}
+        progress["model_best_round"] = state.get("model_best_round", 0 if state["round"] >= 0 else None)
+        checkpoint_prompt = (
+            f"算子检查点：{json.dumps(progress, ensure_ascii=False)}。"
+            f"从第 {state['round'] + 1} 轮开始；0 是基线。"
+            f"支持命令的 Python 解释器：{sys.executable}。遵守角色说明中的 checkpoint 流程。"
+        )
+        if resume:
+            checkpoint_prompt += " 本次为续跑，代码和证据已恢复。读取最近证据，使用新进程重新确认载体生效。"
         if sdk is None:
+            from domain_agents.common.agent_sdk import AgentSDK
             sdk = AgentSDK(config_path=config_path, max_depth=0, max_calls=1)
         result = await sdk.run_role(
-            "kernel", prompt=f"冻结输入文件：{brief_path}\nrun_root：{context.run_root}\n{frozen}",
+            "kernel", prompt=f"冻结输入文件：{brief_path}\nrun_root：{context.run_root}\n{checkpoint_prompt}\n{frozen}",
             workspace=context.workspace, run_dir=run_dir, run_id=context.brief["run_id"],
             timeout_sec=context.remaining(), max_turns=context.brief["process"]["budget"]["max_turns"],
         )
@@ -67,6 +90,8 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
                 budget_exhausted=True,
             )
             atomic_json(context.evidence / "invocation_receipt.json", {
+                "attempt_id": _attempt_id(context), "result_sha256": digest(exhausted),
+                "domain_status": exhausted["status"],
                 "invocation_id": result.invocation_id, "turns_used": turns_used,
                 "sdk_status": result.status, "delivery_check": inspect_output(context, exhausted),
                 "reported_turns_used": exhausted["provenance"]["timing"]["turns_used"],
@@ -74,12 +99,18 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
                 "framework_accepted": False,
             })
             return result
-        raise ContractError(f"SDK invocation did not complete: {result.status}; {result.error}")
+        raise SDKInvocationError(result.status, result.error)
     if result.data != read_json(context.result_path):
         raise ContractError("SDK data differs from the delivered result file")
     check = inspect_output(context, result.data)
     if not check["contract_validated"]:
         raise ContractError(f"invalid domain delivery: {check}")
+    log_ref = result.data.get("iteration_log")
+    if log_ref and not any(w.startswith("iteration history unavailable") for w in check["warnings"]):
+        from .artifacts import relative_path
+        rounds = read_json(relative_path(context.workspace, log_ref))["rounds"]
+        if isinstance(rounds, list) and len(rounds) > (last_completed_round(context) or 0):
+            raise ContractError("delivery claims optimization rounds without completed kernel checkpoints")
     turns = result.usage.get("num_turns")
     if type(turns) is not int or turns < 0:
         raise ContractError("runtime did not provide a valid actual turn count")
@@ -96,6 +127,8 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
     # Actual final usage is unavailable to a model before its own final reply.
     # Keep the model/file mirror immutable and record host accounting separately.
     atomic_json(context.evidence / "invocation_receipt.json", {
+        "attempt_id": _attempt_id(context), "result_sha256": digest(result.data),
+        "domain_status": result.data["status"],
         "invocation_id": result.invocation_id, "turns_used": turns,
         "sdk_status": result.status, "delivery_check": check,
         "reported_turns_used": result.data["provenance"]["timing"]["turns_used"],

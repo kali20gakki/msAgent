@@ -169,6 +169,7 @@ class DomainBriefSources:
     maximize: str = DEFAULT_MAXIMIZE_AXIS
     user_goal: tuple[str, str, float] | None = None  # (metric, op, value)
     prior_artifacts: tuple[str, ...] = ()  # 上一轮 subagent 产物路径（五裁③）
+    read_only_paths: tuple[str, ...] = ()  # 调用方显式配置的源码、模型及量具路径
     effective_serving_flags: dict[str, Any] | None = None
     effective_env: dict[str, Any] | None = None
     code_edits: tuple[dict[str, Any], ...] = ()
@@ -568,6 +569,8 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
         str(resolved_path),
         baseline_dir,
         *sources.prior_artifacts,
+        *sources.read_only_paths,
+        sources.prior_state,
     ):
         if candidate and candidate not in read_only:
             read_only.append(candidate)

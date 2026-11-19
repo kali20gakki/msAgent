@@ -517,7 +517,7 @@ def test_task_history_reads_recently_finished_rows(tmp_path: Path) -> None:
         {
             "task_id": task_id,
             "kind": "service.stop",
-            "phase": "E_PRIME_REPROFILE",
+            "phase": "DOMAIN_KERNEL",
             "round_no": 1,
             "state": "queued",
             "idempotency_key": task_id,
@@ -548,7 +548,7 @@ def test_task_history_includes_failed_rows_with_error(tmp_path: Path) -> None:
         {
             "task_id": task_id,
             "kind": "domain.spawn",
-            "phase": "E_PRIME_REPROFILE",
+            "phase": "DOMAIN_KERNEL",
             "round_no": 1,
             "state": "queued",
             "idempotency_key": task_id,
@@ -859,3 +859,52 @@ def test_sdk_retry_selects_latest_root_not_latest_child_update(tmp_path: Path) -
     os.utime(malformed / "input.json", (1, 1))
     frame = RunMonitor(run_dir).poll()
     assert {role["role"] for role in frame.kernel.sdk_roles} == {"retry", "retry-child"}
+
+
+def test_kernel_attempt_facts_enter_the_frame(tmp_path: Path) -> None:
+    """③监控面：尝试号／已发布轮次／上次中断三件盘上事实进帧。
+
+    此前面板一件都不认——看一次重发与看一次续跑长得一模一样，中断理由只能
+    翻 DB。检查点只取 round（校验归 kernel 包）；``kernel_exit.json`` 判
+    succeeded 时不算中断（对照半边）。
+    """
+    run_dir = tmp_path / "run"
+    workspace_rel = "kernel/c0-r1"
+    _emit(
+        run_dir,
+        [
+            {
+                "type": "kernel_brief_materialized",
+                "payload": {
+                    "path": f"{workspace_rel}/kernel_brief.json",
+                    "macro_cycle": 0,
+                    "invocation_no": 1,
+                },
+            },
+        ],
+    )
+    workspace = run_dir / workspace_rel
+    _write(workspace / "spawn.json", {"pid": 4242, "spawn_attempt": 2})
+    _write(workspace / ".kernel-checkpoints" / "latest.json", {"round": 3, "decision": "keep"})
+    _write(
+        workspace / "kernel_exit.json",
+        {
+            "state": "failed",
+            "reason": "interrupted",
+            "message": "kernel stopped by tuner stop",
+            "last_completed_round": 3,
+            "stop_source": "tuner stop",
+        },
+    )
+    frame = RunMonitor(run_dir).poll()
+    assert frame.kernel.spawn_attempt == 2
+    assert frame.kernel.published_round == 3
+    assert frame.kernel.interrupted == {
+        "reason": "interrupted",
+        "message": "kernel stopped by tuner stop",
+        "last_completed_round": 3,
+        "stop_source": "tuner stop",
+    }
+
+    _write(workspace / "kernel_exit.json", {"state": "succeeded", "reason": None})
+    assert RunMonitor(run_dir).poll().kernel.interrupted is None

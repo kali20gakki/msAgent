@@ -74,7 +74,7 @@ INSTALL_HINT = [
     "pip3 install -r requirements/api.txt -r requirements/extra.txt",
     "",
     "# 已知依赖冲突（pyarrow>=21 要 numpy>=2 / uv venv 无 pip / PATH 未激活）",
-    f"# 的修复矩阵见 skills/tuner/vllm-operator-e2e-test/{ENV_SETUP_REF}",
+    f"# 的修复矩阵见 skills/tuner/aisbench-model-benchmark/{ENV_SETUP_REF}",
     "",
     "# 纪律：未经用户明确授权不得执行安装；不自动激活/切换他人的 Python 环境。",
 ]

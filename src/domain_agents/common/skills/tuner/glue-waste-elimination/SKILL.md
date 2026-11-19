@@ -19,9 +19,7 @@ argument-hint: >
 ## 0. 定位与边界
 
 - **在调优主流程中的位置**：本 skill 消费上游归因（profiling 热点 → 源码定位）的产物，产出机制级改动。
-  在 msagent 内与 `ops-performance-tuning` 主流程配合：本 skill 提供机制路由与实现纪律，
-  门禁（进入/每轮/结论三道门禁）、计时口径与单变量迭代纪律以 `ops-performance-tuning` 为准
-  （Tuner 编排下对应 G 阶段归因交接 → H–L 机制选择与迭代），本文件只定义机制本身的判据与实现纪律。
+  与 `ops-performance-tuning` 配合：本技能提供机制判据、路由与实现纪律，精度验证、计时口径和单变量迭代使用算子调优技能的方法，流程顺序由调用角色组织。
 - **适用**：推理/训练编排代码（框架层 Python/宿主语言胶水）与自定义 kernel 开发，DSL 不限。
 - **不适用**（交给对应能力，不要在本 skill 内处理）：
   - 计算 kernel 内部的指令级瓶颈（tiling/流水/带宽优化 → 对应 kernel 优化 skill）；
@@ -164,7 +162,7 @@ view 对 strided 非法、消费链不接受中间布局」只构成对**消除�
 
 ## 6. 与其他能力的协作
 
-- **证据入口**：热点清单与频次来自上游 profiling/归因流程（Tuner 编排下为 F/G 阶段产物）；本 skill 不负责采集。
+- **证据入口**：热点清单与频次来自 profiling/归因流程；本 skill 不负责采集。
 - **kernel 编写规范**：机制 B 的代码规范、优化点扫描（融合完成后继续压榨单 kernel）对接所在 DSL 的 kernel 编写/优化 skill；本 skill 只保证"融合这一步"的判据与精度对齐。
 - **主流程门禁**：进入门禁/每轮门禁/结论门禁以 `ops-performance-tuning` Step 2/7/8 为准，本 skill 的 2.3/3.4 是机制级补充验证，不替代主流程。
 

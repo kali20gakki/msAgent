@@ -7,7 +7,7 @@
 任务在运行则返回 False，迁移推迟到下一个 tick 重试（不阻塞等待）。这保证新阶段
 在资源静默的状态下开始——例如进入算子调优前服务已停、显存已释放。
 
-``advance()`` 的副作用：域相位族三边（进域/换域/reloop 回 E′）递增轮号
+``advance()`` 的副作用：域相位族换轮边（进域/换域/reloop 回 kernel）递增轮号
 （**域调起一次计一
 轮**——调优产物、任务账与调起预算全按轮隔离，不换轮则旧候选的 tuning_result
 与 selected 原样顶着两边的门）；进入 BLOCKED 时记录来源阶段；停止类退出原因
@@ -50,22 +50,20 @@ class IllegalTransition(RuntimeError):
 def rolls_round(source: str, target: str) -> bool:
     """入：``source`` 迁移源阶段、``target`` 目标阶段。出：该迁移边是否递增轮号。
 
-    判据与 :meth:`PhaseMachine.advance` 的递增边（域相位族三边）**同表同源**：
+    判据与 :meth:`PhaseMachine.advance` 的递增边**同表同源**：
     advance 改递增判据时本谓词必须同改——它是「换轮事实」的单源投影。
 
-    域相位族三边（域调起一次计一轮）：kernel→DOMAIN 进域＝该域调起占一轮；
-    DOMAIN→DOMAIN 换域＝下一域调起占一轮；DOMAIN→E′＝宏 reloop 回 kernel
-    起步轮（域改动在场、E′ 入口重画像）。max_rounds 防循环门因此自然罩住
-    域链（任一关门即收口，预算门同律）。
+    域相位族（11-19 裁②「包含」：槽位调起一次计一轮——kernel 也在内）：
+    进域（PROFILE→DOMAIN_KERNEL 首入、kernel→DOMAIN 域接手）＝该域调起占
+    一轮；DOMAIN→DOMAIN 换域＝下一域调起占一轮；链末域→DOMAIN_KERNEL＝
+    宏 reloop 回 kernel 起步轮（域改动在场、入口重画像）。max_rounds 的
+    一轮因此覆盖整条链（kernel＋三域——同一帽下能跑的宏周期变少，存量
+    显式配置的语义随裁②被动改变，照录）。
     """
     if source == pm.BLOCKED:
         return False  # 解除回原阶段＝原轮待决任务，不换轮（BLOCKED→X 全族同律）
-    # 域相位族：进域（kernel 侧两出处）/换域（前向）/reloop 回 kernel
+    # 域相位族：进域/换域/reloop 回 kernel（target 是域相位即换轮）
     if pm.is_domain_phase(target):
-        return True
-    if pm.is_domain_phase(source) and target == pm.E_PRIME_REPROFILE:
-        return True
-    if pm.is_domain_phase(source) and pm.is_domain_phase(target):
         return True
     return False
 
@@ -73,18 +71,14 @@ def rolls_round(source: str, target: str) -> bool:
 def bumps_slot_round(source: str, target: str) -> bool:
     """入：``source`` 迁移源阶段、``target`` 目标阶段。出：该边是否递增外层槽位轮。
 
-    槽位轮＝槽位调用数：进域（kernel 侧两出处）、换域（前向）、reloop 回
-    kernel（新周期起步）各计一次。首入 KERNEL（PRELUDE→KERNEL）＝第 1 轮：
+    槽位轮＝槽位调用数：进域（含 kernel 首入）、换域（前向）、reloop 回
+    kernel（新周期起步）各计一次。首入链（PROFILE→DOMAIN_KERNEL）＝第 1 轮：
     初值即首次槽位调用，不递增。槽位级外闸（衰减门槛／max_rounds）读本计数；
     与 :func:`rolls_round` 的分野＝外层轮 vs 盘面轮（域族两边同 bump）。
     """
     if source == pm.BLOCKED:
         return False
-    if pm.is_domain_phase(target):
-        return True
-    if pm.is_domain_phase(source) and target == pm.E_PRIME_REPROFILE:
-        return True
-    return False
+    return pm.is_domain_phase(target)
 
 
 def _now() -> str:
@@ -310,10 +304,11 @@ class PhaseMachine:
         if bumps_slot_round(source, target):
             self.state.slot_round += 1
 
-        # 宏周期 reloop：域链末相位 → E_PRIME_REPROFILE＝宏周期边界。走完
-        # PRELUDE→KERNEL→域链算一个宏周期，reloop 时 +1、周期起步重归因
-        # （E′ 入口重测）。无域 run 不走此边（域相位零流量），macro_cycle 恒 0。
-        if pm.is_domain_phase(source) and target == pm.E_PRIME_REPROFILE:
+        # 宏周期 reloop：链末域 → DOMAIN_KERNEL＝宏周期边界。走完
+        # PRELUDE→kernel→域链算一个宏周期，reloop 时 +1、周期起步重归因
+        # （kernel 相位入口重测）。首入边（PROFILE→DOMAIN_KERNEL）的
+        # source 不是域相位，不在此递增；无域 run 不走此边，macro_cycle 恒 0。
+        if pm.is_domain_phase(source) and target == pm.DOMAIN_KERNEL:
             self.state.macro_cycle += 1
 
         # 只有停止类 exit reason 才镜像为 run 级 stop_reason——避免"算子阶段

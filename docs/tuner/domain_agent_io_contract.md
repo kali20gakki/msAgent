@@ -39,7 +39,7 @@
 ### 0.1 KERNEL 槽位（同一租借型契约）
 
 KERNEL 与其他域一样，通过代码登记表接入外部 agent，复用 `domain.spawn`、
-`domain.collect`、任务书和回账验收。它在 `E_PRIME_REPROFILE` 相位运行：
+`domain.collect`、任务书和回账验收。它在 `DOMAIN_KERNEL` 相位运行：
 
 - 任务书落在 `kernel/c<cycle>-r<调用次数>/kernel_brief.json`，其中
   `resource_grant` 包含卡、端口和租期；调用次数由 KERNEL 槽位独立计数。
@@ -50,6 +50,158 @@ KERNEL 与其他域一样，通过代码登记表接入外部 agent，复用 `do
   `process.read_only_paths`——归因消费走契约面，不靠目录惯例。
 - `process.result_path` 指向同工作区的 `kernel_result.json`；回账仍由
   `verify_domain_result` 验收。旧的内置实现和提议型切换已删除。
+
+### 0.2 中断与续跑协议（KERNEL 槽位，2026-11-18 起）
+
+brief／result 两条通道之外，KERNEL 的进程面另有两份**工作区内**的状态件。
+它们不是契约输入输出（不进 brief、不进 result），而是「这次调起活着没有、
+走到哪了」的记账面——脊柱据此决定是重发、续跑，还是停下来叫人。
+
+| 件 | 写者 | 内容 |
+|---|---|---|
+| `kernel_exit.json` | kernel 进程（启动时落 `running`，终态原子改写） | `state`（running/succeeded/failed）、`reason`、`message`、`signal`、`exit_code`、`attempt_id`、`pid`、`last_completed_round`。脊柱显式停止主进程时另带 `stop_source`。若主进程已退出且显式停机实际清理了残留子进程，则保留原退出原因，并附 `orphan_cleanup`（`source` 和 `reaped_pids`）。 |
+| `.kernel-checkpoints/latest.json` | kernel 进程，经 `python -m domain_agents.kernel … checkpoint` 发布 | `round`（已完成轮号；`-1`＝尚未过基线）、`decision`（baseline/keep/rollback）、`best_round`、`evidence`，以及该轮工作区内容的内容寻址快照 |
+
+`reason` 词表：`invalid_brief`（brief 读不出或不合法）／`invalid_state`（开跑前
+的状态门拒收：检查点坏、工作区属于别的 brief、已交过终态回执）／`oom`／
+`interrupted`（SIGINT）／`signal`／`timeout`／`cancelled`／`sdk_error`／
+`exception`／`process_exit`／`process_lost`（进程没来得及记终态）。
+
+**脊柱这侧的规则**（实现在 `executors/domain.py` 与 `coordinator.py`）：
+
+1. **收账等终态**：result 文件在场也不算交卷，要等 `kernel_exit.json` 落终态
+   ——agent 可能先写完 result 才死在 SDK 收尾或独立审查上。
+2. **重试即续跑**：第 N（>1）次发车前核对冻结 brief 与上次进程记账**一字
+   不差**（不一致＝契约拒，机器不改冻结面）；归档上次死因到
+   `kernel-exit-attempt-{N-1}.json`、按上次的收割标识清残留子孙、有检查点
+   就给 argv 追加 `--resume`。续跑时 agent 的 scratch／evidence／登记过的源码
+   目录从检查点整体恢复，半截 result 删除，提示词告知从第 `round+1` 轮开始。
+3. **一败即停 vs 自动重试**：死因结构性不可自愈（`invalid_brief`、
+   `invalid_state`、检查点读不出）或与上次逐键一致时，第一次失败就停泊并
+   点名判据；其余死因按既有失败上限自动重试（瞬时网关信号另走退避面）。
+4. **事件面**：中断落 `kernel_attempt_interrupted`（带尝试号、`reason`、
+   `last_completed_round`、是否判了人工类），续跑落
+   `kernel_attempt_resumed`（带尝试号与接点轮号）。停泊文案（含续跑承诺与
+   工作区路径）落 `run_stopped.detail`，也经 `tuner status` 回显。
+
+**两条边界**：没有已发布轮次时续跑等于用同一份 brief 从零重做（不许许诺
+「从第 N+1 轮继续」）；处置若需要改 brief（资源授权／计划／目标）就**不能**
+续跑，只能新调一次 agent（新工作区，本次检查点作废）。
+
+本协议目前只对 KERNEL 槽位生效（判据＝登记表 `invocation` 指向
+`domain_agents.kernel.kernel_agent_entry`）。其他域 agent 不写这两份件时，
+行为与此前完全一致（无卷退出／租约到期两条既有路径）。
+
+### 0.3 其他域 agent 接入中断续跑：前置条件与要实现的三件
+
+想获得「中断后从已完成轮次续跑」的能力，一个域 agent 要满足以下全部条件。
+**前半件是脊柱侧的前置改动，agent 单方面做不了**；后三件是 agent 侧的完整义务。
+
+**前置（脊柱侧）**：两处生效判据目前都钉死在 kernel——spawn 侧
+`_is_kernel_entry`（`executors/domain.py:544`，要求槽位名是 `kernel` 且 argv
+含 `-m domain_agents.kernel.kernel_agent_entry`）与 collect 侧
+`slot == "kernel" && spawn.json 的 kernel_exit_protocol == 1`
+（`executors/domain.py:1193`）。接入前须先把这两处泛化成登记表声明（例如给
+`DomainEntry` 加协议位），属于脊柱侧改动；泛化时两个文件名（`kernel_exit.json`、
+`.kernel-checkpoints/`）当前是脊柱的固定读点，不随槽位变。
+
+以下三件为泛化后 agent 侧的义务（kernel 的现役实现可作参照：
+`domain_agents/kernel/lifecycle.py` 与 `checkpoints.py`）。
+
+**件一：退出报告 `<workspace>/kernel_exit.json`**——每次尝试的生死记账。
+
+生命周期：agent 进程**启动即写** `state:"running"`；退出前原子改写终态。
+原子写纪律＝先写临时文件再 `os.replace`——任何时刻盘上都是完整一代，
+被杀在写一半也不留半份。格式（JSON，全键）：
+
+```json
+{
+  "version": 1,
+  "domain": "<注册键，如 serving>",
+  "run_id": "<与 brief 同源>",
+  "brief_id": "<与 brief 同源>",
+  "brief_sha256": "<冻结 brief 全文的 sha256，64 位十六进制>",
+  "attempt_id": "<本次尝试标识＝发车时注入的环境变量 TUNER_DOMAIN_REAP_MARK>",
+  "pid": "<agent 进程本体的 os.getpid()>",
+  "state": "running | succeeded | failed",
+  "reason": "<失败原因，词表见 §0.2；成功时为 null>",
+  "message": "<错误原文，上限 4096 字符>",
+  "exit_code": 1,
+  "signal": null,
+  "last_completed_round": "<已发布的最后完整轮号；从未发布过＝null>"
+}
+```
+
+**身份三键对不上＝白写**：脊柱按 `pid`＋`attempt_id`＋`brief_sha256` 核对这份
+报告是不是本次发车那个进程留下的。对不上时脊柱只能判 `process_lost`，真实
+死因被丢弃。由此两条硬纪律：报告必须由 agent 进程**本体**写（经会另起子进程
+的壳转发启动的进程，壳的 pid ≠ 本体 pid，报告必对不上）；`attempt_id` 必须取
+自 `TUNER_DOMAIN_REAP_MARK` 环境变量而不是自己生成。
+
+`reason` 决定脊柱什么时候停：`invalid_brief`／`invalid_state`（结构性不可
+自愈）一败即停；其余 reason 两次相同才停。agent 不实现停泊，但要预期自己
+写的 reason 有这个后果。
+
+**件二：检查点 `<workspace>/.kernel-checkpoints/latest.json`**——已完成轮次
+与该轮工作区内容的快照。
+
+语义先说清：**发布＝轮边界**。续跑时脊柱把快照 `roots` 列的目录**整体换回**
+快照内容，快照之外的一切剪除——中断那一轮没发布就丢、该轮重做，这是设计。
+想要保住的中间状态，必须在轮末发布进检查点。格式（JSON，全键）：
+
+```json
+{
+  "version": 1,
+  "brief_sha256": "<同退出报告>",
+  "round": -1,
+  "decision": "initial | baseline | keep | rollback",
+  "summary": "<非空人话：本轮结论、当前 best、下一步>",
+  "evidence": "<本轮证据文件，相对 evidence_dir 的路径>",
+  "best_round": null,
+  "model_best_round": null,
+  "plan_ref": null, "plan_sha256": null, "plan_paths": null,
+  "source_dirs": [],
+  "roots": ["evidence", "proposals", "scratch"],
+  "entries": { "<相对路径>": {"sha256": "<64位>", "mode": 420} },
+  "checksum": "<以上全部字段（除 checksum 自身）整体的 sha256>"
+}
+```
+
+- `round`：`-1`＝初始（尚未过基线），`0`＝基线，此后逐轮 +1、不许跳号；
+  `decision` 与 `round` 联动（`-1` 只能配 `initial`，`0` 只能配 `baseline`，
+  之后 `keep`/`rollback`）。`best_round` 记检查点所保留的实现轮号，基线和保留取本轮。
+  kernel 的证据 JSON 可选 `scope`，默认 `operator`，此时回退沿用当前最佳实现。
+  `scope: "model"` 表示模型外层判定，模型保留更新独立字段 `model_best_round`，
+  模型回退使用该轮作为目标。基线发布后模型最佳轮初始为 0。旧检查点及其他域可省略
+  `model_best_round`，kernel 读到缺省字段时以第 0 轮作为已知模型基线。
+- `entries` 是 `roots` 各目录的逐文件清单，三种条目形态：目录 `{"dir": true}`、
+  常规文件 `{"sha256": …, "mode": <权限位>}`、软链 `{"link": "<目标>",
+  "directory": <bool>}`。文件内容存在同目录 `objects/<sha256>`——内容寻址、
+  写后不可变（先写临时件、校验 hash 相符、再 `os.replace` 落位）。
+- `plan_ref`/`plan_sha256`/`plan_paths` 是 kernel 的隔离计划设施专用键，
+  其他域恒 `null` 即可；`source_dirs` 用于「默认三目录之外的可改源码目录」
+  登记（登记时机＝基线发布前），全在 scratch 内干活则恒空表。
+- 发布纪律：`evidence` 必须是 evidence_dir 内**已落盘且非空**的实文件；
+  写入走原子发布。建议开跑前先发一份 `round:-1` 的初始检查点（kernel 的
+  做法），让开场即死的尝试也有恢复基底。
+- 续跑时的工作区恢复由 agent 自己实现（参照 `checkpoints.py` 的 `_restore`：
+  全部先物化到临时目录校验、逐件核对 sha、再整根换装——中途被杀则快照仍是
+  权威、下次重做恢复）。
+
+**件三：argv 认 `--resume`**。脊柱判定有检查点时会给 argv 追加该旗标：
+
+- 带 `--resume` 且检查点在场：恢复工作区、删除半截 result（一份旧 result
+  会被当成已交卷，必须清掉重新交）、从 `round+1` 继续、重置自己的预算时钟。
+- 带 `--resume` 但检查点不在场：如实报错退出（落退出报告，
+  `reason` 用 `invalid_state` 形态），**不静默从零跑**——从零跑冒充续跑会
+  把「已完成到第几轮」的账做乱。
+- 不带 `--resume` 而工作区已有检查点或终态报告：**拒收退出、一个字节不写**
+  ——那是误发的车，写了会覆盖上一次尝试的真死因（历史不可复得）。
+
+脊柱侧已实现、agent 无需关心但要有预期的行为：收账等终态（result 写完不算
+交卷）、重试核对冻结 brief 一字不差、归档上次死因到
+`kernel-exit-attempt-{N-1}.json`、按收割标识清残留子孙进程、停泊与事件面
+（见 §0.2 规则 3/4）。
 
 
 ---
@@ -267,10 +419,19 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 | `measured_ok` | 这轮测量本身是否成立（崩了/超时＝false，与精度分开记） |
 | `kept_internally` | 你自己有没有留下这轮 |
 | `validation` | 该轮详细判据件的相对路径（逐 case 读数、命令日志等放这里，账里只放指针） |
+| `ttft_ms` / `tpot_ms` | **轮级** E2E 延迟读数（毫秒）——自己跑过 E2E pair 才有；**与同行的 `kernel_avg_us` 分属两个层级**（那是算子级微秒、这是整服务毫秒），键名自带单位以示区别 |
+| `ttft_reduction_pct` / `tpot_reduction_pct` | 相对 baseline 轮同轴的降幅，**正＝变快**（支持库会按 baseline 轮读数自动折算，你也可自己写） |
 
 **算子级与 E2E 分列**：`claimed_e2e_delta_pct` 是 E2E 口径字段——算子快
 20% 不等于 E2E 快 20%，没做过 E2E 测量就留 null，把算子级数字填进去会被
 读成你没做过的 E2E 声明。顶层 `best_round` 填真正留下的那轮（没有就 null）。
+
+**轮级延迟怎么交**：支持库自己测不到 E2E 延迟（它的 plan 没有 E2E 阶段），
+所以两条路都行——①把 `ttft_ms`/`tpot_ms` 直接写进本地账的轮条目；②交卷时用
+`--round-latency '{"baseline": {"ttft_ms": 110.2}, "cand-1": {"ttft_ms": 101.3}}'`
+注入（label → 轴读数）。降幅由 baseline 轮同轴读数自动折算，缺席则不落键。
+与 §3.4 的 `claimed_latency` 分工：那个是**最佳候选**的一个点，这个是**逐轮
+的过程**——吞吐涨了但 TPOT 一路抬，只有逐轮账看得出来。
 
 **负结果同样交账**：`exhausted` 说明「这些都试过、都不行」——那份试过的
 清单正是它最有价值的部分。支持库的 `negative-result` 子命令会在本地账在场
@@ -443,6 +604,9 @@ test_domain_brief_and_verify.py`（装配对账用例即活文档）。
   `iteration_log` 的算子级键面（§3.3）同理——它是外挂文件，脊柱容错解析，
   加键不动 result 形状。
   KERNEL 和其他域使用同一份契约；旧内置实现已退役。
+- **进程面状态件不占 schema 版本**：§0.2 的 `kernel_exit.json` 与
+  `.kernel-checkpoints/latest.json` 既不进 brief 也不进 result，加它们
+  不动两侧形状、不升版；不写它们的域 agent 行为零变化。
 - **加键/改语义＝契约变更**：先过 schema 评审（上游契约档更版），
   再动 `brief.py`/`result.py` 与本档——同 commit 落，不留漂移窗口。
 - 词表封闭是分层的：顶层键、段结构键、枚举值（status/kind/confidence）

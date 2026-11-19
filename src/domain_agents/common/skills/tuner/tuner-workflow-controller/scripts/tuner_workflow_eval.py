@@ -1,117 +1,150 @@
 #!/usr/bin/env python3
-"""模型级优化循环判定 — CLI 壳子（判定逻辑已库化，见下）。
-
-实现位于 ``tuner.state.decision``；本文件只负责参数解析、
-导入自举与输出，**CLI 契约（参数、--output、退出码）与历史版本完全一致**。
-
-用法：
-  python3 tuner_workflow_eval.py --root tuner-<模型名>-<时间戳>/ \
-      [--max-rounds N] [--goal-throughput-pct P] [--no-gain-pct P] [--no-gain-rounds N]
-
-循环参数三层解析（优先级从高到低）：
-  1. CLI 显式参数（人工补跑判定时覆盖用）
-  2. baseline.json 的 user_goal（agent 在 D 阶段按「对话显式输入 > e2e_config.yaml
-     tuning 段 > 默认值」落盘）
-  3. 内置默认：goal 5%、max_rounds None（不设上限——11-06 与 skill 模式停止
-     条件对齐）、no_gain_pct 2%、no_gain_rounds 3
-
-输入（产物根目录）：
-  baseline/baseline.json          基线摘要（含口径锁定与用户指标）
-  round-N/round-N.json            各轮摘要（追加式；最新轮 action 允许为 null=待判定）
-
-输出（stdout，verdict JSON）：
-  action ∈ stop_goal_reached / rollback_then_continue / rollback_then_stop_* /
-           continue / stop_no_gain / stop_exhausted / stop_max_rounds / blocked
-  reason / derived_state / round_directive（keep | rollback | needs_review）
-
-退出码：blocked → 2；其余 → 0。
-"""
-
-from __future__ import annotations
+"""Evaluate measured model rounds without importing an orchestration framework."""
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
-try:
-    from tuner.state import decision
-except ImportError as exc:  # pragma: no cover - 环境问题，非逻辑分支
-    raise SystemExit(
-        "[tuner_workflow_eval] 无法导入 tuner.state.decision："
-        f"{exc}\n判定逻辑已库化至 msagent 包，请先安装：pip install -e .（仓库根目录）"
-    ) from exc
+
+def number(value, name, *, positive=False):
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or (positive and value <= 0)):
+        raise ValueError(f"invalid {name}")
+    return float(value)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="模型级优化循环判定（产物即状态）")
-    parser.add_argument(
-        "--root", required=True, help="产物根目录 tuner-<模型名>-<时间戳>/"
-    )
-    parser.add_argument(
-        "--max-rounds",
-        type=int,
-        default=None,
-        help="轮数上限（读 baseline.json user_goal.max_rounds；三层均缺省＝不设上限"
-        "——11-06 与 skill 模式停止条件对齐，不硬编码轮数；"
-        "e2e_config.yaml tuning.max_rounds 可配置）",
-    )
-    parser.add_argument(
-        "--goal-throughput-pct",
-        type=float,
-        default=None,
-        help="无用户指标时的默认吞吐目标%%（默认读 baseline.json "
-        "user_goal.throughput_pct，再默认 5）",
-    )
-    parser.add_argument(
-        "--no-gain-pct",
-        type=float,
-        default=None,
-        help="增量收益低于该%%视为无进展（默认读 baseline.json user_goal.no_gain_pct，再默认 2）",
-    )
-    parser.add_argument(
-        "--no-gain-rounds",
-        type=int,
-        default=None,
-        help="连续无进展轮数阈值（默认读 baseline.json user_goal.no_gain_rounds，再默认 3）",
-    )
-    parser.add_argument(
-        "--keep-threshold-mode",
-        choices=["fixed", "decaying"],
-        default=None,
-        help="keep 阈值模式：fixed=固定 no_gain_pct（默认，与历史行为一致）；"
-        "decaying=随轮次衰减 0.1+0.9/N",
-    )
-    parser.add_argument(
-        "--needs-review-policy",
-        choices=["rollback", "keep"],
-        default=None,
-        help="三值判定第三态（口径不可比）的处置：默认 rollback",
-    )
-    parser.add_argument("--output", help="verdict JSON 落盘路径（可选，默认仅 stdout）")
+def evaluate(brief, records, policy=None, checkpoint=None):
+    """Replay all rounds; claimed keep flags and claimed gains are never inputs."""
+    try:
+        return _evaluate(brief, records, policy or {}, checkpoint)
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        return {"action": "blocked", "directive": "restore_best",
+                "reason": str(exc), "stop_reason": None}
+
+
+def _evaluate(brief, records, policy, checkpoint):
+    baseline = brief["baseline_reference"]["metrics"]
+    noise = number(brief["baseline_reference"]["noise_band_pct"], "noise")
+    if noise < 0:
+        raise ValueError("negative noise")
+    judge = brief["measurement_protocol"]["judge"]
+    metric, op = judge["metric"], judge["op"]
+    if op not in {">", ">=", "<", "<="}:
+        raise ValueError("unsupported judge operator")
+    lower = op in {"<", "<="}
+    target = number(judge["value"], "target")
+    original = number(baseline[metric], "baseline metric", positive=True)
+    constraints = brief["objective"]["constraints"]
+    for key in policy:
+        if key not in {"max_rounds", "no_gain_rounds", "no_gain_pct"}:
+            raise ValueError(f"unknown policy: {key}")
+    for key in ("max_rounds", "no_gain_rounds"):
+        value = policy.get(key)
+        if value is not None and (type(value) is not int or value < 1):
+            raise ValueError(f"invalid {key}")
+    threshold = number(policy.get("no_gain_pct", noise), "no_gain_pct")
+    if threshold < 0:
+        raise ValueError("negative no_gain_pct")
+    if not isinstance(records, list) or (not records and checkpoint is None):
+        raise ValueError("no completed model measurements")
+    rounds = sorted(records, key=lambda r: r["round"])
+    if [r["round"] for r in rounds] != list(range(1, len(rounds) + 1)):
+        raise ValueError("round numbers must be contiguous from 1")
+    best, best_round, no_gain = original, 0, 0
+    trace = []
+    for record in rounds:
+        if type(record["round"]) is not int:
+            raise ValueError("invalid round number")
+        flags = [record[key] for key in (
+            "precision_pass", "service_stable", "comparable", "load_verified")]
+        if any(type(flag) is not bool for flag in flags):
+            raise ValueError("measurement gates must be explicit booleans")
+        if not record["comparable"] or not record["load_verified"]:
+            raise ValueError(f"round {record['round']}: incomparable or unverified implementation")
+        if not record["precision_pass"] or not record["service_stable"]:
+            # Correctness failures must never require running a performance test.
+            no_gain += 1
+            trace.append({"round": record["round"], "directive": "rollback",
+                          "increment_pct": None, "best_round": best_round})
+            continue
+        values = record["metrics"]
+        current = number(values[metric], "candidate metric", positive=True)
+        gain = ((best - current) / best if lower else (current - best) / best) * 100
+        constraints_pass = True
+        for axis, limit in constraints.get("latency_slo", {}).items():
+            value = number(values[f"{axis}_ms"], axis, positive=True)
+            constraints_pass &= value <= number(limit, "latency SLO", positive=True)
+        for axis in constraints.get("no_regression_axes", []):
+            key = f"{axis}_ms" if axis in {"ttft", "tpot", "itl"} else axis
+            # The handoff contract defines a 5% relative latency regression gate.
+            value = number(values[key], key, positive=True)
+            reference = number(baseline[key], "regression baseline", positive=True)
+            constraints_pass &= (value <= reference * 1.05 if key.endswith("_ms")
+                                 else value >= reference * .95)
+        valid = constraints_pass
+        stable = valid and gain > noise
+        directive = ("keep" if stable else "tentative" if valid and gain > 0
+                     else "rollback")
+        if stable:
+            best, best_round = current, record["round"]
+        no_gain = no_gain + 1 if not valid or gain <= max(threshold, noise) else 0
+        trace.append({"round": record["round"], "directive": directive,
+                      "increment_pct": gain, "best_round": best_round})
+    latest = checkpoint if checkpoint is not None else rounds[-1]
+    remaining = latest["candidates_remaining"]
+    if remaining is not None and (type(remaining) is not int or remaining < 0):
+        raise ValueError("invalid candidates_remaining")
+    if type(latest["budget_exhausted"]) is not bool:
+        raise ValueError("budget_exhausted must be boolean")
+    reached = {">": best > target, ">=": best >= target,
+               "<": best < target, "<=": best <= target}[op]
+    # A baseline that already meets a target is not evidence of a new improvement.
+    reason = None
+    if latest["budget_exhausted"]:
+        reason = "budget"
+    elif best_round and reached:
+        reason = "goal_reached"
+    elif remaining == 0:
+        reason = "candidates_exhausted"
+    elif policy.get("max_rounds") and len(rounds) >= policy["max_rounds"]:
+        reason = "max_rounds"
+    elif policy.get("no_gain_rounds") and no_gain >= policy["no_gain_rounds"]:
+        reason = "no_gain"
+    directive = trace[-1]["directive"] if trace else "continue"
+    return {"action": "stop" if reason else "continue",
+            "directive": ("restore_best" if reason and (checkpoint is not None or directive != "keep")
+                          else directive),
+            "stop_reason": reason, "best_round": best_round, "best_metric": best,
+            "cumulative_gain_pct": ((original - best) / original if lower
+                                    else (best - original) / original) * 100,
+            "consecutive_no_gain": no_gain, "rounds": trace}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--brief", required=True)
+    parser.add_argument("--history", required=True, help="JSON array of model measurements")
+    parser.add_argument("--policy", help="JSON object of explicitly declared loop limits")
+    parser.add_argument("--checkpoint", help="Current candidate count and budget between measurements")
+    parser.add_argument("--output", required=True)
     args = parser.parse_args()
-
-    verdict = decision.evaluate_from_root(
-        Path(args.root),
-        {
-            "max_rounds": args.max_rounds,
-            "goal_throughput_pct": args.goal_throughput_pct,
-            "no_gain_pct": args.no_gain_pct,
-            "no_gain_rounds": args.no_gain_rounds,
-            "keep_threshold_mode": args.keep_threshold_mode,
-            "needs_review_policy": args.needs_review_policy,
-        },
-    )
-
-    payload = verdict.as_dict()
-    text = json.dumps(payload, ensure_ascii=False, indent=2)
-    print(text)
-    for warning in verdict.warnings:
-        print(f"[tuner_workflow_eval] WARN: {warning}", file=sys.stderr)
-    if args.output:
-        Path(args.output).write_text(text + "\n", encoding="utf-8")
-    return 2 if verdict.is_blocked else 0
+    try:
+        def read(path):
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+        verdict = evaluate(read(args.brief), read(args.history), read(args.policy) if args.policy else {},
+                           read(args.checkpoint) if args.checkpoint else None)
+    except (OSError, ValueError) as exc:
+        verdict = {"action": "blocked", "directive": "restore_best", "reason": str(exc)}
+    Path(args.output).write_text(json.dumps(verdict, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(verdict, ensure_ascii=False))
+    return 2 if verdict["action"] == "blocked" else 0
 
 
 if __name__ == "__main__":
+    if any(arg == "--root" or arg.startswith("--root=") for arg in sys.argv[1:]):
+        from legacy_artifact_eval import main as artifact_main
+
+        raise SystemExit(artifact_main())
     raise SystemExit(main())

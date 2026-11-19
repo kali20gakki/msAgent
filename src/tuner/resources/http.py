@@ -18,9 +18,18 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-__all__ = ["get_ok", "post_status", "request_json"]
+__all__ = ["get_ok", "post_status", "post_status_detail", "request_json"]
 
 DEFAULT_TIMEOUT_SEC = 30.0
+
+# post_status 的失败信号：连接不可达（URLError/OSError——服务没起来/网络断）
+# 与等待超时（服务在处理但没在时限内返回）。两者此前一律返 0，调用方无从
+# 区分"请求根本没送达"与"服务还在干活"——昇腾 profiler 的 /stop_profile
+# 同步解析耗时数分钟，30 秒超时被误判成"停止失败"，三连败熔断（1119 联调
+# run …20261118-153829 实锤）。0 保留给"没拿到任何 HTTP 状态"的旧语义，
+# 新调用方用 post_status_detail 拿失败原因。
+POST_FAILED = 0
+POST_TIMEOUT = -1
 
 
 def get_ok(url: str, timeout_sec: float = 5.0) -> bool:
@@ -40,15 +49,36 @@ def post_status(url: str, timeout_sec: float = DEFAULT_TIMEOUT_SEC) -> int:
 
     错误码按原值返回而非转为异常：采集起止请求的状态码需要原样记入任务结果，
     便于区分"服务不支持该端点"（404）与"采集已在进行中"（400）等情形。
+    要区分"连接不可达"与"等待超时"的调用方改用 :func:`post_status_detail`。
+    """
+    return post_status_detail(url, timeout_sec)[0]
+
+
+def post_status_detail(url: str, timeout_sec: float = DEFAULT_TIMEOUT_SEC) -> tuple[int, str]:
+    """入：``url`` 目标地址、``timeout_sec`` 超时秒数。
+    出：``(状态码, 失败原因)``——成功时 ``(HTTP 状态码, "")``；失败时
+    ``(POST_FAILED, "unreachable")`` 或 ``(POST_TIMEOUT, "timeout")``。
+
+    失败原因二分：unreachable＝连接层失败（服务没起/网络断，重试大概率同样
+    结果，除非等它起来）；timeout＝服务收到了但在时限内没返回（它可能还在
+    干活——昇腾 profiler 停止即此形态，等它的产物比判它失败更有用）。
     """
     request = urllib.request.Request(url, data=b"", method="POST")
     try:
         with urllib.request.urlopen(request, timeout=timeout_sec) as response:  # noqa: S310
-            return int(response.status)
+            return int(response.status), ""
     except urllib.error.HTTPError as exc:
-        return int(exc.code)
-    except (urllib.error.URLError, OSError, TimeoutError):
-        return 0
+        return int(exc.code), ""
+    except TimeoutError:
+        return POST_TIMEOUT, "timeout"
+    except urllib.error.URLError as exc:
+        # urlopen 把套接字超时裹在 URLError.reason 里（socket.timeout＝
+        # TimeoutError 的别名）——归超时；其余 reason＝连接层失败
+        if isinstance(getattr(exc, "reason", None), TimeoutError):
+            return POST_TIMEOUT, "timeout"
+        return POST_FAILED, "unreachable"
+    except OSError:
+        return POST_FAILED, "unreachable"
 
 
 def request_json(

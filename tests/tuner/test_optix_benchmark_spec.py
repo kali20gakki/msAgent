@@ -1,5 +1,9 @@
 import hashlib
 import json
+import runpy
+import sys
+import types
+from contextlib import nullcontext
 
 import pytest
 from domain_agents.optix.benchmark_spec import perf_args
@@ -99,6 +103,31 @@ def test_named_configs_preserve_frozen_values_and_model():
     assert '"RequestCount": 48' in cfg["dataset"]
     assert '"MinValue": 128, "MaxValue": 128' in cfg["dataset"]
     assert '"MinValue": 32, "MaxValue": 32' in cfg["dataset"]
+
+
+def test_named_dataset_updates_short_name_loader_export(monkeypatch, tmp_path):
+    from domain_agents.optix.benchmark_spec import render_named_configs
+
+    brief, raw = _make(_input())
+    brief["identity"] = {"model": {"name": "qwen", "path": "/models/qwen"}}
+    brief["baseline_reference"] = {"effective_config": {"serving_flags": {"host": "127.0.0.1", "port": 8004}}}
+    base = [{"abbr": "synthetic", "config": {"RequestCount": 10}}]
+    config_module = types.ModuleType("mmengine.config")
+    config_module.read_base = nullcontext
+    synthetic_module = types.ModuleType("ais_bench.benchmark.configs.datasets.synthetic.synthetic_gen_string")
+    synthetic_module.synthetic_datasets = base
+    monkeypatch.setitem(sys.modules, "mmengine.config", config_module)
+    monkeypatch.setitem(sys.modules, synthetic_module.__name__, synthetic_module)
+
+    config_file = tmp_path / "dataset.py"
+    config_file.write_text(render_named_configs(brief, raw)["dataset"], encoding="utf-8")
+    loaded = runpy.run_path(str(config_file))
+    # AISBench short-name discovery consumes the *_datasets export.
+    selected = loaded["synthetic_datasets"][0]["config"]
+    assert selected["RequestCount"] == 48
+    assert selected["StringConfig"]["Input"]["Params"] == {"MinValue": 128, "MaxValue": 128}
+    assert selected["StringConfig"]["Output"]["Params"] == {"MinValue": 32, "MaxValue": 32}
+    assert loaded["datasets"] is loaded["synthetic_datasets"]
 
 
 def test_install_configs_idempotent_and_collision_safe(tmp_path):

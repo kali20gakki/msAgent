@@ -300,7 +300,7 @@ def test_no_ledger_and_no_patch_means_nothing_to_reconcile(tmp_path):
 
 def test_undecidable_blocks_every_phase():
     """无法判定时每个阶段都拦——此刻测出来的数字会被当成结论记进账本。"""
-    for phase in (pm.BASELINE, pm.PROFILE, pm.E_PRIME_REPROFILE, pm.DOMAIN_SERVING):
+    for phase in (pm.BASELINE, pm.PROFILE, pm.DOMAIN_KERNEL, pm.DOMAIN_SERVING):
         decision = decide_next_phase(
             {"phase": phase, "effective_undecidable": "patch 处于半应用状态"}
         )

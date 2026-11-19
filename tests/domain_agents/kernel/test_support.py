@@ -539,6 +539,41 @@ class KernelSupportTests(unittest.TestCase):
         self.assertNotIn("claimed_latency", result["claimed_summary"])
         self.assertTrue(inspect_output(self.context)["contract_validated"])
 
+    def test_round_latency_rides_along_per_round(self):
+        """轮级延迟进 iteration_log（用户裁 11-18）：两条注入路都通，降幅自动折算。
+
+        支持库自己测不到 E2E 延迟（plan 五阶段里 perf 是算子级微秒），所以
+        延迟由代理给：①写进本地账的轮条目 ②交卷时用 round_latency 注入。
+        与 claimed_latency 的分工＝那个是最佳候选一个点、这个是逐轮过程。
+        """
+        self.measure_pair()
+        result = deliver(
+            self.context, self.ref, "candidate-001", summary="fixture change",
+            rationale="synthetic test only", expected_metric="kernel_avg_us",
+            expected_delta_pct=-50, conditions="synthetic",
+            turns_used=0, runtime="unit-test",
+            # 注入路：label → 两轴读数（基线 110.2ms → 候选 101.3ms＝降 8.076%）
+            round_latency={"baseline": {"ttft_ms": 110.2, "tpot_ms": 10.65},
+                           "candidate-001": {"ttft_ms": 101.3, "tpot_ms": 10.9}},
+        )
+        log = read_json(self.context.workspace / result["iteration_log"])
+        row = log["rounds"][0]
+        self.assertEqual(row["ttft_ms"], 101.3)
+        self.assertEqual(row["tpot_ms"], 10.9)
+        # 降幅＝正为变快（TTFT 降了、TPOT 升了故为负）
+        self.assertAlmostEqual(row["ttft_reduction_pct"], 8.076, places=2)
+        self.assertLess(row["tpot_reduction_pct"], 0)
+        # 同行并存两个层级：算子级微秒与 E2E 毫秒
+        self.assertIn("kernel_avg_us", row)
+        self.assertTrue(inspect_output(self.context)["contract_validated"])
+
+    def test_round_latency_absent_keeps_the_keys_out(self):
+        """没交延迟＝键不在场（不写 null 占位、不造 0）。"""
+        result = self.deliver_pair()
+        row = read_json(self.context.workspace / result["iteration_log"])["rounds"][0]
+        for key in ("ttft_ms", "tpot_ms", "ttft_reduction_pct", "tpot_reduction_pct"):
+            self.assertNotIn(key, row)
+
     def test_full_domain_delivery(self):
         result = self.deliver_pair()
         self.assertEqual(result["status"], "completed")
@@ -620,10 +655,17 @@ class KernelSupportTests(unittest.TestCase):
         self.assertIn("error", json.loads(p.stderr))
         self.assertFalse(self.context.result_path.exists())
 
-    def test_env_reap_mark_not_in_child(self):
+    def test_env_reap_mark_flows_to_self_test_children(self):
+        """③修（1119 联调实锤）：自测阶段的 REAP 标记必须传给子进程。
+
+        此前这里断言相反方向（标记不进子进程）——那正是孤儿服务漏收的根因：
+        自测经 serve 脚本拉起的服务进程 daemonize 脱管（父死归 PID 1），
+        摘了标记＝collect 侧 reap_by_mark 扫不到＝49GB 级孤儿占卡堵下一域
+        （serving 交接 spawn_busy_refused）。带标记＝死后由 collect 收割，
+        这正是 spawn 打标的目的。双向对照：parent-only 值原样可见。"""
         plan = read_json(self.root / self.ref)
         plan["build"] = {"argv": [sys.executable, "-c",
-                            "import os; assert 'TUNER_DOMAIN_REAP_MARK' not in os.environ"]}
+                            "import os; assert os.environ['TUNER_DOMAIN_REAP_MARK'] == 'parent-only'"]}
         atomic_json(self.root / self.ref, plan)
         prepare(self.context, self.ref)
         with patch.dict(os.environ, {"TUNER_DOMAIN_REAP_MARK": "parent-only"}):

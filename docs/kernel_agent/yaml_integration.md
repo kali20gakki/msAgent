@@ -1,8 +1,8 @@
 # Kernel 独立角色配置与调用
 
-源码配置统一为 `src/domain_agents/kernel/agent-sdk.yaml`，role_id=kernel。源码仓不创建 `.tuner`，不保留 kernel-agent-sdk.yml。用户安装目录仍采用 `.tuner/agent-sdk.yaml` 默认约定；安装器须部署资源并重算相对路径。
+源码配置为 `src/domain_agents/kernel/agent-sdk.yaml`，role_id=kernel。用户安装目录采用 `.tuner/agent-sdk.yaml` 默认约定；安装器须部署资源并重算相对路径。
 
-当前不接入旧 Coordinator、runner 或相位表，不替换 operator。源码调试显式指定配置：
+源码调试显式指定配置：
 
 ```python
 async with AgentSDK(config_path=checkout / "src/domain_agents/kernel/agent-sdk.yaml") as sdk:
@@ -36,10 +36,10 @@ cleanup(context) 是 async 回调，租借型必填，必须停止并等待实�
 
 ## 技能与 MCP
 
-- `tuner:*` 覆盖当前全部 8 项 tuner 技能；新增直接子目录 SKILL.md 会自动纳入。此前逐项列举只是固定快照，无接口上的必要。
-- operator 保留 5 项，accuracy/profiler/basic 按需选择，增加 benchmark:run-aisbench-evaluation 补齐跨技能引用，当前共 18 项。
-- 原生插件名为 role-skills:<id>，整目录复制保留脚本/资料。历史 get_skill(...) 映射到插件或资源文件。
-- 恢复 msprof-mcp 与 cannbot-skills 的显式连接和精确工具授权，工具名依据仓库设计清单与 cannbot_mcp.TOOLS。部署须安装真实服务；SDK 连接并校验，缺命令或工具即失败。服务升级须同步核对接口。
+- tuner 显式选择 11 项操作技能；新增技能需核对职责与依赖后接入。完整流程由 agent.md 组织。
+- operator 选择 5 项，`profiler:*` 提供完整整网分析能力，另选择 accuracy/basic 与 benchmark:run-aisbench-evaluation。具体以 YAML 和解析结果为准。
+- 原生插件名为 role-skills:<id>，整目录复制保留脚本/资料，通过原生 Skill 或读取插件内资源使用。
+- msprof-mcp 与 cannbot-skills 使用显式连接和精确工具授权，工具名依据仓库设计清单与 cannbot_mcp.TOOLS。部署须安装真实服务；SDK 连接并校验，缺命令或工具即失败。服务升级须同步核对接口。
 - application/subagents 为空；独立审查由宿主接口提供。shell 不构成 OS 沙箱，资源和读写隔离由部署方落实。
 
 ## 独立支持与验收

@@ -38,14 +38,29 @@ def _inputs(phase: str, **kw) -> dict:
 
 
 def test_decide_performs_no_io(monkeypatch):
-    """Kernel agent 的出口判定不读取磁盘。"""
+    """CONTROL 出口的相位判定不读取磁盘（control_decision 纯函数）。"""
     def _boom(*args, **kwargs):
         raise AssertionError("decide_next_phase 不得执行任何 IO")
 
     monkeypatch.setattr(builtins, "open", _boom)
     monkeypatch.setattr(Path, "read_text", _boom)
     monkeypatch.setattr(Path, "is_dir", _boom)
-    decision = decide_next_phase(_inputs(pm.E_PRIME_REPROFILE, kernel_agent_result={"status": "completed"}))
+    decision = decide_next_phase(_inputs(
+        pm.DOMAIN_KERNEL,
+        domain_state="DOMAIN_CONTROL",
+        slot="kernel",
+        result_status="completed",
+        round_outcome="delivered",
+        run_dir=str(Path(".")),
+        macro_cycle=0,
+        slot_invocation_no=1,
+        cycle_gain_pct=None,
+        remaining_budget_s=20_000.0,
+        min_run_window_s=3600,
+        max_rounds=None,
+        search_space_remaining=True,
+        next_domain_phase=None,
+    ))
     assert decision is not None and decision.target == pm.CLOSE
 
 
@@ -238,8 +253,15 @@ def test_profile_code_state_must_match():
 
 def test_kernel_agent_needs_input_blocks_with_recovery_instruction():
     decision = decide_next_phase(_inputs(
-        pm.E_PRIME_REPROFILE,
-        kernel_agent_result={"status": "needs_input", "status_detail": "缺输入"},
+        pm.DOMAIN_KERNEL,
+        domain_state="DOMAIN_CONTROL",
+        slot="kernel",
+        result_status="needs_input",
+        round_outcome="needs_input",
+        status_detail="缺输入",
+        run_dir=str(Path(".")),
+        macro_cycle=0,
+        slot_invocation_no=1,
     ))
     assert decision is not None and decision.target == pm.BLOCKED
     assert decision.blocked_reason == "BLOCKED_KERNEL_NEEDS_INPUT"
@@ -249,9 +271,20 @@ def test_kernel_agent_needs_input_blocks_with_recovery_instruction():
 def test_kernel_agent_partial_without_measurement_closes_as_no_gain():
     """缺乏实测增益时衰减闸关闭，不凭 agent 的 partial 声明无限重启。"""
     decision = decide_next_phase(_inputs(
-        pm.E_PRIME_REPROFILE,
-        kernel_agent_result={"status": "partial"},
-        kernel_agent_invocation_no=1,
+        pm.DOMAIN_KERNEL,
+        domain_state="DOMAIN_CONTROL",
+        slot="kernel",
+        result_status="partial",
+        round_outcome="delivered",
+        run_dir=str(Path(".")),
+        macro_cycle=0,
+        slot_invocation_no=1,
+        cycle_gain_pct=None,
+        remaining_budget_s=20_000.0,
+        min_run_window_s=3600,
+        max_rounds=None,
+        search_space_remaining=True,
+        next_domain_phase=None,
     ))
     assert decision is not None and decision.target == pm.CLOSE
     assert decision.reason == pm.ExitReason.STOP_NO_GAIN

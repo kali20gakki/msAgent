@@ -38,6 +38,10 @@ def materialize_kernel_brief(
     entry: str,
     code_id: str,
     time_budget: dict[str, float] | None = None,
+    prior_artifacts: tuple[str, ...] = (),
+    prior_state: str | None = None,
+    prior_private_state: str | None = None,
+    prior_workspace: str | None = None,
 ) -> Path:
     """入：``run_dir`` run 根、``resolved`` 已解析配置、``params`` run 级参数、
     ``macro_cycle`` 宏周期号、``invocation_no`` KERNEL 这个槧位名自己被
@@ -95,12 +99,12 @@ def materialize_kernel_brief(
     # 策展目录（run 根/kernel_context/）：测试计划书（kernel_context.json——
     # 隔离源码树/文件清单/cases/测量命令/独立 reference）与其引用件由操作者
     # 预先摆入；每文件同时进 shared_evidence.prior_artifacts 与 read_only_paths
-    # （kernel agent 的 context.evidence_reference 两面都查）。目录缺席＝零
-    # 注入＝agent 报 needs_input 停车等补料
-    prior_artifacts: list[str] = []
+    # （kernel agent 的 context.evidence_reference 两面都查）。此目录可选；
+    # 普通模型任务使用冻结配置中的源码与负载，不依赖预制算子计划。
+    artifacts: list[str] = list(prior_artifacts)
     curated = run_dir / "kernel_context"
     if curated.is_dir():
-        prior_artifacts.extend(
+        artifacts.extend(
             str(item) for item in sorted(curated.rglob("*")) if item.is_file()
         )
     # PRELUDE 原始画像产物（数据边界＝原始采集件，中间蒸馏层已裁）：manifest＋
@@ -108,13 +112,27 @@ def materialize_kernel_brief(
     # 摸路径（惯例发现对布局变更是盲的；prior_artifacts 双落 shared_evidence
     # 与 read_only_paths，agent 侧 evidence_reference 引用才过得了围栏）。
     # 取最新有 manifest 的轮（reloop 重画像＝新轮件在场、旧轮原样留档）。
-    manifests = sorted(run_dir.glob("round-*/profile_manifest.json"))
+    manifests = sorted(
+        (p for p in run_dir.glob("round-*/profile_manifest.json")
+         if p.parent.name.removeprefix("round-").isdigit()),
+        key=lambda p: int(p.parent.name.removeprefix("round-")),
+    )
     if manifests:
         latest = manifests[-1]
         profiling_dir = latest.parent / "profiling"
-        prior_artifacts.append(str(latest))
+        artifacts.append(str(latest))
         if profiling_dir.is_dir():
-            prior_artifacts.append(str(profiling_dir))
+            artifacts.append(str(profiling_dir))
+
+    # 只从调用方的配置与历史调用传递读取范围，不探测/放行整个安装目录。
+    read_only = [str(value) for key in (
+        "vllm_ascend_root", "vllm_root", "model_path", "tokenizer_path",
+    ) if isinstance((value := resolved.get(key)), str) and value.strip()]
+    aisbench = resolved.get("aisbench_args") or {}
+    for value in (aisbench.get("model_path"), aisbench.get("custom_dataset_path"),
+                  params.get("custom_dataset_path"), prior_workspace):
+        if isinstance(value, str) and value.strip() and value not in read_only:
+            read_only.append(value)
 
     budget_minutes = params.get("budget_minutes")
     window_s = (
@@ -155,7 +173,10 @@ def materialize_kernel_brief(
         # 声明过 SLO 的轴同时作无回退轴（两道门并列，见上）
         no_regression_axes=tuple(sorted(latency_slo)),
         time_budget=time_budget,
-        prior_artifacts=tuple(prior_artifacts),
+        prior_artifacts=tuple(artifacts),
+        read_only_paths=tuple(read_only),
+        prior_state=prior_state,
+        prior_private_state=prior_private_state,
         entry=entry,
         result_name=KERNEL_RESULT_NAME,
         grant=grant,

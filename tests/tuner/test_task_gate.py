@@ -298,7 +298,7 @@ def test_tamper_block_applies_to_every_phase():
         pm.PREFLIGHT,
         pm.BASELINE,
         pm.PROFILE,
-        pm.E_PRIME_REPROFILE,
+        pm.DOMAIN_KERNEL,
         pm.DOMAIN_SERVING,
         pm.DOMAIN_QUANT,
         pm.DOMAIN_HYPERPARAM,

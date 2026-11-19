@@ -140,7 +140,7 @@ python src/run.py tuner resume <run_dir> --unblock --detach --json
 ## 4. 查询与报告
 
 ```bash
-python src/run.py tuner code-id --expect 'E_PRIME_REPROFILE' --json
+python src/run.py tuner code-id --expect 'DOMAIN_KERNEL' --json
 python src/run.py tuner status <run_dir> --json
 python src/run.py tuner events <run_dir> --since 540 --limit 50 --json
 python src/run.py tuner events <run_dir> --type phase_decision --follow
