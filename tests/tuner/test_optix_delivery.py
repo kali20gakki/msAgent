@@ -1,0 +1,63 @@
+import json
+import pytest
+from domain_agents.optix.delivery import build_proposal
+from tuner.domains.result import validate_domain_proposal
+
+
+def setup_case(tmp_path):
+    trial = {"candidate_id": "r1-a", "error": None, "performance": {"throughput": 5.0}}
+    (tmp_path / "best_result.json").write_text(json.dumps({**trial, "source_ref": "results.round-1.json#trials[0]"}))
+    (tmp_path / "results.round-1.json").write_text(json.dumps({"round": 1, "trials": [trial]}))
+    argv = ["vllm", "serve", "/model", "--port", "8004", "--tensor-parallel-size", "8", "--max-num-seqs", "8"]
+    (tmp_path / "serve_command.json").write_text(json.dumps({"argv": argv}))
+    return {
+        "identity": {"model": {"path": "/model"}},
+        "baseline_reference": {"launch": {"argv": argv, "env": {"ASCEND_RT_VISIBLE_DEVICES": "8,9"}}},
+        "objective": {"maximize": "throughput_qps", "constraints": {"forbidden_changes": ["tp_degree"]}},
+        "resource_grant": {"service_ports": {"node": [8004]}},
+    }
+
+
+def test_real_trial_to_valid_snapshot(tmp_path):
+    b = setup_case(tmp_path)
+    proposal = build_proposal(b, tmp_path)
+    assert validate_domain_proposal(proposal, path="proposal.json") == []
+    assert proposal["change"]["serving_flags"]["tensor-parallel-size"] == "8"
+    assert proposal["internal_validation"]["observed"]["throughput"] == 5.0
+
+
+def test_reject_unmeasured_or_changed_fixed_parameter(tmp_path):
+    b = setup_case(tmp_path)
+    path = tmp_path / "serve_command.json"
+    doc = json.loads(path.read_text())
+    doc["argv"][6] = "4"
+    path.write_text(json.dumps(doc))
+    with pytest.raises(ValueError, match="forbidden"):
+        build_proposal(b, tmp_path)
+    setup_case(tmp_path)
+    (tmp_path / "results.round-1.json").write_text(
+        json.dumps({"trials": [{"candidate_id": "r1-a", "error": "failed"}]})
+    )
+    with pytest.raises(ValueError, match="successful measured"):
+        build_proposal(b, tmp_path)
+
+
+def test_delivery_cli_from_tuner_brief(tmp_path):
+    from pathlib import Path
+    from domain_agents.optix.delivery import main
+    from tuner.domains.brief import build_domain_brief
+    from test_domain_reference_plugin import _sources, RESOLVED_BOTH_AXES
+
+    brief = build_domain_brief(_sources(tmp_path, RESOLVED_BOTH_AXES, slot="hyperparam"))
+    workspace = Path(brief["process"]["workspace_dir"])
+    run = workspace / "optix-run"
+    run.mkdir(parents=True)
+    brief_path = workspace / "handoff_brief.json"
+    brief_path.write_text(json.dumps(brief), encoding="utf8")
+    trial = {"candidate_id": "r1-a", "error": None, "performance": {"generate_speed": 100.0}}
+    (run / "results.round-1.json").write_text(json.dumps({"trials": [trial]}))
+    (run / "best_result.json").write_text(json.dumps({**trial, "source_ref": "results.round-1.json#trials[0]"}))
+    (run / "serve_command.json").write_text(json.dumps({"argv": brief["baseline_reference"]["launch"]["argv"]}))
+    assert main(["--brief", str(brief_path), "--run-dir", str(run)]) == 0
+    proposal = json.loads((workspace / "proposals" / "optix-best.json").read_text(encoding="utf8"))
+    assert validate_domain_proposal(proposal, path="proposal") == []

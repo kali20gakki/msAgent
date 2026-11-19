@@ -143,6 +143,12 @@ BUILTIN_AGENTS: dict[str, dict] = {
             BRIEF_PLACEHOLDER,
         ),
     },
+    "hyperparam": {
+        "entry": "optix-agent",
+        "invocation": (PYTHON_PLACEHOLDER, "-m", "domain_agents.optix.entry", BRIEF_PLACEHOLDER),
+        "lease_window_s_default": 14400,
+        "min_run_window_s": 3600,
+    },
 }
 
 # 允许出现在模板里的占位符全集；模板含表外 ``{...}`` 字样即开发期断言拦下
