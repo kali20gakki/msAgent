@@ -41,6 +41,11 @@ def _claimed_latency(args) -> dict | None:
     """出：``--claimed-latency`` 解析出的对象（薄包装，见 :func:`_json_arg`）。"""
     return _json_arg(args, "claimed_latency")
 
+
+def _claimed_throughput(args) -> dict | None:
+    """出：``--claimed-throughput`` 解析出的对象（薄包装，同上）。"""
+    return _json_arg(args, "claimed_throughput")
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--brief", type=Path, required=True)
@@ -94,6 +99,11 @@ def main(argv: list[str] | None = None) -> int:
     # 真测出来的数字连带整卷一起被拒——真机 115 实锤）
     p.add_argument("--claimed-latency", metavar="JSON",
                    help='延迟声明 JSON，如 \'{"ttft_ms": 101.3, "tpot_ms": 10.9}\'')
+    # 吞吐声明面：算出 claimed_e2e_delta_pct 的那两个绝对读数。没有这个位时
+    # 代理只能把它们塞进 claimed_vs 的自由文本，机器读不出来（真机实锤）
+    p.add_argument("--claimed-throughput", metavar="JSON",
+                   help='吞吐声明 JSON，如 \'{"throughput_qps": 169.78,'
+                        ' "baseline_throughput_qps": 157.33}\'')
     # 轮级延迟（label → 两轴毫秒读数）：自己跑 E2E pair 的代理用它交逐轮账，
     # 降幅由 baseline 轮同轴读数自动折算
     p.add_argument("--round-latency", metavar="JSON",
@@ -106,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--runtime", required=True)
     p.add_argument("--budget-exhausted", action="store_true")
     p.add_argument("--claimed-latency", metavar="JSON", help="同 deliver 的同名旗标")
+    p.add_argument("--claimed-throughput", metavar="JSON", help="同 deliver 的同名旗标")
     p.add_argument("--round-latency", metavar="JSON", help="同 deliver 的同名旗标")
     args = parser.parse_args(argv)
     try:
@@ -146,12 +157,14 @@ def main(argv: list[str] | None = None) -> int:
                              confidence=args.confidence, status=args.status,
                              turns_used=args.turns_used, runtime=args.runtime,
                              claimed_latency=_claimed_latency(args),
+                             claimed_throughput=_claimed_throughput(args),
                              round_latency=_json_arg(args, "round_latency"))
         elif args.command == "negative-result":
             output = negative_result(context, status=args.status, detail=args.detail,
                                      turns_used=args.turns_used, runtime=args.runtime,
                                      budget_exhausted=args.budget_exhausted,
                                      claimed_latency=_claimed_latency(args),
+                                     claimed_throughput=_claimed_throughput(args),
                                      round_latency=_json_arg(args, "round_latency"))
         else:
             output = inspect_output(context)

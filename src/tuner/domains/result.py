@@ -111,6 +111,8 @@ _CLAIMED_KEYS = frozenset(
         "best_round",
         # 延迟声明面（可选键——不在场合法，故 result 不更版）
         "claimed_latency",
+        # 吞吐声明面（同上：可选键、不更版）
+        "claimed_throughput",
     }
 )
 # claimed_latency 的键面：候选侧两轴绝对值（SLO 绝对门的对照面）＋基线侧
@@ -123,6 +125,17 @@ _CLAIMED_LATENCY_KEYS = frozenset(
         "baseline_tpot_ms",
         "ttft_reduction_pct",
         "tpot_reduction_pct",
+        "measured_vs",
+    }
+)
+# 吞吐声明面的键集。轴名自带单位（与 brief 的 maximize 轴同一套词汇：
+# ``throughput_qps``——见 domains/brief.py::DEFAULT_MAXIMIZE_AXIS）。
+# **这里不设百分比位**：吞吐的相对口径已经有 ``claimed_e2e_delta_pct``
+# 这个唯一位置，再开一个会出现两个能互相矛盾的来源。
+_CLAIMED_THROUGHPUT_KEYS = frozenset(
+    {
+        "throughput_qps",
+        "baseline_throughput_qps",
         "measured_vs",
     }
 )
@@ -945,6 +958,7 @@ def _check_claimed_summary(
             f"应为 null 或非空字符串（声明的对照基准），实际为 {group.get('claimed_vs')!r}",
         )
     _check_claimed_latency(group.get("claimed_latency"), errors=errors)
+    _check_claimed_throughput(group.get("claimed_throughput"), errors=errors)
 
     best_round = group.get("best_round")
     if best_round is not None and (
@@ -1026,6 +1040,71 @@ def _check_claimed_latency(group: Any, *, errors: list[FieldError]) -> None:
         _err(
             errors,
             "claimed_summary.claimed_latency",
+            "measured_vs",
+            f"应为 null 或非空字符串（测量口径/对照说明），实际为 {measured_vs!r}",
+        )
+
+
+def _check_claimed_throughput(group: Any, *, errors: list[FieldError]) -> None:
+    """claimed_throughput：吞吐声明面（候选与基线的绝对读数）——缺席合法、在场查型。
+
+    为什么要有这个位（真机实证，联调 run …20261118-153829）：代理测出来的是
+    一对绝对值——``AISBench adjacent pair 157.33 -> 169.78 qps (+7.91%)``。
+    但 claimed_summary 此前只有 ``claimed_e2e_delta_pct`` 一个**百分比**位，
+    两个绝对读数无处可放，于是代理把基线值塞进了 ``claimed_vs`` 的自由文本
+    （``"same-window AISBench baseline (base-r2, 157.33 qps) on card 8"``），
+    而候选的 169.78 qps **在交卷件里一个字都没留下**。塞进自由文本的数字
+    机器读不出来，等于只在人眼前存在。这与当初给延迟开 ``claimed_latency``
+    是同一类缺口：代理确实测了，契约没给位置。
+
+    **与 claimed_e2e_delta_pct 的分工**：百分比只有那一个位置，本段不设
+    百分比键——两个能各自独立填写的百分比迟早互相矛盾，而对不上的时候没有
+    任何判据能说哪个对。本段放的是**算出那个百分比的两个原始读数**。
+
+    键名自带单位（``throughput_qps``），与 brief 的 maximize 轴同一套词汇。
+    与脊柱的关系同 claimed_latency：这里是**声明列**，权威数在脊柱侧账本，
+    claims 永不进门（§0 铁律三）。
+    """
+    if group is None:
+        return
+    if not isinstance(group, dict):
+        _err(
+            errors,
+            "claimed_summary",
+            "claimed_throughput",
+            f"应为 null 或对象（吞吐声明面），实际为 {type(group).__name__}",
+        )
+        return
+    _reject_unknown(
+        group,
+        _CLAIMED_THROUGHPUT_KEYS,
+        where="claimed_summary.claimed_throughput",
+        errors=errors,
+    )
+    # 两个吞吐位：非负数值或 null（0 合法——真有一次都没跑完的形态）
+    for key in ("throughput_qps", "baseline_throughput_qps"):
+        value = group.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            _err(
+                errors,
+                "claimed_summary.claimed_throughput",
+                key,
+                f"应为 null 或数值（每秒请求数），实际为 {value!r}",
+            )
+        elif float(value) < 0:
+            _err(
+                errors,
+                "claimed_summary.claimed_throughput",
+                key,
+                f"吞吐读数不应为负，实际为 {value}",
+            )
+    measured_vs = group.get("measured_vs")
+    if measured_vs is not None and not _is_str(measured_vs):
+        _err(
+            errors,
+            "claimed_summary.claimed_throughput",
             "measured_vs",
             f"应为 null 或非空字符串（测量口径/对照说明），实际为 {measured_vs!r}",
         )

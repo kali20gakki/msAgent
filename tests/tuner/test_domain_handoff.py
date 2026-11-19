@@ -740,6 +740,66 @@ def test_claimed_latency_gives_ttft_and_tpot_a_contract_slot():
     )
 
 
+def test_claimed_throughput_gives_the_absolute_numbers_a_slot():
+    """claimed_throughput（用户诉求 11-19）：吞吐绝对读数的声明位——缺席合法、
+    在场查型、表外键拒。
+
+    为什么要有这个位（联调 run …20261118-153829 实证）：代理测出来的是一对
+    绝对值（`AISBench adjacent pair 157.33 -> 169.78 qps (+7.91%)`），而
+    claimed_summary 只有 claimed_e2e_delta_pct 这个**百分比**位——两个绝对
+    读数无处可放，于是代理把基线值塞进 claimed_vs 的自由文本
+    （"same-window AISBench baseline (base-r2, 157.33 qps) on card 8"），
+    候选的 169.78 qps 在交卷件里一个字都没留。塞进自由文本的数字机器读不出，
+    等于只在人眼前存在。与 claimed_latency 同族的缺口。
+    """
+    # 缺席合法（可选键＝向后兼容扩张，result 不更版）
+    result = _result()
+    assert "claimed_throughput" not in result["claimed_summary"]
+    assert validate_domain_result(result, path=RESULT_PATH) == []
+
+    # 显式 null 也合法（「没测」）
+    result = _result()
+    result["claimed_summary"]["claimed_throughput"] = None
+    assert validate_domain_result(result, path=RESULT_PATH) == []
+
+    # 完整形＝真机那对读数：候选＋基线＋口径说明
+    result = _result()
+    result["claimed_summary"]["claimed_throughput"] = {
+        "throughput_qps": 169.78,
+        "baseline_throughput_qps": 157.33,
+        "measured_vs": "same-window AISBench adjacent pair on card 8",
+    }
+    assert validate_domain_result(result, path=RESULT_PATH) == []
+
+    # 百分比只有 claimed_e2e_delta_pct 一个位置：本段再开一个百分比键＝表外拒
+    # （两个可独立填写的百分比迟早互相矛盾，对不上时无判据可裁）
+    result = _result()
+    result["claimed_summary"]["claimed_throughput"] = {
+        "throughput_qps": 169.78,
+        "gain_pct": 7.91,
+    }
+    errors = validate_domain_result(result, path=RESULT_PATH)
+    assert errors and any("词表" in e.message for e in errors)
+
+    # 吞吐位查型：字符串/布尔/负数拒
+    for bad in ("169.78", True, -1):
+        result = _result()
+        result["claimed_summary"]["claimed_throughput"] = {"throughput_qps": bad}
+        assert validate_domain_result(result, path=RESULT_PATH) != [], bad
+
+    # 0 合法（真有一次都没跑完的形态，不当坏值拦）
+    result = _result()
+    result["claimed_summary"]["claimed_throughput"] = {"throughput_qps": 0}
+    assert validate_domain_result(result, path=RESULT_PATH) == []
+
+    # 整段给成非对象＝拒
+    result = _result()
+    result["claimed_summary"]["claimed_throughput"] = 169.78
+    assert "claimed_throughput" in _fields(
+        validate_domain_result(result, path=RESULT_PATH)
+    )
+
+
 def test_provenance_is_the_audit_face():
     """provenance（§2——审计面）：agent 三键/ timing 四键 / budget_exhausted
     逐面必填——起止/墙钟/turns 是预算账本扣账依据。"""

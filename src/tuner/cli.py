@@ -35,6 +35,7 @@ STOP_REASON_TEXT = {
     "budget_exhausted": "已达时间预算",
     "tick_limit": "已达 tick 上限",
     "paused": "已暂停（收到暂停请求，在 tick 边界停泊）",
+    "crashed": "已崩溃收口（tick 循环未捕获异常；服务已停、卡与端口已释放）",
 }
 
 
@@ -705,6 +706,12 @@ def _report_outcome(outcome: RunOutcome, run_dir: Path) -> None:
     elif outcome.stop_reason == "blocked":
         console.print(
             f"\n排除阻塞原因后可继续：\n  python src/run.py tuner resume {run_dir} --unblock"
+        )
+    elif outcome.stop_reason == "crashed":
+        console.print(
+            f"\n崩溃已收口（服务已停、卡与端口已释放）。排查后续跑（无需 --unblock）：\n"
+            f"  python src/run.py tuner resume {run_dir}\n"
+            f"完整 traceback 另见 run 日志与 events 的 run_stopped"
         )
 
 

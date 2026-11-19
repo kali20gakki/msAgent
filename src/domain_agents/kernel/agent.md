@@ -230,6 +230,7 @@ python <tuner-workflow-controller技能目录>/scripts/tuner_workflow_eval.py \
 - 完整模型任务的 completed/exhausted，以及预算正常结束的 partial，须引用 tuner_workflow_eval.py 的 action=stop 产物与 stop_reason；模型不得自行判收敛。completed：完整范围循环正常结束且有提案；partial：预算尽但有 best-so-far 提案；无提案交 exhausted/needs_input/failed，proposals=[]，说明真实原因。SDK 最大轮数/硬超时是异常预算退出，不等于搜索空间穷尽，不补造 stop；记录实际退出原因及已验证 best。
 - result 仅含 schema_version、brief_id、status、status_detail、identity_echo、proposals、iteration_log、private_state、claimed_summary、provenance。提案路径相对 workspace，附件按协议相对 evidence_dir，hash 对应实际内容。
 - 单算子/模型自测均是 claim，不是框架终审。未测 E2E 时 claimed_e2e_delta_pct/claimed_vs/best_round 为 null。实测延迟写 claimed_summary.claimed_latency 合法键，不自造 single_op_validation 等顶层字段。
+- 实测吞吐的两个绝对读数写 claimed_summary.claimed_throughput（`throughput_qps` 候选侧、`baseline_throughput_qps` 基线侧、`measured_vs` 口径说明），**不要塞进 claimed_vs 的自由文本**——那里的数字机器读不出来，交卷件里就等于没有。百分比仍只写 claimed_e2e_delta_pct 一个位置，该段不要再开 `gain_pct` 之类的键（表外键会被拒收）。
 - iteration_log 按现役路径协议记录保留/淘汰证据，详细 workflow 账作引用。provenance 记真实身份、计时和调用方已知 turns，不能用实验次数/猜测替代 SDK num_turns。
 - SDK 返回 text 与 data_json；后者是已写 result 同一对象的 JSON 字符串，不只返回报告路径或 package_manifest。
 

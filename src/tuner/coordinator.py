@@ -177,6 +177,9 @@ class Coordinator:
             running_count=self.dispatcher.running_count,
         )
         self._idle_ticks = 0
+        # 已完成的 tick 数——崩溃兜底（:meth:`run` 的异常面）要用它报进度，
+        # 故存在实例上而非只作循环局部变量
+        self._ticks_done = 0
         # 代码身份要**尽早**算：进程刚 import 完，磁盘上的文件还没机会被换掉。
         # 放到 tick 里算就会算成"当前磁盘"而不是"本进程跑的那份"。
         self._code = self._observe_code_identity()
@@ -196,8 +199,58 @@ class Coordinator:
         入：``max_ticks`` tick 数上限（防御性上限，正常结束由阶段决定）、
         ``deadline`` 截止时刻（``time.monotonic`` 基准），超过即按预算耗尽结束。
         出：:class:`RunOutcome`。
+
+        **异常兜底**：循环里任何没被下层接住的异常都在此收口为
+        ``crashed``（而不是让它穿过 run 冒到 CLI）。理由是 run 的收尾是
+        一整套记账——``run_stopped`` 事件、runs 行的 ``stop_reason``、
+        停服释放卡与端口（见 :meth:`_record_stop`）。异常穿出去时这三件
+        一件都不发生：盘上看这个 run 还"在跑"（stop_reason 为空）、卡和
+        端口还占着、事件流里没有任何交代，而进程其实已经没了——与挂死
+        的现场特征一模一样，排查时先要花时间区分这两种。收口成 crashed
+        后这些照常做，原始 traceback 进停泊文案，``resume`` 可续（崩溃
+        不是人工门禁，不需要 ``--unblock``）。
+
+        ``BaseException``（Ctrl+C／SystemExit）**不接**——那是人或运行时
+        要求立刻走人，按原样冒出去。
         """
+        try:
+            return self._run_loop(max_ticks=max_ticks, deadline=deadline)
+        except Exception as exc:  # noqa: BLE001 - 收口面：任何漏网异常都要落账
+            return self._crashed_outcome(exc)
+
+    def _crashed_outcome(self, exc: Exception) -> RunOutcome:
+        """入：``exc`` 冒到 :meth:`run` 的异常。出：``crashed`` 的 RunOutcome
+        （已落 ``run_stopped`` 事件、runs 行 stop_reason 与停服释放）。
+
+        落账本身可能再炸（库坏、盘满）——那时不让它盖住原始异常：记账失败
+        只是少了档，而调用方拿不到真死因才是排查的死路。
+        """
+        import traceback
+
+        summary = f"{type(exc).__name__}: {exc}"
+        detail = (
+            f"tick 循环未捕获异常，run 按 crashed 收口（已停服释放卡与端口）：{summary}\n"
+            f"{traceback.format_exc()[-1500:]}"
+            "——排查后 resume 续跑（崩溃不是人工门禁，无需 --unblock）"
+        )
+        try:
+            self._record_stop("crashed", detail)
+        except Exception:  # noqa: BLE001 - 记账失败不许盖住原始死因
+            pass
+        return RunOutcome(
+            self.machine.phase,
+            self.machine.round_no,
+            self._ticks_done,
+            "crashed",
+            detail,
+        )
+
+    def _run_loop(
+        self, *, max_ticks: int = 1000, deadline: float | None = None
+    ) -> RunOutcome:
+        """:meth:`run` 的循环体（异常兜底在调用方）。"""
         ticks = 0
+        self._ticks_done = 0
         # 预算同时约束 agent 调起（见 _agent_deadline）。原先调起读的是一个没有
         # 产出方的 params["deadline"]，故从没被限制过
         self._run_deadline = deadline
@@ -221,6 +274,7 @@ class Coordinator:
                 return paused
             ticks += 1
             outcome = self.tick()
+            self._ticks_done = ticks
             if outcome.stop_reason:
                 return RunOutcome(
                     outcome.phase,

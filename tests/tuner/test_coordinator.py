@@ -1917,3 +1917,82 @@ def test_kernel_human_required_collect_can_rearm_once_after_unblock(tmp_path, mo
         assert len(coordinator.store.events(event_type="domain_round_rearmed")) == 1
     finally:
         coordinator.close()
+
+
+def test_unhandled_tick_exception_closes_the_run_as_crashed(tmp_path):
+    """tick 里漏网的异常在 run 边界收口为 crashed，而不是穿过去冒到 CLI。
+
+    为什么（用户 11-19 指出）：run 的收尾是一整套记账——run_stopped 事件、
+    runs 行 stop_reason、停服释放卡与端口。异常穿出去时这三件一件都不发生：
+    盘上看这个 run 还「在跑」（stop_reason 空）、卡和端口还占着、事件流里
+    没有任何交代，而进程已经没了——与挂死的现场特征一模一样，排查要先花
+    时间区分这两种。判据＝三件照做＋原始死因进文案＋ticks 照报。
+    """
+    coordinator = make_coordinator(tmp_path, service=FakeService(healthy=True))
+    try:
+        boom = RuntimeError("tick 内部炸了")
+
+        def explode():
+            raise boom
+
+        coordinator.tick = explode
+        # 服务在跑着才验得到「崩溃也释放卡与端口」——服务没起时 _release_service
+        # 本就空转，那种断言验不到东西
+        coordinator.deps.services.running = True
+        outcome = coordinator.run(max_ticks=5)
+
+        assert outcome.stop_reason == "crashed"
+        # 原始死因进 outcome 文案（排查第一手，不必去翻日志）
+        assert "RuntimeError" in outcome.detail and "tick 内部炸了" in outcome.detail
+        # 续跑指路：崩溃不是人工门禁，不需要 --unblock
+        assert "--unblock" in outcome.detail and "无需" in outcome.detail
+
+        # 三件记账照做：事件、run 行、停服
+        stops = coordinator.store.events(event_type="run_stopped")
+        assert stops and stops[-1]["payload"]["reason"] == "crashed"
+        assert "RuntimeError" in stops[-1]["payload"]["detail"]
+        assert (coordinator.store.get_run() or {}).get("stop_reason") == "crashed"
+        service = coordinator.deps.services
+        assert service.stop_count >= 1 and not service.running, (
+            "崩溃收口必须停服释放卡与端口"
+        )
+    finally:
+        coordinator.close()
+
+
+def test_crash_bookkeeping_failure_does_not_mask_the_real_cause(tmp_path):
+    """记账本身再炸时不许盖住原始死因——少一份档可以，拿不到真死因是排查死路。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        def explode():
+            raise RuntimeError("原始死因")
+
+        def record_explode(reason, detail=""):
+            raise OSError("库坏了")
+
+        coordinator.tick = explode
+        coordinator._record_stop = record_explode  # noqa: SLF001 - 故障注入面
+        outcome = coordinator.run(max_ticks=5)
+
+        assert outcome.stop_reason == "crashed"
+        assert "原始死因" in outcome.detail
+        assert "库坏了" not in outcome.detail
+    finally:
+        coordinator.close()
+
+
+def test_keyboard_interrupt_is_not_swallowed_as_a_crash(tmp_path):
+    """Ctrl+C／SystemExit 不接：那是人或运行时要求立刻走人，按原样冒出去
+    （对照半边——兜底只收 Exception，不收 BaseException）。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        def interrupt():
+            raise KeyboardInterrupt
+
+        coordinator.tick = interrupt
+        with pytest.raises(KeyboardInterrupt):
+            coordinator.run(max_ticks=5)
+        # 没被当成 crashed 记账
+        assert (coordinator.store.get_run() or {}).get("stop_reason") != "crashed"
+    finally:
+        coordinator.close()

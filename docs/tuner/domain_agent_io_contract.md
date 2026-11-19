@@ -369,7 +369,7 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 | `proposals` | ✓ | [str] | 提案产物件**相对路径**数组（相对 workspace_dir）；`[]` 合法（负结果形态） |
 | `iteration_log` | — | str?null | 内部迭代账**路径**（相对工作区）；无内部迭代如实 null。账里该写什么见 §3.3 |
 | `private_state` | — | str?null | **自寄信盲转槽**，见 §3.2 |
-| `claimed_summary` | ✓ | obj | `{best_proposal_id, claimed_e2e_delta_pct, claimed_vs, best_round}`——全 null 合法（声明位，永不冒充判定）；可选 `claimed_latency`，见 §3.4 |
+| `claimed_summary` | ✓ | obj | `{best_proposal_id, claimed_e2e_delta_pct, claimed_vs, best_round}`——全 null 合法（声明位，永不冒充判定）；可选 `claimed_latency`（§3.4）与 `claimed_throughput`（§3.5） |
 | `provenance` | ✓ | obj | 仅接收嵌套结构：`{agent{name,version,runtime}, timing{started,ended,wall_clock_s,turns_used}, budget_exhausted}`；`runtime/wall_clock_s/turns_used` 不得平铺到 `provenance`，验账器会拒收；`wall_clock_s` 为整秒（预算账本扣账依据） |
 
 ### 3.1 status 五态×交付纪律（schema 层硬规则）
@@ -458,6 +458,28 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 支持库：`deliver`/`negative-result` 子命令的 `--claimed-latency '<JSON>'`
 旗标传整个对象。
 
+### 3.5 `claimed_throughput`——吞吐绝对读数声明面（可选）
+
+`claimed_e2e_delta_pct` 是吞吐的**百分比**位，但算出那个百分比的两个绝对
+读数此前没有位置。真机实锤（联调 run …20261118-153829）：代理测到
+`AISBench adjacent pair 157.33 -> 169.78 qps (+7.91%)`，交卷时把基线值塞进
+了 `claimed_vs` 的自由文本（`"same-window AISBench baseline (base-r2,
+157.33 qps) on card 8"`），而候选的 169.78 qps **一个字都没留下**——塞进
+自由文本的数字机器读不出来，等于只在人眼前存在。整段缺席或 `null` 合法。
+
+| 键 | 型 | 语义 |
+|---|---|---|
+| `throughput_qps` | num? | **候选侧**吞吐（每秒请求数）——键名自带单位，与 brief 的 maximize 轴同一套词汇 |
+| `baseline_throughput_qps` | num? | **基线侧**同轴读数——`claimed_e2e_delta_pct` 就是这两个数算出来的 |
+| `measured_vs` | str? | 测量口径说明（如 `"same-window AISBench adjacent pair on card 8"`） |
+
+**这里不设百分比键**：吞吐的相对口径只有 `claimed_e2e_delta_pct` 一个位置。
+两个能各自独立填写的百分比迟早互相矛盾，而对不上的时候没有任何判据能说哪个
+对——所以本段只放原始读数，比值仍只有一个来源。写 `gain_pct` 这类键会被
+按表外键拒收。
+
+与 §3.4 同纪律：**这是声明列**，权威数在脊柱侧账本，claims 永不进门。
+
 ---
 
 ## 4. 提案产物件：`proposals/<id>.json`
@@ -509,6 +531,8 @@ spec 全段锁定、域 agent 无一键可改——改量具＝口径变更＝�
 | `缺失（必填；不设预算墙写 null）`（`process.time_budget`） | 同上，brief 侧 run 级时间账缺键 | 同上，报回脊柱 |
 | `不在 claimed_summary.claimed_latency 词表内` | 延迟声明面加了表外键（自造 `single_op_validation` 这类） | 按 §3.4 七键填；要装的东西没有键位＝走契约变更，不要自造 |
 | `应为 null 或数值（毫秒）`／`毫秒读数不应为负` | `claimed_latency` 的毫秒位给了字符串/布尔/负数 | 数值型；没测该轴就不填该键 |
+| `不在 claimed_summary.claimed_throughput 词表内` | 吞吐声明面加了表外键（如自造 `gain_pct`） | 按 §3.5 三键填；百分比只有 `claimed_e2e_delta_pct` 一个位置，不要再开第二个 |
+| `应为 null 或数值（每秒请求数）`／`吞吐读数不应为负` | `claimed_throughput` 的吞吐位给了字符串/布尔/负数 | 数值型；没测就不填该键 |
 
 调试总表与 stderr 取证见 guide §7。
 
