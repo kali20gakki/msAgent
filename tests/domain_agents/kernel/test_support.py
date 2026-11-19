@@ -655,10 +655,17 @@ class KernelSupportTests(unittest.TestCase):
         self.assertIn("error", json.loads(p.stderr))
         self.assertFalse(self.context.result_path.exists())
 
-    def test_env_reap_mark_not_in_child(self):
+    def test_env_reap_mark_flows_to_self_test_children(self):
+        """③修（1119 联调实锤）：自测阶段的 REAP 标记必须传给子进程。
+
+        此前这里断言相反方向（标记不进子进程）——那正是孤儿服务漏收的根因：
+        自测经 serve 脚本拉起的服务进程 daemonize 脱管（父死归 PID 1），
+        摘了标记＝collect 侧 reap_by_mark 扫不到＝49GB 级孤儿占卡堵下一域
+        （serving 交接 spawn_busy_refused）。带标记＝死后由 collect 收割，
+        这正是 spawn 打标的目的。双向对照：parent-only 值原样可见。"""
         plan = read_json(self.root / self.ref)
         plan["build"] = {"argv": [sys.executable, "-c",
-                            "import os; assert 'TUNER_DOMAIN_REAP_MARK' not in os.environ"]}
+                            "import os; assert os.environ['TUNER_DOMAIN_REAP_MARK'] == 'parent-only'"]}
         atomic_json(self.root / self.ref, plan)
         prepare(self.context, self.ref)
         with patch.dict(os.environ, {"TUNER_DOMAIN_REAP_MARK": "parent-only"}):

@@ -108,7 +108,8 @@ def revalidate(context, plan: dict, directory: Path, label: str) -> None:
     output = context.evidence / "restores" / f"{label}-{time.time_ns()}"
     output.mkdir(parents=True)
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-    env.pop("TUNER_DOMAIN_REAP_MARK", None)
+    # TUNER_DOMAIN_REAP_MARK 照传不摘（同 testing.py 的纪律）：复验阶段起的
+    # 服务进程 daemonize 脱管后只有标记能把它们交给 collect 收割。
     if plan["execution_mode"] == "cpu_fixture":
         env.update(ASCEND_RT_VISIBLE_DEVICES="", CUDA_VISIBLE_DEVICES="")
     else:

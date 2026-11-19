@@ -45,6 +45,7 @@ from tuner.executors.base import (
     failed,
     succeeded,
 )
+from tuner.resources import http
 from tuner.tasks.model import RunnerContext, TaskResult
 
 __all__ = ["cleanup", "collect", "op_mfu", "parse", "plan", "register", "validate"]
@@ -185,6 +186,13 @@ DEFAULT_RAMP_UP_SEC = 20
 PRESSURE_MARGIN_SEC = 40
 WINDOW_HARD_CAP_SEC = 300
 DEFAULT_WINDOW_SEC = 60
+# /stop_profile 请求本身的等待上限。昇腾 profiler 停止即同步解析（数分钟），
+# 超时只是"还没解析完"、不是"停止失败"——超时后转入等产物目录
+# （parse_timeout_sec），产物在即成功。不要再拉这个值去覆盖解析时间，
+# 解析有自己的旋钮。
+DEFAULT_STOP_TIMEOUT_SEC = 30.0
+# stop 超时后等 profiler 解析落盘的上限（缺省 20 分钟——慢设备按量可再调）
+DEFAULT_PARSE_TIMEOUT_SEC = 1200.0
 
 # 离线解析的超时按数据量伸缩。真机实测（昇腾 910B3，Qwen2.5-Coder-0.5B）：
 # prefill 1.4 MB/卡 用 30.9 s，decode 476 MB/卡 用 503.0 s——即固定开销约 30 s、
@@ -406,6 +414,8 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         return failed(f"压测脚本不可用：{exc}", ERROR_ENVIRONMENT)
 
     base_url = f"http://{params.get('host', '127.0.0.1')}:{port}"
+    stop_timeout = float(params.get("stop_timeout_sec", DEFAULT_STOP_TIMEOUT_SEC))
+    timed_out_stop = False
     try:
         # 等待并发达峰：首批请求触发即时编译与缓存预热，此段数据不具代表性
         time.sleep(float(params.get("ramp_up_sec", DEFAULT_RAMP_UP_SEC)))
@@ -418,17 +428,43 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
         window_started = time.monotonic()
         time.sleep(window)
-        stopped = deps.post(f"{base_url}/stop_profile")
+        # 窗口在 sleep 结束处结束——stop 之后的同步解析耗时是解析等待，
+        # 不是采集窗口（此前混进窗口，30 秒计划窗被报成 300+ 秒）。
         actual_window = time.monotonic() - window_started
-        if not 200 <= stopped < 300:
-            return failed(f"停止采集失败，服务返回 {stopped}", ERROR_SCRIPT)
+        parse_started = time.monotonic()
+        code, _failure = deps.post_detail(f"{base_url}/stop_profile", stop_timeout)
+        if code == http.POST_TIMEOUT:
+            # 昇腾 profiler 停止即同步解析，耗时数分钟——超时只是"还没解析完"，
+            # 不是"停止失败"。不重试（重复 stop 会在解析未完时撞进行中的采集）、
+            # 不判败：转入下面等原始数据目录出现，产物在即采集成功。
+            timed_out_stop = True
+        elif code == http.POST_FAILED:
+            return failed(
+                "停止采集失败：连接不可达（服务未起或已退出）——核对服务存活",
+                ERROR_SCRIPT,
+            )
+        elif not 200 <= code < 300:
+            return failed(f"停止采集失败，服务返回 {code}", ERROR_SCRIPT)
     finally:
         _terminate(process, timeout_sec=float(params.get("drain_timeout_sec", 120)))
 
+    # 解析等待与采集窗口分账：等产物目录出现。旋钮读序＝parse_timeout_sec（新）
+    # > flush_timeout_sec（既有旋钮，任务参数在用）> 缺省 1200s——stop 超时的
+    # 情形解析还在跑，缺省比旧 300s 宽（昇腾同步解析数分钟）。
+    parse_timeout = float(
+        params.get("parse_timeout_sec", params.get("flush_timeout_sec", DEFAULT_PARSE_TIMEOUT_SEC))
+    )
     produced = _wait_for_new_dirs(
-        profiler_dir, before, timeout_sec=float(params.get("flush_timeout_sec", 300))
+        profiler_dir, before, timeout_sec=parse_timeout
     )
     if not produced:
+        if timed_out_stop:
+            return failed(
+                f"停止采集超时（{stop_timeout:.0f}s）后 {parse_timeout:.0f}s 内 "
+                f"{profiler_dir} 下仍未出现原始数据目录——profiler 解析未完成或采集"
+                "没停成，核对服务日志；stop_timeout_sec/parse_timeout_sec 可调",
+                ERROR_TIMEOUT,
+            )
         return failed(f"采集结束后 {profiler_dir} 下未出现原始数据目录", ERROR_TIMEOUT)
 
     # 归档：把本次新增的 ascend_pt 目录移入 round-N/profiling/<负载>/raw/。
@@ -455,6 +491,8 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "archived": archived,
             "profiler_output_dir": str(profiler_dir),
             "window_seconds": round(actual_window, 1),
+            "parse_wait_seconds": round(time.monotonic() - parse_started, 1),
+            **({"stop_timed_out": True} if timed_out_stop else {}),
         }
     )
 

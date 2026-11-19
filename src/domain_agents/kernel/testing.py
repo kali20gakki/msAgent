@@ -111,7 +111,12 @@ def self_test(context: KernelContext, plan_ref: str, label: str, *,
                     argument = argument.replace(token, value)
                 expanded.append(argument)
             child_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **device_env}
-            child_env.pop("TUNER_DOMAIN_REAP_MARK", None)
+            # TUNER_DOMAIN_REAP_MARK 照传不摘：自测阶段经 serve/起服脚本拉起的
+            # 服务进程会 daemonize 脱管（父进程死后归 PID 1），摘了标记＝
+            # collect 侧 reap_by_mark 扫不到它们＝49GB 级孤儿占卡堵下一域
+            # （1119 联调 run …20261118-153829 实锤：EngineCore 孤儿占 NPU 8，
+            # serving 交接 spawn_busy_refused）。带标记的服务进程死后由
+            # collect 终态收割——这正是 spawn 打标的目的。
             outcome = run_command(expanded, cwd=Path(plan["_source_path"]),
                                   log_path=context.writable(directory / f"{stage}.log"),
                                   timeout_sec=min(timeout, context.remaining()), env=child_env)
