@@ -364,7 +364,7 @@ def test_status_carries_the_stop_detail_for_whoever_takes_over(tmp_path, capsys)
     与事件件里；人隔一阵回来处置时控制台早没了，status 只剩一个「blocked」。
     双向对照＝解除后（run 行 stop_reason 翻 None）不回显旧账。
     """
-    run_dir = seed_run(tmp_path, phase=pm.E_PRIME_REPROFILE, round_no=1)
+    run_dir = seed_run(tmp_path, phase=pm.DOMAIN_KERNEL, round_no=1)
     store = StateStore(run_dir, run_dir.name)
     detail = "算子优化 agent 第 2 次尝试中断：角色进程抛异常；已完成到第 3 轮"
     store.append_event("run_stopped", {"reason": "blocked", "detail": detail})

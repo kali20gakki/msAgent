@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import signal
+import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
+from domain_agents.kernel.context import KernelContext, digest
 from domain_agents.kernel.contracts import ContractError, atomic_json, read_json
 from domain_agents.kernel.lifecycle import REPORT_NAME, KernelBusy, exclusive_lock, observe_exit
 from tuner.executors.domain import (
-    BRIEF_FILE_NAME, ENV_REAP_MARK, SPAWN_FILE_NAME, _proc_environ, _taskkill_tree,
+    BRIEF_FILE_NAME, ENV_REAP_MARK, SPAWN_FILE_NAME, _proc_environ, _reap_candidate_pids, _taskkill_tree,
     read_spawn_record, reap_by_mark,
 )
 from tuner.state.reconcile import _pid_alive
@@ -53,6 +57,81 @@ def _owned(workspace, pid, mark, record):
                 and Path(f"/proc/{pid}/cwd").resolve(strict=True) == workspace.resolve())
     except OSError:
         return False
+
+
+def _reap_orphans(leader, mark):
+    """Pin each Linux process before checking its tag and signalling it."""
+    import select
+
+    reaped = []
+    with ExitStack() as owned:
+        poller = select.poll()
+        for pid in _reap_candidate_pids():
+            if pid == leader or (_proc_environ(pid) or {}).get(ENV_REAP_MARK) != mark:
+                continue
+            try:
+                fd = os.pidfd_open(pid)
+                owned.callback(os.close, fd)
+                if (_proc_environ(pid) or {}).get(ENV_REAP_MARK) != mark:
+                    continue
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except ProcessLookupError:
+                continue
+            except (AttributeError, OSError) as exc:
+                if isinstance(exc, AttributeError) or exc.errno == errno.ENOSYS:
+                    raise RuntimeError(
+                        f"kernel pid {leader} left a tagged child ({pid}); this Linux host "
+                        "does not support PID-bound signalling (pidfd)"
+                    ) from exc
+                raise
+            reaped.append(pid)
+            poller.register(fd, select.POLLIN)
+        pending = len(reaped)
+        deadline = time.monotonic() + 2
+        while pending:
+            events = poller.poll(max(0, int((deadline - time.monotonic()) * 1000)))
+            if not events:
+                raise RuntimeError(f"could not confirm exit of kernel descendants for pid {leader}")
+            for fd, _ in events:
+                poller.unregister(fd)
+            pending -= len(events)
+    return reaped
+
+
+def _stop_orphans(workspace, run_dir, source, record):
+    if not sys.platform.startswith("linux"):
+        return None
+    brief_path = workspace / BRIEF_FILE_NAME
+    with exclusive_lock(workspace / ".kernel-attempt.lock"):
+        try:
+            status_path = workspace / REPORT_NAME
+            status = read_json(status_path) if status_path.exists() else {}
+            context = KernelContext.load(brief_path, run_dir)
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if context.workspace != workspace.resolve() or (record and record.get("kernel_exit_protocol") != 1):
+            return None
+        if status:
+            pid, mark = status.get("pid"), status.get("attempt_id")
+            if (status.get("brief_sha256") != digest(context.brief) or status.get("version") != 1
+                    or status.get("domain") != "kernel"
+                    or record and (record.get("pid"), record.get("reap_mark")) != (pid, mark)):
+                return None
+        else:
+            if record.get("slot") != "kernel" or record.get("brief_path") != str(brief_path.resolve()):
+                return None
+            pid, mark = record.get("pid"), record.get("reap_mark")
+        if type(pid) is not int or pid <= 0 or not isinstance(mark, str) or not mark or _pid_alive(pid):
+            return None
+        reaped = _reap_orphans(pid, mark)
+        if not reaped:
+            return None
+        # The explicit stop removed descendants. Preserve the leader's own
+        # outcome, including an earlier crash or an already committed delivery.
+        report = observe_exit(brief_path, run_dir, pid=pid, attempt_id=mark)
+        report["orphan_cleanup"] = {"source": source, "reaped_pids": reaped}
+        atomic_json(workspace / REPORT_NAME, report)
+        return report
 
 
 def _stop_attempt(workspace, run_dir, source, grace):
@@ -102,7 +181,7 @@ def _stop_attempt(workspace, run_dir, source, grace):
                     report.update(reason="interrupted", message=f"kernel stopped by {source}")
                 atomic_json(workspace / REPORT_NAME, report)
         return report
-    return None
+    return _stop_orphans(workspace, run_dir, source, record)
 
 
 def stop_kernel_attempts(run_dir: Path, *, source: str, grace: float = 10.0) -> list[dict]:

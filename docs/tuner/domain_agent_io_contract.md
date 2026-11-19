@@ -59,7 +59,7 @@ brief／result 两条通道之外，KERNEL 的进程面另有两份**工作区�
 
 | 件 | 写者 | 内容 |
 |---|---|---|
-| `kernel_exit.json` | kernel 进程（启动时落 `running`，终态原子改写） | `state`（running/succeeded/failed）、`reason`、`message`、`signal`、`exit_code`、`attempt_id`、`pid`、`last_completed_round`；被脊柱显式停掉时另带 `stop_source` |
+| `kernel_exit.json` | kernel 进程（启动时落 `running`，终态原子改写） | `state`（running/succeeded/failed）、`reason`、`message`、`signal`、`exit_code`、`attempt_id`、`pid`、`last_completed_round`。脊柱显式停止主进程时另带 `stop_source`。若主进程已退出且显式停机实际清理了残留子进程，则保留原退出原因，并附 `orphan_cleanup`（`source` 和 `reaped_pids`）。 |
 | `.kernel-checkpoints/latest.json` | kernel 进程，经 `python -m domain_agents.kernel … checkpoint` 发布 | `round`（已完成轮号；`-1`＝尚未过基线）、`decision`（baseline/keep/rollback）、`best_round`、`evidence`，以及该轮工作区内容的内容寻址快照 |
 
 `reason` 词表：`invalid_brief`（brief 读不出或不合法）／`invalid_state`（开跑前
@@ -158,6 +158,7 @@ brief／result 两条通道之外，KERNEL 的进程面另有两份**工作区�
   "summary": "<非空人话：本轮结论、当前 best、下一步>",
   "evidence": "<本轮证据文件，相对 evidence_dir 的路径>",
   "best_round": null,
+  "model_best_round": null,
   "plan_ref": null, "plan_sha256": null, "plan_paths": null,
   "source_dirs": [],
   "roots": ["evidence", "proposals", "scratch"],
@@ -168,8 +169,11 @@ brief／result 两条通道之外，KERNEL 的进程面另有两份**工作区�
 
 - `round`：`-1`＝初始（尚未过基线），`0`＝基线，此后逐轮 +1、不许跳号；
   `decision` 与 `round` 联动（`-1` 只能配 `initial`，`0` 只能配 `baseline`，
-  之后 `keep`/`rollback`）。`best_round`＝当前最优轮号（keep/baseline 轮＝
-  本轮；rollback 轮＝维持原 best）。
+  之后 `keep`/`rollback`）。`best_round` 记检查点所保留的实现轮号，基线和保留取本轮。
+  kernel 的证据 JSON 可选 `scope`，默认 `operator`，此时回退沿用当前最佳实现。
+  `scope: "model"` 表示模型外层判定，模型保留更新独立字段 `model_best_round`，
+  模型回退使用该轮作为目标。基线发布后模型最佳轮初始为 0。旧检查点及其他域可省略
+  `model_best_round`，kernel 读到缺省字段时以第 0 轮作为已知模型基线。
 - `entries` 是 `roots` 各目录的逐文件清单，三种条目形态：目录 `{"dir": true}`、
   常规文件 `{"sha256": …, "mode": <权限位>}`、软链 `{"link": "<目标>",
   "directory": <bool>}`。文件内容存在同目录 `objects/<sha256>`——内容寻址、

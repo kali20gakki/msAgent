@@ -210,7 +210,7 @@ python <tuner-workflow-controller技能目录>/scripts/tuner_workflow_eval.py \
 - 发布 D 基线后，每个完成 H–L 验证且落实保留或回退的算子候选均发布检查点，跨热点沿用递增轮号。在摘要中写明热点、恢复后的源码与载体、op_best、model_best 和应接着执行的阶段（H–L、O、Q 或 E/G）。若随后的 R 按脚本结论改变模型保留状态或恢复原 best，先完成恢复和复验，再用下一轮号保存这次完整的外层决定。内层 `keep` 只保留 op_best，R 的 `tentative` 仍按上面的暂留规则处理。
 - 先把实测结果和取舍写入独立证据文件，再用启动器给定的 Python 执行下列命令，成功后才能开始下一轮或交卷。最后一项是相对 `evidence_dir` 的证据文件路径。回退轮也要发布，源码必须已恢复到该阶段脚本或测量选定的 best。中断的测试或未完成的回退不能发布。
 
-  证据文件是 JSON。例如第 4 轮被淘汰且最佳轮仍是 3，写入 `{"round":4,"decision":"rollback","best_round":3,"artifacts":["round-4/test.log"]}`。artifacts 的各项必须指向 evidence_dir 内已落盘且非空的实测记录或失败日志。基线与保留轮的 best_round 等于当前轮号。
+  证据文件是 JSON。算子内层使用 `scope: "operator"`（省略时的默认值）。例如第 4 轮被淘汰且最佳轮仍是 3，写入 `{"round":4,"decision":"rollback","best_round":3,"artifacts":["round-4/test.log"]}`。模型外层 R 的保留或回退使用 `scope: "model"`。模型保留时 `best_round` 等于当前检查点序号，并更新 `model_best_round`；模型回退时使用最近一次模型保留对应的检查点序号，首次模型保留前为 0。R 的模型历史轮号和检查点序号分别记账，将 verdict 的目标映射到它对应的检查点序号再填 `best_round`。例如第 1 轮内层保留后，外层恢复模型基线时写入 `{"round":2,"decision":"rollback","scope":"model","best_round":0,"artifacts":["workflow/round-001/decision.json","workflow/round-001/restore-verification.log"]}`。`artifacts` 的各项必须指向 evidence_dir 内已落盘且非空的实测、判定或恢复记录。
 
   ```sh
   python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" checkpoint --round 0 --decision baseline --summary "基线耗时、已确认的载体、下一步" --evidence baseline.json

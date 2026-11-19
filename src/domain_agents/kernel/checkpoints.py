@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .context import KernelContext, digest, plan_signature
 from .contracts import ContractError, atomic_json, read_json
-from .lifecycle import exclusive_lock
+from .lifecycle import REPORT_NAME, exclusive_lock
 
 # 检查点存放面（工作区内）。编排器的重试判据与监控面都按这两个名字读盘，
 # 名字散落三处会漂移——此处是唯一来源。
@@ -44,16 +44,45 @@ def last_completed_round(context: KernelContext) -> int | None:
     return state["round"] if state is not None and state["round"] >= 0 else None
 
 
-def _roots(context, plan, source_dirs):
+def _overlap(path, other):
+    return path.is_relative_to(other) or other.is_relative_to(path)
+
+
+def _runtime_restore_root(context, name):
+    declared = context.workspace / name
+    if declared.name in {"", ".."}:
+        raise ContractError(f"invalid checkpoint runtime path: {name}")
+    # Resolve only the parent, including directory symlinks and junctions.
+    # The runtime leaf may have been replaced by a symlink by the failed round.
+    # Restore replaces the link itself without reading or writing its target.
+    path = declared.parent.resolve() / declared.name
+    if not path.is_relative_to(context.workspace):
+        raise ContractError(f"checkpoint runtime path escapes workspace: {declared}")
+    return path
+
+
+def _roots(context, plan, source_dirs, *, restoring=False):
     roots = {context.scratch, context.evidence, context.writable("proposals")}
     roots.update(context.writable(name) for name in source_dirs)
     if plan:
         roots.add(context.writable(plan["source_dir"]))
-        roots.update(context.writable(name) for name in plan["runtime_files"])
-    store = _store(context)
+        roots.update(_runtime_restore_root(context, name) if restoring else context.writable(name)
+                     for name in plan["runtime_files"])
+    workspace = context.workspace
+    process = context.brief["process"]
+    recipe = context.brief["baseline_reference"]["effective_config"]["launch_recipe"]
+    # Check both protected names and resolved paths: a dirty leaf can change the
+    # resolved spelling of a read-only path, but never its frozen declaration.
+    protected = set(context.read_only)
+    for name in (*process["read_only_paths"], process["result_path"], recipe):
+        protected.add(Path(os.path.abspath(context.run_root / name)))
+    protected.update((_store(context), context.result_path))
+    protected.update(workspace / name for name in (
+        REPORT_NAME, ".kernel-local-session.json", ".kernel-attempt.lock", ".kernel-spawn.lock",
+        "handoff_brief.json", "kernel_brief.json", "spawn.json", "spawn.stdout.log", "spawn.stderr.log",
+    ))
     for path in roots:
-        if (path == context.workspace or path.is_relative_to(store) or store.is_relative_to(path)
-                or path.is_relative_to(context.result_path) or context.result_path.is_relative_to(path)):
+        if path == workspace or any(_overlap(path, reserved) for reserved in protected):
             raise ContractError(f"checkpoint roots overlap host files: {path}")
     return sorted(path for path in roots if not roots.intersection(path.parents))
 
@@ -94,7 +123,7 @@ def _capture(path, workspace, objects, entries):
 
 
 def _publish(context, number, decision, summary, evidence, plan_ref=None, plan_sha=None, source_dirs=(),
-             best_round=None):
+             best_round=None, *, model_best_round=None):
     store = _store(context)
     objects = store / "objects"
     objects.mkdir(exist_ok=True)
@@ -112,6 +141,7 @@ def _publish(context, number, decision, summary, evidence, plan_ref=None, plan_s
         raise ContractError("checkpoint evidence must identify a regular file in evidence_dir")
     state = {"version": 1, "brief_sha256": digest(context.brief), "round": number,
              "decision": decision, "summary": summary, "evidence": evidence, "best_round": best_round,
+             "model_best_round": model_best_round,
              "plan_ref": plan_ref, "plan_sha256": plan_sha, "plan_paths": plan, "source_dirs": list(source_dirs),
              "roots": [p.relative_to(context.workspace).as_posix() for p in roots],
              "entries": entries}
@@ -176,11 +206,21 @@ def complete_round(context, number, decision, summary, evidence, *, local_harnes
             return {"round": number, "decision": decision}  # Lost CLI reply; do not recapture dirty work.
         if number != state["round"] + 1:
             raise ContractError(f"checkpoint expected round {state['round'] + 1}, got {number}")
-        best = number if decision in {"baseline", "keep"} else state["best_round"]
+        retained = decision in {"baseline", "keep"}
+        best = number if retained else state["best_round"]
+        # Older manifests did not track a separate model incumbent. Their
+        # published baseline is the only model anchor we can infer.
+        model_best = 0 if decision == "baseline" else state.get("model_best_round", 0)
         if not local_harness:
             # Free-form SDK roles use a small receipt instead of a specific test harness.
             # Bind the decision to this iteration and actual measurement/failure logs.
             receipt = read_json(path)
+            scope = receipt.get("scope", "operator")
+            if scope not in ("operator", "model"):
+                raise ContractError("checkpoint evidence scope must be operator or model")
+            if scope == "model":
+                best = number if retained else model_best
+                model_best = best
             if (type(receipt.get("round")) is not int or receipt["round"] != number
                     or receipt.get("decision") != decision or type(receipt.get("best_round")) is not int
                     or receipt["best_round"] != best):
@@ -196,15 +236,21 @@ def complete_round(context, number, decision, summary, evidence, *, local_harnes
                         or file.stat().st_size == 0):
                     raise ContractError(f"missing or empty checkpoint measurement artifact: {artifact}")
         _publish(context, number, decision, summary, reference, state["plan_ref"], state["plan_sha256"],
-                 state["source_dirs"], best)
+                 state["source_dirs"], best, model_best_round=model_best)
     return {"round": number, "decision": decision}
 
 
 def _restore(context, state):
-    roots = _roots(context, state["plan_paths"], state["source_dirs"])
+    roots = _roots(context, state["plan_paths"], state["source_dirs"], restoring=True)
     names = [p.relative_to(context.workspace) for p in roots]
     if [p.as_posix() for p in names] != state["roots"]:
-        raise ContractError("checkpoint roots changed since publication")
+        # Older manifests recorded the resolved target of a runtime symlink that
+        # already existed at publication. Accept that layout only when the same
+        # validated roots still match the published manifest exactly.
+        roots = _roots(context, state["plan_paths"], state["source_dirs"])
+        names = [p.relative_to(context.workspace) for p in roots]
+        if [p.as_posix() for p in names] != state["roots"]:
+            raise ContractError("checkpoint roots changed since publication")
     store = _store(context)
     # Validate and materialize everything first. If interrupted during replacement,
     # the immutable checkpoint is still authoritative and the next restore repeats.
@@ -239,10 +285,14 @@ def _restore(context, state):
             if plan_signature(read_json(path)) != state["plan_sha256"]:
                 raise ContractError("kernel context changed since checkpoint publication")
         for index, (root, name) in enumerate(zip(roots, names)):
-            if root.exists() or root.is_symlink():
+            try:
+                root.lstat()
+            except FileNotFoundError:
+                pass
+            else:
                 os.replace(root, Path(tmp) / f"previous-{index}")
             replacement = staging / name
-            if replacement.exists() or replacement.is_symlink():
+            if replacement.is_symlink() or replacement.exists():
                 root.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(replacement, root)
 

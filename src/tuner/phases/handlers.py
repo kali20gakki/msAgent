@@ -1095,8 +1095,10 @@ def _kernel_brief_at_plan(context: PlanContext) -> dict[str, Any]:
     macro_cycle = int(inputs.get("macro_cycle") or 0)
     invocation_no = int(inputs.get("slot_invocation_no") or 1)
     workspace = dbrief.kernel_round_dir(run_dir, macro_cycle, invocation_no)
-    existing = _json_or_none(workspace / "kernel_brief.json")
+    brief_path = workspace / "kernel_brief.json"
+    existing = _json_or_none(brief_path)
     if isinstance(existing, dict):
+        _announce_kernel_brief(context, brief_path, macro_cycle, invocation_no)
         return existing
     # 跨槽续链（单源＝coordinator 的 extras：prior_slot_artifacts/
     # prior_slot_result_path/prior_own_*——迁移历史的坐标重建归冻结面，
@@ -1137,13 +1139,37 @@ def _kernel_brief_at_plan(context: PlanContext) -> dict[str, Any]:
         ),
         prior_workspace=inputs.get("prior_own_workspace"),
     )
-    brief = _json_or_none(workspace / "kernel_brief.json")
+    brief = _json_or_none(brief_path)
     if not isinstance(brief, dict):
         raise ValueError(
-            f"kernel brief 物化后读不出（{workspace / 'kernel_brief.json'}）"
+            f"kernel brief 物化后读不出（{brief_path}）"
             "——盘面异常，核工作区"
         )
+    _announce_kernel_brief(context, brief_path, macro_cycle, invocation_no)
     return brief
+
+
+def _announce_kernel_brief(
+    context: PlanContext, path: Path, macro_cycle: int, invocation_no: int
+) -> None:
+    """给监控恢复本次工作区入口，续跑读取原 brief 时沿用已有事件。"""
+    rel = path.relative_to(context.store.run_dir).as_posix()
+    if any(
+        event["payload"].get("path") == rel
+        for event in context.store.events(event_type="kernel_brief_materialized")
+    ):
+        return
+    context.store.append_event(
+        "kernel_brief_materialized",
+        {
+            "path": rel,
+            "entry": "first" if invocation_no == 1 else "reloop",
+            "macro_cycle": macro_cycle,
+            "invocation_no": invocation_no,
+        },
+        phase=context.phase,
+        round_no=context.round_no,
+    )
 
 
 _HANDLERS = {

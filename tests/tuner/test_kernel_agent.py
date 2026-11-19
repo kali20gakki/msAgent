@@ -87,6 +87,7 @@ def test_freeze_flags_kernel_impl_agent_and_reads_the_brief(tmp_path: Path) -> N
         assert "kernel_agent_brief" not in inputs
         assert "kernel_agent_result" not in inputs
         # 规划器物化面：brief 落在本次调用坐标的工作区（kernel_brief.json）
+        from tuner.monitor import RunMonitor
         from tuner.phases import handlers as h
 
         context = coordinator._plan_context(  # noqa: SLF001
@@ -94,6 +95,12 @@ def test_freeze_flags_kernel_impl_agent_and_reads_the_brief(tmp_path: Path) -> N
         )
         assert h._kernel_brief_at_plan(context)["domain"] == "kernel"  # noqa: SLF001
         assert (kernel_round_dir(run_dir, 0, 1) / "kernel_brief.json").is_file()
+        h._kernel_brief_at_plan(context)  # noqa: SLF001 - a retry reuses the same brief
+        published = coordinator.store.events(event_type="kernel_brief_materialized")
+        assert len(published) == 1
+        frame = RunMonitor(run_dir).poll()
+        assert Path(frame.kernel.workspace) == Path("kernel/c0-r1")
+        assert frame.kernel.invocation_no == 1
     finally:
         coordinator.close()
 

@@ -92,6 +92,47 @@ class CheckpointTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "final invocation receipt"):
             self.launch(resumed, resume=True)
 
+    def test_model_rollback_uses_model_anchor_after_operator_keep(self):
+        ctx = self.ctx
+        ctx.scratch.mkdir()
+        code = ctx.scratch / "implementation"
+        code.write_text("model baseline")
+        checkpoints.begin_attempt(ctx, resume=False)
+        ctx.evidence.mkdir()
+
+        def publish(number, decision, best_round, scope=None):
+            log = f"trace-{number}.log"
+            (ctx.evidence / log).write_text("measurement and implementation check")
+            ref = f"decision-{number}.json"
+            receipt = {"round": number, "decision": decision, "best_round": best_round, "artifacts": [log]}
+            if scope is not None:
+                receipt["scope"] = scope
+            atomic_json(ctx.evidence / ref, receipt)
+            return checkpoints.complete_round(ctx, number, decision, "settled", ref)
+
+        publish(0, "baseline", 0)
+        code.write_text("local gain")
+        publish(1, "keep", 1)
+        code.write_text("model baseline")
+        publish(2, "rollback", 0, "model")
+        code.write_text("interrupted round 3")
+        restored = checkpoints.begin_attempt(ctx, resume=True)
+        self.assertEqual((restored["round"], restored["best_round"], restored["model_best_round"]), (2, 0, 0))
+        self.assertEqual(code.read_text(), "model baseline")
+
+        code.write_text("integrated improvement")
+        publish(3, "keep", 3, "model")
+        code.write_text("second local gain")
+        publish(4, "keep", 4, "operator")
+        code.write_text("integrated improvement")
+        with self.assertRaisesRegex(ContractError, "selected best_round"):
+            publish(5, "rollback", 4, "model")
+        publish(5, "rollback", 3, "model")
+        code.write_text("interrupted round 6")
+        restored = checkpoints.begin_attempt(ctx, resume=True)
+        self.assertEqual((restored["round"], restored["best_round"], restored["model_best_round"]), (5, 3, 3))
+        self.assertEqual(code.read_text(), "integrated improvement")
+
     def test_local_harness_restores_plan_and_best_after_rejected_round(self):
         ctx = self.ctx
         ctx.evidence.mkdir()

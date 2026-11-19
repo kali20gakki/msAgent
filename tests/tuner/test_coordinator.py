@@ -1779,15 +1779,18 @@ def test_kernel_attempt_events_land_for_interruption_and_resume(tmp_path):
     不落中断、续跑事件带接点轮号。
     """
     from tuner.tasks.model import Task, TaskResult
+    from test_kernel_agent import _enter_kernel_as_agent
 
-    coordinator = make_coordinator(tmp_path)
+    coordinator, _ = _enter_kernel_as_agent(tmp_path)
+    phase = coordinator.machine.phase
+    round_no = coordinator.machine.round_no
     try:
         task = Task(
             task_id="k1",
             kind="domain.collect",
             params={"slot": "kernel", "spawn_attempt": 2},
-            phase=pm.E_PRIME_REPROFILE,
-            round_no=1,
+            phase=phase,
+            round_no=round_no,
         )
         coordinator._emit_kernel_attempt_event(  # noqa: SLF001 - 事件面即断言面
             task,
@@ -1810,8 +1813,8 @@ def test_kernel_attempt_events_land_for_interruption_and_resume(tmp_path):
             task_id="k2",
             kind="domain.spawn",
             params={"slot": "kernel", "spawn_attempt": 3},
-            phase=pm.E_PRIME_REPROFILE,
-            round_no=1,
+            phase=phase,
+            round_no=round_no,
         )
         coordinator._emit_kernel_attempt_event(  # noqa: SLF001
             spawn,
@@ -1823,9 +1826,14 @@ def test_kernel_attempt_events_land_for_interruption_and_resume(tmp_path):
         coordinator._emit_kernel_attempt_event(  # noqa: SLF001
             spawn, TaskResult(metrics={"spawn_attempt": 3, "pid": 4242})
         )
+        coordinator._emit_kernel_attempt_event(  # noqa: SLF001
+            task, TaskResult(metrics={"kernel_exit": {"state": "failed", "reason": "signal"}})
+        )
 
         interrupted = coordinator.store.events(event_type="kernel_attempt_interrupted")
         assert len(interrupted) == 1
+        assert interrupted[0]["phase"] == pm.DOMAIN_KERNEL
+        assert interrupted[0]["round_no"] == round_no
         payload = interrupted[0]["payload"]
         assert payload["reason"] == "oom"
         assert payload["spawn_attempt"] == 2
@@ -1833,6 +1841,79 @@ def test_kernel_attempt_events_land_for_interruption_and_resume(tmp_path):
         assert "换不出路" in payload["human_required"]
         resumed = coordinator.store.events(event_type="kernel_attempt_resumed")
         assert len(resumed) == 1, "无续跑事实的成功回执不该落续跑事件"
+        assert resumed[0]["phase"] == pm.DOMAIN_KERNEL
+        assert resumed[0]["round_no"] == round_no
         assert resumed[0]["payload"]["resumed_from_round"] == 3
+    finally:
+        coordinator.close()
+
+
+def test_kernel_human_required_collect_can_rearm_once_after_unblock(tmp_path, monkeypatch):
+    """人工暂停保留本轮；解锁换发车号，旧失败行不应再次触发重整装。"""
+    from tuner.coordinator import TickOutcome
+    from tuner.phases import domain_machine as dm
+    from tuner.tasks.model import TaskResult
+    from test_kernel_agent import _enter_kernel_as_agent, _seed_kernel_task
+
+    coordinator, _ = _enter_kernel_as_agent(tmp_path)
+    phase = pm.DOMAIN_KERNEL
+    round_no = coordinator.machine.round_no
+
+    def inputs():
+        return coordinator._freeze(phase, round_no)
+
+    def execute(task, *, extra):
+        assert task.kind == "domain.collect"
+        assert task.params["spawn_attempt"] == 2
+        assert extra["inputs"]["spawn_attempts"] == 2
+        result = TaskResult(
+            status="failed",
+            error="算子优化 agent 第 2 次尝试中断",
+            error_class="script_failed",
+            metrics={
+                "human_required": "续跑不能生效，需人工处理环境",
+                "kernel_exit": {"state": "failed", "reason": "invalid_state"},
+            },
+        )
+        coordinator.store.update_task(
+            task.task_id, state="failed", error=result.error, error_class=result.error_class
+        )
+        coordinator.store.record_task_metrics(task.task_id, result.metrics)
+        return result
+
+    try:
+        _seed_kernel_task(coordinator, "domain.spawn", 1, "succeeded")
+        coordinator._advance_domain_state(round_no, phase)
+        _seed_kernel_task(coordinator, "domain.collect", 1, "failed")
+        coordinator._advance_domain_state(round_no, phase)
+        _seed_kernel_task(coordinator, "domain.spawn", 2, "succeeded")
+        coordinator._advance_domain_state(round_no, phase)
+        assert inputs()["domain_state"] == dm.DOMAIN_COLLECT
+
+        monkeypatch.setattr(coordinator.dispatcher, "execute", execute)
+        context = coordinator._plan_context(phase, round_no, inputs())
+        outcome = TickOutcome(phase=phase, round_no=round_no)
+        assert coordinator._dispatch_planned(outcome, context) == "yield"
+        assert outcome.stop_reason == "blocked"
+        assert "一败即停" in outcome.detail
+        assert inputs()["domain_state"] == dm.DOMAIN_COLLECT
+        assert inputs()["spawn_attempts"] == 2
+
+        coordinator.unblock(detail="环境已修复")
+        assert coordinator.machine.phase == phase
+        assert inputs()["domain_state"] == dm.DOMAIN_YIELD
+        assert inputs()["spawn_attempts"] == 3
+        assert len(coordinator.store.events(event_type="domain_round_rearmed")) == 1
+
+        coordinator._advance_domain_state(round_no, phase)
+        _seed_kernel_task(coordinator, "domain.spawn", 3, "succeeded")
+        coordinator._advance_domain_state(round_no, phase)
+        assert inputs()["domain_state"] == dm.DOMAIN_COLLECT
+        coordinator._record_stop("blocked", "等待另一项环境检查")
+        coordinator.unblock(detail="检查通过")
+        assert inputs()["domain_state"] == dm.DOMAIN_COLLECT
+        assert inputs()["spawn_attempts"] == 3
+        assert inputs()["collect_outcome"] is None
+        assert len(coordinator.store.events(event_type="domain_round_rearmed")) == 1
     finally:
         coordinator.close()

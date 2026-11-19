@@ -40,6 +40,7 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
         state = begin_attempt(context, resume=resume)
         # The CLI is also available to production roles with no kernel-local plan.
         progress = {k: state[k] for k in ("round", "decision", "best_round", "summary", "evidence")}
+        progress["model_best_round"] = state.get("model_best_round", 0 if state["round"] >= 0 else None)
         checkpoint_prompt = (
             f"算子检查点：{json.dumps(progress, ensure_ascii=False)}。"
             f"从第 {state['round'] + 1} 轮开始；0 是基线。"

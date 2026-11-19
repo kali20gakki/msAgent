@@ -10,6 +10,7 @@ import pytest
 from domain_agents.kernel.contracts import atomic_json, read_json
 from tuner.domains.brief import build_domain_brief, kernel_round_dir
 from tuner.executors import domain
+from tuner.phases import domain_machine as dm
 from tuner.phases import model as pm
 
 from test_domain_spawn_collect import _ctx, _deps, _sources, _spawn_params
@@ -91,22 +92,76 @@ def test_existing_retry_resumes_only_dead_attempt_with_same_frozen_brief(tmp_pat
 def test_freeze_requires_accepted_result_for_current_kernel_attempt(tmp_path):
     coordinator, run_dir = _enter_kernel_as_agent(tmp_path)
     try:
+        phase = pm.DOMAIN_KERNEL
+        round_no = coordinator.machine.round_no
+
+        def inputs():
+            return coordinator._freeze(phase, round_no)
+
         workspace = kernel_round_dir(run_dir, 0, 1)
-        result = {"status": "needs_input"}
-        (workspace / "kernel_result.json").write_text(json.dumps(result))
+        workspace.mkdir(parents=True, exist_ok=True)
+        result_path = workspace / "kernel_result.json"
+        result = {"status": "needs_input", "status_detail": "当前尝试已验收的说明"}
+        result_path.write_text(json.dumps(result), encoding="utf-8")
         _seed_kernel_task(coordinator, "domain.spawn", 1, "succeeded")
+        coordinator._advance_domain_state(round_no, phase)
+        assert inputs()["domain_state"] == dm.DOMAIN_COLLECT
+        assert inputs()["result_status"] is None
+
         poll = _seed_kernel_task(coordinator, "domain.collect", 1, "succeeded")
         coordinator.store.record_task_metrics(poll, {"still_running": True})
-        def delivered():
-            return coordinator._freeze(pm.E_PRIME_REPROFILE, 1)["kernel_agent_result"]
-        assert delivered() is None
-        coordinator.store.record_task_metrics(poll, {"status": "needs_input", "still_running": False})
-        assert delivered() == result
+        assert inputs()["collect_outcome"] == "still_running"
+        assert inputs()["result_status"] is None
+        coordinator._advance_domain_state(round_no, phase)
+        assert inputs()["domain_state"] == dm.DOMAIN_COLLECT
+        assert inputs()["status_detail"] is None
+
+        coordinator.store.record_task_metrics(poll, {"status": result["status"]})
+        assert inputs()["collect_outcome"] == "delivered"
+        assert inputs()["result_status"] == result["status"]
         _seed_kernel_task(coordinator, "domain.collect", 1, "failed")
+        coordinator._advance_domain_state(round_no, phase)
+        assert inputs()["domain_state"] == dm.DOMAIN_SPAWN
+        assert inputs()["spawn_attempts"] == 2
+
         _seed_kernel_task(coordinator, "domain.spawn", 2, "succeeded")
-        assert delivered() is None
+        coordinator._advance_domain_state(round_no, phase)
+        assert inputs()["domain_state"] == dm.DOMAIN_COLLECT
+        assert inputs()["collect_outcome"] is None
+        assert inputs()["result_status"] is None
         _seed_kernel_task(coordinator, "domain.collect", 2, "succeeded")
-        assert delivered() == result
+        assert inputs()["collect_outcome"] == "delivered"
+        assert inputs()["result_status"] == result["status"]
+        coordinator._advance_domain_state(round_no, phase)
+        assert inputs()["domain_state"] == dm.DOMAIN_CONTROL
+        assert inputs()["status_detail"] == result["status_detail"]
+    finally:
+        coordinator.close()
+
+
+def test_failed_final_collect_cannot_absorb_staged_kernel_result(tmp_path):
+    coordinator, run_dir = _enter_kernel_as_agent(tmp_path)
+    try:
+        phase = pm.DOMAIN_KERNEL
+        round_no = coordinator.machine.round_no
+        workspace = kernel_round_dir(run_dir, 0, 1)
+        workspace.mkdir(parents=True, exist_ok=True)
+        (workspace / "kernel_result.json").write_text(
+            json.dumps({"status": "needs_input", "status_detail": "未验收的盘面结果"}),
+            encoding="utf-8",
+        )
+
+        for attempt in range(1, dm.MAX_DOMAIN_SPAWN_ATTEMPTS + 1):
+            _seed_kernel_task(coordinator, "domain.spawn", attempt, "succeeded")
+            coordinator._advance_domain_state(round_no, phase)
+            _seed_kernel_task(coordinator, "domain.collect", attempt, "failed")
+            coordinator._advance_domain_state(round_no, phase)
+
+        inputs = coordinator._freeze(phase, round_no)
+        assert inputs["domain_state"] == dm.DOMAIN_CONTROL
+        assert inputs["round_outcome"] == "failed"
+        assert inputs["result_status"] is None
+        assert inputs["status_detail"] is None
     finally:
         coordinator.close()
 

@@ -880,12 +880,17 @@ class Coordinator:
     def _read_domain_result(
         self, state: dict[str, Any], round_no: int
     ) -> dict[str, Any] | None:
-        """出：工作区 result.json（隔离/缺件/坏件＝None——收账与提案体共用读点）。"""
+        """读取槽位约定的回账文件，隔离、缺件或坏件时返回 None。"""
         workspace = self._domain_workspace(state, round_no)
         if workspace is None:
             return None
+        result_name = "result.json"
+        if state.get("slot") == pm.KERNEL_SLOT_KEY:
+            from tuner.domains.kernel_slot import KERNEL_RESULT_NAME
+
+            result_name = KERNEL_RESULT_NAME
         try:
-            data = json.loads((workspace / "result.json").read_text(encoding="utf-8"))
+            data = json.loads((workspace / result_name).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
         return data if isinstance(data, dict) else None
@@ -1093,8 +1098,13 @@ class Coordinator:
         隔离件兜不了内容，两源都无只留 round_outcome）。
         出＝抄了哪些面（审计进事件 payload）。
         """
+        is_kernel = state.get("slot") == pm.KERNEL_SLOT_KEY
+        if is_kernel and inputs.get("collect_outcome") != "delivered":
+            return []  # An interrupted attempt can leave a provisional result on disk.
         absorbed: list[str] = []
         result = self._read_domain_result(state, round_no)
+        if is_kernel and result is not None and result.get("status") != inputs.get("result_status"):
+            result = None
         if result is not None:
             state["result_status"] = result.get("status")
             detail = result.get("status_detail")
@@ -1462,10 +1472,10 @@ class Coordinator:
                 phase=self.machine.phase,
                 round_no=self.machine.round_no,
             )
-        self._reset_parked_domain_round()
+        self._reset_parked_domain_round(resume_human_block=run_was_stopped)
         self._persist_phase_state()  # noqa: SLF001 - 本方法就是它的公开薄壳
 
-    def _reset_parked_domain_round(self) -> None:
+    def _reset_parked_domain_round(self, *, resume_human_block: bool = False) -> None:
         """解除后把「可停车续走类终局」的域轮退回发车前，让它真的再试一次。
 
         触发集＝:data:`dm.REARM_ON_UNBLOCK_OUTCOMES`：
@@ -1474,6 +1484,8 @@ class Coordinator:
           机器现场（serve 停不掉/卡面未清零），不在本轮工作内容；
         * **needs_input**（11-19 裁③「都停车等人」）——停车文案承诺「补齐
           材料、移走旧 result 卷后 resume --unblock 再派」，兑现路径就是这里。
+        * **kernel 人工类失败**——执行器当拍停车，子状态仍在发车或收账。
+          解除后丢开当前失败任务行，使用同一工作区重新发车。
 
         两类的共同点：``round_outcome`` 是持久化字段，unblock 只把相位从
         BLOCKED 翻回域相位，子状态仍停在 CONTROL、仍读到同一个 outcome，
@@ -1492,7 +1504,21 @@ class Coordinator:
         round_no = self.machine.round_no
         state = self._read_domain_state(round_no)
         if str(state.get("round_outcome") or "") not in dm.REARM_ON_UNBLOCK_OUTCOMES:
-            return
+            task_kind = {dm.DOMAIN_SPAWN: "domain.spawn", dm.DOMAIN_COLLECT: "domain.collect"}.get(
+                str(state.get("domain_state") or "")
+            )
+            if not (resume_human_block and phase == pm.DOMAIN_KERNEL
+                    and state.get("slot") == pm.KERNEL_SLOT_KEY and task_kind):
+                return
+            latest = next(
+                (row for row in reversed(self._domain_task_rows(round_no))
+                 if row["kind"] == task_kind
+                 and row["params"].get("slot") == pm.KERNEL_SLOT_KEY
+                 and row["params"].get("spawn_attempt") == state.get("spawn_attempts")),
+                None,
+            )
+            if not latest or latest["state"] != "failed" or not (latest["metrics"] or {}).get("human_required"):
+                return
         state["domain_state"] = dm.DOMAIN_YIELD
         state.pop("round_outcome", None)
         state.pop("result_status", None)
