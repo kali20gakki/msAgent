@@ -1332,8 +1332,8 @@ def test_registry_orders_the_chain_and_skips_unregistered_slots():
 
     registry = builtin_registry()
     # 11-19 收归：链序 kernel→serving→…（kernel 进链首位、恒在场）
-    assert registry.slots_in_order() == ("kernel", "serving")
+    assert registry.slots_in_order() == ("kernel", "serving", "hyperparam")
     assert registry.entry_for("serving") is not None
     assert registry.entry_for("quant") is None, "未接入链位跳过、非错误"
-    assert registry.entry_for("hyperparam") is None, "未接入链位跳过、非错误"
+    assert registry.entry_for("hyperparam").entry == "optix-agent"
     assert registry.entry_for("kernel") is not None, "kernel 恒在场（主流程）"

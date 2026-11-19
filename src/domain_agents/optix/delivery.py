@@ -1,0 +1,146 @@
+"""Convert an OptiX measured best result into a Tuner proposal.
+
+Conversion is fail-closed; the caller must stop its services before delivering.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+
+def _read(path: Path) -> dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"expected JSON object: {path}")
+    return data
+
+
+def _flags(argv: list[Any]) -> dict[str, Any]:
+    if not isinstance(argv, list) or len(argv) < 3 or argv[:2] != ["vllm", "serve"]:
+        raise ValueError("expected vllm serve argv")
+    flags: dict[str, Any] = {}
+    i = 3
+    while i < len(argv):
+        token = argv[i]
+        if not isinstance(token, str) or not token.startswith("--") or "=" in token:
+            raise ValueError("unsupported or ambiguous serve argv token")
+        name = token[2:]
+        if not name or name in flags:
+            raise ValueError("empty or duplicate serve flag")
+        if i + 1 < len(argv) and not str(argv[i + 1]).startswith("--"):
+            flags[name] = str(argv[i + 1])
+            i += 2
+        else:
+            flags[name] = True
+            i += 1
+    return flags
+
+
+def build_proposal(brief: dict[str, Any], run_dir: Path) -> dict[str, Any]:
+    """Return one proposal only when winning result and exported command are credible."""
+    best = _read(run_dir / "best_result.json")
+    cmd = _read(run_dir / "serve_command.json")
+    ref = best.get("source_ref", "")
+    match = re.fullmatch(r"results\.round-(\d+)\.json#trials\[(\d+)\]", ref)
+    if not match:
+        raise ValueError("best result has no valid trial reference")
+    results = _read(run_dir / f"results.round-{match.group(1)}.json")
+    try:
+        trial = results["trials"][int(match.group(2))]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("winning trial not found") from exc
+    if (
+        not isinstance(trial, dict)
+        or trial.get("candidate_id") != best.get("candidate_id")
+        or trial.get("error")
+        or trial.get("failure")
+    ):
+        raise ValueError("best does not match a successful measured trial")
+    if (
+        not isinstance(trial.get("performance"), dict)
+        or not trial["performance"]
+        or trial.get("performance") != best.get("performance")
+    ):
+        raise ValueError("best does not match a successful measured trial")
+    argv = cmd.get("argv")
+    flags = _flags(argv)
+    baseline = _flags(brief["baseline_reference"]["launch"]["argv"])
+    if argv[2] != brief["identity"]["model"]["path"]:
+        raise ValueError("exported model path differs from brief")
+    if not set(baseline).issubset(flags):
+        raise ValueError("exported command omits baseline flags")
+    forbidden = brief["objective"]["constraints"]["forbidden_changes"]
+    mapping = {"tp_degree": "tensor-parallel-size"}
+    for item in forbidden:
+        flag = mapping.get(item, item)
+        if flag not in baseline or flag not in flags or str(baseline[flag]) != str(flags[flag]):
+            raise ValueError(f"cannot verify forbidden change: {item}")
+    hosts = brief["resource_grant"]["service_ports"]
+    allowed_ports = {str(port) for ports in hosts.values() for port in ports}
+    if str(flags.get("port")) not in allowed_ports:
+        raise ValueError("exported port not in resource grant")
+    inherited_env = dict(brief["baseline_reference"]["launch"].get("env") or {})
+    inherited_env.update(cmd.get("env") or {})
+    return {
+        "id": "optix-best",
+        "priority": 1,
+        "title": "OptiX 实测最佳配置",
+        "kind": "config_snapshot",
+        "change": {"serving_flags": flags, "env": inherited_env, "files": []},
+        "rationale": f"由 OptiX 实测结果 {ref} 导出；收益由 Tuner 独立裁决。",
+        "evidence_refs": [],
+        "expected_effect": {
+            "metric": brief["objective"]["maximize"],
+            "delta_pct": 0.0,
+            "confidence": "low",
+            "conditions": "未推断基线收益；以 Tuner 复测为准",
+        },
+        "internal_validation": {
+            "self_tested": True,
+            "protocol": "OptiX AISBench trial",
+            "observed": trial["performance"],
+        },
+        "reversible": True,
+        "artifacts": [],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    import sys
+    from tuner.domains.handoff import validate_domain_brief
+    from tuner.domains.result import validate_domain_proposal
+    from tuner.state.artifacts import atomic_write_json
+
+    parser = argparse.ArgumentParser(description="Export one verified OptiX best snapshot for Tuner")
+    parser.add_argument("--brief", type=Path, required=True)
+    parser.add_argument("--run-dir", type=Path, required=True)
+    args = parser.parse_args(argv)
+    try:
+        brief = _read(args.brief)
+        errors = validate_domain_brief(brief, path="brief")
+        if errors or brief.get("domain") != "hyperparam":
+            raise ValueError("invalid hyperparam brief: " + "; ".join(str(x) for x in errors))
+        workspace = Path(brief["process"]["workspace_dir"]).resolve()
+        run_dir = args.run_dir.resolve()
+        if not run_dir.is_relative_to(workspace):
+            raise ValueError("OptiX run directory is outside workspace")
+        proposal = build_proposal(brief, run_dir)
+        errors = validate_domain_proposal(proposal, path="proposal")
+        if errors:
+            raise ValueError("invalid proposal: " + "; ".join(str(x) for x in errors))
+        dest = workspace / "proposals" / "optix-best.json"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(dest, proposal)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"OptiX delivery failed: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps({"proposal": "proposals/optix-best.json", "candidate": proposal["id"]}, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

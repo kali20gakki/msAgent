@@ -133,6 +133,15 @@ BUILTIN_AGENTS: dict[str, dict] = {
             RUN_ROOT_PLACEHOLDER,
         ),
     },
+    "hyperparam": {
+        "entry": "optix-agent",
+        "invocation": (
+            PYTHON_PLACEHOLDER,
+            "-m",
+            "domain_agents.optix.entry",
+            BRIEF_PLACEHOLDER,
+        ),
+    },
     "serving": {
         "entry": "serving-config-stub",
         "invocation": (
