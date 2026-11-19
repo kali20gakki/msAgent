@@ -31,6 +31,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from tuner.phases import domain_chain as _domain_chain
 from tuner.phases import model as pm
 
 __all__ = [
@@ -56,14 +57,10 @@ RUN_ROOT_PLACEHOLDER = "{run_root}"
 # 子进程与编排器同 venv 同 import 面；模板里不允许写死机器绝对路径
 PYTHON_PLACEHOLDER = "{python}"
 
-# 链位开放的槽位（按序缺省调）：现役 quant→kernel→hyperparam 三个链位。
-# **量化前置**（11-25 裁）：量化把 FP 权重换成量化权重、成为后续所有 role 的
-# 模型底座，故链首是 quant、kernel 退居第二（重画像/调优要在量化后的模型上做）。
-# ``serving`` 仍是槽位词表内的合法键（参考桩与历史 brief 用它做示例槽），但链位
-# 未开——它不在本元组内，故永不被派发。framework 槽位在 DOMAIN_SLOT_NAMES 词表内、
-# 链位未开——注册它会被具名拒绝，开链位须用户点名（接入指南照录）。SWEEP 占位不建
-# （裁 A）。KERNEL 不是域链成员（它是入口/出口点、不随链位开关走），恒可注册。
-SLOT_CHAIN_ORDER = ("quant", "kernel", "hyperparam")
+# 链位开放的槽位及其顺序（11-19 收归域链后的可配置面——调整/开关现有槧位
+# 改 ``phases/domain_chain.yaml``，不改这行；新增一种全新域类型仍须改
+# Python，见该文件模块头说明）。KERNEL 进链首位，恒可注册、不可跳过。
+SLOT_CHAIN_ORDER = _domain_chain.DOMAIN_CHAIN_ORDER
 
 # 域类型缺省租约上限（契约 §3 预算账本第 3 层「域类型上限」；秒）。
 # ``None``＝不设上限（角色自由执行，不按墙钟截断）——这是缺省语义；
