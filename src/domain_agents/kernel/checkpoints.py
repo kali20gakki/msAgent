@@ -133,7 +133,11 @@ def _publish(context, number, decision, summary, evidence, plan_ref=None, plan_s
         frozen_plan = read_json(context.evidence_reference(plan_ref))
         if plan_signature(frozen_plan) != plan_sha:
             raise ContractError("kernel context changed since checkpoint publication")
-        plan = {k: frozen_plan[k] for k in ("source_dir", "runtime_files")}
+        # Remote runtime paths belong to their SSH/Docker targets, never to the
+        # controller filesystem. Their immutable snapshots are in evidence_dir.
+        plan = {"source_dir": frozen_plan["source_dir"],
+                "runtime_files": [] if frozen_plan.get("targets") is not None
+                else frozen_plan["runtime_files"]}
     roots = _roots(context, plan, source_dirs)
     for path in roots:
         _capture(path, context.workspace, objects, entries)
@@ -323,6 +327,16 @@ def begin_attempt(context, *, resume):
             return state
         context.start(renew=True)
         _restore(context, state)
+        if state["plan_ref"] and state["round"] >= 0:
+            plan = context.plan(state["plan_ref"])
+            if plan.get("targets") is not None:
+                # Restoring controller files alone cannot undo a partially
+                # deployed candidate. Reinstall and revalidate every target
+                # before allowing the SDK to continue from the checkpoint.
+                from .distributed import restore
+                restored = restore(context, plan)
+                if restored["runtime_revalidation_required"]:
+                    raise ContractError("distributed checkpoint requires target runtime revalidation")
         # An interrupted SDK can write its final JSON before returning for review.
         # A fresh invocation must deliver its own result for review and collection.
         context.result_path.unlink(missing_ok=True)

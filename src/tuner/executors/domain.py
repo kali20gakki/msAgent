@@ -84,6 +84,7 @@ from tuner.domains.result import load_result_proposals
 from tuner.domains.verify import verify_domain_result
 from tuner.executors.base import (
     ERROR_CONTRACT,
+    ERROR_ENVIRONMENT,
     ERROR_GATEWAY_TRANSIENT,
     ERROR_SCRIPT,
     ExecutorDeps,
@@ -767,7 +768,26 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     # ── 三闸②：卡忙检查（租借型；探不出＝警告后继续，GEAK 态度）
     busy_note = ""
-    if grant_cards:
+    recipe = (brief.get("baseline_reference") or {}).get("launch", {}).get("recipe_ref")
+    deployment = None
+    if recipe:
+        try:
+            deployment = json.loads(Path(recipe).read_text(encoding="utf-8")).get("deployment")
+        except (OSError, ValueError):
+            pass
+    if deployment is not None:
+        from domain_agents.common.model_service import DeploymentManager
+        try:
+            target_probe = DeploymentManager(workspace / "evidence/model-service-handoff").probe(deployment)
+            by_id = {n["id"]: n for n in target_probe["deployment"]["nodes"]}
+            for key, probe in target_probe["nodes"].items():
+                node = by_id[key]
+                verdict = busy_cards_from_smi(probe["npu_smi"], node["runtime_device_ids"])
+                if any(value is True for value in verdict.values()):
+                    return failed(f"目标 {key} 的授予卡仍忙：{verdict}", "gpus_busy_at_handoff")
+        except (OSError, ValueError) as exc:
+            return failed(f"多目标让渡复核失败：{exc}", ERROR_ENVIRONMENT)
+    elif grant_cards:
         verdict, probe_error = check_cards_busy(deps, grant_cards)
         if probe_error is not None:
             busy_note = f"卡忙探针没跑成（{probe_error}）——unverified，警告后继续"
@@ -830,7 +850,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         self_stop_s=self_stop_s,
         reap_mark=reap_mark,
         component=component,
-        cards=grant_cards or None,
+        cards=None if deployment is not None else grant_cards or None,
     )
 
     started_epoch = time.time()
@@ -915,6 +935,18 @@ def _rel(deps: ExecutorDeps, path: Path) -> str:
         return path.relative_to(deps.run_dir).as_posix()
     except ValueError:
         return str(path)
+
+
+def _cleanup_model_services(brief, run_dir):
+    if brief.get("domain") != "kernel":
+        return None
+    from domain_agents.common.model_service.manager import cleanup_workspace
+    try:
+        workspace = Path(brief["process"]["workspace_dir"])
+        cleanup_workspace(workspace if workspace.is_absolute() else Path(run_dir) / workspace)
+    except (OSError, ValueError) as exc:
+        return failed(f"Kernel 多目标服务未全部确认停止：{exc}", ERROR_ENVIRONMENT)
+    return None
 
 
 # ---------------------------------------------------------------- collect
@@ -1245,6 +1277,9 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not alive:
         # 无卷退出：REAP 照做（死主进程也可能留着 daemonize 的子孙）
         reaped = reap_by_mark(str(record.get("reap_mark") or ""))
+        cleanup_failure = _cleanup_model_services(brief, deps.run_dir)
+        if cleanup_failure is not None:
+            return cleanup_failure
         stderr_tail = _tail(Path(str(record.get("stderr_log") or "")))
         error_class = _classify_exit_without_result(stderr_tail)
         return failed(
@@ -1270,6 +1305,9 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         if _pid_alive(pid):
             _final_kill_spawned(pid)
         reaped = reap_by_mark(str(record.get("reap_mark") or ""))
+        cleanup_failure = _cleanup_model_services(brief, deps.run_dir)
+        if cleanup_failure is not None:
+            return cleanup_failure
         return failed(
             f"域轮租约到期插件未交卷（pid={pid}，租约 "
             f"{record.get('lease_window_s')}s）——已按三层超时梯收队"
@@ -1308,6 +1346,10 @@ def _collect_result(
     deps: ExecutorDeps,
 ) -> TaskResult:
     """交卷路径：验账（§3 ①-④）→ REAP → 成败归一。"""
+    reaped = reap_by_mark(str(record.get("reap_mark") or ""))
+    cleanup_failure = _cleanup_model_services(brief, deps.run_dir)
+    if cleanup_failure is not None:
+        return cleanup_failure
     try:
         raw = result_path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -1331,7 +1373,6 @@ def _collect_result(
         )
 
     errors = verify_domain_result(brief, result)
-    reaped = reap_by_mark(str(record.get("reap_mark") or ""))
     if errors:
         return failed(
             "回账件验账不过（§3 ①-④，整份拒收——半可信的回账比没有回账危险）；"

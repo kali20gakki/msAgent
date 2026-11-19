@@ -14,8 +14,8 @@
 
 * **launch 段**（①）：``baseline_reference.launch``＝{argv, env, recipe_ref,
   multi_node}——argv 直抄 serve_command（完整可复现起服面，不再只给指针）；
-  multi_node 单机恒 None（**多机机器面按单机全弧先行分期**，开放点 10）。
-* **多机 schema、单机发射**（④）：hardware 翻 ``nodes[]``（单机＝恰一项、
+  multi_node 单机为 None，部署计划在场则抄送机制与全部服务定义。
+* **多节点装配**（④）：hardware 翻 ``nodes[]``（单机＝恰一项、
   interconnect 缺席——无单源不臆造）；grant 翻 ``nodes[]``＋service_ports
   逐节点；``workload.anchor_point``＝"{host}:cards-{…}" 单机坐标。
 * **shared_evidence 收口**（五裁③）：``{"prior_artifacts": [...]}``——上一轮
@@ -69,6 +69,7 @@ __all__ = [
     "baseline_axes",
     "DomainBriefSources",
     "LeaseGrant",
+    "lease_from_resolved",
     "build_domain_brief",
     "domain_round_dir",
     "serving_flags_from_command",
@@ -128,13 +129,30 @@ _FLAG_TO_PARALLELISM_KEYS = {
 class LeaseGrant:
     """租借授权面（卡/端口/租期——每份任务书必带）。
 
-    ``host`` 入件（单机＝与 identity 同宿主；多机分期后逐节点扩展）。
+    ``nodes`` / ``ports_by_host`` 是多机坐标；旧标量字段兼容单机调用方。
     """
 
     cards: tuple[int, ...]
     service_ports: tuple[int, ...]
     lease_window_s: int
     host: str = ""  # 空＝装配时取本机宿主名
+    nodes: tuple[dict[str, Any], ...] = ()
+    ports_by_host: dict[str, list[int]] = field(default_factory=dict)
+
+
+def lease_from_resolved(resolved: dict, lease_window_s: int) -> LeaseGrant:
+    """Resolve authorization coordinates once, preserving legacy scalar inputs."""
+    if resolved.get("deployment") is not None:
+        from domain_agents.common.model_service.plan import resources, validate_plan
+        plan = validate_plan(resolved["deployment"])
+        nodes, ports = resources(plan)
+        if any(not node["cards"] for node in nodes):
+            raise ValueError("handoff hardware/grant requires NPU cards on each host; place CPU-only router on an allocated compute host")
+        return LeaseGrant(cards=tuple(nodes[0]["cards"]), service_ports=tuple(ports[nodes[0]["host"]]),
+                          lease_window_s=lease_window_s, host=nodes[0]["host"],
+                          nodes=tuple(nodes), ports_by_host=ports)
+    return LeaseGrant(cards=_cards_from_resolved(resolved), service_ports=(int(resolved["port"]),),
+                      lease_window_s=lease_window_s)
 
 
 @dataclass(frozen=True)
@@ -490,8 +508,8 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
         )
     grant_host = sources.grant.host or host
     grant_section: dict[str, Any] = {
-        "nodes": [{"host": grant_host, "cards": list(sources.grant.cards)}],
-        "service_ports": {grant_host: list(sources.grant.service_ports)},
+        "nodes": list(sources.grant.nodes) or [{"host": grant_host, "cards": list(sources.grant.cards)}],
+        "service_ports": sources.grant.ports_by_host or {grant_host: list(sources.grant.service_ports)},
         "lease_window_s": sources.grant.lease_window_s,
         "ownership": _OWNERSHIP_TERMS,
         "release_terms": _RELEASE_TERMS,
@@ -522,6 +540,26 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
         "topology": "single_node",
         "nodes": [hardware_node],
     }
+    deployment = None
+    if resolved.get("deployment") is not None:
+        from domain_agents.common.model_service.plan import hardware_nodes, validate_plan
+        # Lease duration for the agent may be shorter than the baseline service
+        # lifetime; resources are checked here, its runtime is capped at start.
+        deployment = validate_plan(resolved["deployment"])
+        hardware["nodes"] = hardware_nodes(deployment)
+        hardware["topology"] = "multi_node" if len(hardware["nodes"]) > 1 else "single_node"
+        if deployment.get("interconnect") is not None:
+            hardware["interconnect"] = dict(deployment["interconnect"])
+        declared = {n["host"]: set(n["cards"]) for n in hardware["nodes"]}
+        granted = {n["host"]: set(n["cards"]) for n in grant_section["nodes"]}
+        if declared != granted:
+            raise ValueError("deployment resources differ from the explicit multi-node grant")
+        from domain_agents.common.model_service.plan import resources
+        _, ports = resources(deployment)
+        if {h: set(p) for h, p in ports.items()} != {h: set(p) for h, p in grant_section["service_ports"].items()}:
+            raise ValueError("deployment ports differ from the explicit grant")
+        anchor = next(n for n in hardware["nodes"] if n["cards"])
+        host, cards = anchor["host"], tuple(anchor["cards"])
 
     workload: dict[str, Any] = {
         "isl": int(perf.get("input_len", 0)),
@@ -626,7 +664,8 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
                 "argv": argv,
                 "env": dict(effective_env),
                 "recipe_ref": str(resolved_path),
-                "multi_node": None,
+                "multi_node": ({"mechanism": deployment["mechanism"], "workers": deployment["services"]}
+                               if deployment is not None and len(deployment["services"]) > 1 else None),
             },
             "metrics": dict(sources.baseline_metrics),
             "noise_band_pct": float(sources.noise_band_pct),

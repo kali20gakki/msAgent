@@ -7,7 +7,11 @@ description: 将已调优的算子集成到隔离 vLLM-Ascend 模型，核验编
 
 输入：通过独立参考精度验证的算子 best、真实 shape/dtype/stride、累计 diff、工程/版本、隔离模型副本、基线源码/载体及回退方法。输出：redeploy 日志、累计变更与 hash、构建/加载证据、集成后的算子验证和恢复记录。
 
-完整模型 E2E 顺序和循环在 kernel/agent.md。模型部署与释放用 ascend-llm-deployment/ascend-llm-release，整网性能复测用 ascend-llm-eval（整网精度不在 kernel 角色测量范围），整网 profiling 采集分析由 profile-agent 子代理执行，汇总用 tuning-evidence-report；本技能不执行这些流程，不定义模型目标/停止阈值。
+多机时以上输入/输出均须带目标映射（host、不可变容器 ID、服务实例/rank、解释器、物理卡与运行时设备号、源码/安装前缀）。用相同候选源码逐目标应用和校验；不同 ABI/SOC 环境分别编译，Triton 每目标使用隔离 cache。所有受影响目标分发/构建完成后，使用现有部署/释放接口重启相应模型实例，逐实例证明加载 hash/JIT key、wrapper/dispatch 无 fallback，并验证全集算子精度。Kernel 支持库的多目标测试和 target_manifest 可以作为算子证据，但其中的探针进程不替代模型 worker 的采用证明。
+
+仅全体目标通过集成门禁才可提交整网性能复验；collective 算子由包含全部参与 rank 的 harness 建立通信组并同步计时，不把 head 的时延或各 rank 之和当整网时延。任一目标失败或状态未知，停止后续测量，逐目标恢复上一 model_best 的累计源码、编译载体、加载环境与服务实例并验证。保留完成/失败/未知目标的恢复账，未确认全体恢复前禁止宣称恢复完成或提交采用。此流程只调用现有 profiler/AISBench 接口，不改其实现。
+
+完整模型 E2E 顺序和循环在 kernel/agent.md。模型部署与释放用 vllm-model-service 的共享 model_service CLI，整网性能复测用 aisbench-model-benchmark（整网精度不在 kernel 角色测量范围），整网 profiling 采集分析由 profile-agent 子代理执行，汇总用 tuning-evidence-report；本技能不执行这些流程，不定义模型目标/停止阈值。
 
 ## 1. 准备集成与恢复
 

@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from tuner.executors import profiling, report
+from tuner.executors import report
 from tuner.phases import predicates
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "tuner"
@@ -48,7 +48,6 @@ COORDINATOR_INJECTED = {
     "kernel_agent_invocation_no", "remaining_budget_s",
     "kernel_min_run_window_s", "kernel_max_rounds",
 }
-
 
 
 def gate_inputs() -> set[str]:
@@ -103,24 +102,11 @@ def test_gate_read_artifacts_have_writers(artifact_path):
             "executors/env.py",
             "executors/benchmark.py",
             "executors/report.py",
-            "executors/profiling.py",
         )
     )
     sources += (SRC / "resources" / "service.py").read_text(encoding="utf-8")
     tail = artifact_path.rsplit("/", 1)[-1]
     assert tail in sources, f"{artifact_path} 被门禁读取，但没有任何执行器写出它"
-
-
-def test_profile_manifest_is_written_by_validate():
-    """采集口径清单由 profile.validate 写出。
-
-    PR-1/PR-4/PR-5 全部取自该文件，缺产出方会使 PROFILE → E′ 不可达
-    （15 个任务全成功而阶段判阻塞的现场形态）。
-    """
-    source = inspect.getsource(profiling.validate)
-    assert "profile_manifest.json" in source
-    assert "window_seconds" in source
-    assert "code_state_matches" in source
 
 
 def test_frozen_inputs_cover_all_gate_prefixes():
@@ -159,7 +145,6 @@ PHASE_REQUIRED_KINDS = {
         "bench.aggregate",
         "report.baseline_summary",
     ),
-    "PROFILE": ("profile.plan", "profile.collect", "profile.parse", "profile.validate"),
 }
 
 
@@ -204,38 +189,6 @@ def test_phase_may_block_after_tasks_ran(phase, kinds):
     )
     # 不强求一定阻塞（有的阶段靠别的输入判定），只要求不会因此崩溃
     assert decision is None or decision.target is not None
-
-
-def test_profile_waits_for_validate_then_blocks():
-    """PROFILE 的死锁回归：清单缺失时先停留，validate 跑过仍缺才阻塞。"""
-    from tuner.phases import model as pm
-
-    base = {
-        "phase": "PROFILE",
-        "round_no": 1,
-        "run_dir_exists": True,
-        "profile_window_seconds": 30,
-        "profile_loads": {"decode_128": True, "prefill_2048": True},
-        "profile_loads_ok": 2,
-        "profile_code_state_matches": True,
-        "profile_manifest_present": False,
-    }
-    # validate 未执行 → 停留，等下一 tick 把它排上
-    assert predicates.decide_next_phase({**base, "completed_kinds": []}) is None
-
-    # validate 执行过而清单仍缺 → 真的写入失败，判阻塞
-    decision = predicates.decide_next_phase(
-        {**base, "completed_kinds": ["profile.validate"]}
-    )
-    assert decision is not None and decision.target == pm.BLOCKED
-    assert "写入失败" in decision.detail
-
-
-def test_profile_cleans_before_collecting():
-    """采集清理先于采集任务，以免阶段迁移跳过清理。"""
-    from tuner.phases import handlers
-    source = inspect.getsource(handlers._profile)
-    assert source.index("profile.cleanup") < source.index("profile.collect")
 
 
 def test_bench_lock_covers_throughput_caliber():
@@ -427,3 +380,11 @@ def test_resolved_config_reads_have_producers():
         f"从 resolved 读取但解析脚本不产出的键：{orphans}。"
         "这类键恒为 None，而读它的那段代码不会报错——只会静默地少做一件事"
     )
+
+
+def test_retired_profile_has_no_tasks_or_artifact_gates():
+    from tuner.phases import handlers
+    from tuner.phases import model as pm
+    decision = predicates.decide_next_phase({"phase": pm.PROFILE})
+    assert decision.target == pm.E_PRIME_REPROFILE
+    assert pm.PROFILE not in handlers._HANDLERS

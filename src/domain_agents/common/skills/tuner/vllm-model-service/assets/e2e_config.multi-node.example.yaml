@@ -1,0 +1,57 @@
+# 通用 PD 模板；替换主机/模型/容器/卡/端口和已验证的前台命令。
+# services[].argv 可直接写完整命令数组，不要求额外的启动脚本。
+# 下方 /opt/recipes 脚本仅为长命令的可选封装，须包含版本匹配的 KV/角色/通信参数。
+model_path: /models/example-model
+aisbench:
+  model_path: /data/tokenizers/example-model  # 控制机 tokenizer
+deployment:
+  schema_version: model-service-v1
+  mechanism: pd_disaggregated
+  lease_seconds: 3600
+  health_timeout_seconds: 900
+  interconnect: {type: ethernet, hccl: null}
+  nodes:
+    - id: prefill-node
+      host: compute-a
+      transport: ssh
+      ssh: {destination: user@compute-a, port: 22}
+      container: {name: model-runtime}
+      python: /usr/bin/python3
+      workspace: /work/tuner/deployment-a
+      cards: [0]
+      runtime_device_ids: [0]
+      ports: [8100, 8200, 8300]  # prefill、router、KV；列出实际全部端口
+      model_path: /models/example-model
+    - id: decode-node
+      host: compute-b
+      transport: ssh
+      ssh: {destination: user@compute-b, port: 22}
+      container: {name: model-runtime}
+      python: /usr/bin/python3
+      workspace: /work/tuner/deployment-b
+      cards: [0]
+      runtime_device_ids: [0]
+      ports: [8101, 8301]
+      model_path: /models/example-model
+  services:
+    - id: prefill
+      node: prefill-node
+      role: prefill
+      argv: [/bin/bash, /opt/recipes/start-prefill.sh]
+      ports: [8100, 8300]
+      readiness: {kind: http, url: 'http://127.0.0.1:8100/v1/models', model: example-model}
+    - id: decode
+      node: decode-node
+      role: decode
+      argv: [/bin/bash, /opt/recipes/start-decode.sh]
+      ports: [8101, 8301]
+      readiness: {kind: http, url: 'http://127.0.0.1:8101/v1/models', model: example-model}
+    - id: router
+      node: prefill-node
+      role: router
+      cards: []  # CPU 路由与授权计算节点共主机
+      argv: [/bin/bash, /opt/recipes/start-router.sh]
+      ports: [8200]
+      depends_on: [prefill, decode]
+      readiness: {kind: http, url: 'http://127.0.0.1:8200/health'}
+  endpoint: {service: router, host: compute-a, port: 8200, model: example-model}

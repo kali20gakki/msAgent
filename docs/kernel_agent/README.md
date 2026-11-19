@@ -4,7 +4,7 @@
 
 - 源码配置：[src/domain_agents/kernel/agent-sdk.yaml](../../src/domain_agents/kernel/agent-sdk.yaml)，role_id=kernel，显式传 config_path。
 - 系统提示词：src/domain_agents/kernel/agent.md。
-- 按职责显式装载操作技能；`profiler:*` 提供完整整网分析能力，另装载算子调优、精度、AISBench 等依赖。
+- 按职责显式装载操作技能；整网画像由 profile-agent 子代理提供，另装载算子调优、精度、AISBench 等依赖。
 - 完整模型循环与职责划分见 [workflow.md](workflow.md)；模型起停、测量、profiling、回灌与报告分别由独立技能执行。
 - 调用与部署：[yaml_integration.md](yaml_integration.md)。源码仓无 .tuner，用户安装目录保留默认 .tuner 配置约定。
 
@@ -25,7 +25,7 @@ python -m domain_agents.kernel --brief /runs/run-001/brief.json --run-root /runs
 - 包支持新增/修改/删除/二进制，并提供显式隔离树的应用/反向恢复。领域 v1.2 不支持的删除/二进制内联不会被偷偷塞入 result；deliver 明确拒绝该情形。
 - validate-output 拒绝正状态全部坏提案，部分坏提案仍逐支处理。
 - SDK.data 与 result 文件一致、实际终局 turns 单独记宿主 receipt；结构通过与内部 claim 不等同正式 Framework KEEP。
-- 当前 harness 执行仅 CPU fixture/单机授权 NPU，不提供 OS 沙箱或真实多机调度。真实构建/测试程序仍须由调用方提供，通用验收代码不能证明任意工程已经支持。
+- harness 支持 CPU fixture、单机授权 NPU 及显式 targets 的多机 NPU；见 [多机算子执行](multi_node.md)。模型服务使用共享的 SSH/Docker 生命周期，见 [多机模型部署](model_deployment.md)。真实构建/测试程序仍须由调用方提供，支持库不提供 OS 沙箱。
 
 详细字段见 [contract_reference.md](contract_reference.md)，原改造与修复记录见 [refactor_review.md](refactor_review.md)。
 

@@ -1,17 +1,17 @@
-# Kernel Agent 输入输出约定（v1.2）
+# Kernel Agent 输入输出约定（v1.4）
 
-本实现声明的规范基线：远端 tuner-orchestration@36d6a2d，`docs/tuner/domain_agent_io_contract.md` 及同提交 domains/handoff.py、result.py。该规范文件与对应域接线不在当前 tuner-agent-sdk 检出树中；不能把另一分支的 DOMAIN_SERVING/DOMAIN_QUANT 接线描述当作本分支现状。当前 Tuner 仍走 OPERATOR_TUNING/REDEPLOY/E2E_VALIDATE 等相位，Kernel 的 kernel/KERNEL 仅为本地预留路由。接入另一编排版本前须对齐其实际契约与文件应用接口。
+输入输出以本仓库 `src/tuner/domains/handoff.py`、`result.py`、`verify.py` 和 [域代理 I/O 规约](../tuner/domain_agent_io_contract.md) 为准。当前编排层完成环境检查与模型基线后进入 Kernel，再按注册链路进入其他角色；profiling 的采集、解析由各角色自行组织。运行时以本次冻结 brief 为唯一任务输入。
 
 ## 输入
 
-brief 顶层十五键全必填且不接未知结构键：
+brief 顶层必填字段如下；entry 是可选调用形态，不接未知结构键：
 
 ```
-schema_version brief_id run_id domain slot cycle caller identity objective workload
+schema_version brief_id run_id domain cycle caller identity objective workload
 baseline_reference measurement_protocol resource_grant shared_evidence process
 ```
 
-- 版本 1.2；cycle 为 macro_cycle>=0、round>=1 的整数。
+- 版本 1.4；cycle 为 macro_cycle>=0、round>=1 的整数。
 - identity 含 model{name,path,...}、framework{name,versions{vllm,vllm_ascend,torch_npu,cann}}、hardware{topology,nodes[]}。node 必须有 host/role/npu/非空 cards。parallelism 采用实现词表 tp/ep/pp，而不是文档示例 tensor_parallel。
 - objective 包含 user_goal（未声明为 declared:false）、maximize 和 constraints 三项。workload 包含 isl/osl/conc。
 - baseline_reference 包含完整 effective_config、launch、metrics、noise_band_pct、artifacts_dir；launch_recipe 是冻结件路径，必须在读白名单内。
@@ -36,7 +36,7 @@ baseline_reference measurement_protocol resource_grant shared_evidence process
 - effective/align/accuracy/perf 携带 implementation={source_files,loaded_files,fallback:false}；loaded_files 须与实际载体 hash 一致，Triton 另有实际 jit_key。
 - accuracy/align 输出 precision=pass、reference_sha256 和全部 cases；每 case 含 id/shape/dtype/precision/max_abs_error/reference_abs_max，误差不能超过 atol+rtol*reference_abs_max。
 - perf 每 case 含 id/shape/dtype/warmup_runs/samples_us，至少预热1次、3个正有限样本，支持库自行取中位。候选另有 paired_baseline_samples_us 和顶层 baseline_source_files，证明同窗对照的基线；基线漂移超 brief.noise_band_pct 则拒绝并要求重建。
-- 只执行 CPU fixture 与授权单机 NPU。harness 必须真实采集载体/样本；通用结构校验不能识别任意程序伪造，独立审查和真实工程验收仍必要。
+- 执行 CPU fixture、授权单机 NPU 或显式 targets 的多机 NPU；多机映射、collective 测量与恢复见 [多机算子执行](multi_node.md)。harness 必须真实采集载体/样本；通用结构校验不能识别任意程序伪造，独立审查和真实工程验收仍必要。
 
 每轮选择平均 case 中位耗时改善且所有 case 不回退的版本，保留任意正收益，噪声只影响稳定提升声明。失败/负优化恢复历史 best 源码和载体，再复验生效/精度；预算不足仍恢复文件但未复验不能打包。每轮调用独立 stop_condition_eval.py 留 verdict，噪声来自 brief，不导入旧 Tuner。安装环境需部署技能脚本，可用 stop_evaluator_file 指向授权 prior_artifact。整网目标不会自动换算成 kernel 时延目标，单轮超过噪声带不自动停止；原始技能判定保留在 stop-skill-verdict.json，适配后的停止判定保留在 stop-verdict.json。连续两轮无稳定收益或明确候选耗尽才触发相应停止规则；停止仍保留历史 best。未提供的候选耗尽状态不会伪造。
 

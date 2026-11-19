@@ -57,8 +57,7 @@ RESOLVED_REL_PATH = "baseline/resolved.json"
 PREFLIGHT_REPORT_REL_PATH = "baseline/preflight_report.json"
 PREFLIGHT_LOG_REL_PATH = "state/preflight.log"
 VERSIONS_REL_PATH = "baseline/env_versions.json"
-# 服务启动参数中启用采集能力的开关。采集窗口的起止请求依赖它，而它只能在启动时
-# 指定——基线与采集复用同一服务实例，启动后无法补加。
+# 仅记录用户起服配方是否启用画像，编排层不据此要求采集或解析。
 PROFILER_FLAG = "--profiler-config"
 # 预检必须可用的命令行工具
 REQUIRED_TOOLS = ("vllm", "npu-smi")
@@ -67,8 +66,7 @@ REQUIRED_TOOLS = ("vllm", "npu-smi")
 def profiler_enabled(resolved: dict[str, Any]) -> bool:
     """入：``resolved`` 已解析配置。出：服务启动命令是否带采集配置。
 
-    该开关在配置中默认关闭，因此并非所有 run 都会启用；是否构成问题取决于本次
-    run 会不会执行采集阶段，由 PREFLIGHT 门禁判断。
+    仅作配置事实记录，不参与编排预检门禁。
     """
     command = resolved.get("serve_command")
     if not isinstance(command, list):
@@ -92,6 +90,7 @@ def resolve(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         str(params.get("config", "e2e_config.yaml")),
         "--output",
         str(output_path),
+        "--orchestration-mode",
     ]
     if params.get("npu_devices"):
         args += ["--npu-devices", str(params["npu_devices"])]
@@ -134,8 +133,7 @@ def resolve(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "npu_devices": resolved.get("npu_devices"),
             "model_path": resolved.get("model_path"),
             "served_model_name": resolved.get("served_model_name"),
-            # 服务是否带采集配置。不在此判断缺失与否——该配置只有将执行采集的 run
-            # 才需要（PF-6 门禁按意图模式与旁路情况判断），执行器只记事实。
+            # 用户服务配方的画像开关只记事实，不触发采集或门禁。
             "profiler_enabled": profiler_enabled(resolved),
         },
         evidence=[
@@ -161,6 +159,35 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not isinstance(resolved, dict):
         return failed("缺少已解析配置，无法核对环境", ERROR_CONTRACT)
 
+    if resolved.get("deployment") is not None:
+        from domain_agents.common.model_service import DeploymentManager, PlanError
+        try:
+            snapshot = DeploymentManager(deps.run_dir / "baseline" / "deployment").probe(resolved["deployment"])
+        except (PlanError, OSError, ValueError) as exc:
+            return failed(f"逐目标部署环境检查失败：{exc}", ERROR_ENVIRONMENT)
+        nodes = snapshot["nodes"]
+        compute = [nodes[n["id"]] for n in snapshot["deployment"]["nodes"] if n["cards"]]
+        missing = [key + ":" + name for key, n in nodes.items() for name in n["tools_missing"]]
+        missing += [n["id"] + ":torch_npu" for n in snapshot["deployment"]["nodes"]
+                    if n["cards"] and not nodes[n["id"]]["torch_npu_available"]]
+        report = {"deployment": True, "nodes": nodes, "model_path_exists": all(n["model_path_exists"] for n in compute),
+                  "tools_missing": missing,
+                  "tools_available": not missing,
+                  "port_available": all(all(n["ports"].values()) for n in nodes.values()),
+                  "target_torch_npu_available": all(n["torch_npu_available"] for n in compute),
+                  "torch_npu_available": all(n["torch_npu_available"] for n in compute),
+                  "torch_npu_python": None, "torch_npu_probed": [],
+                  "dataset": params.get("dataset"), "dataset_present": bool(params.get("dataset")) and Path(params["dataset"]).is_file(),
+                  "profiler_enabled": profiler_enabled(resolved)}
+        output_path = deps.run_dir / PREFLIGHT_REPORT_REL_PATH
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        # Freeze discovered Docker IDs into the only launch recipe, before baseline.
+        resolved = {**resolved, "deployment": snapshot["deployment"]}
+        (deps.run_dir / RESOLVED_REL_PATH).write_text(json.dumps(resolved, indent=2), encoding="utf-8")
+        return succeeded(artifacts=[artifact(PREFLIGHT_REPORT_REL_PATH, "preflight_report"),
+                                    artifact(RESOLVED_REL_PATH, "resolved_config")], metrics=report)
+
     model_path = str(resolved.get("model_path") or "")
     # 显式传入的空列表表示"不核对工具"，不得被默认值取代，故按"是否为 None"判断缺省
     raw_tools = params.get("tools")
@@ -170,9 +197,8 @@ def preflight_check(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     missing_tools = [name for name in tools if shutil.which(name) is None]
     dataset = params.get("dataset")
 
-    # 探测带 torch_npu 的解释器：控制面装在隔离工具环境里，而 torch_npu 装在系统
-    # Python，离线解析 profiler 数据必须用后者。在此探明并落盘，PROFILE 阶段直接
-    # 取用——否则要等采集跑完数分钟才在解析那一步失败（PF-9 门禁据此放行）。
+    # 可选的软件版本探测：控制面与模型可能使用不同解释器。
+    # 未发现时版本记 unknown，不要求本地具备画像解析环境。
     npu_python: str | None = None
     npu_probed: list[str] = []
     if params.get("probe_torch_npu", True):
@@ -251,7 +277,7 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     ``"python"``，于是"AISBench 装没装"取决于调用方的 PATH 顺序：真机上曾因给 PATH
     前置了另一个虚拟环境的 bin 目录，同一份环境、同一份代码，PF-7 从通过翻成不通过，
     而排查方向完全指向别处。此处先逐个候选探测 ``import ais_bench``，把**探到的绝对
-    路径**传给检查脚本，并随报告落盘——与 PF-9 对 torch_npu 的处置同一手法。
+    路径**传给检查脚本，并随报告落盘。
     """
     params: dict[str, Any] = context.task.params
     resolved = params.get("resolved") or _load_resolved(deps) or {}
@@ -403,6 +429,28 @@ def env_snapshot(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     payload = envsnap.capture(
         health_latest=health_latest, phase=str(params.get("phase") or "")
     )
+    resolved = _load_resolved(deps) or {}
+    if resolved.get("deployment") is not None:
+        # Local health belongs to the benchmark client. Use the same per-target
+        # observations as world checks and expose missing target metrics honestly.
+        world = _read_json(deps.run_dir / "state/world_checks.json") or {}
+        observed = (world.get("cards") or {}).get("nodes", {})
+        nodes = {}
+        for node in resolved["deployment"]["nodes"]:
+            if not node["cards"]:
+                continue
+            devices = (observed.get(node["id"]) or {}).get("devices", [])
+            values = {}
+            for source, key, combine in (("temp_c", "npu_temp_max_c", max),
+                                         ("hbm_used_mb", "npu_hbm_used_mb", sum)):
+                readings = [d[source] for d in devices if isinstance(d.get(source), (int, float))]
+                if len(readings) == len(node["cards"]):
+                    values[key] = combine(readings)
+            nodes[node["id"]] = {"host": node["host"], "cards": node["cards"], "values": values,
+                "unknown": [t.key for t in envsnap.TOLERANCES if t.key not in values]}
+        payload = {"captured_at": payload["captured_at"], "phase": payload["phase"],
+                   "values": {}, "unknown": [t.key for t in envsnap.TOLERANCES], "nodes": nodes,
+                   "note": "target metrics are per node; controller health is not model-server health"}
     output = envsnap.snapshot_path(deps.run_dir, scope)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
@@ -449,6 +497,24 @@ def versions(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     resolved = params.get("resolved") or _load_resolved(deps)
     if not isinstance(resolved, dict):
         resolved = {}
+
+    if resolved.get("deployment") is not None:
+        snapshot_path = deps.run_dir / "baseline/deployment/preflight.json"
+        try:
+            snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            compute_nodes = {n["id"] for n in snapshot["deployment"]["nodes"] if n["cards"]}
+            rows = {key: row["versions"] for key, row in snapshot["nodes"].items() if key in compute_nodes}
+            keys = ("vllm_version", "vllm_ascend_version", "torch_npu_version", "cann_version")
+            values = {key: next(iter({row.get(key, "unknown") for row in rows.values()}))
+                      if len({row.get(key, "unknown") for row in rows.values()}) == 1 else "heterogeneous"
+                      for key in keys}
+            payload = {"captured_at": datetime.now(timezone.utc).isoformat(), "values": values,
+                       "nodes": snapshot["nodes"], "unknown": [key for key, value in values.items() if value == "unknown"]}
+        except (OSError, ValueError, KeyError) as exc:
+            return failed(f"缺逐目标环境快照：{exc}", ERROR_ENVIRONMENT)
+        output = deps.run_dir / VERSIONS_REL_PATH
+        output.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return succeeded(artifacts=[artifact(VERSIONS_REL_PATH, "env_versions")], metrics={"nodes": len(rows)})
 
     interpreter = params.get("torch_npu_python") or _preflight_interpreter(deps)
 
@@ -520,7 +586,7 @@ def _load_preflight_report(deps: ExecutorDeps) -> dict[str, Any] | None:
 
 
 def _preflight_interpreter(deps: ExecutorDeps) -> str | None:
-    """出：预检（PF-9）已探到并落盘的 torch_npu 解释器路径；未探到或报告缺失
+    """出：预检已探到并落盘的模型环境解释器路径；未探到或报告缺失
     时为 None。
 
     **不重新探测**：预检已经做过这件事，重探会多起一次子进程且与预检用的不是

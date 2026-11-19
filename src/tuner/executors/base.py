@@ -107,6 +107,9 @@ class ExecutorDeps:
             return self.service_probe(port)
         if port <= 0:
             return False
+        registered = self.service_manager().deployment_manager.read()
+        if registered and registered["state"] != "stopped":
+            return self.service_manager().deployment_manager.status(health=True)["state"] == "ready"
         from tuner.resources.http import get_ok
 
         return get_ok(f"http://127.0.0.1:{port}/v1/models", timeout_sec=5.0)

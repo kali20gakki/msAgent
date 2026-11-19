@@ -50,6 +50,19 @@ def start(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             ERROR_CONTRACT,
         )
 
+    if resolved.get("deployment") is not None:
+        from domain_agents.common.model_service import PlanError
+        try:
+            if not params.get("reuse_running", True):
+                manager.stop()
+            result = manager.start_deployment(resolved["deployment"],
+                timeout_sec=params.get("health_timeout_sec"))
+        except (PlanError, OSError, ValueError) as exc:
+            return failed(f"多目标部署失败（恢复状态见 baseline/deployment/service.json）：{exc}", ERROR_ENVIRONMENT)
+        return succeeded(metrics={"deployment": True, "session_id": result["session_id"],
+                                  "port": result["deployment"]["endpoint"]["port"], "state": result["state"]},
+            evidence=[{"path": "baseline/deployment/service.json", "fields": ["deployment", "receipts", "state"]}])
+
     command = resolved.get("serve_command")
     if not isinstance(command, list) or not command:
         return failed(
@@ -103,7 +116,10 @@ def stop(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """
     params: dict[str, Any] = context.task.params
     manager = deps.service_manager()
-    acted = manager.stop(timeout_sec=float(params.get("timeout_sec", 30.0)))
+    try:
+        acted = manager.stop(timeout_sec=float(params.get("timeout_sec", 30.0)))
+    except (OSError, ValueError) as exc:
+        return failed(f"服务未全部确认停止：{exc}", ERROR_ENVIRONMENT)
     if manager.is_running():
         return failed("服务在强制终止后仍存活", ERROR_ENVIRONMENT)
     return succeeded(metrics={"stopped": acted})

@@ -323,7 +323,7 @@ def build_serve_command(cfg: dict) -> list[str]:
     cmd = [
         "vllm", "serve", cfg["model_path"],
         "--served-model-name", cfg["served_model_name"],
-        "--host", "127.0.0.1",
+        "--host", cfg.get("bind_host", "127.0.0.1"),
         "--port", str(cfg["port"]),
         "--dtype", cfg["serve_args"]["dtype"],
         "--tensor-parallel-size", str(cfg["tensor_parallel_size"]),
@@ -363,10 +363,23 @@ def main() -> int:
     parser.add_argument("--free-threshold-mb", type=int, default=FREE_CARD_THRESHOLD_MB,
                         help=f"自动选卡的空闲判据：HBM 占用阈值 MB（默认 {FREE_CARD_THRESHOLD_MB}）")
     parser.add_argument("--output", default=None, help="resolved JSON 落盘路径（默认只打 stdout）")
+    parser.add_argument("--orchestration-mode", action="store_true",
+                        help="仅解析部署与基准配置，不校验角色自有的 profiling 参数")
     args = parser.parse_args()
 
     WARNINGS.clear()  # 模块级收集器幂等（重复调用/测试同进程多跑不累积）
     raw = load_yaml(Path(args.config))
+    deployment = raw.get("deployment")
+    if deployment is not None:
+        from domain_agents.common.model_service.plan import validate_plan
+        try:
+            deployment = validate_plan(deployment)
+        except ValueError as exc:
+            print(f"[ERROR] deployment: {exc}", file=sys.stderr)
+            return 1
+        if args.npu_devices or args.port:
+            print("[ERROR] deployment uses explicit per-node cards/ports; CLI scalar overrides are ambiguous", file=sys.stderr)
+            return 1
     source = {k: ("file" if k in raw else "default") for k in DEFAULTS}
 
     cfg = {k: raw.get(k, v) for k, v in DEFAULTS.items()}
@@ -381,7 +394,8 @@ def main() -> int:
     bench_args, bench_src = _merge_section(raw, "bench", DEFAULT_BENCH_ARGS)
     _validate_bench(bench_args)
     profiling_args, profiling_src = _merge_section(raw, "profiling", DEFAULT_PROFILING_ARGS)
-    _validate_profiling(profiling_args)
+    if not args.orchestration_mode:
+        _validate_profiling(profiling_args)
 
     # AISBench 段：顶层字段与 perf 口径分别合并（嵌套 dict 不能整体覆盖默认值）
     raw_aisbench = raw.get("aisbench") or {}
@@ -400,13 +414,19 @@ def main() -> int:
         print("[ERROR] model_path 必填（e2e_config.yaml 或对话中提供）", file=sys.stderr)
         return 1
     model_path = Path(cfg["model_path"]).expanduser()
-    if not model_path.exists():
+    if deployment is None and not model_path.exists():
         print(f"[ERROR] model_path 不存在: {model_path}", file=sys.stderr)
         return 1
-    cfg["model_path"] = str(model_path)
+    cfg["model_path"] = str(model_path) if deployment is None else str(raw["model_path"])
+    if deployment is not None:
+        for node in deployment["nodes"]:
+            node.setdefault("model_path", str(raw["model_path"]))
 
     # 卡号：cli > 配置显式 > auto（自动选卡）
     devices = args.npu_devices or cfg["npu_devices"]
+    if deployment is not None:
+        first = next((n for n in deployment["nodes"] if n["cards"]), deployment["nodes"][0])
+        devices = ",".join(map(str, first["cards"]))
     if str(devices).strip().lower() == "auto":
         cards = detect_free_cards(int(cfg["tensor_parallel_size"]), args.free_threshold_mb)
         cfg["npu_devices"] = ",".join(str(c) for c in cards)
@@ -433,7 +453,7 @@ def main() -> int:
             name = name.split("--", 1)[1] or name
         cfg["served_model_name"] = name
     if not cfg["tokenizer"]:
-        cfg["tokenizer"] = str(model_path)
+        cfg["tokenizer"] = cfg["model_path"]
 
     resolved = {
         "config_path": str(Path(args.config).resolve()),
@@ -443,7 +463,7 @@ def main() -> int:
         "bench": bench_args,
         "profiling": profiling_args,
         "env": {"ASCEND_RT_VISIBLE_DEVICES": cfg["npu_devices"]},
-        "serve_command": build_serve_command(cfg),
+        "serve_command": build_serve_command(cfg) if deployment is None else [],
         # 服务连接信息（通用）
         "bench_args": {
             "host": "127.0.0.1",
@@ -459,7 +479,7 @@ def main() -> int:
             "model_name": cfg["served_model_name"],
             # synthetic 数据集需 tokenizer 编码（SyntheticDataset 按 tokenizer_config.json 定位）；
             # tokenizer 可能被配成单个文件（如 tokenizer.json），归一到其所在目录
-            "model_path": _as_model_dir(cfg["tokenizer"]),
+            "model_path": _as_model_dir(cfg["tokenizer"]) if deployment is None else cfg["tokenizer"],
             **aisbench,
         },
         "value_source": {**source,
@@ -472,6 +492,20 @@ def main() -> int:
         # 无告警（与「旧 resolver 无此字段」可区分）
         "warnings": list(WARNINGS),
     }
+    if deployment is not None:
+        # Opaque target paths never resolve against the controller's filesystem.
+        endpoint = deployment["endpoint"]
+        compute = next((s for s in deployment["services"] if s["role"] in {"prefill", "decode", "model", "head"}), deployment["services"][0])
+        resolved.update({"deployment": deployment}, serve_command=list(compute["argv"]),
+                        port=endpoint["port"], served_model_name=endpoint["model"],
+                        env={}, npu_devices=",".join(map(str, first["cards"])))
+        for name in ("bench_args", "aisbench_args"):
+            resolved[name].update(host=endpoint["host"], port=endpoint["port"])
+        resolved["bench_args"]["served_model_name"] = endpoint["model"]
+        resolved["aisbench_args"]["model_name"] = endpoint["model"]
+        # Tokenizer used by AISBench is a controller-side asset; it may differ
+        # from the model path in the remote container.
+        resolved["aisbench_args"]["model_path"] = str(aisbench.get("model_path") or cfg["tokenizer"])
 
     text = json.dumps(resolved, indent=2, ensure_ascii=False)
     if args.output:

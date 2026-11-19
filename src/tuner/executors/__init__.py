@@ -6,7 +6,7 @@
 执行器只做三件事：按参数构造命令、执行、把结果归一化为任务结果。不做阶段判定
 （属阶段谓词）、不写控制态（属派发层）、不决定是否重试（由失败类别决定）。
 
-度量类动作（基准、采集、精度）只能由协调器派发，不接受提案——度量口径一旦可被
+框架验收动作（基准、精度）只能由协调器派发，不接受提案——度量口径一旦可被
 提议方改动，各轮数字就不再可比。
 """
 
@@ -18,7 +18,6 @@ from tuner.executors import (
     benchmark,
     domain,
     env,
-    profiling,
     report,
     service,
 )
@@ -32,7 +31,6 @@ _MODULES = (
     env,
     service,
     benchmark,
-    profiling,
     domain,
     report,
 )

@@ -95,6 +95,12 @@ def _check_service(
     run_dir: Path, pid_alive: Callable[[int], bool]
 ) -> dict[str, Any]:
     """查1：本 run 服务进程的 pid 与活性（判定面＝既有 service_healthy，此处只入快照）。"""
+    from domain_agents.common.model_service import DeploymentManager
+    manager = DeploymentManager(run_dir / "baseline/deployment")
+    if manager.read():
+        state = manager.status()
+        return {"pid": None, "alive": state["state"] in {"running", "ready"},
+                "deployment_state": state["state"], "receipts": state.get("receipts", {})}
     try:
         pid = int((run_dir / "baseline" / "serve.pid").read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
@@ -108,8 +114,25 @@ def _check_inflight(reconcile_report: ReconcileReport | None) -> dict[str, Any]:
     return {"dead_failed": dead}
 
 
-def _check_cards(runner: Any) -> dict[str, Any]:
+def _check_cards(runner: Any, run_dir: Path | None = None) -> dict[str, Any]:
     """查3 卡面：复用刀A probe_cards（fail-soft 全枚举在彼处已钉）。"""
+    resolved = _read_json(run_dir / "baseline/resolved.json") if run_dir is not None else None
+    if resolved and resolved.get("deployment") is not None:
+        from domain_agents.common.model_service import DeploymentManager
+        from tuner.state.health import parse_npu_smi
+        snapshot = DeploymentManager(run_dir / "baseline/deployment-probes").probe(resolved["deployment"])
+        rows, nodes = [], {}
+        for node in snapshot["deployment"]["nodes"]:
+            if not node["cards"]:
+                continue
+            devices = parse_npu_smi(snapshot["nodes"][node["id"]].get("npu_smi", ""))
+            mapping = dict(zip(node["runtime_device_ids"], node["cards"]))
+            devices = [{**d, "id": mapping[d.get("phy_id", d["id"])], "host": node["host"], "node": node["id"]}
+                       for d in devices if d.get("phy_id", d["id"]) in mapping]
+            nodes[node["id"]] = {"available": len(devices) == len(mapping), "devices": devices, "count": len(devices)}
+            rows.extend(devices)
+        return {"available": all(n["available"] for n in nodes.values()), "devices": rows,
+                "count": len(rows), "nodes": nodes, "reason": None if rows else "target NPU state unavailable"}
     return dict(probe_cards(runner=runner))
 
 
@@ -136,6 +159,17 @@ def _check_port(
         return face  # 解析不出端口号：不探（probed=False），不猜
     face["port"] = port_no
     if not service_expected:
+        return face
+    resolved = _read_json(run_dir / "baseline/resolved.json") or {}
+    if resolved.get("deployment") is not None:
+        from domain_agents.common.model_service import DeploymentManager
+        if holder_alive:
+            face.update(probed=True, bindable=False, held_by_other=False)
+            return face
+        snapshot = DeploymentManager(run_dir / "baseline/deployment-probes").probe(resolved["deployment"])
+        face.update(probed=True, bindable=all(all(n["ports"].values()) for n in snapshot["nodes"].values()))
+        face["held_by_other"] = not face["bindable"]
+        face["nodes"] = snapshot["nodes"]
         return face
     face["probed"] = True
     try:
@@ -206,7 +240,7 @@ def run_world_checks(
         "leased_handoff_active": leased_handoff_active,
         "service": service,
         "inflight": _guard(lambda: _check_inflight(reconcile_report)),
-        "cards": _guard(lambda: _check_cards(runner)),
+        "cards": _guard(lambda: _check_cards(runner, run_dir)),
         "port": _guard(
             lambda: _check_port(
                 run_dir,

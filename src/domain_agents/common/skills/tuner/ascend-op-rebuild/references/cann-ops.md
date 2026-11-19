@@ -191,3 +191,6 @@ cat /proc/$PID/maps | grep -m3 <vendor>
 - 源码分支/tag 必须与 CANN 版本配套，不要用 master。
 - 整包替换（把改动合进内置算子库）：`./cann-<soc>_ops-transformer_<ver>_linux-<arch>.run --full --install-path=/usr/local/Ascend`。
 - 编译报错先看 `build_out` 下的日志和 `build.sh` 输出尾部，再对照 `troubleshooting.md`。
+# 多机执行范围
+
+以下 CANN/OPP 构建与安装命令按目标清单逐节点、逐不可变容器执行。先核对各目标配套版本、SOC 和 ABI，在授权隔离源码上应用相同候选，按目标分别构建并隔离安装；ASCEND_CUSTOM_OPP_PATH/loader 优先级以每个实际 worker 的环境及加载证据为准。同路径字符串不表示共享 OPP，也不能由 head 的成功外推。保存逐目标 best 载体和变量，全部目标集成精度/加载门禁通过才测量；任一失败恢复全部已触碰目标并复验，未知状态阻止采用。禁止默认覆盖各节点系统级 OPP。

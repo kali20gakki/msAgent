@@ -75,7 +75,7 @@ def test_kernel_brief_numeric_profiles_source_access_and_recovery(tmp_path):
     assert prior + "/evidence/workflow/summary.json" in reads
     assert "/prior/quantization/proposal.json" in reads
     artifacts = brief["shared_evidence"]["prior_artifacts"]
-    assert str(run_dir / "round-10/profile_manifest.json") in artifacts
+    assert str(run_dir / "round-10/profile_manifest.json") not in artifacts
     assert str(run_dir / "round-9/profile_manifest.json") not in artifacts
     assert validate_domain_brief(brief, path=str(path)) == []
 
@@ -199,15 +199,8 @@ def test_kernel_brief_undeclared_goals_stay_empty_and_valid(tmp_path: Path):
     assert validate_domain_brief(brief, path=str(path)) == []
 
 
-def test_kernel_brief_curates_raw_profile_artifacts(tmp_path: Path):
-    """原始画像产物随 brief 交付（数据边界＝原始采集件）。
-
-    历史缺口（真机三轮实证）：brief 从未带过画像路径，agent 靠提示词/技能
-    里的目录惯例自己摸（205 次调用 51 次直引 profiling 路径）——惯例发现
-    对布局变更是盲的，且 read_only_paths 自称白名单而设计工作流要读它
-    之外的件＝契约自相矛盾。修法＝manifest＋采集目录进 prior_artifacts
-    （单源双落 shared_evidence＋read_only_paths，agent 侧 evidence_reference
-    引用才过得了围栏）；取最新有 manifest 的轮（reloop 重画像＝新轮件）。"""
+def test_kernel_brief_does_not_auto_import_legacy_profile_artifacts(tmp_path: Path):
+    """旧采集目录不自动授权给角色；仅显式提供的证据进入 brief。"""
     run_dir = _seed_run(tmp_path)
     raw = run_dir / "round-1" / "profiling" / "decode_128" / "raw"
     raw.mkdir(parents=True)
@@ -227,15 +220,15 @@ def test_kernel_brief_curates_raw_profile_artifacts(tmp_path: Path):
     brief = json.loads(path.read_text(encoding="utf-8"))
     manifest = str(run_dir / "round-1" / "profile_manifest.json")
     profiling = str(run_dir / "round-1" / "profiling")
-    assert manifest in brief["shared_evidence"]["prior_artifacts"]
-    assert profiling in brief["shared_evidence"]["prior_artifacts"]
-    assert manifest in brief["process"]["read_only_paths"]
-    assert profiling in brief["process"]["read_only_paths"]
+    assert manifest not in brief["shared_evidence"]["prior_artifacts"]
+    assert profiling not in brief["shared_evidence"]["prior_artifacts"]
+    assert manifest not in brief["process"]["read_only_paths"]
+    assert profiling not in brief["process"]["read_only_paths"]
     assert validate_domain_brief(brief, path=str(path)) == []
 
 
-def test_kernel_brief_takes_latest_profile_round(tmp_path: Path):
-    """多轮画像在场时取最新（reloop 重画像＝新轮件）；旧轮件不进 brief。"""
+def test_kernel_brief_ignores_all_legacy_profile_rounds(tmp_path: Path):
+    """多轮旧画像在场也不推断其中任一轮是本次任务输入。"""
     run_dir = _seed_run(tmp_path)
     for no in (1, 2):
         (run_dir / f"round-{no}").mkdir(parents=True, exist_ok=True)
@@ -253,7 +246,7 @@ def test_kernel_brief_takes_latest_profile_round(tmp_path: Path):
     )
     brief = json.loads(path.read_text(encoding="utf-8"))
     arts = brief["shared_evidence"]["prior_artifacts"]
-    assert str(run_dir / "round-2" / "profile_manifest.json") in arts
+    assert str(run_dir / "round-2" / "profile_manifest.json") not in arts
     assert not any("round-1" in a for a in arts)
 
 

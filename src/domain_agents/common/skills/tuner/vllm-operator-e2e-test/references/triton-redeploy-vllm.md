@@ -1,5 +1,7 @@
 # 模型中的算子载体与回退
 
+多机对下表每项按 target_id/host/container/服务实例/rank 留账。源码路径、import 路径、OPP 前缀和 cache 都属于目标命名空间；使用相同候选源码，按目标构建/JIT 和验证加载，不能在 head 执行一次就断言全节点生效。源码分发后核 hash，使用已有服务生命周期接口重启全部受影响实例，全体加载/集成门禁通过再做性能测量。任何目标失败/未知，恢复所有已触碰目标的上一 best 源码、载体、cache/环境和实例并复验；记录未恢复目标并阻止交付。Triton 不清共享 cache，每 target 设置独立 TRITON_CACHE_DIR，并从实际 worker 报告 JIT key 和设备/rank。
+
 | 来源/载体 | 集成操作 | 生效证据与恢复 |
 |---|---|---|
 | vLLM/vllm-ascend Python wrapper | 改隔离源码副本，显式使该副本进入服务 import 路径，重启本次服务 | 实际 module.__file__、源码 hash、调用/注册链和输出；恢复上一 best 文件与 import/env |

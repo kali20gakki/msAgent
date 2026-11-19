@@ -17,12 +17,10 @@ TUNER_SKILLS = {
     "tuning-evidence-report", "operator-accuracy-suite-generator",
     "tuner-workflow-controller",
     "operator-performance-suite-generator", "glue-waste-elimination", "triton-pattern-cards",
+    "vllm-model-service", "aisbench-model-benchmark",
 }
-# kernel 租期内的模型部署/整网性能走 aisbench 包（deploy-eval-v2 CLI）；
-# vllm-model-service/aisbench-model-benchmark 留给脊柱 PRELUDE 量具链。
-AISBENCH_SKILLS = {
-    "ascend-llm-deployment", "ascend-llm-eval", "ascend-llm-release",
-}
+# kernel 与脊柱共用模型服务技能；性能仍调用现有 AISBench 测量脚本。
+AISBENCH_SKILLS = set()
 # 整网 profiling 委托 profile-agent 原生子代理（E 相位）；kernel 角色自身
 # 的技能面不再携带整网分析栈，profiler 组只留流程内仍点名的 op-mfu-profiler。
 PROFILER_SKILLS = {"op-mfu-profiler"}
@@ -51,11 +49,10 @@ class KernelRoleTextTests(unittest.TestCase):
 
         for name in ("hotspot-op-attribution", "ascend-op-rebuild", "vllm-operator-e2e-test",
                       "operator-accuracy-suite-generator", "operator-performance-suite-generator",
-                      "ascend-llm-deployment", "ascend-llm-eval", "ascend-llm-release",
+                      "vllm-model-service", "aisbench-model-benchmark",
                       "profile-agent", "op-mfu-profiler"):
             self.assertIn(name, prompt)
-        for name in ("vllm-model-service", "aisbench-model-benchmark",
-                     "model-profiling-analysis"):
+        for name in ("deploy-eval-v2", "model-profiling-analysis"):
             self.assertNotIn(name, prompt)
         for phrase in ("源码定位", "编译", "生效", "精度", "性能", "E2E", "回退", "data_json"):
             self.assertIn(phrase, prompt)

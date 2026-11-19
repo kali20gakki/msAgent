@@ -8,7 +8,17 @@ keywords: [ascendc, rebuild, vllm-ascend, csrc, cann, ops, compile, install, 回
 
 改完 AscendC 算子代码后，让新算子真正跑起来。**有两条完全不同的链路，先判断走哪条，再执行。**
 
-> 以下命令都假定你已经在 Ascend 容器内执行（环境变量和路径都是容器内视角）。
+> 以下命令均在已绑定的目标解释器/容器内执行（环境变量和路径都是该目标视角）。多机按下列目标清单逐一执行。
+
+## 多机目标与重编门禁
+
+消费 handoff 的 topology/nodes 和 resource_grant，建立 `target_id → host → 不可变 container_id → 服务实例/rank → 解释器 → 授权卡/运行时设备号 → 隔离源码/安装前缀` 映射。先用每个目标的解释器查 import 路径、包版本、源文件 hash、CANN/SOC/ABI；不能用控制端 `pip show` 代替远端定位。相同宿主不同容器同样视为不同目标；同路径字符串不代表共享文件。
+
+候选修改只在一份隔离源码上产生，分发前后逐文件校验 hash，记录 target manifest。Kernel 支持库 `inspect-targets` 输出定位清单，`multi_node_npu` 的 build/effective/align/accuracy/perf 会逐目标执行；build 必须使用目标工作区内的 source/runtime 或独立安装前缀，不得改全局 site-packages/OPP。默认每目标编译，跨目标复用二进制必须另有 SOC、CANN、torch_npu、Python/编译 ABI 和依赖一致的证据；不能仅因文件同名就复制 `.so`。Triton 分发相同源码、使用每目标独立 cache，分别证明 JIT key。
+
+所有目标构建和安装完成后才允许进入加载/精度/性能门禁。逐目标记录 source hash、build artifacts、实际 loaded_files、无 fallback；回灌模型还须重启受影响实例，并从实际 worker/rank 验证库路径/hash、OPP 优先级或 JIT key。stage 完成门禁是逻辑提交点，不是跨主机原子安装。任何目标失败则补偿恢复所有已触碰目标的上一个 best 源码、载体、加载环境及实例；连接断开时标记 outcome unknown，不能把 head 成功当全局成功，也不能在恢复未验证时交付。
+
+逐目标把命令、构建和安装路径、载体 hash、加载证明、集成验证、服务采用与恢复状态写入 redeploy 日志。支持库 target manifest 随 package evidence 交付；公共 files 协议仍交一份累计源码，不私自添加外层协议字段。模型服务生命周期继续调用已有部署/释放接口，本技能不实现另一套模型编排。
 
 | 改动位置 | 链路 | 编译入口 | 生效范围 |
 | --- | --- | --- | --- |

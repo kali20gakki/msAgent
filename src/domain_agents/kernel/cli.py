@@ -75,7 +75,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--context", required=True)
     p.add_argument("--label", required=True)
     p.add_argument("--host")
-    p.add_argument("--allow-local-execution", action="store_true")
+    p.add_argument("--allow-local-execution", "--allow-execution", dest="allow_local_execution", action="store_true")
+    p = sub.add_parser("inspect-targets")
+    p.add_argument("--context", required=True)
+    p.add_argument("--allow-execution", action="store_true")
+    p = sub.add_parser("fetch-source")
+    p.add_argument("--context", required=True)
+    p.add_argument("--target", required=True)
+    p.add_argument("--allow-execution", action="store_true")
     p = sub.add_parser("pack")
     p.add_argument("--context", required=True)
     p.add_argument("--label", required=True)
@@ -139,6 +146,16 @@ def main(argv: list[str] | None = None) -> int:
             output = complete_round(context, args.round, args.decision, args.summary, args.evidence)
         elif args.command == "prepare":
             output = prepare(context, args.context)
+        elif args.command == "inspect-targets":
+            if not args.allow_execution:
+                raise ContractError("target probes require --allow-execution")
+            from .targets import inspect_targets
+            output = inspect_targets(context, context.plan(args.context))
+        elif args.command == "fetch-source":
+            if not args.allow_execution:
+                raise ContractError("source export requires --allow-execution")
+            from .targets import fetch_source
+            output = fetch_source(context, context.plan(args.context), args.target)
         elif args.command == "restore":
             output = restore(context, args.context, args.label)
         elif args.command == "apply-package":

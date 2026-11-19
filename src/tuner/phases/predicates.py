@@ -47,16 +47,10 @@ __all__ = [
     "freeze_predicate_inputs",
 ]
 
-# 采集窗口硬校验（现网口径）
-PROFILE_WINDOW_MIN_S = 30
-PROFILE_WINDOW_MAX_S = 120
-PROFILE_WINDOW_HARD_CAP_S = 300
+# 基线采样与重试下限
 MIN_PERF_ROUNDS = 3
-MIN_PROFILE_LOADS = 2
 MAX_RETRY = 2
 
-# profiling 的三个关键交付件
-PROFILE_DELIVERABLES = ("trace_view.json", "op_statistic.csv", "kernel_details.csv")
 
 
 # ---------------------------------------------------------------- 冻结输入（IO）
@@ -118,11 +112,6 @@ def freeze_predicate_inputs(
             "ASCEND_RT_VISIBLE_DEVICES"
         ) or resolved.get("npu_devices")
         inputs["resolved_port"] = resolved.get("port")
-        # 采集能力只能在服务启动时指定，故在预检阶段就要知道它开没开（PF-6）
-        command = resolved.get("serve_command")
-        inputs["profiler_enabled"] = isinstance(command, list) and any(
-            str(item) == "--profiler-config" for item in command
-        )
         # ③ 准入禁令的 config 冻结点：flag 落 e2e_config.yaml 的
         # tuning 节、随 resolved.json 冻结落盘，本函数是唯一读点（单 flag 单
         # owner）——谓词层不读 config，只消费冻结输入；缺省开，调试期在 config
@@ -161,7 +150,7 @@ def freeze_predicate_inputs(
 
     # 服务登记（BL-5）：进程、端口与卡的占用记录，由 service.start 落盘
     lease = _json_or_none(baseline_dir / "service_lease.json")
-    inputs["service_lease_registered"] = bool(lease and lease.get("pid"))
+    inputs["service_lease_registered"] = bool(lease and (lease.get("pid") or (lease.get("deployment") and lease.get("session_id"))))
     if lease:
         inputs["service_lease_port"] = lease.get("port")
         inputs["service_pid_namespace"] = lease.get("pid_namespace")
@@ -177,45 +166,14 @@ def freeze_predicate_inputs(
         inputs["baseline_golden_consistency"] = baseline.get(
             "golden_baseline_consistency"
         )
-    inputs["serve_pid_present"] = _nonempty(baseline_dir / "serve.pid")
+    inputs["serve_pid_present"] = _nonempty(baseline_dir / "serve.pid") or bool(
+        lease and lease.get("deployment") and lease.get("session_id"))
     perf_dir = baseline_dir / "e2e" / "perf"
     inputs["baseline_perf_rounds"] = (
         len(list(perf_dir.glob("*.json"))) if perf_dir.is_dir() else 0
     )
     acc_dir = baseline_dir / "e2e" / "accuracy"
     inputs["baseline_golden_present"] = acc_dir.is_dir() and any(acc_dir.glob("*.json"))
-
-    # --- PROFILE ---
-    profiling_dir = round_dir / "profiling"
-    loads: dict[str, bool] = {}
-    if profiling_dir.is_dir():
-        # 交付件要求按负载类型区分：prefill 型不产算子级统计（实测窗口
-        # 70s 与 200s 均如此，非数据量不足），只要求时间线级产物。类型依据取自
-        # 采集计划里的输入输出长度，而非目录名——后者由用户自由命名。
-        from tuner.executors.profiling import (
-            plan_load_lengths,
-            required_deliverables,
-        )
-
-        load_lengths = plan_load_lengths(run_dir, round_no)
-        for load_dir in sorted(p for p in profiling_dir.iterdir() if p.is_dir()):
-            in_len, out_len = load_lengths.get(load_dir.name, (None, None))
-            required = required_deliverables(
-                load_dir.name, input_len=in_len, output_len=out_len
-            )
-            # 交付件可能位于 <load>/<ascend_pt>/ASCEND_PROFILER_OUTPUT/
-            outputs = list(load_dir.rglob("ASCEND_PROFILER_OUTPUT"))
-            ok = bool(outputs) and all(
-                _nonempty(outputs[0] / name) for name in required
-            )
-            loads[load_dir.name] = ok
-    inputs["profile_loads"] = loads
-    inputs["profile_loads_ok"] = sum(1 for ok in loads.values() if ok)
-    manifest = _json_or_none(round_dir / "profile_manifest.json")
-    inputs["profile_manifest_present"] = manifest is not None
-    if manifest:
-        inputs["profile_window_seconds"] = manifest.get("window_seconds")
-        inputs["profile_code_state_matches"] = manifest.get("code_state_matches")
 
     # --- 五查（世界重推导）---
     # state/world_checks.json 由协调器在每 tick 头部落盘（state.checks.
@@ -379,21 +337,12 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         "PF-3": bool(inputs.get("tools_available")),
         "PF-4": bool(inputs.get("resolved_npu_devices")),
         "PF-5": bool(inputs.get("port_available")),
-        # PF-6 仅对将执行采集的 run 生效。采集能力只能在服务启动时指定，而基线与
-        # 采集复用同一实例；若此刻放行，流程会在基线测完、服务已运行数分钟后才在
-        # 起采那一刻失败。不采集的 run（operator_only 或走旁路）不受此约束。
-        "PF-6": bool(inputs.get("profiler_enabled")) or not _profiling_required(inputs),
         # PF-7 AISBench 环境可用。基准测试贯穿基线与各轮复测，环境不可用则整个
         # 度量无从进行，故在预检拦住而非等到跑基准时才发现。
         "PF-7": bool(inputs.get("aisbench_env_ok")),
         # PF-8 golden 数据集就绪。精度底座是 BL-2 的硬要求，缺它基线阶段必然不过；
         # 在此拦住可省去一次数分钟的服务启动。不做精度判定的模式不受此约束。
         "PF-8": bool(inputs.get("dataset_present")) or not _golden_required(inputs),
-        # PF-9 存在带 torch_npu 的解释器。采集数据须离线解析，而控制面自身的解释器
-        # 在隔离环境里通常不带 torch_npu；不预先探明就要等采集跑完数分钟才在解析
-        # 那一步失败。不采集的 run 不受此约束。
-        "PF-9": bool(inputs.get("torch_npu_available"))
-        or not _profiling_required(inputs),
         # PF-10 软件版本快照在场（env.versions 任务产物）。它在 handler 链尾
         # （preflight_check→check_aisbench→versions）——先前的门不含它，
         # 转移先于链尾派发＝快照永不生成、KERNEL 入口 brief 装配断线
@@ -406,20 +355,10 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
     # PF-10（版本快照）是「任务还没跑完」的瞬态信号（env.versions 是
     # fail-soft 链尾任务，恒 succeeded，缺席只代表还没派发/跑到），不是
     # 人工能处置的环境问题——从路由判据里剔除，不与真实阻塞原因混进同一条
-    # detail（否则 PF-6/7/8/9 的具名诊断会被"顺带带上的 PF-10"冲成通用文案）。
+    # detail（否则具名诊断会被顺带带上的通用失败项覆盖）。
     blocking = [k for k in failed if k != "PF-10"]
     if not blocking:
         return None  # 只剩 PF-10 未满足：留本阶段等 env.versions 跑完
-    if blocking == ["PF-9"]:
-        probed = inputs.get("torch_npu_probed") or []
-        return _blocked(
-            "BLOCKED_ENV",
-            inputs,
-            gates,
-            "PF-9：未找到带 torch_npu 的解释器，采集数据将无法离线解析。"
-            f"已探测：{'、'.join(str(p) for p in probed) or '无候选'}。"
-            "请在 e2e_config 以 torch_npu_python 指定（通常即运行 vllm 的那个解释器）",
-        )
     if blocking == ["PF-8"]:
         return _blocked(
             "BLOCKED_MISSING_INPUT",
@@ -437,15 +376,6 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
             "PF-7：AISBench 环境不可用，基线与各轮复测都无从进行；"
             "详见 state/preflight.log",
         )
-    if blocking == ["PF-6"]:
-        return _blocked(
-            "BLOCKED_ENV",
-            inputs,
-            gates,
-            "PF-6：本 run 需执行采集，但服务启动命令未带 --profiler-config。"
-            "采集能力只能在启动时指定，请在 e2e_config.yaml 置 "
-            "with_profiler_config: true 后重新开始",
-        )
     return _blocked(
         "BLOCKED_ENV", inputs, gates, f"环境预检未通过：{', '.join(blocking)}"
     )
@@ -456,13 +386,8 @@ def _golden_required(inputs: dict[str, Any]) -> bool:
     return True
 
 
-def _profiling_required(inputs: dict[str, Any]) -> bool:
-    """完整优化循环必须有原始画像供外部 agent 分析。"""
-    return True
-
-
 def _baseline(inputs: dict[str, Any]) -> Decision | None:
-    """BASELINE → PROFILE：BL-1~BL-5；卡被抢占时自环重试。"""
+    """BASELINE → KERNEL：BL-1~BL-5；卡被抢占时自环重试。"""
     gates = {
         "BL-1": bool(inputs.get("service_healthy"))
         and bool(inputs.get("serve_pid_present")),
@@ -474,7 +399,7 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
         "BL-5": bool(inputs.get("service_lease_registered")),
     }
     if all(gates.values()):
-        return _decision(PROFILE, ExitReason.BASELINE_READY, gates, inputs)
+        return _decision(DOMAIN_KERNEL, ExitReason.BASELINE_READY, gates, inputs)
 
     # 卡被抢占：本阶段内换卡重试（≤2 次）
     if inputs.get("service_preempted"):
@@ -510,79 +435,9 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
     )
 
 
-def _profile_decide(
-    inputs: dict[str, Any], *, phase: str, ready_target: str
-) -> Decision | None:
-    """画像采集收口判定（PR-1~PR-5；交付件缺失时自环重采）。
-
-    ``phase``＝当前相位（自环重采的目标）、``ready_target``＝采集完成后的
-    迁移目标。两个调用形态共用本判定：PRELUDE 首采（PROFILE→kernel 相位）与
-    kernel 相位入口重测判放行。
-    """
-    window = inputs.get("profile_window_seconds")
-    window_ok = (
-        window is not None
-        and PROFILE_WINDOW_MIN_S <= float(window) <= PROFILE_WINDOW_MAX_S
-    )
-    gates = {
-        # PR-1 窗口与请求数硬校验（>300s 一律拒绝）
-        "PR-1": window_ok and bool(inputs.get("profile_num_prompts_ok", True)),
-        "PR-2": int(inputs.get("profile_loads_ok") or 0) >= MIN_PROFILE_LOADS,
-        "PR-3": bool(inputs.get("profile_loads"))
-        and all(inputs["profile_loads"].values()),
-        "PR-4": bool(inputs.get("profile_manifest_present")),
-        "PR-5": bool(inputs.get("profile_code_state_matches")),
-    }
-    if window is not None and float(window) > PROFILE_WINDOW_HARD_CAP_S:
-        return _blocked(
-            "BLOCKED_PROFILE_PLAN",
-            inputs,
-            gates,
-            f"采集窗口 {window}s 超过硬上限 {PROFILE_WINDOW_HARD_CAP_S}s",
-        )
-    if all(gates.values()):
-        return _decision(ready_target, ExitReason.PROFILE_READY, gates, inputs)
-    if not gates["PR-2"] or not gates["PR-3"]:
-        if int(inputs.get("profile_retry_count") or 0) < MAX_RETRY:
-            return _decision(phase, ExitReason.RECOLLECT, gates, inputs)
-        return _blocked("BLOCKED_PROFILE", inputs, gates, "同口径重采次数已达上限")
-    failed = [k for k, v in gates.items() if not v]
-    # 清单缺失与代码态不匹配要分开说：前者是采集收口未完成（validate 尚未写出
-    # 清单，或写入失败），后者是采集期间代码变了、数据对应哪份实现已无法确定。
-    # 两者处置完全不同，混在"采集未就绪"里看不出该查什么。
-    if not inputs.get("profile_manifest_present"):
-        # 校验任务尚未执行 → 本阶段工作未完成，停留等下一 tick 把它排上。
-        # 清单由 profile.validate 写出，若在它被调度前就判终态阻塞，便成死锁：
-        # 清单缺失 → 阻塞 → validate 永不执行 → 清单永不出现。
-        if "profile.validate" not in (inputs.get("completed_kinds") or []):
-            return None
-        return _blocked(
-            "BLOCKED_PROFILE",
-            inputs,
-            gates,
-            "PR-4：采集校验已执行，但采集口径清单 profile_manifest.json 仍缺失——"
-            "写入失败（磁盘或权限问题），见该轮 profiling 目录与任务错误",
-        )
-    if not gates["PR-5"]:
-        return _blocked(
-            "BLOCKED_PROFILE",
-            inputs,
-            gates,
-            "PR-5：采集所对应的代码态与生效态记录不一致——采集期间代码发生变更，"
-            "采到的数据对应哪一份实现已无法确定，须重新采集",
-        )
-    return _blocked(
-        "BLOCKED_PROFILE", inputs, gates, f"采集未就绪：{', '.join(failed)}"
-    )
-
-
-def _profile(inputs: dict[str, Any]) -> Decision | None:
-    """PROFILE → DOMAIN_KERNEL：PR-1~PR-5；交付件缺失时自环重采。
-
-    首采完成即 PRELUDE 出口；kernel 相位入口会再过一遍同样的门——
-    画像刚完成且代码态未变时门直接放行（不重复采集）。
-    """
-    return _profile_decide(inputs, phase=PROFILE, ready_target=DOMAIN_KERNEL)
+def _profile(inputs: dict[str, Any]) -> Decision:
+    """Resume a PROFILE checkpoint without collecting or parsing data."""
+    return _decision(DOMAIN_KERNEL, ExitReason.PROFILE_RETIRED, {}, inputs)
 
 
 def phase_work_pending(inputs: dict[str, Any], required_kinds: tuple[str, ...]) -> bool:
