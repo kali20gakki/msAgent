@@ -8,7 +8,12 @@ import runpy
 import sys
 from pathlib import Path
 
-from domain_agents.optix.pd_resources import validate_optix_devices, validate_optix_ports
+from domain_agents.optix.pd_resources import (
+    validate_optix_devices,
+    validate_optix_model_identity,
+    validate_optix_ports,
+    validate_optix_service_endpoints,
+)
 
 
 def run_guarded(binding, arguments):
@@ -27,6 +32,8 @@ def run_guarded(binding, arguments):
         nodes = original(simulator)
         validate_optix_devices(simulator, binding["deployment"])
         validate_optix_ports(simulator, binding["grant"])
+        validate_optix_service_endpoints(nodes, binding["deployment"], binding["grant"])
+        validate_optix_model_identity(simulator, binding["deployment"])
         return nodes
 
     pd_adapter.validate_runtime_placement = checked
