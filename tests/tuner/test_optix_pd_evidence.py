@@ -48,7 +48,11 @@ def test_verified_gain_uses_independent_archived_output_throughput(tmp_path, mon
     brief["measurement_protocol"]["bench_protocol"]["spec_file"]["path"] = str(spec_path)
     brief["process"] = {"read_only_paths": [str(spec_path)]}
     spec = {"input_len_avg": 128, "output_len_avg": 32, "num_requests": 48, "concurrency": 4, "concurrency_range": None}
-    config = 'ttft_slo=2\ntpot_slo=0.05\nttft_penalty=1\ntpot_penalty=1\n[ais_bench.command]\nmodels="frozen"\nmode="perf"\nothers="--datasets frozen"\n'
+    config = (
+        'ttft_slo=2\ntpot_slo=0.05\nttft_penalty=1\ntpot_penalty=1\n'
+        '[ais_bench.command]\nmodels="frozen"\nmode="perf"\nothers="--datasets frozen"\n'
+        '[[vllm_pd.target_field]]\nname="MAX_NUM_SEQS_prefill"\nconfig_position="run"\n'
+    )
     digest = hashlib.sha256(config.encode()).hexdigest()
     monkeypatch.setattr(
         pd_benchmark_config,
@@ -113,6 +117,7 @@ def test_verified_gain_uses_independent_archived_output_throughput(tmp_path, mon
         json.dumps({"verification": {"status": "verified", "sides": sides}}), encoding="utf-8"
     )
     result = extract_verified_gain(tmp_path, brief)
+    assert pd_evidence.extract_verified_target_positions(tmp_path) == {"MAX_NUM_SEQS_prefill": "run"}
     assert result["delta_pct"] == pytest.approx(10)
     assert result["latency_median_ms"]["baseline"] == {"ttft": 200, "tpot": 20}
     assert result["tuner_verdict"] == "not_assessed"

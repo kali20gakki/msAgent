@@ -26,6 +26,12 @@ def test_verified_delta_proposal_contains_only_changes_and_claim(tmp_path, monke
         encoding="utf-8",
     )
     monkeypatch.setattr(pd_delivery, "write_report", lambda *_: report_path)
+    from tests.tuner.test_multi_node_deployment import pd_plan
+
+    baseline = pd_plan()
+    baseline["services"][0]["argv"] += ["--max-num-seqs", "8"]
+    monkeypatch.setattr(pd_delivery, "load_pd_baseline", lambda _: baseline)
+    monkeypatch.setattr(pd_delivery, "extract_verified_target_positions", lambda _: {"MAX_NUM_SEQS_prefill": "run"})
     path = pd_delivery.write_proposal(brief_path, tmp_path / "run")
     proposal = json.loads(path.read_text(encoding="utf-8"))
     assert not validate_domain_proposal(proposal, path="proposal")

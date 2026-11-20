@@ -62,6 +62,38 @@ def extract_measured_changes(run_dir):
     }
 
 
+def extract_verified_target_positions(run_dir):
+    """Read position declarations from both independently verified configs."""
+    from optix.optimizer.agentic.pd_evidence import verification_anchor
+
+    root = Path(run_dir).resolve()
+    summary = json.loads((root / "pd_search_summary.json").read_text(encoding="utf-8"))["verification"]
+    if summary.get("status") != "verified":
+        raise ValueError("OptiX PD independent verification is not complete")
+    sides = []
+    for side in ("baseline", "winner"):
+        reference = summary["sides"][side]["measurements"][0]["reference"]
+        match = re.fullmatch(r"(results\.round-\d+\.json)#trials\[(\d+)\]", reference)
+        if not match:
+            raise ValueError("invalid PD verification reference")
+        trial = json.loads((root / match.group(1)).read_text(encoding="utf-8"))["trials"][int(match.group(2))]
+        text = trial["metadata"]["launch_plan"]["config_toml"]
+        anchor = verification_anchor(root, side)["expected"]
+        if hashlib.sha256(text.encode("utf-8")).hexdigest() != anchor["config_sha256"]:
+            raise ValueError("verified OptiX configuration fingerprint differs")
+        fields = tomllib.loads(text).get("vllm_pd", {}).get("target_field", [])
+        positions = {}
+        for field in fields:
+            name, position = field.get("name"), field.get("config_position")
+            if not isinstance(name, str) or not name or name in positions or position not in {"run", "env"}:
+                raise ValueError("ambiguous OptiX PD target position")
+            positions[name] = position
+        sides.append(positions)
+    if sides[0] != sides[1]:
+        raise ValueError("baseline and winner OptiX target positions differ")
+    return sides[0]
+
+
 def extract_verified_gain(run_dir, brief):
     """Calculate output-token throughput gain from bound independent PD trials."""
     from optix.optimizer.agentic.pd_evidence import verification_anchor

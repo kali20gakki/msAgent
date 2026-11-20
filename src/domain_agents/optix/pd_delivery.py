@@ -7,6 +7,9 @@ import math
 from pathlib import Path
 
 from domain_agents.optix.pd_report import write_report
+from domain_agents.optix.pd_apply import apply_pd_parameter_delta
+from domain_agents.optix.pd_baseline import load_pd_baseline
+from domain_agents.optix.pd_evidence import extract_verified_target_positions
 from tuner.domains.result import validate_domain_proposal
 
 
@@ -32,6 +35,11 @@ def write_proposal(brief_path, run_dir):
         name.upper() in {"TENSOR_PARALLEL_SIZE_PREFILL", "TENSOR_PARALLEL_SIZE_DECODE"} for name in changes
     ):
         raise ValueError("OptiX PD winner changes forbidden TP degree")
+    # Prove the delta is applicable to the frozen Tuner baseline before
+    # admitting a proposal. This does not replace Tuner's own application or
+    # independent performance and golden validation.
+    positions = extract_verified_target_positions(run_dir)
+    apply_pd_parameter_delta(load_pd_baseline(brief), changes, constraints, positions)
     effect = report["optix_verified_effect"]
     axes = constraints.get("no_regression_axes") or []
     if set(axes) - {"ttft", "tpot"}:
