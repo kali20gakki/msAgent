@@ -65,6 +65,13 @@ class DeploymentManager:
         self._thread_lock = threading.RLock()
 
     @contextmanager
+    def exclusive(self):
+        """Own the registry across several lifecycle operations (e.g. a trial)."""
+        with self._thread_lock:
+            with self._lock():
+                yield self
+
+    @contextmanager
     def _lock(self):
         # Serialize controllers as well as status writes; a late status receipt
         # must never overwrite a concurrent stop or a new session's registry.
@@ -306,9 +313,9 @@ class DeploymentManager:
 
 
 def cleanup_workspace(workspace):
-    """Collect-side fallback after a Kernel crash, scoped to its own registry."""
+    """Collect-side fallback after a domain crash, scoped to its own registry."""
     workspace = Path(workspace)
     registry = workspace / "evidence" / "model-service"
     if registry.is_symlink() or not registry.resolve().is_relative_to(workspace.resolve()):
-        raise PlanError("Kernel service registry escapes workspace")
+        raise PlanError("domain service registry escapes workspace")
     return DeploymentManager(registry).stop()

@@ -938,14 +938,14 @@ def _rel(deps: ExecutorDeps, path: Path) -> str:
 
 
 def _cleanup_model_services(brief, run_dir):
-    if brief.get("domain") != "kernel":
+    if brief.get("domain") not in {"kernel", "hyperparam"}:
         return None
     from domain_agents.common.model_service.manager import cleanup_workspace
     try:
         workspace = Path(brief["process"]["workspace_dir"])
         cleanup_workspace(workspace if workspace.is_absolute() else Path(run_dir) / workspace)
     except (OSError, ValueError) as exc:
-        return failed(f"Kernel 多目标服务未全部确认停止：{exc}", ERROR_ENVIRONMENT)
+        return failed(f"{brief['domain']} 多目标服务未全部确认停止：{exc}", ERROR_ENVIRONMENT)
     return None
 
 

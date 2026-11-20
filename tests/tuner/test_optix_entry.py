@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -28,6 +30,23 @@ def test_config_override(monkeypatch):
     monkeypatch.setattr(entry.sdk_entry, "main", lambda args: captured.extend(args) or 0)
     entry.main(["/run/brief.json"])
     assert captured[1] == "/custom/config.yaml"
+
+
+def test_role_receives_fixed_deadline_and_tuner_python(monkeypatch):
+    monkeypatch.setenv("TUNER_DOMAIN_E2E_TIMEOUT_S", "600")
+    monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", "old")
+    monkeypatch.setenv("TUNER_PYTHON", "old-python")
+    monkeypatch.setattr(entry.time, "time", lambda: 1000)
+
+    def invoke(args):
+        assert float(os.environ["TUNER_OPTIX_DEADLINE_EPOCH"]) == 1600
+        assert os.environ["TUNER_PYTHON"] == sys.executable
+        return 0
+
+    monkeypatch.setattr(entry.sdk_entry, "main", invoke)
+    assert entry.main(["brief.json"]) == 0
+    assert os.environ["TUNER_OPTIX_DEADLINE_EPOCH"] == "old"
+    assert os.environ["TUNER_PYTHON"] == "old-python"
 
 
 def test_inspection_validates_hash_and_workload(tmp_path):

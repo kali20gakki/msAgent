@@ -233,16 +233,22 @@ def main(argv: list[str] | None = None) -> int:
     # trace 目录）
     invocation_id = f"{brief['brief_id']}:{reap_mark}"
 
-    result = _invoke_role(
-        config_path=config_path,
-        role_id=args.role,
-        prompt=build_prompt(brief),
-        brief=brief,
-        run_root=run_root,
-        workspace=workspace,
-        invocation_id=invocation_id,
-        timeout_sec=_self_stop_budget(),
-    )
+    try:
+        result = _invoke_role(
+            config_path=config_path,
+            role_id=args.role,
+            prompt=build_prompt(brief),
+            brief=brief,
+            run_root=run_root,
+            workspace=workspace,
+            invocation_id=invocation_id,
+            timeout_sec=_self_stop_budget(),
+        )
+    finally:
+        if brief.get("domain") == "hyperparam":
+            from domain_agents.common.model_service.manager import cleanup_workspace
+
+            cleanup_workspace(workspace)
 
     if result.status != "completed" or result.data is None:
         summary = json.dumps(
