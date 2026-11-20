@@ -46,5 +46,10 @@ def test_native_pd_requires_registered_plugin_and_fabric(monkeypatch):
     monkeypatch.setattr(pd_inputs.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=2))
     with pytest.raises(ValueError, match="installed vllm_pd_simulator"):
         pd_inputs.check_optix_environment()
+    monkeypatch.setattr(
+        pd_inputs.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=3, stdout="proxy missing")
+    )
+    with pytest.raises(ValueError, match="missing required runtime scripts"):
+        pd_inputs.check_optix_environment()
     monkeypatch.setattr(pd_inputs.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(returncode=0))
     pd_inputs.check_optix_environment()

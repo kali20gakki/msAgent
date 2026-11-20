@@ -18,16 +18,27 @@ def check_optix_environment():
     if not python:
         raise ValueError("OPTIX_PYTHON is required for native PD execution")
     code = (
-        "import importlib.metadata as m, importlib.util as u, sys; "
+        "import importlib.metadata as m, importlib.util as u, pathlib, sys; "
         "eps=m.entry_points(); "
         "eps=eps.select(group='optix.plugins') if hasattr(eps,'select') else eps.get('optix.plugins',()); "
         "ok=any(e.name=='vllm_pd_simulator' for e in eps); "
-        "sys.exit(0 if ok and u.find_spec('vllm_pd_simulator') and u.find_spec('fabric') else 2)"
+        "spec=u.find_spec('vllm_pd_simulator'); "
+        "ok=ok and spec and u.find_spec('fabric'); "
+        "sys.exit(2) if not ok else None; "
+        "root=pathlib.Path(spec.origin).parent/'scripts'/'pd'; "
+        "names=('run_pd_prefill.sh','run_pd_decode.sh','run_pd_proxy.sh',"
+        "'check_pd_process.sh','stop_pd_process.sh',"
+        "'load_balance_proxy_server_example.py','load_balance_proxy_layerwise_server_example.py'); "
+        "missing=[name for name in names if not (root/name).is_file()]; "
+        "print('Missing PD scripts in '+str(root)+': '+', '.join(missing)) if missing else None; "
+        "sys.exit(3 if missing else 0)"
     )
     try:
         result = subprocess.run([python, "-c", code], capture_output=True, text=True, timeout=30, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise ValueError("cannot check OptiX PD plugin environment") from exc
+    if result.returncode == 3:
+        raise ValueError("OPTIX_PYTHON PD plugin is missing required runtime scripts: " + result.stdout.strip())
     if result.returncode:
         raise ValueError("OPTIX_PYTHON requires the installed vllm_pd_simulator plugin and fabric dependency")
 

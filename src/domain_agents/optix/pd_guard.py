@@ -14,6 +14,7 @@ from domain_agents.optix.pd_resources import (
     validate_optix_ports,
     validate_optix_service_endpoints,
 )
+from domain_agents.optix.pd_launch import validate_optix_compute_launches
 
 
 def run_guarded(binding, arguments):
@@ -34,6 +35,7 @@ def run_guarded(binding, arguments):
         validate_optix_ports(simulator, binding["grant"])
         validate_optix_service_endpoints(nodes, binding["deployment"], binding["grant"])
         validate_optix_model_identity(simulator, binding["deployment"])
+        validate_optix_compute_launches(simulator, binding["deployment"])
         return nodes
 
     pd_adapter.validate_runtime_placement = checked
