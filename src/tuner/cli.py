@@ -108,7 +108,7 @@ def add_tuner_parser(subparsers: Any) -> None:
         "--skip-domains",
         default=None,
         help=(
-            "跳过已接入的域 agent（逗号分隔；缺省全跑；kernel 不可跳过；"
+            "跳过已接入的域 agent（逗号分隔；缺省按部署域链运行；"
             "名单随 run 入库、resume 自动沿用）"
         ),
     )

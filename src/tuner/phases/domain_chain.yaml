@@ -1,41 +1,9 @@
-# 域链结构（11-19 收归域链后的可配置面）：顺序＋槧位间合法边。
-#
-# 范围边界：这份文件只用于"调整/开关现有槧位"（kernel/serving/quant/
-# hyperparam 四者互相的顺序与可达性）——不支持新增一种全新的域类型，那
-# 仍须改 Python（相位常量/DOMAIN_PHASE_NAMES/PHASE_LETTERS 等，见
-# phases/model.py、domains/registry.py 的模块头说明）。改这份文件走代码
-# 评审，不开运行期覆盖口；本次 run 要不要跑某个已注册槧位用
-# --skip-domains（run 级输入，不改这份文件）。
-#
-# chain_order：按序缺省调用；kernel 恒为入口/出口点，必须排第一位。
-#
-# transitions：每个槧位能合法到达的下一批槧位——显式写出以便肉眼读图，
-# 不是从 chain_order 隐式推出来的（装载时反过来拿它校验 chain_order 推出
-# 的 forward-only 规则，两者不一致即拒绝启动——防止顺序改了这张表没跟着
-# 改，静默 drift 到运行期才炸 IllegalTransition，批 2 真撞过这个坑）。
-# 规则：kernel 能到达全部槧位（含自己——KEEP_CONTINUE 自环，再独立调一
-# 次）；其余槧位只能到达排在自己之后的槧位，外加 kernel（reloop 回边）。
-# CLOSE/BLOCKED 两个终态边是所有槧位的隐含常量，不必在此列出（装载器统
-# 一补上）。
-
-chain_order:
-  - kernel
-  - serving
-  - quant
-  - hyperparam
-
+# 部署级域链。仅使用已接入的调优角色 quant、kernel、hyperparam。
+# chain_order 决定默认执行顺序；移除角色时同步删除其出边和入边。
+# 链首可达所有槽位（含自身），其余槽位可达后续槽位及链首。
+# 单次运行通过 --skip-domains 跳过角色；FINAL_BENCH、CLOSE、BLOCKED 由编排器管理。
+chain_order: [quant, kernel, hyperparam]
 transitions:
-  kernel:
-    - kernel
-    - serving
-    - quant
-    - hyperparam
-  serving:
-    - quant
-    - hyperparam
-    - kernel
-  quant:
-    - hyperparam
-    - kernel
-  hyperparam:
-    - kernel
+  quant: [quant, kernel, hyperparam]
+  kernel: [hyperparam, quant]
+  hyperparam: [quant]

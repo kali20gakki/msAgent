@@ -411,6 +411,16 @@ def test_preflight_blocks_hyperparam_unless_skipped():
     assert skipped.gate_results["PF-12"] is True
 
 
+def test_preflight_checks_only_deployed_domain_dependencies():
+    ready = _preflight_ready(
+        enabled_domains=["quant"], msprof_mcp_available=False,
+        msprof_analyze_available=False, hyperparam_env_ok=False,
+    )
+    assert decide_next_phase(ready).target == pm.BASELINE
+    ready["enabled_domains"] = ["kernel", "quant"]
+    assert decide_next_phase(ready).target == pm.BLOCKED
+
+
 def test_preflight_ready_with_agent_backend_green():
     """满绿基线（含 PF-13/PF-14）放行 BASELINE——新增门不许误伤既有绿面。"""
     decision = decide_next_phase(_preflight_ready())

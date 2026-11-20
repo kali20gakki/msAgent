@@ -31,6 +31,7 @@ from tuner.phases.model import (
     CLOSE,
     DOMAIN_HYPERPARAM,
     DOMAIN_KERNEL,
+    DOMAIN_PHASE_NAMES,
     DOMAIN_QUANT,
     FINAL_BENCH,
     INIT,
@@ -369,9 +370,12 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         return None
 
     skip_domains = set(inputs.get("skip_domains") or ())
+    enabled = inputs.get("enabled_domains")
+    if enabled is not None:
+        skip_domains.update(set(DOMAIN_PHASE_NAMES) - set(enabled))
     msprof_mcp_raw = inputs.get("msprof_mcp_available")
     msprof_analyze_raw = inputs.get("msprof_analyze_available")
-    msprof_ok = (
+    msprof_ok = "kernel" in skip_domains or (
         (True if msprof_mcp_raw is None else bool(msprof_mcp_raw))
         and (True if msprof_analyze_raw is None else bool(msprof_analyze_raw))
     )

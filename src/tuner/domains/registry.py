@@ -8,7 +8,7 @@ agent 标识（审计面）、argv 模板、预算缺省。启动命令模板只
 接好调度与回收＋写测试），不再有运行期手工配置面。
 
 **要不要跑某个 agent**：启动参数 ``--skip-domains`` 指定（缺省全跑、
-kernel 不可跳过）；名单随 run 入库、resume 自动沿用（见 cli/coordinator）。
+任意在场槽位均可跳过）；名单随 run 入库、resume 自动沿用（见 cli/coordinator）。
 
 **旧 run 边界**：没有「跳过名单」的 run 保持已记录的意图；若当前阶段
 已退役，现役协调器会在开库迁移之前拒绝续跑，不承诺旧流程在新代码中同行为。
@@ -19,7 +19,7 @@ kernel 不可跳过）；名单随 run 入库、resume 自动沿用（见 cli/co
 交付单元＝完整生效面快照（恰一支，脊柱对整体终审）。登记条目不再携带
 形态键。
 
-**kernel 与域槽位一样由外部 agent 实现**：登记表必须有 kernel 条目；
+**域槽位由外部 agent 实现**：部署域链的链首须有登记条目；
 调起、租约及结果收账均走域执行器。
 
 旧 ``domain_plugins.json`` 已退役不再读取；机器上的遗留文件原地保留
@@ -31,7 +31,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from tuner.phases import domain_chain as _domain_chain
+from tuner.phases import domain_chain
 from tuner.phases import model as pm
 
 __all__ = [
@@ -57,10 +57,7 @@ RUN_ROOT_PLACEHOLDER = "{run_root}"
 # 子进程与编排器同 venv 同 import 面；模板里不允许写死机器绝对路径
 PYTHON_PLACEHOLDER = "{python}"
 
-# 链位开放的槽位及其顺序（11-19 收归域链后的可配置面——调整/开关现有槧位
-# 改 ``phases/domain_chain.yaml``，不改这行；新增一种全新域类型仍须改
-# Python，见该文件模块头说明）。KERNEL 进链首位，恒可注册、不可跳过。
-SLOT_CHAIN_ORDER = _domain_chain.DOMAIN_CHAIN_ORDER
+SLOT_CHAIN_ORDER = domain_chain.DOMAIN_CHAIN_ORDER
 
 # 域类型缺省租约上限（契约 §3 预算账本第 3 层「域类型上限」；秒）。
 # ``None``＝不设上限（角色自由执行，不按墙钟截断）——这是缺省语义；
@@ -107,9 +104,7 @@ class DomainEntry:
 class DomainRegistry:
     """登记表装配出的注册面（跳过名单外的已接入槽位全部在场）。
 
-    ``slots_in_order``：按链位序（quant→kernel→hyperparam）排好的
-    在场槽位——相位机按它缺省依次调（「按序缺省调」；kernel 在链首位，
-    11-19 收归）。空＝无域＝老 run 退化形。
+    ``slots_in_order``：按部署的域链顺序返回本次运行的在场槽位。
     """
 
     entries: dict[str, DomainEntry]
@@ -117,7 +112,7 @@ class DomainRegistry:
     @property
     def is_active(self) -> bool:
         """出：是否有任何域注册在场（无注册＝域相位不存在、行为零变化）。"""
-        return bool(self.entries)
+        return bool(self.slots_in_order())
 
     def slots_in_order(self) -> tuple[str, ...]:
         """出：链位序内的已注册槽位（未注册的链位跳过）。"""
@@ -189,6 +184,10 @@ _TEMPLATE_PLACEHOLDERS = frozenset(
 )
 
 
+if SLOT_CHAIN_ORDER[0] not in BUILTIN_AGENTS:
+    raise RuntimeError(f"域链链首 {SLOT_CHAIN_ORDER[0]!r} 没有已注册的 agent")
+
+
 def _builtin_entry(slot: str, payload: dict) -> DomainEntry:
     """把登记表的一条记录装配成 :class:`DomainEntry`（开发期断言齐全）。"""
     invocation = tuple(str(a) for a in payload["invocation"])
@@ -225,7 +224,7 @@ def builtin_registry(
     """出：代码内置登记表装配出的注册面（跳过名单外的槽位全部在场）。
 
     ``skip``＝启动参数 --skip-domains 的名单（缺省空集＝全跑）。名单核验
-    （名字合法性/kernel 不可跳）在 CLI 层做，这里只消费已核验集合。
+    （槽位名合法性）在 CLI 层做，这里只消费已核验集合。
     """
     skip = skip or frozenset()
     entries = {

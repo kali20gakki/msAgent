@@ -5,10 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from tuner.phases import domain_chain as _domain_chain
+from tuner.phases import domain_chain
 
 __all__ = [
     "BLOCKED_REASONS",
+    "DOMAIN_CHAIN_ENTRY_PHASE",
+    "DOMAIN_TRANSITIONS",
     "DOMAIN_HYPERPARAM",
     "DOMAIN_QUANT",
     "DOMAIN_PHASE_NAMES",
@@ -78,25 +80,7 @@ DOMAIN_PHASE_NAMES: dict[str, str] = {
 }
 DOMAIN_PHASES: tuple[str, ...] = tuple(DOMAIN_PHASE_NAMES.values())
 
-
-def _domain_transitions_from_chain() -> dict[str, frozenset[str]]:
-    """出：域链相位边（11-19 收归域链后的可配置面——详见
-    ``phases/domain_chain.yaml``/``phases/domain_chain.py``；只服务"调整/
-    开关现有槧位"，新增全新域类型仍须改本文件的相位常量＋
-    ``DOMAIN_PHASE_NAMES``）。
-
-    把 ``domain_chain.py`` 的槧位名图（装载时已校验过 forward-only 规则与
-    ``chain_order`` 一致）翻译成相位名边，并统一补上每槧位隐含的终态边
-    （``CLOSE``/``BLOCKED``——结构常量，YAML 不必列、这里补齐，不随链序变化）。
-    """
-    return {
-        DOMAIN_PHASE_NAMES[slot]: frozenset(
-            {DOMAIN_PHASE_NAMES[target] for target in targets} | {FINAL_BENCH, CLOSE, BLOCKED}
-        )
-        for slot, targets in _domain_chain.DOMAIN_CHAIN_TRANSITIONS.items()
-    }
-
-# KERNEL 槽位的注册键风格名字（与域槽位的 "serving"/"quant"/"hyperparam"
+# KERNEL 槽位的注册键风格名字（与域槽位的 "hyperparam"
 # 同一词表层级——契约 brief 的 ``domain`` 字段填的是这个，不是相位名
 # ``KERNEL``）。
 KERNEL_SLOT_KEY = "kernel"
@@ -130,7 +114,7 @@ def is_domain_phase(phase: str) -> bool:
 # 11-19 收归域链：外层 KERNEL 退役（kernel 相位与域相位同为外层直驻成员）。
 PRELUDE = "PRELUDE"
 
-# PRELUDE 完成配置、环境和模型基线后直接进入 KERNEL。
+# PRELUDE 完成配置、环境和模型基线后进入本次运行的首个调优域。
 # PROFILE 仅保留旧 checkpoint 的恢复词面，不再派发任务。
 PRELUDE_INNERS: tuple[str, ...] = (INIT, PREFLIGHT, BASELINE, PROFILE)
 # 外层直驻相位：域相位（kernel 与 hyperparam 两个域槽——11-19 收归后两成员）＋
@@ -189,54 +173,45 @@ PHASE_LETTERS: dict[str, str] = {
 
 # ---------------------------------------------------------------- 迁移表
 
+def _domain_transitions_from_chain() -> dict[str, frozenset[str]]:
+    """Translate the deployed slot graph to phases, including measurement and terminal exits."""
+    edges = {}
+    for slot, targets in domain_chain.DOMAIN_CHAIN_TRANSITIONS.items():
+        try:
+            phase = DOMAIN_PHASE_NAMES[slot]
+            successors = {DOMAIN_PHASE_NAMES[target] for target in targets}
+        except KeyError as exc:
+            raise RuntimeError(f"chain_order 声明了 Python 相位词表外的槽位名 {exc.args[0]!r}") from exc
+        edges[phase] = frozenset(successors | {FINAL_BENCH, CLOSE, BLOCKED})
+    return edges
+
+
+DOMAIN_TRANSITIONS = _domain_transitions_from_chain()
+DOMAIN_CHAIN_ENTRY_PHASE = DOMAIN_PHASE_NAMES[domain_chain.DOMAIN_CHAIN_ORDER[0]]
+
 # v7 S2e（objective 快速通道）：流程阶段均可直进 CLOSE——判据不在表上，在
 # tick 头的纯函数（``decision.objective_attained``：user_goal 已声明×生效态
 # 累计达标×最新轮已落账）。BLOCKED 不走（停车态归 resume 机制，解除回流程
 # 相位后本门自会接管）。表边只管「合法」：未声明 user_goal 的 run 判据恒
 # 不成立，这些边零流量。
-#
-# 域相位族的边（DOMAIN_KERNEL/DOMAIN_SERVING/DOMAIN_QUANT/DOMAIN_HYPERPARAM
-# 彼此之间）由 ``_domain_transitions_from_chain()`` 拼入——单源于
-# ``phases/domain_chain.yaml``（11-19 收归域链后的可配置面：调整/开关现有
-# 槧位改那份文件，不改本字面量）。PRELUDE 主干（INIT→…→PROFILE）与
-# CLOSE/BLOCKED 的收口/停车边是结构固定的部分，不随链序变化，留在此处。
 TRANSITIONS: dict[str, frozenset[str]] = {
     INIT: frozenset({PREFLIGHT, CLOSE, BLOCKED}),
     PREFLIGHT: frozenset({BASELINE, CLOSE, BLOCKED}),
-    # 自环：卡被抢占时换卡重拉。量化在链首：被 --skip-domains 跳过时基线
-    # 直接交棒 kernel（11-26 真机跑法）。
-    BASELINE: frozenset(
-        {DOMAIN_QUANT, DOMAIN_KERNEL, DOMAIN_HYPERPARAM, BASELINE, FINAL_BENCH, CLOSE, BLOCKED}
-    ),
-    # 仅保留旧 PROFILE checkpoint 的恢复入口；编排器不采集或解析画像。
-    PROFILE: frozenset({DOMAIN_QUANT, DOMAIN_KERNEL, CLOSE, BLOCKED}),
-    # kernel 相位（11-19 收归域链：链首位成员）：恰一次 result 直接判出
-    # close／域接手／reloop（自环＝三闸全开再独立调一次 agent；单元内环
-    # 自维护 Best，脊柱不 redeploy/rollback）
-    DOMAIN_KERNEL: frozenset(
-        {
-            DOMAIN_KERNEL,
-            DOMAIN_HYPERPARAM,
-            FINAL_BENCH,
-            CLOSE,
-            BLOCKED,
-        }
-    ),
-    # 链首域（量化）：出边覆盖到链上任意后位域——不是"能乱跳"，而是
-    # `--skip-domains` 允许跳掉中间槽位（跳 kernel 时下一域就是 hyperparam）；
-    # 链序本身仍由 `_domain_next_phase` 单源决定，本表只管"边合法"。
-    **_domain_transitions_from_chain(),
+    # Skips and budget allocations can make any enabled role the run's first role.
+    BASELINE: frozenset({*DOMAIN_TRANSITIONS, BASELINE, FINAL_BENCH, CLOSE, BLOCKED}),
+    PROFILE: frozenset({*DOMAIN_TRANSITIONS, CLOSE, BLOCKED}),
+    **DOMAIN_TRANSITIONS,
     # 优化后基线对比：与 BASELINE 同构，测完进 CLOSE（卡被抢占时自环重试）
     FINAL_BENCH: frozenset({FINAL_BENCH, CLOSE, BLOCKED}),
     CLOSE: frozenset(),  # 终态
     # 解除后回到被阻塞阶段——目标由 blocked_from 决定，故允许回到任意流程阶段
-    BLOCKED: frozenset(set(PHASES) - {BLOCKED}),
+    BLOCKED: frozenset((set(PHASES) - {BLOCKED} - set(DOMAIN_PHASES)) | DOMAIN_TRANSITIONS.keys()),
 }
 
 
 def is_legal_transition(source: str, target: str) -> bool:
     """入：``source`` 当前阶段、``target`` 目标阶段。出：该迁移是否在 ``TRANSITIONS``
-    表内（表是唯一权威，表外一律非法）。
+    表内。运行时跳过部署链首后的 reloop 另由 advance 校验冻结的本次链首。
     """
     return target in TRANSITIONS.get(source, frozenset())
 

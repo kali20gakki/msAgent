@@ -34,6 +34,7 @@ from tuner.domains.result import load_result_proposals
 from tuner.executors import register_all
 from tuner.executors import report as report_exec
 from tuner.executors.base import ExecutorDeps
+from tuner.phases import domain_chain
 from tuner.phases import domain_machine as dm
 from tuner.phases import handlers
 from tuner.phases import model as pm
@@ -828,16 +829,13 @@ class Coordinator:
         started = datetime.fromisoformat(created["created_at"]).timestamp() if created else None
         return unified_plan(self.run_dir, raw, clock, builtin_registry(skip=self._skip_domains() | {"serving"}), started_epoch=started)
 
-    def _entry_domain_phase(self) -> str:
+    @staticmethod
+    def _entry_domain_phase(registry: Any) -> str:
         """出：域链入口相位——首个在场槽位（链位序由 registry 的 SLOT_CHAIN_ORDER 定，
-        量化前置后 quant 在链首；被跳过的槽位不占位）。没有在场槽位时回 DOMAIN_KERNEL。
+        被跳过的槽位不占位）。没有在场槽位时收口。
         """
-        registry, _ = self._domain_registry()
-        if registry is not None and registry.is_active:
-            slots = registry.slots_in_order()
-            if slots:
-                return pm.domain_phase_name(slots[0])
-        return pm.DOMAIN_KERNEL
+        slots = registry.slots_in_order()
+        return pm.domain_phase_name(slots[0]) if slots else pm.CLOSE
 
     def _skip_domains(self) -> frozenset[str]:
         """返回本 run 跳过的域名；新 run 缺省全配。"""
@@ -864,9 +862,10 @@ class Coordinator:
         抢占。"""
         return pm.is_domain_phase(self.machine.phase)
 
-    def _domain_routing_keys(self) -> dict[str, Any]:
+    def _domain_routing_keys(self, registry: Any = None) -> dict[str, Any]:
         """返回链序内下一个槽位的接手信息；链尾/无注册时目标为 None。"""
-        registry, _ = self._domain_registry()
+        if registry is None:
+            registry, _ = self._domain_registry()
         return {
             "domain_registry_active": True,
             "domain_registry_errors": [],
@@ -878,24 +877,17 @@ class Coordinator:
     def _domain_next_phase(
         self, registry: Any, current_slot: str | None = None
     ) -> str | None:
-        """入：注册面与当前槽位名。出：链序内下一个**未跑过**的在场槽位相位名。
+        """按部署顺序寻找本周期内尚未访问的下一个在场槽位。
 
-        **位置化遍历 + 已跑槽位跳过**（11-25 量化前置）：
-        * 位置化：按"当前槽位在链上的下标＋1"前向推进，不再用"第一个未访域"反查
-          ——旧口径把「域相位 → ``DOMAIN_KERNEL``」当宏周期边界，量化进链首后
-          ``QUANT → KERNEL`` 只是普通前进边，会被误断成周期边界而回跳；
-        * 已跑跳过：``history`` 里进过的槽位不再重入。直线链路里同义，但**跨链序
-          resume**（旧链序停在 serving 的 run）能挡住"回跑已完成的 kernel"——
-          代价是位置在它之前的 quant 也不会补跑（按存量 run 不跨版承诺处理）。
+        进入域后只向后寻找。BASELINE 没有当前槽位，从链首寻找。
         """
         if registry is None or not registry.is_active:
             return None
         chain = registry.slots_in_order()
         if not chain:
             return None
-        # 用全量历史的已访集（不是按宏周期截断的那个）：量化前置后
-        # QUANT→KERNEL 是普通前向边，边界切分会把 quant 当未访而回跳。
-        visited = self._domain_run_slots()
+        # 只有显式 reloop 开启新周期；普通换域进入 kernel 仍是同一周期。
+        visited = self._domain_visited_slots()
         start = 0 if current_slot is None or current_slot not in chain else chain.index(current_slot) + 1
         for slot in chain[start:]:
             if slot not in visited:
@@ -903,43 +895,15 @@ class Coordinator:
         return None
 
     def _domain_visited_slots(self) -> set[str]:
-        """出：本宏周期内已访域槽位（迁移历史倒查）。
-
-        反向走 history：遇「域相位 → DOMAIN_KERNEL」即宏周期边界（reloop
-        边），更早的访位属上一周期；其余「X → 域相位」的边收集其槽位。BLOCKED
-        回流不改写访位（unblock 回来还是本周期）。history 随 state/phase.json
-        全量落盘，resume 后照常成立。
-        """
+        """Roles visited in the current cycle. Only an explicit reloop starts a new cycle."""
         visited: set[str] = set()
         for entry in reversed(self.machine.state.history):
-            source = str(entry.get("from") or "")
-            target = entry.get("to")
-            # 先收槽位再断：reloop 边（链末域→kernel）既是周期边界、也是
-            # kernel 的进槽边——kernel 的访位落在这条边上，先断后收会把
-            # kernel 当「未访」、kernel 的 CONTROL 就会自指换域给自己
-            if isinstance(target, str) and pm.is_domain_phase(target):
-                slot = pm.domain_slot_of(target)
-                if slot:
-                    visited.add(slot)
-            if pm.is_domain_phase(source) and target == pm.DOMAIN_KERNEL:
+            slot = pm.domain_slot_of(str(entry.get("to") or ""))
+            if slot:
+                visited.add(slot)
+            if entry.get("reason") == pm.ExitReason.RELOOP_SELF:
                 break
         return visited
-
-    def _domain_run_slots(self) -> set[str]:
-        """出：迁移历史里进过的域槽位集合（不按宏周期切分）。
-
-        reloop 休眠期间（``domain_machine.reloop_gates``：无实测增益即关门）
-        一个 run 内每个域至多进一次，故"全量历史"与"本宏周期"等价；将来开
-        reloop 时这里要按 ``RELOOP_SELF`` 边切分周期。
-        """
-        slots: set[str] = set()
-        for entry in self.machine.state.history:
-            target = entry.get("to")
-            if isinstance(target, str) and pm.is_domain_phase(target):
-                slot = pm.domain_slot_of(target)
-                if slot:
-                    slots.add(slot)
-        return slots
 
     def _entry_slot_name(self, entry: dict[str, Any]) -> str | None:
         """入：一条迁移历史条目。出：若该条目是「进槧位」事件，出其槧位名
@@ -1218,6 +1182,7 @@ class Coordinator:
             "domain_registry_active": registry is not None and registry.is_active,
             "domain_registry_errors": [str(e) for e in errors],
             "next_domain_phase": self._domain_next_phase(registry, slot or None),
+            "entry_domain_phase": self._entry_domain_phase(registry),
             # 预算账本（remaining_budget_s＝可支配口径，域面闸门全吃它）
             "remaining_budget_s": self._domain_disposable_budget_s(),
             "dispatch_available_s": dispatch_available,
@@ -1749,6 +1714,7 @@ class Coordinator:
             # （篡改/环境/端口/生效不可判）由 _domain_runtime_extras 并入。
             return self._domain_freeze(phase, round_no)
         manager = self.deps.service_manager()
+        registry, _ = self._domain_registry()
         tampered, unverified = self._verify_round_artifacts(round_no)
         extra: dict[str, Any] = {
             "service_healthy": manager.is_running(),
@@ -1758,11 +1724,12 @@ class Coordinator:
             "artifacts_unverified": unverified,
             "env_blocking": self._env_blocking(),
             "effective_undecidable": self._effective_undecidable(),
-            "entry_domain_phase": self._entry_domain_phase(),
+            "entry_domain_phase": self._entry_domain_phase(registry),
         }
         extra.update(self.params.get("predicate_overrides") or {})
-        self._round_plan()
-        extra.update(self._domain_routing_keys())
+        if phase == pm.PREFLIGHT:
+            extra["enabled_domains"] = registry.slots_in_order()
+        extra.update(self._domain_routing_keys(registry))
         return freeze_predicate_inputs(self.run_dir, phase, round_no, extra=extra)
 
 
@@ -2066,8 +2033,9 @@ class Coordinator:
             connection.close()
         if row is None:
             return
+        Coordinator._verify_domain_chain_snapshot(run_dir)
         phase = row[0]
-        if isinstance(phase, str) and phase not in pm.PHASES:
+        if isinstance(phase, str):
             Coordinator._require_live_phase(phase)
         snapshot_path = run_dir / "state" / "phase.json"
         try:
@@ -2094,9 +2062,14 @@ class Coordinator:
                 budget_minutes=self.params.get("budget_minutes"),
             )
             self._write_intent()
+            self._write_domain_chain_snapshot()
             self._emit_domain_skip_event()
             return pm.PhaseState(phase=pm.INIT, round_no=1)
 
+        # Runs created before the snapshot existed acquire it after the read-only
+        # live-phase and deployment checks in reject_retired_run_before_open.
+        if not (self.run_dir / "state" / "domain_chain.json").is_file():
+            self._write_domain_chain_snapshot()
         snapshot = self._read_phase_snapshot()
         if snapshot is not None:
             # 以控制态的阶段与轮号为准（它是单写者 advance 的落点），其余字段取快照
@@ -2117,10 +2090,41 @@ class Coordinator:
     @staticmethod
     def _require_live_phase(phase: str) -> None:
         """拒绝用现役相位机续跑已退役相位的旧 run。"""
+        if pm.is_domain_phase(phase) and phase not in pm.DOMAIN_TRANSITIONS:
+            raise ValueError(f"run 的阶段 {phase!r} 不在当前 domain_chain.yaml 中，不得用本配置续跑")
         if phase not in pm.PHASES:
             raise ValueError(
                 f"run 的阶段 {phase!r} 已不受当前编排器支持；"
                 "不得用新代码续跑旧流程，请保留原 run 现场并用原版本处理"
+            )
+
+    def _write_domain_chain_snapshot(self) -> None:
+        from tuner.state.artifacts import atomic_write_json
+
+        atomic_write_json(self.run_dir / "state" / "domain_chain.json", {
+            "chain_order": list(domain_chain.DOMAIN_CHAIN_ORDER),
+            "transitions": {slot: sorted(targets) for slot, targets in domain_chain.DOMAIN_CHAIN_TRANSITIONS.items()},
+            "fingerprint": domain_chain.current_fingerprint(),
+        })
+
+    @staticmethod
+    def _verify_domain_chain_snapshot(run_dir: Path) -> None:
+        """Verify the saved structure and its deployment before changing an existing run."""
+        path = run_dir / "state" / "domain_chain.json"
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            order, edges = domain_chain.parse_structure(saved, source=str(path))
+            fingerprint = domain_chain.structure_fingerprint(order, edges)
+            if saved.get("fingerprint") != fingerprint:
+                raise ValueError("域链内容与快照指纹不一致")
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ValueError(f"{path} 读不出或不合法") from exc
+        if fingerprint != domain_chain.current_fingerprint():
+            raise ValueError(
+                f"起跑时的域链与当前部署不一致：{saved.get('chain_order')} → {list(domain_chain.DOMAIN_CHAIN_ORDER)}。"
+                "请恢复原来的 domain_chain.yaml 再续跑，或使用新域链新建 run。"
             )
 
     def _read_phase_snapshot(self) -> pm.PhaseState | None:
