@@ -1678,6 +1678,43 @@ def test_kernel_human_required_collect_can_rearm_once_after_unblock(tmp_path, mo
         coordinator.close()
 
 
+def test_legacy_profile_checkpoint_plans_no_tasks(tmp_path):
+    context = make_plan_context(tmp_path, pm.PROFILE)
+    try:
+        assert handlers.plan_tasks(context) == []
+    finally:
+        context.store.close()
+
+
+def test_legacy_profile_checkpoint_cancels_queued_work_and_enters_kernel(tmp_path):
+    from test_kernel_slot import _coordinator_at, _seed_run
+    run_dir = _seed_run(tmp_path)
+    coordinator = _coordinator_at(run_dir, pm.PROFILE)
+    coordinator.store.insert_task({"task_id": "legacy-profile", "kind": "profile.collect",
+                                  "phase": pm.PROFILE, "round_no": 1})
+    try:
+        coordinator.tick()
+        assert coordinator.machine.phase == pm.DOMAIN_KERNEL
+        row = coordinator.store.tasks_by_state("cancelled")[0]
+        assert row["task_id"] == "legacy-profile"
+        assert row["finished_at"]
+        assert not coordinator.store.tasks_by_state("running")
+        assert len(coordinator.store.tasks_by_round(1)) == 1
+    finally:
+        coordinator.close()
+
+
+def test_preflight_accepts_model_recipe_without_profiler_configuration(tmp_path):
+    resolved = {**RESOLVED, "serve_command": ["vllm", "serve", "/models/demo"]}
+    coordinator = make_coordinator(tmp_path, scripts=FakeScripts({"resolve_e2e_config.py": resolve_behavior(resolved)}))
+    try:
+        coordinator.run(max_ticks=8)
+        assert any(h["to"] == pm.BASELINE for h in coordinator.machine.state.history)
+        assert not any(row["kind"].startswith("profile.") for row in coordinator.store.tasks_by_round(1))
+    finally:
+        coordinator.close()
+
+
 def test_unhandled_tick_exception_closes_the_run_as_crashed(tmp_path):
     """tick 里漏网的异常在 run 边界收口为 crashed，而不是穿过去冒到 CLI。
 
@@ -1753,42 +1790,5 @@ def test_keyboard_interrupt_is_not_swallowed_as_a_crash(tmp_path):
             coordinator.run(max_ticks=5)
         # 没被当成 crashed 记账
         assert (coordinator.store.get_run() or {}).get("stop_reason") != "crashed"
-    finally:
-        coordinator.close()
-
-
-def test_legacy_profile_checkpoint_plans_no_tasks(tmp_path):
-    context = make_plan_context(tmp_path, pm.PROFILE)
-    try:
-        assert handlers.plan_tasks(context) == []
-    finally:
-        context.store.close()
-
-
-def test_legacy_profile_checkpoint_cancels_queued_work_and_enters_kernel(tmp_path):
-    from test_kernel_slot import _coordinator_at, _seed_run
-    run_dir = _seed_run(tmp_path)
-    coordinator = _coordinator_at(run_dir, pm.PROFILE)
-    coordinator.store.insert_task({"task_id": "legacy-profile", "kind": "profile.collect",
-                                  "phase": pm.PROFILE, "round_no": 1})
-    try:
-        coordinator.tick()
-        assert coordinator.machine.phase == pm.DOMAIN_KERNEL
-        row = coordinator.store.tasks_by_state("cancelled")[0]
-        assert row["task_id"] == "legacy-profile"
-        assert row["finished_at"]
-        assert not coordinator.store.tasks_by_state("running")
-        assert len(coordinator.store.tasks_by_round(1)) == 1
-    finally:
-        coordinator.close()
-
-
-def test_preflight_accepts_model_recipe_without_profiler_configuration(tmp_path):
-    resolved = {**RESOLVED, "serve_command": ["vllm", "serve", "/models/demo"]}
-    coordinator = make_coordinator(tmp_path, scripts=FakeScripts({"resolve_e2e_config.py": resolve_behavior(resolved)}))
-    try:
-        coordinator.run(max_ticks=8)
-        assert any(h["to"] == pm.BASELINE for h in coordinator.machine.state.history)
-        assert not any(row["kind"].startswith("profile.") for row in coordinator.store.tasks_by_round(1))
     finally:
         coordinator.close()
