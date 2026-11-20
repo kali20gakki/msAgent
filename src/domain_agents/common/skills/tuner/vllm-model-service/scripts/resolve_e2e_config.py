@@ -5,7 +5,8 @@
 （循环控制 / bench 参数 / profiling 采集）写进工作目录的 e2e_config.yaml，
 agent 用本脚本解析，免去每轮对话重复输入。
 
-优先级：对话中用户明确给出的值 > e2e_config.yaml > 本脚本默认值。
+服务参数优先级：显式覆盖 > e2e_config.yaml > 本脚本默认值。
+Kernel 非空目标覆盖本角色 brief 目标；null 沿用 brief，不改外层目标。
 冒烟口径照妖镜：max_rounds < 3 / no_gain_rounds < 2 / perf_rounds < 3 /
 num_prompts < 64 / window_seconds < 30 会告警（stderr + resolved JSON 的
 warnings 字段）——0.5B 冒烟配置被逐字复制到正式 run 的血统（1.95/115 实锤：
@@ -13,9 +14,9 @@ max_rounds: 1 值熄火、run 在首个 E2E 判定轮即收口）靠这面镜子
 
 配置段：
   顶层字段     模型路径/卡号/端口/serve 参数（B–C 阶段消费）
-  tuning:      调优循环控制——goal_throughput_pct / max_rounds / no_gain_rounds /
-               no_gain_pct / op_gain_threshold_pct（D 阶段落盘 baseline.json 的
-               user_goal；R 阶段 tuner_workflow_eval.py 消费；L0/O 阶段消费
+  kernel:      调优循环控制——goal_throughput_pct / max_rounds / no_gain_rounds /
+               no_gain_pct / op_gain_threshold_pct（Kernel 从冻结配置读取；
+               workflow-evaluate 按算子任务账消费；L0/O 阶段消费
                op_gain_threshold_pct 作为回灌门槛）
   bench:       D/E/Q 阶段 bench 口径——num_prompts / input_len / output_len / seed /
                max_concurrency / perf_rounds / num_warmups（temperature 固定 0 不开放）
@@ -100,14 +101,11 @@ DEFAULT_SERVE_ARGS = {
     "dtype": "auto",
 }
 
-# 调优循环控制（tuner-workflow-controller / tuner_workflow_eval.py 消费；
-# agent 在 D 阶段把本段值写入 baseline.json 的 user_goal，对话显式输入优先）
-DEFAULT_TUNING_ARGS = {
-    "goal_throughput_pct": None,    # 用户预期吞吐提升%；None=默认 5%
-    "max_rounds": None,             # E2E 循环轮数上限；None=不限制（11-06 与 skill 模式
-                                     # stop_condition_eval 同口径：停止只认条件不硬编码
-                                     # 轮数；上限须在 tuning 段显式给值才设）
-    "no_gain_rounds": 3,            # 连续 N 轮增量收益 ≤ no_gain_pct% → 停止
+# Kernel 内部控制；冻结后由 Kernel 读取，不向其他 role 设置优化轮帽或目标。
+DEFAULT_KERNEL_ARGS = {
+    "goal_throughput_pct": None,    # Kernel 吞吐提升目标；None=使用 brief 的目标
+    "max_rounds": None,             # 本次 Kernel 算子优化任务上限；None=不限制
+    "no_gain_rounds": 3,            # 连续 N 个完成的算子任务无整网提升；null=不启用
     "no_gain_pct": 2.0,             # 增量收益低于该 % 视为无进展
     "op_gain_threshold_pct": 0.0,   # 算子级收益回灌门槛（%）：净收益 > 该值才回灌模型复测；
                                      # 默认 0 = 只要有正向收益（>0%）即回灌，负/零收益不回灌
@@ -122,7 +120,7 @@ DEFAULT_TUNING_ARGS = {
                                      # 冻结面保持旧值，「新默认只对装后新 run 生效」由此实现
     "candidate_readmission_ban": True,  # ③ 准入禁令（10-30 拍板）：正式阶段上一轮 rejected 的
                                      # 算子不得作为下一轮 selected（env_or_build 拒因例外可复活）。
-                                     # 默认开；调试期在 e2e_config.yaml tuning 节置 false 关掉
+                                     # 默认开；调试期在 e2e_config.yaml kernel 节置 false 关掉
     "health_timeout_sec": None,       # ② 服务就绪等待窗口（秒）。None=自校准（成功 service.start
                                      # 实测耗时×2，下限 900 上限 3600）；给数即固定窗口。
                                      # 27B 冷加载实测 931s 超 900 缺省——大模型给显式值或靠自校准
@@ -170,7 +168,9 @@ def _warn(msg: str) -> None:
 
 def _merge_section(raw: dict, key: str, defaults: dict) -> tuple[dict, str]:
     """合并嵌套配置段：yaml 覆盖默认值，返回 (merged, source)。"""
-    user = raw.get(key) or {}
+    user = raw.get(key, {})
+    if user is None:
+        user = {}
     if not isinstance(user, dict):
         print(f"[ERROR] {key} 必须是 mapping", file=sys.stderr)
         sys.exit(1)
@@ -179,37 +179,40 @@ def _merge_section(raw: dict, key: str, defaults: dict) -> tuple[dict, str]:
     return merged, ("file" if user else "default")
 
 
-def _validate_tuning(tuning: dict) -> None:
-    if tuning["no_gain_rounds"] < 1:
-        print("[ERROR] tuning.no_gain_rounds 必须 ≥ 1", file=sys.stderr)
-        sys.exit(1)
-    if tuning["max_rounds"] is not None and tuning["max_rounds"] < 1:
-        print("[ERROR] tuning.max_rounds 必须 ≥ 1（null=不限制）", file=sys.stderr)
-        sys.exit(1)
+def _validate_kernel(tuning: dict) -> None:
+    import math
+    for key in ("max_rounds", "no_gain_rounds"):
+        value = tuning[key]
+        if value is not None and (type(value) is not int or value < 1):
+            print(f"[ERROR] kernel.{key} must be a positive integer or null", file=sys.stderr)
+            sys.exit(1)
+    for key in ("goal_throughput_pct", "no_gain_pct", "op_gain_threshold_pct"):
+        value = tuning[key]
+        if value is None and key != "no_gain_pct":
+            continue
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0
+                or (key == "goal_throughput_pct" and value == 0)):
+            print(f"[ERROR] invalid kernel.{key}", file=sys.stderr)
+            sys.exit(1)
     # 冒烟口径照妖镜（11-06 刀）：0.5B 冒烟的 max_rounds: 1 被逐字复制进 27B/30B
     # 正式配置（1.95/115 两机七份 yaml 实锤），run 在首个 E2E 判定轮即 stop_max_rounds
     # 收口、机制未穷尽即关账。只照不拦：冒烟本身是合法用途，拦了连冒烟都跑不了。
     # 缺省已改 None（不限制）——告警只对「显式配了小值」的形态有意义
     if tuning["max_rounds"] is not None and tuning["max_rounds"] < 3:
-        _warn(f"tuning.max_rounds={tuning['max_rounds']} < 3：冒烟口径——E2E 判定轮"
+        _warn(f"kernel.max_rounds={tuning['max_rounds']} < 3：冒烟口径——E2E 判定轮"
               f"1-2 轮即触发 stop_max_rounds 收口，多机制候选未穷尽即关账。"
-              f"正式 run 推荐 ≥3（缺省已不设上限）；编排器 launch 的 --max-rounds 显式值"
-              f"优先于本段（三层解析），冒烟值要两处一起清")
-    if tuning["no_gain_rounds"] < 2:
-        _warn(f"tuning.no_gain_rounds={tuning['no_gain_rounds']} < 2：单轮无增益即触发"
+              f"正式 run 推荐 ≥3（缺省不设上限）；这是 Kernel 内算子任务上限，"
+              f"不同于编排器 --max-rounds 的域调用上限")
+    if tuning["no_gain_rounds"] is not None and tuning["no_gain_rounds"] < 2:
+        _warn(f"kernel.no_gain_rounds={tuning['no_gain_rounds']} < 2：单轮无增益即触发"
               f"stop_no_gain 收口——量具噪声带内的真收益没有翻本轮。"
               f"正式 run 推荐 ≥2（脚本默认 3）")
-    if tuning["no_gain_pct"] <= 0:
-        print("[ERROR] tuning.no_gain_pct 必须 > 0", file=sys.stderr)
-        sys.exit(1)
-    if tuning["op_gain_threshold_pct"] is not None and tuning["op_gain_threshold_pct"] < 0:
-        print("[ERROR] tuning.op_gain_threshold_pct 必须 ≥ 0（默认 0=正向收益即回灌）", file=sys.stderr)
-        sys.exit(1)
     if not isinstance(tuning["candidate_readmission_ban"], bool):
-        print("[ERROR] tuning.candidate_readmission_ban 必须是 true/false（默认 true）", file=sys.stderr)
+        print("[ERROR] kernel.candidate_readmission_ban 必须是 true/false（默认 true）", file=sys.stderr)
         sys.exit(1)
     if not isinstance(tuning["cann_auto_clone"], bool):
-        print("[ERROR] tuning.cann_auto_clone 必须是 true/false", file=sys.stderr)
+        print("[ERROR] kernel.cann_auto_clone 必须是 true/false", file=sys.stderr)
         sys.exit(1)
     # 套件自爆退出码（#50 config 回退通道）：人写 config 没有 proposal 反馈环，
     # typo 只能在这拦——读侧静默降级会把「配错了」隐形成「未配置」，套件自爆
@@ -219,7 +222,7 @@ def _validate_tuning(tuning: dict) -> None:
         not isinstance(codes, list)
         or any(isinstance(c, bool) or not isinstance(c, int) for c in codes)
     ):
-        print("[ERROR] tuning.accuracy_suite_error_codes 必须是非空整数清单"
+        print("[ERROR] kernel.accuracy_suite_error_codes 必须是非空整数清单"
               "（套件自身错误退出码，如 [3]）", file=sys.stderr)
         sys.exit(1)
     # ② ②/④ 三键（10-31 拍板刀批）：typo 在这拦——读侧静默降级会把「配错了」
@@ -228,14 +231,14 @@ def _validate_tuning(tuning: dict) -> None:
     if health is not None and (
         isinstance(health, bool) or not isinstance(health, (int, float)) or health <= 0
     ):
-        print("[ERROR] tuning.health_timeout_sec 必须是正数（秒）或 null（=自校准）",
+        print("[ERROR] kernel.health_timeout_sec 必须是正数（秒）或 null（=自校准）",
               file=sys.stderr)
         sys.exit(1)
     max_age = tuning["baseline_max_age_hours"]
     if max_age is not None and (
         isinstance(max_age, bool) or not isinstance(max_age, (int, float)) or max_age <= 0
     ):
-        print("[ERROR] tuning.baseline_max_age_hours 必须是正数（小时）或 null（=关门）",
+        print("[ERROR] kernel.baseline_max_age_hours 必须是正数（小时）或 null（=关门）",
               file=sys.stderr)
         sys.exit(1)
     tolerances = tuning["env_tolerances"]
@@ -246,7 +249,7 @@ def _validate_tuning(tuning: dict) -> None:
             for v in tolerances.values()
         )
     ):
-        print("[ERROR] tuning.env_tolerances 必须是 key→数值 的 mapping"
+        print("[ERROR] kernel.env_tolerances 必须是 key→数值 的 mapping"
               "（只认容差表已有键：npu_temp_max_c/host_loadavg_1m/"
               "npu_hbm_used_mb/service_rss_mb）", file=sys.stderr)
         sys.exit(1)
@@ -389,8 +392,17 @@ def main() -> int:
     serve_args = dict(DEFAULT_SERVE_ARGS)
     serve_args.update(raw.get("serve_args") or {})
     cfg["serve_args"] = serve_args
-    tuning_args, tuning_src = _merge_section(raw, "tuning", DEFAULT_TUNING_ARGS)
-    _validate_tuning(tuning_args)
+    if "kernel" in raw and "tuning" in raw:
+        print("[ERROR] kernel 与旧 tuning 不能同时配置，请仅使用 kernel", file=sys.stderr)
+        return 1
+    legacy_kernel = "tuning" in raw
+    if legacy_kernel:
+        _warn("tuning 已更名为 kernel；请迁移 e2e_config.yaml，旧配置仍兼容读取")
+    kernel_raw = dict(raw)
+    if legacy_kernel:
+        kernel_raw["kernel"] = raw["tuning"]
+    kernel_args, kernel_src = _merge_section(kernel_raw, "kernel", DEFAULT_KERNEL_ARGS)
+    _validate_kernel(kernel_args)
     bench_args, bench_src = _merge_section(raw, "bench", DEFAULT_BENCH_ARGS)
     _validate_bench(bench_args)
     profiling_args, profiling_src = _merge_section(raw, "profiling", DEFAULT_PROFILING_ARGS)
@@ -459,7 +471,7 @@ def main() -> int:
         "config_path": str(Path(args.config).resolve()),
         **cfg,
         "serve_args": serve_args,
-        "tuning": tuning_args,
+        "kernel": kernel_args,
         "bench": bench_args,
         "profiling": profiling_args,
         "env": {"ASCEND_RT_VISIBLE_DEVICES": cfg["npu_devices"]},
@@ -484,7 +496,7 @@ def main() -> int:
         },
         "value_source": {**source,
                          "serve_args": "file" if raw.get("serve_args") else "default",
-                         "tuning": tuning_src,
+                         "kernel": kernel_src,
                          "bench": bench_src,
                          "profiling": profiling_src},
         # 冒烟口径/弱口径告警（11-06 刀）：stderr 之外的机器可见面——编排器

@@ -55,6 +55,16 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("validate-input")
     sub.add_parser("validate-output")
     sub.add_parser("render-prompt")
+    sub.add_parser("workflow-evaluate", help="Evaluate model rounds with verified candidate accounting")
+    sub.add_parser("kernel-config", help="Show effective frozen Kernel configuration")
+    p = sub.add_parser("operator-start", help="Count one operator optimization task before editing")
+    p.add_argument("--candidate-id", required=True)
+    p = sub.add_parser("operator-finish", help="Complete an operator task and attach model measurements")
+    p.add_argument("--trial", required=True)
+    p.add_argument("--model-rounds", default="[]", help="JSON array of new model-history round numbers")
+    p = sub.add_parser("cann-source-check", help="Check automatic CANN clone authorization before network access")
+    p.add_argument("--repo", choices=["ops-nn", "ops-transformer", "ops-math", "ops-cv"], required=True)
+    p.add_argument("--branch", required=True)
     p = sub.add_parser("track-source", help="Enroll an isolated source/build directory before editing")
     p.add_argument("--source-dir", required=True, help="Existing dedicated directory in the kernel workspace")
     p = sub.add_parser("checkpoint", help="Publish a completed baseline or optimization round")
@@ -142,6 +152,22 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         elif args.command == "track-source":
             output = track_source(context, args.source_dir)
+        elif args.command == "workflow-evaluate":
+            from .model_loop import evaluate_model_loop
+            output = evaluate_model_loop(context)
+            code = 2 if output["action"] == "blocked" else 0
+        elif args.command == "kernel-config":
+            from .config import load_config
+            output = {k: v for k, v in load_config(context).items() if k != "brief"}
+        elif args.command == "operator-start":
+            from .model_loop import start_operator
+            output = start_operator(context, args.candidate_id)
+        elif args.command == "operator-finish":
+            from .model_loop import finish_operator
+            output = finish_operator(context, args.trial, json.loads(args.model_rounds))
+        elif args.command == "cann-source-check":
+            from .config import check_cann_source
+            output = check_cann_source(context, args.repo, args.branch)
         elif args.command == "checkpoint":
             output = complete_round(context, args.round, args.decision, args.summary, args.evidence)
         elif args.command == "prepare":

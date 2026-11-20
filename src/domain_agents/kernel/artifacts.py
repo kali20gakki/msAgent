@@ -222,6 +222,8 @@ def pack(context: KernelContext, plan_ref: str, label: str, *, summary: str,
 
 
 def commit_result(context: KernelContext, result: dict) -> None:
+    from .model_loop import validate_model_stop
+    validate_model_stop(context, result)
     check = inspect_output(context, result)
     if not check["contract_validated"] or any(not p["readable"] for p in check["proposals"]):
         raise ContractError(f"result bundle invalid: {check}")

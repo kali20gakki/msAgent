@@ -153,7 +153,7 @@ class KernelContext:
         atomic_json(path, state)
         return state
 
-    def remaining(self) -> float:
+    def remaining(self, *, allow_expired: bool = False) -> float:
         state = self.start()
         started = state["started_epoch"]
         elapsed = time.time() - started
@@ -164,7 +164,7 @@ class KernelContext:
         if grant:
             limits.extend([grant["lease_window_s"], state["env_timeout_s"]])
         remaining = min(limits) - elapsed
-        if remaining <= 0:
+        if remaining <= 0 and not allow_expired:
             raise ContractError("local execution budget/lease expired")
         return remaining
 

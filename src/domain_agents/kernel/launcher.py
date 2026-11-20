@@ -10,8 +10,9 @@ from .artifacts import inspect_output
 from .checkpoints import begin_attempt, last_completed_round
 from .context import KernelContext, digest
 from .contracts import ContractError, atomic_json, read_json
-from .delivery import negative_result
+from .delivery import result_object
 from .lifecycle import REPORT_NAME, SDKInvocationError
+from .model_loop import validate_model_stop
 
 
 def _attempt_id(context):
@@ -21,6 +22,61 @@ def _attempt_id(context):
         if report.get("pid") == os.getpid() and report.get("state") == "running":
             return report.get("attempt_id")
     return None
+
+
+async def _run_model_loop(sdk, context, brief_path, run_dir, prompt):
+    """Keep premature final replies inside Kernel, resuming the native session."""
+    used, session, attempts = 0, None, []
+    maximum = context.brief["process"]["budget"]["max_turns"]
+    while True:
+        kwargs = {"prompt": prompt, "workspace": context.workspace, "run_dir": run_dir,
+                  "run_id": context.brief["run_id"], "timeout_sec": context.remaining(),
+                  "max_turns": maximum - used}
+        if session is not None:
+            kwargs["resume"] = session
+        result = await sdk.run_role("kernel", **kwargs)
+        if read_json(brief_path) != context.brief:
+            raise ContractError("frozen brief was changed during invocation")
+        turns = result.usage.get("num_turns")
+        valid_turns = type(turns) is int and turns >= 0
+        if valid_turns:
+            used += turns
+        attempts.append({"invocation_id": result.invocation_id, "turns_used": turns})
+        if used > maximum:
+            raise ContractError("runtime exceeded the shared turn budget")
+        if result.status != "completed" or not isinstance(result.data, dict):
+            if valid_turns:
+                result.usage["num_turns"] = used
+            return result, attempts
+        # A mismatched file is a contract failure, never erase it to force a retry.
+        if context.result_path.exists() and result.data != read_json(context.result_path):
+            raise ContractError("SDK data differs from the delivered result file")
+        try:
+            validate_model_stop(context, result.data)
+        except ContractError as exc:
+            if not valid_turns or turns == 0 or used >= maximum:
+                raise ContractError(f"premature model delivery; cannot resume within turn budget: {exc}") from exc
+            session = getattr(result, "backend_session_id", None)
+            if not session:
+                raise ContractError(f"premature model delivery; native resume session missing: {exc}") from exc
+            rejected = context.writable(context.evidence / "workflow" / "rejected-deliveries"
+                                        / f"{len(attempts):03d}.json")
+            atomic_json(rejected, {"result": result.data, "reason": str(exc),
+                                   "invocation_id": result.invocation_id, "turns_used": used})
+            context.writable(context.result_path).unlink(missing_ok=True)
+            prompt = (
+                f"Kernel 内部拒绝提前交卷：{exc}\n"
+                f"已拒结果保存在 {rejected}。原检查点和实验文件保留；共享 turns 已用 {used}/{maximum}。"
+                "不要重复写最终结果。读取候选账和当前模型态，补全 profiling/排除证据，"
+                "执行 workflow-evaluate。continue 时执行 directive 后回 E/G 优化下一热点；"
+                "stop 时恢复并复验最终 best、清场后再交付；真实缺料或故障如实报告。"
+            )
+            continue
+        if result.data != read_json(context.result_path):
+            raise ContractError("SDK data differs from the delivered result file")
+        if valid_turns:
+            result.usage["num_turns"] = used
+        return result, attempts
 
 
 async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=None, review=None, sdk=None,
@@ -38,6 +94,9 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
     owned = sdk is None
     try:
         state = begin_attempt(context, resume=resume)
+        from .config import load_config
+        kernel_config = {k: v for k, v in load_config(context).items() if k != "brief"}
+        atomic_json(context.writable(context.evidence / "workflow/effective-kernel-config.json"), kernel_config)
         # The CLI is also available to production roles with no kernel-local plan.
         progress = {k: state[k] for k in ("round", "decision", "best_round", "summary", "evidence")}
         progress["model_best_round"] = state.get("model_best_round", 0 if state["round"] >= 0 else None)
@@ -45,6 +104,7 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
             f"算子检查点：{json.dumps(progress, ensure_ascii=False)}。"
             f"从第 {state['round'] + 1} 轮开始；0 是基线。"
             f"支持命令的 Python 解释器：{sys.executable}。遵守角色说明中的 checkpoint 流程。"
+            f"Kernel 有效配置（目标以此处 judge 为准）：{json.dumps(kernel_config, ensure_ascii=False)}。"
         )
         if resume:
             checkpoint_prompt += " 本次为续跑，代码和证据已恢复。读取最近证据，使用新进程重新确认载体生效。"
@@ -60,10 +120,9 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
             # 生产入口结构性调不起子代理。32＝SDK 缺省口径（sdk_entry 域
             # 槽位同值）；真预算是会话步数（max_turns），不靠调用数设帽。
             sdk = AgentSDK(config_path=config_path, max_depth=1, max_calls=32)
-        result = await sdk.run_role(
-            "kernel", prompt=f"冻结输入文件：{brief_path}\nrun_root：{context.run_root}\n{checkpoint_prompt}\n{frozen}",
-            workspace=context.workspace, run_dir=run_dir, run_id=context.brief["run_id"],
-            timeout_sec=context.remaining(), max_turns=context.brief["process"]["budget"]["max_turns"],
+        result, invocations = await _run_model_loop(
+            sdk, context, brief_path, run_dir,
+            f"冻结输入文件：{brief_path}\nrun_root：{context.run_root}\n{checkpoint_prompt}\n{frozen}",
         )
     finally:
         try:
@@ -92,17 +151,20 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
             turns_used = result.usage.get("num_turns")
             if type(turns_used) is not int or turns_used < 0:
                 turns_used = max_turns
-            exhausted = negative_result(
+            # Host-observed SDK interruption is not a normal workflow stop.
+            exhausted = result_object(
                 context, status="exhausted",
                 detail=f"轮数耗尽（max_turns={max_turns}）前未交付任何结构化结果——host 侧兜底落账",
-                turns_used=turns_used, runtime="launcher:max_turns_exhausted",
+                proposals=[], turns_used=turns_used, runtime="launcher:max_turns_exhausted",
                 budget_exhausted=True,
             )
+            atomic_json(context.writable(context.result_path), exhausted)
             atomic_json(context.evidence / "invocation_receipt.json", {
                 "attempt_id": _attempt_id(context), "result_sha256": digest(exhausted),
                 "domain_status": exhausted["status"],
                 "invocation_id": result.invocation_id, "turns_used": turns_used,
                 "sdk_status": result.status, "delivery_check": inspect_output(context, exhausted),
+                "invocations": invocations,
                 "reported_turns_used": exhausted["provenance"]["timing"]["turns_used"],
                 "independent_review": None,
                 "framework_accepted": False,
@@ -140,6 +202,7 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
         "domain_status": result.data["status"],
         "invocation_id": result.invocation_id, "turns_used": turns,
         "sdk_status": result.status, "delivery_check": check,
+        "invocations": invocations,
         "reported_turns_used": result.data["provenance"]["timing"]["turns_used"],
         "independent_review": review_result,
         "framework_accepted": False,

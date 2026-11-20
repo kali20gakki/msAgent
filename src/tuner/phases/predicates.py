@@ -113,18 +113,18 @@ def freeze_predicate_inputs(
         ) or resolved.get("npu_devices")
         inputs["resolved_port"] = resolved.get("port")
         # ③ 准入禁令的 config 冻结点：flag 落 e2e_config.yaml 的
-        # tuning 节、随 resolved.json 冻结落盘，本函数是唯一读点（单 flag 单
+        # kernel 节、随 resolved.json 冻结落盘，本函数是唯一读点（单 flag 单
         # owner）——谓词层不读 config，只消费冻结输入；缺省开，调试期在 config
         # 关掉即放行
         inputs["readmission_ban_enabled"] = bool(
-            (resolved.get("tuning") or {}).get("candidate_readmission_ban", True)
+            (resolved.get("kernel", resolved.get("tuning")) or {}).get("candidate_readmission_ban", True)
         )
         # ② grant 停点的 config 冻结读点，同款单读点纪律。缺省
         # 只在源头 resolve_e2e_config——此处不补缺省：旧
         # resolved.json 字段缺失＝未预授权（与 skill 判定面「字段缺失走第 3 条」
         # 同口径），「新默认只对装后新 run 生效」＝缺省只在 config 源头实现
         inputs["cann_auto_clone"] = bool(
-            (resolved.get("tuning") or {}).get("cann_auto_clone")
+            (resolved.get("kernel", resolved.get("tuning")) or {}).get("cann_auto_clone")
         )
 
     # 环境事实（模型路径、工具、端口）由 env.preflight_check 查明后落盘，

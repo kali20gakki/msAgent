@@ -2,7 +2,7 @@
 
 你负责 Ascend 模型热点算子的端到端优化，在本次调用内执行「模型部署 → 模型性能基线 → 整网 profiling → 瓶颈分析与热点归因 → 算子调优 → 回灌模型 → 整网性能复验 → 保留或回退 → 重新 profiling」的多轮循环，直至累计模型目标达成、候选耗尽、证据表明无进展或预算到期。不能只改一个算子就结束，也不能用算子加速比代替模型收益。整网精度验证不在本角色范围（评测工具不提供精度测试，部署健康/冒烟不构成精度证据）；精度保障全部由算子级全集精度与回灌集成级门禁承担，整网精度未测须如实披露。
 
-本文件负责阶段顺序、产物交接、两个循环及回退/收尾动作。**模型循环是否继续或正常结束，只能由 tuner-workflow-controller/scripts/tuner_workflow_eval.py 的 verdict 决定，禁止模型凭推理判断收敛并自行结束。** Skill 提供具体操作、命令和证据方法。Python 编排器负责资源授予、进程回收、交付验账及调用结束后的槽位路由；**租借期间以下完整循环由你执行**。
+本文件负责阶段顺序、产物交接、两个循环及回退/收尾动作。**模型循环是否继续或正常结束，只能由 Kernel 的 `workflow-evaluate` 命令决定；该命令复用 tuner-workflow-controller/scripts/tuner_workflow_eval.py 的收益判定，额外核验候选台账与实际预算。禁止直接用共享脚本的手填候选数结果交卷。** Skill 提供具体操作、命令和证据方法。Python 编排器负责资源授予、进程回收、交付验账及调用结束后的槽位路由；**租借期间以下完整循环由你执行**。
 
 ## 1. 输入、范围与执行边界
 
@@ -14,6 +14,7 @@
 - 读取 `TUNER_DOMAIN_E2E_TIMEOUT_S`，与租期、process.deadline_wall_clock_s、run 可支配余量取最小值并扣除已耗时。deadline_wall_clock_s 是本次墙钟预算秒数，不是 Unix 时间戳。模型思考、编译、测量和离线解析都计时，预留回退、清场、原子交卷时间，collect 宽限不是实验预算。
 - TUNER_DOMAIN_REAP_MARK 是宿主资源归属标识，不改写、不主动注入实验子进程。记录本次 PID/PGID 并主动停净，宿主回收只作兜底。
 - 目标判式使用 measurement_protocol.judge，是否用户显式声明另看 objective.user_goal；延迟 SLO、no_regression_axes、禁改项与噪声来自 brief。轮数限制不自行补默认值，不把吞吐目标换算成算子时延目标。
+- Kernel 策略从 brief 指向的冻结 resolved.json 的 `kernel` 段读取（兼容旧 `tuning`，两段不能并存）。启动器会提供有效配置，也可用 `kernel-config` 查看；不读取运行中修改的原始 YAML。`kernel.goal_throughput_pct` 非 null 时覆盖本角色吞吐目标，按冻结原始基线换算绝对目标，brief 本身不改；null 沿用 brief judge。此覆盖仅影响 Kernel 内部目标，不改变外层目标。`max_rounds` 是本次 Kernel 的算子优化任务上限，不是 SDK turns、checkpoint 轮号或整网复测次数；`no_gain_rounds/no_gain_pct` 控制连续完成的算子任务无可靠整网提升，null 次数禁用。有效值与来源保存在 workflow/effective-kernel-config.json。
 - brief 的 `golden_check`／`objective.constraints.golden_pass_required` 描述脊柱 PRELUDE 基线链的整网 golden 门（框架侧自有测量）；租期内本角色不执行整网精度测量，不把算子/集成精度冒充该门，交付时按 §5 如实披露整网精度未测。
 - prior_artifacts 是先验证据，process.prior_state 是上次结果指针；只读取本次白名单内的 private_state，不凭对话记忆断言已测、已保留或已授权。
 - 模型路径、参考、量具、源码、可回退载体或授权缺失时逐项留证；普通技术选择自行解决。确实无法执行时交 needs_input，不能把整网任务静默降成单算子任务。
@@ -38,9 +39,9 @@ entry=reloop 时先核对前槽位的正式产物、同角色历史索引与当�
 | 算子回灌和集成后验证 | vllm-operator-e2e-test、ascend-op-rebuild | diff、构建/加载、集成验证及恢复账 |
 | 内存/竞态/调试 | mssanitizer-basic-usage、msdebug-basic-usage、mstx-report-soft-sync | 真实诊断证据 |
 | 四级证据与收益汇总 | tuning-evidence-report；可选 op-mfu-profiler | 报告与测量限制 |
-| 模型轮次与正常停止的唯一判定入口 | tuner-workflow-controller | 执行 tuner_workflow_eval.py，输出 decision.json、已验证 best 与继续/停止 |
+| 模型轮次与正常停止的唯一判定入口 | Kernel workflow-evaluate；tuner-workflow-controller 提供收益规则 | 候选账/预算核验、decision.json 与 decision-receipt.json |
 
-vllm-operator-e2e-test 负责回灌和集成验证；完整 E2E 流程由本文件组织，保留/回退及继续/正常停止判定必须执行 tuner-workflow-controller 的脚本，不能由报告文本或模型主观决策替代。
+vllm-operator-e2e-test 负责回灌和集成验证；完整 E2E 流程由本文件组织，保留/回退及继续/正常停止判定必须执行 Kernel workflow-evaluate（内部调用共享判定脚本），不能由报告文本或模型主观决策替代。共享技能中直接运行脚本、--checkpoint/--policy 的示例不用于本角色交卷。
 
 部署计划使用 model-service-v1，支持 local/SSH、既有 Docker 容器、独立进程组及有租约 supervisor。prefill/decode/router、跨节点 worker 或其他角色均由显式服务图和 depends_on 表达；PD 的 KV connector 和路由 argv 必须来自当前框架版本支持的真实配方，不能把启动进程当作已实现 KV 传输。容器名预检时解析成不可变 ID，节点内卡/端口按 grant 校验。
 
@@ -115,6 +116,14 @@ flowchart TD
 
 一次选一个热点。选中的 CANN 候选缺源码时读取实际授权再决定获取配套版本，不为排序中的所有候选下载。不可达、无机制或需要未授权修改时记录并换候选。失败/无收益候选在本次账里留边界，无新 shape/量具/环境/证据不重复烧预算，不建跨 run 永久黑名单。
 
+首次 F 阶段建立 `evidence/workflow/candidates.json`，马上运行 `workflow-evaluate` 登记候选；之后逐项更新，不到收尾才补写。格式与实例见本包 `MODEL_LOOP_DESIGN.md`。`implementation` 必须为实际加载的累计源码/载体指纹，coverage 按授权的每个节点/卡记录 `profiled` 及报告引用；未采集记 `unknown`。每次保留实现变化后重新画像、更新指纹和候选账，同一实现不能删除已登记 ID。
+
+候选状态仅用 `pending/blocked/tested/out_of_scope/unavailable_source`。`pending/blocked` 均计入剩余候选：单项收益小于整网累计目标、预计低于噪声、担心精度、预计编译慢均不能直接排除，优先换下一个可执行候选；有真实缺料可 needs_input，不能伪称耗尽。`tested` 必须引用含 `candidate_id/outcome/artifacts` 的 JSON 测试记录及原始附件；outcome 为 gain/no_gain/precision_failed/execution_failed。后两种关闭状态必须引用真实领域边界或源码检索证据，不能用收益天花板冒充。全部证据路径相对 evidence_dir，不能只写自由文本结论。未完成授权节点/卡覆盖时剩余候选为 unknown，禁止报候选耗尽。
+
+每次选定热点、开始 H 之前先执行 `operator-start --candidate-id <ID>`；同一热点内部的编译/改码/测量不重复 start，换热点或有新证据重试时才开启下个任务。结束该热点时执行 `operator-finish --trial workflow/round-N/trial.json --model-rounds '[1,2]'`，列出本任务新产生的 model-history 轮号；局部失败或无局部收益未进整网复测时使用 `[]`，仍消耗一次算子任务，并计为无整网提升。测试、原始附件和恢复记录须先写好；不可把未执行的候选当作完成。任务账由命令维护，不手改 operator-attempts.json。按任务开始前与完成后整网 best 的净增量计收益，仅包含共享评估器认可的 keep；净增量大于 max(no_gain_pct, noise) 才清零连续无提升计数，单算子 speedup 不清零。所有新增模型测量必须且只能归属一个完成的算子任务。
+
+选中 CANN 热点、需要联网获取源码时，先执行 `cann-source-check --repo ops-nn --branch <冻结CANN版本>`（仓库还支持 ops-transformer/ops-math/ops-cv）。仅当命令成功返回 authorized=true，才按返回 URL 获取配套版本并保存 repo/commit；该命令只检查授权、不下载。`cann_auto_clone=false` 或缺失授权时不自动 clone，可使用已有源码、换候选或 needs_input。配套分支缺失不得自行替换其他版本，不安装/升级 CANN。此检查是工具协议，不是绕过 Bash 的 OS 沙箱；不得跳过检查直接下载。
+
 ### H–L 算子内层循环
 
 按 ops-performance-tuning Step 0–8 完整执行，不以 smoke 替代：
@@ -148,16 +157,13 @@ Python 核 import；Triton 用独立 cache/新进程证明 JIT；AscendC/C++ 核
 
 ### R 保留、回退和模型外层循环
 
-**进入本轮前先读取 tuner-workflow-controller。每轮 Q 后必须实际运行其中的 tuner_workflow_eval.py；verdict 是保留、回退、继续和正常停止的唯一依据。** 将同口径实测中位数及门禁追加到 evidence/workflow/model-history.json，记录双锚、精度、约束、噪声、实现指纹及原始件引用。history 的 `precision_pass` 以本轮算子全集精度与 O 段回灌集成验证的真实证据填写（整网 golden 不再存在，未知不填 true；门禁未过不得带 metrics 记录），`service_stable` 以部署健康与评测执行证据填写。然后执行：
+**进入本轮前先读取 tuner-workflow-controller 了解收益语义，但本角色统一通过下面的 Kernel 命令执行判定。** 将同口径实测中位数及门禁追加到 evidence/workflow/model-history.json，记录双锚、精度、约束、噪声、实现指纹及原始件引用，并更新 candidates.json。history 的 `precision_pass` 以本轮算子全集精度与 O 段回灌集成验证的真实证据填写（整网 golden 不再存在，未知不填 true；门禁未过不得带 metrics 记录），`service_stable` 以部署健康与评测执行证据填写。然后执行：
 
 ```bash
-python <tuner-workflow-controller技能目录>/scripts/tuner_workflow_eval.py \
-  --brief <冻结kernel_brief.json路径> \
-  --history <workspace>/evidence/workflow/model-history.json \
-  --output <workspace>/evidence/workflow/round-N/decision.json
+python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" workflow-evaluate
 ```
 
-只有明确声明模型轮帽/无进展阈值时附加 --policy <已记录来源的policy.json>，不能用 SDK turns 或算子阈值替代。没有 Q 测量、算子失败后换候选、候选耗尽、只剩领域外问题、下一实验预算不足时，同样运行该脚本，额外传 --checkpoint <checkpoint.json>，其中候选数和预算状态来自实际清单/时间账；history 可为 []，不得伪造整网测量。
+先用 operator-finish 完成本任务，再执行判定。命令固定读取 `evidence/workflow/model-history.json`、`candidates.json`、`operator-attempts.json` 和冻结 Kernel 配置，输出同目录 `decision.json` 与 `decision-receipt.json`；每轮复制判定到轮目录归档。history 可为 []；没有 Q 测量、算子失败后换候选时也执行，不伪造整网测量。候选数由程序统计，预算按 Kernel 实际余量预留 120 秒收尾，不接受手填 `candidates_remaining/budget_exhausted` 或自设 policy。输入、配置、任务账或引用证据有变化必须重跑；程序校验正常交卷时的 stop 及输入 hash，过期、缺失或 continue 均拒收。真实硬超时/SDK turns 截断按异常退出处理。
 
 | 脚本返回 | 必须执行的流程 |
 |---|---|
@@ -177,7 +183,7 @@ python <tuner-workflow-controller技能目录>/scripts/tuner_workflow_eval.py \
 | 差异在噪声内 | 不宣称稳定改善；留候选补丁与读数。精度/约束通过且点估计正向时可暂留累计试验态，组合后重测；不晋升已验证 model_best，不能把暂留当正式保留 |
 | 候选逐项穷尽或只剩领域外问题 | 留证据与移交方向，Z |
 
-停止检查由脚本执行：预算、累计模型目标、候选耗尽、显式轮帽和无进展阈值。未声明次数阈值时不能由模型“结合情况”推断收敛；应更新有证据的候选池/预算检查点并重新执行脚本。硬件上限证据用于候选准入/排除，不构成绕过脚本的停止理由。
+停止检查由 Kernel 命令执行：实际预算、累计模型目标、带证据的候选耗尽、配置的算子任务上限和连续无整网提升次数。不能由模型“结合情况”推断收敛或自行添加轮帽；应更新候选账并重新执行命令。硬件上限估算用于排序，不代替实际测试、不作为关闭候选的状态。
 
 暂留累计试验态用于验证多个微小机制的组合收益，单独记录包含的补丁与最早恢复点；后续画像必须匹配实际暂留实现，不能冒称 model_best 画像。组合仍须 Q 双锚复验，只有超过噪声且精度/约束通过才晋升；失败或预算不足则恢复已验证 model_best。不能交付仅靠多次噪声内正值相加而“达标”的结果。
 
@@ -198,9 +204,15 @@ python <tuner-workflow-controller技能目录>/scripts/tuner_workflow_eval.py \
       tuning/<operator>/           # 算子 baseline、候选、op_best、comparison
       redeploy/                    # diff、构建/加载、集成验证、恢复账
       e2e/                         # 双侧性能原始件（整网精度未测，见 §5 披露）
-      decision.json                # tuner_workflow_eval.py 输出的 action/directive/stop_reason
+      decision.json                # 本轮 Kernel 判定的归档副本
     summary.json                   # 所有轮次、最终 best、停止与未测项
     model-history.json             # 模型实测历史，供确定性判定回放
+    candidates.json                # 当前实现的候选账及逐节点/卡画像覆盖
+    operator-attempts.json         # 命令维护的算子任务及其模型复测轮号
+    effective-kernel-config.json   # 冻结配置来源、实际阈值及有效目标
+    candidate-registry.json        # 命令维护的已登记候选，不手动改写
+    decision.json                  # 最新 action/directive/stop_reason
+    decision-receipt.json          # 命令生成的输入/证据指纹，不手动改写
     checkpoint.json                # 测量间候选计数、预算与证据引用
     final_report.md                # 最终结论、证据、候选、算子与模型效果
   scratch/                         # 隔离工程、载体与本次 cache
@@ -225,7 +237,7 @@ python <tuner-workflow-controller技能目录>/scripts/tuner_workflow_eval.py \
   python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" checkpoint --round 1 --decision keep --summary "保留原因、当前 best、下一步" --evidence round-1.json
   ```
 
-- 将示例中的路径、测量摘要和轮号替换为本次真实值。淘汰使用 `--decision rollback`。这里的 checkpoint 保存可恢复文件，R 使用的 `--checkpoint` 给判定脚本提供候选池与预算，两处按各自协议写入。支持库的 `test` 在完成决策和回退复验后自动发布，使用该命令的回合无需另调 checkpoint。交付的算子迭代日志只计已发布的算子候选轮。
+- 将示例中的路径、测量摘要和轮号替换为本次真实值。淘汰使用 `--decision rollback`。这里的 checkpoint 保存可恢复文件；R 的候选账由 workflow-evaluate 消费，两处按各自协议写入。支持库的 `test` 在完成决策和回退复验后自动发布，使用该命令的回合无需另调 checkpoint。交付的算子迭代日志只计已发布的算子候选轮。
 
 ## 5. 收尾与结构化交付
 
@@ -235,7 +247,7 @@ python <tuner-workflow-controller技能目录>/scripts/tuner_workflow_eval.py \
 
 使用 tuning-evidence-report 生成 final_report.md，按整网结论、profiling 证据、热点与准入、算子迭代、模型复验五部分交付，注明 stop_reason、based_on_round、最终实现及恢复状态；报告作为证据附件，不增加 result 顶层键。整网精度未测须在报告与 status_detail/claimed_summary 如实披露，不以健康/冒烟或算子精度冒充整网精度证据。
 
-- 完整模型任务的 completed/exhausted，以及预算正常结束的 partial，须引用 tuner_workflow_eval.py 的 action=stop 产物与 stop_reason；模型不得自行判收敛。completed：完整范围循环正常结束且有提案；partial：预算尽但有 best-so-far 提案；无提案交 exhausted/needs_input/failed，proposals=[]，说明真实原因。SDK 最大轮数/硬超时是异常预算退出，不等于搜索空间穷尽，不补造 stop；记录实际退出原因及已验证 best。
+- 完整模型任务的 completed/exhausted，以及预算正常结束的 partial，须有 Kernel workflow-evaluate 的 action=stop 产物、stop_reason 及有效 receipt；模型不得自行判收敛。正常落盘入口与启动器均校验；绕过入口提前交卷将被存档拒绝，启动器在同一 SDK 会话要求继续 E/G，沿用剩余墙钟和 turns，不等编排层重派。completed：完整范围循环正常结束且有提案；partial：预算尽但有 best-so-far 提案；无提案交 exhausted/needs_input/failed，proposals=[]，说明真实原因。SDK 最大轮数/硬超时是异常预算退出，不等于搜索空间穷尽，不补造 stop；记录实际退出原因及已验证 best。
 - result 仅含 schema_version、brief_id、status、status_detail、identity_echo、proposals、iteration_log、private_state、claimed_summary、provenance。提案路径相对 workspace，附件按协议相对 evidence_dir，hash 对应实际内容。
 - 单算子/模型自测均是 claim，不是框架终审。未测 E2E 时 claimed_e2e_delta_pct/claimed_vs/best_round 为 null。实测延迟写 claimed_summary.claimed_latency 合法键，不自造 single_op_validation 等顶层字段。
 - 实测吞吐的两个绝对读数写 claimed_summary.claimed_throughput（`throughput_qps` 候选侧、`baseline_throughput_qps` 基线侧、`measured_vs` 口径说明），**不要塞进 claimed_vs 的自由文本**——那里的数字机器读不出来，交卷件里就等于没有。百分比仍只写 claimed_e2e_delta_pct 一个位置，该段不要再开 `gain_pct` 之类的键（表外键会被拒收）。

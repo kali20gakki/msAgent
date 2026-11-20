@@ -535,7 +535,7 @@ def _health_timeout(context: PlanContext) -> float:
     """出：服务就绪等待窗口（秒）。窗口按体量可配＋自校准。
 
     优先级：run 级参数 ``health_timeout_sec``（既有路径，保留）> 配置
-    ``resolved["tuning"]["health_timeout_sec"]``（数即返回；``None``/缺省走
+    ``resolved["kernel"]["health_timeout_sec"]``（兼容旧 tuning；数即返回，``None``/缺省走
     自校准）> 自校准 > 缺省 900。
 
     自校准＝成功的 ``service.start`` 行里最长一次的执行耗时（任务内含
@@ -550,13 +550,14 @@ def _health_timeout(context: PlanContext) -> float:
     override = context.params.get("health_timeout_sec")
     if isinstance(override, (int, float)) and not isinstance(override, bool) and override > 0:
         return float(override)
-    tuning = ((context.resolved or {}).get("tuning") or {}).get("health_timeout_sec")
+    kernel_options = context.resolved.get("kernel", context.resolved.get("tuning")) or {}
+    configured_timeout = kernel_options.get("health_timeout_sec")
     if (
-        isinstance(tuning, (int, float))
-        and not isinstance(tuning, bool)
-        and tuning > 0
+        isinstance(configured_timeout, (int, float))
+        and not isinstance(configured_timeout, bool)
+        and configured_timeout > 0
     ):
-        return float(tuning)
+        return float(configured_timeout)
     observed = 0.0
     for row in context.store.tasks_by_state("succeeded"):
         if row.get("kind") != "service.start":

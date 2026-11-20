@@ -55,3 +55,11 @@ deployment:
       depends_on: [prefill, decode]
       readiness: {kind: http, url: 'http://127.0.0.1:8200/health'}
   endpoint: {service: router, host: compute-a, port: 8200, model: example-model}
+
+# Kernel 内部优化策略，其他 role 不据此决定自己的循环。
+kernel:
+  max_rounds: null
+  goal_throughput_pct: null
+  no_gain_rounds: 3
+  no_gain_pct: 2.0
+  cann_auto_clone: true

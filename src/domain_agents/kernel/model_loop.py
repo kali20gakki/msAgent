@@ -1,0 +1,283 @@
+"""Kernel-local candidate accounting and verified model-loop termination."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import runpy
+from functools import lru_cache
+from pathlib import Path
+
+from .context import contained, digest
+from .contracts import ContractError, atomic_json, read_json
+from .config import load_config
+
+RESERVE_SECONDS = 120
+NORMAL_STATUSES = {"completed", "partial", "exhausted"}
+OPEN_STATUSES = {"pending", "blocked"}
+CLOSED_STATUSES = {"tested", "out_of_scope", "unavailable_source"}
+OUTCOMES = {"gain", "no_gain", "precision_failed", "execution_failed"}
+EVALUATOR = (Path(__file__).resolve().parents[1] / "common/skills/tuner/"
+             "tuner-workflow-controller/scripts/tuner_workflow_eval.py")
+
+
+def _directory(context):
+    return context.writable(context.evidence / "workflow")
+
+
+def requires_model_loop(context):
+    directory = _directory(context)
+    return context.brief["resource_grant"] is not None or any(
+        (directory / name).exists() for name in ("candidates.json", "model-history.json"))
+
+
+def _text(value, field):
+    if not isinstance(value, str) or not value.strip():
+        raise ContractError(f"model loop requires nonempty {field}")
+    return value
+
+
+def _evidence(context, refs, fingerprints):
+    if not isinstance(refs, list) or not refs:
+        raise ContractError("model loop requires nonempty evidence references")
+    paths = []
+    for ref in refs:
+        _text(ref, "evidence path")
+        if Path(ref).is_absolute() or ".." in ref.replace("\\", "/").split("/"):
+            raise ContractError("model loop evidence must be relative to evidence_dir")
+        path = contained(context.evidence, ref)
+        if not path.is_file() or not path.stat().st_size:
+            raise ContractError(f"model loop evidence missing or empty: {ref}")
+        fingerprints[path.relative_to(context.evidence).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+        paths.append(path)
+    return paths
+
+
+def _candidates(context, ledger, fingerprints):
+    if ledger.get("schema_version") != 1:
+        raise ContractError("model loop candidate schema_version must be 1")
+    _text(ledger.get("implementation"), "implementation fingerprint")
+    coverage = ledger.get("coverage")
+    if not isinstance(coverage, list):
+        raise ContractError("model loop requires profiling coverage")
+    nodes = (context.brief["resource_grant"] or context.brief["identity"]["hardware"])["nodes"]
+    required = {(n["host"], card) for n in nodes for card in n["cards"]}
+    covered = set()
+    for entry in coverage:
+        if not isinstance(entry, dict) or entry.get("status") not in {"profiled", "unknown"}:
+            raise ContractError("invalid profiling coverage entry")
+        cards = entry.get("cards")
+        if not isinstance(entry.get("host"), str) or not isinstance(cards, list) or any(
+                type(card) is not int for card in cards):
+            raise ContractError("profiling coverage requires host and integer cards")
+        pairs = {(entry["host"], card) for card in cards}
+        if not pairs or not pairs.issubset(required):
+            raise ContractError("profiling coverage references an ungranted node/card")
+        if entry["status"] == "profiled":
+            _evidence(context, entry.get("evidence"), fingerprints)
+            covered.update(pairs)
+    candidates = ledger.get("candidates")
+    if not isinstance(candidates, list):
+        raise ContractError("model loop candidates must be an array")
+    seen, remaining = set(), 0
+    for entry in candidates:
+        if not isinstance(entry, dict):
+            raise ContractError("invalid model loop candidate")
+        candidate_id = _text(entry.get("id"), "candidate id")
+        if candidate_id in seen:
+            raise ContractError("duplicate model loop candidate id")
+        seen.add(candidate_id)
+        _text(entry.get("reason"), "candidate reason")
+        status = _text(entry.get("status"), "candidate status")
+        if status in OPEN_STATUSES:
+            remaining += 1
+        elif status in CLOSED_STATUSES:
+            paths = _evidence(context, entry.get("evidence"), fingerprints)
+            if status == "tested":
+                # A prose ceiling estimate is not a completed candidate test.
+                trials = [read_json(path) for path in paths if path.suffix == ".json"]
+                trials = [trial for trial in trials if trial.get("candidate_id") == candidate_id
+                          and isinstance(trial.get("outcome"), str) and trial["outcome"] in OUTCOMES]
+                if not trials:
+                    raise ContractError(f"tested candidate {candidate_id} requires a trial JSON")
+                for trial in trials:
+                    _evidence(context, trial.get("artifacts"), fingerprints)
+        else:
+            raise ContractError(f"invalid candidate status: {status}; use pending/blocked until evidenced")
+    # Partial PD/rank coverage is unknown, never an empty search space.
+    return remaining if required.issubset(covered) else None
+
+
+def _inputs(context):
+    directory = _directory(context)
+    ledger = read_json(directory / "candidates.json")
+    history = json.loads((directory / "model-history.json").read_text(encoding="utf-8"))
+    if not isinstance(history, list):
+        raise ContractError("model-history must be a JSON array")
+    fingerprints = {}
+    remaining = _candidates(context, ledger, fingerprints)
+    return ledger, history, remaining, fingerprints
+
+
+@lru_cache(maxsize=1)
+def _evaluator():
+    return runpy.run_path(str(EVALUATOR))["evaluate"]
+
+
+def _verdict(context, history, remaining, budget_exhausted, config, fingerprints):
+    verdict = _evaluator()(config["brief"], history, checkpoint={
+        "candidates_remaining": remaining, "budget_exhausted": budget_exhausted})
+    path = _directory(context) / "operator-attempts.json"
+    account = read_json(path) if path.exists() else {"attempts": []}
+    attempts = account.get("attempts")
+    if not isinstance(attempts, list):
+        raise ContractError("operator attempts must be an array")
+    no_gain, assigned = 0, []
+    options = config["options"]
+    threshold = max(options["no_gain_pct"], context.brief["baseline_reference"]["noise_band_pct"])
+    judge = config["judge"]
+    best = config["brief"]["baseline_reference"]["metrics"][judge["metric"]]
+    by_round = {r["round"]: r for r in history} if verdict["action"] != "blocked" else {}
+    for index, attempt in enumerate(attempts, 1):
+        if (not isinstance(attempt, dict) or type(attempt.get("attempt")) is not int
+                or attempt["attempt"] != index or not isinstance(attempt.get("candidate_id"), str)):
+            raise ContractError("operator attempts must have contiguous numbers and candidate IDs")
+        if attempt.get("state") != "completed":
+            raise ContractError("finish the running operator attempt before model delivery/evaluation")
+        trial = read_json(_evidence(context, [attempt.get("trial")], fingerprints)[0])
+        if trial.get("candidate_id") != attempt["candidate_id"] or trial.get("outcome") not in OUTCOMES:
+            raise ContractError("operator attempt trial does not match candidate/outcome")
+        _evidence(context, trial.get("artifacts"), fingerprints)
+        numbers = attempt.get("model_rounds")
+        if not isinstance(numbers, list) or any(type(n) is not int or n < 1 or n > len(history) for n in numbers):
+            raise ContractError("invalid operator attempt model_rounds")
+        assigned.extend(numbers)
+        after = best
+        if numbers and verdict["action"] != "blocked":
+            best_round = verdict["rounds"][numbers[-1] - 1]["best_round"]
+            if best_round:
+                after = by_round[best_round]["metrics"][judge["metric"]]
+        # Aggregate the retained model gain over this whole operator task.
+        # Repeated measurements and operator-only speedups do not reset the count.
+        gain = ((best - after) if judge["op"] in {"<", "<="} else (after - best)) / best * 100
+        improved = gain > threshold
+        best = after
+        no_gain = 0 if improved else no_gain + 1
+    if assigned != list(range(1, len(history) + 1)) and (
+            attempts or options["max_rounds"] is not None or options["no_gain_rounds"] is not None):
+        raise ContractError("each model measurement must belong to exactly one completed operator attempt")
+    if options["max_rounds"] is not None or options["no_gain_rounds"] is not None:
+        ledger = read_json(_directory(context) / "candidates.json")
+        accounted = {a["candidate_id"] for a in attempts}
+        if any(c["status"] == "tested" and c["id"] not in accounted for c in ledger["candidates"]):
+            raise ContractError("tested candidates require a completed operator attempt, including local failures")
+    verdict.update(operator_attempts=len(attempts), consecutive_no_gain_operators=no_gain)
+    if verdict["action"] == "continue":
+        reason = ("max_rounds" if options["max_rounds"] is not None and len(attempts) >= options["max_rounds"]
+                  else "no_gain" if options["no_gain_rounds"] is not None and no_gain >= options["no_gain_rounds"]
+                  else None)
+        if reason:
+            verdict.update(action="stop", directive="restore_best", stop_reason=reason)
+    return verdict
+
+
+def start_operator(context, candidate_id):
+    verdict = evaluate_model_loop(context)
+    if verdict["action"] != "continue":
+        raise ContractError(f"cannot start another operator: {verdict['action']} / {verdict.get('stop_reason')}")
+    ledger = read_json(_directory(context) / "candidates.json")
+    if not any(c["id"] == candidate_id and c["status"] in OPEN_STATUSES for c in ledger["candidates"]):
+        raise ContractError("operator must be a pending/blocked candidate in the current ledger")
+    path = _directory(context) / "operator-attempts.json"
+    account = read_json(path) if path.exists() else {"attempts": []}
+    entry = {"attempt": len(account["attempts"]) + 1, "candidate_id": candidate_id, "state": "running"}
+    account["attempts"].append(entry)
+    atomic_json(path, account)
+    return entry
+
+
+def finish_operator(context, trial_ref, model_rounds):
+    path = _directory(context) / "operator-attempts.json"
+    account = read_json(path)
+    if not account.get("attempts") or account["attempts"][-1]["state"] != "running":
+        raise ContractError("no running operator attempt")
+    entry = account["attempts"][-1]
+    fingerprints = {}
+    trial = read_json(_evidence(context, [trial_ref], fingerprints)[0])
+    if trial.get("candidate_id") != entry["candidate_id"] or trial.get("outcome") not in OUTCOMES:
+        raise ContractError("trial candidate/outcome does not match the running attempt")
+    _evidence(context, trial.get("artifacts"), fingerprints)
+    history = json.loads((_directory(context) / "model-history.json").read_text(encoding="utf-8"))
+    assigned = [n for a in account["attempts"][:-1] for n in a["model_rounds"]]
+    if (not isinstance(model_rounds, list) or any(type(n) is not int for n in model_rounds)
+            or assigned + model_rounds != list(range(1, len(history) + 1))):
+        raise ContractError("model_rounds must assign all new measurements exactly once in order")
+    if trial["outcome"] == "gain" and not model_rounds:
+        raise ContractError("operator gain is not a model gain; attach model measurements or report no_gain")
+    entry.update(state="completed", trial=trial_ref, model_rounds=model_rounds)
+    atomic_json(path, account)
+    return entry
+
+
+def evaluate_model_loop(context):
+    """Compute candidate count and wall-clock budget; never consume claimed totals."""
+    ledger, history, remaining, fingerprints = _inputs(context)
+    directory = _directory(context)
+    registry_path = directory / "candidate-registry.json"
+    registry = read_json(registry_path) if registry_path.exists() else {}
+    previous = set(registry.get(ledger["implementation"], []))
+    current = {entry["id"] for entry in ledger["candidates"]}
+    if not previous.issubset(current):
+        raise ContractError("model loop cannot remove previously registered candidates from the same implementation")
+    registry[ledger["implementation"]] = sorted(current)
+    atomic_json(registry_path, registry)
+    remaining_s = context.remaining(allow_expired=True)
+    budget = remaining_s <= RESERVE_SECONDS
+    config = load_config(context)
+    verdict = _verdict(context, history, remaining, budget, config, fingerprints)
+    atomic_json(directory / "effective-kernel-config.json", {k: v for k, v in config.items() if k != "brief"})
+    atomic_json(directory / "decision.json", verdict)
+    receipt = {"brief_sha256": digest(context.brief), "ledger_sha256": digest(ledger),
+               "history_sha256": digest(history), "evidence_sha256": fingerprints,
+               "config_sha256": digest(config), "attempts_sha256": _attempts_digest(context),
+               "evaluator_sha256": hashlib.sha256(EVALUATOR.read_bytes()).hexdigest(),
+               "candidates_remaining": remaining, "budget_exhausted": budget,
+               "remaining_s": remaining_s, "verdict": verdict}
+    atomic_json(directory / "decision-receipt.json", receipt)
+    return verdict
+
+
+def _attempts_digest(context):
+    path = _directory(context) / "operator-attempts.json"
+    return digest(read_json(path)) if path.exists() else None
+
+
+def validate_model_stop(context, result):
+    """Recompute the verdict before normal delivery, including negative exhausted."""
+    if result.get("status") not in NORMAL_STATUSES or not requires_model_loop(context):
+        return
+    directory = _directory(context)
+    try:
+        receipt = read_json(directory / "decision-receipt.json")
+        if type(receipt.get("budget_exhausted")) is not bool:
+            raise ContractError("model loop receipt requires a boolean budget state")
+        ledger, history, remaining, fingerprints = _inputs(context)
+        config = load_config(context)
+        verdict = _verdict(context, history, remaining, receipt.get("budget_exhausted") is True, config, fingerprints)
+        expected = {"brief_sha256": digest(context.brief), "ledger_sha256": digest(ledger),
+                    "history_sha256": digest(history), "evidence_sha256": fingerprints,
+                    "evaluator_sha256": hashlib.sha256(EVALUATOR.read_bytes()).hexdigest(),
+                    "candidates_remaining": remaining}
+        expected.update(config_sha256=digest(config), attempts_sha256=_attempts_digest(context))
+        if any(receipt.get(key) != value for key, value in expected.items()):
+            raise ContractError("model loop stop receipt is stale or inputs/evidence changed")
+        budget = context.remaining(allow_expired=True) <= RESERVE_SECONDS
+        # A receipt issued before a new deadline/resume must not claim budget stop.
+        if receipt.get("budget_exhausted") and not budget:
+            raise ContractError("model loop budget stop no longer matches the actual deadline")
+        if verdict != receipt.get("verdict") or verdict != read_json(directory / "decision.json"):
+            raise ContractError("model loop stop verdict does not match replay")
+        if verdict.get("action") != "stop":
+            raise ContractError("model loop requires continue: execute directive and return to E/G")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise ContractError(f"normal model delivery requires workflow-evaluate stop: {exc}") from exc

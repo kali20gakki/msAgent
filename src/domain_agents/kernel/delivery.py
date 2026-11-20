@@ -211,6 +211,8 @@ def deliver(context: KernelContext, plan_ref: str, label: str, *, summary: str,
             status: str = "completed", confidence: str = "low") -> dict:
     if status not in {"completed", "partial"}:
         raise ContractError("deliver requires completed/partial; use negative-result for no-proposal statuses")
+    from .model_loop import validate_model_stop
+    validate_model_stop(context, {"status": status})
     finite_number(expected_delta_pct, "expected_effect.delta_pct")
     plan = context.plan(plan_ref)
     grant = context.brief["resource_grant"]
@@ -273,6 +275,8 @@ def negative_result(context: KernelContext, *, status: str, detail: str,
         raise ContractError("negative status must be needs_input/exhausted/failed")
     if not detail.strip():
         raise ContractError("negative result requires a reason in status_detail")
+    from .model_loop import validate_model_stop
+    validate_model_stop(context, {"status": status})
     # 负结果同样交账（用户裁 11-17 的算子级面）：「我试了这些、都不行」
     # 正是 exhausted 最有价值的部分，此前这条路一个字都不交——本地账在场
     # 就汇总一份，缺席（没走支持库迭代/没迭代过）则照旧为 null。

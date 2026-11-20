@@ -28,15 +28,16 @@ sys.path.insert(
 )
 
 from resolve_e2e_config import main  # noqa: E402
+import pytest
 
 
-def _run_resolve(monkeypatch, tmp_path: Path, tuning_yaml: str, *, orchestration=False) -> dict:
+def _run_resolve(monkeypatch, tmp_path: Path, kernel_yaml: str, *, orchestration=False, expected_code=0) -> dict:
     """跑脚本主入口，出 resolved JSON 内容（warnings 字段是断言对象）。"""
     model = tmp_path / "model"
     model.mkdir(exist_ok=True)
     cfg = tmp_path / "e2e_config.yaml"
     cfg.write_text(
-        f"model_path: {model}\nnpu_devices: \"0,1\"\nport: 8123\n{tuning_yaml}",
+        f"model_path: {model}\nnpu_devices: \"0,1\"\nport: 8123\n{kernel_yaml}",
         encoding="utf-8",
     )
     out = tmp_path / "resolved.json"
@@ -45,8 +46,8 @@ def _run_resolve(monkeypatch, tmp_path: Path, tuning_yaml: str, *, orchestration
         ["resolve_e2e_config.py", "--config", str(cfg), "--output", str(out)]
         + (["--orchestration-mode"] if orchestration else []),
     )
-    assert main() == 0
-    return json.loads(out.read_text(encoding="utf-8"))
+    assert main() == expected_code
+    return json.loads(out.read_text(encoding="utf-8")) if expected_code == 0 else {}
 
 
 def test_smoke_tuning_caliber_lands_in_warnings(monkeypatch, tmp_path):
@@ -55,11 +56,11 @@ def test_smoke_tuning_caliber_lands_in_warnings(monkeypatch, tmp_path):
     修前告警只打 stderr：编排器机器派发无人读，冒烟值静默生效到收口。"""
     resolved = _run_resolve(
         monkeypatch, tmp_path,
-        "tuning:\n  max_rounds: 1\n  no_gain_rounds: 1\n",
+        "kernel:\n  max_rounds: 1\n  no_gain_rounds: 1\n",
     )
     warnings = resolved["warnings"]
-    assert any("tuning.max_rounds=1 < 3" in w for w in warnings), warnings
-    assert any("tuning.no_gain_rounds=1 < 2" in w for w in warnings), warnings
+    assert any("kernel.max_rounds=1 < 3" in w for w in warnings), warnings
+    assert any("kernel.no_gain_rounds=1 < 2" in w for w in warnings), warnings
     # 告警里带修法指向（三层解析提醒：编排器 launch 旗标要一起清）
     assert any("--max-rounds" in w for w in warnings), warnings
 
@@ -69,12 +70,12 @@ def test_production_caliber_warns_nothing_and_idempotent(monkeypatch, tmp_path):
     同进程先跑一次冒烟再跑正式，收集器不累积（main 入口清空的钉子）。"""
     smoke = _run_resolve(
         monkeypatch, tmp_path,
-        "tuning:\n  max_rounds: 1\n  no_gain_rounds: 1\n",
+        "kernel:\n  max_rounds: 1\n  no_gain_rounds: 1\n",
     )
     assert smoke["warnings"], "冒烟形态应有告警（前置）"
     production = _run_resolve(
         monkeypatch, tmp_path,
-        "tuning:\n  max_rounds: 20\n  no_gain_rounds: 3\n",
+        "kernel:\n  max_rounds: 20\n  no_gain_rounds: 3\n",
     )
     assert production["warnings"] == []
 
@@ -101,7 +102,7 @@ def test_orchestration_does_not_gate_on_role_owned_profiling(monkeypatch, tmp_pa
 
 
 def test_defaults_are_production_caliber(monkeypatch, tmp_path):
-    """不配 tuning 段 → max_rounds 缺省 None（11-06 skill 对齐：不设上限）、
+    """不配 kernel 段 → max_rounds 缺省 None（11-06 skill 对齐：不设上限）、
     no_gain_rounds 默认 3、baseline_max_age_hours 缺省 None（11-07 候裁③与
     skill 对齐：无新鲜度概念），无冒烟告警——None 不触发照妖镜（告警只照
     显式小值）。
@@ -111,30 +112,60 @@ def test_defaults_are_production_caliber(monkeypatch, tmp_path):
     11-06 用户直令「不要擅自加这种 max-rounds」、11-07 候裁③同款清案。
     """
     resolved = _run_resolve(monkeypatch, tmp_path, "")
-    assert resolved["tuning"]["max_rounds"] is None
-    assert resolved["tuning"]["no_gain_rounds"] == 3
-    assert resolved["tuning"]["baseline_max_age_hours"] is None
+    assert resolved["kernel"]["max_rounds"] is None
+    assert resolved["kernel"]["no_gain_rounds"] == 3
+    assert resolved["kernel"]["baseline_max_age_hours"] is None
     assert resolved["warnings"] == []
 
 
 def test_baseline_max_age_explicit_value_passes_through(monkeypatch, tmp_path):
     """显式正数原样透传并过校验——年龄门缺省关、要开门靠配置（11-07 候裁③）。"""
     resolved = _run_resolve(
-        monkeypatch, tmp_path, "tuning:\n  baseline_max_age_hours: 24\n"
+        monkeypatch, tmp_path, "kernel:\n  baseline_max_age_hours: 24\n"
     )
-    assert resolved["tuning"]["baseline_max_age_hours"] == 24
+    assert resolved["kernel"]["baseline_max_age_hours"] == 24
     assert resolved["warnings"] == []
 
 
 def test_explicit_null_max_rounds_passes_validation(monkeypatch, tmp_path):
-    """tuning 段显式 max_rounds: null → 不限制且过校验（None 守卫钉）。
+    """kernel 段显式 max_rounds: null → 不限制且过校验（None 守卫钉）。
 
     修前 None < 1 会 TypeError 崩（校验按数值写死）；与 skill 线
     stop_condition_eval 的 null=不限制同口径。
     """
     resolved = _run_resolve(
         monkeypatch, tmp_path,
-        "tuning:\n  max_rounds: null\n  no_gain_rounds: 2\n",
+        "kernel:\n  max_rounds: null\n  no_gain_rounds: 2\n",
     )
-    assert resolved["tuning"]["max_rounds"] is None
+    assert resolved["kernel"]["max_rounds"] is None
     assert resolved["warnings"] == []
+
+
+def test_kernel_config_values_survive_resolution(monkeypatch, tmp_path):
+    resolved = _run_resolve(monkeypatch, tmp_path,
+        "kernel:\n  max_rounds: 5\n  goal_throughput_pct: 10\n"
+        "  no_gain_rounds: 4\n  no_gain_pct: 0\n  cann_auto_clone: false\n")
+    assert "tuning" not in resolved
+    assert resolved["kernel"]["max_rounds"] == 5
+    assert resolved["kernel"]["goal_throughput_pct"] == 10
+    assert resolved["kernel"]["cann_auto_clone"] is False
+    assert resolved["value_source"]["kernel"] == "file"
+
+
+def test_legacy_tuning_is_migrated_with_warning(monkeypatch, tmp_path):
+    resolved = _run_resolve(monkeypatch, tmp_path, "tuning:\n  max_rounds: 4\n")
+    assert resolved["kernel"]["max_rounds"] == 4
+    assert "tuning" not in resolved
+    assert any("kernel" in warning and "tuning" in warning for warning in resolved["warnings"])
+
+
+def test_conflicting_sections_fail(monkeypatch, tmp_path):
+    _run_resolve(monkeypatch, tmp_path, "kernel: {}\ntuning: {}\n", expected_code=1)
+
+
+@pytest.mark.parametrize("options", ["max_rounds: true", "no_gain_rounds: 1.5",
+                                   "no_gain_pct: .nan", "goal_throughput_pct: -1",
+                                   "cann_auto_clone: 'false'"])
+def test_invalid_kernel_options_fail(monkeypatch, tmp_path, options):
+    with pytest.raises(SystemExit):
+        _run_resolve(monkeypatch, tmp_path, f"kernel:\n  {options}\n")

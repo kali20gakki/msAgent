@@ -43,7 +43,7 @@ class CheckpointTests(unittest.TestCase):
 
         async def interrupted(role, **kwargs):
             self.command("track-source", "--source-dir", "source")
-            ctx.evidence.mkdir()
+            ctx.evidence.mkdir(exist_ok=True)
             ctx.scratch.mkdir()
             for number, decision in enumerate(["baseline", "keep", "keep", "keep", "rollback"]):
                 selected = min(number, 3)
