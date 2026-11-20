@@ -65,6 +65,10 @@ roles:
 
 构造 `AgentSDK` 时只创建本地并发和生命周期状态，不登录、不连接模型，也不要求传入 API key。实际执行时才创建 `ClaudeAgentOptions(model=..., env=...)` 并调用原生 Claude SDK，由其启动 Claude Code 子进程、发起模型请求。API key 不是构造函数的必填参数。
 
+适配器使用 `ClaudeSDKClient` 显式管理连接。收到主角色成功的 `ResultMessage` 且携带有效的 `text/data_json` 最终外壳后，主动断开连接并等待 SDK 回收 CLI/MCP，不再等待消息流自然结束。子角色结果和没有结构化输出的中间轮次不会触发提前结束；失败结果、非法外壳和断开连接异常仍按失败处理。SDK 执行完成不等于领域任务成功，领域 `status` 与产物仍由调用方验收。`events.jsonl` 中的 `completion` 和 `shutdown` 事件分别记录最终外壳接收、开始断开和完成断开，可区分模型执行与运行时收尾。
+
+角色执行约定要求轮询设置有限超时、使用实际输出源作为完成条件，并在最终输出前结束或停止本次启动的后台 shell 任务。不要以后台 Bash 的存在代替任务状态管理：即使模型已经返回成功，遗留的无期限等待仍可能使 CLI 消息流不结束。
+
 按照 Hyperloom 的工作目录配置方式，将[环境变量模板](../src/domain_agents/common/agent_sdk/agent-sdk.env.example) 安装为 `work/tuner-workspace/.env`，并在本地填写：
 
 ```dotenv

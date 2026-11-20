@@ -325,7 +325,7 @@ def test_independent_bridge_keeps_parent_identity_and_limits(tmp_path):
 
 
 @pytest.mark.parametrize("termination", ["cancel", "timeout"])
-def test_native_children_are_finalized_when_parent_stream_is_interrupted(tmp_path, monkeypatch, termination):
+def test_native_children_are_finalized_when_parent_stream_is_interrupted(tmp_path, monkeypatch, termination, sdk_client_from_stream):
     async def scenario():
         root, _ = setup_graph(tmp_path)
         started, closed = asyncio.Event(), asyncio.Event()
@@ -344,7 +344,7 @@ def test_native_children_are_finalized_when_parent_stream_is_interrupted(tmp_pat
             finally:
                 closed.set()
 
-        monkeypatch.setattr(cc, "query", query)
+        monkeypatch.setattr(cc, "ClaudeSDKClient", sdk_client_from_stream(query))
         call = replace(root.call, run_dir=tmp_path / "interruption", timeout_sec=0.2 if termination == "timeout" else 5)
         async with AgentSDK(max_concurrency=1) as sdk:
             task = asyncio.create_task(sdk.run(call))
