@@ -60,7 +60,7 @@ def prepare(brief_path: Path) -> dict[str, Any]:
     if brief_path.resolve().parent != workspace:
         raise ValueError("brief must be inside workspace")
     if brief["baseline_reference"]["launch"].get("multi_node"):
-        if os.environ.get("TUNER_OPTIX_PD_NATIVE") == "1":
+        if os.environ.get("TUNER_OPTIX_PD_NATIVE", "1") == "1":
             from domain_agents.optix.pd_inputs import prepare_inputs
 
             return prepare_inputs(brief)

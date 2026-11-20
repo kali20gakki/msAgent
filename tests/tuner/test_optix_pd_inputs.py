@@ -25,7 +25,7 @@ def test_prepared_inputs_preserve_frozen_workload_and_constraints(tmp_path, monk
     assert result["nodes"] == [{"role": "prefill"}]
 
 
-def test_prepare_dispatches_to_native_pd_only_when_enabled(tmp_path, monkeypatch):
+def test_prepare_dispatches_to_native_pd_by_default(tmp_path, monkeypatch):
     from domain_agents.optix import prepare
 
     brief = {
@@ -36,7 +36,7 @@ def test_prepare_dispatches_to_native_pd_only_when_enabled(tmp_path, monkeypatch
     path = tmp_path / "handoff_brief.json"
     path.write_text(json.dumps(brief), encoding="utf-8")
     monkeypatch.setattr(prepare, "validate_domain_brief", lambda *args, **kwargs: [])
-    monkeypatch.setenv("TUNER_OPTIX_PD_NATIVE", "1")
+    monkeypatch.delenv("TUNER_OPTIX_PD_NATIVE", raising=False)
     monkeypatch.setattr(pd_inputs, "prepare_inputs", lambda _: {"mode": "optix_agent_pd_inputs"})
     assert prepare.prepare(path)["mode"] == "optix_agent_pd_inputs"
 

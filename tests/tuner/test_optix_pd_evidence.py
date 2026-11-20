@@ -9,6 +9,23 @@ from tests.tuner.test_optix_benchmark_spec import _input, _make
 from domain_agents.optix.pd_evidence import extract_measured_changes, extract_verified_gain
 
 
+def test_export_classifier_can_import_its_sibling_helper(tmp_path, monkeypatch):
+    from domain_agents.optix.pd_evidence import _is_optix_optimization_trial
+
+    scripts = tmp_path / ".agents/skills/optix-assistant/scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "optix_assistant_common.py").write_text("MARKER = 17\n", encoding="utf-8")
+    (scripts / "export_best_config.py").write_text(
+        "from optix_assistant_common import MARKER\n"
+        "def _candidate_trial_types(path): return MARKER\n"
+        "def _is_optimization_trial(trial, types, path): return types == 17\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "candidates.round-1.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("MSMODELING_ROOT", str(tmp_path))
+    assert _is_optix_optimization_trial(tmp_path, "results.round-1.json", {})
+
+
 def test_change_report_requires_matching_measured_benchmark(tmp_path, monkeypatch):
     before = {
         "reference": "baseline.json",

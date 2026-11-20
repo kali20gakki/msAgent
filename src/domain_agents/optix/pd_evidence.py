@@ -9,6 +9,7 @@ import hashlib
 import re
 import os
 import importlib.util
+import sys
 import tomllib
 from statistics import median
 
@@ -20,7 +21,13 @@ def _is_optix_optimization_trial(root, filename, trial):
     if spec is None or spec.loader is None:
         raise ValueError("OptiX export classifier is unavailable")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # The Skill is a standalone script and imports optix_assistant_common from
+    # its sibling directory, which is not necessarily on the SDK process path.
+    sys.path.insert(0, str(script.parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(script.parent))
     candidates = root / filename.replace("results.round-", "candidates.round-", 1)
     if not candidates.is_file():
         raise ValueError("independent trial has no candidate archive")
