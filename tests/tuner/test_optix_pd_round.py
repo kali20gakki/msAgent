@@ -1,0 +1,128 @@
+import json
+import time
+
+import pytest
+
+from domain_agents.optix import pd_round
+
+
+def setup_round(tmp_path, monkeypatch, script):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    run_dir = workspace / "run"
+    run_dir.mkdir()
+    brief = workspace / "brief.json"
+    brief.write_text(
+        json.dumps(
+            {
+                "domain": "hyperparam",
+                "process": {"workspace_dir": str(workspace)},
+                "resource_grant": {"nodes": [], "service_ports": {}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    folder = tmp_path / "modeling" / ".agents" / "skills" / "optix-assistant" / "scripts"
+    folder.mkdir(parents=True)
+    (folder / "run_pd_round.py").write_text(script, encoding="utf-8")
+    monkeypatch.setenv("MSMODELING_ROOT", str(tmp_path / "modeling"))
+    monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", str(time.time() + 3600))
+    monkeypatch.setattr(pd_round, "validate_domain_brief", lambda *args, **kwargs: [])
+    monkeypatch.setattr(pd_round, "load_pd_baseline", lambda *args: {"mechanism": "pd_disaggregated"})
+    return brief, run_dir
+
+
+def test_real_optix_launch_is_replaced_with_lease_guard(tmp_path, monkeypatch):
+    script = """def execute_round(root, number, attempt, purpose, prepare_only, runner):
+    runner(['python', '-m', 'optix', '-e', 'vllm_pd', '-b', 'ais_bench', '-c', str(root / 'round.toml')], check=True)
+    return 'execution.json'
+"""
+    brief, run_dir = setup_round(tmp_path, monkeypatch, script)
+    (run_dir / "round.toml").write_text("", encoding="utf-8")
+    monkeypatch.setattr(pd_round, "prepare_benchmark", lambda _: {})
+    monkeypatch.setattr(pd_round, "validate_benchmark_config", lambda *args: None)
+    monkeypatch.setattr(pd_round, "validate_slo_document", lambda *args: None)
+    calls = []
+    monkeypatch.setattr(pd_round.subprocess, "run", lambda args, **kwargs: calls.append((args, kwargs)))
+    assert pd_round.run_round(brief, run_dir, 1) == "execution.json"
+    command = calls[0][0]
+    assert command[:3] == ["python", "-m", "domain_agents.optix.pd_guard"]
+    assert command[3:5] == ["--grant", str(run_dir / "tuner-resource-grant.json")]
+    assert command[5] == "--grant-sha256"
+    assert len(command[6]) == 64
+    assert command[7:] == ["-e", "vllm_pd", "-b", "ais_bench", "-c", str(run_dir / "round.toml")]
+    assert not (run_dir / "tuner-pd-inflight.json").exists()
+    assert str(pd_round.Path(pd_round.__file__).resolve().parents[2]) in calls[0][1]["env"]["PYTHONPATH"]
+
+
+def test_crashed_optix_launch_leaves_marker_for_tuner_collect(tmp_path, monkeypatch):
+    from domain_agents.optix.pd_cleanup import require_native_pd_cleanup
+
+    script = """def execute_round(root, number, attempt, purpose, prepare_only, runner):
+    runner(['python', '-m', 'optix', '-e', 'vllm_pd', '-b', 'ais_bench', '-c', str(root / 'round.toml')], check=True)
+"""
+    brief, run_dir = setup_round(tmp_path, monkeypatch, script)
+    (run_dir / "round.toml").write_text("", encoding="utf-8")
+    monkeypatch.setattr(pd_round, "prepare_benchmark", lambda _: {})
+    monkeypatch.setattr(pd_round, "validate_benchmark_config", lambda *args: None)
+    monkeypatch.setattr(pd_round, "validate_slo_document", lambda *args: None)
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("controller interrupted")
+
+    monkeypatch.setattr(pd_round.subprocess, "run", crash)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        pd_round.run_round(brief, run_dir, 1)
+    with pytest.raises(ValueError, match="cleanup remains unconfirmed"):
+        require_native_pd_cleanup(brief.parent)
+
+
+def test_round_without_guarded_launch_is_rejected(tmp_path, monkeypatch):
+    script = "def execute_round(root, number, attempt, purpose, prepare_only, runner): return 'missing'\n"
+    brief, run_dir = setup_round(tmp_path, monkeypatch, script)
+    with pytest.raises(ValueError, match="did not invoke"):
+        pd_round.run_round(brief, run_dir, 1)
+    assert pd_round.run_round(brief, run_dir, 1, prepare_only=True) == "missing"
+
+
+def test_wrong_optix_interpreter_is_rejected(tmp_path, monkeypatch):
+    brief, run_dir = setup_round(tmp_path, monkeypatch, "")
+    other = tmp_path / "other-python"
+    other.write_text("", encoding="utf-8")
+    monkeypatch.setenv("OPTIX_PYTHON", str(other))
+    with pytest.raises(ValueError, match="must run with OPTIX_PYTHON"):
+        pd_round.run_round(brief, run_dir, 1)
+
+
+def test_expired_lease_rejects_before_launch(tmp_path, monkeypatch):
+    brief, run_dir = setup_round(tmp_path, monkeypatch, "")
+    monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", str(time.time() + 100))
+    with pytest.raises(ValueError, match="cleanup reserve"):
+        pd_round.run_round(brief, run_dir, 1)
+
+
+def test_benchmark_config_rejects_changed_workload(tmp_path):
+    config = tmp_path / "round.toml"
+    expected = {
+        "models": "frozen",
+        "others": "--datasets frozen --num-prompts 48",
+        "frozen_concurrency": 2,
+        "frozen_request_rate": 0,
+    }
+    config.write_text(
+        '[ais_bench.command]\nmodels="frozen"\nmode="perf"\nothers="--datasets frozen --num-prompts 48"\n',
+        encoding="utf-8",
+    )
+    pd_round.validate_benchmark_config(config, expected)
+    config.write_text(config.read_text().replace("48", "10"), encoding="utf-8")
+    with pytest.raises(ValueError, match="arguments differ"):
+        pd_round.validate_benchmark_config(config, expected)
+
+
+def test_slo_converts_tuner_milliseconds_and_rejects_disabled_penalty():
+    brief = {"objective": {"constraints": {"latency_slo": {"ttft": 2000, "tpot": 50}}}}
+    config = {"ttft_slo": 2, "tpot_slo": 0.05, "ttft_penalty": 1, "tpot_penalty": 1}
+    pd_round.validate_slo_document(config, brief)
+    config["tpot_penalty"] = 0
+    with pytest.raises(ValueError, match="tpot SLO or penalty"):
+        pd_round.validate_slo_document(config, brief)

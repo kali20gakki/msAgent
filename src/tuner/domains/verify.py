@@ -125,7 +125,12 @@ def _check_delivery_discipline(
             )
         )
         return
-    if good[0].get("kind") != "config_snapshot":
+    pd_delta = (
+        good[0].get("kind") == "pd_parameter_delta"
+        and brief.get("domain") == "hyperparam"
+        and (((brief.get("baseline_reference") or {}).get("launch") or {}).get("multi_node") or {}).get("mechanism") == "pd_disaggregated"
+    )
+    if good[0].get("kind") != "config_snapshot" and not pd_delta:
         errors.append(
             FieldError(
                 _RESULT_PATH,

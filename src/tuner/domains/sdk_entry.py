@@ -249,6 +249,9 @@ def main(argv: list[str] | None = None) -> int:
             from domain_agents.common.model_service.manager import cleanup_workspace
 
             cleanup_workspace(workspace)
+            from domain_agents.optix.pd_cleanup import require_native_pd_cleanup
+
+            require_native_pd_cleanup(workspace)
 
     if result.status != "completed" or result.data is None:
         summary = json.dumps(

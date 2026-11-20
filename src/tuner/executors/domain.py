@@ -943,7 +943,12 @@ def _cleanup_model_services(brief, run_dir):
     from domain_agents.common.model_service.manager import cleanup_workspace
     try:
         workspace = Path(brief["process"]["workspace_dir"])
-        cleanup_workspace(workspace if workspace.is_absolute() else Path(run_dir) / workspace)
+        workspace = workspace if workspace.is_absolute() else Path(run_dir) / workspace
+        cleanup_workspace(workspace)
+        if brief.get("domain") == "hyperparam":
+            from domain_agents.optix.pd_cleanup import require_native_pd_cleanup
+
+            require_native_pd_cleanup(workspace)
     except (OSError, ValueError) as exc:
         return failed(f"{brief['domain']} 多目标服务未全部确认停止：{exc}", ERROR_ENVIRONMENT)
     return None
