@@ -87,7 +87,11 @@ class NativeAgents:
                 ". Independent role jobs use mcp__" + state.application_server
                 + "__delegate with role_id and prompt: " + json.dumps(independent, ensure_ascii=False)
             )
-        text += ". Supply the task and necessary evidence, wait for the actual report, and preserve its domain data. "
+        text += (
+            ". Supply the task and necessary evidence, wait for the actual report, and preserve its "
+            "domain data. Spawn children fresh in the foreground: never pass run_in_background or "
+            "resume in the Agent request — the runtime rejects background or resumed spawns. "
+        )
         if state is not self.root:
             text += (
                 "Return your final report as a JSON object with text and data_json (a JSON-encoded domain object "

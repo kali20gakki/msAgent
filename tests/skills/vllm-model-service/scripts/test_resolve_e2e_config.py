@@ -30,7 +30,7 @@ sys.path.insert(
 from resolve_e2e_config import main  # noqa: E402
 
 
-def _run_resolve(monkeypatch, tmp_path: Path, tuning_yaml: str) -> dict:
+def _run_resolve(monkeypatch, tmp_path: Path, tuning_yaml: str, *, orchestration=False) -> dict:
     """跑脚本主入口，出 resolved JSON 内容（warnings 字段是断言对象）。"""
     model = tmp_path / "model"
     model.mkdir(exist_ok=True)
@@ -42,7 +42,8 @@ def _run_resolve(monkeypatch, tmp_path: Path, tuning_yaml: str) -> dict:
     out = tmp_path / "resolved.json"
     monkeypatch.setattr(
         sys, "argv",
-        ["resolve_e2e_config.py", "--config", str(cfg), "--output", str(out)],
+        ["resolve_e2e_config.py", "--config", str(cfg), "--output", str(out)]
+        + (["--orchestration-mode"] if orchestration else []),
     )
     assert main() == 0
     return json.loads(out.read_text(encoding="utf-8"))
@@ -89,6 +90,14 @@ def test_existing_stderr_warns_now_collected(monkeypatch, tmp_path):
     assert any("bench.perf_rounds=2 < 3" in w for w in warnings), warnings
     assert any("bench.num_prompts=32 < 64" in w for w in warnings), warnings
     assert any("profiling.window_seconds=10 < 30" in w for w in warnings), warnings
+
+
+def test_orchestration_does_not_gate_on_role_owned_profiling(monkeypatch, tmp_path):
+    resolved = _run_resolve(monkeypatch, tmp_path,
+        "profiling:\n  window_seconds: 1000\n  loads: []\n", orchestration=True)
+    assert resolved["serve_command"]
+    assert resolved["profiling"]["window_seconds"] == 1000
+    assert not any("profiling" in w for w in resolved["warnings"])
 
 
 def test_defaults_are_production_caliber(monkeypatch, tmp_path):

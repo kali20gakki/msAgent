@@ -83,6 +83,28 @@ class ServiceManager:
         self.lease_path = self.run_dir / "baseline" / "service_lease.json"
         self._health_check = health_check
 
+    @property
+    def deployment_manager(self):
+        from domain_agents.common.model_service import DeploymentManager
+        return DeploymentManager(self.run_dir / "baseline" / "deployment")
+
+    def start_deployment(self, plan, *, timeout_sec=None):
+        from tuner.state.reconcile import _pid_alive
+        from domain_agents.common.model_service import PlanError
+        pid = self.read_pid()
+        if pid is not None and _pid_alive(pid):
+            raise PlanError("legacy local service is still registered; stop it before multi-target deployment")
+        if timeout_sec is not None:
+            plan = {**plan, "health_timeout_seconds": timeout_sec}
+        result = self.deployment_manager.start(plan)
+        # Preserve BL-5's existing registration view; never place a remote PID
+        # in serve.pid (local cleanup could signal an unrelated host process).
+        self.lease_path.parent.mkdir(parents=True, exist_ok=True)
+        self.lease_path.write_text(json.dumps({"deployment": True, "session_id": result["session_id"],
+            "endpoint": plan["endpoint"], "port": plan["endpoint"]["port"],
+            "nodes": plan["nodes"], "receipts": result["receipts"]}), encoding="utf-8")
+        return result
+
     # ------------------------------------------------------------ 启动
 
     def start(
@@ -205,6 +227,11 @@ class ServiceManager:
         先发 SIGTERM 给整个进程组，等待退出；仍存活则发 SIGKILL。完成后删除 PID
         文件，避免后续误判服务仍在运行。
         """
+        registered = self.deployment_manager.read()
+        if registered and registered["state"] != "stopped":
+            self.deployment_manager.stop()
+            self._clear_pid_file()
+            return True
         pid = self.read_pid()
         if pid is None:
             return False
@@ -238,6 +265,9 @@ class ServiceManager:
 
     def is_running(self) -> bool:
         """入：无。出：PID 文件记录的进程是否仍存活。"""
+        registered = self.deployment_manager.read()
+        if registered and registered["state"] != "stopped":
+            return self.deployment_manager.status(health=True)["state"] == "ready"
         from tuner.state.reconcile import _pid_alive
 
         pid = self.read_pid()

@@ -15,6 +15,11 @@ def file_hash(path: Path) -> str:
 
 
 def validate_plan(context, plan: dict) -> None:
+    if plan.get("execution_mode") in {"multi_node_npu", "multi_node_cpu_fixture"} and plan.get("targets") is None:
+        raise ContractError("multi-node execution requires explicit target bindings")
+    if plan.get("targets") is not None:
+        from .targets import validate_targets
+        validate_targets(context, plan)
     kind = plan.get("implementation_kind")
     if kind not in {"python", "triton", "compiled"}:
         raise ContractError("implementation_kind must be python, triton or compiled")
@@ -41,10 +46,15 @@ def validate_plan(context, plan: dict) -> None:
             raise ContractError(f"measurement_protocol.{name} must be >= {minimum}")
     if kind == "compiled" and not isinstance(plan.get("build"), dict):
         raise ContractError("compiled implementation requires a build command")
-    runtime_files = require(plan, "runtime_files", list)
-    if not runtime_files or any(not isinstance(p, str) or not p for p in runtime_files) or len(set(runtime_files)) != len(runtime_files):
+    if plan.get("targets") is not None:
+        runtime_files = [p for target in plan["targets"] for p in target.get("runtime_files", [])]
+    else:
+        runtime_files = require(plan, "runtime_files", list)
+    if not runtime_files or any(not isinstance(p, str) or not p for p in runtime_files):
         raise ContractError("runtime_files must identify the actually loaded implementation")
-    for name in runtime_files:
+    if plan.get("targets") is None and len(set(runtime_files)) != len(runtime_files):
+        raise ContractError("duplicate runtime_files")
+    for name in runtime_files if plan.get("targets") is None else []:
         path = context.writable(name)
         if kind == "compiled" and path.is_relative_to(Path(plan["_source_path"])):
             raise ContractError("compiled runtime artifacts must be outside the isolated source tree")
@@ -52,7 +62,7 @@ def validate_plan(context, plan: dict) -> None:
         raise ContractError("compiled implementation requires an independent alignment command")
     if not isinstance(plan.get("effective"), dict):
         raise ContractError("an effective command must probe the loaded implementation before measurement")
-    if plan["execution_mode"] != "cpu_fixture":
+    if plan["execution_mode"] not in {"cpu_fixture", "multi_node_cpu_fixture"}:
         verdict = context.evidence_reference(require(plan, "bound_evidence", str))
         from .contracts import read_json
         bound = read_json(verdict)
@@ -72,7 +82,9 @@ def implementation(context, plan: dict, report: dict) -> dict:
     evidence = require(report, "implementation", dict)
     if evidence.get("source_files") != source_manifest(plan):
         raise ContractError("harness ran a different source fingerprint")
-    expected = {str(context.writable(p)): file_hash(context.writable(p)) for p in plan["runtime_files"]}
+    expected = plan.get("_runtime_manifest")
+    if expected is None:
+        expected = {str(context.writable(p)): file_hash(context.writable(p)) for p in plan["runtime_files"]}
     if evidence.get("loaded_files") != expected:
         raise ContractError("harness loaded_files do not match current runtime artifact fingerprints")
     if evidence.get("fallback") is not False:
@@ -146,4 +158,7 @@ def performance(context, plan: dict, report: dict, baseline: dict | None = None)
 
 
 def runtime_manifest(context, plan: dict) -> dict:
+    if plan.get("targets") is not None:
+        from .distributed import current_runtime
+        return current_runtime(context, plan)
     return {str(context.writable(p)): file_hash(context.writable(p)) for p in plan["runtime_files"]}

@@ -26,10 +26,11 @@ class ResultMessage:
     structured_output: dict | None = None
     total_cost_usd: float | None = 0.01
     num_turns: int = 3
+    parent_tool_use_id: str | None = None
 
 
 @pytest.mark.parametrize("max_depth", [0, 1])
-def test_adapter_supplies_subagent_protocol_for_business_only_prompt(tmp_path, monkeypatch, max_depth):
+def test_adapter_supplies_subagent_protocol_for_business_only_prompt(tmp_path, monkeypatch, max_depth, sdk_client_from_stream):
     import sys
 
     from domain_agents.common.agent_sdk import SubagentSpec
@@ -51,7 +52,7 @@ def test_adapter_supplies_subagent_protocol_for_business_only_prompt(tmp_path, m
         )
 
     fake = SimpleNamespace(
-        query=query,
+        ClaudeSDKClient=sdk_client_from_stream(query),
         ClaudeAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs),
         SystemMessage=SystemMessage,
         ResultMessage=ResultMessage,
@@ -92,7 +93,7 @@ def test_adapter_supplies_subagent_protocol_for_business_only_prompt(tmp_path, m
 
 
 @pytest.mark.parametrize("skill_reference", ["role-skills:workflow-guide", "workflow-guide", "read-files", None])
-def test_adapter_supplies_skill_protocol_and_matching_tool_grants(tmp_path, monkeypatch, skill_reference):
+def test_adapter_supplies_skill_protocol_and_matching_tool_grants(tmp_path, monkeypatch, skill_reference, sdk_client_from_stream):
     import sys
 
     from domain_agents.common.agent_sdk import SkillSpec
@@ -136,7 +137,7 @@ def test_adapter_supplies_skill_protocol_and_matching_tool_grants(tmp_path, monk
         yield ResultMessage(structured_output={"text": "done", "data_json": None})
 
     fake = SimpleNamespace(
-        query=query,
+        ClaudeSDKClient=sdk_client_from_stream(query),
         ClaudeAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs),
         SystemMessage=SystemMessage,
         ResultMessage=ResultMessage,
@@ -161,7 +162,7 @@ def test_adapter_supplies_skill_protocol_and_matching_tool_grants(tmp_path, monk
 
 
 @pytest.mark.parametrize("granted", [False, True])
-def test_adapter_maps_registered_application_names_without_broadening_grants(tmp_path, monkeypatch, granted):
+def test_adapter_maps_registered_application_names_without_broadening_grants(tmp_path, monkeypatch, granted, sdk_client_from_stream):
     import sys
 
     business_prompt = "调用 inspect_model 工具。"
@@ -198,7 +199,7 @@ def test_adapter_maps_registered_application_names_without_broadening_grants(tmp
         yield ResultMessage(structured_output={"text": "done", "data_json": None})
 
     fake = SimpleNamespace(
-        query=query, ClaudeAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs),
+        ClaudeSDKClient=sdk_client_from_stream(query), ClaudeAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs),
         SystemMessage=SystemMessage, ResultMessage=ResultMessage, HookMatcher=lambda **kwargs: kwargs,
         tool=lambda name, description, schema: lambda handler: SimpleNamespace(name=name, handler=handler),
         create_sdk_mcp_server=lambda **kwargs: kwargs,
@@ -257,7 +258,7 @@ def test_adapter_maps_builtin_and_external_names_with_output_protocol(tmp_path):
     assert call.system_prompt == business
 
 
-def test_adapter_normalizes_native_stream(tmp_path, monkeypatch):
+def test_adapter_normalizes_native_stream(tmp_path, monkeypatch, sdk_client_from_stream):
     # 宿主机活凭证/活模型名不得渗进断言面：本测试断的是覆盖项同步进
     # 子进程 env 的形态，启动环境里的同名键先清空
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
@@ -280,7 +281,7 @@ def test_adapter_normalizes_native_stream(tmp_path, monkeypatch):
             closed.append(True)
 
     fake = SimpleNamespace(
-        query=query,
+        ClaudeSDKClient=sdk_client_from_stream(query),
         ClaudeAgentOptions=lambda **kwargs: (
             SimpleNamespace(resume=None, **kwargs) if "resume" not in kwargs else SimpleNamespace(**kwargs)
         ),
@@ -331,14 +332,14 @@ def test_adapter_normalizes_native_stream(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("payload", ['[]', 'not JSON'])
-def test_adapter_rejects_invalid_domain_result(tmp_path, monkeypatch, payload):
+def test_adapter_rejects_invalid_domain_result(tmp_path, monkeypatch, payload, sdk_client_from_stream):
     import sys
 
     async def query(prompt, options):
         yield ResultMessage(structured_output={"text": "bad", "data_json": payload})
 
     fake = SimpleNamespace(
-        query=query,
+        ClaudeSDKClient=sdk_client_from_stream(query),
         ClaudeAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs),
         SystemMessage=SystemMessage,
         ResultMessage=ResultMessage,
@@ -366,5 +367,66 @@ def test_adapter_rejects_invalid_domain_result(tmp_path, monkeypatch, payload):
             result = await sdk.run(call)
         assert result.status == "failed"
         assert result.backend_session_id == "session-1"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("ending", ["final", "invalid", "backend_error", "disconnect_error"])
+def test_adapter_owns_shutdown_after_root_result(tmp_path, monkeypatch, sdk_client_from_stream, ending):
+    import sys
+
+    events = []
+
+    async def stream(prompt, options):
+        try:
+            # A child's result and an unstructured turn must not finish the root job.
+            yield ResultMessage(parent_tool_use_id="child-tool", structured_output={
+                "text": "child", "data_json": '{"child":true}',
+            })
+            events.append("after_child")
+            yield ResultMessage()
+            events.append("after_intermediate")
+            if ending == "backend_error":
+                yield ResultMessage(subtype="error_max_turns", is_error=True)
+            else:
+                yield ResultMessage(structured_output={
+                    "text": "root", "data_json": '[]' if ending == "invalid" else '{"answer":42}',
+                })
+            events.append("waited_for_eof")
+            await asyncio.Event().wait()
+        finally:
+            events.append("stream_closed")
+
+    BaseClient = sdk_client_from_stream(stream)
+
+    class Client(BaseClient):
+        async def __aenter__(self):
+            self.owner = asyncio.current_task()
+            return self
+
+        async def __aexit__(self, *exc):
+            assert asyncio.current_task() is self.owner
+            await super().__aexit__(*exc)
+            events.append("disconnected")
+            if ending == "disconnect_error":
+                raise RuntimeError("disconnect failed")
+
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", SimpleNamespace(
+        ClaudeSDKClient=Client, ClaudeAgentOptions=lambda **kw: SimpleNamespace(**kw),
+        SystemMessage=SystemMessage, ResultMessage=ResultMessage, HookMatcher=lambda **kw: kw,
+    ))
+    call = AgentCall(
+        "worker", BackendSpec("claude", "model"), "worker", (), (), ToolPolicy(), ToolRegistry(),
+        "run", "one", "work", tmp_path, tmp_path / "run", "approve", timeout_sec=1,
+    )
+
+    async def scenario():
+        async with AgentSDK() as sdk:
+            result = await sdk.run(call)
+        assert result.status == ("completed" if ending == "final" else "failed"), result.error
+        if ending == "final":
+            assert result.data == {"answer": 42}
+            assert result.text == "root"
+        assert events == ["after_child", "after_intermediate", "stream_closed", "disconnected"]
 
     asyncio.run(scenario())

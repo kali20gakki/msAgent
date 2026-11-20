@@ -5,13 +5,13 @@ description: 从整网 profiling 定位热点的实际调用、源码、shape �
 
 # 热点归因与调优准入
 
-消费当前模型实现的 profiling manifest、分析件、候选清单和授权源码，补齐能力映射与调用链，交给角色选择本轮一个热点。阶段顺序、继续/停止、模型保留/回退由 `kernel/agent.md` 决定。
+消费当前模型实现的 profiling 采集报告（profile-agent 子代理产物或复用画像的件）、分析件、候选清单和授权源码，补齐能力映射与调用链，交给角色选择本轮一个热点。阶段顺序、继续/停止、模型保留/回退由 `kernel/agent.md` 决定。
 
 技能通过 `role-skills:<id>` 或读取本次插件的 SKILL.md 使用，资源相对所属插件定位。cannbot 是外部 MCP，按当前真实 schema 调用；缺服务时记录覆盖缺口，不能假称检索完成。
 
 ## 1. 输入检查与候选落盘
 
-核对 manifest 对应当前 model_best 的实现指纹、负载、窗口和 rank。算子归因通常读取 `op_statistic.csv`、`kernel_details.csv`、trace；需要时读取 `api_statistic.csv`、`operator_details.csv`、`communication.json`、`communication_matrix.json`、`step_trace_time.csv`。声明 timeline_only 的负载按 model-profiling-analysis 的能力边界分析，不冒充有完整算子统计；具体候选缺实际调用数据时补采/深挖。其余缺件交回补采/解析，不用历史模型画像冒充当前热点。
+核对 manifest 对应当前 model_best 的实现指纹、负载、窗口和 rank。算子归因通常读取 `op_statistic.csv`、`kernel_details.csv`、trace；需要时读取 `api_statistic.csv`、`operator_details.csv`、`communication.json`、`communication_matrix.json`、`step_trace_time.csv`。只有时间线级数据（timeline_only/缺算子统计）的负载按采集报告声明的能力边界分析，不冒充有完整算子统计；具体候选缺实际调用数据时补采/深挖。其余缺件交回补采/解析，不用历史模型画像冒充当前热点。
 
 `op_statistic` 可能仅含 AI Core 计算，不含通信；结合 kernel_details 的 COMMUNICATION 行和通信分析交叉核对。分别说明计算/通信/搬运/Host 时间、时间单位、占比分母、聚合方法和重叠，不能把各 rank 累加耗时直接当整网关键路径时间。
 
@@ -42,6 +42,10 @@ description: 从整网 profiling 定位热点的实际调用、源码、shape �
 搬运浪费按三条路径映射：调用方消除/缓存化、GE/图融合消除、搬运 kernel 自身调优。没有源码时仍检查是否可在授权调用方实现等价替代，不将 ATen 名称直接等同于不可优化。
 
 ## 3. 源码与加载链闭合
+
+多机从画像中的 host/rank/服务实例回溯到 handoff 节点，建立目标清单：host、不可变容器 ID、rank/角色、目标解释器、包版本、模块实际路径、源码树及文件 hash、当前加载载体。每个目标内执行 import/find_spec、pip metadata、源码和运行中 worker 加载检查，控制端当前解释器的路径只代表控制端。可用 Kernel `inspect-targets --allow-execution` 收集逐目标 discovery_modules/discovery_packages/source_files；模块发现只证明解析路径，实际加载仍以 effective/模型 worker 证据为准。
+
+相同热点可能在不同节点走不同后端、wrapper、通信分支或版本；按实际实现分组列出差异及受影响目标，不能把一个 rank 的调用链推广至全体。将可编辑授权源码复制到控制端隔离候选树，保留目标到源码/载体的映射；缺失连接、容器、源码或不可回退安装体时明确记录缺口，不能由 topology 自动猜测。通信算子必须覆盖参与 rank 的真实 shape、通信域与边界条件；普通本地算子可选一个授权节点做初步调优，最终回灌仍须全目标加载和集成验证。
 
 从实际服务解释器的模块位置、版本和 editable location 出发，使用 `rg` 搜索授权源码；历史行号仅作线索。按以下来源检查，未查到不能默认归属 CANN：
 

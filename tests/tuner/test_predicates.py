@@ -178,7 +178,7 @@ def test_baseline_requires_three_perf_rounds():
     two = decide_next_phase(_inputs(pm.BASELINE, baseline_perf_rounds=2, **common))
     assert two is not None and two.target == pm.BLOCKED
     three = decide_next_phase(_inputs(pm.BASELINE, baseline_perf_rounds=3, **common))
-    assert three is not None and three.target == pm.PROFILE
+    assert three is not None and three.target == pm.DOMAIN_KERNEL
 
 
 def test_baseline_retries_on_preemption_then_blocks():
@@ -190,65 +190,6 @@ def test_baseline_retries_on_preemption_then_blocks():
     exhausted = decide_next_phase(_inputs(pm.BASELINE, baseline_retry_count=2, **args))
     assert exhausted is not None
     assert exhausted.blocked_reason == "BLOCKED_SERVICE_PREEMPTED"
-
-
-@pytest.mark.parametrize(
-    "window,expect_block",
-    [(20, False), (30, False), (120, False), (200, False), (301, True)],
-)
-def test_profile_window_hard_cap(window, expect_block):
-    """PR-1：窗口 30–120s 合法；>300s 一律拒绝（硬上限）。"""
-    decision = decide_next_phase(
-        _inputs(
-            pm.PROFILE,
-            profile_window_seconds=window,
-            profile_loads={"d": True, "p": True},
-            profile_loads_ok=2,
-            profile_manifest_present=True,
-            profile_code_state_matches=True,
-        )
-    )
-    assert decision is not None
-    if expect_block:
-        assert decision.blocked_reason == "BLOCKED_PROFILE_PLAN"
-        assert "硬上限" in decision.detail
-    else:
-        # 窗口不在 30–120 内时 PR-1 不过，但不是硬上限拒绝
-        assert decision.blocked_reason != "BLOCKED_PROFILE_PLAN"
-
-
-def test_profile_requires_two_loads():
-    """PR-2：≥2 类负载（decode 型 / prefill 型）。"""
-    one = decide_next_phase(
-        _inputs(
-            pm.PROFILE,
-            profile_window_seconds=60,
-            profile_loads={"decode": True},
-            profile_loads_ok=1,
-            profile_manifest_present=True,
-            profile_code_state_matches=True,
-            profile_retry_count=0,
-        )
-    )
-    assert one is not None and one.target == pm.PROFILE  # 自环重采
-    assert one.reason == pm.ExitReason.RECOLLECT
-
-
-def test_profile_code_state_must_match():
-    """PR-5：采集前代码态须与生效态一致——防对错误代码态采集。"""
-    decision = decide_next_phase(
-        _inputs(
-            pm.PROFILE,
-            profile_window_seconds=60,
-            profile_loads={"d": True, "p": True},
-            profile_loads_ok=2,
-            profile_manifest_present=True,
-            profile_code_state_matches=False,
-        )
-    )
-    assert decision is not None
-    assert decision.target == pm.BLOCKED
-    assert "PR-5" in decision.detail
 
 
 def test_kernel_agent_needs_input_blocks_with_recovery_instruction():
@@ -348,3 +289,11 @@ def test_freeze_marks_missing_products(tmp_path):
     assert inputs["intent_present"] is False
     assert inputs["baseline_present"] is False
     assert inputs["baseline_perf_rounds"] == 0
+
+
+@pytest.mark.parametrize("legacy", [{}, {"profile_window_seconds": 9999, "profile_code_state_matches": False}])
+def test_legacy_profile_checkpoint_enters_kernel_without_profile_requirements(legacy):
+    decision = decide_next_phase(_inputs(pm.PROFILE, **legacy))
+    assert decision.target == pm.DOMAIN_KERNEL
+    assert decision.reason == pm.ExitReason.PROFILE_RETIRED
+    assert decision.gate_results == {}

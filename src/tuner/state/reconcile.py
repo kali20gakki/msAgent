@@ -39,7 +39,7 @@ __all__ = ["ReconcileReport", "Reconciler"]
 # 自跑任务（无租约行）的 running 寿命上限（秒）——协调器自跑类任务正常执行
 # 秒级完成，超此窗仍在 running 即判为协调器中断遗留。宁可误判重派（幂等与
 # 熔断都在前面接住），不留不可判死的 barrier 永久 hold（005059 真机实锤形态：
-# profile.parse 无租约行、协调器被 SIGTERM、running 行结构性判死不了）
+# 无租约的长任务、协调器被 SIGTERM、running 行结构性判死不了）
 INPROCESS_TASK_TTL_SEC = 600.0
 
 # 生效态对账结论的落点。阶段判定读它（判定是纯函数不做 IO，而对账要跑 git 与算摘要）

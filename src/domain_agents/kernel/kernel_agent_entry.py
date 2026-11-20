@@ -80,9 +80,13 @@ async def kernel_cleanup(context: Any) -> None:
     """
     from tuner.executors.domain import ENV_REAP_MARK, reap_by_mark
 
-    mark = os.environ.get(ENV_REAP_MARK, "")
-    if mark:
-        reap_by_mark(mark)
+    from domain_agents.common.model_service.manager import cleanup_workspace
+    try:
+        cleanup_workspace(context.workspace)
+    finally:
+        mark = os.environ.get(ENV_REAP_MARK, "")
+        if mark:
+            reap_by_mark(mark)
 
 
 def packaged_config_path() -> Path | None:

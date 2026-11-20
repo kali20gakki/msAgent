@@ -124,3 +124,6 @@ python -c "from importlib.metadata import version; print(version('vllm_ascend'))
 - `csrc/third_party/catlass` 是 submodule，缺失时 `build_aclnn.sh` 会自动尝试 `git submodule update --init --recursive`。容器内 GitHub 可能不通，失败见 `troubleshooting.md`。该脚本还会往 `/root/.gitconfig` 写一条 `safe.directory`（无害副作用）。
 - 这些输出是正常提示不是错误：`Can't uninstall 'vllm_ascend'. No files were found to uninstall.`、`ERROR: Pipe to stdout was broken`（由 `pip show ... 接 head` 截断管道导致）。
 - 编译报错找不到编译器时补：`export C_COMPILER=gcc CXX_COMPILER=g++` 再重跑。
+# 多机执行范围
+
+本文件中的命令应在 target manifest 绑定的每个目标解释器/不可变容器和隔离源码中执行。所有目标校验候选源码 hash，分别核验 SOC、CANN、Python/torch ABI 后构建，产物保存在目标独立 runtime/或隔离安装前缀；默认逐目标编译。逐目标记录构建产物、实际 worker 加载路径/hash、集成精度和恢复材料，全体完成后才提交测量。不能仅凭 head 节点的 pip/import、产物或 maps 推断其他节点采用；失败则恢复全目标 best，未知状态阻止交付。详细目标计划见 Kernel `multi_node.md`。

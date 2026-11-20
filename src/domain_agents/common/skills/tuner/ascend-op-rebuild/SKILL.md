@@ -8,7 +8,17 @@ keywords: [ascendc, rebuild, vllm-ascend, csrc, cann, ops, compile, install, 回
 
 改完 AscendC 算子代码后，让新算子真正跑起来。**有两条完全不同的链路，先判断走哪条，再执行。**
 
-> 以下命令都假定你已经在 Ascend 容器内执行（环境变量和路径都是容器内视角）。
+> 以下命令均在已绑定的目标解释器/容器内执行（环境变量和路径都是该目标视角）。多机按下列目标清单逐一执行。
+
+## 多机目标与重编门禁
+
+消费 handoff 的 topology/nodes 和 resource_grant，建立 `target_id → host → 不可变 container_id → 服务实例/rank → 解释器 → 授权卡/运行时设备号 → 隔离源码/安装前缀` 映射。先用每个目标的解释器查 import 路径、包版本、源文件 hash、CANN/SOC/ABI；不能用控制端 `pip show` 代替远端定位。相同宿主不同容器同样视为不同目标；同路径字符串不代表共享文件。
+
+候选修改只在一份隔离源码上产生，分发前后逐文件校验 hash，记录 target manifest。Kernel 支持库 `inspect-targets` 输出定位清单，`multi_node_npu` 的 build/effective/align/accuracy/perf 会逐目标执行；build 必须使用目标工作区内的 source/runtime 或独立安装前缀，不得改全局 site-packages/OPP。默认每目标编译，跨目标复用二进制必须另有 SOC、CANN、torch_npu、Python/编译 ABI 和依赖一致的证据；不能仅因文件同名就复制 `.so`。Triton 分发相同源码、使用每目标独立 cache，分别证明 JIT key。
+
+所有目标构建和安装完成后才允许进入加载/精度/性能门禁。逐目标记录 source hash、build artifacts、实际 loaded_files、无 fallback；回灌模型还须重启受影响实例，并从实际 worker/rank 验证库路径/hash、OPP 优先级或 JIT key。stage 完成门禁是逻辑提交点，不是跨主机原子安装。任何目标失败则补偿恢复所有已触碰目标的上一个 best 源码、载体、加载环境及实例；连接断开时标记 outcome unknown，不能把 head 成功当全局成功，也不能在恢复未验证时交付。
+
+逐目标把命令、构建和安装路径、载体 hash、加载证明、集成验证、服务采用与恢复状态写入 redeploy 日志。支持库 target manifest 随 package evidence 交付；公共 files 协议仍交一份累计源码，不私自添加外层协议字段。模型服务生命周期继续调用已有部署/释放接口，本技能不实现另一套模型编排。
 
 | 改动位置 | 链路 | 编译入口 | 生效范围 |
 | --- | --- | --- | --- |
@@ -100,7 +110,7 @@ soc 值按本机芯片从映射表取，**两个粒度别搞混**：
 1. **候选准入时**：选中的 CANN ops-* 算子缺源码时，读取本次获取源码的授权，按配套版本获取；已授权不重复确认。**先读本机 CANN 版本再定分支**（`scripts/resolve_cann_version.py --remote` 可读取版本并匹配分支；禁用 master），模糊匹配时报告缺口；repo url、分支、commit 记入 `tuning_artifacts/<op>/scope.json`。获取失败时留证据，由角色决定换候选或报告阻塞。
 2. **每轮 diff 之后**：每轮 diff 后的重编译走本 skill 对应链路；vllm 链路增量重编实测约 40s。
 3. **回灌时**：改动前回显 diff 并完整落盘；编译/安装命令与输出、生效验证结果写入 `e2e_artifacts/<operator>/redeploy.log`。
-4. **交回复测前**：按 `vllm-operator-e2e-test` 核验实际加载并执行集成后的单算子精度/性能验证；随后由 `kernel/agent.md` 组织模型重启与整网复验，分别使用 `vllm-model-service`、`aisbench-model-benchmark`。两侧保持**同口径**（同 seed / 同 prompt / 同参数），服务环境差异仅限本轮明确记录的算子产物。
+4. **交回复测前**：按 `vllm-operator-e2e-test` 核验实际加载并执行集成后的单算子精度/性能验证；随后由 `kernel/agent.md` 组织模型重新部署与整网性能复验，分别使用 `ascend-llm-deployment`、`ascend-llm-eval`。两侧保持**同口径**（同 seed / 同 prompt / 同参数），服务环境差异仅限本轮明确记录的算子产物。
 5. **回退**：vllm 链路 `git checkout -- <文件>` 后重编（产物就地恢复）；CANN 隔离安装删 `--install-path` 目录即可；CANN 全局安装删 `vendors/<vendor>_<lib>` 目录并恢复 `config.ini` 备份。回退后必须复跑验证回到基线水平。
 
 ## 关键纪律

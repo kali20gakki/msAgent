@@ -1,6 +1,6 @@
 # Kernel Agent 改造方案复核与重设计
 
-版本：v0.2，2026-11-12。性质：设计与代码证据复核，未修改生产实现，未完成 SDK/NPU 验证。
+版本：v0.2，2026-11-12。性质：历史设计复核，保留用于理解设计取舍；当前运行契约以 [域代理 I/O 规约](domain_agent_io_contract.md) 和 [Kernel 输入输出约定](../kernel_agent/contract_reference.md) 为准。
 
 ## 1. 结论与适用范围
 
@@ -8,9 +8,9 @@
 
 本稿依据：
 
-- `C:/Users/huawei/Downloads/unified-agent-sdk.md`：待实现的统一 AgentCall/AgentResult 与 YAML 配置接口。
-- `C:/Users/huawei/Downloads/tuner-域代理黑盒契约-schema-1112.md`：v1.2 brief/result 与资源、验收边界。
-- 当前仓库 `tuner-orchestration` 分支代码。
+- 设计时的统一 AgentCall/AgentResult 与 YAML 配置接口草案。
+- 设计时的 v1.2 brief/result 与资源、验收边界草案。
+- 仓库内 `src/tuner` 与 `src/domain_agents/kernel` 的实现。
 
 旧稿（`kernel_agent_refactor_design.md`，v0.1「仅换后端」路线）已随 11-18 文档清理删除——它描述的 operator 角色通道已退役、其 JSON schema 是占位草案（正式 schema 见 `domain_agent_io_contract.md`）。**独立黑盒路线以本稿为准，不采用旧稿自定义的 envelope/converged/SUBMIT_RESULT 对外交付设计。**
 

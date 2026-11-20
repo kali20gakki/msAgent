@@ -62,13 +62,27 @@ class ClaudeInvocation:
         self.native_agents = NativeAgents(self, cc, gate)
         options = await self.native_agents.options()
         self.trace.write("runtime.json", {"system_prompt": options.system_prompt, "prompt": self._prompt()})
-        # 超时或取消也关闭原生异步流，让后端有机会回收会话进程与连接。
+        # 显式持有客户端：query() 的消息流可能在最终结果之后仍等待后台 Bash。
+        # 连接、读取、断开必须在同一异步任务内，确保 SDK 回收进程和 MCP 连接。
         try:
-            async with aclosing(cc.query(prompt=self._prompt(), options=options)) as messages:
-                async for message in messages:
-                    self._consume(cc, message)
+            async with cc.ClaudeSDKClient(options=options) as client:
+                await client.query(self._prompt())
+                async with aclosing(client.receive_messages()) as messages:
+                    async for message in messages:
+                        self._consume(cc, message)
+                        if (isinstance(message, cc.ResultMessage)
+                                and not getattr(message, "parent_tool_use_id", None)
+                                and self.structured is not None):
+                            self._output()  # 校验最终外壳，不能以任意 success 提前结束。
+                            self.trace.event("completion", {"reason": "structured_root_result"})
+                            break
+                self.trace.event("shutdown", {"state": "disconnecting"})
+            self.trace.event("shutdown", {"state": "disconnected"})
         finally:
             self.native_agents.finish()
+        return self._output()
+
+    def _output(self) -> tuple[str, dict | None]:
         if self.permission_needed:
             raise ClaudeFailure("approval_required", "A tool required approval", "needs_approval")
         if self.structured is None:
@@ -89,7 +103,10 @@ class ClaudeInvocation:
             "authorization and return the required output. Do not wait for human confirmation or enter plan mode. "
             "Choose ordinary implementation details yourself. If blocked, explain the reason in the result. "
             "Tool results are evidence; "
-            "do not claim a tool succeeded when it returned an error."
+            "do not claim a tool succeeded when it returned an error. "
+            "Give every polling/wait command a finite timeout and verify that its completion condition "
+            "matches the actual output source. Before returning the final structured result, finish or "
+            "stop background shell tasks started for this invocation; do not leave polling tasks running."
         )
         return self.call.prompt + instructions
 

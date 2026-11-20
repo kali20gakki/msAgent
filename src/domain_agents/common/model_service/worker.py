@@ -1,0 +1,268 @@
+"""Uploaded stdlib-only Linux service worker and lease supervisor."""
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+
+def save(path, value):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, allow_nan=False), encoding="utf-8")
+    temporary.replace(path)
+
+
+def identity(pid):
+    try:
+        # comm may contain spaces and parentheses; fields after final ')' start at state.
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        if fields[0] == "Z":
+            return None
+        return fields[19]
+    except (OSError, IndexError):
+        return None
+
+
+def group_alive(pgid):
+    for path in Path("/proc").iterdir():
+        if not path.name.isdecimal():
+            continue
+        try:
+            fields = (path / "stat").read_text().rsplit(")", 1)[1].split()
+            if fields[0] != "Z" and int(fields[2]) == pgid:
+                return True
+        except (OSError, ValueError, IndexError):
+            pass
+    return False
+
+
+def stop_group(process, grace):
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    until = time.monotonic() + grace
+    while time.monotonic() < until and group_alive(process.pid):
+        time.sleep(0.1)
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait(timeout=5)
+    return not group_alive(process.pid)
+
+
+def supervise(root, spec):
+    state = {"token": spec["token"], "supervisor_pid": os.getpid(),
+             "supervisor_start": identity(os.getpid()), "state": "starting", "deadline": spec["deadline"],
+             "hostname": socket.gethostname(), "pid_namespace": os.readlink("/proc/self/ns/pid")}
+    stopping = False
+
+    def interrupted(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    child = None
+    try:
+        # Existing stop request can arrive before the RPC obtains a start receipt.
+        if (root / "stop.json").exists() or time.monotonic() >= spec["deadline_monotonic"]:
+            state["state"] = "stopped"
+            save(root / "state.json", state)
+            return
+        with (root / "service.log").open("ab") as log:
+            child = subprocess.Popen(spec["argv"], cwd=spec.get("cwd"), env=spec["env"],
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
+        state.update(state="running", pid=child.pid, pgid=child.pid, start=identity(child.pid))
+        save(root / "state.json", state)
+        while not stopping and child.poll() is None and time.monotonic() < spec["deadline_monotonic"]:
+            if (root / "stop.json").exists():
+                command = json.loads((root / "stop.json").read_text())
+                if command.get("token") == spec["token"]:
+                    break
+            time.sleep(0.2)
+        state["returncode"] = child.poll()
+    except Exception as exc:
+        state["error"] = str(exc)
+    finally:
+        clean = True
+        if child is not None:
+            try:
+                clean = stop_group(child, min(spec.get("stop_grace", 10), 10))
+            except Exception as exc:
+                clean = False
+                state["cleanup_error"] = str(exc)
+        state["state"] = "stopped" if clean else "unknown"
+        state["ended_epoch"] = time.time()
+        save(root / "state.json", state)
+
+
+def owned_root(request):
+    root = Path(request["root"])
+    if any(p.is_symlink() for p in (root, *root.parents)):
+        raise ValueError("service workspace contains symlinks")
+    root.mkdir(parents=True, exist_ok=True)
+    marker = root / "owner.json"
+    if not marker.exists():
+        if request["action"] not in {"start", "stop"} or any(root.iterdir()):
+            raise ValueError("unowned or nonempty service directory")
+        with marker.open("x") as stream:
+            json.dump({"token": request["token"]}, stream)
+    if json.loads(marker.read_text()) != {"token": request["token"]}:
+        raise ValueError("service workspace ownership mismatch")
+    return root
+
+
+def status(root):
+    path = root / "state.json"
+    if not path.exists():
+        return {"state": "unknown", "reason": "no supervisor receipt"}
+    state = json.loads(path.read_text())
+    if state["state"] == "running":
+        supervisor = identity(state["supervisor_pid"])
+        if supervisor != state["supervisor_start"] or identity(state["pid"]) != state["start"]:
+            # Allow the supervisor to flush final state; never signal a reused PID.
+            return {**state, "state": "unknown", "reason": "supervisor/child identity no longer matches"}
+    state["log_tail"] = ""
+    if (root / "service.log").exists():
+        with (root / "service.log").open("rb") as stream:
+            stream.seek(0, 2)
+            stream.seek(max(0, stream.tell() - 16000))
+            state["log_tail"] = stream.read().decode(errors="replace")
+    return state
+
+
+def ready(spec, env):
+    kind = spec["kind"]
+    try:
+        if kind == "http":
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(spec["url"], timeout=3) as response:
+                body = response.read(1024 * 1024)
+                if response.status != 200:
+                    return False
+                if spec.get("model"):
+                    result = json.loads(body)
+                    return spec["model"] in [row.get("id") for row in result.get("data", [])]
+                return True
+        if kind == "tcp":
+            with socket.create_connection((spec["host"], spec["port"]), timeout=3):
+                return True
+        if kind == "command":
+            process = subprocess.Popen(spec["argv"], env=env, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, start_new_session=True)
+            try:
+                return process.wait(timeout=5) == 0
+            finally:
+                stop_group(process, 0)
+        return kind == "process"
+    except Exception:
+        return False
+
+
+def probe(request):
+    import importlib.metadata
+    import importlib.util
+    import shutil
+    node = request["node"]
+    versions = {}
+    for package, key in (("vllm", "vllm_version"), ("vllm-ascend", "vllm_ascend_version"),
+                         ("torch-npu", "torch_npu_version")):
+        try:
+            versions[key] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    cann = os.environ.get("ASCEND_HOME_PATH")
+    if cann:
+        versions["cann_path"] = cann
+        for relative in ("version.cfg", "version.info", "compiler/version.info"):
+            file = Path(cann) / relative
+            if file.is_file():
+                for line in file.read_text(errors="replace").splitlines():
+                    if line.lower().startswith(("version=", "version:")):
+                        versions["cann_version"] = line[8:].strip()
+                        break
+    missing = [tool for tool in node.get("tools", ["vllm", "npu-smi"] if node["cards"] else []) if shutil.which(tool) is None]
+    ports = {}
+    for value in node["ports"]:
+        with socket.socket() as sock:
+            try:
+                sock.bind(("0.0.0.0", value))
+                ports[str(value)] = True
+            except OSError:
+                ports[str(value)] = False
+    model = node.get("model_path")
+    try:
+        npu_available = importlib.util.find_spec("torch_npu") is not None
+    except (ImportError, ValueError):
+        npu_available = False
+    smi = ""
+    if shutil.which("npu-smi"):
+        try:
+            smi = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=10).stdout
+        except subprocess.SubprocessError:
+            pass
+    return {"hostname": socket.gethostname(), "python": sys.executable, "versions": versions,
+            "model_path_exists": bool(model and Path(model).is_dir()), "tools_missing": missing,
+            "ports": ports, "torch_npu_available": npu_available, "npu_smi": smi,
+            "pid_namespace": os.readlink("/proc/self/ns/pid")}
+
+
+def main(request, worker_source):
+    if sys.platform != "linux":
+        raise ValueError("model service targets require Linux process namespaces")
+    env = {**os.environ, **request.get("env", {})}
+    env.pop("TUNER_DOMAIN_REAP_MARK", None)
+    os.environ.update(env)
+    os.environ.pop("TUNER_DOMAIN_REAP_MARK", None)
+    if request["action"] == "probe":
+        return probe(request)
+    root = owned_root(request)
+    if request["action"] == "start":
+        if (root / "stop.json").exists():
+            return {"state": "stopped", "reason": "cancelled before start"}
+        lock = root / "start.lock"
+        with lock.open("x"):
+            pass
+        spec = {**request["spec"], "token": request["token"], "env": env}
+        # Compute local lease expiry from remaining duration to avoid extending
+        # resource ownership when the remote wall clock differs from controller.
+        spec["deadline"] = time.time() + max(0, request["remaining_seconds"])
+        spec["deadline_monotonic"] = time.monotonic() + max(0, request["remaining_seconds"])
+        save(root / "spec.json", spec)
+        (root / "supervisor.py").write_text(worker_source)
+        with (root / "supervisor.log").open("ab") as log:
+            subprocess.Popen([sys.executable, "-B", str(root / "supervisor.py"), "supervise", str(root)],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                             start_new_session=True, env=env)
+        until = time.monotonic() + 5
+        while not (root / "state.json").exists() and time.monotonic() < until:
+            time.sleep(0.05)
+        return status(root)
+    if request["action"] == "stop":
+        save(root / "stop.json", {"token": request["token"]})
+        if not (root / "start.lock").exists():
+            return {"state": "stopped", "reason": "cancelled before start"}
+        until = time.monotonic() + request.get("timeout", 20)
+        while time.monotonic() < until:
+            result = status(root)
+            if result["state"] == "stopped":
+                return result
+            time.sleep(0.1)
+        return status(root)
+    result = status(root)
+    if request["action"] == "health":
+        result["ready"] = result["state"] == "running" and ready(request["readiness"], env)
+    return result
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "supervise":
+    root = Path(sys.argv[2])
+    supervise(root, json.loads((root / "spec.json").read_text()))

@@ -28,6 +28,7 @@ from pathlib import Path
 from statistics import median
 from typing import Any
 
+from domain_agents.common.model_service.plan import PlanError, validate_plan
 from tuner.executors.base import (
     ERROR_CONTRACT,
     ERROR_ENVIRONMENT,
@@ -106,6 +107,13 @@ def _aisbench_args(
         # 嵌套段优先级低于顶层显式值，高于脚本默认值
         base = {**nested, **base}
     base.update({k: v for k, v in params.items() if k in base or k in _PASSTHROUGH})
+    if resolved.get("deployment") is not None:
+        endpoint = validate_plan(resolved["deployment"])["endpoint"]
+        frozen = {"host": endpoint["host"], "port": endpoint["port"], "model_name": endpoint["model"]}
+        for key, value in frozen.items():
+            if key in params and str(params[key]) != str(value):
+                raise PlanError(f"benchmark {key} differs from deployment endpoint")
+        base.update(frozen)
 
     args: list[str] = []
     for key in ("host", "port", "model_name", "model_path", "model_task"):
@@ -117,6 +125,56 @@ def _aisbench_args(
         if value is not None:
             args += [f"--{key.replace('_', '-')}", str(value)]
     return args
+
+
+def _deployment_snapshot(
+    deps: ExecutorDeps, resolved: dict[str, Any]
+) -> dict[str, Any] | None:
+    """A reachable router alone cannot prove that every compute role is ready."""
+    if resolved.get("deployment") is None:
+        return None
+    expected = validate_plan(resolved["deployment"])
+    manager = deps.service_manager().deployment_manager
+    state = manager.status(health=True)
+    if state["state"] != "ready":
+        raise PlanError("model deployment is not fully ready; see baseline/deployment/service.json")
+    actual = validate_plan(state["deployment"])
+    # Container discovery may have added an ID/image to a name-only input.
+    for old, current in zip(expected["nodes"], actual["nodes"]):
+        if old.get("container"):
+            current["container"] = {
+                k: v for k, v in current["container"].items() if k in old["container"]
+            }
+    for plan in (expected, actual):
+        plan.pop("health_timeout_seconds", None)
+        plan.pop("lease_seconds", None)
+    if actual != expected:
+        raise PlanError("benchmark recipe differs from registered deployment")
+    if manager.clock() >= state["deadline_epoch"]:
+        raise PlanError("deployment lease expired before measurement")
+    return state
+
+
+def _deployment_identity(snapshot: dict[str, Any] | None) -> dict[str, Any] | None:
+    if snapshot is None:
+        return None
+    fields = (
+        "pid", "pgid", "start", "supervisor_pid", "supervisor_start",
+        "pid_namespace", "hostname",
+    )
+    return {
+        "session_id": snapshot["session_id"],
+        "plan_sha256": snapshot["plan_sha256"],
+        "services": {
+            key: {field: row.get(field) for field in fields}
+            for key, row in snapshot["receipts"].items()
+        },
+    }
+
+
+def _measurement_receipt(work_dir: Path) -> dict[str, Any] | None:
+    path = work_dir / "deployment-before.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
 
 # 可由任务参数透传给 gen_aisbench_cmd.py 的基准参数
@@ -169,6 +227,16 @@ def _run_aisbench(
 
     work_dir.mkdir(parents=True, exist_ok=True)
     before = {p.name for p in work_dir.iterdir() if p.is_dir()}
+    for name in ("deployment-before.json", "deployment-after.json"):
+        (work_dir / name).unlink(missing_ok=True)
+
+    try:
+        benchmark_args = _aisbench_args(resolved, params, mode=mode)
+        deployment_before = _deployment_snapshot(deps, resolved)
+    except (OSError, ValueError) as exc:
+        return None, failed(f"模型测量前检查失败：{exc}", ERROR_ENVIRONMENT)
+    if deployment_before is not None:
+        (work_dir / "deployment-before.json").write_text(json.dumps(deployment_before, indent=2), encoding="utf-8")
 
     args = [
         "--mode",
@@ -176,7 +244,7 @@ def _run_aisbench(
         "--work-dir",
         str(work_dir),
         "--exec",
-        *_aisbench_args(resolved, params, mode=mode),
+        *benchmark_args,
         *extra_args,
     ]
     # AISBench 环境激活命令取自配置的 aisbench 段（动作参数显式给出时优先）。
@@ -199,6 +267,15 @@ def _run_aisbench(
             f"{mode} 模式基准执行失败：{result.error_summary()}", ERROR_SCRIPT
         )
 
+    try:
+        deployment_after = _deployment_snapshot(deps, resolved)
+        if deployment_after is not None:
+            (work_dir / "deployment-after.json").write_text(json.dumps(deployment_after, indent=2), encoding="utf-8")
+        if _deployment_identity(deployment_after) != _deployment_identity(deployment_before):
+            raise PlanError("deployment session or service processes changed during measurement")
+    except (OSError, ValueError) as exc:
+        return None, failed(f"模型测量后检查失败，读数作废：{exc}", ERROR_ENVIRONMENT)
+
     produced = _new_run_dir(work_dir, before)
     if produced is None:
         return None, failed(
@@ -206,6 +283,12 @@ def _run_aisbench(
             "——先核对 aisbench.log 与 work-dir 参数是否指到同一处，再重跑",
             ERROR_CONTRACT,
         )
+    # Preserve each measurement's full graph evidence alongside its raw output.
+    # The common work directory is reused by later repeats.
+    for name in ("deployment-before.json", "deployment-after.json"):
+        receipt = work_dir / name
+        if receipt.is_file():
+            (produced / name).write_bytes(receipt.read_bytes())
     return produced, None
 
 
@@ -273,6 +356,7 @@ def golden(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 "run_dir": str(produced),
                 "dataset": str(dataset),
                 "predictions": [str(p) for p in predictions],
+                "model_deployment": _deployment_identity(_measurement_receipt(produced)),
             },
             indent=2,
             ensure_ascii=False,
@@ -331,9 +415,12 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if isinstance(normalized, dict):
         # 会话戳始终落键（量不到写 null）：形态稳定优先——「没量到」与「没这回事」
         # 在下游是两种语义，缺键会被当成后者
-        normalized["serving_session"] = session
+        deployment = _measurement_receipt(produced)
+        normalized["serving_session"] = {"deployment_session_id": deployment["session_id"]} if deployment else session
+        if deployment:
+            normalized["model_deployment"] = _deployment_identity(deployment)
         if load_snapshot is not None:
-            normalized["host_load"] = load_snapshot
+            normalized["controller_load" if deployment else "host_load"] = load_snapshot
         output_path.write_text(
             json.dumps(normalized, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
@@ -373,7 +460,7 @@ def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "stable_sample_count": sample_count,
             "stable_confidence_ok": normalized.get("stable_confidence_ok"),
             "failed_requests": normalized.get("failed_requests"),
-            "host_load": load_snapshot,
+            "controller_load" if _measurement_receipt(work_dir) else "host_load": load_snapshot,
         },
         evidence=[{"path": rel, "fields": [THROUGHPUT_KEY, "stable_sample_count"]}],
     )
@@ -663,26 +750,31 @@ def _session_summary(
 ) -> tuple[list[dict[str, Any]], bool]:
     """入：``kept`` 入统计的轮记录。出：``(去重会话列表, 戳缺失标志)``。
 
-    会话身份＝轮件 ``serving_session`` 的 ``(pid, started_at)`` 二元组；任一轮
+    多目标会话身份为 ``deployment_session_id``，旧单机会话为
+    ``(pid, started_at)`` 二元组；任一轮
     无戳（或戳形态不全）即 ``stamps_missing``——此时重启检测量不到，由调用方
     记 null。列表按身份排序，确定性落档。
     """
-    idents: set[tuple[Any, Any]] = set()
+    idents: dict[str, dict] = {}
     stamps_missing = False
     for item in kept:
         stamp = item["data"].get("serving_session")
         if isinstance(stamp, dict):
-            ident = (stamp.get("pid"), stamp.get("started_at"))
-            if ident[0] is None or ident[1] is None:
+            if isinstance(stamp.get("deployment_session_id"), str) and stamp["deployment_session_id"]:
+                ident = {"deployment_session_id": stamp["deployment_session_id"]}
+            elif stamp.get("pid") is not None and stamp.get("started_at") is not None:
+                ident = {"pid": stamp["pid"], "started_at": stamp["started_at"]}
+            else:
+                ident = None
+            if ident is None:
                 stamps_missing = True
             else:
-                idents.add(ident)
+                idents[json.dumps(ident, sort_keys=True)] = ident
         else:
             stamps_missing = True
     # 排序键走字符串化：手写轮件的 pid/started_at 类型不受控，裸元组排序会在
     # int/str 混型上抛 TypeError
-    ordered = sorted(idents, key=lambda t: (str(t[1]), str(t[0])))
-    sessions = [{"pid": pid, "started_at": started} for pid, started in ordered]
+    sessions = sorted(idents.values(), key=lambda v: (str(v.get("deployment_session_id", v.get("started_at", ""))), str(v.get("pid", ""))))
     return sessions, stamps_missing
 
 
@@ -774,6 +866,8 @@ def _serving_session(deps: ExecutorDeps) -> dict[str, Any] | None:
         return None
     if not isinstance(data, dict):
         return None
+    if data.get("deployment") and data.get("session_id"):
+        return {"deployment_session_id": data["session_id"]}
     pid = data.get("pid")
     started = data.get("started_at")
     if (

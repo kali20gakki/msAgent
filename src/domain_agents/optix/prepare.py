@@ -1,4 +1,4 @@
-"""Prepare a single-node OptiX Agent run from a Tuner hyperparam brief."""
+"""Prepare a single-node OptiX run or a fixed-topology PD search."""
 
 from __future__ import annotations
 
@@ -59,6 +59,10 @@ def prepare(brief_path: Path) -> dict[str, Any]:
     workspace = Path(brief["process"]["workspace_dir"]).resolve()
     if brief_path.resolve().parent != workspace:
         raise ValueError("brief must be inside workspace")
+    if brief["baseline_reference"]["launch"].get("multi_node"):
+        from domain_agents.optix.pd_search import prepare_pd
+
+        return prepare_pd(brief)
     nodes = brief["resource_grant"]["nodes"]
     if len(nodes) != 1:
         raise ValueError("only single-node resource grants are supported")

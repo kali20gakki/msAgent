@@ -1,0 +1,24 @@
+{
+  "proxy": {
+    "host": "192.168.1.20",
+    "port": 8000
+  },
+  "nodes": [
+    {
+      "name": "node-a-prefill",
+      "host": "192.168.1.10",
+      "port": 8003,
+      "stage": "prefill",
+      "model": "Qwen3.5-27B",
+      "output_dir": "/tmp/vllm-profile/node-a-prefill"
+    },
+    {
+      "name": "node-b-decode",
+      "host": "192.168.1.11",
+      "port": 8003,
+      "stage": "decode",
+      "model": "Qwen3.5-27B",
+      "output_dir": "/tmp/vllm-profile/node-b-decode"
+    }
+  ]
+}

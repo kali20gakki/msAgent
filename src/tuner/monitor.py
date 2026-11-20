@@ -103,7 +103,7 @@ class KernelFlow:
 
 @dataclass
 class PreludeFacts:
-    """PRELUDE 段的交付卡数据（run 级 baseline 读数＋profiling 热点）。"""
+    """PRELUDE 段的交付卡数据（run 级 baseline 读数）。"""
 
     baseline_median: float | None = None
     noise_band_pct: float | None = None

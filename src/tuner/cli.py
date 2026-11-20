@@ -266,7 +266,7 @@ def add_tuner_parser(subparsers: Any) -> None:
 
     follow_parser = actions.add_parser(
         "follow",
-        help="Live terminal view of a run (baseline/profile/kernel agent progress)",
+        help="Live terminal view of a run (baseline/kernel agent progress)",
     )
     follow_parser.add_argument("run_dir", help="run 目录")
     follow_parser.add_argument(
@@ -834,7 +834,7 @@ def _pause(args: argparse.Namespace) -> int:
 
     入：``args`` pause 子命令参数。出：退出码（没有在跑的进程返回 1）。
 
-    tick 可为分钟到小时级（基线、采集、agent 调起都在 tick 内），停泊等的是
+    tick 可为分钟到小时级（基线、agent 调起都在 tick 内），停泊等的是
     **当前 tick 完成**——等不及的人走 ``stop``。已停的 run 不接受暂停（请求
     给的是活进程），直接 resume 续跑。
     """
@@ -1085,7 +1085,7 @@ def _follow_should_stop_observing(frame: Any, child: Any) -> bool:
 
 
 def _follow(args: argparse.Namespace) -> int:
-    """live 终端视图：同终端实时渲染 run 进度（相位/baseline 读数/profiling/
+    """live 终端视图：同终端实时渲染 run 进度（相位/baseline 读数/
     kernel agent 内环工作流/决策路由）。
 
     两种模式：``--observe-only``＝纯观察既有 run（Ctrl-C 只退观察、不碰 run）；

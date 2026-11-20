@@ -60,6 +60,7 @@ def run_command(
     log_path: Path,
     timeout_sec: float,
     env: dict[str, str] | None = None,
+    stdin_path: Path | None = None,
 ) -> dict:
     """Run argv directly, streaming merged output to log_path.
 
@@ -115,12 +116,15 @@ def run_command(
     process = None
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("wb") as log_file:
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            log_file = stack.enter_context(log_path.open("wb"))
+            command_input = stack.enter_context(Path(stdin_path).open("rb")) if stdin_path else subprocess.DEVNULL
             process = subprocess.Popen(
                 argv,
                 cwd=cwd,
                 env=env,
-                stdin=subprocess.DEVNULL,
+                stdin=command_input,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 shell=False,

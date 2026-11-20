@@ -356,7 +356,7 @@ def _preflight(context: PlanContext) -> list[Task]:
 def _baseline(context: PlanContext) -> list[Task]:
     """BASELINE：起服务 → golden → 三轮 perf → 汇总 → 基线摘要。
 
-    服务启动后不再停止：采集阶段复用同一实例，重启会使采集与基线不同口径。
+    基线完成后由角色接管资源，profiling 采集和解析由角色自行组织。
     三轮 perf 逐 tick 各派一轮，任一轮失败可独立重试。
     """
     resolved = context.resolved
@@ -494,95 +494,10 @@ def _declared_user_goal(params: dict[str, Any]) -> dict[str, Any]:
     return declared
 
 
-def _profile(context: PlanContext) -> list[Task]:
-    """PROFILE / DOMAIN_KERNEL：清理旧数据 → 计划 → 逐负载采集与解析 →
-    校验（首采与 KERNEL 内重测共用同一执行链；重测由该相位谓词按新鲜度
-    决定是否真的重采）。
-
-    采集与解析按负载逐个推进：两者都是长耗时动作，且解析须在采集之后，合在一个
-    tick 内会使失败难以定位。
-
-    **清理排在最前而非最后**：它删的是若干轮之前的原始数据，放在队首或队尾语义
-    相同；但放队尾永远等不到自己的 tick——校验执行完的那个 tick 门禁即全通、阶段
-    当即迁走。且单卡原始数据可达数 GB，十轮就会占满磁盘。放在采集前还有个附带
-    好处：腾出空间再采，而不是采完才发现没地方放。
-    """
-    if not context.done("profile.cleanup"):
-        return [
-            context.task(
-                "profile.cleanup",
-                {
-                    "round_no": context.round_no,
-                    "keep_rounds": context.params.get("keep_raw_rounds", 2),
-                },
-            )
-        ]
-    if not context.done("profile.plan"):
-        return [
-            context.task(
-                "profile.plan",
-                {
-                    "resolved": context.resolved,
-                    "round_no": context.round_no,
-                    "baseline_throughput": context.params.get("baseline_throughput"),
-                },
-            )
-        ]
-
-    loads = _planned_loads(context)
-    collected = context.count("profile.collect")
-    if collected < len(loads):
-        # 采集打在推理服务上：服务不在时 collect 不会报"服务未运行"，只会以
-        # 「服务返回 0」连败熔断收场（[1407] 实锤——rollback 收口释放了服务
-        # [1387]、[1382] continue 又直送 PROFILE 重采集，而本派发链原本零
-        # service 前置；服务存活事实的消费面此前只有 BASELINE 与 E2E 两处）。
-        # 先确保存活再派采集，与 OT 侧 op.baseline/op.msopprof 同款：restart
-        # 单独成 tick，成功后下 tick 重派 collect；额度耗尽不新造门禁——
-        # collect 照旧派、由 3-strike 熔断收口（本坑实弹已验熔断面正常）。
-        # cleanup/plan 在本块之前，不受服务前置影响（纯本地操作不打服务）
-        restart = _ensure_service(context)
-        if restart is not None:
-            return [restart]
-        load = loads[collected]
-        return [
-            context.task(
-                "profile.collect",
-                {
-                    "resolved": context.resolved,
-                    "round_no": context.round_no,
-                    "port": context.resolved.get("port"),
-                    "load": load,
-                    "ramp_up_sec": context.params.get("ramp_up_sec", 20),
-                },
-                resources=["service", "npu"],
-                side_effects=["profiling"],
-            )
-        ]
-
-    parsed = context.count("profile.parse")
-    if parsed < collected:
-        raw_dirs = _collected_raw_dirs(context)
-        if parsed < len(raw_dirs):
-            return [
-                context.task(
-                    "profile.parse",
-                    {
-                        "raw_dir": raw_dirs[parsed],
-                        "python": context.params.get("torch_npu_python"),
-                    },
-                    timeout_sec=int(context.params.get("parse_timeout_sec", 3600)),
-                )
-            ]
-
-    if not context.done("profile.validate"):
-        return [context.task("profile.validate", {"round_no": context.round_no})]
-    return []
-
-
 def _ensure_service(context: PlanContext) -> Task | None:
     """出：服务不活时的重启任务；已活或重启额度耗尽时为 None。
 
-    OT 的基准、采集与性能任务全打在推理服务上：服务死了它们不会报"服务未运行"，
+    模型基准与性能任务打在推理服务上：服务死了它们不会报"服务未运行"，
     只会以命令失败或产物缺失收场，真因被掩盖（BASELINE 里的注释说的正是这件事）。
     服务启停本就是控制面专属动作（见 service.py 模块头），死掉的服务由控制面自己
     拉起。重启有界：本阶段至多 ``MAX_SERVICE_STARTS`` 次，耗尽后不再规划、交门禁
@@ -715,45 +630,6 @@ def _close(context: PlanContext) -> list[Task]:
 
 
 # ---------------------------------------------------------------- 内部
-
-
-def _planned_loads(context: PlanContext) -> list[dict[str, Any]]:
-    """入：``context`` 规划上下文。出：采集计划中的负载列表；计划不可读时为空列表。
-
-    读计划文件而非重算：计划一旦落盘即为本轮采集的依据，重算可能因配置变动而与
-    已采集的部分不一致。
-    """
-    import json
-
-    path = (
-        context.store.run_dir / f"round-{context.round_no}" / "profiling" / "plan.json"
-    )
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    loads = data.get("loads") if isinstance(data, dict) else None
-    return [item for item in loads if isinstance(item, dict)] if loads else []
-
-
-def _collected_raw_dirs(context: PlanContext) -> list[str]:
-    """入：``context`` 规划上下文。出：本阶段本轮已完成采集的原始数据目录列表。
-
-    目录名由服务侧落盘时生成，无法预先推算，故从采集任务的结果指标中取回。
-    **按阶段过滤**：采集任务只使用本阶段本轮的数据，避免跨阶段的同名任务混入。
-    """
-    dirs: list[str] = []
-    for row in context.store.tasks_by_state("succeeded"):
-        if row.get("kind") != "profile.collect":
-            continue
-        if row.get("phase") != context.phase:
-            continue
-        if int(row.get("round_no") or 0) != context.round_no:
-            continue
-        raw_dir = context.store.task_metric(row["task_id"], "raw_dir")
-        if raw_dir:
-            dirs.append(str(raw_dir))
-    return dirs
 
 
 # ---------------------------------------------------------------- KERNEL 外部 agent
@@ -1022,18 +898,9 @@ def _domain_brief(
     dataset_ref = context.params.get("custom_dataset_path")
     if not isinstance(dataset_ref, str) or not dataset_ref.strip():
         dataset_ref = None
-    port = resolved.get("port")
-    try:
-        service_ports = (int(port),) if port else ()
-    except (TypeError, ValueError):
-        service_ports = ()
     # 卡号解析单源：生成器内部的解析器直用（再写一份必然漂移——
     # 「一个字段两套契约」的老病）
-    grant = dbrief.LeaseGrant(
-        cards=dbrief._cards_from_resolved(resolved),
-        service_ports=service_ports,
-        lease_window_s=int(lease_window_s),
-    )
+    grant = dbrief.lease_from_resolved(resolved, int(lease_window_s))
     return dbrief.build_domain_brief(
         dbrief.DomainBriefSources(
             run_dir=run_dir,
@@ -1176,8 +1043,6 @@ _HANDLERS = {
     pm.INIT: _init,
     pm.PREFLIGHT: _preflight,
     pm.BASELINE: _baseline,
-    pm.PROFILE: _profile,
-    # kernel 相位同走域规划器（11-19 收归域链——此前 _kernel_agent_plan 短路）
     pm.DOMAIN_KERNEL: _domain_phase,
     pm.CLOSE: _close,
     pm.DOMAIN_SERVING: _domain_phase,

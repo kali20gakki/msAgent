@@ -204,6 +204,25 @@ def compare(
         )
         return result
 
+    if "nodes" in baseline_snapshot or "nodes" in round_snapshot:
+        before_nodes, after_nodes = baseline_snapshot.get("nodes"), round_snapshot.get("nodes")
+        if not isinstance(before_nodes, dict) or not isinstance(after_nodes, dict):
+            result.unknown.append("两侧节点环境快照形态不同，逐节点可比性未经校验")
+            return result
+        if set(before_nodes) != set(after_nodes):
+            result.comparable = False
+            result.reasons.append("两侧环境快照的模型部署节点集不同")
+        for key in sorted(set(before_nodes) & set(after_nodes)):
+            before, after = before_nodes[key], after_nodes[key]
+            if (before.get("host"), before.get("cards")) != (after.get("host"), after.get("cards")):
+                result.comparable = False
+                result.reasons.append(f"{key}：主机或授权卡发生变化")
+            compared = compare(before, after, tolerance_overrides=tolerance_overrides)
+            result.comparable &= compared.comparable
+            result.reasons.extend(f"{key}：{reason}" for reason in compared.reasons)
+            result.unknown.extend(f"{key}：{reason}" for reason in compared.unknown)
+        return result
+
     overrides = {
         str(key): value for key, value in (tolerance_overrides or {}).items()
     }

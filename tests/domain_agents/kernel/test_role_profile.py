@@ -1,7 +1,6 @@
 """Role deployment checks; actual SDK loading is optional in offline environments."""
 
 import asyncio
-import ast
 import os
 import tempfile
 import unittest
@@ -14,18 +13,20 @@ ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT / "src/domain_agents/kernel/agent-sdk.yaml"
 PROMPT = ROOT / "src/domain_agents/kernel/agent.md"
 TUNER_SKILLS = {
-    "vllm-model-service", "aisbench-model-benchmark", "model-profiling-analysis",
     "hotspot-op-attribution", "vllm-operator-e2e-test", "ascend-op-rebuild",
     "tuning-evidence-report", "operator-accuracy-suite-generator",
     "tuner-workflow-controller",
     "operator-performance-suite-generator", "glue-waste-elimination", "triton-pattern-cards",
+    "vllm-model-service", "aisbench-model-benchmark",
 }
+# kernel 与脊柱共用模型服务技能；性能仍调用现有 AISBench 测量脚本。
+AISBENCH_SKILLS = set()
+# 整网 profiling 委托 profile-agent 原生子代理（E 相位）；kernel 角色自身
+# 的技能面不再携带整网分析栈，profiler 组只留流程内仍点名的 op-mfu-profiler。
+PROFILER_SKILLS = {"op-mfu-profiler"}
+PROFILE_AGENT_ROLE = "profile-agent"
+PROFILE_AGENT_SKILLS = {"vllm-ascend-profiling-collect", "operator-npu-analyzer"}
 MIGRATED_SCRIPTS = {
-    "vllm-model-service": ("resolve_e2e_config.py",),
-    "aisbench-model-benchmark": (
-        "check_aisbench_env.py", "gen_aisbench_cmd.py", "parse_aisbench_result.py",
-        "compare_aisbench_predictions.py",
-    ),
     "tuning-evidence-report": ("e2e_projection_report.py",),
     "tuner-workflow-controller": ("tuner_workflow_eval.py",),
     "vllm-operator-e2e-test": ("check_triton_cache.py",),
@@ -47,12 +48,17 @@ class KernelRoleTextTests(unittest.TestCase):
         self.assertNotIn("KERNEL_AGENT_MODEL", yaml)
 
         for name in ("hotspot-op-attribution", "ascend-op-rebuild", "vllm-operator-e2e-test",
-                     "operator-accuracy-suite-generator", "operator-performance-suite-generator"):
+                      "operator-accuracy-suite-generator", "operator-performance-suite-generator",
+                      "vllm-model-service", "aisbench-model-benchmark",
+                      "profile-agent", "op-mfu-profiler"):
             self.assertIn(name, prompt)
+        for name in ("deploy-eval-v2", "model-profiling-analysis"):
+            self.assertNotIn(name, prompt)
         for phrase in ("源码定位", "编译", "生效", "精度", "性能", "E2E", "回退", "data_json"):
             self.assertIn(phrase, prompt)
         self.assertIn("application: []", yaml)
-        self.assertIn("subagents: {}", yaml)
+        # 子代理注册在配置里显式声明（原生子代理，非隐藏配置）。
+        self.assertIn("- profile-agent", yaml)
         self.assertIn("role-skills:<id>", prompt)
 
     def test_cannbot_server_uses_packaged_python_module(self):
@@ -66,15 +72,26 @@ class KernelRoleTextTests(unittest.TestCase):
 
         document = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
         self.assertNotIn("root", document)
-        self.assertEqual(set(document["roles"]), {"kernel"})
+        self.assertEqual(set(document["roles"]), {"kernel", PROFILE_AGENT_ROLE})
         self.assertEqual(document["backend"], "claude")
         selectors = document["roles"]["kernel"]["skills"]
         self.assertEqual({s.split(":", 1)[1] for s in selectors if s.startswith("tuner:")}, TUNER_SKILLS)
-        self.assertIn("profiler:*", selectors)
+        self.assertEqual({s.split(":", 1)[1] for s in selectors if s.startswith("aisbench:")}, AISBENCH_SKILLS)
+        self.assertEqual({s.split(":", 1)[1] for s in selectors if s.startswith("profiler:")}, PROFILER_SKILLS)
         self.assertEqual(len(set(selectors)), len(selectors))
-        # 经真解析器走（package: 锚定形式由 resolve_skill_roots 展开——
-        # 手工拼值是在钉实现细节而不是钉契约）
+        # kernel 的子代理注册＝恰一个 profile-agent（原生子代理，无其他隐藏注册）。
+        self.assertEqual(document["roles"]["kernel"]["subagents"], [PROFILE_AGENT_ROLE])
+        # aisbench 组是相对锚（命名空间包走不了 package: 形式），经真解析器
+        # 展开后必须落在 domain_agents/aisbench/skills——两形态（editable 树/
+        # site-packages 轮）都只依赖 domain_agents/ 内的相对布局。
         groups = resolve_skill_roots(document["skill_roots"], CONFIG.parent)
+        self.assertEqual(
+            groups["aisbench"], (CONFIG.parent / "../aisbench/skills").resolve()
+        )
+        # profile-agent 组同因（数据目录、非 Python 包）。
+        self.assertEqual(
+            groups["profile-agent"], (CONFIG.parent / "../profile-agent/skills").resolve()
+        )
         for selector in selectors:
             group, name = selector.split(":", 1)
             if name == "*":
@@ -84,6 +101,25 @@ class KernelRoleTextTests(unittest.TestCase):
             content = file.read_text(encoding="utf-8")
             self.assertTrue(content.startswith("---"), selector)
             self.assertIn("description:", content.split("---", 2)[1], selector)
+        # 子代理角色面：描述非空、提示词文件在场（相对 config 解析）、技能
+        # 全落在 profile-agent 树、工具面＝其 AGENT.md 声明（Read/Glob/Grep/Bash）。
+        child = document["roles"][PROFILE_AGENT_ROLE]
+        self.assertTrue(str(child["description"]).strip())
+        prompt_file = (CONFIG.parent / child["system_prompt"]["files"][0]).resolve()
+        self.assertEqual(prompt_file.name, "AGENT.md")
+        self.assertTrue(prompt_file.is_file())
+        child_skills = child["skills"]
+        self.assertEqual(
+            {s.split(":", 1)[1] for s in child_skills if s.startswith("profile-agent:")},
+            PROFILE_AGENT_SKILLS,
+        )
+        for selector in child_skills:
+            group, name = selector.split(":", 1)
+            file = groups[group] / name / "SKILL.md"
+            self.assertTrue(file.is_file(), selector)
+        self.assertEqual(
+            child["tools"]["builtin"], ["read_file", "search", "shell"]
+        )
 
     def test_prompt_consumers_use_canonical_source(self):
         file = ROOT / "src/domain_agents/kernel/cli.py"
@@ -105,21 +141,33 @@ class KernelRoleSDKTests(unittest.TestCase):
         self.assertEqual(role.backend.adapter, "claude")
         self.assertEqual(role.backend.model, "validation-only-no-model-request")
         self.assertTrue(TUNER_SKILLS.issubset({s.id for s in role.skills}))
+        self.assertTrue(AISBENCH_SKILLS.issubset({s.id for s in role.skills}))
         self.assertIn("tuner-workflow-controller", {s.id for s in role.skills})
         self.assertEqual(set(role.tool_policy.builtin), {"read_file", "search", "write_file", "edit_file", "shell"})
         bound = role.bind({})
-        self.assertEqual(bound.subagents, {})
+        # E 相位委托的 profile-agent 注册为唯一子代理；原生条件（同后端/同
+        # env/无角色时限）在 native_agents 装配期判定。
+        self.assertEqual(set(bound.subagents), {PROFILE_AGENT_ROLE})
+        child = bound.subagents[PROFILE_AGENT_ROLE]
+        self.assertTrue(child.description.strip())
+        self.assertEqual({s.id for s in child.skills}, PROFILE_AGENT_SKILLS)
+        self.assertEqual(child.tool_policy.builtin, ("read_file", "search", "shell"))
+        self.assertEqual(child.subagents, {})
         self.assertEqual(bound.tool_policy.application, ())
         self.assertIsNone(bound.timeout_sec)
 
     def test_all_skill_resources_materialize(self):
         role = self.load()
+        # 原生会话物化的是根角色＋子代理技能的并集（native_agents.options
+        # 同一语义）；此处用同一并集钉「两棵树的技能都能整目录物化」。
+        union = tuple(role.skills) + tuple(role.subagents[PROFILE_AGENT_ROLE].skills)
         with tempfile.TemporaryDirectory() as tmp:
-            plugins, names = materialize_skills(role.skills, Path(tmp))
-            self.assertEqual(set(names), {f"role-skills:{s.id}" for s in role.skills})
+            plugins, names = materialize_skills(union, Path(tmp))
+            self.assertEqual(set(names), {f"role-skills:{s.id}" for s in union})
             self.assertIn("role-skills:vllm-operator-e2e-test", names)
+            self.assertIn("role-skills:vllm-ascend-profiling-collect", names)
             root = Path(plugins[0]["path"]) / "skills"
-            for spec in role.skills:
+            for spec in union:
                 target = root / spec.id
                 self.assertTrue((target / "SKILL.md").is_file())
                 original = {p.relative_to(spec.path.parent) for p in spec.path.parent.rglob("*") if p.is_file()}
@@ -139,44 +187,24 @@ class KernelRoleSDKTests(unittest.TestCase):
         role = self.load()
         from domain_agents.common.skills.factory import SkillFactory
         selected = {s.path.resolve() for s in role.skills}
-        expected = set((SkillFactory.get_default_skills_dir() / "profiler").glob("*/SKILL.md"))
+        # 整网分析栈已随 E 相位委托给 profile-agent 子代理——kernel 自身
+        # 从 profiler 组只选流程内仍点名的 op-mfu-profiler。
+        profiler_root = SkillFactory.get_default_skills_dir() / "profiler"
+        expected = {profiler_root / name / "SKILL.md" for name in PROFILER_SKILLS}
         expected.update(SkillFactory.get_default_skills_dir() / "tuner" / name / "SKILL.md" for name in TUNER_SKILLS)
+        # aisbench 三技能解析到 aisbench 包的技能树（相对锚），不与
+        # common/skills 树混源。
+        aisbench_root = ROOT / "src/domain_agents/aisbench/skills"
+        expected.update(aisbench_root / name / "SKILL.md" for name in AISBENCH_SKILLS)
         self.assertTrue({p.resolve() for p in expected}.issubset(selected))
+        # 子代理技能解析到 profile-agent 包的技能树（相对锚），不与
+        # kernel/common 树混源。
+        child = role.subagents[PROFILE_AGENT_ROLE]
+        profile_agent_root = ROOT / "src/domain_agents/profile-agent/skills"
+        child_expected = {profile_agent_root / name / "SKILL.md" for name in PROFILE_AGENT_SKILLS}
+        self.assertEqual({s.path.resolve() for s in child.skills}, child_expected)
         self.assertFalse((ROOT / ".tuner/agent-sdk.yaml").exists())
         self.assertFalse((ROOT / "src/domain_agents/kernel/kernel-agent-sdk.yml").exists())
-
-    def test_benchmark_modes_render_from_materialized_plugin_without_aisbench(self):
-        from tuner.executors.script import ScriptRunner
-
-        with tempfile.TemporaryDirectory() as tmp:
-            workspace = Path(tmp)
-            plugins, _ = materialize_skills(self.load().skills, workspace / "plugin")
-            skills = Path(plugins[0]["path"]) / "skills"
-            runner = ScriptRunner(scripts_root=skills, working_dir=workspace)
-            model = workspace / "model"
-            model.mkdir()
-            (model / "tokenizer_config.json").write_text("{}", encoding="utf-8")
-            dataset = skills / "aisbench-model-benchmark/assets/golden_prompts.example.jsonl"
-            for mode in ("golden", "perf", "pressure"):
-                out = workspace / mode
-                args = ["--mode", mode, "--model-name", "fixture-model", "--host", "127.0.0.1",
-                        "--port", "8123", "--seed", "17", "--work-dir", str(out)]
-                if mode == "golden":
-                    args += ["--custom-dataset-path", str(dataset), "--batch-size", "2"]
-                else:
-                    args += ["--model-path", str(model), "--num-prompts", "32", "--batch-size", "4"]
-                if mode == "pressure":
-                    args += ["--pressure-time", "90"]
-                result = runner.run("aisbench-model-benchmark", "gen_aisbench_cmd.py", args,
-                                    env={"PYTHONUTF8": "1"})
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("dry-run", result.stdout)
-                rendered = (out / f"aisbench_{mode}_config.py").read_text(encoding="utf-8")
-                ast.parse(rendered)
-                self.assertIn('models[0]["host_port"] = 8123', rendered)
-                self.assertIn("seed=17", rendered)
-                if mode == "golden":
-                    self.assertIn('models[0]["batch_size"] = 2', rendered)
 
     def test_controller_stop_runs_from_materialized_plugin_without_framework(self):
         import json
@@ -217,7 +245,9 @@ class KernelRoleSDKTests(unittest.TestCase):
             return "fixture only", {"fixture": True}
 
         async def scenario(workspace):
-            async with AgentSDK(config_path=CONFIG, max_depth=0, max_concurrency=1, max_calls=1) as sdk:
+            # 与 launcher 同口径：max_depth=1 才装配原生子代理（max_depth=0
+            # 时配置里的 subagents 声明被静默跳过——sdk._run 的深度门）。
+            async with AgentSDK(config_path=CONFIG, max_depth=1, max_concurrency=1, max_calls=1) as sdk:
                 explicit = await sdk.run_role(
                     "kernel", prompt="No model invocation", workspace=workspace,
                     run_dir=workspace / "run", run_id="profile-check", timeout_sec=5,
@@ -242,7 +272,10 @@ class KernelRoleSDKTests(unittest.TestCase):
             self.assertEqual(call.tool_policy.application, ())
             self.assertEqual({s.id for s in call.mcp_servers}, {"msprof-mcp", "cannbot-skills"})
             self.assertIn("cannbot-skills/cannbot_search", call.tool_policy.mcp)
-            self.assertEqual(call.subagents, {})
+            self.assertEqual(set(call.subagents), {PROFILE_AGENT_ROLE})
+            child = call.subagents[PROFILE_AGENT_ROLE]
+            self.assertTrue(child.description.strip())
+            self.assertEqual({s.id for s in child.skills}, PROFILE_AGENT_SKILLS)
             self.assertEqual(call.timeout_sec, 5)
             self.assertTrue((result.trace_dir / "result.json").is_file())
 

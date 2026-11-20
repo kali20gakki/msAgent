@@ -105,9 +105,9 @@ description: 技能的详细描述，说明它做什么，以及什么时候使�
 
 | Skill | 作用 | 示例 prompt |
 | --- | --- | --- |
-| `vllm-model-service` | 解析独立配置、模型起停、健康检查、实现指纹与服务切换 | `按冻结 launch 拉起隔离模型并核验就绪` |
-| `aisbench-model-benchmark` | 模型 golden 精度底座、稳态性能测量和 profiling 持续供载 | `对这两个模型实现做同口径精度与性能测量` |
-| `model-profiling-analysis` | 整网 profiling 采集、逐 rank 离线解析、完整性检查与瓶颈分析 | `采集当前模型画像并分析计算、通信和 Host 瓶颈` |
+| `vllm-model-service` | 解析独立配置、模型起停、健康检查、实现指纹与服务切换（脊柱 PRELUDE 量具链使用；kernel 角色租期内部署/释放已改用 aisbench 包 ascend-llm-deployment/release） | `按冻结 launch 拉起隔离模型并核验就绪` |
+| `aisbench-model-benchmark` | 模型 golden 精度底座、稳态性能测量和 profiling 持续供载（脊柱 PRELUDE 量具链使用；kernel 角色租期内整网性能已改用 aisbench 包 ascend-llm-eval，且不再测整网精度） | `对这两个模型实现做同口径精度与性能测量` |
+| `model-profiling-analysis` | 整网 profiling 采集、逐 rank 离线解析、完整性检查与瓶颈分析（采集方法论文档，脊柱 PRELUDE 采集执行器的操作参考；kernel 角色的 E 相位已委托 profile-agent 子代理执行采集分析） | `采集当前模型画像并分析计算、通信和 Host 瓶颈` |
 | `vllm-operator-e2e-test` | 算子回灌、编译/加载确认，以及集成后 wrapper/dispatch 的算子精度与性能验证 | `将算子 best 回灌隔离 vLLM 并验证实际加载与对齐` |
 | `tuning-evidence-report` | 汇总算子、集成、模型精度及模型性能四级证据，报告累计与增量收益 | `整理各轮保留/回退和最终模型收益证据` |
 | `tuner-workflow-controller` | 从冻结目标与实测历史确定模型轮次保留/回退、累计 best 与停止 | `根据双锚模型实测判定下一轮动作` |

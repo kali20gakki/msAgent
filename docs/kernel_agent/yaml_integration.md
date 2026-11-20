@@ -37,14 +37,14 @@ cleanup(context) 是 async 回调，租借型必填，必须停止并等待实�
 ## 技能与 MCP
 
 - tuner 显式选择 11 项操作技能；新增技能需核对职责与依赖后接入。完整流程由 agent.md 组织。
-- operator 选择 5 项，`profiler:*` 提供完整整网分析能力，另选择 accuracy/basic 与 benchmark:run-aisbench-evaluation。具体以 YAML 和解析结果为准。
+- operator 选择 5 项，整网画像由 profile-agent 子代理提供，另选择 accuracy/basic 与 benchmark:run-aisbench-evaluation。具体以 YAML 和解析结果为准。
 - 原生插件名为 role-skills:<id>，整目录复制保留脚本/资料，通过原生 Skill 或读取插件内资源使用。
 - msprof-mcp 与 cannbot-skills 使用显式连接和精确工具授权，工具名依据仓库设计清单与 cannbot_mcp.TOOLS。部署须安装真实服务；SDK 连接并校验，缺命令或工具即失败。服务升级须同步核对接口。
-- application/subagents 为空；独立审查由宿主接口提供。shell 不构成 OS 沙箱，资源和读写隔离由部署方落实。
+- application 工具为空；subagents 注册 profile-agent。独立审查由宿主接口提供。shell 不构成 OS 沙箱，资源和读写隔离由部署方落实。
 
 ## 独立支持与验收
 
-计划采用 kernel-local-v0.2，领域 I/O 仍为 v1.2。见 [证据与交付契约](contract_reference.md)。生成器 dry-run/TODO 须补成真实 harness；没有因此实现任意 DSL、多机或整网服务的通用适配。
+计划采用 kernel-local-v0.2，领域 brief 为 v1.4、result 为 v1.3。见 [证据与交付契约](contract_reference.md)。生成器 dry-run/TODO 须补成真实 harness；多机授权、执行和模型部署见 [多机算子执行](multi_node.md) 与 [模型部署](model_deployment.md)。框架通信与 PD 参数仍须提供可执行配方并做实机验证。
 
 launcher 在模型调用前启动统一预算，传原生 max_turns；退出时执行清场回调并关闭自有 SDK，再检查冻结输入、SDK 状态、文件/data 一致、有效提案与独立审查。终局实际 num_turns 写 evidence/invocation_receipt.json，保持模型文件与 SDK.data 镜像不变。
 

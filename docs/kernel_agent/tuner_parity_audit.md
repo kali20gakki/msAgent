@@ -1,6 +1,10 @@
 # Kernel / Tuner 能力对照审计
 
+> 本文为历史审计，以下迁移记录和能力限制不作为当前操作指南。当前 Kernel 使用共享多目标模型生命周期与 AISBench 技能，画像由 profile-agent 承担；编排层不采集或解析画像。当前能力及限制见 [完整流程](workflow.md)、[多机模型部署](model_deployment.md) 和 [多机算子执行](multi_node.md)。
+
 审计日期：2026-11-18。参照同级 `msagent` 的 `resources/configs/default/prompts/agents/Tuner.md`、`agents/Tuner.yml` 及其实际加载的 skills；目标为本项目 Kernel 的提示词、SDK 配置、插件资源、任务书装配、launcher、spawn/collect 与结果路由。本文可使用对照背景，运行提示词和操作技能不依赖这些背景。
+
+> **2026-11-18 工具链迁移附注**：本审计落表后，kernel 租期内的模型部署/整网性能已从 `vllm-model-service`/`aisbench-model-benchmark` 迁往 aisbench 包的 `ascend-llm-deployment`/`ascend-llm-eval`/`ascend-llm-release`（deploy-eval-v2 CLI），并删除整网精度验证环节（评测工具不提供精度测试）；随后 E 相位整网 profiling 采集分析亦从 `model-profiling-analysis` 委托给 profile-agent 原生子代理（统一 profiling-task.json 契约）。下表中涉及这两个旧技能、模型 golden 与 model-profiling-analysis 的行是迁移前的审计记录；脊柱 PRELUDE 量具链仍使用旧技能（采集操作方法文档仍指 model-profiling-analysis），kernel 角色不再装载它们。判定（tuner_workflow_eval.py）与交付协议不受迁移影响。
 
 ## 结论与证据强度
 
