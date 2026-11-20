@@ -17,7 +17,7 @@ from pathlib import Path
 
 from tuner.domains.handoff import validate_domain_brief
 from domain_agents.optix.pd_baseline import load_pd_baseline
-from domain_agents.optix.pd_benchmark_config import prepare_benchmark
+from domain_agents.optix.pd_inputs import prepare_benchmark
 
 
 def validate_benchmark_config(config_path, expected):

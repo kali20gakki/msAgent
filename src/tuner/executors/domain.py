@@ -946,7 +946,7 @@ def _cleanup_model_services(brief, run_dir):
         workspace = workspace if workspace.is_absolute() else Path(run_dir) / workspace
         cleanup_workspace(workspace)
         if brief.get("domain") == "hyperparam":
-            from domain_agents.optix.pd_cleanup import require_native_pd_cleanup
+            from domain_agents.optix.pd_guard import require_native_pd_cleanup
 
             require_native_pd_cleanup(workspace)
     except (OSError, ValueError) as exc:

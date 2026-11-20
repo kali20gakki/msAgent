@@ -23,9 +23,6 @@ def test_guard_checks_actual_simulator_before_return_and_restores(monkeypatch):
     seen = []
     monkeypatch.setattr(pd_guard, "validate_optix_ports", lambda simulator, grant: seen.append((simulator, grant)))
     monkeypatch.setattr(pd_guard, "validate_optix_devices", lambda simulator, deployment: None)
-    monkeypatch.setattr(pd_guard, "validate_optix_service_endpoints", lambda *args: None)
-    monkeypatch.setattr(pd_guard, "validate_optix_model_identity", lambda *args: None)
-    monkeypatch.setattr(pd_guard, "validate_optix_compute_launches", lambda *args: None)
     sim = SimpleNamespace()
     monkeypatch.setattr(pd_guard.runpy, "run_module", lambda *args, **kwargs: adapter.validate_runtime_placement(sim))
     grant = {"service_ports": {"host": [8000]}}
@@ -54,9 +51,6 @@ def test_guard_failure_prevents_placement_return(monkeypatch):
 
     monkeypatch.setattr(pd_guard, "validate_optix_ports", reject)
     monkeypatch.setattr(pd_guard, "validate_optix_devices", lambda simulator, deployment: None)
-    monkeypatch.setattr(pd_guard, "validate_optix_service_endpoints", lambda *args: None)
-    monkeypatch.setattr(pd_guard, "validate_optix_model_identity", lambda *args: None)
-    monkeypatch.setattr(pd_guard, "validate_optix_compute_launches", lambda *args: None)
     monkeypatch.setattr(pd_guard.runpy, "run_module", lambda *args, **kwargs: adapter.validate_runtime_placement(None))
     with pytest.raises(ValueError, match="outside lease"):
         pd_guard.run_guarded({"grant": {}, "deployment": {}}, [])

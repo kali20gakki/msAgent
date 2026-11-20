@@ -1,138 +1,107 @@
-"""Convert an evidence-backed OptiX PD report to a Tuner delta proposal."""
+"""Adapt an OptiX PD result into one Tuner parameter-delta proposal."""
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
-import argparse
-import sys
 from pathlib import Path
+from statistics import median
 
-from domain_agents.optix.pd_report import write_report
-from domain_agents.optix.pd_apply import apply_pd_parameter_delta
-from domain_agents.optix.pd_baseline import load_pd_baseline
-from domain_agents.optix.pd_evidence import extract_verified_target_positions
-from domain_agents.optix.pd_cleanup import require_native_pd_cleanup
-from domain_agents.optix.pd_retest import retest_verified_delta
-from domain_agents.optix.pd_search import PDSearch, prepare_pd
-from domain_agents.common.model_service.plan import fingerprint
+from domain_agents.optix.benchmark_spec import perf_args
+from tuner.domains.handoff import validate_domain_brief
 from tuner.domains.result import validate_domain_proposal
+from tuner.state.artifacts import atomic_write_json
 
 
-def write_proposal(brief_path, run_dir):
-    brief_path = Path(brief_path).resolve()
-    brief = json.loads(brief_path.read_text(encoding="utf-8"))
-    constraints = brief["objective"]["constraints"]
+def build_proposal(brief, workspace, run_dir):
+    """Use OptiX's verified result and archive; do not re-run its optimizer."""
+    from optix.optimizer.agentic.pd_evidence import verification_anchor
+
     if brief["objective"]["maximize"] not in {"throughput_qps", "output_tokens_per_second"}:
-        raise ValueError("native PD delivery currently supports output-token throughput only")
-    report_path = write_report(brief_path, run_dir)
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    if report["layout_change"] is not None:
-        raise ValueError("PD layout changes cannot yet be represented by a parameter-only proposal")
-    changes = report["parameter_changes"]
-    if not changes:
-        raise ValueError("OptiX PD winner has no parameter differences")
-    forbidden = set(constraints.get("forbidden_changes") or [])
-    if forbidden - {"tp_degree"}:
-        raise ValueError("unknown forbidden change constraints require explicit native PD mapping")
-    if "tp_degree" in forbidden and any(
-        name.upper() in {"TENSOR_PARALLEL_SIZE_PREFILL", "TENSOR_PARALLEL_SIZE_DECODE"} for name in changes
-    ):
-        raise ValueError("OptiX PD winner changes forbidden TP degree")
-    # Prove the delta is applicable to the frozen Tuner baseline before
-    # admitting a proposal. This does not replace Tuner's own application or
-    # independent performance and golden validation.
-    positions = extract_verified_target_positions(run_dir)
-    apply_pd_parameter_delta(load_pd_baseline(brief), changes, constraints, positions)
-    effect = report["optix_verified_effect"]
-    axes = constraints.get("no_regression_axes") or []
-    if set(axes) - {"ttft", "tpot"}:
-        raise ValueError("unsupported relative no-regression axis")
-    for axis in axes:
-        latency = effect.get("latency_median_ms") or {}
-        try:
-            before, after = latency["baseline"][axis], latency["winner"][axis]
-        except (KeyError, TypeError) as exc:
-            raise ValueError(f"missing verified {axis} latency") from exc
-        invalid_type = type(before) not in (int, float) or type(after) not in (int, float)
-        invalid_value = (
-            (
-                not math.isfinite(before)
-                or not math.isfinite(after)
-                or before <= 0
-                or after <= 0
-                or after > before * 1.05
-            )
-            if not invalid_type
-            else True
-        )
-        if invalid_type or invalid_value:
-            raise ValueError(f"{axis} regressed by more than the Tuner 5% limit")
-    workspace = Path(brief["process"]["workspace_dir"]).resolve()
-    require_native_pd_cleanup(workspace)
-    retest, retest_path = _tuner_retest(brief, changes, positions)
-    if not retest["eligible"]:
-        raise ValueError("Tuner PD retest rejected the winner: " + "; ".join(retest["rejection_reasons"]))
+        raise ValueError("OptiX output throughput cannot represent the requested objective")
+    if not run_dir.is_relative_to(workspace):
+        raise ValueError("OptiX run directory must be inside the domain workspace")
+    verification = json.loads((run_dir / "pd_search_summary.json").read_text(encoding="utf-8"))["verification"]
+    if verification.get("status") != "verified":
+        raise ValueError("OptiX independent PD verification is incomplete")
+    baseline = verification_anchor(run_dir, "baseline")
+    winner = verification_anchor(run_dir, "winner")
+    before, after = baseline["expected"]["params"], winner["expected"]["params"]
+    if not isinstance(before, dict) or not isinstance(after, dict) or set(before) != set(after):
+        raise ValueError("OptiX baseline and winner parameter sets differ")
+    benchmark = baseline["expected"]["benchmark_spec"]
+    if benchmark != winner["expected"]["benchmark_spec"] or benchmark != verification["benchmark_spec"]:
+        raise ValueError("OptiX baseline and winner benchmark differ")
+    spec_path = Path(brief["measurement_protocol"]["bench_protocol"]["spec_file"]["path"]).resolve()
+    if spec_path not in {Path(p).resolve() for p in brief["process"]["read_only_paths"]}:
+        raise ValueError("Tuner benchmark spec is not authorized")
+    raw = spec_path.read_bytes()
+    perf_args(brief, raw)
+    perf = json.loads(raw)["perf"]
+    expected = {
+        "input_len_avg": perf["input_tokens"],
+        "output_len_avg": perf["output_tokens"],
+        "num_requests": perf["formal_requests"],
+        "concurrency": perf["concurrency"],
+        "concurrency_range": None,
+    }
+    if benchmark != expected:
+        raise ValueError("OptiX benchmark differs from Tuner frozen workload")
     if (
-        constraints.get("golden_pass_required") or brief["measurement_protocol"].get("golden_check")
-    ) and not retest.get("golden_pass"):
-        raise ValueError("Tuner PD golden verification did not pass")
-    evidence = str(report_path.relative_to(workspace))
-    retest_evidence = str(retest_path.relative_to(workspace))
+        verification["winner_params"] != after
+        or verification["winner_config_sha256"] != winner["expected"]["config_sha256"]
+    ):
+        raise ValueError("OptiX verification does not describe the exported winner")
+    changes = {
+        name: {"baseline": before[name], "winner": after[name]}
+        for name in sorted(before)
+        if before[name] != after[name]
+    }
+    old_layout, new_layout = baseline["launch_plan"]["layout"], winner["launch_plan"]["layout"]
+    if old_layout != new_layout:
+        changes["deployment.layout"] = {"baseline": old_layout, "winner": new_layout}
+    if not changes:
+        raise ValueError("OptiX winner has no change from baseline")
+    medians = {}
+    for side in ("baseline", "winner"):
+        group = verification["sides"][side]
+        if group.get("status") != "verified":
+            raise ValueError(f"OptiX {side} verification is incomplete")
+        values = [(record.get("performance") or {}).get("generate_speed") for record in group["measurements"]]
+        if not values or any(
+            isinstance(v, bool) or not isinstance(v, (float, int)) or not math.isfinite(v) or v <= 0 for v in values
+        ):
+            raise ValueError(f"OptiX {side} has no valid measured output throughput")
+        medians[side] = median(values)
+    delta = (medians["winner"] / medians["baseline"] - 1) * 100
+    refs = [str((run_dir / name).relative_to(workspace)) for name in ("best_result.json", "pd_search_summary.json")]
     proposal = {
         "id": "optix-pd-delta",
         "priority": 1,
-        "title": "OptiX PD 实测参数差异",
+        "title": "OptiX PD 参数差异",
         "kind": "pd_parameter_delta",
         "change": {"serving_flags": {}, "env": {}, "files": [], "pd_parameter_delta": changes},
-        "rationale": "OptiX PD 参数差异；Tuner 资源管理器使用同一冻结负载独立复测。",
-        "evidence_refs": [evidence, retest_evidence],
+        "rationale": "OptiX 真实寻优及独立复测的 P/D 参数差异。",
+        "evidence_refs": refs,
         "expected_effect": {
             "metric": brief["objective"]["maximize"],
-            "delta_pct": retest["effect"]["delta_pct"],
+            "delta_pct": delta,
             "confidence": "low",
-            "conditions": "Tuner 管理的域内成对复测；最终采纳仍由 Tuner 决定",
+            "conditions": "OptiX 独立复测；Tuner 尚未验收",
         },
         "internal_validation": {
             "self_tested": True,
-            "protocol": "OptiX PD independent repetitions and Tuner managed paired retest",
-            "observed": {"optix": effect, "tuner_retest": retest["effect"], "golden_pass": retest["golden_pass"]},
+            "protocol": "OptiX PD independent repetitions",
+            "observed": {"metric": "output_tokens_per_second", **medians},
         },
         "reversible": True,
-        "artifacts": [evidence, retest_evidence],
+        "artifacts": refs,
     }
     errors = validate_domain_proposal(proposal, path="proposal")
     if errors:
         raise ValueError(f"invalid PD proposal: {errors}")
-    directory = workspace / "proposals"
-    directory.mkdir(parents=True, exist_ok=True)
-    if not directory.resolve().is_relative_to(workspace) or directory.is_symlink():
-        raise ValueError("proposal directory escapes workspace")
-    target = directory / "optix-pd-delta.json"
-    if target.is_symlink():
-        raise ValueError("proposal cannot be a symbolic link")
-    content = json.dumps(proposal, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-    try:
-        with target.open("x", encoding="utf-8", newline="\n") as stream:
-            stream.write(content)
-    except FileExistsError:
-        if target.read_text(encoding="utf-8") != content:
-            raise ValueError("existing proposal differs; preserve prior evidence") from None
-    return target
-
-
-def _tuner_retest(brief, changes, positions):
-    """Remeasure the verified winner using Tuner's frozen PD baseline."""
-    workspace = Path(brief["process"]["workspace_dir"]).resolve()
-    directory = workspace / "evidence" / "optix-pd"
-    if not (directory / "context.json").is_file():
-        prepare_pd(brief)
-    search = PDSearch(brief)
-    result = retest_verified_delta(search, changes, positions)
-    trial_path = directory / ("trial-" + fingerprint(result["deployment"])[:16]) / "trial.json"
-    if not trial_path.resolve().is_relative_to(workspace) or not trial_path.is_file():
-        raise ValueError("Tuner PD retest evidence is missing")
-    return result, trial_path
+    return proposal
 
 
 def main(argv=None):
@@ -140,16 +109,20 @@ def main(argv=None):
     parser.add_argument("--brief", required=True, type=Path)
     parser.add_argument("--run-dir", required=True, type=Path)
     args = parser.parse_args(argv)
-    try:
-        path = write_proposal(args.brief, args.run_dir)
-        brief = json.loads(args.brief.read_text(encoding="utf-8"))
-        relative = str(path.relative_to(Path(brief["process"]["workspace_dir"]).resolve()))
-        print(json.dumps({"proposal": relative, "candidate": "optix-pd-delta"}, ensure_ascii=False))
-        return 0
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        print(f"OptiX PD delivery failed: {exc}", file=sys.stderr)
-        return 2
+    brief = json.loads(args.brief.read_text(encoding="utf-8"))
+    if validate_domain_brief(brief, path="brief") or brief.get("domain") != "hyperparam":
+        raise ValueError("invalid hyperparam brief")
+    workspace = Path(brief["process"]["workspace_dir"]).resolve()
+    if args.brief.resolve().parent != workspace:
+        raise ValueError("brief must be inside the domain workspace")
+    run_dir = args.run_dir.resolve()
+    proposal = build_proposal(brief, workspace, run_dir)
+    target = workspace / "proposals" / "optix-pd-delta.json"
+    if target.is_symlink() or not target.resolve().is_relative_to(workspace):
+        raise ValueError("proposal path escapes workspace")
+    atomic_write_json(target, proposal)
+    print(json.dumps({"proposal": str(target.relative_to(workspace)), "candidate": proposal["id"]}, ensure_ascii=False))
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

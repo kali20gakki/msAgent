@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from domain_agents.optix import pd_benchmark_config
+from domain_agents.optix import pd_inputs as pd_benchmark_config
 from tests.tuner.test_optix_benchmark_spec import _input, _make
 
 

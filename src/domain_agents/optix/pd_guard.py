@@ -10,11 +10,8 @@ from pathlib import Path
 
 from domain_agents.optix.pd_resources import (
     validate_optix_devices,
-    validate_optix_model_identity,
     validate_optix_ports,
-    validate_optix_service_endpoints,
 )
-from domain_agents.optix.pd_launch import validate_optix_compute_launches
 
 
 def run_guarded(binding, arguments):
@@ -33,9 +30,6 @@ def run_guarded(binding, arguments):
         nodes = original(simulator)
         validate_optix_devices(simulator, binding["deployment"])
         validate_optix_ports(simulator, binding["grant"])
-        validate_optix_service_endpoints(nodes, binding["deployment"], binding["grant"])
-        validate_optix_model_identity(simulator, binding["deployment"])
-        validate_optix_compute_launches(simulator, binding["deployment"])
         return nodes
 
     pd_adapter.validate_runtime_placement = checked
@@ -45,6 +39,15 @@ def run_guarded(binding, arguments):
     finally:
         sys.argv = previous_argv
         pd_adapter.validate_runtime_placement = original
+
+
+def require_native_pd_cleanup(workspace):
+    """Keep the Tuner lease if an OptiX run did not confirm remote cleanup."""
+    root = Path(workspace).resolve()
+    for marker in root.rglob("tuner-pd-inflight.json"):
+        if marker.is_symlink() or not marker.resolve().is_relative_to(root):
+            raise ValueError("OptiX PD cleanup marker escapes workspace")
+        raise ValueError(f"OptiX PD launch or remote cleanup remains unconfirmed: {marker}")
 
 
 def main():

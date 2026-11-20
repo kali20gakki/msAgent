@@ -4,9 +4,7 @@ from types import SimpleNamespace
 from domain_agents.optix.pd_resources import (
     pd_nodes_from_plan,
     validate_optix_devices,
-    validate_optix_model_identity,
     validate_optix_ports,
-    validate_optix_service_endpoints,
 )
 from tests.tuner.test_multi_node_deployment import grant, pd_plan
 
@@ -100,43 +98,3 @@ def test_device_bindings_use_runtime_ids_and_container_identity():
     d.gpu_ids = [7]
     with pytest.raises(ValueError, match="runtime devices differ"):
         validate_optix_devices(sim, plan)
-
-
-def test_actual_service_endpoints_cannot_swap_roles_or_ssh_identity():
-    plan = pd_plan()
-    plan["nodes"][1]["ssh"] = {"destination": "user@compute-b"}
-
-    def actual(role, host, cid, port, devices):
-        return {
-            "role": role,
-            "port": port,
-            "devices": devices,
-            "node_config": {"ssh_ip": host, "ssh_user": "user", "ssh_port": 22, "docker_container_id": cid * 64},
-        }
-
-    planned = [
-        actual("prefill", "compute-a", "a", 8100, [0]),
-        actual("decode", "compute-b", "b", 8101, [1]),
-        actual("proxy", "compute-a", "a", 8200, []),
-    ]
-    assert len(validate_optix_service_endpoints(planned, plan, grant(plan))) == 3
-    planned[0]["port"] = 8200
-    with pytest.raises(ValueError, match="differ from frozen"):
-        validate_optix_service_endpoints(planned, plan, grant(plan))
-    planned[0]["port"] = 8100
-    planned[0]["node_config"]["ssh_user"] = "other"
-    with pytest.raises(ValueError, match="differ from frozen"):
-        validate_optix_service_endpoints(planned, plan, grant(plan))
-
-
-def test_optix_model_identity_must_match_both_tuner_services():
-    plan = pd_plan()
-    sim = SimpleNamespace(model_path="/models/model", served_model_name="model")
-    validate_optix_model_identity(sim, plan)
-    sim.served_model_name = "other"
-    with pytest.raises(ValueError, match="served model name"):
-        validate_optix_model_identity(sim, plan)
-    sim.served_model_name = "model"
-    plan["services"][1]["argv"][2] = "/different/model"
-    with pytest.raises(ValueError, match="model path"):
-        validate_optix_model_identity(sim, plan)

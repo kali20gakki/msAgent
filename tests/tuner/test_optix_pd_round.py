@@ -56,7 +56,7 @@ def test_real_optix_launch_is_replaced_with_lease_guard(tmp_path, monkeypatch):
 
 
 def test_crashed_optix_launch_leaves_marker_for_tuner_collect(tmp_path, monkeypatch):
-    from domain_agents.optix.pd_cleanup import require_native_pd_cleanup
+    from domain_agents.optix.pd_guard import require_native_pd_cleanup
 
     script = """def execute_round(root, number, attempt, purpose, prepare_only, runner):
     runner(['python', '-m', 'optix', '-e', 'vllm_pd', '-b', 'ais_bench', '-c', str(root / 'round.toml')], check=True)

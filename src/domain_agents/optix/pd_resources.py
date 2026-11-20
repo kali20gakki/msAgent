@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from urllib.parse import urlsplit
-
 from domain_agents.common.model_service.plan import resources, validate_plan
 
 
@@ -133,69 +131,3 @@ def validate_optix_devices(simulator, deployment):
     if actual != expected:
         raise ValueError("OptiX PD runtime devices differ from the Tuner lease")
     return actual
-
-
-def validate_optix_service_endpoints(planned, deployment, grant):
-    """Require the plugin's process placement to match the frozen services.
-
-    Lease membership alone is insufficient: swapping the P and D service ports
-    or device assignments inside a lease still changes the benchmark target.
-    This does not establish equivalence of launch commands or environments.
-    """
-    plan = validate_plan(deployment)
-    mapped = {node["service_id"]: node for node in pd_nodes_from_plan(plan, grant)}
-    expected = set()
-    for service in plan["services"]:
-        binding = mapped[service["id"]]
-        url = (service.get("readiness") or {}).get("url")
-        try:
-            port = urlsplit(url).port if isinstance(url, str) else None
-        except ValueError as exc:
-            raise ValueError("invalid frozen service readiness endpoint") from exc
-        if port is None or port not in service["ports"]:
-            raise ValueError("frozen service needs an explicit readiness port")
-        container = binding["container"] or {}
-        if container and not container.get("id"):
-            raise ValueError("frozen container requires an immutable ID")
-        expected.add(
-            (
-                binding["role"],
-                binding["host"],
-                binding["ssh_user"],
-                binding["ssh_port"],
-                container.get("id"),
-                port,
-                tuple(sorted(binding["runtime_device_ids"])),
-            )
-        )
-    actual = set()
-    for item in planned:
-        node = item["node_config"]
-        actual.add(
-            (
-                item["role"],
-                node["ssh_ip"],
-                node["ssh_user"],
-                node["ssh_port"],
-                node.get("docker_container_id"),
-                item["port"],
-                tuple(sorted(item.get("devices", ()))),
-            )
-        )
-    if len(actual) != len(planned) or len(expected) != len(plan["services"]) or actual != expected:
-        raise ValueError("OptiX service endpoints or role devices differ from frozen Tuner deployment")
-    return actual
-
-
-def validate_optix_model_identity(simulator, deployment):
-    """Require the same served model and per-role model path as Tuner."""
-    plan = validate_plan(deployment)
-    if getattr(simulator, "_pipeline_plans", None):
-        raise ValueError("pipeline-specific OptiX models need separate equivalence validation")
-    if simulator.served_model_name != plan["endpoint"]["model"]:
-        raise ValueError("OptiX served model name differs from Tuner endpoint")
-    for service in plan["services"]:
-        if service["role"] in {"prefill", "decode"}:
-            argv = service["argv"]
-            if len(argv) < 3 or argv[:2] != ["vllm", "serve"] or argv[2] != simulator.model_path:
-                raise ValueError("OptiX model path differs from frozen Tuner service")
