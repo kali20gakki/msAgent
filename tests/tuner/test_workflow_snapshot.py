@@ -1,0 +1,91 @@
+"""Workflow snapshots preserve contracts and never promote unverified claims."""
+
+import json
+
+import pytest
+
+from tuner.phases.model import PhaseState
+from tuner.state.artifacts import atomic_write_json
+from tuner.state.workflow import WorkflowState
+
+
+def seed(tmp_path):
+    resolved = {"model_path": "/models/example", "tensor_parallel_size": 2,
+                "serve_command": ["vllm", "serve", "/models/example", "--tensor-parallel-size", "2",
+                                  "--max-num-batched-tokens", "8192", "--port", "18007", "--dtype", "bfloat16"],
+                "aisbench_args": {"perf": {"input_len": 128, "output_len": 16, "batch_size": 2}}}
+    atomic_write_json(tmp_path / "baseline/resolved.json", resolved)
+    atomic_write_json(tmp_path / "baseline/baseline.json", {"throughput_median": 100})
+    return resolved
+
+
+def test_latest_phase_baseline_and_launch_are_consistent(tmp_path):
+    seed(tmp_path)
+    store = WorkflowState(tmp_path)
+    store.save(PhaseState(phase="BASELINE").to_dict())
+    state = store.save(PhaseState(phase="DOMAIN_KERNEL", macro_cycle=1).to_dict())
+    assert state["phase"] == "DOMAIN_KERNEL"
+    assert state["current_best"]["throughput"] == 100
+    assert state["current_best"]["accuracy"] is None
+    assert state["current_best"]["launch"]["args"]["max-num-batched-tokens"] == 8192
+    assert "port" not in state["current_best"]["launch"]["args"]
+    assert state["contract"]["parallel"]["tp"] == 2
+
+
+def test_contract_change_rejected_without_replacing_previous_snapshot(tmp_path):
+    resolved = seed(tmp_path)
+    store = WorkflowState(tmp_path)
+    phase = PhaseState().to_dict()
+    before = store.save(phase)
+    resolved["aisbench_args"]["perf"]["batch_size"] = 3
+    atomic_write_json(tmp_path / "baseline/resolved.json", resolved)
+    with pytest.raises(ValueError, match="frozen"):
+        store.save(phase)
+    assert json.loads(store.path.read_text()) == before
+
+
+@pytest.mark.parametrize("field", ["contract", "current_best", "baseline_tput", "schema_version"])
+def test_phase_update_cannot_overwrite_contract_or_results(tmp_path, field):
+    seed(tmp_path)
+    store = WorkflowState(tmp_path)
+    phase = PhaseState().to_dict()
+    original = store.save(phase)
+    with pytest.raises(ValueError, match="only phase fields"):
+        store.save({**phase, field: "unexpected overwrite"})
+    assert json.loads(store.path.read_text()) == original
+
+
+@pytest.mark.parametrize("damaged", [{}, {"schema_version": 1}])
+def test_damaged_existing_snapshot_is_not_treated_as_a_new_run(tmp_path, damaged, caplog):
+    seed(tmp_path)
+    store = WorkflowState(tmp_path)
+    atomic_write_json(store.path, damaged)
+    before = store.path.read_bytes()
+    store.refresh(PhaseState(phase="CLOSE").to_dict())
+    assert store.path.read_bytes() == before
+    assert "could not be refreshed" in caplog.text
+
+
+def test_model_best_updates_metrics_and_launch_once_and_rebuilds_from_account(tmp_path):
+    from test_coordinator import make_coordinator
+    coordinator = make_coordinator(tmp_path)
+    root = coordinator.run_dir
+    seed(root)
+    best = {"throughput": 110, "accuracy": None,
+            "launch": {"parallel": {"tp": 2}, "args": {"max-num-batched-tokens": 16384}, "env": {}, "pd": None},
+            "proposal_ref": "kernel/c0-r1/proposals/best.json", "evidence_refs": ["kernel/c0-r1/evidence/workflow/decision.json"]}
+    coordinator.store.insert_task({"task_id": "accepted", "kind": "domain.collect", "state": "succeeded"})
+    coordinator.store.record_task_metrics("accepted", {"workflow_best": best})
+    coordinator._refresh_workflow_state()
+    store = WorkflowState(root)
+    first = store.load_or_init()
+    assert first["current_best"] == {k: best[k] for k in ("throughput", "accuracy", "launch")}
+    assert first["baseline_tput"] == 100
+    assert first["contract"]["parallel"]["tp"] == 2
+    assert first["cumulative_gain_validated"] == pytest.approx(10)
+    coordinator._refresh_workflow_state()
+    assert store.load_or_init() == first
+    store.path.unlink()
+    coordinator._refresh_workflow_state()
+    assert store.load_or_init() == first
+    coordinator.store.close()

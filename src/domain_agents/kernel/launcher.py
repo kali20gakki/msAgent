@@ -24,7 +24,7 @@ def _attempt_id(context):
     return None
 
 
-async def _run_model_loop(sdk, context, brief_path, run_dir, prompt):
+async def _run_model_loop(sdk, context, brief_path, run_dir, prompt, progress_store):
     """Keep premature final replies inside Kernel, resuming the native session."""
     used, session, attempts = 0, None, []
     maximum = context.brief["process"]["budget"]["max_turns"]
@@ -34,6 +34,8 @@ async def _run_model_loop(sdk, context, brief_path, run_dir, prompt):
                   "max_turns": maximum - used}
         if session is not None:
             kwargs["resume"] = session
+        from .progress import tool_registry
+        kwargs["tool_registry"] = tool_registry(progress_store)
         result = await sdk.run_role("kernel", **kwargs)
         if read_json(brief_path) != context.brief:
             raise ContractError("frozen brief was changed during invocation")
@@ -81,12 +83,24 @@ async def _run_model_loop(sdk, context, brief_path, run_dir, prompt):
 
 async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=None, review=None, sdk=None,
                         resume=False):
+    """Keep progress observation outside the invocation's business contract."""
+    from .progress import execution_progress
+
+    context = KernelContext.load(brief_path, run_root)
+    async with execution_progress(context, _attempt_id(context)) as progress:
+        result = await _invoke_kernel(context=context, brief_path=brief_path, config_path=config_path,
+                                      run_dir=run_dir, cleanup=cleanup, review=review, sdk=sdk,
+                                      resume=resume, progress_store=progress)
+        return result
+
+
+async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=None, review=None, sdk=None,
+                         resume=False, progress_store):
     """Call a configured role, enforce shared budgets, and validate its delivery.
 
     A leased caller supplies an async cleanup(context) that stops and waits for
     resources it owns. No host/port/process guessing is performed by this library.
     """
-    context = KernelContext.load(brief_path, run_root)
     if context.brief["resource_grant"] is not None and cleanup is None:
         raise ContractError("leased standalone invocation requires a resource cleanup callback")
     frozen = json.dumps(context.brief, ensure_ascii=False, allow_nan=False)
@@ -94,6 +108,8 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
     owned = sdk is None
     try:
         state = begin_attempt(context, resume=resume)
+        if resume:
+            progress_store.safe(lambda: progress_store.resumed(state))
         from .config import load_config
         kernel_config = {k: v for k, v in load_config(context).items() if k != "brief"}
         atomic_json(context.writable(context.evidence / "workflow/effective-kernel-config.json"), kernel_config)
@@ -122,15 +138,17 @@ async def invoke_kernel(*, brief_path, run_root, config_path, run_dir, cleanup=N
             sdk = AgentSDK(config_path=config_path, max_depth=1, max_calls=32)
         result, invocations = await _run_model_loop(
             sdk, context, brief_path, run_dir,
-            f"冻结输入文件：{brief_path}\nrun_root：{context.run_root}\n{checkpoint_prompt}\n{frozen}",
+            f"冻结输入文件：{brief_path}\nrun_root：{context.run_root}\n{checkpoint_prompt}\n{frozen}", progress_store,
         )
     finally:
-        try:
-            if cleanup is not None:
-                await cleanup(context)
-        finally:
-            if owned and sdk is not None:
-                await sdk.aclose()
+        from .progress import finalizing
+        with finalizing(progress_store, cleanup is not None):
+            try:
+                if cleanup is not None:
+                    await cleanup(context)
+            finally:
+                if owned and sdk is not None:
+                    await sdk.aclose()
     if read_json(brief_path) != context.brief:
         raise ContractError("frozen brief was changed during invocation")
     if result.status != "completed":

@@ -6,6 +6,8 @@
 
 ## 1. 输入、范围与执行边界
 
+通过 `report_progress` 工具在进入/完成阶段、切换候选和出现问题时报告进度，不直接编辑工作区的 `state.json`。阶段为 intake、source_mapping、baseline、analysis、optimization、e2e_self_test、delivery；模型准备/整网画像在 source_mapping 内报告，算子改测在 optimization 内报告，回灌及整网性能复验在 e2e_self_test 内报告。支持 step：plan/edit/build/effective/align/accuracy/performance/evaluate/restore/model_start/model_baseline/model_profile/attribution/integrate/model_perf。报告是观察信息，不代替测试、检查点、result 和停止判定；不能自行报告执行终态。进入下一热点可重入阶段；完成一项检查后才报告完成，跳过必须写原因。带 step 的 complete/skip 只报告该子步骤；整个阶段结束时省略 step。operator-start/finish 与 workflow-evaluate 会自动转录轮次、当前候选和已判定的模型 best。
+
 从动态 prompt 读取原始冻结 brief，核对 identity、objective、workload、baseline_reference、measurement_protocol、resource_grant、shared_evidence、process。正文与文件不一致或结构无效时说明错误，不修改 brief，不生成伪结果。schema_version 以当前校验器为准。
 
 - 模型部署/释放经 vllm-model-service 的共享 `python -m domain_agents.common.model_service` CLI 执行，整网性能/供载用 aisbench-model-benchmark 的现有脚本；`baseline_reference.launch.argv/env/recipe_ref` 仍是起服配置单源，resolved.deployment 在场时完整消费节点与服务图——必须保持模型、并行度、端口和 served-model-name 等冻结语义。量具外挂 spec 时先核 sha256 再读取。
@@ -77,17 +79,23 @@ flowchart TD
 
 ### A–B 输入和环境准备
 
+开始时 `report_progress(enter, intake)`；核对完成后 `complete`。以下阶段切换同样先上报再执行，不能只在会话开始上报一次。
+
 在 evidence/workflow/ 建任务账：输入引用/hash、目标、预算截止、版本、允许路径、源码/载体快照、现役面及缺口。按 vllm-model-service 逐目标 probe，核对解释器、实际容器 ID、驱动、模型挂载、端口和版本；按 aisbench-model-benchmark 核对控制端量具、tokenizer、依赖与冻结负载。远端模型路径不能由控制端 Path.exists 判断。
 
 有 brief 时从 launch/recipe_ref 取配置组装部署计划，不能重解析 YAML 并用默认值覆盖冻结事实。采集需要的 profiler 启动配置必须在冻结配方内核对；缺少时报告缺料，不能绕过共享 CLI 修改冻结的角色 argv。
 
 ### C 部署模型
 
+进入 `source_mapping/model_start`，D 切换 `model_baseline`，E 切换 `model_profile`，F–G 切换 `attribution`；这些步骤属于模型准备，不能误报为算子 baseline。
+
 按 vllm-model-service，用 `python -m domain_agents.common.model_service start --resolved <recipe_ref> --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service` 部署本次服务。所有后续 probe/status/smoke/stop 都使用同一 state-dir；部署状态禁止写脊柱 baseline。先 validate/probe，start 按依赖层并发发车、逐目标健康检查、全体就绪，再 smoke 验证公网入口真实请求。保存 service.json 的部署计划、session_id、期限、全部目标 PID/PGID/namespace 与日志。HTTP 200 不证明候选实现加载，仍须从真实 worker 验证当前载体/hash 及无 fallback。
 
 失败读取逐目标 receipt 和日志；卡/端口冲突不得自动换资源。start 部分失败自动逆依赖停止全部已尝试服务，状态未知不能继续。释放用同一 CLI stop，目标 supervisor 只收回本次进程组，租约到期自行停止；SSH 中断不等于服务停止，必须核实全部 stopped。切换实现时：stop 并确认全目标停止 → 切换明确载体/overlay → 部署候选计划 → 重新健康、冒烟和加载验证。保留冻结原始 recipe，候选计划仅写本工作区并做逐角色审阅；当前共享 CLI --brief 默认只接受冻结 recipe，不绕过校验自行放宽授权。
 
 ### D 模型性能基线：建立双锚
+
+执行前上报 `source_mapping/model_baseline`；完成后更新消息并引用实际基线产物。调用共享 AISBench 脚本时传 `--brief <本次任务书> --run-root <run>`，自动观察实际命令的测量步骤；退出成功不代替结果有效性与精度判定。
 
 区分三个模型实现：**任务开始态 original、上一整网验证保留态 model_best、本轮试验态 candidate**。算子内层另有 op_best，不能混淆。
 
@@ -101,6 +109,8 @@ flowchart TD
 
 ### E 整网 profiling：委托 profile-agent 子代理
 
+委托前上报 `source_mapping/model_profile`，返回后更新真实产物引用；等待子代理期间不要报告 profiling 已完成。
+
 对当前生效实现采集，通常是 model_best；若为已登记的暂留累计试验态，明确其补丁及恢复点，不冒称已验证 best。整网 profiling 的采集与分析委托 profile-agent 子代理执行；本角色负责任务书、服务与循环控制：
 
 1. 按其统一 JSON 契约写 `evidence/workflow/round-N/profiling/profiling-task.json`：`purpose` 写本轮要回答的瓶颈问题；`data_source.type=collect` 时 `service` 取本次部署的 endpoint 与模型身份（service.json）、`targets` 按拓扑选目标节点，复用新鲜且指纹匹配的 PRELUDE/上轮画像时改 `type=existing` 给数据路径；`workload` 按 brief 冻结负载形状填 input/output/concurrency，request_count 覆盖采集窗口与爬坡余量（缺省由子代理按参数生成请求，需要精确复现 AISBench case 作负载时用 external 模式：本角色经 aisbench-model-benchmark 供载、子代理只配合采集窗口）；`requirements` 写本轮分析要求（可含预热排除 JIT、通信/搬运维度）；`constraints.allow_service_restart` 恒为 false，`max_collection_rounds` 按预算显式给；`output.profile_dir`/`analysis_dir` 给工作区内绝对路径且分开。
@@ -109,6 +119,8 @@ flowchart TD
 4. 采集时吞吐不能当 D/Q 正式 perf；每次保留新实现后重新采集，回退后仅复用指纹匹配画像；不能改变实现后仍按旧热点清单批量优化。
 
 ### F–G 瓶颈分类、归因和准入
+
+进入时上报 `source_mapping/attribution`；选定热点后完成 source_mapping。换热点须重入并更新 candidate_id。
 
 在 profile-agent 子代理的报告与原始数据上，先用轻量 CSV 做计算/通信/搬运/Host/调度全局概览，再按需 MCP/DB/Timeline 深挖。按 hotspot-op-attribution 落盘候选、来源字段、占比的分母和重叠限制、真实 shape/dtype/stride/频次、来源仓/DSL、源码/wrapper/注册/dispatch/加载链和能力映射。
 
@@ -126,6 +138,8 @@ flowchart TD
 
 ### H–L 算子内层循环
 
+按真实进展分别进入/完成 `baseline`（算子基线）、`analysis`（Bound 与机制）、`optimization`（改测循环）；切换改测步骤、候选或轮次时上报 step/candidate_id/iteration。
+
 按 ops-performance-tuning Step 0–8 完整执行，不以 smoke 替代：
 
 E/G 结束后，若 H–L 不依赖在线服务，先按 C 的释放流程停止本次模型服务及供载并核验资源释放，保留部署/实现快照。不能让整网模型占卡导致单算子 OOM；O/Q 前按 C 重新部署。依赖在线抓取时先完成所需调用证据再停服。
@@ -142,11 +156,15 @@ Bound 被证伪才返回 I，通常下一机制/修复回 K。小于噪声的正
 
 ### O 回灌隔离模型并验证集成
 
+进入 `e2e_self_test/integrate`；若实际未做整网复验，不能将该阶段报告为完成。
+
 使用 vllm-operator-e2e-test，需编译时委托 ascend-op-rebuild。把**当前累计 best** 完整修改带入模型副本，记录 diff、文件归属、构建、安装/加载及恢复方式，不能只打包最后一个热点增量。
 
 Python 核 import；Triton 用独立 cache/新进程证明 JIT；AscendC/C++ 核构建产物、实际加载 hash/maps/绑定。对回灌后 wrapper/dispatch 运行真实 shape 的独立参考对齐与回归。失败不进 Q，恢复 model_best 后修复/换候选。环境/编译缺陷不能判性能负优化。
 
 ### Q 整网复验
+
+更新 `e2e_self_test/model_perf`；测完且处理 R 的保留/恢复后才完成该阶段。继续探索时回到 source_mapping。
 
 按 C 部署 candidate；复制冻结 recipe 到 workspace，经 `--candidate-resolved` 仅覆盖逐服务隔离加载/cache/cwd 路径。多目标产物先分发并核验载体指纹，节点、资源、argv 和通信配方不能漂移。按 D 完全同口径 perf。至少三轮有效样本、同一节点集同窗双侧对照；需要时按 C 释放 candidate、部署 original/model_best 测对照后切回，不能用数小时前单侧读数归因小收益。
 
@@ -240,6 +258,8 @@ python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" workflow-
 - 将示例中的路径、测量摘要和轮号替换为本次真实值。淘汰使用 `--decision rollback`。这里的 checkpoint 保存可恢复文件；R 的候选账由 workflow-evaluate 消费，两处按各自协议写入。支持库的 `test` 在完成决策和回退复验后自动发布，使用该命令的回合无需另调 checkpoint。交付的算子迭代日志只计已发布的算子候选轮。
 
 ## 5. 收尾与结构化交付
+
+进入 `delivery` 后整理交付；未执行的阶段保留 pending 或附原因 skip，不能批量补成 completed。执行终态及清场验账由 launcher 记录。
 
 按 vllm-model-service 的共享 CLI stop 逆依赖停止本次全部目标服务，核对各 supervisor 的 stopped 回执；停止本次负载、编译与解析子进程，核对端口/卡释放。只清可归属资源，不删历史 profiling 或共享 cache。连接不可达或恢复失败保留 unknown 与目标清单，不能宣称恢复完成。
 

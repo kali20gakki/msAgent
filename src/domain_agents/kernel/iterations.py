@@ -73,6 +73,9 @@ def restore(context, plan_ref: str, label: str | None = None) -> dict:
     for name, digest in expected.items():
         if name not in plan["files"] or file_hash(contained(directory / "files", name)) != digest:
             raise ContractError("candidate snapshot was modified")
+    from .progress import runtime_step
+    runtime_step(context, "optimization", "restore", candidate_id=label,
+                 message=f"Restoring measured snapshot: {label}")
     source = Path(plan["_source_path"])
     for name in plan["files"]:
         target = contained(source, name)
