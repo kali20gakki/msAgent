@@ -30,6 +30,9 @@ class OwnedExecutor:
         values=self.inputs()
         self.task_id=values['plan.json']['task_id']
         self.idle_policy=values['plan.json']['policy']
+        self.self_container=next((node['container']['id']
+            for node in values['bindings.json'].get('nodes',{}).values()
+            if isinstance(node.get('container'),dict) and node['container'].get('self') is True),None)
         self.service_id='svc-'+digest([self.task_id,bundle_digest])[:32]
         slots={g['node'] for g in values['compiled.json']['topology']['groups'].values()}
         if set(nodes)!=slots or any(node.guard.owner['task_id']!=self.task_id for node in nodes.values()):
@@ -42,6 +45,14 @@ class OwnedExecutor:
         if values['plan.json'].get('intent')!='deploy':
             raise ProtocolError('INVALID_INPUT: owned executor requires deploy plan')
         return values
+
+    def case_mode(self,values,case_id):
+        """Read the frozen evaluation mode without trusting the failure path."""
+        try:
+            plan,_=owned_eval_inputs(values['plan.json'],values['bindings.json'],self.service())
+            return next((c.get('mode','perf') for c in plan['cases'] if c['case_id']==case_id),'perf')
+        except Exception:
+            return 'perf'
 
     def service(self):
         value=load_json(self.root/'service.json')
@@ -94,14 +105,17 @@ class OwnedExecutor:
             plan,bound=owned_eval_inputs(values['plan.json'],values['bindings.json'],self.service())
             try:
                 result=self.evaluator(plan,bound,command['case_id'],folder/'benchmark',cancelled,
-                                      verified_local_host=self.verified_tester_host)
+                                      verified_local_host=self.verified_tester_host,
+                                      verified_local_container=self.self_container)
                 result=evaluation_result(result,task_id=self.task_id,operation_id=operation,
                     service_id=self.service_id,case_id=command['case_id'])
                 result['ownership']='owned'
                 atomic_json(target,result)
+                validity='performance_validity' if result['evaluation_type']=='perf' else 'accuracy_validity'
                 return 'evaluation.completed','EVALUATED',dict(service_id=self.service_id,case_id=command['case_id'],
                     result_ref=reference,result_sha256=digest(result),execution_status=result['execution_status'],
-                    evidence_status=result['evidence_status'],performance_validity=result['performance_validity'])
+                    evidence_status=result['evidence_status'],evaluation_type=result['evaluation_type'],
+                    **{validity:result[validity]})
             except Exception as error:
                 with DiagnosticStream((folder/'evaluation-error.log')) as stream:
                     traceback.print_exc(file=stream)
@@ -112,10 +126,13 @@ class OwnedExecutor:
                     cleanup=dict(cleanup_status='UNVERIFIED',reason='remote tester may still be active; service and claims retained')
                 else:
                     cleanup=self._release(values,self.service(),operation,folder)
+                mode=self.case_mode(values,command['case_id'])
+                validity='performance_validity' if mode=='perf' else 'accuracy_validity'
                 result=dict(execution_status='CANCELLED' if isinstance(error,Cancelled) else 'FAILED',
                             cleanup_status=cleanup['cleanup_status'],cleanup=cleanup,
                             error_ref='task.jsonl')
-                result=evaluation_result(dict(result,evidence_status='PARTIAL',performance_validity='UNVERIFIED'),
+                result=evaluation_result(dict(result,evidence_status='PARTIAL',evaluation_type=mode,
+                                              **{validity:'UNVERIFIED'}),
                     task_id=self.task_id,operation_id=operation,service_id=self.service_id,case_id=command['case_id'])
                 atomic_json(target,result)
                 return ('operation.cancelled' if isinstance(error,Cancelled) else 'operation.failed',
@@ -160,6 +177,10 @@ class OwnedExecutor:
                 ['npu:'+str(n) for n in groups[k]['npu_ids']]+['tcp:'+str(p) for p in groups[k]['ports']]})
             try:
                 containers=[service['containers'][k]['container_id'] for k in keys]
+                if getattr(node,'existing_container',False) is True:
+                    results[name]=node.release_existing('release-'+operation,containers,resources,
+                                                        folder/(name+'-resources.json'))
+                    continue
                 if getattr(node,'remote',False) is True:
                     results[name]=node.release_resources('release-'+operation,containers)
                     continue
@@ -175,10 +196,29 @@ class OwnedExecutor:
         return result
 
     def cancel_idle(self,operation):
-        if not (self.root/'service.json').exists():
-            return 'operation.cancelled','CANCELLED',dict(cleanup_status='VERIFIED')
-        kind,status,data=self(dict(task_id=self.task_id,kind='release',service_id=self.service_id),
-                              operation,threading.Event())
-        verified=kind=='release.completed'
-        data['cleanup_status']='VERIFIED' if verified else 'UNVERIFIED'
-        return 'operation.cancelled','CANCELLED' if verified else 'RECOVERY_REQUIRED',data
+        if (self.root/'service.json').exists():
+            kind,status,data=self(dict(task_id=self.task_id,kind='release',service_id=self.service_id),
+                                  operation,threading.Event())
+            verified=kind=='release.completed'
+            data['cleanup_status']='VERIFIED' if verified else 'UNVERIFIED'
+            return 'operation.cancelled','CANCELLED' if verified else 'RECOVERY_REQUIRED',data
+        # No service was recorded. Release claims only when durable command history
+        # proves nothing was created; otherwise keep the recovery state.
+        values=self.inputs()
+        groups=values['compiled.json']['topology']['groups']
+        results={}
+        for name,node in self.nodes.items():
+            keys=[k for k,g in groups.items() if g['node']==name]
+            resources=sorted({r for k in keys for r in
+                ['npu:'+str(n) for n in groups[k]['npu_ids']]+['tcp:'+str(p) for p in groups[k]['ports']]})
+            try:
+                results[name]=node.guard.release_unstarted(resources)
+            except Exception as error:
+                results[name]=dict(cleanup_status='UNVERIFIED',claims_released=False,
+                    error_code=str(error).split(':',1)[0] if isinstance(error,ProtocolError) else 'IO_ERROR')
+        verified=all(result['cleanup_status']=='VERIFIED' for result in results.values())
+        return ('operation.cancelled' if verified else 'operation.failed',
+                'CANCELLED' if verified else 'RECOVERY_REQUIRED',
+                dict(cleanup_status='VERIFIED' if verified else 'UNVERIFIED',
+                     claims_released=all(result.get('claims_released',False) for result in results.values()),
+                     resources=results))

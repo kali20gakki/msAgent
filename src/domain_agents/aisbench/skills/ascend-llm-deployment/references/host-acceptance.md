@@ -5,7 +5,8 @@
 deploy → eval → release（测试进程在主节点或显式绑定的远端测试机）。多节点模型部署
 已有执行路径，但首次验证应先完成单节点，再增加节点。
 
-参数必须保留用户原意，不得为上机修改。部署重试已按已确认失败、清理核验及共享期限实现；未知结果不重试。远端独立测试机需配置 tester 发布目标，行为见 remote-tester.md。缓存重置已接入，必须使用已授权的冻结逐实例目标，行为见 cache-reset.md。稳态/性能按实际证据判定；缺失时间戳、未知版本格式或路由/预热覆盖不足时返回 UNVERIFIED。测试同时核验执行、证据和资源生命周期。
+参数必须保留用户原意，不得为上机修改。部署重试已按已确认失败、清理核验及共享期限实现；未知结果不重试。远端独立测试机需配置 tester 发布目标，行为见 remote-tester.md。缓存重置仅对 owned 评测可用，必须使用已授权的冻结逐实例目标，行为见 cache-reset.md；
+`prepare-inputs(stage=eval)` 生成的 external_eval 固定 `reset_cache=false`，外部服务不承诺清缓存。稳态/性能按实际证据判定；缺失时间戳、未知版本格式或路由/预热覆盖不足时返回 UNVERIFIED。测试同时核验执行、证据和资源生命周期。
 
 ## 1. 安装与无模型检查
 
@@ -16,7 +17,7 @@ deploy → eval → release（测试进程在主节点或显式绑定的远端�
 
 ```powershell
 py -3.11 -m pip wheel --no-deps --wheel-dir dist .
-py -3.11 -m pip install dist/deploy_eval_v2-0.1.0a1-py3-none-any.whl
+py -3.11 -m pip install dist/deploy_eval_v2-<version>-py3-none-any.whl
 deploy-eval-v2 --version
 ```
 
@@ -61,8 +62,8 @@ deploy-eval-v2 --config control.json deploy --request deploy.json
 deploy-eval-v2 --config control.json wait-event --task-ref TASK --after-seq CURSOR --wait-ms 30000
 ```
 
-start.json 含 task_ref、两项摘要和一次生成并保存的 64 位十六进制 nonce。
-响应丢失后保留 nonce；不要用新 nonce 尝试绕过原身份。
+start.json 的字段见 deployment/references/requests.md，nonce 语义见 router 的 references/cli-contract.md；
+响应丢失后按原身份查询，不换 nonce 重试。
 阶段请求包含 task_ref、request_id、expected_version、wait_ms；deploy 另含
 plan_ref（bundle 摘要），eval 含 service_id/case_id，release 含 service_id。
 每次后继操作从 get-status 读取当前版本，禁止对旧事件盲发后继操作。
@@ -87,15 +88,15 @@ wait-event 的 after-seq 只使用实际交付的 next_cursor。
 | 输出 | 普通响应 <=8192 字节；日志按引用读取，原日志保留 |
 
 保留完整任务目录、请求文件、响应及现场版本；不要只保存最终 PASS。
-恢复不明资源时按初版契约进入 RECOVERY_REQUIRED，保留证据并人工现场核验，不盲目重跑。自动跨节点修复不属于初版要求。
+恢复不明资源时按初版契约进入 RECOVERY_REQUIRED，保留证据并人工现场核验，不盲目重跑。自动跨节点修复不属于初版要求。owner 可用 task 范围 cancel 发起核验收尾：无 create/unknown 命令历史才释放 claims，有则保持 RECOVERY_REQUIRED。
 
 ## 五技能安装
 
 共享 CLI 安装后，使用 `install-skills --request skills-install.json`。请求为
-`{"source":"D:/autobenchmark/skills","destination":"目标 Agent 的技能目录"}`。
+`{"source":"<repo>/.agents/skills","destination":"目标 Agent 的技能目录"}`，安装与前置检查见
+[installation.md](../../ascend-llm-router/references/installation.md)。
 安装器校验五个技能的身份和 CLI/协议声明；已存在且不同的内容返回
 REQUEST_CONFLICT，不覆盖个人草案。先核对并选择新目录进行验收。
-本次开发没有安装到个人技能目录。
 
 NPU 清理核验需要 fuser 可用且有设备检查权限；缺失工具、设备错误、
 端口占用或节点不可达均保留资源声明，不终止其他任务。

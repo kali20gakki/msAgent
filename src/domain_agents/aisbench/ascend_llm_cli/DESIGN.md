@@ -8,9 +8,9 @@
 
 部署 JSON → 现场绑定/审阅 → 冻结部署输入 → 预检/部署/健康/冒烟 → service.json。
 
-endpoint + model 或 service.json，加 case JSON 和 tester 绑定 → 独立评测输入 → 审阅冻结 → 工具依赖与健康预检 → 性能负载 → result JSON。
+endpoint + model 或 service.json，加 case JSON 和 tester 绑定 → 独立评测输入 → 审阅冻结 → 工具依赖与健康预检 → 按 case.mode 进入性能负载或原生精度任务 → result JSON。
 
-部署任务可以永不评测；评测任务可以从未部署过的外部服务开始。同一个部署服务可用于多个独立评测任务。评测故障只清理评测客户端，不授予测试任务服务释放权。健康检查或冒烟失败不得产生 deployment.ready。精度测试是后续能力，当前不接入。
+部署任务可以永不评测；评测任务可以从未部署过的外部服务开始。同一个部署服务可用于多个独立评测任务。评测故障只清理评测客户端，不授予测试任务服务释放权。健康检查或冒烟失败不得产生 deployment.ready。`perf` 与 `acc` 是同级评测分支：`acc` 只支持 AISBench 原生 `gpqa_gen_0_shot_str`（GPQA-Diamond 全量 198 题），产出 `accuracy_validity` 与百分制 `accuracy`，不采集性能指标、不重置缓存。
 
 ## 公开 JSON 与唯一 Schema
 
@@ -20,7 +20,7 @@ prepare-inputs：deploy 输入为 stage/destination/deployment/bindings；deploy
 
 service.json：包含 schema_version/task_id/service_id/ownership/endpoint/model、runtime/bundle 摘要、容器归属、保留策略、health_time 与 health_evidence_ref。引用的部署结果同时保存健康与冒烟证据。单份 service.json 是交接源，禁止再在每个操作目录复制服务副本。eval 使用其中的 endpoint/model/service_id；释放权不随对象复制传播。
 
-result JSON：包含 task/operation/service/case 身份、execution_status、evidence_status、performance_validity、actual_load、performance 及原生证据引用。性能条目以明确字段表示单位，如 duration_seconds 和 request_throughput（req/s）；未知、缺失或无效证据不可填成零。只有证据 COMPLETE 才能标记性能 VERIFIED。
+result JSON：包含 task/operation/service/case 身份、`evaluation_type`、execution_status、evidence_status、`actual_load` 及对应模式的证据引用。`evaluation_type=perf` 时使用 performance_validity、performance 与性能证据；`evaluation_type=acc` 时使用 accuracy_validity、accuracy 与 accuracy_evidence。性能条目以明确字段表示单位，如 duration_seconds 和 request_throughput（req/s）；精度沿用 AISBench 评测器的百分制 accuracy。未知、缺失或无效证据不可填成零。只有证据 COMPLETE 才能把对应有效性标记为 VERIFIED。
 
 release JSON：保存每节点资源结果与 cleanup_status。release.unverified 保留 claims，不能以请求接纳或进程退出替代释放核验。
 
@@ -30,7 +30,7 @@ release JSON：保存每节点资源结果与 cleanup_status。release.unverifie
 2. draft-review 请求引用 plan、bindings 和 runtime_sha256，生成审阅摘要；根据实际授权形成 review（APPROVED、空 unresolved、非空 evidence_refs，绑定输入摘要）。
 3. freeze-inputs 请求含 plan/bindings/review 文件路径、destination、runtime_sha256。冻结后不可手改。
 4. control.json 的 tasks[TASK] 包含 host、root、allowed_root、绝对 python；root 必须是 allowed_root 的子目录。附加节点/tester 必须与冻结输入一致。
-5. check-ready / publish-task 请求含 task_ref/runtime_archive/input_directory/runtime_sha256/bundle_sha256。前者仅做本地检查，后者发布不可变包。
+5. check-ready / publish-task 请求含 task_ref/runtime_archive/input_directory/runtime_sha256/bundle_sha256。前者仅做本地检查，后者发布不可变包。节点绑定的可选 `guard_root`（绝对路径，默认 /var/lib/deploy-eval-v2/guard）是宿主机全局的占用声明与命令日志根：必须由执行用户可写且不在任务目录内。check-ready 离线校验形状（GUARD_ROOT_INVALID），publish-task 在上传前用 SSH 验证可创建可写（GUARD_ROOT_UNAVAILABLE，未上传任何 payload，可重试）。
 6. start-task 请求含 task_ref/runtime_sha256/bundle_sha256/nonce。nonce 一次生成并保存，重试不得更换。
 
 部署-only 不绑定 tester；外部 eval 的 runtime 在测试机运行，校验 machine_id 与工具解释器。工具存在不代表依赖可导入。tester.environment 是冻结的显式环境映射，preflight、负载、postflight 使用一致环境，不自动修复环境。

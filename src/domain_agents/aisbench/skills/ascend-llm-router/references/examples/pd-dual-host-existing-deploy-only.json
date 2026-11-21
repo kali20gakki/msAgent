@@ -1,0 +1,113 @@
+{
+  "schema_version": "top-input/2",
+  "task": {
+    "id": "case-pd-deploy-only-01",
+    "action": "deploy_only",
+    "on_idle": "keep_service",
+    "control_node": "n1"
+  },
+  "nodes": {
+    "n1": {
+      "host": "example@192.0.2.32",
+      "allowed_root": "/srv/work",
+      "python": "/srv/venvs/deploy-eval/bin/python",
+      "guard_root": "/srv/guard",
+      "model_paths": {
+        "qwen3-8b": "/models/Qwen3-8B"
+      },
+      "paths": {
+        "proxy_program": "/srv/pd-proxy/proxy.py"
+      },
+      "network": {
+        "ip": "192.0.2.32",
+        "interface": "eth0"
+      },
+      "container": {
+        "id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "image": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "self": true
+      },
+      "container_work_root": "/srv/containers/work",
+      "authorization": {
+        "preempt_other_processes": false,
+        "create_work_root": true
+      }
+    },
+    "n2": {
+      "host": "example@192.0.2.33",
+      "allowed_root": "/srv/work",
+      "python": "/srv/venvs/deploy-eval/bin/python",
+      "guard_root": "/srv/guard",
+      "model_paths": {
+        "qwen3-8b": "/models/Qwen3-8B"
+      },
+      "network": {
+        "ip": "192.0.2.33",
+        "interface": "eth0"
+      },
+      "container": {
+        "id": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        "image": "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+      },
+      "container_work_root": "/srv/containers/work",
+      "authorization": {
+        "preempt_other_processes": false,
+        "create_work_root": true
+      }
+    }
+  },
+  "deployment": {
+    "id": "case-pd-deploy-only-01",
+    "topology": "pd",
+    "model": {
+      "id": "qwen3-8b",
+      "served_name": "qwen3-8b"
+    },
+    "kv_transfer": {
+      "connector": "MooncakeHybridConnector"
+    },
+    "instances": [
+      {
+        "id": "prefill",
+        "role": "prefill",
+        "node": "n1",
+        "devices": [0, 1],
+        "ports": {
+          "http": 8020,
+          "kv": 8021
+        }
+      },
+      {
+        "id": "decode",
+        "role": "decode",
+        "node": "n2",
+        "devices": [0, 1],
+        "ports": {
+          "http": 8020,
+          "kv": 8021
+        }
+      },
+      {
+        "id": "proxy",
+        "role": "proxy",
+        "node": "n1",
+        "ports": {
+          "http": 8022
+        }
+      }
+    ],
+    "endpoint": {
+      "instance": "proxy",
+      "port": "http"
+    }
+  },
+  "deliverables": {
+    "local_dir": "/srv/work/deliverables"
+  },
+  "constraints": [
+    "不修改 .agents/ 下的技能与 CLI 源码",
+    "不创建、启动、停止或删除已有容器",
+    "不读取历史任务目录、归档或回收站",
+    "阶段流程只用 deploy-eval-v2 CLI"
+  ]
+}
