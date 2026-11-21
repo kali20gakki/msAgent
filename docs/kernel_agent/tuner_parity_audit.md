@@ -6,6 +6,8 @@
 
 > **2026-11-18 工具链迁移附注**：本审计落表后，kernel 租期内的模型部署/整网性能已从 `vllm-model-service`/`aisbench-model-benchmark` 迁往 aisbench 包的 `ascend-llm-deployment`/`ascend-llm-eval`/`ascend-llm-release`（deploy-eval-v2 CLI），并删除整网精度验证环节（评测工具不提供精度测试）；随后 E 相位整网 profiling 采集分析亦从 `model-profiling-analysis` 委托给 profile-agent 原生子代理（统一 profiling-task.json 契约）。下表中涉及这两个旧技能、模型 golden 与 model-profiling-analysis 的行是迁移前的审计记录；脊柱 PRELUDE 量具链仍使用旧技能（采集操作方法文档仍指 model-profiling-analysis），kernel 角色不再装载它们。判定（tuner_workflow_eval.py）与交付协议不受迁移影响。
 
+> **2026-11-22 子代理化附注**：aisbench 包更新为解耦五技能（router/plan/deployment/eval/release）后，kernel 改以 aisbench-agent 原生子代理接入（不再直接装载阶段技能），部署/整网性能/释放全部委托子代理；新版 eval 支持 GPQA-Diamond 精度，整网精度恢复为每次 Q 复验的硬门禁。deploy-eval-v2 的 perf 口径与脊柱不同，workflow-evaluate 改以 D 段自测锚 `workflow/baseline/anchor.json` 作 original；超范围拓扑的部署回落 vllm-model-service。
+
 ## 结论与证据强度
 
 整改前存在实质遗漏，不能认为已完整对标。已修复本次确认的流程、资源和任务书缺口；模型主循环与操作能力现在有明确入口及可执行判定器。但**运行时支撑仍不完全等价，尚未完成真实模型/NPU 全链路验证**。提示词规定完整流程，不等于 Python 逐阶段强制执行，更不等于整网效果已经验证。

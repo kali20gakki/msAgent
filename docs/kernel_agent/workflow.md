@@ -4,18 +4,18 @@
 
 ## 模型与算子两层循环
 
-模型准备与测量预检 → 按完整服务图部署 → 建立 original/model_best 性能基线 → profile-agent 采集分析 → 选择热点 → 算子基线、Bound、修改、精度与性能迭代 → 回灌和集成验证 → 模型性能复验 → 保留或回退。继续时在当前调用内重新画像并选择下一热点。单算子停止不代表模型循环完成。
+模型准备与测量预检 → aisbench-agent 部署 → 建立 original 性能与 GPQA-Diamond 精度自测锚 → profile-agent 采集分析 → 选择热点 → 算子基线、Bound、修改、精度与性能迭代 → 回灌和集成验证 → 模型性能与精度复验 → 保留或回退。继续时在当前调用内重新画像并选择下一热点。单算子停止不代表模型循环完成。
 
-模型区分 original、model_best、candidate，算子区分 baseline、op_best、candidate。保留后累计修改；失败只撤销本轮变化，恢复上一 model_best 的源码和载体并复验。交付包含全部已保留修改，不能只交最后一次 diff。Kernel 不测整网精度；算子全集精度和回灌集成验证须留证，健康或冒烟不构成精度证明。
+模型区分 original、model_best、candidate，算子区分 baseline、op_best、candidate。保留后累计修改；失败只撤销本轮变化，恢复上一 model_best 的源码和载体并复验。交付包含全部已保留修改，不能只交最后一次 diff。整网精度用 GPQA-Diamond 全量 198 题测量，每次 Q 复验相对自测锚判门（`kernel.accuracy_max_drop_pp`，缺省 3.0 个百分点）；算子全集精度和回灌集成验证仍须留证，健康或冒烟不构成精度证明。
 
 ## 操作技能与资源归属
 
-共享操作技能位于 `src/domain_agents/common/skills/tuner/`，profile-agent 位于独立模块。SDK 将技能目录复制到调用插件，脚本从当前插件定位，不假定源码仓存在于运行机。
+共享操作技能位于 `src/domain_agents/common/skills/tuner/`，profile-agent 与 aisbench-agent（`src/domain_agents/aisbench/AGENT.md` + 其五个阶段技能）位于独立模块。SDK 将技能目录复制到调用插件，脚本从当前插件定位，不假定源码仓存在于运行机。
 
 | 技能或模块 | 职责 |
 |---|---|
-| vllm-model-service / common.model_service | 完整 recipe 的本地、SSH、Docker 起停；依赖图、租期、健康、冒烟与故障补偿 |
-| aisbench-model-benchmark | 从公开 API 入口测量整网性能，保留原始结果、采样口径和服务身份 |
+| aisbench-agent 子代理 | 经 deploy-eval-v2 部署（单机混部、单/双机 PD）、整网性能与 GPQA-Diamond 精度测量、释放；Kernel 写派单信封与 top_input |
+| vllm-model-service / common.model_service | aisbench-agent 支持范围外拓扑的部署/释放回落（本地、SSH、Docker；依赖图、租期、健康、冒烟与故障补偿） |
 | profile-agent 子代理 | 按自身任务协议采集、解析和分析；服务生命周期与模型循环由 Kernel 控制 |
 | hotspot-op-attribution | 热点能力映射、真实 shape、逐目标源码和加载链定位 |
 | ascend-op-rebuild / vllm-operator-e2e-test | 隔离编译、逐目标载体分发、生效与集成验证、恢复 |

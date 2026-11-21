@@ -42,8 +42,23 @@ class ModelLoopTests(unittest.TestCase):
                        "candidates": [{"id": "H1", "status": "pending", "reason": "small expected gain"}]}
         self.directory.mkdir(parents=True)
         (self.directory / "profile.md").write_text("actual profiling evidence", encoding="utf-8")
+        self.write_anchor()
         self.history = []
         self.save()
+
+    def write_anchor(self, metrics=None, accuracy=60.0, validity="VERIFIED", noise=None):
+        """D 段自测锚：aisbench-agent 同量具测得的 original 性能与 GPQA 准确率。"""
+        (self.directory / "baseline").mkdir(exist_ok=True)
+        (self.directory / "baseline/perf-report.json").write_text('{"perf": "raw"}', encoding="utf-8")
+        (self.directory / "baseline/acc-report.json").write_text('{"accuracy": "raw"}', encoding="utf-8")
+        anchor = {"schema_version": 1, "tool": "deploy-eval-v2",
+                  "metrics": metrics or {"throughput_qps": 100},
+                  "accuracy": {"value": accuracy, "validity": validity,
+                               "evidence": ["workflow/baseline/acc-report.json"]},
+                  "evidence": ["workflow/baseline/perf-report.json"]}
+        if noise is not None:
+            anchor["noise_band_pct"] = noise
+        atomic_json(self.directory / "baseline/anchor.json", anchor)
 
     def save(self):
         atomic_json(self.directory / "candidates.json", self.ledger)
@@ -57,10 +72,14 @@ class ModelLoopTests(unittest.TestCase):
         return {"id": candidate_id, "status": "tested", "reason": "measured no gain",
                 "evidence": [f"workflow/{candidate_id}.json"]}
 
-    def record(self, metric=100):
-        self.history.append({"round": len(self.history) + 1, "metrics": {"throughput_qps": metric},
+    def record(self, metric=100, accuracy=60.0, validity="VERIFIED"):
+        number = len(self.history) + 1
+        (self.directory / f"acc-{number}.json").write_text('{"accuracy": "raw"}', encoding="utf-8")
+        self.history.append({"round": number, "metrics": {"throughput_qps": metric},
                              "precision_pass": True, "service_stable": True,
                              "comparable": True, "load_verified": True,
+                             "accuracy": {"value": accuracy, "validity": validity,
+                                          "evidence": [f"workflow/acc-{number}.json"]},
                              # Regression: claimed zero and budget true must not be trusted.
                              "candidates_remaining": 0, "budget_exhausted": True})
 
@@ -247,6 +266,109 @@ class ModelLoopTests(unittest.TestCase):
         atomic_json(path, {"kernel": {}, "tuning": {}})
         with self.assertRaisesRegex(ContractError, "cannot coexist"):
             load_config(self.context)
+
+    def test_accuracy_gate_boundary_keeps_at_threshold_and_rolls_back_beyond(self):
+        # 双向对照：下降恰为阈值（3.0pp）保留；超阈值即便吞吐超噪声也按精度失败回退。
+        self.record(103, accuracy=57.0)
+        self.save()
+        verdict = evaluate_model_loop(self.context)
+        self.assertEqual(verdict["directive"], "keep")
+        self.assertEqual(verdict["best_round"], 1)
+        self.assertEqual(verdict["accuracy_gate"]["rounds"][0]["pass"], True)
+        self.assertAlmostEqual(verdict["accuracy_gate"]["rounds"][0]["drop_pp"], 3.0)
+        self.history[0]["accuracy"]["value"] = 56.5
+        self.save()
+        verdict = evaluate_model_loop(self.context)
+        self.assertEqual(verdict["directive"], "rollback")
+        self.assertEqual(verdict["best_round"], 0)
+        self.assertEqual(verdict["accuracy_gate"]["rounds"][0]["pass"], False)
+        self.assertEqual(verdict["consecutive_no_gain"], 1)
+
+    def test_unverified_candidate_accuracy_fails_the_gate(self):
+        self.record(110, accuracy=60.0, validity="UNVERIFIED")
+        self.save()
+        verdict = evaluate_model_loop(self.context)
+        self.assertEqual(verdict["directive"], "rollback")
+        self.assertNotEqual(verdict["stop_reason"], "goal_reached")
+
+    def test_accuracy_threshold_is_configurable_and_validated(self):
+        self.configure({"accuracy_max_drop_pp": 5})
+        self.record(103, accuracy=56.0)
+        self.save()
+        self.assertEqual(evaluate_model_loop(self.context)["directive"], "keep")
+        self.configure({"accuracy_max_drop_pp": 0})
+        self.assertEqual(evaluate_model_loop(self.context)["directive"], "rollback")
+        for value in (-1, None, "3", True):
+            with self.subTest(value=value):
+                self.configure({"accuracy_max_drop_pp": value})
+                with self.assertRaises(ContractError):
+                    load_config(self.context)
+        self.configure({})
+        self.assertEqual(load_config(self.context)["options"]["accuracy_max_drop_pp"], 3.0)
+
+    def test_passing_precision_record_requires_whole_network_accuracy(self):
+        self.record(103)
+        del self.history[0]["accuracy"]
+        self.save()
+        with self.assertRaisesRegex(ContractError, "accuracy"):
+            evaluate_model_loop(self.context)
+        # 算子/集成精度已失败的轮不必再测整网精度（不部署 candidate）。
+        self.history[0]["precision_pass"] = False
+        self.save()
+        self.assertEqual(evaluate_model_loop(self.context)["directive"], "rollback")
+
+    def test_model_measurements_require_a_verified_anchor(self):
+        self.record(103)
+        self.save()
+        (self.directory / "baseline/anchor.json").unlink()
+        with self.assertRaisesRegex(ContractError, "anchor"):
+            evaluate_model_loop(self.context)
+        self.write_anchor(validity="UNVERIFIED")
+        with self.assertRaisesRegex(ContractError, "VERIFIED"):
+            evaluate_model_loop(self.context)
+        self.write_anchor(metrics={"request_throughput": 3.2})
+        with self.assertRaisesRegex(ContractError, "judge metric"):
+            evaluate_model_loop(self.context)
+        # history 为空（F 段首次登记候选）时尚无测量，不要求锚。
+        (self.directory / "baseline/anchor.json").unlink()
+        self.history = []
+        self.save()
+        self.assertEqual(evaluate_model_loop(self.context)["action"], "continue")
+
+    def test_anchor_replaces_spine_baseline_and_rescales_judge(self):
+        # 自测锚 200（脊柱基线 100、judge 105）：目标等比换算为 210，收益相对锚计算。
+        self.write_anchor(metrics={"throughput_qps": 200}, noise=2)
+        self.record(206)
+        self.save()
+        verdict = evaluate_model_loop(self.context)
+        self.assertEqual(verdict["action"], "continue")
+        self.assertEqual(verdict["directive"], "keep")
+        self.assertAlmostEqual(verdict["cumulative_gain_pct"], 3.0)
+        effective = read_json(self.directory / "effective-kernel-config.json")
+        self.assertAlmostEqual(effective["judge"]["value"], 210)
+        self.assertEqual(self.context.brief["baseline_reference"]["metrics"]["throughput_qps"], 100)
+        # 锚噪声 2 大于 brief 噪声 1：1.5% 的增益落在噪声内，只能暂留。
+        self.history[0]["metrics"]["throughput_qps"] = 203
+        self.save()
+        self.assertEqual(evaluate_model_loop(self.context)["directive"], "tentative")
+        self.history[0]["metrics"]["throughput_qps"] = 211
+        self.save()
+        self.assertEqual(evaluate_model_loop(self.context)["stop_reason"], "goal_reached")
+        validate_model_stop(self.context, self.output())
+
+    def test_changed_anchor_or_accuracy_evidence_invalidates_stop(self):
+        self.record(106)
+        self.save()
+        self.assertEqual(evaluate_model_loop(self.context)["stop_reason"], "goal_reached")
+        validate_model_stop(self.context, self.output())
+        (self.directory / "acc-1.json").write_text('{"accuracy": "edited"}', encoding="utf-8")
+        with self.assertRaisesRegex(ContractError, "stale"):
+            validate_model_stop(self.context, self.output())
+        evaluate_model_loop(self.context)
+        validate_model_stop(self.context, self.output())
+        self.write_anchor(accuracy=61.0)
+        with self.assertRaisesRegex(ContractError, "stale"):
+            validate_model_stop(self.context, self.output())
 
     def test_bad_kernel_config_is_rejected(self):
         for options in ({"max_rounds": True}, {"no_gain_rounds": 0}, {"cann_auto_clone": "false"},

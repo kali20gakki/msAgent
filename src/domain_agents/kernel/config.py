@@ -8,6 +8,8 @@ from pathlib import Path
 from .context import contained, digest
 from .contracts import ContractError, finite_number, read_json
 
+DEFAULT_ACCURACY_MAX_DROP_PP = 3.0
+
 
 def load_config(context):
     ref = context.brief["baseline_reference"]["launch"]["recipe_ref"]
@@ -24,6 +26,9 @@ def load_config(context):
         raise ContractError("kernel must be an object")
     options = {"goal_throughput_pct": None, "max_rounds": None,
                "no_gain_rounds": None, "no_gain_pct": context.brief["baseline_reference"]["noise_band_pct"],
+               # 整网精度门（GPQA-Diamond 全量 198 题，1 题≈0.5pp、复测波动约 ±3pp）：
+               # 候选准确率相对 D 段自测锚允许下降的百分点上限。
+               "accuracy_max_drop_pp": DEFAULT_ACCURACY_MAX_DROP_PP,
                "cann_auto_clone": False}
     options.update(raw)
     if context.brief["process"].get("round_budget") is not None and not context.brief["process"].get("budget_control") and any(
@@ -33,14 +38,14 @@ def load_config(context):
         value = options[key]
         if value is not None and (type(value) is not int or value < 1):
             raise ContractError(f"kernel.{key} must be a positive integer or null")
-    for key in ("goal_throughput_pct", "no_gain_pct"):
+    for key in ("goal_throughput_pct", "no_gain_pct", "accuracy_max_drop_pp"):
         value = options[key]
         if value is not None:
             finite_number(value, f"kernel.{key}")
             if value < 0 or (key == "goal_throughput_pct" and value == 0):
                 raise ContractError(f"kernel.{key} must be {'positive' if key.startswith('goal') else 'nonnegative'}")
-        elif key == "no_gain_pct":
-            raise ContractError("kernel.no_gain_pct cannot be null")
+        elif key != "goal_throughput_pct":
+            raise ContractError(f"kernel.{key} cannot be null")
     if type(options["cann_auto_clone"]) is not bool:
         raise ContractError("kernel.cann_auto_clone must be boolean")
     brief = copy.deepcopy(context.brief)
