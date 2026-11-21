@@ -243,6 +243,44 @@ def test_subagent_prompt_educates_fresh_foreground_spawns(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("data_json,expected_data", [
+    pytest.param({"report_path": "report.md", "ranks": [0, 1]}, {"report_path": "report.md", "ranks": [0, 1]},
+                 id="embedded-object"),
+    pytest.param('{"report_path": "report.md"}', {"report_path": "report.md"}, id="encoded-object"),
+    pytest.param(None, None, id="null"),
+])
+def test_native_report_accepts_object_data_json(tmp_path, data_json, expected_data):
+    async def scenario():
+        _, graph = setup_graph(tmp_path)
+        await graph.options()
+        child = await spawn(graph)
+        report = json.dumps({"text": "done", "data_json": data_json})
+        await graph.stop_hook({"agent_id": "agent-child", "last_assistant_message": report}, None, None)
+        result = json.loads((child.trace.path / "result.json").read_text())
+        assert result["status"] == "completed", result
+        assert result["data"] == expected_data
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("data_json", [
+    pytest.param([1, 2], id="embedded-list"),
+    pytest.param("[1, 2]", id="encoded-list"),
+])
+def test_native_report_rejects_non_object_data_json(tmp_path, data_json):
+    async def scenario():
+        _, graph = setup_graph(tmp_path)
+        await graph.options()
+        child = await spawn(graph)
+        report = json.dumps({"text": "done", "data_json": data_json})
+        await graph.stop_hook({"agent_id": "agent-child", "last_assistant_message": report}, None, None)
+        result = json.loads((child.trace.path / "result.json").read_text())
+        assert result["status"] == "failed", result
+        assert result["error"]["code"] == "invalid_output"
+
+    asyncio.run(scenario())
+
+
 def test_distinct_backend_env_uses_independent_job(tmp_path):
     async def scenario():
         _, graph = setup_graph(tmp_path, independent=True)
