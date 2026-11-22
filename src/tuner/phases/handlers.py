@@ -900,7 +900,7 @@ def _domain_brief(
         dataset_ref = None
     # 卡号解析单源：生成器内部的解析器直用（再写一份必然漂移——
     # 「一个字段两套契约」的老病）
-    grant = dbrief.lease_from_resolved(resolved, int(lease_window_s), slot=str(inputs.get("slot") or ""))
+    grant = dbrief.lease_from_resolved(resolved, int(lease_window_s))
     return dbrief.build_domain_brief(
         dbrief.DomainBriefSources(
             run_dir=run_dir,

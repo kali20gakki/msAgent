@@ -5,39 +5,13 @@ from __future__ import annotations
 from domain_agents.common.model_service.plan import resources, validate_plan
 
 
-def optix_extra_ports(deployment):
-    """Native flat-pool DP coordinator ports for a single-card 1P1D layout.
-
-    Other layouts require a topology-aware allocator; fail closed rather than
-    authorize guessed ports. The plugin still validates its actual placement.
-    """
-    plan = validate_plan(deployment)
-    if plan["mechanism"] != "pd_disaggregated":
-        raise ValueError("PD deployment is required")
-    by_id = {node["id"]: node for node in plan["nodes"]}
-    roles = {role: [s for s in plan["services"] if s["role"] == role]
-             for role in ("prefill", "decode")}
-    if any(len(roles[role]) != 1 or len(roles[role][0]["cards"]) != 1 for role in roles):
-        raise ValueError("OptiX port allocation currently supports one single-card service per PD role")
-    result = {}
-    for role, port in (("prefill", 12345), ("decode", 13345)):
-        host = by_id[roles[role][0]["node"]]["host"]
-        result.setdefault(host, []).append(port)
-    return result
-
-
 def validate_pd_grant(plan, grant):
     nodes, ports = resources(plan)
     if nodes != grant["nodes"]:
         raise ValueError("deployment resources differ from lease")
     actual = {host: set(values) for host, values in grant["service_ports"].items()}
     original = {host: set(values) for host, values in ports.items()}
-    if actual == original:
-        return
-    authorized = {host: set(values) for host, values in ports.items()}
-    for host, extra in optix_extra_ports(plan).items():
-        authorized[host].update(extra)
-    if actual != authorized:
+    if actual != original:
         raise ValueError("deployment resources differ from lease")
 
 
