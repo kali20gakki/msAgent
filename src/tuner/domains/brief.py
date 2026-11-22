@@ -140,12 +140,16 @@ class LeaseGrant:
     ports_by_host: dict[str, list[int]] = field(default_factory=dict)
 
 
-def lease_from_resolved(resolved: dict, lease_window_s: int) -> LeaseGrant:
+def lease_from_resolved(resolved: dict, lease_window_s: int, *, slot: str = "") -> LeaseGrant:
     """Resolve authorization coordinates once, preserving legacy scalar inputs."""
     if resolved.get("deployment") is not None:
         from domain_agents.common.model_service.plan import resources, validate_plan
         plan = validate_plan(resolved["deployment"])
         nodes, ports = resources(plan)
+        if slot == "hyperparam" and plan["mechanism"] == "pd_disaggregated":
+            from domain_agents.optix.pd_resources import optix_extra_ports
+            for host, extra in optix_extra_ports(plan).items():
+                ports[host] = sorted(set(ports[host]) | set(extra))
         if any(not node["cards"] for node in nodes):
             raise ValueError("handoff hardware/grant requires NPU cards on each host; place CPU-only router on an allocated compute host")
         return LeaseGrant(cards=tuple(nodes[0]["cards"]), service_ports=tuple(ports[nodes[0]["host"]]),
@@ -556,7 +560,12 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
             raise ValueError("deployment resources differ from the explicit multi-node grant")
         from domain_agents.common.model_service.plan import resources
         _, ports = resources(deployment)
-        if {h: set(p) for h, p in ports.items()} != {h: set(p) for h, p in grant_section["service_ports"].items()}:
+        expected_ports = {h: set(p) for h, p in ports.items()}
+        if slot == "hyperparam" and deployment["mechanism"] == "pd_disaggregated":
+            from domain_agents.optix.pd_resources import optix_extra_ports
+            for node_host, extra in optix_extra_ports(deployment).items():
+                expected_ports[node_host].update(extra)
+        if expected_ports != {h: set(p) for h, p in grant_section["service_ports"].items()}:
             raise ValueError("deployment ports differ from the explicit grant")
         anchor = next(n for n in hardware["nodes"] if n["cards"])
         host, cards = anchor["host"], tuple(anchor["cards"])
