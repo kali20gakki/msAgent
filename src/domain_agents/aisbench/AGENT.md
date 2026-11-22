@@ -30,7 +30,7 @@ tools: Read, Glob, Grep, Bash, Write, Edit
 | `top_input` | 是 | top_input 的绝对路径；派单方已用 `validate-top-input` 校验通过。你仍须复核一次，`valid=false` 时一次性列全缺口并停止 |
 | `environment` | 是 | `existing` / `owned`，派单方给出的运行时结论，须与 top_input 投影一致；不一致即停止回报，不自行改判 |
 | `measurement` | 否 | 仅 `eval_mode=perf`：`{"repeats": N, "case_id_prefix": "<前缀>"}`，见 §4.3 |
-| `launch_overrides` | 否 | 仅含部署的动作：`{"<instance id>": {"env": {"KEY": "值"}}}`，见 §4.2 |
+| `launch_overrides` | 否 | 仅含部署的动作：`{"<instance id>": {"env": {"KEY": "整值"}, "env_prepend": {"KEY": "前置路径"}}}`，见 §4.2 |
 | `output.report` | 是 | 回交报告的绝对路径；写入与 data_json 同一个对象 |
 
 信封缺必填、路径不存在、字段与 top_input 矛盾时不执行任何 CLI 阶段，报告 `status.execution=REJECTED` 并在 `issues` 一次性列全。
@@ -47,7 +47,12 @@ tools: Read, Glob, Grep, Bash, Write, Edit
 ### 4.2 部署（`deploy_only`）
 
 - `task.on_idle` 必为 `keep_service`：服务部署就绪后保留，交回 service handle，由派单方后续另派评测或释放。
-- `launch_overrides` 是派单方对**启动环境**的显式授权追加，典型用途是候选实现的隔离加载路径（`PYTHONPATH`、`TRITON_CACHE_DIR`、`ASCEND_CUSTOM_OPP_PATH` 等）。把它物化进 plan 对应实例的 `launch.env`，在审阅摘要中逐键标为「派单方显式覆盖」并记录被覆盖的模板原值；值必须是不含 `$` 的字面字符串（路径须绝对）。它不授权修改 `args`、`devices`、`ports`、`program`、模型或拓扑；实例 id 不存在或值不合规时拒收整单。
+- `launch_overrides` 是派单方对**启动环境**的显式授权追加：冻结配方的启动环境（original 与 candidate 都带），以及候选实现的隔离加载路径（Python overlay、`TRITON_CACHE_DIR`、custom OPP 等）。物化进 plan 对应实例的 `launch.env`，在审阅摘要中逐键标为「派单方显式覆盖」并记录模板原值与 bootstrap 后原值。它不授权修改 `args`、`devices`、`ports`、`program`、`bootstrap`、模型或拓扑。
+  - **生效顺序**：deploy-eval-v2 的启动脚本先 `source` 实例 `bootstrap`（CANN/ATB 的 `set_env.sh`），再逐键 `export KEY=<字面值>`（shlex 引号，不展开 `$`）。因此 `launch.env` 的值是**整值替换** bootstrap 已设的同名变量。
+  - **`env`**：整值写入。若某键在 bootstrap 后已有不同的值，在审阅摘要中列出被替换的原值；其中路径列表类变量 `PYTHONPATH`、`LD_LIBRARY_PATH`、`ASCEND_CUSTOM_OPP_PATH`、`PATH` 不得经 `env` 整值替换——拒收整单，要求派单方改用 `env_prepend`。
+  - **`env_prepend`**：只用于上述路径列表类变量，值为冒号分隔的绝对路径。在目标实例所在节点/容器内用该实例的 bootstrap 求出原值 V（如 `bash -c '<bootstrap> >/dev/null 2>&1; printf %s "$PYTHONPATH"'`，命令与输出留证），写入 `launch.env` 的字面值为 `<前置路径>:V`（V 为空时只写前置路径）。V 求不出时不部署、拒收整单。
+  - **禁用键**：`HCCL_IF_BASE_PORT`、`HCCL_IF_IP`、`VLLM_HOST_IP`、`GLOO_SOCKET_IFNAME`、`TP_SOCKET_IFNAME`、`HCCL_SOCKET_IFNAME`、`ASCEND_RT_VISIBLE_DEVICES`、`ASCEND_VISIBLE_DEVICES`、`VLLM_SERVER_DEV_MODE` 由 bindings/placement/编译器管理，出现在 `env` 或 `env_prepend` 任一处即拒收整单。
+  - 值必须是不含 `$` 的字面字符串，路径须为容器内可见的绝对路径；同一键同时出现在 `env` 与 `env_prepend`、实例 id 不存在或值不合规时拒收整单。
 - `deployment.ready` 后核对 service_id、endpoint、model、ownership、健康/冒烟证据与保留策略，再回交。HTTP 200 只证明服务可达，不证明候选实现已加载——加载证明归派单方。
 
 ### 4.3 评测（`eval_only`）
@@ -55,6 +60,7 @@ tools: Read, Glob, Grep, Bash, Write, Edit
 - 对 `evaluation.service` 指向的服务评测，不取得其部署、重启或释放权限；收尾按 eval 技能的 external_eval 流程：核验 `evaluation.completed` 与服务仍健康 → `cancel(scope=task)` 终结本评测会话 → 原 nonce `stop-runtime`。这些动作不停止被测服务。
 - **perf**：负载取自 `evaluation.params`（concurrency、input_tokens、output_tokens、formal_requests、num_warmups、steady_state、request_rate、shared_prefix_ratio 等 case 已声明字段），物化进 `cases[]` 并标为用户显式值；不得为观测更多数据改动负载。`measurement.repeats=N` 时在同一评测任务内物化 N 个参数完全相同的 perf case，case_id 为 `<case_id_prefix>-r1 … -rN`，顺序执行；未给时 N=1。
   - 每个 perf case 结束后，按 eval 技能的原生证据规则定位 AISBench 原生时间戳目录（含 `performances/`），运行 `python <归一化脚本> --run-dir <该目录> --output <task_root>/agent-output/<case_id>/perf_normalized.json`。
+  - **统计段必须与 case 一致**：deploy-eval-v2 只在 `steady_state=true` 时对 `stable` 段、否则对 `total` 段判 `performance_validity`；归一化脚本总是优先取 `stable` 段。核对 `perf_normalized.json` 的 `metric_stage` 等于该 case 应取的段（`steady_state=true`→`stable`，否则→`total`）；不一致时该 case 的 `metrics` 写 `null`、`performance_validity` 记 `UNVERIFIED`，在 `issues` 写明两侧统计段，不得把另一段的读数当本 case 结果。
   - 报告指标按下表映射，读不到的键不写、不填零：`throughput_qps ← output_throughput`（输出 token/s）、`ttft_ms ← median_ttft_ms`、`tpot_ms ← median_tpot_ms`、`itl_ms ← median_itl_ms`、`request_throughput ← request_throughput`（req/s，异量纲，仅作参考）。
   - 每个 case 原样报告 `performance_validity`；不挑最好单次、不丢弃失败或 UNVERIFIED 的 case。
 - **acc**：只支持 GPQA-Diamond 全量 198 题 + `gpqa_gen_0_shot_str`。只转发 AISBench 评测器返回的百分制 `accuracy`、`num_samples` 与 `accuracy_validity`，不从预测文件重算；日志或 summary 缺失时保持 `UNVERIFIED` 并保留原值。

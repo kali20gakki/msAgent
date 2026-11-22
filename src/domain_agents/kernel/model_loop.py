@@ -23,6 +23,7 @@ EVALUATOR = (Path(__file__).resolve().parents[1] / "common/skills/tuner/"
              "tuner-workflow-controller/scripts/tuner_workflow_eval.py")
 # D 段自测锚（相对 evidence/workflow/）：aisbench-agent 同量具测得的 original 性能与整网精度。
 ANCHOR = "baseline/anchor.json"
+ACCURACY_TOLERANCE_PP = 1e-9
 
 
 def _directory(context):
@@ -131,15 +132,18 @@ def _number(value, field, *, positive=False):
 
 
 def _accuracy(context, entry, field, fingerprints):
-    """整网精度读数：AISBench 评测器返回的百分制 accuracy＋validity＋原生证据引用。"""
+    """整网精度读数：AISBench 评测器返回的百分制 accuracy＋样本数＋validity＋原生证据引用。"""
     if not isinstance(entry, dict):
         raise ContractError(f"model loop requires {field} as an object")
     value = _number(entry.get("value"), f"{field}.value")
     if value > 100:
         raise ContractError(f"{field}.value must be a 0-100 percentage")
+    samples = entry.get("num_samples")
+    if type(samples) is not int or samples < 1:
+        raise ContractError(f"{field}.num_samples must be a positive integer")
     validity = _text(entry.get("validity"), f"{field}.validity")
     _evidence(context, entry.get("evidence"), fingerprints)
-    return value, validity
+    return value, samples, validity
 
 
 def _anchor(context, fingerprints, required):
@@ -154,7 +158,8 @@ def _anchor(context, fingerprints, required):
             raise ContractError(f"model measurements require the D-phase anchor workflow/{ANCHOR}")
         return None
     anchor = read_json(path)
-    fingerprints[path.relative_to(context.evidence).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    fingerprints[path.relative_to(context.evidence).as_posix()] = sha256
     if anchor.get("schema_version") != 1:
         raise ContractError("anchor schema_version must be 1")
     metrics = anchor.get("metrics")
@@ -166,10 +171,11 @@ def _anchor(context, fingerprints, required):
     if noise is not None:
         _number(noise, "anchor noise_band_pct")
     _evidence(context, anchor.get("evidence"), fingerprints)
-    value, validity = _accuracy(context, anchor.get("accuracy"), "anchor.accuracy", fingerprints)
+    value, samples, validity = _accuracy(context, anchor.get("accuracy"), "anchor.accuracy", fingerprints)
     if validity != "VERIFIED":
         raise ContractError("anchor accuracy must be VERIFIED before it can gate candidates")
-    return {"metrics": metrics, "noise_band_pct": noise, "accuracy": value}
+    return {"metrics": metrics, "noise_band_pct": noise, "accuracy": value,
+            "num_samples": samples, "sha256": sha256}
 
 
 def _loop_config(context, history, fingerprints):
@@ -188,6 +194,12 @@ def _loop_config(context, history, fingerprints):
         key = f"{axis}_ms" if axis in {"ttft", "tpot", "itl"} else axis
         if key not in anchor["metrics"]:
             raise ContractError(f"anchor lacks the no-regression axis {key}")
+    # 锚一经有模型测量即冻结：每条记录绑定其测量时的锚，就地重建锚会让旧读数
+    # 静默换基线比较（best_round/无提升计数随之漂移），因此拒绝判定。
+    for record in history:
+        if isinstance(record, dict) and record.get("anchor_sha256") != anchor["sha256"]:
+            raise ContractError(f"model-history round {record.get('round')} anchor_sha256 does not match "
+                                f"workflow/{ANCHOR}; the anchor is frozen once model measurements exist")
     # 目标随锚等比换算：脊柱口径的绝对目标在新量具上按同一相对幅度生效。
     spine = _number(reference["metrics"].get(metric), f"brief baseline {metric}", positive=True)
     judge["value"] = judge["value"] * anchor["metrics"][metric] / spine
@@ -206,10 +218,14 @@ def _gate_accuracy(context, history, anchor, max_drop, fingerprints):
         entry = {"round": record.get("round"), "accuracy": None, "drop_pp": None,
                  "validity": None, "pass": None}
         if record.get("precision_pass") is True:
-            value, validity = _accuracy(context, record.get("accuracy"),
-                                        f"round {record.get('round')} accuracy", fingerprints)
+            value, samples, validity = _accuracy(context, record.get("accuracy"),
+                                                 f"round {record.get('round')} accuracy", fingerprints)
+            if samples != anchor["num_samples"]:
+                raise ContractError(f"round {record.get('round')} accuracy covers {samples} samples, "
+                                    f"anchor covers {anchor['num_samples']}; accuracy is not comparable")
             drop = anchor["accuracy"] - value
-            passed = validity == "VERIFIED" and drop <= max_drop
+            # 百分制读数相减有浮点误差（跨二进制阶时如 64.4-61.4 > 3.0）：恰在阈值上的下降按通过处理。
+            passed = validity == "VERIFIED" and drop <= max_drop + ACCURACY_TOLERANCE_PP
             entry.update(accuracy=value, drop_pp=drop, validity=validity, **{"pass": passed})
             if not passed:
                 record["precision_pass"] = False

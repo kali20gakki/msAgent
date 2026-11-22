@@ -75,7 +75,7 @@ D 段必须写 `workflow/baseline/anchor.json`，判定器以它替换 brief 的
 {"schema_version": 1, "tool": "deploy-eval-v2",
  "metrics": {"throughput_qps": 812.4, "ttft_ms": 95.1, "tpot_ms": 18.2},
  "noise_band_pct": 1.4,
- "accuracy": {"value": 61.62, "validity": "VERIFIED",
+ "accuracy": {"value": 61.62, "num_samples": 198, "validity": "VERIFIED",
               "evidence": ["workflow/aisbench/dispatch/002-eval-acc/report.json"]},
  "evidence": ["workflow/aisbench/dispatch/001-eval-perf/report.json"]}
 ```
@@ -83,11 +83,16 @@ D 段必须写 `workflow/baseline/anchor.json`，判定器以它替换 brief 的
 - `metrics` 必须含 judge 指标与全部 no_regression 轴；judge 目标按 `锚/脊柱基线`
   等比换算（`goal_throughput_pct` 覆盖同样换算）；噪声取 brief 与锚的较大值。
 - 锚的 accuracy 必须 VERIFIED；有任何模型测量（history 非空）时锚必须存在。
+- 锚一经有模型测量即冻结：每条 history 记录带 `anchor_sha256`（锚文件字节的
+  sha256），与现锚不符即拒绝判定——就地重建锚会让旧读数静默换基线比较。
 - `precision_pass=true` 的 history 记录必须带
-  `"accuracy": {"value", "validity", "evidence"}`。命令按
+  `"accuracy": {"value", "num_samples", "validity", "evidence"}`，`num_samples`
+  必须等于锚的样本数（子集读数不可比，拒绝判定）。命令按
   `validity==VERIFIED 且 锚准确率−value ≤ kernel.accuracy_max_drop_pp`（缺省 3.0
-  个百分点）判门，未过即把该轮视作精度失败交共享评估器（rollback、计无提升）；
+  个百分点，比较带 1e-9 浮点容差）判门，未过即把该轮视作精度失败交共享评估器（rollback、计无提升）；
   门禁明细写入 `decision.json` 的 `accuracy_gate`。锚与精度证据的 hash 进入 receipt。
+- 阈值与 GPQA 复测波动同量级（198 题一题≈0.505pp，3.0 实际等于「多错不超过 5 题」）；
+  单次锚对单次候选可能误拒无害候选，调阈值或多次测锚前先看 `accuracy_gate` 明细。
 
 ```yaml
 kernel:
