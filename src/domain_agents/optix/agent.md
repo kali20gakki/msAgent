@@ -21,4 +21,6 @@ PD 寻优由 OptiX 原生 Skill 完成：生成候选、执行、分析、独立
 
 指标口径：当前 Tuner brief 的 throughput_qps 基线源于 output_throughput（输出 token/s），不是请求数/s；OptiX 的 generate_speed 对应输出 token/s，throughput 是请求/s。比较前以实际执行版本和同一 AISBench 输出核实，不得混用。
 
+PD 回账：`expected_effect.metric` 使用 `output_tokens_per_second`。`claimed_summary.claimed_throughput` 的 `throughput_qps` 字段只能填写真实请求数/s；若只有输出 token/s，则省略该字段，并在 `claimed_vs` 或 `status_detail` 注明输出 token/s 的基线和候选值及单位，禁止把 token/s 填入 qps 字段。
+
 最佳结果交接：export_best_config.py 产出 best_result.json 和 serve_command.json 后，可用 Tuner Python 运行 python -m domain_agents.optix.delivery --brief <workspace>/handoff_brief.json --run-dir <workspace内OptiX运行目录> 生成唯一 proposal。交卷前停止本次启动的服务并释放租借资源；result.json 必须包含真实状态、provenance 和 proposal 相对路径，并与 SDK data_json 一致。导出失败不得编造结果。

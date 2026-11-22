@@ -85,10 +85,10 @@ def build_proposal(brief, workspace, run_dir):
         "rationale": "OptiX 真实寻优及独立复测的 P/D 参数差异。",
         "evidence_refs": refs,
         "expected_effect": {
-            "metric": brief["objective"]["maximize"],
+            "metric": "output_tokens_per_second",
             "delta_pct": delta,
             "confidence": "low",
-            "conditions": "OptiX 独立复测；Tuner 尚未验收",
+            "conditions": "OptiX 输出 token/s 独立复测；Tuner 尚未验收；brief throughput_qps 为历史命名",
         },
         "internal_validation": {
             "self_tested": True,

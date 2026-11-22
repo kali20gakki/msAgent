@@ -63,6 +63,8 @@ def test_pd_delivery_exports_only_changed_parameters_and_real_gain(tmp_path, mon
     proposal = build_proposal(brief, tmp_path, run)
     assert proposal["change"]["pd_parameter_delta"] == {"MAX_NUM_SEQS_prefill": {"baseline": 8, "winner": 16}}
     assert proposal["expected_effect"]["delta_pct"] == pytest.approx(20)
+    assert proposal["expected_effect"]["metric"] == "output_tokens_per_second"
+    assert proposal["internal_validation"]["observed"]["metric"] == "output_tokens_per_second"
     assert "Tuner 尚未验收" in proposal["expected_effect"]["conditions"]
     verification["status"] = "pending"
     (run / "pd_search_summary.json").write_text(json.dumps({"verification": verification}), encoding="utf-8")
