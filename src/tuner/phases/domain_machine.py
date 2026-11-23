@@ -372,7 +372,7 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
     if state == DOMAIN_SPAWN:
         # 发车闸（预算门复核——派发前后各核一次，闸面同源）
         if not dispatch_gate_open(
-            inputs.get("remaining_budget_s"), inputs.get("min_run_window_s")
+            inputs.get("dispatch_available_s", inputs.get("remaining_budget_s")), inputs.get("min_run_window_s")
         ):
             return _decision(
                 DOMAIN_CONTROL,
@@ -533,7 +533,7 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
     实测增益的来源也消失）：增益 None＝关门（无证据不续走，保守侧）。
     """
     gates: dict[str, bool] = {}
-    if inputs.get("goal_reached"):
+    if inputs.get("goal_reached") and not inputs.get("round_budget_active"):
         return pm.Decision(
             target=pm.CLOSE,
             reason=pm.ExitReason.TARGET_REACHED,
@@ -593,6 +593,12 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
             detail=f"域轮终局（{outcome}）＋链内未访域——链序前向推进"
             "（脊柱自判：五裁①）",
         )
+
+    if inputs.get("round_budget_active"):
+        reason = pm.ExitReason.STOP_ROUND_QUOTA if inputs.get("round_budget_fulfilled") else pm.ExitReason.STOP_ROUND_SHORTFALL
+        return pm.Decision(target=pm.CLOSE, reason=reason,
+                           predicate_inputs=inputs, gate_results={"allocation_chain_finished": True},
+                           detail="已分配域链结束；配额履行情况见 round-usage.json，不重发配额")
 
     # 三闸（链尾 reloop／非终局 CONTROL 入口兜底——全走同一条续走判据）。
     # 搜索空间门吃 status：交卷自申报终局（failed/exhausted/completed——

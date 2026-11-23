@@ -123,10 +123,13 @@ class ProgressSnapshot:
     running_tasks: list[RunningTask] = field(default_factory=list)
     task_history: list[TaskHistoryEntry] = field(default_factory=list)
     stopped: str = ""
+    round_budget: dict[str, Any] | None = None
 
     def key_lines(self) -> list[str]:
         """出：人可读的摘要行集（纯文本渲染的最小面，供调试与纯终端）。"""
         lines = []
+        from tuner.round_budget import progress_lines
+        lines.extend(progress_lines(self.round_budget))
         if self.phase:
             lines.append(f"phase: {self.phase} (round {self.round_no})")
         for task in self.running_tasks:
@@ -283,7 +286,13 @@ class RunMonitor:
         self._drain_events()
         self._refresh_prelude()
         self._refresh_kernel_flow()
+        from tuner.round_budget import summary
+        try:
+            rounds = summary(self.run_dir)
+        except (OSError, ValueError, KeyError):
+            rounds = None
         return ProgressSnapshot(
+            round_budget=rounds,
             run_dir=str(self.run_dir),
             phase=self._phase,
             round_no=self._round_no,

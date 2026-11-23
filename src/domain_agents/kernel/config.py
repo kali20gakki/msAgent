@@ -26,6 +26,9 @@ def load_config(context):
                "no_gain_rounds": None, "no_gain_pct": context.brief["baseline_reference"]["noise_band_pct"],
                "cann_auto_clone": False}
     options.update(raw)
+    if context.brief["process"].get("round_budget") is not None and any(
+            options[k] is not None for k in ("max_rounds", "no_gain_rounds")):
+        raise ContractError("round_budget conflicts with kernel.max_rounds/no_gain_rounds")
     for key in ("max_rounds", "no_gain_rounds"):
         value = options[key]
         if value is not None and (type(value) is not int or value < 1):

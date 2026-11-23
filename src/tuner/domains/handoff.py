@@ -140,6 +140,7 @@ _PROCESS_KEYS = frozenset(
         "deadline_wall_clock_s",
         "budget",
         "time_budget",
+        "round_budget",
         "prior_state",
     }
 )
@@ -193,6 +194,8 @@ def validate_domain_brief(data: Any, *, path: str) -> list[FieldError]:
     _check_resource_grant(data["resource_grant"], path=path, errors=errors)
     _check_shared_evidence(data["shared_evidence"], path=path, errors=errors)
     _check_process(data["process"], path=path, errors=errors)
+    if isinstance(data["process"], dict) and "round_budget" in data["process"] and data.get("schema_version") != "1.5":
+        errors.append(FieldError(path, "schema_version", "round_budget requires brief schema 1.5"))
     return errors
 
 
@@ -363,7 +366,7 @@ def _check_meta(data: dict, *, path: str, errors: list[FieldError]) -> None:
     可能合法的槧位名」（闭合词表，context-free）；是否**真的注册了**是
     注册/验账层才知道的事（持有注册面上下文），不在此重复判。
     """
-    if data["schema_version"] != BRIEF_SCHEMA_VERSION:
+    if data["schema_version"] not in (BRIEF_SCHEMA_VERSION, "1.5"):
         _err(
             errors,
             path,
@@ -1081,6 +1084,12 @@ def _check_process(group: Any, *, path: str, errors: list[FieldError]) -> None:
         _err(errors, path, "process", f"类型应为对象，实际为 {type(group).__name__}")
         return
     _reject_unknown(group, _PROCESS_KEYS, where="process", errors=errors)
+    if "round_budget" in group:
+        from domain_agents.common.round_budget import validate_grant
+        try:
+            validate_grant(group["round_budget"])
+        except ValueError as exc:
+            errors.append(FieldError(path, "process.round_budget", str(exc)))
 
     _check_str_at(group, "workspace_dir", where="process", errors=errors)
     for key in ("scratch_dir", "evidence_dir"):

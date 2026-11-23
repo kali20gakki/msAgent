@@ -368,6 +368,8 @@ def main() -> int:
     parser.add_argument("--output", default=None, help="resolved JSON 落盘路径（默认只打 stdout）")
     parser.add_argument("--orchestration-mode", action="store_true",
                         help="仅解析部署与基准配置，不校验角色自有的 profiling 参数")
+    parser.add_argument("--total-rounds", type=int, default=None, help="覆盖总业务轮数")
+    parser.add_argument("--legacy-round-limits", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     WARNINGS.clear()  # 模块级收集器幂等（重复调用/测试同进程多跑不累积）
@@ -402,6 +404,29 @@ def main() -> int:
     if legacy_kernel:
         kernel_raw["kernel"] = raw["tuning"]
     kernel_args, kernel_src = _merge_section(kernel_raw, "kernel", DEFAULT_KERNEL_ARGS)
+    round_config = None
+    legacy_limits = any((kernel_raw.get("kernel") or {}).get(k) is not None
+                        for k in ("max_rounds", "no_gain_rounds"))
+    if args.legacy_round_limits and ("round_budget" in raw or args.total_rounds is not None):
+        print("[ERROR] --max-rounds conflicts with round_budget/--total-rounds", file=sys.stderr)
+        return 1
+    if "round_budget" in raw or args.total_rounds is not None or not (legacy_limits or args.legacy_round_limits):
+        try:
+            from domain_agents.common.round_budget import config as round_options
+        except ModuleNotFoundError:
+            # The bundled skill can also be invoked by absolute path outside the repo cwd.
+            import runpy
+            round_options = runpy.run_path(str(Path(__file__).resolve().parents[4] / "round_budget.py"))["config"]
+        try:
+            round_config = round_options(raw.get("round_budget", {}))
+            if args.total_rounds is not None:
+                round_config = round_options({**round_config, "total_rounds": args.total_rounds})
+            if legacy_limits:
+                raise ValueError("round_budget conflicts with explicit kernel.max_rounds/no_gain_rounds")
+        except ValueError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
+        kernel_args["max_rounds"] = kernel_args["no_gain_rounds"] = None
     _validate_kernel(kernel_args)
     bench_args, bench_src = _merge_section(raw, "bench", DEFAULT_BENCH_ARGS)
     _validate_bench(bench_args)
@@ -468,6 +493,7 @@ def main() -> int:
         cfg["tokenizer"] = cfg["model_path"]
 
     resolved = {
+        **({"round_budget": round_config} if round_config is not None else {}),
         "config_path": str(Path(args.config).resolve()),
         **cfg,
         "serve_args": serve_args,
@@ -495,6 +521,7 @@ def main() -> int:
             **aisbench,
         },
         "value_source": {**source,
+                         "round_budget": "cli" if args.total_rounds is not None else "file" if "round_budget" in raw else "default",
                          "serve_args": "file" if raw.get("serve_args") else "default",
                          "kernel": kernel_src,
                          "bench": bench_src,

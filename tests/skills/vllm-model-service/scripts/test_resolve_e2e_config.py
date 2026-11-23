@@ -31,7 +31,7 @@ from resolve_e2e_config import main  # noqa: E402
 import pytest
 
 
-def _run_resolve(monkeypatch, tmp_path: Path, kernel_yaml: str, *, orchestration=False, expected_code=0) -> dict:
+def _run_resolve(monkeypatch, tmp_path: Path, kernel_yaml: str, *, orchestration=False, expected_code=0, extra_args=()) -> dict:
     """跑脚本主入口，出 resolved JSON 内容（warnings 字段是断言对象）。"""
     model = tmp_path / "model"
     model.mkdir(exist_ok=True)
@@ -46,8 +46,27 @@ def _run_resolve(monkeypatch, tmp_path: Path, kernel_yaml: str, *, orchestration
         ["resolve_e2e_config.py", "--config", str(cfg), "--output", str(out)]
         + (["--orchestration-mode"] if orchestration else []),
     )
+    sys.argv.extend(extra_args)
     assert main() == expected_code
     return json.loads(out.read_text(encoding="utf-8")) if expected_code == 0 else {}
+
+
+def test_round_defaults_and_cli_override(monkeypatch, tmp_path):
+    resolved = _run_resolve(monkeypatch, tmp_path, "")
+    assert resolved["round_budget"]["total_rounds"] == 10
+    assert resolved["kernel"]["no_gain_rounds"] is None
+    resolved = _run_resolve(monkeypatch, tmp_path, "round_budget:\n  total_rounds: 5\n",
+                            extra_args=["--total-rounds", "3"])
+    assert resolved["round_budget"]["total_rounds"] == 3
+    assert resolved["value_source"]["round_budget"] == "cli"
+
+
+def test_legacy_round_limits_and_conflicts(monkeypatch, tmp_path):
+    resolved = _run_resolve(monkeypatch, tmp_path, "", extra_args=["--legacy-round-limits"])
+    assert "round_budget" not in resolved
+    assert resolved["kernel"]["no_gain_rounds"] == 3
+    _run_resolve(monkeypatch, tmp_path, "kernel:\n  max_rounds: 3\nround_budget:\n  total_rounds: 3\n", expected_code=1)
+    _run_resolve(monkeypatch, tmp_path, "", extra_args=["--total-rounds", "0"], expected_code=1)
 
 
 def test_smoke_tuning_caliber_lands_in_warnings(monkeypatch, tmp_path):
@@ -113,7 +132,8 @@ def test_defaults_are_production_caliber(monkeypatch, tmp_path):
     """
     resolved = _run_resolve(monkeypatch, tmp_path, "")
     assert resolved["kernel"]["max_rounds"] is None
-    assert resolved["kernel"]["no_gain_rounds"] == 3
+    assert resolved["kernel"]["no_gain_rounds"] is None
+    assert resolved["round_budget"]["total_rounds"] == 10
     assert resolved["kernel"]["baseline_max_age_hours"] is None
     assert resolved["warnings"] == []
 

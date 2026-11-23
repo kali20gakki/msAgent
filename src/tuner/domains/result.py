@@ -77,6 +77,7 @@ RESULT_TOP_LEVEL = (
     "private_state",
     "claimed_summary",
     "provenance",
+    "round_usage",
 )
 
 # 嵌套结构键词表（§4；值映射面/迭代账面除外，见模块 docstring）
@@ -155,7 +156,7 @@ _ABS_POINTER_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/])")
 _RESULT_REQUIRED = tuple(
     k
     for k in RESULT_TOP_LEVEL
-    if k not in ("status_detail", "iteration_log", "private_state")
+    if k not in ("status_detail", "iteration_log", "private_state", "round_usage")
 )
 
 
@@ -192,7 +193,15 @@ def validate_domain_result(data: Any, *, path: str) -> list[FieldError]:
     if missing:
         return errors  # 顶层缺段＝根因已点名，段内级联只会出噪音
 
-    if data["schema_version"] != RESULT_SCHEMA_VERSION:
+    if "round_usage" in data:
+        from domain_agents.common.round_budget import validate_usage
+        try:
+            validate_usage(data["round_usage"])
+        except ValueError as exc:
+            errors.append(FieldError(path, "round_usage", str(exc)))
+        if data.get("schema_version") != "1.4":
+            errors.append(FieldError(path, "schema_version", "round_usage requires result schema 1.4"))
+    if data["schema_version"] not in (RESULT_SCHEMA_VERSION, "1.4"):
         errors.append(
             FieldError(
                 path,

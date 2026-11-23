@@ -93,6 +93,9 @@ class DomainEntry:
     invocation: tuple[str, ...]
     lease_window_s_default: int = DEFAULT_LEASE_WINDOW_S
     min_run_window_s: int = DEFAULT_MIN_RUN_WINDOW_S
+    round_protocol: str | None = None
+    round_unit: str | None = None
+    round_validator: str | None = None
 
 
 @dataclass(frozen=True)
@@ -123,6 +126,9 @@ class DomainRegistry:
 BUILTIN_AGENTS: dict[str, dict] = {
     pm.KERNEL_SLOT_KEY: {
         "entry": "kernel-agent",
+        "round_protocol": "round_budget/v1",
+        "round_unit": "kernel_operator_e2e/v1",
+        "round_validator": "domain_agents.kernel.round_budget:verify_usage",
         "invocation": (
             PYTHON_PLACEHOLDER,
             "-m",
@@ -177,6 +183,9 @@ def _builtin_entry(slot: str, payload: dict) -> DomainEntry:
         min_run_window_s=int(
             payload.get("min_run_window_s", DEFAULT_MIN_RUN_WINDOW_S)
         ),
+        round_protocol=payload.get("round_protocol"),
+        round_unit=payload.get("round_unit"),
+        round_validator=payload.get("round_validator"),
     )
 
 

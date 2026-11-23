@@ -124,8 +124,10 @@ def _evaluator():
     return runpy.run_path(str(EVALUATOR))["evaluate"]
 
 
-def _verdict(context, history, remaining, budget_exhausted, config, fingerprints):
-    verdict = _evaluator()(config["brief"], history, checkpoint={
+def _verdict(context, history, remaining, budget_exhausted, config, fingerprints, *, allow_running=False):
+    quota = context.brief["process"].get("round_budget")
+    verdict = _evaluator()(config["brief"], history,
+                           policy={"continue_after_goal": True} if quota else None, checkpoint={
         "candidates_remaining": remaining, "budget_exhausted": budget_exhausted})
     path = _directory(context) / "operator-attempts.json"
     account = read_json(path) if path.exists() else {"attempts": []}
@@ -140,9 +142,14 @@ def _verdict(context, history, remaining, budget_exhausted, config, fingerprints
     by_round = {r["round"]: r for r in history} if verdict["action"] != "blocked" else {}
     for index, attempt in enumerate(attempts, 1):
         if (not isinstance(attempt, dict) or type(attempt.get("attempt")) is not int
-                or attempt["attempt"] != index or not isinstance(attempt.get("candidate_id"), str)):
+                or (not quota and attempt["attempt"] != index)
+                or (quota and (attempt["attempt"] < 1 or index > 1 and attempt["attempt"] <= attempts[index - 2]["attempt"]))
+                or not isinstance(attempt.get("candidate_id"), str)):
             raise ContractError("operator attempts must have contiguous numbers and candidate IDs")
         if attempt.get("state") != "completed":
+            if quota and allow_running and index == len(attempts) and attempt.get("state") == "running":
+                # Preview adoption before operator-finish can verify final keep/rollback.
+                continue
             raise ContractError("finish the running operator attempt before model delivery/evaluation")
         trial = read_json(_evidence(context, [attempt.get("trial")], fingerprints)[0])
         if trial.get("candidate_id") != attempt["candidate_id"] or trial.get("outcome") not in OUTCOMES:
@@ -163,8 +170,10 @@ def _verdict(context, history, remaining, budget_exhausted, config, fingerprints
         improved = gain > threshold
         best = after
         no_gain = 0 if improved else no_gain + 1
-    if assigned != list(range(1, len(history) + 1)) and (
-            attempts or options["max_rounds"] is not None or options["no_gain_rounds"] is not None):
+    running_preview = bool(quota and allow_running and attempts and attempts[-1].get("state") == "running")
+    if (assigned != list(range(1, len(history) + 1)) and not (
+            running_preview and assigned == list(range(1, len(assigned) + 1))) and (
+            attempts or options["max_rounds"] is not None or options["no_gain_rounds"] is not None)):
         raise ContractError("each model measurement must belong to exactly one completed operator attempt")
     if options["max_rounds"] is not None or options["no_gain_rounds"] is not None:
         ledger = read_json(_directory(context) / "candidates.json")
@@ -172,6 +181,25 @@ def _verdict(context, history, remaining, budget_exhausted, config, fingerprints
         if any(c["status"] == "tested" and c["id"] not in accounted for c in ledger["candidates"]):
             raise ContractError("tested candidates require a completed operator attempt, including local failures")
     verdict.update(operator_attempts=len(attempts), consecutive_no_gain_operators=no_gain)
+    if quota and verdict["action"] != "blocked":
+        from .round_budget import state, tally
+        progress = state(context)
+        count = tally(context, attempts, history)
+        if count != progress["completed_rounds"]:
+            raise ContractError("operator account is not committed with the business round checkpoint")
+        reason = ("budget" if budget_exhausted else "quota_fulfilled" if count == quota["assigned_rounds"]
+                  else "candidates_exhausted" if remaining == 0
+                  else "attempt_limit" if progress["attempts_started"] >= quota["attempt_limit"] and not progress.get("active_attempt") else None)
+        directive = verdict["rounds"][-1]["directive"] if verdict["rounds"] else "continue"
+        if running_preview:
+            verdict.update(action="continue", stop_reason=None, directive=directive,
+                           completed_rounds=count, assigned_rounds=quota["assigned_rounds"],
+                           finish_operator_required=True)
+            return verdict
+        verdict.update(action="stop" if reason else "continue", stop_reason=reason,
+                       directive="restore_best" if reason else directive,
+                       completed_rounds=count, assigned_rounds=quota["assigned_rounds"])
+        return verdict
     if verdict["action"] == "continue":
         reason = ("max_rounds" if options["max_rounds"] is not None and len(attempts) >= options["max_rounds"]
                   else "no_gain" if options["no_gain_rounds"] is not None and no_gain >= options["no_gain_rounds"]
@@ -182,6 +210,14 @@ def _verdict(context, history, remaining, budget_exhausted, config, fingerprints
 
 
 def start_operator(context, candidate_id):
+    quota = context.brief["process"].get("round_budget")
+    path = _directory(context) / "operator-attempts.json"
+    if quota and path.exists():
+        account = read_json(path)
+        if account.get("attempts") and account["attempts"][-1]["state"] == "running":
+            if account["attempts"][-1]["candidate_id"] == candidate_id:
+                return account["attempts"][-1]
+            raise ContractError("another operator attempt is running")
     verdict = evaluate_model_loop(context)
     if verdict["action"] != "continue":
         raise ContractError(f"cannot start another operator: {verdict['action']} / {verdict.get('stop_reason')}")
@@ -191,6 +227,19 @@ def start_operator(context, candidate_id):
     path = _directory(context) / "operator-attempts.json"
     account = read_json(path) if path.exists() else {"attempts": []}
     entry = {"attempt": len(account["attempts"]) + 1, "candidate_id": candidate_id, "state": "running"}
+    if quota:
+        from .round_budget import operator_identity, start_attempt
+        candidate = next(c for c in ledger["candidates"] if c["id"] == candidate_id)
+        identity = operator_identity(candidate)
+        if any(a.get("business_round_no") is not None and a.get("operator_identity") == identity for a in account["attempts"]):
+            raise ContractError("hotspot already consumed a business round")
+        completed = [a for a in account["attempts"] if a.get("business_round_no") is not None]
+        if completed:
+            previous = read_json(_evidence(context, [completed[-1]["trial"]], {})[0])["integration"]
+            if ledger["implementation"] != previous["effective_implementation"]:
+                raise ContractError("refresh profiling for the retained implementation before selecting the next hotspot")
+        active = start_attempt(context, candidate_id, identity)
+        entry.update(attempt=active["attempt"], operator_identity=identity, business_round_no=None)
     account["attempts"].append(entry)
     atomic_json(path, account)
     from .progress import runtime_account
@@ -201,6 +250,14 @@ def start_operator(context, candidate_id):
 def finish_operator(context, trial_ref, model_rounds):
     path = _directory(context) / "operator-attempts.json"
     account = read_json(path)
+    quota = context.brief["process"].get("round_budget")
+    if quota and account.get("attempts") and account["attempts"][-1].get("state") == "completed":
+        last = account["attempts"][-1]
+        if last.get("trial") == trial_ref and last.get("model_rounds") == model_rounds:
+            from .round_budget import state, publish_attempt
+            if state(context).get("active_attempt") is not None:
+                publish_attempt(context, account)
+            return last
     if not account.get("attempts") or account["attempts"][-1]["state"] != "running":
         raise ContractError("no running operator attempt")
     entry = account["attempts"][-1]
@@ -217,6 +274,14 @@ def finish_operator(context, trial_ref, model_rounds):
     if trial["outcome"] == "gain" and not model_rounds:
         raise ContractError("operator gain is not a model gain; attach model measurements or report no_gain")
     entry.update(state="completed", trial=trial_ref, model_rounds=model_rounds)
+    if quota:
+        from .round_budget import state, validate_completed, publish_attempt
+        if validate_completed(context, entry, trial, history):
+            entry["business_round_no"] = state(context)["completed_rounds"] + 1
+        publish_attempt(context, account)
+        from .progress import runtime_account
+        runtime_account(context, entry=entry)
+        return entry
     atomic_json(path, account)
     from .progress import runtime_account
     runtime_account(context, entry=entry)
@@ -238,7 +303,7 @@ def evaluate_model_loop(context):
     remaining_s = context.remaining(allow_expired=True)
     budget = remaining_s <= RESERVE_SECONDS
     config = load_config(context)
-    verdict = _verdict(context, history, remaining, budget, config, fingerprints)
+    verdict = _verdict(context, history, remaining, budget, config, fingerprints, allow_running=True)
     atomic_json(directory / "effective-kernel-config.json", {k: v for k, v in config.items() if k != "brief"})
     atomic_json(directory / "decision.json", verdict)
     receipt = {"brief_sha256": digest(context.brief), "ledger_sha256": digest(ledger),
@@ -260,6 +325,19 @@ def _attempts_digest(context):
 
 def validate_model_stop(context, result):
     """Recompute the verdict before normal delivery, including negative exhausted."""
+    if context.brief["process"].get("round_budget") is not None:
+        from .round_budget import usage
+        from domain_agents.common.round_budget import validate_usage
+        reported = validate_usage(result.get("round_usage"))
+        if reported != usage(context, reason=reported["shortfall_reason"]):
+            raise ContractError("delivery round_usage differs from committed checkpoint")
+        if result.get("status") in {"failed", "needs_input"}:
+            expected_reason = "needs_input" if result["status"] == "needs_input" else "execution_failed"
+            if reported["quota_status"] != "fulfilled" and reported["shortfall_reason"] != expected_reason:
+                raise ContractError("failure status differs from round shortfall reason")
+            return
+        if result.get("status") in NORMAL_STATUSES and not requires_model_loop(context):
+            raise ContractError("normal quota delivery requires the persisted model loop")
     if result.get("status") not in NORMAL_STATUSES or not requires_model_loop(context):
         return
     directory = _directory(context)
@@ -285,5 +363,9 @@ def validate_model_stop(context, result):
             raise ContractError("model loop stop verdict does not match replay")
         if verdict.get("action") != "stop":
             raise ContractError("model loop requires continue: execute directive and return to E/G")
+        if context.brief["process"].get("round_budget") and reported["quota_status"] != "fulfilled":
+            reason = {"budget": "time_exhausted"}.get(verdict["stop_reason"], verdict["stop_reason"])
+            if reported["shortfall_reason"] != reason:
+                raise ContractError("round shortfall reason differs from evaluated stop")
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise ContractError(f"normal model delivery requires workflow-evaluate stop: {exc}") from exc

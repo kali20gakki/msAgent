@@ -72,17 +72,22 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 #     seed: 0               # 采样种子，前后两轮锁定
 #     temperature: 0        # 采样温度，固定 0
 
+# ==================== workflow 总业务轮数 ====================
+# 缺省总量10；只有支持轮次协议的角色参与归一化分配。当前只有 Kernel 支持，
+# 所以下面总量3将全部分给 Kernel，一次调用完成三个不同热点的优化、合入复测。
+round_budget:
+  total_rounds: 3
+  # weights: {kernel: 0.25}      # 四个角色默认各0.25；未接入或跳过时平均分给其余角色
+  # exact_rounds: {kernel: 3}    # 可固定角色轮数，剩余量必须有其他已接入角色承接
+
 # ==================== Kernel 内部循环控制 ====================
 # 解析后冻结在 resolved.json，由 Kernel 读取；以下展示默认值。
 
 kernel:
-  # 本次 Kernel 调用内算子优化任务上限；null 不限制。
-  # 同一任务内部改码/编译/多次整网复测不重复计数；与 CLI --max-rounds 不同。
-  max_rounds: null
   # 整网吞吐提升百分比；null 沿用 brief 目标，配置数值时覆盖本角色目标。
   goal_throughput_pct: null
-  # 连续多少个完成的算子任务没有可靠整网提升则停止；null 禁用。
-  no_gain_rounds: 3
+  # 新配额模式不配置 max_rounds/no_gain_rounds；目标与无收益不提前取消配额。
+  # 旧模式（删除 round_budget 后）可显式配置这两个数量上限以保持旧行为。
   # 无提升阈值（%），实际使用 max(此值, 冻结噪声)；单算子 speedup 不计。
   no_gain_pct: 2.0
   # 选中 CANN 算子且需要源码时，允许自动获取配套版本；缺失默认 true。

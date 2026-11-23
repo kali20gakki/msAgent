@@ -1,0 +1,167 @@
+"""Exact workflow allocation, frozen resume, protocol and chain routing."""
+
+from dataclasses import replace
+
+import pytest
+
+from domain_agents.common.round_budget import PROTOCOL, config
+from tuner.domains.registry import DomainRegistry, builtin_registry
+from tuner.phases import domain_machine as dm, model as pm
+from tuner.round_budget import allocate, ensure_plan, grant, read_plan, record_usage
+
+
+def all_roles():
+    kernel = builtin_registry().entry_for("kernel")
+    return DomainRegistry({s: replace(kernel, slot=s, round_unit=kernel.round_unit if s == "kernel" else f"{s}/v1")
+                           for s in ("kernel", "serving", "quant", "hyperparam")})
+
+
+def test_defaults_only_allocate_to_capable_roles():
+    options, counts = allocate({}, builtin_registry())
+    assert options["total_rounds"] == 10
+    assert counts == {"kernel": 10}
+    assert allocate({}, all_roles())[1] == {"kernel": 3, "serving": 3, "quant": 2, "hyperparam": 2}
+
+
+def test_equal_defaults_redistribute_across_participating_roles():
+    registry = all_roles()
+    for slots, expected in [
+        (("kernel", "serving", "hyperparam"), {"kernel": 4, "serving": 3, "hyperparam": 3}),
+        (("kernel", "quant"), {"kernel": 5, "quant": 5}),
+    ]:
+        participating = DomainRegistry({s: registry.entry_for(s) for s in slots})
+        assert allocate({}, participating)[1] == expected
+    assert allocate({"total_rounds": 12}, registry)[1] == dict.fromkeys(registry.entries, 3)
+
+
+def test_user_weight_override_still_takes_priority():
+    assert allocate({"total_rounds": 10, "weights": {"kernel": 0.75}}, all_roles())[1] == {
+        "kernel": 5, "serving": 2, "quant": 2, "hyperparam": 1}
+
+
+def test_exact_and_largest_remainder():
+    assert allocate({"total_rounds": 6, "exact_rounds": {"kernel": 3}}, all_roles())[1] == {
+        "kernel": 3, "serving": 1, "quant": 1, "hyperparam": 1}
+    assert allocate({"total_rounds": 3}, builtin_registry())[1] == {"kernel": 3}
+    with pytest.raises(ValueError, match="remaining"):
+        allocate({"total_rounds": 6, "exact_rounds": {"kernel": 3}}, builtin_registry())
+
+
+@pytest.mark.parametrize("raw", [{"total_rounds": True}, {"total_rounds": 0}, {"total_rounds": 1.5},
+                                     {"weights": {"kernel": float("nan")}}, {"weights": {"kernel": -1}},
+                                     {"exact_rounds": {"kernel": False}}, {"weights": {"unknown": 1}},
+                                     {"unknown": 1}, {"weights": None}])
+def test_invalid_configuration(raw):
+    with pytest.raises(ValueError):
+        config(raw)
+
+
+def test_explicit_unready_or_skipped_domain_rejected():
+    for key in ("weights", "exact_rounds"):
+        with pytest.raises(ValueError, match="hyperparam"):
+            allocate({key: {"hyperparam": 1}}, builtin_registry())
+    with pytest.raises(ValueError, match="kernel"):
+        allocate({"exact_rounds": {"kernel": 0}, "total_rounds": 3}, all_roles())
+
+
+def test_plan_is_frozen_across_registration_and_resume(tmp_path):
+    original = ensure_plan(tmp_path, {"total_rounds": 3}, builtin_registry())
+    assert grant(tmp_path, "kernel")["assigned_rounds"] == 3
+    assert ensure_plan(tmp_path, {"total_rounds": 3}, all_roles()) == original
+    with pytest.raises(ValueError, match="changed"):
+        ensure_plan(tmp_path, {"total_rounds": 4}, all_roles())
+    with pytest.raises(ValueError, match="capability"):
+        ensure_plan(tmp_path, {"total_rounds": 3}, DomainRegistry({}))
+    path = tmp_path / "state/round-plan.json"
+    path.write_text(path.read_text().replace('"total_rounds": 3', '"total_rounds": 4'))
+    with pytest.raises(ValueError, match="checksum"):
+        read_plan(tmp_path)
+
+
+def test_existing_plan_keeps_allocation_when_defaults_change(tmp_path, monkeypatch):
+    import tuner.round_budget as budget
+    registry = all_roles()
+    with monkeypatch.context() as patch:
+        patch.setattr(budget, "DEFAULT_WEIGHTS", dict(zip(registry.entries, (0.30, 0.28, 0.14, 0.28))))
+        original = ensure_plan(tmp_path, {}, registry)
+    resumed = ensure_plan(tmp_path, {}, registry)
+    assert resumed == original
+    assert {s: v["assigned_rounds"] for s, v in resumed["allocations"].items()} == {
+        "kernel": 3, "serving": 3, "quant": 1, "hyperparam": 3}
+
+
+def test_usage_is_replacement_not_addition(tmp_path):
+    ensure_plan(tmp_path, {"total_rounds": 3}, builtin_registry())
+    value = {"completed_rounds": 2, "quota_status": "running"}
+    record_usage(tmp_path, "kernel", value)
+    record_usage(tmp_path, "kernel", value)
+    import json
+    assert json.loads((tmp_path / "state/round-usage.json").read_text())["completed_rounds"] == 2
+
+
+def test_exact_mode_ignores_goal_and_never_reloops():
+    inputs = {"round_budget_active": True, "goal_reached": True, "remaining_budget_s": 20000,
+              "min_run_window_s": 600, "round_outcome": "delivered", "result_status": "completed"}
+    result = dm.control_decision({**inputs, "next_domain_phase": pm.DOMAIN_HYPERPARAM})
+    assert result.target == pm.DOMAIN_HYPERPARAM
+    assert dm.control_decision(inputs).target == pm.CLOSE
+    assert dm.control_decision(inputs).reason == pm.ExitReason.STOP_ROUND_SHORTFALL
+    assert dm.control_decision({**inputs, "round_budget_fulfilled": True}).reason == pm.ExitReason.STOP_ROUND_QUOTA
+    assert dm.control_decision({**inputs, "round_budget_active": False}).reason == pm.ExitReason.TARGET_REACHED
+
+
+def test_capabilities_are_explicit():
+    registry = builtin_registry()
+    assert registry.entry_for("kernel").round_protocol == PROTOCOL
+    assert registry.entry_for("hyperparam").round_protocol is None
+
+
+def test_coordinator_freezes_and_routes_only_allocated_roles(tmp_path):
+    import json
+    from tuner.coordinator import Coordinator
+    resolved_path = tmp_path / "baseline/resolved.json"
+    resolved_path.parent.mkdir()
+    resolved_path.write_text(json.dumps({"kernel": {}, "round_budget": {"total_rounds": 3}}))
+    coordinator = Coordinator(tmp_path, "test-rounds")
+    try:
+        assert coordinator._round_plan()["allocations"]["kernel"]["assigned_rounds"] == 3
+        assert coordinator._domain_registry()[0].slots_in_order() == ("kernel",)
+        assert read_plan(tmp_path) == coordinator._round_plan()
+        coordinator.params["total_rounds"] = 4
+        with pytest.raises(ValueError, match="changed"):
+            coordinator._round_plan()
+    finally:
+        coordinator.close()
+
+
+def test_new_brief_carries_the_frozen_allocation(tmp_path):
+    from test_domain_brief_and_verify import _sources
+    from tuner.domains.brief import build_domain_brief
+    from tuner.domains.handoff import validate_domain_brief
+    ensure_plan(tmp_path, {"total_rounds": 3}, builtin_registry())
+    brief = build_domain_brief(_sources(run_dir=str(tmp_path), slot="kernel", round_no=1))
+    assert brief["schema_version"] == "1.5"
+    assert brief["process"]["round_budget"] == grant(tmp_path, "kernel")
+    assert validate_domain_brief(brief, path="test") == []
+
+
+def test_future_role_validator_is_called_and_must_confirm_persisted_usage(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from tuner.round_budget import verify_usage
+    registry = all_roles()
+    ensure_plan(tmp_path, {"total_rounds": 4}, registry)
+    brief = {"domain": "quant", "brief_id": "quant-call", "process": {"round_budget": grant(tmp_path, "quant")}}
+    value = {"allocation_id": grant(tmp_path, "quant")["allocation_id"], "assigned_rounds": 1,
+             "completed_rounds": 1, "quota_status": "fulfilled", "shortfall_reason": None, "state_ref": "existing.json"}
+    calls = []
+
+    def adapter(incoming, root, claimed):
+        calls.append((incoming, root, claimed))
+        return value
+
+    monkeypatch.setattr("tuner.round_budget.importlib.import_module", lambda _: SimpleNamespace(verify_usage=adapter))
+    assert verify_usage(tmp_path, brief, {"brief_id": "quant-call", "round_usage": value}) == value
+    assert calls == [(brief, tmp_path, value)]
+    with pytest.raises(ValueError, match="persisted"):
+        verify_usage(tmp_path, brief, {"brief_id": "quant-call", "round_usage": {
+            **value, "completed_rounds": 0, "quota_status": "unfulfilled", "shortfall_reason": "candidates_exhausted"}})

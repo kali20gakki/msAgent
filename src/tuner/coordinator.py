@@ -256,6 +256,12 @@ class Coordinator:
         # 预算同时约束 agent 调起（见 _agent_deadline）。原先调起读的是一个没有
         # 产出方的 params["deadline"]，故从没被限制过
         self._run_deadline = deadline
+        from tuner.round_budget import read_plan
+        if read_plan(self.run_dir) is not None and self.params.get("budget_minutes") is not None:
+            created = datetime.fromisoformat(self.store.get_run()["created_at"]).timestamp()
+            left = float(self.params["budget_minutes"]) * 60 - (time.time() - created)
+            deadline = min(deadline, time.monotonic() + left) if deadline is not None else time.monotonic() + left
+            self._run_deadline = deadline
         # 入口即一个 tick 边界：合法的暂停请求在此停泊（含 spawn 后立刻 pause 的
         # 竞态情形）；死进程遗留的请求（pid 对不上）在此收尸——resume 不被旧请求绊住
         paused = self._consume_pause_request(ticks)
@@ -388,7 +394,7 @@ class Coordinator:
         )
 
         # 用户声明目标达到后，待在飞任务清场再收口。
-        if pm.outer_of(phase) not in (pm.CLOSE, pm.BLOCKED):
+        if pm.outer_of(phase) not in (pm.CLOSE, pm.BLOCKED) and self._round_plan() is None:
             from tuner.state import decision as sd
 
             verdict = sd.objective_attained(self.run_dir)
@@ -667,7 +673,39 @@ class Coordinator:
         """返回内置 agent 登记表；跳过名单只影响可选域，kernel 始终在场。"""
         from tuner.domains import registry as dreg
 
-        return dreg.builtin_registry(skip=self._skip_domains()), []
+        registry = dreg.builtin_registry(skip=self._skip_domains())
+        plan = self._round_plan()
+        if plan is not None:
+            registry = dreg.DomainRegistry({s: e for s, e in registry.entries.items()
+                                           if s in plan["allocations"]})
+        return registry, []
+
+    def _round_plan(self):
+        from tuner.round_budget import ensure_plan, read_plan
+        from tuner.domains.registry import builtin_registry
+        existing = read_plan(self.run_dir)
+        resolved = self._load_resolved()
+        if not resolved:
+            if existing is not None:
+                raise ValueError("frozen round plan requires the original resolved configuration")
+            return existing
+        raw = resolved.get("round_budget")
+        total = self.params.get("total_rounds")
+        if total is not None:
+            if self.params.get("max_rounds") is not None:
+                raise ValueError("--total-rounds conflicts with --max-rounds")
+            raw = {**(raw or {}), "total_rounds": total}
+        if self.params.get("max_rounds") is not None:
+            if (resolved.get("value_source") or {}).get("round_budget") == "file":
+                raise ValueError("--max-rounds conflicts with round_budget")
+            raw = None
+        if existing is not None and raw is None:
+            raise ValueError("frozen round_budget configuration is missing")
+        if raw is None:
+            return None
+        if any((resolved.get("kernel") or {}).get(k) is not None for k in ("max_rounds", "no_gain_rounds")):
+            raise ValueError("round_budget conflicts with kernel.max_rounds/no_gain_rounds")
+        return ensure_plan(self.run_dir, raw, builtin_registry(skip=self._skip_domains()))
 
     def _skip_domains(self) -> frozenset[str]:
         """返回本 run 跳过的域名；新 run 缺省全配。"""
@@ -984,6 +1022,14 @@ class Coordinator:
         state = self._read_domain_state(round_no)
         slot = str(state.get("slot") or "")
         entry = registry.entry_for(slot) if registry is not None and slot else None
+        reserve = 0
+        if self._round_plan() is not None and slot:
+            chain = registry.slots_in_order()
+            reserve = sum(registry.entry_for(s).min_run_window_s for s in chain[chain.index(slot) + 1:]) if slot in chain else 0
+        disposable = self._domain_disposable_budget_s()
+        dispatch_available = disposable - reserve if disposable is not None else None
+        from tuner.round_budget import summary as round_summary
+        rounds = round_summary(self.run_dir)
         if entry is not None:
             min_window = int(entry.min_run_window_s)
         else:
@@ -1009,11 +1055,14 @@ class Coordinator:
             "next_domain_phase": self._domain_next_phase(registry),
             # 预算账本（remaining_budget_s＝可支配口径，域面闸门全吃它）
             "remaining_budget_s": self._domain_disposable_budget_s(),
+            "dispatch_available_s": dispatch_available,
             # run 级时间账三键（进 brief 的 process.time_budget；None＝不设
             # 预算墙）——与上面那个数同一笔账，只是给 agent 的是全貌
             "time_budget": self._time_budget_table(),
             "min_run_window_s": min_window,
             "goal_reached": self._goal_reached(),
+            "round_budget_active": self._round_plan() is not None,
+            "round_budget_fulfilled": bool(rounds and rounds["fulfilled"]),
             # 衰减闸输入恒缺席（11-19 定谳：claims 永不进门，脊柱实测增益
             # 的来源已随三态退役；重测窗落线后改喂实测列）——reloop_gates
             # 对 None＝关门（无证据不续走）
@@ -1424,6 +1473,7 @@ class Coordinator:
             "effective_undecidable": self._effective_undecidable(),
         }
         extra.update(self.params.get("predicate_overrides") or {})
+        self._round_plan()
         return freeze_predicate_inputs(self.run_dir, phase, round_no, extra=extra)
 
 
@@ -1838,6 +1888,12 @@ class Coordinator:
         )
         self.store.update_run(stop_reason=reason)
         self._release_service(reason)
+        if reason in {"budget_exhausted", "crashed", "stopped"}:
+            from tuner.round_budget import finalize_usage
+            try:
+                finalize_usage(self.run_dir, reason)
+            except (ValueError, OSError, KeyError) as exc:
+                self.store.append_event("round_usage_verification_failed", {"error": str(exc)})
         if reason == "closed":
             self._auto_retire_on_close()
         self._refresh_workflow_state()

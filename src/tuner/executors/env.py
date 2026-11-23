@@ -96,6 +96,10 @@ def resolve(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         args += ["--npu-devices", str(params["npu_devices"])]
     if params.get("port"):
         args += ["--port", str(params["port"])]
+    if params.get("total_rounds") is not None:
+        args += ["--total-rounds", str(params["total_rounds"])]
+    if params.get("legacy_round_limits"):
+        args += ["--legacy-round-limits"]
 
     result = deps.scripts.run(
         SERVICE_SKILL,

@@ -65,7 +65,17 @@ def result_object(context: KernelContext, *, status: str, detail: str,
     elapsed = now - state["started_epoch"]
     if elapsed < 0:
         raise ContractError("clock moved backwards")
-    return {"schema_version": "1.3", "brief_id": context.brief["brief_id"],
+    quota_fields = {}
+    if context.brief["process"].get("round_budget") is not None:
+        from .round_budget import usage
+        decision_path = context.evidence / "workflow/decision.json"
+        decision = read_json(decision_path) if decision_path.exists() else {}
+        reason = ("needs_input" if status == "needs_input" else "execution_failed" if status == "failed"
+                  else "time_exhausted" if budget_exhausted
+                  else {"budget": "time_exhausted", "candidates_exhausted": "candidates_exhausted",
+                        "attempt_limit": "attempt_limit"}.get(decision.get("stop_reason"), "execution_failed"))
+        quota_fields["round_usage"] = usage(context, reason=reason)
+    return {"schema_version": "1.4" if quota_fields else "1.3", **quota_fields, "brief_id": context.brief["brief_id"],
             "status": status, "status_detail": detail, "identity_echo": identity_echo(context),
             "proposals": proposals, "iteration_log": iteration_log, "private_state": None,
             # claimed_latency 只在调用方给了才落键（缺席合法——支持库自己
@@ -212,7 +222,14 @@ def deliver(context: KernelContext, plan_ref: str, label: str, *, summary: str,
     if status not in {"completed", "partial"}:
         raise ContractError("deliver requires completed/partial; use negative-result for no-proposal statuses")
     from .model_loop import validate_model_stop
-    validate_model_stop(context, {"status": status})
+    budget_exhausted = status == "partial"
+    if context.brief["process"].get("round_budget"):
+        from .model_loop import RESERVE_SECONDS
+        budget_exhausted = context.remaining(allow_expired=True) <= RESERVE_SECONDS
+        validate_model_stop(context, result_object(context, status=status, detail=summary, proposals=[],
+                            turns_used=turns_used, runtime=runtime, budget_exhausted=budget_exhausted))
+    else:
+        validate_model_stop(context, {"status": status})
     finite_number(expected_delta_pct, "expected_effect.delta_pct")
     plan = context.plan(plan_ref)
     grant = context.brief["resource_grant"]
@@ -258,7 +275,7 @@ def deliver(context: KernelContext, plan_ref: str, label: str, *, summary: str,
                            "best_round": best_round})
     result = result_object(context, status=status, detail=summary,
                            proposals=[proposal_path.relative_to(context.workspace).as_posix()],
-                           turns_used=turns_used, runtime=runtime, budget_exhausted=status == "partial",
+                           turns_used=turns_used, runtime=runtime, budget_exhausted=budget_exhausted,
                            iteration_log=log_path.relative_to(context.workspace).as_posix(),
                            best_proposal_id=label, claimed_latency=claimed_latency,
                            claimed_throughput=claimed_throughput)
@@ -276,7 +293,11 @@ def negative_result(context: KernelContext, *, status: str, detail: str,
     if not detail.strip():
         raise ContractError("negative result requires a reason in status_detail")
     from .model_loop import validate_model_stop
-    validate_model_stop(context, {"status": status})
+    if context.brief["process"].get("round_budget"):
+        validate_model_stop(context, result_object(context, status=status, detail=detail, proposals=[],
+                            turns_used=turns_used, runtime=runtime, budget_exhausted=budget_exhausted))
+    else:
+        validate_model_stop(context, {"status": status})
     # 负结果同样交账（用户裁 11-17 的算子级面）：「我试了这些、都不行」
     # 正是 exhausted 最有价值的部分，此前这条路一个字都不交——本地账在场
     # 就汇总一份，缺席（没走支持库迭代/没迭代过）则照旧为 null。

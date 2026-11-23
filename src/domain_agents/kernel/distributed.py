@@ -207,8 +207,7 @@ def self_test(context, plan_ref, plan, label):
     if "selection" in summary:
         decision = "baseline" if label == "baseline" else (
             "keep" if summary["selection"]["kept"] else "rollback")
-        number = sum(row["label"] != "baseline" for row in log["rounds"])
-        complete_round(context, number, decision,
+        complete_round(context, None, decision,
                        f"{label}: {summary['selection']['reason']}; best={summary['selection']['best_label']}",
                        f"tests/{label}/validation.json", local_harness=True)
     return summary

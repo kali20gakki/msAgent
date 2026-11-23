@@ -1,5 +1,9 @@
 # 域代理 I/O 规约（接口文档）· v1.4
 
+> 新轮次模式使用 brief schema `1.5`（`process.round_budget`）与 result schema `1.4`（`round_usage`）；字段、持久化验证器接口及兼容规则见 [总业务轮数控制](round_budget.md)。下文旧 schema 说明用于未分配轮次的调用。
+
+> 当前接入流程见 [Role 接入开发指南](role_integration_guide.md)。brief schema 为 `1.4`，result schema 为 `1.3`。当前 kernel 已进入统一域链，各角色在租期内自行测量并选择最佳方案；本文部分“交卷后脊柱 pair 终审”的历史流程描述不代表现役域轮行为。字段与校验边界以实现及新指南为准。
+
 > **面向对象**：接入 tuner_orchestrator 的外部 agent 作者（kernel、serving、quant、hyperparam）。
 > **定位**：字段级接口参照——每个键的型、必填性、词表、语义，与本仓实现
 > （`src/tuner/domains/`：`brief.py`／`result.py`／

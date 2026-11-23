@@ -214,8 +214,7 @@ def self_test(context: KernelContext, plan_ref: str, label: str, *,
     if "selection" in summary:
         decision = "baseline" if label == "baseline" else (
             "keep" if summary["selection"]["kept"] else "rollback")
-        number = sum(r["label"] != "baseline" for r in local_log["rounds"])
-        complete_round(context, number, decision,
+        complete_round(context, None, decision,
                        f"{label}: {summary['selection']['reason']}; best={summary['selection']['best_label']}",
                        f"tests/{label}/validation.json", local_harness=True)
     return summary

@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 from .context import KernelContext, digest, plan_signature
-from .contracts import ContractError, atomic_json, read_json
+from .contracts import ContractError, atomic_json, read_json, sync_directory
 from .lifecycle import REPORT_NAME, exclusive_lock
 
 # 检查点存放面（工作区内）。编排器的重试判据与监控面都按这两个名字读盘，
@@ -115,6 +115,8 @@ def _capture(path, workspace, objects, entries):
                 shutil.copyfile(path, tmp)
                 if _hash(tmp) != sha:
                     raise ContractError(f"file changed while checkpointing: {path}")
+                with tmp.open("r+b") as stream:
+                    os.fsync(stream.fileno())
                 os.replace(tmp, blob)
             finally:
                 tmp.unlink(missing_ok=True)
@@ -124,7 +126,7 @@ def _capture(path, workspace, objects, entries):
 
 
 def _publish(context, number, decision, summary, evidence, plan_ref=None, plan_sha=None, source_dirs=(),
-             best_round=None, *, model_best_round=None):
+             best_round=None, *, model_best_round=None, round_budget=None):
     store = _store(context)
     objects = store / "objects"
     objects.mkdir(exist_ok=True)
@@ -150,6 +152,14 @@ def _publish(context, number, decision, summary, evidence, plan_ref=None, plan_s
              "plan_ref": plan_ref, "plan_sha256": plan_sha, "plan_paths": plan, "source_dirs": list(source_dirs),
              "roots": [p.relative_to(context.workspace).as_posix() for p in roots],
              "entries": entries}
+    if context.brief["process"].get("round_budget") is not None:
+        from .round_budget import initial
+        previous = _read(context)
+        state["round_budget"] = (round_budget if round_budget is not None else
+                                 previous["round_budget"] if previous else initial(context))
+        from .round_budget import validate_snapshot_progress
+        validate_snapshot_progress(context, previous, state)
+    sync_directory(objects)
     atomic_json(store / LATEST_NAME, {**state, "checksum": digest(state)})
     return state
 
@@ -193,11 +203,11 @@ def track_source(context, source_dir):
 
 
 def complete_round(context, number, decision, summary, evidence, *, local_harness=False):
-    """Publication is the round boundary, after measurement and retention/rollback."""
-    if type(number) is not int or number < 0 or not isinstance(summary, str) or not summary.strip():
+    """Publish a checkpoint; local harnesses select its number under the write lock."""
+    automatic = local_harness and number is None
+    if ((not automatic and (type(number) is not int or number < 0))
+            or not isinstance(summary, str) or not summary.strip()):
         raise ContractError("checkpoint requires a nonnegative round and nonempty summary")
-    if decision not in ({"baseline"} if number == 0 else {"keep", "rollback"}):
-        raise ContractError("checkpoint requires baseline at round 0, then keep or rollback")
     path = context.writable(context.evidence / evidence)
     if not path.is_relative_to(context.evidence) or not path.is_file():
         raise ContractError("checkpoint evidence must identify a file in evidence_dir")
@@ -206,6 +216,10 @@ def complete_round(context, number, decision, summary, evidence, *, local_harnes
         state = _read(context)
         if state is None:
             raise ContractError("kernel must be started or prepared before checkpoint")
+        if automatic:
+            number = state["round"] + 1
+        if decision not in ({"baseline"} if number == 0 else {"keep", "rollback"}):
+            raise ContractError("checkpoint requires baseline at round 0, then keep or rollback")
         if state["round"] == number and (state["decision"], state["summary"], state["evidence"]) == (
                 decision, summary, reference):
             return {"round": number, "decision": decision}  # Lost CLI reply; do not recapture dirty work.
@@ -321,12 +335,14 @@ def begin_attempt(context, *, resume):
     with exclusive_lock(_store(context) / "write.lock"):
         state = validate_attempt(context, resume=resume)
         if not resume:
-            # Publish the recoverable initial state before starting the timer.
-            # If the entry dies before publication, it has never touched session data.
-            state = _publish(context, -1, "initial", "Before baseline preparation", None)
+            # A published quota checkpoint must always have its original timer.
+            # If publication fails, a retry reuses this timer without extending it.
             context.start()
+            state = _publish(context, -1, "initial", "Before baseline preparation", None)
             return state
-        context.start(renew=True)
+        if context.brief["process"].get("round_budget") and not (context.workspace / ".kernel-local-session.json").is_file():
+            raise ContractError("quota resume requires the original session time record")
+        context.start(renew=context.brief["process"].get("round_budget") is None)
         _restore(context, state)
         if state["plan_ref"] and state["round"] >= 0:
             plan = context.plan(state["plan_ref"])

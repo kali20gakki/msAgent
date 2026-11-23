@@ -924,6 +924,11 @@ def write_final_report(
         lines += _caveat_lines(baseline, hotspots)
 
         lines += _domain_skip_lines(run_dir)
+        from tuner.round_budget import finalize_usage, summary, progress_lines
+        finalize_usage(run_dir, stop_reason)
+        round_summary = summary(run_dir)
+        if round_summary is not None:
+            lines += ["", "## 业务轮次履行情况", "", *progress_lines(round_summary)]
 
         lines += ["", "## 产物索引", ""]
         if baseline is not None:

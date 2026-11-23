@@ -124,6 +124,18 @@ def materialize_kernel_brief(
         and not isinstance(budget_minutes, bool)
         else _DEFAULT_WINDOW_S
     )
+    from tuner.round_budget import read_plan
+    plan = read_plan(run_dir)
+    if plan is not None:
+        from tuner.domains.registry import builtin_registry
+        registry = builtin_registry()
+        reserve = sum(registry.entry_for(s).min_run_window_s for s in plan["allocations"]
+                      if s != "kernel" and registry.entry_for(s) is not None)
+        window_s = min(window_s, _DEFAULT_WINDOW_S)
+        if time_budget is not None:
+            window_s = min(window_s, int(time_budget["remaining_disposable_s"] - reserve))
+        if window_s < registry.entry_for("kernel").min_run_window_s:
+            raise ValueError("time budget cannot provide Kernel minimum window after reserving later roles")
 
     # 租借凭证（分型退役后恒为租借型）：授卡/授服务端口——卡号/端口解析
     # 复用域槽位同一套单源解析器（生成器内部解析器直用，再写一份必然漂移）
