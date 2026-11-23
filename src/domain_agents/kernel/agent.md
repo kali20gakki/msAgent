@@ -209,6 +209,35 @@ python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" workflow-
 
 ## 4. 内部产物与恢复
 
+### 精确轮次模式（process.round_budget 在场时优先适用）
+
+本次 assigned_rounds 是必须完成且不得超过的完整热点闭环数量，不是 SDK turns、
+局部改码次数或测量次数。目标达成、普通无收益都不提前结束；遵守 workflow-evaluate
+的 continue/stop 输出。单算子局部收敛后回 E/G 定位下一热点。
+
+- candidates.json 每个候选增加 operator_identity 对象，包含真实注册入口 entrypoint
+  和规范化源码／实现范围 implementation_scope；不同标签或 shape 不算不同热点。
+- operator-start 后仍按现有流程优化、集成复测，决定 keep 或 rollback，完成回退／
+  最终载体验证后再 operator-finish。一个算子多次测量只对应一次 operator-finish。
+- 配额模式下，当前算子测量后可先 workflow-evaluate 获取采纳／回退指令；
+  finish_operator_required=true 表示这只是采纳预判，不允许交卷。执行指令并确认最终
+  状态后 operator-finish，再 workflow-evaluate 判断是否继续下一热点或结束。
+- 有整网测量的 trial.json 增加 integration 对象：load_verified、comparable、
+  final_state_verified 均为真实布尔值，decision=keep|rollback，
+  effective_implementation 为结束后的有效实现指纹，artifacts 为验证和恢复原始材料
+  的 evidence_dir 相对路径数组。正确性拒绝可不测性能，但必须真实恢复验证。
+- 配额轮结束必须明确 keep 或已验证 rollback；噪声内 tentative 先补测，或恢复已验证
+  best 后以 rollback 结束该轮，不能把暂留候选写成已验证 keep。
+- 局部失败使用 model_rounds=[]，只消耗尝试次数，不消耗有效轮数；修复或换热点。
+- operator-finish 会验证并自动将任务账、代码和证据保存为检查点，更新已有
+  .kernel-checkpoints/latest.json 的 round_budget.completed_rounds，禁止手改数字。
+  用户无须另建每轮结果文件。恢复后沿用原配额、已完成数、时间和 turns。
+- 下一热点必须基于当前有效实现画像；KEEP 后刷新画像，使 candidates.json 的
+  implementation 与 trial.integration.effective_implementation 一致；回退后可复用
+  与恢复实现一致的画像。已计轮热点不得再次计轮。
+- 不能仅为满足轮数写 completed。真实候选／时间耗尽或故障则准确交付缺口。
+  result 使用 schema_version=1.4，包含 round_usage；优先通过现有交付支持命令生成。
+
 内部产物仅放工作区，不冒充框架相位或写其 round-N：
 
 ```text

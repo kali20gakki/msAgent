@@ -651,6 +651,15 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
     workspace = Path(workspace_str)
     result_path = Path(result_str)
+    if process.get("round_budget"):
+        from tuner.round_budget import grant, invocation_briefs
+        try:
+            if process["round_budget"] != grant(deps.run_dir, slot):
+                raise ValueError("brief allocation differs from frozen plan")
+            if any(saved != brief for saved in invocation_briefs(deps.run_dir, slot)):
+                raise ValueError("allocation already belongs to a different frozen invocation")
+        except (ValueError, OSError, KeyError) as exc:
+            return failed(f"轮次配额核对失败：{exc}——使用原配额和原 brief 重提", ERROR_CONTRACT)
     workspace.mkdir(parents=True, exist_ok=True)
     brief_path = workspace / BRIEF_FILE_NAME
     supervised = _is_kernel_entry(slot, invocation)
@@ -1254,6 +1263,13 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     # ── 终态三分
     alive = _pid_alive(pid)
+    if brief.get("process", {}).get("round_budget"):
+        from tuner.round_budget import refresh_usage
+        try:
+            refresh_usage(deps.run_dir, brief, terminal_reason=(
+                "time_exhausted" if time.time() >= deadline_epoch else "execution_failed" if not alive else None))
+        except (ValueError, OSError, KeyError) as exc:
+            return failed(f"轮次进度核验失败：{exc}——核对冻结配额与检查点后重提", ERROR_CONTRACT)
     # A kernel can write its proposal before SDK finalization or host review fails.
     # Wait for the entry's terminal outcome before accepting that file.
     if supervised and not alive:
@@ -1402,6 +1418,14 @@ def _collect_result(
             },
         )
 
+    from tuner.round_budget import verify_usage, record_usage
+    try:
+        usage = verify_usage(deps.run_dir, brief, result)
+        if usage is not None:
+            record_usage(deps.run_dir, brief["domain"], usage)
+    except (ValueError, OSError, KeyError) as exc:
+        return failed(f"round budget verification failed: {exc}——核对原配额、检查点和引用证据，修复 round_usage 后重提，勿重置计数", ERROR_CONTRACT,
+                      metrics={"validation_errors": [str(exc)]})
     claimed = result.get("claimed_summary") or {}
     # 五裁② 路径制装载：proposals 是产物件路径——好支计数与坏支拒收账
     # 经装载器单源取（verify 只报整份级 fatal，逐支拒收在这里记 metrics，

@@ -27,8 +27,14 @@ def _attempt_id(context):
 async def _run_model_loop(sdk, context, brief_path, run_dir, prompt, progress_store):
     """Keep premature final replies inside Kernel, resuming the native session."""
     used, session, attempts = 0, None, []
+    quota = context.brief["process"].get("round_budget")
+    if quota:
+        from .round_budget import state, update_metadata
+        used = state(context).get("turns_used", 0)
     maximum = context.brief["process"]["budget"]["max_turns"]
     while True:
+        if used >= maximum:
+            raise ContractError("shared Kernel turn budget exhausted")
         kwargs = {"prompt": prompt, "workspace": context.workspace, "run_dir": run_dir,
                   "run_id": context.brief["run_id"], "timeout_sec": context.remaining(),
                   "max_turns": maximum - used}
@@ -36,13 +42,22 @@ async def _run_model_loop(sdk, context, brief_path, run_dir, prompt, progress_st
             kwargs["resume"] = session
         from .progress import tool_registry
         kwargs["tool_registry"] = tool_registry(progress_store)
+        if quota:
+            # An interrupted SDK call has unknown consumption until the host receives usage.
+            update_metadata(context, lambda progress: progress.update(turns_used=maximum))
         result = await sdk.run_role("kernel", **kwargs)
         if read_json(brief_path) != context.brief:
             raise ContractError("frozen brief was changed during invocation")
         turns = result.usage.get("num_turns")
         valid_turns = type(turns) is int and turns >= 0
+        if quota and not valid_turns:
+            # Unknown consumption must never turn into a fresh budget on resume.
+            update_metadata(context, lambda progress: progress.update(turns_used=maximum))
+            raise ContractError("runtime turn usage unknown; shared turn budget closed")
         if valid_turns:
             used += turns
+            if quota:
+                update_metadata(context, lambda progress: progress.update(turns_used=min(used, maximum)))
         attempts.append({"invocation_id": result.invocation_id, "turns_used": turns})
         if used > maximum:
             raise ContractError("runtime exceeded the shared turn budget")
@@ -116,6 +131,8 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
         # The CLI is also available to production roles with no kernel-local plan.
         progress = {k: state[k] for k in ("round", "decision", "best_round", "summary", "evidence")}
         progress["model_best_round"] = state.get("model_best_round", 0 if state["round"] >= 0 else None)
+        if "round_budget" in state:
+            progress["round_budget"] = state["round_budget"]
         checkpoint_prompt = (
             f"算子检查点：{json.dumps(progress, ensure_ascii=False)}。"
             f"从第 {state['round'] + 1} 轮开始；0 是基线。"
@@ -171,7 +188,7 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
                 turns_used = max_turns
             # Host-observed SDK interruption is not a normal workflow stop.
             exhausted = result_object(
-                context, status="exhausted",
+                context, status="failed" if context.brief["process"].get("round_budget") else "exhausted",
                 detail=f"轮数耗尽（max_turns={max_turns}）前未交付任何结构化结果——host 侧兜底落账",
                 proposals=[], turns_used=turns_used, runtime="launcher:max_turns_exhausted",
                 budget_exhausted=True,

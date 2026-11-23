@@ -122,6 +122,9 @@ def _compose(
     kernel_panel = _kernel_panel(frame, budget.activity, budget.candidates)
     timeline = _timeline(frame, budget.timeline_lines)
     parts = [header]
+    if frame.round_budget is not None:
+        from tuner.round_budget import progress_lines
+        parts.append(Panel(Text("\n".join(progress_lines(frame.round_budget))), title="业务轮次"))
     if running_panel is not None:
         parts.append(running_panel)
     if prelude_panel is not None:

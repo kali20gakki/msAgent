@@ -2,10 +2,11 @@
 
 本仓是面向昇腾 Ascend NPU 的**模型调优编排器**（tuner orchestrator）。脊柱以
 tick 循环＋相位机驱动「环境检查 / 版本快照 / 量具口径冻结 → 基线（吞吐/噪声带）
-→ 画像 → kernel 优化 → 域 agent 链（serving → quant → hyperparam）→ 判定收口
-或再来一轮」，kernel 与各域的优化工作全部由**外部租借型 agent** 承担——脊柱
-把任务书（handoff brief）落盘、按登记表调起 agent 子进程、验收其交回的结果件，
-测量主权（同窗同机 pair 终审）保留在脊柱。
+→ 域 agent 链（kernel → serving → quant → hyperparam）→ 判定收口」，实际只运行
+已登记且未跳过的槽位。kernel 与各域的优化工作全部由**外部租借型 agent** 承担：
+编排器把任务书（handoff brief）落盘、按登记表调起 agent 子进程并验收结果件；
+agent 在租期内自行组织 profiling、部署、测量和最佳方案选择，交付唯一完整快照。
+当前域轮不由编排器逐提案重新部署和复测。
 
 ## 运行
 
@@ -24,6 +25,7 @@ kernel agent 的角色配置与提示词随包分发（`src/domain_agents/kernel
 
 ## 文档
 
+- Role 接入开发指南（接入步骤、配置与交付示例）：[role_integration_guide](docs/tuner/role_integration_guide.md)
 - 接入外部 agent：[domain_plugin_guide](docs/tuner/domain_plugin_guide.md)
   ｜接口规约：[domain_agent_io_contract](docs/tuner/domain_agent_io_contract.md)
 - 命令参考：[tuner_cli_reference](docs/tuner/tuner_cli_reference.md)

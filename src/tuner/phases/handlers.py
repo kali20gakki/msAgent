@@ -323,6 +323,8 @@ def _preflight(context: PlanContext) -> list[Task]:
                     "config": context.params.get("config", "e2e_config.yaml"),
                     "npu_devices": context.params.get("npu_devices"),
                     "port": context.params.get("port"),
+                    "total_rounds": context.params.get("total_rounds"),
+                    "legacy_round_limits": context.params.get("max_rounds") is not None,
                     "cwd": context.params.get("cwd"),
                 },
             )
@@ -741,6 +743,11 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
 
     slot = str(inputs.get("slot") or "")
     registry = dreg.builtin_registry(skip=context.store_skip_domains())
+    from tuner.round_budget import read_plan
+    frozen_plan = read_plan(context.store.run_dir)
+    if frozen_plan is not None:
+        registry = dreg.DomainRegistry({s: e for s, e in registry.entries.items()
+                                       if s in frozen_plan["allocations"]})
     if registry is None or not registry.is_active:
         return []  # 老 run（键缺席）或登记表空（全跳过）＝域相位不存在
     entry = registry.entry_for(slot) if slot else None
@@ -762,7 +769,7 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
             deadline_s = (brief.get("process") or {}).get(
                 "deadline_wall_clock_s"
             )
-            remaining = inputs.get("remaining_budget_s")
+            remaining = inputs.get("dispatch_available_s", inputs.get("remaining_budget_s"))
             if (
                 isinstance(deadline_s, int)
                 and not isinstance(deadline_s, bool)
@@ -781,7 +788,7 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
                 )
         else:
             lease_window_s = dm.lease_window_for(
-                inputs.get("remaining_budget_s"), entry.lease_window_s_default
+                inputs.get("dispatch_available_s", inputs.get("remaining_budget_s")), entry.lease_window_s_default
             )
             brief = _domain_brief(context, entry, lease_window_s)
         params["lease_window_s"] = lease_window_s

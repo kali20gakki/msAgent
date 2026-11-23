@@ -38,8 +38,10 @@ def _evaluate(brief, records, policy, checkpoint):
     original = number(baseline[metric], "baseline metric", positive=True)
     constraints = brief["objective"]["constraints"]
     for key in policy:
-        if key not in {"max_rounds", "no_gain_rounds", "no_gain_pct"}:
+        if key not in {"max_rounds", "no_gain_rounds", "no_gain_pct", "continue_after_goal"}:
             raise ValueError(f"unknown policy: {key}")
+    if "continue_after_goal" in policy and type(policy["continue_after_goal"]) is not bool:
+        raise ValueError("continue_after_goal must be boolean")
     for key in ("max_rounds", "no_gain_rounds"):
         value = policy.get(key)
         if value is not None and (type(value) is not int or value < 1):
@@ -104,7 +106,7 @@ def _evaluate(brief, records, policy, checkpoint):
     reason = None
     if latest["budget_exhausted"]:
         reason = "budget"
-    elif best_round and reached:
+    elif best_round and reached and not policy.get("continue_after_goal", False):
         reason = "goal_reached"
     elif remaining == 0:
         reason = "candidates_exhausted"

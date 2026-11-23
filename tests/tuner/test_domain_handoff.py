@@ -576,7 +576,7 @@ def test_result_required_keys_are_named_when_missing():
     ——依次：人可读补充／无内部迭代账的代理没有这个概念／无私载的代理
     没有自寄信）。"""
     for key in RESULT_TOP_LEVEL:
-        if key in ("status_detail", "iteration_log", "private_state"):
+        if key in ("status_detail", "iteration_log", "private_state", "round_usage"):
             continue
         result = _result()
         del result[key]

@@ -92,9 +92,11 @@ def add_tuner_parser(subparsers: Any) -> None:
         default=None,
         help=(
             "时间预算（分钟）；缺省不设（与 skill 模式同口径：无墙钟截断，"
-            "显式传值才开预算窗，resume 按 runs 表登记值重臂）"
+            "显式传值才开预算窗；新轮次模式 resume 沿用原截止时间）"
         ),
     )
+    run_parser.add_argument("--total-rounds", type=int, default=None,
+                            help="总业务轮数；精确分配给支持轮次协议的角色（默认10）")
     run_parser.add_argument(
         "--max-rounds",
         type=int,
@@ -371,6 +373,11 @@ def _run(args: argparse.Namespace) -> int:
     子进程再判一次必然看到非空而拒跑（真机 115 实锤：新建 detach run 100%
     报「目录已非空」，子进程根本进不到协调器）。
     """
+    try:
+        params = _build_params(args)
+    except ValueError as exc:
+        console.print_error(str(exc))
+        return 2
     run_dir = _resolve_new_run_dir(args)
     detached_child = getattr(args, "detached_child", False)
     if not detached_child and run_dir.exists() and any(run_dir.iterdir()):
@@ -387,7 +394,6 @@ def _run(args: argparse.Namespace) -> int:
     if args.detach:
         return _detach(args, run_dir, _run_child_argv(args, run_dir))
 
-    params = _build_params(args)
     if args.agent_max_turns is not None:
         params["agent_max_turns"] = args.agent_max_turns
     coordinator = Coordinator(run_dir, run_dir.name, params=params)
@@ -430,6 +436,12 @@ def _build_params(args: argparse.Namespace) -> dict[str, Any]:
     能得到与首次运行完全一致的参数——若只写在顶层，这些值不会随 intent 持久化，
     恢复后会静默丢失。
     """
+    total_rounds = getattr(args, "total_rounds", None)
+    if total_rounds is not None:
+        from domain_agents.common.round_budget import positive_int
+        positive_int(total_rounds, "--total-rounds")
+        if args.max_rounds is not None:
+            raise ValueError("--total-rounds conflicts with --max-rounds")
     intent = {
         "mode": args.mode,
         # 目标段三键：吞吐增量（主轴）＋延迟两轴 SLO 上限（硬约束，缺省
@@ -448,6 +460,7 @@ def _build_params(args: argparse.Namespace) -> dict[str, Any]:
         "npu_devices": args.npu_devices,
         "port": args.port,
         "max_rounds": args.max_rounds,
+        "total_rounds": getattr(args, "total_rounds", None),
         "skip_domains": _parse_skip_domains(getattr(args, "skip_domains", None)),
     }
     return {"model": args.model, "intent": intent, **_expand_intent(intent)}
@@ -517,6 +530,7 @@ def _expand_intent(intent: dict[str, Any]) -> dict[str, Any]:
         "npu_devices": intent.get("npu_devices"),
         "port": intent.get("port"),
         "max_rounds": intent.get("max_rounds"),
+        "total_rounds": intent.get("total_rounds"),
         # 折算报告的 run 级配置（115修 A 的注入面）：五键的值在调优阶段收口
         # 后才已知，故不走 run 子命令的 CLI 旗、随 intent_json 落库——resume
         # 经此展开进顶层参数，handler 派发与 EV-4 谓词同读 self.params。显式段
@@ -571,6 +585,7 @@ def _run_child_argv(args: argparse.Namespace, run_dir: Path) -> list[str]:
         ("--tpot-limit-ms", getattr(args, "tpot_limit_ms", None)),
         ("--budget-minutes", args.budget_minutes),
         ("--max-rounds", args.max_rounds),
+        ("--total-rounds", getattr(args, "total_rounds", None)),
         ("--dataset", args.dataset),
         ("--npu-devices", args.npu_devices),
         ("--port", args.port),
@@ -756,7 +771,9 @@ def status_payload(store: StateStore) -> dict[str, Any] | None:
     if run is None:
         return None
     stop_reason = run.get("stop_reason")
+    from tuner.round_budget import summary
     return {
+        "round_budget": summary(store.run_dir),
         "run_id": run["run_id"],
         "model": run.get("model"),
         "phase": run.get("current_phase"),
@@ -804,6 +821,9 @@ def _print_status(payload: dict[str, Any], store: StateStore) -> None:
     """入：``payload`` 状态摘要、``store`` 控制态。出：无（按人读格式打印）。"""
     console.print(f"run：{payload['run_id']}（模型 {payload['model'] or '未记录'}）")
     console.print(f"阶段：{payload['phase']}  第 {payload['round_no']} 轮")
+    from tuner.round_budget import progress_lines
+    for line in progress_lines(payload.get("round_budget")):
+        console.print(line)
     if payload["stop_reason"]:
         console.print(
             f"停止原因：{payload['stop_reason']}"

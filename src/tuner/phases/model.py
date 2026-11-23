@@ -257,6 +257,8 @@ class ExitReason:
     STOP_NO_GAIN = "stop_no_gain"
     STOP_EXHAUSTED = "stop_exhausted"
     STOP_MAX_ROUNDS = "stop_max_rounds"
+    STOP_ROUND_QUOTA = "stop_round_budget_fulfilled"
+    STOP_ROUND_SHORTFALL = "stop_round_budget_unfulfilled"
     STOP_BUDGET = "stop_budget"
     CLOSE_WITH_ERROR = "close_with_error"
 
@@ -268,6 +270,8 @@ STOP_REASONS: frozenset[str] = frozenset(
         ExitReason.STOP_NO_GAIN,
         ExitReason.STOP_EXHAUSTED,
         ExitReason.STOP_MAX_ROUNDS,
+        ExitReason.STOP_ROUND_QUOTA,
+        ExitReason.STOP_ROUND_SHORTFALL,
         ExitReason.STOP_BUDGET,
         ExitReason.CLOSE_WITH_ERROR,
     }
@@ -282,6 +286,8 @@ NORMAL_STOP_REASONS: frozenset[str] = frozenset(
         ExitReason.STOP_NO_GAIN,
         ExitReason.STOP_EXHAUSTED,
         ExitReason.STOP_MAX_ROUNDS,
+        ExitReason.STOP_ROUND_QUOTA,
+        ExitReason.STOP_ROUND_SHORTFALL,
         ExitReason.STOP_BUDGET,
     }
 )

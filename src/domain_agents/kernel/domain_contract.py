@@ -162,7 +162,7 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
     _object(data, "schema_version brief_id run_id domain cycle caller identity objective "
             "workload baseline_reference measurement_protocol resource_grant shared_evidence process",
             "entry", path="brief")
-    _enum(data["schema_version"], ("1.4",), "schema_version")
+    _enum(data["schema_version"], ("1.4", "1.5"), "schema_version")
     for key in ("brief_id", "run_id", "domain", "caller"):
         _str(data[key], key)
     _str(expected_domain, "expected_domain")
@@ -264,7 +264,17 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
     _strings(shared["prior_artifacts"], "shared_evidence.prior_artifacts")
     process = _object(data["process"],
                       "workspace_dir result_path read_only_paths deadline_wall_clock_s budget time_budget",
-                      "scratch_dir evidence_dir prior_state", path="process")
+                      "scratch_dir evidence_dir prior_state round_budget", path="process")
+    if "round_budget" in process:
+        if data["schema_version"] != "1.5":
+            _fail("schema_version", "round_budget requires brief schema 1.5")
+        from domain_agents.common.round_budget import validate_grant
+        try:
+            validate_grant(process["round_budget"])
+            if process["round_budget"]["unit"] != "kernel_operator_e2e/v1" or "attempt_limit" not in process["round_budget"]:
+                _fail("process.round_budget", "Kernel requires kernel_operator_e2e/v1 and attempt_limit")
+        except ValueError as exc:
+            raise ContractError(str(exc)) from exc
     _optional_strings(process, "workspace_dir result_path scratch_dir evidence_dir", "process")
     _optional_strings(process, "prior_state", "process", nullable=True)
     _strings(process["read_only_paths"], "process.read_only_paths")
@@ -301,8 +311,16 @@ def validate_result(data: dict) -> None:
     """Validate result shape/status; do not load proposals or private payloads."""
     _document(data, "result")
     _object(data, "schema_version brief_id status identity_echo proposals claimed_summary provenance",
-            "status_detail iteration_log private_state", path="result")
-    _enum(data["schema_version"], ("1.3",), "schema_version")
+            "status_detail iteration_log private_state round_usage", path="result")
+    _enum(data["schema_version"], ("1.3", "1.4"), "schema_version")
+    if "round_usage" in data:
+        if data["schema_version"] != "1.4":
+            _fail("schema_version", "round_usage requires result schema 1.4")
+        from domain_agents.common.round_budget import validate_usage
+        try:
+            validate_usage(data["round_usage"])
+        except ValueError as exc:
+            raise ContractError(str(exc)) from exc
     _str(data["brief_id"], "brief_id")
     _enum(data["status"], ("completed", "partial", "exhausted", "failed", "needs_input"), "status")
     if "status_detail" in data:
