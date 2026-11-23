@@ -20,7 +20,23 @@ def test_defaults_only_allocate_to_capable_roles():
     options, counts = allocate({}, builtin_registry())
     assert options["total_rounds"] == 10
     assert counts == {"kernel": 10}
-    assert allocate({}, all_roles())[1] == {"kernel": 3, "serving": 3, "quant": 1, "hyperparam": 3}
+    assert allocate({}, all_roles())[1] == {"kernel": 3, "serving": 3, "quant": 2, "hyperparam": 2}
+
+
+def test_equal_defaults_redistribute_across_participating_roles():
+    registry = all_roles()
+    for slots, expected in [
+        (("kernel", "serving", "hyperparam"), {"kernel": 4, "serving": 3, "hyperparam": 3}),
+        (("kernel", "quant"), {"kernel": 5, "quant": 5}),
+    ]:
+        participating = DomainRegistry({s: registry.entry_for(s) for s in slots})
+        assert allocate({}, participating)[1] == expected
+    assert allocate({"total_rounds": 12}, registry)[1] == dict.fromkeys(registry.entries, 3)
+
+
+def test_user_weight_override_still_takes_priority():
+    assert allocate({"total_rounds": 10, "weights": {"kernel": 0.75}}, all_roles())[1] == {
+        "kernel": 5, "serving": 2, "quant": 2, "hyperparam": 1}
 
 
 def test_exact_and_largest_remainder():
@@ -60,6 +76,18 @@ def test_plan_is_frozen_across_registration_and_resume(tmp_path):
     path.write_text(path.read_text().replace('"total_rounds": 3', '"total_rounds": 4'))
     with pytest.raises(ValueError, match="checksum"):
         read_plan(tmp_path)
+
+
+def test_existing_plan_keeps_allocation_when_defaults_change(tmp_path, monkeypatch):
+    import tuner.round_budget as budget
+    registry = all_roles()
+    with monkeypatch.context() as patch:
+        patch.setattr(budget, "DEFAULT_WEIGHTS", dict(zip(registry.entries, (0.30, 0.28, 0.14, 0.28))))
+        original = ensure_plan(tmp_path, {}, registry)
+    resumed = ensure_plan(tmp_path, {}, registry)
+    assert resumed == original
+    assert {s: v["assigned_rounds"] for s, v in resumed["allocations"].items()} == {
+        "kernel": 3, "serving": 3, "quant": 1, "hyperparam": 3}
 
 
 def test_usage_is_replacement_not_addition(tmp_path):

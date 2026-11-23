@@ -77,7 +77,7 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 # 所以下面总量3将全部分给 Kernel，一次调用完成三个不同热点的优化、合入复测。
 round_budget:
   total_rounds: 3
-  # weights: {kernel: 0.30}      # 默认相对权重，可覆盖；不是硬性30%
+  # weights: {kernel: 0.25}      # 四个角色默认各0.25；未接入或跳过时平均分给其余角色
   # exact_rounds: {kernel: 3}    # 可固定角色轮数，剩余量必须有其他已接入角色承接
 
 # ==================== Kernel 内部循环控制 ====================

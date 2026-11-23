@@ -13,7 +13,9 @@ round_budget:
 
 也可以在已有启动命令上追加 `--total-rounds 3`。优先级是 CLI > YAML > 默认 10。
 
-Kernel 默认相对权重为 **0.30**，serving、quant、hyperparam 分别为 0.28、0.14、0.28。只有实现 `round_budget/v1` 的角色参与分配；当前只有 Kernel，因此总量 3 全部分给 Kernel，总量 10 也会全部分给 Kernel。已有 serving 桩和 OptiX 不参与新模式的分配。
+kernel、serving、quant、hyperparam 的默认相对权重均为 **0.25**，在已接入且未跳过的角色之间平均分配；不能整除时按固定链序分配余数。只有实现 `round_budget/v1` 的角色参与分配；当前只有 Kernel，因此总量 3 全部分给 Kernel，总量 10 也会全部分给 Kernel。已有 serving 桩和 OptiX 不参与新模式的分配。
+
+例如 10 轮分给四个角色是 3、3、2、2；分给两个角色各 5 轮。用户覆盖权重或指定固定轮数时按配置分配。已冻结的旧 run 保持原分配，新默认仅用于新计划。
 
 全部角色接入后，可以覆盖权重或固定分配数：
 
@@ -21,7 +23,7 @@ Kernel 默认相对权重为 **0.30**，serving、quant、hyperparam 分别为 0
 round_budget:
   total_rounds: 10
   weights:
-    kernel: 0.30
+    kernel: 0.25
   exact_rounds:
     kernel: 3
 ```

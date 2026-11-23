@@ -6,7 +6,7 @@ import math
 
 PROTOCOL = "round_budget/v1"
 ORDER = ("kernel", "serving", "quant", "hyperparam")
-DEFAULT_WEIGHTS = dict(zip(ORDER, (0.30, 0.28, 0.14, 0.28)))
+DEFAULT_WEIGHTS = dict.fromkeys(ORDER, 0.25)
 DEFAULT_TOTAL = 10
 SHORTFALL_REASONS = frozenset({"time_exhausted", "candidates_exhausted", "needs_input",
                               "execution_failed", "attempt_limit", "cancelled"})
