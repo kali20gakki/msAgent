@@ -87,7 +87,7 @@ class WorkflowState:
             return value
         return initial
 
-    def save(self, phase: dict, *, best_records=()) -> dict:
+    def save(self, phase: dict, *, best_records=(), current_step=None) -> dict:
         from tuner.phases.model import PhaseState
 
         if set(phase) - set(PhaseState().to_dict()):
@@ -122,12 +122,13 @@ class WorkflowState:
             state["optimization_stack"].append(entry)
             state["cumulative_gain_validated"] = (best["throughput"] / state["baseline_tput"] - 1) * 100
         state.update(copy.deepcopy(phase))
+        state["current_step"] = current_step
         atomic_write_json(self.path, state)
         return state
 
-    def refresh(self, phase: dict, *, best_records=()) -> None:
+    def refresh(self, phase: dict, *, best_records=(), current_step=None) -> None:
         """A display failure must not suppress task cleanup or alter adjudication."""
         try:
-            self.save(phase, best_records=best_records)
+            self.save(phase, best_records=best_records, current_step=current_step)
         except (OSError, ValueError, KeyError, TypeError):
             log.exception("Workflow state snapshot could not be refreshed: %s", self.path)

@@ -22,6 +22,7 @@ Workflow 快照以 `contract` 和 `current_best` 为主体，同时记录现有�
 | `schema_version` | 文件结构版本 | 按协议升级 |
 | `contract` | 初始模型、框架、精度、负载和并行度 | 创建后冻结 |
 | `phase`、`outer`、`inner` | 当前外层/内层阶段 | 从现有 PhaseState 同步 |
+| `current_step` | 正在执行的任务类型，如 `service.start`、`bench.perf`、`domain.collect` | 读取原任务账本；无运行任务、阻塞或结束时为 null；并发时展示最新创建的运行任务 |
 | `round_no`、`slot_round`、`macro_cycle` | 候选轮、槽位调用轮、宏周期 | 沿用现有定义 |
 | `history`、`blocked_from`、`blocked_reason`、`blocked_detail`、`stop_reason` | 阶段历史、阻塞与停止原因 | 从现有 PhaseState 同步 |
 | `baseline_tput`、`baseline_accuracy`、`baseline_config_path` | 原始基线及配置引用 | 建立后保留；口径变化不能直接覆盖旧基线 |
@@ -88,6 +89,8 @@ PRELUDE：INIT → PREFLIGHT → BASELINE
 
 所有阶段：进入/退出时同步 `phase / outer / inner` 和 `history`；执行中的任务及其状态仍从 `coordinator.db` 查询。任务开始、完成、失败和重试后刷新快照，不从 Agent 自然语言推断阶段。
 
+`current_step` 在同步任务派发执行前写入任务类型，执行返回后立即按账本刷新，避免等 tick 结束才更新而漏掉执行中状态。同一类型任务连续执行时值可保持不变，它不是心跳。
+
 | 阶段 | 必须记录的内容 | 数据来源和更新时机 |
 |---|---|---|
 | `INIT` | 用户初始 contract；缺少的输入 | 创建时冻结；缺料进入 BLOCKED 并写原因 |
@@ -123,6 +126,7 @@ PRELUDE：INIT → PREFLIGHT → BASELINE
     "parallel": {"nodes": 1, "tp": 8, "dp": 1, "pp": 1, "ep": 1}
   },
   "phase": "DOMAIN_KERNEL",
+  "current_step": "domain.collect",
   "outer": "DOMAIN_KERNEL",
   "inner": null,
   "round_no": 1,
