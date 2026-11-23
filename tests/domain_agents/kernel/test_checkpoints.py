@@ -40,11 +40,13 @@ class CheckpointTests(unittest.TestCase):
     def test_sdk_resume_after_rollback_four_and_partial_five(self):
         ctx = self.ctx
         source = ctx.workspace / "source/kernel.py"
+        baseline_manifest = ctx.scratch / "baseline-source/manifest.json"
 
         async def interrupted(role, **kwargs):
             self.command("track-source", "--source-dir", "source")
             ctx.evidence.mkdir(exist_ok=True)
             ctx.scratch.mkdir()
+            atomic_json(baseline_manifest, {"files": {"kernel.py": "baseline"}})
             for number, decision in enumerate(["baseline", "keep", "keep", "keep", "rollback"]):
                 selected = min(number, 3)
                 source.write_text(f"best={selected}")
@@ -61,6 +63,7 @@ class CheckpointTests(unittest.TestCase):
             (ctx.workspace / "proposals").mkdir()
             (ctx.workspace / "proposals/partial.json").write_text("partial")
             (ctx.scratch / "loaded.bin").unlink()
+            baseline_manifest.write_text("interrupted manifest write", encoding="utf-8")
             ctx.result_path.write_text("partial")
             raise RuntimeError("power interruption")
 
@@ -78,6 +81,7 @@ class CheckpointTests(unittest.TestCase):
             self.assertIn("best=3", kwargs["prompt"])
             self.assertGreater(kwargs["timeout_sec"], 0)
             self.assertEqual(source.read_text(), "best=3")
+            self.assertEqual(read_json(baseline_manifest), {"files": {"kernel.py": "baseline"}})
             self.assertEqual((ctx.scratch / "loaded.bin").read_bytes(), b"\x03")
             self.assertEqual(read_json(ctx.evidence / "round-4.json")["decision"], "rollback")
             self.assertFalse((ctx.evidence / "round-5.json").exists())

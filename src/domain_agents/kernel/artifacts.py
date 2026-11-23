@@ -16,6 +16,7 @@ from .context import (
 from .contracts import ContractError, atomic_json, finite_number, read_json
 from .domain_contract import validate_proposal, validate_result
 from .iterations import best_label
+from .source_git import SourceGit
 from .validation import runtime_manifest
 
 
@@ -109,6 +110,32 @@ def identity_echo(context: KernelContext) -> dict:
                       for n in identity["hardware"]["nodes"]]}
 
 
+def verify_source_history(context: KernelContext, result: dict, *, legacy: bool) -> None:
+    """Gate new code delivered by the actual SDK role, including hand-written proposals."""
+    inherited = {row.get("path"): row.get("sha256") for row in
+                 context.brief["baseline_reference"]["effective_config"]["code_edits"]}
+    primary = (result.get("claimed_summary") or {}).get("best_proposal_id")
+    proposals = []
+    for ref in result["proposals"]:
+        proposal = read_json(relative_path(context.workspace, ref))
+        edits = {row["path"]: row["sha256"] for row in proposal["change"]["files"]
+                 if row["sha256"] != inherited.get(row["path"])}
+        proposals.append((len(result["proposals"]) == 1 or proposal["id"] == primary, edits))
+    if (context.evidence / "operator.git").exists():
+        SourceGit.open(context).verify_delivery(proposals)
+    elif any(edits for _, edits in proposals):
+        # Draft-profile runs prepared by an older release only have measured snapshots.
+        if not legacy:
+            raise ContractError("code delivery requires operator.git; use source-init before editing")
+        label = best_label(context)
+        measured = read_json(relative_path(context.evidence / "tests", label) / "validation.json")
+        if label == "baseline" or not measured.get("ok") or any(
+            measured["source_files"].get(name) != digest
+            for _, edits in proposals for name, digest in edits.items()
+        ):
+            raise ContractError("code delivery differs from the existing measured candidate snapshot")
+
+
 def pack(context: KernelContext, plan_ref: str, label: str, *, summary: str,
          proposal_template: str | None = None, result_template: str | None = None) -> dict:
     if label == "baseline" or not label.startswith("candidate-"):
@@ -146,11 +173,17 @@ def pack(context: KernelContext, plan_ref: str, label: str, *, summary: str,
     if directory.exists():
         raise ContractError("package already exists; choose a new candidate label")
     changes = []
+    history = SourceGit.open(context) if "source_commit" in snapshot else None
+
+    def original_bytes(name):
+        if history:
+            return history.blob("baseline", name)
+        return (context.scratch / "baseline-source/files" / name).read_bytes()
+
     for name in sorted(set(snapshot["files"]) | set(candidate["source_files"])):
         sha = candidate["source_files"].get(name)
         baseline_sha = snapshot["files"].get(name)
-        original = context.scratch / "baseline-source/files" / name
-        if baseline_sha is not None and hashlib.sha256(original.read_bytes()).hexdigest() != baseline_sha:
+        if baseline_sha is not None and hashlib.sha256(original_bytes(name)).hexdigest() != baseline_sha:
             raise ContractError("prepared baseline snapshot has been modified")
         if sha != baseline_sha:
             operation = "delete" if sha is None else "add" if baseline_sha is None else "modify"
@@ -167,10 +200,9 @@ def pack(context: KernelContext, plan_ref: str, label: str, *, summary: str,
     for change in changes:
         name = change["path"]
         if change["baseline_sha256"] is not None:
-            original = context.scratch / "baseline-source/files" / name
             backup = context.writable(directory / "baseline-files" / name)
             backup.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(original, backup)
+            backup.write_bytes(original_bytes(name))
         if change["operation"] == "delete":
             continue
         destination = context.writable(directory / "files" / name)

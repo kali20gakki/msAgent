@@ -286,6 +286,15 @@ python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" workflow-
 
 - 将示例中的路径、测量摘要和轮号替换为本次真实值。淘汰使用 `--decision rollback`。这里的 checkpoint 保存可恢复文件；R 的候选账由 workflow-evaluate 消费，两处按各自协议写入。支持库的 `test` 在完成决策和回退复验后自动发布，使用该命令的回合无需另调 checkpoint。交付的算子迭代日志只计已发布的算子候选轮。
 
+### 本地源码 Git
+
+一次调用内跨热点共用 `evidence/operator.git` 的单一分支。首次编辑前，从授权原件复制到工作区内同一个隔离工程。用 `source-init --source-dir <隔离目录> --file <相对路径> [--file ...]` 登记本次允许修改及预计新增的文件，建立 original。登记的文件相对路径须与提案一致，本次各热点从这组已登记路径选择。以下子命令均从 `python -m domain_agents.kernel --brief <冻结输入文件> --run-root <run根>` 调用。有 kernel_context 的 prepare/test 自动登记基线、提交并判定其本地候选。
+
+- H–L 改码后、首次编译或测试前，使用 `source-attempt --label candidate-001` 提交候选。候选号在当前调用中递增。局部实测有收益且检查通过后用 `source-accept --label candidate-001` 更新 op_best。失败或无收益时用 `source-reject --label candidate-001` 恢复上一保留源码，再按原流程恢复和复验实际载体。工作账记录 commit、判定依据及日志。
+- O 若补改 wrapper 或其他已登记源码，使用新候选号提交后再验证集成。R 使用 Kernel workflow-evaluate 的 verdict 执行模型决策。keep 时接受已通过验证的待定候选，并记录本轮 model_best 对应的候选标签和 commit。tentative 可接受本次工作树状态以便组合试验，model_best 仍沿用上次整网验证的标签。
+- 集成失败、R 的 rollback/restore_best 或最终收尾要求从局部 op_best 回到较早 model_best 时，先拒绝尚未决策的候选，再用 `source-restore --label <目标标签>` 恢复已验证模型锚点的源码。best_round 为 0 时目标标签为 `baseline`。用同一轮保存的载体与加载配置恢复并复验，之后再开始下一轮或交付。
+- git 管理本次登记的源码副本。保存构建产物归属、测试命令、环境和真实测量记录。避免用 `git reset --hard`、`git clean` 或整树 checkout 覆盖用户改动。宿主在正向交付前校验源码和 Git 中的 SHA-256。
+
 ## 5. 收尾与结构化交付
 
 进入 `delivery` 后整理交付；未执行的阶段保留 pending 或附原因 skip，不能批量补成 completed。执行终态及清场验账由 launcher 记录。

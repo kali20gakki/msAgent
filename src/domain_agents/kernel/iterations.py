@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
 from .context import contained, plan_signature, source_manifest
 from .contracts import ContractError, atomic_json, read_json
+from .source_git import SourceGit, tag
 from .validation import file_hash
 
 
@@ -46,15 +48,14 @@ def select(context, summary: dict) -> dict:
                     "last_label": summary["label"], "kept": kept, "stable_gain": stable,
                     "reason": "positive gain without case regression" if kept else "failed, non-positive or case regression",
                     "consecutive_no_gain": count, "action": "stop" if count >= 2 else "continue"}
-    atomic_json(path, decision)
     return decision
 
 
-def restore(context, plan_ref: str, label: str | None = None) -> dict:
+def restore(context, plan_ref: str, label: str | None = None, *, rejected: str | None = None) -> dict:
     plan = context.plan(plan_ref)
     if plan.get("targets") is not None:
         from .distributed import restore as distributed_restore
-        return distributed_restore(context, plan, label)
+        return distributed_restore(context, plan, label, rejected=rejected)
     label = label or best_label(context)
     if not re.fullmatch(r"baseline|candidate-[0-9]{3,}", label):
         raise ContractError("invalid restore label")
@@ -69,21 +70,32 @@ def restore(context, plan_ref: str, label: str | None = None) -> dict:
     for index, name in enumerate(plan["runtime_files"]):
         if file_hash(directory / f"runtime-{index}") != runtime.get(str(context.writable(name))):
             raise ContractError("runtime snapshot was modified")
-    # Validate every snapshot before changing any source file.
-    for name, digest in expected.items():
-        if name not in plan["files"] or file_hash(contained(directory / "files", name)) != digest:
-            raise ContractError("candidate snapshot was modified")
+    history = SourceGit.open(context) if "source_commit" in measured else None
+    if history:
+        if history.oid(tag(label)) != measured["source_commit"] or any(
+            hashlib.sha256(history.blob(label, name)).hexdigest() != digest for name, digest in expected.items()
+        ):
+            raise ContractError("Git revision differs from the measured source")
+    else:
+        # Keep restore compatible with pre-Git evidence directories.
+        for name, digest in expected.items():
+            if name not in plan["files"] or file_hash(contained(directory / "files", name)) != digest:
+                raise ContractError("candidate snapshot was modified")
     from .progress import runtime_step
     runtime_step(context, "optimization", "restore", candidate_id=label,
                  message=f"Restoring measured snapshot: {label}")
-    source = Path(plan["_source_path"])
-    for name in plan["files"]:
-        target = contained(source, name)
-        if name in expected:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(contained(directory / "files", name).read_bytes())
-        elif target.is_file():
-            target.unlink()
+    rollback = None
+    if history:
+        rollback = history.restore(tag(label), rejected=rejected)
+    else:
+        source = Path(plan["_source_path"])
+        for name in plan["files"]:
+            target = contained(source, name)
+            if name in expected:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(contained(directory / "files", name).read_bytes())
+            elif target.is_file():
+                target.unlink()
     if source_manifest(plan) != expected:
         raise ContractError("restored source fingerprint mismatch")
     for index, name in enumerate(plan["runtime_files"]):
@@ -91,6 +103,8 @@ def restore(context, plan_ref: str, label: str | None = None) -> dict:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes((directory / f"runtime-{index}").read_bytes())
     state = {"label": label, "source_files": expected, "runtime_revalidation_required": True}
+    if rollback:
+        state.update(source_commit=measured["source_commit"], rollback_commit=rollback)
     atomic_json(context.evidence / "restore.json", state)
     # Restore files even after budget expiry; do not start new hardware work then.
     try:

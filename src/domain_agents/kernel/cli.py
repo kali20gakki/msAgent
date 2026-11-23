@@ -14,6 +14,7 @@ from .contracts import ContractError
 from .delivery import deliver, negative_result
 from .iterations import restore
 from .package import apply_package
+from .source_git import BEST, SourceGit
 from .testing import prepare, self_test
 
 
@@ -93,6 +94,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--context", required=True)
     p.add_argument("--target", required=True)
     p.add_argument("--allow-execution", action="store_true")
+    p = sub.add_parser("source-init", help="record the operator baseline before editing")
+    p.add_argument("--source-dir", required=True)
+    p.add_argument("--file", action="append", required=True, dest="files",
+                   help="owned path relative to source-dir, including planned additions")
+    for command in ("source-attempt", "source-accept", "source-reject"):
+        p = sub.add_parser(command)
+        p.add_argument("--label", required=True, help="candidate-NNN")
+    p = sub.add_parser("source-restore", help="restore and select an earlier retained source revision")
+    p.add_argument("--label", required=True, help="baseline or an accepted candidate-NNN")
     p = sub.add_parser("pack")
     p.add_argument("--context", required=True)
     p.add_argument("--label", required=True)
@@ -193,6 +203,21 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "pack":
             output = pack(context, args.context, args.label, summary=args.summary,
                           proposal_template=args.proposal_template, result_template=args.result_template)
+        elif args.command.startswith("source-"):
+            if args.command == "source-init":
+                history = SourceGit(context, args.source_dir, args.files)
+                commit = history.init()
+            else:
+                history = SourceGit.open(context)
+                if args.command == "source-attempt":
+                    commit = history.attempt(args.label)
+                elif args.command == "source-accept":
+                    commit = history.accept(args.label)
+                elif args.command == "source-restore":
+                    commit = history.restore_selected(args.label)
+                else:
+                    commit = history.restore(BEST, rejected=args.label)
+            output = {"repo": str(history.repo), "commit": commit, "best_commit": history.oid(BEST)}
         elif args.command == "deliver":
             output = deliver(context, args.context, args.label, summary=args.summary,
                              rationale=args.rationale, expected_metric=args.expected_metric,

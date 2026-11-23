@@ -23,7 +23,7 @@ class LauncherTests(unittest.TestCase):
         self.context = KernelContext.load(self.brief, self.root)
         self.events = []
 
-    def sdk(self, *, status="completed", mismatch=False, crash=False, positive=False):
+    def sdk(self, *, status="completed", mismatch=False, crash=False, positive=False, record_source=True):
         owner = self
 
         class FakeSDK:
@@ -36,6 +36,13 @@ class LauncherTests(unittest.TestCase):
                     import hashlib
 
                     from domain_agents.kernel.delivery import result_object
+                    from domain_agents.kernel.source_git import SourceGit
+                    if record_source:
+                        history = SourceGit(owner.context, "source", ["kernel.py"])
+                        history.init()
+                        (history.source / "kernel.py").write_bytes(b"fixture")
+                        history.attempt("candidate-001")
+                        history.accept("candidate-001")
                     proposal = {"id": "p1", "priority": 1, "title": "fixture", "kind": "files",
                         "change": {"serving_flags": {}, "env": {}, "files": [{"path": "kernel.py", "sha256": hashlib.sha256(b"fixture").hexdigest(), "content": "fixture"}]},
                         "rationale": "fixture", "evidence_refs": [], "expected_effect": {"metric": "latency", "delta_pct": -1, "confidence": "low", "conditions": "fixture"},
@@ -67,6 +74,10 @@ class LauncherTests(unittest.TestCase):
             return {"verdict": "approve", "reason": "fixture review only"}
         result = self.run_launcher(self.sdk(positive=True), review=review)
         self.assertEqual(result.status, "completed")
+
+    def test_sdk_code_delivery_requires_local_git_history(self):
+        with self.assertRaisesRegex(ContractError, "operator.git"):
+            self.run_launcher(self.sdk(positive=True, record_source=False), review=lambda *_: None)
 
     def test_cancellation_still_calls_cleanup(self):
         owner = self
@@ -164,7 +175,8 @@ class LauncherTests(unittest.TestCase):
     def test_max_turns_exhaustion_writes_an_exhausted_result_instead_of_crashing(self):
         """B29 真机实锤：max_turns 硬截断不该看起来像进程崩溃——host 侧兜底
         落一份 status=exhausted 的 result.json，collect 当成功交卷收账，
-        不进熔断计数。"""
+        不进熔断计数。
+        """
         result = self.run_launcher(self._max_turns_sdk(num_turns=7))
         self.assertEqual(result.status, "failed")  # SDK 执行态如实保留
         written = read_json(self.context.result_path)
@@ -177,7 +189,8 @@ class LauncherTests(unittest.TestCase):
 
     def test_max_turns_exhaustion_falls_back_to_budget_when_usage_missing(self):
         """运行时没给实际轮次时，不猜一个假数——退到预算上限（仍是已知量，
-        不是编造值）。"""
+        不是编造值）。
+        """
         result = self.run_launcher(self._max_turns_sdk(num_turns=None))
         self.assertEqual(result.status, "failed")
         written = read_json(self.context.result_path)
@@ -186,7 +199,8 @@ class LauncherTests(unittest.TestCase):
     def test_max_turns_exhaustion_does_not_overwrite_an_existing_result(self):
         """负腿：模型其实已经落过卷（哪怕是别的负结果）——host 不代为覆盖，
         仍走原有的 "did not complete" 失败路径（宁可失败响亮，不猜哪份数据
-        是对的）。"""
+        是对的）。
+        """
         negative_result(self.context, status="needs_input", detail="fixture partial",
                         turns_used=5, runtime="fixture")
         with self.assertRaisesRegex(ContractError, "did not complete"):

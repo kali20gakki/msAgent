@@ -14,6 +14,7 @@ from .contracts import ContractError, atomic_json, finite_number, read_json, req
 from .execution import run_command
 from .iterations import restore, select
 from .iterations import snapshot as save_source
+from .source_git import SourceGit
 
 
 def prepare(context: KernelContext, plan_ref: str) -> dict:
@@ -26,13 +27,10 @@ def prepare(context: KernelContext, plan_ref: str) -> dict:
         raise ContractError("baseline snapshot already exists; use a new workspace to reset")
     register_plan(context, plan_ref, plan_signature(plan))
     manifest = source_manifest(plan)
-    for name in plan["files"]:
-        if name not in manifest:
-            continue
-        target = context.writable(root / "files" / name)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes((Path(plan["_source_path"]) / name).read_bytes())
-    state = {"files": manifest, "plan_sha256": plan_signature(plan), "created_epoch": time.time()}
+    history = SourceGit(context, plan["_source_path"], plan["files"])
+    commit = history.init()
+    state = {"files": manifest, "source_commit": commit,
+             "plan_sha256": plan_signature(plan), "created_epoch": time.time()}
     atomic_json(snapshot, state)
     return state
 
@@ -88,14 +86,23 @@ def self_test(context: KernelContext, plan_ref: str, label: str, *,
     directory = context.writable(context.evidence / "tests" / label)
     if directory.exists():
         raise ContractError(f"test label already exists; choose a fresh candidate label: {label}")
+    history = SourceGit.open(context) if "source_commit" in snapshot else None
+    if history:
+        commit = snapshot["source_commit"] if label == "baseline" else history.attempt(label)
     directory.mkdir(parents=True)
-    save_source(context, plan, directory)
+    if history:
+        atomic_json(directory / "source.json", before)
+    else:
+        # Existing workspaces have measured file snapshots predating Git tracking.
+        save_source(context, plan, directory)
     summary = {"local_profile": plan["local_profile"], "label": label,
                "brief_id": context.brief["brief_id"], "execution_mode": mode,
                "source_files": before, "plan_sha256": plan_signature(plan),
                "measurement_protocol": require(plan, "measurement_protocol", dict),
                "execution_host": host,
                "ok": False, "steps": [], "precision_pass": False}
+    if history:
+        summary["source_commit"] = commit
     timeout = finite_number(plan.get("command_timeout_sec"), "command_timeout_sec", positive=True)
     from .progress import runtime_step, current_store
     progress_stage = "baseline" if label == "baseline" else "optimization"
@@ -181,9 +188,14 @@ def self_test(context: KernelContext, plan_ref: str, label: str, *,
     if (label == "baseline" and summary["ok"]) or label != "baseline":
         summary["selection"] = select(context, summary)
         atomic_json(context.writable(directory / "validation.json"), summary)
-        if label != "baseline" and not summary["selection"]["kept"]:
-            summary["restore"] = restore(context, plan_ref)
-            atomic_json(context.writable(directory / "validation.json"), summary)
+        if label != "baseline":
+            if summary["selection"]["kept"]:
+                if history:
+                    history.accept(label)
+            else:
+                summary["restore"] = restore(context, plan_ref, summary["selection"]["best_label"], rejected=label)
+                atomic_json(context.writable(directory / "validation.json"), summary)
+        atomic_json(context.evidence / "selection.json", summary["selection"])
         if label != "baseline":
             from .stopping import evaluate
             try:

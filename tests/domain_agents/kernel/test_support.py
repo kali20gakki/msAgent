@@ -26,6 +26,7 @@ from domain_agents.kernel.delivery import (
 )
 from domain_agents.kernel.iterations import best_label, restore
 from domain_agents.kernel.package import apply_package
+from domain_agents.kernel.source_git import BEST, SourceGit, tag
 from domain_agents.kernel.testing import prepare, self_test
 
 
@@ -226,6 +227,11 @@ class KernelSupportTests(unittest.TestCase):
         self.assertFalse(result["selection"]["kept"])
         self.assertEqual(best_label(self.context), "candidate-001")
         self.assertIn("FACTOR = 2", (self.context.workspace / "source/kernel.py").read_text())
+        history = SourceGit.open(self.context)
+        self.assertEqual(result["source_commit"], history.oid(tag("candidate-002")))
+        self.assertEqual(result["restore"]["rollback_commit"], history.oid("HEAD"))
+        self.assertEqual(history.oid("HEAD^"), result["source_commit"])
+        self.assertEqual(history.oid(BEST), history.oid(tag("candidate-001")))
         report = pack(self.context, self.ref, "candidate-001", summary="retained best")
         self.assertTrue((self.context.workspace / report["evidence"][-1]).is_file())
 

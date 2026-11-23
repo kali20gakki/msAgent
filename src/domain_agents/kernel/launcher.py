@@ -128,6 +128,9 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
         from .config import load_config
         kernel_config = {k: v for k, v in load_config(context).items() if k != "brief"}
         atomic_json(context.writable(context.evidence / "workflow/effective-kernel-config.json"), kernel_config)
+        # On resume this must use the recovered manifest, not the interrupted worktree.
+        previous_base = context.scratch / "baseline-source/manifest.json"
+        legacy = previous_base.is_file() and "source_commit" not in read_json(previous_base)
         # The CLI is also available to production roles with no kernel-local plan.
         progress = {k: state[k] for k in ("round", "decision", "best_round", "summary", "evidence")}
         progress["model_best_round"] = state.get("model_best_round", 0 if state["round"] >= 0 else None)
@@ -226,6 +229,8 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
     if result.data["status"] in {"completed", "partial"}:
         if review is None:
             raise ContractError("positive delivery requires an independent review callback")
+        from .artifacts import verify_source_history
+        verify_source_history(context, result.data, legacy=legacy)
         # Only the delivery/evidence goes to the reviewer, never the model transcript.
         review_result = await review(context, result.data, check)
         if not isinstance(review_result, dict) or review_result.get("verdict") != "approve":
