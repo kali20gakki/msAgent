@@ -9,7 +9,7 @@
 | # | 标题 | 严重度 | 影响 |
 | --- | --- | --- | --- |
 | 1 | self 容器要求容器内 `/etc/machine-id` 有效，但常见镜像里它是空文件，文档未说明如何准备 | 中 | existing+self 模式在默认容器上无法通过 check-ready / 执行器身份校验 |
-| 2 | self 容器部署前硬依赖容器内 `npu-smi`，未列入前置条件；缺失时误报 `SSH_UNAVAILABLE` | 中 | 部署在 create 阶段失败，报错指向错误方向 |
+| 2 | ~~self 容器部署前硬依赖容器内 `npu-smi`~~ **已改判：非工具缺陷**（实验容器漏挂 `npu-smi`）；保留两条低优先级改进建议 | 低（建议） | 正常挂载 `npu-smi` 的容器不受影响；缺失时报错 `SSH_UNAVAILABLE` 会误导排查 |
 | 3 | `cancel_idle` 在「未建服务即失败」的任务上发出不合 schema 的事件，cancel 线程崩溃，任务永久卡死、claim 无法释放 | 高 | 任何建服务前失败的部署都无法按协议收尾；资源 claim 残留，阻塞后续任务，只能人工删锁 |
 | 4 | existing 模式无法表达「物理卡号 → 容器逻辑号」：同一个 `devices` 既喂 `npu-smi`（物理号）又喂 `ASCEND_RT_VISIBLE_DEVICES`（逻辑号） | 高 | 只挂部分卡的非特权借用容器上，卡号非 0 时无论 `devices` 填什么都无法部署 |
 | 5 | 服务进程启动即退出时，runtime 不感知，直到 `startup_timeout_seconds` 才判失败 | 低 | 失败要等满启动超时（本次 1800s）才可见，浪费卡时、延误排障 |
@@ -56,7 +56,13 @@ machine-id 被当作「当前在哪台机器上执行」的身份，多处硬性
 
 ---
 
-## 问题 2：self 容器部署硬依赖 `npu-smi`，缺失时误报 SSH 错误
+## 问题 2（已改判）：实验容器漏挂 `npu-smi`；保留报错文案与前置条件文档两条改进建议
+
+> **2026-11-23 改判**：aisbench 团队反馈本条不是工具缺陷，正常配置的容器都挂载 `npu-smi`。接入方核实后同意：
+> - 同两台机器上的其他容器（A 机 `zrt`，B 机 `pjx-tuner`、`cqs`）均挂载 `/usr/local/sbin/npu-smi`，这是 Ascend 容器的常规配置；本次实验用的 `pd-existing-a/b` 创建时只挂了 `/usr/local/Ascend/driver` 与 `/usr/local/dcmi`，属于非标准环境。
+> - 工具中只有 self 容器模式（`self_container_node.py`）在容器内执行 `npu-smi`，其余模式在宿主侧操作；容器配置正常时不会触发。
+> - 本条由「缺陷」降为「低优先级改进建议」：下文「问题点」第 1、2 条（前置条件文档、报错文案）作为可选改进保留；第 3 条（claim 早于探测）的后果实际由问题 3 造成，已在问题 3 中跟踪。下文原始记录保留供参考。
+
 
 ### 现象
 `deploy` 在 `create` 阶段失败，`operation.failed`（`error_code=DEPLOYMENT_FAILED, phase=create, cleanup_status=UNVERIFIED`），
