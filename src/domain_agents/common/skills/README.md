@@ -105,8 +105,8 @@ description: 技能的详细描述，说明它做什么，以及什么时候使�
 
 | Skill | 作用 | 示例 prompt |
 | --- | --- | --- |
-| `vllm-model-service` | 解析独立配置、模型起停、健康检查、实现指纹与服务切换（脊柱 PRELUDE 量具链使用；kernel 角色租期内部署/释放委托 aisbench-agent 子代理，本技能只作其支持范围外拓扑的回落） | `按冻结 launch 拉起隔离模型并核验就绪` |
-| `aisbench-model-benchmark` | 模型 golden 精度底座、稳态性能测量和 profiling 持续供载（脊柱 PRELUDE 量具链使用；kernel 角色不再装载，其整网性能与 GPQA-Diamond 精度由 aisbench-agent 子代理经 deploy-eval-v2 测量，归一化复用本技能的 parse_aisbench_result.py） | `对这两个模型实现做同口径精度与性能测量` |
+| `vllm-model-service` | 解析独立配置、模型起停、健康检查、实现指纹与服务切换（脊柱 PRELUDE 量具链使用；kernel 角色租期内部署/释放同样使用本技能） | `按冻结 launch 拉起隔离模型并核验就绪` |
+| `aisbench-model-benchmark` | 模型 golden 精度底座、稳态性能测量和 profiling 持续供载（脊柱 PRELUDE 量具链使用；kernel 角色不再装载，其整网性能与 GPQA-Diamond 精度由 aisbench-agent 子代理经 deploy-eval-v2 测量，归一化与截断统计复用本技能的 parse_aisbench_result.py / count_truncated_predictions.py） | `对这两个模型实现做同口径精度与性能测量` |
 | `model-profiling-analysis` | 整网 profiling 采集、逐 rank 离线解析、完整性检查与瓶颈分析（采集方法论文档，脊柱 PRELUDE 采集执行器的操作参考；kernel 角色的 E 相位已委托 profile-agent 子代理执行采集分析） | `采集当前模型画像并分析计算、通信和 Host 瓶颈` |
 | `vllm-operator-e2e-test` | 算子回灌、编译/加载确认，以及集成后 wrapper/dispatch 的算子精度与性能验证 | `将算子 best 回灌隔离 vLLM 并验证实际加载与对齐` |
 | `tuning-evidence-report` | 汇总算子、集成、模型精度及模型性能四级证据，报告累计与增量收益 | `整理各轮保留/回退和最终模型收益证据` |

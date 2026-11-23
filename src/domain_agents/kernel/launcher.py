@@ -164,8 +164,8 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
             # 只计顶层」两处皆误：max_calls=1 时根调用独占预算，profile-agent
             # 的任何 Agent 调用都被 "Subagent call budget exhausted" 拒绝，
             # 生产入口结构性调不起子代理。真预算是会话步数（max_turns），不靠
-            # 调用数设帽：aisbench-agent 每个 Q 轮要部署/perf/acc/释放各调起一次
-            # （另有对照部署与 profile-agent），SDK 缺省 32 约四轮即成隐性轮帽，
+            # 调用数设帽：aisbench-agent 每个 Q 轮要 perf/acc 各调起一次（另有
+            # 对照测量与 profile-agent），SDK 缺省 32 约数轮即成隐性轮帽，
             # 故放宽到远超会话步数可达的调起次数。
             sdk = AgentSDK(config_path=config_path, max_depth=1, max_calls=KERNEL_MAX_CALLS)
         result, invocations = await _run_model_loop(

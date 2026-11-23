@@ -19,8 +19,8 @@ TUNER_SKILLS = {
     "operator-performance-suite-generator", "glue-waste-elimination", "triton-pattern-cards",
     "vllm-model-service",
 }
-# kernel 自身不直接装载 aisbench 技能：部署/整网性能与精度/释放委托
-# aisbench-agent 原生子代理；vllm-model-service 只作超范围拓扑的部署回落。
+# kernel 自身不直接装载 aisbench 技能：整网性能与精度委托 aisbench-agent
+# 原生子代理（只派 eval_only）；部署/释放走 vllm-model-service。
 AISBENCH_SKILLS = set()
 # 整网 profiling 委托 profile-agent 原生子代理（E 相位）；kernel 角色自身
 # 的技能面不再携带整网分析栈，profiler 组只留流程内仍点名的 op-mfu-profiler。
@@ -28,8 +28,8 @@ PROFILER_SKILLS = {"op-mfu-profiler"}
 PROFILE_AGENT_ROLE = "profile-agent"
 PROFILE_AGENT_SKILLS = {"vllm-ascend-profiling-collect", "operator-npu-analyzer"}
 AISBENCH_AGENT_ROLE = "aisbench-agent"
-AISBENCH_AGENT_SKILLS = {"ascend-llm-router", "ascend-llm-plan", "ascend-llm-deployment",
-                         "ascend-llm-eval", "ascend-llm-release"}
+# 只做 eval_only：deploy-eval-v2 的部署/释放技能本次不接入。
+AISBENCH_AGENT_SKILLS = {"ascend-llm-router", "ascend-llm-plan", "ascend-llm-eval"}
 AISBENCH_AGENT_PROMPT = ROOT / "src/domain_agents/aisbench/AGENT.md"
 MIGRATED_SCRIPTS = {
     "tuning-evidence-report": ("e2e_projection_report.py",),
@@ -54,13 +54,15 @@ class KernelRoleTextTests(unittest.TestCase):
 
         for name in ("hotspot-op-attribution", "ascend-op-rebuild", "vllm-operator-e2e-test",
                       "operator-accuracy-suite-generator", "operator-performance-suite-generator",
-                      "vllm-model-service", "aisbench-agent", "deploy-eval-v2",
-                      "baseline/anchor.json", "accuracy_max_drop_pp", "GPQA-Diamond",
-                      "launch_overrides", "release_only", "profile-agent", "op-mfu-profiler"):
+                      "vllm-model-service", "aisbench-agent", "deploy-eval-v2", "eval_only",
+                      "baseline/anchor.json", "accuracy_max_drop_pp", "accuracy_max_truncated_pct",
+                      "max_out_len", "truncated_samples", "GPQA-Diamond", "--candidate-resolved",
+                      "profile-agent", "op-mfu-profiler"):
             self.assertIn(name, prompt)
-        # 旧测量链与「整网精度未测」叙事随子代理接入退役。
+        # 旧测量链与「整网精度未测」叙事随子代理接入退役；deploy-eval-v2 的部署链路
+        # （启动环境覆盖、argv 迁移拆分）本次不接入，提示词不再教它。
         for name in ("model-profiling-analysis", "aisbench-model-benchmark", "run-aisbench-evaluation",
-                     "整网精度未测"):
+                     "整网精度未测", "launch_overrides", "env_prepend", "deployment-migration.md"):
             self.assertNotIn(name, prompt)
         for phrase in ("源码定位", "编译", "生效", "精度", "性能", "E2E", "回退", "data_json"):
             self.assertIn(phrase, prompt)
@@ -75,14 +77,19 @@ class KernelRoleTextTests(unittest.TestCase):
         front = yaml.safe_load(text.split("---", 2)[1])
         self.assertEqual(front["name"], AISBENCH_AGENT_ROLE)
         self.assertTrue(str(front["description"]).strip())
-        for phrase in ("aisbench-task.json", "top_input", "validate-top-input", "launch_overrides",
-                       "repeats", "parse_aisbench_result.py", "throughput_qps ← output_throughput",
-                       "GPQA-Diamond", "release_only", "data_json", "ascend-llm-router"):
+        for phrase in ("aisbench-task.json", "top_input", "validate-top-input", "eval_only",
+                       "repeats", "parse_aisbench_result.py", "count_truncated_predictions.py",
+                       "throughput_qps ← output_throughput", "metric_stage", "truncated_samples",
+                       "/.dockerenv", "GPQA-Diamond", "data_json", "ascend-llm-router"):
             self.assertIn(phrase, text)
-        # 包根相对定位的归一化脚本必须真实存在（子代理按 <pkg>/../common/... 调用）。
-        parser = (AISBENCH_AGENT_PROMPT.parent / "../common/skills/tuner/aisbench-model-benchmark/"
-                  "scripts/parse_aisbench_result.py").resolve()
-        self.assertTrue(parser.is_file())
+        # 部署/释放不接入：信封不再有启动环境覆盖，也不教部署技能。
+        for phrase in ("launch_overrides", "env_prepend", "ascend-llm-deployment", "ascend-llm-release"):
+            self.assertNotIn(phrase, text)
+        # 包根相对定位的两个解析脚本必须真实存在（子代理按 <pkg>/../common/... 调用）。
+        for script in ("parse_aisbench_result.py", "count_truncated_predictions.py"):
+            path = (AISBENCH_AGENT_PROMPT.parent / "../common/skills/tuner/aisbench-model-benchmark/"
+                    "scripts" / script).resolve()
+            self.assertTrue(path.is_file(), script)
         for path in ("ascend_llm_cli/pyproject.toml", "dispatch-kit/README.md"):
             self.assertTrue((AISBENCH_AGENT_PROMPT.parent / path).is_file(), path)
 

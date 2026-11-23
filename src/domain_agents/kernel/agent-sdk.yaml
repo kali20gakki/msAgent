@@ -33,9 +33,9 @@ roles:
       - agent.md
     skills:
     # 流程由 agent.md 主持；按职责显式选择操作技能。
-    # 模型部署/整网性能/整网精度（GPQA-Diamond）/释放委托 aisbench-agent 原生子代理
-    # （deploy-eval-v2）；拓扑超出其支持（单机混部、单/双机 PD）时部署/释放回落
-    # 共享 model_service（vllm-model-service），评测仍经子代理 eval_only。
+    # 模型部署/释放走共享 model_service（vllm-model-service）；整网性能与
+    # 整网精度（GPQA-Diamond）委托 aisbench-agent 原生子代理，只派 eval_only
+    # （deploy-eval-v2 的部署/释放能力本次不接入）。
     # 整网 profiling 采集分析委托 profile-agent 原生子代理（见 subagents）。
     - tuner:vllm-model-service
     - tuner:hotspot-op-attribution
@@ -90,7 +90,7 @@ roles:
       - cannbot-skills/cannbot_read_skill
       - cannbot-skills/cannbot_read_file
     limits: {}
-    # 整网 profiling 与部署/评测/释放各委托一个子代理执行（Agent 按注册名
+    # 整网 profiling 与整网评测各委托一个子代理执行（Agent 按注册名
     # 调起）。子代理同后端/同 env/无角色时限 → 原生同会话路径；根调用与每次
     # Agent spawn 共扣 launcher 所设 max_calls（spawn 不免费，见
     # launcher 修正注释）。
@@ -124,26 +124,25 @@ roles:
       mcp: []
     limits: {}
 
-  # 部署/评测/释放子代理：提示词随 aisbench 包分发（AGENT.md），技能取该包
-  # 五个阶段技能（router 入口）；需写请求/计划文件，工具面含写与编辑。
-  # 不给 MCP 与下级子代理；保留/回退/循环停止判定留在 kernel 角色。
+  # 整网评测子代理：提示词随 aisbench 包分发（AGENT.md），技能取该包的
+  # router/plan/eval 三个阶段技能（只做 eval_only，不装部署/释放技能）；
+  # 需写请求/计划文件，工具面含写与编辑。不给 MCP 与下级子代理；
+  # 部署/释放与保留/回退/循环停止判定留在 kernel 角色。
   aisbench-agent:
     description: >-
-      Ascend vLLM 模型服务部署、评测与释放子代理（deploy-eval-v2 CLI）。输入为
-      派单信封 aisbench-task.json（指向已校验的 top_input，可附 perf 重复次数与
-      候选实现的启动环境覆盖）；deploy_only 部署并保留服务、eval_only 对服务
-      跑性能（归一化 throughput_qps/ttft/tpot/itl）或 GPQA-Diamond 全量精度、
-      release_only 续接释放。输出 aisbench-report（四项状态、service、perf、
-      accuracy、证据路径）。不决定保留/回退/停止、不做 profiling、不改源码。
+      Ascend vLLM 模型服务评测子代理（deploy-eval-v2 CLI，只做 eval_only）。
+      输入为派单信封 aisbench-task.json（指向已校验的 eval_only top_input，
+      可附 perf 重复次数）；对已在运行的服务跑性能（归一化
+      throughput_qps/ttft/tpot/itl，核对统计段）或 GPQA-Diamond 全量精度
+      （附截断统计）。输出 aisbench-report（四项状态、perf、accuracy、证据
+      路径）。不部署/释放服务、不决定保留/回退/停止、不做 profiling、不改源码。
     system_prompt:
       files:
       - ../aisbench/AGENT.md
     skills:
     - aisbench:ascend-llm-router
     - aisbench:ascend-llm-plan
-    - aisbench:ascend-llm-deployment
     - aisbench:ascend-llm-eval
-    - aisbench:ascend-llm-release
     tools:
       builtin:
       - read_file

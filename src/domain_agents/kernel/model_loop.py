@@ -132,7 +132,11 @@ def _number(value, field, *, positive=False):
 
 
 def _accuracy(context, entry, field, fingerprints):
-    """整网精度读数：AISBench 评测器返回的百分制 accuracy＋样本数＋validity＋原生证据引用。"""
+    """整网精度读数：评测器的百分制 accuracy＋样本数＋输出上限与截断数＋validity＋原生证据引用。
+
+    AISBench 不记录结束原因；截断数由子代理按 tokenizer 重新计数（输出达到 max_out_len 即截断），
+    思考型模型在过小的 max_out_len 下几乎全部截断在思考中途，读数退化为随机水平。
+    """
     if not isinstance(entry, dict):
         raise ContractError(f"model loop requires {field} as an object")
     value = _number(entry.get("value"), f"{field}.value")
@@ -141,12 +145,19 @@ def _accuracy(context, entry, field, fingerprints):
     samples = entry.get("num_samples")
     if type(samples) is not int or samples < 1:
         raise ContractError(f"{field}.num_samples must be a positive integer")
+    max_out_len = entry.get("max_out_len")
+    if type(max_out_len) is not int or max_out_len < 1:
+        raise ContractError(f"{field}.max_out_len must be a positive integer")
+    truncated = entry.get("truncated_samples")
+    if type(truncated) is not int or not 0 <= truncated <= samples:
+        raise ContractError(f"{field}.truncated_samples must be an integer within 0..num_samples")
     validity = _text(entry.get("validity"), f"{field}.validity")
     _evidence(context, entry.get("evidence"), fingerprints)
-    return value, samples, validity
+    return {"value": value, "num_samples": samples, "max_out_len": max_out_len,
+            "truncated_samples": truncated, "truncated_pct": truncated / samples * 100, "validity": validity}
 
 
-def _anchor(context, fingerprints, required):
+def _anchor(context, fingerprints, required, max_truncated_pct):
     """D 段经 aisbench-agent（deploy-eval-v2）自测的 original 锚：性能指标与整网精度。
 
     deploy-eval-v2 的 perf 口径与脊柱基线不同（ignore_eos/seed 不可配），因此判定器的
@@ -171,17 +182,24 @@ def _anchor(context, fingerprints, required):
     if noise is not None:
         _number(noise, "anchor noise_band_pct")
     _evidence(context, anchor.get("evidence"), fingerprints)
-    value, samples, validity = _accuracy(context, anchor.get("accuracy"), "anchor.accuracy", fingerprints)
-    if validity != "VERIFIED":
+    accuracy = _accuracy(context, anchor.get("accuracy"), "anchor.accuracy", fingerprints)
+    if accuracy["validity"] != "VERIFIED":
         raise ContractError("anchor accuracy must be VERIFIED before it can gate candidates")
-    return {"metrics": metrics, "noise_band_pct": noise, "accuracy": value,
-            "num_samples": samples, "sha256": sha256}
+    if accuracy["truncated_pct"] > max_truncated_pct + ACCURACY_TOLERANCE_PP:
+        raise ContractError(
+            f"anchor accuracy has {accuracy['truncated_samples']}/{accuracy['num_samples']} outputs truncated at "
+            f"max_out_len={accuracy['max_out_len']} (limit {max_truncated_pct}%); raise max_out_len within the "
+            "served max-model-len and re-measure, or report needs_input")
+    return {"metrics": metrics, "noise_band_pct": noise, "accuracy": accuracy["value"],
+            "num_samples": accuracy["num_samples"], "max_out_len": accuracy["max_out_len"],
+            "truncated_samples": accuracy["truncated_samples"], "sha256": sha256}
 
 
 def _loop_config(context, history, fingerprints):
     """冻结配置＋自测锚：判定器读到的 baseline/judge/noise 全部换成同量具口径。"""
     config = load_config(context)
-    anchor = _anchor(context, fingerprints, required=bool(history))
+    anchor = _anchor(context, fingerprints, required=bool(history),
+                     max_truncated_pct=config["options"]["accuracy_max_truncated_pct"])
     if anchor is None:
         return config, None
     brief = copy.deepcopy(config["brief"])
@@ -210,28 +228,38 @@ def _loop_config(context, history, fingerprints):
     return dict(config, brief=brief, judge=judge, anchor=anchor), anchor
 
 
-def _gate_accuracy(context, history, anchor, max_drop, fingerprints):
-    """每次 Q 复验的整网精度门：未核验或下降超阈值即按精度失败回退。"""
+def _gate_accuracy(context, history, anchor, max_drop, max_truncated_pct, fingerprints):
+    """每次 Q 复验的整网精度门：未核验、下降超阈值或截断超限即按精度失败回退。
+
+    样本数或 max_out_len 与锚不同属于口径不可比，直接拒绝判定；候选截断超限则按精度
+    失败处理——输出失控写满长度本身就是候选劣化的常见症状，拒收会让这类失败无法记账。
+    """
     gated, rounds = [], []
     for record in history:
         record = dict(record)
         entry = {"round": record.get("round"), "accuracy": None, "drop_pp": None,
-                 "validity": None, "pass": None}
+                 "truncated_pct": None, "validity": None, "pass": None}
         if record.get("precision_pass") is True:
-            value, samples, validity = _accuracy(context, record.get("accuracy"),
-                                                 f"round {record.get('round')} accuracy", fingerprints)
-            if samples != anchor["num_samples"]:
-                raise ContractError(f"round {record.get('round')} accuracy covers {samples} samples, "
+            label = f"round {record.get('round')} accuracy"
+            reading = _accuracy(context, record.get("accuracy"), label, fingerprints)
+            if reading["num_samples"] != anchor["num_samples"]:
+                raise ContractError(f"{label} covers {reading['num_samples']} samples, "
                                     f"anchor covers {anchor['num_samples']}; accuracy is not comparable")
-            drop = anchor["accuracy"] - value
+            if reading["max_out_len"] != anchor["max_out_len"]:
+                raise ContractError(f"{label} used max_out_len={reading['max_out_len']}, anchor used "
+                                    f"{anchor['max_out_len']}; accuracy is not comparable")
+            drop = anchor["accuracy"] - reading["value"]
             # 百分制读数相减有浮点误差（跨二进制阶时如 64.4-61.4 > 3.0）：恰在阈值上的下降按通过处理。
-            passed = validity == "VERIFIED" and drop <= max_drop + ACCURACY_TOLERANCE_PP
-            entry.update(accuracy=value, drop_pp=drop, validity=validity, **{"pass": passed})
+            passed = (reading["validity"] == "VERIFIED" and drop <= max_drop + ACCURACY_TOLERANCE_PP
+                      and reading["truncated_pct"] <= max_truncated_pct + ACCURACY_TOLERANCE_PP)
+            entry.update(accuracy=reading["value"], drop_pp=drop, truncated_pct=reading["truncated_pct"],
+                         validity=reading["validity"], **{"pass": passed})
             if not passed:
                 record["precision_pass"] = False
         gated.append(record)
         rounds.append(entry)
-    return gated, {"anchor": anchor["accuracy"], "max_drop_pp": max_drop, "rounds": rounds}
+    return gated, {"anchor": anchor["accuracy"], "max_drop_pp": max_drop,
+                   "max_out_len": anchor["max_out_len"], "max_truncated_pct": max_truncated_pct, "rounds": rounds}
 
 
 @lru_cache(maxsize=1)
@@ -244,7 +272,8 @@ def _verdict(context, history, remaining, budget_exhausted, config, fingerprints
     gated = history
     if config.get("anchor") is not None:
         gated, gate = _gate_accuracy(context, history, config["anchor"],
-                                     config["options"]["accuracy_max_drop_pp"], fingerprints)
+                                     config["options"]["accuracy_max_drop_pp"],
+                                     config["options"]["accuracy_max_truncated_pct"], fingerprints)
     verdict = _evaluator()(config["brief"], gated, checkpoint={
         "candidates_remaining": remaining, "budget_exhausted": budget_exhausted})
     if gate is not None:

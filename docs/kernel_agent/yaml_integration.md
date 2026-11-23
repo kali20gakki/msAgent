@@ -37,7 +37,7 @@ cleanup(context) 是 async 回调，租借型必填，必须停止并等待实�
 ## 技能与 MCP
 
 - tuner 显式选择 10 项操作技能；新增技能需核对职责与依赖后接入。完整流程由 agent.md 组织。
-- operator 选择 5 项，整网画像由 profile-agent 子代理提供，部署/整网性能与精度/释放由 aisbench-agent 子代理提供，另选择 accuracy/basic。具体以 YAML 和解析结果为准。
+- operator 选择 5 项，整网画像由 profile-agent 子代理提供，整网性能与精度由 aisbench-agent 子代理提供（只派 eval_only），另选择 accuracy/basic。具体以 YAML 和解析结果为准。
 - 原生插件名为 role-skills:<id>，整目录复制保留脚本/资料，通过原生 Skill 或读取插件内资源使用。
 - msprof-mcp 与 cannbot-skills 使用显式连接和精确工具授权，工具名依据仓库设计清单与 cannbot_mcp.TOOLS。部署须安装真实服务；SDK 连接并校验，缺命令或工具即失败。服务升级须同步核对接口。
 - application 工具为空；subagents 注册 profile-agent。独立审查由宿主接口提供。shell 不构成 OS 沙箱，资源和读写隔离由部署方落实。

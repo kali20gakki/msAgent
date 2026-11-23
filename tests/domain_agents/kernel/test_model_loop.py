@@ -47,14 +47,16 @@ class ModelLoopTests(unittest.TestCase):
         self.history = []
         self.save()
 
-    def write_anchor(self, metrics=None, accuracy=60.0, validity="VERIFIED", noise=None, samples=198):
+    def write_anchor(self, metrics=None, accuracy=60.0, validity="VERIFIED", noise=None, samples=198,
+                     max_out_len=3072, truncated=0):
         """D 段自测锚：aisbench-agent 同量具测得的 original 性能与 GPQA 准确率。"""
         (self.directory / "baseline").mkdir(exist_ok=True)
         (self.directory / "baseline/perf-report.json").write_text('{"perf": "raw"}', encoding="utf-8")
         (self.directory / "baseline/acc-report.json").write_text('{"accuracy": "raw"}', encoding="utf-8")
         anchor = {"schema_version": 1, "tool": "deploy-eval-v2",
                   "metrics": metrics or {"throughput_qps": 100},
-                  "accuracy": {"value": accuracy, "num_samples": samples, "validity": validity,
+                  "accuracy": {"value": accuracy, "num_samples": samples, "max_out_len": max_out_len,
+                               "truncated_samples": truncated, "validity": validity,
                                "evidence": ["workflow/baseline/acc-report.json"]},
                   "evidence": ["workflow/baseline/perf-report.json"]}
         if noise is not None:
@@ -76,14 +78,15 @@ class ModelLoopTests(unittest.TestCase):
         return {"id": candidate_id, "status": "tested", "reason": "measured no gain",
                 "evidence": [f"workflow/{candidate_id}.json"]}
 
-    def record(self, metric=100, accuracy=60.0, validity="VERIFIED", samples=198):
+    def record(self, metric=100, accuracy=60.0, validity="VERIFIED", samples=198, max_out_len=3072, truncated=0):
         number = len(self.history) + 1
         (self.directory / f"acc-{number}.json").write_text('{"accuracy": "raw"}', encoding="utf-8")
         self.history.append({"round": number, "metrics": {"throughput_qps": metric},
                              "precision_pass": True, "service_stable": True,
                              "comparable": True, "load_verified": True,
                              "anchor_sha256": self.anchor_sha256(),
-                             "accuracy": {"value": accuracy, "num_samples": samples, "validity": validity,
+                             "accuracy": {"value": accuracy, "num_samples": samples, "max_out_len": max_out_len,
+                                          "truncated_samples": truncated, "validity": validity,
                                           "evidence": [f"workflow/acc-{number}.json"]},
                              # Regression: claimed zero and budget true must not be trusted.
                              "candidates_remaining": 0, "budget_exhausted": True})
@@ -339,6 +342,55 @@ class ModelLoopTests(unittest.TestCase):
         self.history = []
         self.save()
         self.assertEqual(evaluate_model_loop(self.context)["action"], "continue")
+
+    def test_truncated_anchor_is_rejected_and_threshold_is_inclusive(self):
+        # 真机 Qwen3-0.6B GPQA 实例：max_out_len=512 时 194/198 截断在思考中途，读数为随机水平。
+        self.record(103)
+        self.save()
+        self.write_anchor(truncated=194, max_out_len=512)
+        with self.assertRaisesRegex(ContractError, "truncated"):
+            evaluate_model_loop(self.context)
+        # 双向对照：恰为阈值（缺省 5%）可作锚，超出一个样本即拒收。
+        limit = 198 * 5 // 100  # 9 个样本＝4.55% ≤ 5%
+        self.write_anchor(truncated=limit)
+        self.history[0]["anchor_sha256"] = self.anchor_sha256()
+        self.save()
+        self.assertEqual(evaluate_model_loop(self.context)["directive"], "keep")
+        self.configure({"accuracy_max_truncated_pct": 4})
+        with self.assertRaisesRegex(ContractError, "truncated"):
+            evaluate_model_loop(self.context)
+
+    def test_truncated_candidate_fails_the_gate_instead_of_blocking(self):
+        # 候选输出失控写满长度是劣化症状：按精度失败回退，不拒收（拒收会让这类失败无法记账）。
+        self.record(110, truncated=50)
+        self.save()
+        verdict = evaluate_model_loop(self.context)
+        self.assertEqual(verdict["directive"], "rollback")
+        self.assertEqual(verdict["accuracy_gate"]["rounds"][0]["pass"], False)
+        self.assertAlmostEqual(verdict["accuracy_gate"]["rounds"][0]["truncated_pct"], 50 / 198 * 100)
+        self.assertNotEqual(verdict["stop_reason"], "goal_reached")
+        self.history[0]["accuracy"]["truncated_samples"] = 0
+        self.save()
+        self.assertEqual(evaluate_model_loop(self.context)["accuracy_gate"]["rounds"][0]["pass"], True)
+
+    def test_accuracy_requires_matching_max_out_len_and_valid_truncation_count(self):
+        self.record(103, max_out_len=1024)
+        self.save()
+        with self.assertRaisesRegex(ContractError, "max_out_len"):
+            evaluate_model_loop(self.context)
+        for field, value in (("max_out_len", None), ("max_out_len", 0), ("truncated_samples", None),
+                             ("truncated_samples", -1), ("truncated_samples", 199), ("truncated_samples", 1.0)):
+            with self.subTest(**{field: value}):
+                self.history[0]["accuracy"].update(max_out_len=3072, truncated_samples=0)
+                self.history[0]["accuracy"][field] = value
+                self.save()
+                with self.assertRaisesRegex(ContractError, field):
+                    evaluate_model_loop(self.context)
+        for value in (-1, 101, None, "5"):
+            with self.subTest(accuracy_max_truncated_pct=value):
+                self.configure({"accuracy_max_truncated_pct": value})
+                with self.assertRaises(ContractError):
+                    load_config(self.context)
 
     def test_anchor_replaces_spine_baseline_and_rescales_judge(self):
         # 自测锚 200（脊柱基线 100、judge 105）：目标等比换算为 210，收益相对锚计算。
