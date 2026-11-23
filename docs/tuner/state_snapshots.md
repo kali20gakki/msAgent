@@ -11,6 +11,10 @@
 
 Workflow 阶段直接投影现有 PhaseState；任务、域子状态、租约和完整历史继续在原有账本中。contract 在 resolved 首次生成后冻结；解析前为 null，恢复时若固定输入不同则告警并保持旧快照。基线首次测完后初始化 current_best，整网精度未测用 null。
 
+外层顶层 `current_step` 从原任务账本读取正在执行的任务类型，例如 `service.start`、`bench.perf`、`domain.collect`；并发时展示最新创建的运行任务。无运行任务、阻塞或结束时清为 null。具体 Kernel 内部步骤仍读取内层快照，不改变调度逻辑。
+
+同步任务派发执行前写入步骤，执行返回后立即刷新，不等 tick 结束；同类任务连续执行时字段可保持不变。
+
 **state 只记录已有结果，不改变原逻辑。** 基线初始化 current_best；Kernel 正常交付后，读取已有模型 best 判定、历史、调用回执和唯一完整 config_snapshot，同步吞吐与对应 launch。optimization_stack 记录完整提案及证据引用，累计收益按最佳吞吐相对原始基线计算；精度未评分保持 null。不新增复测、门禁或拒收条件；缺失/损坏的观察记录仅告警、保留旧 best，原收账结果不变。claimed_summary、本地 op_best 和暂留候选不直接更新外层，模型 best 同步也不代表框架另做部署采用。
 
 启动参数复用现有解析器，保留未来框架开关；端口、设备号和凭据不复制到可移交配置。不能推导的并行数保持 null；多服务部署仍以冻结 recipe 为准，第一版不把部署计划自动转换成 PD 配置。
@@ -53,6 +57,7 @@ Workflow 结构示例（数值为示例，省略历史和合同中的其他字�
   "schema_version": 1,
   "contract": {"model": "/models/Qwen3-30B-A3B", "isl": 128, "osl": 16, "conc": 2},
   "phase": "DOMAIN_KERNEL",
+  "current_step": "domain.collect",
   "outer": "DOMAIN_KERNEL",
   "inner": null,
   "round_no": 2,

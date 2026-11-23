@@ -44,6 +44,30 @@ def test_contract_change_rejected_without_replacing_previous_snapshot(tmp_path):
     assert json.loads(store.path.read_text()) == before
 
 
+def test_current_step_follows_running_task_and_clears_at_close(tmp_path, monkeypatch):
+    from test_coordinator import make_coordinator
+
+    coordinator = make_coordinator(tmp_path)
+    execute = coordinator.dispatcher.execute
+
+    def check_during_execution(task, **kwargs):
+        assert WorkflowState(coordinator.run_dir).load_or_init()["current_step"] == task.kind
+        return execute(task, **kwargs)
+
+    monkeypatch.setattr(coordinator.dispatcher, "execute", check_during_execution)
+    coordinator.tick()
+    assert WorkflowState(coordinator.run_dir).load_or_init()["current_step"] is None
+    coordinator.machine.state.phase = "BASELINE"
+    coordinator.store.insert_task({"task_id": "perf", "kind": "bench.perf", "state": "running"})
+    coordinator._refresh_workflow_state()
+    snapshot = WorkflowState(coordinator.run_dir)
+    assert snapshot.load_or_init()["current_step"] == "bench.perf"
+    coordinator.machine.state.phase = "CLOSE"
+    coordinator._refresh_workflow_state()
+    assert snapshot.load_or_init()["current_step"] is None
+    coordinator.store.close()
+
+
 @pytest.mark.parametrize("field", ["contract", "current_best", "baseline_tput", "schema_version"])
 def test_phase_update_cannot_overwrite_contract_or_results(tmp_path, field):
     seed(tmp_path)

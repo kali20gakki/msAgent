@@ -341,7 +341,7 @@ class Coordinator:
         finally:
             self._refresh_workflow_state()
 
-    def _refresh_workflow_state(self) -> None:
+    def _refresh_workflow_state(self, *, dispatched_step: str | None = None) -> None:
         from tuner.state.workflow import WorkflowState
 
         phase = self.machine.state.to_dict()
@@ -350,7 +350,11 @@ class Coordinator:
         best_records = [metrics["workflow_best"] for row in self.store.tasks_by_state("succeeded")
                         if row["kind"] == "domain.collect"
                         and (metrics := self.store.task_metrics(row["task_id"])) and metrics.get("workflow_best")]
-        WorkflowState(self.run_dir).refresh(phase, best_records=best_records)
+        running = self.store.tasks_by_state("running")
+        current_step = running[-1]["kind"] if running and phase["phase"] not in {"BLOCKED", "CLOSE"} else None
+        if dispatched_step is not None and phase["phase"] not in {"BLOCKED", "CLOSE"}:
+            current_step = dispatched_step
+        WorkflowState(self.run_dir).refresh(phase, best_records=best_records, current_step=current_step)
 
     def _tick(self) -> TickOutcome:
         """执行一个 tick。
@@ -1333,7 +1337,9 @@ class Coordinator:
                     "（审计见 task_submit_refused 事件）。\n"
                 )
                 continue
+            self._refresh_workflow_state(dispatched_step=task.kind)
             result = self.dispatcher.execute(task, extra={"inputs": context.inputs})
+            self._refresh_workflow_state()
             outcome.tasks.append(task.task_id)
             outcome.progressed = True
             self._emit_kernel_attempt_event(task, result)
