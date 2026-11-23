@@ -44,7 +44,11 @@ class KernelContext:
 
     @classmethod
     def load(cls, brief_path: Path, run_root: Path) -> KernelContext:
-        brief = read_json(brief_path)
+        return cls.from_brief(read_json(brief_path), run_root)
+
+    @classmethod
+    def from_brief(cls, brief: dict, run_root: Path) -> KernelContext:
+        """Use the same path and contract rules for execution and evidence verification."""
         warnings = check_brief(brief)
         hardware = brief["identity"]["hardware"]
         hosts = {}

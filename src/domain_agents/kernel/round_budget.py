@@ -228,12 +228,8 @@ def verify_usage(brief, run_root, claimed=None):
     """Read evidence versions from the published snapshot, never the dirty workspace."""
     from .checkpoints import _read, _store
     from .model_loop import _inputs, RESERVE_SECONDS
-    root = Path(run_root).resolve()
-    workspace = contained(root, brief["process"]["workspace_dir"])
-    context = KernelContext(brief, root, workspace, contained(root, brief["process"]["evidence_dir"]),
-                            contained(root, brief["process"]["scratch_dir"]),
-                            contained(root, brief["process"]["result_path"]),
-                            tuple(contained(root, p) for p in brief["process"]["read_only_paths"]), [])
+    context = KernelContext.from_brief(brief, Path(run_root))
+    workspace = context.workspace
     if claimed is not None and claimed["state_ref"] != ".kernel-checkpoints/latest.json":
         raise ContractError("unexpected Kernel round state reference")
     saved = _read(context)

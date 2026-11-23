@@ -148,10 +148,10 @@ def _resume_mode(context, resume, path):
             raise
         validate_attempt(context, resume=False)
         # start() records the session before the first manifest is published.
-        # A resumed lease needs a new clock even in that short window;
-        # start(renew=True) also verifies the stored brief hash.
+        # Legacy invocations renew their lease. Quota invocations keep the original
+        # deadline, including an interruption before initial checkpoint publication.
         if (context.workspace / ".kernel-local-session.json").exists():
-            context.start(renew=True)
+            context.start(renew=context.brief["process"].get("round_budget") is None)
         return False
     return resume
 

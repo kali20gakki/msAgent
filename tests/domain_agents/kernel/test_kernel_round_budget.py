@@ -18,10 +18,15 @@ from test_support import create_fixture
 
 @pytest.fixture
 def kernel(tmp_path):
-    brief_path, _ = create_fixture(tmp_path)
+    return create_kernel(tmp_path)
+
+
+def create_kernel(root, *, read_only=(), initialize=True):
+    brief_path, _ = create_fixture(root)
     brief = read_json(brief_path)
     brief["schema_version"] = "1.5"
     brief["process"]["deadline_wall_clock_s"] = 3600
+    brief["process"]["read_only_paths"].extend(map(str, read_only))
     brief["process"]["round_budget"] = {
         "plan_id": "rb-test", "plan_sha256": "a" * 64, "allocation_id": "rb-test:kernel",
         "unit": "kernel_operator_e2e/v1", "assigned_rounds": 3, "attempt_limit": 6}
@@ -30,7 +35,7 @@ def kernel(tmp_path):
     brief["measurement_protocol"]["judge"]["value"] = 105
     atomic_json(brief_path, brief)
     atomic_json(Path(brief["baseline_reference"]["launch"]["recipe_ref"]), {"kernel": {}})
-    context = KernelContext.load(brief_path, tmp_path)
+    context = KernelContext.load(brief_path, root)
     directory = context.evidence / "workflow"
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "profile.log").write_text("profile data")
@@ -41,7 +46,8 @@ def kernel(tmp_path):
                              for name in ("A", "B", "C", "D", "E", "F", "G")]}
     atomic_json(directory / "candidates.json", ledger)
     atomic_json(directory / "model-history.json", [])
-    begin_attempt(context, resume=False)
+    if initialize:
+        begin_attempt(context, resume=False)
     return context
 
 
@@ -177,6 +183,89 @@ def test_resume_does_not_reset_time_origin(kernel):
     started = kernel.start()["started_epoch"]
     begin_attempt(kernel, resume=True)
     assert kernel.start()["started_epoch"] == started
+
+
+def test_usage_accepts_external_read_only_model_and_framework(tmp_path):
+    model = tmp_path / "models/model"
+    framework = tmp_path / "opt/vllm"
+    model.mkdir(parents=True)
+    framework.mkdir(parents=True)
+    (model / "config.json").write_text("model input")
+    context = create_kernel(tmp_path / "run", read_only=(model, framework))
+    complete(context, "A")
+    assert verify_usage(context.brief, context.run_root, usage(context))["completed_rounds"] == 1
+    assert (model / "config.json").read_text() == "model input"
+
+
+@pytest.mark.parametrize("distributed", [False, True], ids=["local", "distributed"])
+def test_self_tests_continue_between_business_rounds_and_after_resume(kernel, distributed):
+    import sys
+    from domain_agents.kernel.testing import prepare, self_test
+
+    plan_ref = "inputs/kernel_context.json"
+    source = kernel.workspace / "source/kernel.py"
+    if distributed:
+        worker = source.with_name("fixture_test.py")
+        worker.write_text(worker.read_text().replace("import argparse,hashlib,json", "import argparse,hashlib,json,os")
+            .replace("base=Path('../evidence/tests/baseline/source.json')", "base=Path(os.environ['KERNEL_BASELINE_DIR'])/'source.json'"))
+        plan = read_json(kernel.run_root / plan_ref)
+        plan.update(execution_mode="multi_node_cpu_fixture", test_scope="independent", targets=[
+            {"id": f"node-{i}", "host": "localhost", "transport": "local", "python": sys.executable,
+             "root": str(kernel.scratch / "targets" / f"node-{i}"),
+             "cards": [], "runtime_device_ids": [], "rank": i, "runtime_files": ["source/kernel.py"],
+             "discovery_modules": ["json"], "source_files": [str(source)]}
+            for i in range(2)])
+        plan.pop("runtime_files")
+        atomic_json(kernel.run_root / plan_ref, plan)
+
+    prepare(kernel, plan_ref)
+    assert self_test(kernel, plan_ref, "baseline", allow_execution=True)["ok"]
+    source.write_text("FACTOR = 2\n")
+    assert self_test(kernel, plan_ref, "candidate-001", allow_execution=True)["selection"]["kept"]
+    complete(kernel, "A")
+    assert _read(kernel)["round"] == 2
+    source.write_text("FACTOR = 3\n")
+    assert self_test(kernel, plan_ref, "candidate-002", allow_execution=True)["selection"]["kept"]
+    assert _read(kernel)["round"] == 3
+    assert state(kernel)["completed_rounds"] == 1
+    complete(kernel, "B", metric=120)
+    begin_attempt(kernel, resume=True)
+    source.write_text("FACTOR = 4\n")
+    assert self_test(kernel, plan_ref, "candidate-003", allow_execution=True)["selection"]["kept"]
+    assert _read(kernel)["round"] == 5
+    assert state(kernel)["completed_rounds"] == 2
+
+
+def test_initial_timer_failure_can_retry_without_a_checkpoint(tmp_path):
+    context = create_kernel(tmp_path, initialize=False)
+    with patch.object(KernelContext, "start", side_effect=OSError("timer write interrupted")):
+        with pytest.raises(OSError, match="timer write interrupted"):
+            begin_attempt(context, resume=False)
+    assert _read(context) is None
+    begin_attempt(context, resume=False)
+    assert state(context)["completed_rounds"] == 0
+    assert context.start()["started_epoch"] > 0
+
+
+def test_initial_publication_failure_preserves_timer_on_lifecycle_resume(tmp_path):
+    from domain_agents.kernel.context import digest
+    from domain_agents.kernel.lifecycle import REPORT_NAME, _resume_mode
+
+    context = create_kernel(tmp_path, initialize=False)
+    with patch("domain_agents.kernel.checkpoints._publish", side_effect=OSError("checkpoint interrupted")):
+        with pytest.raises(OSError, match="checkpoint interrupted"):
+            begin_attempt(context, resume=False)
+    session = context.workspace / ".kernel-local-session.json"
+    assert session.is_file()
+    timing = read_json(session)
+    timing["started_epoch"] -= 30
+    atomic_json(session, timing)
+    report = context.workspace / REPORT_NAME
+    atomic_json(report, {"brief_sha256": digest(context.brief), "state": "failed"})
+    resume = _resume_mode(context, True, report)
+    assert resume is False
+    begin_attempt(context, resume=resume)
+    assert read_json(session) == timing
 
 
 def test_workflow_verifies_live_and_final_usage_and_rebuilds_cache(kernel):

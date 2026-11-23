@@ -203,11 +203,11 @@ def track_source(context, source_dir):
 
 
 def complete_round(context, number, decision, summary, evidence, *, local_harness=False):
-    """Publication is the round boundary, after measurement and retention/rollback."""
-    if type(number) is not int or number < 0 or not isinstance(summary, str) or not summary.strip():
+    """Publish a checkpoint; local harnesses select its number under the write lock."""
+    automatic = local_harness and number is None
+    if ((not automatic and (type(number) is not int or number < 0))
+            or not isinstance(summary, str) or not summary.strip()):
         raise ContractError("checkpoint requires a nonnegative round and nonempty summary")
-    if decision not in ({"baseline"} if number == 0 else {"keep", "rollback"}):
-        raise ContractError("checkpoint requires baseline at round 0, then keep or rollback")
     path = context.writable(context.evidence / evidence)
     if not path.is_relative_to(context.evidence) or not path.is_file():
         raise ContractError("checkpoint evidence must identify a file in evidence_dir")
@@ -216,6 +216,10 @@ def complete_round(context, number, decision, summary, evidence, *, local_harnes
         state = _read(context)
         if state is None:
             raise ContractError("kernel must be started or prepared before checkpoint")
+        if automatic:
+            number = state["round"] + 1
+        if decision not in ({"baseline"} if number == 0 else {"keep", "rollback"}):
+            raise ContractError("checkpoint requires baseline at round 0, then keep or rollback")
         if state["round"] == number and (state["decision"], state["summary"], state["evidence"]) == (
                 decision, summary, reference):
             return {"round": number, "decision": decision}  # Lost CLI reply; do not recapture dirty work.
@@ -331,10 +335,10 @@ def begin_attempt(context, *, resume):
     with exclusive_lock(_store(context) / "write.lock"):
         state = validate_attempt(context, resume=resume)
         if not resume:
-            # Publish the recoverable initial state before starting the timer.
-            # If the entry dies before publication, it has never touched session data.
-            state = _publish(context, -1, "initial", "Before baseline preparation", None)
+            # A published quota checkpoint must always have its original timer.
+            # If publication fails, a retry reuses this timer without extending it.
             context.start()
+            state = _publish(context, -1, "initial", "Before baseline preparation", None)
             return state
         if context.brief["process"].get("round_budget") and not (context.workspace / ".kernel-local-session.json").is_file():
             raise ContractError("quota resume requires the original session time record")
