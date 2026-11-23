@@ -28,7 +28,9 @@ def load_predictions(path: Path) -> list[str]:
     try:
         data = json.loads(text)
     except ValueError:
-        data = [json.loads(line) for line in text.splitlines() if line.strip()]
+        # 只按 "\n" 切：str.splitlines() 还会在  /\x85 等 Unicode 行分隔符处切，
+        # 模型输出常含这类字符（JSON 不转义它们），会把一条记录切断。
+        data = [json.loads(line) for line in text.split("\n") if line.strip()]
     rows = list(data.values()) if isinstance(data, dict) else data
     if not isinstance(rows, list) or not rows:
         raise ValueError(f"{path}: 没有预测记录")

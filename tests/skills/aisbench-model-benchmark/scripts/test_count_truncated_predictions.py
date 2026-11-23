@@ -70,6 +70,14 @@ def test_loads_aisbench_jsonl_and_rejects_rows_without_prediction(tmp_path):
         load_predictions(path)
 
 
+def test_unicode_line_separators_inside_predictions_do_not_split_records(tmp_path):
+    # 真机回归：GPQA 输出含   / \x85（JSON 原样保留不转义），splitlines() 会把记录切断。
+    rows = [{"prediction": "a b\x85c", "gold": "A"}, {"prediction": "d", "gold": "B"}]
+    path = tmp_path / "p.jsonl"
+    path.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n", encoding="utf-8")
+    assert load_predictions(path) == ["a b\x85c", "d"]
+
+
 def test_cli_reports_missing_transformers_instead_of_guessing(tmp_path, monkeypatch, capsys):
     path = tmp_path / "p.jsonl"
     path.write_text(json.dumps({"prediction": "x"}) + "\n", encoding="utf-8")
