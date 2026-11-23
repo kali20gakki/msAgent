@@ -80,6 +80,7 @@ def _roots(context, plan, source_dirs, *, restoring=False):
     protected.update(workspace / name for name in (
         REPORT_NAME, ".kernel-local-session.json", ".kernel-attempt.lock", ".kernel-spawn.lock",
         "handoff_brief.json", "kernel_brief.json", "spawn.json", "spawn.stdout.log", "spawn.stderr.log",
+        "state.json", ".role-state.lock", "progress",
     ))
     for path in roots:
         if path == workspace or any(_overlap(path, reserved) for reserved in protected):

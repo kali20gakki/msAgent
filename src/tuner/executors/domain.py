@@ -1411,6 +1411,8 @@ def _collect_result(
     )
     good, rejected = load_result_proposals(workspace, result)
     run_rel = _rel(deps, result_path)
+    from tuner.state.kernel_best import observe_kernel_best
+    observed_best = observe_kernel_best(deps.run_dir, brief, result, good)
     return succeeded(
         artifacts=[artifact(run_rel, "domain_result")],
         metrics={
@@ -1421,6 +1423,7 @@ def _collect_result(
             "claimed_e2e_delta_pct": claimed.get("claimed_e2e_delta_pct"),
             "reaped_pids": reaped,
             "pid": pid,
+            **({"workflow_best": observed_best} if observed_best is not None else {}),
         },
         evidence=[
             {"path": run_rel, "fields": ["status", "proposals"]}

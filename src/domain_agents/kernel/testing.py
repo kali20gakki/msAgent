@@ -97,6 +97,8 @@ def self_test(context: KernelContext, plan_ref: str, label: str, *,
                "execution_host": host,
                "ok": False, "steps": [], "precision_pass": False}
     timeout = finite_number(plan.get("command_timeout_sec"), "command_timeout_sec", positive=True)
+    from .progress import runtime_step, current_store
+    progress_stage = "baseline" if label == "baseline" else "optimization"
     try:
         for stage in ("build", "effective", "align", "accuracy", "perf"):
             spec = plan.get(stage)
@@ -126,6 +128,8 @@ def self_test(context: KernelContext, plan_ref: str, label: str, *,
             # （1119 联调 run …20261118-153829 实锤：EngineCore 孤儿占 NPU 8，
             # serving 交接 spawn_busy_refused）。带标记的服务进程死后由
             # collect 终态收割——这正是 spawn 打标的目的。
+            runtime_step(context, progress_stage, "performance" if stage == "perf" else stage,
+                         candidate_id=label, message=f"Running {stage}: {label}")
             outcome = run_command(expanded, cwd=Path(plan["_source_path"]),
                                   log_path=context.writable(directory / f"{stage}.log"),
                                   timeout_sec=min(timeout, context.remaining()), env=child_env)
@@ -190,6 +194,9 @@ def self_test(context: KernelContext, plan_ref: str, label: str, *,
                 summary["selection"]["action"] = "stop"
             atomic_json(context.evidence / "selection.json", summary["selection"])
             atomic_json(context.writable(directory / "validation.json"), summary)
+    progress = current_store(context)
+    if progress:
+        progress.safe(lambda: progress.tested(summary, (directory / "validation.json").relative_to(context.workspace).as_posix()))
     if summary.get("restore", {}).get("runtime_revalidation_required"):
         # The raw validation and restore.json describe the interrupted rollback.
         # It is not a completed iteration for delivery or for resumption.

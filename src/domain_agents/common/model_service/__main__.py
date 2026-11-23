@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from contextlib import nullcontext
 from pathlib import Path
 
 from .manager import DeploymentManager
@@ -32,7 +33,10 @@ def main(argv=None):
         if args.action in {"stop", "status", "smoke"}:
             if context and args.action == "smoke":
                 context.remaining()
-            result = {"stop": manager.stop, "status": lambda: manager.status(health=True), "smoke": manager.smoke}[args.action]()
+            if context and args.action == "smoke":
+                from domain_agents.kernel.progress import model_service_operation
+            with model_service_operation(context, args.action) if context and args.action == "smoke" else nullcontext():
+                result = {"stop": manager.stop, "status": lambda: manager.status(health=True), "smoke": manager.smoke}[args.action]()
         else:
             if args.resolved is None:
                 raise PlanError("--resolved is required")
@@ -72,7 +76,10 @@ def main(argv=None):
                 result = manager.probe(plan)
             else:
                 import time
-                result = manager.start(plan, grant=grant, deadline_epoch=time.time() + remaining if remaining else None)
+                if context:
+                    from domain_agents.kernel.progress import model_service_operation
+                with model_service_operation(context, args.action) if context else nullcontext():
+                    result = manager.start(plan, grant=grant, deadline_epoch=time.time() + remaining if remaining else None)
         print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
         return 0 if args.action != "status" or result["state"] in {"ready", "stopped"} else 1
     except (PlanError, OSError, ValueError) as exc:

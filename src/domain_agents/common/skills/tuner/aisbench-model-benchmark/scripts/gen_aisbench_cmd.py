@@ -296,7 +296,11 @@ def main() -> int:
                         help="只打印命令与渲染配置不执行（默认开）")
     parser.add_argument("--exec", dest="dry_run", action="store_false",
                         help="实际执行命令")
+    parser.add_argument("--brief", type=Path, help="可选 Kernel 任务书，用于记录实际执行进度")
+    parser.add_argument("--run-root", type=Path, help="Kernel run 根目录；须与 --brief 一起提供")
     args = parser.parse_args()
+    if bool(args.brief) != bool(args.run_root):
+        parser.error("--brief and --run-root must be supplied together")
 
     # 模式约束与默认值
     if args.mode == "golden":
@@ -337,6 +341,16 @@ def main() -> int:
         return 1
 
     work_dir = Path(args.work_dir)
+    context = None
+    if args.brief:
+        from domain_agents.kernel.context import KernelContext
+
+        context = KernelContext.load(args.brief, args.run_root)
+        work_dir = context.writable(work_dir)
+        if args.config_out:
+            args.config_out = str(context.writable(args.config_out))
+        if not args.dry_run:
+            context.remaining()
     work_dir.mkdir(parents=True, exist_ok=True)
 
     if args.mode == "golden":
@@ -385,7 +399,16 @@ def main() -> int:
         return 0
 
     try:
-        proc = subprocess.run(exec_cmd)
+        from contextlib import nullcontext
+
+        operation = nullcontext({"ok": True})
+        if context:
+            from domain_agents.kernel.progress import model_operation
+
+            operation = model_operation(context, f"AISBench {args.mode} command", mode=args.mode)
+        with operation as outcome:
+            proc = subprocess.run(exec_cmd)
+            outcome["ok"] = proc.returncode == 0
     except FileNotFoundError as e:
         print(f"[ERROR] 执行失败，命令不存在: {e.filename}；"
               "AISBench 未安装或不在 PATH 时先跑 check_aisbench_env.py 排查"

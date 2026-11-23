@@ -193,6 +193,8 @@ def start_operator(context, candidate_id):
     entry = {"attempt": len(account["attempts"]) + 1, "candidate_id": candidate_id, "state": "running"}
     account["attempts"].append(entry)
     atomic_json(path, account)
+    from .progress import runtime_account
+    runtime_account(context, entry=entry)
     return entry
 
 
@@ -216,6 +218,8 @@ def finish_operator(context, trial_ref, model_rounds):
         raise ContractError("operator gain is not a model gain; attach model measurements or report no_gain")
     entry.update(state="completed", trial=trial_ref, model_rounds=model_rounds)
     atomic_json(path, account)
+    from .progress import runtime_account
+    runtime_account(context, entry=entry)
     return entry
 
 
@@ -244,6 +248,8 @@ def evaluate_model_loop(context):
                "candidates_remaining": remaining, "budget_exhausted": budget,
                "remaining_s": remaining_s, "verdict": verdict}
     atomic_json(directory / "decision-receipt.json", receipt)
+    from .progress import runtime_account
+    runtime_account(context, verdict=verdict)
     return verdict
 
 

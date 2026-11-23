@@ -189,6 +189,7 @@ class Coordinator:
         # 钦定的结论再复用一遍。观测在 machine 构造之后（code_change 事件要记
         # 当前阶段），赋值在任何派发之前（run 之前），无竞态
         self.dispatcher.code_boundary = str(self._code.get("since") or "")
+        self._refresh_workflow_state()
 
     # ------------------------------------------------------------ 循环
 
@@ -328,6 +329,24 @@ class Coordinator:
         )
 
     def tick(self) -> TickOutcome:
+        """Run one control tick and publish its observational snapshot."""
+        try:
+            return self._tick()
+        finally:
+            self._refresh_workflow_state()
+
+    def _refresh_workflow_state(self) -> None:
+        from tuner.state.workflow import WorkflowState
+
+        phase = self.machine.state.to_dict()
+        run = self.store.get_run() or {}
+        phase["stop_reason"] = phase.get("stop_reason") or run.get("stop_reason")
+        best_records = [metrics["workflow_best"] for row in self.store.tasks_by_state("succeeded")
+                        if row["kind"] == "domain.collect"
+                        and (metrics := self.store.task_metrics(row["task_id"])) and metrics.get("workflow_best")]
+        WorkflowState(self.run_dir).refresh(phase, best_records=best_records)
+
+    def _tick(self) -> TickOutcome:
         """执行一个 tick。
 
         入：无。出：:class:`TickOutcome`。
@@ -1821,6 +1840,7 @@ class Coordinator:
         self._release_service(reason)
         if reason == "closed":
             self._auto_retire_on_close()
+        self._refresh_workflow_state()
 
     def _auto_retire_on_close(self) -> None:
         """收口终态自动收走自己的东西（retire 自动化面、170606 事故根治步）。
@@ -1896,6 +1916,7 @@ class Coordinator:
 
     def close(self) -> None:
         """出：无（释放租约与数据库连接）。"""
+        self._refresh_workflow_state()
         for lease in self.resources.active_leases():
             self.resources.release(lease)
         self.store.close()

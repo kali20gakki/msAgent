@@ -49,6 +49,10 @@ def stage(context, plan, name, label, directory):
     timeout = min(plan["command_timeout_sec"], context.remaining() - 2)
     if timeout <= 0:
         raise ContractError("insufficient time for target stage and cleanup")
+    from .progress import runtime_step
+    runtime_step(context, "baseline" if label == "baseline" else "optimization",
+                 "performance" if name == "perf" else name, candidate_id=label,
+                 message=f"Running distributed {name}: {label}")
     from concurrent.futures import ThreadPoolExecutor
     results, errors = {}, {}
     with ThreadPoolExecutor(max_workers=len(plan["targets"])) as pool:
@@ -188,6 +192,10 @@ def self_test(context, plan_ref, plan, label):
                 summary["selection"]["action"] = "stop"
             atomic_json(context.evidence / "selection.json", summary["selection"])
         atomic_json(directory / "validation.json", summary)
+    from .progress import current_store
+    progress = current_store(context)
+    if progress:
+        progress.safe(lambda: progress.tested(summary, (directory / "validation.json").relative_to(context.workspace).as_posix()))
     if summary.get("restore", {}).get("runtime_revalidation_required"):
         return summary
     log_path = context.evidence / "local_iteration_log.json"
@@ -239,6 +247,9 @@ def restore(context, plan, label=None):
                 raise ContractError("target snapshot modified")
         snapshots[key] = saved["snapshot"]
     state = {"label": label, "source_files": expected, "runtime_revalidation_required": True}
+    from .progress import runtime_step
+    runtime_step(context, "optimization", "restore", candidate_id=label,
+                 message=f"Restoring distributed measured snapshot: {label}")
     atomic_json(context.evidence / "restore.json", state)
     for name in plan["files"]:
         path = contained(Path(plan["_source_path"]), name)

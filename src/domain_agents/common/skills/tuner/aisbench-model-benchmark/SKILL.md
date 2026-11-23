@@ -17,6 +17,8 @@ python <skill_dir>/scripts/check_aisbench_env.py --env-cmd '<已配置环境激�
 
 三个模式共用 scripts/gen_aisbench_cmd.py，默认只渲染，**加 --exec 才实际执行**。先读本版本 --help，按冻结 spec 显式传 host/port/model-name、seed、temperature、数据集或 IO、并发、速率、请求数、预热及输出目录，不能省略后吃默认值。每次使用独立工作目录，保存输出中的“Base path of result&log”时间戳位置。
 
+Kernel 调用时同时传 `--brief <任务书> --run-root <run>`，输出目录须在授权工作区内。实际执行自动记录 model_baseline/model_perf、model_profile 或 accuracy 的开始、结束与失败；只渲染不更新进度。命令完成不代表测量有效或精度通过，best 仍由既有判定更新。其他调用方不传这两个参数即可保持独立使用。
+
 ## golden：整网精度
 
 ```bash
