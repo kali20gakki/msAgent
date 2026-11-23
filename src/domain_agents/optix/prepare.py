@@ -60,9 +60,9 @@ def prepare(brief_path: Path) -> dict[str, Any]:
     if brief_path.resolve().parent != workspace:
         raise ValueError("brief must be inside workspace")
     if brief["baseline_reference"]["launch"].get("multi_node"):
-        from domain_agents.optix.pd_search import prepare_pd
+        from domain_agents.optix.pd_inputs import prepare_inputs
 
-        return prepare_pd(brief)
+        return prepare_inputs(brief)
     nodes = brief["resource_grant"]["nodes"]
     if len(nodes) != 1:
         raise ValueError("only single-node resource grants are supported")

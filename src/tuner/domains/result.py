@@ -59,7 +59,7 @@ RESULT_SCHEMA_VERSION = "1.3"
 STATUS_VALUES = ("completed", "partial", "exhausted", "failed", "needs_input")
 
 # 提案产物件 kind 封闭词表（§4；apply 面按它分发）
-PROPOSAL_KINDS = ("config_snapshot", "serving_flags", "env", "files")
+PROPOSAL_KINDS = ("config_snapshot", "serving_flags", "env", "files", "pd_parameter_delta")
 
 # expected_effect.confidence 封闭枚举（§4）
 CONFIDENCE_VALUES = ("high", "medium", "low")
@@ -99,7 +99,7 @@ _PROPOSAL_KEYS = frozenset(
         "artifacts",
     }
 )
-_CHANGE_KEYS = frozenset({"serving_flags", "env", "files"})
+_CHANGE_KEYS = frozenset({"serving_flags", "env", "files", "pd_parameter_delta"})
 _FILE_ENTRY_KEYS = frozenset({"path", "sha256", "content"})
 _EXPECTED_KEYS = frozenset({"metric", "delta_pct", "confidence", "conditions"})
 _INTERNAL_VALIDATION_KEYS = frozenset({"self_tested", "protocol", "observed"})
@@ -752,6 +752,23 @@ def _check_change(
         )
         return
     _reject_unknown(change, _CHANGE_KEYS, where=f"{where}.change", errors=errors)
+    delta = change.get("pd_parameter_delta")
+    if kind == "pd_parameter_delta":
+        if not isinstance(delta, dict) or not delta:
+            _err(errors, f"{where}.change", "pd_parameter_delta", "PD 参数差异必须是非空对象")
+        elif any(
+            not isinstance(name, str)
+            or not name
+            or not isinstance(values, dict)
+            or set(values) != {"baseline", "winner"}
+            or values["baseline"] == values["winner"]
+            for name, values in delta.items()
+        ):
+            _err(errors, f"{where}.change", "pd_parameter_delta", "每项须包含不同的 baseline/winner 值")
+        if change.get("serving_flags") or change.get("env") or change.get("files"):
+            _err(errors, f"{where}.change", "pd_parameter_delta", "PD 差异不能混入其他变更面")
+    elif delta is not None:
+        _err(errors, f"{where}.change", "pd_parameter_delta", "仅 PD 参数差异提案允许该字段")
     for key in ("serving_flags", "env", "files"):
         if key not in change:
             _err(errors, f"{where}.change", key, "缺失（三面全在场、空面写空——apply 面不猜）")

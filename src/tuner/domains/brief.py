@@ -556,7 +556,8 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
             raise ValueError("deployment resources differ from the explicit multi-node grant")
         from domain_agents.common.model_service.plan import resources
         _, ports = resources(deployment)
-        if {h: set(p) for h, p in ports.items()} != {h: set(p) for h, p in grant_section["service_ports"].items()}:
+        expected_ports = {h: set(p) for h, p in ports.items()}
+        if expected_ports != {h: set(p) for h, p in grant_section["service_ports"].items()}:
             raise ValueError("deployment ports differ from the explicit grant")
         anchor = next(n for n in hardware["nodes"] if n["cards"])
         host, cards = anchor["host"], tuple(anchor["cards"])

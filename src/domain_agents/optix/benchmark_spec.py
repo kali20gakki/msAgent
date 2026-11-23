@@ -6,6 +6,7 @@ that OptiX can consume the resulting AISBench configuration.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import math
@@ -136,6 +137,23 @@ datasets = synthetic_datasets
     return {"model": model_config, "dataset": dataset_config}
 
 
+def _same_config(expected: str, actual: str) -> bool:
+    """Accept only syntactic zero-number normalization, never execute config code."""
+
+    class NormalizeZero(ast.NodeTransformer):
+        def visit_Constant(self, node: ast.Constant) -> ast.Constant:
+            if isinstance(node.value, float) and node.value == 0.0:
+                node.value = 0
+            return node
+
+    try:
+        left = NormalizeZero().visit(ast.parse(expected))
+        right = NormalizeZero().visit(ast.parse(actual))
+    except (SyntaxError, ValueError):
+        return False
+    return ast.dump(left, include_attributes=False) == ast.dump(right, include_attributes=False)
+
+
 def install_named_configs(brief: dict[str, Any], raw: bytes, config_root: Path) -> dict[str, Any]:
     """Install immutable, fingerprinted config files in a dedicated AISBench tree."""
     rendered = render_named_configs(brief, raw)
@@ -147,11 +165,17 @@ def install_named_configs(brief: dict[str, Any], raw: bytes, config_root: Path) 
             raise ValueError(f"AISBench config directory missing: {target_dir}")
         target = target_dir / f"{name}.py"
         data = rendered[kind].encode("utf-8")
+        if target.is_symlink():
+            raise ValueError(f"config path is a symlink: {target}")
         try:
             with target.open("xb") as stream:
                 stream.write(data)
         except FileExistsError:
-            if target.read_bytes() != data:
+            try:
+                existing = target.read_text(encoding="utf-8")
+            except (UnicodeError, OSError) as exc:
+                raise ValueError(f"existing config differs: {target}") from exc
+            if not _same_config(rendered[kind], existing):
                 raise ValueError(f"existing config differs: {target}") from None
     perf = json.loads(raw)["perf"]
     others = [

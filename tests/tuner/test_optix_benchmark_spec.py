@@ -146,6 +146,27 @@ def test_install_configs_idempotent_and_collision_safe(tmp_path):
         install_named_configs(b, raw, tmp_path)
 
 
+def test_install_accepts_aisbench_zero_rewrite_but_rejects_workload_drift(tmp_path):
+    from domain_agents.optix.benchmark_spec import install_named_configs
+
+    for name in ("models", "datasets"):
+        (tmp_path / name).mkdir()
+    brief, raw = _make(_input())
+    brief["identity"] = {"model": {"name": "qwen", "path": "/models/qwen"}}
+    brief["baseline_reference"] = {"effective_config": {"serving_flags": {"host": "127.0.0.1", "port": 8004}}}
+    result = install_named_configs(brief, raw, tmp_path)
+    model = tmp_path / "models" / (result["models"] + ".py")
+    original = model.read_text(encoding="utf-8")
+    model.write_text(original.replace("request_rate = 0.0", "request_rate = 0"), encoding="utf-8")
+    assert install_named_configs(brief, raw, tmp_path) == result
+    model.write_text(original.replace("batch_size = 4", "batch_size = 5"), encoding="utf-8")
+    with pytest.raises(ValueError, match="existing config differs"):
+        install_named_configs(brief, raw, tmp_path)
+    model.write_text(original + "\nprint('unexpected code')\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="existing config differs"):
+        install_named_configs(brief, raw, tmp_path)
+
+
 def test_cli_checks_read_authorization_before_writing(tmp_path, capsys):
     from domain_agents.optix.benchmark_spec import main
 

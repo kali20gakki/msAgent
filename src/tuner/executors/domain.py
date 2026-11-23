@@ -778,10 +778,21 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if deployment is not None:
         from domain_agents.common.model_service import DeploymentManager
         try:
-            target_probe = DeploymentManager(workspace / "evidence/model-service-handoff").probe(deployment)
+            if slot == "hyperparam" and deployment.get("mechanism") == "pd_disaggregated":
+                import copy
+                probe_plan = copy.deepcopy(deployment)
+                for node in probe_plan["nodes"]:
+                    node["ports"] = sorted(set(node["ports"]) | set(brief["resource_grant"]["service_ports"][node["host"]]))
+            else:
+                probe_plan = deployment
+            target_probe = DeploymentManager(workspace / "evidence/model-service-handoff").probe(probe_plan)
             by_id = {n["id"]: n for n in target_probe["deployment"]["nodes"]}
             for key, probe in target_probe["nodes"].items():
                 node = by_id[key]
+                if slot == "hyperparam" and deployment.get("mechanism") == "pd_disaggregated":
+                    unavailable = [port for port in node["ports"] if probe.get("ports", {}).get(str(port)) is not True]
+                    if unavailable:
+                        return failed(f"目标 {key} 的 OptiX 授权端口不可用：{unavailable}", ERROR_ENVIRONMENT)
                 verdict = busy_cards_from_smi(probe["npu_smi"], node["runtime_device_ids"])
                 if any(value is True for value in verdict.values()):
                     return failed(f"目标 {key} 的授予卡仍忙：{verdict}", "gpus_busy_at_handoff")
@@ -943,7 +954,12 @@ def _cleanup_model_services(brief, run_dir):
     from domain_agents.common.model_service.manager import cleanup_workspace
     try:
         workspace = Path(brief["process"]["workspace_dir"])
-        cleanup_workspace(workspace if workspace.is_absolute() else Path(run_dir) / workspace)
+        workspace = workspace if workspace.is_absolute() else Path(run_dir) / workspace
+        cleanup_workspace(workspace)
+        if brief.get("domain") == "hyperparam":
+            from domain_agents.optix.pd_guard import require_native_pd_cleanup
+
+            require_native_pd_cleanup(workspace)
     except (OSError, ValueError) as exc:
         return failed(f"{brief['domain']} 多目标服务未全部确认停止：{exc}", ERROR_ENVIRONMENT)
     return None

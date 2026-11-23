@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from domain_agents.common.model_service.plan import resources, validate_plan
+from domain_agents.common.model_service.plan import validate_plan
 
 
 def load_pd_baseline(brief: dict[str, Any]) -> dict[str, Any]:
@@ -18,10 +18,9 @@ def load_pd_baseline(brief: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("baseline deployment recipe is not authorized for reading")
     recipe = json.loads(recipe_path.read_text(encoding="utf-8"))
     plan = validate_plan(recipe["deployment"])
-    nodes, ports = resources(plan)
-    grant = brief["resource_grant"]
-    if nodes != grant["nodes"] or ports != grant["service_ports"]:
-        raise ValueError("baseline deployment resources differ from the grant")
+    from domain_agents.optix.pd_resources import validate_pd_grant
+
+    validate_pd_grant(plan, brief["resource_grant"])
     if plan["mechanism"] != "pd_disaggregated":
         raise ValueError("expected a PD-disaggregated deployment")
     sent = reference.get("multi_node")
