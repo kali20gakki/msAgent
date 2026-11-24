@@ -138,6 +138,7 @@ def freeze_predicate_inputs(
         inputs["tools_missing"] = preflight.get("tools_missing") or []
         inputs["aisbench_env_ok"] = preflight.get("aisbench_env_ok")
         inputs["dataset_present"] = bool(preflight.get("dataset_present"))
+        inputs["gpqa_dataset_present"] = bool(preflight.get("gpqa_dataset_present"))
         inputs["torch_npu_available"] = preflight.get("torch_npu_available")
         inputs["torch_npu_python"] = preflight.get("torch_npu_python")
         inputs["torch_npu_probed"] = preflight.get("torch_npu_probed") or []
@@ -174,6 +175,8 @@ def freeze_predicate_inputs(
     )
     acc_dir = baseline_dir / "e2e" / "accuracy"
     inputs["baseline_golden_present"] = acc_dir.is_dir() and any(acc_dir.glob("*.json"))
+    if baseline is not None:
+        inputs["verified_gpqa_baseline"] = baseline.get("baseline_protocol") == "aisbench-subagent/v1" and isinstance(baseline.get("gpqa"), dict)
 
     # --- 五查（世界重推导）---
     # state/world_checks.json 由协调器在每 tick 头部落盘（state.checks.
@@ -342,7 +345,9 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         "PF-7": bool(inputs.get("aisbench_env_ok")),
         # PF-8 golden 数据集就绪。精度底座是 BL-2 的硬要求，缺它基线阶段必然不过；
         # 在此拦住可省去一次数分钟的服务启动。不做精度判定的模式不受此约束。
-        "PF-8": bool(inputs.get("dataset_present")) or not _golden_required(inputs),
+        "PF-8": (bool(inputs.get("gpqa_dataset_present"))
+                 if inputs.get("baseline_protocol") == "aisbench-subagent/v1"
+                 else bool(inputs.get("dataset_present")) or not _golden_required(inputs)),
         # PF-10 软件版本快照在场（env.versions 任务产物）。它在 handler 链尾
         # （preflight_check→check_aisbench→versions）——先前的门不含它，
         # 转移先于链尾派发＝快照永不生成、KERNEL 入口 brief 装配断线
@@ -360,6 +365,9 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
     if not blocking:
         return None  # 只剩 PF-10 未满足：留本阶段等 env.versions 跑完
     if blocking == ["PF-8"]:
+        if inputs.get("baseline_protocol") == "aisbench-subagent/v1":
+            return _blocked("BLOCKED_MISSING_INPUT", inputs, gates,
+                            "PF-8: set aisbench.gpqa_dataset_dir to the tester directory containing gpqa_diamond.csv")
         return _blocked(
             "BLOCKED_MISSING_INPUT",
             inputs,
@@ -398,6 +406,11 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
         and inputs.get("baseline_golden_consistency") is not None,
         "BL-5": bool(inputs.get("service_lease_registered")),
     }
+    if inputs.get("baseline_protocol") == "aisbench-subagent/v1":
+        completed = inputs.get("completed_kinds", ())
+        gates["BL-2"] = bool(inputs.get("verified_gpqa_baseline")) and "baseline.aisbench_gpqa" in completed
+        gates["BL-3"] = "baseline.aisbench_perf" in completed
+        gates["BL-4"] = bool(inputs.get("baseline_schema_ok") and inputs.get("baseline_has_bench_lock"))
     if all(gates.values()):
         target = inputs.get("domain_next_phase", DOMAIN_KERNEL)
         return _decision(target or CLOSE, ExitReason.BASELINE_READY, gates, inputs)

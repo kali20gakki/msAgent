@@ -21,9 +21,8 @@ CLOSED_STATUSES = {"tested", "out_of_scope", "unavailable_source"}
 OUTCOMES = {"gain", "no_gain", "precision_failed", "execution_failed"}
 EVALUATOR = (Path(__file__).resolve().parents[1] / "common/skills/tuner/"
              "tuner-workflow-controller/scripts/tuner_workflow_eval.py")
-# D 段自测锚（相对 evidence/workflow/）：aisbench-agent 同量具测得的 original 性能与整网精度。
+# D 段自测锚（相对 evidence/workflow/）：aisbench-agent 同量具测得的 original 性能。
 ANCHOR = "baseline/anchor.json"
-ACCURACY_TOLERANCE_PP = 1e-9
 
 
 def _directory(context):
@@ -131,34 +130,8 @@ def _number(value, field, *, positive=False):
     return float(value)
 
 
-def _accuracy(context, entry, field, fingerprints):
-    """整网精度读数：评测器的百分制 accuracy＋样本数＋输出上限与截断数＋validity＋原生证据引用。
-
-    AISBench 不记录结束原因；截断数由子代理按 tokenizer 重新计数（输出达到 max_out_len 即截断），
-    思考型模型在过小的 max_out_len 下几乎全部截断在思考中途，读数退化为随机水平。
-    """
-    if not isinstance(entry, dict):
-        raise ContractError(f"model loop requires {field} as an object")
-    value = _number(entry.get("value"), f"{field}.value")
-    if value > 100:
-        raise ContractError(f"{field}.value must be a 0-100 percentage")
-    samples = entry.get("num_samples")
-    if type(samples) is not int or samples < 1:
-        raise ContractError(f"{field}.num_samples must be a positive integer")
-    max_out_len = entry.get("max_out_len")
-    if type(max_out_len) is not int or max_out_len < 1:
-        raise ContractError(f"{field}.max_out_len must be a positive integer")
-    truncated = entry.get("truncated_samples")
-    if type(truncated) is not int or not 0 <= truncated <= samples:
-        raise ContractError(f"{field}.truncated_samples must be an integer within 0..num_samples")
-    validity = _text(entry.get("validity"), f"{field}.validity")
-    _evidence(context, entry.get("evidence"), fingerprints)
-    return {"value": value, "num_samples": samples, "max_out_len": max_out_len,
-            "truncated_samples": truncated, "truncated_pct": truncated / samples * 100, "validity": validity}
-
-
-def _anchor(context, fingerprints, required, max_truncated_pct):
-    """D 段经 aisbench-agent（deploy-eval-v2）自测的 original 锚：性能指标与整网精度。
+def _anchor(context, fingerprints, required):
+    """D 段经 aisbench-agent（deploy-eval-v2）自测的 original 锚：性能指标。
 
     deploy-eval-v2 的 perf 口径与脊柱基线不同（ignore_eos/seed 不可配），因此判定器的
     original 不再取 brief 里脊柱测的基线，而取本角色同一量具的自测值。
@@ -182,24 +155,13 @@ def _anchor(context, fingerprints, required, max_truncated_pct):
     if noise is not None:
         _number(noise, "anchor noise_band_pct")
     _evidence(context, anchor.get("evidence"), fingerprints)
-    accuracy = _accuracy(context, anchor.get("accuracy"), "anchor.accuracy", fingerprints)
-    if accuracy["validity"] != "VERIFIED":
-        raise ContractError("anchor accuracy must be VERIFIED before it can gate candidates")
-    if accuracy["truncated_pct"] > max_truncated_pct + ACCURACY_TOLERANCE_PP:
-        raise ContractError(
-            f"anchor accuracy has {accuracy['truncated_samples']}/{accuracy['num_samples']} outputs truncated at "
-            f"max_out_len={accuracy['max_out_len']} (limit {max_truncated_pct}%); raise max_out_len within the "
-            "served max-model-len and re-measure, or report needs_input")
-    return {"metrics": metrics, "noise_band_pct": noise, "accuracy": accuracy["value"],
-            "num_samples": accuracy["num_samples"], "max_out_len": accuracy["max_out_len"],
-            "truncated_samples": accuracy["truncated_samples"], "sha256": sha256}
+    return {"metrics": metrics, "noise_band_pct": noise, "sha256": sha256}
 
 
 def _loop_config(context, history, fingerprints):
     """冻结配置＋自测锚：判定器读到的 baseline/judge/noise 全部换成同量具口径。"""
     config = load_config(context)
-    anchor = _anchor(context, fingerprints, required=bool(history),
-                     max_truncated_pct=config["options"]["accuracy_max_truncated_pct"])
+    anchor = _anchor(context, fingerprints, required=bool(history))
     if anchor is None:
         return config, None
     brief = copy.deepcopy(config["brief"])
@@ -228,56 +190,28 @@ def _loop_config(context, history, fingerprints):
     return dict(config, brief=brief, judge=judge, anchor=anchor), anchor
 
 
-def _gate_accuracy(context, history, anchor, max_drop, max_truncated_pct, fingerprints):
-    """每次 Q 复验的整网精度门：未核验、下降超阈值或截断超限即按精度失败回退。
-
-    样本数或 max_out_len 与锚不同属于口径不可比，直接拒绝判定；候选截断超限则按精度
-    失败处理——输出失控写满长度本身就是候选劣化的常见症状，拒收会让这类失败无法记账。
-    """
-    gated, rounds = [], []
-    for record in history:
-        record = dict(record)
-        entry = {"round": record.get("round"), "accuracy": None, "drop_pp": None,
-                 "truncated_pct": None, "validity": None, "pass": None}
-        if record.get("precision_pass") is True:
-            label = f"round {record.get('round')} accuracy"
-            reading = _accuracy(context, record.get("accuracy"), label, fingerprints)
-            if reading["num_samples"] != anchor["num_samples"]:
-                raise ContractError(f"{label} covers {reading['num_samples']} samples, "
-                                    f"anchor covers {anchor['num_samples']}; accuracy is not comparable")
-            if reading["max_out_len"] != anchor["max_out_len"]:
-                raise ContractError(f"{label} used max_out_len={reading['max_out_len']}, anchor used "
-                                    f"{anchor['max_out_len']}; accuracy is not comparable")
-            drop = anchor["accuracy"] - reading["value"]
-            # 百分制读数相减有浮点误差（跨二进制阶时如 64.4-61.4 > 3.0）：恰在阈值上的下降按通过处理。
-            passed = (reading["validity"] == "VERIFIED" and drop <= max_drop + ACCURACY_TOLERANCE_PP
-                      and reading["truncated_pct"] <= max_truncated_pct + ACCURACY_TOLERANCE_PP)
-            entry.update(accuracy=reading["value"], drop_pp=drop, truncated_pct=reading["truncated_pct"],
-                         validity=reading["validity"], **{"pass": passed})
-            if not passed:
-                record["precision_pass"] = False
-        gated.append(record)
-        rounds.append(entry)
-    return gated, {"anchor": anchor["accuracy"], "max_drop_pp": max_drop,
-                   "max_out_len": anchor["max_out_len"], "max_truncated_pct": max_truncated_pct, "rounds": rounds}
-
-
 @lru_cache(maxsize=1)
 def _evaluator():
     return runpy.run_path(str(EVALUATOR))["evaluate"]
 
 
-def _verdict(context, history, remaining, budget_exhausted, config, fingerprints):
-    gate = None
-    gated = history
-    if config.get("anchor") is not None:
-        gated, gate = _gate_accuracy(context, history, config["anchor"],
-                                     config["options"]["accuracy_max_drop_pp"],
-                                     config["options"]["accuracy_max_truncated_pct"], fingerprints)
-    verdict = _evaluator()(config["brief"], gated, checkpoint={
-        "candidates_remaining": remaining, "budget_exhausted": budget_exhausted})
-    if gate is not None:
-        verdict["accuracy_gate"] = gate
+def _model_verdict(context, history, remaining, budget_exhausted, config, fingerprints):
+    quota = context.brief["process"].get("round_budget")
+    if quota and history:
+        from .round_budget import legacy_rollbacks
+
+        rejected = legacy_rollbacks(context, history)
+        # A candidate rolled back before the upgrade cannot become the incumbent on replay.
+        history = [dict(record, precision_pass=False) if record["round"] in rejected else record
+                   for record in history]
+    return _evaluator()(config["brief"], history,
+                        policy={"continue_after_goal": True} if quota else None, checkpoint={
+                            "candidates_remaining": remaining, "budget_exhausted": budget_exhausted})
+
+
+def _verdict(context, history, remaining, budget_exhausted, config, fingerprints, *, allow_running=False):
+    quota = context.brief["process"].get("round_budget")
+    verdict = _model_verdict(context, history, remaining, budget_exhausted, config, fingerprints)
     path = _directory(context) / "operator-attempts.json"
     account = read_json(path) if path.exists() else {"attempts": []}
     attempts = account.get("attempts")
@@ -291,9 +225,14 @@ def _verdict(context, history, remaining, budget_exhausted, config, fingerprints
     by_round = {r["round"]: r for r in history} if verdict["action"] != "blocked" else {}
     for index, attempt in enumerate(attempts, 1):
         if (not isinstance(attempt, dict) or type(attempt.get("attempt")) is not int
-                or attempt["attempt"] != index or not isinstance(attempt.get("candidate_id"), str)):
+                or (not quota and attempt["attempt"] != index)
+                or (quota and (attempt["attempt"] < 1 or index > 1 and attempt["attempt"] <= attempts[index - 2]["attempt"]))
+                or not isinstance(attempt.get("candidate_id"), str)):
             raise ContractError("operator attempts must have contiguous numbers and candidate IDs")
         if attempt.get("state") != "completed":
+            if quota and allow_running and index == len(attempts) and attempt.get("state") == "running":
+                # Preview adoption before operator-finish can verify final keep/rollback.
+                continue
             raise ContractError("finish the running operator attempt before model delivery/evaluation")
         trial = read_json(_evidence(context, [attempt.get("trial")], fingerprints)[0])
         if trial.get("candidate_id") != attempt["candidate_id"] or trial.get("outcome") not in OUTCOMES:
@@ -314,8 +253,10 @@ def _verdict(context, history, remaining, budget_exhausted, config, fingerprints
         improved = gain > threshold
         best = after
         no_gain = 0 if improved else no_gain + 1
-    if assigned != list(range(1, len(history) + 1)) and (
-            attempts or options["max_rounds"] is not None or options["no_gain_rounds"] is not None):
+    running_preview = bool(quota and allow_running and attempts and attempts[-1].get("state") == "running")
+    if (assigned != list(range(1, len(history) + 1)) and not (
+            running_preview and assigned == list(range(1, len(assigned) + 1))) and (
+            attempts or options["max_rounds"] is not None or options["no_gain_rounds"] is not None)):
         raise ContractError("each model measurement must belong to exactly one completed operator attempt")
     if options["max_rounds"] is not None or options["no_gain_rounds"] is not None:
         ledger = read_json(_directory(context) / "candidates.json")
@@ -323,16 +264,84 @@ def _verdict(context, history, remaining, budget_exhausted, config, fingerprints
         if any(c["status"] == "tested" and c["id"] not in accounted for c in ledger["candidates"]):
             raise ContractError("tested candidates require a completed operator attempt, including local failures")
     verdict.update(operator_attempts=len(attempts), consecutive_no_gain_operators=no_gain)
+    if quota and verdict["action"] != "blocked":
+        from .round_budget import state, tally
+        progress = state(context)
+        count = tally(context, attempts, history)
+        if count != progress["completed_rounds"]:
+            raise ContractError("operator account is not committed with the business round checkpoint")
+        reason = ("budget" if budget_exhausted else "quota_fulfilled" if count == quota["assigned_rounds"]
+                  else "candidates_exhausted" if remaining == 0
+                  else "attempt_limit" if progress["attempts_started"] >= quota["attempt_limit"] and not progress.get("active_attempt") else None)
+        directive = verdict["rounds"][-1]["directive"] if verdict["rounds"] else "continue"
+        if running_preview:
+            verdict.update(action="continue", stop_reason=None, directive=directive,
+                           completed_rounds=count, assigned_rounds=quota["assigned_rounds"],
+                           finish_operator_required=True)
+            return verdict
+        verdict.update(action="stop" if reason else "continue", stop_reason=reason,
+                       directive="restore_best" if reason else directive,
+                       completed_rounds=count, assigned_rounds=quota["assigned_rounds"])
+        return verdict
     if verdict["action"] == "continue":
         reason = ("max_rounds" if options["max_rounds"] is not None and len(attempts) >= options["max_rounds"]
                   else "no_gain" if options["no_gain_rounds"] is not None and no_gain >= options["no_gain_rounds"]
                   else None)
         if reason:
             verdict.update(action="stop", directive="restore_best", stop_reason=reason)
+    # An incomplete search is not exhausted, but a documented lack of executable
+    # work must not force an agent to idle until the wall-clock lease expires.
+    handoff_path = _directory(context) / "blocked-handoff.json"
+    if verdict["action"] == "continue" and handoff_path.exists():
+        ledger = read_json(_directory(context) / "candidates.json")
+        handoff = read_json(handoff_path)
+        if handoff.get("ledger_sha256") != digest(ledger):
+            raise ContractError("blocked handoff is stale; re-evaluate the current candidate ledger")
+        _evidence(context, handoff.get("evidence"), fingerprints)
+        if not attempts or handoff.get("attempts_sha256") != _attempts_digest(context):
+            raise ContractError("blocked handoff requires completed operator work and current attempts")
+        for candidate in ledger["candidates"]:
+            if candidate["status"] == "pending":
+                raise ContractError("blocked handoff cannot skip a pending operator candidate")
+            if candidate["status"] in {"blocked", "unavailable_source"}:
+                _evidence(context, candidate.get("evidence"), fingerprints)
+        verdict.update(action="stop", directive="restore_best", stop_reason="blocked_candidates",
+                       search_complete=False, limitation=handoff["reason"])
     return verdict
 
 
+def request_handoff(context, reason, evidence):
+    """Request an audited partial handoff; never shorten clocks or invent exhaustion."""
+    if context.brief["process"].get("round_budget"):
+        raise ContractError("frozen round allocation cannot be bypassed; report a real blocker as needs_input")
+    _text(reason, "handoff reason")
+    ledger, _, _, _ = _inputs(context)
+    fingerprints = {}
+    _evidence(context, evidence, fingerprints)
+    account_path = _directory(context) / "operator-attempts.json"
+    account = read_json(account_path) if account_path.exists() else {"attempts": []}
+    if not account.get("attempts") or any(a.get("state") != "completed" for a in account["attempts"]):
+        raise ContractError("blocked handoff requires at least one completed operator attempt")
+    if any(c["status"] == "pending" for c in ledger["candidates"]):
+        raise ContractError("pending candidates must be executed, not skipped for an estimated budget")
+    for candidate in ledger["candidates"]:
+        if candidate["status"] in {"blocked", "unavailable_source"}:
+            _evidence(context, candidate.get("evidence"), fingerprints)
+    atomic_json(_directory(context) / "blocked-handoff.json", {
+        "reason": reason, "evidence": evidence, "ledger_sha256": digest(ledger),
+        "attempts_sha256": _attempts_digest(context)})
+    return evaluate_model_loop(context)
+
+
 def start_operator(context, candidate_id):
+    quota = context.brief["process"].get("round_budget")
+    path = _directory(context) / "operator-attempts.json"
+    if quota and path.exists():
+        account = read_json(path)
+        if account.get("attempts") and account["attempts"][-1]["state"] == "running":
+            if account["attempts"][-1]["candidate_id"] == candidate_id:
+                return account["attempts"][-1]
+            raise ContractError("another operator attempt is running")
     verdict = evaluate_model_loop(context)
     if verdict["action"] != "continue":
         raise ContractError(f"cannot start another operator: {verdict['action']} / {verdict.get('stop_reason')}")
@@ -342,14 +351,37 @@ def start_operator(context, candidate_id):
     path = _directory(context) / "operator-attempts.json"
     account = read_json(path) if path.exists() else {"attempts": []}
     entry = {"attempt": len(account["attempts"]) + 1, "candidate_id": candidate_id, "state": "running"}
+    if quota:
+        from .round_budget import operator_identity, start_attempt
+        candidate = next(c for c in ledger["candidates"] if c["id"] == candidate_id)
+        identity = operator_identity(candidate)
+        if any(a.get("business_round_no") is not None and a.get("operator_identity") == identity for a in account["attempts"]):
+            raise ContractError("hotspot already consumed a business round")
+        completed = [a for a in account["attempts"] if a.get("business_round_no") is not None]
+        if completed:
+            previous = read_json(_evidence(context, [completed[-1]["trial"]], {})[0])["integration"]
+            if ledger["implementation"] != previous["effective_implementation"]:
+                raise ContractError("refresh profiling for the retained implementation before selecting the next hotspot")
+        active = start_attempt(context, candidate_id, identity)
+        entry.update(attempt=active["attempt"], operator_identity=identity, business_round_no=None)
     account["attempts"].append(entry)
     atomic_json(path, account)
+    from .progress import runtime_account
+    runtime_account(context, entry=entry)
     return entry
 
 
 def finish_operator(context, trial_ref, model_rounds):
     path = _directory(context) / "operator-attempts.json"
     account = read_json(path)
+    quota = context.brief["process"].get("round_budget")
+    if quota and account.get("attempts") and account["attempts"][-1].get("state") == "completed":
+        last = account["attempts"][-1]
+        if last.get("trial") == trial_ref and last.get("model_rounds") == model_rounds:
+            from .round_budget import state, publish_attempt
+            if state(context).get("active_attempt") is not None:
+                publish_attempt(context, account)
+            return last
     if not account.get("attempts") or account["attempts"][-1]["state"] != "running":
         raise ContractError("no running operator attempt")
     entry = account["attempts"][-1]
@@ -366,7 +398,18 @@ def finish_operator(context, trial_ref, model_rounds):
     if trial["outcome"] == "gain" and not model_rounds:
         raise ContractError("operator gain is not a model gain; attach model measurements or report no_gain")
     entry.update(state="completed", trial=trial_ref, model_rounds=model_rounds)
+    if quota:
+        from .round_budget import state, validate_completed, publish_attempt
+        entry["adoption_policy"] = "performance_v1"
+        if validate_completed(context, entry, trial, history):
+            entry["business_round_no"] = state(context)["completed_rounds"] + 1
+        publish_attempt(context, account)
+        from .progress import runtime_account
+        runtime_account(context, entry=entry)
+        return entry
     atomic_json(path, account)
+    from .progress import runtime_account
+    runtime_account(context, entry=entry)
     return entry
 
 
@@ -385,7 +428,7 @@ def evaluate_model_loop(context):
     remaining_s = context.remaining(allow_expired=True)
     budget = remaining_s <= RESERVE_SECONDS
     config, _ = _loop_config(context, history, fingerprints)
-    verdict = _verdict(context, history, remaining, budget, config, fingerprints)
+    verdict = _verdict(context, history, remaining, budget, config, fingerprints, allow_running=True)
     atomic_json(directory / "effective-kernel-config.json", {k: v for k, v in config.items() if k != "brief"})
     atomic_json(directory / "decision.json", verdict)
     receipt = {"brief_sha256": digest(context.brief), "ledger_sha256": digest(ledger),
@@ -395,6 +438,8 @@ def evaluate_model_loop(context):
                "candidates_remaining": remaining, "budget_exhausted": budget,
                "remaining_s": remaining_s, "verdict": verdict}
     atomic_json(directory / "decision-receipt.json", receipt)
+    from .progress import runtime_account
+    runtime_account(context, verdict=verdict)
     return verdict
 
 
@@ -405,6 +450,19 @@ def _attempts_digest(context):
 
 def validate_model_stop(context, result):
     """Recompute the verdict before normal delivery, including negative exhausted."""
+    if context.brief["process"].get("round_budget") is not None:
+        from .round_budget import usage
+        from domain_agents.common.round_budget import validate_usage
+        reported = validate_usage(result.get("round_usage"))
+        if reported != usage(context, reason=reported["shortfall_reason"]):
+            raise ContractError("delivery round_usage differs from committed checkpoint")
+        if result.get("status") in {"failed", "needs_input"}:
+            expected_reason = "needs_input" if result["status"] == "needs_input" else "execution_failed"
+            if reported["quota_status"] != "fulfilled" and reported["shortfall_reason"] != expected_reason:
+                raise ContractError("failure status differs from round shortfall reason")
+            return
+        if result.get("status") in NORMAL_STATUSES and not requires_model_loop(context):
+            raise ContractError("normal quota delivery requires the persisted model loop")
     if result.get("status") not in NORMAL_STATUSES or not requires_model_loop(context):
         return
     directory = _directory(context)
@@ -430,5 +488,11 @@ def validate_model_stop(context, result):
             raise ContractError("model loop stop verdict does not match replay")
         if verdict.get("action") != "stop":
             raise ContractError("model loop requires continue: execute directive and return to E/G")
+        if verdict.get("stop_reason") == "blocked_candidates" and result.get("status") in {"completed", "exhausted"}:
+            raise ContractError("blocked handoff is partial or needs_input, never completed/full search")
+        if context.brief["process"].get("round_budget") and reported["quota_status"] != "fulfilled":
+            reason = {"budget": "time_exhausted"}.get(verdict["stop_reason"], verdict["stop_reason"])
+            if reported["shortfall_reason"] != reason:
+                raise ContractError("round shortfall reason differs from evaluated stop")
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise ContractError(f"normal model delivery requires workflow-evaluate stop: {exc}") from exc

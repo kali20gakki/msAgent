@@ -348,7 +348,7 @@ def _preflight(context: PlanContext) -> list[Task]:
                 # 环境激活命令与解释器取自已解析配置的 aisbench 段，由执行器就地
                 # 探测与取用。此前这两项只从 run 级参数读，而参数没有产出方——
                 # 用户在 e2e_config.yaml 里配的 env_cmd 从未生效过。
-                {"resolved": context.resolved},
+                {"resolved": context.resolved, "baseline_protocol": context.params.get("baseline_protocol")},
             )
         ]
     if not context.done("env.versions"):
@@ -390,6 +390,8 @@ def _baseline(context: PlanContext) -> list[Task]:
         return []
 
     bench_params = {"resolved": resolved, "scope": "baseline"}
+    if context.params.get("baseline_protocol") == "aisbench-subagent/v1":
+        return _aisbench_baseline(context, bench_params)
     dataset = context.params.get("custom_dataset_path")
     if dataset:
         # golden 逐 tick 各派一轮（关联项 3）：三份基线采样是判读端底座法的输入，
@@ -475,6 +477,19 @@ def _baseline(context: PlanContext) -> list[Task]:
                 },
             )
         ]
+    return []
+
+
+def _aisbench_baseline(context: PlanContext, params: dict[str, Any]) -> list[Task]:
+    if not context.done("env.snapshot"):
+        return [context.task("env.snapshot", {"scope": "baseline", "phase": "before"})]
+    for kind in ("baseline.aisbench_perf", "baseline.aisbench_gpqa"):
+        if not context.done(kind):
+            return [context.task(kind, params, resources=["service"],
+                                 side_effects=["evaluation"], timeout_sec=86400)]
+    if not context.done("report.baseline_summary"):
+        return [context.task("report.baseline_summary", {**params, "baseline_protocol": "aisbench-subagent/v1",
+                             "user_goal": _declared_user_goal(context.params)})]
     return []
 
 
@@ -855,7 +870,7 @@ def _domain_brief(
     resolved = context.resolved
     perf = _json_or_none(run_dir / "baseline" / "e2e" / "perf_summary.json") or {}
     baseline_median = perf.get("throughput_median")
-    noise_band = perf.get("noise_band_pct")
+    noise_band = 2.0 if perf.get("baseline_protocol") == "aisbench-subagent/v1" else perf.get("noise_band_pct")
     if not isinstance(baseline_median, (int, float)) or isinstance(
         baseline_median, bool
     ):

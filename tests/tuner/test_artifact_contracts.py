@@ -38,7 +38,7 @@ SRC = Path(__file__).resolve().parents[2] / "src" / "tuner"
 # OPERATOR_TUNING 与 REDEPLOY 两个交接阶段的出口谓词恒不放行，交接出去的 run 回不来。
 # 教训：豁免项必须指名道姓说清产出点在哪一行代码，说不出的就不是豁免、是缺产出方。
 COORDINATOR_INJECTED = {
-    "service_healthy", "intent_mode", "completed_kinds",
+    "service_healthy", "intent_mode", "completed_kinds", "baseline_protocol",
     "run_dir_exists", "phase", "round_no",
     "input_request_exhausted", "service_preempted", "baseline_retry_count",
     "profile_retry_count", "profile_num_prompts_ok",

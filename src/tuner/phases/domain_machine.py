@@ -369,6 +369,9 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
         return None
 
     if state == DOMAIN_SPAWN:
+        spawn_outcome = inputs.get("spawn_outcome")
+        if spawn_outcome in ("launched", "already_finished"):
+            return _decision(DOMAIN_COLLECT, DomainReason.SPAWNED, inputs)
         # 发车闸（预算门复核——派发前后各核一次，闸面同源）
         if not dispatch_gate_open(
             inputs.get("dispatch_available_s", inputs.get("remaining_budget_s")), inputs.get("min_run_window_s")
@@ -379,7 +382,6 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
                 inputs,
                 gates={"dispatch_gate": False},
             )
-        spawn_outcome = inputs.get("spawn_outcome")
         if spawn_outcome == "busy":
             # 卡面未清零（gpus_busy_at_handoff）：外部占用不抢——跳过域轮，
             # 相位层 BLOCKED（改好现场 resume --unblock 续走）
@@ -389,8 +391,6 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
                 inputs,
                 gates={"cards_free": False},
             )
-        if spawn_outcome in ("launched", "already_finished"):
-            return _decision(DOMAIN_COLLECT, DomainReason.SPAWNED, inputs)
         return None  # 在途/失败计数走熔断器
 
     if state == DOMAIN_COLLECT:
@@ -734,8 +734,12 @@ def _collect_outcome_of(row: dict[str, Any] | None) -> str | None:
     """domain.collect 行 → 收账结果分型（delivered/still_running/失败形态）。"""
     if row is None:
         return None
+    if row.get("state") in {"queued", "running"} or row.get("error_class") == "dead_holder":
+        return None
     if not _task_succeeded(row):
         metrics = _metrics_of(row)
+        if metrics.get("human_required") == "post_run_cleanup_pending":
+            return None
         if metrics.get("validation_errors"):
             return "verify_rejected"
         if metrics.get("exit_without_result") or metrics.get("result_unparseable"):

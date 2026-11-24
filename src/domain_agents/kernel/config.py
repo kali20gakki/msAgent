@@ -8,12 +8,8 @@ from pathlib import Path
 from .context import contained, digest
 from .contracts import ContractError, finite_number, read_json
 
-DEFAULT_ACCURACY_MAX_DROP_PP = 3.0
-# 整网精度读数中允许的截断样本占比上限（百分比）：超限的锚拒收、超限的候选按精度失败。
-DEFAULT_ACCURACY_MAX_TRUNCATED_PCT = 5.0
 
-
-def load_config(context):
+def _recipe(context):
     ref = context.brief["baseline_reference"]["launch"]["recipe_ref"]
     path = Path(ref)
     path = path.resolve() if path.is_absolute() else contained(context.run_root, path)
@@ -26,22 +22,25 @@ def load_config(context):
     raw = resolved.get(section, {}) if section else {}
     if not isinstance(raw, dict):
         raise ContractError("kernel must be an object")
+    return path, resolved, section, raw
+
+
+def load_config(context):
+    path, resolved, section, raw = _recipe(context)
     options = {"goal_throughput_pct": None, "max_rounds": None,
                "no_gain_rounds": None, "no_gain_pct": context.brief["baseline_reference"]["noise_band_pct"],
-               # 整网精度门（GPQA-Diamond 全量 198 题，1 题≈0.5pp、复测波动约 ±3pp）：
-               # 候选准确率相对 D 段自测锚允许下降的百分点上限。
-               "accuracy_max_drop_pp": DEFAULT_ACCURACY_MAX_DROP_PP,
-               "accuracy_max_truncated_pct": DEFAULT_ACCURACY_MAX_TRUNCATED_PCT,
                "cann_auto_clone": False}
     options.update(raw)
-    if context.brief["process"].get("round_budget") is not None and not context.brief["process"].get("budget_control") and any(
+    for key in ("accuracy_max_drop_pp", "accuracy_max_truncated_pct"):
+        options.pop(key, None)
+    if context.brief["process"].get("round_budget") is not None and any(
             options[k] is not None for k in ("max_rounds", "no_gain_rounds")):
         raise ContractError("round_budget conflicts with kernel.max_rounds/no_gain_rounds")
     for key in ("max_rounds", "no_gain_rounds"):
         value = options[key]
         if value is not None and (type(value) is not int or value < 1):
             raise ContractError(f"kernel.{key} must be a positive integer or null")
-    for key in ("goal_throughput_pct", "no_gain_pct", "accuracy_max_drop_pp", "accuracy_max_truncated_pct"):
+    for key in ("goal_throughput_pct", "no_gain_pct"):
         value = options[key]
         if value is not None:
             finite_number(value, f"kernel.{key}")
@@ -49,8 +48,6 @@ def load_config(context):
                 raise ContractError(f"kernel.{key} must be {'positive' if key.startswith('goal') else 'nonnegative'}")
         elif key != "goal_throughput_pct":
             raise ContractError(f"kernel.{key} cannot be null")
-    if options["accuracy_max_truncated_pct"] > 100:
-        raise ContractError("kernel.accuracy_max_truncated_pct must be a 0-100 percentage")
     if type(options["cann_auto_clone"]) is not bool:
         raise ContractError("kernel.cann_auto_clone must be boolean")
     brief = copy.deepcopy(context.brief)

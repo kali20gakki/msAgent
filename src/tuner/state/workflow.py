@@ -82,6 +82,8 @@ class WorkflowState:
                    "baseline_config_path": None, "current_best": None,
                    "optimization_stack": [], "cumulative_gain_validated": None}
         if self.path.exists():
+            if isinstance(value.get("stages"), list) and value.keys() <= {"stages", "current_stage", "status", "updated_at"}:
+                return {**initial, **value}
             if value.get("schema_version") != SCHEMA_VERSION or not initial.keys() <= value.keys():
                 raise ValueError("unsupported or incomplete Workflow state schema")
             return value
@@ -104,10 +106,11 @@ class WorkflowState:
         if resolved and isinstance(tput, (int, float)) and not isinstance(tput, bool) and tput > 0:
             if state["baseline_tput"] is not None and state["baseline_tput"] != tput:
                 raise ValueError("original baseline changed; preserve its measurement before rebuilding")
-            state.update(baseline_tput=tput, baseline_accuracy=None,
+            accuracy = (baseline.get("gpqa") or {}).get("accuracy_pct")
+            state.update(baseline_tput=tput, baseline_accuracy=accuracy,
                          baseline_config_path="baseline/resolved.json")
             if state["current_best"] is None:
-                state["current_best"] = {"throughput": tput, "accuracy": None,
+                state["current_best"] = {"throughput": tput, "accuracy": accuracy,
                                          "launch": launch_from_resolved(resolved)}
                 state["cumulative_gain_validated"] = 0.0
         for best in best_records:
@@ -120,7 +123,10 @@ class WorkflowState:
                 continue
             state["current_best"] = {key: copy.deepcopy(best[key]) for key in ("throughput", "accuracy", "launch")}
             state["optimization_stack"].append(entry)
-            state["cumulative_gain_validated"] = (best["throughput"] / state["baseline_tput"] - 1) * 100
+            state["cumulative_gain_validated"] = (
+                None if baseline.get("metric_stage") == "stable"
+                else (best["throughput"] / state["baseline_tput"] - 1) * 100
+            )
         state.update(copy.deepcopy(phase))
         state["current_step"] = current_step
         atomic_write_json(self.path, state)

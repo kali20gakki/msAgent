@@ -56,7 +56,7 @@ def materialize_kernel_brief(
     run_dir = Path(run_dir)
     perf = _json_or_none(run_dir / "baseline" / "e2e" / "perf_summary.json") or {}
     baseline_median = perf.get("throughput_median")
-    noise_band = perf.get("noise_band_pct")
+    noise_band = 2.0 if perf.get("baseline_protocol") == "aisbench-subagent/v1" else perf.get("noise_band_pct")
     if not isinstance(baseline_median, (int, float)) or isinstance(
         baseline_median, bool
     ):

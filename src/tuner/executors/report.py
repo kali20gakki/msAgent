@@ -134,6 +134,17 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "measured_at": _env_captured_at(baseline_dir),
     }
 
+    if params.get("baseline_protocol") == "aisbench-subagent/v1":
+        gpqa = _read_json_dict(baseline_dir / "e2e/accuracy/gpqa.json")
+        if (not gpqa or gpqa.get("baseline_protocol") != params["baseline_protocol"]
+                or perf.get("baseline_protocol") != params["baseline_protocol"]
+                or perf.get("service_session") != gpqa.get("service_session")):
+            return failed("稳态性能和 GPQA 证据必须来自同一原始服务；请核对评测证据和服务会话后重建基线",
+                          ERROR_CONTRACT)
+        payload.update(baseline_protocol=params["baseline_protocol"], metric_stage="stable",
+                       gpqa=gpqa, perf_evidence_refs=perf["evidence_refs"],
+                       comparison_threshold_pct=2.0)
+        payload.pop("golden_baseline_consistency", None)
     rel = "baseline/baseline.json"
     errors = schema.validate_baseline(payload, path=rel)
     if errors:

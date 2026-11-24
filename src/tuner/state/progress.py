@@ -321,6 +321,9 @@ def _summarize_baseline(
         if value is not None:
             metrics[key] = value
     consistency = _num(data.get("golden_baseline_consistency"))
+    gpqa = _num((data.get("gpqa") or {}).get("accuracy_pct"))
+    if gpqa is not None:
+        metrics["gpqa_accuracy_pct"] = gpqa
     if consistency is not None:
         metrics["golden_consistency"] = consistency
     band = _num(data.get("noise_band_pct"))
@@ -335,6 +338,8 @@ def _summarize_baseline(
         bits.append(f"TPOT {metrics['tpot_median_ms']:g} ms")
     if consistency is not None:
         bits.append(f"精度一致 {consistency * 100:g}%")
+    if gpqa is not None:
+        bits.append(f"GPQA {gpqa:g}%")
     summary = "基线：" + " · ".join(bits) if bits else "基线测量完成（无汇总读数）"
     return summary, metrics
 
@@ -695,23 +700,24 @@ class RunProgress:
     """
 
     def __init__(
-        self, run_dir: Path | str, *, run_id: str = "", model: str = ""
+        self, run_dir: Path | str, *, run_id: str = "", model: str = "", aisbench_baseline: bool = False
     ) -> None:
         self.run_dir = Path(run_dir)
         self.run_id = run_id
         self.model = model
+        self.aisbench_baseline = aisbench_baseline
         self._doc = _fresh_doc()
 
     # ------------------------------------------------------------ 装载
 
     @classmethod
     def load(
-        cls, run_dir: Path | str, *, run_id: str = "", model: str = ""
+        cls, run_dir: Path | str, *, run_id: str = "", model: str = "", aisbench_baseline: bool = False
     ) -> "RunProgress":
         """出：进度持有者。盘上有顶层 ``stages``（本形态）则装载续写
         （resume）；缺失或坏件则空文档——outputs 丢了就丢了（不可重放），
         summary/metrics 仍会在出口由提取器从产物重写。"""
-        self = cls(run_dir, run_id=run_id, model=model)
+        self = cls(run_dir, run_id=run_id, model=model, aisbench_baseline=aisbench_baseline)
         host = _read_json(self.run_dir / HOST_FILE)
         if isinstance(host, dict) and isinstance(host.get("stages"), list):
             self._doc = {
@@ -745,7 +751,10 @@ class RunProgress:
             # 的 outputs 本来就空，两不相扰）
             stage["steps"] = _reset_checklist(stage.get("steps") or [])
         else:
-            stage["steps"] = _fresh_checklist(key)
+            stage["steps"] = (_fresh_checklist(key) if key != "baseline" or not self.aisbench_baseline else [
+                _fresh_item(kind) for kind in ("service.start", "env.snapshot", "baseline.aisbench_perf",
+                                                "baseline.aisbench_gpqa", "report.baseline_summary")
+            ])
         self._doc["current_stage"] = phase
         self._doc["status"] = "running"
         self._save()

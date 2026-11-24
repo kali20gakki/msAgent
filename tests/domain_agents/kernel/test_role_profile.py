@@ -55,20 +55,20 @@ class KernelRoleTextTests(unittest.TestCase):
         for name in ("hotspot-op-attribution", "ascend-op-rebuild", "vllm-operator-e2e-test",
                       "operator-accuracy-suite-generator", "operator-performance-suite-generator",
                       "vllm-model-service", "aisbench-agent", "deploy-eval-v2", "eval_only",
-                      "baseline/anchor.json", "accuracy_max_drop_pp", "accuracy_max_truncated_pct",
-                      "max_out_len", "truncated_samples", "GPQA-Diamond", "--candidate-resolved",
+                      "baseline/anchor.json", "eval_only/perf", "--candidate-resolved",
                       "profile-agent", "op-mfu-profiler",
                       # 真机 115（11-24）：socket 路径超长、软链接被拒、稳态口径恒 MISMATCH、
                       # 前缀键强制 metrics 分支、GPQA 长输出超时——派单规则必须写在提示词里。
                       "<workspace>/a", "control.sock", "107", "软链接", "steady_state=false",
-                      "shared_prefix_ratio", "timeout_seconds"):
+                      "shared_prefix_ratio"):
             self.assertIn(name, prompt)
         # 证据区深层目录作 allowed_root 会让 socket 超过 107 字节（真机 143 字节崩溃）。
         self.assertNotIn("workflow/aisbench/work", prompt)
         # 旧测量链与「整网精度未测」叙事随子代理接入退役；deploy-eval-v2 的部署链路
         # （启动环境覆盖、argv 迁移拆分）本次不接入，提示词不再教它。
         for name in ("model-profiling-analysis", "aisbench-model-benchmark", "run-aisbench-evaluation",
-                     "整网精度未测", "launch_overrides", "env_prepend", "deployment-migration.md"):
+                     "accuracy_max_drop_pp", "accuracy_max_truncated_pct", "GPQA-Diamond",
+                     "launch_overrides", "env_prepend", "deployment-migration.md"):
             self.assertNotIn(name, prompt)
         for phrase in ("源码定位", "编译", "生效", "精度", "性能", "E2E", "回退", "data_json"):
             self.assertIn(phrase, prompt)

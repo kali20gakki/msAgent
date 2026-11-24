@@ -199,6 +199,7 @@ class Coordinator:
             self.run_dir,
             run_id=run_id,
             model=str(self.params.get("model") or ""),
+            aisbench_baseline=self.params.get("baseline_protocol") == "aisbench-subagent/v1",
         )
         progress_key = KEY_OF_PHASE.get(self.machine.phase)
         if progress_key is not None and self.progress.current_phase != progress_key:
@@ -411,6 +412,8 @@ class Coordinator:
 
         # 1. 校准：清理上次异常退出的残留
         report = self.reconciler.run()
+        if self._post_run_pending(outcome):
+            return outcome
         if report.acted:
             outcome.detail = f"校准处置 {report.summary()}"
         # Old checkpoints may contain queued collection jobs. Retiring a phase
@@ -440,7 +443,8 @@ class Coordinator:
         )
 
         # 用户声明目标达到后，待在飞任务清场再收口。
-        if pm.outer_of(phase) not in (pm.CLOSE, pm.BLOCKED) and self._round_plan() is None:
+        if (pm.outer_of(phase) not in (pm.CLOSE, pm.BLOCKED) and self._round_plan() is None
+                and not self._verification_handoff_active()):
             from tuner.state import decision as sd
 
             verdict = sd.objective_attained(self.run_dir)
@@ -1016,6 +1020,7 @@ class Coordinator:
                 {
                     "kind": row.get("kind"),
                     "state": row.get("state"),
+                    "error_class": row.get("error_class"),
                     "params": params,
                     "metrics": self.store.task_metrics(row["task_id"]),
                 }
@@ -1461,11 +1466,18 @@ class Coordinator:
                 )
                 self._record_stop("blocked", outcome.detail)
                 return "yield"
-            if pending > 0:
+            recoverable = {"domain.spawn", "domain.collect", "baseline.aisbench_perf", "baseline.aisbench_gpqa"}
+            queued = next((row for row in self.store.tasks_by_round(context.round_no)
+                           if row["kind"] == task.kind and row["phase"] == context.phase
+                           and row["state"] == "queued" and row["idempotency_key"] == task.idempotency_key), None
+                          ) if pending and task.kind in recoverable else None
+            if pending > 0 and queued is None:
                 outcome.detail = f"{task.kind} 已在排队中，本 tick 不重复规划"
                 return "yield"
 
-            if not self.dispatcher.submit(task):
+            if queued is not None:
+                task.task_id = queued["task_id"]
+            elif not self.dispatcher.submit(task):
                 # 机器规划走预留计数器取号，撞号＝控制面内部异常而非业务形态；
                 # 跳过执行并把异常说出来，不让它在静默里变成「规划了但没派」
                 outcome.detail = (outcome.detail or "") + (
@@ -1477,7 +1489,9 @@ class Coordinator:
             # 分钟级的空窗里读者能看到「这一步开始了」）
             self.progress.begin_step(task.kind, round_no=task.params.get("repeat"))
             self._refresh_workflow_state(dispatched_step=task.kind)
-            result = self.dispatcher.execute(task, extra={"inputs": context.inputs})
+            deadline = getattr(self, "_run_deadline", None)
+            result = self.dispatcher.execute(task, extra={"inputs": context.inputs, "run_id": self.run_id,
+                                                         "run_deadline": deadline})
             self._refresh_workflow_state()
             self._progress_note(
                 task.kind, result, repeat=task.params.get("repeat")
@@ -1485,6 +1499,8 @@ class Coordinator:
             outcome.tasks.append(task.task_id)
             outcome.progressed = True
             self._emit_kernel_attempt_event(task, result)
+            if (result.metrics or {}).get("post_run_book") and self._post_run_pending(outcome):
+                return "yield"
             if result.status == "blocked":
                 # 资源被占用：本 tick 跳过，下一 tick 重试
                 outcome.detail = result.error or "资源占用，推迟执行"
@@ -1495,29 +1511,7 @@ class Coordinator:
                 # 人工类失败一败即停（①）：执行器判定「重试换不出别的结果」时
                 # 不烧满 L4 熔断账——每笔失败烧掉一次完整 agent 调起（算子优化
                 # 吃整个租约窗），撞同一面墙三次只是把人工介入推迟两次调起。
-                human_required = str((result.metrics or {}).get("human_required") or "")
-                if human_required:
-                    outcome.stop_reason = "blocked"
-                    outcome.detail = (
-                        f"{task.kind} 在 {context.phase} 第 {context.round_no} 轮"
-                        f"一败即停（判据：{human_required}）：\n{result.error}\n"
-                        "——排除原因后 resume --unblock 续跑，失败计数自解除时刻重起"
-                    )
-                    self._record_stop("blocked", outcome.detail)
-                    return "yield"
-                repeated = self._repeated_failures(
-                    context.phase, context.round_no, task.kind
-                )
-                if repeated >= MAX_KIND_FAILURES:
-                    outcome.stop_reason = "blocked"
-                    outcome.detail = (
-                        f"{task.kind} 在 {context.phase} 第 {context.round_no} 轮"
-                        f"已失败 {repeated} 次（L4 熔断账；崩溃残留首笔已摘出）：\n"
-                        f"{result.error}\n"
-                        "——人工排除原因后 resume --unblock 续跑，"
-                        "失败计数自解除时刻重起"
-                    )
-                    self._record_stop("blocked", outcome.detail)
+                if self._apply_task_failure(outcome, task.kind, result.error, result.metrics):
                     return "yield"
         if not ran_any:
             return "none"
@@ -1528,6 +1522,91 @@ class Coordinator:
 
 
 
+
+    def _apply_task_failure(self, outcome, kind, error, metrics) -> bool:
+        human_required = str((metrics or {}).get("human_required") or "")
+        repeated = self._repeated_failures(outcome.phase, outcome.round_no, kind)
+        if not human_required and repeated < MAX_KIND_FAILURES:
+            return False
+        reason = f"一败即停（判据：{human_required}）" if human_required else f"已失败 {repeated} 次（L4 熔断账）"
+        outcome.stop_reason = "blocked"
+        outcome.detail = (f"{kind} 在 {outcome.phase} 第 {outcome.round_no} 轮{reason}：\n{error}\n"
+                          "排除原因后 resume --unblock 续跑，失败计数自解除时刻重起")
+        self._record_stop("blocked", outcome.detail)
+        return True
+
+    def _verification_handoff_active(self) -> bool:
+        if not pm.is_domain_phase(self.machine.phase):
+            return False
+        state = self._read_domain_state(self.machine.round_no)
+        if state.get("domain_state") not in {dm.DOMAIN_SPAWN, dm.DOMAIN_COLLECT}:
+            return False
+        slot = state.get("slot")
+        if not slot:
+            return False
+        from tuner.executors.domain import read_spawn_record
+
+        workspace = self._domain_workspace(state, self.machine.round_no)
+        record = (read_spawn_record(workspace) or {}) if workspace is not None else {}
+        return (record.get("spawn_attempt") == state.get("spawn_attempts")
+                and bool((record.get("post_run_verification") or {}).get("enabled"))
+                and bool(record.get("pid")))
+
+    def _post_run_pending(self, outcome: TickOutcome | None = None) -> bool:
+        from tuner.executors.post_run_verifier import KIND
+        from tuner.tasks.model import Task
+
+        if not pm.is_domain_phase(self.machine.phase):
+            return False
+        rows = self.store.tasks_by_round(self.machine.round_no)
+        item_rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in rows:
+            if row["kind"] == KIND:
+                params = Task.from_row(row).params
+                key = (params["book"]["invocation_id"], params["item"])
+                item_rows.setdefault(key, []).append(row)
+        for row in rows:
+            if row["kind"] != "domain.collect":
+                continue
+            metrics = self.store.task_metrics(row["task_id"])
+            book = metrics.get("post_run_book")
+            if not book:
+                continue
+            for item in book["enabled"]:
+                matches = item_rows.get((book["invocation_id"], item), [])
+                if any(r["state"] in {"succeeded", "failed"} and r.get("error_class") != "dead_holder"
+                       for r in matches):
+                    continue
+                if outcome is None:
+                    return True
+                queued = next((r for r in matches if r["state"] == "queued"), None)
+                if any(r["state"] == "running" for r in matches):
+                    outcome.progressed = True
+                    return True
+                if queued:
+                    task = Task.from_row(queued)
+                else:
+                    task = self._plan_context(self.machine.phase, self.machine.round_no, {}).task(
+                        KIND, {"book": book, "item": item}, side_effects=["post_run_verification"], timeout_sec=100)
+                    if not self.dispatcher.submit(task):
+                        return True
+                task.side_effects = ("post_run_verification",)
+                task.timeout_sec = 100
+                deadline = getattr(self, "_run_deadline", None)
+                budget = deadline - time.monotonic() if deadline is not None else float("inf")
+                self._refresh_workflow_state(dispatched_step=KIND)
+                result = self.dispatcher.execute(task, extra={"post_run_seconds": budget})
+                self._progress_note(KIND, result)
+                outcome.tasks.append(task.task_id)
+                outcome.progressed = True
+                return True
+            if (outcome is not None and row["state"] == "failed"
+                    and Task.from_row(row).params.get("spawn_attempt")
+                    == self._read_domain_state(outcome.round_no).get("spawn_attempts")
+                    and row["task_id"] not in (self._unblock_stale_ids() or set())
+                    and self._apply_task_failure(outcome, row["kind"], row["error"], metrics)):
+                return True
+        return False
 
     def _emit_kernel_attempt_event(self, task: Task, result: TaskResult) -> None:
         """入：``task`` 刚执行的任务、``result`` 它的回执。出：无（按需落事件）。
@@ -1614,6 +1693,7 @@ class Coordinator:
         extra: dict[str, Any] = {
             "service_healthy": manager.is_running(),
             "intent_mode": self.params.get("intent_mode", "full_loop"),
+            "baseline_protocol": self.params.get("baseline_protocol"),
             "completed_kinds": self._completed_kinds(phase, round_no),
             "artifact_tamper": tampered,
             "artifacts_unverified": unverified,
@@ -1805,6 +1885,8 @@ class Coordinator:
                 None,
             )
             if not latest or latest["state"] != "failed" or not (latest["metrics"] or {}).get("human_required"):
+                return
+            if latest["metrics"]["human_required"] == "post_run_cleanup_pending":
                 return
         state["domain_state"] = dm.DOMAIN_YIELD
         state.pop("round_outcome", None)

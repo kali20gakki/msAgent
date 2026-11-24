@@ -722,7 +722,32 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     workspace.mkdir(parents=True, exist_ok=True)
     brief_path = workspace / BRIEF_FILE_NAME
     supervised = _is_kernel_entry(slot, invocation)
-    previous = (read_spawn_record(workspace) or {}) if supervised else {}
+    previous = read_spawn_record(workspace) or {}
+    pending_launch = workspace / "spawn.pending.json"
+    if (previous.get("post_run_verification") and previous.get("pid")
+            and previous.get("spawn_attempt") == int(params.get("spawn_attempt") or 1)):
+        # A crash just after publishing spawn.json can leave its launch intent behind.
+        pending_launch.unlink(missing_ok=True)
+        return succeeded(metrics={"pid": previous["pid"], "reap_mark": previous["reap_mark"],
+                                  "recovered_spawn": True})
+    if pending_launch.exists():
+        from tuner.state.artifacts import atomic_write_json
+
+        try:
+            pending = json.loads(pending_launch.read_text(encoding="utf-8"))
+            mark = pending["reap_mark"]
+            holders = [pid for pid in _reap_candidate_pids()
+                       if (_proc_environ(pid) or {}).get(ENV_REAP_MARK) == mark and _pid_alive(pid)]
+            if pending.get("spawn_attempt") != int(params.get("spawn_attempt") or 1) or len(holders) != 1:
+                raise ValueError("cannot prove the identity of the interrupted launch")
+            pending["pid"] = holders[0]
+            atomic_write_json(workspace / SPAWN_FILE_NAME, pending)
+            pending_launch.unlink()
+            return succeeded(metrics={"pid": holders[0], "reap_mark": mark, "recovered_spawn": True})
+        except (OSError, ValueError, KeyError) as exc:
+            return failed(f"发车中断且不能确认进程身份：{exc}。请核对 {pending_launch} 和子进程后再恢复",
+                          ERROR_CONTRACT,
+                          metrics={"human_required": "interrupted_domain_launch"})
     prior_exit = None
     retry = previous.get("kernel_exit_protocol") == 1 and int(params.get("spawn_attempt") or 1) > 1
     if retry:
@@ -925,7 +950,15 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if resume_kernel and "--resume" not in argv:
         argv.append("--resume")
 
+    from tuner.domains.registry import builtin_registry
+    from tuner.executors.post_run_verifier import snapshot
+
     reap_mark = uuid.uuid4().hex
+    entry = builtin_registry().entry_for(slot)
+    try:
+        verification = snapshot(entry) if entry is not None else None
+    except (OSError, ValueError, TypeError) as exc:
+        return failed(f"无法读取后置验证开关：{exc}。请核对注册角色和 agent-sdk.yaml 后重试", ERROR_CONTRACT)
     component = f"domain:{slot}:c{macro_cycle}-r{round_no}"
     self_stop_s = lease_window_s - FLUSH_GRACE_S
     env = spawn_env_table(
@@ -941,25 +974,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # next attempt's failure class. spawn.json points collect to the current logs.
     stdout_path = workspace / (f"spawn.{reap_mark}.stdout.log" if retry else STDOUT_LOG_NAME)
     stderr_path = workspace / (f"spawn.{reap_mark}.stderr.log" if retry else STDERR_LOG_NAME)
-    try:
-        if reopened_receipt:
-            reopened_receipt[0].replace(reopened_receipt[1])
-        pid = _launch(
-            argv,
-            env=env,
-            cwd=workspace,
-            stdout_path=stdout_path,
-            stderr_path=stderr_path,
-        )
-    except OSError as exc:
-        return failed(
-            f"插件进程起不来（{type(exc).__name__}: {exc}）——argv 首项 "
-            f"{argv[0]!r}（核对注册件 invocation 的可执行面）",
-            ERROR_SCRIPT,
-        )
-
     record = {
-        "pid": pid,
         "argv": argv,
         "slot": slot,
         "entry": str(params.get("entry") or ""),
@@ -967,6 +982,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "component": component,
         "spawn_attempt": int(params.get("spawn_attempt") or 1),
         "started_epoch": started_epoch,
+        "post_run_verification": verification,
         "deadline_epoch": deadline_epoch,
         "budget_observation_only": True,
         "lease_window_s": lease_window_s,
@@ -977,14 +993,22 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "stderr_log": str(stderr_path),
         **retry_state,
     }
+    from tuner.state.artifacts import atomic_write_json
+
     if supervised:
-        from domain_agents.kernel.contracts import atomic_json
         record["kernel_exit_protocol"] = 1
-        atomic_json(workspace / SPAWN_FILE_NAME, record)
-    else:
-        (workspace / SPAWN_FILE_NAME).write_text(
-            json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+    if verification is not None:
+        atomic_write_json(pending_launch, record)
+    try:
+        if reopened_receipt:
+            reopened_receipt[0].replace(reopened_receipt[1])
+        pid = _launch(argv, env=env, cwd=workspace, stdout_path=stdout_path, stderr_path=stderr_path)
+    except OSError as exc:
+        pending_launch.unlink(missing_ok=True)
+        return failed(f"插件进程起不来（{type(exc).__name__}: {exc}）——argv 首项 {argv[0]!r}", ERROR_SCRIPT)
+    record["pid"] = pid
+    atomic_write_json(workspace / SPAWN_FILE_NAME, record)
+    pending_launch.unlink(missing_ok=True)
 
     rel_brief = _rel(deps, brief_path)
     rel_spawn = _rel(deps, workspace / SPAWN_FILE_NAME)
@@ -1319,6 +1343,9 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
     deadline_epoch = float(raw_deadline)
     supervised = slot == pm.KERNEL_SLOT_KEY and record.get("kernel_exit_protocol") == 1
+    verification = record.get("post_run_verification") or {}
+    verify = bool(verification.get("enabled"))
+    extra = getattr(context, "extra", {})
 
     # 有界轮询只观察进程退出；写出结果或预算到期均不结束活角色。
     deadline_wait = time.monotonic() + max(0.0, max_wait_s)
@@ -1332,13 +1359,55 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
 
     # ── 终态三分
     alive = _pid_alive(pid)
+    if verify and not alive:
+        mark = str(record.get("reap_mark") or "")
+        reap_by_mark(mark)
+        if any((_proc_environ(child) or {}).get(ENV_REAP_MARK) == mark and _pid_alive(child)
+               for child in _reap_candidate_pids()):
+            return succeeded(metrics={"still_running": True, "pid": pid, "cleaning_up": True})
+        cleanup_error = _cleanup_model_services(brief, deps.run_dir)
+        if cleanup_error is not None:
+            cleanup_error.metrics["human_required"] = "post_run_cleanup_pending"
+            return cleanup_error
+        result = _collect_terminal(deps, params, workspace, brief_path, brief, record,
+                                   pid, result_path, deadline_epoch, supervised, False,
+                                   timed_out=bool(record.get("post_run_lease_expired")), cleaned=True)
+        metrics = result.metrics
+        status = metrics.get("status")
+        if metrics.get("lease_expired") or (metrics.get("kernel_exit") or {}).get("reason") == "timeout":
+            terminal = "timeout"
+        elif metrics.get("validation_errors") or metrics.get("result_unparseable") or (
+            metrics.get("proposals_rejected") and not metrics.get("proposals")
+        ):
+            terminal = "delivery_rejected"
+        elif result.ok and status in {"completed", "partial", "exhausted"} and not metrics.get("proposals"):
+            terminal = "no_candidate"
+        else:
+            terminal = status or "failed"
+        metrics["post_run_book"] = {**verification, "run_id": extra.get("run_id", deps.run_dir.name),
+                                    "invocation_id": record["reap_mark"], "slot": slot,
+                                    "terminal": terminal, "agent_status": status,
+                                    "delivery_refs": [entry["path"] for entry in result.artifacts
+                                                      if result.ok and entry.get("path")]}
+        return result
+    return _collect_terminal(deps, params, workspace, brief_path, brief, record,
+                             pid, result_path, deadline_epoch, supervised, alive)
+
+
+def _collect_terminal(deps, params, workspace, brief_path, brief, record,
+                      pid, result_path, deadline_epoch, supervised, alive, *, timed_out=False, cleaned=False):
+    slot = str(params.get("slot") or pm.KERNEL_SLOT_KEY)
     if brief.get("process", {}).get("round_budget"):
         from tuner.round_budget import refresh_usage
         try:
             refresh_usage(deps.run_dir, brief, terminal_reason=(
                 "execution_failed" if not alive and not result_path.is_file() else None))
         except (ValueError, OSError, KeyError) as exc:
-            return failed(f"轮次进度核验失败：{exc}——核对冻结配额与检查点后重提", ERROR_CONTRACT)
+            return failed(f"轮次进度核验失败：{exc}——核对冻结配额与检查点后重提", ERROR_CONTRACT,
+                          metrics={"validation_errors": [str(exc)]})
+    if timed_out:
+        return failed("Tuning lease expired before the process exited", ERROR_SCRIPT,
+                      metrics={"lease_expired": True, "pid": pid})
     # A kernel can write its proposal before SDK finalization or host review fails.
     # Wait for the entry's terminal outcome before accepting that file.
     if supervised and not alive:
@@ -1387,6 +1456,7 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             pid=pid,
             record=record,
             deps=deps,
+            cleaned=cleaned,
         )
 
     if not alive:
@@ -1400,7 +1470,7 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         stopped_by = (marker or {}).get("source") or stopped_by_human_source(
             workspace, record
         )
-        cleanup_failure = _cleanup_model_services(brief, deps.run_dir)
+        cleanup_failure = None if cleaned else _cleanup_model_services(brief, deps.run_dir)
         if cleanup_failure is not None:
             return cleanup_failure
         stderr_tail = _tail(Path(str(record.get("stderr_log") or "")))
@@ -1441,10 +1511,11 @@ def _collect_result(
     pid: int,
     record: dict[str, Any],
     deps: ExecutorDeps,
+    cleaned: bool = False,
 ) -> TaskResult:
     """交卷路径：验账（§3 ①-④）→ REAP → 成败归一。"""
     reaped = reap_by_mark(str(record.get("reap_mark") or ""))
-    cleanup_failure = _cleanup_model_services(brief, deps.run_dir)
+    cleanup_failure = None if cleaned else _cleanup_model_services(brief, deps.run_dir)
     if cleanup_failure is not None:
         return cleanup_failure
     try:

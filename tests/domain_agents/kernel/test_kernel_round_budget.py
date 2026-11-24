@@ -1,5 +1,6 @@
 """Recorded Kernel integration loops; no NPU or model API required."""
 
+import hashlib
 import json
 import tempfile
 from pathlib import Path
@@ -39,6 +40,14 @@ def create_kernel(root, *, read_only=(), initialize=True):
     directory = context.evidence / "workflow"
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "profile.log").write_text("profile data")
+    anchor_dir = directory / "baseline"
+    anchor_dir.mkdir()
+    evidence = ["workflow/baseline/report.json"]
+    atomic_json(anchor_dir / "report.json", {"accuracy": 60, "throughput_qps": 100})
+    atomic_json(anchor_dir / "anchor.json", {
+        "schema_version": 1, "metrics": {"throughput_qps": 100}, "evidence": evidence,
+        "accuracy": {"value": 60, "num_samples": 198, "max_out_len": 3072,
+                     "truncated_samples": 0, "validity": "VERIFIED", "evidence": evidence}})
     ledger = {"schema_version": 1, "implementation": "v0",
               "coverage": [{"host": "localhost", "cards": [0], "status": "profiled", "evidence": ["workflow/profile.log"]}],
               "candidates": [{"id": name, "status": "pending", "reason": "profiled hotspot",
@@ -51,7 +60,7 @@ def create_kernel(root, *, read_only=(), initialize=True):
     return context
 
 
-def complete(context, candidate, metric=110, *, local=False, rejected=False):
+def complete(context, candidate, metric=110, *, local=False, rejected=False, accuracy_rejected=False):
     directory = context.evidence / "workflow"
     entry = start_operator(context, candidate)
     history = json.loads((directory / "model-history.json").read_text())
@@ -59,9 +68,15 @@ def complete(context, candidate, metric=110, *, local=False, rejected=False):
     if not local:
         n = len(history) + 1
         numbers = [n]
+        anchor_sha256 = hashlib.sha256((directory / "baseline/anchor.json").read_bytes()).hexdigest()
+        evidence = f"workflow/{candidate}-accuracy.json"
+        accuracy = {"value": 40 if accuracy_rejected else 60, "num_samples": 198,
+                    "max_out_len": 3072, "truncated_samples": 0, "validity": "VERIFIED"}
+        atomic_json(context.evidence / evidence, accuracy)
         history.append({"round": n, "metrics": {} if rejected else {"throughput_qps": metric},
                         "precision_pass": not rejected, "service_stable": True,
-                        "comparable": True, "load_verified": True})
+                        "comparable": True, "load_verified": True, "anchor_sha256": anchor_sha256,
+                        "accuracy": {**accuracy, "evidence": [evidence]}})
     atomic_json(directory / "model-history.json", history)
     if not local:
         preview = evaluate_model_loop(context)
@@ -90,102 +105,6 @@ def complete(context, candidate, metric=110, *, local=False, rejected=False):
     return entry
 
 
-def capped_kernel(root, *, rounds=3, seconds=None, goal=1000):
-    import time
-    context = create_kernel(root, initialize=False)
-    grant = context.brief["process"]["round_budget"]
-    grant.update(semantics="cap", assigned_rounds=rounds, attempt_limit=None)
-    now = time.time()
-    context.brief["process"]["budget_control"] = {
-        "version": 2, "plan_id": grant["plan_id"], "allocation_id": grant["allocation_id"],
-        "max_rounds": rounds, "max_s": seconds, "started_epoch": now,
-        "deadline_epoch": now + seconds if seconds is not None else None}
-    context.brief["measurement_protocol"]["judge"]["value"] = goal
-    begin_attempt(context, resume=False)
-    return context
-
-
-def test_cap_stops_at_business_round_limit_and_delivers_after_time_passes(tmp_path):
-    context = capped_kernel(tmp_path, rounds=1)
-    complete(context, "A")
-    verdict = evaluate_model_loop(context)
-    assert verdict["stop_reason"] == "max_rounds"
-    result = result_object(context, status="exhausted", detail="cap", proposals=[], turns_used=999,
-                           runtime="test", budget_exhausted=True)
-    assert result["round_usage"]["shortfall_reason"] == "max_rounds"
-    validate_model_stop(context, result)
-    assert verify_usage(context.brief, context.run_root, result["round_usage"])["completed_rounds"] == 1
-    with pytest.raises(ContractError, match="cannot start"):
-        start_operator(context, "B")
-
-
-def test_cap_allows_goal_early_exit(tmp_path):
-    context = capped_kernel(tmp_path, rounds=3, goal=105)
-    complete(context, "A")
-    assert evaluate_model_loop(context)["stop_reason"] == "goal_reached"
-    result = result_object(context, status="exhausted", detail="goal", proposals=[], turns_used=1,
-                           runtime="test", budget_exhausted=False)
-    assert verify_usage(context.brief, context.run_root, result["round_usage"])["completed_rounds"] == 1
-
-
-def test_time_admission_requires_evidence_and_recent_whole_round_durations(tmp_path):
-    import time
-    from domain_agents.kernel.budget import estimate, apply
-    context = capped_kernel(tmp_path, rounds=None, seconds=1000)
-    assert evaluate_model_loop(context)["action"] == "estimate_required"
-    with pytest.raises(ContractError, match="nonempty"):
-        estimate(context, "A", 20)
-    prediction = estimate(context, "A", 100, evidence=["workflow/profile.log"])
-    assert evaluate_model_loop(context, next_estimate=prediction)["can_start_next_round"] is True
-    assert start_operator(context, "A")["state"] == "running"
-    verdict = {"action": "continue", "stop_reason": None, "directive": "continue"}
-    history = [{"business_round_no": n, "started_epoch": 1000, "ended_epoch": 1500} for n in range(1, 4)]
-    remaining = context.brief["process"]["budget_control"]["deadline_epoch"] - 700
-    decided = apply(context, verdict, history, next_estimate=prediction, now=remaining)
-    assert decided["stop_reason"] == "insufficient_time_for_next_round"
-    assert decided["next_round_estimate"]["required_s"] == 745
-
-
-def test_estimate_insufficient_stops_and_is_independently_verified(tmp_path):
-    from domain_agents.kernel.budget import estimate
-    context = capped_kernel(tmp_path, rounds=3, seconds=200)
-    prediction = estimate(context, "A", 100, evidence=["workflow/profile.log"])
-    assert evaluate_model_loop(context, next_estimate=prediction)["stop_reason"] == "insufficient_time_for_next_round"
-    result = result_object(context, status="exhausted", detail="too short", proposals=[], turns_used=1,
-                           runtime="test", budget_exhausted=False)
-    assert verify_usage(context.brief, context.run_root, result["round_usage"])["completed_rounds"] == 0
-
-
-def test_timeout_during_profiling_allows_summary_without_fabricated_round(tmp_path):
-    context = capped_kernel(tmp_path, seconds=1)
-    (context.evidence / "workflow/candidates.json").unlink()
-    (context.evidence / "workflow/model-history.json").unlink()
-    assert evaluate_model_loop(context)["stop_reason"] == "budget"
-    result = negative_result(context, status="exhausted", detail="time spent profiling", turns_used=1, runtime="test")
-    assert result["round_usage"]["completed_rounds"] == 0
-    assert verify_usage(context.brief, context.run_root, result["round_usage"])["shortfall_reason"] == "time_exhausted"
-    assert context.remaining() >= 120  # Cleanup commands are still usable.
-
-
-def test_interrupted_operator_requires_verified_rollback_and_never_counts(tmp_path):
-    context = capped_kernel(tmp_path)
-    start_operator(context, "A")
-    directory = context.evidence / "workflow"
-    trial = {"candidate_id": "A", "outcome": "no_gain", "artifacts": ["workflow/profile.log"],
-             "integration": {"decision": "rollback", "final_state_verified": True,
-                             "effective_implementation": "wrong", "artifacts": ["workflow/profile.log"]}}
-    atomic_json(directory / "abort.json", trial)
-    with pytest.raises(ContractError, match="verified rollback"):
-        finish_operator(context, "workflow/abort.json", [], aborted=True)
-    trial["integration"]["effective_implementation"] = "v0"
-    atomic_json(directory / "abort.json", trial)
-    finish_operator(context, "workflow/abort.json", [], aborted=True)
-    assert state(context)["completed_rounds"] == 0
-    assert state(context)["active_attempt"] is None
-    assert evaluate_model_loop(context)["action"] == "continue"
-    assert verify_usage(context.brief, context.run_root)["completed_rounds"] == 0
-
-
 def test_three_hotspots_continue_after_goal_and_no_gain(kernel):
     complete(kernel, "A", 110)
     assert state(kernel)["completed_rounds"] == 1
@@ -209,6 +128,44 @@ def test_local_failure_not_a_round_and_correctness_rejection_can_count(kernel):
     complete(kernel, "B", rejected=True)
     assert state(kernel)["completed_rounds"] == 1
     assert state(kernel)["attempts_started"] == 2
+
+
+def test_round_adoption_ignores_legacy_model_accuracy(kernel):
+    complete(kernel, "A", 150, accuracy_rejected=True)
+    verdict = evaluate_model_loop(kernel)
+    assert verdict["best_round"] == 1
+    assert verdict["directive"] == "keep"
+    assert verify_usage(kernel.brief, kernel.run_root)["completed_rounds"] == 1
+
+
+def test_committed_legacy_rollback_does_not_become_incumbent(kernel, monkeypatch):
+    from domain_agents.kernel import model_loop
+
+    original = model_loop._model_verdict
+
+    def old_verdict(context, history, *args):
+        # Reproduce a previously verified, faster candidate rejected by the GPQA gate.
+        observed = [dict(r, precision_pass=False) if r.get("accuracy", {}).get("value") == 40
+                    else r for r in history]
+        return original(context, observed, *args)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(model_loop, "_model_verdict", old_verdict)
+        from domain_agents.kernel import round_budget
+        original_publish = round_budget.publish_attempt
+
+        def publish_without_policy(context, account):
+            for attempt in account["attempts"]:
+                attempt.pop("adoption_policy", None)
+            original_publish(context, account)
+
+        legacy.setattr(round_budget, "publish_attempt", publish_without_policy)
+        complete(kernel, "B", 110, accuracy_rejected=True)
+    assert verify_usage(kernel.brief, kernel.run_root)["completed_rounds"] == 1
+    assert evaluate_model_loop(kernel)["best_round"] == 0
+    complete(kernel, "A", 105, accuracy_rejected=True)
+    assert evaluate_model_loop(kernel)["best_round"] == 2
+    assert verify_usage(kernel.brief, kernel.run_root)["completed_rounds"] == 2
 
 
 def test_duplicate_finish_is_idempotent_and_same_hotspot_cannot_repeat(kernel):
@@ -370,9 +327,6 @@ def test_workflow_verifies_live_and_final_usage_and_rebuilds_cache(kernel):
     ensure_plan(kernel.run_root, {"total_rounds": 3}, builtin_registry())
     # Bind the real Kernel invocation to the workflow's frozen allocation before launch.
     kernel.brief["process"]["round_budget"] = grant(kernel.run_root, "kernel")
-    from tuner.budget import control
-    kernel.brief["process"]["budget_control"] = control(kernel.run_root, "kernel", start=True)
-    kernel.brief["measurement_protocol"]["judge"]["value"] = 1000
     (kernel.workspace / ".kernel-checkpoints/latest.json").unlink()
     (kernel.workspace / ".kernel-local-session.json").unlink()
     atomic_json(kernel.workspace / "handoff_brief.json", kernel.brief)
@@ -380,7 +334,7 @@ def test_workflow_verifies_live_and_final_usage_and_rebuilds_cache(kernel):
     complete(kernel, "A")
     refresh_usage(kernel.run_root, kernel.brief)
     assert summary(kernel.run_root)["domains"]["kernel"]["quota_status"] == "running"
-    (kernel.run_root / "state/budget-usage.json").unlink()
+    (kernel.run_root / "state/round-usage.json").unlink()
     ensure_plan(kernel.run_root, {"total_rounds": 3}, builtin_registry())
     assert summary(kernel.run_root)["completed_rounds"] == 1
     result = result_object(kernel, status="failed", detail="interrupted", proposals=[],
@@ -394,7 +348,7 @@ def test_workflow_verifies_live_and_final_usage_and_rebuilds_cache(kernel):
     _publish(kernel, saved["round"] + 1, saved["decision"], "running operator", saved["evidence"])
     finalize_usage(kernel.run_root, "close_with_error")
     assert summary(kernel.run_root)["completed_rounds"] == 1
-    assert summary(kernel.run_root)["domains"]["kernel"]["completed_rounds"] == 1
+    assert summary(kernel.run_root)["domains"]["kernel"]["shortfall_reason"] == "execution_failed"
 
 
 def test_forged_time_exhaustion_is_rejected(kernel):

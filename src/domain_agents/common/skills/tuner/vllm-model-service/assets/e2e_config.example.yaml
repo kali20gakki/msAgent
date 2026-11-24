@@ -54,6 +54,9 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 #   # AISBench 环境激活命令（AISBench 要求 Python 3.10-3.12，通常独立 conda 环境）；
 #   # 空 = 当前环境。先用 aisbench-model-benchmark/scripts/check_aisbench_env.py 复核通过
 #   env_cmd: "conda activate ais_bench"
+#   gpqa_dataset_dir: /datasets/gpqa  # 新 run 的精度基线；目录含 gpqa_diamond.csv
+#   tester_container_id: "<完整 64 位容器 ID>"  # 在容器内且无法从环境取到完整 ID 时配置
+#   tester_host: "user@tester"  # 在容器外运行时，指向当前 tester 的 SSH 入口
 #   # AISBench 所在的 python 解释器（绝对路径）。留空 = 控制面自动探测：
 #   # 优先 ais_bench 可执行文件的同目录解释器，再退回 PATH 里的 python3/python。
 #   # 仅在自动探测选错时才需显式指定——不要靠调整 PATH 来影响它。

@@ -108,7 +108,7 @@ def add_tuner_parser(subparsers: Any) -> None:
         ),
     )
     run_parser.add_argument(
-        "--dataset", default=None, help="golden 问答数据集路径（精度底座）"
+        "--dataset", default=None, help="旧版 golden 问答集路径；新版基线从 aisbench.gpqa_dataset_dir 读取 GPQA"
     )
     run_parser.add_argument("--npu-devices", default=None, help="覆盖可见卡号")
     run_parser.add_argument("--port", type=int, default=None, help="覆盖服务端口")
@@ -462,6 +462,7 @@ def _build_params(args: argparse.Namespace) -> dict[str, Any]:
         "user_goal": _goal_text(args),
         "config": args.config,
         "custom_dataset_path": args.dataset,
+        "baseline_protocol": "aisbench-subagent/v1",
         "npu_devices": args.npu_devices,
         "port": args.port,
         "max_rounds": args.max_rounds,
@@ -532,6 +533,7 @@ def _expand_intent(intent: dict[str, Any]) -> dict[str, Any]:
         "tpot_limit_ms": goal.get("tpot_limit_ms"),
         "config": intent.get("config", "e2e_config.yaml"),
         "custom_dataset_path": intent.get("custom_dataset_path"),
+        "baseline_protocol": intent.get("baseline_protocol"),
         "npu_devices": intent.get("npu_devices"),
         "port": intent.get("port"),
         "max_rounds": intent.get("max_rounds"),

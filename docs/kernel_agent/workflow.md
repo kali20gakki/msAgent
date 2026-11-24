@@ -6,7 +6,7 @@
 
 模型准备与测量预检 → vllm-model-service 部署 → aisbench-agent 测量建立 original 性能与 GPQA-Diamond 精度自测锚 → profile-agent 采集分析 → 选择热点 → 算子基线、Bound、修改、精度与性能迭代 → 回灌和集成验证 → 模型性能与精度复验 → 保留或回退。继续时在当前调用内重新画像并选择下一热点。单算子停止不代表模型循环完成。
 
-模型区分 original、model_best、candidate，算子区分 baseline、op_best、candidate。保留后累计修改；失败只撤销本轮变化，恢复上一 model_best 的源码和载体并复验。交付包含全部已保留修改，不能只交最后一次 diff。整网精度用 GPQA-Diamond 全量 198 题测量，每次 Q 复验相对自测锚判门（`kernel.accuracy_max_drop_pp`，缺省 3.0 个百分点；截断占比超过 `kernel.accuracy_max_truncated_pct` 的读数锚拒收、候选判失败）；算子全集精度和回灌集成验证仍须留证，健康或冒烟不构成精度证明。
+模型区分 original、model_best、candidate，算子区分 baseline、op_best、candidate。保留后累计修改；失败只撤销本轮变化，恢复上一 model_best 的源码和载体并复验。交付包含全部已保留修改，不能只交最后一次 diff。Kernel 在 Q 只复验整网性能；算子全集精度和回灌集成验证仍须留证。编排层在原始服务上建立全量 GPQA-Diamond 精度基线。
 
 ## 操作技能与资源归属
 

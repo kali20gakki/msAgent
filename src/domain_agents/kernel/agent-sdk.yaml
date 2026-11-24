@@ -34,7 +34,7 @@ roles:
     skills:
     # 流程由 agent.md 主持；按职责显式选择操作技能。
     # 模型部署/释放走共享 model_service（vllm-model-service）；整网性能与
-    # 整网精度（GPQA-Diamond）委托 aisbench-agent 原生子代理，只派 eval_only
+    # Kernel only delegates end-to-end performance; the orchestrator owns GPQA.
     # （deploy-eval-v2 的部署/释放能力本次不接入）。
     # 整网 profiling 采集分析委托 profile-agent 原生子代理（见 subagents）。
     - tuner:vllm-model-service

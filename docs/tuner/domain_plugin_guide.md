@@ -63,3 +63,9 @@ kernel 进程在工作区另写两份状态件：`kernel_exit.json`（每次尝�
 - `tests/tuner/test_domain_reference_plugin.py`：参考桩的真实子进程接入测试；`test_domain_handoff.py` 和 `test_domain_wiring.py` 检查字段验收及调起、回账接线。
 
 接入新 agent 时至少检查：登记表装配、参数占位符替换、任务书路径与租借凭证、正负结果验收、进程超时及收割、同槽位重调的调用次数。通过本地测试并不等于 115 环境的真机验证；装机、核对版本、发车要分开，运行中的 run 不装机。
+
+## 后置验证开关
+
+编排器只读取登记了 `agent-sdk.yaml` 和角色 ID 的域代理（当前为 Kernel、OptiX）。在相应角色下设置 `post_run_accuracy_test` 或 `post_run_performance_test`，两项都是布尔值，缺省关闭。Serving stub 不读取 SDK 配置。开关在每次发车时冻结；恢复不重读开关。开启后，子进程退出并清场才进入独立 SDK 会话，两项全开时先精度、后性能。当前入口只记占位结果，不运行压测、不更改调优交付或配额。
+
+新 run 的原始服务基线使用 AISBench，先测一次稳态性能，再测一次全量 GPQA-Diamond。设置 `aisbench.gpqa_dataset_dir` 为 tester 可读且包含 `gpqa_diamond.csv` 的目录；若 tester 在容器内且环境未给完整容器 ID，设置 `aisbench.tester_container_id`；在容器外运行时，用 `aisbench.tester_host` 指定可访问当前 tester 的 SSH 目标。稳态结果未通过证据校验时停在基线，不回退到 total。旧 run 沿用原基线协议。

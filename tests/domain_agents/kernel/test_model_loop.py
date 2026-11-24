@@ -275,52 +275,13 @@ class ModelLoopTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "cannot coexist"):
             load_config(self.context)
 
-    def test_accuracy_gate_boundary_keeps_at_threshold_and_rolls_back_beyond(self):
-        # 双向对照：下降恰为阈值（3.0pp）保留；超阈值即便吞吐超噪声也按精度失败回退。
-        self.record(103, accuracy=57.0)
+    def test_network_accuracy_is_optional_but_operator_precision_still_gates(self):
+        self.record(103, accuracy=0, validity="UNVERIFIED", truncated=198)
+        self.history[0].pop("accuracy")
         self.save()
         verdict = evaluate_model_loop(self.context)
         self.assertEqual(verdict["directive"], "keep")
-        self.assertEqual(verdict["best_round"], 1)
-        self.assertEqual(verdict["accuracy_gate"]["rounds"][0]["pass"], True)
-        self.assertAlmostEqual(verdict["accuracy_gate"]["rounds"][0]["drop_pp"], 3.0)
-        self.history[0]["accuracy"]["value"] = 56.5
-        self.save()
-        verdict = evaluate_model_loop(self.context)
-        self.assertEqual(verdict["directive"], "rollback")
-        self.assertEqual(verdict["best_round"], 0)
-        self.assertEqual(verdict["accuracy_gate"]["rounds"][0]["pass"], False)
-        self.assertEqual(verdict["consecutive_no_gain"], 1)
-
-    def test_unverified_candidate_accuracy_fails_the_gate(self):
-        self.record(110, accuracy=60.0, validity="UNVERIFIED")
-        self.save()
-        verdict = evaluate_model_loop(self.context)
-        self.assertEqual(verdict["directive"], "rollback")
-        self.assertNotEqual(verdict["stop_reason"], "goal_reached")
-
-    def test_accuracy_threshold_is_configurable_and_validated(self):
-        self.configure({"accuracy_max_drop_pp": 5})
-        self.record(103, accuracy=56.0)
-        self.save()
-        self.assertEqual(evaluate_model_loop(self.context)["directive"], "keep")
-        self.configure({"accuracy_max_drop_pp": 0})
-        self.assertEqual(evaluate_model_loop(self.context)["directive"], "rollback")
-        for value in (-1, None, "3", True):
-            with self.subTest(value=value):
-                self.configure({"accuracy_max_drop_pp": value})
-                with self.assertRaises(ContractError):
-                    load_config(self.context)
-        self.configure({})
-        self.assertEqual(load_config(self.context)["options"]["accuracy_max_drop_pp"], 3.0)
-
-    def test_passing_precision_record_requires_whole_network_accuracy(self):
-        self.record(103)
-        del self.history[0]["accuracy"]
-        self.save()
-        with self.assertRaisesRegex(ContractError, "accuracy"):
-            evaluate_model_loop(self.context)
-        # 算子/集成精度已失败的轮不必再测整网精度（不部署 candidate）。
+        self.assertNotIn("accuracy_gate", verdict)
         self.history[0]["precision_pass"] = False
         self.save()
         self.assertEqual(evaluate_model_loop(self.context)["directive"], "rollback")
@@ -332,8 +293,9 @@ class ModelLoopTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "anchor"):
             evaluate_model_loop(self.context)
         self.write_anchor(validity="UNVERIFIED")
-        with self.assertRaisesRegex(ContractError, "VERIFIED"):
-            evaluate_model_loop(self.context)
+        self.history[0]["anchor_sha256"] = self.anchor_sha256()
+        self.save()
+        self.assertNotIn("accuracy_gate", evaluate_model_loop(self.context))
         self.write_anchor(metrics={"request_throughput": 3.2})
         with self.assertRaisesRegex(ContractError, "judge metric"):
             evaluate_model_loop(self.context)
@@ -342,55 +304,6 @@ class ModelLoopTests(unittest.TestCase):
         self.history = []
         self.save()
         self.assertEqual(evaluate_model_loop(self.context)["action"], "continue")
-
-    def test_truncated_anchor_is_rejected_and_threshold_is_inclusive(self):
-        # 真机 Qwen3-0.6B GPQA 实例：max_out_len=512 时 194/198 截断在思考中途，读数为随机水平。
-        self.record(103)
-        self.save()
-        self.write_anchor(truncated=194, max_out_len=512)
-        with self.assertRaisesRegex(ContractError, "truncated"):
-            evaluate_model_loop(self.context)
-        # 双向对照：恰为阈值（缺省 5%）可作锚，超出一个样本即拒收。
-        limit = 198 * 5 // 100  # 9 个样本＝4.55% ≤ 5%
-        self.write_anchor(truncated=limit)
-        self.history[0]["anchor_sha256"] = self.anchor_sha256()
-        self.save()
-        self.assertEqual(evaluate_model_loop(self.context)["directive"], "keep")
-        self.configure({"accuracy_max_truncated_pct": 4})
-        with self.assertRaisesRegex(ContractError, "truncated"):
-            evaluate_model_loop(self.context)
-
-    def test_truncated_candidate_fails_the_gate_instead_of_blocking(self):
-        # 候选输出失控写满长度是劣化症状：按精度失败回退，不拒收（拒收会让这类失败无法记账）。
-        self.record(110, truncated=50)
-        self.save()
-        verdict = evaluate_model_loop(self.context)
-        self.assertEqual(verdict["directive"], "rollback")
-        self.assertEqual(verdict["accuracy_gate"]["rounds"][0]["pass"], False)
-        self.assertAlmostEqual(verdict["accuracy_gate"]["rounds"][0]["truncated_pct"], 50 / 198 * 100)
-        self.assertNotEqual(verdict["stop_reason"], "goal_reached")
-        self.history[0]["accuracy"]["truncated_samples"] = 0
-        self.save()
-        self.assertEqual(evaluate_model_loop(self.context)["accuracy_gate"]["rounds"][0]["pass"], True)
-
-    def test_accuracy_requires_matching_max_out_len_and_valid_truncation_count(self):
-        self.record(103, max_out_len=1024)
-        self.save()
-        with self.assertRaisesRegex(ContractError, "max_out_len"):
-            evaluate_model_loop(self.context)
-        for field, value in (("max_out_len", None), ("max_out_len", 0), ("truncated_samples", None),
-                             ("truncated_samples", -1), ("truncated_samples", 199), ("truncated_samples", 1.0)):
-            with self.subTest(**{field: value}):
-                self.history[0]["accuracy"].update(max_out_len=3072, truncated_samples=0)
-                self.history[0]["accuracy"][field] = value
-                self.save()
-                with self.assertRaisesRegex(ContractError, field):
-                    evaluate_model_loop(self.context)
-        for value in (-1, 101, None, "5"):
-            with self.subTest(accuracy_max_truncated_pct=value):
-                self.configure({"accuracy_max_truncated_pct": value})
-                with self.assertRaises(ContractError):
-                    load_config(self.context)
 
     def test_anchor_replaces_spine_baseline_and_rescales_judge(self):
         # 自测锚 200（脊柱基线 100、judge 105）：目标等比换算为 210，收益相对锚计算。
@@ -413,15 +326,12 @@ class ModelLoopTests(unittest.TestCase):
         self.assertEqual(evaluate_model_loop(self.context)["stop_reason"], "goal_reached")
         validate_model_stop(self.context, self.output())
 
-    def test_changed_anchor_or_accuracy_evidence_invalidates_stop(self):
+    def test_changed_anchor_invalidates_stop_but_legacy_accuracy_evidence_does_not(self):
         self.record(106)
         self.save()
         self.assertEqual(evaluate_model_loop(self.context)["stop_reason"], "goal_reached")
         validate_model_stop(self.context, self.output())
         (self.directory / "acc-1.json").write_text('{"accuracy": "edited"}', encoding="utf-8")
-        with self.assertRaisesRegex(ContractError, "stale"):
-            validate_model_stop(self.context, self.output())
-        evaluate_model_loop(self.context)
         validate_model_stop(self.context, self.output())
         # 就地重建锚：既有记录绑定的是旧锚，判定与交卷核验都拒绝（不止于 receipt 过期）。
         self.write_anchor(accuracy=61.0)
@@ -444,28 +354,6 @@ class ModelLoopTests(unittest.TestCase):
         self.history[0].update(anchor_sha256=self.anchor_sha256(), precision_pass=False)
         self.save()
         self.assertEqual(evaluate_model_loop(self.context)["directive"], "rollback")
-
-    def test_accuracy_gate_tolerates_float_error_and_requires_matching_sample_count(self):
-        # 64.4 与 61.4 落在不同二进制阶，舍入误差不抵消：差值比 3.0 大一个 ulp，
-        # 恰在阈值上的下降仍应通过。
-        self.write_anchor(accuracy=64.4)
-        self.record(103, accuracy=61.4)
-        self.save()
-        verdict = evaluate_model_loop(self.context)
-        self.assertTrue(64.4 - 61.4 > 3.0)
-        self.assertEqual(verdict["accuracy_gate"]["rounds"][0]["pass"], True)
-        self.assertEqual(verdict["directive"], "keep")
-        # 子集或不同样本数的读数不可比：拒绝判定而不是计入精度门。
-        self.history[0]["accuracy"]["num_samples"] = 100
-        self.save()
-        with self.assertRaisesRegex(ContractError, "not comparable"):
-            evaluate_model_loop(self.context)
-        for value in (None, 0, 198.0, True):
-            with self.subTest(num_samples=value):
-                self.history[0]["accuracy"]["num_samples"] = value
-                self.save()
-                with self.assertRaisesRegex(ContractError, "num_samples"):
-                    evaluate_model_loop(self.context)
 
     def test_bad_kernel_config_is_rejected(self):
         for options in ({"max_rounds": True}, {"no_gain_rounds": 0}, {"cann_auto_clone": "false"},
