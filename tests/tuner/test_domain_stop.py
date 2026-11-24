@@ -217,3 +217,44 @@ def test_cli_stop_dead_holder_sweeps_and_reports_child_exits(tmp_path, capsys):
     payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert payload["terminated"] is True
     assert [r["state"] for r in payload["child_exits"]] == ["already_dead"]
+
+
+# ---------------------------------------------------------------- 步 3：孤儿服与宽限缺省
+
+
+def test_cli_stop_dead_holder_stops_orphan_service(tmp_path, capsys):
+    """修 2b：编排器已死而 serve.pid 还活＝占卡占端口的孤儿，stop 照停释放。
+    keep_service_on_stop 不豁免 CLI 侧孤儿服停（停泊排查口径 vs 人明确说拆）。"""
+    from tuner import cli
+    from tuner.resources.service import ServiceManager
+
+    run_dir = tmp_path / "tuner-demo"
+    manager = ServiceManager(run_dir)
+    manager.start(
+        [sys.executable, "-c", "import time; time.sleep(30)"], port=18987
+    )
+    assert manager.is_running()
+    try:
+        coordinator = make_coordinator(tmp_path)
+        coordinator.close()
+
+        args = argparse.Namespace(run_dir=str(run_dir), as_json=True, grace=5.0)
+        rc = cli._stop(args)  # noqa: SLF001
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert payload["terminated"] is True
+        assert payload["service_stopped"] is True
+        assert not manager.is_running(), "孤儿服须被停（卡与端口释放）"
+    finally:
+        if manager.is_running():
+            manager.stop()
+
+
+def test_stop_grace_default_covers_shutdown_budget():
+    """--grace 缺省 40s：落账（亚秒）＋收队（5s）＋停服梯（30s）的预算上界
+    ——TERM 第一击即时送达，本参数只决定等多久才 SIGKILL（v2 §6）。"""
+    from tuner.bootstrap.legacy import create_legacy_parser
+
+    parser = create_legacy_parser()
+    args = parser.parse_args(["tuner", "stop", "/tmp/r"])
+    assert args.grace == 40.0

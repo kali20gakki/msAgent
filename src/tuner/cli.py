@@ -317,9 +317,11 @@ def add_tuner_parser(subparsers: Any) -> None:
     stop_parser.add_argument(
         "--grace",
         type=float,
-        default=10.0,
-        help="POSIX 上 SIGTERM 后等进程退出的宽限秒数（超时 SIGKILL）；"
-        "Windows 对非子进程没有温和信号，直接终止",
+        default=40.0,
+        help="POSIX 上 SIGTERM 后等编排器收口完成的宽限秒数（超时 SIGKILL）。"
+        "缺省 40s＝落账＋收队 5s＋停服梯 30s 的停机预算上界——TERM 第一击"
+        "即时送达、本参数只决定等多久才强杀；要快可显式传小值"
+        "（Windows 对非子进程没有温和信号，直接终止）",
     )
     stop_parser.add_argument(
         "--json", action="store_true", dest="as_json", help="以 JSON 输出"
@@ -914,11 +916,24 @@ def _stop(args: argparse.Namespace) -> int:
         # 收队宽限固定 5s（缺省即如此）——args.grace 只约束编排器本体退出，
         # 与收队时长解耦（v2 §6）。
         reports = stop_spawned_children(run_dir, source="tuner stop dead-holder")
-        if reports:
+        # 修 2b：孤儿服停——编排器在世时轮不到这里（它自己收口停服）；
+        # 编排器已死而 serve.pid 还活着＝占着卡与端口的孤儿，照停释放。
+        # keep_service_on_stop 不豁免这里：该旗的口径是「停泊后连着服务
+        # 排查」，tuner stop 是人明确说拆（v2 §7 与协调器侧同一条决策）。
+        service_stopped = _stop_orphan_service(run_dir)
+        if reports or service_stopped:
             if args.as_json:
-                print(json.dumps({"terminated": True, "child_exits": reports}, ensure_ascii=False))
+                payload: dict[str, Any] = {"terminated": True}
+                if reports:
+                    payload["child_exits"] = reports
+                if service_stopped:
+                    payload["service_stopped"] = True
+                print(json.dumps(payload, ensure_ascii=False))
             else:
-                console.print_success("已停止该 run 遗留的域/kernel 插件进程")
+                console.print_success(
+                    "已停止该 run 遗留的域/kernel 插件进程"
+                    + ("与孤儿服务" if service_stopped else "")
+                )
             return 0
         reason = run.get("stop_reason") or "无停止记录"
         if args.as_json:
@@ -963,6 +978,26 @@ def _stop(args: argparse.Namespace) -> int:
         f"续跑：python src/run.py tuner resume {run_dir}"
     )
     return 0
+
+
+def _stop_orphan_service(run_dir: Path) -> bool:
+    """死 holder 的孤儿服停（修 2b，v2 §7）。出：是否停了（False＝无孤儿）。
+
+    编排器在世时轮不到这里（它的 stopped 收口自己停服）；编排器已死而
+    ``baseline/serve.pid`` 还活着＝占着共享集群卡与端口的孤儿，走
+    ``ServiceManager.stop`` 停服梯（组 TERM→30s→KILL）释放。幂等：没有
+    pid 账／进程已死返回 False。``keep_service_on_stop`` 不豁免这里——
+    该旗的口径是「停泊后连着服务排查」，``tuner stop`` 是人明确说拆。
+    """
+    from tuner.resources.service import ServiceManager
+
+    try:
+        manager = ServiceManager(run_dir)
+        if not manager.is_running():
+            return False
+        return bool(manager.stop())
+    except OSError:
+        return False
 
 
 def _read_run(run_dir: Path) -> dict[str, Any] | None:
