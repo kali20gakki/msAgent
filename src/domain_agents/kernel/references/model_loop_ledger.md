@@ -35,4 +35,3 @@
 
 允许的 outcome：`gain`、`no_gain`、`precision_failed`、`execution_failed`。
 测试失败允许换热点，不要求为精度失败的候选运行整网性能。
-
