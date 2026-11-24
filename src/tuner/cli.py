@@ -35,6 +35,7 @@ STOP_REASON_TEXT = {
     "tick_limit": "已达 tick 上限",
     "paused": "已暂停（收到暂停请求，在 tick 边界停泊）",
     "crashed": "已崩溃收口（tick 循环未捕获异常；服务已停、卡与端口已释放）",
+    "stopped": "人工硬停（SIGTERM/SIGINT 落账收口；子进程已收队、服务已停、租约已放）",
 }
 
 
