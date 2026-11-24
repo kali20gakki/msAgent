@@ -4,6 +4,10 @@
 
 PD 寻优由 OptiX 原生 Skill 完成：生成候选、执行、分析、独立复测及导出均按 `references/pd.md` 进行。将返回的 `tuner_pythonpath` 加入 `PYTHONPATH`，每轮使用 `"$OPTIX_PYTHON" -m domain_agents.optix.pd_round --brief <brief> --run-dir <run-dir> --round N`；该入口调用 OptiX 原生 `run_pd_round.py` 并校验 Tuner 的资源租约。按 Skill 指定 `--purpose`，不得绕过租约或改变冻结 benchmark。
 
+端口授权：以 brief.resource_grant.port_policy 为准。`all` 表示在本次授权主机/容器和租期内，可动态规划使用任意有效端口（1–65535）；service_ports 记录基线端口，不是候选的端口白名单。prepare 返回的 rpc_port 可用于基础 PD 配置，后续候选可按 OptiX 原生规划调整端口。每次起服前守卫检查实际端口是否冲突、是否被占用；遇占用应重新规划候选，不能终止其他任务或清理非本次启动的进程。不得修改冻结基线来追随候选端口。`listed` 或字段缺省时沿用严格白名单，协调器和 RPC 连续块必须预留，prepare 报缺项时明确交付 needs_input。
+
+PD KV 传输使用冻结基线的 P/D `--kv-transfer-config` 中一致的 kv_connector；守卫在调用原生 OptiX 时设置 PD_KV_CONNECTOR 并在返回后恢复。不得凭模板默认值切换传输机制；两侧缺配置或不一致应报告配置问题，不能猜测。
+
 完成 OptiX 导出和独立复测后，使用 `"$OPTIX_PYTHON" -m domain_agents.optix.pd_delivery --brief <brief> --run-dir <run-dir>` 生成 Tuner 提案，只交 P/D 参数差异、实测收益及证据引用。按 brief 将路径写入 result；Tuner 是否采纳另行决定。缺少事实或证据时报 needs_input，候选耗尽时报 exhausted。交卷前确保 OptiX 已确认资源清理。
 
 下面通用单机流程仅在 prepare 未返回 PD 模式时执行。

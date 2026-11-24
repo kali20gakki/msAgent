@@ -10,7 +10,7 @@ from pathlib import Path
 
 from domain_agents.optix.pd_baseline import load_pd_baseline
 from domain_agents.optix.benchmark_spec import install_named_configs
-from domain_agents.optix.pd_resources import pd_nodes_from_plan
+from domain_agents.optix.pd_resources import assign_pd_rpc_ports, pd_nodes_from_plan
 
 
 def check_optix_environment():
@@ -48,7 +48,7 @@ def prepare_inputs(brief):
     """Provide explicit inputs without treating them as a runnable PD config."""
     check_optix_environment()
     deployment = load_pd_baseline(brief)
-    nodes = pd_nodes_from_plan(deployment, brief["resource_grant"])
+    nodes = assign_pd_rpc_ports(pd_nodes_from_plan(deployment, brief["resource_grant"]), brief["resource_grant"])
     benchmark = prepare_benchmark(brief)
     protocol = brief["measurement_protocol"]["bench_protocol"]
     spec = json.loads(Path(protocol["spec_file"]["path"]).read_text(encoding="utf-8"))

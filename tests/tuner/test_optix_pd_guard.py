@@ -7,6 +7,7 @@ from domain_agents.optix import pd_guard
 
 
 def test_guard_checks_actual_simulator_before_return_and_restores(monkeypatch):
+    monkeypatch.setattr(pd_guard, "baseline_connector", lambda _: "MooncakeConnectorV1")
     adapter = ModuleType("optix.optimizer.pd_adapter")
 
     def original(simulator):
@@ -32,6 +33,7 @@ def test_guard_checks_actual_simulator_before_return_and_restores(monkeypatch):
 
 
 def test_guard_failure_prevents_placement_return(monkeypatch):
+    monkeypatch.setattr(pd_guard, "baseline_connector", lambda _: "MooncakeConnectorV1")
     adapter = ModuleType("optix.optimizer.pd_adapter")
 
     def original(simulator):

@@ -713,6 +713,9 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     }
     if sources.entry is not None:
         brief["entry"] = sources.entry
+    if slot == "hyperparam":
+        # service_ports records baseline endpoints, not a dynamic search allowlist.
+        brief["resource_grant"]["port_policy"] = "all"
     from tuner.round_budget import grant
     allocation = grant(run_dir, slot)
     if allocation is not None:

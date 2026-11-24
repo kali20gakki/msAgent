@@ -78,9 +78,9 @@ def build_proposal(brief: dict[str, Any], run_dir: Path) -> dict[str, Any]:
         flag = mapping.get(item, item)
         if flag not in baseline or flag not in flags or str(baseline[flag]) != str(flags[flag]):
             raise ValueError(f"cannot verify forbidden change: {item}")
-    hosts = brief["resource_grant"]["service_ports"]
-    allowed_ports = {str(port) for ports in hosts.values() for port in ports}
-    if str(flags.get("port")) not in allowed_ports:
+    from domain_agents.optix.pd_resources import port_allowed
+    grant = brief["resource_grant"]
+    if not any(port_allowed(grant, host, int(flags.get("port", 0))) for host in grant["service_ports"]):
         raise ValueError("exported port not in resource grant")
     inherited_env = dict(brief["baseline_reference"]["launch"].get("env") or {})
     inherited_env.update(cmd.get("env") or {})

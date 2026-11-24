@@ -17,6 +17,7 @@ def test_prepared_inputs_preserve_frozen_workload_and_constraints(tmp_path, monk
     }
     monkeypatch.setattr(pd_inputs, "load_pd_baseline", lambda _: {"mechanism": "pd_disaggregated"})
     monkeypatch.setattr(pd_inputs, "check_optix_environment", lambda: None)
+    monkeypatch.setattr(pd_inputs, "assign_pd_rpc_ports", lambda nodes, grant: nodes)
     monkeypatch.setattr(pd_inputs, "pd_nodes_from_plan", lambda *_: [{"role": "prefill"}])
     monkeypatch.setattr(pd_inputs, "prepare_benchmark", lambda _: {"models": "frozen"})
     result = pd_inputs.prepare_inputs(brief)

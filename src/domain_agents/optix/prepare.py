@@ -75,9 +75,8 @@ def prepare(brief_path: Path) -> dict[str, Any]:
     if argv[2] != model:
         raise ValueError("model path differs from launch")
     host, port = flags.get("host"), flags.get("port")
-    if not isinstance(host, str) or str(port) not in {
-        str(x) for x in brief["resource_grant"]["service_ports"].get(nodes[0]["host"], [])
-    }:
+    from domain_agents.optix.pd_resources import port_allowed
+    if not isinstance(host, str) or not port_allowed(brief["resource_grant"], nodes[0]["host"], int(port)):
         raise ValueError("service host or leased port is missing")
     try:
         tp = int(flags["tensor-parallel-size"])
