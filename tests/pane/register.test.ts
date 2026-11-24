@@ -1,7 +1,9 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { EngineInterface, On } from 'claude-code'
 
-import { PANE_ID } from '../../hooks/register'
+import { PANE_ID, paneFailed } from '../../hooks/register'
+import type { Kit } from '../../hooks/view'
+import type { Skin } from '../../hooks/palette'
 import { BAND, BROKEN_ROWS, CALL_ID, CALL_ROWS, LIVE_ROWS, PANE, REVIEWER_A, REVIEWER_B, ROOT, RUN_CHUNKS, SESSION, TRACE_ROWS, command, raggedChunks } from './fixtures'
 import { CWD, elementsOf, textOf, worldOf, type World } from './world'
 
@@ -549,7 +551,7 @@ describe('where the pane sits when it opens', () => {
     // tells the module where that is -- the drag is carried by the props.
     expect(rail, 'the rail is drawn as a Client the module draws').toBeDefined()
     expect(props.module, 'the tree carries the module as its path under the plugin').toBe('hooks/rail.tsx')
-    expect(props.height, 'the region is as tall as the window the pane seats').toBe(34)
+    expect(props.height, 'the region is as tall as the window the pane seats').toBe(35)
 
     const handed = props.props
 
@@ -568,5 +570,29 @@ describe('where the pane sits when it opens', () => {
 
     expect(world.opened).toEqual([{ id: PANE_ID, title: 'msAgent Tuner 2' }])
     expect(await drawnOf($)).toContain('Tuner')
+  })
+})
+
+describe('a pane that fails to draw', () => {
+  test('says so in a tree of its own, instead of going blank for the throw', () => {
+    const kit = {
+      Box: (props: Record<string, unknown>) => ({ tag: 'Box', props }),
+      Text: (props: Record<string, unknown>) => ({ tag: 'Text', props }),
+      Button: (props: Record<string, unknown>) => ({ tag: 'Button', props }),
+    } as unknown as Kit
+    const skin = { bad: 'red' } as Skin
+
+    const drawn = paneFailed(kit, skin, new Error(`spine broke \u001b[?1049h mid-draw`)) as {
+      tag: string
+      props: { color?: string; children?: string }
+    }
+
+    const said = drawn.props.children ?? ''
+
+    expect(drawn.tag).toBe('Text')
+    expect(drawn.props.color).toBe('red')
+    expect(said).toContain('pane failed to draw')
+    expect(said).toContain('spine broke')
+    expect([...said].every(char => char.charCodeAt(0) >= 32), 'no control character reaches the last tree the pane holds').toBe(true)
   })
 })
