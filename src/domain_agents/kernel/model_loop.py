@@ -206,7 +206,48 @@ def _verdict(context, history, remaining, budget_exhausted, config, fingerprints
                   else None)
         if reason:
             verdict.update(action="stop", directive="restore_best", stop_reason=reason)
+    # An incomplete search is not exhausted, but a documented lack of executable
+    # work must not force an agent to idle until the wall-clock lease expires.
+    handoff_path = _directory(context) / "blocked-handoff.json"
+    if verdict["action"] == "continue" and handoff_path.exists():
+        ledger = read_json(_directory(context) / "candidates.json")
+        handoff = read_json(handoff_path)
+        if handoff.get("ledger_sha256") != digest(ledger):
+            raise ContractError("blocked handoff is stale; re-evaluate the current candidate ledger")
+        _evidence(context, handoff.get("evidence"), fingerprints)
+        if not attempts or handoff.get("attempts_sha256") != _attempts_digest(context):
+            raise ContractError("blocked handoff requires completed operator work and current attempts")
+        for candidate in ledger["candidates"]:
+            if candidate["status"] == "pending":
+                raise ContractError("blocked handoff cannot skip a pending operator candidate")
+            if candidate["status"] in {"blocked", "unavailable_source"}:
+                _evidence(context, candidate.get("evidence"), fingerprints)
+        verdict.update(action="stop", directive="restore_best", stop_reason="blocked_candidates",
+                       search_complete=False, limitation=handoff["reason"])
     return verdict
+
+
+def request_handoff(context, reason, evidence):
+    """Request an audited partial handoff; never shorten clocks or invent exhaustion."""
+    if context.brief["process"].get("round_budget"):
+        raise ContractError("frozen round allocation cannot be bypassed; report a real blocker as needs_input")
+    _text(reason, "handoff reason")
+    ledger, _, _, _ = _inputs(context)
+    fingerprints = {}
+    _evidence(context, evidence, fingerprints)
+    account_path = _directory(context) / "operator-attempts.json"
+    account = read_json(account_path) if account_path.exists() else {"attempts": []}
+    if not account.get("attempts") or any(a.get("state") != "completed" for a in account["attempts"]):
+        raise ContractError("blocked handoff requires at least one completed operator attempt")
+    if any(c["status"] == "pending" for c in ledger["candidates"]):
+        raise ContractError("pending candidates must be executed, not skipped for an estimated budget")
+    for candidate in ledger["candidates"]:
+        if candidate["status"] in {"blocked", "unavailable_source"}:
+            _evidence(context, candidate.get("evidence"), fingerprints)
+    atomic_json(_directory(context) / "blocked-handoff.json", {
+        "reason": reason, "evidence": evidence, "ledger_sha256": digest(ledger),
+        "attempts_sha256": _attempts_digest(context)})
+    return evaluate_model_loop(context)
 
 
 def start_operator(context, candidate_id):
@@ -363,6 +404,8 @@ def validate_model_stop(context, result):
             raise ContractError("model loop stop verdict does not match replay")
         if verdict.get("action") != "stop":
             raise ContractError("model loop requires continue: execute directive and return to E/G")
+        if verdict.get("stop_reason") == "blocked_candidates" and result.get("status") in {"completed", "exhausted"}:
+            raise ContractError("blocked handoff is partial or needs_input, never completed/full search")
         if context.brief["process"].get("round_budget") and reported["quota_status"] != "fulfilled":
             reason = {"budget": "time_exhausted"}.get(verdict["stop_reason"], verdict["stop_reason"])
             if reported["shortfall_reason"] != reason:

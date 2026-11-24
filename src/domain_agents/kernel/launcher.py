@@ -86,6 +86,10 @@ async def _run_model_loop(sdk, context, brief_path, run_dir, prompt, progress_st
                 f"已拒结果保存在 {rejected}。原检查点和实验文件保留；共享 turns 已用 {used}/{maximum}。"
                 "不要重复写最终结果。读取候选账和当前模型态，补全 profiling/排除证据，"
                 "执行 workflow-evaluate。continue 时执行 directive 后回 E/G 优化下一热点；"
+                "未启用 process.round_budget 且已有实际算子任务、没有 pending 候选、剩余工作有真实阻塞证据时，使用 "
+                "workflow-handoff --reason <具体阻塞> --evidence <证据> 申请 partial/needs_input 交接。"
+                "启用冻结轮次额度时，真实阻塞按轮次契约交 needs_input 和实际已完成轮数。"
+                "时间预算是上限，不得 sleep 或空轮询等待到期，也不得伪造预算耗尽。"
                 "stop 时恢复并复验最终 best、清场后再交付；真实缺料或故障如实报告。"
             )
             continue
@@ -235,6 +239,9 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
         review_result = await review(context, result.data, check)
         if not isinstance(review_result, dict) or review_result.get("verdict") != "approve":
             raise ContractError(f"independent review did not approve delivery: {review_result}")
+        # Cleanup has stopped owned services; publish only independently approved best.
+        from .runtime_install import install_best
+        install_best(context, result.data)
     # Actual final usage is unavailable to a model before its own final reply.
     # Keep the model/file mirror immutable and record host accounting separately.
     atomic_json(context.evidence / "invocation_receipt.json", {

@@ -121,3 +121,24 @@ kernel:
 这是运行时一致性与证据完整性约束，不能自动证明报告内容真实、未发现的热点
 不存在，或估算正确；需要 profiling/测试记录审阅。配对基线与冻结基线的漂移
 处理另行改进，本次不改变共享收益评估算法。不会自动部署到服务器或重启实验。
+
+
+## Blocked handoff and runtime promotion
+
+Without a frozen workflow round quota, `workflow-handoff --reason ... --evidence ...`
+ends an incomplete search without waiting for its deadline. It requires completed
+operator work, no pending candidate, and evidence for every blocked/source-missing
+candidate. Ledger/account hashes bind the decision; subsequent changes invalidate
+it. Deliver partial with a retained proposal, or needs_input without one; never
+claim full completion or exhaustion. Frozen quotas retain their existing verified
+shortfall protocol: report a genuine blocker as needs_input rather than bypassing
+allocation accounting. Budget is a ceiling, never a required wait duration.
+
+Before isolated edits, `runtime-capture --file vllm_ascend/...py` captures the
+default installed source on every granted model-service target. After cleanup and
+independent approval, the launcher promotes the delivered cumulative best to those
+original paths. All targets pass fingerprint and syntax checks before any install;
+backups, atomic per-file writes, final hashes and compensating rollback are recorded
+in workflow/runtime-install.json. Concurrent edits are rejected. Only existing
+Python sources under the default vllm_ascend import are supported; ambiguous
+PYTHONPATH deployments and binary artifacts need explicit integration.
