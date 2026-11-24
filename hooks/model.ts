@@ -1557,23 +1557,6 @@ export function agentOfPhase(state: PaneState): AgentView | null {
 }
 
 /**
- * Every agent whose own work the frozen head keeps a reading of: the phase's
- * domain agent while its phase runs, and each other agent that is working
- * now -- a subagent the domain agent delegated to (profile-agent under the
- * kernel), or another root still running. A finished agent's account lives in
- * the tree below; the head is for the work in flight, so its row falls away
- * the moment its report is back.
- */
-export function stageAgentsOf(state: PaneState): AgentView[] {
-  const phaseAgent = agentOfPhase(state)
-  const others = treeOf(state)
-    .filter(row => row.agent !== phaseAgent && row.agent.status === '')
-    .map(row => row.agent)
-
-  return phaseAgent === null ? others : [phaseAgent, ...others]
-}
-
-/**
  * The stages one agent's work walks, and how the pane reads where it stands.
  *
  * Two readings, by what the machine can say. The kernel role has a structured
@@ -1585,39 +1568,16 @@ export function stageAgentsOf(state: PaneState): AgentView[] {
  * word; the live tail beside the breadcrumb always shows what the agent is
  * actually running now.
  *
- * The words are each agent's own, because the walks differ: the profile-agent
- * subagent walks `理解目标 → 采集并验证 → 分析证据`; every other agent --
- * the domain chain's own roles, OptiX under hyperparam among them -- walks the
- * domain contract's arc `预检 → 准备 → 实测 → 交卷` (validate-input, prepare,
- * test, pack/deliver), which is how a role the pane has not met yet is read.
- * The kernel's walk words come from its account, not from here.
+ * Those agents walk one arc, the domain contract's -- `预检 → 准备 → 实测 →
+ * 交卷` (validate-input, prepare, test, pack/deliver) -- because that is the
+ * brief every domain role is handed. The kernel's walk words come from its
+ * account, not from here.
  */
 export type StageBook = {
   /** The words of the walk, in the order the work walks them. */
   words: readonly string[]
   /** Which stage one call speaks for, or -1 when it speaks for none. */
   classify: (call: ToolCall) => number
-}
-
-/** The profile-agent subagent's own walk: 理解目标 → 采集并验证 → 分析证据. */
-const PROFILE_AGENT_BOOK: StageBook = {
-  words: ['理解', '采集', '分析'],
-  classify: (call) => {
-    const said = `${call.name} ${call.arg} ${call.detail}`
-
-    // 分析：解析产物与查询。判在采集之前——msprof-analyze 的名字里也
-    // 带着 msprof。
-    if (/analy[sz]|execute_sql|\bsql\b|\.csv|\.db\b|pandas|hotspot|attribution/.test(said)) {
-      return 2
-    }
-
-    // 采集：服务预检、profiler 的 start/stop 与落盘。
-    if (/msprof|start[-_]?profil|stop[-_]?profil|profil\w*collect|precheck/.test(said)) {
-      return 1
-    }
-
-    return -1
-  },
 }
 
 /** The domain contract's own arc, for every role the pane has not met: 预检 → 准备 → 实测 → 交卷. */
@@ -1653,15 +1613,6 @@ const DOMAIN_BOOK: StageBook = {
 
     return -1
   },
-}
-
-/** The stages one agent's work walks, in the words its own brief uses. */
-export function stageBookOf(role: string): StageBook {
-  if (role === 'profile-agent') {
-    return PROFILE_AGENT_BOOK
-  }
-
-  return DOMAIN_BOOK
 }
 
 /** Where an agent stands on the stages of its own walk, read out of its own calls. */
@@ -1737,7 +1688,7 @@ export function agentStageOf(agent: AgentView, kernel: KernelAccount | null = nu
     return kernelStageOf(agent, kernel)
   }
 
-  const book = stageBookOf(agent.role)
+  const book = DOMAIN_BOOK
   let at = -1
 
   for (const line of agent.lines) {

@@ -165,7 +165,12 @@ export function clipBody(value: unknown, limit = 1200): string {
     .filter((line) => line.trim() !== '')
     .join('\n')
 
-  return text.length <= limit ? text : `${text.slice(0, Math.max(0, limit - 1))}…`
+  // Whole characters, never halves: a cut at `.slice` counts UTF-16 units,
+  // and a cut that lands inside an emoji's surrogate pair leaves a character
+  // no table can name -- the kind of text child a tree can be refused over.
+  const chars = Array.from(text)
+
+  return chars.length <= limit ? text : `${chars.slice(0, Math.max(0, limit - 1)).join('')}…`
 }
 
 /**

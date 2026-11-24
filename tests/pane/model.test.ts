@@ -2,9 +2,9 @@ import { describe, expect, test } from 'claude-code/testing'
 
 import { LineReader, chunkText, endedOf, exitOf } from '../../hooks/bridge'
 import { parseTestArgs, parseWatchArgs, runDirName, split } from '../../hooks/commands'
-import { agentOfPhase, agentStageOf, applyRow, countsOf, detailOf, domainWordOf, initialState, isAgentPhase, isExpanded, measuresOf, resetRun, SPINE, spineIndexOf, stageAgentsOf, stageBookOf, summaryOf, toggleExpanded, toggleStep, treeOf, type PaneState } from '../../hooks/model'
+import { agentOfPhase, agentStageOf, applyRow, countsOf, detailOf, domainWordOf, initialState, isAgentPhase, isExpanded, measuresOf, resetRun, SPINE, spineIndexOf, summaryOf, toggleExpanded, toggleStep, treeOf, type PaneState } from '../../hooks/model'
 import { absoluteOf, baseNameOf, pluginRootOf } from '../../hooks/paths'
-import { clip, clipPiece, cutToWidth, widthOf, agoOf, stampOf, tailPath } from '../../hooks/text'
+import { clip, clipBody, clipPiece, cutToWidth, widthOf, agoOf, stampOf, tailPath } from '../../hooks/text'
 import { ROOT, REVIEWER_A, REVIEWER_B, OPTIMIZER, TRACE_ROWS, RUN_CHUNKS, raggedChunks } from './fixtures'
 import type { Row } from '../../hooks/model'
 
@@ -1011,6 +1011,17 @@ describe('the width of what a row holds', () => {
     expect(cutToWidth('中文四字', 1)).toEqual({ head: '中', tail: '文四字' })
     expect(widthOf(cutToWidth('中中中中中中', 7).head)).toBeLessThanOrEqual(7)
   })
+
+  test('a body cut at its limit keeps whole characters, never half an emoji', () => {
+    const kept = clipBody('\u{1F600}'.repeat(50), 22)
+    const chars = [...kept]
+
+    // A cut counted in UTF-16 units lands inside a surrogate pair at an odd
+    // limit: the tail of the pane then holds half a character no tree can name.
+    expect(chars).toHaveLength(22)
+    expect(chars.at(-1)).toBe('…')
+    expect(chars.slice(0, -1).every(char => char === '\u{1F600}')).toBe(true)
+  })
 })
 
 describe('paths and one-line text', () => {
@@ -1076,44 +1087,7 @@ describe('where an agent stands in its own work', () => {
     expect(agentOfPhase(optix)?.role, 'a slot\'s agent may register under its own name').toBe('optix')
   })
 
-  test('every working agent is read, not only the phase\'s own', () => {
-    const kernelWithSubagent = [
-      { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
-      { kind: 'run_phase', phase: 'DOMAIN_KERNEL', outer: 'KERNEL', round: 1, reason: 'agent_done' },
-      { kind: 'agent_discovered', invocationId: ROOT, role: 'kernel' },
-      { kind: 'agent_discovered', invocationId: 'sub-id', role: 'profile-agent', parentInvocationId: ROOT },
-      { kind: 'tool_started', invocationId: 'sub-id', toolUseId: 'u1', tool: 'Bash', summary: 'msprof --application=serve.py' },
-    ]
-
-    expect(
-      stageAgentsOf(stateOf(kernelWithSubagent)).map(agent => agent.role),
-      'the phase\'s agent first, the subagent it delegated to under it',
-    ).toEqual(['kernel', 'profile-agent'])
-
-    const handedBack = [
-      ...kernelWithSubagent,
-      { kind: 'tool_finished', invocationId: 'sub-id', toolUseId: 'u1' },
-      { kind: 'agent_completed', invocationId: 'sub-id', status: 'completed', finalText: 'the report is in' },
-    ]
-
-    expect(
-      stageAgentsOf(stateOf(handedBack)).map(agent => agent.role),
-      'a finished agent\'s account lives in the tree below; the head is for the work in flight',
-    ).toEqual(['kernel'])
-
-    const baselineWithAgent = [
-      { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
-      { kind: 'run_phase', phase: 'BASELINE', round: 1, reason: 'env_ready' },
-      { kind: 'agent_discovered', invocationId: ROOT, role: 'test-reviewer' },
-    ]
-
-    expect(
-      stageAgentsOf(stateOf(baselineWithAgent)).map(agent => agent.role),
-      'a working agent is read wherever the run stands, not only in an agent phase',
-    ).toEqual(['test-reviewer'])
-  })
-
-  test('each agent reads by the words of its own walk', () => {
+  test('every agent without an account of its own reads by the domain contract\'s arc', () => {
     const stageOf = (role: string, rows: readonly object[]) =>
       agentStageOf(treeOf(stateOf([
         { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
@@ -1121,26 +1095,22 @@ describe('where an agent stands in its own work', () => {
         ...rows,
       ]))[0].agent)
 
-    const collecting = stageOf('profile-agent', [
+    const delegated = stageOf('profile-agent', [
       { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u1', tool: 'Bash', summary: 'msprof --application=serve.py' },
       { kind: 'tool_finished', invocationId: ROOT, toolUseId: 'u1' },
     ])
 
-    expect(collecting.words).toEqual(['理解', '采集', '分析'])
-    expect(collecting.at, 'the profiler run is the collection').toBe(1)
-
-    const analyzing = stageOf('profile-agent', [
-      { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u1', tool: 'Bash', summary: 'msprof-analyze export sqlite --db=ascend_pytorch_profiler.db' },
-    ])
-
-    expect(analyzing.at, 'msprof-analyze names the analysis, ahead of the collection').toBe(2)
+    expect(
+      delegated.words,
+      'a subagent the phase delegated to keeps no walk of its own: the head reads the phase\'s agent only',
+    ).toEqual(['预检', '准备', '实测', '交卷'])
 
     const preparing = stageOf('optix', [
       { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u1', tool: 'Bash', summary: 'python -m domain_agents.optix.prepare --brief handoff.json' },
       { kind: 'tool_finished', invocationId: ROOT, toolUseId: 'u1' },
     ])
 
-    expect(stageBookOf('optix').words, 'a role the pane has not met reads by the domain contract\'s arc').toEqual(['预检', '准备', '实测', '交卷'])
+    expect(preparing.words, 'a role the pane has not met reads by the domain contract\'s arc').toEqual(['预检', '准备', '实测', '交卷'])
     expect(preparing.at).toBe(1)
 
     const rounding = stageOf('optix', [
