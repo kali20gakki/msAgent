@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import time
 from pathlib import Path
@@ -332,11 +331,15 @@ async def handle_tuner_command(args: argparse.Namespace) -> int:
     """
     action = getattr(args, "tuner_action", None)
     if action == "run":
-        return await asyncio.to_thread(_run, args)
+        # 主线程直调（步 0）：事件循环在 run 期间无并发依赖——agent 调起走
+        # per-call asyncio.run（domains/sdk_entry），follow/status/stop 早就是
+        # 同步直调先例。主线程化的目的：signal handler 只能装在主线程，
+        # 协调器的 SIGTERM/SIGINT 落账停机（graceful_stop）以此为前提。
+        return _run(args)
     if action == "status":
         return _status(args)
     if action == "resume":
-        return await asyncio.to_thread(_resume, args)
+        return _resume(args)
     if action == "replay":
         return _replay(args)
     if action == "code-id":
@@ -365,7 +368,7 @@ def _run(args: argparse.Namespace) -> int:
     """新建一次 run 并驱动循环。
 
     入：``args`` run 子命令参数。出：退出码。
-    循环为同步实现，本函数在线程中执行，故可直接阻塞。
+    循环为同步实现，本函数在主线程直调执行（步 0），故可直接阻塞。
 
     ``--detach`` 的两段式：父侧验空→建目录→装监控壳→spawn 子进程，子进程带
     ``--detached-child`` 回到本函数把循环跑完。空目录门只在父侧判——父侧为
