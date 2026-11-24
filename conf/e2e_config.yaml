@@ -1,0 +1,46 @@
+# pjx 调优环境配置（Qwen3-0.6B / 6,7 卡 / 端口 8007）
+model_path: /models/Qwen3-0.6B
+served_model_name: Qwen3-0.6B
+vllm_ascend_root: /vllm-workspace/vllm-ascend
+npu_devices: "6,7"
+port: 8007
+tensor_parallel_size: 2
+soc: a2
+
+# full_loop 要跑 PROFILE，serve 必须带 --profiler-config（PF-6）
+with_profiler_config: true
+profiler_output_dir: /workspace/work/model_profiler/e2e_pf
+
+# 带 torch_npu 的解释器（离线解析 profiling 交付件，PF-9）
+torch_npu_python: /usr/local/python3.12.13/bin/python3
+
+aisbench:
+  python: /workspace/envs/aisbench/bin/python
+  env_cmd: "source /workspace/envs/aisbench/bin/activate"
+  work_dir: /workspace/work/aisbench_out
+  golden_dataset: /workspace/conf/golden_prompts.jsonl
+  # 0.6B 单请求极快，负载太短会让 stable_stage 判不出稳态平台（实测 200×out32
+  # 时稳态样本在 184/4/3 之间乱跳，三连败熔断）→ 请求数与输出长度都拉长
+  perf:
+    num_prompts: 240
+    input_len: 128
+    output_len: 128
+    batch_size: 16
+    # 固定跳过第一波并发（16 个）再计稳态：AISBench 自动稳态检测在 0.6B 短请求下
+    # 起点乱跳（同 run 实测 stable 样本 224/12/5/2 交替），固定 warmup 消除随机性
+    num_warmups: 16
+    request_rate: 0
+    seed: 0
+    temperature: 0
+
+# Kernel 内部策略：任务上限与插件 --max-turns / 编排器 --max-rounds 独立。
+kernel:
+  max_rounds: null
+  goal_throughput_pct: null  # 沿用 run 的 brief 目标
+  no_gain_rounds: 3
+  no_gain_pct: 2.0
+  cann_auto_clone: true
+
+profiling:
+  window_seconds: 30
+  warmup_rounds: 1

@@ -1,0 +1,8 @@
+{
+ "backend_session_id": "11446093-7899-4eed-a1eb-fa00c13c14e1",
+ "backend": {
+  "adapter": "claude",
+  "model": "DeepSeek-V4.1-Flash-1017",
+  "env": "[REDACTED]"
+ }
+}

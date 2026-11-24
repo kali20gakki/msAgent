@@ -8,6 +8,11 @@ tick 循环＋相位机驱动「环境检查 / 版本快照 / 量具口径冻结
 agent 在租期内自行组织 profiling、部署、测量和最佳方案选择，交付唯一完整快照。
 当前域轮不由编排器逐提案重新部署和复测。
 
+仓库同时是一个 **Claude Code 插件**（`msagent-tuner2`）：在 Claude Code 里用
+`/msagent-tuner` 起一个 run，并在 pane 里实时看它跑——阶段、任务、以及 Agent SDK
+那棵 agent／subagent 树上每个实例正在说什么、调了什么工具、最后判成什么。
+插件不改 run 的任何业务语义：bridge 只读 run 写到盘上的产物，pane 只画协议行。
+
 ## 运行
 
 ```bash
@@ -23,6 +28,20 @@ python src/run.py tuner events <run_dir> --since <序号>   # 事件流游标续
 kernel agent 的角色配置与提示词随包分发（`src/domain_agents/kernel/agent-sdk.yaml`），缺省
 零配置；`--config` 与 `TUNER_KERNEL_AGENT_CONFIG` 仅为换 profile 的覆盖口。
 
+## Claude Code 插件
+
+插件根就是本仓根。
+
+环境搭建（NPU 机器、容器、控制面与 AISBench venv、e2e config、golden 数据集）、
+安装步骤、命令参数、配置项、pane 使用说明与排障，见
+[setup.md](docs/claude-plugin/setup.md)。环境就绪后的最小用法：
+
+```sh
+CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 claude --plugin-dir /path/to/msagent
+```
+
+在会话里用 `/msagent-tuner` 起 run；参数与各项配置见 setup.md。
+
 ## 文档
 
 - Role 接入开发指南（接入步骤、配置与交付示例）：[role_integration_guide](docs/tuner/role_integration_guide.md)
@@ -31,6 +50,9 @@ kernel agent 的角色配置与提示词随包分发（`src/domain_agents/kernel
 - 命令参考：[tuner_cli_reference](docs/tuner/tuner_cli_reference.md)
   ｜CLI 契约：[tuner_cli_contract](docs/tuner/tuner_cli_contract.md)
 - Agent SDK（角色调起底座）：[agent-sdk](docs/agent-sdk.md)
+- Claude Code 插件：安装与使用 [setup.md](docs/claude-plugin/setup.md)
+  ｜设计概览 [plugin-overview.md](docs/claude-plugin/plugin-overview.md)
+  ｜步骤目录设计 [step-catalog-design.md](docs/claude-plugin/step-catalog-design.md)
 - 文档站：中文实践与设计文档在 `docs/zh/`，全部文档经 ReadTheDocs 发布。
 
 ## Skills
