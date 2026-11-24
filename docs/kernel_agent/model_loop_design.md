@@ -127,22 +127,22 @@ kernel:
 处理另行改进，本次不改变共享收益评估算法。不会自动部署到服务器或重启实验。
 
 
-## Blocked handoff and runtime promotion
+## 阻塞交接与优化源码安装
 
-Without a frozen workflow round quota, `workflow-handoff --reason ... --evidence ...`
-ends an incomplete search without waiting for its deadline. It requires completed
-operator work, no pending candidate, and evidence for every blocked/source-missing
-candidate. Ledger/account hashes bind the decision; subsequent changes invalidate
-it. Deliver partial with a retained proposal, or needs_input without one; never
-claim full completion or exhaustion. Frozen quotas retain their existing verified
-shortfall protocol: report a genuine blocker as needs_input rather than bypassing
-allocation accounting. Budget is a ceiling, never a required wait duration.
+未启用冻结的 workflow 轮次额度时，可通过
+`workflow-handoff --reason ... --evidence ...` 及时交接尚未完成的搜索，
+无需等待截止时间。前提是已完成实际算子任务、没有 pending 候选，且每个
+阻塞或缺少源码的候选都有证据。判定绑定候选账和算子任务账的 hash，后续
+修改会使原判定失效。有保留提案时交付 partial，没有提案时交付 needs_input，
+不能宣称完整完成或候选耗尽。启用冻结轮次额度时，沿用现有的额度缺口核验
+契约：真实阻塞报告为 needs_input，不绕过额度记账。时间预算是上限，
+不是必须等待的时长。
 
-Before isolated edits, `runtime-capture --file vllm_ascend/...py` captures the
-default installed source on every granted model-service target. After cleanup and
-independent approval, the launcher promotes the delivered cumulative best to those
-original paths. All targets pass fingerprint and syntax checks before any install;
-backups, atomic per-file writes, final hashes and compensating rollback are recorded
-in workflow/runtime-install.json. Concurrent edits are rejected. Only existing
-Python sources under the default vllm_ascend import are supported; ambiguous
-PYTHONPATH deployments and binary artifacts need explicit integration.
+在隔离副本中修改前，执行 `runtime-capture --file vllm_ascend/...py`，
+登记每个授权模型服务目标默认安装路径下的原始源码。清场并通过独立审核后，
+启动器将交付的累计最佳版本安装回这些原始路径。所有目标均通过原件指纹和
+候选语法检查后才开始安装；备份、逐文件原子写入、安装后的 hash，以及失败时
+已修改目标的恢复情况，都记录在 `workflow/runtime-install.json` 中。
+发现原件被并发修改时拒绝覆盖。目前仅支持默认导入的 `vllm_ascend` 包内
+已有的 Python 源文件；通过 `PYTHONPATH` 部署且默认路径不明确的情况，
+以及二进制产物，需要单独适配安装流程。
