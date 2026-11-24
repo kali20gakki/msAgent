@@ -1,0 +1,204 @@
+"""Promote a reviewed Python operator patch to the frozen deployment's install.
+
+Experiments remain isolated. Capture default imports before editing; promote only
+the delivered best after cleanup/review, with per-node compare-and-swap and undo.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+
+from .context import digest
+from .contracts import ContractError, atomic_json, read_json
+
+
+WORKER = r'''
+import base64,hashlib,importlib.util,json,os,sys
+from pathlib import Path
+q=json.load(sys.stdin)
+spec=importlib.util.find_spec('vllm_ascend')
+if spec is None or not spec.origin: raise RuntimeError('default vllm_ascend import is unavailable')
+root=Path(spec.origin).resolve().parent
+backup=Path(q['backup'])
+def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+paths={}
+for name in q['files']:
+ p=(root.parent/name).resolve()
+ if not p.is_relative_to(root) or p.suffix!='.py' or not p.is_file():
+  raise RuntimeError('only existing Python files inside default vllm_ascend are supported: '+name)
+ paths[name]=p
+if q['action']=='capture':
+ print(json.dumps({'root':str(root),'files':{n:sha(p) for n,p in paths.items()}}));sys.exit()
+if str(root)!=q['root']:raise RuntimeError('default package import root changed')
+if q['action']=='prepare':
+ for n,p in paths.items():
+  if sha(p)!=q['files'][n]['baseline_sha256']:raise RuntimeError('installed source changed: '+n)
+  data=base64.b64decode(q['files'][n]['data'],validate=True)
+  if hashlib.sha256(data).hexdigest()!=q['files'][n]['sha256']:raise RuntimeError('patch hash mismatch')
+  compile(data,str(p),'exec')
+ backup.mkdir(parents=True,exist_ok=True)
+ for n,p in paths.items():
+  dest=backup/n;dest.parent.mkdir(parents=True,exist_ok=True)
+  if dest.exists() and sha(dest)!=q['files'][n]['baseline_sha256']:raise RuntimeError('backup conflict')
+  if not dest.exists():dest.write_bytes(p.read_bytes())
+elif q['action'] in ('install','rollback'):
+ for n,p in paths.items():
+  f=q['files'][n]; original=backup/n
+  if sha(original)!=f['baseline_sha256']:raise RuntimeError('backup hash mismatch')
+  if sha(p) not in (f['baseline_sha256'],f['sha256']):raise RuntimeError('concurrent source change: '+n)
+ for n,p in paths.items():
+  f=q['files'][n]
+  data=(backup/n).read_bytes() if q['action']=='rollback' else base64.b64decode(f['data'],validate=True)
+  if hashlib.sha256(data).hexdigest()!=(f['baseline_sha256'] if q['action']=='rollback' else f['sha256']):
+   raise RuntimeError('write content hash mismatch')
+  tmp=p.with_name(p.name+'.msagent-'+q['token']+'.tmp')
+  with tmp.open('wb') as stream:stream.write(data);stream.flush();os.fsync(stream.fileno())
+  os.chmod(tmp,p.stat().st_mode);os.replace(tmp,p)
+  # Timestamp-based Python bytecode can otherwise reuse a same-size old file.
+  cache=p.parent/'__pycache__'
+  for cached in cache.glob(p.stem+'.*.pyc'):cached.unlink()
+else:raise RuntimeError('unknown runtime installation action')
+print(json.dumps({'root':str(root),'files':{n:sha(p) for n,p in paths.items()},'backup':str(backup)}))
+'''
+
+
+def _plan(context):
+    from domain_agents.common.model_service.plan import validate_plan, resources
+    config = read_json(Path(context.brief['baseline_reference']['launch']['recipe_ref']))
+    plan = validate_plan(config['deployment'])
+    nodes, _ = resources(plan)
+    if nodes != context.brief['resource_grant']['nodes']:
+        raise ContractError('runtime install deployment differs from granted nodes/cards')
+    used = {s['node'] for s in plan['services'] if s['role'] != 'router'}
+    targets = [n for n in plan['nodes'] if n['id'] in used]
+    if not targets:
+        raise ContractError('runtime installation requires a model service target')
+    # Promoting an overlay would reproduce the original inheritance bug. A
+    # non-default deployment needs an explicit integration before publication.
+    for service in plan['services']:
+        if service['role'] == 'router':
+            continue
+        node = next(n for n in targets if n['id'] == service['node'])
+        env = {**node.get('env', {}), **service.get('env', {})}
+        if env.get('PYTHONPATH'):
+            raise ContractError('frozen model service uses PYTHONPATH; default-source promotion is ambiguous')
+    return targets
+
+
+def _rpc(context, node, request):
+    from domain_agents.common.model_service.manager import host_command, run
+    code = 'import base64;exec(base64.b64decode(' + repr(base64.b64encode(WORKER.encode()).decode()) + '))'
+    command = [node['python'], '-B', '-c', code]
+    container = node.get('container')
+    if container:
+        command = ['docker', 'exec', '-i', container.get('id') or container['name'], *command]
+    output = run(host_command(node, command), payload=json.dumps(request), timeout=60)
+    return json.loads(output)
+
+
+def _name(value):
+    path = PurePosixPath(value)
+    if path.is_absolute() or '..' in path.parts or path.suffix != '.py' or path.parts[0] != 'vllm_ascend':
+        raise ContractError('runtime files must be relative vllm_ascend/*.py source paths')
+    return path.as_posix()
+
+
+def capture_runtime(context, files):
+    """Freeze each target's actual installed source before isolated experiments."""
+    if not isinstance(files, list) or not files or len(set(files)) != len(files):
+        raise ContractError('runtime capture requires unique source filenames')
+    files = [_name(n) for n in files]
+    path = context.writable(context.evidence / 'workflow/runtime-baseline.json')
+    old = read_json(path) if path.exists() else {'brief_sha256': digest(context.brief), 'nodes': {}}
+    if old['brief_sha256'] != digest(context.brief):
+        raise ContractError('runtime baseline belongs to another invocation')
+    nodes = _plan(context)
+    for node in nodes:
+        request = {'action': 'capture', 'files': files, 'backup': node['workspace']}
+        found = _rpc(context, node, request)
+        previous = old['nodes'].get(node['id'])
+        if previous and (previous['root'] != found['root'] or any(
+                n in previous['files'] and previous['files'][n] != v for n,v in found['files'].items())):
+            raise ContractError('runtime baseline changed; refusing to overwrite original fingerprint')
+        old['nodes'][node['id']] = {**found, 'files': {**(previous or {}).get('files', {}), **found['files']}}
+    atomic_json(path, old)
+    return old
+
+
+def install_best(context, result, *, rpc=None):
+    """Publish a validated positive delivery to every default install, or undo it."""
+    if not context.brief.get('resource_grant') or result.get('status') not in {'partial','completed'}:
+        return None
+    from .artifacts import relative_path
+    proposal = read_json(relative_path(context.workspace, result['proposals'][0]))
+    entries = proposal['change']['files']
+    if not entries:
+        return None
+    baseline = read_json(context.evidence / 'workflow/runtime-baseline.json')
+    if baseline['brief_sha256'] != digest(context.brief):
+        raise ContractError('runtime installation baseline differs from this brief')
+    files = {}
+    for entry in entries:
+        # Carrier directories are packaging; resolve the module-relative suffix.
+        parts = PurePosixPath(entry['path']).parts
+        if 'vllm_ascend' not in parts:
+            raise ContractError('runtime install needs an explicit vllm_ascend source path')
+        name = _name('/'.join(parts[parts.index('vllm_ascend'):]))
+        if name in files:
+            raise ContractError('duplicate runtime install destination')
+        data = (entry['content'].encode() if 'content' in entry else
+                relative_path(context.workspace, entry['path']).read_bytes())
+        if hashlib.sha256(data).hexdigest() != entry['sha256']:
+            raise ContractError('delivered runtime file hash differs from proposal')
+        files[name] = {'data': base64.b64encode(data).decode(), 'sha256': entry['sha256']}
+    call = rpc or (lambda node, req: _rpc(context, node, req))
+    jobs = []
+    for node in _plan(context):
+        original = baseline['nodes'][node['id']]
+        request = {'files': {n: {**f, 'baseline_sha256': original['files'][n]} for n,f in files.items()},
+                   'root': original['root'], 'token': digest(context.brief)[:16],
+                   'backup': str(PurePosixPath(node['workspace']) / 'kernel-install-backups' / digest(context.brief))}
+        jobs.append((node, request))
+    receipt = {'brief_sha256': digest(context.brief), 'result_sha256': digest(result),
+               'proposal_sha256': digest(proposal), 'state': 'preparing', 'nodes': {}}
+    path = context.writable(context.evidence / 'workflow/runtime-install.json')
+    if path.exists():
+        previous = read_json(path)
+        if previous.get('state') == 'installed':
+            if any(previous.get(k) != receipt[k] for k in ('brief_sha256','result_sha256','proposal_sha256')):
+                raise ContractError('an earlier installed delivery differs; restore it before promoting another result')
+            for node, req in jobs:
+                observed = call(node, {**req, 'action': 'capture'})
+                if observed['root'] != req['root'] or observed['files'] != {n:f['sha256'] for n,f in files.items()}:
+                    raise ContractError('previous installed delivery was modified')
+            return previous
+    atomic_json(path, receipt)
+    installed = []
+    try:
+        # Preflight/backup every target before modifying any target.
+        for node, req in jobs:
+            call(node, {**req, 'action': 'prepare'})
+        for node, req in jobs:
+            installed.append((node, req))  # Include unknown transport outcomes in undo.
+            observed = call(node, {**req, 'action': 'install'})
+            if observed['files'] != {n:f['sha256'] for n,f in files.items()}:
+                raise ContractError('installed runtime fingerprint mismatch')
+            receipt['nodes'][node['id']] = observed
+            atomic_json(path, receipt)
+        receipt['state'] = 'installed'
+        atomic_json(path, receipt)
+    except Exception as exc:
+        errors = {}
+        for node, req in reversed(installed):
+            try:
+                restored = call(node, {**req, 'action': 'rollback'})
+                if restored['files'] != {n:f['baseline_sha256'] for n,f in req['files'].items()}:
+                    raise ContractError('rollback fingerprint mismatch')
+            except Exception as undo:
+                errors[node['id']] = str(undo)
+        receipt.update(state='rollback_failed' if errors else 'rolled_back', error=str(exc), rollback_errors=errors)
+        atomic_json(path, receipt)
+        raise ContractError(f'runtime promotion failed; inspect {path}: {exc}; rollback={errors}') from exc
+    return receipt

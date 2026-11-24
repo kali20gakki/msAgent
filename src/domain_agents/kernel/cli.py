@@ -57,6 +57,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("validate-output")
     sub.add_parser("render-prompt")
     sub.add_parser("workflow-evaluate", help="Evaluate model rounds with verified candidate accounting")
+    p = sub.add_parser("workflow-handoff", help="End blocked work promptly with evidence, without claiming exhaustion")
+    p.add_argument("--reason", required=True)
+    p.add_argument("--evidence", action="append", required=True, help="Evidence-dir relative blocker report/log")
+    p = sub.add_parser("runtime-capture", help="Capture default installed Python sources before isolated optimization")
+    p.add_argument("--file", action="append", required=True, help="vllm_ascend-relative module path including package name")
     sub.add_parser("kernel-config", help="Show effective frozen Kernel configuration")
     p = sub.add_parser("operator-start", help="Count one operator optimization task before editing")
     p.add_argument("--candidate-id", required=True)
@@ -166,6 +171,13 @@ def main(argv: list[str] | None = None) -> int:
             from .model_loop import evaluate_model_loop
             output = evaluate_model_loop(context)
             code = 2 if output["action"] == "blocked" else 0
+        elif args.command == "workflow-handoff":
+            from .model_loop import request_handoff
+            output = request_handoff(context, args.reason, args.evidence)
+            code = 2 if output["action"] == "blocked" else 0
+        elif args.command == "runtime-capture":
+            from .runtime_install import capture_runtime
+            output = capture_runtime(context, args.file)
         elif args.command == "kernel-config":
             from .config import load_config
             output = {k: v for k, v in load_config(context).items() if k != "brief"}

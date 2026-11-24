@@ -17,7 +17,7 @@ from domain_agents.kernel.context import KernelContext
 from domain_agents.kernel.contracts import ContractError, atomic_json, read_json
 from domain_agents.kernel.delivery import negative_result, result_object
 from domain_agents.kernel.launcher import invoke_kernel
-from domain_agents.kernel.model_loop import evaluate_model_loop, validate_model_stop, start_operator, finish_operator
+from domain_agents.kernel.model_loop import evaluate_model_loop, validate_model_stop, start_operator, finish_operator, request_handoff
 from domain_agents.kernel.config import load_config, check_cann_source
 from test_support import create_fixture
 
@@ -85,6 +85,47 @@ class ModelLoopTests(unittest.TestCase):
         self.ledger["candidates"] = [trial if c["id"] == candidate_id else c for c in self.ledger["candidates"]]
         self.save()
         finish_operator(self.context, trial["evidence"][0], numbers)
+
+    def block_remaining(self):
+        self.ledger["candidates"].append({"id": "H2", "status": "blocked",
+            "reason": "missing source dependency", "evidence": ["workflow/profile.md"]})
+        self.save()
+
+    def test_evidenced_handoff_stops_without_exhausting_clock(self):
+        self.complete_operator("H1")
+        self.block_remaining()
+        with patch.object(KernelContext, "remaining", return_value=3600):
+            verdict = request_handoff(self.context, "source unavailable", ["workflow/profile.md"])
+            self.assertEqual(verdict["stop_reason"], "blocked_candidates")
+            self.assertFalse(verdict["search_complete"])
+            receipt = read_json(self.directory / "decision-receipt.json")
+            self.assertFalse(receipt["budget_exhausted"])
+            self.assertEqual(receipt["remaining_s"], 3600)
+            validate_model_stop(self.context, {"status": "partial"})
+            for status in ("completed", "exhausted"):
+                with self.assertRaisesRegex(ContractError, "never completed"):
+                    validate_model_stop(self.context, {"status": status})
+
+    def test_handoff_rejects_zero_work_pending_and_missing_evidence(self):
+        with self.assertRaisesRegex(ContractError, "completed operator"):
+            request_handoff(self.context, "estimated time low", ["workflow/profile.md"])
+        self.ledger["candidates"].append({"id": "H2", "status": "pending", "reason": "hotspot"})
+        self.complete_operator("H1")
+        with self.assertRaisesRegex(ContractError, "pending candidates"):
+            request_handoff(self.context, "estimated time low", ["workflow/profile.md"])
+        self.ledger["candidates"][1].update(status="blocked", evidence=[])
+        self.save()
+        with self.assertRaisesRegex(ContractError, "nonempty evidence"):
+            request_handoff(self.context, "source missing", ["workflow/profile.md"])
+
+    def test_handoff_rejects_changed_candidate_ledger(self):
+        self.complete_operator("H1")
+        self.block_remaining()
+        request_handoff(self.context, "source unavailable", ["workflow/profile.md"])
+        self.ledger["candidates"][1]["status"] = "pending"
+        self.save()
+        with self.assertRaisesRegex(ContractError, "handoff is stale"):
+            evaluate_model_loop(self.context)
 
     def test_kernel_goal_overrides_brief_and_is_frozen_in_receipt(self):
         self.configure({"goal_throughput_pct": 10})
