@@ -6,6 +6,7 @@
 - 系统提示词：src/domain_agents/kernel/agent.md。
 - 按职责显式装载操作技能；整网画像由 profile-agent 子代理提供，另装载算子调优、精度、AISBench 等依赖。
 - 完整模型循环与职责划分见 [workflow.md](workflow.md)；模型起停、测量、profiling、回灌与报告分别由独立技能执行。
+- 多热点循环设计与修复说明：[model_loop_design.md](model_loop_design.md)；执行所需台账格式：[model_loop_ledger.md](../../src/domain_agents/kernel/references/model_loop_ledger.md)。
 - 调用与部署：[yaml_integration.md](yaml_integration.md)。源码仓无 .tuner，用户安装目录保留默认 .tuner 配置约定。
 
 ## 独立命令

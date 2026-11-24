@@ -1,4 +1,8 @@
-# Kernel 多热点循环修正方案
+# Kernel 多热点循环设计
+
+本文件面向开发与维护，不是 Agent 执行指令。运行流程由
+[agent.md](../../src/domain_agents/kernel/agent.md) 定义，台账格式见
+[执行参考](../../src/domain_agents/kernel/references/model_loop_ledger.md)。
 
 ## 目标与边界
 

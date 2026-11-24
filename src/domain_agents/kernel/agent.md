@@ -130,7 +130,7 @@ flowchart TD
 
 一次选一个热点。选中的 CANN 候选缺源码时读取实际授权再决定获取配套版本，不为排序中的所有候选下载。不可达、无机制或需要未授权修改时记录并换候选。失败/无收益候选在本次账里留边界，无新 shape/量具/环境/证据不重复烧预算，不建跨 run 永久黑名单。
 
-首次 F 阶段建立 `evidence/workflow/candidates.json`，马上运行 `workflow-evaluate` 登记候选；之后逐项更新，不到收尾才补写。格式与实例见本包 `MODEL_LOOP_DESIGN.md`。`implementation` 必须为实际加载的累计源码/载体指纹，coverage 按授权的每个节点/卡记录 `profiled` 及报告引用；未采集记 `unknown`。每次保留实现变化后重新画像、更新指纹和候选账，同一实现不能删除已登记 ID。
+首次 F 阶段建立 `evidence/workflow/candidates.json`，马上运行 `workflow-evaluate` 登记候选；之后逐项更新，不到收尾才补写。格式与实例见本包 `references/model_loop_ledger.md`（相对于本 `agent.md` 所在目录）。`implementation` 必须为实际加载的累计源码/载体指纹，coverage 按授权的每个节点/卡记录 `profiled` 及报告引用；未采集记 `unknown`。每次保留实现变化后重新画像、更新指纹和候选账，同一实现不能删除已登记 ID。
 
 候选状态仅用 `pending/blocked/tested/out_of_scope/unavailable_source`。`pending/blocked` 均计入剩余候选：单项收益小于整网累计目标、预计低于噪声、担心精度、预计编译慢均不能直接排除，优先换下一个可执行候选；有真实缺料可 needs_input，不能伪称耗尽。`tested` 必须引用含 `candidate_id/outcome/artifacts` 的 JSON 测试记录及原始附件；outcome 为 gain/no_gain/precision_failed/execution_failed。后两种关闭状态必须引用真实领域边界或源码检索证据，不能用收益天花板冒充。全部证据路径相对 evidence_dir，不能只写自由文本结论。未完成授权节点/卡覆盖时剩余候选为 unknown，禁止报候选耗尽。
 
