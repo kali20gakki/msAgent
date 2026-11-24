@@ -9,6 +9,22 @@ from tuner.state.artifacts import atomic_write_json
 from tuner.state.workflow import WorkflowState
 
 
+def seed_workflow_host(run_dir):
+    """Seed one legal Workflow frame before a coordinator is built.
+
+    The run root state.json is shared now: the Workflow snapshot owns the
+    schema keys, and the progress account (stages/current_stage/status/
+    updated_at) joins by read-modify-write, keeping the Workflow keys. The
+    schema check in load_or_init rejects a host without the Workflow keys,
+    so a coordinator built on an empty run_dir would try to write its first
+    frame into a host the progress account just created and fail softly ever
+    after. A host with one legal frame is what the account is designed to
+    live with; every coordinator-level test here starts from one.
+    """
+    run_dir.mkdir(parents=True, exist_ok=True)
+    WorkflowState(run_dir).save(PhaseState().to_dict())
+
+
 def seed(tmp_path):
     resolved = {"model_path": "/models/example", "tensor_parallel_size": 2,
                 "serve_command": ["vllm", "serve", "/models/example", "--tensor-parallel-size", "2",
@@ -47,6 +63,7 @@ def test_contract_change_rejected_without_replacing_previous_snapshot(tmp_path):
 def test_current_step_follows_running_task_and_clears_at_close(tmp_path, monkeypatch):
     from test_coordinator import make_coordinator
 
+    seed_workflow_host(tmp_path / "tuner-demo")
     coordinator = make_coordinator(tmp_path)
     execute = coordinator.dispatcher.execute
 
@@ -92,6 +109,7 @@ def test_damaged_existing_snapshot_is_not_treated_as_a_new_run(tmp_path, damaged
 
 def test_model_best_updates_metrics_and_launch_once_and_rebuilds_from_account(tmp_path):
     from test_coordinator import make_coordinator
+    seed_workflow_host(tmp_path / "tuner-demo")
     coordinator = make_coordinator(tmp_path)
     root = coordinator.run_dir
     seed(root)
@@ -111,5 +129,10 @@ def test_model_best_updates_metrics_and_launch_once_and_rebuilds_from_account(tm
     assert store.load_or_init() == first
     store.path.unlink()
     coordinator._refresh_workflow_state()
-    assert store.load_or_init() == first
+    # A rebuild re-projects only the Workflow keys. The progress account
+    # shares this file but takes no part in a snapshot rebuild, so compare
+    # the Workflow's own keys, not the whole host.
+    progress_keys = {"stages", "current_stage", "status", "updated_at"}
+    rebuilt = store.load_or_init()
+    assert rebuilt == {k: v for k, v in first.items() if k not in progress_keys}
     coordinator.store.close()

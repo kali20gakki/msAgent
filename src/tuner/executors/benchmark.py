@@ -368,8 +368,35 @@ def golden(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     rel = index_path.relative_to(deps.run_dir).as_posix()
     return succeeded(
         artifacts=[artifact(rel, "golden_index")],
-        metrics={"prediction_files": len(predictions)},
+        # repeat/采样数落进 metrics：进度面（state.json 的 outputs）据它们写
+        # 「golden 第 N 轮 · 采样 X 条」——量到了不写，读方就只能写个光秃秃
+        # 的 "golden"。采样数是文件里的条数（.jsonl 数非空行），不是文件数：
+        # 一轮全部预测落在一个文件里，文件数永远是 1。
+        metrics={
+            "repeat": repeat,
+            "prediction_files": len(predictions),
+            "prediction_samples": _count_samples(predictions),
+        },
     )
+
+
+def _count_samples(paths: list[Path]) -> int:
+    """预测文件里的样本条数（.jsonl 数非空行；.json 数组取长度）。
+
+    数不出就少数——这是展示面的数，不拦执行。
+    """
+    total = 0
+    for path in paths:
+        try:
+            if path.suffix == ".jsonl":
+                with path.open(encoding="utf-8", errors="replace") as handle:
+                    total += sum(1 for line in handle if line.strip())
+            else:
+                data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                total += len(data) if isinstance(data, list) else 1
+        except (OSError, ValueError):
+            continue
+    return total
 
 
 def perf(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:

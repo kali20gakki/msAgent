@@ -52,6 +52,7 @@ from tuner.state.artifacts import (
     ArtifactStore,
 )
 from tuner.state.checks import run_world_checks
+from tuner.state.progress import KEY_OF_PHASE, RunProgress, output_text
 from tuner.state.reconcile import Reconciler
 from tuner.state.store import StateStore
 from tuner.tasks.dispatcher import Dispatcher, ExecutorRegistry
@@ -189,6 +190,22 @@ class Coordinator:
         # 钦定的结论再复用一遍。观测在 machine 构造之后（code_change 事件要记
         # 当前阶段），赋值在任何派发之前（run 之前），无竞态
         self.dispatcher.code_boundary = str(self._code.get("since") or "")
+        # 进度文件（run 根 state.json，展示面）：起跑/resume 即装载；顶层
+        # current_phase 与机器相位不符（新 run、或 resume 到另一相位）时补
+        # enter，保证读方（pane attach）从第一拍起就能读到「现在在哪一步」。
+        # BLOCKED 无目录条目（不是步骤），不在此列——被阻塞 phase 的条目
+        # 原样保留。与 WorkflowState 快照同住一个文件、各写各的键。
+        self.progress = RunProgress.load(
+            self.run_dir,
+            run_id=run_id,
+            model=str(self.params.get("model") or ""),
+        )
+        progress_key = KEY_OF_PHASE.get(self.machine.phase)
+        if progress_key is not None and self.progress.current_phase != progress_key:
+            self.progress.enter(self.machine.phase)
+        # 上游 PR #29：run 根 state.json 的 Workflow 快照（contract/相位/基线/
+        # current_best），构造时写首帧；此后每 tick 的 finally、停泊与收口
+        # 各重投影一次（fail-soft）。
         self._refresh_workflow_state()
 
     # ------------------------------------------------------------ 循环
@@ -262,6 +279,8 @@ class Coordinator:
             left = float(self.params["budget_minutes"]) * 60 - (time.time() - created)
             deadline = min(deadline, time.monotonic() + left) if deadline is not None else time.monotonic() + left
             self._run_deadline = deadline
+        # Resume the pane state together with the business loop.
+        self.progress.set_status("running")
         # 入口即一个 tick 边界：合法的暂停请求在此停泊（含 spawn 后立刻 pause 的
         # 竞态情形）；死进程遗留的请求（pid 对不上）在此收尸——resume 不被旧请求绊住
         paused = self._consume_pause_request(ticks)
@@ -299,6 +318,7 @@ class Coordinator:
                         else None
                     ),
                 )
+        self.progress.set_status("tick_limit")
         return RunOutcome(
             self.machine.phase,
             self.machine.round_no,
@@ -500,6 +520,10 @@ class Coordinator:
         outcome.transition = f"{phase} → {decision.target}"
         outcome.progressed = True
 
+        # 进度文件：一次迁移两笔——源 phase 出口收笔、目标 phase 入口开笔。
+        # BLOCKED 不是步骤：目标为 BLOCKED 时源条目记 blocked、不开新笔
+        self._progress_transition(phase, decision, source_round)
+
         if decision.target == pm.CLOSE:
             # 终报内联生成（0.5B 断链修复，用户拍板方案 A）：收口当刻由代码从
             # 盘上产物确定性拼装 final_report.md——零 LLM 零会话零提案。旧路
@@ -511,6 +535,9 @@ class Coordinator:
                 stop_reason=decision.reason,
                 based_on_round=source_round,
             )
+            if ok:
+                # 终报不走任务派发（内联生成），checklist 由这里手动收账
+                self.progress.finish_step("final_report", "done", "终报已生成")
             outcome.stop_reason = "closed"
             outcome.detail = (
                 decision.reason
@@ -529,9 +556,44 @@ class Coordinator:
             self._record_stop("blocked", outcome.detail)
         return outcome
 
+    def _progress_transition(
+        self, source: str, decision: Any, source_round: int
+    ) -> None:
+        """把一次相位迁移写进进度文件（state.json）。
 
+        入：``source`` 迁移前阶段、``decision`` 出口判定、``source_round`` 迁移前
+        轮号。出：无。源条目按目标收笔（BLOCKED 记 ``blocked``，其余记
+        ``done``），目标条目开笔（BLOCKED 无目录条目，enter 自动跳过）。两笔
+        各自原子落盘，中间态（已 finish 未 enter）无害——读方只见旧一步。
+        """
+        self.progress.finish(
+            source,
+            decision.reason,
+            round_no=source_round,
+            status="blocked" if decision.target == pm.BLOCKED else "done",
+        )
+        self.progress.enter(decision.target)
 
+    def _progress_note(self, kind: str, result: Any, repeat: Any = None) -> None:
+        """任务执行后向进度文件当前条目收账。
 
+        入：``kind`` 任务种类、``result`` 派发结果、``repeat`` 轮次兜底（失败
+        的 TaskResult 不携带 metrics，轮次从任务参数传入）。出：无。成功/失败
+        都记（失败一行同样有信息量），blocked 跳过（资源推迟，不是事实）；
+        checklist 相位（非 agent）由 :meth:`RunProgress.task_result` 改步骤
+        状态，其余相位落 outputs 事件流——分派在 progress 内部，此处不感知。
+        展示面不拦业务：progress 模块内部已吞 OSError。
+        """
+        status = str(getattr(result, "status", "") or "")
+        if status == "blocked":
+            return
+        self.progress.task_result(
+            kind,
+            "done" if status == "succeeded" else "failed",
+            output_text(kind, result, repeat=repeat),
+            metrics=getattr(result, "metrics", None) or None,
+            repeat=repeat,
+        )
 
     def _observe_code_identity(self) -> dict[str, Any]:
         """登记本进程执行的那份代码，并在代码变化时落下失败计数的分界点。
@@ -1337,9 +1399,15 @@ class Coordinator:
                     "（审计见 task_submit_refused 事件）。\n"
                 )
                 continue
+            # 派发即落盘：执行前 checklist 就亮 running（execute 是同步长任务，
+            # 分钟级的空窗里读者能看到「这一步开始了」）
+            self.progress.begin_step(task.kind, round_no=task.params.get("repeat"))
             self._refresh_workflow_state(dispatched_step=task.kind)
             result = self.dispatcher.execute(task, extra={"inputs": context.inputs})
             self._refresh_workflow_state()
+            self._progress_note(
+                task.kind, result, repeat=task.params.get("repeat")
+            )
             outcome.tasks.append(task.task_id)
             outcome.progressed = True
             self._emit_kernel_attempt_event(task, result)
@@ -1596,6 +1664,11 @@ class Coordinator:
         run_was_stopped = (self.store.get_run() or {}).get("stop_reason") == "blocked"
         self.machine.unblock(detail=detail)
         self.store.update_run(stop_reason=None)
+        if was_blocked:
+            # BLOCKED 往返＝重入：被阻塞 phase 的条目重开（runs+1、清 summary/
+            # metrics、outputs 保留续追加），「末位=当前」不变式恢复。进 BLOCKED
+            # 时源条目记的是 blocked 状态，这里重开即翻回执行中
+            self.progress.enter(self.machine.phase)
         if was_blocked or run_was_stopped:
             self.store.append_event(
                 "run_unblocked",
@@ -1893,6 +1966,13 @@ class Coordinator:
             round_no=self.machine.round_no,
         )
         self.store.update_run(stop_reason=reason)
+        # 进度文件：顶层状态对齐停车/收口事实；closed 时 close 条目一并收笔
+        # （_apply_decision 先写终报后 _record_stop，提取器此刻读得到）。
+        if reason == "closed":
+            self.progress.finish(
+                pm.CLOSE, reason, round_no=self.machine.round_no
+            )
+        self.progress.set_status(reason)
         self._release_service(reason)
         if reason in {"budget_exhausted", "crashed", "stopped"}:
             from tuner.round_budget import finalize_usage
@@ -1901,6 +1981,9 @@ class Coordinator:
             except (ValueError, OSError, KeyError) as exc:
                 self.store.append_event("round_usage_verification_failed", {"error": str(exc)})
         if reason == "closed":
+            # CLOSE tick 永远不来（run 循环见 stop_reason 即退出），服务回收
+            # 由 _release_service 在此完成——checklist 的最后一步由这里收账
+            self.progress.finish_step("service.stop", "done", "服务已回收")
             self._auto_retire_on_close()
         self._refresh_workflow_state()
 
