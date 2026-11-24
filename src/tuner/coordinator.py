@@ -2015,18 +2015,40 @@ class Coordinator:
                 "round_usage_verification_failed", {"error": str(exc)}
             )
 
+    def _sweep_spawned_children(self, source: str) -> list[dict]:
+        """档 2 统一收队的协调器委托（:meth:`_stop_gracefully` 的收队段）。
+
+        只在 stopped 语义产生点被调（v2 不变式 2：停泊/崩溃不清场——resume
+        接管在飞子进程）。报告落 ``children_swept`` 事件：收队是人工硬停的
+        执行面，事件流是第一手取证。
+        """
+        from tuner.kernel_stop import stop_spawned_children
+
+        reports = stop_spawned_children(self.run_dir, source=source)
+        self.store.append_event(
+            "children_swept",
+            {"source": source, "reports": reports},
+            phase=self.machine.phase,
+            round_no=self.machine.round_no,
+        )
+        return reports
+
     def _stop_gracefully(self, detail: str) -> None:
         """stopped（人工硬停）专用有序收口——段间独立 try，一段失败不拦其余。
 
-        次序即预算（v2 方案 §6）：关键账亚秒最先落 → （统一收队段由步 2
-        插在账与停服之间）→ 服务停梯最慢故殿后 → 租约放 → 进度面收笔。
-        不走 :meth:`_record_stop`：那里 finalize 在停服之后且无分段——半截
-        SIGKILL 会把最关键的账截掉，而本收口把账前置。
+        次序即预算（v2 方案 §6）：关键账亚秒最先落 → 统一收队（TERM→5s→
+        KILL＋标记清扫，≤7s——花钱的最先杀）→ 服务停梯最慢故殿后 → 租约
+        放 → 进度面收笔。不走 :meth:`_record_stop`：那里 finalize 在停服
+        之后且无分段——半截 SIGKILL 会把最关键的账截掉，而本收口把账前置。
         """
         try:
             self._write_stop_account("stopped", detail)
             self._finalize_round_usage("stopped")
         except Exception:  # noqa: BLE001 - fail-soft 分段：记账失败不拦收尾
+            pass
+        try:
+            self._sweep_spawned_children(source="stop_signal")
+        except Exception:  # noqa: BLE001
             pass
         try:
             self._release_service("stopped")

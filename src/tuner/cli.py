@@ -907,15 +907,18 @@ def _stop(args: argparse.Namespace) -> int:
     run = _read_run(run_dir)
     if run is None:
         return 1
-    from tuner.kernel_stop import stop_kernel_attempts
+    from tuner.kernel_stop import stop_spawned_children
 
     if not process.run_process_alive(run_dir):
-        reports = stop_kernel_attempts(run_dir, source="tuner stop", grace=args.grace)
+        # 死 holder：编排器已不在，统一收队全部域＋kernel 的遗留（v2 §5）。
+        # 收队宽限固定 5s（缺省即如此）——args.grace 只约束编排器本体退出，
+        # 与收队时长解耦（v2 §6）。
+        reports = stop_spawned_children(run_dir, source="tuner stop dead-holder")
         if reports:
             if args.as_json:
-                print(json.dumps({"terminated": True, "kernel_exits": reports}, ensure_ascii=False))
+                print(json.dumps({"terminated": True, "child_exits": reports}, ensure_ascii=False))
             else:
-                console.print_success("已停止该 run 遗留的算子优化进程")
+                console.print_success("已停止该 run 遗留的域/kernel 插件进程")
             return 0
         reason = run.get("stop_reason") or "无停止记录"
         if args.as_json:
@@ -932,7 +935,9 @@ def _stop(args: argparse.Namespace) -> int:
         return 1
     pid = process.read_pid(run_dir) or 0
     stopped = process.terminate_run(run_dir, grace_seconds=args.grace)
-    reports = stop_kernel_attempts(run_dir, source="tuner stop", grace=args.grace) if stopped else []
+    # 活 holder：编排器经 SIGTERM 自行落账＋统一收队（POSIX）；CLI 侧收队是
+    # 幂等复核——编排器 SIGKILL 半截账/Windows 硬杀形态的兜底补刀。
+    reports = stop_spawned_children(run_dir, source="tuner stop") if stopped else []
     if args.as_json:
         print(
             json.dumps(
@@ -940,7 +945,7 @@ def _stop(args: argparse.Namespace) -> int:
                     "terminated": bool(stopped),
                     "pid": pid,
                     "grace_seconds": args.grace,
-                    **({"kernel_exits": reports} if reports else {}),
+                    **({"child_exits": reports} if reports else {}),
                 },
                 ensure_ascii=False,
             )
@@ -1212,9 +1217,12 @@ def _follow(args: argparse.Namespace) -> int:
     if child is not None:
         code = child.wait()
         if stopping:
-            from tuner.kernel_stop import stop_kernel_attempts
+            # Ctrl+C 已转发 SIGTERM——POSIX 上编排器经档 1 自行落账＋统一
+            # 收队；此处的收队是 30s wait 之后的幂等复核（半截账/Windows
+            # 硬 terminate 形态的兜底补刀，v2 §5/§6）。
+            from tuner.kernel_stop import stop_spawned_children
 
-            stop_kernel_attempts(run_dir, source="tuner follow Ctrl+C")
+            stop_spawned_children(run_dir, source="tuner follow Ctrl+C")
         if code:
             console.print_error(f"tuner run 退出码 {code}，详细日志：{log_path}")
         return code

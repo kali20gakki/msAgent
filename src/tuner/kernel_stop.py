@@ -1,4 +1,10 @@
-"""Forward an explicit workflow stop to its detached kernel attempts."""
+"""统一收队面：显式停机（stopped 语义）对脱管子进程的补杀与收割。
+
+kernel 工作区走 exit-protocol 的账面（observe_exit/报告改写），非 kernel
+域工作区走轻量收队梯。两者只挂在 stopped 语义的产生点（信号收口、
+``tuner stop``、follow Ctrl+C）——停泊/崩溃路径不调（resume 接管在飞
+子进程，spawn 崩溃恢复闸依赖它们在场）。
+"""
 
 from __future__ import annotations
 
@@ -14,7 +20,8 @@ from domain_agents.kernel.context import KernelContext, digest
 from domain_agents.kernel.contracts import ContractError, atomic_json, read_json
 from domain_agents.kernel.lifecycle import REPORT_NAME, KernelBusy, exclusive_lock, observe_exit
 from tuner.executors.domain import (
-    BRIEF_FILE_NAME, ENV_REAP_MARK, SPAWN_FILE_NAME, _proc_environ, _reap_candidate_pids, _taskkill_tree,
+    BRIEF_FILE_NAME, ENV_REAP_MARK, SPAWN_FILE_NAME, _final_kill_spawned, _proc_environ,
+    _reap_candidate_pids, _taskkill_tree, _terminate_spawned,
     read_spawn_record, reap_by_mark,
 )
 from tuner.state.reconcile import _pid_alive
@@ -198,4 +205,72 @@ def stop_kernel_attempts(run_dir: Path, *, source: str, grace: float = 10.0) -> 
             continue
         if report is not None:
             reports.append(report)
+    return reports
+
+
+def stop_domain_attempts(run_dir: Path, *, source: str, grace: float = 5.0) -> list[dict]:
+    """非 kernel 域工作区的统一收队（stopped 语义专用；停泊/崩溃路径不调）。
+
+    glob ``run_dir/domains/*/c*-r*/spawn.json``，逐记录：归属复核（防 PID
+    复用误杀——``_owned`` 与 kernel 同款：POSIX 按环境标记＋pgid＋cwd，
+    Windows 按 ``started_epoch``＋进程创建时间窗）→ 收队梯
+    ``_terminate_spawned``（TERM 进程组／Windows 树杀）→ ``grace`` 宽限 →
+    ``_final_kill_spawned``（KILL 组）→ ``reap_by_mark`` 收 daemonize 孙
+    进程。对死 pid 幂等：主 pid 已死只做标记清扫，不炸不误杀。kernel 工作区
+    不在本函数——它有 exit protocol 的账面（observe_exit），走
+    :func:`stop_kernel_attempts`。
+
+    宽限缺省 5s：``KILL_GRACE_S``（60s）是「结论已成立、挂死现场」的陪跑窗；
+    硬停时人已表态，5s 足够正常插件退场，超时即 KILL（v2 方案 §5）。
+    ``source`` 进报告供对账（与 kernel 面同款纪律）。
+    """
+    reports: list[dict] = []
+    domains_root = run_dir / "domains"
+    if not domains_root.is_dir():
+        return reports
+    for spawn_path in sorted(domains_root.glob(f"*/c*-r*/{SPAWN_FILE_NAME}")):
+        workspace = spawn_path.parent
+        if workspace.is_symlink() or not workspace.is_dir():
+            continue
+        record = read_spawn_record(workspace) or {}
+        pid = record.get("pid")
+        mark = record.get("reap_mark")
+        entry: dict = {
+            "slot": record.get("slot") or workspace.parent.name,
+            "source": source,
+            "workspace": str(workspace),
+        }
+        alive = isinstance(pid, int) and pid > 0 and _pid_alive(pid)
+        if alive and _owned(workspace, pid, mark, record):
+            try:
+                _terminate_spawned(pid)
+                deadline = time.monotonic() + max(0.0, grace)
+                while _pid_alive(pid) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if _pid_alive(pid):
+                    _final_kill_spawned(pid)
+                entry["state"] = "terminated"
+            except ProcessLookupError:
+                entry["state"] = "terminated"  # 收队途中已死——遗留面已清
+        elif alive:
+            # 归属不符＝PID 被无关进程复用——拒杀主 pid；标记清扫照跑
+            # （带着本 run REAP 标记的 daemonize 孙进程无论主 pid 死活都是遗留）
+            entry["state"] = "refused"
+        else:
+            entry["state"] = "already_dead"
+        reaped = reap_by_mark(mark) if isinstance(mark, str) and mark else []
+        if reaped:
+            entry["reaped_pids"] = reaped
+        reports.append(entry)
+    return reports
+
+
+def stop_spawned_children(run_dir: Path, *, source: str, grace: float = 5.0) -> list[dict]:
+    """统一收队入口：非 kernel 域工作区＋kernel 工作区（kernel 走既有
+    exit-protocol 逻辑）。幂等：死 pid／无记录＝no-op；只挂在 stopped 语义
+    的产生点——信号收口（``Coordinator._sweep_spawned_children``）、
+    ``tuner stop``、follow Ctrl+C（v2 方案 §5，cli 接线）。
+    """
+    reports = stop_domain_attempts(run_dir, source=source, grace=grace)
+    reports.extend(stop_kernel_attempts(run_dir, source=source, grace=grace))
     return reports
