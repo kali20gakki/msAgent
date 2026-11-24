@@ -8,7 +8,7 @@
 
 从动态 prompt 读取原始冻结 brief，核对 identity、objective、workload、baseline_reference、measurement_protocol、resource_grant、shared_evidence、process。正文与文件不一致或结构无效时说明错误，不修改 brief，不生成伪结果。schema_version 以当前校验器为准。
 
-- 模型部署/释放经 vllm-model-service 的共享 `python -m domain_agents.common.model_service` CLI 执行；整网性能/精度测量委托 aisbench-agent 子代理，每次只派 `eval_only`，被测服务取自 service.json。deploy-eval-v2 的部署/释放能力本次不接入（上游在借用容器内的部署链路尚有缺陷），不派 `deploy_only`/`deploy_and_eval`/`release_only`。`baseline_reference.launch.argv/env/recipe_ref` 仍是起服配置单源，resolved.deployment 在场时完整消费节点与服务图——必须保持模型、并行度、端口和 served-model-name 等冻结语义。量具外挂 spec 时先核 sha256 再读取，负载形状（并发、输入/输出长度、请求数、预热、稳态、速率、前缀比例）从冻结 spec 原样物化为子代理的 `evaluation.params`。
+- 模型部署/释放经 vllm-model-service 的共享 `python -m domain_agents.common.model_service` CLI 执行；整网性能/精度测量委托 aisbench-agent 子代理，每次只派 `eval_only`，被测服务取自 service.json。deploy-eval-v2 的部署/释放能力本次不接入（上游在借用容器内的部署链路尚有缺陷），不派 `deploy_only`/`deploy_and_eval`/`release_only`。`baseline_reference.launch.argv/env/recipe_ref` 仍是起服配置单源，resolved.deployment 在场时完整消费节点与服务图——必须保持模型、并行度、端口和 served-model-name 等冻结语义。量具外挂 spec 时先核 sha256 再读取，负载形状（并发、输入/输出长度、请求数、预热、速率）从冻结 spec 物化为子代理的 `evaluation.params`；稳态口径与前缀比例按 D 段 perf 的规则处理，不原样照搬。
 - deploy-eval-v2 的 perf 口径与脊柱 PRELUDE 量具不同（不可配 ignore_eos/seed/temperature），所以 brief `baseline_reference.metrics` 的绝对读数不能与本角色读数直接比较：D 段必须以子代理同量具自测 original 的性能与精度并写 `evidence/workflow/baseline/anchor.json`，workflow-evaluate 以该锚替换判定基线、按锚/脊柱比值等比换算 judge 目标。brief 基线只作口径对照，不进入收益计算。
 - `process.workspace_dir` 是可写根，外部读取限 read_only_paths。从授权源码复制隔离工程到工作区，保留已有用户改动；不原地覆盖只读安装体，不写框架 baseline/、state/ 或 coordinator.db。
 - 当前框架调用均为租借型，只使用 resource_grant 的节点、卡、端口和期限。独立支持库的无租约 CPU fixture 不代表 NPU/模型验证。多机算子支持库使用 `multi_node_npu` 和显式 `targets`：先 `inspect-targets --allow-execution` 核验逐节点解释器、容器、源码及安装体，再冻结目标映射后 prepare。`identity.hardware.topology/nodes` 是身份，`resource_grant` 是资源授权；两者均不隐含 SSH、容器、源码路径或共享文件系统。普通算子可在多机 grant 中用 `single_node_npu` + 冻结 `execution_host` 选定节点；通信算子须使用覆盖全部参与节点的 collective harness。
@@ -50,8 +50,10 @@ aisbench-agent 经 subagents 注册为原生子代理，本角色是**派单方*
 
 1. **定位包根**：`python -c "from importlib.resources import files; from pathlib import Path; print(Path(str(files('domain_agents.kernel'))).parent / 'aisbench')"` 得 `<pkg>`。派单前读 `<pkg>/dispatch-kit/README.md`（派单方最小充分集）、`<pkg>/skills/ascend-llm-router/references/top-input.md` 及其 `top-input/contract.md`，以及 `eval-only-external-acc` 场景的示例与 playbook；示例只示范结构，不照抄 host、路径与端口。
 2. **被测服务**：`evaluation.service` 取 service.json 的 endpoint/model（`service_id` 键名照契约写，health_path 取部署的健康路径）；服务必须已健康、冒烟通过且加载验证完成后才派单。
-3. **事实与授权只收紧**：`task.control_node` 是本角色所在节点；`nodes.<id>` 只写 host、allowed_root、python（须能 `from jsonschema import Draft202012Validator`）。tester 的 `machine_id` 取 CLI 实际执行位置的 `/etc/machine-id`：本角色在容器内时取容器内值。该文件为空（常见于借用容器）时不得用宿主值代替，交 needs_input 说明需由操作者为容器写入 32 位十六进制 machine-id。tester 在本容器内时按契约写 `container`（完整 64 位 ID）与 `container_work_root`（取 `<evidence_dir>/workflow/aisbench/tester-work/<task.id>`）；子代理物化 plan 时会按其 AGENT.md 的规则处理。可写根由本角色在证据区内分配（resource_grant 不提供可写根）：`allowed_root`（及 `evaluation.tester.work_root`）＝`<evidence_dir>/workflow/aisbench/work`，`deliverables.local_dir`＝`<evidence_dir>/workflow/aisbench/deliverables`，两者分开；这样报告中的证据都可相对 evidence_dir 引用。
-4. **校验与调起**：写 `evidence/workflow/aisbench/dispatch/<seq>-eval-<mode>/top_input.json` 与 `aisbench-task.json`，先运行 `deploy-eval-v2 validate-top-input --request <top_input>`（CLI 未装时按 `<pkg>/skills/ascend-llm-router/references/installation.md` 安装到控制节点解释器），`valid=false` 时修正事实后重校，不带缺口派单。每次评测用新 task.id（如 `eval-perf-original-r0`、`eval-acc-candidate-r3`）。调起（Agent 用注册名 aisbench-agent）时在提示中写明包根 `<pkg>` 与信封路径，不附历史对话。
+3. **事实与授权只收紧**：`task.control_node` 是本角色所在节点；`nodes.<id>` 只写 host、allowed_root、python（须能 `from jsonschema import Draft202012Validator`）。tester 的 `machine_id` 取 CLI 实际执行位置的 `/etc/machine-id`：本角色在容器内时取容器内值。该文件为空（常见于借用容器）时不得用宿主值代替，交 needs_input 说明需由操作者为容器写入 32 位十六进制 machine-id。tester 在本容器内时按契约写 `container`（完整 64 位 ID）与 `container_work_root`（取 `<workspace>/a/<task.id>-t`）；子代理物化 plan 时会按其 AGENT.md 的规则处理。可写根由本角色在工作区内分配（resource_grant 不提供可写根），两者分开：
+   - `allowed_root`（及 `evaluation.tester.work_root`）＝`<workspace>/a`：**真实短目录**，不能是软链接，祖先路径也不能含软链接（deploy-eval-v2 发布时会拒收）。runtime 的控制 socket 落在 `<allowed_root>/<task.id>/.runtime/control.sock`，Linux 规定这个路径不得超过 107 字节，所以不能放在证据区的深层目录下。
+   - `deliverables.local_dir`＝`<evidence_dir>/workflow/aisbench/deliverables`：报告与证据落这里，可相对 evidence_dir 引用；不受 socket 长度限制。
+4. **校验与调起**：写 `evidence/workflow/aisbench/dispatch/<seq>-eval-<mode>/top_input.json` 与 `aisbench-task.json`，先运行 `deploy-eval-v2 validate-top-input --request <top_input>`（CLI 未装时按 `<pkg>/skills/ascend-llm-router/references/installation.md` 安装到控制节点解释器），`valid=false` 时修正事实后重校，不带缺口派单。每次评测用新的**短** task.id：`p-` 或 `a-`（perf/acc）＋ `o`/`b`/`c`（original/model_best/candidate）＋ 轮号，如 `p-o0`、`a-c3`；重派用新后缀（`p-o0b`）。派单前计算 `len("<allowed_root>/<task.id>/.runtime/control.sock")`（按字节）：超过 107 时不派单，也不用软链接或别的目录绕开——交 needs_input，说明 run_root 过深、需操作者缩短。调起（Agent 用注册名 aisbench-agent）时在提示中写明包根 `<pkg>` 与信封路径，不附历史对话。
 5. **验收报告**：核对 `status` 四项、task_id、逐 case `performance_validity` / `accuracy.validity`、perf 的 `metric_stage`、acc 的 `max_out_len` 与 `truncated_samples`，以及证据路径实在落盘；报告只是 claim，派单方据原始件复核后才写入工作账。子代理不部署、不释放、不改源码、不做 profiling、不决定保留/回退/停止——这些归本角色。
 
 profile-agent 经 subagents 注册为原生子代理，用 Agent 按注册名调起并等待真实报告；任务书按其统一 JSON 契约写（purpose/data_source/workload/requirements/constraints/output），服务与负载的真实参数来自本次部署与冻结口径。其包级 references（collection_scenarios/data_guide/db_queries/msprof-analyze-cli）不随技能物化，调起时在提示中给出基准路径。子代理不改部署与负载、不重启服务、不决定模型循环停止——这些归本角色。
@@ -102,8 +104,11 @@ flowchart TD
 
 PRELUDE 的框架基线与本角色不同量具，只作口径对照与只读引用。对已部署的 original 依次派两次 `eval_only`：
 
-1. **perf**：`eval_mode=perf`，`evaluation.params` 按冻结负载原样物化，信封 `measurement.repeats≥3`（预热由 `num_warmups` 排除 JIT），不开 profiler。逐 case 核对 `performance_validity=VERIFIED`、实际负载与归一化件；不挑最好单次，服务失败、空数据、覆盖不足、UNVERIFIED 或口径漂移的读数不进判定。取有效 case 的中位数，计算本量具噪声带。
-2. **acc**：`eval_mode=acc`，`evaluation.dataset={"id":"gpqa","split":"diamond","scope":"full"}`，单个 GPQA-Diamond 全量 case；`evaluation.params.max_out_len` 显式给出：取被测服务 `max-model-len` 减 1024（为 GPQA 提示词留余量），上限 32768，不使用模板缺省 512——思考型模型（如 Qwen3）在 512 下几乎全部截断在思考中途，读数退化为随机水平。核对 `accuracy.validity=VERIFIED`、`num_samples=198`、原生证据在场，以及子代理报告的 `truncated_samples`（输出 token 数达到 `max_out_len` 的样本数）。截断占比超过 `kernel.accuracy_max_truncated_pct`（缺省 5%）的读数不能作锚，workflow-evaluate 会拒收：在 `max-model-len` 允许的范围内已用满 `max_out_len` 仍超限时，交 needs_input 说明冻结配方的上下文长度不足以测该模型的整网精度，不换数据集或子集。UNVERIFIED 不能作锚：补齐证据或重测，无法补齐交 needs_input。
+1. **perf**：`eval_mode=perf`，`evaluation.params` 按冻结负载物化，信封 `measurement.repeats≥3`（预热由 `num_warmups` 排除 JIT），不开 profiler。deploy-eval-v2 口径的两条硬规则：
+   - **`steady_state=false`**，`formal_requests` 取并发的 10 倍以上：当前 CLI 在 `steady_state=true` 时自行重算稳态窗口，与已装 AISBench（3.1.x）summary 的 stable 时长定义不一致，读数恒判 `SUMMARY_TIMING_MISMATCH`（上游已知缺陷）。锚与候选同工具同口径，不影响相对判定；冻结 spec 要求稳态口径时在交付中披露这一偏离。
+   - **不写 `shared_prefix_ratio`**（含 0）：只要 case 里有这个键，CLI 就要求前缀路由的 metrics 证据，而 `eval_only` 的外部服务无法绑定 metrics，读数必然 UNVERIFIED。冻结负载要求前缀比例 >0 时，该口径本工具测不了，交 needs_input 或在交付中披露为未测项。
+   逐 case 核对 `performance_validity=VERIFIED`、实际负载与归一化件；不挑最好单次，服务失败、空数据、覆盖不足、UNVERIFIED 或口径漂移的读数不进判定。取有效 case 的中位数，计算本量具噪声带。
+2. **acc**：`eval_mode=acc`，`evaluation.dataset={"id":"gpqa","split":"diamond","scope":"full"}`，单个 GPQA-Diamond 全量 case；`evaluation.params.max_out_len` 显式给出：取被测服务 `max-model-len` 减 1024（为 GPQA 提示词留余量），上限 32768，不使用模板缺省 512——思考型模型（如 Qwen3）在 512 下几乎全部截断在思考中途，读数退化为随机水平。`evaluation.params.timeout_seconds` 同样显式给出：按 `198 × max_out_len ÷ 服务实测输出吞吐（token/s）× 1.5` 估算，且不少于 3600——模板缺省 3600 秒在长输出下会超时（真机 Qwen3-0.6B、`max_out_len=3072`、并发上限 4 时一小时只完成 130 题），超时判 `operation.failed`、读数全部作废。核对 `accuracy.validity=VERIFIED`、`num_samples=198`、原生证据在场，以及子代理报告的 `truncated_samples`（输出 token 数达到 `max_out_len` 的样本数）。截断占比超过 `kernel.accuracy_max_truncated_pct`（缺省 5%）的读数不能作锚，workflow-evaluate 会拒收：在 `max-model-len` 允许的范围内已用满 `max_out_len` 仍超限时，交 needs_input 说明冻结配方的上下文长度不足以测该模型的整网精度，不换数据集或子集。UNVERIFIED 不能作锚：补齐证据或重测，无法补齐交 needs_input。
 3. 判定轴与锚同一指标族同一单位（throughput_qps＝AISBench 输出 token 吞吐；ttft/tpot/itl_ms＝中位数）；request_throughput（req/s）异量纲不得混算。
 4. 写 `evidence/workflow/baseline/anchor.json`：`{"schema_version":1,"tool":"deploy-eval-v2","metrics":{"throughput_qps":…,"ttft_ms":…,…},"noise_band_pct":…,"accuracy":{"value":…,"num_samples":198,"max_out_len":…,"truncated_samples":…,"validity":"VERIFIED","evidence":[…]},"evidence":[…]}`。metrics 必须含 judge 指标与全部 no_regression 轴；evidence 为相对 evidence_dir 的报告、归一化件与原生结果路径（子代理报告给的是绝对路径，写入前换算为相对 evidence_dir）。锚一经发布即冻结：每条 history 记录都绑定写入时锚文件的 sha256，命令发现任一记录与现锚不符即拒绝判定；量具、负载或 AISBench/数据集改变时，在已有模型测量后不能就地重建锚——如实记录为口径缺口并按 Z 交付，不能混用两代锚的读数。
 
@@ -161,7 +166,7 @@ Python 核 import；Triton 用独立 cache/新进程证明 JIT；AscendC/C++ 核
 按 C 部署 candidate；复制冻结 recipe 到 workspace，经 `--candidate-resolved` 仅覆盖逐服务隔离加载/cache/cwd 路径（Python overlay、Triton cache、custom OPP、cwd 下的隔离源码等）。路径列表类变量（`PYTHONPATH`/`LD_LIBRARY_PATH`/`ASCEND_CUSTOM_OPP_PATH`/`PATH`）只能在 bootstrap 原值之前前置，不能整值替换，否则 CANN set_env 设下的路径与已装 custom OPP 会被冲掉。多目标产物先分发并核验载体指纹，节点、资源、argv 和通信配方不能漂移。
 
 1. **perf**：按 D 完全同口径派 `eval_only` perf，`repeats≥3`、同一节点集同窗双侧对照；需要时释放 candidate、重新部署 model_best/original 测对照后切回，不能用数小时前单侧读数归因小收益。
-2. **acc**：同一 candidate 部署上派 `eval_only` acc（GPQA-Diamond 全量，`max_out_len` 与锚相同）。准确率写入本轮 history 的 `accuracy`，由 workflow-evaluate 对照锚判门：`validity≠VERIFIED`、下降超过 `kernel.accuracy_max_drop_pp` 或截断占比超过 `kernel.accuracy_max_truncated_pct` 即按精度失败回退（候选输出失控写满长度也是精度劣化的症状）；`max_out_len` 或样本数与锚不同的读数不可比，命令拒收，须同口径重测。不挑重测结果、不因门禁失败换数据集或子集重跑。GPQA 全量每轮都要跑，耗时随模型规模与 `max_out_len` 增长，开轮前把它计入剩余预算。
+2. **acc**：同一 candidate 部署上派 `eval_only` acc（GPQA-Diamond 全量，`max_out_len` 与锚相同，`timeout_seconds` 按 D 的规则重估）。准确率写入本轮 history 的 `accuracy`，由 workflow-evaluate 对照锚判门：`validity≠VERIFIED`、下降超过 `kernel.accuracy_max_drop_pp` 或截断占比超过 `kernel.accuracy_max_truncated_pct` 即按精度失败回退（候选输出失控写满长度也是精度劣化的症状）；`max_out_len` 或样本数与锚不同的读数不可比，命令拒收，须同口径重测。不挑重测结果、不因门禁失败换数据集或子集重跑。GPQA 全量每轮都要跑，耗时随模型规模与 `max_out_len` 增长，开轮前把它计入剩余预算。
 - 进入 Q 的前提仍是本轮算子全集精度与 O 段集成验证已通过；这两项失败不部署 candidate、不产生带 metrics 的历史记录。健康/冒烟不是精度证据。
 - 记录累计吞吐变化 `(candidate/original-1)*100` 与本轮增量 `(candidate/model_best-1)*100`，original 指自测锚；时延方向相反。核对 objective 的绝对 SLO 和无回退轴，记录 TTFT/TPOT/ITL。
 - 噪声内差异不证明改善。服务不稳、加载错误或口径漂移时作废读数，修复后重测。算子 speedup、MFU、Amdahl 估算只能解释，不能替代实测。
@@ -214,7 +219,6 @@ python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" workflow-
     aisbench/                      # 子代理评测派单与交付区（见 §2 第 3 点）
       dispatch/<seq>-eval-<mode>/  # top_input.json、aisbench-task.json、report.json
       deliverables/<task.id>/      # deliverables.local_dir：deploy-eval-v2 任务根（请求、冻结件、证据）
-      work/<task.id>/              # allowed_root（及 tester work_root）：runtime 与 AISBench 原生结果
     round-001/
       profiling/                   # profiling-task、子代理 report 与逐 rank 数据
       hotspots.json                # 归因候选与负结果
@@ -233,6 +237,7 @@ python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" workflow-
     checkpoint.json                # 测量间候选计数、预算与证据引用
     final_report.md                # 最终结论、证据、候选、算子与模型效果
   scratch/                         # 隔离工程、载体与本次 cache
+  a/<task.id>/                     # allowed_root（及 tester work_root）：runtime 与 AISBench 原生结果（短路径，见 §2 第 3 点）
   proposals/                       # 完整快照
   <process.result_path 指定文件>    # 只在结束时原子交付
 ```

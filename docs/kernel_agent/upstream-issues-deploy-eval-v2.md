@@ -14,6 +14,8 @@
 | 4 | existing 模式无法表达「物理卡号 → 容器逻辑号」：同一个 `devices` 既喂 `npu-smi`（物理号）又喂 `ASCEND_RT_VISIBLE_DEVICES`（逻辑号） | 高 | 只挂部分卡的非特权借用容器上，卡号非 0 时无论 `devices` 填什么都无法部署 |
 | 5 | 服务进程启动即退出时，runtime 不感知，直到 `startup_timeout_seconds` 才判失败 | 低 | 失败要等满启动超时（本次 1800s）才可见，浪费卡时、延误排障 |
 | 6 | 控制端在容器内时，`eval_only` 的 tester 按契约写 `container` 就被强制走 `docker exec`，容器内无 docker 必然失败 | 高 | 「在借用容器里派单评测已有服务」这一形态无法按契约执行 |
+| 7 | runtime 控制 socket 固定在 `<任务根>/.runtime/control.sock`，任务根稍深就超过 Linux `sun_path` 107 字节上限；又不允许用软链接缩短 | 中 | 任务根只能放在很浅的真实目录下，深层工作区（如编排器 run 目录）直接 `start-task` 崩溃 |
+| 8 | `steady_state=true` 时 CLI 自行重算的稳态窗口与 AISBench 3.1.x summary 的 stable 时长不一致，读数恒判 `SUMMARY_TIMING_MISMATCH` | 中 | 稳态口径的 perf 读数全部 UNVERIFIED，只能退回 total 口径 |
 
 ---
 
@@ -263,3 +265,50 @@ File ".../deploy_eval_v2/container_tester.py", line 22, in __init__
 ### 建议
 - external_eval 路径也传入 `verified_local_container`：控制端经 `/.dockerenv` 自证在容器内，且 tester.machine_id 等于本机值时，按本地执行。
 - 或在契约中明确：控制端与 tester 同在一个容器时，`eval_only` 的 tester 不写 `container`。并相应修改 `contract.md` 那条「同机也一样」的规定。
+
+---
+
+## 问题 7：runtime 控制 socket 路径受任务根深度限制，又不允许软链接缩短（中）
+
+（来源：2026-11-24 另一环境实测，115 机 `yk-vllm` 容器，kernel 派单 `eval_only`。）
+
+### 现象
+- 任务根 `/data1/yk-tuner/tuner-workflow/runs/kernel-r5-20261121/kernel/c0-r1/evidence/workflow/aisbench/work/eval-perf-original-r0` 下的 socket 路径为 143 字节，`start-task` 失败：`OSError: AF_UNIX path too long`。runtime 没有启动，`task.jsonl` 只有 `task.initialized`。
+- 改用软链接缩短到 102 字节后，`publish-task` 拒收：`publication_receiver.py:25` 的 `any(p.is_symlink() for p in (root,*root.parents))` → `ValueError('install root')`，`UNKNOWN_OUTCOME`。
+- 改用真实短目录（同为 102 字节）后成功。
+
+### 代码行为
+- 控制 socket 固定在任务根下的 `.runtime/control.sock`；Linux `sun_path` 上限 108 字节（含结尾 NUL，可用 107）。
+- 任务根由 `allowed_root/task.id` 派生，接入方的工作区一般位于编排器 run 目录深处，很容易超长。
+- 发布阶段禁止任务根的任何上级目录是软链接，常见的「用短软链接缩短路径」做法因此不可用。
+
+### 影响
+只要接入方的工作区路径较深，`start-task` 就会崩溃，而前面的准备链（含 `check-ready`）全部显示通过，问题直到启动时才暴露。
+
+### 建议
+- 把控制 socket 放到不随任务根深度变化的位置：`$XDG_RUNTIME_DIR/deploy-eval-v2/<task 摘要>.sock`、`/tmp` 下按任务摘要命名的短路径，或 Linux 抽象命名空间 socket。
+- 至少在 `check-ready` 中计算 socket 路径长度，超长时提前拒绝并给出明确错误码，而不是在 `start-task` 时抛 `OSError`。
+
+### 接入方处理
+kernel 把 `allowed_root` 固定为工作区下的真实短目录 `<workspace>/a`，task.id 用短格式（如 `p-o0`），派单前和接单前都检查 socket 路径长度。
+
+---
+
+## 问题 8：`steady_state=true` 的稳态窗口与 AISBench 3.1.x 不一致（中）
+
+（来源同问题 7。）
+
+### 现象
+perf 三个 case 全部请求成功（48/48），归一化统计段为 `stable`，但都判 `performance_validity=UNVERIFIED`，原因 `SUMMARY_TIMING_MISMATCH`：AISBench summary 的 stable 时长为 9.061/8.908/8.848 s，CLI 按请求时间戳重算的稳态窗口为 8.273/8.127/8.074 s，偏差约 9%，超过 1% 容差。
+
+### 代码行为
+`performance_evidence.py:85-91`：`steady_state=true` 时，`timing_window()`（同文件 14-28 行）把「在飞请求数第二次达到并发上限」到「最后一次处于并发上限」定义为稳态窗口，再要求它与 summary 的 stable `Benchmark Duration` 相差不超过 1%，且请求数相等。文件头注明字段口径对照的是 AISBench 提交 `aff1554`；现场 AISBench 版本为 3.1.20260630，两边对稳态窗口的定义显然不同。
+
+`steady_state=false`（total 口径）不受影响：接入方在另一台机器上用 total 口径实测为 VERIFIED。
+
+### 建议
+- 以所装 AISBench 版本的 stable_stage 定义为准，对齐 `timing_window()`；或者直接采用 AISBench summary 的 stable 时长与请求数，CLI 只做一致性的弱校验。
+- 在 `check-ready` 或 preflight 中记录并核对 AISBench 版本，口径未适配的版本给出明确提示。
+
+### 接入方处理
+kernel 规定 deploy-eval-v2 的 perf 用 `steady_state=false`，`formal_requests` 不少于并发的 10 倍；锚与候选同工具同口径，不影响相对判定。另外，`shared_prefix_ratio` 只要出现在 case 中（即使为 0）就会要求前缀路由的 metrics 证据，而 `eval_only` 的外部服务无法绑定 metrics。这一点属于接入方的用法问题，kernel 已规定 `eval_only` 不写该键。

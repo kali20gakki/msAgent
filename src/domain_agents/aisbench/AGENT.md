@@ -45,10 +45,17 @@ tools: Read, Glob, Grep, Bash, Write, Edit
 - 不读历史任务目录、归档或回收站；不修改 `<pkg>/skills/` 与 `<pkg>/ascend_llm_cli/` 下任何文件。
 - **tester 与控制端同在一个容器时（已知上游缺陷）**：当前 CLI 的 external_eval 路径只要 tester 带 `container` 就改走 `docker exec`（`ContainerTester`），而容器内没有 docker，评测必然失败。top_input 按契约照写 `container`/`container_work_root`；物化 `prepare-inputs` 的 `tester` 时，若 `tester.machine_id` 等于本机 `/etc/machine-id` 且 `/.dockerenv` 存在（即 tester 就是当前容器），去掉 `container` 与 `container_work_root`，使 AISBench 在本地（即本容器内）执行。把这一偏离及判据（两项比对的原始输出）写进审阅证据与报告 `deviations`。判据不成立时不做此处理，按契约执行。
 - `/etc/machine-id` 为空或不是 32 位十六进制时停止回报，不用宿主值代替。
+- **准备链前的路径检查**（不满足即 `REJECTED`，不进入任何 CLI 阶段）：
+  - `len("<allowed_root>/<task.id>/.runtime/control.sock")` 按字节不超过 107。runtime 的控制 socket 落在这里，超长时 `start-task` 会以 `AF_UNIX path too long` 崩溃。
+  - `allowed_root`、`evaluation.tester.work_root` 及其所有上级目录都不是软链接（`os.path.realpath` 与原路径一致）。`publish-task` 拒收含软链接的任务根。
+  - 两项都不能由你改路径或建软链接绕开：如实列出实测长度或软链接位置，交回派单方。
 
 ### 4.2 性能（`eval_mode=perf`）
 
-- 对 `evaluation.service` 指向的服务评测。负载取自 `evaluation.params`（concurrency、input_tokens、output_tokens、formal_requests、num_warmups、steady_state、request_rate、shared_prefix_ratio 等 case 已声明字段），物化进 `cases[]` 并标为用户显式值；不得为观测更多数据改动负载。`measurement.repeats=N` 时在同一评测任务内物化 N 个参数完全相同的 perf case，case_id 为 `<case_id_prefix>-r1 … -rN`，顺序执行；未给时 N=1。
+- 对 `evaluation.service` 指向的服务评测。负载取自 `evaluation.params`（concurrency、input_tokens、output_tokens、formal_requests、num_warmups、steady_state、request_rate 等 case 已声明字段），物化进 `cases[]` 并标为用户显式值；不得为观测更多数据改动负载。
+- **不物化 `shared_prefix_ratio`**（含 0）：case 只要有这个键，CLI 就要求前缀路由的 metrics 证据，而 `eval_only` 的外部服务无法绑定 metrics，结果必然 UNVERIFIED。派单给了这个键时：值为 0 则丢弃，并在 `deviations` 中记录；值大于 0 则 `REJECTED`，说明本工具无法测该口径。
+- `steady_state=true` 时，当前 CLI 在已装 AISBench 3.1.x 上恒判 `SUMMARY_TIMING_MISMATCH`（上游已知缺陷，CLI 重算的稳态窗口与 AISBench summary 定义不一致）。派单方应给 `steady_state=false`；仍给 true 时照常执行，但在 `issues` 中写明该已知原因，不擅自改值。
+- `measurement.repeats=N` 时在同一评测任务内物化 N 个参数完全相同的 perf case，case_id 为 `<case_id_prefix>-r1 … -rN`，顺序执行；未给时 N=1。
 - 每个 perf case 结束后，从 `evaluation.completed` 的 `result_ref`（`results/<operation>/stage-result.json`）定位同目录 `benchmark/outputs/<时间戳>/`（含 `performances/`）为 AISBench 原生时间戳目录，运行 `python <归一化脚本> --run-dir <该目录> --output <task_root>/agent-output/<case_id>/perf_normalized.json`。
 - **统计段必须与 case 一致**：deploy-eval-v2 只在 `steady_state=true` 时对 `stable` 段、否则对 `total` 段判 `performance_validity`；归一化脚本总是优先取 `stable` 段。核对 `perf_normalized.json` 的 `metric_stage` 等于该 case 应取的段（`steady_state=true`→`stable`，否则→`total`）；不一致时该 case 的 `metrics` 写 `null`、`performance_validity` 记 `UNVERIFIED`，在 `issues` 写明两侧统计段，不得把另一段的读数当本 case 结果。
 - 报告指标按下表映射，读不到的键不写、不填零：`throughput_qps ← output_throughput`（输出 token/s）、`ttft_ms ← median_ttft_ms`、`tpot_ms ← median_tpot_ms`、`itl_ms ← median_itl_ms`、`request_throughput ← request_throughput`（req/s，异量纲，仅作参考）。
@@ -56,7 +63,7 @@ tools: Read, Glob, Grep, Bash, Write, Edit
 
 ### 4.3 精度（`eval_mode=acc`）
 
-- 只支持 GPQA-Diamond 全量 198 题 + `gpqa_gen_0_shot_str`。`evaluation.params.max_out_len` 由派单方给出时物化进 acc case 并标为用户显式值；未给时不要自行改动模板值，但在 `issues` 中注明使用了模板缺省值。
+- 只支持 GPQA-Diamond 全量 198 题 + `gpqa_gen_0_shot_str`。`evaluation.params` 里的 `max_out_len`、`timeout_seconds`、`concurrency` 由派单方给出时物化进 acc case，并标为用户显式值；未给时不要自行改动模板值，但在 `issues` 中注明使用了模板缺省值（`max_out_len=512`、`timeout_seconds=3600`）。长输出下 3600 秒会超时，超时后评测判 `operation.failed`，读数全部作废。
 - 准确率、样本数与有效性只转发评测器结果，不从预测文件重算：`value`、`num_samples`、`dataset` 等取自 `evaluation.completed` 的 `result_ref` 指向的 `stage-result.json` 的 `accuracy` 段（事件本身只带 `accuracy_validity`），`validity` 取事件的 `accuracy_validity`。日志或 summary 缺失时保持 `UNVERIFIED` 并保留原值。
 - **截断统计（必做）**：定位同目录 `benchmark/outputs/<时间戳>/predictions/` 下的预测 JSONL，用 tester 的解释器（含 transformers）运行 `python <截断统计脚本> --predictions <该文件> --tokenizer <tester.model_path> --max-out-len <case 的 max_out_len> --output <task_root>/agent-output/<case_id>/truncation.json`，把 `truncated_samples` 与 `max_out_len` 写进报告 `accuracy`。截断多不改变 `validity`（那是评测器的判断），但要在 `issues` 中写明截断占比；是否可用于门禁由派单方的 workflow-evaluate 判定。脚本运行失败时 `truncated_samples` 写 `null` 并在 `issues` 说明，派单方会拒收该读数。
 

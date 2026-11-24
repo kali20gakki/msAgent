@@ -57,8 +57,14 @@ class KernelRoleTextTests(unittest.TestCase):
                       "vllm-model-service", "aisbench-agent", "deploy-eval-v2", "eval_only",
                       "baseline/anchor.json", "accuracy_max_drop_pp", "accuracy_max_truncated_pct",
                       "max_out_len", "truncated_samples", "GPQA-Diamond", "--candidate-resolved",
-                      "profile-agent", "op-mfu-profiler"):
+                      "profile-agent", "op-mfu-profiler",
+                      # 真机 115（11-24）：socket 路径超长、软链接被拒、稳态口径恒 MISMATCH、
+                      # 前缀键强制 metrics 分支、GPQA 长输出超时——派单规则必须写在提示词里。
+                      "<workspace>/a", "control.sock", "107", "软链接", "steady_state=false",
+                      "shared_prefix_ratio", "timeout_seconds"):
             self.assertIn(name, prompt)
+        # 证据区深层目录作 allowed_root 会让 socket 超过 107 字节（真机 143 字节崩溃）。
+        self.assertNotIn("workflow/aisbench/work", prompt)
         # 旧测量链与「整网精度未测」叙事随子代理接入退役；deploy-eval-v2 的部署链路
         # （启动环境覆盖、argv 迁移拆分）本次不接入，提示词不再教它。
         for name in ("model-profiling-analysis", "aisbench-model-benchmark", "run-aisbench-evaluation",
@@ -80,7 +86,10 @@ class KernelRoleTextTests(unittest.TestCase):
         for phrase in ("aisbench-task.json", "top_input", "validate-top-input", "eval_only",
                        "repeats", "parse_aisbench_result.py", "count_truncated_predictions.py",
                        "throughput_qps ← output_throughput", "metric_stage", "truncated_samples",
-                       "/.dockerenv", "GPQA-Diamond", "data_json", "ascend-llm-router"):
+                       "/.dockerenv", "GPQA-Diamond", "data_json", "ascend-llm-router",
+                       # 接单前路径检查与物化规则（真机 115 的三类失败）。
+                       "control.sock", "107", "realpath", "不物化 `shared_prefix_ratio`",
+                       "SUMMARY_TIMING_MISMATCH", "timeout_seconds"):
             self.assertIn(phrase, text)
         # 部署/释放不接入：信封不再有启动环境覆盖，也不教部署技能。
         for phrase in ("launch_overrides", "env_prepend", "ascend-llm-deployment", "ascend-llm-release"):
