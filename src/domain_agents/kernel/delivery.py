@@ -221,11 +221,9 @@ def deliver(context: KernelContext, plan_ref: str, label: str, *, summary: str,
             status: str = "completed", confidence: str = "low") -> dict:
     if status not in {"completed", "partial"}:
         raise ContractError("deliver requires completed/partial; use negative-result for no-proposal statuses")
-    from .model_loop import validate_model_stop
-    budget_exhausted = status == "partial"
+    from .model_loop import validate_model_stop, RESERVE_SECONDS
+    budget_exhausted = context.remaining(allow_expired=True) <= RESERVE_SECONDS
     if context.brief["process"].get("round_budget"):
-        from .model_loop import RESERVE_SECONDS
-        budget_exhausted = context.remaining(allow_expired=True) <= RESERVE_SECONDS
         validate_model_stop(context, result_object(context, status=status, detail=summary, proposals=[],
                             turns_used=turns_used, runtime=runtime, budget_exhausted=budget_exhausted))
     else:

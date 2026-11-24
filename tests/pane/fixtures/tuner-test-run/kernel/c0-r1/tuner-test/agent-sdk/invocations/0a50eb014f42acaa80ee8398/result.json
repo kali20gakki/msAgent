@@ -1,0 +1,81 @@
+{
+ "role_id": "test-reviewer",
+ "run_id": "tuner-test",
+ "invocation_id": "4e2656286dfb4082be34bc205140f8e6",
+ "status": "completed",
+ "text": "Independent review complete for scope=main. My own fixture (receipt 93a3701a973fab4e586dbd483cea0c0e) confirms: transpose_copy is tunable; cache-layout is eligible (accuracy_pass=true) and has the largest eligible saving (800-400=400), beating tile-copy (200) while unsafe-skip is correctly excluded despite its larger raw 700 saving; projected total latency 2000-400=1600 and gain 400/2000=20.0%. The provided nested_review satisfies scope=optimizer with approved=true and carries a different receip",
+ "data": {
+  "status": "success",
+  "role_id": "test-reviewer",
+  "run_token": "f6b4b59c538a3966169f2cfc",
+  "receipt": "93a3701a973fab4e586dbd483cea0c0e",
+  "synthetic": true,
+  "scope": "main",
+  "candidate_id": "cache-layout",
+  "selected_op": "transpose_copy",
+  "baseline_us": 800,
+  "candidate_us": 400,
+  "saved_us": 400,
+  "accuracy_pass": true,
+  "total_latency_us": 2000,
+  "projected_total_latency_us": 1600,
+  "projected_e2e_gain_pct": 20.0,
+  "approved": true,
+  "verified": {
+   "selected_op": "transpose_copy",
+   "operator_tunable": true,
+   "candidate_eligible": true,
+   "accuracy_pass": true,
+   "savings_us": 400,
+   "total_latency_us": 2000,
+   "projected_total_latency_us": 1600,
+   "projected_e2e_gain_pct": 20.0,
+   "excluded_candidates": [
+    {
+     "id": "unsafe-skip",
+     "reason": "accuracy_pass=false",
+     "would_be_saved_us": 700
+    }
+   ],
+   "other_eligible_candidates": [
+    {
+     "id": "tile-copy",
+     "saved_us": 200
+    }
+   ]
+  },
+  "checks": {
+   "scope_main": true,
+   "operator_tunable": true,
+   "candidate_valid_and_eligible": true,
+   "accuracy_requirements_hold": true,
+   "savings_arithmetic_correct": true,
+   "projected_latency_and_gain_correct": true,
+   "best_eligible_candidate_selected": true,
+   "nested_review_scope_optimizer": true,
+   "nested_review_approved": true,
+   "nested_review_receipt_independent": true
+  },
+  "nested_review": {
+   "role_id": "test-reviewer",
+   "run_token": "f6b4b59c538a3966169f2cfc",
+   "receipt": "4b5279c8f110b81e0f15bd3a236a873b",
+   "scope": "optimizer",
+   "candidate_id": "cache-layout",
+   "saved_us": 400,
+   "projected_e2e_gain_pct": 20.0,
+   "approved": true
+  },
+  "notes": [
+   "Fixture values independently retrieved via get_reviewer_fixture; no optimizer- or analyst-supplied numbers were reused.",
+   "unsafe-skip has a larger raw saving (700) but is correctly excluded on accuracy grounds.",
+   "20.0% is a predicted latency-reduction ratio in synthetic data, not a throughput speedup.",
+   "All data is synthetic; no hardware commands were run and no source was modified."
+  ]
+ },
+ "backend_session_id": "11446093-7899-4eed-a1eb-fa00c13c14e1",
+ "native_agent_id": "a0f9bf2c72ca097c4",
+ "usage": {},
+ "trace_dir": "./kernel/c0-r1/tuner-test/agent-sdk/invocations/0a50eb014f42acaa80ee8398",
+ "error": null
+}

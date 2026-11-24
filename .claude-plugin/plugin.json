@@ -1,0 +1,68 @@
+{
+  "name": "msagent-tuner2",
+  "displayName": "msAgent Tuner 2",
+  "version": "0.1.0",
+  "description": "The second-generation msAgent Tuner pane, packaged from the tuner-orchestration branch after the domain-chain refactor (kernel slot as DOMAIN_KERNEL, kernel interruption/resume, OptiX domain, crash containment): start a run (python src/run.py tuner run), follow its phases, and see the Agent SDK's root agent and every native subagent (text, tools, terminal state) in a live pane, read from Claude's own transcripts with the SDK trace as fallback.",
+  "author": {
+    "name": "msAgent"
+  },
+  "license": "MulanPSL-2.0",
+  "keywords": [
+    "msagent",
+    "tuner",
+    "ascend",
+    "npug",
+    "subagent",
+    "pane"
+  ],
+  "userConfig": {
+    "repoRoot": {
+      "type": "string",
+      "title": "msagent repository",
+      "description": "The checkout that holds src/run.py and .venv. Empty uses the workspace's root, walks up, then falls back to the msagent repository shipped inside the plugin itself.",
+      "default": ""
+    },
+    "python": {
+      "type": "string",
+      "title": "Python",
+      "description": "The interpreter that has the tuner and claude-agent-sdk installed (usually <repo>/.venv/bin/python). Empty uses <repo>/.venv/bin/python, then python3.",
+      "default": ""
+    },
+    "model": {
+      "type": "string",
+      "title": "Model name",
+      "description": "The default model record name a run is started with (tuner run --model). Empty means every /msagent-tuner2 must say --model itself.",
+      "default": ""
+    },
+    "config": {
+      "type": "string",
+      "title": "e2e config",
+      "description": "Passed as --config (the e2e config file, resolved from the checkout when relative).",
+      "default": "e2e_config.yaml"
+    },
+    "dataset": {
+      "type": "string",
+      "title": "Golden dataset",
+      "description": "Passed as --dataset (the golden qa jsonl). The preflight gate PF-8 reads it from the CLI only, not from the yaml. Empty leaves the flag off.",
+      "default": ""
+    },
+    "pathPrefix": {
+      "type": "string",
+      "title": "PATH prefix",
+      "description": "Directories (colon-separated) put in front of the run's PATH. The run needs vllm, npu-smi and ais_bench there; use it when the aisbench venv is not on the session's PATH.",
+      "default": ""
+    },
+    "maxTurns": {
+      "type": "string",
+      "title": "Agent max turns",
+      "description": "Passed as --agent-max-turns for a started run. Empty leaves the brief's own default.",
+      "default": ""
+    },
+    "paneStyle": {
+      "type": "string",
+      "title": "Pane colours",
+      "description": "auto keeps Claude Code's theme (dark or light) for every row the pane draws. light paints a white background with dark text, for a dark terminal where the pane reads poorly.",
+      "default": "auto"
+    }
+  }
+}

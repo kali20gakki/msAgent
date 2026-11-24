@@ -393,3 +393,10 @@ def test_sdk_retries_share_actual_turn_budget_and_crashes_close_unknown_usage(ke
     with pytest.raises(RuntimeError, match="interrupted"):
         asyncio.run(_run_model_loop(CrashingSDK(), kernel, brief_path, kernel.run_root, "test", progress))
     assert state(kernel)["turns_used"] == maximum
+
+
+def test_blocked_handoff_cannot_bypass_frozen_quota(kernel):
+    from domain_agents.kernel.model_loop import request_handoff
+    with pytest.raises(ContractError, match="frozen round allocation"):
+        request_handoff(kernel, "dependency missing", ["workflow/profile.log"])
+    assert state(kernel)["completed_rounds"] == 0

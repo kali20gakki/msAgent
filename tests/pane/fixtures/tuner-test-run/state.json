@@ -1,0 +1,416 @@
+{
+ "schema_version": 1,
+ "run_id": "tuner-test-run",
+ "model": "Qwen3-0.5B",
+ "updated_at": "2026-11-16T10:51:42+00:00",
+ "current_stage": "CLOSE",
+ "status": "closed",
+ "stages": [
+  {
+   "id": "INIT",
+   "status": "done",
+   "visit": 1,
+   "started_at": "2026-11-16T10:46:14+00:00",
+   "finished_at": "2026-11-16T10:46:15+00:00",
+   "reason": "intent_ready",
+   "summary": "目标吞吐 +30%，TTFT ≤ 45ms",
+   "metrics": {
+    "goal_throughput_pct": 30,
+    "ttft_limit_ms": 45
+   },
+   "steps": [],
+   "outputs": []
+  },
+  {
+   "id": "PREFLIGHT",
+   "status": "done",
+   "visit": 1,
+   "started_at": "2026-11-16T10:46:15+00:00",
+   "finished_at": "2026-11-16T10:46:18+00:00",
+   "reason": "env_ready",
+   "summary": "环境就绪：Qwen3-0.5B · 端口 18765",
+   "metrics": {},
+   "steps": [
+    {
+     "id": "env.resolve",
+     "status": "done",
+     "result": "env.resolve 完成",
+     "metrics": null,
+     "rounds": null,
+     "rounds_done": 0,
+     "rounds_detail": [],
+     "attempt": 1
+    },
+    {
+     "id": "env.preflight_check",
+     "status": "done",
+     "result": "env.preflight_check 完成",
+     "metrics": null,
+     "rounds": null,
+     "rounds_done": 0,
+     "rounds_detail": [],
+     "attempt": 1
+    },
+    {
+     "id": "env.check_aisbench",
+     "status": "done",
+     "result": "env.check_aisbench 完成",
+     "metrics": null,
+     "rounds": null,
+     "rounds_done": 0,
+     "rounds_detail": [],
+     "attempt": 1
+    },
+    {
+     "id": "env.versions",
+     "status": "done",
+     "result": "env.versions 完成",
+     "metrics": null,
+     "rounds": null,
+     "rounds_done": 0,
+     "rounds_detail": [],
+     "attempt": 1
+    }
+   ],
+   "outputs": []
+  },
+  {
+   "id": "BASELINE",
+   "status": "done",
+   "visit": 1,
+   "started_at": "2026-11-16T10:46:18+00:00",
+   "finished_at": "2026-11-16T10:47:40+00:00",
+   "reason": "baseline_ready",
+   "summary": "基线：吞吐 941 tok/s · TTFT 45.6 ms · TPOT 12.3 ms · 精度一致 98.7%",
+   "metrics": {
+    "throughput_median": 941.2882,
+    "ttft_median_ms": 45.6,
+    "tpot_median_ms": 12.3,
+    "golden_consistency": 0.987,
+    "noise_band_pct": 3.2
+   },
+   "steps": [
+    {
+     "id": "service.start",
+     "status": "done",
+     "result": "vLLM 服务已起",
+     "metrics": null,
+     "rounds": null,
+     "rounds_done": 0,
+     "rounds_detail": [],
+     "attempt": 1
+    },
+    {
+     "id": "bench.golden",
+     "status": "done",
+     "result": null,
+     "metrics": null,
+     "rounds": 3,
+     "rounds_done": 3,
+     "rounds_detail": [
+      {
+       "no": 1,
+       "label": null,
+       "status": "done",
+       "result": "golden 第 1 轮 · 采样 240 条"
+      },
+      {
+       "no": 2,
+       "label": null,
+       "status": "done",
+       "result": "golden 第 2 轮 · 采样 240 条"
+      },
+      {
+       "no": 3,
+       "label": null,
+       "status": "done",
+       "result": "golden 第 3 轮 · 采样 240 条"
+      }
+     ],
+     "attempt": 1
+    },
+    {
+     "id": "env.snapshot",
+     "status": "done",
+     "result": "env.snapshot 完成",
+     "metrics": null,
+     "rounds": null,
+     "rounds_done": 0,
+     "rounds_detail": [],
+     "attempt": 1
+    },
+    {
+     "id": "bench.perf",
+     "status": "done",
+     "result": null,
+     "metrics": null,
+     "rounds": 5,
+     "rounds_done": 5,
+     "rounds_detail": [
+      {
+       "no": 1,
+       "label": null,
+       "status": "done",
+       "result": "perf 第 1 轮 · 941 tok/s"
+      },
+      {
+       "no": 2,
+       "label": null,
+       "status": "done",
+       "result": "perf 第 2 轮 · 938 tok/s"
+      },
+      {
+       "no": 3,
+       "label": null,
+       "status": "done",
+       "result": "perf 第 3 轮 · 945 tok/s"
+      },
+      {
+       "no": 4,
+       "label": null,
+       "status": "done",
+       "result": "perf 第 4 轮 · 940 tok/s"
+      },
+      {
+       "no": 5,
+       "label": null,
+       "status": "done",
+       "result": "perf 第 5 轮 · 943 tok/s"
+      }
+     ],
+     "attempt": 1
+    },
+    {
+     "id": "bench.aggregate",
+     "status": "done",
+     "result": "性能汇总完成",
+     "metrics": null,
+     "rounds": null,
+     "rounds_done": 0,
+     "rounds_detail": [],
+     "attempt": 1
+    },
+    {
+     "id": "report.golden_compare",
+     "status": "done",
+     "result": "golden 一致率 98.7%",
+     "metrics": null,
+     "rounds": null,
+     "rounds_done": 0,
+     "rounds_detail": [],
+     "attempt": 1
+    },
+    {
+     "id": "report.baseline_summary",
+     "status": "done",
+     "result": "基线摘要就绪（吞吐 941 tok/s）",
+     "metrics": null,
+     "rounds": null,
+     "rounds_done": 0,
+     "rounds_detail": [],
+     "attempt": 1
+    }
+   ],
+   "outputs": []
+  },
+  {
+   "id": "PROFILE",
+   "status": "done",
+   "visit": 2,
+   "started_at": "2026-11-16T10:48:20+00:00",
+   "finished_at": "2026-11-16T10:50:10+00:00",
+   "reason": "profile_ready",
+   "summary": "热点 3 个，首要 npu_moe_gate",
+   "metrics": {
+    "hotspot_count": 3,
+    "top_op": "npu_moe_gate",
+    "top_op_score_pct": 31.2
+   },
+   "steps": [
+    {
+     "id": "profile.cleanup",
+     "status": "done",
+     "result": "profile.cleanup 完成",
+     "metrics": null,
+     "rounds": null,
+     "rounds_done": 0,
+     "rounds_detail": [],
+     "attempt": 1
+    },
+    {
+     "id": "profile.plan",
+     "status": "done",
+     "result": "规划 2 个负载",
+     "metrics": null,
+     "rounds": null,
+     "rounds_done": 0,
+     "rounds_detail": [],
+     "attempt": 1
+    },
+    {
+     "id": "profile.collect",
+     "status": "done",
+     "result": null,
+     "metrics": null,
+     "rounds": 2,
+     "rounds_done": 2,
+     "rounds_detail": [
+      {
+       "no": 1,
+       "label": "decode_128",
+       "status": "done",
+       "result": "采集 decode_128"
+      },
+      {
+       "no": 2,
+       "label": "prefill_2k",
+       "status": "done",
+       "result": "采集 prefill_2k"
+      }
+     ],
+     "attempt": 1
+    },
+    {
+     "id": "profile.parse",
+     "status": "done",
+     "result": null,
+     "metrics": null,
+     "rounds": 2,
+     "rounds_done": 2,
+     "rounds_detail": [
+      {
+       "no": 1,
+       "label": "decode_128",
+       "status": "done",
+       "result": "解析 decode_128"
+      },
+      {
+       "no": 2,
+       "label": "prefill_2k",
+       "status": "done",
+       "result": "解析 prefill_2k"
+      }
+     ],
+     "attempt": 1
+    },
+    {
+     "id": "profile.validate",
+     "status": "done",
+     "result": "profile.validate 完成",
+     "metrics": null,
+     "rounds": null,
+     "rounds_done": 0,
+     "rounds_detail": [],
+     "attempt": 1
+    }
+   ],
+   "outputs": []
+  },
+  {
+   "id": "DOMAIN_KERNEL",
+   "status": "done",
+   "visit": 1,
+   "started_at": "2026-11-16T10:50:10+00:00",
+   "finished_at": "2026-11-16T10:51:40+00:00",
+   "reason": "stop_exhausted",
+   "summary": "KERNEL agent 尚未交卷（无 kernel_result.json）",
+   "metrics": {},
+   "steps": [],
+   "outputs": [
+    {
+     "at": "2026-11-16T10:50:12+00:00",
+     "kind": "service.stop",
+     "text": "service.stop 完成",
+     "data": {
+      "stopped": true
+     }
+    },
+    {
+     "at": "2026-11-16T10:50:15+00:00",
+     "kind": "domain.spawn",
+     "text": "domain.spawn 完成",
+     "data": {
+      "pid": 267024
+     }
+    },
+    {
+     "at": "2026-11-16T10:51:20+00:00",
+     "kind": "domain.collect",
+     "text": "domain.collect 完成",
+     "data": {
+      "still_running": false
+     }
+    }
+   ]
+  },
+  {
+   "id": "DOMAIN_SERVING",
+   "status": "pending",
+   "visit": 0,
+   "started_at": null,
+   "finished_at": null,
+   "reason": null,
+   "summary": null,
+   "metrics": null,
+   "steps": [],
+   "outputs": []
+  },
+  {
+   "id": "DOMAIN_QUANT",
+   "status": "pending",
+   "visit": 0,
+   "started_at": null,
+   "finished_at": null,
+   "reason": null,
+   "summary": null,
+   "metrics": null,
+   "steps": [],
+   "outputs": []
+  },
+  {
+   "id": "DOMAIN_HYPERPARAM",
+   "status": "pending",
+   "visit": 0,
+   "started_at": null,
+   "finished_at": null,
+   "reason": null,
+   "summary": null,
+   "metrics": null,
+   "steps": [],
+   "outputs": []
+  },
+  {
+   "id": "CLOSE",
+   "status": "done",
+   "visit": 1,
+   "started_at": "2026-11-16T10:51:40+00:00",
+   "finished_at": "2026-11-16T10:51:42+00:00",
+   "reason": "closed",
+   "summary": "终报已生成",
+   "metrics": {},
+   "steps": [
+    {
+     "id": "final_report",
+     "status": "done",
+     "result": "终报已生成",
+     "metrics": null,
+     "rounds": null,
+     "rounds_done": 0,
+     "rounds_detail": [],
+     "attempt": 1
+    },
+    {
+     "id": "service.stop",
+     "status": "done",
+     "result": "服务已回收",
+     "metrics": null,
+     "rounds": null,
+     "rounds_done": 0,
+     "rounds_detail": [],
+     "attempt": 1
+    }
+   ],
+   "outputs": []
+  }
+ ]
+}

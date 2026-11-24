@@ -14,6 +14,8 @@
 - `process.workspace_dir` 是可写根，外部读取限 read_only_paths。从授权源码复制隔离工程到工作区，保留已有用户改动；不原地覆盖只读安装体，不写框架 baseline/、state/ 或 coordinator.db。
 - 当前框架调用均为租借型，只使用 resource_grant 的节点、卡、端口和期限。独立支持库的无租约 CPU fixture 不代表 NPU/模型验证。多机算子支持库使用 `multi_node_npu` 和显式 `targets`：先 `inspect-targets --allow-execution` 核验逐节点解释器、容器、源码及安装体，再冻结目标映射后 prepare。`identity.hardware.topology/nodes` 是身份，`resource_grant` 是资源授权；两者均不隐含 SSH、容器、源码路径或共享文件系统。普通算子可在多机 grant 中用 `single_node_npu` + 冻结 `execution_host` 选定节点；通信算子须使用覆盖全部参与节点的 collective harness。
 - 读取 `TUNER_DOMAIN_E2E_TIMEOUT_S`，与租期、process.deadline_wall_clock_s、run 可支配余量取最小值并扣除已耗时。deadline_wall_clock_s 是本次墙钟预算秒数，不是 Unix 时间戳。模型思考、编译、测量和离线解析都计时，预留回退、清场、原子交卷时间，collect 宽限不是实验预算。
+- 预算是最长允许时间，不是必须运行的时长。禁止用 sleep、定时轮询空文件或无实验的后台进程等待租约到期；模型感觉“预算不足”不能伪造 budget_exhausted。仍有可执行候选就继续工作；有真实阻塞则按 R 的 workflow-handoff 及时交接，不修改会话时钟或冻结 brief。
+
 - TUNER_DOMAIN_REAP_MARK 是宿主资源归属标识，不改写、不主动注入实验子进程。记录本次 PID/PGID 并主动停净，宿主回收只作兜底。
 - 目标判式使用 measurement_protocol.judge，是否用户显式声明另看 objective.user_goal；延迟 SLO、no_regression_axes、禁改项与噪声来自 brief。轮数限制不自行补默认值，不把吞吐目标换算成算子时延目标。
 - Kernel 策略从 brief 指向的冻结 resolved.json 的 `kernel` 段读取（兼容旧 `tuning`，两段不能并存）。启动器会提供有效配置，也可用 `kernel-config` 查看；不读取运行中修改的原始 YAML。`kernel.goal_throughput_pct` 非 null 时覆盖本角色吞吐目标，按冻结原始基线换算绝对目标，brief 本身不改；null 沿用 brief judge。此覆盖仅影响 Kernel 内部目标，不改变外层目标。`max_rounds` 是本次 Kernel 的算子优化任务上限，不是 SDK turns、checkpoint 轮号或整网复测次数；`no_gain_rounds/no_gain_pct` 控制连续完成的算子任务无可靠整网提升，null 次数禁用。有效值与来源保存在 workflow/effective-kernel-config.json。
@@ -128,7 +130,7 @@ flowchart TD
 
 一次选一个热点。选中的 CANN 候选缺源码时读取实际授权再决定获取配套版本，不为排序中的所有候选下载。不可达、无机制或需要未授权修改时记录并换候选。失败/无收益候选在本次账里留边界，无新 shape/量具/环境/证据不重复烧预算，不建跨 run 永久黑名单。
 
-首次 F 阶段建立 `evidence/workflow/candidates.json`，马上运行 `workflow-evaluate` 登记候选；之后逐项更新，不到收尾才补写。格式与实例见本包 `MODEL_LOOP_DESIGN.md`。`implementation` 必须为实际加载的累计源码/载体指纹，coverage 按授权的每个节点/卡记录 `profiled` 及报告引用；未采集记 `unknown`。每次保留实现变化后重新画像、更新指纹和候选账，同一实现不能删除已登记 ID。
+首次 F 阶段建立 `evidence/workflow/candidates.json`，马上运行 `workflow-evaluate` 登记候选；之后逐项更新，不到收尾才补写。格式与实例见本包 `references/model_loop_ledger.md`（相对于本 `agent.md` 所在目录）。`implementation` 必须为实际加载的累计源码/载体指纹，coverage 按授权的每个节点/卡记录 `profiled` 及报告引用；未采集记 `unknown`。每次保留实现变化后重新画像、更新指纹和候选账，同一实现不能删除已登记 ID。
 
 候选状态仅用 `pending/blocked/tested/out_of_scope/unavailable_source`。`pending/blocked` 均计入剩余候选：单项收益小于整网累计目标、预计低于噪声、担心精度、预计编译慢均不能直接排除，优先换下一个可执行候选；有真实缺料可 needs_input，不能伪称耗尽。`tested` 必须引用含 `candidate_id/outcome/artifacts` 的 JSON 测试记录及原始附件；outcome 为 gain/no_gain/precision_failed/execution_failed。后两种关闭状态必须引用真实领域边界或源码检索证据，不能用收益天花板冒充。全部证据路径相对 evidence_dir，不能只写自由文本结论。未完成授权节点/卡覆盖时剩余候选为 unknown，禁止报候选耗尽。
 
@@ -159,6 +161,8 @@ Bound 被证伪才返回 I，通常下一机制/修复回 K。小于噪声的正
 进入 `e2e_self_test/integrate`；若实际未做整网复验，不能将该阶段报告为完成。
 
 使用 vllm-operator-e2e-test，需编译时委托 ascend-op-rebuild。把**当前累计 best** 完整修改带入模型副本，记录 diff、文件归属、构建、安装/加载及恢复方式，不能只打包最后一个热点增量。
+
+首次修改某 Python 源文件前，执行 `python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" runtime-capture --file vllm_ascend/<实际文件>.py`，支持多个 --file；捕获所有授予节点默认解释器的实际安装根和原始 hash。随后在隔离副本调优，不直接修改安装体。交付必须包含累计 best 的真实文件（相对路径保留 vllm_ascend 包名）及 sha256，或内联 content；不能只有不可读的路径。启动器在独立审核通过、服务释放后，将该补丁按原始 hash 比较后原子安装到每台目标默认源码目录，逐节点校验，失败恢复已改节点；备份及 receipt 位于 workflow/runtime-install.json 指定目录。这样后续超参无需 PYTHONPATH overlay 即继承实际源码。当前自动安装仅支持已有 Python 源文件；编译产物或其他包须如实 needs_input，不以隔离副本测试代替已安装交付。
 
 Python 核 import；Triton 用独立 cache/新进程证明 JIT；AscendC/C++ 核构建产物、实际加载 hash/maps/绑定。对回灌后 wrapper/dispatch 运行真实 shape 的独立参考对齐与回归。失败不进 Q，恢复 model_best 后修复/换候选。环境/编译缺陷不能判性能负优化。
 
@@ -202,6 +206,8 @@ python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" workflow-
 | 候选逐项穷尽或只剩领域外问题 | 留证据与移交方向，Z |
 
 停止检查由 Kernel 命令执行：实际预算、累计模型目标、带证据的候选耗尽、配置的算子任务上限和连续无整网提升次数。不能由模型“结合情况”推断收敛或自行添加轮帽；应更新候选账并重新执行命令。硬件上限估算用于排序，不代替实际测试、不作为关闭候选的状态。
+
+未启用 process.round_budget 时，若至少完成一个实际算子任务，当前无 pending 候选、剩余 blocked/unavailable_source 均有真实阻塞日志，或只因诚实的画像覆盖缺口不能判自然耗尽，执行 `workflow-handoff --reason "具体阻塞和未覆盖项" --evidence workflow/<实际报告或日志>`。程序校验候选账/算子账与证据后允许 stop_reason=blocked_candidates；保留方案交 partial，无保留方案交 needs_input，披露搜索未完成，不交 completed，不称目标达成。零算子、仍有 pending 或证据缺失会拒绝该出口；必须继续执行或报告真实 needs_input，不空等。启用冻结轮次额度时不使用此出口，按轮次契约交付真实 needs_input 和已完成轮数，不伪造额度完成或候选耗尽。
 
 暂留累计试验态用于验证多个微小机制的组合收益，单独记录包含的补丁与最早恢复点；后续画像必须匹配实际暂留实现，不能冒称 model_best 画像。组合仍须 Q 双锚复验，只有超过噪声且精度/约束通过才晋升；失败或预算不足则恢复已验证 model_best。不能交付仅靠多次噪声内正值相加而“达标”的结果。
 
