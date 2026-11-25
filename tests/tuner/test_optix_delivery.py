@@ -42,6 +42,13 @@ def test_reject_unmeasured_or_changed_fixed_parameter(tmp_path):
         build_proposal(b, tmp_path)
 
 
+def test_delivery_accepts_removed_unrestricted_flag(tmp_path):
+    brief = setup_case(tmp_path)
+    brief["baseline_reference"]["launch"]["argv"].append("--async-scheduling")
+    proposal = build_proposal(brief, tmp_path)
+    assert "async-scheduling" not in proposal["change"]["serving_flags"]
+
+
 def test_delivery_cli_from_tuner_brief(tmp_path):
     from pathlib import Path
     from domain_agents.optix.delivery import main

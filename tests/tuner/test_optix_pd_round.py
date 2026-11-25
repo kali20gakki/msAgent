@@ -6,6 +6,29 @@ import pytest
 from domain_agents.optix import pd_round
 
 
+def test_concurrency_search_is_opt_in_and_request_rate_stays_frozen():
+    expected = {"models": "m", "others": "--datasets d", "frozen_concurrency": 4, "frozen_request_rate": 0}
+    field = {"name": "CONCURRENCY", "min": 2, "value": 4, "max": 8}
+    config = {
+        "ais_bench": {"command": {"models": "m", "mode": "perf", "others": "--datasets d"}, "target_field": [field]}
+    }
+    with pytest.raises(ValueError, match="not frozen"):
+        pd_round.validate_benchmark_document(config, expected)
+    pd_round.validate_benchmark_document(config, expected, allow_concurrency=True)
+    config["ais_bench"]["target_field"].append({"name": "REQUESTRATE", "min": 0, "value": 0, "max": 1})
+    with pytest.raises(ValueError, match="not frozen"):
+        pd_round.validate_benchmark_document(config, expected, allow_concurrency=True)
+
+
+def test_search_budget_is_not_applied_to_independent_verification():
+    config = {"agent_optimizer": {"max_trials": 3}}
+    settings = {"search_trials": 6}
+    with pytest.raises(ValueError, match="search budget"):
+        pd_round.validate_search_budget(config, settings, "search")
+    pd_round.validate_search_budget(config, settings, "verification_winner")
+    pd_round.validate_search_budget({"agent_optimizer": {"max_trials": 6}}, settings, "search")
+
+
 def setup_round(tmp_path, monkeypatch, script):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -29,6 +52,9 @@ def setup_round(tmp_path, monkeypatch, script):
     monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", str(time.time() + 3600))
     monkeypatch.setattr(pd_round, "validate_domain_brief", lambda *args, **kwargs: [])
     monkeypatch.setattr(pd_round, "load_pd_baseline", lambda *args: {"mechanism": "pd_disaggregated"})
+    monkeypatch.setattr(
+        pd_round, "optix_settings", lambda *_: {"allow_concurrency_search": False, "search_trials": None}
+    )
     return brief, run_dir
 
 
@@ -40,7 +66,7 @@ def test_real_optix_launch_is_replaced_with_lease_guard(tmp_path, monkeypatch):
     brief, run_dir = setup_round(tmp_path, monkeypatch, script)
     (run_dir / "round.toml").write_text("", encoding="utf-8")
     monkeypatch.setattr(pd_round, "prepare_benchmark", lambda _: {})
-    monkeypatch.setattr(pd_round, "validate_benchmark_config", lambda *args: None)
+    monkeypatch.setattr(pd_round, "validate_benchmark_config", lambda *args, **kwargs: None)
     monkeypatch.setattr(pd_round, "validate_slo_document", lambda *args: None)
     calls = []
     monkeypatch.setattr(pd_round.subprocess, "run", lambda args, **kwargs: calls.append((args, kwargs)))
@@ -64,7 +90,7 @@ def test_crashed_optix_launch_leaves_marker_for_tuner_collect(tmp_path, monkeypa
     brief, run_dir = setup_round(tmp_path, monkeypatch, script)
     (run_dir / "round.toml").write_text("", encoding="utf-8")
     monkeypatch.setattr(pd_round, "prepare_benchmark", lambda _: {})
-    monkeypatch.setattr(pd_round, "validate_benchmark_config", lambda *args: None)
+    monkeypatch.setattr(pd_round, "validate_benchmark_config", lambda *args, **kwargs: None)
     monkeypatch.setattr(pd_round, "validate_slo_document", lambda *args: None)
 
     def crash(*args, **kwargs):

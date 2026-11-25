@@ -9,8 +9,11 @@ from domain_agents.optix import pd_inputs
 def test_prepared_inputs_preserve_frozen_workload_and_constraints(tmp_path, monkeypatch):
     spec = tmp_path / "bench.json"
     spec.write_text(json.dumps({"perf": {"formal_requests": 48}}), encoding="utf-8")
+    recipe = tmp_path / "resolved.json"
+    recipe.write_text(json.dumps({"optix": {"search_trials": 6, "allow_concurrency_search": False}}), encoding="utf-8")
     brief = {
-        "process": {"workspace_dir": str(tmp_path)},
+        "baseline_reference": {"launch": {"recipe_ref": str(recipe)}},
+        "process": {"workspace_dir": str(tmp_path), "read_only_paths": [str(recipe)]},
         "resource_grant": {"nodes": []},
         "objective": {"constraints": {"no_regression_axes": ["ttft"]}},
         "measurement_protocol": {"bench_protocol": {"spec_file": {"path": str(spec)}}},
@@ -21,6 +24,7 @@ def test_prepared_inputs_preserve_frozen_workload_and_constraints(tmp_path, monk
     monkeypatch.setattr(pd_inputs, "pd_nodes_from_plan", lambda *_: [{"role": "prefill"}])
     monkeypatch.setattr(pd_inputs, "prepare_benchmark", lambda _: {"models": "frozen"})
     result = pd_inputs.prepare_inputs(brief)
+    assert result["optix"]["search_trials"] == 6
     assert result["benchmark_perf"]["formal_requests"] == 48
     assert result["constraints"]["no_regression_axes"] == ["ttft"]
     assert result["nodes"] == [{"role": "prefill"}]

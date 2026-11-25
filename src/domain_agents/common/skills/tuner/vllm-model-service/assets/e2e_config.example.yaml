@@ -95,6 +95,12 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 # 固定角色时间不包含准备和基线，若和总时间冲突会报预算不足，不默默缩小。
 
 # ==================== Kernel 内部循环控制 ====================
+# OptiX PD 搜索预算独立于 Tuner --max-rounds；复测不计入搜索预算。
+optix:
+  search_trials: 6
+  allow_concurrency_search: false
+  forbidden_changes: []
+
 # 解析后冻结在 resolved.json，由 Kernel 读取；以下展示默认值。
 
 kernel:

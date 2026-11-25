@@ -110,8 +110,9 @@ def assign_pd_rpc_ports(nodes, grant):
             raise ValueError(f"OptiX PD requires an explicitly reserved coordinator port {host}:{coordinator}")
         width = len(node["runtime_device_ids"])
         available = permitted.get(host, set()) - occupied[host]
-        base = next((p for p in sorted(available) if p >= 1024 and width > 0
-                     and set(range(p, p + width)) <= available), None)
+        base = next(
+            (p for p in sorted(available) if p >= 1024 and width > 0 and set(range(p, p + width)) <= available), None
+        )
         if base is None:
             raise ValueError(f"OptiX PD requires an additional reserved {width}-port RPC block on {host}")
         node["rpc_port"] = base
@@ -205,6 +206,6 @@ def validate_optix_devices(simulator, deployment):
                     if identity in actual:
                         raise ValueError("OptiX PD runtime device is assigned more than once")
                     actual.add(identity)
-    if actual != expected:
+    if not actual or not actual <= expected:
         raise ValueError("OptiX PD runtime devices differ from the Tuner lease")
     return actual

@@ -70,8 +70,6 @@ def build_proposal(brief: dict[str, Any], run_dir: Path) -> dict[str, Any]:
     baseline = _flags(brief["baseline_reference"]["launch"]["argv"])
     if argv[2] != brief["identity"]["model"]["path"]:
         raise ValueError("exported model path differs from brief")
-    if not set(baseline).issubset(flags):
-        raise ValueError("exported command omits baseline flags")
     forbidden = brief["objective"]["constraints"]["forbidden_changes"]
     mapping = {"tp_degree": "tensor-parallel-size"}
     for item in forbidden:
@@ -79,6 +77,7 @@ def build_proposal(brief: dict[str, Any], run_dir: Path) -> dict[str, Any]:
         if flag not in baseline or flag not in flags or str(baseline[flag]) != str(flags[flag]):
             raise ValueError(f"cannot verify forbidden change: {item}")
     from domain_agents.optix.pd_resources import port_allowed
+
     grant = brief["resource_grant"]
     if not any(port_allowed(grant, host, int(flags.get("port", 0))) for host in grant["service_ports"]):
         raise ValueError("exported port not in resource grant")
