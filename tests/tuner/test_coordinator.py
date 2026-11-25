@@ -64,7 +64,6 @@ RESOLVED: dict[str, Any] = {
 }
 
 INTENT = {
-    "baseline_protocol": "aisbench-subagent/v1",
     "mode": "full_loop",
     "goal": {"target_gain_pct": 5},
     "budget_minutes": 480,

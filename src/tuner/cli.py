@@ -462,7 +462,6 @@ def _build_params(args: argparse.Namespace) -> dict[str, Any]:
         "user_goal": _goal_text(args),
         "config": args.config,
         "custom_dataset_path": args.dataset,
-        "baseline_protocol": "aisbench-subagent/v1",
         "npu_devices": args.npu_devices,
         "port": args.port,
         "max_rounds": args.max_rounds,
@@ -1359,7 +1358,7 @@ def _resume(args: argparse.Namespace) -> int:
     递给 agent 会话，修不好烧满新账才再熔断。
     """
     run_dir = Path(args.run_dir)
-    Coordinator.reject_retired_run_before_open(run_dir, require_aisbench_baseline=True)
+    Coordinator.reject_retired_run_before_open(run_dir)
     store = _open_store(run_dir)
     if store is None:
         return 1
