@@ -488,6 +488,7 @@ workflow只在进程退出后最终核验result/round_usage。结果提前写出
 ## 7. 重试、恢复和丢文件
 
 - 同一逻辑调用重试：沿用原brief、工作区、allocation_id，读旧状态和证据，恢复安全步骤；不清零、不重领max_s、不延长截止。
+  workflow按调用身份（`brief_id`／`domain`／`cycle.macro_cycle`／`cycle.round`／`process.workspace_dir`）判断是否同一份委托；`process.time_budget` 等每次装配都会变化的运行期账不参与判重，崩溃重试不会被误拒。
 - 一轮中途崩溃：读active_attempt，核对真实模型/配置，补完闭环或验证回退并登记中断；未完整结束不补计。
 - 发布前后崩溃：用原子提交、幂等尝试身份判断是否已完成；已提交不重复增加，未提交不能凭模型口述记账。
 - role状态缺失或损坏：从已有检查点/不可变证据恢复后核验。无法证明原完成数和身份时明确报错，不能悄悄从0开始。

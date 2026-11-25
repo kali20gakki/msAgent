@@ -649,14 +649,30 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     workspace = Path(workspace_str)
     result_path = Path(result_str)
     if process.get("round_budget"):
-        from tuner.round_budget import grant, invocation_briefs
+        from tuner.round_budget import grant, invocation_briefs, invocation_identity
         try:
             if process["round_budget"] != grant(deps.run_dir, slot):
                 raise ValueError("brief allocation differs from frozen plan")
-            if any(saved != brief for saved in invocation_briefs(deps.run_dir, slot)):
-                raise ValueError("allocation already belongs to a different frozen invocation")
+            # 按调用身份比较（brief_id/domain/macro_cycle/round/workspace_dir），
+            # 不比较整份 brief：process.time_budget 等随装配时刻变化的运行期账
+            # 会让「同一委托的崩溃重试」被误判成另一份调用（11-24 缺陷报告：
+            # quant 崩溃重试即熔断）。
+            saved = {invocation_identity(item)
+                     for item in invocation_briefs(deps.run_dir, slot)}
+            if saved and invocation_identity(brief) not in saved:
+                allocation_id = (process.get("round_budget") or {}).get(
+                    "allocation_id", "<unknown>"
+                )
+                raise ValueError(
+                    f"allocation {allocation_id} already belongs to a different "
+                    "frozen invocation（同一配额只对应一次调用：重试须沿用原轮次"
+                    "与原工作区，不得改指）"
+                )
         except (ValueError, OSError, KeyError) as exc:
-            return failed(f"轮次配额核对失败：{exc}——使用原配额和原 brief 重提", ERROR_CONTRACT)
+            return failed(
+                f"轮次配额核对失败：{exc}——核对冻结配额的调用身份后重提",
+                ERROR_CONTRACT,
+            )
     workspace.mkdir(parents=True, exist_ok=True)
     brief_path = workspace / BRIEF_FILE_NAME
     supervised = _is_kernel_entry(slot, invocation)

@@ -176,6 +176,20 @@ def record_usage(run_dir, slot, value):
     atomic_write_json(path, data)
 
 
+def invocation_identity(brief):
+    """出：一次逻辑调用的冻结身份（一份 allocation 只能绑定它）。
+
+    ``process.time_budget``（``elapsed_s`` 随墙钟变化）、``prior_state``、发现式
+    ``read_only_paths`` 都是每次装配都会变的运行期账；崩溃重试沿用原轮次和原
+    工作区即可，**不能因为整份 brief 不逐字节相等就判成「另一份委托」**。
+    """
+    process = brief.get("process") or {}
+    cycle = brief.get("cycle") or {}
+    return (brief.get("brief_id"), brief.get("domain"),
+            cycle.get("macro_cycle"), cycle.get("round"),
+            process.get("workspace_dir"))
+
+
 def invocation_briefs(run_dir, slot):
     root = Path(run_dir)
     folders = [root / "domains" / slot]

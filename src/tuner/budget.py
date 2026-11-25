@@ -135,6 +135,10 @@ def control(root, role, *, start=False, now=None):
         data.pop("ended_epoch", None)
         data.pop("workflow_stop_reason", None)
     value = data["domains"][role]
+    if start:
+        # A retry is the same logical invocation again: the previous attempt's
+        # terminal reason must not keep describing a role that is running now.
+        value.pop("stop_reason", None)
     if start and value.get("started_epoch") is None:
         now = time.time() if now is None else now
         deadlines = []

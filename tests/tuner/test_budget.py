@@ -108,3 +108,33 @@ def test_task_elapsed_freezes_only_after_role_finishes(tmp_path, monkeypatch):
     assert summary(tmp_path)["time"]["elapsed_s"] == 600
     control(tmp_path, "kernel", start=True)
     assert summary(tmp_path)["time"]["ended_epoch"] is None
+
+
+def test_restart_clears_the_previous_attempts_terminal_reason(tmp_path):
+    """A crash retry is the same invocation: the old execution_failed must not
+    keep describing a role that is running again."""
+    ensure_plan(tmp_path, {}, {}, registry(), started_epoch=1000, now=1200)
+    control(tmp_path, "kernel", start=True, now=1300)
+    record(tmp_path, "kernel", ended=True, reason="execution_failed")
+    assert summary(tmp_path)["domains"]["kernel"]["stop_reason"] == "execution_failed"
+    control(tmp_path, "kernel", start=True, now=1400)
+    domain = summary(tmp_path)["domains"]["kernel"]
+    assert domain["status"] == "running"
+    assert domain.get("stop_reason") is None
+
+
+def test_retry_only_compares_the_frozen_invocation_identity():
+    """Volatile per-assembly fields (time_budget/prior_state) are not identity."""
+    from tuner.round_budget import invocation_identity
+
+    base = {"brief_id": "brief-quant-c0-r1", "domain": "quant",
+            "cycle": {"macro_cycle": 0, "round": 1},
+            "process": {"workspace_dir": "/run/domains/quant/c0-r1",
+                        "time_budget": {"total_s": 7200, "elapsed_s": 100,
+                                        "remaining_disposable_s": 5300}}}
+    retried = {**base, "process": {**base["process"],
+                                   "time_budget": {"total_s": 7200, "elapsed_s": 260,
+                                                   "remaining_disposable_s": 5140}}}
+    assert invocation_identity(base) == invocation_identity(retried)
+    assert invocation_identity({**base, "cycle": {"macro_cycle": 0, "round": 2}}) != invocation_identity(base)
+    assert invocation_identity({**base, "process": {"workspace_dir": "/run/domains/quant/c0-r9"}}) != invocation_identity(base)
