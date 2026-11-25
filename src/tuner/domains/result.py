@@ -769,11 +769,16 @@ def _check_change(
             not isinstance(name, str)
             or not name
             or not isinstance(values, dict)
-            or set(values) != {"baseline", "winner"}
-            or values["baseline"] == values["winner"]
+            or not (
+                (set(values) == {"baseline", "winner"} and values["baseline"] != values["winner"])
+                or (set(values) == {"operation", "winner"} and values["operation"] == "add")
+                or (set(values) == {"operation", "baseline"} and values["operation"] == "remove")
+            )
             for name, values in delta.items()
         ):
-            _err(errors, f"{where}.change", "pd_parameter_delta", "每项须包含不同的 baseline/winner 值")
+            _err(
+                errors, f"{where}.change", "pd_parameter_delta", "每项须为不同的 baseline/winner 值或明确的 add/remove"
+            )
         if change.get("serving_flags") or change.get("env") or change.get("files"):
             _err(errors, f"{where}.change", "pd_parameter_delta", "PD 差异不能混入其他变更面")
     elif delta is not None:
