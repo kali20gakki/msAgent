@@ -123,8 +123,10 @@ class WorkflowState:
                 continue
             state["current_best"] = {key: copy.deepcopy(best[key]) for key in ("throughput", "accuracy", "launch")}
             state["optimization_stack"].append(entry)
+            # Agent deliveries use their own benchmark. Only the post-run verifier
+            # can compare its matching AISBench work order with this baseline.
             state["cumulative_gain_validated"] = (
-                None if baseline.get("metric_stage") == "stable"
+                None if baseline.get("metric_stage") in ("stable", "total")
                 else (best["throughput"] / state["baseline_tput"] - 1) * 100
             )
         state.update(copy.deepcopy(phase))

@@ -186,7 +186,8 @@ def collect(root, request, report_path):
         baseline = ais.read(root / ais.PERF_PATH)
         original = ais.read(root / "baseline/aisbench/perf/top_input.json")
         measured = evaluation["params"]
-        if (baseline and baseline.get("metric_stage") == "stable" and original
+        if (baseline and baseline.get("baseline_protocol") == ais.PROTOCOL
+                and baseline.get("metric_stage") == metrics["metric_stage"] and original
                 and {k: v for k, v in original["evaluation"]["params"].items() if k != "timeout_seconds"}
                 == {k: v for k, v in measured.items() if k != "timeout_seconds"}):
             metrics["throughput_delta_pct"] = 100 * (metrics["throughput_median"] / baseline["throughput_median"] - 1)

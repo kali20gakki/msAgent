@@ -19,22 +19,32 @@ def report(mode):
                        "cleanup": "VERIFIED"}}
 
 
-@pytest.mark.parametrize("stage,valid,count", [("stable", True, 10), ("total", False, 10), ("stable", False, 2)])
-def test_perf_requires_verified_stable_window(tmp_path, stage, valid, count):
+@pytest.mark.parametrize("steady,stage,count,validity,accepted", [
+    (True, "stable", 10, "VERIFIED", True),
+    (True, "stable", 2, "VERIFIED", False),
+    (True, "stable", 48, "UNVERIFIED", False),
+    (True, "total", 48, "VERIFIED", False),
+    (False, "total", 48, "VERIFIED", True),
+    (False, "total", 47, "VERIFIED", False),
+    (False, "total", 48, "UNVERIFIED", False),
+    (False, "stable", 48, "VERIFIED", False),
+])
+def test_perf_requires_verified_requested_window(tmp_path, steady, stage, count, validity, accepted):
     case, normalized = tmp_path / "stage-result.json", tmp_path / "normalized.json"
-    params = {"steady_state": True, "concurrency": 2}
-    atomic_write_json(case, {"performance_validity": "VERIFIED", "actual_load": {"planned": params},
+    params = {"steady_state": steady, "concurrency": 4, "formal_requests": 48}
+    atomic_write_json(case, {"performance_validity": validity, "actual_load": {"planned": params},
                              "task_id": "case", "service_id": "original", "case_id": "perf", "evaluation_type": "perf",
-                             "performance": {"groups": [{"stage": stage, "status": "VERIFIED", "requests": count}]}})
+                             "performance": {"groups": [{"stage": stage, "status": validity, "requests": count}]}})
     atomic_write_json(normalized, {"metric_stage": stage, "output_throughput": 20, "median_ttft_ms": 8})
     doc = report("perf")
     doc["perf"] = [{"case_id": "perf", "result": str(case), "normalized": str(normalized),
-                    "performance_validity": "VERIFIED", "metric_stage": stage}]
-    if valid:
+                    "performance_validity": validity, "metric_stage": stage}]
+    if accepted:
         metrics = baseline._normalize(doc, "perf", "case", tmp_path, SERVICE, params)
         assert metrics["throughput_median"] == 20 and metrics["noise_band_pct"] is None
+        assert metrics["metric_stage"] == stage
     else:
-        with pytest.raises(ValueError, match="stable window"):
+        with pytest.raises(ValueError, match="verified (stable|total) window"):
             baseline._normalize(doc, "perf", "case", tmp_path, SERVICE, params)
 
 
@@ -88,17 +98,24 @@ def dispatch_inputs(tmp_path, monkeypatch):
     return root, resolved, session
 
 
-@pytest.mark.parametrize("mode", ["perf", "acc"])
+@pytest.mark.parametrize("mode,configured_stage", [("perf", None), ("perf", "total"), ("acc", "total")])
 @pytest.mark.parametrize("candidate", [False, True])
-def test_generated_eval_orders_pass_native_contract(dispatch_inputs, mode, candidate):
+def test_generated_eval_orders_pass_native_contract(dispatch_inputs, mode, configured_stage, candidate):
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.top_input import validate
 
     root, resolved, session = dispatch_inputs
-    spec = {"concurrency": 4, "input_tokens": 128, "output_tokens": 32, "formal_requests": 40}
+    if configured_stage is not None:
+        resolved["aisbench_args"]["performance_metric_stage"] = configured_stage
+    spec = {"concurrency": 4, "input_tokens": 128, "output_tokens": 32, "formal_requests": 40, "steady_state": True}
     request = baseline._request(root, mode, resolved, session, spec=spec,
                                 service_prefix="candidate" if candidate else "baseline",
                                 accuracy_load={"concurrency": 4, "max_out_len": 512} if candidate and mode == "acc" else None,
                                 timeout_seconds=600 if candidate else None)
+    params = request["evaluation"]["params"]
+    if mode == "perf":
+        assert params["steady_state"] is (configured_stage != "total")
+    else:
+        assert "steady_state" not in params
     # The native contract checks POSIX paths; translate only filesystem paths on the test host.
     tester = request["evaluation"]["tester"]
     control = request["nodes"]["control"]

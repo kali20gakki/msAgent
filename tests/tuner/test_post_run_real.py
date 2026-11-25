@@ -164,35 +164,46 @@ def test_no_candidate_does_not_start_service_or_sdk(deployed):
     assert lifecycle.starts == lifecycle.stops == 0 and not calls
 
 
-def test_collect_checks_native_completion_hash_and_single_operation(tmp_path):
+@pytest.mark.parametrize("stage,baseline_stage", [("stable", "stable"), ("total", "total"), ("total", "stable")])
+def test_collect_checks_native_completion_hash_and_comparable_baseline(tmp_path, stage, baseline_stage):
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.event_journal import Journal
 
+    params = {"steady_state": stage == "stable", "formal_requests": 10, "timeout_seconds": 60}
     request = {"task": {"id": "vp1", "eval_mode": "perf"},
                "nodes": {"control": {"allowed_root": str(tmp_path / "a")}},
                "evaluation": {"service": {"service_id": "sid", "model": "m", "endpoint": "http://h:9"},
-                              "params": {"steady_state": True}}}
+                              "params": params}}
+    atomic_write_json(tmp_path / ais.ais.PERF_PATH, {"baseline_protocol": ais.ais.PROTOCOL,
+        "metric_stage": baseline_stage, "throughput_median": 80})
+    atomic_write_json(tmp_path / "baseline/aisbench/perf/top_input.json", {"evaluation": {"params": {
+        **params, "steady_state": baseline_stage == "stable", "timeout_seconds": 120}}})
     runtime = ais.runtime_path(tmp_path, request)
-    stage = runtime / "results/op/stage-result.json"
+    stage_path = runtime / "results/op/stage-result.json"
     normal = tmp_path / "delivery/norm.json"
     report = normal.parent / "aisbench-report.json"
-    data = {"performance_validity": "VERIFIED", "actual_load": {"planned": {"steady_state": True}},
+    data = {"performance_validity": "VERIFIED", "actual_load": {"planned": params},
             "task_id": "vp1", "service_id": "sid", "case_id": "perf", "evaluation_type": "perf",
-            "performance": {"groups": [{"stage": "stable", "status": "VERIFIED", "requests": 10}]}}
-    atomic_write_json(stage, data)
-    atomic_write_json(normal, {"metric_stage": "stable", "output_throughput": 100})
+            "performance": {"groups": [{"stage": stage, "status": "VERIFIED", "requests": 10}]}}
+    atomic_write_json(stage_path, data)
+    atomic_write_json(normal, {"metric_stage": stage, "output_throughput": 100})
     atomic_write_json(report, {"task_id": "vp1", "eval_mode": "perf", "status": {
         "execution": "SUCCEEDED", "evidence": "COMPLETE", "validity": "VERIFIED", "cleanup": "VERIFIED"},
         "service": {**request["evaluation"]["service"], "healthy_after": True},
-        "perf": [{"case_id": "perf", "result": str(stage), "normalized": str(normal),
-                  "metric_stage": "stable", "performance_validity": "VERIFIED"}]})
+        "perf": [{"case_id": "perf", "result": str(stage_path), "normalized": str(normal),
+                  "metric_stage": stage, "performance_validity": "VERIFIED"}]})
     journal = Journal(runtime, "vp1")
     journal.append("command.accepted", "op", 1, "RUNNING", {"kind": "eval",
         "request_id": "eval-1", "request_hash": "a" * 64, "operation_id": "op", "after_seq": 0})
     journal.append("evaluation.completed", "op", 2, "EVALUATED", {"service_id": "sid", "case_id": "perf",
-        "result_ref": "results/op/stage-result.json", "result_sha256": target.sha(stage),
+        "result_ref": "results/op/stage-result.json", "result_sha256": target.sha(stage_path),
         "execution_status": "SUCCEEDED", "performance_validity": "VERIFIED"})
-    assert ais.collect(tmp_path, request, report)["throughput_median"] == 100
-    atomic_write_json(stage, {**data, "changed": True})
+    metrics = ais.collect(tmp_path, request, report)
+    assert metrics["throughput_median"] == 100
+    if stage == baseline_stage:
+        assert metrics["throughput_delta_pct"] == pytest.approx(25)
+    else:
+        assert "throughput_delta_pct" not in metrics
+    atomic_write_json(stage_path, {**data, "changed": True})
     with pytest.raises(ValueError, match="terminal journal receipt"):
         ais.collect(tmp_path, request, report)
 

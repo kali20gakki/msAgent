@@ -1,4 +1,4 @@
-"""Collect the original service's stable performance and full GPQA evidence."""
+"""Collect the original service's performance and full GPQA evidence."""
 
 from __future__ import annotations
 
@@ -67,20 +67,23 @@ def _normalize(report, mode, task_id, delivery, service, params):
         if (native_result.get("task_id") != task_id or native_result.get("service_id") != service["service_id"]
                 or native_result.get("case_id") != case.get("case_id") or native_result.get("evaluation_type") != mode):
             raise ValueError("Native performance evidence does not match the dispatched case")
+        stage = "total" if params.get("steady_state") is False else "stable"
         groups = native_result["performance"]["groups"]
-        if (case.get("metric_stage") != "stable" or normalized.get("metric_stage") != "stable"
+        if (case.get("metric_stage") != stage or normalized.get("metric_stage") != stage
                 or case.get("performance_validity") != "VERIFIED"
                 or native_result.get("performance_validity") != "VERIFIED"
-                or not groups or any(g.get("stage") != "stable" or g.get("status") != "VERIFIED"
-                                    or g.get("requests", 0) < MIN_STABLE_SAMPLES for g in groups)):
-            raise ValueError("AISBench did not deliver a verified stable window with enough requests")
+                or not groups or any(g.get("stage") != stage or g.get("status") != "VERIFIED"
+                                    or type(g.get("requests")) is not int or g["requests"] < MIN_STABLE_SAMPLES
+                                    or (stage == "total" and g["requests"] != params.get("formal_requests"))
+                                    for g in groups)):
+            raise ValueError(f"AISBench did not deliver a verified {stage} window with enough requests")
         planned = native_result["actual_load"]["planned"]
         if any(planned.get(k) != v for k, v in params.items()):
             raise ValueError("AISBench performance changed the frozen workload")
         latency = {f"{axis}_median_ms": _positive(normalized[f"median_{axis}_ms"], axis)
                    for axis in ("ttft", "tpot", "itl") if normalized.get(f"median_{axis}_ms") is not None}
         return {"throughput_median": _positive(normalized.get("output_throughput"), "output token throughput"),
-                "metric_stage": "stable", "rounds": 1, "noise_band_pct": None, "latency": latency}
+                "metric_stage": stage, "rounds": 1, "noise_band_pct": None, "latency": latency}
 
     accuracy = report["accuracy"]
     refs = [_evidence(delivery, ref) for ref in accuracy["evidence"]]
@@ -155,11 +158,16 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
     evaluation = {"service": service, "tester": tester}
     if mode == "perf":
         if spec.get("shared_prefix_ratio"):
-            raise ValueError("External stable evaluation does not support shared_prefix_ratio > 0")
+            raise ValueError("External evaluation does not support shared_prefix_ratio > 0")
+        # This only selects the orchestrator's eval_only summary. Domain agents
+        # still consume their own frozen benchmark spec for internal tuning.
+        stage = ais.get("performance_metric_stage", "stable")
+        if stage not in ("stable", "total"):
+            raise ValueError("aisbench.performance_metric_stage must be 'stable' or 'total'")
         keys = ("concurrency", "input_tokens", "output_tokens", "formal_requests", "num_warmups",
-                "request_rate", "steady_state", "timeout_seconds")
+                "request_rate", "timeout_seconds")
         params = {k: spec[k] for k in keys if spec.get(k) is not None}
-        params["steady_state"] = True
+        params["steady_state"] = stage == "stable"
         tester["datasets"] = {"synthetic": {"type": "aisbench_synthetic"}}
     else:
         gpqa = Path(ais["gpqa_dataset_dir"]).expanduser().resolve(strict=True)

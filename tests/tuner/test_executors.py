@@ -1444,6 +1444,25 @@ def test_baseline_summary_records_measured_at(tmp_path):
     assert payload["measured_at"] is None
 
 
+@pytest.mark.parametrize("stage", ["stable", "total"])
+def test_aisbench_baseline_summary_preserves_verified_metric_stage(tmp_path, stage):
+    from tuner.executors import aisbench_baseline as ais, report
+
+    deps = make_deps(tmp_path)
+    receipt = {"baseline_protocol": ais.PROTOCOL, "service_session": {"id": "original"}}
+    write_json(deps.run_dir / ais.PERF_PATH, {
+        **receipt, "metric_stage": stage, "throughput_median": 100, "evidence_refs": [],
+    })
+    write_json(deps.run_dir / ais.ACCURACY_PATH, {**receipt, "accuracy_pct": 10})
+    resolved = {"aisbench_args": {"perf": {"input_len": 128, "output_len": 32, "num_prompts": 48, "batch_size": 4}}}
+    context = make_context("report.baseline_summary", {"resolved": resolved, "baseline_protocol": ais.PROTOCOL})
+    result = report.baseline_summary(context, deps)
+    assert result.ok, result.error
+    summary = json.loads((deps.run_dir / "baseline/baseline.json").read_text(encoding="utf-8"))
+    assert summary["metric_stage"] == stage
+    assert any(line.endswith(stage) for line in report._baseline_metric_lines(summary))
+
+
 def test_round_summary_requires_perf_summary(tmp_path):
     """缺本轮性能汇总时判失败，不以单轮数据充当中位数。"""
     from tuner.executors import report

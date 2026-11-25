@@ -139,9 +139,12 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         if (not gpqa or gpqa.get("baseline_protocol") != params["baseline_protocol"]
                 or perf.get("baseline_protocol") != params["baseline_protocol"]
                 or perf.get("service_session") != gpqa.get("service_session")):
-            return failed("稳态性能和 GPQA 证据必须来自同一原始服务；请核对评测证据和服务会话后重建基线",
+            return failed("性能和 GPQA 证据必须来自同一原始服务；请核对评测证据和服务会话后重建基线",
                           ERROR_CONTRACT)
-        payload.update(baseline_protocol=params["baseline_protocol"], metric_stage="stable",
+        stage = perf.get("metric_stage")
+        if stage not in ("stable", "total"):
+            return failed("AISBench 基线缺少有效的性能统计口径", ERROR_CONTRACT)
+        payload.update(baseline_protocol=params["baseline_protocol"], metric_stage=stage,
                        gpqa=gpqa, perf_evidence_refs=perf["evidence_refs"],
                        comparison_threshold_pct=2.0)
         payload.pop("golden_baseline_consistency", None)
@@ -526,6 +529,8 @@ def _baseline_metric_lines(baseline: dict[str, Any]) -> list[str]:
             else "未量到（基线汇总无延迟聚合——旧代码产物或缺键）"
         )
     ]
+    if baseline.get("metric_stage") in ("stable", "total"):
+        lines.append(f"- 性能统计口径：{baseline['metric_stage']}")
     band = baseline.get("noise_band_pct")
     lines.append(
         f"- 稳健噪声带：±{float(band):g}%（IQR/MAD 宽者）"
@@ -588,6 +593,8 @@ def _post_run_lines(run_dir: Path) -> list[str]:
                 value = receipt.get(key)
                 if type(value) in {int, float}:
                     values.append(f"{value:.2f}{unit}")
+            if item == "performance" and receipt.get("metric_stage") in ("stable", "total"):
+                values.insert(0, receipt["metric_stage"])
             readings = f"（{', '.join(values)}）" if values else ""
             lines.append(f"- {receipt.get('slot') or 'domain'} / {candidate} / {label}："
                          f"{state}{readings}，[{path.name}]({path.relative_to(run_dir).as_posix()})")

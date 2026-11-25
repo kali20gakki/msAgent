@@ -56,6 +56,7 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 #   env_cmd: "conda activate ais_bench"
 #   gpqa_dataset_dir: /datasets/gpqa  # 新 run 的精度基线；目录含 gpqa_diamond.csv
 #   accuracy_max_out_len: 512  # GPQA 输出上限，默认 512；可按服务上下文调高
+#   performance_metric_stage: total  # 可选：默认 stable；联调可用 total，适用于基线和后置性能
 #   post_run_accuracy_timeout_seconds: 7200
 #   post_run_performance_timeout_seconds: 1800
 #   tester_container_id: "<完整 64 位容器 ID>"  # 在容器内且无法从环境取到完整 ID 时配置
