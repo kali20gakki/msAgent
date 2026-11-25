@@ -490,3 +490,35 @@ def test_freeze_exposes_death_provenance(tmp_path):
     )
     assert inputs["human_stopped_deaths"] == 2
     assert "death_stopped_by_human" not in inputs
+
+
+def test_stopped_by_human_source_reads_written_report(tmp_path):
+    """kernel 的人工来源读盘上已写的退出报告（_stop_attempt 落盘那份）——
+    fresh 的 observe_exit 不含 stop_source，此函数是 collect 侧的唯一
+    取数点；attempt_id 对不上（旧尝试的报告）不冒充。"""
+    from domain_agents.kernel.lifecycle import REPORT_NAME
+    from tuner.executors.domain import stopped_by_human_source
+
+    # 无报告＝None
+    assert stopped_by_human_source(tmp_path, {"reap_mark": "m1"}) is None
+    # 报告带 stop_source 且 attempt_id 匹配＝读出
+    (tmp_path / REPORT_NAME).write_text(
+        json.dumps(
+            {
+                "attempt_id": "m1",
+                "state": "failed",
+                "reason": "interrupted",
+                "stop_source": "stop_signal",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert stopped_by_human_source(tmp_path, {"reap_mark": "m1"}) == "stop_signal"
+    # attempt_id 对不上（旧尝试的报告）＝None
+    assert stopped_by_human_source(tmp_path, {"reap_mark": "m2"}) is None
+    # 报告无 stop_source（自然死亡）＝None
+    (tmp_path / REPORT_NAME).write_text(
+        json.dumps({"attempt_id": "m1", "state": "failed", "reason": "process_lost"}),
+        encoding="utf-8",
+    )
+    assert stopped_by_human_source(tmp_path, {"reap_mark": "m1"}) is None

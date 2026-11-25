@@ -429,6 +429,29 @@ def read_stop_marker(workspace: Path, record: dict[str, Any]) -> dict[str, Any] 
     return marker
 
 
+def stopped_by_human_source(workspace: Path, record: dict[str, Any]) -> str | None:
+    """出：本尝试的人工硬停来源；无/对不上本次发车的 ``attempt_id``＝None。
+
+    kernel 走盘上已写的退出报告（停机收队路径 ``_stop_attempt`` 落盘的那
+    份——``stop_source`` 是它写入的，fresh 的 :func:`_kernel_exit` 观察
+    不含）；非 kernel 域走 ``stopped-by.json`` 标记（:func:`read_stop_marker`）。
+    attempt_id／reap_mark 锚定与标记同一条纪律——重试换号后旧报告不冒充
+    本次死因。
+    """
+    from domain_agents.kernel.lifecycle import REPORT_NAME
+
+    try:
+        written = json.loads((workspace / REPORT_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(written, dict):
+        return None
+    if written.get("attempt_id") != record.get("reap_mark"):
+        return None
+    source = written.get("stop_source")
+    return str(source) if source else None
+
+
 def read_spawn_record(workspace: Path) -> dict[str, Any] | None:
     """读 spawn.json 记账；缺失/坏 JSON 返回 None（调用方按「无 spawn」处置）。"""
     try:
@@ -1306,6 +1329,12 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # Wait for the entry's terminal outcome before accepting that file.
     if supervised and not alive:
         report = _kernel_exit(record, brief_path, deps)
+        # 人工来源以盘上已写的报告为准（_stop_attempt 落盘的 stop_source；
+        # fresh 的 observe_exit 观察不含它）——human_required 判据与 metrics
+        # 用同一份，豁免面不分叉
+        stopped_by = stopped_by_human_source(workspace, record)
+        if stopped_by and not report.get("stop_source"):
+            report["stop_source"] = stopped_by
         if report["state"] == "failed":
             stderr_tail = _tail(Path(str(record["stderr_log"])))
             error_class = _classify_exit_without_result(stderr_tail)
@@ -1327,8 +1356,7 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 metrics={"kernel_exit": report, "exit_without_result": not result_path.is_file(),
                          "pid": pid, "reaped_pids": reap_by_mark(str(record["reap_mark"])),
                          "stdout_tail": _tail(Path(str(record["stdout_log"]))), "stderr_tail": stderr_tail,
-                         **({"stopped_by_human": report["stop_source"]}
-                            if report.get("stop_source") else {}),
+                         **({"stopped_by_human": stopped_by} if stopped_by else {}),
                          **({"human_required": human_required} if human_required else {})},
             )
     if result_path.is_file() and (not supervised or not alive):
@@ -1343,9 +1371,14 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not alive:
         # 无卷退出：REAP 照做（死主进程也可能留着 daemonize 的子孙）
         reaped = reap_by_mark(str(record.get("reap_mark") or ""))
-        # 人工来源核对：停机收队动过手会留标记（reap_mark 对得上才算）——
-        # 这类死亡不占发车预算、不进熔断账（死因是人的动作，不是失败模式）
+        # 人工来源核对：停机收队动过手会留痕迹（非 kernel 域＝stopped-by.json
+        # 标记；kernel 域＝盘上退出报告的 stop_source；reap_mark/attempt_id
+        # 对得上才算）——这类死亡不占发车预算、不进熔断账（死因是人的动作，
+        # 不是失败模式）
         marker = read_stop_marker(workspace, record)
+        stopped_by = (marker or {}).get("source") or stopped_by_human_source(
+            workspace, record
+        )
         cleanup_failure = _cleanup_model_services(brief, deps.run_dir)
         if cleanup_failure is not None:
             return cleanup_failure
@@ -1360,7 +1393,7 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 "exit_without_result": True,
                 "pid": pid,
                 "reaped_pids": reaped,
-                **({"stopped_by_human": marker["source"]} if marker else {}),
+                **({"stopped_by_human": stopped_by} if stopped_by else {}),
                 "stdout_tail": _tail(Path(str(record.get("stdout_log") or ""))),
                 "stderr_tail": stderr_tail,
             },
