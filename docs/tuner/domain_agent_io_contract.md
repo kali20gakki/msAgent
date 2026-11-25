@@ -1,5 +1,7 @@
 # 域代理 I/O 规约（接口文档）· v1.4
 
+> 当前轮次／时间语义见 [预算控制](budget_control.md) 和 [角色接入流程](role_budget_integration.md)：process.budget_control 同时传递两类上限；cap 允许提前结束；workflow 不按预算强制终止角色。下文租约超时及精确配额描述仅供旧任务兼容参考。
+
 > 新轮次模式使用 brief schema `1.5`（`process.round_budget`）与 result schema `1.4`（`round_usage`）；字段、持久化验证器接口及兼容规则见 [总业务轮数控制](round_budget.md)。下文旧 schema 说明用于未分配轮次的调用。
 
 > 当前接入流程见 [Role 接入开发指南](role_integration_guide.md)。brief schema 为 `1.4`，result schema 为 `1.3`。当前 kernel 已进入统一域链，各角色在租期内自行测量并选择最佳方案；本文部分“交卷后脊柱 pair 终审”的历史流程描述不代表现役域轮行为。字段与校验边界以实现及新指南为准。

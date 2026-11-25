@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 import runpy
 from functools import lru_cache
 from pathlib import Path
@@ -110,6 +111,14 @@ def _candidates(context, ledger, fingerprints):
 
 def _inputs(context):
     directory = _directory(context)
+    if context.brief["process"].get("budget_control") and context.remaining(allow_expired=True) <= RESERVE_SECONDS:
+        # It is valid to run out of optimization time during initial profiling.
+        # Unknown coverage must remain unknown, rather than pretend exhaustion.
+        if not (directory / "candidates.json").exists():
+            atomic_json(directory / "candidates.json", {"schema_version": 1,
+                        "implementation": "baseline-not-profiled", "coverage": [], "candidates": []})
+        if not (directory / "model-history.json").exists():
+            atomic_json(directory / "model-history.json", [])
     ledger = read_json(directory / "candidates.json")
     history = json.loads((directory / "model-history.json").read_text(encoding="utf-8"))
     if not isinstance(history, list):
@@ -127,7 +136,7 @@ def _evaluator():
 def _verdict(context, history, remaining, budget_exhausted, config, fingerprints, *, allow_running=False):
     quota = context.brief["process"].get("round_budget")
     verdict = _evaluator()(config["brief"], history,
-                           policy={"continue_after_goal": True} if quota else None, checkpoint={
+                           policy={"continue_after_goal": True} if quota and quota.get("semantics") != "cap" else None, checkpoint={
         "candidates_remaining": remaining, "budget_exhausted": budget_exhausted})
     path = _directory(context) / "operator-attempts.json"
     account = read_json(path) if path.exists() else {"attempts": []}
@@ -146,6 +155,11 @@ def _verdict(context, history, remaining, budget_exhausted, config, fingerprints
                 or (quota and (attempt["attempt"] < 1 or index > 1 and attempt["attempt"] <= attempts[index - 2]["attempt"]))
                 or not isinstance(attempt.get("candidate_id"), str)):
             raise ContractError("operator attempts must have contiguous numbers and candidate IDs")
+        if attempt.get("state") == "aborted" and quota and quota.get("semantics") == "cap":
+            from .round_budget import validate_aborted
+            validate_aborted(context, attempt, history)
+            assigned.extend(attempt["model_rounds"])
+            continue
         if attempt.get("state") != "completed":
             if quota and allow_running and index == len(attempts) and attempt.get("state") == "running":
                 # Preview adoption before operator-finish can verify final keep/rollback.
@@ -187,9 +201,17 @@ def _verdict(context, history, remaining, budget_exhausted, config, fingerprints
         count = tally(context, attempts, history)
         if count != progress["completed_rounds"]:
             raise ContractError("operator account is not committed with the business round checkpoint")
-        reason = ("budget" if budget_exhausted else "quota_fulfilled" if count == quota["assigned_rounds"]
+        cap = quota.get("semantics") == "cap"
+        limit = quota["assigned_rounds"]
+        if cap and options["max_rounds"] is not None:
+            limit = min(limit, options["max_rounds"]) if limit is not None else options["max_rounds"]
+        attempt_limit = quota.get("attempt_limit")
+        reason = ("budget" if budget_exhausted else ("max_rounds" if cap else "quota_fulfilled")
+                  if limit is not None and count >= limit
+                  else verdict.get("stop_reason") if cap and verdict["action"] == "stop"
+                  else "no_gain" if cap and options["no_gain_rounds"] is not None and no_gain >= options["no_gain_rounds"]
                   else "candidates_exhausted" if remaining == 0
-                  else "attempt_limit" if progress["attempts_started"] >= quota["attempt_limit"] and not progress.get("active_attempt") else None)
+                  else "attempt_limit" if attempt_limit is not None and progress["attempts_started"] >= attempt_limit and not progress.get("active_attempt") else None)
         directive = verdict["rounds"][-1]["directive"] if verdict["rounds"] else "continue"
         if running_preview:
             verdict.update(action="continue", stop_reason=None, directive=directive,
@@ -250,7 +272,7 @@ def request_handoff(context, reason, evidence):
     return evaluate_model_loop(context)
 
 
-def start_operator(context, candidate_id):
+def start_operator(context, candidate_id, *, next_estimate=None):
     quota = context.brief["process"].get("round_budget")
     path = _directory(context) / "operator-attempts.json"
     if quota and path.exists():
@@ -259,7 +281,12 @@ def start_operator(context, candidate_id):
             if account["attempts"][-1]["candidate_id"] == candidate_id:
                 return account["attempts"][-1]
             raise ContractError("another operator attempt is running")
-    verdict = evaluate_model_loop(context)
+    if context.brief["process"].get("budget_control"):
+        from .budget import previous_estimate
+        next_estimate = next_estimate or previous_estimate(context, candidate_id)
+        if next_estimate is not None and next_estimate["candidate_id"] != candidate_id:
+            raise ContractError("next-round estimate belongs to another candidate")
+    verdict = evaluate_model_loop(context, next_estimate=next_estimate)
     if verdict["action"] != "continue":
         raise ContractError(f"cannot start another operator: {verdict['action']} / {verdict.get('stop_reason')}")
     ledger = read_json(_directory(context) / "candidates.json")
@@ -267,7 +294,8 @@ def start_operator(context, candidate_id):
         raise ContractError("operator must be a pending/blocked candidate in the current ledger")
     path = _directory(context) / "operator-attempts.json"
     account = read_json(path) if path.exists() else {"attempts": []}
-    entry = {"attempt": len(account["attempts"]) + 1, "candidate_id": candidate_id, "state": "running"}
+    entry = {"attempt": len(account["attempts"]) + 1, "candidate_id": candidate_id, "state": "running", "started_epoch": time.time(),
+             "starting_implementation": ledger["implementation"]}
     if quota:
         from .round_budget import operator_identity, start_attempt
         candidate = next(c for c in ledger["candidates"] if c["id"] == candidate_id)
@@ -288,11 +316,14 @@ def start_operator(context, candidate_id):
     return entry
 
 
-def finish_operator(context, trial_ref, model_rounds):
+def finish_operator(context, trial_ref, model_rounds, *, aborted=False):
     path = _directory(context) / "operator-attempts.json"
     account = read_json(path)
     quota = context.brief["process"].get("round_budget")
-    if quota and account.get("attempts") and account["attempts"][-1].get("state") == "completed":
+    final_state = "aborted" if aborted else "completed"
+    if aborted and (not quota or quota.get("semantics") != "cap"):
+        raise ContractError("operator-abort requires cooperative budget control")
+    if quota and account.get("attempts") and account["attempts"][-1].get("state") == final_state:
         last = account["attempts"][-1]
         if last.get("trial") == trial_ref and last.get("model_rounds") == model_rounds:
             from .round_budget import state, publish_attempt
@@ -312,12 +343,17 @@ def finish_operator(context, trial_ref, model_rounds):
     if (not isinstance(model_rounds, list) or any(type(n) is not int for n in model_rounds)
             or assigned + model_rounds != list(range(1, len(history) + 1))):
         raise ContractError("model_rounds must assign all new measurements exactly once in order")
-    if trial["outcome"] == "gain" and not model_rounds:
+    if aborted and model_rounds:
+        raise ContractError("measured integration must use operator-finish; abort is for an incomplete unmeasured operator")
+    if trial["outcome"] == "gain" and (not model_rounds or aborted):
         raise ContractError("operator gain is not a model gain; attach model measurements or report no_gain")
-    entry.update(state="completed", trial=trial_ref, model_rounds=model_rounds)
+    entry.update(state=final_state, trial=trial_ref, model_rounds=model_rounds, ended_epoch=time.time())
     if quota:
         from .round_budget import state, validate_completed, publish_attempt
-        if validate_completed(context, entry, trial, history):
+        if aborted:
+            from .round_budget import validate_aborted
+            validate_aborted(context, entry, history)
+        elif validate_completed(context, entry, trial, history):
             entry["business_round_no"] = state(context)["completed_rounds"] + 1
         publish_attempt(context, account)
         from .progress import runtime_account
@@ -329,7 +365,7 @@ def finish_operator(context, trial_ref, model_rounds):
     return entry
 
 
-def evaluate_model_loop(context):
+def evaluate_model_loop(context, *, next_estimate=None):
     """Compute candidate count and wall-clock budget; never consume claimed totals."""
     ledger, history, remaining, fingerprints = _inputs(context)
     directory = _directory(context)
@@ -345,6 +381,11 @@ def evaluate_model_loop(context):
     budget = remaining_s <= RESERVE_SECONDS
     config = load_config(context)
     verdict = _verdict(context, history, remaining, budget, config, fingerprints, allow_running=True)
+    if context.brief["process"].get("budget_control"):
+        from .budget import apply
+        path = directory / "operator-attempts.json"
+        attempts = read_json(path)["attempts"] if path.exists() else []
+        verdict = apply(context, verdict, attempts, next_estimate=next_estimate)
     atomic_json(directory / "effective-kernel-config.json", {k: v for k, v in config.items() if k != "brief"})
     atomic_json(directory / "decision.json", verdict)
     receipt = {"brief_sha256": digest(context.brief), "ledger_sha256": digest(ledger),
@@ -352,8 +393,21 @@ def evaluate_model_loop(context):
                "config_sha256": digest(config), "attempts_sha256": _attempts_digest(context),
                "evaluator_sha256": hashlib.sha256(EVALUATOR.read_bytes()).hexdigest(),
                "candidates_remaining": remaining, "budget_exhausted": budget,
-               "remaining_s": remaining_s, "verdict": verdict}
+               "remaining_s": remaining_s if remaining_s != float("inf") else None, "verdict": verdict,
+               "next_round_estimate": next_estimate}
     atomic_json(directory / "decision-receipt.json", receipt)
+    if context.brief["process"].get("budget_control") and verdict["action"] == "stop":
+        from .round_budget import state
+        if state(context).get("active_attempt") is None:
+            # Keep the terminal decision in the existing recoverable snapshot.
+            # The checkpoint sequence is independent of completed business rounds.
+            from .checkpoints import _read, _publish, _store
+            from .lifecycle import exclusive_lock
+            with exclusive_lock(_store(context) / "write.lock"):
+                saved = _read(context)
+                _publish(context, saved["round"] + 1, saved["decision"], "Budget stop evaluated",
+                         saved["evidence"], saved["plan_ref"], saved["plan_sha256"], saved["source_dirs"],
+                         saved["best_round"], model_best_round=saved.get("model_best_round"), round_budget=state(context))
     from .progress import runtime_account
     runtime_account(context, verdict=verdict)
     return verdict
@@ -389,6 +443,11 @@ def validate_model_stop(context, result):
         ledger, history, remaining, fingerprints = _inputs(context)
         config = load_config(context)
         verdict = _verdict(context, history, remaining, receipt.get("budget_exhausted") is True, config, fingerprints)
+        if context.brief["process"].get("budget_control"):
+            from .budget import apply
+            account = read_json(directory / "operator-attempts.json") if (directory / "operator-attempts.json").exists() else {"attempts": []}
+            verdict = apply(context, verdict, account["attempts"], next_estimate=receipt.get("next_round_estimate"),
+                            now=receipt["verdict"]["evaluated_epoch"])
         expected = {"brief_sha256": digest(context.brief), "ledger_sha256": digest(ledger),
                     "history_sha256": digest(history), "evidence_sha256": fingerprints,
                     "evaluator_sha256": hashlib.sha256(EVALUATOR.read_bytes()).hexdigest(),

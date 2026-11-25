@@ -72,13 +72,21 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 #     seed: 0               # 采样种子，前后两轮锁定
 #     temperature: 0        # 采样温度，固定 0
 
-# ==================== workflow 总业务轮数 ====================
-# 缺省总量10；只有支持轮次协议的角色参与归一化分配。当前只有 Kernel 支持，
-# 所以下面总量3将全部分给 Kernel，一次调用完成三个不同热点的优化、合入复测。
-round_budget:
-  total_rounds: 3
-  # weights: {kernel: 0.25}      # 四个角色默认各0.25；未接入或跳过时平均分给其余角色
-  # exact_rounds: {kernel: 3}    # 可固定角色轮数，剩余量必须有其他已接入角色承接
+# ==================== workflow 轮次与时间上限 ====================
+# 默认均不设上限。按需取消下面注释；轮次与时间同时配置时先到上限就收尾。
+# 轮次默认 kernel:0.25 / quant:0.50 / hyperparam:0.25；时间默认均分。
+# 未注册／跳过的角色不参与分配，serving 不参与。角色内部消费，workflow 不杀进程。
+# 当前只有 Kernel 内部已接入，其他角色收到字段后由各负责人后续实现。
+# round_budget:
+#   total_rounds: 12
+#   # weights: {kernel: 0.25, quant: 0.50, hyperparam: 0.25}
+#   # exact_rounds: {kernel: 3}  # 与该角色显式 weights 二选一；也可不设总量
+# time_budget:
+#   total_minutes: 240
+#   # weights: {kernel: 1, quant: 1, hyperparam: 1}
+#   # exact_minutes: {kernel: 60}
+# 总时间先扣准备／基线耗时、20分钟最终测量和10分钟收尾，再分配。
+# 固定角色时间不包含准备和基线，若和总时间冲突会报预算不足，不默默缩小。
 
 # ==================== Kernel 内部循环控制 ====================
 # 解析后冻结在 resolved.json，由 Kernel 读取；以下展示默认值。
@@ -86,8 +94,8 @@ round_budget:
 kernel:
   # 整网吞吐提升百分比；null 沿用 brief 目标，配置数值时覆盖本角色目标。
   goal_throughput_pct: null
-  # 新配额模式不配置 max_rounds/no_gain_rounds；目标与无收益不提前取消配额。
-  # 旧模式（删除 round_budget 后）可显式配置这两个数量上限以保持旧行为。
+  # round_budget 与 kernel.max_rounds 不混用。上限模式允许达标、收敛提前结束。
+  # no_gain_rounds: 3          # 连续完成的算子任务无整网提升则结束；null 禁用
   # 无提升阈值（%），实际使用 max(此值, 冻结噪声)；单算子 speedup 不计。
   no_gain_pct: 2.0
   # 选中 CANN 算子且需要源码时，允许自动获取配套版本；缺失默认 true。

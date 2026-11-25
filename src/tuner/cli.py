@@ -32,6 +32,7 @@ STOP_REASON_TEXT = {
     "handoff": "到达交接点，待 AI 会话接管",
     "stalled": "停滞：无任务可派且出口条件未满足",
     "budget_exhausted": "已达时间预算",
+    "budget_insufficient": "预算不足（已保留基线和现场）",
     "tick_limit": "已达 tick 上限",
     "paused": "已暂停（收到暂停请求，在 tick 边界停泊）",
     "crashed": "已崩溃收口（tick 循环未捕获异常；服务已停、卡与端口已释放）",
@@ -96,7 +97,7 @@ def add_tuner_parser(subparsers: Any) -> None:
         ),
     )
     run_parser.add_argument("--total-rounds", type=int, default=None,
-                            help="总业务轮数；精确分配给支持轮次协议的角色（默认10）")
+                            help="总业务轮数上限；默认不限，按角色权重分配，可提前收敛结束")
     run_parser.add_argument(
         "--max-rounds",
         type=int,
@@ -414,10 +415,8 @@ def _run(args: argparse.Namespace) -> int:
                 else "不设"
             )
             console.print(f"意图：{args.mode}，目标 +{args.goal}%，预算 {budget_text}")
-        # 缺省不设预算（11-05 用户直令，与 skill 模式同口径：无墙钟截断）。
-        # deadline=None 时调起走裸 await——挂死防护回归 events 盯守/杀进程兜底
-        # （runner.py 挂死实录）；真要长跑无人值守，显式传值开窗或另配请求级
-        # 看门狗（skill 线启示①，挂账候选）。
+        # 缺省不设预算；配置后由 coordinator 按原任务创建时间计算预算，
+        # 用于分配与后续发车。到限不取消正在执行的角色。
         deadline = (
             time.monotonic() + args.budget_minutes * 60
             if args.budget_minutes is not None
@@ -1424,14 +1423,8 @@ def _resume(args: argparse.Namespace) -> int:
             console.print(
                 f"从 {coordinator.machine.phase}（第 {coordinator.machine.round_no} 轮）继续"
             )
-        # 预算窗与 run 对称（真机 27B 两连死实证）：resume 此前调 run() 不带
-        # deadline——预算只在 run 子命令接了线（_run 里 monotonic()+budget*60），
-        # resume 起的车一毫秒预算都没有。两层后果：tick 循环不查预算只是慢；
-        # 而 agent 调起 deadline=None 时子进程不限时（runner.py 的 _run_claude），
-        # claude 挂死即永久挂死——零事件、零日志、无 traceback，杀进程是唯一
-        # 出路。预算值取 runs 表登记的 budget_minutes（_params_from_run 已带回
-        # params）：单进程会话窗语义与 run 一致；存量 run 没登记过预算时不凭空
-        # 造（deadline=None 维持旧行为——没说过预算的 run 不替它定）
+        # 恢复沿用原预算配置。coordinator 用首次创建时间还原任务截止，
+        # 角色的开始与截止时间也从既有预算记录恢复，不重新发放时间。
         budget = params.get("budget_minutes")
         deadline = (
             time.monotonic() + float(budget) * 60 if budget is not None else None

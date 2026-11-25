@@ -63,6 +63,24 @@ def write_config(tmp_path, roles=None):
     return path
 
 
+def test_cooperative_owner_keeps_summary_session_alive(tmp_path, monkeypatch):
+    write_config(tmp_path, {"worker": {"system_prompt": {"inline": "work"}, "limits": {"timeout_sec": .01}}})
+    calls = []
+    async def execute(self, gate):
+        calls.append(self.call)
+        await asyncio.sleep(.03)
+        return "summary", None
+    monkeypatch.setattr(ClaudeInvocation, "execute", execute)
+    async def scenario():
+        async with AgentSDK(project_root=tmp_path) as sdk:
+            result = await sdk.run_role("worker", prompt="work", workspace=tmp_path,
+                                        run_dir=tmp_path / "run", run_id="r", cooperative_budget=True)
+        assert result.status == "completed"
+        assert calls[0].timeout_sec is None
+        assert calls[0].max_turns is None
+    asyncio.run(scenario())
+
+
 def test_registry_validation_and_separation():
     registry = ToolRegistry()
 
