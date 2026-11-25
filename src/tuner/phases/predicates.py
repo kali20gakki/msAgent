@@ -399,7 +399,8 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
         "BL-5": bool(inputs.get("service_lease_registered")),
     }
     if all(gates.values()):
-        return _decision(DOMAIN_KERNEL, ExitReason.BASELINE_READY, gates, inputs)
+        target = inputs.get("domain_next_phase", DOMAIN_KERNEL)
+        return _decision(target or CLOSE, ExitReason.BASELINE_READY, gates, inputs)
 
     # 卡被抢占：本阶段内换卡重试（≤2 次）
     if inputs.get("service_preempted"):

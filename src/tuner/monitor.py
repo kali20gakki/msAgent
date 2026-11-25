@@ -431,6 +431,9 @@ class RunMonitor:
         brief = _load_json(workspace / "kernel_brief.json")
         if not isinstance(brief, dict):
             return
+        if (brief.get("process") or {}).get("budget_control") is not None:
+            self._kernel.max_turns = None
+            return
         budget = brief.get("process")
         budget = budget.get("budget") if isinstance(budget, dict) else None
         if not isinstance(budget, dict):

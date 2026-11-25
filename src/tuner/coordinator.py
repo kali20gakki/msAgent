@@ -216,7 +216,8 @@ class Coordinator:
         """驱动循环直至结束。
 
         入：``max_ticks`` tick 数上限（防御性上限，正常结束由阶段决定）、
-        ``deadline`` 截止时刻（``time.monotonic`` 基准），超过即按预算耗尽结束。
+        ``deadline`` 预算参考时刻（``time.monotonic`` 基准）；角色预算采用协作收尾，
+        不在主循环按此时刻终止角色。
         出：:class:`RunOutcome`。
 
         **异常兜底**：循环里任何没被下层接住的异常都在此收口为
@@ -235,6 +236,11 @@ class Coordinator:
         try:
             return self._run_loop(max_ticks=max_ticks, deadline=deadline)
         except Exception as exc:  # noqa: BLE001 - 收口面：任何漏网异常都要落账
+            from tuner.budget import BudgetInsufficient
+            if isinstance(exc, BudgetInsufficient):
+                self._record_stop("budget_insufficient", str(exc))
+                return RunOutcome(self.machine.phase, self.machine.round_no, self._ticks_done,
+                                  "budget_insufficient", str(exc))
             return self._crashed_outcome(exc)
 
     def _crashed_outcome(self, exc: Exception) -> RunOutcome:
@@ -270,14 +276,14 @@ class Coordinator:
         """:meth:`run` 的循环体（异常兜底在调用方）。"""
         ticks = 0
         self._ticks_done = 0
-        # 预算同时约束 agent 调起（见 _agent_deadline）。原先调起读的是一个没有
-        # 产出方的 params["deadline"]，故从没被限制过
+        # 总预算用于后续发车判定与观察，不能在此截断正在运行的角色。
         self._run_deadline = deadline
-        from tuner.round_budget import read_plan
-        if read_plan(self.run_dir) is not None and self.params.get("budget_minutes") is not None:
+        minutes = self.params.get("budget_minutes")
+        if minutes is None:
+            minutes = (self._load_resolved().get("time_budget") or {}).get("total_minutes")
+        if minutes is not None:
             created = datetime.fromisoformat(self.store.get_run()["created_at"]).timestamp()
-            left = float(self.params["budget_minutes"]) * 60 - (time.time() - created)
-            deadline = min(deadline, time.monotonic() + left) if deadline is not None else time.monotonic() + left
+            deadline = time.monotonic() + float(minutes) * 60 - (time.time() - created)
             self._run_deadline = deadline
         # Resume the pane state together with the business loop.
         self.progress.set_status("running")
@@ -287,15 +293,6 @@ class Coordinator:
         if paused is not None:
             return paused
         while ticks < max_ticks:
-            if deadline is not None and time.monotonic() > deadline:
-                self._record_stop("budget_exhausted")
-                return RunOutcome(
-                    self.machine.phase,
-                    self.machine.round_no,
-                    ticks,
-                    "budget_exhausted",
-                    "已达时间预算",
-                )
             paused = self._consume_pause_request(ticks)
             if paused is not None:
                 return paused
@@ -405,8 +402,8 @@ class Coordinator:
         #    树账／预算。结果落 state/world_checks.json（覆盖写），冻结面读它
         #    落 additive 键——采集一个 tick 一次、判定按需读产物，与 health.json
         #    同纪律。查3「端口被他人占」在 decide_next_phase 预相位门消费
-        #    （BLOCKED_ENV，可解除停车）；查5 预算的停机语义留在 run() 顶既有
-        #    budget_exhausted（行为等价门：不另开第二停机路径）。KERNEL 租借
+        #    （BLOCKED_ENV，可解除停车）；查5 预算仅记录观察结果，不终止活角色。
+        #    KERNEL 租借
         #    发车后不探端口：脊柱服务已让渡，端口可能被 agent 合法占用。
         run_world_checks(
             self.run_dir,
@@ -743,7 +740,7 @@ class Coordinator:
         plan = self._round_plan()
         if plan is not None:
             registry = dreg.DomainRegistry({s: e for s, e in registry.entries.items()
-                                           if s in plan["allocations"]})
+                                           if s in plan["allocations"] and not plan["allocations"][s].get("skipped", False)})
         return registry, []
 
     def _round_plan(self):
@@ -756,22 +753,30 @@ class Coordinator:
                 raise ValueError("frozen round plan requires the original resolved configuration")
             return existing
         raw = resolved.get("round_budget")
+        if self.params.get("max_rounds") is not None and raw is not None:
+            raise ValueError("--max-rounds conflicts with round_budget")
         total = self.params.get("total_rounds")
         if total is not None:
             if self.params.get("max_rounds") is not None:
                 raise ValueError("--total-rounds conflicts with --max-rounds")
             raw = {**(raw or {}), "total_rounds": total}
-        if self.params.get("max_rounds") is not None:
-            if (resolved.get("value_source") or {}).get("round_budget") == "file":
-                raise ValueError("--max-rounds conflicts with round_budget")
-            raw = None
-        if existing is not None and raw is None:
-            raise ValueError("frozen round_budget configuration is missing")
-        if raw is None:
+        if existing and existing.get("version") == 1:
+            return ensure_plan(self.run_dir, raw or {}, builtin_registry(skip=self._skip_domains()))
+        clock = dict(resolved.get("time_budget") or {})
+        if self.params.get("budget_minutes") is not None:
+            clock["total_minutes"] = self.params["budget_minutes"]
+        # resolved.json precedes model loading: validate now, freeze after baseline.
+        from domain_agents.common.budget import options
+        options(raw or {})
+        options(clock, time=True)
+        if raw is not None and (resolved.get("kernel") or {}).get("max_rounds") is not None:
+            raise ValueError("round_budget conflicts with kernel.max_rounds")
+        if existing is None and not (self.run_dir / "baseline/baseline.json").is_file():
             return None
-        if any((resolved.get("kernel") or {}).get(k) is not None for k in ("max_rounds", "no_gain_rounds")):
-            raise ValueError("round_budget conflicts with kernel.max_rounds/no_gain_rounds")
-        return ensure_plan(self.run_dir, raw, builtin_registry(skip=self._skip_domains()))
+        from tuner.budget import ensure_plan as unified_plan
+        created = self.store.get_run()
+        started = datetime.fromisoformat(created["created_at"]).timestamp() if created else None
+        return unified_plan(self.run_dir, raw, clock, builtin_registry(skip=self._skip_domains() | {"serving"}), started_epoch=started)
 
     def _skip_domains(self) -> frozenset[str]:
         """返回本 run 跳过的域名；新 run 缺省全配。"""
@@ -988,7 +993,14 @@ class Coordinator:
         """出：预算墙剩余秒；本 run 不设预算＝None。"""
         deadline = getattr(self, "_run_deadline", None)
         if deadline is None:
-            return None
+            minutes = self.params.get("budget_minutes")
+            if minutes is None:
+                minutes = (self._load_resolved().get("time_budget") or {}).get("total_minutes")
+            run = self.store.get_run()
+            if minutes is None or not run:
+                return None
+            started = datetime.fromisoformat(run["created_at"]).timestamp()
+            return max(0.0, started + minutes * 60 - time.time())
         return max(0.0, deadline - time.monotonic())
 
     def _domain_disposable_budget_s(self) -> float | None:
@@ -1015,6 +1027,8 @@ class Coordinator:
         if remaining is None:
             return None
         minutes = self.params.get("budget_minutes")
+        if minutes is None:
+            minutes = (self._load_resolved().get("time_budget") or {}).get("total_minutes")
         total_s = (
             float(minutes) * 60.0
             if isinstance(minutes, (int, float)) and not isinstance(minutes, bool)
@@ -1088,16 +1102,12 @@ class Coordinator:
         state = self._read_domain_state(round_no)
         slot = str(state.get("slot") or "")
         entry = registry.entry_for(slot) if registry is not None and slot else None
-        reserve = 0
-        if self._round_plan() is not None and slot:
-            chain = registry.slots_in_order()
-            reserve = sum(registry.entry_for(s).min_run_window_s for s in chain[chain.index(slot) + 1:]) if slot in chain else 0
         disposable = self._domain_disposable_budget_s()
-        dispatch_available = disposable - reserve if disposable is not None else None
+        dispatch_available = disposable
         from tuner.round_budget import summary as round_summary
         rounds = round_summary(self.run_dir)
         if entry is not None:
-            min_window = int(entry.min_run_window_s)
+            min_window = 1 if self._round_plan() and self._round_plan().get("version") == 2 else int(entry.min_run_window_s)
         else:
             from tuner.domains.registry import (
                 DEFAULT_MIN_RUN_WINDOW_S,
@@ -1129,6 +1139,7 @@ class Coordinator:
             "goal_reached": self._goal_reached(),
             "round_budget_active": self._round_plan() is not None,
             "round_budget_fulfilled": bool(rounds and rounds["fulfilled"]),
+            "budget_caps_active": bool(rounds and rounds.get("version") == 2),
             # 衰减闸输入恒缺席（11-19 定谳：claims 永不进门，脊柱实测增益
             # 的来源已随三态退役；重测窗落线后改喂实测列）——reloop_gates
             # 对 None＝关门（无证据不续走）
@@ -1548,6 +1559,7 @@ class Coordinator:
         }
         extra.update(self.params.get("predicate_overrides") or {})
         self._round_plan()
+        extra.update(self._domain_routing_keys())
         return freeze_predicate_inputs(self.run_dir, phase, round_no, extra=extra)
 
 

@@ -387,8 +387,17 @@ def tool_registry(store):
 
     async def handler(args):
         state = store.report(args)
-        return {"revision": state["revision"], "current_stage": state["current_stage"],
-                "current_step": state["current_step"]}
+        output = {"revision": state["revision"], "current_stage": state["current_stage"],
+                  "current_step": state["current_step"]}
+        if store.context.brief["process"].get("budget_control"):
+            from .round_budget import state as budget_state
+            progress = budget_state(store.context)
+            remaining = store.context.remaining(allow_expired=True)
+            output["budget"] = {"completed_rounds": progress["completed_rounds"],
+                                "max_rounds": progress["assigned_rounds"],
+                                "remaining_s": remaining if remaining != float("inf") else None,
+                                "instruction": "Run workflow-evaluate before starting another hotspot; stop optimization and summarize when either cap is reached."}
+        return output
 
     registry = ToolRegistry()
     registry.register_tool("report_progress", "Report Kernel semantic progress; never adjudicates results.", {

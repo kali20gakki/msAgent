@@ -101,8 +101,11 @@ class AgentSDK:
         timeout_sec: float | None = None,
         resume: str | None = None,
         max_turns: int | None = None,
+        cooperative_budget: bool = False,
     ) -> AgentResult:
-        """Reload the project's YAML and bind tools separately on every invocation."""
+        """Reload YAML and bind tools. Cooperative owners stop internally and keep
+        their summary session alive, without an SDK invocation deadline.
+        """
         # 配置来源与执行 workspace 分离，候选 worktree 无需复制项目注册配置。
         path = self.config_path or (self.project_root or Path(workspace).resolve()) / ".tuner" / "agent-sdk.yaml"
         role = AgentConfig.load(path).resolve_role(role_id)
@@ -111,8 +114,8 @@ class AgentSDK:
         if tool_registry is not None:
             registries[role_id] = tool_registry
         bound = role.bind(registries)
-        # 调用方只能收紧角色时限，不能用更大的 timeout 绕过角色配置。
-        budgets = [value for value in (timeout_sec, role.timeout_sec) if value is not None]
+        # Existing callers retain their role timeout; opt-in owners manage it internally.
+        budgets = [] if cooperative_budget else [value for value in (timeout_sec, role.timeout_sec) if value is not None]
         return await self.run(
             AgentCall(
                 role_id=role_id,

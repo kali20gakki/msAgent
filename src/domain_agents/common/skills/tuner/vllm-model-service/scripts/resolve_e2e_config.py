@@ -369,6 +369,7 @@ def main() -> int:
     parser.add_argument("--orchestration-mode", action="store_true",
                         help="仅解析部署与基准配置，不校验角色自有的 profiling 参数")
     parser.add_argument("--total-rounds", type=int, default=None, help="覆盖总业务轮数")
+    parser.add_argument("--budget-minutes", type=float, default=None, help="覆盖任务总时间（分钟）")
     parser.add_argument("--legacy-round-limits", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
@@ -405,12 +406,10 @@ def main() -> int:
         kernel_raw["kernel"] = raw["tuning"]
     kernel_args, kernel_src = _merge_section(kernel_raw, "kernel", DEFAULT_KERNEL_ARGS)
     round_config = None
-    legacy_limits = any((kernel_raw.get("kernel") or {}).get(k) is not None
-                        for k in ("max_rounds", "no_gain_rounds"))
     if args.legacy_round_limits and ("round_budget" in raw or args.total_rounds is not None):
         print("[ERROR] --max-rounds conflicts with round_budget/--total-rounds", file=sys.stderr)
         return 1
-    if "round_budget" in raw or args.total_rounds is not None or not (legacy_limits or args.legacy_round_limits):
+    if "round_budget" in raw or args.total_rounds is not None:
         try:
             from domain_agents.common.round_budget import config as round_options
         except ModuleNotFoundError:
@@ -418,15 +417,31 @@ def main() -> int:
             import runpy
             round_options = runpy.run_path(str(Path(__file__).resolve().parents[4] / "round_budget.py"))["config"]
         try:
-            round_config = round_options(raw.get("round_budget", {}))
+            round_raw = dict(raw.get("round_budget", {}))
             if args.total_rounds is not None:
-                round_config = round_options({**round_config, "total_rounds": args.total_rounds})
-            if legacy_limits:
-                raise ValueError("round_budget conflicts with explicit kernel.max_rounds/no_gain_rounds")
-        except ValueError as exc:
+                round_raw["total_rounds"] = args.total_rounds
+            round_config = round_options(round_raw)
+            if (kernel_raw.get("kernel") or {}).get("max_rounds") is not None:
+                raise ValueError("round_budget conflicts with explicit kernel.max_rounds")
+        except (ValueError, TypeError) as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
             return 1
-        kernel_args["max_rounds"] = kernel_args["no_gain_rounds"] = None
+        kernel_args["max_rounds"] = None
+    time_config = None
+    if "time_budget" in raw or args.budget_minutes is not None:
+        try:
+            try:
+                from domain_agents.common.budget import options as budget_options
+            except ModuleNotFoundError:
+                import runpy
+                budget_options = runpy.run_path(str(Path(__file__).resolve().parents[4] / "budget.py"))["options"]
+            time_raw = dict(raw.get("time_budget", {}))
+            if args.budget_minutes is not None:
+                time_raw["total_minutes"] = args.budget_minutes
+            time_config = budget_options(time_raw, time=True)
+        except (ValueError, TypeError) as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
     _validate_kernel(kernel_args)
     bench_args, bench_src = _merge_section(raw, "bench", DEFAULT_BENCH_ARGS)
     _validate_bench(bench_args)
@@ -494,6 +509,7 @@ def main() -> int:
 
     resolved = {
         **({"round_budget": round_config} if round_config is not None else {}),
+        **({"time_budget": time_config} if time_config is not None else {}),
         "config_path": str(Path(args.config).resolve()),
         **cfg,
         "serve_args": serve_args,

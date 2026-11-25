@@ -1,4 +1,4 @@
-"""Exact Kernel business rounds using the existing task account and checkpoint."""
+"""Verified Kernel business rounds using the existing task account and checkpoint."""
 
 from __future__ import annotations
 
@@ -20,7 +20,9 @@ def allocation(context):
 
 def initial(context):
     grant = allocation(context)
+    control = context.brief["process"].get("budget_control")
     return {"allocation_id": grant["allocation_id"], "assigned_rounds": grant["assigned_rounds"],
+            **({"time_budget": control} if control else {}),
             "completed_rounds": 0, "attempts_started": 0, "active_attempt": None, "turns_used": 0}
 
 
@@ -33,11 +35,11 @@ def state(context):
     grant = allocation(context)
     if (value["allocation_id"], value["assigned_rounds"]) != (grant["allocation_id"], grant["assigned_rounds"]):
         raise ContractError("checkpoint round allocation mismatch")
-    if type(value["completed_rounds"]) is not int or not 0 <= value["completed_rounds"] <= grant["assigned_rounds"]:
+    if type(value["completed_rounds"]) is not int or not 0 <= value["completed_rounds"] <= (grant["assigned_rounds"] if grant["assigned_rounds"] is not None else float("inf")):
         raise ContractError("invalid completed business rounds")
-    if type(value.get("attempts_started")) is not int or not value["completed_rounds"] <= value["attempts_started"] <= grant["attempt_limit"]:
+    if type(value.get("attempts_started")) is not int or not value["completed_rounds"] <= value["attempts_started"] <= (grant["attempt_limit"] if grant["attempt_limit"] is not None else float("inf")):
         raise ContractError("invalid cumulative operator attempts")
-    if type(value.get("turns_used")) is not int or not 0 <= value["turns_used"] <= context.brief["process"]["budget"]["max_turns"]:
+    if type(value.get("turns_used")) is not int or not 0 <= value["turns_used"] <= (float("inf") if context.brief["process"].get("budget_control") else context.brief["process"]["budget"]["max_turns"]):
         raise ContractError("invalid shared turn usage")
     active = value.get("active_attempt")
     if active is not None and (not isinstance(active, dict) or active.get("attempt") != value["attempts_started"]
@@ -65,9 +67,9 @@ def start_attempt(context, candidate_id, identity):
             if active["candidate_id"] != candidate_id or active["identity"] != identity:
                 raise ContractError("finish or recover the active operator before selecting another")
             return
-        if value["completed_rounds"] >= value["assigned_rounds"]:
+        if value["assigned_rounds"] is not None and value["completed_rounds"] >= value["assigned_rounds"]:
             raise ContractError("business round allocation already fulfilled")
-        if value["attempts_started"] >= allocation(context)["attempt_limit"]:
+        if allocation(context)["attempt_limit"] is not None and value["attempts_started"] >= allocation(context)["attempt_limit"]:
             raise ContractError("operator attempt limit reached")
         value["attempts_started"] += 1
         value["active_attempt"] = {"attempt": value["attempts_started"],
@@ -123,11 +125,31 @@ def validate_completed(context, attempt, trial, history):
     return True
 
 
+def validate_aborted(context, attempt, history):
+    """An interrupted operator is saved with verified rollback, without a round."""
+    from .model_loop import _evidence
+    trial = read_json(_evidence(context, [attempt.get("trial")], {})[0])
+    integration = trial.get("integration", {})
+    if (trial.get("candidate_id") != attempt["candidate_id"] or trial.get("outcome") == "gain"
+            or integration.get("decision") != "rollback" or integration.get("final_state_verified") is not True
+            or not attempt.get("starting_implementation")
+            or integration.get("effective_implementation") != attempt["starting_implementation"]
+            or attempt.get("business_round_no") is not None):
+        raise ContractError("aborted operator requires verified rollback to its starting implementation")
+    _evidence(context, trial.get("artifacts"), {})
+    _evidence(context, integration.get("artifacts"), {})
+    numbers = attempt.get("model_rounds")
+    if numbers != []:
+        raise ContractError("aborted operator must not contain completed model measurements")
+
+
 def tally(context, attempts, history):
     from .model_loop import _evidence
     seen, completed, measurements = set(), 0, []
     for attempt in attempts:
-        if attempt.get("state") == "completed":
+        if attempt.get("state") == "aborted":
+            validate_aborted(context, attempt, history)
+        if attempt.get("state") in {"completed", "aborted"}:
             numbers = attempt.get("model_rounds")
             if not isinstance(numbers, list) or any(type(n) is not int for n in numbers):
                 raise ContractError("invalid completed operator measurement references")
@@ -161,7 +183,7 @@ def publish_attempt(context, account):
         value = dict(state(context))
         history = json.loads((context.evidence / "workflow/model-history.json").read_text(encoding="utf-8"))
         completed = tally(context, account["attempts"], history)
-        if not value["completed_rounds"] <= completed <= min(value["assigned_rounds"], value["completed_rounds"] + 1):
+        if not value["completed_rounds"] <= completed <= min(value["assigned_rounds"] if value["assigned_rounds"] is not None else float("inf"), value["completed_rounds"] + 1):
             raise ContractError("invalid business round increment")
         value.update(completed_rounds=completed, active_attempt=None)
         atomic_json(context.evidence / "workflow/operator-attempts.json", account)
@@ -172,6 +194,10 @@ def publish_attempt(context, account):
 
 def usage(context, *, reason=None):
     value = state(context)
+    if allocation(context).get("semantics") == "cap":
+        return {"allocation_id": value["allocation_id"], "assigned_rounds": value["assigned_rounds"],
+                "completed_rounds": value["completed_rounds"], "quota_status": "finished" if reason else "running",
+                "shortfall_reason": reason, "state_ref": ".kernel-checkpoints/latest.json"}
     fulfilled = value["completed_rounds"] == value["assigned_rounds"]
     return {"allocation_id": value["allocation_id"], "assigned_rounds": value["assigned_rounds"],
             "completed_rounds": value["completed_rounds"],
@@ -280,4 +306,7 @@ def verify_usage(brief, run_root, claimed=None):
         if reason == "attempt_limit" and (progress["attempts_started"] < allocation(context)["attempt_limit"] or progress.get("active_attempt")):
             raise ContractError("attempt limit has not been reached")
         verified = usage(view, reason=reason)
+        if allocation(context).get("semantics") == "cap" and reason not in {None, "execution_failed", "needs_input", "cancelled"}:
+            from .model_loop import validate_model_stop
+            validate_model_stop(view, {"status": "exhausted", "round_usage": verified})
     return verified

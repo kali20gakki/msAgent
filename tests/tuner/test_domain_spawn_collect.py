@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,7 @@ from tuner.domains.brief import (
     build_domain_brief,
 )
 from tuner.domains.handoff import validate_domain_brief
+from tuner.domains.registry import DomainRegistry, builtin_registry
 from tuner.executors import domain as domain_exec
 from tuner.executors.base import ExecutorDeps
 from tuner.executors.script import ScriptRunner
@@ -856,6 +858,20 @@ def test_collect_verified_result_enters(tmp_path, monkeypatch):
     ]
 
 
+def test_collect_waits_for_live_role_even_if_result_already_written(tmp_path, monkeypatch):
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    brief = json.loads((workspace / "handoff_brief.json").read_text(encoding="utf-8"))
+    (workspace / "result.json").write_text(json.dumps(_result_from_brief(brief)), encoding="utf-8")
+    monkeypatch.setattr(domain_exec, "reap_by_mark", lambda _: pytest.fail("live role must not be reaped"))
+    monkeypatch.setattr(domain_exec, "_pid_alive", lambda _: True)
+    result = domain_exec.collect(_ctx("wait", "domain.collect", {
+        "slot": "serving", "macro_cycle": 0, "round_no": 3, "max_wait_s": 0}, run_dir), deps)
+    assert result.ok
+    assert result.metrics["still_running"] is True
+    assert "status" not in result.metrics
+
+
 def test_collect_validation_failure_names_every_error(tmp_path, monkeypatch):
     """验账不过＝契约失败整份拒收：错误逐条点名进 metrics（代理可修后重交
     ——半可信的回账比没有回账危险）。样例＝交付纪律矛盾（exhausted 带提案）；
@@ -920,7 +936,7 @@ def test_collect_still_running_hands_control_back_to_machine(tmp_path, monkeypat
     assert result.metrics["lease_remaining_s"] > 0
 
 
-def test_collect_lease_expired_runs_the_kill_ladder(tmp_path, monkeypatch):
+def test_collect_expired_budget_waits_without_signalling_live_role(tmp_path, monkeypatch):
     """租约到期＝三层超时梯的外层收队：TERM 组→宽限→KILL 组→REAP 收割；
     失败类别是业务结论（script_failed）而非 timeout——租约是结论不是抖动，
     派发层不得按可重试自动重发。"""
@@ -955,14 +971,10 @@ def test_collect_lease_expired_runs_the_kill_ladder(tmp_path, monkeypatch):
         _ctx("t2", "domain.collect", params, run_dir), deps
     )
 
-    assert result.status == "failed"
-    assert result.error_class == "script_failed"
-    assert result.metrics["lease_expired"] is True
-    assert terminated == [record["pid"]]
-    assert killed == [record["pid"]]  # 宽限尽了还活着＝补 KILL
-    assert reaped_marks == [record["reap_mark"]]
-    assert result.metrics["reaped_pids"] == [555]
-    assert "三层超时梯" in result.error
+    assert result.ok
+    assert result.metrics["still_running"] is True
+    assert result.metrics["budget_observation_only"] is True
+    assert terminated == killed == reaped_marks == []
 
 
 def test_collect_missing_facts_is_contract_failure(tmp_path, monkeypatch):
@@ -1027,3 +1039,116 @@ def test_collect_survives_a_spine_restart_from_disk_facts(tmp_path, monkeypatch)
     assert result.ok, result.error
     assert result.metrics["status"] == "partial"
     assert result.metrics["proposals"] == 1
+
+
+# ---------------------------------------------------------------- 配额崩溃重试
+
+
+def _round_registry() -> DomainRegistry:
+    """Give quant/hyperparam the round protocol so a frozen plan can allocate them."""
+    kernel = builtin_registry().entry_for("kernel")
+    return DomainRegistry(
+        {slot: replace(kernel, slot=slot, round_unit=f"{slot}/v1")
+         for slot in ("kernel", "quant", "hyperparam")}
+    )
+
+
+def _freeze_quant_plan(run_dir: Path) -> None:
+    from tuner.budget import ensure_plan as unified_plan
+
+    now = time.time()
+    unified_plan(
+        run_dir,
+        {"total_rounds": 4, "exact_rounds": {"quant": 4}},
+        {"total_minutes": 180},
+        _round_registry(),
+        started_epoch=now - 600,
+        now=now,
+    )
+
+
+def _quant_round_brief(run_dir: Path, *, elapsed_s: float, round_no: int = 1) -> dict:
+    return build_domain_brief(
+        _sources(
+            run_dir,
+            slot="quant",
+            round_no=round_no,
+            time_budget={
+                "total_s": 7200.0,
+                "elapsed_s": elapsed_s,
+                "remaining_disposable_s": 5400.0 - elapsed_s,
+            },
+        )
+    )
+
+
+def _spawn_quant(deps, run_dir: Path, brief: dict, *, attempt: int = 1):
+    return domain_exec.spawn(
+        _ctx(
+            f"quant-round-{attempt}",
+            "domain.spawn",
+            _spawn_params(
+                brief,
+                slot="quant",
+                round_no=1,
+                min_run_window_s=1,
+                spawn_attempt=attempt,
+            ),
+            run_dir,
+        ),
+        deps,
+    )
+
+
+def test_spawn_accepts_crash_retry_when_only_volatile_brief_fields_change(tmp_path, monkeypatch):
+    """A crash retry re-assembles the brief with a later time_budget.elapsed_s.
+
+    The old guard compared whole briefs and rejected every such retry as a
+    different frozen invocation (11-24 defect report: quant crashed once and
+    the run was unrecoverable). Only the frozen invocation identity may decide.
+    """
+    deps, run_dir = _deps(tmp_path, scripts=_fake_scripts(SMI_TEXT_FREE))
+    _freeze_quant_plan(run_dir)
+    launch = _FakeLaunch()
+    monkeypatch.setattr(domain_exec, "_launch", launch)
+
+    first = _quant_round_brief(run_dir, elapsed_s=100.0)
+    spawned = _spawn_quant(deps, run_dir, first)
+    assert spawned.ok, spawned.error
+    saved = json.loads(
+        (run_dir / "domains/quant/c0-r1/handoff_brief.json").read_text(encoding="utf-8")
+    )
+
+    retry = _quant_round_brief(run_dir, elapsed_s=160.0)
+    assert retry["brief_id"] == saved["brief_id"]
+    assert retry["process"]["time_budget"] != saved["process"]["time_budget"]
+    repeated = _spawn_quant(deps, run_dir, retry, attempt=2)
+    assert repeated.ok, repeated.error
+    assert len(launch.calls) == 2
+
+
+def test_spawn_rejects_the_same_allocation_for_another_round(tmp_path, monkeypatch):
+    deps, run_dir = _deps(tmp_path, scripts=_fake_scripts(SMI_TEXT_FREE))
+    _freeze_quant_plan(run_dir)
+    monkeypatch.setattr(domain_exec, "_launch", _FakeLaunch())
+    assert _spawn_quant(deps, run_dir, _quant_round_brief(run_dir, elapsed_s=100.0)).ok
+
+    other_round = _quant_round_brief(run_dir, elapsed_s=120.0, round_no=2)
+    rejected = _spawn_quant(deps, run_dir, other_round, attempt=2)
+    assert rejected.status == "failed"
+    assert rejected.error_class == "contract_violation"
+    assert "different frozen invocation" in rejected.error
+
+
+def test_spawn_rejects_a_redirected_workspace_for_the_same_allocation(tmp_path, monkeypatch):
+    deps, run_dir = _deps(tmp_path, scripts=_fake_scripts(SMI_TEXT_FREE))
+    _freeze_quant_plan(run_dir)
+    monkeypatch.setattr(domain_exec, "_launch", _FakeLaunch())
+    assert _spawn_quant(deps, run_dir, _quant_round_brief(run_dir, elapsed_s=100.0)).ok
+
+    redirected = _quant_round_brief(run_dir, elapsed_s=120.0)
+    redirected["process"]["workspace_dir"] = str(run_dir / "domains/quant/c0-r9")
+    rejected = _spawn_quant(deps, run_dir, redirected, attempt=2)
+    assert rejected.status == "failed"
+    assert rejected.error_class == "contract_violation"
+    assert "different frozen invocation" in rejected.error

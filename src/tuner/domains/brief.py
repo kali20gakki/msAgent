@@ -713,4 +713,8 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     if allocation is not None:
         brief["schema_version"] = "1.5"
         brief["process"]["round_budget"] = allocation
+    from tuner.budget import control
+    budget = control(run_dir, slot)
+    if budget is not None:
+        brief["process"]["budget_control"] = budget
     return brief

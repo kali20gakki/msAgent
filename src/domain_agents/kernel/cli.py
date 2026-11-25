@@ -56,7 +56,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("validate-input")
     sub.add_parser("validate-output")
     sub.add_parser("render-prompt")
-    sub.add_parser("workflow-evaluate", help="Evaluate model rounds with verified candidate accounting")
+    p = sub.add_parser("workflow-evaluate", help="Evaluate model rounds with verified candidate accounting")
+    p.add_argument("--next-candidate-id")
+    p.add_argument("--estimate-seconds", type=float)
+    p.add_argument("--exit-seconds", type=float, default=120)
+    p.add_argument("--estimate-evidence", action="append")
     p = sub.add_parser("workflow-handoff", help="End blocked work promptly with evidence, without claiming exhaustion")
     p.add_argument("--reason", required=True)
     p.add_argument("--evidence", action="append", required=True, help="Evidence-dir relative blocker report/log")
@@ -65,9 +69,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("kernel-config", help="Show effective frozen Kernel configuration")
     p = sub.add_parser("operator-start", help="Count one operator optimization task before editing")
     p.add_argument("--candidate-id", required=True)
-    p = sub.add_parser("operator-finish", help="Complete an operator task and attach model measurements")
-    p.add_argument("--trial", required=True)
-    p.add_argument("--model-rounds", default="[]", help="JSON array of new model-history round numbers")
+    for command in ("operator-finish", "operator-abort"):
+        p = sub.add_parser(command, help="Save operator completion or verified rollback after interruption")
+        p.add_argument("--trial", required=True)
+        p.add_argument("--model-rounds", default="[]", help="JSON array of new model-history round numbers")
     p = sub.add_parser("cann-source-check", help="Check automatic CANN clone authorization before network access")
     p.add_argument("--repo", choices=["ops-nn", "ops-transformer", "ops-math", "ops-cv"], required=True)
     p.add_argument("--branch", required=True)
@@ -169,7 +174,12 @@ def main(argv: list[str] | None = None) -> int:
             output = track_source(context, args.source_dir)
         elif args.command == "workflow-evaluate":
             from .model_loop import evaluate_model_loop
-            output = evaluate_model_loop(context)
+            prediction = None
+            if args.estimate_seconds is not None:
+                from .budget import estimate
+                prediction = estimate(context, args.next_candidate_id, args.estimate_seconds,
+                                      args.exit_seconds, args.estimate_evidence)
+            output = evaluate_model_loop(context, next_estimate=prediction)
             code = 2 if output["action"] == "blocked" else 0
         elif args.command == "workflow-handoff":
             from .model_loop import request_handoff
@@ -184,9 +194,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "operator-start":
             from .model_loop import start_operator
             output = start_operator(context, args.candidate_id)
-        elif args.command == "operator-finish":
+        elif args.command in {"operator-finish", "operator-abort"}:
             from .model_loop import finish_operator
-            output = finish_operator(context, args.trial, json.loads(args.model_rounds))
+            output = finish_operator(context, args.trial, json.loads(args.model_rounds), aborted=args.command == "operator-abort")
         elif args.command == "cann-source-check":
             from .config import check_cann_source
             output = check_cann_source(context, args.repo, args.branch)

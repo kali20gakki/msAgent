@@ -264,7 +264,13 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
     _strings(shared["prior_artifacts"], "shared_evidence.prior_artifacts")
     process = _object(data["process"],
                       "workspace_dir result_path read_only_paths deadline_wall_clock_s budget time_budget",
-                      "scratch_dir evidence_dir prior_state round_budget", path="process")
+                      "scratch_dir evidence_dir prior_state round_budget budget_control", path="process")
+    if "budget_control" in process:
+        from domain_agents.common.budget import validate_control
+        try:
+            validate_control(process["budget_control"])
+        except ValueError as exc:
+            raise ContractError(str(exc)) from exc
     if "round_budget" in process:
         if data["schema_version"] != "1.5":
             _fail("schema_version", "round_budget requires brief schema 1.5")
@@ -275,6 +281,13 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
                 _fail("process.round_budget", "Kernel requires kernel_operator_e2e/v1 and attempt_limit")
         except ValueError as exc:
             raise ContractError(str(exc)) from exc
+    if "budget_control" in process:
+        control = process["budget_control"]
+        quota = process.get("round_budget", {})
+        if (quota.get("semantics") != "cap"
+                or control["allocation_id"] != quota.get("allocation_id")
+                or control["max_rounds"] != quota.get("assigned_rounds")):
+            _fail("process.budget_control", "requires matching cap grant")
     _optional_strings(process, "workspace_dir result_path scratch_dir evidence_dir", "process")
     _optional_strings(process, "prior_state", "process", nullable=True)
     _strings(process["read_only_paths"], "process.read_only_paths")

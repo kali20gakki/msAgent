@@ -136,7 +136,7 @@ def test_reloop_gates_each_dimension():
     # 预算门：余量撑不起最小窗＋测量价
     gates = dm.reloop_gates(
         **common,
-        remaining_disposable_s=5000.0,
+        remaining_disposable_s=4700.0,
         min_run_window_s=3600,
         round_no=3,
         max_rounds=None,
@@ -388,7 +388,7 @@ def test_control_reloop_gate_closed_reasons():
     decision = dm.control_decision(_control(search_space_remaining=False))
     assert decision.reason == pm.ExitReason.STOP_EXHAUSTED
     decision = dm.control_decision(
-        _control(remaining_budget_s=5000.0)  # < 3600+3600
+        _control(remaining_budget_s=4700.0)  # < 3600+1200
     )
     assert decision.reason == pm.ExitReason.STOP_BUDGET
 

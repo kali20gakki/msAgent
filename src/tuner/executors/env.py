@@ -98,6 +98,8 @@ def resolve(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         args += ["--port", str(params["port"])]
     if params.get("total_rounds") is not None:
         args += ["--total-rounds", str(params["total_rounds"])]
+    if params.get("budget_minutes") is not None:
+        args += ["--budget-minutes", str(params["budget_minutes"])]
     if params.get("legacy_round_limits"):
         args += ["--legacy-round-limits"]
 

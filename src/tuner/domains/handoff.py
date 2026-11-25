@@ -141,6 +141,7 @@ _PROCESS_KEYS = frozenset(
         "budget",
         "time_budget",
         "round_budget",
+        "budget_control",
         "prior_state",
     }
 )
@@ -1084,6 +1085,12 @@ def _check_process(group: Any, *, path: str, errors: list[FieldError]) -> None:
         _err(errors, path, "process", f"类型应为对象，实际为 {type(group).__name__}")
         return
     _reject_unknown(group, _PROCESS_KEYS, where="process", errors=errors)
+    if "budget_control" in group:
+        from domain_agents.common.budget import validate_control
+        try:
+            validate_control(group["budget_control"])
+        except ValueError as exc:
+            errors.append(FieldError(path, "process.budget_control", str(exc)))
     if "round_budget" in group:
         from domain_agents.common.round_budget import validate_grant
         try:

@@ -5,14 +5,13 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
-from decimal import Decimal
 from pathlib import Path
 
-from domain_agents.common.round_budget import DEFAULT_WEIGHTS, ORDER, PROTOCOL, config, validate_usage
+from domain_agents.common.round_budget import DEFAULT_WEIGHTS, PROTOCOL, config, validate_usage
 from tuner.state.artifacts import atomic_write_json
 
-PLAN = "state/round-plan.json"
-USAGE = "state/round-usage.json"
+PLAN = "state/budget-plan.json"
+USAGE = "state/budget-usage.json"
 
 
 def digest(value):
@@ -20,34 +19,18 @@ def digest(value):
 
 
 def allocate(raw, registry):
-    options = config(raw)
-    available = {s: e for s, e in registry.entries.items()
-                 if e.round_protocol == PROTOCOL and e.round_unit and e.round_validator}
-    for key in ("weights", "exact_rounds"):
-        for slot, value in options[key].items():
-            if value > 0 and slot not in available:
-                raise ValueError(f"{slot}: explicit allocation requires {PROTOCOL} capability and cannot be skipped")
-    weights = DEFAULT_WEIGHTS | options["weights"]
-    counts = {s: n for s, n in options["exact_rounds"].items() if s in available}
-    remaining = options["total_rounds"] - sum(counts.values())
-    if remaining < 0:
-        raise ValueError("exact_rounds sum exceeds total_rounds")
-    eligible = [s for s in ORDER if s in available and s not in counts and weights[s] > 0]
-    if remaining and not eligible:
-        raise ValueError("remaining rounds have no eligible domain")
-    if remaining:
-        denominator = sum(Decimal(str(weights[s])) for s in eligible)
-        shares = {s: Decimal(remaining) * Decimal(str(weights[s])) / denominator for s in eligible}
-        counts.update({s: int(n) for s, n in shares.items()})
-        for s in sorted(eligible, key=lambda s: (-(shares[s] - int(shares[s])), ORDER.index(s)))[:remaining - sum(int(n) for n in shares.values())]:
-            counts[s] += 1
-    if counts.get("kernel", 0) < 1:
-        raise ValueError("kernel requires at least one round")
-    return options, {s: counts.get(s, 0) for s in ORDER if s in available}
+    from domain_agents.common.budget import distribute
+    return config(raw), distribute(raw, registry.entries)
 
 
 def read_plan(run_dir):
     path = Path(run_dir) / PLAN
+    for old_name, new_name in (("state/round-plan.json", PLAN), ("state/round-usage.json", USAGE)):
+        old, new = Path(run_dir) / old_name, Path(run_dir) / new_name
+        if old.exists():
+            if new.exists() and json.loads(old.read_text(encoding="utf-8")) != json.loads(new.read_text(encoding="utf-8")):
+                raise ValueError("conflicting old and new budget state")
+            old.replace(new)
     if not path.exists():
         return None
     plan = json.loads(path.read_text(encoding="utf-8"))
@@ -59,8 +42,16 @@ def read_plan(run_dir):
 
 def ensure_plan(run_dir, raw, registry):
     existing = read_plan(run_dir)
+    if existing is None or existing.get("version") == 2:
+        from tuner.budget import ensure_plan as unified_plan
+        return unified_plan(run_dir, raw, None, registry)
     if existing is not None:
-        if existing["config"] != config(raw):
+        # Version 1 used a default total of ten and four roles. Keep its signed
+        # configuration, even though new tasks have different defaults/semantics.
+        original = existing["config"]
+        requested = {"total_rounds": raw.get("total_rounds", 10),
+                     "weights": raw.get("weights", {}), "exact_rounds": raw.get("exact_rounds", {})}
+        if original != requested:
             raise ValueError("round_budget changed after plan freeze")
         # New registry entries never change a frozen allocation; lost capabilities fail closed.
         for slot, allocation in existing["allocations"].items():
@@ -70,23 +61,6 @@ def ensure_plan(run_dir, raw, registry):
         if not (Path(run_dir) / USAGE).exists():
             rebuild_usage(run_dir)
         return existing
-    options, counts = allocate(raw, registry)
-    plan_id = "rb-" + digest({"run": str(Path(run_dir).resolve()), "config": options, "counts": counts})[:20]
-    allocations = {}
-    for slot, n in counts.items():
-        if n:
-            entry = registry.entry_for(slot)
-            allocations[slot] = {"allocation_id": f"{plan_id}:{slot}", "assigned_rounds": n,
-                                 "unit": entry.round_unit, "validator": entry.round_validator}
-            if slot == "kernel":
-                allocations[slot]["attempt_limit"] = max(3, 2 * n)
-    plan = {"version": 1, "plan_id": plan_id, "config": options, "total_rounds": options["total_rounds"],
-            "allocations": allocations, "excluded_domains": {s: "unsupported_or_skipped" for s in ORDER if s not in counts}}
-    plan["sha256"] = digest(plan)
-    atomic_write_json(Path(run_dir) / PLAN, plan)
-    atomic_write_json(Path(run_dir) / USAGE, {"plan_id": plan_id, "completed_rounds": 0,
-                     "domains": {s: {"completed_rounds": 0, "quota_status": "pending", "shortfall_reason": None} for s in allocations}})
-    return plan
 
 
 def grant(run_dir, slot):
@@ -94,6 +68,11 @@ def grant(run_dir, slot):
     if plan is None:
         return None
     allocation = plan["allocations"].get(slot)
+    if plan.get("version") == 2:
+        if allocation is None or allocation["skipped"] or not allocation["validator"]:
+            return None
+        return {"plan_id": plan["plan_id"], "plan_sha256": plan["sha256"],
+                **{k: allocation[k] for k in ("allocation_id", "assigned_rounds", "unit", "attempt_limit", "semantics")}}
     if allocation is None:
         raise ValueError(f"{slot} has no frozen round allocation")
     return {"plan_id": plan["plan_id"], "plan_sha256": plan["sha256"],
@@ -106,10 +85,22 @@ def verify_usage(run_dir, brief, result):
         if "round_usage" in result or "round_budget" in brief["process"]:
             raise ValueError("round usage without a frozen plan")
         return None
+    plan = read_plan(run_dir)
+    if plan.get("version") == 2:
+        from tuner.budget import control
+        if brief["process"].get("budget_control") != control(run_dir, brief["domain"]):
+            raise ValueError("budget clock differs from the original invocation")
     if brief["process"].get("round_budget") != expected or result.get("brief_id") != brief["brief_id"]:
         raise ValueError("round allocation or invocation identity mismatch")
     value = validate_usage(result.get("round_usage"))
-    if value["quota_status"] != "fulfilled":
+    if expected.get("semantics") == "cap":
+        if value["quota_status"] != "finished" or not value["shortfall_reason"]:
+            raise ValueError("final cap result requires finished usage and a stop reason")
+        reason = value["shortfall_reason"]
+        if (result.get("status") == "needs_input" and reason != "needs_input"
+                or result.get("status") == "failed" and reason != "execution_failed"):
+            raise ValueError("result status differs from budget stop reason")
+    if value["quota_status"] not in {"fulfilled", "finished", "running"}:
         status, reason = result.get("status"), value["shortfall_reason"]
         if (status == "needs_input" and reason != "needs_input"
                 or status == "failed" and reason != "execution_failed"
@@ -118,7 +109,6 @@ def verify_usage(run_dir, brief, result):
             raise ValueError("result status differs from round shortfall reason")
     if (value["allocation_id"], value["assigned_rounds"]) != (expected["allocation_id"], expected["assigned_rounds"]):
         raise ValueError("result allocation mismatch")
-    plan = read_plan(run_dir)
     module, name = plan["allocations"][brief["domain"]]["validator"].split(":")
     verified = getattr(importlib.import_module(module), name)(brief, Path(run_dir), value)
     if verified != value:
@@ -136,6 +126,9 @@ def refresh_usage(run_dir, brief, *, terminal_reason=None):
     if plan is None:
         return None
     slot = brief["domain"]
+    if plan.get("version") == 2 and not plan["allocations"][slot]["validator"]:
+        record_usage(run_dir, slot, {"completed_rounds": None, "verified": False})
+        return None
     if brief["process"].get("round_budget") != grant(run_dir, slot):
         raise ValueError("progress brief differs from frozen allocation")
     module, name = plan["allocations"][slot]["validator"].split(":")
@@ -146,18 +139,32 @@ def refresh_usage(run_dir, brief, *, terminal_reason=None):
             raise ValueError("progress adapter returned a different allocation")
     except (ValueError, OSError, KeyError) as exc:
         # Never turn unverifiable state into a claimed completed round.
-        value = {"completed_rounds": 0, "quota_status": "unfulfilled" if terminal_reason else "pending",
+        value = {"completed_rounds": None if plan.get("version") == 2 else 0, "quota_status": "unfulfilled" if terminal_reason else "pending",
                  "shortfall_reason": terminal_reason, "verification_error": str(exc)}
     else:
         if value["quota_status"] != "fulfilled":
-            value = {**value, "quota_status": "unfulfilled" if terminal_reason else "running",
+            value = {**value, "quota_status": ("finished" if plan.get("version") == 2 else "unfulfilled") if terminal_reason else "running",
                      "shortfall_reason": terminal_reason}
-    record_usage(run_dir, slot, value)
+    if plan.get("version") == 2:
+        value.update(verified="verification_error" not in value)
+        if slot == "kernel" and value["verified"]:
+            from domain_agents.kernel.context import KernelContext
+            from domain_agents.kernel.round_budget import state
+            progress = state(KernelContext.from_brief(brief, Path(run_dir)))
+            value.update({k: progress[k] for k in ("active_attempt", "attempts_started", "turns_used")})
+        from tuner.budget import record
+        record(run_dir, slot, value, ended=terminal_reason is not None, reason=terminal_reason)
+    else:
+        record_usage(run_dir, slot, value)
     return value
 
 
 def record_usage(run_dir, slot, value):
     plan = read_plan(run_dir)
+    if plan.get("version") == 2:
+        from tuner.budget import record
+        record(run_dir, slot, value)
+        return
     path = Path(run_dir) / USAGE
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"plan_id": plan["plan_id"], "domains": {}}
     if data["plan_id"] != plan["plan_id"]:
@@ -167,6 +174,20 @@ def record_usage(run_dir, slot, value):
     data["domains"][slot] = value
     data["completed_rounds"] = sum(v["completed_rounds"] for v in data["domains"].values())
     atomic_write_json(path, data)
+
+
+def invocation_identity(brief):
+    """出：一次逻辑调用的冻结身份（一份 allocation 只能绑定它）。
+
+    ``process.time_budget``（``elapsed_s`` 随墙钟变化）、``prior_state``、发现式
+    ``read_only_paths`` 都是每次装配都会变的运行期账；崩溃重试沿用原轮次和原
+    工作区即可，**不能因为整份 brief 不逐字节相等就判成「另一份委托」**。
+    """
+    process = brief.get("process") or {}
+    cycle = brief.get("cycle") or {}
+    return (brief.get("brief_id"), brief.get("domain"),
+            cycle.get("macro_cycle"), cycle.get("round"),
+            process.get("workspace_dir"))
 
 
 def invocation_briefs(run_dir, slot):
@@ -191,6 +212,10 @@ def rebuild_usage(run_dir, *, terminal_reason=None):
     plan = read_plan(root)
     if plan is None:
         return
+    if plan.get("version") == 2:
+        from tuner.budget import rebuild
+        rebuild(root)
+        return
     for slot in plan["allocations"]:
         briefs = invocation_briefs(root, slot)
         if briefs:
@@ -206,6 +231,10 @@ def finalize_usage(run_dir, stop_reason):
     rebuild_usage(run_dir, terminal_reason=reason)
     plan = read_plan(run_dir)
     if plan is None:
+        return
+    if plan.get("version") == 2:
+        from tuner.budget import finish
+        finish(run_dir, stop_reason)
         return
     # Preserve specific verified terminal reasons from structured results.
     root = Path(run_dir)
@@ -225,6 +254,9 @@ def summary(run_dir):
     plan = read_plan(run_dir)
     if plan is None:
         return None
+    if plan.get("version") == 2:
+        from tuner.budget import summary as unified_summary
+        return unified_summary(run_dir)
     path = Path(run_dir) / USAGE
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"domains": {}}
     if data.get("plan_id", plan["plan_id"]) != plan["plan_id"]:
@@ -244,6 +276,18 @@ def summary(run_dir):
 def progress_lines(value):
     if value is None:
         return []
+    if value.get("version") == 2:
+        lines = [f"业务轮次：已核验完成 {value['completed_rounds']}；总上限 {value['total_rounds'] if value['total_rounds'] is not None else '不限'}"]
+        for slot, item in value["domains"].items():
+            count = item.get("completed_rounds")
+            clock = f"已耗 {item['used_s']:.0f}s；剩余 {item['remaining_s']:.0f}s" if item['remaining_s'] is not None else f"已耗 {item['used_s']:.0f}s；时间不限"
+            state = item.get("status", "pending")
+            if item.get("budget_exceeded") and state == "running":
+                state = f"预算已到，角色仍在运行；已超出 {item['overrun_s']:.0f}s"
+            if item.get("stop_reason"):
+                state += f"；{item['stop_reason']}"
+            lines.append(f"  {slot}: {count if count is not None else '未核验'}/{item['assigned_rounds'] if item['assigned_rounds'] is not None else '不限'}；{clock}；{state}")
+        return lines
     lines = [f"业务轮次：{value['completed_rounds']}/{value['total_rounds']}；"
              + ("配额已履行" if value["fulfilled"] else "配额尚未履行")]
     for slot, item in value["domains"].items():

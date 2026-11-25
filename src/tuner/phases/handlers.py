@@ -324,6 +324,7 @@ def _preflight(context: PlanContext) -> list[Task]:
                     "npu_devices": context.params.get("npu_devices"),
                     "port": context.params.get("port"),
                     "total_rounds": context.params.get("total_rounds"),
+                    "budget_minutes": context.params.get("budget_minutes"),
                     "legacy_round_limits": context.params.get("max_rounds") is not None,
                     "cwd": context.params.get("cwd"),
                 },
@@ -747,7 +748,7 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
     frozen_plan = read_plan(context.store.run_dir)
     if frozen_plan is not None:
         registry = dreg.DomainRegistry({s: e for s, e in registry.entries.items()
-                                       if s in frozen_plan["allocations"]})
+                                       if s in frozen_plan["allocations"] and not frozen_plan["allocations"][s].get("skipped", False)})
     if registry is None or not registry.is_active:
         return []  # 老 run（键缺席）或登记表空（全跳过）＝域相位不存在
     entry = registry.entry_for(slot) if slot else None
@@ -760,7 +761,7 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
         "macro_cycle": int(inputs.get("macro_cycle") or 0),
         "round_no": int(inputs.get("slot_invocation_no") or context.round_no),
         "invocation": list(entry.invocation),
-        "min_run_window_s": int(entry.min_run_window_s),
+        "min_run_window_s": 1 if frozen_plan and frozen_plan.get("version") == 2 else int(entry.min_run_window_s),
         "spawn_attempt": attempt,
     }
     try:

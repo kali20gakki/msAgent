@@ -53,12 +53,23 @@ def _run_resolve(monkeypatch, tmp_path: Path, kernel_yaml: str, *, orchestration
 
 def test_round_defaults_and_cli_override(monkeypatch, tmp_path):
     resolved = _run_resolve(monkeypatch, tmp_path, "")
-    assert resolved["round_budget"]["total_rounds"] == 10
-    assert resolved["kernel"]["no_gain_rounds"] is None
+    assert "round_budget" not in resolved
+    assert "time_budget" not in resolved
+    assert resolved["kernel"]["no_gain_rounds"] == 3
     resolved = _run_resolve(monkeypatch, tmp_path, "round_budget:\n  total_rounds: 5\n",
                             extra_args=["--total-rounds", "3"])
     assert resolved["round_budget"]["total_rounds"] == 3
     assert resolved["value_source"]["round_budget"] == "cli"
+
+
+def test_time_budget_cli_override_preserves_fixed_role_caps(monkeypatch, tmp_path):
+    resolved = _run_resolve(monkeypatch, tmp_path,
+        "time_budget:\n  total_minutes: 90\n  exact_minutes: {kernel: 50}\n",
+        extra_args=["--budget-minutes", "120"])
+    assert resolved["time_budget"]["total_minutes"] == 120
+    assert resolved["time_budget"]["exact_minutes"] == {"kernel": 50}
+    _run_resolve(monkeypatch, tmp_path,
+        "time_budget:\n  total_minutes: 60\n  exact_minutes: {kernel: 50}\n", expected_code=1)
 
 
 def test_legacy_round_limits_and_conflicts(monkeypatch, tmp_path):
@@ -132,8 +143,8 @@ def test_defaults_are_production_caliber(monkeypatch, tmp_path):
     """
     resolved = _run_resolve(monkeypatch, tmp_path, "")
     assert resolved["kernel"]["max_rounds"] is None
-    assert resolved["kernel"]["no_gain_rounds"] is None
-    assert resolved["round_budget"]["total_rounds"] == 10
+    assert resolved["kernel"]["no_gain_rounds"] == 3
+    assert "round_budget" not in resolved
     assert resolved["kernel"]["baseline_max_age_hours"] is None
     assert resolved["warnings"] == []
 

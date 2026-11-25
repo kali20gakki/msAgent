@@ -178,7 +178,7 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     INIT: frozenset({PREFLIGHT, CLOSE, BLOCKED}),
     PREFLIGHT: frozenset({BASELINE, CLOSE, BLOCKED}),
     # 自环：卡被抢占时换卡重拉
-    BASELINE: frozenset({DOMAIN_KERNEL, BASELINE, CLOSE, BLOCKED}),
+    BASELINE: frozenset({DOMAIN_KERNEL, DOMAIN_QUANT, DOMAIN_HYPERPARAM, BASELINE, CLOSE, BLOCKED}),
     # 仅保留旧 PROFILE checkpoint 的恢复入口；编排器不采集或解析画像。
     PROFILE: frozenset({DOMAIN_KERNEL, CLOSE, BLOCKED}),
     # kernel 相位（11-19 收归域链：链首位成员）：恰一次 result 直接判出

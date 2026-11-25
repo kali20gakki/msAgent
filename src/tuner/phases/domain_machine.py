@@ -12,7 +12,7 @@
   租借期内的 agent——所有 agent 均为租借型，轮初始恒从本态起）；
 * ``DOMAIN_SPAWN`` — 发车（派 ``domain.spawn``；发车闸关＝收口保终报）；
 * ``DOMAIN_COLLECT`` — 收账（有界轮询派 ``domain.collect``；still_running
-  停留下 tick；失败形态〔验账拒/无卷退出/租约到期〕按进程纪律重试一次，
+  停留下 tick；失败形态〔验账拒/无卷退出〕按进程纪律重试一次，
   再败＝域轮负）；
 * ``DOMAIN_CONTROL`` — 终态（不派任务）：交卷直通后按 result 的 status
   自申报路由（needs_input 停车等补料、failed/exhausted/completed 终局语义
@@ -189,7 +189,7 @@ class DomainReason:
     RESULT_EXHAUSTED = "result_exhausted"
     # 要补料（11-19 裁③：停车等补料——CONTROL 出口停车、unblock 退回发车前）
     RESULT_NEEDS_INPUT = "result_needs_input"
-    # 验账拒/无卷退出/租约到期——重试一次（spawn_attempts 计数）
+    # 验账拒/无卷退出——重试一次（spawn_attempts 计数）
     RESULT_REJECTED_RETRY = "result_rejected_retry"
     # 重试尽（进程纪律内一次重试后再败＝域轮负，⑥e 域对应物）
     ROUND_FAILED = "round_failed"
@@ -228,10 +228,9 @@ class DomainDecision:
 # 先行扣除的两项保留（契约 §3 账本第 2 层——域轮永远碰不到的底仓）：
 # 收尾窗＝终报生成＋最终 pair；终审测量价＝起服＋pair 中位 3 跑＋golden。
 # 参考面 Hyperloom closing_reserve_sec/measurement_round_sec 同款形态，
-# 数值按本脊柱真机形态取缺省（起服冷加载 ~5 分钟、perf 3 跑＋golden ≈1 小时
-# 量级；真域代理段装机后按实测校）
-CLOSING_RESERVE_SEC = 1800
-MEASUREMENT_ROUND_SEC = 3600
+# 本次统一预留：最终测量20分钟，收尾10分钟。
+CLOSING_RESERVE_SEC = 600
+MEASUREMENT_ROUND_SEC = 1200
 
 # 进程纪律：验账拒/无卷退出/租约到期重试一次（契约 §2 failed 路「进程纪律
 # 内重试一次」）——初发＋一次重试
@@ -425,7 +424,7 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
 
 
 def _retry_or_fail(inputs: dict[str, Any]) -> DomainDecision:
-    """验账拒/无卷退出/租约到期的重试裁决（进程纪律内一次）。"""
+    """验账拒/无卷退出的重试裁决（进程纪律内一次）。"""
     attempts = int(inputs.get("spawn_attempts") or 0)
     if attempts < MAX_DOMAIN_SPAWN_ATTEMPTS:
         return _decision(
@@ -594,11 +593,15 @@ def control_decision(inputs: dict[str, Any]) -> "pm.Decision":
             "（脊柱自判：五裁①）",
         )
 
+    if inputs.get("budget_caps_active"):
+        return pm.Decision(target=pm.CLOSE, reason=pm.ExitReason.STOP_EXHAUSTED,
+                           predicate_inputs=inputs, gate_results={"allocation_chain_finished": True},
+                           detail="角色链已结束；实际用量见 budget-usage.json；上限不要求跑满")
     if inputs.get("round_budget_active"):
         reason = pm.ExitReason.STOP_ROUND_QUOTA if inputs.get("round_budget_fulfilled") else pm.ExitReason.STOP_ROUND_SHORTFALL
         return pm.Decision(target=pm.CLOSE, reason=reason,
                            predicate_inputs=inputs, gate_results={"allocation_chain_finished": True},
-                           detail="已分配域链结束；配额履行情况见 round-usage.json，不重发配额")
+                           detail="已分配域链结束；配额履行情况见 budget-usage.json，不重发配额")
 
     # 三闸（链尾 reloop／非终局 CONTROL 入口兜底——全走同一条续走判据）。
     # 搜索空间门吃 status：交卷自申报终局（failed/exhausted/completed——
