@@ -5,7 +5,8 @@ import { applyRow, initialState, type PaneState } from '../../hooks/model'
 import { activityRows, paneView, wrapPieces, type Kit, type PaneActions } from '../../hooks/view'
 import { OPTIMIZER, PANE, REVIEWER_A, REVIEWER_B, ROOT, RUN_CHUNKS } from './fixtures'
 import { treeOf } from '../../hooks/model'
-import { rowsOf, textOf, elementsOf } from './world'
+import { rowsOf, stringsOf, textOf, elementsOf } from './world'
+import { widthOf } from '../../hooks/text'
 
 /** The element table as the drawing sees it: a name per element, which is all a tree needs. */
 const KIT = { Box: 'Box', Text: 'Text', Button: 'Button' } as unknown as Kit
@@ -1601,9 +1602,9 @@ describe('the frozen head and its window', () => {
     const drawn = paneView(KIT, tall, frameOf(autoSkin, 12), ACTIONS) as any
     const rail = elementsOf(drawn, 'Button').filter(button => /^rail-\d+$/.test(String((button.props as { key?: string }).key)))
 
-    // The working agent's stage row is part of the head now (a working agent
-    // is read wherever the run stands), so the window is a row shorter.
-    expect(rail.length, 'one cell a window row, the rail is as tall as the window').toBe(6)
+    // The head reads the phase's own agent only, and this run stands in a phase
+    // no agent owns: nothing is drawn between the spine and the reading.
+    expect(rail.length, 'one cell a window row, the rail is as tall as the window').toBe(7)
     expect(textOf(drawn)).toContain('█')
     expect(textOf(drawn)).toContain('│')
 
@@ -1626,7 +1627,7 @@ describe('the frozen head and its window', () => {
     // can go, and the skin's accent for the thumb.
     expect(rail, 'the rail is a Client region now').toBeDefined()
     expect((rail?.props as { module?: string }).module, 'the tree carries the module as its path under the plugin').toBe('hooks/rail.tsx')
-    expect((rail?.props as { height?: number }).height, 'the region is as tall as the window').toBe(6)
+    expect((rail?.props as { height?: number }).height, 'the region is as tall as the window').toBe(7)
     expect(handed?.accent).toBe('claude')
     expect(handed?.max).toBeGreaterThan(0)
     expect(handed?.offset, 'the drawing hands the window the frame seats it at').toBe(0)
@@ -1641,7 +1642,7 @@ describe('the frozen head and its window', () => {
 
     // A module that failed is not tried again: the flag the fault hook set is
     // the pane's own memory of it, and the fallback is the column of buttons.
-    expect(rail.length, 'the button rail, one cell a window row').toBe(6)
+    expect(rail.length, 'the button rail, one cell a window row').toBe(7)
     expect(clients, 'no Client is drawn where the module failed').toEqual([])
     expect(textOf(drawn)).toContain('█')
   })
@@ -1725,6 +1726,22 @@ describe('the agent’s own four stages', () => {
     expect(text, 'what fell out fell out of the middle').not.toContain('baseline')
   })
 
+  test('a row with width to spare fills it, instead of stopping at the neighbours and the ends', () => {
+    // A walk one column wider than the row used to come back cut down to four
+    // stages (the anchor, its two neighbours, the tail) on a row that had room
+    // for nearly all of it: the narrowing only ever tried those four, so the
+    // width it did have went unspent.
+    const view = paneView(KIT, stateOf(kernelRun([])), { ...frameOf(), columns: 112 }, ACTIONS)
+    const row = elementsOf(view as any, 'Box')
+      .map(box => stringsOf(box).join(''))
+      .find(drawn => drawn.startsWith('[Agent] kernel'))
+
+    expect(row, 'the row is drawn').toBeDefined()
+    expect(row, 'the stage the agent stands on is never cut').toContain('source_mapping ●')
+    expect(row, 'the road past the neighbours is walked while the width is there').toContain('optimization ·')
+    expect(widthOf(row), 'the row takes what the width gives, and no more').toBeLessThanOrEqual(112)
+  })
+
   test('no account of its own keeps only the name and the live tail', () => {
     const state = stateOf(kernelRun([
       { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u1', tool: 'Bash', summary: 'python session.py run --label c2' },
@@ -1794,39 +1811,25 @@ describe('the agent’s own four stages', () => {
     expect(text).not.toContain('kernel ·')
   })
 
-  test('a subagent at work under the phase\'s agent gets its own frozen row, and loses it when it hands back', () => {
+  test('a subagent at work under the phase\'s agent keeps its row in the body, not in the frozen head', () => {
     const sub = '11111111-2222-3333-4444-555555555555'
-    const run = (extra: readonly object[]) => lines([
+    const state = stateOf(lines([
       { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
       { kind: 'run_phase', phase: 'DOMAIN_KERNEL', outer: 'KERNEL', round: 1, reason: 'agent_done' },
       { kind: 'agent_discovered', invocationId: ROOT, role: 'kernel' },
       kernelRow(),
       { kind: 'agent_discovered', invocationId: sub, role: 'profile-agent', parentInvocationId: ROOT },
-      ...extra,
-    ])
-    const state = stateOf(run([
       { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u1', tool: 'Agent', summary: 'profile-agent' },
       { kind: 'tool_started', invocationId: sub, toolUseId: 'u2', tool: 'Bash', summary: 'msprof --application=serve.py' },
     ]))
     const text = textOf(paneView(KIT, state, frameOf(), ACTIONS) as any)
 
     expect(text, 'the phase\'s agent keeps its row, in its account\'s words').toContain('[Agent] kernel · intake ✓')
-    expect(text, 'the delegated subagent is read beside it, in its own words').toContain('profile-agent · 理解')
-    expect(text).toContain('采集 ●')
-    expect(text, 'the subagent\'s live tail says what it runs now').toContain('msprof --application=serve.py')
     expect(
-      text.indexOf('[Agent] kernel · intake'),
-      'the phase\'s agent reads first, the delegation under it',
-    ).toBeLessThan(text.indexOf('profile-agent ·'))
-
-    const handedBack = stateOf(run([
-      { kind: 'tool_finished', invocationId: sub, toolUseId: 'u2' },
-      { kind: 'agent_completed', invocationId: sub, status: 'completed', finalText: 'the report is in' },
-    ]))
-    const afterText = textOf(paneView(KIT, handedBack, frameOf(), ACTIONS) as any)
-
-    expect(afterText).not.toContain('profile-agent ·', 'its report is back: the head is for the work in flight')
-    expect(afterText).toContain('[Agent] kernel · intake ✓')
+      text,
+      'no stage row for a delegation: the head reads the phase\'s own agent only',
+    ).not.toContain('[Subagent] profile-agent ·')
+    expect(text, 'the delegated subagent is still an agent of the run: its row lives in the body').toContain('[Subagent] profile-agent')
   })
 })
 

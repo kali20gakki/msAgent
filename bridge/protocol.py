@@ -58,6 +58,35 @@ def scrub_secrets(value: str) -> str:
 
     return _SCHEME_VALUE.sub(replace, value)
 
+# A tree Pane refuses a text child that holds a control character, and it
+# refuses the whole tree over one: a single escape sequence in a single row
+# blanks the pane, not the row. Terminal output is the main carrier -- a tool
+# result carries vLLM's colors, a spinner's backspaces, a CSV's carriage
+# returns -- and the sequence is named, not just its first byte: an ANSI
+# escape is removed whole, since its visible half (`[?1049h`) is as much noise
+# in a row as the escape itself. The newline is the one control character a
+# row is made of, so it is the only one that stays.
+_ANSI_SEQUENCE = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]"  # CSI: `ESC [ … m`, colors and terminal modes
+    r"|\x1b\][^\x07\x1b]*\x07"  # OSC: `ESC ] … BEL`, the window title
+    r"|\x1b."  # every other escape: two characters
+)
+_CONTROL = re.compile(r"[\x00-\x09\x0b-\x1f\x7f\x80-\x9f]")
+
+
+def _plain(value: Any) -> Any:
+    """The value with no string holding a character a tree refuses to draw."""
+    if isinstance(value, str):
+        return _CONTROL.sub("", _ANSI_SEQUENCE.sub("", value))
+
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+
+    return value
+
 MAX_TEXT = 4000
 MAX_SUMMARY = 160
 
@@ -99,7 +128,7 @@ class Emitter:
     def emit(self, kind: str, **fields: Any) -> None:
         if not self._is_open:
             return
-        line = json.dumps(event(kind, **fields), ensure_ascii=False, separators=(",", ":"))
+        line = json.dumps(_plain(event(kind, **fields)), ensure_ascii=False, separators=(",", ":"))
         try:
             self._out.write(line + "\n")
             self._out.flush()

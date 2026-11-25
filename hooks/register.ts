@@ -1,14 +1,43 @@
-import type { EngineInterface, On, PluginOptions, Timer } from 'claude-code'
+import type { EngineInterface, On, PluginOptions, RenderChildren, Timer } from 'claude-code'
 
 import { LineReader, chunkText, endedOf, exitOf } from './bridge'
 import { parseTestArgs, parseWatchArgs, runDirName, type TestArgs } from './commands'
 import { applyRow, foldAgent, initialState, isExpanded, resetRun, summaryOf, toggleCall, toggleExpanded, toggleStep, toggleThink } from './model'
 import { absoluteOf, baseNameOf, pluginRootOf } from './paths'
-import { stampOf } from './text'
-import { skinOf } from './palette'
+import { clipPiece, stampOf } from './text'
+import { skinOf, type Skin } from './palette'
 import { barView, paneView, type Kit, type PaneActions } from './view'
 
 export const PANE_ID = 'msagent-tuner2'
+
+/**
+ * The pane a broken drawing leaves behind, drawn with the kit it was given.
+ *
+ * A render hook that throws is skipped, and the pane it owns stays blank for
+ * as long as the error keeps coming: the run carries on behind a window that
+ * shows none of it. Whatever the drawing failed on, this one row is the pane
+ * saying so -- and the engine redraws the site, so a frame that draws whole
+ * takes this row's place.
+ *
+ * The message is an exception's own words, not a promise about them: a
+ * control character in a text child is the very refusal a drawing can die
+ * of, so it is stripped before the one tree this returns can hold it.
+ */
+export function paneFailed(kit: Kit, skin: Skin, error: unknown): RenderChildren {
+  const said = String((error as { message?: unknown } | null | undefined)?.message ?? error).replace(
+    /[\x00-\x08\x0b-\x1f\x7f]/g,
+    '',
+  )
+
+  console.error(`msagent-tuner2: pane view failed: ${said}`)
+
+  return kit.Text({
+    color: skin.bad,
+    wrap: 'truncate-end',
+    children: `pane failed to draw: ${clipPiece(said, 200)}`,
+  })
+}
+
 /** How often a burst of rows becomes one redraw: 40 tool calls in a second are one frame. */
 const REDRAW_MS = 160
 /** How long a first press of stop waits for a second one. */
@@ -704,22 +733,26 @@ export function register(on: On, raw: PluginOptions) {
 
     isPaneOpen = true
 
-    return paneView(
-      kit,
-      state,
-      {
-        columns: Math.max(24, wholeOf(e.props.bodyColumns) - 1),
-        rows: wholeOf(e.props.scroll.bodyRows),
-        placement: e.props.placement,
-        isStopArmed,
-        skin,
-        nowMs: lastNowMs,
-        offset: paneOffset,
-        followEnd: paneFollowsEnd,
-        railClient,
-      },
-      actionsOf(where),
-    )
+    try {
+      return paneView(
+        kit,
+        state,
+        {
+          columns: Math.max(24, wholeOf(e.props.bodyColumns) - 1),
+          rows: wholeOf(e.props.scroll.bodyRows),
+          placement: e.props.placement,
+          isStopArmed,
+          skin,
+          nowMs: lastNowMs,
+          offset: paneOffset,
+          followEnd: paneFollowsEnd,
+          railClient,
+        },
+        actionsOf(where),
+      )
+    } catch (error) {
+      return paneFailed(kit, skin, error)
+    }
   })
 
   on('ui.scroll', { component: 'Pane', requestId: PANE_ID }, ($, e, next) => {

@@ -4,8 +4,8 @@
 import type { Elements, RenderChildren, RenderElement } from 'claude-code'
 
 import {
+  agentOfPhase,
   agentStageOf,
-  stageAgentsOf,
   countsOf,
   detailOf,
   isCallOpen,
@@ -822,19 +822,18 @@ function spineBlock(kit: Kit, state: PaneState, frame: PaneFrame): RenderChildre
 }
 
 /**
- * Where one agent stands inside its own work, as one row under the spine: the
- * stages its own brief walks it through, each with its mark. One row per agent
- * -- the phase's domain agent first, then each other agent at work under it --
- * so a delegation (profile-agent under the kernel) is read beside the agent
- * that handed it the work. The row is named the way the agent's own row in the
- * body is named (`[Agent] kernel`), so the two rows read as one thing.
+ * Where the phase's own agent stands inside its own work, as one row under the
+ * spine: the stages its brief walks it through, each with its mark. The row is
+ * named the way the agent's own row in the body is named (`[Agent] kernel`), so
+ * the two rows read as one thing.
  *
- * A row too narrow for the whole walk keeps what places the agent in it, in
- * this order: the stage it stands on, the stages on either side of that, then
- * the first and the last of its walk. What does not fit falls out of the
- * middle -- the head is where it started and the tail is where it is headed,
- * so both ends stay and only the road between them is shortened, one ellipsis
- * per gap. The stage it stands on is never cut: it is why the row exists.
+ * A row too narrow for the whole walk fills what width it has, taking the
+ * stages in this order: the one it stands on, the two beside it, the ends of
+ * its walk, then the rest outward from where it stands. Only the stages that
+ * would overrun the row are left out, and they fall out of the middle -- the
+ * head is where it started and the tail is where it is headed, so both ends
+ * stay and only the road between them is shortened, one ellipsis per gap. The
+ * stage it stands on is never cut: it is why the row exists.
  *
  * Only the walk is said here. What the agent is running right now belongs to
  * the agent's own account below -- its row in the body, and the running stage
@@ -891,60 +890,75 @@ function agentStageRow(kit: Kit, agent: AgentView, stage: AgentStageView, frame:
     )
   }
 
-  const costOf = (index: number): number => widthOf(segments[index].text) + widthOf(gap)
-  const whole = segments.reduce((sum, segment) => sum + widthOf(segment.text) + widthOf(gap), widthOf(lead))
+  // The row as these stages are drawn: the lead, then each kept stage with the
+  // gap before it -- or with the ellipsis that stands for the stages left out
+  // between them. One source for both drawing and measuring: what an ellipsis
+  // costs depends on where the holes it stands for end up, so the row is
+  // measured off the pieces it would really draw.
+  const piecesOf = (chosen: ReadonlySet<number>): Piece[] => {
+    const out: Piece[] = [{ text: lead, color: skin.head, bold: true }]
+    let last = -1
+
+    segments.forEach((segment, index) => {
+      if (!chosen.has(index)) {
+        return
+      }
+
+      if (last === -1) {
+        if (index > 0) {
+          out.push({ text: `…${gap}`, dim: true })
+        }
+      } else if (index > last + 1) {
+        out.push({ text: `${gap}…${gap}`, dim: true })
+      } else {
+        out.push({ text: gap })
+      }
+
+      out.push({ text: segment.text, color: segment.color, dim: segment.dim, bold: segment.bold })
+      last = index
+    })
+
+    if (last >= 0 && last < segments.length - 1) {
+      out.push({ text: `${gap}…`, dim: true })
+    }
+
+    return out
+  }
+  const widthOfKept = (chosen: ReadonlySet<number>): number =>
+    piecesOf(chosen).reduce((sum, piece) => sum + widthOf(piece.text), 0)
+
   const kept = new Set<number>([anchor])
-  let used = widthOf(lead) + widthOf(segments[anchor].text)
+
+  const whole = widthOfKept(new Set(segments.map((_, index) => index)))
 
   if (whole <= width) {
     segments.forEach((_, index) => kept.add(index))
   } else {
     // The order a narrowed row keeps its stages in: the one it stands on, the
-    // two beside it, then the ends of its walk. Whatever is dropped falls out
-    // of the middle, and the ellipsis that stands for it is paid for before a
-    // segment is taken -- a row that filled the width would have no room left
-    // to say it had shortened anything.
-    const ellipsis = widthOf('…') + widthOf(gap)
+    // two beside it, the ends of its walk, then the rest walking outward. A
+    // stage is taken whenever the row it makes still fits -- so the row shows
+    // as much of the walk as it has width for, and the ellipsis only stands
+    // for what really had no room.
+    const order: number[] = [anchor, anchor - 1, anchor + 1, 0, segments.length - 1]
 
-    for (const index of [anchor - 1, anchor + 1, 0, segments.length - 1]) {
+    for (let step = 2; step < segments.length; step += 1) {
+      order.push(anchor - step, anchor + step)
+    }
+
+    for (const index of order) {
       if (index < 0 || index >= segments.length || kept.has(index)) {
         continue
       }
 
-      if (used + costOf(index) + ellipsis > width) {
-        continue
-      }
-
       kept.add(index)
-      used += costOf(index)
-    }
-  }
 
-  const pieces: Piece[] = [{ text: lead, color: skin.head, bold: true }]
-  let last = -1
-
-  segments.forEach((segment, index) => {
-    if (!kept.has(index)) {
-      return
-    }
-
-    if (last === -1) {
-      if (index > 0) {
-        pieces.push({ text: `…${gap}`, dim: true })
+      if (widthOfKept(kept) > width) {
+        kept.delete(index)
       }
-    } else if (index > last + 1) {
-      pieces.push({ text: `${gap}…${gap}`, dim: true })
-    } else {
-      pieces.push({ text: gap })
     }
-
-    pieces.push({ text: segment.text, color: segment.color, dim: segment.dim, bold: segment.bold })
-    last = index
-  })
-
-  if (last >= 0 && last < segments.length - 1) {
-    pieces.push({ text: `${gap}…`, dim: true })
   }
+
+  const pieces = piecesOf(kept)
 
   return (
     <Box key={`agent-stage-${agent.invocationId}`} {...fill(skin)}>
@@ -1688,14 +1702,18 @@ export function paneView(kit: Kit, state: PaneState, frame: PaneFrame, actions: 
   const bodyFrame: PaneFrame = { ...frame, columns: bodyWidth }
 
   // ------------------------------------------------------------ frozen head
-  const staged = stageAgentsOf(state).map(agent => ({ agent, stage: agentStageOf(agent, state.kernel) }))
+  // The phase's own agent is the one the head reads: what it delegated (a
+  // profile-agent under the kernel) is work in flight too, but its stages are
+  // the pane's guess out of its calls, and a row of guesses beside the run's
+  // account said less than the agent's own row below says.
+  const phaseAgent = agentOfPhase(state)
   const measures = measuresOf(state)
 
   const head: RenderChildren[] = [
     <Text key="title" {...paint(skin, skin.head)} bold wrap="truncate-end">{titleLine(state, width)}</Text>,
     rule(kit, frame, '', width),
     state.spine >= 0 ? spineBlock(kit, state, frame) : null,
-    ...staged.map(({ agent, stage }) => agentStageRow(kit, agent, stage, frame)),
+    phaseAgent === null ? null : agentStageRow(kit, phaseAgent, agentStageOf(phaseAgent, state.kernel), frame),
     measures.headline === '' ? null : measuresHeadRow(kit, measures.headline, frame),
   ].filter((row): row is RenderChildren => row !== null)
 
