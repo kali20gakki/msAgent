@@ -63,7 +63,8 @@ def test_gpqa_requires_full_dataset_but_records_high_truncation(tmp_path, sample
             baseline._normalize(doc, "acc", "case", tmp_path, SERVICE, params)
 
 
-def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candidate(tmp_path, monkeypatch):
+@pytest.fixture
+def dispatch_inputs(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     root = Path(".")
     python = tmp_path / "tester-python"
@@ -84,6 +85,36 @@ def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candid
                 "python": str(python), "tester_host": "test", "tester_container_id": "0" * 64,
                 "gpqa_dataset_dir": str(tmp_path)}
     resolved = {"aisbench_args": settings, "serve_args": {"max_model_len": 4096}}
+    return root, resolved, session
+
+
+@pytest.mark.parametrize("mode", ["perf", "acc"])
+@pytest.mark.parametrize("candidate", [False, True])
+def test_generated_eval_orders_pass_native_contract(dispatch_inputs, mode, candidate):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.top_input import validate
+
+    root, resolved, session = dispatch_inputs
+    spec = {"concurrency": 4, "input_tokens": 128, "output_tokens": 32, "formal_requests": 40}
+    request = baseline._request(root, mode, resolved, session, spec=spec,
+                                service_prefix="candidate" if candidate else "baseline",
+                                accuracy_load={"concurrency": 4, "max_out_len": 512} if candidate and mode == "acc" else None,
+                                timeout_seconds=600 if candidate else None)
+    # The native contract checks POSIX paths; translate only filesystem paths on the test host.
+    tester = request["evaluation"]["tester"]
+    control = request["nodes"]["control"]
+    for document, keys in ((control, ("allowed_root", "python")),
+                           (tester, ("work_root", "host_python", "model_path", "container_work_root")),
+                           (request["deliverables"], ("local_dir",))):
+        for key in keys:
+            if key in document:
+                document[key] = os.path.splitdrive(Path(document[key]).resolve().as_posix())[1]
+    checked = validate(request)
+    assert checked["valid"], checked["issues"]
+
+
+def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candidate(dispatch_inputs):
+    root, resolved, session = dispatch_inputs
+    settings = resolved["aisbench_args"]
     spec = {"concurrency": 4}
 
     default = baseline._request(root, "acc", resolved, session, spec=spec)
@@ -105,17 +136,31 @@ def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candid
         baseline._request(root, "acc", resolved, {"id": "candidate"}, spec=spec, accuracy_load=frozen)
 
 
-def test_baseline_replays_receipt_without_second_sdk_call(tmp_path, monkeypatch):
+@pytest.mark.parametrize("prior", [None, "draft", "envelope", "runtime", "delivery", "workload"])
+def test_baseline_repairs_only_undispatched_draft_and_replays_result(tmp_path, monkeypatch, prior):
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import top_input
 
     runtime = tmp_path / "a" / "case"
     delivery = tmp_path / "baseline/aisbench/delivery"
-    runtime.mkdir(parents=True)
+    top = tmp_path / "baseline/aisbench/perf/top_input.json"
     delivery.mkdir(parents=True)
     params = {"steady_state": True, "concurrency": 2}
     request = {"task": {"id": "case"}, "nodes": {"control": {"allowed_root": str(runtime.parent)}},
-               "deliverables": {"local_dir": str(delivery)},
+               "deliverables": {"local_dir": str(delivery)}, "constraints": [],
                "evaluation": {"service": SERVICE, "params": params, "tester": {}}}
+    if prior:
+        draft = {k: v for k, v in request.items() if k != "constraints"}
+        draft["evaluation"] = {**request["evaluation"], "service": {**SERVICE, "service_id": "released"}}
+        if prior == "workload":
+            draft["evaluation"]["params"] = {**params, "concurrency": 8}
+        atomic_write_json(top, draft)
+        (delivery / "case").mkdir()
+        if prior == "envelope":
+            atomic_write_json(top.with_name("aisbench-task.json"), {})
+        elif prior == "runtime":
+            runtime.mkdir(parents=True)
+        elif prior == "delivery":
+            atomic_write_json(delivery / "case/aisbench-report.json", {})
     monkeypatch.setattr(top_input, "validate", lambda _: {"valid": True})
     monkeypatch.setattr(baseline, "_request", lambda *_: request)
     monkeypatch.setattr(baseline, "_service_session", lambda *_: {"id": "original"})
@@ -124,6 +169,8 @@ def test_baseline_replays_receipt_without_second_sdk_call(tmp_path, monkeypatch)
     async def invoke(_config, _root, folder, _prompt, task_id, _timeout):
         calls.append(task_id)
         envelope = json.loads((folder / "aisbench-task.json").read_text(encoding="utf-8"))
+        assert "First dispatch" in _prompt
+        assert baseline.read(Path(envelope["top_input"])) == request
         case, normalized = runtime / "stage-result.json", runtime / "normalized.json"
         atomic_write_json(case, {"task_id": task_id, "service_id": "original", "case_id": "perf",
                                  "evaluation_type": "perf", "performance_validity": "VERIFIED",
@@ -139,6 +186,10 @@ def test_baseline_replays_receipt_without_second_sdk_call(tmp_path, monkeypatch)
     context = RunnerContext(Task("perf", baseline.PERF, "BASELINE", 1, {"resolved": {}}), tmp_path)
     deps = SimpleNamespace(run_dir=tmp_path)
     first = baseline.execute(context, deps, "perf")
+    if prior not in (None, "draft"):
+        assert not first.ok and "Frozen baseline evaluation differs" in first.error
+        assert baseline.read(top) == draft and not calls
+        return
     assert first.ok, first.error
     (tmp_path / baseline.PERF_PATH).unlink()
     replayed = baseline.execute(context, deps, "perf")

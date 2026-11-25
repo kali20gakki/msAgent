@@ -200,7 +200,7 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
     return {"schema_version": "top-input/2", "task": {"id": task_id, "action": "eval_only", "eval_mode": mode,
                                                       "control_node": "control"},
             "nodes": {"control": {"host": host, "allowed_root": str(work), "python": sys.executable}},
-            "evaluation": evaluation, "deliverables": {"local_dir": str(delivery)}}
+            "evaluation": evaluation, "deliverables": {"local_dir": str(delivery)}, "constraints": []}
 
 
 def _service_session(deps, resolved):
@@ -225,6 +225,29 @@ async def _run_role(config, root, folder, prompt, task_id, timeout):
                                   invocation_id=f"baseline:{task_id}:{uuid4().hex}", timeout_sec=timeout)
 
 
+def _undispatched_constraints_draft(frozen, request, envelope, runtime, delivery):
+    # Older versions wrote top_input before validation. A missing constraints field
+    # prevented publishing that draft; never rewrite an order with dispatch evidence.
+    if not isinstance(frozen, dict) or "constraints" in frozen:
+        return False
+    if any(os.path.lexists(path) for path in (envelope, runtime)):
+        return False
+    if os.path.lexists(delivery) and (delivery.is_symlink() or not delivery.is_dir() or any(delivery.iterdir())):
+        return False
+    previous = {**frozen, "constraints": []}
+    try:
+        evaluation = previous["evaluation"]
+        service = evaluation["service"]
+        if not isinstance(service["service_id"], str):
+            return False
+        previous["evaluation"] = {**evaluation, "service": {
+            **service, "service_id": request["evaluation"]["service"]["service_id"],
+        }}
+    except (KeyError, TypeError):
+        return False
+    return previous == request
+
+
 def execute(context, deps, mode):
     root = deps.run_dir.resolve()
     resolved = context.task.params["resolved"]
@@ -237,25 +260,27 @@ def execute(context, deps, mode):
         folder.mkdir(parents=True, exist_ok=True)
         top = folder / "top_input.json"
         frozen = read(top)
-        if frozen is not None and frozen != request:
-            raise ValueError("Frozen baseline evaluation differs from the current service or workload")
         delivery = Path(request["deliverables"]["local_dir"]) / task_id
-        delivery.mkdir(exist_ok=True)
         runtime = Path(request["nodes"]["control"]["allowed_root"]) / task_id
-        evidence_roots = (delivery.resolve(), runtime.resolve())
         report_path = delivery / "aisbench-report.json"
         envelope = folder / "aisbench-task.json"
-        atomic_write_json(top, request)
+        recover = frozen is not None
+        if recover and frozen != request:
+            if not _undispatched_constraints_draft(frozen, request, envelope, runtime, delivery):
+                raise ValueError("Frozen baseline evaluation differs from the current service or workload")
+            recover = False
         pkg = Path(str(files("domain_agents.aisbench")))
         from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.top_input import validate as validate_top_input
 
         validation = validate_top_input(request)
         if not validation["valid"]:
             raise ValueError(f"AISBench dispatch validation failed: {validation['issues']}")
+        delivery.mkdir(exist_ok=True)
+        evidence_roots = (delivery.resolve(), runtime.resolve())
+        atomic_write_json(top, request)
         atomic_write_json(envelope, {"schema_version": 1, "purpose": f"Original baseline {mode}",
                                     "top_input": str(top), "output": {"report": str(report_path)}})
         previous_report = read(report_path)
-        recover = frozen is not None
         if previous_report is None or (previous_report.get("status") or {}).get("cleanup") == "UNKNOWN":
             params = request["evaluation"]["params"]
             timeout = float(params.get("timeout_seconds", 3600)) + 300
