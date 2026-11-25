@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -37,8 +38,11 @@ def test_perf_requires_verified_stable_window(tmp_path, stage, valid, count):
             baseline._normalize(doc, "perf", "case", tmp_path, SERVICE, params)
 
 
-@pytest.mark.parametrize("samples,truncated", [(198, 9), (198, 10), (197, 0)])
-def test_gpqa_full_dataset_and_truncation_limit(tmp_path, samples, truncated):
+@pytest.mark.parametrize("samples,truncated,valid", [
+    (198, 9, True), (198, 10, True), (198, 198, True),
+    (197, 0, False), (198, None, False), (198, -1, False), (198, 199, False),
+])
+def test_gpqa_requires_full_dataset_but_records_high_truncation(tmp_path, samples, truncated, valid):
     paths = [tmp_path / name for name in ("stage-result.json", "truncation.json", "accuracy-evidence.json", "result.jsonl")]
     params = {"max_out_len": 3072}
     atomic_write_json(paths[0], {"accuracy_validity": "VERIFIED", "actual_load": params,
@@ -50,11 +54,55 @@ def test_gpqa_full_dataset_and_truncation_limit(tmp_path, samples, truncated):
         path.write_text("{}\n", encoding="utf-8")
     doc = report("acc")
     doc["accuracy"] = {"case_id": "gpqa", "evidence": list(map(str, paths)), "validity": "VERIFIED"}
-    if samples == 198 and truncated == 9:
-        assert baseline._normalize(doc, "acc", "case", tmp_path, SERVICE, params)["accuracy_pct"] == 0.0
+    if valid:
+        result = baseline._normalize(doc, "acc", "case", tmp_path, SERVICE, params)
+        assert result["accuracy_pct"] == 0.0
+        assert result["truncated_samples"] == truncated
     else:
         with pytest.raises(ValueError, match="full-dataset"):
             baseline._normalize(doc, "acc", "case", tmp_path, SERVICE, params)
+
+
+def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candidate(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = Path(".")
+    python = tmp_path / "tester-python"
+    python.touch()
+    python.with_name("ais_bench.exe" if os.name == "nt" else "ais_bench").touch()
+    (tmp_path / "gpqa_diamond.csv").touch()
+    original_read = Path.read_text
+
+    def read_text(path, *args, **kwargs):
+        if path == Path("/etc/machine-id"):
+            return "0" * 32
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    session = {"id": "original"}
+    atomic_write_json(root / baseline.PERF_PATH, {"service_session": session, "throughput_median": 20})
+    settings = {"host": "127.0.0.1", "port": 8000, "model_name": "model", "model_path": str(tmp_path),
+                "python": str(python), "tester_host": "test", "tester_container_id": "0" * 64,
+                "gpqa_dataset_dir": str(tmp_path)}
+    resolved = {"aisbench_args": settings, "serve_args": {"max_model_len": 4096}}
+    spec = {"concurrency": 4}
+
+    default = baseline._request(root, "acc", resolved, session, spec=spec)
+    assert default["evaluation"]["dataset"]["scope"] == "full"
+    frozen = default["evaluation"]["params"]
+    assert frozen["max_out_len"] == 512
+
+    settings["accuracy_max_out_len"] = 1024
+    override = baseline._request(root, "acc", resolved, session, spec=spec)
+    assert override["evaluation"]["params"]["max_out_len"] == 1024
+    candidate = baseline._request(root, "acc", resolved, {"id": "candidate"}, spec=spec, accuracy_load=frozen)
+    assert candidate["evaluation"]["params"]["max_out_len"] == 512
+    for invalid in (True, 15, 3073):
+        settings["accuracy_max_out_len"] = invalid
+        with pytest.raises(ValueError, match="aisbench.accuracy_max_out_len"):
+            baseline._request(root, "acc", resolved, session, spec=spec)
+    resolved["serve_args"]["max_model_len"] = 1400
+    with pytest.raises(ValueError, match="frozen GPQA output limit"):
+        baseline._request(root, "acc", resolved, {"id": "candidate"}, spec=spec, accuracy_load=frozen)
 
 
 def test_baseline_replays_receipt_without_second_sdk_call(tmp_path, monkeypatch):

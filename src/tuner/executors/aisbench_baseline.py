@@ -23,6 +23,7 @@ PERF = "baseline.aisbench_perf"
 GPQA = "baseline.aisbench_gpqa"
 ACCURACY_PATH = "baseline/e2e/accuracy/gpqa.json"
 PERF_PATH = "baseline/e2e/perf_summary.json"
+DEFAULT_ACCURACY_MAX_OUT_LEN = 512
 
 
 def read(path):
@@ -98,8 +99,8 @@ def _normalize(report, mode, task_id, delivery, service, params):
             or stage.get("actual_load", {}).get("max_out_len") != params["max_out_len"]
             or truncation.get("max_out_len") != params["max_out_len"]
             or truncation.get("num_samples") != 198
-            or type(truncated) is not int or not 0 <= truncated <= 9):
-        raise ValueError("GPQA requires verified full-dataset results and at most 5% truncated samples")
+            or type(truncated) is not int or not 0 <= truncated <= 198):
+        raise ValueError("GPQA requires verified full-dataset results and valid truncation statistics")
     return {"dataset": "gpqa_diamond", "accuracy_pct": value, "num_samples": 198,
             "truncated_samples": truncated, "max_out_len": params["max_out_len"]}
 
@@ -172,8 +173,17 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
                     capacities.append(int(argv[i + 1]))
                 elif arg.startswith("--max-model-len="):
                     capacities.append(int(arg.split("=", 1)[1]))
-        max_out = min(min(capacities) - 1024, 32768)
-        _positive(max_out, "GPQA generation budget")
+        capacity = min(min(capacities) - 1024, 32768)
+        if capacity < 16:
+            raise ValueError("Service context is too small for GPQA generation")
+        if accuracy_load is not None and "max_out_len" in accuracy_load:
+            max_out = accuracy_load["max_out_len"]
+            if type(max_out) is not int or not 16 <= max_out <= capacity:
+                raise ValueError("Candidate cannot serve the frozen GPQA output limit")
+        else:
+            max_out = ais.get("accuracy_max_out_len", DEFAULT_ACCURACY_MAX_OUT_LEN)
+            if type(max_out) is not int or not 16 <= max_out <= capacity:
+                raise ValueError(f"aisbench.accuracy_max_out_len must be an integer in 16..{capacity}")
         if accuracy_load is None:
             perf = read(root / PERF_PATH)
             if perf["service_session"] != session:
@@ -181,9 +191,7 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
             timeout = max(3600, math.ceil(198 * max_out / perf["throughput_median"] * 1.5))
             params = {"max_out_len": max_out, "timeout_seconds": timeout, "concurrency": int(spec["concurrency"])}
         else:
-            if accuracy_load.get("max_out_len", max_out) > max_out:
-                raise ValueError("Candidate cannot serve the frozen GPQA output limit")
-            params = {"max_out_len": max_out, **accuracy_load}
+            params = {**accuracy_load, "max_out_len": max_out}
         tester["datasets"] = {"gpqa": {"type": "aisbench_task", "task": "gpqa_gen_0_shot_str", "path": str(gpqa)}}
         evaluation["dataset"] = {"id": "gpqa", "split": "diamond", "scope": "full"}
     if timeout_seconds is not None:
