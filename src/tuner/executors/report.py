@@ -928,7 +928,7 @@ def write_final_report(
         finalize_usage(run_dir, stop_reason)
         round_summary = summary(run_dir)
         if round_summary is not None:
-            lines += ["", "## 业务轮次履行情况", "", *progress_lines(round_summary)]
+            lines += ["", "## 轮次与时间预算", "", *progress_lines(round_summary)]
 
         lines += ["", "## 产物索引", ""]
         if baseline is not None:

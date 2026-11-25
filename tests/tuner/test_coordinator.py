@@ -918,13 +918,20 @@ def test_loop_stalls_when_no_task_and_no_exit(tmp_path):
         coordinator.close()
 
 
-def test_loop_respects_deadline(tmp_path):
-    """超过时间预算即结束，并记入 run 的停止原因。"""
+def test_loop_does_not_force_stop_at_budget_deadline(tmp_path, monkeypatch):
+    """The loop keeps observing; roles must be allowed to summarize themselves."""
     coordinator = make_coordinator(tmp_path)
     try:
-        outcome = coordinator.run(max_ticks=100, deadline=-1.0)
-        assert outcome.stop_reason == "budget_exhausted"
-        assert coordinator.store.get_run()["stop_reason"] == "budget_exhausted"
+        from tuner.coordinator import TickOutcome
+        ticks = []
+        def observe():
+            ticks.append(1)
+            return TickOutcome(phase=coordinator.machine.phase, round_no=1)
+        monkeypatch.setattr(coordinator, "tick", observe)
+        outcome = coordinator.run(max_ticks=2, deadline=-1.0)
+        assert len(ticks) == 2
+        assert outcome.stop_reason == "tick_limit"
+        assert coordinator.store.get_run()["stop_reason"] != "budget_exhausted"
     finally:
         coordinator.close()
 

@@ -1,4 +1,6 @@
-# 总业务轮数控制
+# 总业务轮数控制（旧版本归档）
+
+> 本文是原先“精确配额、必须跑满”的实现说明，只用于恢复旧 version1 任务。新任务默认不限，轮次与时间均为上限，使用 budget-plan.json／budget-usage.json，详见 [当前实现](budget_control.md) 与 [角色接入流程](role_budget_integration.md)。
 
 本功能控制整个优化任务的轮次分配，并实现 Kernel 内部的强制执行。其他角色的内部搜索循环不在本次范围内。
 

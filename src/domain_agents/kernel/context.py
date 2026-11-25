@@ -135,6 +135,9 @@ class KernelContext:
         return plan
 
     def start(self, *, renew: bool = False) -> dict:
+        control = self.brief["process"].get("budget_control")
+        if control is not None and control["started_epoch"] is None:
+            raise ContractError("budget_control requires the original role start before execution")
         path = self.writable(self.workspace / ".kernel-local-session.json")
         signature = digest(self.brief)
         if path.exists():
@@ -147,7 +150,7 @@ class KernelContext:
         state = {"brief_sha256": signature, "started_epoch": now,
                  "started": datetime.fromtimestamp(now, UTC).isoformat(),
                  "brief_id": self.brief["brief_id"], "local_profile": LOCAL_PROFILE}
-        if self.brief["resource_grant"] is not None:
+        if self.brief["resource_grant"] is not None and "budget_control" not in self.brief["process"]:
             from .contracts import finite_number
             try:
                 seconds = float(os.environ["TUNER_DOMAIN_E2E_TIMEOUT_S"])
@@ -163,6 +166,13 @@ class KernelContext:
         elapsed = time.time() - started
         if elapsed < 0:
             raise ContractError("clock moved backwards; refusing to extend execution window")
+        control = self.brief["process"].get("budget_control")
+        if control is not None:
+            deadline = control["deadline_epoch"]
+            remaining = deadline - time.time() if deadline is not None else float("inf")
+            # Admission reads the actual clock; individual restore/validation commands
+            # retain a window after expiry so a budget never prevents clean delivery.
+            return remaining if allow_expired else max(120, remaining)
         limits = [self.brief["process"]["deadline_wall_clock_s"]]
         grant = self.brief["resource_grant"]
         if grant:

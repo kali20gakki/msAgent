@@ -81,10 +81,11 @@ python src/run.py tuner run --model Qwen3-30B-A3B --config e2e_config.yaml \
 | `--goal <浮点>` | 可选 | `5.0` | 吞吐目标收益百分比（折算进判式：基线×(1+goal%)） |
 | `--ttft-limit-ms <浮点>` | 可选 | **不设** | TTFT 绝对上限（毫秒，SLO 硬约束）。候选超限＝判卷 REJECT（`latency_slo_violation`） |
 | `--tpot-limit-ms <浮点>` | 可选 | **不设** | TPOT 绝对上限（毫秒），语义同上 |
-| `--budget-minutes <浮点>` | 可选 | **不设** | 墙钟预算（分钟）。缺省无墙钟截断（与 skill 模式同口径）；显式传值才开预算窗，`resume` 按 runs 表登记值重臂 |
+| `--budget-minutes <浮点>` | 可选 | **不设** | 总时间（分钟），覆盖 YAML total_minutes。首次 run 开始计时，恢复不重置；由角色内部收尾，workflow 不强杀 |
+| `--total-rounds <整数>` | 可选 | **不设** | 总业务轮数上限，覆盖 YAML total_rounds；默认权重 quant 0.50、kernel／hyperparam 各0.25，serving 不参与 |
 | `--max-rounds <整数>` | 可选 | **不设** | 轮次上限。缺省不硬编码轮数，靠 goal/候选耗尽/连续无收益判停；显式传值才开上限窗 |
 | `--max-ticks <整数>` | 可选 | `1000` | tick 数上限（防御性） |
-| `--agent-max-turns <整数>` | 可选 | 随 brief 缺省（250） | 外部 kernel agent 单次调起的轮次预算 |
+| `--agent-max-turns <整数>` | 可选 | 旧调用随 brief 缺省（250） | 旧调用的 SDK turns 上限；新 budget_control 模式不作为业务轮数上限 |
 | `--dataset <路径>` | 可选 | 无 | golden 问答数据集路径（精度底座） |
 | `--npu-devices <逗串>` | 可选 | 随配置解析 | 覆盖可见卡号 |
 | `--port <整数>` | 可选 | 随配置解析 | 覆盖服务端口 |

@@ -70,10 +70,13 @@ def result_object(context: KernelContext, *, status: str, detail: str,
         from .round_budget import usage
         decision_path = context.evidence / "workflow/decision.json"
         decision = read_json(decision_path) if decision_path.exists() else {}
+        cap = context.brief["process"]["round_budget"].get("semantics") == "cap"
         reason = ("needs_input" if status == "needs_input" else "execution_failed" if status == "failed"
-                  else "time_exhausted" if budget_exhausted
+                  else "time_exhausted" if budget_exhausted and not cap
                   else {"budget": "time_exhausted", "candidates_exhausted": "candidates_exhausted",
-                        "attempt_limit": "attempt_limit"}.get(decision.get("stop_reason"), "execution_failed"))
+                        "attempt_limit": "attempt_limit", "max_rounds": "max_rounds", "goal_reached": "goal_reached",
+                        "no_gain": "no_gain", "insufficient_time_for_next_round": "insufficient_time_for_next_round",
+                        "estimate_unavailable": "estimate_unavailable"}.get(decision.get("stop_reason"), "execution_failed"))
         quota_fields["round_usage"] = usage(context, reason=reason)
     return {"schema_version": "1.4" if quota_fields else "1.3", **quota_fields, "brief_id": context.brief["brief_id"],
             "status": status, "status_detail": detail, "identity_echo": identity_echo(context),

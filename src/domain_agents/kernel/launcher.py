@@ -31,18 +31,21 @@ async def _run_model_loop(sdk, context, brief_path, run_dir, prompt, progress_st
     if quota:
         from .round_budget import state, update_metadata
         used = state(context).get("turns_used", 0)
-    maximum = context.brief["process"]["budget"]["max_turns"]
+    cooperative = context.brief["process"].get("budget_control") is not None
+    maximum = None if cooperative else context.brief["process"]["budget"]["max_turns"]
     while True:
-        if used >= maximum:
+        if maximum is not None and used >= maximum:
             raise ContractError("shared Kernel turn budget exhausted")
         kwargs = {"prompt": prompt, "workspace": context.workspace, "run_dir": run_dir,
-                  "run_id": context.brief["run_id"], "timeout_sec": context.remaining(),
-                  "max_turns": maximum - used}
+                  "run_id": context.brief["run_id"], "timeout_sec": None if cooperative else context.remaining(),
+                  "max_turns": None if maximum is None else maximum - used}
+        if cooperative:
+            kwargs["cooperative_budget"] = True
         if session is not None:
             kwargs["resume"] = session
         from .progress import tool_registry
         kwargs["tool_registry"] = tool_registry(progress_store)
-        if quota:
+        if quota and not cooperative:
             # An interrupted SDK call has unknown consumption until the host receives usage.
             update_metadata(context, lambda progress: progress.update(turns_used=maximum))
         result = await sdk.run_role("kernel", **kwargs)
@@ -52,14 +55,14 @@ async def _run_model_loop(sdk, context, brief_path, run_dir, prompt, progress_st
         valid_turns = type(turns) is int and turns >= 0
         if quota and not valid_turns:
             # Unknown consumption must never turn into a fresh budget on resume.
-            update_metadata(context, lambda progress: progress.update(turns_used=maximum))
+            update_metadata(context, lambda progress: progress.update(turns_used=used if maximum is None else maximum))
             raise ContractError("runtime turn usage unknown; shared turn budget closed")
         if valid_turns:
             used += turns
             if quota:
-                update_metadata(context, lambda progress: progress.update(turns_used=min(used, maximum)))
+                update_metadata(context, lambda progress: progress.update(turns_used=used if maximum is None else min(used, maximum)))
         attempts.append({"invocation_id": result.invocation_id, "turns_used": turns})
-        if used > maximum:
+        if maximum is not None and used > maximum:
             raise ContractError("runtime exceeded the shared turn budget")
         if result.status != "completed" or not isinstance(result.data, dict):
             if valid_turns:
@@ -71,7 +74,7 @@ async def _run_model_loop(sdk, context, brief_path, run_dir, prompt, progress_st
         try:
             validate_model_stop(context, result.data)
         except ContractError as exc:
-            if not valid_turns or turns == 0 or used >= maximum:
+            if not valid_turns or turns == 0 or maximum is not None and used >= maximum:
                 raise ContractError(f"premature model delivery; cannot resume within turn budget: {exc}") from exc
             session = getattr(result, "backend_session_id", None)
             if not session:
@@ -227,7 +230,7 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
     turns = result.usage.get("num_turns")
     if type(turns) is not int or turns < 0:
         raise ContractError("runtime did not provide a valid actual turn count")
-    if turns > context.brief["process"]["budget"]["max_turns"]:
+    if not context.brief["process"].get("budget_control") and turns > context.brief["process"]["budget"]["max_turns"]:
         raise ContractError("runtime exceeded the turn budget")
     review_result = None
     if result.data["status"] in {"completed", "partial"}:

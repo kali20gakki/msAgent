@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import math
-
 PROTOCOL = "round_budget/v1"
-ORDER = ("kernel", "serving", "quant", "hyperparam")
-DEFAULT_WEIGHTS = dict.fromkeys(ORDER, 0.25)
-DEFAULT_TOTAL = 10
+ORDER = ("kernel", "quant", "hyperparam")
+DEFAULT_WEIGHTS = {"kernel": .25, "quant": .5, "hyperparam": .25}
+DEFAULT_TOTAL = None
 SHORTFALL_REASONS = frozenset({"time_exhausted", "candidates_exhausted", "needs_input",
-                              "execution_failed", "attempt_limit", "cancelled"})
+                              "execution_failed", "attempt_limit", "cancelled", "goal_reached", "no_gain",
+                              "insufficient_time_for_next_round", "estimate_unavailable", "global_time_limit"})
 
 
 def positive_int(value, name, minimum=1):
@@ -19,31 +18,28 @@ def positive_int(value, name, minimum=1):
 
 
 def config(raw):
-    if not isinstance(raw, dict) or raw.keys() - {"total_rounds", "weights", "exact_rounds"}:
-        raise ValueError("round_budget must contain only total_rounds, weights, exact_rounds")
-    result = {"total_rounds": positive_int(raw.get("total_rounds", DEFAULT_TOTAL), "total_rounds")}
-    for key in ("weights", "exact_rounds"):
-        values = raw.get(key, {})
-        if not isinstance(values, dict) or values.keys() - set(ORDER):
-            raise ValueError(f"round_budget.{key}: unknown domain or invalid mapping")
-        for name, value in values.items():
-            if key == "exact_rounds":
-                positive_int(value, f"exact_rounds.{name}", 0)
-            elif (type(value) not in (int, float) or not math.isfinite(value) or value < 0):
-                raise ValueError(f"weights.{name} must be a finite nonnegative number")
-        result[key] = dict(values)
-    return result
+    try:
+        from .budget import options
+    except ImportError:
+        import runpy
+        from pathlib import Path
+        options = runpy.run_path(str(Path(__file__).with_name("budget.py")))["options"]
+    return options(raw)
 
 
 def validate_grant(value):
     required = {"plan_id", "plan_sha256", "allocation_id", "unit", "assigned_rounds"}
-    if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - {"attempt_limit"}:
+    if not isinstance(value, dict) or not required <= value.keys() or value.keys() - required - {"attempt_limit", "semantics"}:
         raise ValueError("invalid process.round_budget fields")
     for name in ("plan_id", "plan_sha256", "allocation_id", "unit"):
         if not isinstance(value[name], str) or not value[name].strip():
             raise ValueError(f"round_budget.{name} must be nonempty")
-    positive_int(value["assigned_rounds"], "assigned_rounds")
-    if "attempt_limit" in value:
+    cap = value.get("semantics") == "cap"
+    if "semantics" in value and not cap:
+        raise ValueError("semantics must be cap when present")
+    if value["assigned_rounds"] is not None or not cap:
+        positive_int(value["assigned_rounds"], "assigned_rounds")
+    if "attempt_limit" in value and value["attempt_limit"] is not None:
         positive_int(value["attempt_limit"], "attempt_limit")
     return value
 
@@ -56,6 +52,19 @@ def validate_usage(value):
     for key in ("allocation_id", "state_ref"):
         if not isinstance(value[key], str) or not value[key].strip():
             raise ValueError(f"round_usage.{key} must be nonempty")
+    if value["quota_status"] in {"running", "finished"}:
+        assigned = value["assigned_rounds"]
+        if assigned is not None:
+            positive_int(assigned, "assigned_rounds")
+        completed = positive_int(value["completed_rounds"], "completed_rounds", 0)
+        if assigned is not None and completed > assigned:
+            raise ValueError("completed_rounds exceeds allocation")
+        reason = value["shortfall_reason"]
+        if reason is not None and reason not in SHORTFALL_REASONS | {"max_rounds"}:
+            raise ValueError("invalid stop reason")
+        if (value["quota_status"] == "finished") != (reason is not None):
+            raise ValueError("finished usage requires a stop reason; running usage must not have one")
+        return value
     assigned = positive_int(value["assigned_rounds"], "assigned_rounds")
     completed = positive_int(value["completed_rounds"], "completed_rounds", 0)
     if completed > assigned:

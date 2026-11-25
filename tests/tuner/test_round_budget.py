@@ -16,35 +16,34 @@ def all_roles():
                            for s in ("kernel", "serving", "quant", "hyperparam")})
 
 
-def test_defaults_only_allocate_to_capable_roles():
+def test_default_is_unlimited_including_unadapted_roles():
     options, counts = allocate({}, builtin_registry())
-    assert options["total_rounds"] == 10
-    assert counts == {"kernel": 10}
-    assert allocate({}, all_roles())[1] == {"kernel": 3, "serving": 3, "quant": 2, "hyperparam": 2}
+    assert options["total_rounds"] is None
+    assert counts == {"kernel": None, "hyperparam": None}
+    assert allocate({}, all_roles())[1] == {"kernel": None, "quant": None, "hyperparam": None}
 
 
 def test_equal_defaults_redistribute_across_participating_roles():
     registry = all_roles()
     for slots, expected in [
-        (("kernel", "serving", "hyperparam"), {"kernel": 4, "serving": 3, "hyperparam": 3}),
-        (("kernel", "quant"), {"kernel": 5, "quant": 5}),
+        (("kernel", "serving", "hyperparam"), {"kernel": 6, "hyperparam": 6}),
+        (("kernel", "quant"), {"kernel": 4, "quant": 8}),
     ]:
         participating = DomainRegistry({s: registry.entry_for(s) for s in slots})
-        assert allocate({}, participating)[1] == expected
-    assert allocate({"total_rounds": 12}, registry)[1] == dict.fromkeys(registry.entries, 3)
+        assert allocate({"total_rounds": 12}, participating)[1] == expected
+    assert allocate({"total_rounds": 12}, registry)[1] == {"kernel": 3, "quant": 6, "hyperparam": 3}
 
 
 def test_user_weight_override_still_takes_priority():
     assert allocate({"total_rounds": 10, "weights": {"kernel": 0.75}}, all_roles())[1] == {
-        "kernel": 5, "serving": 2, "quant": 2, "hyperparam": 1}
+        "kernel": 5, "quant": 3, "hyperparam": 2}
 
 
 def test_exact_and_largest_remainder():
     assert allocate({"total_rounds": 6, "exact_rounds": {"kernel": 3}}, all_roles())[1] == {
-        "kernel": 3, "serving": 1, "quant": 1, "hyperparam": 1}
-    assert allocate({"total_rounds": 3}, builtin_registry())[1] == {"kernel": 3}
-    with pytest.raises(ValueError, match="remaining"):
-        allocate({"total_rounds": 6, "exact_rounds": {"kernel": 3}}, builtin_registry())
+        "kernel": 3, "quant": 2, "hyperparam": 1}
+    assert allocate({"total_rounds": 3}, builtin_registry())[1] == {"kernel": 2, "hyperparam": 1}
+    assert allocate({"exact_rounds": {"kernel": 3}}, builtin_registry())[1] == {"kernel": 3, "hyperparam": None}
 
 
 @pytest.mark.parametrize("raw", [{"total_rounds": True}, {"total_rounds": 0}, {"total_rounds": 1.5},
@@ -58,21 +57,19 @@ def test_invalid_configuration(raw):
 
 def test_explicit_unready_or_skipped_domain_rejected():
     for key in ("weights", "exact_rounds"):
-        with pytest.raises(ValueError, match="hyperparam"):
-            allocate({key: {"hyperparam": 1}}, builtin_registry())
-    with pytest.raises(ValueError, match="kernel"):
-        allocate({"exact_rounds": {"kernel": 0}, "total_rounds": 3}, all_roles())
+        with pytest.raises(ValueError, match="quant"):
+            allocate({key: {"quant": 1}, "total_rounds": 3}, builtin_registry())
 
 
 def test_plan_is_frozen_across_registration_and_resume(tmp_path):
     original = ensure_plan(tmp_path, {"total_rounds": 3}, builtin_registry())
-    assert grant(tmp_path, "kernel")["assigned_rounds"] == 3
+    assert grant(tmp_path, "kernel")["assigned_rounds"] == 2
     assert ensure_plan(tmp_path, {"total_rounds": 3}, all_roles()) == original
     with pytest.raises(ValueError, match="changed"):
         ensure_plan(tmp_path, {"total_rounds": 4}, all_roles())
     with pytest.raises(ValueError, match="capability"):
         ensure_plan(tmp_path, {"total_rounds": 3}, DomainRegistry({}))
-    path = tmp_path / "state/round-plan.json"
+    path = tmp_path / "state/budget-plan.json"
     path.write_text(path.read_text().replace('"total_rounds": 3', '"total_rounds": 4'))
     with pytest.raises(ValueError, match="checksum"):
         read_plan(tmp_path)
@@ -87,7 +84,7 @@ def test_existing_plan_keeps_allocation_when_defaults_change(tmp_path, monkeypat
     resumed = ensure_plan(tmp_path, {}, registry)
     assert resumed == original
     assert {s: v["assigned_rounds"] for s, v in resumed["allocations"].items()} == {
-        "kernel": 3, "serving": 3, "quant": 1, "hyperparam": 3}
+        "kernel": None, "quant": None, "hyperparam": None}
 
 
 def test_usage_is_replacement_not_addition(tmp_path):
@@ -96,7 +93,7 @@ def test_usage_is_replacement_not_addition(tmp_path):
     record_usage(tmp_path, "kernel", value)
     record_usage(tmp_path, "kernel", value)
     import json
-    assert json.loads((tmp_path / "state/round-usage.json").read_text())["completed_rounds"] == 2
+    assert json.loads((tmp_path / "state/budget-usage.json").read_text())["completed_rounds"] == 2
 
 
 def test_exact_mode_ignores_goal_and_never_reloops():
@@ -124,8 +121,10 @@ def test_coordinator_freezes_and_routes_only_allocated_roles(tmp_path):
     resolved_path.write_text(json.dumps({"kernel": {}, "round_budget": {"total_rounds": 3}}))
     coordinator = Coordinator(tmp_path, "test-rounds")
     try:
-        assert coordinator._round_plan()["allocations"]["kernel"]["assigned_rounds"] == 3
-        assert coordinator._domain_registry()[0].slots_in_order() == ("kernel",)
+        assert coordinator._round_plan() is None
+        (tmp_path / "baseline/baseline.json").write_text("{}")
+        assert coordinator._round_plan()["allocations"]["kernel"]["assigned_rounds"] == 2
+        assert coordinator._domain_registry()[0].slots_in_order() == ("kernel", "hyperparam")
         assert read_plan(tmp_path) == coordinator._round_plan()
         coordinator.params["total_rounds"] = 4
         with pytest.raises(ValueError, match="changed"):
@@ -151,8 +150,10 @@ def test_future_role_validator_is_called_and_must_confirm_persisted_usage(tmp_pa
     registry = all_roles()
     ensure_plan(tmp_path, {"total_rounds": 4}, registry)
     brief = {"domain": "quant", "brief_id": "quant-call", "process": {"round_budget": grant(tmp_path, "quant")}}
-    value = {"allocation_id": grant(tmp_path, "quant")["allocation_id"], "assigned_rounds": 1,
-             "completed_rounds": 1, "quota_status": "fulfilled", "shortfall_reason": None, "state_ref": "existing.json"}
+    from tuner.budget import control
+    brief["process"]["budget_control"] = control(tmp_path, "quant", start=True)
+    value = {"allocation_id": grant(tmp_path, "quant")["allocation_id"], "assigned_rounds": 2,
+             "completed_rounds": 2, "quota_status": "finished", "shortfall_reason": "max_rounds", "state_ref": "existing.json"}
     calls = []
 
     def adapter(incoming, root, claimed):
@@ -164,4 +165,4 @@ def test_future_role_validator_is_called_and_must_confirm_persisted_usage(tmp_pa
     assert calls == [(brief, tmp_path, value)]
     with pytest.raises(ValueError, match="persisted"):
         verify_usage(tmp_path, brief, {"brief_id": "quant-call", "round_usage": {
-            **value, "completed_rounds": 0, "quota_status": "unfulfilled", "shortfall_reason": "candidates_exhausted"}})
+            **value, "completed_rounds": 0, "quota_status": "finished", "shortfall_reason": "candidates_exhausted"}})

@@ -11,20 +11,12 @@ brief 的装配（:mod:`~tuner.domains.brief`）与回账验账
   租借设备面）→ 脱管子进程（新进程组、stdio 落工作区文件）→ spawn.json
   记账（跨重启的挂钩）。
 * **collect**（收账）：读盘上事实（brief/spawn.json/result.json）→ 有界轮询
-  → 终态三分（交卷验证收账／无卷退出／租约到期走杀梯）→ REAP 收割遗留。
+  → 等待角色真正退出 → 验证收账／报告崩溃 → REAP 收割遗留。
 
-**三层超时梯**（§3.1-1，GEAK 实码对齐）：
-
-1. **内层＝env 自停预算**：``TUNER_DOMAIN_E2E_TIMEOUT_S``＝租约−
-   :data:`FLUSH_GRACE_S`（180s flush 让位，GEAK ``GEAK_E2E_TIMEOUT_S`` 同款
-   形态）——插件自己看着钟、到期前把 result.json flush 出来；
-2. **外层＝租约墙钟**：spawn 记账 ``deadline_epoch``＝发车时刻＋租约；collect
-   每次进场核对，过期即收队（轮询不是陪跑，tick 有界才能响应 pause/stop）；
-3. **收队梯＝TERM 进程组 → 宽限 → KILL 进程组**（:data:`KILL_GRACE_S`，
-   与 runner 的 ``CLEANUP_TIMEOUT_SEC`` 同值同义——「结论先行，宽限只影响
-   陪等多久」）。子进程 ``start_new_session=True`` 起新进程组，POSIX 按
-   ``killpg`` 整组收；Windows 无组信号，``taskkill /T`` 树杀（平台不对称
-   如实记录，:mod:`..process` 同款立场）。
+**预算采用协作收尾**：新任务通过 process.budget_control 传递固定轮次／时间
+上限。角色内部判停、保存与总结；collect 不因租约、时间或轮数到期发送 TERM/KILL。
+角色仍活着（包括已经写出 result 但仍在总结／审核）就返回 still_running，继续等待。
+旧 env 自停提示仍透传给尚未接入的模块；显式用户取消和真实崩溃清理沿用原入口。
 
 stdio 落 **工作区文件**不落管道（契约原文「临时文件」的要点是不落管道——
 被杀进程握着管道会把 wait 拖住；落工作区比落临时目录多一层排障证据，
@@ -599,6 +591,11 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "不接受半成品；核对生成面（build_domain_brief）补齐后重提",
             ERROR_CONTRACT,
         )
+    brief = json.loads(json.dumps(brief))
+    from tuner.budget import control
+    budget = control(deps.run_dir, str(brief.get("domain") or ""))
+    if budget is not None:
+        brief["process"]["budget_control"] = budget
     errors = validate_domain_brief(brief, path="handoff_brief.json")
     if errors:
         return failed(
@@ -831,7 +828,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     min_run_window_s = int(
         params.get("min_run_window_s") or DEFAULT_MIN_RUN_WINDOW_S
     )
-    if lease_window_s < min_run_window_s:
+    if budget is None and lease_window_s < min_run_window_s:
         return failed(
             f"轮租约 {lease_window_s}s < 最小可跑窗 {min_run_window_s}s"
             "——不发车保收尾窗（终报生成＋最终 pair 的预算先行扣除）",
@@ -844,6 +841,9 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         )
 
     # ── brief 落盘（单点写盘：生成器纯装配、本执行器交付）
+    if budget is not None:
+        budget = control(deps.run_dir, slot, start=True)
+        brief["process"]["budget_control"] = budget
     if not retry:
         brief_path.write_text(
             json.dumps(brief, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -906,6 +906,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "spawn_attempt": int(params.get("spawn_attempt") or 1),
         "started_epoch": started_epoch,
         "deadline_epoch": deadline_epoch,
+        "budget_observation_only": True,
         "lease_window_s": lease_window_s,
         "self_stop_s": self_stop_s if self_stop_s > 0 else None,
         "brief_path": str(brief_path),
@@ -1171,8 +1172,7 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
       尝试、完成到第几轮、现场在哪、续跑从哪接），metrics 带 ``kernel_exit``
       全份；判定「重试换不出结果」时另带 ``human_required``
       （:func:`kernel_human_required`，协调器据它一败即停、不烧满熔断账）。
-    * **租约到期**（进程活且过 deadline）：收队梯（TERM 组→宽限→KILL 组）
-      →失败（租约是结论不是抖动，非 retryable）。
+    * **预算到期但角色仍活着**：仅记录超过预算，继续等待角色自主收尾。
     * **仍在跑**（活着、没卷、没到期、max_wait 尽）：succeeded 带
       ``still_running``——机器层停 COLLECT 位下 tick 再派。
 
@@ -1188,7 +1188,7 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     slot = str(params.get("slot") or "")
     macro_cycle = int(params.get("macro_cycle", 0))
     round_no = int(params.get("round_no", 0))
-    max_wait_s = float(params.get("max_wait_s") or DEFAULT_COLLECT_MAX_WAIT_S)
+    max_wait_s = float(params.get("max_wait_s", DEFAULT_COLLECT_MAX_WAIT_S))
 
     if not slot:
         return failed(
@@ -1249,13 +1249,11 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     deadline_epoch = float(raw_deadline)
     supervised = slot == pm.KERNEL_SLOT_KEY and record.get("kernel_exit_protocol") == 1
 
-    # ── 有界轮询：卷、进程、租约三信号任一到位即出循环
+    # 有界轮询只观察进程退出；写出结果或预算到期均不结束活角色。
     deadline_wait = time.monotonic() + max(0.0, max_wait_s)
     while True:
-        has_result = result_path.is_file()
         alive = _pid_alive(pid)
-        expired = time.time() >= deadline_epoch
-        if (has_result and not supervised) or not alive or expired:
+        if not alive:
             break
         if time.monotonic() >= deadline_wait:
             break
@@ -1267,7 +1265,7 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         from tuner.round_budget import refresh_usage
         try:
             refresh_usage(deps.run_dir, brief, terminal_reason=(
-                "time_exhausted" if time.time() >= deadline_epoch else "execution_failed" if not alive else None))
+                "execution_failed" if not alive and not result_path.is_file() else None))
         except (ValueError, OSError, KeyError) as exc:
             return failed(f"轮次进度核验失败：{exc}——核对冻结配额与检查点后重提", ERROR_CONTRACT)
     # A kernel can write its proposal before SDK finalization or host review fails.
@@ -1275,6 +1273,9 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if supervised and not alive:
         report = _kernel_exit(record, brief_path, deps)
         if report["state"] == "failed":
+            if brief.get("process", {}).get("budget_control"):
+                from tuner.budget import record as record_budget
+                record_budget(deps.run_dir, slot, ended=True, reason="execution_failed")
             stderr_tail = _tail(Path(str(record["stderr_log"])))
             error_class = _classify_exit_without_result(stderr_tail)
             spawn_attempt = int(params.get("spawn_attempt") or 1)
@@ -1297,7 +1298,11 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                          "stdout_tail": _tail(Path(str(record["stdout_log"]))), "stderr_tail": stderr_tail,
                          **({"human_required": human_required} if human_required else {})},
             )
-    if result_path.is_file() and (not supervised or not alive):
+    from tuner.budget import record as record_budget
+    if budget_control := brief.get("process", {}).get("budget_control"):
+        record_budget(deps.run_dir, slot, ended=not alive,
+                      reason="execution_failed" if not alive and not result_path.is_file() else None)
+    if result_path.is_file() and not alive:
         return _collect_result(
             brief,
             result_path,
@@ -1328,35 +1333,6 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             },
         )
 
-    if time.time() >= deadline_epoch:
-        # 租约到期：收队梯（外层超时梯的执行面）
-        _terminate_spawned(pid)
-        grace_deadline = time.monotonic() + KILL_GRACE_S
-        while _pid_alive(pid) and time.monotonic() < grace_deadline:
-            time.sleep(0.5)
-        if _pid_alive(pid):
-            _final_kill_spawned(pid)
-        reaped = reap_by_mark(str(record.get("reap_mark") or ""))
-        cleanup_failure = _cleanup_model_services(brief, deps.run_dir)
-        if cleanup_failure is not None:
-            return cleanup_failure
-        return failed(
-            f"域轮租约到期插件未交卷（pid={pid}，租约 "
-            f"{record.get('lease_window_s')}s）——已按三层超时梯收队"
-            "（TERM 组→宽限→KILL 组）并 REAP 收割遗留；内层自停预算"
-            f"（{ENV_SELF_STOP_S}={record.get('self_stop_s')}）未能让它自己停"
-            "——插件不自见租约或挂死",
-            ERROR_SCRIPT,
-            metrics={
-                "lease_expired": True,
-                "pid": pid,
-                "reaped_pids": reaped,
-                "lease_window_s": record.get("lease_window_s"),
-                **({"kernel_exit": _kernel_exit(record, brief_path, deps)}
-                   if supervised and not _pid_alive(pid) else {}),
-            },
-        )
-
     # 仍在跑：有界等待尽，交还机器层（下 tick 再派——幂等复用对此任务
     # 不成立，见模块 docstring 的派发纪律）
     return succeeded(
@@ -1365,6 +1341,8 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "pid": pid,
             "result_path": str(result_path),
             "lease_remaining_s": max(0.0, deadline_epoch - time.time()),
+            "budget_exceeded": time.time() >= (budget_control.get("deadline_epoch") or float("inf")) if budget_control else False,
+            "budget_observation_only": True,
         }
     )
 
@@ -1426,6 +1404,9 @@ def _collect_result(
     except (ValueError, OSError, KeyError) as exc:
         return failed(f"round budget verification failed: {exc}——核对原配额、检查点和引用证据，修复 round_usage 后重提，勿重置计数", ERROR_CONTRACT,
                       metrics={"validation_errors": [str(exc)]})
+    if brief.get("process", {}).get("budget_control"):
+        from tuner.budget import record
+        record(deps.run_dir, brief["domain"], ended=True, reason=(usage or {}).get("shortfall_reason") or result.get("status"))
     claimed = result.get("claimed_summary") or {}
     # 五裁② 路径制装载：proposals 是产物件路径——好支计数与坏支拒收账
     # 经装载器单源取（verify 只报整份级 fatal，逐支拒收在这里记 metrics，

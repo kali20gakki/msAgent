@@ -856,6 +856,20 @@ def test_collect_verified_result_enters(tmp_path, monkeypatch):
     ]
 
 
+def test_collect_waits_for_live_role_even_if_result_already_written(tmp_path, monkeypatch):
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    brief = json.loads((workspace / "handoff_brief.json").read_text(encoding="utf-8"))
+    (workspace / "result.json").write_text(json.dumps(_result_from_brief(brief)), encoding="utf-8")
+    monkeypatch.setattr(domain_exec, "reap_by_mark", lambda _: pytest.fail("live role must not be reaped"))
+    monkeypatch.setattr(domain_exec, "_pid_alive", lambda _: True)
+    result = domain_exec.collect(_ctx("wait", "domain.collect", {
+        "slot": "serving", "macro_cycle": 0, "round_no": 3, "max_wait_s": 0}, run_dir), deps)
+    assert result.ok
+    assert result.metrics["still_running"] is True
+    assert "status" not in result.metrics
+
+
 def test_collect_validation_failure_names_every_error(tmp_path, monkeypatch):
     """验账不过＝契约失败整份拒收：错误逐条点名进 metrics（代理可修后重交
     ——半可信的回账比没有回账危险）。样例＝交付纪律矛盾（exhausted 带提案）；
@@ -920,7 +934,7 @@ def test_collect_still_running_hands_control_back_to_machine(tmp_path, monkeypat
     assert result.metrics["lease_remaining_s"] > 0
 
 
-def test_collect_lease_expired_runs_the_kill_ladder(tmp_path, monkeypatch):
+def test_collect_expired_budget_waits_without_signalling_live_role(tmp_path, monkeypatch):
     """租约到期＝三层超时梯的外层收队：TERM 组→宽限→KILL 组→REAP 收割；
     失败类别是业务结论（script_failed）而非 timeout——租约是结论不是抖动，
     派发层不得按可重试自动重发。"""
@@ -955,14 +969,10 @@ def test_collect_lease_expired_runs_the_kill_ladder(tmp_path, monkeypatch):
         _ctx("t2", "domain.collect", params, run_dir), deps
     )
 
-    assert result.status == "failed"
-    assert result.error_class == "script_failed"
-    assert result.metrics["lease_expired"] is True
-    assert terminated == [record["pid"]]
-    assert killed == [record["pid"]]  # 宽限尽了还活着＝补 KILL
-    assert reaped_marks == [record["reap_mark"]]
-    assert result.metrics["reaped_pids"] == [555]
-    assert "三层超时梯" in result.error
+    assert result.ok
+    assert result.metrics["still_running"] is True
+    assert result.metrics["budget_observation_only"] is True
+    assert terminated == killed == reaped_marks == []
 
 
 def test_collect_missing_facts_is_contract_failure(tmp_path, monkeypatch):

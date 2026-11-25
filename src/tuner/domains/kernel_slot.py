@@ -126,7 +126,7 @@ def materialize_kernel_brief(
     )
     from tuner.round_budget import read_plan
     plan = read_plan(run_dir)
-    if plan is not None:
+    if plan is not None and plan.get("version") == 1:
         from tuner.domains.registry import builtin_registry
         registry = builtin_registry()
         reserve = sum(registry.entry_for(s).min_run_window_s for s in plan["allocations"]
