@@ -79,6 +79,17 @@ def test_resume_rejects_old_run_before_format_migration(tmp_path):
     assert before == after
 
 
+def test_resume_rejects_old_baseline_without_writing(tmp_path):
+    run_dir = seed_run(tmp_path, phase=pm.BASELINE)
+    store = StateStore(run_dir, run_dir.name)
+    store.update_run(intent_json=json.dumps({"mode": "full_loop"}))
+    store.close()
+    before = {p.relative_to(run_dir): p.read_bytes() for p in run_dir.rglob("*") if p.is_file()}
+    with pytest.raises(ValueError, match="新建 AISBench run"):
+        dispatch(["tuner", "resume", str(run_dir)])
+    assert before == {p.relative_to(run_dir): p.read_bytes() for p in run_dir.rglob("*") if p.is_file()}
+
+
 # ---------------------------------------------------------------- 接线
 
 
@@ -457,7 +468,7 @@ def test_resume_without_a_registered_budget_keeps_deadline_none(tmp_path, monkey
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir()
     store = StateStore(run_dir, run_dir.name)
-    store.create_run(model="Qwen3-8B", intent={"mode": "full_loop"})
+    store.create_run(model="Qwen3-8B", intent={"mode": "full_loop", "baseline_protocol": "aisbench-subagent/v1"})
     store.close()
     captured: dict[str, object] = {}
 

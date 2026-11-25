@@ -34,7 +34,7 @@ roles:
     skills:
     # 流程由 agent.md 主持；按职责显式选择操作技能。
     # 模型部署/释放走共享 model_service（SSH/Docker/多节点）；
-    # Kernel 按基线协议选择性能测量入口，整网精度由编排层测量。
+    # Kernel 委托 aisbench-agent 测量整网性能，整网精度由编排层测量。
     # 整网 profiling 采集分析委托 profile-agent 原生子代理（见 subagents）。
     - tuner:vllm-model-service
     - tuner:aisbench-model-benchmark

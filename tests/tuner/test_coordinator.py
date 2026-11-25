@@ -64,6 +64,7 @@ RESOLVED: dict[str, Any] = {
 }
 
 INTENT = {
+    "baseline_protocol": "aisbench-subagent/v1",
     "mode": "full_loop",
     "goal": {"target_gain_pct": 5},
     "budget_minutes": 480,
@@ -72,6 +73,7 @@ INTENT = {
 
 # 预检的运行期事实，无法从产物推导，正常流程由协调器注入
 PREFLIGHT_OK = {
+    "gpqa_dataset_present": True,
     "model_path_exists": True,
     "tools_available": True,
     "port_available": True,
@@ -252,72 +254,6 @@ def resolve_behavior(resolved: dict[str, Any] | None = None):
     return _resolve
 
 
-def aisbench_behaviors(throughput: float = 180.0) -> dict[str, Any]:
-    """入：``throughput`` 归一化结果中写出的吞吐。
-    出：模拟 AISBench 执行与结果解析的行为映射。
-
-    AISBench 把结果写入工作目录下以时间戳命名的子目录，目录名无法预先推算，
-    执行器据"执行前后新增了哪个子目录"定位本次产物。故假件须每次产出**不同名**
-    的目录，否则第二轮起会被判为"未出现新的结果目录"。
-    """
-    counter = itertools.count(1)
-
-    def _gen(args, output_path):
-        work_dir = Path(args[args.index("--work-dir") + 1])
-        mode = args[args.index("--mode") + 1]
-        stamp = work_dir / f"20261014-{next(counter):04d}"
-        (stamp / "performances").mkdir(parents=True, exist_ok=True)
-        if mode == "golden":
-            predictions = stamp / "predictions" / "demo"
-            predictions.mkdir(parents=True, exist_ok=True)
-            (predictions / "0.json").write_text("{}", encoding="utf-8")
-        return 0, "", ""
-
-    def _parse(args, output_path):
-        payload = {"output_throughput": throughput, "stable_confidence_ok": True}
-        target = Path(output_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(payload), encoding="utf-8")
-        return 0, "Normalized perf result saved", ""
-
-    def _compare(args, output_path):
-        # 判读端「仅建底座」真形态（floor-only）：只落 baseline_pairwise＋最差
-        # 计数＋note，不写 baseline_floor/passed——下沿由执行器就地聚合（min 逐对
-        # 一致率），聚合分支在 coordinator 层真跑而非靠假件直落数字。带
-        # --optimized 的轮侧调用走同一假件：passed 缺席折叠 False 与旧假件一致
-        # （精度值不在本假件的断言面）。
-        baseline_count = args.count("--baseline")
-        pairs = [
-            {
-                "pair": f"baseline_r{i}_vs_r{j}",
-                "match_rate": 100.0,
-                "mismatch_count": 0,
-            }
-            for i, j in itertools.combinations(range(1, baseline_count + 1), 2)
-        ]
-        target = Path(output_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(
-            json.dumps(
-                {
-                    "note": "仅建底座（无 optimized）；Q 阶段复验时再带 --optimized 对比",
-                    "baseline_pairwise": pairs,
-                    "mismatch_count": 0,
-                    "total": 16,
-                }
-            ),
-            encoding="utf-8",
-        )
-        return 0, "", ""
-
-    return {
-        "resolve_e2e_config.py": resolve_behavior(),
-        "gen_aisbench_cmd.py": _gen,
-        "parse_aisbench_result.py": _parse,
-        "compare_aisbench_predictions.py": _compare,
-    }
-
-
 def make_coordinator(
     tmp_path: Path,
     *,
@@ -465,47 +401,14 @@ def test_preflight_plans_nothing_when_complete(tmp_path):
 
 
 def test_baseline_follows_fixed_order(tmp_path):
-    """基线阶段按"起服务 → golden×3 → 五轮 perf → 汇总 → 底座互比 → 摘要"
-    推进，每 tick 一步。
-
-    golden 三份逐 tick 各派一轮（关联项 3）：序号接续、产物互不覆盖；三份齐后
-    在汇总与摘要之间派底座互比——判据组装面，与轮侧 compare 排在 aggregate
-    之后同构。perf 五轮（刀② b：首轮弃 warmup、四轮入统计）。
-    """
     progress: list[tuple[str, int]] = []
-    run_dir = tmp_path / "tuner-demo"
-    golden_rounds = 0
-    expected = [
-        "service.start",
-        "bench.golden",
-        "bench.golden",
-        "bench.golden",
-        # 环境快照紧贴第一轮 perf 之前：它与复测侧同一位置，两份才是同一种测量
-        "env.snapshot",
-        *["bench.perf"] * handlers.PERF_ROUNDS,
-        "bench.aggregate",
-        "report.golden_compare",
-        "report.baseline_summary",
-    ]
-    for step in expected:
-        context = make_plan_context(
-            tmp_path,
-            pm.BASELINE,
-            done=list(progress),
-            params={"custom_dataset_path": "qa.jsonl"},
-        )
-        planned = kinds_of(handlers.plan_tasks(context))
+    for step in ("service.start", "env.snapshot", "baseline.aisbench_perf",
+                 "baseline.aisbench_gpqa", "report.baseline_summary"):
+        context = make_plan_context(tmp_path, pm.BASELINE, done=list(progress))
+        assert kinds_of(handlers.plan_tasks(context)) == [step]
         context.store.close()
-        assert planned == [step], f"进度 {progress} 下应派 {step}，实际 {planned}"
         _bump(progress, step)
-        if step == "bench.golden":
-            # 模拟执行器落件：底座互比的派发由盘上清单驱动（产物即状态）
-            golden_rounds += 1
-            _write_golden_index(run_dir, "baseline", repeat=golden_rounds)
-
-    context = make_plan_context(
-        tmp_path, pm.BASELINE, done=list(progress), params={"custom_dataset_path": "q"}
-    )
+    context = make_plan_context(tmp_path, pm.BASELINE, done=progress)
     assert handlers.plan_tasks(context) == []
     context.store.close()
 
@@ -517,139 +420,6 @@ def _bump(progress: list[tuple[str, int]], kind: str) -> None:
             progress[index] = (name, count + 1)
             return
     progress.append((kind, 1))
-
-
-def test_baseline_runs_exactly_three_perf_rounds(tmp_path):
-    """性能测试跑满三轮即停，且接着派汇总。
-
-    断言"不再派 perf"的同时必须断言"该派什么"——**沉默的缺失不会让用例变红**：
-    若规划器因别的原因一条都不派，只查"perf 不在其中"的断言照样通过。夹具不保真
-    第三次（E2E_VALIDATE 把精度比对被跳过当正常）正是这么藏住的。
-    """
-    context = make_plan_context(
-        tmp_path,
-        pm.BASELINE,
-        done=[
-            ("env.snapshot", 1),
-            ("service.start", 1),
-            ("bench.perf", handlers.PERF_ROUNDS),
-        ],
-    )
-    planned = kinds_of(handlers.plan_tasks(context))
-    context.store.close()
-    assert "bench.perf" not in planned
-    assert planned == ["bench.aggregate"]
-
-
-def test_baseline_perf_repeat_index_follows_progress(tmp_path):
-    """每轮 perf 的序号接着已完成的轮次，产物不会相互覆盖。"""
-    context = make_plan_context(
-        tmp_path,
-        pm.BASELINE,
-        done=[("service.start", 1), ("env.snapshot", 1), ("bench.perf", 2)],
-    )
-    task = handlers.plan_tasks(context)[0]
-    assert task.kind == "bench.perf" and task.params["repeat"] == 3
-    context.store.close()
-
-
-def test_baseline_skips_golden_without_dataset(tmp_path):
-    """未提供问答数据集时跳过精度底座，由门禁拦住并说明原因，而非在此报错。"""
-    context = make_plan_context(
-        tmp_path, pm.BASELINE, done=[("service.start", 1), ("env.snapshot", 1)]
-    )
-    assert kinds_of(handlers.plan_tasks(context)) == ["bench.perf"]
-    context.store.close()
-
-
-def test_baseline_golden_repeat_index_follows_progress(tmp_path):
-    """每轮 golden 的序号接着已完成的轮次，清单互不覆盖——与 perf 同型。
-
-    固定名覆盖写形态下三轮互冲只剩末轮，判读端底座法的多基线分支成死代码。
-    """
-    context = make_plan_context(
-        tmp_path,
-        pm.BASELINE,
-        done=[("service.start", 1), ("bench.golden", 2)],
-        params={"custom_dataset_path": "qa.jsonl"},
-    )
-    task = handlers.plan_tasks(context)[0]
-    context.store.close()
-    assert task.kind == "bench.golden" and task.params["repeat"] == 3
-
-
-def test_baseline_floor_compare_dispatches_with_full_baseline_set(tmp_path):
-    """golden 采满后派底座互比：带全量基线清单、不带 optimized（仅建底座）。
-
-    此前派发只带单份基线，判读端多 --baseline 的底座分支成死代码，底座一致率
-    只能拿无轮数支撑的缺省 1.0 充数（关联项 3 的核心病灶）。
-    """
-    context = make_plan_context(
-        tmp_path,
-        pm.BASELINE,
-        done=[
-            ("service.start", 1),
-            ("bench.golden", handlers.GOLDEN_ROUNDS),
-            ("env.snapshot", 1),
-            ("bench.perf", handlers.PERF_ROUNDS),
-            ("bench.aggregate", 1),
-        ],
-        params={"custom_dataset_path": "qa.jsonl"},
-    )
-    run_dir = context.store.run_dir
-    for repeat in (1, 2, 3):
-        _write_golden_index(run_dir, "baseline", repeat=repeat)
-    tasks = handlers.plan_tasks(context)
-    context.store.close()
-    assert kinds_of(tasks) == ["report.golden_compare"]
-    task = tasks[0]
-    assert task.params["scope"] == "baseline"
-    assert task.params["baseline"] == _golden_index_paths(run_dir, "baseline", 3)
-    assert "optimized" not in task.params
-
-
-def test_baseline_summary_reads_floor_metric_not_default(tmp_path):
-    """基线摘要的底座一致率取自底座互比指标（下沿实测）——空转数字（无任何
-    轮数支撑的缺省 1.0）自此有产出方，前序结论一律取自任务指标。指标是判读端
-    百分比口径，字段是 skill 线分数口径——读处 /100 边界换算（98.5→0.985）。"""
-    context = make_plan_context(
-        tmp_path,
-        pm.BASELINE,
-        done=[
-            ("service.start", 1),
-            ("bench.golden", handlers.GOLDEN_ROUNDS),
-            ("report.golden_compare", 1),
-            ("env.snapshot", 1),
-            ("bench.perf", handlers.PERF_ROUNDS),
-            ("bench.aggregate", 1),
-        ],
-        params={"custom_dataset_path": "qa.jsonl"},
-        metrics={"report.golden_compare": {"baseline_floor": 98.5, "mismatch_count": 2}},
-    )
-    task = handlers.plan_tasks(context)[0]
-    context.store.close()
-    assert task.kind == "report.baseline_summary"
-    assert task.params["golden_consistency"] == 0.985
-
-
-def test_baseline_summary_degrades_to_one_when_floor_absent(tmp_path):
-    """互比不在场（单份 golden／无数据集）时按退化值 1.0 记——单份无从互比，
-    BL-4 门要的是非空值；退化值非实测，与有轮数支撑的下沿分家。"""
-    context = make_plan_context(
-        tmp_path,
-        pm.BASELINE,
-        done=[
-            ("service.start", 1),
-            ("env.snapshot", 1),
-            ("bench.perf", handlers.PERF_ROUNDS),
-            ("bench.aggregate", 1),
-        ],
-    )
-    _write_golden_index(context.store.run_dir, "baseline")
-    task = handlers.plan_tasks(context)[0]
-    context.store.close()
-    assert task.kind == "report.baseline_summary"
-    assert task.params["golden_consistency"] == 1.0
 
 
 def test_baseline_summary_carries_the_run_level_goal_declaration(tmp_path):
@@ -666,8 +436,8 @@ def test_baseline_summary_carries_the_run_level_goal_declaration(tmp_path):
         done=[
             ("service.start", 1),
             ("env.snapshot", 1),
-            ("bench.perf", handlers.PERF_ROUNDS),
-            ("bench.aggregate", 1),
+            ("baseline.aisbench_perf", 1),
+            ("baseline.aisbench_gpqa", 1),
         ],
         params={
             "target_gain_pct": 8.0,
@@ -675,7 +445,6 @@ def test_baseline_summary_carries_the_run_level_goal_declaration(tmp_path):
             "tpot_limit_ms": None,  # 未声明＝不写键
         },
     )
-    _write_golden_index(context.store.run_dir, "baseline")
     task = handlers.plan_tasks(context)[0]
     context.store.close()
     assert task.kind == "report.baseline_summary"
@@ -693,11 +462,10 @@ def test_baseline_summary_goal_declaration_is_empty_without_run_params(tmp_path)
         done=[
             ("service.start", 1),
             ("env.snapshot", 1),
-            ("bench.perf", handlers.PERF_ROUNDS),
-            ("bench.aggregate", 1),
+            ("baseline.aisbench_perf", 1),
+            ("baseline.aisbench_gpqa", 1),
         ],
     )
-    _write_golden_index(context.store.run_dir, "baseline")
     task = handlers.plan_tasks(context)[0]
     context.store.close()
     assert task.params["user_goal"] == {}
@@ -710,27 +478,6 @@ def test_baseline_service_task_declares_resources(tmp_path):
     assert set(task.requires_resources) == {"service", "port"}
     assert "service_lifecycle" in task.side_effects
     context.store.close()
-
-
-def _write_golden_index(
-    run_dir: Path, scope: str, *, repeat: int | None = None
-) -> None:
-    """Write the golden manifest used by baseline planning."""
-    name = "golden.json" if repeat is None else f"golden.r{repeat}.json"
-    path = run_dir / scope / "e2e" / "accuracy" / name
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"mode": "golden", "predictions": ["p0.jsonl"]}),
-        encoding="utf-8",
-    )
-
-
-def _golden_index_paths(run_dir: Path, scope: str, count: int) -> list[str]:
-    """Return baseline golden manifest paths in repeat order."""
-    return [
-        str(run_dir / scope / "e2e" / "accuracy" / f"golden.r{n}.json")
-        for n in range(1, count + 1)
-    ]
 
 
 # ---------------------------------------------------------------- tick 循环
@@ -1239,7 +986,7 @@ def test_preflight_blocks_after_checks_fail(tmp_path):
             "resolved_has_serve_command": True,
             "preflight_checked": True,
             "aisbench_env_ok": True,
-            "dataset_present": True,
+            "gpqa_dataset_present": True,
             "model_path_exists": False,
             "tools_available": True,
             "port_available": True,
@@ -1259,11 +1006,12 @@ def test_loop_reaches_baseline_without_injected_facts(tmp_path):
     """
     model_dir = tmp_path / "model"
     model_dir.mkdir()
+    (tmp_path / "gpqa_diamond.csv").touch()
     resolved = {
         **RESOLVED,
         "model_path": str(model_dir),
         "port": 18993,
-        "aisbench_args": {**RESOLVED["aisbench_args"], "port": 18993},
+        "aisbench_args": {**RESOLVED["aisbench_args"], "port": 18993, "gpqa_dataset_dir": str(tmp_path)},
     }
     run_dir = tmp_path / "tuner-demo"
     run_dir.mkdir()
@@ -1273,8 +1021,6 @@ def test_loop_reaches_baseline_without_injected_facts(tmp_path):
         services=FakeService(run_dir=run_dir),
         http_post=lambda url, timeout: 200,
     )
-    dataset = tmp_path / "golden.jsonl"
-    dataset.write_text('{"prompt": "hi"}\n', encoding="utf-8")
     coordinator = Coordinator(
         run_dir,
         "tuner-demo",
@@ -1282,7 +1028,6 @@ def test_loop_reaches_baseline_without_injected_facts(tmp_path):
             "intent": INTENT,
             "intent_mode": "full_loop",
             "tools": ["python"],
-            "custom_dataset_path": str(dataset),
             "health_timeout_sec": 0.01,
         },
         deps=deps,

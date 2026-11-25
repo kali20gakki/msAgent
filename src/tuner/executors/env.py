@@ -316,12 +316,10 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         log_path=deps.run_dir / PREFLIGHT_LOG_REL_PATH,
     )
     ok = result.ok
-    gpqa_ready = None
-    if params.get("baseline_protocol") == "aisbench-subagent/v1":
-        gpqa_dir = (resolved.get("aisbench_args") or {}).get("gpqa_dataset_dir")
-        gpqa_ready = isinstance(gpqa_dir, str) and bool(gpqa_dir.strip()) and (
-            Path(gpqa_dir).expanduser() / "gpqa_diamond.csv"
-        ).is_file()
+    gpqa_dir = (resolved.get("aisbench_args") or {}).get("gpqa_dataset_dir")
+    gpqa_ready = isinstance(gpqa_dir, str) and bool(gpqa_dir.strip()) and (
+        Path(gpqa_dir).expanduser() / "gpqa_diamond.csv"
+    ).is_file()
     # 结果并入预检报告，使 PF-7 门禁可以消费它——只记事实不作判断，与本模块其余
     # 检查一致。解释器与候选一并落盘：PF-7 不通过时，第一个要问的就是"查的是哪个
     # python"，而这个事实事后无法复原。

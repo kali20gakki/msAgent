@@ -31,20 +31,12 @@ def test_preflight_skeleton() -> None:
     ]
 
 
-def test_baseline_skeleton_with_rounds() -> None:
+def test_baseline_skeleton() -> None:
     assert _keys("baseline") == [
-        "service.start",
-        "bench.golden",
-        "env.snapshot",
-        "bench.perf",
-        "bench.aggregate",
-        "report.golden_compare",
-        "report.baseline_summary",
+        "service.start", "env.snapshot", "baseline.aisbench_perf",
+        "baseline.aisbench_gpqa", "report.baseline_summary",
     ]
-    # 轮数读模块常量（GOLDEN_ROUNDS=3 / PERF_ROUNDS=5），不复制数字
-    assert _rounds("baseline", "bench.golden") == 3
-    assert _rounds("baseline", "bench.perf") == 5
-    assert _rounds("baseline", "service.start") is None
+    assert _rounds("baseline", "baseline.aisbench_perf") is None
 
 
 def test_profile_phase_has_no_skeleton() -> None:

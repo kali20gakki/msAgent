@@ -37,19 +37,6 @@ __all__ = [
     "plan_tasks",
 ]
 
-# 性能测试的轮数：5 轮——首轮弃为 warmup、4 轮入统计。
-# 中位数与 IQR/MAD 带都至少要三个样本，极小 N 下 MAD 会退化（多数轮同值时为 0）、
-# IQR 被单个离群轮抬宽；5 轮是「5-7 轮取中位」的下沿（轮件不足 4 只时汇总面
-# 不弃首轮、全量入统计，旧 run 续走不受影响）。golden 仍 3 轮——精度底座与
-# 吞吐统计是两把尺，轮数不同型（底座法两两互比 3 份即饱和）。
-PERF_ROUNDS = 5
-
-# golden（精度底座）的采样轮数。判读端的底座法要 >=2 份基线 golden 两两互比建
-# 底座分布（下沿取逐对最低一致率），三份与 skill 线同型。此前基线侧只单发一份、
-# 产物又落固定路径 golden.json——判读端的多基线分支成死代码，底座一致率只能拿
-# 无任何轮数支撑的缺省 1.0 充数。
-GOLDEN_ROUNDS = 3
-
 # 单阶段单轮内允许的服务启动次数。服务被外部停掉或异常退出时需重启，但反复
 # 重启仍不存活说明环境有问题，应交由 BL-1 门禁判阻塞而非无限重启。
 MAX_SERVICE_STARTS = 3
@@ -348,7 +335,7 @@ def _preflight(context: PlanContext) -> list[Task]:
                 # 环境激活命令与解释器取自已解析配置的 aisbench 段，由执行器就地
                 # 探测与取用。此前这两项只从 run 级参数读，而参数没有产出方——
                 # 用户在 e2e_config.yaml 里配的 env_cmd 从未生效过。
-                {"resolved": context.resolved, "baseline_protocol": context.params.get("baseline_protocol")},
+                {"resolved": context.resolved},
             )
         ]
     if not context.done("env.versions"):
@@ -357,10 +344,9 @@ def _preflight(context: PlanContext) -> list[Task]:
 
 
 def _baseline(context: PlanContext) -> list[Task]:
-    """BASELINE：起服务 → golden → 三轮 perf → 汇总 → 基线摘要。
+    """BASELINE：起服务 → 环境快照 → AISBench 性能和 GPQA → 基线摘要。
 
     基线完成后由角色接管资源，profiling 采集和解析由角色自行组织。
-    三轮 perf 逐 tick 各派一轮，任一轮失败可独立重试。
     """
     resolved = context.resolved
     # 服务须按**当前是否存活**规划，不能只看任务史：恢复时服务可能已被外部停掉
@@ -389,106 +375,18 @@ def _baseline(context: PlanContext) -> list[Task]:
             ]
         return []
 
-    bench_params = {"resolved": resolved, "scope": "baseline"}
-    if context.params.get("baseline_protocol") == "aisbench-subagent/v1":
-        return _aisbench_baseline(context, bench_params)
-    dataset = context.params.get("custom_dataset_path")
-    if dataset:
-        # golden 逐 tick 各派一轮（关联项 3）：三份基线采样是判读端底座法的输入，
-        # 少于两份时「两两互比建底座」无从谈起。序号接着已完成的轮次，产物互不
-        # 覆盖——单发时代的固定路径覆盖写正是底座法静默死的病灶。
-        golden_done = context.count("bench.golden")
-        if golden_done < GOLDEN_ROUNDS:
-            return [
-                context.task(
-                    "bench.golden",
-                    {
-                        **bench_params,
-                        "custom_dataset_path": dataset,
-                        "repeat": golden_done + 1,
-                    },
-                    resources=["service"],
-                )
-            ]
-    # 未提供问答数据集。正常流程不会出现——PF-8 在预检阶段即已拦住，故此处不
-    # 派 golden 而继续推进 perf；若最终仍缺精度底座，BL-2 会在基线摘要组装完成
-    # 后指出。
-
-    # 环境快照紧贴第一轮 perf 之前，与复测侧同一位置——**两份快照必须是同一种
-    # 测量**：若基线侧采在起服务之前，服务常驻内存那一项基线侧恒为"未采到"而复测侧
-    # 有值，该项就永远无从比较。采在度量之后则失去"复测前环境如何"这个口径。
+    params = {"resolved": resolved, "scope": "baseline"}
     if not context.done("env.snapshot"):
         return [context.task("env.snapshot", {"scope": "baseline", "phase": "before"})]
 
-    perf_done = context.count("bench.perf")
-    if perf_done < PERF_ROUNDS:
-        return [
-            context.task(
-                "bench.perf",
-                {**bench_params, "repeat": perf_done + 1},
-                resources=["service"],
-            )
-        ]
-    # 汇总与摘要按 done_by_current_code 判：它们是判据的组装面，
-    # 换代码＝换判据语义（perf 的执行面则照旧 done——测量的"做过"不随控制面
-    # 代码变）
-    if not context.done_by_current_code("bench.aggregate"):
-        return [context.task("bench.aggregate", {"scope": "baseline"})]
-    # 底座互比：>=2 份基线 golden 交判读端两两互比，下沿（逐对最低
-    # 一致率）作为 golden_baseline_consistency 的实测值——BL-4 门要的非空值
-    # 自此有产出方，不再是无轮数支撑的缺省 1.0。不带 optimized（基线侧没有可
-    # 比的候选），判读端自动走「仅建底座」分支；单份或无 golden 时不派——一份
-    # 无从互比，摘要面走退化值。
-    baseline_goldens = _golden_indexes(context.store.run_dir, "baseline")
-    if (
-        len(baseline_goldens) >= 2
-        and not context.done_by_current_code("report.golden_compare")
-    ):
-        return [
-            context.task(
-                "report.golden_compare",
-                {
-                    "scope": "baseline",
-                    "baseline": [
-                        str(context.store.run_dir / rel) for rel in baseline_goldens
-                    ],
-                },
-            )
-        ]
-    if not context.done_by_current_code("report.baseline_summary"):
-        # 底座一致率取自底座互比任务的指标（判定字段须有产出方，不从 run 级参数
-        # 兜底）；互比不在场（单份 golden／无 golden）时按 1.0 记——单份无从
-        # 不自洽，BL-4 门要的是非空值，此处给的是退化而非实测。
-        # 指标是判读端百分比口径（98.5 类），字段是 skill 线分数口径（0.97/1.0、
-        # yk 面满分＝1.0）——读处边界换算 /100；退化值 1.0 分数标本就对。
-        golden_floor = context.metric("report.golden_compare", "baseline_floor")
-        golden_consistency = 1.0 if golden_floor is None else float(golden_floor) / 100.0
-        return [
-            context.task(
-                "report.baseline_summary",
-                {
-                    "resolved": resolved,
-                    "golden_consistency": golden_consistency,
-                    # run 级目标声明随摘要落盘（user_goal 段）：它是声明不是
-                    # 实测，但必须与基线读数同件——brief 装配、收口判定与
-                    # objective 快通道都只认 baseline.json 这一个源。此前
-                    # 本段无生产者，--goal／延迟 SLO 全程落空
-                    "user_goal": _declared_user_goal(context.params),
-                },
-            )
-        ]
-    return []
-
-
-def _aisbench_baseline(context: PlanContext, params: dict[str, Any]) -> list[Task]:
-    if not context.done("env.snapshot"):
-        return [context.task("env.snapshot", {"scope": "baseline", "phase": "before"})]
-    for kind in ("baseline.aisbench_perf", "baseline.aisbench_gpqa"):
-        if not context.done(kind):
-            return [context.task(kind, params, resources=["service"],
-                                 side_effects=["evaluation"], timeout_sec=86400)]
+    if not context.done("baseline.aisbench_perf"):
+        return [context.task("baseline.aisbench_perf", params, resources=["service"],
+                             side_effects=["evaluation"], timeout_sec=86400)]
+    if not context.done("baseline.aisbench_gpqa"):
+        return [context.task("baseline.aisbench_gpqa", params, resources=["service"],
+                             side_effects=["evaluation"], timeout_sec=86400)]
     if not context.done("report.baseline_summary"):
-        return [context.task("report.baseline_summary", {**params, "baseline_protocol": "aisbench-subagent/v1",
+        return [context.task("report.baseline_summary", {**params,
                              "user_goal": _declared_user_goal(context.params)})]
     return []
 
@@ -595,41 +493,6 @@ def _health_timeout(context: PlanContext) -> float:
     if observed <= 0:
         return 900.0
     return max(900.0, min(3600.0, 2.0 * observed))
-
-
-def _golden_round_no(name: str) -> int:
-    """入：``golden.r{N}.json`` 形态的清单文件名。出：序号 N（解析失败垫大值排尾）。"""
-    try:
-        return int(name.removeprefix("golden.r").removesuffix(".json"))
-    except ValueError:
-        return 1 << 30
-
-
-def _golden_indexes(run_dir: Path, scope: str) -> list[str]:
-    """入：``run_dir`` run 根目录、``scope`` 范围目录名（``baseline`` 或 ``round-N``）。
-    出：该范围下全部 golden 清单的相对路径，按采样序排列；无清单时为空列表。
-
-    清单由 ``bench.golden`` 落在 ``<范围>/e2e/accuracy/golden.r{序号}.json``
-    （repeat 化，关联项 3）；单发时代的固定名 ``golden.json`` 仍在兼容位——
-    repeat 化之前的旧 run 目录靠它可续走（排在采样序最前：它本来就是第 1 轮）。
-    比对与门禁一律从盘上清单推算：run 级参数 ``golden_baseline_index`` 无产出方，
-    曾使整个精度比对分支永不被规划（EV-2 恒假）。
-    """
-    acc = run_dir / scope / "e2e" / "accuracy"
-    if not acc.is_dir():
-        return []
-    names: list[str] = []
-    if (acc / "golden.json").is_file():
-        names.append("golden.json")
-    names.extend(
-        sorted(
-            (item.name for item in acc.glob("golden.r*.json") if item.is_file()),
-            key=_golden_round_no,
-        )
-    )
-    return [f"{scope}/e2e/accuracy/{name}" for name in names]
-
-
 
 
 def _close(context: PlanContext) -> list[Task]:

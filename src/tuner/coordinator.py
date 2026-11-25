@@ -199,7 +199,6 @@ class Coordinator:
             self.run_dir,
             run_id=run_id,
             model=str(self.params.get("model") or ""),
-            aisbench_baseline=self.params.get("baseline_protocol") == "aisbench-subagent/v1",
         )
         progress_key = KEY_OF_PHASE.get(self.machine.phase)
         if progress_key is not None and self.progress.current_phase != progress_key:
@@ -1702,7 +1701,6 @@ class Coordinator:
         extra: dict[str, Any] = {
             "service_healthy": manager.is_running(),
             "intent_mode": self.params.get("intent_mode", "full_loop"),
-            "baseline_protocol": self.params.get("baseline_protocol"),
             "completed_kinds": self._completed_kinds(phase, round_no),
             "artifact_tamper": tampered,
             "artifacts_unverified": unverified,
@@ -1991,8 +1989,8 @@ class Coordinator:
         return data if isinstance(data, dict) else {}
 
     @staticmethod
-    def reject_retired_run_before_open(run_dir: Path) -> None:
-        """拒绝续跑旧相位，避免开库时的自动迁移先改写旧 run。"""
+    def reject_retired_run_before_open(run_dir: Path, *, require_aisbench_baseline: bool = False) -> None:
+        """在自动迁移前拒绝已退役的相位；CLI 还要求受支持的基线协议。"""
         run_dir = Path(run_dir)
         db_path = run_dir / "state" / "coordinator.db"
         if not db_path.is_file():
@@ -2004,6 +2002,17 @@ class Coordinator:
         connection = sqlite3.connect(f"file:{db_path.resolve().as_posix()}?{mode}", uri=True)
         try:
             row = connection.execute("SELECT current_phase FROM runs LIMIT 1").fetchone()
+            if row is not None and require_aisbench_baseline:
+                from tuner.executors.aisbench_baseline import PROTOCOL
+
+                raw = connection.execute("SELECT intent_json FROM runs LIMIT 1").fetchone()
+                raw_intent = raw[0] if raw else None
+                try:
+                    intent = json.loads(raw_intent or "{}")
+                except json.JSONDecodeError:
+                    intent = None
+                if not isinstance(intent, dict) or intent.get("baseline_protocol") != PROTOCOL:
+                    raise ValueError("不得用新代码续跑旧流程；请使用原版本处理旧 run，或新建 AISBench run")
         finally:
             connection.close()
         if row is None:

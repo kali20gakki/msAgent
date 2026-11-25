@@ -700,24 +700,23 @@ class RunProgress:
     """
 
     def __init__(
-        self, run_dir: Path | str, *, run_id: str = "", model: str = "", aisbench_baseline: bool = False
+        self, run_dir: Path | str, *, run_id: str = "", model: str = ""
     ) -> None:
         self.run_dir = Path(run_dir)
         self.run_id = run_id
         self.model = model
-        self.aisbench_baseline = aisbench_baseline
         self._doc = _fresh_doc()
 
     # ------------------------------------------------------------ 装载
 
     @classmethod
     def load(
-        cls, run_dir: Path | str, *, run_id: str = "", model: str = "", aisbench_baseline: bool = False
+        cls, run_dir: Path | str, *, run_id: str = "", model: str = ""
     ) -> "RunProgress":
         """出：进度持有者。盘上有顶层 ``stages``（本形态）则装载续写
         （resume）；缺失或坏件则空文档——outputs 丢了就丢了（不可重放），
         summary/metrics 仍会在出口由提取器从产物重写。"""
-        self = cls(run_dir, run_id=run_id, model=model, aisbench_baseline=aisbench_baseline)
+        self = cls(run_dir, run_id=run_id, model=model)
         host = _read_json(self.run_dir / HOST_FILE)
         if isinstance(host, dict) and isinstance(host.get("stages"), list):
             self._doc = {
@@ -751,10 +750,7 @@ class RunProgress:
             # 的 outputs 本来就空，两不相扰）
             stage["steps"] = _reset_checklist(stage.get("steps") or [])
         else:
-            stage["steps"] = (_fresh_checklist(key) if key != "baseline" or not self.aisbench_baseline else [
-                _fresh_item(kind) for kind in ("service.start", "env.snapshot", "baseline.aisbench_perf",
-                                                "baseline.aisbench_gpqa", "report.baseline_summary")
-            ])
+            stage["steps"] = _fresh_checklist(key)
         self._doc["current_stage"] = phase
         self._doc["status"] = "running"
         self._save()

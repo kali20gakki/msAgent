@@ -264,27 +264,25 @@ def _item_of(tmp_path: Path, key: str, kind: str) -> dict:
 def test_enter_seeds_the_checklist_from_the_catalog(tmp_path: Path) -> None:
     progress = _progress(tmp_path)
     progress.enter("BASELINE")
-
     checklist = _checklist_of(tmp_path, "baseline")
     assert [item["id"] for item in checklist] == [
-        "service.start",
-        "bench.golden",
-        "env.snapshot",
-        "bench.perf",
-        "bench.aggregate",
-        "report.golden_compare",
-        "report.baseline_summary",
+        "service.start", "env.snapshot", "baseline.aisbench_perf",
+        "baseline.aisbench_gpqa", "report.baseline_summary",
     ]
-    assert all(item["status"] == "pending" for item in checklist)
-    # 轮数已知的步骤预展开轮次实例（预告「要跑 3 轮」）
-    golden = _item_of(tmp_path, "baseline", "bench.golden")
-    assert golden["rounds"] == 3
-    assert [round_["no"] for round_ in golden["rounds_detail"]] == [1, 2, 3]
-    # 单发步骤无轮次实例
-    assert _item_of(tmp_path, "baseline", "service.start")["rounds"] is None
+    assert all(item["status"] == "pending" and item["rounds"] is None for item in checklist)
 
 
-def test_begin_and_finish_step_track_rounds(tmp_path: Path) -> None:
+def _seed_round_catalog(monkeypatch):
+    # Exercise generic repeated steps without requiring the retired baseline planner.
+    from tuner.state import progress
+
+    catalog = {**build_catalog(), "baseline": [*build_catalog()["baseline"],
+               progress._fresh_item("bench.golden", rounds=3), progress._fresh_item("bench.perf", rounds=5)]}
+    monkeypatch.setattr(progress, "build_catalog", lambda: catalog)
+
+
+def test_begin_and_finish_step_track_rounds(tmp_path: Path, monkeypatch) -> None:
+    _seed_round_catalog(monkeypatch)
     progress = _progress(tmp_path)
     progress.enter("BASELINE")
     progress.begin_step("service.start")
@@ -312,7 +310,8 @@ def test_begin_and_finish_step_track_rounds(tmp_path: Path) -> None:
     assert golden["rounds_done"] == 3
 
 
-def test_failed_round_marks_the_item_failed_until_redone(tmp_path: Path) -> None:
+def test_failed_round_marks_the_item_failed_until_redone(tmp_path: Path, monkeypatch) -> None:
+    _seed_round_catalog(monkeypatch)
     progress = _progress(tmp_path)
     progress.enter("BASELINE")
     progress.begin_step("bench.perf", round_no=2)
@@ -332,8 +331,9 @@ def test_failed_round_marks_the_item_failed_until_redone(tmp_path: Path) -> None
     assert perf["rounds_detail"][1]["status"] == "done"
 
 
-def test_retries_count_attempts_on_the_same_round(tmp_path: Path) -> None:
+def test_retries_count_attempts_on_the_same_round(tmp_path: Path, monkeypatch) -> None:
     # L4 3-strike 的每一击都要可见：同号重试不折叠，attempt 记第几次尝试
+    _seed_round_catalog(monkeypatch)
     progress = _progress(tmp_path)
     progress.enter("BASELINE")
     for attempt in (1, 2, 3):
@@ -355,8 +355,9 @@ def test_retries_count_attempts_on_the_same_round(tmp_path: Path) -> None:
     assert perf["attempt"] == 4  # 步骤级计数不随成功清零
 
 
-def test_repeated_begin_of_a_running_round_is_one_attempt(tmp_path: Path) -> None:
+def test_repeated_begin_of_a_running_round_is_one_attempt(tmp_path: Path, monkeypatch) -> None:
     # running 的重复 begin（重复调用/进程内重入）是同一次执行，不累加
+    _seed_round_catalog(monkeypatch)
     progress = _progress(tmp_path)
     progress.enter("BASELINE")
     progress.begin_step("bench.perf", round_no=1)
@@ -411,7 +412,6 @@ def test_task_result_routes_checklist_and_outputs(tmp_path: Path) -> None:
 
 
 def test_finish_marks_untriggered_steps_skipped(tmp_path: Path) -> None:
-    # 无数据集跳过 golden、单份 golden 不派互比：出口标「未触发」而非卡住
     progress = _progress(tmp_path)
     progress.enter("BASELINE")
     progress.begin_step("service.start")
@@ -420,8 +420,8 @@ def test_finish_marks_untriggered_steps_skipped(tmp_path: Path) -> None:
 
     checklist = _checklist_of(tmp_path, "baseline")
     assert _item_of_status(checklist, "service.start") == "done"
-    assert _item_of_status(checklist, "bench.golden") == "skipped"
-    assert _item_of_status(checklist, "bench.perf") == "skipped"
+    assert _item_of_status(checklist, "baseline.aisbench_gpqa") == "skipped"
+    assert _item_of_status(checklist, "baseline.aisbench_perf") == "skipped"
 
 
 def _item_of_status(checklist: list, kind: str) -> str:
@@ -434,17 +434,16 @@ def test_blocked_exit_keeps_the_checklist_for_reentry(tmp_path: Path) -> None:
     progress.enter("BASELINE")
     progress.begin_step("service.start")
     progress.finish_step("service.start", "done", "vLLM 服务已起")
-    progress.begin_step("bench.golden", round_no=1)
+    progress.begin_step("baseline.aisbench_gpqa")
     progress.finish("BASELINE", "BLOCKED_ENV", status="blocked")
 
     assert _item_of(tmp_path, "baseline", "service.start")["status"] == "done"
-    assert _item_of(tmp_path, "baseline", "bench.golden")["status"] == "running"
+    assert _item_of(tmp_path, "baseline", "baseline.aisbench_gpqa")["status"] == "running"
 
     progress.enter("BASELINE")  # 解除回原相位
     assert _item_of(tmp_path, "baseline", "service.start")["status"] == "done"
-    golden = _item_of(tmp_path, "baseline", "bench.golden")
+    golden = _item_of(tmp_path, "baseline", "baseline.aisbench_gpqa")
     assert golden["status"] == "pending"  # 被打断的那步重跑
-    assert golden["rounds_detail"][0]["status"] == "pending"
 
 
 def test_agent_phase_keeps_outputs_account(tmp_path: Path) -> None:

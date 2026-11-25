@@ -67,8 +67,8 @@
 
 ## 整网性能测量
 
-编排层使用 `aisbench-subagent/v1` 基线时，Kernel 通过 aisbench-agent 执行 `eval_only/perf`，
-沿用基线工单的负载和统计段。旧基线继续用原有 AISBench 脚本。候选指标写入现有 history，
+Kernel 通过 aisbench-agent 执行 `eval_only/perf`，
+沿用基线工单的负载和统计段。候选指标写入现有 history，
 `workflow-evaluate` 继续使用 brief 的基线及目标。算子全集精度和回灌集成验证仍决定
 `precision_pass`，整网 GPQA-Diamond 由编排层测量。
 

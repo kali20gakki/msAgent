@@ -1388,6 +1388,14 @@ def test_round_summary_stamps_producer_identity(tmp_path):
     assert producer["task_id"] == "t1"  # make_context 的任务号
 
 
+def write_aisbench_baseline(deps, perf):
+    from tuner.executors import aisbench_baseline as ais
+
+    identity = {"baseline_protocol": ais.PROTOCOL, "service_session": {"id": "original"}}
+    write_json(deps.run_dir / ais.PERF_PATH, {**identity, "metric_stage": "stable", "evidence_refs": [], **perf})
+    write_json(deps.run_dir / ais.ACCURACY_PATH, {**identity, "accuracy_pct": 10})
+
+
 def test_baseline_summary_records_measured_at(tmp_path):
     """④ 基线新鲜度：baseline.json 落 measured_at（取基线环境快照的 captured_at
     ——与吞吐数字同一场测量的时间）；快照缺失时为 None，年龄门按"量不到"放行。"""
@@ -1395,8 +1403,8 @@ def test_baseline_summary_records_measured_at(tmp_path):
 
     def _make(resolved: dict, snapshot: dict | None):
         deps = make_deps(tmp_path)
-        write_json(
-            deps.run_dir / "baseline" / "e2e" / "perf_summary.json",
+        write_aisbench_baseline(
+            deps,
             {"throughput_median": 100.0},
         )
         if snapshot is not None:
@@ -1455,7 +1463,7 @@ def test_aisbench_baseline_summary_preserves_verified_metric_stage(tmp_path, sta
     })
     write_json(deps.run_dir / ais.ACCURACY_PATH, {**receipt, "accuracy_pct": 10})
     resolved = {"aisbench_args": {"perf": {"input_len": 128, "output_len": 32, "num_prompts": 48, "batch_size": 4}}}
-    context = make_context("report.baseline_summary", {"resolved": resolved, "baseline_protocol": ais.PROTOCOL})
+    context = make_context("report.baseline_summary", {"resolved": resolved})
     result = report.baseline_summary(context, deps)
     assert result.ok, result.error
     summary = json.loads((deps.run_dir / "baseline/baseline.json").read_text(encoding="utf-8"))
@@ -1571,8 +1579,8 @@ def test_baseline_summary_writes_the_declared_goal_section(tmp_path):
         },
     }
     deps = make_deps(tmp_path)
-    write_json(
-        deps.run_dir / "baseline" / "e2e" / "perf_summary.json",
+    write_aisbench_baseline(
+        deps,
         {"throughput_median": 100.0},
     )
     declared = {"goal_throughput_pct": 8.0, "ttft_limit_ms": 2500.0}
@@ -1592,8 +1600,8 @@ def test_baseline_summary_writes_the_declared_goal_section(tmp_path):
     # 未声明＝空段（键常驻，读侧「空＝未声明」）
     (tmp_path / "bare").mkdir()
     deps2 = make_deps(tmp_path / "bare")
-    write_json(
-        deps2.run_dir / "baseline" / "e2e" / "perf_summary.json",
+    write_aisbench_baseline(
+        deps2,
         {"throughput_median": 100.0},
     )
     result2 = report.baseline_summary(
@@ -1632,8 +1640,8 @@ def test_baseline_summary_plumbs_latency_and_notes(tmp_path):
 
     # 新面汇总：延迟聚合＋带＋注记全在场 → 全数落档
     deps = make_deps(tmp_path)
-    write_json(
-        deps.run_dir / "baseline" / "e2e" / "perf_summary.json",
+    write_aisbench_baseline(
+        deps,
         {
             "throughput_median": 100.0,
             "latency": {"ttft": 311.3, "tpot": 16.9, "itl": 13.9},
@@ -1659,8 +1667,8 @@ def test_baseline_summary_plumbs_latency_and_notes(tmp_path):
     # 旧面汇总（只有吞吐）→ 五键全 null（位常在，值可缺）
     (tmp_path / "legacy").mkdir()
     deps2 = make_deps(tmp_path / "legacy")
-    write_json(
-        deps2.run_dir / "baseline" / "e2e" / "perf_summary.json",
+    write_aisbench_baseline(
+        deps2,
         {"throughput_median": 100.0},
     )
     result2 = report.baseline_summary(

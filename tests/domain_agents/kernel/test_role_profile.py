@@ -54,7 +54,7 @@ class KernelRoleTextTests(unittest.TestCase):
         for name in ("hotspot-op-attribution", "ascend-op-rebuild", "vllm-operator-e2e-test",
                       "operator-accuracy-suite-generator", "operator-performance-suite-generator",
                       "vllm-model-service", "aisbench-agent", "deploy-eval-v2", "eval_only",
-                      "aisbench-subagent/v1", "eval_only/perf", "--candidate-resolved",
+                      "eval_only/perf", "--candidate-resolved",
                       "aisbench/perf/top_input.json", "aisbench-model-benchmark",
                       "profile-agent", "op-mfu-profiler", "<workspace>/a", "control.sock",
                       "107", "软链接", "metric_stage", "shared_prefix_ratio"):

@@ -56,14 +56,8 @@ REPORT_SKILL = "tuning-evidence-report"
 def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """组装基线摘要。
 
-    入：``context.task.params`` 支持 ``resolved``（已解析配置，缺省时从
-    ``baseline/resolved.json`` 读取）与 ``golden_consistency``（底座一致率，
-    skill 线分数口径；由规划层自底座互比任务的 ``baseline_floor`` 指标经
-    /100 边界换算取值，单份/无 golden 时为退化值 1.0——非实测）。
-    出：成功时产物为 ``baseline/baseline.json``，含吞吐中位数、度量口径锁定、
-    底座一致率、延迟中位聚合（TTFT/TPOT/ITL，刀② (f)）与 ``measured_at``（基线
-    测于何时，取环境快照的 captured_at——基线新鲜度门 ④ 的读时来源）；缺性能
-    汇总或口径参数不全时判失败。
+    从同一服务的 AISBench 性能与 GPQA 证据组装 ``baseline/baseline.json``，
+    保存吞吐、延迟、冻结口径及目标声明。
 
     该文件是后续所有轮次的参照：收益相对它计算，口径与它比对。故口径锁定必须在
     此刻完整落盘——事后无法复原当时用的是哪组基准参数。
@@ -109,7 +103,6 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     payload = {
         "throughput_median": throughput,
         "bench_lock": bench_lock,
-        "golden_baseline_consistency": params.get("golden_consistency"),
         "metric": "output_throughput",
         # run 级目标声明（``goal_throughput_pct`` 吞吐增量％／``ttft_limit_ms``／
         # ``tpot_limit_ms`` 延迟 SLO 上限）。声明面随基线读数同件落盘：brief
@@ -134,20 +127,20 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "measured_at": _env_captured_at(baseline_dir),
     }
 
-    if params.get("baseline_protocol") == "aisbench-subagent/v1":
-        gpqa = _read_json_dict(baseline_dir / "e2e/accuracy/gpqa.json")
-        if (not gpqa or gpqa.get("baseline_protocol") != params["baseline_protocol"]
-                or perf.get("baseline_protocol") != params["baseline_protocol"]
-                or perf.get("service_session") != gpqa.get("service_session")):
-            return failed("性能和 GPQA 证据必须来自同一原始服务；请核对评测证据和服务会话后重建基线",
-                          ERROR_CONTRACT)
-        stage = perf.get("metric_stage")
-        if stage not in ("stable", "total"):
-            return failed("AISBench 基线缺少有效的性能统计口径", ERROR_CONTRACT)
-        payload.update(baseline_protocol=params["baseline_protocol"], metric_stage=stage,
-                       gpqa=gpqa, perf_evidence_refs=perf["evidence_refs"],
-                       comparison_threshold_pct=2.0)
-        payload.pop("golden_baseline_consistency", None)
+    from tuner.executors.aisbench_baseline import PROTOCOL
+
+    gpqa = _read_json_dict(baseline_dir / "e2e/accuracy/gpqa.json")
+    if (not gpqa or gpqa.get("baseline_protocol") != PROTOCOL
+            or perf.get("baseline_protocol") != PROTOCOL
+            or perf.get("service_session") != gpqa.get("service_session")):
+        return failed("性能和 GPQA 证据必须来自同一原始服务；请核对评测证据和服务会话后重建基线",
+                      ERROR_CONTRACT)
+    stage = perf.get("metric_stage")
+    if stage not in ("stable", "total"):
+        return failed("AISBench 基线缺少有效的性能统计口径，请核对原生证据后重建基线", ERROR_CONTRACT)
+    payload.update(baseline_protocol=PROTOCOL, metric_stage=stage,
+                   gpqa=gpqa, perf_evidence_refs=perf["evidence_refs"],
+                   comparison_threshold_pct=2.0)
     rel = "baseline/baseline.json"
     errors = schema.validate_baseline(payload, path=rel)
     if errors:

@@ -72,7 +72,7 @@ kernel 进程在工作区另写两份状态件：`kernel_exit.json`（每次尝�
 
 只切换已登记角色的开关，无需新增路由。交付须可复测：配置快照需保留可装载的完整配置；Kernel 有文件改动时须有匹配的运行时安装回执；OptiX PD 须有与已验证 winner 匹配的进程启动归档。缺失或变更的交付会产生具名失败。评测时限配置在 `e2e_config.yaml` 的 `aisbench` 段：`post_run_accuracy_timeout_seconds` 默认 `7200`，`post_run_performance_timeout_seconds` 默认 `1800`，均受 run 剩余预算约束。
 
-新 run 的原始服务基线使用 AISBench，先测一次性能，再测一次全量 GPQA-Diamond。设置 `aisbench.gpqa_dataset_dir` 为 tester 可读且包含 `gpqa_diamond.csv` 的目录；编排器、AISBench 和被测模型服务须在同一 Docker 容器内，tester 固定走本地。`eval_only` 工单使用当前环境的 `machine_id`，无需配置 SSH 入口或容器 ID。性能结果未通过证据校验时停在基线。
+原始服务基线使用 AISBench。已有旧版基线的 run 使用创建它的版本恢复。新建 run 时，先测一次性能，再测一次全量 GPQA-Diamond。设置 `aisbench.gpqa_dataset_dir` 为 tester 可读且包含 `gpqa_diamond.csv` 的目录；编排器、AISBench 和被测模型服务须在同一 Docker 容器内，tester 固定走本地。`eval_only` 工单使用当前环境的 `machine_id`，无需配置 SSH 入口或容器 ID。性能结果未通过证据校验时停在基线。
 
 `aisbench.performance_metric_stage` 默认 `stable`。如果目标环境有 `SUMMARY_TIMING_MISMATCH`，联调时可将它设为 `total` 后新建 run。编排层会用 `steady_state=false` 重新派发原始基线和候选后置性能，仍校验原生报告、请求覆盖与统计口径。已有 run 不切换口径，`stable` 和 `total` 不混算收益。该选项不改域 agent 内部自测的 `bench_spec.json`。
 

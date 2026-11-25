@@ -35,7 +35,6 @@ from test_coordinator import (
     RESOLVED,
     FakeScripts,
     FakeService,
-    aisbench_behaviors,
     make_coordinator,
     make_plan_context,
 )
@@ -65,12 +64,11 @@ BASELINE_DONE = {
     "service_healthy": True,
     "serve_pid_present": True,
     "baseline_present": True,
-    "baseline_perf_rounds": 3,
+    "completed_kinds": ["baseline.aisbench_perf", "baseline.aisbench_gpqa"],
     "baseline_schema_ok": True,
     "baseline_has_bench_lock": True,
-    "baseline_golden_consistency": 0.97,
     "service_lease_registered": True,
-    "baseline_golden_present": True,
+    "verified_gpqa_baseline": True,
 }
 
 
@@ -101,27 +99,29 @@ def test_baseline_passes_when_everything_ready():
 
 def test_baseline_blocks_once_work_done_but_gate_fails():
     """基线摘要已组装（工作已结束）而门禁未过时才判阻塞，并列出未过项。"""
-    decision = decide_next_phase({**BASELINE_DONE, "baseline_golden_present": False})
+    decision = decide_next_phase({**BASELINE_DONE, "verified_gpqa_baseline": False})
     assert decision is not None
     assert decision.target == pm.BLOCKED
     assert "BL-2" in decision.detail
 
 
-def test_baseline_runs_perf_rounds_after_service_start(tmp_path):
-    """服务起好后循环须继续派 golden 与 perf，而非在该 tick 终止阶段。
+def _stub_baseline_measurements(coordinator):
+    from tuner.executors import aisbench_baseline as ais
+    from tuner.executors.base import succeeded
+    from tuner.state.artifacts import atomic_write_json
 
-    从 INIT 正常驱动，使 resolved.json 等前置产物如实生成——这正是真机的路径。
-    """
-    coordinator = make_coordinator(tmp_path, scripts=FakeScripts(aisbench_behaviors()))
-    try:
-        for _ in range(12):
-            if coordinator.tick().stop_reason:
-                break
-        kinds = [row["kind"] for row in coordinator.store.tasks_by_state("succeeded")]
-        assert "service.start" in kinds, f"服务应已启动，实际：{kinds}"
-        assert "bench.perf" in kinds, f"perf 应被派发，实际：{kinds}"
-    finally:
-        coordinator.close()
+    session = {"id": "original"}
+
+    def measure(rel, metrics):
+        atomic_write_json(coordinator.run_dir / rel, {
+            **metrics, "baseline_protocol": ais.PROTOCOL, "service_session": session,
+        })
+        return succeeded()
+
+    coordinator.dispatcher.registry.register(ais.PERF, lambda _: measure(ais.PERF_PATH, {
+        "throughput_median": 180, "metric_stage": "stable", "evidence_refs": [],
+    }))
+    coordinator.dispatcher.registry.register(ais.GPQA, lambda _: measure(ais.ACCURACY_PATH, {"accuracy_pct": 20}))
 
 
 # ------------------------------------------------- 缺陷二：服务登记与 PID 命名空间
@@ -195,18 +195,18 @@ def test_pid_namespace_reports_inode_on_linux():
 
 def test_aisbench_check_is_consumed_by_a_gate():
     """AISBench 检查结果须被门禁消费，否则该步形同虚设、永不被派发。"""
-    assert decide_next_phase({**PREFLIGHT_BASE, "dataset_present": True}) is None, (
+    assert decide_next_phase({**PREFLIGHT_BASE, "gpqa_dataset_present": True}) is None, (
         "检查未做完时须停留，不得放行"
     )
 
     blocked = decide_next_phase(
-        {**PREFLIGHT_BASE, "dataset_present": True, "aisbench_env_ok": False}
+        {**PREFLIGHT_BASE, "gpqa_dataset_present": True, "aisbench_env_ok": False}
     )
     assert blocked is not None and blocked.target == pm.BLOCKED
     assert "PF-7" in blocked.detail
 
     passed = decide_next_phase(
-        {**PREFLIGHT_BASE, "dataset_present": True, "aisbench_env_ok": True}
+        {**PREFLIGHT_BASE, "gpqa_dataset_present": True, "aisbench_env_ok": True}
     )
     assert passed is not None and passed.target == pm.BASELINE
 
@@ -234,11 +234,11 @@ def test_aisbench_result_merges_into_shared_report(tmp_path):
 def test_missing_dataset_blocks_at_preflight_not_baseline():
     """缺 golden 数据集在预检即拦住，不让流程跑完数分钟的服务启动才失败。"""
     decision = decide_next_phase(
-        {**PREFLIGHT_BASE, "aisbench_env_ok": True, "dataset_present": False}
+        {**PREFLIGHT_BASE, "aisbench_env_ok": True, "gpqa_dataset_present": False}
     )
     assert decision is not None
     assert decision.blocked_reason == "BLOCKED_MISSING_INPUT"
-    assert "PF-8" in decision.detail and "--dataset" in decision.detail
+    assert "PF-8" in decision.detail and "aisbench.gpqa_dataset_dir" in decision.detail
 
 
 def test_preflight_check_judges_dataset_by_file_existence(tmp_path):
@@ -310,49 +310,20 @@ def test_empty_tools_list_disables_tool_check(tmp_path):
 
 
 def test_baseline_completes_and_advances_directly_to_kernel(tmp_path):
-    """基线阶段整段跑完后迁往采集阶段。
-
-    修复前此路径不可达：服务起好的那个 tick 阶段即被判死。本用例锁定完整序列
-    （起服务 → golden×3 → 快照 → 五轮 perf → 汇总 → 底座互比 → 摘要）与随后的
-    迁移。golden 三轮是判读端底座法的输入（关联项 3）：清单逐轮落
-    golden.r{N}.json 互不覆盖，采满后派底座互比（仅建底座），下沿喂基线摘要的
-    golden_baseline_consistency。
-    """
-    coordinator = make_coordinator(
-        tmp_path, scripts=FakeScripts(aisbench_behaviors()), params={"ramp_up_sec": 0}
-    )
+    coordinator = make_coordinator(tmp_path)
+    _stub_baseline_measurements(coordinator)
     try:
         for _ in range(20):
-            if coordinator.machine.phase == pm.DOMAIN_KERNEL:
-                break
-            if coordinator.tick().stop_reason:
+            if coordinator.machine.phase == pm.DOMAIN_KERNEL or coordinator.tick().stop_reason:
                 break
         transitions = [(h["from"], h["to"]) for h in coordinator.machine.state.history]
-        assert (pm.BASELINE, pm.DOMAIN_KERNEL) in transitions, f"实际迁移：{transitions}"
-
+        assert (pm.BASELINE, pm.DOMAIN_KERNEL) in transitions
         kinds = [row["kind"] for row in coordinator.store.tasks_by_state("succeeded")]
-        for expected in (
-            "service.start",
-            "bench.golden",
-            "bench.aggregate",
-            "report.golden_compare",
-            "report.baseline_summary",
-        ):
-            assert expected in kinds, f"{expected} 应已执行，实际：{kinds}"
-        assert kinds.count("bench.perf") == 5, "perf 须跑满五轮（刀② b：弃 warmup 后四轮入统计）"
-        assert kinds.count("bench.golden") == 3, "golden 须采满三轮（底座法输入）"
-
-        summary = json.loads(
-            (coordinator.run_dir / "baseline" / "baseline.json").read_text(
-                encoding="utf-8"
-            )
-        )
-        assert summary["throughput_median"] > 0
-        assert summary["bench_lock"], "度量口径须在基线阶段完整锁定"
-        # 底座一致率全链真跑：假件落真形态逐对明细（全 100.0）→ 执行器聚合下沿
-        # 100.0 → 规划层 /100 边界换算 → 1.0（skill 线分数口径满分）——不再是
-        # 无产出方的空转缺省
-        assert summary["golden_baseline_consistency"] == 1.0
+        assert kinds.count("baseline.aisbench_perf") == kinds.count("baseline.aisbench_gpqa") == 1
+        assert not {"bench.perf", "bench.golden", "bench.aggregate", "report.golden_compare"} & set(kinds)
+        summary = json.loads((coordinator.run_dir / "baseline/baseline.json").read_text(encoding="utf-8"))
+        assert summary["throughput_median"] == 180 and summary["gpqa"]["accuracy_pct"] == 20
+        assert summary["bench_lock"] and "golden_baseline_consistency" not in summary
     finally:
         coordinator.close()
 
@@ -746,7 +717,7 @@ def test_preflight_does_not_require_local_profile_parser():
         "phase": pm.PREFLIGHT, "resolved_present": True, "resolved_has_serve_command": True,
         "preflight_checked": True, "aisbench_env_ok": True, "model_path_exists": True,
         "tools_available": True, "resolved_npu_devices": "0", "port_available": True,
-        "dataset_present": True, "versions_snapshot_present": True,
+        "gpqa_dataset_present": True, "versions_snapshot_present": True,
         "torch_npu_available": False, "profiler_enabled": False})
     assert decision.target == pm.BASELINE
     assert "PF-6" not in decision.gate_results and "PF-9" not in decision.gate_results
@@ -902,7 +873,7 @@ def test_baseline_does_not_replan_when_service_alive(tmp_path):
     )
     planned = [t.kind for t in handlers.plan_tasks(context)]
     context.store.close()
-    assert planned == ["bench.golden"]
+    assert planned == ["env.snapshot"]
 
 
 def test_baseline_stops_replanning_after_repeated_starts(tmp_path):
