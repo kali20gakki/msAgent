@@ -65,11 +65,16 @@ print(json.dumps({'root':str(root),'files':{n:sha(p) for n,p in paths.items()},'
 
 
 def _plan(context):
-    from domain_agents.common.model_service.plan import validate_plan, resources
+    from domain_agents.common.model_service.plan import from_resolved, resources, validate_plan
     config = read_json(Path(context.brief['baseline_reference']['launch']['recipe_ref']))
-    plan = validate_plan(config['deployment'])
+    grant = context.brief['resource_grant']
+    if config.get('deployment') is None:
+        plan = from_resolved(config, host=grant['nodes'][0]['host'],
+                             workspace=str(context.scratch / 'model-service'), lease_seconds=grant['lease_window_s'])
+    else:
+        plan = validate_plan(config['deployment'])
     nodes, _ = resources(plan)
-    if nodes != context.brief['resource_grant']['nodes']:
+    if nodes != grant['nodes']:
         raise ContractError('runtime install deployment differs from granted nodes/cards')
     used = {s['node'] for s in plan['services'] if s['role'] != 'router'}
     targets = [n for n in plan['nodes'] if n['id'] in used]
