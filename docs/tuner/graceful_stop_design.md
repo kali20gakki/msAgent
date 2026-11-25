@@ -135,6 +135,16 @@ def run(self, *, max_ticks=1000, deadline=None) -> RunOutcome:
 
 接线三处：`cli.py:909`（`tuner stop` 死 holder 分支）、`cli.py:931`（活 holder 分支）、`cli.py:1213`（`tuner follow` 的 Ctrl+C 转发之后）。活 holder 分支下，编排器自己已经在信号处理里收过一轮队，CLI 侧的调用是幂等复核（应对 SIGKILL 截断或 Windows 无温和信号的情况）。
 
+### 人工硬停不占发车预算
+
+「一个域轮最多发 2 次车」的预算（`MAX_DOMAIN_SPAWN_ATTEMPTS`）是为「同一失败模式反复烧 agent 会话」设计的故障护栏。人工停＋人工续跑是所有者的操作，不是失败模式——不占这个预算：
+
+- **来源标记**：收队动过手会留证据——kernel 工作区写退出报告时带 `stop_source`；非 kernel 域动手终止前落 `stopped-by.json`（source/reap_mark/ts）。都按本次发车的 `reap_mark`/`attempt_id` 锚定，重试换号后旧证据自然失配。
+- **判定的取数面**（三源合一）：`collect` 的失败指标带 `stopped_by_human`（collect 执行完的形态）；编排器死在 collect 执行中途时（stop 的信号常落在它 60 秒的有界等待里，该行由 resume 校准裸标、无指标），`_domain_freeze` 退读盘上证据。
+- **预算退款**：`_retry_or_fail` 按「发车数 − 人工死退款」计预算——发车号照常单调递增（行过滤/归档依赖），人工死在重试迁移时落退款账（`human_stopped_deaths`）；当笔人工死直通重试（兜住退款落账前的时序）。**真实失败仍共享既有的 2 次上限**——豁免的只有人工来源的死亡。
+- **同死因不判人工类**：`kernel_human_required` 对带 `stop_source` 的死亡直接豁免——两次 stop 的退出报告逐键一致是必然的，拿它叫人等于让人解释自己按的停机键。
+- **熔断账豁免**：`_repeated_failures` 过滤带 `stopped_by_human` 的失败行——反复手动停不被 L4 当成「同一种失败烧三次」。
+
 ## 7. 停机序列的时间预算
 
 四段收口与 `terminate_run`（`process.py:210`：SIGTERM → 轮询 `grace_seconds` → SIGKILL）窗口的关系：
