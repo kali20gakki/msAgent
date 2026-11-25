@@ -258,3 +258,235 @@ def test_stop_grace_default_covers_shutdown_budget():
     parser = create_legacy_parser()
     args = parser.parse_args(["tuner", "stop", "/tmp/r"])
     assert args.grace == 40.0
+
+# ---------------------------------------------------------------- 人工停不占预算
+# （停机收队统一化的补充面：stop_source/stopped-by.json 来源标记让
+#   人工硬停的死亡不占发车预算、不进熔断账——所有者操作不受故障护栏配给。）
+
+
+def test_kernel_human_required_exempt_for_human_stops(tmp_path):
+    """带 stop_source 的退出报告不判人工类：死因是人的动作，不是 agent 的
+    失败模式——两次 stop 的报告逐键一样，「同死因复现」对它必然成立。"""
+    from tuner.executors.domain import kernel_human_required
+
+    report = {
+        "reason": "interrupted",
+        "message": "kernel stopped by tuner stop",
+        "stop_source": "tuner stop",
+        "exit_code": None,
+        "signal": None,
+    }
+    assert (
+        kernel_human_required(
+            report, workspace=tmp_path, spawn_attempt=2, error_class=""
+        )
+        == ""
+    )
+    # 双向对照：同形报告去掉 stop_source、归档件在场时仍按同死因判人工类
+    (tmp_path / "kernel-exit-attempt-1.json").write_text(
+        json.dumps({k: v for k, v in report.items() if k != "stop_source"}),
+        encoding="utf-8",
+    )
+    assert (
+        kernel_human_required(
+            {k: v for k, v in report.items() if k != "stop_source"},
+            workspace=tmp_path,
+            spawn_attempt=2,
+            error_class="",
+        )
+        != ""
+    )
+
+
+def test_retry_gate_refunds_human_stops():
+    """预算门按「发车数 − 人工死退款」计：纯人工序列永不顶格；真实失败
+    仍共享 MAX_DOMAIN_SPAWN_ATTEMPTS；当笔人工死直通（退款在迁移应用面
+    才落账，这里兜住时序）；老状态无退款键＝与旧面行为一致。"""
+    from tuner.phases.domain_machine import (
+        DOMAIN_SPAWN,
+        DomainReason,
+        _retry_or_fail,
+    )
+
+    d = _retry_or_fail({"spawn_attempts": 4, "human_stopped_deaths": 3})
+    assert d.reason == DomainReason.RESULT_REJECTED_RETRY
+    assert d.target == DOMAIN_SPAWN
+    assert d.detail["human_stopped_deaths"] == 3
+
+    d = _retry_or_fail({"spawn_attempts": 2, "human_stopped_deaths": 0})
+    assert d.reason == DomainReason.ROUND_FAILED
+
+    d = _retry_or_fail(
+        {
+            "spawn_attempts": 3,
+            "human_stopped_deaths": 1,
+            "death_stopped_by_human": "tuner stop",
+        }
+    )
+    assert d.reason == DomainReason.RESULT_REJECTED_RETRY
+
+    d = _retry_or_fail({"spawn_attempts": 1})
+    assert d.reason == DomainReason.RESULT_REJECTED_RETRY
+
+
+def test_mutate_domain_state_refunds_only_human_stops(tmp_path):
+    """RESULT_REJECTED_RETRY 的迁移应用面：发车号照常递增（行过滤/归档
+    依赖单调），人工死额外落退款账；真实失败只递增发车号。"""
+    from types import SimpleNamespace
+
+    from tuner.phases import domain_machine as dm
+
+    coordinator = make_coordinator(tmp_path)
+    try:
+        decision = SimpleNamespace(
+            reason=dm.DomainReason.RESULT_REJECTED_RETRY, target=dm.DOMAIN_SPAWN
+        )
+        state = {"slot": "kernel", "spawn_attempts": 2}
+        coordinator._mutate_domain_state(  # noqa: SLF001
+            state, decision, 2, {"death_stopped_by_human": "tuner stop"}, {}
+        )
+        assert state["spawn_attempts"] == 3
+        assert state["human_stopped_deaths"] == 1
+
+        state2 = {"slot": "kernel", "spawn_attempts": 1}
+        coordinator._mutate_domain_state(state2, decision, 2, {}, {})  # noqa: SLF001
+        assert state2["spawn_attempts"] == 2
+        assert "human_stopped_deaths" not in state2
+    finally:
+        coordinator.close()
+
+
+def test_repeated_failures_ignores_human_stopped_rows(tmp_path):
+    """L4 熔断账豁免：人工停产生的失败行（metrics 带 stopped_by_human）
+    不计数——三次手动停不该被当成「同一种失败烧三次」熔断。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        store = coordinator.store
+        store.create_run(model="demo")
+        seq = 0
+        for stopped in (True, True, False):
+            seq += 1
+            task_id = f"r002-domain.collect-{seq:04d}"
+            store.insert_task(
+                {
+                    "task_id": task_id,
+                    "kind": "domain.collect",
+                    "phase": "DOMAIN_KERNEL",
+                    "round_no": 2,
+                    "state": "queued",
+                    "idempotency_key": task_id,
+                }
+            )
+            store.update_task(task_id, state="failed")
+            if stopped:
+                store.record_task_metrics(
+                    task_id, {"stopped_by_human": "tuner stop"}
+                )
+        assert coordinator._repeated_failures(  # noqa: SLF001
+            "DOMAIN_KERNEL", 2, "domain.collect"
+        ) == 1
+    finally:
+        coordinator.close()
+
+
+def test_stop_domain_attempts_writes_human_stop_marker(tmp_path):
+    """收队动手前落来源标记（reap_mark 锚定）：collect 据此豁免预算/熔断；
+    重试换号后旧标记靠 reap_mark 失配自然失效。"""
+    from tuner.executors.domain import read_stop_marker
+
+    run_dir = tmp_path / "tuner-demo"
+    workspace = run_dir / "domains" / "serving" / "c0-r1"
+    child, started = _spawn_child(workspace, "marker-mark", matching=True)
+    try:
+        _write_spawn_record(
+            workspace, child.pid, "marker-mark", started_epoch=started
+        )
+        reports = stop_domain_attempts(run_dir, source="单测标记")
+        assert [r["state"] for r in reports] == ["terminated"]
+        marker = json.loads(
+            (workspace / "stopped-by.json").read_text(encoding="utf-8")
+        )
+        assert marker["source"] == "单测标记"
+        assert marker["reap_mark"] == "marker-mark"
+        # 读取面双向：reap_mark 对上＝读出；对不上（旧尝试的标记）＝None
+        assert read_stop_marker(workspace, {"reap_mark": "marker-mark"}) == marker
+        assert read_stop_marker(workspace, {"reap_mark": "other-mark"}) is None
+        assert read_stop_marker(tmp_path / "no-such-workspace", {}) is None
+    finally:
+        _terminate(child)
+
+
+def test_collect_reports_human_stop_from_marker(tmp_path, monkeypatch):
+    """非 kernel 域的无卷退出分支消费标记：对上 reap_mark 时 metrics 带
+    stopped_by_human（豁免依据）；对不上时不带（不冒充）。"""
+    from test_domain_spawn_collect import (
+        _collect,
+        _spawn_for_collect,
+        _spawned_workspace,
+    )
+    from tuner.executors.domain import read_spawn_record
+
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    record = read_spawn_record(workspace) or {}
+    reap_mark = str(record.get("reap_mark"))
+
+    # 标记对上：metrics 带 stopped_by_human
+    (workspace / "stopped-by.json").write_text(
+        json.dumps({"source": "tuner stop", "reap_mark": reap_mark, "ts": 1.0}),
+        encoding="utf-8",
+    )
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert result.status == "failed"
+    assert result.metrics["stopped_by_human"] == "tuner stop"
+
+    # 标记对不上（旧尝试的 reap_mark）：不冒充人工来源
+    (workspace / "stopped-by.json").write_text(
+        json.dumps({"source": "tuner stop", "reap_mark": "stale-mark", "ts": 1.0}),
+        encoding="utf-8",
+    )
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert result.status == "failed"
+    assert "stopped_by_human" not in result.metrics
+
+
+def test_freeze_exposes_death_provenance(tmp_path):
+    """freeze 暴露退款账（state）与当笔死因来源（最新失败 collect 行的
+    stopped_by_human 指标）——判定面与迁移应用面共用的两个键。"""
+    from tuner.phases.domain_machine import freeze_domain_inputs
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir(parents=True)
+    state_dir = run_dir / "state"
+    state_dir.mkdir()
+    (state_dir / "domain-r2.json").write_text(
+        json.dumps(
+            {
+                "domain_state": "DOMAIN_COLLECT",
+                "slot": "kernel",
+                "spawn_attempts": 3,
+                "human_stopped_deaths": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rows = [
+        {
+            "kind": "domain.collect",
+            "state": "failed",
+            "params": {"spawn_attempt": 3},
+            "metrics": {"stopped_by_human": "stop_signal"},
+        }
+    ]
+    inputs = freeze_domain_inputs(
+        run_dir, phase="DOMAIN_KERNEL", round_no=2, task_rows=rows
+    )
+    assert inputs["human_stopped_deaths"] == 2
+    assert inputs["death_stopped_by_human"] == "stop_signal"
+
+    # 无失败行时：退款账照读（state 单源），来源键缺席（豁免不冒充）
+    inputs = freeze_domain_inputs(
+        run_dir, phase="DOMAIN_KERNEL", round_no=2, task_rows=[]
+    )
+    assert inputs["human_stopped_deaths"] == 2
+    assert "death_stopped_by_human" not in inputs

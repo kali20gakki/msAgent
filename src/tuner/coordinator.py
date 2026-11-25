@@ -693,6 +693,14 @@ class Coordinator:
             and int(row.get("round_no") or 0) == round_no
             and row.get("kind") == kind
         ]
+        # 人工硬停产生的失败不进熔断账：死因是人的动作（任务 metrics 带
+        # stopped_by_human——停机收队路径的来源标记），不是环境/量具的
+        # 失败模式——反复手动停不该被 L4 当成「同一种失败烧三次」熔断
+        rows = [
+            row
+            for row in rows
+            if not self.store.task_metric(row["task_id"], "stopped_by_human")
+        ]
         stale = self._unblock_stale_ids()
         if stale:
             rows = [row for row in rows if row.get("task_id") not in stale]
@@ -1307,6 +1315,13 @@ class Coordinator:
                 payload["result_absorbed"] = absorbed
         elif reason == dm.DomainReason.RESULT_REJECTED_RETRY:
             state["spawn_attempts"] = max(1, int(state.get("spawn_attempts") or 1)) + 1
+            if inputs.get("death_stopped_by_human"):
+                # 人工硬停的死亡退款：发车号照常递增（行过滤/归档依赖单调），
+                # 但不占 MAX 预算——人工停＋续跑是所有者操作，真实失败仍
+                # 共享既有的发车上限（_retry_or_fail 按差额计预算）
+                state["human_stopped_deaths"] = (
+                    int(state.get("human_stopped_deaths") or 0) + 1
+                )
 
     def _absorb_domain_result(
         self, state: dict[str, Any], round_no: int, inputs: dict[str, Any]

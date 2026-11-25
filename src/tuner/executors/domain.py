@@ -149,6 +149,9 @@ BRIEF_FILE_NAME = "handoff_brief.json"
 SPAWN_FILE_NAME = "spawn.json"
 STDOUT_LOG_NAME = "spawn.stdout.log"
 STDERR_LOG_NAME = "spawn.stderr.log"
+# 人工硬停的来源标记（停机收队路径所写，collect 的无卷退出分支读它豁免
+# 发车预算与熔断账——与 kernel 侧退出报告的 stop_source 同一条语义）
+STOP_MARKER_NAME = "stopped-by.json"
 
 # run 目录占位符（注册件 argv 模板可选携带）：需要 run 级坐标的插件
 # （如 kernel agent 的 --run-root）由此拿到 run 根；不带则零行为差异
@@ -404,6 +407,26 @@ def reap_by_mark(mark: str) -> list[int]:
         if _reap_kill(pid):
             reaped.append(pid)
     return reaped
+
+
+def read_stop_marker(workspace: Path, record: dict[str, Any]) -> dict[str, Any] | None:
+    """读人工硬停的来源标记；无标记或对不上本次发车的 ``reap_mark``＝None。
+
+    标记由停机收队路径写（:func:`tuner.kernel_stop.stop_domain_attempts`），
+    只在自己动手终止主 pid 前落盘。旧尝试的标记靠 ``reap_mark`` 失配
+    自然失效——重试换号后上一次的标记不会冒充本次的死因。
+    """
+    try:
+        marker = json.loads(
+            (workspace / STOP_MARKER_NAME).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return None
+    if not isinstance(marker, dict):
+        return None
+    if marker.get("reap_mark") != record.get("reap_mark"):
+        return None
+    return marker
 
 
 def read_spawn_record(workspace: Path) -> dict[str, Any] | None:
@@ -1098,8 +1121,17 @@ def kernel_human_required(
     瞬时网关信号（:data:`ERROR_GATEWAY_TRANSIENT`）一律不判人工类：那条有
     自己的退避重试面（``PlanContext.gateway_backoff_remaining_s``），同一
     网关抖动连着两次也该等退避而不是叫人。
+
+    **人工硬停的死亡不判人工类**：退出报告带 ``stop_source``（停机收队
+    路径所写——``tuner stop``/信号收口/follow Ctrl+C）时死因是人的动作，
+    不是 agent 的失败模式——「同死因复现」对它必然成立（两次 stop 的
+    报告逐键一样），拿它叫人等于让人给自己解释自己按的停机键。人工停＋
+    续跑是所有者的操作，发车预算与人工类判定都豁免（预算退款见
+    :func:`domain_machine._retry_or_fail`）。
     """
     if error_class == ERROR_GATEWAY_TRANSIENT:
+        return ""
+    if report.get("stop_source"):
         return ""
     unfixable = _KERNEL_UNFIXABLE_REASONS.get(str(report.get("reason") or ""))
     if unfixable:
@@ -1295,6 +1327,8 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 metrics={"kernel_exit": report, "exit_without_result": not result_path.is_file(),
                          "pid": pid, "reaped_pids": reap_by_mark(str(record["reap_mark"])),
                          "stdout_tail": _tail(Path(str(record["stdout_log"]))), "stderr_tail": stderr_tail,
+                         **({"stopped_by_human": report["stop_source"]}
+                            if report.get("stop_source") else {}),
                          **({"human_required": human_required} if human_required else {})},
             )
     if result_path.is_file() and (not supervised or not alive):
@@ -1309,6 +1343,9 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if not alive:
         # 无卷退出：REAP 照做（死主进程也可能留着 daemonize 的子孙）
         reaped = reap_by_mark(str(record.get("reap_mark") or ""))
+        # 人工来源核对：停机收队动过手会留标记（reap_mark 对得上才算）——
+        # 这类死亡不占发车预算、不进熔断账（死因是人的动作，不是失败模式）
+        marker = read_stop_marker(workspace, record)
         cleanup_failure = _cleanup_model_services(brief, deps.run_dir)
         if cleanup_failure is not None:
             return cleanup_failure
@@ -1323,6 +1360,7 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                 "exit_without_result": True,
                 "pid": pid,
                 "reaped_pids": reaped,
+                **({"stopped_by_human": marker["source"]} if marker else {}),
                 "stdout_tail": _tail(Path(str(record.get("stdout_log") or ""))),
                 "stderr_tail": stderr_tail,
             },

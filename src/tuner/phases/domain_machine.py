@@ -425,22 +425,34 @@ def decide_next_domain_state(inputs: dict[str, Any]) -> DomainDecision | None:
 
 
 def _retry_or_fail(inputs: dict[str, Any]) -> DomainDecision:
-    """验账拒/无卷退出/租约到期的重试裁决（进程纪律内一次）。"""
+    """验账拒/无卷退出/租约到期的重试裁决（进程纪律内一次）。
+
+    **人工硬停的死亡不占预算**（所有者操作不受故障护栏配给）：
+    ``spawn_attempts`` 照常单调递增（行过滤/归档依赖它），但按
+    ``human_stopped_deaths`` 退款——真实失败共享的仍是
+    ``MAX_DOMAIN_SPAWN_ATTEMPTS`` 次发车；当笔死亡是人工来源时直通重试
+    （退款在迁移应用面才落账，这里兜住「上一次人工死还没退款」的时序）。
+    """
     attempts = int(inputs.get("spawn_attempts") or 0)
-    if attempts < MAX_DOMAIN_SPAWN_ATTEMPTS:
+    human_stops = int(inputs.get("human_stopped_deaths") or 0)
+    detail = {"spawn_attempts": attempts, "human_stopped_deaths": human_stops}
+    if (
+        attempts - human_stops < MAX_DOMAIN_SPAWN_ATTEMPTS
+        or inputs.get("death_stopped_by_human")
+    ):
         return _decision(
             DOMAIN_SPAWN,
             DomainReason.RESULT_REJECTED_RETRY,
             inputs,
             gates={"retry_budget": True},
-            detail={"spawn_attempts": attempts},
+            detail=detail,
         )
     return _decision(
         DOMAIN_CONTROL,
         DomainReason.ROUND_FAILED,
         inputs,
         gates={"retry_budget": False},
-        detail={"spawn_attempts": attempts},
+        detail=detail,
     )
 
 
@@ -797,6 +809,10 @@ def freeze_domain_inputs(
         "slot": state.get("slot"),
         "macro_cycle": int(state.get("macro_cycle") or 0),
         "spawn_attempts": int(state.get("spawn_attempts") or 0),
+        # 人工硬停死亡的退款账（迁移应用面在 RESULT_REJECTED_RETRY 递增）：
+        # 发车预算按「spawn_attempts − human_stopped_deaths」计——人工停不
+        # 占预算，真实失败仍共享 MAX_DOMAIN_SPAWN_ATTEMPTS 次发车
+        "human_stopped_deaths": int(state.get("human_stopped_deaths") or 0),
         "result_status": state.get("result_status"),
         "status_detail": state.get("status_detail"),
         "round_outcome": state.get("round_outcome"),
@@ -812,6 +828,12 @@ def freeze_domain_inputs(
     )
     inputs["collect_outcome"] = _collect_outcome_of(collect_row)
     inputs["spawn_outcome"] = _spawn_outcome_of(spawn_row)
+    # 当前尝试的死因是否人工来源（最新一笔 collect 失败行的 stopped_by_human
+    # 指标——kernel 走退出报告 stop_source、其他域走 stopped-by.json 标记）
+    if collect_row is not None and not _task_succeeded(collect_row):
+        stopped_by = _metrics_of(collect_row).get("stopped_by_human")
+        if stopped_by:
+            inputs["death_stopped_by_human"] = str(stopped_by)
     if collect_row is not None and _task_succeeded(collect_row):
         metrics = _metrics_of(collect_row)
         # proposals＝装载过的好提案支数（坏支在 metrics.proposals_rejected 记

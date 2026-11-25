@@ -9,6 +9,7 @@ kernel 工作区走 exit-protocol 的账面（observe_exit/报告改写），非
 from __future__ import annotations
 
 import errno
+import json
 import os
 import signal
 import sys
@@ -20,8 +21,8 @@ from domain_agents.kernel.context import KernelContext, digest
 from domain_agents.kernel.contracts import ContractError, atomic_json, read_json
 from domain_agents.kernel.lifecycle import REPORT_NAME, KernelBusy, exclusive_lock, observe_exit
 from tuner.executors.domain import (
-    BRIEF_FILE_NAME, ENV_REAP_MARK, SPAWN_FILE_NAME, _final_kill_spawned, _proc_environ,
-    _reap_candidate_pids, _taskkill_tree, _terminate_spawned,
+    BRIEF_FILE_NAME, ENV_REAP_MARK, SPAWN_FILE_NAME, STOP_MARKER_NAME, _final_kill_spawned,
+    _proc_environ, _reap_candidate_pids, _taskkill_tree, _terminate_spawned,
     read_spawn_record, reap_by_mark,
 )
 from tuner.state.reconcile import _pid_alive
@@ -242,6 +243,22 @@ def stop_domain_attempts(run_dir: Path, *, source: str, grace: float = 5.0) -> l
         }
         alive = isinstance(pid, int) and pid > 0 and _pid_alive(pid)
         if alive and _owned(workspace, pid, mark, record):
+            # 动手前先落人工来源标记（best-effort）：collect 的无卷退出分支
+            # 读它豁免发车预算与熔断账——写不进只是豁免失效（收队照常走）
+            try:
+                (workspace / STOP_MARKER_NAME).write_text(
+                    json.dumps(
+                        {
+                            "source": source,
+                            "reap_mark": mark,
+                            "pid": pid,
+                            "ts": time.time(),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
             try:
                 _terminate_spawned(pid)
                 deadline = time.monotonic() + max(0.0, grace)
