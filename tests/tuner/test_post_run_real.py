@@ -49,6 +49,36 @@ def test_config_snapshot_applies_candidate_without_mutating_recipe(tmp_path):
         target.load(tmp_path, tmp_path / "verify" / "work", frozen, 6000)
 
 
+def test_post_run_checks_installed_kernel_fingerprints(tmp_path, monkeypatch):
+    from domain_agents.kernel import runtime_install
+    from domain_agents.kernel.context import digest
+    from domain_agents.kernel.contracts import ContractError
+
+    context = SimpleNamespace(brief={}, evidence=tmp_path)
+    result = {"status": "completed"}
+    files = {"vllm_ascend/op.py": "a" * 64}
+    proposal = {"change": {"files": [{"path": f"carrier/{name}", "sha256": sha}
+                                     for name, sha in files.items()]}}
+    installed = {"root": "/runtime/vllm_ascend", "files": files, "backup": "/receipt"}
+    atomic_write_json(tmp_path / "workflow/runtime-install.json", {
+        "brief_sha256": digest(context.brief), "result_sha256": digest(result),
+        "proposal_sha256": digest(proposal), "state": "installed", "nodes": {"model": installed},
+    })
+    observation = dict(installed)
+
+    def capture(_, node, request):
+        assert node["id"] == "model"
+        assert request == {"action": "capture", "files": files, "backup": "/receipt"}
+        return observation
+
+    monkeypatch.setattr(runtime_install, "_plan", lambda _: [{"id": "model"}])
+    monkeypatch.setattr(runtime_install, "_rpc", capture)
+    target._verify_installed_delivery(context, result, proposal)
+    observation["files"] = {"vllm_ascend/op.py": "b" * 64}
+    with pytest.raises(ContractError, match="installed candidate fingerprint changed"):
+        target._verify_installed_delivery(context, result, proposal)
+
+
 class FakeDeployment:
     starts = stops = 0
     active = None

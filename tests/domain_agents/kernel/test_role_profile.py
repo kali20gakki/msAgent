@@ -17,10 +17,9 @@ TUNER_SKILLS = {
     "tuning-evidence-report", "operator-accuracy-suite-generator",
     "tuner-workflow-controller",
     "operator-performance-suite-generator", "glue-waste-elimination", "triton-pattern-cards",
-    "vllm-model-service",
+    "vllm-model-service", "aisbench-model-benchmark",
 }
-# kernel 自身不直接装载 aisbench 技能：整网性能与精度委托 aisbench-agent
-# 原生子代理（只派 eval_only）；部署/释放走 vllm-model-service。
+# 新协议的整网性能委托 aisbench-agent；旧量具和 profiling 供载仍有原技能。
 AISBENCH_SKILLS = set()
 # 整网 profiling 委托 profile-agent 原生子代理（E 相位）；kernel 角色自身
 # 的技能面不再携带整网分析栈，profiler 组只留流程内仍点名的 op-mfu-profiler。
@@ -55,18 +54,12 @@ class KernelRoleTextTests(unittest.TestCase):
         for name in ("hotspot-op-attribution", "ascend-op-rebuild", "vllm-operator-e2e-test",
                       "operator-accuracy-suite-generator", "operator-performance-suite-generator",
                       "vllm-model-service", "aisbench-agent", "deploy-eval-v2", "eval_only",
-                      "baseline/anchor.json", "eval_only/perf", "--candidate-resolved",
-                      "profile-agent", "op-mfu-profiler",
-                      # 真机 115（11-24）：socket 路径超长、软链接被拒、稳态口径恒 MISMATCH、
-                      # 前缀键强制 metrics 分支、GPQA 长输出超时——派单规则必须写在提示词里。
-                      "<workspace>/a", "control.sock", "107", "软链接", "steady_state=false",
-                      "shared_prefix_ratio"):
+                      "aisbench-subagent/v1", "eval_only/perf", "--candidate-resolved",
+                      "aisbench/perf/top_input.json", "aisbench-model-benchmark",
+                      "profile-agent", "op-mfu-profiler", "<workspace>/a", "control.sock",
+                      "107", "软链接", "metric_stage", "shared_prefix_ratio"):
             self.assertIn(name, prompt)
-        # 证据区深层目录作 allowed_root 会让 socket 超过 107 字节（真机 143 字节崩溃）。
-        self.assertNotIn("workflow/aisbench/work", prompt)
-        # 旧测量链与「整网精度未测」叙事随子代理接入退役；deploy-eval-v2 的部署链路
-        # （启动环境覆盖、argv 迁移拆分）本次不接入，提示词不再教它。
-        for name in ("model-profiling-analysis", "aisbench-model-benchmark", "run-aisbench-evaluation",
+        for name in ("model-profiling-analysis", "baseline/anchor.json", "anchor_sha256",
                      "accuracy_max_drop_pp", "accuracy_max_truncated_pct", "GPQA-Diamond",
                      "launch_overrides", "env_prepend", "deployment-migration.md"):
             self.assertNotIn(name, prompt)

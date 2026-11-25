@@ -9,7 +9,7 @@ from .context import contained, digest
 from .contracts import ContractError, finite_number, read_json
 
 
-def _recipe(context):
+def load_config(context):
     ref = context.brief["baseline_reference"]["launch"]["recipe_ref"]
     path = Path(ref)
     path = path.resolve() if path.is_absolute() else contained(context.run_root, path)
@@ -22,17 +22,10 @@ def _recipe(context):
     raw = resolved.get(section, {}) if section else {}
     if not isinstance(raw, dict):
         raise ContractError("kernel must be an object")
-    return path, resolved, section, raw
-
-
-def load_config(context):
-    path, resolved, section, raw = _recipe(context)
     options = {"goal_throughput_pct": None, "max_rounds": None,
                "no_gain_rounds": None, "no_gain_pct": context.brief["baseline_reference"]["noise_band_pct"],
                "cann_auto_clone": False}
     options.update(raw)
-    for key in ("accuracy_max_drop_pp", "accuracy_max_truncated_pct"):
-        options.pop(key, None)
     if context.brief["process"].get("round_budget") is not None and any(
             options[k] is not None for k in ("max_rounds", "no_gain_rounds")):
         raise ContractError("round_budget conflicts with kernel.max_rounds/no_gain_rounds")
@@ -46,8 +39,8 @@ def load_config(context):
             finite_number(value, f"kernel.{key}")
             if value < 0 or (key == "goal_throughput_pct" and value == 0):
                 raise ContractError(f"kernel.{key} must be {'positive' if key.startswith('goal') else 'nonnegative'}")
-        elif key != "goal_throughput_pct":
-            raise ContractError(f"kernel.{key} cannot be null")
+        elif key == "no_gain_pct":
+            raise ContractError("kernel.no_gain_pct cannot be null")
     if type(options["cann_auto_clone"]) is not bool:
         raise ContractError("kernel.cann_auto_clone must be boolean")
     brief = copy.deepcopy(context.brief)

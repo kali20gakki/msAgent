@@ -5,7 +5,7 @@ import copy
 import hashlib
 import json
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from domain_agents.common.model_service.plan import fingerprint, from_resolved, validate_plan
 
@@ -241,6 +241,36 @@ def _pd_plan(root, sources, base, proposal):
     return payloads
 
 
+def _verify_installed_delivery(context, result, proposal):
+    """Read-only counterpart of install_best; never writes the promoted runtime."""
+    from domain_agents.kernel.context import digest
+    from domain_agents.kernel.contracts import ContractError, read_json
+    from domain_agents.kernel import runtime_install
+
+    receipt = read_json(context.evidence / 'workflow/runtime-install.json')
+    expected = {'brief_sha256': digest(context.brief), 'result_sha256': digest(result),
+                'proposal_sha256': digest(proposal), 'state': 'installed'}
+    if any(receipt.get(k) != v for k, v in expected.items()):
+        raise ContractError('verification requires a matching runtime installation receipt')
+    files = {}
+    for entry in proposal['change']['files']:
+        parts = PurePosixPath(entry['path']).parts
+        if 'vllm_ascend' not in parts:
+            raise ContractError('verification requires an explicit vllm_ascend file path')
+        name = runtime_install._name('/'.join(parts[parts.index('vllm_ascend'):]))
+        if name in files:
+            raise ContractError('duplicate runtime install destination')
+        files[name] = entry['sha256']
+    targets = runtime_install._plan(context)
+    if set(receipt['nodes']) != {n['id'] for n in targets}:
+        raise ContractError('installation receipt does not cover the deployment')
+    for node in targets:
+        saved = receipt['nodes'][node['id']]
+        observed = runtime_install._rpc(context, node, {'action': 'capture', 'files': files, 'backup': saved['backup']})
+        if observed['root'] != saved['root'] or observed['files'] != files or saved['files'] != files:
+            raise ContractError('installed candidate fingerprint changed')
+
+
 def load(root, workspace, target, lease_seconds):
     for ref, digest in target["files"].items():
         if sha(bound_path(root, ref)) != digest:
@@ -263,10 +293,9 @@ def load(root, workspace, target, lease_seconds):
                     or proposal["change"]["env"] != brief["baseline_reference"]["effective_config"]["env"]):
                 raise ValueError("Installed file delivery cannot change its frozen launch environment")
             from domain_agents.kernel.context import KernelContext
-            from domain_agents.kernel.runtime_install import verify_installed_delivery
 
             context = KernelContext.from_brief(brief, root)
-            verify_installed_delivery(context, result, proposal)
+            _verify_installed_delivery(context, result, proposal)
     elif proposal["kind"] == "pd_parameter_delta":
         payloads = _pd_plan(root, target["pd"], plan, proposal)
     else:

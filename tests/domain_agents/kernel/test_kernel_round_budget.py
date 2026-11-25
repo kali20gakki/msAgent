@@ -1,6 +1,5 @@
 """Recorded Kernel integration loops; no NPU or model API required."""
 
-import hashlib
 import json
 import tempfile
 from pathlib import Path
@@ -40,14 +39,6 @@ def create_kernel(root, *, read_only=(), initialize=True):
     directory = context.evidence / "workflow"
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "profile.log").write_text("profile data")
-    anchor_dir = directory / "baseline"
-    anchor_dir.mkdir()
-    evidence = ["workflow/baseline/report.json"]
-    atomic_json(anchor_dir / "report.json", {"accuracy": 60, "throughput_qps": 100})
-    atomic_json(anchor_dir / "anchor.json", {
-        "schema_version": 1, "metrics": {"throughput_qps": 100}, "evidence": evidence,
-        "accuracy": {"value": 60, "num_samples": 198, "max_out_len": 3072,
-                     "truncated_samples": 0, "validity": "VERIFIED", "evidence": evidence}})
     ledger = {"schema_version": 1, "implementation": "v0",
               "coverage": [{"host": "localhost", "cards": [0], "status": "profiled", "evidence": ["workflow/profile.log"]}],
               "candidates": [{"id": name, "status": "pending", "reason": "profiled hotspot",
@@ -60,7 +51,7 @@ def create_kernel(root, *, read_only=(), initialize=True):
     return context
 
 
-def complete(context, candidate, metric=110, *, local=False, rejected=False, accuracy_rejected=False):
+def complete(context, candidate, metric=110, *, local=False, rejected=False):
     directory = context.evidence / "workflow"
     entry = start_operator(context, candidate)
     history = json.loads((directory / "model-history.json").read_text())
@@ -68,15 +59,9 @@ def complete(context, candidate, metric=110, *, local=False, rejected=False, acc
     if not local:
         n = len(history) + 1
         numbers = [n]
-        anchor_sha256 = hashlib.sha256((directory / "baseline/anchor.json").read_bytes()).hexdigest()
-        evidence = f"workflow/{candidate}-accuracy.json"
-        accuracy = {"value": 40 if accuracy_rejected else 60, "num_samples": 198,
-                    "max_out_len": 3072, "truncated_samples": 0, "validity": "VERIFIED"}
-        atomic_json(context.evidence / evidence, accuracy)
         history.append({"round": n, "metrics": {} if rejected else {"throughput_qps": metric},
                         "precision_pass": not rejected, "service_stable": True,
-                        "comparable": True, "load_verified": True, "anchor_sha256": anchor_sha256,
-                        "accuracy": {**accuracy, "evidence": [evidence]}})
+                        "comparable": True, "load_verified": True})
     atomic_json(directory / "model-history.json", history)
     if not local:
         preview = evaluate_model_loop(context)
@@ -128,44 +113,6 @@ def test_local_failure_not_a_round_and_correctness_rejection_can_count(kernel):
     complete(kernel, "B", rejected=True)
     assert state(kernel)["completed_rounds"] == 1
     assert state(kernel)["attempts_started"] == 2
-
-
-def test_round_adoption_ignores_legacy_model_accuracy(kernel):
-    complete(kernel, "A", 150, accuracy_rejected=True)
-    verdict = evaluate_model_loop(kernel)
-    assert verdict["best_round"] == 1
-    assert verdict["directive"] == "keep"
-    assert verify_usage(kernel.brief, kernel.run_root)["completed_rounds"] == 1
-
-
-def test_committed_legacy_rollback_does_not_become_incumbent(kernel, monkeypatch):
-    from domain_agents.kernel import model_loop
-
-    original = model_loop._model_verdict
-
-    def old_verdict(context, history, *args):
-        # Reproduce a previously verified, faster candidate rejected by the GPQA gate.
-        observed = [dict(r, precision_pass=False) if r.get("accuracy", {}).get("value") == 40
-                    else r for r in history]
-        return original(context, observed, *args)
-
-    with monkeypatch.context() as legacy:
-        legacy.setattr(model_loop, "_model_verdict", old_verdict)
-        from domain_agents.kernel import round_budget
-        original_publish = round_budget.publish_attempt
-
-        def publish_without_policy(context, account):
-            for attempt in account["attempts"]:
-                attempt.pop("adoption_policy", None)
-            original_publish(context, account)
-
-        legacy.setattr(round_budget, "publish_attempt", publish_without_policy)
-        complete(kernel, "B", 110, accuracy_rejected=True)
-    assert verify_usage(kernel.brief, kernel.run_root)["completed_rounds"] == 1
-    assert evaluate_model_loop(kernel)["best_round"] == 0
-    complete(kernel, "A", 105, accuracy_rejected=True)
-    assert evaluate_model_loop(kernel)["best_round"] == 2
-    assert verify_usage(kernel.brief, kernel.run_root)["completed_rounds"] == 2
 
 
 def test_duplicate_finish_is_idempotent_and_same_hotspot_cannot_repeat(kernel):

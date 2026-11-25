@@ -2,7 +2,6 @@
 
 import asyncio
 import contextlib
-import hashlib
 import io
 import runpy
 import sys
@@ -43,28 +42,8 @@ class ModelLoopTests(unittest.TestCase):
                        "candidates": [{"id": "H1", "status": "pending", "reason": "small expected gain"}]}
         self.directory.mkdir(parents=True)
         (self.directory / "profile.md").write_text("actual profiling evidence", encoding="utf-8")
-        self.write_anchor()
         self.history = []
         self.save()
-
-    def write_anchor(self, metrics=None, accuracy=60.0, validity="VERIFIED", noise=None, samples=198,
-                     max_out_len=3072, truncated=0):
-        """D 段自测锚：aisbench-agent 同量具测得的 original 性能与 GPQA 准确率。"""
-        (self.directory / "baseline").mkdir(exist_ok=True)
-        (self.directory / "baseline/perf-report.json").write_text('{"perf": "raw"}', encoding="utf-8")
-        (self.directory / "baseline/acc-report.json").write_text('{"accuracy": "raw"}', encoding="utf-8")
-        anchor = {"schema_version": 1, "tool": "deploy-eval-v2",
-                  "metrics": metrics or {"throughput_qps": 100},
-                  "accuracy": {"value": accuracy, "num_samples": samples, "max_out_len": max_out_len,
-                               "truncated_samples": truncated, "validity": validity,
-                               "evidence": ["workflow/baseline/acc-report.json"]},
-                  "evidence": ["workflow/baseline/perf-report.json"]}
-        if noise is not None:
-            anchor["noise_band_pct"] = noise
-        atomic_json(self.directory / "baseline/anchor.json", anchor)
-
-    def anchor_sha256(self):
-        return hashlib.sha256((self.directory / "baseline/anchor.json").read_bytes()).hexdigest()
 
     def save(self):
         atomic_json(self.directory / "candidates.json", self.ledger)
@@ -78,16 +57,10 @@ class ModelLoopTests(unittest.TestCase):
         return {"id": candidate_id, "status": "tested", "reason": "measured no gain",
                 "evidence": [f"workflow/{candidate_id}.json"]}
 
-    def record(self, metric=100, accuracy=60.0, validity="VERIFIED", samples=198, max_out_len=3072, truncated=0):
-        number = len(self.history) + 1
-        (self.directory / f"acc-{number}.json").write_text('{"accuracy": "raw"}', encoding="utf-8")
-        self.history.append({"round": number, "metrics": {"throughput_qps": metric},
+    def record(self, metric=100):
+        self.history.append({"round": len(self.history) + 1, "metrics": {"throughput_qps": metric},
                              "precision_pass": True, "service_stable": True,
                              "comparable": True, "load_verified": True,
-                             "anchor_sha256": self.anchor_sha256(),
-                             "accuracy": {"value": accuracy, "num_samples": samples, "max_out_len": max_out_len,
-                                          "truncated_samples": truncated, "validity": validity,
-                                          "evidence": [f"workflow/acc-{number}.json"]},
                              # Regression: claimed zero and budget true must not be trusted.
                              "candidates_remaining": 0, "budget_exhausted": True})
 
@@ -274,86 +247,6 @@ class ModelLoopTests(unittest.TestCase):
         atomic_json(path, {"kernel": {}, "tuning": {}})
         with self.assertRaisesRegex(ContractError, "cannot coexist"):
             load_config(self.context)
-
-    def test_network_accuracy_is_optional_but_operator_precision_still_gates(self):
-        self.record(103, accuracy=0, validity="UNVERIFIED", truncated=198)
-        self.history[0].pop("accuracy")
-        self.save()
-        verdict = evaluate_model_loop(self.context)
-        self.assertEqual(verdict["directive"], "keep")
-        self.assertNotIn("accuracy_gate", verdict)
-        self.history[0]["precision_pass"] = False
-        self.save()
-        self.assertEqual(evaluate_model_loop(self.context)["directive"], "rollback")
-
-    def test_model_measurements_require_a_verified_anchor(self):
-        self.record(103)
-        self.save()
-        (self.directory / "baseline/anchor.json").unlink()
-        with self.assertRaisesRegex(ContractError, "anchor"):
-            evaluate_model_loop(self.context)
-        self.write_anchor(validity="UNVERIFIED")
-        self.history[0]["anchor_sha256"] = self.anchor_sha256()
-        self.save()
-        self.assertNotIn("accuracy_gate", evaluate_model_loop(self.context))
-        self.write_anchor(metrics={"request_throughput": 3.2})
-        with self.assertRaisesRegex(ContractError, "judge metric"):
-            evaluate_model_loop(self.context)
-        # history 为空（F 段首次登记候选）时尚无测量，不要求锚。
-        (self.directory / "baseline/anchor.json").unlink()
-        self.history = []
-        self.save()
-        self.assertEqual(evaluate_model_loop(self.context)["action"], "continue")
-
-    def test_anchor_replaces_spine_baseline_and_rescales_judge(self):
-        # 自测锚 200（脊柱基线 100、judge 105）：目标等比换算为 210，收益相对锚计算。
-        self.write_anchor(metrics={"throughput_qps": 200}, noise=2)
-        self.record(206)
-        self.save()
-        verdict = evaluate_model_loop(self.context)
-        self.assertEqual(verdict["action"], "continue")
-        self.assertEqual(verdict["directive"], "keep")
-        self.assertAlmostEqual(verdict["cumulative_gain_pct"], 3.0)
-        effective = read_json(self.directory / "effective-kernel-config.json")
-        self.assertAlmostEqual(effective["judge"]["value"], 210)
-        self.assertEqual(self.context.brief["baseline_reference"]["metrics"]["throughput_qps"], 100)
-        # 锚噪声 2 大于 brief 噪声 1：1.5% 的增益落在噪声内，只能暂留。
-        self.history[0]["metrics"]["throughput_qps"] = 203
-        self.save()
-        self.assertEqual(evaluate_model_loop(self.context)["directive"], "tentative")
-        self.history[0]["metrics"]["throughput_qps"] = 211
-        self.save()
-        self.assertEqual(evaluate_model_loop(self.context)["stop_reason"], "goal_reached")
-        validate_model_stop(self.context, self.output())
-
-    def test_changed_anchor_invalidates_stop_but_legacy_accuracy_evidence_does_not(self):
-        self.record(106)
-        self.save()
-        self.assertEqual(evaluate_model_loop(self.context)["stop_reason"], "goal_reached")
-        validate_model_stop(self.context, self.output())
-        (self.directory / "acc-1.json").write_text('{"accuracy": "edited"}', encoding="utf-8")
-        validate_model_stop(self.context, self.output())
-        # 就地重建锚：既有记录绑定的是旧锚，判定与交卷核验都拒绝（不止于 receipt 过期）。
-        self.write_anchor(accuracy=61.0)
-        with self.assertRaisesRegex(ContractError, "anchor_sha256"):
-            validate_model_stop(self.context, self.output())
-        with self.assertRaisesRegex(ContractError, "anchor_sha256"):
-            evaluate_model_loop(self.context)
-
-    def test_history_records_are_bound_to_the_anchor_they_were_measured_against(self):
-        self.record(106)
-        self.save()
-        self.assertEqual(evaluate_model_loop(self.context)["stop_reason"], "goal_reached")
-        for value in (None, "0" * 64):
-            with self.subTest(anchor_sha256=value):
-                self.history[0]["anchor_sha256"] = value
-                self.save()
-                with self.assertRaisesRegex(ContractError, "frozen"):
-                    evaluate_model_loop(self.context)
-        # 未过算子/集成精度的轮也属于该锚下的历史，同样绑定。
-        self.history[0].update(anchor_sha256=self.anchor_sha256(), precision_pass=False)
-        self.save()
-        self.assertEqual(evaluate_model_loop(self.context)["directive"], "rollback")
 
     def test_bad_kernel_config_is_rejected(self):
         for options in ({"max_rounds": True}, {"no_gain_rounds": 0}, {"cann_auto_clone": "false"},

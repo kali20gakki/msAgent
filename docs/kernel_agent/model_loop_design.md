@@ -65,25 +65,12 @@
 允许的 outcome：`gain`、`no_gain`、`precision_failed`、`execution_failed`。
 测试失败允许换热点，不要求为精度失败的候选运行整网性能。
 
-## 性能自测锚（aisbench-agent / deploy-eval-v2）
+## 整网性能测量
 
-模型部署/释放经 vllm-model-service；Kernel 仅委托 aisbench-agent 执行 `eval_only/perf`。
-Kernel 的 `total` 性能口径与编排层的 `stable` 基线不同，因此
-D 段必须写 `workflow/baseline/anchor.json`，判定器以它替换 brief 的基线：
-
-```json
-{"schema_version": 1, "tool": "deploy-eval-v2",
- "metrics": {"throughput_qps": 812.4, "ttft_ms": 95.1, "tpot_ms": 18.2},
- "noise_band_pct": 1.4,
- "evidence": ["workflow/aisbench/dispatch/001-eval-perf/report.json"]}
-```
-
-- `metrics` 必须含 judge 指标与全部 no_regression 轴；judge 目标按 `锚/脊柱基线`
-  等比换算（`goal_throughput_pct` 覆盖同样换算）；噪声取 brief 与锚的较大值。
-- 有任何模型测量（history 非空）时性能锚必须存在。
-- 锚一经有模型测量即冻结：每条 history 记录带 `anchor_sha256`（锚文件字节的
-  sha256），与现锚不符即拒绝判定——就地重建锚会让旧读数静默换基线比较。
-- `precision_pass` 仍取自算子全集精度和回灌集成验证。整网 GPQA-Diamond 由编排层在原始服务上建立基线；历史整网精度证据保留，不进入 Kernel 的当前判定。
+编排层使用 `aisbench-subagent/v1` 基线时，Kernel 通过 aisbench-agent 执行 `eval_only/perf`，
+沿用基线工单的负载和统计段。旧基线继续用原有 AISBench 脚本。候选指标写入现有 history，
+`workflow-evaluate` 继续使用 brief 的基线及目标。算子全集精度和回灌集成验证仍决定
+`precision_pass`，整网 GPQA-Diamond 由编排层测量。
 
 ## 执行顺序
 

@@ -202,29 +202,3 @@ def install_best(context, result, *, rpc=None):
         atomic_json(path, receipt)
         raise ContractError(f'runtime promotion failed; inspect {path}: {exc}; rollback={errors}') from exc
     return receipt
-
-
-def verify_installed_delivery(context, result, proposal):
-    """Read-only counterpart of install_best; never writes the promoted runtime."""
-    receipt = read_json(context.evidence / 'workflow/runtime-install.json')
-    expected = {'brief_sha256': digest(context.brief), 'result_sha256': digest(result),
-                'proposal_sha256': digest(proposal), 'state': 'installed'}
-    if any(receipt.get(k) != v for k, v in expected.items()):
-        raise ContractError('verification requires a matching runtime installation receipt')
-    files = {}
-    for entry in proposal['change']['files']:
-        parts = PurePosixPath(entry['path']).parts
-        if 'vllm_ascend' not in parts:
-            raise ContractError('verification requires an explicit vllm_ascend file path')
-        name = _name('/'.join(parts[parts.index('vllm_ascend'):]))
-        if name in files:
-            raise ContractError('duplicate runtime install destination')
-        files[name] = entry['sha256']
-    targets = _plan(context)
-    if set(receipt['nodes']) != {n['id'] for n in targets}:
-        raise ContractError('installation receipt does not cover the deployment')
-    for node in targets:
-        saved = receipt['nodes'][node['id']]
-        observed = _rpc(context, node, {'action': 'capture', 'files': files, 'backup': saved['backup']})
-        if observed['root'] != saved['root'] or observed['files'] != files or saved['files'] != files:
-            raise ContractError('installed candidate fingerprint changed')

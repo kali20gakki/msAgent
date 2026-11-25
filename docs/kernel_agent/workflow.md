@@ -4,7 +4,7 @@
 
 ## 模型与算子两层循环
 
-模型准备与测量预检 → vllm-model-service 部署 → aisbench-agent 测量建立 original 性能与 GPQA-Diamond 精度自测锚 → profile-agent 采集分析 → 选择热点 → 算子基线、Bound、修改、精度与性能迭代 → 回灌和集成验证 → 模型性能与精度复验 → 保留或回退。继续时在当前调用内重新画像并选择下一热点。单算子停止不代表模型循环完成。
+模型准备与测量预检 → vllm-model-service 部署 → 核对 original/model_best 性能基线 → profile-agent 采集分析 → 选择热点 → 算子基线、Bound、修改、精度与性能迭代 → 回灌和集成验证 → 模型性能复验 → 保留或回退。继续时在当前调用内重新画像并选择下一热点。单算子停止不代表模型循环完成。
 
 模型区分 original、model_best、candidate，算子区分 baseline、op_best、candidate。保留后累计修改；失败只撤销本轮变化，恢复上一 model_best 的源码和载体并复验。交付包含全部已保留修改，不能只交最后一次 diff。Kernel 在 Q 只复验整网性能；算子全集精度和回灌集成验证仍须留证。编排层在原始服务上建立全量 GPQA-Diamond 精度基线。
 
@@ -15,7 +15,7 @@
 | 技能或模块 | 职责 |
 |---|---|
 | vllm-model-service / common.model_service | 完整 recipe 的本地、SSH、Docker 起停；依赖图、租期、健康、冒烟与故障补偿 |
-| aisbench-agent 子代理 | 经 deploy-eval-v2 `eval_only` 测量整网性能与 GPQA-Diamond 精度（含截断统计）；Kernel 写派单信封与 top_input |
+| aisbench-agent 子代理 | Kernel 按 AISBench 基线工单口径派 `eval_only/perf`；编排层另测 GPQA-Diamond |
 | profile-agent 子代理 | 按自身任务协议采集、解析和分析；服务生命周期与模型循环由 Kernel 控制 |
 | hotspot-op-attribution | 热点能力映射、真实 shape、逐目标源码和加载链定位 |
 | ascend-op-rebuild / vllm-operator-e2e-test | 隔离编译、逐目标载体分发、生效与集成验证、恢复 |

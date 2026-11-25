@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
-import math
 import runpy
 from functools import lru_cache
 from pathlib import Path
@@ -21,8 +19,6 @@ CLOSED_STATUSES = {"tested", "out_of_scope", "unavailable_source"}
 OUTCOMES = {"gain", "no_gain", "precision_failed", "execution_failed"}
 EVALUATOR = (Path(__file__).resolve().parents[1] / "common/skills/tuner/"
              "tuner-workflow-controller/scripts/tuner_workflow_eval.py")
-# D 段自测锚（相对 evidence/workflow/）：aisbench-agent 同量具测得的 original 性能。
-ANCHOR = "baseline/anchor.json"
 
 
 def _directory(context):
@@ -123,95 +119,16 @@ def _inputs(context):
     return ledger, history, remaining, fingerprints
 
 
-def _number(value, field, *, positive=False):
-    if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
-            or value < 0 or (positive and value == 0)):
-        raise ContractError(f"model loop requires a {'positive' if positive else 'nonnegative'} finite {field}")
-    return float(value)
-
-
-def _anchor(context, fingerprints, required):
-    """D 段经 aisbench-agent（deploy-eval-v2）自测的 original 锚：性能指标。
-
-    deploy-eval-v2 的 perf 口径与脊柱基线不同（ignore_eos/seed 不可配），因此判定器的
-    original 不再取 brief 里脊柱测的基线，而取本角色同一量具的自测值。
-    """
-    path = _directory(context) / ANCHOR
-    if not path.exists():
-        if required:
-            raise ContractError(f"model measurements require the D-phase anchor workflow/{ANCHOR}")
-        return None
-    anchor = read_json(path)
-    sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
-    fingerprints[path.relative_to(context.evidence).as_posix()] = sha256
-    if anchor.get("schema_version") != 1:
-        raise ContractError("anchor schema_version must be 1")
-    metrics = anchor.get("metrics")
-    if not isinstance(metrics, dict) or not metrics:
-        raise ContractError("anchor requires measured metrics")
-    for key, value in metrics.items():
-        _number(value, f"anchor metric {key}", positive=True)
-    noise = anchor.get("noise_band_pct")
-    if noise is not None:
-        _number(noise, "anchor noise_band_pct")
-    _evidence(context, anchor.get("evidence"), fingerprints)
-    return {"metrics": metrics, "noise_band_pct": noise, "sha256": sha256}
-
-
-def _loop_config(context, history, fingerprints):
-    """冻结配置＋自测锚：判定器读到的 baseline/judge/noise 全部换成同量具口径。"""
-    config = load_config(context)
-    anchor = _anchor(context, fingerprints, required=bool(history))
-    if anchor is None:
-        return config, None
-    brief = copy.deepcopy(config["brief"])
-    reference = brief["baseline_reference"]
-    judge = dict(config["judge"])
-    metric = judge["metric"]
-    if metric not in anchor["metrics"]:
-        raise ContractError(f"anchor lacks the judge metric {metric}")
-    for axis in brief["objective"]["constraints"].get("no_regression_axes", []):
-        key = f"{axis}_ms" if axis in {"ttft", "tpot", "itl"} else axis
-        if key not in anchor["metrics"]:
-            raise ContractError(f"anchor lacks the no-regression axis {key}")
-    # 锚一经有模型测量即冻结：每条记录绑定其测量时的锚，就地重建锚会让旧读数
-    # 静默换基线比较（best_round/无提升计数随之漂移），因此拒绝判定。
-    for record in history:
-        if isinstance(record, dict) and record.get("anchor_sha256") != anchor["sha256"]:
-            raise ContractError(f"model-history round {record.get('round')} anchor_sha256 does not match "
-                                f"workflow/{ANCHOR}; the anchor is frozen once model measurements exist")
-    # 目标随锚等比换算：脊柱口径的绝对目标在新量具上按同一相对幅度生效。
-    spine = _number(reference["metrics"].get(metric), f"brief baseline {metric}", positive=True)
-    judge["value"] = judge["value"] * anchor["metrics"][metric] / spine
-    reference["metrics"] = dict(anchor["metrics"])
-    if anchor["noise_band_pct"] is not None:
-        reference["noise_band_pct"] = max(reference["noise_band_pct"], anchor["noise_band_pct"])
-    brief["measurement_protocol"]["judge"] = judge
-    return dict(config, brief=brief, judge=judge, anchor=anchor), anchor
-
-
 @lru_cache(maxsize=1)
 def _evaluator():
     return runpy.run_path(str(EVALUATOR))["evaluate"]
 
 
-def _model_verdict(context, history, remaining, budget_exhausted, config, fingerprints):
-    quota = context.brief["process"].get("round_budget")
-    if quota and history:
-        from .round_budget import legacy_rollbacks
-
-        rejected = legacy_rollbacks(context, history)
-        # A candidate rolled back before the upgrade cannot become the incumbent on replay.
-        history = [dict(record, precision_pass=False) if record["round"] in rejected else record
-                   for record in history]
-    return _evaluator()(config["brief"], history,
-                        policy={"continue_after_goal": True} if quota else None, checkpoint={
-                            "candidates_remaining": remaining, "budget_exhausted": budget_exhausted})
-
-
 def _verdict(context, history, remaining, budget_exhausted, config, fingerprints, *, allow_running=False):
     quota = context.brief["process"].get("round_budget")
-    verdict = _model_verdict(context, history, remaining, budget_exhausted, config, fingerprints)
+    verdict = _evaluator()(config["brief"], history,
+                           policy={"continue_after_goal": True} if quota else None, checkpoint={
+        "candidates_remaining": remaining, "budget_exhausted": budget_exhausted})
     path = _directory(context) / "operator-attempts.json"
     account = read_json(path) if path.exists() else {"attempts": []}
     attempts = account.get("attempts")
@@ -219,7 +136,7 @@ def _verdict(context, history, remaining, budget_exhausted, config, fingerprints
         raise ContractError("operator attempts must be an array")
     no_gain, assigned = 0, []
     options = config["options"]
-    threshold = max(options["no_gain_pct"], config["brief"]["baseline_reference"]["noise_band_pct"])
+    threshold = max(options["no_gain_pct"], context.brief["baseline_reference"]["noise_band_pct"])
     judge = config["judge"]
     best = config["brief"]["baseline_reference"]["metrics"][judge["metric"]]
     by_round = {r["round"]: r for r in history} if verdict["action"] != "blocked" else {}
@@ -400,7 +317,6 @@ def finish_operator(context, trial_ref, model_rounds):
     entry.update(state="completed", trial=trial_ref, model_rounds=model_rounds)
     if quota:
         from .round_budget import state, validate_completed, publish_attempt
-        entry["adoption_policy"] = "performance_v1"
         if validate_completed(context, entry, trial, history):
             entry["business_round_no"] = state(context)["completed_rounds"] + 1
         publish_attempt(context, account)
@@ -427,7 +343,7 @@ def evaluate_model_loop(context):
     atomic_json(registry_path, registry)
     remaining_s = context.remaining(allow_expired=True)
     budget = remaining_s <= RESERVE_SECONDS
-    config, _ = _loop_config(context, history, fingerprints)
+    config = load_config(context)
     verdict = _verdict(context, history, remaining, budget, config, fingerprints, allow_running=True)
     atomic_json(directory / "effective-kernel-config.json", {k: v for k, v in config.items() if k != "brief"})
     atomic_json(directory / "decision.json", verdict)
@@ -471,7 +387,7 @@ def validate_model_stop(context, result):
         if type(receipt.get("budget_exhausted")) is not bool:
             raise ContractError("model loop receipt requires a boolean budget state")
         ledger, history, remaining, fingerprints = _inputs(context)
-        config, _ = _loop_config(context, history, fingerprints)
+        config = load_config(context)
         verdict = _verdict(context, history, remaining, receipt.get("budget_exhausted") is True, config, fingerprints)
         expected = {"brief_sha256": digest(context.brief), "ledger_sha256": digest(ledger),
                     "history_sha256": digest(history), "evidence_sha256": fingerprints,

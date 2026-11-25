@@ -86,63 +86,6 @@ def operator_identity(candidate):
     return digest({k: v.strip().replace("\\", "/") for k, v in identity.items()})
 
 
-def legacy_rollbacks(context, history):
-    """Preserve pre-upgrade gate decisions for the immutable committed prefix only."""
-    from .checkpoints import _read
-
-    saved = _read(context)
-    if saved is None or not saved["round_budget"]["completed_rounds"]:
-        return set()
-    base = context.evidence / "workflow"
-    account_path = base / "operator-attempts.json"
-    history_path = base / "model-history.json"
-
-    def snapshot(path):
-        entry = saved["entries"].get(path.relative_to(context.workspace).as_posix(), {})
-        if "sha256" not in entry:
-            raise ContractError("missing committed model round evidence")
-        blob = context.workspace / ".kernel-checkpoints/objects" / entry["sha256"]
-        # verify_usage stages checkpoint files and has already checked their hashes.
-        data = (blob if blob.is_file() else path).read_bytes()
-        if hashlib.sha256(data).hexdigest() != entry["sha256"]:
-            raise ContractError("committed model round evidence changed")
-        return json.loads(data)
-
-    committed = snapshot(account_path)["attempts"]
-    legacy = [a for a in committed if a.get("business_round_no") is not None
-              and "adoption_policy" not in a]
-    if not legacy:
-        return set()
-    original = snapshot(history_path)
-    end = min(len(history), max(a["model_rounds"][-1] for a in legacy))
-    if original[:end] != history[:end]:
-        raise ContractError("committed legacy model measurements changed")
-    from .config import _recipe
-    from .model_loop import ANCHOR, _directory
-
-    # Replay only the old gate outcomes sealed in the committed prefix. A multi-
-    # measurement trial can roll its last measurement back to an earlier keep.
-    # Its final decision alone cannot reconstruct which earlier rounds it kept.
-    _, _, _, options = _recipe(context)
-    anchor = snapshot(_directory(context) / ANCHOR)["accuracy"]["value"]
-    max_drop = options.get("accuracy_max_drop_pp", 3.0)
-    max_truncated = options.get("accuracy_max_truncated_pct", 5.0)
-    rejected = set()
-    for attempt in legacy:
-        for number in attempt["model_rounds"]:
-            if number > end:
-                break
-            record = original[number - 1]
-            if record["precision_pass"] is not True:
-                continue
-            reading = record["accuracy"]
-            if (reading["validity"] != "VERIFIED"
-                    or anchor - reading["value"] > max_drop + 1e-9
-                    or reading["truncated_samples"] / reading["num_samples"] * 100 > max_truncated + 1e-9):
-                rejected.add(number)
-    return rejected
-
-
 def validate_completed(context, attempt, trial, history):
     """A local failed attempt is not a round; integration requires explicit evidence."""
     numbers = attempt["model_rounds"]
