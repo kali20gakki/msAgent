@@ -1189,12 +1189,35 @@ class Coordinator:
 
     def _domain_freeze(self, phase: str, round_no: int) -> dict[str, Any]:
         """出：域相位的判定输入（dm.freeze_domain_inputs 的协调器组装面）。"""
+        extras = self._domain_runtime_extras(phase, round_no)
+        # 人工硬停来源的盘面兜底：stop 的信号常落在 collect 执行中途（它是
+        # 60s 有界等待的长任务），该行由 reconciler 裸标 dead_holder、无
+        # metrics——collect 侧的指标面取不到。退读停机收队落盘的证据
+        # （kernel＝退出报告的 stop_source、非 kernel＝stopped-by.json），
+        # reap_mark/attempt_id 锚定本次发车：重发车换号后旧证据自然失配
+        if not extras.get("death_stopped_by_human"):
+            state = self._read_domain_state(round_no)
+            workspace = self._domain_workspace(state, round_no)
+            if workspace is not None:
+                from tuner.executors.domain import (
+                    read_spawn_record,
+                    read_stop_marker,
+                    stopped_by_human_source,
+                )
+
+                record = read_spawn_record(workspace) or {}
+                if record.get("reap_mark"):
+                    stopped_by = (read_stop_marker(workspace, record) or {}).get(
+                        "source"
+                    ) or stopped_by_human_source(workspace, record)
+                    if stopped_by:
+                        extras["death_stopped_by_human"] = stopped_by
         return dm.freeze_domain_inputs(
             self.run_dir,
             phase=phase,
             round_no=round_no,
             task_rows=self._domain_task_rows(round_no),
-            extra=self._domain_runtime_extras(phase, round_no),
+            extra=extras,
         )
 
     def _read_domain_state(self, round_no: int) -> dict[str, Any]:

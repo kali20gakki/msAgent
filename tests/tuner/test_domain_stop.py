@@ -522,3 +522,70 @@ def test_stopped_by_human_source_reads_written_report(tmp_path):
         encoding="utf-8",
     )
     assert stopped_by_human_source(tmp_path, {"reap_mark": "m1"}) is None
+
+
+def test_domain_freeze_disk_fallback_for_reconciled_rows(tmp_path):
+    """编排器死在 collect 执行中途（行被 reconciler 裸标、无 metrics）时，
+    人工来源退读盘上证据——停机收队落的标记/报告按本次发车锚定；换号后
+    旧证据失配不冒充。"""
+    from domain_agents.kernel.lifecycle import REPORT_NAME
+
+    coordinator = make_coordinator(tmp_path)
+    try:
+        run_dir = coordinator.run_dir
+        # kernel 工作区：spawn 记账＋停机收队落的退出报告（带 stop_source）
+        workspace = run_dir / "kernel" / "c0-r1"
+        workspace.mkdir(parents=True)
+        (workspace / "spawn.json").write_text(
+            json.dumps(
+                {
+                    "pid": 123,
+                    "reap_mark": "rm-current",
+                    "slot": "kernel",
+                    "spawn_attempt": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (workspace / REPORT_NAME).write_text(
+            json.dumps(
+                {
+                    "attempt_id": "rm-current",
+                    "state": "failed",
+                    "reason": "interrupted",
+                    "stop_source": "stop_signal",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (run_dir / "state").mkdir(exist_ok=True)
+        (run_dir / "state" / "domain-r2.json").write_text(
+            json.dumps(
+                {
+                    "domain_state": "DOMAIN_COLLECT",
+                    "slot": "kernel",
+                    "macro_cycle": 0,
+                    "spawn_attempts": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+        inputs = coordinator._domain_freeze("DOMAIN_KERNEL", 2)  # noqa: SLF001
+        assert inputs["death_stopped_by_human"] == "stop_signal"
+
+        # 换发车换号（reap_mark 变了）：旧证据失配，不冒充人工来源
+        (workspace / "spawn.json").write_text(
+            json.dumps(
+                {
+                    "pid": 456,
+                    "reap_mark": "rm-next",
+                    "slot": "kernel",
+                    "spawn_attempt": 2,
+                }
+            ),
+            encoding="utf-8",
+        )
+        inputs = coordinator._domain_freeze("DOMAIN_KERNEL", 2)  # noqa: SLF001
+        assert "death_stopped_by_human" not in inputs
+    finally:
+        coordinator.close()
