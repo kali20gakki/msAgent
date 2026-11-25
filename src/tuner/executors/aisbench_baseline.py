@@ -88,24 +88,20 @@ def _normalize(report, mode, task_id, delivery, service, params):
     accuracy = report["accuracy"]
     refs = [_evidence(delivery, ref) for ref in accuracy["evidence"]]
     stage = read(next(p for p in refs if p.name == "stage-result.json"))
-    truncation = read(next(p for p in refs if p.name == "truncation.json"))
     native = stage["accuracy"]
     if (stage.get("task_id") != task_id or stage.get("service_id") != service["service_id"]
             or stage.get("case_id") != accuracy.get("case_id") or stage.get("evaluation_type") != mode):
         raise ValueError("Native GPQA evidence does not match the dispatched case")
     if not any(p.name == "accuracy-evidence.json" for p in refs) or not any(p.suffix == ".jsonl" for p in refs):
         raise ValueError("Missing native GPQA evidence or predictions")
-    value, truncated = native["value"], truncation["truncated_samples"]
+    value = native["value"]
     if (stage.get("accuracy_validity") != "VERIFIED" or accuracy.get("validity") != "VERIFIED"
             or native.get("dataset") != "gpqa_diamond" or native.get("num_samples") != 198
             or native.get("unit") != "percent" or type(value) not in {float, int} or not 0 <= value <= 100
-            or stage.get("actual_load", {}).get("max_out_len") != params["max_out_len"]
-            or truncation.get("max_out_len") != params["max_out_len"]
-            or truncation.get("num_samples") != 198
-            or type(truncated) is not int or not 0 <= truncated <= 198):
-        raise ValueError("GPQA requires verified full-dataset results and valid truncation statistics")
+            or stage.get("actual_load", {}).get("max_out_len") != params["max_out_len"]):
+        raise ValueError("GPQA requires verified full-dataset results with the requested max_out_len")
     return {"dataset": "gpqa_diamond", "accuracy_pct": value, "num_samples": 198,
-            "truncated_samples": truncated, "max_out_len": params["max_out_len"]}
+            "max_out_len": params["max_out_len"]}
 
 
 def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec=None,

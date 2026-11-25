@@ -19,8 +19,7 @@ tools: Read, Glob, Grep, Bash, Write, Edit
   - `<pkg>/ascend_llm_cli/`：deploy-eval-v2 CLI 源码。router 的安装与前置一节里「与 `skills/` 平级的 `ascend_llm_cli`」即指此目录；`deploy-eval-v2 --version` 不可用时按该节在控制节点解释器上安装并复验，安装失败才停止报告。
   - `<pkg>/dispatch-kit/`：派单方工具，只读参考，用于理解派单方应给的最小充分集。
   - 性能归一化脚本：`<pkg>/../common/skills/tuner/aisbench-model-benchmark/scripts/parse_aisbench_result.py`。
-  - 精度截断统计脚本：`<pkg>/../common/skills/tuner/aisbench-model-benchmark/scripts/count_truncated_predictions.py`。
-  - 两个脚本只用于解析已产生的 AISBench 原生结果，**不得**用它们或同目录其他脚本发起负载。
+  - 归一化脚本只用于解析已产生的 AISBench 原生结果，**不得**用该脚本或同目录其他脚本发起负载。
 - 主 Agent 未给 `<pkg>` 时，用 `python -c "from importlib.resources import files; from pathlib import Path; print(Path(str(files('domain_agents.kernel'))).parent / 'aisbench')"` 自行定位并在报告中注明。
 
 ## 3. 派单信封 `aisbench-task.json`
@@ -65,7 +64,7 @@ tools: Read, Glob, Grep, Bash, Write, Edit
 
 - 只支持 GPQA-Diamond 全量 198 题 + `gpqa_gen_0_shot_str`。`evaluation.params` 里的 `max_out_len`、`timeout_seconds`、`concurrency` 由派单方给出时物化进 acc case，并标为用户显式值；未给时不要自行改动模板值，但在 `issues` 中注明使用了模板缺省值（`max_out_len=512`、`timeout_seconds=3600`）。长输出下 3600 秒会超时，超时后评测判 `operation.failed`，读数全部作废。
 - 准确率、样本数与有效性只转发评测器结果，不从预测文件重算：`value`、`num_samples`、`dataset` 等取自 `evaluation.completed` 的 `result_ref` 指向的 `stage-result.json` 的 `accuracy` 段（事件本身只带 `accuracy_validity`），`validity` 取事件的 `accuracy_validity`。日志或 summary 缺失时保持 `UNVERIFIED` 并保留原值。
-- **截断统计（必做）**：定位同目录 `benchmark/outputs/<时间戳>/predictions/` 下的预测 JSONL，用 tester 的解释器（含 transformers）运行 `python <截断统计脚本> --predictions <该文件> --tokenizer <tester.model_path> --max-out-len <case 的 max_out_len> --output <task_root>/agent-output/<case_id>/truncation.json`，把 `truncated_samples` 与 `max_out_len` 写进报告 `accuracy`。截断多不改变 `validity`（那是评测器的判断），但要在 `issues` 中写明截断占比；是否可用于门禁由派单方的 workflow-evaluate 判定。脚本运行失败时 `truncated_samples` 写 `null` 并在 `issues` 说明，派单方会拒收该读数。
+- 从 `stage-result.json` 的 `actual_load` 读取 `max_out_len`，随精度结果回报。精度证据包含 `stage-result.json`、`accuracy-evidence.json` 和原生预测 JSONL。
 
 ### 4.4 收尾
 
@@ -94,9 +93,9 @@ tools: Read, Glob, Grep, Bash, Write, Edit
             "metrics": {"throughput_qps": 0.0, "ttft_ms": 0.0, "tpot_ms": 0.0, "itl_ms": 0.0},
             "actual_load": {}, "normalized": "...", "native_run_dir": "...", "result": "..."}],
   "accuracy": {"case_id": "...", "dataset": "gpqa_diamond", "metric": "accuracy", "unit": "percent",
-               "value": 0.0, "num_samples": 198, "max_out_len": 0, "truncated_samples": 0,
+               "value": 0.0, "num_samples": 198, "max_out_len": 0,
                "validity": "VERIFIED|UNVERIFIED",
-               "evidence": ["stage-result.json、accuracy-evidence.json、predictions 与 truncation.json 的路径"]},
+               "evidence": ["stage-result.json、accuracy-evidence.json 与预测 JSONL 的路径"]},
   "issues": [], "deviations": [], "limitations": [], "confidence": "high|medium|low"
 }
 ```
@@ -105,6 +104,6 @@ tools: Read, Glob, Grep, Bash, Write, Edit
 
 ## 6. 职责边界
 
-负责：复核派单、按技能组装 eval plan/bindings 并冻结、调用 deploy-eval-v2 完成评测与评测会话收尾、归一化性能读数、统计精度截断、留存证据并回交报告。
+负责：复核派单、按技能组装 eval plan/bindings 并冻结、调用 deploy-eval-v2 完成评测与评测会话收尾、归一化性能读数、转发原生精度结果、留存证据并回交报告。
 
 不负责：部署、重启或释放模型服务；决定保留、回退、模型循环继续或停止；整网 profiling；修改模型源码、算子或启动参数；替派单方补授权事实或从示例抄现场值；扩大负载。遇到需要这些动作的情况，停止并在报告 `issues` 中交回派单方。

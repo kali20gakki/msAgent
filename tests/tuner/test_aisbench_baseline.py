@@ -48,26 +48,27 @@ def test_perf_requires_verified_requested_window(tmp_path, steady, stage, count,
             baseline._normalize(doc, "perf", "case", tmp_path, SERVICE, params)
 
 
-@pytest.mark.parametrize("samples,truncated,valid", [
-    (198, 9, True), (198, 10, True), (198, 198, True),
-    (197, 0, False), (198, None, False), (198, -1, False), (198, 199, False),
+@pytest.mark.parametrize("samples,validity,max_out_len,accepted", [
+    (198, "VERIFIED", 3072, True),
+    (197, "VERIFIED", 3072, False),
+    (198, "UNVERIFIED", 3072, False),
+    (198, "VERIFIED", 512, False),
 ])
-def test_gpqa_requires_full_dataset_but_records_high_truncation(tmp_path, samples, truncated, valid):
-    paths = [tmp_path / name for name in ("stage-result.json", "truncation.json", "accuracy-evidence.json", "result.jsonl")]
+def test_gpqa_accepts_only_verified_full_dataset_native_results(tmp_path, samples, validity, max_out_len, accepted):
+    paths = [tmp_path / name for name in ("stage-result.json", "accuracy-evidence.json", "result.jsonl")]
     params = {"max_out_len": 3072}
-    atomic_write_json(paths[0], {"accuracy_validity": "VERIFIED", "actual_load": params,
+    atomic_write_json(paths[0], {"accuracy_validity": validity, "actual_load": {"max_out_len": max_out_len},
                                  "task_id": "case", "service_id": "original", "case_id": "gpqa", "evaluation_type": "acc",
                                  "accuracy": {"value": 0.0, "unit": "percent", "dataset": "gpqa_diamond",
                                               "num_samples": samples}})
-    atomic_write_json(paths[1], {**params, "num_samples": samples, "truncated_samples": truncated})
-    for path in paths[2:]:
+    for path in paths[1:]:
         path.write_text("{}\n", encoding="utf-8")
     doc = report("acc")
     doc["accuracy"] = {"case_id": "gpqa", "evidence": list(map(str, paths)), "validity": "VERIFIED"}
-    if valid:
-        result = baseline._normalize(doc, "acc", "case", tmp_path, SERVICE, params)
-        assert result["accuracy_pct"] == 0.0
-        assert result["truncated_samples"] == truncated
+    if accepted:
+        assert baseline._normalize(doc, "acc", "case", tmp_path, SERVICE, params) == {
+            "dataset": "gpqa_diamond", "accuracy_pct": 0.0, "num_samples": 198, "max_out_len": 3072,
+        }
     else:
         with pytest.raises(ValueError, match="full-dataset"):
             baseline._normalize(doc, "acc", "case", tmp_path, SERVICE, params)

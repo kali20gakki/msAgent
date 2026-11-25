@@ -134,9 +134,9 @@ roles:
       Ascend vLLM 模型服务评测子代理（deploy-eval-v2 CLI，只做 eval_only）。
       输入为派单信封 aisbench-task.json（指向已校验的 eval_only top_input，
       可附 perf 重复次数）；对已在运行的服务跑性能（归一化
-      throughput_qps/ttft/tpot/itl，核对统计段）或 GPQA-Diamond 全量精度
-      （附截断统计）。输出 aisbench-report（四项状态、perf、accuracy、证据
-      路径）。不部署/释放服务、不决定保留/回退/停止、不做 profiling、不改源码。
+      throughput_qps/ttft/tpot/itl，核对统计段）或 GPQA-Diamond 全量精度。
+      输出 aisbench-report（四项状态、perf、accuracy、证据路径）。
+      不部署/释放服务、不决定保留/回退/停止、不做 profiling、不改源码。
     system_prompt:
       files:
       - ../aisbench/AGENT.md

@@ -8,7 +8,7 @@
 
 > **2026-11-22 子代理化附注**：aisbench 包更新为解耦五技能（router/plan/deployment/eval/release）后，kernel 改以 aisbench-agent 原生子代理接入（不再直接装载阶段技能），部署/整网性能/释放全部委托子代理；新版 eval 支持 GPQA-Diamond 精度，整网精度恢复为每次 Q 复验的硬门禁。deploy-eval-v2 的 perf 口径与脊柱不同，workflow-evaluate 改以 D 段自测锚 `workflow/baseline/anchor.json` 作 original；超范围拓扑的部署回落 vllm-model-service。
 
-> **2026-11-23 范围收缩附注**：deploy-eval-v2 的部署/释放链路在借用容器内实测存在缺陷（容器 machine-id、npu-smi 依赖、物理/逻辑卡号映射、cancel 事件 schema 等，见 [upstream-issues-deploy-eval-v2.md](upstream-issues-deploy-eval-v2.md)），kernel 租期内部署/释放回到 vllm-model-service，aisbench-agent 只派 `eval_only` 测量整网性能与 GPQA-Diamond 精度（技能收缩为 router/plan/eval）；GPQA 读数另加截断统计门（`kernel.accuracy_max_truncated_pct`，缺省 5%）。
+> **2026-11-23 范围收缩附注**：deploy-eval-v2 的部署/释放链路在借用容器内实测存在缺陷（容器 machine-id、npu-smi 依赖、物理/逻辑卡号映射、cancel 事件 schema 等，见 [upstream-issues-deploy-eval-v2.md](upstream-issues-deploy-eval-v2.md)），kernel 租期内部署/释放回到 vllm-model-service，aisbench-agent 只派 `eval_only` 测量整网性能与 GPQA-Diamond 精度（技能收缩为 router/plan/eval）。
 
 ## 结论与证据强度
 

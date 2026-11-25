@@ -77,8 +77,8 @@ class KernelRoleTextTests(unittest.TestCase):
         self.assertEqual(front["name"], AISBENCH_AGENT_ROLE)
         self.assertTrue(str(front["description"]).strip())
         for phrase in ("aisbench-task.json", "top_input", "validate-top-input", "eval_only",
-                       "repeats", "parse_aisbench_result.py", "count_truncated_predictions.py",
-                       "throughput_qps ← output_throughput", "metric_stage", "truncated_samples",
+                       "repeats", "parse_aisbench_result.py",
+                       "throughput_qps ← output_throughput", "metric_stage", "accuracy-evidence.json",
                        "`self: true`", "不填 `container` 或 `container_work_root`",
                        "GPQA-Diamond", "data_json", "ascend-llm-router",
                        # 接单前路径检查与物化规则（真机 115 的三类失败）。
@@ -88,11 +88,10 @@ class KernelRoleTextTests(unittest.TestCase):
         # 部署/释放不接入：信封不再有启动环境覆盖，也不教部署技能。
         for phrase in ("launch_overrides", "env_prepend", "ascend-llm-deployment", "ascend-llm-release"):
             self.assertNotIn(phrase, text)
-        # 包根相对定位的两个解析脚本必须真实存在（子代理按 <pkg>/../common/... 调用）。
-        for script in ("parse_aisbench_result.py", "count_truncated_predictions.py"):
-            path = (AISBENCH_AGENT_PROMPT.parent / "../common/skills/tuner/aisbench-model-benchmark/"
-                    "scripts" / script).resolve()
-            self.assertTrue(path.is_file(), script)
+        # 子代理按 <pkg>/../common/... 调用性能归一化脚本。
+        script = (AISBENCH_AGENT_PROMPT.parent / "../common/skills/tuner/aisbench-model-benchmark/"
+                  "scripts/parse_aisbench_result.py").resolve()
+        self.assertTrue(script.is_file(), script)
         for path in ("ascend_llm_cli/pyproject.toml", "dispatch-kit/README.md"):
             self.assertTrue((AISBENCH_AGENT_PROMPT.parent / path).is_file(), path)
 
