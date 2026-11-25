@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import time
 from pathlib import Path
@@ -37,6 +36,7 @@ STOP_REASON_TEXT = {
     "tick_limit": "已达 tick 上限",
     "paused": "已暂停（收到暂停请求，在 tick 边界停泊）",
     "crashed": "已崩溃收口（tick 循环未捕获异常；服务已停、卡与端口已释放）",
+    "stopped": "人工硬停（SIGTERM/SIGINT 落账收口；子进程已收队、服务已停、租约已放）",
 }
 
 
@@ -318,9 +318,11 @@ def add_tuner_parser(subparsers: Any) -> None:
     stop_parser.add_argument(
         "--grace",
         type=float,
-        default=10.0,
-        help="POSIX 上 SIGTERM 后等进程退出的宽限秒数（超时 SIGKILL）；"
-        "Windows 对非子进程没有温和信号，直接终止",
+        default=40.0,
+        help="POSIX 上 SIGTERM 后等编排器收口完成的宽限秒数（超时 SIGKILL）。"
+        "缺省 40s＝落账＋收队 5s＋停服梯 30s 的停机预算上界——TERM 第一击"
+        "即时送达、本参数只决定等多久才强杀；要快可显式传小值"
+        "（Windows 对非子进程没有温和信号，直接终止）",
     )
     stop_parser.add_argument(
         "--json", action="store_true", dest="as_json", help="以 JSON 输出"
@@ -333,11 +335,15 @@ async def handle_tuner_command(args: argparse.Namespace) -> int:
     """
     action = getattr(args, "tuner_action", None)
     if action == "run":
-        return await asyncio.to_thread(_run, args)
+        # 主线程直调（步 0）：事件循环在 run 期间无并发依赖——agent 调起走
+        # per-call asyncio.run（domains/sdk_entry），follow/status/stop 早就是
+        # 同步直调先例。主线程化的目的：signal handler 只能装在主线程，
+        # 协调器的 SIGTERM/SIGINT 落账停机（graceful_stop）以此为前提。
+        return _run(args)
     if action == "status":
         return _status(args)
     if action == "resume":
-        return await asyncio.to_thread(_resume, args)
+        return _resume(args)
     if action == "replay":
         return _replay(args)
     if action == "code-id":
@@ -366,7 +372,7 @@ def _run(args: argparse.Namespace) -> int:
     """新建一次 run 并驱动循环。
 
     入：``args`` run 子命令参数。出：退出码。
-    循环为同步实现，本函数在线程中执行，故可直接阻塞。
+    循环为同步实现，本函数在主线程直调执行（步 0），故可直接阻塞。
 
     ``--detach`` 的两段式：父侧验空→建目录→装监控壳→spawn 子进程，子进程带
     ``--detached-child`` 回到本函数把循环跑完。空目录门只在父侧判——父侧为
@@ -902,15 +908,31 @@ def _stop(args: argparse.Namespace) -> int:
     run = _read_run(run_dir)
     if run is None:
         return 1
-    from tuner.kernel_stop import stop_kernel_attempts
+    from tuner.kernel_stop import stop_spawned_children
 
     if not process.run_process_alive(run_dir):
-        reports = stop_kernel_attempts(run_dir, source="tuner stop", grace=args.grace)
-        if reports:
+        # 死 holder：编排器已不在，统一收队全部域＋kernel 的遗留（v2 §5）。
+        # 收队宽限固定 5s（缺省即如此）——args.grace 只约束编排器本体退出，
+        # 与收队时长解耦（v2 §6）。
+        reports = stop_spawned_children(run_dir, source="tuner stop dead-holder")
+        # 修 2b：孤儿服停——编排器在世时轮不到这里（它自己收口停服）；
+        # 编排器已死而 serve.pid 还活着＝占着卡与端口的孤儿，照停释放。
+        # keep_service_on_stop 不豁免这里：该旗的口径是「停泊后连着服务
+        # 排查」，tuner stop 是人明确说拆（v2 §7 与协调器侧同一条决策）。
+        service_stopped = _stop_orphan_service(run_dir)
+        if reports or service_stopped:
             if args.as_json:
-                print(json.dumps({"terminated": True, "kernel_exits": reports}, ensure_ascii=False))
+                payload: dict[str, Any] = {"terminated": True}
+                if reports:
+                    payload["child_exits"] = reports
+                if service_stopped:
+                    payload["service_stopped"] = True
+                print(json.dumps(payload, ensure_ascii=False))
             else:
-                console.print_success("已停止该 run 遗留的算子优化进程")
+                console.print_success(
+                    "已停止该 run 遗留的域/kernel 插件进程"
+                    + ("与孤儿服务" if service_stopped else "")
+                )
             return 0
         reason = run.get("stop_reason") or "无停止记录"
         if args.as_json:
@@ -927,7 +949,9 @@ def _stop(args: argparse.Namespace) -> int:
         return 1
     pid = process.read_pid(run_dir) or 0
     stopped = process.terminate_run(run_dir, grace_seconds=args.grace)
-    reports = stop_kernel_attempts(run_dir, source="tuner stop", grace=args.grace) if stopped else []
+    # 活 holder：编排器经 SIGTERM 自行落账＋统一收队（POSIX）；CLI 侧收队是
+    # 幂等复核——编排器 SIGKILL 半截账/Windows 硬杀形态的兜底补刀。
+    reports = stop_spawned_children(run_dir, source="tuner stop") if stopped else []
     if args.as_json:
         print(
             json.dumps(
@@ -935,7 +959,7 @@ def _stop(args: argparse.Namespace) -> int:
                     "terminated": bool(stopped),
                     "pid": pid,
                     "grace_seconds": args.grace,
-                    **({"kernel_exits": reports} if reports else {}),
+                    **({"child_exits": reports} if reports else {}),
                 },
                 ensure_ascii=False,
             )
@@ -953,6 +977,26 @@ def _stop(args: argparse.Namespace) -> int:
         f"续跑：python src/run.py tuner resume {run_dir}"
     )
     return 0
+
+
+def _stop_orphan_service(run_dir: Path) -> bool:
+    """死 holder 的孤儿服停（修 2b，v2 §7）。出：是否停了（False＝无孤儿）。
+
+    编排器在世时轮不到这里（它的 stopped 收口自己停服）；编排器已死而
+    ``baseline/serve.pid`` 还活着＝占着共享集群卡与端口的孤儿，走
+    ``ServiceManager.stop`` 停服梯（组 TERM→30s→KILL）释放。幂等：没有
+    pid 账／进程已死返回 False。``keep_service_on_stop`` 不豁免这里——
+    该旗的口径是「停泊后连着服务排查」，``tuner stop`` 是人明确说拆。
+    """
+    from tuner.resources.service import ServiceManager
+
+    try:
+        manager = ServiceManager(run_dir)
+        if not manager.is_running():
+            return False
+        return bool(manager.stop())
+    except OSError:
+        return False
 
 
 def _read_run(run_dir: Path) -> dict[str, Any] | None:
@@ -1207,9 +1251,12 @@ def _follow(args: argparse.Namespace) -> int:
     if child is not None:
         code = child.wait()
         if stopping:
-            from tuner.kernel_stop import stop_kernel_attempts
+            # Ctrl+C 已转发 SIGTERM——POSIX 上编排器经档 1 自行落账＋统一
+            # 收队；此处的收队是 30s wait 之后的幂等复核（半截账/Windows
+            # 硬 terminate 形态的兜底补刀，v2 §5/§6）。
+            from tuner.kernel_stop import stop_spawned_children
 
-            stop_kernel_attempts(run_dir, source="tuner follow Ctrl+C")
+            stop_spawned_children(run_dir, source="tuner follow Ctrl+C")
         if code:
             console.print_error(f"tuner run 退出码 {code}，详细日志：{log_path}")
         return code

@@ -230,11 +230,33 @@ class Coordinator:
         后这些照常做，原始 traceback 进停泊文案，``resume`` 可续（崩溃
         不是人工门禁，不需要 ``--unblock``）。
 
-        ``BaseException``（Ctrl+C／SystemExit）**不接**——那是人或运行时
-        要求立刻走人，按原样冒出去。
+        **停机信号**：SIGTERM/SIGINT 经 :mod:`tuner.graceful_stop` 翻译成
+        ``StopRequested`` 在此收口为 ``stopped``（人/停机闸要求停＝落账走人，
+        与 crashed 同款收尾面；tick 可达分钟到小时级，抛异常经 PEP 475
+        秒级打断阻塞中的 syscall，不等 tick 边界）。Windows 无温和信号不装
+        （行为退回现状）；``SystemExit`` 仍不接——运行时要求走人按原样冒出去。
         """
+        from tuner import graceful_stop
+        from tuner.graceful_stop import StopRequested
+
+        installed = graceful_stop.install()
         try:
             return self._run_loop(max_ticks=max_ticks, deadline=deadline)
+        except StopRequested as sig:
+            # 人/停机闸要求停：落账在先（亚秒）、收队在后（fail-soft 分段，
+            # 见 _stop_gracefully）；第二击信号已在 handler 还原 SIG_DFL＝硬死逃生门
+            detail = (
+                f"收到信号 {sig.signum}，run 按人工硬停收口"
+                "（已收队子进程、停服、放租约）——resume 可续"
+            )
+            self._stop_gracefully(detail)
+            return RunOutcome(
+                self.machine.phase,
+                self.machine.round_no,
+                self._ticks_done,
+                "stopped",
+                detail,
+            )
         except Exception as exc:  # noqa: BLE001 - 收口面：任何漏网异常都要落账
             from tuner.budget import BudgetInsufficient
             if isinstance(exc, BudgetInsufficient):
@@ -242,6 +264,9 @@ class Coordinator:
                 return RunOutcome(self.machine.phase, self.machine.round_no, self._ticks_done,
                                   "budget_insufficient", str(exc))
             return self._crashed_outcome(exc)
+        finally:
+            if installed:
+                graceful_stop.uninstall()
 
     def _crashed_outcome(self, exc: Exception) -> RunOutcome:
         """入：``exc`` 冒到 :meth:`run` 的异常。出：``crashed`` 的 RunOutcome
@@ -664,6 +689,14 @@ class Coordinator:
             if row.get("phase") == phase
             and int(row.get("round_no") or 0) == round_no
             and row.get("kind") == kind
+        ]
+        # 人工硬停产生的失败不进熔断账：死因是人的动作（任务 metrics 带
+        # stopped_by_human——停机收队路径的来源标记），不是环境/量具的
+        # 失败模式——反复手动停不该被 L4 当成「同一种失败烧三次」熔断
+        rows = [
+            row
+            for row in rows
+            if not self.store.task_metric(row["task_id"], "stopped_by_human")
         ]
         stale = self._unblock_stale_ids()
         if stale:
@@ -1167,12 +1200,35 @@ class Coordinator:
 
     def _domain_freeze(self, phase: str, round_no: int) -> dict[str, Any]:
         """出：域相位的判定输入（dm.freeze_domain_inputs 的协调器组装面）。"""
+        extras = self._domain_runtime_extras(phase, round_no)
+        # 人工硬停来源的盘面兜底：stop 的信号常落在 collect 执行中途（它是
+        # 60s 有界等待的长任务），该行由 reconciler 裸标 dead_holder、无
+        # metrics——collect 侧的指标面取不到。退读停机收队落盘的证据
+        # （kernel＝退出报告的 stop_source、非 kernel＝stopped-by.json），
+        # reap_mark/attempt_id 锚定本次发车：重发车换号后旧证据自然失配
+        if not extras.get("death_stopped_by_human"):
+            state = self._read_domain_state(round_no)
+            workspace = self._domain_workspace(state, round_no)
+            if workspace is not None:
+                from tuner.executors.domain import (
+                    read_spawn_record,
+                    read_stop_marker,
+                    stopped_by_human_source,
+                )
+
+                record = read_spawn_record(workspace) or {}
+                if record.get("reap_mark"):
+                    stopped_by = (read_stop_marker(workspace, record) or {}).get(
+                        "source"
+                    ) or stopped_by_human_source(workspace, record)
+                    if stopped_by:
+                        extras["death_stopped_by_human"] = stopped_by
         return dm.freeze_domain_inputs(
             self.run_dir,
             phase=phase,
             round_no=round_no,
             task_rows=self._domain_task_rows(round_no),
-            extra=self._domain_runtime_extras(phase, round_no),
+            extra=extras,
         )
 
     def _read_domain_state(self, round_no: int) -> dict[str, Any]:
@@ -1293,6 +1349,13 @@ class Coordinator:
                 payload["result_absorbed"] = absorbed
         elif reason == dm.DomainReason.RESULT_REJECTED_RETRY:
             state["spawn_attempts"] = max(1, int(state.get("spawn_attempts") or 1)) + 1
+            if inputs.get("death_stopped_by_human"):
+                # 人工硬停的死亡退款：发车号照常递增（行过滤/归档依赖单调），
+                # 但不占 MAX 预算——人工停＋续跑是所有者操作，真实失败仍
+                # 共享既有的发车上限（_retry_or_fail 按差额计预算）
+                state["human_stopped_deaths"] = (
+                    int(state.get("human_stopped_deaths") or 0) + 1
+                )
 
     def _absorb_domain_result(
         self, state: dict[str, Any], round_no: int, inputs: dict[str, Any]
@@ -1968,9 +2031,14 @@ class Coordinator:
         except OSError:
             pass  # 落盘失败不应中断循环；恢复时会回落到控制态里的阶段与轮号
 
-    def _record_stop(self, reason: str, detail: str = "") -> None:
-        """入：``reason`` 停止原因、``detail`` 说明。出：无（写入事件与 run 状态，
-        并按需回收服务；``closed`` 终态再自动退役清理）。"""
+    def _write_stop_account(self, reason: str, detail: str = "") -> None:
+        """入：``reason`` 停止原因、``detail`` 说明。出：无。
+
+        记账核心两件：``run_stopped`` 事件＋runs 行 ``stop_reason``——从
+        :meth:`_record_stop` 抽出的纯记账面，供 stopped 专用收口
+        (:meth:`_stop_gracefully`) 复用：亚秒先落，SIGKILL 截断时这两件
+        任何形态下保住（v2 方案 §6 降级设计）。
+        """
         self.store.append_event(
             "run_stopped",
             {"reason": reason, "detail": detail},
@@ -1978,6 +2046,82 @@ class Coordinator:
             round_no=self.machine.round_no,
         )
         self.store.update_run(stop_reason=reason)
+
+    def _finalize_round_usage(self, reason: str) -> None:
+        """入：``reason`` 停止原因。出：无。
+
+        停终 reason（预算耗尽/崩溃/人工硬停）的用量收账——消费面在
+        ``round_budget.finalize_usage``（stopped 映射 cancelled）；失败
+        留痕不挡收口。既有 ``_record_stop`` 路径与 stopped 收口同源走它，
+        两处不各写一份。
+        """
+        if reason not in {"budget_exhausted", "crashed", "stopped"}:
+            return
+        from tuner.round_budget import finalize_usage
+        try:
+            finalize_usage(self.run_dir, reason)
+        except (ValueError, OSError, KeyError) as exc:
+            self.store.append_event(
+                "round_usage_verification_failed", {"error": str(exc)}
+            )
+
+    def _sweep_spawned_children(self, source: str) -> list[dict]:
+        """档 2 统一收队的协调器委托（:meth:`_stop_gracefully` 的收队段）。
+
+        只在 stopped 语义产生点被调（v2 不变式 2：停泊/崩溃不清场——resume
+        接管在飞子进程）。报告落 ``children_swept`` 事件：收队是人工硬停的
+        执行面，事件流是第一手取证。
+        """
+        from tuner.kernel_stop import stop_spawned_children
+
+        reports = stop_spawned_children(self.run_dir, source=source)
+        self.store.append_event(
+            "children_swept",
+            {"source": source, "reports": reports},
+            phase=self.machine.phase,
+            round_no=self.machine.round_no,
+        )
+        return reports
+
+    def _stop_gracefully(self, detail: str) -> None:
+        """stopped（人工硬停）专用有序收口——段间独立 try，一段失败不拦其余。
+
+        次序即预算（v2 方案 §6）：关键账亚秒最先落 → 统一收队（TERM→5s→
+        KILL＋标记清扫，≤7s——花钱的最先杀）→ 服务停梯最慢故殿后 → 租约
+        放 → 进度面收笔。不走 :meth:`_record_stop`：那里 finalize 在停服
+        之后且无分段——半截 SIGKILL 会把最关键的账截掉，而本收口把账前置。
+        """
+        try:
+            self._write_stop_account("stopped", detail)
+            self._finalize_round_usage("stopped")
+        except Exception:  # noqa: BLE001 - fail-soft 分段：记账失败不拦收尾
+            pass
+        try:
+            self._sweep_spawned_children(source="stop_signal")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._release_service("stopped")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            for lease in self.resources.active_leases():
+                self.resources.release(lease)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.progress.set_status("stopped")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._refresh_workflow_state()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _record_stop(self, reason: str, detail: str = "") -> None:
+        """入：``reason`` 停止原因、``detail`` 说明。出：无（写入事件与 run 状态，
+        并按需回收服务；``closed`` 终态再自动退役清理）。"""
+        self._write_stop_account(reason, detail)
         # 进度文件：顶层状态对齐停车/收口事实；closed 时 close 条目一并收笔
         # （_apply_decision 先写终报后 _record_stop，提取器此刻读得到）。
         if reason == "closed":
@@ -1986,12 +2130,7 @@ class Coordinator:
             )
         self.progress.set_status(reason)
         self._release_service(reason)
-        if reason in {"budget_exhausted", "crashed", "stopped"}:
-            from tuner.round_budget import finalize_usage
-            try:
-                finalize_usage(self.run_dir, reason)
-            except (ValueError, OSError, KeyError) as exc:
-                self.store.append_event("round_usage_verification_failed", {"error": str(exc)})
+        self._finalize_round_usage(reason)
         if reason == "closed":
             # CLOSE tick 永远不来（run 循环见 stop_reason 即退出），服务回收
             # 由 _release_service 在此完成——checklist 的最后一步由这里收账
@@ -2042,9 +2181,11 @@ class Coordinator:
 
         以 ``keep_service_on_stop`` 关闭该行为：阻塞后若要连上服务排查现场，
         保留它比产物更直接。默认回收，因为"下一个 run 被莫名拦住"的代价高于
-        "少一次现场排查"，且日志与产物都已落盘。
+        "少一次现场排查"，且日志与产物都已落盘。**豁免词表显式排除
+        ``stopped``**（v2 §7）：``tuner stop`` 是人明确说「拆」，硬停不停服
+        会让该旗把拆台变成停泊——既有 reason 的豁免行为零变化。
         """
-        if self.params.get("keep_service_on_stop"):
+        if self.params.get("keep_service_on_stop") and reason != "stopped":
             return
         manager = self.deps.services
         if manager is None or not manager.is_running():

@@ -215,9 +215,11 @@ def terminate_run(run_dir: Path, *, grace_seconds: float = 10.0) -> bool:
     表上 facade 只有 run/status/approve 三件、不含停机，故停机闸只落在
     CLI 面；facade 已随 SB1-5 退役）。
 
-    POSIX 走 SIGTERM（协调器的正常停止路径）再宽限、SIGKILL 兜底；
-    Windows 对非子进程没有温和信号，直接 ``TerminateProcess``——平台
-    不对称如实记录，不假装优雅。
+    POSIX 走 SIGTERM（触发协调器 ``StopRequested`` 落账停机——见
+    ``tuner/graceful_stop.py`` 与 ``Coordinator._stop_gracefully``：落账
+    stopped＋统一收队＋停服＋放租约；宽限窗要盖得住该收口的时长预算）再
+    宽限、SIGKILL 兜底；Windows 对非子进程没有温和信号，直接
+    ``TerminateProcess``——平台不对称如实记录，不假装优雅。
     """
     try:
         pid = int((run_dir / PID_FILE_NAME).read_text(encoding="utf-8").strip())

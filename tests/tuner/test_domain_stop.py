@@ -1,0 +1,591 @@
+"""统一收队（档 2）的回归面。
+
+钉四件事——收队梯对活插件的真子进程端到端终止；归属复核拒杀 PID 复用
+（双向对照的另一半：refused 的必须活着离开）；死 pid 幂等（no-op 不炸）；
+stopped 收口经协调器把 ``children_swept`` 落事件（先于停服）、停泊路径
+不清场（不变式 2）。POSIX 归属复核的 /proc 环境面在 Windows 开发机
+不可端到端——平台分支写法，POSIX 分支留给 Linux CI/真机（照录）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from test_coordinator import make_coordinator
+from tuner.executors.domain import ENV_REAP_MARK, SPAWN_FILE_NAME
+from tuner.graceful_stop import StopRequested
+from tuner.kernel_stop import stop_domain_attempts, stop_spawned_children
+
+
+def _spawn_child(workspace: Path, mark: str, *, matching: bool = True):
+    """起一个真子进程。出：``(Popen, 记账用 started_epoch)``。
+
+    平台分支：POSIX 带环境标记＋新会话＋cwd=workspace（归属复核消费的就是
+    这三件）；Windows 裸起（归属复核走 started_epoch＋进程创建时间窗）。
+    ``matching=False`` 起「不属于自己的」进程——POSIX 给错环境标记、
+    Windows 给未来 started_epoch（创建时间早于记账窗下界），模拟 PID 被
+    无关进程复用。
+    """
+    workspace.mkdir(parents=True, exist_ok=True)
+    started_epoch = time.time()
+    if os.name == "nt":
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return child, (started_epoch if matching else started_epoch + 3600)
+    env = {**os.environ, ENV_REAP_MARK: mark if matching else f"other-{mark}"}
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        env=env,
+        cwd=workspace,
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return child, started_epoch
+
+
+def _write_spawn_record(
+    workspace: Path, pid: int, mark: str, *, started_epoch: float
+) -> None:
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / SPAWN_FILE_NAME).write_text(
+        json.dumps(
+            {
+                "pid": pid,
+                "reap_mark": mark,
+                "slot": workspace.parent.name,
+                "started_epoch": started_epoch,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _terminate(child) -> None:
+    """测试收尾：确保真子进程不泄漏（收队失败时也杀干净）。"""
+    if child.poll() is None:
+        child.kill()
+        child.wait(timeout=10)
+
+
+# ---------------------------------------------------------------- 收队梯
+
+
+def test_stop_domain_attempts_terminates_live_child(tmp_path):
+    run_dir = tmp_path / "tuner-demo"
+    workspace = run_dir / "domains" / "serving" / "c0-r1"
+    child, started = _spawn_child(workspace, "sweep-terminate-mark", matching=True)
+    try:
+        _write_spawn_record(workspace, child.pid, "sweep-terminate-mark", started_epoch=started)
+        reports = stop_domain_attempts(run_dir, source="单测")
+        assert len(reports) == 1
+        entry = reports[0]
+        assert entry["slot"] == "serving"
+        assert entry["state"] == "terminated"
+        assert child.poll() is not None, "收队梯须把活插件终止"
+    finally:
+        _terminate(child)
+
+
+def test_stop_domain_attempts_refuses_recycled_pid(tmp_path):
+    """归属复核：记账与现场不匹配（PID 复用形态）时拒杀主 pid——对方必须活。"""
+    run_dir = tmp_path / "tuner-demo"
+    workspace = run_dir / "domains" / "serving" / "c0-r1"
+    child, started = _spawn_child(workspace, "sweep-refuse-mark", matching=False)
+    try:
+        _write_spawn_record(workspace, child.pid, "sweep-refuse-mark", started_epoch=started)
+        reports = stop_domain_attempts(run_dir, source="单测")
+        assert len(reports) == 1
+        assert reports[0]["state"] == "refused"
+        assert child.poll() is None, "拒杀＝无关进程活着离开"
+    finally:
+        _terminate(child)
+
+
+def test_stop_domain_attempts_already_dead_is_noop(tmp_path):
+    run_dir = tmp_path / "tuner-demo"
+    workspace = run_dir / "domains" / "quant" / "c1-r2"
+    short = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    short.wait(timeout=10)
+    _write_spawn_record(workspace, short.pid, "dead-mark", started_epoch=time.time())
+    reports = stop_domain_attempts(run_dir, source="单测")
+    assert [r["state"] for r in reports] == ["already_dead"]
+
+
+def test_stop_spawned_children_combines_domain_and_kernel_faces(tmp_path):
+    """统一入口＝域面＋kernel 面；kernel 空账面（无 spawn.json）不产报告、
+    不炸——_stop_attempt 的 read_json 缺文件归并 ContractError 路径。"""
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "kernel" / "c0-r1").mkdir(parents=True, exist_ok=True)
+    workspace = run_dir / "domains" / "serving" / "c0-r1"
+    short = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    short.wait(timeout=10)
+    _write_spawn_record(workspace, short.pid, "combo-mark", started_epoch=time.time())
+    reports = stop_spawned_children(run_dir, source="单测")
+    assert [r["slot"] for r in reports] == ["serving"]
+    assert reports[0]["state"] == "already_dead"
+
+
+# ---------------------------------------------------------------- 协调器接线
+
+
+def test_stopped_run_sweeps_children_and_emits_event(tmp_path, monkeypatch):
+    """stopped 收口把统一收队夹在记账与停服之间（次序即预算），报告落
+    ``children_swept`` 事件——事件流是人工硬停执行面的第一手。"""
+    run_dir = tmp_path / "tuner-demo"
+    workspace = run_dir / "domains" / "serving" / "c0-r1"
+    short = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    short.wait(timeout=10)
+    _write_spawn_record(workspace, short.pid, "coord-mark", started_epoch=time.time())
+
+    coordinator = make_coordinator(tmp_path)
+    try:
+
+        def _raise_stop(**_kwargs):
+            raise StopRequested(signal.SIGTERM)
+
+        monkeypatch.setattr(coordinator, "_run_loop", _raise_stop)
+        outcome = coordinator.run()
+
+        assert outcome.stop_reason == "stopped"
+        events = coordinator.store.events()
+        swept = [e for e in events if e["type"] == "children_swept"]
+        assert swept and swept[-1]["payload"]["source"] == "stop_signal"
+        assert [
+            r["state"] for r in swept[-1]["payload"]["reports"]
+        ] == ["already_dead"]
+        # 次序钉：run_stopped（关键账）先于 children_swept（收队段）
+        stopped_ix = [
+            i for i, e in enumerate(events) if e["type"] == "run_stopped"
+        ][-1]
+        assert stopped_ix < events.index(swept[-1])
+    finally:
+        coordinator.close()
+
+
+def test_parking_paths_do_not_sweep(tmp_path):
+    """不变式 2 双向对照的另一半：停泊不清场——_record_stop('paused')
+    不收队（resume 接管在飞子进程）。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator._record_stop("paused", "停泊不清场钉")  # noqa: SLF001
+        assert not [
+            e for e in coordinator.store.events() if e["type"] == "children_swept"
+        ]
+    finally:
+        coordinator.close()
+
+
+# ---------------------------------------------------------------- CLI 接线
+
+
+def test_cli_stop_dead_holder_sweeps_and_reports_child_exits(tmp_path, capsys):
+    """死 holder 分支：统一收队（域＋kernel）＋as_json 出 child_exits
+    （kernel_exits 字段随统一入口改名）。"""
+    from tuner import cli
+
+    run_dir = tmp_path / "tuner-demo"
+    workspace = run_dir / "domains" / "serving" / "c0-r1"
+    short = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    short.wait(timeout=10)
+    _write_spawn_record(workspace, short.pid, "cli-mark", started_epoch=time.time())
+
+    coordinator = make_coordinator(tmp_path)
+    coordinator.close()  # 借夹具建真控制态（runs 表），CLI 侧自开自关
+
+    args = argparse.Namespace(run_dir=str(run_dir), as_json=True, grace=5.0)
+    rc = cli._stop(args)  # noqa: SLF001
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["terminated"] is True
+    assert [r["state"] for r in payload["child_exits"]] == ["already_dead"]
+
+
+# ---------------------------------------------------------------- 步 3：孤儿服与宽限缺省
+
+
+def test_cli_stop_dead_holder_stops_orphan_service(tmp_path, capsys):
+    """修 2b：编排器已死而 serve.pid 还活＝占卡占端口的孤儿，stop 照停释放。
+    keep_service_on_stop 不豁免 CLI 侧孤儿服停（停泊排查口径 vs 人明确说拆）。"""
+    from tuner import cli
+    from tuner.resources.service import ServiceManager
+
+    run_dir = tmp_path / "tuner-demo"
+    manager = ServiceManager(run_dir)
+    manager.start(
+        [sys.executable, "-c", "import time; time.sleep(30)"], port=18987
+    )
+    assert manager.is_running()
+    try:
+        coordinator = make_coordinator(tmp_path)
+        coordinator.close()
+
+        args = argparse.Namespace(run_dir=str(run_dir), as_json=True, grace=5.0)
+        rc = cli._stop(args)  # noqa: SLF001
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert payload["terminated"] is True
+        assert payload["service_stopped"] is True
+        assert not manager.is_running(), "孤儿服须被停（卡与端口释放）"
+    finally:
+        if manager.is_running():
+            manager.stop()
+
+
+def test_stop_grace_default_covers_shutdown_budget():
+    """--grace 缺省 40s：落账（亚秒）＋收队（5s）＋停服梯（30s）的预算上界
+    ——TERM 第一击即时送达，本参数只决定等多久才 SIGKILL（v2 §6）。"""
+    from tuner.bootstrap.legacy import create_legacy_parser
+
+    parser = create_legacy_parser()
+    args = parser.parse_args(["tuner", "stop", "/tmp/r"])
+    assert args.grace == 40.0
+
+# ---------------------------------------------------------------- 人工停不占预算
+# （停机收队统一化的补充面：stop_source/stopped-by.json 来源标记让
+#   人工硬停的死亡不占发车预算、不进熔断账——所有者操作不受故障护栏配给。）
+
+
+def test_kernel_human_required_exempt_for_human_stops(tmp_path):
+    """带 stop_source 的退出报告不判人工类：死因是人的动作，不是 agent 的
+    失败模式——两次 stop 的报告逐键一样，「同死因复现」对它必然成立。"""
+    from tuner.executors.domain import kernel_human_required
+
+    report = {
+        "reason": "interrupted",
+        "message": "kernel stopped by tuner stop",
+        "stop_source": "tuner stop",
+        "exit_code": None,
+        "signal": None,
+    }
+    assert (
+        kernel_human_required(
+            report, workspace=tmp_path, spawn_attempt=2, error_class=""
+        )
+        == ""
+    )
+    # 双向对照：同形报告去掉 stop_source、归档件在场时仍按同死因判人工类
+    (tmp_path / "kernel-exit-attempt-1.json").write_text(
+        json.dumps({k: v for k, v in report.items() if k != "stop_source"}),
+        encoding="utf-8",
+    )
+    assert (
+        kernel_human_required(
+            {k: v for k, v in report.items() if k != "stop_source"},
+            workspace=tmp_path,
+            spawn_attempt=2,
+            error_class="",
+        )
+        != ""
+    )
+
+
+def test_retry_gate_refunds_human_stops():
+    """预算门按「发车数 − 人工死退款」计：纯人工序列永不顶格；真实失败
+    仍共享 MAX_DOMAIN_SPAWN_ATTEMPTS；当笔人工死直通（退款在迁移应用面
+    才落账，这里兜住时序）；老状态无退款键＝与旧面行为一致。"""
+    from tuner.phases.domain_machine import (
+        DOMAIN_SPAWN,
+        DomainReason,
+        _retry_or_fail,
+    )
+
+    d = _retry_or_fail({"spawn_attempts": 4, "human_stopped_deaths": 3})
+    assert d.reason == DomainReason.RESULT_REJECTED_RETRY
+    assert d.target == DOMAIN_SPAWN
+    assert d.detail["human_stopped_deaths"] == 3
+
+    d = _retry_or_fail({"spawn_attempts": 2, "human_stopped_deaths": 0})
+    assert d.reason == DomainReason.ROUND_FAILED
+
+    d = _retry_or_fail(
+        {
+            "spawn_attempts": 3,
+            "human_stopped_deaths": 1,
+            "death_stopped_by_human": "tuner stop",
+        }
+    )
+    assert d.reason == DomainReason.RESULT_REJECTED_RETRY
+
+    d = _retry_or_fail({"spawn_attempts": 1})
+    assert d.reason == DomainReason.RESULT_REJECTED_RETRY
+
+
+def test_mutate_domain_state_refunds_only_human_stops(tmp_path):
+    """RESULT_REJECTED_RETRY 的迁移应用面：发车号照常递增（行过滤/归档
+    依赖单调），人工死额外落退款账；真实失败只递增发车号。"""
+    from types import SimpleNamespace
+
+    from tuner.phases import domain_machine as dm
+
+    coordinator = make_coordinator(tmp_path)
+    try:
+        decision = SimpleNamespace(
+            reason=dm.DomainReason.RESULT_REJECTED_RETRY, target=dm.DOMAIN_SPAWN
+        )
+        state = {"slot": "kernel", "spawn_attempts": 2}
+        coordinator._mutate_domain_state(  # noqa: SLF001
+            state, decision, 2, {"death_stopped_by_human": "tuner stop"}, {}
+        )
+        assert state["spawn_attempts"] == 3
+        assert state["human_stopped_deaths"] == 1
+
+        state2 = {"slot": "kernel", "spawn_attempts": 1}
+        coordinator._mutate_domain_state(state2, decision, 2, {}, {})  # noqa: SLF001
+        assert state2["spawn_attempts"] == 2
+        assert "human_stopped_deaths" not in state2
+    finally:
+        coordinator.close()
+
+
+def test_repeated_failures_ignores_human_stopped_rows(tmp_path):
+    """L4 熔断账豁免：人工停产生的失败行（metrics 带 stopped_by_human）
+    不计数——三次手动停不该被当成「同一种失败烧三次」熔断。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        store = coordinator.store
+        store.create_run(model="demo")
+        seq = 0
+        for stopped in (True, True, False):
+            seq += 1
+            task_id = f"r002-domain.collect-{seq:04d}"
+            store.insert_task(
+                {
+                    "task_id": task_id,
+                    "kind": "domain.collect",
+                    "phase": "DOMAIN_KERNEL",
+                    "round_no": 2,
+                    "state": "queued",
+                    "idempotency_key": task_id,
+                }
+            )
+            store.update_task(task_id, state="failed")
+            if stopped:
+                store.record_task_metrics(
+                    task_id, {"stopped_by_human": "tuner stop"}
+                )
+        assert coordinator._repeated_failures(  # noqa: SLF001
+            "DOMAIN_KERNEL", 2, "domain.collect"
+        ) == 1
+    finally:
+        coordinator.close()
+
+
+def test_stop_domain_attempts_writes_human_stop_marker(tmp_path):
+    """收队动手前落来源标记（reap_mark 锚定）：collect 据此豁免预算/熔断；
+    重试换号后旧标记靠 reap_mark 失配自然失效。"""
+    from tuner.executors.domain import read_stop_marker
+
+    run_dir = tmp_path / "tuner-demo"
+    workspace = run_dir / "domains" / "serving" / "c0-r1"
+    child, started = _spawn_child(workspace, "marker-mark", matching=True)
+    try:
+        _write_spawn_record(
+            workspace, child.pid, "marker-mark", started_epoch=started
+        )
+        reports = stop_domain_attempts(run_dir, source="单测标记")
+        assert [r["state"] for r in reports] == ["terminated"]
+        marker = json.loads(
+            (workspace / "stopped-by.json").read_text(encoding="utf-8")
+        )
+        assert marker["source"] == "单测标记"
+        assert marker["reap_mark"] == "marker-mark"
+        # 读取面双向：reap_mark 对上＝读出；对不上（旧尝试的标记）＝None
+        assert read_stop_marker(workspace, {"reap_mark": "marker-mark"}) == marker
+        assert read_stop_marker(workspace, {"reap_mark": "other-mark"}) is None
+        assert read_stop_marker(tmp_path / "no-such-workspace", {}) is None
+    finally:
+        _terminate(child)
+
+
+def test_collect_reports_human_stop_from_marker(tmp_path, monkeypatch):
+    """非 kernel 域的无卷退出分支消费标记：对上 reap_mark 时 metrics 带
+    stopped_by_human（豁免依据）；对不上时不带（不冒充）。"""
+    from test_domain_spawn_collect import (
+        _collect,
+        _spawn_for_collect,
+        _spawned_workspace,
+    )
+    from tuner.executors.domain import read_spawn_record
+
+    deps, run_dir, _ = _spawn_for_collect(tmp_path)
+    workspace = _spawned_workspace(run_dir)
+    record = read_spawn_record(workspace) or {}
+    reap_mark = str(record.get("reap_mark"))
+
+    # 标记对上：metrics 带 stopped_by_human
+    (workspace / "stopped-by.json").write_text(
+        json.dumps({"source": "tuner stop", "reap_mark": reap_mark, "ts": 1.0}),
+        encoding="utf-8",
+    )
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert result.status == "failed"
+    assert result.metrics["stopped_by_human"] == "tuner stop"
+
+    # 标记对不上（旧尝试的 reap_mark）：不冒充人工来源
+    (workspace / "stopped-by.json").write_text(
+        json.dumps({"source": "tuner stop", "reap_mark": "stale-mark", "ts": 1.0}),
+        encoding="utf-8",
+    )
+    result = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=False)
+    assert result.status == "failed"
+    assert "stopped_by_human" not in result.metrics
+
+
+def test_freeze_exposes_death_provenance(tmp_path):
+    """freeze 暴露退款账（state）与当笔死因来源（最新失败 collect 行的
+    stopped_by_human 指标）——判定面与迁移应用面共用的两个键。"""
+    from tuner.phases.domain_machine import freeze_domain_inputs
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir(parents=True)
+    state_dir = run_dir / "state"
+    state_dir.mkdir()
+    (state_dir / "domain-r2.json").write_text(
+        json.dumps(
+            {
+                "domain_state": "DOMAIN_COLLECT",
+                "slot": "kernel",
+                "spawn_attempts": 3,
+                "human_stopped_deaths": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rows = [
+        {
+            "kind": "domain.collect",
+            "state": "failed",
+            "params": {"spawn_attempt": 3},
+            "metrics": {"stopped_by_human": "stop_signal"},
+        }
+    ]
+    inputs = freeze_domain_inputs(
+        run_dir, phase="DOMAIN_KERNEL", round_no=2, task_rows=rows
+    )
+    assert inputs["human_stopped_deaths"] == 2
+    assert inputs["death_stopped_by_human"] == "stop_signal"
+
+    # 无失败行时：退款账照读（state 单源），来源键缺席（豁免不冒充）
+    inputs = freeze_domain_inputs(
+        run_dir, phase="DOMAIN_KERNEL", round_no=2, task_rows=[]
+    )
+    assert inputs["human_stopped_deaths"] == 2
+    assert "death_stopped_by_human" not in inputs
+
+
+def test_stopped_by_human_source_reads_written_report(tmp_path):
+    """kernel 的人工来源读盘上已写的退出报告（_stop_attempt 落盘那份）——
+    fresh 的 observe_exit 不含 stop_source，此函数是 collect 侧的唯一
+    取数点；attempt_id 对不上（旧尝试的报告）不冒充。"""
+    from domain_agents.kernel.lifecycle import REPORT_NAME
+    from tuner.executors.domain import stopped_by_human_source
+
+    # 无报告＝None
+    assert stopped_by_human_source(tmp_path, {"reap_mark": "m1"}) is None
+    # 报告带 stop_source 且 attempt_id 匹配＝读出
+    (tmp_path / REPORT_NAME).write_text(
+        json.dumps(
+            {
+                "attempt_id": "m1",
+                "state": "failed",
+                "reason": "interrupted",
+                "stop_source": "stop_signal",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert stopped_by_human_source(tmp_path, {"reap_mark": "m1"}) == "stop_signal"
+    # attempt_id 对不上（旧尝试的报告）＝None
+    assert stopped_by_human_source(tmp_path, {"reap_mark": "m2"}) is None
+    # 报告无 stop_source（自然死亡）＝None
+    (tmp_path / REPORT_NAME).write_text(
+        json.dumps({"attempt_id": "m1", "state": "failed", "reason": "process_lost"}),
+        encoding="utf-8",
+    )
+    assert stopped_by_human_source(tmp_path, {"reap_mark": "m1"}) is None
+
+
+def test_domain_freeze_disk_fallback_for_reconciled_rows(tmp_path):
+    """编排器死在 collect 执行中途（行被 reconciler 裸标、无 metrics）时，
+    人工来源退读盘上证据——停机收队落的标记/报告按本次发车锚定；换号后
+    旧证据失配不冒充。"""
+    from domain_agents.kernel.lifecycle import REPORT_NAME
+
+    coordinator = make_coordinator(tmp_path)
+    try:
+        run_dir = coordinator.run_dir
+        # kernel 工作区：spawn 记账＋停机收队落的退出报告（带 stop_source）
+        workspace = run_dir / "kernel" / "c0-r1"
+        workspace.mkdir(parents=True)
+        (workspace / "spawn.json").write_text(
+            json.dumps(
+                {
+                    "pid": 123,
+                    "reap_mark": "rm-current",
+                    "slot": "kernel",
+                    "spawn_attempt": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (workspace / REPORT_NAME).write_text(
+            json.dumps(
+                {
+                    "attempt_id": "rm-current",
+                    "state": "failed",
+                    "reason": "interrupted",
+                    "stop_source": "stop_signal",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (run_dir / "state").mkdir(exist_ok=True)
+        (run_dir / "state" / "domain-r2.json").write_text(
+            json.dumps(
+                {
+                    "domain_state": "DOMAIN_COLLECT",
+                    "slot": "kernel",
+                    "macro_cycle": 0,
+                    "spawn_attempts": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+        inputs = coordinator._domain_freeze("DOMAIN_KERNEL", 2)  # noqa: SLF001
+        assert inputs["death_stopped_by_human"] == "stop_signal"
+
+        # 换发车换号（reap_mark 变了）：旧证据失配，不冒充人工来源
+        (workspace / "spawn.json").write_text(
+            json.dumps(
+                {
+                    "pid": 456,
+                    "reap_mark": "rm-next",
+                    "slot": "kernel",
+                    "spawn_attempt": 2,
+                }
+            ),
+            encoding="utf-8",
+        )
+        inputs = coordinator._domain_freeze("DOMAIN_KERNEL", 2)  # noqa: SLF001
+        assert "death_stopped_by_human" not in inputs
+    finally:
+        coordinator.close()
