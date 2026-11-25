@@ -100,12 +100,9 @@ def deployed(tmp_path, monkeypatch):
         atomic_write_json(workspace / mode / "top_input.json", request)
         return request, workspace / "envelope", workspace / f"raw-{item}.json"
 
-    async def invoke(workspace, root, book, invocation, session, identity, timeout, request, envelope):
+    async def invoke(workspace, root, book, invocation, timeout, request, envelope):
         item = request["task"]["id"]
-        calls.append((item, session, identity))
-        trace = hashlib.sha256(invocation.encode()).hexdigest()[:24]
-        atomic_write_json(root / "agent-sdk" / "invocations" / trace / "session.json",
-                          {"backend_session_id": identity})
+        calls.append(item)
         atomic_write_json(workspace / f"raw-{item}.json", {"status": {"cleanup": "VERIFIED"}})
         return SimpleNamespace(status="completed")
 
@@ -122,7 +119,7 @@ def deployed(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("accuracy_error", [None, "timeout", "unverified"])
-def test_real_steps_share_session_and_deployment(deployed, monkeypatch, accuracy_error):
+def test_real_steps_share_candidate_deployment(deployed, monkeypatch, accuracy_error):
     lifecycle, _, calls, cleanups, execute = deployed
     if accuracy_error:
         original = ais.collect
@@ -139,8 +136,8 @@ def test_real_steps_share_session_and_deployment(deployed, monkeypatch, accuracy
     assert execute("performance").ok
     assert lifecycle.starts == lifecycle.stops == 1
     assert cleanups == ["accuracy", "performance"]
-    assert calls == [("accuracy", None, acc.metrics["session_id"]),
-                     ("performance", acc.metrics["session_id"], acc.metrics["session_id"])]
+    assert calls == ["accuracy", "performance"]
+    assert "session_id" not in acc.metrics
     execute("accuracy")
     assert len(calls) == 2
 
@@ -302,6 +299,26 @@ def test_recovery_reuses_native_report_if_interrupted_before_receipt(deployed, m
     assert execute("accuracy").ok
     assert len(calls) == 1
     assert execute("performance").ok
+    assert lifecycle.starts == lifecycle.stops == 1
+
+
+def test_interrupted_item_without_report_is_not_resubmitted(deployed, monkeypatch):
+    lifecycle, _, calls, cleanups, execute = deployed
+    invoke = verifier._run_aisbench
+
+    async def interrupted(workspace, root, book, invocation, timeout, request, envelope):
+        calls.append(request["task"]["id"])
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(verifier, "_run_aisbench", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        execute("accuracy")
+    monkeypatch.setattr(verifier, "_run_aisbench", invoke)
+
+    result = execute("accuracy")
+    assert not result.ok and result.metrics["cleanup_confirmed"]
+    assert execute("performance").ok
+    assert calls == cleanups == ["accuracy", "performance"]
     assert lifecycle.starts == lifecycle.stops == 1
 
 

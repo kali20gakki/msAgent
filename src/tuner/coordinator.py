@@ -1020,7 +1020,6 @@ class Coordinator:
                 {
                     "kind": row.get("kind"),
                     "state": row.get("state"),
-                    "error_class": row.get("error_class"),
                     "params": params,
                     "metrics": self.store.task_metrics(row["task_id"]),
                 }
@@ -1466,11 +1465,11 @@ class Coordinator:
                 )
                 self._record_stop("blocked", outcome.detail)
                 return "yield"
-            recoverable = {"domain.spawn", "domain.collect", "baseline.aisbench_perf", "baseline.aisbench_gpqa"}
+            aisbench_baselines = {"baseline.aisbench_perf", "baseline.aisbench_gpqa"}
             queued = next((row for row in self.store.tasks_by_round(context.round_no)
                            if row["kind"] == task.kind and row["phase"] == context.phase
                            and row["state"] == "queued" and row["idempotency_key"] == task.idempotency_key), None
-                          ) if pending and task.kind in recoverable else None
+                          ) if pending and task.kind in aisbench_baselines else None
             if pending > 0 and queued is None:
                 outcome.detail = f"{task.kind} 已在排队中，本 tick 不重复规划"
                 return "yield"

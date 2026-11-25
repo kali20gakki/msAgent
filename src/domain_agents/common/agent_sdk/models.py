@@ -141,7 +141,6 @@ class AgentCall:
     timeout_sec: float | None = None
     resume: str | None = None  # 原生 CC session ID；None 表示新建会话。
     max_turns: int | None = None
-    new_session_id: str | None = None  # Allow a caller to persist a native UUID before launch.
 
 
 @dataclass(frozen=True)

@@ -45,7 +45,6 @@ class InvocationTrace:
                 "workspace": str(call.workspace),
                 "run_dir": str(call.run_dir),
                 "resume": call.resume,
-                "new_session_id": call.new_session_id,
                 "timeout_sec": call.timeout_sec,
                 "max_turns": call.max_turns,
                 "approval_policy": call.approval_policy,

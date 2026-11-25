@@ -270,11 +270,10 @@ def test_adapter_normalizes_native_stream(tmp_path, monkeypatch, sdk_client_from
 
     async def query(prompt, options):
         captured.append(options)
-        session = options.resume or options.extra_args["session-id"]
         try:
-            yield SystemMessage("init", {"session_id": session})
+            yield SystemMessage("init", {"session_id": options.resume or "session-1"})
             yield ResultMessage(
-                session_id=session,
+                session_id=options.resume or "session-1",
                 usage={"input_tokens": 7},
                 structured_output={"text": "done", "data_json": '{"status":"ok","answer":42}'},
             )
@@ -306,21 +305,17 @@ def test_adapter_normalizes_native_stream(tmp_path, monkeypatch, sdk_client_from
         tmp_path / "run",
         "approve",
     )
-    call = replace(call, backend=BackendSpec("claude", "model", {"ANTHROPIC_API_KEY": "explicit-private-key"}), max_turns=7,
-                   new_session_id="abd62b14-1891-4baf-bf35-23947b7b418f")
+    call = replace(call, backend=BackendSpec("claude", "model", {"ANTHROPIC_API_KEY": "explicit-private-key"}), max_turns=7)
 
     async def scenario():
         async with AgentSDK() as sdk:
             first = await sdk.run(call)
-            second = await sdk.run(replace(call, invocation_id="two", resume=first.backend_session_id,
-                                           new_session_id=None))
+            second = await sdk.run(replace(call, invocation_id="two", resume=first.backend_session_id))
         assert first.status == second.status == "completed"
         assert first.data == {"status": "ok", "answer": 42}
         assert first.usage == {"input_tokens": 7, "total_cost_usd": 0.01, "num_turns": 3}
         assert captured[0].max_turns == 7
-        assert captured[0].extra_args == {"session-id": call.new_session_id}
-        assert captured[1].resume == call.new_session_id
-        assert not hasattr(captured[1], "extra_args")
+        assert captured[1].resume == "session-1"
         assert captured[0].tools == []
         assert captured[0].env["ANTHROPIC_API_KEY"] == "explicit-private-key"
         assert captured[0].env["ANTHROPIC_AUTH_TOKEN"] == "explicit-private-key"

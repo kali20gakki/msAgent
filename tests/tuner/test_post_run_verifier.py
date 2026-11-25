@@ -1,4 +1,3 @@
-import hashlib
 import time
 from types import SimpleNamespace
 
@@ -30,13 +29,11 @@ def test_flags_read_only_from_registered_sdk_role(tmp_path, monkeypatch, slot, e
 
 
 @pytest.mark.parametrize("first", ["succeeded", "failed", "timed_out"])
-def test_verifier_resumes_one_session_and_does_not_rerun_items(tmp_path, monkeypatch, first):
+def test_legacy_verifier_does_not_rerun_finished_items(tmp_path, monkeypatch, first):
     calls = []
 
-    async def invoke(workspace, root, book, item, invocation, session, new_session_id, timeout, marker):
-        calls.append((item, session, new_session_id))
-        trace = root / "agent-sdk/invocations" / hashlib.sha256(invocation.encode()).hexdigest()[:24]
-        atomic_write_json(trace / "session.json", {"backend_session_id": session or new_session_id})
+    async def invoke(workspace, root, book, item, invocation, timeout, marker):
+        calls.append(item)
         state = first if item == "accuracy" else "succeeded"
         if state == "succeeded":
             atomic_write_json(marker, {"status": "succeeded", "placeholder": True})
@@ -52,9 +49,8 @@ def test_verifier_resumes_one_session_and_does_not_rerun_items(tmp_path, monkeyp
     accuracy = execute("accuracy")
     assert accuracy.ok is (first == "succeeded")
     assert execute("performance").ok
-    session_id = accuracy.metrics["session_id"]
-    assert session_id and execute("accuracy").metrics["session_id"] == session_id
-    assert calls == [("accuracy", None, session_id), ("performance", session_id, None)]
+    assert execute("accuracy").ok is accuracy.ok
+    assert calls == ["accuracy", "performance"]
 
 
 @pytest.mark.parametrize("slot", ["kernel", "hyperparam"])
@@ -119,30 +115,6 @@ def test_ledger_replays_only_interrupted_item(tmp_path):
     assert not coord._post_run_pending(outcome)
     assert calls == ["accuracy", "performance"]
     coord.store.close()
-
-
-@pytest.mark.parametrize("native_started", [False, True])
-def test_resume_before_sdk_trace_has_session_id(tmp_path, monkeypatch, native_started):
-    calls = []
-
-    async def invoke(workspace, root, book, item, invocation, session, new_session_id, timeout, marker):
-        calls.append((session, new_session_id))
-        if len(calls) == 1:
-            raise KeyboardInterrupt
-        atomic_write_json(marker, {"status": "succeeded", "placeholder": True})
-        return SimpleNamespace(error=None, status="succeeded")
-
-    monkeypatch.setattr(verifier, "_invoke", invoke)
-    monkeypatch.setattr(verifier, "_native_session_exists", lambda identity, workspace: native_started)
-    book = {"invocation_id": "interrupted", "run_id": "r", "enabled": ["accuracy"]}
-    task = Task("verify-test", verifier.KIND, "DOMAIN_KERNEL", 1, {"item": "accuracy", "book": book})
-    ctx, deps = RunnerContext(task, tmp_path), SimpleNamespace(run_dir=tmp_path)
-    with pytest.raises(KeyboardInterrupt):
-        verifier.execute(ctx, deps)
-    assert verifier.execute(ctx, deps).ok
-    _, identity = calls[0]
-    assert identity
-    assert calls[1] == ((identity, None) if native_started else (None, identity))
 
 
 def test_timeout_survives_cleanup_retry(tmp_path, monkeypatch):

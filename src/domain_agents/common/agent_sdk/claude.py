@@ -258,8 +258,6 @@ class ClaudeInvocation:
         }
         if self.call.resume is not None:
             options["resume"] = self.call.resume
-        elif self.call.new_session_id is not None:
-            options["extra_args"] = {"session-id": self.call.new_session_id}
         if self.call.max_turns is not None:
             options["max_turns"] = self.call.max_turns
         return cc.ClaudeAgentOptions(**options)
@@ -383,10 +381,9 @@ class ClaudeInvocation:
             if message.subtype == "init":
                 self.runtime_tools = set(message.data.get("tools", []))
         if session:
-            expected = self.call.resume or self.call.new_session_id
-            if expected and session != expected:
+            if self.call.resume and session != self.call.resume:
                 raise ClaudeFailure(
-                    "resume_session_mismatch", "Runtime returned a different session than requested"
+                    "resume_session_mismatch", "Runtime returned a different session instead of resuming"
                 )
             self.session_id = session
             # 尽早写恢复标识，执行后半段超时也能保留已建立的 session。

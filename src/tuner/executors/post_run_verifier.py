@@ -1,4 +1,4 @@
-"""One independent SDK conversation per tuning invocation, with per-item receipts."""
+"""Run each post-run verification item in an independent SDK conversation."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import time
-import uuid
 from dataclasses import replace
 from importlib.resources import files
 from pathlib import Path
@@ -43,19 +42,7 @@ def read(path):
         return None
 
 
-def _session(run_dir, invocation):
-    digest = hashlib.sha256(invocation.encode()).hexdigest()[:24]
-    stamp = read(run_dir / "agent-sdk" / "invocations" / digest / "session.json") or {}
-    return stamp.get("backend_session_id")
-
-
-def _native_session_exists(session_id, workspace):
-    from claude_agent_sdk import get_session_info
-
-    return get_session_info(session_id, directory=str(workspace)) is not None
-
-
-async def _invoke(workspace, run_dir, book, item, invocation, session, new_session_id, timeout, marker):
+async def _invoke(workspace, run_dir, book, item, invocation, timeout, marker):
     from domain_agents.common.agent_sdk.config import AgentConfig
     from domain_agents.common.agent_sdk.models import AgentCall, ToolPolicy, ToolRegistry
     from domain_agents.common.agent_sdk.sdk import AgentSDK
@@ -81,7 +68,7 @@ async def _invoke(workspace, run_dir, book, item, invocation, session, new_sessi
                      tool_registry=tools, subagents={}, run_id=book["run_id"],
                      invocation_id=invocation, prompt=json.dumps({**book, "test": item}, ensure_ascii=False),
                      workspace=workspace, run_dir=run_dir, timeout_sec=timeout,
-                     approval_policy="approve", resume=session, max_turns=5, new_session_id=new_session_id)
+                     approval_policy="approve", max_turns=5)
     async with AgentSDK() as sdk:
         return await sdk.run(call)
 
@@ -102,12 +89,6 @@ def _execute_legacy(context, deps):
     marker = workspace / f"{item}.json"
     calls_path = workspace / "calls.json"
     calls = read(calls_path) or []
-    identity_path = workspace / "session-id.json"
-    identity = read(identity_path)
-    if identity is None:
-        identity = next((value for call in reversed(calls) if (value := _session(root, call))), None)
-        identity = identity or str(uuid.uuid4())
-        atomic_write_json(identity_path, identity)
     if calls:
         mark = _reap_mark(book)
         reap_by_mark(mark)
@@ -119,36 +100,29 @@ def _execute_legacy(context, deps):
     if marker.exists():
         metrics = read(marker)
     else:
-        session = next((value for call in reversed(calls) if (value := _session(root, call))), None)
-        invocation = f"post-run:{book['invocation_id']}:{item}:{len(calls)}"
+        prefix = f"post-run:{book['invocation_id']}:{item}:"
+        invocation = f"{prefix}{len(calls)}"
         budget = min(90.0, context.extra.get("post_run_seconds", float("inf")))
-        metrics = {"status": "timeout", "detail": "run budget exhausted", "session_id": session}
-        if budget > 0:
+        metrics = {"status": "timeout", "detail": "run budget exhausted"}
+        if any(call.startswith(prefix) for call in calls):
+            metrics = {"status": "failed", "detail": "Previous verifier invocation ended without a result"}
+        elif budget > 0:
             try:
-                # The orchestrator may die after the CLI persists the transcript but
-                # before its init message is written to our trace. Reuse that exact ID.
-                if session is None and calls and _native_session_exists(identity, workspace):
-                    session = identity
                 atomic_write_json(calls_path, [*calls, invocation])
-                result = asyncio.run(_invoke(workspace, root, book, item, invocation, session,
-                                             None if session else identity, budget, marker))
+                result = asyncio.run(_invoke(workspace, root, book, item, invocation, budget, marker))
                 metrics = read(marker) or {"status": "failed", "detail": str(result.error or "placeholder not called")}
                 if metrics["status"] != "succeeded" and result.status == "timed_out":
                     metrics["status"] = "timeout"
             except Exception as exc:
                 metrics = read(marker) or {"status": "failed", "detail": str(exc)}
-            metrics["session_id"] = _session(root, invocation) or session
         atomic_write_json(marker, metrics)
-    if "session_id" not in metrics:
-        calls = read(workspace / "calls.json") or []
-        metrics["session_id"] = next((value for call in reversed(calls) if (value := _session(root, call))), None)
     metrics.update(invocation_id=book["invocation_id"], test=item)
     if metrics["status"] == "succeeded":
         return succeeded(metrics=metrics)
     return failed(metrics.get("detail", metrics["status"]), f"verification_{metrics['status']}", metrics=metrics)
 
 
-async def _run_aisbench(workspace, root, book, invocation, session, identity, timeout, request, envelope):
+async def _run_aisbench(workspace, root, book, invocation, timeout, request, envelope):
     from domain_agents.common.agent_sdk.config import AgentConfig
     from domain_agents.common.agent_sdk.models import AgentCall
     from domain_agents.common.agent_sdk.sdk import AgentSDK
@@ -159,12 +133,11 @@ async def _run_aisbench(workspace, root, book, invocation, session, identity, ti
     # Use the same backend as the tuning role, without implicitly enabling its tools.
     backend = AgentConfig.load(Path(book["config"])).resolve_role(book["role"]).backend
     backend = replace(backend, env={**backend.env, ENV_REAP_MARK: _reap_mark(book)})
-    # The AISBench role runs as this verifier turn, not as a new native session.
     # Its endpoint and files come from the frozen order; the model cannot change them.
     pkg = files("domain_agents.aisbench")
     runtime = Path(request["nodes"]["control"]["allowed_root"]) / request["task"]["id"]
     delivery = Path(request["deliverables"]["local_dir"]) / request["task"]["id"]
-    # The runtime has its own durable identity and must survive a verifier restart.
+    # The runtime has its own durable identity for cleanup after an interruption.
     # Unset the SDK reap mark only for the native runtime startup command.
     locality = ("Use local transport (self=true) and the eval-only tester workaround."
                 if request["evaluation"]["tester"].get("container") else "Use the configured SSH target.")
@@ -173,12 +146,10 @@ async def _run_aisbench(workspace, root, book, invocation, session, identity, ti
                      mcp_servers=evaluator.mcp_servers, tool_policy=evaluator.tool_policy,
                      tool_registry=evaluator.tool_registry, subagents={}, run_id=book["run_id"],
                      invocation_id=invocation, workspace=workspace, run_dir=root,
-                     approval_policy="approve", timeout_sec=timeout, resume=session,
-                     new_session_id=None if session else identity,
+                     approval_policy="approve", timeout_sec=timeout,
                      prompt=f"AISBench package root: {pkg}. Read frozen envelope {envelope}. "
                             f"Runtime task root: {runtime}. Delivery directory: {delivery}. {locality} "
                             "Execute exactly one eval_only case against the already deployed candidate. "
-                            "If this task exists, recover its original operation, cursor and nonce. "
                             "Never submit a duplicate operation. Do not start or stop the candidate service. "
                             f"Run the start-task CLI with env -u {ENV_REAP_MARK} so its owned runtime "
                             "can be reconciled independently after interruption.")
@@ -218,30 +189,27 @@ def _item_deadline(workspace, item, book, settings, run_deadline, now):
     return min(saved, run_deadline - CLEANUP_RESERVE - REPORT_ALLOWANCE)
 
 
-def _measure(root, workspace, book, item, resolved, manager, state, deadline, identity):
+def _measure(root, workspace, book, item, resolved, manager, state, deadline):
     from tuner.executors import post_run_aisbench as ais
 
     request, envelope, report_path = ais.prepare(root, workspace, book, item, resolved, state, deadline)
     report = read(report_path)
     if report is None or (report.get("status") or {}).get("cleanup") == "UNKNOWN":
-        runtime = ais.runtime_path(root, request)
-        recovering = (runtime / ".runtime" / "launch-receipt.json").is_file()
-        if not recovering and deadline <= time.time():
+        calls_path = workspace / "calls.json"
+        calls = read(calls_path) or []
+        prefix = f"post-run:{book['invocation_id']}:{item}:"
+        # Reconcile the existing task during cleanup without relaunching the SDK.
+        if any(call.startswith(prefix) for call in calls):
+            raise ValueError("Previous verifier invocation ended without a usable AISBench report")
+        if deadline <= time.time():
             raise TimeoutError("Verification budget exhausted before AISBench launch")
         sdk_deadline = min(deadline + ais.REPORT_ALLOWANCE,
                            state.get("deadline_epoch", float("inf")) - ais.CLEANUP_RESERVE)
         if sdk_deadline <= time.time():
             raise TimeoutError("Verification item budget exhausted")
-        calls_path = workspace / "calls.json"
-        calls = read(calls_path) or []
-        session = next((s for call in reversed(calls) if (s := _session(root, call))), None)
-        if session is None and calls and _native_session_exists(identity, workspace):
-            session = identity
-        invocation = f"post-run:{book['invocation_id']}:{item}:{len(calls)}"
+        invocation = f"{prefix}{len(calls)}"
         atomic_write_json(calls_path, [*calls, invocation])
-        # Native limit is frozen in top_input. The SDK deadline is independently
-        # enforced and cannot be renewed by recovering the old task.
-        result = asyncio.run(_run_aisbench(workspace, root, book, invocation, session, identity,
+        result = asyncio.run(_run_aisbench(workspace, root, book, invocation,
                                          max(0.01, sdk_deadline - time.time()), request, envelope))
         if result.status == "timed_out" and read(report_path) is None:
             raise TimeoutError("AISBench verification timed out")
@@ -322,11 +290,6 @@ def _execute_real(context, deps):
         return _cleanup_pending(workspace, ValueError("Verification task book differs from its original invocation"))
     if not brief.exists():
         atomic_write_json(brief, book)
-    identity_path = workspace / "session-id.json"
-    identity = read(identity_path)
-    if identity is None:
-        identity = str(uuid.uuid4())
-        atomic_write_json(identity_path, identity)
     marker = workspace / f"{item}.json"
     manager = DeploymentManager(workspace / "deployment")
     metrics = read(marker)
@@ -337,7 +300,7 @@ def _execute_real(context, deps):
     if metrics is None:
         started = time.monotonic()
         metrics = {"protocol": PROTOCOL, "invocation_id": book["invocation_id"],
-                   "slot": book.get("slot"), "test": item, "session_id": identity}
+                   "slot": book.get("slot"), "test": item}
         if not book.get("target"):
             if book.get("target_error"):
                 metrics.update(status="failed", detail=book["target_error"])
@@ -381,7 +344,7 @@ def _execute_real(context, deps):
                                           deadline_epoch=hard)
                 metrics["service_session"] = state["session_id"]
                 deadline = _item_deadline(workspace, item, book, settings, hard, time.time())
-                metrics.update(_measure(root, workspace, book, item, resolved, manager, state, deadline, identity))
+                metrics.update(_measure(root, workspace, book, item, resolved, manager, state, deadline))
             except Exception as exc:
                 metrics.update(status="timeout" if isinstance(exc, TimeoutError) else "failed", detail=str(exc))
         metrics["elapsed_sec"] = round(time.monotonic() - started, 2)

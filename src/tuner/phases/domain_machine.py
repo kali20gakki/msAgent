@@ -734,8 +734,6 @@ def _collect_outcome_of(row: dict[str, Any] | None) -> str | None:
     """domain.collect 行 → 收账结果分型（delivered/still_running/失败形态）。"""
     if row is None:
         return None
-    if row.get("state") in {"queued", "running"} or row.get("error_class") == "dead_holder":
-        return None
     if not _task_succeeded(row):
         metrics = _metrics_of(row)
         if metrics.get("human_required") == "post_run_cleanup_pending":

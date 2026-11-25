@@ -722,32 +722,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     workspace.mkdir(parents=True, exist_ok=True)
     brief_path = workspace / BRIEF_FILE_NAME
     supervised = _is_kernel_entry(slot, invocation)
-    previous = read_spawn_record(workspace) or {}
-    pending_launch = workspace / "spawn.pending.json"
-    if (previous.get("post_run_verification") and previous.get("pid")
-            and previous.get("spawn_attempt") == int(params.get("spawn_attempt") or 1)):
-        # A crash just after publishing spawn.json can leave its launch intent behind.
-        pending_launch.unlink(missing_ok=True)
-        return succeeded(metrics={"pid": previous["pid"], "reap_mark": previous["reap_mark"],
-                                  "recovered_spawn": True})
-    if pending_launch.exists():
-        from tuner.state.artifacts import atomic_write_json
-
-        try:
-            pending = json.loads(pending_launch.read_text(encoding="utf-8"))
-            mark = pending["reap_mark"]
-            holders = [pid for pid in _reap_candidate_pids()
-                       if (_proc_environ(pid) or {}).get(ENV_REAP_MARK) == mark and _pid_alive(pid)]
-            if pending.get("spawn_attempt") != int(params.get("spawn_attempt") or 1) or len(holders) != 1:
-                raise ValueError("cannot prove the identity of the interrupted launch")
-            pending["pid"] = holders[0]
-            atomic_write_json(workspace / SPAWN_FILE_NAME, pending)
-            pending_launch.unlink()
-            return succeeded(metrics={"pid": holders[0], "reap_mark": mark, "recovered_spawn": True})
-        except (OSError, ValueError, KeyError) as exc:
-            return failed(f"发车中断且不能确认进程身份：{exc}。请核对 {pending_launch} 和子进程后再恢复",
-                          ERROR_CONTRACT,
-                          metrics={"human_required": "interrupted_domain_launch"})
+    previous = (read_spawn_record(workspace) or {}) if supervised else {}
     prior_exit = None
     retry = previous.get("kernel_exit_protocol") == 1 and int(params.get("spawn_attempt") or 1) > 1
     if retry:
@@ -974,7 +949,25 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # next attempt's failure class. spawn.json points collect to the current logs.
     stdout_path = workspace / (f"spawn.{reap_mark}.stdout.log" if retry else STDOUT_LOG_NAME)
     stderr_path = workspace / (f"spawn.{reap_mark}.stderr.log" if retry else STDERR_LOG_NAME)
+    try:
+        if reopened_receipt:
+            reopened_receipt[0].replace(reopened_receipt[1])
+        pid = _launch(
+            argv,
+            env=env,
+            cwd=workspace,
+            stdout_path=stdout_path,
+            stderr_path=stderr_path,
+        )
+    except OSError as exc:
+        return failed(
+            f"插件进程起不来（{type(exc).__name__}: {exc}）——argv 首项 "
+            f"{argv[0]!r}（核对注册件 invocation 的可执行面）",
+            ERROR_SCRIPT,
+        )
+
     record = {
+        "pid": pid,
         "argv": argv,
         "slot": slot,
         "entry": str(params.get("entry") or ""),
@@ -993,22 +986,14 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "stderr_log": str(stderr_path),
         **retry_state,
     }
-    from tuner.state.artifacts import atomic_write_json
-
     if supervised:
+        from domain_agents.kernel.contracts import atomic_json
         record["kernel_exit_protocol"] = 1
-    if verification is not None:
-        atomic_write_json(pending_launch, record)
-    try:
-        if reopened_receipt:
-            reopened_receipt[0].replace(reopened_receipt[1])
-        pid = _launch(argv, env=env, cwd=workspace, stdout_path=stdout_path, stderr_path=stderr_path)
-    except OSError as exc:
-        pending_launch.unlink(missing_ok=True)
-        return failed(f"插件进程起不来（{type(exc).__name__}: {exc}）——argv 首项 {argv[0]!r}", ERROR_SCRIPT)
-    record["pid"] = pid
-    atomic_write_json(workspace / SPAWN_FILE_NAME, record)
-    pending_launch.unlink(missing_ok=True)
+        atomic_json(workspace / SPAWN_FILE_NAME, record)
+    else:
+        (workspace / SPAWN_FILE_NAME).write_text(
+            json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
 
     rel_brief = _rel(deps, brief_path)
     rel_spawn = _rel(deps, workspace / SPAWN_FILE_NAME)

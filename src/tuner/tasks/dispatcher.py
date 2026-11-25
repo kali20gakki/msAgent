@@ -315,9 +315,8 @@ class Dispatcher:
             self._commit(task, result)
             return result
 
-        resumable = {"domain.spawn", "domain.collect", "domain.post_run_verifier",
-                     "baseline.aisbench_perf", "baseline.aisbench_gpqa"}
-        holder = {"lease_id": f"pid:{os.getpid()}"} if task.kind in resumable else {}
+        aisbench_tasks = {"domain.post_run_verifier", "baseline.aisbench_perf", "baseline.aisbench_gpqa"}
+        holder = {"lease_id": f"pid:{os.getpid()}"} if task.kind in aisbench_tasks else {}
         self.store.update_task(
             task.task_id, state="running", attempt=task.attempt, started_at=_now(), **holder
         )
