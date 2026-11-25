@@ -146,3 +146,14 @@ def test_launcher_installs_only_after_cleanup_and_independent_approval(tmp_path,
         with pytest.raises(ContractError, match='independent review'):
             asyncio.run(invoke)
         assert events == ['agent', 'cleanup', 'review']
+
+
+def test_post_run_verifies_installed_files_without_writing(tmp_path, monkeypatch):
+    context, _, roots, result, _ = setup_install(tmp_path, monkeypatch)
+    install.install_best(context, result)
+    proposal = json.loads((context.workspace / 'proposals/best.json').read_text(encoding='utf-8'))
+    install.verify_installed_delivery(context, result, proposal)
+    (roots['decode'] / 'op.py').write_text('VALUE = 99\n')
+    with pytest.raises(ContractError, match='fingerprint changed'):
+        install.verify_installed_delivery(context, result, proposal)
+    assert (roots['decode'] / 'op.py').read_text() == 'VALUE = 99\n'

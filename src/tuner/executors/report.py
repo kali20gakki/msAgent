@@ -566,6 +566,34 @@ def _domain_skip_lines(run_dir: Path) -> list[str]:
     ]
 
 
+def _post_run_lines(run_dir: Path) -> list[str]:
+    """Render terminal verifier receipts; never interpret them as routing verdicts."""
+    lines = []
+    root = run_dir / "post-run-verification"
+    for directory in sorted(root.glob("*")):
+        for item, label in (("accuracy", "精度"), ("performance", "性能")):
+            path = directory / f"{item}.json"
+            receipt = _read_json_dict(path)
+            if not receipt:
+                continue
+            if receipt.get("placeholder"):
+                state = "历史占位"
+            elif receipt.get("cleanup_confirmed") is not True:
+                state = "清场待确认"
+            else:
+                state = receipt.get("status", "unknown")
+            candidate = receipt.get("candidate_id") or "无候选"
+            values = []
+            for key, unit in (("accuracy_pct", "%"), ("throughput_median", " token/s"), ("elapsed_sec", " s")):
+                value = receipt.get(key)
+                if type(value) in {int, float}:
+                    values.append(f"{value:.2f}{unit}")
+            readings = f"（{', '.join(values)}）" if values else ""
+            lines.append(f"- {receipt.get('slot') or 'domain'} / {candidate} / {label}："
+                         f"{state}{readings}，[{path.name}]({path.relative_to(run_dir).as_posix()})")
+    return ["", "## 调优后置验证", "", *lines] if lines else []
+
+
 def _kernel_deliveries(run_dir: Path) -> list[tuple[str, dict[str, Any]]]:
     """出：KERNEL agent 各次调用的交卷件（``(工作区名, kernel_result)``，
     按工作区名升序）。
@@ -935,6 +963,7 @@ def write_final_report(
         lines += _caveat_lines(baseline, hotspots)
 
         lines += _domain_skip_lines(run_dir)
+        lines += _post_run_lines(run_dir)
         from tuner.round_budget import finalize_usage, summary, progress_lines
         finalize_usage(run_dir, stop_reason)
         round_summary = summary(run_dir)

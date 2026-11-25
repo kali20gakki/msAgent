@@ -1384,7 +1384,15 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             terminal = "no_candidate"
         else:
             terminal = status or "failed"
-        metrics["post_run_book"] = {**verification, "run_id": extra.get("run_id", deps.run_dir.name),
+        target = {}
+        if verification.get("protocol") and result.ok and metrics.get("proposals") == 1:
+            from tuner.executors.post_run_target import freeze
+
+            try:
+                target["target"] = freeze(deps.run_dir.resolve(), brief_path.resolve(), result_path.resolve())
+            except (OSError, ValueError, KeyError, TypeError, IndexError, StopIteration) as exc:
+                target["target_error"] = str(exc)
+        metrics["post_run_book"] = {**verification, **target, "run_id": extra.get("run_id", deps.run_dir.name),
                                     "invocation_id": record["reap_mark"], "slot": slot,
                                     "terminal": terminal, "agent_status": status,
                                     "delivery_refs": [entry["path"] for entry in result.artifacts

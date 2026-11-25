@@ -104,18 +104,19 @@ def _normalize(report, mode, task_id, delivery, service, params):
             "truncated_samples": truncated, "max_out_len": params["max_out_len"]}
 
 
-def _request(root, mode, resolved, session):
+def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec=None,
+             accuracy_load=None, timeout_seconds=None, service_prefix="baseline"):
     ais = resolved["aisbench_args"]
     preflight = read(root / "baseline/preflight_report.json") or {}
-    spec = read(root / "bench_spec.json")["perf"]
-    task_id = "bp" if mode == "perf" else "ba"
+    spec = spec if spec is not None else read(root / "bench_spec.json")["perf"]
+    task_id = task_id or ("bp" if mode == "perf" else "ba")
     work = root / "a"
     if len(os.fsencode(work / task_id / ".runtime/control.sock")) > 107:
         raise ValueError("Run directory is too deep for the AISBench control socket")
     if any(path.is_symlink() for path in (work, *work.parents)):
         raise ValueError("AISBench work directory must not contain symlinks")
     work.mkdir(exist_ok=True)
-    delivery = root / "baseline/aisbench/delivery"
+    delivery = delivery or root / "baseline/aisbench/delivery"
     delivery.mkdir(parents=True, exist_ok=True)
     python = ais.get("python") or preflight.get("aisbench_python")
     if not python:
@@ -138,7 +139,7 @@ def _request(root, mode, resolved, session):
         if not re.fullmatch(r"[0-9a-f]{64}", container):
             raise ValueError("Set aisbench.tester_container_id to the full ID of the current tester container")
         tester.update(container={"id": container}, container_work_root=str(work / f"{task_id}-t"))
-    service_id = "baseline-" + sha256(str(session["id"]).encode()).hexdigest()[:16]
+    service_id = f"{service_prefix}-" + sha256(str(session["id"]).encode()).hexdigest()[:16]
     health_path = "/v1/models"
     deployment = resolved.get("deployment") or {}
     endpoint = deployment.get("endpoint") or {}
@@ -163,9 +164,6 @@ def _request(root, mode, resolved, session):
         gpqa = Path(ais["gpqa_dataset_dir"]).expanduser().resolve(strict=True)
         if not (gpqa / "gpqa_diamond.csv").is_file():
             raise ValueError("aisbench.gpqa_dataset_dir must contain the full gpqa_diamond.csv")
-        perf = read(root / PERF_PATH)
-        if perf["service_session"] != session:
-            raise ValueError("Original service changed after baseline performance; start a fresh baseline")
         capacities = [int(resolved["serve_args"]["max_model_len"])]
         for instance in (resolved.get("deployment") or {}).get("services", []):
             argv = instance.get("argv", [])
@@ -176,10 +174,20 @@ def _request(root, mode, resolved, session):
                     capacities.append(int(arg.split("=", 1)[1]))
         max_out = min(min(capacities) - 1024, 32768)
         _positive(max_out, "GPQA generation budget")
-        timeout = max(3600, math.ceil(198 * max_out / perf["throughput_median"] * 1.5))
-        params = {"max_out_len": max_out, "timeout_seconds": timeout, "concurrency": int(spec["concurrency"])}
+        if accuracy_load is None:
+            perf = read(root / PERF_PATH)
+            if perf["service_session"] != session:
+                raise ValueError("Original service changed after baseline performance; start a fresh baseline")
+            timeout = max(3600, math.ceil(198 * max_out / perf["throughput_median"] * 1.5))
+            params = {"max_out_len": max_out, "timeout_seconds": timeout, "concurrency": int(spec["concurrency"])}
+        else:
+            if accuracy_load.get("max_out_len", max_out) > max_out:
+                raise ValueError("Candidate cannot serve the frozen GPQA output limit")
+            params = {"max_out_len": max_out, **accuracy_load}
         tester["datasets"] = {"gpqa": {"type": "aisbench_task", "task": "gpqa_gen_0_shot_str", "path": str(gpqa)}}
         evaluation["dataset"] = {"id": "gpqa", "split": "diamond", "scope": "full"}
+    if timeout_seconds is not None:
+        params["timeout_seconds"] = timeout_seconds
     evaluation["params"] = params
     return {"schema_version": "top-input/2", "task": {"id": task_id, "action": "eval_only", "eval_mode": mode,
                                                       "control_node": "control"},
@@ -262,8 +270,7 @@ def execute(context, deps, mode):
         if _service_session(deps, resolved) != session:
             raise ValueError("Original service changed during baseline evaluation")
         report = read(report_path)
-        raw_refs = ([report["perf"][0][key] for key in ("result", "normalized")] if mode == "perf"
-                    else report["accuracy"]["evidence"])
+        raw_refs = _report_refs(report, mode)
         refs = [p.relative_to(root).as_posix() for p in
                 (top, envelope, report_path, *(_evidence(evidence_roots, ref) for ref in raw_refs))]
         metrics.update(service_session=session, baseline_protocol=PROTOCOL, evidence_refs=refs)
@@ -274,6 +281,11 @@ def execute(context, deps, mode):
         return failed(f"AISBench 基线 {mode} 未通过：{exc}。请核对派单和原生证据后恢复；不兼容时更换测试环境",
                       ERROR_CONTRACT,
                       metrics={"human_required": "aisbench_baseline_rejected"})
+
+
+def _report_refs(report, mode):
+    return ([report["perf"][0][key] for key in ("result", "normalized")] if mode == "perf"
+            else report["accuracy"]["evidence"])
 
 
 def register(registry, deps):

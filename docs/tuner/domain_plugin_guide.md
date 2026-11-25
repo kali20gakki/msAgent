@@ -66,6 +66,10 @@ kernel 进程在工作区另写两份状态件：`kernel_exit.json`（每次尝�
 
 ## 后置验证开关
 
-编排器只读取登记了 `agent-sdk.yaml` 和角色 ID 的域代理（当前为 Kernel、OptiX）。在相应角色下设置 `post_run_accuracy_test` 或 `post_run_performance_test`，两项都是布尔值，缺省关闭。Serving stub 不读取 SDK 配置。开关在每次发车时冻结；恢复不重读开关。开启后，子进程退出并清场才进入独立 SDK 会话，两项全开时先精度、后性能。当前入口只记占位结果，不运行压测、不更改调优交付或配额。
+编排器只读取登记了 `agent-sdk.yaml` 和角色 ID 的域代理（当前为 Kernel、OptiX）。在相应角色下设置 `post_run_accuracy_test` 或 `post_run_performance_test`，两项都是布尔值，缺省关闭。Serving stub 不读取 SDK 配置。开关在每次发车时冻结；恢复不重读开关。开启后，子进程退出并清场才进入独立 SDK 会话，两项全开时先精度、后性能。新启动的调用使用真实 AISBench 工单。在原有路由或重试前，编排器用通过收账的候选部署一次独立服务，保存模型指纹、原生报告、指标及耗时，评测并清场后继续原流程；不改变调优交付或配额。没有候选时逐项记 `skipped_no_candidate`。历史占位调用按原协议恢复。
+
+精度使用全量 GPQA-Diamond（198 题，最多允许 9 题截断）；性能使用冻结负载的稳态结果，`SUMMARY_TIMING_MISMATCH` 不降级。两项全开时共用验证会话和候选服务，先精度后性能。单项失败后正常清场仍会尝试下一项；如果进程清场无法确认，编排停在当前调用，待确认后 `resume --unblock`。已收账的评测不会重跑。
+
+只切换已登记角色的开关，无需新增路由。交付须可复测：配置快照需保留可装载的完整配置；Kernel 有文件改动时须有匹配的运行时安装回执；OptiX PD 须有与已验证 winner 匹配的进程启动归档。缺失或变更的交付会产生具名失败。评测时限配置在 `e2e_config.yaml` 的 `aisbench` 段：`post_run_accuracy_timeout_seconds` 默认 `7200`，`post_run_performance_timeout_seconds` 默认 `1800`，均受 run 剩余预算约束。
 
 新 run 的原始服务基线使用 AISBench，先测一次稳态性能，再测一次全量 GPQA-Diamond。设置 `aisbench.gpqa_dataset_dir` 为 tester 可读且包含 `gpqa_diamond.csv` 的目录；若 tester 在容器内且环境未给完整容器 ID，设置 `aisbench.tester_container_id`；在容器外运行时，用 `aisbench.tester_host` 指定可访问当前 tester 的 SSH 目标。稳态结果未通过证据校验时停在基线，不回退到 total。旧 run 沿用原基线协议。

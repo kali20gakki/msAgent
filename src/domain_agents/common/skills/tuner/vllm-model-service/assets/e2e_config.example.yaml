@@ -55,6 +55,8 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 #   # 空 = 当前环境。先用 aisbench-model-benchmark/scripts/check_aisbench_env.py 复核通过
 #   env_cmd: "conda activate ais_bench"
 #   gpqa_dataset_dir: /datasets/gpqa  # 新 run 的精度基线；目录含 gpqa_diamond.csv
+#   post_run_accuracy_timeout_seconds: 7200
+#   post_run_performance_timeout_seconds: 1800
 #   tester_container_id: "<完整 64 位容器 ID>"  # 在容器内且无法从环境取到完整 ID 时配置
 #   tester_host: "user@tester"  # 在容器外运行时，指向当前 tester 的 SSH 入口
 #   # AISBench 所在的 python 解释器（绝对路径）。留空 = 控制面自动探测：

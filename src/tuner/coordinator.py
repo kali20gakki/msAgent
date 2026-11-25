@@ -1553,7 +1553,8 @@ class Coordinator:
                 and bool(record.get("pid")))
 
     def _post_run_pending(self, outcome: TickOutcome | None = None) -> bool:
-        from tuner.executors.post_run_verifier import KIND
+        from tuner.executors.post_run_aisbench import TASK_LEDGER_LIMIT
+        from tuner.executors.post_run_verifier import KIND, PROTOCOL
         from tuner.tasks.model import Task
 
         if not pm.is_domain_phase(self.machine.phase):
@@ -1583,15 +1584,20 @@ class Coordinator:
                 if any(r["state"] == "running" for r in matches):
                     outcome.progressed = True
                     return True
+                real = book.get("protocol") == PROTOCOL
+                timeout = TASK_LEDGER_LIMIT if real else 100
+                resources = ["service", "port"] if real and book.get("target") else []
                 if queued:
                     task = Task.from_row(queued)
                 else:
                     task = self._plan_context(self.machine.phase, self.machine.round_no, {}).task(
-                        KIND, {"book": book, "item": item}, side_effects=["post_run_verification"], timeout_sec=100)
+                        KIND, {"book": book, "item": item}, resources=resources,
+                        side_effects=["post_run_verification"], timeout_sec=timeout)
                     if not self.dispatcher.submit(task):
                         return True
                 task.side_effects = ("post_run_verification",)
-                task.timeout_sec = 100
+                task.requires_resources = resources
+                task.timeout_sec = timeout
                 deadline = getattr(self, "_run_deadline", None)
                 budget = deadline - time.monotonic() if deadline is not None else float("inf")
                 self._refresh_workflow_state(dispatched_step=KIND)
@@ -1599,6 +1605,10 @@ class Coordinator:
                 self._progress_note(KIND, result)
                 outcome.tasks.append(task.task_id)
                 outcome.progressed = True
+                if result.status == "blocked" and result.metrics.get("human_required"):
+                    outcome.stop_reason = "blocked"
+                    outcome.detail = result.error
+                    self._record_stop("blocked", outcome.detail)
                 return True
             if (outcome is not None and row["state"] == "failed"
                     and Task.from_row(row).params.get("spawn_attempt")

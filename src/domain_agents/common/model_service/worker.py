@@ -232,6 +232,20 @@ def main(request, worker_source):
         with lock.open("x"):
             pass
         spec = {**request["spec"], "token": request["token"], "env": env}
+        if request.get("payload_files"):
+            try:
+                staging = root / "payload"
+                staging.mkdir(exist_ok=False)
+                for name, content in request["payload_files"].items():
+                    if Path(name).name != name or name in {".", ".."} or "\\" in name:
+                        raise ValueError("invalid service payload filename")
+                    with (staging / name).open("xb") as stream:
+                        stream.write(content.encode("utf-8"))
+                spec["cwd"] = str(staging)
+            except Exception:
+                # No supervisor has started; allow compensation to prove absence.
+                save(root / "state.json", {"state": "stopped", "reason": "payload staging failed"})
+                raise
         # Compute local lease expiry from remaining duration to avoid extending
         # resource ownership when the remote wall clock differs from controller.
         spec["deadline"] = time.time() + max(0, request["remaining_seconds"])
