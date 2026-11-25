@@ -13,7 +13,7 @@
 - 模型部署/释放经 vllm-model-service 的共享 `python -m domain_agents.common.model_service` CLI 执行，整网性能按 D 段选择与框架基线一致的 AISBench 入口，供载仍用现有脚本；`baseline_reference.launch.argv/env/recipe_ref` 仍是起服配置单源，resolved.deployment 在场时完整消费节点与服务图——必须保持模型、并行度、端口和 served-model-name 等冻结语义。量具外挂 spec 时先核 sha256 再读取。
 - `process.workspace_dir` 是可写根，外部读取限 read_only_paths。从授权源码复制隔离工程到工作区，保留已有用户改动；不原地覆盖只读安装体，不写框架 baseline/、state/ 或 coordinator.db。
 - 当前框架调用均为租借型，只使用 resource_grant 的节点、卡、端口和期限。独立支持库的无租约 CPU fixture 不代表 NPU/模型验证。多机算子支持库使用 `multi_node_npu` 和显式 `targets`：先 `inspect-targets --allow-execution` 核验逐节点解释器、容器、源码及安装体，再冻结目标映射后 prepare。`identity.hardware.topology/nodes` 是身份，`resource_grant` 是资源授权；两者均不隐含 SSH、容器、源码路径或共享文件系统。普通算子可在多机 grant 中用 `single_node_npu` + 冻结 `execution_host` 选定节点；通信算子须使用覆盖全部参与节点的 collective harness。
-- 读取 `TUNER_DOMAIN_E2E_TIMEOUT_S`，与租期、process.deadline_wall_clock_s、run 可支配余量取最小值并扣除已耗时。deadline_wall_clock_s 是本次墙钟预算秒数，不是 Unix 时间戳。模型思考、编译、测量和离线解析都计时，预留回退、清场、原子交卷时间，collect 宽限不是实验预算。
+- 新任务以 `process.budget_control` 为预算单源，按下文“轮次与时间上限”执行；没有配置的维度不限。仅旧任务没有此字段时，读取 `TUNER_DOMAIN_E2E_TIMEOUT_S`，与租期、process.deadline_wall_clock_s、run 可支配余量取最小值并扣除已耗时。deadline_wall_clock_s 是墙钟预算秒数，不是 Unix 时间戳。模型思考、编译、测量和离线解析都计时，预留回退、清场、原子交卷时间。
 - 预算是最长允许时间，不是必须运行的时长。禁止用 sleep、定时轮询空文件或无实验的后台进程等待租约到期；模型感觉“预算不足”不能伪造 budget_exhausted。仍有可执行候选就继续工作；有真实阻塞则按 R 的 workflow-handoff 及时交接，不修改会话时钟或冻结 brief。
 
 - TUNER_DOMAIN_REAP_MARK 是宿主资源归属标识，不改写、不主动注入实验子进程。记录本次 PID/PGID 并主动停净，宿主回收只作兜底。
@@ -230,9 +230,48 @@ python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" workflow-
 
 ## 4. 内部产物与恢复
 
-### 精确轮次模式（process.round_budget 在场时优先适用）
+### 轮次与时间上限（process.budget_control 在场时优先适用）
 
-本次 assigned_rounds 是必须完成且不得超过的完整热点闭环数量，不是 SDK turns、
+新任务的 `process.round_budget.semantics=cap`。`assigned_rounds` / `budget_control.max_rounds`
+是完整热点闭环的最多轮数，null 表示不限；`budget_control.deadline_epoch` 是固定的优化截止
+时间，null 表示不限。两者同时配置时先达到一个就停止继续优化，目标达成、连续无收益、
+真实候选耗尽也可以提前结束。不要为了凑满额度空跑。业务轮与 SDK turns、检查点编号、
+同一算子的局部候选次数不同。未配置时不套用旧的 4 小时／250 turns 默认上限。
+
+时间从编排层第一次发车开始，重试沿用原开始时间和截止时间；剩余秒数＝deadline_epoch−
+当前时间，不重置、不每秒写计数。所有支持命令按 `budget_control` 消费预算，旧 lease/
+deadline_wall_clock_s/budget.max_turns 不作为新任务的优化上限。
+
+每次热点启动前、编译／测试等长步骤后及热点结束后执行 `workflow-evaluate`。
+有时间上限且准备开始下一热点时，先根据实际画像、基线或最近试验耗时估算完整闭环
+（改码、编译、测试、集成复测、保留／回退），提供证据：
+
+```bash
+python -m domain_agents.kernel --brief "$BRIEF" --run-root "$RUN_ROOT" workflow-evaluate \
+  --next-candidate-id <真实ID> --estimate-seconds <完整闭环预计秒数> \
+  --exit-seconds 120 --estimate-evidence workflow/<真实计时或画像日志>
+```
+
+程序取 `max(你的估算, 最近3个完整业务轮的最长耗时) × 1.25 + 收尾预留`，
+收尾预留至少120秒；剩余时间必须大于这个数才允许 `operator-start`。
+`action=estimate_required` 表示尚无可信估算，补证和估算，不能把未知耗时当0开始。
+`operator-start` 自动读取上一份判定中的估算并重新检查剩余时间。候选ID须一致。
+
+`action=stop` 后不再启动下一热点。`finish_operator_required=true` 表示当前尝试仍未
+保存：已有整网测量就完成真实保留／回退验证并 `operator-finish`；尚未整网测量且需要
+中断时，恢复开始时的实现并验证，trial.integration 写 `decision=rollback`、
+`final_state_verified=true`、实际 `effective_implementation` 和恢复证据，再执行
+`operator-abort --trial workflow/<trial>.json --model-rounds '[]'`，保存尝试但不增加完成轮数。
+不得用 abort 擦除已完成的模型测量。然后重跑 `workflow-evaluate`，恢复最终已验证 best、
+停止本角色服务、总结并通过原交付命令写结果。时间到不妨碍恢复验证和总结，编排层也不会
+因预算杀掉本角色；不得无限继续优化或故意等待到期。不可恢复错误如实交 failed/needs_input。
+
+下面的热点身份、integration 证据和检查点规则同样适用于上限模式。
+仅旧任务没有 `budget_control` 且没有 `semantics=cap` 时，才执行下述“必须跑满”的旧规则。
+
+### 旧任务精确轮次兼容规则
+
+旧任务的 assigned_rounds 是必须完成且不得超过的完整热点闭环数量，不是 SDK turns、
 局部改码次数或测量次数。目标达成、普通无收益都不提前结束；遵守 workflow-evaluate
 的 continue/stop 输出。单算子局部收敛后回 E/G 定位下一热点。
 

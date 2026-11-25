@@ -289,4 +289,3 @@ class StopScriptBoundaryTests(unittest.TestCase):
         self.assertIn('targets={group for group,marked in owners.items()', STOP_SCRIPT)
         self.assertIn('return {group for group in targets if group in current}', STOP_SCRIPT)
         self.assertIn('signal_groups(signal.SIGKILL,survivors())', STOP_SCRIPT)
-

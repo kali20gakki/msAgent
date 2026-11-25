@@ -193,9 +193,15 @@ class KernelRoleSDKTests(unittest.TestCase):
         self.assertTrue(AISBENCH_SKILLS.issubset({s.id for s in role.skills}))
         self.assertIn("tuner-workflow-controller", {s.id for s in role.skills})
         self.assertEqual(set(role.tool_policy.builtin), {"read_file", "search", "write_file", "edit_file", "shell"})
-        bound = role.bind({})
-        # E 相位委托的 profile-agent 与部署/评测/释放委托的 aisbench-agent 注册为
-        # 子代理；原生条件（同后端/同 env/无角色时限）在 native_agents 装配期判定。
+        from test_support import create_fixture
+        from domain_agents.kernel.context import KernelContext
+        from domain_agents.kernel.progress import RoleStateStore, tool_registry
+        with tempfile.TemporaryDirectory() as tmp:
+            brief, _ = create_fixture(Path(tmp))
+            progress = RoleStateStore(KernelContext.load(brief, Path(tmp)), "profile-test")
+            progress.initialize()
+            bound = role.bind({"kernel": tool_registry(progress)})
+        # 画像和评测分别委托给 profile-agent 和 aisbench-agent。
         self.assertEqual(set(bound.subagents), {PROFILE_AGENT_ROLE, AISBENCH_AGENT_ROLE})
         aisbench = bound.subagents[AISBENCH_AGENT_ROLE]
         self.assertEqual({s.id for s in aisbench.skills}, AISBENCH_AGENT_SKILLS)
@@ -208,7 +214,7 @@ class KernelRoleSDKTests(unittest.TestCase):
         self.assertEqual({s.id for s in child.skills}, PROFILE_AGENT_SKILLS)
         self.assertEqual(child.tool_policy.builtin, ("read_file", "search", "shell"))
         self.assertEqual(child.subagents, {})
-        self.assertEqual(bound.tool_policy.application, ())
+        self.assertEqual(bound.tool_policy.application, ("report_progress",))
         self.assertIsNone(bound.timeout_sec)
 
     def test_all_skill_resources_materialize(self):
@@ -305,12 +311,20 @@ class KernelRoleSDKTests(unittest.TestCase):
             return "fixture only", {"fixture": True}
 
         async def scenario(workspace):
+            from test_support import create_fixture
+            from domain_agents.kernel.context import KernelContext
+            from domain_agents.kernel.progress import RoleStateStore
+            from domain_agents.kernel.progress import tool_registry
+            brief, _ = create_fixture(workspace)
+            progress = RoleStateStore(KernelContext.load(brief, workspace), "sdk-profile-test")
+            progress.initialize()
             # 与 launcher 同口径：max_depth=1 才装配原生子代理（max_depth=0
             # 时配置里的 subagents 声明被静默跳过——sdk._run 的深度门）。
             async with AgentSDK(config_path=CONFIG, max_depth=1, max_concurrency=1, max_calls=1) as sdk:
                 explicit = await sdk.run_role(
                     "kernel", prompt="No model invocation", workspace=workspace,
                     run_dir=workspace / "run", run_id="profile-check", timeout_sec=5,
+                    tool_registry=tool_registry(progress),
                 )
             return explicit
 
@@ -329,7 +343,7 @@ class KernelRoleSDKTests(unittest.TestCase):
             self.assertEqual({s.path for s in call.skills}, {s.path for s in self.load().skills})
             self.assertEqual(call.backend.model, "validation-only-no-model-request")
             self.assertIn("shell", call.tool_policy.builtin)
-            self.assertEqual(call.tool_policy.application, ())
+            self.assertEqual(call.tool_policy.application, ("report_progress",))
             self.assertEqual({s.id for s in call.mcp_servers}, {"msprof-mcp", "cannbot-skills"})
             self.assertIn("cannbot-skills/cannbot_search", call.tool_policy.mcp)
             self.assertEqual(set(call.subagents), {PROFILE_AGENT_ROLE, AISBENCH_AGENT_ROLE})

@@ -81,7 +81,12 @@ def test_collect_waits_for_exit_and_passes_terminal_book(tmp_path, monkeypatch, 
         "delivery_rejected": failed("rejected", metrics={"validation_errors": ["bad result"]}),
         "needs_input": succeeded(metrics={"status": "needs_input"}),
     }[terminal]
-    monkeypatch.setattr(domain, "_collect_terminal", lambda *args, **kwargs: result)
+    collect_terminal = domain._collect_terminal
+
+    def terminal_result(*args, **kwargs):
+        return collect_terminal(*args, **kwargs) if alive else result
+
+    monkeypatch.setattr(domain, "_collect_terminal", terminal_result)
     task = Task("collect-test", "domain.collect", "DOMAIN_KERNEL", 1, {"slot": slot, "max_wait_s": -1})
     ctx = RunnerContext(task, tmp_path)
     deps = SimpleNamespace(run_dir=tmp_path)
@@ -127,13 +132,19 @@ def test_timeout_survives_cleanup_retry(tmp_path, monkeypatch):
     })
     processes = {100, 101}
     monkeypatch.setattr(domain, "_pid_alive", processes.__contains__)
-    monkeypatch.setattr(domain, "_terminate_spawned", processes.remove)
     monkeypatch.setattr(domain, "_reap_candidate_pids", lambda: [101])
     monkeypatch.setattr(domain, "_proc_environ", lambda _: {domain.ENV_REAP_MARK: "test-launch"})
     monkeypatch.setattr(domain, "reap_by_mark", lambda _: [])
     monkeypatch.setattr(domain, "_cleanup_model_services", lambda *_: None)
     task = Task("collect-test", "domain.collect", "DOMAIN_KERNEL", 1, {"slot": "kernel", "max_wait_s": -1})
     ctx, deps = RunnerContext(task, tmp_path), SimpleNamespace(run_dir=tmp_path)
+    active = domain.collect(ctx, deps)
+    assert active.metrics["still_running"] and "post_run_book" not in active.metrics
+    assert processes == {100, 101}
+    processes.remove(100)
+    record = domain.read_spawn_record(workspace)
+    record["post_run_lease_expired"] = True
+    atomic_write_json(workspace / domain.SPAWN_FILE_NAME, record)
     first = domain.collect(ctx, deps)
     assert first.metrics["cleaning_up"] and "post_run_book" not in first.metrics
     processes.remove(101)
