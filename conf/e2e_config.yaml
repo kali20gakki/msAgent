@@ -18,7 +18,8 @@ aisbench:
   python: /workspace/envs/aisbench/bin/python
   env_cmd: "source /workspace/envs/aisbench/bin/activate"
   work_dir: /workspace/work/aisbench_out
-  golden_dataset: /workspace/conf/golden_prompts.jsonl
+  # PF-8：按实际挂载路径修改；目录内须有全量 GPQA-Diamond 的 gpqa_diamond.csv。
+  gpqa_dataset_dir: /workspace/datasets/gpqa
   # 0.6B 单请求极快，负载太短会让 stable_stage 判不出稳态平台（实测 200×out32
   # 时稳态样本在 184/4/3 之间乱跳，三连败熔断）→ 请求数与输出长度都拉长
   perf:

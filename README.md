@@ -32,7 +32,7 @@ kernel agent 的角色配置与提示词随包分发（`src/domain_agents/kernel
 
 插件根就是本仓根。
 
-环境搭建（NPU 机器、容器、控制面与 AISBench venv、e2e config、golden 数据集）、
+环境搭建（NPU 机器、容器、控制面与 AISBench venv、e2e config、GPQA-Diamond 数据集）、
 安装步骤、命令参数、配置项、pane 使用说明与排障，见
 [setup.md](docs/claude-plugin/setup.md)。环境就绪后的最小用法：
 
