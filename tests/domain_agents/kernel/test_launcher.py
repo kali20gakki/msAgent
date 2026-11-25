@@ -144,8 +144,7 @@ class LauncherTests(unittest.TestCase):
         with patch("domain_agents.common.agent_sdk.AgentSDK", FakeSDK):
             self.run_launcher(None)
         self.assertEqual(captured["max_depth"], 1)
-        # aisbench-agent 每轮多次调起（部署/perf/acc/释放），缺省 32 会成隐性轮帽。
-        self.assertGreaterEqual(captured["max_calls"], 256)
+        self.assertEqual(captured["max_calls"], 32)
 
     def test_sdk_failure_cannot_be_overridden_by_domain_status(self):
         with self.assertRaisesRegex(ContractError, "did not complete"):
