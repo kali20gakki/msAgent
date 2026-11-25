@@ -86,7 +86,8 @@ class KernelRoleTextTests(unittest.TestCase):
         for phrase in ("aisbench-task.json", "top_input", "validate-top-input", "eval_only",
                        "repeats", "parse_aisbench_result.py", "count_truncated_predictions.py",
                        "throughput_qps ← output_throughput", "metric_stage", "truncated_samples",
-                       "/.dockerenv", "GPQA-Diamond", "data_json", "ascend-llm-router",
+                       "`self: true`", "不填 `container` 或 `container_work_root`",
+                       "GPQA-Diamond", "data_json", "ascend-llm-router",
                        # 接单前路径检查与物化规则（真机 115 的三类失败）。
                        "control.sock", "107", "realpath", "不物化 `shared_prefix_ratio`",
                        "SUMMARY_TIMING_MISMATCH", "timeout_seconds"):

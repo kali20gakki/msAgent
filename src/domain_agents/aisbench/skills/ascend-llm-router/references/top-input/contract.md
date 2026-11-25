@@ -48,7 +48,7 @@
 
 | 字段 | 级别 | 必填条件 | 说明 |
 | --- | --- | --- | --- |
-| `evaluation.tester` | 需求 | action 含评测 | `{host, work_root, python, aisbench, model_path, machine_id, host_python, datasets}`，与 bindings 的 testers 同形；`machine_id` 虽是可选 schema 字段，但 check-ready 会硬性拒绝缺失值，必须现场取证（`/etc/machine-id`）；`environment` 为可选的环境变量映射，作用于 preflight、AISBench 与 postflight 子进程；容器内测试再加 `container={id,image?}` 与 `container_work_root`；`self` 节点可省略 `image`，非 self 节点仍须给出摘要。同机测试的缺省值可先按派生表补齐，但补齐结果必须显式写回 top_input：`host`/`work_root`/`python`/`aisbench`/`model_path`/`datasets` 任一缺失都会被 `validate-top-input` 拒绝；测试在容器内时 `container` 与 `container_work_root` 也必须显式写出（同机也一样），给出 `container` 而未给 `container_work_root` 即拒绝 |
+| `evaluation.tester` | 需求 | action 含评测 | `{host, work_root, python, aisbench, model_path, machine_id, host_python, datasets}`，与 bindings 的 testers 同形；`machine_id` 虽是可选 schema 字段，但 check-ready 会硬性拒绝缺失值，必须现场取证（`/etc/machine-id`）；`environment` 为可选的环境变量映射，作用于 preflight、AISBench 与 postflight 子进程；通过 Docker 进入 tester 容器时填 `container={id,image?}` 与 `container_work_root`；`self` 节点可省略 `image`，非 self 节点仍须给出摘要。同机测试的缺省值可先按派生表补齐，但补齐结果必须显式写回 top_input：`host`/`work_root`/`python`/`aisbench`/`model_path`/`datasets` 任一缺失都会被 `validate-top-input` 拒绝；同容器 `eval_only` 在当前容器内直接运行，省略 `container` 与 `container_work_root`，`control.json` 的任务条目写 `self: true`。其他容器绑定给出 `container` 而未给 `container_work_root` 即拒绝 |
 | `evaluation.dataset` | 需求 | `eval_mode=acc` | `{id, split, scope}`；`perf` 省略，不写 `null` |
 | `evaluation.service` | 需求 | `action=eval_only` | `{service_id?, endpoint, model, health_path?}`；key 名是 `service_id`，写 `id` 会被静默忽略。省略时由 CLI 按 endpoint+model 派生；其余 action 禁用 |
 | `evaluation.params` | 覆盖 | 可选 | **不是 CLI 字段**：`prepare-inputs` 不读取它，agent 必须把这些覆盖物化进 `cases[]`（键名须为该 case 已声明字段），并在审阅摘要中标为用户显式值 |

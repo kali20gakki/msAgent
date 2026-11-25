@@ -139,8 +139,7 @@ async def _run_aisbench(workspace, root, book, invocation, timeout, request, env
     delivery = Path(request["deliverables"]["local_dir"]) / request["task"]["id"]
     # The runtime has its own durable identity for cleanup after an interruption.
     # Unset the SDK reap mark only for the native runtime startup command.
-    locality = ("Use local transport (self=true) and the eval-only tester workaround."
-                if request["evaluation"]["tester"].get("container") else "Use the configured SSH target.")
+    locality = "Use the local tester and set self=true on the control publication target."
     call = AgentCall(role_id="post_run_verifier", backend=backend,
                      system_prompt=evaluator.system_prompt, skills=evaluator.skills,
                      mcp_servers=evaluator.mcp_servers, tool_policy=evaluator.tool_policy,

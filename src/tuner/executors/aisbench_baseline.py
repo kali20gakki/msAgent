@@ -110,6 +110,8 @@ def _normalize(report, mode, task_id, delivery, service, params):
 
 def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec=None,
              accuracy_load=None, timeout_seconds=None, service_prefix="baseline"):
+    if not Path("/.dockerenv").exists():
+        raise ValueError("Run AISBench evaluation inside the same Docker container as the model service")
     ais = resolved["aisbench_args"]
     preflight = read(root / "baseline/preflight_report.json") or {}
     spec = spec if spec is not None else read(root / "bench_spec.json")["perf"]
@@ -132,17 +134,6 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
         raise ValueError("The evaluation tester needs a valid /etc/machine-id")
     if not python.is_file() or not executable.is_file():
         raise ValueError("The tester's Python and ais_bench executable must exist")
-    in_container = Path("/.dockerenv").exists()
-    host = ais.get("tester_host") or ("local" if in_container else None)
-    if not host:
-        raise ValueError("Set aisbench.tester_host to the SSH target for this local tester outside Docker")
-    tester = {"host": host, "work_root": str(work), "python": str(python), "aisbench": str(executable),
-              "host_python": sys.executable, "model_path": ais["model_path"], "machine_id": machine_id}
-    if in_container:
-        container = ais.get("tester_container_id") or os.environ.get("HOSTNAME", "")
-        if not re.fullmatch(r"[0-9a-f]{64}", container):
-            raise ValueError("Set aisbench.tester_container_id to the full ID of the current tester container")
-        tester.update(container={"id": container}, container_work_root=str(work / f"{task_id}-t"))
     service_id = f"{service_prefix}-" + sha256(str(session["id"]).encode()).hexdigest()[:16]
     health_path = "/v1/models"
     deployment = resolved.get("deployment") or {}
@@ -153,6 +144,8 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
         public = next(service for service in deployment["services"] if service["id"] == endpoint["service"])
         readiness = public.get("readiness") or {}
         health_path = endpoint.get("health_path") or urlsplit(readiness.get("url", "")).path or health_path
+    tester = {"host": "local", "work_root": str(work), "python": str(python), "aisbench": str(executable),
+              "host_python": sys.executable, "model_path": ais["model_path"], "machine_id": machine_id}
     service = {"service_id": service_id, "endpoint": f"http://{ais['host']}:{ais['port']}",
                "model": ais["model_name"], "health_path": health_path}
     evaluation = {"service": service, "tester": tester}
@@ -207,7 +200,7 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
     evaluation["params"] = params
     return {"schema_version": "top-input/2", "task": {"id": task_id, "action": "eval_only", "eval_mode": mode,
                                                       "control_node": "control"},
-            "nodes": {"control": {"host": host, "allowed_root": str(work), "python": sys.executable}},
+            "nodes": {"control": {"host": "local", "allowed_root": str(work), "python": sys.executable}},
             "evaluation": evaluation, "deliverables": {"local_dir": str(delivery)}, "constraints": []}
 
 
@@ -298,9 +291,7 @@ def execute(context, deps, mode):
             _positive(timeout, "remaining baseline budget")
             config = Path(str(files("domain_agents.kernel") / "agent-sdk.yaml"))
             state = "Recovery: inspect the existing request, cursor and nonce before submitting any operation." if recover else "First dispatch."
-            locality = ("Tester and coordinator are in the same verified container. Use local transport "
-                        "(self=true) for the control publication target and the eval-only tester workaround."
-                        if request["evaluation"]["tester"].get("container") else "Use the configured SSH target for publication.")
+            locality = "Use the local tester and set self=true on the control publication target."
             asyncio.run(_run_role(config, root, folder, f"AISBench package root: {pkg}\n"
                                   f"Use the frozen envelope {envelope}. Runtime task root is {runtime}; "
                                   f"delivery directory is {delivery}. {locality}\n{state} "

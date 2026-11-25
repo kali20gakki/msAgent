@@ -82,6 +82,7 @@ def dispatch_inputs(tmp_path, monkeypatch):
     python.with_name("ais_bench.exe" if os.name == "nt" else "ais_bench").touch()
     (tmp_path / "gpqa_diamond.csv").touch()
     original_read = Path.read_text
+    original_exists = Path.exists
 
     def read_text(path, *args, **kwargs):
         if path == Path("/etc/machine-id"):
@@ -89,11 +90,12 @@ def dispatch_inputs(tmp_path, monkeypatch):
         return original_read(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(Path, "exists", lambda path: path == Path("/.dockerenv") or original_exists(path))
+    monkeypatch.delenv("HOSTNAME", raising=False)
     session = {"id": "original"}
     atomic_write_json(root / baseline.PERF_PATH, {"service_session": session, "throughput_median": 20})
     settings = {"host": "127.0.0.1", "port": 8000, "model_name": "model", "model_path": str(tmp_path),
-                "python": str(python), "tester_host": "test", "tester_container_id": "0" * 64,
-                "gpqa_dataset_dir": str(tmp_path)}
+                "python": str(python), "gpqa_dataset_dir": str(tmp_path)}
     resolved = {"aisbench_args": settings, "serve_args": {"max_model_len": 4096}}
     return root, resolved, session
 
@@ -119,14 +121,25 @@ def test_generated_eval_orders_pass_native_contract(dispatch_inputs, mode, confi
     # The native contract checks POSIX paths; translate only filesystem paths on the test host.
     tester = request["evaluation"]["tester"]
     control = request["nodes"]["control"]
+    assert tester["host"] == control["host"] == "local"
+    assert not {"container", "container_work_root"} & tester.keys()
+    assert request["evaluation"]["service"]["endpoint"] == SERVICE["endpoint"]
     for document, keys in ((control, ("allowed_root", "python")),
-                           (tester, ("work_root", "host_python", "model_path", "container_work_root")),
+                           (tester, ("work_root", "host_python", "model_path")),
                            (request["deliverables"], ("local_dir",))):
         for key in keys:
             if key in document:
                 document[key] = os.path.splitdrive(Path(document[key]).resolve().as_posix())[1]
     checked = validate(request)
     assert checked["valid"], checked["issues"]
+
+
+def test_eval_order_requires_docker(dispatch_inputs, monkeypatch):
+    root, resolved, session = dispatch_inputs
+    original_exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda path: path != Path("/.dockerenv") and original_exists(path))
+    with pytest.raises(ValueError, match="inside the same Docker container"):
+        baseline._request(root, "perf", resolved, session, spec={})
 
 
 def test_gpqa_dispatch_uses_configured_cap_and_preserves_baseline_cap_for_candidate(dispatch_inputs):

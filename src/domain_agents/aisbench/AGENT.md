@@ -43,7 +43,7 @@ tools: Read, Glob, Grep, Bash, Write, Edit
 - 从第一条现场/CLI 命令起保存命令、原始 stdout/stderr、实际退出码与时间戳，文件名唯一（序号+阶段+attempt），全部落在 `<deliverables.local_dir>/<task.id>/` 下。
 - 授权只收紧不扩大：不改 host/allowed_root/tester 路径/被测服务；不创建、启动、停止或删除容器，不对被测服务做部署、重启或释放。
 - 不读历史任务目录、归档或回收站；不修改 `<pkg>/skills/` 与 `<pkg>/ascend_llm_cli/` 下任何文件。
-- **tester 与控制端同在一个容器时（已知上游缺陷）**：当前 CLI 的 external_eval 路径只要 tester 带 `container` 就改走 `docker exec`（`ContainerTester`），而容器内没有 docker，评测必然失败。top_input 按契约照写 `container`/`container_work_root`；物化 `prepare-inputs` 的 `tester` 时，若 `tester.machine_id` 等于本机 `/etc/machine-id` 且 `/.dockerenv` 存在（即 tester 就是当前容器），去掉 `container` 与 `container_work_root`，使 AISBench 在本地（即本容器内）执行。把这一偏离及判据（两项比对的原始输出）写进审阅证据与报告 `deviations`。判据不成立时不做此处理，按契约执行。
+- **同容器 `eval_only`**：tester 使用当前容器内的 `/etc/machine-id` 和本地路径；`top_input` 与 `prepare-inputs` 的 tester 均不填 `container` 或 `container_work_root`。将 `control.json` 对应任务条目设为 `self: true`，以本地方式发布并启动 runtime。若工单声明了容器，不要擅自删除字段；同容器工单填错时退回派单方。
 - `/etc/machine-id` 为空或不是 32 位十六进制时停止回报，不用宿主值代替。
 - **准备链前的路径检查**（不满足即 `REJECTED`，不进入任何 CLI 阶段）：
   - `len("<allowed_root>/<task.id>/.runtime/control.sock")` 按字节不超过 107。runtime 的控制 socket 落在这里，超长时 `start-task` 会以 `AF_UNIX path too long` 崩溃。
