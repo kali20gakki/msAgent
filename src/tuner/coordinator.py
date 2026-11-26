@@ -88,6 +88,13 @@ PINGPONG_LIMIT = 3
 # 数应为 0；出现积压说明执行被反复挡回（资源长期不可得等），继续排只会无界增长。
 MAX_QUEUED_PER_KIND = 2
 
+# closed 收口前活域 agent 的优雅退场窗（秒）。brief 承诺的是「发车时刻已验
+# 零」而非独占——上一域 agent 可能还在退场/收尾，收口判定成立时给它有界的
+# 自主退场时间，窗尽走统一收队梯再收口。与 ``tuner stop --grace`` 缺省 40s
+# 同源（停机预算上界：落账＋收队＋停服梯）；参数键 ``close_agent_grace_s``
+# 可覆写（run 级参数面，不进 CLI——收口节奏不属日常操作面）。
+CLOSE_AGENT_GRACE_S = 40.0
+
 # 冻结判定输入时跳过大文件的哈希复算。
 MAX_VERIFY_BYTES = MAX_BACKUP_BYTES
 
@@ -547,6 +554,11 @@ class Coordinator:
         self._progress_transition(phase, decision, source_round)
 
         if decision.target == pm.CLOSE:
+            # 收口等活 agent（121 刀 4a）：收口判定成立时上一域 agent 可能
+            # 还在退场——有界窗给它自主收尾，窗尽走 closed 扫荡强收。不再
+            # 出现「收口 22 秒后 agent 起新部署占满卡面」的形态；窗在终报
+            # 生成之前，窗内交卷的 result 终报也吃得到。
+            self._await_agent_retreat_on_close()
             # 终报内联生成（0.5B 断链修复，用户拍板方案 A）：收口当刻由代码从
             # 盘上产物确定性拼装 final_report.md——零 LLM 零会话零提案。旧路
             # report.final 是活死条目：目录有条目、执行器有注册，但 CLOSE 不在
@@ -1865,13 +1877,20 @@ class Coordinator:
         return data if isinstance(data, dict) else None
 
     def _queued_count(self, kind: str) -> int:
-        """入：``kind`` 动作类型。出：该类型处于排队状态的任务数。
+        """入：``kind`` 动作类型。出：该类型排队**或执行中**的任务数。
 
         用于在途去重：规划器不知道上一个 tick 排的任务是否已执行，由调用方据此
-        避免重复入队。
+        避免重复入队。121 刀 2c 起 running 也计数——此前只数 queued，对
+        「另一个驱动正在执行的同 kind 任务」完全失明（双驱动下 spawn 的提交
+        窗口重叠、collect 被重复内联执行的直接机制）；单驱动下任务在 tick 内
+        同步跑完，本方法见不到 running 行（开库校准会把死进程的 running 行
+        标失败），计数变化对单驱动零影响。
         """
         return sum(
-            1 for row in self.store.tasks_by_state("queued") if row.get("kind") == kind
+            1
+            for state in ("queued", "running")
+            for row in self.store.tasks_by_state(state)
+            if row.get("kind") == kind
         )
 
     def _completed_kinds(self, phase: str, round_no: int) -> list[str]:
@@ -2066,11 +2085,12 @@ class Coordinator:
             )
 
     def _sweep_spawned_children(self, source: str) -> list[dict]:
-        """档 2 统一收队的协调器委托（:meth:`_stop_gracefully` 的收队段）。
+        """档 2 统一收队的协调器委托（:meth:`_stop_gracefully` 与 closed
+        收口扫荡共用的收队段）。
 
-        只在 stopped 语义产生点被调（v2 不变式 2：停泊/崩溃不清场——resume
-        接管在飞子进程）。报告落 ``children_swept`` 事件：收队是人工硬停的
-        执行面，事件流是第一手取证。
+        挂在 stopped/closed 语义产生点（v2 不变式 2：停泊/崩溃不清场——
+        resume 接管在飞子进程）。报告落 ``children_swept`` 事件：收队是
+        人工硬停与收口的执行面，事件流是第一手取证。
         """
         from tuner.kernel_stop import stop_spawned_children
 
@@ -2082,6 +2102,41 @@ class Coordinator:
             round_no=self.machine.round_no,
         )
         return reports
+
+    def _await_agent_retreat_on_close(self) -> None:
+        """closed 前的活域 agent 优雅退场窗（121 刀 4a）。
+
+        收口判定成立时若有 agent 还在飞（上一域的退场/收尾残翼——brief
+        承诺的是「发车时刻已验零」而非独占），先给有界窗让它自主退场；
+        窗尽即走 ``_record_stop("closed")`` 的统一收队梯强收。窗内零新
+        派发（本进程已在收口路径上），只同步轮询清点面：1s 步进，窗长
+        :data:`CLOSE_AGENT_GRACE_S`（与停机预算同源）。事实落
+        ``agent_retreat_window`` 事件（窗口形态的取证第一手）；常态零
+        成本——无活 agent 直接返回、不等待不落事件。
+        """
+        from tuner.kernel_stop import live_spawned_children
+
+        grace = float(self.params.get("close_agent_grace_s", CLOSE_AGENT_GRACE_S))
+        live = live_spawned_children(self.run_dir)
+        if not live:
+            return
+        deadline = time.monotonic() + max(0.0, grace)
+        waited = 0.0
+        while live and time.monotonic() < deadline:
+            time.sleep(1.0)
+            waited += 1.0
+            live = live_spawned_children(self.run_dir)
+        self.store.append_event(
+            "agent_retreat_window",
+            {
+                "waited_s": waited,
+                "grace_s": grace,
+                "outcome": "window_expired" if live else "exited",
+                "remaining_pids": [entry["pid"] for entry in live],
+            },
+            phase=self.machine.phase,
+            round_no=self.machine.round_no,
+        )
 
     def _stop_gracefully(self, detail: str) -> None:
         """stopped（人工硬停）专用有序收口——段间独立 try，一段失败不拦其余。
@@ -2130,6 +2185,23 @@ class Coordinator:
             )
         self.progress.set_status(reason)
         self._release_service(reason)
+        if reason == "closed":
+            # 121 刀 1：closed 收口扫荡——_release_service 只停脊柱自家服务
+            # （基线管家），域 agent 自起的远端部署记在各自工作区注册表里，
+            # 脊柱任何让渡/收口路径都够不着它们（收口后 22 秒 kernel agent
+            # 起自己的 PD 部署占满 16 卡直到人工清场的形态）。统一收队梯杀
+            # 进程＋停远端服务，fail-soft：扫荡是善后，失败留痕不拦收口
+            # （收口是判定结论）；blocked/paused 等停泊不走这里（resume 接管
+            # 在飞子进程的不变式与 stopped 收口同款）。
+            try:
+                self._sweep_spawned_children(source="run_closed")
+            except Exception as exc:  # noqa: BLE001 - fail-soft：扫荡失败不拦收口
+                self.store.append_event(
+                    "children_sweep_failed",
+                    {"source": "run_closed", "error": f"{type(exc).__name__}: {exc}"},
+                    phase=self.machine.phase,
+                    round_no=self.machine.round_no,
+                )
         self._finalize_round_usage(reason)
         if reason == "closed":
             # CLOSE tick 永远不来（run 循环见 stop_reason 即退出），服务回收
