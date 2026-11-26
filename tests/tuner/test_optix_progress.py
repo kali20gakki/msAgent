@@ -158,3 +158,19 @@ def test_optix_rejects_all_backward_progress_actions(tmp_path, action):
     with pytest.raises(ContractError, match="stages only move forward"):
         store.report({"action": action, "stage": "baseline", "message": "test"})
     assert json.loads(store.path.read_text(encoding="utf-8"))["current_stage"] == "search"
+
+
+def test_step_complete_enters_stage_as_running(tmp_path):
+    """A forward complete-with-step enters the stage without closing it."""
+    workspace = tmp_path / "run/domains/hyperparam/c0-r1"
+    workspace.mkdir(parents=True)
+    store = create_store(_brief(workspace), workspace, "step-complete")
+    store.initialize()
+    store.lifecycle("running")
+    store.report({"action": "enter", "stage": "preparation"})
+    store.report({"action": "complete", "stage": "verification", "step": "cleanup"})
+    state = json.loads((workspace / "state.json").read_text(encoding="utf-8"))
+    assert state["current_stage"] == "verification"
+    assert state["stages"][0]["status"] == "completed"
+    assert state["stages"][3]["status"] == "running"
+    assert state["stages"][3]["finished_at"] is None

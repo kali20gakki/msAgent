@@ -205,6 +205,10 @@ class RoleStateStore:
                 for earlier in state["stages"][:index]:
                     if earlier["status"] == "running":
                         earlier.update(status="completed", finished_at=now())
+            if self.implicit_forward_entry and row["status"] == "pending":
+                # The pointer is here and a step completed: the stage is running even
+                # though the agent has not declared stage-level completion.
+                row["status"] = "running"
             row.update(visit=row["visit"] + 1, started_at=now(), finished_at=None)
 
         def apply(state):
