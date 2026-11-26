@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -120,6 +121,7 @@ class ProgressSnapshot:
     agent_sessions: list[dict[str, Any]] = field(default_factory=list)
     prelude: PreludeFacts = field(default_factory=PreludeFacts)
     kernel: KernelFlow = field(default_factory=KernelFlow)
+    optix: dict[str, Any] | None = None
     running_tasks: list[RunningTask] = field(default_factory=list)
     task_history: list[TaskHistoryEntry] = field(default_factory=list)
     stopped: str = ""
@@ -132,6 +134,8 @@ class ProgressSnapshot:
         lines.extend(progress_lines(self.round_budget))
         if self.phase:
             lines.append(f"phase: {self.phase} (round {self.round_no})")
+        if self.optix:
+            lines.append(f"optix: {self.optix.get('execution_status', 'waiting')} · {self.optix.get('current_stage') or '等待上报'}")
         for task in self.running_tasks:
             lines.append(
                 f"running: {task.kind} (attempt {task.attempt}) since {task.started_at}"
@@ -276,6 +280,8 @@ class RunMonitor:
         self._kernel: KernelFlow = KernelFlow()
         self._prelude: PreludeFacts = PreludeFacts()
         self._sdk_cache: dict[Path, tuple[tuple[int, int], list[dict]]] = {}
+        self._optix_last: tuple[str, dict[str, Any]] | None = None
+        self._hyperparam_entered_at: float | None = None
         self._prelude_done = False
         self._db_path = self.run_dir / "state" / "coordinator.db"
 
@@ -303,10 +309,57 @@ class RunMonitor:
             ),
             prelude=self._prelude,
             kernel=self._kernel,
+            optix=self._read_optix_state(),
             running_tasks=self._read_running_tasks(),
             task_history=self._read_task_history(),
             stopped=self._stopped,
         )
+
+    def _read_optix_state(self) -> dict[str, Any] | None:
+        """Read only the workspace registered by the current hyperparam spawn."""
+        if self._phase != "DOMAIN_HYPERPARAM" or not self._db_path.is_file():
+            return None
+        try:
+            uri = f"file:{self._db_path.resolve().as_posix()}?mode=ro"
+            with sqlite3.connect(uri, uri=True, timeout=1.0) as conn:
+                rows = conn.execute(
+                    "SELECT params_json, state FROM tasks WHERE run_id = ? AND kind = 'domain.spawn' ORDER BY rowid DESC",
+                    (self.run_dir.name,),
+                ).fetchall()
+            for raw, task_state in rows:
+                params = json.loads(raw or "{}")
+                if params.get("slot") != "hyperparam":
+                    continue
+                if task_state != "succeeded":
+                    return {"execution_status": "waiting"}
+                brief = params.get("brief") or {}
+                workspace = Path(brief["process"]["workspace_dir"]).resolve()
+                if not workspace.is_relative_to(self.run_dir):
+                    return {"execution_status": "invalid"}
+                spawn = _load_json(workspace / "spawn.json") or {}
+                started = spawn.get("started_epoch")
+                if self._hyperparam_entered_at is not None and (
+                    not isinstance(started, (int, float)) or started < self._hyperparam_entered_at
+                ):
+                    return {"execution_status": "waiting"}
+                mark = spawn.get("reap_mark")
+                if not isinstance(mark, str) or not mark:
+                    return {"execution_status": "waiting"}
+                expected = hashlib.sha256(f"{brief['brief_id']}:{mark}".encode()).hexdigest()[:24]
+                state = _load_json(workspace / "state.json")
+                if not isinstance(state, dict):
+                    if self._optix_last is not None and self._optix_last[0] == expected:
+                        return {**self._optix_last[1], "read_status": "last_valid"}
+                    return {"execution_status": "waiting"}
+                if state.get("execution_id") != expected:
+                    return {"execution_status": "waiting"}
+                if state.get("schema_version") != "1.0" or state.get("workflow") != "optix/v1":
+                    return {"execution_status": "unsupported"}
+                self._optix_last = (expected, state)
+                return state
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            return {"execution_status": "unavailable"}
+        return None
 
     def _drain_events(self) -> None:
         if not self.events_path.is_file():
@@ -338,7 +391,13 @@ class RunMonitor:
             # payload 的迁移目标键是 "to"（model.py::as_event_payload）——
             # record.get("phase") 本就是 advance() 写状态后才落的新相位，两者
             # 本应同值，"to" 优先只是贴着权威字段，不改变既有降级行为
-            self._phase = str(payload.get("to") or record.get("phase") or "")
+            next_phase = str(payload.get("to") or record.get("phase") or "")
+            if next_phase == "DOMAIN_HYPERPARAM" and self._phase != next_phase:
+                try:
+                    self._hyperparam_entered_at = datetime.fromisoformat(str(record["ts"])).timestamp()
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    self._hyperparam_entered_at = None
+            self._phase = next_phase
             self._round_no = record.get("round_no")
             if str(payload.get("to") or "") == "CLOSE":
                 self._stopped = str(payload.get("reason") or "closed")
@@ -430,9 +489,6 @@ class RunMonitor:
         缺省，面板退回裸计数。"""
         brief = _load_json(workspace / "kernel_brief.json")
         if not isinstance(brief, dict):
-            return
-        if (brief.get("process") or {}).get("budget_control") is not None:
-            self._kernel.max_turns = None
             return
         budget = brief.get("process")
         budget = budget.get("budget") if isinstance(budget, dict) else None

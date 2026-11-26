@@ -110,6 +110,12 @@ def run_round(brief_path, run_dir, number, attempt=1, purpose="search", prepare_
     run_dir = Path(run_dir).resolve()
     if brief_path.parent != workspace or not run_dir.is_relative_to(workspace):
         raise ValueError("brief and run directory must be inside the domain workspace")
+    # The native entry already knows the exact run; progress is observational.
+    mark = os.environ.get("TUNER_DOMAIN_REAP_MARK")
+    if mark:
+        from domain_agents.optix.progress import create_store
+        store = create_store(brief, workspace, f"{brief['brief_id']}:{mark}")
+        store.safe(lambda: store.bind_run(run_dir))
     grant_file = run_dir / "tuner-resource-grant.json"
     if grant_file.is_symlink() or not grant_file.resolve().is_relative_to(workspace):
         raise ValueError("Tuner grant path escapes the domain workspace")

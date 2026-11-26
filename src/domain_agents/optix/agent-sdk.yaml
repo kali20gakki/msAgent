@@ -13,5 +13,6 @@ roles:
       path: ${MSMODELING_ROOT}/.agents/skills/optix-assistant
     tools:
       builtin: [read_file, search, write_file, edit_file, shell]
+      application: [report_progress, bind_optix_run]
     limits: {}
     subagents: {}
