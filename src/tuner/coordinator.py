@@ -2120,16 +2120,18 @@ class Coordinator:
         live = live_spawned_children(self.run_dir)
         if not live:
             return
-        deadline = time.monotonic() + max(0.0, grace)
-        waited = 0.0
-        while live and time.monotonic() < deadline:
-            time.sleep(1.0)
-            waited += 1.0
+        start = time.monotonic()
+        deadline = start + max(0.0, grace)
+        while live:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(1.0, remaining))
             live = live_spawned_children(self.run_dir)
         self.store.append_event(
             "agent_retreat_window",
             {
-                "waited_s": waited,
+                "waited_s": round(time.monotonic() - start, 1),
                 "grace_s": grace,
                 "outcome": "window_expired" if live else "exited",
                 "remaining_pids": [entry["pid"] for entry in live],

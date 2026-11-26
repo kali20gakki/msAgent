@@ -268,6 +268,69 @@ def test_decide_collect_status_routing():
     )
 
 
+def test_decide_holds_on_in_flight_outcomes():
+    """121 刀 2b：在途行不分型（outcome=None）→ 判定层停留——即便出现
+    双写者，判定面也不把在途执行判成失败迁移（此前在途 collect 行落
+    missing，agent 活着就被 round_failed）。"""
+    assert dm.decide_next_domain_state(_inputs(collect_outcome=None)) is None
+    assert (
+        dm.decide_next_domain_state(
+            _inputs(domain_state=dm.DOMAIN_SPAWN, spawn_outcome=None)
+        )
+        is None
+    )
+
+
+def test_outcome_of_in_flight_rows_is_none():
+    """121 刀 2b 的分型面双向对照：queued/running 行不分型（None）；
+    终态失败行（无 metrics）维持 missing——真失败仍要看得见，在途与
+    失败的分界是 state，不是 metrics 缺席这种偶然。"""
+    for state in ("queued", "running"):
+        row: dict[str, Any] = {
+            "kind": "domain.collect",
+            "state": state,
+            "params": {},
+            "metrics": {},
+        }
+        assert dm._collect_outcome_of(row) is None
+        assert dm._spawn_outcome_of(row) is None
+    failed_row = {
+        "kind": "domain.collect",
+        "state": "failed",
+        "params": {},
+        "metrics": {},
+    }
+    assert dm._collect_outcome_of(failed_row) == "missing"
+    assert dm._spawn_outcome_of(failed_row) is None  # 其余失败走熔断器
+
+
+def test_freeze_holds_judgment_on_in_flight_collect(tmp_path):
+    """freeze→decide 端到端：在途 collect 行进判定面，outcome=None、
+    decide 停留（不产迁移）——双驱动下第二进程不再把在途收账判成
+    missing 触发 round_failed。"""
+    run_dir = tmp_path / "tuner-demo"
+    (run_dir / "state").mkdir(parents=True)
+    (run_dir / "state" / "domain-r1.json").write_text(
+        json.dumps(
+            {"domain_state": dm.DOMAIN_COLLECT, "slot": "hyperparam", "spawn_attempts": 1}
+        ),
+        encoding="utf-8",
+    )
+    rows = [
+        {
+            "kind": "domain.collect",
+            "state": "running",
+            "params": {"spawn_attempt": 1},
+            "metrics": {},
+        }
+    ]
+    inputs = dm.freeze_domain_inputs(
+        run_dir, phase="DOMAIN_HYPERPARAM", round_no=1, task_rows=rows
+    )
+    assert inputs["collect_outcome"] is None
+    assert dm.decide_next_domain_state(inputs) is None
+
+
 def test_decide_collect_failure_retry_once():
     """失败形态（验账拒/无卷退出/租约到期）：重试一次（→SPAWN）；
     再败＝域轮负（→CONTROL）——进程纪律内一次重试。"""
