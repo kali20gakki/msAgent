@@ -153,3 +153,10 @@ def test_resume_model_best_comes_from_model_verdict_not_checkpoint_round(progres
     with pytest.raises(ContractError, match="differs from its receipt"):
         progress.resumed({"round": 7, "plan_ref": None, "evidence": "evidence/checkpoint.json"})
     assert progress.path.read_bytes() == before
+
+
+def test_forward_update_requires_explicit_enter_for_kernel(progress):
+    """Kernel keeps the strict contract: a later stage needs an explicit enter."""
+    progress.report({"action": "enter", "stage": "analysis"})
+    with pytest.raises(ContractError, match="different current stage"):
+        progress.report({"action": "update", "stage": "optimization"})

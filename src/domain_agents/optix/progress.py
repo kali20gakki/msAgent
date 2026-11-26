@@ -32,6 +32,9 @@ class _Context:
 class OptixStateStore(RoleStateStore):
     stages, steps = STAGES, STEPS
     workflow, role_id = "optix/v1", "hyperparam"
+    # The OptiX agent reports update/complete without an explicit enter; let a
+    # forward report advance the pointer. Kernel keeps the strict contract.
+    implicit_forward_entry = True
 
     def bind_run(self, run_dir):
         path = self.context.writable(run_dir)
@@ -55,12 +58,22 @@ def create_store(brief, workspace, invocation_id):
 def tool_registry(store):
     registry = ToolRegistry()
     async def report(args):
-        state = store.safe(lambda: store.report(args))
-        return {"recorded": bool(state), "revision": state.get("revision") if state else None}
+        try:
+            state = store.report(args)
+        except Exception as exc:
+            # Surface the reason: a silent recorded=False cannot be self-corrected by the agent.
+            log.warning("report_progress rejected: %s", exc)
+            return {"recorded": False, "error": f"{type(exc).__name__}: {exc}"}
+        return {"recorded": True, "revision": state.get("revision") if state else None}
     async def bind(args):
-        state = store.safe(lambda: store.bind_run(args["run_dir"]))
-        return {"recorded": bool(state), "revision": state.get("revision") if state else None}
-    registry.register_tool("report_progress", "Report semantic OptiX progress; not a verdict.", {
+        try:
+            state = store.bind_run(args["run_dir"])
+        except Exception as exc:
+            log.warning("bind_optix_run rejected: %s", exc)
+            return {"recorded": False, "error": f"{type(exc).__name__}: {exc}"}
+        return {"recorded": True, "revision": state.get("revision") if state else None}
+    registry.register_tool("report_progress", "Report semantic OptiX progress; not a verdict. "
+                          "Stages advance monotonically; reporting a later stage implicitly enters it.", {
         "type": "object", "additionalProperties": False, "required": ["action", "stage"],
         "properties": {
             "action": {"enum": ["enter", "update", "complete", "skip", "issue"]},

@@ -107,3 +107,43 @@ def test_tool_registry_reports_semantic_progress(tmp_path):
     registry = tool_registry(store)
     result = asyncio.run(registry.invoke("report_progress", {"action": "enter", "stage": "preparation"}))
     assert result["recorded"]
+
+
+def test_forward_progress_implicitly_enters_stage(tmp_path):
+    workspace = tmp_path / "run/domains/hyperparam/c0-r1"
+    workspace.mkdir(parents=True)
+    store = create_store(_brief(workspace), workspace, "auto-enter")
+    store.initialize()
+    store.lifecycle("running")
+    store.report({"action": "enter", "stage": "preparation", "message": "prepared"})
+    store.report({"action": "update", "stage": "search", "step": "evaluate", "candidate_id": "r1-a"})
+    state = json.loads((workspace / "state.json").read_text(encoding="utf-8"))
+    assert state["current_stage"] == "search"
+    assert state["current_step"] == "evaluate"
+    assert state["candidate_id"] == "r1-a"
+    # preparation running -> completed；baseline 未进入过，仍为 pending；search 自动进入并 running
+    assert [row["status"] for row in state["stages"][:3]] == ["completed", "pending", "running"]
+    # 回退仍被拒绝
+    with pytest.raises(ContractError, match="different current stage"):
+        store.report({"action": "update", "stage": "baseline", "message": "backwards"})
+
+
+def test_tool_returns_rejection_reason(tmp_path):
+    workspace = tmp_path / "run/domains/hyperparam/c0-r1"
+    workspace.mkdir(parents=True)
+    store = create_store(_brief(workspace), workspace, "reject-reason")
+    store.initialize()
+    store.lifecycle("running")
+    store.report({"action": "enter", "stage": "verification"})
+    registry = tool_registry(store)
+    rejected = asyncio.run(registry.invoke(
+        "report_progress", {"action": "complete", "stage": "preparation"}))
+    assert rejected["recorded"] is False
+    assert "different current stage" in rejected["error"]
+    accepted = asyncio.run(registry.invoke(
+        "report_progress", {"action": "complete", "stage": "delivery"}))
+    assert accepted["recorded"] is True
+    state = json.loads((workspace / "state.json").read_text(encoding="utf-8"))
+    assert state["current_stage"] == "delivery"
+    assert state["stages"][-1]["status"] == "completed"
+    assert state["stages"][3]["status"] == "completed"

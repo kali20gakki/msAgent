@@ -98,6 +98,8 @@ class RoleStateStore:
     steps = ()
     workflow = ""
     role_id = ""
+    # Subclasses opt in when a forward report may implicitly enter its stage.
+    implicit_forward_entry = False
 
     def __init__(self, context, execution_id, *, reader=None, writer=None, locker=None,
                  busy_error=None, error_type=None):
@@ -196,14 +198,34 @@ class RoleStateStore:
             if not path.is_file():
                 raise self._error_type(f"progress evidence does not exist: {ref}")
 
+        def _advance(state, row):
+            """Move the stage pointer forward, closing earlier running stages."""
+            index = self.stages.index(row["id"])
+            for earlier in state["stages"][:index]:
+                if earlier["status"] == "running":
+                    earlier.update(status="completed", finished_at=now())
+            row.update(visit=row["visit"] + 1, started_at=row.get("started_at") or now(), finished_at=None)
+
         def apply(state):
             row = next(r for r in state["stages"] if r["id"] == args["stage"])
             action = args["action"]
             if action in {"update", "complete", "skip", "issue"} and state["current_stage"] != args["stage"]:
-                if action != "skip" or row["status"] != "pending":
-                    raise self._error_type("progress update belongs to a different current stage")
+                current = state.get("current_stage")
+                current_index = self.stages.index(current) if current in self.stages else -1
+                if self.implicit_forward_entry and self.stages.index(row["id"]) > current_index:
+                    # Progress is monotonic: a later stage implicitly enters itself so agents
+                    # that only report update/complete still advance the pointer.
+                    _advance(state, row)
+                    state["current_stage"] = row["id"]
+                    state["current_step"] = args.get("step")
+                elif action != "skip" or row["status"] != "pending":
+                    raise self._error_type(
+                        "progress update belongs to a different current stage"
+                        f" (current={current or 'none'}, target={args['stage']});"
+                        " stages only move forward, or use action=enter"
+                    )
             if action == "enter" and (row["status"] != "running" or state["current_stage"] != row["id"]):
-                row.update(visit=row["visit"] + 1, started_at=now(), finished_at=None)
+                _advance(state, row)
             if action in {"enter", "update"}:
                 row["status"] = "running"
             elif action in {"complete", "skip"} and args.get("step") is None:
