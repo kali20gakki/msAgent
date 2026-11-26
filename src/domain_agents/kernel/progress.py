@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import logging
 import os
-import time
 from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import datetime, timezone
 from uuid import uuid4
+
+from domain_agents.common.role_progress import RoleStateStore as SharedRoleStateStore
 
 from .contracts import ContractError, atomic_json, read_json
 from .lifecycle import KernelBusy, SDKInvocationError, exclusive_lock
@@ -24,123 +24,17 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-class RoleStateStore:
-    """One locked storage implementation for launcher, tools and test processes."""
+class RoleStateStore(SharedRoleStateStore):
+    """Kernel-specific progress data backed by the shared role store."""
+
+    stages = STAGES
+    steps = STEPS
+    workflow = "kernel/v1"
+    role_id = "kernel"
 
     def __init__(self, context, execution_id):
-        self.context = context
-        self.execution_id = execution_id
-        self.path = context.writable(context.workspace / "state.json")
-        self.lock_path = context.writable(context.workspace / ".role-state.lock")
-
-    @contextmanager
-    def locked(self):
-        # CLI children and the heartbeat share this lock, not an asyncio lock.
-        deadline = time.monotonic() + 5
-        while True:
-            manager = exclusive_lock(self.lock_path)
-            try:
-                manager.__enter__()
-                break
-            except KernelBusy:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(.02)
-        try:
-            yield
-        finally:
-            manager.__exit__(None, None, None)
-
-    def initialize(self):
-        with self.locked():
-            old = read_json(self.path) if self.path.exists() else None
-            if old is not None:
-                if old.get("schema_version") != "1.0":
-                    raise ContractError("unsupported Role state schema")
-                if old.get("brief_id") != self.context.brief["brief_id"] or old.get("run_id") != self.context.brief["run_id"]:
-                    raise ContractError("Role progress belongs to a different frozen invocation")
-                atomic_json(self.context.writable(self.context.workspace / "progress/attempts"
-                            / old["execution_id"] / "state.json"), old)
-            cycle = self.context.brief["cycle"]
-            stamp = now()
-            state = {"schema_version": "1.0", "workflow": "kernel/v1",
-                     "run_id": self.context.brief["run_id"], "role_id": "kernel",
-                     "brief_id": self.context.brief["brief_id"], "execution_id": self.execution_id,
-                     "parent_execution_id": None,
-                     "cycle": {"macro_cycle": cycle["macro_cycle"], "invocation_no": cycle["round"]},
-                     "attempt": old["attempt"] + 1 if old else 1, "revision": 0,
-                     "execution_status": "starting", "domain_status": None,
-                     "started_at": stamp, "updated_at": stamp, "heartbeat_at": stamp,
-                     "current_stage": None, "current_step": None, "iteration": None,
-                     "candidate_id": None, "best_candidate_id": None, "message": "",
-                     "stages": [{"id": name, "status": "pending", "visit": 0} for name in STAGES],
-                     "step_progress": None,
-                     "finalization": {"cleanup": "pending", "delivery_check": "pending"}, "error": None}
-            atomic_json(self.path, state)
-            return state
-
-    def mutate(self, operation, *, heartbeat=False):
-        with self.locked():
-            state = read_json(self.path)
-            if state.get("schema_version") != "1.0" or state.get("execution_id") != self.execution_id:
-                raise ContractError("stale execution or unsupported Role state schema")
-            if state["execution_status"] not in {"starting", "running", "finalizing"}:
-                raise ContractError("Role execution is already terminal")
-            operation(state)
-            state["revision"] += 1
-            state["heartbeat_at" if heartbeat else "updated_at"] = now()
-            atomic_json(self.path, state)
-            return state
-
-    def report(self, arguments, *, source="model"):
-        args = copy.deepcopy(arguments)
-        allowed = {"action", "stage", "step", "iteration", "candidate_id", "message", "evidence_refs", "step_progress"}
-        if set(args) - allowed or args.get("action") not in {"enter", "update", "complete", "skip", "issue"}:
-            raise ContractError("unsupported progress update")
-        if args.get("stage") not in STAGES or args.get("step") not in (*STEPS, None):
-            raise ContractError("unknown progress stage or step")
-        if args.get("action") == "skip" and not args.get("message"):
-            raise ContractError("skip requires a reason")
-        if "iteration" in args and (type(args["iteration"]) is not int or args["iteration"] < 0):
-            raise ContractError("iteration must be a nonnegative integer")
-        count = args.get("step_progress")
-        if count is not None:
-            if (not isinstance(count, dict) or set(count) != {"completed", "total", "unit"}
-                    or type(count["completed"]) is not int or type(count["total"]) is not int
-                    or not 0 <= count["completed"] <= count["total"] or count["total"] <= 0
-                    or not isinstance(count["unit"], str) or not count["unit"]):
-                raise ContractError("step_progress requires real completed/total counts and a unit")
-        refs = args.get("evidence_refs", [])
-        if not isinstance(refs, list):
-            raise ContractError("evidence_refs must be an array")
-        for ref in refs:
-            path = self.context.writable(ref)
-            if not path.is_file():
-                raise ContractError(f"progress evidence does not exist: {ref}")
-
-        def apply(state):
-            row = next(r for r in state["stages"] if r["id"] == args["stage"])
-            action = args["action"]
-            if action in {"update", "complete", "skip", "issue"} and state["current_stage"] != args["stage"]:
-                if action != "skip" or row["status"] != "pending":
-                    raise ContractError("progress update belongs to a different current stage")
-            if action == "enter" and (row["status"] != "running" or state["current_stage"] != row["id"]):
-                row.update(visit=row["visit"] + 1, started_at=now(), finished_at=None)
-            if action in {"enter", "update"}:
-                row["status"] = "running"
-            elif action in {"complete", "skip"} and args.get("step") is None:
-                row.update(status="completed" if action == "complete" else "skipped", finished_at=now())
-            row.update(source=source, verification="observed" if source == "runtime" else "reported")
-            if refs:
-                row["evidence_refs"] = list(dict.fromkeys(row.get("evidence_refs", []) + refs))
-            if "message" in args:
-                row["message"] = state["message"] = args["message"]
-            state.update(current_stage=args["stage"], current_step=args.get("step"))
-            state["step_progress"] = count
-            for key in ("iteration", "candidate_id"):
-                if key in args:
-                    state[key] = args[key]
-        return self.mutate(apply)
+        super().__init__(context, execution_id, reader=read_json, writer=atomic_json,
+                         locker=exclusive_lock, busy_error=KernelBusy, error_type=ContractError)
 
     def model_account(self, entry=None, verdict=None):
         """Observe validated accounting; model rounds are distinct from local tests."""
@@ -164,18 +58,6 @@ class RoleStateStore:
                 row["evidence_refs"] = list(dict.fromkeys(row.get("evidence_refs", []) + [
                     (self.context.evidence / f"workflow/{name}").relative_to(self.context.workspace).as_posix()
                     for name in ("decision.json", "decision-receipt.json")]))
-        return self.mutate(apply)
-
-    def lifecycle(self, status, *, error=None):
-        if status not in {"starting", "running", "finalizing", "completed", "failed", "timed_out", "cancelled", "interrupted"}:
-            raise ContractError("unknown execution status")
-        def apply(state):
-            state["execution_status"] = status
-            state["error"] = error
-            if status not in {"starting", "running", "finalizing"}:
-                for row in state["stages"]:
-                    if row["status"] == "running":
-                        row.update(status="interrupted", finished_at=now())
         return self.mutate(apply)
 
     def tested(self, summary, evidence_ref):
@@ -231,12 +113,6 @@ class RoleStateStore:
                     row["evidence_refs"].append(account_path.relative_to(self.context.workspace).as_posix())
         return self.mutate(apply)
 
-    def safe(self, operation):
-        try:
-            return operation()
-        except (OSError, ValueError, KeyError, TypeError):
-            log.exception("Role progress could not be recorded: %s", self.path)
-            return None
 
 
 async def _heartbeat(store):

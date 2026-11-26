@@ -149,7 +149,7 @@ def build_prompt(brief: dict[str, Any]) -> str:
 def _invoke_role(
     *, config_path: Path, role_id: str, prompt: str, brief: dict[str, Any],
     run_root: Path, workspace: Path, invocation_id: str,
-    timeout_sec: float | None,
+    timeout_sec: float | None, progress_store=None,
 ) -> Any:
     """出：AgentResult（同步壳包 asyncio——单发进程，无并发语义）。"""
 
@@ -157,19 +157,36 @@ def _invoke_role(
     max_turns = budget.get("max_turns")
 
     async def _run() -> Any:
-        async with AgentSDK(config_path=config_path) as sdk:
-            return await sdk.run_role(
-                role_id,
-                prompt=prompt,
-                workspace=workspace,
-                run_dir=run_root,
-                run_id=str(brief["run_id"]),
-                invocation_id=invocation_id,
-                tool_registry=None,
-                approval_policy="approve",
-                timeout_sec=timeout_sec,
-                max_turns=max_turns if isinstance(max_turns, int) else None,
-            )
+        watcher = None
+        registry = None
+        if progress_store is not None:
+            from domain_agents.optix.progress import tool_registry, watch
+            registry = tool_registry(progress_store)
+            watcher = asyncio.create_task(watch(progress_store))
+        try:
+            async with AgentSDK(config_path=config_path) as sdk:
+                return await sdk.run_role(
+                    role_id,
+                    prompt=prompt,
+                    workspace=workspace,
+                    run_dir=run_root,
+                    run_id=str(brief["run_id"]),
+                    invocation_id=invocation_id,
+                    tool_registry=registry,
+                    approval_policy="approve",
+                    timeout_sec=timeout_sec,
+                    max_turns=max_turns if isinstance(max_turns, int) else None,
+                )
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                try:
+                    await watcher
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).exception("OptiX observation stopped unexpectedly")
 
     return asyncio.run(_run())
 
@@ -233,27 +250,73 @@ def main(argv: list[str] | None = None) -> int:
     # trace 目录）
     invocation_id = f"{brief['brief_id']}:{reap_mark}"
 
+    progress_store = None
+    progress_stop = None
+    if brief.get("domain") == "hyperparam":
+        import threading
+        from domain_agents.optix.progress import create_store
+        candidate_store = create_store(brief, workspace, invocation_id)
+        progress_store = candidate_store
+        progress_store.safe(progress_store.initialize)
+        progress_store.safe(lambda: progress_store.lifecycle("running"))
+        progress_stop = threading.Event()
+        def heartbeat():
+            while not progress_stop.wait(10):
+                progress_store.safe(lambda: progress_store.mutate(lambda state: None, heartbeat=True))
+        threading.Thread(target=heartbeat, name="optix-progress-heartbeat", daemon=True).start()
+
+    def progress_finish(status, *, domain_status=None, error=None, delivery_check=None):
+        if progress_stop is not None:
+            progress_stop.set()
+        if progress_store is not None:
+            def update(state):
+                state["domain_status"] = domain_status
+                state["finalization"]["delivery_check"] = delivery_check or (
+                    "completed" if status == "completed" else "failed"
+                )
+            progress_store.safe(lambda: progress_store.mutate(update))
+            progress_store.safe(lambda: progress_store.lifecycle(status, error=error))
+
     try:
-        result = _invoke_role(
-            config_path=config_path,
-            role_id=args.role,
-            prompt=build_prompt(brief),
-            brief=brief,
-            run_root=run_root,
-            workspace=workspace,
-            invocation_id=invocation_id,
-            timeout_sec=_self_stop_budget(),
-        )
-    finally:
-        if brief.get("domain") == "hyperparam":
-            from domain_agents.common.model_service.manager import cleanup_workspace
+        try:
+            result = _invoke_role(
+                config_path=config_path,
+                role_id=args.role,
+                prompt=build_prompt(brief),
+                brief=brief,
+                run_root=run_root,
+                workspace=workspace,
+                invocation_id=invocation_id,
+                timeout_sec=_self_stop_budget(),
+                progress_store=progress_store,
+            )
+        finally:
+            if progress_store is not None:
+                progress_store.safe(lambda: progress_store.lifecycle("finalizing"))
+                progress_store.safe(lambda: progress_store.mutate(
+                    lambda state: state["finalization"].update(cleanup="running")))
+            if brief.get("domain") == "hyperparam":
+                from domain_agents.common.model_service.manager import cleanup_workspace
 
-            cleanup_workspace(workspace)
-            from domain_agents.optix.pd_guard import require_native_pd_cleanup
+                cleanup_workspace(workspace)
+                from domain_agents.optix.pd_guard import require_native_pd_cleanup
 
-            require_native_pd_cleanup(workspace)
+                require_native_pd_cleanup(workspace)
+            if progress_store is not None:
+                progress_store.safe(lambda: progress_store.mutate(
+                    lambda state: state["finalization"].update(cleanup="completed")))
+    except BaseException as exc:
+        if progress_store is not None:
+            def mark_cleanup_if_running(state):
+                if state["finalization"]["cleanup"] == "running":
+                    state["finalization"]["cleanup"] = "failed"
+            progress_store.safe(lambda: progress_store.mutate(mark_cleanup_if_running))
+        progress_finish("interrupted" if isinstance(exc, KeyboardInterrupt) else "failed",
+                        error={"type": type(exc).__name__, "message": str(exc)})
+        raise
 
     if result.status != "completed" or result.data is None:
+        progress_finish(result.status if result.status in {"timed_out", "cancelled"} else "failed")
         summary = json.dumps(
             {
                 "role": result.role_id,
@@ -266,6 +329,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if not result_path.is_file():
+        progress_finish("failed")
         print(
             f"{ENTRY_NAME}: 调起完成但交卷缺席：{result_path}",
             file=sys.stderr,
@@ -274,18 +338,25 @@ def main(argv: list[str] | None = None) -> int:
     try:
         on_disk = json.loads(result_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
+        progress_finish("failed")
         print(
             f"{ENTRY_NAME}: 交卷不可读（{exc}）：{result_path}",
             file=sys.stderr,
         )
         return 1
     if on_disk != result.data:
+        progress_finish("failed")
         print(
             f"{ENTRY_NAME}: 域违约——结构化声明与盘上交卷不一致（{result_path}）。"
             "启动器不代写不代改，交 collect 侧按无卷退出处置",
             file=sys.stderr,
         )
         return 1
+    if progress_store is not None:
+        from tuner.domains.result import validate_domain_result
+        errors = validate_domain_result(on_disk, path=str(result_path))
+        domain_status = None if errors else on_disk.get("status")
+        progress_finish("completed", domain_status=domain_status, delivery_check="failed" if errors else "completed")
     return 0
 
 

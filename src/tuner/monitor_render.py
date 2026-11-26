@@ -131,6 +131,84 @@ def _compose(
         parts.append(prelude_panel)
     if kernel_panel is not None:
         parts.append(kernel_panel)
+    if frame.optix:
+        state = frame.optix
+        content = Text()
+        content.append(f"执行：{state.get('execution_status', 'waiting')}\n")
+        if state.get("read_status") == "last_valid":
+            content.append("状态暂不可读，显示最近有效记录\n")
+        stage = state.get("current_stage")
+        stage_names = {"preparation": "准备", "baseline": "OptiX 基线", "search": "候选寻优",
+                       "verification": "独立复测", "delivery": "交付"}
+        content.append(f"阶段：{stage_names.get(stage, stage or '等待上报')}")
+        # 步骤与计数紧跟阶段：同为「此刻在哪」，拆行会让面板在窄终端上先被裁掉
+        current_step = state.get("current_step")
+        if current_step:
+            content.append(f" · 步骤 {current_step}")
+        progress = state.get("step_progress")
+        if isinstance(progress, dict):
+            total = progress.get("total")
+            if isinstance(total, int) and total > 0:
+                unit = progress.get("unit")
+                suffix = f" {unit}" if isinstance(unit, str) and unit else ""
+                content.append(f"（{progress.get('completed')}/{total}{suffix}）")
+        rows = state.get("stages")
+        if isinstance(rows, list):
+            marks = {"pending": "○", "running": "▶", "completed": "✓", "skipped": "－",
+                     "failed": "×", "interrupted": "!"}
+            labels = [
+                f"{marks.get(row.get('status'), '?')}{stage_names.get(row.get('id'), row.get('id', '?'))}"
+                for row in rows if isinstance(row, dict)
+            ]
+            if labels:
+                content.append("\n" + "  ".join(labels))
+            current = next((row for row in rows if isinstance(row, dict) and row.get("id") == stage), {})
+            if current.get("source") == "model":
+                content.append("\n阶段来源：Agent 上报")
+        heartbeat = state.get("heartbeat_at")
+        if heartbeat and state.get("execution_status") in {"starting", "running", "finalizing"}:
+            try:
+                age = (datetime.now(timezone.utc) - datetime.fromisoformat(heartbeat)).total_seconds()
+                # 超过 30 秒才提示；按量级折成人话——历史上极端值会渲染成
+                # 「心跳已 217780881 秒未更新」，对排障没有信息量
+                if age >= 86400:
+                    content.append("\n心跳已超过 1 天未更新，执行状态待确认")
+                elif age >= 3600:
+                    content.append(f"\n心跳已 {int(age // 3600)} 小时未更新，执行状态待确认")
+                elif age >= 60:
+                    content.append(f"\n心跳已 {int(age // 60)} 分钟未更新，执行状态待确认")
+                elif age > 30:
+                    content.append(f"\n心跳已 {int(age)} 秒未更新，执行状态待确认")
+            except (TypeError, ValueError):
+                content.append("\n心跳时间不可解析")
+        if state.get("message"):
+            content.append(f"\n说明：{state['message']}")
+        observation = state.get("optix_observation") or {}
+        if observation.get("baseline_available"):
+            content.append("\nOptiX 基线：已记录")
+        round_info = observation.get("last_round") or {}
+        if round_info:
+            purpose = round_info.get("purpose") or "用途未知"
+            if round_info.get("purpose_source") == "prepared":
+                purpose = f"计划:{purpose}"
+            content.append(
+                f"\n最近记录：第 {round_info.get('round')} 轮 · {round_info.get('candidate_id') or '-'}"
+                f" · {purpose} · {round_info.get('candidate_status') or '-'}"
+            )
+            metrics = round_info.get("performance") or {}
+            if metrics:
+                content.append(
+                    f"\n吞吐 {metrics.get('generate_speed', '-')} token/s"
+                    f" · TTFT {metrics.get('time_to_first_token', '-')} s"
+                    f" · TPOT {metrics.get('time_per_output_token', '-')} s"
+                )
+            if round_info.get("slo_violated") is True:
+                content.append(" · SLO 未达标")
+            if round_info.get("error"):
+                content.append(f"\n错误：{round_info['error']}")
+        if observation.get("best_candidate_id"):
+            content.append(f"\n最佳候选：{observation['best_candidate_id']}")
+        parts.append(Panel(content, title="OptiX 寻优", border_style="magenta"))
     if frame.kernel.recent_output:
         output = Text()
         for entry in frame.kernel.recent_output:

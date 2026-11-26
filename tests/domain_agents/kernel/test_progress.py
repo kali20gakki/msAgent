@@ -153,3 +153,30 @@ def test_resume_model_best_comes_from_model_verdict_not_checkpoint_round(progres
     with pytest.raises(ContractError, match="differs from its receipt"):
         progress.resumed({"round": 7, "plan_ref": None, "evidence": "evidence/checkpoint.json"})
     assert progress.path.read_bytes() == before
+
+
+def test_forward_update_requires_explicit_enter_for_kernel(progress):
+    """Kernel keeps the strict contract: a later stage needs an explicit enter."""
+    progress.report({"action": "enter", "stage": "analysis"})
+    with pytest.raises(ContractError, match="different current stage"):
+        progress.report({"action": "update", "stage": "optimization"})
+
+def test_kernel_enter_does_not_complete_previous_stage(progress):
+    progress.report({"action": "enter", "stage": "analysis"})
+    state = progress.report({"action": "enter", "stage": "optimization"})
+    assert next(row for row in state["stages"] if row["id"] == "analysis")["status"] == "running"
+
+
+def test_report_progress_returns_cooperative_budget(progress, monkeypatch):
+    from domain_agents.kernel import round_budget
+
+    progress.context.brief["process"]["budget_control"] = {"enabled": True}
+    monkeypatch.setattr(round_budget, "state", lambda context: {
+        "completed_rounds": 2, "assigned_rounds": 6,
+    })
+    monkeypatch.setattr(type(progress.context), "remaining", lambda self, **kwargs: 123)
+    result = asyncio.run(tool_registry(progress).invoke(
+        "report_progress", {"action": "enter", "stage": "analysis"}))
+    assert result["budget"]["completed_rounds"] == 2
+    assert result["budget"]["max_rounds"] == 6
+    assert result["budget"]["remaining_s"] == 123

@@ -908,3 +908,17 @@ def test_kernel_attempt_facts_enter_the_frame(tmp_path: Path) -> None:
 
     _write(workspace / "kernel_exit.json", {"state": "succeeded", "reason": None})
     assert RunMonitor(run_dir).poll().kernel.interrupted is None
+
+
+def test_kernel_monitor_hides_legacy_max_turns_with_budget_control(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    monitor = _kernel_monitor_with_workspace(run_dir)
+    workspace = run_dir / "domains" / "kernel" / "c0-r1"
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "kernel_brief.json").write_text(
+        json.dumps({"process": {"budget": {"max_turns": 250}, "budget_control": {}}}),
+        encoding="utf-8",
+    )
+    monitor._kernel.max_turns = 250
+    monitor._read_kernel_budget(workspace)
+    assert monitor._kernel.max_turns is None

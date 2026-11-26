@@ -160,6 +160,117 @@ def test_completed_and_matching_delivery_exits_zero(
     assert str(result_path) in call["prompt"]
 
 
+def test_hyperparam_registers_progress_and_finalizes(tmp_path, fake_sdk, monkeypatch):
+    from tuner.domains.brief import build_domain_brief
+    from domain_agents.common.model_service import manager
+    from domain_agents.optix import pd_guard
+
+    run_dir = tmp_path / "tuner-demo-run"
+    brief = build_domain_brief(_sources(run_dir=str(run_dir), slot="hyperparam"))
+    workspace = Path(brief["process"]["workspace_dir"])
+    workspace.mkdir(parents=True)
+    brief_path = workspace / "handoff_brief.json"
+    brief_path.write_text(json.dumps(brief), encoding="utf-8")
+    payload = _result_of(brief)
+    Path(brief["process"]["result_path"]).write_text(json.dumps(payload), encoding="utf-8")
+    fake_sdk.answer = _FakeResult(data=dict(payload))
+    monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "reap-0001")
+    monkeypatch.setattr(manager, "cleanup_workspace", lambda *_: None)
+    monkeypatch.setattr(pd_guard, "require_native_pd_cleanup", lambda *_: None)
+    assert entry.main(_argv(brief_path, role="optix")) == 0
+    assert fake_sdk.calls[0]["tool_registry"].get("report_progress")
+    assert fake_sdk.calls[0]["tool_registry"].get("bind_optix_run")
+    state = json.loads((workspace / "state.json").read_text(encoding="utf-8"))
+    assert state["workflow"] == "optix/v1"
+    assert state["execution_status"] == "completed"
+    # This intentionally minimal fake result fails domain schema validation.
+    assert state["finalization"] == {"cleanup": "completed", "delivery_check": "failed"}
+    assert state["domain_status"] is None
+
+
+def test_hyperparam_observes_bound_native_run_during_session(tmp_path, fake_sdk, monkeypatch):
+    import asyncio
+    from tuner.domains.brief import build_domain_brief
+    from domain_agents.common.model_service import manager
+    from domain_agents.optix import pd_guard
+
+    run_root = tmp_path / "tuner-demo-run"
+    brief = build_domain_brief(_sources(run_dir=str(run_root), slot="hyperparam"))
+    workspace = Path(brief["process"]["workspace_dir"])
+    run = workspace / ".agent_optimizer/runs/run-1"
+    run.mkdir(parents=True)
+    (run / "progress.round-1.json").write_text(json.dumps({
+        "round": 1, "status": "running", "stage": "trial_cold_start", "completed": 0, "total": 1,
+        "trials": [{"candidate_id": "candidate", "status": "running"}],
+    }), encoding="utf-8")
+    brief_path = workspace / "handoff_brief.json"
+    brief_path.write_text(json.dumps(brief), encoding="utf-8")
+    payload = _result_of(brief)
+    Path(brief["process"]["result_path"]).write_text(json.dumps(payload), encoding="utf-8")
+    async def invoke(self, role_id, **kwargs):
+        registry = kwargs["tool_registry"]
+        assert (await registry.invoke("bind_optix_run", {"run_dir": str(run)}))["recorded"]
+        assert (await registry.invoke("report_progress", {"action": "enter", "stage": "search"}))["recorded"]
+        await asyncio.sleep(0.1)
+        return _FakeResult(data=dict(payload))
+    monkeypatch.setattr(fake_sdk, "run_role", invoke)
+    monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "reap-0001")
+    monkeypatch.setattr(manager, "cleanup_workspace", lambda *_: None)
+    monkeypatch.setattr(pd_guard, "require_native_pd_cleanup", lambda *_: None)
+    assert entry.main(_argv(brief_path, role="optix")) == 0
+    state = json.loads((workspace / "state.json").read_text(encoding="utf-8"))
+    assert state["optix_observation"]["last_round"]["candidate_id"] == "candidate"
+    assert state["current_stage"] == "search"
+
+
+def test_hyperparam_progress_write_failure_does_not_block_delivery(tmp_path, fake_sdk, monkeypatch):
+    from tuner.domains.brief import build_domain_brief
+    from domain_agents.common.model_service import manager
+    from domain_agents.optix import pd_guard
+    from domain_agents.common import role_progress as progress
+
+    run_dir = tmp_path / "tuner-demo-run"
+    brief = build_domain_brief(_sources(run_dir=str(run_dir), slot="hyperparam"))
+    workspace = Path(brief["process"]["workspace_dir"])
+    workspace.mkdir(parents=True)
+    brief_path = workspace / "handoff_brief.json"
+    brief_path.write_text(json.dumps(brief), encoding="utf-8")
+    payload = _result_of(brief)
+    Path(brief["process"]["result_path"]).write_text(json.dumps(payload), encoding="utf-8")
+    fake_sdk.answer = _FakeResult(data=dict(payload))
+    monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "reap-0001")
+    monkeypatch.setattr(manager, "cleanup_workspace", lambda *_: None)
+    monkeypatch.setattr(pd_guard, "require_native_pd_cleanup", lambda *_: None)
+    def unavailable(*_args, **_kwargs):
+        raise OSError("state unavailable")
+    monkeypatch.setattr(progress, "atomic_json", unavailable)
+    assert entry.main(_argv(brief_path, role="optix")) == 0
+    assert fake_sdk.calls[0]["tool_registry"].get("report_progress")
+
+
+def test_hyperparam_cleanup_failure_is_reported_without_marking_success(tmp_path, fake_sdk, monkeypatch):
+    from tuner.domains.brief import build_domain_brief
+    from domain_agents.common.model_service import manager
+
+    run_dir = tmp_path / "tuner-demo-run"
+    brief = build_domain_brief(_sources(run_dir=str(run_dir), slot="hyperparam"))
+    workspace = Path(brief["process"]["workspace_dir"])
+    workspace.mkdir(parents=True)
+    brief_path = workspace / "handoff_brief.json"
+    brief_path.write_text(json.dumps(brief), encoding="utf-8")
+    fake_sdk.answer = _FakeResult(data=_result_of(brief))
+    monkeypatch.setenv("TUNER_DOMAIN_REAP_MARK", "reap-0001")
+    def fail_cleanup(*_args):
+        raise ValueError("cleanup not confirmed")
+    monkeypatch.setattr(manager, "cleanup_workspace", fail_cleanup)
+    with pytest.raises(ValueError, match="cleanup not confirmed"):
+        entry.main(_argv(brief_path, role="optix"))
+    state = json.loads((workspace / "state.json").read_text(encoding="utf-8"))
+    assert state["execution_status"] == "failed"
+    assert state["finalization"]["cleanup"] == "failed"
+    assert state["domain_status"] is None
+
+
 def test_self_stop_budget_is_optional(
     tmp_path: Path, fake_sdk: _FakeSDK, monkeypatch: pytest.MonkeyPatch
 ):
