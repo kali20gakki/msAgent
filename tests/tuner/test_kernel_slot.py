@@ -627,3 +627,24 @@ def test_kernel_brief_at_plan_forwards_same_slot_recovery_and_cross_slot_evidenc
 
 
 # ---------------------------------------------------------------- exit 件
+
+
+def test_kernel_brief_freezes_knowledge_adapter_code(tmp_path):
+    run_dir = _seed_run(tmp_path)
+    checker = tmp_path / "adapter/selfcheck.py"
+    resolved = {**_RESOLVED, "kernel": {"knowledge": {"required": True, "selfcheck": str(checker)}}}
+    path = kernel_slot.materialize_kernel_brief(
+        run_dir=run_dir, resolved=resolved, params={}, macro_cycle=0,
+        invocation_no=1, entry="first", code_id="current")
+    brief = json.loads(path.read_text(encoding="utf-8"))
+    assert str(checker.parent) in brief["process"]["read_only_paths"]
+
+
+def test_invalid_optional_knowledge_does_not_block_brief(tmp_path):
+    run_dir = _seed_run(tmp_path)
+    resolved = {**_RESOLVED, "kernel": {"knowledge": {"enabled": True, "selfcheck": "relative.py"}}}
+    path = kernel_slot.materialize_kernel_brief(
+        run_dir=run_dir, resolved=resolved, params={}, macro_cycle=0,
+        invocation_no=1, entry="first", code_id="current")
+    brief = json.loads(path.read_text(encoding="utf-8"))
+    assert "relative.py" not in brief["process"]["read_only_paths"]

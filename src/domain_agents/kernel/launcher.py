@@ -72,6 +72,8 @@ async def _run_model_loop(sdk, context, brief_path, run_dir, prompt, progress_st
         if context.result_path.exists() and result.data != read_json(context.result_path):
             raise ContractError("SDK data differs from the delivered result file")
         try:
+            from .knowledge import validate_knowledge
+            await validate_knowledge(context, result.data)
             validate_model_stop(context, result.data)
         except ContractError as exc:
             if not valid_turns or turns == 0 or maximum is not None and used >= maximum:
@@ -134,6 +136,10 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
             progress_store.safe(lambda: progress_store.resumed(state))
         from .config import load_config
         kernel_config = {k: v for k, v in load_config(context).items() if k != "brief"}
+        from .knowledge import policy as knowledge_policy
+        knowledge_config = knowledge_policy(context)
+        from .knowledge import prepare_knowledge
+        knowledge_bootstrap = prepare_knowledge(context)
         atomic_json(context.writable(context.evidence / "workflow/effective-kernel-config.json"), kernel_config)
         # On resume this must use the recovered manifest, not the interrupted worktree.
         previous_base = context.scratch / "baseline-source/manifest.json"
@@ -151,6 +157,14 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
         )
         if resume:
             checkpoint_prompt += " 本次为续跑，代码和证据已恢复。读取最近证据，使用新进程重新确认载体生效。"
+        if knowledge_config:
+            checkpoint_prompt += (
+                " 知识库仅提供辅助信息，查询或写回失败不影响原调优流程，不要求伪造闭环。配置："
+                + json.dumps(knowledge_config, ensure_ascii=False)
+                + " 方法预查询回执：" + json.dumps(knowledge_bootstrap, ensure_ascii=False)
+                + " 对象确定后可用 Kernel CLI knowledge-search --request <JSON> 查询；"
+                "请求带 operator_id 和 domain=kernel 的 context。沿用宿主回执环境事实。"
+            )
         if sdk is None:
             from domain_agents.common.agent_sdk import AgentSDK
             # max_depth=1：装配注册的原生子代理（profile-agent——同后端/同
