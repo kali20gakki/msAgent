@@ -95,7 +95,7 @@ def supervise(root, spec):
         clean = True
         if child is not None:
             try:
-                clean = stop_group(child, min(spec.get("stop_grace", 10), 10))
+                clean = stop_group(child, min(spec.get("stop_grace", 30), 30))
             except Exception as exc:
                 clean = False
                 state["cleanup_error"] = str(exc)
@@ -118,6 +118,35 @@ def owned_root(request):
     if json.loads(marker.read_text()) != {"token": request["token"]}:
         raise ValueError("service workspace ownership mismatch")
     return root
+
+
+def _pid_alive(pid) -> bool:
+    """进程是否真的还活着（僵尸算死）。"""
+    try:
+        with open(f"/proc/{int(pid)}/stat", "rb") as stream:
+            data = stream.read()
+    except (OSError, TypeError, ValueError):
+        return False
+    return data.rsplit(b") ", 1)[-1][:1] != b"Z"
+
+
+def _normalize_stop(root, state: dict) -> dict:
+    """把「宽限期超时但子进程确实已退出」的 unknown 纠正为 stopped。
+
+    supervisor 用固定宽限收尾 vLLM：60GB 模型优雅退出常超过 10 秒，宽限到期后
+    SIGKILL，supervisor 记 ``clean=False`` → ``state="unknown"``。此时进程其实
+    已经没了（卡与端口都已释放），但上层会判「termination not confirmed」并
+    卡住交接。这里按子进程存活性兜底，避免把「慢退出」记成「停不掉」。
+    """
+    if state.get("state") == "stopped":
+        return state
+    try:
+        child = json.loads((root / "state.json").read_text()).get("pid")
+    except (OSError, ValueError):
+        child = None
+    if isinstance(child, int) and not _pid_alive(child):
+        return {**state, "state": "stopped", "reason": "child exited after grace"}
+    return state
 
 
 def status(root):
@@ -270,11 +299,12 @@ def main(request, worker_source):
             if result["state"] == "stopped":
                 return result
             time.sleep(0.1)
-        return status(root)
+        return _normalize_stop(root, status(root))
     result = status(root)
     if request["action"] == "health":
         result["ready"] = result["state"] == "running" and ready(request["readiness"], env)
-    return result
+        return result
+    return _normalize_stop(root, result)
 
 
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "supervise":

@@ -18,6 +18,23 @@ def _read(path: Path) -> dict[str, Any]:
     return data
 
 
+# 旗标"未显式设置"时的等价默认值（与 vllm 0.30 的 ParallelConfig 一致）。
+# 基线没写、提案写默认值 → 生效面没变，不该算改动；否则 diff 里全是噪声。
+_FLAG_DEFAULTS = {
+    "data-parallel-size": "1",
+    "pipeline-parallel-size": "1",
+}
+
+
+def _differs_from_baseline(name: str, flags: dict[str, Any], baseline: dict[str, Any]) -> bool:
+    """出：该旗标相对基线是否真的改了（把"补写默认值"排除在外）。"""
+    if name not in flags:
+        return True
+    if name not in baseline:
+        return str(flags[name]) != _FLAG_DEFAULTS.get(name)
+    return str(baseline[name]) != str(flags[name])
+
+
 def _flags(argv: list[Any]) -> dict[str, Any]:
     if not isinstance(argv, list) or len(argv) < 3 or argv[:2] != ["vllm", "serve"]:
         raise ValueError("expected vllm serve argv")
@@ -70,6 +87,11 @@ def build_proposal(brief: dict[str, Any], run_dir: Path) -> dict[str, Any]:
     baseline = _flags(brief["baseline_reference"]["launch"]["argv"])
     if argv[2] != brief["identity"]["model"]["path"]:
         raise ValueError("exported model path differs from brief")
+    # 快照仍给全量生效面（租借型交付的硬要求），但单独列出真实差异：
+    # 消费方不必自己拿基线 argv 去 diff，也不会把"基线没显式写、取默认值"
+    # 的旗标误读成改动（baseline_flags 里为 null 即表示基线未显式设置）。
+    changed_keys = sorted(name for name in set(flags) | set(baseline) if _differs_from_baseline(name, flags, baseline))
+    changed_baseline = {name: baseline.get(name) for name in changed_keys}
     forbidden = brief["objective"]["constraints"]["forbidden_changes"]
     mapping = {"tp_degree": "tensor-parallel-size"}
     for item in forbidden:
@@ -88,7 +110,13 @@ def build_proposal(brief: dict[str, Any], run_dir: Path) -> dict[str, Any]:
         "priority": 1,
         "title": "OptiX 实测最佳配置",
         "kind": "config_snapshot",
-        "change": {"serving_flags": flags, "env": inherited_env, "files": []},
+        "change": {
+            "serving_flags": flags,
+            "changed_keys": changed_keys,
+            "baseline_flags": changed_baseline,
+            "env": inherited_env,
+            "files": [],
+        },
         "rationale": f"由 OptiX 实测结果 {ref} 导出；收益由 Tuner 独立裁决。",
         "evidence_refs": [],
         "expected_effect": {

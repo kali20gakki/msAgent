@@ -193,7 +193,7 @@ class DeploymentManager:
         if action == "start":
             request["remaining_seconds"] = max(0, state["deadline_epoch"] - self.clock())
             request["spec"] = {"argv": service["argv"], "cwd": service.get("cwd"),
-                               "deadline": state["deadline_epoch"], "stop_grace": 10}
+                               "deadline": state["deadline_epoch"], "stop_grace": 30}
             if service["id"] in self.payloads:
                 request["payload_files"] = self.payloads[service["id"]]
         return self.transport(node, request)
@@ -264,7 +264,15 @@ class DeploymentManager:
             state["receipts"].update(receipts)
             all_started = len(services) == len(state["deployment"]["services"])
             alive = all(r.get("state") == "running" for r in receipts.values())
-            state["state"] = "ready" if all_started and alive and health and all(r.get("ready") for r in receipts.values()) else "running" if all_started and alive else "unknown"
+            # 全服务都已确认停止时如实报 stopped：否则让渡前的「服务是否已释放」
+            # 检查只能读到 unknown，把正常收尾误判成停不掉
+            stopped = bool(receipts) and all(r.get("state") == "stopped" for r in receipts.values())
+            state["state"] = (
+                "ready" if all_started and alive and health and all(r.get("ready") for r in receipts.values())
+                else "running" if all_started and alive
+                else "stopped" if stopped
+                else "unknown"
+            )
         except Exception as exc:
             state.update(state="unknown", status_error=str(exc))
         save(self.state_path, state)

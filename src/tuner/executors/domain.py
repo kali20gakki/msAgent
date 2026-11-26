@@ -587,6 +587,23 @@ def _is_kernel_entry(slot, argv):
     )
 
 
+def _probe_optix_handoff_with_wait(manager, plan, *, timeout_s=75.0, interval_s=5.0):
+    """Allow recently stopped baseline sockets to drain without authorizing busy ports."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        report = manager.probe(plan)
+        nodes = {n["id"]: n for n in report["deployment"]["nodes"]}
+        unavailable = any(
+            probe.get("ports", {}).get(str(port)) is not True
+            for key, probe in report["nodes"].items()
+            for port in nodes[key]["ports"]
+        )
+        remaining = deadline - time.monotonic()
+        if not unavailable or remaining <= 0:
+            return report
+        time.sleep(min(interval_s, remaining))
+
+
 def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """发车闸（工作区互斥）：同一工作区并发发车互斥＋判活守卫，全槽位生效。
 
@@ -874,7 +891,11 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                     node["ports"] = sorted(set(node["ports"]) | set(brief["resource_grant"]["service_ports"][node["host"]]))
             else:
                 probe_plan = deployment
-            target_probe = DeploymentManager(workspace / "evidence/model-service-handoff").probe(probe_plan)
+            manager = DeploymentManager(workspace / "evidence/model-service-handoff")
+            if slot == "hyperparam" and deployment.get("mechanism") == "pd_disaggregated":
+                target_probe = _probe_optix_handoff_with_wait(manager, probe_plan)
+            else:
+                target_probe = manager.probe(probe_plan)
             by_id = {n["id"]: n for n in target_probe["deployment"]["nodes"]}
             for key, probe in target_probe["nodes"].items():
                 node = by_id[key]
