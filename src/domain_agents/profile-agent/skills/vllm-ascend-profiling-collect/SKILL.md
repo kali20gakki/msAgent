@@ -56,7 +56,48 @@ curl --fail-with-body --max-time 300 \
   }'
 ```
 
-高并发场景可以使用 `vllm bench serve` 发送批量请求，例如：
+### 3.2 数据采集
+
+Profiling 控制请求使用节点 `host:port`，推理请求使用全局 `proxy.host:proxy.port`，两者不要混用。按照 `profiler-env.example.json` 中的节点顺序执行；只有收到 `start_profile` 成功响应后，才能发送推理请求。
+
+#### 3.2.1 单推理请求场景
+
+对目标节点发送 `start_profile`：
+
+```bash
+curl --fail-with-body -X POST 'http://<host>:<port>/start_profile'
+```
+
+确认返回成功后，向代理服务发送一条实际推理请求：
+
+```bash
+curl --fail-with-body --max-time 300 \
+  'http://<proxy.host>:<proxy.port>/v1/chat/completions' \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "<model>",
+    "messages": [{"role": "user", "content": "<本次实验使用的实际 Prompt>"}],
+    "max_tokens": 128,
+    "temperature": 0,
+    "stream": true
+  }'
+```
+
+请求完成后，对已开始采集的节点发送 `stop_profile`：
+
+```bash
+curl --fail-with-body -X POST 'http://<host>:<port>/stop_profile'
+```
+
+#### 3.2.2 多推理请求场景
+
+对目标节点发送 `start_profile`：
+
+```bash
+curl --fail-with-body -X POST 'http://<host>:<port>/start_profile'
+```
+
+确认所有目标节点返回成功后，向代理服务启动批量推理请求：
 
 ```bash
 vllm bench serve \
@@ -72,36 +113,9 @@ vllm bench serve \
   --max-concurrency 4
 ```
 
-根据采集目标场景调整请求相关的参数，例如`max_tokens`，`random-input-len`，`random-output-len`，`num-prompts`，`max-concurrency`。
+根据采集目标场景调整 `random-input-len`、`random-output-len`、`num-prompts` 和 `max-concurrency` 等参数。Profiling 会带来额外开销，采集窗口应尽量控制在 5 分钟以内。
 
-Profiling 会带来额外开销，采集窗口应尽量控制在 5 分钟以内。
-
-### 3.2 数据采集
-
-按照 `profiler-env.example.json` 中的节点顺序，执行以下 curl 命令，开启 profiling 采集；
-
-对每个节点执行开始采集命令（将 `<host>` 和 `<port>` 替换为实际配置值）：
-
-```bash
-curl --fail-with-body -X POST 'http://<host>:<port>/start_profile'
-```
-
-所有目标节点的开始命令成功后，在采集窗口内向共享代理服务发送本次实验的实际推理请求。Profiling 控制请求使用节点 `host:port`，推理请求使用全局 `proxy.host:proxy.port`，两者不要混用。将 Prompt 和生成长度改成实验需要的内容：
-
-```bash
-curl --fail-with-body --max-time 300 \
-  'http://<proxy.host>:<proxy.port>/v1/chat/completions' \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "<model>",
-    "messages": [{"role": "user", "content": "<本次实验使用的实际 Prompt>"}],
-    "max_tokens": 128,
-    "temperature": 0,
-    "stream": true
-  }'
-```
-
-请求完成后，对每个已开始采集的节点执行停止命令：
+多请求场景不需要等待 `vllm bench serve` 的全部请求结束；当第一轮并发请求全部完成后，即可对已开始采集的节点发送 `stop_profile`，结束 Profiling 采集：
 
 ```bash
 curl --fail-with-body -X POST 'http://<host>:<port>/stop_profile'
@@ -109,11 +123,9 @@ curl --fail-with-body -X POST 'http://<host>:<port>/stop_profile'
 
 必须记录每个节点 start、request、stop 的 HTTP 响应和时间；任一节点停止失败，都要在结果中标记为未完整结束。不要在没有收到 start 成功响应时发送 stop，也不要把节点 A 的 output-dir 当成节点 B 的输出目录。
 
-**采集窗口时序（硬纪律）**：顺序必须是「`start_profile` 全部成功返回 → 发送负载 → 负载完成后 `stop_profile`」——先有 Profiler、再有流量。不要用 bench/压测子进程的 stdout 行标记来触发 `start_profile`：管道 stdout 默认块缓冲，标记可能滞后数十秒才可见（真机实锤：`vllm bench serve` 的标记滞后约 24s，等标记出现再 start 时 120 个请求已经跑完，采集窗口整个落在空闲引擎上）。空窗口的判别特征是 `kernel_details.csv` / `op_statistic.csv` / `step_trace_time.csv` 缺失或为空——此时本次采集失败，不得伪造热点数据，须如实标记并按补采约束重采。若确实需要读子进程输出（如确认负载是否在发），用 `stdbuf -oL` 或 `PYTHONUNBUFFERED=1` 强制行缓冲，且只把它当观测信息，不把「看到某行」当作开窗/关窗的依据。
-
 ### 3.3 数据解析
 
-停止采集并确认性能数据写入完成后，通过以下命令在对应节点的docker环境内调用 `torch_npu.profiler.profiler.analyse` 解析对应节点的 `output_dir` 目录下的profiling数据：
+停止采集并确认性能数据写入完成后，通过以下命令在对应节点的docker环境内调用 `torch_npu.profiler.profiler.analyse` 解析对应节点的 `output_dir` 目录下的Profiling数据：
 
 ```python
 from torch_npu.profiler.profiler import analyse
@@ -144,4 +156,5 @@ python3 scripts/check_profile_output.py --config config/profiler-env.example.jso
 ## 约束
 
 - 不修改 vLLM 服务启动参数，不自动重启服务，不自动创建远程目录。
+- Profiling 数据采集阶段必须在收到 `start_profile` 成功响应后再发送正式推理请求；未收到成功响应时不得发送采集负载。
 - Profiling 通常有明显开销；正式采集前先用短请求验证 start/stop 和 output-dir，再进行目标负载。

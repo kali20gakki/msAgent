@@ -42,8 +42,8 @@
     },
     "dataset": {
       "type": "string",
-      "title": "Golden dataset",
-      "description": "Passed as --dataset (the golden qa jsonl). The preflight gate PF-8 reads it from the CLI only, not from the yaml. Empty leaves the flag off.",
+      "title": "Optional QA dataset reference",
+      "description": "Passed as --dataset when set. For the GPQA baseline and preflight gate PF-8, set aisbench.gpqa_dataset_dir in the e2e YAML to the directory containing gpqa_diamond.csv.",
       "default": ""
     },
     "pathPrefix": {

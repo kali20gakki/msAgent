@@ -30,6 +30,56 @@ class ReadinessTests(unittest.TestCase):
             values['bindings.json']['testers']['tester']['machine_id']='a'*32
             self.assertEqual(check_ready(request,config)['readiness']['status'],'READY_FOR_HOST_PREFLIGHT')
 
+    def test_self_container_requires_one_control_node_and_local_identity(self):
+        values={'plan.json':dict(task_id='t',intent='deploy',
+                    deployment=dict(runtime=dict(mode='existing_container'))),
+                'bindings.json':dict(nodes={'a':dict(machine_id='a'*32,
+                    container=dict(id='c'*64,image='sha256:'+'d'*64,self=True))}),
+                'compiled.json':{'topology':{'groups':{'a/model':dict(node='a',host='host-a',root='/work/t')}}}}
+        request=dict(task_ref='t',runtime_archive='unused.zip',input_directory='unused',
+                     runtime_sha256='c'*64,bundle_sha256='d'*64)
+        config={'tasks':{'t':dict(host='host-a',root='/work/t',allowed_root='/work',self=True)}}
+        with patch('deploy_eval_v2.readiness.verify_frozen',return_value=values),\
+             patch('deploy_eval_v2.readiness.install_archive'),\
+             patch('deploy_eval_v2.readiness.shutil.which',return_value=None),\
+             patch('deploy_eval_v2.readiness.control_is_posix',return_value=True),\
+             patch('deploy_eval_v2.readiness.local_machine_id',return_value='a'*32):
+            # A self task needs no ssh binary at all.
+            result=check_ready(request,config)
+            self.assertEqual(result['readiness']['status'],'READY_FOR_HOST_PREFLIGHT')
+            self.assertEqual(result['readiness']['blockers'],[])
+            with patch('deploy_eval_v2.readiness.local_machine_id',return_value='b'*32):
+                self.assertIn('SELF_MACHINE_ID_MISMATCH',check_ready(request,config)['readiness']['blockers'])
+            config['tasks']['t'].pop('self')
+            self.assertIn('CONTROL_ENTRY_SELF_REQUIRED',check_ready(request,config)['readiness']['blockers'])
+            config['tasks']['t']['self']=True
+            values['bindings.json']['nodes']['a']['container'].pop('self')
+            self.assertIn('SELF_NODE_COUNT',check_ready(request,config)['readiness']['blockers'])
+
+    def test_self_evaluation_tester_must_designate_the_control_container(self):
+        values={'plan.json':dict(task_id='t',intent='deploy',
+                    deployment=dict(runtime=dict(mode='existing_container')),
+                    evaluation=dict(test_binding='tester')),
+                'bindings.json':dict(nodes={'a':dict(machine_id='a'*32,
+                        container=dict(id='c'*64,image='sha256:'+'d'*64,self=True))},
+                    testers={'tester':dict(machine_id='a'*32,host='host-a',work_root='/work',
+                        container=dict(id='e'*64,image='sha256:'+'d'*64))}),
+                'compiled.json':{'topology':{'groups':{'a/model':dict(node='a',host='host-a',root='/work/t')}}}}
+        request=dict(task_ref='t',runtime_archive='unused.zip',input_directory='unused',
+                     runtime_sha256='c'*64,bundle_sha256='d'*64)
+        config={'tasks':{'t':dict(host='host-a',root='/work/t',allowed_root='/work',self=True)}}
+        with patch('deploy_eval_v2.readiness.verify_frozen',return_value=values),\
+             patch('deploy_eval_v2.readiness.install_archive'),\
+             patch('deploy_eval_v2.readiness.shutil.which',return_value=None),\
+             patch('deploy_eval_v2.readiness.control_is_posix',return_value=True),\
+             patch('deploy_eval_v2.readiness.local_machine_id',return_value='a'*32):
+            result=check_ready(request,config)
+            self.assertIn('TESTER_SELF_CONTAINER_MISMATCH',result['readiness']['blockers'])
+            values['bindings.json']['testers']['tester']['container']['id']='c'*64
+            self.assertEqual(check_ready(request,config)['readiness']['blockers'],[])
+            values['bindings.json']['testers']['tester']['container'].pop('image')
+            self.assertEqual(check_ready(request,config)['readiness']['blockers'],[])
+
     def test_offline_readiness_requires_attested_tester_and_reports_no_remote_validation(self):
         for attested in (False,True):
             with self.subTest(attested=attested),tempfile.TemporaryDirectory() as folder:

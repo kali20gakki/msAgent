@@ -56,10 +56,11 @@ def serialized(method):
 
 
 class DeploymentManager:
-    def __init__(self, directory, *, transport=None, clock=time.time, sleep=time.sleep):
+    def __init__(self, directory, *, transport=None, clock=time.time, sleep=time.sleep, payloads=None):
         self.directory = Path(directory)
         self.state_path = self.directory / "service.json"
         self.transport = transport or self._rpc
+        self.payloads = payloads or {}
         self.clock, self.sleep = clock, sleep
         self._lock_depth = 0
         self._thread_lock = threading.RLock()
@@ -193,6 +194,8 @@ class DeploymentManager:
             request["remaining_seconds"] = max(0, state["deadline_epoch"] - self.clock())
             request["spec"] = {"argv": service["argv"], "cwd": service.get("cwd"),
                                "deadline": state["deadline_epoch"], "stop_grace": 10}
+            if service["id"] in self.payloads:
+                request["payload_files"] = self.payloads[service["id"]]
         return self.transport(node, request)
 
     @serialized

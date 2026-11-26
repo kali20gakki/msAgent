@@ -48,7 +48,6 @@ __all__ = [
 ]
 
 # 基线采样与重试下限
-MIN_PERF_ROUNDS = 3
 MAX_RETRY = 2
 
 
@@ -138,6 +137,7 @@ def freeze_predicate_inputs(
         inputs["tools_missing"] = preflight.get("tools_missing") or []
         inputs["aisbench_env_ok"] = preflight.get("aisbench_env_ok")
         inputs["dataset_present"] = bool(preflight.get("dataset_present"))
+        inputs["gpqa_dataset_present"] = bool(preflight.get("gpqa_dataset_present"))
         inputs["torch_npu_available"] = preflight.get("torch_npu_available")
         inputs["torch_npu_python"] = preflight.get("torch_npu_python")
         inputs["torch_npu_probed"] = preflight.get("torch_npu_probed") or []
@@ -158,22 +158,17 @@ def freeze_predicate_inputs(
     # --- BASELINE ---
     baseline = _json_or_none(baseline_dir / "baseline.json")
     inputs["baseline_present"] = baseline is not None
+    inputs["verified_gpqa_baseline"] = False
     if baseline is not None:
         errors = schema.validate_baseline(baseline, path="baseline/baseline.json")
         inputs["baseline_schema_ok"] = not errors
         inputs["baseline_schema_errors"] = [str(e) for e in errors]
         inputs["baseline_has_bench_lock"] = isinstance(baseline.get("bench_lock"), dict)
-        inputs["baseline_golden_consistency"] = baseline.get(
-            "golden_baseline_consistency"
+        inputs["verified_gpqa_baseline"] = (
+            baseline.get("baseline_protocol") == "aisbench-subagent/v1" and isinstance(baseline.get("gpqa"), dict)
         )
     inputs["serve_pid_present"] = _nonempty(baseline_dir / "serve.pid") or bool(
         lease and lease.get("deployment") and lease.get("session_id"))
-    perf_dir = baseline_dir / "e2e" / "perf"
-    inputs["baseline_perf_rounds"] = (
-        len(list(perf_dir.glob("*.json"))) if perf_dir.is_dir() else 0
-    )
-    acc_dir = baseline_dir / "e2e" / "accuracy"
-    inputs["baseline_golden_present"] = acc_dir.is_dir() and any(acc_dir.glob("*.json"))
 
     # --- 五查（世界重推导）---
     # state/world_checks.json 由协调器在每 tick 头部落盘（state.checks.
@@ -340,9 +335,8 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
         # PF-7 AISBench 环境可用。基准测试贯穿基线与各轮复测，环境不可用则整个
         # 度量无从进行，故在预检拦住而非等到跑基准时才发现。
         "PF-7": bool(inputs.get("aisbench_env_ok")),
-        # PF-8 golden 数据集就绪。精度底座是 BL-2 的硬要求，缺它基线阶段必然不过；
-        # 在此拦住可省去一次数分钟的服务启动。不做精度判定的模式不受此约束。
-        "PF-8": bool(inputs.get("dataset_present")) or not _golden_required(inputs),
+        # PF-8：起服务前确认 GPQA 数据集就绪。
+        "PF-8": bool(inputs.get("gpqa_dataset_present")),
         # PF-10 软件版本快照在场（env.versions 任务产物）。它在 handler 链尾
         # （preflight_check→check_aisbench→versions）——先前的门不含它，
         # 转移先于链尾派发＝快照永不生成、KERNEL 入口 brief 装配断线
@@ -360,14 +354,8 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
     if not blocking:
         return None  # 只剩 PF-10 未满足：留本阶段等 env.versions 跑完
     if blocking == ["PF-8"]:
-        return _blocked(
-            "BLOCKED_MISSING_INPUT",
-            inputs,
-            gates,
-            "PF-8：本 run 需做精度判定，但未提供 golden 问答数据集。缺精度底座时"
-            "基线阶段的 BL-2 必然不过，故在此拦住；请以 --dataset 指定问答 jsonl "
-            "后重新开始",
-        )
+        return _blocked("BLOCKED_MISSING_INPUT", inputs, gates,
+                        "PF-8：请将 aisbench.gpqa_dataset_dir 指向包含 gpqa_diamond.csv 的目录")
     if blocking == ["PF-7"]:
         return _blocked(
             "BLOCKED_ENV",
@@ -381,21 +369,15 @@ def _preflight(inputs: dict[str, Any]) -> Decision | None:
     )
 
 
-def _golden_required(inputs: dict[str, Any]) -> bool:
-    """完整优化循环必须有精度底座。"""
-    return True
-
-
 def _baseline(inputs: dict[str, Any]) -> Decision | None:
     """BASELINE → KERNEL：BL-1~BL-5；卡被抢占时自环重试。"""
+    completed = inputs.get("completed_kinds", ())
     gates = {
         "BL-1": bool(inputs.get("service_healthy"))
         and bool(inputs.get("serve_pid_present")),
-        "BL-2": bool(inputs.get("baseline_golden_present")),
-        "BL-3": int(inputs.get("baseline_perf_rounds") or 0) >= MIN_PERF_ROUNDS,
-        "BL-4": bool(inputs.get("baseline_schema_ok"))
-        and bool(inputs.get("baseline_has_bench_lock"))
-        and inputs.get("baseline_golden_consistency") is not None,
+        "BL-2": bool(inputs.get("verified_gpqa_baseline")) and "baseline.aisbench_gpqa" in completed,
+        "BL-3": "baseline.aisbench_perf" in completed,
+        "BL-4": bool(inputs.get("baseline_schema_ok") and inputs.get("baseline_has_bench_lock")),
         "BL-5": bool(inputs.get("service_lease_registered")),
     }
     if all(gates.values()):
@@ -412,7 +394,7 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
     if not gates["BL-1"]:
         return None  # 服务仍在启动中（轮询 /v1/models）
 
-    # 度量尚未跑完：golden 与三轮 perf 需多个 tick 逐步完成，缺产物不等于不合格。
+    # 性能和 GPQA 分步执行，缺产物时等待基线摘要。
     # 以 baseline.json 是否已组装为"本阶段工作已结束"的标志——它是最后一步。
     # 确定性失败由协调器的失败计数与空转计数兜住，不会无声空转。
     if not inputs.get("baseline_present"):

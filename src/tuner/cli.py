@@ -108,7 +108,7 @@ def add_tuner_parser(subparsers: Any) -> None:
         ),
     )
     run_parser.add_argument(
-        "--dataset", default=None, help="golden 问答数据集路径（精度底座）"
+        "--dataset", default=None, help="问答数据集引用；GPQA 基线从 aisbench.gpqa_dataset_dir 读取"
     )
     run_parser.add_argument("--npu-devices", default=None, help="覆盖可见卡号")
     run_parser.add_argument("--port", type=int, default=None, help="覆盖服务端口")

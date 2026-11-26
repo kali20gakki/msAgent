@@ -1,37 +1,8 @@
-# Deployment contract migration
+# 参考脚本映射与容器默认值
 
-The deployment item Schema is extracted from the immutable baseline commit
-74a7feffb76c32b23658d37ea681784b3a9b2474. Exact provenance is recorded in
-deployment-schema-source.json. No mutable stable module is imported. The test
-fixture is the deployment item of that commit's job_spec.compact.json; it is
-illustrative data, not authorization to access any server.
+本文件说明如何把用户提供的部署参考脚本映射到 plan/bindings 的结构化字段，以及容器设备与挂载的默认契约。它不是旧任务转换器，不自动迁移历史输入。
 
-| Historical input | v2 deploy plan |
-| --- | --- |
-| job_id | task_id (v2 identity syntax) |
-| deployments[i] | deployment (one reviewed deployment per stage plan) |
-| deployments[i].instances[].launch | unchanged, including bootstrap/env/args/full KV JSON |
-| execution | execution, with timing/gating/retry choices explicit before review |
-| unresolved | unresolved |
-| cleanup | explicit policy; no automatic equivalence mapping |
-| cases/sub_tasks/stages | separate eval/routing inputs; not silently discarded by a converter |
-
-This is a contract, not an automatic old-job converter. Multiple deployments must
-be planned as separate stage operations; existing groups/stages have not yet been
-migrated. There is no claim that old FULL lifecycle behavior has been verified.
-
-Current validation covers Schema, unique instance identities, endpoint references,
-KV/routing roles, proxy/model launch distinction and basic topology completeness.
-It preserves extensible launch.args and complete KV payloads without mutation.
-Bound compilation now validates binding Schema/IPv4, references, port spans,
-environment-vs-network conflicts and device overlap through the frozen topology
-helper. It expands full KV JSON, argv/env/bootstrap and mount profiles without
-modifying inputs. Image-specific KV compatibility and host prerequisites must still
-be checked on site by the guarded deployment executor. Provenance is in topology-migration-source.json. Input freezing
-checks this plan but still reports production_ready=false; it is not deployment
-approval. Existing review digest checks remain necessary.
-
-## 公开参考脚本绑定规则（CLI 0.1.0a8）
+## 公开参考脚本绑定规则
 
 参考脚本是用户提供的部署配置来源，不是要由Agent直接运行的旁路。将启动前shell内容放在 launch.bootstrap；将确定的export放在launch.env；vllm serve后的选项放在launch.args（键不带--）。unset和source保留在bootstrap；依赖shell展开的export（如LD_LIBRARY_PATH）保留bootstrap，不能在env中写$变量并期待展开。最终执行顺序为：日志重定向、bootstrap、env导出、exec编译后的argv。bootstrap中使用的绑定变量必须在bootstrap自身赋值，不能依赖随后才导出的env。
 
@@ -55,7 +26,7 @@ placement.devices是物理设备ID；同一物理主机只使用一个node身份
 
 ### 容器设备与挂载的实际契约
 
-CLI 0.1.0a13 的 runtime.container 默认值为 user=root、pid_mode=host、shm_size=500g；privileged 必须显式审阅为 true/false。未指定 container.devices 时，默认设备路径为 /dev/davinci_manager、/dev/hisi_hdc、/dev/ummu、/dev/uburma 和 /dev/davinci0 至 /dev/davinci7。/dev/devmm_svm 不属于此默认集合；不能仅因历史平台的设备路径不存在就推断当前默认集合缺失。通过 draft-review 的 effective_container/container_defaults 及冻结 compiled.json 核对本次实际值，再按实际值现场检查。显式 devices 替换默认集合时必须有平台和现场依据，不为避开预检任意删设备。
+当前 CLI 的 runtime.container 默认值为 user=root、pid_mode=host、shm_size=500g；privileged 必须显式审阅为 true/false。未指定 container.devices 时，默认设备路径为 /dev/davinci_manager、/dev/hisi_hdc、/dev/ummu、/dev/uburma 和 /dev/davinci0 至 /dev/davinci7。/dev/devmm_svm 不属于此默认集合；不能仅因历史平台的设备路径不存在就推断当前默认集合缺失。通过 draft-review 的 effective_container/container_defaults 及冻结 compiled.json 核对本次实际值，再按实际值现场检查。显式 devices 替换默认集合时必须有平台和现场依据，不为避开预检任意删设备。
 
 container.devices 是容器可见设备集合，placement.devices 是模型实例使用的物理卡集合；仍须完整保持用户 DP/TP 拓扑且禁止抢占在用卡。设备路径可为目录（如 ummu/uburma），以现场存在性及执行器预检为准。
 
@@ -77,6 +48,6 @@ proxy实例不占设备。launch.proxy_program_key指向nodes[slot].paths中的�
 | --served-model-name | deployment.model.served_name，须保留参考实际名称 |
 | --kv-transfer-config | instance.launch.kv_transfer_config，保留完整JSON |
 
-以上四个键在launch.args中出现即拒绝冻结。data-parallel-rpc-port/data-parallel-address可以省略，由rpc绑定生成；若显式保留则必须与绑定一致。device-ids或ASCEND_RT_VISIBLE_DEVICES/ASCEND_VISIBLE_DEVICES如果参考显式给出，需要与placement.devices一致；否则编译器按placement补设备选择，不改DP/TP/PCP规模。preserve_reference会保留其余环境及参数，不取消上述结构化字段的一致性管理。
+以上四个键在launch.args中出现即拒绝冻结。data-parallel-rpc-port/data-parallel-address可以省略，由rpc绑定生成；若显式保留则必须与绑定一致。device-ids或ASCEND_RT_VISIBLE_DEVICES/ASCEND_VISIBLE_DEVICES如果参考显式给出，需要与placement.devices一致；否则编译器按placement补设备选择，不改DP/TP/PCP规模。容器基线环境里的 `ASCEND_RT_VISIBLE_DEVICES` 不是本次授权：与 `placement.devices` 不一致时，以派单授权为准，并在本次 launch 环境中覆盖，不得复用基线值。preserve_reference会保留其余环境及参数，不取消上述结构化字段的一致性管理。
 
 完整KV JSON中的kv_port必须匹配本实例ports.kv，kv_role和connector必须匹配connections.kv_transfer；engine_id在launch.engine_id与完整KV JSON之间必须保留一致，且遵循参考。不要将JSON参数同时放在launch.args和专用launch.kv_transfer_config中。所有受管理参数迁移都需在审阅差异中记录原参考值、目标字段和值及编译结果。

@@ -1,11 +1,11 @@
 ---
 name: msagent-tuner2-setup
-description: 为 msagent-tuner2 插件装齐依赖并验证可跑：确认在 NPU 机上（或 vllm-ascend 容器内）、建控制面 .venv（uv sync 或 pip install -e .，含国内镜像与官方源回退）、建 AISBench 独立环境并接 PATH、配 .env 模型连接、核对 e2e config 与 golden 数据集、逐条预演预检门（PF-2/3/6/7/8/9）。首次使用 /msagent-tuner2 前，或它报「not an interpreter / no checkout / not on the PATH / 缺依赖」类错误时调用。
+description: 为 msagent-tuner2 插件装齐依赖并验证可跑：确认在 NPU 机上（或 vllm-ascend 容器内）、建控制面 .venv（uv sync 或 pip install -e .，含国内镜像与官方源回退）、建 AISBench 独立环境并接 PATH、配 .env 模型连接、核对 e2e config 与 GPQA-Diamond 数据集、逐条预演预检门（PF-2/3/6/7/8/9）。首次使用 /msagent-tuner 前，或它报「not an interpreter / no checkout / not on the PATH / 缺依赖」类错误时调用。
 ---
 
 # msagent-tuner2 依赖安装
 
-目标：让 `/msagent-tuner2 --model <M> --dataset <golden.jsonl>` 能在**这台机器上**起一个
+目标：让 `/msagent-tuner --model <M> --config <e2e_config.yaml>` 能在**这台机器上**起一个
 真的 tuner run。所有命令都装在 repo 自己的 venv 或用户指定目录里，不污染系统 Python，
 不删任何已有文件（共享机器）。逐节执行，先盘点再动手。
 
@@ -129,7 +129,7 @@ pressure 负载调的是裸命令，不走 e2e config 的 `aisbench.env_cmd`）�
 - **不需要 npm / Node 镜像**装依赖：pane 的 TS 由宿主执行；仅容器形态下装 claude CLI
   需要 npm（见第 0 节）。
 
-## 4. 模型连接（`<repo>/.env`）、e2e config 与 golden 数据集
+## 4. 模型连接（`<repo>/.env`）、e2e config 与 GPQA-Diamond 数据集
 
 `.env`（二选一，问用户走哪条路，不要替用户编 key）：
 
@@ -156,17 +156,10 @@ e2e config 核对（不替用户编造内容）：
   - `with_profiler_config: true`（PF-6：full_loop 要采集，serve 必须带 profiler 配置）
   - `torch_npu_python`（PF-9：能 `import torch_npu` 的解释器，通常即镜像系统 Python）
   - `model_path` / `served_model_name` / `npu_devices` / `port` / `tensor_parallel_size`
-  - `aisbench` 段：`python`（3C 的解释器）/ `env_cmd` / `perf` 口径
+  - `aisbench` 段：`python`（3C 的解释器）/ `env_cmd` / `gpqa_dataset_dir` / `perf` 口径
 - 没有 config 时给用户三个选项：自己放一个 / 每次 `--config <路径>` / 设置里留空不传。
 
-golden 数据集（**PF-8 只认 CLI `--dataset`，yaml 里的 `aisbench.golden_dataset` 喂不进
-这个门**）：
-
-- 问用户要问答 jsonl，或从样例起步：
-  `<repo>/src/domain_agents/common/skills/tuner/aisbench-model-benchmark/assets/golden_prompts.example.jsonl`
-  （question/answer 字段名不能改）。
-- 用法二选一：每次 `/msagent-tuner2 --model M --dataset <jsonl>`；或在插件设置里把
-  **`dataset`** 填上，命令行不写就带默认。
+准备 AISBench 原生 GPQA-Diamond 的 `gpqa_diamond.csv`，包含完整的 198 道题，放到评测容器内可读的目录，例如 `/workspace/datasets/gpqa`。在 YAML 中把 `aisbench.gpqa_dataset_dir` 设为该目录。PF-8 检查文件是否存在；启动 GPQA 评测时还会校验文件格式和题数。`--dataset`、插件设置 `dataset` 和 `aisbench.golden_dataset` 都不能替代这项配置。
 
 ## 5. 验证（全过才算装完——对着预检门逐条预演）
 
@@ -183,8 +176,9 @@ for t in vllm npu-smi ais_bench; do command -v $t >/dev/null && echo "$t ok" || 
 # 4) torch_npu 解释器在场（PF-9）
 <e2e config 里 torch_npu_python> -c "import torch_npu; print('torch_npu ok')"
 
-# 5) golden 数据集文件存在（PF-8）
-ls -l <用户的 golden jsonl>
+# 5) GPQA 数据集文件可读（使用 YAML 中的实际目录）
+GPQA_DATASET_DIR=/workspace/datasets/gpqa
+test -r "$GPQA_DATASET_DIR/gpqa_diamond.csv" && echo "GPQA CSV 可读"
 
 # 6) 插件 bridge 本身冒烟（纯标准库，任意 python3 均可）
 #    插件目录：repo 是外层 checkout 时在 <repo>/plugins/claude/msagent-tuner2；
@@ -198,9 +192,8 @@ cd <插件目录> && python3 -m bridge --replay tests/fixtures/tuner-test-run | 
 
 ## 6. 收尾
 
-告诉用户：依赖已就绪，`/msagent-tuner2 --model <模型名> --dataset <golden.jsonl>` 即可起 run
+告诉用户：依赖已就绪，`/msagent-tuner --model <模型名> --config <e2e_config.yaml>` 即可起 run
 （pane 需要 `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1` 启动的会话）。插件设置通常不用动：
 `python` 留空就找 `<repo>/.venv/bin/python`，`repoRoot` 留空就按会话目录向上找
-`src/run.py`、再兜底插件内置的冻结副本；`pathPrefix` 填 aisbench venv 的 bin（3D）；
-`dataset` 可填默认 golden jsonl。
-若 `.env`、e2e config 或 golden 数据集还有待用户提供的项，把它们点名列在收尾话里。
+`src/run.py`、再兜底插件内置的冻结副本；`pathPrefix` 填 aisbench venv 的 bin（3D）。
+若 `.env`、e2e config 或 GPQA 数据集还有待用户提供的项，把它们点名列在收尾话里。

@@ -84,11 +84,10 @@ def test_replay_from_event_payload_reproduces_decision():
         pm.BASELINE,
         service_healthy=True,
         serve_pid_present=True,
-        baseline_golden_present=True,
-        baseline_perf_rounds=3,
+        verified_gpqa_baseline=True,
+        completed_kinds=["baseline.aisbench_perf", "baseline.aisbench_gpqa"],
         baseline_schema_ok=True,
         baseline_has_bench_lock=True,
-        baseline_golden_consistency=0.97,
         service_lease_registered=True,
     )
     original = decide_next_phase(inputs)
@@ -150,7 +149,7 @@ def test_preflight_blocks_on_env_failure():
             resolved_has_serve_command=True,
             preflight_checked=True,
             aisbench_env_ok=True,
-            dataset_present=True,
+            gpqa_dataset_present=True,
             model_path_exists=False,
             tools_available=True,
             resolved_npu_devices="0,1",
@@ -162,23 +161,24 @@ def test_preflight_blocks_on_env_failure():
     assert "PF-2" in decision.detail
 
 
-def test_baseline_requires_three_perf_rounds():
-    """BL-3：perf 必须 ≥3 轮（判定口径硬要求，中位数才有意义）。"""
+def test_baseline_requires_verified_performance_task():
+    """BL-3 要求性能评测成功，GPQA 成功不能代替。"""
     common = dict(
         service_healthy=True,
         serve_pid_present=True,
         # baseline.json 已组装，表示本阶段工作已结束；缺它则按"度量尚未跑完"停留
         baseline_present=True,
-        baseline_golden_present=True,
+        verified_gpqa_baseline=True,
         baseline_schema_ok=True,
         baseline_has_bench_lock=True,
-        baseline_golden_consistency=0.97,
         service_lease_registered=True,
     )
-    two = decide_next_phase(_inputs(pm.BASELINE, baseline_perf_rounds=2, **common))
-    assert two is not None and two.target == pm.BLOCKED
-    three = decide_next_phase(_inputs(pm.BASELINE, baseline_perf_rounds=3, **common))
-    assert three is not None and three.target == pm.DOMAIN_KERNEL
+    incomplete = decide_next_phase(_inputs(pm.BASELINE, completed_kinds=["baseline.aisbench_gpqa"], **common))
+    assert incomplete is not None and incomplete.target == pm.BLOCKED
+    complete = decide_next_phase(_inputs(
+        pm.BASELINE, completed_kinds=["baseline.aisbench_perf", "baseline.aisbench_gpqa"], **common
+    ))
+    assert complete is not None and complete.target == pm.DOMAIN_KERNEL
 
 
 def test_baseline_retries_on_preemption_then_blocks():
@@ -239,33 +239,25 @@ def test_freeze_reads_products(tmp_path):
     import json
 
     run = tmp_path / "tuner-demo"
-    (run / "baseline" / "e2e" / "perf").mkdir(parents=True)
-    (run / "baseline" / "e2e" / "accuracy").mkdir(parents=True)
+    (run / "baseline").mkdir(parents=True)
     (run / "state").mkdir()
     (run / "baseline" / "baseline.json").write_text(
         json.dumps(
             {
                 "throughput_median": 100.0,
                 "bench_lock": {"seed": 0},
-                "golden_baseline_consistency": 0.97,
+                "baseline_protocol": "aisbench-subagent/v1",
+                "gpqa": {"accuracy_pct": 10},
             }
         ),
         encoding="utf-8",
-    )
-    for i in range(3):
-        (run / "baseline" / "e2e" / "perf" / f"r{i}.json").write_text(
-            "{}", encoding="utf-8"
-        )
-    (run / "baseline" / "e2e" / "accuracy" / "golden.json").write_text(
-        "{}", encoding="utf-8"
     )
     (run / "baseline" / "serve.pid").write_text("1234", encoding="utf-8")
 
     inputs = freeze_predicate_inputs(run, pm.BASELINE, 1)
     assert inputs["baseline_present"] is True
     assert inputs["baseline_schema_ok"] is True
-    assert inputs["baseline_perf_rounds"] == 3
-    assert inputs["baseline_golden_present"] is True
+    assert inputs["verified_gpqa_baseline"] is True
     assert inputs["serve_pid_present"] is True
 
 
@@ -288,7 +280,7 @@ def test_freeze_marks_missing_products(tmp_path):
     inputs = freeze_predicate_inputs(run, pm.INIT, 1)
     assert inputs["intent_present"] is False
     assert inputs["baseline_present"] is False
-    assert inputs["baseline_perf_rounds"] == 0
+    assert inputs["verified_gpqa_baseline"] is False
 
 
 @pytest.mark.parametrize("legacy", [{}, {"profile_window_seconds": 9999, "profile_code_state_matches": False}])

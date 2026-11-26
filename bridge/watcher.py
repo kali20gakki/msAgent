@@ -127,6 +127,7 @@ class RunState:
     bench_round: int | None = None
     perf_done: int = 0
     golden_done: int = 0
+    aisbench_baseline: bool = False
     profile_phase: str = ""
     profile_round: int | None = None
     collected: int = 0
@@ -159,9 +160,9 @@ class RunState:
             "done": {"succeeded": self.succeeded, "failed": self.failed, "other": self.other},
             "bench": {
                 "perf": self.perf_done,
-                "perfTotal": PERF_ROUNDS,
+                "perfTotal": 1 if self.aisbench_baseline else PERF_ROUNDS,
                 "golden": self.golden_done,
-                "goldenTotal": GOLDEN_ROUNDS,
+                "goldenTotal": 1 if self.aisbench_baseline else GOLDEN_ROUNDS,
             },
             "profile": {"collected": self.collected, "parsed": self.parsed, "loads": self.loads},
         }
@@ -439,9 +440,11 @@ class Watcher:
         """
         state = self.state
 
-        if task_kind == "bench.perf" and state.phase == "BASELINE":
+        if task_kind in {"baseline.aisbench_perf", "baseline.aisbench_gpqa"}:
+            state.aisbench_baseline = True
+        if task_kind in {"bench.perf", "baseline.aisbench_perf"} and state.phase == "BASELINE":
             state.perf_done += 1
-        elif task_kind == "bench.golden" and state.phase == "BASELINE":
+        elif task_kind in {"bench.golden", "baseline.aisbench_gpqa"} and state.phase == "BASELINE":
             state.golden_done += 1
         elif task_kind == "profile.collect" and state.phase in PROFILE_PHASES:
             state.collected += 1
@@ -501,6 +504,9 @@ class Watcher:
     def _emit_state(self, *, force: bool = False) -> None:
         self._refresh_bench_live()
         state = self.state
+        if state.phase == "BASELINE" and not state.aisbench_baseline:
+            intent = self._read_json_object(self.run_dir / "state" / "intent.json") or {}
+            state.aisbench_baseline = intent.get("baseline_protocol") == "aisbench-subagent/v1"
         signature = (
             state.phase,
             state.outer,
@@ -515,6 +521,7 @@ class Watcher:
             json.dumps(state.kernel, sort_keys=True),
             state.perf_done,
             state.golden_done,
+            state.aisbench_baseline,
             state.collected,
             state.parsed,
             state.loads,
@@ -597,7 +604,7 @@ class Watcher:
     _PHASE_INTROS = {
         "INIT": "登记调优意图、目标与预算，校验输入齐备",
         "PREFLIGHT": "解析 e2e 配置，核对 vllm/npu-smi/ais_bench 与端口，落版本快照",
-        "BASELINE": "起 vLLM 服务，跑 golden×3 + perf×5，锁定度量口径与基线读数",
+        "BASELINE": "启动原始服务，采集性能与精度基线",
         "PROFILE": "整机画像：采集全网性能特征，为热点归因提供依据",
         "DOMAIN_KERNEL": "拉起 kernel agent（含 profile-agent 子代理）：归因 → 提案 → 逐支实测与判定",
         "DOMAIN_SERVING": "服务层调优 agent 调起、实测与判定",
@@ -620,6 +627,9 @@ class Watcher:
         "bench.golden": "golden 精度采样",
         "env.snapshot": "环境快照",
         "bench.perf": "吞吐压测",
+        "baseline.aisbench_perf": "AISBench 稳态性能基线",
+        "baseline.aisbench_gpqa": "AISBench GPQA 精度基线",
+        "domain.post_run_verifier": "调优后置验证",
         "bench.aggregate": "性能汇总",
         "report.golden_compare": "golden 结果比较",
         "report.baseline_summary": "基线摘要落盘",
@@ -1486,7 +1496,9 @@ def _bench_progress(raw_root: Path) -> dict[str, Any] | None:
     if not rounds:
         return None
 
-    round_dir = max(rounds, key=lambda path: path.stat().st_mtime)
+    # AISBench round directory names are chronological; break timestamp ties
+    # with the name so an already finished round cannot report stale progress.
+    round_dir = max(rounds, key=lambda path: (path.stat().st_mtime_ns, path.name))
 
     for path in sorted(round_dir.glob("status_tmp/tmp_*.json")):
         try:

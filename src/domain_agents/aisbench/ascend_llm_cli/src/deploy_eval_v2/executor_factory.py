@@ -8,9 +8,10 @@ from .launcher import validate_identity
 from .external_executor import ExternalExecutor
 from .owned_executor import OwnedExecutor
 from .docker_node import DockerNode
+from .existing_container_node import ExistingContainerNode
+from .self_container_node import SelfContainerNode
 from .ssh_node import SSHNode
-from .remote_guard import HostGuard
-from .node_worker import GUARD_ROOT
+from .remote_guard import HostGuard,resolve_guard_root
 from .protocol import ProtocolError
 
 
@@ -24,7 +25,7 @@ def local_machine_id():
     return value
 
 
-def build_executor(root,identity,*,machine_id_reader=local_machine_id,guard_root=GUARD_ROOT):
+def build_executor(root,identity,*,machine_id_reader=local_machine_id,guard_root=None):
     validate_identity(identity)
     root=Path(root)
     if str(root)!=identity['task_root']:
@@ -46,6 +47,8 @@ def build_executor(root,identity,*,machine_id_reader=local_machine_id,guard_root
     if plan['intent']!='deploy':
         raise ProtocolError('INVALID_INPUT: executor intent')
     compiled=values['compiled.json']
+    existing_mode=(plan.get('deployment',{}).get('runtime',{})
+                   .get('mode','owned_container')=='existing_container')
     slots={g['node'] for g in compiled['topology']['groups'].values()}
     nodes={}
     local=[]
@@ -57,12 +60,26 @@ def build_executor(root,identity,*,machine_id_reader=local_machine_id,guard_root
             local.append(slot)
             if any(Path(g['root'])!=root for g in compiled['topology']['groups'].values() if g['node']==slot):
                 raise ProtocolError('INVALID_INPUT: local node root binding differs')
-            nodes[slot]=DockerNode(HostGuard(guard_root,plan['task_id'],identity['nonce']))
+            guard=HostGuard(guard_root or resolve_guard_root(binding,str(root)),
+                            plan['task_id'],identity['nonce'])
+            container=binding.get('container')
+            if existing_mode:
+                if isinstance(container,dict) and container.get('self') is True:
+                    nodes[slot]=SelfContainerNode(guard,container)
+                else:
+                    nodes[slot]=ExistingContainerNode(guard,container)
+            else:
+                nodes[slot]=DockerNode(guard)
         else:
             nodes[slot]=SSHNode(plan['task_id'],slot,compiled,identity['bundle_sha256'],
                                identity['runtime_sha256'],identity['nonce'],coordinator_root=root)
     if len(local)!=1:
         raise ProtocolError('INVALID_INPUT: runtime must match one reviewed deployment node')
+    self_slots=[slot for slot in slots
+                if isinstance(bindings['nodes'][slot].get('container'),dict) and
+                bindings['nodes'][slot]['container'].get('self') is True]
+    if self_slots and (self_slots!=local or not existing_mode):
+        raise ProtocolError('INVALID_INPUT: self container node must be the local node')
     tester_host=None
     options={}
     if 'evaluation' in plan:

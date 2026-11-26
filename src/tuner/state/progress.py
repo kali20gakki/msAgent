@@ -321,6 +321,9 @@ def _summarize_baseline(
         if value is not None:
             metrics[key] = value
     consistency = _num(data.get("golden_baseline_consistency"))
+    gpqa = _num((data.get("gpqa") or {}).get("accuracy_pct"))
+    if gpqa is not None:
+        metrics["gpqa_accuracy_pct"] = gpqa
     if consistency is not None:
         metrics["golden_consistency"] = consistency
     band = _num(data.get("noise_band_pct"))
@@ -335,6 +338,8 @@ def _summarize_baseline(
         bits.append(f"TPOT {metrics['tpot_median_ms']:g} ms")
     if consistency is not None:
         bits.append(f"精度一致 {consistency * 100:g}%")
+    if gpqa is not None:
+        bits.append(f"GPQA {gpqa:g}%")
     summary = "基线：" + " · ".join(bits) if bits else "基线测量完成（无汇总读数）"
     return summary, metrics
 

@@ -22,7 +22,7 @@
    ├─ AISBench venv /workspace/envs/aisbench   ← §5.2
    ├─ settings.json (env + pluginConfigs)     ← §6
    ├─ e2e_config.yaml                          ← §7
-   └─ golden_prompts.jsonl                     ← §8
+   └─ gpqa_diamond.csv                        ← §8
 ```
 
 ---
@@ -54,7 +54,7 @@
 | 8c | **要跑 hyperparam 域**：OptiX 工具链（msmodeling **26.3.0**）+ `MSMODELING_ROOT`/`OPTIX_PYTHON`/`OPTIX_DEPLOY_PATH` | §5.5 | hyperparam 域两次 spawn 秒崩（`Missing environment variable: MSMODELING_ROOT`），该域交白卷，其它域不受影响 |
 | 9 | `settings.json`（`env` + `pluginConfigs`） | §6 | pane 不加载 / 起 run 缺参数 |
 | 10 | `e2e_config.yaml`（`model_path` 必填，其余有缺省） | §7 | PF-1 解析失败 |
-| 11 | golden 问答 jsonl | §8 | PF-8 拦下 |
+| 11 | GPQA-Diamond 全量 CSV（198 题） | §8 | PF-8 拦下 |
 | 12 | 模型连接凭证（登录态或 `ANTHROPIC_*`） | §3 §6 | agent 没有可用的"脑子"，run 空转或直接报鉴权错 |
 
 下面的章节按这个顺序展开，每节末尾的 ✅ 就是上表某一项在位。
@@ -83,7 +83,7 @@ tuner 的预检门 PF-3 会硬性要求 `vllm`、`npu-smi` 在 PATH，且存在�
 | 东西 | 说明 | 例 |
 |---|---|---|
 | 模型权重 | 一个本地目录，**容器内可读**（safetensors 完整权重，不是 GGUF/量化包）；体积随模型 | `/models/Qwen3-0.6B` |
-| golden 数据集 | 问答 jsonl，用于 baseline/精度门；**至少 3 条**（门是 `golden 0/3`） | `/workspace/conf/golden_prompts.jsonl` |
+| GPQA-Diamond 数据集 | 完整的 198 道题，用于精度基线；CSV 须在评测容器内可读 | `/workspace/datasets/gpqa/gpqa_diamond.csv` |
 | LLM 凭证 | Agent SDK 要调模型来当 agent 的脑子：`claude` 登录态，或 `ANTHROPIC_API_KEY`，或中转网关 | — |
 | 磁盘 | 镜像 + 模型 + profiling 产物 + AISBench 输出 | ≥ 100 GB 余量稳妥 |
 | 基础工具（容器内） | `git`（预检要读 repo HEAD）、`node`+`npm`（装 claude，且 run 时要能调到 claude）、`uv`（装控制面）、`curl`/`rsync`；**`ssh`**（只有 hyperparam/optix 域的多节点试验要它） | 见下方安装命令 |
@@ -297,7 +297,7 @@ claude plugin test     /workspace/msagent/plugins/claude/msagent-tuner2    # 可
 | # | 解释器 | 干什么 | 装/指在哪 |
 |---|---|---|---|
 | 1 | **控制面 venv** | 跑 run 编排器 + 每个 agent（`claude-agent-sdk`、`mcp`、`msprof-mcp`…） | 建在 `/workspace/envs/msagent`（§5.1）→ 填进插件设置 **`python`**（§6） |
-| 2 | **AISBench venv** | 压测客户端（golden/perf/pressure） | 建在 `/workspace/envs/aisbench`（§5.2）→ 填进 e2e config 的 **`aisbench.python`**（§7） |
+| 2 | **AISBench venv** | AISBench 性能与 GPQA 精度评测客户端 | 建在 `/workspace/envs/aisbench`（§5.2）→ 填进 e2e config 的 **`aisbench.python`**（§7） |
 | 3 | **镜像系统 python**（带 `torch_npu`） | 起 vllm 服务、解析 profiling 交付件 | **不要动它**；把它的路径填进 e2e config 的 **`torch_npu_python`**（§7） |
 | 4 | 你启动 claude 那个 shell 里的 `python3`（bridge 兜底用） | 只跑纯标准库的 bridge | 一般无感；缺依赖时以设置里的 `python` 为准 |
 
@@ -608,7 +608,6 @@ print('role OK', role.get('skills'))"
       "python": "/workspace/envs/msagent/bin/python",
       "model": "Qwen3-0.6B",
       "config": "/workspace/conf/e2e_config_tuner2.yaml",
-      "dataset": "/workspace/conf/golden_prompts.jsonl",
       "pathPrefix": "/workspace/envs/msagent/bin:/workspace/envs/aisbench/bin",
       "maxTurns": "",
       "paneStyle": "auto"
@@ -632,7 +631,7 @@ print('role OK', role.get('skills'))"
 | `python` | Python | **控制面 venv** 的解释器（§5.1） | **最要命的一项**：指向系统 Python 时 kernel agent 一启动就 `ImportError`（缺 `claude-agent-sdk` / `mcp`），pane 也会没有任何时间流 |
 | `model` | Model name | `tuner run --model` 的默认值 | 空则每次命令都得自己带 `--model` |
 | `config` | e2e config | §7 那份 yaml 的绝对路径，或相对 repo 根的路径 | 预检找不到文件，run 起不来 |
-| `dataset` | Golden dataset | §8 的 jsonl | 空则 PF-8 过不去（`golden 0/3`） |
+| `dataset` | Optional QA dataset reference | 可选，传给 `--dataset`；GPQA 数据目录在 YAML 里配（§8） | 通常留空 |
 | `pathPrefix` | PATH prefix | **控制面 venv 的 `bin` + AISBench venv 的 `bin`**，多个目录用 `:` 连（§5.3） | 缺 aisbench → pressure 找不到命令；缺控制面 bin → kernel agent 的 `msprof-mcp` 服务起不来 |
 | `maxTurns` | Agent max turns | agent 的最大轮数；空 = 用工程缺省 | 空着就行 |
 | `paneStyle` | Pane colours | `auto`（跟随主题）/ `light`（深色终端里看不清时） | 只是观感 |
@@ -675,7 +674,7 @@ aisbench:
   python: /workspace/envs/aisbench/bin/python          # §5.2 的解释器
   env_cmd: "source /workspace/envs/aisbench/bin/activate"
   work_dir: /workspace/work/aisbench_out               # 需可写、会被反复覆写
-  golden_dataset: /workspace/conf/golden_prompts.jsonl # 注意：PF-8 只认 CLI --dataset，这里给 bench 用
+  gpqa_dataset_dir: /workspace/datasets/gpqa   # PF-8：目录内须有 gpqa_diamond.csv
   perf:
     num_prompts: 240
     input_len: 128
@@ -717,7 +716,7 @@ profiling:
 | 顶层 `model_path`/`port`/`npu_devices`/`tensor_parallel_size` | 起 serve、预检 PF-2/PF-4/PF-5 | `extra_serve_args` 可透传任意 vllm serve 参数 |
 | `tuning` | 意图登记与轮次判定（E2E 循环） | 目标、轮数上限、无进展收口阈值 |
 | `bench` | D/E/Q 阶段压测 | 精度与性能口径，前后两轮必须一致 |
-| `aisbench` | AISBench 客户端（golden/perf/pressure） | `python` 与 `env_cmd` 指向 §5.2 的 venv |
+| `aisbench` | AISBench 性能和 GPQA 评测 | `python` 与 `env_cmd` 指向 §5.2 的 venv；`gpqa_dataset_dir` 见 §8 |
 | `profiling` | kernel 内的 profile-agent | 采集窗口与负载形状 |
 
 几个**真机上踩过**的要点：
@@ -738,8 +737,7 @@ profiling:
 - **小模型（0.6B 级）的负载要拉长**：单请求太快会让自动稳态检测判不出平台
   （实测 200×out32 时稳态样本在 184/4/3 之间乱跳，三连败触发熔断）。把 `num_prompts` 与
   `output_len` 提上去、`num_warmups` 固定下来。
-- `golden_dataset` 写在这里**不能替代** `--dataset`：预检门 PF-8 只读 CLI 旗标（所以 §6 里
-  `dataset` 要配）。
+- PF-8 读取 `aisbench.gpqa_dataset_dir`；请填容器内的数据**目录**。旧的 `golden_dataset`、插件 `dataset` 设置和 CLI `--dataset` 都不能替代这一项。
 
 ✅ **验证：不用起 run，直接用工程自己的解析器验配置**（最快、最容易定位的检查）
 
@@ -750,7 +748,7 @@ SKILL=/workspace/msagent/plugins/claude/msagent-tuner2/msagent/src/domain_agents
 ```
 
 它打印解析后的 resolved JSON（含自动选的卡、缺省值补充、`warnings`）。
-**配置写错、路径不存在、卡选不到，都在这一步直接报出来**，不用等 run 跑到 PREFLIGHT。
+这一步检查配置能否解析；GPQA 数据文件的可读性按 §8 单独检查。
 
 ```sh
 ls -l /models/<模型目录> ; ls -ld /workspace/work/aisbench_out /workspace/work/model_profiler
@@ -758,35 +756,21 @@ ls -l /models/<模型目录> ; ls -ld /workspace/work/aisbench_out /workspace/wo
 
 ---
 
-## 8. 准备 golden 数据集
+## 8. 准备 GPQA-Diamond 数据集
 
-格式：一行一个 JSON 对象，**字段名只能是 `question` / `answer`**（不能改）：
+准备 AISBench 原生 GPQA-Diamond 的 `gpqa_diamond.csv`，包含完整的 **198 道题**。把文件挂载或复制到评测容器内可读的目录，例如 `/workspace/datasets/gpqa`，并在 §7 的 YAML 里配置该目录：
 
-```jsonl
-{"question": "把这句话翻译成英文：今天天气很好。", "answer": "The weather is nice today."}
-{"question": "计算：17 * 23 等于多少？请直接给出数字。", "answer": "391"}
-{"question": "用一句话解释什么是 NPU。", "answer": "NPU 是面向神经网络计算的专用处理器。"}
+```yaml
+aisbench:
+  gpqa_dataset_dir: /workspace/datasets/gpqa
 ```
 
-样例可从这里起步（同目录还有 e2e config 样例）：
+PF-8 只检查配置的目录下是否存在 `gpqa_diamond.csv`；AISBench 开始评测时会验证 CSV 格式和题数。基线记录原生 GPQA 准确率，没有要求达到 100%。
+
+✅ **验证**：在评测容器内，用配置中的实际目录检查文件可读：
 
 ```sh
-sample=/workspace/msagent/plugins/claude/msagent-tuner2/msagent/src/domain_agents/common/skills/tuner/aisbench-model-benchmark/assets/golden_prompts.example.jsonl
-mkdir -p /workspace/conf && cp $sample /workspace/conf/golden_prompts.jsonl
-```
-
-- 至少 3 条（baseline 的门是 `golden 0/3`），条数越多 baseline 越慢。
-- 答案要能被判分：open 型题目容易被判不一致，**精度一致 100%** 是 baseline 过门的前提。
-
-✅ **验证**
-
-```sh
-wc -l /workspace/conf/golden_prompts.jsonl
-python3 -c "
-import json
-for i,l in enumerate(open('/workspace/conf/golden_prompts.jsonl'),1):
-    o=json.loads(l); assert set(o)>= {'question','answer'}, (i,o)
-print('format ok')"
+test -r /workspace/datasets/gpqa/gpqa_diamond.csv && echo "GPQA CSV 可读"
 ```
 
 ---
@@ -814,8 +798,8 @@ for t in vllm npu-smi ais_bench msprof-mcp claude node; do
   command -v $t >/dev/null && echo "$t ok" || echo "$t MISSING"; done
 # ⑤ torch_npu 解释器（PF-3 的一部分）
 <e2e config 里的 torch_npu_python> -c "import torch_npu; print('torch_npu ok')"
-# ⑥ golden 数据集（PF-8）
-ls -l /workspace/conf/golden_prompts.jsonl
+# ⑥ GPQA-Diamond 数据集（PF-8）；使用 YAML 中配置的目录
+test -r /workspace/datasets/gpqa/gpqa_diamond.csv && echo "GPQA CSV 可读"
 # ⑦ 端口空闲（PF-5）
 python3 - <<'PY'
 import socket
@@ -857,7 +841,7 @@ pane 会依次亮 `INIT ✓  PREFLIGHT ✓` 然后停。**PREFLIGHT 挂在哪个
 | PF-4 | 解析出可用卡 | `npu_devices` 写错，或 `auto` 挑不到空闲卡（§7） |
 | PF-5 | 端口可用 | 端口被占（旧 run 的 serve 还活着），或 `port` 配错 |
 | PF-7 | AISBench 环境可用 | §5.2 的 venv 没装好，或 `aisbench.python`/`env_cmd` 指错 |
-| PF-8 | golden 数据集就绪 | 没通过 `--dataset` 传（PF-8 **只认 CLI 旗标**），或文件不存在 |
+| PF-8 | GPQA 数据集文件存在 | 未配置 `aisbench.gpqa_dataset_dir`，或该目录下没有 `gpqa_diamond.csv` |
 | PF-10 | 软件版本快照在场 | 这是**瞬态**门（版本快照任务跑完就好），不是要你处置的环境问题 |
 
 一次挂多个门时，先解决前面那个：PF-1 不过，后面的门全是连带。
@@ -868,8 +852,7 @@ pane 会依次亮 `INIT ✓  PREFLIGHT ✓` 然后停。**PREFLIGHT 挂在哪个
 /msagent-tuner --model Qwen3-0.6B
 ```
 
-pane 的冻结头上应该看到：`INIT ✓  PREFLIGHT ✓  BASELINE ● golden 0/3` → 逐条推进到 `golden 3/3`
-→ `KERNEL ● agent 1`；下面 `[Agent] kernel` 那一行会实时走 `归因 → 提案 → 实测 → 判定`。
+pane 应从 `INIT`、`PREFLIGHT` 进入 `BASELINE`。原始服务启动后先测性能，再测全量 GPQA，基线汇总通过后进入 `KERNEL`；`[Agent] kernel` 行会展示 agent 的活动。
 
 **判断「真的跑通了」五条**：
 
@@ -883,7 +866,7 @@ pane 的冻结头上应该看到：`INIT ✓  PREFLIGHT ✓  BASELINE ● golden
 
 - 第 2/3 条长时间不动、pane 一行时间流都没有 → **先怀疑 `python` 配置指错**（§6 表里那一项）；
 - 第 2 条一起就中断、日志里有 MCP 连接失败 → **`msprof-mcp` 不在 run 的 PATH 上**（§5.3）；
-- 第 1 条卡在 `golden 0/3` → serve 没起来或数据集不在容器里（§8、§11）。
+- 第 1 条迟迟未完成 → 查看 pane 当前是服务启动、性能评测还是 GPQA 评测，再核对对应日志和数据（§8、§11）。
 
 **想先快速验证"链路通不通"**（不想等后面几个域）：`--` 之后的参数原样交给 `tuner run`，
 可以跳过已接入的域（kernel 不可跳过；**只能写已接入的名字**：`serving`、`hyperparam`——
@@ -938,9 +921,9 @@ $CPY/bin/python <REPO>/src/run.py tuner resume <run-dir> --unblock
 | kernel agent 失败、pane **完全没有时间流** | 同上（agent 进程一起就死，没有转录也没有 trace） | 同上；再核对 `~/.claude/projects` 是否有新目录 |
 | 起 run 报 `port <port> already bound` | 上一个 run 的 serve 还活着 | `stop` 旧 run 并让 bridge 回收 serve（`python3 -m bridge --run-dir <旧run> --stop-services`），或给新 run 换端口 |
 | PREFLIGHT 报卡被占 / vllm 起不来 OOM | 卡上还有别人的进程或 HBM 不够 | `npu-smi info` 看 HBM-Usage 与进程，换空卡 |
-| `golden 0/3` 不动、卡很久 | 数据集没传进去，或 serve 端口不通 | 确认 `--dataset`/设置里 `dataset`；`curl localhost:<port>/v1/models` |
+| PREFLIGHT 报 `PF-8` | GPQA 目录未配，或容器内没有 CSV | 核对 YAML 的 `aisbench.gpqa_dataset_dir` 和 `gpqa_diamond.csv`（§8） |
 | `bench.perf` 三连败熔断（`stable_stage` 判不出平台） | 小模型负载太短 | 调大 `perf.num_prompts`/`output_len`，固定 `num_warmups`（§7） |
-| 精度一致不是 100% | golden 答案与模型输出判分规则不匹配 | 换更确定性的题目答案，或把 `temperature` 保持 0 |
+| GPQA 基线未通过证据校验 | CSV 不完整、评测未完成或原生结果未验证 | 确认全量 198 题并查看评测报告；准确率低于 100% 本身不会拦住基线 |
 | 中途退出会话，run 没了 | run 挂在会话进程树下 | 只关 pane；重起一轮 |
 | 两个 run 的 perf 数字对不上/抖动大 | 同机抢 CPU/内存/带宽（host 侧 + AISBench 客户端） | 串行跑；或彻底换开卡与端口再对比 |
 | 改了插件 TS/命令但行为没变 | 插件在会话启动时装载 | 重开会话 |

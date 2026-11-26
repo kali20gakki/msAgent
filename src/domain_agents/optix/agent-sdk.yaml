@@ -4,6 +4,8 @@ backends:
   claude: {}
 roles:
   optix:
+    post_run_accuracy_test: true
+    post_run_performance_test: true
     system_prompt:
       files: [agent.md]
     skills:

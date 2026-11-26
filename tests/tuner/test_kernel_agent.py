@@ -663,7 +663,7 @@ def test_preflight_gate_requires_the_versions_snapshot() -> None:
         "intent_mode": "full_loop",
         "profiler_enabled": True,
         "torch_npu_available": True,
-        "dataset_present": True,
+        "gpqa_dataset_present": True,
         "resolved_present": True,
         "preflight_checked": True,
         "aisbench_env_ok": True,

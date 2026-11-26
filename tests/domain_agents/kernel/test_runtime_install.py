@@ -1,7 +1,7 @@
 """Exercise default Python imports, patch promotion and multi-node compensation."""
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -15,6 +15,33 @@ if sys.version_info < (3, 11):
 from domain_agents.kernel import runtime_install as install
 from domain_agents.kernel.context import digest
 from domain_agents.kernel.contracts import ContractError, atomic_json
+
+
+def test_capture_runtime_accepts_single_container_recipe(tmp_path, monkeypatch):
+    recipe = tmp_path / 'baseline/resolved.json'
+    resolved = {'serve_command': ['vllm', 'serve', '/data/models/test'], 'model_path': '/data/models/test',
+                'served_model_name': 'test', 'npu_devices': '0,1', 'port': 8017}
+    atomic_json(recipe, resolved)
+    ctx = SimpleNamespace(evidence=tmp_path / 'evidence', scratch=PurePosixPath('/tmp/kernel/scratch'),
+                          writable=lambda path: path, brief={
+                              'baseline_reference': {'launch': {'recipe_ref': str(recipe)}},
+                              'resource_grant': {'nodes': [{'host': 'tester', 'cards': [0, 1]}],
+                                                 'lease_window_s': 3600},
+                          })
+    file = 'vllm_ascend/op.py'
+    captured = {'root': '/opt/runtime/vllm_ascend', 'files': {file: hashlib.sha256(b'VALUE = 1').hexdigest()}}
+
+    def rpc(context, node, request):
+        assert node['transport'] == 'local' and node['host'] == 'tester'
+        assert node['python'] == sys.executable and node['cards'] == [0, 1]
+        assert request['action'] == 'capture' and request['files'] == [file]
+        return captured
+
+    monkeypatch.setattr(install, '_rpc', rpc)
+    install.capture_runtime(ctx, [file])
+    receipt = json.loads((ctx.evidence / 'workflow/runtime-baseline.json').read_text(encoding='utf-8'))
+    assert receipt['nodes'] == {'local': captured}
+    assert json.loads(recipe.read_text(encoding='utf-8')) == resolved
 
 
 def setup_install(tmp_path, monkeypatch):

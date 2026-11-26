@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -314,8 +315,10 @@ class Dispatcher:
             self._commit(task, result)
             return result
 
+        aisbench_tasks = {"domain.post_run_verifier", "baseline.aisbench_perf", "baseline.aisbench_gpqa"}
+        holder = {"lease_id": f"pid:{os.getpid()}"} if task.kind in aisbench_tasks else {}
         self.store.update_task(
-            task.task_id, state="running", attempt=task.attempt, started_at=_now()
+            task.task_id, state="running", attempt=task.attempt, started_at=_now(), **holder
         )
         context = RunnerContext(
             task=task,
@@ -341,6 +344,9 @@ class Dispatcher:
             )
 
         elapsed = time.monotonic() - started
+        if task.kind == "domain.post_run_verifier" and result.status == "blocked":
+            self.store.update_task(task.task_id, state="queued", started_at=None, lease_id=None)
+            return result
         if result.ok and elapsed > timeout:
             # 执行器未自行超时但已超预算，记为超时以便上层处理
             result = TaskResult(
@@ -382,10 +388,8 @@ class Dispatcher:
             error=result.error,
             error_class=result.error_class,
             finished_at=_now(),
+            **({"metrics_json": json.dumps(result.metrics)} if result.metrics else {}),
         )
-        # 指标随任务行存放：后续步骤需按任务读取前序结果
-        if result.metrics:
-            self.store.record_task_metrics(task.task_id, result.metrics)
         task.state = state
         self.store.append_event(
             "task_done",

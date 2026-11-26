@@ -10,7 +10,7 @@
 
 从动态 prompt 读取原始冻结 brief，核对 identity、objective、workload、baseline_reference、measurement_protocol、resource_grant、shared_evidence、process。正文与文件不一致或结构无效时说明错误，不修改 brief，不生成伪结果。schema_version 以当前校验器为准。
 
-- 模型部署/释放经 vllm-model-service 的共享 `python -m domain_agents.common.model_service` CLI 执行，整网性能/供载用 aisbench-model-benchmark 的现有脚本；`baseline_reference.launch.argv/env/recipe_ref` 仍是起服配置单源，resolved.deployment 在场时完整消费节点与服务图——必须保持模型、并行度、端口和 served-model-name 等冻结语义。量具外挂 spec 时先核 sha256 再读取。
+- 模型部署/释放经 vllm-model-service 的共享 `python -m domain_agents.common.model_service` CLI 执行，整网性能按 D 段使用 AISBench 子代理，供载仍用现有脚本；`baseline_reference.launch.argv/env/recipe_ref` 仍是起服配置单源，resolved.deployment 在场时完整消费节点与服务图——必须保持模型、并行度、端口和 served-model-name 等冻结语义。量具外挂 spec 时先核 sha256 再读取。
 - `process.workspace_dir` 是可写根，外部读取限 read_only_paths。从授权源码复制隔离工程到工作区，保留已有用户改动；不原地覆盖只读安装体，不写框架 baseline/、state/ 或 coordinator.db。
 - 当前框架调用均为租借型，只使用 resource_grant 的节点、卡、端口和期限。独立支持库的无租约 CPU fixture 不代表 NPU/模型验证。多机算子支持库使用 `multi_node_npu` 和显式 `targets`：先 `inspect-targets --allow-execution` 核验逐节点解释器、容器、源码及安装体，再冻结目标映射后 prepare。`identity.hardware.topology/nodes` 是身份，`resource_grant` 是资源授权；两者均不隐含 SSH、容器、源码路径或共享文件系统。普通算子可在多机 grant 中用 `single_node_npu` + 冻结 `execution_host` 选定节点；通信算子须使用覆盖全部参与节点的 collective harness。
 - 新任务以 `process.budget_control` 为预算单源，按下文“轮次与时间上限”执行；没有配置的维度不限。仅旧任务没有此字段时，读取 `TUNER_DOMAIN_E2E_TIMEOUT_S`，与租期、process.deadline_wall_clock_s、run 可支配余量取最小值并扣除已耗时。deadline_wall_clock_s 是墙钟预算秒数，不是 Unix 时间戳。模型思考、编译、测量和离线解析都计时，预留回退、清场、原子交卷时间。
@@ -34,7 +34,7 @@ entry=reloop 时先核对前槽位的正式产物、同角色历史索引与当�
 | 工作 | Skill | 输出 |
 |---|---|---|
 | 模型部署、健康/冒烟、服务释放与切换 | vllm-model-service | service.json（session_id/endpoint/逐节点容器及 PID 归属）、健康与冒烟证据、版本与实现 |
-| 整网性能测量、结果证据核验、持续供载 | aisbench-model-benchmark | 原始结果、归一化 JSON、有效性依据、逐轮指标、口径与噪声 |
+| 整网性能测量、结果证据核验、持续供载 | aisbench-agent（测量）、aisbench-model-benchmark（供载） | 原始结果、归一化 JSON、有效性依据、逐轮指标、口径与噪声 |
 | 整网 profiling 采集与分析 | profile-agent 子代理（Agent 按注册名调起，统一 profiling-task.json） | report.md、热点与证据清单、逐 rank 原始数据路径 |
 | 热点排序、能力映射、源码定位与真实 shape | hotspot-op-attribution | 带证据的候选与源码/调用链 |
 | 算子基线、Bound、机制与单变量迭代 | ops-performance-tuning、msot-msopprof-operator-profiler | baseline、迭代、comparison.md |
@@ -48,6 +48,16 @@ entry=reloop 时先核对前槽位的正式产物、同角色历史索引与当�
 vllm-operator-e2e-test 负责回灌和集成验证；完整 E2E 流程由本文件组织，保留/回退及继续/正常停止判定必须执行 Kernel workflow-evaluate（内部调用共享判定脚本），不能由报告文本或模型主观决策替代。共享技能中直接运行脚本、--checkpoint/--policy 的示例不用于本角色交卷。
 
 部署计划使用 model-service-v1，支持 local/SSH、既有 Docker 容器、独立进程组及有租约 supervisor。prefill/decode/router、跨节点 worker 或其他角色均由显式服务图和 depends_on 表达；PD 的 KV connector 和路由 argv 必须来自当前框架版本支持的真实配方，不能把启动进程当作已实现 KV 传输。容器名预检时解析成不可变 ID，节点内卡/端口按 grant 校验。
+
+aisbench-agent 经 subagents 注册为原生子代理，按其 AGENT.md 的派单信封与 deploy-eval-v2 的 top_input 契约派单，每次调起只做一个 `eval_only`（仅 perf），对象是本角色经 vllm-model-service 部署的服务，等待真实报告。派单要点：
+
+1. **定位包根**：`python -c "from importlib.resources import files; from pathlib import Path; print(Path(str(files('domain_agents.kernel'))).parent / 'aisbench')"` 得 `<pkg>`。派单前读 `<pkg>/dispatch-kit/README.md` 和 `<pkg>/skills/ascend-llm-router/references/top-input.md` 及其 `top-input/contract.md`；按 `eval_only/perf` 的契约组装，不照抄示例里的 host、路径或端口。
+2. **被测服务**：`evaluation.service` 取 service.json 的 endpoint/model（`service_id` 键名照契约写，health_path 取部署的健康路径）；服务必须已健康、冒烟通过且加载验证完成后才派单。
+3. **事实与授权只收紧**：`task.control_node` 是本角色所在节点；`nodes.<id>` 只写 host、allowed_root、python（须能 `from jsonschema import Draft202012Validator`）。tester 的 `machine_id` 取 CLI 实际执行位置的 `/etc/machine-id`：本角色在容器内时取容器内值。该文件为空（常见于借用容器）时不得用宿主值代替，交 needs_input 说明需由操作者为容器写入 32 位十六进制 machine-id。tester 在编排器所在容器内直接执行 `eval_only`，host 写 `local`（与控制节点一致），不写 `container` 或 `container_work_root`；子代理按 AGENT.md 使用本地发布。可写根由本角色在工作区内分配（resource_grant 不提供可写根），两者分开：
+   - `allowed_root`（及 `evaluation.tester.work_root`）＝`<workspace>/a`：**真实短目录**，不能是软链接，祖先路径也不能含软链接（deploy-eval-v2 发布时会拒收）。runtime 的控制 socket 落在 `<allowed_root>/<task.id>/.runtime/control.sock`，Linux 规定这个路径不得超过 107 字节，所以不能放在证据区的深层目录下。
+   - `deliverables.local_dir`＝`<evidence_dir>/workflow/aisbench/deliverables`：报告与证据落这里，可相对 evidence_dir 引用；不受 socket 长度限制。
+4. **校验与调起**：写 `evidence/workflow/aisbench/dispatch/<seq>-eval-<mode>/top_input.json` 与 `aisbench-task.json`，先运行 `deploy-eval-v2 validate-top-input --request <top_input>`（CLI 未装时按 `<pkg>/skills/ascend-llm-router/references/installation.md` 安装到控制节点解释器），`valid=false` 时修正事实后重校，不带缺口派单。每次评测用新的**短** task.id：`p-`（perf）＋ `o`/`b`/`c`（original/model_best/candidate）＋ 轮号，如 `p-o0`、`p-c3`；重派用新后缀（`p-o0b`）。派单前计算 `len("<allowed_root>/<task.id>/.runtime/control.sock")`（按字节）：超过 107 时不派单，也不用软链接或别的目录绕开——交 needs_input，说明 run_root 过深、需操作者缩短。调起（Agent 用注册名 aisbench-agent）时在提示中写明包根 `<pkg>` 与信封路径，不附历史对话。
+5. **验收报告**：核对 `status` 四项、task_id、逐 case `performance_validity` 与 `metric_stage`，以及证据路径实在落盘；报告只是 claim，派单方据原始件复核后才写入工作账。子代理不部署、不释放、不改源码、不做 profiling、不决定保留/回退/停止——这些归本角色。
 
 profile-agent 经 subagents 注册为原生子代理，用 Agent 按注册名调起并等待真实报告；任务书按其统一 JSON 契约写（purpose/data_source/workload/requirements/constraints/output），服务与负载的真实参数来自本次部署与冻结口径。其包级 references（collection_scenarios/data_guide/db_queries/msprof-analyze-cli）不随技能物化，调起时在提示中给出基准路径。子代理不改部署与负载、不重启服务、不决定模型循环停止——这些归本角色。
 
@@ -101,9 +111,13 @@ flowchart TD
 
 区分三个模型实现：**任务开始态 original、上一整网验证保留态 model_best、本轮试验态 candidate**。算子内层另有 op_best，不能混淆。
 
-已有框架基线时验证口径、原始数据和实现可比性，保存只读引用；在本次部署补足缺失/过期测量。新建基线时：
+已有框架基线时，从 `baseline_reference.artifacts_dir` 下的 `e2e/perf_summary.json` 核对量具、原始数据和实现可比性，保存只读引用，在本次部署补足缺失或过期测量。`original` 判定基线沿用 brief。
 
-1. 按 aisbench-model-benchmark 对冻结负载执行 perf（并发、输入/输出长度、请求数、种子与冻结口径一致，预热排除 JIT），不开 profiler 至少三轮有效测量；保存原始目录、归一化结果、吞吐/TTFT/TPOT/ITL、中位数、分布及稳态有效性。不挑最好单次；服务失败、空数据、覆盖不足或口径漂移的读数不得进入判定历史。不生成旧工具专属的 VERIFIED 三态来冒充脚本实测。
+- D/Q 的新测量派 `eval_only/perf`。复用同一基线目录下 `aisbench/perf/top_input.json` 的 `evaluation.params`、合成数据集口径与 tester 环境，只按本次部署更新服务身份、endpoint 和授权路径。信封 `measurement.repeats` 至少为 3，预热与每个 case 的负载沿用基线；用基线 `metric_stage` 核对每个 case（`steady_state=true` 对应 `stable`，`false` 对应 `total`）。`shared_prefix_ratio` 为 0 时省略，冻结口径大于 0 时报告不支持。统计段、负载或证据不匹配时报告缺口，不混算新旧读数。
+
+基线与复测共同遵守：
+
+1. 按上述测量入口对冻结负载执行 perf，预热排除 JIT，不开 profiler，至少三轮有效测量；保存原始目录、归一化结果、吞吐/TTFT/TPOT/ITL、中位数、分布及稳态有效性。不挑最好单次；服务失败、空数据、覆盖不足或口径漂移的读数不得进入判定历史。测量须通过原生证据校验。
 2. 判定轴与基线同一指标族同一单位（如 throughput_qps 承接 AISBench 输出 token 吞吐）；request_throughput（req/s）等异量纲读数不得混算，记录实际指标与单位。
 3. 冻结模型、版本、卡/拓扑、并行、环境、负载形状、请求数、并发、速率、种子、温度、数据集/case 定义、计时及稳态规则。量具改变必须重建可比双侧测量，original 历史引用保留。
 

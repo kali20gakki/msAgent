@@ -54,6 +54,12 @@ model_path: /root/project/models/Qwen--Qwen3.5-35B-A3B/snapshots/master
 #   # AISBench 环境激活命令（AISBench 要求 Python 3.10-3.12，通常独立 conda 环境）；
 #   # 空 = 当前环境。先用 aisbench-model-benchmark/scripts/check_aisbench_env.py 复核通过
 #   env_cmd: "conda activate ais_bench"
+#   gpqa_dataset_dir: /datasets/gpqa  # 新 run 的精度基线；目录含 gpqa_diamond.csv
+#   accuracy_max_out_len: 512  # GPQA 输出上限，默认 512；可按服务上下文调高
+#   performance_metric_stage: total  # 可选：默认 stable；联调可用 total，适用于基线和后置性能
+#   post_run_accuracy_timeout_seconds: 7200
+#   post_run_performance_timeout_seconds: 1800
+#   # AISBench 与编排器、被测模型服务在同一 Docker 容器内运行，tester 走本地。
 #   # AISBench 所在的 python 解释器（绝对路径）。留空 = 控制面自动探测：
 #   # 优先 ais_bench 可执行文件的同目录解释器，再退回 PATH 里的 python3/python。
 #   # 仅在自动探测选错时才需显式指定——不要靠调整 PATH 来影响它。

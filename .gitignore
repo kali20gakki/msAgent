@@ -80,6 +80,8 @@ tests/benchmark/data/kv_cache_type_page_seqlen_4096_bs_1_profile_count_0/
 # 本地草稿忽略面；negation 生效前提＝其各级父目录均未被整目录排除。
 AGENT.md
 !src/domain_agents/profile-agent/AGENT.md
+# aisbench-agent 子代理提示词同理（agent-sdk.yaml 的 aisbench-agent system_prompt）。
+!src/domain_agents/aisbench/AGENT.md
 
 # JetBrains IDE 测试报告（PyCharm 跑 pytest 时生成）
 .jb_sim.xml

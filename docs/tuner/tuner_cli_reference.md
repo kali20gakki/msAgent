@@ -86,7 +86,7 @@ python src/run.py tuner run --model Qwen3-30B-A3B --config e2e_config.yaml \
 | `--max-rounds <整数>` | 可选 | **不设** | 轮次上限。缺省不硬编码轮数，靠 goal/候选耗尽/连续无收益判停；显式传值才开上限窗 |
 | `--max-ticks <整数>` | 可选 | `1000` | tick 数上限（防御性） |
 | `--agent-max-turns <整数>` | 可选 | 旧调用随 brief 缺省（250） | 旧调用的 SDK turns 上限；新 budget_control 模式不作为业务轮数上限 |
-| `--dataset <路径>` | 可选 | 无 | golden 问答数据集路径（精度底座） |
+| `--dataset <路径>` | 可选 | 无 | 可选的问答数据集引用；GPQA 基线使用 YAML 的 `aisbench.gpqa_dataset_dir` |
 | `--npu-devices <逗串>` | 可选 | 随配置解析 | 覆盖可见卡号 |
 | `--port <整数>` | 可选 | 随配置解析 | 覆盖服务端口 |
 | `--skip-domains <逗串>` | 可选 | 全跑 | 跳过已接入的可选域 agent，见下 |

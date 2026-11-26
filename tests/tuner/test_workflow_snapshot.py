@@ -107,12 +107,15 @@ def test_damaged_existing_snapshot_is_not_treated_as_a_new_run(tmp_path, damaged
     assert "could not be refreshed" in caplog.text
 
 
-def test_model_best_updates_metrics_and_launch_once_and_rebuilds_from_account(tmp_path):
+@pytest.mark.parametrize("stage", [None, "stable", "total"])
+def test_model_best_updates_metrics_and_launch_once_and_rebuilds_from_account(tmp_path, stage):
     from test_coordinator import make_coordinator
     seed_workflow_host(tmp_path / "tuner-demo")
     coordinator = make_coordinator(tmp_path)
     root = coordinator.run_dir
     seed(root)
+    if stage is not None:
+        atomic_write_json(root / "baseline/baseline.json", {"throughput_median": 100, "metric_stage": stage})
     best = {"throughput": 110, "accuracy": None,
             "launch": {"parallel": {"tp": 2}, "args": {"max-num-batched-tokens": 16384}, "env": {}, "pd": None},
             "proposal_ref": "kernel/c0-r1/proposals/best.json", "evidence_refs": ["kernel/c0-r1/evidence/workflow/decision.json"]}
@@ -124,7 +127,10 @@ def test_model_best_updates_metrics_and_launch_once_and_rebuilds_from_account(tm
     assert first["current_best"] == {k: best[k] for k in ("throughput", "accuracy", "launch")}
     assert first["baseline_tput"] == 100
     assert first["contract"]["parallel"]["tp"] == 2
-    assert first["cumulative_gain_validated"] == pytest.approx(10)
+    if stage is None:
+        assert first["cumulative_gain_validated"] == pytest.approx(10)
+    else:
+        assert first["cumulative_gain_validated"] is None
     coordinator._refresh_workflow_state()
     assert store.load_or_init() == first
     store.path.unlink()

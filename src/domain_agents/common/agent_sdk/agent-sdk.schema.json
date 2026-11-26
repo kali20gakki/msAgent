@@ -51,6 +51,8 @@
     "role": {
       "type": "object", "additionalProperties": false, "required": ["system_prompt"],
       "properties": {
+        "post_run_accuracy_test": {"type": "boolean", "default": false},
+        "post_run_performance_test": {"type": "boolean", "default": false},
         "description": {"$ref": "#/$defs/text", "description": "Canonical role capability description, required when referenced by a subagents name list. Root-only roles may omit it."},
         "backend": {"const": "claude"},
         "model": {"$ref": "#/$defs/text", "description": "Optional role-specific model; overrides backends.claude.model without changing credentials."},

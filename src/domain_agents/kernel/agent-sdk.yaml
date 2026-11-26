@@ -33,8 +33,8 @@ roles:
       - agent.md
     skills:
     # 流程由 agent.md 主持；按职责显式选择操作技能。
-    # 模型部署/释放走共享 model_service（SSH/Docker/多节点），测量走原有 AISBench 脚本；
-    # 整网精度不在 kernel 角色测量范围（该工具不提供精度测试）；
+    # 模型部署/释放走共享 model_service（SSH/Docker/多节点）；
+    # Kernel 委托 aisbench-agent 测量整网性能，整网精度由编排层测量。
     # 整网 profiling 采集分析委托 profile-agent 原生子代理（见 subagents）。
     - tuner:vllm-model-service
     - tuner:aisbench-model-benchmark
@@ -97,6 +97,7 @@ roles:
     # launcher 修正注释）。
     subagents:
     - profile-agent
+    - aisbench-agent
 
   # 整网 profiling 子代理：提示词随 profile-agent 包分发（AGENT.md），
   # 技能取其包内两技能；工具面按其 AGENT.md 声明（Read/Glob/Grep/Bash）。
@@ -119,6 +120,36 @@ roles:
       builtin:
       - read_file
       - search
+      - shell
+      application: []
+      mcp: []
+    limits: {}
+
+  # 整网评测子代理：提示词随 aisbench 包分发（AGENT.md），技能取该包的
+  # router/plan/eval 三个阶段技能（只做 eval_only，不装部署/释放技能）；
+  # 需写请求/计划文件，工具面含写与编辑。不给 MCP 与下级子代理；
+  # 部署/释放与保留/回退/循环停止判定留在 kernel 角色。
+  aisbench-agent:
+    description: >-
+      Ascend vLLM 模型服务评测子代理（deploy-eval-v2 CLI，只做 eval_only）。
+      输入为派单信封 aisbench-task.json（指向已校验的 eval_only top_input，
+      可附 perf 重复次数）；对已在运行的服务跑性能（归一化
+      throughput_qps/ttft/tpot/itl，核对统计段）或 GPQA-Diamond 全量精度。
+      输出 aisbench-report（四项状态、perf、accuracy、证据路径）。
+      不部署/释放服务、不决定保留/回退/停止、不做 profiling、不改源码。
+    system_prompt:
+      files:
+      - ../aisbench/AGENT.md
+    skills:
+    - aisbench:ascend-llm-router
+    - aisbench:ascend-llm-plan
+    - aisbench:ascend-llm-eval
+    tools:
+      builtin:
+      - read_file
+      - search
+      - write_file
+      - edit_file
       - shell
       application: []
       mcp: []

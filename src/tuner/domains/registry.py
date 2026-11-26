@@ -96,6 +96,9 @@ class DomainEntry:
     round_protocol: str | None = None
     round_unit: str | None = None
     round_validator: str | None = None
+    sdk_config_package: str | None = None
+    sdk_role: str | None = None
+    sdk_config_env: str | None = None
 
 
 @dataclass(frozen=True)
@@ -126,6 +129,9 @@ class DomainRegistry:
 BUILTIN_AGENTS: dict[str, dict] = {
     pm.KERNEL_SLOT_KEY: {
         "entry": "kernel-agent",
+        "sdk_config_package": "domain_agents.kernel",
+        "sdk_role": "kernel",
+        "sdk_config_env": "TUNER_KERNEL_AGENT_CONFIG",
         "round_protocol": "round_budget/v1",
         "round_unit": "kernel_operator_e2e/v1",
         "round_validator": "domain_agents.kernel.round_budget:verify_usage",
@@ -141,6 +147,9 @@ BUILTIN_AGENTS: dict[str, dict] = {
     },
     "hyperparam": {
         "entry": "optix-agent",
+        "sdk_config_package": "domain_agents.optix",
+        "sdk_role": "optix",
+        "sdk_config_env": "TUNER_DOMAIN_AGENT_CONFIG",
         "invocation": (
             PYTHON_PLACEHOLDER,
             "-m",
@@ -186,6 +195,9 @@ def _builtin_entry(slot: str, payload: dict) -> DomainEntry:
         round_protocol=payload.get("round_protocol"),
         round_unit=payload.get("round_unit"),
         round_validator=payload.get("round_validator"),
+        sdk_config_package=payload.get("sdk_config_package"),
+        sdk_role=payload.get("sdk_role"),
+        sdk_config_env=payload.get("sdk_config_env"),
     )
 
 

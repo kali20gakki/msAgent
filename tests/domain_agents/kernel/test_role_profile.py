@@ -19,13 +19,17 @@ TUNER_SKILLS = {
     "operator-performance-suite-generator", "glue-waste-elimination", "triton-pattern-cards",
     "vllm-model-service", "aisbench-model-benchmark",
 }
-# kernel 与脊柱共用模型服务技能；性能仍调用现有 AISBench 测量脚本。
+# 新协议的整网性能委托 aisbench-agent；旧量具和 profiling 供载仍有原技能。
 AISBENCH_SKILLS = set()
 # 整网 profiling 委托 profile-agent 原生子代理（E 相位）；kernel 角色自身
 # 的技能面不再携带整网分析栈，profiler 组只留流程内仍点名的 op-mfu-profiler。
 PROFILER_SKILLS = {"op-mfu-profiler"}
 PROFILE_AGENT_ROLE = "profile-agent"
 PROFILE_AGENT_SKILLS = {"vllm-ascend-profiling-collect", "operator-npu-analyzer"}
+AISBENCH_AGENT_ROLE = "aisbench-agent"
+# 只做 eval_only：deploy-eval-v2 的部署/释放技能本次不接入。
+AISBENCH_AGENT_SKILLS = {"ascend-llm-router", "ascend-llm-plan", "ascend-llm-eval"}
+AISBENCH_AGENT_PROMPT = ROOT / "src/domain_agents/aisbench/AGENT.md"
 MIGRATED_SCRIPTS = {
     "tuning-evidence-report": ("e2e_projection_report.py",),
     "tuner-workflow-controller": ("tuner_workflow_eval.py",),
@@ -49,17 +53,47 @@ class KernelRoleTextTests(unittest.TestCase):
 
         for name in ("hotspot-op-attribution", "ascend-op-rebuild", "vllm-operator-e2e-test",
                       "operator-accuracy-suite-generator", "operator-performance-suite-generator",
-                      "vllm-model-service", "aisbench-model-benchmark",
-                      "profile-agent", "op-mfu-profiler"):
+                      "vllm-model-service", "aisbench-agent", "deploy-eval-v2", "eval_only",
+                      "eval_only/perf", "--candidate-resolved",
+                      "aisbench/perf/top_input.json", "aisbench-model-benchmark",
+                      "profile-agent", "op-mfu-profiler", "<workspace>/a", "control.sock",
+                      "107", "软链接", "metric_stage", "shared_prefix_ratio"):
             self.assertIn(name, prompt)
-        for name in ("deploy-eval-v2", "model-profiling-analysis"):
+        for name in ("model-profiling-analysis", "baseline/anchor.json", "anchor_sha256",
+                     "accuracy_max_drop_pp", "accuracy_max_truncated_pct", "GPQA-Diamond",
+                     "launch_overrides", "env_prepend", "deployment-migration.md"):
             self.assertNotIn(name, prompt)
         for phrase in ("源码定位", "编译", "生效", "精度", "性能", "E2E", "回退", "data_json"):
             self.assertIn(phrase, prompt)
         self.assertIn("application: []", yaml)
         # 子代理注册在配置里显式声明（原生子代理，非隐藏配置）。
         self.assertIn("- profile-agent", yaml)
+        self.assertIn("- aisbench-agent", yaml)
         self.assertIn("role-skills:<id>", prompt)
+
+    def test_aisbench_agent_prompt_defines_dispatch_and_report_contract(self):
+        text = AISBENCH_AGENT_PROMPT.read_text(encoding="utf-8")
+        front = yaml.safe_load(text.split("---", 2)[1])
+        self.assertEqual(front["name"], AISBENCH_AGENT_ROLE)
+        self.assertTrue(str(front["description"]).strip())
+        for phrase in ("aisbench-task.json", "top_input", "validate-top-input", "eval_only",
+                       "repeats", "parse_aisbench_result.py",
+                       "throughput_qps ← output_throughput", "metric_stage", "accuracy-evidence.json",
+                       "`self: true`", "不填 `container` 或 `container_work_root`",
+                       "GPQA-Diamond", "data_json", "ascend-llm-router",
+                       # 接单前路径检查与物化规则（真机 115 的三类失败）。
+                       "control.sock", "107", "realpath", "不物化 `shared_prefix_ratio`",
+                       "SUMMARY_TIMING_MISMATCH", "timeout_seconds"):
+            self.assertIn(phrase, text)
+        # 部署/释放不接入：信封不再有启动环境覆盖，也不教部署技能。
+        for phrase in ("launch_overrides", "env_prepend", "ascend-llm-deployment", "ascend-llm-release"):
+            self.assertNotIn(phrase, text)
+        # 子代理按 <pkg>/../common/... 调用性能归一化脚本。
+        script = (AISBENCH_AGENT_PROMPT.parent / "../common/skills/tuner/aisbench-model-benchmark/"
+                  "scripts/parse_aisbench_result.py").resolve()
+        self.assertTrue(script.is_file(), script)
+        for path in ("ascend_llm_cli/pyproject.toml", "dispatch-kit/README.md"):
+            self.assertTrue((AISBENCH_AGENT_PROMPT.parent / path).is_file(), path)
 
     def test_cannbot_server_uses_packaged_python_module(self):
         document = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
@@ -72,15 +106,15 @@ class KernelRoleTextTests(unittest.TestCase):
 
         document = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
         self.assertNotIn("root", document)
-        self.assertEqual(set(document["roles"]), {"kernel", PROFILE_AGENT_ROLE})
+        self.assertEqual(set(document["roles"]), {"kernel", PROFILE_AGENT_ROLE, AISBENCH_AGENT_ROLE})
         self.assertEqual(document["backend"], "claude")
         selectors = document["roles"]["kernel"]["skills"]
         self.assertEqual({s.split(":", 1)[1] for s in selectors if s.startswith("tuner:")}, TUNER_SKILLS)
         self.assertEqual({s.split(":", 1)[1] for s in selectors if s.startswith("aisbench:")}, AISBENCH_SKILLS)
         self.assertEqual({s.split(":", 1)[1] for s in selectors if s.startswith("profiler:")}, PROFILER_SKILLS)
         self.assertEqual(len(set(selectors)), len(selectors))
-        # kernel 的子代理注册＝恰一个 profile-agent（原生子代理，无其他隐藏注册）。
-        self.assertEqual(document["roles"]["kernel"]["subagents"], [PROFILE_AGENT_ROLE])
+        # kernel 的子代理注册＝profile-agent 与 aisbench-agent（原生子代理，无其他隐藏注册）。
+        self.assertEqual(document["roles"]["kernel"]["subagents"], [PROFILE_AGENT_ROLE, AISBENCH_AGENT_ROLE])
         # aisbench 组是相对锚（命名空间包走不了 package: 形式），经真解析器
         # 展开后必须落在 domain_agents/aisbench/skills——两形态（editable 树/
         # site-packages 轮）都只依赖 domain_agents/ 内的相对布局。
@@ -120,6 +154,20 @@ class KernelRoleTextTests(unittest.TestCase):
         self.assertEqual(
             child["tools"]["builtin"], ["read_file", "search", "shell"]
         )
+        # aisbench-agent：提示词随 aisbench 包分发，技能全落在 aisbench 树（相对锚），
+        # 需写请求/计划文件，工具面含写与编辑；无 MCP。
+        child = document["roles"][AISBENCH_AGENT_ROLE]
+        self.assertTrue(str(child["description"]).strip())
+        prompt_file = (CONFIG.parent / child["system_prompt"]["files"][0]).resolve()
+        self.assertEqual(prompt_file, AISBENCH_AGENT_PROMPT.resolve())
+        self.assertEqual({s.split(":", 1)[1] for s in child["skills"] if s.startswith("aisbench:")},
+                         AISBENCH_AGENT_SKILLS)
+        self.assertEqual(len(child["skills"]), len(AISBENCH_AGENT_SKILLS))
+        for selector in child["skills"]:
+            group, name = selector.split(":", 1)
+            self.assertTrue((groups[group] / name / "SKILL.md").is_file(), selector)
+        self.assertEqual(child["tools"]["builtin"], ["read_file", "search", "write_file", "edit_file", "shell"])
+        self.assertEqual(child["tools"]["mcp"], [])
 
     def test_prompt_consumers_use_canonical_source(self):
         file = ROOT / "src/domain_agents/kernel/cli.py"
@@ -146,16 +194,20 @@ class KernelRoleSDKTests(unittest.TestCase):
         self.assertEqual(set(role.tool_policy.builtin), {"read_file", "search", "write_file", "edit_file", "shell"})
         from test_support import create_fixture
         from domain_agents.kernel.context import KernelContext
-        from domain_agents.kernel.progress import RoleStateStore
-        from domain_agents.kernel.progress import tool_registry
+        from domain_agents.kernel.progress import RoleStateStore, tool_registry
         with tempfile.TemporaryDirectory() as tmp:
             brief, _ = create_fixture(Path(tmp))
             progress = RoleStateStore(KernelContext.load(brief, Path(tmp)), "profile-test")
             progress.initialize()
             bound = role.bind({"kernel": tool_registry(progress)})
-        # E 相位委托的 profile-agent 注册为唯一子代理；原生条件（同后端/同
-        # env/无角色时限）在 native_agents 装配期判定。
-        self.assertEqual(set(bound.subagents), {PROFILE_AGENT_ROLE})
+        # 画像和评测分别委托给 profile-agent 和 aisbench-agent。
+        self.assertEqual(set(bound.subagents), {PROFILE_AGENT_ROLE, AISBENCH_AGENT_ROLE})
+        aisbench = bound.subagents[AISBENCH_AGENT_ROLE]
+        self.assertEqual({s.id for s in aisbench.skills}, AISBENCH_AGENT_SKILLS)
+        self.assertEqual(aisbench.system_prompt, AISBENCH_AGENT_PROMPT.read_text(encoding="utf-8").strip())
+        self.assertEqual(set(aisbench.tool_policy.builtin), {"read_file", "search", "write_file", "edit_file", "shell"})
+        self.assertEqual(aisbench.subagents, {})
+        self.assertIsNone(aisbench.timeout_sec)
         child = bound.subagents[PROFILE_AGENT_ROLE]
         self.assertTrue(child.description.strip())
         self.assertEqual({s.id for s in child.skills}, PROFILE_AGENT_SKILLS)
@@ -168,12 +220,14 @@ class KernelRoleSDKTests(unittest.TestCase):
         role = self.load()
         # 原生会话物化的是根角色＋子代理技能的并集（native_agents.options
         # 同一语义）；此处用同一并集钉「两棵树的技能都能整目录物化」。
-        union = tuple(role.skills) + tuple(role.subagents[PROFILE_AGENT_ROLE].skills)
+        union = (tuple(role.skills) + tuple(role.subagents[PROFILE_AGENT_ROLE].skills)
+                 + tuple(role.subagents[AISBENCH_AGENT_ROLE].skills))
         with tempfile.TemporaryDirectory() as tmp:
             plugins, names = materialize_skills(union, Path(tmp))
             self.assertEqual(set(names), {f"role-skills:{s.id}" for s in union})
             self.assertIn("role-skills:vllm-operator-e2e-test", names)
             self.assertIn("role-skills:vllm-ascend-profiling-collect", names)
+            self.assertIn("role-skills:ascend-llm-router", names)
             root = Path(plugins[0]["path"]) / "skills"
             for spec in union:
                 target = root / spec.id
@@ -211,6 +265,9 @@ class KernelRoleSDKTests(unittest.TestCase):
         profile_agent_root = ROOT / "src/domain_agents/profile-agent/skills"
         child_expected = {profile_agent_root / name / "SKILL.md" for name in PROFILE_AGENT_SKILLS}
         self.assertEqual({s.path.resolve() for s in child.skills}, child_expected)
+        child = role.subagents[AISBENCH_AGENT_ROLE]
+        child_expected = {aisbench_root / name / "SKILL.md" for name in AISBENCH_AGENT_SKILLS}
+        self.assertEqual({s.path.resolve() for s in child.skills}, {p.resolve() for p in child_expected})
         self.assertFalse((ROOT / ".tuner/agent-sdk.yaml").exists())
         self.assertFalse((ROOT / "src/domain_agents/kernel/kernel-agent-sdk.yml").exists())
 
@@ -288,10 +345,13 @@ class KernelRoleSDKTests(unittest.TestCase):
             self.assertEqual(call.tool_policy.application, ("report_progress",))
             self.assertEqual({s.id for s in call.mcp_servers}, {"msprof-mcp", "cannbot-skills"})
             self.assertIn("cannbot-skills/cannbot_search", call.tool_policy.mcp)
-            self.assertEqual(set(call.subagents), {PROFILE_AGENT_ROLE})
+            self.assertEqual(set(call.subagents), {PROFILE_AGENT_ROLE, AISBENCH_AGENT_ROLE})
             child = call.subagents[PROFILE_AGENT_ROLE]
             self.assertTrue(child.description.strip())
             self.assertEqual({s.id for s in child.skills}, PROFILE_AGENT_SKILLS)
+            child = call.subagents[AISBENCH_AGENT_ROLE]
+            self.assertTrue(child.description.strip())
+            self.assertEqual({s.id for s in child.skills}, AISBENCH_AGENT_SKILLS)
             self.assertEqual(call.timeout_sec, 5)
             self.assertTrue((result.trace_dir / "result.json").is_file())
 

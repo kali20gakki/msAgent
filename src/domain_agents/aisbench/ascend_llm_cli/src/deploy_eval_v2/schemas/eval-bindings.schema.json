@@ -94,8 +94,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "id",
-            "image"
+            "id"
           ],
           "properties": {
             "id": {
@@ -110,7 +109,16 @@
         },
         "host_python": {
           "$ref": "#/$defs/path"
+        },
+        "container_work_root": {
+          "$ref": "#/$defs/path",
+          "description": "Container-internal counterpart of work_root when the borrowed container does not expose the host work root at the same path; only valid together with container."
         }
+      },
+      "dependentRequired": {
+        "container_work_root": [
+          "container"
+        ]
       }
     },
     "dataset": {
@@ -155,6 +163,28 @@
               "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
             },
             "generation_manifest": {
+              "$ref": "#/$defs/path"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "task",
+            "path"
+          ],
+          "properties": {
+            "type": {
+              "const": "aisbench_task"
+            },
+            "task": {
+              "enum": [
+                "gpqa_gen_0_shot_str"
+              ]
+            },
+            "path": {
               "$ref": "#/$defs/path"
             }
           }

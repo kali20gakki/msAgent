@@ -170,6 +170,7 @@ class NativeAgents:
                 prompt=state._system_prompt(state._skills) + (
                     "\nFinal report contract: return ONLY one JSON object, no prose or code fences: "
                     '{"text":"brief explanation","data_json":"JSON-encoded business object"}. '
+                    "Encode the business object as a JSON string in data_json, or use null if no object is required. "
                     "The parent extracts the original business object from data_json."
                 ),
                 tools=None if state.call.tool_policy.builtin is None else sorted(state._allowed - {"Skill"}),
@@ -326,7 +327,10 @@ class NativeAgents:
             # A domain-only JSON report is also a valid native response; normalize at the boundary.
             if "data_json" not in report:
                 report = {"text": text, "data_json": json.dumps(report, ensure_ascii=False)}
-            domain = json.loads(report["data_json"]) if report.get("data_json") is not None else None
+            # Native reports arrive as text, and the model may embed the domain object directly.
+            domain = report["data_json"]
+            if domain is not None and not isinstance(domain, dict):
+                domain = json.loads(domain)
             if domain is not None and not isinstance(domain, dict):
                 raise ValueError("Domain result must be an object or null")
             self._result(state, agent_id, "completed", report["text"], domain)

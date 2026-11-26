@@ -18,6 +18,8 @@ skill_roots: {}
   # basic: ../skills/basic
 
 roles:
+  # Tuner only reads post_run_accuracy_test and post_run_performance_test on registered roles.
+  # Both default to false and are frozen for each tuning invocation.
   operator:
     description: Inspect an operator and propose optimizations using repository evidence.
     system_prompt:

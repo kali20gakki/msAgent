@@ -65,6 +65,13 @@
 允许的 outcome：`gain`、`no_gain`、`precision_failed`、`execution_failed`。
 测试失败允许换热点，不要求为精度失败的候选运行整网性能。
 
+## 整网性能测量
+
+Kernel 通过 aisbench-agent 执行 `eval_only/perf`，
+沿用基线工单的负载和统计段。候选指标写入现有 history，
+`workflow-evaluate` 继续使用 brief 的基线及目标。算子全集精度和回灌集成验证仍决定
+`precision_pass`，整网 GPQA-Diamond 由编排层测量。
+
 ## 执行顺序
 
 F 登记候选并判定 → 选 pending 热点 → 算子优化 → 回灌/复测（门禁通过时）→
