@@ -201,14 +201,19 @@ class RoleStateStore:
         def _advance(state, row):
             """Move the stage pointer forward, closing earlier running stages."""
             index = self.stages.index(row["id"])
-            for earlier in state["stages"][:index]:
-                if earlier["status"] == "running":
-                    earlier.update(status="completed", finished_at=now())
-            row.update(visit=row["visit"] + 1, started_at=row.get("started_at") or now(), finished_at=None)
+            if self.implicit_forward_entry:
+                for earlier in state["stages"][:index]:
+                    if earlier["status"] == "running":
+                        earlier.update(status="completed", finished_at=now())
+            row.update(visit=row["visit"] + 1, started_at=now(), finished_at=None)
 
         def apply(state):
             row = next(r for r in state["stages"] if r["id"] == args["stage"])
             action = args["action"]
+            current = state.get("current_stage")
+            if (self.implicit_forward_entry and current in self.stages
+                    and self.stages.index(args["stage"]) < self.stages.index(current)):
+                raise self._error_type("progress update belongs to a different current stage; stages only move forward")
             if action in {"update", "complete", "skip", "issue"} and state["current_stage"] != args["stage"]:
                 current = state.get("current_stage")
                 current_index = self.stages.index(current) if current in self.stages else -1

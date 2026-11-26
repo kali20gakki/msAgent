@@ -147,3 +147,14 @@ def test_tool_returns_rejection_reason(tmp_path):
     assert state["current_stage"] == "delivery"
     assert state["stages"][-1]["status"] == "completed"
     assert state["stages"][3]["status"] == "completed"
+
+@pytest.mark.parametrize("action", ["enter", "update", "complete", "skip", "issue"])
+def test_optix_rejects_all_backward_progress_actions(tmp_path, action):
+    workspace = tmp_path / "run/domains/hyperparam/c0-r1"
+    workspace.mkdir(parents=True)
+    store = create_store(_brief(workspace), workspace, "backward")
+    store.initialize()
+    store.report({"action": "enter", "stage": "search"})
+    with pytest.raises(ContractError, match="stages only move forward"):
+        store.report({"action": action, "stage": "baseline", "message": "test"})
+    assert json.loads(store.path.read_text(encoding="utf-8"))["current_stage"] == "search"
