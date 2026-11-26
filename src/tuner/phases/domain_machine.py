@@ -730,9 +730,28 @@ def _metrics_of(row: dict[str, Any] | None) -> dict[str, Any]:
     return metrics if isinstance(metrics, dict) else {}
 
 
+def _task_in_flight(row: dict[str, Any] | None) -> bool:
+    """任务行在途（queued/running）——执行器还没落终态。
+
+    单驱动下判定面见不到在途行（任务在 tick 内同步跑完）；双驱动/跨进程
+    窗口里，在途行出现在判定面即意味着**另一个驱动正在执行它**——此时
+    行没有 metrics、没有成败，任何失败形态的分型（missing/crashed）都是
+    把活人当死人的误判（121 定谳：第二驱动把在途 collect 判 missing，
+    agent 还活着就被 round_failed）。判定层停留（返回 None）是唯一合法
+    的消费方式。
+    """
+    return bool(row) and str(row.get("state") or "") in {"queued", "running"}
+
+
 def _collect_outcome_of(row: dict[str, Any] | None) -> str | None:
-    """domain.collect 行 → 收账结果分型（delivered/still_running/失败形态）。"""
+    """domain.collect 行 → 收账结果分型（delivered/still_running/失败形态）。
+
+    在途行（queued/running）不分型（None＝判定层停留）——metrics 与
+    终态都还没落，任何失败形态都是对活执行的误判。
+    """
     if row is None:
+        return None
+    if _task_in_flight(row):
         return None
     if not _task_succeeded(row):
         metrics = _metrics_of(row)
@@ -752,8 +771,16 @@ def _collect_outcome_of(row: dict[str, Any] | None) -> str | None:
 
 
 def _spawn_outcome_of(row: dict[str, Any] | None) -> str | None:
-    """domain.spawn 行 → 发车结果分型（launched/already_finished/busy/闸关）。"""
+    """domain.spawn 行 → 发车结果分型（launched/already_finished/busy/闸关）。
+
+    在途行（queued/running）显式不分型（None＝判定层停留）——此前它靠
+    「无 metrics 的失败行返回 None」顺带落在停留位，分型语义与在途语义
+    混在一起；显式分流后防御纵深成立（121 刀 2.2），失败形态的分型不再
+    依赖 metrics 缺席这种偶然。
+    """
     if row is None:
+        return None
+    if _task_in_flight(row):
         return None
     if not _task_succeeded(row):
         if _metrics_of(row).get("gpus_busy_at_handoff"):
