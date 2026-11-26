@@ -123,6 +123,7 @@ _GRANT_KEYS = frozenset(
     {
         "nodes",
         "service_ports",
+        "port_policy",
         "lease_window_s",
         "ownership",
         "release_terms",
@@ -193,6 +194,12 @@ def validate_domain_brief(data: Any, *, path: str) -> list[FieldError]:
         data["measurement_protocol"], path=path, errors=errors
     )
     _check_resource_grant(data["resource_grant"], path=path, errors=errors)
+    grant = data["resource_grant"]
+    if isinstance(grant, dict) and "port_policy" in grant:
+        if grant["port_policy"] not in ("listed", "all"):
+            errors.append(FieldError(path, "resource_grant.port_policy", "应为 listed 或 all"))
+        if grant["port_policy"] == "all" and data.get("domain") != "hyperparam":
+            errors.append(FieldError(path, "resource_grant.port_policy", "all 仅允许用于 hyperparam"))
     _check_shared_evidence(data["shared_evidence"], path=path, errors=errors)
     _check_process(data["process"], path=path, errors=errors)
     if isinstance(data["process"], dict) and "round_budget" in data["process"] and data.get("schema_version") != "1.5":

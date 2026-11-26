@@ -100,7 +100,18 @@ _PROPOSAL_KEYS = frozenset(
         "artifacts",
     }
 )
-_CHANGE_KEYS = frozenset({"serving_flags", "env", "files", "pd_parameter_delta"})
+_CHANGE_KEYS = frozenset(
+    {
+        "serving_flags",
+        "env",
+        "files",
+        "pd_parameter_delta",
+        # 差异可读面：config_snapshot 仍给完整生效面，另附"实际改了哪些"，
+        # 消费方不必自己拿基线 argv 去 diff
+        "changed_keys",
+        "baseline_flags",
+    }
+)
 _FILE_ENTRY_KEYS = frozenset({"path", "sha256", "content"})
 _EXPECTED_KEYS = frozenset({"metric", "delta_pct", "confidence", "conditions"})
 _INTERNAL_VALIDATION_KEYS = frozenset({"self_tested", "protocol", "observed"})
@@ -769,11 +780,16 @@ def _check_change(
             not isinstance(name, str)
             or not name
             or not isinstance(values, dict)
-            or set(values) != {"baseline", "winner"}
-            or values["baseline"] == values["winner"]
+            or not (
+                (set(values) == {"baseline", "winner"} and values["baseline"] != values["winner"])
+                or (set(values) == {"operation", "winner"} and values["operation"] == "add")
+                or (set(values) == {"operation", "baseline"} and values["operation"] == "remove")
+            )
             for name, values in delta.items()
         ):
-            _err(errors, f"{where}.change", "pd_parameter_delta", "每项须包含不同的 baseline/winner 值")
+            _err(
+                errors, f"{where}.change", "pd_parameter_delta", "每项须为不同的 baseline/winner 值或明确的 add/remove"
+            )
         if change.get("serving_flags") or change.get("env") or change.get("files"):
             _err(errors, f"{where}.change", "pd_parameter_delta", "PD 差异不能混入其他变更面")
     elif delta is not None:
@@ -795,6 +811,26 @@ def _check_change(
     else:
         for i, entry in enumerate(files):
             _check_file_entry(entry, where=f"{where}.change.files[{i}]", errors=errors)
+
+    # 差异可读面（可选）：changed_keys 是旗标名列表，baseline_flags 只覆盖这些键。
+    # 两者缺席＝旧件（合法）；在场则须自洽，避免"改了 A 却标 B"的错账。
+    changed = change.get("changed_keys")
+    if changed is not None:
+        if not isinstance(changed, list) or any(not _is_str(k) or not k for k in changed):
+            _err(errors, f"{where}.change", "changed_keys", "应为非空字符串列表（旗标名）")
+        elif len(set(changed)) != len(changed):
+            _err(errors, f"{where}.change", "changed_keys", "旗标名重复")
+    baseline_flags = change.get("baseline_flags")
+    if baseline_flags is not None:
+        if not isinstance(baseline_flags, dict):
+            _err(errors, f"{where}.change", "baseline_flags", "应为对象（旗标名→基线值）")
+        elif isinstance(changed, list) and not set(baseline_flags) <= set(changed):
+            _err(
+                errors,
+                f"{where}.change",
+                "baseline_flags",
+                "只能覆盖 changed_keys 中的旗标",
+            )
 
     # kind×change 非空对齐：声明的变更面必须有内容（空 delta＝什么都没改）
     if kind in ("serving_flags", "env", "files") and isinstance(change.get(kind), (dict, list)):

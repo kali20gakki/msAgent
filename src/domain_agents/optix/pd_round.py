@@ -17,17 +17,17 @@ from pathlib import Path
 
 from tuner.domains.handoff import validate_domain_brief
 from domain_agents.optix.pd_baseline import load_pd_baseline
-from domain_agents.optix.pd_inputs import prepare_benchmark
+from domain_agents.optix.pd_inputs import optix_settings, prepare_benchmark
 
 
-def validate_benchmark_config(config_path, expected):
+def validate_benchmark_config(config_path, expected, *, allow_concurrency=False):
     """Reject any launch that differs from Tuner's frozen AISBench settings."""
     with Path(config_path).open("rb") as stream:
         config = tomllib.load(stream)
-    validate_benchmark_document(config, expected)
+    validate_benchmark_document(config, expected, allow_concurrency=allow_concurrency)
 
 
-def validate_benchmark_document(config, expected):
+def validate_benchmark_document(config, expected, *, allow_concurrency=False):
     """Check a parsed launch snapshot against the generated Tuner settings."""
     command = config.get("ais_bench", {}).get("command", {})
     if command.get("models") != expected["models"] or command.get("mode") != "perf":
@@ -37,7 +37,14 @@ def validate_benchmark_document(config, expected):
     for section in ("vllm", "vllm_pd", "ais_bench"):
         for field in config.get(section, {}).get("target_field", []):
             key = field.get("name")
-            if key in {"CONCURRENCY", "REQUESTRATE"}:
+            if key == "CONCURRENCY" and allow_concurrency:
+                bounds = [field.get(k) for k in ("min", "value", "max")]
+                if (
+                    any(isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in bounds)
+                    or not bounds[0] <= bounds[1] <= bounds[2]
+                ):
+                    raise ValueError("invalid OptiX concurrency search bounds")
+            elif key in {"CONCURRENCY", "REQUESTRATE"}:
                 value = expected["frozen_concurrency" if key == "CONCURRENCY" else "frozen_request_rate"]
                 if any(field.get(k) != value for k in ("min", "max", "value")):
                     raise ValueError(f"OptiX benchmark target {key} is not frozen")
@@ -68,6 +75,13 @@ def validate_slo_document(config, brief):
         invalid_penalty = type(penalty) not in (int, float) or not math.isfinite(penalty) or penalty <= 0
         if invalid_slo or invalid_penalty:
             raise ValueError(f"OptiX {axis} SLO or penalty differs from Tuner constraints")
+
+
+def validate_search_budget(config, settings, purpose):
+    requested = settings["search_trials"]
+    if purpose == "search" and requested is not None:
+        if config.get("agent_optimizer", {}).get("max_trials") != requested:
+            raise ValueError("OptiX PD search budget differs from Tuner optix.search_trials")
 
 
 def run_round(brief_path, run_dir, number, attempt=1, purpose="search", prepare_only=False):
@@ -131,9 +145,14 @@ def run_round(brief_path, run_dir, number, attempt=1, purpose="search", prepare_
                 raise ValueError("OptiX launch lacks a bound configuration or benchmark") from exc
             if not config_path.is_relative_to(workspace) or benchmark != "ais_bench":
                 raise ValueError("OptiX PD launch must use workspace config and AISBench")
-            validate_benchmark_config(config_path, prepare_benchmark(brief))
+            settings = optix_settings(brief)
+            validate_benchmark_config(
+                config_path, prepare_benchmark(brief), allow_concurrency=settings["allow_concurrency_search"]
+            )
             with config_path.open("rb") as stream:
-                validate_slo_document(tomllib.load(stream), brief)
+                config = tomllib.load(stream)
+            validate_slo_document(config, brief)
+            validate_search_budget(config, settings, purpose)
             invoked.append(True)
             grant_hash = hashlib.sha256(grant.encode("utf-8")).hexdigest()
             args = [

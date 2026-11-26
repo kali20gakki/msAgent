@@ -137,10 +137,23 @@ datasets = synthetic_datasets
     return {"model": model_config, "dataset": dataset_config}
 
 
-def _same_config(expected: str, actual: str) -> bool:
+def _same_config(expected: str, actual: str, *, allow_concurrency: bool = False) -> bool:
     """Accept only syntactic zero-number normalization, never execute config code."""
 
     class NormalizeZero(ast.NodeTransformer):
+        def visit_keyword(self, node: ast.keyword) -> ast.keyword:
+            node = self.generic_visit(node)
+            if allow_concurrency and node.arg == "batch_size":
+                if (
+                    not isinstance(node.value, ast.Constant)
+                    or isinstance(node.value.value, bool)
+                    or not isinstance(node.value.value, int)
+                    or node.value.value < 1
+                ):
+                    raise ValueError("batch_size must be a positive integer")
+                node.value = ast.copy_location(ast.Constant(value=1), node.value)
+            return node
+
         def visit_Constant(self, node: ast.Constant) -> ast.Constant:
             if isinstance(node.value, float) and node.value == 0.0:
                 node.value = 0
@@ -154,7 +167,9 @@ def _same_config(expected: str, actual: str) -> bool:
     return ast.dump(left, include_attributes=False) == ast.dump(right, include_attributes=False)
 
 
-def install_named_configs(brief: dict[str, Any], raw: bytes, config_root: Path) -> dict[str, Any]:
+def install_named_configs(
+    brief: dict[str, Any], raw: bytes, config_root: Path, *, allow_concurrency: bool = False
+) -> dict[str, Any]:
     """Install immutable, fingerprinted config files in a dedicated AISBench tree."""
     rendered = render_named_configs(brief, raw)
     fingerprint = hashlib.sha256((rendered["model"] + "\0" + rendered["dataset"]).encode()).hexdigest()[:16]
@@ -175,7 +190,7 @@ def install_named_configs(brief: dict[str, Any], raw: bytes, config_root: Path) 
                 existing = target.read_text(encoding="utf-8")
             except (UnicodeError, OSError) as exc:
                 raise ValueError(f"existing config differs: {target}") from exc
-            if not _same_config(rendered[kind], existing):
+            if not _same_config(rendered[kind], existing, allow_concurrency=allow_concurrency and kind == "model"):
                 raise ValueError(f"existing config differs: {target}") from None
     perf = json.loads(raw)["perf"]
     others = [

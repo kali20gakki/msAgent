@@ -10,7 +10,19 @@ from pathlib import Path
 
 from domain_agents.optix.pd_baseline import load_pd_baseline
 from domain_agents.optix.benchmark_spec import install_named_configs
-from domain_agents.optix.pd_resources import pd_nodes_from_plan
+from domain_agents.optix.pd_resources import assign_pd_rpc_ports, pd_nodes_from_plan
+
+
+def optix_settings(brief):
+    recipe_path = Path(brief["baseline_reference"]["launch"]["recipe_ref"]).resolve()
+    allowed = {Path(path).resolve() for path in brief["process"]["read_only_paths"]}
+    if recipe_path not in allowed:
+        raise ValueError("baseline recipe is not authorized for reading")
+    recipe = json.loads(recipe_path.read_text(encoding="utf-8"))
+    options = recipe.get("optix", {})
+    if not isinstance(options, dict):
+        raise ValueError("frozen optix settings must be an object")
+    return {"search_trials": None, "allow_concurrency_search": False, "forbidden_changes": [], **options}
 
 
 def check_optix_environment():
@@ -48,7 +60,7 @@ def prepare_inputs(brief):
     """Provide explicit inputs without treating them as a runnable PD config."""
     check_optix_environment()
     deployment = load_pd_baseline(brief)
-    nodes = pd_nodes_from_plan(deployment, brief["resource_grant"])
+    nodes = assign_pd_rpc_ports(pd_nodes_from_plan(deployment, brief["resource_grant"]), brief["resource_grant"])
     benchmark = prepare_benchmark(brief)
     protocol = brief["measurement_protocol"]["bench_protocol"]
     spec = json.loads(Path(protocol["spec_file"]["path"]).read_text(encoding="utf-8"))
@@ -59,6 +71,7 @@ def prepare_inputs(brief):
         "benchmark": benchmark,
         "benchmark_perf": spec["perf"],
         "constraints": brief["objective"]["constraints"],
+        "optix": optix_settings(brief),
         "resource_grant": brief["resource_grant"],
         "workspace": brief["process"]["workspace_dir"],
         "tuner_pythonpath": str(Path(__file__).resolve().parents[2]),
@@ -90,4 +103,4 @@ def prepare_benchmark(brief):
         raise ValueError("benchmark configuration escapes workspace")
     for kind in ("models", "datasets"):
         (root / kind).mkdir(parents=True, exist_ok=True)
-    return install_named_configs(mapped, raw, root)
+    return install_named_configs(mapped, raw, root, allow_concurrency=optix_settings(brief)["allow_concurrency_search"])

@@ -95,7 +95,7 @@ def supervise(root, spec):
         clean = True
         if child is not None:
             try:
-                clean = stop_group(child, min(spec.get("stop_grace", 10), 10))
+                clean = stop_group(child, min(spec.get("stop_grace", 30), 30))
             except Exception as exc:
                 clean = False
                 state["cleanup_error"] = str(exc)
@@ -118,6 +118,25 @@ def owned_root(request):
     if json.loads(marker.read_text()) != {"token": request["token"]}:
         raise ValueError("service workspace ownership mismatch")
     return root
+
+
+def _normalize_stop(root, state: dict) -> dict:
+    """Confirm an unknown stop only when the entire owned process group is gone."""
+    if state.get("state") != "unknown":
+        return state
+    pgid = state.get("pgid")
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 0:
+        return state
+    try:
+        # Signal 0 performs an existence check without sending a signal.
+        # A live child keeps the process group alive after its leader exits.
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return {**state, "state": "stopped", "reason": "process group exited"}
+    except OSError:
+        # Permission and other probe failures are not evidence of cleanup.
+        pass
+    return state
 
 
 def status(root):
@@ -270,11 +289,12 @@ def main(request, worker_source):
             if result["state"] == "stopped":
                 return result
             time.sleep(0.1)
-        return status(root)
+        return _normalize_stop(root, status(root))
     result = status(root)
     if request["action"] == "health":
         result["ready"] = result["state"] == "running" and ready(request["readiness"], env)
-    return result
+        return result
+    return _normalize_stop(root, result)
 
 
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "supervise":

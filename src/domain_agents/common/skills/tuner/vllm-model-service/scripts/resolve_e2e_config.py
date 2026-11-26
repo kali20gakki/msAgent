@@ -507,6 +507,24 @@ def main() -> int:
     if not cfg["tokenizer"]:
         cfg["tokenizer"] = cfg["model_path"]
 
+    optix = raw.get("optix", {})
+    if not isinstance(optix, dict) or set(optix) - {"search_trials", "allow_concurrency_search", "forbidden_changes"}:
+        print("[ERROR] optix must contain only search_trials, allow_concurrency_search and forbidden_changes", file=sys.stderr)
+        return 1
+    optix = {"search_trials": None, "allow_concurrency_search": False, "forbidden_changes": [], **optix}
+    if optix["search_trials"] is not None and (
+        type(optix["search_trials"]) is not int or optix["search_trials"] < 1
+    ):
+        print("[ERROR] optix.search_trials must be a positive integer or null", file=sys.stderr)
+        return 1
+    if type(optix["allow_concurrency_search"]) is not bool:
+        print("[ERROR] optix.allow_concurrency_search must be a boolean", file=sys.stderr)
+        return 1
+    if not isinstance(optix["forbidden_changes"], list) or any(
+        not isinstance(name, str) or not name for name in optix["forbidden_changes"]
+    ):
+        print("[ERROR] optix.forbidden_changes must be a list of names", file=sys.stderr)
+        return 1
     resolved = {
         **({"round_budget": round_config} if round_config is not None else {}),
         **({"time_budget": time_config} if time_config is not None else {}),
@@ -514,6 +532,7 @@ def main() -> int:
         **cfg,
         "serve_args": serve_args,
         "kernel": kernel_args,
+        "optix": optix,
         "bench": bench_args,
         "profiling": profiling_args,
         "env": {"ASCEND_RT_VISIBLE_DEVICES": cfg["npu_devices"]},

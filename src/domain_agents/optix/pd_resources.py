@@ -5,13 +5,23 @@ from __future__ import annotations
 from domain_agents.common.model_service.plan import resources, validate_plan
 
 
+def port_allowed(grant, host, port):
+    """Allow dynamic ports only on hosts named in the resource grant."""
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        return False
+    hosts = {node["host"] for node in grant.get("nodes", [])}
+    if grant.get("port_policy") == "all":
+        return host in hosts
+    return port in grant["service_ports"].get(host, [])
+
+
 def validate_pd_grant(plan, grant):
     nodes, ports = resources(plan)
     if nodes != grant["nodes"]:
         raise ValueError("deployment resources differ from lease")
     actual = {host: set(values) for host, values in grant["service_ports"].items()}
     original = {host: set(values) for host, values in ports.items()}
-    if actual != original:
+    if grant.get("port_policy") != "all" and actual != original:
         raise ValueError("deployment resources differ from lease")
 
 
@@ -65,6 +75,51 @@ def pd_nodes_from_plan(deployment, grant):
     return mapped
 
 
+def assign_pd_rpc_ports(nodes, grant):
+    """Allocate starter RPC blocks from the role's permitted port space.
+
+    Baseline service ports remain frozen. OptiX's flat-pool planner reserves a
+    full device-wide block even for a single TP process, so reserve that same
+    width here. In all-port mode OptiX may re-plan these blocks per candidate.
+    """
+    import copy
+
+    mapped = copy.deepcopy(nodes)
+    permitted = {host: set(values) for host, values in grant["service_ports"].items()}
+    occupied = {}
+    total = sum(len(node["runtime_device_ids"]) for node in mapped)
+    for node in mapped:
+        used = occupied.setdefault(node["host"], set())
+        used.update(node["ports"])
+        # Match OptiX plan_node_ports' coordinator reservations.
+        used.update(range(12345, 12345 + total))
+        used.update(range(13345, 13345 + total))
+    if grant.get("port_policy") == "all":
+        # OptiX can re-plan these blocks; placement checks actual ports at launch.
+        for host in occupied:
+            if not any(n["host"] == host for n in grant.get("nodes", [])):
+                raise ValueError(f"OptiX PD host {host} is outside the Tuner lease")
+            permitted[host] = set(range(34300, 65536))
+            permitted[host].update((12345, 13345))
+    for node in mapped:
+        if node["role"] == "proxy":
+            continue
+        host = node["host"]
+        coordinator = 12345 if node["role"] == "prefill" else 13345
+        if coordinator not in permitted.get(host, set()):
+            raise ValueError(f"OptiX PD requires an explicitly reserved coordinator port {host}:{coordinator}")
+        width = len(node["runtime_device_ids"])
+        available = permitted.get(host, set()) - occupied[host]
+        base = next(
+            (p for p in sorted(available) if p >= 1024 and width > 0 and set(range(p, p + width)) <= available), None
+        )
+        if base is None:
+            raise ValueError(f"OptiX PD requires an additional reserved {width}-port RPC block on {host}")
+        node["rpc_port"] = base
+        occupied[host].update(range(base, base + width))
+    return mapped
+
+
 def validate_optix_ports(simulator, grant):
     """Validate every port used by the OptiX PD plugin against the Tuner lease.
 
@@ -72,13 +127,12 @@ def validate_optix_ports(simulator, grant):
     device and each group's DP RPC port. This must run on the configured
     simulator before its first remote operation.
     """
-    permitted = {host: set(ports) for host, ports in grant["service_ports"].items()}
     used = set()
 
     def reserve(host, port):
         if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
             raise ValueError("invalid OptiX PD port")
-        if port not in permitted.get(host, set()):
+        if not port_allowed(grant, host, port):
             raise ValueError(f"OptiX PD port {host}:{port} is outside the Tuner lease")
         if (host, port) in used:
             raise ValueError(f"OptiX PD port collision at {host}:{port}")
@@ -111,6 +165,22 @@ def validate_optix_ports(simulator, grant):
     return used
 
 
+def check_optix_port_availability(deployment, used, directory):
+    """Probe only the candidate's ports inside its bound target containers."""
+    import copy
+    from domain_agents.common.model_service import DeploymentManager
+
+    plan = copy.deepcopy(deployment)
+    for node in plan["nodes"]:
+        node["ports"] = sorted(set(node["ports"]) | {port for host, port in used if host == node["host"]})
+    report = DeploymentManager(directory).probe(plan)
+    for node in plan["nodes"]:
+        ports = report["nodes"][node["id"]].get("ports", {})
+        busy = [p for host, p in used if host == node["host"] and ports.get(str(p)) is not True]
+        if busy:
+            raise ValueError(f"OptiX PD ports unavailable on {node['host']}: {busy}")
+
+
 def validate_optix_devices(simulator, deployment):
     """Check the configured PD groups stay within the leased runtime devices."""
     plan = validate_plan(deployment)
@@ -136,6 +206,6 @@ def validate_optix_devices(simulator, deployment):
                     if identity in actual:
                         raise ValueError("OptiX PD runtime device is assigned more than once")
                     actual.add(identity)
-    if actual != expected:
+    if not actual or not actual <= expected:
         raise ValueError("OptiX PD runtime devices differ from the Tuner lease")
     return actual

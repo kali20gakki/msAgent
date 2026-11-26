@@ -31,7 +31,9 @@ from resolve_e2e_config import main  # noqa: E402
 import pytest
 
 
-def _run_resolve(monkeypatch, tmp_path: Path, kernel_yaml: str, *, orchestration=False, expected_code=0, extra_args=()) -> dict:
+def _run_resolve(
+    monkeypatch, tmp_path: Path, kernel_yaml: str, *, orchestration=False, expected_code=0, extra_args=()
+) -> dict:
     """跑脚本主入口，出 resolved JSON 内容（warnings 字段是断言对象）。"""
     model = tmp_path / "model"
     model.mkdir(exist_ok=True)
@@ -42,7 +44,8 @@ def _run_resolve(monkeypatch, tmp_path: Path, kernel_yaml: str, *, orchestration
     )
     out = tmp_path / "resolved.json"
     monkeypatch.setattr(
-        sys, "argv",
+        sys,
+        "argv",
         ["resolve_e2e_config.py", "--config", str(cfg), "--output", str(out)]
         + (["--orchestration-mode"] if orchestration else []),
     )
@@ -72,6 +75,21 @@ def test_time_budget_cli_override_preserves_fixed_role_caps(monkeypatch, tmp_pat
         "time_budget:\n  total_minutes: 60\n  exact_minutes: {kernel: 50}\n", expected_code=1)
 
 
+def test_optix_options_are_frozen_and_validated(monkeypatch, tmp_path):
+    resolved = _run_resolve(
+        monkeypatch,
+        tmp_path,
+        "optix:\n  search_trials: 6\n  allow_concurrency_search: true\n  forbidden_changes: [tp_degree]\n",
+    )
+    assert resolved["optix"] == {
+        "search_trials": 6,
+        "allow_concurrency_search": True,
+        "forbidden_changes": ["tp_degree"],
+    }
+    _run_resolve(monkeypatch, tmp_path, "optix:\n  search_trials: 0\n", expected_code=1)
+    _run_resolve(monkeypatch, tmp_path, "optix:\n  allow_concurrency_search: maybe\n", expected_code=1)
+
+
 def test_legacy_round_limits_and_conflicts(monkeypatch, tmp_path):
     resolved = _run_resolve(monkeypatch, tmp_path, "", extra_args=["--legacy-round-limits"])
     assert "round_budget" not in resolved
@@ -83,9 +101,11 @@ def test_legacy_round_limits_and_conflicts(monkeypatch, tmp_path):
 def test_smoke_tuning_caliber_lands_in_warnings(monkeypatch, tmp_path):
     """1.95/115 实锤形态（max_rounds: 1 / no_gain_rounds: 1）→ 两条告警进 warnings。
 
-    修前告警只打 stderr：编排器机器派发无人读，冒烟值静默生效到收口。"""
+    修前告警只打 stderr：编排器机器派发无人读，冒烟值静默生效到收口。
+    """
     resolved = _run_resolve(
-        monkeypatch, tmp_path,
+        monkeypatch,
+        tmp_path,
         "kernel:\n  max_rounds: 1\n  no_gain_rounds: 1\n",
     )
     warnings = resolved["warnings"]
@@ -97,14 +117,17 @@ def test_smoke_tuning_caliber_lands_in_warnings(monkeypatch, tmp_path):
 
 def test_production_caliber_warns_nothing_and_idempotent(monkeypatch, tmp_path):
     """正式口径 → warnings 为空清单（键在场，与「旧 resolver 无此字段」可区分）；
-    同进程先跑一次冒烟再跑正式，收集器不累积（main 入口清空的钉子）。"""
+    同进程先跑一次冒烟再跑正式，收集器不累积（main 入口清空的钉子）。
+    """
     smoke = _run_resolve(
-        monkeypatch, tmp_path,
+        monkeypatch,
+        tmp_path,
         "kernel:\n  max_rounds: 1\n  no_gain_rounds: 1\n",
     )
     assert smoke["warnings"], "冒烟形态应有告警（前置）"
     production = _run_resolve(
-        monkeypatch, tmp_path,
+        monkeypatch,
+        tmp_path,
         "kernel:\n  max_rounds: 20\n  no_gain_rounds: 3\n",
     )
     assert production["warnings"] == []
@@ -113,9 +136,9 @@ def test_production_caliber_warns_nothing_and_idempotent(monkeypatch, tmp_path):
 def test_existing_stderr_warns_now_collected(monkeypatch, tmp_path):
     """旧告警（bench/perfiling 族）经 _warn 改造后同样落 warnings——不丢失。"""
     resolved = _run_resolve(
-        monkeypatch, tmp_path,
-        "bench:\n  perf_rounds: 2\n  num_prompts: 32\n"
-        "profiling:\n  window_seconds: 10\n",
+        monkeypatch,
+        tmp_path,
+        "bench:\n  perf_rounds: 2\n  num_prompts: 32\nprofiling:\n  window_seconds: 10\n",
     )
     warnings = resolved["warnings"]
     assert any("bench.perf_rounds=2 < 3" in w for w in warnings), warnings
@@ -124,8 +147,9 @@ def test_existing_stderr_warns_now_collected(monkeypatch, tmp_path):
 
 
 def test_orchestration_does_not_gate_on_role_owned_profiling(monkeypatch, tmp_path):
-    resolved = _run_resolve(monkeypatch, tmp_path,
-        "profiling:\n  window_seconds: 1000\n  loads: []\n", orchestration=True)
+    resolved = _run_resolve(
+        monkeypatch, tmp_path, "profiling:\n  window_seconds: 1000\n  loads: []\n", orchestration=True
+    )
     assert resolved["serve_command"]
     assert resolved["profiling"]["window_seconds"] == 1000
     assert not any("profiling" in w for w in resolved["warnings"])
@@ -151,9 +175,7 @@ def test_defaults_are_production_caliber(monkeypatch, tmp_path):
 
 def test_baseline_max_age_explicit_value_passes_through(monkeypatch, tmp_path):
     """显式正数原样透传并过校验——年龄门缺省关、要开门靠配置（11-07 候裁③）。"""
-    resolved = _run_resolve(
-        monkeypatch, tmp_path, "kernel:\n  baseline_max_age_hours: 24\n"
-    )
+    resolved = _run_resolve(monkeypatch, tmp_path, "kernel:\n  baseline_max_age_hours: 24\n")
     assert resolved["kernel"]["baseline_max_age_hours"] == 24
     assert resolved["warnings"] == []
 
@@ -165,7 +187,8 @@ def test_explicit_null_max_rounds_passes_validation(monkeypatch, tmp_path):
     stop_condition_eval 的 null=不限制同口径。
     """
     resolved = _run_resolve(
-        monkeypatch, tmp_path,
+        monkeypatch,
+        tmp_path,
         "kernel:\n  max_rounds: null\n  no_gain_rounds: 2\n",
     )
     assert resolved["kernel"]["max_rounds"] is None
@@ -173,9 +196,12 @@ def test_explicit_null_max_rounds_passes_validation(monkeypatch, tmp_path):
 
 
 def test_kernel_config_values_survive_resolution(monkeypatch, tmp_path):
-    resolved = _run_resolve(monkeypatch, tmp_path,
+    resolved = _run_resolve(
+        monkeypatch,
+        tmp_path,
         "kernel:\n  max_rounds: 5\n  goal_throughput_pct: 10\n"
-        "  no_gain_rounds: 4\n  no_gain_pct: 0\n  cann_auto_clone: false\n")
+        "  no_gain_rounds: 4\n  no_gain_pct: 0\n  cann_auto_clone: false\n",
+    )
     assert "tuning" not in resolved
     assert resolved["kernel"]["max_rounds"] == 5
     assert resolved["kernel"]["goal_throughput_pct"] == 10
@@ -194,9 +220,16 @@ def test_conflicting_sections_fail(monkeypatch, tmp_path):
     _run_resolve(monkeypatch, tmp_path, "kernel: {}\ntuning: {}\n", expected_code=1)
 
 
-@pytest.mark.parametrize("options", ["max_rounds: true", "no_gain_rounds: 1.5",
-                                   "no_gain_pct: .nan", "goal_throughput_pct: -1",
-                                   "cann_auto_clone: 'false'"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        "max_rounds: true",
+        "no_gain_rounds: 1.5",
+        "no_gain_pct: .nan",
+        "goal_throughput_pct: -1",
+        "cann_auto_clone: 'false'",
+    ],
+)
 def test_invalid_kernel_options_fail(monkeypatch, tmp_path, options):
     with pytest.raises(SystemExit):
         _run_resolve(monkeypatch, tmp_path, f"kernel:\n  {options}\n")
