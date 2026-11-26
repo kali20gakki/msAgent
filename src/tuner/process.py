@@ -5,8 +5,10 @@
 立刻返回，进度经控制态（``tuner status``）与 run 目录日志可查，续跑同样 spawn
 ``resume``。唯一调用方曾是 facade 工具 ``tuner_run``（起 run 一律 detached，
 不把 agent 会话挂死在小时级循环上），facade 随 SB1-5 退役后 ``spawn_detached``
-现役无调用方——候未来 CLI ``--detach`` 形态收编；本模块的活面是探活、暂停
-请求与停机闸（CLI pause/stop 与协调器在用）。
+被 CLI ``--detach`` 收编；本模块的活面是探活、暂停请求、停机闸（CLI
+pause/stop 与协调器在用）与驱动席位（单驱动守卫：前台路径自登记
+``register_driver``＋豁免自己的探活 ``another_driver_alive``，121 双驱动
+定谳的修复面——run.pid 此前只有 detach 父侧落，前台×前台互相不可见）。
 
 **子进程自举**：``python -m tuner.bootstrap.app``——用当前解释器跑
 同一个 CLI 入口（模块带 ``__main__`` 守卫），不依赖 PATH 上的 console
@@ -49,16 +51,23 @@ PROC_FILE_NAME = "run.proc.json"
 # 协作式暂停的请求文件（CLI 写、协调器在 tick 边界消费）：平台中立、跨进程，
 # 不依赖信号能否送达 detached 进程。json 含 pid——请求归属于写它时的持有进程
 PAUSE_REQUEST_NAME = "state/pause.request"
+# 驱动席位锁文件（前台路径持有，OS 文件锁随进程消亡自动释放）：run.pid 的
+# 探活是咨询面（覆盖写有竞窗），锁才是互斥本体——两进程同时到场，后到者
+# 拿锁即拒，先到者的 pid 账有没有写都不影响裁决
+DRIVER_LOCK_NAME = "run.driver.lock"
 
 __all__ = [
     "CLI_MODULE",
     "SpawnInfo",
+    "DRIVER_LOCK_NAME",
     "PID_FILE_NAME",
     "PROC_FILE_NAME",
     "RUN_LOG_NAME",
     "PAUSE_REQUEST_NAME",
+    "another_driver_alive",
     "read_pid",
     "read_spawn_info",
+    "register_driver",
     "request_pause",
     "run_process_alive",
     "spawn_detached",
@@ -184,6 +193,45 @@ def run_process_alive(run_dir: Path) -> bool:
     """
     pid = read_pid(run_dir)
     return pid is not None and _pid_alive(pid)
+
+
+def another_driver_alive(run_dir: Path) -> int | None:
+    """是否有**别的**活进程在驱动本 run（单驱动守卫的咨询面）。
+
+    出：别的活驱动 pid；无（没登记／登记的是自己／登记的已死）为 None。
+    豁免自己是硬需求：detach 两段式的子进程回前台路径时，run.pid 已被
+    父侧写成它自己的 pid——不豁免会自拒（守护自己的门）。
+    """
+    pid = read_pid(run_dir)
+    if pid is None or pid == os.getpid():
+        return None
+    return pid if _pid_alive(pid) else None
+
+
+def register_driver(run_dir: Path) -> None:
+    """把当前进程登记为 run 驱动（run.pid＋run.proc.json，覆盖写）。
+
+    前台路径此前不落 pid 账（只有 ``--detach`` 父侧落）——两次前台 resume
+    互相看不见，探活守卫对"前台×前台"双驱动全盲（121 定谳：第二发 resume
+    直进循环，双写同一控制态）。登记后 stop/status/后继 resume 都看得见
+    前台驱动。账面与 ``spawn_detached`` 同形（pid 文件每次覆盖写，历史在
+    事件流与日志里）；进程退出不回收（死 pid 对探活自然失效）。
+    """
+    (run_dir / PID_FILE_NAME).write_text(f"{os.getpid()}\n", encoding="utf-8")
+    (run_dir / PROC_FILE_NAME).write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "argv": list(sys.argv),
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "log": str(RUN_LOG_NAME),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
 
 def request_pause(run_dir: Path, pid: int) -> Path:

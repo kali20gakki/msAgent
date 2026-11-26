@@ -588,21 +588,42 @@ def _is_kernel_entry(slot, argv):
 
 
 def spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
+    """发车闸（工作区互斥）：同一工作区并发发车互斥＋判活守卫，全槽位生效。
+
+    121 刀 2d：互斥此前只给 kernel 入口（``_is_kernel_entry`` 分流），
+    hyperparam/optix 走裸 :func:`_spawn`——双驱动下同一工作区的两个发车
+    交错覆写 spawn.json（提交窗口重叠），collect 据此收账必然错位。锁按
+    slot＋轮键控（kernel 沿用 ``.kernel-spawn.lock`` 语义不变；域槽用
+    工作区自己的 ``.domain-spawn.lock``），判活守卫同步推广：重复发车
+    不得抹掉活 child 的 pid／REAP 标记（kernel 维持 exit-protocol 条件，
+    域槽只认活 pid——无协议标记可依）。双驱动即便绕过上层守卫并发到场，
+    后到者也在锁上被拒（KernelBusy＝failed 留痕）。
+    """
     params = context.task.params
     brief = params.get("brief")
     slot = params.get("slot") or (brief.get("domain") if isinstance(brief, dict) else None)
-    if not _is_kernel_entry(slot, params.get("invocation")):
+    if not slot:
+        # 无槽位＝装配面坏任务——直走 _spawn 吃它的契约拒，不替它造
+        # domains/<None>/ 的伪工作区
         return _spawn(context, deps)
+    is_kernel = slot == pm.KERNEL_SLOT_KEY
 
     from domain_agents.kernel.lifecycle import KernelBusy, exclusive_lock
 
-    workspace = kernel_round_dir(Path(deps.run_dir), int(params.get("macro_cycle", 0)),
-                                 int(params.get("round_no", 0)))
+    workspace = (
+        kernel_round_dir(Path(deps.run_dir), int(params.get("macro_cycle", 0)),
+                         int(params.get("round_no", 0)))
+        if is_kernel
+        else domain_round_dir(Path(deps.run_dir), str(slot),
+                              int(params.get("macro_cycle", 0)),
+                              int(params.get("round_no", 0)))
+    )
     try:
-        with exclusive_lock(workspace / ".kernel-spawn.lock"):
+        with exclusive_lock(workspace / (".kernel-spawn.lock" if is_kernel else ".domain-spawn.lock")):
             previous = read_spawn_record(workspace) or {}
             pid = previous.get("pid")
-            if previous.get("kernel_exit_protocol") == 1 and isinstance(pid, int) and _pid_alive(pid):
+            guarded = previous.get("kernel_exit_protocol") == 1 if is_kernel else True
+            if guarded and isinstance(pid, int) and _pid_alive(pid):
                 # Before the first result exists a duplicate spawn could already
                 # erase the live child's PID and its unique REAP mark.
                 return succeeded(metrics={"still_running": True, "pid": pid})
@@ -863,7 +884,21 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
                         return failed(f"目标 {key} 的 OptiX 授权端口不可用：{unavailable}", ERROR_ENVIRONMENT)
                 verdict = busy_cards_from_smi(probe["npu_smi"], node["runtime_device_ids"])
                 if any(value is True for value in verdict.values()):
-                    return failed(f"目标 {key} 的授予卡仍忙：{verdict}", "gpus_busy_at_handoff")
+                    # metrics 与 elif grant_cards 分支同款（121 刀 3）：
+                    # _spawn_outcome_of 只认 metrics——不带则 busy 形态落进
+                    # 普通失败重派、3×3s 连撞 L4 熔断，机器层设计好的
+                    # SPAWN_BUSY_REFUSED→BLOCKED（可解除）从不触发
+                    return failed(
+                        f"目标 {key} 的授予卡仍忙：{verdict}",
+                        "gpus_busy_at_handoff",
+                        metrics={
+                            "gpus_busy_at_handoff": [
+                                card for card, is_busy in verdict.items() if is_busy
+                            ],
+                            "hbm_verdict": {str(k): v for k, v in verdict.items()},
+                            "target": str(key),
+                        },
+                    )
         except (OSError, ValueError) as exc:
             return failed(f"多目标让渡复核失败：{exc}", ERROR_ENVIRONMENT)
     elif grant_cards:
@@ -1029,7 +1064,16 @@ def _rel(deps: ExecutorDeps, path: Path) -> str:
         return str(path)
 
 
-def _cleanup_model_services(brief, run_dir):
+def _stop_domain_services(brief, run_dir) -> dict | None:
+    """停本工作区自建部署的远端服务（kernel/hyperparam 面），回执制、不裁决。
+
+    出：该域不起远端服务（非 kernel/hyperparam）为 None；停毕
+    ``{"stopped": True}``；失败 ``{"stopped": False, "error": ...}``。
+    裁决权在调用方：交卷/无卷退出路径（:func:`_cleanup_model_services`）
+    失败即 failed；kernel supervised 失败出口（121 刀 1a）失败**只附回执
+    进 metrics**——清理失败不许吞掉 kernel 失败本体（那个失败才是判定
+    面要消费的事实），fail-soft 纪律与 collect 其余路径一致。
+    """
     if brief.get("domain") not in {"kernel", "hyperparam"}:
         return None
     from domain_agents.common.model_service.manager import cleanup_workspace
@@ -1042,7 +1086,17 @@ def _cleanup_model_services(brief, run_dir):
 
             require_native_pd_cleanup(workspace)
     except (OSError, ValueError) as exc:
-        return failed(f"{brief['domain']} 多目标服务未全部确认停止：{exc}", ERROR_ENVIRONMENT)
+        return {"stopped": False, "error": str(exc)}
+    return {"stopped": True}
+
+
+def _cleanup_model_services(brief, run_dir):
+    receipt = _stop_domain_services(brief, run_dir)
+    if receipt is not None and not receipt.get("stopped"):
+        return failed(
+            f"{brief['domain']} 多目标服务未全部确认停止：{receipt.get('error')}",
+            ERROR_ENVIRONMENT,
+        )
     return None
 
 
@@ -1424,6 +1478,11 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
                 spawn_attempt=spawn_attempt,
                 error_class=error_class,
             )
+            # 121 刀 1a：agent 被杀/崩恰走本出口——它起的远端部署不随进程
+            # 死（本地 reap 够不着 ssh/docker 面），重派即 gpus_busy 连撞。
+            # 此前本出口是 collect 三路里唯一没挂清理的；回执制 fail-soft：
+            # 清理失败不吞 kernel 失败本体，只把回执附进 metrics 供判读。
+            cleanup_receipt = _stop_domain_services(brief, deps.run_dir)
             return failed(
                 kernel_failure_text(
                     report,
@@ -1435,6 +1494,7 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
                 metrics={"kernel_exit": report, "exit_without_result": not result_path.is_file(),
                          "pid": pid, "reaped_pids": reap_by_mark(str(record["reap_mark"])),
                          "stdout_tail": _tail(Path(str(record["stdout_log"]))), "stderr_tail": stderr_tail,
+                         **({"service_cleanup": cleanup_receipt} if cleanup_receipt is not None else {}),
                          **({"stopped_by_human": stopped_by} if stopped_by else {}),
                          **({"human_required": human_required} if human_required else {})},
             )

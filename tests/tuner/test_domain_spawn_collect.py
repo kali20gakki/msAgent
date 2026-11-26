@@ -1152,3 +1152,227 @@ def test_spawn_rejects_a_redirected_workspace_for_the_same_allocation(tmp_path, 
     assert rejected.status == "failed"
     assert rejected.error_class == "contract_violation"
     assert "different frozen invocation" in rejected.error
+
+
+# ------------------------------------------------- 121 刀 1a/2d/3
+
+
+def _kernel_collect_facts(run_dir: Path, *, registry_content: str | None = None) -> Path:
+    """手铺 kernel 收账的盘上事实（supervised 失败出口用）。
+
+    brief/spawn.json 按最小契约面手写（collect 只消费这几键）；退出报告由
+    用例注入 `_kernel_exit`，registry_content 控制 `_stop_domain_services`
+    的回执方向（None＝不落注册表、其他＝照写）。
+    """
+    workspace = run_dir / "kernel" / "c0-r1"
+    workspace.mkdir(parents=True, exist_ok=True)
+    brief = {
+        "domain": "kernel",
+        "process": {
+            "workspace_dir": str(workspace),
+            "result_path": str(workspace / "result.json"),
+        },
+    }
+    (workspace / "handoff_brief.json").write_text(
+        json.dumps(brief, ensure_ascii=False), encoding="utf-8"
+    )
+    record = {
+        "pid": 4242,
+        "reap_mark": "k-mark",
+        "slot": "kernel",
+        "kernel_exit_protocol": 1,
+        "started_epoch": time.time(),
+        "deadline_epoch": time.time() + 600,
+        "result_path": str(workspace / "result.json"),
+        "stdout_log": str(workspace / "spawn.stdout.log"),
+        "stderr_log": str(workspace / "spawn.stderr.log"),
+    }
+    (workspace / "spawn.json").write_text(
+        json.dumps(record, ensure_ascii=False), encoding="utf-8"
+    )
+    (workspace / "spawn.stdout.log").write_text("out-tail", encoding="utf-8")
+    (workspace / "spawn.stderr.log").write_text("err-tail", encoding="utf-8")
+    if registry_content is not None:
+        registry = workspace / "evidence" / "model-service"
+        registry.mkdir(parents=True, exist_ok=True)
+        (registry / "service.json").write_text(registry_content, encoding="utf-8")
+    return workspace
+
+
+def _kernel_failed_exit_report() -> dict[str, Any]:
+    return {
+        "state": "failed",
+        "reason": "signal",
+        "message": "kernel agent killed by SIGTERM",
+        "pid": 4242,
+        "attempt_id": "k-mark",
+    }
+
+
+def _collect_kernel_exit_case(deps, run_dir, *, monkeypatch):
+    """kernel supervised 失败出口的测试面：判活注入死、退出报告注入 failed。"""
+    monkeypatch.setattr(domain_exec, "_pid_alive", lambda pid: False)
+    monkeypatch.setattr(domain_exec, "reap_by_mark", lambda mark: [])
+    monkeypatch.setattr(
+        domain_exec,
+        "_kernel_exit",
+        lambda record, brief_path, deps_: _kernel_failed_exit_report(),
+    )
+    params: dict[str, Any] = {
+        "slot": "kernel",
+        "macro_cycle": 0,
+        "round_no": 1,
+        "max_wait_s": 0.0,
+    }
+    return domain_exec.collect(_ctx("k1", "domain.collect", params, run_dir), deps)
+
+
+def test_collect_kernel_supervised_failure_cleans_model_services(tmp_path, monkeypatch):
+    """121 刀 1a：kernel supervised 失败出口（agent 被杀/崩走的那条）补服务
+    清理——回执 service_cleanup 进 metrics；这是此前 collect 三路里唯一
+    没挂清理的（重派即 gpus_busy 连撞的机制面）。"""
+    deps, run_dir = _deps(tmp_path)
+    workspace = _kernel_collect_facts(
+        run_dir, registry_content=json.dumps({"state": "stopped"})
+    )
+    result = _collect_kernel_exit_case(deps, run_dir, monkeypatch=monkeypatch)
+    assert result.status == "failed"
+    assert result.metrics["kernel_exit"]["reason"] == "signal"
+    assert result.metrics["service_cleanup"] == {"stopped": True}
+    # 清理的对象就是该工作区自己的注册表（evidence/model-service）
+    assert (workspace / "evidence" / "model-service" / "service.json").is_file()
+
+
+def test_collect_kernel_supervised_failure_survives_cleanup_error(tmp_path, monkeypatch):
+    """fail-soft 双向对照：清理失败（注册表烂账读炸）不吞 kernel 失败本体
+    ——kernel_exit 指标面与成功方向一致，回执带错误留痕。"""
+    deps, run_dir = _deps(tmp_path)
+    _kernel_collect_facts(run_dir, registry_content='{"state": "run')
+    result = _collect_kernel_exit_case(deps, run_dir, monkeypatch=monkeypatch)
+    assert result.status == "failed"
+    assert result.metrics["kernel_exit"]["reason"] == "signal"
+    assert result.metrics["service_cleanup"]["stopped"] is False
+    assert result.metrics["service_cleanup"]["error"]
+
+
+def test_spawn_duplicate_with_live_pid_returns_still_running_for_domain_slot(
+    tmp_path, monkeypatch
+):
+    """121 刀 2d：域槽判活守卫（此前只给 kernel）——重复发车不抹活 child 的
+    pid/REAP 记账，fast-path 交 still_running；双向对照——死 pid 不挡重发
+    （崩溃重试照常真发车）。"""
+    launch = _FakeLaunch(pid=246810)
+    monkeypatch.setattr(domain_exec, "_launch", launch)
+    deps, run_dir = _deps(tmp_path)
+    brief = build_domain_brief(_sources(run_dir))
+    params = _spawn_params(brief)
+
+    first = domain_exec.spawn(_ctx("t1", "domain.spawn", params, run_dir), deps)
+    assert first.ok, first.error
+    assert len(launch.calls) == 1
+
+    monkeypatch.setattr(domain_exec, "_pid_alive", lambda pid: True)
+    duplicate = domain_exec.spawn(_ctx("t2", "domain.spawn", params, run_dir), deps)
+    assert duplicate.ok
+    assert duplicate.metrics["still_running"] is True
+    assert duplicate.metrics["pid"] == 246810
+    assert len(launch.calls) == 1  # 没有第二次真发车
+
+    monkeypatch.setattr(domain_exec, "_pid_alive", lambda pid: False)
+    retry = domain_exec.spawn(_ctx("t3", "domain.spawn", params, run_dir), deps)
+    assert retry.ok, retry.error
+    assert len(launch.calls) == 2  # 死 pid＝崩溃重试形态，照常发车
+
+
+def test_spawn_refuses_while_workspace_lock_held(tmp_path, monkeypatch):
+    """121 刀 2d 的互斥面：域工作区锁被占（他方正在同一工作区发车）＝
+    failed 留痕、不动盘面——双驱动即便绕过上层守卫并发到场，后到者也被
+    拦在锁上。"""
+    from domain_agents.kernel.lifecycle import exclusive_lock
+
+    launch = _FakeLaunch()
+    monkeypatch.setattr(domain_exec, "_launch", launch)
+    deps, run_dir = _deps(tmp_path)
+    brief = build_domain_brief(_sources(run_dir))
+    params = _spawn_params(brief)
+    workspace = run_dir / "domains" / "serving" / "c0-r3"
+    workspace.mkdir(parents=True, exist_ok=True)
+
+    with exclusive_lock(workspace / ".domain-spawn.lock"):
+        result = domain_exec.spawn(_ctx("t1", "domain.spawn", params, run_dir), deps)
+    assert result.status == "failed"
+    assert launch.calls == []  # 没碰盘面、没起进程
+
+
+def _recipe_with_multi_target_deployment(run_dir: Path) -> None:
+    """让 brief.recipe_ref 指向一个带 deployment 的 recipe（多目标探针分支
+    的进入条件）。"""
+    run_dir.joinpath("baseline").mkdir(parents=True, exist_ok=True)
+    run_dir.joinpath("baseline", "resolved.json").write_text(
+        json.dumps(
+            {
+                "deployment": {
+                    "mechanism": "pd_disaggregated",
+                    "nodes": [
+                        {"id": "prefill", "host": "npu-a", "cards": [4, 5],
+                         "runtime_device_ids": [4, 5], "ports": [8001], "workspace": "/ws"},
+                        {"id": "decode", "host": "npu-b", "cards": [6, 7],
+                         "runtime_device_ids": [6, 7], "ports": [8002], "workspace": "/ws"},
+                    ],
+                    "services": [],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+class _BusyProbeManager:
+    """DeploymentManager 的探针替身：prefill 首卡忙（SMI_TEXT 形）、decode
+    全闲——不动远端、按 node 键回探针报告。"""
+
+    def __init__(self, directory):
+        self.directory = directory
+
+    def probe(self, plan):
+        nodes = {}
+        by_id = {n["id"]: n for n in plan["nodes"]}
+        for key, node in by_id.items():
+            busy_text = SMI_TEXT if key == "prefill" else SMI_TEXT_FREE
+            nodes[key] = {"npu_smi": busy_text, "ports": {str(p): True for p in node["ports"]}}
+        return {"deployment": plan, "nodes": nodes}
+
+
+def test_spawn_multinode_busy_probe_carries_metrics(tmp_path, monkeypatch):
+    """121 刀 3：多目标部署探针的卡忙出口带 gpus_busy_at_handoff metrics
+    （忙卡点名＋per-node verdict＋目标名）——_spawn_outcome_of 只认
+    metrics，此前 busy 形态落普通失败重派三连撞熔断，机器层的
+    SPAWN_BUSY_REFUSED→BLOCKED（可解除）从不触发。"""
+    monkeypatch.setattr(
+        "domain_agents.common.model_service.DeploymentManager", _BusyProbeManager
+    )
+    launch = _FakeLaunch()
+    monkeypatch.setattr(domain_exec, "_launch", launch)
+    deps, run_dir = _deps(tmp_path)
+    _recipe_with_multi_target_deployment(run_dir)
+    brief = build_domain_brief(_sources(run_dir))
+    params = _spawn_params(brief)
+
+    result = domain_exec.spawn(_ctx("t1", "domain.spawn", params, run_dir), deps)
+    assert result.status == "failed"
+    assert result.error_class == "gpus_busy_at_handoff"
+    assert result.metrics["gpus_busy_at_handoff"] == [4]
+    assert result.metrics["target"] == "prefill"
+    assert result.metrics["hbm_verdict"]["4"] is True
+    assert launch.calls == []
+
+    # 分型面：机器层据此走 busy→BLOCKED（可解除），不再走熔断
+    from tuner.phases.domain_machine import _spawn_outcome_of
+
+    row = {
+        "kind": "domain.spawn",
+        "state": "failed",
+        "params": {},
+        "metrics": dict(result.metrics),
+    }
+    assert _spawn_outcome_of(row) == "busy"

@@ -403,34 +403,43 @@ def _run(args: argparse.Namespace) -> int:
 
     if args.agent_max_turns is not None:
         params["agent_max_turns"] = args.agent_max_turns
-    coordinator = Coordinator(run_dir, run_dir.name, params=params)
+    # 驱动席位（刀 2.1 的 run 同款核查）：空目录门不是原子的，两个并发
+    # `tuner run` 同路径可同时过门；席位锁仲裁后到者。新目录 run.pid 尚
+    # 不存在，探活守卫在这里帮不上忙——锁互斥是唯一可靠的裁决面。
+    seat = _acquire_driver_seat(run_dir)
+    if seat is None:
+        return 1
     try:
-        if args.dry_run:
-            return _dry_run(coordinator)
-        if not getattr(args, "as_json", False):
-            console.print(f"run 目录：{run_dir}")
-            budget_text = (
-                f"{args.budget_minutes:g} 分钟"
+        coordinator = Coordinator(run_dir, run_dir.name, params=params)
+        try:
+            if args.dry_run:
+                return _dry_run(coordinator)
+            if not getattr(args, "as_json", False):
+                console.print(f"run 目录：{run_dir}")
+                budget_text = (
+                    f"{args.budget_minutes:g} 分钟"
+                    if args.budget_minutes is not None
+                    else "不设"
+                )
+                console.print(f"意图：{args.mode}，目标 +{args.goal}%，预算 {budget_text}")
+            # 缺省不设预算；配置后由 coordinator 按原任务创建时间计算预算，
+            # 用于分配与后续发车。到限不取消正在执行的角色。
+            deadline = (
+                time.monotonic() + args.budget_minutes * 60
                 if args.budget_minutes is not None
-                else "不设"
+                else None
             )
-            console.print(f"意图：{args.mode}，目标 +{args.goal}%，预算 {budget_text}")
-        # 缺省不设预算；配置后由 coordinator 按原任务创建时间计算预算，
-        # 用于分配与后续发车。到限不取消正在执行的角色。
-        deadline = (
-            time.monotonic() + args.budget_minutes * 60
-            if args.budget_minutes is not None
-            else None
-        )
-        outcome = coordinator.run(max_ticks=args.max_ticks, deadline=deadline)
-        if getattr(args, "as_json", False):
-            print(json.dumps(_outcome_payload(outcome, run_dir), ensure_ascii=False))
-        else:
-            _report_outcome(outcome, run_dir)
-        # paused 与 closed/handoff 同组：它是预期操作的结果，不是失败
-        return 0 if outcome.stop_reason in ("closed", "handoff", "paused") else 1
+            outcome = coordinator.run(max_ticks=args.max_ticks, deadline=deadline)
+            if getattr(args, "as_json", False):
+                print(json.dumps(_outcome_payload(outcome, run_dir), ensure_ascii=False))
+            else:
+                _report_outcome(outcome, run_dir)
+            # paused 与 closed/handoff 同组：它是预期操作的结果，不是失败
+            return 0 if outcome.stop_reason in ("closed", "handoff", "paused") else 1
+        finally:
+            coordinator.close()
     finally:
-        coordinator.close()
+        seat.__exit__(None, None, None)
 
 
 def _build_params(args: argparse.Namespace) -> dict[str, Any]:
@@ -643,6 +652,41 @@ def _detach(args: argparse.Namespace, run_dir: Path, child_argv: list[str]) -> i
     console.print(f"看进度：python src/run.py tuner status {run_dir}")
     console.print(f"看事件：python src/run.py tuner events {run_dir} --since <last_seq>")
     return 0
+
+
+def _acquire_driver_seat(run_dir: Path):
+    """拿驱动席位（单驱动铁律，121 双驱动定谳的修复本体）。出：已进入的
+    锁上下文（驱动结束后调 ``__exit__`` 释放）；席位被占时打印拒文并返回
+    None（调用方即退）。
+
+    两件套缺一不可：
+
+    * **锁是互斥本体**——``run.driver.lock`` 非阻塞 OS 文件锁，进程消亡
+      （含 SIGKILL）自动释放；探活守卫是咨询面（run.pid 覆盖写有竞窗、
+      死进程可能没登记），两进程同时到场时后到者拿锁即拒，裁决不依赖
+      账有没有写对。
+    * **登记是可见面**——前台路径此前不落 run.pid（只有 detach 父侧落），
+      ``stop``/``status``/后继 resume 对前台驱动全盲。锁内登记避免两个
+      到场者交错写 pid 账。
+    """
+    from domain_agents.kernel.lifecycle import KernelBusy, exclusive_lock
+
+    try:
+        seat = exclusive_lock(run_dir / process.DRIVER_LOCK_NAME)
+        seat.__enter__()
+    except KernelBusy:
+        console.print_error(
+            f"驱动锁被占（{process.DRIVER_LOCK_NAME}）——已有进程在驱动此 run，"
+            "先 stop 或等其结束再继续"
+        )
+        return None
+    try:
+        process.register_driver(run_dir)
+    except OSError as exc:
+        seat.__exit__(None, None, None)
+        console.print_error(f"驱动登记失败（{exc}）——无法续跑")
+        return None
+    return seat
 
 
 def _outcome_payload(outcome: RunOutcome, run_dir: Path) -> dict[str, Any]:
@@ -1154,7 +1198,8 @@ def _follow(args: argparse.Namespace) -> int:
     两种模式：``--observe-only``＝纯观察既有 run（Ctrl-C 只退观察、不碰 run）；
     缺省＝自起模式——经 ``python src/run.py`` 同解释器拉起 ``tuner run`` 子进程
     （前台形态），Ctrl-C 转发 SIGTERM 给子进程（run 走停泊语义——前台形态
-    不落 run.pid、stop 动词够不着，信号转发是唯一干净收尾）。
+    不落 run.pid、stop 动词够不着，信号转发是唯一干净收尾；前台驱动
+    现在自登记 run.pid 后，stop 也能直达——Ctrl-C 转发仍是缺省收尾）。
 
     渲染面细节见 ``monitor_render.py``；解析层（事件尾随/产物探测）见
     ``monitor.py``——本函数只做进程生命周期与刷新循环。
@@ -1367,17 +1412,21 @@ def _resume(args: argparse.Namespace) -> int:
         console.print_error(f"{run_dir} 下没有 run 记录，无法恢复")
         store.close()
         return 1
-    # detach：起跑前探活——活进程在场即拒（两个驱动写同一控制态＝双派发
-    # 风险）；探活过后转投子进程，父侧即返回。子进程跑现行前台路径零改
+    # 单驱动守卫（121 双驱动定谳）：探活提到 detach 分支之外——前台路径
+    # 此前无守卫，人工连发两次 resume 即两个脊柱驱动同一 run（双派发、
+    # 在途误判、双收口）。按 run.pid 探活且豁免自己：detach 两段式的
+    # 子进程回前台路径时，run.pid 已是它自己的 pid，不豁免会自拒。
+    other = process.another_driver_alive(run_dir)
+    if other is not None:
+        reason = run.get("stop_reason") or "无停止记录"
+        console.print_error(
+            f"活进程在场（{other}；停止原因栏：{reason}）。"
+            "双驱动写同一控制态有双派发风险——先 stop 或等其结束再 resume"
+        )
+        store.close()
+        return 1
+    # detach：探活过后转投子进程，父侧即返回；子进程回前台路径拿驱动锁
     if args.detach:
-        if process.run_process_alive(run_dir):
-            reason = run.get("stop_reason") or "无停止记录"
-            console.print_error(
-                f"活进程在场（{process.read_pid(run_dir)}；停止原因栏：{reason}）。"
-                "双驱动写同一控制态有双派发风险——先 stop 或等其结束再 resume --detach"
-            )
-            store.close()
-            return 1
         store.close()
         return _detach(args, run_dir, _resume_child_argv(args, run_dir))
     params = _params_from_run(run)
@@ -1387,6 +1436,25 @@ def _resume(args: argparse.Namespace) -> int:
     # 老目录补装/内容刷新（幂等）：run 目录里的人面会话要能 /tuner
     sc.materialize_monitor_skill(run_dir)
 
+    # 驱动席位：锁互斥＋自登记（见 _acquire_driver_seat docstring）。探活
+    # 守卫是给好人话的咨询面，这里才是裁决——即便绕守卫并发到场（测试注
+    # 入形态），后到者也在锁上被拒，单驱动不变。
+    seat = _acquire_driver_seat(run_dir)
+    if seat is None:
+        return 1
+    try:
+        return _resume_drive(args, run, run_dir, params)
+    finally:
+        seat.__exit__(None, None, None)
+
+
+def _resume_drive(
+    args: argparse.Namespace,
+    run: dict[str, Any],
+    run_dir: Path,
+    params: dict[str, Any],
+) -> int:
+    """前台驱动循环（席位已持有；_resume 的循环段，锁由调用方释放）。"""
     coordinator = Coordinator(run_dir, run["run_id"], params=params)
     try:
         if args.accept_artifact:

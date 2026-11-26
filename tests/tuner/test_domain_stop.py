@@ -589,3 +589,197 @@ def test_domain_freeze_disk_fallback_for_reconciled_rows(tmp_path):
         assert "death_stopped_by_human" not in inputs
     finally:
         coordinator.close()
+
+
+# ---------------------------------------------------------------- 121 刀 1/4a
+
+
+def _write_service_registry(workspace: Path, content: str | None = None) -> None:
+    """工作区落一个最小远端服务注册表（cleanup_workspace/stop_workspace_services
+    的消费面）。content 缺省＝已停形态；给烂 JSON＝停服失败形态。"""
+    registry = workspace / "evidence" / "model-service"
+    registry.mkdir(parents=True, exist_ok=True)
+    (registry / "service.json").write_text(
+        content if content is not None else json.dumps({"state": "stopped"}),
+        encoding="utf-8",
+    )
+
+
+def test_stop_domain_attempts_stops_workspace_services(tmp_path):
+    """121 刀 1b：收队梯在进程收割后同趟停工作区注册表里的远端服务，回执
+    进报告 services 键；双向对照——无注册表的工作区不产回执（空账面不进
+    报告，报告保持只记动手面）。"""
+    run_dir = tmp_path / "tuner-demo"
+    short = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    short.wait(timeout=10)
+    with_reg = run_dir / "domains" / "serving" / "c0-r1"
+    _write_spawn_record(with_reg, short.pid, "svc-mark", started_epoch=time.time())
+    _write_service_registry(with_reg)
+    bare = run_dir / "domains" / "quant" / "c0-r2"
+    _write_spawn_record(bare, short.pid, "bare-mark", started_epoch=time.time())
+
+    reports = stop_domain_attempts(run_dir, source="单测")
+    by_slot = {r["slot"]: r for r in reports}
+    assert by_slot["serving"]["services"] == {"stopped": True}
+    assert "services" not in by_slot["quant"]
+
+
+def test_stop_domain_attempts_reports_service_stop_failure(tmp_path):
+    """fail-soft 方向：注册表坏（停服读账炸）＝回执 stopped False 带错误，
+    收队梯本体不受影响（进程账照收、报告照落）。"""
+    run_dir = tmp_path / "tuner-demo"
+    short = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    short.wait(timeout=10)
+    workspace = run_dir / "domains" / "serving" / "c0-r1"
+    _write_spawn_record(workspace, short.pid, "bad-reg-mark", started_epoch=time.time())
+    _write_service_registry(workspace, content='{"state": "run')
+
+    reports = stop_domain_attempts(run_dir, source="单测")
+    assert reports[0]["state"] == "already_dead"
+    assert reports[0]["services"]["stopped"] is False
+    assert reports[0]["services"]["error"]
+
+
+def test_stop_kernel_attempts_services_only_entry(tmp_path):
+    """kernel 面：exit-report 缺席（Windows 无 spawn 账＝_stop_orphans 的
+    非 Linux 分支返回 None）但服务注册表在场——服务面照收，回执单独成条
+    （121 刀 1b：kernel 工作区的部署回执同样要收）。"""
+    from tuner.kernel_stop import stop_kernel_attempts
+
+    run_dir = tmp_path / "tuner-demo"
+    workspace = run_dir / "kernel" / "c0-r1"
+    workspace.mkdir(parents=True)
+    _write_service_registry(workspace)
+
+    reports = stop_kernel_attempts(run_dir, source="单测")
+    assert reports == [
+        {
+            "slot": "kernel",
+            "source": "单测",
+            "workspace": str(workspace),
+            "services": {"stopped": True},
+        }
+    ]
+
+
+def test_closed_run_sweeps_domain_workspaces(tmp_path):
+    """121 刀 1c：closed 收口在 _release_service 之外追加全域扫荡
+    （source=run_closed），children_swept 报告带服务回执；双向对照——
+    blocked 停泊不清场（resume 接管在飞子进程的不变式）。"""
+    run_dir = tmp_path / "tuner-demo"
+    workspace = run_dir / "domains" / "serving" / "c0-r1"
+    short = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    short.wait(timeout=10)
+    _write_spawn_record(workspace, short.pid, "closed-mark", started_epoch=time.time())
+    _write_service_registry(workspace)
+
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator._record_stop("closed", "单测收口")  # noqa: SLF001
+        events = coordinator.store.events()
+        swept = [e for e in events if e["type"] == "children_swept"]
+        assert swept and swept[-1]["payload"]["source"] == "run_closed"
+        assert swept[-1]["payload"]["reports"][0]["services"] == {"stopped": True}
+        # 停泊对照：blocked 不产生新的扫荡事件（seq 面比对——events() 每次
+        # 返回新构造的 dict，同一性断言在此不成立）
+        swept_seqs = [e["seq"] for e in coordinator.store.events() if e["type"] == "children_swept"]
+        coordinator._record_stop("blocked", "单测停泊")  # noqa: SLF001
+        assert [
+            e["seq"] for e in coordinator.store.events() if e["type"] == "children_swept"
+        ] == swept_seqs
+    finally:
+        coordinator.close()
+
+
+def test_closed_sweep_failure_does_not_block_close(tmp_path, monkeypatch):
+    """fail-soft：扫荡抛异常（RuntimeError 形——_stop_attempt 对杀不死的
+    kernel pid 会 raise）不拦收口本体，children_sweep_failed 落痕。"""
+    run_dir = tmp_path / "tuner-demo"
+    workspace = run_dir / "domains" / "serving" / "c0-r1"
+    short = subprocess.Popen(
+        [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    short.wait(timeout=10)
+    _write_spawn_record(workspace, short.pid, "sweep-fail-mark", started_epoch=time.time())
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("kernel pid 杀不死")
+
+    monkeypatch.setattr("tuner.kernel_stop.stop_spawned_children", _boom)
+    coordinator = make_coordinator(tmp_path)
+    try:
+        coordinator._record_stop("closed", "单测收口")  # noqa: SLF001
+        events = coordinator.store.events()
+        types = [e["type"] for e in events]
+        assert types.count("children_sweep_failed") == 1
+        assert types.count("run_stopped") >= 1  # 收口本体（关键账）没被拦
+    finally:
+        monkeypatch.undo()
+        coordinator.close()
+
+
+def test_live_spawned_children_counts_only_owned_live_processes(tmp_path):
+    """121 刀 4a 的清点面：活且归属对上的进名单；死 pid 不进——收口退场窗
+    不为陈账白等。"""
+    from tuner.kernel_stop import live_spawned_children
+
+    run_dir = tmp_path / "tuner-demo"
+    workspace = run_dir / "domains" / "serving" / "c0-r1"
+    child, started = _spawn_child(workspace, "census-live-mark", matching=True)
+    try:
+        _write_spawn_record(workspace, child.pid, "census-live-mark", started_epoch=started)
+        dead = subprocess.Popen(
+            [sys.executable, "-c", "pass"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        dead.wait(timeout=10)
+        dead_ws = run_dir / "domains" / "quant" / "c0-r1"
+        _write_spawn_record(dead_ws, dead.pid, "census-dead-mark", started_epoch=time.time())
+
+        entries = live_spawned_children(run_dir)
+        assert [(e["slot"], e["pid"]) for e in entries] == [("serving", child.pid)]
+    finally:
+        _terminate(child)
+
+
+def test_agent_retreat_window_waits_and_records_event(tmp_path, monkeypatch):
+    """退场窗双向对照之一：有活 agent 时窗内轮询、窗尽落
+    agent_retreat_window（window_expired，余员点名）；窗长可被
+    close_agent_grace_s 覆写（不受缺省 40s 拖累）。"""
+    run_dir = tmp_path / "tuner-demo"
+    workspace = run_dir / "domains" / "serving" / "c0-r1"
+    child, started = _spawn_child(workspace, "retreat-live-mark", matching=True)
+    try:
+        _write_spawn_record(workspace, child.pid, "retreat-live-mark", started_epoch=started)
+        coordinator = make_coordinator(tmp_path, params={"close_agent_grace_s": 0.3})
+        try:
+            coordinator._await_agent_retreat_on_close()  # noqa: SLF001
+            events = coordinator.store.events()
+            window = [e for e in events if e["type"] == "agent_retreat_window"]
+            assert window and window[-1]["payload"]["outcome"] == "window_expired"
+            assert window[-1]["payload"]["remaining_pids"] == [child.pid]
+            assert window[-1]["payload"]["waited_s"] >= 0.3
+        finally:
+            coordinator.close()
+    finally:
+        _terminate(child)
+
+
+def test_agent_retreat_window_zero_cost_without_live_agents(tmp_path, monkeypatch):
+    """退场窗双向对照之另一半：无活 agent 零成本——不等待、不落事件
+    （常态收口不被拖慢）。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        monkeypatch.setattr("tuner.kernel_stop.live_spawned_children", lambda _run_dir: [])
+        coordinator._await_agent_retreat_on_close()  # noqa: SLF001
+        assert not [
+            e for e in coordinator.store.events() if e["type"] == "agent_retreat_window"
+        ]
+    finally:
+        monkeypatch.undo()
+        coordinator.close()

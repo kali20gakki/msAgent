@@ -99,10 +99,15 @@ _VERSION_KEY_ALIASES = {
 }
 
 # 租借段的三枚文字钉（契约 §1 第 7 段——全权授予/收回条款/数值位阶；
-# 固定契约语言，不随 run 漂移）
+# 固定契约语言，不随 run 漂移）。ownership 是事实口径（121 刀 4b）：此前
+# 承诺「卡面独占」与现场脱钩——上一域 agent 可能仍在退场（收口/让渡等活
+# 是脊柱的事，agent 面无从知晓），撞忙按 gpus_busy_at_handoff 上报即诚实
+# 形态；hyperparam 曾据「独占」承诺把 kernel 遗孤部署认成脊柱服务、
+# needs_input 卡 24 分钟
 _OWNERSHIP_TERMS = (
-    "租借期内卡/端口/服务全权（起停自由；脊柱自家 serve 已于发车前让渡停机，"
-    "卡面独占）"
+    "租借期内卡/端口/服务全权（起停自由；发车时刻卡面已验零——脊柱自家"
+    " serve 已于发车前让渡停机，但上一域 agent 可能仍在退场，撞忙按"
+    " gpus_busy_at_handoff 上报，等待或退场由脊柱裁决）"
 )
 _RELEASE_TERMS = "到期或交卷即收回；脊柱收回后验占用清零"
 _SELF_TEST_TERMS = (

@@ -1543,3 +1543,25 @@ def test_keyboard_interrupt_is_not_swallowed_as_a_crash(tmp_path):
         assert (coordinator.store.get_run() or {}).get("stop_reason") != "crashed"
     finally:
         coordinator.close()
+
+
+def test_queued_count_includes_running_rows(tmp_path):
+    """121 刀 2c：在途去重计 queued＋running——对「另一驱动正在执行的
+    同 kind 任务」不再失明（此前只数 queued，双驱动下 spawn 的提交窗口
+    重叠、collect 被重复内联执行）；succeeded/failed 终态行不计数。"""
+    coordinator = make_coordinator(tmp_path)
+    try:
+        store = coordinator.store
+        for task_id, state in (
+            ("q1", "queued"),
+            ("r1", "running"),
+            ("s1", "succeeded"),
+            ("f1", "failed"),
+        ):
+            assert store.insert_task(
+                {"task_id": task_id, "kind": "domain.spawn", "state": state}
+            )
+        assert coordinator._queued_count("domain.spawn") == 2  # noqa: SLF001
+        assert coordinator._queued_count("domain.collect") == 0  # noqa: SLF001
+    finally:
+        coordinator.close()

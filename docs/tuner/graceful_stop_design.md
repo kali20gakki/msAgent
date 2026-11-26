@@ -131,6 +131,12 @@ def run(self, *, max_ticks=1000, deadline=None) -> RunOutcome:
 - `stop_kernel_attempts`：kernel 槽位走既有的 exit-protocol 逻辑（账面更细，涉及 agent 的交卷状态）；
 - `stop_spawned_children`：统一入口＝以上两者之和，CLI 与协调器都只调它。
 
+121 修复起两段梯在进程收割（TERM→宽限→KILL→`reap_by_mark`）之后同趟调
+`cleanup_workspace` 停工作区注册表（`evidence/model-service`）里的**远端服务**
+（`stop_workspace_services`）：域 agent 常规交卷由 collect 停服务，被杀/崩的
+agent 服务成遗孤——「进程死了、服务还活着」正是收口后卡不释放的形态。回执落
+报告的 `services` 键；无注册表不产回执（空账面不进报告），停服失败只留痕不炸梯。
+
 归属复核（防止 PID 被系统回收后误杀无关进程）：POSIX 比对 `environ[REAP_MARK]` ＋ `getpgid(pid)==pid`；Windows 比对 `started_epoch` ＋ `GetProcessTimes`（`kernel_stop.py:23-41/44-59`）。杀法：`_terminate_spawned`（TERM 进程组）→ 5 秒宽限 → `_final_kill_spawned`（KILL 进程组，`domain.py:526-539`）；无论杀没杀都跑 `reap_by_mark` 收割插件自己 daemonize 出去的孙进程。宽限选 5 秒而不是 `collect` 侧沿用的 `KILL_GRACE_S=60`——60 秒是给「结论已经出来、就等它慢慢收尾」的场景用的；硬停时人已经表态了，5 秒够正常插件退场。
 
 接线三处：`cli.py:909`（`tuner stop` 死 holder 分支）、`cli.py:931`（活 holder 分支）、`cli.py:1213`（`tuner follow` 的 Ctrl+C 转发之后）。活 holder 分支下，编排器自己已经在信号处理里收过一轮队，CLI 侧的调用是幂等复核（应对 SIGKILL 截断或 Windows 无温和信号的情况）。
@@ -144,6 +150,16 @@ def run(self, *, max_ticks=1000, deadline=None) -> RunOutcome:
 - **预算退款**：`_retry_or_fail` 按「发车数 − 人工死退款」计预算——发车号照常单调递增（行过滤/归档依赖），人工死在重试迁移时落退款账（`human_stopped_deaths`）；当笔人工死直通重试（兜住退款落账前的时序）。**真实失败仍共享既有的 2 次上限**——豁免的只有人工来源的死亡。
 - **同死因不判人工类**：`kernel_human_required` 对带 `stop_source` 的死亡直接豁免——两次 stop 的退出报告逐键一致是必然的，拿它叫人等于让人解释自己按的停机键。
 - **熔断账豁免**：`_repeated_failures` 过滤带 `stopped_by_human` 的失败行——反复手动停不被 L4 当成「同一种失败烧三次」。
+
+### closed 收口扫荡与单驱动铁律（121 修复，2026-11-26）
+
+baseline 后卡不释放的定位定谳（见 `临时文件/baseline后卡不释放问题/定位结论与修复方案.md`）把本方案的两处「够不着」补上了：
+
+**closed 收口扫荡（刀 1）**：`_record_stop("closed")` 在 `_release_service`（只停脊柱基线管家）之外追加统一收队调用（`source="run_closed"`）——域 agent 自起的部署记在**各自工作区**的注册表里，脊柱自家服务账天然够不着（实锤形态：收口 22 秒后 kernel agent 起自己的 PD 部署占满 16 卡）。分层口径：closed 全清；`blocked`/`paused`/`budget_exhausted`/`stalled`/`crashed` 停泊不清场（resume 接管在飞子进程的不变式不变）；stopped 由 `_stop_gracefully` 既有路径覆盖、经梯内停服升级自动获得远端清理。fail-soft：扫荡失败落 `children_sweep_failed` 事件不拦收口。收口前置退场窗（刀 4a）：CLOSE 分支先 `_await_agent_retreat_on_close`——`live_spawned_children` 清点（只看不动手，归属复核与梯同尺），1s 步进有界窗（`CLOSE_AGENT_GRACE_S`=40s，与 `--grace` 停机预算同源，参数键 `close_agent_grace_s` 可覆写），窗尽走扫荡强收；事实落 `agent_retreat_window` 事件，无活 agent 零成本。collect 的 kernel supervised 失败出口（agent 被杀/崩走的那条）同步补 `_stop_domain_services` 清理——回执制 fail-soft，清理失败不吞 kernel 失败本体。
+
+**单驱动铁律（刀 2）**：前台 run/resume 此前不落 `run.pid`、探活守卫只在 `--detach` 分支——人工连发两次 resume 即两个脊柱驱动同一 run（双派发、在途误判、双收口，121 的直接推手）。三层闭合：① 驱动席位锁 `run.driver.lock`（非阻塞 OS 文件锁，进程死含 SIGKILL 自动释放）——锁是互斥本体，探活是咨询面（覆盖写有竞窗）；② `register_driver` 前台自登记（stop/status/后继 resume 的可见面），锁内登记避免交错写账；③ 探活守卫提到 detach 分支外、豁免自己（detach 子进程回前台路径时 `run.pid` 已是自己的 pid）。判定面防御纵深：`_collect_outcome_of`/`_spawn_outcome_of` 对 queued/running 在途行返回 None（此前在途 collect 行落 `missing` 失败形态，活执行被判无卷退出）；`_queued_count` 计 queued+running（在途去重对执行中任务生效）；spawn 互斥锁＋判活守卫推广到全部域槽位（此前只给 kernel 入口，域槽发车交错覆写 spawn 记账）。
+
+**busy 可见化（刀 3）与 brief 诚实（刀 4b）**：多目标部署探针的卡忙出口补 `gpus_busy_at_handoff` metrics——机器层的 `SPAWN_BUSY_REFUSED`→BLOCKED（可解除）此前因无 metrics 从不触发、busy 形态落普通失败重派三连撞熔断；`resource_grant.ownership` 文字钉改事实口径（「发车时刻卡面已验零；上一域 agent 可能仍在退场，撞忙按 gpus_busy_at_handoff 上报」），不再承诺「卡面独占」。
 
 ## 7. 停机序列的时间预算
 
@@ -178,7 +194,7 @@ if self.params.get("keep_service_on_stop") and reason != "stopped":
 
 - **SIGKILL / 掉电**：物理边界，进程来不及执行任何代码，收敛只能靠租约与 resume 校准环节兜底，本方案不覆盖。
 - **Windows 上的孙进程**：`taskkill /T` 只能盖住直系子进程，插件自己 daemonize 出去的孙进程收不到——Windows 上的收队比现状多盖一层，但不承诺全收。
-- **域 agent 在远端机器部署的服务**（多机形态）：本方案只收本地 spawn 记账面，够不到远端部署。依赖 agent 自己收到信号后清场（其生命周期管理已装 SIGTERM handler），清不完的部分靠远端的租约到期自行停止兜底。
+- **域 agent 在远端机器部署的服务**（多机形态）：121 修复起收队梯经工作区注册表（`cleanup_workspace`，ssh/docker 远端感知）停这类服务——覆盖 stopped/closed 语义与 collect 的 kernel 失败出口；停泊/崩溃路径仍依赖 agent 自己收到信号后清场（其生命周期管理已装 SIGTERM handler），清不完的部分靠远端的租约到期自行停止兜底。
 - **`tuner follow --observe-only` 的观察者退出**：这是一个独立的问题（纯观察模式下 Ctrl+C 只退出观察视图，不影响被观察的 run），不在本方案范围内，另案跟踪。
 - **state.json 的双写者**：run 根目录的 `state.json` 同时被进度账本与 Workflow 快照以读改写方式更新，SIGKILL 截断时存在撕裂窗口；进度账本身是展示面、fail-soft、不进判定依据，这个窗口不改变上面的降级结论。
 - **`--grace` 40 秒的体感**：如果真机使用中普遍反馈这个等待太长，可以考虑让停服梯在硬停场景下走更短的超时（比如 10 秒）把总预算压到 20 秒左右，这是参数调整，不影响整体设计。
@@ -187,14 +203,17 @@ if self.params.get("keep_service_on_stop") and reason != "stopped":
 
 | 文件 | 内容 |
 |---|---|
-| `src/tuner/cli.py` | run/resume 主线程直调；stop 三处接线换统一收队入口；`--grace` 缺省值；`STOP_REASON_TEXT` 词条；死 holder 分支补停孤儿服 |
+| `src/tuner/cli.py` | run/resume 主线程直调；stop 三处接线换统一收队入口；`--grace` 缺省值；`STOP_REASON_TEXT` 词条；死 holder 分支补停孤儿服；121：驱动席位接线（`_acquire_driver_seat`）＋探活守卫提到 detach 分支外 |
 | `src/tuner/graceful_stop.py` | `StopRequested`／`install`／`uninstall` |
-| `src/tuner/coordinator.py` | `run()` 收口；`_stop_gracefully`／`_write_stop_account`／`_sweep_spawned_children`；`_release_service` 的豁免判定 |
-| `src/tuner/kernel_stop.py` | `stop_domain_attempts`／`stop_spawned_children` |
-| `src/tuner/process.py` | `terminate_run` 文档口径 |
-| 测试 | `tests/tuner/test_graceful_stop.py`、`tests/tuner/test_domain_stop.py` |
+| `src/tuner/coordinator.py` | `run()` 收口；`_stop_gracefully`／`_write_stop_account`／`_sweep_spawned_children`；`_release_service` 的豁免判定；121：`_record_stop` 的 closed 扫荡、`_await_agent_retreat_on_close` 退场窗、`_queued_count` 计 running |
+| `src/tuner/kernel_stop.py` | `stop_domain_attempts`／`stop_spawned_children`；121：梯内 `stop_workspace_services` 远端停服、`live_spawned_children` 清点面 |
+| `src/tuner/process.py` | `terminate_run` 文档口径；121：驱动席位（`DRIVER_LOCK_NAME`／`another_driver_alive`／`register_driver`） |
+| `src/tuner/executors/domain.py` | 121：collect 的 kernel supervised 失败出口清理（`_stop_domain_services`）、spawn 互斥全槽位、busy 探针 metrics |
+| `src/tuner/phases/domain_machine.py` | 121：`_collect_outcome_of`／`_spawn_outcome_of` 在途分支 |
+| `src/tuner/domains/brief.py` | 121：`_OWNERSHIP_TERMS` 事实口径 |
+| 测试 | `tests/tuner/test_graceful_stop.py`、`tests/tuner/test_domain_stop.py`、`tests/tuner/test_domain_spawn_collect.py`、`tests/tuner/test_domain_machine.py`、`tests/tuner/test_coordinator.py` |
 
-正常收口（`closed`）路径与其余停泊类（`paused`/`blocked`/`budget_exhausted`/`crashed`）零改动。`tuner stop --json` 的输出字段 `kernel_exits` 随统一入口改名为 `child_exits`，补一个 `service_stopped` 布尔键。
+`tuner stop --json` 的输出字段 `kernel_exits` 随统一入口改名为 `child_exits`，补一个 `service_stopped` 布尔键。停泊类（`paused`/`blocked`/`budget_exhausted`/`crashed`）路径零改动；`closed` 收口自 121 修复起追加全域工作区扫荡（见 §6 末节）。
 
 ## 11. 测试覆盖
 
@@ -217,7 +236,8 @@ if self.params.get("keep_service_on_stop") and reason != "stopped":
 | stopped ＋ 主 pid 已死但有 daemonize 孙进程在场 | `reap_by_mark` 收割，不误杀 |
 | 陈旧 spawn.json 的 pid 被无关进程复用 | 归属复核拒杀 |
 | `paused`/`blocked`/`budget_exhausted`/`crashed` | 子进程一律不动 |
-| `closed` 正常收口 | 收队空操作，零事件、零行为差异 |
+| `closed` 正常收口（121 起） | 全域工作区扫荡：活 pid 收队＋工作区注册表远端服务停服，`children_swept(source=run_closed)` 落事件；扫荡失败不拦收口（`children_sweep_failed`） |
+| `closed` ＋ 活域 agent 在退场 | 先退场窗（≤`CLOSE_AGENT_GRACE_S`，`agent_retreat_window` 事件），窗尽扫荡强收 |
 | `tuner stop` 连续两次 | 第二次全是空操作 |
 | 死 holder stop ＋ 活着的 vLLM | 服务停、端口释放 |
 | `keep_service_on_stop=true` ＋ stopped | 服务仍被停（不豁免） |

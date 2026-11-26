@@ -544,6 +544,100 @@ def test_resume_rejects_run_without_record(tmp_path, capsys):
     assert "没有 run 记录" in out
 
 
+# ------------------------------------------------- 单驱动守卫（121 刀 2a）
+
+
+def test_resume_refuses_when_another_driver_is_alive(tmp_path, capsys):
+    """活驱动在场即拒：探活守卫此前只在 --detach 分支，人工连发两次
+    resume 即双驱动（双派发/在途误判/双收口，121 定谳的根因 2）。"""
+    import subprocess
+    import sys
+
+    run_dir = seed_run(tmp_path)
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        (run_dir / "run.pid").write_text(f"{child.pid}\n", encoding="utf-8")
+        assert dispatch(["tuner", "resume", str(run_dir)]) == 1
+        out = " ".join(capsys.readouterr().out.split())
+        assert f"活进程在场（{child.pid}" in out
+        assert "先 stop 或等其结束再 resume" in out
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+
+
+def test_resume_ignores_own_pid_and_stale_pid(tmp_path, monkeypatch):
+    """豁免面双向对照：run.pid 记的是自己（detach 子进程回前台路径的形态）
+    不自拒；死 pid 的陈账探活自然失效、不拦 resume。"""
+    import os
+
+    run_dir = seed_run(tmp_path)
+    reached: list[bool] = []
+
+    def fake_run(self, *, max_ticks=1000, deadline=None):  # noqa: ANN001
+        reached.append(True)
+        return RunOutcome(self.machine.phase, self.machine.round_no, 0, "paused", "")
+
+    monkeypatch.setattr(Coordinator, "run", fake_run)
+    (run_dir / "run.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1"])
+    (run_dir / "run.pid").write_text("999999999\n", encoding="utf-8")
+    dispatch(["tuner", "resume", str(run_dir), "--max-ticks", "1"])
+    assert len(reached) == 2, "两种陈账形态都必须到达驱动循环"
+
+
+def test_driver_seat_is_exclusive_and_registers(tmp_path):
+    """驱动席位两件套：run.driver.lock 互斥（后到者拒）＋ run.pid 自登记
+    （stop/status/后继 resume 的可见面）；释放后可复得。"""
+    import os
+
+    from tuner import process as tuner_process
+    from tuner.cli import _acquire_driver_seat
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    seat = _acquire_driver_seat(run_dir)
+    assert seat is not None
+    assert tuner_process.read_pid(run_dir) == os.getpid()
+    # 第二把锁被拒：互斥单位是打开的文件句柄，同进程的第二个 handle
+    # 也互斥（这正是锁能拦双驱动的原因）
+    assert _acquire_driver_seat(run_dir) is None
+    seat.__exit__(None, None, None)
+    again = _acquire_driver_seat(run_dir)
+    assert again is not None
+    again.__exit__(None, None, None)
+
+
+def test_another_driver_alive_exempts_self_and_ignores_dead(tmp_path):
+    """探活豁免面：没登记/登记的是自己/登记的已死 → None；活的别人 → pid。"""
+    import subprocess
+    import sys
+
+    from tuner.process import another_driver_alive, register_driver
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir()
+    assert another_driver_alive(run_dir) is None
+    register_driver(run_dir)
+    assert another_driver_alive(run_dir) is None  # 自己豁免
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        (run_dir / "run.pid").write_text(f"{child.pid}\n", encoding="utf-8")
+        assert another_driver_alive(run_dir) == child.pid
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+    assert another_driver_alive(run_dir) is None  # 死 pid 对探活自然失效
+
+
 # ---------------------------------------------------------------- retest
 
 
