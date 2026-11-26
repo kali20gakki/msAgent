@@ -189,7 +189,7 @@ class DeploymentManager:
                "NPU_VISIBLE_DEVICES": ",".join(map(str, service["cards"]))}
         root = node["workspace"].rstrip("/") + "/" + state["session_id"] + "/" + service["id"]
         request = {"action": action, "root": root, "token": state["session_id"] + ":" + service["id"],
-                   "env": env, "timeout": 20, "readiness": service["readiness"]}
+                   "env": env, "timeout": 40 if action == "stop" else 20, "readiness": service["readiness"]}
         if action == "start":
             request["remaining_seconds"] = max(0, state["deadline_epoch"] - self.clock())
             request["spec"] = {"argv": service["argv"], "cwd": service.get("cwd"),

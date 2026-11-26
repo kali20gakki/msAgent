@@ -120,32 +120,22 @@ def owned_root(request):
     return root
 
 
-def _pid_alive(pid) -> bool:
-    """进程是否真的还活着（僵尸算死）。"""
-    try:
-        with open(f"/proc/{int(pid)}/stat", "rb") as stream:
-            data = stream.read()
-    except (OSError, TypeError, ValueError):
-        return False
-    return data.rsplit(b") ", 1)[-1][:1] != b"Z"
-
-
 def _normalize_stop(root, state: dict) -> dict:
-    """把「宽限期超时但子进程确实已退出」的 unknown 纠正为 stopped。
-
-    supervisor 用固定宽限收尾 vLLM：60GB 模型优雅退出常超过 10 秒，宽限到期后
-    SIGKILL，supervisor 记 ``clean=False`` → ``state="unknown"``。此时进程其实
-    已经没了（卡与端口都已释放），但上层会判「termination not confirmed」并
-    卡住交接。这里按子进程存活性兜底，避免把「慢退出」记成「停不掉」。
-    """
-    if state.get("state") == "stopped":
+    """Confirm an unknown stop only when the entire owned process group is gone."""
+    if state.get("state") != "unknown":
+        return state
+    pgid = state.get("pgid")
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 0:
         return state
     try:
-        child = json.loads((root / "state.json").read_text()).get("pid")
-    except (OSError, ValueError):
-        child = None
-    if isinstance(child, int) and not _pid_alive(child):
-        return {**state, "state": "stopped", "reason": "child exited after grace"}
+        # Signal 0 performs an existence check without sending a signal.
+        # A live child keeps the process group alive after its leader exits.
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return {**state, "state": "stopped", "reason": "process group exited"}
+    except OSError:
+        # Permission and other probe failures are not evidence of cleanup.
+        pass
     return state
 
 
