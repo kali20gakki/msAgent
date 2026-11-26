@@ -387,24 +387,20 @@ def _baseline(context: PlanContext) -> list[Task]:
                              side_effects=["evaluation"], timeout_sec=86400)]
     if not context.done("report.baseline_summary"):
         return [context.task("report.baseline_summary", {**params,
-                             "user_goal": _declared_user_goal(context.params)})]
+                             "latency_slo": _declared_latency_slo(context.params)})]
     return []
 
 
-def _declared_user_goal(params: dict[str, Any]) -> dict[str, Any]:
-    """入：run 级参数。出：``baseline.json`` 的 ``user_goal`` 段（只含已声明键）。
+def _declared_latency_slo(params: dict[str, Any]) -> dict[str, Any]:
+    """入：run 级参数。出：``baseline.json`` 的 ``latency_slo`` 段（只含已声明键）。
 
-    键名对齐 :func:`...state.decision._resolve_loop_params` 的第二层读法
-    （``goal_throughput_pct`` 与延迟两键），未声明的键不写——「段在场但键
-     缺席」与「没声明」在读侧同义，不塞 null 污染声明面。
+    键名对齐 :func:`...state.decision.declared_latency_slo` 的读法
+    （``ttft_limit_ms`` / ``tpot_limit_ms``），未声明的键不写——「段在场但键
+    缺席」与「没声明」在读侧同义，不塞 null 污染声明面。
     """
     declared: dict[str, Any] = {}
-    for key, source in (
-        ("goal_throughput_pct", "target_gain_pct"),
-        ("ttft_limit_ms", "ttft_limit_ms"),
-        ("tpot_limit_ms", "tpot_limit_ms"),
-    ):
-        value = params.get(source)
+    for key in ("ttft_limit_ms", "tpot_limit_ms"):
+        value = params.get(key)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             declared[key] = float(value)
     return declared
@@ -725,7 +721,7 @@ def _domain_brief(
     dataset_ref＝负载数据集指针（custom_dataset_path 有则透传）。
     """
     from tuner.domains import brief as dbrief
-    from tuner.state.decision import declared_goal_pct, declared_latency_slo
+    from tuner.state.decision import declared_latency_slo
 
     inputs = context.inputs
     run_dir = context.store.run_dir
@@ -756,17 +752,10 @@ def _domain_brief(
     npu_type = "unknown"
     if devices and isinstance(devices[0], dict) and devices[0].get("name"):
         npu_type = str(devices[0]["name"])
-    # run 级增量目标折算成轴判式（生成器不猜——折算面在调起方，此即调起方；
-    # 未声明＝None＝brief 判式回落「打过基线读数」）
+    # 吞吐目标折算已随 --goal 下线（11-25 D5）：brief 的 objective.user_goal
+    # 恒写 ``{"declared": false}``，判式回落「打过基线读数」（maximize 轴）。
     baseline_decl = _json_or_none(run_dir / "baseline" / "baseline.json")
-    goal_pct = declared_goal_pct(baseline_decl)
     user_goal = None
-    if goal_pct is not None:
-        user_goal = (
-            dbrief.DEFAULT_MAXIMIZE_AXIS,
-            ">",
-            float(baseline_median) * (1.0 + goal_pct / 100.0),
-        )
     latency_slo = declared_latency_slo(baseline_decl)
     # 上一槧位产物面（跨槧位续链——prior_artifacts 进 shared_evidence、
     # prior_state 进 process 段；首个槧位调起为空/None）：history 回溯单源
@@ -787,6 +776,10 @@ def _domain_brief(
     # 卡号解析单源：生成器内部的解析器直用（再写一份必然漂移——
     # 「一个字段两套契约」的老病）
     grant = dbrief.lease_from_resolved(resolved, int(lease_window_s))
+    # 量化底座（11-25 R2）：quant 自己不吃底座（它就是产底座的那一环），
+    # 其余槽位读 run 级记账件——缺席＝沿用 resolved 的原始模型。
+    slot_name = str(inputs.get("slot") or "")
+    model_base = None if slot_name == "quant" else _model_base(run_dir)
     return dbrief.build_domain_brief(
         dbrief.DomainBriefSources(
             run_dir=run_dir,
@@ -823,10 +816,22 @@ def _domain_brief(
             prior_artifacts=prior_artifacts,
             prior_state=prior_state,
             prior_private_state=prior_private_state,
+            model_base=model_base,
             dataset_ref=dataset_ref,
             grant=grant,
         )
     )
+
+
+def _model_base(run_dir: Any) -> dict[str, Any] | None:
+    """出：量化底座记账（``state/delivered-model.json``）或 None。
+
+    单源转发：不在两个调起面各写一份解析——
+    :func:`tuner.delivery.load_base` 是唯一读口。
+    """
+    from tuner import delivery
+
+    return delivery.load_base(run_dir)
 
 
 

@@ -1,0 +1,16 @@
+{
+  "status": "ok",
+  "state_failure": null,
+  "round": "<N>",
+  "quant_config_path": "round_<N>/quant_config.yaml",
+  "quant_config_sha256": "<sha256>",
+  "strategy_path": "round_<N>/strategy.json",
+  "continue_tuning": "<true|false>",
+  "continue_reason": "<继续或收口的业务理由>",
+  "evidence": [
+    {
+      "path": "round_<N>/strategy.json",
+      "sha256": "<sha256>"
+    }
+  ]
+}

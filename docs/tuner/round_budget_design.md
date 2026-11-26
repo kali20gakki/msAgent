@@ -108,7 +108,7 @@ round_budget:
 
 解析器需要区分“原 YAML 显式配置”与“旧解析器填入的默认值”。进入新模式时不注入旧 `no_gain_rounds=3`；新示例删除这两个旧停止配置。旧配置转换时，将 `kernel.max_rounds: 3` 明确改成 `round_budget.exact_rounds.kernel: 3`，同时删除提前停止次数配置。
 
-`goal_throughput_pct` 仍可用于记录目标是否达到；新模式不将它用作提前退出条件。单算子内部的局部搜索停止策略仍有效：一个算子搜索结束后继续下一个热点。
+`goal_throughput_pct` 已于 11-25 随编排器 `--goal` 一并下线（用户裁 D5）：编排器不再声明吞吐目标，也不再有"目标达成即收口"的判据——域链走完的收口理由是 `stop_chain_completed`。判卷函数库仍保留可选 goal 能力（skill 线 `tuner-workflow-controller` 的 legacy 壳子读 `cli_params.goal_throughput_pct`），编排器自身从不传该键。单算子内部的局部搜索停止策略仍有效：一个算子搜索结束后继续下一个热点。
 
 已存在且冻结配置没有 `round_budget` 的 run 继续旧语义，不自动套入默认 10，也不在 resume 时要求转换。对显式使用旧数量配置的新 run 保持旧模式并提示如何改用新配置；完全未指定旧数量配置的新 run 才使用新默认。这个过渡仅服务已识别的 YAML/CLI 消费者，后续发布可单独公告旧入口退役。
 

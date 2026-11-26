@@ -1,0 +1,9 @@
+{
+  "observation": {
+    "status": "ok",
+    "round": 1,
+    "baseline": {
+      "gpqa_main": "high"
+    }
+  }
+}

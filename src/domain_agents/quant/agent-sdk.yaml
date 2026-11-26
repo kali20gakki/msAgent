@@ -1,0 +1,82 @@
+# yaml-language-server: $schema=../common/agent_sdk/agent-sdk.schema.json
+# 量化域代理（quant slot）的角色配置。
+# 由 tuner.domains.sdk_entry 以 --role quant 调起（角色 ID 由 entry.py 固定）；
+# 配置随包分发，换 profile 用 --config 或 TUNER_DOMAIN_AGENT_CONFIG 覆盖。
+#
+# 分工：主角色跑量化流本身（model-quantization-run 技能）；环境/适配/测评/策略
+# 四块各是一个子 agent，各自挂自己的执行技能（技能随包放在 skills/ 下）。
+# 子角色是包内实现分工，不进 tuner 感知面——编排器只认槽位 quant 与它的
+# brief/result。
+version: 1
+backend: claude
+backends:
+  claude: {}
+skill_roots:
+  quant: package:domain_agents.quant/skills
+  agfsm: package:domain_agents.common.skills/agfsm
+roles:
+  quant:
+    description: 量化域代理：按 handoff_brief 跑量化调优流，自测选优，交一支 config_snapshot 与 result.json。
+    system_prompt:
+      files:
+        - agent.md
+    skills:
+      - quant:model-quantization-run
+      - agfsm:agfsm-run
+    tools:
+      builtin: [read_file, search, write_file, edit_file, shell]
+      application: []
+    limits: {}
+    subagents:
+      - quant-env
+      - quant-adapt
+      - quant-eval
+      - quant-strategy
+
+  quant-env:
+    description: 量化环境子 agent（ENV_QUANT）：设备/容器/依赖/写盘/磁盘，交 env_quant.json。
+    system_prompt:
+      files: [roles/quant-env/agent.md]
+    skills:
+      - quant:environment-management
+    tools:
+      builtin: [read_file, write_file, shell]
+      application: []
+    limits: {}
+    subagents: []
+
+  quant-adapt:
+    description: 模型适配子 agent（ADAPT）：adapter 可用性与量化配置，交 adapt_result.json。
+    system_prompt:
+      files: [roles/quant-adapt/agent.md]
+    skills:
+      - quant:model-adaptation
+    tools:
+      builtin: [read_file, write_file, edit_file, shell]
+      application: []
+    limits: {}
+    subagents: []
+
+  quant-eval:
+    description: 测评子 agent（FP_EVAL / EVALUATE）：精度事实，交 fp_baseline.json / eval_result.json。
+    system_prompt:
+      files: [roles/quant-eval/agent.md]
+    skills:
+      - quant:evaluation
+    tools:
+      builtin: [read_file, write_file, shell]
+      application: []
+    limits: {}
+    subagents: []
+
+  quant-strategy:
+    description: 调优决策子 agent（STRATEGY）：整层回退二分定本轮 k，交 quant_config.yaml + strategy.json。
+    system_prompt:
+      files: [roles/quant-strategy/agent.md]
+    skills:
+      - quant:tuning-strategy
+    tools:
+      builtin: [read_file, write_file, shell]
+      application: []
+    limits: {}
+    subagents: []

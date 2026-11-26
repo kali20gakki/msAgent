@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from decimal import Decimal
 
-ORDER = ("kernel", "quant", "hyperparam")
+ORDER = ("quant", "kernel", "hyperparam")  # 链位序：量化前置（11-25 裁），tie-break 同向
 ROUND_WEIGHTS = {"kernel": .25, "quant": .5, "hyperparam": .25}
 TIME_WEIGHTS = dict.fromkeys(ORDER, 1)
 MEASUREMENT_RESERVE_S = 1200

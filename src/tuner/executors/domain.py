@@ -669,6 +669,18 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """
     params: dict[str, Any] = context.task.params
     brief = params.get("brief")
+    # 生成面 fail-closed 的具名出口（11-25）：brief 装配抛 ValueError 时规划器
+    # 只塞了 ``{"assembly_error": …}``，此前一律落成"缺少 brief"的笼统失败——
+    # 量化底座接入后新增了两条装配期拒绝（argv 找不到模型 token / 多节点部署），
+    # 真因必须当场点名，不能让人对着"缺少 brief"猜。
+    if isinstance(brief, dict) and brief.get("assembly_error"):
+        reason = str(brief.get("assembly_error"))
+        return failed(
+            f"任务书装配失败（生成面 fail-closed，未发车）：{reason}"
+            "——按生成面单源补齐 resolved／底座记账后重跑（resume 重派）",
+            ERROR_CONTRACT,
+            metrics={"assembly_error": reason},
+        )
     if not isinstance(brief, dict):
         return failed(
             "缺少 brief（生成器产物）——spawn 只发车装配好的委任状，"
@@ -1650,6 +1662,18 @@ def _collect_result(
     run_rel = _rel(deps, result_path)
     from tuner.state.kernel_best import observe_kernel_best
     observed_best = observe_kernel_best(deps.run_dir, brief, result, good)
+    # 量化底座（11-25）：quant 交卷后把权重路径落成 run 级单源，后续 role 的
+    # brief 从 ``state/delivered-model.json`` 读。**判据是有没有 config_snapshot
+    # 提案**（而不是看 status）——result schema 已规定负结果零提案，按提案判
+    # 与交付纪律同源，也不会把"配额到头但盘上有权重"的轮丢掉。
+    # 核账不过＝记"未交付"，回落 FP 底座继续跑链（用户裁 D2-A），不拦本轮收账。
+    delivery_metrics: dict[str, Any] = {}
+    if brief.get("domain") == "quant" and any(
+        item.get("kind") == "config_snapshot" for item in good
+    ):
+        delivery_metrics["model_delivery"] = _quant_model_delivery(
+            brief, good, deps
+        )
     return succeeded(
         artifacts=[artifact(run_rel, "domain_result")],
         metrics={
@@ -1660,12 +1684,59 @@ def _collect_result(
             "claimed_e2e_delta_pct": claimed.get("claimed_e2e_delta_pct"),
             "reaped_pids": reaped,
             "pid": pid,
+            **delivery_metrics,
             **({"workflow_best": observed_best} if observed_best is not None else {}),
         },
         evidence=[
             {"path": run_rel, "fields": ["status", "proposals"]}
         ],
     )
+
+
+def _quant_model_delivery(
+    brief: dict[str, Any], proposals: Sequence[dict[str, Any]], deps: ExecutorDeps
+) -> dict[str, Any]:
+    """quant 交卷后的底座落地（B3，11-25）。
+
+    出：记账摘要 ``{ok, model_path?, artifact_mode?, files?, reason?}``——写进
+    collect 任务的 metrics。核账不过不失败本轮收账：按用户裁 D2-A 回落 FP 底座
+    继续跑链，原因留在 metrics 里可查（终报据此点名"未启用量化底座"）。
+    """
+    from tuner import delivery
+
+    workspace = Path(str(((brief.get("process") or {}).get("workspace_dir")) or ""))
+    cycle = brief.get("cycle") or {}
+    try:
+        candidate, reason = delivery.candidate_from(
+            workspace,
+            proposals,
+            quantization=delivery.quantization_from(deps.run_dir),
+        )
+        if candidate is None:
+            return {"ok": False, "reason": reason}
+        record = delivery.promote(
+            deps.run_dir,
+            slot=str(brief.get("domain") or "quant"),
+            macro_cycle=int(cycle.get("macro_cycle") or 0),
+            invocation=int(cycle.get("round") or 1),
+            candidate=candidate,
+            origin={
+                "slot": str(brief.get("domain") or "quant"),
+                "brief_id": brief.get("brief_id"),
+                "result_path": str(
+                    (brief.get("process") or {}).get("result_path") or ""
+                ),
+            },
+        )
+    except (delivery.DeliveryError, OSError, ValueError, TypeError, KeyError) as exc:
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+    return {
+        "ok": True,
+        "model_path": record["model_path"],
+        "artifact_mode": record["artifact_mode"],
+        "files": len(record["files_sha256"]),
+        "tokenizer_included": record["tokenizer_included"],
+    }
 
 
 def _tail(path: Path, limit: int = 2000) -> str:

@@ -1,0 +1,16 @@
+{
+  "model_kind": "fp",
+  "model_path": "<模型路径>",
+  "datasets": {
+    "<数据集>": {
+      "score": "<该数据集 FP 分数>",
+      "config_digest": "<sha256>",
+      "evidence": {
+        "path": "eval/fp/<数据集>/<原始输出>",
+        "sha256": "<sha256>"
+      }
+    }
+  },
+  "state_failure": null,
+  "source": null
+}

@@ -1,0 +1,10 @@
+{
+  "id": "goal",
+  "kind": "human",
+  "executor": "human",
+  "skills": [
+    "model-quantization-run"
+  ],
+  "task": "执行者：human。\n状态子 skill：model-quantization-run/states/GOAL/SKILL.md（任务协议、交付物模板、提交格式、自检都在这里，先读它）。\n辅助 skill：model-quantization-run。\n按其要求交付并提交 observation。",
+  "require_evidence": false
+}

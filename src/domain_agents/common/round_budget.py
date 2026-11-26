@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 PROTOCOL = "round_budget/v1"
-ORDER = ("kernel", "quant", "hyperparam")
+ORDER = ("quant", "kernel", "hyperparam")  # 与 registry.SLOT_CHAIN_ORDER 同向（11-25 量化前置）
 DEFAULT_WEIGHTS = {"kernel": .25, "quant": .5, "hyperparam": .25}
 DEFAULT_TOTAL = None
 SHORTFALL_REASONS = frozenset({"time_exhausted", "candidates_exhausted", "needs_input",

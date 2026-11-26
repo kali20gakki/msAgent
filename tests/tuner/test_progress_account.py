@@ -124,8 +124,8 @@ def test_finish_writes_summary_metrics_and_done(tmp_path: Path) -> None:
     _write_json(
         tmp_path / "run" / "state" / "intent.json",
         {
-            "user_goal": "吞吐提升 10%",
-            "goal": {"target_gain_pct": 10},
+            "user_goal": "TTFT ≤ 2500ms",
+            "latency_slo": {"ttft_limit_ms": 2500, "tpot_limit_ms": 50},
             "budget_minutes": 180,
         },
     )
@@ -137,8 +137,13 @@ def test_finish_writes_summary_metrics_and_done(tmp_path: Path) -> None:
     assert stage["status"] == "done"
     assert stage["reason"] == "intent_ready"
     assert stage["finished_at"]
-    assert stage["summary"] == "目标：吞吐提升 10%"
-    assert stage["metrics"] == {"goal_throughput_pct": 10.0, "budget_minutes": 180.0}
+    assert stage["summary"] == "目标：TTFT ≤ 2500ms"
+    # 11-25 D5：吞吐目标指标（goal_throughput_pct）不再产生
+    assert stage["metrics"] == {
+        "ttft_limit_ms": 2500.0,
+        "tpot_limit_ms": 50.0,
+        "budget_minutes": 180.0,
+    }
 
 
 def test_reentry_resets_steps_and_keeps_outputs(tmp_path: Path) -> None:

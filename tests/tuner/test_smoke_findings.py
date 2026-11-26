@@ -309,15 +309,22 @@ def test_empty_tools_list_disables_tool_check(tmp_path):
     assert result.metrics["tools_available"] is True
 
 
-def test_baseline_completes_and_advances_directly_to_kernel(tmp_path):
+def test_baseline_completes_and_advances_directly_to_the_chain_head(tmp_path):
+    """基线阶段整段跑完后迁往域链入口（11-25 量化前置后是 quant）。
+
+    修复前此路径不可达：服务起好的那个 tick 阶段即被判死。本用例锁定完整序列
+    （起服务 → aisbench 性能 → aisbench 精度 → 快照 → 摘要）与随后的迁移。
+    """
     coordinator = make_coordinator(tmp_path)
     _stub_baseline_measurements(coordinator)
     try:
         for _ in range(20):
-            if coordinator.machine.phase == pm.DOMAIN_KERNEL or coordinator.tick().stop_reason:
+            if coordinator.machine.phase == pm.DOMAIN_QUANT:
+                break
+            if coordinator.tick().stop_reason:
                 break
         transitions = [(h["from"], h["to"]) for h in coordinator.machine.state.history]
-        assert (pm.BASELINE, pm.DOMAIN_KERNEL) in transitions
+        assert (pm.BASELINE, pm.DOMAIN_QUANT) in transitions, f"实际迁移：{transitions}"
         kinds = [row["kind"] for row in coordinator.store.tasks_by_state("succeeded")]
         assert kinds.count("baseline.aisbench_perf") == kinds.count("baseline.aisbench_gpqa") == 1
         assert not {"bench.perf", "bench.golden", "bench.aggregate", "report.golden_compare"} & set(kinds)

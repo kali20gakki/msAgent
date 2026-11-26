@@ -1,0 +1,7 @@
+{
+  "kind": "script",
+  "script": "gates/escalate_gate.py",
+  "expect": "pass",
+  "mode": "resume",
+  "target": "ENV_QUANT"
+}

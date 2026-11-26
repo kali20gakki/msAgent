@@ -1,0 +1,6 @@
+{
+  "kind": "script",
+  "script": "gates/env_quant_ok.py",
+  "expect": "pass",
+  "mode": "env_ok"
+}

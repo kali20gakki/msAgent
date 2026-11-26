@@ -1,0 +1,16 @@
+{
+  "status": "ok",
+  "adapter": {
+    "key": "<config.ini [ModelAdapter] 的键>",
+    "source": "<builtin|added>",
+    "code_path": "msmodelslim/model/<名字>/",
+    "registered": "<true|false>"
+  },
+  "protocols": [
+    "<interface_hub 里的接口名，可空>"
+  ],
+  "evidence": {
+    "path": "round_<N>/adapt_evidence.json",
+    "sha256": "<sha256>"
+  }
+}

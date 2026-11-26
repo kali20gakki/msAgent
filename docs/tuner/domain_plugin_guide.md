@@ -1,6 +1,6 @@
 # 外部 agent 接入指南
 
-> 新轮次模式仅分配给显式支持 `round_budget/v1` 的角色；当前仅 Kernel 接入。后续角色须提供业务单位、内部执行控制和持久化验证器，具体见 [总业务轮数控制](round_budget.md)。
+> 新轮次模式仅分配给显式支持 `round_budget/v1` 的角色；当前 Kernel 与 Quant 已接入（11-25 量化前置，链序 quant → kernel → serving → hyperparam）。后续角色须提供业务单位、内部执行控制和持久化验证器，具体见 [总业务轮数控制](round_budget.md)。
 
 > 新角色开发请先阅读 [Role 接入开发指南](role_integration_guide.md)，其中按当前实现说明统一域链、kernel/OptiX 接入、配置定位、资源清理和新增槽位的完整步骤。本文保留早期接入说明；涉及 kernel 独立于域链或交付后由编排器逐提案复测的描述已不适用于当前域轮。
 

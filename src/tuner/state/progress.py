@@ -254,15 +254,18 @@ def _bump_attempt(target: dict[str, Any]) -> None:
 def _summarize_initialization(
     run_dir: Path, round_no: int | None
 ) -> tuple[str, dict[str, Any]]:
-    """出口读数：用户声明的目标与预算（``state/intent.json``）。"""
+    """出口读数：用户声明的延迟 SLO 与预算（``state/intent.json``）。
+
+    吞吐目标（原 ``goal.target_gain_pct``）已随 ``--goal`` 下线（11-25 D5）；
+    存量 run 的旧 intent 段读侧忽略，不迁移。
+    """
     intent = _read_json(run_dir / "state" / "intent.json") or {}
-    goal = intent.get("goal") if isinstance(intent.get("goal"), dict) else {}
+    slo = intent.get("latency_slo")
+    if not isinstance(slo, dict):
+        slo = {}
     metrics: dict[str, Any] = {}
-    gain = _num(goal.get("target_gain_pct"))
-    if gain is not None:
-        metrics["goal_throughput_pct"] = gain
     for key in ("ttft_limit_ms", "tpot_limit_ms"):
-        value = _num(goal.get(key))
+        value = _num(slo.get(key))
         if value is not None:
             metrics[key] = value
     budget = _num(intent.get("budget_minutes"))

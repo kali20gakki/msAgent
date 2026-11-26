@@ -1,0 +1,16 @@
+{
+  "observation": {
+    "status": "failed",
+    "state_failure": "runtime_load_failed",
+    "source": {
+      "kind": "test",
+      "code": "runtime_load_failed"
+    }
+  },
+  "verdict": {
+    "run_outcome": "fail"
+  },
+  "budget": {
+    "eval_retries": 1
+  }
+}

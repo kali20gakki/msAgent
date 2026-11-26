@@ -304,11 +304,13 @@ class PhaseMachine:
         if bumps_slot_round(source, target):
             self.state.slot_round += 1
 
-        # 宏周期 reloop：链末域 → DOMAIN_KERNEL＝宏周期边界。走完
-        # PRELUDE→kernel→域链算一个宏周期，reloop 时 +1、周期起步重归因
-        # （kernel 相位入口重测）。首入边（PROFILE→DOMAIN_KERNEL）的
-        # source 不是域相位，不在此递增；无域 run 不走此边，macro_cycle 恒 0。
-        if pm.is_domain_phase(source) and target == pm.DOMAIN_KERNEL:
+        # 宏周期 reloop：**判据按迁移理由、不按目标相位**（11-25 量化前置）——
+        # 量化进链首后，"进 DOMAIN_KERNEL"已不再等于"新周期起步"（quant→kernel
+        # 只是链内前进边），旧判据会把每次前进都算成新周期。reloop_self 是链尾
+        # 回边的专属理由，语义即"一个宏周期走完、回重画像"。
+        # 现役该边不可达（无实测增益→衰减门恒关，见 domain_machine.reloop_gates），
+        # 判据仍按语义写，避免将来开 loop 时口径漂移。
+        if decision.reason == pm.ExitReason.RELOOP_SELF:
             self.state.macro_cycle += 1
 
         # 只有停止类 exit reason 才镜像为 run 级 stop_reason——避免"算子阶段

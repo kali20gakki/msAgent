@@ -101,14 +101,14 @@ _RESOLVED = {
 }
 
 
-def test_kernel_brief_carries_the_declared_goals_and_time_budget(tmp_path: Path):
-    """run 级目标声明与时间账进 brief（用户设的目标此前全程落空）。
+def test_kernel_brief_carries_the_declared_latency_slo_and_time_budget(tmp_path: Path):
+    """run 级延迟 SLO 声明与时间账进 brief。
 
-    三条链一起钉：①吞吐目标（baseline.json 的 user_goal 段→判式）；
-    ②延迟 SLO 上限进 constraints.latency_slo，且声明轴同时作无回退轴
-    （绝对上限＋相对回归两道门并列）；③延迟基线读数进
-    baseline_reference.metrics（agent 要判自己有没有踩线，得看得到基线是
-    多少）；④process.time_budget 三键（run 级账，本轮租约是从里面切的）。
+    11-25 D5/D3：吞吐目标随 ``--goal`` 下线（brief 的 objective.user_goal 恒
+    ``declared:false``，判式回落"打过基线读数"），延迟 SLO 段改名 ``latency_slo``。
+    仍钉：①无吞吐目标时 declared=false；②延迟 SLO 上限进
+    constraints.latency_slo，且声明轴同时作无回退轴；③延迟基线读数进
+    baseline_reference.metrics；④process.time_budget 三键。
     """
     run_dir = _seed_run(tmp_path)
     (run_dir / "baseline" / "e2e" / "perf_summary.json").write_text(
@@ -130,8 +130,7 @@ def test_kernel_brief_carries_the_declared_goals_and_time_budget(tmp_path: Path)
     (run_dir / "baseline" / "baseline.json").write_text(
         json.dumps(
             {
-                "user_goal": {
-                    "goal_throughput_pct": 8.0,
+                "latency_slo": {
                     "ttft_limit_ms": 2500.0,
                     "tpot_limit_ms": 50.0,
                 }
@@ -154,11 +153,9 @@ def test_kernel_brief_carries_the_declared_goals_and_time_budget(tmp_path: Path)
         },
     )
     brief = json.loads(path.read_text(encoding="utf-8"))
-    # ① 吞吐目标真进判式（+8%）
-    assert brief["objective"]["user_goal"]["declared"] is True
-    assert brief["measurement_protocol"]["judge"]["value"] == pytest.approx(
-        4012.3 * 1.08
-    )
+    # ① 无吞吐目标：brief 恒 declared=false，判式回落"打过基线读数"
+    assert brief["objective"]["user_goal"] == {"declared": False}
+    assert brief["measurement_protocol"]["judge"]["value"] == pytest.approx(4012.3)
     # ② SLO 上限＋声明轴同作无回退轴
     constraints = brief["objective"]["constraints"]
     assert constraints["latency_slo"] == {"ttft": 2500.0, "tpot": 50.0}
@@ -390,8 +387,9 @@ def test_kernel_brief_fails_closed_without_the_baseline_face(tmp_path: Path):
         )
 
 
-def test_kernel_brief_declared_goal_becomes_the_judge(tmp_path: Path):
-    """run 级增量目标折算进判式；未声明＝判式回落「打过基线读数」。"""
+def test_kernel_brief_goal_declaration_is_gone_after_d5(tmp_path: Path):
+    """11-25 D5：baseline.json 里残留的 ``goal_throughput_pct`` 不再折进判式——
+    brief 恒 declared=false、判式＝打过基线读数（无 +N% 折算）。"""
     run_dir = _seed_run(tmp_path)
     (run_dir / "baseline" / "baseline.json").write_text(
         json.dumps({"user_goal": {"goal_throughput_pct": 5.0}}), encoding="utf-8"
@@ -406,16 +404,11 @@ def test_kernel_brief_declared_goal_becomes_the_judge(tmp_path: Path):
         code_id="x",
     )
     brief = json.loads(path.read_text(encoding="utf-8"))
-    assert brief["objective"]["user_goal"] == {
-        "metric": "throughput_qps",
-        "op": ">",
-        "value": pytest.approx(4012.3 * 1.05),
-        "declared": True,
-    }
+    assert brief["objective"]["user_goal"] == {"declared": False}
     assert brief["measurement_protocol"]["judge"] == {
         "metric": "throughput_qps",
         "op": ">",
-        "value": pytest.approx(4012.3 * 1.05),
+        "value": pytest.approx(4012.3),
     }
 
 

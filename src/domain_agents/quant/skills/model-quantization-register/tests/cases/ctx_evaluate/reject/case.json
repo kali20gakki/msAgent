@@ -1,0 +1,13 @@
+{
+  "observation": {
+    "status": "ok",
+    "round": 1,
+    "eval": {
+      "datasets": {
+        "gpqa_main": {
+          "score": "37.05%"
+        }
+      }
+    }
+  }
+}
