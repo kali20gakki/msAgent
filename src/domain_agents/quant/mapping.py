@@ -196,8 +196,8 @@ def brief_to_goal(brief: dict[str, Any], workspace: Path) -> dict[str, Any]:
     if not model_type:
         raise MappingError("拿不到模型名（identity.model.name / config._name_or_path / config.model_type 都为空）——不猜")
 
-    # 数据集不做映射：口径由 agent.md §5 规定为 AISBench 内置 gsm8k
-    dataset = "gsm8k"
+    # 数据集不做映射：口径由 agent.md §5 规定为 GPQA-Diamond 全量（aisbench-agent）
+    dataset = "gpqa"
     constraints = (brief.get("objective") or {}).get("constraints") or {}
 
     goal = {

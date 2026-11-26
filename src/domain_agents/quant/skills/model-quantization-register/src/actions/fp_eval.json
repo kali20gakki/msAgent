@@ -1,10 +1,8 @@
 {
   "id": "fp_eval",
   "kind": "agent",
-  "executor": "subagent",
-  "skills": [
-    "evaluation"
-  ],
-  "task": "执行者：subagent。\n状态子 skill：quantization-agent/states/FP_EVAL/SKILL.md（任务协议、交付物模板、提交格式、自检都在这里，先读它）。\n辅助 skill：evaluation。\n按其要求交付并提交 observation。",
+  "executor": "main",
+  "skills": [],
+  "task": "执行者：main。\n状态子 skill：model-quantization-run/states/FP_EVAL/SKILL.md（任务协议、交付物模板、提交格式、自检都在这里，先读它）。\n辅助：aisbench-agent（评测子代理，只做 eval_only）与 vllm-model-service（起停服务）。\n按其要求交付并提交 observation。",
   "require_evidence": true
 }
