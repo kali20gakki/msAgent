@@ -241,3 +241,90 @@ def test_pd_owned_perf_passes_native_freeze_and_readiness(pd_recipe, tmp_path, m
                                     'runtime_sha256': runtime_digest, 'bundle_sha256': digest}, config)
     assert result['readiness']['blockers'] == []
     assert result['readiness']['publication_targets'] == 2
+
+
+def _kernel_context(tmp_path, recipe, grant, site, monkeypatch):
+    from domain_agents.kernel import aisbench as kernel_order
+
+    root = tmp_path / 'baseline'
+    launch = root / 'resolved.json'
+    atomic_write_json(launch, recipe)
+    perf = {'service': {'service_id': 'baseline-old'}, 'params': {'concurrency': 2, 'steady_state': False},
+            'tester': {'host': 'local', 'work_root': '/srv/old', 'python': '/venv/bin/python',
+                       'aisbench': '/venv/bin/ais_bench', 'model_path': '/models/model',
+                       'datasets': {'synthetic': {'type': 'aisbench_synthetic'}}}}
+    atomic_write_json(root / 'aisbench/perf/top_input.json', {'evaluation': perf})
+    context = SimpleNamespace(brief={'baseline_reference': {'launch': {'recipe_ref': str(launch)},
+                                     'artifacts_dir': str(root)}, 'resource_grant': grant},
+                              run_root=tmp_path, read_only=(root,), workspace=tmp_path / 'kernel',
+                              evidence=tmp_path / 'kernel/evidence', scratch='/work/kernel/scratch',
+                              writable=lambda path: path, remaining=lambda **_: 1200)
+    monkeypatch.setattr(kernel_order, '_site', lambda *_: site.copy())
+    context.writable = lambda path: Path('/srv/delivery').as_posix() if path.name == 'deliverables' else path
+    return kernel_order, context, perf
+
+
+def _kernel_outputs(result):
+    envelope = json.loads(Path(result['envelope']).read_text(encoding='utf-8'))
+    request = json.loads(Path(envelope['top_input']).read_text(encoding='utf-8'))
+    plan, bindings = (json.loads(Path(envelope['deployment_inputs'][key]).read_text(encoding='utf-8'))
+                      for key in ('plan', 'bindings'))
+    return request, envelope, compile_bound_deployment(plan, bindings)
+
+
+def test_kernel_single_and_pd_share_one_aisbench_dispatch(tmp_path, pd_recipe, monkeypatch):
+    pd, site = pd_recipe
+    single = {'model_path': '/models/model', 'port': 8100, 'tensor_parallel_size': 1,
+              'served_model_name': 'model', 'npu_devices': '7', 'serve_args': {'max_model_len': 4096},
+              'serve_command': ['vllm', 'serve', '/models/model', '--max-model-len', '4096']}
+    node = pd['deployment']['nodes'][0]
+    cases = [
+        (single, [{'host': node['host'], 'cards': [4]}], {node['host']: [8100]}, 'model',
+         '/work/kernel/scratch/candidate', 'control/model', 'colocated'),
+        (pd, [{'host': n['host'], 'cards': n['cards']} for n in pd['deployment']['nodes']],
+         {n['host']: n['ports'] for n in pd['deployment']['nodes']}, 'decode',
+         '/work/tuner/decode/candidate', 'decode/model', 'pd-dual-host'),
+    ]
+    for recipe, nodes, ports, service, cwd, group, topology in cases:
+        kernel, context, perf = _kernel_context(tmp_path / topology, recipe, {
+            'nodes': nodes, 'service_ports': ports, 'lease_window_s': 1800}, site, monkeypatch)
+        overlay = context.workspace / 'candidate.json'
+        atomic_write_json(overlay, {service: {'cwd': cwd, 'env': {'PYTHONPATH': cwd}}})
+        original = kernel.prepare(context, 'o0')
+        result = kernel.prepare(context, 'c1', overlay)
+        assert result['task_id'] != original['task_id']
+        assert result['scenario'] == f'{topology}-existing-deploy-eval-perf'
+        request, envelope, compiled = _kernel_outputs(result)
+        assert request['task']['action'] == 'deploy_and_eval'
+        assert request['task']['on_idle'] == 'keep_service'
+        assert request['evaluation']['params'] == perf['params']
+        assert 'service' not in request['evaluation']
+        assert envelope['measurement']['repeats'] == 3
+        command = compiled['groups'][group]['commands'][0]
+        assert command['env']['PYTHONPATH'] == cwd
+        assert command['bootstrap'] == f'cd {cwd}'
+        assert request['evaluation']['tester']['container'] == {'id': site['container_id']}
+        if topology == 'colocated':
+            assert request['deployment']['instances'][0]['devices'] == [4]
+        else:
+            assert compiled['groups']['decode/model']['host'] == 'compute-decode'
+            argv = command['argv']
+            assert json.loads(argv[argv.index('--kv-transfer-config') + 1]) == json.loads(pd['deployment']['services'][1]['argv'][-1])
+            assert compiled['endpoint'] == 'http://192.0.2.10:8200'
+        with pytest.raises(ValueError, match='already prepared'):
+            kernel.prepare(context, 'c1')
+
+
+def test_kernel_pd_rejects_changes_outside_candidate_scope_and_grant(tmp_path, pd_recipe, monkeypatch):
+    recipe, site = pd_recipe
+    nodes = recipe['deployment']['nodes']
+    grant = {'nodes': [{'host': n['host'], 'cards': n['cards']} for n in nodes],
+             'service_ports': {n['host']: list(n['ports']) for n in nodes}, 'lease_window_s': 1800}
+    kernel, context, _ = _kernel_context(tmp_path, recipe, grant, site, monkeypatch)
+    overlay = context.workspace / 'candidate.json'
+    atomic_write_json(overlay, {'decode': {'env': {'PYTHONPATH': '/work/tuner/prefill/wrong-host'}}})
+    with pytest.raises(ValueError, match='inside the target workspace'):
+        kernel.prepare(context, 'c1', overlay)
+    grant['service_ports'][nodes[1]['host']].pop()
+    with pytest.raises(ValueError, match='ports exceed resource_grant'):
+        kernel.prepare(context, 'o0')

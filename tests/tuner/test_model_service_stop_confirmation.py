@@ -107,3 +107,40 @@ def test_cleanup_still_stops_model_service_registry_alongside_aisbench(tmp_path,
     (tmp_path / "evidence" / "model-service").mkdir(parents=True)
     manager.cleanup_workspace(tmp_path)
     assert calls == [str(tmp_path / "evidence" / "model-service")]
+
+
+@pytest.mark.parametrize('released', [True, False])
+def test_cleanup_pd_uses_owning_runtime_and_accepts_release(tmp_path, monkeypatch, released):
+    from domain_agents.common.model_service import manager, marked_process
+    from tuner.resources import aisbench_release
+
+    entry = _aisbench_task(tmp_path, 'k-dual')
+    service = {'ownership': 'owned', 'service_id': 'svc-k-dual', 'containers': {'p': {}, 'd': {}}}
+    (entry / 'service.json').write_text(json.dumps(service), encoding='utf-8')
+    if released:
+        (entry / 'state.json').write_text(json.dumps({
+            'task_id': entry.name, 'service_id': service['service_id'], 'state': 'RELEASED',
+        }), encoding='utf-8')
+    calls = []
+    monkeypatch.setattr(aisbench_release, 'stop', lambda *args: calls.append(args))
+    monkeypatch.setattr(marked_process, 'stop_marked_groups', lambda _: pytest.fail('PD requires its remote runtime'))
+    manager.cleanup_workspace(tmp_path)
+    assert calls == ([] if released else [(entry, service, 180.0)])
+    assert (entry / 'service.json').exists()
+
+
+def test_cleanup_pd_runtime_unavailable_does_not_claim_release(tmp_path, monkeypatch):
+    from domain_agents.common.model_service import manager
+    from tuner.resources import aisbench_release
+
+    entry = _aisbench_task(tmp_path, 'k-dual')
+    service = {'ownership': 'owned', 'service_id': 'svc-k-dual', 'containers': {'p': {}, 'd': {}}}
+    (entry / 'service.json').write_text(json.dumps(service), encoding='utf-8')
+
+    def offline(*_):
+        raise OSError('AISBench runtime unavailable')
+
+    monkeypatch.setattr(aisbench_release, 'stop', offline)
+    with pytest.raises(ValueError, match='AISBench runtime unavailable'):
+        manager.cleanup_workspace(tmp_path)
+    assert manager.aisbench_deployed_tasks(tmp_path) == [entry.name]

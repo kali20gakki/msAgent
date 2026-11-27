@@ -21,14 +21,18 @@ python <skill_dir>/scripts/resolve_e2e_config.py --config <config.yaml> --output
 
 profiling 需要在起服时启用本版本支持的配置；先 `vllm serve --help` 核对，常见 `--profiler-config '{"profiler":"torch","torch_profiler_dir":"<workspace>/profile"}'`。使用 torch_npu 的独立环境完成后续离线解析。启动配置改变时，记录双侧等价性与指纹，不能在候选侧独加影响性能的选项后直接比较。
 
-## 拉起与就绪
+## Kernel 的服务生命周期
+
+**Kernel 单机混部、单机 PD、双机 PD 都按 `kernel/agent.md` 使用 `aisbench-prepare` 和 aisbench-agent。** 首测、候选切换和回退用 `deploy_and_eval/perf`，释放用 `release_only`，以 AISBench 的结果为准。本技能仅提供环境与配方核对；下列共享 CLI 启停用于其他调用方，不是 Kernel 的备选起服路径。
+
+## 共享 CLI 调用方的拉起与就绪
 
 1. 使用共享 `python -m domain_agents.common.model_service` CLI 启动完整服务图。不能手工 setsid/nohup 另建一套生命周期。逐节点 stdout/stderr 写目标工作区，记录真正 PGID/PID、namespace、session_id 和所有权。不可只拼模型名而丢掉并行、端口、served-model-name 等旗标。
 2. 在输入规定超时内轮询 `/v1/models`，检查返回模型名与端口；检查启动日志和一次真实请求。模型冷加载可能数分钟，不能用固定短等待冒充就绪。
 3. 核对 Python import、隔离包/动态库/候选载体与 cache 路径，确认测的是指定实现；服务活着不等于修改已生效。
 4. 保存 `service.json`（本地操作记录，非框架 service_lease）和日志，记录模型、argv/env、PID/PGID、端口、设备、版本、实现 hash、启动/就绪时间、停止方法。
 
-## 切换与清场
+## 共享 CLI 调用方的切换与清场
 
 切换 original/model_best/candidate 时：停止并等待本次进程组 → 确认端口和设备释放 → 切换明确载体/加载路径/cache → 按原口径启动 → 重新核对加载和请求。不复用上一实现的活服务测下一实现。
 
@@ -44,24 +48,6 @@ PD 的 KV connector、角色参数、路由程序随框架版本不同，由已�
 
 全部部署信息可放在 e2e_config.yaml：services[].argv 直接写各角色完整命令数组，不强制创建节点启动脚本；模板中的 .sh 仅为可选封装。argv 不经 shell，不展开环境变量、管道或重定向；使用实际路径与 node/service.env，若需 shell 初始化则显式使用 bash -lc 并以 exec 启动前台服务。mechanism 只校验服务角色，不自动生成版本相关的 PD 参数。
 
-### Kernel 的两条部署路径
-
-- **单机 colocated（resolved.deployment 缺席）——经 aisbench-agent 派单。** 按 `agent.md` C 段组装 `deploy_and_eval/perf`（起服 + 首测一次派单）与 `release_only`（释放）的 top_input，由 aisbench-agent 经 deploy-eval-v2 执行。配置单源仍是冻结 recipe：`serve_command` 的旗标拆进 `instances[].args`（`--host`/`--port`/`--served-model-name`/`--tensor-parallel-size` 由 network/ports/served_name/len(devices) 派生，不写），`env` 进 `launch.env`，`devices`/`ports` 取 brief 的 `resource_grant`。部署登记在 `<allowed_root>/<task.id>/service.json`，复制到 `<workspace>/evidence/model-service/service.json` 作固定锚点（崩溃兜底按 `BENCH_TASK_ID` 进程标记收队，见下）。
-- **多目标 deployment（resolved.deployment 在场）——仍用共享 CLI。** Kernel 的状态目录固定 `<workspace>/evidence/model-service`，便于退出和崩溃兜底：
-
-```bash
-python -m domain_agents.common.model_service validate --resolved <recipe_ref> --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service
-python -m domain_agents.common.model_service probe --resolved <recipe_ref> --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service
-python -m domain_agents.common.model_service start --resolved <recipe_ref> --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service
-python -m domain_agents.common.model_service smoke --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service
-python -m domain_agents.common.model_service status --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service
-python -m domain_agents.common.model_service stop --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service
-```
-
-独立调用去掉 `--brief/--run-root`，选择自己的 state-dir。编排器 BASELINE 与 Kernel 单机路径都走 AISBench，不写编排器 service_lease 或 serve.pid；多目标路径由编排器登记在 baseline/deployment。
-
-按依赖层并发启动，逐目标健康检查，最后复查全图；smoke 从控制机请求公开入口。service.json 保存回执和日志尾，完整日志位于目标 `<node.workspace>/<session_id>/<service_id>/`。启动部分失败补偿所有已尝试服务，停止按反依赖顺序执行。无法确认停止时保留 unknown，阻止新部署，恢复连接后重试 stop。目标 supervisor 自带租期回收，Kernel cleanup 和 collect 额外兜底；到期仍允许 status/stop。
-
-候选切换——AISBench 路径：先 `release_only`，再以新派单 `deploy_and_eval`；候选隔离路径只写在 `launch.env` 的 PYTHONPATH/LD_LIBRARY_PATH/ASCEND_CUSTOM_OPP_PATH/TRITON_CACHE_DIR 与 `launch.bootstrap` 的 `cd` 里，须落在 scratch 目录内；资源、argv、角色和通信环境保持冻结。多目标路径：先 stop，再从冻结 recipe 复制候选 resolved 到 workspace，start 增加 `--candidate-resolved <candidate.json>`，只允许逐服务 cwd 及上述四个变量改到对应 node.workspace 内的隔离路径。源码/编译产物先经算子多目标流程落到目标，再验证真实 worker 加载指纹，无 fallback 才进入测量。
+按依赖层并发启动，逐目标健康检查，最后复查全图；smoke 从控制机请求公开入口。service.json 保存回执和日志尾，完整日志位于目标 `<node.workspace>/<session_id>/<service_id>/`。启动部分失败补偿所有已尝试服务，停止按反依赖顺序执行。无法确认停止时保留 unknown，阻止新部署，恢复连接后重试 stop。目标 supervisor 自带租期回收；到期仍允许 status/stop。
 
 跨主机 profiling 的采集/归档属于既有 profiling 模块；服务图能力不等于跨机 profiling 已验收。

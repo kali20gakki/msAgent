@@ -56,6 +56,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("validate-input")
     sub.add_parser("validate-output")
     sub.add_parser("render-prompt")
+    p = sub.add_parser("aisbench-prepare", help="Prepare the Kernel deployment and perf order")
+    p.add_argument("--sequence", required=True)
+    p.add_argument("--overlay", type=Path, help="Candidate loader paths and cwd by service ID")
     p = sub.add_parser("workflow-evaluate", help="Evaluate model rounds with verified candidate accounting")
     p.add_argument("--next-candidate-id")
     p.add_argument("--estimate-seconds", type=float)
@@ -172,6 +175,9 @@ def main(argv: list[str] | None = None) -> int:
                   + f"\n本地启动器解析的 run_root：{context.run_root}\nworkspace：{context.workspace}\n"
                   + "\nI/O 基于 domain_agent_io_contract.md v1.4（domain/slot 字段合并形）；domain='kernel' 即路由键。")
             return 0
+        elif args.command == "aisbench-prepare":
+            from .aisbench import prepare as prepare_aisbench
+            output = prepare_aisbench(context, args.sequence, args.overlay)
         elif args.command == "track-source":
             output = track_source(context, args.source_dir)
         elif args.command == "workflow-evaluate":

@@ -333,9 +333,8 @@ def cleanup_workspace(workspace):
       stopped through :class:`DeploymentManager`;
     * ``a/<task_id>/service.json`` — services the agent deployed through
       AISBench (``deploy_and_eval`` / ``deploy_only``). Their process groups
-      carry ``BENCH_TASK_ID=<task_id>``; the crash fallback stops them by that
-      marker because the agent session (and its runtime) is already gone and
-      cannot submit ``release``.
+      carry ``BENCH_TASK_ID=<task_id>``. The fallback stops local groups by
+      that marker and uses the AISBench runtime for services on remote nodes.
 
     Both are attempted; the first failure propagates after the other ran, so
     one dead registry never shields a live service from cleanup.
@@ -350,7 +349,10 @@ def cleanup_workspace(workspace):
             DeploymentManager(registry).stop()
         except Exception as exc:  # noqa: BLE001 - collect both, raise below
             errors.append(exc)
-    stopped = _stop_aisbench_deployments(workspace)
+    try:
+        stopped = _stop_aisbench_deployments(workspace)
+    except (OSError, ValueError) as exc:
+        errors.append(exc)
     if errors:
         raise errors[0]
     return {"stopped": True, "aisbench_tasks": stopped}
@@ -361,8 +363,7 @@ def aisbench_deployed_tasks(workspace) -> list[str]:
 
     AISBench 把每次部署登记在 ``<allowed_root>/<task_id>/service.json``；
     kernel 的 ``allowed_root`` 固定为 ``<workspace>/a``。释放后该文件由
-    AISBench runtime 保留（它不删任务目录），所以另看同目录的
-    ``service.released.json`` 不在场才算未释放。
+    AISBench runtime 保留，所以读取原任务的 RELEASED 状态或既有兜底收尾记录。
     """
     workspace = Path(workspace)
     root = workspace / "a"
@@ -378,33 +379,42 @@ def aisbench_deployed_tasks(workspace) -> list[str]:
             except (OSError, ValueError):
                 continue
             if isinstance(data, dict) and data.get("ownership") == "owned":
+                try:
+                    state = json.loads((entry / "state.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    state = {}
+                if (isinstance(state, dict) and state.get("task_id") == entry.name
+                        and state.get("service_id") == data.get("service_id") and state.get("state") == "RELEASED"):
+                    continue
                 tasks.append(entry.name)
     return tasks
 
 
 def _stop_aisbench_deployments(workspace) -> list[str]:
-    """按 ``BENCH_TASK_ID`` 收掉本工作区 AISBench 起的服；返回处理过的 task_id。
-
-    这是**崩溃兜底**，不是正常释放路径：正常路径由 agent 在收尾时派
-    ``release_only``（走 AISBench 的归属核验与逐资源 ``ABSENT_VERIFIED``）。
-    走到这里说明 agent 已经退了（崩溃/被杀/超时），它的 runtime 与 agent 同会话、
-    多半也不在场，所以不试协议、直接按标记收——判据与 AISBench 自己的释放
-    逻辑同一（只认 leader 带 ``BENCH_TASK_ID`` 的进程组，不扫 argv）。
-
-    不抛：兜底是「尽力把现场清干净」，一个任务清不掉不拦下一个。非 Linux
-    （无 ``/proc``）直接返回空表。
-    """
+    """Clean up local groups or ask the owning runtime to release remote services."""
     from domain_agents.common.model_service.marked_process import stop_marked_groups
 
-    handled = []
+    handled, errors = [], []
     for task_id in aisbench_deployed_tasks(workspace):
-        stop_marked_groups(task_id)
-        # 标记为已释放：崩溃路径下没有 agent 会话来写这个标记，不写的话下次
-        # cleanup 还会把它当活服务扫一遍（无害但会误报）
         entry = Path(workspace) / "a" / task_id
+        service_file = entry / "service.json"
         try:
-            (entry / "service.json").rename(entry / "service.released.json")
-        except OSError:
-            pass
-        handled.append(task_id)
+            service = json.loads(service_file.read_text(encoding="utf-8"))
+            if len(service.get("containers", {})) > 1:
+                # A local process scan cannot release a service on an SSH host.
+                from tuner.resources.aisbench_release import stop
+
+                stop(entry, service, 180.0)
+            else:
+                stop_marked_groups(task_id)
+                service_file.rename(entry / "service.released.json")
+            handled.append(task_id)
+        except FileNotFoundError:
+            # A concurrent local cleanup may already have archived the record.
+            if not (entry / "service.released.json").is_file():
+                errors.append(f"{task_id}: AISBench cleanup file not found")
+        except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
+            errors.append(f"{task_id}: {exc}")
+    if errors:
+        raise PlanError("AISBench cleanup: " + "; ".join(errors))
     return handled
