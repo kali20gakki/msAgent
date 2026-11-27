@@ -27,6 +27,10 @@ from typing import Any
 
 __all__ = ["ServiceHandle", "ServiceManager"]
 
+# AISBench「起服 + 性能基线」的派单身份；服务登记在 <run_dir>/a/<此值>/service.json。
+# 与 executors.aisbench_baseline.DEPLOY_TASK_ID / predicates.AISBENCH_DEPLOY_TASK 同值。
+AISBENCH_DEPLOY_TASK = "bd"
+
 # 停止服务时等待优雅退出的时长，超时后强制终止
 GRACEFUL_STOP_TIMEOUT_SEC = 30.0
 # 健康检查的轮询间隔
@@ -219,19 +223,23 @@ class ServiceManager:
     # ------------------------------------------------------------ 停止
 
     def stop(self, *, timeout_sec: float = GRACEFUL_STOP_TIMEOUT_SEC) -> bool:
-        """按 PID 文件记录的进程组终止服务。
+        """终止本 run 登记的服务。
 
         入：``timeout_sec`` 等待优雅退出的时长，超时则强制终止。
-        出：是否执行了终止操作（PID 文件不存在或进程已退出时返回 False）。
+        出：是否执行了终止操作（无登记或进程已退出时返回 False）。
 
-        先发 SIGTERM 给整个进程组，等待退出；仍存活则发 SIGKILL。完成后删除 PID
-        文件，避免后续误判服务仍在运行。
+        三条路径：多目标 deployment 走 registry.stop；AISBench 起的服按它打的
+        ``BENCH_TASK_ID`` 进程标记收队（与 AISBench 自己的 STOP_SCRIPT 同一判据
+        ——只杀本任务的进程组，不碰容器里其他进程），再把登记文件改名归档；
+        旧单机按 PID 文件 killpg。
         """
         registered = self.deployment_manager.read()
         if registered and registered["state"] != "stopped":
             self.deployment_manager.stop()
             self._clear_pid_file()
             return True
+        if self.deployed_service() is not None:
+            return self._stop_deployed(timeout_sec)
         pid = self.read_pid()
         if pid is None:
             return False
@@ -256,6 +264,23 @@ class ServiceManager:
         self._clear_pid_file()
         return True
 
+    def _stop_deployed(self, timeout_sec: float) -> bool:
+        """按 ``BENCH_TASK_ID`` 标记收 AISBench 起的服，归档登记文件。
+
+        出：是否找到了并终止了带标记的进程组。登记文件 ``service.json`` 改名为
+        ``service.released.json``——BL-5/BL-1 读它在场判「已登记/在线」，改名后
+        两门自然关；保留文件是给复盘看的。
+        """
+        from tuner.resources import aisbench_process
+
+        acted = aisbench_process.stop_marked_groups(AISBENCH_DEPLOY_TASK, timeout_sec)
+        path = self.run_dir / "a" / AISBENCH_DEPLOY_TASK / "service.json"
+        try:
+            path.rename(path.with_name("service.released.json"))
+        except OSError:
+            pass
+        return acted
+
     def read_pid(self) -> int | None:
         """入：无。出：PID 文件中记录的进程号；文件不存在或内容非法时返回 None。"""
         try:
@@ -264,14 +289,38 @@ class ServiceManager:
             return None
 
     def is_running(self) -> bool:
-        """入：无。出：PID 文件记录的进程是否仍存活。"""
+        """入：无。出：本 run 登记的服务是否仍存活。
+
+        三条读法按优先级：多目标 deployment 的 registry → AISBench 起的服
+        （``<run_dir>/a/<task>/service.json`` 在场即视为已登记，健康由
+        ``/v1/models`` 判）→ 旧单机 ``serve.pid`` 的进程活性。
+        """
         registered = self.deployment_manager.read()
         if registered and registered["state"] != "stopped":
             return self.deployment_manager.status(health=True)["state"] == "ready"
+        deployed = self.deployed_service()
+        if deployed is not None:
+            endpoint = str(deployed.get("endpoint") or "")
+            return _endpoint_healthy(endpoint)
         from tuner.state.reconcile import _pid_alive
 
         pid = self.read_pid()
         return pid is not None and _pid_alive(pid)
+
+    def deployed_service(self) -> dict[str, Any] | None:
+        """出：AISBench 起服的登记（``a/<task>/service.json``）；未部署时 None。
+
+        只读登记文件，不探活——「登记在不在」与「服务活不活」是两个事实，
+        调用方各取所需（BL-5 看前者、BL-1 看后者）。
+        """
+        path = self.run_dir / "a" / AISBENCH_DEPLOY_TASK / "service.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict) or data.get("ownership") != "owned":
+            return None
+        return data
 
     def _clear_pid_file(self) -> None:
         """出：无（删除 PID 文件与服务登记，避免后续误判服务仍在运行）。"""
@@ -348,3 +397,15 @@ def _default_health_check(port: int) -> bool:
     from tuner.resources.http import get_ok
 
     return get_ok(f"http://127.0.0.1:{port}/v1/models", timeout_sec=5.0)
+
+
+def _endpoint_healthy(endpoint: str) -> bool:
+    """入：``service.json`` 里的 ``endpoint``（形如 ``http://<ip>:<port>``）。
+    出：``<endpoint>/v1/models`` 是否返回 200。
+
+    AISBench 起服绑的是容器 IP 而非 loopback，所以这里按登记的 endpoint 探，
+    不能像单机路径那样写死 ``127.0.0.1``。
+    """
+    from tuner.resources.http import get_ok
+
+    return get_ok(f"{endpoint.rstrip('/')}/v1/models", timeout_sec=5.0)

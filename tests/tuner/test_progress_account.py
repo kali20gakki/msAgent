@@ -266,7 +266,7 @@ def test_enter_seeds_the_checklist_from_the_catalog(tmp_path: Path) -> None:
     progress.enter("BASELINE")
     checklist = _checklist_of(tmp_path, "baseline")
     assert [item["id"] for item in checklist] == [
-        "service.start", "env.snapshot", "baseline.aisbench_perf",
+        "baseline.aisbench_perf", "env.snapshot",
         "baseline.aisbench_gpqa", "report.baseline_summary",
     ]
     assert all(item["status"] == "pending" and item["rounds"] is None for item in checklist)

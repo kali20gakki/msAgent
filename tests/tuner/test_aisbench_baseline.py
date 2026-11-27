@@ -193,8 +193,8 @@ def test_baseline_repairs_only_undispatched_draft_and_replays_result(tmp_path, m
         elif prior == "delivery":
             atomic_write_json(delivery / "case/aisbench-report.json", {})
     monkeypatch.setattr(top_input, "validate", lambda _: {"valid": True})
-    monkeypatch.setattr(baseline, "_request", lambda *_: request)
-    monkeypatch.setattr(baseline, "_service_session", lambda *_: {"id": "original"})
+    monkeypatch.setattr(baseline, "_request", lambda *_, **__: request)
+    monkeypatch.setattr(baseline, "_service_session", lambda *_, **__: {"id": "original"})
     calls = []
 
     async def invoke(_config, _root, folder, _prompt, task_id, _timeout):
@@ -214,7 +214,9 @@ def test_baseline_repairs_only_undispatched_draft_and_replays_result(tmp_path, m
         atomic_write_json(Path(envelope["output"]["report"]), doc)
 
     monkeypatch.setattr(baseline, "_run_role", invoke)
-    context = RunnerContext(Task("perf", baseline.PERF, "BASELINE", 1, {"resolved": {}}), tmp_path)
+    # 本用例验的是「冻结派单的恢复语义」，与起服方式无关：走 eval_only 对已有
+    # 服务评测（perf 缺省会走 deploy_and_eval，那需要容器现场）。
+    context = RunnerContext(Task("perf", baseline.PERF, "BASELINE", 1, {"resolved": {}, "eval_only": True}), tmp_path)
     deps = SimpleNamespace(run_dir=tmp_path)
     first = baseline.execute(context, deps, "perf")
     if prior not in (None, "draft"):

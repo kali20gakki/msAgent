@@ -49,6 +49,10 @@ __all__ = [
 
 # 基线采样与重试下限
 MAX_RETRY = 2
+# AISBench「起服 + 性能基线」的派单身份：服务登记落在 <run>/a/<此值>/service.json。
+# 与 executors.aisbench_baseline.DEPLOY_TASK_ID 同值——谓词层不导执行器（成环），
+# 两处由契约测试钉住。
+AISBENCH_DEPLOY_TASK = "bd"
 
 
 
@@ -148,12 +152,20 @@ def freeze_predicate_inputs(
         baseline_dir / "env_versions.json"
     ) is not None
 
-    # 服务登记（BL-5）：进程、端口与卡的占用记录，由 service.start 落盘
+    # 服务登记（BL-5）：进程、端口与卡的占用记录。三种登记形态按优先级：
+    # ① 旧单机 service.start 写的 service_lease.json（pid）；② 多目标 deployment
+    #    的 session_id；③ AISBench 起服写的 <run>/a/bd/service.json（owned，
+    #    baseline.aisbench_perf 的 deploy_and_eval 派单落盘）。
     lease = _json_or_none(baseline_dir / "service_lease.json")
-    inputs["service_lease_registered"] = bool(lease and (lease.get("pid") or (lease.get("deployment") and lease.get("session_id"))))
+    deployed = _json_or_none(run_dir / "a" / AISBENCH_DEPLOY_TASK / "service.json")
+    inputs["service_lease_registered"] = bool(
+        (lease and (lease.get("pid") or (lease.get("deployment") and lease.get("session_id"))))
+        or (deployed and deployed.get("ownership") == "owned")
+    )
     if lease:
         inputs["service_lease_port"] = lease.get("port")
         inputs["service_pid_namespace"] = lease.get("pid_namespace")
+    inputs["aisbench_deployed_service"] = bool(deployed and deployed.get("ownership") == "owned")
 
     # --- BASELINE ---
     baseline = _json_or_none(baseline_dir / "baseline.json")
@@ -168,7 +180,7 @@ def freeze_predicate_inputs(
             baseline.get("baseline_protocol") == "aisbench-subagent/v1" and isinstance(baseline.get("gpqa"), dict)
         )
     inputs["serve_pid_present"] = _nonempty(baseline_dir / "serve.pid") or bool(
-        lease and lease.get("deployment") and lease.get("session_id"))
+        lease and lease.get("deployment") and lease.get("session_id")) or inputs["aisbench_deployed_service"]
 
     # --- 五查（世界重推导）---
     # state/world_checks.json 由协调器在每 tick 头部落盘（state.checks.

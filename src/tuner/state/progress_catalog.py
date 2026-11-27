@@ -18,9 +18,8 @@
 - 轮数来自 ``context.count("kind") < 模块常量`` 的比较（读常量值）；
   非常量比较（``len(...)``、局部变量）＝轮数运行时才知道
   （``rounds=None``，运行期由带号轮次实例补齐）；
-- agent 域函数（``_kernel_agent_plan``、``_domain_*``、``_ensure_service``
-  等辅助函数）不在归属表里，自然不解析——agent 相位与异常重启路径
-  不进步骤目录。
+- agent 域函数（``_kernel_agent_plan``、``_domain_*`` 等辅助函数）不在归属表
+  里，自然不解析——agent 相位与异常重启路径不进步骤目录。
 
 解析失败不抛（文件缺席、语法错）：返回空骨架，该 phase 无 checklist，
 前端退化为 outputs 事件流——目录是展示面，错不该拦业务。纯标准库。
@@ -50,8 +49,8 @@ class StepSpec:
 
 
 # 规划函数名 → state.json 的 phase key（与 progress.PHASE_CATALOG 对齐）。
-# 表里没有的函数（域函数 ``_domain_*``、``_kernel_brief_at_plan``、
-# ``_ensure_service`` 等辅助函数）不解析。
+# 表里没有的函数（域函数 ``_domain_*``、``_kernel_brief_at_plan`` 等辅助函数）
+# 不解析。
 HANDLER_OF_PHASE: dict[str, str] = {
     "_init": "initialization",
     "_preflight": "preflight",

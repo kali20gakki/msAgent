@@ -24,6 +24,11 @@ GPQA = "baseline.aisbench_gpqa"
 ACCURACY_PATH = "baseline/e2e/accuracy/gpqa.json"
 PERF_PATH = "baseline/e2e/perf_summary.json"
 DEFAULT_ACCURACY_MAX_OUT_LEN = 512
+# 原始服务「起服 + 性能基线」的派单身份；service.json 落在 <run>/a/<此值>/。
+DEPLOY_TASK_ID = "bd"
+# deploy_and_eval 派单比 eval_only 多一条准备链 + 模型冷加载（27B 级实测 931s），
+# agent 会话超时在评测超时之上另加这段。
+STARTUP_ALLOWANCE_SEC = 1800.0
 
 
 def read(path):
@@ -104,14 +109,90 @@ def _normalize(report, mode, task_id, delivery, service, params):
             "max_out_len": params["max_out_len"]}
 
 
+def _site(root, resolved):
+    """出：AISBench 部署派单需要的现场事实（同容器 self 节点）。
+
+    起服改由 AISBench 承担后，派单要带容器身份、网络与守卫根——这些是**现场
+    事实**，不来自 e2e_config.yaml，就地探测：
+
+    - ``container_id``：``/proc/self/cgroup`` 里的 64 位 docker 容器 ID；读不到
+      即拒——AISBench 对 borrowed container 要求完整不可变 ID，不按名字猜；
+    - ``ip``/``interface``：容器 IP 与网卡。**不能选 docker0**——服务绑这个
+      地址、评测客户端连同一个地址，loopback 连不到；
+    - ``machine_id``：容器内 ``/etc/machine-id``，AISBench check-ready 硬门槛；
+    - ``work_root``/``guard_root``/``deliverables_dir``：任务根落在 run 目录下
+      的固定位置（socket 路径 ≤107 字节的约束与 eval_only 同款）。
+    """
+    if not Path("/.dockerenv").exists():
+        raise ValueError("Run AISBench deployment inside the same Docker container as the model service")
+    container_id = None
+    try:
+        cgroup = Path("/proc/self/cgroup").read_text(encoding="ascii")
+    except OSError:
+        cgroup = ""
+    for match in re.finditer(r"[0-9a-f]{64}", cgroup):
+        container_id = match.group(0)
+        break
+    if container_id is None:
+        raise ValueError("Cannot determine the full 64-hex Docker container ID from /proc/self/cgroup")
+    machine_id = Path("/etc/machine-id").read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"[0-9a-f]{32}", machine_id):
+        raise ValueError("The deployment node needs a valid /etc/machine-id")
+    ip, interface = _container_address()
+    work = root / "a"
+    if len(os.fsencode(work / ".runtime/control.sock")) > 107:
+        raise ValueError("Run directory is too deep for the AISBench control socket")
+    if any(path.is_symlink() for path in (work, *work.parents)):
+        raise ValueError("AISBench work directory must not contain symlinks")
+    return {
+        "container_id": container_id,
+        "ip": ip,
+        "interface": interface,
+        "python": sys.executable,
+        "work_root": str(work),
+        "guard_root": str(root / "a-guard"),
+        "machine_id": machine_id,
+        "deliverables_dir": str(root / "baseline/aisbench/delivery"),
+    }
+
+
+def _container_address():
+    """出：``(容器 IPv4, 网卡名)``。网卡取默认路由所在项，IPv4 取 ``hostname -I``
+    的首个地址；任一探不到即拒——AISBench 要求 ``network`` 必填，不现场猜。
+    """
+    try:
+        routes = Path("/proc/net/route").read_text(encoding="ascii").splitlines()[1:]
+    except OSError:
+        routes = []
+    iface = None
+    for line in routes:
+        columns = line.split()
+        if len(columns) > 2 and columns[1] == "00000000":
+            iface = columns[0]
+            break
+    if iface is None:
+        raise ValueError("Cannot determine the container's primary network interface")
+    import subprocess
+
+    try:
+        out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=5, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("Cannot determine the container's IPv4 address (hostname -I failed)") from None
+    ips = [token for token in out.split() if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", token)]
+    if not ips:
+        raise ValueError("The container has no IPv4 address")
+    return ips[0], iface
+
+
 def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec=None,
-             accuracy_load=None, timeout_seconds=None, service_prefix="baseline"):
+             accuracy_load=None, timeout_seconds=None, service_prefix="baseline",
+             deploy_site=None):
     if not Path("/.dockerenv").exists():
         raise ValueError("Run AISBench evaluation inside the same Docker container as the model service")
     ais = resolved["aisbench_args"]
     preflight = read(root / "baseline/preflight_report.json") or {}
     spec = spec if spec is not None else read(root / "bench_spec.json")["perf"]
-    task_id = task_id or ("bp" if mode == "perf" else "ba")
+    task_id = task_id or ("bd" if deploy_site is not None else "bp" if mode == "perf" else "ba")
     work = root / "a"
     if len(os.fsencode(work / task_id / ".runtime/control.sock")) > 107:
         raise ValueError("Run directory is too deep for the AISBench control socket")
@@ -140,9 +221,12 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
         public = next(service for service in deployment["services"] if service["id"] == endpoint["service"])
         readiness = public.get("readiness") or {}
         health_path = endpoint.get("health_path") or urlsplit(readiness.get("url", "")).path or health_path
+    # 服务地址：AISBench 起服时 --host 绑容器 IP（见 aisbench_deploy 模块头），
+    # 评测客户端必须连同一地址；多目标/旧形态沿用配置里的 host。
+    service_host = deploy_site["ip"] if deploy_site is not None else ais["host"]
     tester = {"host": "local", "work_root": str(work), "python": str(python), "aisbench": str(executable),
               "host_python": sys.executable, "model_path": ais["model_path"], "machine_id": machine_id}
-    service = {"service_id": service_id, "endpoint": f"http://{ais['host']}:{ais['port']}",
+    service = {"service_id": service_id, "endpoint": f"http://{service_host}:{ais['port']}",
                "model": ais["model_name"], "health_path": health_path}
     evaluation = {"service": service, "tester": tester}
     if mode == "perf":
@@ -194,21 +278,81 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
     if timeout_seconds is not None:
         params["timeout_seconds"] = timeout_seconds
     evaluation["params"] = params
+    if deploy_site is not None:
+        # 起服并入本次派单：AISBench 先按 deployment 起服，再对它自己起的服务
+        # 评测。服务由它自己登记（service.json），派单不再指认 evaluation.service。
+        from tuner.executors.aisbench_deploy import translate
+
+        request = translate(resolved, task_id=task_id, site={**deploy_site, "deliverables_dir": str(delivery)})
+        request["task"]["eval_mode"] = mode
+        evaluation.pop("service", None)
+        request["evaluation"] = evaluation
+        return request
     return {"schema_version": "top-input/2", "task": {"id": task_id, "action": "eval_only", "eval_mode": mode,
                                                       "control_node": "control"},
             "nodes": {"control": {"host": "local", "allowed_root": str(work), "python": sys.executable}},
             "evaluation": evaluation, "deliverables": {"local_dir": str(delivery)}, "constraints": []}
 
 
-def _service_session(deps, resolved):
+def _deployed_service(root, task_id):
+    """出：AISBench 本次部署落盘的 ``service.json``；未部署时 None。
+
+    路径固定在 ``<allowed_root>/<task_id>/service.json``（owned_executor 写）。
+    它就是 BL 门禁要的「服务登记」：``service_id``/``endpoint``/``model``/
+    ``health_path``/``ownership``。
+    """
+    return read(root / "a" / task_id / "service.json")
+
+
+def _service_session(deps, resolved, *, root=None):
+    """出：原始服务的会话身份（贯穿 perf → gpqa → 后续轮次的不变式锚）。
+
+    三条读法按优先级：多目标 deployment 的 session_id → AISBench 起的服的
+    ``service_id``（``root`` 给出时读 ``<root>/a/bd/service.json``）→ 旧形态的
+    ``serve.pid`` + 租约 ``started_at``。服务不健康一律拒——身份对但服务死了
+    的读数不可信。
+    """
     identity = _deployment_identity(_deployment_snapshot(deps, resolved))
     if identity is not None:
         return {"id": identity["session_id"], "deployment": identity}
+    port = int(resolved["aisbench_args"]["port"])
+    if root is not None:
+        deployed = _deployed_service(root, DEPLOY_TASK_ID)
+        if deployed and deployed.get("ownership") == "owned":
+            if not deps.service_ok(port):
+                raise ValueError("AISBench-deployed service is not healthy")
+            return {"id": deployed["service_id"], "deployment": None}
     lease = read(deps.run_dir / "baseline/service_lease.json") or {}
     pid = deps.service_manager().read_pid()
-    if not pid or not deps.service_ok(int(resolved["aisbench_args"]["port"])):
+    if not pid or not deps.service_ok(port):
         raise ValueError("Original service is not healthy")
     return {"id": str(pid), "started_at": lease.get("started_at")}
+
+
+def _deployed_identity(root, task_id):
+    """出：AISBench 部署登记的服务三元组 ``(service_id, endpoint, model)``；验账用它。"""
+    deployed = _deployed_service(root, task_id)
+    if not deployed or deployed.get("ownership") != "owned":
+        raise ValueError("AISBench did not register the deployed service")
+    return {"service_id": deployed["service_id"], "endpoint": deployed["endpoint"],
+            "model": deployed["model"]}
+
+
+def _current_session(deps, resolved, root, task_id, deploy_site):
+    """出：此刻的服务会话身份——deploy 路径读 service.json，其余走 _service_session。"""
+    if deploy_site is not None:
+        return {"id": _deployed_identity(root, task_id)["service_id"], "deployment": None}
+    return _service_session(deps, resolved, root=root)
+
+
+def _deployed_service(root, task_id):
+    """出：AISBench 本次部署落盘的 ``service.json``；未部署时 None。
+
+    路径固定在 ``<allowed_root>/<task_id>/service.json``（owned_executor 写）。
+    它就是 BL 门禁要的「服务登记」：``service_id``/``endpoint``/``model``/
+    ``health_path``/``ownership``。
+    """
+    return read(root / "a" / task_id / "service.json")
 
 
 async def _run_role(config, root, folder, prompt, task_id, timeout):
@@ -250,8 +394,17 @@ def execute(context, deps, mode):
     resolved = context.task.params["resolved"]
     rel = PERF_PATH if mode == "perf" else ACCURACY_PATH
     try:
-        session = _service_session(deps, resolved)
-        request = _request(root, mode, resolved, session)
+        # 原始服务的性能基线由 AISBench 一次派单完成「起服 + 评测」：起服参数经
+        # aisbench_deploy 翻成 deploy_and_eval，服务由 AISBench 登记在
+        # <run>/a/<task_id>/service.json。多目标 deployment 形态与 GPQA/候选复验
+        # 仍走 eval_only 对已有服务评测。
+        deploy_site = None
+        if mode == "perf" and resolved.get("deployment") is None and not context.task.params.get("eval_only"):
+            deploy_site = _site(root, resolved)
+            session = {"id": DEPLOY_TASK_ID, "deployment": None}
+        else:
+            session = _service_session(deps, resolved, root=root)
+        request = _request(root, mode, resolved, session, deploy_site=deploy_site)
         task_id = request["task"]["id"]
         folder = root / "baseline/aisbench" / mode
         folder.mkdir(parents=True, exist_ok=True)
@@ -278,9 +431,14 @@ def execute(context, deps, mode):
         atomic_write_json(envelope, {"schema_version": 1, "purpose": f"Original baseline {mode}",
                                     "top_input": str(top), "output": {"report": str(report_path)}})
         previous_report = read(report_path)
-        if previous_report is None or (previous_report.get("status") or {}).get("cleanup") == "UNKNOWN":
+        needs_dispatch = previous_report is None or (
+            previous_report.get("status") or {}
+        ).get("cleanup") == "UNKNOWN"
+        if deploy_site is not None and _deployed_service(root, task_id) is None:
+            needs_dispatch = True
+        if needs_dispatch:
             params = request["evaluation"]["params"]
-            timeout = float(params.get("timeout_seconds", 3600)) + 300
+            timeout = float(params.get("timeout_seconds", 3600)) + STARTUP_ALLOWANCE_SEC
             deadline = context.extra.get("run_deadline")
             if deadline is not None:
                 timeout = min(timeout, deadline - time.monotonic())
@@ -288,14 +446,25 @@ def execute(context, deps, mode):
             config = Path(str(files("domain_agents.kernel") / "agent-sdk.yaml"))
             state = "Recovery: inspect the existing request, cursor and nonce before submitting any operation." if recover else "First dispatch."
             locality = "Use the local tester and set self=true on the control publication target."
+            order = ("Deploy the model with the frozen deployment and then run exactly one perf case against "
+                     "the service you deployed. Keep the service after evaluation (on_idle=keep_service). "
+                     if deploy_site is not None else
+                     "Run exactly one evaluation case. ")
             run_coroutine(_run_role(config, root, folder, f"AISBench package root: {pkg}\n"
                                   f"Use the frozen envelope {envelope}. Runtime task root is {runtime}; "
                                   f"delivery directory is {delivery}. {locality}\n{state} "
-                                  "Run exactly one evaluation case. If it already started, recover its status by the original "
-                                  "identity and finish collecting the evidence; do not submit another eval.", task_id, timeout))
-        metrics = _normalize(read(report_path), mode, task_id, evidence_roots, request["evaluation"]["service"],
+                                  f"{order}If it already started, recover its status by the original "
+                                  "identity and finish collecting the evidence; do not submit another operation.", task_id, timeout))
+        if deploy_site is not None:
+            expected_service = _deployed_identity(root, task_id)
+            session = {"id": expected_service["service_id"], "deployment": None}
+        else:
+            expected_service = request["evaluation"]["service"]
+        metrics = _normalize(read(report_path), mode, task_id, evidence_roots, expected_service,
                              request["evaluation"]["params"])
-        if _service_session(deps, resolved) != session:
+        # 服务身份贯穿 perf → gpqa → 后续轮次：验账后再核一次没变。AISBench 起的
+        # 服身份在 service.json，旧形态在租约/PID 文件——两条读法都走 _current_session。
+        if _current_session(deps, resolved, root, task_id, deploy_site) != session:
             raise ValueError("Original service changed during baseline evaluation")
         report = read(report_path)
         raw_refs = _report_refs(report, mode)

@@ -589,19 +589,22 @@ class FakeServiceManager:
         return True
 
 
-def test_service_start_uses_resolved_command(tmp_path):
-    """启动命令取自已解析配置，成功后指标带出进程号与端口供生效态登记。"""
+def test_service_start_refuses_single_machine_form_and_points_to_aisbench(tmp_path):
+    """单机 serve_command 形态不再由 service.start 起服——并入 baseline.aisbench_perf。
+
+    起服只剩 AISBench 一份（deploy_and_eval 派单）。旧 run resume 时任务账里可能
+    还有 service.start 行，执行器必须明确拒收并指路，不能静默成功或猜测命令行。
+    """
     from tuner.executors import service
 
     manager = FakeServiceManager()
     deps = make_deps(tmp_path, services=manager)
     result = service.start(
-        make_context("service.start", {"resolved": RESOLVED, "health_timeout_sec": 1}),
-        deps,
+        make_context("service.start", {"resolved": RESOLVED, "health_timeout_sec": 1}), deps
     )
-    assert result.ok
-    assert manager.started == [RESOLVED["serve_command"]]
-    assert result.metrics["port"] == 8000 and result.metrics["reused"] is False
+    assert result.status == "failed" and result.error_class == "contract_violation"
+    assert "baseline.aisbench_perf" in result.error, "拒文须指明起服已并入哪个任务"
+    assert manager.started == [] and manager.stop_calls == 0, "拒收不得产生任何副作用"
 
 
 def test_service_start_reads_resolved_from_disk(tmp_path):
@@ -610,54 +613,36 @@ def test_service_start_reads_resolved_from_disk(tmp_path):
 
     deps = make_deps(tmp_path, services=FakeServiceManager())
     write_json(deps.run_dir / "baseline" / "resolved.json", RESOLVED)
-    result = service.start(
-        make_context("service.start", {"health_timeout_sec": 1}), deps
-    )
-    assert result.ok
+    result = service.start(make_context("service.start", {"health_timeout_sec": 1}), deps)
+    # 读到了盘上的 RESOLVED（单机形态）→ 按单机形态拒收指路，而非报「缺少已解析配置」
+    assert result.status == "failed" and "baseline.aisbench_perf" in result.error
 
 
-def test_service_start_stops_service_that_never_became_healthy(tmp_path):
-    """未就绪的服务必须停掉：否则它继续占着卡与端口，下次启动必然失败。"""
+def test_service_start_still_deploys_multi_target_form(tmp_path):
+    """多目标 deployment 形态仍由 service.start 起服（不在本刀替换范围）。"""
     from tuner.executors import service
 
-    manager = FakeServiceManager(healthy=False)
+    deployed = {"id": "n1", "mechanism": "single"}
+
+    class Deploying(FakeServiceManager):
+        def __init__(self):
+            super().__init__()
+            self.deployed_with = None
+
+        def start_deployment(self, plan, *, timeout_sec=None):
+            self.deployed_with = (plan, timeout_sec)
+            return {"session_id": "sess-1", "state": "ready",
+                    "deployment": {"endpoint": {"port": 8000}}}
+
+    manager = Deploying()
     deps = make_deps(tmp_path, services=manager)
     result = service.start(
-        make_context(
-            "service.start", {"resolved": RESOLVED, "health_timeout_sec": 0.01}
-        ),
-        deps,
+        make_context("service.start", {"resolved": {"deployment": deployed}, "health_timeout_sec": 7}), deps
     )
-    assert result.status == "failed"
-    assert result.error_class == "timeout", "超时属基础设施类失败，允许重试"
-    assert manager.stop_calls == 1
-
-
-def test_service_start_reuses_running_service(tmp_path):
-    """已有服务存活时默认复用，不重复拉起——重复启动会端口冲突且显存不足。"""
-    from tuner.executors import service
-
-    manager = FakeServiceManager(running=True)
-    deps = make_deps(tmp_path, services=manager)
-    result = service.start(make_context("service.start", {"resolved": RESOLVED}), deps)
-    assert result.ok and result.metrics["reused"] is True
+    assert result.ok, result.error
+    assert manager.deployed_with == (deployed, 7)
+    assert result.metrics["session_id"] == "sess-1" and result.metrics["port"] == 8000
     assert manager.started == []
-
-
-def test_service_start_restarts_when_reuse_disabled(tmp_path):
-    """显式要求不复用时先停后起，用于回灌后必须加载新代码的场景。"""
-    from tuner.executors import service
-
-    manager = FakeServiceManager(running=True)
-    deps = make_deps(tmp_path, services=manager)
-    service.start(
-        make_context(
-            "service.start",
-            {"resolved": RESOLVED, "reuse_running": False, "health_timeout_sec": 1},
-        ),
-        deps,
-    )
-    assert manager.stop_calls == 1 and len(manager.started) == 1
 
 
 def test_service_start_rejects_missing_command(tmp_path):
