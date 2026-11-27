@@ -27,8 +27,11 @@ PROFILER_SKILLS = {"op-mfu-profiler"}
 PROFILE_AGENT_ROLE = "profile-agent"
 PROFILE_AGENT_SKILLS = {"vllm-ascend-profiling-collect", "operator-npu-analyzer"}
 AISBENCH_AGENT_ROLE = "aisbench-agent"
-# 只做 eval_only：deploy-eval-v2 的部署/释放技能本次不接入。
-AISBENCH_AGENT_SKILLS = {"ascend-llm-router", "ascend-llm-plan", "ascend-llm-eval"}
+# 五个阶段技能全装：按 top_input 的 task.action 只做指定的一件——eval_only /
+# deploy_only / deploy_and_eval / release_only。kernel 的单机起服并入 deploy_and_eval
+# 派单后，部署与释放也经它执行；保留/回退/循环停止判定仍留 kernel 角色。
+AISBENCH_AGENT_SKILLS = {"ascend-llm-router", "ascend-llm-plan", "ascend-llm-deployment",
+                         "ascend-llm-eval", "ascend-llm-release"}
 AISBENCH_AGENT_PROMPT = ROOT / "src/domain_agents/aisbench/AGENT.md"
 MIGRATED_SCRIPTS = {
     "tuning-evidence-report": ("e2e_projection_report.py",),
@@ -54,14 +57,18 @@ class KernelRoleTextTests(unittest.TestCase):
         for name in ("hotspot-op-attribution", "ascend-op-rebuild", "vllm-operator-e2e-test",
                       "operator-accuracy-suite-generator", "operator-performance-suite-generator",
                       "vllm-model-service", "aisbench-agent", "deploy-eval-v2", "eval_only",
-                      "eval_only/perf", "--candidate-resolved",
+                      "deploy_and_eval", "release_only", "on_idle=keep_service",
+                      "resource_grant.nodes[0].cards", "launch.bootstrap",
                       "aisbench/perf/top_input.json", "aisbench-model-benchmark",
                       "profile-agent", "op-mfu-profiler", "<workspace>/a", "control.sock",
                       "107", "软链接", "metric_stage", "shared_prefix_ratio"):
             self.assertIn(name, prompt)
+        # 单机路径不再教 model_service CLI 起服（并入 deploy_and_eval 派单）；多目标
+        # deployment 仍走共享 CLI，但那条指令在 vllm-model-service SKILL.md 里。
         for name in ("model-profiling-analysis", "baseline/anchor.json", "anchor_sha256",
                      "accuracy_max_drop_pp", "accuracy_max_truncated_pct", "GPQA-Diamond",
-                     "launch_overrides", "env_prepend", "deployment-migration.md"):
+                     "launch_overrides", "env_prepend", "deployment-migration.md",
+                     "model_service start", "--candidate-resolved"):
             self.assertNotIn(name, prompt)
         for phrase in ("源码定位", "编译", "生效", "精度", "性能", "E2E", "回退", "data_json"):
             self.assertIn(phrase, prompt)
@@ -77,16 +84,20 @@ class KernelRoleTextTests(unittest.TestCase):
         self.assertEqual(front["name"], AISBENCH_AGENT_ROLE)
         self.assertTrue(str(front["description"]).strip())
         for phrase in ("aisbench-task.json", "top_input", "validate-top-input", "eval_only",
+                       "deploy_and_eval", "release_only", "keep_service",
                        "repeats", "parse_aisbench_result.py",
                        "throughput_qps ← output_throughput", "metric_stage", "accuracy-evidence.json",
                        "`self: true`", "不填 `container` 或 `container_work_root`",
                        "GPQA-Diamond", "data_json", "ascend-llm-router",
                        # 接单前路径检查与物化规则（真机 115 的三类失败）。
                        "control.sock", "107", "realpath", "不物化 `shared_prefix_ratio`",
-                       "SUMMARY_TIMING_MISMATCH", "timeout_seconds"):
+                       "SUMMARY_TIMING_MISMATCH", "timeout_seconds",
+                       # 部署/释放接入：五个阶段技能按 action 加载；keep_service 下 runtime 须留着。
+                       "ascend-llm-deployment", "ascend-llm-release", "runtime_alive",
+                       "RESOURCE_BUSY", "ABSENT_VERIFIED"):
             self.assertIn(phrase, text)
-        # 部署/释放不接入：信封不再有启动环境覆盖，也不教部署技能。
-        for phrase in ("launch_overrides", "env_prepend", "ascend-llm-deployment", "ascend-llm-release"):
+        # 信封仍不带启动环境覆盖——部署参数全在 top_input 的 deployment 里，不走信封旁路。
+        for phrase in ("launch_overrides", "env_prepend"):
             self.assertNotIn(phrase, text)
         # 子代理按 <pkg>/../common/... 调用性能归一化脚本。
         script = (AISBENCH_AGENT_PROMPT.parent / "../common/skills/tuner/aisbench-model-benchmark/"

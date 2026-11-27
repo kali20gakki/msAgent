@@ -324,9 +324,87 @@ class DeploymentManager:
 
 
 def cleanup_workspace(workspace):
-    """Collect-side fallback after a domain crash, scoped to its own registry."""
+    """Collect-side fallback after a domain crash, scoped to its own registry.
+
+    Two registries can live in one workspace, by whichever launch path the
+    domain agent used:
+
+    * ``evidence/model-service`` — the shared ``model_service`` CLI registry,
+      stopped through :class:`DeploymentManager`;
+    * ``a/<task_id>/service.json`` — services the agent deployed through
+      AISBench (``deploy_and_eval`` / ``deploy_only``). Their process groups
+      carry ``BENCH_TASK_ID=<task_id>``; the crash fallback stops them by that
+      marker because the agent session (and its runtime) is already gone and
+      cannot submit ``release``.
+
+    Both are attempted; the first failure propagates after the other ran, so
+    one dead registry never shields a live service from cleanup.
+    """
     workspace = Path(workspace)
+    errors = []
     registry = workspace / "evidence" / "model-service"
-    if registry.is_symlink() or not registry.resolve().is_relative_to(workspace.resolve()):
-        raise PlanError("domain service registry escapes workspace")
-    return DeploymentManager(registry).stop()
+    if registry.is_dir():
+        if registry.is_symlink() or not registry.resolve().is_relative_to(workspace.resolve()):
+            raise PlanError("domain service registry escapes workspace")
+        try:
+            DeploymentManager(registry).stop()
+        except Exception as exc:  # noqa: BLE001 - collect both, raise below
+            errors.append(exc)
+    stopped = _stop_aisbench_deployments(workspace)
+    if errors:
+        raise errors[0]
+    return {"stopped": True, "aisbench_tasks": stopped}
+
+
+def aisbench_deployed_tasks(workspace) -> list[str]:
+    """出：本工作区经 AISBench 部署且尚未释放的 task_id 列表。
+
+    AISBench 把每次部署登记在 ``<allowed_root>/<task_id>/service.json``；
+    kernel 的 ``allowed_root`` 固定为 ``<workspace>/a``。释放后该文件由
+    AISBench runtime 保留（它不删任务目录），所以另看同目录的
+    ``service.released.json`` 不在场才算未释放。
+    """
+    workspace = Path(workspace)
+    root = workspace / "a"
+    if not root.is_dir() or root.is_symlink():
+        return []
+    tasks = []
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir() or entry.is_symlink():
+            continue
+        if (entry / "service.json").is_file() and not (entry / "service.released.json").exists():
+            try:
+                data = json.loads((entry / "service.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("ownership") == "owned":
+                tasks.append(entry.name)
+    return tasks
+
+
+def _stop_aisbench_deployments(workspace) -> list[str]:
+    """按 ``BENCH_TASK_ID`` 收掉本工作区 AISBench 起的服；返回处理过的 task_id。
+
+    这是**崩溃兜底**，不是正常释放路径：正常路径由 agent 在收尾时派
+    ``release_only``（走 AISBench 的归属核验与逐资源 ``ABSENT_VERIFIED``）。
+    走到这里说明 agent 已经退了（崩溃/被杀/超时），它的 runtime 与 agent 同会话、
+    多半也不在场，所以不试协议、直接按标记收——判据与 AISBench 自己的释放
+    逻辑同一（只认 leader 带 ``BENCH_TASK_ID`` 的进程组，不扫 argv）。
+
+    不抛：兜底是「尽力把现场清干净」，一个任务清不掉不拦下一个。非 Linux
+    （无 ``/proc``）直接返回空表。
+    """
+    from domain_agents.common.model_service.marked_process import stop_marked_groups
+
+    handled = []
+    for task_id in aisbench_deployed_tasks(workspace):
+        stop_marked_groups(task_id)
+        # 标记为已释放：崩溃路径下没有 agent 会话来写这个标记，不写的话下次
+        # cleanup 还会把它当活服务扫一遍（无害但会误报）
+        entry = Path(workspace) / "a" / task_id
+        try:
+            (entry / "service.json").rename(entry / "service.released.json")
+        except OSError:
+            pass
+        handled.append(task_id)
+    return handled

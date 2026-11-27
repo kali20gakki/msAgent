@@ -1,5 +1,6 @@
 """Stopping a shared model service must confirm the whole process group."""
 import errno
+import json
 
 import pytest
 
@@ -43,3 +44,66 @@ def test_stop_request_outlasts_grace_and_force_kill(tmp_path):
     manager._request(state, service, "stop")
     assert calls[0]["spec"]["stop_grace"] == 30
     assert calls[1]["timeout"] >= calls[0]["spec"]["stop_grace"] + 5
+
+
+# ---------------------------------------------------------------- AISBench 登记的崩溃兜底
+
+
+def _aisbench_task(workspace, task_id, *, released=False):
+    entry = workspace / "a" / task_id
+    entry.mkdir(parents=True)
+    name = "service.released.json" if released else "service.json"
+    (entry / name).write_text(json.dumps({"ownership": "owned", "service_id": "svc-" + task_id}), encoding="utf-8")
+    return entry
+
+
+def test_cleanup_lists_only_unreleased_owned_aisbench_tasks(tmp_path):
+    from domain_agents.common.model_service.manager import aisbench_deployed_tasks
+
+    _aisbench_task(tmp_path, "d-o0")
+    _aisbench_task(tmp_path, "d-c3", released=True)
+    external = tmp_path / "a" / "x"
+    external.mkdir(parents=True)
+    (external / "service.json").write_text(json.dumps({"ownership": "external"}), encoding="utf-8")
+    assert aisbench_deployed_tasks(tmp_path) == ["d-o0"]
+
+
+def test_cleanup_stops_aisbench_services_by_marker_and_marks_released(tmp_path, monkeypatch):
+    """AISBench 起的服不在 model-service registry 里：兜底按 BENCH_TASK_ID 收队。"""
+    from domain_agents.common.model_service import manager, marked_process
+
+    stopped = []
+    monkeypatch.setattr(marked_process, "stop_marked_groups", lambda task_id: stopped.append(task_id))
+    _aisbench_task(tmp_path, "d-o0")
+    result = manager.cleanup_workspace(tmp_path)
+    assert stopped == ["d-o0"], "每个未释放的 owned 任务都要按标记收一次"
+    assert result == {"stopped": True, "aisbench_tasks": ["d-o0"]}
+    assert not (tmp_path / "a" / "d-o0" / "service.json").exists()
+    assert (tmp_path / "a" / "d-o0" / "service.released.json").is_file(), "兜底后要标记已释放，否则下次 cleanup 还会扫它"
+    assert manager.aisbench_deployed_tasks(tmp_path) == [], "幂等：第二次 cleanup 不再当活服务"
+
+
+def test_cleanup_without_any_registry_is_a_noop(tmp_path):
+    from domain_agents.common.model_service.manager import cleanup_workspace
+
+    assert cleanup_workspace(tmp_path) == {"stopped": True, "aisbench_tasks": []}
+
+
+def test_cleanup_still_stops_model_service_registry_alongside_aisbench(tmp_path, monkeypatch):
+    """两条登记并存时都收：一个死登记不能挡住另一个活服务。"""
+    from domain_agents.common.model_service import manager
+
+    calls = []
+
+    class _Registry:
+        def __init__(self, registry):
+            self.registry = registry
+
+        def stop(self):
+            calls.append(str(self.registry))
+
+    monkeypatch.setattr(manager, "DeploymentManager", _Registry)
+    _aisbench_task(tmp_path, "d-o0")
+    (tmp_path / "evidence" / "model-service").mkdir(parents=True)
+    manager.cleanup_workspace(tmp_path)
+    assert calls == [str(tmp_path / "evidence" / "model-service")]

@@ -44,7 +44,10 @@ PD 的 KV connector、角色参数、路由程序随框架版本不同，由已�
 
 全部部署信息可放在 e2e_config.yaml：services[].argv 直接写各角色完整命令数组，不强制创建节点启动脚本；模板中的 .sh 仅为可选封装。argv 不经 shell，不展开环境变量、管道或重定向；使用实际路径与 node/service.env，若需 shell 初始化则显式使用 bash -lc 并以 exec 启动前台服务。mechanism 只校验服务角色，不自动生成版本相关的 PD 参数。
 
-Kernel 的状态目录固定 `<workspace>/evidence/model-service`，便于退出和崩溃兜底：
+### Kernel 的两条部署路径
+
+- **单机 colocated（resolved.deployment 缺席）——经 aisbench-agent 派单。** 按 `agent.md` C 段组装 `deploy_and_eval/perf`（起服 + 首测一次派单）与 `release_only`（释放）的 top_input，由 aisbench-agent 经 deploy-eval-v2 执行。配置单源仍是冻结 recipe：`serve_command` 的旗标拆进 `instances[].args`（`--host`/`--port`/`--served-model-name`/`--tensor-parallel-size` 由 network/ports/served_name/len(devices) 派生，不写），`env` 进 `launch.env`，`devices`/`ports` 取 brief 的 `resource_grant`。部署登记在 `<allowed_root>/<task.id>/service.json`，复制到 `<workspace>/evidence/model-service/service.json` 作固定锚点（崩溃兜底按 `BENCH_TASK_ID` 进程标记收队，见下）。
+- **多目标 deployment（resolved.deployment 在场）——仍用共享 CLI。** Kernel 的状态目录固定 `<workspace>/evidence/model-service`，便于退出和崩溃兜底：
 
 ```bash
 python -m domain_agents.common.model_service validate --resolved <recipe_ref> --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service
@@ -55,10 +58,10 @@ python -m domain_agents.common.model_service status --brief <brief> --run-root <
 python -m domain_agents.common.model_service stop --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service
 ```
 
-独立调用去掉 `--brief/--run-root`，选择自己的 state-dir。编排器用同一个 Python 库，注册在 baseline/deployment；Kernel 不写编排器 service_lease 或 serve.pid。
+独立调用去掉 `--brief/--run-root`，选择自己的 state-dir。编排器 BASELINE 与 Kernel 单机路径都走 AISBench，不写编排器 service_lease 或 serve.pid；多目标路径由编排器登记在 baseline/deployment。
 
 按依赖层并发启动，逐目标健康检查，最后复查全图；smoke 从控制机请求公开入口。service.json 保存回执和日志尾，完整日志位于目标 `<node.workspace>/<session_id>/<service_id>/`。启动部分失败补偿所有已尝试服务，停止按反依赖顺序执行。无法确认停止时保留 unknown，阻止新部署，恢复连接后重试 stop。目标 supervisor 自带租期回收，Kernel cleanup 和 collect 额外兜底；到期仍允许 status/stop。
 
-候选切换先 stop，再从冻结 recipe 复制候选 resolved 到 workspace，start 增加 `--candidate-resolved <candidate.json>`。只允许逐服务 cwd 及 PYTHONPATH/LD_LIBRARY_PATH/ASCEND_CUSTOM_OPP_PATH/TRITON_CACHE_DIR 改到对应 node.workspace 内的隔离路径；资源、argv、角色和通信环境保持冻结。源码/编译产物先经算子多目标流程落到目标，再验证真实 worker 加载指纹，无 fallback 才进入测量。
+候选切换——AISBench 路径：先 `release_only`，再以新派单 `deploy_and_eval`；候选隔离路径只写在 `launch.env` 的 PYTHONPATH/LD_LIBRARY_PATH/ASCEND_CUSTOM_OPP_PATH/TRITON_CACHE_DIR 与 `launch.bootstrap` 的 `cd` 里，须落在 scratch 目录内；资源、argv、角色和通信环境保持冻结。多目标路径：先 stop，再从冻结 recipe 复制候选 resolved 到 workspace，start 增加 `--candidate-resolved <candidate.json>`，只允许逐服务 cwd 及上述四个变量改到对应 node.workspace 内的隔离路径。源码/编译产物先经算子多目标流程落到目标，再验证真实 worker 加载指纹，无 fallback 才进入测量。
 
 跨主机 profiling 的采集/归档属于既有 profiling 模块；服务图能力不等于跨机 profiling 已验收。
