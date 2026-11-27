@@ -358,10 +358,14 @@ def finish_operator(context, trial_ref, model_rounds, *, aborted=False):
         publish_attempt(context, account)
         from .progress import runtime_account
         runtime_account(context, entry=entry)
+        from .knowledge import observe_trial
+        observe_trial(context, trial)
         return entry
     atomic_json(path, account)
     from .progress import runtime_account
     runtime_account(context, entry=entry)
+    from .knowledge import observe_trial
+    observe_trial(context, trial)
     return entry
 
 

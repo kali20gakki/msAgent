@@ -67,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("runtime-capture", help="Capture default installed Python sources before isolated optimization")
     p.add_argument("--file", action="append", required=True, help="vllm_ascend-relative module path including package name")
     sub.add_parser("kernel-config", help="Show effective frozen Kernel configuration")
+    p = sub.add_parser("knowledge-search", help="Query KB with host environment facts from the frozen brief")
+    p.add_argument("--request", type=Path, required=True)
     p = sub.add_parser("operator-start", help="Count one operator optimization task before editing")
     p.add_argument("--candidate-id", required=True)
     for command in ("operator-finish", "operator-abort"):
@@ -191,6 +193,10 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "kernel-config":
             from .config import load_config
             output = {k: v for k, v in load_config(context).items() if k != "brief"}
+        elif args.command == "knowledge-search":
+            from .contracts import read_json
+            from .knowledge import search_knowledge
+            output = search_knowledge(context, read_json(context.writable(args.request)))
         elif args.command == "operator-start":
             from .model_loop import start_operator
             output = start_operator(context, args.candidate_id)
