@@ -11,7 +11,7 @@ from dataclasses import replace
 from importlib.resources import files
 from pathlib import Path
 
-from tuner.executors.base import artifact, blocked, failed, succeeded
+from tuner.executors.base import artifact, blocked, failed, run_coroutine, succeeded
 from tuner.state.artifacts import atomic_write_json
 
 KIND = "domain.post_run_verifier"
@@ -109,7 +109,7 @@ def _execute_legacy(context, deps):
         elif budget > 0:
             try:
                 atomic_write_json(calls_path, [*calls, invocation])
-                result = asyncio.run(_invoke(workspace, root, book, item, invocation, budget, marker))
+                result = run_coroutine(_invoke(workspace, root, book, item, invocation, budget, marker))
                 metrics = read(marker) or {"status": "failed", "detail": str(result.error or "placeholder not called")}
                 if metrics["status"] != "succeeded" and result.status == "timed_out":
                     metrics["status"] = "timeout"
@@ -208,7 +208,7 @@ def _measure(root, workspace, book, item, resolved, manager, state, deadline):
             raise TimeoutError("Verification item budget exhausted")
         invocation = f"{prefix}{len(calls)}"
         atomic_write_json(calls_path, [*calls, invocation])
-        result = asyncio.run(_run_aisbench(workspace, root, book, invocation,
+        result = run_coroutine(_run_aisbench(workspace, root, book, invocation,
                                          max(0.01, sdk_deadline - time.time()), request, envelope))
         if result.status == "timed_out" and read(report_path) is None:
             raise TimeoutError("AISBench verification timed out")
