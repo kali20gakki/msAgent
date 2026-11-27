@@ -48,6 +48,29 @@ def test_perf_requires_verified_requested_window(tmp_path, steady, stage, count,
             baseline._normalize(doc, "perf", "case", tmp_path, SERVICE, params)
 
 
+@pytest.mark.parametrize("cleanup,alive,accepted", [
+    ("NOT_APPLICABLE", True, True), ("NOT_APPLICABLE", False, False), ("VERIFIED", True, False),
+])
+def test_deploy_and_eval_accepts_a_verified_result_with_retained_service(tmp_path, cleanup, alive, accepted):
+    case, normalized = tmp_path / "stage-result.json", tmp_path / "normalized.json"
+    params = {"steady_state": False, "formal_requests": 48}
+    atomic_write_json(case, {"task_id": "case", "service_id": "original", "case_id": "perf",
+                             "evaluation_type": "perf", "performance_validity": "VERIFIED",
+                             "actual_load": {"planned": params}, "performance": {"groups": [
+                                 {"stage": "total", "status": "VERIFIED", "requests": 48}]}})
+    atomic_write_json(normalized, {"metric_stage": "total", "output_throughput": 20})
+    doc = report("perf")
+    doc["status"]["cleanup"] = cleanup
+    doc["service"].update(deployed=True, retained=True, runtime_alive=alive)
+    doc["perf"] = [{"case_id": "perf", "result": str(case), "normalized": str(normalized),
+                    "performance_validity": "VERIFIED", "metric_stage": "total"}]
+    if accepted:
+        assert baseline._normalize(doc, "perf", "case", tmp_path, SERVICE, params, retain=True)["throughput_median"] == 20
+    else:
+        with pytest.raises(ValueError, match="retained|not verified"):
+            baseline._normalize(doc, "perf", "case", tmp_path, SERVICE, params, retain=True)
+
+
 @pytest.mark.parametrize("samples,validity,max_out_len,accepted", [
     (198, "VERIFIED", 3072, True),
     (197, "VERIFIED", 3072, False),

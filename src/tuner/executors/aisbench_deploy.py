@@ -98,7 +98,7 @@ def _coerce(value: Any) -> Any:
         return text
 
 
-def _parse_extra_args(extra: list[Any]) -> dict[str, Any]:
+def _parse_extra_args(extra: list[Any], *, reject_duplicates: bool = False) -> dict[str, Any]:
     """把 ``extra_serve_args`` 列表拆成 ``{旗标名: 值}``。
 
     支持 ``--k v``、``--k=v``、裸开关 ``--k``、``--no-k`` 四种形态；JSON 字串
@@ -124,8 +124,12 @@ def _parse_extra_args(extra: list[Any]) -> dict[str, Any]:
         name = name.lstrip("-")
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
             raise TranslateError(f"extra_serve_args 含非法旗标名：{name!r}")
-        if name.startswith("no-") and raw is None:
-            result[name[3:]] = False
+        negative = name.startswith("no-") and raw is None
+        name = name[3:] if negative else name
+        if reject_duplicates and name in result:
+            raise TranslateError(f"重复旗标无法无损转换：--{name}")
+        if negative:
+            result[name] = False
             continue
         if raw is None:
             result[name] = True
@@ -213,7 +217,7 @@ def translate(resolved: dict[str, Any], *, task_id: str, site: dict[str, Any]) -
         if not str(site.get(key) or "").strip():
             raise TranslateError(f"现场事实缺 {key}，无法组装 AISBench 部署派单")
     if resolved.get("deployment") is not None:
-        raise TranslateError("多目标 deployment 形态暂不走 AISBench 起服；本刀只替换单机 serve_command 路径")
+        raise TranslateError("单机适配器不接收 deployment；PD 配方由 aisbench_pd.prepare 转换")
     serve_command = resolved.get("serve_command")
     if not isinstance(serve_args_source(resolved), dict) and (
         not isinstance(serve_command, list) or len(serve_command) < 3

@@ -1036,7 +1036,7 @@ def _stop_orphan_service(run_dir: Path) -> bool:
 
     try:
         manager = ServiceManager(run_dir)
-        if not manager.is_running():
+        if not (manager.deployed_service() or manager.is_running()):
             return False
         return bool(manager.stop())
     except OSError:

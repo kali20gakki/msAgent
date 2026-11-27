@@ -2275,7 +2275,7 @@ class Coordinator:
                 pm.CLOSE, reason, round_no=self.machine.round_no
             )
         self.progress.set_status(reason)
-        self._release_service(reason)
+        released = self._release_service(reason)
         if reason == "closed":
             # 121 刀 1：closed 收口扫荡——_release_service 只停脊柱自家服务
             # （基线管家），域 agent 自起的远端部署记在各自工作区注册表里，
@@ -2297,7 +2297,10 @@ class Coordinator:
         if reason == "closed":
             # CLOSE tick 永远不来（run 循环见 stop_reason 即退出），服务回收
             # 由 _release_service 在此完成——checklist 的最后一步由这里收账
-            self.progress.finish_step("service.stop", "done", "服务已回收")
+            if released:
+                self.progress.finish_step("service.stop", "done", "服务已回收")
+            else:
+                self.progress.finish_step("service.stop", "failed", "服务释放未确认，见 service_release_failed")
             self._auto_retire_on_close()
         self._refresh_workflow_state()
 
@@ -2332,8 +2335,8 @@ class Coordinator:
                 round_no=self.machine.round_no,
             )
 
-    def _release_service(self, reason: str) -> None:
-        """入：``reason`` 停止原因。出：无（停止服务并释放租约）。
+    def _release_service(self, reason: str) -> bool:
+        """入：``reason`` 停止原因。出：是否无需进一步清理。
 
         非正常结束时（阻塞、停滞、预算耗尽）与收口（closed）都经此回收——服务
         占着共享集群的计算卡与端口，不释放会使下一个 run 在预检阶段被端口占用
@@ -2349,11 +2352,19 @@ class Coordinator:
         会让该旗把拆台变成停泊——既有 reason 的豁免行为零变化。
         """
         if self.params.get("keep_service_on_stop") and reason != "stopped":
-            return
+            return True
+        from tuner.resources.service import ServiceManager
+
         manager = self.deps.services
-        if manager is None or not manager.is_running():
-            return
-        stopped = manager.stop()
+        if manager is None or not (manager.is_running() or (
+                isinstance(manager, ServiceManager) and manager.deployed_service())):
+            return True
+        try:
+            stopped = manager.stop()
+        except OSError as exc:
+            self.store.append_event("service_release_failed", {"reason": reason, "detail": str(exc)},
+                                    phase=self.machine.phase, round_no=self.machine.round_no)
+            return False
         for lease in self.resources.active_leases():
             self.resources.release(lease)
         self.store.append_event(
@@ -2362,6 +2373,7 @@ class Coordinator:
             phase=self.machine.phase,
             round_no=self.machine.round_no,
         )
+        return True
 
     def _emit_phase_event(self, event_type: str, payload: dict[str, Any]) -> None:
         """入：``event_type`` 事件类型、``payload`` 事件内容。出：无（写入事件流）。

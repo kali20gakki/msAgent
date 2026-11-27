@@ -40,6 +40,7 @@ from tuner.phases.model import (
     inner_of,
     outer_of,
 )
+from tuner.resources.service import aisbench_service_record
 from tuner.state import schema
 
 __all__ = [
@@ -49,10 +50,6 @@ __all__ = [
 
 # 基线采样与重试下限
 MAX_RETRY = 2
-# AISBench「起服 + 性能基线」的派单身份：服务登记落在 <run>/a/<此值>/service.json。
-# 与 executors.aisbench_baseline.DEPLOY_TASK_ID 同值——谓词层不导执行器（成环），
-# 两处由契约测试钉住。
-AISBENCH_DEPLOY_TASK = "bd"
 
 
 
@@ -157,15 +154,15 @@ def freeze_predicate_inputs(
     #    的 session_id；③ AISBench 起服写的 <run>/a/bd/service.json（owned，
     #    baseline.aisbench_perf 的 deploy_and_eval 派单落盘）。
     lease = _json_or_none(baseline_dir / "service_lease.json")
-    deployed = _json_or_none(run_dir / "a" / AISBENCH_DEPLOY_TASK / "service.json")
+    deployed = aisbench_service_record(run_dir)
     inputs["service_lease_registered"] = bool(
         (lease and (lease.get("pid") or (lease.get("deployment") and lease.get("session_id"))))
-        or (deployed and deployed.get("ownership") == "owned")
+        or deployed
     )
     if lease:
         inputs["service_lease_port"] = lease.get("port")
         inputs["service_pid_namespace"] = lease.get("pid_namespace")
-    inputs["aisbench_deployed_service"] = bool(deployed and deployed.get("ownership") == "owned")
+    inputs["aisbench_deployed_service"] = bool(deployed)
 
     # --- BASELINE ---
     baseline = _json_or_none(baseline_dir / "baseline.json")

@@ -1,0 +1,243 @@
+"""Exercise both the Tuner and the AISBench sides of the frozen PD contract."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.deployment_compiler import compile_bound_deployment
+from tuner.executors import aisbench_baseline as baseline
+from tuner.executors import aisbench_deploy, aisbench_pd
+from tuner.resources import aisbench_release
+from tuner.resources.service import owned_aisbench_service, pd_task_id
+from tuner.state.artifacts import atomic_write_json
+from tuner.tasks.model import RunnerContext, Task
+
+
+@pytest.fixture
+def pd_recipe(monkeypatch):
+    sites = {
+        'prefill': {'container_id': 'a' * 64, 'machine_id': 'a' * 32, 'ip': '192.0.2.10', 'interface': 'eth0'},
+        'decode': {'container_id': 'b' * 64, 'machine_id': 'b' * 32, 'ip': '192.0.2.11', 'interface': 'eth0',
+                   'image': 'sha256:' + 'b' * 64},
+    }
+    nodes, services = [], []
+    model = '/models/model'
+    for index, (role, facts) in enumerate(sites.items()):
+        http, kv = 8100 + index, 8300 + index
+        nodes.append({'id': role, 'host': 'compute-' + role, 'transport': 'ssh', 'python': '/venv/bin/python',
+                      'workspace': '/work/tuner/' + role, 'container': {'id': facts['container_id']},
+                      'cards': [index + 4], 'runtime_device_ids': [0], 'ports': [http, kv], 'model_path': model})
+        transfer = {'kv_connector': 'MooncakeConnectorV2', 'kv_port': str(kv), 'engine_id': 'engine-' + role,
+                    'kv_role': 'kv_producer' if role == 'prefill' else 'kv_consumer',
+                    'kv_connector_extra_config': {'preserve_this': [1, 2]}}
+        services.append({'id': role, 'role': role, 'node': role, 'ports': [http, kv], 'cwd': '/work/source tree',
+                         'env': {'PYTHONPATH': '/work/source tree'},
+                         'argv': ['vllm', 'serve', model, '--host', '0.0.0.0', '--port', str(http),
+                                  '--served-model-name', 'model', '--max-model-len', '4096',
+                                  '--kv-transfer-config', json.dumps(transfer)],
+                         'readiness': {'kind': 'http', 'url': f'http://127.0.0.1:{http}/v1/models'}})
+    nodes[1]['runtime_device_ids'] = [5]
+    nodes[0]['ports'].append(8200)
+    services.append({'id': 'router', 'role': 'router', 'node': 'prefill', 'ports': [8200], 'cards': [],
+                     'argv': ['python3', '/work/proxy.py', '--port', '8200',
+                              '--prefiller-hosts', sites['prefill']['ip'], '--prefiller-ports', '8100',
+                              '--decoder-hosts', sites['decode']['ip'], '--decoder-ports', '8101'],
+                     'depends_on': ['prefill', 'decode'],
+                     'readiness': {'kind': 'http', 'url': 'http://127.0.0.1:8200/health'}})
+    recipe = {'deployment': {'schema_version': 'model-service-v1', 'mechanism': 'pd_disaggregated',
+                             'lease_seconds': 3600, 'nodes': nodes, 'services': services,
+                             'endpoint': {'service': 'router', 'host': 'compute-prefill', 'port': 8200, 'model': 'model'}}}
+    local = {**sites['prefill'], 'work_root': '/srv/work', 'guard_root': '/srv/guard',
+             'deliverables_dir': '/srv/delivery', 'python': '/venv/bin/python'}
+    monkeypatch.setattr(aisbench_pd, '_remote_site', lambda node: sites[node['id']])
+    return recipe, local
+
+
+def _add_perf(order):
+    order['task']['eval_mode'] = 'perf'
+    order['evaluation'] = {'tester': {'host': 'local', 'work_root': '/srv/work', 'python': '/venv/bin/python',
+                                     'aisbench': '/venv/bin/ais_bench', 'model_path': '/models/model',
+                                     'datasets': {'synthetic': {'type': 'aisbench_synthetic'}}}}
+
+
+def test_dual_host_pd_passes_native_validation_and_preserves_launch(pd_recipe):
+    resolved, site = pd_recipe
+    order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
+    _add_perf(order)
+    assert aisbench_deploy.validate(order) == {'valid': True, 'scenario': 'pd-dual-host-existing-deploy-eval-perf', 'issues': []}
+    compiled = compile_bound_deployment(plan, bindings)
+    assert compiled['endpoint'] == 'http://192.0.2.10:8200'
+    assert compiled['groups']['prefill/model']['self'] is True
+    assert 'self' not in compiled['groups']['decode/model']
+    assert compiled['groups']['decode/model']['host'] == 'compute-decode'
+    assert compiled['groups']['decode/model']['npu_ids'] == [5]
+    command = compiled['groups']['decode/model']['commands'][0]
+    argv = command['argv']
+    assert argv[argv.index('--host') + 1] == '192.0.2.11'
+    original = resolved['deployment']['services'][1]['argv']
+    assert json.loads(argv[argv.index('--kv-transfer-config') + 1]) == json.loads(original[-1])
+    assert command['env']['PYTHONPATH'] == '/work/source tree'
+    assert command['bootstrap'] == "cd '/work/source tree'"
+    assert plan['policy']['idle_timeout_seconds'] == resolved['deployment']['lease_seconds']
+
+
+@pytest.mark.parametrize('mutation, message', [
+    ('topology', 'distributed'), ('shell', 'argv'), ('route', 'decoder'),
+    ('port', 'reservation'), ('remap', '卡号'),
+])
+def test_rejects_pd_recipes_it_cannot_preserve(pd_recipe, mutation, message):
+    resolved, site = pd_recipe
+    if mutation == 'topology':
+        resolved['deployment']['mechanism'] = 'distributed'
+    elif mutation == 'shell':
+        resolved['deployment']['services'][0]['argv'] = ['bash', '/work/start.sh']
+    elif mutation == 'route':
+        resolved['deployment']['services'][2]['argv'][-3] = '192.0.2.99'
+    elif mutation == 'remap':
+        resolved['deployment']['nodes'][1]['runtime_device_ids'] = [0]
+    else:
+        resolved['deployment']['nodes'][1]['ports'].remove(8301)
+    with pytest.raises(ValueError) as error:
+        aisbench_pd.prepare(resolved, site, 'bd')
+    assert message in str(error.value)
+
+
+def test_baseline_dispatches_pd_and_gpqa_uses_registered_endpoint(tmp_path, pd_recipe, monkeypatch):
+    resolved, site = pd_recipe
+    resolved.update(aisbench_args={'port': 8200, 'host': 'compute-prefill', 'model_name': 'model'},
+                    serve_args={'max_model_len': 4096})
+    monkeypatch.setattr(baseline, '_site', lambda *_: site)
+    real_request = baseline._request
+    (tmp_path / 'delivery').mkdir()
+    perf = {'case_id': 'perf'}
+    registered = {'ownership': 'owned', 'service_id': 'deployed-1', 'endpoint': 'http://192.0.2.10:8200',
+                  'model': 'model', 'health_path': '/health'}
+    task_id = pd_task_id(tmp_path)
+    runtime = tmp_path / 'a' / task_id
+
+    def request(root, mode, resolved, session, **kwargs):
+        if kwargs['pd_order']:
+            order, *_ = kwargs['pd_order']
+            _add_perf(order)
+            order['evaluation']['params'] = {}
+            order['deliverables']['local_dir'] = str(tmp_path / 'delivery')
+            order['nodes']['prefill']['allowed_root'] = str(tmp_path / 'a')
+            return order
+        return real_request(root, mode, resolved, session, **kwargs)
+
+    async def dispatch(_config, _root, folder, prompt, task, _timeout):
+        assert task == task_id and 'deployment_inputs' in prompt and 'Deploy the model' in prompt
+        envelope = baseline.read(folder / 'aisbench-task.json')
+        order = baseline.read(Path(envelope['top_input']))
+        assert order['task']['action'] == 'deploy_and_eval' and 'service' not in order['evaluation']
+        assert baseline.read(Path(envelope['deployment_inputs']['plan']))['deployment']['topology'] == 'pd'
+        atomic_write_json(runtime / 'service.json', registered)
+        atomic_write_json(Path(envelope['output']['report']), {'perf': [perf]})
+
+    monkeypatch.setattr(baseline, '_request', request)
+    monkeypatch.setattr(baseline, '_run_role', dispatch)
+    monkeypatch.setattr(baseline, '_normalize', lambda _report, _mode, _task, _roots, expected, _params, *, retain: (
+        {'throughput_median': 20} if retain and expected['service_id'] == 'deployed-1' else pytest.fail('wrong service')))
+    monkeypatch.setattr(baseline, '_report_refs', lambda *_: [])
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import top_input
+
+    # The contract requires Linux paths; feed the unmodified native validator the POSIX equivalent.
+    validate = top_input.validate
+    monkeypatch.setattr(top_input, 'validate', lambda order: validate({**order, 'deliverables': {'local_dir': '/srv/delivery'},
+        'nodes': {k: {**v, 'allowed_root': '/srv/work', 'container_work_root': '/srv/work'}
+                  for k, v in order['nodes'].items()}}))
+    context = RunnerContext(Task('perf', baseline.PERF, 'BASELINE', 1, {'resolved': resolved}), tmp_path)
+    deps = SimpleNamespace(run_dir=tmp_path, service_ok=lambda _: True)
+    result = baseline.execute(context, deps, 'perf')
+    assert result.ok, result.error
+    session = baseline._service_session(deps, resolved, root=tmp_path)
+    assert session == result.metrics['service_session'] == {'id': 'deployed-1', 'deployment': None}
+    python = tmp_path / 'python'
+    python.touch()
+    (tmp_path / 'ais_bench.exe').touch()
+    (tmp_path / 'ais_bench').touch()
+    (tmp_path / 'gpqa_diamond.csv').touch()
+    resolved['aisbench_args'].update(python=str(python), model_path='/models/model', gpqa_dataset_dir=str(tmp_path))
+    old_exists, old_read = Path.exists, Path.read_text
+    monkeypatch.setattr(Path, 'exists', lambda path: path == Path('/.dockerenv') or old_exists(path))
+    monkeypatch.setattr(Path, 'read_text', lambda path, *a, **kw: 'a' * 32 if path == Path('/etc/machine-id') else old_read(path, *a, **kw))
+    monkeypatch.setattr(baseline.os, 'fsencode', lambda value: b'/short/socket')
+    order = real_request(tmp_path, 'acc', resolved, session, spec={'concurrency': 1})
+    assert order['task']['action'] == 'eval_only'
+    assert order['evaluation']['service'] == {k: v for k, v in registered.items() if k != 'ownership'}
+
+
+@pytest.mark.parametrize('task_state,stop_ok', [('RELEASED', True), ('RELEASED', False), ('RECOVERY_REQUIRED', False)])
+def test_pd_release_uses_aisbench_terminal_status(tmp_path, monkeypatch, caplog, task_state, stop_ok):
+    runtime = tmp_path / 'bd'
+    service = {'service_id': 'deployed-1', 'ownership': 'owned'}
+    atomic_write_json(runtime / 'service.json', service)
+    atomic_write_json(runtime / '.runtime/launch-identity.json', {'task_id': 'bd', 'nonce': 'original'})
+    commands = []
+
+    def call(_config, _deadline, action, *args):
+        commands.append(action)
+        if action == 'get-status':
+            return {'task_id': 'bd', 'service_id': 'deployed-1', 'task_version': 4,
+                    'task_state': task_state if 'release' in commands else 'EVALUATED'}
+        payload = baseline.read(Path(args[-1]))
+        if action == 'release':
+            assert payload['service_id'] == 'deployed-1' and payload['expected_version'] == 4
+        if action == 'stop-runtime':
+            assert payload['nonce'] == 'original'
+            assert owned_aisbench_service(runtime) is None
+            if not stop_ok:
+                raise ValueError('stop timed out')
+            return {'runtime_stopped': True}
+        return {}
+
+    monkeypatch.setattr(aisbench_release, '_cli', call)
+    receipt = runtime / 'tuner-release-confirmed.json'
+    if task_state == 'RELEASED':
+        # A terminal success is sufficient, even with no local per-node evidence.
+        assert aisbench_release.stop(runtime, service, 60) is True
+        assert aisbench_release.stop(runtime, service, 60) is False
+        assert commands == ['get-status', 'release', 'get-status', 'stop-runtime']
+        assert baseline.read(receipt)['task_state'] == 'RELEASED'
+        assert owned_aisbench_service(runtime) is None
+        assert ('runtime stop failed' in caplog.text) is not stop_ok
+    else:
+        with pytest.raises(ValueError, match='RECOVERY_REQUIRED'):
+            aisbench_release.stop(runtime, service, 60)
+        assert 'stop-runtime' not in commands
+        assert not receipt.exists()
+        assert owned_aisbench_service(runtime) == service
+
+
+def test_pd_owned_perf_passes_native_freeze_and_readiness(pd_recipe, tmp_path, monkeypatch):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import compiler, publication, readiness
+
+    resolved, site = pd_recipe
+    order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
+    _add_perf(order)
+    control = order['nodes'][order['task']['control_node']]
+    tester = {**order['evaluation']['tester'], 'machine_id': site['machine_id'],
+              'container': {'id': site['container_id']}, 'container_work_root': control['container_work_root']}
+    plan['evaluation'] = {'test_binding': 'local', 'cases': [
+        {'case_id': 'perf', 'concurrency': 1, 'input_tokens': 32, 'output_tokens': 16,
+         'steady_state': False, 'formal_requests': 20, 'num_warmups': 1, 'dataset_id': 'synthetic',
+         'timeout_seconds': 120, 'reset_cache': False}]}
+    bindings['testers'] = {'local': tester}
+    archive = tmp_path / 'runtime.zip'
+    runtime_digest = publication.build_archive(Path(publication.__file__).parent, archive)['runtime_sha256']
+    review = {'schema_version': '1.0', 'status': 'APPROVED', 'evidence_refs': ['offline-test'],
+              'inputs': compiler.review_inputs(plan, bindings, runtime_digest), 'unresolved': []}
+    folder = tmp_path / 'frozen'
+    digest = compiler.freeze_inputs(folder, plan, bindings, review, runtime_digest)['sha256']
+    targets = {key: {'host': node['host'], 'root': node['allowed_root'] + '/bd',
+                     'allowed_root': node['allowed_root'], 'python': node['python']}
+               for key, node in order['nodes'].items()}
+    config = {'tasks': {'bd': {**targets['prefill'], 'self': True, 'nodes': {'decode': targets['decode']}}}}
+    monkeypatch.setattr(readiness, 'control_is_posix', lambda: True)
+    monkeypatch.setattr(readiness, 'local_machine_id', lambda: site['machine_id'])
+    result = readiness.check_ready({'task_ref': 'bd', 'runtime_archive': str(archive), 'input_directory': str(folder),
+                                    'runtime_sha256': runtime_digest, 'bundle_sha256': digest}, config)
+    assert result['readiness']['blockers'] == []
+    assert result['readiness']['publication_targets'] == 2

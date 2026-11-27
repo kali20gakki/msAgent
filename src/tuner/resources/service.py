@@ -22,14 +22,45 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 __all__ = ["ServiceHandle", "ServiceManager"]
 
 # AISBench「起服 + 性能基线」的派单身份；服务登记在 <run_dir>/a/<此值>/service.json。
-# 与 executors.aisbench_baseline.DEPLOY_TASK_ID / predicates.AISBENCH_DEPLOY_TASK 同值。
 AISBENCH_DEPLOY_TASK = "bd"
+
+
+def pd_task_id(run_dir: Path) -> str:
+    # AISBench borrowed containers release by task marker. A fixed ID risks
+    # stopping another Tuner run on a shared PD node.
+    return "pd-" + sha256(str(run_dir.resolve()).encode()).hexdigest()[:12]
+
+
+def owned_aisbench_service(runtime: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads((runtime / "service.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("ownership") != "owned":
+        return None
+    try:
+        released = json.loads((runtime / "tuner-release-confirmed.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        released = {}
+    if (isinstance(released, dict) and released.get("service_id") == data.get("service_id")
+            and released.get("task_state") == "RELEASED"):
+        return None
+    return data
+
+
+def aisbench_service_record(run_dir: Path) -> tuple[Path, dict[str, Any]] | None:
+    for task in (pd_task_id(run_dir), AISBENCH_DEPLOY_TASK):
+        runtime = run_dir / "a" / task
+        if (service := owned_aisbench_service(runtime)) is not None:
+            return runtime, service
+    return None
 
 # 停止服务时等待优雅退出的时长，超时后强制终止
 GRACEFUL_STOP_TIMEOUT_SEC = 30.0
@@ -228,17 +259,24 @@ class ServiceManager:
         入：``timeout_sec`` 等待优雅退出的时长，超时则强制终止。
         出：是否执行了终止操作（无登记或进程已退出时返回 False）。
 
-        三条路径：多目标 deployment 走 registry.stop；AISBench 起的服按它打的
-        ``BENCH_TASK_ID`` 进程标记收队（与 AISBench 自己的 STOP_SCRIPT 同一判据
-        ——只杀本任务的进程组，不碰容器里其他进程），再把登记文件改名归档；
-        旧单机按 PID 文件 killpg。
+        旧 deployment 走 registry.stop，AISBench PD 走原 runtime 的 release。
+        AISBench 单机沿用本地任务进程标记，旧单机按 PID 文件 killpg。
         """
         registered = self.deployment_manager.read()
         if registered and registered["state"] != "stopped":
             self.deployment_manager.stop()
             self._clear_pid_file()
             return True
-        if self.deployed_service() is not None:
+        record = aisbench_service_record(self.run_dir)
+        if record is not None:
+            runtime, deployed = record
+            if runtime.name != AISBENCH_DEPLOY_TASK or len(deployed.get("containers", {})) > 1:
+                from tuner.resources.aisbench_release import stop
+
+                try:
+                    return stop(runtime, deployed, max(timeout_sec, 180.0))
+                except (KeyError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+                    raise OSError(f"AISBench PD 服务未确认释放：{exc}") from exc
             return self._stop_deployed(timeout_sec)
         pid = self.read_pid()
         if pid is None:
@@ -301,7 +339,7 @@ class ServiceManager:
         deployed = self.deployed_service()
         if deployed is not None:
             endpoint = str(deployed.get("endpoint") or "")
-            return _endpoint_healthy(endpoint)
+            return _endpoint_healthy(endpoint, str(deployed.get("health_path") or "/v1/models"))
         from tuner.state.reconcile import _pid_alive
 
         pid = self.read_pid()
@@ -313,14 +351,8 @@ class ServiceManager:
         只读登记文件，不探活——「登记在不在」与「服务活不活」是两个事实，
         调用方各取所需（BL-5 看前者、BL-1 看后者）。
         """
-        path = self.run_dir / "a" / AISBENCH_DEPLOY_TASK / "service.json"
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-        if not isinstance(data, dict) or data.get("ownership") != "owned":
-            return None
-        return data
+        record = aisbench_service_record(self.run_dir)
+        return record[1] if record else None
 
     def _clear_pid_file(self) -> None:
         """出：无（删除 PID 文件与服务登记，避免后续误判服务仍在运行）。"""
@@ -399,7 +431,7 @@ def _default_health_check(port: int) -> bool:
     return get_ok(f"http://127.0.0.1:{port}/v1/models", timeout_sec=5.0)
 
 
-def _endpoint_healthy(endpoint: str) -> bool:
+def _endpoint_healthy(endpoint: str, health_path: str = "/v1/models") -> bool:
     """入：``service.json`` 里的 ``endpoint``（形如 ``http://<ip>:<port>``）。
     出：``<endpoint>/v1/models`` 是否返回 200。
 
@@ -408,4 +440,5 @@ def _endpoint_healthy(endpoint: str) -> bool:
     """
     from tuner.resources.http import get_ok
 
-    return get_ok(f"{endpoint.rstrip('/')}/v1/models", timeout_sec=5.0)
+    return bool(endpoint and health_path.startswith("/")) and get_ok(
+        f"{endpoint.rstrip('/')}{health_path}", timeout_sec=5.0)

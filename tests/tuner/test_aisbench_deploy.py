@@ -101,7 +101,7 @@ def test_tp_mismatch_with_devices_is_refused():
 
 def test_multi_target_deployment_form_is_out_of_scope():
     """多目标 deployment 形态本刀不走 AISBench 起服，明确拒而非误翻。"""
-    with pytest.raises(deploy.TranslateError, match="多目标"):
+    with pytest.raises(deploy.TranslateError, match="不接收 deployment"):
         deploy.translate({**RESOLVED, "deployment": {"nodes": []}}, task_id="bd", site=SITE)
 
 

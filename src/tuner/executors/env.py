@@ -365,6 +365,16 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             " package_version——spec 的 tool_version 无从钉住，量具口径不能冻结",
             ERROR_ENVIRONMENT,
         )
+    if resolved.get("deployment") is not None:
+        from tuner.executors.aisbench_pd import validate_recipe
+
+        try:
+            validate_recipe(resolved)
+
+            if not shutil.which("deploy-eval-v2"):
+                raise ValueError("deploy-eval-v2 不在 PATH；请在开跑前装好，run 内不安装")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return failed(f"无法用 AISBench 部署冻结的 PD 配方：{exc}", ERROR_CONTRACT)
     try:
         spec_path = bench_spec.freeze(resolved, deps.run_dir, tool_version)
     except ValueError as exc:

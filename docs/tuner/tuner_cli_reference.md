@@ -115,6 +115,17 @@ python src/run.py tuner run --model Qwen3-30B-A3B --config e2e_config.yaml \
 
 发车三步分开：**先装机、再 `code-id` 验装、最后发车**；运行中的 NPU run 不装机。
 
+**BASELINE 起服**：单机混部、单机 PD 和双机 PD 都交给 AISBench `deploy-eval-v2`。
+PD 要使用现有容器，Tuner 运行在其中一个容器内。冻结配方需给一组 Prefill、Decode 和
+router 的显式 argv：模型用 `vllm serve`（含服务名、HTTP 端口、完整 KV 配置），router
+用 `python3 /绝对路径/proxy.py`（含代理端口及与容器 IP 匹配的 P/D 路由参数）。
+远端宿主与容器卡号须一致，两侧容器网络须互通。`aisbench.pd_guard_root` 可指定现场统一的
+可写资源守卫路径，默认 `/var/lib/deploy-eval-v2/guard`。Shell 包装脚本、多副本和其他
+分布式拓扑暂不能转换，预检会报出原因。PD 首测留服供 GPQA 使用，结束时由原 AISBench
+任务释放服务，Tuner 直接采用 AISBench 的释放结果。AISBench 确认释放后，后台进程退出失败会单独记日志。
+现有 shell 示例需要先展开成上述显式配方才能用于新 BASELINE。
+
+
 ---
 
 ## 3. `resume`——续跑

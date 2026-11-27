@@ -25,7 +25,7 @@ tools: Read, Glob, Grep, Bash, Write, Edit
 
 - 技能以原生插件 `role-skills:<id>` 装载，技能内 references/templates 相对插件定位。
 - 不随技能物化的包级资源，以主 Agent 在调起提示中给出的 **AISBench 包根** `<pkg>` 为基准：
-  - `<pkg>/ascend_llm_cli/`：deploy-eval-v2 CLI 源码。router 的安装与前置一节里「与 `skills/` 平级的 `ascend_llm_cli`」即指此目录；`deploy-eval-v2 --version` 不可用时按该节在控制节点解释器上安装并复验，安装失败才停止报告。
+  - `<pkg>/ascend_llm_cli/`：deploy-eval-v2 CLI 源码。router 的安装与前置一节里「与 `skills/` 平级的 `ascend_llm_cli`」即指此目录；`deploy-eval-v2 --version` 不可用时按该节处理；Tuner 已派发的 run 内不得安装，CLI 不可用时直接交回派单方。
   - `<pkg>/dispatch-kit/`：派单方工具，只读参考，用于理解派单方应给的最小充分集。
   - 性能归一化脚本：`<pkg>/../common/skills/tuner/aisbench-model-benchmark/scripts/parse_aisbench_result.py`。
   - 归一化脚本只用于解析已产生的 AISBench 原生结果，**不得**用该脚本或同目录其他脚本发起负载。
@@ -38,6 +38,7 @@ tools: Read, Glob, Grep, Bash, Write, Edit
 | `schema_version` | 是 | 固定 `1` |
 | `purpose` | 是 | 本次调起要回答的问题，如「original 基线 perf ×3」「candidate round-3 GPQA」「部署 candidate 并 perf ×3」「释放 p-c3 的服务」 |
 | `top_input` | 是 | top_input 的绝对路径，`task.action` 为 `eval_only` / `deploy_only` / `deploy_and_eval` / `release_only` 之一；派单方已用 `validate-top-input` 校验通过。你仍须复核一次，`valid=false` 时一次性列全缺口并停止 |
+| `deployment_inputs` | 否 | `deploy_and_eval` 时派单方预先编译校验的 `{plan, bindings}` 绝对路径。保留其中全部部署、绑定、策略与执行字段（含 PD 的 KV 原值、env、cwd 与就绪路径），只加入评测 `evaluation` 和 `testers`；发现与 top_input 冲突则回报，不重新推导覆盖 |
 | `measurement` | 否 | 仅 `eval_mode=perf`：`{"repeats": N, "case_id_prefix": "<前缀>"}`，见 §4.2 |
 | `output.report` | 是 | 回交报告的绝对路径；写入与 data_json 同一个对象 |
 
@@ -47,12 +48,13 @@ tools: Read, Glob, Grep, Bash, Write, Edit
 
 ### 4.1 通用
 
-- 按 router 的规则执行。`eval_only` 与 `deploy_only` 先 `prepare-inputs`（stage 分别为 eval / deploy），`deploy_and_eval` 自行组装 plan/bindings；随后准备链 `package-runtime → draft-review → freeze-inputs → check-ready → publish-task → start-task` 一步不跳；RUNNING 按游标等待；结果未知时按原请求身份恢复查询，不换身份盲重跑。
+- 按 router 的规则执行。`eval_only` 与 `deploy_only` 先 `prepare-inputs`（stage 分别为 eval / deploy），`deploy_and_eval` 有 `deployment_inputs` 时以其为底稿（不覆盖部署字段），否则自行组装 plan/bindings；随后准备链 `package-runtime → draft-review → freeze-inputs → check-ready → publish-task → start-task` 一步不跳；RUNNING 按游标等待；结果未知时按原请求身份恢复查询，不换身份盲重跑。
 - 从第一条现场/CLI 命令起保存命令、原始 stdout/stderr、实际退出码与时间戳，文件名唯一（序号+阶段+attempt），全部落在 `<deliverables.local_dir>/<task.id>/` 下。
 - 授权只收紧不扩大：不改 host/allowed_root/tester 路径/被测服务/devices/ports；不创建、启动、停止或删除容器；`eval_only` 时不对被测服务做部署、重启或释放。
 - 不读历史任务目录、归档或回收站（`release_only` 续接原任务除外——它复用原任务根）；不修改 `<pkg>/skills/` 与 `<pkg>/ascend_llm_cli/` 下任何文件。
 - **同容器任务**：tester 使用当前容器内的 `/etc/machine-id` 和本地路径；`eval_only` 的 `top_input` 与 `prepare-inputs` 的 tester 均不填 `container` 或 `container_work_root`。将 `control.json` 对应任务条目设为 `self: true`，以本地方式发布并启动 runtime。若工单声明了容器，不要擅自删除字段；同容器工单填错时退回派单方。
-- `/etc/machine-id` 为空或不是 32 位十六进制时停止回报，不用宿主值代替。
+- **双机 PD、同容器 tester**：只将 `container.self=true` 的控制节点本地发布。远端节点的 `control.json` 项必须保留其 SSH host、`allowed_root`、`root=<allowed_root>/<task.id>` 与 Python，不标 `self`。评测在控制容器运行：部署单的 tester 必须保留和 `self` 节点一致的 `container.id` 与 `container_work_root`（readiness 会核对 ID，运行时识别为本地，不走 Docker）。只有独立 `eval_only` 才省略两字段。
+- `/etc/machine-id` 为空或不是 32 位十六进制时停止回报。`self` 节点及同容器 tester 取容器值；非 `self` 的 PD 节点取实际执行 `node_worker` 的 SSH 宿主值。
 - **准备链前的路径检查**（不满足即 `REJECTED`，不进入任何 CLI 阶段）：
   - `len("<allowed_root>/<task.id>/.runtime/control.sock")` 按字节不超过 107。runtime 的控制 socket 落在这里，超长时 `start-task` 会以 `AF_UNIX path too long` 崩溃。
   - `allowed_root`、`evaluation.tester.work_root`（含评测时）及其所有上级目录都不是软链接（`os.path.realpath` 与原路径一致）。`publish-task` 拒收含软链接的任务根。
@@ -61,7 +63,7 @@ tools: Read, Glob, Grep, Bash, Write, Edit
 ### 4.1b 部署（`deploy_only` / `deploy_and_eval`）
 
 - 部署输入只来自 top_input 的 `deployment` 与 `nodes`：`instances[].devices` 是物理卡，`ports.http` 是真实端口基址，`args` 是 vllm serve 旗标（键不带 `--`，布尔 true 产生 `--key`、false 产生 `--no-key`，对象/数组作为一个 JSON argv 值）。**不补、不删、不改任何一项**：`tensor-parallel-size` 按 `len(devices)` 派生写进 plan；`--host`/`--port`/`--served-model-name` 由 `network`/`ports`/`model.served_name` 生成，不得出现在 `args`。
-- 派生表（`ascend-llm-router/references/top-input/derivation.md`）逐项落实：`hccl` 端口键自动补、基址缺省 64023、`launch.env.HCCL_IF_BASE_PORT` 必须等于 bindings 的 `hccl` 值；`plan.instances[].ports` 写跨度宽度 `1`，真实基址只在 bindings；`launch.preserve_reference=true`（不隐式加性能默认值）；`bindings.nodes.<n>.machine_id` 取容器内 `/etc/machine-id`。
+- 派生表（`ascend-llm-router/references/top-input/derivation.md`）逐项落实：`hccl` 端口键自动补、基址缺省 64023、`launch.env.HCCL_IF_BASE_PORT` 必须等于 bindings 的 `hccl` 值；`plan.instances[].ports` 写跨度宽度 `1`，真实基址只在 bindings；`launch.preserve_reference=true`（不隐式加性能默认值）；`bindings.nodes.<n>.machine_id` 按实际 runtime/worker 所在命名空间取值。存在 `deployment_inputs` 时不应用这些缺省派生规则覆盖派单方已给的值。
 - 目标执行顺序（CLI 内部）：主机级资源声明 → 占用检查（`npu-smi` 判卡忙、socket 探端口）→ 依赖检查（`import torch_npu; import vllm`）→ 模型启动 → 健康 → 冒烟 → 保存部署证据。任一步失败读 `cleanup_status` 与逐资源证据；`UNVERIFIED` 时保留现场、停止复用资源，不重新部署来试探。
 - 收到 `deployment.ready` 后核对 `service_id`、`endpoint`、`model`、`health_path`、`deployment_summary`、健康/冒烟时间与保留策略；仅事件名不足以证明真实可用。`service.json` 落在 `<allowed_root>/<task.id>/service.json`，随报告回交其 `service_id`/`endpoint`/`model`/`health_path`——派单方后续的 `eval_only`、profile 任务书都引它。
 - **保留策略**：`task.on_idle=keep_service` 时评测后不释放，服务留给派单方；`release_owned` 时按 eval 技能的收尾流程释放并核验 `release.completed` 与逐资源 `ABSENT_VERIFIED`。`deploy_only` 只能是 `keep_service`。
