@@ -21,6 +21,7 @@ import {
   type FeedEntry,
   type KernelAccount,
   type Measures,
+  type OptixAccount,
   type PaneState,
   type StepView,
   type ToolCall,
@@ -196,7 +197,7 @@ function agentRow(kit: Kit, row: TreeRow, state: PaneState, frame: PaneFrame, ac
   const mark = isOpen ? '▾ ' : hasLines ? '▸ ' : '· '
   const tried = isHistoryUnread(state, agent)
     ? ` · history not read${agent.lastLine === '' ? '' : ` · ${agent.lastLine}`}`
-    : ` · ${plural(agent.toolCount, 'tool')}${agent.lastLine === '' ? '' : ` · ${agent.lastLine}`}`
+    : ` · ${plural(agent.toolCount, 'tool')}`
 
   // The row is two runs side by side in one row, so the room between them is
   // divided before either is drawn: the status keeps what it needs, the name
@@ -1061,7 +1062,11 @@ function checklistBodyOf(
     const isSkipped = item.status === 'skipped'
     const isRunning = item.status === 'running'
     const isFailed = item.status === 'failed'
-    const mark = isFailed ? '⚠' : isRunning ? '▶' : item.status === 'done' ? '✓' : isSkipped ? '–' : '○'
+    const isInterrupted = item.status === 'interrupted'
+    // An interrupted step entered and fell without an ending of its own: a
+    // plain ○ would say it never ran, and a checklist read that way would
+    // say the opposite of what happened.
+    const mark = isFailed ? '⚠' : isInterrupted ? '✗' : isRunning ? '▶' : item.status === 'done' ? '✓' : isSkipped ? '–' : '○'
     let tail = ''
 
     // A failed step says why it failed -- a round count beside a ⚠ says
@@ -1080,10 +1085,10 @@ function checklistBodyOf(
       text: clip(`${mark} ${item.title}${tail}`, room),
       dim: isPending || isSkipped,
       bold: isRunning,
-      color: isFailed ? skin.bad : undefined,
+      color: isFailed || isInterrupted ? skin.bad : undefined,
     })
 
-    if (!isRunning && !isFailed) {
+    if (!isRunning && !isFailed && !isInterrupted) {
       continue
     }
 
@@ -1120,44 +1125,69 @@ function checklistBodyOf(
 }
 
 /**
- * The kernel agent's own account, drawn the way a phase's predefined plan is:
- * one line a stage -- the done ones named, the one it stands in bold with its
- * live detail under it, the pending ones the runtime's own word for what
- * comes next. A stage entered more than once says so: re-entering a stage is
- * the invocation's own fact about its walk. The heartbeat age is the live
- * line's clock -- the runtime beats every ten seconds, and a pane that reads
- * it knows the invocation is still breathing. Where the invocation fell is
- * the last line, in the error's own words.
+ * The frames a waiting line turns through, one a redraw. The pane redraws on
+ * the bridge's rows, and while the hyperparam domain runs the collect task's
+ * state beat is what moves them -- so the frame is stepped by the same two
+ * seconds the heartbeat speaks, and a line that cannot turn (a quiet pane)
+ * still reads as a wait, one still dot among dots.
  */
-function kernelBodyOf(kernel: KernelAccount, room: number, skin: Skin, nowMs: number): StepLine[] {
-  const lines: StepLine[] = []
-  const isBeating = kernel.executionStatus === 'running' || kernel.executionStatus === 'starting'
+const WAIT_FRAMES = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
 
-  for (const stage of kernel.stages) {
+const waitSpinnerOf = (nowMs: number): string =>
+  WAIT_FRAMES.charAt(Math.floor(nowMs / 2000) % WAIT_FRAMES.length)
+
+/**
+ * An agent's own account, drawn the way a phase's predefined plan is: one line
+ * a stage -- the done ones named, the one it stands in bold with its live
+ * detail under it, the pending ones the runtime's own word for what comes
+ * next. A stage entered more than once says so: re-entering a stage is the
+ * invocation's own fact about its walk. The heartbeat age is the live line's
+ * clock -- the runtime beats every ten seconds, and a pane that reads it
+ * knows the invocation is still breathing. An inner walk's own count (the
+ * hyperparam search's candidates tried) rides the live line when the account
+ * carries one. Where the invocation fell is the last line, in the error's own
+ * words.
+ */
+function accountBodyOf(account: KernelAccount | OptixAccount, room: number, skin: Skin, nowMs: number): StepLine[] {
+  const lines: StepLine[] = []
+  // Live is what the account is not: the kernel says running or starting; the
+  // hyperparam runtime also says finalizing while it files its work -- an
+  // account that has not ended is beating, whatever word its runtime uses for
+  // "still at it". An empty word never said, and does not beat.
+  const isBeating =
+    account.executionStatus === 'running' || account.executionStatus === 'starting' || account.executionStatus === 'finalizing'
+
+  for (const stage of account.stages) {
     const isPending = stage.status === 'pending'
     const isSkipped = stage.status === 'skipped'
     const isRunning = stage.status === 'running'
     const isFailed = stage.status === 'failed'
-    const mark = isFailed ? '⚠' : isRunning ? '▶' : stage.status === 'done' ? '✓' : isSkipped ? '–' : '○'
+    const isInterrupted = stage.status === 'interrupted'
+    // An interrupted stage entered and fell without an ending of its own: a
+    // plain ○ would say it never ran, and a pane that read a walk of pending
+    // steps to a delivered report would say the opposite of what happened.
+    const mark = isFailed ? '⚠' : isInterrupted ? '✗' : isRunning ? '▶' : stage.status === 'done' ? '✓' : isSkipped ? '–' : '○'
     const tail = stage.visit > 1 ? ` · ${stage.visit} 次` : ''
 
     lines.push({
       text: clip(`${mark} ${stage.id}${tail}`, room),
       dim: isPending || isSkipped,
       bold: isRunning,
-      color: isFailed ? skin.bad : undefined,
+      color: isFailed || isInterrupted ? skin.bad : undefined,
     })
 
     if (!isRunning || !isBeating) {
       continue
     }
 
+    const progress = 'stepProgress' in account ? account.stepProgress : null
     const parts = [
-      kernel.step,
-      kernel.candidateId !== '' ? `候选 ${kernel.candidateId}` : '',
-      kernel.message,
+      account.step,
+      account.candidateId !== '' ? `候选 ${account.candidateId}` : '',
+      progress !== null ? `${progress.completed}/${progress.total} ${progress.unit}` : '',
+      account.message,
     ].filter(part => part !== '')
-    const beatMs = Date.parse(kernel.heartbeatAt)
+    const beatMs = Date.parse(account.heartbeatAt)
     const age =
       Number.isFinite(beatMs) && nowMs > beatMs ? ` · ${agoOf(nowMs - beatMs)}前` : ''
 
@@ -1166,8 +1196,8 @@ function kernelBodyOf(kernel: KernelAccount, room: number, skin: Skin, nowMs: nu
     }
   }
 
-  if (kernel.error !== '') {
-    lines.push({ text: clip(`⚠ ${kernel.error}`, room), color: skin.bad })
+  if (account.error !== '') {
+    lines.push({ text: clip(`⚠ ${account.error}`, room), color: skin.bad })
   }
 
   return lines
@@ -1197,6 +1227,7 @@ const withAttempt = (status: string, attempt: number, text: string): string =>
 function stepGroupsOf(state: PaneState, skin: Skin, width: number, nowMs: number): StepGroup[] {
   const step = state.step
   const kernel = state.kernel
+  const optix = state.optix
 
   if (step === null) {
     return []
@@ -1222,18 +1253,28 @@ function stepGroupsOf(state: PaneState, skin: Skin, width: number, nowMs: number
       // running step carries its own detail: its intro, the rounds it has
       // finished, and the live task line under it.
       body.push(...checklistBodyOf(state, done, bodyRoomWidth, skin, nowMs))
+    } else if (done.key === 'hyperparam' && optix === null) {
+      // The hyperparam agent writes its role state at its first move; until
+      // then the only rows the block could say are the machine's (service.stop,
+      // domain.spawn, domain.collect), which read as progress the agent has
+      // not made. One line says what the wait is, its spinner turning on the
+      // heartbeat a running collect already speaks: a block that is waiting
+      // must look like it, not like work that finished.
+      body.push({ text: clip(`⎿ ${waitSpinnerOf(nowMs)} 等待 agent 完成初始化…`, bodyRoomWidth), dim: true })
     } else {
       if (done.intro !== '') {
         body.push({ text: clip(done.intro, bodyRoomWidth), dim: true })
       }
 
-      // The kernel step says the agent's own words when its runtime wrote
-      // them: the stages of its walk, the candidate it is trying, the beat it
-      // is on. The control plane's task kinds (domain.spawn, domain.collect)
-      // are machine bookkeeping -- kept out of the way when there is a real
-      // account to read.
-      if (kernel !== null && done.key === 'kernel') {
-        body.push(...kernelBodyOf(kernel, bodyRoomWidth, skin, nowMs))
+      // An agent with an account of its own (the kernel's role runtime, the
+      // hyperparam agent's) says the agent's own words when that account
+      // arrived: the stages of its walk, the candidate it is trying, the beat
+      // it is on. The control plane's task kinds (domain.spawn,
+      // domain.collect) are machine bookkeeping -- kept out of the way when
+      // there is a real account to read.
+      const account = done.key === 'kernel' ? kernel : done.key === 'hyperparam' ? optix : null
+      if (account !== null) {
+        body.push(...accountBodyOf(account, bodyRoomWidth, skin, nowMs))
       } else {
         // A step with more rounds than the pane shows keeps its head in the file,
         // not on screen -- but the cut must say so: rows that simply vanish read
@@ -1479,22 +1520,6 @@ function feedRowsOf(kit: Kit, state: PaneState, frame: PaneFrame, feed: readonly
     ))
 }
 
-/** The run's numbers on one frozen row: the goal it declared, and where it stands against it right now. */
-function measuresHeadRow(kit: Kit, headline: string, frame: PaneFrame): RenderChildren {
-  const { Box, Text } = kit
-  const skin = frame.skin
-  const width = Math.max(16, frame.columns)
-  const label = '读数'
-  const rest = clipPiece(` ${headline}`, Math.max(0, width - widthOf(label)))
-
-  return (
-    <Box key="measures" {...fill(skin)}>
-      <Text {...paint(skin, skin.head)} bold>{label}</Text>
-      <Text {...paint(skin)} wrap="truncate-end">{rest}</Text>
-    </Box>
-  )
-}
-
 /** The run's numbers gathered in one place, one step a row: what it was, and what it measured. */
 function measuresRowsOf(kit: Kit, measures: Measures, frame: PaneFrame): RenderChildren[] {
   const { Box, Text } = kit
@@ -1713,16 +1738,14 @@ export function paneView(kit: Kit, state: PaneState, frame: PaneFrame, actions: 
     <Text key="title" {...paint(skin, skin.head)} bold wrap="truncate-end">{titleLine(state, width)}</Text>,
     rule(kit, frame, '', width),
     state.spine >= 0 ? spineBlock(kit, state, frame) : null,
-    phaseAgent === null ? null : agentStageRow(kit, phaseAgent, agentStageOf(phaseAgent, state.kernel), frame),
-    measures.headline === '' ? null : measuresHeadRow(kit, measures.headline, frame),
+    phaseAgent === null ? null : agentStageRow(kit, phaseAgent, agentStageOf(phaseAgent, state.kernel, state.optix), frame),
   ].filter((row): row is RenderChildren => row !== null)
 
   // The readings themselves are part of the head: the block gathers what the
-  // run measured -- the reading above names the goal, these rows are the
-  // numbers each step produced -- and a person scrolling down through the
-  // steps keeps the numbers in sight, frozen above the window with the rest
-  // of the head. They fall off the head only the way every head row does,
-  // when the rows run out.
+  // run measured -- one row for each step that produced numbers -- and a
+  // person scrolling down through the steps keeps the numbers in sight,
+  // frozen above the window with the rest of the head. They fall off the head
+  // only the way every head row does, when the rows run out.
   if (measures.rows.length > 0) {
     head.push(rule(kit, frame, '读数', width))
     head.push(...measuresRowsOf(kit, measures, frame))

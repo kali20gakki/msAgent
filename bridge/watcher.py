@@ -234,6 +234,16 @@ class Watcher:
         self._kernel_sent: dict[str, Any] | None = None
         self._kernel_invocation: str | None = None
 
+        # The hyperparam agent's own account: the same role runtime the
+        # kernel's lives by, one state.json per invocation under
+        # domains/hyperparam/<cX-rY>/ (workflow ``optix/v1``). Its close
+        # numbers are not this channel's to say -- the spine's own domain
+        # metrics (progress.py) say them, the same door the kernel's numbers
+        # go by. A run with no hyperparam work simply says nothing.
+        self._optix_dir = self.run_dir / "domains" / "hyperparam"
+        self._optix_sent: dict[str, Any] | None = None
+        self._optix_invocation: str | None = None
+
         # The last live count a poll really read, per task: AISBench rewrites
         # its status file in place, and a read that lands on half of it holds
         # the last whole count rather than dropping the line's number.
@@ -299,6 +309,7 @@ class Watcher:
         self._drain_control()
         self._emit_progress()
         self._emit_kernel_state()
+        self._emit_optix_state()
         self._refresh_agents()
         self._drain_traces()
         self._drain_transcripts()
@@ -662,6 +673,20 @@ class Watcher:
         "delivery": "交卷",
     }
 
+    # The projection layer's words for the hyperparam agent's own stages, the
+    # same deal as the kernel's table: the role runtime writes them in OptiX's
+    # own vocabulary (preparation, search, ...), and the pane reads these --
+    # the same words the engine's own monitor says (monitor_render.py), so the
+    # two faces of the same run never disagree. A stage without a row shows
+    # itself -- never an error, never a blank.
+    _OPTIX_STAGE_LABELS = {
+        "preparation": "准备",
+        "baseline": "OptiX 基线",
+        "search": "候选寻优",
+        "verification": "独立复测",
+        "delivery": "交付",
+    }
+
     def _stages_to_account(self, host: dict[str, Any]) -> dict[str, Any] | None:
         """Translate the kernel-shaped account (``stages`` array) into the
         phase-per-key account the pane consumes (``steps`` mapping).
@@ -830,6 +855,99 @@ class Watcher:
             heartbeatAt=str(doc.get("heartbeat_at") or "") or None,
             stages=stages,
             error=error,
+            at=_iso(),
+        )
+
+    def _emit_optix_state(self) -> None:
+        """Say the hyperparam agent's own account when it changed, whole.
+
+        The hyperparam slot runs one invocation per workspace
+        (``domains/hyperparam/<cX-rY>/``), and each keeps its ``state.json`` --
+        written by the role runtime it shares with the kernel (workflow
+        ``optix/v1``: the stages it walked, the candidate it is trying, a
+        heartbeat while it runs, and the search's own count of its inner walk).
+        The live invocation is the freshest heartbeat, the same word the
+        kernel's account lives by; the file's own numbers are left to the
+        spine's domain metrics, which is where the pane reads every close.
+        Missing, unreadable or wrongly-shaped is not an error: a run without
+        hyperparam work is watched exactly as before.
+        """
+        candidates: list[tuple[str, str, str, dict[str, Any]]] = []
+
+        try:
+            paths = sorted(self._optix_dir.glob("*/state.json"))
+        except OSError:
+            return
+
+        for path in paths:
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+
+            if not isinstance(doc, dict) or not isinstance(doc.get("stages"), list):
+                continue
+
+            # The role runtime stamps its file with the workflow it serves:
+            # only optix's own account is this channel's to say.
+            if str(doc.get("workflow") or "") != "optix/v1":
+                continue
+
+            invocation = path.parent.name
+            candidates.append(
+                (
+                    str(doc.get("heartbeat_at") or ""),
+                    str(doc.get("updated_at") or ""),
+                    invocation,
+                    doc,
+                )
+            )
+
+        if not candidates:
+            return
+
+        _, _, invocation, doc = max(
+            candidates, key=lambda item: (item[0], item[1], item[2])
+        )
+
+        if doc == self._optix_sent and invocation == self._optix_invocation:
+            return
+
+        self._optix_sent = doc
+        self._optix_invocation = invocation
+
+        stages = [
+            {
+                "id": self._OPTIX_STAGE_LABELS.get(
+                    str(stage.get("id") or ""), str(stage.get("id") or "")
+                ),
+                "status": self._KERNEL_STATUS.get(
+                    str(stage.get("status") or ""), str(stage.get("status") or "")
+                ),
+                "visit": stage.get("visit"),
+                "verification": str(stage.get("verification") or "") or None,
+            }
+            for stage in doc.get("stages", [])
+            if isinstance(stage, dict)
+        ]
+        error = doc.get("error") if isinstance(doc.get("error"), dict) else None
+        progress = doc.get("step_progress")
+        progress = progress if isinstance(progress, dict) else None
+
+        self.emitter.emit(
+            "optix_progress",
+            invocation=invocation,
+            executionStatus=str(doc.get("execution_status") or ""),
+            stage=str(doc.get("current_stage") or "") or None,
+            step=str(doc.get("current_step") or "") or None,
+            candidateId=str(doc.get("candidate_id") or "") or None,
+            bestCandidateId=str(doc.get("best_candidate_id") or "") or None,
+            message=doc.get("message"),
+            attempt=doc.get("attempt"),
+            heartbeatAt=str(doc.get("heartbeat_at") or "") or None,
+            stages=stages,
+            error=error,
+            stepProgress=progress,
             at=_iso(),
         )
 

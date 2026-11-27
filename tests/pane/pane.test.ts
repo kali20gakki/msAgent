@@ -1874,18 +1874,11 @@ describe('the run’s own numbers', () => {
     },
   ])
 
-  test('the reading is one frozen line: the goal the run declared, and where it stands against it', () => {
-    const text = textOf(paneView(KIT, stateOf(measured), frameOf(), ACTIONS) as any)
-
-    expect(text).toContain('读数 目标：吞吐+5%，基线：705.6 tok/s，当前：+2.4%')
-  })
-
-  test('the head above the first step keeps its rows, the reading included, while the steps scroll', () => {
+  test('the head above the first step keeps its rows while the steps scroll', () => {
     const state = stateOf(measured)
     const drawn = (offset: number) => textOf(paneView(KIT, state, { ...frameOf(autoSkin, 12), offset }, ACTIONS) as any)
 
     expect(drawn(0), 'the reading rows sit in the head, under the reading line').toContain('读数 ─')
-    expect(drawn(0)).toContain('读数 目标：吞吐+5%，基线：705.6 tok/s，当前：+2.4%')
 
     // The window kept to the end of the body: the steps are scrolled away under
     // the head, and the readings stay where they were, frozen with it -- the
@@ -1893,7 +1886,6 @@ describe('the run’s own numbers', () => {
     // the numbers in sight.
     const scrolled = drawn(99)
 
-    expect(scrolled, 'the reading stays where it was, frozen above the window').toContain('读数 目标：吞吐+5%，基线：705.6 tok/s，当前：')
     expect(scrolled, 'the measured rows are frozen with it, not scrolled away').toContain('读数 ─')
     expect(scrolled).toContain('基线测量 · 吞吐 705.6 tok/s')
     expect(scrolled, 'the rule under the title is a plain line, with no word on it').not.toContain('run ─')
@@ -1901,7 +1893,7 @@ describe('the run’s own numbers', () => {
     expect(scrolled, 'the rows the window moved are gone from under the head').not.toContain('意图登记')
   })
 
-  test('the reading is frozen from the moment the goal is declared, 当前 empty until something is measured', () => {
+  test('a run that has only declared its goal keeps no reading row until something is measured', () => {
     const declaredOnly = lines([
       { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
       {
@@ -1919,18 +1911,19 @@ describe('the run’s own numbers', () => {
     ])
     const text = textOf(paneView(KIT, stateOf(declaredOnly), frameOf(), ACTIONS) as any)
 
-    expect(text).toContain('读数 目标：吞吐+5%，当前：')
+    expect(text, 'the goal lives on the step row, not in the reading block').not.toContain('读数 目标')
+    expect(text).toContain('意图登记 · 吞吐提升 5.0%')
   })
 
   test('every step that measured something is a row of its own, gathered under one rule', () => {
     const text = textOf(paneView(KIT, stateOf(measured), frameOf(), ACTIONS) as any)
-    // 目标行只在已完步骤列表里出现一次——读数块不再重复它（也不收环境预检）
+    // 目标行只在已完步骤列表里出现一次——读数块只收实测读数（也不收环境预检）
     const goalLines = text.split('意图登记 · 目标：吞吐提升 5.0%').length - 1
 
     expect(text).toContain('读数 ─')
-    expect(goalLines, 'the goal it declared lives in the reading above, not in a row here').toBe(1)
+    expect(goalLines, 'the goal it declared lives on the step row, not in a row here').toBe(1)
     expect(text, 'the environment check is no reading either').not.toContain('环境预检 ·')
-    expect(text).toContain('基线测量 · 吞吐 705.6 tok/s · TTFT 1557 ms · TPOT 10.6 ms · 精度一致 100%')
+    expect(text).toContain('基线测量 · 吞吐 705.6 tok/s · 精度一致 100% · TTFT 1557 ms · TPOT 10.6 ms')
     expect(text, 'a row says what was measured, in the digest\'s one wording').toContain('KERNEL 调优 · 实测 +2.4%')
     expect(text, 'the step still running has nothing to say yet').not.toContain('收口 ·')
   })

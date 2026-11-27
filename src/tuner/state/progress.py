@@ -332,14 +332,14 @@ def _summarize_baseline(
     bits: list[str] = []
     if throughput is not None:
         bits.append(f"吞吐 {throughput:g} tok/s")
+    if gpqa is not None:
+        bits.append(f"精度 {gpqa:g}%")
+    if consistency is not None:
+        bits.append(f"精度一致 {consistency * 100:g}%")
     if "ttft_median_ms" in metrics:
         bits.append(f"TTFT {metrics['ttft_median_ms']:g} ms")
     if "tpot_median_ms" in metrics:
         bits.append(f"TPOT {metrics['tpot_median_ms']:g} ms")
-    if consistency is not None:
-        bits.append(f"精度一致 {consistency * 100:g}%")
-    if gpqa is not None:
-        bits.append(f"GPQA {gpqa:g}%")
     summary = "基线：" + " · ".join(bits) if bits else "基线测量完成（无汇总读数）"
     return summary, metrics
 
@@ -476,9 +476,9 @@ def _summarize_kernel(
     if status and status not in ("completed", "partial"):
         bits.append(f"agent {status}")
     if measured is not None:
-        bits.append(f"优化后 {measured:.2f} tok/s")
+        bits.append(f"吞吐 {measured:.2f} tok/s")
     if delta is not None:
-        bits.append(f"声明增量 {delta:+.2f}%")
+        bits.append(f"吞吐增量 {delta:+.2f}%")
     if "round_delta_pct" in metrics:
         bits.append(f"实测 {metrics['round_delta_pct']:+.2f}%")
     if ttft is not None:
@@ -487,7 +487,129 @@ def _summarize_kernel(
         bits.append(f"TPOT {tpot:.1f} ms")
     if measured is None and delta is None and "round_delta_pct" not in metrics:
         bits.append(f"提案 {len(proposals)} 支")
-    bits.append(f"（{workspace.name}）")
+    return " · ".join(bits), metrics
+
+
+def _median(values: list[float]) -> float | None:
+    """一列数的中位；空列无中位。"""
+    if not values:
+        return None
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def _measured_medians(records: list) -> dict[str, float]:
+    """逐次测量的 ``performance`` 里取三数的中位（产出速度与两侧延迟）。"""
+    buckets: dict[str, list[float]] = {
+        "generate_speed": [],
+        "time_to_first_token": [],
+        "time_per_output_token": [],
+    }
+    for record in records:
+        performance = record.get("performance") if isinstance(record, dict) else None
+        if not isinstance(performance, dict):
+            continue
+        for key, bucket in buckets.items():
+            value = _num(performance.get(key))
+            if value is not None and value > 0:
+                bucket.append(value)
+    medians: dict[str, float] = {}
+    for key, bucket in buckets.items():
+        value = _median(bucket)
+        if value is not None:
+            medians[key] = value
+    return medians
+
+
+def _hyperparam_observed(workspace: Path) -> dict[str, Any]:
+    """超参搜索的终局实测：独立复测的胜者中位，或最佳候选的自测读数。
+
+    绝对数只落在 native 运行目录（路径记在 agent 工作区 state.json 的
+    ``optix_run_dir``），交卷件 ``result.json`` 只有申报增量。PD 模式的独立
+    复测（``pd_search_summary.json`` 的 verification，两侧同 bench）优先；
+    无复测件的形态用 ``best_result.json`` 的 ``performance``。读不到就空——
+    量不到不冒充。native 的延迟口径是**秒**（引擎自己的 monitor 同口径），
+    换算成毫秒是组装侧的事。
+    """
+    state = _read_json(workspace / "state.json") or {}
+    native = workspace / str(state.get("optix_run_dir") or "")
+
+    summary = _read_json(native / "pd_search_summary.json")
+    verification = summary.get("verification") if isinstance(summary, dict) else None
+    verification = verification if isinstance(verification, dict) else {}
+    if verification.get("status") == "verified":
+        sides = verification.get("sides")
+        sides = sides if isinstance(sides, dict) else {}
+        winner = sides.get("winner")
+        winner = winner if isinstance(winner, dict) else {}
+        records = winner.get("measurements")
+        if isinstance(records, list):
+            observed = _measured_medians(records)
+            if observed:
+                return observed
+
+    best = _read_json(native / "best_result.json")
+    performance = best.get("performance") if isinstance(best, dict) else None
+    if isinstance(performance, dict) and performance:
+        return performance
+    return {}
+
+
+def _summarize_hyperparam(
+    run_dir: Path, round_no: int | None
+) -> tuple[str, dict[str, Any]]:
+    """出口读数：最近一次超参搜索交卷（优化后吞吐、申报增量、TTFT/TPOT）。
+
+    交卷件 ``result.json`` 只有申报增量；优化后的绝对数从 native 运行目录的
+    终局件读（:func:`_hyperparam_observed`：独立复测的胜者中位优先、最佳候选
+    自测兜底）。延迟在 native 里是秒，这里换算成毫秒——与 kernel 行同一种
+    字的量纲。脊柱侧实测键不组（``_measured_gains``）：实测增益由域的步骤账
+    在上方带着，这里只报搜索自己的终局读数。
+    """
+    workspace = _latest_workspace(run_dir / "domains" / "hyperparam")
+    if workspace is None:
+        return "HYPERPARAM agent 尚未交卷（无 result.json）", {}
+    result = _read_json(workspace / "result.json") or {}
+    metrics: dict[str, Any] = {}
+    status = str(result.get("status") or "")
+    if status:
+        metrics["status"] = status
+    proposals = result.get("proposals")
+    proposals = proposals if isinstance(proposals, list) else []
+    metrics["proposals"] = len(proposals)
+    claimed = result.get("claimed_summary")
+    claimed = claimed if isinstance(claimed, dict) else {}
+    delta = _num(claimed.get("claimed_e2e_delta_pct"))
+    if delta is not None:
+        metrics["claimed_e2e_delta_pct"] = delta
+    observed = _hyperparam_observed(workspace)
+    measured = _num(observed.get("generate_speed"))
+    if measured is not None:
+        metrics["measured_throughput_median"] = measured
+    ttft = _num(observed.get("time_to_first_token"))
+    if ttft is not None:
+        metrics["measured_ttft_ms"] = ttft * 1000
+    tpot = _num(observed.get("time_per_output_token"))
+    if tpot is not None:
+        metrics["measured_tpot_ms"] = tpot * 1000
+    bits: list[str] = []
+    # 失败态保留开头的 agent 判词（watcher 据此收起/标红行）；交卷成功直接
+    # 说数——「agent completed · 提案 N 支」是过程账，不是这行该有的读数
+    if status and status not in ("completed", "partial"):
+        bits.append(f"agent {status}")
+    if measured is not None:
+        bits.append(f"吞吐 {measured:.2f} tok/s")
+    if delta is not None:
+        bits.append(f"吞吐增量 {delta:+.2f}%")
+    if ttft is not None:
+        bits.append(f"TTFT {ttft * 1000:.1f} ms")
+    if tpot is not None:
+        bits.append(f"TPOT {tpot * 1000:.1f} ms")
+    if not bits:
+        bits.append(f"提案 {len(proposals)} 支")
     return " · ".join(bits), metrics
 
 
@@ -569,7 +691,7 @@ SUMMARIZERS: dict[str, Any] = {
     "kernel": _summarize_kernel,
     "serving": _make_domain_summarizer("serving"),
     "quant": _make_domain_summarizer("quant"),
-    "hyperparam": _make_domain_summarizer("hyperparam"),
+    "hyperparam": _summarize_hyperparam,
     "close": _summarize_close,
 }
 

@@ -1105,22 +1105,25 @@ describe('where an agent stands in its own work', () => {
       'a subagent the phase delegated to keeps no walk of its own: the head reads the phase\'s agent only',
     ).toEqual(['预检', '准备', '实测', '交卷'])
 
-    const preparing = stageOf('optix', [
-      { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u1', tool: 'Bash', summary: 'python -m domain_agents.optix.prepare --brief handoff.json' },
+    // The hyperparam agent (optix) used to be the example of a role the pane
+    // had not met; PR #48 gave it a role state of its own, so a role that
+    // truly keeps no account (serving) now walks the domain contract's arc.
+    const preparing = stageOf('serving', [
+      { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u1', tool: 'Bash', summary: 'python -m domain_agents.serving.prepare --brief handoff.json' },
       { kind: 'tool_finished', invocationId: ROOT, toolUseId: 'u1' },
     ])
 
     expect(preparing.words, 'a role the pane has not met reads by the domain contract\'s arc').toEqual(['预检', '准备', '实测', '交卷'])
     expect(preparing.at).toBe(1)
 
-    const rounding = stageOf('optix', [
-      { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u2', tool: 'Bash', summary: 'python -m domain_agents.optix.pd_round --brief handoff.json --run-dir run --round 1' },
+    const rounding = stageOf('serving', [
+      { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u2', tool: 'Bash', summary: 'python -m domain_agents.serving.bench --brief handoff.json --round 1' },
     ])
 
-    expect(rounding.at, 'a PD round is a measurement').toBe(2)
+    expect(rounding.at, 'a bench round is a measurement').toBe(2)
 
-    const delivering = stageOf('optix', [
-      { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u3', tool: 'Bash', summary: 'python -m domain_agents.optix.pd_delivery --brief handoff.json --run-dir run' },
+    const delivering = stageOf('serving', [
+      { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u3', tool: 'Bash', summary: 'python -m domain_agents.serving.deliver --brief handoff.json' },
     ])
 
     expect(delivering.at, 'the delivery hands the work over').toBe(3)
@@ -1209,7 +1212,7 @@ describe('where an agent stands in its own work', () => {
     const of = (rows: readonly object[]) => {
       const state = stateOf([
         { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
-        { kind: 'agent_discovered', invocationId: ROOT, role: 'optix' },
+        { kind: 'agent_discovered', invocationId: ROOT, role: 'serving' },
         ...rows,
       ])
 
@@ -1221,7 +1224,7 @@ describe('where an agent stands in its own work', () => {
     expect(of([]).done).toEqual([false, false, false, false])
 
     const prepared = of([
-      { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u1', tool: 'Bash', summary: 'python -m domain_agents.optix.prepare --brief handoff.json' },
+      { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u1', tool: 'Bash', summary: 'python -m domain_agents.serving.prepare --brief handoff.json' },
       { kind: 'tool_finished', invocationId: ROOT, toolUseId: 'u1' },
       { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u2', tool: 'Read', summary: 'the brief back' },
       { kind: 'tool_finished', invocationId: ROOT, toolUseId: 'u2' },
@@ -1231,7 +1234,7 @@ describe('where an agent stands in its own work', () => {
     expect(prepared.done).toEqual([true, false, false, false])
 
     const measured = of([
-      { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u1', tool: 'Bash', summary: 'python -m domain_agents.optix.prepare --brief handoff.json' },
+      { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u1', tool: 'Bash', summary: 'python -m domain_agents.serving.prepare --brief handoff.json' },
       { kind: 'tool_finished', invocationId: ROOT, toolUseId: 'u1' },
       { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u2', tool: 'Bash', summary: 'python session.py run --label c2' },
     ])
@@ -1243,8 +1246,8 @@ describe('where an agent stands in its own work', () => {
 
   test('a finished agent has the whole walk behind it, a failed one marks where it fell', () => {
     const done = agentStageOf(treeOf(stateOf([
-      { kind: 'agent_discovered', invocationId: ROOT, role: 'optix' },
-      { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u1', tool: 'Bash', summary: 'python -m domain_agents.optix.prepare --brief handoff.json' },
+      { kind: 'agent_discovered', invocationId: ROOT, role: 'serving' },
+      { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u1', tool: 'Bash', summary: 'python -m domain_agents.serving.prepare --brief handoff.json' },
       { kind: 'tool_finished', invocationId: ROOT, toolUseId: 'u1' },
       { kind: 'agent_completed', invocationId: ROOT, status: 'completed', finalText: 'submitted' },
     ]))[0].agent)
@@ -1253,7 +1256,7 @@ describe('where an agent stands in its own work', () => {
     expect(done.running).toBe(false)
 
     const failed = agentStageOf(treeOf(stateOf([
-      { kind: 'agent_discovered', invocationId: ROOT, role: 'optix' },
+      { kind: 'agent_discovered', invocationId: ROOT, role: 'serving' },
       { kind: 'tool_started', invocationId: ROOT, toolUseId: 'u1', tool: 'Bash', summary: 'python session.py run --label c2' },
       { kind: 'tool_finished', invocationId: ROOT, toolUseId: 'u1' },
       { kind: 'agent_failed', invocationId: ROOT, status: 'failed', finalText: 'the bench refused' },
@@ -1278,35 +1281,7 @@ describe('the run’s own numbers', () => {
       { kind: 'run_progress', currentPhase: 'close', status: 'running', steps },
     ])
 
-  test('the headline: the goal it declared, and where the run stands against it', () => {
-    const measures = measuresOf(withSteps({
-      initialization: step({ summary: '吞吐提升 5.0%', metrics: { goal_throughput_pct: 5.0 } }),
-      baseline: step({
-        phase: 'BASELINE', letter: 'C+D', title: '基线测量', reason: 'baseline_ready',
-        summary: '基线：吞吐 705.6 tok/s · TTFT 1557 ms · TPOT 10.6 ms',
-        metrics: { throughput_median: 705.6032, ttft_median_ms: 1557.15, tpot_median_ms: 10.55, golden_consistency: 1.0, noise_band_pct: 4.5 },
-      }),
-      kernel: step({
-        phase: 'DOMAIN_KERNEL', letter: 'E′', title: 'KERNEL 调优', reason: 'agent_done',
-        summary: 'agent completed · 实测 +2.40%',
-        metrics: { round_delta_pct: 2.4, claimed_e2e_delta_pct: 3.1, proposals: 2 },
-      }),
-      close: step({ phase: 'CLOSE', letter: 'Z/Y', title: '收口', status: 'running' }),
-    }))
-
-    expect(measures.headline).toBe('目标：吞吐+5%，基线：705.6 tok/s，当前：+2.4%')
-  })
-
-  test('a run that has declared its goal but measured nothing keeps 当前 empty', () => {
-    const measures = measuresOf(withSteps({
-      initialization: step({ summary: '吞吐提升 5.0%', metrics: { goal_throughput_pct: 5.0 } }),
-      baseline: step({ phase: 'BASELINE', letter: 'C+D', title: '基线测量', status: 'running' }),
-    }))
-
-    expect(measures.headline).toBe('目标：吞吐+5%，当前：')
-  })
-
-  test('the headline carries the optimized build\'s own reading once the kernel measured it', () => {
+  test('the reading carries the optimized build\'s own reading once the kernel measured it', () => {
     const measures = measuresOf(withSteps({
       initialization: step({ summary: '吞吐提升 5.0%', metrics: { goal_throughput_pct: 5.0 } }),
       baseline: step({
@@ -1316,17 +1291,16 @@ describe('the run’s own numbers', () => {
       }),
       kernel: step({
         phase: 'DOMAIN_KERNEL', letter: 'E′', title: 'KERNEL 调优', reason: 'agent_done',
-        summary: '优化后 720.42 tok/s · 声明增量 +2.66% · TTFT 1495.6 ms · TPOT 10.2 ms · （c0-r1）',
+        summary: '吞吐 720.42 tok/s · 吞吐增量 +2.66% · TTFT 1495.6 ms · TPOT 10.2 ms',
         metrics: { status: 'completed', proposals: 1, measured_throughput_median: 720.42, measured_ttft_ms: 1495.6, measured_tpot_ms: 10.2, claimed_e2e_delta_pct: 2.66 },
       }),
     }))
 
-    expect(measures.headline).toBe('目标：吞吐+5%，基线：709.4 tok/s，当前：720.4 tok/s · 声明 +2.7%')
     expect(measures.rows.map(row => row.key)).toEqual(['baseline', 'kernel'])
     expect(
       measures.rows[1].text,
       'a row is the digest of what was measured, not the control plane\'s sentence for the step',
-    ).toBe('优化后 720.4 tok/s · TTFT 1496 ms · TPOT 10.2 ms · 声明增量 +2.7%')
+    ).toBe('吞吐 720.4 tok/s · 吞吐增量 +2.7% · TTFT 1496 ms · TPOT 10.2 ms')
   })
 
   test('an agent step that measured nothing says 无结果, and the process words stay on the step rows', () => {
@@ -1357,11 +1331,11 @@ describe('the run’s own numbers', () => {
     // The block is where a person reads what each agent's slot came to: a stub
     // that handed over a proposal but measured nothing, a domain that never
     // delivered -- both are agent slots, and both say 无结果 rather than the
-    // process words, which stay on the step rows. A close that filed its
-    // report is no agent and keeps off the block.
-    expect(measures.rows.map(row => row.key)).toEqual(['baseline', 'kernel', 'serving', 'hyperparam'])
-    expect(measures.rows[2]).toEqual({ key: 'serving', label: 'SERVING 调优', text: '无结果' })
-    expect(measures.rows[3]).toEqual({ key: 'hyperparam', label: 'HYPERPARAM 调优', text: '无结果' })
+    // process words, which stay on the step rows. The serving domain is no
+    // agent and carries no E2E reading at all, so it keeps off the block too;
+    // a close that filed its report is no agent either.
+    expect(measures.rows.map(row => row.key)).toEqual(['baseline', 'kernel', 'hyperparam'])
+    expect(measures.rows[2]).toEqual({ key: 'hyperparam', label: 'HYPERPARAM 调优', text: '无结果' })
   })
 
   test('an exhausted kernel with no proposal is a row too, saying it produced nothing', () => {
@@ -1390,7 +1364,6 @@ describe('the run’s own numbers', () => {
 
     expect(measures.rows.map(row => row.key)).toEqual(['baseline'])
     expect(measures.rows[0]).toEqual({ key: 'baseline', label: '基线测量', text: '吞吐 941.2 tok/s' })
-    expect(measures.headline).toBe('基线：941.2 tok/s')
   })
 
   test('the block keeps only what the run measured, not the goal it declared or the environment it checked', () => {
@@ -1416,6 +1389,6 @@ describe('the run’s own numbers', () => {
 
     expect(blocked.rows.map(row => row.text)).toEqual(['KERNEL agent 尚未交卷'])
 
-    expect(measuresOf(stateOf([{ kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' }])).headline).toBe('')
+    expect(measuresOf(stateOf([{ kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' }])).rows).toEqual([])
   })
 })
