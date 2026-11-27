@@ -188,7 +188,7 @@ def _item_deadline(workspace, item, book, settings, run_deadline, now):
     return min(saved, run_deadline - CLEANUP_RESERVE - REPORT_ALLOWANCE)
 
 
-def _measure(root, workspace, book, item, resolved, manager, state, deadline):
+def _measure(root, workspace, book, item, resolved, state, deadline):
     from tuner.executors import post_run_aisbench as ais
 
     request, envelope, report_path = ais.prepare(root, workspace, book, item, resolved, state, deadline)
@@ -212,11 +212,7 @@ def _measure(root, workspace, book, item, resolved, manager, state, deadline):
                                          max(0.01, sdk_deadline - time.time()), request, envelope))
         if result.status == "timed_out" and read(report_path) is None:
             raise TimeoutError("AISBench verification timed out")
-    metrics = ais.collect(root, request, report_path)
-    observed = manager.status(health=True)
-    if observed.get("session_id") != state["session_id"] or observed.get("state") != "ready":
-        raise ValueError("Candidate deployment changed or became unhealthy during verification")
-    return metrics
+    return ais.collect(root, request, report_path)
 
 
 def _marked_processes(book):
@@ -237,7 +233,7 @@ def _reap_verifier(workspace, book):
             raise ValueError("A previous verifier process is still alive")
 
 
-def _finish_item(workspace, root, book, item, manager, metrics):
+def _finish_item(workspace, root, book, item, deployment, metrics):
     from tuner.executors import post_run_aisbench as ais
 
     mode = "acc" if item == "accuracy" else "perf"
@@ -254,29 +250,13 @@ def _finish_item(workspace, root, book, item, manager, metrics):
         ]))
     _reap_verifier(workspace, book)
     if item == book["enabled"][-1]:
-        state = manager.stop()
-        if state["state"] != "stopped":
-            raise ValueError("Candidate service has not stopped")
+        deployment.stop()
         metrics["deployment_cleanup"] = "verified"
     (workspace / "cleanup-pending.json").unlink(missing_ok=True)
 
 
-def _probe_candidate(manager, plan):
-    from tuner.executors.domain import busy_cards_from_smi
-
-    report = manager.probe(plan)
-    for node in report["deployment"]["nodes"]:
-        observed = report["nodes"][node["id"]]
-        unavailable = [port for port in node["ports"] if observed["ports"].get(str(port)) is not True]
-        if unavailable:
-            raise ValueError(f"Verification ports are unavailable on {node['id']}: {unavailable}")
-        busy = busy_cards_from_smi(observed["npu_smi"], node["runtime_device_ids"])
-        if any(value is True for value in busy.values()):
-            raise ValueError(f"Verification devices are busy on {node['id']}: {busy}")
-
-
 def _execute_real(context, deps):
-    from domain_agents.common.model_service.manager import DeploymentManager
+    from tuner.executors.post_run_deployment import CandidateDeployment
     from tuner.executors import post_run_aisbench as ais
     from tuner.executors.post_run_target import document, load
 
@@ -290,7 +270,9 @@ def _execute_real(context, deps):
     if not brief.exists():
         atomic_write_json(brief, book)
     marker = workspace / f"{item}.json"
-    manager = DeploymentManager(workspace / "deployment")
+    deployment = CandidateDeployment(root, workspace, book)
+    if (workspace / "deployment/service.json").is_file():
+        return _cleanup_pending(workspace, ValueError("Existing verification uses the previous deployment backend"))
     metrics = read(marker)
     if metrics is None and _marked_processes(book):
         # The previous SDK may still be writing to the original runtime. Never
@@ -323,33 +305,23 @@ def _execute_real(context, deps):
                 frozen = workspace / mode / "top_input.json"
                 if hard - now <= ais.CLEANUP_RESERVE + ais.REPORT_ALLOWANCE and not frozen.exists():
                     raise TimeoutError("No verification time remains after reserving cleanup")
-                resolved, grant, candidate, fingerprint, payloads = load(root, workspace, book["target"], horizon)
-                manager.payloads = payloads
+                resolved, _, candidate, fingerprint, payloads = load(root, workspace, book["target"], horizon)
                 metrics.update(candidate_id=candidate, candidate_sha256=fingerprint)
-                old = manager.read()
-                if frozen.exists():
-                    if not old:
-                        raise ValueError("Interrupted evaluation is missing its candidate deployment receipt")
-                    # The old operation cannot move to a newly started service.
-                    state = manager.status(health=True)
-                    if state["state"] != "ready":
-                        raise ValueError("Interrupted evaluation no longer has its original candidate service")
-                else:
-                    if old and old["state"] not in {"ready", "stopped"}:
-                        manager.stop()  # Recover an interrupted start before a fresh service can own the grant.
-                    if not old or old["state"] != "ready":
-                        _probe_candidate(manager, resolved["deployment"])
-                    state = manager.start(resolved["deployment"], grant=grant,
-                                          deadline_epoch=hard)
+                connector = None
+                if resolved["deployment"]["mechanism"] == "pd_disaggregated":
+                    from domain_agents.optix.pd_guard import baseline_connector
+
+                    connector = baseline_connector(recipe["deployment"])
+                state = deployment.ready(resolved, payloads, connector, deadline_epoch=hard, existing=frozen.exists())
                 metrics["service_session"] = state["session_id"]
                 deadline = _item_deadline(workspace, item, book, settings, hard, time.time())
-                metrics.update(_measure(root, workspace, book, item, resolved, manager, state, deadline))
+                metrics.update(_measure(root, workspace, book, item, resolved, state, deadline))
             except Exception as exc:
                 metrics.update(status="timeout" if isinstance(exc, TimeoutError) else "failed", detail=str(exc))
         metrics["elapsed_sec"] = round(time.monotonic() - started, 2)
         atomic_write_json(marker, metrics)  # Persist the outcome before any cleanup side effect.
     try:
-        _finish_item(workspace, root, book, item, manager, metrics)
+        _finish_item(workspace, root, book, item, deployment, metrics)
     except Exception as exc:
         return _cleanup_pending(workspace, exc)
     metrics["cleanup_confirmed"] = True

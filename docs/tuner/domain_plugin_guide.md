@@ -66,7 +66,7 @@ kernel 进程在工作区另写两份状态件：`kernel_exit.json`（每次尝�
 
 ## 后置验证开关
 
-编排器只读取登记了 `agent-sdk.yaml` 和角色 ID 的域代理（当前为 Kernel、OptiX）。在相应角色下设置 `post_run_accuracy_test` 或 `post_run_performance_test`，两项都是布尔值，缺省关闭。Serving stub 不读取 SDK 配置。开关在每次发车时冻结；恢复不重读开关。开启后，子进程退出并清场才执行后验评测，每项使用独立 SDK 会话，两项全开时先精度、后性能。新启动的调用使用真实 AISBench 工单。在原有路由或重试前，编排器用通过收账的候选部署一次独立服务，保存模型指纹、原生报告、指标及耗时，评测并清场后继续原流程；不改变调优交付或配额。没有候选时逐项记 `skipped_no_candidate`。历史占位工单仍可处理。中断的评测仅收集已有有效报告或确认清场，不恢复 SDK 会话，也不重复提交同一项评测。
+编排器只读取登记了 `agent-sdk.yaml` 和角色 ID 的域代理（当前为 Kernel、OptiX）。在相应角色下设置 `post_run_accuracy_test` 或 `post_run_performance_test`，两项都是布尔值，缺省关闭。Serving stub 不读取 SDK 配置。开关在每次发车时冻结；恢复不重读开关。开启后，子进程退出并清场才执行后验评测，每项使用独立 SDK 会话，两项全开时先精度、后性能。新启动的调用使用真实 AISBench 工单。在原有路由或重试前，编排器用通过收账的候选派一次 AISBench `deploy_only`，精度和性能通过 `eval_only` 复用登记的同一服务，最后交给 AISBench 释放。PD 复验使用归档里的启动参数和代理程序；不能按 AISBench 契约表达的候选会报告失败，不回退到旧起服。保存模型指纹、原生报告、指标及耗时，评测并清场后继续原流程；不改变调优交付或配额。没有候选时逐项记 `skipped_no_candidate`。历史占位工单仍可处理。中断的评测仅收集已有有效报告或确认清场，不恢复 SDK 会话，也不重复提交同一项评测。
 
 精度使用全量 GPQA-Diamond（198 题），验收要求原生结果为 `VERIFIED`，并核对评测 case 与 `max_out_len`。性能按冻结负载及选定的统计口径验收，要求原生结果为 `VERIFIED`；`SUMMARY_TIMING_MISMATCH` 不自动降级。两项全开时共用验证会话和候选服务，先精度后性能。单项失败后正常清场仍会尝试下一项；如果进程清场无法确认，编排停在当前调用，待确认后 `resume --unblock`。已收账的评测不会重跑。
 

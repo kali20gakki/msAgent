@@ -83,40 +83,30 @@ class FakeDeployment:
     starts = stops = 0
     active = None
 
-    def __init__(self, directory):
+    def __init__(self, root, workspace, book):
         pass
 
-    def read(self):
-        return self.active
-
-    def probe(self, plan):
-        return {"deployment": plan, "nodes": {n["id"]: {
-            "ports": {str(p): True for p in n["ports"]}, "npu_smi": ""} for n in plan["nodes"]}}
-
-    def start(self, plan, *, grant, deadline_epoch):
-        if not self.active or self.active["state"] == "stopped":
+    def ready(self, resolved, payloads, connector, *, deadline_epoch, existing):
+        if self.active is None:
+            assert not existing
             type(self).starts += 1
-            type(self).active = {"state": "ready", "session_id": f"candidate-{self.starts}"}
-        return self.active
-
-    def status(self, *, health):
+            type(self).active = {"session_id": f"candidate-{self.starts}"}
         return self.active
 
     def stop(self):
-        if self.active and self.active["state"] != "stopped":
+        if self.active:
             type(self).stops += 1
-        type(self).active = {"state": "stopped"}
-        return self.active
+            type(self).active = None
 
 
 @pytest.fixture
 def deployed(tmp_path, monkeypatch):
-    from domain_agents.common.model_service import manager
+    from tuner.executors import post_run_deployment
 
     class Lifecycle(FakeDeployment):
         pass
 
-    monkeypatch.setattr(manager, "DeploymentManager", Lifecycle)
+    monkeypatch.setattr(post_run_deployment, "CandidateDeployment", Lifecycle)
     frozen, _ = _candidate(tmp_path)
     book = {"invocation_id": "first", "run_id": "test", "enabled": ["accuracy", "performance"],
             "target": frozen, "protocol": verifier.PROTOCOL}

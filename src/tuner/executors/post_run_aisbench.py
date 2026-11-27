@@ -55,6 +55,8 @@ def prepare(root, workspace, book, item, resolved, state, deadline):
                                delivery=workspace, spec=spec, accuracy_load=acc,
                                timeout_seconds=max(1, math.floor(deadline - time.time())),
                                service_prefix="candidate")
+        request["evaluation"]["service"] = {key: state["service"][key]
+                                            for key in ("service_id", "endpoint", "model", "health_path")}
         from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.top_input import validate
 
         checked = validate(request)
