@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -31,6 +32,7 @@ __all__ = [
     "artifact",
     "blocked",
     "failed",
+    "run_coroutine",
     "succeeded",
 ]
 
@@ -255,6 +257,25 @@ def artifact(path: str, type_: str = "") -> dict[str, str]:
     出：产物声明项。派发层据此登记哈希，文件不存在时会把任务判为失败。
     """
     return {"path": path, "type": type_}
+
+
+def run_coroutine(coro):
+    """在同步执行器里跑一个协程，兼容主循环已在 event loop 里的形态。
+
+    ``bootstrap/app.py`` 用 ``asyncio.run(main())`` 驱动整个 tuner 主循环，
+    同步派发链（dispatcher → executor）上直接 ``asyncio.run`` 会撞
+    "asyncio.run() cannot be called from a running event loop"。已有运行中的
+    loop 时切到独立线程开新 loop 跑完再回来——单发任务的粒度远大于线程开销。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
 
 
 def succeeded(

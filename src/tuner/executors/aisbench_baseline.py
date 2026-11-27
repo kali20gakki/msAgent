@@ -14,7 +14,7 @@ from hashlib import sha256
 from importlib.resources import files
 from pathlib import Path
 
-from tuner.executors.base import ERROR_CONTRACT, artifact, failed, succeeded
+from tuner.executors.base import ERROR_CONTRACT, artifact, failed, run_coroutine, succeeded
 from tuner.executors.benchmark import MIN_STABLE_SAMPLES, _deployment_identity, _deployment_snapshot
 from tuner.state.artifacts import atomic_write_json
 
@@ -288,7 +288,7 @@ def execute(context, deps, mode):
             config = Path(str(files("domain_agents.kernel") / "agent-sdk.yaml"))
             state = "Recovery: inspect the existing request, cursor and nonce before submitting any operation." if recover else "First dispatch."
             locality = "Use the local tester and set self=true on the control publication target."
-            asyncio.run(_run_role(config, root, folder, f"AISBench package root: {pkg}\n"
+            run_coroutine(_run_role(config, root, folder, f"AISBench package root: {pkg}\n"
                                   f"Use the frozen envelope {envelope}. Runtime task root is {runtime}; "
                                   f"delivery directory is {delivery}. {locality}\n{state} "
                                   "Run exactly one evaluation case. If it already started, recover its status by the original "
