@@ -92,3 +92,8 @@ class KnowledgeTests(unittest.TestCase):
             observe_trial(self.context, trial)
         self.assertEqual(trial, {"candidate_id": "hotspot"})
         self.assertEqual(len(list((self.context.evidence/"knowledge").glob("*-writeback.json"))), 1)
+    def test_knowledge_defaults(self):
+        from domain_agents.kernel.config import load_config
+        self.context.brief.update(baseline_reference={"launch":{"recipe_ref":str(PACKAGE / "recipe.json")},"noise_band_pct":1}, process={}, measurement_protocol={"judge":{}})
+        with patch("domain_agents.kernel.config.read_json", return_value={}):
+            self.assertTrue(load_config(self.context)["options"]["knowledge"]["enabled"])

@@ -532,6 +532,7 @@ def main() -> int:
         **cfg,
         "serve_args": serve_args,
         "kernel": kernel_args,
+        "knowledge": raw.get("knowledge", {}),
         "optix": optix,
         "bench": bench_args,
         "profiling": profiling_args,

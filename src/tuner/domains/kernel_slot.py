@@ -111,9 +111,9 @@ def materialize_kernel_brief(
     read_only = [str(value) for key in (
         "vllm_ascend_root", "vllm_root", "model_path", "tokenizer_path",
     ) if isinstance((value := resolved.get(key)), str) and value.strip()]
-    knowledge = (resolved.get("kernel", resolved.get("tuning")) or {}).get("knowledge")
+    knowledge = resolved.get("knowledge", {})
     if isinstance(knowledge, dict) and knowledge.get("enabled", knowledge.get("required", True)) is True:
-        checker = knowledge.get("selfcheck")
+        checker = str(Path(__file__).resolve().parents[3] / "knowledge/operator_kb/selfcheck.py")
         if isinstance(checker, str) and Path(checker).is_absolute():
             read_only.append(str(Path(checker).parent))
         # Invalid optional KB settings are diagnosed by the host adapter, not a launch failure.

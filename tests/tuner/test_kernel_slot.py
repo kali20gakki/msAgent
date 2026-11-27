@@ -631,7 +631,7 @@ def test_kernel_brief_at_plan_forwards_same_slot_recovery_and_cross_slot_evidenc
 
 def test_kernel_brief_freezes_knowledge_adapter_code(tmp_path):
     run_dir = _seed_run(tmp_path)
-    checker = tmp_path / "adapter/selfcheck.py"
+    checker = Path(kernel_slot.__file__).resolve().parents[3] / "knowledge/operator_kb/selfcheck.py"
     resolved = {**_RESOLVED, "kernel": {"knowledge": {"required": True, "selfcheck": str(checker)}}}
     path = kernel_slot.materialize_kernel_brief(
         run_dir=run_dir, resolved=resolved, params={}, macro_cycle=0,

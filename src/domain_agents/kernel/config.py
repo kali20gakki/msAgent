@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 from pathlib import Path
 
 from .context import contained, digest
@@ -26,6 +27,12 @@ def load_config(context):
                "no_gain_rounds": None, "no_gain_pct": context.brief["baseline_reference"]["noise_band_pct"],
                "cann_auto_clone": False}
     options.update(raw)
+    knowledge = resolved.get("knowledge", {})
+    if isinstance(knowledge, dict):
+        default = os.environ.get("MSAGENT_KNOWLEDGE_ROOT") or str(Path(os.environ.get("USER_DATA_PATH", "~/.cache/msagent")) / "knowledge")
+        knowledge = {"enabled": True, "root": default, **knowledge}
+        knowledge["root"] = str(Path(knowledge["root"]).expanduser()) if isinstance(knowledge["root"], str) else knowledge["root"]
+    options["knowledge"] = knowledge
     if context.brief["process"].get("round_budget") is not None and not context.brief["process"].get("budget_control") and any(
             options[k] is not None for k in ("max_rounds", "no_gain_rounds")):
         raise ContractError("round_budget conflicts with kernel.max_rounds/no_gain_rounds")

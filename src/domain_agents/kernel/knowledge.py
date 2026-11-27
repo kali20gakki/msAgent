@@ -16,8 +16,9 @@ from .contracts import ContractError, atomic_json
 
 def _policy(context):
     value = kernel_config.load_config(context).get("options", {}).get("knowledge")
-    if value is None:
-        return None
+    if isinstance(value, dict):
+        value = {**value, "selfcheck": str(Path(__file__).resolve().parents[3] / "knowledge/operator_kb/selfcheck.py"),
+                 "audit": str(Path(value["root"]).parent / "adapter-audit/experience.jsonl")}
     if (not isinstance(value, dict) or not {"selfcheck", "audit"}.issubset(value)
             or set(value) - {"required", "enabled", "selfcheck", "audit", "root"}):
         raise ContractError("kernel.knowledge requires selfcheck and audit")
