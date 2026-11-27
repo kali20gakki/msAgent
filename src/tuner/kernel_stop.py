@@ -35,7 +35,7 @@ from tuner.executors.domain import (
 from tuner.state.reconcile import _pid_alive
 
 
-def stop_workspace_services(workspace: Path) -> dict | None:
+def stop_workspace_services(workspace: Path, run_root: Path | None = None) -> dict | None:
     """停一个域工作区自建部署的远端服务（fail-soft，不炸收队梯）。
 
     出：无注册表（该工作区没起过远端服务）为 None——空账面不产回执，
@@ -46,13 +46,14 @@ def stop_workspace_services(workspace: Path) -> dict | None:
     纪律同源，但这里**不拦**本体：收队本体是进程收割，服务停不掉也要
     把进程账收完）。
     """
+    from domain_agents.common.model_service.aisbench_cleanup import DISPATCH
     from domain_agents.common.model_service.manager import cleanup_workspace
 
     registry = Path(workspace) / "evidence" / "model-service"
-    if not registry.is_dir():
+    if not registry.is_dir() and not (workspace / DISPATCH).is_dir():
         return None
     try:
-        cleanup_workspace(workspace)
+        cleanup_workspace(workspace, run_root)
     except Exception as exc:  # noqa: BLE001 - fail-soft：停服失败只留痕
         return {"stopped": False, "error": f"{type(exc).__name__}: {exc}"}
     return {"stopped": True}
@@ -193,7 +194,7 @@ def _reap_orphans(leader, mark):
     return reaped
 
 
-def _stop_orphans(workspace, run_dir, source, record):
+def _stop_orphans(workspace, run_dir, source, record, release_services):
     if not sys.platform.startswith("linux"):
         return None
     brief_path = workspace / BRIEF_FILE_NAME
@@ -218,6 +219,9 @@ def _stop_orphans(workspace, run_dir, source, record):
             pid, mark = record.get("pid"), record.get("reap_mark")
         if type(pid) is not int or pid <= 0 or not isinstance(mark, str) or not mark or _pid_alive(pid):
             return None
+        services = release_services()
+        if services is not None and not services["stopped"]:
+            return None
         reaped = _reap_orphans(pid, mark)
         if not reaped:
             return None
@@ -229,7 +233,7 @@ def _stop_orphans(workspace, run_dir, source, record):
         return report
 
 
-def _stop_attempt(workspace, run_dir, source, grace):
+def _stop_attempt(workspace, run_dir, source, grace, release_services):
     record = read_spawn_record(workspace) or {}
     try:
         status = read_json(workspace / REPORT_NAME)
@@ -256,12 +260,14 @@ def _stop_attempt(workspace, run_dir, source, grace):
                     os.killpg(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        reap_by_mark(mark)
         deadline = time.monotonic() + 2
         while _pid_alive(pid) and time.monotonic() < deadline:
             time.sleep(0.05)
         if _pid_alive(pid):
             raise RuntimeError(f"could not stop kernel pid {pid} in {workspace}")
+        services = release_services()
+        if services is None or services["stopped"]:
+            reap_by_mark(mark)
         with exclusive_lock(workspace / ".kernel-attempt.lock"):
             try:
                 latest = read_json(workspace / REPORT_NAME)
@@ -276,7 +282,7 @@ def _stop_attempt(workspace, run_dir, source, grace):
                     report.update(reason="interrupted", message=f"kernel stopped by {source}")
                 atomic_json(workspace / REPORT_NAME, report)
         return report
-    return _stop_orphans(workspace, run_dir, source, record)
+    return _stop_orphans(workspace, run_dir, source, record, release_services)
 
 
 def stop_kernel_attempts(run_dir: Path, *, source: str, grace: float = 10.0) -> list[dict]:
@@ -291,15 +297,22 @@ def stop_kernel_attempts(run_dir: Path, *, source: str, grace: float = 10.0) -> 
     for workspace in (run_dir / "kernel").glob("c*-r*"):
         if workspace.is_symlink() or not workspace.is_dir():
             continue
-        report = None
+        services, attempted = None, False
+
+        def release_services():
+            nonlocal services, attempted
+            if not attempted:
+                services = stop_workspace_services(workspace, run_dir)
+                attempted = True
+            return services
+
         try:
             with exclusive_lock(workspace / ".kernel-spawn.lock"):
-                report = _stop_attempt(workspace, run_dir, source, max(0.0, grace))
+                report = _stop_attempt(workspace, run_dir, source, max(0.0, grace), release_services)
+                release_services()
         except KernelBusy:
-            # A different invocation now owns this workspace——进程面让位；
-            # 服务面照收：run 正在终止，工作区注册表里的远端遗孤不随锁走
-            pass
-        services = stop_workspace_services(workspace)
+            # Do not release resources while another caller owns the workspace.
+            continue
         if report is not None:
             if services is not None:
                 report["services"] = services
@@ -387,7 +400,7 @@ def stop_domain_attempts(run_dir: Path, *, source: str, grace: float = 5.0) -> l
         reaped = reap_by_mark(mark) if isinstance(mark, str) and mark else []
         if reaped:
             entry["reaped_pids"] = reaped
-        services = stop_workspace_services(workspace)
+        services = stop_workspace_services(workspace, run_dir)
         if services is not None:
             entry["services"] = services
         reports.append(entry)

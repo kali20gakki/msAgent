@@ -80,12 +80,18 @@ async def kernel_cleanup(context: Any) -> None:
     """
     from tuner.executors.domain import ENV_REAP_MARK, reap_by_mark
 
+    from domain_agents.common.model_service.aisbench_cleanup import AISBenchCleanupError
     from domain_agents.common.model_service.manager import cleanup_workspace
+
+    preserve_service = False
     try:
-        cleanup_workspace(context.workspace)
+        cleanup_workspace(context.workspace, context.run_root)
+    except AISBenchCleanupError:
+        preserve_service = True
+        raise
     finally:
         mark = os.environ.get(ENV_REAP_MARK, "")
-        if mark:
+        if mark and not preserve_service:
             reap_by_mark(mark)
 
 

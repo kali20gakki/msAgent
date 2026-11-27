@@ -826,6 +826,8 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     resume_kernel = False
     reopened_receipt = None
     if retry and prior_exit["state"] == "failed":
+        if cleanup := _cleanup_model_services(brief, deps.run_dir):
+            return cleanup
         from domain_agents.kernel.contracts import atomic_json
 
         # Preserve the previous error before the entry publishes a new running
@@ -1101,7 +1103,7 @@ def _stop_domain_services(brief, run_dir) -> dict | None:
     try:
         workspace = Path(brief["process"]["workspace_dir"])
         workspace = workspace if workspace.is_absolute() else Path(run_dir) / workspace
-        cleanup_workspace(workspace)
+        cleanup_workspace(workspace, run_dir)
         if brief.get("domain") == "hyperparam":
             from domain_agents.optix.pd_guard import require_native_pd_cleanup
 
@@ -1115,8 +1117,9 @@ def _cleanup_model_services(brief, run_dir):
     receipt = _stop_domain_services(brief, run_dir)
     if receipt is not None and not receipt.get("stopped"):
         return failed(
-            f"{brief['domain']} 多目标服务未全部确认停止：{receipt.get('error')}",
+            f"{brief['domain']} 服务未确认释放：{receipt.get('error')}",
             ERROR_ENVIRONMENT,
+            metrics={"human_required": "kernel_service_cleanup_pending"} if brief["domain"] == "kernel" else {},
         )
     return None
 
@@ -1420,15 +1423,15 @@ def collect(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # ── 终态三分
     alive = _pid_alive(pid)
     if verify and not alive:
+        cleanup_error = _cleanup_model_services(brief, deps.run_dir)
+        if cleanup_error is not None:
+            cleanup_error.metrics["human_required"] = "post_run_cleanup_pending"
+            return cleanup_error
         mark = str(record.get("reap_mark") or "")
         reap_by_mark(mark)
         if any((_proc_environ(child) or {}).get(ENV_REAP_MARK) == mark and _pid_alive(child)
                for child in _reap_candidate_pids()):
             return succeeded(metrics={"still_running": True, "pid": pid, "cleaning_up": True})
-        cleanup_error = _cleanup_model_services(brief, deps.run_dir)
-        if cleanup_error is not None:
-            cleanup_error.metrics["human_required"] = "post_run_cleanup_pending"
-            return cleanup_error
         result = _collect_terminal(deps, params, workspace, brief_path, brief, record,
                                    pid, result_path, deadline_epoch, supervised, False,
                                    timed_out=bool(record.get("post_run_lease_expired")), cleaned=True)
@@ -1502,8 +1505,11 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
             # 121 刀 1a：agent 被杀/崩恰走本出口——它起的远端部署不随进程
             # 死（本地 reap 够不着 ssh/docker 面），重派即 gpus_busy 连撞。
             # 此前本出口是 collect 三路里唯一没挂清理的；回执制 fail-soft：
-            # 清理失败不吞 kernel 失败本体，只把回执附进 metrics 供判读。
+            # 清理失败保留 kernel 失败本体，并阻止下一次交割。
             cleanup_receipt = _stop_domain_services(brief, deps.run_dir)
+            cleanup_pending = cleanup_receipt is not None and not cleanup_receipt["stopped"]
+            if cleanup_pending:
+                human_required = "kernel_service_cleanup_pending"
             return failed(
                 kernel_failure_text(
                     report,
@@ -1513,7 +1519,7 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
                 ),
                 error_class,
                 metrics={"kernel_exit": report, "exit_without_result": not result_path.is_file(),
-                         "pid": pid, "reaped_pids": reap_by_mark(str(record["reap_mark"])),
+                         "pid": pid, "reaped_pids": [] if cleanup_pending else reap_by_mark(str(record["reap_mark"])),
                          "stdout_tail": _tail(Path(str(record["stdout_log"]))), "stderr_tail": stderr_tail,
                          **({"service_cleanup": cleanup_receipt} if cleanup_receipt is not None else {}),
                          **({"stopped_by_human": stopped_by} if stopped_by else {}),
@@ -1535,6 +1541,9 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
 
     if not alive:
         # 无卷退出：REAP 照做（死主进程也可能留着 daemonize 的子孙）
+        cleanup_failure = None if cleaned else _cleanup_model_services(brief, deps.run_dir)
+        if cleanup_failure is not None and brief.get("domain") == "kernel":
+            return cleanup_failure
         reaped = reap_by_mark(str(record.get("reap_mark") or ""))
         # 人工来源核对：停机收队动过手会留痕迹（非 kernel 域＝stopped-by.json
         # 标记；kernel 域＝盘上退出报告的 stop_source；reap_mark/attempt_id
@@ -1544,7 +1553,6 @@ def _collect_terminal(deps, params, workspace, brief_path, brief, record,
         stopped_by = (marker or {}).get("source") or stopped_by_human_source(
             workspace, record
         )
-        cleanup_failure = None if cleaned else _cleanup_model_services(brief, deps.run_dir)
         if cleanup_failure is not None:
             return cleanup_failure
         stderr_tail = _tail(Path(str(record.get("stderr_log") or "")))
@@ -1588,8 +1596,10 @@ def _collect_result(
     cleaned: bool = False,
 ) -> TaskResult:
     """交卷路径：验账（§3 ①-④）→ REAP → 成败归一。"""
-    reaped = reap_by_mark(str(record.get("reap_mark") or ""))
     cleanup_failure = None if cleaned else _cleanup_model_services(brief, deps.run_dir)
+    if cleanup_failure is not None and brief.get("domain") == "kernel":
+        return cleanup_failure
+    reaped = reap_by_mark(str(record.get("reap_mark") or ""))
     if cleanup_failure is not None:
         return cleanup_failure
     try:

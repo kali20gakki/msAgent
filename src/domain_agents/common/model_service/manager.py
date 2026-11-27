@@ -323,98 +323,34 @@ class DeploymentManager:
         return result
 
 
-def cleanup_workspace(workspace):
-    """Collect-side fallback after a domain crash, scoped to its own registry.
+def cleanup_workspace(workspace, run_root=None):
+    """Stop the legacy deployment and the services identified by this workspace's AISBench dispatches."""
+    from .aisbench_cleanup import read_record, release_deployments
 
-    Two registries can live in one workspace, by whichever launch path the
-    domain agent used:
-
-    * ``evidence/model-service`` — the shared ``model_service`` CLI registry,
-      stopped through :class:`DeploymentManager`;
-    * ``a/<task_id>/service.json`` — services the agent deployed through
-      AISBench (``deploy_and_eval`` / ``deploy_only``). Their process groups
-      carry ``BENCH_TASK_ID=<task_id>``. The fallback stops local groups by
-      that marker and uses the AISBench runtime for services on remote nodes.
-
-    Both are attempted; the first failure propagates after the other ran, so
-    one dead registry never shields a live service from cleanup.
-    """
-    workspace = Path(workspace)
+    workspace = Path(workspace).resolve()
+    run_root = Path(run_root).resolve() if run_root is not None else workspace
+    if not workspace.is_relative_to(run_root):
+        raise PlanError("service workspace escapes run root")
+    registry = workspace / "evidence/model-service"
     errors = []
-    registry = workspace / "evidence" / "model-service"
-    if registry.is_dir():
-        if registry.is_symlink() or not registry.resolve().is_relative_to(workspace.resolve()):
-            raise PlanError("domain service registry escapes workspace")
-        try:
-            DeploymentManager(registry).stop()
-        except Exception as exc:  # noqa: BLE001 - collect both, raise below
-            errors.append(exc)
+    snapshot = None
     try:
-        stopped = _stop_aisbench_deployments(workspace)
-    except (OSError, ValueError) as exc:
-        errors.append(exc)
+        if registry.resolve() != registry:
+            raise PlanError("domain service registry contains a symlink")
+        record = read_record(registry / "service.json")
+        if record is not None:
+            if record.get("schema_version") == "1.0" and record.get("ownership") == "owned":
+                snapshot = record  # Historical Kernel copied the AISBench receipt here.
+            elif isinstance(record.get("state"), str):
+                DeploymentManager(registry).stop()
+            else:
+                raise PlanError("unrecognized domain service registry format")
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        errors.append(PlanError(f"Legacy service cleanup: {exc}"))
+    try:
+        stopped = release_deployments(workspace, run_root, snapshot)
+    except PlanError as exc:
+        errors.insert(0, exc)
     if errors:
         raise errors[0]
     return {"stopped": True, "aisbench_tasks": stopped}
-
-
-def aisbench_deployed_tasks(workspace) -> list[str]:
-    """出：本工作区经 AISBench 部署且尚未释放的 task_id 列表。
-
-    AISBench 把每次部署登记在 ``<allowed_root>/<task_id>/service.json``；
-    kernel 的 ``allowed_root`` 固定为 ``<workspace>/a``。释放后该文件由
-    AISBench runtime 保留，所以读取原任务的 RELEASED 状态或既有兜底收尾记录。
-    """
-    workspace = Path(workspace)
-    root = workspace / "a"
-    if not root.is_dir() or root.is_symlink():
-        return []
-    tasks = []
-    for entry in sorted(root.iterdir()):
-        if not entry.is_dir() or entry.is_symlink():
-            continue
-        if (entry / "service.json").is_file() and not (entry / "service.released.json").exists():
-            try:
-                data = json.loads((entry / "service.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if isinstance(data, dict) and data.get("ownership") == "owned":
-                try:
-                    state = json.loads((entry / "state.json").read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    state = {}
-                if (isinstance(state, dict) and state.get("task_id") == entry.name
-                        and state.get("service_id") == data.get("service_id") and state.get("state") == "RELEASED"):
-                    continue
-                tasks.append(entry.name)
-    return tasks
-
-
-def _stop_aisbench_deployments(workspace) -> list[str]:
-    """Clean up local groups or ask the owning runtime to release remote services."""
-    from domain_agents.common.model_service.marked_process import stop_marked_groups
-
-    handled, errors = [], []
-    for task_id in aisbench_deployed_tasks(workspace):
-        entry = Path(workspace) / "a" / task_id
-        service_file = entry / "service.json"
-        try:
-            service = json.loads(service_file.read_text(encoding="utf-8"))
-            if len(service.get("containers", {})) > 1:
-                # A local process scan cannot release a service on an SSH host.
-                from tuner.resources.aisbench_release import stop
-
-                stop(entry, service, 180.0)
-            else:
-                stop_marked_groups(task_id)
-                service_file.rename(entry / "service.released.json")
-            handled.append(task_id)
-        except FileNotFoundError:
-            # A concurrent local cleanup may already have archived the record.
-            if not (entry / "service.released.json").is_file():
-                errors.append(f"{task_id}: AISBench cleanup file not found")
-        except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
-            errors.append(f"{task_id}: {exc}")
-    if errors:
-        raise PlanError("AISBench cleanup: " + "; ".join(errors))
-    return handled

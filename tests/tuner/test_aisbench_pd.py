@@ -260,7 +260,8 @@ def _kernel_context(tmp_path, recipe, grant, site, monkeypatch):
                               evidence=tmp_path / 'kernel/evidence', scratch='/work/kernel/scratch',
                               writable=lambda path: path, remaining=lambda **_: 1200)
     monkeypatch.setattr(kernel_order, '_site', lambda *_: site.copy())
-    context.writable = lambda path: Path('/srv/delivery').as_posix() if path.name == 'deliverables' else path
+    monkeypatch.setattr(kernel_order, '_deployment_location', lambda ctx, sequence: (ctx.workspace, sequence))
+    context.writable = lambda path: '/srv/' + path.name if path.name in {'deliverables', 'a-guard'} else path
     return kernel_order, context, perf
 
 
@@ -328,3 +329,17 @@ def test_kernel_pd_rejects_changes_outside_candidate_scope_and_grant(tmp_path, p
     grant['service_ports'][nodes[1]['host']].pop()
     with pytest.raises(ValueError, match='ports exceed resource_grant'):
         kernel.prepare(context, 'o0')
+
+
+def test_kernel_uses_short_root_for_reported_socket_length():
+    from pathlib import PurePosixPath
+
+    from domain_agents.kernel.aisbench import _deployment_location
+
+    run = PurePosixPath('/workspace/msagent/artifacts/plugin-runs/tuner-Qwen3-0.6B-20261127-130829')
+    context = SimpleNamespace(run_root=run, workspace=run / 'kernel/c0-r1')
+    root, task = _deployment_location(context, 'o0')
+    assert root == run
+    assert len(str(root / 'a' / task / '.runtime/control.sock').encode()) <= 107
+    context.workspace = run / 'kernel/c0-r2'
+    assert _deployment_location(context, 'o0') != (root, task)

@@ -49,98 +49,195 @@ def test_stop_request_outlasts_grace_and_force_kill(tmp_path):
 # ---------------------------------------------------------------- AISBench 登记的崩溃兜底
 
 
-def _aisbench_task(workspace, task_id, *, released=False):
-    entry = workspace / "a" / task_id
-    entry.mkdir(parents=True)
-    name = "service.released.json" if released else "service.json"
-    (entry / name).write_text(json.dumps({"ownership": "owned", "service_id": "svc-" + task_id}), encoding="utf-8")
-    return entry
+def _write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value), encoding='utf-8')
 
 
-def test_cleanup_lists_only_unreleased_owned_aisbench_tasks(tmp_path):
-    from domain_agents.common.model_service.manager import aisbench_deployed_tasks
+def _deployment(workspace, root, task='d-o0', *, snapshot=False, report=True, sequence='01'):
+    from domain_agents.common.model_service.aisbench_cleanup import DISPATCH
 
-    _aisbench_task(tmp_path, "d-o0")
-    _aisbench_task(tmp_path, "d-c3", released=True)
-    external = tmp_path / "a" / "x"
-    external.mkdir(parents=True)
-    (external / "service.json").write_text(json.dumps({"ownership": "external"}), encoding="utf-8")
-    assert aisbench_deployed_tasks(tmp_path) == ["d-o0"]
-
-
-def test_cleanup_stops_aisbench_services_by_marker_and_marks_released(tmp_path, monkeypatch):
-    """AISBench 起的服不在 model-service registry 里：兜底按 BENCH_TASK_ID 收队。"""
-    from domain_agents.common.model_service import manager, marked_process
-
-    stopped = []
-    monkeypatch.setattr(marked_process, "stop_marked_groups", lambda task_id: stopped.append(task_id))
-    _aisbench_task(tmp_path, "d-o0")
-    result = manager.cleanup_workspace(tmp_path)
-    assert stopped == ["d-o0"], "每个未释放的 owned 任务都要按标记收一次"
-    assert result == {"stopped": True, "aisbench_tasks": ["d-o0"]}
-    assert not (tmp_path / "a" / "d-o0" / "service.json").exists()
-    assert (tmp_path / "a" / "d-o0" / "service.released.json").is_file(), "兜底后要标记已释放，否则下次 cleanup 还会扫它"
-    assert manager.aisbench_deployed_tasks(tmp_path) == [], "幂等：第二次 cleanup 不再当活服务"
+    runtime = root / task
+    service = {'schema_version': '1.0', 'ownership': 'owned', 'task_id': task,
+               'service_id': 'svc-' + task, 'containers': {'control/model': {'container_id': 'a' * 64}}}
+    _write(runtime / 'service.json', service)
+    folder = workspace / DISPATCH / sequence
+    _write(folder / 'top_input.json', {
+        'task': {'id': task, 'action': 'deploy_and_eval', 'control_node': 'control'},
+        'nodes': {'control': {'host': 'local', 'allowed_root': str(root),
+                              'container': {'id': 'a' * 64, 'self': True}}},
+    })
+    _write(folder / 'aisbench-task.json', {'top_input': str(folder / 'top_input.json')})
+    if report:
+        _write(folder / 'aisbench-report.json', {'task_id': task, 'service': {
+            'service_id': service['service_id'], 'service_json': str(runtime / 'service.json')}})
+    if snapshot:
+        _write(workspace / 'evidence/model-service/service.json', service)
+    return runtime, service
 
 
-def test_cleanup_without_any_registry_is_a_noop(tmp_path):
-    from domain_agents.common.model_service.manager import cleanup_workspace
-
-    assert cleanup_workspace(tmp_path) == {"stopped": True, "aisbench_tasks": []}
-
-
-def test_cleanup_still_stops_model_service_registry_alongside_aisbench(tmp_path, monkeypatch):
-    """两条登记并存时都收：一个死登记不能挡住另一个活服务。"""
+@pytest.mark.parametrize('snapshot', [False, True])
+def test_kernel_cleanup_releases_only_the_dispatch_owned_service(tmp_path, monkeypatch, snapshot):
     from domain_agents.common.model_service import manager
-
-    calls = []
-
-    class _Registry:
-        def __init__(self, registry):
-            self.registry = registry
-
-        def stop(self):
-            calls.append(str(self.registry))
-
-    monkeypatch.setattr(manager, "DeploymentManager", _Registry)
-    _aisbench_task(tmp_path, "d-o0")
-    (tmp_path / "evidence" / "model-service").mkdir(parents=True)
-    manager.cleanup_workspace(tmp_path)
-    assert calls == [str(tmp_path / "evidence" / "model-service")]
-
-
-@pytest.mark.parametrize('released', [True, False])
-def test_cleanup_pd_uses_owning_runtime_and_accepts_release(tmp_path, monkeypatch, released):
-    from domain_agents.common.model_service import manager, marked_process
+    from tuner.kernel_stop import stop_workspace_services
     from tuner.resources import aisbench_release
 
-    entry = _aisbench_task(tmp_path, 'k-dual')
-    service = {'ownership': 'owned', 'service_id': 'svc-k-dual', 'containers': {'p': {}, 'd': {}}}
-    (entry / 'service.json').write_text(json.dumps(service), encoding='utf-8')
-    if released:
-        (entry / 'state.json').write_text(json.dumps({
-            'task_id': entry.name, 'service_id': service['service_id'], 'state': 'RELEASED',
-        }), encoding='utf-8')
+    kernel = tmp_path / 'kernel/c0-r1'
+    runtime, service = _deployment(kernel, tmp_path / 'a', snapshot=snapshot)
+    other, _ = _deployment(tmp_path / 'kernel/c0-r2', tmp_path / 'a', 'other')
+    stopped = []
+    monkeypatch.setattr(aisbench_release, 'stop_owned', lambda *args: stopped.append(args))
+    monkeypatch.setattr(manager.DeploymentManager, 'stop', lambda _: pytest.fail('AISBench is not a legacy service'))
+    assert stop_workspace_services(kernel, tmp_path) == {'stopped': True}
+    assert stopped == [(runtime, service)]
+    assert runtime.joinpath('service.json').is_file()  # profiling and later evidence still refer to it
+    assert other.joinpath('service.json').is_file()
+    if snapshot:
+        assert json.loads((kernel / 'evidence/model-service/service.json').read_text()) == service
+
+
+def test_kernel_shared_root_crash_before_report_uses_workspace_task_identity(tmp_path, monkeypatch):
+    from domain_agents.common.model_service.aisbench_cleanup import kernel_task_id
+    from domain_agents.common.model_service.manager import cleanup_workspace
+    from tuner.resources import aisbench_release
+
+    kernel = tmp_path / 'kernel/c0-r1'
+    task = kernel_task_id(kernel, 'o0', shared=True)
+    runtime, service = _deployment(kernel, tmp_path / 'a', task, report=False, sequence='o0')
+    stopped = []
+    monkeypatch.setattr(aisbench_release, 'stop_owned', lambda *args: stopped.append(args))
+    assert cleanup_workspace(kernel, tmp_path)['aisbench_tasks'] == [task]
+    assert stopped == [(runtime, service)]
+
+
+def test_kernel_rejects_unlinked_shared_task_and_never_releases_it(tmp_path, monkeypatch):
+    from domain_agents.common.model_service.manager import cleanup_workspace
+    from tuner.resources import aisbench_release
+
+    kernel = tmp_path / 'kernel/c0-r1'
+    _deployment(kernel, tmp_path / 'a', 'unrelated', report=False)
+    monkeypatch.setattr(aisbench_release, 'stop_owned', lambda *_: pytest.fail('not owned by this dispatch'))
+    with pytest.raises(ValueError, match='ownership evidence'):
+        cleanup_workspace(kernel, tmp_path)
+
+
+def test_cleanup_still_stops_a_live_legacy_registry(tmp_path, monkeypatch):
+    from domain_agents.common.model_service.manager import DeploymentManager, cleanup_workspace
+
+    record = tmp_path / 'evidence/model-service/service.json'
+    _write(record, {'schema_version': 'model-service-v1', 'state': 'ready',
+                    'attempted': ['s'], 'receipts': {},
+                    'deployment': {'nodes': [{'id': 'n'}], 'services': [{'id': 's', 'node': 'n'}]}})
+    requests = []
+
+    def stop_service(self, state, service, action):
+        requests.append((state['state'], service['id'], action))
+        return {'state': 'stopped'}
+
+    monkeypatch.setattr(DeploymentManager, '_request', stop_service)
+    assert cleanup_workspace(tmp_path) == {'stopped': True, 'aisbench_tasks': []}
+    assert requests == [('stopping', 's', 'stop')]
+    assert json.loads(record.read_text())['state'] == 'stopped'
+
+
+@pytest.mark.parametrize('status', ['RELEASED', 'EVALUATED'])
+def test_confirmed_release_is_not_repeated(tmp_path, monkeypatch, status):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import process_io
+    from tuner.resources import aisbench_release
+
+    runtime, identity, service = _release_records(tmp_path, status=status)
+    monkeypatch.setattr(aisbench_release, '_identity', lambda _: identity)
+    monkeypatch.setattr(process_io, 'probe_identity', lambda *_a, **_kw: {'identity': identity})
     calls = []
     monkeypatch.setattr(aisbench_release, 'stop', lambda *args: calls.append(args))
-    monkeypatch.setattr(marked_process, 'stop_marked_groups', lambda _: pytest.fail('PD requires its remote runtime'))
-    manager.cleanup_workspace(tmp_path)
-    assert calls == ([] if released else [(entry, service, 180.0)])
-    assert (entry / 'service.json').exists()
+    aisbench_release.stop_owned(runtime, service)
+    assert calls == ([(runtime, service, 180.0)] if status == 'EVALUATED' else [])
 
 
-def test_cleanup_pd_runtime_unavailable_does_not_claim_release(tmp_path, monkeypatch):
-    from domain_agents.common.model_service import manager
+def _release_records(tmp_path, status='EVALUATED'):
+    runtime = tmp_path / 'd-o0'
+    identity = {'task_id': runtime.name, 'task_root': str(runtime), 'runtime_sha256': 'a' * 64,
+                'bundle_sha256': 'b' * 64, 'nonce': 'c' * 64, 'protocol_version': '1.0'}
+    service = {'service_id': 'owned-service', 'ownership': 'owned',
+               **{key: identity[key] for key in ('task_id', 'runtime_sha256', 'bundle_sha256')}}
+    _write(runtime / '.runtime/launch-identity.json', identity)
+    _write(runtime / 'state.json', {'task_id': runtime.name, 'service_id': service['service_id'],
+                                    'state': status, 'operation_id': None, 'next_cursor': 1})
+    return runtime, identity, service
+
+
+@pytest.mark.parametrize('verified', [True, False])
+def test_kernel_crash_uses_frozen_aisbench_release_and_requires_confirmation(tmp_path, monkeypatch, verified):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import executor_factory, process_io
     from tuner.resources import aisbench_release
 
-    entry = _aisbench_task(tmp_path, 'k-dual')
-    service = {'ownership': 'owned', 'service_id': 'svc-k-dual', 'containers': {'p': {}, 'd': {}}}
-    (entry / 'service.json').write_text(json.dumps(service), encoding='utf-8')
+    runtime, identity, service = _release_records(tmp_path)
+    monkeypatch.setattr(aisbench_release, '_identity', lambda _: identity)
+    monkeypatch.setattr(aisbench_release, '_events', lambda _: [{'type': 'evaluation.completed'}])
+    monkeypatch.setattr(aisbench_release, '_require_self_container', lambda cid: calls.append(cid))
 
-    def offline(*_):
-        raise OSError('AISBench runtime unavailable')
+    def offline(*_a, **_kw):
+        raise ConnectionRefusedError('socket is down')
 
-    monkeypatch.setattr(aisbench_release, 'stop', offline)
-    with pytest.raises(ValueError, match='AISBench runtime unavailable'):
-        manager.cleanup_workspace(tmp_path)
-    assert manager.aisbench_deployed_tasks(tmp_path) == [entry.name]
+    monkeypatch.setattr(process_io, 'probe_identity', offline)
+    calls = []
+
+    class Executor:
+        self_container = '1' * 64
+
+        def service(self):
+            return service
+
+        def __call__(self, command, operation, cancelled):
+            calls.append(command)
+            return ('release.completed', 'RELEASED', {}) if verified else ('release.unverified', 'RECOVERY_REQUIRED', {})
+
+    def build(root, owner):
+        assert (root, owner) == (runtime, identity)
+        return Executor()
+
+    monkeypatch.setattr(executor_factory, 'build_executor', build)
+    receipt = runtime / 'tuner-release-confirmed.json'
+    if verified:
+        aisbench_release.stop_owned(runtime, service)
+        aisbench_release.stop_owned(runtime, service)
+        assert json.loads(receipt.read_text())['task_state'] == 'RELEASED'
+    else:
+        with pytest.raises(ValueError, match='did not confirm offline resource release'):
+            aisbench_release.stop_owned(runtime, service)
+        assert not receipt.exists()
+    assert calls == ['1' * 64, {'kind': 'release', 'task_id': runtime.name, 'service_id': service['service_id']}]
+
+
+def test_kernel_offline_cleanup_does_not_run_with_unfinished_operation(tmp_path, monkeypatch):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import executor_factory
+    from tuner.resources import aisbench_release
+
+    runtime, identity, service = _release_records(tmp_path)
+    state = runtime / 'state.json'
+    _write(state, {**json.loads(state.read_text()), 'operation_id': 'active-deployment'})
+    monkeypatch.setattr(aisbench_release, '_events', lambda _: [{'type': 'command.accepted'}])
+    monkeypatch.setattr(executor_factory, 'build_executor', lambda *_: pytest.fail('operation outcome is unknown'))
+    receipt = runtime / 'tuner-release-confirmed.json'
+    with pytest.raises(ValueError, match='unfinished operation'):
+        aisbench_release._release_offline(runtime, identity, service, receipt)
+    assert not receipt.exists()
+
+
+def test_kernel_cleanup_preserves_aisbench_owner_on_unknown_release(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from domain_agents.common.model_service.aisbench_cleanup import AISBenchCleanupError
+    from domain_agents.common.model_service import manager
+    from domain_agents.kernel.kernel_agent_entry import kernel_cleanup
+    from tuner.executors import domain
+
+    def unverified(*_):
+        raise AISBenchCleanupError('NPU still busy')
+
+    monkeypatch.setenv(domain.ENV_REAP_MARK, 'assigned-mark')
+    monkeypatch.setattr(domain, 'reap_by_mark', lambda _: pytest.fail('preserve the AISBench owner for recovery'))
+    monkeypatch.setattr(manager, 'cleanup_workspace', unverified)
+    with pytest.raises(AISBenchCleanupError, match='NPU still busy'):
+        asyncio.run(kernel_cleanup(SimpleNamespace(workspace=tmp_path, run_root=tmp_path)))

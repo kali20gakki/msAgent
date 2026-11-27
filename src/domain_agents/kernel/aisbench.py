@@ -6,10 +6,10 @@ import copy
 import os
 import re
 import shlex
-from hashlib import sha256
 from pathlib import Path
 
 from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.deployment_compiler import compile_bound_deployment
+from domain_agents.common.model_service.aisbench_cleanup import DISPATCH, kernel_task_id
 from domain_agents.common.model_service.plan import candidate_overlay, from_resolved, validate_plan
 from tuner.executors import aisbench_deploy, aisbench_pd
 from tuner.executors.aisbench_baseline import _site
@@ -42,11 +42,18 @@ def _apply_overlay(base, changes):
     return candidate_overlay(base, candidate)
 
 
+def _deployment_location(context, sequence):
+    for root, shared in ((context.workspace, False), (context.run_root, True)):
+        task_id = kernel_task_id(context.workspace, sequence, shared=shared)
+        if len(os.fsencode(root / 'a' / task_id / '.runtime/control.sock')) <= 107:
+            return root, task_id
+    raise ContractError('Kernel run directory is too deep for the AISBench control socket')
+
+
 def prepare(context: KernelContext, sequence: str, overlay: Path | None = None):
     if not re.fullmatch(r'[a-z0-9-]{1,16}', sequence):
         raise ContractError('AISBench sequence must be 1–16 lowercase letters, digits or hyphens')
-    task_id = 'k' + sha256(f'{context.workspace}/{sequence}'.encode()).hexdigest()[:12]
-    folder = context.writable(context.evidence / 'workflow/aisbench/dispatch' / sequence)
+    folder = context.writable(context.workspace / DISPATCH / sequence)
     envelope = folder / 'aisbench-task.json'
     if envelope.exists():
         raise ContractError(f'AISBench sequence already prepared: {envelope}; reuse the existing order')
@@ -72,8 +79,11 @@ def prepare(context: KernelContext, sequence: str, overlay: Path | None = None):
     service_plan['lease_seconds'] = min(service_plan['lease_seconds'], int(remaining))
     service_plan = validate_plan(service_plan, grant)
 
-    context.writable(context.workspace / 'a')
-    site = _site(context.workspace, resolved)
+    root, task_id = _deployment_location(context, sequence)
+    site = _site(root, resolved)
+    if (root / 'a' / task_id).exists():
+        raise ContractError('AISBench task directory already exists; use the original dispatch')
+    site['guard_root'] = str(context.writable(context.workspace / 'a-guard'))
     site['deliverables_dir'] = str(context.writable(context.evidence / 'workflow/aisbench/deliverables'))
     if len(os.fsencode(f"{site['work_root']}/{task_id}/.runtime/control.sock")) > 107:
         raise ContractError('Kernel workspace is too deep for the AISBench control socket')
