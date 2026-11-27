@@ -289,7 +289,33 @@ def main(request, worker_source):
             if result["state"] == "stopped":
                 return result
             time.sleep(0.1)
-        return _normalize_stop(root, status(root))
+        result = _normalize_stop(root, status(root))
+        if result.get("state") == "stopped":
+            return result
+        # Controller-side fallback stop: the supervisor may be gone (or wedged)
+        # without ever having confirmed the kill — e.g. the owning agent was
+        # SIGKILLed mid-start and nobody is left to honour the stop note.
+        # stop_group() reaps the recorded process group itself (TERM→grace→
+        # KILL→group_alive), so a live orphan cannot survive this branch, and
+        # the receipt carries the evidence either way ("verified").
+        pgid = result.get("pgid")
+        if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0:
+            class _Group:
+                """stop_group 只消费 .pid(killpg/轮询都以进程组为单位);无
+                Popen.wait 可调——占位,异常被外层 except 吃进回执。"""
+                pid = pgid
+
+                def wait(self, timeout=None):
+                    raise ProcessLookupError(pgid)
+
+            try:
+                verified = stop_group(_Group(), 10)
+            except Exception as exc:
+                return {**result, "state": "unknown", "verified": False,
+                        "verified_error": f"{type(exc).__name__}: {exc}"}
+            return {**result, "state": "stopped" if verified else "unknown",
+                    "verified": bool(verified)}
+        return {**result, "verified": False}
     result = status(root)
     if request["action"] == "health":
         result["ready"] = result["state"] == "running" and ready(request["readiness"], env)

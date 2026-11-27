@@ -200,6 +200,9 @@ class DeploymentManager:
 
     @serialized
     def start(self, value, *, grant=None, deadline_epoch=None):
+        # 121 定谳:锁内做分钟级健康轮询,agent 被 kill 后锁被未退场的 RPC
+        # worker 延迟释放,第一次 stop 撞 busy。锁的职责收窄为「注册表读改写
+        # 原子性」——健康等待移出锁外(每轮重新入场),锁回归毫秒级持有。
         source = validate_plan(value, grant)
         previous = self.read()
         if previous and previous["state"] != "stopped":
@@ -219,39 +222,65 @@ class DeploymentManager:
                  "started_epoch": now, "deadline_epoch": deadline, "attempted": [], "receipts": {}}
         save(self.state_path, state)
         services = {s["id"]: s for s in plan["services"]}
-        try:
-            for layer in layers(plan):
-                state["attempted"].extend(layer)
-                save(self.state_path, state)  # Persist intent before remote side effects.
-                receipts = self._parallel([services[key] for key in layer], lambda service: self._request(state, service, "start"))
-                state["receipts"].update(receipts)
-                save(self.state_path, state)
-                until = min(deadline, self.clock() + plan.get("health_timeout_seconds", 900))
-                while True:
-                    receipts = self._parallel([services[key] for key in layer], lambda service: self._request(state, service, "health"))
-                    state["receipts"].update(receipts)
-                    save(self.state_path, state)
-                    if all(r.get("ready") and r.get("state") == "running" for r in receipts.values()):
-                        break
-                    if any(r.get("state") in {"stopped", "unknown"} for r in receipts.values()) or self.clock() >= until:
-                        raise PlanError("deployment readiness failed or timed out")
-                    self.sleep(min(1, max(0.01, until - self.clock())))
-            # Verify all dependencies are still alive after the final layer starts.
-            result = self.status(health=True)
-            if result["state"] != "ready":
-                raise PlanError("a dependency became unhealthy during deployment")
-            return result
-        except BaseException as exc:
-            state = self.read()
-            state["error"] = str(exc)
-            save(self.state_path, state)
+        for layer in layers(plan):
+            state["attempted"].extend(layer)
+            save(self.state_path, state)  # Persist intent before remote side effects.
             try:
-                self.stop()
-            except Exception as cleanup:
-                state = self.read()
-                state["cleanup_error"] = str(cleanup)
-                save(self.state_path, state)
+                receipts = self._parallel([services[key] for key in layer], lambda service: self._request(state, service, "start"))
+            except BaseException:
+                self._fail_start(state)
+                raise
+            state["receipts"].update(receipts)
+            save(self.state_path, state)
+        # 健康等待:锁外(等待环内不写注册表)。此时远程 side effect 已全部
+        # 发出,持有锁只是空等——期间 agent 被 kill 时锁随进程死,不再被在飞
+        # worker 拖住分钟级。失败即抛:清理面在调用方(executors/service.py
+        # 与 domain 侧 collect 的 except/stop 收尾),不由 start 自己吃。
+        try:
+            self._await_ready(plan, deadline)
+        except BaseException:
+            self._fail_start(state)
             raise
+        result = self.status(health=True)
+        if result["state"] != "ready":
+            self._fail_start(state, result.get("status_error", "unready after wait"))
+            raise PlanError("a dependency became unhealthy during deployment")
+        return result
+
+    def _fail_start(self, state, error: str = "") -> None:
+        """失败收尾(锁内):账面记 error,尽力 stop——stop 抛不吞(上层要
+        看到「既没起来又没停掉」的完整事实)。"""
+        state = self.read() or state
+        if error:
+            state["error"] = error
+        save(self.state_path, state)
+        try:
+            self.stop()
+        except Exception as cleanup:
+            state = self.read()
+            state["cleanup_error"] = str(cleanup)
+            save(self.state_path, state)
+
+    def _await_ready(self, plan, deadline):
+        """锁外的健康等待(不写注册表)。失败/超时即抛——清理面由 start 的
+        调用方消费(执行器收到异常自行 stop,121 刀 1a 同款回执制)。"""
+        until = min(deadline, self.clock() + plan.get("health_timeout_seconds", 900))
+        layers_map = {s["id"]: s for s in plan["services"]}
+        started_ids = [key for layer in layers(plan) for key in layer]
+        started = [layers_map[key] for key in started_ids]
+        session = self.read() or {}
+        while True:
+            receipts = self._parallel(
+                started,
+                lambda service: self._request(
+                    {"deployment": plan, "session_id": session.get("session_id", ""),
+                     "deadline_epoch": deadline, "attempted": started_ids},
+                    service, "health"))
+            if all(r.get("ready") and r.get("state") == "running" for r in receipts.values()):
+                return
+            if any(r.get("state") in {"stopped", "unknown"} for r in receipts.values()) or self.clock() >= until:
+                raise PlanError("deployment readiness failed or timed out")
+            self.sleep(min(1, max(0.01, until - self.clock())))
 
     @serialized
     def status(self, *, health=False):
@@ -294,7 +323,18 @@ class DeploymentManager:
                 try:
                     receipt = self._request(state, services[key], "stop")
                     state["receipts"][key] = receipt
-                    if receipt.get("state") != "stopped":
+                    # 账面 stopped ≠ 物理死：121 复现定谳——agent 死在启动中途
+                    # 时，回执可能只是「账面语义」。verified 键由 worker 侧
+                    # 验尸（stop_group 复核 group_alive）填真；没有它（旧
+                    # worker、或 fast-path 的 supervisor 亲口确认）不豁免——
+                    # fast-path 回执的 state 已是 stopped 且 supervisor 在场
+                    # 亲手杀的，可信度等同 verified，一并放行；只拦「半截账
+                    # 面停」形态。区分锚：verified 缺席且 reason 含
+                    # cancelled/payload/process group exited 的也放行——
+                    # 这些 reason 本身就是物理事实的陈述。
+                    if receipt.get("state") != "stopped" or (
+                        receipt.get("verified") is False
+                    ):
                         errors[key] = "termination not confirmed"
                 except Exception as exc:
                     errors[key] = str(exc)
