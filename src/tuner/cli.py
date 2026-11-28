@@ -996,6 +996,13 @@ def _stop(args: argparse.Namespace) -> int:
     # 活 holder：编排器经 SIGTERM 自行落账＋统一收队（POSIX）；CLI 侧收队是
     # 幂等复核——编排器 SIGKILL 半截账/Windows 硬杀形态的兜底补刀。
     reports = stop_spawned_children(run_dir, source="tuner stop") if stopped else []
+    # 121 事故链（1127 插件验证复实锤）：活 holder 正卡在长任务里时收到
+    # SIGTERM，40s 宽限内走不到收口第一步（落账/停服），被 SIGKILL 截断——
+    # 编排器没停成服，CLI 这条活路此前也不补刀，serve.pid 的 vllm 继续占卡
+    # 而界面只见「进程没了」。terminate_run 之后补一次孤儿服停（幂等）：
+    # 编排器自己停过了（优雅停）这里是无害空转，被截断时这里就是收尾的
+    # 唯一一道闸。
+    service_stopped = _stop_orphan_service(run_dir) if stopped else False
     if args.as_json:
         print(
             json.dumps(
@@ -1004,6 +1011,7 @@ def _stop(args: argparse.Namespace) -> int:
                     "pid": pid,
                     "grace_seconds": args.grace,
                     **({"child_exits": reports} if reports else {}),
+                    **({"service_stopped": True} if service_stopped else {}),
                 },
                 ensure_ascii=False,
             )

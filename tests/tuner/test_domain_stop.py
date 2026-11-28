@@ -783,3 +783,65 @@ def test_agent_retreat_window_zero_cost_without_live_agents(tmp_path, monkeypatc
     finally:
         monkeypatch.undo()
         coordinator.close()
+
+
+def test_cli_stop_live_holder_killed_mid_task_stops_orphan_service(tmp_path, capsys):
+    """1127 插件验证复实锤的缝：活 holder 正卡在长任务里收 SIGTERM，宽限内
+    走不到收口第一步，被 SIGKILL 截断——编排器没停成服。CLI 活路在
+    terminate_run 之后补孤儿服停（此前只有死路有），serve.pid 的 vllm 不再
+    在「界面显示已停、卡还占着」的形态里存活。双向对照：编排器优雅停毕
+    （服已不在场）时补刀是无害空转（service_stopped 不出场）。"""
+    import json as _json
+    from unittest import mock
+
+    from tuner import cli
+    from tuner.resources.service import ServiceManager
+
+    run_dir = tmp_path / "tuner-demo"
+    manager = ServiceManager(run_dir)
+    manager.start(
+        [sys.executable, "-c", "import time; time.sleep(30)"], port=18993
+    )
+    try:
+        coordinator = make_coordinator(tmp_path)
+        try:
+            # 驱动进程在场（活 holder 形态），terminate_run 注入为「已终止」
+            # ——模拟 SIGKILL 截断后 CLI 从 terminate_run 返回 True 的时刻。
+            with mock.patch.object(cli.process, "run_process_alive", return_value=True), \
+                 mock.patch.object(cli.process, "terminate_run", return_value=True), \
+                 mock.patch.object(cli.process, "read_pid", return_value=424242):
+                args = argparse.Namespace(run_dir=str(run_dir), as_json=True, grace=5.0)
+                rc = cli._stop(args)  # noqa: SLF001
+            assert rc == 0
+            payload = _json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+            assert payload["terminated"] is True
+            assert payload["service_stopped"] is True
+            assert not manager.is_running(), "截断形态下孤儿服须被 CLI 补刀停掉"
+        finally:
+            coordinator.close()
+    finally:
+        if manager.is_running():
+            manager.stop()
+
+
+def test_cli_stop_live_holder_graceful_stop_no_double_service_stop(tmp_path, capsys):
+    """对照：编排器优雅停毕（无孤儿服在场）时，补刀是空转——as_json 出参
+    不带 service_stopped（诚实：没有停任何东西），rc 仍 0。"""
+    from unittest import mock
+
+    from tuner import cli
+
+    run_dir = tmp_path / "tuner-demo"
+    coordinator = make_coordinator(tmp_path)
+    try:
+        with mock.patch.object(cli.process, "run_process_alive", return_value=True), \
+             mock.patch.object(cli.process, "terminate_run", return_value=True), \
+             mock.patch.object(cli.process, "read_pid", return_value=424242):
+            args = argparse.Namespace(run_dir=str(run_dir), as_json=True, grace=5.0)
+            rc = cli._stop(args)  # noqa: SLF001
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert payload["terminated"] is True
+        assert "service_stopped" not in payload
+    finally:
+        coordinator.close()
