@@ -96,6 +96,61 @@ def test_single_service_uses_shared_lifecycle_and_restarts_on_changed_arguments(
         services.stop()
 
 
+def test_readiness_wait_allows_stop_and_cannot_stop_a_replacement(tmp_path):
+    import concurrent.futures
+    import threading
+    from domain_agents.common.model_service.plan import PlanError
+
+    entered, release = threading.Event(), threading.Event()
+    transport = Transport()
+    lifecycle = manager(tmp_path / "service", transport)
+    controller = manager(tmp_path / "service", transport)
+    wait = lifecycle._await_ready
+
+    def blocked(state):
+        entered.set()
+        assert release.wait(5), "readiness test did not release the startup thread"
+        wait(state)
+
+    lifecycle._await_ready = blocked
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(lifecycle.start, pd_plan())
+        try:
+            assert entered.wait(5)
+            assert controller.stop()["state"] == "stopped"
+            replacement = controller.start(pd_plan())
+        finally:
+            release.set()
+        with pytest.raises(PlanError, match="stopped or replaced"):
+            pending.result(timeout=5)
+    assert controller.read()["session_id"] == replacement["session_id"]
+    assert controller.read()["state"] == "ready"
+    controller.stop()
+
+
+def test_readiness_timeout_still_cleans_up_without_a_service_lease(tmp_path):
+    from domain_agents.common.model_service.plan import PlanError
+
+    transport = Transport()
+    clock = [0]
+
+    def unready(node, request):
+        receipt = transport(node, request)
+        if request["action"] == "health":
+            receipt["ready"] = False
+        return receipt
+
+    lifecycle = manager(tmp_path / "service", unready)
+    lifecycle.clock = lambda: clock[0]
+    lifecycle.sleep = lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    with pytest.raises(PlanError, match="readiness failed or timed out"):
+        lifecycle.start(pd_plan())
+    assert clock[0] == 5
+    assert lifecycle.read()["deadline_epoch"] is None
+    assert lifecycle.read()["state"] == "stopped"
+    assert not transport.started
+
+
 def test_kernel_cli_consumes_explicit_brief_argv_and_env(tmp_path, capsys):
     from domain_agents.common.model_service.__main__ import main
     recipe = tmp_path / "baseline/resolved.json"
