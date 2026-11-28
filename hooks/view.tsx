@@ -46,9 +46,7 @@ export type PaneActions = {
   toggleCall: (toolUseId: string) => void
   toggleThink: (thinkId: string) => void
   toggleStep: (key: string) => void
-  pause: () => void
   stop: () => void
-  hide: () => void
   /** What the drawing seated its window at, and the body's last offset: the scroll that moves it reads these. */
   noteScroll?: (offset: number, max: number) => void
   /** Moves the window by rows, signed: the rail's track asks for a jump, the wheel for a tick. */
@@ -757,10 +755,16 @@ function spineBlock(kit: Kit, state: PaneState, frame: PaneFrame): RenderChildre
   const slots: readonly string[] = SPINE
 
   // One segment per phase: the name, its mark, and -- for the phase the run
-  // stands in -- the count that phase is made of.
+  // stands in -- the count that phase is made of. A run that has closed stands
+  // nowhere: its advice is over, so the last slot it stood in reads done (`✓`)
+  // rather than keeping a `●` a reader would take for work still under way.
+  // Both halves of the end say so -- the phase the run closed in, and the
+  // stop that closed it -- since an account can carry either without the other.
+  const closed = state.phase === 'CLOSE' || state.stopped === 'closed'
+
   const segments = slots.map((name, index) => {
-    const isDone = index < state.spine
-    const isHere = index === state.spine
+    const isDone = closed || index < state.spine
+    const isHere = !closed && index === state.spine
     const sub = isHere ? spineSubOf(state) : ''
 
     return {
@@ -1636,7 +1640,7 @@ function clientRailView(
 }
 
 function titleLine(state: PaneState, width: number): string {
-  const title = state.runId === '' ? 'msAgent Tuner 2' : `Tuner ${state.runId}`
+  const title = state.runId === '' ? 'msAgent Tuner' : `Tuner ${state.runId}`
   // The phase, its round and the control plane's reason all say themselves
   // under the title -- the spine says where the run stands, the step block
   // says why -- so the title names the run and nothing else. A run that
@@ -1653,28 +1657,20 @@ function footer(kit: Kit, state: PaneState, frame: PaneFrame, actions: PaneActio
   const isOver = state.endedReason !== '' || (!state.isLive && state.errors.length > 0)
   const stopLabel = frame.isStopArmed ? 'press again to stop' : 'stop'
   const canAct = !isOver && state.runDir !== ''
-  // What the buttons take, measured: `press again to stop` doubles the left run,
-  // and the run directory on the right keeps what is left rather than pushing the
-  // row onto a second line. Each button carries its own `[ ]` chrome.
-  const labels = canAct ? ['pause', stopLabel, 'hide'] : ['hide']
+  // What the one button takes, measured: `press again to stop` doubles it, and
+  // the run directory on the right keeps what is left rather than pushing the
+  // row onto a second line. The button carries its own `[ ]` chrome.
+  const labels = canAct ? [stopLabel] : []
   const leftWidth = labels.reduce((total, label) => total + widthOf(label) + 4, 0) + Math.max(0, labels.length - 1)
 
   return (
     <Box justifyContent="space-between" {...fill(skin)}>
       <Box columnGap={1} {...fill(skin)}>
         {canAct ? (
-          <Button key="pause" onPress={actions.pause}>
-            <Text {...paint(skin, skin.accent)}>pause</Text>
-          </Button>
-        ) : null}
-        {canAct ? (
           <Button key="stop" onPress={actions.stop}>
             <Text {...paint(skin, frame.isStopArmed ? skin.bad : skin.accent)}>{stopLabel}</Text>
           </Button>
         ) : null}
-        <Button key="hide" onPress={actions.hide}>
-          <Text {...paint(skin, skin.accent)}>hide</Text>
-        </Button>
       </Box>
       <Text {...paint(skin)} dimColor wrap="truncate-end">
         {clip(

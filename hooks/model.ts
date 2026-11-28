@@ -241,10 +241,12 @@ export type OptixAccount = {
  * What follows the head slot is the domain chain the engine walks
  * (`SLOT_CHAIN_ORDER` in `src/tuner/domains/registry.py`): each domain
  * stands in a slot of its own, drawn from the start so the whole road is
- * readable before the run walks it -- `KERNEL ✓ SERVING ●` says where it
- * is, and the dark `QUANT · HYPERPARAM ·` after that say where it can go.
+ * readable before the run walks it -- `KERNEL ✓ HYPERPARAM ●` says where it
+ * is, and any domain after it stays dark until the run walks there. The last
+ * slot is CLOSE: the run's own end, so a closed run says `… HYPERPARAM ✓
+ * CLOSE ✓` instead of trailing off at the last domain it happened to leave.
  */
-export const SPINE = ['INIT', 'PREFLIGHT', 'BASELINE', 'KERNEL', 'SERVING', 'QUANT', 'HYPERPARAM'] as const
+export const SPINE = ['INIT', 'PREFLIGHT', 'BASELINE', 'KERNEL', 'HYPERPARAM', 'CLOSE'] as const
 
 /**
  * Where a phase sits on the spine, or null when it does not move: BLOCKED is
@@ -1621,7 +1623,7 @@ export function summaryOf(state: PaneState): string {
 export const isAgentPhase = (phase: string): boolean =>
   phase === 'E_PRIME_REPROFILE' || phase.startsWith('DOMAIN_')
 
-/** The domain word a phase's slot runs: `kernel` for DOMAIN_KERNEL and E′, serving/quant/hyperparam for theirs. */
+/** The domain word a phase's slot runs: `kernel` for DOMAIN_KERNEL and E′, hyperparam for its own. */
 export const domainWordOf = (phase: string): string =>
   phase === 'E_PRIME_REPROFILE' ? 'kernel' : phase.replace(/^DOMAIN_/, '').toLowerCase()
 
@@ -1975,12 +1977,8 @@ export function measuresOf(state: PaneState): Measures {
 
     // An agent's step (a DOMAIN_* slot): the block is where a person reads what
     // each optimization came to, so a finished slot keeps its row even when it
-    // measured nothing -- 无结果 -- beside the steps that did. The serving
-    // domain is the one exception: its work is service-layer configuration, it
-    // never carries an E2E reading or a claimed delta, so a row here could only
-    // ever be the 无结果 placeholder -- a placeholder that says nothing, on
-    // the block that exists to say numbers. Its account stays on the step rows.
-    const isAgent = step.phase.startsWith('DOMAIN_') && step.phase !== 'DOMAIN_SERVING'
+    // measured nothing -- 无结果 -- beside the steps that did.
+    const isAgent = step.phase.startsWith('DOMAIN_')
 
     if (digest === '' && !isBlocked && !isAgent) {
       continue

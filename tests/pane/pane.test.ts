@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'claude-code/testing'
+import type { RenderNode } from 'claude-code'
 
 import { autoSkin, lightSkin, skinOf } from '../../hooks/palette'
 import { applyRow, initialState, type PaneState } from '../../hooks/model'
-import { activityRows, paneView, wrapPieces, type Kit, type PaneActions } from '../../hooks/view'
+import { activityRows, barView, paneView, wrapPieces, type Kit, type PaneActions } from '../../hooks/view'
 import { OPTIMIZER, PANE, REVIEWER_A, REVIEWER_B, ROOT, RUN_CHUNKS } from './fixtures'
 import { treeOf } from '../../hooks/model'
 import { rowsOf, stringsOf, textOf, elementsOf } from './world'
@@ -11,7 +12,7 @@ import { widthOf } from '../../hooks/text'
 /** The element table as the drawing sees it: a name per element, which is all a tree needs. */
 const KIT = { Box: 'Box', Text: 'Text', Button: 'Button' } as unknown as Kit
 
-const ACTIONS: PaneActions = { toggle: () => undefined, toggleCall: () => undefined, toggleThink: () => undefined, toggleStep: () => undefined, pause: () => undefined, stop: () => undefined, hide: () => undefined }
+const ACTIONS: PaneActions = { toggle: () => undefined, toggleCall: () => undefined, toggleThink: () => undefined, toggleStep: () => undefined, stop: () => undefined }
 
 function stateOf(chunks: readonly string[]): PaneState {
   const state = initialState()
@@ -312,7 +313,7 @@ describe('the run’s spine', () => {
     const text = textOf(paneView(KIT, state, frameOf(), ACTIONS) as any)
 
     expect(text, 'the whole spine is one row, in order, PROFILE retired out of it').toContain(
-      'INIT ✓  PREFLIGHT ✓  BASELINE ● golden 1/3  KERNEL ·  SERVING ·  QUANT ·  HYPERPARAM ·',
+      'INIT ✓  PREFLIGHT ✓  BASELINE ● golden 1/3  KERNEL ·  HYPERPARAM ·  CLOSE ·',
     )
     expect(text, 'the domain the run has not reached is still on the road, dark').toContain('HYPERPARAM ·')
 
@@ -323,7 +324,7 @@ describe('the run’s spine', () => {
     ]))
     const walkedText = textOf(paneView(KIT, walked, frameOf(), ACTIONS) as any)
 
-    expect(walkedText).toContain('BASELINE ✓  KERNEL ● agent 1  SERVING ·  QUANT ·  HYPERPARAM ·')
+    expect(walkedText).toContain('BASELINE ✓  KERNEL ● agent 1  HYPERPARAM ·  CLOSE ·')
   })
 
   test('BASELINE counts golden first, then perf', () => {
@@ -380,23 +381,46 @@ describe('the run’s spine', () => {
   test('a domain past kernel stands in a slot of its own, and the slot it left reads as done', () => {
     const state = stateOf(lines([
       { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
-      { kind: 'run_phase', phase: 'DOMAIN_SERVING', outer: 'KERNEL', round: 2, reason: 'agent_done' },
+      { kind: 'run_phase', phase: 'DOMAIN_HYPERPARAM', outer: 'KERNEL', round: 2, reason: 'agent_done' },
     ]))
     const text = textOf(paneView(KIT, state, frameOf(), ACTIONS) as any)
 
     expect(text, 'the kernel slot finished when the chain walked on').toContain('KERNEL ✓')
-    expect(text, 'the domain the chain is walking is where the run stands').toContain('SERVING ●')
-    expect(text, 'the rest of the chain is still on the road, dark').toContain('QUANT ·  HYPERPARAM ·')
+    expect(text, 'the domain the chain is walking is where the run stands').toContain('HYPERPARAM ●')
     expect(text).not.toContain('KERNEL ●')
 
     const stopped = stateOf(lines([
       { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
-      { kind: 'run_phase', phase: 'DOMAIN_SERVING', outer: 'KERNEL', round: 2, reason: 'agent_done' },
-      { kind: 'run_phase', phase: 'BLOCKED', outer: 'KERNEL', inner: 'DOMAIN_SERVING', round: 2, reason: 'op_gate_refused' },
+      { kind: 'run_phase', phase: 'DOMAIN_HYPERPARAM', outer: 'KERNEL', round: 2, reason: 'agent_done' },
+      { kind: 'run_phase', phase: 'BLOCKED', outer: 'KERNEL', inner: 'DOMAIN_HYPERPARAM', round: 2, reason: 'op_gate_refused' },
     ]))
     const stoppedText = textOf(paneView(KIT, stopped, frameOf(), ACTIONS) as any)
 
-    expect(stoppedText, 'a stop keeps the slot the chain stood in, not a phase of its own').toContain('SERVING ●')
+    expect(stoppedText, 'a stop keeps the slot the chain stood in, not a phase of its own').toContain('HYPERPARAM ●')
+  })
+
+  test('a closed run stands nowhere: CLOSE is a slot of its own, and every slot reads done', () => {
+    const closed = stateOf(lines([
+      { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
+      { kind: 'run_phase', phase: 'DOMAIN_HYPERPARAM', outer: 'KERNEL', round: 2, reason: 'switch_domain' },
+      { kind: 'run_phase', phase: 'CLOSE', outer: 'CLOSE', round: 2, reason: 'stop_exhausted' },
+      { kind: 'run_stopped', phase: 'CLOSE', round: 2, reason: 'closed' },
+    ]))
+    const text = textOf(paneView(KIT, closed, frameOf(), ACTIONS) as any)
+
+    expect(text, 'the slot the run stood in reads done once it closed').toContain('HYPERPARAM ✓')
+    expect(text, 'the end is a slot of its own').toContain('CLOSE ✓')
+    expect(text, 'a closed run is work no longer under way').not.toContain('●')
+
+    const stopOnly = stateOf(lines([
+      { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
+      { kind: 'run_phase', phase: 'DOMAIN_HYPERPARAM', outer: 'KERNEL', round: 2, reason: 'switch_domain' },
+      { kind: 'run_stopped', reason: 'closed' },
+    ]))
+    const stopOnlyText = textOf(paneView(KIT, stopOnly, frameOf(), ACTIONS) as any)
+
+    expect(stopOnlyText, 'the stop alone says the run is over').toContain('HYPERPARAM ✓')
+    expect(stopOnlyText, 'and nothing is still under way').not.toContain('●')
   })
 
   test('a run that has named no phase draws no spine, and BLOCKED keeps its place', () => {
@@ -1448,7 +1472,7 @@ describe('opening one agent', () => {
         kind: 'tool_started',
         invocationId: REVIEWER_A,
         toolUseId: 'u1',
-        tool: 'mcp__plugin_msagent-tuner2_tuner-fixture__get_reviewer_fixture',
+        tool: 'mcp__plugin_msagent-tuner_tuner-fixture__get_reviewer_fixture',
         summary: '',
       },
       {
@@ -1466,7 +1490,7 @@ describe('opening one agent', () => {
     const text = textOf(paneView(KIT, state, frameOf(), ACTIONS) as any)
 
     expect(text, 'an empty input draws no parentheses').toContain(
-      '⏺ plugin_msagent-tuner2_tuner-fixture - get_reviewer_fixture (MCP)',
+      '⏺ plugin_msagent-tuner_tuner-fixture - get_reviewer_fixture (MCP)',
     )
     expect(text).not.toContain('(MCP)(')
     expect(text, 'the answer is rows under the gutter, not one flattened line').toContain('⎿  run_token   : 8baeca1f')
@@ -1954,5 +1978,22 @@ describe('the run’s own numbers', () => {
     const text = textOf(paneView(KIT, stateOf(RUN_CHUNKS), frameOf(), ACTIONS) as any)
 
     expect(text).not.toContain('读数')
+  })
+})
+
+describe('the one row above the prompt', () => {
+  // The bar is drawn when the window is not: the engine's close (the person's
+  // key, or an unload) is what puts it there, and the row is the pane's whole
+  // account in a line -- which run, where it stands, and the way back.
+  test('says where the run stands, and offers the way back to the window', () => {
+    const bar = barView(KIT, stateOf(RUN_CHUNKS), autoSkin, 80, () => undefined)
+    const text = textOf(bar as unknown as RenderNode)
+
+    expect(text).toContain('tuner-test-demo')
+    expect(text).toContain('show tuner')
+  })
+
+  test('is one row, whatever the run is doing', () => {
+    expect(rowsOf(barView(KIT, stateOf(RUN_CHUNKS), autoSkin, 80, () => undefined) as unknown as RenderNode)).toBe(1)
   })
 })

@@ -65,7 +65,7 @@ GOLDEN_ROUNDS = 3
 # (the kernel slot joined the domain chain as DOMAIN_KERNEL and plans
 # domain.spawn/collect, not the profile chain). E_PRIME_REPROFILE is the
 # retired old-engine phase kept listed so a run directory from before the
-# refactor, watched with /msagent-watch2, still counts its re-measure.
+# refactor, watched with /msagent-watch, still counts its re-measure.
 PROFILE_PHASES = frozenset({"PROFILE", "E_PRIME_REPROFILE"})
 
 # The bench kinds and the e2e family each runs under (baseline/e2e/<family>/):
@@ -319,6 +319,14 @@ class Watcher:
             self._drain_control()
             self._drain_traces()
             self._drain_transcripts()
+            self._emit_state(force=True)
+            # A run that ended writes its closing phase and the stop that names
+            # it at the very end, though the watch can learn the run is over
+            # first (the process goes, and the last save follows a beat later).
+            # Everything the closing pass would say is therefore said here, read
+            # until the run names CLOSE -- a finished run keeps its last step
+            # and its closing slot. Deduped like every other pass.
+            self._settle_end()
             self._emit_state(force=True)
             self.emitter.emit(
                 "run_completed",
@@ -594,6 +602,36 @@ class Watcher:
             return self._stages_to_account(host)
         return None
 
+    def _settle_end(self, attempts: int = 10, pause: float = 0.1) -> None:
+        """Say the end once the run is over, giving the end its moment.
+
+        A closing run writes two things last: the CLOSE phase in the event log
+        and the CLOSE stage in the progress account. A watch can see the run
+        end before either has been read -- the process goes, the stop arrives
+        from elsewhere -- and the pass that ends the watch is the last chance to
+        read them, so it reads until the run names CLOSE in one of the two and
+        says what it found. Reading once is what lost a finished run's closing
+        step from the pane. Bounded, so a run that never names CLOSE (a blocked
+        stop) ends the watch as promptly as before.
+        """
+        for _ in range(attempts):
+            self._drain_control()
+            doc = self._read_progress()
+            steps = None if doc is None else doc.get("steps")
+
+            if self.state.phase == "CLOSE" or (isinstance(steps, dict) and "close" in steps):
+                self._settle_progress()
+                return
+
+            time.sleep(pause)
+
+        self._settle_progress()
+
+    def _settle_progress(self) -> None:
+        """Say the progress account as it stands: deduped, so an account already
+        said says nothing more here."""
+        self._emit_progress()
+
     # phase file key <-> machine phase name, and the letter the pane draws:
     # all three are mirrors of tuner/state/progress.py's PHASE_CATALOG (the
     # single source). Keep this table in step with it.
@@ -603,8 +641,6 @@ class Watcher:
         "BASELINE": ("baseline", "C+D"),
         "PROFILE": ("profile", "E"),
         "DOMAIN_KERNEL": ("kernel", "E′"),
-        "DOMAIN_SERVING": ("serving", "DS"),
-        "DOMAIN_QUANT": ("quant", "DQ"),
         "DOMAIN_HYPERPARAM": ("hyperparam", "DH"),
         "CLOSE": ("close", "Z/Y"),
     }
@@ -618,8 +654,6 @@ class Watcher:
         "BASELINE": "启动原始服务，采集性能与精度基线",
         "PROFILE": "整机画像：采集全网性能特征，为热点归因提供依据",
         "DOMAIN_KERNEL": "拉起 kernel agent（含 profile-agent 子代理）：归因 → 提案 → 逐支实测与判定",
-        "DOMAIN_SERVING": "服务层调优 agent 调起、实测与判定",
-        "DOMAIN_QUANT": "量化调优 agent 调起、实测与判定",
         "DOMAIN_HYPERPARAM": "超参调优 agent 调起、实测与判定",
         "CLOSE": "生成终报，回收服务与租约",
     }
@@ -1003,7 +1037,7 @@ class Watcher:
         """The word the run's own account files this invocation's slot under.
 
         The account's steps are keyed by the slot a phase runs (``kernel``,
-        ``serving``, ``hyperparam``), and a slot's agent is a role that need not
+        ``hyperparam``), and a slot's agent is a role that need not
         carry the same name -- the hyperparam slot is served by the ``optix``
         role, so the role alone no longer names the step. The invocation's own
         id carries the slot for exactly this mapping
