@@ -790,13 +790,25 @@ def _probe_module_version(
 ) -> str | None:
     """入：``interpreter`` 解释器路径、``module`` 模块名。出：该模块的
     ``__version__``；模块不存在、无该属性或探测失败时为 None。
+
+    190900 雷 4 定谳的两处加固：①timeout 60→300——usercustomize（GDN 补线
+    刀 v2）使每次解释器启动都完整 import vllm 全链（115 单核实测 27.6s 启动
+    税），import vllm_ascend 这类重模块在税后余量极薄，60s 赌运气；②解析改
+    为**取含版本语义的末行**而非盲取末行——vllm_ascend 的 INFO 启动横幅
+    （plugin 激活等）会进 stdout，盲取末行拿到的是横幅文本，"unknown" 就是
+    这么一路写进 identity 版本面的。
     """
     code = f"import {module} as _m; print(getattr(_m, '__version__', '') or 'unknown')"
-    result = deps.scripts.run_command([interpreter, "-c", code], timeout_sec=60.0)
+    result = deps.scripts.run_command([interpreter, "-c", code], timeout_sec=300.0)
     if not result.ok:
         return None
-    lines = [line for line in (result.stdout or "").splitlines() if line.strip()]
-    return lines[-1].strip() if lines else None
+    lines = [
+        line.strip()
+        for line in (result.stdout or "").splitlines()
+        if line.strip() and not line.strip().startswith(("INFO ", "`"))
+        and not line.strip().startswith("WARNING:gdn_patch_rewire")
+    ]
+    return lines[-1] if lines else None
 
 
 def _repo_head(deps: ExecutorDeps, repo: str) -> str | None:
@@ -815,12 +827,18 @@ def _repo_head(deps: ExecutorDeps, repo: str) -> str | None:
 def _probe_cann_version(deps: ExecutorDeps) -> dict[str, Any] | None:
     """出：本机 CANN 版本信息（``cann_version``/``cann_path``/``soc_family``）；
     探测失败（未装 CANN、脚本不存在）时为 None。
+
+    timeout 30→120（190900 雷 4 定谳）：脚本自身逻辑只占 ~1.7s，但
+    usercustomize（GDN 补线刀 v2）的**解释器启动税**（每次 python 启动完整
+    import vllm 全链，115 单核实测 27.6s）把整次调用顶到 29.3s——30s 线赌
+    运气，超时返回 None → unknown 三键 → brief 版本门 fail-closed → run
+    crashed。120s = 税的 4 倍余量。
     """
     result = deps.scripts.run(
         REBUILD_SKILL,
         RESOLVE_CANN_SCRIPT,
         ["--json"],
-        timeout_sec=30.0,
+        timeout_sec=120.0,
         log_path=deps.run_dir / PREFLIGHT_LOG_REL_PATH,
     )
     if not result.ok:
