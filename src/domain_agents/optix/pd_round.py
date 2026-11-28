@@ -96,9 +96,9 @@ def run_round(brief_path, run_dir, number, attempt=1, purpose="search", prepare_
         raise ValueError("invalid Tuner lease deadline")
 
     def remaining():
-        seconds = deadline - time.time() - 300
-        if seconds <= 0:
-            raise ValueError("Tuner lease cleanup reserve reached")
+        seconds = deadline - time.time()
+        if seconds <= 0 and purpose in {"search", "bootstrap"}:
+            raise ValueError("Tuner search deadline reached; do not start another round")
         return seconds
 
     remaining()
@@ -114,6 +114,7 @@ def run_round(brief_path, run_dir, number, attempt=1, purpose="search", prepare_
     mark = os.environ.get("TUNER_DOMAIN_REAP_MARK")
     if mark:
         from domain_agents.optix.progress import create_store
+
         store = create_store(brief, workspace, f"{brief['brief_id']}:{mark}")
         store.safe(lambda: store.bind_run(run_dir))
     grant_file = run_dir / "tuner-resource-grant.json"
