@@ -41,6 +41,7 @@ def test_role_receives_fixed_deadline_and_tuner_python(monkeypatch):
     def invoke(args, **kwargs):
         assert kwargs['cooperative_budget'] is True
         assert float(os.environ["TUNER_OPTIX_DEADLINE_EPOCH"]) == 1600
+        assert kwargs["hard_deadline_epoch"] == 1600 + entry.HARD_STOP_GRACE_S
         assert os.environ["TUNER_PYTHON"] == sys.executable
         return 0
 

@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
+from domain_agents.common.agent_sdk.models import AgentResult
 from domain_agents.common.agent_sdk.sdk import AgentSDK
 from tuner.domains.handoff import validate_domain_brief
 
@@ -152,11 +155,18 @@ def _invoke_role(
     timeout_sec: float | None,
     progress_store=None,
     cooperative_budget: bool = False,
+    hard_deadline_epoch: float | None = None,
 ) -> Any:
     """出：AgentResult（同步壳包 asyncio——单发进程，无并发语义）。"""
 
     budget = (brief.get("process") or {}).get("budget") or {}
     max_turns = budget.get("max_turns")
+    trace_dir = (
+        run_root
+        / "agent-sdk"
+        / "invocations"
+        / hashlib.sha256(invocation_id.encode()).hexdigest()[:24]
+    )
 
     async def _run() -> Any:
         watcher = None
@@ -168,7 +178,7 @@ def _invoke_role(
             watcher = asyncio.create_task(watch(progress_store))
         try:
             async with AgentSDK(config_path=config_path) as sdk:
-                return await sdk.run_role(
+                call = sdk.run_role(
                     role_id,
                     prompt=prompt,
                     workspace=workspace,
@@ -181,6 +191,31 @@ def _invoke_role(
                     max_turns=max_turns if isinstance(max_turns, int) else None,
                     cooperative_budget=cooperative_budget,
                 )
+                if hard_deadline_epoch is None:
+                    return await call
+                # Cooperative budgets have no SDK deadline; this lease-level watchdog keeps
+                # a hung role from outliving the resource lease forever.
+                remaining = max(1.0, hard_deadline_epoch - time.time())
+                try:
+                    return await asyncio.wait_for(call, timeout=remaining)
+                except asyncio.TimeoutError:
+                    print(
+                        f"{ENTRY_NAME}: hard deadline reached after {remaining:.0f}s over the budget;"
+                        " role cancelled",
+                        file=sys.stderr,
+                    )
+                    return AgentResult(
+                        role_id,
+                        str(brief["run_id"]),
+                        invocation_id,
+                        "timed_out",
+                        "",
+                        None,
+                        None,
+                        {},
+                        trace_dir,
+                        {"code": "hard_timeout", "message": "lease-level hard deadline exceeded"},
+                    )
         finally:
             if watcher is not None:
                 watcher.cancel()
@@ -196,7 +231,12 @@ def _invoke_role(
     return asyncio.run(_run())
 
 
-def main(argv: list[str] | None = None, *, cooperative_budget: bool = False) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    cooperative_budget: bool = False,
+    hard_deadline_epoch: float | None = None,
+) -> int:
     """启动器入口（``python -m … [--config <yml>] --role <id> <brief>``）。
 
     出：0＝调起完成且对账过；1＝调起未完成或域违约（不写不删任何卷）；
@@ -297,6 +337,7 @@ def main(argv: list[str] | None = None, *, cooperative_budget: bool = False) -> 
                 timeout_sec=_self_stop_budget(),
                 progress_store=progress_store,
                 cooperative_budget=cooperative_budget,
+                hard_deadline_epoch=hard_deadline_epoch,
             )
         finally:
             if progress_store is not None:

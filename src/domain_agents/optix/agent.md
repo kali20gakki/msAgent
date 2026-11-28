@@ -6,7 +6,7 @@
 
 先运行 `"$TUNER_PYTHON" -m domain_agents.optix.prepare --brief <workspace>/handoff_brief.json`。返回 `mode=optix_agent_pd_inputs` 时，读取 OptiX Skill 的 `references/pd.md`，用返回的部署、设备、benchmark 和约束准备配置。不得猜测缺失的设备、网络、KV、RPC 或 SLO。按返回的 optix.search_trials 设置原生 PD 搜索预算，独立复测另计；为空时遵循 OptiX 原生流程。optix.allow_concurrency_search 为 false 时保持 Tuner benchmark 不变；为 true 时可探索并发，其他负载口径不变；正常交付前须在 Tuner 基线并发下完成基线与胜选方案的配对复测，软截止后允许交待验证候选，但不得将不同并发的结果声称为可比收益。
 
-Tuner PD 软截止：TUNER_OPTIX_DEADLINE_EPOCH 是不再启动新轮的绝对时间；到期后让已启动的本轮完成、清理并汇总已有最佳候选；若独立复测未完成，仍须先用 export_best_config.py 导出搜索最佳，再运行 pd_delivery 生成标明待 Tuner 验收的 proposal；没有合规且可交付的候选时据实交负结果。不得因时间到启动新的搜索或复测轮，不得只因时间到中断进行中的轮次。
+Tuner PD 软截止：TUNER_OPTIX_DEADLINE_EPOCH 是不再启动新轮的绝对时间；剩余时间不足一轮（至少 300 秒，或最近一轮实测时长）时同样不得启动新轮，应直接完成清理并汇总已有最佳候选；到期后让已启动的本轮完成、清理并汇总已有最佳候选；若独立复测未完成，仍须先用 export_best_config.py 导出搜索最佳，再运行 pd_delivery 生成标明待 Tuner 验收的 proposal；没有合规且可交付的候选时据实交负结果。不得因时间到启动新的搜索或复测轮，不得只因时间到中断进行中的轮次。
 
 PD 寻优由 OptiX 原生 Skill 完成：生成候选、执行、分析、独立复测及导出均按 `references/pd.md` 进行。将返回的 `tuner_pythonpath` 加入 `PYTHONPATH`，每轮使用 `"$OPTIX_PYTHON" -m domain_agents.optix.pd_round --brief <brief> --run-dir <run-dir> --round N`；该入口调用 OptiX 原生 `run_pd_round.py` 并校验 Tuner 的资源租约。按 Skill 指定 `--purpose`，不得绕过租约或改变已冻结的负载口径。
 
