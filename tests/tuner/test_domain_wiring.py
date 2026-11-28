@@ -35,6 +35,7 @@ from tuner.executors.base import ExecutorDeps
 from tuner.phases import domain_machine as dm
 from tuner.phases import handlers
 from tuner.phases import model as pm
+from tuner.phases import predicates
 from tuner.phases.predicates import decide_next_phase
 from tuner.state.store import StateStore
 
@@ -1230,3 +1231,20 @@ def test_first_domain_after_kernel_reads_the_kernel_best_proposal(tmp_path):
     finally:
         coordinator.close()
 
+
+
+def test_every_domain_slot_can_be_planned_and_left() -> None:
+    """每个域相位都必须有规划器入口与出口谓词。
+
+    这条钉的来历是它缺席的代价：DOMAIN_QUANT 的相位常量与链序都回来了，
+    但 ``handlers._HANDLERS``/``predicates._HANDLERS`` 的注册没跟上。缺规划器
+    ＝ ``plan_tasks`` 返 ``[]``（本相位啥也不派），缺谓词＝ ``decide_next_phase``
+    返 ``None``（永远出不去）——两条一起就是 run 一进量化槽位即静默卡死，
+    且没有任何一处会报错。相位表是词表、注册表才是脊柱，两者对不上要当场红。
+    """
+    missing_plan = [p for p in pm.DOMAIN_PHASES if p not in handlers._HANDLERS]  # noqa: SLF001
+    missing_exit = [p for p in pm.DOMAIN_PHASES if p not in predicates._HANDLERS]  # noqa: SLF001
+
+    assert pm.DOMAIN_QUANT in pm.DOMAIN_PHASES, "量化槽位必须在相位表里"
+    assert missing_plan == [], f"域相位缺规划器：{missing_plan}"
+    assert missing_exit == [], f"域相位缺出口谓词：{missing_exit}"

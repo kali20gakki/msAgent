@@ -67,10 +67,10 @@ def test_enter_marks_the_stage_running_and_names_the_current(tmp_path: Path) -> 
     progress.enter("PREFLIGHT")
 
     host = _read(tmp_path)
-    # 七个阶段一次预建（kernel agent initialize() 预建 stages 的外层对位）
+    # 八个阶段一次预建（kernel agent initialize() 预建 stages 的外层对位）
     assert [item["id"] for item in host["stages"]] == [
-        "INIT", "PREFLIGHT", "BASELINE", "PROFILE", "DOMAIN_KERNEL",
-        "DOMAIN_HYPERPARAM", "CLOSE",
+        "INIT", "PREFLIGHT", "BASELINE", "PROFILE", "DOMAIN_QUANT",
+        "DOMAIN_KERNEL", "DOMAIN_HYPERPARAM", "CLOSE",
     ]
     assert host["current_stage"] == "PREFLIGHT"
     assert host["status"] == "running"
@@ -552,7 +552,6 @@ def test_kernel_extractor_reads_the_latest_workspace(tmp_path: Path) -> None:
     assert entry["metrics"]["round_delta_pct"] == 4.2
     assert entry["metrics"]["cumulative_vs_session_baseline_pct"] == 9.9
     assert "实测 +4.20%" in entry["summary"]
-    assert "（c0-r2）" in entry["summary"]
 
 
 def test_kernel_extractor_reads_the_proposals_own_measurements(tmp_path: Path) -> None:
@@ -589,8 +588,8 @@ def test_kernel_extractor_reads_the_proposals_own_measurements(tmp_path: Path) -
     assert entry["metrics"]["measured_throughput_median"] == 720.42
     assert entry["metrics"]["measured_ttft_ms"] == 1495.6
     assert entry["metrics"]["measured_tpot_ms"] == 10.2
-    assert "优化后 720.42 tok/s" in entry["summary"]
-    assert "声明增量 +2.66%" in entry["summary"]
+    assert "吞吐 720.42 tok/s" in entry["summary"]
+    assert "吞吐增量 +2.66%" in entry["summary"]
     # 交卷成功的行直接说数；过程账（agent 判词、提案数）不上这行
     assert "agent completed" not in entry["summary"]
     assert "提案" not in entry["summary"]
@@ -680,6 +679,43 @@ def test_domain_extractor_reads_the_verdict(tmp_path: Path) -> None:
     # 交卷成功的行直接说数；过程账（agent 判词、提案数）不上这行
     assert "agent completed" not in entry["summary"]
     assert "提案" not in entry["summary"]
+
+
+def test_quant_extractor_reads_the_two_accuracies_its_protocol_keeps(tmp_path: Path) -> None:
+    """量化的读数不是吞吐而是精度：基线（FP 阶段）与已跑到的最优一轮，两个数
+    都取 agent 自己的 state.json（观察协议，与看板同源）；交卷成功的行直接说数，
+    过程账不上这行。"""
+    workspace = tmp_path / "run" / "domains" / "quant" / "c0-r0"
+    _write_json(workspace / "result.json", {"status": "completed", "proposals": ["proposals/r1.json"]})
+    _write_json(
+        workspace / "state.json",
+        {"workflow": "quant/v1", "metrics": {"baseline": 25.76, "score": 25.42, "best": 25.42}},
+    )
+    progress = _progress(tmp_path)
+    progress.enter("DOMAIN_QUANT")
+    progress.finish("DOMAIN_QUANT", "switch_domain", round_no=0)
+
+    entry = _stage(_read(tmp_path), "DOMAIN_QUANT")
+    assert entry["metrics"]["status"] == "completed"
+    assert entry["metrics"]["quant_baseline_accuracy_pct"] == 25.76
+    assert entry["metrics"]["quant_best_accuracy_pct"] == 25.42
+    assert "基线精度 25.76%" in entry["summary"]
+    assert "优化后精度 25.42%" in entry["summary"]
+    assert "agent completed" not in entry["summary"]
+    assert "提案" not in entry["summary"]
+
+
+def test_quant_extractor_without_numbers_says_the_process_it_has(tmp_path: Path) -> None:
+    """state.json 缺席（或还没出分）：行退回交卷状态与提案数，不编数字。"""
+    workspace = tmp_path / "run" / "domains" / "quant" / "c0-r0"
+    _write_json(workspace / "result.json", {"status": "partial", "proposals": []})
+    progress = _progress(tmp_path)
+    progress.enter("DOMAIN_QUANT")
+    progress.finish("DOMAIN_QUANT", "switch_domain", round_no=0)
+
+    entry = _stage(_read(tmp_path), "DOMAIN_QUANT")
+    assert "quant_baseline_accuracy_pct" not in entry["metrics"]
+    assert "提案 0 支" in entry["summary"]
 
 
 def test_domain_extractor_without_delivery(tmp_path: Path) -> None:

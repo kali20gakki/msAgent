@@ -1640,3 +1640,111 @@ def test_a_run_that_never_names_a_closing_step_is_still_said_within_the_bound(tm
     assert len(reads) == 4, "bounded: the attempts, plus the read that says it"
     assert len(rows) == 1
     assert rows[0]["status"] == "blocked"
+
+
+def _quant_doc(**overrides: object) -> dict:
+    """A quant workspace state.json as its protocol writes it (quant/v1): the
+    same walk the role runtime keeps, rewritten whole after every move, with the
+    slot's own two numbers in ``metrics`` and no heartbeat."""
+    doc: dict = {
+        "schema_version": "1.0",
+        "workflow": "quant/v1",
+        "run_id": "r001",
+        "role_id": "quant",
+        "brief_id": "b1",
+        "execution_id": "e1",
+        "cycle": {"macro_cycle": 0, "invocation_no": 0},
+        "attempt": 1,
+        "revision": 7,
+        "execution_status": "running",
+        "domain_status": "round_1 未过门槛，继续 k=12",
+        "started_at": "2026-11-28T09:00:00+00:00",
+        "updated_at": "2026-11-28T10:00:00+00:00",
+        "current_stage": "fp_eval",
+        "current_step": "fp_baseline",
+        "iteration": 0,
+        "candidate_id": "r0-k0-1a2b3c4d",
+        "best_candidate_id": None,
+        "message": "FP 基线 25.76",
+        "stages": [
+            {"id": "goal", "status": "completed", "visit": 1},
+            {"id": "fp_eval", "status": "running", "visit": 1},
+            {"id": "quantize", "status": "pending", "visit": 0},
+        ],
+        "step_progress": None,
+        "metrics": {"baseline": 25.76, "score": None, "best": None, "best_round": None,
+                    "loss_pp": None, "layers_total": 24, "layers_reverted": None, "bytes": None},
+        "last_command": {"at": "2026-11-28T10:00:00+00:00", "command": "agfsm advance", "exit_code": 0},
+        "finalization": {"cleanup": "pending", "delivery_check": "pending"},
+        "error": None,
+    }
+    doc.update(overrides)
+    return doc
+
+
+def _write_quant_account(run_dir: Path, invocation: str, doc: object) -> None:
+    workspace = run_dir / "domains" / "quant" / invocation
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "state.json").write_text(json.dumps(doc), encoding="utf-8")
+
+
+def test_the_quant_account_is_said_with_its_own_stages_and_numbers(tmp_path: Path) -> None:
+    """The quant agent's own words, taken where its protocol writes them: one
+    row, whole, carrying the stages it walked in the projection's words and the
+    two numbers the slot is about."""
+    _write_quant_account(tmp_path, "c0-r0", _quant_doc())
+
+    rows = _of(_watch_progress(tmp_path)[0], "quant_progress")
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["invocation"] == "c0-r0"
+    assert row["executionStatus"] == "running"
+    assert row["stage"] == "fp_eval"
+    assert row["step"] == "fp_baseline"
+    assert row["heartbeatAt"] == "2026-11-28T10:00:00+00:00"
+    assert [stage["id"] for stage in row["stages"]] == ["定目标", "FP 基线", "执行量化"]
+    # The protocol says ``completed``; the pane reads the run account's word.
+    assert row["stages"][0]["status"] == "done"
+    assert row["baseline"] == 25.76
+    assert row["best"] is None, "a number or nothing -- a null is its own not-measured-yet"
+
+
+def test_a_quant_account_without_numbers_says_none_of_them(tmp_path: Path) -> None:
+    """``metrics`` may be missing, empty, or hold something that is not a
+    number; none of those is a reading, and none of them is an error."""
+    _write_quant_account(tmp_path, "c0-r0", _quant_doc(metrics=None))
+
+    row = _of(_watch_progress(tmp_path)[0], "quant_progress")[0]
+
+    assert row["baseline"] is None
+    assert row["best"] is None
+
+
+def test_only_the_quant_protocols_own_file_is_said(tmp_path: Path) -> None:
+    """The workspace may hold another account's file; the workflow stamp is the
+    word that says whose it is, and only quant's own is this channel's."""
+    foreign = _quant_doc(workflow="kernel/v1")
+    _write_quant_account(tmp_path, "c0-r0", foreign)
+
+    assert _of(_watch_progress(tmp_path)[0], "quant_progress") == []
+
+
+def test_the_quant_invocation_that_wrote_last_is_the_one_said(tmp_path: Path) -> None:
+    """Its protocol keeps no heartbeat: ``updated_at`` is the liveness word, so
+    the freshest write is the invocation the pane reads."""
+    _write_quant_account(
+        tmp_path,
+        "c0-r0",
+        _quant_doc(current_stage="quantize", updated_at="2026-11-28T09:30:00+00:00"),
+    )
+    _write_quant_account(tmp_path, "c0-r1", _quant_doc())
+
+    rows = _of(_watch_progress(tmp_path)[0], "quant_progress")
+
+    assert len(rows) == 1
+    assert rows[0]["invocation"] == "c0-r1"
+
+
+def test_a_run_with_no_quant_workspace_says_nothing(tmp_path: Path) -> None:
+    assert _of(_watch_progress(tmp_path)[0], "quant_progress") == []

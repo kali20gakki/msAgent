@@ -990,6 +990,8 @@ describe('the run’s spine and its measures', () => {
     expect(spineIndexOf('PROFILE')).toBeNull('the retired phase moves nothing on it')
     expect(spineIndexOf('DOMAIN_KERNEL')).toBe(SPINE.indexOf('KERNEL'))
     expect(spineIndexOf('DOMAIN_HYPERPARAM')).toBe(SPINE.indexOf('HYPERPARAM'))
+    expect(spineIndexOf('DOMAIN_QUANT'), 'the chain walks quant first, before the kernel slot').toBe(SPINE.indexOf('QUANT'))
+    expect(SPINE.indexOf('QUANT'), 'quant stands between the baseline and the kernel').toBe(SPINE.indexOf('BASELINE') + 1)
     expect(spineIndexOf('DOMAIN_MEMORY'), 'a domain the pane has not been told about claims no slot').toBeNull()
   })
 
@@ -1433,5 +1435,90 @@ describe('the run’s own numbers', () => {
     expect(blocked.rows.map(row => row.text)).toEqual(['KERNEL agent 尚未交卷'])
 
     expect(measuresOf(stateOf([{ kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' }])).rows).toEqual([])
+  })
+
+  test('the quant slot’s reading is its own protocol’s two numbers, said while it works', () => {
+    const quant = (baseline: number | null, best: number | null, status = 'running'): PaneState =>
+      stateOf([
+        { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
+        {
+          kind: 'run_progress',
+          currentPhase: 'quant',
+          status: 'running',
+          steps: {
+            quant: step({
+              phase: 'DOMAIN_QUANT', letter: 'DQ', title: 'DOMAIN_QUANT', status,
+              reason: status === 'running' ? null : 'switch_domain', summary: null, metrics: null,
+            }),
+          },
+        },
+        {
+          kind: 'quant_progress',
+          invocation: 'c0-r1',
+          executionStatus: 'running',
+          stage: 'fp_eval',
+          step: 'fp_baseline',
+          message: 'FP 基线 25.76',
+          attempt: 1,
+          heartbeatAt: '2026-11-28T10:00:00+00:00',
+          stages: [{ id: '定目标', status: 'done', visit: 1 }],
+          baseline,
+          best,
+        },
+      ])
+
+    expect(
+      measuresOf(quant(25.76, 25.42)).rows,
+      'a slot that is still working already has its numbers to read',
+    ).toEqual([{ key: 'quant', label: 'DOMAIN_QUANT', text: '基线精度 25.8% · 优化后精度 25.4%' }])
+
+    expect(
+      measuresOf(quant(25.76, null)).rows.map(row => row.text),
+      'the baseline exists before a round has been scored',
+    ).toEqual(['基线精度 25.8%'])
+
+    expect(
+      measuresOf(quant(null, null)).rows,
+      'an account with no number yet is no reading -- and the slot is still running it',
+    ).toEqual([])
+
+    expect(
+      measuresOf(quant(null, null, 'done')).rows.map(row => row.text),
+      'a finished slot that measured nothing says so, like any other agent slot',
+    ).toEqual(['无结果'])
+  })
+
+  test('a reloaded quant slot reads the two numbers its close wrote into the step', () => {
+    // 重放面：quant 的 workspace 可能已被退役/清掉，看板拿不到 quant_progress，
+    // 但收口那一刻出口读数已把两个精度数写进该步的 metrics。两个数在盘上就
+    // 必须还读得出来——重放的行不能比实时看的行少东西。
+    const reloaded = (metrics: Record<string, number | string>): PaneState =>
+      stateOf([
+        { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
+        {
+          kind: 'run_progress',
+          currentPhase: 'kernel',
+          status: 'running',
+          steps: {
+            quant: step({
+              phase: 'DOMAIN_QUANT', letter: 'DQ', title: 'DOMAIN_QUANT', status: 'done',
+              reason: 'switch_domain', summary: '基线精度 25.76% · 优化后精度 25.42%',
+              metrics,
+            }),
+          },
+        },
+      ])
+
+    expect(
+      measuresOf(reloaded({ quant_baseline_accuracy_pct: 25.76, quant_best_accuracy_pct: 25.42 })).rows,
+    ).toEqual([{ key: 'quant', label: 'DOMAIN_QUANT', text: '基线精度 25.8% · 优化后精度 25.4%' }])
+
+    // 字符串形态（读的是 JSON 原值，不假定数字类型）
+    expect(measuresOf(reloaded({ quant_baseline_accuracy_pct: '25.76' })).rows.map(row => row.text)).toEqual([
+      '基线精度 25.8%',
+    ])
+
+    // 没有这两个键就等于没有读数（别的 metric 不冒充精度）；交卷了却无数=无结果
+    expect(measuresOf(reloaded({ status: 'completed' })).rows.map(row => row.text)).toEqual(['无结果'])
   })
 })

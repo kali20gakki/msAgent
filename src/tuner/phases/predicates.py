@@ -30,6 +30,7 @@ from tuner.phases.model import (
     BLOCKED,
     DOMAIN_HYPERPARAM,
     DOMAIN_KERNEL,
+    DOMAIN_QUANT,
     INIT,
     PREFLIGHT,
     PROFILE,
@@ -443,7 +444,7 @@ def phase_work_pending(inputs: dict[str, Any], required_kinds: tuple[str, ...]) 
 
 
 def _domain_phase(inputs: dict[str, Any]) -> Decision | None:
-    """域相位族（DOMAIN_KERNEL / DOMAIN_HYPERPARAM）：子状态
+    """域相位族（DOMAIN_QUANT / DOMAIN_KERNEL / DOMAIN_HYPERPARAM）：子状态
     到 CONTROL 才有相位出口。
 
     子状态未到 DOMAIN_CONTROL 时恒 ``None``（域轮还在推进——「现在该派什么」
@@ -461,6 +462,7 @@ _HANDLERS = {
     PREFLIGHT: _preflight,
     BASELINE: _baseline,
     PROFILE: _profile,
+    DOMAIN_QUANT: _domain_phase,
     DOMAIN_KERNEL: _domain_phase,
     DOMAIN_HYPERPARAM: _domain_phase,
 }

@@ -234,19 +234,36 @@ export type OptixAccount = {
 }
 
 /**
+ * The quant agent's own account of one invocation, out of the workspace
+ * state.json its protocol writes (workflow ``quant/v1``, quant/agent.md §1.1):
+ * the same walk the other slots' accounts carry, plus the readings this slot
+ * exists for -- the FP baseline an evaluation measured and the best score a
+ * round has reached. Its protocol keeps no heartbeat (the file is rewritten
+ * whole after every move), so `heartbeatAt` is its `updated_at`.
+ */
+export type QuantAccount = OptixAccount & {
+  /** The FP baseline the quant work is measured against, while it works. */
+  baseline: number | null
+  /** The best score a quantized round has reached so far. */
+  best: number | null
+}
+
+/**
  * The phases the run walks, in order -- the pane's own map of the machine's
  * spine (`src/tuner/phases/model.py`). The engine retired PROFILE: BASELINE
  * hands straight to the kernel slot and the profiling work lives inside its
  * profile-agent, so no slot is spent on a phase a new run never stands in.
  * What follows the head slot is the domain chain the engine walks
- * (`SLOT_CHAIN_ORDER` in `src/tuner/domains/registry.py`): each domain
- * stands in a slot of its own, drawn from the start so the whole road is
- * readable before the run walks it -- `KERNEL ✓ HYPERPARAM ●` says where it
- * is, and any domain after it stays dark until the run walks there. The last
- * slot is CLOSE: the run's own end, so a closed run says `… HYPERPARAM ✓
- * CLOSE ✓` instead of trailing off at the last domain it happened to leave.
+ * (`SLOT_CHAIN_ORDER` in `src/tuner/domains/registry.py`): quant stands first
+ * -- the quantized model is the base every later measurement stands on -- then
+ * kernel, then hyperparam. Each domain stands in a slot of its own, drawn from
+ * the start so the whole road is readable before the run walks it --
+ * `QUANT ✓ KERNEL ●` says where it is, and any domain after it stays dark until
+ * the run walks there. The last slot is CLOSE: the run's own end, so a closed
+ * run says `… HYPERPARAM ✓ CLOSE ✓` instead of trailing off at the last domain
+ * it happened to leave.
  */
-export const SPINE = ['INIT', 'PREFLIGHT', 'BASELINE', 'KERNEL', 'HYPERPARAM', 'CLOSE'] as const
+export const SPINE = ['INIT', 'PREFLIGHT', 'BASELINE', 'QUANT', 'KERNEL', 'HYPERPARAM', 'CLOSE'] as const
 
 /**
  * Where a phase sits on the spine, or null when it does not move: BLOCKED is
@@ -340,6 +357,8 @@ export type PaneState = {
   kernel: KernelAccount | null
   /** The hyperparam agent's own account, the same deal in its own slot: domains/hyperparam/<cX-rY>/state.json. */
   optix: OptixAccount | null
+  /** The quant agent's own account, the same deal in the chain's head slot: domains/quant/<cX-rY>/state.json. */
+  quant: QuantAccount | null
   stopped: string
   /** The tasks the run says are running, with the live count a bench round carries. */
   running: { taskId: string; taskKind: string; requests: number | null; total: number | null }[]
@@ -601,6 +620,23 @@ const readOptixAccount = (row: Row): OptixAccount | null => {
 }
 
 /**
+ * The quant agent's own account out of a quant_progress row: the same whole
+ * the other slots say, plus the two readings its protocol keeps (`baseline`
+ * and `best`). A number is a reading; a null is the protocol's own "not
+ * measured yet", and anything else is no reading at all. A row without a
+ * usable stages list leaves the pane's account alone.
+ */
+const readQuantAccount = (row: Row): QuantAccount | null => {
+  const optix = readOptixAccount(row)
+
+  if (optix === null) {
+    return null
+  }
+
+  return { ...optix, baseline: numberOrNull(row.baseline), best: numberOrNull(row.best) }
+}
+
+/**
  * The measure chains' counts out of a run's state, or null when it carried
  * none -- a run older than the counts keeps whatever the pane already had.
  */
@@ -641,6 +677,7 @@ export function initialState(): PaneState {
     kernelNo: null,
     kernel: null,
     optix: null,
+    quant: null,
     stopped: '',
     running: [],
     done: { succeeded: 0, failed: 0, other: 0 },
@@ -688,6 +725,7 @@ export function resetRun(state: PaneState): void {
   state.kernelNo = null
   state.kernel = null
   state.optix = null
+  state.quant = null
   state.stopped = ''
   state.running = []
   state.done = { succeeded: 0, failed: 0, other: 0 }
@@ -826,6 +864,21 @@ export function applyRow(state: PaneState, row: Row, nowMs = 0): PaneState {
       }
 
       state.optix = account
+
+      return state
+    }
+
+    case 'quant_progress': {
+      // The quant agent's own account, the same discipline in the chain's head
+      // slot: whole on every change, never a mix of two reads -- plus the two
+      // readings its protocol keeps, so the block says them while it works.
+      const account = readQuantAccount(row)
+
+      if (account === null) {
+        return state
+      }
+
+      state.quant = account
 
       return state
     }
@@ -1782,29 +1835,30 @@ function kernelStageOf(agent: AgentView, kernel: KernelAccount | null): AgentSta
 }
 
 /**
- * The hyperparam agent's reading, the same deal as the kernel's: its stages
- * out of its role state, the step and message it says, the live tail the
- * account's words replace while it beats. An account that has not arrived
- * keeps the row's name and its live tail -- the pane does not guess past it.
+ * An agent's reading taken from its own account, the same deal for every slot
+ * that keeps one: the stages its protocol state wrote, the step and message it
+ * says, and the live tail the account's words replace while it is still at it.
+ * An account that has not arrived keeps the row's name and its live tail -- the
+ * pane does not guess past an account it can read.
  */
-function optixStageOf(agent: AgentView, optix: OptixAccount | null): AgentStageView {
+function accountStageOf(agent: AgentView, account: OptixAccount | null): AgentStageView {
   const tail = clip(liveTailOf(agent), 60)
 
-  if (optix === null) {
+  if (account === null) {
     return { words: [], at: 0, done: [], running: agent.status === '', failed: agent.status === 'failed', live: tail }
   }
 
-  const words = optix.stages.map(stage => stage.id)
-  const done = optix.stages.map(stage =>
+  const words = account.stages.map(stage => stage.id)
+  const done = account.stages.map(stage =>
     agent.status === 'completed' || stage.status === 'done' || stage.status === 'skipped')
-  const fell = optix.stages.findIndex(stage => stage.status === 'running' || stage.status === 'failed')
+  const fell = account.stages.findIndex(stage => stage.status === 'running' || stage.status === 'failed')
   const at = fell >= 0 ? fell : Math.max(0, done.lastIndexOf(true))
-  const failed = agent.status === 'failed' || optix.stages.some(stage => stage.status === 'failed')
+  const failed = agent.status === 'failed' || account.stages.some(stage => stage.status === 'failed')
   // Live is what the account is not: starting and running say it plainly,
   // finalizing says it while the runtime files its work -- any of the three
   // beats. An empty word is an account that never said -- not live.
-  const beating = ['starting', 'running', 'finalizing'].includes(optix.executionStatus)
-  const said = [optix.step, optix.message].filter(part => part !== '').join(' · ')
+  const beating = ['starting', 'running', 'finalizing'].includes(account.executionStatus)
+  const said = [account.step, account.message].filter(part => part !== '').join(' · ')
   const live = beating && said !== '' ? clip(said, 60) : tail
 
   return { words, at, done, running: agent.status === '', failed, live }
@@ -1822,15 +1876,25 @@ function optixStageOf(agent: AgentView, optix: OptixAccount | null): AgentStageV
  *
  * The kernel is one exception: it has an account of its own (its role
  * state), and its reading comes from that account, not from its calls. The
- * hyperparam agent is the other: its role state, the same deal.
+ * hyperparam agent and the quant agent are the others: their protocols keep
+ * the same kind of account, so their readings come from those too.
  */
-export function agentStageOf(agent: AgentView, kernel: KernelAccount | null = null, optix: OptixAccount | null = null): AgentStageView {
+export function agentStageOf(
+  agent: AgentView,
+  kernel: KernelAccount | null = null,
+  optix: OptixAccount | null = null,
+  quant: QuantAccount | null = null,
+): AgentStageView {
   if (agent.role === 'kernel') {
     return kernelStageOf(agent, kernel)
   }
 
   if (agent.role === 'optix') {
-    return optixStageOf(agent, optix)
+    return accountStageOf(agent, optix)
+  }
+
+  if (agent.role === 'quant') {
+    return accountStageOf(agent, quant)
   }
 
   const book = DOMAIN_BOOK
@@ -1940,6 +2004,41 @@ function metricDigest(metrics: Record<string, number | string> | null): string {
 }
 
 /**
+ * The quant slot's two numbers, as its own protocol account says them: the
+ * accuracy baseline the FP run measured (基线精度) and the best score a
+ * quantized round has reached (优化后精度). Either may arrive first, and an
+ * account that has said neither is no reading at all -- the row then reads
+ * like any other agent's. A run whose workspace state is gone keeps the two
+ * numbers its close wrote into the step's own metrics (`quant_*_accuracy_pct`),
+ * so a reloaded run reads the same numbers the live one did.
+ */
+function quantReadingOf(
+  account: QuantAccount | null,
+  metrics: Record<string, number | string> | null,
+): string {
+  const held = metrics ?? {}
+  const baseline = account === null ? held.quant_baseline_accuracy_pct : account.baseline ?? held.quant_baseline_accuracy_pct
+  const best = account === null ? held.quant_best_accuracy_pct : account.best ?? held.quant_best_accuracy_pct
+  const bits: string[] = []
+
+  if (isNumberish(baseline)) {
+    bits.push(`基线精度 ${oneDecimal(baseline)}%`)
+  }
+
+  if (isNumberish(best)) {
+    bits.push(`优化后精度 ${oneDecimal(best)}%`)
+  }
+
+  return bits.join(' · ')
+}
+
+/** Whether a metric is a number the pane may say (a number, or a numeric string). */
+const isNumberish = (value: unknown): value is number | string =>
+  typeof value === 'number'
+    ? Number.isFinite(value)
+    : typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))
+
+/**
  * The run's own numbers, gathered in one place.
  *
  * A row here is a reading, not an account: a step that ended with numbers keeps
@@ -1956,7 +2055,15 @@ export function measuresOf(state: PaneState): Measures {
   const rows: MeasureRow[] = []
 
   for (const step of state.steps) {
-    if (step.status !== 'done' && step.status !== 'blocked') {
+    // The quant slot's numbers are its own account's, said while it works: the
+    // accuracy baseline its evaluation measured and the best a quantized round
+    // has reached. They exist before the slot closes, so they are read before
+    // the "did the step end" gate below; a slot with no reading yet (the agent
+    // has not written its state, or its metrics are still empty) keeps the
+    // ordinary walk -- a domain row that has nothing to read says 无结果, not 0.
+    const quant = step.key === 'quant' ? quantReadingOf(state.quant, step.metrics) : ''
+
+    if (step.status !== 'done' && step.status !== 'blocked' && quant === '') {
       continue
     }
 
@@ -1964,6 +2071,11 @@ export function measuresOf(state: PaneState): Measures {
     // its own step's row, and the environment it checked is no reading at all
     // -- neither keeps a row here.
     if (step.key === 'initialization' || step.key === 'preflight') {
+      continue
+    }
+
+    if (quant !== '') {
+      rows.push({ key: step.key, label: step.title === '' ? step.key : step.title, text: quant })
       continue
     }
 
