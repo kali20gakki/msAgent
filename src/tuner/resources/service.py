@@ -32,6 +32,11 @@ __all__ = ["ServiceHandle", "ServiceManager"]
 AISBENCH_DEPLOY_TASK = "bd"
 
 
+def baseline_task_id(run_dir: Path) -> str:
+    # AISBench kills by task marker inside the borrowed container. Distinguish runs.
+    return "bd-" + sha256(str(run_dir.resolve()).encode()).hexdigest()[:12]
+
+
 def pd_task_id(run_dir: Path) -> str:
     # AISBench borrowed containers release by task marker. A fixed ID risks
     # stopping another Tuner run on a shared PD node.
@@ -56,7 +61,7 @@ def owned_aisbench_service(runtime: Path) -> dict[str, Any] | None:
 
 
 def aisbench_service_record(run_dir: Path) -> tuple[Path, dict[str, Any]] | None:
-    for task in (pd_task_id(run_dir), AISBENCH_DEPLOY_TASK):
+    for task in (pd_task_id(run_dir), baseline_task_id(run_dir), AISBENCH_DEPLOY_TASK):
         runtime = run_dir / "a" / task
         if (service := owned_aisbench_service(runtime)) is not None:
             return runtime, service
@@ -270,14 +275,13 @@ class ServiceManager:
         record = aisbench_service_record(self.run_dir)
         if record is not None:
             runtime, deployed = record
-            if runtime.name != AISBENCH_DEPLOY_TASK or len(deployed.get("containers", {})) > 1:
-                from tuner.resources.aisbench_release import stop
+            from tuner.resources.aisbench_release import stop
 
-                try:
-                    return stop(runtime, deployed, max(timeout_sec, 180.0))
-                except (KeyError, TypeError, ValueError, subprocess.SubprocessError) as exc:
-                    raise OSError(f"AISBench PD 服务未确认释放：{exc}") from exc
-            return self._stop_deployed(timeout_sec)
+            config = self.run_dir / "baseline/aisbench/delivery" / runtime.name / "control.json"
+            try:
+                return stop(runtime, deployed, max(timeout_sec, 180.0), config=config)
+            except (KeyError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+                raise OSError(f"AISBench BASELINE 服务未确认释放：{exc}") from exc
         pid = self.read_pid()
         if pid is None:
             return False
@@ -301,23 +305,6 @@ class ServiceManager:
         time.sleep(1.0)
         self._clear_pid_file()
         return True
-
-    def _stop_deployed(self, timeout_sec: float) -> bool:
-        """按 ``BENCH_TASK_ID`` 标记收 AISBench 起的服，归档登记文件。
-
-        出：是否找到了并终止了带标记的进程组。登记文件 ``service.json`` 改名为
-        ``service.released.json``——BL-5/BL-1 读它在场判「已登记/在线」，改名后
-        两门自然关；保留文件是给复盘看的。
-        """
-        from tuner.resources import aisbench_process
-
-        acted = aisbench_process.stop_marked_groups(AISBENCH_DEPLOY_TASK, timeout_sec)
-        path = self.run_dir / "a" / AISBENCH_DEPLOY_TASK / "service.json"
-        try:
-            path.rename(path.with_name("service.released.json"))
-        except OSError:
-            pass
-        return acted
 
     def read_pid(self) -> int | None:
         """入：无。出：PID 文件中记录的进程号；文件不存在或内容非法时返回 None。"""

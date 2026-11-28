@@ -21,11 +21,8 @@
 **与旧起服 argv 的已知差异（经 AISBench 真实编译器逐 flag 对照，见
 ``tests/tuner/test_aisbench_deploy.py``）**：
 
-1. ``--host``：旧路径绑 ``127.0.0.1``；AISBench 在 ``preserve_reference`` 下
-   强制 ``--host`` = ``network.ip``（容器 IP），并把 ``HCCL_IF_IP`` /
-   ``VLLM_HOST_IP`` / ``*_SOCKET_IFNAME`` 一并绑到该地址——这是它 PD 场景的
-   设计前提，不允许 loopback。**评测客户端的 ``aisbench_args.host`` 必须同步
-   指向同一地址**，否则 self 容器下 loopback 连不到监听容器 IP 的服务。
+1. ``--host``：旧路径绑 ``127.0.0.1``；新版 AISBench 编译为 ``0.0.0.0``，
+   评测使用 AISBench 登记的地址，HCCL/VLLM 跨节点通信仍使用节点网卡和 IP。
 2. ``HCCL_IF_BASE_PORT``：旧路径不设（vllm 自选）；AISBench 要求显式给、缺省
    64023，并做端口占用探测。
 3. 其余 10 个 flag 与 ``ASCEND_RT_VISIBLE_DEVICES`` **逐项等价**；本模块把
@@ -272,7 +269,7 @@ def translate(resolved: dict[str, Any], *, task_id: str, site: dict[str, Any]) -
         },
         "nodes": {
             "control": {
-                "host": "local",
+                "host": site.get("host", "local"),
                 "allowed_root": work_root,
                 "guard_root": str(site["guard_root"]),
                 "python": str(site["python"]),
@@ -281,6 +278,7 @@ def translate(resolved: dict[str, Any], *, task_id: str, site: dict[str, Any]) -
                 "network": {"ip": str(site["ip"]), "interface": str(site["interface"])},
                 "container": {"id": str(site["container_id"]), "self": True},
                 "container_work_root": work_root,
+                "machine_id": str(site["machine_id"]),
             }
         },
         "deployment": {

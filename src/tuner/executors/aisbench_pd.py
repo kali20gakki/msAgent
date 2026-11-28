@@ -28,7 +28,13 @@ with open('/proc/net/route') as routes:
     interface = next(row.split()[0] for row in routes.readlines()[1:] if row.split()[1] == '00000000')
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
     ip = socket.inet_ntoa(fcntl.ioctl(sock.fileno(), 0x8915, struct.pack('256s', interface.encode()))[20:24])
-print(json.dumps(dict(ip=ip, interface=interface)))
+try:
+    with open('/etc/machine-id', encoding='ascii') as source:
+        machine_id = source.read().strip()
+except (OSError, UnicodeError):
+    machine_id = ''
+from jsonschema import Draft202012Validator
+print(json.dumps(dict(ip=ip, interface=interface, machine_id=machine_id, hostname=socket.gethostname())))
 """
 
 
@@ -68,15 +74,13 @@ def _remote_site(node):
     facts = json.loads(run(host_command(node, [
         'docker', 'exec', container['id'], node['python'], '-c', _NETWORK_PROBE,
     ])))
-    # The remote worker runs on the SSH host; only the self worker uses
-    # the container machine-id. Check both remote interpreters before dispatch.
-    probe = ("from jsonschema import Draft202012Validator; "
-             "print(open('/etc/machine-id', encoding='ascii').read().strip())")
-    machine_id = run(host_command(node, [node['python'], '-c', probe])).strip()
-    if node['python'] != '/usr/bin/python3':
-        default_id = run(host_command(node, ['/usr/bin/python3', '-c', probe])).strip()
-        if default_id != machine_id:
-            raise TranslateError(f"{node['id']}: 远端解释器返回的宿主 machine-id 不一致")
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.identity import derive_hostname_id
+
+    machine_id = facts['machine_id']
+    if not re.fullmatch('[a-f0-9]{32}', machine_id):
+        if not facts['hostname'].strip():
+            raise TranslateError(f"{node['id']}: 容器 machine-id 和 hostname 均不可用")
+        machine_id = derive_hostname_id(facts['hostname'].strip())
     return {**facts, 'container_id': info['Id'], 'image': info['Image'], 'machine_id': machine_id}
 
 
@@ -138,8 +142,7 @@ def _model_instance(service, node, target, served):
         ports['hccl'] = _port(env['HCCL_IF_BASE_PORT'], service)
     if len(set(ports.values())) != len(ports) or set(ports.values()) != set(service['ports']):
         raise TranslateError(f"{service['id']}: 启动端口与冻结的服务端口不一致")
-    card_map = dict(zip(target['cards'], target['runtime_device_ids'], strict=True))
-    devices = [card_map[card] for card in service['cards']]
+    devices = service['cards']
     tp = args.pop('tensor-parallel-size', 1)
     if type(tp) is not int or tp != len(devices) or not devices:
         raise TranslateError(f"{service['id']}: TP 必须等于实例获配的容器卡数")
@@ -183,6 +186,8 @@ def _proxy_instance(service, node, target, peers, endpoint):
 
 def prepare(resolved, site, task_id):
     """Return the PD top-input and exact deployment plan/bindings for the agent."""
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.device_map import validate_device_map
+
     plan, models, router = validate_recipe(resolved)
     targets = {n['id']: n for n in plan['nodes']}
     self_nodes = [n['id'] for n in targets.values() if (n.get('container') or {}).get('id') == site['container_id']]
@@ -198,28 +203,29 @@ def prepare(resolved, site, task_id):
     for key, target in targets.items():
         local = key == control
         facts = site if local else _remote_site(target)
-        host = 'local' if local else target.get('ssh', {}).get('destination', target['host'])
-        # The remote existing-container worker uses the placement IDs both on
-        # the SSH host (occupancy) and in Docker (visibility). It cannot safely
-        # express a renumbered passthrough within this AISBench contract.
-        if not local and target['cards'] != target['runtime_device_ids']:
-            raise TranslateError(f"{key}: 远端借用容器的宿主卡号必须与容器卡号一致")
+        host = site.get('host', 'local') if local else target.get('ssh', {}).get('destination', target['host'])
         root = site['work_root'] if local else target['workspace']
         container_root = root
         container = {'id': facts['container_id'], **({'self': True} if local else {'image': facts['image']})}
+        if target['cards'] != target['runtime_device_ids']:
+            device_map = dict(zip(map(str, target['cards']), target['runtime_device_ids'], strict=True))
+            try:
+                validate_device_map(device_map, target['cards'])
+            except ValueError as exc:
+                raise TranslateError(f'{key}: 宿主与容器卡号映射无法交给 AISBench: {exc}') from exc
+            container['device_id_map'] = device_map
         if PurePosixPath(guard_root).is_relative_to(root):
             raise TranslateError(f'{key}: 守卫目录不能放在任务工作根内')
-        if len((root + '/' + task_id + '/.runtime/control.sock').encode()) > 107:
-            raise TranslateError(f'{key}: AISBench control socket 路径超过 107 字节')
         paths = {TRUSTED_MODEL_ID: target['model_path']}
         network = _address(facts)
         nodes[key] = {'host': host, 'allowed_root': root, 'guard_root': guard_root,
                       'python': site['python'] if local else target['python'], 'model_paths': paths,
                       'container': container, 'container_work_root': container_root, 'network': network,
+                      'machine_id': facts['machine_id'],
                       'authorization': {'preempt_other_processes': False, 'create_work_root': True}}
         bindings[key] = {'host': host, 'work_dir': root, 'guard_root': guard_root,
                          'model_paths': paths, 'container': container, 'container_work_root': container_root,
-                         'machine_id': facts['machine_id'],
+                         **({} if local else {'python': target['python']}), 'machine_id': facts['machine_id'],
                          'deployments': {task_id: {'network': network, 'ports': {}}}}
     if len({node['machine_id'] for node in bindings.values()}) != len(nodes):
         raise TranslateError('PD 两个目标不能使用相同的 machine-id')
@@ -249,7 +255,7 @@ def prepare(resolved, site, task_id):
         bindings[node_id]['deployments'][task_id]['ports'][key] = ports
     for key, target in targets.items():
         claimed = [device for item in top_instances if item['node'] == key for device in item.get('devices', [])]
-        if sorted(claimed) != sorted(target['runtime_device_ids']):
+        if sorted(claimed) != sorted(target['cards']):
             raise TranslateError(f'{key}: AISBench 实例设备与冻结节点卡分配不一致')
     if len(connectors) != 1:
         raise TranslateError('PD Prefill 与 Decode 必须使用同一个 KV connector')

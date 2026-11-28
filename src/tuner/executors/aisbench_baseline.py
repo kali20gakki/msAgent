@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import math
 import os
 import re
 import shutil
+import socket
+import subprocess
 import sys
 import time
 from hashlib import sha256
 from importlib.resources import files
 from pathlib import Path
 
+from tuner.executors import aisbench_baseline_result
 from tuner.executors.base import ERROR_CONTRACT, artifact, failed, run_coroutine, succeeded
 from tuner.executors.benchmark import MIN_STABLE_SAMPLES, _deployment_identity, _deployment_snapshot
-from tuner.resources.service import (AISBENCH_DEPLOY_TASK, aisbench_service_record, owned_aisbench_service, pd_task_id)
+from tuner.resources.service import (
+    AISBENCH_DEPLOY_TASK, aisbench_service_record, baseline_task_id, owned_aisbench_service, pd_task_id,
+)
 from tuner.state.artifacts import atomic_write_json
 
 PROTOCOL = "aisbench-subagent/v1"
@@ -122,11 +126,9 @@ def _site(root, resolved):
 
     - ``container_id``：``/proc/self/cgroup`` 里的 64 位 docker 容器 ID；读不到
       即拒——AISBench 对 borrowed container 要求完整不可变 ID，不按名字猜；
-    - ``ip``/``interface``：容器 IP 与网卡。**不能选 docker0**——服务绑这个
-      地址、评测客户端连同一个地址，loopback 连不到；
-    - ``machine_id``：容器内 ``/etc/machine-id``，AISBench check-ready 硬门槛；
-    - ``work_root``/``guard_root``/``deliverables_dir``：任务根落在 run 目录下
-      的固定位置（socket 路径 ≤107 字节的约束与 eval_only 同款）。
+    - ``ip``/``interface``：容器 IP 与网卡，用于服务地址与通信绑定；
+    - ``machine_id``：使用 AISBench 原生容器身份探测；
+    - ``work_root``/``guard_root``/``deliverables_dir``：拆分运行、守卫和交付目录。
     """
     if not Path("/.dockerenv").exists():
         raise ValueError("Run AISBench deployment inside the same Docker container as the model service")
@@ -140,17 +142,14 @@ def _site(root, resolved):
         break
     if container_id is None:
         raise ValueError("Cannot determine the full 64-hex Docker container ID from /proc/self/cgroup")
-    machine_id = Path("/etc/machine-id").read_text(encoding="ascii").strip()
-    if not re.fullmatch(r"[0-9a-f]{32}", machine_id):
-        raise ValueError("The deployment node needs a valid /etc/machine-id")
+    machine_id = _machine_id()
     ip, interface = _container_address()
     work = root / "a"
-    if len(os.fsencode(work / ".runtime/control.sock")) > 107:
-        raise ValueError("Run directory is too deep for the AISBench control socket")
     if any(path.is_symlink() for path in (work, *work.parents)):
         raise ValueError("AISBench work directory must not contain symlinks")
     return {
         "container_id": container_id,
+        "host": socket.gethostname(),
         "ip": ip,
         "interface": interface,
         "python": sys.executable,
@@ -159,6 +158,12 @@ def _site(root, resolved):
         "machine_id": machine_id,
         "deliverables_dir": str(root / "baseline/aisbench/delivery"),
     }
+
+
+def _machine_id():
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.identity import resolve_identity
+
+    return resolve_identity()["machine_id"]
 
 
 def _container_address():
@@ -177,8 +182,6 @@ def _container_address():
             break
     if iface is None:
         raise ValueError("Cannot determine the container's primary network interface")
-    import subprocess
-
     try:
         out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=5, check=True).stdout
     except (OSError, subprocess.SubprocessError):
@@ -200,7 +203,7 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
     task_id = task_id or (pd_order[0]["task"]["id"] if pd_order else
                           DEPLOY_TASK_ID if deploy_site is not None else "bp" if mode == "perf" else "ba")
     work = root / "a"
-    if len(os.fsencode(work / task_id / ".runtime/control.sock")) > 107:
+    if service_prefix != "baseline" and len(os.fsencode(work / task_id / ".runtime/control.sock")) > 107:
         raise ValueError("Run directory is too deep for the AISBench control socket")
     if any(path.is_symlink() for path in (work, *work.parents)):
         raise ValueError("AISBench work directory must not contain symlinks")
@@ -212,9 +215,7 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
         raise ValueError("Configure aisbench.python for the local evaluation tester")
     python = Path(shutil.which(python) or python).absolute()
     executable = python.with_name("ais_bench.exe" if os.name == "nt" else "ais_bench")
-    machine_id = Path("/etc/machine-id").read_text(encoding="ascii").strip()
-    if not re.fullmatch(r"[0-9a-f]{32}", machine_id):
-        raise ValueError("The evaluation tester needs a valid /etc/machine-id")
+    machine_id = _machine_id()
     if not python.is_file() or not executable.is_file():
         raise ValueError("The tester's Python and ais_bench executable must exist")
     service_id = f"{service_prefix}-" + sha256(str(session["id"]).encode()).hexdigest()[:16]
@@ -228,8 +229,11 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
         readiness = public.get("readiness") or {}
         health_path = endpoint.get("health_path") or urlsplit(readiness.get("url", "")).path or health_path
     service_host = ais["host"]
-    tester = {"host": "local", "work_root": str(work), "python": str(python), "aisbench": str(executable),
-              "host_python": sys.executable, "model_path": ais["model_path"], "machine_id": machine_id}
+    host = "local" if service_prefix != "baseline" else socket.gethostname()
+    tester = {"host": host, "work_root": str(work), "python": str(python), "aisbench": str(executable),
+              "model_path": ais["model_path"], "machine_id": machine_id}
+    if service_prefix != "baseline":
+        tester["host_python"] = sys.executable
     service = {"service_id": service_id, "endpoint": f"http://{service_host}:{ais['port']}",
                "model": ais["model_name"], "health_path": health_path}
     if service_prefix == "baseline" and deploy_site is None:
@@ -249,6 +253,10 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
                 "request_rate", "timeout_seconds")
         params = {k: spec[k] for k in keys if spec.get(k) is not None}
         params["steady_state"] = stage == "stable"
+        if service_prefix == "baseline":
+            params.setdefault("num_warmups", 1)
+            params.setdefault("timeout_seconds", 3600)
+            params["timeout_seconds"] = math.ceil(params["timeout_seconds"])
         tester["datasets"] = {"synthetic": {"type": "aisbench_synthetic"}}
     else:
         gpqa = Path(ais["gpqa_dataset_dir"]).expanduser().resolve(strict=True)
@@ -294,16 +302,17 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
         request = pd_order[0] if pd_order else translate(
             resolved, task_id=task_id, site={**deploy_site, "deliverables_dir": str(delivery)})
         request["task"]["eval_mode"] = mode
-        if pd_order:
-            control = request["nodes"][request["task"]["control_node"]]
-            tester["container"] = {"id": control["container"]["id"]}
-            tester["container_work_root"] = control["container_work_root"]
+        control = request["nodes"][request["task"]["control_node"]]
+        tester.update(host=control["host"], work_root=control["allowed_root"],
+                      machine_id=deploy_site["machine_id"], container={"id": control["container"]["id"]},
+                      container_work_root=control["container_work_root"])
         evaluation.pop("service", None)
         request["evaluation"] = evaluation
         return request
     return {"schema_version": "top-input/2", "task": {"id": task_id, "action": "eval_only", "eval_mode": mode,
                                                       "control_node": "control"},
-            "nodes": {"control": {"host": "local", "allowed_root": str(work), "python": sys.executable}},
+            "nodes": {"control": {"host": host, "allowed_root": str(work),
+                                  "python": sys.executable if service_prefix != "baseline" else str(python)}},
             "evaluation": evaluation, "deliverables": {"local_dir": str(delivery)}, "constraints": []}
 
 
@@ -392,6 +401,22 @@ def _undispatched_constraints_draft(frozen, request, envelope, runtime, delivery
     return previous == request
 
 
+def _deployment_inputs(request, deploy_site, pd_order):
+    if pd_order:
+        _, plan, bindings = pd_order
+    else:
+        from tuner.executors.aisbench_deploy import to_plan
+
+        plan, bindings = to_plan(request, deploy_site)
+    evaluation = request["evaluation"]
+    plan["evaluation"] = {"test_binding": "baseline", "cases": [{
+        "case_id": "perf", "dataset_id": "synthetic", "reset_cache": False,
+        **evaluation["params"],
+    }]}
+    bindings["testers"] = {"baseline": evaluation["tester"]}
+    return plan, bindings
+
+
 def execute(context, deps, mode):
     root = deps.run_dir.resolve()
     resolved = context.task.params["resolved"]
@@ -405,10 +430,11 @@ def execute(context, deps, mode):
                 from tuner.executors.aisbench_pd import prepare
 
                 pd_order = prepare(resolved, deploy_site, pd_task_id(root))
-            session = {"id": pd_order[0]["task"]["id"] if pd_order else DEPLOY_TASK_ID, "deployment": None}
+            session = {"id": pd_order[0]["task"]["id"] if pd_order else baseline_task_id(root), "deployment": None}
         else:
             session = _service_session(deps, resolved, root=root)
-        request = _request(root, mode, resolved, session, deploy_site=deploy_site, pd_order=pd_order)
+        request = _request(root, mode, resolved, session, task_id=session["id"] if deploy_site else None,
+                           deploy_site=deploy_site, pd_order=pd_order)
         task_id = request["task"]["id"]
         folder = root / "baseline/aisbench" / mode
         folder.mkdir(parents=True, exist_ok=True)
@@ -416,86 +442,108 @@ def execute(context, deps, mode):
         frozen = read(top)
         delivery = Path(request["deliverables"]["local_dir"]) / task_id
         runtime = Path(request["nodes"][request["task"].get("control_node", "control")]["allowed_root"]) / task_id
-        report_path = delivery / "aisbench-report.json"
-        envelope = folder / "aisbench-task.json"
+        envelope = folder / "aisbench-task.json"  # Detect already-dispatched orders from the old integration.
+        summary_path = folder / "task-summary.json"
+        control_path = delivery / "control.json"
         recover = frozen is not None
-        if pd_order and (runtime / "tuner-release-confirmed.json").exists():
-            raise ValueError("The original AISBench PD service was released; start a new run")
+        if deploy_site is not None and (runtime / "tuner-release-confirmed.json").exists():
+            raise ValueError("The original AISBench service was released; start a new run")
         if recover and frozen != request:
             if not _undispatched_constraints_draft(frozen, request, envelope, runtime, delivery):
                 raise ValueError("Frozen baseline evaluation differs from the current service or workload")
             recover = False
-        pkg = Path(str(files("domain_agents.aisbench")))
-        from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.top_input import validate as validate_top_input
+        if envelope.exists():
+            raise ValueError("This baseline was dispatched with the old AISBench contract; start a new run")
+        from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.top_input import validate
 
-        validation = validate_top_input(request)
+        validation = validate(request)
         if not validation["valid"]:
             raise ValueError(f"AISBench dispatch validation failed: {validation['issues']}")
-        delivery.mkdir(exist_ok=True)
-        evidence_roots = (delivery.resolve(), runtime.resolve())
-        inputs = {}
-        if pd_order:
-            # Keep the portions that top-input cannot express (exact KV config,
-            # env, cwd, health paths and lease) out of the LLM's inference path.
-            for name, document in zip(("plan", "bindings"), pd_order[1:], strict=True):
-                path = folder / f"deploy-{name}.json"
-                if recover and read(path) != document:
-                    raise ValueError(f"Frozen AISBench PD {name} differs from the current deployment")
-                if not recover:
-                    atomic_write_json(path, document)
-                inputs[name] = str(path)
-        atomic_write_json(top, request)
-        atomic_write_json(envelope, {"schema_version": 1, "purpose": f"Original baseline {mode}",
-                                    "top_input": str(top), "output": {"report": str(report_path)},
-                                    **({"deployment_inputs": inputs} if inputs else {})})
-        previous_report = read(report_path)
-        needs_dispatch = previous_report is None or (
-            previous_report.get("status") or {}
-        ).get("cleanup") == "UNKNOWN"
-        if deploy_site is not None and _deployed_service(root, task_id) is None:
-            needs_dispatch = True
-        if needs_dispatch:
-            params = request["evaluation"]["params"]
-            timeout = float(params.get("timeout_seconds", 3600)) + STARTUP_ALLOWANCE_SEC
-            deadline = context.extra.get("run_deadline")
-            if deadline is not None:
-                timeout = min(timeout, deadline - time.monotonic())
-            _positive(timeout, "remaining baseline budget")
-            config = Path(str(files("domain_agents.kernel") / "agent-sdk.yaml"))
-            state = "Recovery: inspect the existing request, cursor and nonce before submitting any operation." if recover else "First dispatch."
-            locality = "Use the local tester and set self=true on the control publication target."
-            order = ("Deploy the model with the frozen deployment and then run exactly one perf case against "
-                     "the service you deployed. Keep the service after evaluation (on_idle=keep_service). "
-                     if deploy_site is not None else
-                     "Run exactly one evaluation case. ")
-            if inputs:
-                order += "Use deployment_inputs from the envelope verbatim; add only evaluation and tester sections. "
-            run_coroutine(_run_role(config, root, folder, f"AISBench package root: {pkg}\n"
-                                  f"Use the frozen envelope {envelope}. Runtime task root is {runtime}; "
-                                  f"delivery directory is {delivery}. {locality}\n{state} "
-                                  f"{order}If it already started, recover its status by the original "
-                                  "identity and finish collecting the evidence; do not submit another operation.", task_id, timeout))
+        inputs = []
         if deploy_site is not None:
-            expected_service = _deployed_identity(root, task_id)
+            for name, document in zip(("plan", "bindings"), _deployment_inputs(request, deploy_site, pd_order), strict=True):
+                input_path = folder / f"deploy-{name}.json"
+                if recover and read(input_path) != document:
+                    raise ValueError(f"Frozen AISBench {name} differs from the current deployment and evaluation")
+                if not recover:
+                    atomic_write_json(input_path, document)
+                inputs.append(input_path)
+
+        def target(node):
+            return {"host": node["host"], "root": str(Path(node["allowed_root"]) / task_id),
+                    "allowed_root": node["allowed_root"], "python": node["python"]}
+
+        node_id = request["task"].get("control_node", "control")
+        nodes = request["nodes"]
+        control = {**target(nodes[node_id]), "self": True, "task_root": str(delivery)}
+        if len(nodes) > 1:
+            control["nodes"] = {key: {**target(node), "container": node["container"]}
+                                for key, node in nodes.items() if key != node_id}
+        registered_control = read(control_path)
+        can_replay = recover and registered_control is not None
+        if registered_control is not None and registered_control != {"tasks": {task_id: control}}:
+            raise ValueError("Frozen AISBench control binding changed")
+        if not recover:
+            atomic_write_json(top, request)
+        if registered_control is None:
+            atomic_write_json(control_path, {"tasks": {task_id: control}})
+        params = request["evaluation"]["params"]
+        deadline = time.monotonic() + float(params.get("timeout_seconds", 3600)) + STARTUP_ALLOWANCE_SEC
+        if context.extra.get("run_deadline") is not None:
+            deadline = min(deadline, context.extra["run_deadline"])
+
+        def collect():
+            expected = (_deployed_identity(root, task_id) if deploy_site is not None
+                        else request["evaluation"]["service"])
+            summary, measures, evidence = aisbench_baseline_result.collect(
+                control_path, deadline, delivery, runtime, request["nodes"][node_id],
+                mode, task_id, expected, params, retain=deploy_site is not None,
+            )
+            return expected, summary, measures, evidence
+
+        result = None
+        if can_replay:
+            try:
+                result = collect()
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                # Resume the same task to collect missing evidence or finish the pending operation.
+                pass
+        if result is None:
+            pkg = Path(str(files("domain_agents.aisbench")))
+            config = Path(str(files("domain_agents.kernel") / "agent-sdk.yaml"))
+            state = ("Resume this exact task. Inspect its persisted requests, status and nonce before writing or "
+                     "submitting anything; do not redeploy or re-evaluate completed work." if recover else "First dispatch.")
+            order = (f"Freeze these plan and bindings as written: {inputs[0]} and {inputs[1]}. Deploy and run the "
+                     "one frozen perf case. Keep the service and its runtime; do not release or stop-runtime."
+                     if inputs else
+                     "Use prepare-inputs for the one eval_only case. Materialize evaluation.params without changing "
+                     "the workload. For accuracy use full GPQA; do not set num_prompts. End only the external "
+                     "evaluation session (cancel scope=task, then stop-runtime with its original nonce), leaving "
+                     "the measured service running.")
+            run_coroutine(_run_role(config, root, folder, f"AISBench package root: {pkg}\n"
+                                    f"Follow AGENTS.md and the router. Frozen top_input: {top}.\n"
+                                    "Use the already installed AISBench tools; do not install or upgrade during this run.\n"
+                                    f"Use the frozen control config {control_path}; do not modify it. Keep task ID, roots "
+                                    f"and authorization unchanged.\n{state} {order} "
+                                    "Copy native status/identity fields into each stage summary, and record its node_root, "
+                                    "artifact_ref and sha256 (the hash of the native file); "
+                                    "collect the closing task-summary per the package contract.", task_id,
+                                    _positive(deadline - time.monotonic(), "remaining baseline budget")))
+            result = collect()
+        expected_service, summary, metrics, evidence = result
+        if deploy_site is not None:
             session = {"id": expected_service["service_id"], "deployment": None}
-        else:
-            expected_service = request["evaluation"]["service"]
-        metrics = _normalize(read(report_path), mode, task_id, evidence_roots, expected_service,
-                             request["evaluation"]["params"], retain=deploy_site is not None)
-        # 服务身份贯穿 perf → gpqa → 后续轮次：验账后再核一次没变。AISBench 起的
-        # 服身份在 service.json，旧形态在租约/PID 文件——两条读法都走 _current_session。
         if _current_session(deps, resolved, root, task_id, deploy_site) != session:
             raise ValueError("Original service changed during baseline evaluation")
-        report = read(report_path)
-        raw_refs = _report_refs(report, mode)
+        atomic_write_json(summary_path, summary)
         refs = [p.relative_to(root).as_posix() for p in
-                (top, envelope, report_path, *map(Path, inputs.values()),
-                 *(_evidence(evidence_roots, ref) for ref in raw_refs))]
+                (top, control_path, summary_path, *inputs, *evidence)]
         metrics.update(service_session=session, baseline_protocol=PROTOCOL, evidence_refs=refs)
         atomic_write_json(root / rel, metrics)
         return succeeded(metrics=metrics, artifacts=[artifact(rel, "aisbench_baseline"),
                                                       *(artifact(ref, "aisbench_evidence") for ref in refs)])
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError, StopIteration, AttributeError) as exc:
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, StopIteration, AttributeError,
+            subprocess.SubprocessError) as exc:
         return failed(f"AISBench 基线 {mode} 未通过：{exc}。请核对派单和原生证据后恢复；不兼容时更换测试环境",
                       ERROR_CONTRACT,
                       metrics={"human_required": "aisbench_baseline_rejected"})

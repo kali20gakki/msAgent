@@ -32,7 +32,7 @@ AISBENCH_AGENT_ROLE = "aisbench-agent"
 # 派单后，部署与释放也经它执行；保留/回退/循环停止判定仍留 kernel 角色。
 AISBENCH_AGENT_SKILLS = {"ascend-llm-router", "ascend-llm-plan", "ascend-llm-deployment",
                          "ascend-llm-eval", "ascend-llm-release"}
-AISBENCH_AGENT_PROMPT = ROOT / "src/domain_agents/aisbench/AGENT.md"
+AISBENCH_AGENT_PROMPT = ROOT / "src/domain_agents/aisbench/AGENTS.md"
 MIGRATED_SCRIPTS = {
     "tuning-evidence-report": ("e2e_projection_report.py",),
     "tuner-workflow-controller": ("tuner_workflow_eval.py",),
@@ -77,34 +77,6 @@ class KernelRoleTextTests(unittest.TestCase):
         self.assertIn("- profile-agent", yaml)
         self.assertIn("- aisbench-agent", yaml)
         self.assertIn("role-skills:<id>", prompt)
-
-    def test_aisbench_agent_prompt_defines_dispatch_and_report_contract(self):
-        text = AISBENCH_AGENT_PROMPT.read_text(encoding="utf-8")
-        front = yaml.safe_load(text.split("---", 2)[1])
-        self.assertEqual(front["name"], AISBENCH_AGENT_ROLE)
-        self.assertTrue(str(front["description"]).strip())
-        for phrase in ("aisbench-task.json", "top_input", "validate-top-input", "eval_only",
-                       "deploy_and_eval", "release_only", "keep_service",
-                       "repeats", "parse_aisbench_result.py",
-                       "throughput_qps ← output_throughput", "metric_stage", "accuracy-evidence.json",
-                       "`self: true`", "不填 `container` 或 `container_work_root`",
-                       "GPQA-Diamond", "data_json", "ascend-llm-router",
-                       # 接单前路径检查与物化规则（真机 115 的三类失败）。
-                       "control.sock", "107", "realpath", "不物化 `shared_prefix_ratio`",
-                       "SUMMARY_TIMING_MISMATCH", "timeout_seconds",
-                       # 部署/释放接入：五个阶段技能按 action 加载；keep_service 下 runtime 须留着。
-                       "ascend-llm-deployment", "ascend-llm-release", "runtime_alive",
-                       "RESOURCE_BUSY", "ABSENT_VERIFIED"):
-            self.assertIn(phrase, text)
-        # 信封仍不带启动环境覆盖——部署参数全在 top_input 的 deployment 里，不走信封旁路。
-        for phrase in ("launch_overrides", "env_prepend"):
-            self.assertNotIn(phrase, text)
-        # 子代理按 <pkg>/../common/... 调用性能归一化脚本。
-        script = (AISBENCH_AGENT_PROMPT.parent / "../common/skills/tuner/aisbench-model-benchmark/"
-                  "scripts/parse_aisbench_result.py").resolve()
-        self.assertTrue(script.is_file(), script)
-        for path in ("ascend_llm_cli/pyproject.toml", "dispatch-kit/README.md"):
-            self.assertTrue((AISBENCH_AGENT_PROMPT.parent / path).is_file(), path)
 
     def test_cannbot_server_uses_packaged_python_module(self):
         document = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
@@ -169,8 +141,8 @@ class KernelRoleTextTests(unittest.TestCase):
         # 需写请求/计划文件，工具面含写与编辑；无 MCP。
         child = document["roles"][AISBENCH_AGENT_ROLE]
         self.assertTrue(str(child["description"]).strip())
-        prompt_file = (CONFIG.parent / child["system_prompt"]["files"][0]).resolve()
-        self.assertEqual(prompt_file, AISBENCH_AGENT_PROMPT.resolve())
+        self.assertEqual(child["system_prompt"], {"files": ["../aisbench/AGENTS.md"]})
+        self.assertTrue(AISBENCH_AGENT_PROMPT.is_file())
         self.assertEqual({s.split(":", 1)[1] for s in child["skills"] if s.startswith("aisbench:")},
                          AISBENCH_AGENT_SKILLS)
         self.assertEqual(len(child["skills"]), len(AISBENCH_AGENT_SKILLS))

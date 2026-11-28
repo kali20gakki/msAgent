@@ -22,7 +22,7 @@ def _cli(config, deadline, *args):
     if remaining <= 0:
         raise ValueError('AISBench release timed out')
     result = subprocess.run(['deploy-eval-v2', '--config', str(config), *args],
-                            capture_output=True, text=True, timeout=remaining, check=False)
+                            capture_output=True, encoding='utf-8', timeout=remaining, check=False)
     try:
         reply = json.loads(result.stdout)
     except ValueError:
@@ -34,7 +34,7 @@ def _cli(config, deadline, *args):
     return reply
 
 
-def stop(runtime: Path, service: dict, timeout_sec: float) -> bool:
+def stop(runtime: Path, service: dict, timeout_sec: float, *, config: Path | None = None) -> bool:
     """Use the public CLI and keep receipts; never fall back to a local kill for PD."""
     task = runtime.name
     state = runtime / 'tuner-release.json'
@@ -44,11 +44,17 @@ def stop(runtime: Path, service: dict, timeout_sec: float) -> bool:
         if receipt.get('service_id') == service['service_id'] and receipt.get('task_state') == 'RELEASED':
             return False
     deadline = time.monotonic() + timeout_sec
-    config = runtime / 'tuner-release-control.json'
-    # The runtime was published to this exact local self task. No agent output
-    # or remote path is needed to discover its control address.
-    atomic_write_json(config, {'tasks': {task: {'host': 'local', 'self': True, 'root': str(runtime),
-                                               'allowed_root': str(runtime.parent), 'python': sys.executable}}})
+    if config is None:
+        # Compatibility for callers which have no persisted control binding.
+        config = runtime / 'tuner-release-control.json'
+        atomic_write_json(config, {'tasks': {task: {'host': 'local', 'self': True, 'root': str(runtime),
+                                                   'allowed_root': str(runtime.parent), 'python': sys.executable}}})
+    else:
+        binding = _read(config)['tasks'][task]
+        if (binding.get('self') is not True or Path(binding['root']) != runtime
+                or binding.get('task_root') != str(config.parent)
+                or service.get('task_id') != task):
+            raise ValueError('AISBench release config does not own the baseline task')
 
     def status():
         result = _cli(config, deadline, 'get-status', '--task-ref', task)

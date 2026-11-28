@@ -23,7 +23,7 @@ from tuner.executors import aisbench_deploy as deploy
 SITE = {
     "container_id": "a" * 64, "ip": "192.168.1.10", "interface": "eth0",
     "python": "/usr/bin/python3", "work_root": "/tmp/de-eval", "guard_root": "/tmp/de-eval-guard",
-    "machine_id": "0" * 32, "deliverables_dir": "/tmp/de-eval/delivery",
+    "machine_id": "0" * 32, "deliverables_dir": "/tmp/de-eval-delivery",
 }
 RESOLVED = {
     "model_path": "/models/Qwen--Qwen3.5-35B-A3B/snapshots/master",
@@ -35,6 +35,8 @@ RESOLVED = {
 EVALUATION = {
     "tester": {"host": "local", "work_root": "/tmp/de-eval", "python": "/usr/bin/python3",
                "aisbench": "/venv/bin/ais_bench", "model_path": RESOLVED["model_path"],
+               "machine_id": SITE["machine_id"], "container": {"id": SITE["container_id"]},
+               "container_work_root": SITE["work_root"],
                "datasets": {"synthetic": {"type": "aisbench_synthetic"}}},
     "params": {"concurrency": 4},
 }
@@ -195,7 +197,7 @@ def test_compiled_argv_is_flag_equivalent_to_legacy_serve_command():
     """AISBench 编译出的 argv 与旧 build_serve_command 逐 flag 等价（唯一差异 --host）。
 
     起服换了实现，起出来的服务不能变——这是基线可比性的底线。``--host`` 由
-    ``127.0.0.1`` 变成容器 IP 是 AISBench preserve_reference 的硬约束（它要绑
+    ``127.0.0.1`` 变成所有接口 是 AISBench preserve_reference 的硬约束（它要绑
     HCCL/socket 地址），评测客户端随之连容器 IP；此差异已知且已记入模块头。
     """
     command = _compile(_request())
@@ -206,7 +208,7 @@ def test_compiled_argv_is_flag_equivalent_to_legacy_serve_command():
     assert set(legacy) == set(native), f"旗标集不一致：{set(legacy) ^ set(native)}"
     differing = {k for k in legacy if str(legacy[k]) != str(native[k])}
     assert differing == {"host"}, f"除 --host 外不该有差异，实际：{differing}"
-    assert legacy["host"] == "127.0.0.1" and native["host"] == SITE["ip"]
+    assert legacy["host"] == "127.0.0.1" and native["host"] == "0.0.0.0"
     # 设备可见性走 env、不走 --device-ids（preserve_reference 下的等价形态）
     assert command["env"]["ASCEND_RT_VISIBLE_DEVICES"] == RESOLVED["npu_devices"]
     assert "device-ids" not in native
@@ -221,5 +223,35 @@ def test_to_plan_derives_tp_from_devices_and_hccl_port_consistently():
     assert instance["launch"]["args"]["tensor-parallel-size"] == 2
     assert instance["launch"]["env"]["HCCL_IF_BASE_PORT"] == str(deploy.DEFAULT_HCCL_BASE_PORT)
     assert bindings["nodes"]["control"]["deployments"]["bd"]["ports"]["main"]["hccl"] == deploy.DEFAULT_HCCL_BASE_PORT
+
+
+def test_single_baseline_passes_native_freeze_and_readiness(tmp_path, monkeypatch):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import compiler, publication, readiness
+    from tuner.executors.aisbench_baseline import _deployment_inputs
+
+    order = _request()
+    order["evaluation"] = {**EVALUATION, "params": {
+        "steady_state": True, "formal_requests": 40, "concurrency": 4,
+        "input_tokens": 128, "output_tokens": 32, "num_warmups": 1, "timeout_seconds": 120,
+    }}
+    plan, bindings = _deployment_inputs(order, SITE, None)
+    archive = tmp_path / "runtime.zip"
+    runtime_digest = publication.build_archive(Path(publication.__file__).parent, archive)["runtime_sha256"]
+    review = {"schema_version": "1.0", "status": "APPROVED", "evidence_refs": ["offline-test"],
+              "inputs": compiler.review_inputs(plan, bindings, runtime_digest), "unresolved": []}
+    frozen = tmp_path / "frozen"
+    digest = compiler.freeze_inputs(frozen, plan, bindings, review, runtime_digest)["sha256"]
+    node = order["nodes"]["control"]
+    config = {"tasks": {"bd": {"host": node["host"], "self": True, "root": node["allowed_root"] + "/bd",
+                               "allowed_root": node["allowed_root"], "task_root": str(tmp_path / "delivery/bd"),
+                               "python": node["python"]}}}
+    monkeypatch.setattr(readiness, "control_is_posix", lambda: True)
+    monkeypatch.setattr(readiness, "local_machine_id", lambda: SITE["machine_id"])
+    monkeypatch.setattr(readiness, "read_local_chip_logic_map", lambda: None)
+    result = readiness.check_ready({"task_ref": "bd", "runtime_archive": str(archive),
+                                    "input_directory": str(frozen), "runtime_sha256": runtime_digest,
+                                    "bundle_sha256": digest}, config)
+    assert result["readiness"]["blockers"] == []
+    assert result["readiness"]["publication_targets"] == 1
     assert plan["execution"]["enable_cache_reset_api"] is False
     assert plan["policy"]["on_idle"] == "keep_service"

@@ -8,7 +8,7 @@
   派单「起服 + 评测」（AISBench ``deploy_and_eval``，见
   :mod:`tuner.executors.aisbench_baseline`）；BASELINE 规划器也不再派本动作。
   保留单机分支只为旧 run resume 时任务账里已有 ``service.start`` 行能对账。
-- ``service.stop`` 终止服务（多目标走 registry；AISBench 起的按进程标记收队；
+- ``service.stop`` 终止服务（多目标走 registry；AISBench 起的由原任务释放；
   旧单机按 PID 文件）。
 
 服务启停属不可自动回收的副作用，故这两个动作只能由协调器派发，不接受提案。
@@ -78,11 +78,14 @@ def stop(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     """
     params: dict[str, Any] = context.task.params
     manager = deps.service_manager()
+    from tuner.resources.service import ServiceManager
+
+    aisbench_owned = isinstance(manager, ServiceManager) and manager.deployed_service() is not None
     try:
         acted = manager.stop(timeout_sec=float(params.get("timeout_sec", 30.0)))
     except (OSError, ValueError) as exc:
         return failed(f"服务未全部确认停止：{exc}", ERROR_ENVIRONMENT)
-    if manager.is_running():
+    if not aisbench_owned and manager.is_running():
         return failed("服务在强制终止后仍存活", ERROR_ENVIRONMENT)
     return succeeded(metrics={"stopped": acted})
 

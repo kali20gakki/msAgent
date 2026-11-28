@@ -10,7 +10,7 @@
 
 ## 操作技能与资源归属
 
-共享操作技能位于 `src/domain_agents/common/skills/tuner/`，profile-agent 与 aisbench-agent（`src/domain_agents/aisbench/AGENT.md` + 其 router/plan/eval 三个阶段技能）位于独立模块。SDK 将技能目录复制到调用插件，脚本从当前插件定位，不假定源码仓存在于运行机。
+共享操作技能位于 `src/domain_agents/common/skills/tuner/`，profile-agent 与 aisbench-agent（SDK 直接加载 `src/domain_agents/aisbench/AGENTS.md` 作为提示词，并加载其 router/plan/deployment/eval/release 五个阶段技能）位于独立模块。SDK 将技能目录复制到调用插件，脚本从当前插件定位，不假定源码仓存在于运行机。
 
 | 技能或模块 | 职责 |
 |---|---|

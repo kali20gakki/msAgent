@@ -57,9 +57,16 @@ def pd_recipe(monkeypatch):
 
 def _add_perf(order):
     order['task']['eval_mode'] = 'perf'
-    order['evaluation'] = {'tester': {'host': 'local', 'work_root': '/srv/work', 'python': '/venv/bin/python',
+    control = order['nodes'][order['task']['control_node']]
+    order['evaluation'] = {'tester': {'host': control['host'], 'work_root': control['allowed_root'],
+                                     'python': control['python'], 'machine_id': control['machine_id'],
+                                     'container': {'id': control['container']['id']},
+                                     'container_work_root': control['container_work_root'],
                                      'aisbench': '/venv/bin/ais_bench', 'model_path': '/models/model',
-                                     'datasets': {'synthetic': {'type': 'aisbench_synthetic'}}}}
+                                     'datasets': {'synthetic': {'type': 'aisbench_synthetic'}}},
+                           'params': {'concurrency': 1, 'input_tokens': 32, 'output_tokens': 16,
+                                      'steady_state': False, 'formal_requests': 20, 'num_warmups': 1,
+                                      'timeout_seconds': 120}}
 
 
 def test_dual_host_pd_passes_native_validation_and_preserves_launch(pd_recipe):
@@ -75,12 +82,26 @@ def test_dual_host_pd_passes_native_validation_and_preserves_launch(pd_recipe):
     assert compiled['groups']['decode/model']['npu_ids'] == [5]
     command = compiled['groups']['decode/model']['commands'][0]
     argv = command['argv']
-    assert argv[argv.index('--host') + 1] == '192.0.2.11'
+    assert argv[argv.index('--host') + 1] == '0.0.0.0'
     original = resolved['deployment']['services'][1]['argv']
     assert json.loads(argv[argv.index('--kv-transfer-config') + 1]) == json.loads(original[-1])
     assert command['env']['PYTHONPATH'] == '/work/source tree'
     assert command['bootstrap'] == "cd '/work/source tree'"
     assert plan['policy']['idle_timeout_seconds'] == resolved['deployment']['lease_seconds']
+
+
+def test_pd_preserves_physical_claims_when_container_renumbers_devices(pd_recipe):
+    resolved, site = pd_recipe
+    resolved['deployment']['nodes'][1]['runtime_device_ids'] = [0]
+    order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
+    _add_perf(order)
+    assert aisbench_deploy.validate(order)['valid']
+    compiled = compile_bound_deployment(plan, bindings)
+    for node, physical in (('prefill', 4), ('decode', 5)):
+        assert order['nodes'][node]['container']['device_id_map'] == {str(physical): 0}
+        group = compiled['groups'][f'{node}/model']
+        assert group['npu_ids'] == [physical]
+        assert group['commands'][0]['env']['ASCEND_RT_VISIBLE_DEVICES'] == '0'
 
 
 @pytest.mark.parametrize('mutation, message', [
@@ -96,7 +117,7 @@ def test_rejects_pd_recipes_it_cannot_preserve(pd_recipe, mutation, message):
     elif mutation == 'route':
         resolved['deployment']['services'][2]['argv'][-3] = '192.0.2.99'
     elif mutation == 'remap':
-        resolved['deployment']['nodes'][1]['runtime_device_ids'] = [0]
+        resolved['deployment']['nodes'][1]['runtime_device_ids'] = [2]
     else:
         resolved['deployment']['nodes'][1]['ports'].remove(8301)
     with pytest.raises(ValueError) as error:
@@ -111,7 +132,6 @@ def test_baseline_dispatches_pd_and_gpqa_uses_registered_endpoint(tmp_path, pd_r
     monkeypatch.setattr(baseline, '_site', lambda *_: site)
     real_request = baseline._request
     (tmp_path / 'delivery').mkdir()
-    perf = {'case_id': 'perf'}
     registered = {'ownership': 'owned', 'service_id': 'deployed-1', 'endpoint': 'http://192.0.2.10:8200',
                   'model': 'model', 'health_path': '/health'}
     task_id = pd_task_id(tmp_path)
@@ -121,26 +141,29 @@ def test_baseline_dispatches_pd_and_gpqa_uses_registered_endpoint(tmp_path, pd_r
         if kwargs['pd_order']:
             order, *_ = kwargs['pd_order']
             _add_perf(order)
-            order['evaluation']['params'] = {}
             order['deliverables']['local_dir'] = str(tmp_path / 'delivery')
             order['nodes']['prefill']['allowed_root'] = str(tmp_path / 'a')
             return order
         return real_request(root, mode, resolved, session, **kwargs)
 
     async def dispatch(_config, _root, folder, prompt, task, _timeout):
-        assert task == task_id and 'deployment_inputs' in prompt and 'Deploy the model' in prompt
-        envelope = baseline.read(folder / 'aisbench-task.json')
-        order = baseline.read(Path(envelope['top_input']))
+        assert task == task_id and 'deploy-plan.json' in prompt and 'deploy-bindings.json' in prompt
+        order = baseline.read(folder / 'top_input.json')
         assert order['task']['action'] == 'deploy_and_eval' and 'service' not in order['evaluation']
-        assert baseline.read(Path(envelope['deployment_inputs']['plan']))['deployment']['topology'] == 'pd'
+        assert baseline.read(folder / 'deploy-plan.json')['deployment']['topology'] == 'pd'
+        assert not (folder / 'aisbench-task.json').exists()
         atomic_write_json(runtime / 'service.json', registered)
-        atomic_write_json(Path(envelope['output']['report']), {'perf': [perf]})
 
     monkeypatch.setattr(baseline, '_request', request)
     monkeypatch.setattr(baseline, '_run_role', dispatch)
-    monkeypatch.setattr(baseline, '_normalize', lambda _report, _mode, _task, _roots, expected, _params, *, retain: (
-        {'throughput_median': 20} if retain and expected['service_id'] == 'deployed-1' else pytest.fail('wrong service')))
-    monkeypatch.setattr(baseline, '_report_refs', lambda *_: [])
+    def collect(config, _deadline, _delivery, actual, _node, mode, task, expected, _params, *, retain):
+        assert task == task_id and actual == runtime and mode == 'perf' and retain
+        assert expected['service_id'] == 'deployed-1'
+        control = baseline.read(config)['tasks'][task]
+        assert control['nodes']['decode']['container']['id'] == 'b' * 64
+        return {'schema_version': 'task-summary/1'}, {'throughput_median': 20}, []
+
+    monkeypatch.setattr(baseline.aisbench_baseline_result, 'collect', collect)
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import top_input
 
     # The contract requires Linux paths; feed the unmodified native validator the POSIX equivalent.
@@ -217,14 +240,7 @@ def test_pd_owned_perf_passes_native_freeze_and_readiness(pd_recipe, tmp_path, m
     resolved, site = pd_recipe
     order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
     _add_perf(order)
-    control = order['nodes'][order['task']['control_node']]
-    tester = {**order['evaluation']['tester'], 'machine_id': site['machine_id'],
-              'container': {'id': site['container_id']}, 'container_work_root': control['container_work_root']}
-    plan['evaluation'] = {'test_binding': 'local', 'cases': [
-        {'case_id': 'perf', 'concurrency': 1, 'input_tokens': 32, 'output_tokens': 16,
-         'steady_state': False, 'formal_requests': 20, 'num_warmups': 1, 'dataset_id': 'synthetic',
-         'timeout_seconds': 120, 'reset_cache': False}]}
-    bindings['testers'] = {'local': tester}
+    plan, bindings = baseline._deployment_inputs(order, site, (order, plan, bindings))
     archive = tmp_path / 'runtime.zip'
     runtime_digest = publication.build_archive(Path(publication.__file__).parent, archive)['runtime_sha256']
     review = {'schema_version': '1.0', 'status': 'APPROVED', 'evidence_refs': ['offline-test'],
@@ -232,11 +248,13 @@ def test_pd_owned_perf_passes_native_freeze_and_readiness(pd_recipe, tmp_path, m
     folder = tmp_path / 'frozen'
     digest = compiler.freeze_inputs(folder, plan, bindings, review, runtime_digest)['sha256']
     targets = {key: {'host': node['host'], 'root': node['allowed_root'] + '/bd',
-                     'allowed_root': node['allowed_root'], 'python': node['python']}
+                     'allowed_root': node['allowed_root'], 'python': node['python'], 'container': node['container']}
                for key, node in order['nodes'].items()}
-    config = {'tasks': {'bd': {**targets['prefill'], 'self': True, 'nodes': {'decode': targets['decode']}}}}
+    config = {'tasks': {'bd': {**targets['prefill'], 'self': True, 'task_root': str(tmp_path / 'delivery/bd'),
+                               'nodes': {'decode': targets['decode']}}}}
     monkeypatch.setattr(readiness, 'control_is_posix', lambda: True)
     monkeypatch.setattr(readiness, 'local_machine_id', lambda: site['machine_id'])
+    monkeypatch.setattr(readiness, 'read_local_chip_logic_map', lambda: {4: 0})
     result = readiness.check_ready({'task_ref': 'bd', 'runtime_archive': str(archive), 'input_directory': str(folder),
                                     'runtime_sha256': runtime_digest, 'bundle_sha256': digest}, config)
     assert result['readiness']['blockers'] == []
