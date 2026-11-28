@@ -224,6 +224,17 @@ class FakeService:
             pid_path=Path("serve.pid"),
         )
 
+    def start_resolved(self, resolved, *, reuse_running=True, health_timeout_sec=900, cwd=None):
+        if self.running and reuse_running:
+            return {"pid": self.read_pid(), "port": resolved["port"], "reused": True}
+        if self.running:
+            self.stop()
+        handle = self.start(resolved["serve_command"], port=resolved["port"],
+                            env=resolved.get("env"), cwd=cwd)
+        if not self.wait_healthy(resolved["port"], timeout_sec=health_timeout_sec):
+            raise ValueError("service readiness timed out")
+        return {"pid": handle.pid, "pgid": handle.pgid, "port": resolved["port"], "reused": False}
+
     def wait_healthy(self, port, *, timeout_sec=0.0) -> bool:
         if not self.healthy:
             self.running = False

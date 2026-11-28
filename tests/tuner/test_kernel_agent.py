@@ -165,12 +165,11 @@ def test_planner_spawns_then_collects_then_stops_once_delivered(
         assert [t.kind for t in tasks] == ["domain.spawn"]
         assert tasks[0].params["slot"] == pm.KERNEL_SLOT_KEY
         assert tasks[0].params["brief"]["domain"] == "kernel"
-        # 租约单源＝brief 的 deadline_wall_clock_s＋flush 让位（agent 自停
-        # 预算同源，不与注册件缺省错位）
-        from tuner.executors.domain import FLUSH_GRACE_S
-
-        deadline = tasks[0].params["brief"]["process"]["deadline_wall_clock_s"]
-        assert tasks[0].params["lease_window_s"] == deadline + FLUSH_GRACE_S
+        # 不设租约上限（11-26）：lease 与 brief 的 deadline 同为 None，
+        # 不再有「deadline＋flush 让位」的租约换算
+        assert tasks[0].params["lease_window_s"] is None
+        assert tasks[0].params["brief"]["process"]["deadline_wall_clock_s"] is None
+        assert tasks[0].params["brief"]["resource_grant"]["lease_window_s"] is None
 
         # 落一行发车成功——第二拍该派 domain.collect
         _seed_kernel_task(coordinator, "domain.spawn", 1, "succeeded")

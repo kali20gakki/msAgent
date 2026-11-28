@@ -120,11 +120,11 @@ def test_wrong_optix_interpreter_is_rejected(tmp_path, monkeypatch):
         pd_round.run_round(brief, run_dir, 1)
 
 
-def test_expired_lease_rejects_before_launch(tmp_path, monkeypatch):
-    brief, run_dir = setup_round(tmp_path, monkeypatch, "")
-    monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", str(time.time() - 1))
-    with pytest.raises(ValueError, match="search deadline reached"):
-        pd_round.run_round(brief, run_dir, 1)
+def test_legacy_expired_lease_does_not_reject_launch(tmp_path, monkeypatch):
+    script = "def execute_round(root, number, attempt, purpose, prepare_only, runner): return 'prepared'\n"
+    brief, run_dir = setup_round(tmp_path, monkeypatch, script)
+    monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", str(time.time() - 100))
+    assert pd_round.run_round(brief, run_dir, 1, prepare_only=True) == "prepared"
 
 
 def test_benchmark_config_rejects_changed_workload(tmp_path):
@@ -166,7 +166,9 @@ def test_inflight_round_can_finish_after_deadline(tmp_path, monkeypatch):
     monkeypatch.setattr(pd_round, "validate_slo_document", lambda *args: None)
     clock = [100.0]
     monkeypatch.setattr(pd_round.time, "time", lambda: clock[0])
-    monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", "1000")
+    value = json.loads(brief.read_text(encoding="utf-8"))
+    value["process"]["budget_control"] = {"deadline_epoch": 1000}
+    brief.write_text(json.dumps(value), encoding="utf-8")
 
     def run(*args, **kwargs):
         # The in-flight round may outlive the deadline; only the next start is refused.
@@ -188,7 +190,9 @@ def test_expired_deadline_blocks_new_round(tmp_path, monkeypatch):
     monkeypatch.setattr(pd_round, "prepare_benchmark", lambda _: {})
     monkeypatch.setattr(pd_round, "validate_benchmark_config", lambda *args, **kwargs: None)
     monkeypatch.setattr(pd_round, "validate_slo_document", lambda *args: None)
-    monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", str(time.time() - 1))
+    value = json.loads(brief.read_text(encoding="utf-8"))
+    value["process"]["budget_control"] = {"deadline_epoch": time.time() - 1}
+    brief.write_text(json.dumps(value), encoding="utf-8")
     with pytest.raises(ValueError, match="deadline"):
         pd_round.run_round(brief, run_dir, 1)
 
@@ -205,5 +209,7 @@ def test_verification_allowed_after_search_deadline(tmp_path, monkeypatch, purpo
     monkeypatch.setattr(pd_round, "validate_benchmark_config", lambda *args, **kwargs: None)
     monkeypatch.setattr(pd_round, "validate_slo_document", lambda *args: None)
     monkeypatch.setattr(pd_round.subprocess, "run", lambda *args, **kwargs: None)
-    monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", str(time.time() - 1))
+    value = json.loads(brief.read_text(encoding="utf-8"))
+    value["process"]["budget_control"] = {"deadline_epoch": time.time() - 1}
+    brief.write_text(json.dumps(value), encoding="utf-8")
     assert pd_round.run_round(brief, run_dir, 1, purpose=purpose) == "finished"

@@ -320,12 +320,26 @@ class ModelLoopTests(unittest.TestCase):
             validate_model_stop(self.context, self.output())
 
     def test_budget_receipt_remains_valid_after_cleanup_crosses_deadline(self):
+        state = self.context.start()
+        self.context.brief["process"]["budget_control"] = {
+            "version": 2, "plan_id": "plan", "allocation_id": "kernel",
+            "max_rounds": 3, "max_s": 3600, "started_epoch": state["started_epoch"],
+            "deadline_epoch": state["started_epoch"] + 3600}
+        # Freeze the changed explicit business budget before opening its session.
+        (self.context.workspace / ".kernel-local-session.json").unlink()
         self.context.start()
-        with patch("domain_agents.kernel.context.time.time", return_value=self.context.start()["started_epoch"] + 3601):
+        self.context.brief["process"]["round_budget"] = {
+            "plan_id": "plan", "plan_sha256": "a" * 64, "allocation_id": "kernel",
+            "unit": "kernel_operator_e2e/v1",
+            "assigned_rounds": 3, "attempt_limit": 6}
+        (self.context.workspace / ".kernel-local-session.json").unlink()
+        from domain_agents.kernel.checkpoints import begin_attempt
+        begin_attempt(self.context, resume=False)
+        with patch("domain_agents.kernel.context.time.time", return_value=state["started_epoch"] + 3601):
             self.assertEqual(evaluate_model_loop(self.context)["stop_reason"], "budget")
             validate_model_stop(self.context, self.output())
-            with self.assertRaisesRegex(ContractError, "expired"):
-                self.context.remaining()
+            self.assertLess(self.context.remaining(allow_expired=True), 0)
+            self.assertEqual(self.context.remaining(), 120)
 
     def test_changed_evidence_or_history_or_decision_invalidates_stop(self):
         self.ledger["candidates"] = [self.trial("H1")]
@@ -397,7 +411,8 @@ class ModelLoopTests(unittest.TestCase):
                 if len(calls) == 2:
                     owner.assertEqual(kwargs["resume"], "native-session")
                     owner.assertEqual(kwargs["max_turns"], 7)
-                    owner.assertLessEqual(kwargs["timeout_sec"], calls[0]["timeout_sec"])
+                    owner.assertIsNone(kwargs["timeout_sec"])
+                    owner.assertIsNone(calls[0]["timeout_sec"])
                     owner.ledger["candidates"][1] = owner.trial("H2")
                 owner.record()
                 owner.save()

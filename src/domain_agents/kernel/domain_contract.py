@@ -81,6 +81,13 @@ def _int(value, path: str, low: int = 0) -> None:
         _fail(path, f"expected integer >= {low} (not bool)")
 
 
+def _optional_int(value, path: str, low: int = 0) -> None:
+    """``None``＝显式「不设上限」（租约/墙钟），其余照整数门校验。"""
+    if value is None:
+        return
+    _int(value, path, low)
+
+
 def _num(value, path: str, low=None) -> None:
     if type(value) not in (int, float):
         _fail(path, "expected finite number (not bool)")
@@ -251,20 +258,20 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
     _optional_strings(protocol, "note", "measurement_protocol")
     grant = data["resource_grant"]
     if grant is not None:
-        _object(grant, "nodes service_ports lease_window_s ownership release_terms self_test", path="resource_grant")
+        _object(grant, "nodes service_ports ownership release_terms self_test", "lease_window_s", path="resource_grant")
         _nodes(grant["nodes"], "resource_grant.nodes")
         _map(grant["service_ports"], "resource_grant.service_ports", nonempty=True)
         for host, ports in grant["service_ports"].items():
             _str(host, "resource_grant.service_ports host")
             for i, port in enumerate(_list(ports, f"resource_grant.service_ports.{host}", nonempty=True)):
                 _int(port, f"resource_grant.service_ports.{host}[{i}]")
-        _int(grant["lease_window_s"], "resource_grant.lease_window_s", 1)
+        _optional_int(grant.get("lease_window_s"), "resource_grant.lease_window_s", 1)
         _optional_strings(grant, "ownership release_terms self_test", "resource_grant")
     shared = _object(data["shared_evidence"], "prior_artifacts", path="shared_evidence")
     _strings(shared["prior_artifacts"], "shared_evidence.prior_artifacts")
     process = _object(data["process"],
-                      "workspace_dir result_path read_only_paths deadline_wall_clock_s budget time_budget",
-                      "scratch_dir evidence_dir prior_state round_budget budget_control", path="process")
+                      "workspace_dir result_path read_only_paths budget time_budget",
+                      "scratch_dir evidence_dir prior_state round_budget budget_control deadline_wall_clock_s", path="process")
     if "budget_control" in process:
         from domain_agents.common.budget import validate_control
         try:
@@ -291,7 +298,7 @@ def validate_brief(data: dict, *, expected_domain='kernel') -> None:
     _optional_strings(process, "workspace_dir result_path scratch_dir evidence_dir", "process")
     _optional_strings(process, "prior_state", "process", nullable=True)
     _strings(process["read_only_paths"], "process.read_only_paths")
-    _int(process["deadline_wall_clock_s"], "process.deadline_wall_clock_s", 1)
+    _optional_int(process.get("deadline_wall_clock_s"), "process.deadline_wall_clock_s", 1)
     budget = _object(process["budget"], "max_turns", path="process.budget")
     _int(budget["max_turns"], "process.budget.max_turns", 1)
     # v1.4 time_budget: run-level clock account; null = no wall-clock budget.

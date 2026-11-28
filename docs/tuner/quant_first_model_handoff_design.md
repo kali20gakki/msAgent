@@ -157,6 +157,31 @@ quant 交付（result.json 的恰一支 config_snapshot）
 
 ## 4. R2 详细设计
 
+### 当前执行接口（2026-11-28 修订）
+
+模型选择发生在任务规划时。`tuner.execution.freeze_recipe` 用纯函数
+`domain_agents.common.model_service.inputs.bind_model` 生成阶段配置，写入
+`state/execution/<配置指纹>.json`；原始 `baseline/resolved.json` 保留。
+后续 brief 的 `launch.recipe_ref` 与 `effective_config.launch_recipe` 都指向该阶段配置，
+`launch.argv/env` 和模型身份由同一输入生成。
+
+编排层通过 `ServiceManager.start_resolved(resolved)`，kernel 通过共享模型服务 CLI
+消费显式配置，两者使用同一 `from_resolved → DeploymentManager` 生命周期。
+执行器和 CLI 不查找 `delivered-model.json`，也不硬编码 `--quantization ascend`。
+量化加载方式取交付元数据，支持 `--model PATH`、`--model=PATH` 和 `vllm serve PATH`；
+tokenizer 独立保留，可由 `model.tokenizer_path` 或 `model.nodes[node_id].tokenizer_path`
+显式指定。多节点挂载不同时，用 `model.nodes[node_id].model_path` 指定各节点权重。
+PD 只调整模型服务，router 配方保留；无法识别模型参数时拒绝猜测，应提供完整部署配方。
+
+编排层基准任务与 kernel 的 AISBench 脚本共用 `benchmark_inputs` 解析端点、tokenizer
+和测试负载；kernel 脚本通过 `--brief ... --run-root ...` 消费阶段配置。
+多服务图与 brief 不一致、命令行测试参数与冻结配置冲突时拒绝执行。
+服务参数变化时停止旧实例再启动；参数一致且全图健康时允许复用。
+
+域租约与服务 supervisor 的执行时限已取消：旧 lease 字段仅兼容读取，不驱动截断；
+新记录写 `null`，旧域超时环境变量不再注入或消费。显式业务预算仍用于下一轮准入和
+协作收尾；启动就绪、RPC、清理等单次操作保留超时。量化内部起服与评测流程保持原状。
+
 ### 4.1 交付现状
 
 quant 的 `result.json` 交付恰一支 `config_snapshot`（`src/domain_agents/quant/mapping.py:454-486`）：

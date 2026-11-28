@@ -88,24 +88,13 @@ def run_round(brief_path, run_dir, number, attempt=1, purpose="search", prepare_
     optix_python = os.environ.get("OPTIX_PYTHON")
     if optix_python and not os.path.samefile(sys.executable, optix_python):
         raise ValueError("PD round must run with OPTIX_PYTHON")
-    try:
-        deadline = float(os.environ["TUNER_OPTIX_DEADLINE_EPOCH"])
-    except (KeyError, ValueError) as exc:
-        raise ValueError("absolute Tuner lease deadline is required") from exc
-    if not math.isfinite(deadline):
-        raise ValueError("invalid Tuner lease deadline")
-
-    def remaining():
-        seconds = deadline - time.time()
-        if seconds <= 0 and purpose in {"search", "bootstrap"}:
-            raise ValueError("Tuner search deadline reached; do not start another round")
-        return seconds
-
-    remaining()
     brief_path = Path(brief_path).resolve()
     brief = json.loads(brief_path.read_text(encoding="utf-8"))
     if validate_domain_brief(brief, path="brief") or brief.get("domain") != "hyperparam":
         raise ValueError("invalid hyperparam brief")
+    deadline = ((brief.get("process") or {}).get("budget_control") or {}).get("deadline_epoch")
+    if deadline is not None and purpose in {"search", "bootstrap"} and time.time() >= deadline:
+        raise ValueError("Tuner search deadline reached; do not start another round")
     workspace = Path(brief["process"]["workspace_dir"]).resolve()
     run_dir = Path(run_dir).resolve()
     if brief_path.parent != workspace or not run_dir.is_relative_to(workspace):
@@ -140,7 +129,6 @@ def run_round(brief_path, run_dir, number, attempt=1, purpose="search", prepare_
     invoked = []
 
     def runner(argv, **kwargs):
-        remaining()
         args = list(argv)
         if len(args) >= 3 and args[1:3] == ["-m", "optix"]:
             if "vllm_pd" not in args or invoked:

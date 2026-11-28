@@ -260,6 +260,13 @@ class PlanContext:
         ``side_effects`` 副作用类别、``timeout_sec`` 超时秒数。
         出：:class:`Task`，阶段与轮号取自本上下文，来源标记为协调器。
         """
+        params = dict(params or {})
+        if kind in {"service.start", "bench.perf", "bench.golden", "bench.pressure",
+                    "baseline.aisbench_perf", "baseline.aisbench_gpqa"}:
+            # Model selection belongs to planning, never to a service executor.
+            from domain_agents.common.model_service.inputs import bind_model
+            base = None if self.phase in {pm.INIT, pm.PREFLIGHT, pm.BASELINE} else _model_base(self.store.run_dir)
+            params["resolved"] = bind_model(params.get("resolved") or self.resolved, base)
         return Task(
             task_id=make_task_id(self.round_no, kind, self.next_seq()),
             kind=kind,
@@ -598,10 +605,11 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
     而非抛异常——planner 异常会炸 tick（``plan_tasks`` 裸调无兜底），装配
     错误随任务行落账、熔断三轮带因停车，比进程崩溃与静默 stalled 都诚实。
 
-    租约两口径照录（kernel 按 brief 的 ``deadline_wall_clock_s``＋flush
-    让位并按可支配余量收帽；域按 ``lease_window_for``——域 brief 的
-    deadline 本就是从租约来的，先租后 brief 的装配序换不得）：统一口径候
-    真机后另裁。
+    租约口径（11-26 起统一）：**不设租约上限**——``lease_window_s`` 恒为
+    ``None``，domain.spawn 不计算 ``deadline_epoch``、不注入自停预算，
+    domain.collect 也不再按租约到期判定/报错。run 级 ``time_budget``／
+    ``round_budget``／``budget_control`` 与 bench 任务自己的 timeout 是别的
+    预算账，照旧生效。
     """
     inputs = context.inputs
     attempt = int(inputs.get("spawn_attempts") or 1)
@@ -627,7 +635,6 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
     entry = registry.entry_for(slot) if slot else None
     if entry is None:
         return []
-    from tuner.executors.domain import FLUSH_GRACE_S
 
     params: dict[str, Any] = {
         "slot": slot,
@@ -640,31 +647,13 @@ def _domain_spawn(context: PlanContext) -> list[Task]:
     try:
         if slot == pm.KERNEL_SLOT_KEY:
             brief = _kernel_brief_at_plan(context)
-            deadline_s = (brief.get("process") or {}).get(
-                "deadline_wall_clock_s"
-            )
-            remaining = inputs.get("dispatch_available_s", inputs.get("remaining_budget_s"))
-            if (
-                isinstance(deadline_s, int)
-                and not isinstance(deadline_s, bool)
-                and deadline_s > 0
-            ):
-                cap = (
-                    min(deadline_s, int(remaining))
-                    if isinstance(remaining, (int, float))
-                    and not isinstance(remaining, bool)
-                    else deadline_s
-                )
-                lease_window_s = int(cap) + FLUSH_GRACE_S
-            else:
-                lease_window_s = dm.lease_window_for(
-                    remaining, entry.lease_window_s_default
-                )
         else:
-            lease_window_s = dm.lease_window_for(
-                inputs.get("dispatch_available_s", inputs.get("remaining_budget_s")), entry.lease_window_s_default
-            )
-            brief = _domain_brief(context, entry, lease_window_s)
+            brief = _domain_brief(context, entry, None)
+        # 不设租约上限：编排层不再按墙钟/余量切租约（None 恒传下去——
+        # domain.spawn 不产 deadline_epoch、不注入自停预算，collect 不按
+        # 到期收队）。其它预算账（time_budget/round_budget/budget_control/
+        # bench 任务自己的 timeout）不在此列。
+        lease_window_s = None
         params["lease_window_s"] = lease_window_s
         params["brief"] = brief
         # grant_cards 是执行器租借闸/设备注入面的参数侧；卡号坐标从装配
@@ -707,9 +696,13 @@ def _anchor_prior_private_state(
 
 
 def _domain_brief(
-    context: PlanContext, entry: Any, lease_window_s: int
+    context: PlanContext, entry: Any, lease_window_s: int | None = None
 ) -> dict[str, Any]:
     """装配 handoff_brief（brief 生成器的调起面——单源抄送，装配期 fail-closed）。
+
+    ``lease_window_s`` 恒传 ``None``（不设租约上限）：brief 的
+    ``resource_grant.lease_window_s`` 与 ``process.deadline_wall_clock_s``
+    照旧**出现但值为 null**——键位保留是契约形状，值 null 是「不设上限」。
 
     基线读数/噪声带缺＝ValueError（判定参照系不能装糊涂）；env_versions 缺
     键、npu_devices 解析不出由生成器同款炸（校验器会拒的件，生成器不吐）。
@@ -775,11 +768,13 @@ def _domain_brief(
         dataset_ref = None
     # 卡号解析单源：生成器内部的解析器直用（再写一份必然漂移——
     # 「一个字段两套契约」的老病）
-    grant = dbrief.lease_from_resolved(resolved, int(lease_window_s))
+    grant = dbrief.lease_from_resolved(resolved, lease_window_s)
     # 量化底座（11-25 R2）：quant 自己不吃底座（它就是产底座的那一环），
     # 其余槽位读 run 级记账件——缺席＝沿用 resolved 的原始模型。
     slot_name = str(inputs.get("slot") or "")
     model_base = None if slot_name == "quant" else _model_base(run_dir)
+    from tuner.execution import freeze_recipe
+    _, recipe = freeze_recipe(run_dir, resolved, model_base)
     return dbrief.build_domain_brief(
         dbrief.DomainBriefSources(
             run_dir=run_dir,
@@ -797,7 +792,7 @@ def _domain_brief(
                 baseline_median, perf.get("latency")
             ),
             noise_band_pct=float(noise_band),
-            deadline_wall_clock_s=int(lease_window_s),
+            deadline_wall_clock_s=lease_window_s,
             max_turns=int(context.params.get("agent_max_turns") or 250),
             code_id=str(
                 (
@@ -817,6 +812,7 @@ def _domain_brief(
             prior_state=prior_state,
             prior_private_state=prior_private_state,
             model_base=model_base,
+            recipe_ref=str(recipe),
             dataset_ref=dataset_ref,
             grant=grant,
         )

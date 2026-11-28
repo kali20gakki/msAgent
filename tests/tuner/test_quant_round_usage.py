@@ -186,3 +186,22 @@ def test_registry_declares_the_quant_round_capability():
     assert entry.round_unit == round_usage.UNIT
     module, name = entry.round_validator.split(":")
     assert (module, name) == ("domain_agents.quant.round_usage", "verify_usage")
+
+def test_unlimited_allocation_does_not_crash_or_require_filling(tmp_path):
+    """不设预算（assigned_rounds=None）时：derive/verify 不崩、按实测轮数报账。"""
+    brief = _brief(grant=True)
+    brief["process"]["round_budget"] = {
+        "plan_id": "p", "plan_sha256": "s", "allocation_id": "a:quant",
+        "unit": "quant_strategy_iteration/v1", "assigned_rounds": None,
+        "semantics": "cap", "attempt_limit": None,
+    }
+    brief["process"]["workspace_dir"] = str(tmp_path / "ws")
+    workspace = _workspace(tmp_path, brief)
+    _round(workspace, 1)
+    _round(workspace, 2)
+
+    usage = round_usage.derive(brief, workspace, "completed")
+    assert usage["assigned_rounds"] is None
+    assert usage["completed_rounds"] == 2
+    assert usage["quota_status"] == "finished"
+    assert round_usage.verify_usage(brief, tmp_path, usage) == usage

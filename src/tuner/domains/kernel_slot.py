@@ -16,9 +16,6 @@ __all__ = [
 
 KERNEL_RESULT_NAME = "kernel_result.json"
 
-# 无墙钟预算 run 的接口面缺省窗（与域槽位租约缺省同款）。
-_DEFAULT_WINDOW_S = 14400
-
 
 def _json_or_none(path: Path) -> Any:
     """出：JSON 解析结果；文件缺席/坏件＝None（装配层按缺关键面处置）。"""
@@ -118,16 +115,13 @@ def materialize_kernel_brief(
         if isinstance(value, str) and value.strip() and value not in read_only:
             read_only.append(value)
 
-    budget_minutes = params.get("budget_minutes")
-    window_s = (
-        int(float(budget_minutes) * 60)
-        if isinstance(budget_minutes, (int, float))
-        and not isinstance(budget_minutes, bool)
-        else _DEFAULT_WINDOW_S
-    )
+    # 租约不设上限（11-26）：KERNEL 也不按墙钟截断，brief 的
+    # ``process.deadline_wall_clock_s`` 恒写 null。``window_s`` 只剩
+    # ``time_budget`` 面（run 级预算，不是租约）的最小可跑窗核对——没有
+    # time_budget 面就不做任何窗口强制。
     from tuner.round_budget import read_plan
     plan = read_plan(run_dir)
-    if plan is not None and plan.get("version") == 1:
+    if plan is not None and plan.get("version") == 1 and time_budget is not None:
         from tuner.domains.registry import builtin_registry
         registry = builtin_registry()
         # kernel 可能被 --skip-domains 跳过（量化前置后"只跑量化"是常用调试
@@ -137,20 +131,22 @@ def materialize_kernel_brief(
             for s in plan["allocations"]
             if s != "kernel" and (entry := registry.entry_for(s)) is not None
         )
-        window_s = min(window_s, _DEFAULT_WINDOW_S)
-        if time_budget is not None:
-            window_s = min(window_s, int(time_budget["remaining_disposable_s"] - reserve))
+        window_s = int(time_budget["remaining_disposable_s"] - reserve)
         kernel_entry = registry.entry_for("kernel")
         if kernel_entry is not None and window_s < kernel_entry.min_run_window_s:
             raise ValueError("time budget cannot provide Kernel minimum window after reserving later roles")
 
     # 租借凭证（分型退役后恒为租借型）：授卡/授服务端口——卡号/端口解析
-    # 复用域槽位同一套单源解析器（生成器内部解析器直用，再写一份必然漂移）
-    grant = dbrief.lease_from_resolved(resolved, window_s)
+    # 复用域槽位同一套单源解析器（生成器内部解析器直用，再写一份必然漂移）。
+    # 租约传 None＝不设上限（凭证键位保留、值为 null）。
+    grant = dbrief.lease_from_resolved(resolved, None)
     # 量化底座（11-25 R2）：链首 quant 交卷后，kernel 的模型身份/起服 argv
     # 统一切到量化权重；读侧白名单由生成器同处补齐（base_read_only）。
     from tuner import delivery
 
+    from tuner.execution import freeze_recipe
+    model_base = delivery.load_base(run_dir)
+    _, recipe = freeze_recipe(run_dir, resolved, model_base)
     sources = dbrief.DomainBriefSources(
         run_dir=str(run_dir),
         slot=dbrief.KERNEL_SLOT,
@@ -161,7 +157,7 @@ def materialize_kernel_brief(
         npu_type=npu_type,
         baseline_metrics=dbrief.baseline_axes(baseline_median, perf.get("latency")),
         noise_band_pct=float(noise_band),
-        deadline_wall_clock_s=window_s,
+        deadline_wall_clock_s=None,
         max_turns=int(params.get("agent_max_turns") or 250),
         code_id=str(code_id or ""),
         user_goal=user_goal,
@@ -173,7 +169,8 @@ def materialize_kernel_brief(
         read_only_paths=tuple(read_only),
         prior_state=prior_state,
         prior_private_state=prior_private_state,
-        model_base=delivery.load_base(run_dir),
+        model_base=model_base,
+        recipe_ref=str(recipe),
         entry=entry,
         result_name=KERNEL_RESULT_NAME,
         grant=grant,

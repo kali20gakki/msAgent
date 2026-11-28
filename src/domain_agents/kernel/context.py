@@ -150,13 +150,6 @@ class KernelContext:
         state = {"brief_sha256": signature, "started_epoch": now,
                  "started": datetime.fromtimestamp(now, UTC).isoformat(),
                  "brief_id": self.brief["brief_id"], "local_profile": LOCAL_PROFILE}
-        if self.brief["resource_grant"] is not None and "budget_control" not in self.brief["process"]:
-            from .contracts import finite_number
-            try:
-                seconds = float(os.environ["TUNER_DOMAIN_E2E_TIMEOUT_S"])
-            except (KeyError, ValueError) as exc:
-                raise ContractError("leased execution requires TUNER_DOMAIN_E2E_TIMEOUT_S") from exc
-            state["env_timeout_s"] = finite_number(seconds, "TUNER_DOMAIN_E2E_TIMEOUT_S", positive=True)
         atomic_json(path, state)
         return state
 
@@ -173,16 +166,7 @@ class KernelContext:
             # Admission reads the actual clock; individual restore/validation commands
             # retain a window after expiry so a budget never prevents clean delivery.
             return remaining if allow_expired else max(120, remaining)
-        limits = [self.brief["process"]["deadline_wall_clock_s"]]
-        grant = self.brief["resource_grant"]
-        if grant:
-            limits.extend([grant["lease_window_s"], state["env_timeout_s"]])
-        remaining = min(limits) - elapsed
-        if remaining <= 0 and not allow_expired:
-            raise ContractError("local execution budget/lease expired")
-        return remaining
-
-
+        return float("inf")
 def source_manifest(plan: dict) -> dict[str, str]:
     root = Path(plan["_source_path"])
     return {name: hashlib.sha256(contained(root, name).read_bytes()).hexdigest()

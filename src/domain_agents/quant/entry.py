@@ -13,7 +13,6 @@ sdk_entry——wheel 安装与 editable 检出解析到同一份。
         "invocation": (
             PYTHON_PLACEHOLDER, "-m", "domain_agents.quant.entry", BRIEF_PLACEHOLDER,
         ),
-        "lease_window_s_default": 14400,
         "min_run_window_s": 3600,
     },
 

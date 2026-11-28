@@ -727,11 +727,14 @@ def test_spawn_dispatches_the_brief(tmp_path):
         params = tasks[0].params
         assert params["slot"] == "hyperparam"
         assert params["invocation"] == PLUGINS_PROBE["hyperparam"]["invocation"]
-        assert params["lease_window_s"] == 14400  # 无预算面＝按上限整租
+        assert params["lease_window_s"] is None  # 无预算面＝按上限整租
         assert params["min_run_window_s"] == 3600
         assert params["spawn_attempt"] == 1
         assert params["brief"]["brief_id"] == "brief-hyperparam-c0-r1"
         assert "assembly_error" not in params["brief"]
+        # brief 里两个墙钟键保留、值为 null
+        assert params["brief"]["resource_grant"]["lease_window_s"] is None
+        assert params["brief"]["process"]["deadline_wall_clock_s"] is None
         assert params["grant_cards"] == [4, 5, 6, 7]  # 租借凭证恒在场
     finally:
         coordinator.close()

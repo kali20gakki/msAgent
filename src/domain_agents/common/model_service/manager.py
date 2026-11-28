@@ -191,35 +191,54 @@ class DeploymentManager:
         request = {"action": action, "root": root, "token": state["session_id"] + ":" + service["id"],
                    "env": env, "timeout": 40 if action == "stop" else 20, "readiness": service["readiness"]}
         if action == "start":
-            request["remaining_seconds"] = max(0, state["deadline_epoch"] - self.clock())
+            request["remaining_seconds"] = None
             request["spec"] = {"argv": service["argv"], "cwd": service.get("cwd"),
-                               "deadline": state["deadline_epoch"], "stop_grace": 30}
+                               "deadline": None, "stop_grace": 30}
             if service["id"] in self.payloads:
                 request["payload_files"] = self.payloads[service["id"]]
         return self.transport(node, request)
 
-    @serialized
-    def start(self, value, *, grant=None, deadline_epoch=None):
-        # 121 定谳:锁内做分钟级健康轮询,agent 被 kill 后锁被未退场的 RPC
-        # worker 延迟释放,第一次 stop 撞 busy。锁的职责收窄为「注册表读改写
-        # 原子性」——健康等待移出锁外(每轮重新入场),锁回归毫秒级持有。
+    def start(self, value, *, grant=None):
+        # Only registry changes and launch requests own the lifecycle lock.
+        # Readiness polling must allow another controller to stop this session.
+        with self.exclusive():
+            state = self._start_registered(value, grant)
+        if state["state"] == "ready":
+            return state
+        try:
+            self._await_ready(state)
+            with self.exclusive():
+                self._require_session(state)
+                result = self.status(health=True)
+                if result["state"] != "ready":
+                    raise PlanError("a dependency became unhealthy during deployment")
+                return result
+        except BaseException as exc:
+            self._fail_start(state, str(exc))
+            raise
+
+    def _require_session(self, expected):
+        current = self.read()
+        if (not current or current["session_id"] != expected["session_id"]
+                or current["state"] in {"stopping", "stopped"}):
+            raise PlanError("deployment was stopped or replaced during startup")
+        return current
+
+    def _start_registered(self, value, grant):
         source = validate_plan(value, grant)
         previous = self.read()
         if previous and previous["state"] != "stopped":
             if previous["plan_sha256"] != fingerprint(source):
                 raise PlanError("another deployment is registered; stop it before changing implementation")
             result = self.status(health=True)
-            if result["state"] == "ready" and self.clock() < previous["deadline_epoch"]:
+            if result["state"] == "ready":
                 return result
             raise PlanError("registered deployment is partial/unknown; stop and verify it before restarting")
         plan = self.bind(source, grant)
         now = self.clock()
-        deadline = min(now + plan["lease_seconds"], deadline_epoch or float("inf"))
-        if deadline <= now:
-            raise PlanError("deployment lease expired")
         state = {"schema_version": "model-service-v1", "session_id": uuid.uuid4().hex,
                  "state": "starting", "plan_sha256": fingerprint(source), "deployment": plan,
-                 "started_epoch": now, "deadline_epoch": deadline, "attempted": [], "receipts": {}}
+                 "started_epoch": now, "deadline_epoch": None, "attempted": [], "receipts": {}}
         save(self.state_path, state)
         services = {s["id"]: s for s in plan["services"]}
         for layer in layers(plan):
@@ -227,55 +246,37 @@ class DeploymentManager:
             save(self.state_path, state)  # Persist intent before remote side effects.
             try:
                 receipts = self._parallel([services[key] for key in layer], lambda service: self._request(state, service, "start"))
-            except BaseException:
-                self._fail_start(state)
+            except BaseException as exc:
+                self._fail_start(state, str(exc))
                 raise
             state["receipts"].update(receipts)
             save(self.state_path, state)
-        # 健康等待:锁外(等待环内不写注册表)。此时远程 side effect 已全部
-        # 发出,持有锁只是空等——期间 agent 被 kill 时锁随进程死,不再被在飞
-        # worker 拖住分钟级。失败即抛:清理面在调用方(executors/service.py
-        # 与 domain 侧 collect 的 except/stop 收尾),不由 start 自己吃。
-        try:
-            self._await_ready(plan, deadline)
-        except BaseException:
-            self._fail_start(state)
-            raise
-        result = self.status(health=True)
-        if result["state"] != "ready":
-            self._fail_start(state, result.get("status_error", "unready after wait"))
-            raise PlanError("a dependency became unhealthy during deployment")
-        return result
+        return state
 
-    def _fail_start(self, state, error: str = "") -> None:
-        """失败收尾(锁内):账面记 error,尽力 stop——stop 抛不吞(上层要
-        看到「既没起来又没停掉」的完整事实)。"""
-        state = self.read() or state
+    @serialized
+    def _fail_start(self, state, error=""):
+        # A delayed startup failure must never stop a replacement session.
+        current = self.read()
+        if not current or current["session_id"] != state["session_id"] or current["state"] == "stopped":
+            return
         if error:
-            state["error"] = error
-        save(self.state_path, state)
+            current["error"] = error
+        save(self.state_path, current)
         try:
             self.stop()
         except Exception as cleanup:
-            state = self.read()
-            state["cleanup_error"] = str(cleanup)
-            save(self.state_path, state)
+            current = self.read()
+            current["cleanup_error"] = str(cleanup)
+            save(self.state_path, current)
 
-    def _await_ready(self, plan, deadline):
-        """锁外的健康等待(不写注册表)。失败/超时即抛——清理面由 start 的
-        调用方消费(执行器收到异常自行 stop,121 刀 1a 同款回执制)。"""
-        until = min(deadline, self.clock() + plan.get("health_timeout_seconds", 900))
-        layers_map = {s["id"]: s for s in plan["services"]}
-        started_ids = [key for layer in layers(plan) for key in layer]
-        started = [layers_map[key] for key in started_ids]
-        session = self.read() or {}
+    def _await_ready(self, state):
+        """Wait outside the lifecycle lock, bounded only by readiness timeout."""
+        plan = state["deployment"]
+        until = self.clock() + plan.get("health_timeout_seconds", 900)
+        started = [s for s in plan["services"] if s["id"] in state["attempted"]]
         while True:
-            receipts = self._parallel(
-                started,
-                lambda service: self._request(
-                    {"deployment": plan, "session_id": session.get("session_id", ""),
-                     "deadline_epoch": deadline, "attempted": started_ids},
-                    service, "health"))
+            self._require_session(state)
+            receipts = self._parallel(started, lambda service: self._request(state, service, "health"))
             if all(r.get("ready") and r.get("state") == "running" for r in receipts.values()):
                 return
             if any(r.get("state") in {"stopped", "unknown"} for r in receipts.values()) or self.clock() >= until:

@@ -359,6 +359,39 @@ def test_resource_grant_is_mandatory_and_complete():
     assert "resource_grant" in _fields(errors)
 
 
+def test_null_lease_and_deadline_are_legal():
+    """不设租约上限：``resource_grant.lease_window_s`` 与
+    ``process.deadline_wall_clock_s`` 为 ``null`` 是**显式合法值**（键保留、
+    值 null）——不是「缺键」也不是坏值；整数形态照旧只收正整数。
+
+    这是 handoff schema 侧的放行钉：0000 的旧口径把两键当正整数必填，
+    会把「无墙钟」的 brief 整份拒掉，kernel 契约也就收不到。
+    """
+    brief = _brief()
+    brief["resource_grant"]["lease_window_s"] = None
+    brief["process"]["deadline_wall_clock_s"] = None
+    assert validate_domain_brief(brief, path=BRIEF_PATH) == []
+
+    # 键可选（缺席也合法——不设上限等价于没有这个面），在场则只收正整数/null
+    absent = _brief()
+    del absent["resource_grant"]["lease_window_s"]
+    del absent["process"]["deadline_wall_clock_s"]
+    assert validate_domain_brief(absent, path=BRIEF_PATH) == []
+
+    for bad in (0, -1, True, "14400", 1.0):
+        broken = _brief()
+        broken["resource_grant"]["lease_window_s"] = bad
+        assert "lease_window_s" in _fields(
+            validate_domain_brief(broken, path=BRIEF_PATH)
+        )
+    for bad in (0, -1, True, "7200", 1.0):
+        broken = _brief()
+        broken["process"]["deadline_wall_clock_s"] = bad
+        assert "deadline_wall_clock_s" in _fields(
+            validate_domain_brief(broken, path=BRIEF_PATH)
+        )
+
+
 def test_shared_evidence_is_the_closed_prior_artifacts_face():
     """五裁③：shared_evidence＝恰一键 {prior_artifacts}（上一轮 subagent
     输出的产物路径；**首轮＝空数组合法**——没有上一轮就没有先验）；加键

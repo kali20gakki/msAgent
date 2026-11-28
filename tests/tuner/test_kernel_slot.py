@@ -68,6 +68,8 @@ def test_kernel_brief_numeric_profiles_source_access_and_recovery(tmp_path):
         prior_private_state=prior + "/evidence/workflow/summary.json",
         prior_artifacts=("/prior/quantization/proposal.json",))
     brief = json.loads(path.read_text(encoding="utf-8"))
+    assert brief["measurement_protocol"]["golden_check"] is True
+    assert brief["objective"]["constraints"]["golden_pass_required"] is True
     reads = brief["process"]["read_only_paths"]
     assert "/source/vllm" in reads and "/source/vllm-ascend" in reads
     assert "/models/demo" in reads

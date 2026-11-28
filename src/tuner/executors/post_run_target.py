@@ -281,10 +281,9 @@ def load(root, workspace, target, lease_seconds):
     agent_workspace = bound_path(root, target["brief"]).parent
     proposal = document(agent_workspace, target["proposal"])
     grant = copy.deepcopy(brief["resource_grant"])
-    grant["lease_window_s"] = lease_seconds
+    grant["lease_window_s"] = None
     plan = from_resolved(resolved, host=grant["nodes"][0]["host"], workspace=str(workspace / "nodes"),
                          lease_seconds=lease_seconds)
-    plan["lease_seconds"] = lease_seconds
     payloads = {}
     if proposal["kind"] == "config_snapshot":
         _snapshot_plan(plan, brief, proposal["change"])

@@ -100,12 +100,8 @@ def _aisbench_args(
     微扰会破坏逐字复现），把性能口径的并发传给它会静默削弱精度底座的可比性；
     其请求数也应取数据集全量而非性能口径的请求数。
     """
-    args_source = resolved.get("aisbench_args")
-    base: dict[str, Any] = dict(args_source) if isinstance(args_source, dict) else {}
-    nested = base.pop("perf", None)
-    if mode != "golden" and isinstance(nested, dict):
-        # 嵌套段优先级低于顶层显式值，高于脚本默认值
-        base = {**nested, **base}
+    from domain_agents.common.model_service.inputs import benchmark_inputs
+    base = benchmark_inputs(resolved, mode)
     base.update({k: v for k, v in params.items() if k in base or k in _PASSTHROUGH})
     if resolved.get("deployment") is not None:
         endpoint = validate_plan(resolved["deployment"])["endpoint"]
@@ -131,10 +127,11 @@ def _deployment_snapshot(
     deps: ExecutorDeps, resolved: dict[str, Any]
 ) -> dict[str, Any] | None:
     """A reachable router alone cannot prove that every compute role is ready."""
-    if resolved.get("deployment") is None:
-        return None
-    expected = validate_plan(resolved["deployment"])
+    from domain_agents.common.model_service.plan import from_resolved
+    if resolved.get("deployment") is None and not (deps.run_dir / "baseline/deployment/service.json").is_file():
+        return None  # Older PID-backed sessions have no deployment registry.
     manager = deps.service_manager().deployment_manager
+    expected = from_resolved(resolved)
     state = manager.status(health=True)
     if state["state"] != "ready":
         raise PlanError("model deployment is not fully ready; see baseline/deployment/service.json")
@@ -150,8 +147,6 @@ def _deployment_snapshot(
         plan.pop("lease_seconds", None)
     if actual != expected:
         raise PlanError("benchmark recipe differs from registered deployment")
-    if manager.clock() >= state["deadline_epoch"]:
-        raise PlanError("deployment lease expired before measurement")
     return state
 
 

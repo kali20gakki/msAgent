@@ -212,12 +212,12 @@ def test_brief_fails_closed_when_the_argv_has_no_model_token(tmp_path):
         build_domain_brief(_sources(resolved=resolved, model_base=_base(directory)))
 
 
-def test_brief_refuses_multi_node_deployment(tmp_path):
+def test_brief_rejects_malformed_multi_node_deployment(tmp_path):
     directory = tmp_path / "delivered" / "quant-c0-r1"
     directory.mkdir(parents=True)
     resolved = dict(RESOLVED)
     resolved["deployment"] = {"nodes": [{"host": "a"}], "services": [{"id": "m"}]}
-    with pytest.raises(ValueError, match="多节点"):
+    with pytest.raises(ValueError, match="schema_version"):
         build_domain_brief(_sources(resolved=resolved, model_base=_base(directory)))
 
 
@@ -267,6 +267,11 @@ def test_kernel_brief_picks_up_the_delivered_base(tmp_path):
     assert brief["identity"]["model"]["quantization"] == "ascend"
     assert str(stage) in brief["baseline_reference"]["launch"]["argv"]
     assert str(stage) in brief["process"]["read_only_paths"]
+    recipe = Path(brief["baseline_reference"]["launch"]["recipe_ref"])
+    assert recipe.parent == run_dir / "state/execution"
+    frozen = json.loads(recipe.read_text(encoding="utf-8"))
+    assert frozen["model_path"] == str(stage)
+    assert frozen["serve_command"] == brief["baseline_reference"]["launch"]["argv"]
     assert validate_domain_brief(brief, path="kernel/kernel_brief.json") == []
 
 
