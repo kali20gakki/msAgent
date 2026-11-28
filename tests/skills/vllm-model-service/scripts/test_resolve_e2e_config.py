@@ -76,6 +76,8 @@ def test_time_budget_cli_override_preserves_fixed_role_caps(monkeypatch, tmp_pat
 
 
 def test_optix_options_are_frozen_and_validated(monkeypatch, tmp_path):
+    assert _run_resolve(monkeypatch, tmp_path, "")["optix"]["search_trials"] == 15
+    assert _run_resolve(monkeypatch, tmp_path, "optix:\n  search_trials: null\n")["optix"]["search_trials"] is None
     resolved = _run_resolve(
         monkeypatch,
         tmp_path,

@@ -22,7 +22,7 @@ def optix_settings(brief):
     options = recipe.get("optix", {})
     if not isinstance(options, dict):
         raise ValueError("frozen optix settings must be an object")
-    return {"search_trials": None, "allow_concurrency_search": False, "forbidden_changes": [], **options}
+    return {"search_trials": 15, "allow_concurrency_search": False, "forbidden_changes": [], **options}
 
 
 def check_optix_environment():
