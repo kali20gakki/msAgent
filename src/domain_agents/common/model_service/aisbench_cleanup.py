@@ -48,7 +48,13 @@ def _dispatches(workspace, run_root, snapshot):
         if envelope is None:
             continue
         top_path = folder / 'top_input.json'
-        if envelope.get('top_input') != str(top_path):
+        ref = envelope.get('top_input')
+        ref_path = Path(ref) if isinstance(ref, str) and ref else None
+        # Historical dispatches may spell this path relative to the Kernel workspace.
+        # Compare to the one expected file without following aliases or `..`.
+        if ref_path is not None and not ref_path.anchor:
+            ref_path = workspace / ref_path
+        if ref_path != top_path:
             raise PlanError(f'AISBench top_input differs from its dispatch: {envelope_path}')
         top = read_record(top_path)
         if top is None:

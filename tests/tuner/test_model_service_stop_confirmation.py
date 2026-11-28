@@ -96,6 +96,43 @@ def test_kernel_cleanup_releases_only_the_dispatch_owned_service(tmp_path, monke
         assert json.loads((kernel / 'evidence/model-service/service.json').read_text()) == service
 
 
+@pytest.mark.parametrize('action', ['release_only', 'eval_only'])
+def test_relative_non_deployment_dispatch_does_not_block_cleanup(tmp_path, monkeypatch, action):
+    from domain_agents.common.model_service.aisbench_cleanup import DISPATCH
+    from domain_agents.common.model_service.manager import cleanup_workspace
+    from tuner.resources import aisbench_release
+
+    kernel = tmp_path / 'kernel/c0-r1'
+    # Sort the non-deployment dispatch first, as it must not hide a later deployment.
+    folder = kernel / DISPATCH / 'r0'
+    top = folder / 'top_input.json'
+    _write(top, {'task': {'action': action}})
+    _write(folder / 'aisbench-task.json', {'top_input': top.relative_to(kernel).as_posix()})
+    runtime, service = _deployment(kernel, tmp_path / 'a', sequence='z0')
+    stopped = []
+    monkeypatch.setattr(aisbench_release, 'stop_owned', lambda *args: stopped.append(args))
+
+    assert cleanup_workspace(kernel, tmp_path)['aisbench_tasks'] == [runtime.name]
+    assert stopped == [(runtime, service)]
+
+
+@pytest.mark.parametrize('ref', ['other/top_input.json', 'r0/../r0/top_input.json', None])
+def test_cleanup_rejects_invalid_top_input_reference(tmp_path, monkeypatch, ref):
+    from domain_agents.common.model_service.aisbench_cleanup import AISBenchCleanupError, DISPATCH
+    from domain_agents.common.model_service.manager import cleanup_workspace
+    from tuner.resources import aisbench_release
+
+    kernel = tmp_path / 'kernel/c0-r1'
+    _deployment(kernel, kernel / 'a', sequence='r0')
+    _write(kernel / DISPATCH / 'r0' / 'aisbench-task.json', {
+        'top_input': (DISPATCH / ref).as_posix() if ref is not None else None,
+    })
+    monkeypatch.setattr(aisbench_release, 'stop_owned', lambda *_: pytest.fail('invalid dispatch'))
+
+    with pytest.raises(AISBenchCleanupError, match='top_input differs from its dispatch'):
+        cleanup_workspace(kernel, tmp_path)
+
+
 def test_kernel_shared_root_crash_before_report_uses_workspace_task_identity(tmp_path, monkeypatch):
     from domain_agents.common.model_service.aisbench_cleanup import kernel_task_id
     from domain_agents.common.model_service.manager import cleanup_workspace
