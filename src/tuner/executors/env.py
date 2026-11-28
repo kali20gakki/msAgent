@@ -843,8 +843,19 @@ def _probe_cann_version(deps: ExecutorDeps) -> dict[str, Any] | None:
     )
     if not result.ok:
         return None
+    # 解析面剥离(204150 复检定谳):3.12.13 侧启动税横幅(usercustomize 经
+    # site 阶段 import vllm 打的 INFO 5 行)随 stdout 一起被 capture——整体
+    # json.loads 必炸(JSONDecodeError)→ None → unknown 三键,与雷 1 报告级
+    # 同族。噪声形态清单与 _probe_module_version(6e8272a1)同款。
+    lines = [
+        line.strip()
+        for line in (result.stdout or "").splitlines()
+        if line.strip()
+        and not line.strip().startswith(("INFO ", "`"))
+        and not line.strip().startswith("WARNING:gdn_patch_rewire")
+    ]
     try:
-        data = json.loads(result.stdout or "")
+        data = json.loads(chr(10).join(lines))
     except (json.JSONDecodeError, TypeError):
         return None
     return data if isinstance(data, dict) else None
