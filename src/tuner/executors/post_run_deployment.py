@@ -16,7 +16,8 @@ class CandidateDeployment:
         self.task = 'vd' + hashlib.sha256(identity.encode()).hexdigest()[:16]
         self.runtime = root / 'a' / self.task
         self.directory = workspace / 'aisbench-deployment'
-        self.config = self.directory / 'control.json'
+        self.delivery = self.directory / self.task
+        self.config = self.delivery / 'control.json'
         self.order = self.directory / 'deploy.json'
         self.root = root
 
@@ -37,22 +38,25 @@ class CandidateDeployment:
         plan['execution']['startup_timeout_seconds'] = min(
             plan['execution']['startup_timeout_seconds'], max(1, math.floor(deadline - time.monotonic())))
         self.directory.mkdir(parents=True, exist_ok=True)
+        config['tasks'][self.task]['task_root'] = str(self.delivery)
         atomic_write_json(self.config, config)
-        plan_path, bindings_path = (self.directory / name for name in ('plan.json', 'bindings.json'))
-        atomic_write_json(plan_path, plan)
-        atomic_write_json(bindings_path, bindings)
-        # A fresh local preparation directory avoids overwriting partial inputs.
-        archive = self.directory / f'runtime-{token_hex(6)}.zip'
+        # Local preparations may be retried before publishing; never reuse a partial bundle.
+        preparation = self.directory / f'prepare-{token_hex(6)}'
+        inputs = self._request(deadline, 'prepare-inputs', {
+            'stage': 'deploy', 'destination': str(preparation / 'prepared'), 'deployment': plan, 'bindings': bindings,
+        })
+        archive = preparation / 'runtime.zip'
         digest = self._request(deadline, 'package-runtime', {'destination': str(archive)})['runtime_package']['runtime_sha256']
-        sources = {'plan': str(plan_path), 'bindings': str(bindings_path), 'runtime_sha256': digest}
-        review_dir = self.directory / f'review-{token_hex(6)}'
+        sources = {'plan': inputs['plan'], 'bindings': inputs['bindings'], 'runtime_sha256': digest}
+        review_dir = preparation / 'review'
         self._request(deadline, 'draft-review', {**sources, 'destination': str(review_dir)})
         review_path = review_dir / 'review.json'
-        # The candidate was accepted and its frozen delivery checked by load().
+        # Approval is scoped to the already accepted and validated delivery (load()).
         review = ais.read(review_path)
-        atomic_write_json(review_path, {**review, 'status': 'APPROVED', 'evidence_refs': [str(plan_path)]})
+        approved = preparation / 'review-approved.json'
+        atomic_write_json(approved, {**review, 'status': 'APPROVED', 'evidence_refs': [sources['plan']]})
         frozen = self._request(deadline, 'freeze-inputs', {
-            **sources, 'review': str(review_path), 'destination': str(review_dir / 'inputs'),
+            **sources, 'review': str(approved), 'destination': str(preparation / 'frozen'),
         })['input_bundle']
         identity = {'task_ref': self.task, 'runtime_sha256': digest, 'bundle_sha256': frozen['sha256']}
         upload = {**identity, 'input_directory': frozen['path'], 'runtime_archive': str(archive)}
@@ -98,7 +102,8 @@ class CandidateDeployment:
         if state['task_state'] != 'READY':
             raise ValueError(f'AISBench candidate deployment ended in {state["task_state"]}')
         service = ais.read(self.runtime / 'service.json') or {}
-        if service.get('ownership') != 'owned' or service.get('service_id') != state['service_id']:
+        if (service.get('ownership') != 'owned' or service.get('task_id') != self.task
+                or service.get('service_id') != state['service_id']):
             raise ValueError('AISBench did not register the original candidate service')
         return {'session_id': service['service_id'], 'service': service, 'deadline_epoch': deadline_epoch}
 
@@ -114,7 +119,7 @@ class CandidateDeployment:
             return
         service = ais.read(self.runtime / 'service.json')
         if service is not None:
-            aisbench_release.stop(self.runtime, service, CLEANUP_RESERVE)
+            aisbench_release.stop(self.runtime, service, CLEANUP_RESERVE, config=self.config)
             return
         deadline = time.monotonic() + CLEANUP_RESERVE
         status = self._status(deadline)

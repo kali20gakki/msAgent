@@ -118,17 +118,23 @@ def deployed(tmp_path, monkeypatch):
         request = {"task": {"id": item, "eval_mode": mode},
                    "nodes": {"control": {"allowed_root": str(root / "a")}}}
         atomic_write_json(workspace / mode / "top_input.json", request)
-        return request, workspace / "envelope", workspace / f"raw-{item}.json"
+        return request, workspace / mode / "top_input.json", workspace / f"raw-{item}.json", workspace / "prepared"
 
-    async def invoke(workspace, root, book, invocation, timeout, request, envelope):
-        item = request["task"]["id"]
+    async def invoke(workspace, root, book, invocation, timeout, top, config, prepared):
+        item = ais.ais.read(top)["task"]["id"]
         calls.append(item)
-        atomic_write_json(workspace / f"raw-{item}.json", {"status": {"cleanup": "VERIFIED"}})
+        atomic_write_json(config, {"status": "succeeded", "native": True})
         return SimpleNamespace(status="completed")
 
     monkeypatch.setattr(ais, "prepare", prepare)
     monkeypatch.setattr(verifier, "_run_aisbench", invoke)
-    monkeypatch.setattr(ais, "collect", lambda *_: {"status": "succeeded", "native": True})
+    def collect(root, request, config):
+        result = ais.ais.read(config)
+        if result is None:
+            raise ValueError("No native result")
+        return result
+
+    monkeypatch.setattr(ais, "collect", collect)
     monkeypatch.setattr(ais, "cleanup", lambda root, request: cleanups.append(request["task"]["id"]))
 
     def execute(item):
@@ -181,48 +187,58 @@ def test_no_candidate_does_not_start_service_or_sdk(deployed):
     assert lifecycle.starts == lifecycle.stops == 0 and not calls
 
 
+def _native_request(root, task_id, mode):
+    return {"task": {"id": task_id, "eval_mode": mode},
+            "nodes": {"control": {"host": "worker", "python": "/bin/python3", "allowed_root": str(root / "a")}},
+            "deliverables": {"local_dir": str(root / "delivery")}}
+
+
 @pytest.mark.parametrize("stage,baseline_stage", [("stable", "stable"), ("total", "total"), ("total", "stable")])
-def test_collect_checks_native_completion_hash_and_comparable_baseline(tmp_path, stage, baseline_stage):
+def test_collect_checks_native_completion_hash_and_comparable_baseline(tmp_path, monkeypatch, stage, baseline_stage):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.durable import atomic_json
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.event_journal import Journal
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.task_summary import summarize
 
     params = {"steady_state": stage == "stable", "formal_requests": 10, "timeout_seconds": 60}
-    request = {"task": {"id": "vp1", "eval_mode": "perf"},
-               "nodes": {"control": {"allowed_root": str(tmp_path / "a")}},
-               "evaluation": {"service": {"service_id": "sid", "model": "m", "endpoint": "http://h:9"},
-                              "params": params}}
+    request = _native_request(tmp_path, "vp1", "perf")
+    request["evaluation"] = {"service": {"service_id": "sid", "model": "m", "endpoint": "http://h:9"},
+                             "params": params}
     atomic_write_json(tmp_path / ais.ais.PERF_PATH, {"baseline_protocol": ais.ais.PROTOCOL,
         "metric_stage": baseline_stage, "throughput_median": 80})
     atomic_write_json(tmp_path / "baseline/aisbench/perf/top_input.json", {"evaluation": {"params": {
         **params, "steady_state": baseline_stage == "stable", "timeout_seconds": 120}}})
     runtime = ais.runtime_path(tmp_path, request)
-    stage_path = runtime / "results/op/stage-result.json"
-    normal = tmp_path / "delivery/norm.json"
-    report = normal.parent / "aisbench-report.json"
+    config = ais._control(tmp_path, request, create=True)
+    binding = ais.ais.read(config)["tasks"]["vp1"]
+    ref = "results/op/stage-result.json"
+    stage_path = runtime / ref
+    evidence = stage_path.parent / "benchmark/performance-evidence.json"
+    groups = [{"stage": stage, "status": "VERIFIED", "requests": 10, "summary_ref": "outputs/summary.json"}]
+    atomic_json(evidence, {"groups": groups})
+    atomic_json(evidence.parent / groups[0]["summary_ref"], {"Output Token Throughput": {stage: "100 token/s"}})
     data = {"performance_validity": "VERIFIED", "actual_load": {"planned": params},
-            "task_id": "vp1", "service_id": "sid", "case_id": "perf", "evaluation_type": "perf",
-            "performance": {"groups": [{"stage": stage, "status": "VERIFIED", "requests": 10}]}}
-    atomic_write_json(stage_path, data)
-    atomic_write_json(normal, {"metric_stage": stage, "output_throughput": 100})
-    atomic_write_json(report, {"task_id": "vp1", "eval_mode": "perf", "status": {
-        "execution": "SUCCEEDED", "evidence": "COMPLETE", "validity": "VERIFIED", "cleanup": "VERIFIED"},
-        "service": {**request["evaluation"]["service"], "healthy_after": True},
-        "perf": [{"case_id": "perf", "result": str(stage_path), "normalized": str(normal),
-                  "metric_stage": stage, "performance_validity": "VERIFIED"}]})
+            "execution_status": "SUCCEEDED", "evidence_status": "COMPLETE",
+            "task_id": "vp1", "operation_id": "op", "service_id": "sid", "case_id": "perf",
+            "evaluation_type": "perf", "performance": {"groups": groups}, "performance_evidence": {"path": str(evidence)}}
+    atomic_json(stage_path, data)
+    checksum = target.sha(stage_path)
+    atomic_json(config.parent / ref, {**data, "artifact_ref": ref, "node_root": str(runtime), "sha256": checksum})
     journal = Journal(runtime, "vp1")
     journal.append("command.accepted", "op", 1, "RUNNING", {"kind": "eval",
         "request_id": "eval-1", "request_hash": "a" * 64, "operation_id": "op", "after_seq": 0})
     journal.append("evaluation.completed", "op", 2, "EVALUATED", {"service_id": "sid", "case_id": "perf",
-        "result_ref": "results/op/stage-result.json", "result_sha256": target.sha(stage_path),
-        "execution_status": "SUCCEEDED", "performance_validity": "VERIFIED"})
-    metrics = ais.collect(tmp_path, request, report)
+        "result_ref": ref, "result_sha256": checksum, "execution_status": "SUCCEEDED", "performance_validity": "VERIFIED"})
+    monkeypatch.setattr(ais.aisbench_baseline_result, "_cli",
+                        lambda *_: summarize(binding, "vp1", status={"task_state": "EVALUATED"}))
+    metrics = ais.collect(tmp_path, request, config)
     assert metrics["throughput_median"] == 100
     if stage == baseline_stage:
         assert metrics["throughput_delta_pct"] == pytest.approx(25)
     else:
         assert "throughput_delta_pct" not in metrics
-    atomic_write_json(stage_path, {**data, "changed": True})
-    with pytest.raises(ValueError, match="terminal journal receipt"):
-        ais.collect(tmp_path, request, report)
+    atomic_json(stage_path, {**data, "changed": True})
+    with pytest.raises(ValueError, match="does not match its native receipt"):
+        ais.collect(tmp_path, request, config)
 
 
 def test_optix_pd_replay_preserves_archived_launch_and_grant(tmp_path):
@@ -326,8 +342,8 @@ def test_interrupted_item_without_report_is_not_resubmitted(deployed, monkeypatc
     lifecycle, _, calls, cleanups, execute = deployed
     invoke = verifier._run_aisbench
 
-    async def interrupted(workspace, root, book, invocation, timeout, request, envelope):
-        calls.append(request["task"]["id"])
+    async def interrupted(workspace, root, book, invocation, timeout, top, config, prepared):
+        calls.append(ais.ais.read(top)["task"]["id"])
         raise KeyboardInterrupt
 
     monkeypatch.setattr(verifier, "_run_aisbench", interrupted)
@@ -342,21 +358,49 @@ def test_interrupted_item_without_report_is_not_resubmitted(deployed, monkeypatc
     assert lifecycle.starts == lifecycle.stops == 1
 
 
-def test_cleanup_waits_for_owned_native_operation(tmp_path, monkeypatch):
-    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import launcher, remote_client
+@pytest.mark.parametrize("behavior", ["active", "cancel_pending", "unverified", "verified", "offline_unverified"])
+def test_cleanup_uses_only_native_task_result(tmp_path, monkeypatch, behavior):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.event_journal import Journal
 
-    request = {"task": {"id": "va1"}, "nodes": {"control": {"allowed_root": str(tmp_path / "a")}}}
+    request = _native_request(tmp_path, "va1", "acc")
     runtime = ais.runtime_path(tmp_path, request)
-    atomic_write_json(runtime / ".runtime/launch-identity.json", {"task_id": "va1", "task_root": str(runtime)})
+    config = ais._control(tmp_path, request, create=True)
+    atomic_write_json(runtime / ".runtime/launch-identity.json", {
+        "task_id": "va1", "node_root": str(runtime), "nonce": "n" * 64,
+    })
     atomic_write_json(runtime / ".runtime/process.json", {"pid": 123, "session": 123})
-    monkeypatch.setattr(launcher, "process_identity", lambda _: {"pid": 123, "session": 123})
+    journal = Journal(runtime, "va1")
+    journal.append("command.accepted", "eval", 1, "RUNNING", {"kind": "eval",
+        "request_id": "eval-1", "request_hash": "a" * 64, "operation_id": "eval", "after_seq": 0})
     commands = []
 
-    def relay(_, command):
-        commands.append(command["kind"])
-        return {"status": "EVENTS", "operation_id": "inflight", "task_state": "RUNNING"}
+    def cli(bound, _, action, *args):
+        assert bound == config
+        commands.append(action)
+        if action == "get-status":
+            assert args == ("--task-ref", "va1")
+            return {"task_id": "va1", "task_state": "EVALUATED", "task_version": 2,
+                    "operation_id": "eval" if behavior == "active" else None,
+                    "offline": behavior == "offline_unverified", "runtime": "STOPPED"}
+        data = ais.ais.read(config.parent / ("cancel-evaluation.json" if action == "cancel"
+                                            else "stop-evaluation-runtime.json"))
+        assert data["task_ref"] == "va1"
+        if action == "cancel":
+            assert data["request_id"] == "post-run-cleanup"
+            if behavior != "cancel_pending":
+                journal.append("operation.cancelled", "cancel", 3, "CANCELLED", {
+                    "cleanup_status": "VERIFIED" if behavior == "verified" else "UNVERIFIED",
+                    "evidence_ref": "results/terminal/cancel.json",
+                })
+            return {}
+        assert data["nonce"] == "n" * 64
+        return {"runtime_stopped": True}
 
-    monkeypatch.setattr(remote_client, "relay", relay)
-    with pytest.raises(ValueError, match="still active"):
+    monkeypatch.setattr(ais, "_cli", cli)
+    if behavior == "verified":
         ais.cleanup(tmp_path, request)
-    assert commands == ["get-status"]
+        assert commands == ["get-status", "cancel", "stop-runtime"]
+    else:
+        with pytest.raises(ValueError, match="still active|not been confirmed|verified cleanup receipt"):
+            ais.cleanup(tmp_path, request)
+        assert commands == (["get-status", "cancel"] if behavior in {"cancel_pending", "unverified"} else ["get-status"])

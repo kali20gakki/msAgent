@@ -203,8 +203,6 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
     task_id = task_id or (pd_order[0]["task"]["id"] if pd_order else
                           DEPLOY_TASK_ID if deploy_site is not None else "bp" if mode == "perf" else "ba")
     work = root / "a"
-    if service_prefix != "baseline" and len(os.fsencode(work / task_id / ".runtime/control.sock")) > 107:
-        raise ValueError("Run directory is too deep for the AISBench control socket")
     if any(path.is_symlink() for path in (work, *work.parents)):
         raise ValueError("AISBench work directory must not contain symlinks")
     work.mkdir(exist_ok=True)
@@ -229,11 +227,9 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
         readiness = public.get("readiness") or {}
         health_path = endpoint.get("health_path") or urlsplit(readiness.get("url", "")).path or health_path
     service_host = ais["host"]
-    host = "local" if service_prefix != "baseline" else socket.gethostname()
+    host = socket.gethostname()
     tester = {"host": host, "work_root": str(work), "python": str(python), "aisbench": str(executable),
               "model_path": ais["model_path"], "machine_id": machine_id}
-    if service_prefix != "baseline":
-        tester["host_python"] = sys.executable
     service = {"service_id": service_id, "endpoint": f"http://{service_host}:{ais['port']}",
                "model": ais["model_name"], "health_path": health_path}
     if service_prefix == "baseline" and deploy_site is None:
@@ -253,10 +249,9 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
                 "request_rate", "timeout_seconds")
         params = {k: spec[k] for k in keys if spec.get(k) is not None}
         params["steady_state"] = stage == "stable"
-        if service_prefix == "baseline":
-            params.setdefault("num_warmups", 1)
-            params.setdefault("timeout_seconds", 3600)
-            params["timeout_seconds"] = math.ceil(params["timeout_seconds"])
+        params.setdefault("num_warmups", 1)
+        params.setdefault("timeout_seconds", 3600)
+        params["timeout_seconds"] = math.ceil(params["timeout_seconds"])
         tester["datasets"] = {"synthetic": {"type": "aisbench_synthetic"}}
     else:
         gpqa = Path(ais["gpqa_dataset_dir"]).expanduser().resolve(strict=True)
@@ -312,7 +307,7 @@ def _request(root, mode, resolved, session, *, task_id=None, delivery=None, spec
     return {"schema_version": "top-input/2", "task": {"id": task_id, "action": "eval_only", "eval_mode": mode,
                                                       "control_node": "control"},
             "nodes": {"control": {"host": host, "allowed_root": str(work),
-                                  "python": sys.executable if service_prefix != "baseline" else str(python)}},
+                                  "python": str(python)}},
             "evaluation": evaluation, "deliverables": {"local_dir": str(delivery)}, "constraints": []}
 
 

@@ -112,12 +112,14 @@ def test_candidate_deploy_is_submitted_once_then_reused_and_released(tmp_path, m
     lifecycle = deploy.CandidateDeployment(tmp_path, tmp_path / 'verify', {'invocation_id': 'invoke'})
     calls = []
     state = {'task_state': 'NEW', 'task_version': 0}
-    service = {'ownership': 'owned', 'service_id': 'native-candidate'}
+    service = {'task_id': lifecycle.task, 'ownership': 'owned', 'service_id': 'native-candidate'}
     monkeypatch.setattr(deploy.post_run_deploy_plan, 'prepare', lambda *_: (
-        {'execution': {'startup_timeout_seconds': 900}}, {}, {}, []))
+        {'execution': {'startup_timeout_seconds': 900}}, {}, {'tasks': {lifecycle.task: {}}}, []))
 
     def command(_deadline, action, *args):
         calls.append(action)
+        if action == 'prepare-inputs':
+            return {'plan': '/prepared/plan.json', 'bindings': '/prepared/bindings.json'}
         if action == 'package-runtime':
             return {'runtime_package': {'runtime_sha256': 'r' * 64}}
         if action == 'draft-review':
@@ -140,19 +142,19 @@ def test_candidate_deploy_is_submitted_once_then_reused_and_released(tmp_path, m
 
     monkeypatch.setattr(lifecycle, '_command', command)
     stopped = []
-    monkeypatch.setattr(deploy.aisbench_release, 'stop', lambda runtime, result, _: stopped.append((runtime, result)))
+    monkeypatch.setattr(deploy.aisbench_release, 'stop', lambda runtime, result, _, *, config: stopped.append((runtime, result, config)))
     deadline = time.time() + 1500
     assert lifecycle.ready({}, {}, None, deadline_epoch=deadline, existing=False)['session_id'] == service['service_id']
     assert lifecycle.ready({}, {}, None, deadline_epoch=deadline, existing=True)['service'] == service
     assert calls.count('deploy') == calls.count('start-task') == 1
     lifecycle.stop()
-    assert stopped == [(lifecycle.runtime, service)]
+    assert stopped == [(lifecycle.runtime, service, lifecycle.config)]
 
 
 def test_resuming_an_accepted_deploy_does_not_submit_it_again(tmp_path, monkeypatch):
     lifecycle = deploy.CandidateDeployment(tmp_path, tmp_path / 'verify', {'invocation_id': 'invoke'})
     atomic_write_json(lifecycle.order, {'task_ref': lifecycle.task})
-    service = {'ownership': 'owned', 'service_id': 'native-candidate'}
+    service = {'task_id': lifecycle.task, 'ownership': 'owned', 'service_id': 'native-candidate'}
     atomic_write_json(lifecycle.runtime / 'service.json', service)
     states = iter([{'task_state': 'NEW', 'operation_id': 'active', 'next_cursor': 1},
                    {'task_state': 'READY', 'service_id': service['service_id']}])
@@ -163,26 +165,61 @@ def test_resuming_an_accepted_deploy_does_not_submit_it_again(tmp_path, monkeypa
     assert commands == ['wait-event']
 
 
-def test_post_run_eval_targets_aisbench_registered_service(tmp_path, monkeypatch):
-    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import top_input
-    from tuner.executors import post_run_aisbench
+@pytest.mark.parametrize('pd', [False, True], ids=['single', 'archived-pd'])
+def test_candidate_passes_native_freeze_and_readiness(site, tmp_path, monkeypatch, pd):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import compiler, publication_cli, readiness, stage_inputs
 
-    workspace = tmp_path / 'verify'
-    workspace.mkdir()
-    atomic_write_json(tmp_path / 'bench_spec.json', {'perf': {'concurrency': 4}})
-    service = {'service_id': 'owned', 'endpoint': 'http://192.0.2.11:8100', 'model': 'candidate',
-               'health_path': '/healthcheck', 'ownership': 'owned'}
+    if pd:
+        resolved, payloads, connector = _pd_archive()
+        decode = resolved['deployment']['nodes'][1]
+        decode['cards'] = [4, 5]  # The archived command uses only the container's logical card 0.
+        decode['runtime_device_ids'] = [0, 1]
+        resolved['deployment']['services'][2]['cards'] = [4]
+    else:
+        service = _service('model', 'model', 'local',
+                           ['vllm', 'serve', '/models/model', '--port', '8100', '--max-model-len', '4096'], 8100, [0])
+        resolved = {'aisbench_args': {}, 'deployment': {'mechanism': 'single', 'lease_seconds': 800,
+                    'nodes': [_node('local', 'local', [8100], [0])], 'services': [service],
+                    'endpoint': {'service': 'model', 'model': 'model', 'port': 8100}}}
+        payloads, connector = {}, None
+    lifecycle = deploy.CandidateDeployment(tmp_path, tmp_path / 'verify', {'invocation_id': 'invoke'})
+    monkeypatch.setattr(readiness, 'control_is_posix', lambda: True)
+    monkeypatch.setattr(readiness, 'local_machine_id', lambda: site['machine_id'])
+    monkeypatch.setattr(readiness, 'read_local_chip_logic_map', lambda: {0: 0, 1: 1})
+    monkeypatch.setattr(readiness.shutil, 'which', lambda _: 'ssh')
+    monkeypatch.setattr(plans, 'stage_assets', lambda *_a, **_kw: None)
+    published = []
+    prepared = {}
 
-    def request(*_, task_id, **__):
-        return {'task': {'id': task_id, 'action': 'eval_only'},
-                'evaluation': {'service': {'endpoint': 'http://127.0.0.1:8000'}}}
+    def command(_deadline, action, _, request_path):
+        request = json.loads(Path(request_path).read_text(encoding='utf-8'))
+        if action == 'prepare-inputs':
+            prepared.update(stage_inputs.prepare(request))
+            return prepared
+        if action == 'package-runtime':
+            return publication_cli.package_runtime(request)
+        if action in {'draft-review', 'freeze-inputs'}:
+            return compiler.local_command(action, request)
+        config = json.loads(lifecycle.config.read_text(encoding='utf-8'))
+        if action == 'check-ready':
+            result = readiness.check_ready(request, config)
+            assert result['readiness']['blockers'] == []
+            assert result['readiness']['publication_targets'] == (2 if pd else 1)
+            return result
+        assert action == 'publish-task'
+        published.append(config['tasks'][lifecycle.task])
+        return {}
 
-    monkeypatch.setattr(post_run_aisbench.ais, '_request', request)
-    monkeypatch.setattr(top_input, 'validate', lambda _: {'valid': True})
-    args = (tmp_path, workspace, {'invocation_id': 'invoke'}, 'performance', {},
-            {'session_id': 'owned', 'service': service}, time.time() + 120)
-    first, *_ = post_run_aisbench.prepare(*args)
-    replay, *_ = post_run_aisbench.prepare(*args)
-    assert first == replay
-    assert first['task']['action'] == 'eval_only'
-    assert first['evaluation']['service'] == {key: value for key, value in service.items() if key != 'ownership'}
+    monkeypatch.setattr(lifecycle, '_command', command)
+    lifecycle._prepare(resolved, payloads, connector, time.monotonic() + 60)
+    binding, = published
+    assert binding['task_root'] == str(lifecycle.config.parent)
+    if pd:
+        remote = binding['nodes']['d']
+        assert remote['container']['id'] == 'b' * 64
+        assert remote['container']['device_id_map'] == {'4': 0}
+        assert remote['python'] == '/bin/python3'
+        assert publication_cli.target_link(remote) == ('container', 'b' * 64)
+        compiled = compile_bound_deployment(deploy.ais.read(Path(prepared['plan'])),
+                                            deploy.ais.read(Path(prepared['bindings'])))
+        assert compiled['groups']['d/model']['commands'][0]['env']['ASCEND_RT_VISIBLE_DEVICES'] == '0'

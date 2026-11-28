@@ -1,4 +1,5 @@
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -144,11 +145,11 @@ def test_generated_eval_orders_pass_native_contract(dispatch_inputs, mode, confi
     # The native contract checks POSIX paths; translate only filesystem paths on the test host.
     tester = request["evaluation"]["tester"]
     control = request["nodes"]["control"]
-    assert tester["host"] == control["host"] == ("local" if candidate else baseline.socket.gethostname())
+    assert tester["host"] == control["host"] == baseline.socket.gethostname()
     assert not {"container", "container_work_root"} & tester.keys()
     assert request["evaluation"]["service"]["endpoint"] == SERVICE["endpoint"]
     for document, keys in ((control, ("allowed_root", "python")),
-                           (tester, ("work_root", "host_python", "model_path")),
+                           (tester, ("work_root", "python", "model_path")),
                            (request["deliverables"], ("local_dir",))):
         for key in keys:
             if key in document:
@@ -248,3 +249,60 @@ def test_baseline_repairs_only_undispatched_draft_and_replays_result(tmp_path, m
     assert replayed.ok, replayed.error
     assert calls == ["case"]
     assert replayed.metrics == first.metrics
+
+
+@pytest.mark.parametrize("item", ["performance", "accuracy"])
+def test_post_run_eval_uses_native_inputs_and_registered_candidate(dispatch_inputs, item):
+    from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2 import stage_inputs, top_input
+    from tuner.executors import post_run_aisbench
+
+    root, resolved, _ = dispatch_inputs
+    root = root.resolve()
+    workspace = root / "verify"
+    workspace.mkdir()
+    mode = "perf" if item == "performance" else "acc"
+    atomic_write_json(root / "bench_spec.json", {"perf": {"concurrency": 4, "input_tokens": 128,
+        "output_tokens": 32, "formal_requests": 40}})
+    service = {"service_id": "owned", "endpoint": "http://192.0.2.11:8100", "model": "candidate",
+               "health_path": "/healthcheck", "ownership": "owned"}
+    args = (root, workspace, {"invocation_id": "invoke"}, item, resolved,
+            {"session_id": "owned", "service": service}, time.time() + 120)
+    validate = top_input.validate
+
+    def posix(path):
+        return os.path.splitdrive(Path(path).resolve().as_posix())[1]
+
+    def for_linux(document):
+        from copy import deepcopy
+
+        doc = deepcopy(document)
+        for obj, keys in ((doc["nodes"]["control"], ("allowed_root", "python")),
+                          (doc["deliverables"], ("local_dir",)),
+                          (doc["evaluation"]["tester"], ("work_root", "python", "aisbench", "model_path"))):
+            for key in keys:
+                obj[key] = posix(obj[key])
+        if mode == "acc":
+            dataset = doc["evaluation"]["tester"]["datasets"]["gpqa"]
+            dataset["path"] = posix(dataset["path"])
+        return doc
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(top_input, "validate", lambda doc: validate(for_linux(doc)))
+        request, top, control, prepared = post_run_aisbench.prepare(*args)
+        assert post_run_aisbench.prepare(*args) == (request, top, control, prepared)
+    assert request["task"]["action"] == "eval_only"
+    assert request["evaluation"]["service"] == {k: v for k, v in service.items() if k != "ownership"}
+    task_id = request["task"]["id"]
+    assert control == workspace / task_id / "control.json"
+    native_input = baseline.read(prepared)
+    assert Path(native_input["destination"]).parent == control.parent
+    native_input["tester"] = for_linux(request)["evaluation"]["tester"]
+    native = stage_inputs.prepare(native_input)
+    plan = baseline.read(Path(native["plan"]))
+    assert plan["service"]["service_id"] == "owned"
+    assert plan["service"]["permissions"] == {"release": False, "restart": False, "reset_cache": False}
+    case, = plan["cases"]
+    if mode == "acc":
+        assert case["dataset_id"] == "gpqa" and "num_prompts" not in case
+    else:
+        assert case["dataset_id"] == "synthetic" and case["reset_cache"] is False

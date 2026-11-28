@@ -5,6 +5,7 @@ import shlex
 from itertools import product
 from pathlib import Path, PurePosixPath
 
+from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.device_map import validate_device_map
 from domain_agents.common.model_service.manager import host_command, run
 from tuner.executors import aisbench_baseline, aisbench_pd
 from tuner.executors.aisbench_deploy import (
@@ -78,16 +79,20 @@ def _proxy_routes(tokens, peers):
         yield [expected[pair] for pair in route]
 
 
-def _binding(target, site, task, local, guard):
+def _binding(target, site, task, local, guard, devices):
     facts = site if local else aisbench_pd._remote_site(target)
-    if not local and target['cards'] != target['runtime_device_ids']:
-        raise ValueError('Remote PD candidate requires matching host and container card numbers')
     work = site['work_root'] if local else target['workspace']
+    container = {'id': facts['container_id'], **({'self': True} if local else {'image': facts['image']})}
+    frozen_map = dict(zip(target['cards'], target['runtime_device_ids'], strict=True))
+    mapping = {str(card): frozen_map[card] for card in sorted(devices)}
+    if any(int(card) != logical for card, logical in mapping.items()):
+        validate_device_map(mapping, devices)
+        container['device_id_map'] = mapping
     return {
-        'host': 'local' if local else target.get('ssh', {}).get('destination', target['host']),
+        'host': site.get('host', 'local') if local else target.get('ssh', {}).get('destination', target['host']),
         'work_dir': work, 'container_work_root': work, 'machine_id': facts['machine_id'],
         'guard_root': guard, 'model_paths': {TRUSTED_MODEL_ID: target['model_path']},
-        'container': {'id': facts['container_id'], **({'self': True} if local else {'image': facts['image']})},
+        'container': container, **({} if local else {'python': target['python']}),
         'deployments': {task: {'network': aisbench_pd._address(facts), 'ports': {}}},
     }
 
@@ -128,7 +133,7 @@ def _model(service, node, binding, endpoint, connector, files):
     if files:
         bootstrap = _login_bootstrap(bootstrap, env)
         env = {}
-    devices = [dict(zip(node['cards'], node['runtime_device_ids'], strict=True))[card] for card in service['cards']]
+    devices = service['cards']
     args.setdefault('tensor-parallel-size', 1)
     launch = {'program': 'vllm serve', 'preserve_reference': True, 'args': args, 'env': env,
               'bootstrap': bootstrap}
@@ -177,13 +182,15 @@ def prepare(root, resolved, payloads, connector, task):
         raise ValueError('Tuner must run in exactly one frozen candidate target container')
     control = local_nodes[0]
     guard = resolved['aisbench_args'].get('pd_guard_root', '/var/lib/deploy-eval-v2/guard') if pd else site['guard_root']
-    bindings = {key: _binding(node, site, task, key == control, guard) for key, node in targets.items()}
+    placed = {key: {card for service in models if service['node'] == key for card in service['cards']}
+              for key in targets}
+    bindings = {key: _binding(node, site, task, key == control, guard, placed[key])
+                for key, node in targets.items()}
     control_targets = {key: {'host': bound['host'], 'allowed_root': bound['work_dir'],
                              'root': str(PurePosixPath(bound['work_dir']) / task),
-                             'python': site['python'] if key == control else targets[key]['python']}
+                             'python': site['python'] if key == control else targets[key]['python'],
+                             **({} if key == control else {'container': bound['container']})}
                        for key, bound in bindings.items()}
-    if len(control_targets[control]['root'].encode()) + len('/.runtime/control.sock') > 107:
-        raise ValueError('Run directory is too deep for the AISBench control socket')
     control_config = {'tasks': {task: {**control_targets.pop(control), 'self': True, 'nodes': control_targets}}}
     instances, peers, assets, connections = [], [], [], {}
     allocated = {key: set() for key in targets}
