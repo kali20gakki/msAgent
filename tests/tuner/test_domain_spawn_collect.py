@@ -122,7 +122,7 @@ def _sources(run_dir: Path, **overrides) -> DomainBriefSources:
     缺省——分型退役后 brief 恒带租借凭证）。"""
     defaults = dict(
         run_dir=run_dir,
-        slot="serving",
+        slot="hyperparam",
         macro_cycle=0,
         round_no=3,
         resolved=dict(RESOLVED),
@@ -196,7 +196,7 @@ def _ctx(task_id: str, kind: str, params: dict[str, Any], run_dir: Path) -> Runn
 
 def _spawn_params(brief: dict[str, Any], **overrides) -> dict[str, Any]:
     params: dict[str, Any] = dict(
-        slot="serving",
+        slot="hyperparam",
         macro_cycle=0,
         round_no=3,
         brief=brief,
@@ -210,7 +210,7 @@ def _spawn_params(brief: dict[str, Any], **overrides) -> dict[str, Any]:
 
 
 def _spawned_workspace(run_dir: Path) -> Path:
-    return run_dir / "domains" / "serving" / "c0-r3"
+    return run_dir / "domains" / "hyperparam" / "c0-r3"
 
 
 def _result_from_brief(brief: dict, *, status: str = "partial") -> dict:
@@ -341,7 +341,7 @@ def test_spawn_env_table_is_a_complete_table_not_a_delta():
     table = domain_exec.spawn_env_table(
         self_stop_s=3420,
         reap_mark="m1",
-        component="domain:serving:c0-r3",
+        component="domain:hyperparam:c0-r3",
         cards=(4, 5),
         base=base,
     )
@@ -353,7 +353,7 @@ def test_spawn_env_table_is_a_complete_table_not_a_delta():
     # 三层超时梯的内层＋收割标记＋归因标记
     assert table[domain_exec.ENV_SELF_STOP_S] == "3420"
     assert table[domain_exec.ENV_REAP_MARK] == "m1"
-    assert table[domain_exec.ENV_COMPONENT] == "domain:serving:c0-r3"
+    assert table[domain_exec.ENV_COMPONENT] == "domain:hyperparam:c0-r3"
 
     no_cards = domain_exec.spawn_env_table(
         self_stop_s=3420, reap_mark="m1", component="c", base=base
@@ -517,13 +517,13 @@ def test_spawn_writes_brief_record_and_launches_detached(tmp_path):
     assert call["env"]["NPU_VISIBLE_DEVICES"] == "4,5,6,7"
     assert call["env"][domain_exec.ENV_SELF_STOP_S] == str(3600 - domain_exec.FLUSH_GRACE_S)
     assert call["env"][domain_exec.ENV_REAP_MARK] == result.metrics["reap_mark"]
-    assert call["env"][domain_exec.ENV_COMPONENT] == "domain:serving:c0-r3"
+    assert call["env"][domain_exec.ENV_COMPONENT] == "domain:hyperparam:c0-r3"
 
     # spawn.json 记账（崩恢复的挂钩）
     record = json.loads((workspace / "spawn.json").read_text(encoding="utf-8"))
     assert record["pid"] == 424242
     assert record["reap_mark"] == result.metrics["reap_mark"]
-    assert record["component"] == "domain:serving:c0-r3"
+    assert record["component"] == "domain:hyperparam:c0-r3"
     assert record["lease_window_s"] == 3600
     assert record["self_stop_s"] == 3600 - domain_exec.FLUSH_GRACE_S
     assert record["result_path"] == str(workspace / "result.json")
@@ -531,8 +531,8 @@ def test_spawn_writes_brief_record_and_launches_detached(tmp_path):
 
     # 产物声明＝run 目录相对路径（ArtifactStore 按 run_dir 拼接登记哈希）
     assert [a["path"] for a in result.artifacts] == [
-        "domains/serving/c0-r3/handoff_brief.json",
-        "domains/serving/c0-r3/spawn.json",
+        "domains/hyperparam/c0-r3/handoff_brief.json",
+        "domains/hyperparam/c0-r3/spawn.json",
     ]
     for declared in result.artifacts:
         assert (run_dir / declared["path"]).is_file()
@@ -823,7 +823,7 @@ def _collect(
         domain_exec, "reap_by_mark", lambda mark: list(reaped or [])
     )
     params: dict[str, Any] = dict(
-        slot="serving",
+        slot="hyperparam",
         macro_cycle=0,
         round_no=3,
         max_wait_s=0.0,
@@ -854,7 +854,7 @@ def test_collect_verified_result_enters(tmp_path, monkeypatch):
     assert result.metrics["claimed_e2e_delta_pct"] == 3.0
     assert result.metrics["reaped_pids"] == [999]
     assert [a["path"] for a in result.artifacts] == [
-        "domains/serving/c0-r3/result.json"
+        "domains/hyperparam/c0-r3/result.json"
     ]
 
 
@@ -866,7 +866,7 @@ def test_collect_waits_for_live_role_even_if_result_already_written(tmp_path, mo
     monkeypatch.setattr(domain_exec, "reap_by_mark", lambda _: pytest.fail("live role must not be reaped"))
     monkeypatch.setattr(domain_exec, "_pid_alive", lambda _: True)
     result = domain_exec.collect(_ctx("wait", "domain.collect", {
-        "slot": "serving", "macro_cycle": 0, "round_no": 3, "max_wait_s": 0}, run_dir), deps)
+        "slot": "hyperparam", "macro_cycle": 0, "round_no": 3, "max_wait_s": 0}, run_dir), deps)
     assert result.ok
     assert result.metrics["still_running"] is True
     assert "status" not in result.metrics
@@ -965,7 +965,7 @@ def test_collect_expired_budget_waits_without_signalling_live_role(tmp_path, mon
     monkeypatch.setattr(domain_exec, "KILL_GRACE_S", 0.05)
 
     params: dict[str, Any] = dict(
-        slot="serving", macro_cycle=0, round_no=3, max_wait_s=0.0
+        slot="hyperparam", macro_cycle=0, round_no=3, max_wait_s=0.0
     )
     result = domain_exec.collect(
         _ctx("t2", "domain.collect", params, run_dir), deps
@@ -1295,7 +1295,7 @@ def test_spawn_refuses_while_workspace_lock_held(tmp_path, monkeypatch):
     deps, run_dir = _deps(tmp_path)
     brief = build_domain_brief(_sources(run_dir))
     params = _spawn_params(brief)
-    workspace = run_dir / "domains" / "serving" / "c0-r3"
+    workspace = run_dir / "domains" / "hyperparam" / "c0-r3"
     workspace.mkdir(parents=True, exist_ok=True)
 
     with exclusive_lock(workspace / ".domain-spawn.lock"):

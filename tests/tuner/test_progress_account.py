@@ -67,10 +67,10 @@ def test_enter_marks_the_stage_running_and_names_the_current(tmp_path: Path) -> 
     progress.enter("PREFLIGHT")
 
     host = _read(tmp_path)
-    # 九个阶段一次预建（kernel agent initialize() 预建 stages 的外层对位）
+    # 七个阶段一次预建（kernel agent initialize() 预建 stages 的外层对位）
     assert [item["id"] for item in host["stages"]] == [
         "INIT", "PREFLIGHT", "BASELINE", "PROFILE", "DOMAIN_KERNEL",
-        "DOMAIN_SERVING", "DOMAIN_QUANT", "DOMAIN_HYPERPARAM", "CLOSE",
+        "DOMAIN_HYPERPARAM", "CLOSE",
     ]
     assert host["current_stage"] == "PREFLIGHT"
     assert host["status"] == "running"
@@ -638,14 +638,17 @@ def test_profile_extractor_counts_hotspots(tmp_path: Path) -> None:
 
 
 def test_domain_extractor_reads_the_verdict(tmp_path: Path) -> None:
-    # 域判定改版：agent 侧交卷件是 result.json（v1.3 回账件），脊柱侧实测
-    # 在 round-N/round-N.json、累计在 state/verdict-N.json 的 derived_state——
-    # claims（result.json）与 measurements（脊柱账本）两列分记
+    # 域回账件（v1.3 result.json）只带申报增量——这里验「域相位出口读交卷件」
+    # 这一半。claims＋measurements 两列并进同一提取器的语义现在只剩 kernel
+    # 出口（见 test_kernel_extractor_reads_the_latest_workspace）；hyperparam
+    # 出口按设计不组脊柱实测键（实测增益由域的步骤账带着，见
+    # _summarize_hyperparam docstring）——脊柱件在场也不读进来冒充搜索自己的
+    # 终局读数。
     _write_json(
-        tmp_path / "run" / "domains" / "serving" / "c0-r1" / "result.json",
+        tmp_path / "run" / "domains" / "hyperparam" / "c0-r1" / "result.json",
         {
             "status": "completed",
-            "proposals": ["serving_flags.json"],
+            "proposals": ["optix_flags.json"],
             "claimed_summary": {"claimed_e2e_delta_pct": 2.4},
         },
     )
@@ -658,19 +661,20 @@ def test_domain_extractor_reads_the_verdict(tmp_path: Path) -> None:
         {"derived_state": {"cumulative_gain_vs_baseline_pct": 5.1}},
     )
     progress = _progress(tmp_path)
-    progress.enter("DOMAIN_SERVING")
-    progress.finish("DOMAIN_SERVING", "switch_domain", round_no=1)
+    progress.enter("DOMAIN_HYPERPARAM")
+    progress.finish("DOMAIN_HYPERPARAM", "switch_domain", round_no=1)
 
-    entry = _stage(_read(tmp_path), "DOMAIN_SERVING")
+    entry = _stage(_read(tmp_path), "DOMAIN_HYPERPARAM")
     assert entry["metrics"]["status"] == "completed"
     assert entry["metrics"]["proposals"] == 1
     assert entry["metrics"]["claimed_e2e_delta_pct"] == 2.4
-    assert entry["metrics"]["round_delta_pct"] == 2.4
-    assert entry["metrics"]["cumulative_vs_session_baseline_pct"] == 5.1
-    assert "agent completed" in entry["summary"]
-    assert "本轮 +2.40%" in entry["summary"]
-    assert "对基线累计 +5.10%" in entry["summary"]
-    assert "（c0-r1）" in entry["summary"]
+    assert "吞吐增量 +2.40%" in entry["summary"]
+    # 脊柱实测键不组（设计如此）——两份脊柱件在盘上也不进这行读数
+    assert "round_delta_pct" not in entry["metrics"]
+    assert "cumulative_vs_session_baseline_pct" not in entry["metrics"]
+    # 交卷成功的行直接说数；过程账（agent 判词、提案数）不上这行
+    assert "agent completed" not in entry["summary"]
+    assert "提案" not in entry["summary"]
 
 
 def test_domain_extractor_without_delivery(tmp_path: Path) -> None:

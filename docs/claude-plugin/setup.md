@@ -1,15 +1,15 @@
-# msAgent Tuner 2 · 全新环境安装指南
+# msAgent Tuner · 全新环境安装指南
 
-> 历史注记：本指南写于插件独立目录形态时期（`plugins/claude/msagent-tuner2/` 自带
+> 历史注记：本指南写于插件独立目录形态时期（`plugins/claude/msagent-tuner/` 自带
 > `msagent/` 冻结副本）。插件现已合入 tuner-orchestration 仓根（插件根 = 仓根 = 工程
 > 根），文中命令里的插件目录一律对应现在的仓检出根，安装与使用口径以
 > [README.md](../../README.md) 为准。
 
 目标：在一台**从没配过这套环境**的 Ascend NPU 机器上，从装 Docker 容器开始，一路做到
-`/msagent-tuner --model <M>` 起一个真的 tuner run，并在 pane 里看到它跑。全程照抄命令即可，
+`/msagent-tuner` 起一个真的 tuner run，并在 pane 里看到它跑。全程照抄命令即可，
 每一步末尾有 ✅ 验证点——**验证不过就别往下走**，后面每一步都依赖前面。
 
-- 适用版本：插件 `msagent-tuner2` 0.1.0，冻结副本 commit `679fe80`（`tuner-orchestration`，2026-11-21 同步）。
+- 适用版本：插件 `msagent-tuner` 0.1.0，冻结副本 commit `679fe80`（`tuner-orchestration`，2026-11-21 同步）。
 - 已实测环境：Ascend 910B4 × 8、vllm-ascend 容器（vllm-ascend v0.23.0 + CANN 9.1.0）、
   Claude Code 2.1.322/2.1.328、Python 3.11/3.12 控制面 venv、AISBench 独立 venv。
 - 常见总耗时的大头是 `uv sync` 与 AISBench 安装（下载量），其余都是分钟级配置。
@@ -31,12 +31,12 @@
 
 **只有一条路径：照 §1 → §9 手动做。** 每一步都有可复制命令和 ✅ 验证点，验证不过不要往下走。
 
-插件目录里还带了别的命令与内置 skill，但**目前只验证过 `/msagent-tuner` 这一条命令**，
-本文档只用它、也只教它；其它命令先别依赖。
+插件只有三条命令：`/msagent-tuner`（起 run）、`/msagent-resume`（续跑已有 run）与
+`/msagent-watch`（挂看已有 run）；收起与重开窗口用引擎自己的关闭与底栏上方那行的 `show tuner`，不需要命令。
 
-> 插件是**自包含**的：目录下自带一份冻结的 msagent 工程副本（`msagent/`，含 `src/`、`pyproject.toml`、
-> `uv.lock`）。同事**不需要**有 msagent 源码仓。如果对方确实有一份 checkout 并想用活码，后面把
-> `repoRoot` 指过去即可（§6）。
+> 插件根＝工程根：`src/` 就在插件目录下，工程本体随时可以直接用 `python src/run.py tuner run ...`
+> 起 run（与插件完全同一套代码）。会话在别的 checkout 里启动时，那棵树（向上找到 `src/run.py`）
+> 优先于插件自带的那份；没找到就回落插件自身（§6）。
 
 ### 0.1 最小可跑清单（照着打勾，缺一项就跑不通）
 
@@ -160,8 +160,8 @@ env | grep -i -E "ASCEND|LD_LIBRARY_PATH" | head      # ⑥ 有 CANN 相关环�
 ```
 
 - ①–④ 任一不过：镜像/挂载不对，**别继续**。
-- ⑤ `/tmp` 太小会让 vllm 建 ZMQ socket 失败（插件起 run 时会把 run 的 `TMPDIR` 换到短路径，
-  但容器自己也得有空间）。
+- ⑤ vllm 与 aisbench 都要在 `TMPDIR` 下建 unix socket（路径硬上限 107 字节），所以**工程树别放太深**：
+  插件把 run 的 `TMPDIR` 设为 `<repo>/artifacts/local-temp`，这个路径加上一个 36 字符的 uuid 就是 socket 全路径。
 - ⑥ **最容易漏的一条**：CANN 的环境变量（`ASCEND_HOME_PATH`/`LD_LIBRARY_PATH` 等）通常在
   容器 `~/.bashrc` 或镜像 ENV 里设好。`docker exec -it <容器> bash` 进去的**交互 shell** 一般已带上，
   但 claude 会话正是从这个 shell 起的——若第 6 条是空的，先补：
@@ -214,8 +214,8 @@ claude --version        # 期望 ≥ 2.1.322
      通常不可达，请用中转网关的 `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`。
 3. **`node` 和 `claude` 必须留在 run 继承的 PATH 上**（不只是为了装插件）。run 里的 agent 是
    通过 Claude Agent SDK 再拉起 claude CLI 的：如果 node 只在 nvm 的 shell 里、或者 claude 装在
-   某个不在 PATH 的目录，agent 进程会起不来。用 nvm 装的话，**要么把 nvm 的 bin 目录写进
-   `pathPrefix`（§6），要么机器上设 `TUNER_CLAUDE_EXE=<claude 绝对路径>` 钉死**。
+   某个不在 PATH 的目录，agent 进程会起不来。用 nvm 装的话，**要么在启动 claude 的 shell 里把
+   nvm 的 bin 目录前置到 PATH（§5.3），要么机器上设 `TUNER_CLAUDE_EXE=<claude 绝对路径>` 钉死**。
 4. **每次启动 claude 之前先 source 环境脚本**（§5.4）。这一条做不到，kernel agent 会因为找不到
    `msprof-mcp` 在 round 1 就退出，而且 agent 会悄悄退到 `sonnet` 模型——报错看不出是环境问题。
 
@@ -235,21 +235,21 @@ claude plugin --help | head -5                             # plugin 子命令可
 
 ```sh
 # 从你的开发机传到宿主（在宿主执行）
-rsync -a --delete --exclude='msagent/artifacts/' \
-  /path/to/msagent-tuner2/  root@<npuhost>:/root/pjx/msagent/plugins/claude/msagent-tuner2/
+rsync -a --delete --exclude='runs/' --exclude='artifacts/' \
+  /path/to/msagent-tuner/  root@<npuhost>:/root/pjx/msagent/plugins/claude/msagent-tuner/
 
 # 或者从宿主 docker cp 进容器（容器没挂 /root/pjx 时）
-docker cp /root/pjx/msagent/plugins/claude/msagent-tuner2 <容器名>:/workspace/msagent/plugins/claude/msagent-tuner2
+docker cp /root/pjx/msagent/plugins/claude/msagent-tuner <容器名>:/workspace/msagent/plugins/claude/msagent-tuner
 ```
 
-`--exclude='msagent/artifacts/'` 是**必须**的：那是 run 产物，拷过去既没用又可能与目标机已有 run 撞名。
+`--exclude='runs/' --exclude='artifacts/'` 是**必须**的：前者是 run 产物、后者是历史产物，拷过去既没用又可能与目标机已有 run 撞名。
 
 ✅ **验证（容器内）**
 
 ```sh
-ls /workspace/msagent/plugins/claude/msagent-tuner2
-# 期望看到：.claude-plugin/ bridge/ conf/ hooks/ msagent/ scripts/ skills/ tests/ README.md setup.md
-cat /workspace/msagent/plugins/claude/msagent-tuner2/msagent/version.info   # 记录 commit，便于排障对照
+ls /workspace/msagent/plugins/claude/msagent-tuner
+# 期望看到：.claude-plugin/ bridge/ conf/ docs/ hooks/ src/ tests/ README.md pyproject.toml version.info
+cat /workspace/msagent/plugins/claude/msagent-tuner/version.info   # 记录 commit，便于排障对照
 ```
 
 **怎么"装上"**：本插件用 `--plugin-dir` 按会话加载（这是官方给本地目录的方式，可重复给多个）：
@@ -257,14 +257,14 @@ cat /workspace/msagent/plugins/claude/msagent-tuner2/msagent/version.info   # �
 ```sh
 source /workspace/env.sh          # 必须（PATH + CLAUDE_MODEL，见 §5.4）
 cd /workspace/msagent
-CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 claude --plugin-dir plugins/claude/msagent-tuner2
+CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 claude --plugin-dir plugins/claude/msagent-tuner
 ```
 
 建议把它固化成 alias，免得每次手打（写进 `~/.bashrc`）：
 
 ```sh
-alias tuner2='cd /workspace/msagent && CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 \
-  claude --plugin-dir plugins/claude/msagent-tuner2'
+alias tuner='cd /workspace/msagent && CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 \
+  claude --plugin-dir plugins/claude/msagent-tuner'
 ```
 
 > ⚠️ **不要用 `claude plugin install <本地目录>`**：`install` 只从**已声明的 marketplace** 装
@@ -281,8 +281,8 @@ alias tuner2='cd /workspace/msagent && CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 \
 命令行侧也能核（不需要开会话）：
 
 ```sh
-claude plugin validate /workspace/msagent/plugins/claude/msagent-tuner2 --strict
-claude plugin test     /workspace/msagent/plugins/claude/msagent-tuner2    # 可选，跑插件自测
+claude plugin validate /workspace/msagent/plugins/claude/msagent-tuner --strict
+claude plugin test     /workspace/msagent/plugins/claude/msagent-tuner    # 可选，跑插件自测
 ```
 
 > **只用 `/msagent-tuner`**。插件里还有别的命令，但没逐一验证过，本文档不教；先别依赖。
@@ -315,7 +315,7 @@ claude plugin test     /workspace/msagent/plugins/claude/msagent-tuner2    # 可
 repo 指插件内的冻结副本（没有自己的 checkout 时就是它）：
 
 ```sh
-export REPO=/workspace/msagent/plugins/claude/msagent-tuner2/msagent
+export REPO=/workspace/msagent/plugins/claude/msagent-tuner
 export CPY=/workspace/envs/msagent
 
 # 首选 uv（按 uv.lock 精确锁面）
@@ -380,17 +380,14 @@ run 进程继承的 PATH 上必须有**四样**，缺一样就在对应阶段炸
 
 `vllm`/`npu-smi` 容器里本来就在；`msprof-mcp` 由 §5.1 的 `uv sync` 装进**控制面 venv 的 bin**
 （`msprof-mcp==0.1.8` 的 console script）；`ais_bench` 在 §5.2 的 venv 里。所以做法是
-**把两个 venv 的 bin 都前置到 PATH**：
+**把两个 venv 的 bin 都前置到 PATH**——在**启动 claude 的那个 shell 里**（插件不替你改 PATH，
+与手敲 `python src/run.py tuner run` 完全一致）：
 
-- **推荐**：插件的 `pathPrefix` 填**两段**（`:` 连接）：
-  `/workspace/envs/msagent/bin:/workspace/envs/aisbench/bin`（§6）；
-- 或者在启动 claude 的 shell 里：
+```sh
+export PATH=/workspace/envs/msagent/bin:/workspace/envs/aisbench/bin:$PATH
+```
 
-  ```sh
-  export PATH=/workspace/envs/msagent/bin:/workspace/envs/aisbench/bin:$PATH
-  ```
-
-  （用 nvm 装的 node 也一并加：`$NVM_DIR/versions/node/vX/bin`。）
+（用 nvm 装的 node 也一并加：`$NVM_DIR/versions/node/vX/bin`。）
 
 ✅ **验证**（模拟 run 将继承的 PATH——先把两段接上再查）
 
@@ -445,7 +442,7 @@ exec bash          # 让当前 shell 立刻带上（或退出重进容器）
 不想改 `~/.bashrc` 的话，至少每次开会话前手动：
 
 ```sh
-source /workspace/env.sh && claude --plugin-dir /workspace/msagent/plugins/claude/msagent-tuner2
+source /workspace/env.sh && claude --plugin-dir /workspace/msagent/plugins/claude/msagent-tuner
 ```
 
 ✅ **验证（在你**即将启动 claude** 的那个 shell 里做，顺序不能反）**
@@ -459,10 +456,9 @@ command -v claude node    # 都在
 三条都对了再敲 `claude`。**验证在 A 终端、claude 起在 B 终端＝等于没做**——
 它们不是同一个进程环境。
 
-> **只配 `pathPrefix` 不够**：插件设置的 `pathPrefix` 只能把目录前置到 run 的 PATH（能救
-> `msprof-mcp`），**补不了 `CLAUDE_MODEL`/`ANTHROPIC_*` 这类模型变量**——那类变量要么来自启动 shell
-> （`env.sh`），要么写进 `settings.json` 的 `env` 块（§6）。两边都配最稳：`pathPrefix` 兜 PATH，
-> `settings.json` 的 `env` 兜模型名。
+> **PATH 由 shell 决定，插件不管**：run 的 PATH 就是启动 claude 的那个 shell 的 PATH（与手敲
+> `python src/run.py tuner run` 一致）。`msprof-mcp`/`ais_bench` 靠它找，`CLAUDE_MODEL`/`ANTHROPIC_*`
+> 这类模型变量也靠它（或写进 `settings.json` 的 `env` 块，§6）。两边都配最稳。
 
 ### 5.5 要跑 hyperparam 域才需要：OptiX 工具链（msmodeling）
 
@@ -604,37 +600,26 @@ print('role OK', role.get('skills'))"
     "ANTHROPIC_AUTH_TOKEN": "<网关 token 或删掉这行>"
   },
   "pluginConfigs": {
-    "msagent-tuner2@inline": {
+    "msagent-tuner@inline": {
       "python": "/workspace/envs/msagent/bin/python",
-      "model": "Qwen3-0.6B",
-      "config": "/workspace/conf/e2e_config_tuner2.yaml",
-      "pathPrefix": "/workspace/envs/msagent/bin:/workspace/envs/aisbench/bin",
-      "maxTurns": "",
-      "paneStyle": "auto"
+      "config": "/workspace/conf/e2e_config_tuner2.yaml"
     }
   }
 }
 ```
 
-> `env` 块是**兜底**：它和 §5.4 的 `env.sh` 双保险。`pathPrefix` 兜 PATH，`env` 兜模型名——
-> 只配一边都会留一个坑（尤其"忘了 source"这种人为失误）。
+> `env` 块是**兜底**：它和 §5.4 的 `env.sh` 双保险（PATH 与模型变量都在那两处管，插件设置不管 PATH）。
 
 **键名的 `@inline` 是什么意思**：`<插件名>@<来源>`。用 `--plugin-dir` 加载时来源是 `inline`；
-通过 marketplace 安装时是 marketplace 名（如 `msagent-tuner2@msagent`）。拿不准时看 `/config`
+通过 marketplace 安装时是 marketplace 名（如 `msagent-tuner@msagent`）。拿不准时看 `/config`
 面板：每行配置后面的灰色小标签就是来源；在面板里改一次、再看 `settings.json` 里多出的键名，最稳。
 
-**八个配置项，逐项说清**（面板里也叫这些名字）：
+**两个配置项，逐项说清**（面板里也叫这些名字）：
 
 | 键 | 面板名 | 该填什么 | 填错的后果 |
 |---|---|---|---|
-| `repoRoot` | msagent repository | 有 `src/run.py` 的那层目录。空 = 会话目录向上找 → 兜底插件安装目录自带的工程本体 | 一般不用填；填错会「找不到 checkout」 |
 | `python` | Python | **控制面 venv** 的解释器（§5.1） | **最要命的一项**：指向系统 Python 时 kernel agent 一启动就 `ImportError`（缺 `claude-agent-sdk` / `mcp`），pane 也会没有任何时间流 |
-| `model` | Model name | `tuner run --model` 的默认值 | 空则每次命令都得自己带 `--model` |
-| `config` | e2e config | §7 那份 yaml 的绝对路径，或相对 repo 根的路径 | 预检找不到文件，run 起不来 |
-| `dataset` | Optional QA dataset reference | 可选，传给 `--dataset`；GPQA 数据目录在 YAML 里配（§8） | 通常留空 |
-| `pathPrefix` | PATH prefix | **控制面 venv 的 `bin` + AISBench venv 的 `bin`**，多个目录用 `:` 连（§5.3） | 缺 aisbench → pressure 找不到命令；缺控制面 bin → kernel agent 的 `msprof-mcp` 服务起不来 |
-| `maxTurns` | Agent max turns | agent 的最大轮数；空 = 用工程缺省 | 空着就行 |
-| `paneStyle` | Pane colours | `auto`（跟随主题）/ `light`（深色终端里看不清时） | 只是观感 |
+| `config` | e2e config | §7 那份 yaml 的绝对路径，或相对工程根的路径。**run 的模型名也从这份 yaml 读**（`served_model_name`，或 `model_path` 末段） | 预检找不到文件，run 起不来 |
 
 **`env` 块还可以放这几条**（可选，排障时有用）：
 
@@ -737,12 +722,12 @@ profiling:
 - **小模型（0.6B 级）的负载要拉长**：单请求太快会让自动稳态检测判不出平台
   （实测 200×out32 时稳态样本在 184/4/3 之间乱跳，三连败触发熔断）。把 `num_prompts` 与
   `output_len` 提上去、`num_warmups` 固定下来。
-- PF-8 读取 `aisbench.gpqa_dataset_dir`；请填容器内的数据**目录**。旧的 `golden_dataset`、插件 `dataset` 设置和 CLI `--dataset` 都不能替代这一项。
+- PF-8 读取 `aisbench.gpqa_dataset_dir`；请填容器内的数据**目录**。旧的 `golden_dataset` 键和 CLI `--dataset` 都不能替代这一项。
 
 ✅ **验证：不用起 run，直接用工程自己的解析器验配置**（最快、最容易定位的检查）
 
 ```sh
-SKILL=/workspace/msagent/plugins/claude/msagent-tuner2/msagent/src/domain_agents/common/skills/tuner/vllm-model-service
+SKILL=/workspace/msagent/plugins/claude/msagent-tuner/src/domain_agents/common/skills/tuner/vllm-model-service
 /workspace/envs/msagent/bin/python $SKILL/scripts/resolve_e2e_config.py \
   --config /workspace/conf/e2e_config_tuner2.yaml | head -40
 ```
@@ -780,7 +765,7 @@ test -r /workspace/datasets/gpqa/gpqa_diamond.csv && echo "GPQA CSV 可读"
 ### 9.1 八项自检（对应预检门与运行期依赖逐条预演）
 
 ```sh
-REPO=/workspace/msagent/plugins/claude/msagent-tuner2/msagent
+REPO=/workspace/msagent/plugins/claude/msagent-tuner
 CPY=/workspace/envs/msagent
 ABY=/workspace/envs/aisbench
 CFG=/workspace/conf/e2e_config_tuner2.yaml
@@ -807,7 +792,7 @@ s=socket.socket(); r=s.connect_ex(('127.0.0.1', 8008)); print('port 8008', 'BUSY
 PY
 # ⑧ 插件读取侧冒烟（纯标准库，任意 python3 均可；不需要 NPU）
 #    只取前两行看协议：`head` 截断会让退出码非 0，这是正常的
-cd /workspace/msagent/plugins/claude/msagent-tuner2 && python3 -m bridge --replay tests/fixtures/tuner-test-run | head -2
+cd /workspace/msagent/plugins/claude/msagent-tuner && python3 -m bridge --replay <run-dir> | head -2
 
 # ⑨ 「我这就去启动 claude」的那个 shell 里，环境到位了吗（§5.4）
 which msprof-mcp ; echo "CLAUDE_MODEL=$CLAUDE_MODEL"
@@ -827,8 +812,11 @@ which msprof-mcp ; echo "CLAUDE_MODEL=$CLAUDE_MODEL"
 在会话里：
 
 ```
-/msagent-tuner --model Qwen3-0.6B --dry-run
+/msagent-tuner --dry-run
 ```
+
+（不带任何参数也能起：模型名从 `config` 指向的 YAML 读，见 §6 的 `model` 项。`--model` 只在
+想让 run 换个名字时才写。）
 
 pane 会依次亮 `INIT ✓  PREFLIGHT ✓` 然后停。**PREFLIGHT 挂在哪个门，就去补哪一项**
 （门号与判据是控制面自己的，这里是它的真实含义）：
@@ -849,7 +837,7 @@ pane 会依次亮 `INIT ✓  PREFLIGHT ✓` 然后停。**PREFLIGHT 挂在哪个
 ### 9.3 第一轮真 run
 
 ```
-/msagent-tuner --model Qwen3-0.6B
+/msagent-tuner
 ```
 
 pane 应从 `INIT`、`PREFLIGHT` 进入 `BASELINE`。原始服务启动后先测性能，再测全量 GPQA，基线汇总通过后进入 `KERNEL`；`[Agent] kernel` 行会展示 agent 的活动。
@@ -873,7 +861,7 @@ pane 应从 `INIT`、`PREFLIGHT` 进入 `BASELINE`。原始服务启动后先测
 `quant` 没有接入实现，写它会直接被 CLI 拒绝）：
 
 ```
-/msagent-tuner --model Qwen3-0.6B -- --skip-domains serving,hyperparam
+/msagent-tuner -- --skip-domains serving,hyperparam
 ```
 
 这条能跑到 `KERNEL ✓` 并出 agent 时间流，说明整条链路（服务、压测、agent、MCP、pane）都通了；
@@ -885,28 +873,32 @@ pane 应从 `INIT`、`PREFLIGHT` 进入 `BASELINE`。原始服务启动后先测
 
 | 想做 | 怎么做 |
 |---|---|
-| 起 run | `/msagent-tuner --model <M> [--config C] [--dataset D] [--max-turns N] [--dry-run]` |
-| 关 pane（**run 不停**） | pane 底栏 `hide` |
-| 暂停（下个 tick 生效） | 底栏 `pause` |
-| 紧急停（点两次确认） | 底栏 `stop` |
+| 起 run | `/msagent-tuner`（不带参数，或行上写任意 `tuner run` 旗标：`--goal 8`、`--max-rounds 3`、`--skip-domains serving`、`--dataset …`、`--dry-run` …，全部原样透传；插件只代填 `--model`/`--config`/`--run-dir`） |
+| 续跑已有 run | `/msagent-resume <run-dir>`（参数即 `tuner resume` 的参数：阻塞态用 `--unblock`，产物被改动用 `--accept-artifact REL`；pane 从当前处跟随） |
+| 挂看已有 run | `/msagent-watch <run-dir>` |
+| 关 pane（**run 不停**） | 引擎自己的窗口关闭（pane 上的关闭标记 / 引擎的关闭键）；重开按底栏上方那行的 `show tuner` |
+| 暂停（下个 tick 生效） | 命令行 `<python> <repo>/src/run.py tuner pause <run-dir>`（pane 底栏暂未提供该按钮） |
+| 紧急停（点两次确认） | 底栏 `stop`（等同 `tuner stop <run-dir>`：落账 → 收队域/kernel 进程 → 停服放租约） |
 | 看 run 的 stdout/stderr | `less <run>.plugin/stderr.log`（姊妹目录） |
 | 不开 pane 看 run 状态 | `<控制面venv>/bin/python <repo>/src/run.py tuner status <run-dir>` |
 | 看事件流（CLI） | `… tuner events <run-dir>`（另有 `follow` 持续跟） |
 | 看控制面事件 | `tail -f <run>/events/events.jsonl` |
 | 看终报 | `cat <run>/final_report.md` |
 
-> 跟一个已在跑 / 已收口的 run，目前没有验证过的斜杠命令；用上面的 `tuner status`、`tuner events`
-> 或直接读 run 目录。要恢复 pane 里的实时视图，就在会话里重新起 run（旧 run 的数据不会被覆盖）。
+> 跟一个已在跑 / 已收口的 run：pane 里 `/msagent-watch <run-dir>`（从头读它的历史，attach 到还在跑的 run
+> 时只从当前处往后）；只想要文字就用上面的 `tuner status`、`tuner events` 或直接读 run 目录。
 
 ⚠️ **退出 claude 会话 = 杀掉它起的 run**（bridge 随会话走，进程组 TERM）。一个 run 要跑两三个小时，
-中途要走人**只关 pane，别退会话**。run 被阻塞（`BLOCKED`）时先排除原因，再用控制面自己的命令解阻塞续跑：
+中途要走人**只关 pane，别退会话**。run 被阻塞（`BLOCKED`）时先排除原因，再续跑——pane 里
+`/msagent-resume <run-dir> --unblock`，或等价的命令行：
 
 ```sh
 $CPY/bin/python <REPO>/src/run.py tuner resume <run-dir> --unblock
 ```
 
 `resume` 会先做残留清理（死任务、过期租约、孤儿服务）；`--unblock` 让 run 回到被阻塞的那个阶段继续
-（不是从头开始），同时重置熔断计数。
+（不是从头开始），同时重置熔断计数。插件里的 `/msagent-resume` 与这条命令一一对应：行上的旗标原样
+交给 `tuner resume`，pane 从 run 当前所在的阶段往后跟随。
 
 ---
 
@@ -919,7 +911,7 @@ $CPY/bin/python <REPO>/src/run.py tuner resume <run-dir> --unblock
 | 命令能跑、run 也起了，但 **pane 不出现** | 会话没带 `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1` | 带变量重开会话；run 不受影响 |
 | `ImportError: cannot import name 'streamablehttp_client'` / `No module named 'claude_agent_sdk'`，kernel agent 立刻失败 | `python` 指到了**系统 Python**（没有控制面依赖） | `python` 改成 `$CPY/bin/python`；重开会话 |
 | kernel agent 失败、pane **完全没有时间流** | 同上（agent 进程一起就死，没有转录也没有 trace） | 同上；再核对 `~/.claude/projects` 是否有新目录 |
-| 起 run 报 `port <port> already bound` | 上一个 run 的 serve 还活着 | `stop` 旧 run 并让 bridge 回收 serve（`python3 -m bridge --run-dir <旧run> --stop-services`），或给新 run 换端口 |
+| 起 run 报 `port <port> already bound` | 上一个 run 的 serve 还活着 | 对旧 run 跑 `tuner stop <旧run>`（它自己停服并放租约），或给新 run 换端口 |
 | PREFLIGHT 报卡被占 / vllm 起不来 OOM | 卡上还有别人的进程或 HBM 不够 | `npu-smi info` 看 HBM-Usage 与进程，换空卡 |
 | PREFLIGHT 报 `PF-8` | GPQA 目录未配，或容器内没有 CSV | 核对 YAML 的 `aisbench.gpqa_dataset_dir` 和 `gpqa_diamond.csv`（§8） |
 | `bench.perf` 三连败熔断（`stable_stage` 判不出平台） | 小模型负载太短 | 调大 `perf.num_prompts`/`output_len`，固定 `num_warmups`（§7） |
@@ -929,10 +921,10 @@ $CPY/bin/python <REPO>/src/run.py tuner resume <run-dir> --unblock
 | 改了插件 TS/命令但行为没变 | 插件在会话启动时装载 | 重开会话 |
 | `uv sync` 卡在某个华为系包 | 镜像源缺版本 | 该包回退官方源 `--index https://pypi.org/simple`，装完再 `uv sync` 收口 |
 | `msprof-mcp` 装不上 / 装成源码包要编译 | `msprof-mcp` 的 Linux wheel 要求 glibc：aarch64 ≥ 2.23、x86_64 ≥ 2.34；老镜子上会回落 sdist | 换一个新基础镜像（Ubuntu 22.04+）；或在能装的机器上装好后整体拷 venv |
-| kernel agent 一起就中断，日志说 MCP/`msprof-mcp` 起不来 | `msprof-mcp` 不在 run 的 PATH 上（它是**裸命令**，不做解释器改写） | `pathPrefix` 加上 `<控制面venv>/bin`（§5.3）**并且**启动前 `source /workspace/env.sh`（§5.4）——两者都做 |
+| kernel agent 一起就中断，日志说 MCP/`msprof-mcp` 起不来 | `msprof-mcp` 不在 run 的 PATH 上（它是**裸命令**，不做解释器改写） | 启动 claude 的 shell 里把 `<控制面venv>/bin` 前置到 PATH（§5.3）**并且**启动前 `source /workspace/env.sh`（§5.4）——两者都做 |
 | kernel agent 报 `SDKInvocationError … FileNotFoundError: [Errno 2] No such file or directory: 'msprof-mcp'`，`kernel/c0-r1/kernel_exit.json` 里 `reason: sdk_error`，两次 spawn 都失败、round 1 就 exited | **启动 claude 的 shell 没 source 过环境脚本**（PATH 里没有 `<控制面venv>/bin`） | 退出会话 → `source /workspace/env.sh` → 在同一 shell 里重开 claude；`which msprof-mcp` 有输出才启动 |
 | 同一轮里 agent 用的模型变成 `sonnet`（与别的轮次不一致） | `CLAUDE_MODEL` 没设（模型解析顺序：角色 yaml → backend → `$CLAUDE_MODEL` → `sonnet`） | 在 `env.sh` 或 `settings.json` 的 `env` 里设 `CLAUDE_MODEL`（§5.4、§6） |
-| agent 进程起不来、报找不到 `claude` / `node` | node 只装在 nvm 的 shell 里，或 claude 不在 PATH | `pathPrefix` 加 nvm 的 bin，或设 `TUNER_CLAUDE_EXE=<claude 绝对路径>` |
+| agent 进程起不来、报找不到 `claude` / `node` | node 只装在 nvm 的 shell 里，或 claude 不在 PATH | 启动 claude 的 shell 里加 nvm 的 bin，或设 `TUNER_CLAUDE_EXE=<claude 绝对路径>` |
 | hyperparam/optix 域的准备阶段报 `CONTROL_SSH_MISSING` | 该域的多节点试验要 `ssh`，容器里没有 | 装 `ssh` 并配好免密；或用 `-- --skip-domains hyperparam` 先跳过这个域 |
 | hyperparam 域两次 spawn 全崩、`spawn.stderr.log` 里 `ValueError: Missing environment variable: MSMODELING_ROOT`，`domain-r4.json` 记 `round_outcome: failed`、无 `result.json` | 没装 OptiX 工具链，或启动 shell 没 source 到 `MSMODELING_ROOT`/`OPTIX_*` | 按 §5.5 装 msmodeling 26.3.0 并把变量写进环境脚本；`source` 后重开 claude |
 | 预检报 `config_preflight.py: error: unrecognized arguments: --ttft-slo` | msmodeling 用了 master（已删该参数）而不是 26.3.0/26.2.0 | `cd /workspace/envs/msmodeling && git checkout 26.3.0`（或按 §5.5.1 重装），之后不要再 `git pull` |
@@ -952,7 +944,7 @@ ls -lt ~/.claude/projects | head -3
 # 进到该 run 的目录看 session jsonl 与 subagents/agent-*.jsonl
 
 # 3) pane 读到了什么（bridge 直接吐协议行，绕过 UI 看真相）
-cd /path/to/msagent-tuner2 && python3 -m bridge --run-dir <run-dir> | head -40
+cd /path/to/msagent-tuner && python3 -m bridge --run-dir <run-dir> | head -40
 ```
 
 `python3 -m bridge --run-dir ...` 能正常吐 JSON 行、但 pane 不显示 → 问题在 UI 侧（function hooks）；
@@ -963,25 +955,23 @@ cd /path/to/msagent-tuner2 && python3 -m bridge --run-dir <run-dir> | head -40
 ## 附录 A · 目录结构
 
 ```
-msagent-tuner2/
-├─ .claude-plugin/plugin.json   插件清单与 userConfig（八个配置项的定义）
-├─ hooks/register.ts            function hooks 挂载点：把 bridge 接进 pane
-├─ hooks/commands.ts            斜杠命令实现（本文只用 /msagent-tuner）
-├─ bridge/                      Python 读取侧（纯标准库）：--start / --run-dir / --stop-services / --replay
+msagent/                         插件与工程是同一棵树（本分支模板）
+├─ .claude-plugin/plugin.json   插件清单与 userConfig（python、config 两项）
+├─ hooks/register.ts            function hooks 挂载点：命令、pane、bridge 接线
+├─ hooks/commands.ts            命令行的解析（参数原样透传给 tuner run）
+├─ bridge/                      Python 读取侧（纯标准库）：--start / --run-dir / --replay
+├─ src/                         msagent 本体（run.py、tuner/、domain_agents/…），独立可跑
 ├─ conf/e2e_config.yaml         e2e config 样例（§7）
-├─ skills/                      插件内置 skill 目录（本文不依赖）
-├─ msagent/                     冻结的 msagent 工程副本（src/、pyproject.toml、uv.lock、version.info）
-├─ tests/                       bridge 与读取侧测试 + fixtures（一份真实 run 的脱敏切片）
-│  └─ extract_fixture.py        从一个新 run 重新生成 tests/fixtures（离线工具，运行时不用）
-├─ README.md                    使用手册
-└─ setup.md                     本文
+├─ tests/                       bridge 与 pane 读取侧测试 + fixtures（一份真实 run 的脱敏切片）
+├─ README.md                    使用手册（插件与原生工程两种用法）
+└─ docs/claude-plugin/setup.md  本文
 ```
 
 ## 附录 B · 产物对照
 
 | 路径 | 内容 |
 |---|---|
-| `<repo>/artifacts/plugin-runs/tuner-<model>-<时间戳>/` | run 目录（repo 走冻结副本时在插件内 `msagent/artifacts/plugin-runs/`） |
+| `<repo>/runs/<model>-<MMDDHHMM>/` | run 目录（时间戳到分钟，如 `Qwen3-0.6B-11270304`；同一分钟内再起一个 run 会在名字后加序号） |
 | `<run>/events/events.jsonl` | 控制面事件：阶段、任务起落、`run_stopped`、`service.start` 记录 |
 | `<run>/state/progress.json` | 步骤账目（各相位/域轮次的 done 与 summary；改道前的旧 run 在 `<run>/state.json`） |
 | `<run>/agent-sdk/invocations/<hash>/` | 每 agent 的 `result.json`（终态）+ `events.jsonl`（SDK trace） |
@@ -991,10 +981,10 @@ msagent-tuner2/
 
 ## 附录 C · 升级与卸载
 
-**升级插件**（要保留旧副本时换个目录名即可，例如 `msagent-tuner2` 与 `msagent-tuner2-old` 并存）：
+**升级插件**（要保留旧副本时换个目录名即可，例如 `msagent-tuner` 与 `msagent-tuner-old` 并存）：
 
 ```sh
-rsync -a --delete --exclude='msagent/artifacts/' msagent-tuner2/ <目标>:<目标路径>/
+rsync -a --delete --exclude='runs/' --exclude='artifacts/' msagent-tuner/ <目标>:<目标路径>/
 # 容器内：重开会话
 ```
 
@@ -1007,11 +997,11 @@ rsync -a --delete --exclude='msagent/artifacts/' msagent-tuner2/ <目标>:<目�
 只能验证插件本身，不能起真 run：
 
 ```sh
-cd /path/to/msagent-tuner2
+cd /path/to/msagent-tuner
 python3 -m pytest tests -q                            # bridge 与读取侧
-claude plugin test     /path/to/msagent-tuner2        # pane 侧
-claude plugin validate /path/to/msagent-tuner2 --strict
-python3 -m bridge --replay tests/fixtures/tuner-test-run | head -20   # 用录好的 run 流一遍
+claude plugin test     /path/to/msagent-tuner        # pane 侧
+claude plugin validate /path/to/msagent-tuner --strict
+python3 -m bridge --replay <run-dir> | head -20   # 用录好的 run 流一遍
 ```
 
 ## 附录 E · 一页命令清单（配好之后抄这个）
@@ -1020,7 +1010,7 @@ python3 -m bridge --replay tests/fixtures/tuner-test-run | head -20   # 用录�
 # 启动会话（source 环境脚本 + function hooks，缺一不可）
 source /workspace/env.sh
 cd /workspace/msagent && CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 \
-  claude --plugin-dir plugins/claude/msagent-tuner2
+  claude --plugin-dir plugins/claude/msagent-tuner
 
 # 会话内
 /msagent-tuner --model Qwen3-0.6B --dry-run     # 先过预检
@@ -1037,5 +1027,5 @@ for t in vllm npu-smi ais_bench msprof-mcp claude node; do
 /workspace/envs/msagent/bin/python <REPO>/src/domain_agents/common/skills/tuner/vllm-model-service/scripts/resolve_e2e_config.py --config <CFG>
 npu-smi info | head -20
 tail -50 <run>.plugin/stderr.log
-cd /workspace/msagent/plugins/claude/msagent-tuner2 && python3 -m bridge --run-dir <run-dir> | head -40
+cd /workspace/msagent/plugins/claude/msagent-tuner && python3 -m bridge --run-dir <run-dir> | head -40
 ```

@@ -239,7 +239,7 @@ def test_spawn_launches_exactly_the_registered_invocation(
     coordinator = coordinator_for(run_dir, extra_params={"skip_domains": ()})
     try:
         tasks = handlers.plan_tasks(
-            _planning_context(coordinator, phase=pm.DOMAIN_SERVING)
+            _planning_context(coordinator, phase=pm.DOMAIN_HYPERPARAM)
         )
         assert [task.kind for task in tasks] == ["domain.spawn"]
 
@@ -374,8 +374,8 @@ def test_builtin_table_grants_nothing() -> None:
     # 全量装配过开发期断言；登记面恒有 kernel（主流程）与已接入域
     registry = builtin_registry()
     assert registry.entry_for("kernel") is not None
-    # 11-19 收归：kernel 进链首位
-    assert registry.slots_in_order() == ("kernel", "serving", "hyperparam")
+    # 链序 kernel→hyperparam（serving 参考桩在登记表内、链位未开）
+    assert registry.slots_in_order() == ("kernel", "hyperparam")
 
 
 def test_adjudication_has_no_claim_channel_and_verdicts_ignore_claims() -> None:
@@ -433,7 +433,7 @@ def test_freeze_counts_only_spine_measure_dirs_never_plugin_workspace(
         json.dumps({"throughput_qps": 99999.0}), encoding="utf-8"
     )
     inputs = dm.freeze_domain_inputs(
-        run_dir, phase="DOMAIN_SERVING", round_no=1
+        run_dir, phase="DOMAIN_HYPERPARAM", round_no=1
     )
     measure_keys = [k for k in inputs if "measure" in k or "perf" in k or "golden" in k]
     assert measure_keys == []

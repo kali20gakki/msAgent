@@ -245,13 +245,10 @@ export function toolName(name: string): string {
   return `${rest[0]} - ${tool} (MCP)`
 }
 
-/** A stamp a new run directory is named with: `20261110-183012`. */
+/** A stamp a new run directory is named with: `11270304` (month, day, hour, minute). */
 export function stampOf(nowMs: number): string {
   const at = new Date(nowMs)
   const two = (value: number) => String(value).padStart(2, '0')
 
-  return (
-    `${at.getFullYear()}${two(at.getMonth() + 1)}${two(at.getDate())}` +
-    `-${two(at.getHours())}${two(at.getMinutes())}${two(at.getSeconds())}`
-  )
+  return `${two(at.getMonth() + 1)}${two(at.getDate())}${two(at.getHours())}${two(at.getMinutes())}`
 }

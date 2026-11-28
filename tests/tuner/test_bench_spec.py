@@ -58,7 +58,7 @@ def _sources(run_dir: Path | str, **overrides: Any) -> DomainBriefSources:
     """出：一份齐备的单源输入（租借凭证恒在场；覆盖项直传）。"""
     defaults: dict[str, Any] = dict(
         run_dir=str(run_dir),
-        slot="serving",
+        slot="hyperparam",
         macro_cycle=0,
         round_no=3,
         resolved=_resolved(),

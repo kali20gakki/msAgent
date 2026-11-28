@@ -65,7 +65,7 @@ GOLDEN_ROUNDS = 3
 # (the kernel slot joined the domain chain as DOMAIN_KERNEL and plans
 # domain.spawn/collect, not the profile chain). E_PRIME_REPROFILE is the
 # retired old-engine phase kept listed so a run directory from before the
-# refactor, watched with /msagent-watch2, still counts its re-measure.
+# refactor, watched with /msagent-watch, still counts its re-measure.
 PROFILE_PHASES = frozenset({"PROFILE", "E_PRIME_REPROFILE"})
 
 # The bench kinds and the e2e family each runs under (baseline/e2e/<family>/):
@@ -234,6 +234,16 @@ class Watcher:
         self._kernel_sent: dict[str, Any] | None = None
         self._kernel_invocation: str | None = None
 
+        # The hyperparam agent's own account: the same role runtime the
+        # kernel's lives by, one state.json per invocation under
+        # domains/hyperparam/<cX-rY>/ (workflow ``optix/v1``). Its close
+        # numbers are not this channel's to say -- the spine's own domain
+        # metrics (progress.py) say them, the same door the kernel's numbers
+        # go by. A run with no hyperparam work simply says nothing.
+        self._optix_dir = self.run_dir / "domains" / "hyperparam"
+        self._optix_sent: dict[str, Any] | None = None
+        self._optix_invocation: str | None = None
+
         # The last live count a poll really read, per task: AISBench rewrites
         # its status file in place, and a read that lands on half of it holds
         # the last whole count rather than dropping the line's number.
@@ -299,6 +309,7 @@ class Watcher:
         self._drain_control()
         self._emit_progress()
         self._emit_kernel_state()
+        self._emit_optix_state()
         self._refresh_agents()
         self._drain_traces()
         self._drain_transcripts()
@@ -308,6 +319,14 @@ class Watcher:
             self._drain_control()
             self._drain_traces()
             self._drain_transcripts()
+            self._emit_state(force=True)
+            # A run that ended writes its closing phase and the stop that names
+            # it at the very end, though the watch can learn the run is over
+            # first (the process goes, and the last save follows a beat later).
+            # Everything the closing pass would say is therefore said here, read
+            # until the run names CLOSE -- a finished run keeps its last step
+            # and its closing slot. Deduped like every other pass.
+            self._settle_end()
             self._emit_state(force=True)
             self.emitter.emit(
                 "run_completed",
@@ -583,6 +602,36 @@ class Watcher:
             return self._stages_to_account(host)
         return None
 
+    def _settle_end(self, attempts: int = 10, pause: float = 0.1) -> None:
+        """Say the end once the run is over, giving the end its moment.
+
+        A closing run writes two things last: the CLOSE phase in the event log
+        and the CLOSE stage in the progress account. A watch can see the run
+        end before either has been read -- the process goes, the stop arrives
+        from elsewhere -- and the pass that ends the watch is the last chance to
+        read them, so it reads until the run names CLOSE in one of the two and
+        says what it found. Reading once is what lost a finished run's closing
+        step from the pane. Bounded, so a run that never names CLOSE (a blocked
+        stop) ends the watch as promptly as before.
+        """
+        for _ in range(attempts):
+            self._drain_control()
+            doc = self._read_progress()
+            steps = None if doc is None else doc.get("steps")
+
+            if self.state.phase == "CLOSE" or (isinstance(steps, dict) and "close" in steps):
+                self._settle_progress()
+                return
+
+            time.sleep(pause)
+
+        self._settle_progress()
+
+    def _settle_progress(self) -> None:
+        """Say the progress account as it stands: deduped, so an account already
+        said says nothing more here."""
+        self._emit_progress()
+
     # phase file key <-> machine phase name, and the letter the pane draws:
     # all three are mirrors of tuner/state/progress.py's PHASE_CATALOG (the
     # single source). Keep this table in step with it.
@@ -592,8 +641,6 @@ class Watcher:
         "BASELINE": ("baseline", "C+D"),
         "PROFILE": ("profile", "E"),
         "DOMAIN_KERNEL": ("kernel", "E′"),
-        "DOMAIN_SERVING": ("serving", "DS"),
-        "DOMAIN_QUANT": ("quant", "DQ"),
         "DOMAIN_HYPERPARAM": ("hyperparam", "DH"),
         "CLOSE": ("close", "Z/Y"),
     }
@@ -607,8 +654,6 @@ class Watcher:
         "BASELINE": "启动原始服务，采集性能与精度基线",
         "PROFILE": "整机画像：采集全网性能特征，为热点归因提供依据",
         "DOMAIN_KERNEL": "拉起 kernel agent（含 profile-agent 子代理）：归因 → 提案 → 逐支实测与判定",
-        "DOMAIN_SERVING": "服务层调优 agent 调起、实测与判定",
-        "DOMAIN_QUANT": "量化调优 agent 调起、实测与判定",
         "DOMAIN_HYPERPARAM": "超参调优 agent 调起、实测与判定",
         "CLOSE": "生成终报，回收服务与租约",
     }
@@ -660,6 +705,20 @@ class Watcher:
         "optimization": "候选优化",
         "e2e_self_test": "整网复验",
         "delivery": "交卷",
+    }
+
+    # The projection layer's words for the hyperparam agent's own stages, the
+    # same deal as the kernel's table: the role runtime writes them in OptiX's
+    # own vocabulary (preparation, search, ...), and the pane reads these --
+    # the same words the engine's own monitor says (monitor_render.py), so the
+    # two faces of the same run never disagree. A stage without a row shows
+    # itself -- never an error, never a blank.
+    _OPTIX_STAGE_LABELS = {
+        "preparation": "准备",
+        "baseline": "OptiX 基线",
+        "search": "候选寻优",
+        "verification": "独立复测",
+        "delivery": "交付",
     }
 
     def _stages_to_account(self, host: dict[str, Any]) -> dict[str, Any] | None:
@@ -833,6 +892,99 @@ class Watcher:
             at=_iso(),
         )
 
+    def _emit_optix_state(self) -> None:
+        """Say the hyperparam agent's own account when it changed, whole.
+
+        The hyperparam slot runs one invocation per workspace
+        (``domains/hyperparam/<cX-rY>/``), and each keeps its ``state.json`` --
+        written by the role runtime it shares with the kernel (workflow
+        ``optix/v1``: the stages it walked, the candidate it is trying, a
+        heartbeat while it runs, and the search's own count of its inner walk).
+        The live invocation is the freshest heartbeat, the same word the
+        kernel's account lives by; the file's own numbers are left to the
+        spine's domain metrics, which is where the pane reads every close.
+        Missing, unreadable or wrongly-shaped is not an error: a run without
+        hyperparam work is watched exactly as before.
+        """
+        candidates: list[tuple[str, str, str, dict[str, Any]]] = []
+
+        try:
+            paths = sorted(self._optix_dir.glob("*/state.json"))
+        except OSError:
+            return
+
+        for path in paths:
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+
+            if not isinstance(doc, dict) or not isinstance(doc.get("stages"), list):
+                continue
+
+            # The role runtime stamps its file with the workflow it serves:
+            # only optix's own account is this channel's to say.
+            if str(doc.get("workflow") or "") != "optix/v1":
+                continue
+
+            invocation = path.parent.name
+            candidates.append(
+                (
+                    str(doc.get("heartbeat_at") or ""),
+                    str(doc.get("updated_at") or ""),
+                    invocation,
+                    doc,
+                )
+            )
+
+        if not candidates:
+            return
+
+        _, _, invocation, doc = max(
+            candidates, key=lambda item: (item[0], item[1], item[2])
+        )
+
+        if doc == self._optix_sent and invocation == self._optix_invocation:
+            return
+
+        self._optix_sent = doc
+        self._optix_invocation = invocation
+
+        stages = [
+            {
+                "id": self._OPTIX_STAGE_LABELS.get(
+                    str(stage.get("id") or ""), str(stage.get("id") or "")
+                ),
+                "status": self._KERNEL_STATUS.get(
+                    str(stage.get("status") or ""), str(stage.get("status") or "")
+                ),
+                "visit": stage.get("visit"),
+                "verification": str(stage.get("verification") or "") or None,
+            }
+            for stage in doc.get("stages", [])
+            if isinstance(stage, dict)
+        ]
+        error = doc.get("error") if isinstance(doc.get("error"), dict) else None
+        progress = doc.get("step_progress")
+        progress = progress if isinstance(progress, dict) else None
+
+        self.emitter.emit(
+            "optix_progress",
+            invocation=invocation,
+            executionStatus=str(doc.get("execution_status") or ""),
+            stage=str(doc.get("current_stage") or "") or None,
+            step=str(doc.get("current_step") or "") or None,
+            candidateId=str(doc.get("candidate_id") or "") or None,
+            bestCandidateId=str(doc.get("best_candidate_id") or "") or None,
+            message=doc.get("message"),
+            attempt=doc.get("attempt"),
+            heartbeatAt=str(doc.get("heartbeat_at") or "") or None,
+            stages=stages,
+            error=error,
+            stepProgress=progress,
+            at=_iso(),
+        )
+
     def _heartbeat(self) -> None:
         """Say the state again while a task runs, so a pane's clock keeps moving.
 
@@ -885,7 +1037,7 @@ class Watcher:
         """The word the run's own account files this invocation's slot under.
 
         The account's steps are keyed by the slot a phase runs (``kernel``,
-        ``serving``, ``hyperparam``), and a slot's agent is a role that need not
+        ``hyperparam``), and a slot's agent is a role that need not
         carry the same name -- the hyperparam slot is served by the ``optix``
         role, so the role alone no longer names the step. The invocation's own
         id carries the slot for exactly this mapping

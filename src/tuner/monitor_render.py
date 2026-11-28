@@ -32,8 +32,6 @@ _PHASE_STYLES = {
     "DOMAIN_KERNEL": "yellow",
     # 旧 run（收归前纪元）的相位字样——读侧容忍（渲染只认字面，不解释）
     "E_PRIME_REPROFILE": "yellow",
-    "DOMAIN_SERVING": "magenta",
-    "DOMAIN_QUANT": "magenta",
     "DOMAIN_HYPERPARAM": "magenta",
     "CLOSE": "green",
     "BLOCKED": "red",

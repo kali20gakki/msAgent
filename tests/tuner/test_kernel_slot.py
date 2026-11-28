@@ -587,7 +587,7 @@ def test_kernel_brief_at_plan_forwards_same_slot_recovery_and_cross_slot_evidenc
     from tuner.phases import handlers, model as pm
 
     run_dir = _seed_run(tmp_path)
-    coordinator = _coordinator_at(run_dir, pm.DOMAIN_SERVING)
+    coordinator = _coordinator_at(run_dir, pm.DOMAIN_HYPERPARAM)
     old = kernel_round_dir(run_dir, 0, 1)
     old.mkdir(parents=True)
     (old / "kernel_result.json").write_text(
@@ -598,8 +598,8 @@ def test_kernel_brief_at_plan_forwards_same_slot_recovery_and_cross_slot_evidenc
     )
     coordinator.machine.state.history = [
         {"from": pm.PROFILE, "to": pm.DOMAIN_KERNEL, "macro_cycle": 0},
-        {"from": pm.DOMAIN_KERNEL, "to": pm.DOMAIN_SERVING, "macro_cycle": 0},
-        {"from": pm.DOMAIN_SERVING, "to": pm.DOMAIN_KERNEL, "macro_cycle": 1},
+        {"from": pm.DOMAIN_KERNEL, "to": pm.DOMAIN_HYPERPARAM, "macro_cycle": 0},
+        {"from": pm.DOMAIN_HYPERPARAM, "to": pm.DOMAIN_KERNEL, "macro_cycle": 1},
     ]
     coordinator.machine.state.macro_cycle = 1
     coordinator.machine.state.phase = pm.DOMAIN_KERNEL

@@ -164,7 +164,7 @@ def _write_reaped_stage(run_dir: Path, *, status: str, summary: str) -> None:
         json.dumps(
             {
                 "schema_version": 1,
-                "current_stage": "DOMAIN_SERVING",
+                "current_stage": "DOMAIN_HYPERPARAM",
                 "status": "running",
                 "updated_at": "2026-11-18T11:00:00+00:00",
                 "stages": [
@@ -181,7 +181,7 @@ def _write_reaped_stage(run_dir: Path, *, status: str, summary: str) -> None:
                         "outputs": [],
                     },
                     {
-                        "id": "DOMAIN_SERVING",
+                        "id": "DOMAIN_HYPERPARAM",
                         "status": "running",
                         "visit": 1,
                         "started_at": None,
@@ -1587,3 +1587,56 @@ def test_an_agent_whose_role_names_another_word_is_closed_by_its_slot(tmp_path: 
     completed = _of(_rows(buffer), "agent_completed")
     assert completed, "the account closes the agent the result file never did"
     assert completed[0]["finalText"] == "agent completed · 提案 1 支 · 声明增量 +52.60% · （c0-r1）"
+
+
+def test_the_closing_step_is_said_even_when_it_lands_after_the_stop(tmp_path: Path) -> None:
+    """A closed run writes CLOSE and its stop together at the very end, and the
+    stop is what a watch sees first -- the account is a second file and can be
+    read a beat too early. The last pass therefore reads until the account
+    names CLOSE, then says it: a finished run keeps its closing step."""
+    buffer = io.StringIO()
+    watcher = Watcher(tmp_path, Emitter(buffer), fresh=True, poll_seconds=0.01, transcript_grace=0.0)
+
+    early = {"current_phase": "hyperparam", "status": "closed", "steps": {"hyperparam": {}}}
+    late = {
+        "current_phase": "close",
+        "status": "closed",
+        "steps": {"hyperparam": {}, "close": {"phase": "CLOSE"}},
+    }
+    reads = [early, early, late]
+
+    def read():
+        return reads.pop(0) if reads else late
+
+    watcher._read_progress = read  # type: ignore[method-assign]
+    watcher._settle_end(attempts=5, pause=0.0)
+
+    rows = _of(_rows(buffer), "run_progress")
+
+    assert len(rows) == 1, "the account is said once, not once per read"
+    assert rows[0]["currentPhase"] == "close"
+    assert "close" in rows[0]["steps"]
+    assert reads == [], "the reads stop as soon as the account names CLOSE"
+
+
+def test_a_run_that_never_names_a_closing_step_is_still_said_within_the_bound(tmp_path: Path) -> None:
+    """The wait is bounded: a run that ends without a CLOSE stage (a blocked
+    stop, a run from before the stage existed) says its last account at once
+    rather than holding the watch open."""
+    buffer = io.StringIO()
+    watcher = Watcher(tmp_path, Emitter(buffer), fresh=True, poll_seconds=0.01, transcript_grace=0.0)
+
+    reads: list[int] = []
+
+    def read():
+        reads.append(1)
+        return {"current_phase": "baseline", "status": "blocked", "steps": {"baseline": {}}}
+
+    watcher._read_progress = read  # type: ignore[method-assign]
+    watcher._settle_end(attempts=3, pause=0.0)
+
+    rows = _of(_rows(buffer), "run_progress")
+
+    assert len(reads) == 4, "bounded: the attempts, plus the read that says it"
+    assert len(rows) == 1
+    assert rows[0]["status"] == "blocked"

@@ -6,120 +6,107 @@
  */
 
 export type TestArgs = {
+  /** The model the run is started with; empty means "the config already says". */
   model: string
+  /** The e2e config: the settings' own unless the line names another. */
   config: string
-  maxTurns: string
-  dataset: string
-  goal: string
-  extra: string[]
-  isDryRun: boolean
+  /** A run directory named on the line; empty means "make one under runs/". */
+  runDir: string
+  /** Every other word, in the order typed: `tuner run`'s own flags, untouched. */
+  args: string[]
 }
 
 export type WatchArgs = { runDir: string }
 
+/** What a resume needs of its line: the run, and the flags to hand it. */
+export type ResumeArgs = {
+  /** The run directory to continue; `tuner resume`'s one positional argument. */
+  runDir: string
+  /** Every other word, in the order typed: `tuner resume`'s own flags, untouched. */
+  args: string[]
+}
+
 export type Options = {
-  repoRoot: string
-  python: string
-  model: string
   config: string
-  maxTurns: string
-  dataset: string
 }
 
 export type Parsed<T> = { ok: true; value: T } | { ok: false; message: string }
 
-const VALUE_FLAGS = new Set(['--model', '--config', '--max-turns', '--dataset', '--goal'])
+/**
+ * The three the plugin reads for itself: it needs the model to name the run, the
+ * config to say where the run reads its world from, and the directory to know
+ * what to watch. Every other flag is the run's own and is passed on as typed.
+ */
+const LIFTED = new Set(['--model', '--config', '--run-dir'])
 
 /**
- * `/msagent-tuner --model M [--config C] [--dataset D] [--max-turns N] [--goal PCT] [--dry-run] [-- extra...]`
+ * `/msagent-tuner [the flags `tuner run` takes]`
  *
- * `--goal` is the run's declared throughput target, handed to the run as its
- * own `--goal` (percentage). Left out, the run keeps the CLI's default and the
- * pane shows whatever goal that produced -- the plugin declares none of its own.
+ * The line is the run's, not the plugin's: whatever a person types reaches
+ * `python src/run.py tuner run` verbatim and in order, so `--goal`,
+ * `--max-rounds`, `--dataset`, `--skip-domains`, `--dry-run` and the rest all
+ * work the way the CLI documents them, with no second list to keep in step.
+ *
+ * Three words are lifted out instead of being passed on, because the plugin
+ * needs them for itself: `--model` (a name for the run), `--config` (what the
+ * run reads its world from; the settings' value when the line names none) and
+ * `--run-dir` (what the pane watches). A `--` is accepted and dropped, so the
+ * old habit still works, but nothing has to be behind it any more.
+ *
+ * With an empty line the run still starts: the config says which model is
+ * served, and the plugin adds the flags a run cannot start without.
  */
 export function parseTestArgs(args: string, options: Options): Parsed<TestArgs> {
   const words = split(args)
-  const out: TestArgs = {
-    model: options.model,
-    config: options.config,
-    maxTurns: options.maxTurns,
-    dataset: options.dataset,
-    goal: '',
-    extra: [],
-    isDryRun: false,
-  }
-  let rest: string[] | null = null
+  const out: TestArgs = { model: '', config: options.config, runDir: '', args: [] }
 
   for (let at = 0; at < words.length; at += 1) {
     const word = words[at] ?? ''
 
-    if (rest !== null) {
-      rest.push(word)
-
-      continue
-    }
-
     if (word === '--') {
-      rest = []
+      continue
+    }
+
+    const eq = word.indexOf('=')
+    // `--flag=value`, the other spelling argparse accepts, names the same flag.
+    const name = word.startsWith('--') && eq > 2 ? word.slice(0, eq) : word
+
+    if (!LIFTED.has(name)) {
+      out.args.push(word)
 
       continue
     }
 
-    if (word === '--dry-run') {
-      out.isDryRun = true
+    const isJoined = name !== word
+    const value = isJoined ? word.slice(eq + 1) : words[at + 1] ?? ''
 
-      continue
+    if (value === '' || (!isJoined && value.startsWith('-'))) {
+      return { ok: false, message: `${name} needs a value` }
     }
 
-    if (!word.startsWith('--')) {
-      return { ok: false, message: `unexpected word "${word}": /msagent-tuner takes flags only, and -- for the rest` }
+    if (!isJoined) {
+      at += 1
     }
 
-    if (!VALUE_FLAGS.has(word)) {
-      return { ok: false, message: `unknown flag "${word}": /msagent-tuner takes --model, --config, --dataset, --max-turns, --goal, --dry-run` }
-    }
-
-    const value = words[at + 1]
-
-    if (value === undefined || value.startsWith('--')) {
-      return { ok: false, message: `${word} needs a value` }
-    }
-
-    at += 1
-
-    if (word === '--goal') {
-      // The run reads it as `--goal` (a float): refuse a word it would refuse,
-      // with a sentence, instead of a run that dies in argparse.
-      const pct = Number(value)
-
-      if (!Number.isFinite(pct) || pct <= 0) {
-        return { ok: false, message: `--goal takes a positive percentage, got "${value}"` }
-      }
-
-      out.goal = value
-    } else if (word === '--model') {
+    if (name === '--model') {
       out.model = value
-    } else if (word === '--config') {
+    } else if (name === '--config') {
       out.config = value
-    } else if (word === '--dataset') {
-      out.dataset = value
     } else {
-      out.maxTurns = value
+      out.runDir = value
     }
   }
 
-  out.extra = rest ?? []
-
-  return out.model.trim() === '' ? { ok: false, message: 'a run needs a model name: --model <name>' } : { ok: true, value: out }
+  return { ok: true, value: out }
 }
 
-/** `/msagent-watch2 <run-dir>` */
+/** `/msagent-watch <run-dir>` */
 export function parseWatchArgs(args: string): Parsed<WatchArgs> {
   const words = split(args)
   const runDir = words[0] ?? ''
 
   if (runDir === '') {
-    return { ok: false, message: 'name the run to watch: /msagent-watch2 artifacts/plugin-runs/tuner-my-model-ab12' }
+    return { ok: false, message: 'name the run to watch: /msagent-watch runs/Qwen3-30B-A3B-11270304' }
   }
 
   if (words.length > 1) {
@@ -127,6 +114,68 @@ export function parseWatchArgs(args: string): Parsed<WatchArgs> {
   }
 
   return { ok: true, value: { runDir } }
+}
+
+/**
+ * `/msagent-resume <run-dir> [any `tuner resume` flag]`
+ *
+ * The line is `tuner resume`'s own, like the line of `/msagent-tuner` is
+ * `tuner run`'s: `--unblock`, `--accept-artifact`, `--max-ticks` and the rest
+ * reach the CLI as typed. One word is lifted -- the run directory -- because
+ * the plugin needs it to know what the pane follows, and `tuner resume` takes
+ * it as its one positional argument, so a bare first word and `--run-dir <dir>`
+ * name the same thing.
+ */
+export function parseResumeArgs(args: string): Parsed<ResumeArgs> {
+  const words = split(args)
+  const out: ResumeArgs = { runDir: '', args: [] }
+
+  for (let at = 0; at < words.length; at += 1) {
+    const word = words[at] ?? ''
+
+    if (word === '--') {
+      continue
+    }
+
+    const eq = word.indexOf('=')
+    const name = word.startsWith('--') && eq > 2 ? word.slice(0, eq) : word
+
+    if (name === '--run-dir') {
+      const isJoined = name !== word
+      const value = isJoined ? word.slice(eq + 1) : words[at + 1] ?? ''
+
+      if (value === '' || (!isJoined && value.startsWith('-'))) {
+        return { ok: false, message: '--run-dir needs a value' }
+      }
+
+      if (!isJoined) {
+        at += 1
+      }
+
+      out.runDir = value
+
+      continue
+    }
+
+    // The first bare word is the run directory; anything after it is the
+    // resume's own flag and is passed on.
+    if (!word.startsWith('-') && out.runDir === '') {
+      out.runDir = word
+
+      continue
+    }
+
+    out.args.push(word)
+  }
+
+  if (out.runDir === '') {
+    return {
+      ok: false,
+      message: 'name the run to resume: /msagent-resume runs/Qwen3-0.6B-11271055 (add --unblock for a blocked run)',
+    }
+  }
+
+  return { ok: true, value: out }
 }
 
 /** Words with the shell's quoting rules for a path, which is all a command line needs here. */
@@ -175,7 +224,7 @@ export function split(args: string): string[] {
   return out
 }
 
-/** The run directory's own name: `tuner-<model>-<stamp>`, the way the CLI names one. */
+/** The run directory's own name: `<model>-<stamp>`, under the checkout's `runs/`. */
 export function runDirName(stamp: string, model: string): string {
-  return `tuner-${model.replace(/[^\w.-]+/g, '-')}-${stamp}`
+  return `${model.replace(/[^\w.-]+/g, '-')}-${stamp}`
 }

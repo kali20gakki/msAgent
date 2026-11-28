@@ -1309,31 +1309,33 @@ def test_the_slot_vocabulary_stays_declared():
 def test_chain_order_and_phase_names_are_pinned_together():
     """契约钉（model.py「两处词表由契约测试对账」注记的兑现面）：注册面
     链序（domains.registry）↔ 相位名映射（phases.model）同源对账——链序
-    槽位逐一有相位名且可逆、序＝v1.2 §0.2 域序 serving→quant→hyperparam；
-    framework/kernel 在槽位词表内、链序外。两处词表分居两包，靠本钉锁一致。"""
+    槽位逐一有相位名且可逆；framework/serving/quant 在槽位词表内、链序外
+    （后两者没有自己的相位，故不在链上）。两处词表分居两包，靠本钉锁一致。"""
     from tuner.domains.registry import SLOT_CHAIN_ORDER
 
     assert SLOT_CHAIN_ORDER == tuple(pm.DOMAIN_PHASE_NAMES)
     for slot in SLOT_CHAIN_ORDER:
         assert pm.domain_phase_name(slot) == pm.DOMAIN_PHASE_NAMES[slot]
         assert pm.domain_slot_of(pm.DOMAIN_PHASE_NAMES[slot]) == slot
-    # 11-19 收归：kernel 进链首位；framework 仍在链位词表外
-    assert set(DOMAIN_SLOT_NAMES) - set(SLOT_CHAIN_ORDER) == {"framework"}
+    # 11-19 收归：kernel 进链首位；framework/serving/quant 在链位词表外
+    # （serving/quant 无自己的相位＝无链位，参考桩与历史 brief 仍可用这两个键）
+    assert set(DOMAIN_SLOT_NAMES) - set(SLOT_CHAIN_ORDER) == {"framework", "serving", "quant"}
     for name in pm.DOMAIN_PHASES:
         assert name in pm.PHASES, f"域相位 {name} 不在相位词表"
         assert pm.inner_of(name) is None, f"域相位 {name} 应外层直驻"
 
 
 def test_registry_orders_the_chain_and_skips_unregistered_slots():
-    """登记表时代：链序缺省调按 serving→quant→hyperparam（未接入的链位跳过
-    ——「按序缺省调」三裁②）。现役登记面＝kernel＋serving；hyperparam/quant
-    接入完成时各加一条 BUILTIN_AGENTS 记录（方案 §3.1）。"""
+    """登记表时代：链序缺省调按 kernel→hyperparam（未接入的链位跳过
+    ——「按序缺省调」三裁②）。serving 参考桩仍在登记表里，但链位未开、
+    不进 slots_in_order（永不派发）。"""
     from tuner.domains.registry import builtin_registry
 
     registry = builtin_registry()
-    # 11-19 收归：链序 kernel→serving→…（kernel 进链首位、恒在场）
-    assert registry.slots_in_order() == ("kernel", "serving", "hyperparam")
-    assert registry.entry_for("serving") is not None
-    assert registry.entry_for("quant") is None, "未接入链位跳过、非错误"
+    # 链序 kernel→hyperparam（kernel 进链首位、恒在场）
+    assert registry.slots_in_order() == ("kernel", "hyperparam")
+    assert registry.entry_for("serving") is not None, "参考桩仍在登记表（链位外）"
+    assert "serving" not in registry.slots_in_order(), "链位未开＝不派发"
+    assert registry.entry_for("quant") is None, "未接入槽位跳过、非错误"
     assert registry.entry_for("hyperparam").entry == "optix-agent"
     assert registry.entry_for("kernel") is not None, "kernel 恒在场（主流程）"

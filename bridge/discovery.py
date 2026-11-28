@@ -292,7 +292,7 @@ def project_dir_of_run(run_dir: Path | str, root: Path | None = None) -> Path | 
     """The transcript project directory of this run, found by the run's own name.
 
     Claude Code files a session under the encoding of its cwd, and the run's kernel
-    workspace carries the run id in its path (`…/plugin-runs/<run>/kernel/c0-r1/
+    workspace carries the run id in its path (`…/runs/<run>/kernel/c0-r1/
     <model>/workspace`), so the run's own name is what the filed name contains --
     encoded: the filed name turns every character outside ``[A-Za-z0-9]`` into a
     dash, and a run id like ``tuner-Qwen3-0.6B-…`` never appears in it as itself.
