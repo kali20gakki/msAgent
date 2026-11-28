@@ -2,6 +2,7 @@
 
     python -m bridge --run-dir <dir>                  watch a run already going
     python -m bridge --run-dir <dir> --start ...      start one, then watch it
+    python -m bridge --run-dir <dir> --resume ...     continue one, then watch it
     python -m bridge --replay <fixture dir>           stream a recorded run
 
 stdout carries protocol JSON only; every diagnostic goes to stderr, so a person
@@ -27,7 +28,6 @@ from .launcher import (
     resolve_repo,
     start,
     stop_group,
-    stop_recorded_services,
 )
 from .protocol import ClosedOutput, Emitter
 from .watcher import Watcher
@@ -39,19 +39,16 @@ def build_parser() -> argparse.ArgumentParser:
         description="Turn an msagent Tuner run into msagent-pane/v1 events on stdout.",
     )
     parser.add_argument("--run-dir", help="the run directory to watch")
-    parser.add_argument("--start", action="store_true", help="start the run before watching it")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--start", action="store_true", help="start the run before watching it")
+    mode.add_argument("--resume", action="store_true", help="continue the run that is already there, then watch it")
     parser.add_argument("--replay", metavar="DIR", help="stream a recorded run directory and exit")
     parser.add_argument("--repo", default="", help="the msagent checkout (default: found from --cwd)")
     parser.add_argument("--cwd", default="", help="where to look for the checkout (default: this process's cwd)")
     parser.add_argument("--python", default="", help="the interpreter that has msagent installed")
     parser.add_argument("--model", default="", help="tuner run --model")
     parser.add_argument("--config", default="e2e_config.yaml", help="tuner run --config (the e2e config file)")
-    parser.add_argument("--dataset", default="", help="tuner run --dataset (the golden qa jsonl; PF-8 reads it from the CLI)")
-    parser.add_argument("--max-turns", default="", help="tuner run --agent-max-turns")
-    parser.add_argument("--goal", default="", help="tuner run --goal (the declared throughput target, percent)")
-    parser.add_argument("--path-prefix", action="append", default=[], help="a directory put in front of the run's PATH (repeatable)")
-    parser.add_argument("--stop-services", action="store_true", help="terminate the serve processes this run recorded (tuner stop leaves them)")
-    parser.add_argument("--arg", action="append", default=[], help="one more argument for tuner run (repeatable)")
+    parser.add_argument("--arg", action="append", default=[], help="one more argument for tuner run, as typed (repeatable)")
     parser.add_argument("--poll-ms", type=int, default=350, help="how often the files are read (default 350)")
     parser.add_argument("--grace-seconds", type=float, default=8.0, help="how long a transcript may take to appear")
     parser.add_argument("--stay", action="store_true", help="keep watching after the run stops")
@@ -73,21 +70,9 @@ def main(argv: list[str] | None = None) -> int:
 
     run_dir = Path(args.run_dir).expanduser().resolve()
 
-    if args.stop_services:
-        # `tuner stop` ends the orchestrator without reaping the serve it
-        # started, so the pane's stop button sends that first and this second:
-        # give the run a moment to fall over before judging what is left. This
-        # is a one-shot utility, not a pane stream: the answer is a human line
-        # on stderr, no protocol.
-        time.sleep(2.0)
-        stopped = stop_recorded_services(run_dir)
-        say(f"stopped service groups: {stopped or 'none were running'}")
-
-        return 0
-
     spec: LaunchSpec | None = None
 
-    if args.start:
+    if args.start or args.resume:
         cwd = args.cwd or str(Path.cwd())
         repo = resolve_repo(args.repo, cwd)
 
@@ -101,22 +86,30 @@ def main(argv: list[str] | None = None) -> int:
             say("error: no interpreter found: pass --python (the one with claude-agent-sdk installed)")
             return 2
 
-        if not (args.model or "").strip():
-            emitter.emit("bridge_error", message="a run needs a model name: --model <name>")
-            return 2
+        if args.resume:
+            # No model and no config: a resume is about a run that already
+            # recorded both, and `tuner resume` takes neither.
+            spec = LaunchSpec(
+                repo_root=repo,
+                python=python,
+                run_dir=run_dir,
+                config="",
+                extra_args=list(args.arg),
+                verb="resume",
+            )
+        else:
+            if not (args.model or "").strip():
+                emitter.emit("bridge_error", message="a run needs a model name: --model <name>")
+                return 2
 
-        spec = LaunchSpec(
-            repo_root=repo,
-            python=python,
-            run_dir=run_dir,
-            model=args.model,
-            config=args.config or "",
-            max_turns=args.max_turns or None,
-            dataset=args.dataset or "",
-            goal=args.goal or "",
-            path_prefix=list(args.path_prefix),
-            extra_args=list(args.arg),
-        )
+            spec = LaunchSpec(
+                repo_root=repo,
+                python=python,
+                run_dir=run_dir,
+                model=args.model,
+                config=args.config or "",
+                extra_args=list(args.arg),
+            )
 
         problems = preflight(spec) + environment_problems(spec)
 
@@ -153,7 +146,11 @@ def main(argv: list[str] | None = None) -> int:
     watcher = Watcher(
         run_dir,
         emitter,
-        fresh=spec is not None,
+        # A run this bridge started has no past to replay. A resumed run does:
+        # the pane joins it where it stands, the same way an attach does, so a
+        # resume shows the continuation rather than drawing the run's whole
+        # history again -- that is what `/msagent-watch` is for.
+        fresh=spec is not None and spec.verb == "run",
         poll_seconds=max(0.05, args.poll_ms / 1000),
         transcript_grace=args.grace_seconds,
         stay=args.stay,
@@ -233,15 +230,30 @@ def _exit_check(process, emitter: Emitter, run_dir: Path):
                 detail=_tail(log_dir_for(run_dir) / STDERR_LOG),
             )
         else:
+            # The CLI's own last words, because an exit that leaves the run where
+            # it was (a resume the engine refused, still blocked or driven by
+            # another process) has to say why -- the pane draws the message, and
+            # `detail` is not part of the row.
+            said = _last_line(log_dir_for(run_dir) / STDERR_LOG)
             emitter.emit(
                 "bridge_note",
-                message=f"the run exited with code {process.returncode}: the watch ends here",
+                message=f"the run exited with code {process.returncode}"
+                f"{': ' + said if said else ': the watch ends here'}",
                 at=_iso(),
             )
 
         return "exited"
 
     return check
+
+
+def _last_line(path: Path) -> str:
+    """The last line the process wrote to its stderr, clipped, or nothing."""
+    for line in reversed(_tail(path).splitlines()):
+        if line.strip() != "":
+            return line.strip()[:200]
+
+    return ""
 
 
 def _tail(path: Path, lines: int = 20) -> str:

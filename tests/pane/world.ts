@@ -7,6 +7,7 @@ import type { On, RenderElement, RenderNode } from 'claude-code'
  */
 export type World = {
   files: Set<string>
+  texts: Map<string, string>
   commands: string[]
   opened: { id: string; title?: string }[]
   closed: string[]
@@ -28,9 +29,15 @@ export type World = {
 
 export const CWD = '/work'
 
-export function worldOf(on: On, files: readonly string[] = [], chunks: readonly string[] = []): World {
+export function worldOf(
+  on: On,
+  files: readonly string[] = [],
+  chunks: readonly string[] = [],
+  texts: Record<string, string> = {},
+): World {
   const world: World = {
     files: new Set(files),
+    texts: new Map(Object.entries(texts)),
     commands: [],
     opened: [],
     closed: [],
@@ -61,6 +68,8 @@ export function worldOf(on: On, files: readonly string[] = [], chunks: readonly 
 
   on('fs.exists', ($, e) => ({ value: world.files.has(e.path) }))
 
+  on('fs.read', ($, e) => ({ value: world.texts.get(e.path) ?? '' }))
+
   on('command.register', ($, e) => {
     world.commands.push(e.name)
 
@@ -73,10 +82,10 @@ export function worldOf(on: On, files: readonly string[] = [], chunks: readonly 
     return { value: { id: e.id, isPlaced: true } }
   })
 
-  on('ui.close', ($, e) => {
+  on('ui.close', ($, e, next) => {
     world.closed.push(e.id)
 
-    return { value: { closed: true } }
+    return next(e)
   })
 
   on('ui.invalidate', () => {

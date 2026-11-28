@@ -4,11 +4,14 @@ import type { EngineInterface, On } from 'claude-code'
 import { PANE_ID, paneFailed } from '../../hooks/register'
 import type { Kit } from '../../hooks/view'
 import type { Skin } from '../../hooks/palette'
-import { BAND, BROKEN_ROWS, CALL_ID, CALL_ROWS, LIVE_ROWS, PANE, REVIEWER_A, REVIEWER_B, ROOT, RUN_CHUNKS, SESSION, TRACE_ROWS, command, raggedChunks } from './fixtures'
+import { BROKEN_ROWS, CALL_ID, CALL_ROWS, LIVE_ROWS, PANE, REVIEWER_A, REVIEWER_B, ROOT, RUN_CHUNKS, SESSION, TRACE_ROWS, command, raggedChunks } from './fixtures'
 import { CWD, elementsOf, textOf, worldOf, type World } from './world'
 
 const CHECKOUT = [`${CWD}/src/run.py`, `${CWD}/e2e_config.yaml`, `${CWD}/.venv/bin/python`]
 const RUN_DIR = `${CWD}/artifacts/runs/a`
+const CONFIG = `${CWD}/e2e_config.yaml`
+/** The two lines of an e2e config a run's name comes from. */
+const CONFIG_TEXT = 'model_path: /models/Qwen3-0.6B\nserved_model_name: Qwen3-0.6B\nport: 8007\n'
 
 /**
  * A run with one agent whose account is thirty sentences: a body no window of
@@ -39,8 +42,9 @@ async function seated(
   on: On,
   chunks: readonly string[] = [],
   files: readonly string[] = CHECKOUT,
+  texts: Record<string, string> = {},
 ): Promise<Seated> {
-  const world = worldOf(on, files, chunks)
+  const world = worldOf(on, files, chunks, texts)
   const clock = mock.clock(on)
 
   await $.session.start(SESSION)
@@ -56,7 +60,7 @@ const press = async ($: EngineInterface, key: string): Promise<void> => {
   await $.ui.render(PANE)
 
   await ($.ui as unknown as { press: (input: { plugin: string; key: string }) => Promise<unknown> }).press({
-    plugin: 'msagent-tuner2',
+    plugin: 'msagent-tuner',
     key,
   })
 }
@@ -65,27 +69,47 @@ describe('the commands a session gets', () => {
   test('three commands, and nothing opened unasked', async ($, on) => {
     const { world } = await seated($, on)
 
-    expect(world.commands.sort()).toEqual(['msagent-close2', 'msagent-tuner', 'msagent-watch2'])
+    expect(world.commands.sort()).toEqual(['msagent-resume', 'msagent-tuner', 'msagent-watch'])
     expect(world.opened).toEqual([])
   })
 
-  test('a run with no model named is refused before anything starts', async ($, on) => {
-    const { world } = await seated($, on)
+  test('a command typed with no flag at all runs the model its config serves', async ($, on) => {
+    const { world, clock } = await seated($, on, RUN_CHUNKS, [...CHECKOUT, CONFIG], { [CONFIG]: CONFIG_TEXT })
 
     const answer = (await $.command.run(command('msagent-tuner', ''))) as { text: string }
 
-    expect(answer.text).toContain('needs a model name')
-    expect(world.opened).toEqual([])
-    expect(world.spawns).toEqual([])
+    await clock.advance(300)
+
+    const argv = world.spawns[0]?.argv ?? []
+
+    expect(answer.text).toContain('starting Qwen3-0.6B')
+    expect(argv[argv.indexOf('--model') + 1], 'the config names the model, so no flag has to').toBe('Qwen3-0.6B')
+    expect(argv[argv.indexOf('--run-dir') + 1]).toMatch(/\/runs\/Qwen3-0\.6B-\d{8}$/)
   })
 
-  test('a goal that is not a percentage is refused before anything starts', async ($, on) => {
-    const { world } = await seated($, on)
+  test('a run whose config names no model is refused, and says both ways out', async ($, on) => {
+    const { world } = await seated($, on, RUN_CHUNKS, [...CHECKOUT, CONFIG], { [CONFIG]: 'port: 8007\n' })
+
+    const answer = (await $.command.run(command('msagent-tuner', ''))) as { text: string }
+
+    expect(answer.text).toContain('no model to run')
+    expect(answer.text).toContain('--model M')
+    expect(world.spawns).toEqual([])
+    expect(world.opened).toEqual([])
+  })
+
+  test('a goal that is not a percentage is passed on untouched, for the run to refuse', async ($, on) => {
+    // The line is `tuner run`'s own now: the plugin keeps no list of its flags
+    // and judges none of their values, so `--goal soon` reaches the CLI word
+    // for word -- and the refusal lands where the flag is defined.
+    const { world, clock } = await seated($, on)
 
     const answer = (await $.command.run(command('msagent-tuner', '--model qwen --goal soon'))) as { text: string }
 
-    expect(answer.text).toContain('--goal takes a positive percentage')
-    expect(world.spawns).toEqual([])
+    await clock.advance(200)
+
+    expect(answer.text).toContain('starting qwen')
+    expect(world.spawns[0]?.argv.slice(-2)).toEqual(['--arg=--goal', '--arg=soon'])
   })
 
 
@@ -94,14 +118,14 @@ describe('the commands a session gets', () => {
 
     const answer = (await $.command.run(command('msagent-tuner', '--model Qwen3-30B-A3B'))) as { text: string }
 
-    expect(answer.text).toContain('repoRoot')
+    expect(answer.text).toContain('no msagent checkout')
     expect(world.opened).toEqual([])
     expect(world.spawns).toEqual([])
   })
 
-  test('with no checkout anywhere, the repository inside the plugin is the repo', async ($, on) => {
-    // No repoRoot, nothing on the cwd's tree: the msagent repository the
-    // plugin ships is what the run is started from.
+  test('with no checkout on the session\'s tree, the engine inside the plugin is the repo', async ($, on) => {
+    // Nothing on the cwd's tree: the engine the plugin ships (its own src/) is
+    // what the run is started from.
     const pluginRoot = import.meta.url.replace(/^file:\/\//, '').replace(/\/tests\/.*$/, '')
     const { world, clock } = await seated($, on, RUN_CHUNKS, [`${pluginRoot}/src/run.py`])
 
@@ -113,9 +137,9 @@ describe('the commands a session gets', () => {
     expect(argv[argv.indexOf('--repo') + 1]).toBe(pluginRoot)
   })
 
-  test('a checkout the session stands in wins over the repository inside the plugin', async ($, on) => {
-    // The repository the plugin ships is the fallback: a tree the person is
-    // working in reads its own live code, never the plugin's copy.
+  test('a checkout the session stands in wins over the engine inside the plugin', async ($, on) => {
+    // The engine the plugin ships is the fallback: a tree the person is working
+    // in reads its own live code, never the plugin's copy.
     const pluginRoot = import.meta.url.replace(/^file:\/\//, '').replace(/\/tests\/.*$/, '')
     const { world, clock } = await seated($, on, RUN_CHUNKS, [...CHECKOUT, `${pluginRoot}/src/run.py`])
 
@@ -141,15 +165,18 @@ describe('the commands a session gets', () => {
 
     expect(argv).toContain('bridge')
     expect(argv).toContain('--start')
-    expect(argv[argv.indexOf('--max-turns') + 1]).toBe('12')
-    expect(argv[argv.indexOf('--goal') + 1]).toBe('8')
+    expect(argv[argv.indexOf('--model') + 1]).toBe('Qwen3-30B-A3B')
     expect(argv[argv.indexOf('--config') + 1]).toBe('e2e_config.yaml')
-    expect(argv[argv.indexOf('--run-dir') + 1]).toContain('/artifacts/plugin-runs/tuner-')
+    expect(argv[argv.indexOf('--run-dir') + 1]).toMatch(/\/runs\/Qwen3-30B-A3B-\d{8}$/)
+    expect(
+      argv.filter(word => word.startsWith('--arg=')),
+      'the run\'s own flags reach the bridge one word per --arg, in the order typed',
+    ).toEqual(['--arg=--max-turns', '--arg=12', '--arg=--goal', '--arg=8'])
     const pluginRoot = import.meta.url.replace(/^file:\/\//, '').replace(/\/tests\/.*$/, '')
     expect(world.spawns[0]?.cwd).toBe(pluginRoot)
   })
 
-  test('a started run is named by a stamped clock, not by a promise', async ($, on) => {
+  test('a started run is named by a stamped clock, to the minute', async ($, on) => {
     // The host's `clock.now` resolves; reading it as a number gave `NaNNaNNaN`
     // directory names, which sort nowhere and read as a broken plugin.
     const { world, clock } = await seated($, on)
@@ -159,7 +186,39 @@ describe('the commands a session gets', () => {
 
     const runDir = world.spawns[0]?.argv[world.spawns[0]?.argv.indexOf('--run-dir') + 1] ?? ''
 
-    expect(runDir).toMatch(/\/artifacts\/plugin-runs\/tuner-qwen-\d{8}-\d{6}$/)
+    expect(runDir).toMatch(/\/runs\/qwen-\d{8}$/)
+  })
+
+  test('a second run in the same minute takes a number, so it never lands on the first one\'s directory', async ($, on) => {
+    const { world, clock } = await seated($, on)
+
+    await $.command.run(command('msagent-tuner', '--model qwen'))
+    await clock.advance(200)
+
+    const first = world.spawns[0]?.argv[world.spawns[0]?.argv.indexOf('--run-dir') + 1] ?? ''
+
+    world.put(first)
+    await $.command.run(command('msagent-tuner', '--model qwen'))
+    await clock.advance(200)
+
+    const second = world.spawns[1]?.argv[world.spawns[1]?.argv.indexOf('--run-dir') + 1] ?? ''
+
+    expect(second, 'the stamp alone would point two runs at one directory').toMatch(/-\d+$/)
+    expect(second).not.toBe(first)
+  })
+
+  test('a run directory typed on the line is watched as it was named, with no number after it', async ($, on) => {
+    // The `-2` is for a directory the pane made up itself; the person naming
+    // one is the one who knows, even when the directory is already there.
+    const { world, clock } = await seated($, on, [], [...CHECKOUT, `${CWD}/runs/my-run`])
+
+    await $.command.run(command('msagent-tuner', '--model qwen --run-dir runs/my-run'))
+    await clock.advance(200)
+
+    const argv = world.spawns[0]?.argv ?? []
+
+    expect(argv[argv.indexOf('--run-dir') + 1]).toBe(`${CWD}/runs/my-run`)
+    expect(argv.filter(word => word.startsWith('--arg=')), 'a lifted word never reaches the run').toEqual([])
   })
 
   test('a run started with --dry-run says so to the bridge', async ($, on) => {
@@ -171,10 +230,19 @@ describe('the commands a session gets', () => {
     expect(world.spawns[0]?.argv.slice(-1)).toEqual(['--arg=--dry-run'])
   })
 
+  test('the words after the three the plugin lifts reach the bridge in the order they were typed', async ($, on) => {
+    const { world, clock } = await seated($, on)
+
+    await $.command.run(command('msagent-tuner', '--model qwen --dataset a.jsonl --max-rounds 5'))
+    await clock.advance(200)
+
+    expect(world.spawns[0]?.argv.slice(-4)).toEqual(['--arg=--dataset', '--arg=a.jsonl', '--arg=--max-rounds', '--arg=5'])
+  })
+
   test('watching a run that is not there is refused before anything starts', async ($, on) => {
     const { world } = await seated($, on)
 
-    const answer = (await $.command.run(command('msagent-watch2', 'artifacts/runs/nope'))) as { text: string }
+    const answer = (await $.command.run(command('msagent-watch', 'artifacts/runs/nope'))) as { text: string }
 
     expect(answer.text).toContain('is not there')
     expect(world.spawns).toEqual([])
@@ -183,7 +251,7 @@ describe('the commands a session gets', () => {
   test('watching a run that is there attaches without starting one', async ($, on) => {
     const { world, clock } = await seated($, on, TRACE_ROWS, [...CHECKOUT, RUN_DIR])
 
-    await $.command.run(command('msagent-watch2', 'artifacts/runs/a'))
+    await $.command.run(command('msagent-watch', 'artifacts/runs/a'))
     await clock.advance(500)
 
     const argv = world.spawns[0]?.argv ?? []
@@ -192,16 +260,64 @@ describe('the commands a session gets', () => {
     expect(argv[argv.indexOf('--run-dir') + 1]).toBe(RUN_DIR)
   })
 
-  test('close takes the pane away and leaves the run alone', async ($, on) => {
+  test('resuming a run that is not there is refused before anything starts', async ($, on) => {
+    const { world } = await seated($, on)
+
+    const answer = (await $.command.run(command('msagent-resume', 'artifacts/runs/nope'))) as { text: string }
+
+    expect(answer.text).toContain('is not there')
+    expect(world.spawns).toEqual([])
+  })
+
+  test('resuming a run runs it again rather than watching it, and follows it from here', async ($, on) => {
+    const { world, clock } = await seated($, on, TRACE_ROWS, [...CHECKOUT, RUN_DIR])
+
+    const answer = (await $.command.run(command('msagent-resume', 'artifacts/runs/a'))) as { text: string }
+
+    await clock.advance(500)
+
+    const argv = world.spawns[0]?.argv ?? []
+
+    expect(answer.text).toContain(`resuming a in ${RUN_DIR}`)
+    expect(argv).toContain('--resume')
+    expect(argv, 'a resume is not an attach and not a new run').not.toContain('--start')
+    expect(argv[argv.indexOf('--run-dir') + 1]).toBe(RUN_DIR)
+    expect(argv, 'the run records its own model and config').not.toContain('--model')
+    expect(argv).not.toContain('--config')
+  })
+
+  test('a resume flag typed on the line reaches the resume untouched', async ($, on) => {
+    const { world, clock } = await seated($, on, TRACE_ROWS, [...CHECKOUT, RUN_DIR])
+
+    await $.command.run(command('msagent-resume', 'artifacts/runs/a --unblock'))
+    await clock.advance(200)
+
+    expect(world.spawns[0]?.argv.slice(-1)).toEqual(['--arg=--unblock'])
+  })
+
+  test('a resume naming no run is refused, and says what to name', async ($, on) => {
+    const { world } = await seated($, on)
+
+    const answer = (await $.command.run(command('msagent-resume', '--unblock'))) as { text: string }
+
+    expect(answer.text).toContain('name the run to resume')
+    expect(world.spawns).toEqual([])
+  })
+
+  test('the run survives the window being closed under it', async ($, on) => {
+    // The pane is the engine's window: closing it is the person's act (or the
+    // engine's), never a button of the plugin's -- so the plugin has no press
+    // to offer here, and no command of its own that closes one.
     const { world, clock } = await seated($, on)
 
     await $.command.run(command('msagent-tuner', '--model qwen'))
     await clock.advance(300)
-    await $.command.run(command('msagent-close2', ''))
-    await clock.advance(100)
 
-    expect(world.closed).toEqual([PANE_ID])
-    expect(world.runs, 'no run is stopped by closing a pane').toEqual([])
+    const drawn = await drawnOf($)
+    const keys = elementsOf(drawn, 'Button').map(button => (button.props as { key?: string }).key)
+
+    expect(keys, 'the footer carries the run\'s controls and no window control').not.toContain('hide')
+    expect(world.closed).toEqual([])
   })
 })
 
@@ -245,7 +361,7 @@ describe('the pane it draws', () => {
   test('a pane that fell back to the trace says trace, not transcript', async ($, on) => {
     const { clock } = await seated($, on, TRACE_ROWS, [...CHECKOUT, RUN_DIR])
 
-    await $.command.run(command('msagent-watch2', 'artifacts/runs/a'))
+    await $.command.run(command('msagent-watch', 'artifacts/runs/a'))
     await clock.advance(500)
 
     const drawn = await drawnOf($)
@@ -322,20 +438,6 @@ describe('the pane it draws', () => {
       'Independent review complete for scope=main.',
     )
   })
-
-  test('with the pane closed, one row above the prompt says where the run stands', async ($, on) => {
-    const { clock } = await seated($, on, RUN_CHUNKS)
-
-    await $.command.run(command('msagent-tuner', '--model qwen'))
-    await clock.advance(500)
-    await $.command.run(command('msagent-close2', ''))
-    await clock.advance(100)
-
-    const bar = textOf(await $.ui.render(BAND))
-
-    expect(bar).toContain('tuner-test-demo')
-    expect(bar).toContain('show tuner')
-  })
 })
 
 describe('the buttons that act on the run', () => {
@@ -361,20 +463,21 @@ describe('the buttons that act on the run', () => {
     expect(open, 'and the lines it read are under it').toContain('.venv')
   })
 
-  test('pause runs the CLI a person would type', async ($, on) => {    const { world, clock } = await seated($, on, LIVE_ROWS)
+  test('the footer offers stop, and nothing else', async ($, on) => {
+    const { world, clock } = await seated($, on, LIVE_ROWS)
 
     await $.command.run(command('msagent-tuner', '--model qwen'))
     await clock.advance(500)
 
-    await press($, 'pause')
-    await clock.advance(100)
+    const drawn = await drawnOf($)
 
-    const argv = world.runs[0]?.argv ?? []
-
-    expect(argv).toContain('tuner')
-    expect(argv).toContain('pause')
-    expect(argv[argv.length - 1]).toBe('--json')
-    expect(world.toasts.some(toast => toast.includes('pause sent'))).toBe(true)
+    expect(drawn).toContain('stop')
+    // The pane's own buttons are the run's controls and nothing else: closing
+    // the window is the engine's, and `tuner pause` exists in the engine but its
+    // path through the pane has not been watched end to end.
+    expect(drawn).not.toContain('hide')
+    expect(drawn).not.toContain('pause')
+    expect(world.runs).toEqual([])
   })
 
   test('stop asks once more before it terminates anything', async ($, on) => {
@@ -396,7 +499,7 @@ describe('the buttons that act on the run', () => {
     expect(world.toasts.some(toast => toast.includes('stop sent'))).toBe(true)
   })
 
-  test('a stop also ends the serves the run recorded', async ($, on) => {
+  test('a stop is the whole stop: one command, and nothing the pane adds after it', async ($, on) => {
     const { world, clock } = await seated($, on, LIVE_ROWS)
 
     await $.command.run(command('msagent-tuner', '--model qwen'))
@@ -407,24 +510,29 @@ describe('the buttons that act on the run', () => {
     await press($, 'stop')
     await clock.advance(500)
 
-    // `tuner stop` leaves the serve holding the port and the cards; the pane
-    // asks the bridge to end exactly what the run's own event log recorded
-    const cleanup = world.runs.find(run => run.argv.includes('--stop-services'))
+    // `tuner stop` is the whole stop: the orchestration lands its account, then
+    // sweeps the agent processes it spawned, then releases the serve it started.
+    // The pane adds no step of its own -- a second command would be a second
+    // opinion about what stopping means, and the run's own side owns that.
+    expect(world.runs, 'one command, no cleanup of the pane’s own').toHaveLength(1)
 
-    expect(cleanup).toBeDefined()
-    expect(cleanup?.argv.includes('bridge')).toBe(true)
-    expect(cleanup?.argv[cleanup.argv.indexOf('--run-dir') + 1]).toContain('/artifacts/plugin-runs/tuner-')
+    const argv = world.runs[0]?.argv ?? []
+
+    expect(argv.slice(2, 4)).toEqual(['tuner', 'stop'])
+    // The pane holds the directory the run itself reported, so that is the run
+    // the stop names -- not the one the plugin guessed before it started.
+    expect(argv[argv.indexOf('stop') + 1]).toBe('/work/artifacts/plugin-runs/tuner-test-demo')
   })
 
-  test('a golden dataset named on the command line reaches the run', async ($, on) => {
+  test('a flag the plugin does not carry reaches the run after --, unchanged', async ($, on) => {
     const { world, clock } = await seated($, on)
 
-    await $.command.run(command('msagent-tuner', '--model qwen --dataset conf/golden_prompts.jsonl'))
+    await $.command.run(command('msagent-tuner', '--model qwen -- --dataset conf/golden_prompts.jsonl'))
     await clock.advance(200)
 
     const argv = world.spawns[0]?.argv ?? []
 
-    expect(argv[argv.indexOf('--dataset') + 1]).toBe('conf/golden_prompts.jsonl')
+    expect(argv.slice(-2)).toEqual(['--arg=--dataset', '--arg=conf/golden_prompts.jsonl'])
   })
 
   test('an armed stop disarms itself, so a later press cannot kill a run by accident', async ($, on) => {
@@ -440,7 +548,7 @@ describe('the buttons that act on the run', () => {
     expect(world.runs).toEqual([])
   })
 
-  test('a run that would not pause says what the CLI said', async ($, on) => {
+  test('a stop that fails says what the CLI said', async ($, on) => {
     const { world, clock } = await seated($, on, LIVE_ROWS)
 
     await $.command.run(command('msagent-tuner', '--model qwen'))
@@ -448,7 +556,9 @@ describe('the buttons that act on the run', () => {
 
     world.runResult = { code: 1, stdout: '', stderr: 'no run.pid in that directory' }
 
-    await press($, 'pause')
+    await press($, 'stop')
+    await clock.advance(100)
+    await press($, 'stop')
     await clock.advance(100)
 
     expect(world.toasts.some(toast => toast.includes('no run.pid'))).toBe(true)
@@ -474,28 +584,17 @@ describe('what the terminal accepts', () => {
 
     for (const bodyColumns of [26, 48, 96]) {
       expect(
-        await accepted($)({ ...PANE, plugin: 'msagent-tuner2', props: { ...PANE.props, bodyColumns, scroll: { offset: 0, bodyRows: 40 } } }),
+        await accepted($)({ ...PANE, plugin: 'msagent-tuner', props: { ...PANE.props, bodyColumns, scroll: { offset: 0, bodyRows: 40 } } }),
       ).toBe('terminal')
     }
 
     expect(
       await accepted($)({
         ...PANE,
-        plugin: 'msagent-tuner2',
+        plugin: 'msagent-tuner',
         props: { ...PANE.props, placement: 'inline', bodyColumns: 100, scroll: { offset: 0, bodyRows: 8 } },
       }),
     ).toBe('terminal')
-  })
-
-  test('the bar above the prompt is drawn by the terminal', async ($, on) => {
-    const { clock } = await seated($, on, RUN_CHUNKS)
-
-    await $.command.run(command('msagent-tuner', '--model qwen'))
-    await clock.advance(500)
-    await $.command.run(command('msagent-close2', ''))
-    await clock.advance(100)
-
-    expect(await accepted($)({ ...BAND, plugin: 'msagent-tuner2' })).toBe('terminal')
   })
 })
 
@@ -529,7 +628,7 @@ describe('where the pane sits when it opens', () => {
     await $.command.run(command('msagent-tuner', '--model qwen'))
     await clock.advance(500)
 
-    expect(world.opened).toEqual([{ id: PANE_ID, title: 'msAgent Tuner 2' }])
+    expect(world.opened).toEqual([{ id: PANE_ID, title: 'msAgent Tuner' }])
     expect(await drawnOf($), 'the last rows the body holds are the ones the window shows').toContain('sentence number 29')
     expect(await drawnOf($), 'the rows before the window wait under it').not.toContain('sentence number 0')
   })
@@ -565,10 +664,10 @@ describe('where the pane sits when it opens', () => {
   test('watching a run opens the pane the same way, seated at the end', async ($, on) => {
     const { world, clock } = await seated($, on, TRACE_ROWS, [...CHECKOUT, RUN_DIR])
 
-    await $.command.run(command('msagent-watch2', 'artifacts/runs/a'))
+    await $.command.run(command('msagent-watch', 'artifacts/runs/a'))
     await clock.advance(500)
 
-    expect(world.opened).toEqual([{ id: PANE_ID, title: 'msAgent Tuner 2' }])
+    expect(world.opened).toEqual([{ id: PANE_ID, title: 'msAgent Tuner' }])
     expect(await drawnOf($)).toContain('Tuner')
   })
 })
