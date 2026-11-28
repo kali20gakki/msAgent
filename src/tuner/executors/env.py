@@ -59,6 +59,7 @@ RESOLVE_CANN_SCRIPT = "resolve_cann_version.py"
 RESOLVED_REL_PATH = "baseline/resolved.json"
 PREFLIGHT_REPORT_REL_PATH = "baseline/preflight_report.json"
 PREFLIGHT_LOG_REL_PATH = "state/preflight.log"
+AISBENCH_ENV_REPORT_REL_PATH = "state/aisbench_env_report.json"
 VERSIONS_REL_PATH = "baseline/env_versions.json"
 # 仅记录用户起服配方是否启用画像，编排层不据此要求采集或解析。
 PROFILER_FLAG = "--profiler-config"
@@ -452,6 +453,11 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     chosen = interpreter or configured
     if chosen:
         args += ["--python", chosen]
+    # 报告走文件面（152906 定谳）：usercustomize 在 site 阶段 import vllm
+    # 会向 stdout 打横幅——stdout 整体 json.loads 的口径冻结面被污染。
+    # 报告落文件后从文件读（ScriptRunner.run 的 output_path 面），stdout
+    # 只留日志面。
+    args += ["--output", str(deps.run_dir / AISBENCH_ENV_REPORT_REL_PATH)]
 
     result = deps.scripts.run(
         BENCHMARK_SKILL,
@@ -459,6 +465,7 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         args,
         timeout_sec=params.get("timeout_sec", 300),
         log_path=deps.run_dir / PREFLIGHT_LOG_REL_PATH,
+        output_path=deps.run_dir / AISBENCH_ENV_REPORT_REL_PATH,
     )
     ok = result.ok
     gpqa_dir = (resolved.get("aisbench_args") or {}).get("gpqa_dataset_dir")
@@ -498,20 +505,27 @@ def check_aisbench(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     # run 根落 bench_spec.json。brief 的 bench_protocol 引用它，各域同引
     # 同 hash。版本取自检查报告的 package_version（脚本探测的装机包版本），
     # 报告不给版本＝任务失败（fail-closed：spec 钉不住版本就不冻）。
+    # 取数面（152906 定谳）：报告走文件面（--output），stdout 被环境横幅
+    # 污染过——文件读不到/解析不了时退回 stdout 清洗面（_clean_output 同
+    # 款噪声清单），两面都拿不到才 fail-closed。
     tool_version: str | None = None
-    if result.stdout:
+    report: dict[str, Any] | None = None
+    if result.output is not None:
+        report = result.output if isinstance(result.output, dict) else None
+    if report is None and result.stdout:
         try:
             report = json.loads(result.stdout)
         except json.JSONDecodeError:
             report = None
-        if isinstance(report, dict):
-            probed_version = report.get("package_version")
-            if isinstance(probed_version, str) and probed_version.strip():
-                tool_version = probed_version.strip()
+    if report is not None:
+        probed_version = report.get("package_version")
+        if isinstance(probed_version, str) and probed_version.strip():
+            tool_version = probed_version.strip()
     if tool_version is None:
         return failed(
             "基准口径 spec 冻结失败：检查报告未给出 ais-bench-benchmark 的"
-            " package_version——spec 的 tool_version 无从钉住，量具口径不能冻结",
+            " package_version——spec 的 tool_version 无从钉住，量具口径不能冻结"
+            "（报告面：文件缺/解析失败+stdout 污染）",
             ERROR_ENVIRONMENT,
         )
     if resolved.get("deployment") is not None:

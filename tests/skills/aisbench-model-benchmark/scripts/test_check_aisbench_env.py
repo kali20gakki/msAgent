@@ -176,3 +176,24 @@ def test_clean_output_full_probe_replay_of_131101():
     assert cleaned == "/usr/local/python3.12.13"
     # 同款输入喂给同款「最后一行」解析:修前得到 warning 行,修后得到 prefix
     assert cleaned.splitlines()[-1] == "/usr/local/python3.12.13"
+
+
+# ------------------------------------------------- --output 文件面(152906)
+
+
+def test_output_flag_writes_report_to_file(tmp_path, capsys):
+    """152906 定谳的修复面:--output 让报告落文件(stdout 面可能被
+    usercustomize 横幅污染,文件面是唯一可信读取点);stdout 照打(日志面
+    兼容);tmp+replace 原子写,不留半截文件。"""
+    import json as _json
+
+    # 检查退出码非 0(环境不全)但文件必须已落盘且是合法 JSON
+    import subprocess
+    import sys as _sys
+    out_file = tmp_path / "nested2" / "report.json"
+    subprocess.run(
+        [_sys.executable, str(SCRIPT), "--output", str(out_file)],
+        capture_output=True, text=True, timeout=120)
+    assert out_file.is_file(), "--output 必须无条件落盘(检查失败也要有报告可查)"
+    body = _json.loads(out_file.read_text(encoding="utf-8"))
+    assert "ok" in body and "problems" in body

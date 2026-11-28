@@ -37,6 +37,7 @@ import re
 import shlex
 import subprocess
 import sys
+from pathlib import Path
 
 SUPPORTED_PYTHON = ("3.10", "3.11", "3.12")
 PACKAGE_NAME = "ais-bench-benchmark"
@@ -268,6 +269,11 @@ def main() -> int:
                              "再退回 PATH 里的 python3/python）。不要依赖 PATH 顺序")
     parser.add_argument("--ais-bench", default=None,
                         help="ais_bench 可执行文件绝对路径；给出时优先使用，不再依赖 PATH/env_cmd")
+    parser.add_argument("--output", default=None,
+                        help="检查报告 JSON 落盘路径（缺省只打 stdout）。152906 定谳：环境里"
+                        " usercustomize 在 site 阶段 import vllm，stdout 会被横幅污染——"
+                        "报告写文件后调用方从文件读，stdout 面的噪声不再能破坏报告。"
+                        "落盘侧 fail-closed：路径不可写即失败（报告必须可信）")
     args = parser.parse_args()
 
     probed: list[str] = []
@@ -369,7 +375,16 @@ def main() -> int:
             problems.append(f"ais_bench -h 加载失败（exit {code}）：{out[:300]}")
 
     result["ok"] = not problems
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    report_json = json.dumps(result, indent=2, ensure_ascii=False)
+    if args.output:
+        # fail-closed：报告必须可信地落盘——写失败宁可检查失败（调用方按
+        # 报告缺失处置），也不静默退回 stdout（那正是被污染的面）
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_name(out_path.name + ".tmp")
+        tmp.write_text(report_json + "\n", encoding="utf-8")
+        tmp.replace(out_path)
+    print(report_json)
     if not result["ok"]:
         print("[HINT] 修复方式（按 problems 逐项处理）：", file=sys.stderr)
         for line in INSTALL_HINT:
