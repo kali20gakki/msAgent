@@ -96,7 +96,34 @@ def run(cmd: list[str], env_cmd: str | None = None) -> tuple[int, str]:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=180)
     except (OSError, subprocess.TimeoutExpired) as e:
         return 127, f"[exec-error] {type(e).__name__}: {e}"
-    return proc.returncode, (proc.stdout + proc.stderr).strip()
+    return proc.returncode, _clean_output(proc.stdout, proc.stderr)
+
+
+def _clean_output(stdout: str, stderr: str) -> str:
+    """合并输出并剥离环境污染行（PF-7 误拦 131101 定谳的修复）。
+
+    vllm_ascend 在 KP 补丁栈改码后的环境里，**任何 import 都会向 stderr 打
+    ``WARNING:gdn_patch_rewire: ... wired: ...``**（patch hook 的运行时
+    warning）——本脚本此前把 stdout+stderr 合流后按「最后一行」解析
+    （prefix/bin_dir/package_version 三个探针都这么读），warning 恰好最后
+    打，把 prefix 顶掉 → same_env 判 false → PF-7 拦停。所以这里按行过滤：
+    vLLM 启动横幅（INFO 前缀）、transformers 的弃用提示（反引号包裹）、
+    gdn patch warning——全是「不携带本脚本所消费信息」的行。标记行
+    （PKG_OK/RUNTIME_OK/绝对路径/sys.prefix 输出）永不被误伤：过滤只删
+    「已知形态的噪声」，不猜内容。
+    """
+    merged = (stdout + stderr).strip()
+    if not merged:
+        return ""
+    kept: list[str] = []
+    for line in merged.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith(("INFO ", "WARNING:gdn_patch_rewire", "`")):
+            continue
+        kept.append(s)
+    return "\n".join(kept)
 
 
 def same_environment(ais_bench: str, prefix: str) -> bool:
