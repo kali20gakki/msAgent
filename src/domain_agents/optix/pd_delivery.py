@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import time
 import re
 import shlex
 import tomllib
@@ -226,8 +228,15 @@ def build_proposal(brief, workspace, run_dir):
         raise ValueError("OptiX output throughput cannot represent the requested objective")
     if not run_dir.is_relative_to(workspace):
         raise ValueError("OptiX run directory must be inside the domain workspace")
-    verification = json.loads((run_dir / "pd_search_summary.json").read_text(encoding="utf-8"))["verification"]
-    if verification.get("status") != "verified":
+    summary_path = run_dir / "pd_search_summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
+    verification = summary.get("verification") or {}
+    try:
+        cutoff = float(os.environ.get("TUNER_OPTIX_DEADLINE_EPOCH", "nan"))
+    except ValueError:
+        cutoff = float("nan")
+    budget_fallback = verification.get("status") != "verified" and math.isfinite(cutoff) and time.time() >= cutoff
+    if verification.get("status") != "verified" and not budget_fallback:
         raise ValueError("OptiX independent PD verification is incomplete")
     baseline = verification_anchor(run_dir, "baseline")
     winner = verification_anchor(run_dir, "winner")
@@ -243,7 +252,9 @@ def build_proposal(brief, workspace, run_dir):
         if not matches or any(key not in before or key not in after or before[key] != after[key] for key in matches):
             raise ValueError(f"cannot verify forbidden change: {item}")
     benchmark = baseline["expected"]["benchmark_spec"]
-    if benchmark != winner["expected"]["benchmark_spec"] or benchmark != verification["benchmark_spec"]:
+    if benchmark != winner["expected"]["benchmark_spec"] or (
+        not budget_fallback and benchmark != verification["benchmark_spec"]
+    ):
         raise ValueError("OptiX baseline and winner benchmark differ")
     spec_path = Path(brief["measurement_protocol"]["bench_protocol"]["spec_file"]["path"]).resolve()
     if spec_path not in {Path(p).resolve() for p in brief["process"]["read_only_paths"]}:
@@ -261,7 +272,7 @@ def build_proposal(brief, workspace, run_dir):
     settings = optix_settings(brief) if brief.get("baseline_reference") else {"allow_concurrency_search": False}
     if not matches_tuner_workload(benchmark, expected, before, after, settings["allow_concurrency_search"]):
         raise ValueError("OptiX benchmark differs from Tuner frozen workload")
-    if (
+    if not budget_fallback and (
         verification["winner_params"] != after
         or verification["winner_config_sha256"] != winner["expected"]["config_sha256"]
     ):
@@ -275,37 +286,83 @@ def build_proposal(brief, workspace, run_dir):
         changes["deployment.layout"] = {"baseline": old_layout, "winner": new_layout}
     if not changes:
         raise ValueError("OptiX winner has no change from baseline")
-    medians = {}
-    for side in ("baseline", "winner"):
-        group = verification["sides"][side]
-        if group.get("status") != "verified":
-            raise ValueError(f"OptiX {side} verification is incomplete")
-        values = [(record.get("performance") or {}).get("generate_speed") for record in group["measurements"]]
-        if not values or any(
-            isinstance(v, bool) or not isinstance(v, (float, int)) or not math.isfinite(v) or v <= 0 for v in values
+    if budget_fallback:
+        best_path = run_dir / "best_result.json"
+        best = json.loads(best_path.read_text(encoding="utf-8"))
+        match = re.fullmatch(r"(results\.round-\d+\.json)#trials\[(\d+)\]", best.get("source_ref", ""))
+        if not match:
+            raise ValueError("OptiX winner source is not an archived search trial")
+        trial_path = run_dir / match.group(1)
+        trial = json.loads(trial_path.read_text(encoding="utf-8"))["trials"][int(match.group(2))]
+        speed = (trial.get("performance") or {}).get("generate_speed")
+        if (
+            trial.get("candidate_id") != best.get("candidate_id")
+            or trial.get("params") != after
+            or trial.get("error")
+            or trial.get("slo_violated") is not False
+            or (trial.get("metadata", {}).get("deployment_proposal") or {}).get("purpose", "search") != "search"
         ):
-            raise ValueError(f"OptiX {side} has no valid measured output throughput")
-        medians[side] = median(values)
-    delta = (medians["winner"] / medians["baseline"] - 1) * 100
-    refs = [str((run_dir / name).relative_to(workspace)) for name in ("best_result.json", "pd_search_summary.json")]
+            raise ValueError("OptiX winner is not a cleaned, successful, SLO-compliant search trial")
+        if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not math.isfinite(speed) or speed <= 0:
+            raise ValueError("OptiX winner is not a cleaned, successful, SLO-compliant search trial")
+        if (
+            after_launch.get("purpose") != "search"
+            or after_launch.get("outcome") != "measured"
+            or after_launch.get("cleanup_confirmed") is not True
+            or after_launch.get("candidate_id") != best.get("candidate_id")
+        ):
+            raise ValueError("OptiX winner is not a cleaned, successful, SLO-compliant search trial")
+        delta = 0.0
+        observed = {
+            "metric": "output_tokens_per_second",
+            "winner": speed,
+            "independent_verification": "incomplete",
+            "source_ref": best["source_ref"],
+        }
+        protocol = "OptiX PD search trial; deadline fallback"
+        conditions = "0 为未声明收益占位值；搜索候选待 Tuner 独立验收"
+        refs = [str(path.relative_to(workspace)) for path in (best_path, run_dir / "baseline.json", trial_path)]
+        if summary_path.is_file():
+            refs.append(str(summary_path.relative_to(workspace)))
+    else:
+        medians = {}
+        for side in ("baseline", "winner"):
+            group = verification["sides"][side]
+            if group.get("status") != "verified":
+                raise ValueError(f"OptiX {side} verification is incomplete")
+            values = [(record.get("performance") or {}).get("generate_speed") for record in group["measurements"]]
+            if not values or any(
+                isinstance(v, bool) or not isinstance(v, (float, int)) or not math.isfinite(v) or v <= 0 for v in values
+            ):
+                raise ValueError(f"OptiX {side} has no valid measured output throughput")
+            medians[side] = median(values)
+        delta = (medians["winner"] / medians["baseline"] - 1) * 100
+        observed = {"metric": "output_tokens_per_second", **medians}
+        protocol = "OptiX PD independent repetitions"
+        conditions = "OptiX 输出 token/s 独立复测；Tuner 尚未验收；brief throughput_qps 为历史命名"
+        refs = [str((run_dir / name).relative_to(workspace)) for name in ("best_result.json", "pd_search_summary.json")]
     proposal = {
         "id": "optix-pd-delta",
         "priority": 1,
         "title": "OptiX PD 参数差异",
         "kind": "pd_parameter_delta",
         "change": {"serving_flags": {}, "env": {}, "files": [], "pd_parameter_delta": changes},
-        "rationale": "OptiX 真实寻优及独立复测的 P/D 参数差异。",
+        "rationale": (
+            "OptiX 搜索实测候选，因预算到期未完成独立复测；待 Tuner 验收。"
+            if budget_fallback
+            else "OptiX 真实寻优及独立复测的 P/D 参数差异。"
+        ),
         "evidence_refs": refs,
         "expected_effect": {
             "metric": "output_tokens_per_second",
             "delta_pct": delta,
             "confidence": "low",
-            "conditions": "OptiX 输出 token/s 独立复测；Tuner 尚未验收；brief throughput_qps 为历史命名",
+            "conditions": conditions,
         },
         "internal_validation": {
             "self_tested": True,
-            "protocol": "OptiX PD independent repetitions",
-            "observed": {"metric": "output_tokens_per_second", **medians},
+            "protocol": protocol,
+            "observed": observed,
         },
         "reversible": True,
         "artifacts": refs,

@@ -33,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["TUNER_OPTIX_DEADLINE_EPOCH"] = str(time.time() + seconds)
     os.environ["TUNER_PYTHON"] = sys.executable
     try:
-        return sdk_entry.main(["--config", config, "--role", "optix", *args])
+        return sdk_entry.main(["--config", config, "--role", "optix", *args], cooperative_budget=True)
     finally:
         if previous is None:
             os.environ.pop("TUNER_OPTIX_DEADLINE_EPOCH", None)

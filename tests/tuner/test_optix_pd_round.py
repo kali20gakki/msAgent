@@ -122,8 +122,8 @@ def test_wrong_optix_interpreter_is_rejected(tmp_path, monkeypatch):
 
 def test_expired_lease_rejects_before_launch(tmp_path, monkeypatch):
     brief, run_dir = setup_round(tmp_path, monkeypatch, "")
-    monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", str(time.time() + 100))
-    with pytest.raises(ValueError, match="cleanup reserve"):
+    monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", str(time.time() - 1))
+    with pytest.raises(ValueError, match="search deadline reached"):
         pd_round.run_round(brief, run_dir, 1)
 
 
@@ -152,3 +152,26 @@ def test_slo_converts_tuner_milliseconds_and_rejects_disabled_penalty():
     config["tpot_penalty"] = 0
     with pytest.raises(ValueError, match="tpot SLO or penalty"):
         pd_round.validate_slo_document(config, brief)
+
+
+def test_inflight_round_can_finish_after_deadline(tmp_path, monkeypatch):
+    script = """def execute_round(root, number, attempt, purpose, prepare_only, runner):
+    runner(['python', '-m', 'optix', '-e', 'vllm_pd', '-b', 'ais_bench', '-c', str(root / 'round.toml')], check=True)
+    return 'finished'
+"""
+    brief, run_dir = setup_round(tmp_path, monkeypatch, script)
+    (run_dir / "round.toml").write_text("", encoding="utf-8")
+    monkeypatch.setattr(pd_round, "prepare_benchmark", lambda _: {})
+    monkeypatch.setattr(pd_round, "validate_benchmark_config", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pd_round, "validate_slo_document", lambda *args: None)
+    clock = [100.0]
+    monkeypatch.setattr(pd_round.time, "time", lambda: clock[0])
+    monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", "101")
+
+    def run(*args, **kwargs):
+        clock[0] = 102
+
+    monkeypatch.setattr(pd_round.subprocess, "run", run)
+    assert pd_round.run_round(brief, run_dir, 1) == "finished"
+    with pytest.raises(ValueError, match="search deadline reached"):
+        pd_round.run_round(brief, run_dir, 2)
