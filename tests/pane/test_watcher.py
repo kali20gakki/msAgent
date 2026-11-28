@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -272,6 +273,32 @@ def test_an_attach_reads_no_history_and_reports_the_state_it_found(tmp_path: Pat
     assert _of(rows, "run_phase") == [], "a history is not replayed into a pane that just opened"
     assert _of(rows, "run_state")[0]["phase"] == "KERNEL"
     assert _of(rows, "run_completed"), "a run attached to after it closed ends the watch at once"
+
+
+def test_an_attach_to_a_running_run_still_reads_the_agents_it_missed(tmp_path: Path) -> None:
+    """挂到一个仍在跑的 run：任务流水不重放，但 agent 的会话史照读。
+    """
+    run = tmp_path / "run"
+    shutil.copytree(FIXTURE_RUN, run)
+    events = run / "events" / "events.jsonl"
+    # 一个「还在跑」的 run：既没有 run_stopped，也没有走到 CLOSE 相位——
+    # watcher 认 CLOSE 就是认结束，两条少一条都会退回「已终止、从头读」。
+    kept = [
+        line
+        for line in events.read_text(encoding="utf-8").splitlines()
+        if line.strip() and '"run_stopped"' not in line and '"phase": "CLOSE"' not in line
+    ]
+    events.write_text("\n".join(kept) + "\n", encoding="utf-8")
+
+    buffer = io.StringIO()
+    watcher = Watcher(run, Emitter(buffer), fresh=False, poll_seconds=0.01, transcript_grace=0.0)
+    watcher._poll()
+
+    rows = [json.loads(line) for line in buffer.getvalue().splitlines() if line.strip()]
+
+    assert _of(rows, "agent_text"), "a late pane still reads what the agents said"
+    assert _of(rows, "tool_started"), "and the tools they ran"
+    assert _of(rows, "run_phase") == [], "the run's own task lines are still not replayed"
 
 
 def test_attaching_to_a_run_that_already_stopped_reads_its_whole_history() -> None:

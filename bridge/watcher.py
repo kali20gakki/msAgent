@@ -13,6 +13,14 @@ The watcher holds the only mutable state in the bridge and decides three things:
 
 Nothing here writes to the run directory: the bridge is a reader, and the only
 process it starts is the run itself, when it is asked to.
+
+A watch attached to a run that is still going does not replay the run's task
+lines into a pane that has just opened -- those are the control plane's account
+of steps already taken, and a hundred of them arriving at once say nothing a
+person can use. Agent conversations are a different matter: an agent row is a
+thing you open on purpose, so its transcript is read from its first byte whether
+this bridge saw it happen or arrived afterwards. A pane that attaches late shows
+the same words as one that did not -- it just does not shout them.
 """
 
 from __future__ import annotations
@@ -260,16 +268,6 @@ class Watcher:
         # its status file in place, and a read that lands on half of it holds
         # the last whole count rather than dropping the line's number.
         self._bench_live_held: dict[str, dict[str, Any]] = {}
-
-    @property
-    def _reads_history_from_start(self) -> bool:
-        """A run this bridge started, or one that has already stopped, is read whole.
-
-        The exception is a watch attached to a run that is still going: there the
-        pane joins the run where it is, and does not replay what happened before
-        it opened.
-        """
-        return self.is_fresh or self._is_terminal
 
     # ------------------------------------------------------------------ loop
 
@@ -1253,13 +1251,6 @@ class Watcher:
 
         agent.trace_tail = JsonlTail(invocation.trace_dir / "events.jsonl")
 
-        # A watch of a run that is still going starts where the run is: the
-        # history before the pane opened is not replayed into it. A run that has
-        # already stopped has no "still going" to protect -- its whole history is
-        # the thing worth reading, and it is read from the first byte.
-        if not self._reads_history_from_start:
-            agent.trace_tail.seek_to_end()
-
     def _learn_identity(self, invocation: Invocation) -> None:
         """Read the trace for identity only: which transcript this session writes.
 
@@ -1399,9 +1390,6 @@ class Watcher:
             if transcript is not None and transcript.exists():
                 agent.source = "claude-transcript"
                 agent.transcript_tail = JsonlTail(transcript)
-
-                if not self._reads_history_from_start:
-                    agent.transcript_tail.seek_to_end()
             elif self.clock() - agent.since >= self.transcript_grace:
                 if self.project_dir is None and not is_trace_writing(invocation.trace_dir / "events.jsonl"):
                     continue
