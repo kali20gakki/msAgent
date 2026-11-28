@@ -1,0 +1,10 @@
+{
+  "kind": "script",
+  "script": "gates/flow_gate.py",
+  "expect": "pass",
+  "mode": "failure",
+  "state_failures": [
+    "resource_exhausted",
+    "disk_low"
+  ]
+}

@@ -398,8 +398,8 @@ def test_missing_skip_key_defaults_to_registered_domain_route(tmp_path):
         assert coordinator._domain_routing_keys() == {  # noqa: SLF001
             "domain_registry_active": True,
             "domain_registry_errors": [],
-            # 11-19 收归：kernel 进链首位——首个未访即它
-            "domain_next_phase": pm.DOMAIN_KERNEL,
+            # 11-25 量化前置：链首是 quant——首个未访即它
+            "domain_next_phase": pm.DOMAIN_QUANT,
         }
         registry, errors = coordinator._domain_registry()  # noqa: SLF001
         assert not errors
@@ -409,8 +409,8 @@ def test_missing_skip_key_defaults_to_registered_domain_route(tmp_path):
 
 
 def test_routing_keys_name_the_first_unvisited_domain(tmp_path):
-    """链序缺省调：11-19 收归后链序 kernel→hyperparam——首未访＝kernel；
-    kernel 已访→hyperparam；两者都访→None（本宏周期链尽）。"""
+    """链序缺省调：11-25 量化前置后链序 quant→kernel→hyperparam——首未访＝
+    quant；quant 已访→kernel；kernel 已访→hyperparam；全访→None（本宏周期链尽）。"""
     run_dir = seed_run(tmp_path, plugins=PLUGINS_PROBE)
     coordinator = coordinator_for(run_dir)
     try:
@@ -418,10 +418,17 @@ def test_routing_keys_name_the_first_unvisited_domain(tmp_path):
         assert keys == {
             "domain_registry_active": True,
             "domain_registry_errors": [],
-            "domain_next_phase": pm.DOMAIN_KERNEL,
+            "domain_next_phase": pm.DOMAIN_QUANT,
         }
         coordinator.machine.state.history.extend(
-            [{"from": pm.PROFILE, "to": pm.DOMAIN_KERNEL}]
+            [{"from": pm.PROFILE, "to": pm.DOMAIN_QUANT}]
+        )
+        assert (
+            coordinator._domain_routing_keys()["domain_next_phase"]  # noqa: SLF001
+            == pm.DOMAIN_KERNEL
+        )
+        coordinator.machine.state.history.append(
+            {"from": pm.DOMAIN_QUANT, "to": pm.DOMAIN_KERNEL}
         )
         assert (
             coordinator._domain_routing_keys()["domain_next_phase"]  # noqa: SLF001
@@ -455,9 +462,10 @@ def test_visited_slots_stop_at_the_macro_cycle_boundary(tmp_path):
         # （它既是周期边界、也是 kernel 的进槽边——先收槽位再断边界），
         # 本周期已访只剩 kernel，下一个该走的是 hyperparam
         assert coordinator._domain_visited_slots() == {"kernel"}  # noqa: SLF001
+        # 量化前置后链首是 quant：新宏周期重画像前，链首的未访域是 quant
         assert (
             coordinator._domain_routing_keys()["domain_next_phase"]  # noqa: SLF001
-            == pm.DOMAIN_HYPERPARAM
+            == pm.DOMAIN_QUANT
         )
     finally:
         coordinator.close()

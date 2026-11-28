@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from tuner.domains import brief as dbrief
-from tuner.state.decision import declared_goal_pct, declared_latency_slo
+from tuner.state.decision import declared_latency_slo
 
 __all__ = [
     "KERNEL_RESULT_NAME",
@@ -81,16 +81,10 @@ def materialize_kernel_brief(
             if devices and isinstance(devices[0], dict) and devices[0].get("name"):
                 npu_type = str(devices[0]["name"])
 
-    # run 级增量目标折算成轴判式（未声明＝None＝判式回落「打过基线读数」）
+    # 吞吐目标折算已随 --goal 下线（11-25 D5）：brief 的 objective.user_goal
+    # 恒写 ``{"declared": false}``，判式回落「打过基线读数」。
     baseline_decl = _json_or_none(run_dir / "baseline" / "baseline.json")
-    goal_pct = declared_goal_pct(baseline_decl)
     user_goal = None
-    if goal_pct is not None:
-        user_goal = (
-            dbrief.DEFAULT_MAXIMIZE_AXIS,
-            ">",
-            float(baseline_median) * (1.0 + goal_pct / 100.0),
-        )
     # 延迟 SLO（绝对上限）＋无回退轴（相对回归）：声明过 SLO 的轴同时进
     # 两道门——上限管「不许超这个数」、回归轴管「不许比基线涨超 5%」。
     # 单源同一段声明，装配方负责合并（判卷两门各判各的）
@@ -108,8 +102,9 @@ def materialize_kernel_brief(
             str(item) for item in sorted(curated.rglob("*")) if item.is_file()
         )
     # 只从调用方的配置与历史调用传递读取范围，不探测/放行整个安装目录。
+    # ``tokenizer`` 是 resolver 落盘的键（``tokenizer_path`` 是历史别名，两读）。
     read_only = [str(value) for key in (
-        "vllm_ascend_root", "vllm_root", "model_path", "tokenizer_path",
+        "vllm_ascend_root", "vllm_root", "model_path", "tokenizer", "tokenizer_path",
     ) if isinstance((value := resolved.get(key)), str) and value.strip()]
     knowledge = resolved.get("knowledge", {})
     if isinstance(knowledge, dict) and knowledge.get("enabled", knowledge.get("required", True)) is True:
@@ -135,17 +130,26 @@ def materialize_kernel_brief(
     if plan is not None and plan.get("version") == 1:
         from tuner.domains.registry import builtin_registry
         registry = builtin_registry()
-        reserve = sum(registry.entry_for(s).min_run_window_s for s in plan["allocations"]
-                      if s != "kernel" and registry.entry_for(s) is not None)
+        # kernel 可能被 --skip-domains 跳过（量化前置后"只跑量化"是常用调试
+        # 跑法）——不在场时不参与 reserve 计算，不能直接解引用 None。
+        reserve = sum(
+            entry.min_run_window_s
+            for s in plan["allocations"]
+            if s != "kernel" and (entry := registry.entry_for(s)) is not None
+        )
         window_s = min(window_s, _DEFAULT_WINDOW_S)
         if time_budget is not None:
             window_s = min(window_s, int(time_budget["remaining_disposable_s"] - reserve))
-        if window_s < registry.entry_for("kernel").min_run_window_s:
+        kernel_entry = registry.entry_for("kernel")
+        if kernel_entry is not None and window_s < kernel_entry.min_run_window_s:
             raise ValueError("time budget cannot provide Kernel minimum window after reserving later roles")
 
     # 租借凭证（分型退役后恒为租借型）：授卡/授服务端口——卡号/端口解析
     # 复用域槽位同一套单源解析器（生成器内部解析器直用，再写一份必然漂移）
     grant = dbrief.lease_from_resolved(resolved, window_s)
+    # 量化底座（11-25 R2）：链首 quant 交卷后，kernel 的模型身份/起服 argv
+    # 统一切到量化权重；读侧白名单由生成器同处补齐（base_read_only）。
+    from tuner import delivery
 
     sources = dbrief.DomainBriefSources(
         run_dir=str(run_dir),
@@ -169,6 +173,7 @@ def materialize_kernel_brief(
         read_only_paths=tuple(read_only),
         prior_state=prior_state,
         prior_private_state=prior_private_state,
+        model_base=delivery.load_base(run_dir),
         entry=entry,
         result_name=KERNEL_RESULT_NAME,
         grant=grant,

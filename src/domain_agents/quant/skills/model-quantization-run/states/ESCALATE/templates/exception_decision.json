@@ -1,0 +1,7 @@
+{
+  "state_failure": "<触发升级的失败码>",
+  "decision": "<resume|abort>",
+  "resume_to": "<resume_candidates 里的目标>",
+  "reason": "<人给出的理由>",
+  "human_actor": "<谁决定的>"
+}

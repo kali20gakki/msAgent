@@ -1,0 +1,10 @@
+{
+  "id": "evaluate",
+  "kind": "agent",
+  "executor": "subagent",
+  "skills": [
+    "evaluation"
+  ],
+  "task": "执行者：subagent。\n状态子 skill：quantization-agent/states/EVALUATE/SKILL.md（任务协议、交付物模板、提交格式、自检都在这里，先读它）。\n辅助 skill：evaluation。\n按其要求交付并提交 observation。",
+  "require_evidence": true
+}

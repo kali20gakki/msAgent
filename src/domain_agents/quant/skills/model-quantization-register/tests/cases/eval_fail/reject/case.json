@@ -1,0 +1,11 @@
+{
+  "observation": {
+    "status": "ok"
+  },
+  "verdict": {
+    "run_outcome": "pass"
+  },
+  "budget": {
+    "eval_retries": 1
+  }
+}

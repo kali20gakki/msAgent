@@ -301,8 +301,11 @@ def test_full_chain_registered_stub_through_a_real_process(tmp_path):
     try:
         # 链序 kernel→hyperparam：kernel 已访之后，链上下一域才是 hyperparam
         # （本用例要真调起桩，故把 kernel 的进槽边先记进历史）
-        coordinator.machine.state.history.append(
-            {"from": pm.PROFILE, "to": pm.DOMAIN_KERNEL}
+        coordinator.machine.state.history.extend(
+            [
+                {"from": pm.PROFILE, "to": pm.DOMAIN_QUANT},
+                {"from": pm.DOMAIN_QUANT, "to": pm.DOMAIN_KERNEL},
+            ]
         )
 
         # ── 注册面：真装载零错，路由三键指向 hyperparam

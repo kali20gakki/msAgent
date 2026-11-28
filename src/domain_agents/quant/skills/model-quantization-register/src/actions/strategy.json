@@ -1,0 +1,10 @@
+{
+  "id": "strategy",
+  "kind": "agent",
+  "executor": "subagent",
+  "skills": [
+    "tuning-strategy"
+  ],
+  "task": "执行者：subagent。\n状态子 skill：model-quantization-run/states/STRATEGY/SKILL.md（任务协议、交付物模板、提交格式、自检都在这里，先读它）。\n辅助 skill：tuning-strategy（怎么选策略由它决定，本状态不规定）。\n按其要求交付 quant_config.yaml 与 strategy.json，并在 observation 里明确 continue_tuning（是否继续调优）。",
+  "require_evidence": true
+}

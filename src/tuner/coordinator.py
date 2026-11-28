@@ -448,33 +448,8 @@ class Coordinator:
             runner=self.reconciler.command_runner,
         )
 
-        # 用户声明目标达到后，待在飞任务清场再收口。
-        if (pm.outer_of(phase) not in (pm.CLOSE, pm.BLOCKED) and self._round_plan() is None
-                and not self._verification_handoff_active()):
-            from tuner.state import decision as sd
-
-            verdict = sd.objective_attained(self.run_dir)
-            if verdict is not None:
-                if self.dispatcher.running_count() > 0:
-                    # 在飞未清：本 tick 只持有（不派新活、不迁移），等在飞
-                    # 跑完落账——下一 tick 重判后进收口。栅栏语义与正常迁移
-                    # 推迟同族，只是不叠 phase_barrier_hold 事件流
-                    outcome.detail = (
-                        "objective 快速通道：目标已达标，等在飞任务跑完落账后"
-                        f"收口（{verdict.reason}）"
-                    )
-                    return outcome
-                fast = pm.Decision(
-                    target=pm.CLOSE,
-                    reason=pm.ExitReason.TARGET_REACHED,
-                    detail=verdict.reason,
-                    predicate_inputs={
-                        "fast_lane": "objective_attained",
-                        "verdict_action": verdict.action,
-                        "derived_state": verdict.derived_state,
-                    },
-                )
-                return self._apply_decision(outcome, fast, phase)
+        # objective 快速通道已随 --goal 下线整段删除（11-25 D5）：编排层不再
+        # 有"目标达成即收口"的判据，收口由链尽/收益枯竭/候选枯竭/轮数/预算承担。
 
         # 3. 域相位由子状态机推进（kernel 相位同为域相位——11-19 收归域链）；
         # 其他相位直接规划。
@@ -781,7 +756,7 @@ class Coordinator:
     # ------------------------------------------- 域子状态机（SB2 ⑧：op 版镜像）
 
     def _domain_registry(self) -> tuple[Any, list[Any]]:
-        """返回内置 agent 登记表；跳过名单只影响可选域，kernel 始终在场。"""
+        """返回内置 agent 登记表；跳过名单决定在场槽位（kernel 也可跳过）。"""
         from tuner.domains import registry as dreg
 
         registry = dreg.builtin_registry(skip=self._skip_domains())
@@ -804,6 +779,17 @@ class Coordinator:
         if self.params.get("max_rounds") is not None and raw is not None:
             raise ValueError("--max-rounds conflicts with round_budget")
         total = self.params.get("total_rounds")
+        # 配额模式只认**显式配置**（yaml 段／--total-rounds／盘上已冻结的计划）。
+        # resolver 会给缺省注入 total_rounds=10（value_source=default），若把它当
+        # 显式意图，配额模式恒开，链会被裁到只有 round_budget/v1 能力的域
+        # （quant/kernel），serving/hyperparam 结构性永不执行——真机 11-26 实证。
+        if (
+            total is None
+            and existing is None
+            and isinstance(resolved.get("value_source"), dict)
+            and (resolved.get("value_source") or {}).get("round_budget") != "file"
+        ):
+            return None
         if total is not None:
             if self.params.get("max_rounds") is not None:
                 raise ValueError("--total-rounds conflicts with --max-rounds")
@@ -825,6 +811,17 @@ class Coordinator:
         created = self.store.get_run()
         started = datetime.fromisoformat(created["created_at"]).timestamp() if created else None
         return unified_plan(self.run_dir, raw, clock, builtin_registry(skip=self._skip_domains() | {"serving"}), started_epoch=started)
+
+    def _entry_domain_phase(self) -> str:
+        """出：域链入口相位——首个在场槽位（链位序由 registry 的 SLOT_CHAIN_ORDER 定，
+        量化前置后 quant 在链首；被跳过的槽位不占位）。没有在场槽位时回 DOMAIN_KERNEL。
+        """
+        registry, _ = self._domain_registry()
+        if registry is not None and registry.is_active:
+            slots = registry.slots_in_order()
+            if slots:
+                return pm.domain_phase_name(slots[0])
+        return pm.DOMAIN_KERNEL
 
     def _skip_domains(self) -> frozenset[str]:
         """返回本 run 跳过的域名；新 run 缺省全配。"""
@@ -852,20 +849,39 @@ class Coordinator:
         return pm.is_domain_phase(self.machine.phase)
 
     def _domain_routing_keys(self) -> dict[str, Any]:
-        """返回下一个未访域的接手信息；没有可选域时目标为 None。"""
+        """返回链序内下一个槽位的接手信息；链尾/无注册时目标为 None。"""
         registry, _ = self._domain_registry()
         return {
             "domain_registry_active": True,
             "domain_registry_errors": [],
-            "domain_next_phase": self._domain_next_phase(registry),
+            "domain_next_phase": self._domain_next_phase(
+                registry, pm.domain_slot_of(self.machine.phase)
+            ),
         }
 
-    def _domain_next_phase(self, registry: Any) -> str | None:
-        """出：本宏周期链序内第一个未访域的相位名；全访毕/无注册＝None。"""
+    def _domain_next_phase(
+        self, registry: Any, current_slot: str | None = None
+    ) -> str | None:
+        """入：注册面与当前槽位名。出：链序内下一个**未跑过**的在场槽位相位名。
+
+        **位置化遍历 + 已跑槽位跳过**（11-25 量化前置）：
+        * 位置化：按"当前槽位在链上的下标＋1"前向推进，不再用"第一个未访域"反查
+          ——旧口径把「域相位 → ``DOMAIN_KERNEL``」当宏周期边界，量化进链首后
+          ``QUANT → KERNEL`` 只是普通前进边，会被误断成周期边界而回跳；
+        * 已跑跳过：``history`` 里进过的槽位不再重入。直线链路里同义，但**跨链序
+          resume**（旧链序停在 serving 的 run）能挡住"回跑已完成的 kernel"——
+          代价是位置在它之前的 quant 也不会补跑（按存量 run 不跨版承诺处理）。
+        """
         if registry is None or not registry.is_active:
             return None
-        visited = self._domain_visited_slots()
-        for slot in registry.slots_in_order():
+        chain = registry.slots_in_order()
+        if not chain:
+            return None
+        # 用全量历史的已访集（不是按宏周期截断的那个）：量化前置后
+        # QUANT→KERNEL 是普通前向边，边界切分会把 quant 当未访而回跳。
+        visited = self._domain_run_slots()
+        start = 0 if current_slot is None or current_slot not in chain else chain.index(current_slot) + 1
+        for slot in chain[start:]:
             if slot not in visited:
                 return pm.domain_phase_name(slot)
         return None
@@ -892,6 +908,22 @@ class Coordinator:
             if pm.is_domain_phase(source) and target == pm.DOMAIN_KERNEL:
                 break
         return visited
+
+    def _domain_run_slots(self) -> set[str]:
+        """出：迁移历史里进过的域槽位集合（不按宏周期切分）。
+
+        reloop 休眠期间（``domain_machine.reloop_gates``：无实测增益即关门）
+        一个 run 内每个域至多进一次，故"全量历史"与"本宏周期"等价；将来开
+        reloop 时这里要按 ``RELOOP_SELF`` 边切分周期。
+        """
+        slots: set[str] = set()
+        for entry in self.machine.state.history:
+            target = entry.get("to")
+            if isinstance(target, str) and pm.is_domain_phase(target):
+                slot = pm.domain_slot_of(target)
+                if slot:
+                    slots.add(slot)
+        return slots
 
     def _entry_slot_name(self, entry: dict[str, Any]) -> str | None:
         """入：一条迁移历史条目。出：若该条目是「进槧位」事件，出其槧位名
@@ -1090,13 +1122,6 @@ class Coordinator:
             ),
         }
 
-    def _goal_reached(self) -> bool:
-        """出：user_goal 生效态累计是否已达标（objective 快通道同源判据——
-        tick 头 2½ 的域内对应面，CONTROL 判序第一位）。"""
-        from tuner.state import decision as sd
-
-        return sd.objective_attained(self.run_dir) is not None
-
     def _world_checks_snapshot(self) -> dict[str, Any] | None:
         """出：tick 头落盘的五查快照（读产物——采集一个 tick 一次的纪律）。"""
         try:
@@ -1176,7 +1201,7 @@ class Coordinator:
             # 注册面（域相位内复验：进域后注册件被移走/损坏＝结构性异常停车）
             "domain_registry_active": registry is not None and registry.is_active,
             "domain_registry_errors": [str(e) for e in errors],
-            "next_domain_phase": self._domain_next_phase(registry),
+            "next_domain_phase": self._domain_next_phase(registry, slot or None),
             # 预算账本（remaining_budget_s＝可支配口径，域面闸门全吃它）
             "remaining_budget_s": self._domain_disposable_budget_s(),
             "dispatch_available_s": dispatch_available,
@@ -1184,7 +1209,6 @@ class Coordinator:
             # 预算墙）——与上面那个数同一笔账，只是给 agent 的是全貌
             "time_budget": self._time_budget_table(),
             "min_run_window_s": min_window,
-            "goal_reached": self._goal_reached(),
             "round_budget_active": self._round_plan() is not None,
             "round_budget_fulfilled": bool(rounds and rounds["fulfilled"]),
             "budget_caps_active": bool(rounds and rounds.get("version") == 2),
@@ -1718,6 +1742,7 @@ class Coordinator:
             "artifacts_unverified": unverified,
             "env_blocking": self._env_blocking(),
             "effective_undecidable": self._effective_undecidable(),
+            "entry_domain_phase": self._entry_domain_phase(),
         }
         extra.update(self.params.get("predicate_overrides") or {})
         self._round_plan()

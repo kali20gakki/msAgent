@@ -1,0 +1,13 @@
+{
+  "observation": {
+    "status": "failed",
+    "state_failure": "fatal",
+    "source": {
+      "kind": "test",
+      "code": "fatal"
+    }
+  },
+  "verdict": {
+    "run_outcome": "fail"
+  }
+}

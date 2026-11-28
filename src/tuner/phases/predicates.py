@@ -99,7 +99,7 @@ def freeze_predicate_inputs(
         inputs["intent_mode"] = intent.get("mode")
         inputs["intent_has_goal"] = bool(intent.get("goal"))
         inputs["intent_has_budget"] = intent.get("budget_minutes") is not None
-        inputs["user_goal_resolved"] = bool(intent.get("user_goal"))
+        inputs["user_goal_resolved"] = True  # 11-25 D5：--goal 下线后 intent 在场即已解析
 
     resolved = _json_or_none(baseline_dir / "resolved.json")
     inputs["resolved_present"] = resolved is not None
@@ -300,7 +300,11 @@ def _init(inputs: dict[str, Any]) -> Decision | None:
     gates = {
         "IN-1": bool(inputs.get("intent_present"))
         and inputs.get("intent_mode") is not None,
-        "IN-2": bool(inputs.get("resolved_present") or inputs.get("intent_has_goal")),
+        "IN-2": bool(
+            inputs.get("resolved_present")
+            or inputs.get("intent_has_goal")
+            or inputs.get("intent_present")
+        ),
         "IN-3": bool(inputs.get("user_goal_resolved")),
         "IN-4": bool(inputs.get("run_dir_exists")),
     }
@@ -417,8 +421,13 @@ def _baseline(inputs: dict[str, Any]) -> Decision | None:
 
 
 def _profile(inputs: dict[str, Any]) -> Decision:
-    """Resume a PROFILE checkpoint without collecting or parsing data."""
-    return _decision(DOMAIN_KERNEL, ExitReason.PROFILE_RETIRED, {}, inputs)
+    """Resume a PROFILE checkpoint without collecting or parsing data.
+
+    出：进域链入口相位（量化前置后链首是 quant；``entry_domain_phase`` 由协调器
+    按注册面算好冻进来，缺省回 kernel 保持老 run 行为）。
+    """
+    entry = str(inputs.get("entry_domain_phase") or DOMAIN_KERNEL)
+    return _decision(entry, ExitReason.PROFILE_RETIRED, {}, inputs)
 
 
 def phase_work_pending(inputs: dict[str, Any], required_kinds: tuple[str, ...]) -> bool:

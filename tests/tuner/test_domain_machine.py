@@ -377,13 +377,6 @@ def _control(**overrides) -> dict[str, Any]:
     return base
 
 
-def test_control_goal_reached_closes():
-    """目标达标优先于预算门（测量已发生，收口不费预算——事实非建议）。"""
-    decision = dm.control_decision(_control(goal_reached=True, remaining_budget_s=0.0))
-    assert decision.target == pm.CLOSE
-    assert decision.reason == pm.ExitReason.TARGET_REACHED
-
-
 def test_control_budget_gate_closes():
     """预算门高于链位（判序第 2 层）：可支配余量不足最小可跑窗＝收口保终报
     ——即使本轮交卷且链内还有未访域也不推进（保终报窗优先于任何推进）。"""
@@ -468,21 +461,34 @@ def test_control_internal_failure_closes_by_status():
 
 
 def test_control_status_terminal_priority_beats_placeholder_gates():
-    """status 自申报终局优先于占位闸：exhausted/completed→STOP_EXHAUSTED
-    （agent 内环已走完/扫面穷尽，不该被 decay 关门改写成无增益）。"""
-    for status in ("exhausted", "completed"):
-        decision = dm.control_decision(_control(result_status=status))
-        assert decision.target == pm.CLOSE, status
-        assert decision.reason == pm.ExitReason.STOP_EXHAUSTED, status
-
-
-def test_control_partial_closes_by_first_gate():
-    """partial（还有料但闸关着）才按首关闸报：decay 关→STOP_NO_GAIN。"""
-    decision = dm.control_decision(
+    """status 自申报终局优先于占位闸：exhausted→STOP_EXHAUSTED；
+    completed 在链尾→STOP_CHAIN_COMPLETED（11-25 D6："活干完了"）。
+    partial 不算完成（agent 自认没跑完），仍按首关闸报。"""
+    exhausted = dm.control_decision(
+        _control(result_status="exhausted", cycle_gain_pct=None)
+    )
+    assert exhausted.target == pm.CLOSE
+    assert exhausted.reason == pm.ExitReason.STOP_EXHAUSTED
+    completed = dm.control_decision(
+        _control(result_status="completed", cycle_gain_pct=None)
+    )
+    assert completed.target == pm.CLOSE
+    assert completed.reason == pm.ExitReason.STOP_CHAIN_COMPLETED
+    partial = dm.control_decision(
         _control(result_status="partial", cycle_gain_pct=None)
     )
+    assert partial.target == pm.CLOSE
+    assert partial.reason == pm.ExitReason.STOP_NO_GAIN
+
+
+def test_control_partial_at_chain_end_still_reports_the_closed_gate():
+    """partial＋链尾：不能借"链尽完成"吞掉真实关门理由（max_rounds 关着就报它）。"""
+    decision = dm.control_decision(
+        _control(result_status="partial", cycle_gain_pct=3.0, round_no=3, max_rounds=3)
+    )
     assert decision.target == pm.CLOSE
-    assert decision.reason == pm.ExitReason.STOP_NO_GAIN
+    assert decision.gate_results["max_rounds"] is False
+    assert decision.reason == pm.ExitReason.STOP_MAX_ROUNDS
 
 
 def test_control_failed_outcome_advances_the_chain():
@@ -514,6 +520,41 @@ def test_control_needs_input_parks_for_human():
     assert decision.blocked_reason == "BLOCKED_KERNEL_NEEDS_INPUT"
     assert decision.reason == "blocked_needs_input"
     assert "c0-r2" in decision.detail and "result.json" in decision.detail
+
+
+def test_control_quant_needs_input_falls_back_to_the_next_domain():
+    """量化域（链首）缺料＝回落 FP 继续下一域，而不是扣死整条链（D2-A）。"""
+    decision = dm.control_decision(
+        _control(
+            round_outcome="needs_input",
+            result_status="needs_input",
+            slot="quant",
+            status_detail="agfsm 不可用",
+            run_dir=str(Path("t")),
+            macro_cycle=0,
+            slot_invocation_no=1,
+            next_domain_phase=pm.DOMAIN_KERNEL,
+        )
+    )
+    assert decision.target == pm.DOMAIN_KERNEL
+    assert decision.reason == pm.ExitReason.SWITCH_DOMAIN
+    assert "回落" in decision.detail
+
+    # 没有下一域（只跑 quant）＝仍按停车处置（无处可去，不能凭空成功）
+    parked = dm.control_decision(
+        _control(
+            round_outcome="needs_input",
+            result_status="needs_input",
+            slot="quant",
+            status_detail="agfsm 不可用",
+            run_dir=str(Path("t")),
+            macro_cycle=0,
+            slot_invocation_no=1,
+            next_domain_phase=None,
+        )
+    )
+    assert parked.target == pm.BLOCKED
+    assert parked.blocked_reason == "BLOCKED_KERNEL_NEEDS_INPUT"
 
 
 def test_control_kernel_needs_input_parks_with_kernel_result_ref():

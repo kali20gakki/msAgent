@@ -43,7 +43,7 @@ def test_builtin_table_kernel_entry_is_the_agent_impl() -> None:
     assert any("{brief}" in a for a in entry.invocation)
     assert any("{run_root}" in a for a in entry.invocation)
     assert entry.slot in registry.slots_in_order()
-    assert registry.slots_in_order()[0] == "kernel"
+    assert registry.slots_in_order()[0] == "quant"
 
 
 def test_builtin_table_skip_list_filters_domains_not_kernel() -> None:
@@ -269,11 +269,12 @@ def test_decide_is_claim_agnostic_partial_never_reloops_without_measured_input()
 
 def test_decide_does_not_reloop_on_completed_even_with_a_proposal() -> None:
     """status=completed（agent 自己的内环已走完、Best 已定）——再调一次
-    agent 挖不出更多东西，status 终局语义优先于占位闸（STOP_EXHAUSTED）。"""
+    agent 挖不出更多东西，status 终局语义优先于占位闸——链走尽且末域交
+    completed 是**正常收口**（11-25 裁 D6），不是「没料可挖」。"""
     decision = dm.control_decision(_inputs("completed"))
     assert decision is not None
     assert decision.target == pm.CLOSE
-    assert decision.reason == pm.ExitReason.STOP_EXHAUSTED
+    assert decision.reason == pm.ExitReason.STOP_CHAIN_COMPLETED
 
 
 def test_decide_hands_off_to_the_next_domain_when_proposals_are_empty() -> None:

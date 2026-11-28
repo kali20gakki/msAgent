@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "model-quantization-plugin"
+version = "0.1.0"
+description = "Agent Guild flow plugin: model_quantization"
+requires-python = ">=3.10"
+dependencies = ["agfsm>=0.9.0"]
+
+[project.entry-points."agent_guild.flows"]
+model_quantization = "model_quantization:get_flow_root"
+
+[tool.setuptools]
+package-dir = {"" = "src", "model_quantization" = "src"}
+packages = ["model_quantization"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+model_quantization = [
+  "*",
+  "actions/*",
+  "gates/*",
+  "routing/*",
+  "scripts/*/*",
+]

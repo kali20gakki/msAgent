@@ -43,6 +43,7 @@ COORDINATOR_INJECTED = {
     "input_request_exhausted", "service_preempted", "baseline_retry_count",
     "profile_retry_count", "profile_num_prompts_ok",
     "artifact_tamper", "effective_undecidable", "env_blocking",
+    "entry_domain_phase",
     "domain_registry_active", "domain_registry_errors", "domain_next_phase",
     "domain_state", "kernel_impl_agent", "kernel_agent_result",
     "kernel_agent_invocation_no", "remaining_budget_s",

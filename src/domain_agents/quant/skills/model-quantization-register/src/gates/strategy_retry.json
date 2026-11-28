@@ -1,0 +1,6 @@
+{
+  "kind": "script",
+  "script": "gates/strategy_ok.py",
+  "expect": "pass",
+  "mode": "invalid"
+}

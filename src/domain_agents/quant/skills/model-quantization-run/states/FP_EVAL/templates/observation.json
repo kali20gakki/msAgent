@@ -1,0 +1,14 @@
+{
+  "status": "ok",
+  "state_failure": null,
+  "fp_baseline_path": "fp_baseline.json",
+  "baseline": {
+    "<数据集>": "<该数据集 FP 分数>"
+  },
+  "evidence": [
+    {
+      "path": "fp_baseline.json",
+      "sha256": "<sha256>"
+    }
+  ]
+}

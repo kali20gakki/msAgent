@@ -148,33 +148,41 @@ def validate_baseline(data: Any, *, path: str) -> list[FieldError]:
             )
         )
 
-    user_goal = data.get("user_goal")
-    if user_goal is not None and not isinstance(user_goal, dict):
-        errors.append(
-            FieldError(
-                path, "user_goal", f"类型应为对象，实际为 {type(user_goal).__name__}"
+    # 声明面两读（11-25 D3 改名）：新段 ``latency_slo`` 与存量 ``user_goal``
+    # 同规则校验——在场必须是对象、两个延迟键在场必须是正数。吞吐目标键
+    # （``goal_throughput_pct``）已随 --goal 下线，存量 run 带着它不报错。
+    for segment_name in ("latency_slo", "user_goal"):
+        segment = data.get(segment_name)
+        if segment is not None and not isinstance(segment, dict):
+            errors.append(
+                FieldError(
+                    path,
+                    segment_name,
+                    f"类型应为对象，实际为 {type(segment).__name__}",
+                )
             )
-        )
-    elif isinstance(user_goal, dict):
-        # 声明面三键全可选（未声明＝键缺席），但在场必须是正数——目标值
-        # 写错型（字符串/负数/布尔）时读侧 fail-closed 会当未声明静默跳过，
+            continue
+        if not isinstance(segment, dict):
+            continue
+        # 声明键全可选（未声明＝键缺席），但在场必须是正数——写错型
+        # （字符串/负数/布尔）时读侧 fail-closed 会当未声明静默跳过，
         # 那正是「设了目标却不生效」的无声形态，故在落盘期就拦下
-        for key in ("goal_throughput_pct", "ttft_limit_ms", "tpot_limit_ms"):
-            value = user_goal.get(key)
+        for key in ("ttft_limit_ms", "tpot_limit_ms"):
+            value = segment.get(key)
             if value is None:
                 continue
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 errors.append(
                     FieldError(
                         path,
-                        f"user_goal.{key}",
+                        f"{segment_name}.{key}",
                         f"类型应为数值，实际为 {type(value).__name__}",
                     )
                 )
             elif float(value) <= 0:
                 errors.append(
                     FieldError(
-                        path, f"user_goal.{key}", f"应为正数，实际为 {value}"
+                        path, f"{segment_name}.{key}", f"应为正数，实际为 {value}"
                     )
                 )
 

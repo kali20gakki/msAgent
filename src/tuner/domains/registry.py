@@ -56,13 +56,14 @@ RUN_ROOT_PLACEHOLDER = "{run_root}"
 # 子进程与编排器同 venv 同 import 面；模板里不允许写死机器绝对路径
 PYTHON_PLACEHOLDER = "{python}"
 
-# 链位开放的槽位（按序缺省调）：现役只有 kernel 与 hyperparam 两个链位。
-# ``serving``/``quant`` 仍是槽位词表内的合法键（参考桩与历史 brief 用它做
-# 示例槽），但链位未开——它们不在本元组内，故永不被派发。
-# framework 槽位在 DOMAIN_SLOT_NAMES 词表内、链位未开——注册它会被具名拒绝，
-# 开链位须用户点名（接入指南照录）。SWEEP 占位不建（裁 A）。KERNEL 不是域链
-# 成员（它是入口/出口点、不随链位开关走），不在本元组内，恒可注册。
-SLOT_CHAIN_ORDER = ("kernel", "hyperparam")
+# 链位开放的槽位（按序缺省调）：现役 quant→kernel→hyperparam 三个链位。
+# **量化前置**（11-25 裁）：量化把 FP 权重换成量化权重、成为后续所有 role 的
+# 模型底座，故链首是 quant、kernel 退居第二（重画像/调优要在量化后的模型上做）。
+# ``serving`` 仍是槽位词表内的合法键（参考桩与历史 brief 用它做示例槽），但链位
+# 未开——它不在本元组内，故永不被派发。framework 槽位在 DOMAIN_SLOT_NAMES 词表内、
+# 链位未开——注册它会被具名拒绝，开链位须用户点名（接入指南照录）。SWEEP 占位不建
+# （裁 A）。KERNEL 不是域链成员（它是入口/出口点、不随链位开关走），恒可注册。
+SLOT_CHAIN_ORDER = ("quant", "kernel", "hyperparam")
 
 # 域类型缺省租约上限（契约 §3 预算账本第 3 层「域类型上限」；秒）
 DEFAULT_LEASE_WINDOW_S = 14400
@@ -106,7 +107,7 @@ class DomainEntry:
 class DomainRegistry:
     """登记表装配出的注册面（跳过名单外的已接入槽位全部在场）。
 
-    ``slots_in_order``：按链位序（kernel→hyperparam）排好的
+    ``slots_in_order``：按链位序（quant→kernel→hyperparam）排好的
     在场槽位——相位机按它缺省依次调（「按序缺省调」；kernel 在链首位，
     11-19 收归）。空＝无域＝老 run 退化形。
     """
@@ -144,6 +145,18 @@ BUILTIN_AGENTS: dict[str, dict] = {
             BRIEF_PLACEHOLDER,
             "--run-root",
             RUN_ROOT_PLACEHOLDER,
+        ),
+    },
+    "quant": {
+        "entry": "quant-agent",
+        "round_protocol": "round_budget/v1",
+        "round_unit": "quant_strategy_iteration/v1",
+        "round_validator": "domain_agents.quant.round_usage:verify_usage",
+        "invocation": (
+            PYTHON_PLACEHOLDER,
+            "-m",
+            "domain_agents.quant.entry",
+            BRIEF_PLACEHOLDER,
         ),
     },
     "hyperparam": {

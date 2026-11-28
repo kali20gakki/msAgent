@@ -1,0 +1,7 @@
+{
+  "observation": {
+    "status": "ok",
+    "round": 1,
+    "quant_config_sha256": "abc"
+  }
+}

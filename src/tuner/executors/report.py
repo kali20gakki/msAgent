@@ -104,12 +104,12 @@ def baseline_summary(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "throughput_median": throughput,
         "bench_lock": bench_lock,
         "metric": "output_throughput",
-        # run 级目标声明（``goal_throughput_pct`` 吞吐增量％／``ttft_limit_ms``／
-        # ``tpot_limit_ms`` 延迟 SLO 上限）。声明面随基线读数同件落盘：brief
-        # 的判式与 objective 快通道都只认本段，缺段＝未声明＝判式回落「打过
-        # 基线读数」。只声明不实测——数字从 run 级参数抄来，不是量出来的。
-        # 派发方只给已声明键，故空字典＝本 run 未声明任何目标
-        "user_goal": params.get("user_goal") or {},
+        # run 级延迟 SLO 声明（``ttft_limit_ms`` / ``tpot_limit_ms`` 上限，毫秒）。
+        # 声明面随基线读数同件落盘：brief 的判式与判卷都只认本段，缺段＝未声明。
+        # 只声明不实测——数字从 run 级参数抄来，不是量出来的。
+        # 派发方只给已声明键，故空字典＝本 run 未声明任何 SLO。
+        # （吞吐目标 ``goal_throughput_pct`` 随 --goal 下线，11-25 D5。）
+        "latency_slo": params.get("latency_slo") or {},
         # 多指标聚合面（刀② (f)）：TTFT/TPOT/ITL 中位（跨轮取中位）随基线摘要
         # 落档——后续轮次与终报的延迟面参照；稳健带一并带出（判读注记的口径面）。
         # 三注记位常驻键、无事写 null（离群轮处置 / 布局口径桥 / 延迟锚降级理由）
@@ -615,6 +615,56 @@ def _kernel_deliveries(run_dir: Path) -> list[tuple[str, dict[str, Any]]]:
     return found
 
 
+def _quant_base_lines(run_dir: Path) -> list[str]:
+    """终报"量化底座"段（11-25 R2）：后续 role 实际用的模型是谁。
+
+    三段口径必须写在报告里，否则读终报的人无法判断"这份收益是在哪个模型上量的"：
+
+    * 有记账件＝量化底座生效（模型路径/量化方式/落地方式/量化配置指纹）；
+    * 无记账件但 quant 工作区在场＝**未启用量化底座**（agent 没交出可用权重，
+      后续 role 已回落原始 FP 模型——回落是静默的，报告必须点名）；
+    * quant 根本没跑＝不提这一段（存量 run / 被跳过）。
+    """
+    from tuner import delivery
+
+    record = delivery.load_base(run_dir)
+    if record is not None:
+        quantization = record.get("quantization") or "（未声明）"
+        files = record.get("files_sha256") or {}
+        tokenizer = "随权重" if record.get("tokenizer_included") else "沿用原模型目录"
+        config = record.get("quant_config") or {}
+        lines = [
+            "",
+            "## 量化底座（state/delivered-model.json）",
+            "",
+            f"- 模型路径：`{record.get('model_path_rel') or record.get('model_path')}`",
+            f"- 量化方式：{quantization}",
+            f"- 落地方式：{record.get('artifact_mode') or '—'}"
+            f"（{len(files)} 个文件，逐文件 sha256 记账）",
+            f"- 分词器：{tokenizer}",
+        ]
+        if isinstance(config.get("sha256"), str) and config["sha256"]:
+            lines.append(
+                f"- 量化配置：`{config.get('path')}`（sha256 {config['sha256'][:12]}…）"
+            )
+        lines.append(
+            "- 口径：后续 role 的全部读数都在**这份量化权重**上测得；原始 FP 基线"
+            "仍是 BASELINE 段那份，两者不可混读。"
+        )
+        return lines
+
+    if (run_dir / "domains" / "quant").is_dir():
+        return [
+            "",
+            "## 量化底座",
+            "",
+            "- **未启用**：quant 未交出可用的量化权重，后续 role 已回落原始 FP 模型"
+            "（`resolved.model_path`）。原因见 `domains/quant/**/result.json` 与 "
+            "collect 任务 metrics 的 `model_delivery.reason`。",
+        ]
+    return []
+
+
 def _kernel_delivery_lines(
     run_dir: Path, deliveries: list[tuple[str, dict[str, Any]]]
 ) -> list[str]:
@@ -882,7 +932,6 @@ def write_final_report(
                 "",
                 f"- 判定动作：{verdict.get('action', '未知')}",
                 f"- 判定理由：{verdict.get('reason', '')}",
-                f"- 用户目标：{_pct(derived.get('user_goal_pct'))}",
                 f"- 已完成轮数：{derived.get('rounds_completed', '—')}"
                 f" / max_rounds={max_rounds_text}",
                 f"- 当前生效轮：{effective_text}",
@@ -953,6 +1002,7 @@ def write_final_report(
             )
 
         lines += _kernel_delivery_lines(run_dir, kernel_deliveries)
+        lines += _quant_base_lines(run_dir)
 
         # 刀⑤ 三段之二：N 路径告知（汇编 hotspots 的 non_operator 声明）与
         # 限制与 caveat（基线注记位＋采集注记）。数据源全在盘上，段常驻
@@ -983,6 +1033,12 @@ def write_final_report(
             lines.append(f"- round-{number}/hotspots.json")
         for workspace, _result in kernel_deliveries:
             lines.append(f"- kernel/{workspace}/kernel_result.json")
+        if (run_dir / "state" / "delivered-model.json").is_file():
+            lines.append("- state/delivered-model.json")
+            delivered = _read_json_dict(run_dir / "state" / "delivered-model.json") or {}
+            rel = delivered.get("model_path_rel")
+            if isinstance(rel, str) and rel:
+                lines.append(f"- {rel}/（量化底座，逐文件 sha256 见记账件）")
 
         path = run_dir / "final_report.md"
         path.parent.mkdir(parents=True, exist_ok=True)

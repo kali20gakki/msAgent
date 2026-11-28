@@ -1,0 +1,6 @@
+{
+  "kind": "script",
+  "script": "gates/flow_gate.py",
+  "expect": "pass",
+  "mode": "failure"
+}
