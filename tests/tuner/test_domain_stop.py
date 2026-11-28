@@ -845,3 +845,50 @@ def test_cli_stop_live_holder_graceful_stop_no_double_service_stop(tmp_path, cap
         assert "service_stopped" not in payload
     finally:
         coordinator.close()
+
+
+def test_stop_orphan_service_covers_domain_workspace_registries(tmp_path):
+    """1128 场景 1:死 holder 孤儿服停扩到域工作区注册表——域 agent 的
+    vllm 记在 domains/*/c*-r*/evidence/model-service,不在 serve.pid 账上,
+    只停脊柱服务等于没停 agent 的卡。双向对照:无注册表的工作区不产
+    stopped 信号(空账面 no-op)。"""
+    from tuner import cli
+
+    run_dir = tmp_path / "tuner-demo"
+    run_dir.mkdir(parents=True)
+    ws_with = run_dir / "domains" / "kernel" / "c0-r1"
+    (ws_with / "evidence" / "model-service").mkdir(parents=True)
+    (ws_with / "evidence" / "model-service" / "service.json").write_text(
+        json.dumps({"state": "running"}), encoding="utf-8"
+    )
+    ws_bare = run_dir / "domains" / "quant" / "c0-r2"
+    ws_bare.mkdir(parents=True)
+    ws_symlink = run_dir / "domains" / "serving" / "c0-r3"
+    ws_symlink.mkdir(parents=True)
+
+    # 域工作区用真注册表走 cleanup_workspace 的真实读账路径:
+    # stopped 态注册表→记账 stopped True;无注册表→no-op;烂账→fail-soft False。
+    run_dir2 = tmp_path / "tuner-demo2"
+    run_dir2.mkdir(parents=True)
+    (run_dir2 / "baseline").mkdir()
+    ws2 = run_dir2 / "domains" / "kernel" / "c0-r1"
+    (ws2 / "evidence" / "model-service").mkdir(parents=True)
+    (ws2 / "evidence" / "model-service" / "service.json").write_text(
+        json.dumps({"state": "stopped"}), encoding="utf-8"
+    )
+    assert cli._stop_orphan_service(run_dir2) is True  # noqa: SLF001
+
+    # 无任何注册表:全 no-op → False
+    run_dir3 = tmp_path / "tuner-demo3"
+    run_dir3.mkdir()
+    assert cli._stop_orphan_service(run_dir3) is False  # noqa: SLF001
+
+    # running 态注册表但账面烂(停服读账炸)→ fail-soft 回 False 不抛
+    run_dir4 = tmp_path / "tuner-demo4"
+    (run_dir4 / "baseline").mkdir(parents=True)
+    ws4 = run_dir4 / "domains" / "kernel" / "c0-r1"
+    (ws4 / "evidence" / "model-service").mkdir(parents=True)
+    (ws4 / "evidence" / "model-service" / "service.json").write_text(
+        '{"state": "run', encoding="utf-8"
+    )
+    assert cli._stop_orphan_service(run_dir4) is False  # noqa: SLF001

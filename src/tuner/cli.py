@@ -1039,16 +1039,35 @@ def _stop_orphan_service(run_dir: Path) -> bool:
     ``ServiceManager.stop`` 停服梯（组 TERM→30s→KILL）释放。幂等：没有
     pid 账／进程已死返回 False。``keep_service_on_stop`` 不豁免这里——
     该旗的口径是「停泊后连着服务排查」，``tuner stop`` 是人明确说拆。
+
+    1128 起扩到**域工作区自建部署**：域 agent 的 vllm 记在各自工作区
+    注册表（``domains/*/c*-r*/evidence/model-service``），不在 serve.pid
+    账上——只停脊柱服务等于没停 agent 的卡。梯内 ``cleanup_workspace``
+    ssh/docker 远端感知、对无注册表工作区是干净 no-op，逐工作区
+    fail-soft。与 ``stop_spawned_children`` 的分工：那边杀进程顺带停
+    注册表服务（活 pid 在场时）；这里补的是「进程已死、注册表服务成
+    遗孤」的形态——两条都到，遗孤无死角。
     """
+    stopped_any = False
     from tuner.resources.service import ServiceManager
 
     try:
         manager = ServiceManager(run_dir)
-        if not manager.is_running():
-            return False
-        return bool(manager.stop())
+        if manager.is_running():
+            stopped_any = bool(manager.stop()) or stopped_any
     except OSError:
-        return False
+        pass
+    from tuner.kernel_stop import stop_workspace_services
+
+    domains_root = Path(run_dir) / "domains"
+    if domains_root.is_dir():
+        for workspace in sorted(domains_root.glob("*/c*-r*")):
+            if workspace.is_symlink() or not workspace.is_dir():
+                continue
+            receipt = stop_workspace_services(workspace)
+            if receipt is not None and receipt.get("stopped"):
+                stopped_any = True
+    return stopped_any
 
 
 def _read_run(run_dir: Path) -> dict[str, Any] | None:
