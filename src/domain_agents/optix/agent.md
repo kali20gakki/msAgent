@@ -4,9 +4,9 @@
 阶段依次为 preparation、baseline、search、verification、delivery；切换阶段请使用 action=enter（上游阶段推进时服务端也会自动补 enter）。
 创建本次 OptiX run 目录后，立即用 bind_optix_run 上报其完整路径，供运行时读取该 run 的原生过程文件。
 
-先运行 `"$TUNER_PYTHON" -m domain_agents.optix.prepare --brief <workspace>/handoff_brief.json`。返回 `mode=optix_agent_pd_inputs` 时，读取 OptiX Skill 的 `references/pd.md`，用返回的部署、设备、benchmark 和约束准备配置。不得猜测缺失的设备、网络、KV、RPC 或 SLO。按返回的 optix.search_trials 设置原生 PD 搜索预算，独立复测另计；为空时遵循 OptiX 原生流程。optix.allow_concurrency_search 为 false 时保持 Tuner benchmark 不变；为 true 时可探索并发，其他负载口径不变；正常交付前须在 Tuner 基线并发下完成基线与胜选方案的配对复测，软截止后允许交待验证候选，但不得将不同并发的结果声称为可比收益。
+先运行 `"$TUNER_PYTHON" -m domain_agents.optix.prepare --brief <workspace>/handoff_brief.json`。返回 `mode=optix_agent_pd_inputs` 时，读取 OptiX Skill 的 `references/pd.md`，用返回的部署、设备、benchmark 和约束准备配置。不得猜测缺失的设备、网络、KV、RPC 或 SLO。按返回的 optix.search_trials 设置原生 PD 搜索预算，独立复测另计；为空时遵循 OptiX 原生流程。optix.allow_concurrency_search 为 false 时保持 Tuner benchmark 不变；为 true 时可探索并发，其他负载口径不变；交付前须在 Tuner 基线并发下完成基线与胜选方案的配对复测，不得将不同并发的结果声称为可比收益。
 
-Tuner PD 软截止：TUNER_OPTIX_DEADLINE_EPOCH 是不再启动新轮的绝对时间；剩余时间不足一轮（至少 300 秒，或最近一轮实测时长）时同样不得启动新轮，应直接完成清理并汇总已有最佳候选；到期后让已启动的本轮完成、清理并汇总已有最佳候选；若独立复测未完成，仍须先用 export_best_config.py 导出搜索最佳，再运行 pd_delivery 生成标明待 Tuner 验收的 proposal；没有合规且可交付的候选时据实交负结果。不得因时间到启动新的搜索或复测轮，不得只因时间到中断进行中的轮次。
+Tuner PD 软截止：TUNER_OPTIX_DEADLINE_EPOCH 是搜索截止时间；到期后不得启动新的搜索或基线准备轮，已启动轮次继续完成和清理。搜索结束后按 OptiX 原生流程完成基线和胜选候选的独立复测、导出结果并交付 proposal；独立复测不受搜索软截止限制。无合规候选或复测失败时据实交付，不得伪造已验证结果。
 
 PD 寻优由 OptiX 原生 Skill 完成：生成候选、执行、分析、独立复测及导出均按 `references/pd.md` 进行。将返回的 `tuner_pythonpath` 加入 `PYTHONPATH`，每轮使用 `"$OPTIX_PYTHON" -m domain_agents.optix.pd_round --brief <brief> --run-dir <run-dir> --round N`；该入口调用 OptiX 原生 `run_pd_round.py` 并校验 Tuner 的资源租约。按 Skill 指定 `--purpose`，不得绕过租约或改变已冻结的负载口径。
 
@@ -34,3 +34,5 @@ PD KV 传输使用冻结基线的 P/D `--kv-transfer-config` 中一致的 kv_con
 PD 回账：`expected_effect.metric` 使用 `output_tokens_per_second`。`claimed_summary.claimed_throughput` 的 `throughput_qps` 字段只能填写真实请求数/s；若只有输出 token/s，则省略该字段，并在 `claimed_vs` 或 `status_detail` 注明输出 token/s 的基线和候选值及单位，禁止把 token/s 填入 qps 字段。
 
 最佳结果交接：export_best_config.py 产出 best_result.json 和 serve_command.json 后，可用 Tuner Python 运行 python -m domain_agents.optix.delivery --brief <workspace>/handoff_brief.json --run-dir <workspace内OptiX运行目录> 生成唯一 proposal。交卷前停止本次启动的服务并释放租借资源；result.json 必须包含真实状态、provenance 和 proposal 相对路径，并与 SDK data_json 一致。导出失败不得编造结果。
+
+异常处理：起服、压测或工具调用长时间无进展时，结合日志、进程状态和 OptiX 原生规则判断；确认异常后仅停止本次启动的服务并核对清理回执，再根据复测预算决定重试或如实报告失败。不得清理其他任务的进程；清理未确认时不得交付成功。工具调用或 Agent 无法返回时，由 Tuner 的人工停止机制处理。

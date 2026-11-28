@@ -178,20 +178,7 @@ def test_inflight_round_can_finish_after_deadline(tmp_path, monkeypatch):
         pd_round.run_round(brief, run_dir, 2)
 
 
-def test_round_reserve_tracks_completed_rounds(tmp_path, monkeypatch):
-    _, run_dir = setup_round(tmp_path, monkeypatch, "")
-    assert pd_round.round_reserve(run_dir) == 300  # floor with no archive
-    (run_dir / "results.round-0.json").write_text(
-        json.dumps({"trials": [{"elapsed_seconds": 900, "error": None}]}), encoding="utf-8"
-    )
-    assert pd_round.round_reserve(run_dir) == 900
-    (run_dir / "results.round-0.json").write_text(
-        json.dumps({"trials": [{"elapsed_seconds": 900, "error": "boom"}]}), encoding="utf-8"
-    )
-    assert pd_round.round_reserve(run_dir) == 300
-
-
-def test_short_remaining_blocks_new_round(tmp_path, monkeypatch):
+def test_expired_deadline_blocks_new_round(tmp_path, monkeypatch):
     script = """def execute_round(root, number, attempt, purpose, prepare_only, runner):
     runner(['python', '-m', 'optix', '-e', 'vllm_pd', '-b', 'ais_bench', '-c', str(root / 'round.toml')], check=True)
     return 'finished'
@@ -201,6 +188,22 @@ def test_short_remaining_blocks_new_round(tmp_path, monkeypatch):
     monkeypatch.setattr(pd_round, "prepare_benchmark", lambda _: {})
     monkeypatch.setattr(pd_round, "validate_benchmark_config", lambda *args, **kwargs: None)
     monkeypatch.setattr(pd_round, "validate_slo_document", lambda *args: None)
-    monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", str(time.time() + 100))
-    with pytest.raises(ValueError, match="reserve"):
+    monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", str(time.time() - 1))
+    with pytest.raises(ValueError, match="deadline"):
         pd_round.run_round(brief, run_dir, 1)
+
+
+@pytest.mark.parametrize("purpose", ["verification_baseline", "verification_winner"])
+def test_verification_allowed_after_search_deadline(tmp_path, monkeypatch, purpose):
+    script = """def execute_round(root, number, attempt, purpose, prepare_only, runner):
+    runner(['python', '-m', 'optix', '-e', 'vllm_pd', '-b', 'ais_bench', '-c', str(root / 'round.toml')], check=True)
+    return 'finished'
+"""
+    brief, run_dir = setup_round(tmp_path, monkeypatch, script)
+    (run_dir / "round.toml").write_text("", encoding="utf-8")
+    monkeypatch.setattr(pd_round, "prepare_benchmark", lambda _: {})
+    monkeypatch.setattr(pd_round, "validate_benchmark_config", lambda *args, **kwargs: None)
+    monkeypatch.setattr(pd_round, "validate_slo_document", lambda *args: None)
+    monkeypatch.setattr(pd_round.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setenv("TUNER_OPTIX_DEADLINE_EPOCH", str(time.time() - 1))
+    assert pd_round.run_round(brief, run_dir, 1, purpose=purpose) == "finished"

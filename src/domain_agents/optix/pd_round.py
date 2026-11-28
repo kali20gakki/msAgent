@@ -84,33 +84,6 @@ def validate_search_budget(config, settings, purpose):
             raise ValueError("OptiX PD search budget differs from Tuner optix.search_trials")
 
 
-ROUND_RESERVE_FLOOR_S = 300.0
-ROUND_RESERVE_CAP_S = 1800.0
-
-
-def round_reserve(run_dir):
-    """Keep room for one in-flight round plus delivery before starting another."""
-    durations = []
-    for path in Path(run_dir).glob("results.round-*.json"):
-        try:
-            trials = json.loads(path.read_text(encoding="utf-8")).get("trials") or []
-        except (OSError, ValueError):
-            continue
-        for trial in trials:
-            if not isinstance(trial, dict) or trial.get("error"):
-                continue
-            elapsed = trial.get("elapsed_seconds")
-            if (
-                isinstance(elapsed, (int, float))
-                and not isinstance(elapsed, bool)
-                and math.isfinite(elapsed)
-                and elapsed > 0
-            ):
-                durations.append(float(elapsed))
-    estimate = max(durations) if durations else 0.0
-    return min(ROUND_RESERVE_CAP_S, max(ROUND_RESERVE_FLOOR_S, estimate))
-
-
 def run_round(brief_path, run_dir, number, attempt=1, purpose="search", prepare_only=False):
     optix_python = os.environ.get("OPTIX_PYTHON")
     if optix_python and not os.path.samefile(sys.executable, optix_python):
@@ -122,13 +95,10 @@ def run_round(brief_path, run_dir, number, attempt=1, purpose="search", prepare_
     if not math.isfinite(deadline):
         raise ValueError("invalid Tuner lease deadline")
 
-    def remaining(reserve=0.0):
+    def remaining():
         seconds = deadline - time.time()
-        if seconds <= reserve:
-            raise ValueError(
-                "Tuner search deadline reached; "
-                f"reserve {reserve:.0f}s for the in-flight round and delivery, do not start another round"
-            )
+        if seconds <= 0 and purpose in {"search", "bootstrap"}:
+            raise ValueError("Tuner search deadline reached; do not start another round")
         return seconds
 
     remaining()
@@ -140,8 +110,6 @@ def run_round(brief_path, run_dir, number, attempt=1, purpose="search", prepare_
     run_dir = Path(run_dir).resolve()
     if brief_path.parent != workspace or not run_dir.is_relative_to(workspace):
         raise ValueError("brief and run directory must be inside the domain workspace")
-    reserve = round_reserve(run_dir)
-    remaining(reserve)  # do not start a round that cannot finish plus deliver
     # The native entry already knows the exact run; progress is observational.
     mark = os.environ.get("TUNER_DOMAIN_REAP_MARK")
     if mark:
