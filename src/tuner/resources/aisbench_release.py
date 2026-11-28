@@ -106,7 +106,7 @@ def _identity(runtime):
         raise ValueError(f'AISBench launch identity contains a symlink: {runtime}')
     identity = _read(identity_file)
     validate_identity(identity)
-    if identity['task_id'] != runtime.name or Path(identity['task_root']) != runtime:
+    if identity['task_id'] != runtime.name or Path(identity['node_root']) != runtime:
         raise ValueError(f'AISBench launch identity belongs to another task: {runtime}')
     return identity
 
@@ -130,7 +130,7 @@ def require_no_unregistered_resources(runtime):
     raise ValueError(f'AISBench deployment has no service record or verified cleanup: {runtime}')
 
 
-def stop_owned(runtime, service):
+def stop_owned(runtime, service, *, config=None):
     """Use normal release if reachable, or the frozen AISBench executor after a crash."""
     from domain_agents.aisbench.ascend_llm_cli.src.deploy_eval_v2.process_io import probe_identity
 
@@ -152,7 +152,10 @@ def stop_owned(runtime, service):
         return
     if live.get('identity') != identity:
         raise ValueError(f'AISBench socket belongs to another task: {runtime}')
-    stop(runtime, service, 180.0)
+    if config is None:
+        stop(runtime, service, 180.0)
+    else:
+        stop(runtime, service, 180.0, config=config)
 
 
 def _require_self_container(container_id):

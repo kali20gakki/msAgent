@@ -59,6 +59,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("aisbench-prepare", help="Prepare the Kernel deployment and perf order")
     p.add_argument("--sequence", required=True)
     p.add_argument("--overlay", type=Path, help="Candidate loader paths and cwd by service ID")
+    p = sub.add_parser("aisbench-collect", help="Read verified native Kernel performance results")
+    p.add_argument("--sequence", required=True)
     p = sub.add_parser("workflow-evaluate", help="Evaluate model rounds with verified candidate accounting")
     p.add_argument("--next-candidate-id")
     p.add_argument("--estimate-seconds", type=float)
@@ -178,6 +180,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "aisbench-prepare":
             from .aisbench import prepare as prepare_aisbench
             output = prepare_aisbench(context, args.sequence, args.overlay)
+        elif args.command == "aisbench-collect":
+            from .aisbench import collect as collect_aisbench
+            output = collect_aisbench(context, args.sequence)
         elif args.command == "track-source":
             output = track_source(context, args.source_dir)
         elif args.command == "workflow-evaluate":

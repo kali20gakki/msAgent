@@ -267,7 +267,9 @@ def _kernel_context(tmp_path, recipe, grant, site, monkeypatch):
     root = tmp_path / 'baseline'
     launch = root / 'resolved.json'
     atomic_write_json(launch, recipe)
-    perf = {'service': {'service_id': 'baseline-old'}, 'params': {'concurrency': 2, 'steady_state': False},
+    perf = {'service': {'service_id': 'baseline-old'}, 'params': {'concurrency': 2, 'steady_state': False, 'formal_requests': 20,
+                                                            'input_tokens': 32, 'output_tokens': 16,
+                                                            'num_warmups': 1, 'timeout_seconds': 120},
             'tester': {'host': 'local', 'work_root': '/srv/old', 'python': '/venv/bin/python',
                        'aisbench': '/venv/bin/ais_bench', 'model_path': '/models/model',
                        'datasets': {'synthetic': {'type': 'aisbench_synthetic'}}}}
@@ -277,18 +279,22 @@ def _kernel_context(tmp_path, recipe, grant, site, monkeypatch):
                               run_root=tmp_path, read_only=(root,), workspace=tmp_path / 'kernel',
                               evidence=tmp_path / 'kernel/evidence', scratch='/work/kernel/scratch',
                               writable=lambda path: path, remaining=lambda **_: 1200)
+    validate = aisbench_deploy.validate
+    def portable_validate(order):
+        # Keep output in tmp_path on Windows; only pass a POSIX spelling to the native validator.
+        return validate({**order, 'deliverables': {'local_dir': '/srv/delivery'}})
+    if getattr(aisbench_deploy.validate, '__name__', '') != 'portable_validate':
+        monkeypatch.setattr(aisbench_deploy, 'validate', portable_validate)
     monkeypatch.setattr(kernel_order, '_site', lambda *_: site.copy())
     monkeypatch.setattr(kernel_order, '_deployment_location', lambda ctx, sequence: (ctx.workspace, sequence))
-    context.writable = lambda path: '/srv/' + path.name if path.name in {'deliverables', 'a-guard'} else path
+    context.writable = lambda path: '/srv/' + path.name if path.name == 'a-guard' else path
     return kernel_order, context, perf
 
 
 def _kernel_outputs(result):
-    envelope = json.loads(Path(result['envelope']).read_text(encoding='utf-8'))
-    request = json.loads(Path(envelope['top_input']).read_text(encoding='utf-8'))
-    plan, bindings = (json.loads(Path(envelope['deployment_inputs'][key]).read_text(encoding='utf-8'))
-                      for key in ('plan', 'bindings'))
-    return request, envelope, compile_bound_deployment(plan, bindings)
+    request, plan, bindings = (json.loads(Path(result[key]).read_text(encoding='utf-8'))
+                               for key in ('top_input', 'plan', 'bindings'))
+    return request, plan, compile_bound_deployment(plan, bindings)
 
 
 def test_kernel_single_and_pd_share_one_aisbench_dispatch(tmp_path, pd_recipe, monkeypatch):
@@ -313,12 +319,23 @@ def test_kernel_single_and_pd_share_one_aisbench_dispatch(tmp_path, pd_recipe, m
         result = kernel.prepare(context, 'c1', overlay)
         assert result['task_id'] != original['task_id']
         assert result['scenario'] == f'{topology}-existing-deploy-eval-perf'
-        request, envelope, compiled = _kernel_outputs(result)
+        request, plan, compiled = _kernel_outputs(result)
         assert request['task']['action'] == 'deploy_and_eval'
         assert request['task']['on_idle'] == 'keep_service'
         assert request['evaluation']['params'] == perf['params']
         assert 'service' not in request['evaluation']
-        assert envelope['measurement']['repeats'] == 3
+        assert plan['evaluation']['cases'] == [
+            {'case_id': f'perf-{i}', 'dataset_id': 'synthetic', 'reset_cache': False, **perf['params']}
+            for i in range(1, 4)
+        ]
+        assert not (Path(result['top_input']).parent / 'aisbench-task.json').exists()
+        for key in ('top_input', 'plan', 'bindings', 'control'):
+            assert result[key] in result['prompt']
+        binding = json.loads(Path(result['control']).read_text())['tasks'][result['task_id']]
+        assert binding['self'] is True
+        assert binding['root'] == str(Path(result['service_json']).parent)
+        if topology != 'colocated':
+            assert binding['nodes']['decode']['container']['id'] == 'b' * 64
         command = compiled['groups'][group]['commands'][0]
         assert command['env']['PYTHONPATH'] == cwd
         assert command['bootstrap'] == f'cd {cwd}'

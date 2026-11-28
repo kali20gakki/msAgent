@@ -57,17 +57,16 @@ class KernelRoleTextTests(unittest.TestCase):
         for name in ("hotspot-op-attribution", "ascend-op-rebuild", "vllm-operator-e2e-test",
                       "operator-accuracy-suite-generator", "operator-performance-suite-generator",
                       "vllm-model-service", "aisbench-agent", "deploy-eval-v2", "eval_only",
-                      "aisbench-prepare", "双机 PD", "deployment_inputs",
+                      "aisbench-prepare", "双机 PD", "aisbench-collect", "deploy-bindings.json", "control.json",
                       "deploy_and_eval", "release_only", "on_idle=keep_service",
                       "resource_grant.nodes[0].cards", "launch.bootstrap",
                       "aisbench/perf/top_input.json", "aisbench-model-benchmark",
-                      "profile-agent", "op-mfu-profiler", "<workspace>/a", "control.sock",
-                      "107", "软链接", "metric_stage", "shared_prefix_ratio"):
+                      "profile-agent", "op-mfu-profiler", "<run>/a", "task-summary", "软链接", "metric_stage", "shared_prefix_ratio"):
             self.assertIn(name, prompt)
         # Kernel instruction and loaded skill must not route PD to the old CLI.
         for name in ("model-profiling-analysis", "baseline/anchor.json", "anchor_sha256",
                      "accuracy_max_drop_pp", "accuracy_max_truncated_pct", "GPQA-Diamond",
-                     "launch_overrides", "env_prepend", "deployment-migration.md",
+                     "launch_overrides", "env_prepend", "deployment-migration.md", "measurement.repeats", "aisbench-report",
                      "model_service start", "--candidate-resolved", "暂不走本路径"):
             self.assertNotIn(name, prompt)
         for phrase in ("源码定位", "编译", "生效", "精度", "性能", "E2E", "回退", "data_json"):

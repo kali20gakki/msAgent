@@ -147,6 +147,42 @@ def test_kernel_shared_root_crash_before_report_uses_workspace_task_identity(tmp
     assert stopped == [(runtime, service)]
 
 
+@pytest.mark.parametrize('valid', [True, False])
+def test_new_kernel_dispatch_uses_original_control_without_an_agent_report(tmp_path, monkeypatch, valid):
+    from domain_agents.common.model_service.aisbench_cleanup import DELIVERY, DISPATCH, kernel_task_id
+    from domain_agents.common.model_service.manager import cleanup_workspace
+    from tuner.resources import aisbench_release
+
+    kernel = tmp_path / 'kernel/c0-r1'
+    other = tmp_path / 'kernel/c0-r2'
+    task = kernel_task_id(kernel, 'o0', shared=True)
+    runtime, service = _deployment(kernel, tmp_path / 'a', task, report=False, sequence='o0')
+    unrelated, _ = _deployment(other, tmp_path / 'a', kernel_task_id(other, 'o0', shared=True), sequence='o0')
+    folder = kernel / DISPATCH / 'o0'
+    (folder / 'aisbench-task.json').unlink()
+    top = folder / 'top_input.json'
+    request = json.loads(top.read_text(encoding='utf-8'))
+    request['deliverables'] = {'local_dir': str(kernel / DELIVERY)}
+    request['nodes']['control'].update(host='real-host', python='/venv/bin/python')
+    _write(top, request)
+    config = kernel / DELIVERY / task / 'control.json'
+    _write(config, {'tasks': {task: {
+        'self': True, 'root': str(runtime if valid else unrelated), 'task_root': str(config.parent),
+        'allowed_root': str(runtime.parent), 'host': 'real-host', 'python': '/venv/bin/python',
+    }}})
+    calls = []
+    monkeypatch.setattr(aisbench_release, 'stop_owned', lambda *args, **kwargs: calls.append((args, kwargs)))
+
+    if valid:
+        assert cleanup_workspace(kernel, tmp_path)['aisbench_tasks'] == [task]
+        assert calls == [((runtime, service), {'config': config})]
+    else:
+        with pytest.raises(ValueError, match='control binding differs'):
+            cleanup_workspace(kernel, tmp_path)
+        assert not calls
+    assert (unrelated / 'service.json').is_file()
+
+
 def test_kernel_rejects_unlinked_shared_task_and_never_releases_it(tmp_path, monkeypatch):
     from domain_agents.common.model_service.manager import cleanup_workspace
     from tuner.resources import aisbench_release
@@ -193,7 +229,7 @@ def test_confirmed_release_is_not_repeated(tmp_path, monkeypatch, status):
 
 def _release_records(tmp_path, status='EVALUATED'):
     runtime = tmp_path / 'd-o0'
-    identity = {'task_id': runtime.name, 'task_root': str(runtime), 'runtime_sha256': 'a' * 64,
+    identity = {'task_id': runtime.name, 'node_root': str(runtime), 'runtime_sha256': 'a' * 64,
                 'bundle_sha256': 'b' * 64, 'nonce': 'c' * 64, 'protocol_version': '1.0'}
     service = {'service_id': 'owned-service', 'ownership': 'owned',
                **{key: identity[key] for key in ('task_id', 'runtime_sha256', 'bundle_sha256')}}

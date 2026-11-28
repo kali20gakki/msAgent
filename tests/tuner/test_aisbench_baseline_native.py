@@ -98,6 +98,80 @@ def test_collects_only_matching_native_baseline_results(tmp_path, monkeypatch, m
         assert metrics['throughput_median' if owned else 'accuracy_pct'] == (21.0 if owned else 22.0)
 
 
+@pytest.mark.parametrize('problem', [None, 'missing_case', 'wrong_service', 'duplicate_case'])
+def test_kernel_collects_three_native_cases_for_one_service(tmp_path, monkeypatch, problem):
+    from domain_agents.common.model_service.aisbench_cleanup import DELIVERY, DISPATCH, kernel_task_id
+    from domain_agents.kernel.aisbench import collect
+
+    workspace = tmp_path / 'kernel/c0-r1'
+    task = kernel_task_id(workspace, 'o0', shared=True)
+    runtime = tmp_path / 'a' / task
+    delivery = workspace / DELIVERY / task
+    folder = workspace / DISPATCH / 'o0'
+    config = delivery / 'control.json'
+    node = {'host': 'worker', 'python': '/usr/bin/python3', 'allowed_root': str(runtime.parent)}
+    binding = {**node, 'self': True, 'root': str(runtime), 'task_root': str(delivery)}
+    params = {'steady_state': False, 'formal_requests': 40}
+    atomic_json(folder / 'top_input.json', {
+        'task': {'id': task, 'control_node': 'control', 'action': 'deploy_and_eval'},
+        'nodes': {'control': node}, 'deliverables': {'local_dir': str(delivery.parent)},
+        'evaluation': {'params': params},
+    })
+    atomic_json(config, {'tasks': {task: binding}})
+    atomic_json(runtime / 'service.json', {
+        'task_id': task, 'ownership': 'owned', 'service_id': 'original',
+        'endpoint': 'http://192.0.2.10:8000', 'model': 'model',
+    })
+    atomic_json(delivery / 'results/deploy/stage-result.json', {
+        'execution_status': 'SUCCEEDED', 'endpoint': 'http://192.0.2.10:8000', 'cleanup_status': 'NOT_REQUESTED',
+    })
+    journal = Journal(runtime, task)
+    # Write in a different order; filesystem iteration must not dictate the result order.
+    for serial, index in enumerate((3, 1, 2), 1):
+        if index == 3 and problem == 'missing_case':
+            continue
+        operation, case = f'op-{serial}', f'perf-{index}'
+        if index == 3 and problem == 'duplicate_case':
+            case = 'perf-2'
+        service_id = 'other' if index == 3 and problem == 'wrong_service' else 'original'
+        ref = f'results/{operation}/stage-result.json'
+        native = runtime / ref
+        benchmark = native.parent / 'benchmark'
+        atomic_json(benchmark / 'dataset.json', {'Output Token Throughput': {'total': f'{20 + index} token/s'}})
+        evidence = benchmark / 'performance-evidence.json'
+        group = {'stage': 'total', 'status': 'VERIFIED', 'requests': 40, 'summary_ref': 'dataset.json'}
+        atomic_json(evidence, {'groups': [group]})
+        stage = dict(task_id=task, operation_id=operation, service_id=service_id, case_id=case,
+                     evaluation_type='perf', execution_status='SUCCEEDED', evidence_status='COMPLETE',
+                     performance_validity='VERIFIED', performance={'groups': [group]},
+                     performance_evidence={'path': str(evidence)}, actual_load={'planned': params})
+        atomic_json(native, stage)
+        checksum = sha256(native.read_bytes()).hexdigest()
+        atomic_json(delivery / ref, {**stage, 'artifact_ref': ref, 'node_root': str(runtime), 'sha256': checksum})
+        journal.append('evaluation.completed', operation, serial, 'EVALUATED', dict(
+            service_id=service_id, case_id=case, result_ref=ref, result_sha256=checksum,
+            execution_status='SUCCEEDED', performance_validity='VERIFIED',
+        ))
+
+    def cli(actual, _deadline, verb, *args):
+        assert (actual, verb, args) == (config, 'task-summary', ('--task-ref', task))
+        return summarize(binding, task, status={'task_state': 'EVALUATED'})
+
+    monkeypatch.setattr(aisbench_baseline_result, '_cli', cli)
+    context = SimpleNamespace(workspace=workspace, run_root=tmp_path, writable=lambda p: p, remaining=lambda: 60)
+    if problem:
+        with pytest.raises(ValueError, match='frozen evaluation cases|original service'):
+            collect(context, 'o0')
+        assert not (folder / 'perf-results.json').exists()
+    else:
+        output = collect(context, 'o0')
+        assert output['service_json'] == str(runtime / 'service.json')
+        assert [(m['case_id'], m['throughput_median']) for m in output['measurements']] == [
+            ('perf-1', 21.0), ('perf-2', 22.0), ('perf-3', 23.0),
+        ]
+        assert (folder / 'perf-results.json').is_file()
+
+
 @pytest.mark.parametrize('task_id', [baseline_task_id, pd_task_id], ids=['single', 'pd'])
 @pytest.mark.parametrize('released', [True, False])
 def test_baseline_handoff_uses_original_release_without_extra_probe(tmp_path, monkeypatch, task_id, released):
