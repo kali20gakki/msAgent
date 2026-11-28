@@ -1567,7 +1567,7 @@ describe('opening one agent', () => {
     ).toBe(true)
   })
 
-  test('an attach that read no history says so, instead of claiming no tools', () => {
+  test('an attach counts the tools the agent really ran, because it reads their history', () => {
     const attached = stateOf([
       `${JSON.stringify({
         kind: 'run_started',
@@ -1581,8 +1581,11 @@ describe('opening one agent', () => {
     ])
     const text = textOf(paneView(KIT, attached, frameOf(), ACTIONS) as any)
 
-    expect(text).toContain('history not read')
-    expect(text).not.toContain('0 tools')
+    // 挂上来的 pane 也读 agent 会话史（不读的只有任务流水），所以这里真的
+    // 是「0 tools」——agent 一个工具都没用过。旧文案「history not read」是
+    // 把「我没看」当事实说给用户听，现在没这回事了。
+    expect(text).not.toContain('history not read')
+    expect(text).toContain('0 tools')
   })
 })
 

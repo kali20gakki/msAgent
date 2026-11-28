@@ -148,17 +148,6 @@ const statusWord = (agent: AgentView): string => {
 }
 
 /**
- * Whether this agent's work was read from the start.
- *
- * An attach reads a transcript from its end, so a run this pane did not start
- * has no tool calls to show for agents that were already at work. That is "not
- * read", which is a fact; `0 tools` would be a claim, and the wrong one. The
- * agent's closing words are still on the row: they come from the invocation's
- * own result, which an attach reads whole.
- */
-const isHistoryUnread = (state: PaneState, agent: AgentView): boolean => state.attached && agent.toolCount === 0
-
-/**
  * The word a person reads for an agent's role. An invocation registers under
  * the machine's own role id -- `optix` names the hyperparameter-search agent's
  * module, while the phase it serves is HYPERPARAM; a row and the spine must
@@ -193,9 +182,7 @@ function agentRow(kit: Kit, row: TreeRow, state: PaneState, frame: PaneFrame, ac
       : 0
   const name = `${tag} ${roleWord(agent.role)}${attempt > 1 ? `（第${attempt}次）` : ''}`
   const mark = isOpen ? '▾ ' : hasLines ? '▸ ' : '· '
-  const tried = isHistoryUnread(state, agent)
-    ? ` · history not read${agent.lastLine === '' ? '' : ` · ${agent.lastLine}`}`
-    : ` · ${plural(agent.toolCount, 'tool')}`
+  const tried = ` · ${plural(agent.toolCount, 'tool')}`
 
   // The row is two runs side by side in one row, so the room between them is
   // divided before either is drawn: the status keeps what it needs, the name
@@ -632,7 +619,7 @@ function activityRowsOf(
     return [
       <Box key={`${agent.invocationId}-nothing`} {...fill(skin)}>
         <Text {...paint(skin)} dimColor>
-          {`${indent}${isHistoryUnread(state, agent) ? 'history not read: the pane attached to this run after it ran' : 'nothing said yet'}`}
+          {`${indent}nothing said yet`}
         </Text>
       </Box>,
     ]
