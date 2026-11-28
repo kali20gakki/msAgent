@@ -1001,7 +1001,8 @@ def _stop(args: argparse.Namespace) -> int:
     # 编排器没停成服，CLI 这条活路此前也不补刀，serve.pid 的 vllm 继续占卡
     # 而界面只见「进程没了」。terminate_run 之后补一次孤儿服停（幂等）：
     # 编排器自己停过了（优雅停）这里是无害空转，被截断时这里就是收尾的
-    # 唯一一道闸。
+    # 唯一一道闸。1128 起本函数扩到域工作区注册表（见 _stop_orphan_service），
+    # agent 自建部署的遗孤同趟收走。
     service_stopped = _stop_orphan_service(run_dir) if stopped else False
     if args.as_json:
         print(
