@@ -60,12 +60,13 @@ def test_native_pd_requires_registered_plugin_and_fabric(monkeypatch):
     pd_inputs.check_optix_environment()
 
 
-def test_search_trials_default_and_explicit_override(tmp_path):
+def test_search_trials_preserves_frozen_recipe_and_legacy_default(tmp_path):
     recipe = tmp_path / "resolved.json"
     brief = {
         "baseline_reference": {"launch": {"recipe_ref": str(recipe)}},
         "process": {"read_only_paths": [str(recipe)]},
     }
-    for options, expected in [({}, 15), ({"search_trials": 6}, 6), ({"search_trials": None}, None)]:
+    cases = [({}, None), ({"search_trials": 15}, 15), ({"search_trials": 6}, 6), ({"search_trials": None}, None)]
+    for options, expected in cases:
         recipe.write_text(json.dumps({"optix": options}), encoding="utf-8")
         assert pd_inputs.optix_settings(brief)["search_trials"] == expected
