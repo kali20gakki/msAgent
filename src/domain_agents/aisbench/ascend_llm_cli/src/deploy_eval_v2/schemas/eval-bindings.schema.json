@@ -107,9 +107,6 @@
             }
           }
         },
-        "host_python": {
-          "$ref": "#/$defs/path"
-        },
         "container_work_root": {
           "$ref": "#/$defs/path",
           "description": "Container-internal counterpart of work_root when the borrowed container does not expose the host work root at the same path; only valid together with container."
@@ -181,7 +178,8 @@
             },
             "task": {
               "enum": [
-                "gpqa_gen_0_shot_str"
+                "gpqa_gen_0_shot_str",
+                "gsm8k_gen_0_shot_cot_str"
               ]
             },
             "path": {

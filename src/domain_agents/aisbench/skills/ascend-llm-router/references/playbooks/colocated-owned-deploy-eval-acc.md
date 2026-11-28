@@ -20,11 +20,11 @@
 | `nodes.<id>` | `host`、`allowed_root`、`python`、`guard_root`、`model_paths`、`network`（建议给）、`authorization` |
 | `deployment.image` | **owned 必填**：一个部署共用一个 `sha256:` 镜像摘要 |
 | `deployment.instances` | 1 个 `mixed`，`ports` 只写 `http` |
-| `evaluation.tester` | `host`、`work_root`、`python`、`aisbench`、`model_path`、`machine_id`、`datasets.<id>` 必填；`host_python` 建议显式给出；测试在宿主上进行，`machine_id` 取宿主值 |
+| `evaluation.tester` | `host`、`work_root`、`python`、`aisbench`、`model_path`、`machine_id`、`datasets.<id>` 必填；测试在宿主上进行，`machine_id` 用 `deploy-eval-v2 identity` 在宿主取证；不写 `container` |
 | `evaluation.dataset` | `{id, split, scope}`，必须与 `datasets` 中的键一致 |
 | 不写 | `nodes.<id>.container`、`nodes.<id>.container_work_root`、`evaluation.service`、`evaluation.tester.container` |
 
-数据集只能来自派单方：缺失时停止回报，不得自选数据集或缩小 `scope`。
+acc 的 `dataset_id` 缺省 `gpqa`，也支持 `gsm8k`（`gsm8k_gen_0_shot_cot_str`）；派单未写数据集时按默认继续，不得提问。`datasets.<id>` 的路径属现场事实，必须在 tester 侧取证；GPQA 目录需含 `gpqa_diamond.csv`，GSM8K 目录需同时含 `train.jsonl` 与 `test.jsonl`；路径不存在或为空时停止并回报“缺数据文件”，不得改选数据集。`split/scope` 可从数据集名与“全量”派生，但不得缩小 `scope`。
 
 ## 步骤
 

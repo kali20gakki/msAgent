@@ -2,7 +2,7 @@
 from pathlib import Path
 import threading
 import traceback
-from .task_log import DiagnosticStream, task_root, record_exception
+from .task_log import DiagnosticStream, runtime_root, record_exception
 from .compiler import verify_frozen,digest
 from .deploy import execute_deployment
 from .durable import atomic_json
@@ -30,9 +30,6 @@ class OwnedExecutor:
         values=self.inputs()
         self.task_id=values['plan.json']['task_id']
         self.idle_policy=values['plan.json']['policy']
-        self.self_container=next((node['container']['id']
-            for node in values['bindings.json'].get('nodes',{}).values()
-            if isinstance(node.get('container'),dict) and node['container'].get('self') is True),None)
         self.service_id='svc-'+digest([self.task_id,bundle_digest])[:32]
         slots={g['node'] for g in values['compiled.json']['topology']['groups'].values()}
         if set(nodes)!=slots or any(node.guard.owner['task_id']!=self.task_id for node in nodes.values()):
@@ -105,8 +102,7 @@ class OwnedExecutor:
             plan,bound=owned_eval_inputs(values['plan.json'],values['bindings.json'],self.service())
             try:
                 result=self.evaluator(plan,bound,command['case_id'],folder/'benchmark',cancelled,
-                                      verified_local_host=self.verified_tester_host,
-                                      verified_local_container=self.self_container)
+                                      verified_local_host=self.verified_tester_host)
                 result=evaluation_result(result,task_id=self.task_id,operation_id=operation,
                     service_id=self.service_id,case_id=command['case_id'])
                 result['ownership']='owned'
@@ -158,9 +154,14 @@ class OwnedExecutor:
                     model=service['model'],evidence_ref=reference,result_sha256=digest(result),
                     service_ref='service.json')
             stopped=result['execution_status']=='CANCELLED'
+            # A pre-start refusal is actionable; keep it instead of flattening every
+            # deployment failure into DEPLOYMENT_FAILED.
+            error_code=('CANCELLED' if stopped else
+                        'RECOVERY_REQUIRED' if result.get('error_code')=='RECOVERY_REQUIRED'
+                        else 'DEPLOYMENT_FAILED')
             return ('operation.cancelled' if stopped else 'operation.failed',
                     'CANCELLED' if stopped else 'FAILED',dict(evidence_ref=reference,
-                    error_code='CANCELLED' if stopped else 'DEPLOYMENT_FAILED',phase=result.get('phase'),
+                    error_code=error_code,phase=result.get('phase'),
                     cleanup_status=result['cleanup_status']))
         result=self._release(values,self.service(),operation,folder)
         atomic_json(target,result)
@@ -217,8 +218,27 @@ class OwnedExecutor:
                 results[name]=dict(cleanup_status='UNVERIFIED',claims_released=False,
                     error_code=str(error).split(':',1)[0] if isinstance(error,ProtocolError) else 'IO_ERROR')
         verified=all(result['cleanup_status']=='VERIFIED' for result in results.values())
+        data=dict(cleanup_status='VERIFIED' if verified else 'UNVERIFIED',
+                  claims_released=all(result.get('claims_released',False) for result in results.values()),
+                  resources=results)
+        if not verified:
+            # operation.failed requires the top-level error code; the success
+            # payload stays byte-for-byte compatible with earlier runtimes.
+            data['error_code']='CLEANUP_UNVERIFIED'
         return ('operation.cancelled' if verified else 'operation.failed',
-                'CANCELLED' if verified else 'RECOVERY_REQUIRED',
-                dict(cleanup_status='VERIFIED' if verified else 'UNVERIFIED',
-                     claims_released=all(result.get('claims_released',False) for result in results.values()),
-                     resources=results))
+                'CANCELLED' if verified else 'RECOVERY_REQUIRED',data)
+
+    def cleanup_settled(self):
+        """True when this owner no longer holds any claim for the frozen groups."""
+        try:
+            groups=self.inputs()['compiled.json']['topology']['groups']
+        except Exception:
+            return False
+        for name,node in self.nodes.items():
+            keys=[k for k,g in groups.items() if g['node']==name]
+            resources=sorted({r for k in keys for r in
+                ['npu:'+str(n) for n in groups[k]['npu_ids']]+['tcp:'+str(p) for p in groups[k]['ports']]})
+            checker=getattr(node.guard,'holds',None)
+            if checker is None or checker(resources):
+                return False
+        return True

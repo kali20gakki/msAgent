@@ -8,11 +8,12 @@ import json
 import os
 from pathlib import Path
 import time
+from urllib.parse import urlsplit
 from . import aisbench_cli, accuracy_evidence
 from .plan_model import normalize_external_plan, validate_eval_bindings
 from .process_guard import remaining, run_logged
 from .protocol import ProtocolError, now
-from .http_probe import wait_health
+from .http_probe import wait_health_any
 from .native_results import validate_native_result
 from .durable import atomic_json
 from .json_io import load_json
@@ -50,27 +51,30 @@ def prepare_case(plan, bindings, case_id, folder, check_files=True):
 
 
 def matches_prefix_target(observation, case):
+    """Gate only on measured prefix coverage.
+
+    Synthetic length is a tool target, not a promise: random token ids decoded
+    to text and re-tokenized by the service never reproduce the exact count, so
+    exact_match is diagnostic evidence and must not decide pass/fail.
+    """
     from .aisbench_cli import synthetic_config
     minimum = synthetic_config(case)['TokenIdConfig']['PrefixLen']
     common = observation.get('common_prefix_tokens')
-    return (observation.get('status') == 'MEASURED' and observation.get('exact_input_lengths') is True
+    return (observation.get('status') == 'MEASURED'
             and (minimum == 0 or isinstance(common, int) and common >= minimum))
 
 
-def select_runner(tester, folder, deadline, verified_local_container):
-    """Local container testers run here; every other container runs via docker."""
-    if 'container' in tester and tester['container']['id'] != verified_local_container:
-        if verified_local_container is not None:
-            raise ProtocolError('INVALID_INPUT: tester container must be the control container')
-        from .container_tester import ContainerTester
-        return ContainerTester(tester, folder, deadline).run
+def select_runner(tester, folder, deadline):
+    """The caller guarantees locality: a container tester executes inside its
+    container (self locally, remote via RemoteEvaluation), so no docker is used.
+    """
     if not Path(tester['aisbench']).is_file() or not Path(tester['model_path']).is_dir():
         raise ProtocolError('INVALID_INPUT: AISBench or tokenizer assets unavailable')
     return run_logged
 
 
 def execute_external_case(plan, bindings, case_id, folder, cancelled, *,
-                          verified_local_host, verified_local_container=None):
+                          verified_local_host):
     """Must run on the explicitly verified tester; never choose local by hostname guess."""
     normalized, derived = normalize_external_plan(plan)
     validate_eval_bindings(plan, bindings)
@@ -88,19 +92,24 @@ def execute_external_case(plan, bindings, case_id, folder, cancelled, *,
         raise ProtocolError('INVALID_INPUT: unknown case')
     deadline = time.monotonic()+case['timeout_seconds']
     # Health is rechecked now; no previous deployment health claim is reused.
-    url = plan['service']['endpoint'].rstrip('/')+plan['service'].get('health_path', '/health')
-    health_evidence = wait_health([url],deadline,cancelled)
+    # When the caller did not pin a path, accept plain vLLM (/health) and the
+    # proxy variant (/healthcheck) instead of assuming /health exists.
+    service = plan['service']
+    health_paths = [service['health_path']] if service.get('health_path') else ['/health', '/healthcheck']
+    health_evidence = wait_health_any([service['endpoint'].rstrip('/')+path for path in health_paths],
+                                      deadline,cancelled)
+    resolved_health_path = urlsplit(health_evidence[-1]['url']).path
     # Imports and dataset checks execute in the bound tester interpreter, under
     # the same stage deadline, rather than in the coordinator's Python environment.
     case, tester, argv = prepare_case(plan, bindings, case_id, folder,check_files=False)
     folder = Path(folder)
     (folder/'health.json').write_text(json.dumps(health_evidence), encoding='utf-8')
-    runner = select_runner(tester, folder, deadline, verified_local_container)
+    runner = select_runner(tester, folder, deadline)
     environment = dict(os.environ)
     environment.update(tester.get('environment', {}))
     atomic_json(folder/'tester-environment.json', tester.get('environment', {}))
     preflight_request=folder/'preflight-request.json'
-    atomic_json(preflight_request,dict(tester=tester,case=case,config=str(folder/'aisbench-config.py'), endpoint=plan['service']['endpoint'], health_path=plan['service'].get('health_path', '/health')))
+    atomic_json(preflight_request,dict(tester=tester,case=case,config=str(folder/'aisbench-config.py'), endpoint=plan['service']['endpoint'], health_path=resolved_health_path))
     bootstrap='import sys; sys.path.insert(0, '+repr(str(Path(__file__).parent.parent))+'); from deploy_eval_v2.benchmark_preflight import main; main()'
     preflight=runner([tester['python'],'-B','-c',bootstrap,'--request',str(preflight_request),
                          '--result',str(folder/'preflight.json')],folder/'preflight.log',deadline,cancelled,env=environment)
@@ -144,12 +153,23 @@ def run_performance_case(plan, tester, case, folder, argv, runner, environment,
     performance=summarize(folder,case,native,deadline=deadline,cancelled=cancelled)
     verified=performance['status']=='VERIFIED'
     # Prefix routing coverage is separate from native request performance.
-    if 'shared_prefix_ratio' in case:
+    # A zero ratio means no prefix is shared, so nothing needs verification.
+    if case.get('shared_prefix_ratio', 0) > 0:
         if synthetic is None:
             dataset_verified = tester['datasets'][case['dataset_id']].get('generation_manifest') is not None
         else:
             dataset_verified = matches_prefix_target(synthetic, case)
         verified=verified and dataset_verified and prefix['status']=='VERIFIED' and prefix['routing_coverage']=='VERIFIED' and prefix['warmup_route_coverage'] in ('VERIFIED','NOT_REQUESTED')
+    # Measured input length prefers native details, where AISBench reports the
+    # service prompt_tokens when available and only falls back to its tokenizer.
+    observed=None
+    if synthetic is not None:
+        observed={k: synthetic[k] for k in ('request_count','input_tokens','common_prefix_tokens') if k in synthetic}
+        groups=native.get('request_groups') or []
+        stats=(groups[0].get('observed_tokens') or {}).get('input_tokens') if len(groups)==1 else None
+        if 'input_tokens' in observed and stats and stats['count']:
+            observed['input_tokens']=dict(min=stats['min'],max=stats['max'],
+                                          mean=round(stats['total']/stats['count'],3))
     result = dict(schema_version='1.0', evaluation_type='perf', service_id=plan['service']['service_id'],
                   case_id=case['case_id'], execution_status='SUCCEEDED', evidence_status='COMPLETE' if verified else 'PARTIAL',
                   performance_validity='VERIFIED' if verified else 'UNVERIFIED',
@@ -157,8 +177,7 @@ def run_performance_case(plan, tester, case, folder, argv, runner, environment,
                   performance_evidence=dict(host=verified_local_host,path=str(folder/'performance-evidence.json')),
                   prefix_metric_status=prefix['status'],prefix_evidence=dict(host=verified_local_host,path=str(folder/'prefix-evidence.json')),
                   reason='Native request performance evidence verified' if verified else 'See performance and prefix evidence for unverified conditions',
-                  time=now(), actual_load=dict(planned=case, observed=({k: synthetic[k] for k in
-                      ('request_count','input_tokens','common_prefix_tokens') if k in synthetic} if synthetic else None)))
+                  time=now(), actual_load=dict(planned=case, observed=observed))
     if synthetic is not None:
         result['synthetic_evidence']=dict(status=synthetic['status'],host=verified_local_host,path=str(folder/'synthetic-evidence.json'))
     return result
@@ -168,6 +187,9 @@ def run_accuracy_case(plan, tester, case, folder, argv, runner, environment,
                       deadline, cancelled, verified_local_host):
     """Accuracy evidence: native predictions/results; no metrics or cache reset."""
     dataset = aisbench_cli.accuracy_dataset_for(tester['datasets'][case['dataset_id']])
+    # Preflight counted the bound data in the tester namespace; reuse that
+    # runtime count instead of trusting a static catalog constant.
+    dataset['samples'] = load_json(Path(folder)/'preflight.json', 1 << 20)['dataset']['samples']
     returncode = runner(argv, folder/'aisbench.log', deadline, cancelled, env=environment)
     (folder/'execution.json').write_text(json.dumps({'returncode': returncode}), encoding='utf-8')
     validated = accuracy_evidence.validate_accuracy_result(folder, case, dataset,
@@ -175,9 +197,10 @@ def run_accuracy_case(plan, tester, case, folder, argv, runner, environment,
     accuracy = accuracy_evidence.summarize(folder, case, dataset, validated,
                                             deadline=deadline, cancelled=cancelled)
     verified = accuracy['status'] == 'VERIFIED'
+    complete = accuracy.get('evidence_complete', verified)
     return dict(schema_version='1.0', evaluation_type='acc', service_id=plan['service']['service_id'],
                 case_id=case['case_id'], execution_status='SUCCEEDED',
-                evidence_status='COMPLETE' if verified else 'PARTIAL',
+                evidence_status='COMPLETE' if complete else 'PARTIAL',
                 accuracy_validity='VERIFIED' if verified else 'UNVERIFIED',
                 accuracy=accuracy,
                 accuracy_evidence=dict(host=verified_local_host,path=str(folder/'accuracy-evidence.json')),

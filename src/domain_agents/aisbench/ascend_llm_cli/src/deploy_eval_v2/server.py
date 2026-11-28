@@ -12,6 +12,7 @@ from .task_runtime import Runtime
 from .protocol import encode, envelope, ProtocolError
 from .json_io import load_json,unique_object,reject_constant
 from .launcher import validate_identity
+from .runtime_socket import socket_address
 
 
 def serve(root, task_id, executor, identity=None):
@@ -23,7 +24,7 @@ def serve(root, task_id, executor, identity=None):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if identity is not None:
             validate_identity(identity)
-            if identity['task_id'] != task_id or identity['task_root'] != str(root):
+            if identity['task_id'] != task_id or identity['node_root'] != str(root):
                 raise ProtocolError('INVALID_INPUT: launcher identity mismatch')
             identity_path = control/'identity.json'
             if identity_path.exists():
@@ -84,8 +85,11 @@ def serve(root, task_id, executor, identity=None):
                         raise ProtocolError('TRANSPORT_PROTOCOL_ERROR')
                 except (ValueError, KeyError, TypeError, OSError, IndexError) as exc:
                     code = str(exc).split(':', 1)[0] if isinstance(exc, ProtocolError) else 'INVALID_INPUT'
+                    # Keep the actionable detail (e.g. the cancel-before-stop hint)
+                    # within the response schema's 1024-character limit.
+                    message = ' '.join(str(exc).split())[:1024] if isinstance(exc, ProtocolError) else code
                     response = envelope(task_id, 0, 'ERROR')
-                    response['error'] = dict(code=code, message=code, retryable=False)
+                    response['error'] = dict(code=code, message=message, retryable=False)
                 # Socket output is outside all runtime/journal locks.
                 try:
                     self.wfile.write(encode(response)+b'\n')
@@ -95,9 +99,16 @@ def serve(root, task_id, executor, identity=None):
         class Server(socketserver.ThreadingUnixStreamServer):
             daemon_threads = True
 
-        with Server(str(endpoint), Handler) as server:
-            os.chmod(endpoint, 0o600)
-            server.serve_forever()
+        with socket_address(root) as address:
+            with Server(address, Handler) as server:
+                os.chmod(endpoint, 0o600)
+                try:
+                    server.serve_forever()
+                finally:
+                    try:
+                        endpoint.unlink()
+                    except FileNotFoundError:
+                        pass
 
 
 def main():

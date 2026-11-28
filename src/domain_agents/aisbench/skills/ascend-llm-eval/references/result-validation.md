@@ -12,13 +12,24 @@ performance validity.
 validity key. A result missing the branch required by its mode fails the schema.
 
 Accuracy evidence reads `<case>/outputs/<timestamp>`: predictions must contain
-exactly 198 success rows with gold and prediction, and results must contain a
-finite 0-100 `accuracy`. The value is forwarded from the native evaluator, never
-recomputed. Missing infer/eval logs or summary leave `accuracy_validity=UNVERIFIED`
-with `ACC_INFER_LOG_MISSING`, `ACC_EVAL_LOG_MISSING` or `ACC_SUMMARY_MISSING`
-recorded in accuracy-evidence.json; the metric itself is still reported. Symlinks,
-escaping paths, malformed rows, count mismatches and ambiguous run directories are
-hard failures.
+exactly the case's effective sample count of success rows with gold and prediction,
+and results must contain a finite 0-100 `accuracy`. The effective count is the
+dataset's runtime-counted samples when `num_prompts` is absent, otherwise the
+case's `num_prompts`. The value is forwarded from the native evaluator, never
+recomputed. Missing infer/eval logs or summary
+leave `accuracy_validity=UNVERIFIED` with `ACC_INFER_LOG_MISSING`,
+`ACC_EVAL_LOG_MISSING` or `ACC_SUMMARY_MISSING` recorded in accuracy-evidence.json;
+the metric itself is still reported. Symlinks, escaping paths, malformed rows,
+count mismatches and ambiguous run directories are hard failures.
+
+When `num_prompts` is below the counted samples the run is a subset:
+`accuracy.num_samples=N`, `accuracy.dataset_samples=<counted>` and
+`accuracy.subset=true`; `scope` and `limitations` must state
+`first N/<counted>`. A complete subset without truncation can still be
+`VERIFIED`, but it is a smoke/regression check only and must not be compared with
+full-set accuracy.
+
+Accuracy 还须核对输出截断：逐条比较原生预测的 `finish_reason=length`（若提供）或输出长度是否达到 case 的 `max_out_len`。截断样本占比 ≥ 5% 时，`accuracy_validity` 记 `UNVERIFIED`，在 accuracy-evidence.json 记录 `ACC_OUTPUT_TRUNCATED` 与截断计数，accuracy 仍转发但不得作为能力结论；0 < 占比 < 5% 时保持 `VERIFIED`，但必须在 `limitations` 写明截断样本数。证据文件完整性仍由 `evidence_status` 独立判定。
 
 Use the event's result_sha256 when reading a stage result:
 
@@ -30,8 +41,12 @@ the same digest. Corruption returns RECOVERY_REQUIRED. verified_sha256 counts to
 the same final response byte budget. Large logs retain the bounded locator workflow.
 
 Native details are streamed, hashed, and validated against request groups/counts.
-Input/output token counts are recorded when present; unknown counts remain absent,
-and differences from requested synthetic lengths are not automatic failures.
+Input/output token counts are recorded when present; unknown counts remain absent.
+AISBench reports the service-returned prompt_tokens for input when available and
+only falls back to its own tokenizer. Performance evidence pairs the configured
+target with the observed min/max/mean of those native counts. Synthetic length is
+a generation target, not a promise: a mismatch is diagnostic evidence and never a
+pass/fail gate.
 Native summaries are bounded to 1 MiB and checked for stage, units, finite values,
 request consistency, planned maximum concurrency and throughput arithmetic.
 
@@ -44,6 +59,9 @@ that bound does not reject the load or truncate native evidence, but leaves stea
 performance UNVERIFIED. Missing timestamps (including versions storing them only
 in another format), unsupported summary formats, inconsistent values and short
 windows carry explicit reasons. No fabricated fallback metrics are emitted.
+This steady rule is AISBench #464 (tag `v3.1-20260820-master`) and later; older
+`3.1.0` builds still use the `WAVE_OFFSET` window and fail as
+`SUMMARY_TIMING_MISMATCH`, so the tag floor is a hard prerequisite, not a nicety.
 
 The observed format/semantics reference is AISBench/benchmark commit
 aff1554354fbf19dccbdf2199cc3c22119f815a2:
@@ -56,12 +74,16 @@ The implementation is independent; no upstream source is imported at execution.
 Summary evidence checks can verify ordinary or steady native request performance.
 Configured server prefix metrics must also be verified. A requested shared-prefix
 ratio still requires warmup/routing coverage that before/after aggregate counters
-cannot prove; such a result remains UNVERIFIED with that scope explicit. This is an
+cannot prove; such a result remains UNVERIFIED with that scope explicit. That gate
+is decided by measured prefix coverage only, never by exact synthetic length. When
+comparing an anchor and a candidate, compare their observed input token means: a
+large gap means the loads are not comparable even if both cases passed. This is an
 evidence conclusion, not an assertion of zero cache hits or a reason to change load.
 
 Synthetic postflight runs under the bound tester Python with local-only tokenizer
 loading. It streams original native text, hashes details and records count,
-min/max/mean token length and common prefix without regenerating data. Deviation
-is diagnostic only; missing text/tokenizer is UNVERIFIED. The compatibility
-reader delegates to this bounded code. External dataset rows are limited to
-1 MiB, generation manifests to 16 MiB, within the preflight stage deadline.
+min/max/mean token length and common prefix without regenerating data. This local
+tokenizer view is diagnostic and never decides pass/fail; missing text/tokenizer
+is UNVERIFIED. The compatibility reader delegates to this bounded code. External
+dataset rows are limited to 1 MiB, generation manifests to 16 MiB, within the
+preflight stage deadline.

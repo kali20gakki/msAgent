@@ -3,6 +3,7 @@
 规则与技能文档 `.agents/skills/ascend-llm-router/references/top-input/` 保持一致：
 本模块是唯一实现，测试与 dispatch kit 都调用它，不在别处复制规则。
 """
+import posixpath
 import re
 
 TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -26,6 +27,13 @@ def _issue(issues, code, path, message):
 
 def _path(value):
     return isinstance(value, str) and value.startswith("/")
+
+
+def _within(path, root):
+    """path 等于 root 或位于 root 之下；规范化后再比较，避免 /a/../b 绕过。"""
+    target = posixpath.normpath(path)
+    base = posixpath.normpath(root)
+    return target == base or target.startswith(base.rstrip("/") + "/")
 
 
 def _container(node):
@@ -104,6 +112,8 @@ def validate(data):
         if not isinstance(node, dict):
             _issue(issues, "NODE_NOT_OBJECT", base, "必须是对象")
             continue
+        if not isinstance(node.get("host"), str) or not node["host"]:
+            _issue(issues, "HOST", base + ".host", "必填；self 节点填本机 hostname 或 IP")
         if not _path(node.get("allowed_root")):
             _issue(issues, "ALLOWED_ROOT", base + ".allowed_root", "必须是 POSIX 绝对路径")
         if action in DEPLOY_ACTIONS:
@@ -133,12 +143,23 @@ def validate(data):
             continue
         has_existing = True
         is_self = isinstance(container, dict) and container.get("self") is True
+        if isinstance(container, dict) and "self" in container and container["self"] is not True:
+            _issue(issues, "SELF_VALUE", base + ".container.self", "只能写 true")
         required = {"id"} if is_self else {"id", "image"}
         if (not isinstance(container, dict)
-                or not required <= set(container) <= {"id", "image", "self"}):
+                or not required <= set(container) <= {"id", "image", "self", "device_id_map"}):
             _issue(issues, "CONTAINER_SHAPE", base + ".container",
-                   "self 节点必须且只能有 id、可选 image、self；其它节点必须且只能有 id、image、可选 self")
+                   "self 节点必须且只能有 id、可选 image、self；其它节点必须且只能有 id、image、可选 self；借用容器可另带 device_id_map")
             continue
+        mapping = container.get("device_id_map")
+        if mapping is not None:
+            if (not isinstance(mapping, dict) or not mapping
+                    or any(not isinstance(key, str) or not re.fullmatch(r"0|[1-9][0-9]*", key)
+                           or type(value) is not int or value < 0
+                           for key, value in mapping.items())
+                    or sorted(mapping.values()) != list(range(len(mapping)))):
+                _issue(issues, "DEVICE_ID_MAP", base + ".container.device_id_map",
+                       "必须是 {宿主物理NPU号: 容器逻辑号}，逻辑号从 0 连续且唯一")
         if not isinstance(container.get("id"), str) or not CONTAINER_ID.fullmatch(container["id"]):
             _issue(issues, "CONTAINER_ID", base + ".container.id", "必须是 64 位小写十六进制")
         if "image" in container and (not isinstance(container.get("image"), str)
@@ -152,8 +173,6 @@ def validate(data):
         if not node.get("network"):
             _issue(issues, "NETWORK_REQUIRED", base + ".network", "借用容器必须给 network")
         if "self" in container:
-            if container["self"] is not True:
-                _issue(issues, "SELF_VALUE", base + ".container.self", "只能写 true")
             if node_id != control:
                 _issue(issues, "SELF_CONTROL_NODE", base + ".container.self", "只有控制节点可以 self")
             self_nodes.append(node_id)
@@ -162,6 +181,12 @@ def validate(data):
     elif has_existing and not self_nodes:
         _issue(issues, "SELF_REQUIRED", "nodes",
                "existing 模式必须有一个 container.self=true 表示当前所在容器")
+    if has_existing:
+        missing = [node_id for node_id, node in nodes.items()
+                   if isinstance(node, dict) and not isinstance(node.get("container"), dict)]
+        if missing:
+            _issue(issues, "MODE_MIXED", "nodes",
+                   "existing 场景所有节点都必须写 container；不得与 owned 混用：" + ",".join(missing))
 
     hosts = [node.get("host", "").split("@")[-1] for node in nodes.values() if isinstance(node, dict)]
     if len(hosts) != len(set(hosts)):
@@ -183,6 +208,13 @@ def validate(data):
         _issue(issues, "LOCAL_DIR", "deliverables.local_dir", "必须是 POSIX 绝对路径")
     elif isinstance(task_id, str) and local_dir.rstrip("/").endswith("/" + task_id):
         _issue(issues, "LOCAL_DIR", "deliverables.local_dir", "必须是父目录，不含 task.id")
+    if _path(local_dir):
+        for node in nodes.values():
+            root = node.get("allowed_root") if isinstance(node, dict) else None
+            if _path(root) and _within(local_dir, root):
+                _issue(issues, "LOCAL_DIR_IN_ALLOWED_ROOT", "deliverables.local_dir",
+                       "不得等于或位于 allowed_root 内；allowed_root 只承载节点运行根")
+                break
     if not isinstance(data.get("constraints"), list):
         _issue(issues, "CONSTRAINTS", "constraints", "必须是数组")
 
@@ -329,8 +361,9 @@ def _validate_evaluation(data, task, nodes, issues):
         _issue(issues, "TESTER_FIELD", "evaluation.tester.work_root", "必须是 POSIX 绝对路径")
     if not _path(tester.get("model_path")):
         _issue(issues, "TESTER_FIELD", "evaluation.tester.model_path", "必须是 POSIX 绝对路径")
-    if "host_python" in tester and not _path(tester["host_python"]):
-        _issue(issues, "TESTER_FIELD", "evaluation.tester.host_python", "必须是 POSIX 绝对路径")
+    if not isinstance(tester.get("machine_id"), str) or not re.fullmatch(r"[a-f0-9]{32}", tester["machine_id"]):
+        _issue(issues, "TESTER_MACHINE_ID", "evaluation.tester.machine_id",
+               "必须是 32 位小写十六进制机器码，现场取证后写回")
     datasets = tester.get("datasets")
     if not isinstance(datasets, dict) or not datasets:
         _issue(issues, "TESTER_DATASETS", "evaluation.tester.datasets", "至少一个数据集")
@@ -349,6 +382,25 @@ def _validate_evaluation(data, task, nodes, issues):
             _issue(issues, "TESTER_WORK_ROOT", "evaluation.tester.container_work_root", "必须是 POSIX 绝对路径")
     elif "container_work_root" in tester:
         _issue(issues, "TESTER_CONTAINER", "evaluation.tester.container_work_root", "缺少 container")
+    existing = any(isinstance(node.get("container"), dict)
+                   for node in nodes.values() if isinstance(node, dict))
+    if existing and container is None:
+        _issue(issues, "TESTER_CONTAINER_REQUIRED", "evaluation.tester.container",
+               "existing 场景 tester 必须在容器内闭环，必须给 container 与 container_work_root")
+    elif not existing and container is not None:
+        _issue(issues, "TESTER_CONTAINER_FORBIDDEN", "evaluation.tester.container",
+               "owned 场景 tester 在宿主执行，不允许 container")
+    if existing and isinstance(container, dict):
+        # One container per host: a tester on a node host must reuse that node's
+        # container (the control node is just the usual host-matching case).
+        same_host = [node for node in nodes.values()
+                     if isinstance(node, dict) and node.get("host") == tester.get("host")]
+        if len(same_host) == 1:
+            node_container = same_host[0].get("container")
+            if (isinstance(node_container, dict)
+                    and container.get("id") != node_container.get("id")):
+                _issue(issues, "TESTER_CONTAINER", "evaluation.tester.container.id",
+                       "同宿主的 existing tester 必须使用该宿主节点的容器")
     if task.get("eval_mode") == "acc":
         dataset = evaluation.get("dataset")
         if not isinstance(dataset, dict) or set(dataset) != {"id", "split", "scope"}:

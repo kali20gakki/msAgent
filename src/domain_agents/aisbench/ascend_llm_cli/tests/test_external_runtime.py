@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 from deploy_eval_v2.api import API
 from deploy_eval_v2.compiler import freeze_inputs, review_inputs
 from deploy_eval_v2.external_executor import ExternalExecutor
@@ -60,6 +61,23 @@ class ExternalRuntimeTests(unittest.TestCase):
             self.assertEqual(calls, ['c'])
             with self.assertRaisesRegex(ProtocolError, 'not owned'):
                 restored.submit(command('release', restored.version, 'r', service_id='s'))
+
+    def test_tester_container_runs_locally_without_docker(self):
+        seen = {}
+        def runner(plan, bindings, case_id, folder, cancelled, **kwargs):
+            seen.update(kwargs)
+            return dict(execution_status='SUCCEEDED', evidence_status='PARTIAL', performance_validity='UNVERIFIED')
+        plan, bindings = external_plan(), eval_bindings()
+        bindings['testers']['tester']['container'] = {'id': 'c'*64}
+        with tempfile.TemporaryDirectory() as folder:
+            runtime, _ = self.setup_runtime(Path(folder), runner, plan=plan, bindings=bindings)
+            response = API(runtime).submit(command('eval', runtime.version, 'e',
+                                                   service_id='s', case_id='c', wait_ms=1000))
+            self.assertEqual(response['events'][-1]['type'], 'evaluation.completed')
+        # Container testers execute inside their container; the coordinator no
+        # longer selects docker and passes no container hint.
+        self.assertEqual(seen['verified_local_host'], bindings['testers']['tester']['host'])
+        self.assertNotIn('verified_local_container', seen)
 
     def test_invalid_case_never_accepted(self):
         with tempfile.TemporaryDirectory() as folder:
