@@ -12,7 +12,7 @@
 3. **已完成阶段的总结与读数**——各阶段项的 ``summary``/``metrics``
    （出口时写）。
 
-``stages`` 九项在装载/构造时全部预建（kernel agent 拉起时 initialize() 预建
+``stages`` 八项在装载/构造时全部预建（kernel agent 拉起时 initialize() 预建
 它的全部 stage 的外层对位物）；阶段条目按生命周期累积：入口 ``enter`` 置
 running 并写入步骤清单，执行中 ``begin_step``/``finish_step`` 推进步骤状态
 （agent 相位无步骤，走 ``note`` 向阶段项 ``outputs`` 追加事件流），出口
@@ -80,6 +80,17 @@ PHASE_CATALOG: dict[str, dict[str, str]] = {
         "phase": "PROFILE",
         "letter": "E",
         "title": "PROFILE",
+        "intro": "",
+    },
+    # quant 是链首槽位（SLOT_CHAIN_ORDER 11-28 起 quant→kernel→hyperparam）：
+    # 没有目录条目，``enter(DOMAIN_QUANT)`` 会静默丢弃——盘面既不出现 quant
+    # 这一格、``current_stage`` 也停在进入前的相位，读方（pane）只能看到
+    # 「还站在 baseline」。它的步骤账走 outputs（agent 相位无 checklist），
+    # 出口摘要由 quant agent 自己的 state.json 说，本表不必再给一份。
+    "quant": {
+        "phase": "DOMAIN_QUANT",
+        "letter": "DQ",
+        "title": "DOMAIN_QUANT",
         "intro": "",
     },
     "kernel": {
@@ -604,6 +615,51 @@ def _summarize_hyperparam(
     return " · ".join(bits), metrics
 
 
+def _summarize_quant(
+    run_dir: Path, round_no: int | None
+) -> tuple[str, dict[str, Any]]:
+    """出口读数：交卷状态与量化自己的两个精度数（基线 / 最优轮）。
+
+    量化的读数不是吞吐而是精度：``metrics.baseline`` 是 FP 阶段的基线分，
+    ``best`` 是已跑到的最优一轮。两个数由 agent 侧 state.json 说（它的观察
+    协议，与看板同一份源）；state.json 缺席时退回交卷状态与提案数——行不空着，
+    也不编数字。
+    """
+    metrics: dict[str, Any] = {}
+    workspace = _latest_workspace(run_dir / "domains" / "quant")
+    if workspace is None:
+        return "quant 域尚未交卷（无 result.json）", {}
+    result = _read_json(workspace / "result.json") or {}
+    status = str(result.get("status") or "")
+    if status:
+        metrics["status"] = status
+    proposals = result.get("proposals")
+    proposals = proposals if isinstance(proposals, list) else []
+    metrics["proposals"] = len(proposals)
+
+    state = _read_json(workspace / "state.json") or {}
+    numbers = state.get("metrics") if isinstance(state.get("metrics"), dict) else {}
+    baseline = _num(numbers.get("baseline"))
+    best = _num(numbers.get("best"))
+    if baseline is not None:
+        metrics["quant_baseline_accuracy_pct"] = baseline
+    if best is not None:
+        metrics["quant_best_accuracy_pct"] = best
+
+    bits: list[str] = []
+    # 与 hyperparam 同一纪律：失败态留 agent 判词在前（读者据此标红），
+    # 交卷成功直接说数
+    if status and status not in ("completed", "partial"):
+        bits.append(f"agent {status}")
+    if baseline is not None:
+        bits.append(f"基线精度 {baseline:.2f}%")
+    if best is not None:
+        bits.append(f"优化后精度 {best:.2f}%")
+    if not bits:
+        bits.append(f"提案 {len(proposals)} 支")
+    return " · ".join(bits), metrics
+
+
 def _summarize_close(
     run_dir: Path, round_no: int | None
 ) -> tuple[str, dict[str, Any]]:
@@ -639,6 +695,7 @@ SUMMARIZERS: dict[str, Any] = {
     "baseline": _summarize_baseline,
     "profile": _summarize_profile,
     "kernel": _summarize_kernel,
+    "quant": _summarize_quant,
     "hyperparam": _summarize_hyperparam,
     "close": _summarize_close,
 }

@@ -244,6 +244,18 @@ class Watcher:
         self._optix_sent: dict[str, Any] | None = None
         self._optix_invocation: str | None = None
 
+        # The quant agent's own account, the same deal in the chain's head slot:
+        # one state.json per invocation under domains/quant/<cX-rY>/ (workflow
+        # ``quant/v1``), rewritten whole after every move it makes. Its protocol
+        # keeps no heartbeat -- the writer is not a resident process -- so
+        # ``updated_at`` (which must move on every write) is the liveness word
+        # here, and the file's ``metrics`` carry the two numbers the pane's
+        # reading shows while the slot is still open. A run with no quant work
+        # simply says nothing.
+        self._quant_dir = self.run_dir / "domains" / "quant"
+        self._quant_sent: dict[str, Any] | None = None
+        self._quant_invocation: str | None = None
+
         # The last live count a poll really read, per task: AISBench rewrites
         # its status file in place, and a read that lands on half of it holds
         # the last whole count rather than dropping the line's number.
@@ -310,6 +322,7 @@ class Watcher:
         self._emit_progress()
         self._emit_kernel_state()
         self._emit_optix_state()
+        self._emit_quant_state()
         self._refresh_agents()
         self._drain_traces()
         self._drain_transcripts()
@@ -640,6 +653,7 @@ class Watcher:
         "PREFLIGHT": ("preflight", "B"),
         "BASELINE": ("baseline", "C+D"),
         "PROFILE": ("profile", "E"),
+        "DOMAIN_QUANT": ("quant", "DQ"),
         "DOMAIN_KERNEL": ("kernel", "E′"),
         "DOMAIN_HYPERPARAM": ("hyperparam", "DH"),
         "CLOSE": ("close", "Z/Y"),
@@ -653,6 +667,7 @@ class Watcher:
         "PREFLIGHT": "解析 e2e 配置，核对 vllm/npu-smi/ais_bench 与端口，落版本快照",
         "BASELINE": "启动原始服务，采集性能与精度基线",
         "PROFILE": "整机画像：采集全网性能特征，为热点归因提供依据",
+        "DOMAIN_QUANT": "量化 agent 调起：底座量化、逐轮适配与精度评测",
         "DOMAIN_KERNEL": "拉起 kernel agent（含 profile-agent 子代理）：归因 → 提案 → 逐支实测与判定",
         "DOMAIN_HYPERPARAM": "超参调优 agent 调起、实测与判定",
         "CLOSE": "生成终报，回收服务与租约",
@@ -719,6 +734,22 @@ class Watcher:
         "search": "候选寻优",
         "verification": "独立复测",
         "delivery": "交付",
+    }
+
+    # The projection layer's words for the quant agent's own stages, the same
+    # deal again: the quant protocol (quant/agent.md §1.1) walks its own
+    # vocabulary (goal, env_quant, fp_eval, ...) and the disk keeps it
+    # untouched. A stage without a row shows itself -- never an error, never a
+    # blank.
+    _QUANT_STAGE_LABELS = {
+        "goal": "定目标",
+        "env_quant": "备量化环境",
+        "fp_eval": "FP 基线",
+        "strategy": "定量化策略",
+        "adapt": "适配登记",
+        "quantize": "执行量化",
+        "evaluate": "评测",
+        "summary": "收口",
     }
 
     def _stages_to_account(self, host: dict[str, Any]) -> dict[str, Any] | None:
@@ -982,6 +1013,111 @@ class Watcher:
             stages=stages,
             error=error,
             stepProgress=progress,
+            at=_iso(),
+        )
+
+    def _emit_quant_state(self) -> None:
+        """Say the quant agent's own account when it changed, whole.
+
+        The quant slot runs one invocation per workspace
+        (``domains/quant/<cX-rY>/``), and each keeps its ``state.json`` -- the
+        stages it walked, the step it is on, the candidate it is trying
+        (workflow ``quant/v1``, quant/agent.md §1.1). The protocol keeps no
+        heartbeat -- its writer is not a resident process, it rewrites the file
+        whole after every move -- so ``updated_at`` stands where the kernel's
+        heartbeat stands, and the freshest write is the invocation the pane
+        reads. The file also carries the two numbers this slot is about (its
+        ``metrics``: the FP baseline an evaluation measured and the best score
+        a round reached), said while it works so the reading exists before the
+        slot closes. Missing, unreadable or wrongly-shaped is not an error: a
+        run without quant work is watched exactly as before.
+        """
+        candidates: list[tuple[str, str, dict[str, Any]]] = []
+
+        try:
+            paths = sorted(self._quant_dir.glob("*/state.json"))
+        except OSError:
+            return
+
+        for path in paths:
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+
+            if not isinstance(doc, dict) or not isinstance(doc.get("stages"), list):
+                continue
+
+            # The quant protocol stamps its file with the workflow it serves --
+            # only its own account is this channel's to say.
+            if str(doc.get("workflow") or "") != "quant/v1":
+                continue
+
+            invocation = path.parent.name
+            candidates.append((str(doc.get("updated_at") or ""), invocation, doc))
+
+        if not candidates:
+            return
+
+        updated, invocation, doc = max(
+            candidates, key=lambda item: (item[0], item[1])
+        )
+
+        if doc == self._quant_sent and invocation == self._quant_invocation:
+            return
+
+        self._quant_sent = doc
+        self._quant_invocation = invocation
+
+        stages = [
+            {
+                "id": self._QUANT_STAGE_LABELS.get(
+                    str(stage.get("id") or ""), str(stage.get("id") or "")
+                ),
+                "status": self._KERNEL_STATUS.get(
+                    str(stage.get("status") or ""), str(stage.get("status") or "")
+                ),
+                "visit": stage.get("visit"),
+                "verification": str(stage.get("verification") or "") or None,
+            }
+            for stage in doc.get("stages", [])
+            if isinstance(stage, dict)
+        ]
+        error = doc.get("error") if isinstance(doc.get("error"), dict) else None
+        progress = doc.get("step_progress")
+        progress = progress if isinstance(progress, dict) else None
+
+        # The protocol's own readings, said while it works: a number or
+        # nothing -- a null is its own "not measured yet", and anything that is
+        # not a number is not a reading.
+        metrics = doc.get("metrics")
+        metrics = metrics if isinstance(metrics, dict) else {}
+        numbers: dict[str, float | None] = {}
+
+        for key in ("baseline", "best"):
+            value = metrics.get(key)
+            numbers[key] = (
+                value
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+                else None
+            )
+
+        self.emitter.emit(
+            "quant_progress",
+            invocation=invocation,
+            executionStatus=str(doc.get("execution_status") or ""),
+            stage=str(doc.get("current_stage") or "") or None,
+            step=str(doc.get("current_step") or "") or None,
+            candidateId=str(doc.get("candidate_id") or "") or None,
+            bestCandidateId=str(doc.get("best_candidate_id") or "") or None,
+            message=doc.get("message"),
+            attempt=doc.get("attempt"),
+            heartbeatAt=str(doc.get("updated_at") or "") or None,
+            stages=stages,
+            error=error,
+            stepProgress=progress,
+            baseline=numbers["baseline"],
+            best=numbers["best"],
             at=_iso(),
         )
 

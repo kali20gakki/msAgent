@@ -1232,6 +1232,7 @@ function stepGroupsOf(state: PaneState, skin: Skin, width: number, nowMs: number
   const step = state.step
   const kernel = state.kernel
   const optix = state.optix
+  const quant = state.quant
 
   if (step === null) {
     return []
@@ -1257,9 +1258,12 @@ function stepGroupsOf(state: PaneState, skin: Skin, width: number, nowMs: number
       // running step carries its own detail: its intro, the rounds it has
       // finished, and the live task line under it.
       body.push(...checklistBodyOf(state, done, bodyRoomWidth, skin, nowMs))
-    } else if (done.key === 'hyperparam' && optix === null) {
-      // The hyperparam agent writes its role state at its first move; until
-      // then the only rows the block could say are the machine's (service.stop,
+    } else if (
+      (done.key === 'hyperparam' && optix === null) ||
+      (done.key === 'quant' && quant === null)
+    ) {
+      // A domain agent writes its own state at its first move; until then the
+      // only rows the block could say are the machine's (service.stop,
       // domain.spawn, domain.collect), which read as progress the agent has
       // not made. One line says what the wait is, its spinner turning on the
       // heartbeat a running collect already speaks: a block that is waiting
@@ -1276,7 +1280,14 @@ function stepGroupsOf(state: PaneState, skin: Skin, width: number, nowMs: number
       // it is on. The control plane's task kinds (domain.spawn,
       // domain.collect) are machine bookkeeping -- kept out of the way when
       // there is a real account to read.
-      const account = done.key === 'kernel' ? kernel : done.key === 'hyperparam' ? optix : null
+      const account =
+        done.key === 'kernel'
+          ? kernel
+          : done.key === 'hyperparam'
+            ? optix
+            : done.key === 'quant'
+              ? quant
+              : null
       if (account !== null) {
         body.push(...accountBodyOf(account, bodyRoomWidth, skin, nowMs))
       } else {
@@ -1734,7 +1745,9 @@ export function paneView(kit: Kit, state: PaneState, frame: PaneFrame, actions: 
     <Text key="title" {...paint(skin, skin.head)} bold wrap="truncate-end">{titleLine(state, width)}</Text>,
     rule(kit, frame, '', width),
     state.spine >= 0 ? spineBlock(kit, state, frame) : null,
-    phaseAgent === null ? null : agentStageRow(kit, phaseAgent, agentStageOf(phaseAgent, state.kernel, state.optix), frame),
+    phaseAgent === null
+      ? null
+      : agentStageRow(kit, phaseAgent, agentStageOf(phaseAgent, state.kernel, state.optix, state.quant), frame),
   ].filter((row): row is RenderChildren => row !== null)
 
   // The readings themselves are part of the head: the block gathers what the

@@ -313,7 +313,7 @@ describe('the run’s spine', () => {
     const text = textOf(paneView(KIT, state, frameOf(), ACTIONS) as any)
 
     expect(text, 'the whole spine is one row, in order, PROFILE retired out of it').toContain(
-      'INIT ✓  PREFLIGHT ✓  BASELINE ● golden 1/3  KERNEL ·  HYPERPARAM ·  CLOSE ·',
+      'INIT ✓  PREFLIGHT ✓  BASELINE ● golden 1/3  QUANT ·  KERNEL ·  HYPERPARAM ·  CLOSE ·',
     )
     expect(text, 'the domain the run has not reached is still on the road, dark').toContain('HYPERPARAM ·')
 
@@ -324,7 +324,7 @@ describe('the run’s spine', () => {
     ]))
     const walkedText = textOf(paneView(KIT, walked, frameOf(), ACTIONS) as any)
 
-    expect(walkedText).toContain('BASELINE ✓  KERNEL ● agent 1  HYPERPARAM ·  CLOSE ·')
+    expect(walkedText).toContain('BASELINE ✓  QUANT ✓  KERNEL ● agent 1  HYPERPARAM ·  CLOSE ·')
   })
 
   test('BASELINE counts golden first, then perf', () => {
@@ -434,7 +434,7 @@ describe('the run’s spine', () => {
     const blockedText = textOf(paneView(KIT, blocked, frameOf(), ACTIONS) as any)
 
     expect(bareText).not.toContain('INIT')
-    expect(blockedText, 'a stop is a stop wherever the run was, not a phase of its own').toContain('BASELINE ●  KERNEL ·')
+    expect(blockedText, 'a stop is a stop wherever the run was, not a phase of its own').toContain('BASELINE ●  QUANT ·  KERNEL ·')
   })
 
   test('a pane too narrow for the whole spine keeps where the run stands', () => {
@@ -455,7 +455,7 @@ describe('the run’s spine', () => {
     const text = textOf(paneView(KIT, state, { ...frameOf(), columns: 30 }, ACTIONS) as any)
 
     expect(text).toContain('BASELINE ● perf 2/5')
-    expect(text).toContain('KERNEL ·')
+    expect(text, 'the slot the chain walks next is the one that shows').toContain('QUANT ·')
     expect(text, 'the phases behind it give way before the position does').not.toContain('PREFLIGHT')
     expect(text).not.toContain('INIT')
   })
@@ -1995,5 +1995,81 @@ describe('the one row above the prompt', () => {
 
   test('is one row, whatever the run is doing', () => {
     expect(rowsOf(barView(KIT, stateOf(RUN_CHUNKS), autoSkin, 80, () => undefined) as unknown as RenderNode)).toBe(1)
+  })
+})
+
+describe('the quant slot’s own block', () => {
+  const lines = (rows: readonly object[]): string[] => [rows.map(row => JSON.stringify(row)).join('\n')]
+
+  const quantStep = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+    phase: 'DOMAIN_QUANT',
+    letter: 'DQ',
+    title: 'DOMAIN_QUANT',
+    intro: '量化 agent 调起：底座量化、逐轮适配与精度评测',
+    status: 'running',
+    runs: 1,
+    started_at: '2026-11-28T10:00:00+00:00',
+    ended_at: null,
+    reason: null,
+    outputs: [],
+    summary: null,
+    metrics: null,
+    ...over,
+  })
+
+  const withQuant = (rows: readonly object[]): string[] =>
+    lines([
+      { kind: 'run_started', runId: 'r', runDir: '/work/r', source: 'started' },
+      { kind: 'run_phase', phase: 'DOMAIN_QUANT', outer: 'QUANT', round: 0, reason: 'quant_ready' },
+      {
+        kind: 'run_progress',
+        currentPhase: 'quant',
+        status: 'running',
+        steps: {
+          initialization: {
+            phase: 'INIT', letter: 'A', title: 'INIT', intro: '', status: 'done', runs: 1,
+            started_at: '2026-11-28T09:50:00+00:00', ended_at: '2026-11-28T09:51:00+00:00',
+            reason: 'intent_ready', outputs: [], summary: '目标吞吐 +5%', metrics: { goal_throughput_pct: 5 },
+          },
+          quant: quantStep(),
+        },
+      },
+      ...rows,
+    ])
+
+  test('an agent that has not written its state yet reads as waiting, not as work that finished', () => {
+    const text = textOf(paneView(KIT, stateOf(withQuant([])), frameOf(), ACTIONS) as any)
+
+    expect(text, 'the block says where it stands').toContain('DOMAIN_QUANT')
+    expect(text, 'a block with no account yet is waiting, and says so').toContain('等待 agent 完成初始化')
+    expect(text, 'nothing is claimed to have happened').not.toContain('⎿ prepare')
+  })
+
+  test('the account’s own stages and numbers are drawn once it arrives', () => {
+    const text = textOf(paneView(KIT, stateOf(withQuant([
+      {
+        kind: 'quant_progress',
+        invocation: 'c0-r0',
+        executionStatus: 'running',
+        stage: 'fp_eval',
+        step: 'fp_baseline',
+        message: 'FP 基线 25.76',
+        attempt: 1,
+        heartbeatAt: '2026-11-28T10:00:30+00:00',
+        stages: [
+          { id: '定目标', status: 'done', visit: 1 },
+          { id: 'FP 基线', status: 'running', visit: 1 },
+          { id: '执行量化', status: 'pending', visit: 0 },
+        ],
+        baseline: 25.76,
+        best: null,
+      },
+    ])), frameOf(), ACTIONS) as any)
+
+    expect(text, 'the walk comes from the agent’s own account').toContain('定目标')
+    expect(text).toContain('FP 基线')
+    expect(text, 'a stage it has not reached is still drawn as ahead').toContain('执行量化')
+    expect(text, 'the reading says what the two numbers are').toContain('基线精度 25.8%')
+    expect(text, 'the best a round has reached is not there yet').not.toContain('优化后精度')
   })
 })
