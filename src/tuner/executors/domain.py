@@ -1003,7 +1003,10 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     except (OSError, ValueError, TypeError) as exc:
         return failed(f"无法读取后置验证开关：{exc}。请核对注册角色和 agent-sdk.yaml 后重试", ERROR_CONTRACT)
     component = f"domain:{slot}:c{macro_cycle}-r{round_no}"
-    self_stop_s = lease_window_s - FLUSH_GRACE_S
+    if budget is not None and budget.get("deadline_epoch") is None:
+        self_stop_s = None
+    else:
+        self_stop_s = lease_window_s - FLUSH_GRACE_S
     env = spawn_env_table(
         self_stop_s=self_stop_s,
         reap_mark=reap_mark,
@@ -1047,7 +1050,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
         "deadline_epoch": deadline_epoch,
         "budget_observation_only": True,
         "lease_window_s": lease_window_s,
-        "self_stop_s": self_stop_s if self_stop_s > 0 else None,
+        "self_stop_s": self_stop_s if self_stop_s is not None and self_stop_s > 0 else None,
         "brief_path": str(brief_path),
         "result_path": str(result_path),
         "stdout_log": str(stdout_path),

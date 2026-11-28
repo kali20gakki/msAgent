@@ -127,7 +127,18 @@ async def _invoke_kernel(*, context, brief_path, config_path, run_dir, cleanup=N
     """
     if context.brief["resource_grant"] is not None and cleanup is None:
         raise ContractError("leased standalone invocation requires a resource cleanup callback")
-    frozen = json.dumps(context.brief, ensure_ascii=False, allow_nan=False)
+    import copy
+    prompt_brief = copy.deepcopy(context.brief)
+    prompt_process = prompt_brief.get("process") or {}
+    prompt_budget = prompt_process.get("budget_control")
+    if (
+        prompt_process.get("time_budget") is None
+        and not (isinstance(prompt_budget, dict) and prompt_budget.get("deadline_epoch") is not None)
+    ):
+        prompt_process.pop("deadline_wall_clock_s", None)
+        if isinstance(prompt_brief.get("resource_grant"), dict):
+            prompt_brief["resource_grant"].pop("lease_window_s", None)
+    frozen = json.dumps(prompt_brief, ensure_ascii=False, allow_nan=False)
     result = None
     owned = sdk is None
     try:

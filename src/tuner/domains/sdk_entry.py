@@ -123,6 +123,26 @@ def _self_stop_budget() -> float | None:
     return value if value > 0 else None
 
 
+def _prompt_brief(brief: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of brief for prompt rendering, omitting default 4h limits when no time budget is set."""
+    import copy
+
+    prompt_brief = copy.deepcopy(brief)
+    process = prompt_brief.get("process")
+    if isinstance(process, dict):
+        budget_control = process.get("budget_control")
+        has_deadline = (
+            process.get("time_budget") is not None
+            or (isinstance(budget_control, dict) and budget_control.get("deadline_epoch") is not None)
+        )
+        if not has_deadline:
+            process.pop("deadline_wall_clock_s", None)
+            grant = prompt_brief.get("resource_grant")
+            if isinstance(grant, dict):
+                grant.pop("lease_window_s", None)
+    return prompt_brief
+
+
 def build_prompt(brief: dict[str, Any]) -> str:
     """出：调起 prompt＝brief 全文 JSON＋指路段（只指路，不增删事实）。"""
     process = brief.get("process") or {}
@@ -131,7 +151,7 @@ def build_prompt(brief: dict[str, Any]) -> str:
         "你是本轮的域代理。委任状（handoff_brief）全文如下，全部事实以它为准：",
         "",
         "```json",
-        json.dumps(brief, ensure_ascii=False, indent=2),
+        json.dumps(_prompt_brief(brief), ensure_ascii=False, indent=2),
         "```",
         "",
         "指路（不增删事实）：",
