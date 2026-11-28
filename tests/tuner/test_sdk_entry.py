@@ -150,7 +150,7 @@ def test_completed_and_matching_delivery_exits_zero(
     assert call["invocation_id"] == f"{brief['brief_id']}:reap-0001"
     assert call["workspace"] == Path(brief["process"]["workspace_dir"])
     assert call["approval_policy"] == "approve"
-    assert call["timeout_sec"] == 7000.0
+    assert call["timeout_sec"] is None
     # 轮次帽透传 brief 预算（新接口 max_turns）；subagents 改由角色配置
     # 内部绑定，调起面不再显式传空表
     assert call["max_turns"] == brief["process"]["budget"]["max_turns"]

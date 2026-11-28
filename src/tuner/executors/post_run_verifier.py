@@ -339,8 +339,7 @@ def _execute_real(context, deps):
                         manager.stop()  # Recover an interrupted start before a fresh service can own the grant.
                     if not old or old["state"] != "ready":
                         _probe_candidate(manager, resolved["deployment"])
-                    state = manager.start(resolved["deployment"], grant=grant,
-                                          deadline_epoch=hard)
+                    state = manager.start(resolved["deployment"], grant=grant)
                 metrics["service_session"] = state["session_id"]
                 deadline = _item_deadline(workspace, item, book, settings, hard, time.time())
                 metrics.update(_measure(root, workspace, book, item, resolved, manager, state, deadline))

@@ -109,7 +109,7 @@ _OWNERSHIP_TERMS = (
     " serve 已于发车前让渡停机，但上一域 agent 可能仍在退场，撞忙按"
     " gpus_busy_at_handoff 上报，等待或退场由脊柱裁决）"
 )
-_RELEASE_TERMS = "到期或交卷即收回；脊柱收回后验占用清零"
+_RELEASE_TERMS = "停止或交卷即收回；脊柱收回后验占用清零"
 _SELF_TEST_TERMS = (
     "租借内允许自测；数值只作 internal_validation（声明），终审归脊柱 pair"
 )
@@ -139,14 +139,21 @@ class LeaseGrant:
 
     cards: tuple[int, ...]
     service_ports: tuple[int, ...]
-    lease_window_s: int
+    # None＝不设租约上限（现行缺省：所有 role 自由执行、不按墙钟截断）
+    lease_window_s: int | None
     host: str = ""  # 空＝装配时取本机宿主名
     nodes: tuple[dict[str, Any], ...] = ()
     ports_by_host: dict[str, list[int]] = field(default_factory=dict)
 
 
-def lease_from_resolved(resolved: dict, lease_window_s: int) -> LeaseGrant:
-    """Resolve authorization coordinates once, preserving legacy scalar inputs."""
+def lease_from_resolved(
+    resolved: dict, lease_window_s: int | None = None
+) -> LeaseGrant:
+    """Resolve authorization coordinates once, preserving legacy scalar inputs.
+
+    ``lease_window_s`` 缺省/``None``＝不设租约上限——凭证照旧带该键，
+    值为 ``null``（brief 形状不变，语义是「没有到期时刻」）。
+    """
     if resolved.get("deployment") is not None:
         from domain_agents.common.model_service.plan import resources, validate_plan
         plan = validate_plan(resolved["deployment"])
@@ -185,7 +192,7 @@ class DomainBriefSources:
     npu_type: str  # 卡型（如 Ascend910B4）——hardware.nodes[].npu 的单源
     baseline_metrics: dict[str, float]  # 轴→读数（同窗同机实测）
     noise_band_pct: float
-    deadline_wall_clock_s: int
+    deadline_wall_clock_s: int | None
     max_turns: int
     code_id: str  # caller 审计面（observe 的码面指纹）
     # ── 可选先验面（缺省零——未点名不进 brief）──
@@ -202,6 +209,7 @@ class DomainBriefSources:
     # 交卷后由脊柱落账）。在场＝模型身份/起服 argv/读侧白名单统一切到量化权重；
     # 缺席＝沿用 resolved 的原始模型（存量 run 与 quant 未产出的 run 同此）。
     model_base: dict[str, Any] | None = None
+    recipe_ref: str | None = None  # 显式冻结的本阶段执行配置
     host: str = ""  # 宿主名（空＝装配时取 socket.gethostname()）
     dataset_ref: str | None = None  # 负载数据集指针（有则进 workload）
     forbidden_changes: tuple[str, ...] = ("tp_degree",)
@@ -211,8 +219,9 @@ class DomainBriefSources:
     # 与绝对上限两道门并列，装配方负责合并）
     latency_slo: dict[str, float] = field(default_factory=dict)
     # run 级时间预算账（process.time_budget）：None＝本 run 不设预算墙。
-    # 键面＝{total_s, elapsed_s, remaining_disposable_s}——本轮租约另见
-    # resource_grant.lease_window_s（那是这笔账切出来的一片）
+    # 键面＝{total_s, elapsed_s, remaining_disposable_s}。resource_grant.
+    # lease_window_s 是「轮租约」键位（现值恒 None＝不设租约上限——角色自由
+    # 执行、不按墙钟截断；键位保留是契约形状，不属 run 级时间账）
     time_budget: dict[str, float] | None = None
     golden_check: bool = True
     warmup_runs: int = 1
@@ -284,85 +293,6 @@ def kernel_round_dir(run_dir: Path, macro_cycle: int, invocation_no: int) -> Pat
     ``domain_round_dir`` 的 ``round_no``——非内部候选弧）。"""
     return Path(run_dir) / KERNEL_SLOT / f"c{macro_cycle}-r{invocation_no}"
 
-
-
-def _normalize_path_token(token: str) -> str:
-    """出：路径比较用归一形（容尾斜杠/反斜杠差异，保留大小写）。"""
-    return token.rstrip("/\\")
-
-
-def _substitute_argv_model(
-    argv: list[str], original: str, replacement: str
-) -> tuple[list[str], bool]:
-    """把 serve_command 里的模型 token 换成分量化权重目录。
-
-    入：原始 argv、原模型路径、量化目录。出：``(新 argv, 是否命中)``。
-
-    认三种形态：位置参数（``vllm serve <path>``）、``--model <path>``、
-    ``--model=<path>``；路径比较容尾斜杠。``--tokenizer``/``--tokenizer=`` 的
-    值不换（分词器仍在原模型目录，换了就是死链）。找不到＝调用方 fail-closed。
-    """
-    out: list[str] = []
-    replaced = False
-    skip_next = False
-    wanted = _normalize_path_token(original)
-    for token in argv:
-        if skip_next:
-            out.append(token)
-            skip_next = False
-            continue
-        if token in ("--tokenizer", "--tokenizer-path"):
-            out.append(token)
-            skip_next = True
-            continue
-        if token.startswith(("--tokenizer=", "--tokenizer-path=")):
-            out.append(token)
-            continue
-        if not replaced and token.startswith("--model="):
-            value = token.split("=", 1)[1]
-            if _normalize_path_token(value) == wanted:
-                out.append(f"--model={replacement}")
-                replaced = True
-                continue
-        # 只换**第一处**等于原模型路径的 token：后出现的同名 token 可能是
-        # served-model-name 之类的其它参数值，一并改写会造出指向目录的怪值。
-        if not replaced and _normalize_path_token(token) == wanted:
-            out.append(replacement)
-            replaced = True
-            continue
-        out.append(token)
-    return out, replaced
-
-
-def _ensure_flag(argv: list[str], flag: str, value: str) -> list[str]:
-    """出：保证 argv 里 ``flag`` 的值为 ``value``（两种形态都归一成两 token 形）。
-
-    值位若紧跟另一个旗标（``--quantization --port 8008`` 这种缺值写法），只替换
-    旗标本体、保留后一个旗标，不把别的参数吞掉。
-    """
-    out: list[str] = []
-    index = 0
-    while index < len(argv):
-        token = argv[index]
-        if token == flag:
-            out.extend([flag, value])
-            has_value = index + 1 < len(argv) and not argv[index + 1].startswith("--")
-            index += 2 if has_value else 1
-            continue
-        if token.startswith(f"{flag}="):
-            out.extend([flag, value])
-            index += 1
-            continue
-        out.append(token)
-        index += 1
-    if flag not in out:
-        out.extend([flag, value])
-    return out
-
-
-def _has_flag(argv: list[str], flag: str) -> bool:
-    """出：argv 里是否已声明该旗标（两 token 形或 ``=`` 形）。"""
-    return any(token == flag or token.startswith(f"{flag}=") for token in argv)
 
 
 def serving_flags_from_command(serve_command: Any) -> dict[str, Any]:
@@ -524,56 +454,28 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
         raise ValueError("resolved 缺 model_path——模型身份不齐")
     model_path = original_model_path
 
-    # ── 量化底座替换（11-25 R2）───────────────────────────────────────────
-    # 量化在链首交出一份新权重，后续所有 role 都在它上面调优。替换面**同一处**
-    # 改齐：identity.model.path、launch.argv 的模型 token、读侧白名单、量化态。
-    # 只改值不扩键——brief 的键词表（_MODEL_KEYS/_LAUNCH_KEYS）零变更，role 侧
-    # 不需要任何改动。
+    # One pure adapter supplies both the frozen recipe and the brief launch.
+    from domain_agents.common.model_service.inputs import bind_model
     base = sources.model_base
-    tokenizer_path: str | None = None
-    base_read_only: list[str] = []
+    tokenizer_path = None
+    base_read_only = []
     if base is not None:
-        if resolved.get("deployment") is not None:
-            raise ValueError(
-                "量化底座暂不支持多节点部署（resolved.deployment 在场）：逐服务 "
-                "argv 的模型 token 替换未实现，fail-closed 不带半截路径的 brief"
-            )
-        stage_model = str(base.get("model_path") or "")
-        if not stage_model:
-            raise ValueError("model_base 缺 model_path——底座记账件不完整")
-        argv, substituted = _substitute_argv_model(argv, original_model_path, stage_model)
-        if not substituted:
-            raise ValueError(
-                f"serve_command 里找不到模型 token（{original_model_path!r}）——"
-                "量化底座无法接入起服面，fail-closed（不猜位置）"
-            )
-        model_path = stage_model
-        base_read_only.append(stage_model)
+        resolved = bind_model(resolved, base)
+        argv = _argv_from_resolved(resolved)
+        model_path = resolved["model_path"]
+        base_read_only.append(model_path)
         config = base.get("quant_config") or {}
-        if isinstance(config.get("path"), str) and config["path"].strip():
-            base_read_only.append(config["path"].strip())
-        quantization = base.get("quantization")
-        if isinstance(quantization, str) and quantization.strip():
-            # 起服面同步声明量化态：role 按 argv 复起服时不能丢这个旗标，
-            # 也不能留着原 argv 里的旧值（如 fp8）与 identity 打架。
-            argv = _ensure_flag(argv, "--quantization", quantization.strip())
+        if config.get("path"):
+            base_read_only.append(config["path"])
         if not base.get("tokenizer_included", False):
-            # 只读 resolver 真正产出的键：``tokenizer``（缺省=model_path）。
-            # ``tokenizer_path`` 是历史别名，本仓解析脚本从不产出，读它恒为
-            # None 且会被 test_artifact_contracts 判为孤儿键。
-            tokenizer_path = str(
-                resolved.get("tokenizer") or original_model_path
-            ).strip() or None
-            if tokenizer_path and tokenizer_path not in base_read_only:
-                base_read_only.append(tokenizer_path)
-            if tokenizer_path and not _has_flag(argv, "--tokenizer") and not _has_flag(
-                argv, "--tokenizer-path"
-            ):
-                # 量化的 saver 通常只存权重+config：分词器仍在原模型目录。
-                argv = [*argv, "--tokenizer", tokenizer_path]
+            tokenizer_path = (sources.resolved.get("tokenizer") or original_model_path)
+            base_read_only.append(tokenizer_path)
+        for node in (resolved.get("deployment") or {}).get("nodes", []):
+            if node.get("model_path"):
+                base_read_only.append(node["model_path"])
 
     host = sources.host or socket.gethostname()
-    resolved_path = run_dir / "baseline" / "resolved.json"
+    resolved_path = Path(sources.recipe_ref) if sources.recipe_ref else run_dir / "baseline" / "resolved.json"
     baseline_dir = sources.baseline_artifacts_dir or str(run_dir / "baseline")
 
     serving_flags = (
@@ -652,6 +554,7 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     grant_section: dict[str, Any] = {
         "nodes": list(sources.grant.nodes) or [{"host": grant_host, "cards": list(sources.grant.cards)}],
         "service_ports": sources.grant.ports_by_host or {grant_host: list(sources.grant.service_ports)},
+        # 键保留、值可为 None（不设租约上限）
         "lease_window_s": sources.grant.lease_window_s,
         "ownership": _OWNERSHIP_TERMS,
         "release_terms": _RELEASE_TERMS,
@@ -685,8 +588,7 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
     deployment = None
     if resolved.get("deployment") is not None:
         from domain_agents.common.model_service.plan import hardware_nodes, validate_plan
-        # Lease duration for the agent may be shorter than the baseline service
-        # lifetime; resources are checked here, its runtime is capped at start.
+        # Validate resource authorization independently of execution duration.
         deployment = validate_plan(resolved["deployment"])
         hardware["nodes"] = hardware_nodes(deployment)
         hardware["topology"] = "multi_node" if len(hardware["nodes"]) > 1 else "single_node"
@@ -838,9 +740,8 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
             "deadline_wall_clock_s": sources.deadline_wall_clock_s,
             "budget": {"max_turns": sources.max_turns},
             # run 级时间账（None＝本 run 不设预算墙）：总量/已耗/可支配余量。
-            # 本轮租约（resource_grant.lease_window_s）是从可支配余量里切出来
-            # 的一片——agent 据此知道「这是最后一轮还是后面还有」，交卷取舍
-            # 不用靠猜。扣除项（收尾窗＋终审测量价）已在可支配余量里扣掉
+            # 轮租约位（resource_grant.lease_window_s）现值恒 None＝不设上限，
+            # 不参与这里的扣账；time_budget 仍是 run 级预算的唯一账本
             "time_budget": (
                 dict(sources.time_budget)
                 if sources.time_budget is not None

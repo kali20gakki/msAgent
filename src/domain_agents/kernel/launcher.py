@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 
@@ -36,8 +37,16 @@ async def _run_model_loop(sdk, context, brief_path, run_dir, prompt, progress_st
     while True:
         if maximum is not None and used >= maximum:
             raise ContractError("shared Kernel turn budget exhausted")
+        # remaining() 返回 inf ＝不设租约/墙钟上限；SDK 只收有限正数超时，
+        # 此时按「无角色级 deadline」传 None（与 cooperative 同形态）
+        remaining_s = context.remaining()
+        invocation_timeout = (
+            None
+            if cooperative or not math.isfinite(remaining_s)
+            else remaining_s
+        )
         kwargs = {"prompt": prompt, "workspace": context.workspace, "run_dir": run_dir,
-                  "run_id": context.brief["run_id"], "timeout_sec": None if cooperative else context.remaining(),
+                  "run_id": context.brief["run_id"], "timeout_sec": invocation_timeout,
                   "max_turns": None if maximum is None else maximum - used}
         if cooperative:
             kwargs["cooperative_budget"] = True

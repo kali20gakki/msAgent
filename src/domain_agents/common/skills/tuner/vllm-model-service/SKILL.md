@@ -9,7 +9,7 @@ description: 解析 vLLM-Ascend 模型运行配置，启动、检查和停止本
 
 ## 配置与预检
 
-冻结 brief 的 launch/recipe_ref 优先。只读其配置和量具，不能自动换卡/端口或修改 workload。独立任务仅有 YAML 时使用本技能模板与解析器：
+冻结 brief 的 launch/recipe_ref 优先。recipe_ref 是本阶段执行快照，可能与最初 baseline/resolved.json 不同；CLI 消费传入的参数，不搜索量化交付账，也不推断量化方式。只读其配置和量具，不能自动换卡/端口或修改 workload。独立任务仅有 YAML 时使用本技能模板与解析器：
 
 ```bash
 python <skill_dir>/scripts/resolve_e2e_config.py --config <config.yaml> --output <workspace>/resolved.json
@@ -57,7 +57,7 @@ python -m domain_agents.common.model_service stop --brief <brief> --run-root <ru
 
 独立调用去掉 `--brief/--run-root`，选择自己的 state-dir。编排器用同一个 Python 库，注册在 baseline/deployment；Kernel 不写编排器 service_lease 或 serve.pid。
 
-按依赖层并发启动，逐目标健康检查，最后复查全图；smoke 从控制机请求公开入口。service.json 保存回执和日志尾，完整日志位于目标 `<node.workspace>/<session_id>/<service_id>/`。启动部分失败补偿所有已尝试服务，停止按反依赖顺序执行。无法确认停止时保留 unknown，阻止新部署，恢复连接后重试 stop。目标 supervisor 自带租期回收，Kernel cleanup 和 collect 额外兜底；到期仍允许 status/stop。
+按依赖层并发启动，逐目标健康检查，最后复查全图；smoke 从控制机请求公开入口。service.json 保存回执和日志尾，完整日志位于目标 `<node.workspace>/<session_id>/<service_id>/`。启动部分失败补偿所有已尝试服务，停止按反依赖顺序执行。无法确认停止时保留 unknown，阻止新部署，恢复连接后重试 stop。服务不设执行租期，旧 lease_seconds 不再触发停服；停止和交卷时由所有者显式释放，Kernel cleanup 和 collect 额外兜底。就绪、RPC 和清理操作保留有限超时。
 
 候选切换先 stop，再从冻结 recipe 复制候选 resolved 到 workspace，start 增加 `--candidate-resolved <candidate.json>`。只允许逐服务 cwd 及 PYTHONPATH/LD_LIBRARY_PATH/ASCEND_CUSTOM_OPP_PATH/TRITON_CACHE_DIR 改到对应 node.workspace 内的隔离路径；资源、argv、角色和通信环境保持冻结。源码/编译产物先经算子多目标流程落到目标，再验证真实 worker 加载指纹，无 fallback 才进入测量。
 

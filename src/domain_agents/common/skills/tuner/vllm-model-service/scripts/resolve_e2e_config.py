@@ -409,7 +409,11 @@ def main() -> int:
     if args.legacy_round_limits and ("round_budget" in raw or args.total_rounds is not None):
         print("[ERROR] --max-rounds conflicts with round_budget/--total-rounds", file=sys.stderr)
         return 1
-    if "round_budget" in raw or args.total_rounds is not None:
+    # ``round_budget:`` 写成空值（YAML null）＝显式声明"不设预算"，不能当成
+    # "配了预算"：旧写法 `"round_budget" in raw` 会把 null 送进 dict() 直接
+    # TypeError（'NoneType' object is not iterable），GLM-4.7 的
+    # e2e_config_glm47_single.yaml 正是这种写法（真机 11-26 复现）。
+    if raw.get("round_budget") is not None or args.total_rounds is not None:
         try:
             from domain_agents.common.round_budget import config as round_options
         except ModuleNotFoundError:
@@ -417,7 +421,7 @@ def main() -> int:
             import runpy
             round_options = runpy.run_path(str(Path(__file__).resolve().parents[4] / "round_budget.py"))["config"]
         try:
-            round_raw = dict(raw.get("round_budget", {}))
+            round_raw = dict(raw.get("round_budget") or {})
             if args.total_rounds is not None:
                 round_raw["total_rounds"] = args.total_rounds
             round_config = round_options(round_raw)
@@ -428,14 +432,14 @@ def main() -> int:
             return 1
         kernel_args["max_rounds"] = None
     time_config = None
-    if "time_budget" in raw or args.budget_minutes is not None:
+    if raw.get("time_budget") is not None or args.budget_minutes is not None:
         try:
             try:
                 from domain_agents.common.budget import options as budget_options
             except ModuleNotFoundError:
                 import runpy
                 budget_options = runpy.run_path(str(Path(__file__).resolve().parents[4] / "budget.py"))["options"]
-            time_raw = dict(raw.get("time_budget", {}))
+            time_raw = dict(raw.get("time_budget") or {})
             if args.budget_minutes is not None:
                 time_raw["total_minutes"] = args.budget_minutes
             time_config = budget_options(time_raw, time=True)

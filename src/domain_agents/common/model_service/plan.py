@@ -85,7 +85,10 @@ def validate_plan(value, grant=None):
         raise PlanError("deployment.schema_version must be model-service-v1")
     if plan.get("mechanism") not in {"single", "replicated", "distributed", "pd_disaggregated"}:
         raise PlanError("unknown deployment mechanism")
-    number(plan.get("lease_seconds"), "lease_seconds")
+    # Legacy lease fields are accepted for stored recipes; execution is unbounded.
+    if plan.get("lease_seconds") is not None:
+        number(plan["lease_seconds"], "lease_seconds")
+    plan["lease_seconds"] = None
     number(plan.get("health_timeout_seconds", 900), "health_timeout_seconds")
     nodes = plan.get("nodes")
     services = plan.get("services")
@@ -234,8 +237,6 @@ def validate_plan(value, grant=None):
                 raise PlanError("deployment ports exceed resource_grant")
         if assigned != granted:
             raise PlanError("deployment must cover the granted hosts/cards")
-        if plan["lease_seconds"] > grant["lease_window_s"]:
-            raise PlanError("deployment lease exceeds resource grant")
     return plan
 
 
@@ -306,7 +307,7 @@ def resources(plan):
     return nodes, ports
 
 
-def from_resolved(resolved, *, host=None, workspace=None, lease_seconds=3600):
+def from_resolved(resolved, *, host=None, workspace=None, lease_seconds=None):
     """Legacy single-process launch remains usable by the shared Kernel CLI."""
     if resolved.get("deployment") is not None:
         return validate_plan(resolved["deployment"])
@@ -324,6 +325,7 @@ def from_resolved(resolved, *, host=None, workspace=None, lease_seconds=3600):
                    "cards": cards, "runtime_device_ids": cards, "ports": [endpoint["port"]], "env": env,
                    "model_path": resolved["model_path"]}],
         "services": [{"id": "model", "node": "local", "role": "model", "argv": resolved["serve_command"],
+                      **({"cwd": resolved["cwd"]} if resolved.get("cwd") is not None else {}),
                       "ports": [endpoint["port"]], "readiness": {"kind": "http",
                       "url": f"http://127.0.0.1:{endpoint['port']}/v1/models", "model": endpoint["model"]}}],
         "endpoint": endpoint})

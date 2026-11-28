@@ -351,7 +351,7 @@ def test_spawn_env_table_is_a_complete_table_not_a_delta():
     assert table["NPU_VISIBLE_DEVICES"] == "4,5"
     assert table["ASCEND_RT_VISIBLE_DEVICES"] == "4,5"
     # 三层超时梯的内层＋收割标记＋归因标记
-    assert table[domain_exec.ENV_SELF_STOP_S] == "3420"
+    assert domain_exec.ENV_SELF_STOP_S not in table
     assert table[domain_exec.ENV_REAP_MARK] == "m1"
     assert table[domain_exec.ENV_COMPONENT] == "domain:hyperparam:c0-r3"
 
@@ -515,7 +515,7 @@ def test_spawn_writes_brief_record_and_launches_detached(tmp_path):
     # 租借型恒钉设备面（分型退役后唯一形态）；三层超时梯内层＝租约−flush
     # 让位；标记两枚在场
     assert call["env"]["NPU_VISIBLE_DEVICES"] == "4,5,6,7"
-    assert call["env"][domain_exec.ENV_SELF_STOP_S] == str(3600 - domain_exec.FLUSH_GRACE_S)
+    assert domain_exec.ENV_SELF_STOP_S not in call["env"]
     assert call["env"][domain_exec.ENV_REAP_MARK] == result.metrics["reap_mark"]
     assert call["env"][domain_exec.ENV_COMPONENT] == "domain:hyperparam:c0-r3"
 
@@ -524,10 +524,10 @@ def test_spawn_writes_brief_record_and_launches_detached(tmp_path):
     assert record["pid"] == 424242
     assert record["reap_mark"] == result.metrics["reap_mark"]
     assert record["component"] == "domain:hyperparam:c0-r3"
-    assert record["lease_window_s"] == 3600
-    assert record["self_stop_s"] == 3600 - domain_exec.FLUSH_GRACE_S
+    assert record["lease_window_s"] is None
+    assert record["self_stop_s"] is None
     assert record["result_path"] == str(workspace / "result.json")
-    assert abs(record["deadline_epoch"] - time.time() - 3600) < 30
+    assert record["deadline_epoch"] is None
 
     # 产物声明＝run 目录相对路径（ArtifactStore 按 run_dir 拼接登记哈希）
     assert [a["path"] for a in result.artifacts] == [
@@ -710,7 +710,7 @@ def test_spawn_unverified_cards_warn_but_continue(tmp_path):
     assert launch.calls[0]["env"]["ASCEND_RT_VISIBLE_DEVICES"] == "4,5"
 
 
-def test_spawn_budget_gate_refuses_short_lease(tmp_path):
+def test_legacy_short_lease_does_not_gate_execution(tmp_path):
     """三闸③预算门：租约小于最小可跑窗＝不发车保收尾窗（终报生成＋最终
     pair 的预算先行扣除）。"""
     launch = _FakeLaunch()
@@ -733,10 +733,63 @@ def test_spawn_budget_gate_refuses_short_lease(tmp_path):
     finally:
         monkey.undo()
 
-    assert result.status == "failed"
-    assert result.error_class == "budget_gate_refused"
-    assert result.metrics["lease_window_s"] == 599
-    assert launch.calls == []
+    assert result.ok, result.error
+    assert result.metrics["lease_window_s"] is None
+    assert len(launch.calls) == 1
+
+
+def test_spawn_without_lease_has_no_deadline_and_collect_does_not_expire(
+    tmp_path, monkeypatch
+):
+    """不设租约上限（lease_window_s=None）：spawn 不报缺参、不算
+    ``deadline_epoch``、不注入自停预算；记账两键为 None；collect 不因租约
+    缺失报错/判到期（活着没卷＝still_running）。"""
+    launch = _FakeLaunch(pid=424242)
+    monkeypatch.setattr(domain_exec, "_launch", launch)
+    deps, run_dir = _deps(tmp_path)
+    brief = build_domain_brief(
+        _sources(
+            run_dir,
+            deadline_wall_clock_s=None,
+            grant=LeaseGrant(
+                cards=(4, 5, 6, 7), service_ports=(8008,), lease_window_s=None
+            ),
+        )
+    )
+    result = domain_exec.spawn(
+        _ctx(
+            "t1",
+            "domain.spawn",
+            _spawn_params(brief, lease_window_s=None),
+            run_dir,
+        ),
+        deps,
+    )
+    assert result.ok, result.error
+
+    # 不注入自停预算；记账与回执两处 deadline/self_stop 均为 None
+    assert domain_exec.ENV_SELF_STOP_S not in launch.calls[0]["env"]
+    workspace = _spawned_workspace(run_dir)
+    record = json.loads((workspace / "spawn.json").read_text(encoding="utf-8"))
+    assert record["lease_window_s"] is None
+    assert record["deadline_epoch"] is None
+    assert record["self_stop_s"] is None
+    assert result.metrics["lease_window_s"] is None
+    assert result.metrics["deadline_epoch"] is None
+    assert result.metrics["self_stop_s"] is None
+
+    # brief 侧两键保留、值为 null（契约形状不变）
+    on_disk = json.loads(
+        (workspace / "handoff_brief.json").read_text(encoding="utf-8")
+    )
+    assert on_disk["resource_grant"]["lease_window_s"] is None
+    assert on_disk["process"]["deadline_wall_clock_s"] is None
+
+    # collect：活着、没卷、max_wait 尽 → still_running，不判到期、不报错
+    collected = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=True)
+    assert collected.ok, collected.error
+    assert collected.metrics["still_running"] is True
+    assert collected.metrics["lease_remaining_s"] is None
 
 
 def test_spawn_without_grant_cards_is_refused(tmp_path):
@@ -933,13 +986,11 @@ def test_collect_still_running_hands_control_back_to_machine(tmp_path, monkeypat
     assert result.ok, result.error
     assert result.metrics["still_running"] is True
     assert result.metrics["pid"] == 424242
-    assert result.metrics["lease_remaining_s"] > 0
+    assert result.metrics["lease_remaining_s"] is None
 
 
 def test_collect_expired_budget_waits_without_signalling_live_role(tmp_path, monkeypatch):
-    """租约到期＝三层超时梯的外层收队：TERM 组→宽限→KILL 组→REAP 收割；
-    失败类别是业务结论（script_failed）而非 timeout——租约是结论不是抖动，
-    派发层不得按可重试自动重发。"""
+    """旧记账里的租约到期不得终止仍在工作的角色。"""
     deps, run_dir, _ = _spawn_for_collect(tmp_path)
     workspace = _spawned_workspace(run_dir)
 
@@ -979,8 +1030,8 @@ def test_collect_expired_budget_waits_without_signalling_live_role(tmp_path, mon
 
 def test_collect_missing_facts_is_contract_failure(tmp_path, monkeypatch):
     """收账前提缺失＝契约失败点名（先 spawn 后 collect）：无 spawn.json／无
-    brief／记账缺 deadline_epoch（收队决定不吃坏记账——杀活进程的动作
-    没有租约依据就不做）。"""
+    brief。记账 ``deadline_epoch=null``（不设租约上限）是合法形态——不报错、
+    不判到期；只有显式坏值仍按坏记账拒（杀活进程的动作没有租约依据就不做）。"""
     deps, run_dir, _ = _spawn_for_collect(tmp_path)
 
     # 无 spawn.json（工作区整个不在场）
@@ -1003,12 +1054,12 @@ def test_collect_missing_facts_is_contract_failure(tmp_path, monkeypatch):
     assert no_record.status == "failed"
     assert "spawn.json" in no_record.error
 
-    # 记账缺 deadline_epoch（收队决定吃这个值）
+    # 记账 deadline_epoch=null（不设租约上限）＝合法：不报错、不判到期
     deps, run_dir, _ = _spawn_for_collect(tmp_path)
     workspace = _spawned_workspace(run_dir)
     record_path = workspace / "spawn.json"
     record = json.loads(record_path.read_text(encoding="utf-8"))
-    record.pop("deadline_epoch")
+    record["deadline_epoch"] = None
     record_path.write_text(json.dumps(record), encoding="utf-8")
 
     terminated: list[int] = []
@@ -1016,6 +1067,15 @@ def test_collect_missing_facts_is_contract_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(
         domain_exec, "_terminate_spawned", lambda pid: terminated.append(pid)
     )
+    no_lease = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=True)
+    assert no_lease.ok, no_lease.error
+    assert no_lease.metrics["still_running"] is True
+    assert no_lease.metrics["lease_remaining_s"] is None
+    assert terminated == []
+
+    # 显式坏值（非正/非数值）仍按坏记账拒——不拿脏数据当租约
+    record["deadline_epoch"] = -5.0
+    record_path.write_text(json.dumps(record), encoding="utf-8")
     bad_deadline = _collect(deps, run_dir, monkeypatch=monkeypatch, pid_alive=True)
     assert bad_deadline.status == "failed"
     assert bad_deadline.error_class == "contract_violation"

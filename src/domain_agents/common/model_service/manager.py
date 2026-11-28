@@ -191,32 +191,29 @@ class DeploymentManager:
         request = {"action": action, "root": root, "token": state["session_id"] + ":" + service["id"],
                    "env": env, "timeout": 40 if action == "stop" else 20, "readiness": service["readiness"]}
         if action == "start":
-            request["remaining_seconds"] = max(0, state["deadline_epoch"] - self.clock())
+            request["remaining_seconds"] = None
             request["spec"] = {"argv": service["argv"], "cwd": service.get("cwd"),
-                               "deadline": state["deadline_epoch"], "stop_grace": 30}
+                               "deadline": None, "stop_grace": 30}
             if service["id"] in self.payloads:
                 request["payload_files"] = self.payloads[service["id"]]
         return self.transport(node, request)
 
     @serialized
-    def start(self, value, *, grant=None, deadline_epoch=None):
+    def start(self, value, *, grant=None):
         source = validate_plan(value, grant)
         previous = self.read()
         if previous and previous["state"] != "stopped":
             if previous["plan_sha256"] != fingerprint(source):
                 raise PlanError("another deployment is registered; stop it before changing implementation")
             result = self.status(health=True)
-            if result["state"] == "ready" and self.clock() < previous["deadline_epoch"]:
+            if result["state"] == "ready":
                 return result
             raise PlanError("registered deployment is partial/unknown; stop and verify it before restarting")
         plan = self.bind(source, grant)
         now = self.clock()
-        deadline = min(now + plan["lease_seconds"], deadline_epoch or float("inf"))
-        if deadline <= now:
-            raise PlanError("deployment lease expired")
         state = {"schema_version": "model-service-v1", "session_id": uuid.uuid4().hex,
                  "state": "starting", "plan_sha256": fingerprint(source), "deployment": plan,
-                 "started_epoch": now, "deadline_epoch": deadline, "attempted": [], "receipts": {}}
+                 "started_epoch": now, "deadline_epoch": None, "attempted": [], "receipts": {}}
         save(self.state_path, state)
         services = {s["id"]: s for s in plan["services"]}
         try:
@@ -226,7 +223,7 @@ class DeploymentManager:
                 receipts = self._parallel([services[key] for key in layer], lambda service: self._request(state, service, "start"))
                 state["receipts"].update(receipts)
                 save(self.state_path, state)
-                until = min(deadline, self.clock() + plan.get("health_timeout_seconds", 900))
+                until = self.clock() + plan.get("health_timeout_seconds", 900)
                 while True:
                     receipts = self._parallel([services[key] for key in layer], lambda service: self._request(state, service, "health"))
                     state["receipts"].update(receipts)

@@ -24,11 +24,13 @@ launch.argv/env 的键是旗标名/轴名/量具参数名/环境变量名——�
 schema 不偏科）。
 
 **租借凭证**：``resource_grant`` 恒必填（所有 agent 均为租借型，自带实验
-闭环、租借期内自跑）——六键（nodes/service_ports/lease_window_s/ownership/
-release_terms/self_test）全在场。边界照录：``domain_agents.kernel`` 支持库
-另有一条 ``resource_grant=null`` 口径，表示「CPU 夹具自测、不声明 NPU 验证」
-（见 ``kernel_agent/testing.py`` 的 cpu_fixture 判据）；那条口径只在该库
-自己的离线契约内有效，脊柱生成的任务书永远带凭证，本校验器照脊柱口径收。
+闭环、租借期内自跑）——必填键为 nodes/service_ports/ownership/release_
+terms/self_test；``lease_window_s`` 仍在键表内但**可选且允许 null**（null＝
+不设租约上限——角色自由执行、不按墙钟截断，是现行缺省形态）。边界照录：
+``domain_agents.kernel`` 支持库另有一条 ``resource_grant=null`` 口径，表示
+「CPU 夹具自测、不声明 NPU 验证」（见 ``kernel_agent/testing.py`` 的
+cpu_fixture 判据）；那条口径只在该库自己的离线契约内有效，脊柱生成的任务
+书永远带凭证，本校验器照脊柱口径收。
 
 **校验形态**：错误照 :class:`~tuner.state.schema.FieldError`
 返回（与 verdict/投影的 schema_errors 消费面同一种错误形态，代理可修后重交）。
@@ -276,12 +278,16 @@ def _check_int_at(
     errors: list[FieldError],
     low: int,
     required: bool = True,
+    allow_none: bool = False,
 ) -> None:
     if key not in group:
         if required:
             _err(errors, where, key, "缺失（必填）")
         return
     value = group[key]
+    if value is None and allow_none:
+        # 「不设上限」是显式合法值（键保留、值为 null），不是坏值
+        return
     if isinstance(value, bool) or not isinstance(value, int) or value < low:
         _err(errors, where, key, f"应为 ≥{low} 的整数，实际为 {value!r}")
 
@@ -977,10 +983,11 @@ def _check_measurement_protocol(
 
 
 def _check_resource_grant(grant: Any, *, path: str, errors: list[FieldError]) -> None:
-    """resource_grant：租借凭证恒必填（所有 agent 均为租借型）、六键全在场。
+    """resource_grant：租借凭证恒必填（所有 agent 均为租借型）、关键键在场。
 
     凭证翻 ``nodes[]``（逐节点 {host, cards}——单机＝恰一项）＋
-    ``service_ports`` 逐节点映射（{host: [port, …]}）。租约窗＋
+    ``service_ports`` 逐节点映射（{host: [port, …]}）。``lease_window_s``
+    键位保留但可选：``null``＝不设租约上限（现行缺省）。租约窗＋
     ownership/release_terms/self_test 文字钉（数值位阶钉子：租借内自测数
     只作 internal_validation，终审归脊柱 pair）。
     """
@@ -1003,7 +1010,7 @@ def _check_resource_grant(grant: Any, *, path: str, errors: list[FieldError]) ->
     _reject_unknown(grant, _GRANT_KEYS, where="resource_grant", errors=errors)
     _require(
         grant,
-        ("nodes", "service_ports", "lease_window_s", "ownership", "release_terms", "self_test"),
+        ("nodes", "service_ports", "ownership", "release_terms", "self_test"),
         where="resource_grant",
         errors=errors,
     )
@@ -1046,7 +1053,13 @@ def _check_resource_grant(grant: Any, *, path: str, errors: list[FieldError]) ->
                     f"键 {host!r} 应映射非空的非负整数端口列表",
                 )
     _check_int_at(
-        grant, "lease_window_s", where="resource_grant", errors=errors, low=1
+        grant,
+        "lease_window_s",
+        where="resource_grant",
+        errors=errors,
+        low=1,
+        required=False,
+        allow_none=True,
     )
     for key in ("ownership", "release_terms", "self_test"):
         _check_str_at(grant, key, where="resource_grant", errors=errors)
@@ -1093,7 +1106,11 @@ def _check_shared_evidence(
 
 
 def _check_process(group: Any, *, path: str, errors: list[FieldError]) -> None:
-    """process：作业场地＋进程契约——工作区/result 落位/只读白名单/墙钟/turns。"""
+    """process：作业场地＋进程契约——工作区/result 落位/只读白名单/墙钟/turns。
+
+    ``deadline_wall_clock_s`` 键位保留但可选且允许 ``null``（不设墙钟上限，
+    现行缺省）；``budget.max_turns`` 等其它预算面不受影响。
+    """
     if not isinstance(group, dict):
         _err(errors, path, "process", f"类型应为对象，实际为 {type(group).__name__}")
         return
@@ -1126,7 +1143,13 @@ def _check_process(group: Any, *, path: str, errors: list[FieldError]) -> None:
             "类型应为字符串列表（读侧边界白名单）",
         )
     _check_int_at(
-        group, "deadline_wall_clock_s", where="process", errors=errors, low=1
+        group,
+        "deadline_wall_clock_s",
+        where="process",
+        errors=errors,
+        low=1,
+        required=False,
+        allow_none=True,
     )
     budget = group.get("budget")
     if not isinstance(budget, dict):

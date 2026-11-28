@@ -46,8 +46,6 @@ __all__ = ["brief_to_goal", "work_to_result", "main"]
 
 AGENT_NAME = "quant-agent"
 
-# 本轮自停预算：sd_entry 用它截 SDK 会话；GOAL 的 timeout_sec 用同一份账。
-ENV_SELF_STOP_S = "TUNER_DOMAIN_E2E_TIMEOUT_S"
 # 到点前留的收尾时间（指南：留 120s 收尾并 flush result）。
 TAIL_RESERVE_S = 120
 # 流内一条候选的默认精度容差（百分点）——brief 没给显式容差时用于逐轮判读。
@@ -143,21 +141,8 @@ def _cards(brief: dict[str, Any]) -> list[int]:
 
 
 def _budget_seconds(brief: dict[str, Any]) -> int | None:
-    """出：本轮可支配秒数；None＝两侧都没给。
-
-    取 ``TUNER_DOMAIN_E2E_TIMEOUT_S``（本轮自停预算）与 brief 的
-    ``process.time_budget.remaining_disposable_s``（run 级余量）较小者，再扣
-    收尾窗。只读 run 级余量会把本轮跑穿租约——租约是从那笔账里切出来的一片。
-    """
+    """仅映射显式 run 业务预算，忽略已退役的域租约环境变量。"""
     candidates: list[float] = []
-    env_raw = (os.environ.get(ENV_SELF_STOP_S) or "").strip()
-    if env_raw:
-        try:
-            env_value = float(env_raw)
-        except ValueError:
-            env_value = 0.0
-        if env_value > 0:
-            candidates.append(env_value)
     remaining = _number(
         ((brief.get("process") or {}).get("time_budget") or {}).get("remaining_disposable_s")
     )

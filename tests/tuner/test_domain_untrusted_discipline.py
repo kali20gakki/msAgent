@@ -139,7 +139,6 @@ def test_spawn_env_injection_is_a_closed_documented_set() -> None:
     assert injected == {
         "NPU_VISIBLE_DEVICES",
         "ASCEND_RT_VISIBLE_DEVICES",
-        "TUNER_DOMAIN_E2E_TIMEOUT_S",
         "TUNER_DOMAIN_REAP_MARK",
         "TUNER_COMPONENT",
         "PYTHONPATH",

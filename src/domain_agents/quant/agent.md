@@ -161,7 +161,7 @@ python -m domain_agents.quant.mapping result --brief <handoff_brief.json> --roun
 ## 3. 租约与失败
 
 - 卡由编排器经 `ASCEND_RT_VISIBLE_DEVICES` 注入，只用资源授权范围内的卡；
-- `TUNER_DOMAIN_E2E_TIMEOUT_S` 是本轮自停预算：到点前留 120s 收尾、写回执、交卷；
+- 不使用环境变量中的旧租期作为自停上限；显式业务预算以 `process.budget_control` 为准，收尾时停服务、写回执、交卷；
 - 业务轮配额：`handoff_brief.json` 的 `process.round_budget.assigned_rounds` 是本 run 的轮数上限
   （一轮＝一次量化＋一次评测）；跑满就停，别把 `budgets.rounds` 刷到底；
 - 失败映射：流 `ESCALATE`/`FAILED` → `failed`；预算尽但有可用产物 → `partial`；

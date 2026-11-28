@@ -580,6 +580,19 @@ class FakeServiceManager:
             pid_path=Path("serve.pid"),
         )
 
+    def start_resolved(self, resolved, *, reuse_running=True, health_timeout_sec=900, cwd=None):
+        if not resolved.get("serve_command"):
+            raise ValueError("missing serve command")
+        if self.running and reuse_running:
+            return {"pid": self.read_pid(), "port": resolved["port"], "reused": True}
+        if self.running:
+            self.stop()
+        handle = self.start(resolved["serve_command"], port=resolved["port"], env=resolved.get("env"), cwd=cwd)
+        if not self.healthy:
+            self.stop()
+            raise ValueError("service readiness timed out")
+        return {"pid": handle.pid, "pgid": handle.pgid, "port": resolved["port"], "reused": False}
+
     def wait_healthy(self, port, *, timeout_sec=0.0) -> bool:
         return self.healthy
 
@@ -629,7 +642,7 @@ def test_service_start_stops_service_that_never_became_healthy(tmp_path):
         deps,
     )
     assert result.status == "failed"
-    assert result.error_class == "timeout", "超时属基础设施类失败，允许重试"
+    assert result.error_class == "environment"
     assert manager.stop_calls == 1
 
 

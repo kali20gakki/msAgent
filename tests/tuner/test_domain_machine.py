@@ -66,12 +66,13 @@ def test_disposable_budget_none_total_is_none():
     assert dm.disposable_budget_s(None, 12345.0) is None
 
 
-def test_lease_window_min_of_disposable_and_cap():
-    """轮租约＝min(可支配余量, 域类型上限)；负余量钳 0；无预算面按上限整租。"""
-    assert dm.lease_window_for(20000, 14400) == 14400
-    assert dm.lease_window_for(5000, 14400) == 5000
-    assert dm.lease_window_for(-100, 14400) == 0
-    assert dm.lease_window_for(None, 14400) == 14400
+def test_lease_window_is_always_none():
+    """轮租约恒为 None（不设上限）：函数与签名保留，任何入参都回 None。"""
+    assert dm.lease_window_for(20000, 14400) is None
+    assert dm.lease_window_for(5000, 14400) is None
+    assert dm.lease_window_for(-100, 14400) is None
+    assert dm.lease_window_for(None, 14400) is None
+    assert dm.lease_window_for(None, None) is None
 
 
 def test_dispatch_gate_threshold():

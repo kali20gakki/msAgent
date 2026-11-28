@@ -1,4 +1,4 @@
-"""Uploaded stdlib-only Linux service worker and lease supervisor."""
+"""Uploaded stdlib-only Linux service worker and process supervisor."""
 
 import json
 import os
@@ -72,7 +72,7 @@ def supervise(root, spec):
     child = None
     try:
         # Existing stop request can arrive before the RPC obtains a start receipt.
-        if (root / "stop.json").exists() or time.monotonic() >= spec["deadline_monotonic"]:
+        if (root / "stop.json").exists():
             state["state"] = "stopped"
             save(root / "state.json", state)
             return
@@ -82,7 +82,7 @@ def supervise(root, spec):
                                      start_new_session=True)
         state.update(state="running", pid=child.pid, pgid=child.pid, start=identity(child.pid))
         save(root / "state.json", state)
-        while not stopping and child.poll() is None and time.monotonic() < spec["deadline_monotonic"]:
+        while not stopping and child.poll() is None:
             if (root / "stop.json").exists():
                 command = json.loads((root / "stop.json").read_text())
                 if command.get("token") == spec["token"]:
@@ -265,10 +265,7 @@ def main(request, worker_source):
                 # No supervisor has started; allow compensation to prove absence.
                 save(root / "state.json", {"state": "stopped", "reason": "payload staging failed"})
                 raise
-        # Compute local lease expiry from remaining duration to avoid extending
-        # resource ownership when the remote wall clock differs from controller.
-        spec["deadline"] = time.time() + max(0, request["remaining_seconds"])
-        spec["deadline_monotonic"] = time.monotonic() + max(0, request["remaining_seconds"])
+        spec["deadline"] = None
         save(root / "spec.json", spec)
         (root / "supervisor.py").write_text(worker_source)
         with (root / "supervisor.log").open("ab") as log:

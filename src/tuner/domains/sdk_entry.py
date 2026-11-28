@@ -52,9 +52,8 @@ def resolve_config_path(cli_value: str | None) -> Path:
 
 
 # spawn 注入面（executors/domain.py 的 spawn_env_table）：REAP 标＝本次
-# 发车的收割标记；内层自停预算＝租约减收队余量。
+# 发车的收割标记；SDK 会话不再按域租约设置执行时限。
 ENV_REAP_MARK = "TUNER_DOMAIN_REAP_MARK"
-ENV_SELF_STOP_S = "TUNER_DOMAIN_E2E_TIMEOUT_S"
 
 
 class _BadBrief(Exception):
@@ -104,18 +103,6 @@ def _within(root: Path, candidate: Path) -> bool:
     except ValueError:
         return False
     return True
-
-
-def _self_stop_budget() -> float | None:
-    """出：内层自停预算（秒）；env 缺席/非法/非正＝None（只靠外层收队梯）。"""
-    raw = (os.environ.get(ENV_SELF_STOP_S) or "").strip()
-    if not raw:
-        return None
-    try:
-        value = float(raw)
-    except ValueError:
-        return None
-    return value if value > 0 else None
 
 
 def _prompt_brief(brief: dict[str, Any]) -> dict[str, Any]:
@@ -314,7 +301,7 @@ def main(argv: list[str] | None = None, *, cooperative_budget: bool = False) -> 
                 run_root=run_root,
                 workspace=workspace,
                 invocation_id=invocation_id,
-                timeout_sec=_self_stop_budget(),
+                timeout_sec=None,
                 progress_store=progress_store,
                 cooperative_budget=cooperative_budget,
             )

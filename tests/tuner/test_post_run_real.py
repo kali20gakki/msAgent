@@ -42,7 +42,7 @@ def test_config_snapshot_applies_candidate_without_mutating_recipe(tmp_path):
     service = resolved["deployment"]["services"][0]
     assert candidate == "optimized" and service["argv"][-1] == "--max-num-seqs=16"
     assert service["env"] == {"EXAMPLE": "on"}
-    assert grant["lease_window_s"] == 6000
+    assert grant["lease_window_s"] is None
     assert target.document(tmp_path, frozen["recipe"])["serve_command"][-1] == "8"
     atomic_write_json(proposal, {})
     with pytest.raises(ValueError, match="Accepted delivery input changed"):
@@ -93,7 +93,7 @@ class FakeDeployment:
         return {"deployment": plan, "nodes": {n["id"]: {
             "ports": {str(p): True for p in n["ports"]}, "npu_smi": ""} for n in plan["nodes"]}}
 
-    def start(self, plan, *, grant, deadline_epoch):
+    def start(self, plan, *, grant):
         if not self.active or self.active["state"] == "stopped":
             type(self).starts += 1
             type(self).active = {"state": "ready", "session_id": f"candidate-{self.starts}"}

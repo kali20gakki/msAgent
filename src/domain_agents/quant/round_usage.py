@@ -107,8 +107,14 @@ def derive(
     if grant is None:
         return None
     rounds = _rounds(Path(workspace))
-    assigned = int(grant["assigned_rounds"])
-    completed = min(sum(1 for item in rounds if _measured(item)), assigned)
+    # 不设预算（YAML 里 round_budget 空值/null）时 allocation 的 assigned_rounds
+    # 是 None＝不限额：此时 completed 取实测轮数，不能再 int(None)（真机 11-26
+    # 首跑就死在 TypeError: int() argument ... not 'NoneType'）。
+    assigned_raw = grant.get("assigned_rounds")
+    unlimited = assigned_raw is None
+    assigned = None if unlimited else int(assigned_raw)
+    measured = sum(1 for item in rounds if _measured(item))
+    completed = measured if unlimited else min(measured, assigned)
     # v2 预算把每个分配都标成 cap：交卷即"这一调用结束"，所以终局状态报
     # finished + 停止理由（即使跑满了配额），只有还在跑才报 running。老口径的
     # fulfilled/unfulfilled 会让脊柱的 cap 校验判"最终结果缺停止理由"。
@@ -167,18 +173,21 @@ def verify_usage(
         if claimed is not None:
             raise ValueError("quant: round_usage without a frozen allocation")
         return None
-    assigned = int(grant["assigned_rounds"])
+    assigned_raw = grant.get("assigned_rounds")
+    unlimited = assigned_raw is None
+    assigned = None if unlimited else int(assigned_raw)
     workspace = workspace_of(brief, run_root)
-    completed = min(measured_rounds(workspace), assigned)
+    measured = measured_rounds(workspace)
+    completed = measured if unlimited else min(measured, assigned)
     if claimed is None:
-        fulfilled = completed == assigned
+        fulfilled = (not unlimited) and completed == assigned
         return {
             "allocation_id": str(grant["allocation_id"]),
             "assigned_rounds": assigned,
             "completed_rounds": completed,
-            "quota_status": "fulfilled" if fulfilled else "unfulfilled",
-            # 刷新路径不知道停因；脊柱会把它记成 running，终局再按 terminal_reason 收口。
-            "shortfall_reason": None if fulfilled else "execution_failed",
+            # 不限额没有"跑满"概念：刷新面按 running 报，终局由角色交卷时收口
+            "quota_status": "running" if unlimited else ("fulfilled" if fulfilled else "unfulfilled"),
+            "shortfall_reason": None if (unlimited or fulfilled) else "execution_failed",
             "state_ref": STATE_REF,
         }
     if not isinstance(claimed, dict):
@@ -194,7 +203,13 @@ def verify_usage(
             f"claimed {claimed.get('completed_rounds')} rounds but only {completed} are measured"
         )
     reason = claimed.get("shortfall_reason")
-    if completed == assigned:
+    if unlimited:
+        # 不限额：不存在"跑满/跑不满"，理由可空；给了就要有盘上凭据。
+        if reason is not None:
+            if reason not in _SHORTFALL_REASONS:
+                raise ValueError("invalid quant shortfall reason")
+            _check_evidence(reason, Path(workspace))
+    elif completed == assigned:
         # v2 cap 语义：跑满配额也会以 finished + 停止理由交卷（这次调用结束了），
         # 只有老口径 fulfilled 才禁止带理由。给出理由时仍要有盘上凭据。
         if reason is not None:

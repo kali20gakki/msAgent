@@ -2,7 +2,7 @@
 
 两个动作：
 
-- ``service.start`` 按 ``baseline/resolved.json`` 中的启动命令拉起服务，等待健康检查
+- ``service.start`` 按显式传入的阶段配置中的启动命令拉起服务，等待健康检查
   通过后登记生效态的服务字段。
 - ``service.stop`` 终止服务进程组。
 
@@ -18,7 +18,6 @@ from typing import Any
 from tuner.executors.base import (
     ERROR_CONTRACT,
     ERROR_ENVIRONMENT,
-    ERROR_TIMEOUT,
     ExecutorDeps,
     failed,
     succeeded,
@@ -37,7 +36,7 @@ def start(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     ``baseline/resolved.json`` 读取）、``health_timeout_sec``（等待就绪上限，模型加载
     通常需数分钟）、``reuse_running``（已有服务存活时是否直接复用，默认复用）。
     出：成功时指标含进程号、进程组号与端口，供生效态登记与后续对账使用；
-    健康检查超时判失败且类别为超时（可重试，换卡或重试一次常可恢复）。
+    启动或健康检查失败时，共享生命周期先停止已尝试的服务，再返回环境失败。
     """
     params: dict[str, Any] = context.task.params
     manager = deps.service_manager()
@@ -49,61 +48,20 @@ def start(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             "——先跑 op.baseline 生成 baseline/resolved.json，再重提本任务",
             ERROR_CONTRACT,
         )
+    if resolved.get("deployment") is None and not resolved.get("serve_command"):
+        return failed("已解析配置缺 serve_command——请在 e2e 配置中补齐启动命令后重跑基线", ERROR_CONTRACT)
 
-    if resolved.get("deployment") is not None:
-        from domain_agents.common.model_service import PlanError
-        try:
-            if not params.get("reuse_running", True):
-                manager.stop()
-            result = manager.start_deployment(resolved["deployment"],
-                timeout_sec=params.get("health_timeout_sec"))
-        except (PlanError, OSError, ValueError) as exc:
-            return failed(f"多目标部署失败（恢复状态见 baseline/deployment/service.json）：{exc}", ERROR_ENVIRONMENT)
-        return succeeded(metrics={"deployment": True, "session_id": result["session_id"],
-                                  "port": result["deployment"]["endpoint"]["port"], "state": result["state"]},
-            evidence=[{"path": "baseline/deployment/service.json", "fields": ["deployment", "receipts", "state"]}])
-
-    command = resolved.get("serve_command")
-    if not isinstance(command, list) or not command:
-        return failed(
-            "已解析配置中的 serve_command 缺失或格式非法"
-            "——在 e2e 配置里写明 serve_command（命令词数组）后重跑",
-            ERROR_CONTRACT,
+    from domain_agents.common.model_service import PlanError
+    try:
+        result = manager.start_resolved(
+            resolved, reuse_running=params.get("reuse_running", True),
+            health_timeout_sec=params.get("health_timeout_sec", DEFAULT_HEALTH_TIMEOUT_SEC),
+            cwd=params.get("cwd"),
         )
-    port = int(params.get("port") or resolved.get("port") or 0)
-    if port <= 0:
-        return failed(
-            "已解析配置中的端口非法——在 e2e 配置里写明合法端口号后重跑",
-            ERROR_CONTRACT,
-        )
-
-    if manager.is_running() and params.get("reuse_running", True):
-        pid = manager.read_pid()
-        return succeeded(metrics={"pid": pid, "port": port, "reused": True})
-    if manager.is_running():
-        manager.stop()
-
-    handle = manager.start(
-        command,
-        port=port,
-        env=resolved.get("env") if isinstance(resolved.get("env"), dict) else None,
-        cwd=params.get("cwd"),
-    )
-    timeout = float(params.get("health_timeout_sec", DEFAULT_HEALTH_TIMEOUT_SEC))
-    if not manager.wait_healthy(port, timeout_sec=timeout):
-        # 未就绪的服务必须停掉：否则它继续占着卡与端口，下次启动必然失败
-        manager.stop()
-        return failed(f"服务在 {timeout:.0f}s 内未就绪，已终止", ERROR_TIMEOUT)
-
-    return succeeded(
-        metrics={
-            "pid": handle.pid,
-            "pgid": handle.pgid,
-            "port": port,
-            "reused": False,
-        },
-        evidence=[{"path": "baseline/serve.log", "fields": ["command"]}],
-    )
+    except (PlanError, OSError, ValueError) as exc:
+        return failed(f"模型服务启动失败：{exc}", ERROR_ENVIRONMENT)
+    return succeeded(metrics=result,
+        evidence=[{"path": "baseline/deployment/service.json", "fields": ["deployment", "receipts", "state"]}])
 
 
 def stop(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:

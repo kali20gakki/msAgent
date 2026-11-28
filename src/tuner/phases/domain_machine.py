@@ -251,19 +251,22 @@ def disposable_budget_s(total_s: Any, elapsed_s: Any) -> float | None:
     )
 
 
-def lease_window_for(remaining_disposable_s: Any, domain_cap_s: int) -> int:
-    """轮租约＝min(可支配余量, 域类型上限)——账本第 3 层（契约原文公式）。
+def lease_window_for(
+    remaining_disposable_s: Any, domain_cap_s: int | None
+) -> None:
+    """出：轮租约秒数——**恒为 ``None``＝不设租约上限**。
 
-    入：``remaining_disposable_s`` 可支配余量（None＝无预算面→按上限整租）、
-    ``domain_cap_s`` 域类型租约上限（registry 缺省 14400）。
-    出：租约秒（负余量钳 0——闸面另行拒绝，不产负租约）。
+    历史公式是 ``min(可支配余量, 域类型上限)``（契约 §3 预算账本第 3 层）。
+    现行语义改为「所有 role 不设时间上限、自由执行」：编排层不再切租约，
+    domain.spawn 因而不算 ``deadline_epoch``、不注入
+    ``TUNER_DOMAIN_E2E_TIMEOUT_S``、domain.collect 也不按租约到期收队。
 
-    边界照录：租约吃满可支配余量时轮内测量（collect 后的 pair）仍会跑
-    （软界）——极端角由预算墙兜底；真机后视需要把测量价并进租约公式。
+    保留函数与签名只为调用面兼容（以及单测/外部调用的稳定入口）；``None``
+    是唯一返回值。run 级 ``time_budget``／``round_budget``／``budget_control``
+    与 bench 任务自己的 timeout 不受影响——那些是另几条预算账，不属租约。
     """
-    if remaining_disposable_s is None:
-        return int(domain_cap_s)
-    return max(0, min(int(remaining_disposable_s), int(domain_cap_s)))
+    del remaining_disposable_s, domain_cap_s
+    return None
 
 
 def dispatch_gate_open(remaining_disposable_s: Any, min_run_window_s: Any) -> bool:

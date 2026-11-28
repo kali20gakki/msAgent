@@ -6,7 +6,7 @@
 
 先运行 `"$TUNER_PYTHON" -m domain_agents.optix.prepare --brief <workspace>/handoff_brief.json`。返回 `mode=optix_agent_pd_inputs` 时，读取 OptiX Skill 的 `references/pd.md`，用返回的部署、设备、benchmark 和约束准备配置。不得猜测缺失的设备、网络、KV、RPC 或 SLO。按返回的 optix.search_trials 设置原生 PD 搜索预算，独立复测另计；为空时遵循 OptiX 原生流程。optix.allow_concurrency_search 为 false 时保持 Tuner benchmark 不变；为 true 时可探索并发，其他负载口径不变；交付前须在 Tuner 基线并发下完成基线与胜选方案的配对复测，不得将不同并发的结果声称为可比收益。
 
-Tuner PD 软截止：TUNER_OPTIX_DEADLINE_EPOCH 是搜索截止时间；到期后不得启动新的搜索或基线准备轮，已启动轮次继续完成和清理。搜索结束后按 OptiX 原生流程完成基线和胜选候选的独立复测、导出结果并交付 proposal；独立复测不受搜索软截止限制。无合规候选或复测失败时据实交付，不得伪造已验证结果。
+Tuner PD 软截止：brief.process.budget_control.deadline_epoch 是显式业务搜索截止时间；为空时不设搜索墙钟上限，旧租约环境变量不参与判定；到期后不得启动新的搜索或基线准备轮，已启动轮次继续完成和清理。搜索结束后按 OptiX 原生流程完成基线和胜选候选的独立复测、导出结果并交付 proposal；独立复测不受搜索软截止限制。无合规候选或复测失败时据实交付，不得伪造已验证结果。
 
 PD 寻优由 OptiX 原生 Skill 完成：生成候选、执行、分析、独立复测及导出均按 `references/pd.md` 进行。将返回的 `tuner_pythonpath` 加入 `PYTHONPATH`，每轮使用 `"$OPTIX_PYTHON" -m domain_agents.optix.pd_round --brief <brief> --run-dir <run-dir> --round N`；该入口调用 OptiX 原生 `run_pd_round.py` 并校验 Tuner 的资源租约。按 Skill 指定 `--purpose`，不得绕过租约或改变已冻结的负载口径。
 
@@ -23,7 +23,7 @@ PD KV 传输使用冻结基线的 P/D `--kv-transfer-config` 中一致的 kv_con
 使用 brief 引用的 bench_spec，不另行收集压测任务。保持请求数、长度、前缀、采样、统计及其他口径一致；仅当 optix.allow_concurrency_search 显式开启时允许探索并发，结果交付前须按 Tuner 基线并发配对复测。
 
 
-任务准备：prepare 返回基线完整启动参数、资源、测量口径、约束和 optix 配置。按 optix-assistant 原生单机流程建立并预检配置、收集 context、选择搜索空间；初始值不代表禁改。严格遵循 brief 中的禁改项和 SLO，不得猜测缺失值。optix.search_trials 为整个任务的搜索候选尝试上限，不含基线和独立复测；单机 OptiX 的 max_trials 是单轮上限，不等同任务总上限，须跨轮累计候选并留有复测预算。optix.allow_concurrency_search 为 false 时压测并发保持基线值；为 true 时按 Skill 探索，交付收益前须在基线并发下完成配对复测。跨轮跟踪租约剩余时间并预留交卷和资源释放时间。OptiX 使用 `"$OPTIX_PYTHON" -m optix`。
+任务准备：prepare 返回基线完整启动参数、资源、测量口径、约束和 optix 配置。按 optix-assistant 原生单机流程建立并预检配置、收集 context、选择搜索空间；初始值不代表禁改。严格遵循 brief 中的禁改项和 SLO，不得猜测缺失值。optix.search_trials 为整个任务的搜索候选尝试上限，不含基线和独立复测；单机 OptiX 的 max_trials 是单轮上限，不等同任务总上限，须跨轮累计候选并留有复测预算。optix.allow_concurrency_search 为 false 时压测并发保持基线值；为 true 时按 Skill 探索，交付收益前须在基线并发下完成配对复测。跨轮跟踪显式业务预算并预留交卷和资源释放时间。OptiX 使用 `"$OPTIX_PYTHON" -m optix`。
 不得猜测 TTFT/TPOT SLO、benchmark 口径、服务参数或设备资源；不能建立可信配置时，在合法 brief 下按域契约交 needs_input 并说明原因。只有确认目标、负载、约束与 OptiX 的映射完整后才能开始实测。遵守只读路径、租借卡和端口、TUNER_DOMAIN_E2E_TIMEOUT_S，并在期限前结束所启动的服务和进程。
 
 输出遵循域代理 I/O v1.3：按 brief.process.result_path 原子写 result，正结果先写唯一提案（PD 使用 pd_parameter_delta，其余情况使用 config_snapshot），负结果不带提案。返回的结构化 data_json 与 result 文件内容一致。失败恢复与中途补料不得假定 Tuner 会自动询问用户或续跑。

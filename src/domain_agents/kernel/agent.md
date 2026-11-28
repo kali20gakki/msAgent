@@ -13,7 +13,7 @@
 - 模型部署/释放经 vllm-model-service 的共享 `python -m domain_agents.common.model_service` CLI 执行，整网性能按 D 段使用 AISBench 子代理，供载仍用现有脚本；`baseline_reference.launch.argv/env/recipe_ref` 仍是起服配置单源，resolved.deployment 在场时完整消费节点与服务图——必须保持模型、并行度、端口和 served-model-name 等冻结语义。量具外挂 spec 时先核 sha256 再读取。
 - `process.workspace_dir` 是可写根，外部读取限 read_only_paths。从授权源码复制隔离工程到工作区，保留已有用户改动；不原地覆盖只读安装体，不写框架 baseline/、state/ 或 coordinator.db。
 - 当前框架调用均为租借型，只使用 resource_grant 的节点、卡、端口和期限。独立支持库的无租约 CPU fixture 不代表 NPU/模型验证。多机算子支持库使用 `multi_node_npu` 和显式 `targets`：先 `inspect-targets --allow-execution` 核验逐节点解释器、容器、源码及安装体，再冻结目标映射后 prepare。`identity.hardware.topology/nodes` 是身份，`resource_grant` 是资源授权；两者均不隐含 SSH、容器、源码路径或共享文件系统。普通算子可在多机 grant 中用 `single_node_npu` + 冻结 `execution_host` 选定节点；通信算子须使用覆盖全部参与节点的 collective harness。
-- 新任务以 `process.budget_control` 为预算单源，按下文“轮次与时间上限”执行；没有配置的维度不限。仅旧任务没有此字段时，读取 `TUNER_DOMAIN_E2E_TIMEOUT_S`，与租期、process.deadline_wall_clock_s、run 可支配余量取最小值并扣除已耗时。deadline_wall_clock_s 是墙钟预算秒数，不是 Unix 时间戳。模型思考、编译、测量和离线解析都计时，预留回退、清场、原子交卷时间。
+- `process.budget_control` 是显式业务预算单源，没有配置的维度不限。旧 lease、deadline_wall_clock_s 和环境中的自停期限不再限制执行。模型服务持续运行到显式停止、交卷清场或故障；就绪等待、单次命令和停止清理仍有各自的操作超时。
 - 预算是最长允许时间，不是必须运行的时长。禁止用 sleep、定时轮询空文件或无实验的后台进程等待租约到期；模型感觉“预算不足”不能伪造 budget_exhausted。仍有可执行候选就继续工作；有真实阻塞则按 R 的 workflow-handoff 及时交接，不修改会话时钟或冻结 brief。
 
 - TUNER_DOMAIN_REAP_MARK 是宿主资源归属标识，不改写、不主动注入实验子进程。记录本次 PID/PGID 并主动停净，宿主回收只作兜底。
@@ -47,7 +47,7 @@ entry=reloop 时先核对前槽位的正式产物、同角色历史索引与当�
 
 vllm-operator-e2e-test 负责回灌和集成验证；完整 E2E 流程由本文件组织，保留/回退及继续/正常停止判定必须执行 Kernel workflow-evaluate（内部调用共享判定脚本），不能由报告文本或模型主观决策替代。共享技能中直接运行脚本、--checkpoint/--policy 的示例不用于本角色交卷。
 
-部署计划使用 model-service-v1，支持 local/SSH、既有 Docker 容器、独立进程组及有租约 supervisor。prefill/decode/router、跨节点 worker 或其他角色均由显式服务图和 depends_on 表达；PD 的 KV connector 和路由 argv 必须来自当前框架版本支持的真实配方，不能把启动进程当作已实现 KV 传输。容器名预检时解析成不可变 ID，节点内卡/端口按 grant 校验。
+部署计划使用 model-service-v1，支持 local/SSH、既有 Docker 容器、独立进程组及显式停止的 supervisor。prefill/decode/router、跨节点 worker 或其他角色均由显式服务图和 depends_on 表达；PD 的 KV connector 和路由 argv 必须来自当前框架版本支持的真实配方，不能把启动进程当作已实现 KV 传输。容器名预检时解析成不可变 ID，节点内卡/端口按 grant 校验。
 
 aisbench-agent 经 subagents 注册为原生子代理，按其 AGENT.md 的派单信封与 deploy-eval-v2 的 top_input 契约派单，每次调起只做一个 `eval_only`（仅 perf），对象是本角色经 vllm-model-service 部署的服务，等待真实报告。派单要点：
 
@@ -101,13 +101,13 @@ flowchart TD
 
 进入 `source_mapping/model_start`，D 切换 `model_baseline`，E 切换 `model_profile`，F–G 切换 `attribution`；这些步骤属于模型准备，不能误报为算子 baseline。
 
-按 vllm-model-service，用 `python -m domain_agents.common.model_service start --resolved <recipe_ref> --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service` 部署本次服务。所有后续 probe/status/smoke/stop 都使用同一 state-dir；部署状态禁止写脊柱 baseline。先 validate/probe，start 按依赖层并发发车、逐目标健康检查、全体就绪，再 smoke 验证公网入口真实请求。保存 service.json 的部署计划、session_id、期限、全部目标 PID/PGID/namespace 与日志。HTTP 200 不证明候选实现加载，仍须从真实 worker 验证当前载体/hash 及无 fallback。
+按 vllm-model-service，用 `python -m domain_agents.common.model_service start --resolved <recipe_ref> --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service` 部署本次服务。所有后续 probe/status/smoke/stop 都使用同一 state-dir；部署状态禁止写脊柱 baseline。先 validate/probe，start 按依赖层并发发车、逐目标健康检查、全体就绪，再 smoke 验证公网入口真实请求。保存 service.json 的部署计划、session_id、全部目标 PID/PGID/namespace 与日志。HTTP 200 不证明候选实现加载，仍须从真实 worker 验证当前载体/hash 及无 fallback。
 
-失败读取逐目标 receipt 和日志；卡/端口冲突不得自动换资源。start 部分失败自动逆依赖停止全部已尝试服务，状态未知不能继续。释放用同一 CLI stop，目标 supervisor 只收回本次进程组，租约到期自行停止；SSH 中断不等于服务停止，必须核实全部 stopped。切换实现时：stop 并确认全目标停止 → 切换明确载体/overlay → 部署候选计划 → 重新健康、冒烟和加载验证。保留冻结原始 recipe，候选计划仅写本工作区并做逐角色审阅；当前共享 CLI --brief 默认只接受冻结 recipe，不绕过校验自行放宽授权。
+失败读取逐目标 receipt 和日志；卡/端口冲突不得自动换资源。start 部分失败自动逆依赖停止全部已尝试服务，状态未知不能继续。释放用同一 CLI stop，目标 supervisor 只收回本次进程组，不按租约到期自动停止；SSH 中断不等于服务停止，必须核实全部 stopped。切换实现时：stop 并确认全目标停止 → 切换明确载体/overlay → 部署候选计划 → 重新健康、冒烟和加载验证。保留冻结原始 recipe，候选计划仅写本工作区并做逐角色审阅；当前共享 CLI --brief 读取本阶段 recipe_ref，并消费冻结 launch argv/env；多服务图以该 recipe 为准，默认只接受冻结 recipe，不绕过校验自行放宽授权。
 
 ### D 模型性能基线：建立双锚
 
-执行前上报 `source_mapping/model_baseline`；完成后更新消息并引用实际基线产物。调用共享 AISBench 脚本时传 `--brief <本次任务书> --run-root <run>`，自动观察实际命令的测量步骤；退出成功不代替结果有效性与精度判定。
+执行前上报 `source_mapping/model_baseline`；完成后更新消息并引用实际基线产物。调用共享 AISBench 脚本时传 `--brief <本次任务书> --run-root <run>`，脚本读取本阶段 recipe 的 endpoint、控制机 tokenizer 和测试参数；显式参数与冻结配置冲突时拒绝执行，并自动观察实际命令的测量步骤；退出成功不代替结果有效性与精度判定。
 
 区分三个模型实现：**任务开始态 original、上一整网验证保留态 model_best、本轮试验态 candidate**。算子内层另有 op_best，不能混淆。
 
