@@ -6,12 +6,14 @@
 
 | 项 | 内容 |
 |---|---|
-| 执行者 | subagent |
-| 辅助技能 | 按需自选（按技能描述找） |
+| 执行者 | agent（主角色亲自起服务、派评测、写交付物） |
+| 辅助技能 | `aisbench-agent`（评测子代理，只做 eval_only）、`vllm-model-service`（起停服务） |
 | 交付物 | [`templates/eval_result.json`](templates/eval_result.json) |
 | 提交模板 | [`templates/observation.json`](templates/observation.json) |
 
-**执行者：agent。** 状态契约在本文件；阶段流程、三态判定、容器内 AISBench 的方法按技能描述自行选。本状态只交评测事实，不判断达标。
+**执行者：agent。** 服务由本状态用 `vllm-model-service` 起（权重取本轮 `quantized/`），评测交给
+`aisbench-agent`（只做 `eval_only`，口径固定 GPQA-Diamond 全量 198 题）；报告只是 claim，
+本状态据原始件复核后才写 `eval_result.json`。本状态只交评测事实，不判断达标。
 
 ## 输入
 
@@ -77,10 +79,13 @@ python ../../model-quantization-run/scripts/record_round.py \
 
 1. 按「输入」取齐事实；
 2. 起推理服务加载量化权重（评测工具是 AISBench，不是服务）；
-3. 先 runtime load/canary，再逐数据集评测；
-4. 写 `eval_result.json`（只含分数、配置摘要与证据）；
+3. 用 `vllm-model-service` 起服务并做加载门（`resolve_e2e_config.py` → `model_service start
+   --state-dir {workdir}/evidence/model-service`，`status` + `smoke` 双过；证据取
+   service.json 与 smoke 日志），加载不过就记 `runtime_load_failed`；
+4. 写信封并 `validate-top-input` 通过后调 `aisbench-agent` 跑 `acc`，写 `eval_result.json`
+   （只含分数、配置摘要与证据）；
 5. 调用 `record_round.py` 写 history/accuracy；
-6. **停掉推理服务（vLLM）**，确认 `npu-smi` 里本卡无残留进程（否则下一轮量化会 OOM）；
+6. **用同一 `--state-dir` 停服**，确认 `npu-smi` 里本卡无残留进程（否则下一轮量化会 OOM）；
 7. 交 observation，不做适配诊断、不生成量化产物。
 
 ## 执行要点

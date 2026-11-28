@@ -29,7 +29,7 @@ python -m domain_agents.quant.mapping goal --brief <handoff_brief.json>
 | 状态 | 子角色 |
 |---|---|
 | `ENV_QUANT` | `quant-env` |
-| `FP_EVAL`、`EVALUATE` | `quant-eval` |
+| `FP_EVAL`、`EVALUATE` | `aisbench-agent`（eval_only；服务由本角色先起） |
 | `ADAPT` | `quant-adapt` |
 | `STRATEGY` | `quant-strategy` |
 | `QUANTIZE` | 不派（引擎起脚本，等 `running`） |
@@ -175,35 +175,49 @@ python -m domain_agents.quant.mapping result --brief <handoff_brief.json> --roun
 - 不自己起第二个编排器、不递归调 deploy；
 - 磁盘上最多两份完整量化权重（当前 + 最优）。
 
-## 5. 精度评测口径（固定 AISBench 内置 gsm8k）
+## 5. 服务化与精度评测（aisbench-agent，GPQA-Diamond 全量）
 
-评测数据集**不随 brief 的 golden 数据集变化**，恒为 AISBench 内置 gsm8k：
+评测不再由包内子角色承担：服务由本角色用 `tuner:vllm-model-service` 部署并保持运行，
+评测交给注册为原生子代理的 `aisbench-agent`（只做 `eval_only`）。口径固定为
+**GPQA-Diamond 全量 198 题（`gpqa_gen_0_shot_str`）**，不支持子集与其他数据集。
 
-- 配置：`ais_bench/benchmark/configs/datasets/gsm8k/gsm8k_gen_0_shot_cot_chat_prompt.py`
-  （`abbr='gsm8k'`、`type=GSM8KDataset`、`Gsm8kEvaluator`、`stopping_criteria=['Question']`）；
-- 口径：`--mode all`、`max_out_len=4096`、`temperature=0`、`seed=1234`；
-- 分数：`results/gsm8k/gsm8k.json` 的 `accuracy`（百分数），写进 `datasets.gsm8k.score`；
-  `config_digest` 取该评测配置的 sha256；
-- `goal.json` 的 `dataset` 恒为 `gsm8k`，`accuracy_requirement.per_dataset` 只有这一个键；
-  mapping 不从 brief 映射数据集（brief 的 golden 数据集与本域精度评测无关）；
-- 不再使用 `work/golden_gsm8k_64.jsonl` / 自造 `CustomDataset` / `--mode infer` 那套老口径；
-- 数据集规模：默认用内置全量 `test.jsonl`（1319 题）；为控时用 64 题子集时，必须固定同一份子集，并在 `eval_result` 记 `dataset_size` 与其 sha256，跨轮/跨 run 不得换；
-- 并发：`batch_size` 恒为 8（与基线服务 `max_num_seqs=8` 对齐），**FP 基线与每一轮评测一致**；
-  不要沿用 `gen_aisbench_cmd.py` 的 `--batch-size` 默认值（None → 1，1319 题会从 16 分钟拖成 2 小时）；
-- 调用形状（FP 与每轮同一份，只换 `--models` 与输出目录）：
+### 5.1 起服务
 
-  ```bash
-  ais_bench --config-dir <work>/eval/<role>/cfg_models --models model_<role> \
-    --datasets gsm8k_gen_0_shot_cot_chat_prompt -m all --max-out-len 4096 \
-    --dump-eval-details -w <work>/eval/<role>/<timestamp>
-  #   <role> = fp（FP 基线）或 quant（每一轮量化权重）
-  ```
+1. 生成 resolved：`scripts/resolve_e2e_config.py --config <e2e_config.yaml> --output <resolved.json>`。
+   只有 `model_path` 必填；**必须显式覆盖** `tensor_parallel_size`、`npu_devices`、`port`——
+   quant 按 GOAL 的 `device_indices` 单卡部署，默认 2 卡与 8000 端口都不适用。
+2. 部署：`python -m domain_agents.common.model_service start --resolved <resolved.json> \
+   --brief <brief> --run-root <run_root> --state-dir <workspace>/evidence/model-service`；
+   之后 `probe`/`status`/`smoke`/`stop` 全用同一 `--state-dir`。
+3. 服务身份取 `service.json` 的 endpoint/model；`stop` 后核对全目标 stopped 回执。
 
-- 不要改 `max_out_len` 或换数据集：一改历史轮就不可比，跨轮 `config_digest` 必须一致。
+### 5.2 派单（每次只做一个 eval_only）
+
+1. **定位包根**：
+   `python -c "from importlib.resources import files; from pathlib import Path; print(Path(str(files('domain_agents.quant'))).parent / 'aisbench')"`。
+   派单前读 `<pkg>/dispatch-kit/README.md` 与 `<pkg>/skills/ascend-llm-router/references/top-input.md`
+   及其 `top-input/contract.md`，按契约组装，不照抄示例里的 host、路径或端口。
+2. **写信封**：`evidence/workflow/aisbench/dispatch/<seq>-eval-<mode>/top_input.json` 与
+   `aisbench-task.json`；`allowed_root` 用**短**目录 `<workspace>/a`（runtime 控制 socket
+   路径须 ≤107 字节，不能用软链接绕），`deliverables.local_dir` 落
+   `<workspace>/evidence/workflow/aisbench/deliverables`。
+3. **校验后调起**：先跑 `deploy-eval-v2 validate-top-input --request <top_input>`，
+   `valid=false` 时修正事实再校，不带缺口派单；调起时写明包根 `<pkg>` 与信封路径，不附历史对话。
+4. **验收**：核对 `status` 四项、`task_id`、`accuracy_validity` 与证据是否真落盘；
+   报告只是 claim，须据原始件复核后才写工作账。
+
+### 5.3 口径
+
+- 精度 case 绑定 `gpqa_gen_0_shot_str`，数据集目录须含 `gpqa_diamond.csv` 且为全量 198 题；
+- 分数用 AISBench 评测器返回的**百分制** `accuracy`，写进 `datasets.gpqa.score`；
+  `config_digest` 取该次 case 配置的 sha256；
+- `goal.json` 的 `dataset` 恒为 `gpqa`，`accuracy_requirement.per_dataset` 只有这一个键；
+- 跨轮与跨 run 保持同一数据集、并发与采样口径，不换子集、不改冻结项；
+- 不把健康检查或冒烟结果当作精度评测。
 
 ## W8A8 动态量化（默认策略，Qwen3.5）
 
-适用 Qwen3.5 混合注意力 dense/MoE；目标：gsm8k 精度损失 < 1%，吞吐优先。
+适用 Qwen3.5 混合注意力 dense/MoE；目标：GPQA-Diamond 精度损失 < 1%，吞吐优先。
 
 round_1 直接 k=0（不排除任何层）：
 
@@ -250,7 +264,7 @@ spec:
 约定：
 
 - 校准集用上面这个 `calib/`（`index.jsonl`，text 字段），不要用合成数据。
-- 第一轮 `k=0`；若 `eval_result` 显示 gsm8k 损失 > 1%，按 tuning-strategy 的二分法
+- 第一轮 `k=0`；若 `eval_result` 显示 gpqa 损失 > 1%，按 tuning-strategy 的二分法
   在 `linear_quant.exclude` 里逐步排除 `down_proj` / 指定层，k 从 0 向 N 收。
 - `config_id` 固定为 `qwen35-w8a8-dynamic`，便于 history 对齐。
 - 写 `round_<N>/quant_config.yaml` 与 `strategy.json`，提交 observation 时带

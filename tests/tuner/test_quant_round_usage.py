@@ -26,7 +26,7 @@ def _round(workspace, number, *, score=54.2, state_failure=None, manifest=None, 
     directory = workspace / "work" / f"round_{number}"
     directory.mkdir(parents=True, exist_ok=True)
     if evaluated:
-        payload = {"datasets": {"gsm8k": {"score": score}}}
+        payload = {"datasets": {"gpqa": {"score": score}}}
         if state_failure is not None:
             payload["state_failure"] = state_failure
         (directory / "eval_result.json").write_text(json.dumps(payload), encoding="utf-8")
