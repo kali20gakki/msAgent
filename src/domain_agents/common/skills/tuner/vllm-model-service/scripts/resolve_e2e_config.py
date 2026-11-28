@@ -511,7 +511,7 @@ def main() -> int:
     if not isinstance(optix, dict) or set(optix) - {"search_trials", "allow_concurrency_search", "forbidden_changes"}:
         print("[ERROR] optix must contain only search_trials, allow_concurrency_search and forbidden_changes", file=sys.stderr)
         return 1
-    optix = {"search_trials": 15, "allow_concurrency_search": False, "forbidden_changes": [], **optix}
+    optix = {"search_trials": None, "allow_concurrency_search": False, "forbidden_changes": [], **optix}
     if optix["search_trials"] is not None and (
         type(optix["search_trials"]) is not int or optix["search_trials"] < 1
     ):
