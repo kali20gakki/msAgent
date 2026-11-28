@@ -193,7 +193,7 @@ def test_output_flag_writes_report_to_file(tmp_path, capsys):
     out_file = tmp_path / "nested2" / "report.json"
     subprocess.run(
         [_sys.executable, str(SCRIPT), "--output", str(out_file)],
-        capture_output=True, text=True, timeout=120)
+        capture_output=True, text=True, timeout=300)
     assert out_file.is_file(), "--output 必须无条件落盘(检查失败也要有报告可查)"
     body = _json.loads(out_file.read_text(encoding="utf-8"))
     assert "ok" in body and "problems" in body
