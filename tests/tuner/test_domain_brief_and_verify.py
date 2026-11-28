@@ -91,7 +91,7 @@ def _sources(**overrides) -> DomainBriefSources:
     """
     defaults = dict(
         run_dir=RUN_DIR_STR,
-        slot="serving",
+        slot="hyperparam",
         macro_cycle=0,
         round_no=3,
         resolved=dict(RESOLVED),
@@ -178,14 +178,14 @@ def test_brief_id_is_deterministic_per_round():
     first = build_domain_brief(_sources())
     again = build_domain_brief(
         _sources(
-            prior_artifacts=("domains/serving/c0-r1/proposals/prop-001.json",),
+            prior_artifacts=("domains/hyperparam/c0-r1/proposals/prop-001.json",),
         )
     )
     assert first["brief_id"] == again["brief_id"]
-    assert first["brief_id"] == "brief-serving-c0-r3"
+    assert first["brief_id"] == "brief-hyperparam-c0-r3"
 
     next_round = build_domain_brief(_sources(round_no=4))
-    assert next_round["brief_id"] == "brief-serving-c0-r4"
+    assert next_round["brief_id"] == "brief-hyperparam-c0-r4"
 
 
 def test_prior_artifacts_flow_into_shared_evidence_and_read_only():
@@ -195,16 +195,16 @@ def test_prior_artifacts_flow_into_shared_evidence_and_read_only():
     调起方（handlers 传绝对路径），生成器原样直通不二次解析。"""
     prior = (
         "/data1/xm/orch-smoke/tuner-Qwen3-30B-A3B-20261109005059"
-        "/domains/serving/c0-r1/proposals/prop-001.json"
+        "/domains/hyperparam/c0-r1/proposals/prop-001.json"
     )
     brief = build_domain_brief(
         _sources(
             prior_artifacts=(prior,),
-            prior_state="domains/serving/c0-r1/result.json",
+            prior_state="domains/hyperparam/c0-r1/result.json",
         )
     )
     assert brief["shared_evidence"] == {"prior_artifacts": [prior]}
-    assert brief["process"]["prior_state"] == "domains/serving/c0-r1/result.json"
+    assert brief["process"]["prior_state"] == "domains/hyperparam/c0-r1/result.json"
     assert prior in brief["process"]["read_only_paths"]
     # 预蒸馏热点榜单的注入口已退役：白名单里只有 resolved/基线/先验产物/量具
     # spec，没有脊柱二次加工的中间件
@@ -220,7 +220,7 @@ def test_prior_private_state_blind_forwards_into_read_only_only():
     代理合法形态）。"""
     pointer = (
         "/data1/xm/orch-smoke/tuner-Qwen3-30B-A3B-20261109005059"
-        "/domains/serving/c0-r1/evidence/_state.json"
+        "/domains/hyperparam/c0-r1/evidence/_state.json"
     )
     brief = build_domain_brief(_sources(prior_private_state=pointer))
     assert pointer in brief["process"]["read_only_paths"]
@@ -374,7 +374,7 @@ def test_domain_round_dir_layout():
     """域轮工作区布局：run_dir/domains/<slot>/cN-rM——与 brief 的
     workspace/result 落位同源（result_path 验账回收的约定位置）。"""
     brief = build_domain_brief(_sources())
-    workspace = domain_round_dir(RUN_DIR_STR, "serving", 0, 3)
+    workspace = domain_round_dir(RUN_DIR_STR, "hyperparam", 0, 3)
     assert brief["process"]["workspace_dir"] == str(workspace)
     assert brief["process"]["result_path"] == str(workspace / "result.json")
 
@@ -490,7 +490,7 @@ def test_brief_id_mismatch_is_tolerated_in_v1(tmp_path):
     是为了 v2 落地对账时不无声翻面。"""
     brief = _brief_on_disk(tmp_path)
     result = _result_from_brief(brief)
-    result["brief_id"] = "brief-serving-c0-r2"  # 旧轮件
+    result["brief_id"] = "brief-hyperparam-c0-r2"  # 旧轮件
     assert verify_domain_result(brief, result) == []
 
 

@@ -1,4 +1,4 @@
-"""域弧子状态机的测试（SB2-4 ⑦：DOMAIN_SERVING/DOMAIN_QUANT 相位的推进器）。
+"""域弧子状态机的测试（DOMAIN_KERNEL/DOMAIN_HYPERPARAM 相位的推进器）。
 
 六面钉：
 
@@ -191,7 +191,7 @@ def _inputs(**overrides) -> dict[str, Any]:
     """出：一份在 DOMAIN_COLLECT 语境下的基底输入（逐测试覆写）。"""
     base: dict[str, Any] = {
         "domain_state": dm.DOMAIN_COLLECT,
-        "slot": "serving",
+        "slot": "hyperparam",
         "macro_cycle": 0,
         "spawn_attempts": 1,
         "result_status": "partial",
@@ -388,7 +388,7 @@ def test_control_budget_gate_closes():
     """预算门高于链位（判序第 2 层）：可支配余量不足最小可跑窗＝收口保终报
     ——即使本轮交卷且链内还有未访域也不推进（保终报窗优先于任何推进）。"""
     decision = dm.control_decision(
-        _control(remaining_budget_s=100.0, next_domain_phase=pm.DOMAIN_QUANT)
+        _control(remaining_budget_s=100.0, next_domain_phase=pm.DOMAIN_HYPERPARAM)
     )
     assert decision.target == pm.CLOSE
     assert decision.reason == pm.ExitReason.STOP_BUDGET
@@ -403,7 +403,7 @@ def test_control_env_blocking_beats_chain_advance():
     decision = dm.control_decision(
         _control(
             env_blocking=True,
-            next_domain_phase=pm.DOMAIN_QUANT,
+            next_domain_phase=pm.DOMAIN_HYPERPARAM,
         )
     )
     assert decision.target == pm.BLOCKED
@@ -420,12 +420,12 @@ def test_control_yield_and_busy_outcomes_block():
 
 
 def test_control_switch_domain_to_next_slot():
-    """链推进自判（五裁①）：终局 delivered＋链内还有下一域 → DOMAIN_QUANT
+    """链推进自判（五裁①）：终局 delivered＋链内还有下一域 → DOMAIN_HYPERPARAM
     （链序前向不回跳——不消费任何插件建议）。"""
     decision = dm.control_decision(
-        _control(next_domain_phase=pm.DOMAIN_QUANT)
+        _control(next_domain_phase=pm.DOMAIN_HYPERPARAM)
     )
-    assert decision.target == pm.DOMAIN_QUANT
+    assert decision.target == pm.DOMAIN_HYPERPARAM
     assert decision.reason == pm.ExitReason.SWITCH_DOMAIN
     assert "delivered" in decision.detail  # 终局随判走档
 
@@ -489,9 +489,9 @@ def test_control_failed_outcome_advances_the_chain():
     """failed 也推进链（CHAIN_ADVANCING）：链上其他域不该被一个坏插件扣住
     整条链——宏周期 reloop 会转回来再给它一次。"""
     decision = dm.control_decision(
-        _control(round_outcome="failed", next_domain_phase=pm.DOMAIN_QUANT)
+        _control(round_outcome="failed", next_domain_phase=pm.DOMAIN_HYPERPARAM)
     )
-    assert decision.target == pm.DOMAIN_QUANT
+    assert decision.target == pm.DOMAIN_HYPERPARAM
     assert decision.reason == pm.ExitReason.SWITCH_DOMAIN
 
 
@@ -503,7 +503,7 @@ def test_control_needs_input_parks_for_human():
         _control(
             round_outcome="needs_input",
             result_status="needs_input",
-            slot="serving",
+            slot="hyperparam",
             status_detail="缺 golden 数据集",
             run_dir=str(Path("t")),
             macro_cycle=0,
@@ -541,7 +541,7 @@ def test_control_kernel_needs_input_parks_with_kernel_result_ref():
 def _write_state(run_dir: Path, **overrides) -> None:
     state: dict[str, Any] = {
         "domain_state": dm.DOMAIN_COLLECT,
-        "slot": "serving",
+        "slot": "hyperparam",
         "macro_cycle": 0,
         "spawn_attempts": 1,
         "result_status": "partial",
@@ -559,9 +559,9 @@ def test_freeze_reads_state_and_status_detail(tmp_path):
     """冻结面：子状态文件（status/status_detail/round_outcome）＝单源。"""
     run_dir = tmp_path / "tuner-demo"
     _write_state(run_dir, status_detail="请补 golden 数据集")
-    inputs = dm.freeze_domain_inputs(run_dir, phase=pm.DOMAIN_SERVING, round_no=7)
+    inputs = dm.freeze_domain_inputs(run_dir, phase=pm.DOMAIN_HYPERPARAM, round_no=7)
     assert inputs["domain_state"] == dm.DOMAIN_COLLECT
-    assert inputs["slot"] == "serving"
+    assert inputs["slot"] == "hyperparam"
     assert inputs["result_status"] == "partial"
     assert inputs["status_detail"] == "请补 golden 数据集"
     assert inputs["round_outcome"] is None
@@ -589,7 +589,7 @@ def test_freeze_task_rows_dispatch_facts(tmp_path):
         },
     ]
     inputs = dm.freeze_domain_inputs(
-        run_dir, phase=pm.DOMAIN_SERVING, round_no=7, task_rows=rows
+        run_dir, phase=pm.DOMAIN_HYPERPARAM, round_no=7, task_rows=rows
     )
     assert inputs["spawn_outcome"] == "launched"
     assert inputs["collect_outcome"] == "delivered"
@@ -600,7 +600,7 @@ def test_freeze_task_rows_dispatch_facts(tmp_path):
     # 即刻弹回 COLLECT 而从不真正重发车
     _write_state(run_dir, domain_state=dm.DOMAIN_SPAWN, spawn_attempts=2)
     inputs = dm.freeze_domain_inputs(
-        run_dir, phase=pm.DOMAIN_SERVING, round_no=7, task_rows=rows
+        run_dir, phase=pm.DOMAIN_HYPERPARAM, round_no=7, task_rows=rows
     )
     assert inputs["spawn_outcome"] is None
     assert inputs["collect_outcome"] is None
@@ -640,7 +640,7 @@ def test_freeze_extra_overrides_and_missing_state(tmp_path):
     run_dir = tmp_path / "tuner-demo"
     inputs = dm.freeze_domain_inputs(
         run_dir,
-        phase=pm.DOMAIN_SERVING,
+        phase=pm.DOMAIN_HYPERPARAM,
         round_no=9,
         extra={"remaining_budget_s": 123.0, "search_space_remaining": True},
     )
@@ -652,7 +652,7 @@ def test_freeze_extra_overrides_and_missing_state(tmp_path):
     _write_state(run_dir2)
     inputs = dm.freeze_domain_inputs(
         run_dir2,
-        phase=pm.DOMAIN_SERVING,
+        phase=pm.DOMAIN_HYPERPARAM,
         round_no=7,
         extra={"result_status": "completed"},  # 覆盖 state 的 partial
     )

@@ -299,8 +299,6 @@ def test_tamper_block_applies_to_every_phase():
         pm.BASELINE,
         pm.PROFILE,
         pm.DOMAIN_KERNEL,
-        pm.DOMAIN_SERVING,
-        pm.DOMAIN_QUANT,
         pm.DOMAIN_HYPERPARAM,
     ):
         decision = decide_next_phase(tampered_inputs(phase))

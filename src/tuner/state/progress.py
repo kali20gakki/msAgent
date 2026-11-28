@@ -88,18 +88,6 @@ PHASE_CATALOG: dict[str, dict[str, str]] = {
         "title": "KERNEL",
         "intro": "",
     },
-    "serving": {
-        "phase": "DOMAIN_SERVING",
-        "letter": "DS",
-        "title": "DOMAIN_SERVING",
-        "intro": "",
-    },
-    "quant": {
-        "phase": "DOMAIN_QUANT",
-        "letter": "DQ",
-        "title": "DOMAIN_QUANT",
-        "intro": "",
-    },
     "hyperparam": {
         "phase": "DOMAIN_HYPERPARAM",
         "letter": "DH",
@@ -613,47 +601,6 @@ def _summarize_hyperparam(
     return " · ".join(bits), metrics
 
 
-def _make_domain_summarizer(slot: str):
-    """域相位出口读数：最近一份交卷（agent 状态、提案、声明）＋脊柱实测。"""
-
-    def _summarize(run_dir: Path, round_no: int | None) -> tuple[str, dict[str, Any]]:
-        workspace = _latest_workspace(run_dir / "domains" / slot)
-        if workspace is None:
-            return f"{slot} 域尚未交卷（无 result.json）", {}
-        result = _read_json(workspace / "result.json") or {}
-        metrics: dict[str, Any] = {}
-        status = str(result.get("status") or "")
-        if status:
-            metrics["status"] = status
-        proposals = result.get("proposals")
-        proposals = proposals if isinstance(proposals, list) else []
-        metrics["proposals"] = len(proposals)
-        claimed = result.get("claimed_summary")
-        claimed = claimed if isinstance(claimed, dict) else {}
-        delta = _num(claimed.get("claimed_e2e_delta_pct"))
-        if delta is not None:
-            metrics["claimed_e2e_delta_pct"] = delta
-        metrics.update(_measured_gains(run_dir, round_no))
-        bits: list[str] = []
-        if status:
-            bits.append(f"agent {status}")
-        bits.append(f"提案 {len(proposals)} 支")
-        if delta is not None:
-            bits.append(f"声明增量 {delta:+.2f}%")
-        if "round_delta_pct" in metrics:
-            bits.append(f"本轮 {metrics['round_delta_pct']:+.2f}%")
-        if "cumulative_vs_session_baseline_pct" in metrics:
-            bits.append(
-                f"对基线累计 {metrics['cumulative_vs_session_baseline_pct']:+.2f}%"
-            )
-        if len(bits) <= 1:
-            bits.append("交卷在盘（无 status）")
-        bits.append(f"（{workspace.name}）")
-        return " · ".join(bits), metrics
-
-    return _summarize
-
-
 def _summarize_close(
     run_dir: Path, round_no: int | None
 ) -> tuple[str, dict[str, Any]]:
@@ -689,8 +636,6 @@ SUMMARIZERS: dict[str, Any] = {
     "baseline": _summarize_baseline,
     "profile": _summarize_profile,
     "kernel": _summarize_kernel,
-    "serving": _make_domain_summarizer("serving"),
-    "quant": _make_domain_summarizer("quant"),
     "hyperparam": _summarize_hyperparam,
     "close": _summarize_close,
 }

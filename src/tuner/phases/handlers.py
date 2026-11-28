@@ -551,8 +551,7 @@ def _yield_service_task(context: PlanContext) -> Task | None:
 
 
 def _domain_phase(context: PlanContext) -> list[Task]:
-    """域相位族（DOMAIN_KERNEL 与 DOMAIN_SERVING/DOMAIN_QUANT/DOMAIN_
-    HYPERPARAM）：按域子状态派确定性任务。
+    """域相位族（DOMAIN_KERNEL 与 DOMAIN_HYPERPARAM）：按域子状态派确定性任务。
 
     kernel 与域 agent 同走本规划器（11-19 定谳：语义相同——都是租借型自足
     单元）。分工与 op 线同构：本函数只回答「派什么」，子状态走到哪由
@@ -932,7 +931,5 @@ _HANDLERS = {
     pm.BASELINE: _baseline,
     pm.DOMAIN_KERNEL: _domain_phase,
     pm.CLOSE: _close,
-    pm.DOMAIN_SERVING: _domain_phase,
-    pm.DOMAIN_QUANT: _domain_phase,
     pm.DOMAIN_HYPERPARAM: _domain_phase,
 }

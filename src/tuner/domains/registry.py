@@ -56,12 +56,13 @@ RUN_ROOT_PLACEHOLDER = "{run_root}"
 # 子进程与编排器同 venv 同 import 面；模板里不允许写死机器绝对路径
 PYTHON_PLACEHOLDER = "{python}"
 
-# 链位开放的槽位（用户三裁链按序缺省调；HYPERPARAM 随 S4a-7 开放——1112 档
-# §8.2，v1.2 §0.2 域序 SERVING→QUANT→HYPERPARAM→KERNEL 末槽位）。
+# 链位开放的槽位（按序缺省调）：现役只有 kernel 与 hyperparam 两个链位。
+# ``serving``/``quant`` 仍是槽位词表内的合法键（参考桩与历史 brief 用它做
+# 示例槽），但链位未开——它们不在本元组内，故永不被派发。
 # framework 槽位在 DOMAIN_SLOT_NAMES 词表内、链位未开——注册它会被具名拒绝，
 # 开链位须用户点名（接入指南照录）。SWEEP 占位不建（裁 A）。KERNEL 不是域链
 # 成员（它是入口/出口点、不随链位开关走），不在本元组内，恒可注册。
-SLOT_CHAIN_ORDER = ("kernel", "serving", "quant", "hyperparam")
+SLOT_CHAIN_ORDER = ("kernel", "hyperparam")
 
 # 域类型缺省租约上限（契约 §3 预算账本第 3 层「域类型上限」；秒）
 DEFAULT_LEASE_WINDOW_S = 14400
@@ -105,7 +106,7 @@ class DomainEntry:
 class DomainRegistry:
     """登记表装配出的注册面（跳过名单外的已接入槽位全部在场）。
 
-    ``slots_in_order``：按链位序（kernel→serving→quant→hyperparam）排好的
+    ``slots_in_order``：按链位序（kernel→hyperparam）排好的
     在场槽位——相位机按它缺省依次调（「按序缺省调」；kernel 在链首位，
     11-19 收归）。空＝无域＝老 run 退化形。
     """
@@ -118,7 +119,7 @@ class DomainRegistry:
         return bool(self.entries)
 
     def slots_in_order(self) -> tuple[str, ...]:
-        """出：链位序内的已注册槽位（serving→quant；未注册的链位跳过）。"""
+        """出：链位序内的已注册槽位（未注册的链位跳过）。"""
         return tuple(s for s in SLOT_CHAIN_ORDER if s in self.entries)
 
     def entry_for(self, slot: str) -> DomainEntry | None:

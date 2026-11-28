@@ -344,30 +344,6 @@
    ]
   },
   {
-   "id": "DOMAIN_SERVING",
-   "status": "pending",
-   "visit": 0,
-   "started_at": null,
-   "finished_at": null,
-   "reason": null,
-   "summary": null,
-   "metrics": null,
-   "steps": [],
-   "outputs": []
-  },
-  {
-   "id": "DOMAIN_QUANT",
-   "status": "pending",
-   "visit": 0,
-   "started_at": null,
-   "finished_at": null,
-   "reason": null,
-   "summary": null,
-   "metrics": null,
-   "steps": [],
-   "outputs": []
-  },
-  {
    "id": "DOMAIN_HYPERPARAM",
    "status": "pending",
    "visit": 0,
