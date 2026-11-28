@@ -877,6 +877,8 @@ class Coordinator:
         chain = registry.slots_in_order()
         if not chain:
             return None
+        # 用全量历史的已访集（不是按宏周期截断的那个）：量化前置后
+        # QUANT→KERNEL 是普通前向边，边界切分会把 quant 当未访而回跳。
         visited = self._domain_run_slots()
         start = 0 if current_slot is None or current_slot not in chain else chain.index(current_slot) + 1
         for slot in chain[start:]:
@@ -884,10 +886,33 @@ class Coordinator:
                 return pm.domain_phase_name(slot)
         return None
 
+    def _domain_visited_slots(self) -> set[str]:
+        """出：本宏周期内已访域槽位（迁移历史倒查）。
+
+        反向走 history：遇「域相位 → DOMAIN_KERNEL」即宏周期边界（reloop
+        边），更早的访位属上一周期；其余「X → 域相位」的边收集其槽位。BLOCKED
+        回流不改写访位（unblock 回来还是本周期）。history 随 state/phase.json
+        全量落盘，resume 后照常成立。
+        """
+        visited: set[str] = set()
+        for entry in reversed(self.machine.state.history):
+            source = str(entry.get("from") or "")
+            target = entry.get("to")
+            # 先收槽位再断：reloop 边（链末域→kernel）既是周期边界、也是
+            # kernel 的进槽边——kernel 的访位落在这条边上，先断后收会把
+            # kernel 当「未访」、kernel 的 CONTROL 就会自指换域给自己
+            if isinstance(target, str) and pm.is_domain_phase(target):
+                slot = pm.domain_slot_of(target)
+                if slot:
+                    visited.add(slot)
+            if pm.is_domain_phase(source) and target == pm.DOMAIN_KERNEL:
+                break
+        return visited
+
     def _domain_run_slots(self) -> set[str]:
         """出：迁移历史里进过的域槽位集合（不按宏周期切分）。
 
-        reloop 休眠期间（见 ``domain_machine.reloop_gates``：无实测增益即关门）
+        reloop 休眠期间（``domain_machine.reloop_gates``：无实测增益即关门）
         一个 run 内每个域至多进一次，故"全量历史"与"本宏周期"等价；将来开
         reloop 时这里要按 ``RELOOP_SELF`` 边切分周期。
         """

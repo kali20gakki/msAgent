@@ -258,6 +258,8 @@ class ExitReason:
     STOP_ROUND_QUOTA = "stop_round_budget_fulfilled"
     STOP_ROUND_SHORTFALL = "stop_round_budget_unfulfilled"
     STOP_BUDGET = "stop_budget"
+    # 链走尽、末域交 completed：活干完了，不是「没料可挖」（11-25 裁 D6）
+    STOP_CHAIN_COMPLETED = "stop_chain_completed"
     CLOSE_WITH_ERROR = "close_with_error"
 
 
@@ -271,6 +273,7 @@ STOP_REASONS: frozenset[str] = frozenset(
         ExitReason.STOP_ROUND_QUOTA,
         ExitReason.STOP_ROUND_SHORTFALL,
         ExitReason.STOP_BUDGET,
+        ExitReason.STOP_CHAIN_COMPLETED,
         ExitReason.CLOSE_WITH_ERROR,
     }
 )
@@ -287,6 +290,7 @@ NORMAL_STOP_REASONS: frozenset[str] = frozenset(
         ExitReason.STOP_ROUND_QUOTA,
         ExitReason.STOP_ROUND_SHORTFALL,
         ExitReason.STOP_BUDGET,
+        ExitReason.STOP_CHAIN_COMPLETED,
     }
 )
 

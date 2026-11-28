@@ -275,7 +275,7 @@ def test_brief_keys_carry_no_internal_spine_face(tmp_path: Path) -> None:
         _sources(tmp_path, RESOLVED_BOTH_AXES, prior_artifacts=(str(prior),))
     )
     # 对照腿：真件非空壳（装配成形才谈得上「扫了什么」）
-    assert brief["domain"] == "serving"
+    assert brief["domain"] == "hyperparam"
     assert brief["baseline_reference"]["launch"]["argv"]
 
     leaked = [key for key in _walk_keys(brief) if _DENY_KEY_RE.search(key)]
@@ -374,8 +374,8 @@ def test_builtin_table_grants_nothing() -> None:
     # 全量装配过开发期断言；登记面恒有 kernel（主流程）与已接入域
     registry = builtin_registry()
     assert registry.entry_for("kernel") is not None
-    # 链序 kernel→hyperparam（serving 参考桩在登记表内、链位未开）
-    assert registry.slots_in_order() == ("kernel", "hyperparam")
+    # 链序 quant→kernel→hyperparam（serving 参考桩在登记表内、链位未开）
+    assert registry.slots_in_order() == ("quant", "kernel", "hyperparam")
 
 
 def test_adjudication_has_no_claim_channel_and_verdicts_ignore_claims() -> None:
@@ -438,4 +438,4 @@ def test_freeze_counts_only_spine_measure_dirs_never_plugin_workspace(
     measure_keys = [k for k in inputs if "measure" in k or "perf" in k or "golden" in k]
     assert measure_keys == []
     assert inputs["domain_state"] == dm.DOMAIN_COLLECT
-    assert inputs["slot"] == "serving"
+    assert inputs["slot"] == "hyperparam"

@@ -1317,25 +1317,25 @@ def test_chain_order_and_phase_names_are_pinned_together():
     for slot in SLOT_CHAIN_ORDER:
         assert pm.domain_phase_name(slot) == pm.DOMAIN_PHASE_NAMES[slot]
         assert pm.domain_slot_of(pm.DOMAIN_PHASE_NAMES[slot]) == slot
-    # 11-19 收归：kernel 进链首位；framework/serving/quant 在链位词表外
-    # （serving/quant 无自己的相位＝无链位，参考桩与历史 brief 仍可用这两个键）
-    assert set(DOMAIN_SLOT_NAMES) - set(SLOT_CHAIN_ORDER) == {"framework", "serving", "quant"}
+    # 11-25 量化前置：链序 quant→kernel→hyperparam；framework/serving 在
+    # 链位词表外（无自己的相位＝无链位，参考桩与历史 brief 仍可用这两个键）
+    assert set(DOMAIN_SLOT_NAMES) - set(SLOT_CHAIN_ORDER) == {"framework", "serving"}
     for name in pm.DOMAIN_PHASES:
         assert name in pm.PHASES, f"域相位 {name} 不在相位词表"
         assert pm.inner_of(name) is None, f"域相位 {name} 应外层直驻"
 
 
 def test_registry_orders_the_chain_and_skips_unregistered_slots():
-    """登记表时代：链序缺省调按 kernel→hyperparam（未接入的链位跳过
+    """登记表时代：链序缺省调按 quant→kernel→hyperparam（未接入的链位跳过
     ——「按序缺省调」三裁②）。serving 参考桩仍在登记表里，但链位未开、
     不进 slots_in_order（永不派发）。"""
     from tuner.domains.registry import builtin_registry
 
     registry = builtin_registry()
-    # 链序 kernel→hyperparam（kernel 进链首位、恒在场）
-    assert registry.slots_in_order() == ("kernel", "hyperparam")
+    # 链序 quant→kernel→hyperparam（11-25 量化前置）
+    assert registry.slots_in_order() == ("quant", "kernel", "hyperparam")
     assert registry.entry_for("serving") is not None, "参考桩仍在登记表（链位外）"
     assert "serving" not in registry.slots_in_order(), "链位未开＝不派发"
-    assert registry.entry_for("quant") is None, "未接入槽位跳过、非错误"
+    assert registry.entry_for("quant") is not None, "量化域已接入（链首）"
     assert registry.entry_for("hyperparam").entry == "optix-agent"
     assert registry.entry_for("kernel") is not None, "kernel 恒在场（主流程）"

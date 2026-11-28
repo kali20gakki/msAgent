@@ -558,10 +558,11 @@ def build_domain_brief(sources: DomainBriefSources) -> dict[str, Any]:
             # 也不能留着原 argv 里的旧值（如 fp8）与 identity 打架。
             argv = _ensure_flag(argv, "--quantization", quantization.strip())
         if not base.get("tokenizer_included", False):
+            # 只读 resolver 真正产出的键：``tokenizer``（缺省=model_path）。
+            # ``tokenizer_path`` 是历史别名，本仓解析脚本从不产出，读它恒为
+            # None 且会被 test_artifact_contracts 判为孤儿键。
             tokenizer_path = str(
-                resolved.get("tokenizer_path")
-                or resolved.get("tokenizer")
-                or original_model_path
+                resolved.get("tokenizer") or original_model_path
             ).strip() or None
             if tokenizer_path and tokenizer_path not in base_read_only:
                 base_read_only.append(tokenizer_path)

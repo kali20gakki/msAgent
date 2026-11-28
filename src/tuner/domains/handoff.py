@@ -384,7 +384,13 @@ def _check_meta(data: dict, *, path: str, errors: list[FieldError]) -> None:
         )
     for key in ("brief_id", "run_id", "domain", "caller"):
         _check_str_at(data, key, where=path, errors=errors)
-    valid_domains = (*pm.DOMAIN_PHASE_NAMES, pm.KERNEL_SLOT_KEY)
+    # ``domain`` 填的是**槽位名**（注册清单键），不是相位名——词表取
+    # DOMAIN_SLOT_NAMES。相位机退休的槽位（serving/framework）仍是合法键：
+    # 历史 brief 与参考桩都用它；收窄到 DOMAIN_PHASE_NAMES 会把任务书词表绑死
+    # 在相位表上（上游 aafcd981 退休 serving 后正是因此打红了 11 支契约测试）。
+    from tuner.domains import DOMAIN_SLOT_NAMES
+
+    valid_domains = tuple(dict.fromkeys((*DOMAIN_SLOT_NAMES, pm.KERNEL_SLOT_KEY)))
     if _is_str(data.get("domain")) and data["domain"] not in valid_domains:
         _err(
             errors,

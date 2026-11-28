@@ -121,10 +121,8 @@ def quantization_from(run_dir: Path | str) -> str:
         )
     except (OSError, ValueError):
         resolved = {}
-    section = resolved.get("quant") if isinstance(resolved, dict) else None
-    value = section.get("quantization") if isinstance(section, dict) else None
-    if isinstance(value, str) and value.strip():
-        return value.strip()
+    # resolved 目前不产 quant 段（resolver 无此键）；键一旦加上再在这里读。
+    # 只读有产出的键是 test_artifact_contracts 的对账口径。
     return DEFAULT_QUANTIZATION
 
 
