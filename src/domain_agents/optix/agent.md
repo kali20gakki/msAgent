@@ -35,4 +35,10 @@ PD 回账：`expected_effect.metric` 使用 `output_tokens_per_second`。`claime
 
 最佳结果交接：export_best_config.py 产出 best_result.json 和 serve_command.json 后，可用 Tuner Python 运行 python -m domain_agents.optix.delivery --brief <workspace>/handoff_brief.json --run-dir <workspace内OptiX运行目录> 生成唯一 proposal。交卷前停止本次启动的服务并释放租借资源；result.json 必须包含真实状态、provenance 和 proposal 相对路径，并与 SDK data_json 一致。导出失败不得编造结果。
 
-异常处理：起服、压测或工具调用长时间无进展时，结合日志、进程状态和 OptiX 原生规则判断；确认异常后仅停止本次启动的服务并核对清理回执，再根据复测预算决定重试或如实报告失败。不得清理其他任务的进程；清理未确认时不得交付成功。工具调用或 Agent 无法返回时，由 Tuner 的人工停止机制处理。
+预算自检：每次开轮前先运行 `date +%s` 取当前时间，与 `TUNER_OPTIX_DEADLINE_EPOCH` 比较，并在日志中记录剩余秒数。搜索和基线准备轮在剩余时间不足一轮实测加交付所需时间时不再开新轮，直接收口；搜索软截止后不得启动新的搜索或基线准备轮。独立复测不受搜索软截止限制，但每一步仍须有界，证据足够即停止追加复测。
+
+命令必须有界：所有命令显式设置有限超时，单条不超过 300 秒；长任务拆成带完成条件的轮询，每轮有界并核对输出。禁止无上限 `sleep`、禁止无结束条件地等待后台任务；返回前必须停掉本次启动的后台任务。
+
+停滞判据：以下任一情况成立即判定为卡死，不再重试——连续两次尝试没有新增证据（`results.round-*.json` 无新 trial、归档或日志 5 分钟无增长、关键产物未更新）；同一错误连续两次原样复现且无新信息；进程仍存活但 CPU 接近空闲且日志 5 分钟无输出。判断以日志、进程状态和 OptiX 原生过程文件为准，不凭主观感觉。
+
+卡死处置：确认卡死后只停止本次启动的服务和进程，不得清理其他任务的进程，核对清理回执，再按已获得的真实结果交付或如实报告失败；不得把未确认的清理当作成功，不得伪造验证结论。模型完全不响应（进程存活但没有新 token 或工具调用）时 agent 已无决策机会，由 Tuner 的人工停止机制（`tuner stop`）兜底。
