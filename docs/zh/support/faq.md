@@ -99,7 +99,7 @@ export COLORTERM=truecolor
 
 ## 7. pip 安装 mindstudio-agent 时提示依赖冲突或安装失败怎么办？
 
-直接 `pip install mindstudio-agent` 会写入当前 Python 环境，容易与已有依赖（如 torch、mindstudio_monitor 等）冲突，或在 Ubuntu 22.04+ 上遇到 PEP 668（externally-managed-environment）限制。
+直接 `pip install mindstudio-agent` 会安装到当前 Python 环境，容易与已有依赖（如 torch、mindstudio_monitor 等）冲突，或在 Ubuntu 22.04+ 上遇到 PEP 668（externally-managed-environment）限制。
 
 推荐改用一键安装（隔离环境，不影响现有环境）：
 
@@ -145,7 +145,7 @@ bash scripts/install.sh
 
 **自动行为**（多数情况不用任何配置）：
 
-- 安装器优先使用本机 npm 已配置的源，最后还会兜底一个内置内网镜像；公网机器不受影响。
+- 安装器优先使用本机 npm 已配置的源，最后还会回退到一个内置内网镜像；公网机器不受影响。
 - 选源时先并行探测所有候选，只在可达的源上安装，不可达的源会被快速跳过。
 - 预装成功后，运行期直接用本地副本，**不再需要 npm，可离线**。
 

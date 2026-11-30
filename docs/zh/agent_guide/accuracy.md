@@ -24,7 +24,7 @@
 ## 3. 推荐使用方式
 
 - 需要在自己的训练/推理代码中使能 dump 采集时，明确使能 dump 采集的需求并提供训练或推理脚本路径
-- 进行loss/gnorm NaN问题定位、确定性计算问题定位、loss、gnorm不齐问题定位、RL训推不一致根因分析时，直接提供 dump 数据目录路径，并说明你想解决的问题
+- 进行loss/gnorm NaN问题定位、确定性计算问题定位、loss、gnorm对不齐问题定位、RL训推不一致根因分析时，直接提供 dump 数据目录路径，并说明你想解决的问题
 - 进行RL训推算子差异扫描时，需要提供运行环境信息与RL训练脚本
 - 进行梯度尖刺分析时，除 msprobe 的 dump 统计数据外，也支持提供梯度监控数据（由 [Monitor训练状态轻量化监测工具](https://gitcode.com/Ascend/msprobe/blob/master/docs/zh/user_guide/monitor_instruct.md) 产生的 monitor CSV，或由 [趋势可视化](https://gitcode.com/Ascend/msprobe/blob/master/docs/zh/user_guide/accuracy_compare/trend_visualization_instruct.md) 解析 CSV 获得的 trend.db 文件），并说明异常现象，便于定位分析
 - 进行推理精度问题分析定位时，根据Agent引导提供问题现象、代码路径等信息
@@ -37,7 +37,7 @@
 | 使能 dump 采集 | `给训练代码接入 msProbe 精度数据采集功能` | <img src="../figures/dump_enable_report.jpg" alt="使能 dump 采集效果展示" width="800"> |
 | loss/gnorm NaN溢出分析 | `请基于输入的训练dump数据，分析其中的NaN溢出，找出源卡和根因算子` | <img src="../figures/nan_overflow_detection_report.jpg" alt="loss/gnorm NaN溢出分析报告" width="800"> |
 | 开启确定性计算、切换软件版本，模型运行两次结果不一致分析 | `请基于输入的md5 dump数据，进行数据比对，寻找比对差异点，给出可能原因。` | <img src="../figures/deterministic_report.png" alt="确定性计算问题分析报告" width="800"> |
-| loss、gnrom不一致分析 | `分析dump数据，找出loss不一致的根因` | <img src="../figures/loss_gnorm_diff_analyzer.png" alt="loss对不齐问题分析报告" width="800"> |
+| loss、gnorm不一致分析 | `分析dump数据，找出loss不一致的根因` | <img src="../figures/loss_gnorm_diff_analyzer.png" alt="loss对不齐问题分析报告" width="800"> |
 | RL训推算子差异扫描 | `请基于提供的运行环境与训练脚本，进行训推算子差异扫描` | <img src="../figures/train_infer_op_diff_scanner_report.png" alt="RL训推算子差异扫描分析报告" width="800"> |
 | RL训推不一致分析      | `请基于输入的训练和推理dump数据，分析训推的差异来源，给出可能原因。` | <img src="../figures/accuracy_rl_rca_report.jpg" alt="RL训推不一致根因分析报告" width="800"> |
 | 梯度尖刺（Gradient Spike）根因分析 | `请基于提供的梯度监控数据，分析其中的梯度尖刺，定位根因坐标和前反向分叉点。` | <img src="../figures/spike_root_case_report.png" alt="梯度尖刺分析报告" width="800"> |
@@ -45,7 +45,7 @@
 
    > [!NOTE] max_tokens限制说明
    >
-   > 部分llm配置可能会出现因max_tokens限制导致的卡死现象，可通过调大config中[config.llms.yml](../../../resources/configs/default/config.llms.yml)的max_token解决，如改成32000。
+   > 部分llm配置可能会出现因max_tokens限制导致的卡死现象，可通过调大config中[config.llms.yml](../../../resources/configs/default/config.llms.yml)的max_tokens解决，如改成32000。
 
 ## 5. 当出现分析结果不正确
 

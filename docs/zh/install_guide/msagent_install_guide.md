@@ -41,7 +41,7 @@ curl -LsSf https://raw.gitcode.com/Ascend/msagent/raw/master/scripts/install.sh 
 irm https://raw.gitcode.com/Ascend/msagent/raw/master/scripts/install.ps1 | iex
 ```
 
-执行如下命令提示msAgent版本即安装成功。
+执行如下命令，若提示msAgent版本即安装成功。
 
 ```shell
 msagent --version

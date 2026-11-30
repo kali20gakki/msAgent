@@ -9,7 +9,7 @@
 1. 在 msagent 中选定 `ascend-fusion-op-replace` Skill，输入提示词：“判断 deepseek-v4 模型代码中有哪些算子可进行 `torch_npu` 融合替换”。
 2. msagent 会阅读并遵循 `ascend-fusion-op-replace` Skill 的指引，确认采用“两阶段流程”：首先输出识别报告，待用户确认后再进行代码修改与验证。
 3. 定位 DeepSeek-V4 的模型实现，重点分析 `src/transformers/models/deepseek_v4/modular_deepseek_v4.py` 中的核心计算逻辑。
-4. 系统扫描 RMSNorm、RoPE、Attention、SwiGLU、MoE 等关键计算路径，利用 Skill 提供的 API 查询脚本逐一确认 `torch_npu` 所提供的实际融合接口及其使用约束。
+4. 系统扫描 RmsNorm、RoPE、Attention、SwiGLU、MoE 等关键计算路径，利用 Skill 提供的 API 查询脚本逐一确认 `torch_npu` 所提供的实际融合接口及其使用约束。
 5. 基于扫描与查询结果，给出各候选算子的融合替换可行性判断，输出阶段一的识别报告，并等待用户确认。
 
 ![融合算子查找示例](../figures/best_practices/dsv4-fusion-op-find-process.gif)
