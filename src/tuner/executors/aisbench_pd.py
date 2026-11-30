@@ -246,7 +246,8 @@ def prepare(resolved, site, task_id):
                       'authorization': {'preempt_other_processes': False, 'create_work_root': True}}
         bindings[key] = {'host': host, 'work_dir': root, 'guard_root': guard_root,
                          'model_paths': paths, 'container': container, 'container_work_root': container_root,
-                         **({} if local else {'python': target['python']}), 'machine_id': facts['machine_id'],
+                         **({'python': target['python']} if target.get('python') else {}),
+                         'machine_id': facts['machine_id'],
                          'deployments': {task_id: {'network': network, 'ports': {}}}}
     if len({node['machine_id'] for node in bindings.values()}) != len(nodes):
         raise TranslateError('PD 两个目标不能使用相同的 machine-id')

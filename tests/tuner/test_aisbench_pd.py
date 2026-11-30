@@ -162,6 +162,7 @@ def test_accepts_single_local_node_without_container_field(pd_recipe):
     order, plan, bindings = aisbench_pd.prepare(resolved, site, 'bd')
     assert order['task']['control_node'] == node['id']
     assert bindings['nodes'][node['id']]['container']['self'] is True
+    assert bindings['nodes'][node['id']]['python'] == node['python']
 
 
 def test_resolves_relative_router_script_against_cwd(pd_recipe):
