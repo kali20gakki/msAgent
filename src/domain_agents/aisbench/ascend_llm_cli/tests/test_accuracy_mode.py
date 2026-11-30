@@ -163,6 +163,8 @@ class AccuracyContractTests(unittest.TestCase):
             self.assertIn('from ais_bench.benchmark.configs.summarizers.example import summarizer', text)
             self.assertIn('max_out_len=512', text)
             self.assertIn('batch_size=8', text)
+            # 精度 case 需要自然收尾，不能忽略 EOS。
+            self.assertIn("'ignore_eos': False", text)
             self.assertNotIn('test_range', text)
             self.assertNotIn('--num-prompts', argv)
             self.assertEqual(argv, ['/venv/bin/ais_bench', str(root/'case'/'aisbench-config.py'),

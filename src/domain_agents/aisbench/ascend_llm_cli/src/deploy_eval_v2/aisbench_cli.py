@@ -371,7 +371,7 @@ def write_perf_config(spec, case, service, folder, *, check_files=True):
                   retry=1, host_ip=endpoint.hostname, host_port=endpoint.port or (443 if endpoint.scheme=='https' else 80),
                   url=service['endpoint'].rstrip('/')+'/', max_out_len=case['output_tokens'],
                   batch_size=case['concurrency'], trust_remote_code=False,
-                  generation_kwargs={'temperature':0,'ignore_eos':False})
+                  generation_kwargs={'temperature':0,'ignore_eos':True})
     dataset_class='SyntheticDataset' if synthetic else 'CustomDataset'
     dataset_args=(f'config={dataset["config"]!r}, model_path={spec["model"]["path"]!r}' if synthetic else
                   f'path={dataset["path"]!r}, meta_path=""')

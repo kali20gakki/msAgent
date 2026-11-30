@@ -58,7 +58,11 @@ class EvaluateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             folder = Path(root)/'case'
             case, tester, argv = prepare_case(plan, eval_bindings(), 'c', folder, check_files=False)
-            ast.parse((folder/'aisbench-config.py').read_text())
+            text = (folder/'aisbench-config.py').read_text()
+            ast.parse(text)
+            self.assertIn('type=VLLMCustomAPI', text)
+            # 性能 case 必须忽略 EOS，输出定长才可与目标长度对比。
+            self.assertIn("'ignore_eos': True", text)
             self.assertEqual(argv[argv.index('--num-prompts')+1], '17')
             self.assertEqual(argv[argv.index('--num-warmups')+1], '1')
             self.assertNotIn('--debug', argv)
