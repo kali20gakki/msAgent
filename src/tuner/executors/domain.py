@@ -965,6 +965,14 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     if budget is not None:
         budget = control(deps.run_dir, slot, start=True)
         brief["process"]["budget_control"] = budget
+    previous_brief = None
+    if slot == "hyperparam" and int(params.get("spawn_attempt") or 1) > 1 and brief_path.is_file():
+        previous_brief = brief_path.read_bytes()
+
+    def restore_previous_brief():
+        if previous_brief is not None:
+            brief_path.write_bytes(previous_brief)
+
     if not retry:
         brief_path.write_text(
             json.dumps(brief, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -980,6 +988,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             python_executable=sys.executable,
         )
     except ValueError as exc:
+        restore_previous_brief()
         return failed(str(exc) + "——核对注册件 invocation", ERROR_CONTRACT)
     if resume_kernel and "--resume" not in argv:
         argv.append("--resume")
@@ -992,6 +1001,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
     try:
         verification = snapshot(entry) if entry is not None else None
     except (OSError, ValueError, TypeError) as exc:
+        restore_previous_brief()
         return failed(f"无法读取后置验证开关：{exc}。请核对注册角色和 agent-sdk.yaml 后重试", ERROR_CONTRACT)
     component = f"domain:{slot}:c{macro_cycle}-r{round_no}"
     self_stop_s = None
@@ -1020,6 +1030,7 @@ def _spawn(context: RunnerContext, deps: ExecutorDeps) -> TaskResult:
             stderr_path=stderr_path,
         )
     except OSError as exc:
+        restore_previous_brief()
         return failed(
             f"插件进程起不来（{type(exc).__name__}: {exc}）——argv 首项 "
             f"{argv[0]!r}（核对注册件 invocation 的可执行面）",
@@ -1124,6 +1135,32 @@ def _cleanup_model_services(brief, run_dir):
             metrics={"human_required": "kernel_service_cleanup_pending"} if brief["domain"] == "kernel" else {},
         )
     return None
+
+
+def recover_interrupted_optix(workspace):
+    """Retire stale integration markers after the recorded invocation exits.
+
+    Remote PD shutdown is not implied: the next handoff must check resources.
+    """
+    from domain_agents.common.model_service.manager import cleanup_workspace
+    from domain_agents.optix.pd_guard import archive_interrupted_markers
+
+    workspace = Path(workspace)
+    record = read_spawn_record(workspace) or {}
+    pid, mark = record.get("pid"), record.get("reap_mark")
+    if type(pid) is not int or pid <= 0 or not isinstance(mark, str) or not mark:
+        raise ValueError("cannot identify the interrupted OptiX invocation")
+    if _pid_alive(pid) or any(
+        (_proc_environ(child) or {}).get(ENV_REAP_MARK) == mark and _pid_alive(child)
+        for child in _reap_candidate_pids()
+    ):
+        raise ValueError("OptiX invocation or a marked local process is still running")
+    cleanup_error = None
+    try:
+        cleanup_workspace(workspace)
+    except (OSError, ValueError) as exc:
+        cleanup_error = str(exc)
+    return {"markers": archive_interrupted_markers(workspace), "cleanup_error": cleanup_error}
 
 
 # ---------------------------------------------------------------- collect

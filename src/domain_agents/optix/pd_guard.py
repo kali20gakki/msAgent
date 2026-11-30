@@ -7,6 +7,7 @@ import hashlib
 import os
 import runpy
 import sys
+import uuid
 from pathlib import Path
 
 from domain_agents.optix.pd_resources import (
@@ -86,6 +87,25 @@ def require_native_pd_cleanup(workspace):
         if marker.is_symlink() or not marker.resolve().is_relative_to(root):
             raise ValueError("OptiX PD cleanup marker escapes workspace")
         raise ValueError(f"OptiX PD launch or remote cleanup remains unconfirmed: {marker}")
+
+
+def archive_interrupted_markers(workspace):
+    """Preserve stale markers without claiming that remote cleanup succeeded.
+
+    Caller must first establish that the owning invocation and its marked
+    local descendants have exited. Device availability remains a separate gate.
+    """
+    root = Path(workspace).resolve()
+    markers = sorted(root.rglob("tuner-pd-inflight.json"))
+    for marker in markers:
+        if marker.is_symlink() or not marker.resolve().is_relative_to(root):
+            raise ValueError("OptiX PD cleanup marker escapes workspace")
+    archived = []
+    for marker in markers:
+        target = marker.with_name(f"tuner-pd-interrupted-{uuid.uuid4().hex}.json")
+        marker.rename(target)
+        archived.append(str(target))
+    return archived
 
 
 def main():

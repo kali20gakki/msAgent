@@ -538,6 +538,55 @@ def test_spawn_writes_brief_record_and_launches_detached(tmp_path):
         assert (run_dir / declared["path"]).is_file()
 
 
+def test_hyperparam_retry_updates_turns_and_declares_rewritten_artifacts(tmp_path, monkeypatch):
+    deps, run_dir = _deps(tmp_path)
+    first = build_domain_brief(_sources(run_dir))
+    monkeypatch.setattr(domain_exec, "_launch", _FakeLaunch(pid=424242))
+    monkeypatch.setattr(domain_exec, "_pid_alive", lambda _: False)
+    params = _spawn_params(first)
+    first_result = domain_exec.spawn(_ctx("first", "domain.spawn", params, run_dir), deps)
+    assert first_result.ok
+    from tuner.state.artifacts import ArtifactStore
+    from tuner.state.store import StateStore
+    store = StateStore(run_dir, "test")
+    artifacts = ArtifactStore(run_dir, store)
+    for item in first_result.artifacts:
+        artifacts.register(item["path"], type_=item["type"], round_no=1)
+    second = json.loads(json.dumps(first))
+    second["process"]["budget"]["max_turns"] = 600
+    params = _spawn_params(second)
+    params["spawn_attempt"] = 2
+    result = domain_exec.spawn(_ctx("retry", "domain.spawn", params, run_dir), deps)
+    assert result.ok, result.error
+    workspace = _spawned_workspace(run_dir)
+    assert json.loads((workspace / "handoff_brief.json").read_text(encoding="utf-8"))["process"]["budget"]["max_turns"] == 600
+    assert {a["type"] for a in result.artifacts} == {"domain_brief", "domain_spawn"}
+    for item in result.artifacts:
+        artifacts.register(item["path"], type_=item["type"], round_no=1)
+        assert artifacts.verify(item["path"])[0]
+    store.close()
+
+
+def test_hyperparam_retry_failed_launch_restores_brief(tmp_path, monkeypatch):
+    deps, run_dir = _deps(tmp_path)
+    first = build_domain_brief(_sources(run_dir))
+    monkeypatch.setattr(domain_exec, "_launch", _FakeLaunch(pid=424242))
+    monkeypatch.setattr(domain_exec, "_pid_alive", lambda _: False)
+    assert domain_exec.spawn(_ctx("first", "domain.spawn", _spawn_params(first), run_dir), deps).ok
+    path = _spawned_workspace(run_dir) / "handoff_brief.json"
+    original = path.read_bytes()
+    second = json.loads(json.dumps(first))
+    second["process"]["budget"]["max_turns"] = 600
+    params = _spawn_params(second)
+    params["spawn_attempt"] = 2
+    def failed_launch(*args, **kwargs):
+        raise OSError("launch failed")
+    monkeypatch.setattr(domain_exec, "_launch", failed_launch)
+    result = domain_exec.spawn(_ctx("retry", "domain.spawn", params, run_dir), deps)
+    assert not result.ok
+    assert path.read_bytes() == original
+
+
 def test_spawn_crash_recovery_gate_does_not_rerun(tmp_path):
     """三闸①崩溃恢复优先：盘上已有**过验账的**回账件（上次被杀遗留）不盲目
     重跑——spawn 短路返回 already_finished，收账归 collect。验账刀后空卷/
