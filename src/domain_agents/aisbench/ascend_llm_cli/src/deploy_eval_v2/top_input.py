@@ -145,11 +145,14 @@ def validate(data):
         is_self = isinstance(container, dict) and container.get("self") is True
         if isinstance(container, dict) and "self" in container and container["self"] is not True:
             _issue(issues, "SELF_VALUE", base + ".container.self", "只能写 true")
-        required = {"id"} if is_self else {"id", "image"}
+        # The self node runs inside the container and never enters it through
+        # docker, so it needs no id; a remote node is always reached with
+        # ``docker exec <id>`` and must carry the full id and image digest.
+        required = set() if is_self else {"id", "image"}
         if (not isinstance(container, dict)
                 or not required <= set(container) <= {"id", "image", "self", "device_id_map"}):
             _issue(issues, "CONTAINER_SHAPE", base + ".container",
-                   "self 节点必须且只能有 id、可选 image、self；其它节点必须且只能有 id、image、可选 self；借用容器可另带 device_id_map")
+                   "self 节点可选 id、image；其它节点必须给 id、image；均可另带 self 与 device_id_map")
             continue
         mapping = container.get("device_id_map")
         if mapping is not None:
@@ -160,7 +163,8 @@ def validate(data):
                     or sorted(mapping.values()) != list(range(len(mapping)))):
                 _issue(issues, "DEVICE_ID_MAP", base + ".container.device_id_map",
                        "必须是 {宿主物理NPU号: 容器逻辑号}，逻辑号从 0 连续且唯一")
-        if not isinstance(container.get("id"), str) or not CONTAINER_ID.fullmatch(container["id"]):
+        if "id" in container and (not isinstance(container.get("id"), str)
+                                  or not CONTAINER_ID.fullmatch(container["id"])):
             _issue(issues, "CONTAINER_ID", base + ".container.id", "必须是 64 位小写十六进制")
         if "image" in container and (not isinstance(container.get("image"), str)
                                      or not IMAGE_DIGEST.fullmatch(container["image"])):
@@ -370,11 +374,10 @@ def _validate_evaluation(data, task, nodes, issues):
         datasets = {}
     container = tester.get("container")
     if container is not None:
-        if (not isinstance(container, dict)
-                or not {"id"} <= set(container) <= {"id", "image"}):
-            _issue(issues, "TESTER_CONTAINER", "evaluation.tester.container", "必须包含 id，可选 image")
+        if not isinstance(container, dict) or not set(container) <= {"id", "image"}:
+            _issue(issues, "TESTER_CONTAINER", "evaluation.tester.container", "可选 id 与 image")
         else:
-            if not CONTAINER_ID.fullmatch(str(container.get("id", ""))):
+            if "id" in container and not CONTAINER_ID.fullmatch(str(container.get("id", ""))):
                 _issue(issues, "TESTER_CONTAINER", "evaluation.tester.container.id", "必须是 64 位小写十六进制")
             if "image" in container and not IMAGE_DIGEST.fullmatch(str(container.get("image", ""))):
                 _issue(issues, "TESTER_CONTAINER", "evaluation.tester.container.image", "必须是镜像摘要")
@@ -397,7 +400,11 @@ def _validate_evaluation(data, task, nodes, issues):
                      if isinstance(node, dict) and node.get("host") == tester.get("host")]
         if len(same_host) == 1:
             node_container = same_host[0].get("container")
+            # A self node may omit its id; then "same host" alone means the
+            # tester lives in that node's container. When an id is present it
+            # must still agree.
             if (isinstance(node_container, dict)
+                    and node_container.get("id") is not None
                     and container.get("id") != node_container.get("id")):
                 _issue(issues, "TESTER_CONTAINER", "evaluation.tester.container.id",
                        "同宿主的 existing tester 必须使用该宿主节点的容器")

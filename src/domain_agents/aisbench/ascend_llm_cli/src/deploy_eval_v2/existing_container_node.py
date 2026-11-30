@@ -108,12 +108,21 @@ class ExistingContainerNode(DockerNode):
         else:
             super().__init__(guard, runner)
         is_self = isinstance(container, dict) and container.get('self') is True
-        if (not isinstance(container, dict) or
-                not re.fullmatch('[a-f0-9]{64}', str(container.get('id', ''))) or
-                (not is_self and
-                 not re.fullmatch('sha256:[a-f0-9]{64}', str(container.get('image', ''))))):
+        container_id = container.get('id') if isinstance(container, dict) else None
+        # The self node runs inside the borrowed container and is never
+        # re-entered through docker, so its id is optional. Every remote node
+        # is reached with ``docker exec <id>`` and must carry the full id.
+        if not isinstance(container, dict):
             raise ProtocolError('INVALID_INPUT: existing container identity')
-        self.container = dict(id=container['id'])
+        if container_id is None:
+            if not is_self:
+                raise ProtocolError('INVALID_INPUT: existing container identity')
+        elif not re.fullmatch('[a-f0-9]{64}', str(container_id)):
+            raise ProtocolError('INVALID_INPUT: existing container identity')
+        if not is_self and not re.fullmatch('sha256:[a-f0-9]{64}',
+                                            str(container.get('image', ''))):
+            raise ProtocolError('INVALID_INPUT: existing container identity')
+        self.container = dict(id=container_id)
         if container.get('image'):
             self.container['image'] = container['image']
 
@@ -275,12 +284,15 @@ class ExistingContainerNode(DockerNode):
     def release_existing(self, command_id, containers, resources, evidence_path,
                          *, keep_claims=False, timeout=120):
         """Stop this task's in-container process groups; keep the container."""
+        # A self node has no container id: it releases local process groups only.
         if (not containers or len(set(containers)) != len(containers) or
-                any(not isinstance(cid, str) or not re.fullmatch('[a-f0-9]{64}', cid) for cid in containers) or
+                any(cid is not None and (not isinstance(cid, str) or not re.fullmatch('[a-f0-9]{64}', cid))
+                    for cid in containers) or
                 not resources or any(not isinstance(r, str) or not r or len(r) > 256 for r in resources) or
                 isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 3600):
             raise ProtocolError('INVALID_INPUT: release inventory')
-        payload = dict(containers=sorted(containers), resources=sorted(set(resources)),
+        payload = dict(containers=sorted(containers, key=lambda cid: cid or ''),
+                       resources=sorted(set(resources)),
                        timeout=timeout, keep_claims=keep_claims,
                        evidence_path=str(Path(evidence_path).absolute()))
 

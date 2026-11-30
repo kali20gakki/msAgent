@@ -227,12 +227,10 @@
             },
             "else": {
               "required": [
+                "id",
                 "image"
               ]
             },
-            "required": [
-              "id"
-            ],
             "properties": {
               "id": {
                 "type": "string",
@@ -368,9 +366,6 @@
         "container": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "id"
-          ],
           "properties": {
             "id": {
               "type": "string",

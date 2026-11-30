@@ -41,8 +41,8 @@ class SelfContainerNode(ExistingContainerNode):
         if cancelled.is_set():
             from .process_guard import Cancelled
             raise Cancelled('Operation cancelled')
-        if cid != self.container['id']:
-            raise ProtocolError('INVALID_INPUT: existing container identity')
+        # The self node has no id to compare against: it runs in the borrowed
+        # container by construction, so ``/.dockerenv`` is the only evidence.
         self._require_inside()
         # The image digest in the reviewed binding cannot be re-derived here.
         return dict(Id=cid, Image=self.container.get('image'), Running=True, ImageVerified=False)

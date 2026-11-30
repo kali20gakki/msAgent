@@ -178,10 +178,15 @@ def check_ready(request,config):
                          if next(g['host'] for g in groups.values() if g['node']==slot)==tester['host']]
                 require(len(matches)==1,'TESTER_CONTAINER_MISMATCH')
                 node=bound['nodes'][matches[0]] if len(matches)==1 else {}
-                require(isinstance(container,dict) and isinstance(node.get('container'),dict)
-                        and container.get('id')==node['container'].get('id')
+                node_container=node.get('container') if isinstance(node,dict) else None
+                # A self node may omit its id: the tester just lives in the same
+                # borrowed container, so there is nothing to compare.
+                same_id=(isinstance(container,dict) and isinstance(node_container,dict)
+                         and (node_container.get('id') is None
+                              or container.get('id')==node_container.get('id')))
+                require(same_id
                         and ('image' not in container
-                             or container.get('image')==node['container'].get('image')),
+                             or container.get('image')==node_container.get('image')),
                         'TESTER_CONTAINER_MISMATCH')
             elif isinstance(container,dict):
                 require(False,'TESTER_CONTAINER_FORBIDDEN')

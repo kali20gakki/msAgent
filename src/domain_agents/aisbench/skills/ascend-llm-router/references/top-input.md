@@ -8,7 +8,7 @@ top_input 是任务的唯一入口：派单方一次性给出授权与目标，s
 
 | # | 问题 | 是 | 否 |
 | --- | --- | --- | --- |
-| Q1 | 现场是否已有本次要用的运行中容器，且容器 id 可确定（派单方给出，或 `self` 节点由执行方在容器内自证）？ | **existing**：**每个**节点写 `container={id,image}`、`container_work_root`，`network` 必填；`self` 节点可省略 `image` | 进入 Q2 |
+| Q1 | 现场是否已有本次要用的运行中容器，且远端节点的容器 id 可确定（派单方给出）？ | **existing**：**每个**节点写 `container`、`container_work_root`，`network` 必填；`self` 节点可省略 `id` 与 `image`，远端节点必须给 `id` 与 `image` | 进入 Q2 |
 | Q2 | 派单方是否明确授权 CLI 创建并在释放时删除容器？ | **owned**：不写 `container`，写 `deployment.image` | **停止**：不得自行创建，也不得伪造容器 |
 
 existing 是**全容器内闭环**：所有节点（含 tester）的路径、解释器、身份、门卫与产物都在各自容器内，不用宿主路径或宿主 Python。`container.self` 只标出“控制进程当前在哪个容器、如何传输”，不是“容器内 vs 宿主”的开关：
@@ -30,7 +30,7 @@ existing 是**全容器内闭环**：所有节点（含 tester）的路径、解
 | 什么模型、权重在哪 | 必给 | 两侧必给 |
 | 做什么（`action` / `topology` / `eval_mode`） | 必给 | 必给 |
 | 数据集（acc） | 可省：acc 缺省 `gpqa`，可选 `gsm8k` | 同左；路径按 tester 所在侧取证 |
-| 容器能否借用 | existing：必给，容器 id 可自证；owned：必给创建与删除授权 | existing：必给两侧容器归属，并给出对端 IP、对端容器 id 与 SSH 访问方式；owned：给 `deployment.image` 与创建/删除授权 |
+| 容器能否借用 | existing：必给，`self` 节点可不给 id；owned：必给创建与删除授权 | existing：必给两侧容器归属，并给出对端 IP、对端容器 id 与 SSH 访问方式；owned：给 `deployment.image` 与创建/删除授权 |
 
 以下字段由执行方取证或派生，派单方不必提供；其余字段仍按 [contract.md](top-input/contract.md) 的级别判定。
 
@@ -39,7 +39,7 @@ existing 是**全容器内闭环**：所有节点（含 tester）的路径、解
 | 现场事实 | `container.image`、`network`（existing 为空时）、`machine_id`、`python`、`aisbench`、`model_path`、`tester.datasets.<id>.path`、端口占用 | `machine_id` 用 `deploy-eval-v2 identity` 在实际执行位置取证（优先 `/etc/machine-id`，为空时 hostname 派生）；existing 的**所有**节点都在容器内取证：`self` 本地读取，其余节点经宿主 SSH + `docker exec`；owned 在宿主取证。owned 的 `network` 必须在 plan 前由派单方给出 |
 | 派生 | `task.id`、`root`（`node_root=allowed_root/task.id`）、`task_root`（`deliverables.local_dir/task.id`）、bindings、端口分配、`container_work_root`、`deliverables.local_dir`、`guard_root`、`on_idle`、`authorization`、`dataset.split/scope`、case 参数 | [derivation.md](top-input/derivation.md) 与 plan 模板默认值 |
 
-`container.id` 不属于现场事实：`self` 节点自证；非 `self` 节点必须由派单方给出完整 64 位 id，执行方按它 `docker inspect` 并核对，不按名称猜。
+`container.id` 不属于现场事实：`self` 节点可省略（本地执行不经 docker，无需自证）；非 `self` 节点必须由派单方给出完整 64 位 id，执行方按它 `docker inspect` 并核对，不按名称猜。
 
 可保守缺省的授权项只有：容器只读使用（不创建、不停止、不删除）、`on_idle=keep_service`、`preempt_other_processes=false`、`create_work_root=false`（只约束节点运行根之外的根，任务自身目录照常创建）。`task.id` 属需求而非授权：派单方未给时执行方生成唯一值（`<action>-<UTC时间戳>`）并写回，生成值进审阅摘要。`allowed_root` 是授权边界，必须由派单方给出，执行方不得自行设定、扩大或缩小；`guard_root` 未给时用 CLI 默认 `/var/lib/deploy-eval-v2/guard`，不得派生到交付根、节点运行根或 `allowed_root` 内。PD 的 `kv_transfer.connector` 属于派单决策，执行方只核验两侧镜像可用。采用缺省时在报告 `limitations` 声明未获显式授权。“可省”只说明派单方不必给：执行方必须先把缺省值或派生结果写成**具体值**写回 top_input 再运行 `validate-top-input`（该命令不读缺省，字段缺失即按缺口报错），与 tester 缺省、端口分配的处理方式一致。
 

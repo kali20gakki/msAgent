@@ -11,6 +11,14 @@ performance validity.
 `accuracy_validity`/`accuracy`/`accuracy_evidence`. The event mirrors the same
 validity key. A result missing the branch required by its mode fails the schema.
 
+For `external_eval` (the service under test is not owned by this task), a stage
+result may also carry `external_service_action`. It currently reports `NONE`,
+meaning no external service was created, started, stopped or released. This is an
+optional explanatory field and does not change the required schema branch.
+Performance metrics come from `performance-evidence.json` and the stage result's
+`performance` object; do not emit an extra `metrics.json`, which is not part of
+the contract.
+
 Accuracy evidence reads `<case>/outputs/<timestamp>`: predictions must contain
 exactly the case's effective sample count of success rows with gold and prediction,
 and results must contain a finite 0-100 `accuracy`. The effective count is the

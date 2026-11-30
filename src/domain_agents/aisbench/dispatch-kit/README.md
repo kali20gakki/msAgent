@@ -10,7 +10,7 @@
 
 派单方必须在 prompt 或 top_input 里**直接写出结论**，不要让接单方从示例反推：
 
-- `existing`：现场已有运行中的目标容器。给每节点 `container.id`（完整 64 位）、`container.image`（`sha256:` 摘要，`self` 节点可省略）、`container_work_root`、`network{ip,interface}`；并在当前所在容器的节点写 `container.self=true`。单机时唯一节点即 self，直接本地执行；双机 PD 只有当前节点写 self，另一节点经 SSH + docker。
+- `existing`：现场已有运行中的目标容器。给每节点 `container.id`（完整 64 位；`self` 节点可省略，本地执行不需要）、`container.image`（`sha256:` 摘要，`self` 节点可省略）、`container_work_root`、`network{ip,interface}`；并在当前所在容器的节点写 `container.self=true`。单机时唯一节点即 self，直接本地执行；双机 PD 只有当前节点写 self，另一节点经 SSH + docker。
 - `owned`：明确授权 CLI 创建并在释放时删除容器。不写 `container`，给一个部署共用的 `deployment.image`（`sha256:` 摘要）。
 
 `self` 不是第三种模式，只是 existing 的节点标记：恰好一个，且必须是 `control_node`。两者都没有 → 不发单，先补容器或创建授权。`owned` 与 `existing` 全节点一致，不得混用；`owned` 不写 `container`，也就没有 self。
@@ -30,7 +30,7 @@
 | 字段 | 来源 | 说明 |
 | --- | --- | --- |
 | 模式结论、`deployment.image`（owned） | 派单方 | existing / owned；owned 另需创建与删除授权 |
-| `nodes.<id>.container.id` | 派单方；`self` 节点自证 | 完整 64 位；非 `self` 节点不得由执行方按名称猜 |
+| `nodes.<id>.container.id` | 派单方；`self` 节点可省略 | 完整 64 位；仅非 `self` 节点必填，不得按名称猜 |
 | `container.image` | 现场发现 | `self` 可省略，记 `UNVERIFIED` |
 | `container_work_root` | 现场 / 派生 | 容器内 `allowed_root` 的可写投影；唯一候选才采用，否则停止；目录允许不存在 |
 | `network` | 现场发现（existing）/ 派单方（owned） | existing 为空时 `ip -o addr`，对端经 `docker exec`；多网卡按对端可达性选择并留证，无法确定则停；owned 无容器可探测，必须在 plan 前给出 |

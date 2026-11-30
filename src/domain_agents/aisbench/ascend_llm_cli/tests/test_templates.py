@@ -474,6 +474,26 @@ class TopInputValidatorTest(unittest.TestCase):
         self.assertNotIn("CONTAINER_SHAPE", codes)
         self.assertNotIn("CONTAINER_IMAGE", codes)
 
+    def test_self_node_may_omit_id(self):
+        data = json.loads(json.dumps(self.example))
+        data["nodes"]["n1"]["container"].pop("id")
+        codes = {issue["code"] for issue in validate_top_input(data)["issues"]}
+        self.assertNotIn("CONTAINER_SHAPE", codes)
+        self.assertNotIn("CONTAINER_ID", codes)
+
+    def test_non_self_node_must_keep_id(self):
+        def mutate(data):
+            data["nodes"]["n1"]["container"].pop("id", None)
+            data["nodes"]["n1"]["container"].pop("self")
+        self.assertIn("CONTAINER_SHAPE", self.codes(mutate))
+
+    def test_self_node_without_id_accepts_same_host_tester_without_id(self):
+        data = json.loads(json.dumps(self.example))
+        data["nodes"]["n1"]["container"].pop("id")
+        data["evaluation"]["tester"]["container"].pop("id", None)
+        codes = {issue["code"] for issue in validate_top_input(data)["issues"]}
+        self.assertNotIn("TESTER_CONTAINER", codes)
+
     def test_non_self_node_must_keep_image(self):
         def mutate(data):
             data["nodes"]["n1"]["container"].pop("image", None)
