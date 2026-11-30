@@ -199,7 +199,7 @@ compression:
 建议：
 
 - 如果你更关心保留最近上下文细节，增大 `messages_to_keep`
-- 如果你更关心尽早控住 token，降低 `auto_compress_threshold`
+- 如果你更关心尽早控制住 token，降低 `auto_compress_threshold`
 - 如果你只想手动控制，关闭 `auto_compress_enabled`
 
 ## 7. 适合什么场景

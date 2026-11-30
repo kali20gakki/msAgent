@@ -4,7 +4,7 @@
 
 dump了某模型训练和推理的数据，接下来用msAgent进行分析。
 
-进入精度分析界面，对于“RL训推不一致分析场景”，
+进入精度分析界面，选择“RL训推不一致分析场景”，
 
 人：输入示例提示词“请基于输入的训练和推理dump数据，分析训推的差异来源，给出可能原因”。
 
@@ -83,7 +83,7 @@ Agent：
 
 Qwen2DecoderLayer 的典型结构：
 
-```plain
+```python
   def forward(self, hidden_states, ...):
       # Self Attention block
       residual = hidden_states

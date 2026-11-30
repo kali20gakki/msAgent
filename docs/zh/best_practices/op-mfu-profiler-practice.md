@@ -20,13 +20,13 @@
 
 ## 2. 扩展注册新算子 FLOPs 公式
 
-当目标算子不在 `torch_npu` 默认注册列表中时，msprof-analyze 无法计算其 MFU。可通过 `@register_npu_flop` 在 PTA 侧自行注册 FLOPs 公式。
+当目标算子不在 `torch_npu` 默认注册列表中时，`msprof-analyze` 无法计算其 MFU。可通过 `@register_npu_flop` 在 PTA 侧自行注册 FLOPs 公式。
 
 ### 2.1 流程
 
 1. **确定 FLOPs 公式**：优先参考 `_flops_formulas.py` 中已有的同类算子，仿照其代码风格推导；推导不出则直接终止，**不强行估算**。
 2. **注册公式**：在 `torch_npu/profiler/_flops_formulas.py` 中添加 `@register_npu_flop` 装饰的函数，`target` 指向目标算子，函数体返回 FLOPs 计算值。
-3. **验证**：重新采集 profiling 数据，SQL 查 `MSTX_EVENTS` 确认新算子 FLOPs 已落盘，再跑 msprof-analyze 确认 `OperatorMFU` 表中出现该算子且 `flops` 字段与手算一致。
+3. **验证**：重新采集 profiling 数据，SQL 查 `MSTX_EVENTS` 确认新算子 FLOPs 已落盘，再跑 `msprof-analyze` 确认 `OperatorMFU` 表中出现该算子且 `flops` 字段与手算一致。
 
 ### 2.2 效果演示
 
